@@ -169,6 +169,65 @@ func TestSharedStateCore(t *testing.T) {
 	}
 }
 
+// A repeat of a pending notification (Since set) is queued once per device and
+// message, however often it comes; an earlier notification of the same message
+// is not its entry (a woken snooze notifies again), and one the cap already
+// trimmed is not added back at the cost of a newer one.
+func TestSharedPullRepeatsAreIdempotent(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	s := openScope(t, e, "orgA", "userA")
+	ago := func(d time.Duration) string { return time.Now().Add(-d).UTC().Format(time.RFC3339) }
+	put := func(id, mailbox, created string, since time.Time, devices ...string) {
+		t.Helper()
+		data := map[string]string{"messageId": id}
+		if mailbox != "" {
+			data["mailbox"] = mailbox
+		}
+		must(t, s.EnqueuePullNotification(state.PullNotification{Data: data, CreatedAt: created, Since: since, DeviceIDs: devices}))
+	}
+	count := func(device, id, mailbox string) (n int) {
+		t.Helper()
+		got, _, err := s.PullNotificationsAfterStrict(device, 0)
+		must(t, err)
+		for _, g := range got {
+			if g.Data["messageId"] == id && g.Data["mailbox"] == mailbox {
+				n++
+			}
+		}
+		return n
+	}
+	since := time.Now().Add(-time.Hour)
+	put("m1", "", ago(50*time.Minute), time.Time{}, "a")
+	for range 5 {
+		put("m1", "", "", since, "a", "b") // b was never queued: once, then nothing
+	}
+	put("m1", "work", "", since, "a") // another mailbox's message
+	if a, b, w := count("a", "m1", ""), count("b", "m1", ""), count("a", "m1", "work"); a != 1 || b != 1 || w != 1 {
+		t.Fatalf("m1 queued %d times for a, %d for b, %d for the other mailbox; want one each", a, b, w)
+	}
+	_, cursor, _ := s.PullNotificationsAfterStrict("a", 0)
+	if cursor != 3 {
+		t.Fatalf("cursor %d after 3 entries: a repeat that adds nothing moved it", cursor)
+	}
+	put("m1", "", "", time.Time{}, "a") // a woken snooze is a new notification
+	if n := count("a", "m1", ""); n != 2 {
+		t.Fatalf("a new notification of a queued message: %d entries, want 2", n)
+	}
+	put("m1", "", "", time.Now().Add(time.Hour), "a") // and only entries since it was made count
+	if n := count("a", "m1", ""); n != 3 {
+		t.Fatalf("an older notification's entry was taken for the repeat's own: %d entries, want 3", n)
+	}
+
+	put("m2", "", ago(30*time.Minute), time.Time{}, "a")
+	for i := range 100 {
+		put(fmt.Sprintf("new%d", i), "", ago(20*time.Minute), time.Time{}, "a")
+	}
+	put("m2", "", "", time.Now().Add(-31*time.Minute), "a")
+	if n, first := count("a", "m2", ""), count("a", "new0", ""); n != 0 || first != 1 {
+		t.Fatalf("a repeat of a trimmed notification: %d entries for it, %d for the oldest undelivered one; want 0 and 1", n, first)
+	}
+}
+
 // Web push subscriptions and native devices, with sealed auth and limits.
 func TestSharedStateDevices(t *testing.T) {
 	e := sharedv2test.Setup(t)

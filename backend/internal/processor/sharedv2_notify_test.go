@@ -2,8 +2,10 @@ package processor
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -20,13 +22,21 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
-// fakeRelay is a local push relay: it answers 503 for the tokens in fail and
-// records every request's token, in order, in seq.
+// fakeRelay is a local push relay: it answers status (503 unless set) for the
+// tokens in fail and records every request's token, in order, in seq, and the
+// message in sent.
 type fakeRelay struct {
 	mu     sync.Mutex
 	fail   map[string]bool
+	status int
+	sent   []relayRequest
 	seq    *events
 	onSend func(token string)
+}
+
+type relayRequest struct {
+	Token, Title, Body string
+	Data               map[string]string
 }
 
 // events is an ordered record shared by the relay and the log.
@@ -75,19 +85,18 @@ func newNotifyPoller(t *testing.T) (*Poller, *fakeRelay) {
 	seq := &events{}
 	relay := &fakeRelay{fail: map[string]bool{}, seq: seq}
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Token string `json:"token"`
-		}
+		var req relayRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		relay.mu.Lock()
-		fail, onSend := relay.fail[req.Token], relay.onSend
+		fail, onSend, status := relay.fail[req.Token], relay.onSend, cmp.Or(relay.status, http.StatusServiceUnavailable)
+		relay.sent = append(relay.sent, req)
 		relay.mu.Unlock()
 		if onSend != nil {
 			onSend(req.Token)
 		}
 		seq.add(req.Token)
 		if fail {
-			w.WriteHeader(http.StatusServiceUnavailable)
+			w.WriteHeader(status)
 			return
 		}
 		w.WriteHeader(http.StatusOK)
@@ -233,8 +242,117 @@ func TestSharedNotificationRetriesOnlyTheOpenDestinations(t *testing.T) {
 	}
 }
 
-// A sender whose claim was taken sends nothing more and writes nothing: before
-// a channel it checks the claim, and its settle needs it.
+// The relay is down for two hours while several messages arrive: each is tried
+// again and again, always under the same messageId, and the pull queue holds
+// exactly one entry per message and device.
+func TestSharedNotificationRepeatsQueueOnePullEntry(t *testing.T) {
+	e, uc, mail := sharedNotifyScope(t)
+	p, relay := newNotifyPoller(t)
+	relay.status = http.StatusBadRequest // refused without the in-request retries' pauses
+	relay.set("token-a", true)
+	relay.set("token-b", true)
+	const messages = 5
+	for i := range messages {
+		id := fmt.Sprintf("m%d", i)
+		mail.due[id] = true
+		if err := p.recordNotifying(uc, state.Decision{MessageID: id, Status: "applied"}, imapadapter.Message{ID: id}, "", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	attempts := 1
+	for age := time.Duration(0); e.Int(t, `SELECT count(*) FROM kypost_user_state.pending_notifications`) > 0; attempts++ {
+		pause := notificationRetry(attempts)
+		if age += pause; age > notificationMaxAge+notificationRetryMax {
+			t.Fatal("still pending after its useful age")
+		}
+		for _, q := range []string{ // pause passes
+			`UPDATE kypost_user_state.pending_notifications SET lease_until = 0, created_at = created_at - $1::bigint`,
+			`UPDATE kypost_user_state.pull_notifications SET created_at = to_char((created_at::timestamptz - make_interval(secs => $1::bigint)) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')`,
+		} {
+			if _, err := e.Super.Exec(context.Background(), q, int64(pause/time.Second)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := p.resumePendingNotifications(context.Background(), uc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if attempts < 7 {
+		t.Fatalf("%d attempts in two hours", attempts)
+	}
+	for _, device := range []string{"dev-a", "dev-b"} {
+		got, cursor, err := uc.store.PullNotificationsAfterStrict(device, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, g := range got {
+			ids = append(ids, g.Data["messageId"])
+		}
+		slices.Sort(ids)
+		if !slices.Equal(ids, []string{"m0", "m1", "m2", "m3", "m4"}) || cursor != messages {
+			t.Fatalf("%s's pull queue holds %v (cursor %d), want one entry per message", device, ids, cursor)
+		}
+	}
+	relay.mu.Lock()
+	defer relay.mu.Unlock()
+	for _, r := range relay.sent {
+		if !mail.due[r.Data["messageId"]] {
+			t.Fatalf("a repeat went out under another messageId: %+v", r)
+		}
+	}
+}
+
+// A hosted message's first notification shows no subject (recordImportVerdict),
+// so its resend does not either, whatever the mailbox still stores.
+func TestSharedHostedResendShowsNoSubject(t *testing.T) {
+	e, uc, mail := sharedNotifyScope(t)
+	p, relay := newNotifyPoller(t)
+	p.SetOrgGate(denyOrgGate{})
+	uc.settings.ContentPreview = true
+	mail.due["m1"] = true
+	n := &state.PendingNotification{MessageID: "m1"}
+	if err := uc.store.RecordProcessedDecisionNotifying(nil, state.Decision{MessageID: "m1"}, n); err != nil {
+		t.Fatal(err)
+	}
+	expirePending(t, e)
+	if err := p.resumePendingNotifications(context.Background(), uc); err != nil {
+		t.Fatal(err)
+	}
+	relay.mu.Lock()
+	defer relay.mu.Unlock()
+	if len(relay.sent) != 2 || strings.Contains(fmt.Sprint(relay.sent), "read at send time") || strings.Contains(fmt.Sprint(relay.sent), "now@example.test") {
+		t.Fatalf("resent %+v, want two generic notifications", relay.sent)
+	}
+}
+
+// The web fanout asks before every subscription after the first, and on "no"
+// leaves the rest open. (netguard refuses a loopback push service, so whether
+// one was reached cannot be seen here; what is asked and left open can.)
+func TestWebPushStopsWhenNotKept(t *testing.T) {
+	store, err := state.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath, _ := writeVAPIDKeyFile(t)
+	var subs []state.NotificationSubscription
+	var keys []string
+	for i := range 4 {
+		sub := state.NotificationSubscription{Endpoint: fmt.Sprintf("https://127.0.0.1:1/%d", i)}
+		subs, keys = append(subs, sub), append(keys, WebPushKey(sub.Endpoint))
+	}
+	asked := 0
+	out, err := SendWebPushTo(context.Background(), store, subs, "public", keyPath, 60, []byte("{}"), func() bool {
+		asked++
+		return asked < 2
+	})
+	if err != nil || asked != 2 || !slices.Equal(out.Open, keys) || out.Failed != 4 {
+		t.Fatalf("asked %d times, outcome %+v, %v", asked, out, err)
+	}
+}
+
+// A sender whose claim was taken sends nothing more and writes nothing: it
+// checks the claim before every destination, and its settle needs it.
 func TestSharedNotificationStopsOnceItsClaimIsTaken(t *testing.T) {
 	e, uc, _ := sharedNotifyScope(t)
 	p, relay := newNotifyPoller(t)
@@ -243,7 +361,8 @@ func TestSharedNotificationStopsOnceItsClaimIsTaken(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	// Taken during the native fanout: the sender's settle is refused.
+	// Taken during the first device's send: the second device is left to the
+	// new holder, and the sender's settle is refused.
 	relay.mu.Lock()
 	relay.onSend = func(string) { take() }
 	relay.mu.Unlock()
@@ -252,6 +371,9 @@ func TestSharedNotificationStopsOnceItsClaimIsTaken(t *testing.T) {
 	}
 	if native, web, _, ok := pendingRow(t, e, "m1"); !ok || native != "NULL" || web != "NULL" {
 		t.Fatalf("a sender that lost its claim settled the new holder's row: native %q web %q found %v", native, web, ok)
+	}
+	if a, b := relay.seq.count("token-a"), relay.seq.count("token-b"); a != 1 || b != 0 {
+		t.Fatalf("sent to a %d times and b %d times after the claim was taken during a's send", a, b)
 	}
 	// Taken before it sends: no channel goes out.
 	relay.mu.Lock()

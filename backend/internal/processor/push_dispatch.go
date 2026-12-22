@@ -69,12 +69,13 @@ func SendWebPush(ctx context.Context, store *state.Store, publicKey, privateKeyP
 	if err != nil {
 		return WebPushOutcome{}, err
 	}
-	return SendWebPushTo(ctx, store, subs, publicKey, privateKeyPath, ttlSeconds, payloadBytes)
+	return SendWebPushTo(ctx, store, subs, publicKey, privateKeyPath, ttlSeconds, payloadBytes, nil)
 }
 
 // SendWebPushTo is SendWebPush to exactly subs (a caller-filtered subset of
-// store's subscriptions).
-func SendWebPushTo(ctx context.Context, store *state.Store, subs []state.NotificationSubscription, publicKey, privateKeyPath string, ttlSeconds int, payloadBytes []byte) (WebPushOutcome, error) {
+// store's subscriptions). keep, when not nil, is asked before each one after the
+// first: false stops the fanout and leaves the rest open.
+func SendWebPushTo(ctx context.Context, store *state.Store, subs []state.NotificationSubscription, publicKey, privateKeyPath string, ttlSeconds int, payloadBytes []byte, keep func() bool) (WebPushOutcome, error) {
 	if len(subs) == 0 {
 		return WebPushOutcome{}, nil
 	}
@@ -115,11 +116,11 @@ func SendWebPushTo(ctx context.Context, store *state.Store, subs []state.Notific
 	staleEndpoints := []string{}
 	var open []string
 	for i, sub := range subs {
-		// Budget spent (or shutdown): stop dialling. The rest are counted
+		// Budget spent (or shutdown, or no longer ours): stop dialling. The rest are counted
 		// failed because that is what they are — the notification did not
 		// reach them — and reporting them any other way would make an
 		// abandoned fanout look like a complete one.
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || i > 0 && keep != nil && !keep() {
 			failed += len(subs) - i
 			for _, rest := range subs[i:] {
 				open = append(open, WebPushKey(rest.Endpoint))
@@ -309,7 +310,7 @@ func SendNativePushToDevices(ctx context.Context, dispatcher *NativePushDispatch
 			deviceIDs = append(deviceIDs, id)
 		}
 	}
-	queueErr := store.EnqueuePullNotification(state.PullNotification{Title: message.Title, Body: message.Body, Data: message.Data, DeviceIDs: deviceIDs})
+	queueErr := store.EnqueuePullNotification(state.PullNotification{Title: message.Title, Body: message.Body, Data: message.Data, DeviceIDs: deviceIDs, Since: message.Since})
 	if store.NativeDeliveryMode() == state.DeliveryModePull {
 		if queueErr != nil {
 			return NativePushOutcome{Devices: len(devices), Queued: true, Open: deviceIDs}, queueErr
@@ -338,7 +339,7 @@ func SendNativePushToDevices(ctx context.Context, dispatcher *NativePushDispatch
 		}
 	}
 	for i, device := range devices {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || i > 0 && message.Keep != nil && !message.Keep() {
 			failed += len(devices) - i
 			for _, rest := range devices[i:] {
 				reopen(rest)

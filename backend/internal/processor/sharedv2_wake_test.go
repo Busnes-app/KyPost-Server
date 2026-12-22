@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
@@ -33,7 +34,7 @@ type wakeFake struct {
 
 func (f *wakeFake) wake(t *testing.T) (*sharedWake, *bytes.Buffer) {
 	var logs bytes.Buffer
-	w := newSharedWake(slog.New(slog.NewTextHandler(&logs, nil)), func(_ context.Context, m mailbox.MailboxRef) (bool, error) {
+	w := newSharedWake(slog.New(slog.NewTextHandler(&logs, nil)), 4, func(_ context.Context, m mailbox.MailboxRef) (bool, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.visits = append(f.visits, m.Mailbox+"@"+time.Since(f.start).String())
@@ -276,63 +277,100 @@ func TestSharedWakeSharesBetweenOrganisations(t *testing.T) {
 	})
 }
 
-// A backlog of 5,000 unsettled mailboxes across 20 organisations, with new
-// ones arriving faster than they can be passed, so the walk never reaches the
-// end of the set: every backlog row, one skipped while backing off included,
-// gets its turn within the backlog's own pass time plus one restart of the
-// walk (here 5,000 × 10 ms / 4 workers + 10 s = 22.5 s), not after the stream
-// ends.
-func TestSharedWakeBacklogDoesNotStarveOldRows(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := &wakeFake{start: time.Now()}
-		for i := range 5000 {
-			f.unsettled = append(f.unsettled, mailbox.DirtyMailbox{MailboxRef: mailbox.MailboxRef{Org: fmt.Sprintf("o%02d", i%20), Mailbox: fmt.Sprintf("old%04d", i)}, Seq: int64(i + 1)})
-		}
-		w, _ := f.wake(t)
-		process := w.process
-		failed := map[string]bool{}
-		w.process = func(ctx context.Context, m mailbox.MailboxRef) (bool, error) {
-			time.Sleep(10 * time.Millisecond)
-			// Every 100th old row fails its first pass: it backs off while
-			// the walk moves on, and only a restart of the walk comes back to it.
-			if i, err := strconv.Atoi(strings.TrimPrefix(m.Mailbox, "old")); err == nil && i%100 == 99 {
-				f.mu.Lock()
-				first := !failed[m.Mailbox]
-				failed[m.Mailbox] = true
-				f.mu.Unlock()
-				if first {
-					return false, nil
-				}
-			}
-			return process(ctx, m)
-		}
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		streamed := make(chan struct{})
-		go func() { // 500 new mailboxes a second, more than the 400 passes a second
-			defer close(streamed)
-			seq := int64(5000)
-			for i := 0; ctx.Err() == nil; i++ {
-				time.Sleep(2 * time.Millisecond)
-				seq++
-				f.mu.Lock()
-				f.unsettled = append(f.unsettled, mailbox.DirtyMailbox{MailboxRef: mailbox.MailboxRef{Org: fmt.Sprintf("o%02d", i%20), Mailbox: fmt.Sprintf("new%06d", i)}, Seq: seq})
-				f.mu.Unlock()
-			}
-		}()
-		bound := 5000*10*time.Millisecond/wakeWorkers + wakeRestart
-		runWake(w, bound)
-		cancel()
-		<-streamed
-		visits, _ := f.snapshot()
-		passed := map[string]bool{}
-		for _, v := range visits {
-			passed[strings.SplitN(v, "@", 2)[0]] = true
-		}
-		for i := range 5000 {
-			if m := fmt.Sprintf("old%04d", i); !passed[m] {
-				t.Fatalf("backlog row %s not passed within %v (%d passes in all)", m, bound, len(visits))
+// A backlog spread evenly over its organisations drains in unsettled mailboxes
+// × time per pass / workers; a row that fails once waits for its backoff and at
+// most one restart of the walk more (spec §3.2). That holds however fast new
+// mail arrives: here it arrives faster than it can be passed, so the walk never
+// reaches the end of the set. The pass times are
+// simulated (fake clock): this proves the formula, not how long a real pass
+// takes. The last case is the one the cutover needs, 5,000 in under a minute.
+func TestSharedWakeBacklogDrainsAtTheFormula(t *testing.T) {
+	for _, c := range []struct {
+		n, workers int
+		pass       time.Duration
+		drain      time.Duration // the spec's table
+	}{
+		{1000, 4, 50 * time.Millisecond, 12500 * time.Millisecond},
+		{1000, 4, 200 * time.Millisecond, 50 * time.Second},
+		{5000, 4, 50 * time.Millisecond, 62500 * time.Millisecond},
+		{5000, 4, 200 * time.Millisecond, 250 * time.Second},
+		{5000, 22, 200 * time.Millisecond, 46 * time.Second},
+	} {
+		t.Run(fmt.Sprintf("%d at %v on %d", c.n, c.pass, c.workers), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { wakeBacklog(t, c.n, c.workers, c.pass, c.drain) })
+		})
+	}
+}
+
+func wakeBacklog(t *testing.T, n, workers int, pass, drain time.Duration) {
+	f := &wakeFake{start: time.Now()}
+	for i := range n {
+		f.unsettled = append(f.unsettled, mailbox.DirtyMailbox{MailboxRef: mailbox.MailboxRef{Org: fmt.Sprintf("o%02d", i%20), Mailbox: fmt.Sprintf("old%04d", i)}, Seq: int64(i + 1)})
+	}
+	w, _ := f.wake(t)
+	w.workers = workers
+	process := w.process
+	failed := map[string]bool{}
+	w.process = func(ctx context.Context, m mailbox.MailboxRef) (bool, error) {
+		time.Sleep(pass)
+		// Every 101st old row (so not all in one organisation) fails its first
+		// pass: it backs off while the walk moves on, and only a restart of the
+		// walk comes back to it.
+		if i, err := strconv.Atoi(strings.TrimPrefix(m.Mailbox, "old")); err == nil && i%101 == 100 {
+			f.mu.Lock()
+			first := !failed[m.Mailbox]
+			failed[m.Mailbox] = true
+			f.mu.Unlock()
+			if first {
+				return false, nil
 			}
 		}
-	})
+		return process(ctx, m)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	streamed := make(chan struct{})
+	go func() { // a fifth more new mailboxes than can be passed
+		defer close(streamed)
+		seq := int64(n)
+		for i := 0; ctx.Err() == nil; i++ {
+			time.Sleep(pass * 5 / 6 / time.Duration(workers))
+			seq++
+			f.mu.Lock()
+			f.unsettled = append(f.unsettled, mailbox.DirtyMailbox{MailboxRef: mailbox.MailboxRef{Org: fmt.Sprintf("o%02d", i%20), Mailbox: fmt.Sprintf("new%06d", i)}, Seq: seq})
+			f.mu.Unlock()
+		}
+	}()
+	bound := drain + drain/50 + backoffFor(1, wakeMailboxMax) + wakeRestart // a fiftieth for the second passes
+	runWake(w, bound)
+	cancel()
+	<-streamed
+	visits, _ := f.snapshot()
+	passed := map[string]bool{}
+	for _, v := range visits {
+		passed[strings.SplitN(v, "@", 2)[0]] = true
+	}
+	for i := range n {
+		if m := fmt.Sprintf("old%04d", i); !passed[m] {
+			t.Fatalf("backlog row %s not passed within %v (%d passes in all)", m, bound, len(visits))
+		}
+	}
+}
+
+// The worker count follows the connection pool and is refused beyond the half
+// of it that transactions may hold.
+func TestWakeWorkerCount(t *testing.T) {
+	for _, c := range []struct {
+		pool, set string
+		want      int // 0: refused
+	}{
+		{"", "", 4}, {"4", "", 2}, {"88", "", 22}, {"1000", "", 32},
+		{"44", "22", 22}, {"", "1", 1}, {"", "9", 0}, {"", "0", 0}, {"", "four", 0}, {"3", "", 0},
+	} {
+		t.Setenv(dbbackend.EnvPoolSize, c.pool)
+		t.Setenv(EnvWakeWorkers, c.set)
+		if n, err := wakeWorkerCount(); n != c.want || (err != nil) != (c.want == 0) {
+			t.Errorf("pool %q, workers %q: %d, %v; want %d", c.pool, c.set, n, err, c.want)
+		}
+	}
 }

@@ -34,6 +34,9 @@ type PendingNotification struct {
 	PGP             bool
 	Attempts        int           // sends so far, this one included
 	Age             time.Duration // since it was recorded, by the database clock
+	// Since is set on a repeat: when it was recorded, on this host's clock and
+	// a minute early, since another host's clock may have dated its pull entry.
+	Since time.Time
 	// Claim is this holder's token; empty when the row was already pending
 	// (someone else's), so this holder must not send it.
 	Claim string
@@ -120,6 +123,7 @@ func (s *Store) ClaimPendingNotifications(limit int) ([]PendingNotification, err
 				return err
 			}
 			n.Age, n.Claim = time.Duration(age)*time.Second, claim
+			n.Since = time.Now().Add(-n.Age - time.Minute)
 			out = append(out, n)
 			n.OpenWeb, n.OpenNative = nil, nil
 			return nil

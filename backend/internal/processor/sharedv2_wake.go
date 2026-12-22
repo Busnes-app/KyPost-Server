@@ -2,11 +2,14 @@ package processor
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"os"
 	"strconv"
 	"sync"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
@@ -31,8 +34,8 @@ import (
 // set the lister waits wakeTick before the next walk. A separate
 // safety-net pass visits every mailbox (all) with one worker, paced so a full
 // pass takes safetyNetPass, and never settles. No runtime path runs it until
-// the cutover (PR 5), which injects process (the mailbox pass) and all (the
-// cell's mailboxes).
+// the cutover (PR 5), which injects workers, process (the mailbox pass) and all
+// (the cell's mailboxes).
 type sharedWake struct {
 	// process runs one pass over a mailbox; clean is false when it left
 	// work for later (a deferred or failed message, a held checkpoint).
@@ -40,6 +43,8 @@ type sharedWake struct {
 	// all lists the cell's mailboxes after the keyset after, ordered.
 	all func(ctx context.Context, after mailbox.MailboxRef, limit int) ([]mailbox.MailboxRef, error)
 	log *slog.Logger
+	// workers is how many mailboxes are passed at once (wakeWorkerCount).
+	workers int
 
 	// The database calls, replaced in tests.
 	unsettled func(ctx context.Context, after mailbox.DirtyMailbox, limit int) ([]mailbox.DirtyMailbox, error)
@@ -67,8 +72,7 @@ type wakeBackoff struct {
 const (
 	wakeTick         = 2500 * time.Millisecond // the pause when nothing is due
 	wakeRestart      = 10 * time.Second        // the walk starts again from the oldest row at least this often
-	wakeWorkers      = 4
-	wakePage         = 1000 // sys_unsettled_mailboxes' own cap
+	wakePage         = 1000                    // sys_unsettled_mailboxes' own cap
 	wakeListMax      = time.Minute
 	wakeMailboxMax   = 5 * time.Minute
 	safetyNetPass    = 5 * time.Hour // spec: a full pass within 6 h
@@ -77,9 +81,33 @@ const (
 	safetyNetPaceMax = time.Minute
 )
 
-func newSharedWake(log *slog.Logger, process func(context.Context, mailbox.MailboxRef) (bool, error),
+// EnvWakeWorkers sets how many mailboxes the wake loop passes at once.
+const EnvWakeWorkers = "KYPOST_WAKE_WORKERS"
+
+// wakeWorkerCount is KYPOST_WAKE_WORKERS: a quarter of the connection pool by
+// default (from 2 to 32; 4 for the default pool of 16), and at most half of it,
+// the share transactions may hold (pgdialect's txSlots), so more could only
+// wait. It alone sets how fast a backlog drains: unsettled mailboxes × time per
+// pass / workers (spec §3.2).
+func wakeWorkerCount() (int, error) {
+	pool, err := dbbackend.PoolSize()
+	if err != nil {
+		return 0, err
+	}
+	raw := os.Getenv(EnvWakeWorkers)
+	if raw == "" {
+		return min(max(pool/4, 2), 32), nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > pool/2 {
+		return 0, fmt.Errorf("%s must be a whole number from 1 to %d, half of %s", EnvWakeWorkers, pool/2, dbbackend.EnvPoolSize)
+	}
+	return n, nil
+}
+
+func newSharedWake(log *slog.Logger, workers int, process func(context.Context, mailbox.MailboxRef) (bool, error),
 	all func(context.Context, mailbox.MailboxRef, int) ([]mailbox.MailboxRef, error)) *sharedWake {
-	return &sharedWake{process: process, all: all, log: log, restart: wakeRestart,
+	return &sharedWake{process: process, all: all, log: log, workers: workers, restart: wakeRestart,
 		unsettled: mailbox.UnsettledMailboxesShared, snoozes: state.DueSnoozesShared, settle: mailbox.SettleDirtyShared,
 		work: make(chan wakeItem), inflight: map[mailbox.MailboxRef]bool{}, backoff: map[mailbox.MailboxRef]wakeBackoff{}}
 }
@@ -108,7 +136,7 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 // run drives the lister, the workers and the safety net until ctx ends, then
 // waits for every pass it started.
 func (w *sharedWake) run(ctx context.Context) {
-	for range wakeWorkers {
+	for range w.workers {
 		w.wg.Add(1)
 		go func() {
 			defer w.wg.Done()

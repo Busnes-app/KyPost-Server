@@ -9,6 +9,7 @@ import (
 	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
@@ -16,8 +17,8 @@ import (
 // between a message's decision and its push (KyPost database redesign Part B,
 // spec §3.2 item 3). On the shared layout the decision and the pending
 // notification commit together (state.RecordProcessedDecisionNotifying), then
-// the web and native channels are sent side by side, each only after checking
-// the claim still holds, each to the destinations still open. Every
+// the web and native channels are sent side by side, each to the destinations
+// still open, checking before every destination that the claim still holds. Every
 // destination ends delivered, gone (removed by the push helpers), or still
 // open; open ones are tried again after notificationRetry, until none is left
 // or the notification is notificationMaxAge old. A pass over the mailbox first
@@ -110,36 +111,41 @@ func (p *Poller) notify(uc userCtx, n *state.PendingNotification, msg imapadapte
 }
 
 // sendPending sends n (showing msg) on both channels side by side, each to
-// its destinations still open and only while n's claim holds, then settles
-// it: deleted when nothing is left, else kept for notificationRetry. Once the
-// claim is lost it stops and writes nothing: the new holder sends it.
+// its destinations still open and only while n's claim holds (checked, and its
+// lease renewed, before each one), then settles it: deleted when nothing is
+// left, else kept for notificationRetry. Once the claim is lost it stops and
+// writes nothing: the new holder sends it. What no check can close is a
+// destination reached but not yet settled when the worker dies: it is sent
+// again, and its receiver recognises the repeat by the tag or messageId.
 func (p *Poller) sendPending(uc userCtx, n *state.PendingNotification, msg imapadapter.Message) {
 	var lost atomic.Bool
-	channel := func(open []string, send func(only []string) []string) []string {
-		if open != nil && len(open) == 0 {
-			return open
-		}
+	keep := func() bool {
 		held, err := uc.store.HoldPendingNotification(n)
 		if err != nil {
-			p.log.Error("cannot check a notification's claim; that channel waits for the next attempt", "user_id", uc.id, "message_id", n.MessageID, "error", err.Error())
-			return open
+			p.log.Error("cannot check a notification's claim; its remaining destinations wait for the next attempt", "user_id", uc.id, "message_id", n.MessageID, "error", err.Error())
+			return false
 		}
 		if !held {
 			lost.Store(true)
+		}
+		return held
+	}
+	channel := func(open []string, send func(pushTo) []string) []string {
+		if open != nil && len(open) == 0 || !keep() {
 			return open
 		}
-		return send(open)
+		return send(pushTo{only: open, keep: keep, since: n.Since})
 	}
 	var openWeb, openNative []string
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		openWeb = channel(n.OpenWeb, func(only []string) []string { return p.webPushTo(uc, msg, n.Label, n.Keywords, only) })
+		openWeb = channel(n.OpenWeb, func(to pushTo) []string { return p.webPushTo(uc, msg, n.Label, n.Keywords, to) })
 	}()
 	go func() {
 		defer wg.Done()
-		openNative = channel(n.OpenNative, func(only []string) []string { return p.nativePushTo(uc, msg, n.Label, n.Keywords, only) })
+		openNative = channel(n.OpenNative, func(to pushTo) []string { return p.nativePushTo(uc, msg, n.Label, n.Keywords, to) })
 	}()
 	wg.Wait()
 	if lost.Load() {
@@ -185,6 +191,9 @@ func (p *Poller) resumePendingNotifications(ctx context.Context, uc userCtx) err
 		if due {
 			if msg, due, err = reader.NotifyMessage(ctx, n.MessageID); err != nil {
 				return err
+			}
+			if p.orgGate != nil { // hosted mail shows no subject, as its first send (recordImportVerdict)
+				msg.Subject, msg.PGPEncrypted = pgpmail.OuterPlaceholderSubject, true
 			}
 		}
 		if !due {

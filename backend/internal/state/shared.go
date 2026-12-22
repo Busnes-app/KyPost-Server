@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -407,8 +408,19 @@ func (s *Store) redactPullNotificationsShared(messageRef, title, body string, pa
 	})
 }
 
-func (s *Store) enqueuePullShared(n PullNotification, data, deviceIDs string) error {
-	return s.stx(context.Background(), false, false, func(ctx context.Context, tx pgx.Tx) error {
+func (s *Store) enqueuePullShared(n PullNotification, data string) error {
+	return s.stx(context.Background(), false, true, func(ctx context.Context, tx pgx.Tx) error {
+		if !n.Since.IsZero() {
+			left, err := s.unqueuedShared(ctx, tx, n)
+			if err != nil || len(left) == 0 {
+				return err
+			}
+			n.DeviceIDs = left
+		}
+		deviceIDs, err := pullDeviceIDs(n.DeviceIDs)
+		if err != nil {
+			return err
+		}
 		var seq int64
 		if err := tx.QueryRow(ctx, `UPDATE kypost_user_state.scopes SET pull_seq = pull_seq + 1
  WHERE org_id = $1 AND scope_id = $2 RETURNING pull_seq`, s.org(), s.sid()).Scan(&seq); err != nil {
@@ -418,10 +430,44 @@ func (s *Store) enqueuePullShared(n PullNotification, data, deviceIDs string) er
  VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, s.org(), s.sid(), seq, n.Title, n.Body, data, n.CreatedAt, deviceIDs); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `DELETE FROM kypost_user_state.pull_notifications WHERE org_id = $1 AND scope_id = $2 AND seq <= $3`,
+		_, err = tx.Exec(ctx, `DELETE FROM kypost_user_state.pull_notifications WHERE org_id = $1 AND scope_id = $2 AND seq <= $3`,
 			s.org(), s.sid(), seq-maxPullNotifications)
 		return err
 	})
+}
+
+// unqueuedShared is which of n.DeviceIDs a repeat of n still has to be queued
+// for: those without an entry for its message made since n.Since (an older one
+// is an earlier notification: a woken snooze notifies again). None when the
+// queue is full of entries made since then, because n's own entry would
+// already have been trimmed, and adding it again would push out one of theirs.
+func (s *Store) unqueuedShared(ctx context.Context, tx pgx.Tx, n PullNotification) ([]string, error) {
+	rows, err := tx.Query(ctx, `SELECT data, device_ids FROM kypost_user_state.pull_notifications
+ WHERE org_id = $1 AND scope_id = $2 AND created_at >= $3`, s.org(), s.sid(), n.Since.UTC().Format(time.RFC3339))
+	if err != nil {
+		return nil, err
+	}
+	type entry struct{ Data, DeviceIDs string }
+	since, err := pgx.CollectRows(rows, pgx.RowToStructByPos[entry])
+	if err != nil || len(since) >= maxPullNotifications {
+		return nil, err
+	}
+	left := slices.Clone(n.DeviceIDs)
+	for _, e := range since {
+		var data map[string]string
+		if json.Unmarshal([]byte(e.Data), &data) != nil || data["messageId"] != n.Data["messageId"] || data["mailbox"] != n.Data["mailbox"] {
+			continue
+		}
+		var ids []string
+		if e.DeviceIDs == "" {
+			return nil, nil // queued for every device
+		}
+		if err := json.Unmarshal([]byte(e.DeviceIDs), &ids); err != nil {
+			return nil, err
+		}
+		left = slices.DeleteFunc(left, func(id string) bool { return slices.Contains(ids, id) })
+	}
+	return left, nil
 }
 
 // pullRow is one stored pull notification before decoding.

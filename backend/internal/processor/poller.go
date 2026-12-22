@@ -2118,14 +2118,22 @@ func (p *Poller) applyFilterRules(ctx context.Context, uc userCtx, msg imapadapt
 }
 
 func (p *Poller) maybeSendPushNotification(uc userCtx, msg imapadapter.Message, selectedLabel string, messageKeywords []string) {
-	p.webPushTo(uc, msg, selectedLabel, messageKeywords, nil)
+	p.webPushTo(uc, msg, selectedLabel, messageKeywords, pushTo{})
 }
 
-// webPushTo sends msg's web push to the user's subscriptions named in only
-// (WebPushKey), or to every one when only is nil, and returns the keys still
+// pushTo narrows one channel's send of a pending notification (sendPending);
+// the zero value sends once to every destination.
+type pushTo struct {
+	only  []string    // the destinations still open; nil is every one
+	keep  func() bool // asked between destinations: false stops, leaving the rest open
+	since time.Time   // a repeat (state.PendingNotification.Since)
+}
+
+// webPushTo sends msg's web push to the user's subscriptions named in to.only
+// (WebPushKey), or to every one when it is nil, and returns the keys still
 // to reach: empty when nothing is left (sent, gone, or nothing to send), nil
 // when the subscriptions could not be listed (every one is still open).
-func (p *Poller) webPushTo(uc userCtx, msg imapadapter.Message, selectedLabel string, messageKeywords []string, only []string) []string {
+func (p *Poller) webPushTo(uc userCtx, msg imapadapter.Message, selectedLabel string, messageKeywords []string, to pushTo) []string {
 	done := []string{}
 	cfg := p.currentConfig()
 	if !shouldSendNotification(uc.settings, selectedLabel, messageKeywords) {
@@ -2144,8 +2152,10 @@ func (p *Poller) webPushTo(uc userCtx, msg imapadapter.Message, selectedLabel st
 		p.log.Error("failed to list notification subscriptions", "user_id", uc.id, "error", err.Error())
 		return nil
 	}
-	if only != nil {
-		subs = slices.DeleteFunc(subs, func(sub state.NotificationSubscription) bool { return !slices.Contains(only, WebPushKey(sub.Endpoint)) })
+	if to.only != nil {
+		subs = slices.DeleteFunc(subs, func(sub state.NotificationSubscription) bool {
+			return !slices.Contains(to.only, WebPushKey(sub.Endpoint))
+		})
 	}
 	if len(subs) == 0 {
 		p.log.Info(
@@ -2210,7 +2220,7 @@ func (p *Poller) webPushTo(uc userCtx, msg imapadapter.Message, selectedLabel st
 		return done
 	}
 
-	outcome, err := SendWebPushTo(p.lifetimeCtx(), uc.primaryStore(), subs, publicKey, privateKeyPath, 300, payloadBytes)
+	outcome, err := SendWebPushTo(p.lifetimeCtx(), uc.primaryStore(), subs, publicKey, privateKeyPath, 300, payloadBytes, to.keep)
 	if err != nil {
 		p.log.Error("failed to load notification private key", "error", err.Error())
 		return keys
@@ -2232,12 +2242,12 @@ func (p *Poller) webPushTo(uc userCtx, msg imapadapter.Message, selectedLabel st
 }
 
 func (p *Poller) maybeSendNativePushNotification(uc userCtx, msg imapadapter.Message, selectedLabel string, messageKeywords []string) {
-	p.nativePushTo(uc, msg, selectedLabel, messageKeywords, nil)
+	p.nativePushTo(uc, msg, selectedLabel, messageKeywords, pushTo{})
 }
 
 // nativePushTo is webPushTo for the native channel: the devices named in
-// only (device ID), or every one when only is nil.
-func (p *Poller) nativePushTo(uc userCtx, msg imapadapter.Message, selectedLabel string, messageKeywords []string, only []string) []string {
+// to.only (device ID), or every one when it is nil.
+func (p *Poller) nativePushTo(uc userCtx, msg imapadapter.Message, selectedLabel string, messageKeywords []string, to pushTo) []string {
 	done := []string{}
 	if !shouldSendNotification(uc.settings, selectedLabel, messageKeywords) {
 		return done
@@ -2248,8 +2258,8 @@ func (p *Poller) nativePushTo(uc userCtx, msg imapadapter.Message, selectedLabel
 		p.log.Error("failed to list native devices", "user_id", uc.id, "error", err.Error())
 		return nil
 	}
-	if only != nil {
-		devices = slices.DeleteFunc(devices, func(d state.NativeDevice) bool { return !slices.Contains(only, strings.TrimSpace(d.DeviceID)) })
+	if to.only != nil {
+		devices = slices.DeleteFunc(devices, func(d state.NativeDevice) bool { return !slices.Contains(to.only, strings.TrimSpace(d.DeviceID)) })
 	}
 	if len(devices) == 0 {
 		return done
@@ -2272,7 +2282,7 @@ func (p *Poller) nativePushTo(uc userCtx, msg imapadapter.Message, selectedLabel
 	// title/body are duplicated into data so a mobile client that renders its
 	// own notification from the data payload shows the sender and subject
 	// instead of a generic fallback.
-	notification := NativePushMessage{Title: title, Body: body, Data: data, Org: uc.kycalOrg}
+	notification := NativePushMessage{Title: title, Body: body, Data: data, Org: uc.kycalOrg, Since: to.since, Keep: to.keep}
 
 	outcome, err := SendNativePushToDevices(p.lifetimeCtx(), p.nativePushDispatcher, p.health, uc.primaryStore(), devices, notification, func(device state.NativeDevice, platform string, sendErr error) {
 		// This fires only after sendWithRetry has spent its attempts — transient
