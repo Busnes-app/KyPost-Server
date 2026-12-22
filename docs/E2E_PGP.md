@@ -101,7 +101,10 @@ The unwrapped key lives in module memory for the life of the page and is
 never written to `localStorage` or `sessionStorage` — both survive a tab
 close and are readable by any script that achieves XSS, which is exactly what
 this protects against. A reload means re-entering the password. There is a
-test asserting nothing lands in either store.
+test asserting nothing lands in either store. The key is dropped when the
+session ends or another account signs in in the tab, counts only for the
+account and fingerprint it was opened for, and work under way when it is
+dropped is thrown away. An outage keeps it.
 
 ### SSO-only accounts
 
@@ -655,11 +658,11 @@ ordinary, unencrypted mail stays readable there, so that provider and the accoun
 other mail apps can read it (owner, 2026-12-22). The Sent copy of a message sent
 encrypted is filed encrypted, or not at all.
 
-Drafts filed there follow the account, not the message. With client protection only a
-draft the client encrypted is accepted; a plaintext one is refused (409). Without it a
-draft is filed as written. The draft request does not say that Encrypt is ticked, so a
-draft of a message meant to be encrypted can be readable there too: the web app saves
-it that way, while the Android app refuses to.
+Drafts filed there follow the same rules as KyPost's own. With client protection only
+a draft the client encrypted is accepted; a plaintext one is refused (409). Without it
+a draft is filed as written, except one marked Encrypt (`encrypt: true` in the request)
+that is not encrypted: it is refused for every account. A client that does not send the
+field yet must refuse such a draft itself.
 
 ## Status
 
@@ -1263,17 +1266,35 @@ when it cannot be decrypted, and when its ciphertext is over 2 MiB (main-thread
 cost) until the reader opens it. Sorting and server search still use the
 outer fields. The compose autosave snapshot in `sessionStorage`
 is sealed to the same key while the vault is unlocked; with the vault locked
-nothing is written, and after a reload the snapshot waits for an unlock
-before it is restored. Accounts with no PGP identity keep a plaintext
-snapshot, since there is no key to seal to. Until the PGP bootstrap has
+nothing is written until the unlock, which stores the open message at once,
+and after a reload the snapshot waits for an unlock before it is restored.
+Closing the window never drops text that cannot be stored (key locked or not
+loaded yet, a failed seal): the window stays open, says why, and offers to
+unlock the key or to close and lose the text.
+
+**Accounts with no key of their own keep a readable snapshot, also of a
+message marked Encrypt**, since there is no key to seal to. It is in that
+browser tab's `sessionStorage` only, never on the server, and goes when the
+message is sent, saved or discarded, when the tab closes, at sign-out, when
+another account signs in, or after 24 hours. When such an account gets its own
+key, that snapshot is sealed at the first unlock and is not restored before
+it; until then its text stays readable there. Until the PGP bootstrap has
 answered, the browser neither saves a draft nor writes a snapshot: an
 unloaded or failed bootstrap must not read as "not client custody". The
 server backstops this: a plaintext draft from a client-custody account is
 refused with the same 409 `clientSideNeeded` shape as a plaintext send, so
 a regressed or native client cannot put cleartext in that account's Drafts.
 Native clients on a client-custody account therefore have to encrypt drafts
-on device, the way they already encrypt sends; accounts in any other state
-keep plaintext drafts, and the native gap is tracked per client.
+on device, the way they already encrypt sends. Accounts in any other state
+keep plaintext drafts, except of a message marked Encrypt: a client sends
+`encrypt: true` with the draft, and one that is not already encrypted is
+refused for every account with 409 `code: "encrypted_draft_required"`. The
+copy a held or scheduled send returns to Drafts follows the same rule and
+answers with the same code. The browser does not send such a draft: it keeps
+the message open and offers **Set up a key** and **Turn off Encrypt**. The
+autosave snapshot records the Encrypt choice, so a reload keeps the rule.
+A sign-in deletes the snapshots every other account left in that tab, and an
+open message whose session expired returns only to the account that wrote it.
 
 Because the default *key-custody mode* (`client`) is unchanged, offering this
 choice was safe to ship incrementally: existing installs keep generating

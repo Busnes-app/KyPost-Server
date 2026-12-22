@@ -47,7 +47,7 @@ vi.mock("../lib/pgpSession", () => ({
   pgpSessionState: () => ({ bootstrap: { keyring: { materialGeneration: 1 } } }),
   subscribePGPSession: () => () => {}
 }));
-vi.mock("../lib/keyVault", () => ({ isUnlocked: () => true }));
+vi.mock("../lib/keyVault", () => ({ isUnlocked: () => true, keySession: () => () => {} }));
 
 const buildEncryptedDeliveries = vi.fn(async (_envelope: { date?: Date }) => [{ recipients: ["bob@example.com"], ciphertext: "wire" }]);
 const buildEncryptedDraft = vi.fn(async (_envelope: { date?: Date }) => "draft-ciphertext");

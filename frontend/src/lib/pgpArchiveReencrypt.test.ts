@@ -7,7 +7,8 @@ import {
   listPGPReencryptCandidates,
   replacePGPReencryptedMessage
 } from "../api/pgpReencrypt";
-import { lock, unlockWithArmoredKey } from "./keyVault";
+import { lock } from "./keyVault";
+import { acceptCommittedPGPKey } from "./pgpSession";
 import {
   getArchiveReencryptState,
   resetArchiveReencryptState,
@@ -96,7 +97,7 @@ async function inspectOuterPackets(armored: string): Promise<{ pkeskVersions: nu
 
 it("re-encrypts paginated unsigned and inline-signed v4 archive mail to v6 while preserving inner signatures", async () => {
   const engine = await pgpEngine();
-  unlockWithArmoredKey(ringPlaintext);
+  acceptCommittedPGPKey(ringPlaintext, bootstrap);
 
   const unsignedV4 = await engine.encrypt({
     text: "Unsigned archive message",
@@ -193,7 +194,7 @@ it("re-encrypts paginated unsigned and inline-signed v4 archive mail to v6 while
 
 it("retries once on CAS 409 conflict and skips foreign-key messages without aborting the run", async () => {
   const engine = await pgpEngine();
-  unlockWithArmoredKey(ringPlaintext);
+  acceptCommittedPGPKey(ringPlaintext, bootstrap);
 
   const ownV4 = await engine.encrypt({
     text: "Own message after CAS retry",
@@ -230,7 +231,7 @@ it("retries once on CAS 409 conflict and skips foreign-key messages without abor
 
 it("reports incomplete instead of done when server rejects a replacement with HTTP 400", async () => {
   const engine = await pgpEngine();
-  unlockWithArmoredKey(ringPlaintext);
+  acceptCommittedPGPKey(ringPlaintext, bootstrap);
 
   const ownV4 = await engine.encrypt({
     text: "Message whose replacement is rejected",
@@ -259,7 +260,7 @@ it("reports incomplete instead of done when server rejects a replacement with HT
 
 it("pauses immediately when the vault locks mid-run", async () => {
   const engine = await pgpEngine();
-  unlockWithArmoredKey(ringPlaintext);
+  acceptCommittedPGPKey(ringPlaintext, bootstrap);
 
   const msg = await engine.encrypt({ text: "Message 1", encryptionKeys: [v4.armoredPublicKey] });
 
@@ -291,7 +292,7 @@ it("pauses immediately when the vault locks mid-run", async () => {
 });
 
 it("does not run when v6Ready is false and pauses when server v6Fingerprint disagrees with local ring", async () => {
-  unlockWithArmoredKey(ringPlaintext);
+  acceptCommittedPGPKey(ringPlaintext, bootstrap);
 
   // 1. Not v6Ready -> stays idle, makes zero API calls.
   await startArchiveReencrypt({ bootstrap: { ...bootstrap, v6Ready: false }, delayMs: 0 });
@@ -311,7 +312,7 @@ it("does not run when v6Ready is false and pauses when server v6Fingerprint disa
 
 it("persists continuation cursor when maxPages is reached and resumes from it on the next run", async () => {
   const engine = await pgpEngine();
-  unlockWithArmoredKey(ringPlaintext);
+  acceptCommittedPGPKey(ringPlaintext, bootstrap);
 
   const msg = await engine.encrypt({ text: "Deep archive message", encryptionKeys: [v4.armoredPublicKey] });
 
@@ -353,7 +354,7 @@ it("persists continuation cursor when maxPages is reached and resumes from it on
 });
 
 it("prevents overlapping concurrent runs started while initialization is in flight", async () => {
-  unlockWithArmoredKey(ringPlaintext);
+  acceptCommittedPGPKey(ringPlaintext, bootstrap);
 
   vi.mocked(listPGPReencryptCandidates).mockResolvedValue({
     candidates: [],
@@ -374,7 +375,7 @@ it("prevents overlapping concurrent runs started while initialization is in flig
 
 it("carries unresolved failures across maxPages continuations instead of falsely reporting done", async () => {
   const engine = await pgpEngine();
-  unlockWithArmoredKey(ringPlaintext);
+  acceptCommittedPGPKey(ringPlaintext, bootstrap);
 
   const msg = await engine.encrypt({ text: "Page 2 message", encryptionKeys: [v4.armoredPublicKey] });
 

@@ -1242,6 +1242,13 @@ func (s *Server) serveDraftSave(w http.ResponseWriter, r *http.Request, mailClie
 		return
 	}
 
+	// Marked Encrypt but not encrypted: never stored readable, whoever holds the
+	// key. A request without the field is judged on custody alone, below.
+	if req.Encrypt {
+		writeEncryptedDraftRequired(w, "this draft is marked Encrypt but is not encrypted, so it was not saved; set up a PGP key of your own or turn off Encrypt")
+		return
+	}
+
 	// A client-custody account never gets a plaintext draft, whatever the
 	// client asked for: the browser encrypts its own, and a native client
 	// holding the device key must do the same. Same refusal shape as send.
