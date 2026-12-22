@@ -155,9 +155,15 @@ The event ID is `kypost-inbound-` plus a hash of the account, mailbox and
 message ID, so a message seen again is the same event. KyCalendar answers
 200 `{"outcome":"applied"|"pending"|"ignored"|"duplicate"}`, 422
 `unverified_sender`/`bad_itip`, 404 `no_user`, 429 `rate_limited`, 401
-`bad_signature`. A 429, 5xx or network failure is retried on the user's
-next poll ticks, at most three attempts in all, then dropped; retries live
-in memory, so a restart drops them. KyCalendar's errors never fail the
+`bad_signature`. A 429, 5xx (such as KyCalendar's 503 while its own copy
+of the account is out of date) or network failure is retried at the user's
+poll ticks after pauses from 1 minute doubling to 30 minutes, for 6 hours
+from the first attempt, then dropped with an error log; the message stays in
+the mailbox with its RSVP card. Retries live in memory: at most 16 per user and
+256 (8 MiB) across users, expired ones of every user dropped on each pass, and a
+retry for an account linked anew since is dropped, never posted under the old
+identity; each drop is logged with its reason. A restart drops them. This holds
+for self-hosted installs too. KyCalendar's errors never fail the
 message, and the logs carry IDs only.
 
 ### Provenance

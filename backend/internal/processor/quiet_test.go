@@ -8,7 +8,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,6 +19,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/health"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -58,6 +61,88 @@ func TestQuietMailboxSkippedUntilItChanges(t *testing.T) {
 	p.quietMu.Unlock()
 	if n := polled(p.tick); n != 2 {
 		t.Fatalf("after quietRecheck: %d polled, want every mailbox", n)
+	}
+}
+
+// An idle mailbox writes nothing to its state on a full pass, and the poll cycle in
+// the daemon's health vouches for it. One failed pass, and it does not.
+func TestIdleTickWritesNothingAndPublishesThePollCycle(t *testing.T) {
+	p, _, u, _ := nativeMailboxFixture(t)
+	polled, _ := quietHarness(t, p, u)
+	for range 3 {
+		p.tick()
+	}
+	primary := tickStore(t, p, u)
+	before, ok, _, err := primary.LastPollTick()
+	if err != nil || !ok {
+		t.Fatalf("no first tick: %v %v", ok, err)
+	}
+	// Two seconds, so a rewritten record would show.
+	time.Sleep(2 * time.Second)
+	stamp, stamped := stampMailbox(filepath.Join(p.userStateDir(u.ID), "state.db"))
+	p.forgetQuiet()
+	if n := polled(p.tick); n != 2 {
+		t.Fatalf("%d polled, want a full pass", n)
+	}
+	if after, _, _, err := primary.LastPollTick(); err != nil || after != before {
+		t.Fatalf("an idle pass rewrote its record: %+v -> %+v (%v)", before, after, err)
+	}
+	if !dbbackend.Postgres() {
+		if now, ok := stampMailbox(filepath.Join(p.userStateDir(u.ID), "state.db")); !ok || !stamped || now != stamp {
+			t.Fatalf("an idle pass wrote state.db: %v -> %v", stamp, now)
+		}
+	}
+	st := p.health.GetStatus()
+	cycle, err := time.Parse(time.RFC3339, st.PollCycleUTC)
+	if err != nil || time.Since(cycle) > 5*time.Second || slices.Contains(st.PollMissed, u.ID) {
+		t.Fatalf("poll cycle %q missed %v", st.PollCycleUTC, st.PollMissed)
+	}
+
+	p.forgetQuiet()
+	p.nativeMail = false // both mailboxes fail
+	p.tick()
+	if st := p.health.GetStatus(); !slices.Contains(st.PollMissed, u.ID) || st.PollMissedMore {
+		t.Fatalf("missed %v more %v after one failed pass, want the user", st.PollMissed, st.PollMissedMore)
+	}
+	p.nativeMail = true
+	p.tick()
+	if st := p.health.GetStatus(); slices.Contains(st.PollMissed, u.ID) {
+		t.Fatalf("missed %v after a good pass", st.PollMissed)
+	}
+}
+
+// A mailbox whose IMAP settings are gone is not vouched for from the next tick on.
+func TestPollCycleMissesAMailboxWithoutSettings(t *testing.T) {
+	p, u := newTickTestPoller(t, &scriptedMailbox{})
+	p.tickSem = make(chan struct{}, 1)
+	p.tickSem <- struct{}{}
+	if err := os.WriteFile(p.userIMAPConfigPath(u.ID), []byte("test client"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.tick()
+	if st := p.health.GetStatus(); st.PollCycleUTC == "" || slices.Contains(st.PollMissed, u.ID) {
+		t.Fatalf("cycle %q missed %v after a good poll", st.PollCycleUTC, st.PollMissed)
+	}
+	if err := os.Remove(p.userIMAPConfigPath(u.ID)); err != nil {
+		t.Fatal(err)
+	}
+	p.tick()
+	if st := p.health.GetStatus(); !slices.Contains(st.PollMissed, u.ID) {
+		t.Fatalf("missed %v without settings, want the user", st.PollMissed)
+	}
+}
+
+func TestCutMissed(t *testing.T) {
+	missed := map[string]bool{}
+	for i := range health.MaxPollMissed {
+		missed[strconv.Itoa(i)] = true
+	}
+	if ids, more := cutMissed(missed); len(ids) != health.MaxPollMissed || more {
+		t.Fatalf("%d listed, more %v", len(ids), more)
+	}
+	missed["one more"] = true
+	if ids, more := cutMissed(missed); len(ids) != health.MaxPollMissed || !more {
+		t.Fatalf("%d listed, more %v, want the list cut", len(ids), more)
 	}
 }
 
@@ -178,6 +263,44 @@ func TestQuietMailboxPostgresIdleTransactionsAndWake(t *testing.T) {
 	// With quiet-skip, per-tick work is O(1) (users/authority list + one bulk stamp query).
 	if idleXacts > 2000 {
 		t.Fatalf("idle ticks spent %d DB transactions across %d ticks of %d quiet mailboxes, want <= 2000", idleXacts, idleTicks, numUsers)
+	}
+
+	// A full pass over idle mailboxes (every quietRecheck) writes no row either. Read from
+	// the rows themselves: the statistics views get a pooled connection's counts late.
+	written := func() map[string]string {
+		t.Helper()
+		var union string
+		if err := stats.QueryRow(`SELECT string_agg(format('SELECT %L AS name, count(*) || '' rows, newest '' || COALESCE(max(xmin::text::bigint), 0) AS state FROM %I.%I', schemaname || '.' || tablename, schemaname, tablename), ' UNION ALL ')
+ FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema')`).Scan(&union); err != nil {
+			t.Fatal(err)
+		}
+		rs, err := stats.Query(union)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rs.Close()
+		out := map[string]string{}
+		for rs.Next() {
+			var name, state string
+			if err := rs.Scan(&name, &state); err != nil {
+				t.Fatal(err)
+			}
+			out[name] = state
+		}
+		if err := rs.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	rowsBefore := written()
+	p.forgetQuiet()
+	if n := polled(p.tick); n != numUsers {
+		t.Fatalf("full pass: %d polled, want %d", n, numUsers)
+	}
+	for name, state := range written() {
+		if state != rowsBefore[name] {
+			t.Errorf("a full pass over idle mailboxes wrote %s: %s -> %s", name, rowsBefore[name], state)
+		}
 	}
 
 	// Missing or nil stamp snapshot fails open (never skips a quiet mailbox).

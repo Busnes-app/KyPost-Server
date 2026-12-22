@@ -353,6 +353,13 @@ func (s *Server) currentSSOEpoch(ctx context.Context) (uint64, error) {
 	return s.shared.SSOEpoch(ctx)
 }
 
+// writeTryLater is a 503 for an answer with no session to keep (sign-in, a
+// public route): neutral text, nothing about signing out.
+func writeTryLater(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", strconv.Itoa(int(sharedTimeout.Seconds())))
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"code": "unavailable", "error": brand.Name() + " is temporarily unavailable. Try again shortly."})
+}
+
 // writeUnavailable is the answer when the session or security state cannot be read: the
 // caller is not signed out, the service is.
 func writeUnavailable(w http.ResponseWriter) {

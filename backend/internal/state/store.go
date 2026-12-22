@@ -423,8 +423,32 @@ type PollTick struct {
 	CheckpointHeld bool `json:"checkpointHeld"`
 }
 
+// PollTickRefresh is how old a stored idle tick may get before another idle
+// tick rewrites it. In between, an idle tick writes nothing: the daemon's poll
+// cycle (health.Status.PollCycleUTC) says the poller is current.
+const PollTickRefresh = time.Hour
+
+// idle reports a tick that found and did nothing.
+func (t PollTick) idle() bool {
+	t.AtUTC = ""
+	return t == PollTick{}
+}
+
+// repeats reports whether t says nothing the stored tick does not: both idle,
+// and the stored one less than PollTickRefresh older.
+func (t PollTick) repeats(raw string) bool {
+	var last PollTick
+	if !t.idle() || json.Unmarshal([]byte(raw), &last) != nil || !last.idle() {
+		return false
+	}
+	now, err := time.Parse(time.RFC3339, t.AtUTC)
+	at, lerr := time.Parse(time.RFC3339, last.AtUTC)
+	return err == nil && lerr == nil && !now.Before(at) && now.Sub(at) < PollTickRefresh
+}
+
 // RecordPollTick stores the outcome of a completed tick, and maintains the
-// sticky "checkpoint held since" timestamp in the same transaction.
+// sticky "checkpoint held since" timestamp in the same transaction. An idle
+// tick that repeats the stored one writes nothing (PollTickRefresh).
 //
 // Only COMPLETED ticks are recorded. A tick that aborts early (unreadable
 // checkpoint, failed IMAP fetch) deliberately leaves the previous record in
@@ -438,6 +462,13 @@ func (s *Store) RecordPollTick(t PollTick) error {
 	blob, err := json.Marshal(t)
 	if err != nil {
 		return err
+	}
+	// Read outside the write transaction, so an idle tick takes no write lock. An
+	// idle stored tick was not held, so checkpoint_held_since is already clear.
+	if t.idle() {
+		if raw, err := s.metaGet(metaLastPollTick); err != nil || t.repeats(raw) {
+			return err
+		}
 	}
 	return s.metaTx(true, func(m metaRW) error {
 		// Sticky: set on the first tick that holds the checkpoint, cleared as

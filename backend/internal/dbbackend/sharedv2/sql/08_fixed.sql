@@ -115,6 +115,7 @@ FROM (VALUES
     ('kypost_tenancy', 'address_tombstones', 'select', NULL),
     ('kypost_tenancy', 'restore_reads', 'select', NULL),
     ('kypost_tenancy', 'orgs', 'select', NULL),
+    ('kypost_tenancy', 'org_poll', 'select', NULL),
     ('kypost_tenancy', 'foreign_orgs', 'select', NULL),
     ('kypost_tenancy', 'receiving_gateways', 'select', NULL),
     ('kypost_tenancy', 'sender_blocks', 'select', NULL),

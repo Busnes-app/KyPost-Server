@@ -278,7 +278,7 @@ func (s *Server) readAuthSnapshotPG(ctx context.Context, r *http.Request, token 
 		var b2 pgx.Batch
 		b2.Queue(
 			`SELECT a.id, a.username, a.issuer, a.subject, a.record, `+
-				`o.status, o.enabled, o.polled_at `+
+				`o.status, o.enabled, `+tenancy.PolledAtSQL(tenQ+".")+` `+
 				`FROM `+volQ+`.accounts a `+
 				`LEFT JOIN `+tenQ+`.orgs o ON o.id = (convert_from(a.record, 'UTF8')::jsonb->>'orgId') `+
 				`WHERE a.id = $1`,
@@ -451,8 +451,11 @@ func (s *Server) evalOrgStatusPG(orgID string, o tenancy.Org, exportOnly bool, n
 		if orgID == s.staffOrg {
 			return tenancy.ErrNotServed
 		}
-		if !o.Fresh(now) || o.Status != suitedir.OrgDeletionScheduled || !o.Enabled {
+		if !o.Known || o.Status != suitedir.OrgDeletionScheduled || !o.Enabled {
 			return tenancy.ErrNotServed
+		}
+		if !o.Fresh(now) {
+			return tenancy.ErrStale
 		}
 		return nil
 	}

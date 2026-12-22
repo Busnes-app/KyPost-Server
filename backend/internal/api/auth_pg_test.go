@@ -142,21 +142,24 @@ func TestAuthSnapshotPGParity(t *testing.T) {
 		t.Fatalf("cold userStore /api/auth/me mismatch: code=%d got=%#v want=%#v", codeCold, bodyCold, bodyUnbatched)
 	}
 
-	// 3. Stale org cache refuses and drops the session (matching TestOrgStatusOnEverySurface).
+	// 3. A stale org cache answers 503 on both paths and keeps the session (matching
+	// TestOrgStatusOnEverySurface); it works again once the cache is fresh.
 	staleTime := time.Now().Add(-2 * time.Hour).Unix()
 	if _, err := srv.tenancy.Exec(`UPDATE orgs SET polled_at = ? WHERE id = ?`, staleTime, orgA); err != nil {
 		t.Fatal(err)
 	}
-	codeStale, bodyStale := callMeJSON(t, srv, tok)
-	if codeStale != http.StatusOK || bodyStale["authenticated"] != false {
-		t.Fatalf("stale org: status=%d body=%#v, want 200 authenticated=false", codeStale, bodyStale)
+	for _, unbatched := range []bool{false, true} {
+		srv.disableAuthBatchPG = unbatched
+		if code, body := callMeJSON(t, srv, tok); code != http.StatusServiceUnavailable {
+			t.Fatalf("stale org (unbatched %v): status=%d body=%#v, want 503", unbatched, code, body)
+		}
 	}
+	srv.disableAuthBatchPG = false
 	setOrg(t, srv.tenancy, orgA, suitedir.OrgActive, true, `{}`)
 	codeAfterStale, bodyAfterStale := callMeJSON(t, srv, tok)
-	if codeAfterStale != http.StatusOK || bodyAfterStale["authenticated"] != false {
-		t.Fatalf("dropped session survived after stale org refresh: status=%d body=%#v", codeAfterStale, bodyAfterStale)
+	if codeAfterStale != http.StatusOK || bodyAfterStale["authenticated"] != true {
+		t.Fatalf("session lost to a stale org cache: status=%d body=%#v", codeAfterStale, bodyAfterStale)
 	}
-	tok = seedSharedSSOSession(t, srv, fx.a.User, false)
 
 	// 4. Restore hold drops the session immediately.
 	holdDoc := vol.OpenDocument(filepath.Join(srv.stateDir, sso.NativeRestoreHoldFile))
@@ -222,6 +225,21 @@ func TestAuthSnapshotPGParity(t *testing.T) {
 	if codeExpMe != http.StatusOK || bodyExpMe["authenticated"] != true || bodyExpMe["exportOnly"] != true {
 		t.Fatalf("export-only on /api/auth/me: %d %#v, want authenticated=true exportOnly=true", codeExpMe, bodyExpMe)
 	}
+	// A stale cache keeps the export-only session too: 503 on both paths, then it works.
+	if _, err := srv.tenancy.Exec(`UPDATE orgs SET polled_at = ? WHERE id = ?`, staleTime, orgB); err != nil {
+		t.Fatal(err)
+	}
+	for _, unbatched := range []bool{false, true} {
+		srv.disableAuthBatchPG = unbatched
+		if code, body := callMeJSON(t, srv, tokExport); code != http.StatusServiceUnavailable {
+			t.Fatalf("export-only, stale org (unbatched %v): status=%d body=%#v, want 503", unbatched, code, body)
+		}
+	}
+	srv.disableAuthBatchPG = false
+	setOrg(t, srv.tenancy, orgB, suitedir.OrgDeletionScheduled, true, `{}`)
+	if code, body := callMeJSON(t, srv, tokExport); code != http.StatusOK || body["exportOnly"] != true {
+		t.Fatalf("export-only session lost to a stale org cache: %d %#v", code, body)
+	}
 
 	// 7. Suspended org drops session immediately.
 	setOrg(t, srv.tenancy, orgA, suitedir.OrgSuspended, true, `{}`)
@@ -232,15 +250,32 @@ func TestAuthSnapshotPGParity(t *testing.T) {
 	}
 	setOrg(t, srv.tenancy, orgA, suitedir.OrgActive, true, `{}`)
 
-	// 8. Deactivated user drops session immediately.
+	// 8. A deactivated user's session ends at once, on both paths, even while the
+	// org cache is stale: a confirmed state wins.
 	tokDeact := seedSharedSSOSession(t, srv, fx.other.User, false)
+	tokDeact2 := seedSharedSSOSession(t, srv, fx.other.User, false)
 	if _, err := srv.users.Deactivate(fx.other.ID); err != nil {
 		t.Fatal(err)
 	}
-	codeDeact, bodyDeact := callMeJSON(t, srv, tokDeact)
-	if codeDeact != http.StatusOK || bodyDeact["authenticated"] != false {
-		t.Fatalf("deactivated user: %d %#v, want authenticated=false", codeDeact, bodyDeact)
+	if _, err := srv.tenancy.Exec(`UPDATE orgs SET polled_at = ?`, staleTime); err != nil {
+		t.Fatal(err)
 	}
+	for i, tk := range []string{tokDeact, tokDeact2} {
+		srv.disableAuthBatchPG = i == 1
+		req := httptest.NewRequest(http.MethodGet, "/api/contacts", nil)
+		req.AddCookie(&http.Cookie{Name: "kypost_session", Value: tk})
+		rec := httptest.NewRecorder()
+		srv.withAuth(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("deactivated user, stale cache (unbatched %v): %d, want 401", i == 1, rec.Code)
+		}
+		if code, body := callMeJSON(t, srv, tk); code != http.StatusOK || body["authenticated"] != false {
+			t.Fatalf("deactivated user's session survived: %d %#v", code, body)
+		}
+	}
+	srv.disableAuthBatchPG = false
+	setOrg(t, srv.tenancy, orgA, suitedir.OrgActive, true, `{}`)
+	setOrg(t, srv.tenancy, orgB, suitedir.OrgActive, true, `{}`)
 
 	// 9. Staff org remains served via 42P01 fallback when tenancy.orgs is unavailable.
 	staffUser, err := srv.users.CreateSSOUserIssuer(srv.ssoStore.Load().IssuerURL, "staffop", users.RoleAdmin, "staff-sub-1", "staffop", "staff@example.test", staffOrg)
