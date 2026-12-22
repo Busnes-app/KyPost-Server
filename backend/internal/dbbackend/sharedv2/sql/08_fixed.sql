@@ -622,6 +622,26 @@ AS $fn$
     HAVING pg_catalog.count(*) = 1
 $fn$;
 
+-- #19 (PR 4b): the active mailboxes whose rows may sit below their active
+-- threading-token version, as a keyset page on (org, mailbox) after
+-- (p_after_org, p_after_mailbox), like #4. It returns only the pair, at most
+-- 1,000 per call whatever p_limit asks; the backfill itself runs under each
+-- mailbox's own capability. It spans orgs as the other sweep discovery
+-- functions do: the runtime role runs the sweep for every org it serves, and
+-- learns nothing from a pair but that the mailbox has rows to rewrite.
+CREATE OR REPLACE FUNCTION kypost_mail.sys_thread_backfill_mailboxes(p_after_org TEXT, p_after_mailbox TEXT, p_limit INTEGER)
+RETURNS TABLE (org_id TEXT, mailbox_id TEXT)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+    SELECT b.org_id, b.mailbox_id
+    FROM kypost_mail.mailboxes AS b
+    WHERE b.thread_ver_done < b.active_thread_key_ver AND b.status = 'active'
+      AND (b.org_id, b.mailbox_id) > (p_after_org, p_after_mailbox)
+    ORDER BY 1, 2
+    LIMIT LEAST(GREATEST(p_limit, 0), 1000)
+$fn$;
+
 -- #20 (Part B, spec §3.2): the unsettled mailboxes (dirty_seq > settled_seq)
 -- with the dirty_seq to settle at, oldest first, as a keyset page on
 -- (dirty_seq, org, mailbox) over the partial index mailbox_dirty_unsettled.

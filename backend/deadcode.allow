@@ -129,3 +129,9 @@ github.com/Busnes-app/kypost-server/backend/internal/sso.NativeAddressOwnerShare
 github.com/Busnes-app/kypost-server/backend/internal/state.DueSnoozesShared
 github.com/Busnes-app/kypost-server/backend/internal/state.RoutingOwnerShared
 github.com/Busnes-app/kypost-server/backend/internal/state.SESMessageAccountShared
+# PR 4b: the threading-token backfill pass (#19 discovery and its caller),
+# same lifetime as above. Rotation and the per-mailbox backfill hang off it.
+github.com/Busnes-app/kypost-server/backend/internal/api.Server.backfillThreadsShared
+github.com/Busnes-app/kypost-server/backend/internal/api.Server.withSharedMailbox
+github.com/Busnes-app/kypost-server/backend/internal/api.mailboxPassShared
+github.com/Busnes-app/kypost-server/backend/internal/mailbox.ThreadBackfillDueShared

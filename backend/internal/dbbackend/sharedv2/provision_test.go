@@ -11,6 +11,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
@@ -81,8 +82,8 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 			}
 		}
 	}
-	if definers != 22 { // 3 verifiers + the 12 audited system/purge functions + 2 bootstrap resolvers + 2 ingress prunes + 2 dispatch resolvers + the unsettled-mailbox list
-		t.Errorf("%d SECURITY DEFINER functions, want 22", definers)
+	if definers != 23 { // 3 verifiers + the 12 audited system/purge functions + 2 bootstrap resolvers + 2 ingress prunes + 2 dispatch resolvers + the thread backfill list + the unsettled-mailbox list
+		t.Errorf("%d SECURITY DEFINER functions, want 23", definers)
 	}
 
 	// Shared tables: owned by kypost_owner, FORCE RLS, one tenant_iso policy each.
@@ -119,7 +120,7 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 		t.Fatal(err)
 	}
 	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
-	err = sharedv2.Provision(ctx, e.super, e.scopeKeys(t), purge)
+	err = sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), purge)
 	if err == nil || !strings.Contains(err.Error(), "kypost_f_") {
 		t.Fatalf("provisioning over legacy schemas: %v", err)
 	}
@@ -184,7 +185,7 @@ func TestScopeKeyRotationRetiresTheOldKey(t *testing.T) {
 	k2 := dbbackend.ScopeKey{ID: 2, Secret: make([]byte, 32)}
 	_, _ = rand.Read(k2.Secret)
 	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
-	if err := sharedv2.Provision(ctx, e.super, []dbbackend.ScopeKey{k2}, purge); err != nil {
+	if err := sharedv2test.Provision(ctx, e.super, []dbbackend.ScopeKey{k2}, purge); err != nil {
 		t.Fatal(err)
 	}
 	c := e.connect(t, "kypost")
@@ -205,7 +206,7 @@ func TestProvisionRequiresUniqueLookupKeys(t *testing.T) {
 	if _, err := e.super.Exec(context.Background(), `ALTER TABLE kypost_volumes.accounts DROP CONSTRAINT accounts_username_key`); err != nil {
 		t.Fatal(err)
 	}
-	err := sharedv2.Provision(context.Background(), e.super, e.scopeKeys(t), []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}})
+	err := sharedv2test.Provision(context.Background(), e.super, e.scopeKeys(t), []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}})
 	if err == nil || !strings.Contains(err.Error(), "kypost_volumes.accounts needs a unique key on (username)") {
 		t.Fatalf("provisioning without a unique username: %v", err)
 	}
