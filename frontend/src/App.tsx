@@ -14,6 +14,7 @@ import { clearSignOutFlag, requestSignOut, setSignOutFlag, signOutFlags } from "
 import { useCompose } from "./hooks/useCompose";
 import { useDialogOpen } from "./hooks/useDialogOpen";
 import { clearPGPSession, loadPGPSession } from "./lib/pgpSession";
+import { setContactSession } from "./lib/contactBook";
 import { KeyringLockedPage, KeyringRetryPage, forgetKeyring, useHostedKeyring } from "./components/HostedKeyring";
 import { finishSignOutWipe, wipeForSignOut } from "./lib/hostedKeyring";
 import { attachArchiveReencryptWatcher } from "./lib/pgpArchiveReencrypt";
@@ -195,6 +196,18 @@ export function App() {
   // signed out cannot bind, or mark moved, a tab now signed in as another.
   const authCall = useRef(0);
 
+  const lastUser = useRef("");
+  // At every sign-in, before its first render: another account's mail key,
+  // contacts key, open message and stored drafts go, unseen and unsaved.
+  function enterAccount(id: string) {
+    if (lastUser.current && lastUser.current !== id) {
+      clearPGPSession();
+      setContactSession();
+    }
+    lastUser.current = id;
+    compose.bindComposeAccount(id);
+  }
+
   // Reports whether KyPost is still unavailable.
   async function loadAuth(): Promise<boolean> {
     const call = ++authCall.current;
@@ -214,6 +227,7 @@ export function App() {
       setUnavailable(false);
       if (next.authenticated && next.sessionMark && pending.includes(next.sessionMark)) {
         if (!bindSessionUser(next.userId ?? "")) return false;
+        enterAccount(next.userId ?? "");
         setAuth(next.exportOnly ? { ...next, authenticated: false } : next);
         await signOutNow(next.userId ?? "", next.sessionMark);
         return false;
@@ -230,6 +244,8 @@ export function App() {
       if (!bindSessionUser(next.authenticated ? (next.userId ?? "") : "")) {
         return false;
       }
+      if (next.authenticated && next.userId) enterAccount(next.userId);
+      else clearPGPSession(); // the session is gone, and its unlocked key with it
       // Before the first render of a mail page, so its first request already follows the selection.
       const restored = next.authenticated && next.userId ? loadMailboxSelection(next.userId) : "";
       selectMailbox(restored);
@@ -259,6 +275,7 @@ export function App() {
       }
       setUnavailable(false);
       void forgetKeyring(); // a refused session (back-channel logout, revocation) takes its key with it
+      clearPGPSession();
       bindSessionUser("");
       setAuth({ authenticated: false });
       return false;
@@ -499,17 +516,18 @@ export function App() {
     // signing back in as the SAME user within the window would have walked
     // straight past a gate whose whole subject is who is sitting here.
     clearReauth();
-    // Drop the autosaved compose buffer with the session, for the same
-    // reason: the next person at this browser must not read it.
-    if (userId) {
-      clearDraftSnapshot(userId);
-    }
     // A held send's copy for reopening is the same kind of buffer. The
     // server still holds and sends it.
     compose.resetHeldSends();
     // An open compose window and its attachments close before the binding
     // goes, so nothing can show or autosave them under the next account.
-    compose.closeComposeWindow();
+    // Dropped, not closed: closing would wait for text it cannot store.
+    compose.trashComposeDraft();
+    // Drop the autosaved compose buffer with the session: the next person at
+    // this browser must not read it.
+    if (userId) {
+      clearDraftSnapshot(userId);
+    }
     bindSessionUser("");
     setAuth({ authenticated: false, locallySignedOut: true });
     // The cached hosted key, and any sign-in seed still held here (an

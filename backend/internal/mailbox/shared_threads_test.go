@@ -795,13 +795,13 @@ func TestSharedLostBody(t *testing.T) {
 		}
 		return len(m)
 	}
-	if n, err := s.LostBodies(ctx); err != nil || n != 1 || missing() != 1 {
+	if n, _, err := s.LostBodies(ctx); err != nil || n != 1 || missing() != 1 {
 		t.Fatalf("%d lost bodies, %d mailboxes listed: %v", n, missing(), err)
 	}
 	if _, err := o.Write(ctx, key, bigThreadMsg("<b@x.test>"), 0); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := s.LostBodies(ctx); err != nil || n != 0 || missing() != 0 {
+	if n, _, err := s.LostBodies(ctx); err != nil || n != 0 || missing() != 0 {
 		t.Fatalf("%d lost bodies, %d mailboxes listed after the restore: %v", n, missing(), err)
 	}
 }

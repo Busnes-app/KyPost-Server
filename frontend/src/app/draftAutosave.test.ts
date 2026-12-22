@@ -1,11 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearDraftSnapshot,
+  clearOtherDraftSnapshots,
   hasContent,
   loadDraftSnapshot,
   purgeExpiredDraftSnapshots,
   restoreNotice,
   saveDraftSnapshot,
+  sealStoredSnapshot,
   type DraftInput,
   type DraftSnapshot
 } from "./draftAutosave";
@@ -16,6 +18,10 @@ const vault = vi.hoisted(() => ({
   clientProtected: false,
   locked: false,
   unknown: false,
+  /** Counts locks, as the vault does. */
+  locks: 0,
+  /** When set, openSealedToSelf waits on it, and fails if it rejects. */
+  openGate: null as Promise<void> | null,
   /** When set, sealToSelf waits on it, so a test can interleave a clear. */
   sealGate: null as Promise<void> | null
 }));
@@ -23,12 +29,19 @@ vi.mock("../lib/pgpSession", () => ({
   pgpCustody: () => (vault.unknown ? "unknown" : vault.clientProtected ? "client" : "other"),
   needsUnlock: () => vault.locked
 }));
+vi.mock("../lib/keyVault", () => ({
+  keySession: () => {
+    const started = vault.locks;
+    return () => { if (started !== vault.locks) throw new Error("locked"); };
+  }
+}));
 vi.mock("../lib/pgpClient", () => ({
   sealToSelf: async (text: string) => {
     if (vault.sealGate) await vault.sealGate;
     return `sealed:${btoa(unescape(encodeURIComponent(text)))}`;
   },
   openSealedToSelf: async (sealed: string) => {
+    if (vault.openGate) await vault.openGate;
     if (!sealed.startsWith("sealed:")) throw new Error("not sealed");
     return decodeURIComponent(escape(atob(sealed.slice(7))));
   }
@@ -247,6 +260,33 @@ describe("sealed snapshots on a client-custody account", () => {
     expect(window.sessionStorage.getItem(`kypost-compose-draft:${USER}`)).toBeNull();
   });
 
+  it("drops every other account's copy at sign-in, one still being sealed included", async () => {
+    await saveDraftSnapshot("user-2", draft({ subject: "mine" }));
+    await saveDraftSnapshot("user-3", draft({ subject: "another's" }));
+    let release = () => {};
+    vault.sealGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const saving = saveDraftSnapshot(USER, draft({ subject: "x" })); // nothing stored under USER yet
+    clearOtherDraftSnapshots("user-2");
+    release();
+    await saving;
+    expect(Object.keys(window.sessionStorage)).toEqual(["kypost-compose-draft:user-2"]);
+  });
+
+  it("does not let an older seal finish over a newer save", async () => {
+    let release = () => {};
+    vault.sealGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const older = saveDraftSnapshot(USER, draft({ subject: "x", encrypt: false }));
+    vault.sealGate = null;
+    await saveDraftSnapshot(USER, draft({ subject: "x", encrypt: true }));
+    release();
+    expect(await older).toBe("skipped");
+    expect((await load(USER))?.encrypt).toBe(true);
+  });
+
   it("neither writes nor clears while the PGP state is unknown", async () => {
     await saveDraftSnapshot(USER, draft({ subject: "known" }));
     vault.unknown = true;
@@ -277,6 +317,14 @@ describe("sealed snapshots on a client-custody account", () => {
     expect((await load(USER))?.subject).toBe("secret");
   });
 
+  it("keeps a sealed snapshot opened before the PGP state had loaded", async () => {
+    await saveDraftSnapshot(USER, draft({ body: "<p>private</p>" }));
+    vault.unknown = true; // needsUnlock() is false until the bootstrap answers
+    expect(await loadDraftSnapshot(USER)).toBe("locked");
+    vault.unknown = false;
+    expect((await load(USER))?.body).toBe("<p>private</p>");
+  });
+
   it("discards a sealed snapshot the key cannot open", async () => {
     window.sessionStorage.setItem(
       `kypost-compose-draft:${USER}`,
@@ -293,6 +341,123 @@ describe("sealed snapshots on a client-custody account", () => {
     );
     vault.locked = true;
     expect(await loadDraftSnapshot(USER)).toBeNull();
+  });
+});
+
+describe("a snapshot stored before the account had its own key", () => {
+  const key = `kypost-compose-draft:${USER}`;
+  const raw = () => window.sessionStorage.getItem(key) ?? "";
+
+  beforeEach(async () => {
+    await saveDraftSnapshot(USER, draft({ subject: "secret", encrypt: true }));
+    vault.clientProtected = true;
+    vault.locked = true;
+  });
+
+  it("waits for the unlock, then is sealed with its age and choice kept", async () => {
+    const savedAt = JSON.parse(raw()).savedAt;
+    expect(await loadDraftSnapshot(USER)).toBe("locked");
+    await sealStoredSnapshot(USER);
+    expect(raw()).toContain("secret"); // no key to seal to yet, and it may be the only copy
+
+    vault.locked = false;
+    await sealStoredSnapshot(USER);
+    expect(raw()).not.toContain("secret");
+    expect(JSON.parse(raw())).toMatchObject({ savedAt, sealed: expect.stringContaining("sealed:") });
+    expect(await load(USER)).toMatchObject({ subject: "secret", encrypt: true });
+  });
+
+  it("never seals over a newer save or a clear", async () => {
+    vault.locked = false;
+    for (const change of [() => saveDraftSnapshot(USER, draft({ subject: "newer" })), async () => clearDraftSnapshot(USER)]) {
+      window.sessionStorage.setItem(key, JSON.stringify({ version: 2, savedAt: new Date().toISOString(), fields: draft({ subject: "secret" }) }));
+      let release = () => {};
+      vault.sealGate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const sealing = sealStoredSnapshot(USER);
+      vault.sealGate = null;
+      await change();
+      const after = raw();
+      release();
+      await sealing;
+      expect(raw()).toBe(after);
+    }
+  });
+
+  it("keeps the copy when sealing fails", async () => {
+    vault.locked = false;
+    vault.sealGate = Promise.reject(new Error("no engine"));
+    await sealStoredSnapshot(USER);
+    expect(raw()).toContain("secret");
+  });
+});
+
+describe("while an old sealed copy is being opened", () => {
+  const key = `kypost-compose-draft:${USER}`;
+  const raw = () => window.sessionStorage.getItem(key);
+
+  /** Starts opening the stored copy; the returned function lets that fail. */
+  function openThatFails() {
+    let fail = () => {};
+    vault.openGate = new Promise<void>((_, reject) => { fail = () => reject(new Error("another key")); });
+    const opening = loadDraftSnapshot(USER);
+    vault.openGate = null;
+    return async () => { fail(); return opening; };
+  }
+
+  beforeEach(async () => {
+    vault.clientProtected = true;
+    vault.locked = false;
+    await saveDraftSnapshot(USER, draft({ subject: "older" }));
+  });
+
+  it("deletes what it cannot open", async () => {
+    expect(await openThatFails()()).toBeNull();
+    expect(raw()).toBeNull();
+  });
+
+  it("never deletes a newer copy stored meanwhile", async () => {
+    const fail = openThatFails();
+    await saveDraftSnapshot(USER, draft({ subject: "newer" }));
+    const newer = raw();
+    expect(await fail()).toBeNull();
+    expect(raw()).toBe(newer);
+    expect(await load(USER)).toMatchObject({ subject: "newer" });
+  });
+
+  it("never deletes a newer copy when the old one opens to nothing usable", async () => {
+    window.sessionStorage.setItem(key, JSON.stringify({ version: 2, savedAt: new Date().toISOString(), sealed: `sealed:${btoa("null")}` }));
+    let release = () => {};
+    vault.openGate = new Promise<void>((resolve) => { release = resolve; });
+    const opening = loadDraftSnapshot(USER);
+    vault.openGate = null;
+    await saveDraftSnapshot(USER, draft({ subject: "newer" }));
+    release();
+    expect(await opening).toBeNull();
+    expect(await load(USER)).toMatchObject({ subject: "newer" });
+  });
+
+  it("counts a key that locks meanwhile as locked, and tries again if it is open again", async () => {
+    const before = raw();
+    const fail = openThatFails();
+    vault.locks++;
+    vault.locked = true;
+    expect(await fail()).toBe("locked");
+    expect(raw()).toBe(before);
+
+    // The PGP state being loaded again is no lock, and says as little.
+    vault.locked = false;
+    const failUnknown = openThatFails();
+    vault.unknown = true;
+    expect(await failUnknown()).toBe("locked");
+    expect(raw()).toBe(before);
+    vault.unknown = false;
+
+    const failAgain = openThatFails();
+    vault.locks++;
+    expect(await failAgain()).toMatchObject({ subject: "older" });
+    expect(raw()).toBe(before);
   });
 });
 

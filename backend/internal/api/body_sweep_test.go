@@ -41,7 +41,7 @@ func TestBodySweepVisitsEveryMailbox(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if n, _ := px.srv.sweepBodies(ctx); n != 0 {
+	if n, _, _ := px.srv.sweepBodies(ctx); n != 0 {
 		t.Fatalf("first pass deleted %d, want 0 (sightings only)", n)
 	}
 	for mb := range orphans {
@@ -57,7 +57,7 @@ func TestBodySweepVisitsEveryMailbox(t *testing.T) {
 			t.Fatalf("mailbox %s: %d sightings, %v", mb, n, err)
 		}
 	}
-	if n, _ := px.srv.sweepBodies(ctx); n != len(orphans) {
+	if n, _, _ := px.srv.sweepBodies(ctx); n != len(orphans) {
 		t.Fatalf("second pass deleted %d, want %d", n, len(orphans))
 	}
 	// A body the poller found lost is counted until it reads again.
@@ -85,8 +85,25 @@ func TestBodySweepVisitsEveryMailbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = db.Close()
-	if _, lost := px.srv.sweepBodies(ctx); lost != 1 {
-		t.Fatalf("sweep found %d lost bodies, want 1", lost)
+	_, lost, complete := px.srv.sweepBodies(ctx)
+	if lost != 1 || !complete {
+		t.Fatalf("sweep found %d lost bodies (complete %t), want 1", lost, complete)
+	}
+	px.srv.reportLostBodies(lost, complete)
+	// A pass that was cut short found none, which says nothing: the number stays.
+	cut, cancel := context.WithCancel(ctx)
+	cancel()
+	_, lost, complete = px.srv.sweepBodies(cut)
+	if lost != 0 || complete {
+		t.Fatalf("a cancelled sweep found %d lost bodies (complete %t)", lost, complete)
+	}
+	px.srv.reportLostBodies(lost, complete)
+	if n, err := px.srv.globalStore.LostBodies(); err != nil || n != 1 {
+		t.Fatalf("an incomplete sweep left the number at %d: %v", n, err)
+	}
+	px.srv.reportLostBodies(0, true)
+	if n, err := px.srv.globalStore.LostBodies(); err != nil || n != 0 {
+		t.Fatalf("a complete sweep left the number at %d: %v", n, err)
 	}
 	for mb, key := range orphans {
 		if mb == px.a.ID {
@@ -148,7 +165,7 @@ func TestBodySweepSkipsPurgedMailboxes(t *testing.T) {
 
 	// Purged orgA mailboxes must not trigger OpenExisting errors; live orgB still
 	// opens cleanly.
-	if n, _ := px.srv.sweepBodies(ctx); n != 0 {
+	if n, _, _ := px.srv.sweepBodies(ctx); n != 0 {
 		t.Fatalf("sweepBodies deleted %d without object store, want 0", n)
 	}
 	if strings.Contains(logBuf.String(), "message body sweep failed for a mailbox") {
@@ -164,7 +181,7 @@ func TestBodySweepSkipsPurgedMailboxes(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(bAssign.Dir(px.srv.stateDir), "mailbox")); err != nil {
 		t.Fatalf("remove live orgB mailbox dir: %v", err)
 	}
-	_, _ = px.srv.sweepBodies(ctx)
+	_, _, _ = px.srv.sweepBodies(ctx)
 	if !strings.Contains(logBuf.String(), "message body sweep failed for a mailbox") || !strings.Contains(logBuf.String(), px.b.ID) {
 		t.Fatalf("expected sweep error log for broken live mailbox %s, got:\n%s", px.b.ID, logBuf.String())
 	}

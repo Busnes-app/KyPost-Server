@@ -126,8 +126,9 @@ func (s *Server) sweepBodiesShared(ctx context.Context, now time.Time, after *ma
 func (s *Server) lostBodiesShared(ctx context.Context, after *mailbox.MailboxRef) (lost int) {
 	err := mailboxPassShared(ctx, after, mailbox.MissingBodiesShared, func(m mailbox.MailboxRef) {
 		err := s.withSharedMailbox(ctx, m, func(box *mailbox.Store) error {
-			n, err := box.LostBodies(ctx)
+			n, waiting, err := box.LostBodies(ctx)
 			lost += n
+			s.logWaitingBodies(m.Mailbox, waiting)
 			return err
 		})
 		if err != nil {

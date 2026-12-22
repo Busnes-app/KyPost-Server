@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"maps"
 	"os"
@@ -651,6 +652,87 @@ func TestSealBacklogMismatchedCursorSkipsPending(t *testing.T) {
 	}
 }
 
+// lostMail gives no body of the messages in failed, and says which of them count as lost.
+type lostMail struct {
+	*mailbox.Client
+	failed map[int64]error
+}
+
+func (m lostMail) GetRawMessage(ctx context.Context, folder string, id int) ([]byte, error) {
+	if err := m.failed[int64(id)]; err != nil {
+		return nil, err
+	}
+	return m.Client.GetRawMessage(ctx, folder, id)
+}
+
+func (m lostMail) LostMessages(context.Context) (ids []int64, err error) {
+	for id, err := range m.failed {
+		if errors.Is(err, imapadapter.ErrBodyLost) {
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
+}
+
+// A lost body is stepped over, also when the message was about to be replaced, and encrypted
+// once it is back. A body that only cannot be read now stops the sweep, as before.
+func TestSealBacklogStepsOverALostBody(t *testing.T) {
+	p, uc, _ := incomingPollerForTest(t)
+	ctx := context.Background()
+	client := sweepMailbox(t, uc, "l")
+	for i := range 3 {
+		if err := client.ImportMessage(ctx, "Archive", bytes.Replace(sealRaw, []byte("10:00"), fmt.Appendf(nil, "1%d:00", i+1), 1), mailbox.ImportMeta{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refs, err := client.MessagesAfter(ctx, 0, 10)
+	if err != nil || len(refs) != 4 {
+		t.Fatalf("mailbox: %d messages: %v", len(refs), err)
+	}
+	mail := lostMail{client, map[int64]error{refs[1].ID: errors.New("bucket does not answer")}}
+	uc.mail, uc.mailbox, uc.primary = mail, uc.id, uc.store
+	cache, _ := mailcache.New(t.TempDir())
+	sealed := func() (out []bool) {
+		for _, r := range refs {
+			raw, err := client.GetRawMessage(ctx, r.Folder, int(r.ID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, isSealed(raw))
+		}
+		return out
+	}
+	step := func(what string, fails bool, want ...bool) {
+		t.Helper()
+		if err := p.sealBacklog(ctx, uc, cache); (err != nil) != fails || !slices.Equal(sealed(), want) {
+			t.Fatalf("%s: %v, sealed %v, want %v", what, err, sealed(), want)
+		}
+	}
+	step("an outage", true, true, false, false, false)
+	mail.failed[refs[1].ID] = fmt.Errorf("%w: gone", imapadapter.ErrBodyLost)
+	step("a lost body", false, true, false, true, true)
+	step("still lost", false, true, false, true, true)
+	delete(mail.failed, refs[1].ID)
+	step("back", false, true, true, true, true)
+
+	var cur backlogCursor
+	path := filepath.Join(p.userStateDir(uc.id), "sealed-backlog-"+uc.mailbox+".json")
+	body, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(body, &cur) != nil || len(cur.Lost) != 0 || cur.After != refs[3].ID {
+		t.Fatalf("cursor after the repair: %+v: %v", cur, err)
+	}
+	// A crash between the replacement and its cleanup, then the body is lost: it goes on.
+	cur.Pending = refs[2].ID
+	if body, err = json.Marshal(cur); err == nil {
+		err = os.WriteFile(path, body, 0o600)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	mail.failed[refs[2].ID] = imapadapter.ErrBodyLost
+	step("a lost body with cleanup owed", false, true, true, true, true)
+}
+
 // failingReplace refuses every replacement before it commits (a quota the encrypted copy
 // no longer fits, say).
 type failingReplace struct{ *mailbox.Client }
@@ -901,5 +983,132 @@ func TestIncomingSealLeavesOutAMemberOfAnotherKeyVersion(t *testing.T) {
 	a = a[:strings.Index(a, "-----END PGP MESSAGE-----")+len("-----END PGP MESSAGE-----")]
 	if _, err := pgpmailtest.DecryptMIME(a, id, nil); err != nil {
 		t.Fatalf("owner cannot decrypt: %v", err)
+	}
+}
+
+// An own copy needs the owner's key: a member's key alone would leave the owner a
+// copy it can never read. Without a usable one it is refused, so the retry and its
+// end start; received mail still goes to the member. A keyless owner's own copy
+// stays as it is.
+func TestOwnCopyNeedsTheOwnersKey(t *testing.T) {
+	p, _, _ := incomingPollerForTest(t)
+	const issuer = "https://identity.example.test"
+	add := func(name string) (users.User, *pgpmail.Identity) {
+		u, err := p.users.CreateSSOUserIssuer(issuer, name, users.RoleUser, name+"-sub", name, name+"@example.com", "org-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := pgpmailtest.GenerateIdentity(name, name+"@example.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u, id
+	}
+	setKey := func(u users.User, armored, fingerprint, keyID string) {
+		t.Helper()
+		if _, err := p.users.SetPGPIdentityClientProtected(u.ID, fingerprint, keyID, armored, `{"v":1}`, "generated", "now", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owner, ownerKey := add("own-owner")
+	member, memberKey := add("own-member")
+	setKey(member, memberKey.ArmoredPublicKey, memberKey.Fingerprint, memberKey.KeyID)
+	sealFn := IncomingSeal(p.users, p.stateDir, p.globalStore, func(context.Context, string) ([]string, error) { return []string{member.ID}, nil })
+	box := mailbox.Owner{Issuer: issuer, Subject: "own-owner-sub", Mailbox: "mbx-shared"}
+	own := mailbox.OwnCopy(context.Background())
+	readable := func(sealed []byte, id *pgpmail.Identity) bool {
+		text := string(sealed)
+		i, j := strings.Index(text, "-----BEGIN PGP MESSAGE-----"), strings.Index(text, "-----END PGP MESSAGE-----")
+		if i < 0 || j < 0 {
+			return false
+		}
+		_, err := pgpmailtest.DecryptMIME(text[i:j+len("-----END PGP MESSAGE-----")], id, nil)
+		return err == nil
+	}
+
+	kept, _, release, err := sealFn(own, box, sealRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if string(kept) != string(sealRaw) {
+		t.Fatal("a keyless owner's own copy was sealed to a member alone")
+	}
+
+	signing, fingerprint, keyID := signingOnlyKey(t, "own-owner@example.com")
+	for name, set := range map[string]func(){
+		"key that does not parse": func() { setKey(owner, "-----BEGIN PGP PUBLIC KEY BLOCK-----", "FPR", "KEYID") },
+		"key that cannot encrypt": func() { setKey(owner, signing, fingerprint, keyID) },
+	} {
+		set()
+		if sealed, _, _, err := sealFn(own, box, sealRaw); !errors.Is(err, mailbox.ErrOwnCopyUnsealable) {
+			t.Fatalf("%s: own copy answered %v, readable by the member alone: %v", name, err, readable(sealed, memberKey))
+		}
+		if current, err := p.users.Get(owner.ID); err != nil || OwnCopyKey(current) == nil {
+			t.Fatalf("%s: OwnCopyKey accepts it (%v)", name, err)
+		}
+		received, _, release, err := sealFn(context.Background(), box, sealRaw)
+		if err != nil {
+			t.Fatalf("%s: received mail: %v", name, err)
+		}
+		release()
+		if !readable(received, memberKey) {
+			t.Fatalf("%s: received mail no longer reaches the member", name)
+		}
+	}
+
+	setKey(owner, ownerKey.ArmoredPublicKey, ownerKey.Fingerprint, ownerKey.KeyID)
+	sealed, _, release, err := sealFn(own, box, sealRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if !readable(sealed, ownerKey) || !readable(sealed, memberKey) {
+		t.Fatalf("with a usable owner key: owner reads %v, member reads %v", readable(sealed, ownerKey), readable(sealed, memberKey))
+	}
+}
+
+// Setting up a key while a large own copy of an account without one is being stored:
+// refused as busy until the copy is committed, then it works. Never a readable copy
+// stored after the account became end-to-end encrypted.
+func TestKeySetupWaitsForALargeOwnCopy(t *testing.T) {
+	p, _, _ := incomingPollerForTest(t)
+	const issuer = "https://identity.example.test"
+	u, err := p.users.CreateSSOUserIssuer(issuer, "late-key", users.RoleUser, "late-key-sub", "late-key", "late-key@example.com", "org-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := pgpmailtest.GenerateIdentity("late-key", "late-key@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	setUp := func() error {
+		_, err := p.users.SetPGPIdentityClientProtected(u.ID, id.Fingerprint, id.KeyID, id.ArmoredPublicKey, `{"v":1}`, "generated", "now", nil)
+		return err
+	}
+	box, err := mailbox.Open(filepath.Join(t.TempDir(), "mailbox"), mailbox.Owner{Issuer: issuer, Subject: "late-key-sub", Mailbox: "late-key-box"},
+		mailbox.Limits{MessageBytes: 12 << 20, PayloadBytes: 64 << 20, Records: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer box.Close()
+	t.Cleanup(mailbox.InstallSeal(IncomingSeal(p.users, p.stateDir, p.globalStore, nil)))
+	// The pool is asked after the copy was judged and before it is committed.
+	var during error
+	asked := false
+	mailbox.SetPoolCheck(func(context.Context, mailbox.Owner, int64) error {
+		asked, during = true, setUp()
+		return nil
+	})
+	t.Cleanup(func() { mailbox.SetPoolCheck(nil) })
+	raw := append([]byte("From: late-key@example.com\r\nTo: b@example.com\r\nSubject: large\r\n\r\n"), strings.Repeat("A large message.\r\n", 10<<20/18)...)
+	if _, err := box.Append(context.Background(), "Sent", bytes.NewReader(raw), false); err != nil {
+		t.Fatal(err)
+	}
+	if !asked || !errors.Is(during, users.ErrIncomingEncryptionPending) {
+		t.Fatalf("key setup while the copy was being stored (asked %v): %v, want refused as busy", asked, during)
+	}
+	if err := setUp(); err != nil {
+		t.Fatalf("key setup after the commit: %v", err)
 	}
 }

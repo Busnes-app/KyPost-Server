@@ -23,6 +23,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpdiscovery"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/processor"
 	"github.com/Busnes-app/kypost-server/backend/internal/sendas"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -680,6 +681,14 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "account unavailable", http.StatusServiceUnavailable)
 			return
 		}
+		// The Sent copy of an end-to-end encrypted account is sealed to its key
+		// (mailbox.sealOwnCopy); without a usable one nothing goes out. A calendar
+		// reply still goes: the event records the answer, and its copy is kept
+		// only once it can be sealed.
+		if req.CalendarReply == nil && nativeUser.PGPProtection() == users.PGPProtectionClient && processor.OwnCopyKey(nativeUser) != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": ownCopyKeyMessage, "keyNeeded": true})
+			return
+		}
 		headerFrom, envelopeFrom = from, from
 	} else {
 		var exists bool
@@ -845,7 +854,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 			r = r.WithContext(context.WithValue(r.Context(), calendarReplySentKey{}, true))
 		}
 		if native {
-			s.finishNativeSend(w, r, ac, nativeUser, envelopeFrom, []mailbox.OutboundDelivery{{Recipients: recipients, Raw: msg}}, sentCopySource, false, nil, 0, "")
+			s.finishNativeSend(w, r, ac, nativeUser, envelopeFrom, []mailbox.OutboundDelivery{{Recipients: recipients, Raw: msg}}, sentCopySource, false, nil, 0, ownCopyNotice(nativeUser, len(sentCopySource)))
 			return
 		}
 		// Nothing was encrypted, so the Sent copy stays readable; it is these
@@ -1233,6 +1242,13 @@ func (s *Server) serveDraftSave(w http.ResponseWriter, r *http.Request, mailClie
 		return
 	}
 
+	// Marked Encrypt but not encrypted: never stored readable, whoever holds the
+	// key. A request without the field is judged on custody alone, below.
+	if req.Encrypt {
+		writeEncryptedDraftRequired(w, "this draft is marked Encrypt but is not encrypted, so it was not saved; set up a PGP key of your own or turn off Encrypt")
+		return
+	}
+
 	// A client-custody account never gets a plaintext draft, whatever the
 	// client asked for: the browser encrypts its own, and a native client
 	// holding the device key must do the same. Same refusal shape as send.
@@ -1269,4 +1285,16 @@ func (s *Server) serveDraftSave(w http.ResponseWriter, r *http.Request, mailClie
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// ownCopyKeyMessage refuses a send whose Sent copy could not be kept encrypted.
+const ownCopyKeyMessage = "Your encryption key can't be used right now, so this message wasn't sent: its Sent copy couldn't be kept encrypted. Restore or update your key in Settings, Security, then send it again."
+
+// ownCopyNotice tells the sender when their encrypted Sent copy leaves out large
+// files to fit (mailbox.sealOwnCopy); the copy names each one.
+func ownCopyNotice(u users.User, size int) string {
+	if u.PGPProtection() != users.PGPProtectionClient || mailbox.OwnCopyFits(size, mailmsg.MaxInboundMessageBytes) {
+		return ""
+	}
+	return "Sent. The largest files aren't kept in your encrypted Sent copy; it names each one."
 }

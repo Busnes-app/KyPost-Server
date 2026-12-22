@@ -3559,6 +3559,14 @@ pre {
   color: #c0392b;
 }
 
+.compose-encrypt-blocked {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 0;
+}
+
 .compose-pgp-warning {
   margin: 4px 16px 0;
   font-size: 0.82rem;

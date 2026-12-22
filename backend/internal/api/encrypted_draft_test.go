@@ -186,3 +186,60 @@ func TestEncryptedDraftRefusesCleartext(t *testing.T) {
 		t.Fatal("a cleartext draft posted as pgpDraft was stored")
 	}
 }
+
+// A draft marked Encrypt is never stored as readable text, whoever holds the
+// key; the field left out keeps the answer older clients know.
+func TestDraftMarkedEncryptIsNeverStoredReadable(t *testing.T) {
+	for name, tc := range map[string]struct {
+		account func(*testing.T, *Server) string
+		plain   int // the same draft without the field
+	}{
+		"no key":          {func(t *testing.T, srv *Server) string { return srv.mustBootstrapUserID(t) }, 200},
+		"server-held key": {func(t *testing.T, srv *Server) string { id, _ := testUserWithServerKey(t, srv); return id }, 200},
+		"client-held key": {testUserWithClientKey, 409},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newTestServer(t)
+			userID := tc.account(t, srv)
+			save := func(extra map[string]any) (*httptest.ResponseRecorder, *fakeMailClient) {
+				fields := map[string]any{"to": "a@example.com", "subject": "the real subject", "body": "the real body", "mode": "html"}
+				for k, v := range extra {
+					fields[k] = v
+				}
+				fake := &fakeMailClient{}
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest("POST", "/api/mail/draft", draftRequestBody(t, fields))
+				req = req.WithContext(context.WithValue(req.Context(), authContextKey{}, AuthContext{UserID: userID}))
+				srv.serveDraftSave(rec, req, fake)
+				return rec, fake
+			}
+			for _, extra := range []map[string]any{{"encrypt": true}, {"encrypt": true, "pgpDraft": "  "}} {
+				rec, fake := save(extra)
+				if rec.Code != 409 || len(fake.savedDrafts) != 0 || !strings.Contains(rec.Body.String(), `"code":"encrypted_draft_required"`) {
+					t.Fatalf("%v: status = %d, saved=%d, body=%s", extra, rec.Code, len(fake.savedDrafts), rec.Body.String())
+				}
+			}
+			for _, extra := range []map[string]any{nil, {"encrypt": false}} {
+				rec, fake := save(extra)
+				if rec.Code != tc.plain || (len(fake.savedDrafts) == 1) != (tc.plain == 200) || strings.Contains(rec.Body.String(), "encrypted_draft_required") {
+					t.Fatalf("%v: status = %d, saved=%d, body=%s", extra, rec.Code, len(fake.savedDrafts), rec.Body.String())
+				}
+			}
+		})
+	}
+}
+
+func TestEncryptedDraftMarkedEncryptIsStored(t *testing.T) {
+	srv := newTestServer(t)
+	userID, identity := testUserWithServerKey(t, srv)
+	fake := &fakeMailClient{}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/api/mail/draft", draftRequestBody(t, map[string]any{
+		"to": "a@example.com", "encrypt": true, "pgpDraft": encryptedDraftFor(t, identity),
+	}))
+	req = req.WithContext(context.WithValue(req.Context(), authContextKey{}, AuthContext{UserID: userID}))
+	srv.serveDraftSave(rec, req, fake)
+	if rec.Code != 200 || len(fake.savedDrafts) != 1 || len(fake.savedDrafts[0].Raw) == 0 {
+		t.Fatalf("status = %d, saved=%d, body=%s", rec.Code, len(fake.savedDrafts), rec.Body.String())
+	}
+}

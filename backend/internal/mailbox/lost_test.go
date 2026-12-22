@@ -8,6 +8,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
 // lossMailbox is a mailbox of n unread messages, all with their body in the bucket.
@@ -98,11 +101,14 @@ func TestLostBody(t *testing.T) {
 			if got, err := c.FetchHeaderFields(ctx, "INBOX", ids, "X-Mark"); err != nil || len(got) != 2 {
 				t.Errorf("headers: %v: %v", got, err)
 			}
-			if got, err := c.SearchMessages(ctx, "INBOX", "body", "needle", 50, 0); err != nil || len(got) != 2 {
-				t.Errorf("search: %d matches: %v", len(got), err)
+			if got, lost, err := c.SearchCountingLost(ctx, "INBOX", "body", "needle", 50, 0); err != nil || len(got) != 2 || lost != 1 {
+				t.Errorf("search: %d matches, %d lost: %v", len(got), lost, err)
 			}
-			if n, err := s.LostBodies(ctx); err != nil || n != 1 {
-				t.Errorf("%d lost bodies: %v", n, err)
+			if _, err := c.GetRawMessage(ctx, "INBOX", ids[1]); !errors.Is(err, imapadapter.ErrBodyLost) {
+				t.Errorf("raw read of a lost body: %v", err)
+			}
+			if n, waiting, err := s.LostBodies(ctx); err != nil || n != 1 || waiting != 0 {
+				t.Errorf("%d lost bodies, %d waiting: %v", n, waiting, err)
 			}
 
 			// Brought back, it is shown at once and no longer counted.
@@ -110,8 +116,8 @@ func TestLostBody(t *testing.T) {
 			if got, err := c.GetMessageBodies(ctx, "INBOX", ids); err != nil || !strings.Contains(got[ids[1]].Body, "needle1") || got[ids[1]].Lost {
 				t.Errorf("restored: %+v: %v", got[ids[1]], err)
 			}
-			if n, err := s.LostBodies(ctx); err != nil || n != 0 {
-				t.Errorf("%d lost bodies after the restore: %v", n, err)
+			if n, waiting, err := s.LostBodies(ctx); err != nil || n != 0 || waiting != 0 {
+				t.Errorf("%d lost bodies, %d waiting after the restore: %v", n, waiting, err)
 			}
 			var tries int
 			must(t, s.db.QueryRow("SELECT max(missing_tries) FROM bodies").Scan(&tries))
@@ -122,17 +128,19 @@ func TestLostBody(t *testing.T) {
 	}
 }
 
-// What only looks like a loss marks nothing, however long it lasts.
+// What only looks like a loss is never one, however long it lasts. Where the bucket says
+// "missing", LostBodies names it as waiting.
 func TestOutageAndWrongPrefixLoseNothing(t *testing.T) {
-	never := func(t *testing.T, s *Store, c *Client, checkpoint string) {
+	never := func(t *testing.T, s *Store, c *Client, checkpoint string, wantWaiting int) {
 		t.Helper()
 		if n, _ := passes(t, s, c, checkpoint, 24*time.Hour, 20); n != 0 {
 			t.Fatalf("took the body for lost after %d polls", n)
 		}
-		var counted int
-		must(t, s.db.QueryRow("SELECT count(*) FROM bodies WHERE missing_tries>0").Scan(&counted))
-		if counted != 0 {
-			t.Errorf("%d bodies have a counted failure", counted)
+		var tries int
+		must(t, s.db.QueryRow("SELECT max(missing_tries) FROM bodies").Scan(&tries))
+		lost, waiting, err := s.LostBodies(context.Background())
+		if err != nil || lost != 0 || waiting != wantWaiting || tries != wantWaiting {
+			t.Errorf("%d lost, %d waiting, %d tries, want %d waiting: %v", lost, waiting, tries, wantWaiting, err)
 		}
 	}
 	t.Run("the bucket refuses", func(t *testing.T) {
@@ -140,12 +148,12 @@ func TestOutageAndWrongPrefixLoseNothing(t *testing.T) {
 		for _, id := range ids {
 			b.deny(objectPath(t, s, id))
 		}
-		never(t, s, c, fmt.Sprint(ids[0]))
+		never(t, s, c, fmt.Sprint(ids[0]), 0)
 	})
 	t.Run("the bucket refuses this one", func(t *testing.T) {
 		b, s, c, ids := lossMailbox(t, 3)
 		b.deny(objectPath(t, s, ids[1]))
-		never(t, s, c, fmt.Sprint(ids[0]))
+		never(t, s, c, fmt.Sprint(ids[0]), 0)
 	})
 	// New mail is written and read under the wrong prefix without trouble, so only an older
 	// body tells.
@@ -156,24 +164,63 @@ func TestOutageAndWrongPrefixLoseNothing(t *testing.T) {
 		for i := range 2 {
 			appendLoss(t, s, 3+i)
 		}
-		never(t, s, c, fmt.Sprint(ids[0]))
+		never(t, s, c, fmt.Sprint(ids[0]), 1)
+	})
+	// Nor does it lose the first body, which has no older one to compare with.
+	t.Run("a wrong prefix from the first body on", func(t *testing.T) {
+		_, s, c, _ := lossMailbox(t, 1)
+		s.bodyPrefix = s.bodyPrefix[:len(s.bodyPrefix)-2] + "x/"
+		appendLoss(t, s, 1)
+		never(t, s, c, "0", 1)
 	})
 }
 
-// A mailbox whose first body is lost has no older one to compare with: it takes a day, and a
-// damaged first body never counts, since it looks like a wrong key.
-func TestLostFirstBody(t *testing.T) {
-	b, s, c, ids := lossMailbox(t, 2)
-	path := objectPath(t, s, ids[0])
-	b.swap(path, []byte("\x01damaged"))
-	if n, _ := passes(t, s, c, "0", 24*time.Hour, 20); n != 0 {
-		t.Errorf("a damaged first body counts as lost after %d polls", n)
+// The hour starts only when an older body reads: while objects are being brought back, one
+// that has not arrived yet is not lost because the operator took longer than that.
+func TestLostHourNeedsAnOlderBody(t *testing.T) {
+	for name, damage := range map[string][]byte{"missing": nil, "damaged": []byte("\x01not what was stored")} {
+		t.Run(name, func(t *testing.T) {
+			b, s, c, ids := lossMailbox(t, 3)
+			first := objectPath(t, s, ids[0])
+			old := b.swap(first, damage)
+			b.swap(objectPath(t, s, ids[1]), damage)
+			if n, _ := passes(t, s, c, "0", 24*time.Hour, 20); n != 0 {
+				t.Fatalf("a first body counts as lost after %d polls", n)
+			}
+			if n, _ := passes(t, s, c, fmt.Sprint(ids[0]), 24*time.Hour, 20); n != 0 {
+				t.Fatalf("lost after %d polls with no older body that reads", n)
+			}
+			b.swap(first, old)
+			if _, waiting, err := s.LostBodies(context.Background()); err != nil || waiting != 1 {
+				t.Fatalf("%d waiting: %v", waiting, err)
+			}
+			// The first try is on record and LostBodies made the second.
+			if n, _ := passes(t, s, c, fmt.Sprint(ids[0]), lostStep, 20); n != lostTries-2 {
+				t.Errorf("lost %d polls after the first older body read, want %d", n, lostTries-2)
+			}
+		})
 	}
-	b.swap(path, nil)
-	if n, _ := passes(t, s, c, "0", lostStep, lostTries); n != 0 {
-		t.Errorf("a lost first body counts within the hour, after %d polls", n)
+}
+
+// A replica of the version before missing_since and missing_tries still files mail in a
+// table that has them: both have a default. On PostgreSQL, where hosted mail is, they also
+// come last, so an INSERT that names no columns works too.
+func TestOldInsertIntoBodies(t *testing.T) {
+	_, s, _, _ := lossMailbox(t, 1)
+	statements := []string{"INSERT INTO bodies(message_id,object,size,sha256) VALUES(?,?,?,?)"}
+	if dbbackend.Postgres() {
+		statements = append(statements, "INSERT INTO bodies VALUES(?,?,?,?)")
 	}
-	if n, lost := passes(t, s, c, "0", lostStepAlone, lostTries); n == 0 || fmt.Sprint(lost) != "[true false]" {
-		t.Errorf("a lost first body still holds up the mailbox after a day: %d, %v", n, lost)
+	for i, q := range statements {
+		id, err := s.Append(context.Background(), "INBOX", strings.NewReader("From: a@outside.test\r\n\r\nsmall"), false)
+		must(t, err)
+		if _, err := s.db.Exec(q, id, fmt.Sprintf("%032d", i), 1, []byte("sum")); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		var since, tries int
+		must(t, s.db.QueryRow("SELECT missing_since,missing_tries FROM bodies WHERE message_id=?", id).Scan(&since, &tries))
+		if since != 0 || tries != 0 {
+			t.Errorf("%s: missing_since %d, missing_tries %d", q, since, tries)
+		}
 	}
 }

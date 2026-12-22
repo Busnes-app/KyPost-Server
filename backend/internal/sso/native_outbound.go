@@ -992,7 +992,7 @@ func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error
 		}
 	}
 	filingErr := accountingErr
-	if accepted && len(job.Sent) > 0 && sent == 0 {
+	if accepted && len(job.Sent) > 0 && sent == 0 || job.NoticeOwed() {
 		filingErr = errors.Join(filingErr, s.FileSent(ctx, mailboxID, id))
 	}
 	recoverCtx := mailbox.WithLocalSortBudget(ctx)

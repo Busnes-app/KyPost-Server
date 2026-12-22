@@ -210,12 +210,16 @@ A body that is gone from the bucket ("not found") or damaged there must not hold
 up its mailbox for ever. It counts as lost after seven failed reads ten minutes
 apart, so after about an hour, and a try counts only while an older body of the
 same mailbox can be read. An outage, a refused key or a wrong bucket or prefix
-therefore marks nothing. Two limits:
+therefore loses nothing.
 
-- If the mailbox has no older body in the bucket to compare with, it takes a day,
-  and a damaged body is not marked at all.
-- If every older body of the mailbox is gone too, nothing is marked and its new
-  mail waits, as in an outage.
+If the mailbox has no older body that can be read, nothing shows that KyPost looks
+in the right place: under a wrong prefix, everything written since reads fine, in
+every mailbox. Such a body never counts as lost by itself, and the mailbox's new
+mail waits for you. Every hour the log has the error
+`stored message bodies are missing or damaged and hold up their mailbox` with the
+mailbox. Check the bucket and prefix, then bring the object back as below. If it is
+gone for good, the mailbox goes on once the person marks the message as read, moves
+or deletes it.
 
 Then the poller steps over the message: no rules, sorting or automatic reply, one
 failed entry in the decision log, and the person is notified. Sender, subject and
@@ -226,7 +230,13 @@ An hourly check reads these bodies again. While any are lost it logs the error
 `lostMessageBodies` in `/api/status`; alert on it from one. To repair, bring the
 object back from the bucket's older versions (remove the delete marker or copy
 the version over the key). The message then opens again at once, and the next
-check takes it off the count. Rules are not run on it afterwards.
+check takes it off the count. A check that could not read every mailbox can raise
+the number but not lower it. Rules are not run on it afterwards.
+
+A search says how many messages' text it could not look at because it is lost.
+Stored mail that is encrypted later, once the person has a key, is stepped over in
+the same way: a lost message is logged once, the rest is encrypted, and the lost
+one is encrypted when the hourly check has found it again.
 
 ## Updating KyPost
 

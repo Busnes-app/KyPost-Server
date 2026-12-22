@@ -1246,6 +1246,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     setSearchResults(results);
   }
   const [searchIncomplete, setSearchIncomplete] = useState(false);
+  const [searchLost, setSearchLost] = useState(0);
   const searchKey = searchQuery.trim() ? `${searchField}\n${searchQuery}` : "";
   const lastSearchKeyRef = useRef("");
   async function performSearch() {
@@ -1263,12 +1264,13 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     setSearching(true);
     setActionError("");
     try {
-      const response = await getJSON<{ results: InboxEmail[]; incomplete?: boolean }>(
+      const response = await getJSON<{ results: InboxEmail[]; incomplete?: boolean; lostNotSearched?: number }>(
         `/api/mail/search?q=${encodeURIComponent(searchQuery)}&field=${encodeURIComponent(searchField)}${mailbox ? `&mailbox=${encodeURIComponent(mailbox)}` : ""}&limit=100`
       );
       if (searchId !== searchIdRef.current) return;
       replaceSearchResults((response.results ?? []).filter((item) => !movedDuringSearch.has(item.messageId)));
       setSearchIncomplete(response.incomplete === true);
+      setSearchLost(response.lostNotSearched ?? 0);
       setSearchMode(true);
     } catch (e) {
       if (searchId !== searchIdRef.current) return;
@@ -1981,6 +1983,11 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
               <p className="notice" role="status">
                 Some messages couldn't be searched, so there may be more matches.{" "}
                 <button type="button" className="link-button" disabled={searching} onClick={() => void performSearch()}>Search again</button>
+              </p>
+            ) : null}
+            {searchLost > 0 ? (
+              <p className="notice" role="status">
+                The text of {searchLost} message{searchLost === 1 ? "" : "s"} was lost in storage and couldn't be searched.
               </p>
             ) : null}
           </div>
