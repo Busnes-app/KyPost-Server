@@ -79,8 +79,10 @@ func ParsePurgeKeys(b []byte) ([]PurgeKey, error) {
 // one transaction, and records storage_layout = shared_v2. conn must be a
 // superuser session (creating a BYPASSRLS role and moving ownership need it).
 // It refuses PostgreSQL < 18 and a database that still holds legacy per-user
-// stores: moving those is migrate-shared-tables (PR 5). Re-running converges:
-// roles, grants, policies and functions are re-asserted, keys re-synced (keys
+// stores: moving those is migrate-shared-tables (PR 5). An empty database is
+// enough: the install-wide schemas are created here from the stores' own DDL
+// (the binary must link every store package), and a release that changes that
+// DDL is provisioned again before it runs. Re-running converges: roles, grants, policies and functions are re-asserted, keys re-synced (keys
 // absent from the lists are deactivated). The roles are cluster-wide while its
 // lock holds in one database, so provisioning two databases of a cluster at
 // once can lose a race for a role's row; that rolls back whole and runs again.
@@ -133,6 +135,9 @@ func provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, 
 		}
 		if legacy {
 			return errors.New("this database still holds legacy per-user kypost_f_* stores; migrate-shared-tables must move them before provisioning")
+		}
+		if err := dbbackend.ProvisionFixed(ctx, tx); err != nil {
+			return err
 		}
 		names, err := fs.Glob(sqlFiles, "sql/*.sql")
 		if err != nil {

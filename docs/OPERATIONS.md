@@ -45,8 +45,12 @@ schemas, and the server refuses to start on a provisioned database
 - `--purge-verify-keys`: lines of `<key id> <cell> <hex Ed25519 public key>`,
   the purge authority's verify keys.
 
-It refuses a database that still holds per-user `kypost_f_*` schemas. Rerunning
-it is safe and is how keys rotate: keys absent from the files are deactivated.
+The database may be empty (encoding `UTF8`, locale `C`): provisioning creates
+every table, in one transaction. It refuses a database that still holds per-user
+`kypost_f_*` schemas. Rerunning it is safe and is how keys rotate: keys absent
+from the files are deactivated. The runtime role cannot create or change tables,
+so a release that changes them needs a rerun, with that release's image, before
+its servers start.
 `kypost-server shared-v2 check`, run with the runtime role's
 `KYPOST_DATABASE_URL`, fails unless that role is contained (no superuser, no
 `BYPASSRLS`, no `CREATE`, no access to the key table) and a forged capability is

@@ -128,6 +128,37 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 	}
 }
 
+// Provisioning creates the fixed tables of an empty database (setup's starts
+// empty), and runs a store's DDL again only when a release changed it.
+func TestProvisionCreatesTheFixedTables(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	if n := count(t, e.super, `SELECT count(*) FROM kypost_catalog.stores AS s JOIN pg_namespace AS n ON n.nspname = s.schema
+		WHERE n.nspname IN ('kypost_state', 'kypost_ingress', 'kypost_cloudflare', 'kypost_native_authority', 'kypost_volumes', 'kypost_tenancy')
+		  AND pg_get_userbyid(n.nspowner) = 'kypost_owner'`); n != 6 {
+		t.Fatalf("%d fixed schemas are catalogued and owned by kypost_owner, want 6", n)
+	}
+	pub := e.purgePriv.Public().(ed25519.PublicKey)
+	table := `SELECT count(*) FROM pg_class AS c WHERE c.oid = to_regclass('kypost_tenancy.send_domains')
+		AND pg_get_userbyid(c.relowner) = 'kypost_owner' AND has_table_privilege('kypost', c.oid, 'SELECT')`
+	if _, err := e.super.Exec(ctx, `DROP TABLE kypost_tenancy.send_domains`); err != nil {
+		t.Fatal(err)
+	}
+	// The recorded DDL is this build's: nothing is created, and the gap is named.
+	err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: pub}})
+	if err == nil || !strings.Contains(err.Error(), "kypost_tenancy.send_domains") {
+		t.Fatalf("provisioning with a fixed table lost: %v", err)
+	}
+	// An earlier release's database: its DDL knew no such table.
+	if _, err := e.super.Exec(ctx, `UPDATE kypost_catalog.stores SET ddl = 'earlier' WHERE schema = 'kypost_tenancy'`); err != nil {
+		t.Fatal(err)
+	}
+	e.provision(t, pub)
+	if n := count(t, e.super, table); n != 1 {
+		t.Fatal("the later release's table is missing, or its owner or grant is wrong")
+	}
+}
+
 // Another database's provisioning holds the cluster-wide role rows: this one
 // waits, loses the race for the row, rolls back whole and runs again.
 func TestProvisionRetriesALostRoleRace(t *testing.T) {
