@@ -40,6 +40,12 @@ END
 $idx$;
 CREATE INDEX IF NOT EXISTS mailboxes_org_active
     ON kypost_mail.mailboxes (org_id) WHERE status = 'active';
+-- The highest token version every live row has reached (spec §4.3): the
+-- backfill sets it, sys_thread_backfill_mailboxes (#19) lists the rest. A
+-- mailboxes row has no wake trigger, so neither column wakes mailbox_dirty.
+ALTER TABLE kypost_mail.mailboxes ADD COLUMN IF NOT EXISTS thread_ver_done SMALLINT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS mailboxes_thread_backfill
+    ON kypost_mail.mailboxes (org_id, mailbox_id) WHERE thread_ver_done < active_thread_key_ver;
 
 -- 2. Poller quiet-skip wake queue (its triggers land with the PR 2 store).
 CREATE SEQUENCE IF NOT EXISTS kypost_mail.mailbox_dirty_seq;

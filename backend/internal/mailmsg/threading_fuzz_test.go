@@ -62,3 +62,34 @@ func FuzzReplyThreading(f *testing.F) {
 		}
 	})
 }
+
+// FuzzThreadIDs: whatever the three sender-controlled values, only whole
+// msg-ids come out, at most 512 bytes each and maxThreadRefs parents, unique,
+// with lowercase domains.
+func FuzzThreadIDs(f *testing.F) {
+	f.Add("<a@X.test>", "<b@x.test>", "<a@x.test> <b@x.test>")
+	f.Add("(comment <c@x.test>) <d@x.test>", "", "<<>@>")
+	f.Add(strings.Repeat("<", 1000), strings.Repeat("@>", 1000), "\x00<\xff@x>")
+	f.Fuzz(func(t *testing.T, messageID, inReplyTo, references string) {
+		own, parents := ThreadIDs(messageID, inReplyTo, references)
+		if len(parents) > maxThreadRefs {
+			t.Fatalf("%d parents", len(parents))
+		}
+		seen := map[string]bool{}
+		for i, id := range append([]string{own}, parents...) {
+			if i == 0 && id == "" {
+				continue
+			}
+			at := strings.LastIndexByte(id, '@')
+			if !wholeMsgID.MatchString(id) || len(id) > 512 || at < 0 || id[at:] != strings.ToLower(id[at:]) {
+				t.Fatalf("not a canonical msg-id: %q", id)
+			}
+			if i > 0 {
+				if seen[id] {
+					t.Fatalf("duplicate parent %q", id)
+				}
+				seen[id] = true
+			}
+		}
+	})
+}

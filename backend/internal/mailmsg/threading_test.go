@@ -76,3 +76,34 @@ func TestReplyThreadingLongChainKeepsNewest(t *testing.T) {
 		t.Fatalf("got %v\nwant %v", got, want)
 	}
 }
+
+// ThreadIDs: the first Message-ID, parents from In-Reply-To then References,
+// domains lowercased, duplicates and garbage dropped, and every bound held.
+func TestThreadIDs(t *testing.T) {
+	own, parents := ThreadIDs("(c) <Root.Local@EXAMPLE.Test> <second@x.test>", "<P@X.TEST>", "<root.local@example.test> junk <no-at> <p@x.test>\r\n <q@y.test>")
+	if own != "<Root.Local@example.test>" || strings.Join(parents, " ") != "<P@x.test> <root.local@example.test> <p@x.test> <q@y.test>" {
+		t.Fatalf("got %q %q", own, parents)
+	}
+	if own, parents := ThreadIDs("", "", ""); own != "" || parents != nil {
+		t.Fatalf("empty: %q %q", own, parents)
+	}
+	var many strings.Builder
+	for i := range 100 {
+		fmt.Fprintf(&many, "<r%d@x.test> ", i)
+	}
+	if _, parents := ThreadIDs("<a@x.test>", "", many.String()); len(parents) != maxThreadRefs || parents[0] != "<r0@x.test>" {
+		t.Fatalf("%d parents, first %q", len(parents), parents[0])
+	}
+	// Past 64 KiB of header text nothing more is read, wherever it falls.
+	long := strings.Repeat("x", maxThreadHeaderBytes-3) + "<late@x.test>"
+	if own, _ := ThreadIDs(long, "", ""); own != "" {
+		t.Fatalf("read past the bound: %q", own)
+	}
+	if _, parents := ThreadIDs(strings.Repeat("x", maxThreadHeaderBytes), "<p@x.test>", ""); parents != nil {
+		t.Fatalf("parents read past the bound: %q", parents)
+	}
+	// One id over 503 bytes is not a msg-id.
+	if own, _ := ThreadIDs("<"+strings.Repeat("a", 251)+"@x.test>", "", ""); own != "" {
+		t.Fatalf("oversized id kept: %q", own)
+	}
+}

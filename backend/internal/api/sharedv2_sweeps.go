@@ -103,20 +103,11 @@ func (s *Server) lookupUserByRouteShared(ctx context.Context, kind, key string) 
 // mailbox/bodies.go:430; judgeShared, mailbox/shared_retire.go:100).
 func (s *Server) sweepBodiesShared(ctx context.Context, now time.Time, after *mailbox.MailboxRef) (deleted int) {
 	err := bodySweepPassShared(ctx, now, after, func(m mailbox.MailboxRef) {
-		a, ok, err := s.ssoLifecycle.NativeMailboxAssignment(m.Mailbox)
-		if err == nil && !ok {
-			return
-		}
-		var box *mailbox.Store
-		if err == nil {
-			box, err = mailbox.OpenShared(ctx, m.Org, a.Owner, a.Limits)
-		}
-		if err == nil {
-			var n int
-			n, err = box.SweepBodies(ctx)
+		err := s.withSharedMailbox(ctx, m, func(box *mailbox.Store) error {
+			n, err := box.SweepBodies(ctx)
 			deleted += n
-			_ = box.Close()
-		}
+			return err
+		})
 		if err != nil {
 			s.logger.Error("message body sweep failed for a mailbox", "target", m.Mailbox, "error", err.Error())
 		}
@@ -127,6 +118,41 @@ func (s *Server) sweepBodiesShared(ctx context.Context, now time.Time, after *ma
 	return deleted
 }
 
+// withSharedMailbox opens m under its own capability and runs fn on it; a
+// mailbox no longer assigned is skipped.
+func (s *Server) withSharedMailbox(ctx context.Context, m mailbox.MailboxRef, fn func(*mailbox.Store) error) error {
+	a, ok, err := s.ssoLifecycle.NativeMailboxAssignment(m.Mailbox)
+	if err != nil || !ok {
+		return err
+	}
+	box, err := mailbox.OpenShared(ctx, m.Org, a.Owner, a.Limits)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = box.Close() }()
+	return fn(box)
+}
+
+// backfillThreadsShared brings the threading tokens of each mailbox that
+// sys_thread_backfill_mailboxes lists to its active version (spec §4.3),
+// each under its own capability, paging from *after as the body sweep does.
+func (s *Server) backfillThreadsShared(ctx context.Context, after *mailbox.MailboxRef) (rewritten int) {
+	err := mailboxPassShared(ctx, after, mailbox.ThreadBackfillDueShared, func(m mailbox.MailboxRef) {
+		err := s.withSharedMailbox(ctx, m, func(box *mailbox.Store) error {
+			n, err := box.BackfillThreadsShared(ctx)
+			rewritten += n
+			return err
+		})
+		if err != nil {
+			s.logger.Error("threading token backfill failed for a mailbox", "target", m.Mailbox, "error", err.Error())
+		}
+	})
+	if err != nil && ctx.Err() == nil {
+		s.logger.Error("threading token backfill could not list due mailboxes", "error", err.Error())
+	}
+	return rewritten
+}
+
 // bodySweepPassShared passes each mailbox with a due body tombstone to
 // sweep, paging on (org, mailbox) from *after, so mailboxes whose sweep
 // keeps failing (their tombstones stay due) never hide later ones. A pass
@@ -134,8 +160,16 @@ func (s *Server) sweepBodiesShared(ctx context.Context, now time.Time, after *ma
 // leaves *after at its last mailbox for the next pass, and the last page
 // resets it to the start.
 func bodySweepPassShared(ctx context.Context, now time.Time, after *mailbox.MailboxRef, sweep func(mailbox.MailboxRef)) error {
+	return mailboxPassShared(ctx, after, func(ctx context.Context, after mailbox.MailboxRef, limit int) ([]mailbox.MailboxRef, error) {
+		return mailbox.DueBodyTombstonesShared(ctx, now, after, limit)
+	}, sweep)
+}
+
+// mailboxPassShared is one paged pass over the mailboxes list returns, as
+// bodySweepPassShared describes.
+func mailboxPassShared(ctx context.Context, after *mailbox.MailboxRef, list func(context.Context, mailbox.MailboxRef, int) ([]mailbox.MailboxRef, error), sweep func(mailbox.MailboxRef)) error {
 	for range bodySweepPages {
-		due, err := mailbox.DueBodyTombstonesShared(ctx, now, *after, bodySweepPage)
+		due, err := list(ctx, *after, bodySweepPage)
 		if err != nil {
 			return err
 		}

@@ -15,6 +15,8 @@ import (
 	"unicode/utf8"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 )
 
 // subjectFallbackWindow bounds the subject match used when one side of a reply
@@ -39,13 +41,17 @@ type threadMember struct {
 	reply bool   // the subject carries a reply prefix
 }
 
+// newThreadMember reads a member's ids from its header lines, canonicalised
+// as a store's threading tokens are (mailmsg.ThreadIDs), so either source
+// groups alike.
 func newThreadMember(folder string, ov imapadapter.Overview, lines []string, known bool) threadMember {
 	h := imapadapter.HeaderMap(lines)
-	m := threadMember{folder: folder, ov: ov, known: known}
-	if ids := messageIDToken.FindAllString(strings.Join(h["Message-Id"], " "), 1); len(ids) == 1 {
-		m.own = ids[0]
-	}
-	m.parents = messageIDToken.FindAllString(strings.Join(append(slices.Clone(h["In-Reply-To"]), h["References"]...), " "), -1)
+	own, parents := mailmsg.ThreadIDs(strings.Join(h["Message-Id"], " "), strings.Join(h["In-Reply-To"], " "), strings.Join(h["References"], " "))
+	return threadMemberOf(folder, ov, mailbox.ThreadIDs{Own: own, Parents: parents}, known)
+}
+
+func threadMemberOf(folder string, ov imapadapter.Overview, ids mailbox.ThreadIDs, known bool) threadMember {
+	m := threadMember{folder: folder, ov: ov, known: known, own: ids.Own, parents: ids.Parents}
 	t, err := time.Parse(time.RFC3339, ov.AtUTC)
 	m.at, m.dated = t, err == nil
 	subject := capSubject(ov.Subject)
@@ -168,8 +174,15 @@ func groupThreads(ctx context.Context, members []threadMember) ([][]threadMember
 	return out, nil
 }
 
+// threadIDSource is a mail source that keeps each message's threading ids
+// (the shared_v2 store's tokens, spec §4.3): it answers without reading
+// bodies where it can, and errors.ErrUnsupported where it keeps none.
+type threadIDSource interface {
+	ThreadIDs(ctx context.Context, folder string, uids []int) (map[int]mailbox.ThreadIDs, error)
+}
+
 // listThreadMembers lists the newest limit messages of folder with their
-// threading headers: header lines only, never bodies.
+// threading ids: the store's tokens, or header lines, never bodies.
 func listThreadMembers(ctx context.Context, client imapadapter.Client, folder string, limit int) ([]threadMember, error) {
 	overviews, err := client.ListOverviews(ctx, folder, limit)
 	if err != nil {
@@ -178,6 +191,20 @@ func listThreadMembers(ctx context.Context, client imapadapter.Client, folder st
 	uids := make([]int, 0, len(overviews))
 	for _, ov := range overviews {
 		uids = append(uids, ov.UID)
+	}
+	if source, ok := client.(threadIDSource); ok {
+		ids, err := source.ThreadIDs(ctx, folder, uids)
+		if err == nil {
+			out := make([]threadMember, 0, len(overviews))
+			for _, ov := range overviews {
+				got, known := ids[ov.UID]
+				out = append(out, threadMemberOf(folder, ov, got, known))
+			}
+			return out, nil
+		}
+		if !errors.Is(err, errors.ErrUnsupported) {
+			return nil, err
+		}
 	}
 	lines, err := client.FetchHeaderFields(ctx, folder, uids, threadHeaderFields...)
 	if err != nil {
@@ -210,8 +237,9 @@ type sentMember struct {
 // the inbox window) and the newest `limit` of each Sent folder. Only groups of
 // two or more with a member in mailbox are listed; every other message is its
 // own conversation. ponytail: grouped per window and recomputed per request,
-// so a member older than the window is not joined; a native mailbox reads each
-// stored message to find its headers.
+// so a member older than the window is not joined; a native mailbox on
+// today's layout reads each stored message to find its headers (the shared
+// layout reads its tokens instead).
 func (s *Server) handleInboxConversations(w http.ResponseWriter, r *http.Request) {
 	limit := maxInboxLimit
 	if v, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && v > 0 && v <= maxInboxLimit {

@@ -2,6 +2,7 @@ package mailbox
 
 import (
 	"context"
+	"sync"
 	"testing"
 )
 
@@ -49,3 +50,24 @@ func FakeObjectBodiesForTest(t *testing.T) (keys func(mailbox string) []string) 
 }
 
 func (s *Store) LegacyHandleForTest() error { return s.db.PingContext(context.Background()) }
+
+// PauseThreadVersionForTest makes the next writer that reads the active token
+// version signal read and then wait for release.
+func PauseThreadVersionForTest(t *testing.T) (read <-chan struct{}, release func()) {
+	r, done := make(chan struct{}), make(chan struct{})
+	threadVersionHook = func() {
+		threadVersionHook = nil
+		close(r)
+		<-done
+	}
+	t.Cleanup(func() { threadVersionHook = nil })
+	var once sync.Once
+	return r, func() { once.Do(func() { close(done) }) }
+}
+
+// SetThreadBackfillBatchForTest shrinks the backfill's read batch.
+func SetThreadBackfillBatchForTest(t *testing.T, n int) {
+	old := threadBackfillBatch
+	threadBackfillBatch = n
+	t.Cleanup(func() { threadBackfillBatch = old })
+}
