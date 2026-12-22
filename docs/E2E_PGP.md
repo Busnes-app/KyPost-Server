@@ -1217,8 +1217,14 @@ server backstops this: a plaintext draft from a client-custody account is
 refused with the same 409 `clientSideNeeded` shape as a plaintext send, so
 a regressed or native client cannot put cleartext in that account's Drafts.
 Native clients on a client-custody account therefore have to encrypt drafts
-on device, the way they already encrypt sends; accounts in any other state
-keep plaintext drafts, and the native gap is tracked per client.
+on device, the way they already encrypt sends. Accounts in any other state
+keep plaintext drafts, except of a message marked Encrypt: a client sends
+`encrypt: true` with the draft, and one that is not already encrypted is
+refused for every account with 409 `code: "encrypted_draft_required"`. The
+copy a held or scheduled send returns to Drafts follows the same rule and
+answers with the same code. The browser does not send such a draft: it keeps
+the message open and offers **Set up a key** and **Turn off Encrypt**. The
+autosave snapshot records the Encrypt choice, so a reload keeps the rule.
 
 Because the default *key-custody mode* (`client`) is unchanged, offering this
 choice was safe to ship incrementally: existing installs keep generating

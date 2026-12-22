@@ -176,6 +176,8 @@ export type DraftSnapshot = {
   /** The mailbox compose was pinned to ("" is the primary, and what older snapshots read as) and its From. */
   mailbox: string;
   from: string;
+  /** Encrypt was ticked: restored, so a reload cannot turn it into a draft saved as readable text. */
+  encrypt?: boolean;
   savedAt: string;
 };
 
@@ -188,6 +190,7 @@ export type DraftInput = {
   attachments: ComposeAttachment[];
   mailbox: string;
   from: string;
+  encrypt?: boolean;
 };
 
 /**
@@ -197,7 +200,7 @@ export type DraftInput = {
  * markup before deciding — otherwise every freshly opened compose window looks
  * like unsaved work and stomps a real snapshot with an empty one.
  */
-export function hasContent(draft: Omit<DraftInput, "mailbox" | "from">): boolean {
+export function hasContent(draft: Omit<DraftInput, "mailbox" | "from" | "encrypt">): boolean {
   const bodyText = new DOMParser().parseFromString(draft.body, "text/html").body.textContent?.trim() ?? "";
   return Boolean(
     draft.to.trim() ||
@@ -246,7 +249,8 @@ export async function saveDraftSnapshot(userId: string, draft: DraftInput): Prom
       body: draft.body,
       attachmentNames: draft.attachments.map((a) => a.name),
       mailbox: draft.mailbox,
-      from: draft.from
+      from: draft.from,
+      encrypt: draft.encrypt === true
     };
     const savedAt = new Date().toISOString();
     let stored: StoredSnapshot;
@@ -322,6 +326,7 @@ export async function loadDraftSnapshot(userId: string): Promise<DraftSnapshot |
         : [],
       mailbox: typeof fields.mailbox === "string" ? fields.mailbox : "",
       from: typeof fields.from === "string" ? fields.from : "",
+      encrypt: fields.encrypt === true,
       savedAt: stored.savedAt ?? ""
     };
   } catch {

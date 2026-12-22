@@ -19,7 +19,7 @@ import { DRIVE_NAME } from "../brand";
 /** The compose dialog. All state lives in useCompose, which App owns so pages can open it. */
 export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { compose: Compose; mailboxes: UserMailbox[]; calendarOrigin?: string }) {
   const {
-    composeOpen, composeSending, composeSavingDraft, composeError, composeBillingURL, composeSuccess, composeNotice, setComposeNotice, composeAutosaveFailed,
+    composeOpen, composeSending, composeSavingDraft, composeError, composeEncryptBlocked, turnOffComposeEncrypt, composeBillingURL, composeSuccess, composeNotice, setComposeNotice, composeAutosaveFailed,
     composeFrom, setComposeFrom, composeFromChoices, composeFromRequired, sendAsOptions,
     composeTo, setComposeTo, composeCc, setComposeCc, composeBcc, setComposeBcc, addTokenToField,
     composeSubject, setComposeSubject, composeAttachments, removeComposeAttachment, handleAttachmentPick, composeFilesBlocked,
@@ -34,6 +34,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
   const [contactPickerOpen, setContactPickerOpen] = useState(false);
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const composeDialogRef = useRef<HTMLDialogElement | null>(null);
+  const saveDraftRef = useRef<HTMLButtonElement | null>(null);
   useDialogOpen(composeDialogRef, composeOpen);
 
   return (
@@ -82,6 +83,17 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
             {composeError ? <p className="notice notice-error" role="alert" style={{ margin: 0 }}>
               {composeError}{composeBillingURL ? <> <a href={composeBillingURL} target="_blank" rel="noopener noreferrer">Open billing</a></> : null}
             </p> : null}
+            {composeEncryptBlocked ? (
+              <div className="notice notice-error compose-encrypt-blocked" role="alert">
+                <span>{composeEncryptBlocked}</span>
+                {/* A new tab: this window holds the message, and attachments live nowhere else. */}
+                <a href="/settings/account?tab=mail" target="_blank" rel="noopener noreferrer">Set up a key</a>
+                <button type="button" onClick={() => {
+                  turnOffComposeEncrypt();
+                  saveDraftRef.current?.focus();
+                }}>Turn off Encrypt</button>
+              </div>
+            ) : null}
             <PgpUnlockDialog
               open={composeUnlockOpen}
               reason={composeSnapshotPending.current ? "to restore your unsent draft" : "to sign and encrypt this message"}
@@ -276,7 +288,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
             <div className="compose-actionbar" role="group" aria-label="Message actions">
                 <button type="button" className="compose-send btn-primary" onClick={() => void sendComposeEmail()} disabled={composeSending || composeSavingDraft || uploading}>{composeSending ? "Sending..." : "Send"}</button>
                 <button type="button" className="compose-save-draft" onClick={() => setScheduleOpen(true)} disabled={composeSending || composeSavingDraft || uploading}>Schedule…</button>
-                <button type="button" className="compose-save-draft" onClick={() => void saveComposeDraft()} disabled={composeSending || composeSavingDraft}>Save Draft</button>
+                <button ref={saveDraftRef} type="button" className="compose-save-draft" onClick={() => void saveComposeDraft()} disabled={composeSending || composeSavingDraft}>Save Draft</button>
                 <button type="button" className="compose-attach" onClick={() => attachmentInputRef.current?.click()} disabled={composeSending || composeSavingDraft || composeFilesBlocked !== ""} title={composeFilesBlocked || undefined}>Attach</button>
                 {composeFilesBlocked ? <span className="compose-files-blocked">{composeFilesBlocked}</span> : null}
                 {/* Warm-up allows no files at all, Drive links included (owner, 4 Dec). */}

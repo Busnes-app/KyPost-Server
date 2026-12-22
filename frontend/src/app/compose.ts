@@ -105,6 +105,15 @@ export function keylessRecipientsFrom409(error: unknown): string[] | null {
 }
 
 
+/**
+ * True when the server refused to keep a message marked Encrypt in Drafts as
+ * readable text: a plain draft, or a held or scheduled send, whose copy
+ * returns there.
+ */
+export function needsEncryptedDraft(error: unknown): boolean {
+  return error instanceof HttpError && error.status === 409 && (error.body as { code?: unknown } | undefined)?.code === "encrypted_draft_required";
+}
+
 // Pulls the changed-key recipient list out of /api/mail/send's 409 body.
 //
 // Deliberately separate from keylessRecipientsFrom409: the two 409s mean

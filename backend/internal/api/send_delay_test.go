@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
@@ -308,5 +310,41 @@ func TestSendDelaySurvivesRestart(t *testing.T) {
 	}
 	if rec := f.post("/api/scheduled/"+id+"/cancel", nil); rec.Code != http.StatusConflict {
 		t.Fatalf("cancel after release: %d", rec.Code)
+	}
+}
+
+// The copy a held or scheduled send returns to Drafts follows the draft rule:
+// marked Encrypt with no key to encrypt it to, the send is refused with the
+// same code and nothing is stored or sent.
+func TestEncryptedHoldWithoutAKeyIsRefusedLikeItsDraft(t *testing.T) {
+	f := newScheduledFixture(t, "250 queued")
+	f.setSendDelay(t, 30)
+	bob, err := pgpmailtest.GenerateIdentity("Bob", "bob@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := f.srv.userContactsStore(f.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Upsert(contacts.Contact{FormattedName: "Bob", Emails: []contacts.ContactValue{{Value: "bob@example.com"}}, PGPKey: bob.ArmoredPublicKey}); err != nil {
+		t.Fatal(err)
+	}
+	for name, when := range map[string]map[string]any{
+		"held":      {"sendDelay": true},
+		"scheduled": {"sendAt": sendTime().Format(time.RFC3339)},
+	} {
+		body := map[string]any{"to": "bob@example.com", "subject": "secret", "body": "secret", "encrypt": true}
+		for k, v := range when {
+			body[k] = v
+		}
+		rec := f.post("/api/mail/send", body)
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"code":"encrypted_draft_required"`) {
+			t.Errorf("%s: %d %s", name, rec.Code, rec.Body.String())
+		}
+	}
+	rows, _ := f.srv.globalStore.ListScheduledSends(context.Background(), f.userID, f.userID)
+	if dials, _ := f.smtp.counts(); dials != 0 || len(rows) != 0 || len(f.fake.savedDrafts) != 0 {
+		t.Fatalf("a refused send left %d rows, %d dials, %d drafts", len(rows), dials, len(f.fake.savedDrafts))
 	}
 }

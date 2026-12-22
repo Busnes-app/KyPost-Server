@@ -23,10 +23,12 @@ vi.mock("../api/client", () => ({
 }));
 
 const sendClientEncryptedMail = vi.fn(async (_req: Record<string, unknown>) => ({ scheduled: true }));
+const getPGPBootstrap = vi.fn(async (): Promise<{ protection: string }> => ({ protection: "" }));
 const resolveRecipientKeys = vi.fn(async (addresses: string[], _sign?: boolean) => ({ results: addresses.map((address) => ({ address, usable: true, publicKey: "key", tier: "verified" })) }));
 vi.mock("../api/pgp", () => ({
   checkPGPRecipients: async () => ({ results: [] }),
   createSealedPickup: vi.fn(),
+  getPGPBootstrap: () => getPGPBootstrap(),
   getPGPDiscoverySettings: async () => null,
   resolveRecipientKeys: (addresses: string[], sign?: boolean) => resolveRecipientKeys(addresses, sign),
   sendClientEncryptedMail: (req: Record<string, unknown>) => sendClientEncryptedMail(req)
@@ -44,8 +46,9 @@ const session: { clientProtected: boolean; custody?: string; locked?: boolean } 
 vi.mock("../lib/pgpSession", () => ({
   accountAddress: () => "alice@example.com",
   isClientProtected: () => session.clientProtected,
+  loadPGPSession: async () => { session.clientProtected = true; session.custody = undefined; },
   needsUnlock: () => session.locked ?? false,
-  pgpCustody: () => session.custody ?? (session.clientProtected ? "client" : "none"),
+  pgpCustody: () => session.custody ?? (session.clientProtected ? "client" : "other"),
   pgpSessionState: () => ({ bootstrap: { keyring: { materialGeneration: 1 } } }),
   subscribePGPSession: () => () => {}
 }));
@@ -66,6 +69,7 @@ vi.mock("../lib/pgpClient", () => ({
   OUTER_PLACEHOLDER_SUBJECT: "[Encrypted] Email sent by Krotri Mail"
 }));
 
+import { loadDraftSnapshot, saveDraftSnapshot } from "../app/draftAutosave";
 import { useCompose } from "./useCompose";
 
 /** A promise and its resolver, both ready before anything awaits it. */
@@ -463,6 +467,99 @@ describe("compose error labels", () => {
     await act(() => result.current.sendComposeEmail());
     expect(result.current.composeError).toBe("Send failed: SMTP refused");
   });
+});
+
+describe("Encrypt ticked with no key to encrypt a draft to", () => {
+  const drafts = () => postJSON.mock.calls.filter(([url]) => url === "/api/mail/draft");
+  const stored = async () => {
+    const got = await loadDraftSnapshot("u1");
+    return got === "locked" ? null : got;
+  };
+
+  function openWith(encrypt: boolean) {
+    session.clientProtected = false;
+    const { result } = renderHook(() => useCompose({ userId: "u1", mailboxes: [] }));
+    act(() => result.current.openComposeWindow());
+    act(() => {
+      result.current.setComposeTo({ tokens: [], draft: "bob@example.com" });
+      result.current.setComposeSubject("private plans");
+      result.current.setComposeEncrypt(encrypt);
+    });
+    return result;
+  }
+
+  it("refuses the draft without a request and keeps the text, once", async () => {
+    vi.useFakeTimers();
+    const result = openWith(true);
+    await act(() => result.current.saveComposeDraft());
+    expect(result.current.composeEncryptBlocked).toMatch(/can't be saved encrypted until you set up a key/);
+    // Autosave goes on in this browser: no request, no second message, nothing lost.
+    act(() => result.current.setComposeSubject("private plans, part two"));
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(postJSON).not.toHaveBeenCalled();
+    expect(result.current.composeOpen).toBe(true);
+    expect(result.current.composeError).toBe("");
+    expect(await stored()).toMatchObject({ subject: "private plans, part two", encrypt: true });
+  });
+
+  it("keeps Encrypt ticked on a message restored after a reload", async () => {
+    await saveDraftSnapshot("u1", { to: "bob@example.com", cc: "", bcc: "", subject: "private plans", body: "<p>x</p>", attachments: [], mailbox: "", from: "", encrypt: true });
+    session.clientProtected = false;
+    const { result } = renderHook(() => useCompose({ userId: "u1", mailboxes: [] }));
+    act(() => result.current.openComposeWindow());
+    await waitFor(() => expect(result.current.composeSubject).toBe("private plans"));
+    expect(result.current.composeEncrypt).toBe(true);
+    await act(() => result.current.saveComposeDraft());
+    expect(postJSON).not.toHaveBeenCalled();
+  });
+
+  it("saves the readable draft only after Turn off Encrypt, saying so", async () => {
+    const result = openWith(true);
+    await act(() => result.current.saveComposeDraft());
+    act(() => result.current.turnOffComposeEncrypt());
+    expect(result.current.composeEncryptBlocked).toBe("");
+    expect(result.current.composeNotice).toBe("Encrypt is off. A draft saved now is stored as readable text.");
+    expect(drafts()).toHaveLength(0);
+    await act(() => result.current.saveComposeDraft());
+    expect(drafts()).toHaveLength(1);
+    expect(drafts()[0][1]).toMatchObject({ subject: "private plans", encrypt: false });
+  });
+
+  it("saves it encrypted once a key was set up in another tab", async () => {
+    const result = openWith(true);
+    await act(() => result.current.saveComposeDraft());
+    getPGPBootstrap.mockResolvedValueOnce({ protection: "client" });
+    await act(() => result.current.saveComposeDraft());
+    expect(result.current.composeEncryptBlocked).toBe("");
+    expect(drafts()).toHaveLength(1);
+    expect(drafts()[0][1]).toMatchObject({ pgpDraft: "draft-ciphertext", body: "" });
+    expect(JSON.stringify(postJSON.mock.calls)).not.toContain("private plans");
+  });
+
+  it("still refuses when the key check fails, and autosave goes on", async () => {
+    const result = openWith(true);
+    getPGPBootstrap.mockRejectedValueOnce(new Error("offline"));
+    await act(() => result.current.saveComposeDraft());
+    expect(result.current.composeEncryptBlocked).toMatch(/nothing was saved to Drafts/);
+    expect(postJSON).not.toHaveBeenCalled();
+    await waitFor(async () => expect(await stored()).toMatchObject({ subject: "private plans" }), { timeout: 3000 });
+  });
+
+  it.each([[undefined, "held for your send delay"], [new Date(Date.now() + 2 * 3_600_000), "scheduled"]] as const)(
+    "offers the same choice when a send's Drafts copy is refused (%s)", async (sendAt, word) => {
+      const result = openWith(true);
+      getSendDelay.mockResolvedValue(30);
+      postJSON.mockRejectedValueOnce(new HttpError("request failed: 409", 409, { code: "encrypted_draft_required", error: "x" }));
+      await act(() => result.current.sendComposeEmail(sendAt));
+      expect(result.current.composeEncryptBlocked).toContain(`can't be ${word} encrypted until you set up a key`);
+      expect(result.current.composeError).toBe("");
+      expect(result.current.composeSubject).toBe("private plans");
+      // With the key now set up elsewhere, Send again encrypts here.
+      getPGPBootstrap.mockResolvedValueOnce({ protection: "client" });
+      await act(() => result.current.sendComposeEmail(sendAt));
+      expect(sendClientEncryptedMail).toHaveBeenCalledTimes(1);
+      expect(sendClientEncryptedMail.mock.calls[0][0]).toMatchObject({ draftCopy: "draft-ciphertext" });
+    });
 });
 
 describe("autosave failure notice", () => {

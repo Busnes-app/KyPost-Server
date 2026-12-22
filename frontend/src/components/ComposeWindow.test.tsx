@@ -13,7 +13,7 @@ const fake = (fields: Record<string, unknown>) => new Proxy(fields, {
 
 describe("ComposeWindow New meeting", () => {
   const compose = fake({
-    composeBillingURL: "", composeHolds: [],
+    composeBillingURL: "", composeEncryptBlocked: "", composeHolds: [],
     composeOpen: true, composeSending: false, composeSavingDraft: false, composeFromChoices: [], sendAsOptions: [],
     composeTo: { tokens: [{ email: "bob@example.net", isCustom: true }], draft: "" },
     composeCc: { tokens: [{ email: "carol@example.org", isCustom: true }], draft: "" },
@@ -43,5 +43,19 @@ describe("ComposeWindow New meeting", () => {
     expect(link.getAttribute("href")).toBe("https://billing.krotri.app/billing");
     expect(link.getAttribute("target")).toBe("_blank");
     expect(link.getAttribute("rel")).toContain("noopener");
+  });
+
+  it("offers both ways out of a refused encrypted draft, the key page outside the draft tab", async () => {
+    HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
+    const turnOffComposeEncrypt = vi.fn();
+    render(<ComposeWindow compose={fake({ ...compose, composeError: "", composeEncryptBlocked: "This draft can't be saved encrypted.", turnOffComposeEncrypt })} mailboxes={[]} />);
+    expect(screen.getByRole("alert").textContent).toContain("can't be saved encrypted");
+    const link = screen.getByRole("link", { name: "Set up a key" });
+    expect(link.getAttribute("href")).toBe("/settings/account?tab=mail");
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("rel")).toContain("noopener");
+    await userEvent.click(screen.getByRole("button", { name: "Turn off Encrypt" }));
+    expect(turnOffComposeEncrypt).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Save Draft" }));
   });
 });
