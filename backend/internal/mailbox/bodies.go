@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
@@ -57,6 +58,17 @@ var objectBodies func(Owner) (*vol.Object, BodyScope, error)
 func SetObjectBodies(place func(Owner) (*vol.Object, BodyScope, error)) { objectBodies = place }
 
 var errBody = errors.New("mailbox body failed its size or digest check")
+
+// errUnavailable wraps every failure to read a stored body from object storage, errBody
+// included: that one message cannot be read now, the mailbox itself can.
+var errUnavailable = errors.New("mailbox body unavailable")
+
+// largeBody is a body whose read holds one of largeReads: at most four such reads run at
+// once in the process, so many people opening large mail together hold no more than about
+// 200 MiB in flight (each up to 25 MiB, sealed and opened).
+const largeBody = 1 << 20
+
+var largeReads = make(chan struct{}, 4)
 
 // bodyCommitHook runs between writing an object and committing the row that names it
 // (tests: a crash there).
@@ -226,56 +238,79 @@ func (s *Store) body(ctx context.Context, q rowQuerier, id int64, raw []byte, li
 
 // readObject reads a body object and checks it against its row's size and SHA-256.
 func (s *Store) readObject(ctx context.Context, object string, size int64, sum []byte) ([]byte, error) {
-	b, _, err := s.objects.Read(ctx, s.bodyPrefix+object)
+	if size >= largeBody {
+		select {
+		case largeReads <- struct{}{}:
+			defer func() { <-largeReads }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	b, err := s.objects.ReadBody(ctx, s.bodyPrefix+object, size)
 	if err != nil {
-		return nil, fmt.Errorf("mailbox body unavailable: %w", err)
+		return nil, fmt.Errorf("%w: %w", errUnavailable, err)
 	}
 	if h := sha256.Sum256(b); int64(len(b)) != size || !bytes.Equal(h[:], sum) {
-		return nil, errBody
+		return nil, fmt.Errorf("%w: %w", errUnavailable, errBody)
 	}
 	return b, nil
 }
 
-// resolveMany resolves bodies, at most four object reads in flight (spec §3.1 #5).
-func (s *Store) resolveMany(ctx context.Context, bodies []storedBody, limit int64) (map[int64][]byte, error) {
-	out := make(map[int64][]byte, len(bodies))
+// bodyResult is one body of several read together: its bytes, or its own error.
+type bodyResult struct {
+	raw []byte
+	err error
+}
+
+// resolveMany resolves bodies, at most four object reads in flight (spec §3.1 #5). Each
+// keeps its own error; one that is gone is left out.
+func (s *Store) resolveMany(ctx context.Context, bodies []storedBody, limit int64) map[int64]bodyResult {
+	out := make(map[int64]bodyResult, len(bodies))
 	var mu sync.Mutex
-	g, gctx := errgroup.WithContext(ctx)
+	var g errgroup.Group
 	g.SetLimit(4)
 	for _, b := range bodies {
 		g.Go(func() error {
-			raw, err := s.resolve(gctx, b, copyReadLimit(limit, b.copyID))
+			raw, err := s.resolve(ctx, b, copyReadLimit(limit, b.copyID))
 			if errors.Is(err, ErrNotFound) {
 				return nil
 			}
-			if err != nil {
-				return err
-			}
 			mu.Lock()
-			out[b.id] = raw
-			mu.Unlock()
+			defer mu.Unlock()
+			out[b.id] = bodyResult{raw, err}
 			return nil
 		})
 	}
-	return out, g.Wait()
+	_ = g.Wait()
+	return out
 }
 
-// readAhead returns a reader of ids' bodies, asked for by index in ascending order. With
-// object storage it reads up to four ahead at once, so a page of bodies does not wait for one
-// object after another; each body keeps its own error. Without, it reads one per call.
-func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit int64) func(i int) ([]byte, error) {
-	type result struct {
-		raw []byte
-		err error
-	}
-	var ahead [4]result
+// readAhead returns a reader of ids' bodies, asked for by index in ascending order with
+// the bytes the caller's budget has left. With object storage it reads up to four ahead at
+// once, so a page of bodies does not wait for one object after another, but never more than
+// searchBatchBytes or that budget together: a larger body is read alone, when it is asked
+// for. Each body keeps its own error. Without object storage it reads one per call.
+func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit int64) func(i int, room int64) ([]byte, error) {
+	var ahead [4]bodyResult
+	var sizes map[int64]int64
 	first, n := 0, 0
-	return func(i int) ([]byte, error) {
+	return func(i int, room int64) ([]byte, error) {
 		if s.objects == nil {
 			return s.rawWithin(ctx, folder, ids[i], limit)
 		}
+		if sizes == nil {
+			var err error
+			if sizes, err = s.bodySizes(ctx, folder, ids); err != nil {
+				return nil, err
+			}
+		}
 		if i >= first+n {
-			first, n = i, min(len(ahead), len(ids)-i)
+			first, n = i, 1
+			total := sizes[ids[i]]
+			for n < len(ahead) && i+n < len(ids) && total+sizes[ids[i+n]] <= min(room, searchBatchBytes) {
+				total += sizes[ids[i+n]]
+				n++
+			}
 			var wg sync.WaitGroup
 			for k := range n {
 				wg.Go(func() { ahead[k].raw, ahead[k].err = s.rawWithin(ctx, folder, ids[first+k], limit) })
@@ -283,9 +318,50 @@ func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit
 			wg.Wait()
 		}
 		r := ahead[i-first]
-		ahead[i-first] = result{} // held once: the caller's budget counts it from here
+		ahead[i-first] = bodyResult{} // held once: the caller's budget counts it from here
 		return r.raw, r.err
 	}
+}
+
+// bodySizes returns the stored size of each live message among ids in folder.
+func (s *Store) bodySizes(ctx context.Context, folder string, ids []int64) (map[int64]int64, error) {
+	sizes := make(map[int64]int64, len(ids))
+	if s.shared != nil {
+		return sizes, s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+			rows, err := tx.Query(ctx, `SELECT id, size_bytes FROM kypost_mail.messages
+ WHERE org_id = $1 AND mailbox_id = $2 AND folder = $3 AND id = ANY ($4) AND body_state > 0`, s.org(), s.mbx(), folder, ids)
+			if err != nil {
+				return err
+			}
+			var id, size int64
+			_, err = pgx.ForEachRow(rows, []any{&id, &size}, func() error {
+				sizes[id] = size
+				return nil
+			})
+			return err
+		})
+	}
+	if len(ids) == 0 {
+		return sizes, nil
+	}
+	args := make([]any, 0, len(ids)+1)
+	args = append(args, folder)
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id,length(raw)+coalesce((SELECT size FROM bodies WHERE message_id=messages.id),0) FROM messages WHERE folder=? AND raw IS NOT NULL AND id IN (?`+strings.Repeat(",?", len(ids)-1)+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, size int64
+		if err := rows.Scan(&id, &size); err != nil {
+			return nil, err
+		}
+		sizes[id] = size
+	}
+	return sizes, rows.Err()
 }
 
 func (s *Store) epoch() string {

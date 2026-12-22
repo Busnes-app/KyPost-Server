@@ -38,6 +38,10 @@ func (c *Client) MessageReferenceGeneration() string { return c.store.MessageRef
 const batchBytes = int64(192 << 20)
 const batchCount = 1000
 
+// maxUnavailable is how many unreadable bodies a page tries before it stops asking the
+// bucket: each can take ReadBody's two full tries.
+const maxUnavailable = 4
+
 // NewClient borrows the store; the caller owns its lifetime and closure.
 func NewClient(store *Store, from string) (*Client, error) {
 	a, err := mail.ParseAddress(from)
@@ -232,6 +236,7 @@ func (c *Client) GetMessageBodies(ctx context.Context, folder string, uids []int
 	read := c.store.readAhead(ctx, folder, int64s(uids), mailmsg.MaxInboundMessageBytes)
 	out := map[int]imapadapter.MessageContent{}
 	var used int64
+	unavailable := 0
 	for i, uid := range uids {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -239,8 +244,18 @@ func (c *Client) GetMessageBodies(ctx context.Context, folder string, uids []int
 		if _, seen := out[uid]; seen {
 			continue
 		}
-		p, size, err := parseStored(read(i))
+		if unavailable == maxUnavailable {
+			out[uid] = imapadapter.MessageContent{Unavailable: true}
+			continue
+		}
+		p, size, err := parseStored(read(i, batchBytes-used))
 		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		// One body the bucket does not give must not cost the caller the others.
+		if errors.Is(err, errUnavailable) && ctx.Err() == nil {
+			unavailable++
+			out[uid] = imapadapter.MessageContent{Unavailable: true}
 			continue
 		}
 		if err != nil && !errors.Is(err, imapadapter.ErrMalformedMIME) && !errors.Is(err, mailmsg.ErrMessageTooLarge) {
@@ -290,6 +305,9 @@ func (c *Client) ListUnreadMessages(ctx context.Context, folder string, limit in
 		b, ok := bodies[o.UID]
 		if !ok || b.TooLarge {
 			continue
+		}
+		if b.Unavailable { // this list has no way to say so
+			return nil, errUnavailable
 		}
 		out = append(out, imapadapter.UnreadMessage{MessageID: o.MessageID, Subject: o.Subject, Sender: o.Sender, SenderBindingAddress: o.SenderBindingAddress, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, Keywords: o.Keywords, AtUTC: o.AtUTC, Status: o.Status, Body: b.Body, BodyMode: b.BodyMode, HasAttachments: b.HasAttachments, PGPEncryptedPayload: b.PGPEncryptedPayload, PGPEncrypted: b.PGPEncrypted, PGPSignaturePayload: b.PGPSignaturePayload})
 	}
@@ -347,9 +365,13 @@ func (c *Client) ListUnreadInbox(ctx context.Context, checkpoint string) ([]imap
 	next := after
 	for i, m := range messages {
 		o := nativeOverview(m)
-		p, size, err := parseStored(read(i))
+		p, size, err := parseStored(read(i, batchBytes-used))
 		if errors.Is(err, ErrNotFound) {
 			continue
+		}
+		// Hand over the mail before an unreadable body; the checkpoint stays before it.
+		if errors.Is(err, errUnavailable) && len(out) > 0 {
+			break
 		}
 		tooLarge := errors.Is(err, mailmsg.ErrMessageTooLarge)
 		malformed := errors.Is(err, imapadapter.ErrMalformedMIME)
@@ -422,7 +444,7 @@ func (c *Client) FetchHeaderFields(ctx context.Context, folder string, uids []in
 		if _, exists := out[uid]; exists {
 			continue
 		}
-		raw, err := read(i)
+		raw, err := read(i, batchBytes-used)
 		if errors.Is(err, ErrNotFound) || errors.Is(err, mailmsg.ErrMessageTooLarge) {
 			continue
 		}
@@ -603,13 +625,14 @@ var searchFetched func(ids []int64)
 // any other ID reads as absent. With object storage or shared_v2 it reads the
 // next messages up to searchBatchBytes together (rawMany), so a search does not
 // wait for one object after another; otherwise one message per call. A page
-// never holds more than that.
+// never holds more than that. A body that cannot be read is an error only when its message
+// is reached: a page may be full before.
 func (s *Store) searchBodies(ctx context.Context, folder string, ids []int64, sizes map[int64]int64) func(id int64) ([]byte, bool, error) {
-	var batch map[int64][]byte
+	var batch map[int64]bodyResult
 	return func(id int64) ([]byte, bool, error) {
-		if raw, ok := batch[id]; ok {
+		if r, ok := batch[id]; ok {
 			delete(batch, id)
-			return raw, true, nil
+			return r.raw, true, r.err
 		}
 		if len(ids) == 0 || ids[0] != id {
 			return nil, false, nil
@@ -627,33 +650,30 @@ func (s *Store) searchBodies(ctx context.Context, folder string, ids []int64, si
 			return nil, false, err
 		}
 		ids = ids[n:]
-		raw, ok := batch[id]
+		r, ok := batch[id]
 		delete(batch, id)
-		return raw, ok, nil
+		return r.raw, ok, r.err
 	}
 }
 
 // rawMany reads the live messages among ids in folder, each within limit,
-// omitting missing ones; the shared_v2 layout reads them in one query, and
+// omitting missing ones, each other failure under its own ID; the shared_v2 layout reads them in one query, and
 // today's layout up to four at once when bodies may be objects.
-func (s *Store) rawMany(ctx context.Context, folder string, ids []int64, limit int64) (map[int64][]byte, error) {
+func (s *Store) rawMany(ctx context.Context, folder string, ids []int64, limit int64) (map[int64]bodyResult, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
 	if s.shared != nil {
 		return s.rawManyShared(ctx, folder, ids, limit)
 	}
-	out := make(map[int64][]byte, len(ids))
+	out := make(map[int64]bodyResult, len(ids))
 	read := s.readAhead(ctx, folder, ids, limit)
 	for i, id := range ids {
-		raw, err := read(i)
+		raw, err := read(i, searchBatchBytes)
 		if errors.Is(err, ErrNotFound) {
 			continue
 		}
-		if err != nil {
-			return nil, err
-		}
-		out[id] = raw
+		out[id] = bodyResult{raw, err}
 	}
 	return out, nil
 }

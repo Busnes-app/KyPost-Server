@@ -20,13 +20,16 @@ import (
 )
 
 // watchedBucket is a bucket that can refuse every write, runs onPut during a write, and
-// holds reads until a second one is in flight (or 2 s), recording the most at once.
+// holds reads until a second one is in flight (or 2 s), recording the most at once. It
+// answers 403 for a denied path.
 type watchedBucket struct {
 	mu             sync.Mutex
 	objects        map[string][]byte
 	refuse         bool
 	onPut          func()
 	reading, peak  int
+	total          int
+	denied         map[string]bool
 	together       chan struct{}
 	togetherClosed bool
 }
@@ -53,6 +56,7 @@ func (b *watchedBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	b.mu.Lock()
 	b.reading++
+	b.total++
 	b.peak = max(b.peak, b.reading)
 	if b.reading == 2 && !b.togetherClosed {
 		close(b.together)
@@ -60,6 +64,7 @@ func (b *watchedBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	wait := b.together
 	body, ok := b.objects[r.URL.Path]
+	denied := b.denied[r.URL.Path]
 	b.mu.Unlock()
 	select {
 	case <-wait:
@@ -69,6 +74,10 @@ func (b *watchedBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b.mu.Lock()
 	b.reading--
 	b.mu.Unlock()
+	if denied {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	if !ok {
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -81,7 +90,7 @@ func (b *watchedBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (b *watchedBucket) watch() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.peak, b.together, b.togetherClosed = 0, make(chan struct{}), false
+	b.peak, b.total, b.together, b.togetherClosed = 0, 0, make(chan struct{}), false
 }
 
 func (b *watchedBucket) set(refuse bool, onPut func()) {

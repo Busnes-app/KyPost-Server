@@ -136,7 +136,11 @@ type MessageContent struct {
 	DeliveredTo []string
 	// ParseError permits one malformed UID without failing a whole body batch.
 	ParseError bool
-	Body       string
+	// Unavailable is set instead of everything else when the body exists but could not be
+	// read now (native mail in object storage). A page shows the message without its body and
+	// asks again; a caller that needs the body must not take it for an empty message.
+	Unavailable bool
+	Body        string
 	// BodyMode is BodyModeHTML or BodyModePlain — see clientBody.
 	BodyMode       string
 	HasAttachments bool

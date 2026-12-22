@@ -575,6 +575,38 @@ func TestSharedSearchFetchIsBounded(t *testing.T) {
 	}
 }
 
+// Bodies read together keep their own errors: a search is refused for an unreadable one
+// only once it gets there.
+func TestSharedSearchBodyKeepsItsOwnError(t *testing.T) {
+	sharedv2test.Setup(t)
+	ctx := context.Background()
+	_, bucket := mailbox.FakeObjectBucketForTest(t)
+	mailbox.SetObjectThreshold(1024)
+	t.Cleanup(func() { mailbox.SetObjectThreshold(0) })
+	s := sharedStore(t, "mbxA")
+	c, err := mailbox.NewClient(s, "b@example.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []int64 // oldest first
+	for i := range 3 {
+		ids = append(ids, importMsg(t, s, fmt.Sprintf("d%d", i), "hi", "needle "+strings.Repeat("filler ", 300)))
+	}
+	key, err := s.BodyKeyForTest(ctx, ids[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bucket.Delete(ctx, key, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.SearchMessages(ctx, "INBOX", "body", "needle", 1, 0); err != nil || len(got) != 1 || int64(got[0].UID) != ids[2] {
+		t.Errorf("search for one: %v: %v", got, err)
+	}
+	if got, err := c.SearchMessages(ctx, "INBOX", "body", "needle", 2, 0); err == nil {
+		t.Errorf("search past the unreadable body: %d matches and no error", len(got))
+	}
+}
+
 // The List query reads one partition's messages_folder_live in index order:
 // no sort, no body table, no subquery (spec §3.1 #3). Seq scans are off
 // because a one-row test table would otherwise never use the index.

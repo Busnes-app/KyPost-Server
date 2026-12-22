@@ -249,6 +249,34 @@ func (o *Object) Read(ctx context.Context, path string) ([]byte, int64, error) {
 	return body, 1, nil
 }
 
+// readTries are ReadBody's two attempts: base plus the body's size at rate bytes a second.
+// From a hosted cell a read takes under 0.1 s at the 95th percentile, but one in a few
+// hundred stalls for seconds, so the first try is cut short and a second one asked; that
+// one waits long enough for a bucket that is only slow. Variables for tests.
+var readTries = [2]struct {
+	base time.Duration
+	rate int64
+}{{time.Second, 4 << 20}, {5 * time.Second, 1 << 20}}
+
+// ReadBody is Read for a body of size bytes under a time limit, asked once more if the
+// first try stalled or broke off. An answer (missing, refused, not authentic) is final: the
+// client has already repeated those that are worth it.
+func (o *Object) ReadBody(ctx context.Context, path string, size int64) ([]byte, error) {
+	var body []byte
+	var err error
+	for _, try := range readTries {
+		tctx, cancel := context.WithTimeout(ctx, try.base+time.Duration(size)*time.Second/time.Duration(try.rate))
+		body, _, err = o.Read(tctx, path)
+		cancel()
+		var answer *s3.Error
+		broke := errors.Is(err, context.DeadlineExceeded) || errors.As(err, &answer) && answer.StatusCode == 0
+		if !broke || ctx.Err() != nil {
+			break
+		}
+	}
+	return body, err
+}
+
 // Write stores path at revision 0 with a plain PUT. Callers write only fresh NewObjectID keys;
 // on the versioned bucket a hosted cell requires, a write over an existing key keeps the old
 // bytes as a version, and the row's digest refuses the new ones.

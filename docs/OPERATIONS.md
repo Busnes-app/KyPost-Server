@@ -96,6 +96,12 @@ a search (it stops with an error after five seconds), and, on today's table
 layout, every load of the conversation view. Measure the bucket's read time from
 the servers before lowering it.
 
+A read that gets no answer within about a second (longer for a large body) is
+asked once more, with a longer limit. If that fails too, an inbox load lists the
+message without its body and asks again next time, opening the message answers
+502, the poller stops before it and retries on its next pass, and a search or
+the conversation view that needs it fails.
+
 ## Updating KyPost
 
 KyPost checks GitHub releases hourly. When a newer KyPost release is found, it
