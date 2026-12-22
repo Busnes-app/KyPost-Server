@@ -422,6 +422,7 @@ func Run(args []string) (err error) {
 	// lets tests drive shutdown without signalling the whole process.
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
+	dbbackend.LimitSessions()
 	ctx, ended := guard.watch(ctx, store)
 	go kycal.Run(ctx, kyIdentityDirectory(configDir), logger)
 	if *mode != "daemon" {

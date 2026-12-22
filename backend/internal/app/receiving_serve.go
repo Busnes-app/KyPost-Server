@@ -148,6 +148,7 @@ func runReceivingServeSocket(guard *restoreGuard) error {
 		return err
 	}
 	slog.Info("receiving server listening", "actor", receivingGateway, "task_id", "native-receiving")
+	dbbackend.LimitSessions()
 	ctx, ended := guard.watch(ctx, r.state)
 	return ended(serveReceiving(ctx, ln, func(conn net.Conn) { r.serveConn(conn.(*net.UnixConn)) }))
 }

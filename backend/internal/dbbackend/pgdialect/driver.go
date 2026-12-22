@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"io"
 	"math"
@@ -109,6 +110,7 @@ const lightResetSQL = `SELECT set_config('search_path', '""', false), set_config
 // PostgreSQL's per-backend RelCache/CatCache grows unboundedly across per-user
 // schemas (kypost_f_*).
 type connState struct {
+	limits     string // SQL that sets limitSessions' values again after RESET ALL
 	cleanMode  atomic.Int32
 	maxSchemas int
 	mu         sync.Mutex
@@ -171,6 +173,44 @@ type PoolOptions struct {
 // closes it and fails the borrow (dbbackend.CheckConnections).
 var OnConnect atomic.Pointer[func(context.Context, *pgx.Conn) error]
 
+// LimitSessions, when set, makes every connection a pool opens hold the timeouts its URL
+// asks for (dbbackend.LimitSessions).
+var LimitSessions atomic.Bool
+
+// limitQuery sets each timeout of params that the session lacks or holds longer, and returns
+// those it set. A shorter one, from the role or the database, stays.
+//
+// ponytail: a URL's own timeout counts only in Go's notation ("90s", not "90000" or "2min");
+// another one is still sent at connect, as ever, and lost behind PgBouncer.
+func limitQuery(params map[string]string) string {
+	var limits []string
+	for _, name := range []string{"statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout"} {
+		if d, err := time.ParseDuration(params[name]); err == nil && d >= time.Millisecond {
+			limits = append(limits, fmt.Sprintf("('%s', %d)", name, d.Milliseconds()))
+		}
+	}
+	if limits == nil {
+		return ""
+	}
+	return `SELECT set_config(s.name, l.ms::text, false), s.name FROM (VALUES ` + strings.Join(limits, ", ") + `) AS l(name, ms)
+ JOIN pg_settings AS s ON s.name = l.name WHERE s.setting::bigint NOT BETWEEN 1 AND l.ms`
+}
+
+// limitSession runs limitQuery and returns the SQL that sets the same values again: RESET ALL
+// goes back to what the server session started with, and PgBouncer started it.
+func limitSession(ctx context.Context, c *pgx.Conn, query string) (again string, err error) {
+	rows, err := c.Query(ctx, query)
+	if err != nil {
+		return "", err
+	}
+	var name, value string
+	_, err = pgx.ForEachRow(rows, []any{&value, &name}, func() error {
+		again += `; SELECT set_config('` + name + `', '` + value + `', false)`
+		return nil
+	})
+	return again, err
+}
+
 // NewPool opens a process's shared pgxpool with bounded warm floor (MinConns),
 // burst ceiling (MaxConns), optional idle burst reclamation (MaxConnIdleTime),
 // optional connection lifetime recycling (MaxConnLifetime + jitter), and
@@ -191,6 +231,7 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 	if minConns > math.MaxInt32 {
 		minConns = math.MaxInt32
 	}
+	limits := limitQuery(cfg.RuntimeParams)
 	cfg.RuntimeParams["search_path"] = Unscoped
 	pc, err := pgxpool.ParseConfig("")
 	if err != nil {
@@ -233,7 +274,14 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 			}
 		}
 		c.TypeMap().RegisterType(&pgtype.Type{Name: "timestamptz", OID: pgtype.TimestamptzOID, Codec: &pgtype.TimestamptzCodec{ScanLocation: time.UTC}})
-		connStates.Store(c, &connState{maxSchemas: maxSchemas})
+		st := &connState{maxSchemas: maxSchemas}
+		if limits != "" && LimitSessions.Load() {
+			var err error
+			if st.limits, err = limitSession(ctx, c, limits); err != nil {
+				return fmt.Errorf("setting the session's timeouts: %w", err)
+			}
+		}
+		connStates.Store(c, st)
 		return nil
 	}
 	pc.BeforeClose = func(c *pgx.Conn) {
@@ -248,8 +296,10 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 	pc.AfterRelease = func(c *pgx.Conn) bool {
 		var mode int32
 		var retire bool
+		sqlText := fullReset
 		if v, ok := connStates.Load(c); ok {
 			st := v.(*connState)
+			sqlText += st.limits
 			mode = st.cleanMode.Swap(0)
 			retire = st.shouldRetire()
 		}
@@ -272,7 +322,6 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		sqlText := fullReset
 		if mode == 1 {
 			sqlText = lightResetSQL
 			lightResetCount.Add(1)

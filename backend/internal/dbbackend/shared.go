@@ -260,6 +260,18 @@ func CheckConnections(check func(context.Context, *pgx.Conn) error) {
 	}
 }
 
+// LimitSessions makes every connection the process opens from now on hold the timeouts its
+// pool asks for, also behind PgBouncer, which drops the ones sent at connect. Servers call it
+// once their stores are open; a command (a restore, a migration, a dump) keeps its own.
+func LimitSessions() {
+	pgdialect.LimitSessions.Store(true)
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range pools {
+		p.Reset()
+	}
+}
+
 // facadeLocked is a handle on schema over the shared pool. It keeps no idle connection.
 func facadeLocked(rawURL, schema string, readOnly, rowWrites bool) (*sql.DB, error) {
 	p, err := sharedLocked(rawURL)
