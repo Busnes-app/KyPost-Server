@@ -10,6 +10,9 @@ import { ComposeWindow } from "../components/ComposeWindow";
 const postHeaders = vi.fn((_headers: Record<string, string>) => undefined);
 const postJSON = vi.fn(async (_url: string, _body: unknown): Promise<Record<string, unknown>> => ({ scheduled: true }));
 vi.mock("../api/client", () => ({
+  isSessionChanged: (e: { status?: number; body?: { sessionChanged?: boolean } }) => e?.status === 409 && e.body?.sessionChanged === true,
+  sessionMovedNow: () => false,
+  subscribeSessionMoved: () => () => {},
   HttpError: class HttpError extends Error {
     constructor(message: string, public status: number, public body: unknown) { super(message); }
   },
@@ -263,6 +266,20 @@ describe("send delay", () => {
     await act(() => result.current.cancelHeldSend("held-1"));
     expect(result.current.composeHolds[0].late).toBe(true);
     expect(result.current.composeOpen).toBe(false);
+  });
+
+  it("keeps the bar, not too late, when this tab's sign-in is another account's now", async () => {
+    session.clientProtected = false;
+    getSendDelay.mockResolvedValueOnce(10);
+    postJSON.mockResolvedValueOnce(heldAnswer(10));
+    cancelScheduled.mockRejectedValueOnce(new HttpError("request failed: 409", 409, { sessionChanged: true }));
+    const result = composeTo(false);
+    await act(() => result.current.sendComposeEmail());
+    await act(() => result.current.cancelHeldSend("held-1"));
+    const [held] = result.current.composeHolds;
+    expect(held.late).toBeFalsy();
+    expect(held.canceling).toBe(false);
+    expect(held.error).toMatch(/only the account that sent this message can cancel it/);
   });
 
   it("keeps a bar for every message still held", async () => {

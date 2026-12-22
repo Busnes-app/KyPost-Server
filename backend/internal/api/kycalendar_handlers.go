@@ -372,7 +372,8 @@ func (s *Server) sendNativeITIPJob(ctx context.Context, feature string, u users.
 		job.MaterialGeneration = u.PGPKeyring.MaterialGeneration
 	}
 	sender := s.nativeOutbound()
-	first, sendErr := sender.Send(ctx, mailboxID, id, job)
+	sendCtx := mailbox.WithLocalSortBudget(ctx)
+	first, sendErr := sender.Send(sendCtx, mailboxID, id, job)
 	if first.Queued {
 		f := refuse(http.StatusAccepted, "queued", "queued until outside sending capacity is available; delivery will retry automatically")
 		f.keep = true
@@ -396,8 +397,8 @@ func (s *Server) sendNativeITIPJob(ctx context.Context, feature string, u users.
 		}
 	}
 	// Direct mode: one delivery per recipient; workers finish any left over.
-	for seq := 1; first.Independent && seq < first.Deliveries && ctx.Err() == nil; seq++ {
-		_, _ = sender.Submit(ctx, mailboxID, id, seq)
+	for seq := 1; first.Independent && seq < first.Deliveries && sendCtx.Err() == nil; seq++ {
+		_, _ = sender.Submit(sendCtx, mailboxID, id, seq)
 	}
 	if first.Accepted {
 		if !first.SentSaved {

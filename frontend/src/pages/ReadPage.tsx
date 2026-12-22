@@ -23,7 +23,7 @@ import { privateContacts } from "../lib/contactBook";
 import { listGeneration, listHeaders, listKey, listSenderName, rememberDecrypted, useListHeaders } from "./read/listHeaders";
 import { accountAddress, isClientProtected, needsUnlock, subscribePGPSession, type PGPSessionState } from "../lib/pgpSession";
 import { PgpUnlockDialog } from "../components/PgpUnlockDialog";
-import { downloadFile, getBytes, getJSON, mailboxHeaders, postJSON, selectedMailboxId, toErrorMessage } from "../api/client";
+import { apiURL, downloadFile, getBytes, getJSON, mailboxHeaders, postJSON, selectedMailboxId, toErrorMessage } from "../api/client";
 import { usePagination } from "../hooks/usePagination";
 import { mailboxName, useMailboxes } from "../app/mailboxes";
 import { standardMailboxKind } from "../app/mailboxKind";
@@ -2493,7 +2493,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                         <a
                           key={attachment.index}
                           className="email-attachment-link"
-                          href={`/api/mail/attachment?${attachmentQuery(selected)}&index=${attachment.index}`}
+                          href={apiURL(`/api/mail/attachment?${attachmentQuery(selected)}&index=${attachment.index}`)}
                           download={attachment.name}
                         >
                           📎 {attachment.name} <span className="email-attachment-size">({formatBytes(attachment.size)})</span>

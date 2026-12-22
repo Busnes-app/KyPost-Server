@@ -92,7 +92,10 @@ type Server struct {
 	backupStopping  bool
 	cfgMu           sync.RWMutex
 	cfg             config.Config
+	cfgGen          uint64
 	onConfigUpdated func(config.Config)
+	onConfigMu      sync.Mutex
+	notifiedGen     uint64
 
 	// encPolicyMu serializes the encryption policy with the SSO provider it
 	// depends on, so a Required save and a switch to a generic provider cannot
