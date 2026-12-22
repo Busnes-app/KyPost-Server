@@ -1,6 +1,6 @@
 // The gopenpgp WebAssembly engine. scripts/build-pgp-wasm.sh writes the module
 // and its toolchain's wasm_exec.js to .pgp-wasm/; Vite gives both hashed names.
-import type { KeyInfo, PgpEngine, SignatureCheck } from "./pgpEngine";
+import { PgpEngineLoadError, type KeyInfo, type PgpEngine, type SignatureCheck } from "./pgpEngine";
 import { fetchPinned } from "./wasmPin";
 
 type Result = { error?: string } & Record<string, unknown>;
@@ -11,12 +11,6 @@ declare global {
   var Go: (new () => { importObject: WebAssembly.Imports; run(instance: WebAssembly.Instance): Promise<void> }) | undefined;
 }
 
-export class PgpEngineLoadError extends Error {
-  constructor() {
-    super("The encryption engine could not load. Check your connection and reload the page.");
-    this.name = "PgpEngineLoadError";
-  }
-}
 
 let ready: Promise<Bridge> | undefined;
 

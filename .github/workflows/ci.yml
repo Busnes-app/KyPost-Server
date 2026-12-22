@@ -588,13 +588,14 @@ jobs:
 
       # Check each built profile with ky-ui check-brand --built and capture the
       # screen gallery (sign-in, inbox and Appearance at light/dark x 390/1280)
-      # without building Krotri twice.
-      - name: brand checks and gallery, Ky then Krotri
+      # without building Krotri twice. The Ky run also covers the tab strips and
+      # the production OpenPGP engine on the same build and server.
+      - name: brand checks and gallery, Ky then Krotri, with tabs and engine
         run: |
           set -euo pipefail
           ../scripts/check-brand-builds.sh --ky frontend/dist
           (cd ../backend && go build -buildvcs=false -trimpath -o ../frontend/.browser/server ./cmd)
-          SHOTS_DIR="$RUNNER_TEMP/brand-gallery" npx --no-install playwright test --workers=2 brand.spec.mjs
+          SHOTS_DIR="$RUNNER_TEMP/brand-gallery" npx --no-install playwright test --workers=2 brand.spec.mjs tabs.spec.mjs pgp-wasm.spec.mjs
           KY_BRAND=krotri npx vite build --logLevel warn
           ../scripts/check-brand-builds.sh --krotri frontend/dist
           KY_BRAND=krotri SHOTS_DIR="$RUNNER_TEMP/brand-gallery" npx --no-install playwright test --workers=2 brand.spec.mjs

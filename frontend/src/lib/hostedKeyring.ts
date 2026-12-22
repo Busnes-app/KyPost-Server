@@ -29,7 +29,7 @@ import { withSSOStepUp } from "../api/stepup";
 import { HttpError, postJSON } from "../api/client";
 import { addPQCertificate } from "./pgpKeyring";
 import { generateIdentity } from "./pgpClient";
-import { loadBridge } from "./pgpEngineWasm";
+import { engineModule, PgpEngineLoadError } from "./pgpEngine";
 import { acceptCommittedPGPKey, loadPGPSession } from "./pgpSession";
 
 const APP = "kypost";
@@ -68,15 +68,17 @@ export function subscribeKeyring(listener: (s: KeyringStatus) => void): () => vo
   return () => listeners.delete(listener);
 }
 
+const bridge = async () => (await engineModule()).loadBridge();
+
 const adapter: XWingAdapter = {
   async generate() {
-    const out = (await loadBridge()).xwingGenerate({});
+    const out = (await bridge()).xwingGenerate({});
     if (out.error) throw new Error(out.error);
     return { seed: out.seed as Uint8Array, publicKey: out.publicKey as Uint8Array };
   },
   async open(seed, info, aad, packet) {
     // packet = version byte || enc (1120) || ct
-    const out = (await loadBridge()).xwingOpen({ seed, info, aad, enc: packet.slice(1, 1121), ct: packet.slice(1121) });
+    const out = (await bridge()).xwingOpen({ seed, info, aad, enc: packet.slice(1, 1121), ct: packet.slice(1121) });
     if (out.error) throw new Error(out.error);
     return out.plaintext as Uint8Array;
   },
@@ -115,6 +117,10 @@ export async function openWrapped(scope: KeyringScope, kek: CachedKek, wrapped: 
 
 /** Claims the binding the callback left, then opens `#kh=`. Null on 404 so the caller wipes. */
 async function claimAndOpen(scope: KeyringScope, redirectUri: string): Promise<CachedKek> {
+  // Load the engine before claiming anything: one that cannot load fails here,
+  // with the binding, the fragment and the seed all still unused, instead of
+  // inside the open as a decrypt failure that spends them.
+  await bridge();
   let binding: HandoffBinding | null = null;
   try {
     binding = await postJSON<HandoffBinding>("/api/auth/sso/keyring-binding", {});
@@ -135,8 +141,23 @@ async function claimAndOpen(scope: KeyringScope, redirectUri: string): Promise<C
 
 // consumeHandoff wipes the seed it opened; with no binding there is no key to name, so every
 // seed goes (spec 1.2 binding_expired): this page load's sign-in is the only one in flight.
-async function wipeSeedByScan(): Promise<void> {
+// Sign-out wipes them too, whichever tab started the sign-in that left one.
+export async function wipeSeedByScan(): Promise<void> {
   await getStore().purgeSeeds(Number.MAX_SAFE_INTEGER).catch(() => {});
+}
+
+/**
+ * Run at every page start: drops the seeds of abandoned sign-ins once past
+ * their ten-minute TTL, so one never lingers until the next sign-in. A seed
+ * still inside its TTL may be a round trip in flight (this tab's return from
+ * KyIdentity, or another tab's), so it stays. Nothing is opened, or created,
+ * where no sign-in ever made the database (and where the browser cannot list
+ * databases: the next sign-in's start sweeps them instead).
+ */
+export async function sweepExpiredSeeds(): Promise<void> {
+  const dbs = await globalThis.indexedDB?.databases?.().catch(() => []);
+  if (!dbs?.some((d) => d.name === `ky-${APP}-keyring`)) return;
+  await getStore().purgeSeeds(Date.now()).catch(() => {});
 }
 
 /** Run once per page load, after /api/auth/me shows a hosted member's key scope. */
@@ -180,7 +201,7 @@ export async function bringUpHostedKeyring(scope: KeyringScope): Promise<void> {
         // A restart that cannot start must not leave the page on "checking".
       }
     }
-    set({ status: "retry", message });
+    set({ status: "retry", message: e instanceof PgpEngineLoadError ? e.message : message });
   }
 }
 
@@ -258,12 +279,15 @@ async function addV6(scope: KeyringScope, record: CachedKek, privateRing: string
 
 /** The retry screen's button: whatever is still owed, under the normal step-up. */
 export async function retryHostedSetup(scope: KeyringScope): Promise<void> {
+  // A sign-in whose handoff was not claimed yet (the engine could not load) claims it now.
+  if (fragment) return bringUpHostedKeyring(scope);
   try {
     const record = await loadCachedKek(getStore(), scopeList(scope));
     if (!record) return set({ status: "locked", code: "no_key" });
     await ensureMailKey(scope, record);
   } catch (e) {
-    set(e instanceof KeyringError ? { status: "locked", code: e.code } : { status: "retry", message: "Email encryption setup did not finish. Try again." });
+    set(e instanceof KeyringError ? { status: "locked", code: e.code }
+      : { status: "retry", message: e instanceof PgpEngineLoadError ? e.message : "Email encryption setup did not finish. Try again." });
   }
 }
 

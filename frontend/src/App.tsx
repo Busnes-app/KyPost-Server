@@ -12,6 +12,7 @@ import { useCompose } from "./hooks/useCompose";
 import { useDialogOpen } from "./hooks/useDialogOpen";
 import { clearPGPSession, loadPGPSession } from "./lib/pgpSession";
 import { KeyringLockedPage, KeyringRetryPage, forgetKeyring, useHostedKeyring } from "./components/HostedKeyring";
+import { wipeSeedByScan } from "./lib/hostedKeyring";
 import { attachArchiveReencryptWatcher } from "./lib/pgpArchiveReencrypt";
 import { LoginPage } from "./pages/LoginPage";
 import { ReauthGate, clearReauth } from "./components/ReauthGate";
@@ -410,6 +411,10 @@ export function App() {
       // after logout would let the next person at this browser read mail.
       clearPGPSession();
       void forgetKeyring();
+      // A sign-in seed still held here (an abandoned or unfinished hosted
+      // sign-in) goes with the session too. Only on this explicit sign-out: a
+      // refused session can also be another tab mid sign-in, whose seed must last.
+      void wipeSeedByScan();
       // Same reasoning for the security page's re-auth: it is keyed to the
       // username, so a second sign-in as someone else could not inherit it, but
       // signing back in as the SAME user within the window would have walked
