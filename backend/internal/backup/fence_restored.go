@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -86,12 +87,24 @@ var restoredDocuments = map[string]bool{
 	"sso-lifecycle.json": false, "sso.json": false, "tuning.md": false, "wkd-domains.json": false,
 }
 
-// knownDocument reports whether a segment of the document's path, its own name or a directory
-// of records, is listed.
+// documentID is what "*" stands for: the characters of a mailbox ID.
+var documentID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// knownDocument reports whether the document's path is listed: by its own name or a directory
+// of records. A name with an ID is only the document's own, in one person's directory.
 func knownDocument(path string) bool {
+	parts := strings.Split(path, "/")
 	for name := range restoredDocuments {
-		// A listed name is a valid pattern: the inventory test matches each one.
-		if slices.ContainsFunc(strings.Split(path, "/"), func(part string) bool { ok, _ := filepath.Match(name, part); return ok }) {
+		before, after, hasID := strings.Cut(name, "*")
+		if !hasID {
+			if slices.Contains(parts, name) {
+				return true
+			}
+			continue
+		}
+		id, starts := strings.CutPrefix(parts[len(parts)-1], before)
+		id, ends := strings.CutSuffix(id, after)
+		if starts && ends && documentID.MatchString(id) && len(parts) == 3 && parts[0] == "users" {
 			return true
 		}
 	}
@@ -313,7 +326,15 @@ func (r *RestoredDatabase) inspectStores(ctx context.Context, report *RestoreRep
 	if err != nil {
 		return err
 	}
+	unknown := map[string]bool{}
 	if err := r.each(state.Kind, func(_ dbbackend.Store, db *sql.DB) error {
+		if err := column(ctx, db, `SELECT key FROM meta`, func(key string) {
+			if state.RestoredMeta[key] == "" && !state.BackupSetting(key) {
+				unknown[key] = true
+			}
+		}); err != nil {
+			return err
+		}
 		var returned, interrupted int
 		var mark int64 // the install's own store has it, the mailboxes' have none
 		err := db.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE status='scheduled'), count(*) FILTER (WHERE status IN ('sending','uncertain')),
@@ -327,6 +348,9 @@ func (r *RestoredDatabase) inspectStores(ctx context.Context, report *RestoreRep
 		return err
 	}); err != nil {
 		return err
+	}
+	for _, key := range slices.Sorted(maps.Keys(unknown)) {
+		report.Refusals = append(report.Refusals, "unknown setting "+key)
 	}
 	return r.each(mailbox.Kind, func(s dbbackend.Store, db *sql.DB) error {
 		report.Mailboxes++

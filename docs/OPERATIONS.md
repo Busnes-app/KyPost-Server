@@ -90,8 +90,8 @@ Its last step, after every fence and the release's marker, lets KyPost start aga
 on this database. A run that ends before that leaves every start refused.
 
 It refuses, changing nothing, when another session is connected, when `--confirm`
-names another cell, and when the database holds a table or document this version
-does not know or a key that does not open (`refusals`): use the version that ran
+names another cell, and when the database holds a table, document or setting this
+version does not know or a key that does not open (`refusals`): use the version that ran
 before the restore, or a newer one. It also stops, changing nothing, when the
 tables are too old for this version to read: then use the version that ran before
 the restore. It stops the same way when the address ledger's tables are damaged:

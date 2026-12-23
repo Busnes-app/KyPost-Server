@@ -64,11 +64,31 @@ func TestRestoredInventoryIsComplete(t *testing.T) {
 		t.Fatal(err)
 	}
 	var receipt []string
-	for _, m := range regexp.MustCompile(`CREATE TABLE IF NOT EXISTS kypost_receipt\.([a-z_]+)`).FindAllStringSubmatch(string(src), -1) {
+	for _, m := range regexp.MustCompile(`CREATE TABLE (?:IF NOT EXISTS )?kypost_receipt\.([a-z_]+)`).FindAllStringSubmatch(string(src), -1) {
 		receipt = append(receipt, m[1])
 	}
 	compare("receipt", receipt)
 	if slices.Sort(seen); !slices.Equal(seen, slices.Sorted(maps.Keys(restoredTables))) {
 		t.Errorf("store kinds %q, restoredTables lists %q", seen, slices.Sorted(maps.Keys(restoredTables)))
+	}
+}
+
+// TestKnownDocument: a name with an ID is known only where the server writes it.
+func TestKnownDocument(t *testing.T) {
+	for path, want := range map[string]bool{
+		"users/u1/sealed-backlog-3b241101-e2bb-4255-8caf-4136c566a962.json": true,
+		"users/u1/rules.json":                        true,
+		"contact-photos/u1/p":                        true,
+		"users/u1/sealed-backlog-.json":              false,
+		"users/u1/sealed-backlog-a.b.json":           false,
+		"users/u1/sealed-backlog-a.json/unknown.bin": false,
+		"users/u1/unknown/sealed-backlog-a.json":     false,
+		"sealed-backlog-a.json":                      false,
+		"unknown/u1/sealed-backlog-a.json":           false,
+		"users/u1/unknown.json":                      false,
+	} {
+		if knownDocument(path) != want {
+			t.Errorf("%s: known is not %v", path, want)
+		}
 	}
 }
