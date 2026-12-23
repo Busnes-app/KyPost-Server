@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { deleteDeviceEnvelope, putDeviceEnvelope, putRecoveryEnvelope, getRecoveryBackup, getPasswordSnapshot, rewrapPGPKeyring, putPGPKeyringRecovery } from "./pgp";
+import { checkPGPRecipients, resolveRecipientKeys, deleteDeviceEnvelope, putDeviceEnvelope, putRecoveryEnvelope, getRecoveryBackup, getPasswordSnapshot, rewrapPGPKeyring, putPGPKeyringRecovery } from "./pgp";
 import type { HpkeDeviceEnvelope } from "../lib/deviceEnrollment";
 
 const getJSON = vi.fn();
@@ -163,4 +163,14 @@ it("does not PUT after session change during step-up",async () => {
   deriveCredential.mockImplementationOnce(async()=>{current=false;return {kind:"test"};});
   await expect(putPGPKeyringRecovery({envelope:"SEALED",password:"password",expectedFingerprint:"FPR",expectedRevision:7,isCurrent:()=>current})).rejects.toThrow(/session changed/);
   expect(putJSON).not.toHaveBeenCalled();
+});
+
+it("says that this app can encrypt to v6 when it asks for recipients' keys", async () => {
+  postJSON.mockReset().mockResolvedValue({ results: [] });
+  await checkPGPRecipients(["bob@example.com"], true);
+  await resolveRecipientKeys(["bob@example.com"]);
+  expect(postJSON.mock.calls).toEqual([
+    ["/api/pgp/recipients/check", { addresses: ["bob@example.com"], sign: true, acceptsV6: true }],
+    ["/api/pgp/recipients/resolve", { addresses: ["bob@example.com"], sign: false, acceptsV6: true }]
+  ]);
 });

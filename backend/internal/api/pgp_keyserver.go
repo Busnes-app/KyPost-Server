@@ -123,6 +123,7 @@ func (s *Server) handlePGPRecipientsCheck(w http.ResponseWriter, r *http.Request
 	var req struct {
 		Addresses []string `json:"addresses"`
 		Sign      bool     `json:"sign"`
+		AcceptsV6 bool     `json:"acceptsV6"` // apps that can't encrypt to v6 never say so
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		http.Error(w, "invalid request", http.StatusBadRequest)
@@ -164,7 +165,7 @@ func (s *Server) handlePGPRecipientsCheck(w http.ResponseWriter, r *http.Request
 		writeUserStoreError(w, err)
 		return
 	}
-	resolver := &keyResolver{store: contactsStore, preferV6: preferV6(sender, req.Sign)}
+	resolver := &keyResolver{store: contactsStore, preferV6: req.AcceptsV6 && preferV6(sender, req.Sign)}
 	statuses := make([]addressStatus, 0, len(req.Addresses))
 	for _, addr := range req.Addresses {
 		status := addressStatus{Address: addr, Tier: string(tierNone)}

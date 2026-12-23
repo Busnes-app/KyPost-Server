@@ -52,6 +52,7 @@ func (s *Server) handlePGPRecipientsResolve(w http.ResponseWriter, r *http.Reque
 	var req struct {
 		Addresses []string `json:"addresses"`
 		Sign      bool     `json:"sign"`
+		AcceptsV6 bool     `json:"acceptsV6"` // apps that can't encrypt to v6 never say so
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		http.Error(w, "invalid request", http.StatusBadRequest)
@@ -91,7 +92,7 @@ func (s *Server) handlePGPRecipientsResolve(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "failed to load pgp discovery suppressions", http.StatusInternalServerError)
 		return
 	}
-	resolver := &keyResolver{preferV6: preferV6(u, req.Sign), store: contactsStore, settings: settings, discover: true, suppressed: suppressed}
+	resolver := &keyResolver{preferV6: req.AcceptsV6 && preferV6(u, req.Sign), store: contactsStore, settings: settings, discover: true, suppressed: suppressed}
 
 	type result struct {
 		Address     string `json:"address"`

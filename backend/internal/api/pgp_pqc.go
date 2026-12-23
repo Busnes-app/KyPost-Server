@@ -142,14 +142,19 @@ func preferV6(sender users.User, sign bool) bool {
 	return false
 }
 
-// resolveRecipient is the contact/WKD ladder, then internal PQ discovery when
-// the resolver may choose v6. A broken pin is never overridden.
+// resolveRecipient is the contact/WKD ladder, then internal discovery, which
+// gives the account's v6 key when the resolver may choose v6 and its v4 key
+// otherwise. A broken pin is never overridden.
 func (s *Server) resolveRecipient(ctx context.Context, sender users.User, address string, resolver *keyResolver) (resolvedKey, error) {
 	rk := resolver.resolve(ctx, address)
-	if rk.Err != nil || rk.Tier == tierKeyChanged || !resolver.preferV6 {
+	if rk.Err != nil || rk.Tier == tierKeyChanged {
 		return rk, rk.Err
 	}
-	if rk.Usable && rk.Tier == tierContactVerified && rk.SelectedCapability == "pq" {
+	want := "v4"
+	if resolver.preferV6 {
+		want = "pq"
+	}
+	if rk.Usable && rk.Tier == tierContactVerified && rk.SelectedCapability == want {
 		return rk, nil
 	}
 	local, found, err := s.localPQRecipient(sender, address, resolver)
@@ -348,6 +353,12 @@ func (s *Server) localPQRecipient(sender users.User, address string, resolver *k
 	cap := armoredCapability(u.PGPPublicKeyV6)
 	if cap == "" {
 		cap = "pq"
+	}
+	if !resolver.preferV6 {
+		if keyVersionOf(u.PGPPublicKey) != 4 || !pgpmail.EncryptsNow(u.PGPPublicKey) {
+			return resolvedKey{}, false, nil
+		}
+		return resolvedKey{Armored: u.PGPPublicKey, Fingerprint: u.PGPFingerprint, Tier: tierContactVerified, Usable: true, Capability: cap, SelectedCapability: armoredCapability(u.PGPPublicKey)}, true, nil
 	}
 	return resolvedKey{Armored: u.PGPPublicKeyV6, Fingerprint: u.PGPFingerprintV6, Tier: tierContactVerified, Usable: true, Capability: cap, SelectedCapability: cap}, true, nil
 }

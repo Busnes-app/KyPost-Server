@@ -119,6 +119,11 @@ func sameAsUnknown(t *testing.T, s *Server, senderID, address string) {
 		if got := askRecipient(t, s, senderID, endpoint, address, false); got != want {
 			t.Errorf("%s answers %s unlike an unknown address: key %t, capability %q", endpoint, address, got.HasKey || got.PublicKey != "", got.Capability)
 		}
+		want = askRecipientFromApp(t, s, senderID, endpoint, "nobody@example.test")
+		want.Address = address
+		if got := askRecipientFromApp(t, s, senderID, endpoint, address); got != want {
+			t.Errorf("%s answers an app about %s unlike an unknown address", endpoint, address)
+		}
 	}
 }
 
