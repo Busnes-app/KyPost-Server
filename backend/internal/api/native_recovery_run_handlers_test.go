@@ -568,14 +568,12 @@ func TestRecoveryRunAtScale(t *testing.T) {
 		wg.Wait()
 	}
 	c := newRecoveryCell(t, func(px *purgeFixture) {
-		px.srv.nativeMail = false
 		each(people, func(i int) {
 			sub := name(i)
 			if w := postDirectory(t, px.srv, testSyncKey, "user.updated", "seed-"+sub, 1, orgUser(sub, orgA, i < mailboxes)); w.Code != 200 {
 				t.Error(sub, w.Code, w.Body)
 			}
 		})
-		px.srv.nativeMail = true
 		step("seed: directory", people)
 		each(mailboxes, func(i int) {
 			if err := px.srv.reconcileNativeSubject(t.Context(), px.srv.ssoStore.Load().IssuerURL, name(i)); err != nil {
@@ -583,6 +581,11 @@ func TestRecoveryRunAtScale(t *testing.T) {
 			}
 		})
 		step("seed: mailboxes", mailboxes)
+		for i := range mailboxes {
+			if u, err := px.srv.users.GetBySSOSub(name(i)); err != nil || u.NativeMailboxSource == "" {
+				t.Fatal("no mailbox", name(i), err)
+			}
+		}
 	})
 	if t.Failed() {
 		t.FailNow()
