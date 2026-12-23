@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
@@ -41,11 +43,20 @@ type recoveryPartDoc struct {
 
 type recoveryProgress struct {
 	Nonce string `json:"nonce"`
-	// Closed holds the people an administrator confirmed as having no access, sorted.
-	Closed []string `json:"closed,omitempty"`
+	// Closed holds the people an administrator confirmed as having no access, sorted, each with
+	// the number the directory held for them then. A newer update still decides.
+	Closed []recoveryStart `json:"closed,omitempty"`
 	// Done has one bit for each person of the run whose repair is finished.
 	Done        []byte     `json:"done,omitempty"`
+	RequestedAt *time.Time `json:"requestedAt,omitempty"` // the repair was confirmed and goes on by itself
 	CompletedAt *time.Time `json:"completedAt,omitempty"`
+}
+
+// closes reports whether the confirmation is the last word on a person whose directory entry has
+// number revision: they were closed, and nothing newer than what was known then has arrived.
+func (p recoveryProgress) closes(start recoveryStart, evidence recoveryPerson, revision int64) bool {
+	i, ok := slices.BinarySearchFunc(p.Closed, start.ID, func(c recoveryStart, id string) int { return strings.Compare(c.ID, id) })
+	return ok && revision <= max(p.Closed[i].Start, evidence.Revision, start.Start, 1)
 }
 
 func (p recoveryProgress) done(i int) bool { return i/8 < len(p.Done) && p.Done[i/8]&(1<<(i%8)) != 0 }
@@ -283,7 +294,9 @@ type NativeRecoveryRunStatus struct {
 	WithoutRecord []string   `json:"withoutRecord"` // KyIdentity has no record of them and nothing covers them yet
 	Closed        []string   `json:"closed"`        // confirmed as having no access
 	Repaired      int        `json:"repaired"`
-	RepairedAt    *time.Time `json:"repairedAt,omitempty"`
+	// The repair goes on by itself from its request until everybody is done.
+	RepairRequestedAt *time.Time `json:"repairRequestedAt,omitempty"`
+	RepairedAt        *time.Time `json:"repairedAt,omitempty"`
 }
 
 // NativeRecoveryRun reports the run that is open, or nil. It takes no fence, so it is advisory.
@@ -292,20 +305,17 @@ func (s *LifecycleStore) NativeRecoveryRun(ctx context.Context) (*NativeRecovery
 	if err != nil || !ok {
 		return nil, err
 	}
-	st := &NativeRecoveryRunStatus{ExpiresAt: run.ExpiresAt, People: run.Count, Parts: run.parts(), MissingParts: []int{}, WithoutRecord: []string{}, Closed: append([]string{}, progress.Closed...), RepairedAt: progress.CompletedAt}
+	st := &NativeRecoveryRunStatus{ExpiresAt: run.ExpiresAt, People: run.Count, Parts: run.parts(), MissingParts: []int{}, Closed: []string{}, RepairRequestedAt: progress.RequestedAt, RepairedAt: progress.CompletedAt}
+	for _, c := range progress.Closed {
+		st.Closed = append(st.Closed, c.ID)
+	}
 	evidence, missing, err := s.recoveryEvidence(ctx, run)
 	if err != nil {
 		return nil, err
 	}
 	st.MissingParts = append(st.MissingParts, missing...)
-	open, err := s.withoutRecord(ctx, run, evidence)
-	if err != nil {
+	if st.WithoutRecord, err = s.uncovered(ctx, run, progress, evidence); err != nil {
 		return nil, err
-	}
-	for _, id := range open {
-		if _, closed := slices.BinarySearch(progress.Closed, id); !closed {
-			st.WithoutRecord = append(st.WithoutRecord, id)
-		}
 	}
 	for i := range run.People {
 		if progress.done(i) {
@@ -351,6 +361,19 @@ func (s *LifecycleStore) withoutRecord(ctx context.Context, run recoveryRunDoc, 
 	return slices.DeleteFunc(ids, func(id string) bool { return versions[id].Revision > starts[id] }), nil
 }
 
+// uncovered is withoutRecord less those an administrator closed: nobody may be left here when
+// the repair starts.
+func (s *LifecycleStore) uncovered(ctx context.Context, run recoveryRunDoc, progress recoveryProgress, evidence []recoveryPerson) ([]string, error) {
+	ids, err := s.withoutRecord(ctx, run, evidence)
+	open := []string{}
+	for _, id := range ids {
+		if _, closed := slices.BinarySearchFunc(progress.Closed, id, func(c recoveryStart, id string) int { return strings.Compare(c.ID, id) }); !closed {
+			open = append(open, id)
+		}
+	}
+	return open, err
+}
+
 // CloseNativeRecoveryPeopleHeld records that exactly ids have no access: everybody KyIdentity has
 // no record of, and, with a statement of open updates, everybody it names. Their repair runs
 // (again) afterwards. Caller holds the directory fence.
@@ -388,23 +411,39 @@ func (s *LifecycleStore) CloseNativeRecoveryPeopleHeld(ctx context.Context, root
 			}
 		}
 	}
-	isClosed := func(id string) bool { _, ok := slices.BinarySearch(progress.Closed, id); return ok }
-	want = slices.DeleteFunc(want, isClosed)
 	slices.Sort(want)
 	want = slices.Compact(want)
-	if len(want)+len(progress.Closed) >= len(run.People) {
-		return recoveryRefused("everybody can't be closed; the pairing is wrong and not the people")
+	versions, err := s.DirectoryVersions(ctx, run.Issuer, want)
+	if err != nil {
+		return err
 	}
+	closed := map[string]int64{}
+	for _, c := range progress.Closed {
+		closed[c.ID] = c.Start
+	}
+	index := map[string]int{}
+	for i, p := range run.People {
+		index[p.ID] = i
+	}
+	// Somebody closed before counts as closed until a newer update has opened them again.
+	want = slices.DeleteFunc(want, func(id string) bool {
+		i := index[id]
+		return progress.closes(run.People[i], evidence[i], versions[id].Revision)
+	})
 	given := slices.Sorted(slices.Values(ids))
 	if len(given) == 0 || !slices.Equal(given, want) {
 		return recoveryRefused("the confirmation must name exactly these people: %v", want)
 	}
-	progress.Closed = append(progress.Closed, want...)
-	slices.Sort(progress.Closed)
-	for i, p := range run.People {
-		if _, ok := slices.BinarySearch(want, p.ID); ok {
-			progress.setDone(i, false)
-		}
+	for _, id := range want {
+		closed[id] = versions[id].Revision
+		progress.setDone(index[id], false)
+	}
+	if len(closed) >= len(run.People) {
+		return recoveryRefused("everybody can't be closed; the pairing is wrong and not the people")
+	}
+	progress.Closed = nil
+	for _, id := range slices.Sorted(maps.Keys(closed)) {
+		progress.Closed = append(progress.Closed, recoveryStart{ID: id, Start: closed[id]})
 	}
 	progress.CompletedAt = nil
 	return s.writeRecoveryDoc(ctx, recoveryProgressFile, progress)

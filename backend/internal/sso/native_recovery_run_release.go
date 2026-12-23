@@ -1,0 +1,140 @@
+package sso
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/syncauth"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
+)
+
+// releaseReasons is P1 and P2 of a run: the repair is finished for everybody, everybody KyPost
+// knows is covered by it, and every account is still as the directory says. named holds the
+// people of a statement of open updates. It also returns each person's lasting floor.
+func (s *LifecycleStore) runReleaseReasons(ctx context.Context, f lifecycleFile, run recoveryRunDoc, progress recoveryProgress, known []string, accounts []users.User, named map[string]string) (journal, authority []string, floors map[string]NativeReleaseFloor, err error) {
+	evidence, missing, err := s.recoveryEvidence(ctx, run)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	switch {
+	case len(missing) > 0:
+		return []string{fmt.Sprintf("signed parts are missing: %v", missing)}, []string{"no repair to compare with current authority"}, nil, nil
+	case progress.RequestedAt == nil:
+		return []string{"all parts are here but the repair has not run"}, []string{"no repair to compare with current authority"}, nil, nil
+	case progress.CompletedAt == nil:
+		journal = append(journal, "the repair is not finished")
+	}
+	floors = make(map[string]NativeReleaseFloor, len(run.People))
+	for i, p := range run.People {
+		row, ok := f.Directory[directoryKey(run.Issuer, p.ID)]
+		closed := progress.closes(p, evidence[i], row.Revision)
+		if named[p.ID] != "" && !(closed && !row.Active) {
+			journal = append(journal, "an update of "+p.ID+" has not arrived ("+named[p.ID]+")")
+		}
+		if !progress.done(i) {
+			continue
+		}
+		if !ok || row.Active && (closed || row.Revision < evidence[i].Revision || evidence[i].Revision == 0 && row.Revision <= p.Start) {
+			authority = append(authority, "the directory entry of "+p.ID+" changed since its repair; run the repair again")
+			continue
+		}
+		floors[p.ID] = NativeReleaseFloor{Revision: max(row.Revision, evidence[i].Revision, p.Start, 1), Active: row.Active}
+	}
+	// Somebody new since the challenge came with their own update and has no old credentials.
+	for _, id := range known {
+		if _, listed := floors[id]; !listed && f.Directory[directoryKey(run.Issuer, id)].Resource == nil && !run.lists(id) {
+			authority = append(authority, id+" is not in the evidence and no update came for them; start a new run")
+		}
+	}
+	for _, u := range accounts {
+		if u.SSOSub == "" {
+			continue
+		}
+		row, ok := f.Directory[directoryKey(run.Issuer, u.SSOSub)]
+		if !ok || row.Resource == nil {
+			continue // named above, or in the list and not done
+		}
+		role := users.RoleUser
+		if row.Active && HasAdminRole(row.Resource.Roles) {
+			role = users.RoleAdmin
+		}
+		if u.Active != row.Active || row.Active && u.Role != role {
+			authority = append(authority, "account "+u.ID+" is not what the directory says; run the repair again")
+		}
+	}
+	return journal, authority, floors, nil
+}
+
+func (r recoveryRunDoc) lists(id string) bool {
+	_, ok := r.find(id)
+	return ok
+}
+
+// PlanNativeRecoveryRunReleaseHeld is PlanNativeRestoreReleaseHeld for a run: statement is
+// KyIdentity's signed list of the updates that are open now. The release changes no account and
+// no directory entry; the repair has done that. Caller holds the same fences.
+func (s *LifecycleStore) PlanNativeRecoveryRunReleaseHeld(ctx context.Context, root string, settings SSOSettings, key []byte, accounts []users.User, statement []byte, headers syncauth.Headers, actor string, now time.Time) (*NativeRestoreReleasePlan, error) {
+	var refused *NativeRecoveryRefusedError
+	run, progress, err := s.openRecoveryRunHeld(ctx, root, settings, key, now)
+	if errors.As(err, &refused) {
+		return nil, &NativeRestoreRefusedError{refused.Reasons}
+	} else if err != nil {
+		return nil, err
+	}
+	named, err := verifyRecoveryStatement(run.recoveryRun, key, statement, headers, now)
+	if errors.As(err, &refused) {
+		return nil, &NativeRestoreRefusedError{refused.Reasons}
+	} else if err != nil {
+		return nil, err
+	}
+	f, err := s.load()
+	if err != nil {
+		return nil, err
+	}
+	ledger, err := s.loadNative()
+	if err != nil {
+		return nil, err
+	}
+	current, _, _, err := recoverySubjects(run.Epoch, settings, key, accounts, f, ledger, true)
+	if err != nil {
+		return nil, &NativeRestoreRefusedError{[]string{"P2: " + uncomputedAuthority}}
+	}
+	journal, authority, floors, err := s.runReleaseReasons(ctx, f, run, progress, current.Subjects, accounts, named)
+	if err != nil {
+		return nil, err
+	}
+	var reasons []string
+	add := func(id string, list []string) {
+		for _, r := range list {
+			reasons = append(reasons, id+": "+r)
+		}
+	}
+	add("P1", journal)
+	add("P2", authority)
+	add("", nil)
+	q, qualErr := checkRestoreQualification(s, root)
+	var unqualified *NativeRestoreUnqualifiedError
+	switch {
+	case errors.As(qualErr, &unqualified):
+		add("P3", unqualified.Reasons)
+	case qualErr != nil:
+		add("P3", []string{"restore qualification cannot be checked"})
+	default:
+		add("P7", s.nativeRestoreTokenFenceReasons(f, q, &NativeRecoveryChallenge{CreatedAt: run.CreatedAt}))
+	}
+	if f.RestoreRelease != nil && f.RestoreRelease.Epoch == run.Epoch {
+		reasons = append(reasons, "an earlier release attempt for this hold was interrupted; request a new challenge and fresh evidence")
+	}
+	if len(reasons) != 0 {
+		return nil, &NativeRestoreRefusedError{reasons}
+	}
+	sum := sha256.Sum256(statement)
+	return &NativeRestoreReleasePlan{
+		Record: NativeRestoreReleaseRecord{Epoch: run.Epoch, Nonce: run.Nonce, ReceiptDigest: hex.EncodeToString(sum[:]), AfterDigest: current.AuthorityDigest, Actor: actor, At: now},
+		s:      s, root: root, issuer: run.Issuer, floors: floors, rows: map[string]DirectoryState{}, run: true,
+	}, nil
+}
