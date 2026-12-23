@@ -90,3 +90,20 @@ docs/superpowers/
 # Keep them in settings.local.json, which is gitignored.
 .claude/settings.json
 .wrangler/
+
+# Local scratch, artifacts, and agent worktrees
+.claude/worktrees/
+.artifacts/
+core
+core.[0-9]*
+*.bak
+*.bak-*
+*.orig
+*.rej
+*.patch
+*.tmp
+*.swp
+*.swo
+*.xcf
+playwright-report/
+test-results/
