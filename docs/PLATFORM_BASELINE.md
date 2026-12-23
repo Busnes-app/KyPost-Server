@@ -626,7 +626,8 @@ are unchanged: without the header below every route serves the primary mailbox.
   `signed: false` on `/api/mail/send-pgp`, which refuses it otherwise with
   `403 {"code":"masked_sender_signed"}`. It also refuses any other outer header than
   From, To, Cc, Subject, Date, MIME-Version and Content-Type, and anything readable beside
-  the control and ciphertext parts. Each mailbox also carries `quotaBytes` and `usedBytes`
+  the control and ciphertext parts; `sentCopy` and `draftCopy` must be such messages from the
+  same address too, and may also carry `Bcc`. Each mailbox also carries `quotaBytes` and `usedBytes`
   (absent when the server cannot read it), additive; clients may show usage
   and warn at 80% and 95%, as the web client does.
 - Mailbox-scoped routes accept `X-KyPost-Mailbox: <id>`: `/api/inbox` and
