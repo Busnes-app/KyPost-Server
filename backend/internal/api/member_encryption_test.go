@@ -5,6 +5,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -158,6 +159,19 @@ func TestMembersGetEncryptedMailOnly(t *testing.T) {
 		t.Fatal("masked create", w.Code, w.Body)
 	}
 	noKey := map[string]bool{masked.Address: true, shared: true, fx.from: true, "nobody@example.test": true}
+	// Which kind of address has no key shows neither in the answer nor in what is read for it.
+	refusal := func(address string) string {
+		reads := []string{}
+		keyReadHook = func(what string) { reads = append(reads, what) }
+		defer func() { keyReadHook = nil }()
+		w := fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(address, fx.readable(address))}})
+		return fmt.Sprint(w.Code, w.Header(), strings.ReplaceAll(w.Body.String(), address, "x"), reads)
+	}
+	for address := range noKey {
+		if got, want := refusal(address), refusal("nobody@example.test"); got != want || !strings.HasPrefix(got, "409") {
+			t.Errorf("%s: %s\nan unknown address: %s", address, got, want)
+		}
+	}
 	upper, tagged := strings.ToUpper(b), strings.Replace(b, "@", "+tag@", 1)
 	sealed := fx.sealed(b, bUser.PGPPublicKeyV6)
 	for name, tt := range map[string]struct {
