@@ -165,10 +165,20 @@ func (s *Server) handlePGPRecipientsCheck(w http.ResponseWriter, r *http.Request
 		writeUserStoreError(w, err)
 		return
 	}
-	resolver := &keyResolver{store: contactsStore, preferV6: req.AcceptsV6 && preferV6(sender, req.Sign)}
+	resolver := &keyResolver{keyless: s.keyless, v4Only: !req.AcceptsV6, store: contactsStore, preferV6: req.AcceptsV6 && preferV6(sender, req.Sign)}
 	statuses := make([]addressStatus, 0, len(req.Addresses))
 	for _, addr := range req.Addresses {
 		status := addressStatus{Address: addr, Tier: string(tierNone)}
+		// Before any stored key: an address hosted here may have none of its own.
+		none, err := s.keyless(r.Context(), addr)
+		if err != nil {
+			writeUnavailable(w)
+			return
+		}
+		if none {
+			statuses = append(statuses, status)
+			continue
+		}
 		c, ok, err := findKeyedContact(contactsStore, addr)
 		if err != nil {
 			http.Error(w, "failed to read contacts", http.StatusInternalServerError)
@@ -189,7 +199,7 @@ func (s *Server) handlePGPRecipientsCheck(w http.ResponseWriter, r *http.Request
 		if sender.PGPProtection() == users.PGPProtectionClient {
 			rk, err := s.resolveRecipient(r.Context(), sender, addr, resolver)
 			if err != nil {
-				http.Error(w, "recipient keys unavailable", http.StatusInternalServerError)
+				writeUnavailable(w)
 				return
 			}
 			status.HasKey, status.Tier, status.Capability, status.SelectedCapability = rk.Usable, string(rk.Tier), rk.Capability, rk.SelectedCapability
