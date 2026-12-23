@@ -56,11 +56,8 @@ func (s *Server) stampSSOProof(ctx context.Context, claims *sso.SSOTokenClaims) 
 }
 
 // proofStands reports whether userID's sign-in is unchanged since p was read. The zero p, as in
-// a session row an older version wrote, never stands.
+// a session row an older version wrote, never stands: no account has an empty Credential.
 func (s *Server) proofStands(ctx context.Context, userID string, p proofStamp) (bool, error) {
-	if p.Subscriber == "" {
-		return false, nil
-	}
 	now, err := s.stampProof(ctx, userID)
 	if errors.Is(err, users.ErrNotFound) {
 		return false, nil

@@ -104,7 +104,7 @@ func (s *Server) confirmActor(w http.ResponseWriter, r *http.Request, userID, au
 	if !ok || !sess.SSOKySignOn {
 		return s.confirmAccountCredential(w, r, userID, authSecret)
 	}
-	return s.confirmSSOStepUp(w, r, sess.UserID, token)
+	return s.confirmSSOStepUp(w, r, userID, token)
 }
 
 // confirmSSOStepUp spends the verified grant the request names, or mints a
