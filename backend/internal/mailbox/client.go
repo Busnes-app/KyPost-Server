@@ -527,7 +527,7 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 	var incomplete error // the reason, once a body was left out
 	unanswered := 0
 	caller := ctx
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, searchTime)
 	// stop ends the scan at err: with what was found if it is this search's own time or budget.
 	stop := func(err error) ([]imapadapter.Overview, error) {
 		if caller.Err() == nil && (ctx.Err() != nil || errors.Is(err, errSearchBudget)) {
@@ -616,6 +616,9 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 	}
 	return out, incomplete
 }
+
+// searchTime is how long one search may read; a variable for the tests of what it reads.
+var searchTime = 5 * time.Second
 
 var errSearchBudget = errors.New("mailbox search byte budget exceeded; narrow the search")
 
