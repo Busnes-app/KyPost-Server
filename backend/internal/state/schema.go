@@ -436,7 +436,7 @@ CREATE TRIGGER IF NOT EXISTS sso_native_flows_no_prefix_update BEFORE UPDATE ON 
 WHEN NEW.prefix_leaf <> '' OR NEW.prefix_mid <> '' OR NEW.prefix_agg <> ''
 BEGIN SELECT RAISE(ABORT, 'sso_native_flows stores no address prefix'); END;
 CREATE INDEX IF NOT EXISTS sso_native_flows_expiry ON sso_native_flows(expires_at);
--- 100-day revocation tombstones for revoked native SSO devices (root state.db), keeping
+-- 100-day revocation tombstones for removed native devices (root state.db), keeping
 -- per-user native_devices live-only while allowing verified secret checks to return device_revoked.
 CREATE TABLE IF NOT EXISTS revoked_native_devices (
 	device_id   TEXT PRIMARY KEY,

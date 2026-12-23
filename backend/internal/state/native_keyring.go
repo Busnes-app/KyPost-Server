@@ -68,7 +68,7 @@ func (s *Store) ConsumeNativeFlow(ctx context.Context, stateToken string, now ti
 	return f, err
 }
 
-// RevokedNativeDevice is a 100-day tombstone for a revoked native SSO device.
+// RevokedNativeDevice is a 100-day tombstone for a removed native device, signed in or paired with a QR code.
 type RevokedNativeDevice struct {
 	DeviceID   string
 	UserID     string

@@ -1235,7 +1235,16 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 // action that cuts off web sessions (see revokeUserSessions). Best-effort:
 // errors are logged, not fatal, so revocation of the primary credential still
 // succeeds.
+//
+// A QR-paired device is told that it was revoked only when its account is deactivated or
+// gone, which the callers write first: a password change or an MFA reset also ends every
+// device, but its person stays, and an app erases its data on that answer.
 func (s *Server) revokeUserDevices(userID string) error {
+	u, err := s.users.Get(userID)
+	if err != nil && !errors.Is(err, users.ErrNotFound) {
+		return err
+	}
+	gone := err != nil || !u.Active
 	return s.withUserStoreForRevocation(userID, func(store *state.Store) error {
 		// A failure here is reported, but the devices are ended first.
 		pushErr := store.EndNotificationSubscriptions(func(state.NotificationSubscription) bool { return true })
@@ -1247,7 +1256,7 @@ func (s *Server) revokeUserDevices(userID string) error {
 			return errors.Join(pushErr, err)
 		}
 		for _, dev := range devices {
-			if dev.SSOIssuer != "" {
+			if dev.SSOIssuer != "" || gone {
 				if dev.UserID == "" {
 					dev.UserID = userID
 				}

@@ -123,7 +123,7 @@ names the reason only after the secret was checked. Act on `code`, never on the 
 | `403` `org_not_active` | The person's organisation is known to be suspended or not served | Keep the data and the credential, say so, and try again later. No new pairing is needed |
 | `503` with `Retry-After` | Not known right now | Keep everything and try again |
 | `429` with `Retry-After` | Too many failed attempts from this address | Wait |
-| `401` without one of these codes | Unknown device or wrong secret | Ask for a new pairing; not a reason to erase |
+| `401` without one of these codes | Unknown device, wrong secret, or a pairing that ended while its person stayed | Ask for a new pairing; not a reason to erase |
 
 In hosted (multi-tenant) mode every paired device ends 14 days after its last use and at
 the latest 30 days after the sign-in it came from, QR-paired ones included; use never moves
@@ -143,7 +143,12 @@ update, and their apps erase their data.
 
 A device paired with a QR code gets `org_not_active` too. On a hosted server it belongs to the
 KyIdentity sign-in of the browser that showed the code, and gets the same answers as a
-signed-in device. On a self-hosted server it gets a plain `401` where a signed-in device gets `device_revoked` or `session_expired`. An app that doesn't know
+signed-in device. On a self-hosted server it hears `device_revoked` when its account is
+disabled or removed, or when the phone itself is removed. Ending every pairing because the
+password was changed or reset, or two-factor sign-in was cleared, gives it a plain `401` (pair
+again, keep the data), because its person is still there. The server can say why for 100 days
+after a removal; then it is a plain `401` too. It keeps the device ID, the account ID, the
+hash of the device secret and the time for that, nothing else. An app that doesn't know
 `org_not_active` must treat any other `403` as an error to show, never as a removal.
 
 ## Push Relays (Cloudflare Workers)

@@ -432,11 +432,7 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	}
 	if standing != nil && !temporary {
 		s.deviceLockout.cancelAttempt(strike)
-		refusal := s.standingRefusal(r.Context(), u, standing)
-		if refusal == retryAfterDeviceRevoked && dev.SSOIssuer == "" {
-			refusal = 0
-		}
-		return "", state.NativeDevice{}, 0, false, refusal
+		return "", state.NativeDevice{}, 0, false, s.standingRefusal(r.Context(), u, standing)
 	}
 	// MustChangePassword confines a SESSION to the password-change and logout
 	// routes (see withAuth and withMailAuth). A device credential was exempt
