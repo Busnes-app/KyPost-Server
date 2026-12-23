@@ -41,7 +41,7 @@ func TestBuildPlanUsesDiscovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("contacts.New: %v", err)
 	}
-	resolver := &keyResolver{store: store, settings: pgpdiscovery.Settings{StoreDiscoveredKeys: true}, discover: true}
+	resolver := &keyResolver{keyless: notHosted, store: store, settings: pgpdiscovery.Settings{StoreDiscoveredKeys: true}, discover: true}
 
 	plan := must1(buildPGPRecipientPlan(context.Background(), []string{"erin@example.com"}, nil, nil, resolver))
 
