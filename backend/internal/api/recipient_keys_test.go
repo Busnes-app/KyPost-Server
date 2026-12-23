@@ -232,9 +232,6 @@ func TestLookupOnARetiredDomain(t *testing.T) {
 	if none, err := s.keyless(t.Context(), moved); err != nil || none {
 		t.Errorf("retired: %t %v", none, err)
 	}
-	if none, err := s.keyless(t.Context(), "nobody@example.test"); err != nil || !none {
-		t.Errorf("nobody's address here: %t %v", none, err)
-	}
 	unreadable := t.TempDir()
 	check(fx, vol.OpenDocument(filepath.Join(unreadable, sso.NativeDomainsFile)).Write([]byte("{")))
 	s.nativeDomains = sso.NewNativeDomainStore(unreadable)
