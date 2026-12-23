@@ -34,14 +34,12 @@ import (
 // is instance-wide, so that admin's webmail could then read and send as them,
 // with no request and no audit row.
 func migrateLegacySingleUserData(logger *logging.Logger, usersStore *users.Store, configDir, stateDir string, legacyPrefs config.UserNotificationSettings, legacyPrefsOK bool) error {
-	admin, err := usersStore.FirstAdmin()
+	all, err := usersStore.List()
 	if err != nil {
-		if errors.Is(err, users.ErrNotFound) {
-			return nil
-		}
 		return err
 	}
-	if admin.NativeMailboxIssuer != "" || admin.NativeMailboxSource != "" {
+	admin := users.LegacyHeir(all)
+	if admin.ID == "" {
 		return nil
 	}
 

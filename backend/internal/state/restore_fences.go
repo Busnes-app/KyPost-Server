@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -202,10 +201,11 @@ func FenceRestoredDevices(stateDir string) error {
 }
 
 // StripRestoredDevices removes the same from a state.json, which migrateJSONIfPresent imports
-// into a state.db that is missing or has not had it yet. Everything else in the file stays,
-// and without a subscriber ID the account gets a new one. Key case is ignored, as the import
-// ignores it. decisions.json holds no credentials, and state.json.migrated is not in a backup
-// and never imported.
+// into a state.db that is missing or has not had it yet; without a subscriber ID the account
+// gets a new one. The file is read into the import's own type and written from it, so the
+// import finds what it would have found, less these three. A key it does not know goes: it
+// never read one. decisions.json holds no credentials, and state.json.migrated is not in a
+// backup and never imported.
 func StripRestoredDevices(stateDir string) error {
 	path := filepath.Join(stateDir, "state.json")
 	raw, err := os.ReadFile(path)
@@ -215,18 +215,12 @@ func StripRestoredDevices(stateDir string) error {
 	if err != nil {
 		return err
 	}
-	var root map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &root); err != nil {
+	var sf stateFile
+	if err := json.Unmarshal(raw, &sf); err != nil {
 		return fmt.Errorf("parse %s: %w", path, err)
 	}
-	before := len(root)
-	maps.DeleteFunc(root, func(key string, _ json.RawMessage) bool {
-		return strings.EqualFold(key, "nativeDevices") || strings.EqualFold(key, "notifications") || strings.EqualFold(key, "subscriberId")
-	})
-	if len(root) == before {
-		return nil
-	}
-	if raw, err = json.MarshalIndent(root, "", "  "); err != nil {
+	sf.NativeDevices, sf.Notifications, sf.SubscriberID = nil, nil, ""
+	if raw, err = json.MarshalIndent(sf, "", "  "); err != nil {
 		return err
 	}
 	return fsutil.AtomicWriteFile(path, raw, 0o600)

@@ -352,18 +352,18 @@ func restoredAccounts(dir string) ([]users.User, error) {
 // them (docs/RESTORE.md), and so does one whose link is revoked and that has a password of
 // its own: it signs in locally. It runs on every restore: such accounts exist without native
 // mail. The install's own state directory can hold a single-user state.json, which the first
-// start copies to an administrator who has none (app.migrateLegacySingleUserData).
+// start copies to an administrator who has none: it loses them with that administrator.
 func fenceRestoredLinkedAccounts(dir string) error {
 	accounts, err := restoredAccounts(dir)
 	if err != nil {
 		return err
 	}
-	fenced := false
+	heir, inherited := users.LegacyHeir(accounts), false
 	for _, u := range accounts {
 		if u.SSOSub == "" || (u.SSOLinkRevoked() && u.HasLocalCredential()) {
 			continue
 		}
-		fenced = true
+		inherited = inherited || u.ID == heir.ID
 		if !fsutil.SafePathComponent(u.ID) {
 			return fmt.Errorf("account %q has no usable ID", u.ID)
 		}
@@ -374,7 +374,7 @@ func fenceRestoredLinkedAccounts(dir string) error {
 			return err
 		}
 	}
-	if !fenced {
+	if !inherited {
 		return nil
 	}
 	return state.StripRestoredDevices(filepath.Join(dir, "state"))

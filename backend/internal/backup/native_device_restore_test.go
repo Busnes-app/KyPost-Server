@@ -340,7 +340,7 @@ func writeLegacyState(t *testing.T, dir string) {
 func TestRestoreRevokesDevicesInLegacyState(t *testing.T) {
 	dbbackend.SkipOnPostgres(t, "edits staged SQLite files")
 	dir := t.TempDir()
-	body, err := json.Marshal(map[string]any{"users": []users.User{{ID: "never", SSOSub: "a"}, {ID: "halfway", SSOSub: "b"}, {ID: "local"}}})
+	body, err := json.Marshal(map[string]any{"users": []users.User{{ID: "never", SSOSub: "a", Role: users.RoleAdmin, Active: true}, {ID: "halfway", SSOSub: "b"}, {ID: "local"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -372,7 +372,7 @@ func TestRestoreRevokesDevicesInLegacyState(t *testing.T) {
 			t.Fatal(native, err)
 		}
 	}
-	// The install's own file, which a start copies to an administrator.
+	// The install's own file, which a start copies to never, the first administrator.
 	if raw, err := os.ReadFile(filepath.Join(dir, "state/state.json")); err != nil || strings.Contains(string(raw), "old-") || !strings.Contains(string(raw), "9007199254740993") {
 		t.Errorf("the install's state.json: %v %s", err, raw)
 	}
@@ -396,6 +396,48 @@ func TestRestoreRevokesDevicesInLegacyState(t *testing.T) {
 	defer st.Close()
 	if _, ok, err := st.GetNativeDevice("old-device"); err != nil || !ok || st.SubscriberID() != "old-subscriber" {
 		t.Error("a local account's devices changed:", ok, err)
+	}
+}
+
+// TestRestoreKeepsTheInstallsDevicesForALocalHeir: the install's own state.json loses them only
+// with the administrator a start would give it to.
+func TestRestoreKeepsTheInstallsDevicesForALocalHeir(t *testing.T) {
+	linked := users.User{ID: "linked", Username: "a", SSOSub: "subject", Role: users.RoleAdmin, Active: true, CreatedAt: "2026-02-01T00:00:00Z"}
+	local := users.User{ID: "local", Username: "b", Role: users.RoleAdmin, Active: true, CreatedAt: "2026-01-01T00:00:00Z"}
+	same, off, native := local, local, local
+	same.CreatedAt = linked.CreatedAt // of the same second, the first by name
+	off.Active = false
+	native.NativeMailboxIssuer, native.NativeMailboxSource = "https://id.example.test", "source"
+	for name, tc := range map[string]struct {
+		accounts []users.User
+		kept     bool
+	}{
+		"a local administrator inherits it":  {[]users.User{linked, local}, true},
+		"a linked administrator inherits it": {[]users.User{off, linked}, false},
+		"the first by name is linked":        {[]users.User{same, linked}, false},
+		"nobody inherits it":                 {[]users.User{linked, native}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			body, err := json.Marshal(map[string]any{"users": tc.accounts})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(dir, "config"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "config/users.json"), body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			writeLegacyState(t, filepath.Join(dir, "state"))
+			if err := fenceRestoredLinkedAccounts(dir); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(filepath.Join(dir, "state/state.json"))
+			if kept := strings.Contains(string(raw), "old-device"); err != nil || kept != tc.kept || kept != strings.Contains(string(raw), "old-subscriber") {
+				t.Errorf("the devices are kept: %v, want %v: %v %s", kept, tc.kept, err, raw)
+			}
+		})
 	}
 }
 
