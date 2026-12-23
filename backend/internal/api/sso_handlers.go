@@ -474,6 +474,11 @@ func (s *Server) handleSSOLinkStart(w http.ResponseWriter, r *http.Request) {
 			http.StatusConflict)
 		return
 	}
+	proof, err := s.stampProof(r.Context(), ac.UserID)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	// Credential first, then the second factor, each on its own counter and the
 	// success recorded only once both hold — handleAuthStepUp explains why
 	// clearing between the two would leave the second factor unthrottled.
@@ -493,7 +498,7 @@ func (s *Server) handleSSOLinkStart(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return // startSSOFlow wrote the response
 	}
-	if !s.grantSSOLink(r, state) {
+	if !s.grantSSOLink(r, state, proof) {
 		http.Error(w, "failed to authorize the link", http.StatusInternalServerError)
 		return
 	}
@@ -632,6 +637,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 
 	// Link mode targets the session making this request, and nothing else.
 	linkUserID := ""
+	var linkProof proofStamp
 	if rest, isLink := strings.CutPrefix(mode, ssoModeLink+":"); isLink {
 		auth, ok, err := s.currentUser(r)
 		if err != nil {
@@ -652,7 +658,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		// records it on the session only after the credential and the second
 		// factor, the caller cannot write it, and consuming it here means one
 		// step-up authorizes exactly one link.
-		if !s.consumeSSOLinkGrant(r, expectedState) {
+		if linkProof, ok = s.consumeSSOLinkGrant(r, expectedState); !ok {
 			// Metered, unlike the checks above it. Those refuse a malformed
 			// request; this one refuses a well-formed attempt to spend somebody
 			// else's step-up, and answering it for free is an oracle for when
@@ -726,7 +732,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		if !s.checkDirectorySignIn(w, settings.IssuerURL, claims.Sub, claims.IssuedAt) {
 			return
 		}
-		s.linkSSOIdentity(w, r.WithContext(held), linkUserID, claims)
+		s.linkSSOIdentity(w, r.WithContext(held), linkUserID, linkProof, claims)
 		return
 	}
 
@@ -839,8 +845,9 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 // credential and the second factor — a session alone does not authorize this
 // write. revokeAllUserCredentials revokes the link too, so a victim's password
 // change ends a link that should never have been made; LinkSSO clears that
-// revocation, because this step-up is exactly the proof it was waiting for.
-func (s *Server) linkSSOIdentity(w http.ResponseWriter, r *http.Request, userID string, claims *sso.SSOTokenClaims) {
+// revocation, because this step-up is exactly the proof it was waiting for. So the link is
+// written under the user's pairing lock, and only while proof, read before that step-up, stands.
+func (s *Server) linkSSOIdentity(w http.ResponseWriter, r *http.Request, userID string, proof proofStamp, claims *sso.SSOTokenClaims) {
 	// K6 turns SSO link and unlink off in multi mode; refused here because an org-bound
 	// account's subject is write-once (tenancy design "PR 2 as built").
 	if s.multiTenant() {
@@ -858,6 +865,21 @@ func (s *Server) linkSSOIdentity(w http.ResponseWriter, r *http.Request, userID 
 		return
 	}
 
+	release, err := s.holdUserPairing(r.Context(), userID)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	defer release()
+	stands, err := s.proofStands(r.Context(), userID, proof)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	if !stands {
+		http.Error(w, "Confirm it's you again: your account's sign-in changed. Start the link from the Security page.", http.StatusForbidden)
+		return
+	}
 	if err := s.users.LinkSSOIssuer(claims.Issuer, userID, claims.Sub, claims.PreferredUsername, claims.Email); err != nil {
 		http.Error(w, "failed to link account: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -1100,15 +1122,15 @@ func (s *Server) handleSSOUnlink(w http.ResponseWriter, r *http.Request) {
 
 // grantSSOLink records on the caller's own session that they have just proved
 // their credential and second factor, authorizing one link — the one started by
-// the flow that minted state. See Session.SSOLinkState.
-func (s *Server) grantSSOLink(r *http.Request, state string) bool {
+// the flow that minted state. proof was read before they did. See Session.SSOLinkState.
+func (s *Server) grantSSOLink(r *http.Request, state string, proof proofStamp) bool {
 	c, err := r.Cookie("kypost_session")
 	if err != nil || c.Value == "" {
 		return false
 	}
 	ok, err := s.changeSession(r.Context(), c.Value, func(sess *Session) bool {
 		sess.SSOLinkGrantedAt = time.Now()
-		sess.SSOLinkState = state
+		sess.SSOLinkState, sess.SSOLinkProof = state, proof
 		return true
 	})
 	return ok && err == nil
@@ -1116,11 +1138,12 @@ func (s *Server) grantSSOLink(r *http.Request, state string) bool {
 
 // consumeSSOLinkGrant reports whether this session may write a link for the
 // flow identified by state, clearing the grant either way so neither a second
-// callback nor a wrong guess can reuse it.
-func (s *Server) consumeSSOLinkGrant(r *http.Request, state string) bool {
+// callback nor a wrong guess can reuse it. Whether the grant's proof still stands is asked
+// when the link is written (linkSSOIdentity).
+func (s *Server) consumeSSOLinkGrant(r *http.Request, state string) (proofStamp, bool) {
 	c, err := r.Cookie("kypost_session")
 	if err != nil || c.Value == "" {
-		return false
+		return proofStamp{}, false
 	}
 	// Cleared before the verdict, not after it: a grant that a wrong state just
 	// failed against is a grant someone else is trying to spend, and leaving it
@@ -1129,21 +1152,22 @@ func (s *Server) consumeSSOLinkGrant(r *http.Request, state string) bool {
 	// The clear is a compare-and-swap on PostgreSQL, so two replicas never both spend it.
 	var granted time.Time
 	var want string
+	var proof proofStamp
 	cleared, err := s.changeSession(r.Context(), c.Value, func(sess *Session) bool {
 		if sess.SSOLinkGrantedAt.IsZero() {
 			return false
 		}
-		granted, want = sess.SSOLinkGrantedAt, sess.SSOLinkState
+		granted, want, proof = sess.SSOLinkGrantedAt, sess.SSOLinkState, sess.SSOLinkProof
 		sess.SSOLinkGrantedAt = time.Time{}
-		sess.SSOLinkState = ""
+		sess.SSOLinkState, sess.SSOLinkProof = "", proofStamp{}
 		return true
 	})
 	if err != nil || !cleared {
-		return false
+		return proofStamp{}, false
 	}
 
 	if want == "" || !hmac.Equal([]byte(want), []byte(state)) {
-		return false
+		return proofStamp{}, false
 	}
-	return time.Since(granted) < ssoLinkGrantTTL
+	return proof, time.Since(granted) < ssoLinkGrantTTL
 }

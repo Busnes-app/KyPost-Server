@@ -454,14 +454,14 @@ func TestSessionChangesAreCompareAndSwap(t *testing.T) {
 	}
 	for round := range 10 {
 		flow := fmt.Sprintf("state-%d", round)
-		if !a.grantSSOLink(req(), flow) {
+		if !a.grantSSOLink(req(), flow, proofStamp{}) {
 			t.Fatal("grant", round)
 		}
 		var spent atomic.Int32
 		var wg sync.WaitGroup
 		for _, srv := range []*Server{a, b} {
 			wg.Go(func() {
-				if srv.consumeSSOLinkGrant(req(), flow) {
+				if _, ok := srv.consumeSSOLinkGrant(req(), flow); ok {
 					spent.Add(1)
 				}
 			})

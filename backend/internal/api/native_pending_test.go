@@ -521,14 +521,14 @@ func TestApproveReturnsUnavailableWhenFinalPendingUpdateFails(t *testing.T) {
 }
 
 func stampSessionStepUp(srv *Server, userID string, at time.Time) {
-	token := "session-token-" + userID
+	token, proof := "session-token-"+userID, testProof(srv, userID)
 	if srv.shared != nil {
 		ctx := context.Background()
 		sess, ok, _ := srv.lookupSession(ctx, token)
 		if !ok {
 			sess = Session{UserID: userID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(24 * time.Hour), CSRFToken: "csrf-token-" + userID}
 		}
-		sess.SteppedUpAt = at
+		sess.SteppedUpAt, sess.StepUpProof = at, proof
 		_ = srv.dropSession(ctx, token)
 		_ = srv.putSharedSession(ctx, token, sess)
 		return
@@ -538,7 +538,7 @@ func stampSessionStepUp(srv *Server, userID string, at time.Time) {
 	if sess.UserID == "" {
 		sess = Session{UserID: userID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(24 * time.Hour), CSRFToken: "csrf-token-" + userID}
 	}
-	sess.SteppedUpAt = at
+	sess.SteppedUpAt, sess.StepUpProof = at, proof
 	srv.sessions[token] = sess
 	srv.sessMu.Unlock()
 }

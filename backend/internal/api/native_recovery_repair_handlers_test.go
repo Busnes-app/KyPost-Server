@@ -439,6 +439,9 @@ func TestNativeRecoveryRepairHTTPRechecksConfirmedActor(t *testing.T) {
 				}
 				time.Sleep(time.Millisecond)
 			}
+			// Spent, but its proof is compared next. Let the repair get to the lock, so that its
+			// own check has to notice the change.
+			time.Sleep(100 * time.Millisecond)
 			actor, err := f.s.users.GetByUsername("recovery-operator")
 			if err != nil {
 				t.Fatal(err)
@@ -462,7 +465,7 @@ func TestNativeRecoveryRepairHTTPRechecksConfirmedActor(t *testing.T) {
 			released = true
 			select {
 			case w := <-done:
-				if w.Code != 409 {
+				if w.Code != 409 && !strings.Contains(w.Body.String(), "sso_step_up_required") {
 					t.Fatal("stale operator proof admitted", w.Code, w.Body.String())
 				}
 			case <-time.After(2 * time.Second):
@@ -582,6 +585,20 @@ func TestRepairEndsWithItsEvidence(t *testing.T) {
 	}
 	ended, cancel := context.WithCancel(t.Context())
 	cancel()
+	// The repair's shared step ended the old sessions; this one is new.
+	if err := f.s.putSession("new-session", Session{UserID: f.native.ID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	signedIn := func() bool {
+		_, ok, err := f.s.lookupSession(t.Context(), "new-session")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	if err := f.s.revokeSharedCredentials(ended, []string{f.native.ID}, ""); !errors.Is(err, context.Canceled) || !signedIn() {
+		t.Fatalf("sessions were ended after the end: %v", err)
+	}
 	if err := f.s.revokeUserDevices(ended, f.native.ID, accessEnded); !errors.Is(err, context.Canceled) {
 		t.Fatalf("writes were begun after the end: %v", err)
 	}
@@ -592,5 +609,9 @@ func TestRepairEndsWithItsEvidence(t *testing.T) {
 	defer store.Close()
 	if devices, err := store.ListNativeDevicesStrict(); err != nil || len(devices) != 1 || store.SubscriberID() != f.subscriber {
 		t.Fatalf("%d devices, %v", len(devices), err)
+	}
+	// Every other revocation is carried through, whatever becomes of the request.
+	if err := f.s.revokeUserCredentialsContext(ended, f.native, "", true); signedIn() {
+		t.Fatalf("a session outlived a revocation whose request had ended: %v", err)
 	}
 }

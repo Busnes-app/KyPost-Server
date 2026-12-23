@@ -1480,7 +1480,30 @@ func TestNativeExchangeRacingSSOConfigChange(t *testing.T) {
 	}
 
 	// Account credential revocation racing between persist and setup-session mint must also
-	// fail closed and remove the device before responding.
+	// fail closed and remove the device before responding, even when its stamp was not written.
+	for name, before := range map[string]func(*Server, func()){
+		"persist": func(srv *Server, run func()) { srv.nativeExchangeBeforeDevicePersist = run },
+		"setup":   func(srv *Server, run func()) { srv.nativeExchangeBeforeSetupSession = run },
+	} {
+		t.Run("revocation_without_stamp_before_"+name, func(t *testing.T) {
+			srv, idp, db := nativeMultiSSOServer(t)
+			u := provisionMember(t, srv, db, "racestamp", orgA)
+			before(srv, func() {
+				if err := srv.revokeUserDevices(t.Context(), u.ID, credentialsChanged); err != nil {
+					t.Error(err)
+				}
+			})
+			_, rec := nativeStartAndExchange(t, srv, idp, map[string]any{
+				"sub": u.SSOSub, "preferred_username": u.Username, "email": u.Username + "@example.com", "org_id": orgA, "sid": "sid-stamp",
+				"keyring_handoff": map[string]any{"org_id": orgA, "delivered": true},
+			}, testKeyringPK(t), "198.51.100.72:1234")
+			if rec.Code != http.StatusForbidden || nativeErrorCode(rec) != "session_revoked" {
+				t.Fatalf("exchange = %d %s", rec.Code, rec.Body)
+			}
+			devicesLeft(t, srv, u.ID, 0)
+		})
+	}
+	// Account credential revocation racing between persist and setup-session mint likewise.
 	t.Run("account_revocation_races_exchange", func(t *testing.T) {
 		srv, idp, db := nativeMultiSSOServer(t)
 		u := provisionMember(t, srv, db, "raceacct", orgA)

@@ -1100,7 +1100,7 @@ func TestHostedPairingRequiresLiveSSOSession(t *testing.T) {
 	if _, err := srv.changeSession(context.Background(), cookieNoSSO.Value, func(cur *Session) bool {
 		cur.SSO = sso.SessionIdentity{}
 		cur.SSOKySignOn = false
-		cur.SteppedUpAt = time.Now()
+		cur.SteppedUpAt, cur.StepUpProof = time.Now(), testProof(srv, cur.UserID)
 		return true
 	}); err != nil {
 		t.Fatalf("changeSession nosso: %v", err)
@@ -1119,7 +1119,7 @@ func TestHostedPairingRequiresLiveSSOSession(t *testing.T) {
 	// identity, and a pending device registered from it is dropped by SID back-channel logout.
 	cookieLive, sessLive := signInAlice("sid-pair-live")
 	if _, err := srv.changeSession(context.Background(), cookieLive.Value, func(cur *Session) bool {
-		cur.SteppedUpAt = time.Now()
+		cur.SteppedUpAt, cur.StepUpProof = time.Now(), testProof(srv, cur.UserID)
 		return true
 	}); err != nil {
 		t.Fatalf("changeSession live: %v", err)
@@ -1318,7 +1318,7 @@ func TestHostedPairingRejectsMissingSSOBinding(t *testing.T) {
 		t.Fatalf("lookupSession: ok=%v err=%v", ok, err)
 	}
 	if _, err := srv.changeSession(context.Background(), cookie.Value, func(cur *Session) bool {
-		cur.SteppedUpAt = time.Now()
+		cur.SteppedUpAt, cur.StepUpProof = time.Now(), testProof(srv, cur.UserID)
 		return true
 	}); err != nil {
 		t.Fatalf("changeSession step-up: %v", err)
