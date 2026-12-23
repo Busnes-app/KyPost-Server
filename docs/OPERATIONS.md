@@ -47,13 +47,21 @@ schemas, and the server refuses to start on a provisioned database
 
 Start with a new, empty database (encoding `UTF8`, locale `C`): provisioning
 creates every table, in one transaction. A database a server of today's layout
-has used is refused, not converted.
+has used is refused, not converted. The database must belong to a superuser or
+to `kypost_owner`.
+
+KyPost's five roles belong to the whole PostgreSQL cluster, not to one database.
+So also for a new, empty database, provisioning refuses when one of them is a
+member of another role, or when anybody but a superuser is a member of one,
+directly or through other roles. It names both roles: `REVOKE` the membership
+and run it again.
 
 Run it again to rotate keys (keys absent from the files are deactivated) and for
 a release that changes tables, because the runtime role cannot create or change
 them. Use that release's image, before its servers start. A rerun locks tables
-until it is done, so do it in a maintenance window. If a table is in use, it
-gives up after about three seconds, changes nothing and says so.
+until it is done, so do it in a maintenance window. If a table is in use, or
+another database of the cluster is being provisioned, it gives up after about
+three seconds, changes nothing and says so.
 
 The database keeps a list of the releases it was provisioned for
 (`kypost_catalog.releases`), so servers of the release before still start during a
@@ -61,9 +69,13 @@ rollout.
 
 A rerun also refuses, and names what it found, when:
 
-- something in KyPost's schemas belongs to another role, or is granted to a role
-  KyPost does not have. Provisioning works there as a superuser, so it accepts
-  only what it made itself;
+- something in KyPost's schemas belongs to another role, or is granted to
+  `PUBLIC` or to a role KyPost does not have. Provisioning works there as a
+  superuser, so it accepts only what it made itself;
+- somebody else could still put something there: `CREATE` on one of the schemas
+  or on the database, `TRIGGER` or `REFERENCES` on a table, a grant that may be
+  passed on or was made by another role than the owner, or default privileges
+  for KyPost's schemas or roles;
 - a schema is gone: restore the database from a backup;
 - a newer release provisioned the tables: use that release's image.
 

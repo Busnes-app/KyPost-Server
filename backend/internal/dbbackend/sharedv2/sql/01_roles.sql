@@ -23,19 +23,22 @@ BEGIN
         EXECUTE pg_catalog.format('ALTER ROLE %I %s', r.name, r.attrs);
     END LOOP;
 
-    -- No runtime or workload role may reach a privileged role through
-    -- membership (INHERIT or SET ROLE): kypost has no path into kypost_purge,
-    -- kypost_receiving, kypost_sysfn or kypost_owner.
+    -- Membership, direct or through other roles, inherited or by SET ROLE: these
+    -- roles are members of nothing (not of each other, nor of pg_read_all_data),
+    -- and nobody but a superuser is a member of one. A member of kypost_sysfn
+    -- reads the capability keys. Roles are cluster-wide, so a new, empty database
+    -- can meet old memberships.
     FOR r IN
-        SELECT w.rolname AS workload, x.rolname AS target
-        FROM pg_catalog.pg_roles w
-        JOIN pg_catalog.pg_roles x ON x.oid <> w.oid
-        WHERE w.rolname IN ('kypost', 'kypost_receiving', 'kypost_purge')
-          AND pg_catalog.pg_has_role(w.oid, x.oid, 'MEMBER')
-          AND (x.rolsuper OR x.rolbypassrls OR x.rolcreaterole OR x.rolcreatedb
+        SELECT m.rolname AS member, x.rolname AS target
+        FROM pg_catalog.pg_roles AS m
+        JOIN pg_catalog.pg_roles AS x ON x.oid <> m.oid
+        WHERE NOT m.rolsuper AND x.rolname <> 'pg_database_owner'
+          AND (m.rolname IN ('kypost_owner', 'kypost_sysfn', 'kypost', 'kypost_receiving', 'kypost_purge')
                OR x.rolname IN ('kypost_owner', 'kypost_sysfn', 'kypost', 'kypost_receiving', 'kypost_purge'))
+          AND pg_catalog.pg_has_role(m.oid, x.oid, 'MEMBER')
+        ORDER BY 1, 2
     LOOP
-        RAISE EXCEPTION 'role % can reach privileged role % through membership; revoke it before provisioning', r.workload, r.target
+        RAISE EXCEPTION 'role % is a member of % (perhaps through another role); revoke that before provisioning', r.member, r.target
             USING ERRCODE = '42501';
     END LOOP;
 END
