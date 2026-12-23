@@ -349,16 +349,21 @@ func restoredAccounts(dir string) ([]users.User, error) {
 // fenceRestoredLinkedAccounts removes the devices, notification targets and CardDAV app
 // password of every account that signs in through KyIdentity, with or without a native
 // mailbox: KyIdentity may have ended its access after the backup. A local account keeps
-// them (docs/RESTORE.md). It runs on every restore: such accounts exist without native mail.
+// them (docs/RESTORE.md), and so does one whose link is revoked and that has a password of
+// its own: it signs in locally. It runs on every restore: such accounts exist without native
+// mail. The install's own state directory can hold a single-user state.json, which the first
+// start copies to an administrator who has none (app.migrateLegacySingleUserData).
 func fenceRestoredLinkedAccounts(dir string) error {
 	accounts, err := restoredAccounts(dir)
 	if err != nil {
 		return err
 	}
+	fenced := false
 	for _, u := range accounts {
-		if u.SSOSub == "" {
+		if u.SSOSub == "" || (u.SSOLinkRevoked() && u.HasLocalCredential()) {
 			continue
 		}
+		fenced = true
 		if !fsutil.SafePathComponent(u.ID) {
 			return fmt.Errorf("account %q has no usable ID", u.ID)
 		}
@@ -369,7 +374,10 @@ func fenceRestoredLinkedAccounts(dir string) error {
 			return err
 		}
 	}
-	return nil
+	if !fenced {
+		return nil
+	}
+	return state.StripRestoredDevices(filepath.Join(dir, "state"))
 }
 
 func removeCardDAVPassword(dir, userID string) error {
@@ -444,6 +452,9 @@ func revokeRestoredDeviceCredentials(path, source string) (err error) {
 		return state.ErrMailSource
 	}
 	if err := state.RevokeRestoredDevices(tx); err != nil {
+		return err
+	}
+	if err := state.StripRestoredDevices(filepath.Dir(absolute)); err != nil {
 		return err
 	}
 	return tx.Commit()

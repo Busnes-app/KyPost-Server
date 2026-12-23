@@ -347,7 +347,9 @@ Do not prune while a restore reads the repository.
    keys remain retained. After the account/device fence, remove each native CardDAV app-password hash; failure leaves staging held and unpublished. The same goes for
    every account that signs in through KyIdentity and has no native mailbox, on every
    install: its devices, browser subscriptions, pairing tokens and CardDAV app password
-   are removed. Those of a local account are unchanged.
+   are removed, also from a `state.json` that a server from before `state.db` left. Those of
+   a local account are unchanged. An account whose KyIdentity link was revoked, for example by
+   a change of identity provider, counts as local if it has a password of its own.
    After historical ownership and credential cleanup, restore atomically raises each published native subject’s existing directory ID-token cutoff to at least the current server time plus 31 seconds. This includes the accepted 30-second future clock skew; higher cutoffs and legacy directory entries remain unchanged. Earlier browser/device tokens are refused before grants. Wait for the cutoff interval to pass and obtain a new provider token after future recovery qualification. This does not prove fresh primary authentication or revoke local passwords/MFA recovery material. Missing authority or persistence failure keeps staging held and unpublished.
    Restore also rotates a separate mailbox reference generation, in every
    primary and extra mailbox, preserving the immutable encryption namespace. Native HTTP/notification references include

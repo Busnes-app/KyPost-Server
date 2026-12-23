@@ -3,7 +3,10 @@ package state
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -189,9 +192,44 @@ func RevokeRestoredDevices(tx *sql.Tx) error {
 	return err
 }
 
-// FenceRestoredDevices is RevokeRestoredDevices on one account's staged state.db.
+// FenceRestoredDevices is RevokeRestoredDevices on one account's staged state: its state.db,
+// if it has one, and what the first start would still import into it.
 func FenceRestoredDevices(stateDir string) error {
+	if err := StripRestoredDevices(stateDir); err != nil {
+		return err
+	}
 	return fenceStaged(stateDir, func(tx *sql.Tx, _ tableTest) error { return RevokeRestoredDevices(tx) })
+}
+
+// StripRestoredDevices removes the same from a state.json, which migrateJSONIfPresent imports
+// into a state.db that is missing or has not had it yet. Everything else in the file stays,
+// and without a subscriber ID the account gets a new one. Key case is ignored, as the import
+// ignores it. decisions.json holds no credentials, and state.json.migrated is not in a backup
+// and never imported.
+func StripRestoredDevices(stateDir string) error {
+	path := filepath.Join(stateDir, "state.json")
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return fmt.Errorf("parse %s: %w", path, err)
+	}
+	before := len(root)
+	maps.DeleteFunc(root, func(key string, _ json.RawMessage) bool {
+		return strings.EqualFold(key, "nativeDevices") || strings.EqualFold(key, "notifications") || strings.EqualFold(key, "subscriberId")
+	})
+	if len(root) == before {
+		return nil
+	}
+	if raw, err = json.MarshalIndent(root, "", "  "); err != nil {
+		return err
+	}
+	return fsutil.AtomicWriteFile(path, raw, 0o600)
 }
 
 // FenceRestored runs every fence above, in one transaction, on a restored PostgreSQL state
