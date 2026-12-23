@@ -41,6 +41,12 @@ func InstallSeal(f Seal) (remove func()) {
 // installed: a missing seal never stores mail as received there (edge-seal design).
 var ErrNoSeal = errors.New("no incoming seal installed; multi-tenant mode refuses to store mail as received")
 
+// largeSealBytes is the size from which a seal waits for largeSeals.
+const largeSealBytes = 8 << 20
+
+// largeSeals admits one large seal at a time across the process.
+var largeSeals = make(chan struct{}, 1)
+
 type arrivalSealKey struct{}
 
 // SealAtArrival identifies the receiving edge, not a later import or backlog sweep.
@@ -54,7 +60,8 @@ func IsArrivalSeal(ctx context.Context) bool {
 
 // SealFor runs the installed seal for owner, as a store would, and reports whether it
 // encrypted raw. The multi-mode receiving edge seals with it before the buffer commit.
-// release is never nil.
+// release is never nil. An own copy names no members, although their keys are in the
+// seal: they are never granted the owner's drafts and Sent copies, whatever path stores one.
 func SealFor(ctx context.Context, owner Owner, raw []byte) (encrypted bool, sealed []byte, members []string, release func(), err error) {
 	f := seal.Load()
 	if f == nil {
@@ -63,9 +70,22 @@ func SealFor(ctx context.Context, owner Owner, raw []byte) (encrypted bool, seal
 		}
 		return false, raw, nil, func() {}, nil
 	}
+	if len(raw) > largeSealBytes {
+		// One large seal at a time per process: one 25 MiB message peaks at about
+		// 250 MiB while it is encrypted and armored.
+		select {
+		case largeSeals <- struct{}{}:
+			defer func() { <-largeSeals }()
+		case <-ctx.Done():
+			return false, nil, nil, func() {}, ctx.Err()
+		}
+	}
 	sealed, members, release, err = (*f)(ctx, owner, raw)
 	if err != nil {
 		return false, nil, nil, func() {}, err
+	}
+	if IsOwnCopy(ctx) {
+		members = nil
 	}
 	return !bytes.Equal(sealed, raw), sealed, members, release, nil
 }

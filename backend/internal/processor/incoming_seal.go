@@ -50,6 +50,17 @@ var errNoIncomingKey = errors.New("no usable key to encrypt incoming mail to")
 // recipient's stored key (the owner's, when the owner can read), and a member with neither
 // is left out, so no member's key can block the others' mail.
 func sealTo(ctx context.Context, u users.User, raw []byte, devices func(id string) func() (*state.Store, error), members []users.User) ([]byte, []string, error) {
+	if mailbox.IsOwnCopy(ctx) {
+		// What the account wrote is for the account: without its own key nobody
+		// else's stands in, or it would hold a copy it can never read. Members are
+		// added to its key, never instead of it. An encrypted copy needs no key.
+		if parsed, err := imapadapter.ParseRawContent(raw); err == nil && parsed.Content.PGPEncrypted {
+			return nil, nil, nil
+		}
+		if OwnCopyKey(u) != nil {
+			return nil, nil, errNoIncomingKey
+		}
+	}
 	recipients := members
 	if usableIncomingKey(u) == nil && (len(members) == 0 || pgpmail.EncryptsStrongly(u.PGPPublicKey)) {
 		recipients = append([]users.User{u}, members...)
@@ -115,7 +126,8 @@ func sealTo(ctx context.Context, u users.User, raw []byte, devices func(id strin
 // the mail is encrypted to every member with a usable key as well (shared-mailbox fan-out).
 func IncomingSeal(accounts *users.Store, stateDir string, global *state.Store, members func(ctx context.Context, mailbox string) ([]string, error)) mailbox.Seal {
 	return func(ctx context.Context, owner mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
-		if global != nil && global.IncomingEncryptionOff() {
+		// The policy is about received mail; an own copy is sealed regardless.
+		if global != nil && global.IncomingEncryptionOff() && !mailbox.IsOwnCopy(ctx) {
 			return raw, nil, func() {}, nil
 		}
 		// Inside the users fence the owner comes from its snapshot: calling the Store
@@ -155,6 +167,12 @@ func IncomingSeal(accounts *users.Store, stateDir string, global *state.Store, m
 		sealed, granted, err := sealTo(ctx, u, raw, devices, shared)
 		for _, st := range opened {
 			_ = st.Close()
+		}
+		// An end-to-end encrypted account without a usable key keeps no readable
+		// own copy: refused, so nothing is stored. A keyless account's is kept as is.
+		if sealed == nil && errors.Is(err, errNoIncomingKey) && mailbox.IsOwnCopy(ctx) && u.PGPProtection() == users.PGPProtectionClient {
+			release()
+			return nil, nil, nil, mailbox.ErrOwnCopyUnsealable
 		}
 		if sealed == nil && (err == nil || errors.Is(err, errNoIncomingKey)) {
 			return raw, nil, release, nil
