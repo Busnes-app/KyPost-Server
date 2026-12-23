@@ -17,6 +17,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/backup"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -68,6 +69,62 @@ func TestReadyzStopsAnsweringReadyWhileDraining(t *testing.T) {
 	if rec := probe(srv, http.MethodGet, "/livez"); rec.Code != http.StatusOK {
 		t.Fatalf("/livez while draining: %d", rec.Code)
 	}
+}
+
+// TestReadyzNamesAFailingOrgSync: a hosted server says when nobody has synced with KyIdentity
+// for five minutes by the database's clock, or ever, and goes on serving. A self-hosted one has
+// nothing to sync.
+func TestReadyzNamesAFailingOrgSync(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	srv, ctx := fx.srv, t.Context()
+	now := func() time.Time {
+		ms, err := srv.globalStore.NowMillis(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return time.UnixMilli(ms)
+	}
+	const ready, failing = `{"status":"ready"}`, `{"status":"ready","tenancy_sync":"failing"}`
+	says := func(when, want string) {
+		t.Helper()
+		if rec := probe(srv, http.MethodGet, "/readyz"); rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != want {
+			t.Fatalf("%s: %d %s, want %s", when, rec.Code, rec.Body, want)
+		}
+	}
+	synced := func(at time.Time) {
+		t.Helper()
+		if _, err := srv.tenancy.Exec(`DELETE FROM org_poll`); err != nil {
+			t.Fatal(err)
+		}
+		if !at.IsZero() {
+			if err := tenancy.MarkPolled(ctx, srv.tenancy, at); err != nil {
+				t.Fatal(err)
+			}
+		}
+		srv.ready = readiness{}
+	}
+	synced(time.Time{})
+	says("never synced", failing)
+	synced(now().Add(-orgSyncLate + 30*time.Second))
+	says("synced 4.5 minutes ago", ready)
+	synced(now().Add(-orgSyncLate - time.Second))
+	says("synced 5 minutes ago", failing)
+	synced(now().Add(time.Hour))
+	says("synced in an hour", failing)
+
+	// The time goes on between two reads, and with a table that cannot be read.
+	synced(now())
+	says("synced now", ready)
+	if _, err := srv.tenancy.Exec(`ALTER TABLE org_poll RENAME TO org_poll_away`); err != nil {
+		t.Fatal(err)
+	}
+	srv.ready.checked, srv.ready.syncRead = time.Time{}, time.Time{}
+	says("one read failed", ready)
+	srv.ready.checked, srv.ready.synced = time.Time{}, srv.ready.synced.Add(-orgSyncLate)
+	says("not readable for 5 minutes", failing)
+
+	srv.tenancy = nil
+	says("self-hosted", ready)
 }
 
 // A hung ping reports unready within its timeout, and concurrent probes share one ping a second.

@@ -301,6 +301,19 @@ ON CONFLICT(id) DO UPDATE SET polled_at = CASE WHEN org_poll.polled_at < exclude
 	return tx.Commit()
 }
 
+// LastPoll is when a server last completed a poll (MarkPolled), zero when none ever did.
+func LastPoll(ctx context.Context, db *sql.DB) (time.Time, error) {
+	var at int64
+	err := db.QueryRowContext(ctx, `SELECT polled_at FROM org_poll WHERE id = 1`).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	return time.Unix(at, 0), nil
+}
+
 // PolledAtSQL is an org's poll stamp in a query over orgs AS o in schema prefix ("" or
 // "schema."): the later of its row's own stamp (set when the row is written) and the
 // last complete poll's watermark. Without a watermark row it is the row's stamp.
