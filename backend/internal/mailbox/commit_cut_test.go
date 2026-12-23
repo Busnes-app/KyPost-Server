@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -201,6 +202,25 @@ func TestStoredMessageMovedMeanwhile(t *testing.T) {
 			}
 			if list, err := s.List(t.Context(), "Archive", 0, 10); err != nil || len(list) != 2 {
 				t.Errorf("%d messages (%v), want 2", len(list), err)
+			}
+		})
+	}
+}
+
+// The same for a write that ran for longer than its first mark may be old.
+func TestLongWriteWithoutAnAnswer(t *testing.T) {
+	for _, layout := range []string{"per account", "shared"} {
+		t.Run(layout, func(t *testing.T) {
+			dbbackend.RequirePostgres(t)
+			if layout == "shared" {
+				sharedv2test.Setup(t)
+			}
+			arm, cut := dbbackend.CutCommitForTest(t)
+			s := cutStore(t, layout)
+			defer pgdialect.MarkFreshForTest(0)()
+			arm(1)
+			if _, err := s.Append(t.Context(), "Drafts", bytes.NewReader(msg("long", "body")), true); err != nil || cut() != 1 {
+				t.Errorf("stored, and reported as %v (%d)", err, cut())
 			}
 		})
 	}
