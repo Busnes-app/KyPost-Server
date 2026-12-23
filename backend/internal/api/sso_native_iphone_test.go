@@ -113,6 +113,11 @@ func TestNativeSignInSwitches(t *testing.T) {
 			for platform, on := range map[string]bool{"": tc.android, "android": tc.android, "ios": tc.apple} {
 				body := nativeStartBody(t, platform)
 				want("start "+platform, nativePostJSON(tc.srv, "/api/auth/native/oidc/start", "198.51.100.61:1", body), on, http.StatusOK)
+				// Off is off, whatever else is wrong with the request.
+				for _, path := range []string{"start", "exchange"} {
+					bad := nativePostJSON(tc.srv, "/api/auth/native/oidc/"+path, "198.51.100.63:1", map[string]any{"platform": platform, "keyring_pk": "x"})
+					want("damaged "+path+" "+platform, bad, on, http.StatusBadRequest)
+				}
 				verifier, _, _ := sso.GeneratePKCE()
 				ex := nativePostJSON(tc.srv, "/api/auth/native/oidc/exchange", "", map[string]any{"platform": platform,
 					"code": "c", "state": strings.Repeat("A", 100), "code_verifier": verifier, "keyring_pk": body["keyring_pk"]})

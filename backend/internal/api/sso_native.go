@@ -372,14 +372,14 @@ func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	platform, ok := nativePlatform(req.Platform)
+	if ok && !s.nativePlatformReady(platform) {
+		http.NotFound(w, r)
+		return
+	}
 	if !ok || keyringhandoff.ValidatePublicKey(req.KeyringPK) != nil ||
 		req.CodeChallengeMethod != "S256" ||
 		!validPKCEChallenge(req.CodeChallenge) {
 		writeNativeError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	if !s.nativePlatformReady(platform) {
-		http.NotFound(w, r)
 		return
 	}
 	settings := s.ssoStore.Load()
@@ -465,6 +465,10 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		return
 	}
 	platform, ok := nativePlatform(req.Platform)
+	if ok && !s.nativePlatformReady(platform) {
+		http.NotFound(w, r)
+		return
+	}
 	req.Code = strings.TrimSpace(req.Code)
 	req.State = strings.TrimSpace(req.State)
 	req.DeviceName = strings.TrimSpace(req.DeviceName)
@@ -476,10 +480,6 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		len(req.DeviceName) > maxDeviceTextLen ||
 		len(req.AppVersion) > maxDeviceTextLen {
 		writeNativeError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	if !s.nativePlatformReady(platform) {
-		http.NotFound(w, r)
 		return
 	}
 
