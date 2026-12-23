@@ -1,0 +1,315 @@
+//go:build linux
+
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+)
+
+const outsider = "visible@outside.test"
+
+// ruleFixture is an org fixture with a relay nobody answers, so an accepted message stays
+// queued and can be read back. fx.a sends and has no key.
+type ruleFixture struct {
+	*orgFixture
+	from string
+	box  *mailbox.Store
+	key  []byte
+	logs *syncBuffer
+}
+
+func newRuleFixture(t *testing.T) *ruleFixture {
+	t.Helper()
+	fx, logs := newOrgFixture(t)
+	keyPath := filepath.Join(config.SecretDir(), "native-relay.key")
+	_, err := mailmsg.SaveDomainRelay(t.Context(), filepath.Join(fx.srv.configDir, "native-relay.json"), keyPath, mailmsg.DomainRelay{Domains: []string{"example.test"}, Issuer: "https://idp.example", Host: "127.0.0.1", Port: 1, Username: "u", Password: "p"})
+	check(fx, err)
+	return &ruleFixture{orgFixture: fx, from: hostedAddress(fx, fx.a.User, ""), box: fx.openMailbox(fx.a), key: must1(cryptutil.LoadKey(keyPath)), logs: logs}
+}
+
+// equip gives m a v4 and a v6 key and returns its address.
+func (fx *ruleFixture) equip(m orgMember) (string, users.User) {
+	address := hostedAddress(fx.orgFixture, m.User, "")
+	return address, equipPQKey(fx.t, fx.srv, must1(fx.srv.users.Get(m.ID)), address, testV6Key(fx.t, address, true))
+}
+
+func (fx *ruleFixture) head(to, subject string) string {
+	return "From: " + fx.from + "\r\nTo: " + to + "\r\nSubject: " + subject + "\r\nDate: Wed, 23 Dec 2026 10:00:00 +0000\r\nMIME-Version: 1.0\r\n"
+}
+
+// sealed is what an app sends: a message encrypted to keys alone.
+func (fx *ruleFixture) sealed(to string, keys ...string) string {
+	fx.t.Helper()
+	wire := must1(pgpmail.EncryptMIME(mailmsg.Message{From: fx.from, To: []string{outsider}, Subject: "inside", Body: "inside"}.Build(), keys, nil))
+	return fx.wrap(to, must1(pgpmail.ExtractPGPMIMEEncryptedPayload(wire)))
+}
+
+func (fx *ruleFixture) wrap(to, armored string) string {
+	return fx.head(to, pgpmail.OuterPlaceholderSubject) + "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n" + armored + "\r\n--b--\r\n"
+}
+
+func (fx *ruleFixture) readable(to string) string {
+	return fx.head(to, "s") + "Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; micalg=pgp-sha512; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nxx\r\n-----END PGP SIGNATURE-----\r\n--b--\r\n"
+}
+
+func to(address, raw string) clientEncryptedDelivery {
+	return clientEncryptedDelivery{Recipients: []string{address}, Ciphertext: raw}
+}
+
+func (fx *ruleFixture) sendPGP(req clientEncryptedSendRequest) *httptest.ResponseRecorder {
+	return fx.call(fx.a, http.MethodPost, "/api/mail/send-pgp", string(must1(json.Marshal(req))), nil)
+}
+
+// queued returns the job an answer names, or nil when nothing new is stored anywhere.
+func (fx *ruleFixture) queued(w *httptest.ResponseRecorder, before []string) *mailbox.OutboundJob {
+	fx.t.Helper()
+	var out struct{ OutboxID string }
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	after := fx.pending()
+	if out.OutboxID == "" {
+		if !slices.Equal(after, before) {
+			fx.t.Errorf("refused with %d %s, but stored: %v", w.Code, w.Body, after)
+		}
+		return nil
+	}
+	job, _, _, err := fx.box.ReadOutbound(fx.t.Context(), fx.key, out.OutboxID)
+	check(fx.orgFixture, err)
+	return &job
+}
+
+func (fx *ruleFixture) pending() []string {
+	fx.t.Helper()
+	ids := must1(fx.box.PendingOutbound(fx.t.Context(), 1000))
+	list := fx.call(fx.a, http.MethodGet, "/api/scheduled", "", nil)
+	if list.Code != 200 {
+		fx.t.Fatal(list.Code, list.Body)
+	}
+	slices.Sort(ids)
+	return append(ids, list.Body.String())
+}
+
+// refusedFor fails unless w is the rule's answer naming exactly recipients.
+func refusedFor(t *testing.T, name string, w *httptest.ResponseRecorder, clientSide bool, recipients ...string) {
+	t.Helper()
+	var got struct {
+		Code             string
+		Recipients       []string
+		ClientSideNeeded bool
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusConflict || got.Code != "encryption_required" || !slices.Equal(got.Recipients, recipients) || got.ClientSideNeeded != clientSide {
+		t.Errorf("%s: %d %s, want a refusal for %v", name, w.Code, w.Body, recipients)
+	}
+}
+
+// Every recipient on the cell with a key gets a copy encrypted to that key, or nobody
+// gets anything.
+func TestMembersGetEncryptedMailOnly(t *testing.T) {
+	fx := newRuleFixture(t)
+	b, bUser := fx.equip(fx.b)
+	c, cUser := fx.equip(fx.other)
+	bExtra := hostedAddress(fx.orgFixture, fx.b.User, fx.b.extra)
+	stranger := must1(pgpmailtest.GenerateIdentity("Stranger", outsider)).ArmoredPublicKey
+	shared := hostedAddress(fx.orgFixture, fx.other.User, fx.other.extra)
+	check(fx.orgFixture, tenancy.SetMailboxMembers(t.Context(), fx.srv.tenancy, fx.other.extra, []string{fx.a.ID}))
+	namePolicyFixture(t, fx.srv, allowTestName)
+	var masked config.MaskedAddress
+	if w := fx.call(fx.b, http.MethodPost, "/api/addresses/masked", `{"domain":"example.test"}`, nil); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &masked) != nil {
+		t.Fatal("masked create", w.Code, w.Body)
+	}
+	upper, tagged := strings.ToUpper(b), strings.Replace(b, "@", "+tag@", 1)
+	sealed := fx.sealed(b, bUser.PGPPublicKeyV6)
+	for name, tt := range map[string]struct {
+		deliveries []clientEncryptedDelivery
+		refused    []string
+	}{
+		"the v6 key":                {[]clientEncryptedDelivery{to(b, sealed)}, nil},
+		"the v4 key":                {[]clientEncryptedDelivery{to(b, fx.sealed(b, bUser.PGPPublicKey))}, nil},
+		"their other mailbox":       {[]clientEncryptedDelivery{to(bExtra, fx.sealed(bExtra, bUser.PGPPublicKey))}, nil},
+		"both in one copy":          {[]clientEncryptedDelivery{{Recipients: []string{b, c}, Ciphertext: fx.sealed(b+", "+c, bUser.PGPPublicKey, cUser.PGPPublicKey)}}, nil},
+		"someone else readable":     {[]clientEncryptedDelivery{to(b, sealed), to(outsider, fx.readable(outsider))}, nil},
+		"a masked address":          {[]clientEncryptedDelivery{to(masked.Address, fx.readable(masked.Address))}, nil},
+		"a shared mailbox":          {[]clientEncryptedDelivery{to(shared, fx.readable(shared))}, nil},
+		"no key":                    {[]clientEncryptedDelivery{to(fx.from, fx.readable(fx.from))}, nil},
+		"readable":                  {[]clientEncryptedDelivery{to(b, fx.readable(b))}, []string{b}},
+		"readable, upper case":      {[]clientEncryptedDelivery{to(upper, fx.readable(b))}, []string{upper}},
+		"readable, tagged":          {[]clientEncryptedDelivery{to(tagged, fx.readable(b))}, []string{tagged}},
+		"readable, other mailbox":   {[]clientEncryptedDelivery{to(bExtra, fx.readable(bExtra))}, []string{bExtra}},
+		"readable, own org":         {[]clientEncryptedDelivery{to(c, fx.readable(c))}, []string{c}},
+		"someone else's key":        {[]clientEncryptedDelivery{to(b, fx.sealed(b, stranger))}, []string{b}},
+		"a colleague's key":         {[]clientEncryptedDelivery{{Recipients: []string{b, c}, Ciphertext: fx.sealed(b, bUser.PGPPublicKey)}}, []string{c}},
+		"readable beside an outer":  {[]clientEncryptedDelivery{{Recipients: []string{outsider, b}, Ciphertext: fx.readable(b)}}, []string{b}},
+		"one of two copies":         {[]clientEncryptedDelivery{to(b, sealed), to(c, fx.readable(c))}, []string{c}},
+		"a subject outside":         {[]clientEncryptedDelivery{to(b, strings.Replace(sealed, pgpmail.OuterPlaceholderSubject, "confidential", 1))}, []string{b}},
+		"another header outside":    {[]clientEncryptedDelivery{to(b, "X-Anything: text\r\n"+sealed)}, []string{b}},
+		"text beside the encrypted": {[]clientEncryptedDelivery{to(b, strings.Replace(sealed, "\r\n\r\n--b", "\r\n\r\ntext\r\n--b", 1))}, []string{b}},
+	} {
+		before := fx.pending()
+		w := fx.sendPGP(clientEncryptedSendRequest{Deliveries: tt.deliveries})
+		job := fx.queued(w, before)
+		if tt.refused != nil {
+			refusedFor(t, name, w, false, tt.refused...)
+		}
+		if (job == nil) != (tt.refused != nil) {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body)
+		}
+	}
+	// Something that only looks encrypted.
+	before := fx.pending()
+	fake := "-----BEGIN PGP MESSAGE-----\r\n\r\nywtiAG1zZwAAAABoaQ==\r\n-----END PGP MESSAGE-----"
+	if w := fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(b, fx.wrap(b, fake))}}); fx.queued(w, before) != nil || w.Code < 400 {
+		t.Errorf("fake ciphertext: %d %s", w.Code, w.Body)
+	}
+	// Names the apps leave in To don't leave the server.
+	job := fx.queued(fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(b, strings.Replace(sealed, "To: "+b, "To: Team Lunch <"+b+">", 1))}}), before)
+	if job == nil || strings.Contains(string(job.Deliveries[0].Raw), "Team Lunch") {
+		t.Errorf("a name in To: %+v", job)
+	}
+}
+
+// The copies a client asks to keep are encrypted too.
+func TestKeptCopiesAreEncrypted(t *testing.T) {
+	fx := newRuleFixture(t)
+	b, bUser := fx.equip(fx.b)
+	good := fx.sealed(b, bUser.PGPPublicKey)
+	bad := strings.Replace(good, pgpmail.OuterPlaceholderSubject, "confidential", 1)
+	later := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	for name, tt := range map[string]struct {
+		sent, draft, at string
+		refused         bool
+	}{
+		"both encrypted":       {good, good, later, false},
+		"sent encrypted":       {good, "", "", false},
+		"a subject on sent":    {bad, "", "", true},
+		"a subject on a draft": {good, bad, later, true},
+	} {
+		before := fx.pending()
+		w := fx.sendPGP(clientEncryptedSendRequest{To: []string{b}, Deliveries: []clientEncryptedDelivery{to(b, good)}, SentCopy: tt.sent, SentCopyEncrypted: true, DraftCopy: tt.draft, SendAt: tt.at})
+		if tt.refused {
+			refusedFor(t, name, w, false)
+			fx.queued(w, before)
+		} else if w.Code >= 300 {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body)
+		}
+	}
+}
+
+// Mail this server would build is readable to it, so it goes only to people without a key.
+func TestServerBuiltMailNeverGoesToMembersWithAKey(t *testing.T) {
+	fx := newRuleFixture(t)
+	b, _ := fx.equip(fx.b)
+	for body, refused := range map[string][]string{
+		`{"to":"` + b + `","subject":"s","body":"b"}`:                                                    {b},
+		`{"to":"` + outsider + `","cc":"` + b + `","subject":"s","body":"b"}`:                            {b},
+		`{"to":"` + outsider + `","bcc":"` + b + `","subject":"s","body":"b"}`:                           {b},
+		`{"to":"` + b + `","subject":"s","body":"b","encrypt":true}`:                                     {b},
+		`{"to":"` + b + `","subject":"s","body":"b","sendAt":"` + sendTime().Format(time.RFC3339) + `"}`: {b},
+		`{"to":"` + outsider + `","subject":"s","body":"b"}`:                                             nil,
+	} {
+		before := fx.pending()
+		w := fx.call(fx.a, http.MethodPost, "/api/mail/send", body, nil)
+		job := fx.queued(w, before)
+		if refused != nil {
+			refusedFor(t, body, w, true, refused...)
+		}
+		if (job == nil) != (refused != nil) {
+			t.Errorf("%s: %d %s", body, w.Code, w.Body)
+		}
+	}
+	// The closed list: what the server writes itself stays readable.
+	answer := `{"to":"` + b + `","subject":"Accepted: Lunch","body":"x","calendarReply":{"ics":"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:e1@x.test\r\nORGANIZER:mailto:` + b + `\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:` + fx.from + `\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"}}`
+	if job := fx.queued(fx.call(fx.a, http.MethodPost, "/api/mail/send", strings.ReplaceAll(answer, "\r\n", `\r\n`), nil), fx.pending()); job == nil || !job.Calendar {
+		t.Errorf("a calendar answer: %+v", job)
+	}
+	u := must1(fx.srv.users.Get(fx.a.ID))
+	for name, set := range map[string]func(*mailbox.OutboundJob){
+		"":           func(*mailbox.OutboundJob) {},
+		"calendar":   func(j *mailbox.OutboundJob) { j.Calendar = true },
+		"system":     func(j *mailbox.OutboundJob) { j.System = true },
+		"auto reply": func(j *mailbox.OutboundJob) { j.AutoReply = true },
+	} {
+		job := mailbox.OutboundJob{From: fx.from, NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision, Deliveries: []mailbox.OutboundDelivery{{Recipients: []string{b}, Raw: mailmsg.Message{From: fx.from, To: []string{b}, Subject: "s", Body: "b"}.Build()}}}
+		set(&job)
+		err := fx.srv.nativeOutbound().Queue(t.Context(), fx.a.ID, newID(fx.orgFixture), job)
+		if errors.As(err, new(*encryptionRequired)) != (name == "") || name != "" && err != nil {
+			t.Errorf("%q in the outbox: %v", name, err)
+		}
+	}
+}
+
+// Whether someone has a key can't be told, so nothing is sent.
+func TestUnreadableMemberKeysStopTheSend(t *testing.T) {
+	fx := newRuleFixture(t)
+	b, bUser := fx.equip(fx.b)
+	check(fx.orgFixture, vol.OpenDocument(fx.srv.userSettingsPath(fx.b.ID)).Write([]byte("maskedAddresses: {")))
+	before := fx.pending()
+	for name, w := range map[string]*httptest.ResponseRecorder{
+		"encrypted": fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(b, fx.sealed(b, bUser.PGPPublicKey))}}),
+		"readable":  fx.call(fx.a, http.MethodPost, "/api/mail/send", `{"to":"`+b+`","subject":"s","body":"b"}`, nil),
+	} {
+		if fx.queued(w, before) != nil || w.Code != http.StatusServiceUnavailable || strings.Contains(w.Body.String(), "@") {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body)
+		}
+	}
+	if w := fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(outsider, fx.readable(outsider))}}); fx.queued(w, before) == nil {
+		t.Errorf("mail to someone else: %d %s", w.Code, w.Body)
+	}
+}
+
+// A scheduled message goes back to Drafts when a recipient has a key by the time it is due.
+func TestScheduledMailToANewKeyReturns(t *testing.T) {
+	fx := newRuleFixture(t)
+	b := hostedAddress(fx.orgFixture, fx.b.User, "")
+	f := &nativeScheduled{s: fx.srv, u: must1(fx.srv.users.Get(fx.a.ID)), box: fx.box, key: fx.key}
+	at := sendTime()
+	mail := map[string]any{"to": b, "subject": "later", "body": "b", "sendAt": at.Format(time.RFC3339)}
+	id := f.schedule(t, "/api/mail/send", mail, nil)
+	fx.equip(fx.b)
+	fx.srv.sweepScheduledSends(t.Context(), clockAt(at))
+	if row := scheduledRow(t, fx.srv, id); row.Status != "returned" || row.Reason != reasonEncrypt {
+		t.Errorf("%s %q", row.Status, row.Reason)
+	}
+	if ids := must1(fx.box.PendingOutbound(t.Context(), 10)); len(ids) != 0 {
+		t.Errorf("queued: %v", ids)
+	}
+}
+
+// Report and off are for a staging server; anything unclear enforces.
+func TestMemberEncryptionModes(t *testing.T) {
+	fx := newRuleFixture(t)
+	b, _ := fx.equip(fx.b)
+	for _, tt := range []struct {
+		mode, staging string
+		sent, logged  bool
+	}{{"enforce", "", false, true}, {"", "", false, true}, {"report", "", false, true}, {"off", "", false, true}, {"typo", "true", false, true}, {"report", "true", true, true}, {"off", "true", true, false}} {
+		t.Setenv(config.InternalEncryptionEnv, tt.mode)
+		t.Setenv(config.InternalEncryptionStagingEnv, tt.staging)
+		fx.logs.take()
+		before := fx.pending()
+		w := fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(b, fx.readable(b))}})
+		logs := fx.logs.take()
+		if (fx.queued(w, before) != nil) != tt.sent || strings.Contains(logs, "member encryption") != tt.logged {
+			t.Errorf("%+v: %d %s\n%s", tt, w.Code, w.Body, logs)
+		}
+		if strings.Contains(logs, b) || strings.Contains(logs, fx.b.ID) {
+			t.Errorf("%+v: the log names the recipient: %s", tt, logs)
+		}
+	}
+}
