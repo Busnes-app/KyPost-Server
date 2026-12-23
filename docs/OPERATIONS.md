@@ -59,8 +59,9 @@ and run it again.
 Run it again to rotate keys (keys absent from the files are deactivated) and for
 a release that changes tables, because the runtime role cannot create or change
 them. Use that release's image, before its servers start. A rerun locks tables
-until it is done, so do it in a maintenance window. If a table is in use, it
-gives up after about three seconds, changes nothing and says so.
+until it is done, so do it in a maintenance window. If a table is in use, or
+another database of the cluster is being provisioned, it gives up after about
+three seconds, changes nothing and says so.
 
 A rerun also refuses, and names what it found, when:
 

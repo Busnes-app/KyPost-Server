@@ -109,7 +109,7 @@ func Provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, 
 		if err = provision(ctx, conn, scope, purge); !roleRaced(err) {
 			var pg *pgconn.PgError
 			if errors.As(err, &pg) && pg.Code == "55P03" {
-				return fmt.Errorf("a table is in use and nothing was changed; stop the servers, or wait for a quiet moment, and run provisioning again: %w", err)
+				return fmt.Errorf("a table is in use, or another database of this cluster is being provisioned, and nothing was changed; stop the servers, or wait for a quiet moment, and run provisioning again: %w", err)
 			}
 			return err
 		}

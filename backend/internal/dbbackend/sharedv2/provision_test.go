@@ -337,7 +337,7 @@ func TestProvisionGivesUpOnABusyTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
-	if err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), purge); err == nil || !strings.Contains(err.Error(), "a table is in use and nothing was changed") {
+	if err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), purge); err == nil || !strings.Contains(err.Error(), "a table is in use, or another database") {
 		t.Fatalf("provisioning beside an open transaction: %v", err)
 	}
 	if err := busy.Rollback(ctx); err != nil {
