@@ -722,6 +722,11 @@ func ImportSQLite(ctx context.Context, tx *sql.Tx, rel, kindName string, src *sq
 			return nil, err
 		}
 	}
+	if kind.Name == "state" { // the copy went past the trigger that lists its phones
+		if err := trackDevicesTx(ctx, tx, schema, rel); err != nil {
+			return nil, fmt.Errorf("%s: %w", rel, err)
+		}
+	}
 	return counts, nil
 }
 
@@ -894,6 +899,10 @@ func Undo(ctx context.Context, rels []string, before map[string]map[string]int64
 		}
 		if len(quoted) > 0 {
 			if _, err := tx.ExecContext(ctx, `TRUNCATE `+strings.Join(quoted, ", ")); err != nil {
+				return err
+			}
+			// TRUNCATE fires no row trigger.
+			if _, err := tx.ExecContext(ctx, `DELETE FROM kypost_catalog.devices WHERE schema=?`, schema); err != nil {
 				return err
 			}
 		}
