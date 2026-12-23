@@ -1781,10 +1781,10 @@ func (s *Store) RemoveNativeDevice(deviceID string) (bool, error) {
 
 // RemoveNativeDeviceWithSecret is RemoveNativeDevice only while deviceID still has that
 // secret: paired again since, it stays.
-func (s *Store) RemoveNativeDeviceWithSecret(deviceID, secretHash string) error {
-	_, err := s.run(`DELETE FROM native_devices WHERE device_id = ? AND secret_hash = ?`,
+func (s *Store) RemoveNativeDeviceWithSecret(deviceID, secretHash string) (removed bool, err error) {
+	n, err := s.run(`DELETE FROM native_devices WHERE device_id = ? AND secret_hash = ?`,
 		sharedRemoveDevice+` AND secret_hash = $4`, deviceID, secretHash)
-	return err
+	return n > 0, err
 }
 
 // enrollmentState is the enrollment half of an existing device row, read before

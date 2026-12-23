@@ -3,7 +3,6 @@ package api
 import (
 	"database/sql"
 	"errors"
-	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -1017,8 +1017,8 @@ func TestFailedRemovalIsFinishedLater(t *testing.T) {
 		t.Fatal(err)
 	}
 	exec(tombstones, `UPDATE revoked_native_devices SET expires_at = 1`)
-	if err := store.RemoveNativeDeviceWithSecret("phone", "another secret's hash"); err != nil {
-		t.Fatal(err)
+	if removed, err := store.RemoveNativeDeviceWithSecret("phone", "another secret's hash"); err != nil || removed {
+		t.Fatal(removed, err)
 	}
 	paired(true)
 	rec := nativeDeviceRequest(srv, http.MethodGet, "/api/client/version", p.id, p.secret, nil)
@@ -1030,6 +1030,29 @@ func TestFailedRemovalIsFinishedLater(t *testing.T) {
 	var n int
 	if err := rows.QueryRow(`SELECT COUNT(*) FROM native_devices`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("%d rows left (%v)", n, err)
+	}
+
+	// A late request of that phone, which read the row before it went, meets the same ID paired
+	// and removed again. The newer removal couldn't delete its row either, and stays in force.
+	p.id, p.secret = pairNativeDevice(t, srv, user, "phone")
+	newer, _, err := store.GetNativeDevice(p.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.recordRevokedNativeDevice(t.Context(), newer); err != nil {
+		t.Fatal(err)
+	}
+	srv.finishDeviceRemoval(t.Context(), store, dev)
+	if err := srv.globalStore.ReleaseRevokedNativeDevice(t.Context(), dev.DeviceID, dev.SecretHash); err != nil {
+		t.Fatal(err)
+	}
+	paired(true)
+	exec(tombstones, `UPDATE revoked_native_devices SET expires_at = 1`)
+	if err := srv.globalStore.PruneExpiredRevokedNativeDevices(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if rec := nativeDeviceRequest(srv, http.MethodGet, "/api/client/version", p.id, p.secret, nil); rec.Code != http.StatusUnauthorized || nativeErrorCode(rec) != "device_revoked" {
+		t.Fatalf("the newer one after 100 days: %d %s", rec.Code, rec.Body)
 	}
 }
 
