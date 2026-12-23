@@ -185,6 +185,8 @@ var publicRoutes = map[string]string{
 	"GET /.well-known/openpgpkey/":           "Web Key Directory is public by protocol; any sender's client must fetch published keys uncredentialed",
 	"GET /agent/skills/kypost/SKILL.md":      "the AI agent skill; the same text on every instance, no user or instance data",
 	"/":                                      "SPA shell and static assets",
+
+	"GET /.well-known/apple-app-site-association": "names the one Krotri Apple app that may receive this host's sign-in callback, in hosted multi-tenant mode; 404 otherwise",
 }
 
 // TestAuthMarkersMatchTheirHandlers checks that a route's declared auth model is
