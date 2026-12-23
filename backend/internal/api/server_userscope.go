@@ -343,25 +343,28 @@ func (s *Server) userStore(userID string) (*state.Store, error) {
 // (never creating missing storage); all operational, pairing and mail routes
 // continue to use userStore with full validateUserStorage.
 func (s *Server) userSubscriberID(u users.User) string {
-	if u.ID == "" {
+	store, err := s.signInStore(u)
+	if err != nil || store == nil {
 		return ""
 	}
-	if u.NativeMailboxIssuer != "" && u.NativeMailboxSource == "" {
-		return ""
+	return store.SubscriberID()
+}
+
+// signInStore opens u's state for userSubscriberID and subscriberOf, or returns nil when u has
+// none yet.
+func (s *Server) signInStore(u users.User) (*state.Store, error) {
+	if u.ID == "" || u.NativeMailboxIssuer != "" && u.NativeMailboxSource == "" {
+		return nil, nil
 	}
 	if u.NativeMailboxSource != "" && !fsutil.SafePathComponent(u.ID) {
-		return ""
+		return nil, state.ErrMailSource
 	}
-	store, err := getOrCreateUserStore(&s.userMu, s.userStores, s.userLastSeen, &s.userStoreFlight, "state", u.ID, func() (*state.Store, error) {
+	return getOrCreateUserStore(&s.userMu, s.userStores, s.userLastSeen, &s.userStoreFlight, "state", u.ID, func() (*state.Store, error) {
 		if u.NativeMailboxSource != "" {
 			return state.OpenNative(s.userStateDir(u.ID), u.NativeMailboxSource)
 		}
 		return state.New(s.userStateDir(u.ID))
 	})
-	if err != nil {
-		return ""
-	}
-	return store.SubscriberID()
 }
 
 // Only credential deletion/rotation may open held native state. Do not cache it
@@ -1405,7 +1408,11 @@ func (s *Server) rescanDeviceIndex() {
 // selected owner's normal userStore and device/mail admission still validate
 // current storage, ownership, restore state and credentials on every request.
 func (s *Server) deviceDiscoveryRows(userID string) ([]state.NativeDevice, error) {
-	if store, err := state.OpenReadOnly(s.userStateDir(userID)); err == nil {
+	// With an older state.json still beside it, the database may be empty: importing it needs
+	// the path below.
+	if store, err := state.OpenReadOnly(s.userStateDir(userID)); err == nil && s.userHasOldState(userID) {
+		_ = store.Close()
+	} else if err == nil {
 		devices, readErr := store.ListNativeDevicesStrict()
 		closeErr := store.Close()
 		if readErr == nil && closeErr == nil {

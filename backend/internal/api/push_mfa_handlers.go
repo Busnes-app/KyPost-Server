@@ -137,10 +137,14 @@ func (s *Server) handleMFAPushEnabled(w http.ResponseWriter, r *http.Request) {
 	if !s.confirmActor(w, r, ac.UserID, req.AuthSecret) {
 		return
 	}
-	if _, err := s.users.SetPushMFAEnabled(u.ID, req.Enabled); err != nil {
+	after, err := s.users.SetPushMFAEnabled(u.ID, req.Enabled)
+	if err != nil {
 		http.Error(w, "failed to update push 2fa", http.StatusInternalServerError)
 		return
 	}
+	before := after
+	before.PushMFAEnabled = !req.Enabled
+	s.carryStepUp(r, before, after)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pushMfaEnabled": req.Enabled})
 }
 
@@ -364,10 +368,10 @@ func (s *Server) handlePushFinish(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
-	// The fence is fixed at creation; read it before the challenge is consumed.
-	var fence uint64
+	// The stamp is fixed at creation; read it before the challenge is consumed.
+	var proof proofStamp
 	if ch, ok := s.mfaChallenges.Get(strings.TrimSpace(req.ChallengeID)); ok {
-		fence = ch.Fence
+		proof = challengeProof(ch.Proof)
 	}
 	id, secret := strings.TrimSpace(req.ChallengeID), strings.TrimSpace(req.FinishSecret)
 	// The account is ruled on before the approval is used up, so a "try again
@@ -404,8 +408,8 @@ func (s *Server) handlePushFinish(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid or expired challenge", http.StatusUnauthorized)
 		return
 	}
-	if err := s.mintSession(w, r, Session{UserID: u.ID, revocations: fence}); err != nil {
-		http.Error(w, "session creation failed", http.StatusInternalServerError)
+	if err := s.mintSession(w, r, Session{UserID: u.ID, proof: proof}); err != nil {
+		writeSessionNotMade(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mustChangePassword": u.MustChangePassword})

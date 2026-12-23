@@ -38,7 +38,7 @@ func registerDeviceID(t *testing.T, s *Server, owner users.User, id, secret, tok
 			IssuedAt:  time.Now().UTC().Truncate(time.Second),
 		}
 	}
-	pairing, _, err := s.mintPairingTokenWithSSO(subscriber, pairingPurposeNativeDevice, time.Minute, direct, ssoID)
+	pairing, _, err := s.mintTestPairing(subscriber, direct, ssoID)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -715,6 +715,14 @@ func TestKyDriveGuestLinks(t *testing.T) {
 	if code, out := guest(7); code != 403 || out["code"] != "step_up_required" {
 		t.Fatalf("lapsed step-up: %d %v", code, out)
 	}
+	// Not knowing whether one still counts is not a reason to confirm again.
+	rotateOnly(t, f.srv, f.ann.ID)
+	f.stepUp(time.Now())
+	setMetaRow(t, f.srv, f.ann.ID, "subscriber_rotated_at", "unreadable")
+	if code, out := guest(7); code != 503 {
+		t.Fatalf("unreadable step-up: %d %v", code, out)
+	}
+	setMetaRow(t, f.srv, f.ann.ID, "subscriber_rotated_at", "0")
 	if len(f.drive.audiences) != 0 {
 		t.Fatalf("KyDrive was asked without a step-up: %v", f.drive.audiences)
 	}

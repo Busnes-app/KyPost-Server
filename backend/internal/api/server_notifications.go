@@ -419,7 +419,12 @@ func (s *Server) handleNotificationPairing(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if cred.PageStepUp {
-		if !s.stepUpFresh(r, securityPageStepUpWindow) {
+		fresh, err := s.stepUpFresh(r, securityPageStepUpWindow)
+		if err != nil {
+			writeUnavailable(w)
+			return
+		}
+		if !fresh {
 			writeStepUpRequired(w)
 			return
 		}
@@ -440,7 +445,7 @@ func (s *Server) handleNotificationPairing(w http.ResponseWriter, r *http.Reques
 		func() (bool, error) { return s.sessionStands(r, ac.UserID, cred.PageStepUp) },
 		func() { s.refuseLapsedProof(w, r) })
 	if ok {
-		s.writePairingResponseWithSSO(w, store, subscriberID, false, ssoID)
+		s.writePairingResponseWithSSO(w, store, subscriberID, proof, false, ssoID)
 	}
 }
 
@@ -458,6 +463,8 @@ func (s *Server) provenPairingSubscriber(ctx context.Context, w http.ResponseWri
 		return nil, "", false
 	}
 	defer release()
+	// Before the check, which refuses an ID that a revocation rotated; the account's first one is
+	// created here, by somebody who has proven who they are.
 	store, subscriberID, ok := s.pairingSubscriber(w, userID)
 	if !ok {
 		return nil, "", false
@@ -470,7 +477,7 @@ func (s *Server) provenPairingSubscriber(ctx context.Context, w http.ResponseWri
 		writeSessionError(w, err)
 		return nil, "", false
 	}
-	if !stands || subscriberID != proof.Subscriber {
+	if !stands {
 		refuse()
 		return nil, "", false
 	}
@@ -513,7 +520,7 @@ func (s *Server) hostedSSOIdentityValidForUser(id *sso.SessionIdentity, u users.
 	return true
 }
 
-func (s *Server) writePairingResponseWithSSO(w http.ResponseWriter, store *state.Store, subscriberID string, direct bool, ssoID *sso.SessionIdentity) {
+func (s *Server) writePairingResponseWithSSO(w http.ResponseWriter, store *state.Store, subscriberID string, proof proofStamp, direct bool, ssoID *sso.SessionIdentity) {
 	if s.multiTenant() && !completeSSOIdentity(ssoID) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
@@ -562,7 +569,7 @@ func (s *Server) writePairingResponseWithSSO(w http.ResponseWriter, store *state
 		resp["configurationError"] = configurationError
 	}
 	if configured {
-		token, expiresAt, err := s.mintPairingTokenWithSSO(subscriberID, pairingPurposeNativeDevice, time.Duration(pairingTTLSeconds)*time.Second, direct, ssoID)
+		token, expiresAt, err := s.mintToken(pairingTokenClaims{Sub: subscriberID, Purpose: pairingPurposeNativeDevice, Direct: direct, SSO: ssoID, Revocations: proof.Revocations + 1}, nativePairingTokenTTL)
 		if err != nil {
 			s.logger.Error("failed to create pairing token", "subscriber_id", subscriberID, "error", err.Error())
 			http.Error(w, "failed to prepare mobile pairing", http.StatusInternalServerError)
@@ -720,6 +727,15 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
 		return
 	}
+	revoked, err := s.revokedSince(r.Context(), ownerID, claims.Revocations-1)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	if claims.Revocations == 0 || revoked { // 0: from an older version, at most nativePairingTokenTTL ago
+		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
+		return
+	}
 	if s.multiTenant() {
 		if !s.hostedSSOIdentityValidForUser(claims.SSO, u) {
 			http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
@@ -869,6 +885,14 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 // a device written after it rotated is taken back. On ok=false it has written the response.
 // Caller holds pairingMu.
 func (s *Server) persistNativeDevice(w http.ResponseWriter, r *http.Request, store *state.Store, ownerID, subscriberID string, device state.NativeDevice, encryptionEnrolled *bool) (string, int, bool) {
+	switch begun, err := s.erasureBegun(r.Context(), ownerID); {
+	case err != nil:
+		writeUnavailable(w)
+		return "", 0, false
+	case begun:
+		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
+		return "", 0, false
+	}
 	// Reserve the ID in this process until persistence commits. Multi mode's
 	// server IDs do not depend on this hint for cross-replica uniqueness.
 	reservation, reserved := s.reserveDeviceID(ownerID, device.DeviceID)
@@ -1336,17 +1360,17 @@ type pairingTokenClaims struct {
 	// SSO binds a hosted multi-tenant pairing token to the SSO session that
 	// minted it so back-channel logout revokes devices paired from it.
 	SSO *sso.SessionIdentity `json:"sso,omitempty"`
+	// Revocations is revocationMark+1 as read before the proof this native-device token was
+	// minted for: a revocation that could not rotate the pairing ID (Sub) ends the token too.
+	Revocations uint64 `json:"r,omitempty"`
 }
 
 func (s *Server) createPairingToken(subscriberID, purpose string, ttl time.Duration) (string, time.Time, error) {
-	return s.mintPairingToken(subscriberID, purpose, ttl, false)
+	return s.mintToken(pairingTokenClaims{Sub: subscriberID, Purpose: purpose}, ttl)
 }
 
-func (s *Server) mintPairingToken(subscriberID, purpose string, ttl time.Duration, direct bool) (string, time.Time, error) {
-	return s.mintPairingTokenWithSSO(subscriberID, purpose, ttl, direct, nil)
-}
-
-func (s *Server) mintPairingTokenWithSSO(subscriberID, purpose string, ttl time.Duration, direct bool, ssoID *sso.SessionIdentity) (string, time.Time, error) {
+// mintToken signs claims for ttl from now, under a new nonce.
+func (s *Server) mintToken(claims pairingTokenClaims, ttl time.Duration) (string, time.Time, error) {
 	if ttl <= 0 {
 		ttl = 90 * time.Second
 	}
@@ -1356,14 +1380,7 @@ func (s *Server) mintPairingTokenWithSSO(subscriberID, purpose string, ttl time.
 	}
 
 	expiresAt := time.Now().UTC().Add(ttl)
-	claims := pairingTokenClaims{
-		Sub:     strings.TrimSpace(subscriberID),
-		Exp:     expiresAt.Unix(),
-		Nonce:   hex.EncodeToString(nonceBytes),
-		Purpose: purpose,
-		Direct:  direct,
-		SSO:     ssoID,
-	}
+	claims.Sub, claims.Exp, claims.Nonce = strings.TrimSpace(claims.Sub), expiresAt.Unix(), hex.EncodeToString(nonceBytes)
 	payload, err := json.Marshal(claims)
 	if err != nil {
 		return "", time.Time{}, err

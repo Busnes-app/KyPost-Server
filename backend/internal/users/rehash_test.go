@@ -159,7 +159,7 @@ func TestRehashPasswordUpgradesInPlace(t *testing.T) {
 		t.Fatal("planted hash does not report as needing a rehash")
 	}
 
-	if err := store.RehashPassword(context.Background(), u.ID, secret); err != nil {
+	if _, err := store.RehashPassword(context.Background(), u.ID, secret); err != nil {
 		t.Fatalf("RehashPassword: %v", err)
 	}
 
@@ -200,7 +200,7 @@ func TestRehashPasswordRefusesAWrongCandidate(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 
-	if err := store.RehashPassword(context.Background(), u.ID, "attacker-chosen-password"); err == nil {
+	if _, err := store.RehashPassword(context.Background(), u.ID, "attacker-chosen-password"); err == nil {
 		t.Fatal("RehashPassword accepted a candidate that does not match the stored hash")
 	}
 

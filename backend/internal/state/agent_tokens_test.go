@@ -104,10 +104,10 @@ func TestAgentTokenExpiryBackfillAndRenew(t *testing.T) {
 	if gotSet.ExpiresAt != now+500 {
 		t.Fatalf("set.ExpiresAt = %d, want %d (untouched)", gotSet.ExpiresAt, now+500)
 	}
-	if err := s.RenewAgentToken(ctx, "u2", "old", "h-wrong", now+10, now+10+ttl, 0); !errors.Is(err, ErrAgentTokenNotFound) {
+	if err := s.RenewAgentToken(ctx, "u2", "old", "h-wrong", now+10, now+10+ttl, 0, "p"); !errors.Is(err, ErrAgentTokenNotFound) {
 		t.Fatalf("cross-user renew: %v, want ErrAgentTokenNotFound", err)
 	}
-	if err := s.RenewAgentToken(ctx, "u1", "old", "h-new", now+10, now+10+ttl, 3); err != nil {
+	if err := s.RenewAgentToken(ctx, "u1", "old", "h-new", now+10, now+10+ttl, 3, "p"); err != nil {
 		t.Fatalf("RenewAgentToken: %v", err)
 	}
 	gotRenewed, _ := s.AgentToken(ctx, "old")

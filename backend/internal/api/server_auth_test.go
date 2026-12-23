@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/Busnes-app/ky-primitives/password"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/password"
+	"github.com/Busnes-app/kypost-server/backend/internal/mfa"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -20,6 +22,24 @@ func testProof(s *Server, userID string) proofStamp {
 		panic(err)
 	}
 	return p
+}
+
+// testChallenge is a second-factor challenge for somebody whose password was right just now.
+func (s *Server) testChallenge(userID string) (mfa.Challenge, error) {
+	proof, err := json.Marshal(testProof(s, userID))
+	if err != nil {
+		return mfa.Challenge{}, err
+	}
+	return s.mfaChallenges.CreateProven(userID, 0, proof)
+}
+
+// mintTestPairing is a pairing token for somebody who has proven who they are just now.
+func (s *Server) mintTestPairing(subscriberID string, direct bool, ssoID *sso.SessionIdentity) (string, time.Time, error) {
+	mark, err := s.revocationMark(context.Background())
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	return s.mintToken(pairingTokenClaims{Sub: subscriberID, Purpose: pairingPurposeNativeDevice, Direct: direct, SSO: ssoID, Revocations: mark + 1}, time.Minute)
 }
 
 // testSessionProof is testProof for the account token is signed in as.
@@ -665,7 +685,7 @@ func TestLoginOvertakenByRevocationMintsNoSession(t *testing.T) {
 // startSession signs userID in with no revocation fence, for tests that need
 // a session cookie without going through a login.
 func (s *Server) startSession(w http.ResponseWriter, r *http.Request, userID string) error {
-	return s.mintSession(w, r, Session{UserID: userID})
+	return s.mintSession(w, r, Session{UserID: userID, proof: testProof(s, userID)})
 }
 
 // staleArgon2Hash mints an Argon2id hash of secret below the current cost, and

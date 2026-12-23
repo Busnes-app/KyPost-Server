@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -39,33 +40,13 @@ func revokedNativeCaps() (perUser, total int) {
 	return perUser, total
 }
 
-// NativeFlow is one pending Android OIDC + keyring_pk authorization that a replica older than
-// the sealed native start stored in sso_native_flows. New flows store nothing (the API seals
-// them into the OAuth state); these legacy rows are only read, consumed once, and pruned at
-// their TTL. Only SHA-256(keyring_pk) is kept, and nothing about the client's address: the
-// prefix_* columns stay for older replicas during a rolling deploy, and the schema refuses
-// any write that is not empty there.
-type NativeFlow struct {
-	State, Nonce, CodeChallenge, KeyringPKHash, RedirectURI string
-	CreatedAt, ExpiresAt                                    int64
-}
-
-// PruneExpiredNativeFlows deletes expired legacy flows.
+// PruneExpiredNativeFlows deletes the expired sign-in flows of a replica older than the sealed
+// native start, which stored them. Nothing else reads the table: such a flow doesn't say when it
+// began, so the app starts again. Its prefix_* columns stay for those replicas during a rolling
+// deploy, and the schema refuses any write that is not empty there.
 func (s *Store) PruneExpiredNativeFlows(ctx context.Context, now time.Time) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM sso_native_flows WHERE expires_at <= ?`, now.UTC().Unix())
 	return err
-}
-
-// ConsumeNativeFlow atomically deletes and returns the live flow for state.
-// Returns sql.ErrNoRows when unknown, replayed, or expired.
-func (s *Store) ConsumeNativeFlow(ctx context.Context, stateToken string, now time.Time) (NativeFlow, error) {
-	var f NativeFlow
-	err := s.db.QueryRowContext(ctx,
-		`DELETE FROM sso_native_flows WHERE state = ? AND expires_at > ?
-		 RETURNING state, nonce, code_challenge, keyring_pk_hash, redirect_uri, created_at, expires_at`,
-		stateToken, now.UTC().Unix()).
-		Scan(&f.State, &f.Nonce, &f.CodeChallenge, &f.KeyringPKHash, &f.RedirectURI, &f.CreatedAt, &f.ExpiresAt)
-	return f, err
 }
 
 // RevokedNativeDevice is a 100-day tombstone for a removed native device, signed in or paired with a QR code.
@@ -133,9 +114,41 @@ func (s *Store) RecordRevokedNativeDevices(ctx context.Context, recs []RevokedNa
 	})
 }
 
+// erasedDevicePrefix starts the key of a tombstone whose account was erased: the rest is the
+// hash of the device's secret, so only its holder can ask for it. No device ID may contain a slash.
+const erasedDevicePrefix = "erased/"
+
+// keepErasedDevices replaces user's tombstones by rows that name no device and no account,
+// only the hash of the device's random secret and the day of the erasure, for the usual 100
+// days from the end of that day, so never less: a phone that connects only now still learns
+// that its account is gone. The caller deletes the tombstones in the same transaction.
+func keepErasedDevices(ctx context.Context, tx *sql.Tx, userID string, now time.Time) error {
+	if userID == "" {
+		return nil // those rows are what this writes
+	}
+	day := now.UTC().Truncate(24 * time.Hour)
+	_, err := tx.ExecContext(ctx,
+		`INSERT INTO revoked_native_devices(device_id, user_id, secret_hash, revoked_at, expires_at, row_live, sign_in_again)
+		 SELECT DISTINCT ? || secret_hash, '', secret_hash, CAST(? AS BIGINT), CAST(? AS BIGINT), 0, 0
+		 FROM revoked_native_devices WHERE user_id = ? AND secret_hash LIKE 'sha256:%'
+		 ON CONFLICT(device_id) DO UPDATE SET revoked_at = excluded.revoked_at, expires_at = excluded.expires_at`,
+		erasedDevicePrefix, day.Unix(), day.Add(24*time.Hour+RevocationTombstoneTTL).Unix(), userID)
+	return err
+}
+
+// NativeDeviceErased reports whether the device holding the secret with this hash went with
+// its erased account.
+func (s *Store) NativeDeviceErased(ctx context.Context, secretHash string, now time.Time) (bool, error) {
+	var erased bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM revoked_native_devices WHERE device_id = ? AND user_id = '' AND expires_at > ?)`,
+		erasedDevicePrefix+secretHash, now.UTC().Unix()).Scan(&erased)
+	return erased, err
+}
+
 // evictOldestRevoked deletes the oldest evictable tombstones matching where until fewer than
 // limit remain, leaving room for one insert. userID's own go before anybody else's, so one
-// person's many removals never push out another's while they still have any. Tombstones flagged row_live are skipped, so when
+// person's many removals never push out another's while they still have any, and those of
+// erased accounts last, since nothing else can tell their phones. Tombstones flagged row_live are skipped, so when
 // only those remain the limit is exceeded rather than a protective tombstone evicted.
 func evictOldestRevoked(ctx context.Context, tx *sql.Tx, userID string, limit int, where string, args ...any) error {
 	var n int
@@ -145,11 +158,28 @@ func evictOldestRevoked(ctx context.Context, tx *sql.Tx, userID string, limit in
 	if n < limit {
 		return nil
 	}
-	_, err := tx.ExecContext(ctx,
+	rows, err := tx.QueryContext(ctx,
 		`DELETE FROM revoked_native_devices WHERE device_id IN (
 		   SELECT device_id FROM revoked_native_devices WHERE row_live = 0 AND (`+where+`)
-		   ORDER BY CASE WHEN user_id = ? THEN 0 ELSE 1 END, revoked_at ASC, device_id ASC LIMIT ?)`,
+		   ORDER BY CASE user_id WHEN ? THEN 0 WHEN '' THEN 2 ELSE 1 END, revoked_at ASC, device_id ASC LIMIT ?) RETURNING user_id`,
 		append(args, userID, n-limit+1)...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	erased := 0
+	for rows.Next() {
+		var owner string
+		if err := rows.Scan(&owner); err != nil {
+			return err
+		}
+		if owner == "" {
+			erased++
+		}
+	}
+	if err = rows.Err(); err == nil && erased > 0 {
+		slog.Warn("records of erased accounts' phones dropped before their time: the table is full", "count", erased)
+	}
 	return err
 }
 

@@ -202,6 +202,10 @@ func (s *Server) handleCreateAgentToken(w http.ResponseWriter, r *http.Request) 
 	if !s.confirmActor(w, r, ac.UserID, req.AuthSecret) {
 		return
 	}
+	_, pairingID, ok := s.pairingSubscriber(w, ac.UserID)
+	if !ok {
+		return
+	}
 	id, token, hash, err := newAgentToken()
 	if err != nil {
 		http.Error(w, "could not create AI agent token", http.StatusInternalServerError)
@@ -212,7 +216,7 @@ func (s *Server) handleCreateAgentToken(w http.ResponseWriter, r *http.Request) 
 	if s.multiTenant() {
 		expiresAt = now.Add(agentTokenMaxLifetime).Unix()
 	}
-	t := state.AgentToken{ID: id, UserID: ac.UserID, Label: label, Hash: hash, Scope: req.Scope, CreatedAt: now.Unix(), ExpiresAt: expiresAt, CredentialGeneration: ac.CredentialGeneration}
+	t := state.AgentToken{ID: id, UserID: ac.UserID, Label: label, Hash: hash, Scope: req.Scope, CreatedAt: now.Unix(), ExpiresAt: expiresAt, CredentialGeneration: ac.CredentialGeneration, PairingID: pairingID}
 	if s.agentTokenHook != nil {
 		s.agentTokenHook("write")
 	}
@@ -222,14 +226,6 @@ func (s *Server) handleCreateAgentToken(w http.ResponseWriter, r *http.Request) 
 		return
 	case err != nil:
 		http.Error(w, "could not create AI agent token", http.StatusInternalServerError)
-		return
-	}
-	// revokeUserCredentials ends sessions before it deletes tokens. A revocation
-	// that ran since withAuth admitted this request ended this session, so a token
-	// inserted after its delete is withdrawn here.
-	if _, _, live := s.sessionOf(r); !live {
-		_ = s.globalStore.DeleteAgentToken(r.Context(), ac.UserID, id)
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
 	if !s.keepAgentToken(w, r, ac.UserID, id, now.Unix(), proof) {
@@ -245,9 +241,14 @@ func (s *Server) handleCreateAgentToken(w http.ResponseWriter, r *http.Request) 
 // revocation that spared this session deletes tokens too. Not knowing withdraws it as well. On
 // false the response has been written.
 func (s *Server) keepAgentToken(w http.ResponseWriter, r *http.Request, userID, id string, createdAt int64, proof proofStamp) bool {
-	signedOut, err := s.agentTokenSignedOut(userID, createdAt)
-	stands := false
-	if err == nil && !signedOut {
+	// revokeUserCredentials ends sessions before it deletes tokens: one that ran since withAuth
+	// admitted this request ended this session.
+	_, _, live, err := s.readSession(r)
+	signedOut, stands := false, false
+	if err == nil && live {
+		signedOut, err = s.agentTokenSignedOut(userID, createdAt)
+	}
+	if err == nil && live && !signedOut {
 		stands, err = s.proofStands(r.Context(), userID, proof)
 	}
 	if stands && err == nil {
@@ -259,6 +260,10 @@ func (s *Server) keepAgentToken(w http.ResponseWriter, r *http.Request, userID, 
 	}
 	if err != nil {
 		writeUnavailable(w)
+		return false
+	}
+	if !live {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return false
 	}
 	if !signedOut {
@@ -294,7 +299,28 @@ func (s *Server) handleSetAgentTokenScope(w http.ResponseWriter, r *http.Request
 		http.Error(w, "could not change AI agent token", http.StatusInternalServerError)
 		return
 	}
+	proof, err := s.stampProof(r.Context(), ac.UserID)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	if !s.confirmActor(w, r, ac.UserID, req.AuthSecret) {
+		return
+	}
+	if s.agentTokenHook != nil {
+		s.agentTokenHook("write")
+	}
+	release, err := s.holdUserPairing(r.Context(), ac.UserID)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	defer release()
+	if stands, err := s.proofStands(r.Context(), ac.UserID, proof); err != nil {
+		writeUnavailable(w)
+		return
+	} else if !stands {
+		s.refuseLapsedProof(w, r)
 		return
 	}
 	switch err := s.globalStore.SetAgentTokenScope(r.Context(), ac.UserID, id, req.Scope); {
@@ -350,6 +376,10 @@ func (s *Server) handleRenewAgentToken(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not renew AI agent token", http.StatusInternalServerError)
 		return
 	}
+	_, pairingID, ok := s.pairingSubscriber(w, ac.UserID)
+	if !ok {
+		return
+	}
 	token := agentTokenPrefix + t.ID + "_" + secret
 	hash := users.HashDeviceSecret(secret)
 	now := time.Now()
@@ -360,17 +390,12 @@ func (s *Server) handleRenewAgentToken(w http.ResponseWriter, r *http.Request) {
 	if s.agentTokenHook != nil {
 		s.agentTokenHook("write")
 	}
-	switch err := s.globalStore.RenewAgentToken(r.Context(), ac.UserID, t.ID, hash, now.Unix(), expiresAt, ac.CredentialGeneration); {
+	switch err := s.globalStore.RenewAgentToken(r.Context(), ac.UserID, t.ID, hash, now.Unix(), expiresAt, ac.CredentialGeneration, pairingID); {
 	case errors.Is(err, state.ErrAgentTokenNotFound):
 		http.Error(w, "AI agent token not found", http.StatusNotFound)
 		return
 	case err != nil:
 		http.Error(w, "could not renew AI agent token", http.StatusInternalServerError)
-		return
-	}
-	if _, _, live := s.sessionOf(r); !live {
-		_ = s.globalStore.DeleteAgentToken(r.Context(), ac.UserID, t.ID)
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
 	if !s.keepAgentToken(w, r, ac.UserID, t.ID, now.Unix(), proof) {
@@ -398,6 +423,22 @@ func (s *Server) handleDeleteAgentToken(w http.ResponseWriter, r *http.Request) 
 	s.logAgentToken(ac.UserID, "agent_token.revoke", id, "")
 	w.WriteHeader(http.StatusNoContent)
 }
+
+// agentTokenEnded reports whether t is from before its account's agent tokens were last ended,
+// so that one the revocation could not delete is refused all the same. The pairing ID is
+// rotated by exactly those revocations. A token from before the ID was stored with it has only
+// its age: it works only when it is clearly younger than the last rotation.
+func (s *Server) agentTokenEnded(t state.AgentToken) (bool, error) {
+	pairingID, rotatedAt, err := s.subscriberOf(t.UserID)
+	if t.PairingID == "" {
+		return rotatedAt != 0 && rotatedAt > (t.CreatedAt-agentTokenClockSkew)*1000, err
+	}
+	return pairingID != t.PairingID, err
+}
+
+// agentTokenClockSkew is how far, in seconds, the clock that gave CreatedAt may be ahead of
+// the database's.
+const agentTokenClockSkew = 30
 
 // logAgentToken records a token lifecycle event: the owner and the token ID,
 // never the token.

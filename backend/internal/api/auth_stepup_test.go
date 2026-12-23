@@ -195,10 +195,10 @@ func TestStepUpRecordsItsTimeOnTheSession(t *testing.T) {
 	}
 	r := httptest.NewRequest("GET", "/", nil)
 	r.AddCookie(&http.Cookie{Name: "kypost_session", Value: "session-token-" + u.ID})
-	if at := stamped(); at.Before(before) || !srv.stepUpFresh(r, guestStepUpWindow) {
+	if at := stamped(); at.Before(before) || !stepUpIsFresh(t, srv, r, guestStepUpWindow) {
 		t.Fatalf("step-up not recorded: %v", at)
 	}
-	if srv.stepUpFresh(httptest.NewRequest("GET", "/", nil), guestStepUpWindow) {
+	if stepUpIsFresh(t, srv, httptest.NewRequest("GET", "/", nil), guestStepUpWindow) {
 		t.Fatal("a request without a session counted as stepped up")
 	}
 }
@@ -227,7 +227,7 @@ func TestStepUpFreshRejectsFutureStamps(t *testing.T) {
 		{"older than the window", -time.Hour, false},
 	} {
 		stampSessionStepUp(srv, u.ID, time.Now().Add(c.at))
-		if got := srv.stepUpFresh(r, 5*time.Minute); got != c.want {
+		if got := stepUpIsFresh(t, srv, r, 5*time.Minute); got != c.want {
 			t.Errorf("%s: stepUpFresh = %v, want %v", c.name, got, c.want)
 		}
 	}

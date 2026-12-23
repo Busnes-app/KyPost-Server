@@ -2741,13 +2741,14 @@ func parseArgon2Params(segment string) (mem, t uint32, threads uint8, ok bool) {
 // to read the hash it is about to replace.
 //
 // MustChangePassword and every other field are left untouched: this is not a
-// password change, and it must be invisible to the user.
-func (s *Store) RehashPassword(ctx context.Context, id, verifiedCredential string) error {
+// password change, and it must be invisible to the user. It returns the account as written,
+// which verifiedCredential was just checked against.
+func (s *Store) RehashPassword(ctx context.Context, id, verifiedCredential string) (User, error) {
 	hash, err := HashPassword(ctx, verifiedCredential)
 	if err != nil {
-		return err
+		return User{}, err
 	}
-	_, err = s.mutate(id, func(u *User) error {
+	return s.mutate(id, func(u *User) error {
 		ok, err := VerifyAuthSecret(ctx, *u, verifiedCredential)
 		if err != nil {
 			return err
@@ -2761,7 +2762,6 @@ func (s *Store) RehashPassword(ctx context.Context, id, verifiedCredential strin
 		u.PasswordHash = hash
 		return nil
 	})
-	return err
 }
 
 // Login credential derivation modes. See User's AuthDerivation field.

@@ -60,7 +60,7 @@ import (
 
 // Server holds the HTTP surface and its process-wide state.
 //
-// LOCK ORDER: orgsReadRun before encPolicyMu before cfgMu before pairingMu before sessMu before userMu before ollamaMu before serverMu before
+// LOCK ORDER: livePhonesMu before orgsReadRun before encPolicyMu before cfgMu before pairingMu before sessMu before userMu before ollamaMu before serverMu before
 // pinProbeMu before linuxClientMu before backupDrainMu before stepUpMu before exportMu before importPublishMu before importMu before nameCheckMu before orgsReadMu. Never the reverse.
 // The sso-lifecycle file lock (sso.LifecycleStore) ranks before all of them and
 // is not modelled by lockRank or TestLockOrderIsRespected: hold no Server mutex
@@ -144,6 +144,8 @@ type Server struct {
 	agentTokenHook                    func(point string)
 	nativeSignOnBeforeIssue           func()
 	pairingBeforeIssue                func() // before a proof is checked again for a pairing token
+	stampAfterSubscriber              func() // in stampProof, after its first read
+	sessionBeforeCheck                func() // in mintSession, after the write
 	ssoCallbackAfterResolve           func()
 	ssoCallbackBeforeProvisionUpgrade func()
 	// nativeApproveBeforePersist runs between a device approval's subscriber check and
@@ -464,6 +466,9 @@ type Server struct {
 	// account's SQLite store, and an unauthenticated caller can force a cache
 	// miss on every request just by varying the device id.
 	deviceRescan *keyedLimiter
+	// livePhones' present or last search, guarded by livePhonesMu.
+	livePhonesMu   sync.Mutex
+	livePhonesScan *phoneScan
 
 	// wkdStore is the single instance-level WKD domain-claim store, injected
 	// once at construction (NewServer) and shared with the poller process —
