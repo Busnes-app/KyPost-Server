@@ -101,32 +101,56 @@ func TestStepUpEndsWithThePassword(t *testing.T) {
 	}
 }
 
-// TestApprovalWaitsForARevocation: the proof is checked again once the approval has its turn.
+// TestApprovalWaitsForARevocation: the proof is checked again once the approval has its turn,
+// the page's as well as one given for this approval alone.
 func TestApprovalWaitsForARevocation(t *testing.T) {
-	for name, revoke := range map[string]func(s *Server, u users.User) error{
+	const password = "proof-testpassword-1"
+	revocations := map[string]func(s *Server, u users.User) error{
 		"only the stamp":       func(s *Server, u users.User) error { return s.revokeUserSessions(u.ID, "session-token-"+u.ID) },
 		"only the ID rotation": func(s *Server, u users.User) error { return s.revokeUserDevices(t.Context(), u.ID, credentialsChanged) },
-	} {
-		t.Run(name, func(t *testing.T) {
-			s, next, u := proofServers(t)
-			_, waiting := webPairAndRegister(t, s, u.ID, "phone")
-			stampSessionStepUp(s, u.ID, time.Now())
-			release, err := next.holdUserPairing(t.Context(), u.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			go func() {
-				defer release()
-				time.Sleep(100 * time.Millisecond) // the approval has read the old sign-in by now
-				if err := revoke(next, u); err != nil {
-					t.Error(err)
+	}
+	for name, revoke := range revocations {
+		for _, way := range []string{"page", "password"} {
+			t.Run(name+"/"+way, func(t *testing.T) {
+				s, next, u := proofServers(t)
+				_, waiting := webPairAndRegister(t, s, u.ID, "phone")
+				body := `{"pageStepUp":true}`
+				if way == "password" {
+					if _, err := s.users.SetPassword(t.Context(), u.ID, password, false, nil); err != nil {
+						t.Fatal(err)
+					}
+					body = `{"pageStepUp":false,"authSecret":"` + userAuthSecret(s, u.ID, password) + `"}`
+				} else {
+					stampSessionStepUp(s, u.ID, time.Now())
 				}
-			}()
-			wantConfirmAgain(t, "approval", deviceGrantCall(t, s, u.ID, http.MethodPost, "/api/notifications/native/pending/"+waiting.DeviceID+"/approve", `{"pageStepUp":true}`))
-			if got := deviceCall(s, "/api/notifications/native/pull", waiting.DeviceID, waiting.DeviceSecret); got.Code == http.StatusOK {
-				t.Fatal("the device got in")
-			}
-		})
+				release, err := next.holdUserPairing(t.Context(), u.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					defer release()
+					// The approval takes pairingMu once it has checked the proof.
+					for end := time.Now().Add(8 * time.Second); s.pairingMu.TryLock(); time.Sleep(time.Millisecond) {
+						s.pairingMu.Unlock()
+						if time.Now().After(end) {
+							t.Error("the approval never waited for the lock")
+							return
+						}
+					}
+					if err := revoke(next, u); err != nil {
+						t.Error(err)
+					}
+				}()
+				rec := deviceGrantCall(t, s, u.ID, http.MethodPost, "/api/notifications/native/pending/"+waiting.DeviceID+"/approve", body)
+				<-done
+				wantConfirmAgain(t, "approval", rec)
+				if got := deviceCall(s, "/api/notifications/native/pull", waiting.DeviceID, waiting.DeviceSecret); got.Code == http.StatusOK {
+					t.Fatal("the device got in")
+				}
+			})
+		}
 	}
 }
 
