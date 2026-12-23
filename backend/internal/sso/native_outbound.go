@@ -13,7 +13,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
-	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -477,13 +477,10 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 				}
 			}
 			delivery, token, err := box.ClaimOutbound(ctx, key, id, 0, job.RelayGeneration)
-			if err != nil {
-				return err
-			}
 			claim = nativeOutboundClaim{id: id, userID: u.ID, orgID: u.OrgID, token: token, from: job.From,
 				cellFeedback: useCellFeedback && (delivery.Local || relay.Mode == "direct" || delivery.InterCell),
 				system:       job.AutoReply || job.System, source: a.Source, dir: a.Dir(s.StateRoot), owner: a.Owner, limits: a.Limits, relay: relay, delivery: delivery, independent: job.Independent, deliveries: len(job.Deliveries)}
-			return nil
+			return err // with an error only giveBack uses claim
 		})
 	})
 	if err == nil && claimPrimary {
@@ -606,24 +603,22 @@ func (s NativeOutbound) Send(ctx context.Context, mailboxID, id string, job mail
 	return s.deliver(ctx, claim)
 }
 
-// giveBack ends a claim that is stored although its authority then failed, as when a
-// failover breaks the connection holding the fences. Nothing was sent, so the delivery waits for
-// its next attempt, which checks the authority again; left alone it would never be sent.
+// giveBack ends a claim after which nothing was sent: its authority then failed, as when a
+// failover breaks the connection holding the fences, or nobody could say whether it is stored.
+// The delivery waits for its next attempt, which checks the authority again, and this one
+// doesn't count; left alone it would never be sent.
 func (s NativeOutbound) giveBack(c nativeOutboundClaim) {
 	if c.token == "" {
 		return
 	}
-	_ = pgdialect.Ask(func(ctx context.Context) error {
-		box, err := mailbox.OpenExisting(filepath.Join(c.dir, "mailbox"), c.owner, c.limits, c.source)
+	path, owner, limits, source, id, sequence, token := filepath.Join(c.dir, "mailbox"), c.owner, c.limits, c.source, c.id, c.sequence, c.token
+	dbbackend.Owe(func(ctx context.Context) error { // it can be kept for long: without the mail and the relay's password
+		box, err := mailbox.OpenExisting(path, owner, limits, source)
 		if err != nil {
 			return err
 		}
 		defer box.Close()
-		err = box.CompleteOutbound(ctx, nil, c.id, c.sequence, c.token, &textproto.Error{Code: 451, Msg: "sender authority unavailable"})
-		if errors.Is(err, mailbox.ErrOutbound) {
-			return nil // given back already
-		}
-		return err
+		return box.ReleaseOutbound(ctx, id, sequence, token)
 	})
 }
 
@@ -712,12 +707,9 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 				}
 			}
 			delivery, token, err := box.ClaimOutbound(ctx, key, id, sequence, job.RelayGeneration)
-			if err != nil {
-				return err
-			}
 			claim = nativeOutboundClaim{id: id, userID: u.ID, orgID: u.OrgID, token: token, from: job.From, sequence: sequence,
 				cellFeedback: cellFeedback, system: job.AutoReply || job.System, source: a.Source, dir: a.Dir(s.StateRoot), owner: a.Owner, limits: a.Limits, relay: relay, delivery: delivery, independent: job.Independent, deliveries: len(job.Deliveries)}
-			return nil
+			return err // with an error only giveBack uses claim
 		})
 	})
 	if err != nil {

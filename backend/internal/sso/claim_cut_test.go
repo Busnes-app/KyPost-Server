@@ -9,12 +9,14 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
 // A failover while an attempt is claimed breaks more than the claim's own connection. However
-// many commits bring no answer, the mail is sent exactly once: now, or by the next attempt.
+// many commits bring no answer, the mail is sent exactly once: now, or by the next attempt, and
+// one that sent nothing doesn't count.
 func TestClaimWithoutAnAnswerIsStillSent(t *testing.T) {
 	arm, cut := dbbackend.CutCommitForTest(t)
 	sender, u, job := outboundFixture(t)
@@ -69,7 +71,7 @@ func TestClaimWithoutAnAnswerIsStillSent(t *testing.T) {
 			t.Logf("%s, %d of %d commits: %s, %d sent, %v", how, cut()-before, commits, state, sends, err)
 			switch {
 			case state == "accepted" && sends == 1:
-			case state == "retryable" && sends == 0 && err != nil:
+			case state == "queued" && statuses[0].Attempts == 0 && sends == 0 && err != nil:
 				gaveBack = true
 			default:
 				t.Errorf("%s, %d commits: %s and sent %d times (%v)", how, commits, state, sends, err)
@@ -78,5 +80,69 @@ func TestClaimWithoutAnAnswerIsStillSent(t *testing.T) {
 	}
 	if !gaveBack {
 		t.Error("the authority never failed after the claim")
+	}
+}
+
+// The database can stay away for longer than a request waits. The claim is given back once it
+// answers, here once it takes writes to the delivery again.
+func TestClaimIsGivenBackAfterALongOutage(t *testing.T) {
+	arm, cut := dbbackend.CutCommitForTest(t)
+	defer dbbackend.OweEveryForTest(50 * time.Millisecond)()
+	sender, u, job := outboundFixture(t)
+	devices, err := state.OpenNative(filepath.Join(sender.StateRoot, "users", u.ID), u.NativeMailboxSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devices.Close()
+	device := state.NativeDevice{DeviceID: "phone", SecretHash: "credential", Platform: "android", PushToken: "push"}
+	if err := devices.UpsertNativeDevice(device); err != nil {
+		t.Fatal(err)
+	}
+	job.DeviceID, job.DeviceWitness = device.DeviceID, state.NativeDeviceWitness(device)
+	id, err := fsutil.NewUUIDv4()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.Queue(t.Context(), u.ID, id, job); err != nil {
+		t.Fatal(err)
+	}
+	a, _, err := NewLifecycleStore(sender.ConfigDir).NativeMailboxAssignment(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := dbbackend.Open(filepath.Join(a.Dir(sender.StateRoot), "mailbox", "mailbox.db"), dbbackend.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE FUNCTION away() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'read-only' USING ERRCODE = '25006'; END $$;
+CREATE TRIGGER away BEFORE UPDATE ON outbox_deliveries FOR EACH ROW WHEN (OLD.state = 'submitting') EXECUTE FUNCTION away()`); err != nil {
+		t.Fatal(err)
+	}
+	sender.Now = func() time.Time { arm(2); return time.Now() }
+	if _, err := sender.Submit(t.Context(), u.ID, id, 0); err == nil || cut() != 2 {
+		t.Fatal(err, cut())
+	}
+	status := func() mailbox.OutboundStatus {
+		t.Helper()
+		statuses, _, err := sender.Status(t.Context(), u.ID, id)
+		if err != nil || len(statuses) != 1 {
+			t.Fatal(statuses, err)
+		}
+		return statuses[0]
+	}
+	if st := status(); st.State != "submitting" {
+		t.Fatalf("the test's outage didn't hold: %+v", st)
+	}
+	if _, err := db.Exec(`DROP FUNCTION away() CASCADE`); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(5 * time.Second); status().State == "submitting"; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("never given back")
+		}
+	}
+	if st := status(); st.State != "queued" || st.Attempts != 0 {
+		t.Fatalf("%+v", st)
 	}
 }

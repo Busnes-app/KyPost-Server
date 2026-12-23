@@ -282,12 +282,14 @@ func sharedTx(ctx context.Context, url, mark string, begin func(*pgx.Conn) (stri
 			}
 			return false, scrub(err, url)
 		}
+		began := time.Now()
 		if err := fn(ctx, tx); err != nil {
 			_ = tx.Rollback(context.WithoutCancel(ctx))
 			return false, err
 		}
+		mark, err = pgdialect.CommitMarked(ctx, tx, mark, began)
 		committing = true
-		return false, tx.Commit(ctx)
+		return false, err
 	})
 	if !committing {
 		return err
