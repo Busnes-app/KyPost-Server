@@ -1357,8 +1357,15 @@ func TestAppleAppSiteAssociationRoute(t *testing.T) {
 	hosted.androidAssetLinks, hosted.appleAppSite = "", body
 	rec := get(hosted, path)
 	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "application/json" ||
+		rec.Header().Get("Cache-Control") != "public, max-age=3600" ||
 		rec.Header().Get("Location") != "" || rec.Body.String() != body {
 		t.Errorf("set: code=%d hdr=%v body=%s", rec.Code, rec.Header(), rec.Body)
+	}
+	head := httptest.NewRecorder()
+	hosted.routes().ServeHTTP(head, httptest.NewRequest(http.MethodHead, path, nil))
+	if head.Code != http.StatusOK || head.Header().Get("Content-Type") != "application/json" ||
+		head.Header().Get("Cache-Control") != "public, max-age=3600" {
+		t.Errorf("HEAD: code=%d hdr=%v", head.Code, head.Header())
 	}
 	for _, p := range []string{nativeCallbackPath, "/.well-known/assetlinks.json"} {
 		if rec := get(hosted, p); rec.Code != http.StatusNotFound {
