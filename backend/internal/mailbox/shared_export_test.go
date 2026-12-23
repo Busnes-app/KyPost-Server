@@ -2,6 +2,7 @@ package mailbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"sync"
@@ -46,6 +47,8 @@ var (
 )
 
 const OutboxTestID = outboxTestID
+
+var ReceiptEnvelope = canonicalReceipt
 
 var LargeRaw = largeRaw
 
@@ -124,4 +127,30 @@ func (s *Store) ReplacedDuringLossCheckForTest(ctx context.Context, replace func
 	}
 	s.bodyLost(ctx, missing[0].id, fmt.Errorf("%w: %w", errUnavailable, fs.ErrNotExist))
 	return nil
+}
+
+// Written names a stored message as the check after a lost commit does (written).
+type Written struct {
+	ID                                                      int64
+	Folder, Digest, CopyID, At, Gateway, Delivery, Envelope string
+}
+
+// StoredAs asks that check about the transaction which wrote message row, as if a write named w
+// had its number: after a failover the number and the ID can be given out again.
+func StoredAs(ctx context.Context, s *Store, row int64, w Written) error {
+	lost := errors.New("no answer")
+	own := written{id: w.ID, folder: w.Folder, digest: w.Digest, copyID: w.CopyID, at: w.At, gateway: w.Gateway, delivery: w.Delivery, envelope: w.Envelope}
+	var xact string
+	if s.shared == nil {
+		if err := s.db.QueryRowContext(ctx, "SELECT xmin::text FROM messages WHERE id=?", row).Scan(&xact); err != nil {
+			return err
+		}
+		return s.settle(ctx, lost, xact, own.stored)
+	}
+	if err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(ctx, "SELECT xmin::text FROM kypost_mail.messages WHERE org_id = $1 AND mailbox_id = $2 AND id = $3", s.org(), s.mbx(), row).Scan(&xact)
+	}); err != nil {
+		return err
+	}
+	return s.settleShared(ctx, lost, xact, func(ctx context.Context, tx pgx.Tx) (bool, error) { return s.writtenShared(ctx, tx, own) })
 }

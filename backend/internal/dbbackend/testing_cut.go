@@ -17,28 +17,36 @@ import (
 func CutCommitForTest(t testing.TB) (arm func(n int32), cut func() int32) {
 	t.Helper()
 	var armed, done atomic.Int32
-	commitRelay(t, func() bool { return armed.Add(-1) >= 0 }, func() { done.Add(1) }, func() func() { return nil })
+	commitRelay(t, func() *lostAnswer {
+		if armed.Add(-1) < 0 {
+			return nil
+		}
+		return &lostAnswer{landed: true, then: func() { done.Add(1) }}
+	})
 	return func(n int32) { armed.Store(n) }, done.Load
 }
 
-// LoseCommitForTest is CutCommitForTest for a commit that never reaches the server: after
-// lose(meanwhile), the next one is dropped, its transaction ends, meanwhile runs, and only then
-// does the writer's connection break. lost reports, once, that it happened.
-func LoseCommitForTest(t testing.TB) (lose func(meanwhile func()), lost func() bool) {
+// InterruptCommitForTest is CutCommitForTest with something in between: the next commit after
+// interrupt(landed, meanwhile) is carried out, or, with landed false, dropped, which ends its
+// transaction. Then meanwhile runs, and only then the writer's connection breaks. interrupted
+// reports, once, that it happened.
+func InterruptCommitForTest(t testing.TB) (interrupt func(landed bool, meanwhile func()), interrupted func() bool) {
 	t.Helper()
-	var next atomic.Pointer[func()]
+	var next atomic.Pointer[lostAnswer]
 	var ran atomic.Bool
-	commitRelay(t, func() bool { return false }, func() {}, func() func() {
-		if f := next.Swap(nil); f != nil {
-			return func() { (*f)(); ran.Store(true) }
-		}
-		return nil
-	})
-	return func(meanwhile func()) { next.Store(&meanwhile) }, func() bool { return ran.Swap(false) }
+	commitRelay(t, func() *lostAnswer { return next.Swap(nil) })
+	return func(landed bool, meanwhile func()) {
+		next.Store(&lostAnswer{landed: landed, then: func() { meanwhile(); ran.Store(true) }})
+	}, func() bool { return ran.Swap(false) }
 }
 
-// commitRelay asks lost, then cut, about every COMMIT that passes, and tells done of one cut.
-func commitRelay(t testing.TB, cut func() bool, done func(), lost func() func()) {
+type lostAnswer struct {
+	landed bool   // the commit reaches the server
+	then   func() // runs before the writer's connection breaks
+}
+
+// commitRelay asks lose about every COMMIT that passes; nil lets its answer through.
+func commitRelay(t testing.TB, lose func() *lostAnswer) {
 	t.Helper()
 	RequirePostgres(t)
 	u, err := url.Parse(current().url)
@@ -63,7 +71,7 @@ func commitRelay(t testing.TB, cut func() bool, done func(), lost func() func())
 				_ = client.Close()
 				continue
 			}
-			var cutting atomic.Bool
+			var cutting atomic.Pointer[lostAnswer]
 			var holding sync.Mutex // the client's connection stays open while it is held
 			relays.Go(func() {     // client to server
 				defer server.Close()
@@ -73,15 +81,14 @@ func commitRelay(t testing.TB, cut func() bool, done func(), lost func() func())
 					if n > 0 {
 						// pgx sends COMMIT alone, as one simple query.
 						if q := strings.ToUpper(strings.Trim(string(buf[min(n, 5):n]), "\x00; ")); buf[0] == 'Q' && q == "COMMIT" {
-							if meanwhile := lost(); meanwhile != nil {
+							if l := lose(); l != nil && !l.landed {
 								holding.Lock()
 								defer holding.Unlock()
 								_ = server.Close()
-								meanwhile()
+								l.then()
 								return
-							}
-							if cut() {
-								cutting.Store(true)
+							} else if l != nil {
+								cutting.Store(l)
 							}
 						}
 						if _, err := server.Write(buf[:n]); err != nil {
@@ -98,8 +105,8 @@ func commitRelay(t testing.TB, cut func() bool, done func(), lost func() func())
 				buf := make([]byte, 64<<10)
 				for {
 					n, err := server.Read(buf)
-					if cutting.Load() && bytes.Contains(buf[:n], []byte("COMMIT\x00")) {
-						done()
+					if l := cutting.Load(); l != nil && bytes.Contains(buf[:n], []byte("COMMIT\x00")) {
+						l.then()
 						return // carried out, and never told
 					}
 					if n > 0 {

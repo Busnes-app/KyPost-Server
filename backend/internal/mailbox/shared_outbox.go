@@ -2,7 +2,6 @@ package mailbox
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"time"
@@ -110,11 +109,9 @@ func (s *Store) queueOutboundShared(ctx context.Context, master []byte, id strin
 		_, err = tx.Exec(ctx, `INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state)
  SELECT $1, $2, $3, g, 'queued' FROM pg_catalog.generate_series(0, $4::bigint - 1) AS g`, s.org(), s.mbx(), id, len(job.Deliveries))
 		return err
-	}, func(ctx context.Context, tx pgx.Tx) (is bool, err error) {
-		intent := sha256.Sum256(sealed)
-		err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.outbox WHERE org_id = $1 AND mailbox_id = $2 AND id = $3 AND sha256(ciphertext) = $4)`,
-			s.org(), s.mbx(), id, intent[:]).Scan(&is)
-		return is, err
+	}, func(ctx context.Context, tx pgx.Tx) (bool, error) {
+		prior, _, _, err := s.loadOutboundShared(ctx, tx, master, id)
+		return queued(prior, plain, err)
 	})
 	if err == nil && !replay {
 		s.notifyPoolCommit(ctx)
