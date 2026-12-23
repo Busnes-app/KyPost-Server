@@ -275,6 +275,8 @@ type Server struct {
 	// through, so an unthrottled mutating route is an instance-wide stall that
 	// one session can drive. See withAuth and accountWriteBurst.
 	accountWriteLimiter *keyedLimiter
+	// keysUnreadMarked is when this process last stored the recipient key alert.
+	keysUnreadMarked atomic.Int64
 	// peopleLimiter meters GET /api/suite/people per account (autocomplete).
 	peopleLimiter *keyedLimiter
 	// kydriveLimiter meters every /api/kydrive route per account.

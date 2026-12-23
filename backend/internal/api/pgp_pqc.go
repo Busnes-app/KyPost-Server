@@ -250,6 +250,7 @@ func (s *Server) internalPQIndexFor(sender users.User, resolver *keyResolver) (*
 			// organization fails until the operator acts. Go on: name each such account.
 			s.logger.Error("key lookups for this account's whole organization are stopped: its addresses can't be read; restore its data from a backup, or deactivate the account until then", "user_id", u.ID, "error", err.Error())
 			idx.failed = true
+			s.markRecipientKeysUnread(err)
 			continue
 		}
 		seenForUser := make(map[string]bool, len(addresses))
@@ -335,6 +336,7 @@ func (s *Server) hasOwnKey(ctx context.Context, u users.User, address string) (b
 // server's ledger (hosted). A masked, refused or inactive one has none, and neither has a
 // shared mailbox's. It reads the current state on every call.
 func (s *Server) keyOwnerOf(ctx context.Context, address string) (hosted bool, owner string, err error) {
+	defer func() { s.markRecipientKeysUnread(err) }()
 	if s.ssoLifecycle == nil {
 		return false, "", nil
 	}

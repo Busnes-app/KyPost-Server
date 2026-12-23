@@ -93,6 +93,7 @@ func (s *Server) hostedRecipientKeys(w http.ResponseWriter, r *http.Request, sen
 	case errors.Is(err, tenancy.ErrKeyLookupQuota):
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"code": "key_lookup_limit", "error": "Too many new addresses looked up today. Try again later."})
 	default:
+		s.markRecipientKeysUnread(err)
 		s.logger.Error("recipient keys could not be read", "user_id", sender.ID, "error", err.Error())
 		writeUnavailable(w)
 	}
