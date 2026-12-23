@@ -32,15 +32,18 @@ type Message struct {
 	// ParseError marks retained raw mail whose MIME cannot be interpreted.
 	// Process it as an explicit permanent failure, without classifier/encryption.
 	ParseError bool
-	ID         string
-	Subject    string
-	Sender     string
-	SentTo     string
-	CC         string
-	BCC        string
-	Keywords   []string
-	AtUTC      string
-	Body       string
+	// Lost is set with ParseError when the content is gone from object storage for good
+	// (ErrBodyLost).
+	Lost     bool
+	ID       string
+	Subject  string
+	Sender   string
+	SentTo   string
+	CC       string
+	BCC      string
+	Keywords []string
+	AtUTC    string
+	Body     string
 	// BodyHTML is the message's text/html part when it has one, empty otherwise.
 	// Body above is NOT what the clients render: ListUnreadInbox prefers the
 	// text/plain part while every client-facing path (ListUnreadMessages,
@@ -140,7 +143,9 @@ type MessageContent struct {
 	// read now (native mail in object storage). A page shows the message without its body and
 	// asks again; a caller that needs the body must not take it for an empty message.
 	Unavailable bool
-	Body        string
+	// Lost is set with Unavailable when the body is gone for good (ErrBodyLost).
+	Lost bool
+	Body string
 	// BodyMode is BodyModeHTML or BodyModePlain — see clientBody.
 	BodyMode       string
 	HasAttachments bool

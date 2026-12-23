@@ -134,6 +134,21 @@ AS $fn$
     LIMIT GREATEST(p_limit, 0)
 $fn$;
 
+-- #4b: the distinct mailboxes with a body whose read failed (bodies_missing),
+-- paged as #4.
+CREATE OR REPLACE FUNCTION kypost_mail.sys_missing_bodies(p_after_org TEXT, p_after_mailbox TEXT, p_limit INTEGER)
+RETURNS TABLE (org_id TEXT, mailbox_id TEXT)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+    SELECT b.org_id, b.mailbox_id
+    FROM kypost_mail.bodies AS b
+    WHERE b.missing_tries > 0 AND (b.org_id, b.mailbox_id) > (p_after_org, p_after_mailbox)
+    GROUP BY b.org_id, b.mailbox_id
+    ORDER BY 1, 2
+    LIMIT GREATEST(p_limit, 0)
+$fn$;
+
 -- #5: the distinct scopes with a snooze due at p_now, as a keyset page on
 -- (org, scope) after (p_after_org, p_after_scope), so a caller reads every
 -- page however many scopes fall due at once.

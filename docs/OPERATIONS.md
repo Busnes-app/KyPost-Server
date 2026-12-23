@@ -92,15 +92,53 @@ shrink a database that already holds larger bodies.
 A lower threshold trades database disk, WAL and backup size for object reads.
 Listing a folder reads no bodies. Opening a message over the threshold is one
 read. These read many, at most four at once: an inbox load that finds new mail,
-a search (it stops with an error after five seconds), and, on today's table
+a search (it stops after five seconds and says that it is incomplete), and, on today's table
 layout, every load of the conversation view. Measure the bucket's read time from
 the servers before lowering it.
 
 A read that gets no answer within about a second (longer for a large body) is
 asked once more, with a longer limit. If that fails too, an inbox load lists the
 message without its body and asks again next time, opening the message answers
-502, the poller stops before it and retries on its next pass, and a search or
-the conversation view that needs it fails.
+502 and the web app offers Try again, the poller stops before it and retries on
+its next pass, a search returns its other matches and says that it is
+incomplete, and the conversation view that needs it fails.
+
+#### Lost message bodies
+
+A body that is gone from the bucket ("not found") or damaged there must not hold
+up its mailbox for ever. It counts as lost after seven failed reads ten minutes
+apart, so after about an hour, and a try counts only while an older body of the
+same mailbox can be read. An outage or a refused key therefore loses nothing.
+Another endpoint, bucket or prefix doesn't either: the API and the daemon refuse to
+start with one until you confirm it with
+[`accept-replica-config`](RUNNING.md). Before you confirm a move to another bucket,
+check that the copy is complete: a message missing from it counts as lost after
+about an hour. A lost message is not deleted; it opens again when its object is back.
+
+If the mailbox has no older body that can be read, nothing shows that KyPost looks
+in the right place. Such a body never counts as lost by itself, and the mailbox's new
+mail waits for you. Every hour the log has the error
+`stored message bodies are missing or damaged and hold up their mailbox` with the
+mailbox. Check the bucket and prefix, then bring the object back as below. If it is
+gone for good, the mailbox goes on once the person marks the message as read, moves
+or deletes it.
+
+Then the poller steps over the message: no rules, sorting or automatic reply, one
+failed entry in the decision log, and the person is notified. Sender, subject and
+date stay, and opening the message says that its content was lost.
+
+An hourly check reads these bodies again. While any are lost it logs the error
+`stored message bodies are lost` with their number, which staff also see as
+`lostMessageBodies` in `/api/status`; alert on it from one. To repair, bring the
+object back from the bucket's older versions (remove the delete marker or copy
+the version over the key). The message then opens again at once, and the next
+check takes it off the count. A check that could not read every mailbox can raise
+the number but not lower it. Rules are not run on it afterwards.
+
+A search says how many messages' text it could not look at because it is lost.
+Stored mail that is encrypted later, once the person has a key, is stepped over in
+the same way: a lost message is logged once, the rest is encrypted, and the lost
+one is encrypted when the hourly check has found it again.
 
 ## Updating KyPost
 

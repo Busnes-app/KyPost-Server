@@ -38,7 +38,8 @@ import (
 // (the cell's mailboxes).
 type sharedWake struct {
 	// process runs one pass over a mailbox; clean is false when it left
-	// work for later (a deferred or failed message, a held checkpoint).
+	// work for later (a deferred or failed message, a held checkpoint) or
+	// fetched any mail: it may have stopped before an unreadable body.
 	process func(ctx context.Context, m mailbox.MailboxRef) (clean bool, err error)
 	// all lists the cell's mailboxes after the keyset after, ordered.
 	all func(ctx context.Context, after mailbox.MailboxRef, limit int) ([]mailbox.MailboxRef, error)

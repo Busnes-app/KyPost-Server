@@ -630,3 +630,40 @@ func TestScannerSettingsComparedWhenUnset(t *testing.T) {
 		}
 	}
 }
+
+// Another bucket, endpoint or prefix refuses the start, so no process reads message bodies
+// from a place this deployment did not write them to: also when the prefix was never set, or
+// is no longer.
+func TestCheckConfigRefusesAnotherBucket(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	key := fingerprintKey(t)
+	for name, c := range map[string]struct{ before, after map[string]string }{
+		"bucket":           {nil, map[string]string{"KYPOST_S3_BUCKET": "copy"}},
+		"endpoint":         {nil, map[string]string{"KYPOST_S3_ENDPOINT": "https://other.example.test"}},
+		"prefix":           {map[string]string{"KYPOST_S3_PREFIX": "mail"}, map[string]string{"KYPOST_S3_PREFIX": "mial"}},
+		"prefix set":       {nil, map[string]string{"KYPOST_S3_PREFIX": "mail"}},
+		"prefix taken out": {map[string]string{"KYPOST_S3_PREFIX": "mail"}, map[string]string{"KYPOST_S3_PREFIX": ""}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("KYPOST_TENANCY", "multi")
+			t.Setenv("KYPOST_S3_ENDPOINT", "https://s3.example.test")
+			t.Setenv("KYPOST_S3_BUCKET", "mail")
+			t.Setenv("KYPOST_S3_PREFIX", "")
+			for k, v := range c.before {
+				t.Setenv(k, v)
+			}
+			dir := t.TempDir()
+			if err := CheckConfig(t.Context(), globalStore(t, dir), key, nil); err != nil {
+				t.Fatal(err)
+			}
+			var changed string
+			for k, v := range c.after {
+				changed = k
+				t.Setenv(k, v)
+			}
+			if err := CheckConfig(t.Context(), globalStore(t, dir), key, nil); !errors.Is(err, ErrConfigMismatch) || !strings.Contains(err.Error(), changed) {
+				t.Fatalf("a start with another %s: %v", changed, err)
+			}
+		})
+	}
+}

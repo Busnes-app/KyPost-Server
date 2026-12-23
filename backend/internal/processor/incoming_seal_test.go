@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"maps"
 	"os"
@@ -649,6 +650,134 @@ func TestSealBacklogMismatchedCursorSkipsPending(t *testing.T) {
 			t.Fatalf("a stale cursor redacted another mailbox's message: %q", d.Subject)
 		}
 	}
+}
+
+// lostMail gives no body of the messages in failed, and says which of them count as lost.
+type lostMail struct {
+	*mailbox.Client
+	failed map[int64]error
+}
+
+func (m lostMail) GetRawMessage(ctx context.Context, folder string, id int) ([]byte, error) {
+	if err := m.failed[int64(id)]; err != nil {
+		return nil, err
+	}
+	return m.Client.GetRawMessage(ctx, folder, id)
+}
+
+func (m lostMail) LostMessages(context.Context) (ids []int64, err error) {
+	for id, err := range m.failed {
+		if errors.Is(err, imapadapter.ErrBodyLost) {
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
+}
+
+// One tick's batch holds the messages that are back and the ones not looked at yet, half and
+// half: neither waits for the other.
+func TestSealBacklogSharesItsBatch(t *testing.T) {
+	p, uc, _ := incomingPollerForTest(t)
+	ctx := context.Background()
+	client := sweepMailbox(t, uc, "b")
+	for i := range 7 {
+		if err := client.ImportMessage(ctx, "Archive", bytes.Replace(sealRaw, []byte("10:00"), fmt.Appendf(nil, "1%d:00", i+1), 1), mailbox.ImportMeta{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refs, err := client.MessagesAfter(ctx, 0, 10)
+	if err != nil || len(refs) != 8 {
+		t.Fatalf("mailbox: %d messages: %v", len(refs), err)
+	}
+	mail := lostMail{client, map[int64]error{}}
+	for _, r := range refs[:4] {
+		mail.failed[r.ID] = imapadapter.ErrBodyLost
+	}
+	uc.mail, uc.mailbox, uc.primary = mail, uc.id, uc.store
+	cache, _ := mailcache.New(t.TempDir())
+	backlogBatch = 4
+	t.Cleanup(func() { backlogBatch = 100 })
+	if err := p.sealBacklog(ctx, uc, cache); err != nil { // steps over the four
+		t.Fatal(err)
+	}
+	clear(mail.failed)
+	for tick, want := range []string{"[0 1 4 5]", "[0 1 2 3 4 5 6 7]"} {
+		if err := p.sealBacklog(ctx, uc, cache); err != nil {
+			t.Fatal(err)
+		}
+		var sealed []int
+		for i, r := range refs {
+			raw, err := client.GetRawMessage(ctx, r.Folder, int(r.ID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if isSealed(raw) {
+				sealed = append(sealed, i)
+			}
+		}
+		if fmt.Sprint(sealed) != want {
+			t.Fatalf("encrypted after tick %d: %v, want %s", tick+1, sealed, want)
+		}
+	}
+}
+
+// A lost body is stepped over, also when the message was about to be replaced, and encrypted
+// once it is back. A body that only cannot be read now stops the sweep, as before.
+func TestSealBacklogStepsOverALostBody(t *testing.T) {
+	p, uc, _ := incomingPollerForTest(t)
+	ctx := context.Background()
+	client := sweepMailbox(t, uc, "l")
+	for i := range 3 {
+		if err := client.ImportMessage(ctx, "Archive", bytes.Replace(sealRaw, []byte("10:00"), fmt.Appendf(nil, "1%d:00", i+1), 1), mailbox.ImportMeta{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refs, err := client.MessagesAfter(ctx, 0, 10)
+	if err != nil || len(refs) != 4 {
+		t.Fatalf("mailbox: %d messages: %v", len(refs), err)
+	}
+	mail := lostMail{client, map[int64]error{refs[1].ID: errors.New("bucket does not answer")}}
+	uc.mail, uc.mailbox, uc.primary = mail, uc.id, uc.store
+	cache, _ := mailcache.New(t.TempDir())
+	sealed := func() (out []bool) {
+		for _, r := range refs {
+			raw, err := client.GetRawMessage(ctx, r.Folder, int(r.ID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, isSealed(raw))
+		}
+		return out
+	}
+	step := func(what string, fails bool, want ...bool) {
+		t.Helper()
+		if err := p.sealBacklog(ctx, uc, cache); (err != nil) != fails || !slices.Equal(sealed(), want) {
+			t.Fatalf("%s: %v, sealed %v, want %v", what, err, sealed(), want)
+		}
+	}
+	step("an outage", true, true, false, false, false)
+	mail.failed[refs[1].ID] = fmt.Errorf("%w: gone", imapadapter.ErrBodyLost)
+	step("a lost body", false, true, false, true, true)
+	step("still lost", false, true, false, true, true)
+	delete(mail.failed, refs[1].ID)
+	step("back", false, true, true, true, true)
+
+	var cur backlogCursor
+	path := filepath.Join(p.userStateDir(uc.id), "sealed-backlog-"+uc.mailbox+".json")
+	body, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(body, &cur) != nil || len(cur.Lost) != 0 || cur.After != refs[3].ID {
+		t.Fatalf("cursor after the repair: %+v: %v", cur, err)
+	}
+	// A crash between the replacement and its cleanup, then the body is lost: it goes on.
+	cur.Pending = refs[2].ID
+	if body, err = json.Marshal(cur); err == nil {
+		err = os.WriteFile(path, body, 0o600)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	mail.failed[refs[2].ID] = imapadapter.ErrBodyLost
+	step("a lost body with cleanup owed", false, true, true, true, true)
 }
 
 // failingReplace refuses every replacement before it commits (a quota the encrypted copy
