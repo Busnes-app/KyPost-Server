@@ -41,16 +41,27 @@ func orgKeyLimit(member, maximum, accounts int) int {
 	return min(member*root, maximum)
 }
 
+// A counted address's miss column: its last counted answer, or keyRefused for an address
+// without a key that a miss limit refused. That one counts towards the total alone.
+const (
+	keyFound   = 0
+	keyMissed  = 1
+	keyRefused = 2
+)
+
 // ChargeKeyLookups records user's lookups, or refuses them all with ErrKeyLookupQuota. An
-// address user already looked up in the window is free. The refusal depends only on the
-// number of new addresses and on earlier lookups, never on this call's answers, so it says
-// nothing about an address; one call may therefore pass a miss limit by its own size. The
-// per-org lock (SQLite's single writer) keeps concurrent calls from passing a limit
-// together.
+// address user already looked up in the window is free.
+//
+// Past a miss limit only a call with a new address without a key is refused. That refusal
+// tells that there is one, so its addresses still count towards the total, which nothing
+// passes: refusals tell no more about addresses than answers do. The total's own refusal
+// depends only on the number of new addresses. A miss limit is one on earlier lookups; one
+// call may pass it by its own size. The per-org lock (SQLite's single writer) keeps
+// concurrent calls from passing a limit together.
 func ChargeKeyLookups(ctx context.Context, db *sql.DB, org, user string, lookups []KeyLookup, now time.Time) error {
 	since := now.Add(-KeyLookupWindow).Unix()
 	// The usual case, repeats while a message is written, takes no lock.
-	known, _, err := memberKeyRows(ctx, db, user, since)
+	known, err := memberKeyRows(ctx, db, user, since)
 	if err != nil || len(newKeyLookups(lookups, known)) == 0 {
 		return err
 	}
@@ -59,66 +70,91 @@ func ChargeKeyLookups(ctx context.Context, db *sql.DB, org, user string, lookups
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	known, misses, err := memberKeyRows(ctx, tx, user, since)
-	if err != nil {
+	if known, err = memberKeyRows(ctx, tx, user, since); err != nil {
 		return err
 	}
-	fresh := newKeyLookups(lookups, known)
 	var orgTotal, orgMissed, accounts int
 	// A member's misses count towards the org only up to the member's own limit, so one
 	// member can't use up the org's.
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(sum(n), 0), COALESCE(sum(CASE WHEN missed > ? THEN ? ELSE missed END), 0)
- FROM (SELECT count(*) AS n, sum(miss) AS missed FROM key_lookups WHERE org_id = ? AND at > ? GROUP BY user_id) AS members`, memberKeyMisses, memberKeyMisses, org, since).Scan(&orgTotal, &orgMissed); err != nil {
+ FROM (SELECT count(*) AS n, sum(CASE WHEN miss = ? THEN 1 ELSE 0 END) AS missed FROM key_lookups WHERE org_id = ? AND at > ? GROUP BY user_id) AS members`,
+		memberKeyMisses, memberKeyMisses, keyMissed, org, since).Scan(&orgTotal, &orgMissed); err != nil {
 		return err
 	}
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM user_orgs WHERE org_id = ?`, org).Scan(&accounts); err != nil {
 		return err
 	}
-	if len(known)+len(fresh) > memberKeyLookups || misses >= memberKeyMisses ||
-		orgTotal+len(fresh) > orgKeyLimit(memberKeyLookups, orgKeyLookups, accounts) ||
-		orgMissed >= orgKeyLimit(memberKeyMisses, orgKeyMisses, accounts) {
+	misses, added, missing := 0, 0, false
+	for _, answer := range known {
+		if answer == keyMissed {
+			misses++
+		}
+	}
+	fresh := newKeyLookups(lookups, known)
+	for _, l := range fresh {
+		if _, counted := known[l.MAC]; !counted {
+			added++
+		}
+		missing = missing || l.Miss
+	}
+	if len(known)+added > memberKeyLookups || orgTotal+added > orgKeyLimit(memberKeyLookups, orgKeyLookups, accounts) {
 		return ErrKeyLookupQuota
 	}
+	refused := missing && (misses >= memberKeyMisses || orgMissed >= orgKeyLimit(memberKeyMisses, orgKeyMisses, accounts))
 	for _, l := range fresh {
-		miss := 0
-		if l.Miss {
-			miss = 1
+		answer := keyFound
+		switch _, counted := known[l.MAC]; {
+		case refused && counted:
+			continue // refused before: it keeps its time
+		case l.Miss && refused:
+			answer = keyRefused
+		case l.Miss:
+			answer = keyMissed
 		}
 		// An expired row the sweep has not reached yet starts a new window.
 		if _, err := tx.ExecContext(ctx, `INSERT INTO key_lookups(org_id, user_id, address_mac, miss, at) VALUES(?, ?, ?, ?, ?)
- ON CONFLICT(user_id, address_mac) DO UPDATE SET org_id = excluded.org_id, miss = excluded.miss, at = excluded.at`, org, user, l.MAC, miss, now.Unix()); err != nil {
+ ON CONFLICT(user_id, address_mac) DO UPDATE SET org_id = excluded.org_id, miss = excluded.miss, at = excluded.at`, org, user, l.MAC, answer, now.Unix()); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if refused {
+		return ErrKeyLookupQuota
+	}
+	return nil
 }
 
+// memberKeyRows is each address user looked up since, with its miss column.
 func memberKeyRows(ctx context.Context, q interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}, user string, since int64) (known map[string]bool, misses int, err error) {
+}, user string, since int64) (map[string]int, error) {
 	rows, err := q.QueryContext(ctx, `SELECT address_mac, miss FROM key_lookups WHERE user_id = ? AND at > ?`, user, since)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	defer rows.Close()
-	known = map[string]bool{}
+	known := map[string]int{}
 	for rows.Next() {
 		var mac string
 		var miss int
 		if err := rows.Scan(&mac, &miss); err != nil {
-			return nil, 0, err
+			return nil, err
 		}
-		known[mac] = true
-		misses += miss
+		known[mac] = miss
 	}
-	return known, misses, rows.Err()
+	return known, rows.Err()
 }
 
-func newKeyLookups(lookups []KeyLookup, known map[string]bool) []KeyLookup {
+// newKeyLookups is each address not answered yet: one refused before is new again, unless
+// it has a key by now.
+func newKeyLookups(lookups []KeyLookup, known map[string]int) []KeyLookup {
 	var fresh []KeyLookup
 	seen := map[string]bool{}
 	for _, l := range lookups {
-		if !known[l.MAC] && !seen[l.MAC] {
+		answer, counted := known[l.MAC]
+		if (!counted || answer == keyRefused && l.Miss) && !seen[l.MAC] {
 			seen[l.MAC] = true
 			fresh = append(fresh, l)
 		}

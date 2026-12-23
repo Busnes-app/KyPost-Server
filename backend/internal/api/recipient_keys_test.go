@@ -9,11 +9,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -135,12 +137,12 @@ func TestHostedAddressIsClassifiedHoweverItIsWritten(t *testing.T) {
 	equipPQKey(t, fx.srv, must1(fx.srv.users.Get(fx.b.ID)), b, testV6Key(t, b, true))
 	local, domain, _ := strings.Cut(b, "@")
 	for address, usable := range map[string]bool{" " + b + " ": true, `"` + local + `"@` + domain: true, "B <" + b + ">": true, "a b@" + domain: false, "@" + domain: false} {
-		keys := must1(fx.srv.internalKeys(t.Context(), []string{address}, true))
+		keys := must1(fx.srv.internalKeys(t.Context(), "", []string{address}, true))
 		if rk, ok := keys[strings.ToLower(strings.TrimSpace(address))]; !ok || rk.Usable != usable {
 			t.Errorf("%q: classified %t, %+v", address, ok, rk)
 		}
 	}
-	if keys := must1(fx.srv.internalKeys(t.Context(), []string{"x@nowhere.invalid", "nonsense"}, true)); len(keys) != 0 {
+	if keys := must1(fx.srv.internalKeys(t.Context(), "", []string{"x@nowhere.invalid", "nonsense"}, true)); len(keys) != 0 {
 		t.Errorf("outside addresses classified: %v", keys)
 	}
 }
@@ -178,8 +180,200 @@ func TestHostedLookupNeverTurnsAnErrorIntoNoKey(t *testing.T) {
 	}
 }
 
-// Past the limit new addresses answer 429, known ones still work, and a colleague is not
-// affected.
+// refusedLookup requires 503 for address on both routes, with nothing about it in the body.
+func refusedLookup(t *testing.T, fx *orgFixture, why, address string) {
+	t.Helper()
+	for _, endpoint := range []string{"check", "resolve"} {
+		if w := postKeys(fx.srv, fx.a.ID, endpoint, fmt.Sprintf(`{"addresses":[%q]}`, address)); w.Code != http.StatusServiceUnavailable || strings.Contains(w.Body.String(), "@") {
+			t.Errorf("%s, %s: %d %s", why, endpoint, w.Code, w.Body)
+		}
+	}
+}
+
+// Every configured mail domain is the cell's own. Until it is verified, its addresses are
+// neither outside ones nor known to have no key.
+func TestHostedLookupOnADomainNotVerified(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	s := fx.srv
+	equipPQKey(t, s, must1(s.users.Get(fx.a.ID)), "a@example.test", testV6Key(t, "a@example.test", true))
+	b := hostedAddress(fx, fx.b.User, "")
+	equipPQKey(t, s, must1(s.users.Get(fx.b.ID)), b, testV6Key(t, b, true))
+	issuer := must1(s.nativeDomains.ReadSet()).Issuer
+	must1(s.nativeDomains.ConfigureDomain(t.Context(), "custom.test", issuer))
+	refusedLookup(t, fx, "a new domain", "someone@custom.test")
+	if got := askRecipientFromApp(t, s, fx.a.ID, "check", b); !got.HasKey {
+		t.Errorf("another domain is affected: %+v", got)
+	}
+	must1(s.nativeDomains.ConfigureDomain(t.Context(), "example.test", issuer)) // a new challenge
+	refusedLookup(t, fx, "a domain to verify again", b)
+	refusedLookup(t, fx, "an unknown address there", "nobody@example.test")
+}
+
+// The mail domains and the ledger are one reading: a change in between answers 503.
+func TestHostedLookupWhileADomainChanges(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	s := fx.srv
+	b := hostedAddress(fx, fx.b.User, "")
+	equipPQKey(t, s, must1(s.users.Get(fx.b.ID)), b, testV6Key(t, b, true))
+	issuer := must1(s.nativeDomains.ReadSet()).Issuer
+	added := false
+	keyReadHook = func(string) {
+		if !added {
+			added = true
+			must1(s.nativeDomains.ConfigureDomain(t.Context(), "custom.test", issuer))
+		}
+	}
+	t.Cleanup(func() { keyReadHook = nil })
+	// Asked before the domain was there, the first address looks like an outside one.
+	if keys, err := s.internalKeys(t.Context(), "", []string{"someone@custom.test", b}, true); !added || err == nil {
+		t.Fatalf("added %t, %v", added, keys)
+	}
+	if _, err := s.internalKeys(t.Context(), "", []string{b}, true); err != nil {
+		t.Fatal("still refused afterwards:", err)
+	}
+}
+
+// A state the ledger never holds on purpose is not an answer: each such hole gives 503.
+func TestHostedLookupRefusesHolesInTheLedger(t *testing.T) {
+	const box, address = "(SELECT mailbox FROM addresses WHERE address = ?)", " WHERE address = ?"
+	owner := func(column string) string {
+		return "(SELECT " + column + " FROM mailboxes WHERE id = " + box + ")"
+	}
+	for name, hole := range map[string]struct {
+		extra bool
+		query string
+		args  int // how often the address is asked for
+	}{
+		"an address without a mailbox":          {false, "UPDATE addresses SET mailbox = 'gone'" + address, 1},
+		"an extra address without a mailbox":    {true, "UPDATE addresses SET mailbox = 'gone'" + address, 1},
+		"a mailbox without an account":          {false, "DELETE FROM accounts WHERE issuer = " + owner("issuer") + " AND subject = " + owner("subject"), 2},
+		"an extra mailbox without an account":   {true, "DELETE FROM accounts WHERE issuer = " + owner("issuer") + " AND subject = " + owner("subject"), 2},
+		"an account of another mailbox":         {false, "UPDATE accounts SET primary_mailbox = 'gone' WHERE primary_mailbox = " + box, 1},
+		"provisioning: no storage yet":          {false, "UPDATE mailboxes SET source = '' WHERE id = " + box, 1},
+		"provisioning: extra, no storage yet":   {true, "UPDATE mailboxes SET source = '' WHERE id = " + box, 1},
+		"move: the history names another one":   {true, "UPDATE address_history SET mailbox = 'former'" + address, 1},
+		"move: no history":                      {true, "DELETE FROM address_history" + address, 1},
+		"erasure: the mailbox is disabled":      {false, "UPDATE mailboxes SET state = 'disabled' WHERE id = " + box, 1},
+		"erasure: the extra one is disabled":    {true, "UPDATE mailboxes SET state = 'disabled' WHERE id = " + box, 1},
+		"erasure: the extra mailbox is deleted": {true, "DELETE FROM mailboxes WHERE id = " + box, 1},
+		"erasure: the account is inactive":      {false, "UPDATE accounts SET desired_active = 0 WHERE primary_mailbox = " + box, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx, _ := newOrgFixture(t)
+			equipPQKey(t, fx.srv, must1(fx.srv.users.Get(fx.a.ID)), "a@example.test", testV6Key(t, "a@example.test", true))
+			mailbox := ""
+			if hole.extra {
+				mailbox = fx.b.extra
+			}
+			b := hostedAddress(fx, fx.b.User, mailbox)
+			equipPQKey(t, fx.srv, must1(fx.srv.users.Get(fx.b.ID)), b, testV6Key(t, b, true))
+			if got := askRecipientFromApp(t, fx.srv, fx.a.ID, "check", b); !got.HasKey {
+				t.Fatalf("before: %+v", got)
+			}
+			args := []any{b, b}[:hole.args]
+			check(fx, ssotest.DamageAuthority(fx.srv.configDir, hole.query, args...))
+			refusedLookup(t, fx, name, b)
+			if fx.srv.recipientKeysHealth(t.Context()) == nil {
+				t.Error("the monitor isn't told")
+			}
+		})
+	}
+	t.Run("an owner without a user record", func(t *testing.T) {
+		fx, _ := newOrgFixture(t)
+		b := hostedAddress(fx, fx.b.User, "")
+		must1(fx.srv.users.RemoveUsers([]string{fx.b.ID}))
+		if keys, err := fx.srv.internalKeys(t.Context(), "", []string{b}, true); err == nil {
+			t.Fatalf("%+v", keys)
+		}
+	})
+	t.Run("an address on a domain the server doesn't know", func(t *testing.T) {
+		fx, _ := newOrgFixture(t)
+		check(fx, ssotest.DamageAuthority(fx.srv.configDir, "INSERT INTO addresses(address, mailbox, kind, state, generation) VALUES('b@lost.test', ?, 'alias', 'active', 1)", fx.b.ID))
+		check(fx, ssotest.DamageAuthority(fx.srv.configDir, "INSERT INTO address_history(address, generation, mailbox) VALUES('b@lost.test', 1, ?)", fx.b.ID))
+		if keys, err := fx.srv.internalKeys(t.Context(), "", []string{"b@lost.test"}, true); err == nil {
+			t.Fatalf("%+v", keys)
+		}
+	})
+}
+
+// Every address without a key costs the same reads, so the time doesn't tell why it has none.
+func TestHostedMissesCostTheSameReads(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	s := fx.srv
+	b := hostedAddress(fx, fx.b.User, "")
+	alias := func(address string) string {
+		must1(s.ssoLifecycle.AddNativeAlias(t.Context(), s.stateDir, fx.b.ID, address))
+		return address
+	}
+	released, masked, off := alias("released@example.test"), alias("masked@example.test"), alias("off@example.test")
+	must1(s.ssoLifecycle.ReleaseNativeAlias(t.Context(), s.stateDir, released))
+	check(fx, config.UpdateUserSettings(s.userSettingsPath(fx.b.ID), func(u *config.UserSettings) error {
+		u.MaskedAddresses = []config.MaskedAddress{{Address: masked}}
+		return nil
+	}))
+	check(fx, ssotest.DamageAuthority(s.configDir, "UPDATE addresses SET state = 'disabled' WHERE address = ?", off))
+	shared := hostedAddress(fx, fx.b.User, fx.b.extra)
+	check(fx, tenancy.SetMailboxMembers(t.Context(), s.tenancy, fx.b.extra, []string{fx.b.ID}))
+	var reads []string
+	keyReadHook = func(what string) { reads = append(reads, what) }
+	t.Cleanup(func() { keyReadHook = nil })
+	cost := func(address string) string {
+		t.Helper()
+		reads = nil
+		keys, err := s.internalKeys(t.Context(), fx.a.ID, []string{address}, true)
+		if rk, hosted := keys[address]; err != nil || !hosted || rk.Usable {
+			t.Fatalf("%s: %+v %v", address, keys, err)
+		}
+		return strings.Join(reads, " ")
+	}
+	want := cost("nobody@example.test")
+	if want != "ledger settings account members" {
+		t.Errorf("an unknown address reads %q", want)
+	}
+	for why, address := range map[string]string{"no key": b, "tagged": "nobody+tag@example.test", "released": released, "masked": masked, "disabled": off, "shared": shared, "no key, a colleague": hostedAddress(fx, fx.other.User, "")} {
+		if got := cost(address); got != want {
+			t.Errorf("%s reads %q, an unknown address %q", why, got, want)
+		}
+	}
+}
+
+// The log has one line per account, address and minute; the monitor keeps being told.
+func TestUnreadableKeysAreLoggedOnceAMinute(t *testing.T) {
+	fx, logs := newOrgFixture(t)
+	s := fx.srv
+	now := time.Now()
+	s.keyErrorLog.now = func() time.Time { return now }
+	b, extra := hostedAddress(fx, fx.b.User, ""), hostedAddress(fx, fx.b.User, fx.b.extra)
+	check(fx, vol.OpenDocument(s.userSettingsPath(fx.b.ID)).Write([]byte("maskedAddresses: {")))
+	ask := func(asker orgMember, address string) int {
+		t.Helper()
+		logs.take()
+		w := httptest.NewRecorder()
+		if _, ok := s.hostedRecipientKeys(w, httptest.NewRequest("POST", "/", nil), must1(s.users.Get(asker.ID)), []string{address}, true); ok || w.Code != http.StatusServiceUnavailable {
+			t.Fatal(ok, w.Code)
+		}
+		lines := logs.take()
+		if strings.Contains(lines, address) {
+			t.Error("the log names the address:", lines)
+		}
+		return strings.Count(lines, "recipient keys could not be read")
+	}
+	if got := []int{ask(fx.a, b), ask(fx.a, b), ask(fx.a, extra), ask(fx.other, b)}; fmt.Sprint(got) != "[1 0 1 1]" {
+		t.Error("lines for a first try, a second, another address, another account:", got)
+	}
+	check(fx, s.globalStore.SetSetting(recipientKeysUnreadSetting, "0"))
+	s.keysUnreadMarked.Store(0)
+	if ask(fx.a, b) != 0 || s.recipientKeysHealth(t.Context()) == nil {
+		t.Error("a try without a log line doesn't tell the monitor")
+	}
+	now = now.Add(61 * time.Second)
+	if ask(fx.a, b) != 1 {
+		t.Error("nothing is logged a minute later")
+	}
+}
+
+// Past the miss limit a new address without a key answers 429; addresses with one and known
+// ones still work, and a colleague is not affected.
 func TestHostedLookupLimits(t *testing.T) {
 	fx, _ := newOrgFixture(t)
 	s := fx.srv
@@ -198,10 +392,14 @@ func TestHostedLookupLimits(t *testing.T) {
 	if w := postKeys(s, fx.a.ID, "check", string(body)); w.Code != http.StatusOK {
 		t.Fatal(w.Code, w.Body)
 	}
-	for _, address := range []string{"nobody@example.test", hostedAddress(fx, fx.other.User, "")} {
+	for _, address := range []string{"nobody@example.test", hostedAddress(fx, fx.other.User, ""), "nobody@example.test"} {
 		if w := postKeys(s, fx.a.ID, "check", fmt.Sprintf(`{"addresses":[%q]}`, address)); w.Code != http.StatusTooManyRequests || strings.Contains(w.Body.String(), "@") {
 			t.Errorf("%s: %d %s", address, w.Code, w.Body)
 		}
+	}
+	tagged := strings.Replace(b, "@", "+new@", 1)
+	if got := askRecipientFromApp(t, s, fx.a.ID, "check", tagged); !got.HasKey {
+		t.Errorf("a new address with a key: %+v", got)
 	}
 	for _, id := range []string{fx.a.ID, fx.other.ID} {
 		if got := askRecipientFromApp(t, s, id, "check", b); !got.HasKey {

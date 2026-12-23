@@ -7,8 +7,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/mail"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,27 +20,51 @@ import (
 )
 
 // internalKeys classifies the addresses on a hosted cell's own mail domains, in every
-// org. The result holds each of them as asked, trimmed and in lower case: with its account's current key, or
-// with tierNone for every address without one, whatever the reason. An address on
-// another domain is absent. The answer is final: no contact, pin or WKD key replaces it.
-//
-// An error means that at least one address could not be told, which is never "no key":
-// callers answer 503 and nothing is sent. No refusal of the ledger is read as an answer
-// either, since it reports failed reads as refusals too (sso.ErrNativeProvisioning).
-func (s *Server) internalKeys(ctx context.Context, addresses []string, preferV6 bool) (map[string]resolvedKey, error) {
-	set, err := s.nativeDomains.ReadSet()
+// org, for asker. The result holds each of them as asked, trimmed and in lower case: with
+// its account's current key, or with tierNone for every address without one, whatever the
+// reason. An address on another domain is absent. The answer is final: no contact, pin or
+// WKD key replaces it.
+func (s *Server) internalKeys(ctx context.Context, asker string, addresses []string, preferV6 bool) (map[string]resolvedKey, error) {
+	out := map[string]resolvedKey{}
+	err := s.internalAccounts(ctx, asker, addresses, func(address string, u *users.User) error {
+		rk, err := resolvedKey{Tier: tierNone}, error(nil)
+		if u != nil {
+			rk, err = s.accountKey(*u, preferV6)
+		}
+		out[address] = rk
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	if len(set.Domains) == 0 {
-		return nil, errors.New("no mail domain is configured")
+	return out, nil
+}
+
+// internalAccounts is the one classification of a hosted cell's addresses. It calls visit
+// once for each address on a mail domain the cell has configured, with the account whose
+// key it may have (keyOwnerOf), or nil for none.
+//
+// An error means that at least one address could not be told, which is never "no key", and
+// what visit was told is void: callers send nothing. A domain that is not verified yet is
+// such a case, and so is a domain added, verified or retired while this runs: the domains
+// are read again at the end, so they and the ledger make one reading. No refusal of the
+// ledger is read as an answer either, since it reports failed reads as refusals too
+// (sso.ErrNativeProvisioning).
+func (s *Server) internalAccounts(ctx context.Context, asker string, addresses []string, visit func(address string, u *users.User) error) error {
+	set, err := s.nativeDomains.ReadSet()
+	if err != nil {
+		return err
 	}
-	out := map[string]resolvedKey{}
+	if len(set.Domains) == 0 {
+		return errors.New("no mail domain is configured")
+	}
+	done := map[string]bool{}
 	for _, address := range addresses {
 		asked := strings.ToLower(strings.TrimSpace(address))
-		if _, done := out[asked]; done {
+		if done[asked] {
 			continue
 		}
+		done[asked] = true
 		// However it is written (quotes, a display name), a hosted address is never taken
 		// for an outside one.
 		address = asked
@@ -46,34 +72,65 @@ func (s *Server) internalKeys(ctx context.Context, addresses []string, preferV6 
 		if parseErr == nil {
 			address = strings.ToLower(parsed.Address)
 		}
-		if !set.Domains[sso.AddressDomain(address)].Established {
+		name := sso.AddressDomain(address)
+		domain, own := set.Domains[name]
+		switch {
+		case own && !domain.Established:
+			return &unreadableAddress{asked, fmt.Errorf("the mail domain %s is not verified yet", name)}
+		case !own && slices.Contains(set.Retired, name):
+			continue // served elsewhere now; the ledger keeps its old addresses
+		}
+		var u *users.User
+		if parseErr == nil {
+			reader := asker
+			if !own {
+				reader = "" // only whether the ledger has it
+			}
+			hosted, owner, err := s.keyOwnerOf(ctx, reader, address)
+			if err == nil && hosted && !own {
+				err = fmt.Errorf("the ledger has an address on %s, which is no mail domain of this server", name)
+			}
+			if err != nil {
+				return &unreadableAddress{asked, err}
+			}
+			u = owner
+		}
+		if !own {
 			continue
 		}
-		rk := resolvedKey{Tier: tierNone}
-		if parseErr == nil {
-			if rk, err = s.internalKey(ctx, address, preferV6); err != nil {
-				return nil, err
-			}
+		if err := visit(asked, u); err != nil {
+			return &unreadableAddress{asked, err}
 		}
-		out[asked] = rk
 	}
-	return out, nil
+	after, err := s.nativeDomains.ReadSet()
+	if err == nil && (after.Generation != set.Generation || !slices.Equal(after.Retired, set.Retired) ||
+		!maps.EqualFunc(after.Domains, set.Domains, func(a, b sso.NativeDomain) bool { return a.Established == b.Established })) {
+		err = errors.New("the mail domains changed during the reading")
+	}
+	return err
 }
 
-func (s *Server) internalKey(ctx context.Context, address string, preferV6 bool) (resolvedKey, error) {
-	none := resolvedKey{Tier: tierNone}
-	_, owner, err := s.keyOwnerOf(ctx, address)
-	if err != nil || owner == "" {
-		return none, err
+// unreadableAddress is an address whose state can't be told. Its text doesn't name it.
+type unreadableAddress struct {
+	address string
+	err     error
+}
+
+func (e *unreadableAddress) Error() string { return e.err.Error() }
+func (e *unreadableAddress) Unwrap() error { return e.err }
+
+// recipientKeysFailed tells the monitor of every failure, and the log at most once a
+// minute for the same account and address, since a client asks again and again.
+func (s *Server) recipientKeysFailed(userID string, err error) {
+	s.markRecipientKeysUnread(err)
+	var at *unreadableAddress
+	address := ""
+	if errors.As(err, &at) {
+		address = at.address
 	}
-	u, err := s.users.Get(owner)
-	if errors.Is(err, users.ErrNotFound) {
-		return none, nil
+	if ok, _ := s.keyErrorLog.allow(userID + "\x00" + address); ok {
+		s.logger.Error("recipient keys could not be read", "user_id", userID, "error", err.Error())
 	}
-	if err != nil || !u.Active {
-		return none, err
-	}
-	return s.accountKey(u, preferV6)
 }
 
 // hostedRecipientKeys is internalKeys for the lookup routes: it counts the addresses
@@ -83,7 +140,7 @@ func (s *Server) hostedRecipientKeys(w http.ResponseWriter, r *http.Request, sen
 	if !s.multiTenant() {
 		return nil, true
 	}
-	keys, err := s.internalKeys(r.Context(), addresses, preferV6)
+	keys, err := s.internalKeys(r.Context(), sender.ID, addresses, preferV6)
 	if err == nil && len(keys) > 0 {
 		err = s.chargeKeyLookups(r.Context(), sender, keys)
 	}
@@ -93,8 +150,7 @@ func (s *Server) hostedRecipientKeys(w http.ResponseWriter, r *http.Request, sen
 	case errors.Is(err, tenancy.ErrKeyLookupQuota):
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"code": "key_lookup_limit", "error": "Too many new addresses looked up today. Try again later."})
 	default:
-		s.markRecipientKeysUnread(err)
-		s.logger.Error("recipient keys could not be read", "user_id", sender.ID, "error", err.Error())
+		s.recipientKeysFailed(sender.ID, err)
 		writeUnavailable(w)
 	}
 	return nil, false
