@@ -60,6 +60,8 @@ func TestNativeRestoreRevokesDevicesAndPairingPreservesMailAndLegacy(t *testing.
 		t.Fatal(err)
 	}
 	legacy := users.User{ID: "legacy", Username: "legacy", Role: users.RoleUser, Active: true}
+	// Signs in through KyIdentity and has no native mailbox.
+	linked := users.User{ID: "linked", Username: "linked", Role: users.RoleUser, Active: true, SSOSub: "subject-linked", SSOIssuer: u.NativeMailboxIssuer}
 	hash, err := users.HashPassword(ctx, "historical-carddav-password")
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +70,7 @@ func TestNativeRestoreRevokesDevicesAndPairingPreservesMailAndLegacy(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{u.ID, legacy.ID} {
+	for _, id := range []string{u.ID, legacy.ID, linked.ID} {
 		dir := filepath.Join(s.dirs.Config, "users", id)
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)
@@ -83,7 +85,13 @@ func TestNativeRestoreRevokesDevicesAndPairingPreservesMailAndLegacy(t *testing.
 	}
 	defer legacyStore.Close()
 	legacySubscriber := seedRestoreDevice(t, legacyStore, legacy.ID)
-	userBytes, err := json.Marshal(map[string]any{"users": []users.User{u, legacy}})
+	linkedStore, err := state.New(filepath.Join(s.dirs.State, "users", linked.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer linkedStore.Close()
+	linkedSubscriber := seedRestoreDevice(t, linkedStore, linked.ID)
+	userBytes, err := json.Marshal(map[string]any{"users": []users.User{u, legacy, linked}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,6 +206,7 @@ func TestNativeRestoreRevokesDevicesAndPairingPreservesMailAndLegacy(t *testing.
 	if _, ok, err := restoredLegacy.GetNativeDevice("old-device"); err != nil || !ok || restoredLegacy.SubscriberID() != legacySubscriber {
 		t.Fatal("legacy restore credentials changed")
 	}
+	requireRestoredDevicesGone(t, restored, linked.ID, linkedSubscriber)
 	restoredMail, err := mailbox.OpenExisting(filepath.Join(restoredAccount, "mailbox"), assignment.Owner, assignment.Limits, assignment.Source)
 	if err != nil {
 		t.Fatal(err)
@@ -271,5 +280,85 @@ func TestNativeRestoreDeviceRevocationSourceFenceAndAtomicFailure(t *testing.T) 
 	}
 	if _, err := os.Stat(missing); !os.IsNotExist(err) {
 		t.Fatal("missing account state recreated", err)
+	}
+}
+
+func requireRestoredDevicesGone(t *testing.T, restored, id, oldSubscriber string) {
+	t.Helper()
+	if _, err := os.Lstat(filepath.Join(restored, "config/users", id, "carddav-auth.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("%s: the restored app password stays: %v", id, err)
+	}
+	st, err := state.New(filepath.Join(restored, "state/users", id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, ok, err := st.GetNativeDevice("old-device"); err != nil || ok {
+		t.Errorf("%s: the restored device stays: %v", id, err)
+	}
+	if subs, err := st.ListNotificationSubscriptionsStrict(); err != nil || len(subs) != 0 {
+		t.Errorf("%s: restored notification targets stay: %v %v", id, subs, err)
+	}
+	if got := st.SubscriberID(); got == "" || got == oldSubscriber {
+		t.Errorf("%s: a restored pairing token still counts", id)
+	}
+	if checkpoint, err := st.Checkpoint(); err != nil || checkpoint != "retained-checkpoint" {
+		t.Errorf("%s: the checkpoint changed: %q %v", id, checkpoint, err)
+	}
+}
+
+// TestRestoreRevokesDevicesOfLinkedAccounts: a restore without native mail clears them too,
+// and one that cannot is not published.
+func TestRestoreRevokesDevicesOfLinkedAccounts(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "edits staged SQLite files")
+	dir := t.TempDir()
+	accounts := []users.User{{ID: "linked", Username: "linked", SSOSub: "subject"}, {ID: "local", Username: "local"}, {ID: "never-opened", Username: "never-opened", SSOSub: "other"}}
+	subscribers := map[string]string{}
+	for _, id := range []string{"linked", "local"} {
+		st, err := state.New(filepath.Join(dir, "state/users", id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		subscribers[id] = seedRestoreDevice(t, st, id)
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "config/users", id), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "config/users", id, "carddav-auth.json"), []byte(`{"hash":"old"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body, err := json.Marshal(map[string]any{"users": accounts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config/users.json"), body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if native, err := QuarantineNativeRestore(dir); native || err != nil {
+			t.Fatal(native, err)
+		}
+	}
+	requireRestoredDevicesGone(t, dir, "linked", subscribers["linked"])
+	st, err := state.New(filepath.Join(dir, "state/users/local"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, ok, err := st.GetNativeDevice("old-device"); err != nil || !ok || st.SubscriberID() != subscribers["local"] {
+		t.Error("a local account's devices changed:", ok, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "config/users/local/carddav-auth.json")); err != nil {
+		t.Error("a local account's app password changed:", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "state/users/linked/state.db"), []byte("damaged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := QuarantineNativeRestore(dir); err == nil {
+		t.Error("a restore whose devices could not be removed was accepted")
 	}
 }

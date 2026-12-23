@@ -189,6 +189,11 @@ func RevokeRestoredDevices(tx *sql.Tx) error {
 	return err
 }
 
+// FenceRestoredDevices is RevokeRestoredDevices on one account's staged state.db.
+func FenceRestoredDevices(stateDir string) error {
+	return fenceStaged(stateDir, func(tx *sql.Tx, _ tableTest) error { return RevokeRestoredDevices(tx) })
+}
+
 // FenceRestored runs every fence above, in one transaction, on a restored PostgreSQL state
 // schema that no other process uses. Only the global store holds the deployment's tables'
 // rows; an account's store holds devices.
