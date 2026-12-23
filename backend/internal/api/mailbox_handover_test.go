@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -395,5 +396,36 @@ func TestOrgPurgeTakesHandedOverMailboxes(t *testing.T) {
 	hx.assertPurged(t)
 	if _, err := hx.srv.ssoLifecycle.AddNativeAlias(context.Background(), hx.srv.stateDir, hx.b.extra, hx.address); !errors.Is(err, sso.ErrNativeAddressConflict) {
 		t.Fatal("the address was given out again", err)
+	}
+}
+
+// TestAMemberChangeCannotCrossAHandOver: staff's list was checked against the owner of that
+// moment. If the mailbox passes on while the change waits for the fence, it is refused.
+func TestAMemberChangeCannotCrossAHandOver(t *testing.T) {
+	fx, _, staff := staffFixture(t)
+	box, life := fx.other.extra, fx.srv.ssoLifecycle
+	check(fx, tenancy.SetMailboxMembers(context.Background(), fx.srv.tenancy, box, []string{fx.a.ID}))
+	ctx, release, err := life.LockDirectoryContext(context.Background())
+	check(fx, err)
+	answer := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		answer <- fx.staffCall(staff, "POST", "/api/admin/mailboxes/"+box+"/members", `{"members":[]}`, orgA)
+	}()
+	select {
+	case w := <-answer:
+		release()
+		t.Fatal("the change did not wait for the fence", w.Code, w.Body)
+	case <-time.After(time.Second):
+	}
+	_, err = fx.srv.users.Deactivate(fx.other.ID)
+	check(fx, err)
+	check(fx, life.HandOverMailboxesHeld(ctx, "", ""))
+	release()
+	if w := <-answer; w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "owner_changed") {
+		t.Fatal("a list made for the former owner was taken", w.Code, w.Body)
+	}
+	left, err := tenancy.MailboxMembers(context.Background(), fx.srv.tenancy, box)
+	if owner, ownerErr := fx.srv.extraMailboxOwner(box); err != nil || ownerErr != nil || owner != fx.a.ID || !slices.Contains(left, fx.other.ID) {
+		t.Fatal("after the hand-over", owner, left, err, ownerErr)
 	}
 }
