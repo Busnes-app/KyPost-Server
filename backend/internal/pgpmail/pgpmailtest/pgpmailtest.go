@@ -66,6 +66,25 @@ func GenerateV6PublicKey(name, email string, pqc bool) (string, error) {
 	return key.GetArmoredPublicKey()
 }
 
+// GenerateV6Signer returns a PQ certificate and a function that signs with it (armored, detached).
+func GenerateV6Signer(name, email string) (publicKey string, sign func([]byte) (string, error), err error) {
+	key, err := crypto.PGPWithProfile(profile.PQC()).KeyGeneration().AddUserId(name, email).New().GenerateKey()
+	if err != nil {
+		return "", nil, fmt.Errorf("pgpmailtest: generate v6 key: %w", err)
+	}
+	if publicKey, err = key.GetArmoredPublicKey(); err != nil {
+		return "", nil, err
+	}
+	return publicKey, func(data []byte) (string, error) {
+		signer, err := crypto.PGPWithProfile(profile.PQC()).Sign().SigningKey(key).Detached().New()
+		if err != nil {
+			return "", err
+		}
+		signature, err := signer.Sign(data, crypto.Armor)
+		return string(signature), err
+	}, nil
+}
+
 // GenerateExpiringV6PublicKey returns a PQ certificate that expires ttl from now.
 func GenerateExpiringV6PublicKey(name, email string, ttl time.Duration) (string, error) {
 	born := time.Now().Add(-time.Hour)

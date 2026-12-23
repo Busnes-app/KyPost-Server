@@ -19,8 +19,13 @@ version.
 
 ## Unreleased
 
+### Before you update
+
+- **Hosted servers with phone sign-in switched on cannot take this update one replica at a time.** This applies when `KY_ANDROID_ASSETLINKS_JSON` or `KY_APPLE_APP_ID` is set. A new replica refuses to start and names `SERVER_BASE_URL`, whose record now also says whether phone sign-in is on, and the old ones go on working. Stop every replica, run `kypost-server accept-replica-config` once with the new image, then start them. Without these settings nothing changes, and a rolling update works. From this version on, switching phone sign-in on for the first time or off again needs the same stop. Before going back to an older version, switch it off that way first. See [the steps](docs/E2E_PGP.md#hard-condition-for-switching-native-sign-in-on).
+
 ### Fixed
 
+- **Signing in on a phone no longer puts a hosted account back on the older encryption key.** A phone that has just signed in holds no mail keys yet, so new mail goes on using the post-quantum key until that phone gets them.
 - **Mail opens at once after the encryption setup.** On hosted servers the page could send a request every few milliseconds when setup had finished, until one failed, and then say that Mail was temporarily unavailable. It now asks once and waits for the answer.
 - **A phone that expired long ago no longer keeps a hosted account on the older encryption key.** New mail now uses the post-quantum key once every hosted phone that can currently be used is ready for it; phones at least an hour past their 14-day idle or 30-day limit no longer hold it back. A phone that signs in again with an older app shows that mail as not readable until the app is updated and encrypted mail is set up on it again. Self-hosted phones have no such limit and count as before.
 - **Encrypted mail from our own apps is no longer refused as if it had files.** With the outbound safety checks on, encrypted mail from the web, Android and Apple apps to outside recipients, and from new accounts to anyone, was answered with "files can't be attached". The check now knows the one explanatory line these apps write above the encrypted part. The fix is on the server; no app needs an update.
