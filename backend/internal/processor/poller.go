@@ -2213,9 +2213,12 @@ func (p *Poller) maybeSendPushNotification(uc userCtx, msg imapadapter.Message, 
 	p.webPushTo(uc, msg, selectedLabel, messageKeywords, pushTo{})
 }
 
-// mayNotify reports whether uc's person may be told about mail now: nobody deactivated or
-// removed, and nobody whose organisation is known not to be served. A read error means not
-// known, so the notification stays open; an out-of-date organisation list does not stop it.
+// errNotifyLater leaves a notification open: its recipient is refused now, but not for good.
+var errNotifyLater = errors.New("the recipient may not be notified now")
+
+// mayNotify reports whether uc's person may be told about mail now. Somebody deactivated or
+// removed never hears of it. An organisation that is not served, or whose status is too old
+// or unreadable, may be back before the notification stops being timely: an error.
 func (p *Poller) mayNotify(uc userCtx) (bool, error) {
 	if p.users == nil {
 		return true, nil
@@ -2231,15 +2234,25 @@ func (p *Poller) mayNotify(uc userCtx) (bool, error) {
 	if !u.Active || p.orgGate == nil {
 		return u.Active, nil
 	}
-	err = p.orgGate.Serve(p.lifetimeCtx(), u.OrgID)
-	switch {
-	case err == nil || errors.Is(err, tenancy.ErrStale):
+	switch err = p.orgGate.Serve(p.lifetimeCtx(), u.OrgID); {
+	case err == nil:
 		return true, nil
-	case errors.Is(err, tenancy.ErrNotServed):
-		return false, nil
+	case errors.Is(err, tenancy.ErrNotServed): // tenancy.ErrStale included
+		return false, errNotifyLater
 	}
 	p.log.Error("cannot check a notification's organisation", "user_id", uc.id, "error", "organisation cache unreadable")
 	return false, err
+}
+
+// keepNotifying asks mayNotify before each destination, besides keep.
+func (p *Poller) keepNotifying(uc userCtx, keep func() bool) func() bool {
+	return func() bool {
+		if keep != nil && !keep() {
+			return false
+		}
+		ok, err := p.mayNotify(uc)
+		return ok && err == nil
+	}
 }
 
 // pushTo narrows one channel's send of a pending notification (sendPending);
@@ -2346,7 +2359,7 @@ func (p *Poller) webPushTo(uc userCtx, msg imapadapter.Message, selectedLabel st
 		return done
 	}
 
-	outcome, err := SendWebPushTo(p.lifetimeCtx(), uc.primaryStore(), subs, publicKey, privateKeyPath, 300, payloadBytes, to.keep)
+	outcome, err := SendWebPushTo(p.lifetimeCtx(), uc.primaryStore(), subs, publicKey, privateKeyPath, 300, payloadBytes, p.keepNotifying(uc, to.keep))
 	if err != nil {
 		p.log.Error("failed to load notification private key", "error", err.Error())
 		return keys
@@ -2420,7 +2433,7 @@ func (p *Poller) nativePushTo(uc userCtx, msg imapadapter.Message, selectedLabel
 	// title/body are duplicated into data so a mobile client that renders its
 	// own notification from the data payload shows the sender and subject
 	// instead of a generic fallback.
-	notification := NativePushMessage{Title: title, Body: body, Data: data, Org: uc.kycalOrg, Since: to.since, Keep: to.keep}
+	notification := NativePushMessage{Title: title, Body: body, Data: data, Org: uc.kycalOrg, Since: to.since, Keep: p.keepNotifying(uc, to.keep)}
 
 	outcome, err := SendNativePushToDevices(p.lifetimeCtx(), p.nativePushDispatcher, p.health, uc.primaryStore(), devices, notification, func(device state.NativeDevice, platform string, sendErr error) {
 		// This fires only after sendWithRetry has spent its attempts — transient

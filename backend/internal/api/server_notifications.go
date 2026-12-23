@@ -40,9 +40,6 @@ type notificationSubscriptionPayload struct {
 		Auth   string `json:"auth"`
 		P256DH string `json:"p256dh"`
 	} `json:"keys"`
-	// Refresh renews a subscription this account already has and stores no new one: the
-	// page sends it for a browser that may still hold somebody else's.
-	Refresh bool `json:"refresh"`
 }
 
 type notificationTestPayload struct {
@@ -158,7 +155,10 @@ func (s *Server) handleNotificationSubscriptions(w http.ResponseWriter, r *http.
 			http.Error(w, "failed to read notification subscriptions", http.StatusServiceUnavailable)
 			return
 		}
-		if payload.Refresh && !slices.ContainsFunc(live, func(l state.NotificationSubscription) bool { return l.Endpoint == sub.Endpoint }) {
+		// The renew route stores nothing new: the page asks it about a browser that may still
+		// hold somebody else's. A route of its own, so that an earlier version answers 404
+		// instead of storing it.
+		if strings.HasSuffix(r.URL.Path, "/renew") && !slices.ContainsFunc(live, func(l state.NotificationSubscription) bool { return l.Endpoint == sub.Endpoint }) {
 			// Somebody else's, or ended: the page drops it in the browser.
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "known": false, "subscriptions": len(live)})
 			return

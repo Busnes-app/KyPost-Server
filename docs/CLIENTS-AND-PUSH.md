@@ -106,8 +106,9 @@ that browser is used before. On a self-hosted server a KyIdentity logout and the
 don't apply.
 
 Before each notification, to a browser or a phone, KyPost checks its recipient. Somebody
-deactivated gets none, and neither do the members of a suspended organisation, whose
-subscriptions stay for when it is active again, or a hosted phone past its sign-in.
+deactivated gets none, and neither does a hosted phone past its sign-in. While an organisation
+is suspended, or its status is too old or unreadable, its members get none either; their
+subscriptions stay.
 
 ### Why a paired device is refused
 

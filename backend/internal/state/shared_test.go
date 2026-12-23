@@ -239,6 +239,20 @@ func TestSharedStateDevices(t *testing.T) {
 	if err != nil || len(subs) != 1 || subs[0].Auth != "secret" || subs[0].SSOIssuer != "i" || subs[0].SSOClientID != "c" || subs[0].SSOSubject != "s" || subs[0].SSOSID != "sid" || subs[0].SSOIssuedAt != 7 {
 		t.Fatalf("subscriptions = %+v, %v", subs, err)
 	}
+	// Ending what was read spares what a later sign-in stored under the same endpoint.
+	must(t, a.EndNotificationSubscriptions(func(read state.NotificationSubscription) bool {
+		read.SSOSID, read.SSOIssuedAt = "later", 8
+		must(t, a.UpsertNotificationSubscription(read))
+		return true
+	}))
+	if subs, err := a.ListNotificationSubscriptionsStrict(); err != nil || len(subs) != 1 || subs[0].SSOSID != "later" {
+		t.Fatalf("subscriptions = %+v, %v; want the later sign-in's", subs, err)
+	}
+	must(t, a.EndNotificationSubscriptions(func(state.NotificationSubscription) bool { return true }))
+	if subs, _ := a.ListNotificationSubscriptionsStrict(); len(subs) != 0 {
+		t.Fatalf("subscriptions = %+v, want none", subs)
+	}
+	must(t, a.UpsertNotificationSubscription(state.NotificationSubscription{Endpoint: "https://push/1", Auth: "secret", P256DH: "k"}))
 	if n := e.Int(t, `SELECT count(*) FROM kypost_user_state.notifications WHERE auth LIKE 'kpps1:%'`); n != 1 {
 		t.Fatal("subscription auth not sealed at rest")
 	}

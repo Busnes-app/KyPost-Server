@@ -28,11 +28,15 @@ func hostedBrowser(t *testing.T, srv *Server, idp *ssotest.IdP, sub, sid, org st
 }
 
 // storeSubscription posts endpoint as the page of c's session does and returns the answer.
-func storeSubscription(t *testing.T, srv *Server, c *http.Cookie, endpoint string, refresh bool) map[string]any {
+func storeSubscription(t *testing.T, srv *Server, c *http.Cookie, endpoint string, renew bool) map[string]any {
 	t.Helper()
 	p256dh, auth := validWebPushKeys(t)
-	body, _ := json.Marshal(map[string]any{"endpoint": endpoint, "keys": map[string]string{"p256dh": p256dh, "auth": auth}, "refresh": refresh})
-	r := httptest.NewRequest(http.MethodPost, "/api/notifications/subscriptions", bytes.NewReader(body))
+	body, _ := json.Marshal(map[string]any{"endpoint": endpoint, "keys": map[string]string{"p256dh": p256dh, "auth": auth}})
+	path := "/api/notifications/subscriptions"
+	if renew {
+		path += "/renew"
+	}
+	r := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
 	r.AddCookie(c)
 	r.Header.Set("X-CSRF-Token", sessionOfCookie(t, srv, c).CSRFToken)
 	rec := httptest.NewRecorder()

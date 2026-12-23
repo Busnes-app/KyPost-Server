@@ -53,3 +53,36 @@ func TestHostedPushSubscriptionEnds(t *testing.T) {
 		t.Fatalf("stored sign-in: %+v %v", subs, err)
 	}
 }
+
+// Ending a subscription removes the one that was read, not one a later sign-in stored under
+// the same endpoint meanwhile.
+func TestEndingASubscriptionSparesALaterSignIn(t *testing.T) {
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	sub := NotificationSubscription{Endpoint: "https://push/1", SSOSubject: "alice", SSOSID: "old", SSOIssuedAt: 1}
+	if err := s.UpsertNotificationSubscription(sub); err != nil {
+		t.Fatal(err)
+	}
+	renew := func(read NotificationSubscription) bool {
+		read.SSOSID, read.SSOIssuedAt = "new", 2
+		if err := s.UpsertNotificationSubscription(read); err != nil {
+			t.Error(err)
+		}
+		return true
+	}
+	if err := s.EndNotificationSubscriptions(renew); err != nil {
+		t.Fatal(err)
+	}
+	if subs, err := s.ListNotificationSubscriptionsStrict(); err != nil || len(subs) != 1 || subs[0].SSOSID != "new" {
+		t.Fatalf("left %+v (%v), want the later sign-in's", subs, err)
+	}
+	if err := s.EndNotificationSubscriptions(func(NotificationSubscription) bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	if subs, _ := s.ListNotificationSubscriptionsStrict(); len(subs) != 0 {
+		t.Fatalf("left %+v", subs)
+	}
+}

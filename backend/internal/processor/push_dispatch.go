@@ -65,8 +65,8 @@ const pushFanoutBudget = 60 * time.Second
 // ctx bounds the whole fanout (further capped at pushFanoutBudget) and carries
 // cancellation, so a shutdown does not have to wait out a hung push service.
 //
-// keep, when not nil, is asked before each one after the
-// first: false stops the fanout and leaves the rest open.
+// keep, when not nil, is asked before each one: false stops the fanout and
+// leaves the rest open.
 func SendWebPushTo(ctx context.Context, store *state.Store, subs []state.NotificationSubscription, publicKey, privateKeyPath string, ttlSeconds int, payloadBytes []byte, keep func() bool) (WebPushOutcome, error) {
 	if len(subs) == 0 {
 		return WebPushOutcome{}, nil
@@ -112,7 +112,7 @@ func SendWebPushTo(ctx context.Context, store *state.Store, subs []state.Notific
 		// failed because that is what they are — the notification did not
 		// reach them — and reporting them any other way would make an
 		// abandoned fanout look like a complete one.
-		if ctx.Err() != nil || i > 0 && keep != nil && !keep() {
+		if ctx.Err() != nil || keep != nil && !keep() {
 			failed += len(subs) - i
 			for _, rest := range subs[i:] {
 				open = append(open, WebPushKey(rest.Endpoint))
@@ -301,6 +301,9 @@ func SendNativePushToDevices(ctx context.Context, dispatcher *NativePushDispatch
 		if id := strings.TrimSpace(d.DeviceID); id != "" {
 			deviceIDs = append(deviceIDs, id)
 		}
+	}
+	if message.Keep != nil && !message.Keep() { // before the queue, which is a delivery too
+		return NativePushOutcome{Devices: len(devices), Failed: len(devices), Open: deviceIDs}, nil
 	}
 	queueErr := store.EnqueuePullNotification(state.PullNotification{Title: message.Title, Body: message.Body, Data: message.Data, DeviceIDs: deviceIDs, Since: message.Since})
 	if store.NativeDeliveryMode() == state.DeliveryModePull {

@@ -12,7 +12,7 @@ import {
 import type { LabelsResponse } from "../../pages/config/settings";
 import { ContentPreviewWarningDialog } from "../../components/ContentPreviewWarningDialog";
 import { APP_NAME } from "../../brand";
-import { dropPushSubscription, storePushSubscription } from "../../lib/browserPush";
+import { dropPushSubscription, ownPushSubscription, storePushSubscription } from "../../lib/browserPush";
 
 // cfg and labelsFromImap looked like candidates to share with ConfigPage
 // (the admin-only Labels tab and EmailServer's post-save refresh both touch
@@ -107,7 +107,7 @@ export function NotificationPrefs() {
     const readyRegistration = await navigator.serviceWorker.ready;
     const target = readyRegistration ?? registration;
 
-    let subscription = await target.pushManager.getSubscription();
+    let subscription = await ownPushSubscription(target.pushManager);
     if (!subscription) {
       subscription = await target.pushManager.subscribe({
         userVisibleOnly: true,

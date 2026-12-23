@@ -1207,7 +1207,7 @@ func (s *Store) LiveNotificationSubscriptions(hosted bool, now time.Time) ([]Not
 		if now.Before(end) {
 			return false
 		}
-		_, _ = s.RemoveNotificationSubscription(sub.Endpoint) // else the next listing does
+		_ = s.endNotificationSubscription(sub) // else the next listing does
 		return true
 	}), nil
 }
@@ -1222,11 +1222,24 @@ func (s *Store) EndNotificationSubscriptions(match func(NotificationSubscription
 		if !match(sub) {
 			continue
 		}
-		if _, err := s.RemoveNotificationSubscription(sub.Endpoint); err != nil {
+		if err := s.endNotificationSubscription(sub); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// endNotificationSubscription removes sub only while it still belongs to the sign-in it was
+// read with: a later sign-in may have stored the same endpoint since.
+func (s *Store) endNotificationSubscription(sub NotificationSubscription) error {
+	args := []any{sub.Endpoint, sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject, sub.SSOSID, sub.SSOIssuedAt, sub.UpdatedAt}
+	if s.shared != nil {
+		_, err := s.exec(sharedEndSubscription, args...)
+		return err
+	}
+	_, err := s.db.Exec(`DELETE FROM notifications WHERE endpoint = ? AND sso_issuer = ? AND sso_client_id = ?
+		AND sso_subject = ? AND sso_sid = ? AND sso_issued_at = ? AND updated_at = ?`, args...)
+	return err
 }
 
 func (s *Store) ListNotificationSubscriptionsStrict() ([]NotificationSubscription, error) {
