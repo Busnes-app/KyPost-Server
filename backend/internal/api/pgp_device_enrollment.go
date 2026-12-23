@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -146,7 +147,7 @@ func (s *Server) handlePGPDeviceEnvelope(w http.ResponseWriter, r *http.Request)
 // maxEnrollmentStateBytes bounds the state report. The body is a boolean and
 // at most three short fields; this is generous headroom and keeps an unbounded
 // read off a device credential.
-const maxEnrollmentStateBytes = 1 << 10
+const maxEnrollmentStateBytes = 16 << 10 // an armored v6 signature alone is about 5 KiB
 
 // handlePGPDeviceEnrollmentState records the calling device's own answer to
 // "can I still open my local envelope", and, for a device that just imported
@@ -187,6 +188,7 @@ func (s *Server) handlePGPDeviceEnrollmentState(w http.ResponseWriter, r *http.R
 		MaterialGeneration *uint64  `json:"materialGeneration"`
 		Fingerprint        string   `json:"fingerprint"`
 		OpenPGP            []string `json:"openpgp"`
+		Proof              string   `json:"proof"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxEnrollmentStateBytes))
 	if err := decoder.Decode(&req); err != nil {
@@ -274,6 +276,31 @@ func (s *Server) handlePGPDeviceEnrollmentState(w http.ResponseWriter, r *http.R
 			http.Error(w, "could not store the enrollment state", http.StatusInternalServerError)
 			return
 		}
+		if !confirmed && confirmsSignInKeys(device, u, req.EnvelopeVersion, caps, req.Proof) {
+			confirmed, err = store.ConfirmNativeSignInKeys(device.DeviceID, state.DeviceEnrollment{Version: req.EnvelopeVersion, Generation: *req.MaterialGeneration, Fingerprint: u.PGPFingerprint}, caps)
+			if err != nil {
+				http.Error(w, "could not store the enrollment state", http.StatusInternalServerError)
+				return
+			}
+		}
+	}
+	if confirmed {
+		if enrollmentConfirmedHook != nil {
+			enrollmentConfirmedHook()
+		}
+		// The account may have moved on meanwhile. The record then names what it was, which counts
+		// as behind everywhere; only the answer must not say otherwise.
+		now, err := s.users.Get(userID)
+		if err != nil {
+			http.Error(w, "user unavailable", http.StatusInternalServerError)
+			return
+		}
+		if !sameMaterial(u, now) {
+			u, confirmed, generation = now, false, 0
+			if now.PGPKeyring != nil {
+				generation = now.PGPKeyring.MaterialGeneration
+			}
+		}
 	}
 	if !confirmed {
 		writeJSON(w, http.StatusConflict, map[string]any{
@@ -287,4 +314,36 @@ func (s *Server) handlePGPDeviceEnrollmentState(w http.ResponseWriter, r *http.R
 	s.logger.Info("pgp enrollment acknowledged", "user_id", userID, "device_id", device.DeviceID,
 		"version", strconv.Itoa(req.EnvelopeVersion), "generation", strconv.FormatUint(generation, 10))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// enrollmentConfirmedHook is a test seam: after the write, before the answer.
+var enrollmentConfirmedHook func()
+
+func sameMaterial(a, b users.User) bool {
+	if (a.PGPKeyring == nil) != (b.PGPKeyring == nil) {
+		return false
+	}
+	return strings.EqualFold(a.PGPFingerprint, b.PGPFingerprint) && a.PGPPublicKeyV6 == b.PGPPublicKeyV6 &&
+		(a.PGPKeyring == nil || a.PGPKeyring.MaterialGeneration == b.PGPKeyring.MaterialGeneration)
+}
+
+// signInKeysMessage is what a phone signs with the account's v6 key to show it holds the ring.
+// It names the phone and the ring, so a signature is worth nothing for any other.
+func signInKeysMessage(deviceID string, generation uint64, fingerprint string) []byte {
+	return []byte("kypost-signin-keys/v1\n" + deviceID + "\n" + strconv.FormatUint(generation, 10) + "\n" + strings.ToUpper(fingerprint))
+}
+
+// confirmsSignInKeys is the one exception to "an acknowledgement never creates a delivery". An
+// iPhone's native sign-in hands it the key that opens the account's own keyring/1 copy, and a phone
+// of either kind may have made the keys with its setup token, so it has the whole ring without a
+// sealing. Any other Android phone has none before a delivery. Nobody sent it anything, so its word is not enough:
+// confirming also opens the device's PGP sends (requireCurrentGeneration), and a stolen device
+// credential must not. It signs with the v6 key instead. The store refuses a phone it did not
+// mark; only a v4+v6 ring held by an app that can use both counts.
+func confirmsSignInKeys(device state.NativeDevice, u users.User, version int, caps []string, proof string) bool {
+	return (device.Platform == "ios" || device.NativeSignIn != state.NativeSignInNoKeys) && version == 6 &&
+		slices.Contains(caps, "v6") && slices.Contains(caps, "rfc9980") &&
+		u.PGPKeyring != nil && u.PGPKeyring.Version == 2 && u.PGPProtection() == users.PGPProtectionClient &&
+		keyringEnvelopeOK(u.PGPPrivateKeyWrapped) &&
+		pgpmail.SignedBy(u.PGPPublicKeyV6, signInKeysMessage(device.DeviceID, u.PGPKeyring.MaterialGeneration, u.PGPFingerprint), []byte(proof))
 }
