@@ -24,7 +24,7 @@ try {
       const compose = page.getByRole('dialog', { name: 'New message' });
       await expect(compose).toBeVisible();
       await compose.getByRole('combobox').first().fill('outside@external.test');
-      await compose.getByRole('combobox').first().press('Enter');
+      await compose.getByRole('combobox').first().press(',');
       await compose.getByPlaceholder('Subject', { exact: true }).fill('Retained payment draft');
       await compose.locator('.ql-editor').fill('Synthetic unsent body, retained after refusal.');
       const answer = page.waitForResponse(response => response.url().endsWith('/api/mail/send-pgp') && response.request().method() === 'POST');

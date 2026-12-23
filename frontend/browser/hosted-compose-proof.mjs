@@ -26,7 +26,8 @@ try {
     const add = async (name, address) => {
       const field = compose.getByRole('combobox', { name: `${name} recipients`, exact: true });
       await field.fill(address);
-      await field.press('Enter');
+      await field.press(','); // adds what was typed; Enter only takes a suggestion
+      await expect(compose.getByRole('button', { name: `Remove ${address}` })).toBeVisible();
     };
     await add('To', input.To);
     await expect(compose.getByText(`Encrypted for: ${input.To}.`, { exact: true })).toBeVisible();

@@ -61,6 +61,17 @@ describe("ComposeWindow New meeting", () => {
     expect(show({ ...mixed, composeSendLinkForKeyless: true })).toContain("Encrypted for: a@x.test, b@x.test. One-time link for: c@y.test.");
     expect(show({ composeCopies: { encrypted: [], readable: ["c@y.test"] } })).toContain("Not end-to-end encrypted. Readable copy for: c@y.test.");
     expect(show({ composeCopies: { encrypted: [], readable: [], problem: "Try again." } })).toContain("Try again.");
+    // Each chip says the same as the note.
+    const chip = (fields: Record<string, unknown>) => {
+      show({ composeRecipientTiers: { "bob@example.net": "none" }, ...fields });
+      return document.querySelector(".compose-token-pill-badge")?.textContent ?? "";
+    };
+    const bob = ["bob@example.net"];
+    expect(chip({ composeCopies: { encrypted: bob, readable: [] } })).toContain("encrypted");
+    expect(chip({ composeCopies: { encrypted: [], readable: bob } })).toBe("readable copy");
+    expect(chip({ composeCopies: { encrypted: [], readable: bob }, composeSendLinkForKeyless: true })).toBe("one-time link");
+    expect(chip({ composeCopies: { encrypted: [], readable: [], broken: bob } })).toContain("can't be used");
+    expect(chip({ composeCopies: null })).toBe("");
     // A message that can't go to all of them: who, why, and the way out.
     const splitCompose = vi.fn();
     const stuck = show({ ...mixed, composeCannotMix: true, composeCanSplit: true, splitCompose });

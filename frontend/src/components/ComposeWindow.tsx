@@ -52,6 +52,12 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
     closeComposeWindow, closeComposeAnyway, trashComposeDraft, sendComposeEmail, saveComposeDraft, drive,
     composeHolds, cancelHeldSend, dismissHeldSend
   } = compose;
+  // On a hosted server a chip says what that person gets, not how their key was found.
+  const copyLabels = composeHosted === true ? Object.fromEntries([
+    ...(composeCopies?.encrypted ?? []).map((a) => [a.toLowerCase(), "🔒 encrypted"]),
+    ...(composeCopies?.readable ?? []).map((a) => [a.toLowerCase(), composeSendLinkForKeyless ? "one-time link" : "readable copy"]),
+    ...(composeCopies?.broken ?? []).map((a) => [a.toLowerCase(), "⚠️ key can't be used"])
+  ]) as Record<string, string> : undefined;
   const uploading = drive.driveUploads.length > 0;
   const [contactPickerOpen, setContactPickerOpen] = useState(false);
   const [scheduleOpen, setScheduleOpen] = useState(false);
@@ -222,6 +228,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                   onAddToken={(token) => addTokenToField("to", token)}
                   onRemoveToken={(index) => setComposeTo((prev) => ({ ...prev, tokens: prev.tokens.filter((_, i) => i !== index) }))}
                   tiers={composeRecipientTiers}
+                  labels={copyLabels}
                 />
               </div>
               <div className="compose-field-row">
@@ -233,6 +240,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                   onAddToken={(token) => addTokenToField("cc", token)}
                   onRemoveToken={(index) => setComposeCc((prev) => ({ ...prev, tokens: prev.tokens.filter((_, i) => i !== index) }))}
                   tiers={composeRecipientTiers}
+                  labels={copyLabels}
                 />
               </div>
               <div className="compose-field-row">
@@ -244,6 +252,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                   onAddToken={(token) => addTokenToField("bcc", token)}
                   onRemoveToken={(index) => setComposeBcc((prev) => ({ ...prev, tokens: prev.tokens.filter((_, i) => i !== index) }))}
                   tiers={composeRecipientTiers}
+                  labels={copyLabels}
                 />
               </div>
               <label className="compose-field-row">
