@@ -13,6 +13,8 @@ import {
 } from "../../api/client";
 
 type Status = {
+  /** Why this server makes no capsules (a multi-tenant server). */
+  off?: string;
   keyId?: string;
   threshold?: number;
   totalShares?: number;
@@ -216,6 +218,30 @@ export function Backup() {
         ) : (
           <p role="status">Loading backup status…</p>
         )}
+      </div>
+    );
+  }
+  const activity = (
+    <details className="backup-details">
+      <summary>Recent backup activity</summary>
+      <ul>
+        {status.recent.map((row) => (
+          <li key={row.id}>
+            {row.at} — {row.action}: {row.outcome} {row.target}
+            {activityError(row.details) && (
+              <p>{activityError(row.details)}</p>
+            )}
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+  if (status.off) {
+    return (
+      <div className="config-section backup-section">
+        <h3 ref={heading} tabIndex={-1}>Sealed backups</h3>
+        <p>{status.off}</p>
+        {activity}
       </div>
     );
   }
@@ -488,19 +514,7 @@ export function Backup() {
       {busy && (
         <p role="status">Working. A backup upload can take up to 16 minutes.</p>
       )}
-      <details className="backup-details">
-        <summary>Recent backup activity</summary>
-        <ul>
-          {status.recent.map((row) => (
-            <li key={row.id}>
-              {row.at} — {row.action}: {row.outcome} {row.target}
-              {activityError(row.details) && (
-                <p>{activityError(row.details)}</p>
-              )}
-            </li>
-          ))}
-        </ul>
-      </details>
+      {activity}
     </div>
   );
 }
