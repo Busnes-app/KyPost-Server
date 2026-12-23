@@ -230,6 +230,40 @@ func TestMembersGetEncryptedMailOnly(t *testing.T) {
 	}
 }
 
+// A refusal tells who has a key, so it counts as a lookup does: past the limits it names nobody.
+func TestRefusalsCountAsLookups(t *testing.T) {
+	fx := newRuleFixture(t)
+	b, bUser := fx.equip(fx.b)
+	plain := func(address string) *httptest.ResponseRecorder {
+		return fx.call(fx.a, http.MethodPost, "/api/mail/send", `{"to":"`+address+`","subject":"s","body":"b"}`, nil)
+	}
+	apps := func(address string) *httptest.ResponseRecorder {
+		return fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(address, fx.readable(address))}})
+	}
+	refusedFor(t, "before the limit", plain("first@example.test"), true, "first@example.test")
+	addresses := make([]string, 49)
+	for i := range addresses {
+		addresses[i] = fmt.Sprintf("nobody%d@example.test", i)
+	}
+	if w := postKeys(fx.srv, fx.a.ID, "check", string(must1(json.Marshal(map[string]any{"addresses": addresses})))); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body)
+	}
+	// The refusal above was the fiftieth.
+	for name, send := range map[string]func(string) *httptest.ResponseRecorder{"send": plain, "send-pgp": apps} {
+		before, address := fx.pending(), "new-"+name+"@example.test"
+		w := send(address)
+		if w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), `"key_lookup_limit"`) || strings.Contains(w.Body.String(), "@") || !slices.Equal(fx.pending(), before) {
+			t.Errorf("%s past the limit: %d %s", name, w.Code, w.Body)
+		}
+		refusedFor(t, name+" to a known address", send("first@example.test"), name == "send", "first@example.test")
+		refusedFor(t, name+" to someone with a key", send(b), name == "send", b)
+	}
+	before := fx.pending()
+	if w := fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(b, fx.sealed(b, bUser.PGPPublicKey))}}); fx.queued(w, before) == nil {
+		t.Errorf("encrypted mail past the limit: %d %s", w.Code, w.Body)
+	}
+}
+
 // The copies a client asks to keep are encrypted too.
 func TestKeptCopiesAreEncrypted(t *testing.T) {
 	fx := newRuleFixture(t)

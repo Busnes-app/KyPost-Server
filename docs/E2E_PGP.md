@@ -1356,12 +1356,14 @@ Self-hosted servers have no such rule.
 
 - **Who counts:** every address on the server's own mail domains, in any organisation, by
   the same classification as the key lookup. Masked addresses and shared mailboxes have no
-  key yet. The sender's contacts and lookup allowance play no part.
+  key yet. The sender's contacts play no part.
 - **No key:** the refusal lists these addresses in `noKey` as well. It doesn't say why
   (setup not finished, masked, shared, switched off, no such address), because the lookup
-  doesn't either: a masked address must look like any other.
+  doesn't either: a masked address must look like any other. A refusal tells who has a key,
+  so its addresses count towards the sender's lookup limits; past them the answer is
+  `429 key_lookup_limit` and names nobody. Addresses already looked up that day are free.
 - **Where:** `requireMemberEncryption` (`api/member_encryption.go`) runs in both send
-  routes, before anything is charged or stored, and in `NativeOutbound.queue`, which
+  routes, before the sending quota is charged or anything is stored, and in `NativeOutbound.queue`, which
   every native message passes. There, `CheckEncryption` missing for an account in an
   organisation refuses the message, so a new caller can't leave it out.
 - **What is checked:** the message holds nothing but ciphertext and its envelope says
