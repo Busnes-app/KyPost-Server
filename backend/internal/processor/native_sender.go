@@ -53,9 +53,6 @@ type NativePushMessage struct {
 	// Org is the account's org, for the direct FCM per-org limit; empty in single mode.
 	// It is never sent.
 	Org string
-	// account is the subscriber ID of the account the message is for, set by
-	// SendNativePushToDevices. Send names it to FCM devices.
-	account string
 	// Since marks a repeat (state.PullNotification.Since), and Keep, when set,
 	// is asked before each device and each request: false stops the fanout and
 	// leaves the rest open. Neither is sent.
@@ -650,27 +647,29 @@ func pushTransport(device state.NativeDevice) string {
 }
 
 const (
-	// subscriberField names the account a push is for, in its data.
-	subscriberField = "subscriberId"
+	// deviceField names the paired device a push is for, in its data.
+	deviceField = "deviceId"
 	// fcmMaxData is FCM's limit on a message's data, keys and values together.
 	fcmMaxData = 4096
 )
 
-// namingAccount returns data with the account it is for. Firebase can hold a push for a phone
-// that has another account by the time it arrives; the app drops one that names the wrong one.
-// data itself stays as it is, since the pull queue has it too. A push that only this would make
-// too long for FCM goes without, and is shown as one from an older server.
-func namingAccount(data map[string]string, account string) map[string]string {
-	size := len(subscriberField) + len(account)
+// namingDevice returns data with the paired device it is for. Firebase can hold a push for a
+// phone that is paired with another account by the time it arrives, under another ID; the app
+// drops one that names the wrong ID. Not the account's own ID, which would let the relay and
+// Google link its phones. data itself stays as it is: the other devices and the pull queue have
+// it too. A push that only this would make too long for FCM goes without, and is shown as one
+// from an older server.
+func namingDevice(data map[string]string, deviceID string) map[string]string {
+	size := len(deviceField) + len(deviceID)
 	for k, v := range data {
 		size += len(k) + len(v)
 	}
-	if account == "" || size > fcmMaxData {
+	if deviceID == "" || size > fcmMaxData {
 		return data
 	}
 	named := make(map[string]string, len(data)+1)
 	maps.Copy(named, data)
-	named[subscriberField] = account
+	named[deviceField] = deviceID
 	return named
 }
 
@@ -707,7 +706,7 @@ func (d *NativePushDispatcher) Send(ctx context.Context, device state.NativeDevi
 	// Only here: UnifiedPush encrypts to the keys of one registration, so a phone that has
 	// another account by then can't read the message, and Apple's apps don't look.
 	if pushTransport(device) == "fcm" {
-		message.Data = namingAccount(message.Data, message.account)
+		message.Data = namingDevice(message.Data, strings.TrimSpace(device.DeviceID))
 	}
 	return sender.Send(ctx, device, message)
 }

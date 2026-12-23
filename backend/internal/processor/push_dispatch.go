@@ -324,8 +324,6 @@ func SendNativePushToDevices(ctx context.Context, dispatcher *NativePushDispatch
 		return NativePushOutcome{Devices: len(devices), Sent: 1, Queued: true}, nil
 	}
 
-	message.account = store.SubscriberID()
-
 	// The whole fanout, not each device: three attempts at nativePushSendTimeout
 	// apiece, times every paired device, is otherwise the bound. See
 	// pushFanoutBudget.

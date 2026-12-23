@@ -182,12 +182,12 @@ Two things are worth knowing before you rely on it:
 
 Self-hosters need no Firebase account and no Apple Developer account. You never recompile the app.
 
-### The account a push is for
+### The phone a push is for
 
-An Android push through Firebase carries `subscriberId` in its `data`: the opaque
-subscriber ID the phone got when it was paired. Firebase can deliver a push after
-the phone was paired with another account, and the app drops one that doesn't name
-its own. A push without the field is shown, so older servers keep working. It is
+An Android push through Firebase carries `deviceId` in its `data`: the opaque ID
+the phone got when it was paired. Firebase can deliver a push after the phone was
+paired with another account, where it has another ID, and the app drops one that
+doesn't name its own. A push without the field is shown, so older servers keep working. It is
 left out when it would make the message longer than Firebase allows (4096 bytes of
 `data`). App Pull, UnifiedPush and Apple pushes don't carry it.
 
@@ -207,7 +207,7 @@ account in the Firebase project the app is built against.
 - `PUSH_RELAY_URL` must then be empty: the server refuses to start with both.
   iPhone and Mac pushes still go through `APNS_RELAY_URL` when it is set.
 - The server sends what the relay sends: a data-only, high-priority FCM v1
-  message with the same `data`, the account's `subscriberId` included. Each replica signs an RS256 token request with
+  message with the same `data`, the phone's `deviceId` included. Each replica signs an RS256 token request with
   the messaging scope only and caches the access token until five minutes before
   it expires. A `404 UNREGISTERED` from FCM removes the device, as the relay's
   `410` does.
