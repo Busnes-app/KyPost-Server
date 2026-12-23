@@ -369,3 +369,11 @@ func KindsForTest() []Kind {
 	defer kindsMu.Unlock()
 	return slices.SortedFunc(maps.Values(kinds), func(a, b Kind) int { return strings.Compare(a.Name, b.Name) })
 }
+
+// KnowFixedDDLForTest makes digest one that an earlier release ran on schema, until the test
+// ends.
+func KnowFixedDDLForTest(t testing.TB, schema, digest string) {
+	was := fixedDDL
+	fixedDDL = schema + " " + digest + "\n" + was
+	t.Cleanup(func() { fixedDDL = was })
+}
