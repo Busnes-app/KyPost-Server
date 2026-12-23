@@ -174,8 +174,8 @@ const (
 	NativeSignInNone NativeSignInKeys = 0
 	// NativeSignInNoKeys has no mail keys yet, so it holds nothing back (PGPV6Ready).
 	NativeSignInNoKeys NativeSignInKeys = 1
-	// NativeSignInOwnKeys got its mail keys with the sign-in and confirmed them; after a key
-	// change it fetches and confirms them again itself.
+	// NativeSignInOwnKeys got its mail keys without a delivery and proved them; after a key
+	// change it fetches and proves them again itself.
 	NativeSignInOwnKeys NativeSignInKeys = 2
 	// NativeSignInMayHoldKeys has been handed a copy it can open, or made the keys itself, and has
 	// not confirmed. It counts like NativeSignInNone, so a key change cannot leave it behind unseen.
@@ -1931,11 +1931,20 @@ func (s *Store) ConfirmNativeDeviceEnrollment(deviceID string, e DeviceEnrollmen
 	return n == 1, err
 }
 
-// NativeSignInMayHoldKeys moves a phone from "no keys" to "may hold them". Call it before the keys
-// leave the server. Every other value stays.
-func (s *Store) NativeSignInMayHoldKeys(deviceID string) error {
-	_, err := s.run(`UPDATE native_devices SET native_signin = 3, updated_at = ? WHERE device_id = ? AND native_signin = 1`,
+// NativeSignInMayHoldKeys moves a phone from "no keys" to "may hold them" and reports whether it
+// did. Call it before the keys leave the server, or before a write that makes them. Every other
+// value stays.
+func (s *Store) NativeSignInMayHoldKeys(deviceID string) (bool, error) {
+	n, err := s.run(`UPDATE native_devices SET native_signin = 3, updated_at = ? WHERE device_id = ? AND native_signin = 1`,
 		sharedMayHoldSignInKeys, time.Now().UTC().Format(time.RFC3339), strings.TrimSpace(deviceID))
+	return n == 1, err
+}
+
+// NativeSignInMadeNoKeys takes a move by NativeSignInMayHoldKeys back: the write it was for failed.
+// Only the caller that made the move may do so.
+func (s *Store) NativeSignInMadeNoKeys(deviceID string) error {
+	_, err := s.run(`UPDATE native_devices SET native_signin = 1, updated_at = ? WHERE device_id = ? AND native_signin = 3 AND enrolled_version = 0`,
+		sharedMadeNoSignInKeys, time.Now().UTC().Format(time.RFC3339), strings.TrimSpace(deviceID))
 	return err
 }
 

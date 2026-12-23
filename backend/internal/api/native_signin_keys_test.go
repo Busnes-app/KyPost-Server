@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -92,14 +93,17 @@ func TestIPhoneConfirmsItsSignInKeys(t *testing.T) {
 	const path = "/api/pgp/device/enrollment-state"
 	for name, tc := range map[string]struct {
 		platform, wrapped string
-		paired            bool
+		paired, madeKeys  bool
 		signs             string // the phone and ring its proof names, if not its own
 		generation        uint64
 		change            func(body map[string]any)
 		want              int
 	}{
-		"confirms":         {want: http.StatusOK},
-		"android":          {platform: "android", want: http.StatusConflict},
+		"confirms":                   {want: http.StatusOK},
+		"android":                    {platform: "android", want: http.StatusConflict},
+		"android that made the keys": {platform: "android", madeKeys: true, want: http.StatusOK},
+		"and proves nothing": {platform: "android", madeKeys: true, change: func(b map[string]any) { delete(b, "proof") },
+			want: http.StatusConflict},
 		"password copy":    {wrapped: `{"v":2,"password":"ring"}`, want: http.StatusConflict},
 		"broken copy":      {wrapped: keyringEnvelopePrefix + "AQ==", want: http.StatusConflict},
 		"paired by QR":     {paired: true, want: http.StatusConflict},
@@ -143,6 +147,16 @@ func TestIPhoneConfirmsItsSignInKeys(t *testing.T) {
 				if err := store.UpsertNativeDeviceByID(d); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if tc.madeKeys {
+				store, err := srv.userStore(u.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if moved, err := store.NativeSignInMayHoldKeys("phone"); err != nil || !moved {
+					t.Fatal(moved, err)
+				}
+				expectV6Ready(t, srv, u.ID, false)
 			}
 			before := deviceByID(t, srv, u.ID, "phone")
 			body := signInAck(t, u, sign)
@@ -188,6 +202,63 @@ func TestIPhoneConfirmsItsSignInKeys(t *testing.T) {
 				t.Fatal("re-opened its own gate", rec.Code, rec.Body.String())
 			}
 			expectV6Ready(t, srv, u.ID, false)
+		})
+	}
+}
+
+// A phone counts as a holder of the keys it makes from before the write; a write that changed
+// nothing leaves it as it was.
+func TestAPhoneThatMakesTheKeys(t *testing.T) {
+	failed := errors.New("write failed")
+	for name, tc := range map[string]struct {
+		changes, fails, already bool // the write changes the account, reports an error, the phone was at 3
+		meanwhile               bool // another failed write takes the note back during this one
+		want                    state.NativeSignInKeys
+	}{
+		"written":                     {changes: true, want: state.NativeSignInMayHoldKeys},
+		"written beside a failed one": {changes: true, meanwhile: true, want: state.NativeSignInMayHoldKeys},
+		"failed":                      {fails: true, want: state.NativeSignInNoKeys},
+		"failed after it was written": {changes: true, fails: true, want: state.NativeSignInMayHoldKeys},
+		"failed, but it held keys":    {fails: true, already: true, want: state.NativeSignInMayHoldKeys},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newTestServer(t)
+			u, _ := signInRing(t, srv, keyringEnvelope())
+			signInPhone(t, srv, u.ID, "phone", "android")
+			store, err := srv.userStore(u.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.already {
+				if _, err := store.NativeSignInMayHoldKeys("phone"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := httptest.NewRequest(http.MethodPost, "/", nil)
+			r = r.WithContext(context.WithValue(r.Context(), nativeSetupDeviceKey{}, "phone"))
+			_, err = srv.writeAccountKeys(r, u, func() (users.User, error) {
+				if d := deviceByID(t, srv, u.ID, "phone"); d.NativeSignIn != state.NativeSignInMayHoldKeys {
+					t.Fatalf("native_signin = %d during the write", d.NativeSignIn)
+				}
+				if tc.meanwhile {
+					if err := store.NativeSignInMadeNoKeys("phone"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.changes {
+					growRing(t, srv, u)
+				}
+				if tc.fails {
+					return users.User{}, failed
+				}
+				return u, nil
+			})
+			if tc.fails != errors.Is(err, failed) {
+				t.Fatal(err)
+			}
+			if d := deviceByID(t, srv, u.ID, "phone"); d.NativeSignIn != tc.want {
+				t.Fatalf("native_signin = %d, want %d", d.NativeSignIn, tc.want)
+			}
 		})
 	}
 }

@@ -84,6 +84,9 @@ var nativeCallbackCSP = func() string {
 
 type nativeSetupTokenKey struct{}
 
+// nativeSetupDeviceKey names the phone whose setup token this request carries.
+type nativeSetupDeviceKey struct{}
+
 func nativeSetupTokenFromContext(r *http.Request) (string, bool) {
 	tok, ok := r.Context().Value(nativeSetupTokenKey{}).(string)
 	return tok, ok && tok != ""
@@ -917,13 +920,6 @@ func (s *Server) withNativeSetupAuth(nativeHandler, cookieHandler http.HandlerFu
 		if !s.meterAccountWrite(w, r, u.ID) {
 			return
 		}
-		// The key routes: a phone that makes the account's keys holds them.
-		if strings.HasPrefix(r.URL.Path, "/api/pgp/") {
-			if err := store.NativeSignInMayHoldKeys(dev.DeviceID); err != nil {
-				writeUnavailable(w)
-				return
-			}
-		}
 		ac := AuthContext{
 			NativeSendEpoch: u.NativeSendEpoch,
 			UserID:          u.ID,
@@ -933,6 +929,7 @@ func (s *Server) withNativeSetupAuth(nativeHandler, cookieHandler http.HandlerFu
 			SSOSession:      sess.SSOKySignOn,
 		}
 		ctx := context.WithValue(withAuthContext(r.Context(), ac), nativeSetupTokenKey{}, tok)
+		ctx = context.WithValue(ctx, nativeSetupDeviceKey{}, dev.DeviceID)
 		nativeHandler(w, r.WithContext(ctx))
 	}
 }

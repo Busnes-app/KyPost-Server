@@ -782,6 +782,8 @@ const (
  WHERE org_id = $1 AND scope_id = $2 AND device_id = $8 AND native_signin IN (1, 2, 3) AND enrolled_generation <= $9`
 	sharedMayHoldSignInKeys = `UPDATE kypost_user_state.native_devices SET native_signin = 3, updated_at = $3
  WHERE org_id = $1 AND scope_id = $2 AND device_id = $4 AND native_signin = 1`
+	sharedMadeNoSignInKeys = `UPDATE kypost_user_state.native_devices SET native_signin = 1, updated_at = $3
+ WHERE org_id = $1 AND scope_id = $2 AND device_id = $4 AND native_signin = 3 AND enrolled_version = 0`
 	sharedForgetEnrollment = `UPDATE kypost_user_state.native_devices
  SET encryption_enrolled = 0, enrolled_version = 0, enrolled_generation = 0, enrolled_fingerprint = '',
      ` + removeCopy + `, updated_at = $3

@@ -1674,22 +1674,22 @@ never in an API response, and no request can set it directly.
 |---|---|---|
 | 0 | every other phone: paired, enrolled at any time, or written by an older server | counts |
 | 1 | signed in natively, no mail keys yet | left out |
-| 2 | iPhone that opened the account's own `keyring/1:` copy at sign-in and proved it | counts |
+| 2 | got the keys without a delivery and proved it | counts |
 | 3 | may hold keys nobody delivered, not proved yet | counts |
 
 | Event | Value |
 |---|---|
 | native sign-in adds the row | 1 |
 | the server is about to hand an iPhone the account's `keyring/1:` copy (`GET /api/pgp/bootstrap`, `GET /api/pgp/identity/wrapped`) | 1 to 3. Android opens no such copy and stays |
-| the phone writes the account's keys with its setup token | 1 to 3 |
+| the phone writes the account's keys with its setup token | 1 to 3 just before the write; back to 1 if the write failed and the account is unchanged |
 | browser delivers a sealing to the phone | 0; it confirms like any enrolled phone |
-| iPhone proves the current ring on `enrollment-state` | 1 or 3 to 2; 2 stays |
+| the phone proves the current ring on `enrollment-state` | 3 to 2; 2 stays. An iPhone also 1 to 2 |
 | owner removes the phone's copy | 0. An Android phone at 1 stays: it never had one |
 | a delivery record is cleared (key change, `encryptionEnrolled: false`) while the value is 1 | 0: an older server made that delivery |
 | pairing again: a new secret under the same ID, or a push token match | 0 |
 | any other key change or `encryptionEnrolled: false`; push address, codec report | unchanged |
 
-The iPhone's report counts only with a value other than 0, platform `ios`, envelope version 6,
+Such a report counts only at 2 or 3, or at 1 with platform `ios`. It needs envelope version 6,
 `v6` and `rfc9980` in the same request, the account's current generation and
 fingerprint, a v2 keyring, a stored password envelope framed as `keyring/1:`, and a
 `proof`: an armored detached signature by the account's v6 key over the UTF-8 bytes
@@ -1708,6 +1708,12 @@ before it expired or was revoked does not count.
 A phone at 2 or 3 holds new mail on the older key until it has proved the current ring. So the
 iPhone app sends its proof right after signing in and after every key change.
 
+An Android phone reaches 3 only by making the account's keys with its setup token. No released Android
+app does that: Android 0.6.1.1 and today's `main` use the token only for
+`POST /api/auth/sso/keyring-binding`, and get their keys from a browser. So no Android release sends a
+proof, and none needs to. **The first Android release that makes the keys itself must send the proof
+in the same change,** or the account stays on the older key until that phone is removed.
+
 #### Hard condition for switching native sign-in on
 
 **Never let a server without `native_signin` run while native sign-in is on.** Such a server clears
@@ -1715,28 +1721,73 @@ a delivery without moving a 1 to 0. New mail could then use a key that phone doe
 Android sign-in is on when `KY_ANDROID_ASSETLINKS_JSON` names a KyPost package.
 
 - **Before switching it on,** check both. Every running replica must have the same image, at or
-  after the version that added the column. And the column must exist; in the shared layout:
-
-  ```sql
-  SELECT count(*) FROM information_schema.columns
-   WHERE table_schema = 'kypost_user_state' AND table_name = 'native_devices' AND column_name = 'native_signin';
-  ```
-
-  The answer must be 1.
+  after the version that added the column. And the column must be there: see [Commands](#commands-for-native_signin).
 - **If it is already on,** switch it off before the first rollout of this version, or stop every
   replica for that upgrade. A rolling upgrade with it on breaks this condition.
 - **Before a rollback** to a version without the column, switch it off.
-- **After any time in which both versions ran,** or a rollback, stop the older servers and run this
-  once before switching it on again:
-
-  ```sql
-  UPDATE kypost_user_state.native_devices SET native_signin = 0 WHERE native_signin <> 0;
-  ```
-
-  Those phones then count until a browser delivers the keys to them, or they sign in again.
+- **After any time in which both versions ran,** or a rollback, stop the older servers and run the
+  repair below once before switching it on again. The phones then count until a browser delivers the
+  keys to them, or they sign in again.
 - **iPhones:** the start check enforces part of this. `KY_APPLE_APP_ID` joins the replica
   configuration record together with the column's name, so an older server with the same app ID
   refuses to start. A server without the setting is not refused, so the check above still applies.
+- **If `KY_APPLE_APP_ID` was set before the upgrade to this version,** the recorded value differs, and
+  every replica refuses to start and names that setting. That is expected. Stop every replica, run
+  [`accept-replica-config`](RUNNING.md) once with the new image, then start them. A rollback needs the
+  same step with the older image.
+
+#### Commands for native_signin
+
+A database has one of two layouts, and each has its own commands. Today's servers keep one schema per
+account; there `kypost_catalog.stores` lists the schemas. The shared tables are `kypost_user_state`.
+Run them with `psql`, with every replica stopped for the repair. With Compose that is
+`docker compose exec -T postgres psql -U kypost -d kypost -X -v ON_ERROR_STOP=1`; elsewhere use the
+role of `KYPOST_DATABASE_URL`. The shared tables need a superuser: any other role sees no rows and
+changes none, without an error.
+
+**One schema per account.** Check:
+
+```sql
+-- check, one schema per account
+SELECT count(*) FILTER (WHERE a.attname IS NOT NULL) AS with_column,
+       count(*) FILTER (WHERE a.attname IS NULL) AS without_column
+  FROM kypost_catalog.stores s
+  JOIN pg_namespace n ON n.nspname = s.schema
+  JOIN pg_class t ON t.relnamespace = n.oid AND t.relname = 'native_devices'
+  LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = 'native_signin' AND NOT a.attisdropped;
+```
+
+`with_column` must be more than 0. If it is 0, the new version has not run on this database. The server
+adds the column when it opens an account, before it reads or writes a phone there, so
+`without_column` only counts accounts that nobody has opened since.
+
+Repair. The query writes one `UPDATE` per account and `\gexec` runs them:
+
+```sql
+-- repair, one schema per account
+SELECT format('UPDATE %I.native_devices SET native_signin = 0 WHERE native_signin <> 0', s.schema)
+  FROM kypost_catalog.stores s
+  JOIN pg_namespace n ON n.nspname = s.schema
+  JOIN pg_class t ON t.relnamespace = n.oid AND t.relname = 'native_devices'
+  JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = 'native_signin' AND NOT a.attisdropped
+ ORDER BY s.schema
+\gexec
+```
+
+**Shared tables.** Check; the answer must be 1:
+
+```sql
+-- check, shared tables
+SELECT count(*) FROM pg_attribute
+ WHERE attrelid = to_regclass('kypost_user_state.native_devices') AND attname = 'native_signin' AND NOT attisdropped;
+```
+
+Repair:
+
+```sql
+-- repair, shared tables
+UPDATE kypost_user_state.native_devices SET native_signin = 0 WHERE native_signin <> 0;
+```
 
 ## Message protection in the web reader
 

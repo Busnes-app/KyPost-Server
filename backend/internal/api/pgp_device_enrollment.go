@@ -327,20 +327,21 @@ func sameMaterial(a, b users.User) bool {
 		(a.PGPKeyring == nil || a.PGPKeyring.MaterialGeneration == b.PGPKeyring.MaterialGeneration)
 }
 
-// signInKeysMessage is what an iPhone signs with the account's v6 key to show it holds the ring.
+// signInKeysMessage is what a phone signs with the account's v6 key to show it holds the ring.
 // It names the phone and the ring, so a signature is worth nothing for any other.
 func signInKeysMessage(deviceID string, generation uint64, fingerprint string) []byte {
 	return []byte("kypost-signin-keys/v1\n" + deviceID + "\n" + strconv.FormatUint(generation, 10) + "\n" + strings.ToUpper(fingerprint))
 }
 
 // confirmsSignInKeys is the one exception to "an acknowledgement never creates a delivery". An
-// iPhone's native sign-in hands it the key that opens the account's own keyring/1 copy, so it
-// has the whole ring without a sealing. Nobody sent it anything, so its word is not enough:
+// iPhone's native sign-in hands it the key that opens the account's own keyring/1 copy, and a phone
+// of either kind may have made the keys with its setup token, so it has the whole ring without a
+// sealing. Any other Android phone has none before a delivery. Nobody sent it anything, so its word is not enough:
 // confirming also opens the device's PGP sends (requireCurrentGeneration), and a stolen device
 // credential must not. It signs with the v6 key instead. The store refuses a phone it did not
 // mark; only a v4+v6 ring held by an app that can use both counts.
 func confirmsSignInKeys(device state.NativeDevice, u users.User, version int, caps []string, proof string) bool {
-	return device.Platform == "ios" && version == 6 &&
+	return (device.Platform == "ios" || device.NativeSignIn != state.NativeSignInNoKeys) && version == 6 &&
 		slices.Contains(caps, "v6") && slices.Contains(caps, "rfc9980") &&
 		u.PGPKeyring != nil && u.PGPKeyring.Version == 2 && u.PGPProtection() == users.PGPProtectionClient &&
 		keyringEnvelopeOK(u.PGPPrivateKeyWrapped) &&

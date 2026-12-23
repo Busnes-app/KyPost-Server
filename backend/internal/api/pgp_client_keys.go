@@ -33,7 +33,7 @@ func (s *Server) beforeServingWrappedKey(w http.ResponseWriter, ac AuthContext, 
 	}
 	d, ok, err := store.GetNativeDevice(ac.DeviceID)
 	if err == nil && ok && d.Platform == "ios" && d.NativeSignIn == state.NativeSignInNoKeys {
-		if err = store.NativeSignInMayHoldKeys(ac.DeviceID); err == nil {
+		if _, err = store.NativeSignInMayHoldKeys(ac.DeviceID); err == nil {
 			u, err = s.users.Get(ac.UserID)
 		}
 	}
@@ -42,6 +42,44 @@ func (s *Server) beforeServingWrappedKey(w http.ResponseWriter, ac AuthContext, 
 		return u, false
 	}
 	return u, true
+}
+
+// writeAccountKeys runs a write that gives the account new keys. A phone that makes them with its
+// setup token holds them without a delivery (state.NativeSignInMayHoldKeys). That is noted before
+// the write, so no answer in between leaves it uncounted, and taken back if nothing was written.
+// before is the account as the caller read it.
+func (s *Server) writeAccountKeys(r *http.Request, before users.User, write func() (users.User, error)) (users.User, error) {
+	deviceID, ok := r.Context().Value(nativeSetupDeviceKey{}).(string)
+	if !ok {
+		return write()
+	}
+	store, err := s.userStore(before.ID)
+	if err != nil {
+		return users.User{}, err
+	}
+	moved, err := store.NativeSignInMayHoldKeys(deviceID)
+	if err != nil {
+		return users.User{}, err
+	}
+	u, err := write()
+	if err == nil {
+		// Again: another write by the same phone may have failed meanwhile and taken the note back.
+		if _, err := store.NativeSignInMayHoldKeys(deviceID); err != nil {
+			s.logger.Error("a phone that made the account's keys could not be marked again", "user_id", u.ID, "device_id", deviceID, "error", err.Error())
+		}
+		return u, nil
+	}
+	if moved {
+		// An error does not always mean nothing was written. When in doubt the phone counts.
+		now, gerr := s.users.Get(before.ID)
+		if gerr == nil && now.PGPRevision == before.PGPRevision {
+			gerr = store.NativeSignInMadeNoKeys(deviceID)
+		}
+		if gerr != nil {
+			s.logger.Error("a phone stays marked as holding keys after a failed key write", "user_id", before.ID, "device_id", deviceID, "error", gerr.Error())
+		}
+	}
+	return u, err
 }
 
 // handlePGPWrappedKey returns the caller's own wrapped private key envelope
@@ -153,9 +191,11 @@ func (s *Server) handlePGPIdentityClient(w http.ResponseWriter, r *http.Request)
 	if source != "imported" {
 		source = "generated"
 	}
-	u, err := s.users.SetPGPIdentityClientProtected(
-		ac.UserID, info.Fingerprint, info.KeyID, info.ArmoredPublicKey,
-		wrapped, source, time.Now().UTC().Format(time.RFC3339), req.ExpectedRevision)
+	u, err := s.writeAccountKeys(r, cur, func() (users.User, error) {
+		return s.users.SetPGPIdentityClientProtected(
+			ac.UserID, info.Fingerprint, info.KeyID, info.ArmoredPublicKey,
+			wrapped, source, time.Now().UTC().Format(time.RFC3339), req.ExpectedRevision)
+	})
 	if err != nil {
 		writeUserStoreError(w, err)
 		return

@@ -322,6 +322,12 @@ func TestNativeStartAndExchangeFullFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	refused := nativeSetupRequest(srv, http.MethodPost, "/api/pgp/identity/client", ex.SetupToken, map[string]any{
+		"publicKey": "not a key", "wrapped": keyringEnvelope(), "source": "generated", "expectedRevision": 0,
+	})
+	if d := deviceByID(t, srv, u.ID, ex.DeviceID); refused.Code != http.StatusBadRequest || d.NativeSignIn != state.NativeSignInNoKeys {
+		t.Fatalf("refused key write: %d %s, native_signin = %d", refused.Code, refused.Body, d.NativeSignIn)
+	}
 	stage0 := nativeSetupRequest(srv, http.MethodPost, "/api/pgp/identity/client", ex.SetupToken, map[string]any{
 		"publicKey":        v4ID.ArmoredPublicKey,
 		"wrapped":          keyringEnvelope(),
@@ -343,7 +349,7 @@ func TestNativeStartAndExchangeFullFlow(t *testing.T) {
 	}
 
 	// Stage 1: POST /api/pgp/identity/pqc under the same two-stage allowance.
-	v6Pub, err := pgpmailtest.GenerateV6PublicKey("Alice", address, true)
+	v6Pub, sign, err := pgpmailtest.GenerateV6Signer("Alice", address)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -398,6 +404,25 @@ func TestNativeStartAndExchangeFullFlow(t *testing.T) {
 	if !strings.HasPrefix(bootOut.WrappedPrivateKey, keyringEnvelopePrefix) || bootOut.PublicKeyV6 == "" {
 		t.Fatalf("unexpected bootstrap payload: %+v", bootOut)
 	}
+
+	// The phone made these keys and no browser will deliver them: its own proof ends the wait.
+	expectV6Ready(t, srv, u.ID, false)
+	proof, err := sign(signInMessage(ex.DeviceID, 1, s0Resp.Fingerprint))
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := json.Marshal(map[string]any{
+		"encryptionEnrolled": true, "envelopeVersion": 6, "materialGeneration": 1, "fingerprint": s0Resp.Fingerprint,
+		"openpgp": []string{"v4", "v6", "rfc9980"}, "proof": proof,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack := nativeDeviceRequest(srv, http.MethodPost, "/api/pgp/device/enrollment-state", ex.DeviceID, ex.DeviceSecret, report)
+	if ack.Code != http.StatusOK {
+		t.Fatalf("proof of the keys it made: %d %s", ack.Code, ack.Body)
+	}
+	expectV6Ready(t, srv, u.ID, true)
 }
 
 // TestNativeStartRateLimit: the pure start admits an office behind one address (200 Android
