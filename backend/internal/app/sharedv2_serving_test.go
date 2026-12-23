@@ -113,6 +113,17 @@ func TestServedSharedLayoutRunsACell(t *testing.T) {
 	})()
 	epoch, err := st.SSOEpoch(ctx)
 	ck(err)
+	deliver := func(u users.User, subject string) {
+		t.Helper()
+		a, err := life.AdmitNativeMailbox(ctx, stateDir, idp.URL, u.ID, u.ID, accounts)
+		ck(err)
+		box, err := mailbox.OpenExisting(filepath.Join(a.Dir(stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
+		ck(err)
+		_, err = box.Import(ctx, mailbox.Receipt{Gateway: "gw", Delivery: "d-" + subject, Sender: "a@example.org", Recipients: []mailbox.Recipient{{Address: a.Address, Generation: 1}}},
+			strings.NewReader("From: a@example.org\r\nTo: "+a.Address+"\r\nSubject: "+subject+"\r\nDate: Mon, 01 Jun 2026 10:00:00 +0000\r\n\r\nhello\r\n"))
+		ck(err)
+		_ = box.Close()
+	}
 	var members []users.User
 	for i, org := range []string{"1a2b3c4d-0000-4000-8000-000000000001", "1a2b3c4d-0000-4000-8000-000000000001", "1a2b3c4d-0000-4000-8000-000000000002"} {
 		ck(tenancy.ApplyOrg(ctx, td, suitedir.Org{ID: org, Status: suitedir.OrgActive, Revision: 1, Enabled: true, Quotas: json.RawMessage(`{}`), HomeRegion: "test-1"}, time.Now()))
@@ -127,14 +138,7 @@ func TestServedSharedLayoutRunsACell(t *testing.T) {
 		u, err := life.AllocateNativeAccount(ctx, stateDir, idp.URL, sub, domains, accounts, limits, org)
 		ck(err)
 		ck(tenancy.BindUserAccount(ctx, td, stateDir, u.ID, org, "staff"))
-		a, err := life.AdmitNativeMailbox(ctx, stateDir, idp.URL, u.ID, u.ID, accounts)
-		ck(err)
-		box, err := mailbox.OpenExisting(filepath.Join(a.Dir(stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
-		ck(err)
-		_, err = box.Import(ctx, mailbox.Receipt{Gateway: "gw", Delivery: "d-" + sub, Sender: "a@example.org", Recipients: []mailbox.Recipient{{Address: a.Address, Generation: 1}}},
-			strings.NewReader("From: a@example.org\r\nTo: "+a.Address+"\r\nSubject: for "+sub+"\r\nDate: Mon, 01 Jun 2026 10:00:00 +0000\r\n\r\nhello\r\n"))
-		ck(err)
-		_ = box.Close()
+		deliver(u, "for "+sub)
 		data, _ := json.Marshal(api.Session{UserID: u.ID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), CSRFToken: "csrf", CredentialGeneration: u.CredentialGeneration, SSOEpoch: epoch, CeilingVersion: 1})
 		sum := sha256.Sum256([]byte("token-" + sub))
 		_, err = e.Super.Exec(ctx, `INSERT INTO kypost_state.sessions (token_hash, user_id, data, expires_at) VALUES ($1, $2, $3, $4)`, hex.EncodeToString(sum[:]), u.ID, string(data), time.Now().Add(time.Hour).UnixMilli())
@@ -148,7 +152,7 @@ func TestServedSharedLayoutRunsACell(t *testing.T) {
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
 	defer slog.SetDefault(previous)
-	d := runDeps{nativeMail: true, cfg: cfg, configDir: cfgDir, stateDir: stateDir, logger: logger, store: st, users: accounts, health: health.NewService(), tenancy: td, staffOrg: "staff", cells: []string{"test-1"}}
+	d := runDeps{nativeMail: true, aiSortingOffCause: config.AIOffSetting, cfg: cfg, configDir: cfgDir, stateDir: stateDir, logger: logger, store: st, users: accounts, health: health.NewService(), tenancy: td, staffOrg: "staff", cells: []string{"test-1"}}
 	var running sync.WaitGroup
 	var backups sync.WaitGroup
 	running.Go(func() {
@@ -161,7 +165,13 @@ func TestServedSharedLayoutRunsACell(t *testing.T) {
 			t.Errorf("the daemon: %v", err)
 		}
 	})
-	defer func() { cancel(); running.Wait() }()
+	defer func() {
+		cancel()
+		running.Wait()
+		if t.Failed() {
+			t.Log(logs.String())
+		}
+	}()
 
 	get := func(token, path string) (int, string) {
 		t.Helper()
@@ -199,6 +209,31 @@ func TestServedSharedLayoutRunsACell(t *testing.T) {
 	if status, _ := get("another", "/api/inbox"); status != http.StatusUnauthorized {
 		t.Errorf("an unknown session: %d", status)
 	}
+	// The wake loop settles every mailbox, passes the one new mail lands in, and passes one
+	// whose account changed though nothing in the mailbox did.
+	within := func(what string, done func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(60 * time.Second); !done(); time.Sleep(200 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: not within a minute", what)
+			}
+		}
+	}
+	settled := func() bool {
+		return e.Int(t, `SELECT count(*) FROM kypost_mail.mailbox_dirty WHERE dirty_seq > settled_seq`) == 0
+	}
+	processed := func() int64 { return e.Int(t, `SELECT count(*) FROM kypost_user_state.processed`) }
+	within("the mail from before the start", func() bool { return settled() && processed() == 3 })
+	deliver(members[1], "later")
+	within("new mail", func() bool { return settled() && processed() == 4 })
+	ck(config.UpdateUserSettings(config.UserSettingsPath(cfgDir, members[2].ID), func(st *config.UserSettings) error {
+		st.QueueNotice("email signatures")
+		return nil
+	}))
+	within("a change notice", func() bool {
+		_, body := get("token-u2", "/api/inbox")
+		return strings.Contains(body, "Your email signatures changed")
+	})
 	select {
 	case <-reported:
 	case <-time.After(60 * time.Second):

@@ -27,16 +27,6 @@ func TestSharedSweepDiscovery(t *testing.T) {
 		t.Fatalf("org usage %+v, want %d bytes and 1 record for %s only", usage, want, org)
 	}
 
-	// Dirty: everything after a mark, in order; nothing after the last seq.
-	seq := dirty(t, e, "mbxA")
-	got, err := mailbox.DirtyMailboxesShared(ctx, 0, 100)
-	if err != nil || len(got) == 0 || got[len(got)-1] != (mailbox.DirtyMailbox{MailboxRef: mailbox.MailboxRef{Org: org, Mailbox: "mbxA"}, Seq: seq}) {
-		t.Fatalf("dirty since 0: %+v, %v", got, err)
-	}
-	if got, err := mailbox.DirtyMailboxesShared(ctx, seq, 100); err != nil || len(got) != 0 {
-		t.Fatalf("dirty after the last seq: %+v, %v", got, err)
-	}
-
 	// Outbox: a queued delivery is due; the quiet mailbox is absent.
 	asRuntime(t, "mbxA", `INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, ciphertext, sent_bytes, sent_reserved) VALUES ($1, 'mbxA', 'j1', '\x00', 0, 0)`, org)
 	asRuntime(t, "mbxA", `INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state) VALUES ($1, 'mbxA', 'j1', 0, 'queued')`, org)

@@ -103,19 +103,6 @@ AS $fn$
     LIMIT GREATEST(p_limit, 0)
 $fn$;
 
--- #3
-CREATE OR REPLACE FUNCTION kypost_mail.sys_dirty_mailboxes(p_since_seq BIGINT, p_limit INTEGER)
-RETURNS TABLE (org_id TEXT, mailbox_id TEXT, dirty_seq BIGINT)
-LANGUAGE sql STABLE SECURITY DEFINER
-SET search_path = pg_catalog
-AS $fn$
-    SELECT d.org_id, d.mailbox_id, d.dirty_seq
-    FROM kypost_mail.mailbox_dirty AS d
-    WHERE d.dirty_seq > p_since_seq
-    ORDER BY d.dirty_seq
-    LIMIT GREATEST(p_limit, 0)
-$fn$;
-
 -- #4: the distinct mailboxes with a tombstone written before p_before, as
 -- a keyset page on (org, mailbox) after (p_after_org, p_after_mailbox), so
 -- mailboxes whose sweep keeps failing (their tombstones stay due) never
@@ -572,6 +559,12 @@ DECLARE
 BEGIN
     created := 0;
     dropped := 0;
+    -- A new partition locks scopes for its foreign key after decisions; a writer locks scopes
+    -- first. So take it first here too, or each waits for the other.
+    IF EXISTS (SELECT 1 FROM pg_catalog.generate_series(v_first, v_now / c_week + 4) AS w
+               WHERE pg_catalog.to_regclass('kypost_user_state.decisions_w' || w) IS NULL) THEN
+        LOCK TABLE kypost_user_state.scopes IN SHARE ROW EXCLUSIVE MODE;
+    END IF;
     FOR r IN
         SELECT c.relname, pg_catalog.substring(c.relname, '^decisions_w([0-9]{1,12})$')::BIGINT AS w
         FROM pg_catalog.pg_inherits AS i

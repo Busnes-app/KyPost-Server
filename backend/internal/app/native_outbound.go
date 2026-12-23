@@ -77,11 +77,27 @@ func startNativeOutboundRuntime(ctx context.Context, d runDeps, sender sso.Nativ
 		defer ticker.Stop()
 		quiet := map[string]outboxQuietEntry{}
 		quietInitialized := false
+		var after mailbox.MailboxRef
 		for {
 			if ctx.Err() != nil {
 				return
 			}
 			now := time.Now()
+			shared, err := dbbackend.ServesShared(ctx)
+			if err == nil && shared {
+				err = outboxPassShared(ctx, now, &after, func(ctx context.Context, mailboxID string) { drainOutbox(ctx, d, sender, mailboxID) })
+			}
+			if err != nil && ctx.Err() == nil {
+				d.logger.Error("native outbox discovery deferred; retain queued mail", "error", "mailbox storage unavailable")
+			}
+			if err != nil || shared {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
+				continue
+			}
 			var stamps map[string]int64
 			if dbbackend.Postgres() {
 				if s, err := dbbackend.StoreStamps(ctx, mailbox.Kind); err == nil {
@@ -222,8 +238,7 @@ func drainOutbox(ctx context.Context, d runDeps, sender sso.NativeOutbound, mail
 // feedback: what drainOutbox's Pending returns), instead of every mailbox's
 // catalog stamp and outbox probe, and each is passed to drain (the legacy
 // loop's drainOutbox), four at a time. A mailbox whose only work is in
-// flight is left to its submitter. No runtime path calls it until the
-// cutover.
+// flight is left to its submitter.
 //
 // Discovery pages on (org, mailbox) from *after, the caller's cursor, so
 // mailboxes that stay due (say, held by their org's sending policy) never

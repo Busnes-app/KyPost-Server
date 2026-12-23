@@ -20,15 +20,15 @@ const settingNoticeLife = 7 * 24 * time.Hour
 // user's own inbox. A notice leaves the queue once appended; if the mailbox
 // remains unavailable or refuses it past settingNoticeLife (7 days), it is
 // removed only after logging a structured error so no notice is dropped
-// silently.
-func (p *Poller) deliverSettingNotices(ctx context.Context, uc userCtx) {
+// silently. waiting reports that one is left.
+func (p *Poller) deliverSettingNotices(ctx context.Context, uc userCtx) (waiting bool) {
 	if uc.noPendingNotices {
-		return
+		return false
 	}
 	path := p.userSettingsPath(uc.id)
 	st, err := config.LoadUserSettings(path)
 	if err != nil || len(st.PendingNotices) == 0 {
-		return
+		return err != nil
 	}
 	appender, ok := uc.mail.(interface {
 		AppendInbox(context.Context, []byte) error
@@ -67,12 +67,14 @@ func (p *Poller) deliverSettingNotices(ctx context.Context, uc userCtx) {
 		}
 	}
 	if len(done) == 0 {
-		return
+		return true
 	}
 	if err := config.UpdateUserSettings(path, func(st *config.UserSettings) error {
 		st.PendingNotices = slices.DeleteFunc(st.PendingNotices, func(n config.PendingNotice) bool { return slices.Contains(done, n.ID) })
 		return nil
 	}); err != nil {
 		p.log.Error("pending setting change notices not removed", "user_id", uc.id)
+		return true
 	}
+	return len(done) < len(st.PendingNotices)
 }

@@ -18,6 +18,7 @@ import (
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/groups"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
@@ -783,12 +784,40 @@ func (s *Server) lookupUserBySubscriber(subscriberID string) (string, bool) {
 	}
 	s.userMu.Unlock()
 
+	if userID, ok, shared := s.routeShared(state.RouteSubscriber, subscriberID, s.subIndex); shared {
+		return userID, ok
+	}
 	s.rescanSubscriberIndex()
 
 	s.userMu.Lock()
 	defer s.userMu.Unlock()
 	userID, ok := s.subIndex[subscriberID]
 	return userID, ok
+}
+
+// routeShared asks the shared_v2 layout for key's owner, one indexed read instead of a
+// rescan, and keeps it in index as a rescan would. shared is false on today's layout.
+func (s *Server) routeShared(kind, key string, index map[string]string) (userID string, ok, shared bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	shared, err := dbbackend.ServesShared(ctx)
+	if err != nil {
+		s.logger.Error("routing owner lookup failed", "error", err.Error())
+		return "", false, true
+	}
+	if !shared {
+		return "", false, false
+	}
+	if userID, ok = s.lookupUserByRouteShared(ctx, kind, key); !ok {
+		return "", false, true
+	}
+	s.userMu.Lock()
+	defer s.userMu.Unlock()
+	if held, taken := index[key]; taken {
+		return held, true, true // a registration reserved it meanwhile
+	}
+	index[key] = userID
+	return userID, true, true
 }
 
 // knownUserIDs lists every account with a per-user state directory. The
@@ -850,6 +879,10 @@ func (s *Server) lookupUserByDevice(deviceID string) (string, bool) {
 		return userID, true
 	}
 	s.userMu.Unlock()
+
+	if userID, ok, shared := s.routeShared(state.RouteDevice, deviceID, s.deviceIndex); shared {
+		return userID, ok
+	}
 
 	// Throttled. The index is a resolution hint with no startup warm, so a miss must
 	// still be able to rebuild it — but deviceID is caller-supplied with unbounded

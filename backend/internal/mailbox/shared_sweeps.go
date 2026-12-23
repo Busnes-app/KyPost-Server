@@ -74,25 +74,6 @@ func PendingOutboxShared(ctx context.Context, now time.Time, after MailboxRef, l
 	return out, err
 }
 
-// DirtyMailboxesShared lists up to limit mailboxes whose state changed after
-// sequence since (sys_dirty_mailboxes), in sequence order.
-func DirtyMailboxesShared(ctx context.Context, since int64, limit int) ([]DirtyMailbox, error) {
-	var out []DirtyMailbox
-	err := dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT org_id, mailbox_id, dirty_seq FROM kypost_mail.sys_dirty_mailboxes($1, $2)`, since, limit)
-		if err != nil {
-			return err
-		}
-		var d DirtyMailbox
-		_, err = pgx.ForEachRow(rows, []any{&d.Org, &d.Mailbox, &d.Seq}, func() error {
-			out = append(out, d)
-			return nil
-		})
-		return err
-	})
-	return out, err
-}
-
 // UnsettledMailboxesShared lists up to limit mailboxes whose dirty_seq is
 // above their settled_seq (sys_unsettled_mailboxes), oldest first, after the
 // keyset after (its Seq, then org and mailbox; the zero value starts at the
