@@ -21,7 +21,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -151,17 +150,8 @@ func (s *Server) handleNotificationSubscriptions(w http.ResponseWriter, r *http.
 			UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano),
 		}
 		// Also makes room: ended ones no longer count against the cap.
-		live, err := store.LiveNotificationSubscriptions(s.multiTenant(), time.Now())
-		if err != nil {
+		if _, err := store.LiveNotificationSubscriptions(s.multiTenant(), time.Now()); err != nil {
 			http.Error(w, "failed to read notification subscriptions", http.StatusServiceUnavailable)
-			return
-		}
-		// The renew route stores nothing new: the page asks it about a browser that may still
-		// hold somebody else's. A route of its own, so that an earlier version answers 404
-		// instead of storing it.
-		if strings.HasSuffix(r.URL.Path, "/renew") && !slices.ContainsFunc(live, func(l state.NotificationSubscription) bool { return l.Endpoint == sub.Endpoint }) {
-			// Somebody else's, or ended: the page drops it in the browser.
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "known": false, "subscriptions": len(live)})
 			return
 		}
 		sess, token, ok := s.sessionOf(r)
@@ -202,7 +192,7 @@ func (s *Server) handleNotificationSubscriptions(w http.ResponseWriter, r *http.
 			return
 		}
 		count := len(subs)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "known": true, "subscriptions": count})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "subscriptions": count})
 	case http.MethodDelete:
 		var payload struct {
 			Endpoint string `json:"endpoint"`

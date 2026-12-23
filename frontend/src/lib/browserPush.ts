@@ -1,4 +1,4 @@
-import { HttpError, postJSON, sessionUserId } from "../api/client";
+import { deleteJSON, getJSON, postJSON, sessionUserId } from "../api/client";
 
 // Which account this browser's push subscription was stored for, and which one it was: a
 // browser holds one subscription whoever is signed in, it outlives the session, and the
@@ -26,62 +26,87 @@ function forgetOwner() {
   }
 }
 
-/** Stores subscription for the signed-in account, under its present sign-in. */
-export async function storePushSubscription(subscription: PushSubscription): Promise<void> {
+// Stores subscription for the signed-in account, under its present sign-in.
+async function store(subscription: PushSubscription): Promise<void> {
   const user = sessionUserId();
-  forgetOwner(); // so a failure below never leaves an earlier account recorded
+  if (owner(subscription) !== "mine") forgetOwner(); // so a failure below never leaves an earlier account recorded
   await postJSON(path, subscription.toJSON());
   try {
     window.localStorage.setItem(OWNER, `${user} ${subscription.endpoint}`);
   } catch {
-    // Without it the next visit asks the server instead.
+    // Without it the next visit makes a new one.
   }
 }
 
-/** Ends this browser's subscription here, which also ends it for whoever made it. */
+/** Ends this browser's subscription here, which also ends it for every account that stored it. */
 export async function dropPushSubscription(subscription: PushSubscription): Promise<void> {
   if (!(await subscription.unsubscribe())) throw new Error("the browser kept its push subscription");
   forgetOwner();
 }
 
-// Whether the server has subscription for the signed-in account. It stores nothing new. An
-// earlier version has no such route: undefined.
-async function knownToServer(subscription: PushSubscription): Promise<boolean | undefined> {
+function base64URLToUint8Array(base64URL: string): Uint8Array<ArrayBuffer> {
+  const normalized = base64URL.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
+  return Uint8Array.from(window.atob(padded), (c) => c.charCodeAt(0));
+}
+
+// A new subscription, stored for the signed-in account. One the server didn't take is ended.
+async function subscribe(push: PushManager): Promise<void> {
+  const { publicKey } = await getJSON<{ publicKey: string }>("/api/notifications/vapid-public-key");
+  const subscription = await push.subscribe({ userVisibleOnly: true, applicationServerKey: base64URLToUint8Array(publicKey) });
   try {
-    return (await postJSON<{ known?: boolean }>(`${path}/renew`, subscription.toJSON())).known;
+    await store(subscription);
   } catch (e) {
-    if (e instanceof HttpError && e.status === 404) return undefined;
+    await dropPushSubscription(subscription).catch(() => {});
     throw e;
   }
 }
 
-/**
- * This browser's subscription if it is the signed-in account's, for a person who turns
- * notifications on. Any other is dropped, so the caller makes a new one: storing somebody
- * else's would send both accounts' mail here.
- */
-export async function ownPushSubscription(push: PushManager): Promise<PushSubscription | null> {
-  const subscription = await push.getSubscription();
-  if (!subscription) return null;
-  const whose = owner(subscription);
-  if (whose === "mine" || (whose === "unknown" && (await knownToServer(subscription)))) return subscription;
-  await dropPushSubscription(subscription);
-  return null;
+// Two tabs opened together would otherwise replace each other's.
+const oneTabAtATime = <T>(work: () => Promise<T>): Promise<T> =>
+  navigator.locks ? navigator.locks.request("kypost-push", work) as Promise<T> : work();
+
+let visit: Promise<void> = Promise.resolve();
+
+async function currentPush(): Promise<PushManager | undefined> {
+  if (!("serviceWorker" in navigator)) return undefined;
+  return (await navigator.serviceWorker.getRegistration())?.pushManager;
+}
+
+/** For a person who turns notifications on: keeps only a subscription recorded as theirs. */
+export function enablePushSubscription(push: PushManager): Promise<void> {
+  return oneTabAtATime(async () => {
+    const subscription = await push.getSubscription();
+    if (subscription && owner(subscription) === "mine") return store(subscription);
+    if (subscription) await dropPushSubscription(subscription);
+    await subscribe(push);
+  });
 }
 
 /**
  * Run at each visit. The server ends a subscription some time after its sign-in, so the
- * present one is stored with it. One that is not this account's is dropped: the person who
- * made it must not go on getting notifications on a browser somebody else now uses. When
- * neither this browser nor the server can say, nothing changes until the next visit.
+ * present one is stored with it. One recorded for another account is dropped: the person who
+ * made it must not go on getting notifications on a browser somebody else now uses. One
+ * without a record may be stored for several accounts, whatever the server says about this
+ * one. It is dropped too, and replaced if this account had notifications on here.
  */
-export async function renewPushSubscription(): Promise<void> {
-  if (!("serviceWorker" in navigator)) return;
-  const registration = await navigator.serviceWorker.getRegistration();
-  const subscription = await registration?.pushManager?.getSubscription();
-  if (!subscription) return;
-  const whose = owner(subscription);
-  const known = whose === "unknown" ? await knownToServer(subscription) : whose === "mine";
-  if (known) await storePushSubscription(subscription);
-  else if (known === false) await dropPushSubscription(subscription);
+export function renewPushSubscription(): Promise<void> {
+  visit = oneTabAtATime(async () => {
+    const push = await currentPush();
+    const subscription = await push?.getSubscription();
+    if (!push || !subscription) return;
+    const whose = owner(subscription);
+    if (whose === "mine") return store(subscription);
+    const wasOn = whose === "unknown" && (await deleteJSON<{ removed: boolean }>(path, { endpoint: subscription.endpoint })).removed;
+    await dropPushSubscription(subscription);
+    if (wasOn && Notification.permission === "granted") await subscribe(push);
+  });
+  return visit;
+}
+
+/** Whether the signed-in account gets notifications in this browser, once this visit's renewal is done. */
+export async function pushIsOn(): Promise<boolean> {
+  await visit.catch(() => {});
+  const subscription = await (await currentPush())?.getSubscription();
+  return Boolean(subscription && owner(subscription) === "mine");
 }

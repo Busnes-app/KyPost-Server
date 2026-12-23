@@ -31,12 +31,14 @@ it("a test notification never registers the subscription an earlier account left
   const registration = { pushManager };
   vi.stubGlobal("Notification", { permission: "granted" });
   vi.stubGlobal("PushManager", class {});
-  Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: { register: async () => registration, ready: Promise.resolve(registration) } });
+  Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: { register: async () => registration, ready: Promise.resolve(registration), getRegistration: async () => registration } });
 
   render(<NotificationPrefs />);
+  expect(await screen.findByText(/Notifications are off in this browser/)).toBeTruthy();
   fireEvent.click(await screen.findByRole("button", { name: "Send Test Notification" }));
   await waitFor(() => expect(postJSON).toHaveBeenCalledWith("/api/notifications/test", expect.anything()));
 
+  expect(await screen.findByText("Notifications are set up in this browser.")).toBeTruthy();
   expect(unsubscribe).toHaveBeenCalledOnce();
   expect(vi.mocked(postJSON).mock.calls.filter(([path]) => path === "/api/notifications/subscriptions")).toEqual([["/api/notifications/subscriptions", { endpoint: "https://push/bob" }]]);
   expect(window.localStorage.getItem("kypost-push-owner")).toBe("bob https://push/bob");

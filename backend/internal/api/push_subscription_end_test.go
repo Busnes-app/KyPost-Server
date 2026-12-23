@@ -30,26 +30,19 @@ func hostedBrowser(t *testing.T, srv *Server, idp *ssotest.IdP, sub, sid, org st
 	return c
 }
 
-// storeSubscription posts endpoint as the page of c's session does and returns the answer.
-func storeSubscription(t *testing.T, srv *Server, c *http.Cookie, endpoint string, renew bool) map[string]any {
+// storeSubscription stores endpoint as the page of c's session does.
+func storeSubscription(t *testing.T, srv *Server, c *http.Cookie, endpoint string) {
 	t.Helper()
-	rec := postSubscription(t, srv, c, endpoint, renew)
-	var out map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK {
+	if rec := postSubscription(t, srv, c, endpoint); rec.Code != http.StatusOK {
 		t.Fatalf("store %s: %d %s", endpoint, rec.Code, rec.Body)
 	}
-	return out
 }
 
-func postSubscription(t *testing.T, srv *Server, c *http.Cookie, endpoint string, renew bool) *httptest.ResponseRecorder {
+func postSubscription(t *testing.T, srv *Server, c *http.Cookie, endpoint string) *httptest.ResponseRecorder {
 	t.Helper()
 	p256dh, auth := validWebPushKeys(t)
 	body, _ := json.Marshal(map[string]any{"endpoint": endpoint, "keys": map[string]string{"p256dh": p256dh, "auth": auth}})
-	path := "/api/notifications/subscriptions"
-	if renew {
-		path += "/renew"
-	}
-	r := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+	r := httptest.NewRequest(http.MethodPost, "/api/notifications/subscriptions", bytes.NewReader(body))
 	r.AddCookie(c)
 	r.Header.Set("X-CSRF-Token", sessionOfCookie(t, srv, c).CSRFToken)
 	rec := httptest.NewRecorder()
@@ -83,7 +76,7 @@ func TestLogoutEndsItsPushSubscription(t *testing.T) {
 	feed := suiteFeed(t, idp)
 	const at = "https://93.184.216.34/"
 	for _, name := range []string{"home", "office", "spare"} {
-		storeSubscription(t, srv, hostedBrowser(t, srv, idp, "alice", "sid-"+name, orgA), at+name, false)
+		storeSubscription(t, srv, hostedBrowser(t, srv, idp, "alice", "sid-"+name, orgA), at+name)
 	}
 	logout := func(sid, reason string) {
 		t.Helper()
@@ -112,23 +105,32 @@ func TestLogoutEndsItsPushSubscription(t *testing.T) {
 	subscriptionsLeft(t, srv, alice.ID)
 }
 
-// A browser keeps one subscription whoever is signed in. The page asks to renew it: only
-// the account that has it gets it renewed, under the present sign-in; for anybody else
-// nothing is stored and the page is told to drop it.
+// Each visit stores a browser's subscription again, under the present sign-in. Removing one
+// says whether this account had it, also when another account in that browser stored the same.
 func TestPushSubscriptionRenewal(t *testing.T) {
 	srv, idp, db := nativeMultiSSOServer(t)
-	alice, bob := provisionMember(t, srv, db, "alice", orgA), provisionMember(t, srv, db, "bob", orgB)
+	alice, bob, carol := provisionMember(t, srv, db, "alice", orgA), provisionMember(t, srv, db, "bob", orgB), provisionMember(t, srv, db, "carol", orgB)
 	const endpoint = "https://93.184.216.34/shared"
-	if out := storeSubscription(t, srv, hostedBrowser(t, srv, idp, "alice", "sid-1", orgA), endpoint, false); out["known"] != true {
-		t.Fatalf("stored: %v", out)
+	storeSubscription(t, srv, hostedBrowser(t, srv, idp, "alice", "sid-1", orgA), endpoint)
+	bobs := hostedBrowser(t, srv, idp, "bob", "sid-bob", orgB)
+	storeSubscription(t, srv, bobs, endpoint)
+	remove := func(c *http.Cookie, want bool) {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodDelete, "/api/notifications/subscriptions", strings.NewReader(`{"endpoint":"`+endpoint+`"}`))
+		r.AddCookie(c)
+		r.Header.Set("X-CSRF-Token", sessionOfCookie(t, srv, c).CSRFToken)
+		rec := httptest.NewRecorder()
+		srv.routes().ServeHTTP(rec, r)
+		var out struct{ Removed bool }
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK || out.Removed != want {
+			t.Fatalf("remove: %d %s, want %v", rec.Code, rec.Body, want)
+		}
 	}
-	if out := storeSubscription(t, srv, hostedBrowser(t, srv, idp, "bob", "sid-bob", orgB), endpoint, true); out["known"] != false {
-		t.Fatalf("somebody else's: %v", out)
-	}
+	remove(hostedBrowser(t, srv, idp, "carol", "sid-carol", orgB), false)
+	remove(bobs, true)
 	subscriptionsLeft(t, srv, bob.ID)
-	if out := storeSubscription(t, srv, hostedBrowser(t, srv, idp, "alice", "sid-2", orgA), endpoint, true); out["known"] != true {
-		t.Fatalf("own: %v", out)
-	}
+	subscriptionsLeft(t, srv, carol.ID)
+	storeSubscription(t, srv, hostedBrowser(t, srv, idp, "alice", "sid-2", orgA), endpoint)
 	// It moved to the later sign-in.
 	if code := backchannelLogout(t, srv, idp, "alice", "sid-1", orgA, ""); code != http.StatusOK {
 		t.Fatal(code)
@@ -163,13 +165,13 @@ func TestEndedSessionTakesBackOnlyItsOwnSubscription(t *testing.T) {
 			srv.pushStoredHook = func() {
 				srv.pushStoredHook = nil
 				if later != nil {
-					storeSubscription(t, srv, later, endpoint, false)
+					storeSubscription(t, srv, later, endpoint)
 				}
 				if err := srv.dropSession(t.Context(), old.Value); err != nil {
 					t.Error(err)
 				}
 			}
-			if rec := postSubscription(t, srv, old, endpoint, false); rec.Code != http.StatusUnauthorized {
+			if rec := postSubscription(t, srv, old, endpoint); rec.Code != http.StatusUnauthorized {
 				t.Fatalf("ended session: %d %s", rec.Code, rec.Body)
 			}
 			subscriptionsLeft(t, srv, alice.ID, c.left...)
@@ -209,10 +211,10 @@ func TestSignOutEndsItsOwnPushSubscription(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			storeSubscription(t, srv, first, at+"shared", false)
-			storeSubscription(t, srv, other, at+"other", false)
+			storeSubscription(t, srv, first, at+"shared")
+			storeSubscription(t, srv, other, at+"other")
 			later := signIn("sid-later")
-			storeSubscription(t, srv, later, at+"shared", false) // the same browser's next visit
+			storeSubscription(t, srv, later, at+"shared") // the same browser's next visit
 			signOut(first)
 			subscriptionsLeft(t, srv, u.ID, "other", "shared")
 			signOut(later)
@@ -284,7 +286,7 @@ func TestLogoutEndsThePhoneBeforeTheSubscription(t *testing.T) {
 	srv, idp, db := nativeMultiSSOServer(t)
 	alice := provisionMember(t, srv, db, "alice", orgA)
 	p := signedInPhone(t, srv, idp, "sid-1")
-	storeSubscription(t, srv, hostedBrowser(t, srv, idp, "alice", "sid-1", orgA), "https://93.184.216.34/browser", false)
+	storeSubscription(t, srv, hostedBrowser(t, srv, idp, "alice", "sid-1", orgA), "https://93.184.216.34/browser")
 	repair := breakSubscriptions(t, srv, alice.ID)
 	token := idp.LogoutToken(t, "alice", "sid-1", func(c map[string]any) { c["org_id"] = orgA })
 	deliver := func(when string, want int) {
@@ -315,7 +317,7 @@ func TestSettingsChangeEndsEveryPhoneDespiteAFailure(t *testing.T) {
 			phones, ids := map[string]phone{}, map[string]string{}
 			for sub, org := range map[string]string{"alice": orgA, "bob": orgB} {
 				ids[sub] = provisionMember(t, srv, db, sub, org).ID
-				storeSubscription(t, srv, hostedBrowser(t, srv, idp, sub, "sid-"+sub, org), "https://93.184.216.34/"+sub, false)
+				storeSubscription(t, srv, hostedBrowser(t, srv, idp, sub, "sid-"+sub, org), "https://93.184.216.34/"+sub)
 				claims := hostedClaims(true)
 				claims["sub"], claims["preferred_username"], claims["sid"], claims["org_id"] = sub, "u_"+sub, "sid-phone-"+sub, org
 				claims["keyring_handoff"].(map[string]any)["org_id"] = org
