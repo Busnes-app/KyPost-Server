@@ -103,7 +103,7 @@ func (s *Server) serveSealed(w http.ResponseWriter, r *http.Request, eventType s
 		f = s.sendITIP(r.Context(), ev.ID, body, sealed)
 	}
 	if sealed != nil && sealed.claimed {
-		s.endClaim(state.SealedSend{MessageID: sealed.mail.MessageID, Mailbox: sealed.mailbox, Job: sealed.job}, f)
+		s.endClaim(state.SealedSend{MessageID: sealed.mail.MessageID, Mailbox: sealed.mailbox, Job: sealed.job, ExpiresAt: sealed.mail.Expires}, f)
 	}
 	if f == nil {
 		s.logger.Info("kycalendar sealed send completed", "event_id", ev.ID)
@@ -262,7 +262,7 @@ func (s *Server) sweepSealedSends(ctx context.Context, now time.Time) {
 			// day it was made for: KyPulse repeats an alert for about 40 seconds.
 			_, open, err := s.nativeOutbound().Progress(ctx, row.Mailbox, row.Job)
 			if done = err == nil && !open; !done {
-				if err := s.globalStore.PostponeSealedSend(ctx, row.MessageID, now.Add(kypulseClaimFor).Unix()); err != nil {
+				if _, err := s.globalStore.MoveSealedSend(ctx, row, row.Job, now.Add(kypulseClaimFor).Unix()); err != nil {
 					s.logger.Error("kypulse claim not postponed", "correlation_id", row.Job)
 				}
 				continue
@@ -274,7 +274,7 @@ func (s *Server) sweepSealedSends(ctx context.Context, now time.Time) {
 			}
 		}
 		if done {
-			if err := s.globalStore.ForgetSealedSend(ctx, row.MessageID); err != nil {
+			if err := s.globalStore.ForgetSealedSend(ctx, row); err != nil {
 				s.logger.Error("kycalendar sealed row not deleted", "correlation_id", row.Job)
 			}
 		}
@@ -316,17 +316,18 @@ func (s *Server) claimSend(ctx context.Context, claim state.SealedSend) (job str
 	case err != nil:
 		return "", errUnavailable
 	case progress == "":
-		return prior.Job, nil
+		job = prior.Job
 	case progress == "uncertain":
 		return "", errNotConfirmed
 	case progress != "failed":
 		return "", errDuplicate
+	default:
+		job = claim.Job // every delivery failed for good: a new attempt, under a new job
 	}
-	// Every delivery failed for good: a new attempt, under a new job.
-	if moved, err := s.globalStore.MoveSealedSend(ctx, claim.MessageID, prior.Job, claim.Job); err != nil || !moved {
-		return "", errUnavailable
+	if moved, err := s.globalStore.MoveSealedSend(ctx, prior, job, claim.ExpiresAt); err != nil || !moved {
+		return "", errUnavailable // another request took it up, or the sweep took it; the next one sees which
 	}
-	return claim.Job, nil
+	return job, nil
 }
 
 // endClaim records what became of an IMAP send, f as it was answered: handed over, or refused
@@ -340,7 +341,7 @@ func (s *Server) endClaim(claim state.SealedSend, f *itipRefusal) {
 		if f != nil {
 			return s.globalStore.ReleaseSealedSend(ctx, claim.MessageID, claim.Job)
 		}
-		_, err := s.globalStore.MoveSealedSend(ctx, claim.MessageID, claim.Job, "")
+		_, err := s.globalStore.MoveSealedSend(ctx, claim, "", claim.ExpiresAt)
 		return err
 	})
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"path/filepath"
 	"testing"
 	"time"
@@ -97,8 +98,9 @@ func TestKyPulseClaimLastsAsLongAsItsJob(t *testing.T) {
 	}
 	defer box.Close()
 	const job, generation = "11111111-1111-4111-8111-111111111111", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-	if err := box.QueueOutbound(ctx, key, job, mailbox.OutboundJob{From: a.Address, RelayGeneration: generation, DirectoryRevision: 1, Deliveries: []mailbox.OutboundDelivery{{
-		Recipients: []string{"ops@x.test"}, Raw: []byte("From: " + a.Address + "\r\nTo: ops@x.test\r\nSubject: s\r\n\r\nb\r\n")}}}); err != nil {
+	message := mailbox.OutboundJob{From: a.Address, RelayGeneration: generation, DirectoryRevision: 1, Deliveries: []mailbox.OutboundDelivery{{
+		Recipients: []string{"ops@x.test"}, Raw: []byte("From: " + a.Address + "\r\nTo: ops@x.test\r\nSubject: s\r\n\r\nb\r\n")}}}
+	if err := box.QueueOutbound(ctx, key, job, message); err != nil {
 		t.Fatal(err)
 	}
 	r := state.SealedSend{MessageID: state.KyPulseClaim(u.ID, "ev"), UserID: u.ID, Mailbox: u.ID, Job: job, ExpiresAt: 100}
@@ -112,6 +114,37 @@ func TestKyPulseClaimLastsAsLongAsItsJob(t *testing.T) {
 		now = now.Add(kypulseClaimFor)
 		if rows, err := s.globalStore.ExpiredSealedSends(ctx, now.Unix(), 10); err != nil || (len(rows) == 1) != want {
 			t.Fatalf("claims %+v (%v), want one: %v", rows, err, want)
+		}
+	}
+	// Before that: the sweep read an expired claim whose job isn't in the outbox, or failed for
+	// good. A retry takes it up and renews it, so the sweep can't free the ID any more.
+	const failed = "22222222-2222-4222-8222-222222222222"
+	if err := box.QueueOutbound(ctx, key, failed, message); err != nil {
+		t.Fatal(err)
+	}
+	_, claimed, err := box.ClaimOutbound(ctx, key, failed, 0, generation)
+	if err == nil {
+		err = box.CompleteOutbound(ctx, key, failed, 0, claimed, &textproto.Error{Code: 550})
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, old := range map[string]string{"none": "33333333-3333-4333-8333-333333333333", "failed": failed} {
+		old := state.SealedSend{MessageID: state.KyPulseClaim(u.ID, id), UserID: u.ID, Mailbox: u.ID, Job: old, ExpiresAt: 50}
+		if _, fresh, err := s.globalStore.ClaimSealedSend(ctx, old); err != nil || !fresh {
+			t.Fatal(fresh, err)
+		}
+		retry := old
+		retry.Job, retry.ExpiresAt = "44444444-4444-4444-8444-444444444444", 1<<40
+		want := map[string]string{"none": old.Job, "failed": retry.Job}[id]
+		if got, f := s.claimSend(ctx, retry); f != nil || got != want {
+			t.Fatalf("%s: job %q %+v, want %q", id, got, f, want)
+		}
+		if err := s.globalStore.ForgetSealedSend(ctx, old); err != nil {
+			t.Fatal(err)
+		}
+		if _, fresh, err := s.globalStore.ClaimSealedSend(ctx, state.SealedSend{MessageID: old.MessageID, UserID: u.ID, Mailbox: u.ID, Job: "third", ExpiresAt: 1 << 40}); err != nil || fresh {
+			t.Fatal(id, "the event ID was free again", fresh, err)
 		}
 	}
 	kept(true) // queued

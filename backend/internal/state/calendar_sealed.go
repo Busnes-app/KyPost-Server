@@ -52,21 +52,17 @@ ON CONFLICT (message_id) DO NOTHING RETURNING job`, r.MessageID, r.UserID, r.Mai
 	return claim, err == nil && claim.Job == r.Job, err // the job is this attempt's own: its claim, also when the answer was lost
 }
 
-// MoveSealedSend gives a claim another job, "" once an IMAP send was handed over, and reports
-// whether the claim was still job's. It is safe to repeat.
-func (s *Store) MoveSealedSend(ctx context.Context, messageID, job, next string) (moved bool, err error) {
+// MoveSealedSend gives the claim read as r another job, "" once an IMAP send was handed over, and
+// another expiry, and reports whether it was still as read. Of two that read the same claim, one
+// goes on: a retry that takes it up keeps the sweep, which saw it expired, from deleting it.
+func (s *Store) MoveSealedSend(ctx context.Context, r SealedSend, job string, expires int64) (moved bool, err error) {
 	var got string
-	err = s.db.QueryRowContext(pgdialect.AtomicWrite(ctx), `UPDATE calendar_sealed_sends SET job = ? WHERE message_id = ? AND job IN (?, ?) RETURNING job`, next, messageID, job, next).Scan(&got)
+	err = s.db.QueryRowContext(pgdialect.AtomicWrite(ctx), `UPDATE calendar_sealed_sends SET job = ?, expires_at = ? WHERE message_id = ? AND job = ? AND expires_at = ? RETURNING job`,
+		job, expires, r.MessageID, r.Job, r.ExpiresAt).Scan(&got)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	return err == nil, err
-}
-
-// PostponeSealedSend keeps a claim until expires.
-func (s *Store) PostponeSealedSend(ctx context.Context, messageID string, expires int64) error {
-	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `UPDATE calendar_sealed_sends SET expires_at = ? WHERE message_id = ?`, expires, messageID)
-	return err
 }
 
 // ReleaseSealedSend undoes this attempt's claim: it was refused before anything could go out.
@@ -93,8 +89,8 @@ func (s *Store) ExpiredSealedSends(ctx context.Context, now int64, limit int) ([
 	return out, rows.Err()
 }
 
-// ForgetSealedSend deletes a send's row once its job is gone.
-func (s *Store) ForgetSealedSend(ctx context.Context, messageID string) error {
-	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `DELETE FROM calendar_sealed_sends WHERE message_id = ?`, messageID)
+// ForgetSealedSend deletes the claim read as r, once its job is gone, unless it changed since.
+func (s *Store) ForgetSealedSend(ctx context.Context, r SealedSend) error {
+	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `DELETE FROM calendar_sealed_sends WHERE message_id = ? AND job = ? AND expires_at = ?`, r.MessageID, r.Job, r.ExpiresAt)
 	return err
 }
