@@ -4,10 +4,13 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
 
-// oweFor ends what no longer can be done, such as a claim in a mailbox deleted since.
-const oweFor = 24 * time.Hour
+// oweFor ends what no longer can be done, such as a claim in a mailbox deleted since. It is a
+// day, and shorter than marks are kept: giving back may need the claim's mark.
+const oweFor = pgdialect.MarksKept - time.Hour
 
 type debt struct {
 	work  func(context.Context) error
