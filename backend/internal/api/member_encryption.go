@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	encryptionRequiredMessage = "Mail to Krotri members must be encrypted on your device. Nothing was sent. Update the app or use webmail."
+	encryptionRequiredMessage = "Mail to people on this server must be encrypted on your device. Nothing was sent. Update the app or use webmail."
 	calendarAnswerMessage     = "The organizer is on this server too, so this answer can't go as readable mail. Nothing was sent. Answer in your calendar."
 	savedCopyReadableMessage  = "The copy of this message to keep must be encrypted on your device. Nothing was sent. Update the app or use webmail."
 )
