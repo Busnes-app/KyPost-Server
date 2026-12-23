@@ -57,6 +57,11 @@ func (s *Server) handleNativeSignOn(w http.ResponseWriter, r *http.Request) {
 // exclusive when auto-provisioning), runs admission and subscriber lookup, and
 // releases the fence before returning so the caller's SPKI probe runs unlocked.
 func (s *Server) admitNativeSignOn(ctx context.Context, w http.ResponseWriter, claims *sso.SSOTokenClaims, settings sso.SSOSettings) (*state.Store, string, sso.SessionIdentity, bool) {
+	mark, err := s.revocationMark(ctx)
+	if err != nil {
+		writeUnavailable(w)
+		return nil, "", sso.SessionIdentity{}, false
+	}
 	held, release, err := s.ssoLifecycle.LockDirectorySharedContext(ctx)
 	if err != nil {
 		s.ssoFailure(w, "lifecycle", err)
@@ -120,18 +125,13 @@ func (s *Server) admitNativeSignOn(ctx context.Context, w http.ResponseWriter, c
 		s.nativeSignOnBeforeIssue()
 	}
 	// Directory offboarding cannot land now; other revocation (password change,
-	// admin reset, deactivation) flags the link and rotates the subscriber id under
-	// pairingMu, so recheck and read the id under it: a revocation that lands
+	// admin reset, deactivation) flags the link and rotates the subscriber id under the
+	// user's pairing lock, so recheck and read the id under it: a revocation that lands
 	// after the unlock rotates the id this token is minted for.
-	s.pairingMu.Lock()
-	current, err := s.users.Get(user.ID)
-	if err != nil || !current.Active || current.SSOSub != claims.Sub || current.SSOLinkRevoked() {
-		s.pairingMu.Unlock()
-		http.Error(w, "Access denied: your account's sign-in changed. Sign in again.", http.StatusForbidden)
-		return nil, "", sso.SessionIdentity{}, false
-	}
-	defer s.pairingMu.Unlock()
-	store, subID, ok := s.pairingSubscriber(w, user.ID)
+	store, subID, ok := s.provenPairingSubscriber(ctx, w, user.ID, mark, func() (bool, error) {
+		current, err := s.users.Get(user.ID)
+		return err == nil && current.Active && current.SSOSub == claims.Sub && !current.SSOLinkRevoked(), nil
+	})
 	return store, subID, identity, ok
 }
 

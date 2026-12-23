@@ -7,10 +7,11 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // nativeRecoveryStall is how long a repair may go without finishing a step. The whole run
-// takes longer the more accounts there are; what bounds it is the evidence, which expires.
+// takes longer the more accounts there are; it ends when the evidence expires.
 const nativeRecoveryStall = 30 * time.Second
 
 // progressContext is a context that ends once limit has passed since its start or the last step.
@@ -56,13 +57,21 @@ func (s *Server) handleNativeRecoveryRepair(w http.ResponseWriter, r *http.Reque
 	}
 	step()
 	var plan []users.NativeAccountRepair
+	var expires time.Time
 	err := s.withNativeRecoveryOperator(ctx, operator, func(ctx context.Context, settings sso.SSOSettings, all []users.User) error {
 		var err error
-		plan, err = s.ssoLifecycle.NativeRecoveryRepairPlanHeld(ctx, s.stateDir, settings, []byte(s.pairingSecret), all)
+		if plan, err = s.ssoLifecycle.NativeRecoveryRepairPlanHeld(ctx, s.stateDir, settings, []byte(s.pairingSecret), all); err != nil {
+			return err
+		}
+		expires, err = s.ssoLifecycle.NativeRecoveryExpiryHeld()
 		return err
 	})
 	if err == nil {
 		step()
+		// The run ends with the evidence, waiting for a lock included.
+		var end context.CancelFunc
+		ctx, end = context.WithDeadline(vol.WithLockDeadline(ctx, expires), expires)
+		defer end()
 		err = s.ssoStore.WithCurrentSettings(ctx, func(ctx context.Context, settings sso.SSOSettings) error {
 			if settings != operator.settings {
 				return sso.ErrNativeRecovery
