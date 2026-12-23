@@ -7,7 +7,7 @@ func TestPGPV6ReadyRequiresEveryDeviceCodecAndCurrentPQDelivery(t *testing.T) {
 	const fp = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 	check := func(want bool) {
 		t.Helper()
-		ready, err := s.PGPV6Ready(2, fp)
+		ready, err := s.PGPV6Ready(2, fp, false)
 		if err != nil || ready != want {
 			t.Fatalf("ready=%v want=%v: %v", ready, want, err)
 		}
