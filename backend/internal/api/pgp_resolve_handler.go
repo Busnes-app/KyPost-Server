@@ -91,7 +91,7 @@ func (s *Server) handlePGPRecipientsResolve(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "failed to load pgp discovery suppressions", http.StatusInternalServerError)
 		return
 	}
-	resolver := &keyResolver{preferV6: preferV6(u, req.Sign), store: contactsStore, settings: settings, discover: true, suppressed: suppressed}
+	resolver := &keyResolver{keyless: s.keyless, preferV6: preferV6(u, req.Sign), store: contactsStore, settings: settings, discover: true, suppressed: suppressed}
 
 	type result struct {
 		Address     string `json:"address"`
@@ -116,7 +116,7 @@ func (s *Server) handlePGPRecipientsResolve(w http.ResponseWriter, r *http.Reque
 		seen[strings.ToLower(clean)] = true
 		rk, err := s.resolveRecipient(r.Context(), u, clean, resolver)
 		if err != nil {
-			http.Error(w, "recipient keys unavailable", http.StatusInternalServerError)
+			writeUnavailable(w)
 			return
 		}
 		results = append(results, result{

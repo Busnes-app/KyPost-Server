@@ -43,7 +43,8 @@ type resolvedKey struct {
 	Fingerprint string
 	Tier        resolveTier
 	Usable      bool
-	// Err is set when the address book could not be read at all. It is not
+	// Err is set when the address book, or the state of an address hosted here, could not
+	// be read at all. It is not
 	// tierNone: tierNone means "this recipient has no key", which the send
 	// path answers by offering the plaintext pickup fallback. A storage fault
 	// reported as tierNone would invite the sender to downgrade a recipient
@@ -79,6 +80,9 @@ type keyResolver struct {
 	// internalPQ lazily caches the request-scoped proven-address index for
 	// internal PQ discovery so multi-recipient requests scan org accounts once.
 	internalPQ *internalPQIndex
+	// keyless is Server.keyless: an address hosted here without a key of its own gets
+	// none from any rung, and an unreadable state is an error.
+	keyless func(ctx context.Context, address string) (bool, error)
 }
 
 // findContact returns the first contact whose email matches, case-
@@ -207,7 +211,8 @@ func pickWKD(c contacts.Contact, certs []wkdCert) (v4, v6, use *wkdCert, changed
 	return chosen[false], chosen[true], use, !continuity
 }
 
-// resolve runs the discovery ladder for one recipient:
+// resolve runs the discovery ladder for one recipient, unless the address is hosted here
+// and has no key of its own (keyless), which is final:
 //
 //  1. A usable key already pinned to a contact wins immediately, silently
 //     (tierContactVerified) — no network calls.
@@ -230,6 +235,11 @@ func (kr *keyResolver) resolve(ctx context.Context, email string) resolvedKey {
 		return resolvedKey{Tier: tierNone}
 	}
 	email = parsed.Address
+	if kr.keyless != nil {
+		if none, err := kr.keyless(ctx, email); err != nil || none {
+			return resolvedKey{Tier: tierNone, Err: err}
+		}
+	}
 	c, hasContact, err := findContact(kr.store, email)
 	if err != nil {
 		return resolvedKey{Tier: tierNone, Err: err}

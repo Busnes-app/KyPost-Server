@@ -1652,7 +1652,10 @@ address for internal discovery only through its native mailbox or a DKIM
 domain-proven send-as alias, never its self-declared IMAP login; an address two
 accounts prove yields no internal key. Masked addresses and shared mailboxes have no
 key of their own to look up, here or over WKD, and mail from them carries no
-`Autocrypt` header (`hasOwnKey`). `check` and `resolve` take `sign`: a signed
+`Autocrypt` header (`hasOwnKey`). For every address in this server's ledger the current
+state is read first (`keyless`): one without a key of its own gets none from a contact, a
+pin or WKD either. If that state can't be read, `check`, `resolve` and the server's own
+encryption answer `503`, never "no key", and nothing is sent. `check` and `resolve` take `sign`: a signed
 send by a sender without a v6 certificate keeps v4 keys, since a v6 delivery needs
 a v6 signing certificate. Server-custody senders keep their existing v4 resolver. To/Cc are partitioned by actual key version and
 selected encryption algorithm; every Bcc remains alone. Each copy retains identical
