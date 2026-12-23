@@ -32,16 +32,7 @@ func TestCommitWithoutAnAnswer(t *testing.T) {
 				return objects, mailbox.BodyScope{Cell: cell, Org: bodyOrg}, nil
 			})
 			t.Cleanup(func() { mailbox.SetObjectBodies(nil) })
-			var s *mailbox.Store
-			if layout == "shared" {
-				s = sharedStore(t, "mbxA")
-			} else {
-				var err error
-				if s, err = mailbox.Open(filepath.Join(t.TempDir(), "mailbox"), owner("mbxA"), mailbox.Limits{MessageBytes: 4 << 20, PayloadBytes: 64 << 20, Records: 100}); err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = s.Close() })
-			}
+			s := cutStore(t, layout)
 			cuts := int32(0)
 			lost := func(what string, write func() error) {
 				t.Helper()
@@ -80,13 +71,79 @@ func TestCommitWithoutAnAnswer(t *testing.T) {
 	}
 }
 
+func cutStore(t *testing.T, layout string) *mailbox.Store {
+	t.Helper()
+	if layout == "shared" {
+		return sharedStore(t, "mbxA")
+	}
+	s, err := mailbox.Open(filepath.Join(t.TempDir(), "mailbox"), owner("mbxA"), mailbox.Limits{MessageBytes: 4 << 20, PayloadBytes: 64 << 20, Records: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+// The commit never happened, and before the writer can ask, another write takes its place: the
+// same message under the ID the counter gives out again, or another job under the same ID. What
+// is stored then is not this write, which has failed.
+func TestLostCommitIsNotAnothersWrite(t *testing.T) {
+	for _, layout := range []string{"per account", "shared"} {
+		t.Run(layout, func(t *testing.T) {
+			dbbackend.RequirePostgres(t)
+			if layout == "shared" {
+				sharedv2test.Setup(t)
+			}
+			lose, lost := dbbackend.LoseCommitForTest(t)
+			s := cutStore(t, layout)
+			raw := msg("same", "bytes")
+			var lostID, otherID int64
+			appendTo := func(id *int64, folder string) func() error {
+				return func() (err error) { *id, err = s.Append(t.Context(), folder, bytes.NewReader(raw), true); return err }
+			}
+			deliver := func(id *int64, name string) func() error {
+				return func() (err error) { *id, err = s.Import(t.Context(), receipt(name), bytes.NewReader(raw)); return err }
+			}
+			queue := func(subject string) func() error {
+				job := mailbox.OutboxTestJob()
+				job.Deliveries[0].Raw = bytes.Replace(job.Deliveries[0].Raw, []byte("\r\n\r\n"), []byte("\r\nX-Test: "+subject+"\r\n\r\n"), 1)
+				return func() error {
+					return s.QueueOutbound(t.Context(), mailbox.OutboxMaster, mailbox.OutboxTestID, job)
+				}
+			}
+			for _, c := range []struct {
+				what         string
+				write, other func() error
+			}{
+				{"a draft, the same bytes in another folder", appendTo(&lostID, "Drafts"), appendTo(&otherID, "Sent")},
+				{"a delivery, the same bytes for another receipt", deliver(&lostID, "one"), deliver(&otherID, "two")},
+				{"an outgoing message, another under its ID", queue("one"), queue("two")},
+			} {
+				lose(func() {
+					if err := c.other(); err != nil {
+						t.Errorf("%s: the other write: %v", c.what, err)
+					}
+				})
+				if err, ran := c.write(), lost(); err == nil || !ran {
+					t.Errorf("%s: reported as stored (%v), message %d, the other's is %d", c.what, ran, lostID, otherID)
+				}
+			}
+			for folder, want := range map[string]int{"Drafts": 0, "Sent": 1, "INBOX": 1} {
+				if list, err := s.List(t.Context(), folder, 0, 10); err != nil || len(list) != want {
+					t.Errorf("%s: %d messages (%v), want %d", folder, len(list), err, want)
+				}
+			}
+		})
+	}
+}
+
 // Only what is stored is called stored: a commit that failed stays failed.
 func TestSettleCommitThatFailed(t *testing.T) {
 	dbbackend.RequirePostgres(t)
 	failed := errors.New("failed")
 	asked := 0
 	for _, landed := range []bool{false, true} {
-		err := dbbackend.SettleCommit(t.Context(), failed, func(ctx context.Context) (bool, error) {
+		err := dbbackend.SettleCommit(t.Context(), failed, "1", func(ctx context.Context) (bool, error) {
 			if asked++; asked == 1 {
 				return false, errors.New("no database yet") // asked again
 			}
@@ -95,6 +152,9 @@ func TestSettleCommitThatFailed(t *testing.T) {
 		if landed != (err == nil) || !landed && !errors.Is(err, failed) {
 			t.Errorf("landed %v: %v", landed, err)
 		}
+	}
+	if err := dbbackend.SettleCommit(t.Context(), failed, "", func(context.Context) (bool, error) { asked++; return true, nil }); !errors.Is(err, failed) {
+		t.Errorf("a transaction that wrote nothing: %v", err)
 	}
 	if asked != 3 {
 		t.Errorf("asked %d times, want 3", asked)

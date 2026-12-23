@@ -221,7 +221,8 @@ func (s *Store) QueueOutbound(ctx context.Context, master []byte, id string, job
 	if err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO outbox(id,ciphertext,sent_bytes,sent_reserved) VALUES(?,?,?,?)", id, sealed, sentBytes, reserved); err != nil {
+	var xact string
+	if err = tx.QueryRowContext(ctx, "INSERT INTO outbox(id,ciphertext,sent_bytes,sent_reserved) VALUES(?,?,?,?) RETURNING "+dbbackend.Xact(), id, sealed, sentBytes, reserved).Scan(&xact); err != nil {
 		return err
 	}
 	if job.Independent {
@@ -238,7 +239,8 @@ func (s *Store) QueueOutbound(ctx context.Context, master []byte, id string, job
 		return err
 	}
 	if err = tx.Commit(); err != nil {
-		if err = s.settle(ctx, err, "SELECT EXISTS (SELECT 1 FROM outbox WHERE id=?)", id); err != nil {
+		intent := sha256.Sum256(sealed)
+		if err = s.settle(ctx, err, xact, "SELECT EXISTS (SELECT 1 FROM outbox WHERE id=? AND sha256(ciphertext)=?)", id, intent[:]); err != nil {
 			return err
 		}
 	}

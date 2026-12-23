@@ -153,9 +153,9 @@ func (s *Store) tx(ctx context.Context, readOnly, lock bool, fn func(context.Con
 	return dbbackend.ScopedTx(ctx, *s.shared, dbbackend.TxOptions{ReadOnly: readOnly, Lock: lock}, fn)
 }
 
-// txSettled is tx for a write under the mailbox lock whose commit may answer nothing: landed
-// says, under the same lock, whether it is stored (dbbackend.SettleCommit).
-func (s *Store) txSettled(ctx context.Context, fn func(context.Context, pgx.Tx) error, landed func(context.Context, pgx.Tx) (bool, error)) error {
+// txSettled is tx for a write under the mailbox lock whose commit may answer nothing: fn sets
+// xact, and landed looks for its row under the same lock (dbbackend.SettleCommit).
+func (s *Store) txSettled(ctx context.Context, xact *string, fn func(context.Context, pgx.Tx) error, landed func(context.Context, pgx.Tx) (bool, error)) error {
 	refused := false
 	err := s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
 		err := fn(ctx, tx)
@@ -165,8 +165,11 @@ func (s *Store) txSettled(ctx context.Context, fn func(context.Context, pgx.Tx) 
 	if refused {
 		return err
 	}
-	return dbbackend.SettleCommit(ctx, err, func(ctx context.Context) (is bool, err error) {
+	return dbbackend.SettleCommit(ctx, err, *xact, func(ctx context.Context) (is bool, err error) {
 		err = s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) (err error) {
+			if err = tx.QueryRow(ctx, dbbackend.CommittedSQL, *xact).Scan(&is); err != nil || !is {
+				return err
+			}
 			is, err = landed(ctx, tx)
 			return err
 		})
@@ -203,7 +206,8 @@ type appendShared struct {
 func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, error) {
 	var id int64
 	var dup bool
-	err := s.txSettled(ctx, func(ctx context.Context, tx pgx.Tx) error {
+	var xact string
+	err := s.txSettled(ctx, &xact, func(ctx context.Context, tx pgx.Tx) error {
 		if a.gateway != "" {
 			var oldEnvelope, oldDigest, oldCopyID string
 			// A retired message (sys_retire_mailbox_rows) leaves its receipt
@@ -269,7 +273,7 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 		}
 		if id, err = s.insertMessageShared(ctx, tx, newMessage{folder: a.folder, raw: a.raw, stored: a.stored, pending: a.pending,
 			isPGP: a.isPGP, digest: a.digest, headers: headers, subject: subject, at: at.Format(time.RFC3339), seen: seen, starred: starred, draft: a.draft,
-			copyID: a.copy.id}); err != nil {
+			copyID: a.copy.id, xact: &xact}); err != nil {
 			return err
 		}
 		if a.sealed {
@@ -357,6 +361,7 @@ type newMessage struct {
 	pending                                     *pendingBody
 	isPGP, seen, starred, draft                 bool
 	headers                                     mail.Header
+	xact                                        *string // set to the transaction's dbbackend.Xact, when not nil
 }
 
 // insertMessageShared takes the next message ID from the parent row and
@@ -373,8 +378,11 @@ func (s *Store) insertMessageShared(ctx context.Context, tx pgx.Tx, m newMessage
 	// UPDATE waits for, so no row lands at a version the backfill has passed.
 	var id int64
 	var ver int
+	if m.xact == nil {
+		m.xact = new(string)
+	}
 	if err := tx.QueryRow(ctx, `UPDATE kypost_mail.mailboxes SET next_message_id = next_message_id + 1
- WHERE org_id = $1 AND mailbox_id = $2 RETURNING next_message_id - 1, active_thread_key_ver`, s.org(), s.mbx()).Scan(&id, &ver); err != nil {
+ WHERE org_id = $1 AND mailbox_id = $2 RETURNING next_message_id - 1, active_thread_key_ver, `+dbbackend.Xact(), s.org(), s.mbx()).Scan(&id, &ver, m.xact); err != nil {
 		return 0, err
 	}
 	if threadVersionHook != nil {

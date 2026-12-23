@@ -92,7 +92,7 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 		if err != nil || !t.matchesSender(sender) || t.digest != digest {
 			return ErrConflict
 		}
-		return s.settleAccept(ctx, tx.Commit(), gateway, id, sender, digest)
+		return tx.Commit()
 	}
 	if err != nil {
 		return err
@@ -104,7 +104,7 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 		if oldDigest != digest {
 			return ErrConflict
 		}
-		return s.settleAccept(ctx, tx.Commit(), gateway, id, sender, digest)
+		return tx.Commit()
 	}
 	bindings, err := readBindings(ctx, tx, gateway, id)
 	if err != nil {
@@ -131,14 +131,15 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 			return err
 		}
 	}
+	var xact string
 	if len(bound) == 0 {
-		if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET sender=?,digest=? WHERE gateway=? AND id=?`, blockReplayToken(digest, sender), digest, gateway, id); err != nil {
+		if err := tx.QueryRowContext(ctx, `UPDATE deliveries SET sender=?,digest=? WHERE gateway=? AND id=? RETURNING `+dbbackend.Xact(), blockReplayToken(digest, sender), digest, gateway, id).Scan(&xact); err != nil {
 			return err
 		}
 		if err := archive(ctx, tx, s.postgres, "INSERT", "imported", "gateway=? AND id=? AND state='staged'", gateway, id); err != nil {
 			return err
 		}
-		return s.settleAccept(ctx, tx.Commit(), gateway, id, sender, digest)
+		return s.settleAccept(ctx, tx.Commit(), xact, gateway, id, sender, digest)
 	}
 	err = saveCopyReceipts(ctx, tx, gateway, id, headers, bound, copies != nil, junk)
 	if err != nil {
@@ -152,7 +153,7 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 		if err := s.admitOrgPayload(ctx, tx, gateway, id, size, nil); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "UPDATE deliveries SET raw=?,digest=?,state='pending',scan_verdict=? WHERE gateway=? AND id=?", clean, digest, verdict, gateway, id); err != nil {
+		if err := tx.QueryRowContext(ctx, "UPDATE deliveries SET raw=?,digest=?,state='pending',scan_verdict=? WHERE gateway=? AND id=? RETURNING "+dbbackend.Xact(), clean, digest, verdict, gateway, id).Scan(&xact); err != nil {
 			return err
 		}
 		if sender != "" && gateway == LocalSMTPGateway && s.orgOf == nil {
@@ -160,7 +161,7 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 				return err
 			}
 		}
-		return s.settleAccept(ctx, tx.Commit(), gateway, id, sender, digest)
+		return s.settleAccept(ctx, tx.Commit(), xact, gateway, id, sender, digest)
 	}
 	var size int64
 	for m, c := range copies {
@@ -201,7 +202,7 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE deliveries SET raw=NULL,digest=?,state='pending',scan_verdict=? WHERE gateway=? AND id=?", digest, verdict, gateway, id); err != nil {
+	if err := tx.QueryRowContext(ctx, "UPDATE deliveries SET raw=NULL,digest=?,state='pending',scan_verdict=? WHERE gateway=? AND id=? RETURNING "+dbbackend.Xact(), digest, verdict, gateway, id).Scan(&xact); err != nil {
 		return err
 	}
 	if localSeal {
@@ -209,18 +210,21 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 			return err
 		}
 	}
-	return s.settleAccept(ctx, tx.Commit(), gateway, id, sender, digest)
+	return s.settleAccept(ctx, tx.Commit(), xact, gateway, id, sender, digest)
 }
 
 // settleAccept is dbbackend.SettleCommit for an acceptance: answered as failed, a stored
 // message is sent again, under a new ID, and arrives twice.
-func (s *Store) settleAccept(ctx context.Context, err error, gateway, id, sender, digest string) error {
-	return dbbackend.SettleCommit(ctx, err, func(ctx context.Context) (bool, error) {
+func (s *Store) settleAccept(ctx context.Context, err error, xact, gateway, id, sender, digest string) error {
+	return dbbackend.SettleCommit(ctx, err, xact, func(ctx context.Context) (bool, error) {
 		tx, err := s.db.BeginTx(ctx, nil) // takes the store's lock, as the acceptance did
 		if err != nil {
 			return false, err
 		}
 		defer func() { _ = tx.Rollback() }()
+		if is, err := dbbackend.Committed(ctx, tx, xact); err != nil || !is {
+			return false, err
+		}
 		var state, stored string
 		err = tx.QueryRowContext(ctx, "SELECT state,digest FROM deliveries WHERE gateway=? AND id=?", gateway, id).Scan(&state, &stored)
 		if errors.Is(err, sql.ErrNoRows) {

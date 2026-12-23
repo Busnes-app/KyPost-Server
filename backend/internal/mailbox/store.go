@@ -724,7 +724,8 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 		}
 	}
 	var id int64
-	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft,copy_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`, folder, stored, digest, headers.Get("From"), subject, headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339), seen, starred, draft, copy.id).Scan(&id); err != nil {
+	var xact string
+	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft,copy_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id,`+dbbackend.Xact(), folder, stored, digest, headers.Get("From"), subject, headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339), seen, starred, draft, copy.id).Scan(&id, &xact); err != nil {
 		return 0, err
 	}
 	if sealed {
@@ -784,7 +785,7 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	}
 	if err = commitBody(tx, pending); err != nil {
 		_ = tx.Rollback() // its lock, where the commit was never sent
-		if err = s.settle(ctx, err, "SELECT EXISTS (SELECT 1 FROM messages WHERE id=? AND digest=?)", id, digest); err != nil {
+		if err = s.settle(ctx, err, xact, "SELECT EXISTS (SELECT 1 FROM messages WHERE id=? AND digest=?)", id, digest); err != nil {
 			return 0, err
 		}
 	}
@@ -792,15 +793,18 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	return id, nil
 }
 
-// settle is dbbackend.SettleCommit for a write of this mailbox, which exists says is stored. A
+// settle is dbbackend.SettleCommit for a write of this mailbox, whose row exists looks for. A
 // write transaction takes the store's lock when it begins, so a commit still running is over.
-func (s *Store) settle(ctx context.Context, err error, exists string, args ...any) error {
-	return dbbackend.SettleCommit(ctx, err, func(ctx context.Context) (is bool, err error) {
+func (s *Store) settle(ctx context.Context, err error, xact, exists string, args ...any) error {
+	return dbbackend.SettleCommit(ctx, err, xact, func(ctx context.Context) (is bool, err error) {
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
 			return false, err
 		}
 		defer func() { _ = tx.Rollback() }()
+		if is, err = dbbackend.Committed(ctx, tx, xact); err != nil || !is {
+			return false, err
+		}
 		err = tx.QueryRowContext(ctx, exists, args...).Scan(&is)
 		return is, err
 	})
