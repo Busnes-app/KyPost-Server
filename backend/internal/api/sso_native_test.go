@@ -604,14 +604,15 @@ func TestNativeStartStoresNothing(t *testing.T) {
 	if after := tableRowCounts(t, globalDB); fmt.Sprint(after) != fmt.Sprint(before) {
 		t.Fatalf("starts changed stored rows:\nbefore %v\nafter  %v", before, after)
 	}
-	// The sealed state holds only the flow fields, never the caller's address.
+	// The sealed state holds only the flow fields, never the caller's address. The revocation
+	// mark ("r") is left out while it is 0.
 	raw, _ := base64.RawURLEncoding.DecodeString(last.State)
 	plain, err := srv.nativeFlowAEAD().Open(nil, nil, raw, nativeFlowAD(srv.nativeRedirectURI(), srv.ssoStore.Load()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	var fields map[string]any
-	if err := json.Unmarshal(plain, &fields); err != nil || len(fields) != 5 || strings.Contains(string(plain), "2001:db8") {
+	if err := json.Unmarshal(plain, &fields); err != nil || len(fields) != 6 || fields["s"] == nil || strings.Contains(string(plain), "2001:db8") {
 		t.Fatalf("sealed state = %s (%v)", plain, err)
 	}
 

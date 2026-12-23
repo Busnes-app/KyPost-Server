@@ -44,6 +44,15 @@ func stepUpNow(t *testing.T, s *Server, userID, password string) {
 	}
 }
 
+func stepUpIsFresh(t *testing.T, s *Server, r *http.Request, d time.Duration) bool {
+	t.Helper()
+	fresh, err := s.stepUpFresh(r, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fresh
+}
+
 func wantConfirmAgain(t *testing.T, what string, rec *httptest.ResponseRecorder) {
 	t.Helper()
 	var answer struct{ Error, Message string }
@@ -269,7 +278,7 @@ func TestStepUpFromAnotherVersion(t *testing.T) {
 	fresh := func() bool {
 		r := httptest.NewRequest(http.MethodGet, "/", nil)
 		r.AddCookie(&http.Cookie{Name: "kypost_session", Value: token})
-		return next.stepUpFresh(r, securityPageStepUpWindow)
+		return stepUpIsFresh(t, next, r, securityPageStepUpWindow)
 	}
 	stampSessionStepUp(s, u.ID, time.Now())
 	sess, _, err := s.lookupSession(t.Context(), token)
@@ -323,10 +332,10 @@ func TestStepUpCheckedDuringARevocation(t *testing.T) {
 	if err := s.revokeUserSessions(u.ID, token); err != nil {
 		t.Fatal(err)
 	}
-	s.recordStepUp(token, proof)
+	s.finishStepUp(httptest.NewRecorder(), token, proof)
 	r := httptest.NewRequest(http.MethodGet, "/", nil)
 	r.AddCookie(&http.Cookie{Name: "kypost_session", Value: token})
-	if sess, _, live := s.sessionOf(r); !live || sess.SteppedUpAt.IsZero() || s.stepUpFresh(r, time.Hour) {
+	if sess, _, live := s.sessionOf(r); !live || sess.SteppedUpAt.IsZero() || stepUpIsFresh(t, s, r, time.Hour) {
 		t.Fatal("a step-up proven before a revocation counts after it")
 	}
 }
