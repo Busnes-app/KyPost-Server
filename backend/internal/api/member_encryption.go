@@ -54,9 +54,9 @@ var errMemberKeys = errors.New("recipient keys could not be read")
 // It never looks at the sender's contacts, and no request field changes it. A refusal tells
 // who has a key, so it counts towards the sender's lookup limits as a lookup does; past them
 // it is ErrKeyLookupQuota and names nobody. Whose key counts is internalAccounts' answer, the one the lookup gives, so a
-// domain not verified yet or a hole in the ledger refuses the send too. sender is the account,
+// domain not verified yet or a hole in the ledger refuses the send too. caller is the sender,
 // empty for the outbox; path names the caller in the log, where each finding is one line.
-func (s *Server) requireMemberEncryption(ctx context.Context, sender, path string, deliveries []mailbox.OutboundDelivery) error {
+func (s *Server) requireMemberEncryption(ctx context.Context, caller AuthContext, path string, deliveries []mailbox.OutboundDelivery) error {
 	if !s.multiTenant() {
 		return nil
 	}
@@ -67,7 +67,7 @@ func (s *Server) requireMemberEncryption(ctx context.Context, sender, path strin
 	}
 	type certificates struct{ best, v4 string }
 	members, noKey := map[string]certificates{}, map[string]bool{}
-	err := s.internalAccounts(ctx, sender, recipients, func(address string, u *users.User) error {
+	err := s.internalAccounts(ctx, caller.UserID, recipients, func(address string, u *users.User) error {
 		if noKey[address] = true; u == nil {
 			return nil
 		}
@@ -83,7 +83,7 @@ func (s *Server) requireMemberEncryption(ctx context.Context, sender, path strin
 		return err
 	})
 	if err != nil {
-		s.recipientKeysFailed(sender, err)
+		s.recipientKeysFailed(caller.UserID, err)
 		s.countMemberEncryption(path, mode, "keys_unreadable", 1)
 		if mode == config.EncryptionReport {
 			return nil
@@ -129,14 +129,14 @@ func (s *Server) requireMemberEncryption(ctx context.Context, sender, path strin
 	if len(refused.recipients) == 0 || mode == config.EncryptionReport {
 		return nil
 	}
-	if sender == "" {
+	if caller.UserID == "" {
 		return refused
 	}
 	told := map[string]resolvedKey{}
 	for _, recipient := range refused.recipients {
 		told[strings.ToLower(strings.TrimSpace(recipient))] = resolvedKey{Usable: !slices.Contains(refused.noKey, recipient)}
 	}
-	u, err := s.users.Get(sender)
+	u, err := s.users.Get(caller.UserID)
 	if err == nil {
 		err = s.chargeKeyLookups(ctx, u, told)
 	}
@@ -144,7 +144,7 @@ func (s *Server) requireMemberEncryption(ctx context.Context, sender, path strin
 	case errors.Is(err, tenancy.ErrKeyLookupQuota):
 		return err
 	case err != nil:
-		s.recipientKeysFailed(sender, err)
+		s.recipientKeysFailed(caller.UserID, err)
 		return fmt.Errorf("%w: %w", errMemberKeys, err)
 	}
 	return refused
