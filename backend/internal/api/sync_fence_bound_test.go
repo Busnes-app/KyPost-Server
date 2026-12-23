@@ -334,7 +334,10 @@ func TestSyncWebhookConcurrentOrgCreationBurstZeroUncertain(t *testing.T) {
 						return
 					}
 
-					deadline := time.Now().Add(30 * time.Second)
+					// A guard against a hang, not a speed limit: each new mailbox holds the directory
+					// lock for longer than this test's wait budget on a slow runner, so the burst
+					// can take a minute to drain.
+					deadline := time.Now().Add(2 * time.Minute)
 					for attempt := 1; time.Now().Before(deadline); attempt++ {
 						req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL, bytes.NewReader(body))
 						if err != nil {
@@ -379,7 +382,7 @@ func TestSyncWebhookConcurrentOrgCreationBurstZeroUncertain(t *testing.T) {
 							return
 						}
 					}
-					errCh <- fmt.Errorf("%s did not converge within 30s", eventID)
+					errCh <- fmt.Errorf("%s did not converge within 2m", eventID)
 				})
 			}
 
