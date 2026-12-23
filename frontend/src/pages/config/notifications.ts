@@ -15,10 +15,6 @@ export type NotificationPrefs = {
   contentPreview: boolean;
 };
 
-export type NotificationVapidResponse = {
-  publicKey: string;
-};
-
 export type NotificationTestResponse = {
   ok: boolean;
   subscriptions: number;

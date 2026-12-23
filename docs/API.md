@@ -314,8 +314,7 @@ Notifications (scoped to the signed-in user unless noted):
 
 - `GET|PUT /api/notifications/preferences`
 - `GET /api/notifications/vapid-public-key`
-- `POST|DELETE /api/notifications/subscriptions` — this browser's push subscription. POST `{endpoint, keys: {p256dh, auth}}` stores it under the session's sign-in and answers `{ok, known: true, subscriptions}`. DELETE `{endpoint}` removes it
-- `POST /api/notifications/subscriptions/renew` — the same body; renews only a subscription this account already has. Otherwise nothing is stored and `known` is `false`: drop it in the browser. Earlier versions answer 404: change nothing
+- `POST|DELETE /api/notifications/subscriptions` — this browser's push subscription. POST `{endpoint, keys: {p256dh, auth}}` stores it under the session's sign-in and answers `{ok, subscriptions}`. DELETE `{endpoint}` removes it; `removed` says whether this account had it
 - `POST /api/notifications/test`
 - `POST /api/notifications/pairing` (step-up: `authSecret` or KySignOn, or `{"pageStepUp":true}` after a `POST /api/auth/step-up` on this session in the last five minutes, else 403 `step_up_required`; mints a 90-second single-use pairing token)
 - `POST /api/notifications/native/register` and `POST /api/notifications/native/deregister`. A device registered with a web-minted pairing token is pending (202) until approved; see [device approval](device-approval.md)

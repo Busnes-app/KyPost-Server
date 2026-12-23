@@ -102,7 +102,9 @@ has KyPost open. It ends when:
 - somebody else signs in to KyPost in the same browser
 
 Each visit stores it again under the present sign-in, so a browser in regular use never
-notices. Subscriptions from before this version end on 25 January 2027 at the latest, unless
+notices. One the browser has no record for could belong to several accounts, so the next
+visit replaces it without asking; if that fails, **Settings > Notifications** says that they
+are off in this browser. Subscriptions from before this version end on 25 January 2027 at the latest, unless
 that browser is used before. On a self-hosted server a KyIdentity logout and the 30 days
 don't apply.
 

@@ -6,13 +6,12 @@ import {
   normalizePrefs,
   shouldWarnAboutSleepState,
   type NotificationPrefs as NotificationPrefsData,
-  type NotificationTestResponse,
-  type NotificationVapidResponse
+  type NotificationTestResponse
 } from "../../pages/config/notifications";
 import type { LabelsResponse } from "../../pages/config/settings";
 import { ContentPreviewWarningDialog } from "../../components/ContentPreviewWarningDialog";
 import { APP_NAME } from "../../brand";
-import { dropPushSubscription, ownPushSubscription, storePushSubscription } from "../../lib/browserPush";
+import { dropPushSubscription, enablePushSubscription, pushIsOn } from "../../lib/browserPush";
 
 // cfg and labelsFromImap looked like candidates to share with ConfigPage
 // (the admin-only Labels tab and EmailServer's post-save refresh both touch
@@ -25,6 +24,8 @@ export function NotificationPrefs() {
   const [labelsFromImap, setLabelsFromImap] = useState<string[]>([]);
   const [prefs, setPrefs] = useState<NotificationPrefsData | null>(null);
   const [notifyStatus, setNotifyStatus] = useState("");
+  // Whether notifications reach this account in this browser; null until known.
+  const [onHere, setOnHere] = useState<boolean | null>(null);
   const [notifyTestBusy, setNotifyTestBusy] = useState(false);
   const [notifyUnsubscribeBusy, setNotifyUnsubscribeBusy] = useState(false);
   // Turning previews on is gated behind a warning the user has to sit through;
@@ -49,6 +50,11 @@ export function NotificationPrefs() {
     refreshNotificationPrefs().catch(() => {
       setNotifyStatus("Failed to load notification settings.");
     });
+  }, []);
+
+  const refreshOnHere = () => pushIsOn().then(setOnHere, () => setOnHere(false));
+  useEffect(() => {
+    void refreshOnHere();
   }, []);
 
   useEffect(() => {
@@ -80,12 +86,6 @@ export function NotificationPrefs() {
     }
   }
 
-  function base64URLToUint8Array(base64URL: string): Uint8Array<ArrayBuffer> {
-    const normalized = base64URL.replace(/-/g, "+").replace(/_/g, "/");
-    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
-    return Uint8Array.from(window.atob(padded), (c) => c.charCodeAt(0));
-  }
-
   async function registerDeviceForPush(): Promise<void> {
     if (!("Notification" in window)) {
       throw new Error("Notifications are not supported by this browser.");
@@ -102,20 +102,11 @@ export function NotificationPrefs() {
       throw new Error("Notification permission was not granted.");
     }
 
-    const vapid = await getJSON<NotificationVapidResponse>("/api/notifications/vapid-public-key");
     const registration = await navigator.serviceWorker.register("/sw.js");
     const readyRegistration = await navigator.serviceWorker.ready;
     const target = readyRegistration ?? registration;
 
-    let subscription = await ownPushSubscription(target.pushManager);
-    if (!subscription) {
-      subscription = await target.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey: base64URLToUint8Array(vapid.publicKey)
-      });
-    }
-
-    await storePushSubscription(subscription);
+    await enablePushSubscription(target.pushManager);
   }
 
   async function sendTestNotification() {
@@ -136,6 +127,7 @@ export function NotificationPrefs() {
       const detail = toErrorMessage(error, "unknown error");
       setNotifyStatus(`Failed to send test notification: ${detail}`);
     } finally {
+      void refreshOnHere();
       setNotifyTestBusy(false);
     }
   }
@@ -164,6 +156,7 @@ export function NotificationPrefs() {
       const detail = toErrorMessage(error, "unknown error");
       setNotifyStatus(`Failed to unsubscribe this device: ${detail}`);
     } finally {
+      void refreshOnHere();
       setNotifyUnsubscribeBusy(false);
     }
   }
@@ -304,6 +297,12 @@ export function NotificationPrefs() {
           {prefs.mode !== "keywords" ? (
             <p className="config-muted">Selections are saved now and will be used when Delivery Mode is set to IMAP keywords.</p>
           ) : null}
+
+          {onHere !== null && (
+            <p className="config-muted">
+              {onHere ? "Notifications are set up in this browser." : "Notifications are off in this browser. Send a test notification to turn them on."}
+            </p>
+          )}
 
           <div className="config-actions">
             <button type="button" className="btn-primary" onClick={() => void saveNotificationPrefs()}>Save Notifications</button>
