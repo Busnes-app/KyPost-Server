@@ -68,7 +68,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Ended once before the backup, and used again since.
-	if err := srv.revokeUserDevices(b.ID, credentialsChanged); err != nil {
+	if err := srv.revokeUserDevices(ctx, b.ID, credentialsChanged); err != nil {
 		t.Fatal(err)
 	}
 	mintSessionForTest(srv, b.ID)
