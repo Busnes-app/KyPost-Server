@@ -49,7 +49,9 @@ var (
 	ErrCell = errors.New("vol: object belongs to a cell this deployment does not serve")
 	// ErrWriteOnce is a write at a revision other than 0: objects are never replaced.
 	ErrWriteOnce = errors.New("vol: objects are written once")
-	errObject    = errors.New("vol: object authentication failed")
+	// ErrDamaged is an object that was read whole and does not open.
+	ErrDamaged = fmt.Errorf("%w: damaged", errObject)
+	errObject  = errors.New("vol: object authentication failed")
 )
 
 // DefaultAppPrefix is KyPost's first object-key segment (KYPOST_S3_PREFIX).
@@ -243,11 +245,11 @@ func (o *Object) Read(ctx context.Context, path string) ([]byte, int64, error) {
 		return nil, 0, err
 	}
 	if len(sealed) < 1 || sealed[0] != objectVersion {
-		return nil, 0, errObject
+		return nil, 0, ErrDamaged
 	}
 	body, err := aead.Open(nil, nil, sealed[1:], binding(path))
 	if err != nil || len(body) > MaxObject {
-		return nil, 0, errObject
+		return nil, 0, ErrDamaged
 	}
 	return body, 1, nil
 }

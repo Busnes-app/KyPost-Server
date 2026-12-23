@@ -567,6 +567,48 @@ func TestTickUserMalformedMIMEFailsOneMessageAndContinues(t *testing.T) {
 	}
 }
 
+// A message whose content is lost is recorded and announced once; mail after it goes through
+// the rules as usual, header rules included.
+func TestTickUserLostBodyFailsOneMessageAndContinues(t *testing.T) {
+	mail := &headerMailbox{headerLines: map[int][]string{11: {"X-Other: a"}}}
+	mail.msgs = []imapadapter.Message{{ID: "10", Subject: impersonatedNoticeSubjects[0], Sender: "a@example.test", ParseError: true, Lost: true}, {ID: "11", Subject: "valid", Sender: "sender@example.test", Body: "valid body"}}
+	p, u := newTickTestPoller(t, mail)
+	store := tickStore(t, p, u)
+	ruleStore, err := p.userRulesStore(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ruleStore.Upsert(rules.Rule{Name: "spam", Enabled: true,
+		Match:   rules.MatchGroup{Op: "allof", Conditions: []rules.Condition{{Field: "header", Header: "X-Spam-Flag", Comparator: "is", Value: "YES"}}},
+		Actions: []rules.Action{{Type: "keyword", Value: "Spam"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.tickUser(u, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if checkpointOf(t, store) != "11" || !seenForTest(t, store, "10") || !seenForTest(t, store, "11") {
+		t.Fatal("a lost body held later mail")
+	}
+	if len(mail.labelled) != 1 || !strings.HasPrefix(mail.labelled[0], "11:") {
+		t.Fatalf("labelled %+v, want message 11 only", mail.labelled)
+	}
+	if len(mail.batchUIDs) != 1 || mail.batchUIDs[0] != 11 { // asking for 10 fails the whole batch
+		t.Fatalf("headers asked for %v, want message 11 only", mail.batchUIDs)
+	}
+	recorded := 0
+	for _, d := range mustDecisions(t, store, 10) {
+		if d.MessageID == "10" {
+			recorded++
+		}
+		if d.MessageID == "10" && (d.Status != "failed" || d.Detail != imapadapter.ErrBodyLost.Error()) {
+			t.Fatalf("recorded %q: %s", d.Status, d.Detail)
+		}
+	}
+	if recorded != 1 { // a subject that looks like phishing changes nothing
+		t.Fatalf("%d decisions for the lost message, want 1", recorded)
+	}
+}
+
 // A source rejection must precede even the first FETCH or checkpoint read/write.
 func TestTickUserMailSourceMismatch(t *testing.T) {
 	mail := &scriptedMailbox{msgs: []imapadapter.Message{{ID: "1", Subject: "wrong source"}}}

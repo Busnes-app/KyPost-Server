@@ -241,6 +241,25 @@ describe("opening from search goes through openEmailDetails (run-4 M7)", () => {
     expect(screen.queryByText(/statement\.pdf/)).toBeNull();
   });
 
+  it("says when a search could not look at every message", async () => {
+    getJSON.mockImplementation((url: string) => Promise.resolve(
+      url.startsWith("/api/inbox") ? { tabs: ["Primary"], byTab: { Primary: [newsletter] } }
+        : url.startsWith("/api/labels") ? { configured: [], imap: [] }
+          : url.startsWith("/api/mail/search") ? { results: [hostile], incomplete: !url.includes("whole"), ...(url.includes("whole") ? { lostNotSearched: 2 } : {}) }
+            : {}
+    ));
+    const user = userEvent.setup();
+    renderReadPage();
+
+    await user.type(await screen.findByRole("searchbox", { name: "Search mail" }), "invoice{Enter}");
+    await screen.findByText("Invoice attached");
+    expect(screen.getByRole("button", { name: "Search again" })).toBeDefined();
+    await user.type(screen.getByRole("searchbox", { name: "Search mail" }), " whole{Enter}");
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Search again" })).toBeNull());
+    // Lost text is said too, and searching again would not help.
+    expect(screen.getByText(/The text of 2 messages was lost/)).toBeDefined();
+  });
+
   // Opening from search is opening: it marks the message read, which
   // setSelected did not do.
   it("marks a message opened from search as read", async () => {

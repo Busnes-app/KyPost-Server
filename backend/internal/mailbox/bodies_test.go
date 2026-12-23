@@ -320,7 +320,7 @@ func TestObjectBodyCrossOrgRefused(t *testing.T) {
 	must(t, err)
 	_, err = bob.db.Exec("UPDATE messages SET raw=? WHERE id=?", []byte{}, bobID)
 	must(t, err)
-	_, err = bob.db.Exec("INSERT INTO bodies VALUES(?,?,?,?)", bobID, object, size, sum)
+	_, err = bob.db.Exec("INSERT INTO bodies(message_id,object,size,sha256) VALUES(?,?,?,?)", bobID, object, size, sum)
 	must(t, err)
 	if got, err := bob.Raw(ctx, "INBOX", bobID); err == nil || got != nil {
 		t.Fatalf("bob read alice's object reference: %v", err)

@@ -55,7 +55,8 @@ function SentCard({ message }: { message: SentMember }) {
   const [body, setBody] = useState<{ body: string; bodyMode?: string } | null>(null);
   const [error, setError] = useState("");
   const load = () => {
-    if (body || error) return;
+    if (body) return;
+    setError(""); // opening the card again tries again
     const query = `messageId=${encodeURIComponent(message.messageId)}&mailbox=${encodeURIComponent(message.mailbox)}`;
     getJSON<{ body?: string; bodyMode?: string }>(`/api/mail/body?${query}`).then(
       (data) => setBody({ body: data.body ?? "", bodyMode: data.bodyMode }),
