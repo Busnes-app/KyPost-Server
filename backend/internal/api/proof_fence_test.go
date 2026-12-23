@@ -606,7 +606,7 @@ func TestAgentTokenThatCouldNotBeDeleted(t *testing.T) {
 func TestAgentTokenFromBeforePairingIDs(t *testing.T) {
 	srv, _, user, _ := linkedAgentOwner(t)
 	_, old := seedAgentToken(t, srv, user, state.AgentScopeRead, time.Now().Add(-time.Hour))
-	_, recent := seedAgentToken(t, srv, user, state.AgentScopeRead, time.Now())
+	_, recent := seedAgentToken(t, srv, user, state.AgentScopeRead, time.Now().Add(10*time.Second)) // by a clock that is ahead
 	if !mcpWorks(t, srv, old) {
 		t.Fatal("refused although nothing was revoked")
 	}
@@ -615,7 +615,7 @@ func TestAgentTokenFromBeforePairingIDs(t *testing.T) {
 		t.Error("an hour older than the revocation, and it works")
 	}
 	if mcpWorks(t, srv, recent) {
-		t.Error("made at the time of the revocation, perhaps by a clock that is ahead, and it works")
+		t.Error("made just before the revocation, by a clock that is ahead, and it works")
 	}
 	_, later := seedAgentToken(t, srv, user, state.AgentScopeRead, time.Now().Add((agentTokenClockSkew+2)*time.Second))
 	if !mcpWorks(t, srv, later) {
