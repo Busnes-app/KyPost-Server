@@ -144,8 +144,9 @@ func TestHostedComposeBrowserProof(t *testing.T) {
 	}
 }
 
-// Someone gets a key after compose looked them up: the send with their readable copy is
-// refused, compose looks again, and they get a copy their new key opens.
+// Someone gets a key after compose looked them up, on a server that starts to enforce just
+// then: the send with their readable copy is refused, compose looks again, and they get a
+// copy their new key opens.
 func TestHostedComposeKeyAfterLookupBrowserProof(t *testing.T) {
 	p := newComposeProof(t)
 	p.equip(p.a)
@@ -154,9 +155,13 @@ func TestHostedComposeKeyAfterLookupBrowserProof(t *testing.T) {
 	var lateKey *pgpmail.Identity
 	var first sync.Once
 	routes := p.srv.routes()
+	t.Setenv(config.InternalEncryptionEnv, config.EncryptionReport)
 	got := p.send("hosted-late-key-proof.mjs", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/mail/send-pgp" {
-			first.Do(func() { _, lateKey = p.equip(p.other) })
+			first.Do(func() {
+				_, lateKey = p.equip(p.other)
+				os.Setenv(config.InternalEncryptionEnv, config.EncryptionEnforce)
+			})
 		}
 		routes.ServeHTTP(w, r)
 	}), map[string]string{"To": to, "Late": late})
