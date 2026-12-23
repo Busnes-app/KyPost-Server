@@ -49,7 +49,7 @@ func TestSystemAreasAreComplete(t *testing.T) {
 	for use := range used {
 		table, code, _ := strings.Cut(use, " ")
 		if granted[table] != "" && !listed[use] {
-			t.Errorf("%s uses %s, which system_areas.txt does not list: new code runs under a tenant's scope (dbbackend.ScopedTx)", code, table)
+			t.Errorf("%s uses %s, which system_areas.txt does not list: a tenant's rows are for code under its scope (dbbackend.ScopedTx); list only what the platform needs, or a change inside an area that has not moved", code, table)
 		}
 	}
 	for use := range listed {

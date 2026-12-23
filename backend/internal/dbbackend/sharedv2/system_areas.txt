@@ -712,6 +712,7 @@ kypost_state.meta SELECT, INSERT, UPDATE, DELETE
 	state.Store.RaiseRestoreMark
 	state.Store.RecordTenancy
 	state.Store.RestoreMark
+	state.Store.RestoreMarkDue
 	state.Store.RevokeUserSessions
 	state.Store.SessionWithSSOEpoch
 	state.Store.Setting
