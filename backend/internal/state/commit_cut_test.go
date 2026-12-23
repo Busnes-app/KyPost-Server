@@ -2,6 +2,7 @@ package state
 
 import (
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
@@ -72,5 +73,34 @@ func TestScheduledAndClaimedMeanwhile(t *testing.T) {
 	err = s.AddScheduledSend(t.Context(), ScheduledSend{ID: "one", UserID: "u", Mailbox: "u", SendAt: 100, CreatedAt: 1, Sealed: []byte("job"), Summary: []byte("sum")}, 50, 1<<30)
 	if ran := interrupted(); err != nil || !ran {
 		t.Errorf("stored, claimed, and reported as %v (%v)", err, ran)
+	}
+}
+
+// A claimed scheduled message, and one on its way back to Drafts, are the claimant's also when
+// the claim brought no answer. Left "sending" or "drafting" they would wait until it ends.
+func TestScheduledClaimsWithoutAnAnswer(t *testing.T) {
+	arm, cut := dbbackend.CutCommitForTest(t)
+	s := newScheduledStore(t)
+	addScheduled(t, s, "one", "u", 100)
+	arm(1)
+	row, ok, err := s.ClaimScheduledSend(t.Context(), 200, "me")
+	if err != nil || !ok || row.ID != "one" || string(row.Sealed) != "job" {
+		t.Fatalf("claimed, and answered %+v %v %v", row, ok, err)
+	}
+	if ok, err := s.DelayScheduledSend(t.Context(), "one", ScheduledSending, ScheduledReturning, "late", 0, time.Unix(200, 0)); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	arm(1)
+	if ok, err := s.ClaimScheduledReturn(t.Context(), "one", "me"); err != nil || !ok {
+		t.Fatalf("claimed, and answered %v %v", ok, err)
+	}
+	if cut() != 2 {
+		t.Fatalf("%d commits lost their answer, want 2", cut())
+	}
+	if ok, err := s.ClaimScheduledReturn(t.Context(), "one", "other"); err != nil || ok {
+		t.Fatal("claimed twice", ok, err)
+	}
+	if _, ok, err := s.ClaimScheduledSend(t.Context(), 200, "other"); err != nil || ok {
+		t.Fatal("claimed twice", ok, err)
 	}
 }

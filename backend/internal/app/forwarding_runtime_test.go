@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -33,6 +34,7 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 	raw := []byte("From: " + sender + "\r\nTo: " + source + "\r\nSubject: " + subject + "\r\n\r\nbody\r\n")
 	for _, tc := range []struct {
 		name       string
+		cuts       int32 // commits without an answer from the attempt's on (PostgreSQL)
 		scan       ingress.ScanVerdict
 		keep, send bool
 		changeRule bool
@@ -40,19 +42,26 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 		wantLocal  bool
 		redirect   string
 	}{
-		{"keep-copy", ingress.ScanClean, true, true, false, 250, true, ""},
-		{"no-copy-only-on-acceptance", ingress.ScanClean, false, true, false, 250, false, ""},
-		{"no-copy-uncertain-falls-back", ingress.ScanClean, false, true, false, 0, true, ""},
-		{"unknown-scanner-verdict", ingress.ScanUnknown, false, false, false, 0, true, ""},
-		{"mutated-rules-before-dispatch", ingress.ScanClean, false, false, true, 0, true, ""},
-		{"redirect-only-keeps-copy", ingress.ScanClean, false, true, false, 250, true, "only"},
-		{"global-duplicate-redirect-keeps-copy", ingress.ScanClean, false, true, false, 250, true, "dedupe"},
-		{"preceding-stop-prevents-redirect", ingress.ScanClean, false, false, false, 0, true, "stop"},
-		{"first-rcpt-before-grant-keeps-local", ingress.ScanClean, false, false, false, 0, true, "late"},
-		{"redirect-edit-cancels-before-dispatch", ingress.ScanClean, false, false, true, 0, true, "only"},
-		{"final-junk-prevents-redirect", ingress.ScanClean, false, false, false, 0, true, "junk"},
+		{"keep-copy", 0, ingress.ScanClean, true, true, false, 250, true, ""},
+		{"no-copy-only-on-acceptance", 0, ingress.ScanClean, false, true, false, 250, false, ""},
+		{"no-copy-uncertain-falls-back", 0, ingress.ScanClean, false, true, false, 0, true, ""},
+		{"unknown-scanner-verdict", 0, ingress.ScanUnknown, false, false, false, 0, true, ""},
+		{"mutated-rules-before-dispatch", 0, ingress.ScanClean, false, false, true, 0, true, ""},
+		{"redirect-only-keeps-copy", 0, ingress.ScanClean, false, true, false, 250, true, "only"},
+		{"global-duplicate-redirect-keeps-copy", 0, ingress.ScanClean, false, true, false, 250, true, "dedupe"},
+		{"preceding-stop-prevents-redirect", 0, ingress.ScanClean, false, false, false, 0, true, "stop"},
+		{"first-rcpt-before-grant-keeps-local", 0, ingress.ScanClean, false, false, false, 0, true, "late"},
+		{"redirect-edit-cancels-before-dispatch", 0, ingress.ScanClean, false, false, true, 0, true, "only"},
+		{"final-junk-prevents-redirect", 0, ingress.ScanClean, false, false, false, 0, true, "junk"},
+		{"attempt-without-an-answer-is-sent", 1, ingress.ScanClean, true, true, false, 250, true, ""},
+		{"authority-lost-gives-the-attempt-back", 2, ingress.ScanClean, true, false, false, 0, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var after func(string, int32)
+			var cut func() int32
+			if tc.cuts > 0 {
+				after, cut = dbbackend.CutAfterForTest(t)
+			}
 			r, owners := receivingFixture(t)
 			u := owners[0]
 			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
@@ -152,7 +161,7 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 				t.Fatal(err)
 			}
 			jobs, err := r.holding.ReadyForwardAttempts(ctx)
-			if err != nil || (len(jobs) == 1) != (tc.send || tc.changeRule) {
+			if err != nil || (len(jobs) == 1) != (tc.send || tc.changeRule || tc.cuts > 0) {
 				t.Fatalf("first accept staged %d jobs for verdict %d: %v", len(jobs), tc.scan, err)
 			}
 			if d, err = r.holding.Get(ctx, receivingGateway, d.ID); err != nil {
@@ -189,7 +198,31 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 				}
 			}
 			checkLocal(tc.keep || tc.scan != ingress.ScanClean || tc.redirect != "")
-			if err := r.dispatchForwards(ctx); err != nil {
+			if tc.cuts > 0 {
+				after("INSERT INTO forward_attempts", tc.cuts)
+			}
+			if tc.cuts > 1 {
+				k, from := jobs[0], "attempt@return.example.test"
+				payload := profile.key("payload")
+				if err := r.withForwardRules(ctx, u.ID, nil, func(policy, _ string) error {
+					k.Policy = policy
+					return r.life.WithNativeForwardingAccess(ctx, r.stateDir, r.configDir, sso.NewStore(r.configDir), r.domains, r.accounts, u.ID, target, func(ctx context.Context, stamp string) error {
+						_, err := r.holding.BeginForwardAttempt(ctx, k, stamp, from, payload[:])
+						return err
+					})
+				}); err != nil {
+					t.Fatal(err)
+				}
+				// Not sent, and not taken for sent: it waits for its next attempt.
+				if err := r.giveBackForward(k, from); err != nil || cut() != tc.cuts {
+					t.Fatal(err, cut())
+				}
+				if got, err := r.holding.ForwardOutcomes(ctx, u.ID); err != nil || got.Relayed != 0 || got.Uncertain != 0 || got.Pending != 1 {
+					t.Fatalf("%+v %v", got, err)
+				}
+				return
+			}
+			if err := r.dispatchForwards(ctx); err != nil || tc.cuts > 0 && cut() != tc.cuts {
 				t.Fatal(err)
 			}
 			var delivered forwardWireReceipt

@@ -172,7 +172,7 @@ func TestITIPSealedSends(t *testing.T) {
 
 	// At expiry the row goes; KyPost answers expired from then on.
 	f.srv.sweepSealedSends(context.Background(), time.Unix(mail.Expires, 0))
-	if fresh, err := f.srv.globalStore.ClaimSealedSend(context.Background(), state.SealedSend{MessageID: mail.MessageID, UserID: "u", Job: "x", ExpiresAt: 1}); err != nil || !fresh {
+	if _, fresh, err := f.srv.globalStore.ClaimSealedSend(context.Background(), state.SealedSend{MessageID: mail.MessageID, UserID: "u", Job: "x", ExpiresAt: 1}); err != nil || !fresh {
 		t.Fatal("expired row kept", fresh, err)
 	}
 }
@@ -255,7 +255,7 @@ func TestITIPSealedSMTPFailureReleasesClaim(t *testing.T) {
 	if rec := postSealed(t, f.srv, good); rec.Code != http.StatusServiceUnavailable || answerCode(rec) != "smtp_failed" {
 		t.Fatalf("relay down: %d %s", rec.Code, rec.Body)
 	}
-	if fresh, err := f.srv.globalStore.ClaimSealedSend(context.Background(), state.SealedSend{MessageID: "BBBBBBBBBBBBBBBBBBBBBB", UserID: "u", Job: "probe", ExpiresAt: 1}); err != nil || !fresh {
+	if _, fresh, err := f.srv.globalStore.ClaimSealedSend(context.Background(), state.SealedSend{MessageID: "BBBBBBBBBBBBBBBBBBBBBB", UserID: "u", Job: "probe", ExpiresAt: 1}); err != nil || !fresh {
 		t.Fatal("a send that never went out kept its message ID", fresh, err)
 	}
 }
@@ -287,7 +287,7 @@ func TestITIPSealedNeedsPaidOrgForOutside(t *testing.T) {
 func TestSealedSweeperRunsWithoutKeys(t *testing.T) {
 	f := newSealedFixture(t)
 	ctx := context.Background()
-	if fresh, err := f.srv.globalStore.ClaimSealedSend(ctx, state.SealedSend{MessageID: "Z0Zx1Yw2Vv3Uu4Tt5Ss6Rr", UserID: f.userID, Job: "j", ExpiresAt: time.Now().Add(-time.Minute).Unix()}); err != nil || !fresh {
+	if _, fresh, err := f.srv.globalStore.ClaimSealedSend(ctx, state.SealedSend{MessageID: "Z0Zx1Yw2Vv3Uu4Tt5Ss6Rr", UserID: f.userID, Job: "j", ExpiresAt: time.Now().Add(-time.Minute).Unix()}); err != nil || !fresh {
 		t.Fatal(fresh, err)
 	}
 	f.srv.SetSealedKeys(nil)

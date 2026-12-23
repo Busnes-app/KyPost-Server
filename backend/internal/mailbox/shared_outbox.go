@@ -113,6 +113,13 @@ func (s *Store) queueOutboundShared(ctx context.Context, master []byte, id strin
 	return err
 }
 
+func (s *Store) outboundProgressShared(ctx context.Context, id string) (progress string, err error) {
+	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(ctx, outboundProgress+"kypost_mail.outbox_deliveries WHERE org_id = $1 AND mailbox_id = $2 AND job = $3", s.org(), s.mbx(), id).Scan(&progress)
+	})
+	return progress, err
+}
+
 func (s *Store) claimOutboundShared(ctx context.Context, master []byte, id string, sequence int, generation string) (OutboundDelivery, string, error) {
 	var delivery OutboundDelivery
 	var claim string

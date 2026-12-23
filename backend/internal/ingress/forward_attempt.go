@@ -9,6 +9,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"strings"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
 
 const forwardAttemptSchema = `
@@ -70,7 +72,8 @@ func (s *Store) BeginForwardAttempt(ctx context.Context, scope ForwardScope, cur
 	if err != nil {
 		return nil, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	// Nothing is sent yet: an attempt that is stored and looks failed would never be tried again.
+	tx, err := s.db.BeginTx(pgdialect.Settled(ctx), nil)
 	if err != nil {
 		return nil, err
 	}

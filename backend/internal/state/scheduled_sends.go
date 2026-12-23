@@ -105,7 +105,9 @@ func (s *Store) ClaimScheduledSend(ctx context.Context, now int64, claimant stri
 		query = strings.ReplaceAll(query, "claimant=?2", "claimant=?1")
 		args = []any{claimant}
 	}
-	err := s.db.QueryRowContext(ctx, query, args...).
+	// Nothing is sent yet: a claim that is stored and looks failed would stay "sending", and hold
+	// up the user's other rows, until this process ends.
+	err := s.db.QueryRowContext(pgdialect.Settled(ctx), query, args...).
 		Scan(&r.ID, &r.UserID, &r.Mailbox, &r.SendAt, &r.Reason, &r.Sealed, &r.Summary, &r.CreatedAt, &r.NextAttempt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ScheduledSend{}, false, nil
@@ -141,7 +143,7 @@ func (s *Store) moveScheduledSend(ctx context.Context, id, from, to, reason, nex
 // ClaimScheduledReturn takes a returning row for claimant before its draft is saved: of two
 // sweepers racing one row, one saves the draft.
 func (s *Store) ClaimScheduledReturn(ctx context.Context, id, claimant string) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE scheduled_sends SET status='drafting', claimant=? WHERE id=? AND status='returning'`, claimant, id)
+	res, err := s.db.ExecContext(pgdialect.Settled(ctx), `UPDATE scheduled_sends SET status='drafting', claimant=? WHERE id=? AND status='returning'`, claimant, id)
 	if err != nil {
 		return false, err
 	}

@@ -46,7 +46,9 @@ github.com/Busnes-app/kypost-server/backend/internal/mailmsg.SetRelayTransportFo
 # dbbackend's unexported selection; the mutating ones panic outside a test binary.
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.CutCommitForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.InterruptCommitForTest
-github.com/Busnes-app/kypost-server/backend/internal/dbbackend.commitRelay
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.CutAfterForTest
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.answerRelay
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.isCommit
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.SetURLForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.ReloadForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.FreshDatabaseForTest

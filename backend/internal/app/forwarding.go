@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
@@ -390,6 +391,9 @@ func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.Forwar
 		})
 	})
 	unlock()
+	if err != nil && raw != nil {
+		return errors.Join(err, r.giveBackForward(k, from))
+	}
 	var suppressed *state.SuppressedError
 	if errors.Is(err, ingress.ErrForwardAttempt) || errors.Is(err, ingress.ErrCapacity) || errors.Is(err, sso.ErrNativeProvisioning) || errors.Is(err, ingress.ErrForwardDestination) || errors.Is(err, state.ErrSendPaused) || errors.As(err, &suppressed) {
 		return r.holding.CancelForwardJob(ctx, k)
@@ -407,6 +411,19 @@ func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.Forwar
 		return r.forwardState.RecordSESMessage(finish, ingress.ForwardFeedbackID(from), k.Owner, "", 1, time.Now().Unix())
 	}
 	return nil
+}
+
+// giveBackForward ends an attempt that is stored although the authority around it then failed, as
+// when a failover breaks a connection. Nothing was sent: it waits for its next attempt, which
+// checks the authority again.
+func (r *receivingRuntime) giveBackForward(k ingress.ForwardScope, from string) error {
+	return pgdialect.Ask(func(ctx context.Context) error {
+		err := r.holding.FinishForwardAttempt(ctx, k, from, string(mailmsg.ForwardSMTPRetry))
+		if errors.Is(err, ingress.ErrForwardAttempt) {
+			return nil // given back already
+		}
+		return err
+	})
 }
 
 func (r *receivingRuntime) openForwarding() {

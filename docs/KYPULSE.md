@@ -35,13 +35,15 @@ private LAN address is allowed, as for every other KyPulse egress.
 
 Signed with `ky-primitives/syncauth` v1 under the pair secret (`Headers.Apply` /
 `FromRequest`). KyPost checks the event type equals the route's, then `syncauth.Verify`
-with a replay guard (`DefaultWindow`, 100000 IDs). A verified replay is answered 200
-`{"outcome":"duplicate"}` without sending again; any other failure is 401
+with a replay guard (`DefaultWindow`, 100000 IDs). A verified replay runs again
+and is answered by the event ID's claim (below); any other failure is 401
 `{"error":"Bad signature","code":"bad_signature"}`. The event ID is stable across
 KyPulse's retries of one alert: `kypulse-alert-<KyPulse event id>`, or
-`kypulse-test-<random>` for a test. KyPost forgets an event ID when it refused or failed
-without storing a message, so a retry of that ID is processed again; it keeps the ID once a
-message is stored for sending.
+`kypulse-test-<random>` for a test. KyPost claims an event ID
+for a day before it sends. A retry is `duplicate` only when the first request was handed over:
+the relay took it, or the outbox holds it and finishes it. If it wasn't, the retry sends. If it
+may have gone out and KyPost can't tell, the retry is refused with `not_confirmed` and nothing
+is sent again.
 
 ## Send: KyPulse → KyPost
 
@@ -67,7 +69,8 @@ most 64 characters, and KyPulse shows the code.
 |---|---|---|
 | 404 | `kypulse_off` | KyPost is not paired with KyPulse. |
 | 401 | `bad_signature` | Wrong event type or signature. |
-| 200 | `duplicate` (as `outcome`) | Verified replay; nothing sent. |
+| 200 | `duplicate` (as `outcome`) | An earlier request with this event ID was handed over; nothing is sent again. |
+| 409 | `not_confirmed` | An earlier request with this event ID may have gone out; it isn't sent again. |
 | 400 | `bad_body` | Malformed JSON, an unknown or missing field, or a field outside its rule. |
 | 404 | `no_user` | No active account for `(issuer, sub)`, its SSO link is revoked, or a dedicated administrator identity. |
 | 409 | `alerts_off` | The owner has not turned on "Let KyPulse send alerts from my mailbox". |

@@ -4,37 +4,78 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
 
-// SealedSend is one KyCalendar sealed send (docs/calendar-sealed-send.md): the client's
-// message ID, its user, the native outbox job carrying it (Mailbox "" for an IMAP send) and the
-// payload's expiry, Unix seconds. It holds no content.
+// SealedSend is the claim of one suite send: a KyCalendar sealed send (docs/calendar-sealed-send.md)
+// under the client's message ID, or a KyPulse alert under KyPulseClaim. It names the user, the
+// native outbox job carrying it (Mailbox "" for an IMAP send) and the expiry, Unix seconds. Job
+// is also the claim's token; "" says that an IMAP send was handed over. It holds no content.
 type SealedSend struct {
 	MessageID, UserID, Mailbox, Job string
 	ExpiresAt                       int64
 }
 
-// ClaimSealedSend records a sealed send before anything goes out and reports false when the
-// message ID was already taken: a retry, answered as a duplicate.
-func (s *Store) ClaimSealedSend(ctx context.Context, r SealedSend) (bool, error) {
+const kypulseClaim = "kypulse:"
+
+// KyPulseClaim is the MessageID of a KyPulse alert's claim.
+func KyPulseClaim(userID, eventID string) string { return kypulseClaim + userID + ":" + eventID }
+
+// KyPulse reports a claim of a KyPulse alert, whose outbox job doesn't end with it.
+func (r SealedSend) KyPulse() bool { return strings.HasPrefix(r.MessageID, kypulseClaim) }
+
+// ClaimSealedSend records a send before anything goes out. When the message ID was taken before,
+// fresh is false and the earlier claim comes back, which alone doesn't say that it was sent.
+func (s *Store) ClaimSealedSend(ctx context.Context, r SealedSend) (claim SealedSend, fresh bool, err error) {
 	if r.MessageID == "" || r.UserID == "" || r.Job == "" || r.ExpiresAt <= 0 {
-		return false, errInvalidKey
+		return SealedSend{}, false, errInvalidKey
 	}
-	var got string
-	err := s.db.QueryRowContext(pgdialect.AtomicWrite(ctx), `INSERT INTO calendar_sealed_sends (message_id, user_id, mailbox, job, expires_at) VALUES (?, ?, ?, ?, ?)
-ON CONFLICT (message_id) DO NOTHING RETURNING message_id`, r.MessageID, r.UserID, r.Mailbox, r.Job, r.ExpiresAt).Scan(&got)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+	err = askAgain(ctx, func(ctx context.Context) error {
+		claim = r
+		err := s.db.QueryRowContext(pgdialect.AtomicWrite(ctx), `INSERT INTO calendar_sealed_sends (message_id, user_id, mailbox, job, expires_at) VALUES (?, ?, ?, ?, ?)
+ON CONFLICT (message_id) DO NOTHING RETURNING job`, r.MessageID, r.UserID, r.Mailbox, r.Job, r.ExpiresAt).Scan(&claim.Job)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = s.db.QueryRowContext(ctx, `SELECT user_id, mailbox, job, expires_at FROM calendar_sealed_sends WHERE message_id = ?`, r.MessageID).
+				Scan(&claim.UserID, &claim.Mailbox, &claim.Job, &claim.ExpiresAt)
+		}
+		return err
+	})
+	return claim, err == nil && claim.Job == r.Job, err // the job is this attempt's own: its claim, also when the answer was lost
+}
+
+// askAgain repeats a statement that is safe to repeat while PostgreSQL is away. An AtomicWrite
+// commits by itself, without a mark (pgdialect.Settled); here the claim's random job is one.
+func askAgain(ctx context.Context, statement func(context.Context) error) error {
+	if !dbbackend.Postgres() {
+		return statement(ctx)
 	}
-	return err == nil, err
+	return pgdialect.Ask(statement)
+}
+
+// MoveSealedSend gives a claim another job, "" once an IMAP send was handed over, and reports
+// whether the claim was still job's.
+func (s *Store) MoveSealedSend(ctx context.Context, messageID, job, next string) (moved bool, err error) {
+	err = askAgain(ctx, func(ctx context.Context) error {
+		var got string
+		err := s.db.QueryRowContext(pgdialect.AtomicWrite(ctx), `UPDATE calendar_sealed_sends SET job = ? WHERE message_id = ? AND job IN (?, ?) RETURNING job`, next, messageID, job, next).Scan(&got)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		moved = err == nil
+		return err
+	})
+	return moved, err
 }
 
 // ReleaseSealedSend undoes this attempt's claim: it was refused before anything could go out.
 func (s *Store) ReleaseSealedSend(ctx context.Context, messageID, job string) error {
-	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `DELETE FROM calendar_sealed_sends WHERE message_id = ? AND job = ?`, messageID, job)
-	return err
+	return askAgain(ctx, func(ctx context.Context) error {
+		_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `DELETE FROM calendar_sealed_sends WHERE message_id = ? AND job = ?`, messageID, job)
+		return err
+	})
 }
 
 // ExpiredSealedSends lists up to limit sends whose payload expired at or before now.

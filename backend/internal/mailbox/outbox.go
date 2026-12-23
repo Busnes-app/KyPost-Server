@@ -476,6 +476,21 @@ func (s *Store) ReadOutbound(ctx context.Context, master []byte, id string) (Out
 	return job, statuses, sent, tx.Commit()
 }
 
+// OutboundProgress says how far job id got: "" when it isn't in the outbox, "failed" when every
+// delivery failed for good, "uncertain" when one may have gone out and nobody knows, and "queued"
+// otherwise: accepted, or still the outbox's to finish. Unlike ReadOutbound's, its error never
+// stands for a job that isn't there.
+func (s *Store) OutboundProgress(ctx context.Context, id string) (progress string, err error) {
+	if s.shared != nil {
+		return s.outboundProgressShared(ctx, id)
+	}
+	err = s.db.QueryRowContext(ctx, outboundProgress+"outbox_deliveries WHERE job=?", id).Scan(&progress)
+	return progress, err
+}
+
+const outboundProgress = `SELECT CASE WHEN count(*)=0 THEN '' WHEN count(CASE WHEN state='uncertain' THEN 1 END)>0 THEN 'uncertain'
+	 WHEN count(CASE WHEN state<>'failed' THEN 1 END)=0 THEN 'failed' ELSE 'queued' END FROM `
+
 // ClaimOutbound runs under current domain/directory/users/key/device/alias
 // authority. Its durable claim is the authorization boundary; release all
 // authority locks before network I/O. A submitting/crashed job is never reclaimed

@@ -58,6 +58,7 @@ var sealedText = map[string]string{
 	"suppressed":            "the recipient is on the user's suppression list",
 	"send_paused":           "the user's sending is paused for review",
 	"send_safety":           "outbound safety checks refused the message",
+	"not_confirmed":         "an earlier attempt may have been sent; it is not sent again",
 	"smtp_failed":           "the mail relay did not accept the message; retry later",
 	"unavailable":           "storage unavailable; retry later",
 }
@@ -86,8 +87,7 @@ func (s *Server) serveSealed(w http.ResponseWriter, r *http.Request, eventType s
 	ev, err := s.kycal.Verify(r, eventType, body)
 	switch {
 	case errors.Is(err, syncauth.ErrReplay):
-		writeJSON(w, http.StatusOK, map[string]any{"outcome": "duplicate"})
-		return
+		// Seen is not sent: the claim of the message ID decides.
 	case errors.Is(err, syncauth.ErrReplayGuardFull):
 		w.Header().Set("Retry-After", "5")
 		writeITIP(w, http.StatusServiceUnavailable, "unavailable", "KyPost cannot check this request right now; retry")
@@ -101,6 +101,9 @@ func (s *Server) serveSealed(w http.ResponseWriter, r *http.Request, eventType s
 	if f == nil {
 		f = s.sendITIP(r.Context(), ev.ID, body, sealed)
 	}
+	if sealed != nil && sealed.claimed {
+		s.endClaim(r.Context(), state.SealedSend{MessageID: sealed.mail.MessageID, Mailbox: sealed.mailbox, Job: sealed.job}, f)
+	}
 	if f == nil {
 		s.logger.Info("kycalendar sealed send completed", "event_id", ev.ID)
 		writeJSON(w, http.StatusAccepted, map[string]any{"outcome": "sent"})
@@ -108,11 +111,6 @@ func (s *Server) serveSealed(w http.ResponseWriter, r *http.Request, eventType s
 	}
 	if !f.keep {
 		s.kycal.Forget(ev.ID)
-		if sealed != nil && sealed.claimed {
-			if err := s.globalStore.ReleaseSealedSend(context.WithoutCancel(r.Context()), sealed.mail.MessageID, sealed.job); err != nil {
-				s.logger.Error("kycalendar sealed claim not released", "event_id", ev.ID)
-			}
-		}
 	}
 	s.logger.Info("kycalendar sealed send refused", "event_id", ev.ID, "result", f.code)
 	if f.code == "duplicate" {
@@ -215,15 +213,12 @@ func (s *Server) admitSealed(ctx context.Context, u users.User, recipients []str
 			return errUnavailable
 		}
 	}
-	fresh, err := s.globalStore.ClaimSealedSend(ctx, state.SealedSend{MessageID: sealed.mail.MessageID, UserID: u.ID, Mailbox: sealed.mailbox, Job: sealed.job, ExpiresAt: sealed.mail.Expires})
-	switch {
-	case err != nil:
-		return errUnavailable
-	case !fresh:
-		f := refuse(http.StatusOK, "duplicate", "")
-		f.keep = true // the earlier attempt's claim stays
+	claim := state.SealedSend{MessageID: sealed.mail.MessageID, UserID: u.ID, Mailbox: sealed.mailbox, Job: sealed.job, ExpiresAt: sealed.mail.Expires}
+	job, f := s.claimSend(ctx, claim)
+	if f != nil {
 		return f
 	}
+	sealed.job = job
 	sealed.claimed = true
 	return nil
 }
@@ -257,7 +252,7 @@ func (s *Server) sweepSealedSends(ctx context.Context, now time.Time) {
 		return
 	}
 	for _, row := range rows {
-		done := row.Mailbox == ""
+		done := row.Mailbox == "" || row.KyPulse()
 		if !done {
 			done, err = s.nativeOutbound().Expire(ctx, row.Mailbox, row.Job, now)
 			if err != nil {
@@ -269,5 +264,67 @@ func (s *Server) sweepSealedSends(ctx context.Context, now time.Time) {
 				s.logger.Error("kycalendar sealed row not deleted", "correlation_id", row.Job)
 			}
 		}
+	}
+}
+
+// errDuplicate answers a send that an earlier attempt handed over: the relay took it, or it is in
+// the outbox, which finishes it. errNotConfirmed answers one that may have gone out, or not: it
+// is not sent again, and the caller must not take it for sent.
+var (
+	errDuplicate    = &itipRefusal{status: http.StatusOK, code: "duplicate", keep: true}
+	errNotConfirmed = &itipRefusal{status: http.StatusConflict, code: "not_confirmed", msg: sealedText["not_confirmed"], keep: true}
+)
+
+// claimSend takes claim's message ID for one send and returns the outbox job to send it under.
+// An earlier claim of the ID isn't proof of a send: its process may have stopped before it handed
+// anything over. For a native mailbox the outbox knows. If the job isn't there, this attempt goes
+// on under the same job ID, so an earlier one still running can't send a second copy: the outbox
+// takes an ID once. Without an outbox (IMAP) nobody knows.
+func (s *Server) claimSend(ctx context.Context, claim state.SealedSend) (job string, f *itipRefusal) {
+	prior, fresh, err := s.globalStore.ClaimSealedSend(ctx, claim)
+	switch {
+	case err != nil:
+		return "", errUnavailable
+	case fresh:
+		return claim.Job, nil
+	case prior.Job == "":
+		return "", errDuplicate
+	case prior.Mailbox == "" || prior.Mailbox != claim.Mailbox:
+		return "", errNotConfirmed
+	}
+	progress, err := s.nativeOutbound().Progress(ctx, prior.Mailbox, prior.Job)
+	switch {
+	case err != nil:
+		return "", errUnavailable
+	case progress == "":
+		return prior.Job, nil
+	case progress == "uncertain":
+		return "", errNotConfirmed
+	case progress != "failed":
+		return "", errDuplicate
+	}
+	// Every delivery failed for good: a new attempt, under a new job.
+	if moved, err := s.globalStore.MoveSealedSend(ctx, claim.MessageID, prior.Job, claim.Job); err != nil || !moved {
+		return "", errUnavailable
+	}
+	return claim.Job, nil
+}
+
+// endClaim records what became of an IMAP send, f as it was answered: handed over, or refused
+// before anything could go out, which frees the ID. In between it stays not confirmed. A native
+// send needs none of it: the outbox knows.
+func (s *Server) endClaim(ctx context.Context, claim state.SealedSend, f *itipRefusal) {
+	ctx = context.WithoutCancel(ctx)
+	var err error
+	switch {
+	case claim.Mailbox != "" || f != nil && f.keep:
+		return
+	case f == nil:
+		_, err = s.globalStore.MoveSealedSend(ctx, claim.MessageID, claim.Job, "")
+	default:
+		err = s.globalStore.ReleaseSealedSend(ctx, claim.MessageID, claim.Job)
+	}
+	if err != nil {
+		s.logger.Error("suite send claim not updated", "correlation_id", claim.Job)
 	}
 }

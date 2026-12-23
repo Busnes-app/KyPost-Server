@@ -11,10 +11,10 @@ func TestSealedSendRows(t *testing.T) {
 	ctx := context.Background()
 	s := newScheduledStore(t)
 	r := SealedSend{MessageID: "m1", UserID: "u1", Mailbox: "u1", Job: "j1", ExpiresAt: 100}
-	if ok, err := s.ClaimSealedSend(ctx, r); !ok || err != nil {
+	if got, ok, err := s.ClaimSealedSend(ctx, r); !ok || got != r || err != nil {
 		t.Fatal("first claim", ok, err)
 	}
-	if ok, err := s.ClaimSealedSend(ctx, SealedSend{MessageID: "m1", UserID: "u1", Job: "j2", ExpiresAt: 100}); ok || err != nil {
+	if got, ok, err := s.ClaimSealedSend(ctx, SealedSend{MessageID: "m1", UserID: "u1", Job: "j2", ExpiresAt: 100}); ok || got != r || err != nil {
 		t.Fatal("second claim", ok, err)
 	}
 	if err := s.ReleaseSealedSend(ctx, "m1", "j2"); err != nil {
