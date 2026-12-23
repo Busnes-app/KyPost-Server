@@ -34,6 +34,7 @@ type copiesFixture struct {
 	store  *mailbox.Store
 	client *mailbox.Client
 	cache  *mailcache.Store
+	unseal func()
 	ids    map[string]int64
 	raw    map[string][]byte
 	stored func() map[string][]byte // every body object there is
@@ -104,9 +105,33 @@ func newCopiesFixture(t *testing.T, objects bool) *copiesFixture {
 	}
 	f.move(t, "archived", "Sent", "Archive")
 	f.move(t, "received", "INBOX", "Sent")
-	t.Cleanup(mailbox.InstallSeal(IncomingSeal(p.users, p.stateDir, p.globalStore, nil)))
+	f.seal()
+	t.Cleanup(func() { f.unseal() })
 	p.SetStoredCopies(config.StoredCopiesOn)
 	return f
+}
+
+func (f *copiesFixture) seal() {
+	f.unseal = mailbox.InstallSeal(IncomingSeal(f.p.users, f.p.stateDir, f.p.globalStore, nil))
+}
+
+// storeReadable stores one more copy as an earlier version does.
+func (f *copiesFixture) storeReadable(t *testing.T, name string, store func(raw []byte) error) {
+	t.Helper()
+	f.unseal()
+	defer f.seal()
+	f.raw[name] = ownCopyRaw(name)
+	if err := store(f.raw[name]); err != nil {
+		t.Fatal(err)
+	}
+	list, err := f.store.List(t.Context(), "Sent", 0, 1)
+	if err != nil || len(list) != 1 {
+		t.Fatal(list, err)
+	}
+	f.ids[name] = list[0].ID
+	if raw, err := f.store.Raw(t.Context(), "Sent", list[0].ID); err != nil || !bytes.Equal(raw, f.raw[name]) {
+		t.Fatalf("%s is not stored readable (%v)", name, err)
+	}
 }
 
 func (f *copiesFixture) setKey(t *testing.T, id string) {
@@ -237,16 +262,10 @@ func TestStoredCopiesAreCountedThenSealed(t *testing.T) {
 		t.Errorf("an original for received mail: %v", err)
 	}
 	// One an earlier version stores readable afterwards is found by its higher ID.
-	remove := mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
-		return raw, nil, func() {}, nil
+	f.storeReadable(t, "late", func(raw []byte) error {
+		_, err := f.store.Append(t.Context(), "Sent", bytes.NewReader(raw), false)
+		return err
 	})
-	f.raw["late"] = ownCopyRaw("late")
-	var err error
-	if f.ids["late"], err = f.store.Append(t.Context(), "Sent", bytes.NewReader(f.raw["late"]), false); err != nil {
-		t.Fatal(err)
-	}
-	remove()
-	t.Cleanup(mailbox.InstallSeal(IncomingSeal(f.p.users, f.p.stateDir, f.p.globalStore, nil)))
 	f.pass(t)
 	f.sealed(t, "later", "sent", "draft", "archived", "late")
 }
@@ -363,20 +382,11 @@ func TestStoredCopiesStopOnAKeyChangeUnderWay(t *testing.T) {
 // can read stays as it is and is counted.
 func TestStoredCopiesLeaveSharedOnesAlone(t *testing.T) {
 	f := newCopiesFixture(t, true)
-	remove := mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) { return raw, nil, func() {}, nil })
 	for _, name := range []string{"imported", "shared"} {
-		f.raw[name] = ownCopyRaw(name)
-		if err := f.client.ImportMessage(t.Context(), "Sent", f.raw[name], mailbox.ImportMeta{}); err != nil {
-			t.Fatal(err)
-		}
-		list, err := f.store.List(t.Context(), "Sent", 0, 1)
-		if err != nil || len(list) != 1 {
-			t.Fatal(list, err)
-		}
-		f.ids[name] = list[0].ID
+		f.storeReadable(t, name, func(raw []byte) error {
+			return f.client.ImportMessage(t.Context(), "Sent", raw, mailbox.ImportMeta{})
+		})
 	}
-	remove()
-	t.Cleanup(mailbox.InstallSeal(IncomingSeal(f.p.users, f.p.stateDir, f.p.globalStore, nil)))
 	f.uc.mail = &hookedCopies{Client: f.client, shared: f.ids["shared"]}
 	f.pass(t)
 	f.sealed(t, "shared", "sent", "draft", "archived", "imported")
