@@ -119,6 +119,10 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	if err := tenancy.RevokeGateway(ctx, px.db, "mx-1", revoked, time.Now()); err != nil {
 		t.Fatal(err)
 	}
+	// Expired and never retired: no fence removes it, and it must not hold up the release.
+	if _, err := tenancy.AddGateway(ctx, px.db, "mx-2", strings.Repeat("c", 64), time.Now().Add(-tenancy.PinLifetime-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := px.db.Exec(`INSERT INTO org_storage(org_id,seq,used_bytes,ceiling_bytes,expires_at) VALUES(?,7,5,1000,99999999999)`, orgB); err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +259,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		{documents, "volumes", `SELECT count(*) FROM documents WHERE path LIKE 'users/` + b.ID + `/%' AND path NOT LIKE '%/rules.json' AND root='config'`, 0},
 		{documents, "volumes", `SELECT count(*) FROM documents WHERE path='users/` + b.ID + `/rules.json' AND root='config'`, 1},
 		{filepath.Join(srv.stateDir, tenancy.File), "tenancy", `SELECT count(*) FROM orgs`, 0},
-		{filepath.Join(srv.stateDir, tenancy.File), "tenancy", `SELECT count(*) FROM receiving_gateways WHERE revoked_at IS NULL`, 0},
+		{filepath.Join(srv.stateDir, tenancy.File), "tenancy", `SELECT count(*) FROM receiving_gateways WHERE revoked_at IS NULL AND id='mx-1'`, 0},
 		{filepath.Join(srv.stateDir, tenancy.File), "tenancy", `SELECT count(*) FROM receiving_gateways WHERE revoked_at IS NOT NULL`, 1},
 		{filepath.Join(srv.stateDir, tenancy.File), "tenancy", `SELECT (SELECT count(*) FROM mailbox_members)+(SELECT count(*) FROM mailbox_report_grants)`, 0},
 		{filepath.Join(srv.stateDir, tenancy.File), "tenancy", `SELECT count(*) FROM org_storage WHERE seq > 1700000000000 AND ceiling_bytes=0 AND expires_at=0 AND used_bytes=5`, 1},
@@ -303,6 +307,15 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		t.Fatal("release with a device the fence missed:", got)
 	}
 	exec(member, "state", `DELETE FROM native_devices`)
+	if _, err := tenancy.AddGateway(ctx, px.db, "mx-3", strings.Repeat("d", 64), q.CreatedAt.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if got := release(); !strings.Contains(got, "1 receiving gateways from before the restore") {
+		t.Fatal("release with a valid pin the fence missed:", got)
+	}
+	if err := tenancy.RetireGateway(ctx, px.db, "mx-3", time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	// Only a password or an authenticator that is on was there before: anybody may stage one
 	// while the hold stands, and the release still works.
 	for name, set := range map[string]func() error{

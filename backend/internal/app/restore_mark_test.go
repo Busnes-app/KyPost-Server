@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -129,14 +130,44 @@ func TestRestoredDatabaseRefusesAStart(t *testing.T) {
 		})
 	}
 	wg.Wait()
+	db, err := sql.Open("pgx", fresh)
+	ck(err)
+	defer db.Close()
+
+	// A write that hangs while other replicas go on never lowers the bucket's mark: a restore
+	// to one second before the last mark is refused.
+	at, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	transport := http.DefaultTransport.(*http.Transport)
+	hanging := transport.Clone()
+	hanging.Proxy = func(r *http.Request) (*url.URL, error) { // only to see each request before it is sent
+		if r.Method == http.MethodPut {
+			once.Do(func() { close(at); <-release })
+		}
+		return nil, nil
+	}
+	http.DefaultTransport = hanging
+	late, err := checkRestored(ctx)
+	ck(err)
+	http.DefaultTransport = transport
+	wg.Go(func() {
+		if err := late.tick(ctx, st, -time.Hour); err != nil {
+			t.Error("the late replica:", err)
+		}
+	})
+	<-at
+	ck(g.tick(ctx, st, -time.Hour))
+	close(release)
+	wg.Wait()
+	_, err = db.Exec(`UPDATE kypost_state.meta SET value=(value::bigint-1)::text WHERE key='restore_mark'`)
+	ck(err)
+	refused("a mark between two raises", g, st)
+	ck(g.accept(ctx, st))
 
 	// A backup from ten minutes ago; then one from before there was a mark.
 	_, err = st.AcceptRestoreMark(ctx, first+1000)
 	ck(err)
 	ck(g.tick(ctx, st, -time.Hour))
-	db, err := sql.Open("pgx", fresh)
-	ck(err)
-	defer db.Close()
 	_, err = db.Exec(`UPDATE kypost_state.meta SET value=(value::bigint-600)::text WHERE key='restore_mark'`)
 	ck(err)
 	refused("an older mark", g, st)

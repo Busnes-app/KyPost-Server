@@ -474,8 +474,9 @@ func (r *RestoredDatabase) Fence(ctx context.Context, alone func(context.Context
 	return nil
 }
 
-// restoredProbes count, per store kind, rows a fence should have removed: ones older than
-// the qualification. People may sign in, pair and pin again while the hold stands, so newer
+// restoredProbes count, per store kind, rows a fence should have removed, by the
+// fence's own condition (a row that it leaves would refuse the release for good): ones older
+// than the qualification. People may sign in, pair and pin again while the hold stands, so newer
 // rows are theirs. A query's parameter is that time as text or in the unit named. Members of
 // shared mailboxes have no date and are left out.
 var restoredProbes = map[string][]struct {
@@ -494,7 +495,9 @@ var restoredProbes = map[string][]struct {
 		{"forwarding targets", "s", `SELECT count(*) FROM forward_settings WHERE enabled<>0 AND changed < ?`},
 	},
 	tenancy.Kind: {
-		{"receiving gateways", "s", `SELECT count(*) FROM receiving_gateways WHERE revoked_at IS NULL AND retired_at IS NULL AND created_at < ?`},
+		// The fence leaves an expired pin, which admits nobody and is never deleted.
+		{"receiving gateways", "s", `SELECT count(*) FROM receiving_gateways g, (SELECT ?::bigint AS at) q
+ WHERE revoked_at IS NULL AND retired_at IS NULL AND created_at < q.at AND expires_at > q.at`},
 		{"send domain lists", "s", `SELECT count(*) FROM send_domains WHERE polled_at < ?`},
 	},
 	volumes.Kind: {

@@ -103,7 +103,8 @@ func checkRestored(ctx context.Context) (*restoreGuard, error) {
 	return g, nil
 }
 
-// accept makes st's database the current one.
+// accept makes st's database the current one. It needs no lock: the fence command is alone,
+// and in a new database the marks of two first starts are seconds apart.
 func (g *restoreGuard) accept(ctx context.Context, st *state.Store) error {
 	bucket, err := g.objects.RestoreMark(ctx)
 	if err != nil {
@@ -117,7 +118,9 @@ func (g *restoreGuard) accept(ctx context.Context, st *state.Store) error {
 	return g.objects.SetRestoreMark(ctx, mark)
 }
 
-// tick compares the marks and raises them when they are due.
+// tick compares the marks and raises them when they are due. Every process compares; one at
+// a time raises and writes, or an older mark that reaches the bucket late would lower it.
+// Who does not get the lock leaves both to its holder and looks again at its next tick.
 func (g *restoreGuard) tick(ctx context.Context, st *state.Store, age time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -125,7 +128,7 @@ func (g *restoreGuard) tick(ctx context.Context, st *state.Store, age time.Durat
 	if err != nil {
 		return err // not raised either: that could lift a restored database over the bucket
 	}
-	mark, err := st.RaiseRestoreMark(ctx, bucket, age)
+	mark, due, err := st.RestoreMarkDue(ctx, age)
 	switch {
 	case err != nil:
 		return err
@@ -133,10 +136,21 @@ func (g *restoreGuard) tick(ctx context.Context, st *state.Store, age time.Durat
 		return restoredError{mark, bucket}
 	}
 	g.seen.Store(mark) // only tick runs beside checkConnection, so it never goes down
-	if mark > bucket {
-		return g.objects.SetRestoreMark(ctx, mark)
+	if !due && mark == bucket {
+		return nil
 	}
-	return nil
+	_, err = st.WithLock(ctx, "restore-mark", func(ctx context.Context) error {
+		raised, err := st.RaiseRestoreMark(ctx, mark, age)
+		switch {
+		case err != nil:
+			return err
+		case raised < mark:
+			return restoredError{raised, mark}
+		}
+		g.seen.Store(raised)
+		return g.objects.SetRestoreMark(ctx, raised)
+	})
+	return err
 }
 
 // checkConnection refuses a new connection to a database below the last mark this process
@@ -198,7 +212,7 @@ func (g *restoreGuard) watch(ctx context.Context, st *state.Store) (watched cont
 				return
 			}
 			if err != nil && ctx.Err() == nil {
-				slog.Error("the restore mark was not checked; trying again in a minute", "error", err.Error())
+				slog.Error("the restore mark was not checked or not raised; trying again in a minute", "error", err.Error())
 			}
 			select {
 			case <-ctx.Done():

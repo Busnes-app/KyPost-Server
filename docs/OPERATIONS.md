@@ -138,8 +138,9 @@ restore to mail received and sent and through PgBouncer, on a throwaway database
 #### The start check for a restored database
 
 The database and the bucket hold the same mark: the database's clock in seconds,
-which only goes up. Running processes check it every minute and raise it about
-every five minutes, first in the database and then in the bucket. A database whose
+which only goes up. Running processes check it every minute. About every five
+minutes one of them, under a lock, raises it, first in the database and then in the
+bucket. A database whose
 mark is below the bucket's has lost what it had already stored: it was restored.
 Then `--mode server`, `--mode daemon` and `receiving serve` refuse to start before
 they open a store. A running process also reads the mark on every new database
