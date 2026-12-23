@@ -69,7 +69,7 @@ func (s *Store) RepairNativeAccounts(ctx context.Context, issuer string, repairs
 			if u.NativeMailboxIssuer != issuer || u.NativeMailboxSource != repair.Source || u.SSOSub != repair.Subject || s.accounts != nil && u.SSOIssuer != issuer {
 				return ErrNativeAccountConflict
 			}
-			if u.Active == repair.Active && u.Role == repair.Role {
+			if u.Active == repair.Active && u.Role == repair.Role && !u.Paused {
 				continue
 			}
 			if u.Active != repair.Active {
@@ -78,7 +78,7 @@ func (s *Store) RepairNativeAccounts(ctx context.Context, issuer string, repairs
 					u.DeactivatedAt = now
 				}
 			}
-			u.Active, u.Role, u.UpdatedAt = repair.Active, repair.Role, now
+			u.Active, u.Role, u.Paused, u.UpdatedAt = repair.Active, repair.Role, false, now
 		}
 		// Never leave a repaired instance without an active administrator. The API
 		// separately requires a usable legacy recovery administrator while held.
