@@ -1250,7 +1250,7 @@ export function App() {
           />
           <Route path="/contacts" element={protect(<ContactsPage calendarOrigin={meetingOrigin} chatOrigin={elementOrigin} />)} />
           <Route path="/scheduled" element={mailPage(<ScheduledPage key={selectedMailbox} />)} />
-          <Route path="/setup/encryption" element={protect(auth.keyring && keyring ? <KeyringRetryPage status={keyring} scope={auth.keyring} onRefresh={refreshAuth} /> : <EncryptionSetupPage onRefresh={refreshAuth} />)} />
+          <Route path="/setup/encryption" element={protect(auth.keyring && keyring ? <KeyringRetryPage status={keyring} scope={auth.keyring} owed={Boolean(auth.encryptionSetup?.required)} onRefresh={refreshAuth} /> : <EncryptionSetupPage onRefresh={refreshAuth} />)} />
           {/* The admin panels. protect(..., true) redirects non-admins to
               /read; the server enforces every one of these regardless. */}
           <Route path="/admin/server" element={protect(settingsPage(<ServerPanel />), true)} />
