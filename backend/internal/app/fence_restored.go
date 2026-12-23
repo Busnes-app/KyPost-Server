@@ -143,6 +143,10 @@ func runFenceRestored(args []string, stdout io.Writer) error {
 		if objects, closeStores, err = openRestoredStores(ctx, restored, staffOrg, cells); err != nil {
 			return err
 		}
+		// The ledger's own handle for the changes, compared as the report's was.
+		if _, err := restored.Life.NativeRestoreMailboxes(stateDir); err != nil {
+			return err
+		}
 		if st, err = state.New(stateDir); err != nil {
 			return err
 		}

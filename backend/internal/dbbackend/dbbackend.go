@@ -140,6 +140,9 @@ func Inspecting(on bool) {
 	catalog, ready = nil, false
 }
 
+// Inspects reports whether this process may only look.
+func Inspects() bool { return inspecting.Load() }
+
 func root(ctx context.Context) (*sql.DB, error) {
 	s := current()
 	if s.err != nil {

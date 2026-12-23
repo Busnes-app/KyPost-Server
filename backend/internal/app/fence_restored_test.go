@@ -13,7 +13,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kypost-server/backend/internal/backup"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
@@ -102,7 +104,21 @@ func TestFenceRestoredCommand(t *testing.T) {
 			return err
 		}
 		_, err := accounts.CreateSSOUserIssuer("https://idp.example", "member", users.RoleUser, "subject-1", "", "", "org-1")
-		return err
+		if err != nil {
+			return err
+		}
+		// A shared mailbox: the report looks its organisation up in the address ledger, before
+		// the command may change that ledger.
+		active := true
+		person := sso.DirectoryUser{Schemas: []string{"urn:ietf:params:scim:schemas:core:2.0:User"}, ID: "subject-1", ExternalID: "subject-1", UserName: "member", Active: &active}
+		person.Meta.Version = `W/"1"`
+		if _, err := sso.NewLifecycleStore(configDir).ApplyDirectoryUser("https://idp.example", syncauth.Event{ID: "e", Type: "user.created", At: time.Now()}, person, "digest", func() (bool, error) { return false, nil }); err != nil {
+			return err
+		}
+		if err := tenancy.SetMailboxMembers(t.Context(), orgs, "mbx-empty", nil); err != nil {
+			return err
+		}
+		return tenancy.SetMailboxMembers(t.Context(), orgs, "mbx-shared", []string{"member"})
 	})
 	restore := dbbackend.BackupForTest(t)
 	inside(func(_ *users.Store, st *state.Store, _ *sql.DB) error {
@@ -203,6 +219,18 @@ func TestFenceRestoredCommand(t *testing.T) {
 	if _, err := db.Exec(`DROP TABLE kypost_state.from_the_future`); err != nil {
 		t.Fatal(err)
 	}
+	// A damaged address ledger is refused before the first change too.
+	if _, err := db.Exec(`ALTER TABLE kypost_native_authority.directory ADD COLUMN damaged INT`); err != nil {
+		t.Fatal(err)
+	}
+	before = everything()
+	if out, err := run(confirmed...); err == nil || !strings.Contains(out, "nothing was changed: the address ledger cannot be used") {
+		t.Fatalf("a damaged ledger: %v\n%s", err, out)
+	}
+	unchanged("a run on a damaged ledger")
+	if _, err := db.Exec(`ALTER TABLE kypost_native_authority.directory DROP COLUMN damaged`); err != nil {
+		t.Fatal(err)
+	}
 	if held, started := held(); held || started != 0 {
 		t.Fatalf("a refused run changed something: held %v, %d runs audited", held, started)
 	}
@@ -212,7 +240,8 @@ func TestFenceRestoredCommand(t *testing.T) {
 	for attempt := 1; attempt <= 2; attempt++ {
 		out, err := run(confirmed...)
 		var report backup.RestoreReport
-		if err != nil || json.NewDecoder(strings.NewReader(out[strings.Index(out, "{\n"):])).Decode(&report) != nil || len(report.Refusals) != 0 || !strings.Contains(out, "Native mail is held") {
+		if err != nil || json.NewDecoder(strings.NewReader(out[strings.Index(out, "{\n"):])).Decode(&report) != nil || len(report.Refusals) != 0 || !strings.Contains(out, "Native mail is held") ||
+			(len(report.SharedMailboxes) == 1) != (attempt == 1) {
 			t.Fatalf("attempt %d: %v\n%s", attempt, err, out)
 		}
 		if held, started := held(); !held || started != attempt {

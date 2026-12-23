@@ -94,7 +94,8 @@ names another cell, and when the database holds a table or document this version
 does not know or a key that does not open (`refusals`): use the version that ran
 before the restore, or a newer one. It also stops, changing nothing, when the
 tables are too old for this version to read: then use the version that ran before
-the restore. Only a run that is confirmed and not refused brings tables up to date.
+the restore. It stops the same way when the address ledger's tables are damaged:
+restore another backup. Only a run that is confirmed and not refused brings tables up to date.
 
 What it does: queued mail is stopped for good and a mail that was being sent stays
 uncertain, so nothing is sent twice; scheduled mail returns to Drafts;
