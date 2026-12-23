@@ -521,6 +521,9 @@ func TestRepairCleanupStopsBetweenAccounts(t *testing.T) {
 	if err := f.s.revokeNativeRecoveryCredentials(ctx, []users.User{f.native}, cancel); !errors.Is(err, context.Canceled) {
 		t.Fatalf("an ended repair went on: %v", err)
 	}
+	if err := f.s.revokeSharedCredentials(ctx, nil, ""); err != nil { // nobody: no statement, whatever ctx says
+		t.Fatal(err)
+	}
 	if w := gatedCall(t, f.s, f.nativeCookie, "GET", "/api/admin/mail-domain", "", ""); w.Code != 401 || devices() != 1 {
 		t.Fatalf("after the first step: old session answers %d, %d devices", w.Code, devices())
 	}

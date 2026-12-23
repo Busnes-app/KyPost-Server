@@ -1107,6 +1107,9 @@ func (s *Server) revokeNativeRecoveryCredentials(ctx context.Context, all []user
 // keepSessionToken, and the AI agent tokens. Without a global store no agent token can be used
 // either: withMCPAuth refuses every one then.
 func (s *Server) revokeSharedCredentials(ctx context.Context, userIDs []string, keepSessionToken string) error {
+	if len(userIDs) == 0 {
+		return nil
+	}
 	err := s.revokeUsersSessions(userIDs, keepSessionToken)
 	if s.globalStore == nil {
 		return err

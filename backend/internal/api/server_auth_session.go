@@ -1044,6 +1044,9 @@ func (s *Server) revokeUserSessions(userID, keepToken string) error {
 
 // revokeUsersSessions is revokeUserSessions for several accounts, in one transaction.
 func (s *Server) revokeUsersSessions(userIDs []string, keepToken string) error {
+	if len(userIDs) == 0 {
+		return nil
+	}
 	if s.shared != nil {
 		ctx, cancel := sharedContext()
 		defer cancel()
