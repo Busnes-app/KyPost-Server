@@ -196,7 +196,7 @@ func prepareServer(scan func(sql string, dest ...any) error, exec func(sql strin
 		return fmt.Errorf("creating the citext extension: %w", err)
 	}
 	var keepsAccents, foldsASCII bool
-	if err := scan(`SELECT 'É'::public.citext<>'é'::public.citext, 'A'::public.citext='a'::public.citext`, &keepsAccents, &foldsASCII); err != nil {
+	if err := scan(`SELECT 'É'::public.citext OPERATOR(public.<>) 'é'::public.citext, 'A'::public.citext OPERATOR(public.=) 'a'::public.citext`, &keepsAccents, &foldsASCII); err != nil {
 		return fmt.Errorf("checking citext: %w", err)
 	}
 	if !keepsAccents || !foldsASCII {

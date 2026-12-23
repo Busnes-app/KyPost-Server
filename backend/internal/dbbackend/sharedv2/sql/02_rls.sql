@@ -5,6 +5,13 @@ CREATE SCHEMA IF NOT EXISTS kypost_rls AUTHORIZATION kypost_owner;
 CREATE SCHEMA IF NOT EXISTS kypost_mail AUTHORIZATION kypost_owner;
 CREATE SCHEMA IF NOT EXISTS kypost_user_state AUTHORIZATION kypost_owner;
 
+-- What an earlier release granted on them goes first; the files below grant what this one
+-- needs. 08_fixed.sql does the same for the fixed schemas, 09_ownership.sql for functions.
+REVOKE ALL ON ALL TABLES IN SCHEMA kypost_rls, kypost_mail, kypost_user_state
+    FROM PUBLIC, kypost, kypost_receiving, kypost_purge, kypost_sysfn;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA kypost_rls, kypost_mail, kypost_user_state
+    FROM PUBLIC, kypost, kypost_receiving, kypost_purge, kypost_sysfn;
+
 -- Overlapping 256-bit HMAC keys shared only with the Go ScopedTx signer.
 -- ipad/opad are the RFC 2104 padded keys, precomputed by the loader so the
 -- verifier hashes without a per-call XOR loop. Readable only by kypost_sysfn.

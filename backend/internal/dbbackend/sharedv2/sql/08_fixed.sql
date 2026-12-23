@@ -150,7 +150,7 @@ FROM (VALUES
 DO $fixed$
 DECLARE
     v_required CONSTANT TEXT[] := ARRAY['kypost_catalog', 'kypost_state', 'kypost_ingress', 'kypost_tenancy',
-                                        'kypost_volumes', 'kypost_native_authority'];
+                                        'kypost_volumes', 'kypost_native_authority', 'kypost_cloudflare'];
     v_missing TEXT;
     t record;
 BEGIN
