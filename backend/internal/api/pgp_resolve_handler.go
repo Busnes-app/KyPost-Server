@@ -111,6 +111,8 @@ func (s *Server) handlePGPRecipientsResolve(w http.ResponseWriter, r *http.Reque
 		// SelectedCapability is the class of publicKey, the certificate
 		// selected for this send ("pq", "v6" or "v4").
 		SelectedCapability string `json:"selectedCapability,omitempty"`
+		// Hosted is as for check.
+		Hosted bool `json:"hosted,omitempty"`
 	}
 	seen := map[string]bool{}
 	results := make([]result, 0, len(addresses))
@@ -136,6 +138,7 @@ func (s *Server) handlePGPRecipientsResolve(w http.ResponseWriter, r *http.Reque
 			Usable:             rk.Usable,
 			Capability:         rk.Capability,
 			SelectedCapability: rk.SelectedCapability,
+			Hosted:             internal,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})

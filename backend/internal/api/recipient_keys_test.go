@@ -112,7 +112,7 @@ func TestHostedLookupAnswersEveryMissAlike(t *testing.T) {
 					w := postKeys(s, fx.a.ID, endpoint, fmt.Sprintf(`{"addresses":[%q]%s}`, a, extra))
 					return fmt.Sprint(w.Code, strings.ReplaceAll(w.Body.String(), a, "X"))
 				}
-				if got, want := ask(address), ask("nobody@example.test"); got != want || !strings.HasPrefix(got, "200") {
+				if got, want := ask(address), ask("nobody@example.test"); got != want || !strings.HasPrefix(got, "200") || !strings.Contains(got, `"hosted":true`) {
 					t.Errorf("%s, %s: %s, an unknown address: %s", why, endpoint, got, want)
 				}
 			}
@@ -208,8 +208,8 @@ func TestHostedLookupLimits(t *testing.T) {
 			t.Errorf("%s: %+v", id, got)
 		}
 	}
-	if w := postKeys(s, fx.a.ID, "check", `{"addresses":["someone@nowhere.invalid"]}`); w.Code != http.StatusOK {
-		t.Error("an outside address counts:", w.Code, w.Body)
+	if w := postKeys(s, fx.a.ID, "check", `{"addresses":["someone@nowhere.invalid"]}`); w.Code != http.StatusOK || strings.Contains(w.Body.String(), "hosted") {
+		t.Error("an outside address counts, or passes for a hosted one:", w.Code, w.Body)
 	}
 	body, _ = json.Marshal(map[string]any{"addresses": append(addresses, "one@example.test")})
 	if w := postKeys(s, fx.a.ID, "check", string(body)); w.Code != http.StatusRequestEntityTooLarge {
