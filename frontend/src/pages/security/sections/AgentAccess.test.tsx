@@ -40,6 +40,15 @@ beforeEach(() => {
 });
 
 describe("AgentAccess", () => {
+  it("says what ends a token, naming the account service only for its own sign-ins", async () => {
+    render(<AgentAccess onRevealedTokenChange={vi.fn()} />);
+    expect(await screen.findByText(/doesn't end a token\. A password change does\.$/)).toBeTruthy();
+    cleanup();
+    auth.ssoSession = true;
+    render(<AgentAccess onRevealedTokenChange={vi.fn()} />);
+    expect(await screen.findByText(/“Sign out other sessions” in .+, a password change or an administrator's sign-out does\.$/)).toBeTruthy();
+  });
+
   it("creates a read-only token by default behind the password, shows it once and holds navigation", async () => {
     const onRevealed = vi.fn();
     render(<AgentAccess onRevealedTokenChange={onRevealed} />);
