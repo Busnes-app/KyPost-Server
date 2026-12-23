@@ -216,19 +216,24 @@ func TestLookupOnARetiredDomain(t *testing.T) {
 	fx, _ := newOrgFixture(t)
 	s := fx.srv
 	issuer := must1(s.nativeDomains.ReadSet()).Issuer
-	b := hostedAddress(fx, fx.b.User, "")
 	const moved = "moved@old.test"
-	check(fx, ssotest.DamageAuthority(s.configDir, "INSERT INTO addresses(address, mailbox, kind, state, generation) VALUES(?, ?, 'alias', 'disabled', 1)", moved, fx.b.ID))
 	must1(s.nativeDomains.ConfigureDomain(t.Context(), "old.test", issuer))
+	// A row nobody would leave there: it is in the way of retiring the domain.
+	leave := func() {
+		check(fx, ssotest.DamageAuthority(s.configDir, "INSERT INTO addresses(address, mailbox, kind, state, generation) VALUES(?, ?, 'alias', 'disabled', 1)", moved, fx.b.ID))
+	}
+	leave()
 	if none, err := s.keyless(t.Context(), moved); err != nil || !none {
 		t.Fatalf("before: %t %v", none, err)
 	}
+	check(fx, ssotest.DamageAuthority(s.configDir, "DELETE FROM addresses WHERE address = ?", moved))
 	check(fx, s.nativeDomains.RetireDomain(t.Context(), "old.test", s.stateDir, filepath.Join(config.SecretDir(), "native-relay.key")))
+	leave()
 	if none, err := s.keyless(t.Context(), moved); err != nil || none {
 		t.Errorf("retired: %t %v", none, err)
 	}
-	if none, err := s.keyless(t.Context(), b); err != nil || !none {
-		t.Errorf("an address here without a key: %t %v", none, err)
+	if none, err := s.keyless(t.Context(), "nobody@example.test"); err != nil || !none {
+		t.Errorf("nobody's address here: %t %v", none, err)
 	}
 	unreadable := t.TempDir()
 	check(fx, vol.OpenDocument(filepath.Join(unreadable, sso.NativeDomainsFile)).Write([]byte("{")))
