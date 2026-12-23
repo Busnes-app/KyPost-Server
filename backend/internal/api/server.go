@@ -126,6 +126,8 @@ type Server struct {
 	// Native sign-on holds it from its account recheck through the subscriber
 	// read, so revocation lands wholly before (refused) or after (id rotated).
 	pairingMu sync.Mutex
+	// pairingHolds is holdUserPairing's lock in memory mode.
+	pairingHolds userHolds
 	// pendingDevices holds devices awaiting approval, keyed by device id;
 	// guarded by pairingMu. See native_pending.go.
 	pendingDevices map[string]*pendingDevice
@@ -134,6 +136,9 @@ type Server struct {
 	// before pairingMu. ssoCallbackAfterResolve: after resolveSSOUser.
 	nativeSignOnBeforeAdmit func()
 	nativeSignOnAfterAdmit  func()
+	// pushStoredHook runs after a browser push subscription is stored, before its session is
+	// checked again.
+	pushStoredHook func()
 	// agentTokenHook runs in a create or renew before its "write", and in a sign-out before
 	// its "record".
 	agentTokenHook                    func(point string)
