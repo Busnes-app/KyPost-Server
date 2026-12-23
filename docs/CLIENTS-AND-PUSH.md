@@ -93,11 +93,13 @@ A browser's push subscription outlives the web session, so notifications go on w
 has KyPost open. It ends when:
 
 - the person signs out in that browser, or turns notifications off there. The server removes it
-  itself, also when the page could not
+  itself, also when the page could not. While it can't be removed, signing out is refused and
+  can be tried again
 - KyIdentity ends the sign-in it was stored in: a sign-out, "Sign out other sessions" or an
   administrator's "Revoke sessions" (hosted servers)
 - the password is changed or reset, two-factor sign-in is cleared, or the account is
   deactivated
+- the person turns two-factor sign-in off or makes new recovery codes in another browser
 - 30 days have passed since the sign-in (hosted servers)
 - somebody else signs in to KyPost in the same browser
 

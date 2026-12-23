@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
@@ -197,12 +198,8 @@ func TestSignOutEndsItsOwnPushSubscription(t *testing.T) {
 			}
 			signOut := func(c *http.Cookie) {
 				t.Helper()
-				r := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
-				r.AddCookie(c)
-				r.Header.Set("X-CSRF-Token", sessionOfCookie(t, srv, c).CSRFToken)
-				rec := httptest.NewRecorder()
-				if srv.routes().ServeHTTP(rec, r); rec.Code != http.StatusOK {
-					t.Fatalf("sign-out: %d %s", rec.Code, rec.Body)
+				if code := signOutOf(t, srv, c); code != http.StatusOK {
+					t.Fatalf("sign-out: %d", code)
 				}
 			}
 			const at = "https://93.184.216.34/"
@@ -235,6 +232,118 @@ func TestSignOutEndsItsOwnPushSubscription(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
+		})
+	}
+}
+
+func signOutOf(t *testing.T, srv *Server, c *http.Cookie) int {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+	r.AddCookie(c)
+	r.Header.Set("X-CSRF-Token", sessionOfCookie(t, srv, c).CSRFToken)
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, r)
+	return rec.Code
+}
+
+// A sign-out that cannot remove the browser's subscription says so and signs nobody out, so
+// that it can be repeated.
+func TestSignOutIsRefusedWhileItsSubscriptionStays(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	alice := provisionMember(t, srv, db, "alice", orgA)
+	c := hostedBrowser(t, srv, idp, "alice", "sid-1", orgA)
+	storeSubscription(t, srv, c, "https://93.184.216.34/browser")
+	repair := breakSubscriptions(t, srv, alice.ID)
+	if code := signOutOf(t, srv, c); code != http.StatusServiceUnavailable {
+		t.Fatalf("sign-out with an unreadable store: %d", code)
+	}
+	if _, alive := cookieAlive(srv, c.Value); !alive {
+		t.Fatal("a refused sign-out ended the session")
+	}
+	repair()
+	subscriptionsLeft(t, srv, alice.ID, "browser")
+	if code := signOutOf(t, srv, c); code != http.StatusOK {
+		t.Fatalf("repeated: %d", code)
+	}
+	if _, alive := cookieAlive(srv, c.Value); alive {
+		t.Fatal("still signed in")
+	}
+	subscriptionsLeft(t, srv, alice.ID)
+}
+
+// Signing out and storing a subscription take turns: whichever is first, none is left.
+func TestSubscriptionStoredDuringSignOut(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	alice := provisionMember(t, srv, db, "alice", orgA)
+	for range 5 {
+		c := hostedBrowser(t, srv, idp, "alice", "sid-1", orgA)
+		stored, out := make(chan int, 1), make(chan int, 1)
+		srv.pairingMu.Lock()
+		go func() { stored <- postSubscription(t, srv, c, "https://93.184.216.34/browser").Code }()
+		select {
+		case code := <-stored:
+			t.Errorf("stored without waiting: %d", code)
+			stored <- code
+		case <-time.After(100 * time.Millisecond):
+		}
+		go func() { out <- signOutOf(t, srv, c) }()
+		select {
+		case code := <-out:
+			t.Errorf("signed out without waiting: %d", code)
+			out <- code
+		case <-time.After(100 * time.Millisecond):
+		}
+		srv.pairingMu.Unlock()
+		if code := <-out; code != http.StatusOK {
+			t.Fatalf("sign-out: %d", code)
+		}
+		if code := <-stored; code != http.StatusOK && code != http.StatusUnauthorized {
+			t.Fatalf("store: %d", code)
+		}
+		subscriptionsLeft(t, srv, alice.ID)
+	}
+}
+
+// Turning two-factor sign-in off, or new recovery codes, signs the other browsers out: their
+// notifications end too, and a failure to end them is reported and can be repeated.
+func TestTwoFactorChangeEndsOtherBrowsersSubscriptions(t *testing.T) {
+	for name, handler := range map[string]func(*Server) http.HandlerFunc{
+		"off":       func(s *Server) http.HandlerFunc { return s.handleMFADisable },
+		"new codes": func(s *Server) http.HandlerFunc { return s.handleMFARecoveryCodesRegenerate },
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newTestServer(t)
+			srv.mustBootstrapUserID(t)
+			const password = "pw-quinn-testpassword"
+			u, err := srv.users.Create(t.Context(), "quinn", password, users.RoleUser)
+			if err != nil {
+				t.Fatal(err)
+			}
+			enrollTOTP(t, srv, u.ID)
+			secret := userAuthSecret(srv, u.ID, password)
+			sess := Session{UserID: u.ID}
+			own, other := signInSession(t, srv, sess), signInSession(t, srv, sess)
+			storeSubscription(t, srv, own, "https://93.184.216.34/own")
+			storeSubscription(t, srv, other, "https://93.184.216.34/other")
+			change := func(want int) {
+				t.Helper()
+				r := httptest.NewRequest(http.MethodPost, "/x", strings.NewReader(`{"authSecret":"`+secret+`"}`))
+				r.AddCookie(own)
+				r.Header.Set("X-CSRF-Token", sessionOfCookie(t, srv, own).CSRFToken)
+				rec := httptest.NewRecorder()
+				if srv.withAuth(handler(srv))(rec, r); rec.Code != want {
+					t.Fatalf("%d %s, want %d", rec.Code, rec.Body, want)
+				}
+			}
+			repair := breakSubscriptions(t, srv, u.ID)
+			change(http.StatusServiceUnavailable)
+			if _, alive := cookieAlive(srv, other.Value); alive {
+				t.Error("the other browser is still signed in")
+			}
+			repair()
+			subscriptionsLeft(t, srv, u.ID, "other", "own")
+			change(http.StatusOK)
+			subscriptionsLeft(t, srv, u.ID, "own")
 		})
 	}
 }

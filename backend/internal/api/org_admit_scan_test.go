@@ -60,7 +60,7 @@ var orgAdmitExempt = map[string]string{
 	"withNativeSetupAuth":              orgExemptAuthN + " (the narrow native setup token's account; checks orgServe and sets AuthContext.OrgID)",
 	"linkSSOIdentity":                  "SSO link; it answers 404 in multi mode (PR 2) before this lookup",
 	"handleSSOBackchannelLogout":       "logoutOrgStatus is PR 2's org check for the logout token's sub",
-	"handleLogout":                     orgExemptAuthN + " (the account of the session being signed out)",
+	"signOutSession":                   orgExemptAuthN + " (the account of the session being signed out)",
 	"applyAgentTokensLogout":           "logoutOrgStatus is the org check for the logout token's sub, made before it",
 	"revokeAllNativeSSODevices":        "platform SSO configuration change (endSSOSessions) revokes native SSO devices across accounts",
 	"handleNotificationNativeRegister": orgExemptAuthN + " (the pairing token's subscriber's owner)",
