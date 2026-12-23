@@ -87,7 +87,7 @@ func Check(ctx context.Context, c config.OutboundScanConfig, deliveries []mailbo
 		}
 		out := Outside(d.Recipients, localDomains)
 		outside = outside || out
-		if encrypted(d.Raw) {
+		if headers := encrypted(d.Raw); headers != nil {
 			if (out || warmup) && len(d.Raw) > MaxOpaqueBytes {
 				return "opaque_size", ErrOpaqueSize
 			}
@@ -96,14 +96,9 @@ func Check(ctx context.Context, c config.OutboundScanConfig, deliveries []mailbo
 			if (out || warmup) && !placeholderSubject(d.Raw) {
 				return "metadata", ErrMetadata
 			}
-			if head, _, ok := bytes.Cut(d.Raw, []byte("\r\n\r\n")); ok && out {
-				headers := append(append([]byte{}, head...), "\r\n\r\n"...)
-				if hash := sha256.Sum256(headers); !seen[hash] {
-					seen[hash] = true
-					scan = append(scan, headers)
-				}
-			} else if out {
-				return "metadata", ErrMetadata
+			if hash := sha256.Sum256(headers); out && !seen[hash] {
+				seen[hash] = true
+				scan = append(scan, headers)
 			}
 			continue
 		}
@@ -189,28 +184,33 @@ func cutNewline(b []byte) ([]byte, bool) {
 	return bytes.CutPrefix(bytes.TrimPrefix(b, []byte("\r")), []byte("\n"))
 }
 
-func encrypted(raw []byte) bool {
+// encrypted returns the header block of end-to-end encrypted mail, or nil for any other.
+// The block is every byte the header reader took, whatever its line endings, so no
+// visible header can sit outside of what is scanned.
+func encrypted(raw []byte) []byte {
 	message, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil || len(message.Header["Content-Type"]) != 1 {
-		return false
+		return nil
 	}
 	_, params, err := mime.ParseMediaType(message.Header.Get("Content-Type"))
 	if err != nil || params["boundary"] == "" {
-		return false
+		return nil
 	}
 	body, err := io.ReadAll(message.Body)
 	if err != nil {
-		return false
+		return nil
 	}
 	if !onlyParts(body, params["boundary"]) {
-		return false
+		return nil
 	}
 	armored, err := pgpmail.ExtractPGPMIMEEncryptedPayload(raw)
 	if err != nil {
-		return false
+		return nil
 	}
-	_, err = pgpmail.InspectEncryptedPackets(armored)
-	return err == nil
+	if _, err = pgpmail.InspectEncryptedPackets(armored); err != nil {
+		return nil
+	}
+	return raw[:len(raw)-len(body)]
 }
 
 // bodyOnly refuses any file: a named or attachment part, or any leaf that is not

@@ -443,7 +443,7 @@ func TestWholeMessagePolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !encrypted(cipher) || encrypted(append(append([]byte{}, cipher...), []byte("plaintext epilogue")...)) || encrypted([]byte(strings.Replace(string(cipher), "\r\n\r\n", "\r\n\r\nplaintext preamble\r\n", 1))) {
+	if encrypted(cipher) == nil || encrypted(append(append([]byte{}, cipher...), []byte("plaintext epilogue")...)) != nil || encrypted([]byte(strings.Replace(string(cipher), "\r\n\r\n", "\r\n\r\nplaintext preamble\r\n", 1))) != nil {
 		t.Fatal("ciphertext exemption admitted visible plaintext or refused valid OpenPGP")
 	}
 	for _, tc := range []struct {
@@ -500,27 +500,48 @@ func TestAppsEncryptedMailIsRecognised(t *testing.T) {
 		"--kypost-pgp-boundary-0a1b", `Content-Type: application/octet-stream; name="encrypted.asc"`, "Content-Description: OpenPGP encrypted message",
 		`Content-Disposition: inline; filename="encrypted.asc"`, "", armored, "", "--kypost-pgp-boundary-0a1b--", "",
 	}, "\r\n")
-	for name, raw := range map[string]string{
-		"web": string(web), "android and apple": native,
-		"bare line feeds": strings.ReplaceAll(native, "\r\n", "\n"),
-		"no line":         strings.Replace(native, encryptedPreamble+"\r\n", "", 1),
+	// Rspamd must get every visible header, so also where the line endings are mixed.
+	lf := strings.ReplaceAll(native, "\r\n", "\n")
+	head, _, _ := strings.Cut(lf, "\n\n")
+	for name, tc := range map[string]struct{ raw, headers string }{
+		"web":               {string(web), ""},
+		"android and apple": {native, ""},
+		"no line":           {strings.Replace(native, encryptedPreamble+"\r\n", "", 1), ""},
+		"bare line feeds":   {lf, head + "\n\n"},
+		"bare, then not":    {strings.Replace(lf, head+"\n\n", head+"\n\r\n", 1), head + "\n\r\n"},
+		"not, then bare":    {strings.Replace(native, "\r\n\r\n", "\r\n\n", 1), strings.ReplaceAll(head, "\n", "\r\n") + "\r\n\n"},
+		"mixed headers":     {strings.Replace(native, "To: you@outside.test\r\n", "To: you@outside.test\n", 1), ""},
 	} {
-		if !encrypted([]byte(raw)) {
-			t.Errorf("%s: not recognised as encrypted", name)
-		}
-	}
-	for _, raw := range [][]byte{web, []byte(native)} {
-		c, _ := fixture(t, cleanVerdict)
-		if verdict, err := Check(context.Background(), c, one("you@local.test", raw), []string{"local.test"}, true); err != nil || verdict != "internal" {
-			t.Errorf("new account to a member: %s %v", verdict, err)
-		}
-		if verdict, err := Check(context.Background(), c, one("you@outside.test", raw), []string{"local.test"}, false); err != nil || verdict != "encrypted_small" {
-			t.Errorf("paid account to outside: %s %v", verdict, err)
-		}
+		t.Run(name, func(t *testing.T) {
+			want := tc.headers
+			if want == "" {
+				before, _, _ := strings.Cut(tc.raw, "\r\n\r\n")
+				want = before + "\r\n\r\n"
+			}
+			var scanned []string
+			httpd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				scanned = append(scanned, string(body))
+				_, _ = io.WriteString(w, cleanVerdict)
+			}))
+			defer httpd.Close()
+			c, _ := fixture(t, cleanVerdict)
+			c.Rspamd = httpd.URL + "/checkv2"
+			if verdict, err := Check(context.Background(), c, one("you@local.test", []byte(tc.raw)), []string{"local.test"}, true); err != nil || verdict != "internal" {
+				t.Errorf("new account to a member: %s %v", verdict, err)
+			}
+			if verdict, err := Check(context.Background(), c, one("you@outside.test", []byte(tc.raw)), []string{"local.test"}, false); err != nil || verdict != "encrypted_small" {
+				t.Errorf("paid account to outside: %s %v", verdict, err)
+			}
+			if len(scanned) != 1 || scanned[0] != want {
+				t.Errorf("scanned %q, want %q", scanned, want)
+			}
+		})
 	}
 
 	// Anything readable around the parts, also where a MIME reader would skip it.
-	const first, last = "--kypost-pgp-boundary-0a1b\r\nContent-Type: application/pgp-encrypted", "--kypost-pgp-boundary-0a1b--"
+	const boundary = "kypost-pgp-boundary-0a1b"
+	const first, last = "--" + boundary + "\r\nContent-Type: application/pgp-encrypted", "--" + boundary + "--"
 	line := encryptedPreamble + "\r\n"
 	for name, change := range map[string][2]string{
 		"one more word":                {line, strings.TrimSpace(line) + " hello\r\n"},
@@ -531,10 +552,13 @@ func TestAppsEncryptedMailIsRecognised(t *testing.T) {
 		"another case":                 {line, strings.ToUpper(line)},
 		"no line break":                {line, strings.TrimSpace(line)},
 		"a blank line after it":        {line, line + "\r\n"},
-		"text on the boundary line":    {first, "--kypost-pgp-boundary-0a1b hello\r\n" + first},
-		"an indented boundary":         {line, " --kypost-pgp-boundary-0a1b\r\nhello\r\n"},
-		"a boundary with a form feed":  {line, "--kypost-pgp-boundary-0a1b\f\r\nhello\r\n"},
-		"a carriage return before it":  {line, "\r--kypost-pgp-boundary-0a1b\r\nhello\r\n"},
+		"text on the boundary line":    {first, "--" + boundary + " hello" + strings.TrimPrefix(first, "--"+boundary)},
+		"an indented boundary":         {first, " " + first},
+		"a boundary with a form feed":  {first, "--" + boundary + "\f" + strings.TrimPrefix(first, "--"+boundary)},
+		"a carriage return before it":  {first, "\r" + first},
+		"text after an indented one":   {first, " --" + boundary + "\r\nhello\r\n" + first},
+		"text after a form feed":       {first, "--" + boundary + "\f\r\nhello\r\n" + first},
+		"text after a carriage return": {first, "\r--" + boundary + "\r\nhello\r\n" + first},
 		"text after the end":           {last, last + "\r\nhello"},
 		"text on the closing line":     {last, last + " hello"},
 		"text between two end lines":   {last, last + "\r\nhello\r\n" + last},
@@ -542,8 +566,11 @@ func TestAppsEncryptedMailIsRecognised(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			raw := []byte(strings.Replace(native, change[0], change[1], 1))
-			if string(raw) == native || encrypted(raw) {
-				t.Fatal("readable text passed as encrypted")
+			// onlyParts alone too: the part reader refuses some of these as well, and the
+			// check must not lean on that.
+			_, body, _ := bytes.Cut(raw, []byte("\r\n\r\n"))
+			if string(raw) == native || encrypted(raw) != nil || onlyParts(body, boundary) {
+				t.Fatal("passed as encrypted")
 			}
 			c, calls := fixture(t, cleanVerdict)
 			if _, err := Check(context.Background(), c, one("you@outside.test", raw), []string{"local.test"}, false); err != ErrFiles || calls.Load() != 0 {
@@ -553,11 +580,6 @@ func TestAppsEncryptedMailIsRecognised(t *testing.T) {
 				t.Fatalf("new account: %v", err)
 			}
 		})
-	}
-
-	// The part reader refuses this one as well; the check must not lean on that.
-	if onlyParts([]byte(encryptedPreamble+"--b\r\n\r\n--b--"), "b") || !onlyParts([]byte(line+"--b\r\n\r\n--b--"), "b") {
-		t.Fatal("the line and the boundary must be on lines of their own")
 	}
 
 	// A file beside the line is still a file.
@@ -655,7 +677,7 @@ func TestEncryptedOuterSubjectIsPlaceholder(t *testing.T) {
 		}
 	}
 	spammy := []byte(strings.Join(append(lines, "Subject: "+gtube), "\r\n") + "\r\n\r\n" + body)
-	if !encrypted(spammy) {
+	if encrypted(spammy) == nil {
 		t.Fatal("test message should still pass the ciphertext test")
 	}
 	if _, err := Check(context.Background(), c, one("a@outside.test", spammy), []string{"local.test"}, false); err != ErrMetadata {
