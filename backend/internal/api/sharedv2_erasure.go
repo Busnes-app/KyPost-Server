@@ -47,10 +47,21 @@ type Eraser struct {
 	Audit   func(action, actor, target, outcome string, details map[string]any) error
 	Logger  *logging.Logger
 
-	refused map[tenancy.PurgeScope]string // the refusal last audited, so that a repeat is not
+	refused map[tenancy.PurgeScope]refusedErasure
 }
 
-const erasureInterval = time.Minute
+// refusedErasure is the last failure to get an order for a scope.
+type refusedErasure struct {
+	reason string    // audited, so that a repeat is not
+	until  time.Time // KyIdentity said no: not asked again before
+}
+
+const (
+	erasureInterval = time.Minute
+	// refusalInterval: KyIdentity audits every refusal and alerts its staff, and only a person
+	// can settle one.
+	refusalInterval = time.Hour
+)
 
 // Run erases what is due until ctx ends. It returns at once on today's layout.
 func (e *Eraser) Run(ctx context.Context) {
@@ -88,7 +99,7 @@ func (e *Eraser) pass(ctx context.Context, now time.Time) error {
 	defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
 	var errs []error
 	for _, scope := range live {
-		errs = append(errs, e.erase(ctx, conn, scope))
+		errs = append(errs, e.erase(ctx, conn, scope, now))
 	}
 	for _, scope := range expired {
 		errs = append(errs, advancePurge(ctx, conn, scope, tenancy.BackupsExpired))
@@ -97,13 +108,16 @@ func (e *Eraser) pass(ctx context.Context, now time.Time) error {
 }
 
 // erase does the daemon's part of one purge.
-func (e *Eraser) erase(ctx context.Context, conn *pgx.Conn, scope tenancy.PurgeScope) error {
+func (e *Eraser) erase(ctx context.Context, conn *pgx.Conn, scope tenancy.PurgeScope, now time.Time) error {
 	at, err := tenancy.ReadSharedPurge(ctx, e.DB, scope)
 	if err != nil || at.Step < 2 || at.State == tenancy.ObjectsDeleted {
 		return err // the runner has not ended access and receiving yet, or it is its turn again
 	}
 	if at.Order == nil {
-		if at.Order, err = e.authorize(ctx, conn, scope); err != nil {
+		if now.Before(e.refused[scope].until) {
+			return nil
+		}
+		if at.Order, err = e.authorize(ctx, conn, scope, now); err != nil {
 			return err
 		}
 	}
@@ -250,19 +264,23 @@ func erasureReason(err error) string {
 
 // authorize gets an order for scope and has the database check and record it. It returns the
 // order's hash.
-func (e *Eraser) authorize(ctx context.Context, conn *pgx.Conn, scope tenancy.PurgeScope) ([]byte, error) {
+func (e *Eraser) authorize(ctx context.Context, conn *pgx.Conn, scope tenancy.PurgeScope, now time.Time) ([]byte, error) {
 	hash, err := e.requestAndAuthorize(ctx, conn, scope)
 	outcome, details := "verified", map[string]any{"order": hex.EncodeToString(hash)}
 	if err != nil {
-		reason := erasureReason(err)
-		if e.refused[scope] == reason {
-			return nil, err
+		last, this := e.refused[scope], refusedErasure{reason: erasureReason(err)}
+		var refused *orderRefused
+		if errors.As(err, &refused) && refused.status == http.StatusConflict {
+			this.until = now.Add(refusalInterval)
 		}
 		if e.refused == nil {
-			e.refused = map[tenancy.PurgeScope]string{}
+			e.refused = map[tenancy.PurgeScope]refusedErasure{}
 		}
-		e.refused[scope] = reason
-		outcome, details = "failed", map[string]any{"reason": reason}
+		e.refused[scope] = this
+		if last.reason == this.reason {
+			return nil, err
+		}
+		outcome, details = "failed", map[string]any{"reason": this.reason}
 	} else {
 		delete(e.refused, scope)
 	}

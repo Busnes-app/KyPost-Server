@@ -29,6 +29,7 @@ type sharedErasure struct {
 	refuse  bool // KyIdentity does not sign
 	change  func(*sharedv2test.PurgeOrder)
 	audited []string
+	later   time.Duration // the daemon's clock
 }
 
 func newSharedErasure(t *testing.T) *sharedErasure {
@@ -80,7 +81,7 @@ func (x *sharedErasure) erase(ctx context.Context) error {
 	if err := x.srv.runPurges(ctx, time.Now()); err != nil {
 		return fmt.Errorf("the runner: %w", err)
 	}
-	return x.daemon.pass(ctx, time.Now())
+	return x.daemon.pass(ctx, time.Now().Add(x.later))
 }
 
 func (x *sharedErasure) rows(org string) int64 {
@@ -141,7 +142,7 @@ func TestSharedOrgErasure(t *testing.T) {
 		{"", false, nil, dbbackend.ErrNoPurgeURL.Error()},
 		{x.e.RoleURL("kypost_system"), false, nil, "not the role kypost_purge"},
 		{x.e.RoleURL("kypost_purge"), true, nil, "not_erased"},
-		{x.e.RoleURL("kypost_purge"), true, nil, "not_erased"},
+		{x.e.RoleURL("kypost_purge"), true, nil, "not_erased"}, // an hour later
 		{x.e.RoleURL("kypost_purge"), false, func(o *sharedv2test.PurgeOrder) { o.IssuedAt -= 400 }, "stale"},
 		{x.e.RoleURL("kypost_purge"), false, func(o *sharedv2test.PurgeOrder) { o.ListCount++ }, "another list"},
 	} {
@@ -152,6 +153,13 @@ func TestSharedOrgErasure(t *testing.T) {
 		}
 		if got := waitingFor(); got != "erasure_order" || x.rows(orgA) != before {
 			t.Fatalf("after %q: waits for %q, %d rows of %d", c.want, got, x.rows(orgA), before)
+		}
+		if c.refuse { // KyIdentity is not asked again within the hour
+			x.refuse = false
+			if err := x.erase(ctx); err != nil || waitingFor() != "erasure_order" {
+				t.Fatalf("after a refusal: %v", err)
+			}
+			x.later += refusalInterval
 		}
 	}
 	if len(x.audited) != 3 || !strings.HasPrefix(x.audited[0], "tenancy.purge_order org:"+orgA+" failed map[reason:KyIdentity did not sign") {

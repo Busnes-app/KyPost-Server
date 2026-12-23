@@ -1,11 +1,14 @@
 package sharedv2_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"slices"
@@ -17,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 )
 
@@ -373,6 +377,58 @@ func TestRuntimeDeleteDeniedOnParentTables(t *testing.T) {
 	}
 	if _, err := e.super.Exec(ctx, `UPDATE kypost_tenancy.org_purges SET state = 'admission_blocked' WHERE org_id = 'orgA'`); sqlState(err) != "42501" {
 		t.Errorf("purge state moved backwards: %v", err)
+	}
+}
+
+// KyIdentity's own test vector (internal/purgeorder/testdata/order.json there, the same bytes):
+// a signed member order and the list it covers. It is older than five minutes, so the database
+// refuses it as stale, which it says only of an order whose signatures and fields are right.
+//
+//go:embed testdata/purge_order.json
+var identityOrder []byte
+
+func TestKyIdentityOrder(t *testing.T) {
+	var v struct {
+		Public, List string
+		Fields       sharedv2test.PurgeOrder
+		Signed       struct {
+			Order   []byte `json:"order"`
+			KeyID   int16  `json:"key_id"`
+			Ed25519 []byte `json:"ed25519"`
+			SLHDSA  []byte `json:"slhdsa"`
+		}
+	}
+	if err := json.Unmarshal(identityOrder, &v); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(v.Fields.Bytes(), v.Signed.Order) || v.Fields.Covering(v.List) != v.Fields || v.List != tenant("A") {
+		t.Errorf("another format: %q", v.Signed.Order)
+	}
+	pinned, err := sharedv2.ParsePurgeKeys([]byte(v.Public))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := setup(t)
+	if _, err := e.super.Exec(t.Context(), `INSERT INTO kypost_rls.purge_verify_keys (key_id, cell, public_key, slhdsa_public_key, active, expires_at) VALUES ($1, $2, $3, $4, true, 0)`,
+		pinned[0].ID, pinned[0].Cell, []byte(pinned[0].Ed25519), pinned[0].SLHDSA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.super.Exec(t.Context(), `UPDATE kypost_rls.database_id SET id = $1`, v.Fields.Database); err != nil {
+		t.Fatal(err)
+	}
+	p, o := e.connect(t, "kypost_purge"), v.Signed
+	for _, c := range []struct {
+		want string
+		err  error
+	}{
+		{"stale", authorizeSigned(p, o.KeyID, o.Order, o.Ed25519, o.SLHDSA)},
+		{"signature", authorizeSigned(p, o.KeyID, flip(o.Order, 40), o.Ed25519, o.SLHDSA)},
+		{"signature", authorizeSigned(p, o.KeyID, o.Order, o.Ed25519, flip(o.SLHDSA, 9000))},
+		{"malformed", authorizeSigned(p, o.KeyID, o.Order, o.Ed25519, o.SLHDSA[1:])},
+	} {
+		if c.err == nil || !strings.Contains(c.err.Error(), "refused: "+c.want) {
+			t.Errorf("want %q: %v", c.want, c.err)
+		}
 	}
 }
 
