@@ -411,8 +411,8 @@ func runSharedCell(t *testing.T, e *sharedv2test.Env) (members []users.User) {
 	return members
 }
 
-// TestFenceSharedProcess is fence-restored-database in a process of its own that serves
-// shared_v2, as a release after the cutover does.
+// TestFenceSharedProcess is fence-restored-database in a process of its own, which can trust
+// the test bucket also on macOS.
 func TestFenceSharedProcess(t *testing.T) {
 	system, tenant, ok := strings.Cut(os.Getenv("KYPOST_FENCE_SHARED_TEST"), " ")
 	if !ok {
@@ -527,6 +527,26 @@ func fenceSharedCell(t *testing.T, e *sharedv2test.Env, members []users.User) {
 			t.Fatalf("a run refused with %q changed something", c.want)
 		}
 	}
+	// The program itself serves the layout to a multi-tenant server only.
+	file := filepath.Join(t.TempDir(), "url")
+	ck(os.WriteFile(file, []byte(e.SuperURL), 0o600))
+	ck(e.Super.Close(ctx))
+	dbbackend.ResetPoolsForTest()
+	for _, c := range []struct {
+		tenancy, want string
+		args          []string
+	}{
+		{"multi", "nothing was changed; keep this report", []string{fenceRestoredCommand, "--database-url-file", file}},
+		{"single", dbbackend.ErrSharedLayout.Error(), []string{"setup-status"}},
+	} {
+		cmd := exec.Command(buildServer(t), c.args...)
+		cmd.Env = append(os.Environ(), "KYPOST_TENANCY="+c.tenancy, dbbackend.EnvURL+"="+e.RoleURL("kypost"), dbbackend.EnvSystemURL+"="+e.RoleURL("kypost_system"))
+		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), c.want) {
+			t.Errorf("a %s-tenant kypost-server %s: %v\n%s", c.tenancy, c.args[0], err, out)
+		}
+	}
+	e.Super, err = pgx.Connect(ctx, e.SuperURL)
+	ck(err)
 	boxes := len(members) + 1 // and the one two of them share, whose members the first run takes off its list
 	for attempt := 1; attempt <= 2; attempt++ {
 		out, err := run(e.SuperURL, confirmed...)
