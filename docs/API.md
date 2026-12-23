@@ -4,7 +4,7 @@ Native `/api/mail/send` and `/api/mail/send-pgp` safety refusals (spam, files to
 
 - Public `GET /api/installer/network` returns only client IP, proxy trust and the effective security scheme for edge verification. It uses the product’s configured-origin security fallback; see [installer setup](INSTALLER_SETUP.md).
 
-- Admin backup routes: `GET /api/admin/backup/status`; `POST` to `run`, `export-capsule`, `drill`, `pair-remote`, `pin-key`; `DELETE pairing`; `PUT schedule` under `/api/admin/backup/`. Mutations require the current account credential and CSRF protection, or, for a session signed in through KySignOn, a fresh KySignOn confirmation of that exact action.
+- Admin backup routes: `GET /api/admin/backup/status`; `POST` to `run`, `export-capsule`, `drill`, `pair-remote`, `pin-key`; `DELETE pairing`; `PUT schedule` under `/api/admin/backup/`. Mutations require the current account credential and CSRF protection, or, for a session signed in through KySignOn, a fresh KySignOn confirmation of that exact action. In multi-tenant mode every one of them except `status` answers 409 `capsules_off`, and `status` gives the reason as `off`.
 - Hosted platform staff: `GET /api/admin/tenancy/purge-status?org=<org_id>` reads one
   committed purge record; pass `subject=<KyIdentity subject>` for a member erasure.
   A missing record returns 404. The response has `step` and `started_at`; it includes
