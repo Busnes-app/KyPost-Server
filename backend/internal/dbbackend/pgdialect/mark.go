@@ -34,7 +34,9 @@ import (
 const MarkDDL = `CREATE TABLE IF NOT EXISTS kypost_catalog.commit_marks (
  id UUID PRIMARY KEY, created TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(), UNIQUE (created, id));`
 
-const leaveMark = `INSERT INTO kypost_catalog.commit_marks (id) VALUES ($1::text::uuid)`
+// leaveMark names the time itself: a table from an earlier build has now() as its default, the
+// start of the transaction, which can be long ago.
+const leaveMark = `INSERT INTO kypost_catalog.commit_marks (id, created) VALUES ($1::text::uuid, clock_timestamp())`
 
 // NewMark returns a fresh mark, made for one attempt.
 func NewMark() string {
