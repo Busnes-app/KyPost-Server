@@ -1,4 +1,5 @@
--- Spec §4.1 Layer 2.1: five non-superuser roles split by trust boundary.
+-- Spec §4.1 Layer 2.1: six non-superuser roles split by trust boundary. kypost_system is
+-- for the install-wide tables of the areas in system_areas.txt, until each has moved to kypost.
 -- Roles are cluster-wide; creation tolerates a concurrent creator, and every
 -- run re-asserts the attributes so a drifted role is corrected, not trusted.
 DO $roles$
@@ -9,6 +10,7 @@ BEGIN
         ('kypost_owner',     'NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS'),
         ('kypost_sysfn',     'NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS'),
         ('kypost',           'LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS'),
+        ('kypost_system',    'LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS'),
         ('kypost_receiving', 'LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS'),
         ('kypost_purge',     'LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS')
     ) AS t(name, attrs)
@@ -33,8 +35,8 @@ BEGIN
         FROM pg_catalog.pg_roles AS m
         JOIN pg_catalog.pg_roles AS x ON x.oid <> m.oid
         WHERE NOT m.rolsuper AND x.rolname <> 'pg_database_owner'
-          AND (m.rolname IN ('kypost_owner', 'kypost_sysfn', 'kypost', 'kypost_receiving', 'kypost_purge')
-               OR x.rolname IN ('kypost_owner', 'kypost_sysfn', 'kypost', 'kypost_receiving', 'kypost_purge'))
+          AND (m.rolname IN ('kypost_owner', 'kypost_sysfn', 'kypost', 'kypost_system', 'kypost_receiving', 'kypost_purge')
+               OR x.rolname IN ('kypost_owner', 'kypost_sysfn', 'kypost', 'kypost_system', 'kypost_receiving', 'kypost_purge'))
           AND pg_catalog.pg_has_role(m.oid, x.oid, 'MEMBER')
         ORDER BY 1, 2
     LOOP
@@ -49,3 +51,7 @@ $roles$;
 ALTER ROLE kypost SET idle_in_transaction_session_timeout = '15s';
 ALTER ROLE kypost SET statement_timeout = '30s';
 ALTER ROLE kypost SET transaction_timeout = '60s';
+-- Today's bounds for the same work: a sweep over an install-wide table is one long
+-- transaction, so this role has no transaction_timeout.
+ALTER ROLE kypost_system SET idle_in_transaction_session_timeout = '30s';
+ALTER ROLE kypost_system SET statement_timeout = '60s';

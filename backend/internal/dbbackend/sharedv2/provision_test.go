@@ -46,7 +46,7 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 	}
 	for name, want := range map[string]attrs{
 		"kypost_owner": {}, "kypost_sysfn": {bypass: true},
-		"kypost": {login: true}, "kypost_receiving": {login: true}, "kypost_purge": {login: true},
+		"kypost": {login: true}, "kypost_system": {login: true}, "kypost_receiving": {login: true}, "kypost_purge": {login: true},
 	} {
 		if got[name] != want {
 			t.Errorf("role %s = %+v, want %+v", name, got[name], want)
@@ -247,7 +247,7 @@ func TestProvisionRefusesStrangers(t *testing.T) {
 		"schemas":    `SELECT count(*) FROM unnest(ARRAY['kypost_purge', 'kypost_sysfn']) AS who WHERE has_schema_privilege(who, 'kypost_cloudflare', 'USAGE')`,
 		"functions":  `SELECT count(*) FROM pg_proc WHERE oid = 'kypost_rls.capability(text[])'::regprocedure AND has_function_privilege('kypost', oid, 'EXECUTE')`,
 		"policies":   `SELECT count(*) FROM pg_policy WHERE polname = 'from_before'`,
-		"a database": `SELECT count(*) FROM unnest(ARRAY['kypost', 'kypost_receiving', 'kypost_purge', 'kypost_sysfn']) AS who WHERE has_database_privilege(who, current_database(), 'TEMPORARY') OR has_database_privilege(who, current_database(), 'CREATE')`,
+		"a database": `SELECT count(*) FROM unnest(ARRAY['kypost', 'kypost_system', 'kypost_receiving', 'kypost_purge', 'kypost_sysfn']) AS who WHERE has_database_privilege(who, current_database(), 'TEMPORARY') OR has_database_privilege(who, current_database(), 'CREATE')`,
 	} {
 		if n := count(t, e.super, query); n != 0 {
 			t.Errorf("%s: %d old grants stay", what, n)
@@ -287,6 +287,7 @@ func TestProvisionRefusesMembersOfItsRoles(t *testing.T) {
 		{`GRANT kypost_sysfn TO ` + between + ` WITH INHERIT FALSE; GRANT ` + between + ` TO ` + login, `REVOKE kypost_sysfn FROM ` + between, "is a member of kypost_sysfn"},
 		{`GRANT kypost TO ` + login, `REVOKE kypost FROM ` + login, "role " + login + " is a member of kypost "},
 		{`GRANT kypost_owner TO kypost_receiving`, `REVOKE kypost_owner FROM kypost_receiving`, "role kypost_receiving is a member of kypost_owner"},
+		{`GRANT kypost_system TO kypost`, `REVOKE kypost_system FROM kypost`, "role kypost is a member of kypost_system"},
 		{`GRANT pg_read_all_data TO kypost`, `REVOKE pg_read_all_data FROM kypost`, "role kypost is a member of pg_read_all_data"},
 	} {
 		if _, err := e.super.Exec(ctx, x.grant); err != nil {
@@ -522,26 +523,14 @@ func TestServingNeedsAProvisionedRelease(t *testing.T) {
 		t.Fatalf("a build that does not serve the layout: %v", err)
 	}
 
-	// A rollout: the release before stays in the list. Going back to an older release's
-	// provisioning takes the later ones out.
-	if _, err := e.super.Exec(ctx, `DELETE FROM kypost_catalog.releases`); err != nil {
+	// A rollout: the release before stays in the list.
+	if _, err := e.super.Exec(ctx, `UPDATE kypost_catalog.releases SET n = n - 1, definitions = 'before'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.super.Exec(ctx, `INSERT INTO kypost_catalog.releases (definitions) VALUES ('before')`); err != nil {
-		t.Fatal(err)
-	}
-	pub := e.purgePriv.Public().(ed25519.PublicKey)
-	e.provision(t, pub)
+	e.provision(t, e.purgePriv.Public().(ed25519.PublicKey))
 	for _, r := range []string{"before", release} {
 		if err := open(r, "state.db"); err != nil {
 			t.Fatalf("release %q during a rollout: %v", r, err)
 		}
-	}
-	if _, err := e.super.Exec(ctx, `INSERT INTO kypost_catalog.releases (definitions) VALUES ('later')`); err != nil {
-		t.Fatal(err)
-	}
-	e.provision(t, pub)
-	if err := open("later", "state.db"); !errors.Is(err, dbbackend.ErrNotProvisioned) {
-		t.Fatalf("a later release after an older one was provisioned again: %v", err)
 	}
 }

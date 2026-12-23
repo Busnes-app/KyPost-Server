@@ -1,5 +1,5 @@
 -- Spec §4.1 Layer 2.1 schema lock-down and Layer 2.2 capability verifiers.
-REVOKE CREATE ON SCHEMA public FROM PUBLIC, kypost, kypost_receiving, kypost_purge, kypost_sysfn;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC, kypost, kypost_system, kypost_receiving, kypost_purge, kypost_sysfn;
 
 CREATE SCHEMA IF NOT EXISTS kypost_rls AUTHORIZATION kypost_owner;
 CREATE SCHEMA IF NOT EXISTS kypost_mail AUTHORIZATION kypost_owner;
@@ -8,11 +8,11 @@ CREATE SCHEMA IF NOT EXISTS kypost_user_state AUTHORIZATION kypost_owner;
 -- What an earlier release granted on them goes first; the files below grant what this one
 -- needs. 08_fixed.sql does the same for the fixed schemas, 09_ownership.sql for functions.
 REVOKE ALL ON SCHEMA kypost_rls, kypost_mail, kypost_user_state
-    FROM PUBLIC, kypost, kypost_receiving, kypost_purge, kypost_sysfn;
+    FROM PUBLIC, kypost, kypost_system, kypost_receiving, kypost_purge, kypost_sysfn;
 REVOKE ALL ON ALL TABLES IN SCHEMA kypost_rls, kypost_mail, kypost_user_state
-    FROM PUBLIC, kypost, kypost_receiving, kypost_purge, kypost_sysfn;
+    FROM PUBLIC, kypost, kypost_system, kypost_receiving, kypost_purge, kypost_sysfn;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA kypost_rls, kypost_mail, kypost_user_state
-    FROM PUBLIC, kypost, kypost_receiving, kypost_purge, kypost_sysfn;
+    FROM PUBLIC, kypost, kypost_system, kypost_receiving, kypost_purge, kypost_sysfn;
 -- So do its row policies, on the fixed tables too: permissive ones add up, so one
 -- that is left would open what 05_policies.sql and 08_fixed.sql close.
 DO $stale$
