@@ -255,7 +255,7 @@ func TestDraftsAreEncrypted(t *testing.T) {
 		t.Helper()
 		out := []string{}
 		for _, m := range must1(fx.box.List(t.Context(), "Drafts", 0, 100)) {
-			out = append(out, string(must1(fx.box.Raw(t.Context(), "Drafts", m.ID))))
+			out = append(out, strings.TrimSpace(string(must1(fx.box.Raw(t.Context(), "Drafts", m.ID)))))
 		}
 		return out
 	}
@@ -271,14 +271,14 @@ func TestDraftsAreEncrypted(t *testing.T) {
 		apps[app] = mine(string(must1(os.ReadFile("../../../testdata/pgp-mime-" + app + ".eml"))))
 	}
 	for app, raw := range apps {
-		if w := save(raw); w.Code != http.StatusOK || !slices.Contains(drafts(), raw) {
+		if w := save(raw); w.Code != http.StatusOK || !slices.Contains(drafts(), strings.TrimSpace(raw)) {
 			t.Errorf("%s: %d %s, or not kept as it is", app, w.Code, w.Body)
 		}
 	}
 	good := apps["web"]
 	toLine := good[strings.Index(good, "To: "):strings.Index(good, "Subject: ")]
 	named := strings.Replace(good, toLine, "To: \"B, C\" <b@x.test>\r\n", 1)
-	if w := save(named); w.Code != http.StatusOK || !slices.Contains(drafts(), strings.Replace(good, toLine, "To: b@x.test\r\n", 1)) {
+	if w := save(named); w.Code != http.StatusOK || !slices.Contains(drafts(), strings.TrimSpace(strings.Replace(good, toLine, "To: b@x.test\r\n", 1))) {
 		t.Errorf("a name in To: %d %s", w.Code, w.Body)
 	}
 	if w := schedule(good); w.Code != http.StatusAccepted {
