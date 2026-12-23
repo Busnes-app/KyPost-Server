@@ -327,13 +327,22 @@ func (r *receivingRuntime) dispatchForwards(ctx context.Context) error {
 	return nil
 }
 
+// forwardPreparedHook runs between preparing a forward and sending it (tests).
+var forwardPreparedHook func()
+
+func (r *receivingRuntime) ownerPaused(id string) (bool, error) {
+	u, err := r.accounts.Get(id)
+	if errors.Is(err, users.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil && u.Active && u.Paused, err
+}
+
 func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.ForwardScope) error {
 	p := r.forwarding
 	// Nothing is sent for a paused person: the copy waits until they are back or it expires.
-	if u, err := r.accounts.Get(k.Owner); err != nil && !errors.Is(err, users.ErrNotFound) {
+	if paused, err := r.ownerPaused(k.Owner); err != nil || paused {
 		return err
-	} else if err == nil && u.Active && u.Paused {
-		return nil
 	}
 	d, err := r.holding.Get(ctx, k.Gateway, k.Delivery)
 	if err != nil {
@@ -403,7 +412,15 @@ func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.Forwar
 	if err != nil {
 		return err
 	}
-	outcome := p.send(attemptCtx, from, to, raw)
+	if forwardPreparedHook != nil {
+		forwardPreparedHook()
+	}
+	outcome := mailmsg.ForwardSMTPRetry
+	// Again: preparing it can take a while. What is still possible is a pause in the moment
+	// between this and the relay, for a copy the person ordered before it.
+	if paused, err := r.ownerPaused(k.Owner); err == nil && !paused {
+		outcome = p.send(attemptCtx, from, to, raw)
+	}
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if err := r.holding.FinishForwardAttempt(finish, k, from, string(outcome)); err != nil {

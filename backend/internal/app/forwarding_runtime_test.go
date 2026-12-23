@@ -41,6 +41,7 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 		redirect   string
 	}{
 		{"keep-copy", ingress.ScanClean, true, true, false, 250, true, ""},
+		{"paused-while-preparing", ingress.ScanClean, true, true, false, 250, true, ""},
 		{"no-copy-only-on-acceptance", ingress.ScanClean, false, true, false, 250, false, ""},
 		{"no-copy-uncertain-falls-back", ingress.ScanClean, false, true, false, 0, true, ""},
 		{"unknown-scanner-verdict", ingress.ScanUnknown, false, false, false, 0, true, ""},
@@ -202,6 +203,20 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 				if _, err := r.accounts.SetPaused(u.ID, false); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if tc.name == "paused-while-preparing" {
+				forwardPreparedHook = func() {
+					if _, err := r.accounts.SetPaused(u.ID, true); err != nil {
+						t.Error(err)
+					}
+				}
+				err := r.dispatchForwards(ctx)
+				forwardPreparedHook = nil
+				outcomes, oerr := r.holding.ForwardOutcomes(ctx, u.ID)
+				if err != nil || oerr != nil || len(observed) != 0 || outcomes != (ingress.ForwardOutcomes{Pending: 1}) {
+					t.Fatalf("sent %d, outcomes %+v (%v, %v); want it kept for a later attempt", len(observed), outcomes, err, oerr)
+				}
+				return
 			}
 			if err := r.dispatchForwards(ctx); err != nil {
 				t.Fatal(err)

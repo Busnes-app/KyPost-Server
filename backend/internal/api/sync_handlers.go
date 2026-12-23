@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -518,7 +519,8 @@ func (s *Server) applyDirectoryUserContext(ctx context.Context, issuer string, u
 // organisation or for everyone (ky_reason org_not_active) and there is somebody to pause. It
 // then makes u the person's active state at the event's revision, so accepted mail is still
 // stored and receiving can answer "later": what the event says about name, addresses and
-// roles, and the stored value for each it leaves out. KyIdentity always states the roles, and
+// roles, and for each it leaves out the stored value, or the account's own while the directory
+// has sent nothing about them yet. KyIdentity always states the roles, and
 // leaves out addresses only when there are none; an event cannot say which of the two it is,
 // so the stored ones stay until the next active update.
 // Any other reason, or none, is somebody's own access ending. So is a pause for somebody whose
@@ -538,20 +540,41 @@ func (s *Server) pauseEvent(issuer, eventType string, u *sso.DirectoryUser, body
 		return false, err
 	}
 	d, known, err := s.ssoLifecycle.Directory(issuer, u.ID)
-	if err != nil || !known || !d.Active || d.Resource == nil {
+	if err != nil || known && !d.Active {
 		return false, err
 	}
-	u.Active = d.Resource.Active
+	last := d.Resource
+	if last == nil { // made or linked by a sign-in, and no update until now
+		last = accountResource(existing)
+	}
+	u.Active = new(true)
 	if u.UserName == "" {
-		u.UserName = d.Resource.UserName
+		u.UserName = last.UserName
 	}
 	if len(u.Emails) == 0 {
-		u.Emails = d.Resource.Emails
+		u.Emails = last.Emails
 	}
 	if len(u.Roles) == 0 || string(u.Roles) == "null" {
-		u.Roles = d.Resource.Roles
+		u.Roles = last.Roles
 	}
 	return true, nil
+}
+
+// accountResource is what the account itself says about its person, for one the directory
+// has sent nothing about.
+func accountResource(u users.User) *sso.DirectoryUser {
+	r := &sso.DirectoryUser{UserName: cmp.Or(u.SSOUsername, u.Username), Roles: json.RawMessage(`[]`)}
+	if u.Role == users.RoleAdmin {
+		r.Roles = json.RawMessage(`["` + sso.AdminAppRole + `"]`)
+	}
+	if u.SSOEmail != "" {
+		r.Emails = append(r.Emails, struct {
+			Value   string `json:"value"`
+			Type    string `json:"type,omitempty"`
+			Primary bool   `json:"primary"`
+		}{u.SSOEmail, "work", true})
+	}
+	return r
 }
 
 // provisionDirectoryUser creates a non-native account, the only kind an

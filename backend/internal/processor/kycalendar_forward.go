@@ -331,11 +331,14 @@ func (p *Poller) processDeferred(ctx context.Context, uc userCtx) {
 	}
 	var done []string
 	for _, item := range expired {
+		if !p.mayAct(uc.id) {
+			break // kept: they are told once they are back
+		}
 		if p.noticeDeferredFailed(ctx, uc, item) {
 			done = append(done, item.EventID)
 		}
 	}
-	if len(live) > 0 {
+	if len(live) > 0 && p.mayAct(uc.id) {
 		key, answer := p.askInboxKey(ctx, uc)
 	deliver:
 		for _, item := range live {
@@ -376,6 +379,8 @@ func (p *Poller) processDeferred(ctx context.Context, uc userCtx) {
 			done = append(done, item.EventID)
 		}
 	}
+	// Also after a pause began: done are only those delivered or told before it, and keeping
+	// one would repeat it.
 	if err := d.Done(done...); err != nil {
 		p.log.Error("kycalendar finished invitations not removed", "user_id", uc.id)
 	}

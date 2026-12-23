@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/adapters/classifier"
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/redaction"
 	"github.com/Busnes-app/kypost-server/backend/internal/rules"
@@ -240,4 +242,50 @@ func TestPauseDuringClassification(t *testing.T) {
 	if d := mustDecisions(t, f.state, 10); len(d) != 1 || d[0].Status != "applied" || d[0].Label != "Promotions" {
 		t.Fatalf("back: %+v", d)
 	}
+}
+
+// noticeBox pauses its owner when a notice is put into the inbox.
+type noticeBox struct {
+	imapadapter.Client
+	onAppend func()
+	notices  int
+}
+
+func (b *noticeBox) AppendInbox(context.Context, []byte) error {
+	b.notices++
+	if b.onAppend != nil {
+		b.onAppend()
+	}
+	return nil
+}
+
+// An invitation whose time is up waits as well: its person is told once they are back.
+func TestPauseKeepsExpiredInvitations(t *testing.T) {
+	f := newPausedFixture(t)
+	previous := ownAddressOf
+	ownAddressOf = func(*Poller, string) string { return "runtime@example.test" }
+	t.Cleanup(func() { ownAddressOf = previous })
+	box := &noticeBox{}
+	uc := userCtx{id: f.user.ID, kycalSub: f.user.SSOSub, kycalIssuer: f.user.SSOIssuer, mail: box}
+	for _, id := range []string{"one", "two"} {
+		if err := f.p.deferred(uc).Hold(kycalendar.DeferredItem{EventID: id, From: "alice@example.com", Method: "REQUEST", ICS: []byte(forwardICS)}, time.Now().Add(-60*24*time.Hour), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	left := func(when string, notices, held int) {
+		t.Helper()
+		f.p.processDeferred(t.Context(), uc)
+		expired, _, err := f.p.deferred(uc).Pending(time.Now())
+		if err != nil || box.notices != notices || len(expired) != held {
+			t.Fatalf("%s: %d told, %d held (%v), want %d, %d", when, box.notices, len(expired), err, notices, held)
+		}
+	}
+	f.pause(t, true)
+	left("paused", 0, 2)
+	f.pause(t, false)
+	box.onAppend = func() { f.pause(t, true) }
+	left("paused by the first notice", 1, 1)
+	box.onAppend = nil
+	f.pause(t, false)
+	left("back", 2, 0)
 }

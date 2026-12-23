@@ -365,6 +365,8 @@ func TestAppOffUsesWhatTheUpdateCarries(t *testing.T) {
 	}
 	none, admin := []any{}, []any{"kypost.admin"}
 	before, _ := send(true, "carry", "carry@example.test", none)
+	var p phone
+	p.id, p.secret = pairNativeDevice(t, srv, before.ID, "carry-phone")
 	for _, step := range []struct {
 		name, user, mail string
 		roles            []any // nil: left out
@@ -384,12 +386,19 @@ func TestAppOffUsesWhatTheUpdateCarries(t *testing.T) {
 		if !d.Active || d.Revision != int64(revision) || d.Resource.UserName != step.wantUser || d.Resource.Email() != step.addr || sso.HasAdminRole(d.Resource.Roles) != (step.role == users.RoleAdmin) {
 			t.Fatalf("%s: directory %+v %+v", step.name, d, d.Resource)
 		}
+		// The phone stays paired through it: told to erase nothing, it waits.
+		if code, reason := phoneAnswer(t, srv, p); code != http.StatusForbidden || reason != "org_not_active" {
+			t.Fatalf("%s: phone %d %q, want 403 org_not_active", step.name, code, reason)
+		}
 		if same := u.CredentialGeneration == before.CredentialGeneration; same != (step.name == "nothing changed") {
 			t.Fatalf("%s: sign-ins kept %v", step.name, same) // a changed role ends them, as in any other update
 		}
 	}
 	if u, _ := send(true, "carry2", "new@example.test", none); u.Paused || u.Role != users.RoleUser {
 		t.Fatalf("on again: %+v", u)
+	}
+	if code, reason := phoneAnswer(t, srv, p); code != http.StatusOK {
+		t.Fatalf("phone, on again: %d %q", code, reason)
 	}
 }
 
@@ -457,5 +466,48 @@ func TestAppOffKeepsAPairingCodeForLater(t *testing.T) {
 	}
 	if rec, _ := registerToken(t, srv, pairing.SubscriberID, pairing.Token, "phone-twice"); rec.Code != http.StatusConflict {
 		t.Fatalf("used twice: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// Somebody whose account a sign-in made or linked has no directory state until their first
+// update. When that one turns the app off, they are paused like everybody else.
+func TestAppOffAsTheFirstUpdate(t *testing.T) {
+	for _, role := range []users.Role{users.RoleUser, users.RoleAdmin} {
+		t.Run(string(role), func(t *testing.T) {
+			srv := newDirectoryTestServer(t)
+			u, err := srv.users.CreateSSOUserIssuer("https://idp.example", "first", role, "first-sub", "first.name", "first@example.test", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var p phone
+			p.id, p.secret = pairNativeDevice(t, srv, u.ID, "first-phone")
+			// Nothing but the reason, then with what KyIdentity states.
+			off := map[string]any{"schemas": []string{"urn:ietf:params:scim:schemas:core:2.0:User"}, "id": "first-sub", "externalId": "first-sub", "active": false, "ky_reason": "org_not_active"}
+			directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.updated", "ev-first", 7, off))
+			got, err := srv.users.Get(u.ID)
+			if err != nil || !got.Active || !got.Paused || got.Role != role || got.CredentialGeneration != u.CredentialGeneration {
+				t.Fatalf("paused: %+v (%v)", got, err)
+			}
+			if code, reason := phoneAnswer(t, srv, p); code != http.StatusForbidden || reason != "org_not_active" {
+				t.Fatalf("phone: %d %q", code, reason)
+			}
+			d, known, err := srv.ssoLifecycle.Directory("https://idp.example", "first-sub")
+			if err != nil || !known || !d.Active || d.Revision != 7 || d.Resource.UserName != "first.name" || d.Resource.Email() != "first@example.test" || sso.HasAdminRole(d.Resource.Roles) != (role == users.RoleAdmin) {
+				t.Fatalf("directory %+v %+v (%v)", d, d.Resource, err)
+			}
+			on := scimUser("first-sub", "first.name", true)
+			if role == users.RoleAdmin {
+				on = scimUser("first-sub", "first.name", true, "kypost.admin")
+			}
+			directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.updated", "ev-first-on", 8, on))
+			if code, reason := phoneAnswer(t, srv, p); code != http.StatusOK {
+				t.Fatalf("on again: %d %q", code, reason)
+			}
+			// Somebody whose own access ended before any update stays out.
+			directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.updated", "ev-first-end", 9, scimUser("first-sub", "first.name", false)))
+			if got, _ := srv.users.Get(u.ID); got.Active && role == users.RoleUser {
+				t.Fatal("an update without the reason only paused")
+			}
+		})
 	}
 }
