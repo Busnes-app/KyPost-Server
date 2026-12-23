@@ -58,6 +58,14 @@ func (s *LifecycleStore) RecordNativeRestoreQualification(stateRoot string, crea
 	}
 	q := NativeRestoreQualification{Version: 1, Epoch: epoch, CreatedAt: createdAt.UTC(), Mailboxes: map[string]string{}}
 	for id, m := range all {
+		// The ledger keeps a purged primary as a tombstone; its database is gone.
+		if s.Purged != nil {
+			if gone, err := s.Purged(id); err != nil {
+				return err
+			} else if gone {
+				continue
+			}
+		}
 		if q.Mailboxes[id], _, err = mailbox.InspectRestored(filepath.Join(m.Dir, "mailbox/mailbox.db")); err != nil {
 			return err
 		}
@@ -85,7 +93,7 @@ func (s *LifecycleStore) CheckNativeRestoreQualification(stateRoot string) (Nati
 	marker := err == nil
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		reasons = append(reasons, "no restore qualification marker: restore again with this version to qualify for release")
+		reasons = append(reasons, "no restore qualification marker: restore again with this version to qualify for release (on a hosted cell: repeat fence-restored-database)")
 	case err != nil:
 		reasons = append(reasons, "restore qualification marker is malformed")
 	case epoch != "" && q.Epoch != epoch:

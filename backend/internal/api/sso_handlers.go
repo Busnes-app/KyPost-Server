@@ -635,7 +635,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	if rest, isLink := strings.CutPrefix(mode, ssoModeLink+":"); isLink {
 		auth, ok, err := s.currentUser(r)
 		if err != nil {
-			writeUnavailable(w)
+			writeSessionError(w, err)
 			return
 		}
 		if !ok {
@@ -958,6 +958,9 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 			}
 			http.Error(w, "Access denied: this SSO link was revoked. "+remediation, http.StatusForbidden)
 			return users.User{}, standing
+		case errors.Is(standing, errPaused):
+			writePaused(w)
+			return users.User{}, standing
 		case standing != nil:
 			s.orgRefused("sign_in_org_status", user.ID)
 			http.Error(w, "Access denied: this account is not available right now. Contact support.", http.StatusForbidden)
@@ -1061,7 +1064,7 @@ func (s *Server) handleSSOUnlink(w http.ResponseWriter, r *http.Request) {
 	}
 	auth, ok, err := s.currentUser(r)
 	if err != nil {
-		writeUnavailable(w)
+		writeSessionError(w, err)
 		return
 	}
 	if !ok {
