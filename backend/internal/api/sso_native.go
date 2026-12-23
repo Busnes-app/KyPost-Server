@@ -667,6 +667,10 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 			writeNativeError(w, http.StatusConflict, "device_limit_reached")
 			return
 		}
+		if errors.Is(err, errAccountErased) {
+			writeNativeError(w, http.StatusForbidden, "session_revoked")
+			return
+		}
 		s.logger.Error("failed to persist native SSO device", "user_id", user.ID, "error", err.Error())
 		writeUnavailable(w)
 		return
@@ -749,6 +753,9 @@ func (s *Server) mintNativeSetupSession(ctx context.Context, token string, sess 
 	return s.putSession(token, sess)
 }
 
+// errAccountErased refuses a phone whose account's erasure has begun.
+var errAccountErased = errors.New("the account is being erased")
+
 func (s *Server) persistNativeSSODevice(ctx context.Context, userID string, dev state.NativeDevice, now time.Time) error {
 	s.pairingMu.Lock()
 	defer s.pairingMu.Unlock()
@@ -757,6 +764,11 @@ func (s *Server) persistNativeSSODevice(ctx context.Context, userID string, dev 
 		return err
 	}
 	defer release()
+	if begun, err := s.erasureBegun(ctx, userID); err != nil {
+		return err
+	} else if begun {
+		return errAccountErased
+	}
 	store, err := s.userStore(userID)
 	if err != nil {
 		return err

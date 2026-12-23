@@ -4,13 +4,17 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -137,6 +141,115 @@ func TestPurgeWaitsUntilItCanSayWhy(t *testing.T) {
 	check(px.orgFixture, px.srv.runPurges(t.Context(), time.Now()))
 	px.assertPurged(t)
 	px.phonesHear(t, "purged later", phones, http.StatusUnauthorized, "device_revoked")
+}
+
+// Nothing of anybody goes before why is stored for everybody: neither the first account's
+// sessions nor its agent tokens, while the last account's phones can't be read.
+func TestPurgeStoresEveryReasonFirst(t *testing.T) {
+	px := newPurgeFixture(t)
+	hostedPhones(t, px, px.a)
+	ids := []string{px.a.ID, px.other.ID}
+	slices.Sort(ids)
+	c := signInSession(t, px.srv, Session{UserID: ids[0]})
+	tokens := func() int {
+		t.Helper()
+		list, err := px.srv.globalStore.AgentTokens(t.Context(), ids[0])
+		check(px.orgFixture, err)
+		return len(list)
+	}
+	before := tokens()
+	db := openTestStateDB(t, filepath.Join(px.srv.userStateDir(ids[1]), "state.db"))
+	rename := func(from, to string) {
+		t.Helper()
+		if _, err := db.Exec(`ALTER TABLE ` + from + ` RENAME TO ` + to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rename("native_devices", "native_devices_away")
+	setOrg(t, px.db, orgA, "deleted", false, `{}`)
+	if err := px.srv.runPurges(t.Context(), time.Now()); err == nil {
+		t.Fatal("purged without reading every phone")
+	}
+	if _, known, err := px.srv.lookupSession(t.Context(), c.Value); err != nil || !known {
+		t.Errorf("a session ended before every reason was stored: %v", err)
+	}
+	if after := tokens(); before == 0 || after != before {
+		t.Errorf("%d agent tokens, had %d", after, before)
+	}
+	rename("native_devices_away", "native_devices")
+	check(px.orgFixture, px.srv.runPurges(t.Context(), time.Now()))
+	px.assertPurged(t)
+}
+
+// A phone that is being paired while the purge begins is either written before the purge
+// looks, and hears of it, or it is refused. The pairing may run on another replica.
+func TestPhonePairedWhileAPurgeBegins(t *testing.T) {
+	for _, where := range []string{"same server", "another replica"} {
+		t.Run(where, func(t *testing.T) {
+			if where == "another replica" {
+				dbbackend.RequirePostgres(t)
+			}
+			px := newPurgeFixture(t)
+			pairing := px.srv
+			if where == "another replica" {
+				pairing = erasureReplica(t, px.srv)
+				px.srv.shared, pairing.shared = px.srv.globalStore, pairing.globalStore
+			}
+			id := px.other.ID
+			// As a registration or an approval that has passed its check and not written yet.
+			pairing.pairingMu.Lock()
+			release, err := pairing.holdUserPairing(t.Context(), id)
+			check(px.orgFixture, err)
+			if begun, err := pairing.erasureBegun(t.Context(), id); err != nil || begun {
+				t.Fatalf("begun %v %v", begun, err)
+			}
+			setOrg(t, px.db, orgA, "deleted", false, `{}`)
+			firstStepDone := make(chan struct{})
+			dev := func(name string) state.NativeDevice {
+				return state.NativeDevice{DeviceID: name + "-" + newID(px.orgFixture), Platform: "android", PushToken: "push-" + name, UserID: id, SecretHash: users.HashDeviceSecret(name)}
+			}
+			purgeStepHook = func(step int) error {
+				if step != -1 {
+					return nil
+				}
+				close(firstStepDone)
+				// The purge has looked: both ways in refuse now.
+				if err := pairing.persistNativeSSODevice(t.Context(), id, dev("late"), time.Now()); !errors.Is(err, errAccountErased) {
+					t.Errorf("late sign-in: %v", err)
+				}
+				store, err := pairing.userStore(id)
+				if err != nil {
+					t.Error(err)
+					return nil
+				}
+				rec := httptest.NewRecorder()
+				if _, _, ok := pairing.persistNativeDevice(rec, httptest.NewRequest(http.MethodPost, "/x", nil), store, id, dev("late"), nil); ok || rec.Code != http.StatusUnauthorized {
+					t.Errorf("late pairing: %v %d", ok, rec.Code)
+				}
+				return nil
+			}
+			defer func() { purgeStepHook = nil }()
+			done := make(chan error, 1)
+			go func() { done <- px.srv.runPurges(context.Background(), time.Now()) }()
+			select {
+			case <-firstStepDone:
+				t.Error("the purge looked for phones while one was being written")
+			case err := <-done:
+				t.Fatalf("the purge ended early: %v", err)
+			case <-time.After(500 * time.Millisecond):
+			}
+			p := phone{secret: "a phone paired just in time"}
+			d := dev("in-time")
+			p.id, d.SecretHash = d.DeviceID, users.HashDeviceSecret(p.secret)
+			store, err := pairing.userStore(id)
+			check(px.orgFixture, err)
+			check(px.orgFixture, store.UpsertNativeDeviceByID(d))
+			release()
+			pairing.pairingMu.Unlock()
+			check(px.orgFixture, <-done)
+			px.phonesHear(t, "paired just in time", []phone{p}, http.StatusUnauthorized, "device_revoked")
+		})
+	}
 }
 
 // A phone whose row is back, as after restoring a backup, is judged by its account: it works

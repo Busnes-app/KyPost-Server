@@ -161,7 +161,8 @@ When a person's data is erased, or their whole organisation's (hosted servers), 
 connects only afterwards still hears `device_revoked` for 100 days. For that the server keeps the
 hash of the phone's random secret and the day, and nothing that names a phone, a person or an
 organisation. The records of removed phones hold at most 50,000 rows; when that is reached, those
-of erased accounts go last, and a log line says how many went early.
+of erased accounts go last, and a log line says how many went early. A phone paired so long ago that
+its secret is stored as an old scrypt hash is not covered; it is refused already and has to pair again.
 
 ## Push Relays (Cloudflare Workers)
 
