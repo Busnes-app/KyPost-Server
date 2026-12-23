@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -39,6 +40,9 @@ type notificationSubscriptionPayload struct {
 		Auth   string `json:"auth"`
 		P256DH string `json:"p256dh"`
 	} `json:"keys"`
+	// Refresh renews a subscription this account already has and stores no new one: the
+	// page sends it for a browser that may still hold somebody else's.
+	Refresh bool `json:"refresh"`
 }
 
 type notificationTestPayload struct {
@@ -148,6 +152,21 @@ func (s *Server) handleNotificationSubscriptions(w http.ResponseWriter, r *http.
 			UserAgent: "",
 			UpdatedAt: time.Now().UTC().Format(time.RFC3339),
 		}
+		// Also makes room: ended ones no longer count against the cap.
+		live, err := store.LiveNotificationSubscriptions(s.multiTenant(), time.Now())
+		if err != nil {
+			http.Error(w, "failed to read notification subscriptions", http.StatusServiceUnavailable)
+			return
+		}
+		if payload.Refresh && !slices.ContainsFunc(live, func(l state.NotificationSubscription) bool { return l.Endpoint == sub.Endpoint }) {
+			// Somebody else's, or ended: the page drops it in the browser.
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "known": false, "subscriptions": len(live)})
+			return
+		}
+		if sess, _, ok := s.sessionOf(r); ok && sess.SSO.Subject != "" {
+			sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject = sess.SSO.Issuer, sess.SSO.ClientID, sess.SSO.Subject
+			sub.SSOSID, sub.SSOIssuedAt = sess.SSO.SessionID, sess.SSO.IssuedAt.Unix()
+		}
 		if err := store.UpsertNotificationSubscription(sub); err != nil {
 			// 409, not 500: the request is well-formed and the server is fine
 			// — this account is simply at its cap and has to unsubscribe
@@ -162,13 +181,20 @@ func (s *Server) handleNotificationSubscriptions(w http.ResponseWriter, r *http.
 			http.Error(w, "failed to persist notification subscription", http.StatusInternalServerError)
 			return
 		}
+		// A logout or revocation since withAuth admitted this request has already removed
+		// what it found.
+		if _, _, live := s.sessionOf(r); !live {
+			_, _ = store.RemoveNotificationSubscription(sub.Endpoint)
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+			return
+		}
 		subs, err := store.ListNotificationSubscriptionsStrict()
 		if err != nil {
 			http.Error(w, "failed to read notification subscriptions", http.StatusServiceUnavailable)
 			return
 		}
 		count := len(subs)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "subscriptions": count})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "known": true, "subscriptions": count})
 	case http.MethodDelete:
 		var payload struct {
 			Endpoint string `json:"endpoint"`
@@ -255,7 +281,7 @@ func (s *Server) handleNotificationTest(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	subs, err := store.ListNotificationSubscriptionsStrict()
+	subs, err := store.LiveNotificationSubscriptions(s.multiTenant(), time.Now())
 	if err != nil {
 		http.Error(w, "failed to read notification subscriptions", http.StatusServiceUnavailable)
 		return
@@ -272,7 +298,7 @@ func (s *Server) handleNotificationTest(w http.ResponseWriter, r *http.Request) 
 		vapidPublic := s.cfg.Notifications.PublicKey
 		vapidKeyPath := s.cfg.Notifications.PrivateKeyPath
 		s.cfgMu.RUnlock()
-		outcome, err := processor.SendWebPush(r.Context(), store, vapidPublic, vapidKeyPath, 3600, payloadBytes)
+		outcome, err := processor.SendWebPushTo(r.Context(), store, subs, vapidPublic, vapidKeyPath, 3600, payloadBytes, nil)
 		if err != nil {
 			http.Error(w, "failed to load notification private key", http.StatusInternalServerError)
 			return

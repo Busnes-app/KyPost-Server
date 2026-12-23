@@ -87,6 +87,28 @@ Firebase credential guidance:
 - A central **push relay** (a Cloudflare Worker) delivers native push. The relay holds the one Firebase service account that the published mobile app is built against. This lets anyone run their own server with the same app, with no Firebase account and no recompile.
 - `google-services.json` belongs in the mobile project, usually at `app/google-services.json` in the Android app module. Never commit it.
 
+### When browser notifications end
+
+A browser's push subscription outlives the web session, so notifications go on while nobody
+has KyPost open. It ends when:
+
+- the person signs out in that browser, or turns notifications off there
+- KyIdentity ends the sign-in it was stored in: a sign-out, "Sign out other sessions" or an
+  administrator's "Revoke sessions" (hosted servers)
+- the password is changed or reset, two-factor sign-in is cleared, or the account is
+  deactivated
+- 30 days have passed since the sign-in (hosted servers)
+- somebody else signs in to KyPost in the same browser
+
+Each visit stores it again under the present sign-in, so a browser in regular use never
+notices. Subscriptions from before this version end on 25 January 2027 at the latest, unless
+that browser is used before. On a self-hosted server a KyIdentity logout and the 30 days
+don't apply.
+
+Before each notification, to a browser or a phone, KyPost checks its recipient. Somebody
+deactivated gets none, and neither do the members of a suspended organisation, whose
+subscriptions stay for when it is active again, or a hosted phone past its sign-in.
+
 ### Why a paired device is refused
 
 Every route that takes a paired device's credentials answers a refusal the same way, and

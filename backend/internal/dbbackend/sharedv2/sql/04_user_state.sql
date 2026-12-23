@@ -95,6 +95,12 @@ CREATE TABLE IF NOT EXISTS kypost_user_state.notifications (
     PRIMARY KEY (org_id, scope_id, endpoint),
     FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
 );
+-- The sign-in the subscription was made in: a logout for it removes the subscription.
+ALTER TABLE kypost_user_state.notifications ADD COLUMN IF NOT EXISTS sso_issuer TEXT NOT NULL DEFAULT '';
+ALTER TABLE kypost_user_state.notifications ADD COLUMN IF NOT EXISTS sso_client_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE kypost_user_state.notifications ADD COLUMN IF NOT EXISTS sso_subject TEXT NOT NULL DEFAULT '';
+ALTER TABLE kypost_user_state.notifications ADD COLUMN IF NOT EXISTS sso_sid TEXT NOT NULL DEFAULT '';
+ALTER TABLE kypost_user_state.notifications ADD COLUMN IF NOT EXISTS sso_issued_at BIGINT NOT NULL DEFAULT 0;
 -- Part B (spec §3.2 item 3): a new-mail notification recorded in the same
 -- transaction as its message's decision, until every destination is reached,
 -- gone, or the notification is too old to be useful. It stores no content: a

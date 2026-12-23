@@ -71,6 +71,12 @@ type NotificationSubscription struct {
 	P256DH    string `json:"p256dh"`
 	UserAgent string `json:"userAgent,omitempty"`
 	UpdatedAt string `json:"updatedAt"`
+	// The sign-in of the web session that stored it, as NativeDevice has. Empty without one.
+	SSOIssuer   string `json:"-"`
+	SSOClientID string `json:"-"`
+	SSOSubject  string `json:"-"`
+	SSOSID      string `json:"-"`
+	SSOIssuedAt int64  `json:"-"`
 }
 
 type NativeDevice struct {
@@ -1181,12 +1187,54 @@ func (s *Store) pullAfter(after int64) (int64, []pullRow, error) {
 
 // ---- web push subscriptions ------------------------------------------------
 
+// subscriptionsWithoutSignInEnd is when a hosted subscription from before sign-ins were
+// stored ends. A visit until then gives it one.
+var subscriptionsWithoutSignInEnd = time.Date(2027, time.January, 25, 0, 0, 0, 0, time.UTC)
+
+// LiveNotificationSubscriptions lists the subscriptions that may be sent to. In hosted
+// multi-tenant mode one ends HostedNativeDeviceHardTTL after its sign-in, as a phone does,
+// and is removed here.
+func (s *Store) LiveNotificationSubscriptions(hosted bool, now time.Time) ([]NotificationSubscription, error) {
+	subs, err := s.ListNotificationSubscriptionsStrict()
+	if err != nil || !hosted {
+		return subs, err
+	}
+	return slices.DeleteFunc(subs, func(sub NotificationSubscription) bool {
+		end := subscriptionsWithoutSignInEnd
+		if sub.SSOIssuedAt > 0 {
+			end = time.Unix(sub.SSOIssuedAt, 0).Add(HostedNativeDeviceHardTTL)
+		}
+		if now.Before(end) {
+			return false
+		}
+		_, _ = s.RemoveNotificationSubscription(sub.Endpoint) // else the next listing does
+		return true
+	}), nil
+}
+
+// EndNotificationSubscriptions removes the subscriptions match names.
+func (s *Store) EndNotificationSubscriptions(match func(NotificationSubscription) bool) error {
+	subs, err := s.ListNotificationSubscriptionsStrict()
+	if err != nil {
+		return err
+	}
+	for _, sub := range subs {
+		if !match(sub) {
+			continue
+		}
+		if _, err := s.RemoveNotificationSubscription(sub.Endpoint); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) ListNotificationSubscriptionsStrict() ([]NotificationSubscription, error) {
 	if s.shared != nil {
 		return s.listSubscriptionsShared()
 	}
 	rows, err := s.db.Query(
-		`SELECT endpoint, auth, p256dh, user_agent, updated_at FROM notifications ORDER BY seq`)
+		`SELECT endpoint, auth, p256dh, user_agent, updated_at, sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at FROM notifications ORDER BY seq`)
 	if err != nil {
 		slog.Error("state read failed", "field", "notifications", "dir", s.baseDir, "error", err.Error())
 		return nil, err
@@ -1195,7 +1243,7 @@ func (s *Store) ListNotificationSubscriptionsStrict() ([]NotificationSubscriptio
 	hasSealed := false
 	for rows.Next() {
 		var n NotificationSubscription
-		if err := rows.Scan(&n.Endpoint, &n.Auth, &n.P256DH, &n.UserAgent, &n.UpdatedAt); err != nil {
+		if err := rows.Scan(&n.Endpoint, &n.Auth, &n.P256DH, &n.UserAgent, &n.UpdatedAt, &n.SSOIssuer, &n.SSOClientID, &n.SSOSubject, &n.SSOSID, &n.SSOIssuedAt); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -1294,12 +1342,16 @@ func (s *Store) UpsertNotificationSubscription(sub NotificationSubscription) err
 			}
 		}
 		_, err := tx.Exec(
-			`INSERT INTO notifications(endpoint, auth, p256dh, user_agent, updated_at, seq)
-			 VALUES(?, ?, ?, ?, ?, ?)
+			`INSERT INTO notifications(endpoint, auth, p256dh, user_agent, updated_at, seq,
+			   sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(endpoint) DO UPDATE SET
 			   auth = excluded.auth, p256dh = excluded.p256dh,
-			   user_agent = excluded.user_agent, updated_at = excluded.updated_at`,
-			sub.Endpoint, sealed, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq)
+			   user_agent = excluded.user_agent, updated_at = excluded.updated_at,
+			   sso_issuer = excluded.sso_issuer, sso_client_id = excluded.sso_client_id,
+			   sso_subject = excluded.sso_subject, sso_sid = excluded.sso_sid, sso_issued_at = excluded.sso_issued_at`,
+			sub.Endpoint, sealed, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq,
+			sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject, sub.SSOSID, sub.SSOIssuedAt)
 		return err
 	})
 }

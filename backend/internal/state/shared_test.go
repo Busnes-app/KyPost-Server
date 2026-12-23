@@ -233,9 +233,10 @@ func TestSharedStateDevices(t *testing.T) {
 	e := sharedv2test.Setup(t)
 	a, b := openScope(t, e, "orgA", "userA"), openScope(t, e, "orgA", "userB")
 
-	must(t, a.UpsertNotificationSubscription(state.NotificationSubscription{Endpoint: "https://push/1", Auth: "secret", P256DH: "k"}))
+	must(t, a.UpsertNotificationSubscription(state.NotificationSubscription{Endpoint: "https://push/1", Auth: "old"}))
+	must(t, a.UpsertNotificationSubscription(state.NotificationSubscription{Endpoint: "https://push/1", Auth: "secret", P256DH: "k", SSOIssuer: "i", SSOClientID: "c", SSOSubject: "s", SSOSID: "sid", SSOIssuedAt: 7}))
 	subs, err := a.ListNotificationSubscriptionsStrict()
-	if err != nil || len(subs) != 1 || subs[0].Auth != "secret" {
+	if err != nil || len(subs) != 1 || subs[0].Auth != "secret" || subs[0].SSOIssuer != "i" || subs[0].SSOClientID != "c" || subs[0].SSOSubject != "s" || subs[0].SSOSID != "sid" || subs[0].SSOIssuedAt != 7 {
 		t.Fatalf("subscriptions = %+v, %v", subs, err)
 	}
 	if n := e.Int(t, `SELECT count(*) FROM kypost_user_state.notifications WHERE auth LIKE 'kpps1:%'`); n != 1 {

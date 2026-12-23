@@ -1229,7 +1229,7 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 	return after()
 }
 
-// revokeUserDevices removes every paired native device for userID from both
+// revokeUserDevices removes every browser push subscription and paired native device for userID from both
 // the per-user store and the global deviceIndex, so an admin-driven
 // deactivate / password-reset / MFA-clear cuts off device access with the same
 // action that cuts off web sessions (see revokeUserSessions). Best-effort:
@@ -1237,6 +1237,9 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 // succeeds.
 func (s *Server) revokeUserDevices(userID string) error {
 	return s.withUserStoreForRevocation(userID, func(store *state.Store) error {
+		if err := store.EndNotificationSubscriptions(func(state.NotificationSubscription) bool { return true }); err != nil {
+			return fmt.Errorf("remove browser push subscriptions: %w", err)
+		}
 		devices, err := store.ListNativeDevicesStrict()
 		if err != nil {
 			return err

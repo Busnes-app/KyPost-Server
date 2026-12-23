@@ -1096,7 +1096,7 @@ func (s *Server) userHasStateDB(userID string) bool {
 }
 
 // revokeAllNativeSSODevices revokes every native SSO device across all accounts when SSO
-// settings change or SSO is disabled. Nobody lost their access: the apps ask for a sign-in.
+// settings change or SSO is disabled, and the browser push subscriptions of those sign-ins. Nobody lost their access: the apps ask for a sign-in.
 func (s *Server) revokeAllNativeSSODevices(ctx context.Context) error {
 	if s.users == nil {
 		return nil
@@ -1106,6 +1106,13 @@ func (s *Server) revokeAllNativeSSODevices(ctx context.Context) error {
 		return err
 	}
 	for _, u := range all {
+		if s.userHasStateDB(u.ID) {
+			if err := s.withUserStoreForRevocation(u.ID, func(store *state.Store) error {
+				return store.EndNotificationSubscriptions(func(sub state.NotificationSubscription) bool { return sub.SSOIssuer != "" })
+			}); err != nil {
+				return err
+			}
+		}
 		if _, err := s.revokeNativeDevicesForUser(ctx, u.ID, true, func(dev state.NativeDevice) bool {
 			return dev.SSOIssuer != ""
 		}); err != nil {

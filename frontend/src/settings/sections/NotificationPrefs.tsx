@@ -12,6 +12,7 @@ import {
 import type { LabelsResponse } from "../../pages/config/settings";
 import { ContentPreviewWarningDialog } from "../../components/ContentPreviewWarningDialog";
 import { APP_NAME } from "../../brand";
+import { dropPushSubscription, storePushSubscription } from "../../lib/browserPush";
 
 // cfg and labelsFromImap looked like candidates to share with ConfigPage
 // (the admin-only Labels tab and EmailServer's post-save refresh both touch
@@ -114,7 +115,7 @@ export function NotificationPrefs() {
       });
     }
 
-    await postJSON<{ ok: boolean; subscriptions: number }>("/api/notifications/subscriptions", subscription.toJSON());
+    await storePushSubscription(subscription);
   }
 
   async function sendTestNotification() {
@@ -157,7 +158,7 @@ export function NotificationPrefs() {
       await deleteJSON<{ ok: boolean; removed: boolean; subscriptions: number }>("/api/notifications/subscriptions", {
         endpoint: subscription.endpoint
       });
-      await subscription.unsubscribe();
+      await dropPushSubscription(subscription);
       setNotifyStatus("Unsubscribed this device from push notifications.");
     } catch (error: unknown) {
       const detail = toErrorMessage(error, "unknown error");

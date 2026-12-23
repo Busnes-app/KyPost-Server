@@ -53,27 +53,19 @@ func WebPushKey(endpoint string) string {
 // itself has already synced either way.
 const pushFanoutBudget = 60 * time.Second
 
-// SendWebPush dispatches payloadBytes to every push subscription in store
-// via the standard Web Push protocol, using the VAPID key material at
+// SendWebPushTo dispatches payloadBytes to subs (store's subscriptions, filtered by the
+// caller) via the standard Web Push protocol, using the VAPID key material at
 // privateKeyPath/publicKey and the given ttlSeconds. Subscriptions the push
-// service reports as gone (410/404) are removed from store. If store has no
-// subscriptions, the VAPID key is never loaded and a zero-value outcome is
+// service reports as gone (410/404) are removed from store. If subs is
+// empty, the VAPID key is never loaded and a zero-value outcome is
 // returned. An error is returned only when the VAPID private key could not
 // be loaded — per-subscription dispatch failures are reflected in the
 // returned outcome, not as an error.
 //
 // ctx bounds the whole fanout (further capped at pushFanoutBudget) and carries
 // cancellation, so a shutdown does not have to wait out a hung push service.
-func SendWebPush(ctx context.Context, store *state.Store, publicKey, privateKeyPath string, ttlSeconds int, payloadBytes []byte) (WebPushOutcome, error) {
-	subs, err := store.ListNotificationSubscriptionsStrict()
-	if err != nil {
-		return WebPushOutcome{}, err
-	}
-	return SendWebPushTo(ctx, store, subs, publicKey, privateKeyPath, ttlSeconds, payloadBytes, nil)
-}
-
-// SendWebPushTo is SendWebPush to exactly subs (a caller-filtered subset of
-// store's subscriptions). keep, when not nil, is asked before each one after the
+//
+// keep, when not nil, is asked before each one after the
 // first: false stops the fanout and leaves the rest open.
 func SendWebPushTo(ctx context.Context, store *state.Store, subs []state.NotificationSubscription, publicKey, privateKeyPath string, ttlSeconds int, payloadBytes []byte, keep func() bool) (WebPushOutcome, error) {
 	if len(subs) == 0 {
@@ -92,7 +84,7 @@ func SendWebPushTo(ctx context.Context, store *state.Store, subs []state.Notific
 		TTL:             ttlSeconds,
 		// webpush-go otherwise builds a bare &http.Client{} and calls
 		// SendNotificationWithContext(context.Background(), ...): no timeout,
-		// redirects followed, nothing cancellable. SendWebPush runs inside the
+		// redirects followed, nothing cancellable. SendWebPushTo runs inside the
 		// goroutine that poller.tick's wg.Wait() awaits, and tick holds a
 		// size-1 semaphore across every user — so one endpoint that accepts the
 		// connection and never answers stopped mail polling, classification and

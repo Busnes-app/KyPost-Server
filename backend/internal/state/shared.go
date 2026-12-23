@@ -512,7 +512,8 @@ func (s *Store) pushAuthScopeShared(ctx context.Context, tx pgx.Tx, create bool)
 func (s *Store) listSubscriptionsShared() ([]NotificationSubscription, error) {
 	var out []NotificationSubscription
 	err := s.stx(context.Background(), true, false, func(ctx context.Context, tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT endpoint, auth, p256dh, user_agent, updated_at FROM kypost_user_state.notifications
+		rows, err := tx.Query(ctx, `SELECT endpoint, auth, p256dh, user_agent, updated_at,
+ sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at FROM kypost_user_state.notifications
  WHERE org_id = $1 AND scope_id = $2 ORDER BY seq`, s.org(), s.sid())
 		if err != nil {
 			return err
@@ -555,11 +556,15 @@ func (s *Store) upsertSubscriptionShared(sub NotificationSubscription) error {
 				return err
 			}
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO kypost_user_state.notifications (org_id, scope_id, endpoint, auth, p256dh, user_agent, updated_at, seq)
- VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		_, err := tx.Exec(ctx, `INSERT INTO kypost_user_state.notifications (org_id, scope_id, endpoint, auth, p256dh, user_agent, updated_at, seq,
+ sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at)
+ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
  ON CONFLICT (org_id, scope_id, endpoint) DO UPDATE SET auth = excluded.auth, p256dh = excluded.p256dh,
- user_agent = excluded.user_agent, updated_at = excluded.updated_at`,
-			s.org(), s.sid(), sub.Endpoint, sealed, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq)
+ user_agent = excluded.user_agent, updated_at = excluded.updated_at, sso_issuer = excluded.sso_issuer,
+ sso_client_id = excluded.sso_client_id, sso_subject = excluded.sso_subject, sso_sid = excluded.sso_sid,
+ sso_issued_at = excluded.sso_issued_at`,
+			s.org(), s.sid(), sub.Endpoint, sealed, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq,
+			sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject, sub.SSOSID, sub.SSOIssuedAt)
 		return err
 	})
 }

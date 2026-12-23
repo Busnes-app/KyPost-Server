@@ -393,7 +393,7 @@ func (s *Server) revokeSessionsCoveredBy(ctx context.Context, event sso.LogoutEv
 }
 
 // revokeNativeDevicesCoveredBy removes hosted native devices (and pending
-// approvals) of the user bound to event.Issuer/event.Subject that event covers,
+// approvals, and browser push subscriptions) of the user bound to event.Issuer/event.Subject that event covers,
 // gated by checkAccountOrg against the logout token's verified org_id.
 func (s *Server) revokeNativeDevicesCoveredBy(ctx context.Context, event sso.LogoutEvent, logoutOrg string) (int, error) {
 	if s.users == nil || !config.ValidOrgID(logoutOrg) {
@@ -433,6 +433,11 @@ func (s *Server) revokeNativeDevicesCoveredBy(ctx context.Context, event sso.Log
 	}
 	removed := 0
 	err = s.withUserStoreForRevocation(u.ID, func(store *state.Store) error {
+		if err := store.EndNotificationSubscriptions(func(sub state.NotificationSubscription) bool {
+			return event.Covers(subscriptionSSOIdentity(sub))
+		}); err != nil {
+			return err
+		}
 		devices, err := store.ListNativeDevicesStrict()
 		if err != nil {
 			return err
@@ -464,6 +469,16 @@ func (s *Server) revokeNativeDevicesCoveredBy(ctx context.Context, event sso.Log
 		return 0, nil
 	}
 	return removed, err
+}
+
+func subscriptionSSOIdentity(sub state.NotificationSubscription) sso.SessionIdentity {
+	return sso.SessionIdentity{
+		Issuer:    sub.SSOIssuer,
+		ClientID:  sub.SSOClientID,
+		Subject:   sub.SSOSubject,
+		SessionID: sub.SSOSID,
+		IssuedAt:  time.Unix(sub.SSOIssuedAt, 0),
+	}
 }
 
 func nativeDeviceCoveredByLogout(dev state.NativeDevice, event sso.LogoutEvent) bool {
