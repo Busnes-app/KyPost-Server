@@ -1671,16 +1671,27 @@ visible To/Cc headers and uses the matching active signing certificate, never du
 signatures. Sign-only mail uses v4. The WASM engine independently refuses mixed
 v4/v6 keys. No delivery contains both v6 and v3 PKESKs.
 
-**Hosted cells** (`internalKeys`). `check` and `resolve` classify an address on one of
-the cell's own mail domains first, in every organisation, and that answer is final: no
-contact, pin or WKD key replaces it. The account's key is v6 or v4 by the rules above.
-Every address without a key gets the same answer: unknown, disabled, not set up, masked
-or shared. If anything needed for the answer can't be read, the whole request is `503`,
-never "no key", and a client must then send nothing. New hosted addresses are limited
-per member (200 a rolling day, none after 50 without a key) and per organisation; past
-that the answer is `429 {"code":"key_lookup_limit"}`. An address looked up in the last
-day is free. The count holds a keyed hash of each address for a day
-(`tenancy.key_lookups`). One request takes at most 100 addresses.
+**Hosted cells** (`internalAccounts`, `keyOwnerOf`). `check` and `resolve` classify an address on
+one of the cell's configured mail domains first, in every organisation, and that answer
+is final: no contact, pin or WKD key replaces it. The account's key is v6 or v4 by the rules
+above. "No key" is a closed list, and each entry gets the same answer after the same
+reads: the address is unknown, disabled, released, masked, refused or a shared mailbox's,
+or its account is deactivated or has no key yet. Everything else is `503` for the whole
+request, never "no key", and a client must then send nothing. That covers a failed read,
+a state the ledger never holds on purpose (an address in use without a mailbox, storage,
+account or user record), a mail domain that is configured but not verified, and a change
+to the domains during the lookup. The log has one line a minute per account and address.
+
+New hosted addresses are limited per member (200 a rolling day) and per organisation; past
+that the answer is `429 {"code":"key_lookup_limit"}`. After 50 addresses without a key,
+another one without a key answers `429` too and still counts towards the 200, while those
+with a key are found as before. An address answered in the last day is free. The count
+holds a keyed hash of each address for a day (`tenancy.key_lookups`). One request takes at
+most 100 addresses.
+
+On `429` a client keeps the draft, says that too many new addresses were looked up today,
+and lets the sender try again later. It never sends readable mail instead. A client looks
+up an address once it is complete, never while it is being typed.
 
 Compose marks classical recipients **Not quantum-safe**. The encrypted Sent entity
 carries `X-KyPost-Classical-Recipients` inside its protected content, so a PQ Sent
