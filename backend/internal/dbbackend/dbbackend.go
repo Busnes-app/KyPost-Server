@@ -275,10 +275,11 @@ func checkLayout(ctx context.Context, db *sql.DB) error {
 
 var errLocale = errors.New("the Postgres database must use encoding UTF8 with the C locale (LC_COLLATE and LC_CTYPE C), so names compare exactly as on SQLite; create it with CREATE DATABASE kypost ENCODING 'UTF8' LOCALE 'C' TEMPLATE template0")
 
-// catalogDDL is the same on every start and touches no row. On a database that already has
-// the catalog it only writes the functions again, with the same text; in one from before the
-// stamp and devices columns it adds those columns and the empty table of devices. So root may run it before the check for a restored
-// database (app/restore_mark.go), which reads this catalog. Keep it that way.
+// catalogDDL is the same on every start and changes no row of stores. On a database that
+// already has the catalog it only writes the functions again, with the same text; in one from
+// before the stamp it adds that column, and in one from before the list of phones the two
+// tables of that list, which name the accounts of stores. So root may run it before the check
+// for a restored database (app/restore_mark.go), which reads this catalog. Keep it that way.
 const catalogDDL = `CREATE SCHEMA IF NOT EXISTS kypost_catalog;
 CREATE TABLE IF NOT EXISTS kypost_catalog.stores (
  path TEXT PRIMARY KEY, schema TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, ddl TEXT NOT NULL);

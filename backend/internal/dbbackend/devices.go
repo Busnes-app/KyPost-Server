@@ -20,19 +20,33 @@ import (
 // if it is empty or no RFC 3339 time: where two accounts held one ID before the list
 // existed, the later pairing keeps it, and at the same instant the one that is listed.
 //
-// devices_failing is since when an account could not be listed. It is a table of its own so
-// that nothing that holds the account's row in stores can keep it from being written.
+// devices_unlisted has the accounts whose phones are not in the list: those from before it,
+// and those an earlier version makes, which the trigger on stores enters. An unknown device
+// ID waits for one of them until "until", which is set when it could not be listed. It is a
+// table of its own so that nothing that holds the account's row in stores keeps that from
+// being written, and so that the question for the last "until" is one step in one index,
+// whatever the planner knows (TestUnknownPhoneReadsNoAccounts).
+//
+// The tables are made only where they are missing: even CREATE INDEX IF NOT EXISTS takes a
+// lock, and root holds stores, which a pairing on another server reads after devices.
 const devicesDDL = `
-ALTER TABLE kypost_catalog.stores ADD COLUMN IF NOT EXISTS devices_tracked BOOLEAN NOT NULL DEFAULT false;
-ALTER TABLE kypost_catalog.stores ADD COLUMN IF NOT EXISTS devices_given_up BOOLEAN NOT NULL DEFAULT false;
-CREATE INDEX IF NOT EXISTS stores_devices_untracked ON kypost_catalog.stores(path) WHERE ` + untrackedStores + `;
-CREATE INDEX IF NOT EXISTS stores_devices_waiting ON kypost_catalog.stores(path) WHERE ` + untrackedStores + ` AND NOT devices_given_up;
-CREATE TABLE IF NOT EXISTS kypost_catalog.devices_failing (schema TEXT PRIMARY KEY, since TIMESTAMPTZ NOT NULL DEFAULT now());
-CREATE TABLE IF NOT EXISTS kypost_catalog.devices (
- users TEXT NOT NULL, device_id TEXT NOT NULL,
- schema TEXT NOT NULL REFERENCES kypost_catalog.stores(schema) ON UPDATE CASCADE ON DELETE CASCADE,
- paired TIMESTAMPTZ NOT NULL, PRIMARY KEY (users, device_id));
-CREATE INDEX IF NOT EXISTS devices_schema ON kypost_catalog.devices(schema);
+CREATE OR REPLACE FUNCTION kypost_catalog.note_account() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ INSERT INTO kypost_catalog.devices_unlisted (schema, users) SELECT schema, regexp_replace(path, '[^/]+/state[.]db$', '')
+  FROM kypost_catalog.stores WHERE schema = NEW.schema AND ` + accountStores + ` ON CONFLICT (schema) DO UPDATE SET users = excluded.users;
+ RETURN NULL; END $$;
+DO $do$ BEGIN IF to_regclass('kypost_catalog.devices') IS NULL THEN
+ CREATE TABLE kypost_catalog.devices (
+  users TEXT NOT NULL, device_id TEXT NOT NULL,
+  schema TEXT NOT NULL REFERENCES kypost_catalog.stores(schema) ON UPDATE CASCADE ON DELETE CASCADE,
+  paired TIMESTAMPTZ NOT NULL, PRIMARY KEY (users, device_id));
+ CREATE INDEX devices_schema ON kypost_catalog.devices(schema);
+ CREATE TABLE kypost_catalog.devices_unlisted (
+  schema TEXT PRIMARY KEY REFERENCES kypost_catalog.stores(schema) ON UPDATE CASCADE ON DELETE CASCADE,
+  users TEXT NOT NULL, until TIMESTAMPTZ NOT NULL DEFAULT 'infinity');
+ CREATE INDEX devices_unlisted_until ON kypost_catalog.devices_unlisted(users, until);
+ CREATE TRIGGER stores_unlisted AFTER INSERT OR UPDATE OF path ON kypost_catalog.stores FOR EACH ROW EXECUTE FUNCTION kypost_catalog.note_account();
+ ` + unlistAccounts + `;
+END IF; END $do$;
 CREATE OR REPLACE FUNCTION kypost_catalog.device_paired(registered_at TEXT) RETURNS timestamptz LANGUAGE sql STABLE AS $$
  SELECT CASE WHEN registered_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$'
   AND pg_input_is_valid(registered_at, 'timestamptz') THEN registered_at::timestamptz ELSE '-infinity' END $$;
@@ -52,9 +66,12 @@ CREATE OR REPLACE FUNCTION kypost_catalog.note_device() RETURNS trigger LANGUAGE
  END IF;
  RETURN NULL; END $$`
 
-// untrackedStores are the accounts whose phones are not in the list yet: those from before
-// it, and those an earlier version made since.
-const untrackedStores = `kind = 'state' AND NOT devices_tracked AND path ~ '/users/[^/]+/state[.]db$'`
+// accountStores are the rows of stores that are an account's state, also while it is prepared.
+const accountStores = `kind IN ('state', '` + pendingPrefix + `state') AND path ~ '/users/[^/]+/state[.]db$'`
+
+// unlistAccounts has every account listed anew.
+const unlistAccounts = `INSERT INTO kypost_catalog.devices_unlisted (schema, users) SELECT schema, regexp_replace(path, '[^/]+/state[.]db$', '')
+  FROM kypost_catalog.stores WHERE ` + accountStores + ` ON CONFLICT (schema) DO UPDATE SET until = 'infinity'`
 
 // deviceFillPatience is how long one account that cannot be listed keeps an unknown device
 // ID at "try again". After it, once every other account is listed, an unknown ID is unknown
@@ -118,7 +135,7 @@ DELETE FROM kypost_catalog.devices WHERE schema = '`+schema+`'`); err != nil {
  ON CONFLICT (users, device_id) DO UPDATE SET schema = excluded.schema, paired = excluded.paired WHERE d.paired < excluded.paired`, users, schema); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `DELETE FROM kypost_catalog.devices_failing WHERE schema = '`+schema+`'; UPDATE kypost_catalog.stores SET devices_tracked = true, devices_given_up = false WHERE schema = '`+schema+`'`)
+	_, err = tx.ExecContext(ctx, `DELETE FROM kypost_catalog.devices_unlisted WHERE schema = '`+schema+`'`)
 	return err
 }
 
@@ -135,9 +152,9 @@ func TrackDevices(ctx context.Context, usersDir string, again bool) (left int, e
 	if err != nil {
 		return 0, err
 	}
-	rows, err := cat.QueryContext(ctx, `SELECT s.path, s.schema, f.since IS NOT NULL FROM kypost_catalog.stores s
- LEFT JOIN kypost_catalog.devices_failing f ON f.schema = s.schema
- WHERE `+untrackedStores+` AND s.path >= ? AND s.path < ? ORDER BY 3, CASE WHEN f.since IS NULL THEN s.path END, random()`, users, afterDirectory(users))
+	rows, err := cat.QueryContext(ctx, `SELECT s.path, u.schema, u.until <> 'infinity' FROM kypost_catalog.devices_unlisted u
+ JOIN kypost_catalog.stores s ON s.schema = u.schema
+ WHERE u.users = ? ORDER BY 3, CASE WHEN u.until = 'infinity' THEN s.path END, random()`, users)
 	if err != nil {
 		return 0, err
 	}
@@ -186,46 +203,29 @@ func TrackDevices(ctx context.Context, usersDir string, again bool) (left int, e
 		if ctx.Err() != nil {
 			return left, ctx.Err()
 		}
-		left++
 		since, err := noteFailing(ctx, notes, a.schema)
+		if errors.Is(err, sql.ErrNoRows) { // another server listed it, or it was removed
+			continue
+		}
+		left++
 		_, id, _ := accountOfStore(a.path)
 		slog.Error("the phones of an account are not listed for the other servers", "user_id", id, "since", since, "error", scrub(errors.Join(failure, err), current().url).Error())
 	}
-	if left > 0 {
-		return left, giveUp(ctx, notes)
-	}
-	return 0, nil
+	return left, nil
 }
 
-// noteFailing keeps since when the account could not be listed.
+// noteFailing keeps since when the account could not be listed: deviceFillPatience before
+// the end of the wait for it.
 func noteFailing(ctx context.Context, notes *sql.DB, schema string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, deviceFillNote)
 	defer cancel()
 	var since time.Time
-	err := notes.QueryRowContext(ctx, `INSERT INTO kypost_catalog.devices_failing AS f (schema) VALUES (?)
- ON CONFLICT (schema) DO UPDATE SET since = f.since RETURNING since`, schema).Scan(&since)
-	if err != nil {
+	if err := notes.QueryRowContext(ctx, `UPDATE kypost_catalog.devices_unlisted SET until = LEAST(until, now() + `+deviceFillPatience+`)
+ WHERE schema = ? RETURNING until - `+deviceFillPatience, schema).Scan(&since); err != nil {
 		return "", err
 	}
 	return since.UTC().Format(time.RFC3339), nil
 }
-
-// giveUp takes the accounts that failed for longer than deviceFillPatience off the index an
-// unknown device ID asks, and forgets the notes of those that are gone or listed. It waits
-// for no account's row: one that somebody holds is still found by its note.
-func giveUp(ctx context.Context, notes *sql.DB) error {
-	ctx, cancel := context.WithTimeout(ctx, deviceFillRetries)
-	defer cancel()
-	_, err := notes.ExecContext(ctx, `UPDATE kypost_catalog.stores SET devices_given_up = true WHERE schema IN (
- SELECT s.schema FROM kypost_catalog.stores s JOIN kypost_catalog.devices_failing f ON f.schema = s.schema
- WHERE NOT s.devices_tracked AND NOT s.devices_given_up AND f.since <= now() - `+deviceFillPatience+` FOR UPDATE OF s SKIP LOCKED);
-DELETE FROM kypost_catalog.devices_failing f WHERE NOT EXISTS (SELECT 1 FROM kypost_catalog.stores s WHERE s.schema = f.schema AND NOT s.devices_tracked)`)
-	return err
-}
-
-// afterDirectory is the first path behind every path under prefix, which ends in a slash.
-// The database compares bytes (the C locale), so a range on the path's index finds them.
-func afterDirectory(prefix string) string { return strings.TrimSuffix(prefix, "/") + "0" }
 
 // trackAccount takes the account's own writer lock, as any write to it does, and not the
 // catalog's. The lock on its native_devices is not waited for longer than half a second,
@@ -246,8 +246,8 @@ func trackAccount(ctx context.Context, schema, rel string) error {
 	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '500ms'`); err != nil {
 		return err
 	}
-	var listed bool
-	if err := tx.QueryRowContext(ctx, `SELECT devices_tracked FROM kypost_catalog.stores WHERE schema = ?`, schema).Scan(&listed); err != nil || listed {
+	var unlisted bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_catalog.devices_unlisted WHERE schema = ?)`, schema).Scan(&unlisted); err != nil || !unlisted {
 		return err
 	}
 	if err := trackDevicesTx(ctx, tx, schema, rel); err != nil {
@@ -256,13 +256,10 @@ func trackAccount(ctx context.Context, schema, rel string) error {
 	return tx.Commit()
 }
 
-// deviceAccountSQL finds a phone's account, and whether an account is still waited for. Both
-// end at the first row of an index: neither the phones nor the accounts, however many were
-// given up, make it slower (TestUnknownPhoneReadsNoAccounts). Its third part looks up the
-// note of an account that is due to be given up.
+// deviceAccountSQL finds a phone's account, and whether an unknown ID still waits for an
+// account: NULL when all are listed. Both read one end of an index.
 const deviceAccountSQL = `SELECT (SELECT s.path FROM kypost_catalog.devices d JOIN kypost_catalog.stores s ON s.schema = d.schema WHERE d.users = ? AND d.device_id = ?),
- EXISTS (SELECT 1 FROM kypost_catalog.stores s WHERE ` + untrackedStores + ` AND NOT devices_given_up AND s.path >= ? AND s.path < ?
-  AND COALESCE((SELECT f.since FROM kypost_catalog.devices_failing f WHERE f.schema = s.schema) > now() - ` + deviceFillPatience + `, true))`
+ (SELECT until > now() FROM kypost_catalog.devices_unlisted WHERE users = ? ORDER BY until DESC LIMIT 1)`
 
 // DeviceAccount returns the account under usersDir that holds deviceID, "" for none. When
 // there is none, unfinished says that some account is not listed yet, so that the answer is
@@ -277,11 +274,12 @@ func DeviceAccount(ctx context.Context, usersDir, deviceID string) (user string,
 		return "", false, err
 	}
 	var path sql.NullString
-	if err := cat.QueryRowContext(ctx, deviceAccountSQL, users, deviceID, users, afterDirectory(users)).Scan(&path, &unfinished); err != nil {
+	var waits sql.NullBool
+	if err := cat.QueryRowContext(ctx, deviceAccountSQL, users, deviceID, users).Scan(&path, &waits); err != nil {
 		return "", false, scrub(err, current().url)
 	}
 	if !path.Valid {
-		return "", unfinished, nil
+		return "", waits.Bool, nil
 	}
 	_, user, _ = accountOfStore(path.String)
 	return user, false, nil
@@ -294,7 +292,6 @@ func ForgetDevices(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, err = cat.ExecContext(ctx, `DELETE FROM kypost_catalog.devices; DELETE FROM kypost_catalog.devices_failing;
- UPDATE kypost_catalog.stores SET devices_tracked = false, devices_given_up = false WHERE devices_tracked OR devices_given_up`)
+	_, err = cat.ExecContext(ctx, `DELETE FROM kypost_catalog.devices; `+unlistAccounts)
 	return err
 }

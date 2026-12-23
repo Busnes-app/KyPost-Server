@@ -60,7 +60,7 @@ func unlistAccount(t *testing.T, s *Server, userID string) {
 	}
 	onCatalog(t, `DROP TRIGGER native_devices_owner ON `+dbbackend.QuoteIdent(schema)+`.native_devices`)
 	onCatalog(t, `DELETE FROM kypost_catalog.devices WHERE schema=?`, schema)
-	onCatalog(t, `UPDATE kypost_catalog.stores SET devices_tracked=false WHERE schema=?`, schema)
+	onCatalog(t, `UPDATE kypost_catalog.stores SET path=path WHERE schema=?`, schema)
 }
 
 func expectPhone(t *testing.T, s *Server, step string, p phone, code int, reason string) {
@@ -158,7 +158,7 @@ func TestUnfinishedDeviceListSaysTryAgain(t *testing.T) {
 	}
 	expectPhone(t, b, "listed phone, another account damaged", p, 200, "")
 	expectPhone(t, b, "unknown phone, another account damaged", never, 503, "")
-	onCatalog(t, `UPDATE kypost_catalog.devices_failing SET since=now()-interval '61 minutes' WHERE schema=?`, schema)
+	onCatalog(t, `UPDATE kypost_catalog.devices_unlisted SET until=now()-interval '1 minute' WHERE schema=?`, schema)
 	expectPhone(t, b, "unknown phone, an hour later", never, 401, "")
 	if left, err := dbbackend.TrackDevices(t.Context(), b.usersStateDir(), true); left != 1 || err != nil {
 		t.Fatal("no longer tried:", left, err)
@@ -186,14 +186,17 @@ func TestUnlistedPhonesAreLimitedByAddress(t *testing.T) {
 	now := time.Now()
 	b.deviceUnlistedLimiter.now = func() time.Time { return now }
 	never := phone{"5e0dd0a5-0000-4000-8000-000000000001", "wrong"}
-	ask := func(p phone, addr string) time.Duration {
+	from := func(p phone, addr string) *http.Request {
 		r := deviceRequest(p.id, p.secret)
 		r.RemoteAddr = addr + ":1"
-		_, _, _, wait := b.deviceAuthFromRequest(r)
+		return r
+	}
+	ask := func(p phone, addr string) time.Duration {
+		_, _, _, wait := b.deviceAuthFromRequest(from(p, addr))
 		return wait
 	}
 	for range deviceUnlistedBurst {
-		b.deviceUnlistedLimiter.allow("203.0.113.7")
+		b.deviceUnlistedLimiter.allow(b.limiterAddr(from(never, "203.0.113.7")))
 	}
 	if wait := ask(never, "203.0.113.7"); wait != deviceUnlistedWait {
 		t.Fatalf("over the limit: %v", wait)
@@ -201,9 +204,7 @@ func TestUnlistedPhonesAreLimitedByAddress(t *testing.T) {
 	if wait := ask(never, "203.0.113.8"); wait != retryAfterKDFBusy {
 		t.Fatalf("another address: %v", wait)
 	}
-	r := deviceRequest(listed.id, listed.secret)
-	r.RemoteAddr = "203.0.113.7:1"
-	if user, _, ok, wait := b.deviceAuthFromRequest(r); !ok || user != alice.ID {
+	if user, _, ok, wait := b.deviceAuthFromRequest(from(listed, "203.0.113.7")); !ok || user != alice.ID {
 		t.Fatalf("a listed phone at the same address: %q %v %v", user, ok, wait)
 	}
 	now = now.Add(time.Second)

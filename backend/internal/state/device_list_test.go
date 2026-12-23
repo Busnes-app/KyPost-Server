@@ -220,7 +220,7 @@ func unlist(change func(string, ...any), schemas ...string) {
 	for _, schema := range schemas {
 		change(`DROP TRIGGER IF EXISTS native_devices_owner ON ` + schema + `.native_devices`)
 		change(`DELETE FROM kypost_catalog.devices WHERE schema=?`, schema)
-		change(`UPDATE kypost_catalog.stores SET devices_tracked=false WHERE schema=?`, schema)
+		change(`UPDATE kypost_catalog.stores SET path=path WHERE schema=?`, schema)
 	}
 }
 
@@ -263,12 +263,12 @@ func TestDeviceListPassesAHeldAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer notes.Close()
-	res, err := notes.Exec(`UPDATE kypost_catalog.devices_failing SET since=now()-interval '61 minutes' WHERE schema=?`, schema("a"))
+	res, err := notes.Exec(`UPDATE kypost_catalog.devices_unlisted SET until=until-interval '61 minutes' WHERE schema=? AND until<now()+interval '1 hour'`, schema("a"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
-		t.Fatal("since when it fails was not kept")
+		t.Fatal("its hour did not start")
 	}
 	if got := holder("own-a"); got != "" {
 		t.Fatalf("an hour later: %q", got)
