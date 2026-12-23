@@ -519,19 +519,36 @@ func (p *Provider) VerifyLogout(ctx context.Context, token string) (oidcverify.L
 
 // LogoutOrg reads org_id from a logout token VerifyLogout has already accepted: the
 // claim is signed with the rest, and oidcverify does not return it. "" when absent.
-func LogoutOrg(token string) string {
+func LogoutOrg(token string) string { return logoutClaims(token).OrgID }
+
+// Why KyIdentity sent a logout when nobody signed out and nobody lost their account. Any
+// other value, or none, is an ordinary logout.
+const (
+	// The organisation is no longer active: suspended, deletion scheduled, or the app turned
+	// off for all of it.
+	LogoutOrgNotActive = "org_not_active"
+	// Every sign-in ended, as after KyIdentity was restored from a backup.
+	LogoutSignInAgain = "sign_in_again"
+)
+
+// LogoutReason reads that reason from a logout token VerifyLogout has already accepted.
+func LogoutReason(token string) string { return logoutClaims(token).Reason }
+
+type logoutExtraClaims struct {
+	OrgID  string `json:"org_id"`
+	Reason string `json:"ky_reason"`
+}
+
+func logoutClaims(token string) (c logoutExtraClaims) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return ""
+		return c
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-	var c struct {
-		OrgID string `json:"org_id"`
-	}
 	if err != nil || json.Unmarshal(payload, &c) != nil {
-		return ""
+		return logoutExtraClaims{}
 	}
-	return c.OrgID
+	return c
 }
 
 // Discovery is cached, keyed on the settings that produced it.
