@@ -14,8 +14,8 @@ This design adds the smallest membership model the rule needs, and the fan-out.
 ## Membership
 
 - A shared mailbox is an **extra mailbox** (`mbx-…`, NATIVE_ADDRESSING_V2) with members besides
-  its owner. The owner stays the account the ledger names; nothing in the ledger, its fences or its
-  backups changes.
+  its owner. Its founder stays in the ledger row for good; who owns it now can change (see "When
+  the owner's access ends").
 - **Multi-tenant mode only.** Members live in `tenancy.db`, table `mailbox_members (mailbox,
   members)`, one JSON list per mailbox, so a replacement is one statement and concurrent
   replacements leave one whole list. Only a multi install has the table. Single mode has no members, so its seal, its mailboxes
@@ -102,7 +102,33 @@ a re-grant.
   stops the stored copies from opening with their key. That protects only against later access to
   the server's copy, not against what they already read, and the client offers it as "re-encrypt
   for current members".
-- **Owner.** The owner cannot be removed; ownership is the ledger's and never changes.
+- **Owner.** Nobody can remove the owner by hand. Ownership passes on by the rule below only.
+
+## When the owner's access ends
+
+Amendment of 2026-12-23. A shared mailbox outlives its owner.
+
+- **One rule** for an owner who is disabled, deleted or erased in KyIdentity, or deactivated here:
+  the mailbox passes to the member with the oldest active Mail account. Only the person's own
+  access counts. A suspended org or Mail switched off for an org changes no owner.
+- **Members** are native accounts of the owner's org who are not being erased. The administrator
+  role gives no preference: it belongs to staff, who have no mailbox.
+- **Nobody to take it:** it waits with its owner, closed, and opens again as soon as the owner or
+  a member is enabled, or staff add a member. An erased owner's mailbox passes to a member who is
+  only disabled and waits there. With no member at all it is erased with its owner.
+- **The former owner** stays in the list as an ordinary member, so they can go on reading if they
+  come back. That can make the list one longer than the limit.
+- **What stays the same:** the address and its generation, the mail, routes, queued mail and the
+  storage's identity. All of them are bound to the founder in the ledger row, which never changes.
+  The current owner is one `meta` row, `handover:<mailbox ID>`.
+- **Order.** The directory event that ends the access also passes the mailbox on, in one ledger
+  write. The member list, the owner of the mailbox's documents and the audit entry
+  (`mailbox.hand_over`, opaque IDs) come first and can be repeated. An erasure passes the mailboxes
+  on and commits that under the directory fence before it records what it will delete, so a hand-over,
+  an erasure and a change of members cannot cross. If a hand-over fails, the erasure does not start.
+- **Reading.** Mail sealed to the members opens for the new owner as before. Mail encrypted to the
+  former owner alone stays in place, and the web client says "Encrypted for people who no longer
+  have access to this mailbox".
 
 ## What ships in this PR, and what is left
 

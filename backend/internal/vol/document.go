@@ -247,6 +247,15 @@ func (d *Document) Write(body []byte) error {
 	return err
 }
 
+// ChangeOwner hands every document under directory d to account to, of the same org: a
+// shared mailbox's when it passes to another owner. Files have no owner. Repeatable.
+func (d *Document) ChangeOwner(ctx context.Context, to string) error {
+	if t, ok := d.volume.(*Table); ok {
+		return t.changeOwner(ctx, d.path, to)
+	}
+	return nil
+}
+
 func (d *Document) Lock() (func(), error) {
 	if d.file != "" {
 		return fsutil.LockFile(d.file)

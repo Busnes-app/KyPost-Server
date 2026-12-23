@@ -77,8 +77,7 @@ func mountServerDocuments(t *testing.T, s *Server) {
 		if !ok {
 			return "", os.ErrNotExist
 		}
-		u, err := s.users.GetBySSOSubIssuer(a.Owner.Issuer, a.Owner.Subject)
-		return u.ID, err
+		return a.UserID(), nil
 	}}
 	for _, root := range []struct{ kind, path string }{{"config", s.configDir}, {"state", s.stateDir}} {
 		table, err := vol.NewTable(db, root.kind, options)

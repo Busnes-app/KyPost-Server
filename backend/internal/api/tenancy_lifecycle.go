@@ -32,7 +32,7 @@ var errOrgMailboxQuota = errors.New("this organisation has reached its mailbox q
 
 // UseTenancy enables multi-tenant enforcement on s with the open tenancy.db store,
 // the staff org ID, and the cells this replica serves (KY_CELLS). It also connects
-// the SSO lifecycle's address-tombstone and purge checks (K10).
+// the SSO lifecycle's address-tombstone and purge checks (K10) and its mailbox hand-over.
 func (s *Server) UseTenancy(db *sql.DB, staffOrg string, cells []string) {
 	s.tenancy = db
 	s.staffOrg = staffOrg
@@ -47,6 +47,7 @@ func (s *Server) UseTenancy(db *sql.DB, staffOrg string, cells []string) {
 			return tenancy.Tombstoned(context.Background(), db, tenancy.Tombstone(key, address))
 		}
 		s.ssoLifecycle.Purged = s.mailboxPurged
+		s.ssoLifecycle.Shared = sharedMailboxes{s}
 	}
 }
 

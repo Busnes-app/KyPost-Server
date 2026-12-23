@@ -895,7 +895,7 @@ func (s NativeOutbound) openStorage(mailboxID string) (*mailbox.Store, []byte, e
 		return nil, nil, ErrNativeProvisioning
 	}
 	u, err := s.Accounts.Get(a.UserID())
-	if err != nil || u.NativeMailboxIssuer != a.Owner.Issuer || u.SSOSub != a.Owner.Subject || u.NativeMailboxSource == "" {
+	if err != nil || u.NativeMailboxIssuer != a.Owner.Issuer || !a.extra && u.SSOSub != a.Owner.Subject || u.NativeMailboxSource == "" {
 		return nil, nil, ErrNativeProvisioning
 	}
 	if err := life.ValidateNativeUserStorage(s.StateRoot, u); err != nil {

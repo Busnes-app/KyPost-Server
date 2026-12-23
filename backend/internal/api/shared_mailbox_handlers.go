@@ -1,8 +1,10 @@
 package api
 
 import (
+	"cmp"
 	"errors"
 	"net/http"
+	"slices"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -67,10 +69,20 @@ func (s *Server) handleMailboxMembers(w http.ResponseWriter, r *http.Request) {
 		}
 		ctx, release, err := s.ssoLifecycle.LockDirectoryContext(r.Context())
 		if err == nil {
-			if g := body.ReportGrant; g != nil {
+			// The checks above were against this owner; a hand-over may have come between.
+			if now, ownerErr := s.extraMailboxOwner(id); ownerErr != nil {
+				err = ownerErr
+			} else if now != owner.ID {
+				release()
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "the mailbox has passed to another owner; reload and try again", "code": "owner_changed"})
+				return
+			} else if g := body.ReportGrant; g != nil {
 				err = tenancy.SetReportGrant(ctx, s.tenancy, id, g.Actor, *g.Enabled)
 			} else {
-				err = tenancy.SetMailboxMembers(ctx, s.tenancy, id, body.Members)
+				// Members added to a mailbox whose owner has no access take it over.
+				if err = tenancy.SetMailboxMembers(ctx, s.tenancy, id, body.Members); err == nil {
+					err = s.ssoLifecycle.HandOverMailboxesHeld(ctx, "", "")
+				}
 			}
 			release()
 		}
@@ -86,10 +98,13 @@ func (s *Server) handleMailboxMembers(w http.ResponseWriter, r *http.Request) {
 		s.logger.Info("native mailbox change", "actor", ac.UserID, "action", action, "target", id, "result", "ok")
 	}
 	members, err := tenancy.MailboxMembers(r.Context(), s.tenancy, id)
-	if err != nil {
+	ownerID, ownerErr := s.extraMailboxOwner(id)
+	if err = cmp.Or(err, ownerErr); err != nil {
 		http.Error(w, "mailbox authority is unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	// After a hand-over the list still names the new owner.
+	members = slices.DeleteFunc(members, func(m string) bool { return m == ownerID })
 	writeJSON(w, http.StatusOK, map[string]any{"mailbox": id, "members": members})
 }
 

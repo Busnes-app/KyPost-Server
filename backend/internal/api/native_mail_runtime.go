@@ -146,7 +146,7 @@ func (s *Server) nativeMailboxClientContext(ctx context.Context, userID, mailbox
 	key := a.Owner.Mailbox
 	s.userMu.Lock()
 	defer s.userMu.Unlock()
-	if entry, ok := s.userMail[key]; ok && entry.updatedAt == a.Source {
+	if entry, ok := s.userMail[key]; ok && entry.updatedAt == a.Source && entry.userID == userID {
 		return entry.client, true, nil
 	}
 	client, err := mailbox.OpenClient(filepath.Join(a.Dir(s.stateDir), "mailbox"), a.Owner, a.Limits, a.Address, a.Source, func(ctx context.Context, held *mailbox.Prepared) error {
@@ -165,6 +165,6 @@ func (s *Server) nativeMailboxClientContext(ctx context.Context, userID, mailbox
 	if entry, ok := s.userMail[key]; ok {
 		closeMailClient(entry.client)
 	}
-	s.retainMailClient(key, &serverMailEntry{client: client, updatedAt: a.Source, native: true})
+	s.retainMailClient(key, &serverMailEntry{client: client, updatedAt: a.Source, native: true, userID: userID})
 	return client, true, nil
 }

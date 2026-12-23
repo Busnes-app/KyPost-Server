@@ -824,7 +824,13 @@ func (t *sqliteTx) Mailbox(id string) (NativeAssignment, nativeLedgerMailbox, bo
 	if d.err != nil {
 		return NativeAssignment{}, nativeLedgerMailbox{}, false, d.err
 	}
-	a, ok, err := t.Account(m.Owner.Issuer, m.Owner.Subject)
+	handed, err := handovers(t.meta["meta"])
+	if err != nil {
+		return NativeAssignment{}, nativeLedgerMailbox{}, false, err
+	}
+	m.HandedTo = handed[id]
+	issuer, subject, _ := strings.Cut(m.account(), "\x00")
+	a, ok, err := t.Account(issuer, subject)
 	if err != nil || !ok || m.Kind == "primary" && a.Owner.Mailbox != id {
 		return NativeAssignment{}, m, false, err
 	}
@@ -832,7 +838,8 @@ func (t *sqliteTx) Mailbox(id string) (NativeAssignment, nativeLedgerMailbox, bo
 		return a, m, true, nil
 	}
 	a.user = a.Owner.Mailbox
-	a.Owner.Mailbox, a.StateRoot, a.Limits, a.Source, a.extra = id, m.StateRoot, m.Limits, m.Source, true
+	a.Owner = mailbox.Owner{Issuer: m.Owner.Issuer, Subject: m.Owner.Subject, Mailbox: id}
+	a.StateRoot, a.Limits, a.Source, a.extra = m.StateRoot, m.Limits, m.Source, true
 	address, ok, err := t.row("SELECT address FROM addresses WHERE mailbox = ? AND kind = 'primary'", id)
 	if err != nil || !ok {
 		return NativeAssignment{}, m, false, cmp.Or(err, ErrNativeProvisioning) // an extra mailbox has its own primary address
@@ -971,6 +978,30 @@ func (t *sqliteTx) Change() (int64, error) {
 	return n, nil
 }
 
+// ownedMailboxes is the condition, on mailboxes, that issuer and subject's account owns the
+// row now: those handed to it, and those it founded and nobody took over. Every caller has
+// the few hand-overs in the meta rows it already read.
+func (t *sqliteTx) ownedMailboxes(issuer, subject string) (string, []any, error) {
+	handed, err := handovers(t.meta["meta"])
+	if err != nil {
+		return "", nil, err
+	}
+	where, args := "issuer = ? AND subject = ?", []any{issuer, subject}
+	var to []any
+	for _, id := range slices.Sorted(maps.Keys(handed)) {
+		if handed[id] == directoryKey(issuer, subject) {
+			to = append(to, id)
+		} else {
+			where, args = where+" AND id <> ?", append(args, id)
+		}
+	}
+	where = "(" + where + ")"
+	for _, id := range to {
+		where, args = where+" OR id = ?", append(args, id)
+	}
+	return "(" + where + ")", args, nil
+}
+
 // OwnerMailboxes reads one owning account's mailboxes and their addresses
 // (without history) by the mailboxes_owner and addresses_mailbox indexes.
 func (t *sqliteTx) OwnerMailboxes(userID string) (nativeAssignments, error) {
@@ -987,16 +1018,23 @@ func (t *sqliteTx) OwnerMailboxes(userID string) (nativeAssignments, error) {
 	}
 	key := directoryKey(issuer, subject)
 	f.Accounts[key], f.stored.Accounts[key] = a, account
+	owned, args, err := t.ownedMailboxes(issuer, subject)
+	if err != nil {
+		return f, err
+	}
 	r := authorityRows{}
-	if err := queryRows(t.ctx, t.c, "mailboxes", "SELECT id, issuer, subject, kind, state, state_root, message_bytes, payload_bytes, records, source FROM mailboxes WHERE issuer = ? AND subject = ?", r, issuer, subject); err != nil {
+	if err := queryRows(t.ctx, t.c, "mailboxes", "SELECT id, issuer, subject, kind, state, state_root, message_bytes, payload_bytes, records, source FROM mailboxes WHERE "+owned, r, args...); err != nil {
 		return f, authorityErr(err)
 	}
-	if err := queryRows(t.ctx, t.c, "addresses", "SELECT address, mailbox, kind, state, generation FROM addresses WHERE mailbox IN (SELECT id FROM mailboxes WHERE issuer = ? AND subject = ?)", r, issuer, subject); err != nil {
+	if err := queryRows(t.ctx, t.c, "addresses", "SELECT address, mailbox, kind, state, generation FROM addresses WHERE mailbox IN (SELECT id FROM mailboxes WHERE "+owned+")", r, args...); err != nil {
 		return f, authorityErr(err)
 	}
 	for _, row := range r["mailboxes"] {
 		m := nativeLedgerMailbox{Kind: d.str(row[3]), State: d.str(row[4]), StateRoot: d.str(row[5]), Limits: mailbox.Limits{MessageBytes: d.int(row[6]), PayloadBytes: d.int(row[7]), Records: int(d.int(row[8]))}, Source: d.str(row[9])}
 		m.Owner.Issuer, m.Owner.Subject = d.str(row[1]), d.str(row[2])
+		if m.account() != key {
+			m.HandedTo = key
+		}
 		f.stored.Mailboxes[d.str(row[0])] = m
 	}
 	for _, row := range r["addresses"] {
@@ -1017,6 +1055,10 @@ FROM mailboxes m JOIN accounts a ON a.issuer = m.issuer AND a.subject = m.subjec
 	if initialized, _ := t.Initialized(); !initialized && len(r["mailboxes"]) > 0 {
 		return nil, ErrNativeProvisioning // ledger rows behind an unset flag
 	}
+	handed, err := handovers(t.meta["meta"])
+	if err != nil {
+		return nil, err
+	}
 	d := &rowDecoder{}
 	mailboxes := make([]NativeMailbox, 0, len(r["mailboxes"]))
 	for _, row := range r["mailboxes"] {
@@ -1024,6 +1066,14 @@ FROM mailboxes m JOIN accounts a ON a.issuer = m.issuer AND a.subject = m.subjec
 		// As mailboxStorage: a primary mailbox is its account's, else no storage.
 		if m.Kind == "extra" || m.ID == m.User {
 			m.Dir = NativeAssignment{Owner: mailbox.Owner{Mailbox: m.ID}, extra: m.Kind == "extra"}.Dir(d.str(row[5]))
+		}
+		if key, ok := handed[m.ID]; ok {
+			issuer, subject, _ := strings.Cut(key, "\x00")
+			a, ok, err := t.Account(issuer, subject)
+			if err != nil || !ok {
+				return nil, cmp.Or(err, ErrNativeProvisioning)
+			}
+			m.User = a.Owner.Mailbox
 		}
 		mailboxes = append(mailboxes, m)
 	}
@@ -1086,6 +1136,7 @@ func (t *sqliteTx) MarkRoutesPending(map[string]int64) error {
 // authorityKeys[table] (default 1) are its primary key.
 var (
 	authorityColumns = map[string][]string{
+		"meta":                     {"key", "value"},
 		"directory":                {"issuer", "subject", "revision", "digest", "active", "event_id", "revoked_before", "resource"},
 		"directory_primary_emails": {"fold", "issuer", "subject"},
 		"accounts":                 {"issuer", "subject", "revision", "digest", "desired_active", "status", "failure", "primary_mailbox", "legacy_mixed_use"},
@@ -1200,7 +1251,7 @@ func (t *sqliteTx) writeDiff(old, new authorityRows, tables []string) (map[strin
 
 // flush writes the Update's puts: the initialization flag, then the ledger
 // rows that differ from the stored ones (validated as a whole ledger first),
-// then the lifecycle rows that differ. A mailbox or address change bumps
+// then the lifecycle rows that differ. A mailbox, owner or address change bumps
 // meta.change, and every changed address's routes_pending row follows it.
 func (t *sqliteTx) flush() error {
 	if initialized, _ := t.Initialized(); initialized && t.metaValue("initialized") != "1" {
@@ -1227,11 +1278,12 @@ func (t *sqliteTx) flush() error {
 		before, after := authorityRows{}, authorityRows{}
 		before.ledgerRows(base)
 		after.ledgerRows(merged)
-		changed, err := t.writeDiff(before, after, ledgerTablesV3)
+		// Of meta, a ledger's rows are the hand-overs only; its own three keys stay out of the diff.
+		changed, err := t.writeDiff(before, after, append([]string{"meta"}, ledgerTablesV3...))
 		if err != nil {
 			return err
 		}
-		if len(changed["mailboxes"])+len(changed["addresses"]) > 0 {
+		if len(changed["meta"])+len(changed["mailboxes"])+len(changed["addresses"]) > 0 {
 			n, err := t.Change()
 			if err != nil {
 				return err

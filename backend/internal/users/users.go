@@ -857,6 +857,9 @@ func WithMailboxOwners(ctx context.Context, owners map[string]User) context.Cont
 	return context.WithValue(ctx, mailboxOwnersKey{}, owners)
 }
 
+// ConfigDir is the directory this account authority is in.
+func (s *Store) ConfigDir() string { return filepath.Dir(s.path) }
+
 // MailboxOwner is the owner WithMailboxOwners carried for mailboxID.
 func MailboxOwner(ctx context.Context, mailboxID string) (User, bool) {
 	owners, _ := ctx.Value(mailboxOwnersKey{}).(map[string]User)

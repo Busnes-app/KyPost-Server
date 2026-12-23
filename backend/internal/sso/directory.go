@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -316,7 +317,7 @@ func (s *LifecycleStore) applyDirectoryHeld(ctx context.Context, issuer string, 
 			if fence {
 				state.RevokedBefore = max(prior.RevokedBefore, now)
 			}
-			if err := s.syncNativeDirectory(w, key, state); err != nil {
+			if err := s.syncNativeDirectory(ctx, w, key, state); err != nil {
 				return err
 			}
 			f.Directory[key] = state
@@ -434,7 +435,7 @@ func (s *LifecycleStore) applyDirectoryMFAResetHeld(ctx context.Context, issuer 
 				cutoff := time.Now().Unix() + 31
 				state.RevokedBefore = max(state.RevokedBefore, cutoff)
 			}
-			if err := s.syncNativeDirectory(w, key, state); err != nil {
+			if err := s.syncNativeDirectory(ctx, w, key, state); err != nil {
 				return err
 			}
 			f.Directory[key] = state
@@ -598,12 +599,13 @@ func (s *LifecycleStore) ApplyDirectoryErasureHeld(
 // syncNativeDirectory runs in the event's Update before the revision is
 // recorded: a demotion clears legacyMixedUse, and every ledger address is set
 // to its desired state with a generation bump (writeNative), its route
-// written inactive. Any load or write failure fails the event, so the sender
+// written inactive. In the same write a shared mailbox whose owner has lost
+// access passes to a member (passOn). Any load or write failure fails the event, so the sender
 // retries it and the rule converges.
-func (s *LifecycleStore) syncNativeDirectory(w authorityWriter, key string, d DirectoryState) error {
+func (s *LifecycleStore) syncNativeDirectory(ctx context.Context, w authorityWriter, key string, d DirectoryState) error {
 	// Any load failure (a corrupt ledger) fails the event. Unmigrated storage
 	// never gets here: the runtime refuses it before the Update.
-	f, _, err := w.Snapshot()
+	f, directory, err := w.Snapshot()
 	if err != nil {
 		return err
 	}
@@ -613,6 +615,11 @@ func (s *LifecycleStore) syncNativeDirectory(w authorityWriter, key string, d Di
 	if a := f.Accounts[key]; a.LegacyMixedUse && d.Resource != nil && directoryDemoted(*d.Resource) {
 		a.LegacyMixedUse = false
 		f.Accounts[key] = a
+	}
+	directory = maps.Clone(directory)
+	directory[key] = d
+	if _, err := s.passOn(ctx, &f, directory, ""); err != nil {
+		return err
 	}
 	return s.writeNative(w, f, map[string]DirectoryState{key: d}, true)
 }

@@ -434,6 +434,66 @@ func (t *Table) Remove(ctx context.Context, path string, rev int64) error {
 	return err
 }
 
+// changeOwner reseals the documents, as their owner is bound into each ciphertext. It keeps
+// the exclusive schema writer (no owner scope): both owners' writers wait.
+func (t *Table) changeOwner(ctx context.Context, prefix, to string) error {
+	if err := CheckPath(prefix); err != nil {
+		return err
+	}
+	org, err := t.orgFor(ctx, to)
+	if err != nil {
+		return err
+	}
+	tx, err := t.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	// Rollback is cleanup on early return; after Commit it reports ErrTxDone.
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `SELECT path, owner, body FROM documents WHERE root = ? AND path > ? AND path < ? AND owner <> ? ORDER BY path`,
+		t.root, prefix+"/", prefix+"0", to)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type document struct {
+		path, owner string
+		body        []byte
+	}
+	var held []document
+	for rows.Next() {
+		var d document
+		if err := rows.Scan(&d.path, &d.owner, &d.body); err != nil {
+			return err
+		}
+		held = append(held, d)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	next, now := t.expressions()
+	for _, d := range held {
+		if from, err := t.orgFor(ctx, d.owner); err != nil || from != org {
+			return errOwner
+		}
+		key, err := t.dataKey(ctx, tx, org, false)
+		if err != nil {
+			return err
+		}
+		body, err := openDocument(d.body, key, t.binding(d.path, d.owner, org))
+		if err != nil {
+			return err
+		}
+		if body, err = sealDocument(body, key, t.binding(d.path, to, org)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE documents SET owner = ?, body = ?, revision = `+next+`, updated_at = `+now+` WHERE root = ? AND path = ?`, to, body, t.root, d.path); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // List matches paths strictly under prefix + "/" by range, so no LIKE wildcard in a path
 // widens it ('0' is the byte after '/'; the database is C-collated, dbbackend.Check).
 func (t *Table) List(ctx context.Context, prefix string) ([]string, error) {

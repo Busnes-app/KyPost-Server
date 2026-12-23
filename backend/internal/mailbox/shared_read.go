@@ -6,6 +6,18 @@ import (
 	"errors"
 )
 
+// GrantReads lets member, until now the mailbox's owner, go on reading the encrypted mail in
+// it, which has the outer subject sealed: the seal grants only the members besides the owner,
+// and members read nothing in plaintext. Drafts and Sent copies stay the owner's.
+func (s *Store) GrantReads(ctx context.Context, member, sealed string) error {
+	if s.shared != nil {
+		return errors.New("mailbox: the shared layout does not hand mailboxes over yet")
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO shared_reads(member,message_id) SELECT ?,id FROM messages
+		WHERE raw IS NOT NULL AND subject=? AND folder NOT IN ('Drafts','Sent') ON CONFLICT DO NOTHING`, member, sealed)
+	return err
+}
+
 // ListShared lists only live messages with a grant from the incoming seal.
 func (s *Store) ListShared(ctx context.Context, member, folder string, before int64, limit int) ([]Message, error) {
 	folder, err := normalizeFolder(folder)

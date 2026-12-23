@@ -18,7 +18,9 @@ const MaxMailboxMembers = 20
 // ErrTooManyMembers refuses a member list over MaxMailboxMembers.
 var ErrTooManyMembers = errors.New("a shared mailbox has at most 20 members besides its owner")
 
-// MailboxMembers lists mailbox's members besides its owner, sorted.
+// MailboxMembers lists mailbox's members besides its owner, sorted. After a hand-over the
+// list also holds the former owner, one more than the bound, and still names the new owner:
+// a caller that needs the others only leaves the owner out.
 func MailboxMembers(ctx context.Context, db *sql.DB, mailbox string) ([]string, error) {
 	var list string
 	err := db.QueryRowContext(ctx, `SELECT members FROM mailbox_members WHERE mailbox = ?`, mailbox).Scan(&list)
@@ -29,7 +31,7 @@ func MailboxMembers(ctx context.Context, db *sql.DB, mailbox string) ([]string, 
 		return nil, err
 	}
 	var out []string
-	if err := json.Unmarshal([]byte(list), &out); err != nil || len(out) > MaxMailboxMembers {
+	if err := json.Unmarshal([]byte(list), &out); err != nil || len(out) > MaxMailboxMembers+1 {
 		return nil, errors.New("tenancy: a shared mailbox's member list is damaged")
 	}
 	return out, nil
@@ -54,10 +56,34 @@ func MailBlockOwner(db *sql.DB) func(context.Context, string, string, string) (s
 // single statement: concurrent replacements leave one of them, never a mix. The caller has
 // checked each is an account of the owner's org.
 func SetMailboxMembers(ctx context.Context, db *sql.DB, mailbox string, members []string) error {
-	members = slices.Compact(slices.Sorted(slices.Values(members)))
-	if len(members) > MaxMailboxMembers {
+	if members = slices.Compact(slices.Sorted(slices.Values(members))); len(members) > MaxMailboxMembers {
 		return ErrTooManyMembers
 	}
+	return setMailboxMembers(ctx, db, mailbox, members)
+}
+
+// KeepFormerOwner makes a mailbox's owner a member before the mailbox passes to somebody
+// else. The new owner stays in the list, so an interrupted hand-over chooses them again.
+// The list grows by one only: the next owner to leave is in it already.
+func KeepFormerOwner(ctx context.Context, db *sql.DB, mailbox, owner string) error {
+	members, err := MailboxMembers(ctx, db, mailbox)
+	if err != nil || slices.Contains(members, owner) {
+		return err
+	}
+	return setMailboxMembers(ctx, db, mailbox, slices.Sorted(slices.Values(append(members, owner))))
+}
+
+// DropMember takes an erased account, and the owner a hand-over left there, out of
+// mailbox's member list.
+func DropMember(ctx context.Context, db *sql.DB, mailbox, member, owner string) error {
+	members, err := MailboxMembers(ctx, db, mailbox)
+	if err != nil {
+		return err
+	}
+	return setMailboxMembers(ctx, db, mailbox, slices.DeleteFunc(members, func(id string) bool { return id == member || id == owner }))
+}
+
+func setMailboxMembers(ctx context.Context, db *sql.DB, mailbox string, members []string) error {
 	list, err := json.Marshal(members)
 	if err != nil {
 		return err

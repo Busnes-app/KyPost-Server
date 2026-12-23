@@ -169,7 +169,7 @@ func nativeMailboxes(f nativeAssignments, keep func(user string) bool) []NativeM
 	mailboxes := []NativeMailbox{}
 	for _, id := range slices.Sorted(maps.Keys(f.stored.Mailboxes)) {
 		m := f.stored.Mailboxes[id]
-		box := NativeMailbox{ID: id, User: f.stored.Accounts[directoryKey(m.Owner.Issuer, m.Owner.Subject)].PrimaryMailbox, Kind: m.Kind, State: m.State, Prepared: m.Source != "", Addresses: append([]NativeAddress{}, addresses[id]...), QuotaBytes: m.Limits.PayloadBytes}
+		box := NativeMailbox{ID: id, User: f.stored.Accounts[m.account()].PrimaryMailbox, Kind: m.Kind, State: m.State, Prepared: m.Source != "", Addresses: append([]NativeAddress{}, addresses[id]...), QuotaBytes: m.Limits.PayloadBytes}
 		if !keep(box.User) {
 			continue
 		}
@@ -324,7 +324,7 @@ func (l nativeLedger) aliasOwner(mailboxID, address string, directory map[string
 	if !ok {
 		return ErrNativeAddressUnknown
 	}
-	key := directoryKey(m.Owner.Issuer, m.Owner.Subject)
+	key := m.account()
 	return everydayOwner(l.Accounts[key], directory[key], address, directory)
 }
 

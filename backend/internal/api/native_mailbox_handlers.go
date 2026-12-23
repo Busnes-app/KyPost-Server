@@ -300,8 +300,7 @@ var (
 	errIncomingEncryptionExtraMailbox = errors.New("incoming encryption covers only your primary mailbox, so it cannot be turned on while you have an active additional mailbox; an administrator can disable your additional mailboxes, and they must stay disabled while encryption is on")
 )
 
-// extraMailboxOwner returns the owning user ID, fixed for a mailbox's life;
-// "" for an unknown id, which is left to the ledger's 404.
+// extraMailboxOwner returns the ID of the user who owns the mailbox now; "" for an unknown id, which is left to the ledger's 404.
 func (s *Server) extraMailboxOwner(id string) (string, error) {
 	a, _, err := s.ssoLifecycle.NativeMailboxAssignment(id)
 	return a.UserID(), err

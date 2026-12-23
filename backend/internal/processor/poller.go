@@ -173,6 +173,7 @@ type mailClientEntry struct {
 	client  imapadapter.Client
 	modTime time.Time
 	source  string
+	user    string // native: who the client admits; an extra mailbox can pass on
 }
 
 // userCtx bundles one user's per-tick dependencies.

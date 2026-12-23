@@ -151,7 +151,7 @@ func (s *LifecycleStore) validateAdmissionSnapshot(ctx context.Context, stateRoo
 		return a, ctx.Err()
 	}
 	m, record, ok := snap.extra, snap.extraRec, snap.extraOK
-	if !ok || record.State != "active" || m.Owner.Issuer != issuer || m.Owner.Subject != u.SSOSub || m.Source == "" || m.StateRoot != a.StateRoot {
+	if !ok || record.State != "active" || m.Owner.Issuer != issuer || m.UserID() != u.ID || m.Source == "" || m.StateRoot != a.StateRoot {
 		return NativeAssignment{}, ErrNativeMailboxUnknown
 	}
 	source, err := held.ValidatePreparedMailbox(filepath.Join(m.StateRoot, nativeMailboxesDir), m.Owner, m.Address, m.Limits)

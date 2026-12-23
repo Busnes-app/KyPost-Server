@@ -103,6 +103,13 @@ func (s *Server) beginPurgeHeld(ctx context.Context, scope tenancy.PurgeScope, n
 	if done, err := tenancy.Purged(ctx, s.tenancy, scope.Org, scope.Subject); err != nil || done {
 		return err
 	}
+	// A member's shared mailboxes pass to the others and are committed as theirs before the
+	// snapshot says what goes. eraseMember holds the directory fence through both.
+	if scope.Subject != "" {
+		if err := s.ssoLifecycle.HandOverMailboxesHeld(ctx, s.ssoStore.Load().IssuerURL, scope.Subject); err != nil {
+			return err
+		}
+	}
 	snap, err := s.purgeSnapshot(ctx, scope)
 	if err != nil {
 		return err
@@ -481,9 +488,12 @@ func (s *Server) purgeLedger(ctx context.Context, scope tenancy.PurgeScope, snap
 	return h.ScrubArchived(ctx, gone)
 }
 
-// Step 5: the users' root-store rows (and an org's SES breaker), their users.json
-// records, then their user_orgs rows.
+// Step 5: the users' memberships and root-store rows (and an org's SES breaker), their
+// users.json records, then their user_orgs rows.
 func (s *Server) purgeRoot(ctx context.Context, scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot) error {
+	if err := s.dropFromMailboxes(ctx, snap.Users); err != nil {
+		return err
+	}
 	if err := s.globalStore.PurgeUsers(ctx, rootStateKeys(snap, scope)); err != nil {
 		return err
 	}

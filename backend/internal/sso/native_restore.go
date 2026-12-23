@@ -203,7 +203,8 @@ func (s *LifecycleStore) ValidateNativeSnapshot(stateRoot string, accounts []use
 		}
 		a, _, ok := f.mailbox(id)
 		owner, published := byID[a.UserID()]
-		if !ok || !strings.HasPrefix(id, extraMailboxPrefix) || !fsutil.SafePathComponent(id) || ids[id] || byID[id].ID != "" || !published || owner.NativeMailboxSource == "" || owner.SSOSub != a.Owner.Subject || a.StateRoot != root || a.Limits != f.Accounts[directoryKey(a.Owner.Issuer, a.Owner.Subject)].Limits || a.Address == "" {
+		_, subject, _ := strings.Cut(m.account(), "\x00")
+		if !ok || !strings.HasPrefix(id, extraMailboxPrefix) || !fsutil.SafePathComponent(id) || ids[id] || byID[id].ID != "" || !published || owner.NativeMailboxSource == "" || owner.SSOSub != subject || a.StateRoot != root || a.Limits != f.Accounts[m.account()].Limits || a.Address == "" {
 			return true, ErrNativeProvisioning
 		}
 		ids[id] = true

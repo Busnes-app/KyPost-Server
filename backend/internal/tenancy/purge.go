@@ -226,12 +226,12 @@ func RemoveUserOrgs(ctx context.Context, db *sql.DB, ids []string) error {
 	return nil
 }
 
-// UserOrgRows counts the accounts' user_orgs rows (the final check).
+// UserOrgRows counts the accounts' user_orgs rows and memberships (the final check).
 func UserOrgRows(ctx context.Context, db *sql.DB, ids []string) (int, error) {
 	total := 0
 	for _, id := range ids {
 		var n int
-		if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM shared_junk_moves WHERE actor=? OR owner_id=?)+(SELECT count(*) FROM mailbox_report_grants WHERE actor=?)+(SELECT count(*) FROM user_orgs WHERE user_id = ?)`, id, id, id, id).Scan(&n); err != nil {
+		if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM shared_junk_moves WHERE actor=? OR owner_id=?)+(SELECT count(*) FROM mailbox_report_grants WHERE actor=?)+(SELECT count(*) FROM mailbox_members WHERE members LIKE ?)+(SELECT count(*) FROM user_orgs WHERE user_id = ?)`, id, id, id, `%"`+id+`"%`, id).Scan(&n); err != nil {
 			return 0, err
 		}
 		total += n

@@ -42,7 +42,8 @@ type NativeAssignment struct {
 	// the administrator role. Hashed into the recovery authority digest.
 	LegacyMixedUse bool `json:"legacyMixedUse,omitempty"`
 	// extra marks an administrator-created mailbox: Owner.Mailbox is its own
-	// ID and its storage is under $STATE/mailboxes, not $STATE/users.
+	// ID and its storage is under $STATE/mailboxes, not $STATE/users. Its Owner is
+	// its founder, whom its storage is bound to; UserID is who owns it now.
 	extra bool
 	user  string
 }
@@ -106,6 +107,9 @@ type nativeLedgerMailbox struct {
 	StateRoot string         `json:"stateRoot"`
 	Limits    mailbox.Limits `json:"limits"`
 	Source    string         `json:"source,omitempty"`
+	// HandedTo is the key of the account that owns a handed-over extra mailbox now, ""
+	// while its founder (Owner) does. Only the v3 store records it.
+	HandedTo string `json:"handedTo,omitempty"`
 }
 
 type nativeLedgerAddress struct {
@@ -221,6 +225,9 @@ func validateNativeLedger(l nativeLedger) (nativeAssignments, int, error) {
 	// above gave every account ID its own primary mailbox).
 	for id, m := range l.Mailboxes {
 		key := directoryKey(m.Owner.Issuer, m.Owner.Subject)
+		if _, owned := l.Accounts[m.account()]; m.HandedTo != "" && (!owned || m.Kind != "extra" || m.HandedTo == key) {
+			return nativeAssignments{}, 2, ErrNativeProvisioning
+		}
 		if a, ok := l.Accounts[key]; ok && a.PrimaryMailbox == id && m.Kind == "primary" {
 			continue
 		}
@@ -250,7 +257,7 @@ func (f nativeAssignments) mailbox(id string) (NativeAssignment, nativeLedgerMai
 // empty), whose lookup scans every address.
 func (f nativeAssignments) mailboxStorage(id string) (NativeAssignment, nativeLedgerMailbox, bool) {
 	m, ok := f.stored.Mailboxes[id]
-	a, owned := f.Accounts[directoryKey(m.Owner.Issuer, m.Owner.Subject)]
+	a, owned := f.Accounts[m.account()]
 	if !ok || !owned || m.Kind == "primary" && a.Owner.Mailbox != id || m.Kind != "primary" && m.Kind != "extra" {
 		return NativeAssignment{}, m, false
 	}
@@ -261,7 +268,8 @@ func (f nativeAssignments) mailboxStorage(id string) (NativeAssignment, nativeLe
 		return NativeAssignment{}, m, false
 	}
 	a.user = a.Owner.Mailbox
-	a.Owner.Mailbox, a.StateRoot, a.Limits, a.Source, a.extra = id, m.StateRoot, m.Limits, m.Source, true
+	a.Owner = mailbox.Owner{Issuer: m.Owner.Issuer, Subject: m.Owner.Subject, Mailbox: id}
+	a.StateRoot, a.Limits, a.Source, a.extra = m.StateRoot, m.Limits, m.Source, true
 	a.Address = ""
 	return a, m, true
 }
@@ -530,7 +538,7 @@ func (s *LifecycleStore) syncAddressStates(l *nativeLedger, directory map[string
 
 func (l nativeLedger) desiredActive(address, mailboxID string, directory map[string]DirectoryState, domains NativeDomainSet) bool {
 	m := l.Mailboxes[mailboxID]
-	key := directoryKey(m.Owner.Issuer, m.Owner.Subject)
+	key := m.account()
 	d := directory[key]
 	_, configured := domains.Domains[AddressDomain(address)]
 	// An extra mailbox routes only once prepared and while not disabled.
@@ -610,6 +618,16 @@ func (s *LifecycleStore) NativeMailboxAssignment(mailboxID string) (a NativeAssi
 		return err
 	})
 	return a, ok, err
+}
+
+// NativeMailboxUser is the account that owns the mailbox now, "" when the ledger has none.
+func (s *LifecycleStore) NativeMailboxUser(ctx context.Context, mailboxID string) (user string, err error) {
+	err = s.authority().View(ctx, func(r authorityReader) error {
+		a, _, _, err := r.Mailbox(mailboxID)
+		user = a.UserID()
+		return err
+	})
+	return user, err
 }
 
 // ReconcileNativeMailbox is the blocking internal compatibility wrapper.
