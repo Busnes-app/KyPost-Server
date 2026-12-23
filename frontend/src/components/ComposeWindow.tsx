@@ -10,7 +10,7 @@ import { brokenKeyText, cannotMixText, type CloseBlocked, type Compose, type Com
 import { useAuth } from "../auth";
 import { contactToToken } from "../lib/recipients";
 import { isClientProtected } from "../lib/pgpSession";
-import { formatBytes } from "../app/compose";
+import { formatBytes, unreachableText } from "../app/compose";
 import { CloseIcon } from "../pages/read/icons";
 import type { UserMailbox } from "../app/mailboxes";
 import { openNewMeeting } from "../lib/meetingLink";
@@ -56,7 +56,8 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
   const copyLabels = composeHosted === true ? Object.fromEntries([
     ...(composeCopies?.encrypted ?? []).map((a) => [a.toLowerCase(), "🔒 encrypted"]),
     ...(composeCopies?.readable ?? []).map((a) => [a.toLowerCase(), composeSendLinkForKeyless ? "one-time link" : "readable copy"]),
-    ...(composeCopies?.broken ?? []).map((a) => [a.toLowerCase(), "⚠️ key can't be used"])
+    ...(composeCopies?.broken ?? []).map((a) => [a.toLowerCase(), "⚠️ key can't be used"]),
+    ...(composeCopies?.unreachable ?? []).map((a) => [a.toLowerCase(), "⚠️ can't be sent to"])
   ]) as Record<string, string> : undefined;
   const uploading = drive.driveUploads.length > 0;
   const [contactPickerOpen, setContactPickerOpen] = useState(false);
@@ -124,6 +125,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                     <button type="button" disabled={composeSending || composeSavingDraft} onClick={() => void splitCompose()}>Split into two messages</button>
                   </div>
                 ) : null}
+                {composeCopies?.unreachable ? <p className="compose-pgp-warning">{unreachableText(composeCopies.unreachable)}</p> : null}
                 {composeCopies?.broken ? (
                   <div className="compose-copies-action">
                     <p className="compose-pgp-warning">{brokenKeyText(composeCopies.broken)}</p>

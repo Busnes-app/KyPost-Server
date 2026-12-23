@@ -72,6 +72,9 @@ describe("ComposeWindow New meeting", () => {
     expect(chip({ composeCopies: { encrypted: [], readable: bob }, composeSendLinkForKeyless: true })).toBe("one-time link");
     expect(chip({ composeCopies: { encrypted: [], readable: [], broken: bob } })).toContain("can't be used");
     expect(chip({ composeCopies: null })).toBe("");
+    expect(chip({ composeCopies: { encrypted: [], readable: [], unreachable: bob } })).toContain("can't be sent to");
+    expect(document.body.textContent).toContain("bob@example.net can't get mail from here");
+    expect(document.body.textContent).not.toMatch(/readable copy|one-time link/i);
     // A message that can't go to all of them: who, why, and the way out.
     const splitCompose = vi.fn();
     const stuck = show({ ...mixed, composeCannotMix: true, composeCanSplit: true, splitCompose });

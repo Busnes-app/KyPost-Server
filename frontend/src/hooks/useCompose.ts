@@ -42,6 +42,7 @@ import {
   externalSendRefusal,
   keyChangedRecipientsFrom409,
   encryptionRequiredFrom409,
+  unreachableText,
   deliverSealedPickupLinks,
   combineWarnings,
   secureLinkWarning
@@ -113,7 +114,7 @@ type SendOwner = { session: object; userId?: string };
  * key can't be used, and the user hasn't said to go on without it. problem: it can't be told
  * or the send would stop, and why.
  */
-export type ComposeCopies = { encrypted: string[]; readable: string[]; broken?: string[]; problem?: string };
+export type ComposeCopies = { encrypted: string[]; readable: string[]; broken?: string[]; unreachable?: string[]; problem?: string };
 
 /** People whose confirmed key in Contacts has expired, was revoked or is damaged. */
 export function brokenKeyText(broken: string[]): string {
@@ -857,7 +858,11 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     const names = (rs: ResolvedRecipientKey[]) => rs.map((r) => r.address);
     const asks = (r: ResolvedRecipientKey) => !r.usable && Boolean(r.brokenKey) && !composeWithoutKey.includes(r.address.toLowerCase());
     const broken = names(results.filter(asks));
-    return { encrypted: names(results.filter((r) => r.usable)), readable: names(results.filter((r) => !r.usable && !asks(r))), ...(broken.length > 0 ? { broken } : {}) };
+    const unreachable = names(results.filter((r) => r.unreachable));
+    return {
+      encrypted: names(results.filter((r) => r.usable)), readable: names(results.filter((r) => !r.usable && !r.unreachable && !asks(r))),
+      ...(broken.length > 0 ? { broken } : {}), ...(unreachable.length > 0 ? { unreachable } : {})
+    };
   }
   const copiesNow = useEffectEvent(copiesOf);
 
@@ -865,7 +870,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
   function sendWithoutBrokenKeys() {
     const broken = composeCopies?.broken ?? [];
     setComposeWithoutKey((known) => [...known, ...broken.map((a) => a.toLowerCase())]);
-    setComposeCopies((copies) => copies && { encrypted: copies.encrypted, readable: [...copies.readable, ...broken] });
+    setComposeCopies((copies) => copies && { ...copies, readable: [...copies.readable, ...broken], broken: undefined });
     setComposeError("");
   }
 
@@ -1100,6 +1105,11 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     }
 
     const copies = hosted ? copiesOf(results) : undefined;
+    if (copies?.unreachable) {
+      requireSendOwner(owner);
+      setComposeCopies(copies);
+      throw new Error(`${unreachableText(copies.unreachable)} Nothing was sent.`);
+    }
     if (copies?.broken) {
       // A key was there and confirmed. Whether they get anything readable is the user's choice.
       requireSendOwner(owner);

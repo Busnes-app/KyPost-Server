@@ -1703,8 +1703,9 @@ received until P6; outside v6 publication remains P5.
 ### Compose on a hosted server
 
 There is no Encrypt switch (`nativeOnly` on `/api/auth/me` says the server is hosted).
-Whoever has a key gets an encrypted copy. Everyone else gets a readable, signed one, which
-the server can read while delivering it. Compose names everyone by what they get before
+Whoever has a key gets an encrypted copy. An address of this server without one can't be
+sent to. Everyone else gets a readable, signed copy, which the server can read while
+delivering it. Compose names everyone by what they get before
 Send: "Encrypted for: anna@example.com. Readable copy for: name@example.net." If a readable copy would go to someone it
 hasn't named yet, Send stops once and names them.
 
@@ -1718,6 +1719,11 @@ hasn't named yet, Send stops once and names them.
   key" either. Compose asks: get the new key, or go on without it. Only that answer, given
   for this message, sends a readable copy or a one-time link. Pressing Send again doesn't.
   If the server has a new key for that person, the send stops until the contact is updated.
+- **An address of this server without a key** gets nothing, neither a readable copy nor a
+  link: compose says so, and Send keeps the message. `encryptedOnly` in the `check` answer
+  turns this on. A server that only counts (`KYPOST_INTERNAL_ENCRYPTION=report`) doesn't
+  send it, and such an address is then treated like an outside one. The reason isn't
+  known: setup not finished, a masked address and no such address look alike.
 - **Unknown is not "no key":** if a lookup fails or leaves someone out, nothing is sent.
 - **Copies:** one encrypted copy for To and Cc per key type, one for each Bcc; one readable
   copy for To and Cc, one for each Bcc. All go in one `/api/mail/send-pgp` request. Each

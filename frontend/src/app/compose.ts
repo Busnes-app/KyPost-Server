@@ -51,8 +51,15 @@ export function encryptionRequiredFrom409(error: unknown): string[] | null {
   return Array.isArray(body.recipients) ? body.recipients.filter((r): r is string => typeof r === "string") : [];
 }
 
+/** Why isn't known: setup not finished, a masked address, or no such address all look alike. */
+export function unreachableText(addresses: string[]): string {
+  return `${addresses.join(", ")} can't get mail from here: there is no encryption key for ${addresses.length > 1 ? "these addresses" : "this address"} yet, or no such address.`;
+}
+
 export function mailSendErrorMessage(error: unknown): string {
   const changing = encryptionRequiredFrom409(error);
+  const noKey = changing && (error as HttpError).body as { noKey?: unknown } | null;
+  if (noKey && Array.isArray(noKey.noKey) && noKey.noKey.length > 0) return `${unreachableText(noKey.noKey.map(String))} Nothing was sent.`;
   if (changing) return `The encryption key for ${changing.join(", ") || "a recipient"} just changed. Nothing was sent. Try sending again.`;
   const external = externalSendRefusal(error);
   if (external) return external.message;

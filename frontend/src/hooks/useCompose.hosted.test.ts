@@ -17,11 +17,12 @@ vi.mock("../api/client", () => ({
   mailboxHeaders: () => ({})
 }));
 
-type Key = { address: string; usable: boolean; brokenKey?: boolean; tier: string; publicKey?: string; selectedCapability?: string };
+type Key = { address: string; usable: boolean; brokenKey?: boolean; unreachable?: boolean; tier: string; publicKey?: string; selectedCapability?: string };
 const keyless = new Set<string>();
 const broken = new Set<string>();
+const unreachable = new Set<string>();
 const keysFor = async (addresses: string[]): Promise<{ results: Key[] }> => ({
-  results: addresses.map((address) => (broken.has(address) ? { address, usable: false, tier: "none", brokenKey: true } : keyless.has(address) ? { address, usable: false, tier: "none" } : { address, usable: true, tier: "verified", publicKey: `key of ${address}`, selectedCapability: "pq" }))
+  results: addresses.map((address) => (unreachable.has(address) ? { address, usable: false, tier: "none", unreachable: true } : broken.has(address) ? { address, usable: false, tier: "none", brokenKey: true } : keyless.has(address) ? { address, usable: false, tier: "none" } : { address, usable: true, tier: "verified", publicKey: `key of ${address}`, selectedCapability: "pq" }))
 });
 const resolveHostedRecipients = vi.fn(keysFor);
 const resolveRecipientKeys = vi.fn(keysFor);
@@ -82,6 +83,7 @@ afterEach(() => {
   budget.mockReset().mockReturnValue(1 << 20);
   keyless.clear();
   broken.clear();
+  unreachable.clear();
   session.clientProtected = true;
   window.sessionStorage.clear();
 });
@@ -212,6 +214,32 @@ describe("hosted compose", () => {
     await act(() => result.current.sendComposeEmail());
     expect(sendClientEncryptedMail.mock.calls.map(([r]) => r.deliveries[0].ciphertext.split(" ")[0])).toEqual(["readable", "sealed"]);
     expect(result.current.composeError).toBe("");
+  });
+
+  it.each([["", {}], [" with links ticked", { link: true }], [" unsigned", { sign: false }]])("never sends anything readable to an address here without a key%s", async (_name, { link = false, sign = true }: { link?: boolean; sign?: boolean }) => {
+    unreachable.add("new@example.com");
+    for (const to of [["new@example.com"], ["bob@example.com", "new@example.com"]]) {
+      const result = await compose({ to, sign });
+      if (link) act(() => result.current.setComposeSendLinkForKeyless(true));
+      expect(result.current.composeCopies).toEqual({ encrypted: to.slice(0, -1), readable: [], unreachable: ["new@example.com"] });
+      // Pressing Send again changes nothing.
+      for (let i = 0; i < 2; i++) await act(() => result.current.sendComposeEmail());
+      expect(result.current.composeError).toMatch(/new@example\.com can't get mail from here.*Nothing was sent/);
+      expect(result.current.composeSubject).toBe("plans");
+      cleanup();
+    }
+    expect(sendClientEncryptedMail).not.toHaveBeenCalled();
+    expect(createSealedPickup).not.toHaveBeenCalled();
+    expect(postJSON).not.toHaveBeenCalled();
+  });
+
+  it("says so when only the server's refusal tells", async () => {
+    keyless.add("new@example.com");
+    const result = await compose({ to: ["new@example.com"] });
+    sendClientEncryptedMail.mockImplementationOnce(async () => { unreachable.add("new@example.com"); throw new HttpError("409", 409, { code: "encryption_required", recipients: ["new@example.com"], noKey: ["new@example.com"] }); });
+    await act(() => result.current.sendComposeEmail());
+    expect(sendClientEncryptedMail).toHaveBeenCalledTimes(1);
+    expect(result.current.composeError).toContain("can't get mail from here");
   });
 
   it("keeps the message after the second refusal", async () => {

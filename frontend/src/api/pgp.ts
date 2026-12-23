@@ -434,6 +434,8 @@ export type ResolvedRecipientKey = {
   usable: boolean;
   /** Contacts holds a confirmed key that can't be used now. Ask before anything readable goes out. */
   brokenKey?: boolean;
+  /** An address of this server without a key, where members get nothing readable: it can't be sent to. */
+  unreachable?: boolean;
 };
 
 /** Resolves recipients to actual public keys, running the server's discovery ladder. */
@@ -451,7 +453,7 @@ export async function resolveRecipientKeys(addresses: string[], sign = false): P
 
 /**
  * Which key each recipient's copy is encrypted to on a hosted server, or none for a
- * readable copy. The server decides for addresses on its own domains, and a key saved in
+ * readable copy. unreachable gets neither: the server accepts nothing readable for them. The server decides for addresses on its own domains, and a key saved in
  * Contacts can only stop the send (see recipientKey). Outside addresses use a confirmed
  * saved key and nothing else, so the server looks nothing up for them.
  *
@@ -474,14 +476,14 @@ async function hostedRecipients(addresses: string[], sign: boolean): Promise<{ r
   const asked = [...new Set(addresses.map(bare))];
   const unknown = () => new Error("Could not check who can receive encrypted mail. Try again.");
   const request = { sign, acceptsV6: true };
-  const checked = new Map((await postJSON<{ results: PGPRecipientStatus[] }>("/api/pgp/recipients/check", { addresses: asked, ...request }))
-    .results.map((r) => [bare(r.address), r]));
+  const answer = await postJSON<{ results: PGPRecipientStatus[]; encryptedOnly?: boolean }>("/api/pgp/recipients/check", { addresses: asked, ...request });
+  const checked = new Map(answer.results.map((r) => [bare(r.address), r]));
   if (asked.some((a) => !checked.has(a))) throw unknown();
   const hosted = asked.filter((a) => checked.get(a)?.hosted);
   const server = new Map<string, ResolvedRecipientKey>();
   if (hosted.length > 0) {
     const { results } = await postJSON<{ results: ResolvedRecipientKey[] }>("/api/pgp/recipients/resolve", { addresses: hosted, ...request });
-    for (const r of results) server.set(bare(r.address), r);
+    for (const r of results) server.set(bare(r.address), answer.encryptedOnly && !r.usable ? { ...r, unreachable: true } : r);
     if (hosted.some((a) => { const r = server.get(a); return !r || (r.usable && !(r.publicKey && r.fingerprint)); })) throw unknown();
   }
   const saved = await savedKeys(asked);
@@ -517,7 +519,7 @@ export function recipientKey(
   if (!server) return own(saved);
   if (saved.length === 0) return server;
   if (!server.usable) {
-    throw new Error(`${address} had a key in your Contacts and has none now. Ask them about it, then remove the saved key to send without it. Nothing was sent.`);
+    throw new Error(`${address} had a key in your Contacts and has none now. Ask them about it${server.unreachable ? "" : ", then remove the saved key to send without it"}. Nothing was sent.`);
   }
   // Once a key is confirmed, one that nobody confirmed vouches for nothing.
   const confirmed = saved.filter((k) => k.confirmed);

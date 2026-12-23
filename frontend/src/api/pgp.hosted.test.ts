@@ -100,6 +100,20 @@ describe("resolveHostedRecipients", () => {
     ]);
   });
 
+  it("gives an address here without a key no readable copy where the server takes none", async () => {
+    const ask = async (more: object, addresses = ["none@home.test", "bob@home.test", "out@far.test"]) => {
+      postJSON.mockImplementation(async (url, { addresses }) => ({ ...more, results: addresses.map((a) =>
+        url.endsWith("/check") ? status(a, a.endsWith("@home.test")) : a === "none@home.test" ? { ...none, address: a } : { ...answer(6, "S6"), address: a }) }));
+      return (await resolveHostedRecipients(addresses, true)).results.filter((r) => r.unreachable).map((r) => r.address);
+    };
+    expect(await ask({ encryptedOnly: true })).toEqual(["none@home.test"]);
+    expect(await ask({ encryptedOnly: false })).toEqual([]);
+    expect(await ask({})).toEqual([]);
+    saved.set("none@home.test", [key(4, "OLD")]);
+    await expect(ask({ encryptedOnly: true })).rejects.toThrow(/none now\. Ask them about it\. Nothing was sent/);
+    await expect(ask({})).rejects.toThrow(/remove the saved key/);
+  });
+
   it.each(["check", "resolve"])("treats a recipient missing from the %s answer as unknown, not as keyless", async (missing) => {
     postJSON.mockImplementation(async (url, { addresses }) => ({ results: url.endsWith(`/${missing}`) ? [] : addresses.map((a) => status(a, true)) }));
     await expect(resolveHostedRecipients(["bob@home.test"], true)).rejects.toThrow("Could not check");
