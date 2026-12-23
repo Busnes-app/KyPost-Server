@@ -40,12 +40,13 @@ github.com/Busnes-app/kypost-server/backend/internal/mailmsg.SetDirectTransportF
 github.com/Busnes-app/kypost-server/backend/internal/mailmsg.SetRelayTransportForTest
 
 # The Postgres test hooks every store package's tests share: they point the
-# process at a database (SetURLForTest, ReloadForTest, FreshDatabaseForTest,
+# process at a database (SetURLForTest, SetURLsForTest, ReloadForTest, FreshDatabaseForTest,
 # BubblePoolForTest for synctest bubbles), back it up and restore it
 # (BackupForTest), close its connections (ResetPoolsForTest),
 # read the catalog, drop one database, and skip by backend. They reach
 # dbbackend's unexported selection; the mutating ones panic outside a test binary.
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.SetURLForTest
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.SetURLsForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.ReloadForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.FreshDatabaseForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.BubblePoolForTest
@@ -76,34 +77,11 @@ github.com/Busnes-app/kypost-server/backend/internal/tenancy.SetGrant
 github.com/Busnes-app/kypost-server/backend/internal/receipt.Verify
 github.com/Busnes-app/kypost-server/backend/internal/receipt.VerifyLocal
 
-# The shared_v2 mailbox and user-state stores (spec §7.1 PRs 2 and 3): no
-# runtime path opens the shared layout until the cutover PR wires it
-# (dbbackend refuses shared_v2 until then). The cutover deletes this section.
-github.com/Busnes-app/kypost-server/backend/internal/dbbackend.Rescope
+# What nothing calls until the cutover: the switch that serves the shared_v2 layout
+# (dbbackend refuses it until then) and its background work. The stores, admission and the
+# auth snapshot are reachable: they follow the served layout. The cutover deletes this section.
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.ServeSharedLayout
-github.com/Busnes-app/kypost-server/backend/internal/dbbackend.FailingDB
-github.com/Busnes-app/kypost-server/backend/internal/dbbackend.failingConnector.Connect
-github.com/Busnes-app/kypost-server/backend/internal/dbbackend.failingConnector.Driver
-github.com/Busnes-app/kypost-server/backend/internal/dbbackend.failingDriver.Open
-github.com/Busnes-app/kypost-server/backend/internal/mailbox.mailboxScope
-github.com/Busnes-app/kypost-server/backend/internal/mailbox.OpenShared
-github.com/Busnes-app/kypost-server/backend/internal/state.OpenShared
 github.com/Busnes-app/kypost-server/backend/internal/state.ExpireSharedDecisions
-github.com/Busnes-app/kypost-server/backend/internal/mailbox.PrepareShared
-github.com/Busnes-app/kypost-server/backend/internal/mailbox.ConvergeLimitsShared
-github.com/Busnes-app/kypost-server/backend/internal/mailbox.ReadUsageShared
-# PR 3b: the shared_v2 bootstrap (session and login resolvers, the auth
-# snapshot and native admission), same section and lifetime as above.
-github.com/Busnes-app/kypost-server/backend/internal/dbbackend.BootstrapConn
-github.com/Busnes-app/kypost-server/backend/internal/dbbackend.ResolvedScope
-github.com/Busnes-app/kypost-server/backend/internal/dbbackend.SessionProof
-github.com/Busnes-app/kypost-server/backend/internal/dbbackend.LoginProof
-github.com/Busnes-app/kypost-server/backend/internal/dbbackend.resolverProof
-github.com/Busnes-app/kypost-server/backend/internal/dbbackend.proofInput
-github.com/Busnes-app/kypost-server/backend/internal/dbbackend.bindSQL
-github.com/Busnes-app/kypost-server/backend/internal/dbbackend.IsLockWait
-github.com/Busnes-app/kypost-server/backend/internal/api.Server.readAuthSnapshotShared
-github.com/Busnes-app/kypost-server/backend/internal/sso.LifecycleStore.admitOpenMailboxShared
 # PR 3c: the shared_v2 sweeps (O(1) discovery, ingress prunes, the dispatch
 # resolvers and their caller twins), same section and lifetime as above.
 github.com/Busnes-app/kypost-server/backend/internal/api.Server.lookupUserByRouteShared

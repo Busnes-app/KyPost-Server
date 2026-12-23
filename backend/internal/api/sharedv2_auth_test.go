@@ -3,11 +3,14 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -91,5 +94,25 @@ func TestAuthSnapshotSharedReadsOnlyTheSessionsScope(t *testing.T) {
 	}
 	if snap, err := s.readAuthSnapshotShared(ctx, "tok1", false, false); err != nil || !snap.restoreHeld {
 		t.Fatalf("restore hold: held %t, err %v", snap.restoreHeld, err)
+	}
+
+	// Serving the layout, the snapshot every authenticated request takes is this one.
+	e.Serve(t)
+	e.Mount(t)
+	stateDir := os.Getenv("STATE_DIR")
+	if s.tenancy, err = tenancy.Open(stateDir, false); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.tenancy.Close() })
+	if s.shared, err = state.New(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	s.stateDir, s.configDir = stateDir, os.Getenv("CONFIG_DIR")
+	snap, used, err := s.readAuthSnapshotPG(ctx, nil, "tok1", true, false)
+	if err != nil || !used || snap.user.ID != "u1" || snap.me == nil || snap.me.subscriberID != "subscriber-u1" {
+		t.Fatalf("by the served layout: used %t, user %q, me %+v, %v", used, snap.user.ID, snap.me, err)
+	}
+	if snap, used, err := s.readAuthSnapshotPG(ctx, nil, "unknown", true, false); err != nil || !used || snap.sessionFound {
+		t.Fatalf("an unknown token: used %t, found %t, %v", used, snap.sessionFound, err)
 	}
 }

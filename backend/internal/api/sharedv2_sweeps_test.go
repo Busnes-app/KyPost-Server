@@ -26,7 +26,7 @@ func TestOrgUsagesSharedSumsEachOrg(t *testing.T) {
 	limits := mailbox.NativeLimits(1 << 30)
 	for _, b := range []struct{ org, id string }{{"orgA", "u1"}, {"orgA", "u2"}, {"orgB", "u3"}} {
 		o := mailbox.Owner{Issuer: "https://id.example", Subject: "sub-" + b.id, Mailbox: b.id}
-		if err := mailbox.PrepareShared(ctx, b.org, o, limits, true); err != nil {
+		if _, err := mailbox.PrepareShared(ctx, b.org, o, limits, true); err != nil {
 			t.Fatal(err)
 		}
 		s, err := mailbox.OpenShared(ctx, b.org, o, limits)

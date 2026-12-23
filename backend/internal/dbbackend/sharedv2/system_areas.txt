@@ -96,6 +96,7 @@ kypost_native_authority.logouts SELECT, INSERT, UPDATE, DELETE
 	sso.authorityTablesV3
 	sso.lifecycleTablesV3
 kypost_native_authority.mailboxes SELECT, INSERT, UPDATE, DELETE
+	dbbackend.Tenant
 	sso.LifecycleStore.NativePurgeLeft
 	sso.LifecycleStore.PurgeNative
 	sso.accountQuery
@@ -110,6 +111,7 @@ kypost_native_authority.mailboxes SELECT, INSERT, UPDATE, DELETE
 	sso.subjectQueryPG
 kypost_native_authority.meta SELECT, INSERT, UPDATE, DELETE
 	sso.LifecycleStore.PurgeNative
+	sso.authorityExists
 	sso.authorityTablesV3
 	sso.mailOnlyState
 	sso.sqliteTx.flush
@@ -452,6 +454,7 @@ kypost_tenancy.import_leases SELECT, INSERT, UPDATE, DELETE
 [organisations] Organisation bindings and directory
 kypost_tenancy.user_orgs SELECT, INSERT, UPDATE, DELETE
 	backup.documentSnapshot
+	dbbackend.Tenant
 	tenancy.BindUser
 	tenancy.BindUserAccount
 	tenancy.OrgUsers
@@ -460,6 +463,8 @@ kypost_tenancy.user_orgs SELECT, INSERT, UPDATE, DELETE
 	tenancy.StorageReportOrgs
 	tenancy.UserOrgRows
 kypost_tenancy.subject_orgs SELECT, INSERT, UPDATE, DELETE
+	dbbackend.OwnerTenant
+	dbbackend.Tenant
 	tenancy.BindSubject
 	tenancy.BindUserAccount
 	tenancy.OrgSubjects

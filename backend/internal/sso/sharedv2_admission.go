@@ -33,8 +33,7 @@ const resolveLoginQ = `SELECT org_id, scope_id FROM kypost_volumes.sys_resolve_l
 // to bind, which must be (hint.OrgID, userID). Under the lifecycle and
 // subject fences the live account, authority and mailbox rows are then
 // validated as the legacy path does before ROLLBACK; a hint that no longer
-// matches them fails closed. No runtime path calls it until the cutover
-// switches admission on the storage layout.
+// matches them fails closed. AdmitOpenMailbox calls it, serving shared_v2.
 func (s *LifecycleStore) admitOpenMailboxShared(ctx context.Context, stateRoot, issuer string, hint users.User, mailboxID string) (NativeAssignment, error) {
 	userID := hint.ID
 	if s.offline || mailboxID != userID || issuer == "" || !fsutil.SafePathComponent(userID) || hint.SSOSub == "" || state.HasHeldFence(ctx) {
@@ -50,7 +49,7 @@ func (s *LifecycleStore) admitOpenMailboxShared(ctx context.Context, stateRoot, 
 	}
 	prepRelPath := filepath.ToSlash(filepath.Join("users", userID, "native-mailbox.json"))
 
-	slots, err := pgAdmitSlots()
+	slots, err := pgAdmitSlots(dbbackend.PoolSize) // BootstrapConn's pool
 	if err != nil {
 		return NativeAssignment{}, err
 	}
@@ -238,7 +237,7 @@ func (s *LifecycleStore) admitOpenMailboxShared(ctx context.Context, stateRoot, 
 		if !boxFound || box != a.Owner || boxStatus != "active" || boxLimits != a.Limits || namespace == "" || refGen == "" {
 			return mailbox.ErrPreparation
 		}
-		if !scopeFound || scopeStatus != "active" || mailSource != a.Source {
+		if !scopeFound || scopeStatus != "active" || mailSource != a.Source || mailbox.MailSource(box, namespace) != a.Source {
 			return mailbox.ErrPreparation
 		}
 		if snap.role == users.RoleAdmin && !a.LegacyMixedUse {
