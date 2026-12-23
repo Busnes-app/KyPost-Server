@@ -291,6 +291,7 @@ func TestMaskedSendIsNeverSigned(t *testing.T) {
 	signed := func(from string) string {
 		return head(from, "") + "Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; micalg=pgp-sha512; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nxx\r\n-----END PGP SIGNATURE-----\r\n--b--\r\n"
 	}
+	end := "--" + appBoundary + "--"
 	yes, no := true, false
 	tagged := strings.Replace(m.Address, "@", "+shop@", 1)
 	for name, tt := range map[string]struct {
@@ -304,9 +305,9 @@ func TestMaskedSendIsNeverSigned(t *testing.T) {
 		"signed only":        {m.Address, signed(m.Address), &no, true},
 		"key header":         {m.Address, encrypted(m.Address, "Autocrypt: addr=x@example.test; keydata=eA==\r\n"), &no, true},
 		"another key header": {m.Address, encrypted(m.Address, "Autocrypt-Gossip: addr=x@example.test;\r\n keydata=eA==\r\nAutocrypt-Gossip: addr=y@example.test; keydata=eA==\r\n"), &no, true},
-		"a part beside it":   {m.Address, strings.Replace(encrypted(m.Address, ""), "--b--", "--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b--", 1), &no, true},
-		"text beside it":     {m.Address, strings.Replace(encrypted(m.Address, ""), "\r\n\r\n--b", "\r\n\r\nhi\r\n--b", 1), &no, true},
-		"alias, a part more": {alias, strings.Replace(encrypted(alias, ""), "--b--", "--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b--", 1), nil, false},
+		"a part beside it":   {m.Address, strings.Replace(encrypted(m.Address, ""), end, "--"+appBoundary+"\r\nContent-Type: text/plain\r\n\r\nhi\r\n"+end, 1), &no, true},
+		"text beside it":     {m.Address, strings.Replace(encrypted(m.Address, ""), "\r\n\r\n--"+appBoundary, "\r\n\r\nhi\r\n--"+appBoundary, 1), &no, true},
+		"alias, a part more": {alias, strings.Replace(encrypted(alias, ""), end, "--"+appBoundary+"\r\nContent-Type: text/plain\r\n\r\nhi\r\n"+end, 1), nil, false},
 		"tagged":             {tagged, encrypted(tagged, ""), &yes, true},
 		"alias, signed":      {alias, encrypted(alias, ""), &yes, false},
 		"alias, not said":    {alias, encrypted(alias, ""), nil, false},
