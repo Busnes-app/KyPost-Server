@@ -20,7 +20,19 @@ import (
 // delete marker; otherwise a PUT replaces and a DELETE removes. The app may not delete versions.
 func Fake(t testing.TB, versioned bool) *s3.Client {
 	t.Helper()
-	return newFakeClient(t, &fake{t: t, versioned: versioned, keys: map[string][]fakeVersion{}})
+	return newFakeClient(t, newFake(t, versioned))
+}
+
+// FakeServer is the same bucket, "b", for a process that builds its own client.
+func FakeServer(t testing.TB, versioned bool) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewTLSServer(newFake(t, versioned))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func newFake(t testing.TB, versioned bool) *fake {
+	return &fake{t: t, versioned: versioned, keys: map[string][]fakeVersion{}}
 }
 
 func newFakeClient(t testing.TB, handler http.Handler) *s3.Client {

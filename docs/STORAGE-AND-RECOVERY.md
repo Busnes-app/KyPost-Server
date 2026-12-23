@@ -181,7 +181,8 @@ startup probe checks versioning, not the lifecycle policy or permissions. Before
 cell, read back the enabled lifecycle rule for the app prefix and verify that the app key
 cannot delete a version. Configure short current-object expiry scoped only to each cell's
 `probe/` prefix, for interrupted probes that cannot leave a marker (ky-kubernetes
-`docs/HOSTED-BACKUPS.md`, sections 2, 3 and 9).
+`docs/HOSTED-BACKUPS.md`, sections 2, 3 and 9). Never expire the current object under
+`restore/`: a start [compares the database with it](OPERATIONS.md#the-start-check-for-a-restored-database).
 
 Org purge and member erasure hide current objects during the purge. The purge completes
 when live application data is gone. The [staff purge status](API.md#api-highlights) shows
