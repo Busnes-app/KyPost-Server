@@ -64,10 +64,13 @@ func Run(args []string) (err error) {
 	if len(args) > 0 && args[0] == "migrate-to-postgres" {
 		return runMigrateToPostgres(args[1:], os.Stdout)
 	}
+	if err := serveSharedLayout(); err != nil {
+		return err
+	}
 	if len(args) > 0 && args[0] == "accept-replica-config" {
 		return runAcceptReplicaConfig(args[1:], os.Stdout)
 	}
-	// Before dbbackend.Check, whose storage_layout fence refuses a shared_v2 database.
+	// Before dbbackend.Check, which refuses a database not provisioned for this release.
 	if len(args) > 0 && args[0] == "shared-v2" {
 		return runSharedV2(args[1:], os.Stdout)
 	}
