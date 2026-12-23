@@ -162,6 +162,11 @@ type Server struct {
 	// disableAuthBatchPG forces currentUserDetail onto the unbatched path in
 	// parity and regression tests.
 	disableAuthBatchPG bool
+	// pollOrgsShared: orgsReadNext is the read that has not begun, under orgsReadMu;
+	// orgsReadRun is held while one runs.
+	orgsReadMu   sync.Mutex
+	orgsReadNext *orgsRead
+	orgsReadRun  sync.Mutex
 	// ssoSessionsEndFault, when it returns an error, fails endSSOSessions and
 	// revokeSessionsCoveredBy before they change anything.
 	ssoSessionsEndFault func() error

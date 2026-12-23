@@ -1,10 +1,12 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -293,5 +295,112 @@ func TestSignInAgainLogoutExpiresThePhone(t *testing.T) {
 	}
 	if code, reason := phoneAnswer(t, srv, p); code != http.StatusUnauthorized || reason != "device_revoked" {
 		t.Fatalf("deactivated afterwards: %d %q, want 401 device_revoked", code, reason)
+	}
+}
+
+// Suspending an organisation delivers one logout per sign-in of its members. They share the
+// reads of the organisation list: none joins a read that began before it, which may still
+// say active, and none reads again once the organisation is known as stopped.
+func TestStoppedOrgLogoutsShareOneRead(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	provisionMember(t, srv, db, "alice", orgA)
+	feed := suiteFeed(t, idp)
+	p := signedInPhone(t, srv, idp, "sid-phone")
+	reads := func() int {
+		feed.mu.Lock()
+		defer feed.mu.Unlock()
+		return len(feed.sinces)
+	}
+	before, revision := reads(), orgRow(t, db, orgA).Revision
+
+	answer := idp.Suite
+	var first sync.Once
+	began, release := make(chan struct{}), make(chan struct{})
+	idp.Suite = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/suite/orgs" {
+			answer.ServeHTTP(w, r)
+			return
+		}
+		old := httptest.NewRecorder()
+		answer.ServeHTTP(old, r) // what the list says when the read begins
+		first.Do(func() { close(began); <-release })
+		w.WriteHeader(old.Code)
+		_, _ = w.Write(old.Body.Bytes())
+	})
+	var wg sync.WaitGroup
+	deliver := func() {
+		wg.Go(func() {
+			if code := backchannelLogout(t, srv, idp, "alice", "sid-phone", orgA, "org_not_active"); code != http.StatusOK {
+				t.Errorf("logout: %d", code)
+			}
+		})
+	}
+	deliver()
+	<-began
+	feed.set(0, listed(orgA, "suspended", revision+1))
+	for range 20 {
+		deliver()
+	}
+	for waiting := false; !waiting; time.Sleep(time.Millisecond) {
+		srv.orgsReadMu.Lock()
+		waiting = srv.orgsReadNext != nil
+		srv.orgsReadMu.Unlock()
+	}
+	close(release)
+	wg.Wait()
+	if code, reason := phoneAnswer(t, srv, p); code != http.StatusForbidden || reason != "org_not_active" {
+		t.Fatalf("after the logouts: %d %q, want 403 org_not_active", code, reason)
+	}
+	deliver()
+	wg.Wait()
+	// The third is for a logout that came while the second was running.
+	if n := reads() - before; n < 2 || n > 3 {
+		t.Fatalf("22 logouts read the organisation list %d times, want 2 or 3", n)
+	}
+}
+
+// A sign-in that lands between a restore's logout and its second pass is covered by the
+// recorded logout. When that pass fails, the phone hears what the logout said, not that it
+// was revoked. An ordinary logout for the same sign-in still revokes it.
+func TestSignInAgainIsKeptWithTheLogout(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	alice := provisionMember(t, srv, db, "alice", orgA)
+	kept := signedInPhone(t, srv, idp, "sid-phone")
+	store, err := srv.userStore(alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, _, err := store.GetNativeDevice(kept.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	late := phone{"late-phone", kept.secret}
+	passes := 0
+	srv.ssoSessionsEndFault = func() error {
+		if passes++; passes != 2 {
+			return nil
+		}
+		dev.DeviceID, dev.PushToken = late.id, ""
+		if err := store.UpsertNativeDeviceByID(dev); err != nil {
+			t.Error(err)
+		}
+		srv.userMu.Lock()
+		srv.deviceIndex[late.id] = alice.ID
+		srv.userMu.Unlock()
+		return errors.New("second pass fails")
+	}
+	if code := backchannelLogout(t, srv, idp, "alice", "sid-phone", orgA, "sign_in_again"); code != http.StatusServiceUnavailable || passes != 2 {
+		t.Fatalf("logout: %d after %d passes, want 503 after 2", code, passes)
+	}
+	for name, p := range map[string]phone{"ended": kept, "late": late} {
+		if code, reason := phoneAnswer(t, srv, p); code != http.StatusUnauthorized || reason != "session_expired" {
+			t.Fatalf("%s phone: %d %q, want 401 session_expired", name, code, reason)
+		}
+	}
+	if code := backchannelLogout(t, srv, idp, "alice", "sid-phone", orgA, ""); code != http.StatusOK {
+		t.Fatalf("ordinary logout: %d", code)
+	}
+	if code, reason := phoneAnswer(t, srv, late); code != http.StatusUnauthorized || reason != "device_revoked" {
+		t.Fatalf("after an ordinary logout: %d %q, want 401 device_revoked", code, reason)
 	}
 }

@@ -471,13 +471,16 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 			return "", state.NativeDevice{}, 0, false, 0
 		}
 		if dev.SSOSubject != "" {
-			loggedOut, lerr := s.ssoLifecycle.LoggedOut(deviceSSOIdentity(dev))
+			loggedOut, signInAgain, lerr := s.ssoLifecycle.LoggedOutHow(deviceSSOIdentity(dev))
 			if lerr != nil {
 				s.deviceLockout.cancelAttempt(strike)
 				return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 			}
 			if loggedOut {
 				s.deviceLockout.cancelAttempt(strike)
+				if signInAgain {
+					return "", state.NativeDevice{}, 0, false, retryAfterSessionExpired
+				}
 				if dev.SSOIssuer != "" {
 					return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
 				}

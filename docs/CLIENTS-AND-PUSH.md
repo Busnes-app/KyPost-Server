@@ -101,6 +101,10 @@ names the reason only after the secret was checked. Act on `code`, never on the 
 | `429` with `Retry-After` | Too many failed attempts from this address | Wait |
 | `401` without one of these codes | Unknown device or wrong secret | Ask for a new pairing; not a reason to erase |
 
+A phone told `session_expired` after such a restore hears `device_revoked` once its person is
+deactivated or removed. A later sign-out at KyIdentity doesn't change its answer: its sign-in
+is already over, and the server doesn't keep which one it was.
+
 A device paired with a QR code gets `org_not_active` too, and a plain `401` where a
 signed-in device gets `device_revoked` or `session_expired`. An app that doesn't know
 `org_not_active` must treat any other `403` as an error to show, never as a removal.
