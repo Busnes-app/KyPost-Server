@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/mail"
 	"slices"
@@ -786,6 +787,38 @@ func TestSharedLostBody(t *testing.T) {
 	}
 	if polls != 7 {
 		t.Errorf("lost after %d polls ten minutes apart, want 7", polls)
+	}
+	// Many more lost ones and one readable, the oldest: the next loss still takes an hour.
+	for i := range 40 {
+		appendThread(t, s, bigThreadMsg(fmt.Sprintf("<m%d@x.test>", i)))
+	}
+	for id := int64(3); id <= 42; id++ {
+		k, err := s.BodyKeyForTest(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bucket.Delete(ctx, k, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.messages SET seen = false WHERE mailbox_id = 'mbxA'`); err != nil {
+		t.Fatal(err)
+	}
+	for polls = 1; ; polls++ {
+		if _, _, err := c.ListUnreadInbox(ctx, "41"); err == nil {
+			break
+		} else if polls == 10 {
+			t.Fatalf("still held up among many lost bodies: %v", err)
+		}
+		if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.bodies SET missing_since = missing_since - 600 WHERE missing_tries > 0`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if polls != 7 {
+		t.Errorf("lost after %d polls among many lost bodies, want 7", polls)
+	}
+	if _, err := e.Super.Exec(ctx, `DELETE FROM kypost_mail.bodies WHERE mailbox_id = 'mbxA' AND message_id > 2`); err != nil {
+		t.Fatal(err)
 	}
 	missing := func() int {
 		t.Helper()
