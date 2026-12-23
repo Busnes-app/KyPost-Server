@@ -244,6 +244,16 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal("not qualified:", err)
 	}
+	// No phone is listed, and the next start lists whatever pairs again meanwhile.
+	tx, err := dbbackend.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var phones, accounts int
+	err = tx.QueryRow(`SELECT (SELECT count(*) FROM kypost_catalog.devices), (SELECT count(*) FROM kypost_catalog.stores WHERE devices_tracked)`).Scan(&phones, &accounts)
+	if _ = tx.Rollback(); err != nil || phones != 0 || accounts != 0 {
+		t.Fatalf("after the fences %d phones and %d accounts are listed (%v)", phones, accounts, err)
+	}
 
 	for _, c := range []struct {
 		path, kind, query string
