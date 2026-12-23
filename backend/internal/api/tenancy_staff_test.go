@@ -414,6 +414,42 @@ func TestTenancyK6RefusalsAnswer404(t *testing.T) {
 	}
 }
 
+// A multi-tenant server makes no capsules: every backup route but the status refuses with the
+// reason, before a credential is asked for or an intent is recorded, and the status names it.
+func TestMultiTenantRefusesCapsules(t *testing.T) {
+	fx, _, staff := staffFixture(t)
+	last, refused := fx.lastAudit(), 0
+	for _, r := range crossOrgRoutes(t) {
+		if !strings.HasPrefix(r.pattern, "/api/admin/backup/") {
+			continue
+		}
+		w := fx.staffCall(staff, r.method, r.pattern, `{}`, "")
+		var got struct{ Code, Error, Off string }
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(r.key(), err, w.Body)
+		}
+		if r.pattern == "/api/admin/backup/status" {
+			if w.Code != http.StatusOK || got.Off != capsulesOff {
+				t.Errorf("%s: %d %s", r.key(), w.Code, w.Body)
+			}
+			continue
+		}
+		refused++
+		if w.Code != http.StatusConflict || got.Code != "capsules_off" || got.Error != capsulesOff {
+			t.Errorf("%s: %d %s", r.key(), w.Code, w.Body)
+		}
+	}
+	if refused != 7 {
+		t.Errorf("found %d capsule routes, want 7", refused)
+	}
+	if rows := fx.auditSince(last); len(rows) != 0 {
+		t.Errorf("a refused capsule route wrote %+v", rows)
+	}
+	if w := fx.call(fx.a, http.MethodPost, "/api/admin/backup/run", `{}`, nil); w.Code != http.StatusForbidden {
+		t.Errorf("a member: %d %s", w.Code, w.Body)
+	}
+}
+
 // K2/K6: multi mode reports nativeOnly=true on /api/auth/me (absent in single mode),
 // refuses direct IMAP/mail-defaults handler calls with 404, and never falls back to
 // imap-config.json in PGP bootstrap or outbound mail config.

@@ -87,6 +87,34 @@ Firebase credential guidance:
 - A central **push relay** (a Cloudflare Worker) delivers native push. The relay holds the one Firebase service account that the published mobile app is built against. This lets anyone run their own server with the same app, with no Firebase account and no recompile.
 - `google-services.json` belongs in the mobile project, usually at `app/google-services.json` in the Android app module. Never commit it.
 
+### When browser notifications end
+
+A browser's push subscription outlives the web session, so notifications go on while nobody
+has KyPost open. It ends when:
+
+- the person signs out in that browser, or turns notifications off there. The server removes it
+  itself, also when the page could not. While it can't be removed, signing out is refused and
+  can be tried again
+- KyIdentity ends the sign-in it was stored in: a sign-out, "Sign out other sessions" or an
+  administrator's "Revoke sessions" (hosted servers)
+- the password is changed or reset, two-factor sign-in is cleared, or the account is
+  deactivated
+- the person turns two-factor sign-in off or makes new recovery codes in another browser
+- 30 days have passed since the sign-in (hosted servers)
+- somebody else signs in to KyPost in the same browser
+
+Each visit stores it again under the present sign-in, so a browser in regular use never
+notices. One the browser has no record for could belong to several accounts, so the next
+visit replaces it without asking; if that fails, **Settings > Notifications** says that they
+are off in this browser. Subscriptions from before this version end on 25 January 2027 at the latest, unless
+that browser is used before. On a self-hosted server a KyIdentity logout and the 30 days
+don't apply.
+
+Before each notification, to a browser or a phone, KyPost checks its recipient. Somebody
+deactivated gets none, and neither does a hosted phone past its sign-in. While an organisation
+is suspended, or its status is too old or unreadable, its members get none either; their
+subscriptions stay.
+
 ### Why a paired device is refused
 
 Every route that takes a paired device's credentials answers a refusal the same way, and

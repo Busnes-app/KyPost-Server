@@ -233,11 +233,32 @@ func TestSharedStateDevices(t *testing.T) {
 	e := sharedv2test.Setup(t)
 	a, b := openScope(t, e, "orgA", "userA"), openScope(t, e, "orgA", "userB")
 
-	must(t, a.UpsertNotificationSubscription(state.NotificationSubscription{Endpoint: "https://push/1", Auth: "secret", P256DH: "k"}))
+	must(t, a.UpsertNotificationSubscription(state.NotificationSubscription{Endpoint: "https://push/1", Auth: "old"}))
+	must(t, a.UpsertNotificationSubscription(state.NotificationSubscription{Endpoint: "https://push/1", Auth: "secret", P256DH: "k", SSOIssuer: "i", SSOClientID: "c", SSOSubject: "s", SSOSID: "sid", SSOIssuedAt: 7, SessionMark: "m"}))
+	if held, err := a.HoldsNotificationSubscription("https://push/1"); err != nil || !held {
+		t.Fatalf("held = %v, %v", held, err)
+	}
+	if held, err := b.HoldsNotificationSubscription("https://push/1"); err != nil || held {
+		t.Fatalf("scope B holds scope A's subscription: %v, %v", held, err)
+	}
 	subs, err := a.ListNotificationSubscriptionsStrict()
-	if err != nil || len(subs) != 1 || subs[0].Auth != "secret" {
+	if err != nil || len(subs) != 1 || subs[0].Auth != "secret" || subs[0].SSOIssuer != "i" || subs[0].SSOClientID != "c" || subs[0].SSOSubject != "s" || subs[0].SSOSID != "sid" || subs[0].SSOIssuedAt != 7 || subs[0].SessionMark != "m" {
 		t.Fatalf("subscriptions = %+v, %v", subs, err)
 	}
+	// Ending what was read spares what a later sign-in stored under the same endpoint.
+	must(t, a.EndNotificationSubscriptions(func(read state.NotificationSubscription) bool {
+		read.SSOSID, read.SSOIssuedAt = "later", 8
+		must(t, a.UpsertNotificationSubscription(read))
+		return true
+	}))
+	if subs, err := a.ListNotificationSubscriptionsStrict(); err != nil || len(subs) != 1 || subs[0].SSOSID != "later" {
+		t.Fatalf("subscriptions = %+v, %v; want the later sign-in's", subs, err)
+	}
+	must(t, a.EndNotificationSubscriptions(func(state.NotificationSubscription) bool { return true }))
+	if subs, _ := a.ListNotificationSubscriptionsStrict(); len(subs) != 0 {
+		t.Fatalf("subscriptions = %+v, want none", subs)
+	}
+	must(t, a.UpsertNotificationSubscription(state.NotificationSubscription{Endpoint: "https://push/1", Auth: "secret", P256DH: "k"}))
 	if n := e.Int(t, `SELECT count(*) FROM kypost_user_state.notifications WHERE auth LIKE 'kpps1:%'`); n != 1 {
 		t.Fatal("subscription auth not sealed at rest")
 	}
@@ -259,6 +280,11 @@ func TestSharedStateDevices(t *testing.T) {
 	got, ok, err := a.GetNativeDevice("dev1")
 	if err != nil || !ok || got.Platform != "android" || got.Auth != "a1" || got.RegisteredAt == "" {
 		t.Fatalf("GetNativeDevice = %+v, %v, %v", got, ok, err)
+	}
+	for hash, want := range map[string]bool{"h1": true, "other": false} {
+		if held, err := a.HoldsNativeDevice("dev1", hash); err != nil || held != want {
+			t.Fatalf("holds dev1 with %s = %v, %v", hash, held, err)
+		}
 	}
 	// A re-registration with the same push token adopts the existing ID.
 	must(t, a.UpsertNativeDevice(state.NativeDevice{Platform: "android", PushToken: "tok", SecretHash: "h2"}))

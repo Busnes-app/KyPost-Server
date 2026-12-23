@@ -578,7 +578,7 @@ func TestLocalPreSortPollerExactOnceSelfHostedHostedAndMuted(t *testing.T) {
 			t.Cleanup(mailbox.InstallLocalSorter(p.SortLocalIncoming))
 
 			// Configure recipient pull-mode device so push dispatches are recorded deterministically.
-			if err := uc.store.UpsertNativeDevice(state.NativeDevice{DeviceID: "phone", Platform: "android", PushToken: "synthetic"}); err != nil {
+			if err := uc.store.UpsertNativeDevice(state.NativeDevice{DeviceID: "phone", Platform: "android", PushToken: "synthetic", SSOSubject: "alice-sub", SSOIssuedAt: time.Now().Unix()}); err != nil {
 				t.Fatal(err)
 			}
 			if err := uc.store.SetNativeDeliveryMode(state.DeliveryModePull); err != nil {

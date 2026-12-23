@@ -1727,23 +1727,26 @@ a delivery without moving a 1 to 0. New mail could then use a key that phone doe
 Android sign-in is on when `KY_ANDROID_ASSETLINKS_JSON` names a KyPost package, iPhone sign-in when
 `KY_APPLE_APP_ID` is set.
 
-While native sign-in is on, the start check enforces this. `KY_ANDROID_ASSETLINKS_JSON` and
-`KY_APPLE_APP_ID` are in the replica configuration record together with the column's name. A server
-from before the column, with the same setting, therefore refuses to start beside a newer one, and a
-newer one refuses to start beside it. The error names the setting:
-`this replica's shared settings differ from the deployment's: KY_ANDROID_ASSETLINKS_JSON`.
+The start check enforces this. While `KY_ANDROID_ASSETLINKS_JSON` or `KY_APPLE_APP_ID` is set, the
+recorded value of `SERVER_BASE_URL` also carries the column's name. Every version compares that
+value. So a server from before the column, with or without the setting, refuses to start beside
+one with sign-in on, and that one refuses to start beside it. The error is:
+`this replica's shared settings differ from the deployment's: SERVER_BASE_URL`.
 
+- **Switching sign-in on for the first time is not a rolling change,** and neither is switching it
+  off. The first replica with the change refuses to start; the others go on working. Stop every
+  replica, run [`accept-replica-config`](RUNNING.md) once with the new setting, then start them.
+  After that a replica without the setting refuses to start too. Adding the second platform to
+  the first can be rolling: every replica already knows the column.
 - **Updating to this version with either setting in place** needs every old replica stopped. A rolling
   update stops at the first new replica, which refuses to start; the old ones go on working. Stop
   every replica, run [`accept-replica-config`](RUNNING.md) once with the new image, then start them.
   This is needed once, not for later updates.
-- **Updating with neither setting in place** can be rolling as before. If one was in place earlier,
-  switching it on again needs the same `accept-replica-config` step.
-- **Before switching it on,** check two things the start check cannot see. Every running replica must
-  already have an image with the column: an older one *without* the setting is not refused. And the
-  column must be there: see [Commands](#commands-for-native_signin).
-- **Before a rollback** to a version without the column, switch it off on every replica. A rollback with
-  the setting in place refuses to start; do not accept the record with the older image.
+- **Updating with neither setting in place** can be rolling as before.
+- **Before switching it on,** check what the start check cannot see: the column must be there. See
+  [Commands](#commands-for-native_signin).
+- **Before a rollback** to a version without the column, switch it off as above. A rollback with it on
+  refuses to start; do not accept the record with the older image.
 - **After any time in which both versions ran,** or a rollback, stop the older servers and run the
   repair below once before switching it on again. The phones then count until a browser delivers the
   keys to them, or they sign in again.
