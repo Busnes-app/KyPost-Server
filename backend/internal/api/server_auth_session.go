@@ -642,10 +642,10 @@ func (s *Server) handleCaptchaConfig(w http.ResponseWriter, r *http.Request) {
 // no CORS headers, so a cross-origin page can trigger this GET but never read
 // the token; possession of the session cookie remains the only way to obtain it.
 func (s *Server) handleCSRFToken(w http.ResponseWriter, r *http.Request) {
-	if _, ok, err := s.currentUser(r); err != nil {
+	if _, ok, err := s.currentUser(r); err != nil && !errors.Is(err, errPaused) { // paused: for signing out (withAuth)
 		writeSessionError(w, err)
 		return
-	} else if !ok {
+	} else if err == nil && !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
@@ -1044,6 +1044,17 @@ func (s *Server) revokeUserSessions(userID, keepToken string) error {
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	var detail meDetail
 	ac, ok, err := s.currentUser(r.WithContext(withMeDetail(r.Context(), &detail)))
+	if errors.Is(err, errPaused) {
+		// The page names the session when it signs out (postSignOut).
+		answer := pausedAnswer()
+		if token := currentSessionToken(r); token != "" {
+			if sess, _, live := s.sessionOf(r); live {
+				answer["userId"], answer["sessionMark"] = sess.UserID, sessionMark(token)
+			}
+		}
+		writeJSON(w, http.StatusForbidden, answer)
+		return
+	}
 	if err != nil {
 		writeSessionError(w, err)
 		return

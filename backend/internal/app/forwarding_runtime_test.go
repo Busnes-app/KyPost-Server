@@ -189,6 +189,20 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 				}
 			}
 			checkLocal(tc.keep || tc.scan != ingress.ScanClean || tc.redirect != "")
+			if tc.send { // while its owner is paused nothing goes out, and the job stays
+				if _, err := r.accounts.SetPaused(u.ID, true); err != nil {
+					t.Fatal(err)
+				}
+				if err := r.dispatchForwards(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if jobs, err := r.holding.ReadyForwardAttempts(ctx); err != nil || len(jobs) != 1 || len(observed) != 0 {
+					t.Fatalf("paused owner: %d jobs left, %d sent (%v)", len(jobs), len(observed), err)
+				}
+				if _, err := r.accounts.SetPaused(u.ID, false); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := r.dispatchForwards(ctx); err != nil {
 				t.Fatal(err)
 			}

@@ -60,13 +60,19 @@ Turning this app off for an organisation, or for everyone, is not a deactivation
 says so for each person (`ky_reason: "org_not_active"`), and KyPost pauses them:
 
 - **Refused everywhere** with `403 org_not_active`: the web app, phones, AI agents and new
-  sign-ins. They get no notifications. Signing out still works.
+  sign-ins. They get no notifications. Signing out still works, also from the page that says
+  the app is turned off. A phone's pairing code isn't used up, but pairs only once the app is
+  on again.
 - **Nothing ends.** Sessions, phones, agent tokens, addresses and mail stay, and work again
   when the app is turned back on. If the organisation is suspended too, both have to be
   lifted.
 - **New mail waits at its sender** (`451`), also from people on the same server. If the app
   stays off for longer than the sender keeps trying, often a few days, the sender gets a
   bounce. Mail that was accepted before is still stored.
+- **Stored mail is left alone.** Rules, sorting, calendar invitations, out-of-office replies and
+  automatic forwarding wait until the app is on again. Mail that is encrypted while it is stored
+  is sorted at that moment, as always, because its text can't be read afterwards.
+- **Changes in the same update** to their name, addresses or role are applied.
 - **Mail the person sent before** waits in the outbox. Scheduled mail that comes due goes back
   to Drafts; its entry under Scheduled says that sending was paused.
 - **Administrators** see "App turned off" in the user list. Changing the role, password or

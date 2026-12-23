@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -35,7 +36,7 @@ func newPausable(t *testing.T) (*pausable, func(status string)) {
 	alice := provisionMember(t, srv, db, "alice", orgA)
 	p := &pausable{srv: srv, idp: idp, user: alice, revision: 1}
 	p.browser = hostedBrowser(t, srv, idp, "alice", "sid-browser", orgA)
-	storeSubscription(t, srv, p.browser, "https://93.184.216.34/browser", false)
+	storeSubscription(t, srv, p.browser, "https://93.184.216.34/browser")
 	p.phone = signedInPhone(t, srv, idp, "sid-phone")
 	_, p.agent = seedAgentToken(t, srv, alice.ID, state.AgentScopeRead, time.Now())
 	return p, func(status string) { t.Helper(); setOrg(t, db, orgA, status, true, `{}`) }
@@ -106,7 +107,11 @@ func TestAppOffPausesThePerson(t *testing.T) {
 	me.AddCookie(p.browser)
 	rec := httptest.NewRecorder()
 	p.srv.routes().ServeHTTP(rec, me)
-	if rec.Code != http.StatusForbidden || nativeErrorCode(rec) != "org_not_active" {
+	var named struct {
+		UserID string `json:"userId"`
+		Mark   string `json:"sessionMark"`
+	}
+	if rec.Code != http.StatusForbidden || json.Unmarshal(rec.Body.Bytes(), &named) != nil || named.UserID != p.user.ID || named.Mark != sessionMark(p.browser.Value) || nativeErrorCode(rec) != "org_not_active" {
 		t.Errorf("/api/auth/me: %d %s", rec.Code, rec.Body)
 	}
 	claims := hostedClaims(true)
@@ -128,6 +133,13 @@ func TestAppOffStillLetsPeopleSignOut(t *testing.T) {
 	p, _ := newPausable(t)
 	csrf := sessionOfCookie(t, p.srv, p.browser).CSRFToken
 	p.update(t, false, "org_not_active")
+	ask := httptest.NewRequest(http.MethodGet, "/api/auth/csrf", nil)
+	ask.AddCookie(p.browser)
+	token := httptest.NewRecorder()
+	p.srv.routes().ServeHTTP(token, ask)
+	if token.Code != http.StatusOK || !strings.Contains(token.Body.String(), csrf) {
+		t.Fatalf("the sign-out token: %d %s", token.Code, token.Body)
+	}
 	signOut := func(token string) int {
 		r := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
 		r.AddCookie(p.browser)
@@ -315,5 +327,135 @@ func TestAppOffKeepsTheAddress(t *testing.T) {
 		if _, _, err := s.nativeMailAssignment(t.Context(), u2.ID); (err == nil) != (step.want == "active") {
 			t.Fatalf("step %d: mailbox admission %v", i, err)
 		}
+	}
+}
+
+// The update that pauses somebody also says what changed about them: that is kept, and the
+// stored value only for what it leaves out.
+func TestAppOffUsesWhatTheUpdateCarries(t *testing.T) {
+	srv := newDirectoryTestServer(t)
+	revision := 1
+	directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "ev-carry", revision, scimUser("carry", "carry", true)))
+	send := func(active bool, name, mail string, roles []any) (users.User, sso.DirectoryState) {
+		t.Helper()
+		revision++
+		u := scimUser("carry", name, active, roles...)
+		if roles == nil {
+			delete(u, "roles")
+		}
+		if name == "" {
+			delete(u, "userName")
+		}
+		if mail != "" {
+			u["emails"] = []map[string]any{{"value": mail, "primary": true}}
+		}
+		if !active {
+			u["ky_reason"] = "org_not_active"
+		}
+		directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.updated", fmt.Sprint("ev-carry-", revision), revision, u))
+		got, err := srv.users.GetBySSOSub("carry")
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, _, err := srv.ssoLifecycle.Directory("https://idp.example", "carry")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got, d
+	}
+	none, admin := []any{}, []any{"kypost.admin"}
+	before, _ := send(true, "carry", "carry@example.test", none)
+	for _, step := range []struct {
+		name, user, mail string
+		roles            []any // nil: left out
+		role             users.Role
+		wantUser, addr   string
+	}{
+		{"nothing changed", "carry", "carry@example.test", none, users.RoleUser, "carry", "carry@example.test"},
+		{"promoted", "carry", "carry@example.test", admin, users.RoleAdmin, "carry", "carry@example.test"},
+		{"left out", "", "", nil, users.RoleAdmin, "carry", "carry@example.test"},
+		{"demoted, new name and address", "carry2", "new@example.test", none, users.RoleUser, "carry2", "new@example.test"},
+		{"addresses left out", "carry2", "", none, users.RoleUser, "carry2", "new@example.test"},
+	} {
+		u, d := send(false, step.user, step.mail, step.roles)
+		if !u.Active || !u.Paused || u.Role != step.role {
+			t.Fatalf("%s: active %v paused %v role %s, want paused as %s", step.name, u.Active, u.Paused, u.Role, step.role)
+		}
+		if !d.Active || d.Revision != int64(revision) || d.Resource.UserName != step.wantUser || d.Resource.Email() != step.addr || sso.HasAdminRole(d.Resource.Roles) != (step.role == users.RoleAdmin) {
+			t.Fatalf("%s: directory %+v %+v", step.name, d, d.Resource)
+		}
+		if same := u.CredentialGeneration == before.CredentialGeneration; same != (step.name == "nothing changed") {
+			t.Fatalf("%s: sign-ins kept %v", step.name, same) // a changed role ends them, as in any other update
+		}
+	}
+	if u, _ := send(true, "carry2", "new@example.test", none); u.Paused || u.Role != users.RoleUser {
+		t.Fatalf("on again: %+v", u)
+	}
+}
+
+// The last administrator is kept out with everybody else; the role is decided when the app is
+// on again, where taking it is refused as ever.
+func TestAppOffPausesTheLastAdministrator(t *testing.T) {
+	srv := newDirectoryTestServer(t)
+	directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "ev-boss", 1, scimUser("boss", "boss", true, "kypost.admin")))
+	boss, err := srv.users.GetBySSOSub("boss")
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, err := srv.users.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range all {
+		if u.ID != boss.ID && u.Role == users.RoleAdmin && u.Active {
+			if _, err := srv.users.Deactivate(u.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	off := scimUser("boss", "boss", false)
+	off["ky_reason"] = "org_not_active"
+	directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.updated", "ev-boss-off", 2, off))
+	if got, _ := srv.users.Get(boss.ID); !got.Paused || got.Role != users.RoleAdmin {
+		t.Fatalf("paused %v role %s", got.Paused, got.Role)
+	}
+	if rec := postDirectory(t, srv, testSyncKey, "user.updated", "ev-boss-on", 3, scimUser("boss", "boss", true)); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("demoting the last administrator: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// A QR code from before the pause doesn't pair a phone during it, and isn't used up either.
+func TestAppOffKeepsAPairingCodeForLater(t *testing.T) {
+	srv, u := newPendingServer(t)
+	mint := deviceGrantCall(t, srv, u.ID, http.MethodPost, "/api/notifications/pairing", pairingStepUpBody(t, srv, u.ID))
+	var pairing struct {
+		SubscriberID string `json:"subscriberId"`
+		Token        string `json:"pairingToken"`
+	}
+	if mint.Code != http.StatusOK || json.Unmarshal(mint.Body.Bytes(), &pairing) != nil {
+		t.Fatalf("mint: %d %s", mint.Code, mint.Body)
+	}
+	pause := func(on bool) {
+		t.Helper()
+		if _, err := srv.users.SetPaused(u.ID, on); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pause(true)
+	if rec, _ := registerToken(t, srv, pairing.SubscriberID, pairing.Token, "phone-off"); rec.Code != http.StatusForbidden || nativeErrorCode(rec) != "org_not_active" {
+		t.Fatalf("while off: %d %s", rec.Code, rec.Body)
+	}
+	if rec, _ := registerToken(t, srv, pairing.SubscriberID, pairing.Token+"x", "phone-off"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("a wrong code learns nothing: %d %s", rec.Code, rec.Body)
+	}
+	pause(false)
+	if ids := pendingIDs(t, srv, u.ID); len(ids) != 0 {
+		t.Fatalf("a phone was registered while off: %v", ids)
+	}
+	if rec, _ := registerToken(t, srv, pairing.SubscriberID, pairing.Token, "phone-on"); rec.Code != http.StatusAccepted {
+		t.Fatalf("on again: %d %s", rec.Code, rec.Body)
+	}
+	if rec, _ := registerToken(t, srv, pairing.SubscriberID, pairing.Token, "phone-twice"); rec.Code != http.StatusConflict {
+		t.Fatalf("used twice: %d %s", rec.Code, rec.Body)
 	}
 }

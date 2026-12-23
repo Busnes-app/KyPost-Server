@@ -101,6 +101,8 @@ export function App() {
   // The session lookup got no answer, a 5xx or a 429: not signed out, unavailable.
   // "off": this app is turned off for the person's organisation; nothing of theirs has ended.
   const [unavailable, setUnavailable] = useState<"" | "down" | "off">("");
+  // While it is off: the session /api/auth/me named, for signing out; none without a session.
+  const [offSession, setOffSession] = useState<{ userId: string; mark: string } | null>(null);
   // A sign-out under way or not confirmed (app/signOut.ts), or refused because
   // this browser signed in again since: each replaces the whole app.
   const [signOutState, setSignOutState] = useState<"" | SignOutScreen>("");
@@ -261,6 +263,14 @@ export function App() {
       // says now: a sign-in form here could never sign in (every request but
       // /me is refused until a reload), and it would hide the text on screen.
       if (sessionMovedNow()) return false;
+      const refusal = e instanceof HttpError && e.status === 403 ? (e.body as { code?: string; userId?: string; sessionMark?: string } | null) : null;
+      const off = refusal?.code === "org_not_active";
+      const offMark = (off && refusal?.sessionMark) || "";
+      // The app is off, and the session it names is the one being signed out: finish that.
+      if (offMark && signOutFlags().includes(offMark)) {
+        await signOutNow(refusal?.userId ?? "", offMark);
+        return false;
+      }
       // With a sign-out unfinished, only a definite "signed out" (a 200 saying
       // so, above) ends it: KyPost answers /me with no error status of its own,
       // so a 401, 403 or 404 here comes from something in front of it.
@@ -268,7 +278,8 @@ export function App() {
         setSignOutState("notYet");
         return false;
       }
-      if (e instanceof HttpError && e.status === 403 && (e.body as { code?: string } | null)?.code === "org_not_active") {
+      if (off) {
+        setOffSession(offMark ? { userId: refusal?.userId ?? "", mark: offMark } : null);
         setUnavailable("off");
         return true;
       }
@@ -514,6 +525,7 @@ export function App() {
       return;
     }
     setSignOutState("");
+    setUnavailable("");
     authCall.current++; // a /me answer still on its way is about the account signed out
     chooseMailbox("");
     setMailboxNotice("");
@@ -806,6 +818,11 @@ export function App() {
             <button type="button" className="ky-auth-submit" aria-disabled={retrying} onClick={() => void retryAuth()}>
               {retrying ? "Trying…" : "Try again"}
             </button>
+            {unavailable === "off" && offSession && (
+              <button type="button" className="button secondary" onClick={() => void signOutNow(offSession.userId, offSession.mark)}>
+                Sign out
+              </button>
+            )}
             <p role="status">{stillUnavailable ? (unavailable === "off" ? "Still turned off." : "Still unavailable.") : ""}</p>
           </div>
         </div>

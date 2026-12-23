@@ -239,6 +239,9 @@ func (uc userCtx) kycalBody() map[string]any {
 // or KyCalendar can't take it now. An end-to-end encrypted KyCalendar never gets plaintext.
 func (p *Poller) deliverInbound(ctx context.Context, uc userCtx, item kycalendar.DeferredItem) {
 	key, answer := p.askInboxKey(ctx, uc)
+	if !p.mayAct(uc.id) { // paused while KyCalendar was asked: held for later
+		answer = inboxRetry
+	}
 	switch answer {
 	case inboxNoUser:
 		return
@@ -336,6 +339,12 @@ func (p *Poller) processDeferred(ctx context.Context, uc userCtx) {
 		key, answer := p.askInboxKey(ctx, uc)
 	deliver:
 		for _, item := range live {
+			if !p.mayAct(uc.id) {
+				if _, err := d.MarkDue(); err != nil {
+					p.log.Error("kycalendar held invitations not marked due", "user_id", uc.id)
+				}
+				break
+			}
 			switch {
 			case item.ICS == nil:
 				// Unreadable (the server key changed since the hold): kept, so at the
@@ -526,7 +535,16 @@ func (p *Poller) retryForwards(ctx context.Context, uc userCtx) {
 	})
 	p.itip.mu.Unlock()
 	p.dropForwards(dropped, "expired")
-	for _, f := range mine {
+	for i, f := range mine {
+		if !p.mayAct(uc.id) {
+			p.itip.mu.Lock()
+			for _, f := range mine[i:] {
+				p.itip.pending = append(p.itip.pending, f)
+				p.itip.bytes += f.size
+			}
+			p.itip.mu.Unlock()
+			return
+		}
 		if f.identity != identity {
 			p.dropForwards([]pendingForward{f}, "relinked")
 			continue

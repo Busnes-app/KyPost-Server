@@ -308,13 +308,7 @@ func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 // directory subject lock is already held on r.Context().
 func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, settings sso.SSOSettings, event syncauth.Event, u sso.DirectoryUser, body []byte, revision int64, paused bool) (string, bool) {
 	status, err := s.ssoLifecycle.ApplyDirectoryUserHeld(r.Context(), settings.IssuerURL, event, u, sso.EventDigest(event.Type, body), func(ctx context.Context) (bool, error) {
-		var fence bool
-		var err error
-		if paused {
-			err = s.pauseAccount(settings.IssuerURL, u.ID)
-		} else {
-			fence, err = s.applyDirectoryUserContext(ctx, settings.IssuerURL, u)
-		}
+		fence, err := s.applyDirectoryUserContext(ctx, settings.IssuerURL, u, paused)
 		if err != nil || event.Type != "user.mfa_reset" {
 			return fence, err
 		}
@@ -423,8 +417,9 @@ var errIssuerConflict = errors.New("directory event refused: the subject's accou
 // applyDirectoryUser makes the local account match u, and reports whether
 // the change invalidates ID tokens issued before it. Nothing here erases
 // data: a disabled or deleted user keeps their mailbox and keys and loses
-// only access.
-func (s *Server) applyDirectoryUserContext(ctx context.Context, issuer string, u sso.DirectoryUser) (bool, error) {
+// only access. paused (pauseEvent) applies the same content to somebody who may not come in
+// for now: refused first, let back in last.
+func (s *Server) applyDirectoryUserContext(ctx context.Context, issuer string, u sso.DirectoryUser, paused bool) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -459,6 +454,14 @@ func (s *Server) applyDirectoryUserContext(ctx context.Context, issuer string, u
 		return true, nil
 	}
 
+	if paused && !existing.Paused {
+		if existing, err = s.users.SetPaused(existing.ID, true); err != nil {
+			status, err := syncErrStatus(err, "failed to pause user")
+			return false, &syncRefusal{status, err}
+		}
+		s.logger.Info("account paused", "user_id", existing.ID)
+	}
+
 	fence := false
 	if existing.Role != role {
 		// A demotion of the last active admin is refused, not swallowed: the
@@ -469,6 +472,10 @@ func (s *Server) applyDirectoryUserContext(ctx context.Context, issuer string, u
 		if role != users.RoleAdmin {
 			if last, err := s.isLastActiveAdmin(existing.ID); err != nil {
 				return false, errors.New("failed to set role")
+			} else if last && paused {
+				// The app going off is not refused for it: they are kept out, and the
+				// role is decided when the app is on again.
+				return false, nil
 			} else if last {
 				status, err := syncErrStatus(users.ErrLastActiveAdmin, "failed to set role")
 				return false, &syncRefusal{status, err}
@@ -496,7 +503,7 @@ func (s *Server) applyDirectoryUserContext(ctx context.Context, issuer string, u
 			}
 			return false, &syncRefusal{http.StatusInternalServerError, errors.New("failed to reactivate user")}
 		}
-	} else if existing.Paused {
+	} else if existing.Paused && !paused {
 		// Nothing was ended, so nothing is owed: the kept sign-ins work again.
 		if _, err := s.users.SetPaused(existing.ID, false); err != nil {
 			status, err := syncErrStatus(err, "failed to resume user")
@@ -509,8 +516,11 @@ func (s *Server) applyDirectoryUserContext(ctx context.Context, issuer string, u
 
 // pauseEvent reports whether a verified event only turns this app off for the person's
 // organisation or for everyone (ky_reason org_not_active) and there is somebody to pause. It
-// then makes u what the directory last said about them, at the event's revision: they keep
-// their role and addresses, so accepted mail is still stored and receiving can answer "later".
+// then makes u the person's active state at the event's revision, so accepted mail is still
+// stored and receiving can answer "later": what the event says about name, addresses and
+// roles, and the stored value for each it leaves out. KyIdentity always states the roles, and
+// leaves out addresses only when there are none; an event cannot say which of the two it is,
+// so the stored ones stay until the next active update.
 // Any other reason, or none, is somebody's own access ending. So is a pause for somebody whose
 // access has ended already or was never set up. The subject lock is held.
 func (s *Server) pauseEvent(issuer, eventType string, u *sso.DirectoryUser, body []byte) (bool, error) {
@@ -531,23 +541,17 @@ func (s *Server) pauseEvent(issuer, eventType string, u *sso.DirectoryUser, body
 	if err != nil || !known || !d.Active || d.Resource == nil {
 		return false, err
 	}
-	version := u.Meta.Version
-	*u = *d.Resource
-	u.Meta.Version = version
+	u.Active = d.Resource.Active
+	if u.UserName == "" {
+		u.UserName = d.Resource.UserName
+	}
+	if len(u.Emails) == 0 {
+		u.Emails = d.Resource.Emails
+	}
+	if len(u.Roles) == 0 || string(u.Roles) == "null" {
+		u.Roles = d.Resource.Roles
+	}
 	return true, nil
-}
-
-func (s *Server) pauseAccount(issuer, subject string) error {
-	u, err := s.users.GetBySSOSubIssuer(issuer, subject)
-	if err == nil {
-		_, err = s.users.SetPaused(u.ID, true)
-	}
-	if err != nil {
-		status, err := syncErrStatus(err, "failed to pause user")
-		return &syncRefusal{status, err}
-	}
-	s.logger.Info("account paused", "user_id", u.ID)
-	return nil
 }
 
 // provisionDirectoryUser creates a non-native account, the only kind an

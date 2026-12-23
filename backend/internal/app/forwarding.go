@@ -329,6 +329,12 @@ func (r *receivingRuntime) dispatchForwards(ctx context.Context) error {
 
 func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.ForwardScope) error {
 	p := r.forwarding
+	// Nothing is sent for a paused person: the copy waits until they are back or it expires.
+	if u, err := r.accounts.Get(k.Owner); err != nil && !errors.Is(err, users.ErrNotFound) {
+		return err
+	} else if err == nil && u.Active && u.Paused {
+		return nil
+	}
 	d, err := r.holding.Get(ctx, k.Gateway, k.Delivery)
 	if err != nil {
 		return err
