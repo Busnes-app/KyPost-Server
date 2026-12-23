@@ -7,7 +7,6 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,7 +14,6 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
-	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
 )
 
@@ -404,51 +402,6 @@ func Tombstoned(ctx context.Context, db *sql.DB, hash string) (bool, error) {
 	return n > 0, err
 }
 
-// FenceRestored runs on a restore's staged SQLite tenancy.db, before any Postgres import:
-// the orgs cache predates the backup's end, so it is emptied and every org is unserved
-// until a poll after the restore; finished purges are forgotten, so each deleted org and
-// erased subject is purged again once KyIdentity lists it. Live purges keep their
-// snapshot and resume. Tombstones and the other tables are kept. No staged tenancy.db
-// (every single-tenant capsule) changes nothing.
-func FenceRestored(stateDir string) (err error) {
-	path, err := filepath.Abs(filepath.Join(stateDir, File))
-	if err != nil {
-		return err
-	}
-	if err := dbbackend.SQLiteOnly(path); err != nil {
-		return err
-	}
-	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: path}).String()+"?mode=rw&_txlock=immediate&_pragma=busy_timeout(5000)")
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, db.Close()) }()
-	if err := prepareSQLite(db); err != nil {
-		return err
-	}
-	return ForgetRestored(context.Background(), db)
-}
-
-// ForgetRestored is FenceRestored's change: the org cache (other cells' orgs and the poll
-// watermark too, so nothing is fresh before the first poll), the finished purges and any restore read go.
-func ForgetRestored(ctx context.Context, db *sql.DB) error {
-	for _, table := range []string{"orgs", "foreign_orgs", "org_poll"} {
-		if _, err := db.ExecContext(ctx, `DELETE FROM `+table); err != nil {
-			return err
-		}
-	}
-	if _, err := db.ExecContext(ctx, `DELETE FROM org_purges WHERE done_at IS NOT NULL`); err != nil {
-		return err
-	}
-	_, err := db.ExecContext(ctx, `DELETE FROM restore_reads`)
-	return err
-}
-
 // RecordRestoreRead records that, during the restore hold epoch, a poll of every org from
 // revision 0 and a read of every erased subject both succeeded (K "Delete everything").
 func RecordRestoreRead(ctx context.Context, db *sql.DB, epoch string, now time.Time) error {
@@ -538,7 +491,7 @@ var PurgeCoverage = map[string]string{
 	"groups.json": "directories", "rules.json": "directories", "send_as_aliases.json": "directories",
 	"pgp-discovery.json": "directories", "pgp-discovery-suppressions.json": "directories",
 	"kycalendar-invitations.json": "directories", "kycalendar-flags.json": "directories", "kycalendar-deferred.json": "directories",
-	"incoming-encryption.json": "directories", "mailcache.json": "directories", "native-mailbox.json": "directories",
+	"incoming-encryption.json": "directories", "sealed-backlog-*.json": "directories", "mailcache.json": "directories", "native-mailbox.json": "directories",
 	"outbox-idle": "directories", "mailbox.db": "directories", "pickup": "pickup",
 	// An upload lives only while its job runs; the purge cancels the job, whose own exit
 	// removes the file, and deletes the import_jobs row.

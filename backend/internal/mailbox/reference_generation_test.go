@@ -70,7 +70,7 @@ func TestNativeReferenceGenerationRollbackAndFailure(t *testing.T) {
 	if err := RotateRestoredMessageReferences(path, source); err == nil {
 		t.Fatal("failed write reported success")
 	}
-	current, err := messageReferenceGeneration(s.db)
+	current, err := referenceGenerationOn(s.db, false)
 	must(t, err)
 	if current != old {
 		t.Fatal("failed rotation changed generation")
@@ -101,7 +101,7 @@ func TestNativeReferenceGenerationOlderSchemaAndCorruption(t *testing.T) {
 				_, err := s.db.Exec("DROP TABLE reference_generation; CREATE VIEW reference_generation AS SELECT 1 AS id,'bad' AS token")
 				must(t, err)
 			}
-			generation, readErr := messageReferenceGeneration(s.db)
+			generation, readErr := referenceGenerationOn(s.db, false)
 			if mode == "older" {
 				if readErr != nil || generation != "" {
 					t.Fatal("older metadata is not optional", readErr)

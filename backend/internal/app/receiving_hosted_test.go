@@ -151,7 +151,7 @@ func TestHostedBindOrgStatus(t *testing.T) {
 
 	// The staff org is never gated (K8), whatever the cache says.
 	t.Setenv("KYPOST_TENANCY", config.TenancyMulti)
-	setObjectStorageEnv(t)
+	fakeBucketEnv(t)
 	t.Setenv("KY_CELLS", "test-1")
 	t.Setenv("KYPOST_STAFF_ORG_ID", receivingOrgB)
 	status(receivingOrgB, suitedir.OrgSuspended, false)
@@ -333,7 +333,7 @@ func TestHostedBindArguments(t *testing.T) {
 		t.Fatal("single-tenant bind took a source argument")
 	}
 	t.Setenv("KYPOST_TENANCY", config.TenancyMulti)
-	setObjectStorageEnv(t)
+	fakeBucketEnv(t)
 	t.Setenv("KY_CELLS", "test-1")
 	t.Setenv("KYPOST_STAFF_ORG_ID", tlsStaffOrg)
 	if err := checkReceivingArgs(bind); err != nil {
