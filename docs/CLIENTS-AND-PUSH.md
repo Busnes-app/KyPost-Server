@@ -191,6 +191,19 @@ Self-hosters need no Firebase account and no Apple Developer account. You never 
 
 Relay operators deploy both Workers and can still mint keys by hand. See [`worker/README.md`](../worker/README.md) and [`worker-apns/README.md`](../worker-apns/README.md) for setup, secrets, and key management.
 
+### The phone a push is for
+
+An Android push through Firebase carries `deviceId` in its `data`: the opaque ID
+the phone got when it was paired. Firebase can deliver a push after the phone was
+paired with another account, where it has another ID, and the app drops one that
+doesn't name its own. A push without the field is shown, so older servers keep
+working.
+
+Firebase takes at most 4096 bytes of `data`. When the ID and a long preview exceed
+that, the server shortens the preview (sender, subject, keywords, browser name),
+and sends the push without one if it still doesn't fit. App Pull has the whole
+preview. App Pull, UnifiedPush and Apple pushes don't carry the ID.
+
 ## Direct FCM (hosted)
 
 The hosted install sends Android pushes to Firebase itself, so push never goes
@@ -205,7 +218,7 @@ account in the Firebase project the app is built against.
 - `PUSH_RELAY_URL` must then be empty: the server refuses to start with both.
   iPhone and Mac pushes still go through `APNS_RELAY_URL` when it is set.
 - The server sends what the relay sends: a data-only, high-priority FCM v1
-  message with the same `data`. Each replica signs an RS256 token request with
+  message with the same `data`, the phone's `deviceId` included. Each replica signs an RS256 token request with
   the messaging scope only and caches the access token until five minutes before
   it expires. A `404 UNREGISTERED` from FCM removes the device, as the relay's
   `410` does.
