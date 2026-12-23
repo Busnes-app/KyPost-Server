@@ -76,6 +76,7 @@ section 10.
 | Address (mailbox, kind, state, generation) | per address | `addresses` | ledger `addresses` |
 | Address history `(mailbox, generation)` | per address, append-only | `address_history` | ledger `history` |
 | Owner of a shared mailbox that passed on (`handover:<mailbox ID>` = `["issuer","subject"]`) | per such mailbox, few | `meta` | none: it is the founder in the mailbox record |
+| Shared mailbox kept for its members while its owner is disabled or paused (`kept:<mailbox ID>` = `open` or `paused`) | per such mailbox, few | `meta` | none |
 | Directory replay events | windowed by time (5 min, `syncauth.DefaultWindow`) | `directory_events` | lifecycle `events` |
 | Logouts, spent sign-on `jti`s | windowed by retention | `logouts`, `sign_ons` | lifecycle |
 | Release floors, recovery floors, repair barriers | per subject, present only around a restore | `release_floors`, `recovery_floors`, `recovery_barriers` | lifecycle |

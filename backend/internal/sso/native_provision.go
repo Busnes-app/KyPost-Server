@@ -46,6 +46,8 @@ type NativeAssignment struct {
 	// its founder, whom its storage is bound to; UserID is who owns it now.
 	extra bool
 	user  string
+	// Kept is the extra mailbox's nativeLedgerMailbox.Kept.
+	Kept string `json:"-"`
 }
 
 // UserID is the owning account's ID (the primary mailbox ID).
@@ -110,6 +112,9 @@ type nativeLedgerMailbox struct {
 	// HandedTo is the key of the account that owns a handed-over extra mailbox now, ""
 	// while its founder (Owner) does. Only the v3 store records it.
 	HandedTo string `json:"handedTo,omitempty"`
+	// Kept is MembersOpen or MembersPaused while an extra mailbox is there for its members
+	// although its owner cannot use it, else "" (mailbox_handover.go).
+	Kept string `json:"kept,omitempty"`
 }
 
 type nativeLedgerAddress struct {
@@ -225,7 +230,8 @@ func validateNativeLedger(l nativeLedger) (nativeAssignments, int, error) {
 	// above gave every account ID its own primary mailbox).
 	for id, m := range l.Mailboxes {
 		key := directoryKey(m.Owner.Issuer, m.Owner.Subject)
-		if _, owned := l.Accounts[m.account()]; m.HandedTo != "" && (!owned || m.Kind != "extra" || m.HandedTo == key) {
+		if _, owned := l.Accounts[m.account()]; m.HandedTo != "" && (!owned || m.Kind != "extra" || m.HandedTo == key) ||
+			m.Kept != "" && (m.Kind != "extra" || m.Kept != MembersOpen && m.Kept != MembersPaused) {
 			return nativeAssignments{}, 2, ErrNativeProvisioning
 		}
 		if a, ok := l.Accounts[key]; ok && a.PrimaryMailbox == id && m.Kind == "primary" {
@@ -270,7 +276,7 @@ func (f nativeAssignments) mailboxStorage(id string) (NativeAssignment, nativeLe
 	a.user = a.Owner.Mailbox
 	a.Owner = mailbox.Owner{Issuer: m.Owner.Issuer, Subject: m.Owner.Subject, Mailbox: id}
 	a.StateRoot, a.Limits, a.Source, a.extra = m.StateRoot, m.Limits, m.Source, true
-	a.Address = ""
+	a.Kept, a.Address = m.Kept, ""
 	return a, m, true
 }
 
@@ -495,7 +501,8 @@ func deactivateRoutes(root string, inactive map[string]int64) error {
 }
 
 // syncAddressStates is the level-triggered desired-state rule: active iff the
-// owner is active, has no administrator role (or is legacyMixedUse) and the
+// owner is active, has no administrator role (or is legacyMixedUse), or the
+// mailbox is kept open for its members (Kept), and the
 // domain is configured, not retired; reserved stays reserved. Every change
 // bumps the generation. It returns each non-active address's generation.
 // The v3 backend writes only the rows this changes, and only their routes
@@ -543,6 +550,9 @@ func (l nativeLedger) desiredActive(address, mailboxID string, directory map[str
 	_, configured := domains.Domains[AddressDomain(address)]
 	// An extra mailbox routes only once prepared and while not disabled.
 	enabled := m.Kind != "extra" || m.State == "active" && m.Source != ""
+	if m.Kept != "" {
+		return configured && enabled // whoever owns it (passOn)
+	}
 	return configured && enabled && d.Active && d.Resource != nil && (!HasAdminRole(d.Resource.Roles) || l.Accounts[key].LegacyMixedUse)
 }
 

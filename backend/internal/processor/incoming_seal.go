@@ -63,8 +63,11 @@ func sealTo(ctx context.Context, u users.User, raw []byte, devices func(id strin
 			return nil, nil, errNoIncomingKey
 		}
 	}
+	// A shared mailbox gets mail for its members while its owner is disabled. It is sealed to
+	// the owner too: they find it when they are back, and it never rests unencrypted because
+	// no member has a key yet.
 	recipients := members
-	if usableIncomingKey(u) == nil && (len(members) == 0 || pgpmail.EncryptsStrongly(u.PGPPublicKey)) {
+	if incomingKeyUsable(u) == nil && (len(members) == 0 || pgpmail.EncryptsStrongly(u.PGPPublicKey)) {
 		recipients = append([]users.User{u}, members...)
 	}
 	if len(recipients) == 0 {

@@ -244,6 +244,9 @@ func (r authorityRows) ledgerRows(l nativeLedger) {
 		if m.HandedTo != "" {
 			r.add("meta", handoverRow(id, m.HandedTo)...)
 		}
+		if m.Kept != "" {
+			r.add("meta", keptPrefix+id, m.Kept)
+		}
 		r.add("mailboxes", id, m.Owner.Issuer, m.Owner.Subject, m.Kind, m.State, m.StateRoot, m.Limits.MessageBytes, m.Limits.PayloadBytes, int64(m.Limits.Records), m.Source)
 	}
 	for key, a := range l.Accounts {
@@ -324,11 +327,11 @@ func (r authorityRows) decode() (lifecycleFile, *nativeLedger, error) {
 		meta[d.str(row[0])] = d.str(row[1])
 	}
 	change, changeErr := strconv.ParseInt(meta["change"], 10, 64)
-	handed, err := handovers(r["meta"])
+	handed, kept, err := handovers(r["meta"])
 	if err != nil {
 		return life, nil, err
 	}
-	if len(meta) != 3+len(handed) || meta["format"] != "3" || meta["initialized"] != "0" && meta["initialized"] != "1" || changeErr != nil || change < 0 {
+	if len(meta) != 3+len(handed)+len(kept) || meta["format"] != "3" || meta["initialized"] != "0" && meta["initialized"] != "1" || changeErr != nil || change < 0 {
 		return life, nil, ErrNativeMigration
 	}
 	life.NativeProvisioningInitialized = meta["initialized"] == "1"
@@ -372,7 +375,7 @@ func (r authorityRows) decode() (lifecycleFile, *nativeLedger, error) {
 		}
 		d.json(row[1], dst)
 	}
-	if len(r["mailboxes"])+len(r["accounts"])+len(r["addresses"])+len(r["address_history"])+len(r["routes_pending"])+len(handed) == 0 && !life.NativeProvisioningInitialized {
+	if len(r["mailboxes"])+len(r["accounts"])+len(r["addresses"])+len(r["address_history"])+len(r["routes_pending"])+len(handed)+len(kept) == 0 && !life.NativeProvisioningInitialized {
 		return life, nil, d.err
 	}
 	if !life.NativeProvisioningInitialized {
@@ -384,12 +387,13 @@ func (r authorityRows) decode() (lifecycleFile, *nativeLedger, error) {
 		m.Owner.Issuer, m.Owner.Subject = d.str(row[1]), d.str(row[2])
 		m.Limits.MessageBytes, m.Limits.PayloadBytes, m.Limits.Records = d.int(row[6]), d.int(row[7]), int(d.int(row[8]))
 		id := d.str(row[0])
-		m.HandedTo = handed[id]
+		m.HandedTo, m.Kept = handed[id], kept[id]
 		delete(handed, id)
+		delete(kept, id)
 		l.Mailboxes[id] = m
 	}
-	if len(r["mailboxes"]) > 0 && len(handed) > 0 {
-		return life, nil, ErrNativeProvisioning // a hand-over of no mailbox
+	if len(r["mailboxes"]) > 0 && len(handed)+len(kept) > 0 {
+		return life, nil, ErrNativeProvisioning // a row about no mailbox
 	}
 	for _, row := range r["accounts"] {
 		l.Accounts[directoryKey(d.str(row[0]), d.str(row[1]))] = nativeLedgerAccount{Revision: d.int(row[2]), Digest: d.str(row[3]), DesiredActive: d.bool(row[4]), Status: d.str(row[5]), Failure: d.str(row[6]), PrimaryMailbox: d.str(row[7]), LegacyMixedUse: d.bool(row[8])}

@@ -824,11 +824,11 @@ func (t *sqliteTx) Mailbox(id string) (NativeAssignment, nativeLedgerMailbox, bo
 	if d.err != nil {
 		return NativeAssignment{}, nativeLedgerMailbox{}, false, d.err
 	}
-	handed, err := handovers(t.meta["meta"])
+	handed, kept, err := handovers(t.meta["meta"])
 	if err != nil {
 		return NativeAssignment{}, nativeLedgerMailbox{}, false, err
 	}
-	m.HandedTo = handed[id]
+	m.HandedTo, m.Kept = handed[id], kept[id]
 	issuer, subject, _ := strings.Cut(m.account(), "\x00")
 	a, ok, err := t.Account(issuer, subject)
 	if err != nil || !ok || m.Kind == "primary" && a.Owner.Mailbox != id {
@@ -840,6 +840,7 @@ func (t *sqliteTx) Mailbox(id string) (NativeAssignment, nativeLedgerMailbox, bo
 	a.user = a.Owner.Mailbox
 	a.Owner = mailbox.Owner{Issuer: m.Owner.Issuer, Subject: m.Owner.Subject, Mailbox: id}
 	a.StateRoot, a.Limits, a.Source, a.extra = m.StateRoot, m.Limits, m.Source, true
+	a.Kept = m.Kept
 	address, ok, err := t.row("SELECT address FROM addresses WHERE mailbox = ? AND kind = 'primary'", id)
 	if err != nil || !ok {
 		return NativeAssignment{}, m, false, cmp.Or(err, ErrNativeProvisioning) // an extra mailbox has its own primary address
@@ -982,7 +983,7 @@ func (t *sqliteTx) Change() (int64, error) {
 // row now: those handed to it, and those it founded and nobody took over. Every caller has
 // the few hand-overs in the meta rows it already read.
 func (t *sqliteTx) ownedMailboxes(issuer, subject string) (string, []any, error) {
-	handed, err := handovers(t.meta["meta"])
+	handed, _, err := handovers(t.meta["meta"])
 	if err != nil {
 		return "", nil, err
 	}
@@ -1055,7 +1056,7 @@ FROM mailboxes m JOIN accounts a ON a.issuer = m.issuer AND a.subject = m.subjec
 	if initialized, _ := t.Initialized(); !initialized && len(r["mailboxes"]) > 0 {
 		return nil, ErrNativeProvisioning // ledger rows behind an unset flag
 	}
-	handed, err := handovers(t.meta["meta"])
+	handed, _, err := handovers(t.meta["meta"])
 	if err != nil {
 		return nil, err
 	}

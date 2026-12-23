@@ -110,15 +110,20 @@ Amendment of 2026-12-23. A shared mailbox outlives its owner.
 
 - **One rule:** when the owner is deleted or erased in KyIdentity, the mailbox passes to the member
   with the oldest active Mail account.
-- **A disabled owner** (in KyIdentity, or deactivated here) keeps the mailbox, and it is closed
-  until they are enabled. Somebody who is disabled may come back, and an older KyIdentity reports a
-  suspended org the same way, person by person. Staff who don't want to wait save the member list:
-  that gives the mailbox to a member under the rule above. A suspended org or Mail switched off for
-  an org changes no owner.
+- **A disabled owner** (in KyIdentity, or deactivated here) keeps the mailbox, and nothing changes
+  for the members (owner decision of 2026-12-23): they go on reading, and mail to its address goes on
+  arriving, sealed to them and to the owner, who finds it when they are back. The owner themselves
+  can do nothing meanwhile, and nothing goes out from the mailbox. The same holds while Mail is
+  switched off for the owner alone (a pause).
+- **It stays open while one member has access.** While the only ones left are paused, new mail waits
+  at its sender (451) and accepted mail is stored. With nobody left it closes as any other mailbox
+  of a disabled account. So a suspension that an older KyIdentity reports person by person changes
+  no owner and leaves nothing open; a suspended or closed org closes the mailbox in any case.
+- **A paused member** isn't gone, but isn't given a mailbox while somebody else is there.
 - **Members** are native accounts of the owner's org who are not being erased. The administrator
   role gives no preference: it belongs to staff, who have no mailbox.
-- **Nobody to take it:** it waits with its deleted owner, closed, and opens again as soon as a
-  member is enabled, or staff add a member. An erased owner's mailbox passes to a member who is
+- **Nobody to take it:** it waits with its deleted owner and passes on as soon as a member is
+  enabled or un-paused, or staff add a member. An erased owner's mailbox passes to a member who is
   only disabled and waits there. With no member at all it is erased with its owner.
 - **The former owner** stays in the list as an ordinary member, so they can go on reading if they
   come back. That can make the list one longer than the limit.
@@ -129,11 +134,13 @@ Amendment of 2026-12-23. A shared mailbox outlives its owner.
   erasure's final check counts them (`shared_reads`) in every shared mailbox of the org.
 - **What stays the same:** the address and its generation, the mail, routes and the storage's
   identity. All of them are bound to the founder in the ledger row, which never changes.
-  The current owner is one `meta` row, `handover:<mailbox ID>`.
+  The current owner is one `meta` row, `handover:<mailbox ID>`. Whether it is kept for the members is
+  another, `kept:<mailbox ID>`, which every directory event and every change of members decides anew.
 - **Order.** The directory event that ends the access also passes the mailbox on, in one ledger
   write. The audit entry `mailbox.hand_over` "started" (an ID, and the opaque IDs of the mailbox
   and both accounts), the member list, the former owner's read grants and the owner of the
-  mailbox's documents come first. They can be repeated, and if one fails nothing passes on. After
+  mailbox's documents come first. They can be repeated, and if one fails nothing passes on
+  and the mailbox stays open for its members with the owner it had. After
   each org poll `finishHandOvers` writes "completed" under the same ID once the ledger names the
   new owner, and for a day it repeats a hand-over that started and did not happen. A "started"
   without "completed" is one that did not happen. An erasure passes the mailboxes
@@ -142,6 +149,8 @@ Amendment of 2026-12-23. A shared mailbox outlives its owner.
   After a restore nobody can know from the database who was a member last. While the restore hold
   stands, a mailbox without a saved member list therefore stops its owner's erasure, and the log
   names the mailbox, until staff save a list. An empty list means nobody.
+- **What waits for the owner.** Their rules still sort arriving mail. What the poller does later for
+  an account (labels, notifications, mail stored without a key) waits until they are back.
 - **Reading.** Mail sealed to the members opens for the new owner as before. Mail encrypted to the
   former owner alone stays in place, and the web client says "Encrypted for people who no longer
   have access to this mailbox".

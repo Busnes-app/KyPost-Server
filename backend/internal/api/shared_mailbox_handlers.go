@@ -79,9 +79,9 @@ func (s *Server) handleMailboxMembers(w http.ResponseWriter, r *http.Request) {
 			} else if g := body.ReportGrant; g != nil {
 				err = tenancy.SetReportGrant(ctx, s.tenancy, id, g.Actor, *g.Enabled)
 			} else {
-				// Staff saving the members of a mailbox whose owner has no access give it to them.
+				// A mailbox whose owner has no access opens for its first member, or passes to them.
 				if err = tenancy.SetMailboxMembers(ctx, s.tenancy, id, body.Members); err == nil {
-					err = s.ssoLifecycle.HandOverMailboxesHeld(ctx, "", "", id)
+					err = s.ssoLifecycle.HandOverMailboxesHeld(ctx, "", "")
 				}
 			}
 			release()

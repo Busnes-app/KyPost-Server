@@ -152,7 +152,7 @@ func (s *LifecycleStore) PurgeNative(ctx context.Context, owners []PurgeOwner, l
 					return err
 				}
 			}
-			if err := exec("DELETE FROM meta WHERE key = ?", handoverPrefix+id); err != nil {
+			if err := exec("DELETE FROM meta WHERE key IN (?, ?)", handoverPrefix+id, keptPrefix+id); err != nil {
 				return err
 			}
 		}

@@ -80,18 +80,44 @@ func (hx *handoverFixture) join(sub string) users.User {
 func (hx *handoverFixture) event(kind, sub string, active bool) {
 	hx.t.Helper()
 	hx.revision++
-	if w := postDirectory(hx.t, hx.srv, testSyncKey, kind, "ev-"+sub+strconv.Itoa(hx.revision), hx.revision, orgUser(sub, orgA, active)); w.Code != http.StatusOK {
+	if w := postDirectory(hx.t, hx.srv, testSyncKey, kind, "ev-"+sub+"-"+strconv.Itoa(hx.revision), hx.revision, orgUser(sub, orgA, active)); w.Code != http.StatusOK {
 		hx.t.Fatal(kind, sub, w.Code, w.Body)
 	}
 }
 
-// staffPass is what saving the mailbox's member list does for a mailbox that waits.
-func (hx *handoverFixture) staffPass() {
+// pause turns the app off or on for one person as KyIdentity does for an organisation.
+func (hx *handoverFixture) pause(sub string, paused bool) {
 	hx.t.Helper()
-	ctx, release, err := hx.srv.ssoLifecycle.LockDirectoryContext(context.Background())
-	check(hx.orgFixture, err)
-	defer release()
-	check(hx.orgFixture, hx.srv.ssoLifecycle.HandOverMailboxesHeld(ctx, "", "", hx.box))
+	if !paused {
+		hx.event("user.updated", sub, true)
+		return
+	}
+	hx.revision++
+	resource := orgUser(sub, orgA, false)
+	resource["ky_reason"] = sso.LogoutOrgNotActive
+	if w := postDirectory(hx.t, hx.srv, testSyncKey, "user.updated", "ev-"+sub+"-"+strconv.Itoa(hx.revision), hx.revision, resource); w.Code != http.StatusOK {
+		hx.t.Fatal("pause", sub, w.Code, w.Body)
+	}
+	if u, err := hx.srv.users.GetBySSOSub(sub); err != nil || !u.Active || !u.Paused {
+		hx.t.Fatalf("%s is not paused: %+v %v", sub, u, err)
+	}
+}
+
+// kept asserts that the mailbox is still want's, who has no way in, and is there for its
+// members under the address and generation it always had.
+func (hx *handoverFixture) kept(want users.User, as string) {
+	hx.t.Helper()
+	hx.holds(want, false)
+	addresses, err := hx.srv.ssoLifecycle.NativeAddresses()
+	x := addresses[hx.address]
+	a, _, aerr := hx.srv.ssoLifecycle.NativeMailboxAssignment(hx.box)
+	if err != nil || aerr != nil || a.Kept != as || as != "" && (x.State != "active" || x.Generation != hx.generation) {
+		hx.t.Fatalf("kept %q, want %q: %+v %v %v", a.Kept, as, x, err, aerr)
+	}
+	err = hx.srv.ssoLifecycle.WithNativeSharedAccess(context.Background(), hx.srv.stateDir, hx.srv.ssoStore.Load().IssuerURL, hx.srv.users, []string{hx.box}, func(context.Context, map[string]sso.NativeAssignment) error { return nil })
+	if (err == nil) != (as != "") {
+		hx.t.Fatalf("a delivery to the mailbox kept as %q: %v", as, err)
+	}
 }
 
 func (hx *handoverFixture) erase(sub string) {
@@ -252,11 +278,47 @@ func runEraseOwner(t *testing.T, tableMode bool) {
 	}
 }
 
-// TestAClosedOwnersSharedMailboxPassesOn: a deleted owner loses the mailbox at once. A disabled
-// one, in the directory or here, finds it as it was, unless staff gave it away. A former owner
-// who comes back is an ordinary member who can read the earlier mail.
-func TestAClosedOwnersSharedMailboxPassesOn(t *testing.T) {
-	ctx := context.Background()
+// TestADeletedOwnersSharedMailboxPassesOn: at once. A former owner who comes back is an
+// ordinary member who can read the earlier mail.
+func TestADeletedOwnersSharedMailboxPassesOn(t *testing.T) {
+	hx := newHandoverFixture(t, false)
+	owned := hx.deliver("the owner's only")
+	hx.members(hx.a.ID)
+	early := hx.deliver("before")
+	hx.event("user.deleted", "member-a2", false)
+	hx.owner(hx.a.User, true)
+	between := hx.deliver("after")
+	if hx.reads(hx.other.User, early) || !hx.reads(hx.a.User, early) || !hx.reads(hx.a.User, between) {
+		t.Fatal("a closed account reads, or the new owner does not")
+	}
+	// Mail sealed to the former owner alone stays where it is, unreadable for others.
+	if hx.reads(hx.a.User, owned) {
+		t.Fatal("the new owner opened mail encrypted to the former owner alone")
+	}
+	hx.restorable()
+	hx.event("user.updated", "member-a2", true)
+	hx.owner(hx.a.User, true)
+	after := hx.deliver("back")
+	for _, id := range []string{owned, early, after} {
+		if !hx.reads(hx.other.User, id) {
+			t.Fatal("the former owner came back and cannot read", id)
+		}
+	}
+	hx.cannotWrite(hx.other, "the former owner")
+	hx.passed(hx.other.User, hx.a.User)
+}
+
+func (hx *handoverFixture) cannotWrite(m orgMember, who string) {
+	hx.t.Helper()
+	if w := hx.call(m, http.MethodPost, "/api/inbox/folders", `{"mailbox":"x"}`, map[string]string{mailboxHeader: hx.box}); w.Code != http.StatusNotFound {
+		hx.t.Fatal(who, "writes as the owner", w.Code, w.Body)
+	}
+}
+
+// TestADisabledOwnersSharedMailboxStaysOpen: an owner disabled in the directory or here changes
+// nothing for the members. They read, new mail arrives and is theirs to read, and the owner,
+// who can do nothing meanwhile, finds the mailbox as it was.
+func TestADisabledOwnersSharedMailboxStaysOpen(t *testing.T) {
 	here := func(off, on func(*handoverFixture) (users.User, error)) func(*handoverFixture, bool) {
 		return func(hx *handoverFixture, active bool) {
 			set := off
@@ -265,63 +327,104 @@ func TestAClosedOwnersSharedMailboxPassesOn(t *testing.T) {
 			}
 			_, err := set(hx)
 			check(hx.orgFixture, err)
-			hx.srv.passMailboxesOn(ctx)
+			hx.srv.passMailboxesOn(context.Background())
 		}
 	}
 	for name, set := range map[string]func(*handoverFixture, bool){
 		"disabled": func(hx *handoverFixture, active bool) { hx.event("user.updated", "member-a2", active) },
-		"deleted": func(hx *handoverFixture, active bool) {
-			hx.event(map[bool]string{true: "user.updated", false: "user.deleted"}[active], "member-a2", active)
-		},
 		"deactivated here": here(
 			func(hx *handoverFixture) (users.User, error) { return hx.srv.users.Deactivate(hx.other.ID) },
 			func(hx *handoverFixture) (users.User, error) { return hx.srv.users.Reactivate(hx.other.ID) }),
 	} {
 		t.Run(name, func(t *testing.T) {
 			hx := newHandoverFixture(t, false)
-			owned := hx.deliver("the owner's only")
+			late := hx.join("member-a5")
 			hx.members(hx.a.ID)
 			early := hx.deliver("before")
 			set(hx, false)
-			if name != "deleted" {
-				hx.holds(hx.other.User, false)
-				set(hx, true)
-				hx.holds(hx.other.User, true)
-				set(hx, false)
-				hx.holds(hx.other.User, false)
-				if n := len(hx.audited()); n != 0 {
-					t.Fatal("a hand-over began for a disabled owner", n)
-				}
-				hx.staffPass()
+			hx.kept(hx.other.User, sso.MembersOpen)
+			between := hx.deliver("without the owner")
+			if hx.reads(hx.other.User, early) || !hx.reads(hx.a.User, early) || !hx.reads(hx.a.User, between) || hx.reads(late, between) {
+				t.Fatal("the disabled owner reads, or the member does not")
 			}
-			open := hx.holds
-			if name == "deleted" {
-				open = hx.owner
-			}
-			open(hx.a.User, true)
-			between := hx.deliver("while closed")
-			if hx.reads(hx.other.User, early) || !hx.reads(hx.a.User, early) || !hx.reads(hx.a.User, between) {
-				t.Fatal("a closed account reads, or the new owner does not")
-			}
-			// Mail sealed to the former owner alone stays where it is, unreadable for others.
-			if hx.reads(hx.a.User, owned) {
-				t.Fatal("the new owner opened mail encrypted to the former owner alone")
-			}
+			hx.cannotWrite(hx.a, "a member")
+			// With no member who has a key it is the owner's to read, never plain text.
+			_, err := hx.srv.users.ClearPGPIdentity(hx.a.ID, nil)
+			check(hx.orgFixture, err)
+			keyless := hx.deliver("for a member without a key")
+			hx.key(hx.a.User)
 			hx.restorable()
+			// Whoever joins now gets the mail from now on.
+			hx.members(hx.a.ID, late.ID)
+			if next := hx.deliver("for both"); !hx.reads(late, next) || !hx.reads(hx.a.User, next) {
+				t.Fatal("new mail is not the new member's")
+			}
 			set(hx, true)
-			open(hx.a.User, true)
-			after := hx.deliver("back")
-			for _, id := range []string{owned, early, after} {
-				if !hx.reads(hx.other.User, id) {
-					t.Fatal("the former owner came back and cannot read", id)
-				}
+			hx.owner(hx.other.User, true)
+			if !hx.reads(hx.other.User, early) || !hx.reads(hx.other.User, between) || !hx.reads(hx.other.User, keyless) {
+				t.Fatal("the owner came back and cannot read")
 			}
-			if w := hx.call(hx.other, http.MethodPost, "/api/inbox/folders", `{"mailbox":"x"}`, map[string]string{mailboxHeader: hx.box}); w.Code != http.StatusNotFound {
-				t.Fatal("the former owner still writes as the owner", w.Code, w.Body)
+			// It is open for as long as one member is.
+			set(hx, false)
+			hx.event("user.updated", "member-a", false)
+			hx.kept(hx.other.User, sso.MembersOpen)
+			hx.pause("member-a5", true)
+			hx.kept(hx.other.User, sso.MembersPaused)
+			hx.pause("member-a5", false)
+			hx.kept(hx.other.User, sso.MembersOpen)
+			hx.event("user.updated", "member-a5", false)
+			hx.kept(hx.other.User, "")
+			hx.event("user.updated", "member-a5", true)
+			set(hx, true)
+			hx.holds(hx.other.User, true)
+			if n := len(hx.audited()); n != 0 {
+				t.Fatal("a hand-over began for a disabled owner", n)
 			}
-			hx.passed(hx.other.User, hx.a.User)
 		})
 	}
+}
+
+// TestAPauseChangesNoOwner: the app turned off for the owner, or for everybody, ends nobody's
+// access. A paused member isn't given a mailbox while another one is there, and one that
+// waits for them passes on when the app is on again.
+func TestAPauseChangesNoOwner(t *testing.T) {
+	hx := newHandoverFixture(t, false)
+	late := hx.join("member-a5")
+	hx.members(hx.a.ID, late.ID)
+	early := hx.deliver("before")
+	kept := func(as string) {
+		t.Helper()
+		hx.owner(hx.other.User, true) // admission doesn't look at a pause
+		if a, _, err := hx.srv.ssoLifecycle.NativeMailboxAssignment(hx.box); err != nil || a.Kept != as {
+			t.Fatalf("kept %q, want %q: %v", a.Kept, as, err)
+		}
+	}
+	people := []string{"member-a2", "member-a", "member-a5"}
+	hx.pause(people[0], true)
+	kept(sso.MembersOpen)
+	if between := hx.deliver("without the owner"); !hx.reads(hx.a.User, early) || !hx.reads(hx.a.User, between) {
+		t.Fatal("the member lost the paused owner's mailbox")
+	}
+	hx.pause(people[1], true)
+	kept(sso.MembersOpen)
+	hx.pause(people[2], true)
+	kept(sso.MembersPaused)
+	hx.restorable()
+	for _, sub := range people {
+		hx.pause(sub, false)
+	}
+	kept("")
+	if n := len(hx.audited()); n != 0 {
+		t.Fatal("hand-overs began", n)
+	}
+	// The owner is deleted while everybody else is paused: nobody new yet.
+	hx.pause("member-a", true)
+	hx.pause("member-a5", true)
+	hx.event("user.deleted", "member-a2", false)
+	hx.kept(hx.other.User, sso.MembersPaused)
+	hx.pause("member-a5", false)
+	hx.owner(late, true) // the only one there, though not the first
+	hx.passed(hx.other.User, late)
 }
 
 // TestASuspensionPersonByPersonChangesNoOwner: a directory that gives no reason suspends an
@@ -335,6 +438,7 @@ func TestASuspensionPersonByPersonChangesNoOwner(t *testing.T) {
 			hx.event("user.updated", sub, false)
 			hx.srv.passMailboxesOn(context.Background())
 		}
+		hx.kept(hx.other.User, "")
 		hx.owner(hx.other.User, false)
 		for _, sub := range people {
 			hx.event("user.updated", sub, true)
@@ -388,28 +492,49 @@ func TestAClosedOwnersSharedMailboxWaits(t *testing.T) {
 	}
 }
 
-// TestStaffAddAMemberToAWaitingMailbox: the member takes it over at once, and a list that
-// was made against the former owner is refused.
+// TestStaffAddAMemberToAWaitingMailbox: a disabled owner's mailbox opens for the member and
+// stays the owner's. A deleted owner's passes to the member at once, and a list that was made
+// against the former owner is refused.
 func TestStaffAddAMemberToAWaitingMailbox(t *testing.T) {
 	fx, _, staff := staffFixture(t)
-	box, ctx := fx.other.extra, context.Background()
-	if w := postDirectory(t, fx.srv, testSyncKey, "user.updated", "ev-off", 2, orgUser("member-a2", orgA, false)); w.Code != http.StatusOK {
-		t.Fatal(w.Code, w.Body)
+	box, ctx, life := fx.other.extra, context.Background(), fx.srv.ssoLifecycle
+	off := func(kind string, revision int) {
+		t.Helper()
+		if w := postDirectory(t, fx.srv, testSyncKey, kind, "ev-"+kind, revision, orgUser("member-a2", orgA, false)); w.Code != http.StatusOK {
+			t.Fatal(w.Code, w.Body)
+		}
 	}
-	set := func(id string) (int, string) {
-		w := fx.staffCall(staff, "POST", "/api/admin/mailboxes/"+box+"/members", `{"members":["`+id+`"]}`, orgA)
+	set := func(members string) (int, string) {
+		w := fx.staffCall(staff, "POST", "/api/admin/mailboxes/"+box+"/members", `{"members":[`+members+`]}`, orgA)
 		return w.Code, w.Body.String()
 	}
-	if code, body := set(fx.a.ID); code != http.StatusOK || strings.Contains(body, fx.a.ID) || !strings.Contains(body, fx.other.ID) {
+	is := func(owner users.User, kept string) {
+		t.Helper()
+		if a, _, err := life.NativeMailboxAssignment(box); err != nil || a.UserID() != owner.ID || a.Kept != kept {
+			t.Fatalf("owner %q kept %q, want %q %q: %v", a.UserID(), a.Kept, owner.ID, kept, err)
+		}
+	}
+	one := `"` + fx.a.ID + `"`
+	off("user.updated", 2)
+	is(fx.other.User, "")
+	if code, body := set(one); code != http.StatusOK || !strings.Contains(body, fx.a.ID) {
 		t.Fatalf("adding a member: %d %s", code, body)
 	}
-	if owner, err := fx.srv.extraMailboxOwner(box); err != nil || owner != fx.a.ID {
-		t.Fatal("the mailbox still waits", owner, err)
+	is(fx.other.User, sso.MembersOpen)
+	if code, body := set(""); code != http.StatusOK {
+		t.Fatalf("removing the member: %d %s", code, body)
 	}
+	is(fx.other.User, "")
+	off("user.deleted", 3)
+	is(fx.other.User, "")
+	if code, body := set(one); code != http.StatusOK || strings.Contains(body, fx.a.ID) || !strings.Contains(body, fx.other.ID) {
+		t.Fatalf("adding a member: %d %s", code, body)
+	}
+	is(fx.a.User, "")
 	if _, native, err := fx.srv.nativeMailboxAssignment(ctx, fx.a.ID, box); err != nil || !native {
 		t.Fatal("the new owner is not admitted", err)
 	}
-	if code, body := set(fx.a.ID); code != http.StatusBadRequest || !strings.Contains(body, "invalid_member") {
+	if code, body := set(one); code != http.StatusBadRequest || !strings.Contains(body, "invalid_member") {
 		t.Fatalf("the owner as a member: %d %s", code, body)
 	}
 }
@@ -492,7 +617,7 @@ func TestAMemberChangeCannotCrossAHandOver(t *testing.T) {
 	check(fx, err)
 	_, err = fx.srv.users.SetDirectoryDeleted(fx.other.ID)
 	check(fx, err)
-	check(fx, life.HandOverMailboxesHeld(ctx, "", "", ""))
+	check(fx, life.HandOverMailboxesHeld(ctx, "", ""))
 	release()
 	if w := <-answer; w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "owner_changed") {
 		t.Fatal("a list made for the former owner was taken", w.Code, w.Body)
@@ -626,14 +751,14 @@ func TestAHandOverThatStoppedHalfwayIsRepeated(t *testing.T) {
 	_, err = db.Exec(stop)
 	check(hx.orgFixture, err)
 	hx.event("user.deleted", "member-a2", false)
-	hx.owner(hx.other.User, false)
+	hx.kept(hx.other.User, sso.MembersOpen) // meanwhile it is there for the member
 	_, err = db.Exec(undo)
 	check(hx.orgFixture, err)
 	if rows := hx.audited(); len(rows) != 1 || rows[0].Outcome != "started" {
 		t.Fatalf("audit of a hand-over that has not happened: %+v", rows)
 	}
 	check(hx.orgFixture, hx.srv.finishHandOvers(ctx, time.Now().Add(2*handOverRetry)))
-	hx.owner(hx.other.User, false) // given up: only a directory event tries again
+	hx.kept(hx.other.User, sso.MembersOpen) // given up: only a directory event tries again
 	hx.passed(hx.other.User, hx.a.User)
 	if _, native, err := hx.srv.nativeMailboxAssignment(ctx, hx.a.ID, hx.box); err != nil || !native {
 		t.Fatal("the new owner is not admitted", err)

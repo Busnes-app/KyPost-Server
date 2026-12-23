@@ -75,18 +75,19 @@ func (h sharedMailboxes) Members(ctx context.Context, box, owner string) ([]stri
 	return out, nil
 }
 
-func (h sharedMailboxes) Closed(ctx context.Context, userIDs []string) (closed, ended map[string]bool, err error) {
-	closed, ended = make(map[string]bool, len(userIDs)), make(map[string]bool, len(userIDs))
-	for _, id := range userIDs {
-		closed[id], ended[id] = true, true
-	}
-	return closed, ended, h.s.users.WithCurrentUsersByIDs(ctx, userIDs, func(all []users.User) error {
+func (h sharedMailboxes) Standings(ctx context.Context, userIDs []string) (map[string]sso.Standing, error) {
+	out := make(map[string]sso.Standing, len(userIDs))
+	return out, h.s.users.WithCurrentUsersByIDs(ctx, userIDs, func(all []users.User) error {
 		for _, u := range all {
-			if u.Active && !u.SSOLinkRevoked() {
-				delete(closed, u.ID)
-			}
-			if u.Active || !u.DirectoryDeleted {
-				delete(ended, u.ID)
+			switch {
+			case !u.Active && u.DirectoryDeleted:
+				out[u.ID] = sso.StandingEnded
+			case !u.Active || u.SSOLinkRevoked():
+				out[u.ID] = sso.StandingClosed
+			case u.Paused:
+				out[u.ID] = sso.StandingPaused
+			default:
+				out[u.ID] = sso.StandingOpen
 			}
 		}
 		return nil
@@ -226,7 +227,7 @@ func (s *Server) passMailboxesOn(ctx context.Context) {
 	}
 	ctx, release, err := s.ssoLifecycle.LockDirectoryContext(ctx)
 	if err == nil {
-		err = s.ssoLifecycle.HandOverMailboxesHeld(ctx, "", "", "")
+		err = s.ssoLifecycle.HandOverMailboxesHeld(ctx, "", "")
 		release()
 	}
 	if err != nil {
@@ -234,7 +235,8 @@ func (s *Server) passMailboxesOn(ctx context.Context) {
 	}
 }
 
-// dropFromMailboxes takes erased accounts out of the member lists of mailboxes that stay.
+// dropFromMailboxes takes erased accounts out of the member lists of mailboxes that stay. One
+// that was kept for them alone closes.
 func (s *Server) dropFromMailboxes(ctx context.Context, ids []string) error {
 	ctx, release, err := s.ssoLifecycle.LockDirectoryContext(ctx)
 	if err != nil {
@@ -256,7 +258,7 @@ func (s *Server) dropFromMailboxes(ctx context.Context, ids []string) error {
 			}
 		}
 	}
-	return nil
+	return s.ssoLifecycle.HandOverMailboxesHeld(ctx, "", "")
 }
 
 // eachSharedMailbox runs fn on every additional mailbox of org that none of ids owns.

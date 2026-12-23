@@ -512,8 +512,9 @@ KyIdentity primary ([spec](NATIVE_ADDRESSING_V2.md#mailbox-storage)).
   same org membership of an extra mailbox. Members see only messages the seal
   encrypted to them; they cannot change, send from or export the mailbox. Removal
   stops server access on the next request. When the owner is deleted or erased, the
-  mailbox [passes to a member](superpowers/specs/2026-11-29-shared-mailbox-fanout-design.md#when-the-owners-access-ends).
-  A release without this rule refuses a ledger with such a mailbox, so roll back
+  mailbox [passes to a member](superpowers/specs/2026-11-29-shared-mailbox-fanout-design.md#when-the-owners-access-ends);
+  while the owner is only disabled it stays open for the members.
+  A release without this rule refuses a ledger with a mailbox in either state, so roll back
   by restoring the pre-upgrade backup. See [mailbox selection](PLATFORM_BASELINE.md#native-mailbox-selection-additive).
 - **Storage.** `$STATE/mailboxes/<mailboxID>/` with `native-mailbox.json`,
   `mailbox/mailbox.db` and a mail-only `state.db` (processed, decisions,
