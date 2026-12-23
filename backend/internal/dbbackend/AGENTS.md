@@ -35,7 +35,7 @@ Chooses where every store keeps its databases: SQLite files (default) or one Pos
 
 - Add a translator rule only when it is true token by token; otherwise give the statement a Postgres text at its call site.
 - `BackupForTest(t)` returns the restore of the `FreshDatabaseForTest` database: a template copy, or with `KYPOST_TEST_PGBACKREST` a real pgBackRest (`scripts/test-pgbackrest-restore.sh`). `ResetPoolsForTest` with `KYPOST_DATABASE_MIN_CONNS=0` lets a test leave its database before a process that must be alone in it starts (`OnlySession`).
-- `SetURLForTest` and `FreshDatabaseForTest` close the pool of the database the test leaves: a second one would open connections by itself, and `CheckConnections` would take its database for a restored one. Open stores again after a switch (`TestALeftDatabaseOpensNoConnection`).
+- `SetURLForTest` and `FreshDatabaseForTest` close the pools of every other database when they switch to a Postgres one: such a pool would open connections by itself, and `CheckConnections` would take its database for a restored one. Open stores again after such a switch. A switch to SQLite (`""`) closes none, so a store opened before it still works during and after it (`TestALeftDatabaseOpensNoConnection`, `TestASwitchToSQLiteKeepsThePool`).
 - A synctest bubble that reaches Postgres calls `BubblePoolForTest(t)` first, with the bubble's `t`. That gives the bubble its own pool and catalog handle, created and closed inside it. Borrowing from a pool created outside a bubble is a fatal `WaitGroup` error whenever pgxpool opens a connection inside the bubble. Take long fake-time sleeps before the call: the pool's health check ticks in bubble time.
 
 ## Verification

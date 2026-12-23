@@ -158,10 +158,12 @@ func ResetPoolsForTest() {
 
 // SetURLForTest points the process at rawURL ("" for SQLite) until the test ends.
 //
-// It closes the pool of the database it leaves, both ways: a process has one database, and
-// CheckConnections counts on that. A pool that stayed would open connections by itself
-// (EnvMinConns), and the check would take the other database for this one, restored. A store
-// opened before the switch is of no use after it; the first open afterwards makes a new pool.
+// A switch to a Postgres database closes the pools of every other one, both ways: a process
+// has one database, and CheckConnections counts on that. A pool that stayed would open
+// connections by itself (EnvMinConns), and the check would take the other database for this
+// one, restored. A store opened there is of no use afterwards; open it again.
+//
+// A switch to SQLite closes none: no check runs there, and a store opened before it goes on.
 func SetURLForTest(t testing.TB, rawURL string) {
 	t.Helper()
 	if !testing.Testing() {
@@ -172,16 +174,18 @@ func SetURLForTest(t testing.TB, rawURL string) {
 		if catalog != nil {
 			_ = catalog.Close()
 		}
-		var left *pgxpool.Pool
-		if selected != nil && selected.url != s.url {
-			left = pools[selected.url]
-			delete(pools, selected.url)
-			keyHoldSlots.Delete(left)
+		var left []*pgxpool.Pool
+		for u, p := range pools {
+			if s.url != "" && u != s.url {
+				left = append(left, p)
+				delete(pools, u)
+				keyHoldSlots.Delete(p)
+			}
 		}
 		catalog, ready, selected = nil, false, s
 		mu.Unlock()
-		if left != nil {
-			left.Close()
+		for _, p := range left {
+			p.Close()
 		}
 	}
 	mu.Lock()

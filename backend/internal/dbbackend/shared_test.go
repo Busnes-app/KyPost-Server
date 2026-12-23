@@ -804,3 +804,42 @@ func TestALeftDatabaseOpensNoConnection(t *testing.T) {
 		t.Error("the first database does not work after the switch back:", err)
 	}
 }
+
+// A store opened before a visit to SQLite works during and after it. A visit on the way to
+// another database keeps nothing of the first one.
+func TestASwitchToSQLiteKeepsThePool(t *testing.T) {
+	RequirePostgres(t)
+	FreshDatabaseForTest(t)
+	store, err := Open(filepath.Join(t.TempDir(), "state.db"), Options{Kind: "test", DDL: orgRowsDDL, Create: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	mu.Lock()
+	first := pools[selected.url]
+	mu.Unlock()
+	t.Run("sqlite", func(t *testing.T) {
+		SetURLForTest(t, "")
+		if err := store.PingContext(t.Context()); err != nil {
+			t.Error("during the switch:", err)
+		}
+	})
+	if err := store.PingContext(t.Context()); err != nil {
+		t.Error("after the switch back:", err)
+	}
+	t.Run("another", func(t *testing.T) {
+		u, err := url.Parse(current().url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.Path = "/another"
+		SetURLForTest(t, "")
+		if err := first.Ping(t.Context()); err != nil {
+			t.Error("the visit to SQLite closed the pool:", err)
+		}
+		SetURLForTest(t, u.String())
+		if err := first.Ping(t.Context()); err == nil {
+			t.Error("the first database's pool is still open")
+		}
+	})
+}
