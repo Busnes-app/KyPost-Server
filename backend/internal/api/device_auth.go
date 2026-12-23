@@ -195,6 +195,15 @@ func (c *deviceSecretCache) delete(deviceID string) {
 	c.mu.Unlock()
 }
 
+// While the shared list of phones is unfinished, a phone it lacks costs no strike. An address
+// may ask 600 times at once and 20 times a second for as long, on each server: a whole office
+// whose phones all retry every 30 seconds. Past it the answer is 429, wait that long.
+const (
+	deviceUnlistedBurst        = 600
+	deviceUnlistedRefillPerSec = 20
+	deviceUnlistedWait         = 30 * time.Second
+)
+
 // deviceUnknownLockoutKey meters unknown device IDs per client source (IPv6
 // addresses share their /64 budget via limiterAddr). Unknown-ID floods
 // stay isolated from known paired devices behind the same NAT or /64.
@@ -367,6 +376,11 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	unknownKey := s.deviceUnknownLockoutKey(r)
 	unlisted := false
 	failUnknown := func() (string, state.NativeDevice, uint64, bool, time.Duration) {
+		if unlisted { // no strike below, so a limit of its own
+			if ok, _ := s.deviceUnlistedLimiter.allow(s.limiterAddr(r)); !ok {
+				return "", state.NativeDevice{}, 0, false, deviceUnlistedWait
+			}
+		}
 		allowed, wait, strike := s.deviceLockout.tryAttempt(unknownKey)
 		if !allowed {
 			if strike.unavailable {

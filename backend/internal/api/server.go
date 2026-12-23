@@ -465,6 +465,9 @@ type Server struct {
 	deviceRescan *keyedLimiter
 	// trackDevices wakes StartDeviceTracker: the shared list of phones is not complete.
 	trackDevices chan struct{}
+	// deviceUnlistedLimiter limits, per address, the unknown phones that cost no strike
+	// because that list is not complete.
+	deviceUnlistedLimiter *keyedLimiter
 
 	// wkdStore is the single instance-level WKD domain-claim store, injected
 	// once at construction (NewServer) and shared with the poller process —
@@ -660,6 +663,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		nativeExchangeLimiter:    newKeyedLimiter(nativeOIDCRateBurst, nativeOIDCRateRefillPerSec),
 		keyringBindingLimiter:    newKeyedLimiter(keyringBindingRateBurst, keyringBindingRefillPerSec),
 		trackDevices:             make(chan struct{}, 1),
+		deviceUnlistedLimiter:    newKeyedLimiter(deviceUnlistedBurst, deviceUnlistedRefillPerSec),
 		deviceRescan:             newKeyedLimiter(1, 1/deviceRescanInterval.Seconds()),
 		mfaPushLimiter:           newMfaPushLimiter(),
 		sendAsCooldown:           newCooldown(sendAsVerificationCooldownFor),

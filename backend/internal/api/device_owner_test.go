@@ -158,7 +158,7 @@ func TestUnfinishedDeviceListSaysTryAgain(t *testing.T) {
 	}
 	expectPhone(t, b, "listed phone, another account damaged", p, 200, "")
 	expectPhone(t, b, "unknown phone, another account damaged", never, 503, "")
-	onCatalog(t, `UPDATE kypost_catalog.stores SET devices_failing=now()-interval '61 minutes' WHERE schema=?`, schema)
+	onCatalog(t, `UPDATE kypost_catalog.devices_failing SET since=now()-interval '61 minutes' WHERE schema=?`, schema)
 	expectPhone(t, b, "unknown phone, an hour later", never, 401, "")
 	if left, err := dbbackend.TrackDevices(t.Context(), b.usersStateDir(), true); left != 1 || err != nil {
 		t.Fatal("no longer tried:", left, err)
@@ -167,6 +167,48 @@ func TestUnfinishedDeviceListSaysTryAgain(t *testing.T) {
 	onCatalog(t, `ALTER TABLE `+dbbackend.QuoteIdent(schema)+`.damaged RENAME TO native_devices`)
 	if left, err := dbbackend.TrackDevices(t.Context(), b.usersStateDir(), true); left != 0 || err != nil {
 		t.Fatal("repaired:", left, err)
+	}
+}
+
+// An unknown phone that costs no strike, because the list is unfinished, is limited by its
+// address. A listed phone at the same address is not, and neither is another address.
+func TestUnlistedPhonesAreLimitedByAddress(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	a, idp, db := nativeMultiSSOServer(t)
+	alice := provisionMember(t, a, db, "alice", orgA)
+	bob := provisionMember(t, a, db, "bob", orgB)
+	if _, err := a.userStore(bob.ID); err != nil {
+		t.Fatal(err)
+	}
+	listed := signedInPhone(t, a, idp, "sid-1")
+	unlistAccount(t, a, bob.ID)
+	b := anotherServer(t, a, db)
+	now := time.Now()
+	b.deviceUnlistedLimiter.now = func() time.Time { return now }
+	never := phone{"5e0dd0a5-0000-4000-8000-000000000001", "wrong"}
+	ask := func(p phone, addr string) time.Duration {
+		r := deviceRequest(p.id, p.secret)
+		r.RemoteAddr = addr + ":1"
+		_, _, _, wait := b.deviceAuthFromRequest(r)
+		return wait
+	}
+	for range deviceUnlistedBurst {
+		b.deviceUnlistedLimiter.allow("203.0.113.7")
+	}
+	if wait := ask(never, "203.0.113.7"); wait != deviceUnlistedWait {
+		t.Fatalf("over the limit: %v", wait)
+	}
+	if wait := ask(never, "203.0.113.8"); wait != retryAfterKDFBusy {
+		t.Fatalf("another address: %v", wait)
+	}
+	r := deviceRequest(listed.id, listed.secret)
+	r.RemoteAddr = "203.0.113.7:1"
+	if user, _, ok, wait := b.deviceAuthFromRequest(r); !ok || user != alice.ID {
+		t.Fatalf("a listed phone at the same address: %q %v %v", user, ok, wait)
+	}
+	now = now.Add(time.Second)
+	if wait := ask(never, "203.0.113.7"); wait != retryAfterKDFBusy {
+		t.Fatalf("a second later: %v", wait)
 	}
 }
 
