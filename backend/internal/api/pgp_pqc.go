@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/mail"
-	"slices"
 	"strings"
 	"time"
 
@@ -328,51 +328,71 @@ func (s *Server) hasOwnKey(ctx context.Context, u users.User, address string) (b
 	if u.NativeMailboxIssuer == "" {
 		return true, nil
 	}
-	hosted, owner, err := s.keyOwnerOf(ctx, address)
-	return err == nil && (!hosted || owner == u.ID), err // not hosted: a send-as alias elsewhere
+	hosted, owner, err := s.keyOwnerOf(ctx, "", address)
+	return err == nil && (!hosted || owner != nil && owner.ID == u.ID), err // not hosted: a send-as alias elsewhere
 }
 
-// keyOwnerOf is the account whose key address has as its own, for an address in this
-// server's ledger (hosted). A masked, refused or inactive one has none, and neither has a
-// shared mailbox's. It reads the current state on every call.
-func (s *Server) keyOwnerOf(ctx context.Context, address string) (hosted bool, owner string, err error) {
+// keyReadHook is a test seam: called before every read of keyOwnerOf.
+var keyReadHook func(what string)
+
+func keyRead(what string) {
+	if keyReadHook != nil {
+		keyReadHook(what)
+	}
+}
+
+// keyOwnerOf is the active account whose key address has as its own, for an address in
+// this server's ledger (hosted), or nil. Nil is an answer only for this closed list: the
+// address is unknown, disabled, released, masked, refused or a shared mailbox's, or its
+// account is deactivated. (An account not set up yet is returned; it has no key.) Anything
+// else, such as a half-made mailbox or an owner without a record, is an error.
+//
+// It reads the current state on every call. An address without an account costs the same
+// reads as one with: asker's own records are read then, and not used, so the time doesn't
+// tell which of the reasons it is. An empty asker does without that.
+func (s *Server) keyOwnerOf(ctx context.Context, asker, address string) (hosted bool, owner *users.User, err error) {
 	defer func() { s.markRecipientKeysUnread(err) }()
 	if s.ssoLifecycle == nil {
-		return false, "", nil
+		if s.multiTenant() {
+			return false, nil, errors.New("a hosted server without its address ledger")
+		}
+		return false, nil, nil
 	}
-	x, tagged, err := s.ssoLifecycle.NativeAddressForContext(ctx, strings.ToLower(strings.TrimSpace(address)))
-	if err != nil || x.Address == "" {
-		return false, "", err
-	}
-	if x.State != "active" || x.Mailbox == "" {
-		return true, "", nil
-	}
-	box, ok, err := s.ssoLifecycle.NativeMailboxAssignment(x.Mailbox)
-	if err != nil || !ok {
-		return true, "", err
-	}
-	owner = box.UserID()
-	boxes, err := s.ssoLifecycle.NativeMailboxesOf(owner)
+	keyRead("ledger")
+	x, err := s.ssoLifecycle.NativeKeyAddress(ctx, strings.ToLower(strings.TrimSpace(address)))
 	if err != nil {
-		return true, "", err
+		return false, nil, err
 	}
-	i := slices.IndexFunc(boxes, func(m sso.NativeMailbox) bool { return m.ID == x.Mailbox })
-	if i < 0 || boxes[i].Kind == "extra" && (boxes[i].State != "active" || !boxes[i].Prepared) {
-		return true, "", nil
-	}
-	settings, err := config.LoadUserSettings(s.userSettingsPath(owner))
-	if err != nil {
-		return true, "", err
-	}
-	if _, masked := settings.Masked(x.Address); masked || settings.RefusesAddress(x.Address, tagged, time.Now()) {
-		return true, "", nil
-	}
-	if boxes[i].Kind == "extra" && s.multiTenant() { // only a hosted server shares mailboxes
-		if members, err := tenancy.MailboxMembers(ctx, s.tenancy, x.Mailbox); err != nil || len(members) > 0 {
-			return true, "", err
+	held, id := x.State == sso.KeyAddressHeld, x.User
+	if !held {
+		if id = asker; id == "" {
+			return x.State != sso.KeyAddressUnknown, nil, nil
 		}
 	}
-	return true, owner, nil
+	keyRead("settings")
+	settings, settingsErr := config.LoadUserSettingsContext(ctx, s.userSettingsPath(id))
+	keyRead("account")
+	u, userErr := s.users.Get(id)
+	var members []string
+	var membersErr error
+	if s.multiTenant() { // only a hosted server shares mailboxes
+		keyRead("members")
+		members, membersErr = tenancy.MailboxMembers(ctx, s.tenancy, x.Mailbox)
+	}
+	if !held {
+		return x.State != sso.KeyAddressUnknown, nil, nil
+	}
+	if userErr != nil {
+		userErr = fmt.Errorf("the account %s of an address in use: %w", id, userErr)
+	}
+	if err := errors.Join(settingsErr, userErr, membersErr); err != nil {
+		return true, nil, err
+	}
+	_, masked := settings.Masked(x.Address)
+	if !u.Active || masked || settings.RefusesAddress(x.Address, x.Tagged, time.Now()) || len(members) > 0 {
+		return true, nil, nil
+	}
+	return true, &u, nil
 }
 
 // keyless reports whether address is hosted here and has no key of its own, so that no
@@ -381,11 +401,11 @@ func (s *Server) keyless(ctx context.Context, address string) (bool, error) {
 	if parsed, err := mail.ParseAddress(address); err == nil {
 		address = parsed.Address
 	}
-	hosted, owner, err := s.keyOwnerOf(ctx, address)
+	hosted, owner, err := s.keyOwnerOf(ctx, "", address)
 	if err != nil {
 		s.logger.Error("recipient key lookup could not read an address's state", "error", err.Error())
 	}
-	return hosted && owner == "", err
+	return hosted && owner == nil, err
 }
 
 // Internal discovery uses only the sender's own organization and only proven

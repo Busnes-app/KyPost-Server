@@ -53,20 +53,29 @@ func TestChargeKeyLookups(t *testing.T) {
 	charge("org-a", "ben", lookupsOf("hit", 1, false), now, true)
 	charge("org-b", "cat", lookupsOf("hit", 1, false), now, false)
 
-	// Misses: past 50, a new address is refused whether it has a key or not.
+	// Misses: past 50, only a new address without a key is refused. It counts towards the
+	// 200 all the same, once, and a repeat stays refused.
 	charge("org-c", "dee", lookupsOf("miss", 50, true), now, false)
-	charge("org-c", "dee", lookupsOf("new", 1, false), now, true)
-	charge("org-c", "dee", lookupsOf("new", 1, true), now, true)
+	charge("org-c", "dee", lookupsOf("new", 1, false), now, false)
+	charge("org-c", "dee", lookupsOf("tried", 140, true), now, true)
+	charge("org-c", "dee", lookupsOf("tried", 1, true), now, true)
+	charge("org-c", "dee", append(lookupsOf("mixed", 1, false), lookupsOf("tried", 1, true)...), now, true)
+	charge("org-c", "dee", lookupsOf("tried", 1, false), now, false) // it has a key by now
 	charge("org-c", "dee", lookupsOf("miss", 50, true), now, false)
-	charge("org-c", "eve", lookupsOf("new", 1, false), now, true)
+	charge("org-c", "dee", lookupsOf("last", 8, false), now, false)
+	charge("org-c", "dee", lookupsOf("over", 1, false), now, true)
+	var rows int
+	if err := db.QueryRow(`SELECT count(*) FROM key_lookups WHERE user_id = 'dee'`).Scan(&rows); err != nil || rows != memberKeyLookups {
+		t.Fatal("addresses counted:", rows, err)
+	}
 	// Two accounts double the org's ceiling, not a member's.
 	for _, id := range []string{"dee", "eve"} {
 		if _, err := db.ExecContext(ctx, `INSERT INTO user_orgs(user_id, org_id) VALUES(?, 'org-c')`, id); err != nil {
 			t.Fatal(err)
 		}
 	}
-	charge("org-c", "dee", lookupsOf("new", 1, false), now, true)
-	charge("org-c", "eve", lookupsOf("new", 1, false), now, false)
+	charge("org-c", "dee", lookupsOf("over", 1, false), now, true)
+	charge("org-c", "eve", lookupsOf("new", 1, true), now, false)
 
 	// One call may pass the member's miss limit by its size, not the org's share of it.
 	for _, id := range []string{"fay", "gus"} {
@@ -79,7 +88,7 @@ func TestChargeKeyLookups(t *testing.T) {
 
 	// The window rolls, before and after the sweep.
 	later := now.Add(KeyLookupWindow + time.Second)
-	charge("org-c", "dee", lookupsOf("miss", 1, true), later, false)
+	charge("org-c", "dee", lookupsOf("tried", 1, true), later, false)
 	if err := SweepKeyLookups(ctx, db, later); err != nil {
 		t.Fatal(err)
 	}

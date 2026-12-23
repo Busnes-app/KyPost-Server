@@ -36,8 +36,10 @@ var errMemberKeys = errors.New("recipient keys could not be read")
 // this server would build, so it could read it. A server for one organisation has no such rule.
 //
 // It never looks at the lookup allowance or at the sender's contacts, and no request field
-// changes it. path names the caller in the log, where each finding is one line.
-func (s *Server) requireMemberEncryption(ctx context.Context, path string, deliveries []mailbox.OutboundDelivery) error {
+// changes it. Whose key counts is internalAccounts' answer, the one the lookup gives, so a
+// domain not verified yet or a hole in the ledger refuses the send too. sender is the account,
+// empty for the outbox; path names the caller in the log, where each finding is one line.
+func (s *Server) requireMemberEncryption(ctx context.Context, sender, path string, deliveries []mailbox.OutboundDelivery) error {
 	if !s.multiTenant() {
 		return nil
 	}
@@ -48,7 +50,7 @@ func (s *Server) requireMemberEncryption(ctx context.Context, path string, deliv
 	}
 	type certificates struct{ best, v4 string }
 	members := map[string]certificates{}
-	err := s.internalAccounts(ctx, recipients, func(address string, u *users.User) error {
+	err := s.internalAccounts(ctx, sender, recipients, func(address string, u *users.User) error {
 		if u == nil {
 			return nil
 		}
@@ -63,7 +65,7 @@ func (s *Server) requireMemberEncryption(ctx context.Context, path string, deliv
 		return err
 	})
 	if err != nil {
-		s.markRecipientKeysUnread(err)
+		s.recipientKeysFailed(sender, err)
 		s.countMemberEncryption(path, mode, "keys_unreadable", 1)
 		if mode == config.EncryptionReport {
 			return nil

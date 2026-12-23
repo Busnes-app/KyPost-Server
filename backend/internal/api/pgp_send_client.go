@@ -297,7 +297,7 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if err := s.requireMemberEncryption(r.Context(), "send-pgp", deliveries); refuseMemberEncryption(w, err, false) {
+		if err := s.requireMemberEncryption(r.Context(), u.ID, "send-pgp", deliveries); refuseMemberEncryption(w, err, false) {
 			return
 		}
 		storedSent, storedDraft := "", ""

@@ -19,6 +19,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -282,28 +283,49 @@ func TestServerBuiltMailNeverGoesToMembersWithAKey(t *testing.T) {
 	}
 }
 
-// Whether someone has a key can't be told, so nothing is sent.
+// Whether someone has a key can't be told, so nothing is sent: the lookup's own rule
+// (internalAccounts), also for a mail domain to verify and a hole in the ledger.
 func TestUnreadableMemberKeysStopTheSend(t *testing.T) {
-	fx := newRuleFixture(t)
-	b, bUser := fx.equip(fx.b)
-	check(fx.orgFixture, vol.OpenDocument(fx.srv.userSettingsPath(fx.b.ID)).Write([]byte("maskedAddresses: {")))
-	before := fx.pending()
-	if err := fx.srv.recipientKeysHealth(t.Context()); err != nil {
-		t.Errorf("degraded before anything failed: %v", err)
-	}
-	for name, w := range map[string]*httptest.ResponseRecorder{
-		"encrypted": fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(b, fx.sealed(b, bUser.PGPPublicKey))}}),
-		"readable":  fx.call(fx.a, http.MethodPost, "/api/mail/send", `{"to":"`+b+`","subject":"s","body":"b"}`, nil),
+	for why, breakIt := range map[string]func(*ruleFixture){
+		"damaged settings": func(fx *ruleFixture) {
+			check(fx.orgFixture, vol.OpenDocument(fx.srv.userSettingsPath(fx.b.ID)).Write([]byte("maskedAddresses: {")))
+		},
+		"a domain to verify": func(fx *ruleFixture) {
+			must1(fx.srv.nativeDomains.ConfigureDomain(t.Context(), "example.test", must1(fx.srv.nativeDomains.ReadSet()).Issuer))
+		},
+		"a mailbox without storage": func(fx *ruleFixture) {
+			check(fx.orgFixture, ssotest.DamageAuthority(fx.srv.configDir, "UPDATE mailboxes SET source = '' WHERE id = ?", fx.b.ID))
+		},
 	} {
-		if fx.queued(w, before) != nil || w.Code != http.StatusServiceUnavailable || strings.Contains(w.Body.String(), "@") {
-			t.Errorf("%s: %d %s", name, w.Code, w.Body)
-		}
-	}
-	if fx.srv.recipientKeysHealth(t.Context()) == nil {
-		t.Error("the monitor isn't told")
-	}
-	if w := fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(outsider, fx.readable(outsider))}}); fx.queued(w, before) == nil {
-		t.Errorf("mail to someone else: %d %s", w.Code, w.Body)
+		t.Run(why, func(t *testing.T) {
+			fx := newRuleFixture(t)
+			b, bUser := fx.equip(fx.b)
+			breakIt(fx)
+			before := fx.pending()
+			if err := fx.srv.recipientKeysHealth(t.Context()); err != nil {
+				t.Errorf("degraded before anything failed: %v", err)
+			}
+			if err := fx.srv.requireMemberEncryption(t.Context(), "", "outbox", []mailbox.OutboundDelivery{{Recipients: []string{b}}}); !errors.Is(err, errMemberKeys) {
+				t.Errorf("the outbox: %v", err)
+			}
+			for name, w := range map[string]*httptest.ResponseRecorder{
+				"encrypted": fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(b, fx.sealed(b, bUser.PGPPublicKey))}}),
+				"readable":  fx.call(fx.a, http.MethodPost, "/api/mail/send", `{"to":"`+b+`","subject":"s","body":"b"}`, nil),
+			} {
+				if fx.queued(w, before) != nil || w.Code != http.StatusServiceUnavailable && why != "a domain to verify" || w.Code < 400 || strings.Contains(w.Body.String(), "@") {
+					t.Errorf("%s: %d %s", name, w.Code, w.Body)
+				}
+			}
+			if fx.srv.recipientKeysHealth(t.Context()) == nil {
+				t.Error("the monitor isn't told")
+			}
+			if why != "damaged settings" {
+				return // the sender is on that domain too, or shares the ledger
+			}
+			if w := fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(outsider, fx.readable(outsider))}}); fx.queued(w, before) == nil {
+				t.Errorf("mail to someone else: %d %s", w.Code, w.Body)
+			}
+		})
 	}
 }
 

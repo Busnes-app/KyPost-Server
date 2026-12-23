@@ -794,7 +794,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		References:  references,
 		Calendar:    req.CalendarReply,
 	}, bccList)
-	if err := s.requireMemberEncryption(r.Context(), "send", []mailbox.OutboundDelivery{{Recipients: recipients}}); err != nil && req.CalendarReply != nil && errors.As(err, new(*encryptionRequired)) {
+	if err := s.requireMemberEncryption(r.Context(), ac.UserID, "send", []mailbox.OutboundDelivery{{Recipients: recipients}}); err != nil && req.CalendarReply != nil && errors.As(err, new(*encryptionRequired)) {
 		writeEncryptionRequired(w, calendarAnswerMessage, recipients, false) // webmail can't send it either
 		return
 	} else if refuseMemberEncryption(w, err, true) {
