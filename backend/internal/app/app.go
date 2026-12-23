@@ -115,6 +115,9 @@ func Run(args []string) error {
 		if len(args) > 1 && args[1] == "quarantine" {
 			return runReceivingQuarantine(args[2:], os.Stdout)
 		}
+		if len(args) > 1 && args[1] == "original" {
+			return runReceivingOriginal(args[2:], os.Stdout)
+		}
 		if len(args) > 1 && args[1] == "blocks" {
 			return runReceivingBlocks(args[2:], os.Stdout)
 		}
@@ -241,6 +244,10 @@ func Run(args []string) error {
 	if _, err := config.SSOStartPerMinute(); err != nil {
 		return err
 	}
+	storedCopies, err := config.StoredCopies()
+	if err != nil {
+		return err
+	}
 	// The quota is native-only configuration: a bad value never stops IMAP.
 	if nativeMail {
 		quota, err := config.MailboxQuotaBytes()
@@ -365,6 +372,7 @@ func Run(args []string) error {
 		feedbackSigner:    feedbackSigner,
 		nativeReceiving:   nativeReceiving,
 		aiSortingOffCause: aiSortingOffCause,
+		storedCopies:      storedCopies,
 		kycal:             kycal,
 		sealedKeys:        sealedKeys,
 		kydrive:           drive,
@@ -429,6 +437,7 @@ type runDeps struct {
 	nativeMail        bool
 	nativeReceiving   bool
 	aiSortingOffCause string // config.AISortingOff: "" while AI sorting is on
+	storedCopies      string // config.StoredCopies
 	kycal             *kycalendar.Client
 	sealedKeys        *kycalendar.SealedKeys
 	kydrive           *kydrive.Client
@@ -607,6 +616,7 @@ func runDaemonRole(owned context.Context, d runDeps, backups *sync.WaitGroup) er
 		poller.SetOnConfigUpdated(d.localSorter.UpdateConfig)
 	}
 	poller.SetKyCalendar(d.kycal)
+	poller.SetStoredCopies(d.storedCopies)
 	if d.tenancy != nil {
 		poller.SetOrgGate(&tenancy.Gate{DB: d.tenancy, StaffOrg: d.staffOrg, Cells: d.cells})
 	}
@@ -887,6 +897,7 @@ func runAll(ctx context.Context, d runDeps) error {
 	}
 	defer stopComplaints()
 	poller.SetKyCalendar(d.kycal)
+	poller.SetStoredCopies(d.storedCopies)
 	if d.tenancy != nil {
 		poller.SetOrgGate(&tenancy.Gate{DB: d.tenancy, StaffOrg: d.staffOrg, Cells: d.cells})
 		mailbox.SetPoolCheck(srv.StoragePoolCheck)

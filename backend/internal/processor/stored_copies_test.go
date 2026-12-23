@@ -1,0 +1,452 @@
+//go:build linux
+
+package processor
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol/objecttest"
+)
+
+const copiesIssuer = "https://identity.example.test"
+
+// copiesFixture is an end-to-end encrypted account whose mailbox holds own copies stored
+// readable, as before own copies were sealed.
+type copiesFixture struct {
+	p      *Poller
+	uc     userCtx
+	store  *mailbox.Store
+	client *mailbox.Client
+	cache  *mailcache.Store
+	ids    map[string]int64
+	raw    map[string][]byte
+	stored func() map[string][]byte // every body object there is
+}
+
+func ownCopyRaw(name string) []byte {
+	return fmt.Appendf(nil, "From: alice@example.com\r\nTo: bob@example.com\r\nSubject: %s\r\nMessage-ID: <%s@example.com>\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\n\r\nreadable %s\r\n", name, name, name)
+}
+
+func newCopiesFixture(t *testing.T, objects bool) *copiesFixture {
+	t.Helper()
+	p, uc, _ := incomingPollerForTest(t)
+	u, err := p.users.CreateSSOUserIssuer(copiesIssuer, "copies", users.RoleUser, "copies-sub", "copies", "alice@example.com", "org-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &copiesFixture{p: p, ids: map[string]int64{}, raw: map[string][]byte{}}
+	f.setKey(t, u.ID)
+	st, err := p.userStore(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if objects {
+		cell := objecttest.Cell()
+		o, _ := objecttest.NewFake(t, true, cell)
+		scope := mailbox.BodyScope{Cell: cell, Org: "0d6c8d5e-5f4e-4c1a-9a43-6f2b1c0e7a01"}
+		mailbox.SetObjectBodies(func(mailbox.Owner) (*vol.Object, mailbox.BodyScope, error) { return o, scope, nil })
+		t.Cleanup(func() { mailbox.SetObjectBodies(nil) })
+		f.stored = func() map[string][]byte {
+			out := map[string][]byte{}
+			keys, err := o.List(t.Context(), o.BodyPrefix(scope.Cell, scope.Org, u.ID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range keys {
+				if b, _, err := o.Read(t.Context(), key); err == nil {
+					out[key] = b
+				}
+			}
+			return out
+		}
+	}
+	owner := mailbox.Owner{Issuer: copiesIssuer, Subject: "copies-sub", Mailbox: u.ID}
+	if f.store, err = mailbox.Open(filepath.Join(t.TempDir(), "mailbox"), owner, mailbox.Limits{MessageBytes: 1 << 20, PayloadBytes: 8 << 20, Records: 100}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.store.Close() })
+	if f.client, err = mailbox.NewClient(f.store, "alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if f.cache, err = mailcache.New(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	f.uc = userCtx{id: u.ID, username: u.Username, mail: f.client, store: st, primary: st, mailbox: u.ID, settings: uc.settings}
+	for _, name := range []string{"sent", "draft", "archived", "notice"} {
+		folder := map[string]string{"draft": "Drafts", "notice": "INBOX"}[name]
+		if folder == "" {
+			folder = "Sent"
+		}
+		f.raw[name] = ownCopyRaw(name)
+		if f.ids[name], err = f.store.Append(t.Context(), folder, bytes.NewReader(f.raw[name]), name == "draft"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.raw["received"] = ownCopyRaw("received")
+	if f.ids["received"], err = f.store.Import(t.Context(), mailbox.Receipt{Gateway: "maddy", Delivery: "d1", Sender: "bob@example.com", Recipients: []mailbox.Recipient{{Address: "alice@example.com", Generation: 1}}}, bytes.NewReader(f.raw["received"])); err != nil {
+		t.Fatal(err)
+	}
+	f.move(t, "archived", "Sent", "Archive")
+	f.move(t, "received", "INBOX", "Sent")
+	t.Cleanup(mailbox.InstallSeal(IncomingSeal(p.users, p.stateDir, p.globalStore, nil)))
+	p.SetStoredCopies(config.StoredCopiesOn)
+	return f
+}
+
+func (f *copiesFixture) setKey(t *testing.T, id string) {
+	t.Helper()
+	key, err := pgpmailtest.GenerateIdentity("Alice", "alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.p.users.SetPGPIdentityClientProtected(id, key.Fingerprint, key.KeyID, key.ArmoredPublicKey, `{"v":1}`, "generated", "now", nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *copiesFixture) move(t *testing.T, name, from, to string) {
+	t.Helper()
+	if err := f.store.Move(context.Background(), from, f.ids[name], to); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *copiesFixture) pass(t *testing.T) bool {
+	t.Helper()
+	more, err := f.p.sealStoredCopies(t.Context(), f.uc, f.cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return more
+}
+
+var copyFolders = []string{"INBOX", "Sent", "Drafts", "Archive"}
+
+// rows is every message without what sealing may change.
+func (f *copiesFixture) rows(t *testing.T) map[int64]mailbox.Message {
+	t.Helper()
+	out := map[int64]mailbox.Message{}
+	for _, folder := range copyFolders {
+		list, err := f.store.List(context.Background(), folder, 0, 50)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range list {
+			m.Subject, m.Size = "", 0
+			out[m.ID] = m
+		}
+	}
+	return out
+}
+
+// sealed checks that exactly the named copies are stored encrypted and all others as before.
+func (f *copiesFixture) sealed(t *testing.T, when string, want ...string) {
+	t.Helper()
+	encrypted := map[string]bool{}
+	for _, name := range want {
+		encrypted[name] = true
+	}
+	rows := f.rows(t)
+	for name, id := range f.ids {
+		m, there := rows[id]
+		if !there {
+			continue
+		}
+		raw, err := f.store.Raw(context.Background(), m.Folder, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if isSealed(raw) != encrypted[name] || !encrypted[name] && !bytes.Equal(raw, f.raw[name]) {
+			t.Errorf("%s: %s sealed %v, want %v", when, name, isSealed(raw), encrypted[name])
+		}
+	}
+}
+
+func (f *copiesFixture) counts(t *testing.T) storedCopyCounts {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(f.p.userStateDir(f.uc.id), "stored-copies-"+f.uc.id+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cur storedCopyCursor
+	if err := json.Unmarshal(b, &cur); err != nil {
+		t.Fatal(err)
+	}
+	return cur.Counts
+}
+
+// originals counts the objects that hold name's readable bytes.
+func (f *copiesFixture) originals(name string) (n int) {
+	for _, b := range f.stored() {
+		if bytes.Equal(b, f.raw[name]) {
+			n++
+		}
+	}
+	return n
+}
+
+// The pass seals what the account wrote itself, wherever it is now, and nothing else. The
+// messages stay as they are but for their body, and every original can be got back.
+func TestStoredCopiesAreCountedThenSealed(t *testing.T) {
+	f := newCopiesFixture(t, true)
+	before := f.rows(t)
+	f.p.SetStoredCopies(config.StoredCopiesOff)
+	f.pass(t)
+	f.p.SetStoredCopies(config.StoredCopiesCount)
+	f.pass(t)
+	f.sealed(t, "counted")
+	if c := f.counts(t); c != (storedCopyCounts{Readable: 3}) {
+		t.Fatalf("counted %+v", c)
+	}
+	f.p.SetStoredCopies(config.StoredCopiesOn)
+	for range 2 {
+		f.pass(t)
+		f.sealed(t, "on", "sent", "draft", "archived")
+	}
+	if c := f.counts(t); c != (storedCopyCounts{Readable: 3, Sealed: 3}) {
+		t.Fatalf("sealed %+v", c)
+	}
+	after := f.rows(t)
+	for id, m := range before {
+		if fmt.Sprintf("%+v", after[id]) != fmt.Sprintf("%+v", m) {
+			t.Errorf("message changed beside its body:\n%+v\n%+v", m, after[id])
+		}
+	}
+	for _, name := range []string{"sent", "draft", "archived"} {
+		if got, err := f.store.DeletedOriginal(t.Context(), f.ids[name]); err != nil || !bytes.Equal(got, f.raw[name]) || f.originals(name) != 1 {
+			t.Errorf("%s: original %q (%v), %d of them", name, got, err, f.originals(name))
+		}
+	}
+	if _, err := f.store.DeletedOriginal(t.Context(), f.ids["received"]); !errors.Is(err, mailbox.ErrNotFound) {
+		t.Errorf("an original for received mail: %v", err)
+	}
+	// One an earlier version stores readable afterwards is found by its higher ID.
+	remove := mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
+		return raw, nil, func() {}, nil
+	})
+	f.raw["late"] = ownCopyRaw("late")
+	var err error
+	if f.ids["late"], err = f.store.Append(t.Context(), "Sent", bytes.NewReader(f.raw["late"]), false); err != nil {
+		t.Fatal(err)
+	}
+	remove()
+	t.Cleanup(mailbox.InstallSeal(IncomingSeal(f.p.users, f.p.stateDir, f.p.globalStore, nil)))
+	f.pass(t)
+	f.sealed(t, "later", "sent", "draft", "archived", "late")
+}
+
+// Without object storage there is no way back, so on only counts. An account without its own
+// key keeps its copies as they are and isn't counted.
+func TestStoredCopiesNeedAWayBackAndAKey(t *testing.T) {
+	t.Run("no object storage", func(t *testing.T) {
+		f := newCopiesFixture(t, false)
+		f.pass(t)
+		f.sealed(t, "no object storage")
+		if c := f.counts(t); c != (storedCopyCounts{Readable: 3}) {
+			t.Fatalf("counted %+v", c)
+		}
+	})
+	t.Run("no key", func(t *testing.T) {
+		f := newCopiesFixture(t, true)
+		if _, err := f.p.users.ClearPGPIdentity(f.uc.id, nil); err != nil {
+			t.Fatal(err)
+		}
+		f.pass(t)
+		f.sealed(t, "no key")
+		if _, err := os.Stat(filepath.Join(f.p.userStateDir(f.uc.id), "stored-copies-"+f.uc.id+".json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("an account without a key has a cursor (%v)", err)
+		}
+	})
+}
+
+// A few messages a tick, none once the tick runs late, and none after the key changed.
+func TestStoredCopiesStopAndResume(t *testing.T) {
+	storedCopyBatch = 1
+	t.Cleanup(func() { storedCopyBatch = 25 })
+	f := newCopiesFixture(t, true)
+	f.p.tickBegan.Store(time.Now().Add(-time.Hour).UnixNano())
+	if !f.pass(t) {
+		t.Fatal("a late tick says nothing is left")
+	}
+	f.sealed(t, "late tick")
+	f.p.tickBegan.Store(time.Now().UnixNano())
+	if !f.pass(t) {
+		t.Fatal("first message: nothing left")
+	}
+	f.sealed(t, "one", "sent")
+	f.setKey(t, f.uc.id)
+	for range 3 {
+		f.pass(t)
+	}
+	f.sealed(t, "key changed", "sent")
+	// An operator starts over: count, then on.
+	f.p.SetStoredCopies(config.StoredCopiesCount)
+	f.pass(t)
+	f.p.SetStoredCopies(config.StoredCopiesOn)
+	for f.pass(t) {
+	}
+	f.sealed(t, "started over", "sent", "draft", "archived")
+}
+
+// hookedCopies runs a hook around one call of the mailbox.
+type hookedCopies struct {
+	*mailbox.Client
+	before  func()
+	sealed  func(out []byte) []byte
+	replace func(next func() error) error
+}
+
+func (h *hookedCopies) SealStoredCopy(ctx context.Context, raw []byte) (bool, []byte, func(), error) {
+	if h.before != nil {
+		h.before()
+	}
+	ok, out, release, err := h.Client.SealStoredCopy(ctx, raw)
+	if h.sealed != nil {
+		out = h.sealed(out)
+	}
+	return ok, out, release, err
+}
+
+func (h *hookedCopies) ReplaceStoredCopy(ctx context.Context, folder string, id int64, sum string, sealed []byte) error {
+	next := func() error { return h.Client.ReplaceStoredCopy(ctx, folder, id, sum, sealed) }
+	if h.replace != nil {
+		return h.replace(next)
+	}
+	return next()
+}
+
+// The key replaced after the pass read the account: nothing is sealed to the new one.
+func TestStoredCopiesStopOnAKeyChangeUnderWay(t *testing.T) {
+	f := newCopiesFixture(t, true)
+	f.uc.mail = &hookedCopies{Client: f.client, before: func() { f.setKey(t, f.uc.id) }}
+	f.pass(t)
+	f.pass(t)
+	f.sealed(t, "key replaced meanwhile")
+	if n := f.originals("sent"); n != 0 {
+		t.Fatalf("%d originals", n)
+	}
+}
+
+// What happens to a message while it is being sealed wins, and a pass that stops at any step
+// leaves the readable original or the sealed copy, and one original at most.
+func TestStoredCopiesInterrupted(t *testing.T) {
+	stopped := errors.New("stopped here")
+	for name, c := range map[string]struct {
+		during func(*testing.T, *copiesFixture, func() error) error
+		first  []string // sealed after the interrupted pass
+		gone   bool
+	}{
+		"before replacing": {func(*testing.T, *copiesFixture, func() error) error { return stopped }, nil, false},
+		"after replacing": {func(t *testing.T, _ *copiesFixture, next func() error) error {
+			if err := next(); err != nil {
+				t.Error(err)
+			}
+			return stopped
+		}, []string{"sent"}, false},
+		"moved": {func(t *testing.T, f *copiesFixture, next func() error) error {
+			f.move(t, "sent", "Sent", "Archive")
+			return next()
+		}, nil, false},
+		"deleted": {func(t *testing.T, f *copiesFixture, next func() error) error {
+			if err := f.store.Delete(context.Background(), "Sent", f.ids["sent"]); err != nil {
+				t.Error(err)
+			}
+			return next()
+		}, nil, true},
+		"sealed by another replica": {func(t *testing.T, f *copiesFixture, next func() error) error {
+			if err := next(); err != nil {
+				t.Error(err)
+			}
+			return next()
+		}, []string{"sent"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCopiesFixture(t, true)
+			h := &hookedCopies{Client: f.client}
+			f.uc.mail = h
+			h.replace = func(next func() error) error { h.replace = nil; return c.during(t, f, next) }
+			if _, err := f.p.sealStoredCopies(t.Context(), f.uc, f.cache); err != nil && !errors.Is(err, stopped) {
+				t.Fatal(err)
+			}
+			f.sealed(t, "interrupted", c.first...)
+			for range 2 {
+				f.pass(t)
+			}
+			f.sealed(t, "resumed", "sent", "draft", "archived")
+			want := 1
+			if c.gone {
+				want = 0
+			}
+			if n := f.originals("sent"); n != want {
+				t.Fatalf("%d originals, want %d", n, want)
+			}
+		})
+	}
+}
+
+// A sealed copy that doesn't parse, or that the owner's key can't open, replaces nothing.
+func TestStoredCopiesCheckWhatTheyStore(t *testing.T) {
+	for name, broken := range map[string]func(*copiesFixture) func([]byte) []byte{
+		"not encrypted": func(*copiesFixture) func([]byte) []byte {
+			return func([]byte) []byte { return []byte("Subject: x\r\n\r\nx\r\n") }
+		},
+		"damaged": func(*copiesFixture) func([]byte) []byte {
+			return func(out []byte) []byte { return bytes.Replace(out, []byte("-----END PGP MESSAGE-----"), nil, 1) }
+		},
+		"for another key": func(*copiesFixture) func([]byte) []byte {
+			id, err := pgpmailtest.GenerateIdentity("Mallory", "mallory@example.com")
+			if err != nil {
+				panic(err)
+			}
+			return func([]byte) []byte { return must1(pgpmail.EncryptStoredMIME(ownCopyRaw("x"), id.ArmoredPublicKey)) }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCopiesFixture(t, true)
+			f.uc.mail = &hookedCopies{Client: f.client, sealed: broken(f)}
+			f.pass(t)
+			f.sealed(t, name)
+			if c := f.counts(t); c != (storedCopyCounts{Readable: 3, Kept: 3}) || f.originals("sent") != 0 {
+				t.Fatalf("counts %+v, %d originals", c, f.originals("sent"))
+			}
+		})
+	}
+}
+
+// Two replicas on the same mailbox at once seal every copy once and keep one original each.
+func TestStoredCopiesByTwoReplicas(t *testing.T) {
+	f := newCopiesFixture(t, true)
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			for range 6 {
+				_, _ = f.p.sealStoredCopies(context.Background(), f.uc, f.cache)
+			}
+		})
+	}
+	wg.Wait()
+	for f.pass(t) {
+	}
+	f.sealed(t, "both", "sent", "draft", "archived")
+	for _, name := range []string{"sent", "draft", "archived"} {
+		if n := f.originals(name); n != 1 {
+			t.Errorf("%s: %d originals", name, n)
+		}
+	}
+}

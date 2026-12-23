@@ -1,0 +1,328 @@
+package processor
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+)
+
+// storedCopyBatch bounds one mailbox's pass per tick.
+var storedCopyBatch = 25
+
+// storedCopySealer is the native mailbox surface the pass needs.
+type storedCopySealer interface {
+	StoredCopiesAfter(context.Context, int64, int) ([]mailbox.StoredCopy, error)
+	GetRawMessage(context.Context, string, int) ([]byte, error)
+	KeepsDeletedBodies() bool
+	SealStoredCopy(context.Context, []byte) (bool, []byte, func(), error)
+	ReplaceStoredCopy(context.Context, string, int64, string, []byte) error
+	CopyGranted(context.Context, int64) (bool, error)
+	DropCopyGrants(context.Context, int64) (bool, error)
+	MailSourceIdentity() string
+	Scrub(context.Context)
+}
+
+// storedCopyCounts is all the log says of a mailbox's own copies: numbers.
+type storedCopyCounts struct {
+	Readable int `json:"readable,omitempty"` // found readable; those sealed since included
+	Sealed   int `json:"sealed,omitempty"`   // sealed by this pass
+	Unclear  int `json:"unclear,omitempty"`  // readable, and nothing says whose copy it is
+	NoRoom   int `json:"noRoom,omitempty"`   // too large once sealed, or over the quota
+	Kept     int `json:"kept,omitempty"`     // left readable: no undo, or the sealed copy failed its check
+	Lost     int `json:"lost,omitempty"`     // its body cannot be read
+	Granted  int `json:"granted,omitempty"`  // members could read it
+}
+
+type storedCopyCursor struct {
+	Source string `json:"source"`
+	Mode   string `json:"mode"`
+	Key    string `json:"key"` // the fingerprint the pass seals to
+	After  int64  `json:"after"`
+	// Pending is a copy whose replacement may have committed but whose plaintext residue is
+	// not yet confirmed gone.
+	Pending int64            `json:"pending,omitempty"`
+	Stopped bool             `json:"stopped,omitempty"` // the key changed since the pass began
+	Counts  storedCopyCounts `json:"counts"`
+	Logged  storedCopyCounts `json:"logged"`
+}
+
+// SetStoredCopies sets what the poller does with own copies stored before own copies were
+// sealed (config.StoredCopies). Before Start.
+func (p *Poller) SetStoredCopies(mode string) { p.storedCopies = mode }
+
+// tickLate reports whether the running tick has used half its interval: work that can wait
+// leaves the rest to mail that cannot.
+func (p *Poller) tickLate() bool {
+	interval := time.Duration(p.currentConfig().Scan.IntervalSeconds) * time.Second
+	if interval <= 0 {
+		interval = 90 * time.Second
+	}
+	began := p.tickBegan.Load()
+	return began != 0 && time.Since(time.Unix(0, began)) > interval/2
+}
+
+// sealStoredCopies seals the Sent and Drafts copies this mailbox stored readable before own
+// copies were sealed, or only counts them: up to storedCopyBatch messages a tick, in ID order,
+// from a cursor. Each replacement is compare-and-swap and keeps the original as a deleted
+// body. Only an account whose own copies are sealed today is touched. more is true while the
+// mailbox has copies this tick did not reach.
+func (p *Poller) sealStoredCopies(ctx context.Context, uc userCtx, cache backlogCache) (more bool, err error) {
+	mode := p.storedCopies
+	mail, ok := uc.mail.(storedCopySealer)
+	if !ok || uc.mailbox == "" || mode != config.StoredCopiesCount && mode != config.StoredCopiesOn {
+		return false, nil
+	}
+	if !mail.KeepsDeletedBodies() {
+		mode = config.StoredCopiesCount // no undo window, so nothing is replaced
+	}
+	u, err := p.users.Get(uc.id)
+	if err != nil {
+		return false, err
+	}
+	if OwnCopyKey(u) != nil {
+		return false, nil // no end-to-end encryption, or no usable key now
+	}
+	doc := vol.OpenDocument(filepath.Join(p.userStateDir(uc.id), "stored-copies-"+uc.mailbox+".json"))
+	var cur storedCopyCursor
+	if body, err := doc.Read(); err == nil && json.Unmarshal(body, &cur) != nil {
+		cur = storedCopyCursor{}
+	}
+	if cur.Source != mail.MailSourceIdentity() || cur.Mode != mode {
+		cur = storedCopyCursor{Source: mail.MailSourceIdentity(), Mode: mode, Key: u.PGPFingerprint}
+	}
+	save := func() error {
+		data, err := json.Marshal(cur)
+		if err != nil {
+			return err
+		}
+		return doc.Write(data)
+	}
+	if cur.Pending != 0 { // as sealBacklog: owed by a pass that stopped
+		done, err := storedCopySealed(ctx, mail, cur.Pending)
+		if err != nil {
+			return false, err
+		}
+		if done {
+			if err := p.dropPlaintextResidue(uc, cache, cur.Pending); err != nil {
+				return false, err
+			}
+		}
+		cur.Pending = 0
+		if err := save(); err != nil {
+			return false, err
+		}
+	}
+	stop := func() error {
+		if !cur.Stopped {
+			cur.Stopped = true
+			p.log.Warn("sealing stored copies stopped for a mailbox: its key changed since it began", "user_id", uc.id)
+		}
+		return save()
+	}
+	if mode == config.StoredCopiesOn && (cur.Stopped || cur.Key != u.PGPFingerprint) {
+		return false, stop()
+	}
+	refs, err := mail.StoredCopiesAfter(ctx, cur.After, storedCopyBatch)
+	if err != nil || len(refs) == 0 {
+		return false, err
+	}
+	before, cleared := cur, false
+	more = len(refs) == storedCopyBatch
+	finish := func() error {
+		if cleared {
+			mail.Scrub(ctx)
+		}
+		if !more && cur.Counts != cur.Logged {
+			c := cur.Counts
+			cur.Logged = c
+			p.log.Info("own copies stored readable", "user_id", uc.id, "mode", mode, "undo", strconv.FormatBool(mail.KeepsDeletedBodies()),
+				"readable", strconv.Itoa(c.Readable), "sealed", strconv.Itoa(c.Sealed), "unclear", strconv.Itoa(c.Unclear), "no_room", strconv.Itoa(c.NoRoom),
+				"kept", strconv.Itoa(c.Kept), "lost", strconv.Itoa(c.Lost), "granted", strconv.Itoa(c.Granted))
+		}
+		if cur == before {
+			return nil
+		}
+		return save()
+	}
+	for _, ref := range refs {
+		if ctx.Err() != nil || p.tickLate() {
+			more = true
+			break
+		}
+		if ref.Origin != "" && !ref.Own() {
+			cur.After = ref.ID // a notice KyPost wrote, or mail imported into another folder
+			continue
+		}
+		raw, err := mail.GetRawMessage(ctx, ref.Folder, int(ref.ID))
+		if errors.Is(err, imapadapter.ErrMessageNotFound) {
+			more = true // moved or deleted since listed: listed again, or not
+			break
+		}
+		if errors.Is(err, imapadapter.ErrBodyLost) {
+			cur.Counts.Lost++
+			cur.After = ref.ID
+			continue
+		}
+		if err != nil {
+			return more, errors.Join(err, finish())
+		}
+		parsed, perr := imapadapter.ParseRawContent(raw)
+		encrypted := perr == nil && parsed.Content.PGPEncrypted
+		if ref.Origin == "" {
+			if !encrypted {
+				cur.Counts.Unclear++
+			}
+			cur.After = ref.ID
+			continue
+		}
+		if ref.Imported {
+			granted, err := mail.CopyGranted(ctx, ref.ID)
+			if err == nil && granted && mode == config.StoredCopiesOn {
+				_, err = mail.DropCopyGrants(ctx, ref.ID)
+			}
+			if err != nil {
+				return more, errors.Join(err, finish())
+			}
+			if granted {
+				cur.Counts.Granted++
+			}
+		}
+		if encrypted {
+			cur.After = ref.ID
+			continue
+		}
+		if mode == config.StoredCopiesCount {
+			cur.Counts.Readable++
+			cur.After = ref.ID
+			continue
+		}
+		if !cleared {
+			if err := cache.OmitBodies(); err != nil {
+				return more, errors.Join(err, finish())
+			}
+			cleared = true
+		}
+		// Owed before the replacement can commit, so a crash after it still cleans up.
+		cur.Pending = ref.ID
+		if err := save(); err != nil {
+			return more, err
+		}
+		outcome, err := p.sealStoredCopy(ctx, uc, mail, ref, raw, cur.Key)
+		switch outcome {
+		case copyRetry:
+			if errors.Is(err, errKeyChanged) {
+				cur.Pending = 0
+				return false, stop()
+			}
+			more = err == nil // moved, deleted or edited under us: next tick
+			return more, errors.Join(err, finish())
+		case copySealed:
+			if err := p.dropPlaintextResidue(uc, cache, ref.ID); err != nil {
+				return more, err
+			}
+			cur.Counts.Sealed++
+		case copyNoRoom:
+			cur.Counts.NoRoom++
+		case copyKept:
+			cur.Counts.Kept++
+		}
+		cur.Counts.Readable++
+		cur.Pending, cur.After = 0, ref.ID
+	}
+	return more, finish()
+}
+
+type copyOutcome int
+
+const (
+	copyRetry copyOutcome = iota
+	copySealed
+	copyNoRoom
+	copyKept
+)
+
+var errKeyChanged = errors.New("the account's key changed since sealing began")
+
+// sealStoredCopy seals and replaces one own copy, under one hold of the owner's key that ends
+// after the commit. The sealed copy is checked as far as the server can before anything is
+// replaced: it parses as encrypted mail, is addressed to the owner's key and has a plausible size.
+func (p *Poller) sealStoredCopy(ctx context.Context, uc userCtx, mail storedCopySealer, ref mailbox.StoredCopy, raw []byte, key string) (copyOutcome, error) {
+	sealed, out, release, err := mail.SealStoredCopy(ctx, raw)
+	if err != nil {
+		return copyRetry, err
+	}
+	defer release()
+	if !sealed {
+		return copyRetry, nil // no longer an account whose copies are sealed
+	}
+	u, err := p.users.Get(uc.id) // held, so this is the key it was sealed to
+	if err != nil {
+		return copyRetry, err
+	}
+	if u.PGPFingerprint != key {
+		return copyRetry, errKeyChanged
+	}
+	if !p.sealedToOwner(uc, u, out) {
+		p.log.Error("a stored copy stays readable: its sealed copy failed the check", "user_id", uc.id)
+		return copyKept, nil
+	}
+	sum := sha256.Sum256(raw)
+	switch err := mail.ReplaceStoredCopy(ctx, ref.Folder, ref.ID, hex.EncodeToString(sum[:]), out); {
+	case err == nil:
+		return copySealed, nil
+	case errors.Is(err, mailbox.ErrOriginalNotKept):
+		return copyKept, nil
+	case errors.Is(err, mailmsg.ErrMessageTooLarge), errors.Is(err, mailbox.ErrCapacity):
+		return copyNoRoom, nil
+	case errors.Is(err, imapadapter.ErrCASMismatch), errors.Is(err, imapadapter.ErrMessageNotFound):
+		return copyRetry, nil
+	default:
+		return copyRetry, err
+	}
+}
+
+func (p *Poller) sealedToOwner(uc userCtx, u users.User, out []byte) bool {
+	parsed, err := imapadapter.ParseRawContent(out)
+	if err != nil || !parsed.Content.PGPEncrypted {
+		return false
+	}
+	if pgpmail.AddressedTo(out, u.PGPPublicKey) {
+		return true
+	}
+	preferred, err := IncomingPublicKey(u, func() (*state.Store, error) { return uc.primary, nil })
+	return err == nil && pgpmail.AddressedTo(out, preferred)
+}
+
+// storedCopySealed reports whether id is stored encrypted, or gone.
+func storedCopySealed(ctx context.Context, mail storedCopySealer, id int64) (bool, error) {
+	refs, err := mail.StoredCopiesAfter(ctx, id-1, 1)
+	if err != nil {
+		return false, err
+	}
+	if len(refs) == 0 || refs[0].ID != id {
+		return true, nil
+	}
+	raw, err := mail.GetRawMessage(ctx, refs[0].Folder, int(id))
+	if errors.Is(err, imapadapter.ErrMessageNotFound) || errors.Is(err, imapadapter.ErrBodyLost) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	parsed, err := imapadapter.ParseRawContent(raw)
+	return err == nil && parsed.Content.PGPEncrypted, nil
+}
