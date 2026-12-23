@@ -127,5 +127,13 @@ func (s *Server) sharedMailboxOwner(r *http.Request, id string) (users.User, err
 	if err == nil && !s.staffOrgAdmit(r, u) {
 		err = users.ErrNotFound
 	}
+	if err == nil {
+		// The mailbox goes with its owner's erasure.
+		if erased, perr := tenancy.Purged(r.Context(), s.tenancy, u.OrgID, u.SSOSub); perr != nil {
+			err = perr
+		} else if erased {
+			err = users.ErrNotFound
+		}
+	}
 	return u, err
 }

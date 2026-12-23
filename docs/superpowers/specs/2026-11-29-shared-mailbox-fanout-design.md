@@ -146,6 +146,7 @@ Amendment of 2026-12-23. A shared mailbox outlives its owner.
   without "completed" is one that did not happen. An erasure passes the mailboxes
   on and commits that under the directory fence before it records what it will delete, so a hand-over,
   an erasure and a change of members cannot cross. If a hand-over fails, the erasure does not start.
+  Once it is recorded, its list stands: nobody can take over or be added to a mailbox in it.
   After a restore nobody can know from the database who was a member last. While the restore hold
   stands, a mailbox without a saved member list therefore stops its owner's erasure, and the log
   names the mailbox, until staff save a list. An empty list means nobody.

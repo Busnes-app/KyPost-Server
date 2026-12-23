@@ -581,6 +581,47 @@ func TestAnInterruptedHandOverIsRepeated(t *testing.T) {
 	}
 }
 
+// TestAnErasureInProgressHandsNothingOver: once an owner's purge is recorded, its list has the
+// mailbox and its storage goes, so a member added now can't get it.
+func TestAnErasureInProgressHandsNothingOver(t *testing.T) {
+	hx := newHandoverFixture(t, false)
+	hx.event("user.deleted", "member-a2", false)
+	hx.event("user.erased", "member-a2", false)
+	purgeStepHook = func(step int) error {
+		if step == 3 {
+			return errKilled
+		}
+		return nil
+	}
+	defer func() { purgeStepHook = nil }()
+	if err := hx.srv.runPurges(context.Background(), time.Now()); !errors.Is(err, errKilled) {
+		t.Fatal("kill", err)
+	}
+	hx.members(hx.a.ID)
+	hx.srv.passMailboxesOn(context.Background())
+	if a, _, err := hx.srv.ssoLifecycle.NativeMailboxAssignment(hx.box); err != nil || a.UserID() != hx.other.ID || a.Kept != "" || len(hx.audited()) != 0 {
+		t.Fatalf("a mailbox passed on or reopened in the middle of its erasure: %+v %v", a, err)
+	}
+}
+
+// And staff can't add one: the mailbox is gone for them already.
+func TestStaffCannotShareAMailboxBeingErased(t *testing.T) {
+	fx, _, staff := staffFixture(t)
+	path, body := "/api/admin/mailboxes/"+fx.other.extra+"/members", `{"members":["`+fx.a.ID+`"]}`
+	if w := fx.staffCall(staff, "POST", path, body, orgA); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := fx.staffCall(staff, "POST", path, `{"members":[]}`, orgA); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := postDirectory(t, fx.srv, testSyncKey, "user.erased", "ev-erase", 2, orgUser("member-a2", orgA, false)); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := fx.staffCall(staff, "POST", path, body, orgA); w.Code != http.StatusNotFound {
+		t.Fatal(w.Code, w.Body)
+	}
+}
+
 // TestOrgPurgeTakesHandedOverMailboxes: with the whole org goes every mailbox, whoever
 // founded it and whoever owns it.
 func TestOrgPurgeTakesHandedOverMailboxes(t *testing.T) {

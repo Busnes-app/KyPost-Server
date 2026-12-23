@@ -30,10 +30,14 @@ type sharedMailboxes struct{ s *Server }
 
 // Members lists the members who may own the mailbox, the oldest account first: a mail
 // account of the owner's org, not being erased. Org administrators are our own staff and
-// have no mailbox, so none is ever preferred.
+// have no mailbox, so none is ever preferred. A recorded purge of the owner has the mailbox in
+// its list already, so nobody can take it over any more.
 func (h sharedMailboxes) Members(ctx context.Context, box, owner string) ([]string, error) {
 	from, err := h.s.users.Get(owner)
 	if err != nil {
+		return nil, err
+	}
+	if listed, err := tenancy.Purged(ctx, h.s.tenancy, from.OrgID, from.SSOSub); err != nil || listed {
 		return nil, err
 	}
 	if _, held := h.s.heldEpoch(); held {
