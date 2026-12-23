@@ -434,6 +434,43 @@ func TestRevocationWhileAProofIsStamped(t *testing.T) {
 	}
 }
 
+// TestLinkAskedForWhileAProofIsStamped: the same at the request, for each half that can be lost
+// between stampProof's reads. Without the rotation it is the account's new password, or the
+// end of the session, that refuses the link.
+func TestLinkAskedForWhileAProofIsStamped(t *testing.T) {
+	const password = "proof-old-testpassword"
+	s, _, u := proofServers(t)
+	setPassword := func(to string) {
+		t.Helper()
+		if _, err := s.users.SetPassword(t.Context(), u.ID, to, false, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, c := range map[string]struct {
+		between func()
+		want    int
+	}{
+		"nothing happens":                     {func() {}, http.StatusOK},
+		"without the mark":                    {func() { rotateOnly(t, s, u.ID) }, http.StatusForbidden},
+		"without the rotation, session ended": {func() { halves["without the new pairing ID"](t, s, u.ID) }, http.StatusUnauthorized},
+		"without the rotation, new password instead": {func() {
+			setPassword("proof-new-testpassword")
+			if err := s.revokeUserSessions(u.ID, "session-token-"+u.ID); err != nil {
+				t.Error(err)
+			}
+		}, http.StatusForbidden},
+	} {
+		setPassword(password)
+		body := `{"authSecret":"` + userAuthSecret(s, u.ID, password) + `"}`
+		s.stampAfterSubscriber = c.between
+		rec := deviceGrantCall(t, s, u.ID, http.MethodPost, "/api/notifications/pairing", body)
+		s.stampAfterSubscriber = nil
+		if rec.Code != c.want || (rec.Code != http.StatusOK && strings.Contains(rec.Body.String(), "pairingToken")) {
+			t.Errorf("%s: %d %s, want %d", name, rec.Code, rec.Body, c.want)
+		}
+	}
+}
+
 // TestPairingLinkAfterARevocation: a link on screen ends with either half, and one from a
 // version that did not record the mark isn't accepted.
 func TestPairingLinkAfterARevocation(t *testing.T) {

@@ -377,7 +377,7 @@ func TestSecondFactorUnreadableHoldMarker(t *testing.T) {
 	if _, err := s.users.SetPushMFAEnabled(u.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	markAuthRestoreNative(t, s, u.ID, "both")
+	markAuthRestoreNative(t, s, u.ID, "issuer")
 	approved := func() (string, string) {
 		ch, err := s.testChallenge(u.ID)
 		if err != nil {

@@ -30,9 +30,13 @@ type proofStamp struct {
 	Since int64 `json:",omitempty"`
 }
 
-// stampProof reads the pairing ID before the rest: a revocation in between is seen by the ID
-// it rotated even when its mark was lost. That is as strict as proofFence's time, without its
-// margin, so somebody who has just changed the password can confirm at once.
+// stampProof reads the pairing ID, then the revocation mark, then the account. Keep this order;
+// it is on purpose not proofFence's, whose margin would refuse somebody who confirms right
+// after changing the password. A revocation changes the account first, then sets the mark, then
+// rotates the ID. One that falls between these reads and lost a half is caught all the same:
+//   - its mark was lost: the ID read here is the one it rotated, so the proof doesn't stand;
+//   - its rotation was lost: the proof stands, but it is checked after the revocation, against
+//     the account as changed, and by a session that ended with the mark (sessionStands).
 func (s *Server) stampProof(ctx context.Context, userID string) (proofStamp, error) {
 	subscriber, _, err := s.subscriberOf(userID)
 	if err != nil {
