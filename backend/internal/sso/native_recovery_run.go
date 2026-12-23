@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,7 +29,7 @@ const (
 	recoveryProgressFile = "native-recovery-progress.json"
 )
 
-func recoveryPartFile(part int) string { return fmt.Sprintf("native-recovery-part-%d.json", part) }
+func recoveryPartFile(part int) string { return "native-recovery-part-" + strconv.Itoa(part) + ".json" }
 
 type recoveryRunDoc struct {
 	recoveryRun
