@@ -68,8 +68,10 @@ refuses a start without it in most cases, not in all.
    still holds. If one is left, the refusal names its user, its age and, if it is a
    known one, its application. KyPost's servers have an empty one.
 2. With the cell's own environment, keys and image version, run
-   `kypost-server fence-restored-database`. It changes nothing, prints a report
-   and exits non-zero. Keep the report: it lists the access the next step removes.
+   `kypost-server fence-restored-database`. It prints a report and exits non-zero.
+   Every connection it uses is read-only for PostgreSQL, so it changes nothing, not
+   even the tables of an older version. Keep the report: it lists the access the
+   next step removes.
 3. Run it again with `--confirm <cell> --reason <text>`, the cell as `KY_CELLS`
    names it. The reason and the report go to the audit log before the first
    change. If it stops, keep everything stopped and repeat the same command until
@@ -90,7 +92,9 @@ on this database. A run that ends before that leaves every start refused.
 It refuses, changing nothing, when another session is connected, when `--confirm`
 names another cell, and when the database holds a table or document this version
 does not know or a key that does not open (`refusals`): use the version that ran
-before the restore, or a newer one.
+before the restore, or a newer one. It also stops, changing nothing, when the
+tables are too old for this version to read: then use the version that ran before
+the restore. Only a run that is confirmed and not refused brings tables up to date.
 
 What it does: queued mail is stopped for good and a mail that was being sent stays
 uncertain, so nothing is sent twice; scheduled mail returns to Drafts;
@@ -143,7 +147,10 @@ minutes one of them, under a lock, raises it, first in the database and then in 
 bucket. A database whose
 mark is below the bucket's has lost what it had already stored: it was restored.
 Then `--mode server`, `--mode daemon` and `receiving serve` refuse to start before
-they open a store. A running process also reads the mark on every new database
+they open a store, and so do the commands that work on the database themselves:
+`receiving init`, `bind`, `accept`, `quarantine`, `blocks`, `gateway add`, `revoke`
+and `retire`, `cloudflare` (not its `init` and `status`), `accept-replica-config` and
+`migrate-native`. A running process also reads the mark on every new database
 connection, before anything else uses it. PostgreSQL ends every connection when it is
 restored, so the process does nothing on the restored database and stops
 (`/readyz` turns 503 first). The log line says how far back the database is and
@@ -157,8 +164,8 @@ What the check cannot detect:
 - a restore to a time before this version first ran, if the bucket never got a mark;
 - a mark that was deleted from the bucket, or a restored copy that is started with
   another bucket or prefix;
-- commands an operator runs by hand: they do not check. `receiving bind` and
-  `receiving accept`, which the SMTP engine runs itself without a receiving server, do;
+- `receiving receipt-keys`, which works with its own database role: do not run it
+  before the restored database is fenced;
 - a dump loaded into the database without ending its connections: a running process
   notices within about a minute.
 
@@ -172,14 +179,25 @@ What does not trip it:
   running process logs it and goes on;
 - an existing cell without a mark: it starts and creates one;
 - a new database beside an old bucket. New means that KyPost's catalog lists no store
-  at all; a database with any store and no mark is refused once the bucket has one.
+  at all; a database with any store and no mark is refused once the bucket has one;
+- one more cell in `KY_CELLS`, whatever its name. Only if no cell in it has a mark and
+  another cell does, a database with any store is refused: then list one of the
+  earlier cells too. A cell that moves here from another deployment brings its mark
+  along: let this deployment run for five minutes after the other one stopped, then
+  add the cell.
+
+A new database whose very first start is interrupted within its first moments is
+refused as well: it has one store and no mark. `fence-restored-database` cannot help,
+since there is nothing to fence, and says so. If
+`SELECT path FROM kypost_catalog.stores` lists only `state/state.db`, nothing was
+ever stored in it: drop the database, create it again, empty, and start KyPost.
 
 A failover that lost committed changes is refused too, as the small restore it is.
 Treat it as one: stop every KyPost process and run the command.
 
-The mark is one object, `<prefix>/cells/<cell>/restore/mark`, for the first cell in
-`KY_CELLS`. It is outside `bodies/`, so no purge, orphan check or storage report
-meets it. Its old versions, about 12,000 in 35 days, expire with the bucket's
+The mark is one small object per cell in `KY_CELLS`, `<prefix>/restore/<cell>`, all
+with the same value; the highest counts. They are outside `cells/`, so no purge,
+orphan check or storage report meets them. The old versions of each, about 12,000 in 35 days, expire with the bucket's
 other noncurrent versions. Never expire the current one.
 
 ### Body size histogram

@@ -179,6 +179,29 @@ func TestRestoredDatabaseRefusesAStart(t *testing.T) {
 	ck(err)
 	refused("stores without a mark", g, st)
 
+	ck(g.accept(ctx, st))
+
+	// Serving one more cell, first by name, changes nothing: a current database starts, an
+	// older one is refused. Neither does replacing all of them make it a new one.
+	ck(g.tick(ctx, st, -time.Hour))
+	t.Setenv("KY_CELLS", "a-new-1,uat-1")
+	more, err := checkRestored(ctx)
+	ck(err)
+	_, err = db.Exec(`UPDATE kypost_state.meta SET value=(value::bigint-600)::text WHERE key='restore_mark'`)
+	ck(err)
+	if _, err := checkRestored(ctx); !errors.As(err, new(restoredError)) { // not refused(): a release has no relay code for these cells
+		t.Fatal("an older mark and a new first cell:", err)
+	}
+	ck(more.accept(ctx, st)) // now both cells have the mark
+	t.Setenv("KY_CELLS", "a-new-1")
+	_, err = checkRestored(ctx)
+	ck(err)
+	t.Setenv("KY_CELLS", "b-new-1")
+	if _, err := checkRestored(ctx); !errors.As(err, new(restoredError)) || !strings.Contains(err.Error(), "KY_CELLS") {
+		t.Fatal("only cells without a mark beside another's:", err)
+	}
+	t.Setenv("KY_CELLS", "uat-1")
+
 	// Only a database without any store is a new one.
 	next := dbbackend.FreshDatabaseForTest(t)
 	orgs, err := tenancy.Open(config.StateDir(), true)

@@ -69,6 +69,11 @@ func runCloudflareReceiving(args []string, output io.Writer) (result error) {
 	action = args[0]
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	ctx, ended, err := guardCommand(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { result = ended(result) }()
 	r, err := openReceivingRuntime(ctx, false)
 	if err != nil {
 		return err

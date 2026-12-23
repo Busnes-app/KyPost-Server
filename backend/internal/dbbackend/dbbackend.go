@@ -123,6 +123,23 @@ func Check(ctx context.Context) error {
 	return err
 }
 
+// inspecting is set while the process may only look (Inspecting).
+var inspecting atomic.Bool
+
+// Inspecting switches the process between looking at a database and using it. While it looks,
+// PostgreSQL refuses every write of a handle opened since, Open creates and changes no
+// schema, and Check no catalog: a store that is missing is ErrNotFound. A handle keeps what
+// it was opened with, so open them again afterwards. fence-restored-database only.
+func Inspecting(on bool) {
+	mu.Lock()
+	defer mu.Unlock()
+	inspecting.Store(on)
+	if catalog != nil {
+		_ = catalog.Close()
+	}
+	catalog, ready = nil, false
+}
+
 func root(ctx context.Context) (*sql.DB, error) {
 	s := current()
 	if s.err != nil {
@@ -131,7 +148,7 @@ func root(ctx context.Context) (*sql.DB, error) {
 	mu.Lock()
 	defer mu.Unlock()
 	if catalog == nil {
-		db, err := facadeLocked(s.url, "", false, false)
+		db, err := facadeLocked(s.url, "", inspecting.Load(), false)
 		if err != nil {
 			return nil, err
 		}
@@ -152,10 +169,18 @@ func root(ctx context.Context) (*sql.DB, error) {
 	if err := checkServer(ctx, catalog); err != nil {
 		return nil, fmt.Errorf("Postgres at %s: %w", where, scrub(err, s.url))
 	}
-	if _, err := catalog.ExecContext(ctx, catalogDDL); err != nil {
+	if inspecting.Load() {
+		var present bool
+		if err := catalog.QueryRowContext(ctx, `SELECT to_regclass('kypost_catalog.stores') IS NOT NULL`).Scan(&present); err != nil {
+			return nil, scrub(err, s.url)
+		}
+		if !present {
+			return nil, fmt.Errorf("the database on %s holds no KyPost data", where)
+		}
+	} else if _, err := catalog.ExecContext(ctx, catalogDDL); err != nil {
 		return nil, fmt.Errorf("creating the store catalog on %s: %w", where, scrub(err, s.url))
 	}
-	if testHook() && os.Getenv(EnvTestSkipStaleSweep) == "" && !sweptURLs[s.url] {
+	if testHook() && !inspecting.Load() && os.Getenv(EnvTestSkipStaleSweep) == "" && !sweptURLs[s.url] {
 		if err := dropStaleTestSchemas(ctx, catalog); err != nil {
 			return nil, err
 		}
@@ -195,8 +220,10 @@ func checkServer(ctx context.Context, db *sql.DB) error {
 	if !utf8 || !lowerASCII || !bytewise {
 		return errLocale
 	}
-	if _, err := db.ExecContext(ctx, `CREATE EXTENSION IF NOT EXISTS citext SCHEMA public`); err != nil {
-		return fmt.Errorf("creating the citext extension: %w", err)
+	if !inspecting.Load() {
+		if _, err := db.ExecContext(ctx, `CREATE EXTENSION IF NOT EXISTS citext SCHEMA public`); err != nil {
+			return fmt.Errorf("creating the citext extension: %w", err)
+		}
 	}
 	var keepsAccents, foldsASCII bool
 	if err := db.QueryRowContext(ctx, `SELECT 'É'::public.citext<>'é'::public.citext, 'A'::public.citext='a'::public.citext`).Scan(&keepsAccents, &foldsASCII); err != nil {
@@ -314,6 +341,9 @@ type Options struct {
 // keeps SQLite's one writer per file; reads take no lock. The handle holds no connection:
 // each statement or transaction borrows one from the process's shared pool (shared.go).
 func Open(path string, o Options) (*sql.DB, error) {
+	if inspecting.Load() {
+		o.Create, o.ReadOnly, o.RowWrites = false, true, false
+	}
 	ctx := context.Background()
 	cat, err := root(ctx)
 	if err != nil {
@@ -363,6 +393,9 @@ func pool(schema string, readOnly, rowWrites bool) (*sql.DB, error) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
+	if inspecting.Load() {
+		readOnly, rowWrites = true, false
+	}
 	return facadeLocked(s.url, schema, readOnly, rowWrites)
 }
 
