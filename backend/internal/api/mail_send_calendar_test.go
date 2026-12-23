@@ -168,13 +168,12 @@ func TestHostedCalendarReplyIsOnlyAnAnswer(t *testing.T) {
 	check(fx, err)
 	from, _, err := fx.srv.nativeMailAssignment(t.Context(), fx.a.ID)
 	check(fx, err)
-	organizer, _, err := fx.srv.nativeMailAssignment(t.Context(), fx.other.ID)
-	check(fx, err)
+	const organizer = "organizer@outside.test" // one on this server gets no readable mail
 	box := fx.openMailbox(fx.a)
-	reply := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:e1@x.test\r\nDESCRIPTION:Something else\r\nX-NOTE:Something else\r\nORGANIZER;CN=Something else:mailto:" + organizer.Address + "\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:" + from.Address + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	reply := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:e1@x.test\r\nDESCRIPTION:Something else\r\nX-NOTE:Something else\r\nORGANIZER;CN=Something else:mailto:" + organizer + "\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:" + from.Address + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
 	send := func(change map[string]any) *httptest.ResponseRecorder {
 		t.Helper()
-		payload := map[string]any{"to": strings.ToUpper(organizer.Address), "from": from.Address, "subject": "Accepted: Team lunch", "body": "Something <b>else</b>", "mode": "html",
+		payload := map[string]any{"to": strings.ToUpper(organizer), "from": from.Address, "subject": "Accepted: Team lunch", "body": "Something <b>else</b>", "mode": "html",
 			"calendarReply": map[string]string{"ics": reply}}
 		for k, v := range change {
 			payload[k] = v
@@ -184,11 +183,11 @@ func TestHostedCalendarReplyIsOnlyAnAnswer(t *testing.T) {
 	}
 	for name, change := range map[string]map[string]any{
 		"someone else":     {"to": "visible@outside.test"},
-		"two recipients":   {"to": organizer.Address + ", visible@outside.test"},
+		"two recipients":   {"to": organizer + ", visible@outside.test"},
 		"a cc":             {"cc": "visible@outside.test"},
 		"a bcc":            {"bcc": "visible@outside.test"},
 		"a file":           {"attachments": []map[string]string{{"name": "a.txt", "mimeType": "text/plain", "dataBase64": "YQ=="}}},
-		"for someone else": {"calendarReply": map[string]string{"ics": strings.Replace(reply, "ACCEPTED:mailto:"+from.Address, "ACCEPTED:mailto:"+organizer.Address, 1)}},
+		"for someone else": {"calendarReply": map[string]string{"ics": strings.Replace(reply, "ACCEPTED:mailto:"+from.Address, "ACCEPTED:mailto:"+organizer, 1)}},
 		"for an outsider":  {"calendarReply": map[string]string{"ics": strings.Replace(reply, "ACCEPTED:mailto:"+from.Address, "ACCEPTED:mailto:visible@outside.test", 1)}},
 		"from the default": {"from": "", "calendarReply": map[string]string{"ics": strings.Replace(reply, "ACCEPTED:mailto:"+from.Address, "ACCEPTED:mailto:visible@outside.test", 1)}},
 		"without an event": {"calendarReply": map[string]string{"ics": "BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:e1\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"}},
@@ -210,7 +209,7 @@ func TestHostedCalendarReplyIsOnlyAnAnswer(t *testing.T) {
 	check(fx, err)
 	job, _, _, err := box.ReadOutbound(t.Context(), key, queued.OutboxID)
 	check(fx, err)
-	if len(job.Deliveries) != 1 || len(job.Deliveries[0].Recipients) != 1 || !strings.EqualFold(job.Deliveries[0].Recipients[0], organizer.Address) {
+	if len(job.Deliveries) != 1 || len(job.Deliveries[0].Recipients) != 1 || !strings.EqualFold(job.Deliveries[0].Recipients[0], organizer) {
 		t.Fatalf("answer goes to %+v", job.Deliveries)
 	}
 	raw := job.Deliveries[0].Raw
