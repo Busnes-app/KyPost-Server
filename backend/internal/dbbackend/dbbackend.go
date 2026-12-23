@@ -600,6 +600,18 @@ func Stage(ctx context.Context, moves map[string]string, beforeCommit func() err
 				return err
 			}
 		}
+		// The account has its place only now, so the list of its phones starts here.
+		if err := tx.QueryRowContext(ctx, `SELECT kind FROM kypost_catalog.stores WHERE path=?`, newRel).Scan(&kind); err != nil {
+			return err
+		}
+		if kind == pendingPrefix+"state" {
+			if _, err := tx.ExecContext(ctx, `SET LOCAL search_path TO `+QuoteIdent(newSchema)+`, public`); err != nil {
+				return err
+			}
+			if err := trackDevicesTx(ctx, tx, newSchema, newRel); err != nil {
+				return err
+			}
+		}
 	}
 	if err := beforeCommit(); err != nil {
 		return err

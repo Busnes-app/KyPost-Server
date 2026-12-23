@@ -135,6 +135,41 @@ func TestDeviceListFollowsTheAccounts(t *testing.T) {
 	}
 }
 
+// A Mail account's database is prepared under another name and moved into place. Its first
+// phone is known at once, without waiting for the background fill.
+func TestDeviceListKnowsAPreparedAccount(t *testing.T) {
+	stores, holder, _, _ := deviceAccounts(t, "a")
+	usersDir := filepath.Dir(stores["a"].baseDir)
+	stage := filepath.Join(filepath.Dir(usersDir), "preparing", "account")
+	st, err := New(stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(usersDir, "new", "state.db")
+	if err := dbbackend.Stage(t.Context(), map[string]string{filepath.Join(stage, "state.db"): target}, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbbackend.Settle(t.Context(), target); err != nil {
+		t.Fatal(err)
+	}
+	if got := holder("nobody"); got != "" {
+		t.Fatalf("the list is %q after a new account", got)
+	}
+	if st, err = New(filepath.Dir(target)); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.UpsertNativeDevice(NativeDevice{DeviceID: "first", Platform: "android", PushToken: "t", SecretHash: "h"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := holder("first"); got != "new" {
+		t.Fatalf("the new account's phone is held by %q", got)
+	}
+}
+
 // Accounts from before the list, or from an earlier version's server beside this one, are
 // listed once. Where two already hold one ID, the later pairing keeps it.
 func TestDeviceListIsFilled(t *testing.T) {
