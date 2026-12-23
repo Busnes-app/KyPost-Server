@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
@@ -240,7 +241,7 @@ func TestServeInbox_UnavailableBodyKeepsThePage(t *testing.T) {
 	srv := newTestServer(t)
 	u := clientProtectedUser(t, srv)
 	cache := testInboxCache(t)
-	fake := &fakeMailClient{overviews: inboxTestOverviews(3), bodies: map[int]string{1: "one", 2: "two", 3: "three"}, bodyUnavailable: map[int]bool{2: true}}
+	fake := &fakeMailClient{overviews: inboxTestOverviews(3), bodies: map[int]string{1: "one", 2: "two", 3: "three"}, bodyUnavailable: map[int]bool{1: true, 2: true}, bodyLost: map[int]bool{1: true}}
 	load := func() map[string]string {
 		t.Helper()
 		rec := httptest.NewRecorder()
@@ -251,25 +252,36 @@ func TestServeInbox_UnavailableBodyKeepsThePage(t *testing.T) {
 		out := map[string]string{}
 		for _, e := range allEmails(decodeInboxResponse(t, rec)) {
 			out[e.MessageID] = e.Body
+			if e.BodyUnavailable {
+				out[e.MessageID] = "unavailable"
+			}
+			if e.BodyLost {
+				out[e.MessageID] = "lost"
+			}
 		}
 		return out
 	}
-	if got := load(); len(got) != 3 || got["1"] != "one" || got["2"] != "" || got["3"] != "three" {
+	if got := load(); len(got) != 3 || got["1"] != "lost" || got["2"] != "unavailable" || got["3"] != "three" {
 		t.Fatalf("page with one unavailable body: %v", got)
 	}
 	fake.bodyUnavailable = nil
-	if got := load(); len(got) != 3 || got["2"] != "two" {
+	if got := load(); len(got) != 3 || got["1"] != "one" || got["2"] != "two" {
 		t.Fatalf("page once the body can be read: %v", got)
 	}
-	if want := []int{2}; !slices.Equal(fake.lastBodyUIDs, want) {
+	if want := []int{1, 2}; !slices.Equal(fake.lastBodyUIDs, want) {
 		t.Fatalf("the next load fetched %v, want %v", fake.lastBodyUIDs, want)
 	}
 }
 
-// Opening a message whose body cannot be read is an error, never an empty message.
+// Opening a message whose body cannot be read is an error, never an empty message; one that
+// is gone for good says so, and is not worth another try.
 func TestMailBodyUnavailable(t *testing.T) {
 	srv, userID := mailBodyServer(t, &fakeMailClient{bodies: map[int]string{7: "text"}, bodyUnavailable: map[int]bool{7: true}})
 	if rec, _ := fetchMailBody(t, srv, userID, "messageId=7&mailbox=INBOX"); rec.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	srv, userID = mailBodyServer(t, &fakeMailClient{bodyUnavailable: map[int]bool{7: true}, bodyLost: map[int]bool{7: true}})
+	if rec, _ := fetchMailBody(t, srv, userID, "messageId=7&mailbox=INBOX"); rec.Code != http.StatusGone || !strings.Contains(rec.Body.String(), `"code":"body_lost"`) {
+		t.Fatalf("lost: status = %d, body=%s", rec.Code, rec.Body.String())
 	}
 }

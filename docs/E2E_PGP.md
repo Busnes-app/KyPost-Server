@@ -427,6 +427,9 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   drafts and Sent copies stored before own copies were sealed are left as they are. A
   message moved or deleted while a
   tick runs ends that tick without advancing the cursor, so it is never skipped.
+  A message whose content is lost in object storage is logged, stepped over and
+  encrypted when its content is back; any other failed read stops the sweep until
+  the next tick.
   Each batch takes its own hold on the key before reading it and keeps it through
   its commits, so the key cannot be deleted or replaced while mail is encrypted to
   it, however many of the owner's mailboxes are swept at once; a batch skips its
@@ -1628,7 +1631,12 @@ refusals still apply. The route cannot retire v4 or overwrite an installed v6 ke
 
 Bootstrap adds `publicKeyV6`, `fingerprintV6`, and boolean `v6Ready`. Readiness is
 computed from all paired devices on each use, requiring `openpgp` v6+rfc9980 and
-confirmed X-Wing delivery of the current complete ring. No-device accounts are
+confirmed X-Wing delivery of the current complete ring. For a hosted account it
+counts only phones that can currently be used, leaving out those an hour or more past
+their end time (`state.HostedNativeDeviceBounds`): they are refused until they sign in
+again. A phone that signs in again with an app too old for v6 cannot open mail
+encrypted to v6 meanwhile. It must update the app and set up encrypted mail once
+more, and can then read all of it. Self-hosted phones always count. No-device accounts are
 ready; failed state reads are never readiness. A v6 certificate that is expired,
 revoked or cannot encrypt now is never ready. Until ready, incoming encryption,
 Sent, drafts and autosaves use v4. The browser validates its unlocked ring against

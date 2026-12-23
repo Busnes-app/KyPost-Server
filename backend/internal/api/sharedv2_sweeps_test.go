@@ -63,7 +63,7 @@ func TestOrgUsagesSharedSumsEachOrg(t *testing.T) {
 	}
 
 	// Push routing names the subscriber's account and nothing for a miss;
-	// with no body tombstone or token backfill due, neither pass opens a
+	// with no body tombstone, failed read or token backfill due, no pass opens a
 	// mailbox (srv has no lifecycle to open one with).
 	if _, err := e.Super.Exec(ctx, `UPDATE kypost_user_state.scopes SET subscriber_id = 'sub-3' WHERE scope_id = 'u3'`); err != nil {
 		t.Fatal(err)
@@ -78,6 +78,9 @@ func TestOrgUsagesSharedSumsEachOrg(t *testing.T) {
 	var after mailbox.MailboxRef
 	if n := srv.sweepBodiesShared(ctx, time.Now(), &after); n != 0 {
 		t.Errorf("body sweep with nothing due deleted %d", n)
+	}
+	if n := srv.lostBodiesShared(ctx, &after); n != 0 {
+		t.Errorf("%d lost bodies with no failed read", n)
 	}
 	if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.mailboxes SET thread_ver_done = active_thread_key_ver`); err != nil {
 		t.Fatal(err)

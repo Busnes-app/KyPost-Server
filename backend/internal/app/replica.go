@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -230,6 +231,11 @@ func runAcceptReplicaConfig(args []string, stdout io.Writer) error {
 		return err
 	}
 	_, err = fmt.Fprintf(stdout, "Recorded this container's shared settings. Changed: %s\n", strings.Join(changed, ", "))
+	if err == nil && slices.ContainsFunc(changed, func(name string) bool {
+		return name == "KYPOST_S3_ENDPOINT" || name == "KYPOST_S3_BUCKET" || name == "KYPOST_S3_PREFIX"
+	}) {
+		_, err = fmt.Fprintln(stdout, "Object storage changed: before you start KyPost, check that the copy is complete; missing messages count as lost after about an hour. A lost message opens again when its object is back.")
+	}
 	return err
 }
 

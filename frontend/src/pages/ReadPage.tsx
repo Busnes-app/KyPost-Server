@@ -194,6 +194,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   // an empty pane must not read as "this message has no text" when the fetch
   // is what failed.
   const [bodyStatus, setBodyStatus] = useState("");
+  // The failure shown is one another try can clear.
+  const [bodyRetry, setBodyRetry] = useState(false);
   const bodyCacheRef = useRef(new Map<string, Promise<{ body: string; bodyMode?: "html" | "plain" }>>());
   const [attachments, setAttachments] = useState<AttachmentInfo[]>([]);
   const [attachmentsLoading, setAttachmentsLoading] = useState(false);
@@ -1243,6 +1245,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     searchViewRef.current++;
     setSearchResults(results);
   }
+  const [searchIncomplete, setSearchIncomplete] = useState(false);
+  const [searchLost, setSearchLost] = useState(0);
   const searchKey = searchQuery.trim() ? `${searchField}\n${searchQuery}` : "";
   const lastSearchKeyRef = useRef("");
   async function performSearch() {
@@ -1260,11 +1264,13 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     setSearching(true);
     setActionError("");
     try {
-      const response = await getJSON<{ results: InboxEmail[] }>(
+      const response = await getJSON<{ results: InboxEmail[]; incomplete?: boolean; lostNotSearched?: number }>(
         `/api/mail/search?q=${encodeURIComponent(searchQuery)}&field=${encodeURIComponent(searchField)}${mailbox ? `&mailbox=${encodeURIComponent(mailbox)}` : ""}&limit=100`
       );
       if (searchId !== searchIdRef.current) return;
       replaceSearchResults((response.results ?? []).filter((item) => !movedDuringSearch.has(item.messageId)));
+      setSearchIncomplete(response.incomplete === true);
+      setSearchLost(response.lostNotSearched ?? 0);
       setSearchMode(true);
     } catch (e) {
       if (searchId !== searchIdRef.current) return;
@@ -1549,6 +1555,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
 
     let cancelled = false;
     setBodyStatus("loading");
+    setBodyRetry(false);
     (async () => {
       try {
         const { body, bodyMode, receipt } = await fetchMessageBody(message);
@@ -1559,7 +1566,14 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         );
       } catch (e) {
         if (cancelled) return;
-        setBodyStatus(toErrorMessage(e, "could not load this message"));
+        // 410: gone for good. Other refusals say why; the rest may work next time.
+        const code = (e as { status?: number } | null)?.status ?? 500;
+        setBodyRetry(code >= 500);
+        setBodyStatus(
+          code === 410 ? "The content of this message was lost. Only its sender, subject and date are left."
+            : code >= 500 ? "This message couldn't be loaded."
+              : toErrorMessage(e, "could not load this message")
+        );
         // Settle body so this does not re-run. Reopening retries anyway: the
         // list item it selects from carries no body of its own.
         setSelected((current) =>
@@ -1675,6 +1689,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     setShowRawEmail(false);
     setActionError("");
     setBodyStatus("");
+    setBodyRetry(false);
     setAttachments([]);
     setAttachmentsError("");
     setAttachmentsLoading(false);
@@ -1964,6 +1979,17 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
             <p style={{ fontSize: "0.9rem", color: "var(--ink-weaker)" }}>
               Found {searchResults.length} result{searchResults.length === 1 ? "" : "s"}
             </p>
+            {searchIncomplete ? (
+              <p className="notice" role="status">
+                Some messages couldn't be searched, so there may be more matches.{" "}
+                <button type="button" className="link-button" disabled={searching} onClick={() => void performSearch()}>Search again</button>
+              </p>
+            ) : null}
+            {searchLost > 0 ? (
+              <p className="notice" role="status">
+                The text of {searchLost} message{searchLost === 1 ? "" : "s"} was lost in storage and couldn't be searched.
+              </p>
+            ) : null}
           </div>
           {searchResults.length === 0 ? (
             <div className="inbox-empty-state">
@@ -2580,6 +2606,11 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                     );
                   }
                 })() : null}
+                {bodyRetry ? (
+                  <button type="button" className="btn-ghost" onClick={() => setSelected((current) => current && { ...current, body: undefined })}>
+                    Try again
+                  </button>
+                ) : null}
                 <div className="email-reader-foot">
                   {!showRawEmail && (
                     <p>Remote images are not loaded by default.</p>

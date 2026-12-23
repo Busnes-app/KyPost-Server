@@ -29,6 +29,7 @@ type watchedBucket struct {
 	objects        map[string][]byte
 	refuse         bool
 	onPut          func()
+	onGet          func()
 	http           http.RoundTripper
 	want           int
 	reading, peak  int
@@ -82,7 +83,7 @@ func (b *watchedBucket) RoundTrip(r *http.Request) (*http.Response, error) {
 	b.mu.Lock()
 	b.reading++
 	b.asked[r.URL.Path] = true
-	dead := b.dead
+	dead, onGet := b.dead, b.onGet
 	b.peak = max(b.peak, b.reading)
 	if b.reading == b.want && !b.togetherClosed {
 		close(b.together)
@@ -90,6 +91,9 @@ func (b *watchedBucket) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	wait := b.together
 	b.mu.Unlock()
+	if onGet != nil {
+		onGet()
+	}
 	defer func() {
 		b.mu.Lock()
 		b.reading--

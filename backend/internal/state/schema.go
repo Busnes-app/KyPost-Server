@@ -678,6 +678,8 @@ const (
 	// cannot see the daemon process's in-memory health.Service. See
 	// health/daemon.go.
 	metaDaemonHealth = "daemon_health"
+	// How many message bodies the last hourly check found lost (api/body_sweep.go).
+	metaLostBodies = "lost_bodies"
 	// Bumped in the same transaction as every change to sorter_corrections, so
 	// the daemon retrains a user's sorter only when the API process (or it) has
 	// actually recorded something new.

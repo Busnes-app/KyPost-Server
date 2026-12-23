@@ -20,6 +20,7 @@ import (
 	"net/mail"
 	"net/netip"
 	"net/textproto"
+	"slices"
 	"sort"
 	"strings"
 
@@ -86,7 +87,7 @@ func Check(ctx context.Context, c config.OutboundScanConfig, deliveries []mailbo
 		}
 		out := Outside(d.Recipients, localDomains)
 		outside = outside || out
-		if encrypted(d.Raw) {
+		if headers := encrypted(d.Raw); headers != nil {
 			if (out || warmup) && len(d.Raw) > MaxOpaqueBytes {
 				return "opaque_size", ErrOpaqueSize
 			}
@@ -95,14 +96,9 @@ func Check(ctx context.Context, c config.OutboundScanConfig, deliveries []mailbo
 			if (out || warmup) && !placeholderSubject(d.Raw) {
 				return "metadata", ErrMetadata
 			}
-			if head, _, ok := bytes.Cut(d.Raw, []byte("\r\n\r\n")); ok && out {
-				headers := append(append([]byte{}, head...), "\r\n\r\n"...)
-				if hash := sha256.Sum256(headers); !seen[hash] {
-					seen[hash] = true
-					scan = append(scan, headers)
-				}
-			} else if out {
-				return "metadata", ErrMetadata
+			if hash := sha256.Sum256(headers); out && !seen[hash] {
+				seen[hash] = true
+				scan = append(scan, headers)
 			}
 			continue
 		}
@@ -156,30 +152,65 @@ func Check(ctx context.Context, c config.OutboundScanConfig, deliveries []mailbo
 	return verdict, nil
 }
 
-func encrypted(raw []byte) bool {
+// encryptedPreamble is the one line our web, Android and Apple apps write before the
+// first boundary (wrapAsPGPMime). Exact on purpose: other text there is readable mail.
+const encryptedPreamble = "This is an OpenPGP/MIME encrypted message (RFC 3156)."
+
+// onlyParts reports whether body is its MIME parts and nothing readable around them:
+// encryptedPreamble or nothing before the first boundary, only blank space after the
+// closing one. A MIME reader skips every line it does not take for a boundary, so both
+// must be exactly that.
+func onlyParts(body []byte, boundary string) bool {
+	delimiter := []byte("--" + boundary)
+	rest := body
+	if after, ok := bytes.CutPrefix(body, []byte(encryptedPreamble)); ok {
+		if rest, ok = cutNewline(after); !ok {
+			return false
+		}
+	}
+	rest, ok := bytes.CutPrefix(rest, delimiter)
+	if !ok {
+		return false
+	}
+	if _, ok = cutNewline(rest); !ok {
+		return false
+	}
+	// The first closing line, not the last: a reader stops there.
+	_, epilogue, ok := bytes.Cut(rest, slices.Concat([]byte("\n"), delimiter, []byte("--")))
+	return ok && len(bytes.TrimSpace(epilogue)) == 0
+}
+
+func cutNewline(b []byte) ([]byte, bool) {
+	return bytes.CutPrefix(bytes.TrimPrefix(b, []byte("\r")), []byte("\n"))
+}
+
+// encrypted returns the header block of end-to-end encrypted mail, or nil for any other.
+// The block is every byte the header reader took, whatever its line endings, so no
+// visible header can sit outside of what is scanned.
+func encrypted(raw []byte) []byte {
 	message, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil || len(message.Header["Content-Type"]) != 1 {
-		return false
+		return nil
 	}
 	_, params, err := mime.ParseMediaType(message.Header.Get("Content-Type"))
 	if err != nil || params["boundary"] == "" {
-		return false
+		return nil
 	}
 	body, err := io.ReadAll(message.Body)
 	if err != nil {
-		return false
+		return nil
 	}
-	boundary := []byte("--" + params["boundary"])
-	first, last := bytes.Index(body, boundary), bytes.LastIndex(body, append(append([]byte{}, boundary...), '-', '-'))
-	if first < 0 || last < first || len(bytes.TrimSpace(body[:first])) != 0 || len(bytes.TrimSpace(body[last+len(boundary)+2:])) != 0 {
-		return false
+	if !onlyParts(body, params["boundary"]) {
+		return nil
 	}
 	armored, err := pgpmail.ExtractPGPMIMEEncryptedPayload(raw)
 	if err != nil {
-		return false
+		return nil
 	}
-	_, err = pgpmail.InspectEncryptedPackets(armored)
-	return err == nil
+	if _, err = pgpmail.InspectEncryptedPackets(armored); err != nil {
+		return nil
+	}
+	return raw[:len(raw)-len(body)]
 }
 
 // bodyOnly refuses any file: a named or attachment part, or any leaf that is not

@@ -137,6 +137,35 @@ func TestSuspendedOrgKeepsItsPhones(t *testing.T) {
 	}
 }
 
+// An organisation suspended and resumed before its members' logouts arrive: they are done,
+// nothing has ended and the members are served.
+func TestLogoutForAnOrgResumedSince(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	provisionMember(t, srv, db, "alice", orgA)
+	feed := suiteFeed(t, idp)
+	p := signedInPhone(t, srv, idp, "sid-phone")
+	claims := hostedClaims(true)
+	claims["sid"] = "sid-browser"
+	idp.SetClaims(claims)
+	rec := runSSOFlow(t, srv, idp, nil, false)
+	browser := sessionCookieFrom(rec)
+	if browser == nil {
+		t.Fatalf("sign-in: %d %s", rec.Code, rec.Body)
+	}
+	feed.set(0, listed(orgA, "active", orgRow(t, db, orgA).Revision+2)) // suspended at +1
+	for _, sid := range []string{"sid-phone", "sid-browser"} {
+		if code := backchannelLogout(t, srv, idp, "alice", sid, orgA, "org_not_active"); code != http.StatusOK {
+			t.Fatalf("logout of %s: %d, want 200", sid, code)
+		}
+	}
+	if code, reason := phoneAnswer(t, srv, p); code != http.StatusOK {
+		t.Fatalf("phone: %d %q", code, reason)
+	}
+	if !sessionAlive(srv, browser) {
+		t.Fatal("the web session ended")
+	}
+}
+
 // A person disabled or removed is device_revoked whatever else is true: in a suspended
 // organisation, and after the sign-in settings changed.
 func TestDeactivatedPersonsPhoneIsRevoked(t *testing.T) {

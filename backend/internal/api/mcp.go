@@ -721,6 +721,8 @@ func readForAgent(ctx context.Context, client imapadapter.Client, folder string,
 	switch {
 	case !ok:
 		return mcpMessage{}, errors.New(msgNoMessage)
+	case c.Lost:
+		return mcpMessage{}, imapadapter.ErrBodyLost
 	case c.Unavailable:
 		return mcpMessage{}, errors.New(msgMailUnavailable)
 	case c.ParseError:
