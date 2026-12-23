@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -476,6 +477,97 @@ func TestWholeMessagePolicy(t *testing.T) {
 				t.Fatalf("verdict=%s error=%v calls=%d", verdict, err, calls.Load())
 			}
 		})
+	}
+}
+
+// The bytes our apps hand over, with the line they write before the first boundary.
+// The web file is built by the web app's own code (frontend/src/lib/pgpMimeFixture.test.ts).
+func TestAppsEncryptedMailIsRecognised(t *testing.T) {
+	web, err := os.ReadFile("../../../testdata/pgp-mime-web.eml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	armored, err := pgpmail.ExtractPGPMIMEEncryptedPayload(web)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Android's PgpMimeWriter.kt and Apple's PgpMimeWriter.swift, line by line.
+	native := strings.Join([]string{
+		"From: me@local.test", "To: you@outside.test", "Subject: ...", "Date: Tue, 22 Dec 2026 00:00:00 GMT", "MIME-Version: 1.0",
+		`Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary="kypost-pgp-boundary-0a1b"`, "",
+		"This is an OpenPGP/MIME encrypted message (RFC 3156).",
+		"--kypost-pgp-boundary-0a1b", "Content-Type: application/pgp-encrypted", "Content-Description: PGP/MIME version identification", "", "Version: 1", "",
+		"--kypost-pgp-boundary-0a1b", `Content-Type: application/octet-stream; name="encrypted.asc"`, "Content-Description: OpenPGP encrypted message",
+		`Content-Disposition: inline; filename="encrypted.asc"`, "", armored, "", "--kypost-pgp-boundary-0a1b--", "",
+	}, "\r\n")
+	for name, raw := range map[string]string{
+		"web": string(web), "android and apple": native,
+		"bare line feeds": strings.ReplaceAll(native, "\r\n", "\n"),
+		"no line":         strings.Replace(native, encryptedPreamble+"\r\n", "", 1),
+	} {
+		if !encrypted([]byte(raw)) {
+			t.Errorf("%s: not recognised as encrypted", name)
+		}
+	}
+	for _, raw := range [][]byte{web, []byte(native)} {
+		c, _ := fixture(t, cleanVerdict)
+		if verdict, err := Check(context.Background(), c, one("you@local.test", raw), []string{"local.test"}, true); err != nil || verdict != "internal" {
+			t.Errorf("new account to a member: %s %v", verdict, err)
+		}
+		if verdict, err := Check(context.Background(), c, one("you@outside.test", raw), []string{"local.test"}, false); err != nil || verdict != "encrypted_small" {
+			t.Errorf("paid account to outside: %s %v", verdict, err)
+		}
+	}
+
+	// Anything readable around the parts, also where a MIME reader would skip it.
+	const first, last = "--kypost-pgp-boundary-0a1b\r\nContent-Type: application/pgp-encrypted", "--kypost-pgp-boundary-0a1b--"
+	line := encryptedPreamble + "\r\n"
+	for name, change := range map[string][2]string{
+		"one more word":                {line, strings.TrimSpace(line) + " hello\r\n"},
+		"a word before":                {line, "hello " + line},
+		"the line twice":               {line, line + line},
+		"text after the line":          {line, line + "hello\r\n"},
+		"other text":                   {line, "hello\r\n"},
+		"another case":                 {line, strings.ToUpper(line)},
+		"no line break":                {line, strings.TrimSpace(line)},
+		"a blank line after it":        {line, line + "\r\n"},
+		"text on the boundary line":    {first, "--kypost-pgp-boundary-0a1b hello\r\n" + first},
+		"an indented boundary":         {line, " --kypost-pgp-boundary-0a1b\r\nhello\r\n"},
+		"a boundary with a form feed":  {line, "--kypost-pgp-boundary-0a1b\f\r\nhello\r\n"},
+		"a carriage return before it":  {line, "\r--kypost-pgp-boundary-0a1b\r\nhello\r\n"},
+		"text after the end":           {last, last + "\r\nhello"},
+		"text on the closing line":     {last, last + " hello"},
+		"text between two end lines":   {last, last + "\r\nhello\r\n" + last},
+		"the line again after the end": {last, last + "\r\n" + line},
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw := []byte(strings.Replace(native, change[0], change[1], 1))
+			if string(raw) == native || encrypted(raw) {
+				t.Fatal("readable text passed as encrypted")
+			}
+			c, calls := fixture(t, cleanVerdict)
+			if _, err := Check(context.Background(), c, one("you@outside.test", raw), []string{"local.test"}, false); err != ErrFiles || calls.Load() != 0 {
+				t.Fatalf("to outside: %v, %d scans", err, calls.Load())
+			}
+			if _, err := Check(context.Background(), c, one("you@local.test", raw), []string{"local.test"}, true); err != ErrWarmupFiles {
+				t.Fatalf("new account: %v", err)
+			}
+		})
+	}
+
+	// The part reader refuses this one as well; the check must not lean on that.
+	if onlyParts([]byte(encryptedPreamble+"--b\r\n\r\n--b--"), "b") || !onlyParts([]byte(line+"--b\r\n\r\n--b--"), "b") {
+		t.Fatal("the line and the boundary must be on lines of their own")
+	}
+
+	// A file beside the line is still a file.
+	file := []byte(strings.Replace(string(withFile("a.pdf", "application/pdf", "x")), "\r\n\r\n", "\r\n\r\n"+line, 1))
+	c, _ := fixture(t, cleanVerdict)
+	if _, err := Check(context.Background(), c, one("you@outside.test", file), []string{"local.test"}, false); err != ErrFiles {
+		t.Fatalf("file to outside: %v", err)
+	}
+	if _, err := Check(context.Background(), c, one("you@local.test", file), []string{"local.test"}, true); err != ErrWarmupFiles {
+		t.Fatalf("file from a new account: %v", err)
 	}
 }
 

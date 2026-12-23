@@ -20,6 +20,7 @@ import (
 	"net/mail"
 	"net/netip"
 	"net/textproto"
+	"slices"
 	"sort"
 	"strings"
 
@@ -156,6 +157,38 @@ func Check(ctx context.Context, c config.OutboundScanConfig, deliveries []mailbo
 	return verdict, nil
 }
 
+// encryptedPreamble is the one line our web, Android and Apple apps write before the
+// first boundary (wrapAsPGPMime). Exact on purpose: other text there is readable mail.
+const encryptedPreamble = "This is an OpenPGP/MIME encrypted message (RFC 3156)."
+
+// onlyParts reports whether body is its MIME parts and nothing readable around them:
+// encryptedPreamble or nothing before the first boundary, only blank space after the
+// closing one. A MIME reader skips every line it does not take for a boundary, so both
+// must be exactly that.
+func onlyParts(body []byte, boundary string) bool {
+	delimiter := []byte("--" + boundary)
+	rest := body
+	if after, ok := bytes.CutPrefix(body, []byte(encryptedPreamble)); ok {
+		if rest, ok = cutNewline(after); !ok {
+			return false
+		}
+	}
+	rest, ok := bytes.CutPrefix(rest, delimiter)
+	if !ok {
+		return false
+	}
+	if _, ok = cutNewline(rest); !ok {
+		return false
+	}
+	// The first closing line, not the last: a reader stops there.
+	_, epilogue, ok := bytes.Cut(rest, slices.Concat([]byte("\n"), delimiter, []byte("--")))
+	return ok && len(bytes.TrimSpace(epilogue)) == 0
+}
+
+func cutNewline(b []byte) ([]byte, bool) {
+	return bytes.CutPrefix(bytes.TrimPrefix(b, []byte("\r")), []byte("\n"))
+}
+
 func encrypted(raw []byte) bool {
 	message, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil || len(message.Header["Content-Type"]) != 1 {
@@ -169,9 +202,7 @@ func encrypted(raw []byte) bool {
 	if err != nil {
 		return false
 	}
-	boundary := []byte("--" + params["boundary"])
-	first, last := bytes.Index(body, boundary), bytes.LastIndex(body, append(append([]byte{}, boundary...), '-', '-'))
-	if first < 0 || last < first || len(bytes.TrimSpace(body[:first])) != 0 || len(bytes.TrimSpace(body[last+len(boundary)+2:])) != 0 {
+	if !onlyParts(body, params["boundary"]) {
 		return false
 	}
 	armored, err := pgpmail.ExtractPGPMIMEEncryptedPayload(raw)
