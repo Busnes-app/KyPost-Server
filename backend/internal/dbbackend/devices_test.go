@@ -62,16 +62,18 @@ func TestUnknownPhoneReadsNoAccounts(t *testing.T) {
 			t.Errorf("%s: more than %d pages\n%s", step, most, text)
 		}
 	}
-	// The test counts pages, so it says itself when the table is cleaned and its statistics are new.
+	// The test counts pages, so it says itself when the table is cleaned and its statistics are
+	// new. Work on stores in the background would keep old entries from being skipped.
 	run(`ALTER TABLE kypost_catalog.devices_unlisted SET (autovacuum_enabled = false)`)
+	run(`ALTER TABLE kypost_catalog.stores SET (autovacuum_enabled = false)`)
 	run(`INSERT INTO kypost_catalog.stores (path, schema, kind, ddl) SELECT '` + users + `u' || n || '/state.db', 'x' || n, 'state', '' FROM generate_series(1, 50000) n`)
 	expect("waited for", true, 10)
 	run(`ANALYZE kypost_catalog.devices_unlisted`)
 	expect("waited for, new statistics", true, 10)
 	run(`UPDATE kypost_catalog.devices_unlisted SET until = now() - interval '1 minute'`)
-	expect("given up", false, 100) // the old entries of the index, until autovacuum
+	expect("given up", false, 1000) // the old entries of the index, until autovacuum; more while an older transaction is open
 	run(`ANALYZE kypost_catalog.devices_unlisted`)
-	expect("given up, new statistics", false, 100)
+	expect("given up, new statistics", false, 1000)
 	run(`VACUUM kypost_catalog.devices_unlisted`)
 	expect("given up, vacuumed", false, 10)
 	run(`UPDATE kypost_catalog.devices_unlisted SET until = 'infinity' WHERE schema = 'x31234'`)
