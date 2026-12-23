@@ -919,7 +919,12 @@ func (s *Server) StartDeviceTracker(ctx context.Context) {
 	if !dbbackend.Postgres() {
 		return
 	}
-	for again := true; ; {
+	var full time.Time // the last pass that also tried the accounts that failed
+	for {
+		again := time.Since(full) >= deviceTrackRetry
+		if again {
+			full = time.Now()
+		}
 		left, err := dbbackend.TrackDevices(ctx, s.usersStateDir(), again)
 		if ctx.Err() != nil {
 			return
@@ -929,7 +934,7 @@ func (s *Server) StartDeviceTracker(ctx context.Context) {
 		}
 		var retry <-chan time.Time
 		if left > 0 || err != nil {
-			retry = time.After(deviceTrackRetry)
+			retry = time.After(time.Until(full.Add(deviceTrackRetry)))
 		}
 		select {
 		case <-ctx.Done():
@@ -940,9 +945,7 @@ func (s *Server) StartDeviceTracker(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-retry:
-			again = true
 		case <-s.trackDevices:
-			again = false
 		}
 	}
 }

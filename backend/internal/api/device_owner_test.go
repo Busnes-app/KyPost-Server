@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"net/http"
@@ -241,5 +242,29 @@ func TestOneAccountPerDeviceIDAcrossServers(t *testing.T) {
 	unlistAccount(t, a, second.ID)
 	if _, _, w := registerDeviceID(t, b, second, "contested-0", "wrong", "push-late", true); w.Code == http.StatusOK {
 		t.Fatalf("took an ID while the list was unfinished: %s", w.Body)
+	}
+}
+
+// A server lists older accounts when it starts, and later ones when a phone asks.
+func TestDeviceTrackerFinishesTheList(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	a, idp, db := nativeMultiSSOServer(t)
+	alice := provisionMember(t, a, db, "alice", orgA)
+	p := signedInPhone(t, a, idp, "sid-1")
+	b := anotherServer(t, a, db)
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan struct{})
+	defer func() { cancel(); <-stopped }()
+	unlistAccount(t, a, alice.ID)
+	go func() { b.StartDeviceTracker(ctx); close(stopped) }()
+	for _, when := range []string{"at the start", "after a request"} {
+		for until := time.Now().Add(30 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			if rec := nativeDeviceRequest(b, http.MethodGet, "/api/client/version", p.id, p.secret, nil); rec.Code == http.StatusOK {
+				break
+			} else if rec.Code != http.StatusServiceUnavailable || time.Now().After(until) {
+				t.Fatalf("%s: %d %s", when, rec.Code, rec.Body)
+			}
+		}
+		unlistAccount(t, a, alice.ID)
 	}
 }
