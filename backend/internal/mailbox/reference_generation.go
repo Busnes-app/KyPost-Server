@@ -1,6 +1,7 @@
 package mailbox
 
 import (
+	"context"
 	"database/sql"
 	"encoding/hex"
 	"errors"
@@ -14,13 +15,7 @@ import (
 
 const referenceGenerationSchema = `CREATE TABLE reference_generation (id INTEGER PRIMARY KEY CHECK(id=1), token TEXT NOT NULL)`
 
-// Shared by writable initialization and read-only preparation validation, on a SQLite
-// handle.
-func messageReferenceGeneration(q interface{ QueryRow(string, ...any) *sql.Row }) (string, error) {
-	return referenceGenerationOn(q, false)
-}
-
-// pg says q is a Postgres schema, where the table always exists and an empty one is an
+// Shared by writable initialization and read-only preparation validation. pg says q is a Postgres schema, where the table always exists and an empty one is an
 // older mailbox's absence.
 func referenceGenerationOn(q interface{ QueryRow(string, ...any) *sql.Row }, pg bool) (string, error) {
 	var exists int
@@ -87,6 +82,13 @@ func RotateRestoredMessageReferences(path, source string) (err error) {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := rotateRestoredReferences(tx, source, false); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func rotateRestoredReferences(tx *sql.Tx, source string, pg bool) (err error) {
 	s := &Store{}
 	if err = tx.QueryRow("SELECT issuer,subject,mailbox FROM identity WHERE id=1").Scan(&s.owner.Issuer, &s.owner.Subject, &s.owner.Mailbox); err != nil {
 		return err
@@ -97,11 +99,11 @@ func RotateRestoredMessageReferences(path, source string) (err error) {
 	if !strings.HasPrefix(source, "native:") || s.namespace == "" || (&Client{store: s}).MailSourceIdentity() != source {
 		return ErrPreparation
 	}
-	prior, err := messageReferenceGeneration(tx)
+	prior, err := referenceGenerationOn(tx, pg)
 	if err != nil {
 		return err
 	}
-	if prior == "" {
+	if prior == "" && !pg {
 		if _, err = tx.Exec(referenceGenerationSchema); err != nil {
 			return err
 		}
@@ -110,8 +112,35 @@ func RotateRestoredMessageReferences(path, source string) (err error) {
 	if err != nil {
 		return err
 	}
-	if _, err = tx.Exec("INSERT INTO reference_generation VALUES(1,?) ON CONFLICT(id) DO UPDATE SET token=excluded.token", token); err != nil {
+	_, err = tx.Exec("INSERT INTO reference_generation VALUES(1,?) ON CONFLICT(id) DO UPDATE SET token=excluded.token", token)
+	return err
+}
+
+// QuarantineRestoredOutbox stops every restored delivery that would still be sent. It
+// keeps ciphertext, claims, accepted/Sent and ambiguous evidence, and is idempotent.
+func QuarantineRestoredOutbox(tx interface {
+	Exec(string, ...any) (sql.Result, error)
+}) error {
+	_, err := tx.Exec("UPDATE outbox_deliveries SET state='quarantined',next_attempt=0 WHERE state IN ('queued','retryable')")
+	return err
+}
+
+// FenceRestored is both fences above in one transaction, on a restored PostgreSQL mailbox
+// schema that no other process uses. An empty source is a mailbox the ledger does not
+// publish: only its outgoing work is stopped.
+func FenceRestored(ctx context.Context, db *sql.DB, source string) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := QuarantineRestoredOutbox(tx); err != nil {
+		return err
+	}
+	if source != "" {
+		if err := rotateRestoredReferences(tx, source, true); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -155,4 +184,43 @@ func InspectRestored(path string) (generation string, pending int, err error) {
 	}
 	err = db.QueryRow("SELECT count(*) FROM outbox_deliveries WHERE state IN ('queued','retryable')").Scan(&pending)
 	return generation, pending, err
+}
+
+// MissingRestoredBodies names the mailbox of a restored PostgreSQL schema and counts its
+// messages whose body object the bucket no longer holds. It changes nothing.
+func MissingRestoredBodies(ctx context.Context, db *sql.DB) (mailbox string, missing int, err error) {
+	s := &Store{}
+	if err := db.QueryRowContext(ctx, "SELECT issuer,subject,mailbox FROM identity WHERE id=1").Scan(&s.owner.Issuer, &s.owner.Subject, &s.owner.Mailbox); err != nil {
+		return "", 0, err
+	}
+	rows, err := db.QueryContext(ctx, "SELECT object FROM bodies")
+	if err != nil {
+		return "", 0, err
+	}
+	defer rows.Close()
+	named := map[string]bool{}
+	for rows.Next() {
+		var object string
+		if err := rows.Scan(&object); err != nil {
+			return "", 0, err
+		}
+		named[object] = true
+	}
+	if err := rows.Err(); err != nil || len(named) == 0 {
+		return s.owner.Mailbox, 0, err
+	}
+	if err := s.placeBodies(); err != nil {
+		return "", 0, err
+	}
+	if s.objects == nil {
+		return "", 0, errors.New("mailbox object storage is not configured")
+	}
+	keys, err := s.objects.List(ctx, s.bodyPrefix)
+	if err != nil {
+		return "", 0, err
+	}
+	for _, key := range keys {
+		delete(named, strings.TrimPrefix(key, s.bodyPrefix))
+	}
+	return s.owner.Mailbox, len(named), nil
 }

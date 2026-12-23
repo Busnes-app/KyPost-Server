@@ -576,7 +576,7 @@ func (s *Server) revokePendingDevice(userID, secretHash string) ([]string, error
 		if subtle.ConstantTimeCompare([]byte(d.SecretHash), []byte(secretHash)) != 1 {
 			continue
 		}
-		if d.SSOIssuer != "" {
+		if d.SSOIssuer != "" { // a denied QR pairing never held anything to erase: 410 (handleNativePairingStatus)
 			if d.UserID == "" {
 				d.UserID = userID
 			}

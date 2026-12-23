@@ -185,12 +185,14 @@ func validateNativeRecoveryBatch(current, repaired []users.User, plan []users.Na
 	}
 	for i, old := range current {
 		want := old
-		if repair, exists := byID[old.ID]; exists && (old.Active != repair.Active || old.Role != repair.Role) {
-			if old.NativeSendEpoch == math.MaxUint64 {
-				return ErrNativeRecovery
+		if repair, exists := byID[old.ID]; exists && (old.Active != repair.Active || old.Role != repair.Role || old.Paused) {
+			if old.Active != repair.Active || old.Role != repair.Role {
+				if old.NativeSendEpoch == math.MaxUint64 {
+					return ErrNativeRecovery
+				}
+				want.NativeSendEpoch++
 			}
-			want.Active, want.Role = repair.Active, repair.Role
-			want.NativeSendEpoch++
+			want.Active, want.Role, want.Paused = repair.Active, repair.Role, false
 			want.UpdatedAt = repaired[i].UpdatedAt
 			if _, err := time.Parse(time.RFC3339, want.UpdatedAt); err != nil {
 				return ErrNativeRecovery

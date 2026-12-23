@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -124,6 +125,26 @@ func Check(ctx context.Context) error {
 	return err
 }
 
+// inspecting is set while the process may only look (Inspecting).
+var inspecting atomic.Bool
+
+// Inspecting switches the process between looking at a database and using it. While it looks,
+// PostgreSQL refuses every write of a handle opened since, Open creates and changes no
+// schema, and Check no catalog: a store that is missing is ErrNotFound. A handle keeps what
+// it was opened with, so open them again afterwards. fence-restored-database only.
+func Inspecting(on bool) {
+	mu.Lock()
+	defer mu.Unlock()
+	inspecting.Store(on)
+	if catalog != nil {
+		_ = catalog.Close()
+	}
+	catalog, ready = nil, false
+}
+
+// Inspects reports whether this process may only look.
+func Inspects() bool { return inspecting.Load() }
+
 func root(ctx context.Context) (*sql.DB, error) {
 	s := current()
 	if s.err != nil {
@@ -132,7 +153,7 @@ func root(ctx context.Context) (*sql.DB, error) {
 	mu.Lock()
 	defer mu.Unlock()
 	if catalog == nil {
-		db, err := facadeLocked(s.url, "", false, false)
+		db, err := facadeLocked(s.url, "", inspecting.Load(), false)
 		if err != nil {
 			return nil, err
 		}
@@ -153,10 +174,18 @@ func root(ctx context.Context) (*sql.DB, error) {
 	if err := checkServer(ctx, catalog); err != nil {
 		return nil, fmt.Errorf("Postgres at %s: %w", where, scrub(err, s.url))
 	}
-	if _, err := catalog.ExecContext(ctx, catalogDDL); err != nil {
+	if inspecting.Load() {
+		var present bool
+		if err := catalog.QueryRowContext(ctx, `SELECT to_regclass('kypost_catalog.stores') IS NOT NULL`).Scan(&present); err != nil {
+			return nil, scrub(err, s.url)
+		}
+		if !present {
+			return nil, fmt.Errorf("the database on %s holds no KyPost data", where)
+		}
+	} else if _, err := catalog.ExecContext(ctx, catalogDDL); err != nil {
 		return nil, fmt.Errorf("creating the store catalog on %s: %w", where, scrub(err, s.url))
 	}
-	if testHook() && os.Getenv(EnvTestSkipStaleSweep) == "" && !sweptURLs[s.url] {
+	if testHook() && !inspecting.Load() && os.Getenv(EnvTestSkipStaleSweep) == "" && !sweptURLs[s.url] {
 		if err := dropStaleTestSchemas(ctx, catalog); err != nil {
 			return nil, err
 		}
@@ -196,8 +225,10 @@ func checkServer(ctx context.Context, db *sql.DB) error {
 	if !utf8 || !lowerASCII || !bytewise {
 		return errLocale
 	}
-	if _, err := db.ExecContext(ctx, `CREATE EXTENSION IF NOT EXISTS citext SCHEMA public`); err != nil {
-		return fmt.Errorf("creating the citext extension: %w", err)
+	if !inspecting.Load() {
+		if _, err := db.ExecContext(ctx, `CREATE EXTENSION IF NOT EXISTS citext SCHEMA public`); err != nil {
+			return fmt.Errorf("creating the citext extension: %w", err)
+		}
 	}
 	var keepsAccents, foldsASCII bool
 	if err := db.QueryRowContext(ctx, `SELECT 'É'::public.citext<>'é'::public.citext, 'A'::public.citext='a'::public.citext`).Scan(&keepsAccents, &foldsASCII); err != nil {
@@ -246,6 +277,10 @@ func checkLayout(ctx context.Context, db *sql.DB) error {
 
 var errLocale = errors.New("the Postgres database must use encoding UTF8 with the C locale (LC_COLLATE and LC_CTYPE C), so names compare exactly as on SQLite; create it with CREATE DATABASE kypost ENCODING 'UTF8' LOCALE 'C' TEMPLATE template0")
 
+// catalogDDL is the same on every start and touches no row. On a database that already has
+// the catalog it only writes the function again, with the same text; in one from before the
+// stamp column it adds that column. So root may run it before the check for a restored
+// database (app/restore_mark.go), which reads this catalog. Keep it that way.
 const catalogDDL = `CREATE SCHEMA IF NOT EXISTS kypost_catalog;
 CREATE TABLE IF NOT EXISTS kypost_catalog.stores (
  path TEXT PRIMARY KEY, schema TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, ddl TEXT NOT NULL);
@@ -339,6 +374,9 @@ type Options struct {
 // keeps SQLite's one writer per file; reads take no lock. The handle holds no connection:
 // each statement or transaction borrows one from the process's shared pool (shared.go).
 func Open(path string, o Options) (*sql.DB, error) {
+	if inspecting.Load() {
+		o.Create, o.ReadOnly, o.RowWrites = false, true, false
+	}
 	ctx := context.Background()
 	cat, err := root(ctx)
 	if err != nil {
@@ -388,6 +426,9 @@ func pool(schema string, readOnly, rowWrites bool) (*sql.DB, error) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
+	if inspecting.Load() {
+		readOnly, rowWrites = true, false
+	}
 	return facadeLocked(s.url, schema, readOnly, rowWrites)
 }
 
@@ -768,3 +809,51 @@ func SQLiteOnly(path string) error {
 	}
 	return nil
 }
+
+// OnlySession refuses while any session but this process's own, which carry name as their
+// application_name, is connected to the database. A role that may not see other sessions'
+// details still sees that they exist. Sessions a stopped process or PgBouncer leaves behind
+// (its login query runs in this database, and it closes one a second after its last use) get
+// onlySessionWait to go. So a process that comes and goes within it is not reported: what
+// such a process may do is the caller's to prevent, with a lock.
+func OnlySession(ctx context.Context, name string) error {
+	cat, err := root(ctx)
+	if err != nil {
+		return err
+	}
+	var own string
+	if err := cat.QueryRowContext(ctx, `SELECT current_setting('application_name')`).Scan(&own); err != nil {
+		return scrub(err, current().url)
+	}
+	if own != name {
+		return errors.New("the database URL or the pooler sets another application_name; remove it so that this command can tell its sessions from others")
+	}
+	for deadline := time.Now().Add(onlySessionWait); ; {
+		var others int
+		var which string
+		// Background workers have no role; a pooler or a monitor counts as somebody else.
+		// Name and age tell a running server from a login lookup that is about to go; a role that
+		// may not see them gets NULL and unknown. Any client picks its own name, so only known
+		// ones are printed; KyPost's servers set none.
+		if err := cat.QueryRowContext(ctx, `SELECT count(*), COALESCE(string_agg(DISTINCT format('%s %s since %s', usename, CASE
+  WHEN application_name IN ('', 'pgbouncer', 'psql', 'postgres_exporter') THEN quote_literal(application_name)
+  WHEN application_name LIKE 'fence-restored-database-%' THEN 'fence-restored-database'
+  WHEN application_name IS NULL THEN 'unknown' ELSE 'another application' END, COALESCE(date_trunc('second', now() - backend_start)::text, 'unknown')), '; '), '') FROM pg_stat_activity
+ WHERE datname = current_database() AND usesysid IS NOT NULL AND application_name IS DISTINCT FROM ?`, name).Scan(&others, &which); err != nil {
+			return scrub(err, current().url)
+		}
+		if others == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%d other sessions are connected to this database (user, application and age: %s); stop every KyPost process and close them first", others, which)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+const onlySessionWait = 10 * time.Second
