@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
@@ -177,4 +178,51 @@ func TestDeviceListIsFilled(t *testing.T) {
 	if err := stores["a"].UpsertNativeDevice(NativeDevice{DeviceID: "own-b", Platform: "android", PushToken: "x"}); !errors.Is(err, ErrDeviceElsewhere) {
 		t.Fatal("not guarded after the fill:", err)
 	}
+}
+
+// A move to PostgreSQL copies past the trigger, and undoing it leaves nothing behind.
+func TestImportListsThePhones(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	dbbackend.FreshDatabaseForTest(t)
+	file := filepath.Join(t.TempDir(), "state.db")
+	if err := createSQLite(file); err != nil {
+		t.Fatal(err)
+	}
+	src, err := dbbackend.OpenSQLiteFile(file, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	if err := insertDevice(src, "", NativeDevice{DeviceID: "moved", Platform: "android", PushToken: "t", RegisteredAt: "2026-01-01T00:00:00Z"}, 0); err != nil {
+		t.Fatal(err)
+	}
+	const rel = "state/users/a/state.db"
+	usersDir := filepath.Join(config.StateDir(), "users")
+	expect := func(step, want string) {
+		t.Helper()
+		if got, unfinished, err := dbbackend.DeviceAccount(t.Context(), usersDir, "moved"); err != nil || unfinished || got != want {
+			t.Fatalf("%s: held by %q (unfinished %v, %v), want %q", step, got, unfinished, err, want)
+		}
+	}
+	empty, err := dbbackend.Open(filepath.Join(usersDir, "a", "state.db"), dbbackend.Options{Kind: Kind, DDL: pgSchema, Create: true}) // the account's empty store is there already
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer empty.Close()
+	tx, err := dbbackend.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := dbbackend.ImportSQLite(t.Context(), tx, rel, Kind, src); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	expect("moved", "a")
+	if err := dbbackend.Undo(t.Context(), []string{rel}, map[string]map[string]int64{rel: {}}); err != nil {
+		t.Fatal(err)
+	}
+	expect("undone", "")
 }
