@@ -28,8 +28,8 @@ type readiness struct {
 	ready   bool
 	ping    func(context.Context) error // the global store's Ping; tests count it
 
-	// Hosted: when a server last synced with KyIdentity, by this process's clock (zero: never,
-	// or not read yet), and when that was read.
+	// Hosted: when a server last synced with KyIdentity, by this process's clock (zero: not
+	// read yet), and when that was read.
 	synced, syncRead time.Time
 }
 
@@ -127,11 +127,10 @@ func (s *Server) readOrgSync(ctx context.Context) {
 			return
 		}
 		age := time.UnixMilli(now).Sub(at)
-		if at.IsZero() || age < -orgSyncLate { // never, or by a clock that says nothing
-			synced <- time.Time{}
-			return
+		if age < -orgSyncLate { // by a clock that says nothing
+			age = orgSyncLate
 		}
-		synced <- time.Now().Add(-age)
+		synced <- time.Now().Add(-age) // never: centuries ago
 	}()
 	select {
 	case at, ok := <-synced:
