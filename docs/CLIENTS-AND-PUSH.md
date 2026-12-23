@@ -160,7 +160,9 @@ hash of the device secret and the time for that, nothing else. An app that doesn
 When a person's data is erased, or their whole organisation's (hosted servers), a phone that
 connects only afterwards still hears `device_revoked` for 100 days. For that the server keeps the
 hash of the phone's random secret and the day, and nothing that names a phone, a person or an
-organisation. The records of removed phones hold at most 50,000 rows; when that is reached, those
+organisation. Before the server says so, it looks through every account for a phone with that
+secret, since a restored backup can bring one back; while an account can't be read it answers `503`.
+The records of removed phones hold at most 50,000 rows; when that is reached, those
 of erased accounts go last, and a log line says how many went early. A phone paired so long ago that
 its secret is stored as an old scrypt hash is not covered; it is refused already and has to pair again.
 

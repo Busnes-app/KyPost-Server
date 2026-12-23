@@ -1121,7 +1121,7 @@ func (s *Server) userHasStateDB(userID string) bool {
 		return err != nil || held
 	}
 	_, err := os.Stat(path)
-	return err == nil
+	return !errors.Is(err, os.ErrNotExist)
 }
 
 // revokeAllNativeSSODevices revokes every native SSO device across all accounts when SSO

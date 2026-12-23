@@ -252,6 +252,90 @@ func TestPhonePairedWhileAPurgeBegins(t *testing.T) {
 	}
 }
 
+// keepErasedMarker stores what an erasure keeps of p, as a restore finds it beside p's row.
+func (px *purgeFixture) keepErasedMarker(t *testing.T, p phone) {
+	t.Helper()
+	root := openTestStateDB(t, filepath.Join(px.srv.stateDir, "state.db"))
+	hash := users.HashDeviceSecret(p.secret)
+	if _, err := root.Exec(`INSERT INTO revoked_native_devices(device_id, user_id, secret_hash, revoked_at, expires_at) VALUES(?, '', ?, 86400, ?)`, "erased/"+hash, hash, time.Now().Add(24*time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// forgetPhones is srv as it starts: no phone known, and the search for one used up already by
+// a request with some other device ID.
+func forgetPhones(t *testing.T, srv *Server) {
+	t.Helper()
+	srv.userMu.Lock()
+	clear(srv.deviceIndex)
+	srv.userMu.Unlock()
+	srv.deviceRescan.allow("")
+	if ok, _ := srv.deviceRescan.allow(""); ok {
+		t.Fatal("the device index may still be rebuilt")
+	}
+	srv.livePhonesMu.Lock()
+	srv.livePhonesAt = time.Time{}
+	srv.livePhonesMu.Unlock()
+}
+
+// A living phone never hears that its account is gone, also when this server doesn't know it
+// yet and an erasure kept its secret: the server looks for the phone itself first, everywhere.
+func TestLivePhoneIsFoundBeforeItIsCalledErased(t *testing.T) {
+	px := newPurgeFixture(t)
+	phones := hostedPhones(t, px, px.other)
+	restored := phones[:1]
+	px.keepErasedMarker(t, restored[0])
+	gone := []phone{{id: "gone-" + newID(px.orgFixture), secret: "the secret of an erased phone"}}
+	px.keepErasedMarker(t, gone[0])
+	servers := map[string]*Server{"this server": px.srv}
+	if dbbackend.Postgres() {
+		b := erasureReplica(t, px.srv)
+		px.srv.shared, b.shared = px.srv.globalStore, b.globalStore
+		servers["another replica"] = b
+	}
+	first := px.srv
+	for name, srv := range servers {
+		px.srv = srv
+		forgetPhones(t, srv)
+		px.phonesHear(t, name+", restored", restored, http.StatusOK, "")
+		px.phonesHear(t, name+", erased", gone, http.StatusUnauthorized, "device_revoked")
+		plainAnswer(t, srv, phone{id: gone[0].id, secret: restored[0].secret}) // its secret, another ID
+	}
+	px.srv = first
+
+	const busy = "server is busy verifying credentials, try again shortly"
+	// One account's phones can't be read: nobody is told to erase, and nothing else changes.
+	db := openTestStateDB(t, filepath.Join(px.srv.userStateDir(px.other.ID), "state.db"))
+	rename := func(from, to string) {
+		t.Helper()
+		if _, err := db.Exec(`ALTER TABLE ` + from + ` RENAME TO ` + to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rename("native_devices", "native_devices_away")
+	forgetPhones(t, px.srv)
+	px.phonesHear(t, "unreadable, restored", restored, http.StatusServiceUnavailable, busy)
+	px.phonesHear(t, "unreadable, erased", gone, http.StatusServiceUnavailable, busy)
+	rename("native_devices_away", "native_devices")
+
+	// Asking again and again, under any device ID, causes no second search meanwhile.
+	px.srv.livePhonesMu.Lock()
+	at := px.srv.livePhonesAt
+	px.srv.livePhonesMu.Unlock()
+	for range 3 {
+		px.phonesHear(t, "asked again", []phone{{id: newID(px.orgFixture), secret: gone[0].secret}}, http.StatusServiceUnavailable, busy)
+	}
+	px.srv.livePhonesMu.Lock()
+	again := px.srv.livePhonesAt
+	px.srv.livePhonesAt = again.Add(-deviceRescanInterval)
+	px.srv.livePhonesMu.Unlock()
+	if !again.Equal(at) {
+		t.Error("searched again at once")
+	}
+	px.phonesHear(t, "read again, restored", restored, http.StatusOK, "")
+	px.phonesHear(t, "read again, erased", gone, http.StatusUnauthorized, "device_revoked")
+}
+
 // A phone whose row is back, as after restoring a backup, is judged by its account: it works
 // while that exists, whatever an erasure kept, and hears of the next erasure again.
 func TestRestoredPhoneIsJudgedByItsAccount(t *testing.T) {
@@ -259,9 +343,7 @@ func TestRestoredPhoneIsJudgedByItsAccount(t *testing.T) {
 	phones := hostedPhones(t, px, px.other)[:1]
 	root := openTestStateDB(t, filepath.Join(px.srv.stateDir, "state.db"))
 	hash := users.HashDeviceSecret(phones[0].secret)
-	if _, err := root.Exec(`INSERT INTO revoked_native_devices(device_id, user_id, secret_hash, revoked_at, expires_at) VALUES(?, '', ?, 86400, ?)`, "erased/"+hash, hash, time.Now().Add(24*time.Hour).Unix()); err != nil {
-		t.Fatal(err)
-	}
+	px.keepErasedMarker(t, phones[0])
 	px.phonesHear(t, "its account exists", phones, http.StatusOK, "")
 	px.purgeOrgA(t, 0)
 	px.phonesHear(t, "erased again", phones, http.StatusUnauthorized, "device_revoked")

@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -226,6 +227,8 @@ const (
 	// The person's organisation is known not to be served now: nothing is wrong with the
 	// device or the person, and both go on once it is.
 	retryAfterOrgNotActive = -4 * time.Second
+	// The device index did not know the device and does now: look again (deviceAuthSnapshot).
+	retryAfterDeviceFound = -5 * time.Second
 )
 
 // verifyDeviceSecret is users.VerifyDeviceSecret; tests override it to count
@@ -280,24 +283,83 @@ func (s *Server) checkRevokedNativeDevice(ctx context.Context, deviceID, deviceS
 	return retryAfterSessionExpired
 }
 
-// checkErasedNativeDevice answers a device that has neither a row nor a tombstone: revoked when
-// its secret is one an erasure kept (state.NativeDeviceErased), unavailable when that cannot be
-// read, else 0. The strike goes back in both cases, as checkRevokedNativeDevice does it.
-func (s *Server) checkErasedNativeDevice(ctx context.Context, deviceSecret string, strike lockoutReservation) time.Duration {
+// checkErasedNativeDevice answers a device the index doesn't know and that has no tombstone:
+// revoked when its secret is one an erasure kept (state.NativeDeviceErased) and no phone of any
+// account has it now, unavailable when either cannot be told, else 0. The strike goes back in
+// both cases, as checkRevokedNativeDevice does it.
+//
+// The index alone is no proof: it can miss a phone whose row a restore brought back, and the
+// answer makes the phone erase its mail.
+func (s *Server) checkErasedNativeDevice(ctx context.Context, deviceID, deviceSecret string, strike lockoutReservation) time.Duration {
 	flowStore := s.nativeFlowStore()
 	if flowStore == nil || !s.multiTenant() { // only the org purge writes them
 		return 0
 	}
-	erased, err := flowStore.NativeDeviceErased(ctx, users.HashDeviceSecret(deviceSecret), time.Now())
-	switch {
-	case err != nil:
+	hash := users.HashDeviceSecret(deviceSecret)
+	erased, err := flowStore.NativeDeviceErased(ctx, hash, time.Now())
+	if err != nil {
 		s.deviceLockout.cancelAttempt(strike)
 		return retryAfterKDFBusy
-	case erased:
+	}
+	if !erased {
+		return 0
+	}
+	phones, err := s.livePhones()
+	if err != nil {
+		s.deviceLockout.cancelAttempt(strike)
+		s.logger.Error("an erased phone waits: not every account's phones could be read", "error", err.Error())
+		return retryAfterKDFBusy
+	}
+	phone, there := phones[hash]
+	switch {
+	case !there:
 		s.deviceLockout.cancelAttempt(strike)
 		return retryAfterDeviceRevoked
+	case phone.DeviceID != deviceID:
+		return 0 // a phone's secret with another's ID
 	}
-	return 0
+	s.deviceLockout.cancelAttempt(strike)
+	s.userMu.Lock()
+	s.deviceIndex[deviceID] = phone.UserID
+	s.userMu.Unlock()
+	return retryAfterDeviceFound
+}
+
+// livePhones is every phone of every account by the hash of its secret, or an error when one
+// account could not be read. Only the holder of an erased phone's secret causes the search, and
+// however many ask, or one repeats it, it runs once in deviceRescanInterval, failed or not.
+// What it found can be that old: a row comes back only with a restored database, for which
+// every server is stopped.
+func (s *Server) livePhones() (map[string]state.NativeDevice, error) {
+	s.livePhonesMu.Lock()
+	defer s.livePhonesMu.Unlock()
+	if !s.livePhonesAt.IsZero() && time.Since(s.livePhonesAt) < deviceRescanInterval {
+		return s.livePhonesFound, s.livePhonesErr
+	}
+	s.livePhonesFound, s.livePhonesErr = s.readLivePhones()
+	s.livePhonesAt = time.Now()
+	return s.livePhonesFound, s.livePhonesErr
+}
+
+func (s *Server) readLivePhones() (map[string]state.NativeDevice, error) {
+	all, err := s.users.List()
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]state.NativeDevice{}
+	for _, u := range all {
+		if !s.userHasStateDB(u.ID) {
+			continue
+		}
+		devices, err := s.deviceDiscoveryRows(u.ID)
+		if err != nil {
+			return nil, fmt.Errorf("read the phones of %s: %w", u.ID, err)
+		}
+		for _, d := range devices {
+			out[d.SecretHash] = state.NativeDevice{DeviceID: d.DeviceID, UserID: u.ID}
+		}
+	}
+	return out, nil
 }
 
 // standingRefusal is what a device whose secret was verified is told for accountStanding's
@@ -376,6 +438,17 @@ func (s *Server) deviceAuthFromRequest(r *http.Request) (userID string, device s
 // Retain the exact user authority snapshot that admitted the credential, rather
 // than attaching a newer account epoch after verification completed.
 func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device state.NativeDevice, epoch uint64, ok bool, retryAfter time.Duration) {
+	userID, device, epoch, ok, retryAfter = s.deviceAuthOnce(r)
+	if retryAfter == retryAfterDeviceFound {
+		userID, device, epoch, ok, retryAfter = s.deviceAuthOnce(r)
+	}
+	if retryAfter == retryAfterDeviceFound { // gone again since it was found
+		retryAfter = retryAfterKDFBusy
+	}
+	return
+}
+
+func (s *Server) deviceAuthOnce(r *http.Request) (userID string, device state.NativeDevice, epoch uint64, ok bool, retryAfter time.Duration) {
 	deviceID, deviceSecret := deviceCredentialsFromRequest(r)
 	if deviceID == "" || deviceSecret == "" {
 		return "", state.NativeDevice{}, 0, false, 0
@@ -391,7 +464,7 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 		}
 		refusal := s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
 		if refusal == 0 {
-			refusal = s.checkErasedNativeDevice(r.Context(), deviceSecret, strike)
+			refusal = s.checkErasedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
 		}
 		return "", state.NativeDevice{}, 0, false, refusal
 	}
