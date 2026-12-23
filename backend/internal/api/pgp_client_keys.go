@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -16,6 +17,32 @@ import (
 // many User IDs is still well under this. The server never parses the blob,
 // so a cap is the only validation available to it.
 const maxWrappedKeyBytes = users.MaxWrappedEnvelopeBytes
+
+// beforeServingWrappedKey notes that an iPhone is about to get a copy its native sign-in can open.
+// From then on it counts (state.NativeSignInMayHoldKeys): otherwise a key change before it confirms
+// would send it mail it cannot open. The account is read again after the note, so the copy it gets
+// is no older than that. Android opens no such copy. On false the answer is written.
+func (s *Server) beforeServingWrappedKey(w http.ResponseWriter, ac AuthContext, u users.User) (users.User, bool) {
+	if ac.DeviceID == "" || !keyringEnvelopeOK(u.PGPPrivateKeyWrapped) {
+		return u, true
+	}
+	store, err := s.userStore(ac.UserID)
+	if err != nil {
+		writeUnavailable(w)
+		return u, false
+	}
+	d, ok, err := store.GetNativeDevice(ac.DeviceID)
+	if err == nil && ok && d.Platform == "ios" && d.NativeSignIn == state.NativeSignInNoKeys {
+		if err = store.NativeSignInMayHoldKeys(ac.DeviceID); err == nil {
+			u, err = s.users.Get(ac.UserID)
+		}
+	}
+	if err != nil {
+		writeUnavailable(w)
+		return u, false
+	}
+	return u, true
+}
 
 // handlePGPWrappedKey returns the caller's own wrapped private key envelope
 // so their browser can unwrap it locally.
@@ -38,6 +65,9 @@ func (s *Server) handlePGPWrappedKey(w http.ResponseWriter, r *http.Request) {
 	}
 	if u.PGPFingerprint == "" {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "no pgp identity configured"})
+		return
+	}
+	if u, ok = s.beforeServingWrappedKey(w, ac, u); !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

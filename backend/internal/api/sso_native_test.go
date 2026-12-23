@@ -314,6 +314,9 @@ func TestNativeStartAndExchangeFullFlow(t *testing.T) {
 		t.Fatal("expected 429 with Retry-After on POST /api/auth/sso/keyring-binding after 10/min")
 	}
 
+	if d := deviceByID(t, srv, u.ID, ex.DeviceID); d.NativeSignIn != state.NativeSignInNoKeys {
+		t.Fatalf("native_signin = %d after the binding alone", d.NativeSignIn)
+	}
 	// Stage 0: POST /api/pgp/identity/client under kyp_setup_... allowance.
 	v4ID, err := pgpmailtest.GenerateIdentity("Alice", "alice@example.test")
 	if err != nil {
@@ -327,6 +330,9 @@ func TestNativeStartAndExchangeFullFlow(t *testing.T) {
 	})
 	if stage0.Code != http.StatusOK {
 		t.Fatalf("stage 0 client key write: %d %s", stage0.Code, stage0.Body)
+	}
+	if d := deviceByID(t, srv, u.ID, ex.DeviceID); d.NativeSignIn != state.NativeSignInMayHoldKeys {
+		t.Fatalf("native_signin = %d for a phone that made the account's keys", d.NativeSignIn)
 	}
 	var s0Resp struct {
 		Fingerprint string `json:"fingerprint"`

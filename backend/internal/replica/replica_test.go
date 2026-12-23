@@ -114,6 +114,31 @@ func TestExternalCellBudgetDefaultIsShared(t *testing.T) {
 	}
 }
 
+// A server from before native_signin that has the same Apple app ID compared it as written, so it
+// does not start beside or after one that knows the column. Unset, nothing changes.
+func TestAppleAppIDRefusesServersWithoutNativeSignIn(t *testing.T) {
+	key := fingerprintKey(t)
+	id := map[string]string{"KY_APPLE_APP_ID": "TATYN4X57D.org.kysecurity.mail"}
+	current, err := Fingerprint(key, env(id), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := MultiShared["KY_APPLE_APP_ID"]
+	MultiShared["KY_APPLE_APP_ID"] = trim
+	older, err := Fingerprint(key, env(id), nil)
+	MultiShared["KY_APPLE_APP_ID"] = now
+	if err != nil {
+		t.Fatal(err)
+	}
+	if names := Diff(current, older); !slices.Equal(names, []string{"KY_APPLE_APP_ID"}) {
+		t.Fatal("an older server would start", names)
+	}
+	unset, _ := Fingerprint(key, env(nil), nil)
+	if _, ok := unset["KY_APPLE_APP_ID"]; ok {
+		t.Fatal("joined the record while unset")
+	}
+}
+
 // The SSO start rate joins the record only when changed: unset and the Compose default
 // leave an existing record byte for byte as it was.
 func TestSSOStartRateDefaultKeepsTheRecord(t *testing.T) {

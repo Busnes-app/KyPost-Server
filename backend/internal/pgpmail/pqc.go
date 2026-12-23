@@ -80,10 +80,10 @@ func SignsNow(armored string) bool {
 }
 
 // SignedBy reports whether signature is a valid detached signature over data by armoredPublicKey,
-// a certificate that is usable now.
+// which can also sign now: a signature made before it expired or was revoked does not count.
 func SignedBy(armoredPublicKey string, data, armoredSignature []byte) bool {
 	key, err := crypto.NewKeyFromArmored(armoredPublicKey)
-	if err != nil {
+	if err != nil || !SignsNow(armoredPublicKey) {
 		return false
 	}
 	verifier, err := crypto.PGP().Verify().VerificationKey(key).New()

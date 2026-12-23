@@ -197,21 +197,58 @@ func TestIPhoneConfirmationOfAReplacedRingIsRefused(t *testing.T) {
 	srv := newTestServer(t)
 	u, sign := signInRing(t, srv, keyringEnvelope())
 	auth := signInPhone(t, srv, u.ID, "phone", "ios")
-	enrollmentConfirmedHook = func() {
-		older := strings.Repeat("AB", 20) // an older key joins the ring
-		if _, err := srv.users.CommitPGPKeyring(context.Background(), u.ID, users.PGPKeyringUpdate{
-			ExpectedRevision: u.PGPRevision, MaterialGeneration: 3, PublicKey: u.PGPPublicKey, Source: "generated",
-			PrimaryFingerprints: append([]string{older}, u.PGPKeyring.PrimaryFingerprints...),
-			KeyFingerprints:     append([]string{older}, u.PGPKeyring.KeyFingerprints...),
-			PasswordEnvelope:    keyringEnvelope(), RecoveryEnvelope: `{"v":2,"recovery":"ring"}`,
-		}); err != nil {
-			t.Error(err)
-		}
-	}
+	enrollmentConfirmedHook = func() { growRing(t, srv, u) }
 	t.Cleanup(func() { enrollmentConfirmedHook = nil })
 	rec := deviceJSON(t, srv, auth, http.MethodPost, "/api/pgp/device/enrollment-state", signInAck(t, u, sign))
 	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"materialGeneration":3`) {
 		t.Fatal(rec.Code, rec.Body.String())
+	}
+}
+
+// growRing adds an older key to the ring of a generation 2 account.
+func growRing(t *testing.T, srv *Server, u users.User) {
+	t.Helper()
+	older := strings.Repeat("AB", 20)
+	if _, err := srv.users.CommitPGPKeyring(context.Background(), u.ID, users.PGPKeyringUpdate{
+		ExpectedRevision: u.PGPRevision, MaterialGeneration: 3, PublicKey: u.PGPPublicKey, Source: "generated",
+		PrimaryFingerprints: append([]string{older}, u.PGPKeyring.PrimaryFingerprints...),
+		KeyFingerprints:     append([]string{older}, u.PGPKeyring.KeyFingerprints...),
+		PasswordEnvelope:    keyringEnvelope(), RecoveryEnvelope: `{"v":2,"recovery":"ring"}`,
+	}); err != nil {
+		t.Error(err)
+	}
+}
+
+// An iPhone may open the copy it was handed and say nothing. It counts from that moment, so a key
+// change before it confirms does not send it mail it cannot open.
+func TestIPhoneCountsOnceItWasHandedItsKeys(t *testing.T) {
+	for _, path := range []string{"/api/pgp/bootstrap", "/api/pgp/identity/wrapped"} {
+		for name, tc := range map[string]struct {
+			platform, wrapped string
+			want              state.NativeSignInKeys
+		}{
+			"iPhone":                       {"ios", keyringEnvelope(), state.NativeSignInMayHoldKeys},
+			"Android":                      {"android", keyringEnvelope(), state.NativeSignInNoKeys},
+			"no copy its sign-in can open": {"ios", `{"v":2,"password":"ring"}`, state.NativeSignInNoKeys},
+		} {
+			t.Run(name+" "+path, func(t *testing.T) {
+				srv := newTestServer(t)
+				u, _ := signInRing(t, srv, tc.wrapped)
+				auth := signInPhone(t, srv, u.ID, "phone", tc.platform)
+				expectV6Ready(t, srv, u.ID, true)
+				rec := deviceJSON(t, srv, auth, http.MethodGet, path, nil)
+				if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"materialGeneration":2`) {
+					t.Fatal(rec.Code, rec.Body.String())
+				}
+				if d := deviceByID(t, srv, u.ID, "phone"); d.NativeSignIn != tc.want {
+					t.Fatalf("native_signin = %d, want %d", d.NativeSignIn, tc.want)
+				}
+				counts := tc.want == state.NativeSignInMayHoldKeys
+				expectV6Ready(t, srv, u.ID, !counts)
+				growRing(t, srv, u)
+				expectV6Ready(t, srv, u.ID, !counts)
+			})
+		}
 	}
 }
 

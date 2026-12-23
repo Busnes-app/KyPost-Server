@@ -177,6 +177,9 @@ const (
 	// NativeSignInOwnKeys got its mail keys with the sign-in and confirmed them; after a key
 	// change it fetches and confirms them again itself.
 	NativeSignInOwnKeys NativeSignInKeys = 2
+	// NativeSignInMayHoldKeys has been handed a copy it can open, or made the keys itself, and has
+	// not confirmed. It counts like NativeSignInNone, so a key change cannot leave it behind unseen.
+	NativeSignInMayHoldKeys NativeSignInKeys = 3
 )
 
 const (
@@ -1928,6 +1931,14 @@ func (s *Store) ConfirmNativeDeviceEnrollment(deviceID string, e DeviceEnrollmen
 	return n == 1, err
 }
 
+// NativeSignInMayHoldKeys moves a phone from "no keys" to "may hold them". Call it before the keys
+// leave the server. Every other value stays.
+func (s *Store) NativeSignInMayHoldKeys(deviceID string) error {
+	_, err := s.run(`UPDATE native_devices SET native_signin = 3, updated_at = ? WHERE device_id = ? AND native_signin = 1`,
+		sharedMayHoldSignInKeys, time.Now().UTC().Format(time.RFC3339), strings.TrimSpace(deviceID))
+	return err
+}
+
 // ConfirmNativeSignInKeys enrolls a phone that got its mail keys with its native sign-in, so no
 // delivery names them. It reports false, and changes nothing, for a phone in any other state.
 // The caller has checked e against the account's current material and the phone's proof. It never
@@ -1943,7 +1954,7 @@ func (s *Store) ConfirmNativeSignInKeys(deviceID string, e DeviceEnrollment, ope
 	}
 	n, err := s.run(`UPDATE native_devices SET encryption_enrolled = 1, native_signin = 2, openpgp = ?, updated_at = ?,
 		   enrolled_version = ?, enrolled_generation = ?, enrolled_fingerprint = ?
-		 WHERE device_id = ? AND native_signin IN (1, 2) AND enrolled_generation <= ?`, sharedConfirmSignInKeys,
+		 WHERE device_id = ? AND native_signin IN (1, 2, 3) AND enrolled_generation <= ?`, sharedConfirmSignInKeys,
 		caps, time.Now().UTC().Format(time.RFC3339), e.Version, e.Generation, e.Fingerprint, deviceID, e.Generation)
 	return n == 1, err
 }
