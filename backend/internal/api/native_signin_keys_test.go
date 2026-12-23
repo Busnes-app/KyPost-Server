@@ -1,0 +1,226 @@
+//go:build linux
+
+package api
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/xwing"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
+)
+
+// signInRing gives a converted account its v6 key, sealed the way native sign-in opens it.
+func signInRing(t *testing.T, srv *Server, wrapped string) users.User {
+	t.Helper()
+	u := convertedUser(t, srv)
+	pq, err := pgpmailtest.GenerateV6PublicKey("Ring", "ring@example.invalid", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := pgpmail.InspectPQCKey(pq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err = srv.users.CommitPGPKeyring(context.Background(), u.ID, users.PGPKeyringUpdate{
+		ExpectedRevision: u.PGPRevision, MaterialGeneration: 2, PublicKeyV6: pq, PublicKey: u.PGPPublicKey, Source: "generated",
+		PrimaryFingerprints: append([]string{info.Fingerprint}, u.PGPKeyring.PrimaryFingerprints...),
+		KeyFingerprints:     append(append([]string{}, info.KeyFingerprints...), u.PGPKeyring.KeyFingerprints...),
+		PasswordEnvelope:    wrapped, RecoveryEnvelope: `{"v":2,"recovery":"ring"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}
+
+// signInPhone adds a phone the way the native exchange does; PR B adds the iPhone's own route.
+func signInPhone(t *testing.T, srv *Server, userID, id, platform string) func(*http.Request) {
+	t.Helper()
+	hash, err := users.HashPassword(context.Background(), "secret-"+id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := srv.userStore(userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddNativeSignInDevice(state.NativeDevice{DeviceID: id, Platform: platform, UserID: userID, SecretHash: hash}); err != nil {
+		t.Fatal(err)
+	}
+	return func(r *http.Request) { setDeviceHeaders(r, id, "secret-"+id) }
+}
+
+func signInAck(u users.User) map[string]any {
+	return map[string]any{"encryptionEnrolled": true, "envelopeVersion": 6, "materialGeneration": u.PGPKeyring.MaterialGeneration,
+		"fingerprint": u.PGPFingerprint, "openpgp": []string{"v4", "v6", "rfc9980"}}
+}
+
+func expectV6Ready(t *testing.T, srv *Server, userID string, want bool) {
+	t.Helper()
+	u, err := srv.users.Get(userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := srv.pgpV6Ready(u); got != want {
+		t.Fatalf("v6Ready = %v, want %v", got, want)
+	}
+}
+
+// An iPhone that opened the account's own copy at sign-in says so; nothing else about it is trusted.
+func TestIPhoneConfirmsItsSignInKeys(t *testing.T) {
+	const path = "/api/pgp/device/enrollment-state"
+	for name, tc := range map[string]struct {
+		platform, wrapped string
+		paired            bool
+		change            func(body map[string]any)
+		want              int
+	}{
+		"confirms":         {want: http.StatusOK},
+		"android":          {platform: "android", want: http.StatusConflict},
+		"password copy":    {wrapped: `{"v":2,"password":"ring"}`, want: http.StatusConflict},
+		"broken copy":      {wrapped: keyringEnvelopePrefix + "AQ==", want: http.StatusConflict},
+		"paired by QR":     {paired: true, want: http.StatusConflict},
+		"other generation": {change: func(b map[string]any) { b["materialGeneration"] = 1 }, want: http.StatusConflict},
+		"other key":        {change: func(b map[string]any) { b["fingerprint"] = signInOtherFP }, want: http.StatusConflict},
+		"older envelope":   {change: func(b map[string]any) { b["envelopeVersion"] = 5 }, want: http.StatusConflict},
+		"no v6":            {change: func(b map[string]any) { b["openpgp"] = []string{"v4", "rfc9980"} }, want: http.StatusConflict},
+		"no rfc9980":       {change: func(b map[string]any) { b["openpgp"] = []string{"v4", "v6"} }, want: http.StatusConflict},
+		"codecs left out":  {change: func(b map[string]any) { delete(b, "openpgp") }, want: http.StatusConflict},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newTestServer(t)
+			if tc.platform == "" {
+				tc.platform = "ios"
+			}
+			if tc.wrapped == "" {
+				tc.wrapped = keyringEnvelope()
+			}
+			u := signInRing(t, srv, tc.wrapped)
+			auth := signInPhone(t, srv, u.ID, "phone", tc.platform)
+			if tc.paired {
+				store, err := srv.userStore(u.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d := deviceByID(t, srv, u.ID, "phone")
+				if _, err := store.RemoveNativeDevice("phone"); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.UpsertNativeDeviceByID(d); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := deviceByID(t, srv, u.ID, "phone")
+			body := signInAck(u)
+			if tc.change != nil {
+				tc.change(body)
+			}
+			if rec := deviceJSON(t, srv, auth, http.MethodPost, path, body); rec.Code != tc.want {
+				t.Fatal(rec.Code, rec.Body.String())
+			}
+			d := deviceByID(t, srv, u.ID, "phone")
+			if tc.want != http.StatusOK {
+				if d.NativeSignIn != before.NativeSignIn || d.EncryptionEnrolled || d.EnrolledVersion != 0 {
+					t.Fatalf("a refused report changed the phone: %+v", d)
+				}
+				return
+			}
+			if d.NativeSignIn != state.NativeSignInOwnKeys || !d.EncryptionEnrolled || d.EnrolledVersion != 6 || d.EnrolledGeneration != 2 {
+				t.Fatalf("not recorded: %+v", d)
+			}
+			expectV6Ready(t, srv, u.ID, true)
+			// The owner takes the copy back: the phone counts, and cannot vouch for itself again.
+			if rec := sessionJSON(t, srv, u.ID, http.MethodDelete, "/api/pgp/identity/envelope/device:phone", map[string]any{"expectedRevision": u.PGPRevision, "authSecret": deliveryAuth}); rec.Code != http.StatusOK {
+				t.Fatal(rec.Code, rec.Body.String())
+			}
+			expectV6Ready(t, srv, u.ID, false)
+			if rec := deviceJSON(t, srv, auth, http.MethodPost, path, signInAck(u)); rec.Code != http.StatusConflict {
+				t.Fatal("re-opened its own gate", rec.Code, rec.Body.String())
+			}
+			expectV6Ready(t, srv, u.ID, false)
+		})
+	}
+}
+
+const signInOtherFP = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+
+// An Android phone holds nothing back until its mail keys are on the way.
+func TestAndroidSignInThenEnrollment(t *testing.T) {
+	srv := newTestServer(t)
+	u := signInRing(t, srv, keyringEnvelope())
+	expectV6Ready(t, srv, u.ID, true)
+	auth := signInPhone(t, srv, u.ID, "phone", "android")
+	expectV6Ready(t, srv, u.ID, true)
+
+	key, err := xwing.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicKey := base64.StdEncoding.EncodeToString(key.Public().Bytes())
+	if rec := deviceJSON(t, srv, auth, http.MethodPost, "/api/pgp/device/enrollment-key", map[string]any{"publicKey": publicKey, "envelopeVersions": []int{4, 5, 6}, "openpgp": []string{"v4", "v6", "rfc9980"}}); rec.Code != http.StatusOK {
+		t.Fatal(rec.Code, rec.Body.String())
+	}
+	expectV6Ready(t, srv, u.ID, true)
+
+	sealed, err := xwing.Seal(key.Public(), []byte("kypost-device-envelope/v6"), nil, []byte("public test payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope, _ := json.Marshal(map[string]any{"v": 6, "alg": "HPKE-Base-XWing-SHA256-A256GCM", "enc": base64.StdEncoding.EncodeToString(sealed[1:1121]), "ct": base64.StdEncoding.EncodeToString(sealed[1121:])})
+	if rec := sessionJSON(t, srv, u.ID, http.MethodPut, "/api/pgp/identity/envelope/device:phone", map[string]any{"envelope": string(envelope), "expectedRevision": u.PGPRevision, "expectedFingerprint": u.PGPFingerprint, "enrollmentPublicKey": publicKey, "materialGeneration": 2, "authSecret": deliveryAuth}); rec.Code != http.StatusOK {
+		t.Fatal(rec.Code, rec.Body.String())
+	}
+	if d := deviceByID(t, srv, u.ID, "phone"); d.NativeSignIn != state.NativeSignInNone {
+		t.Fatal("still marked as without keys after a delivery")
+	}
+	expectV6Ready(t, srv, u.ID, false)
+	if rec := deviceJSON(t, srv, auth, http.MethodPost, "/api/pgp/device/enrollment-state", signInAck(u)); rec.Code != http.StatusOK {
+		t.Fatal(rec.Code, rec.Body.String())
+	}
+	expectV6Ready(t, srv, u.ID, true)
+}
+
+// The mark comes from the native exchange alone and never leaves the server.
+func TestOnlyTheNativeExchangeMarksAPhone(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	u := provisionMember(t, srv, db, "alice", orgA)
+	ex, rec := nativeStartAndExchange(t, srv, idp, hostedClaims(true), testKeyringPK(t), "198.51.100.10:1234")
+	if rec.Code != http.StatusOK {
+		t.Fatal(rec.Code, rec.Body.String())
+	}
+	if d := deviceByID(t, srv, u.ID, ex.DeviceID); d.NativeSignIn != state.NativeSignInNoKeys {
+		t.Fatalf("native_signin = %d after the exchange", d.NativeSignIn)
+	}
+	raw, err := json.Marshal(deviceByID(t, srv, u.ID, ex.DeviceID))
+	var out map[string]any
+	if err != nil || json.Unmarshal(raw, &out) != nil {
+		t.Fatal(err)
+	}
+	for key := range out {
+		if key == "nativeSignIn" || key == "NativeSignIn" || key == "native_signin" {
+			t.Fatal("the mark is in the device's JSON")
+		}
+	}
+
+	for _, direct := range []bool{false, true} {
+		id, _, w := registerDeviceID(t, srv, u, "", "", "tok", direct)
+		if !direct && w.Code == http.StatusAccepted {
+			stampSessionStepUp(srv, u.ID, time.Now())
+			w = sessionJSON(t, srv, u.ID, http.MethodPost, "/api/notifications/native/pending/"+id+"/approve", nil)
+		}
+		if w.Code != http.StatusOK {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		if d := deviceByID(t, srv, u.ID, id); d.NativeSignIn != state.NativeSignInNone {
+			t.Fatalf("direct=%v: pairing marked the phone %d", direct, d.NativeSignIn)
+		}
+	}
+}

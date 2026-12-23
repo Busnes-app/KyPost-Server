@@ -765,7 +765,7 @@ func (s *Server) persistNativeSSODevice(ctx context.Context, userID string, dev 
 	if err != nil {
 		return err
 	}
-	if err := store.UpsertNativeDeviceByID(dev); err != nil {
+	if err := store.AddNativeSignInDevice(dev); err != nil {
 		return err
 	}
 	s.userMu.Lock()

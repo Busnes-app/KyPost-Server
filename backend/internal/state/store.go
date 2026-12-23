@@ -149,7 +149,25 @@ type NativeDevice struct {
 	// Only a fresh native OIDC exchange with key delivery grants encrypted book access.
 	// Ordinary push updates use SetNativeDevicePush. Replacement registrations get no grant.
 	BookOrg string `json:"-"`
+	// NativeSignIn is written only by this server: no request field reaches it.
+	NativeSignIn NativeSignInKeys `json:"-"`
 }
+
+// NativeSignInKeys says how a phone that signed in natively stands with the account's mail
+// keys. A key change clears the enrollment record, so that record alone cannot tell a phone
+// that never had keys from one still holding older ones; this can.
+type NativeSignInKeys int
+
+const (
+	// NativeSignInNone is every phone that did not sign in natively, and any phone that has had
+	// an enrollment delivery. It holds the account on the older key until it confirms.
+	NativeSignInNone NativeSignInKeys = 0
+	// NativeSignInNoKeys has no mail keys yet, so it holds nothing back (PGPV6Ready).
+	NativeSignInNoKeys NativeSignInKeys = 1
+	// NativeSignInOwnKeys got its mail keys with the sign-in and confirmed them; after a key
+	// change it fetches and confirms them again itself.
+	NativeSignInOwnKeys NativeSignInKeys = 2
+)
 
 const (
 	// HostedNativeDeviceIdleTTL and HostedNativeDeviceHardTTL cap native device
@@ -1324,7 +1342,7 @@ const deviceColumns = `device_id, platform, push_token, device_name, app_version
 	user_agent, registered_at, updated_at, user_id, mfa_approver, transport, secret_hash,
 	enrollment_public_key, enrollment_key_at, encryption_enrolled, p256dh, auth, enrollment_envelope_versions,
 	enrolled_version, enrolled_generation, enrolled_fingerprint, openpgp,
-	sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, expires_at, hard_expires_at, book_org`
+	sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, expires_at, hard_expires_at, book_org, native_signin`
 
 func scanDeviceRaw(rows interface{ Scan(...any) error }) (NativeDevice, error) {
 	var d NativeDevice
@@ -1334,7 +1352,7 @@ func scanDeviceRaw(rows interface{ Scan(...any) error }) (NativeDevice, error) {
 		&d.UserAgent, &d.RegisteredAt, &d.UpdatedAt, &d.UserID, &approver, &d.Transport, &d.SecretHash,
 		&d.EnrollmentPublicKey, &d.EnrollmentKeyAt, &enrolled, &d.P256DH, &d.Auth, &versions,
 		&d.EnrolledVersion, &d.EnrolledGeneration, &d.EnrolledFingerprint, &openpgp,
-		&d.SSOIssuer, &d.SSOClientID, &d.SSOSubject, &d.SSOSID, &d.SSOIssuedAt, &d.ExpiresAt, &d.HardExpiresAt, &d.BookOrg)
+		&d.SSOIssuer, &d.SSOClientID, &d.SSOSubject, &d.SSOSID, &d.SSOIssuedAt, &d.ExpiresAt, &d.HardExpiresAt, &d.BookOrg, &d.NativeSignIn)
 	if err != nil {
 		return d, err
 	}
@@ -1354,7 +1372,7 @@ func insertDevice(e execer, scope string, d NativeDevice, seq int) error {
 	}
 	_, err = e.Exec(
 		`INSERT INTO native_devices(`+deviceColumns+`, seq)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(device_id) DO UPDATE SET
 		   platform = excluded.platform, push_token = excluded.push_token,
 		   device_name = excluded.device_name, app_version = excluded.app_version,
@@ -1373,7 +1391,8 @@ func insertDevice(e execer, scope string, d NativeDevice, seq int) error {
 		   sso_issuer = excluded.sso_issuer, sso_client_id = excluded.sso_client_id,
 		   sso_subject = excluded.sso_subject, sso_sid = excluded.sso_sid,
 		   sso_issued_at = excluded.sso_issued_at, expires_at = excluded.expires_at,
-		   hard_expires_at = excluded.hard_expires_at, book_org = excluded.book_org`,
+		   hard_expires_at = excluded.hard_expires_at, book_org = excluded.book_org,
+		   native_signin = excluded.native_signin`,
 		append(args, seq)...)
 	return err
 }
@@ -1506,6 +1525,7 @@ func (s *Store) GetNativeDevice(deviceID string) (NativeDevice, bool, error) {
 // see enrollmentState, which does that for the enrollment columns exactly as
 // the lines above do for MFAApprover.
 func (s *Store) UpsertNativeDevice(device NativeDevice) error {
+	device.NativeSignIn = NativeSignInNone
 	if s.shared != nil {
 		return s.upsertDeviceShared(device, true)
 	}
@@ -1515,6 +1535,18 @@ func (s *Store) UpsertNativeDevice(device NativeDevice) error {
 // UpsertNativeDeviceByID preserves only an exact ID match. Multi-tenant
 // registration uses this so a new server ID is never replaced by a token match.
 func (s *Store) UpsertNativeDeviceByID(device NativeDevice) error {
+	device.NativeSignIn = NativeSignInNone
+	return s.upsertNativeDeviceByID(device)
+}
+
+// AddNativeSignInDevice stores the phone a native sign-in just made, under its new server ID,
+// as one without mail keys. It is the only way in for that state.
+func (s *Store) AddNativeSignInDevice(device NativeDevice) error {
+	device.NativeSignIn = NativeSignInNoKeys
+	return s.upsertNativeDeviceByID(device)
+}
+
+func (s *Store) upsertNativeDeviceByID(device NativeDevice) error {
 	if s.shared != nil {
 		return s.upsertDeviceShared(device, false)
 	}
@@ -1572,16 +1604,17 @@ func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken
 
 	var existingSeq sql.NullInt64
 	var existingRegistered, existingSecret, existingBookOrg string
+	var existingNativeSignIn NativeSignInKeys
 	var existingApprover int
 	var existing enrollmentState
 	var existingSSO deviceSSOState
 	err = tx.QueryRow(
-		`SELECT seq, registered_at, mfa_approver, secret_hash, book_org,
+		`SELECT seq, registered_at, mfa_approver, secret_hash, book_org, native_signin,
 		        enrollment_public_key, enrollment_key_at, encryption_enrolled, enrollment_envelope_versions,
 		        enrolled_version, enrolled_generation, enrolled_fingerprint, openpgp,
 		        sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, expires_at, hard_expires_at
 		 FROM native_devices WHERE device_id = ?`,
-		device.DeviceID).Scan(&existingSeq, &existingRegistered, &existingApprover, &existingSecret, &existingBookOrg,
+		device.DeviceID).Scan(&existingSeq, &existingRegistered, &existingApprover, &existingSecret, &existingBookOrg, &existingNativeSignIn,
 		&existing.publicKey, &existing.keyAt, &existing.enrolled, &existing.versions,
 		&existing.version, &existing.generation, &existing.fingerprint, &existing.openpgp,
 		&existingSSO.issuer, &existingSSO.clientID, &existingSSO.subject, &existingSSO.sid,
@@ -1595,7 +1628,7 @@ func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken
 			return err
 		}
 		if device.SSOIssuer == "" && existingSecret != "" && existingSecret == device.SecretHash {
-			device.BookOrg = existingBookOrg
+			device.BookOrg, device.NativeSignIn = existingBookOrg, existingNativeSignIn
 		}
 		existingSSO.preserveInto(&device)
 		return insertDevice(tx, scope, device, int(existingSeq.Int64))
@@ -1845,14 +1878,15 @@ type DeviceEnrollment struct {
 
 // RecordNativeDeviceDelivery writes what the server just delivered to the
 // device, unconfirmed: the enrolled marker is cleared until the device
-// acknowledges exactly this. A newer delivery supersedes an older one.
+// acknowledges exactly this. A newer delivery supersedes an older one. From here on it is an
+// ordinary enrolled phone, however it signed in: once delivered, it may hold keys, so it counts.
 func (s *Store) RecordNativeDeviceDelivery(deviceID string, e DeviceEnrollment) error {
 	deviceID = strings.TrimSpace(deviceID)
 	if deviceID == "" {
 		return fmt.Errorf("delivery: empty device id")
 	}
 	n, err := s.run(`UPDATE native_devices
-		 SET encryption_enrolled = 0, enrolled_version = ?, enrolled_generation = ?, enrolled_fingerprint = ?, updated_at = ?
+		 SET encryption_enrolled = 0, enrolled_version = ?, enrolled_generation = ?, enrolled_fingerprint = ?, native_signin = 0, updated_at = ?
 		 WHERE device_id = ?`, sharedRecordDelivery,
 		e.Version, e.Generation, e.Fingerprint, time.Now().UTC().Format(time.RFC3339), deviceID)
 	if err != nil {
@@ -1882,6 +1916,43 @@ func (s *Store) ConfirmNativeDeviceEnrollment(deviceID string, e DeviceEnrollmen
 		sharedConfirmEnrollment,
 		caps, time.Now().UTC().Format(time.RFC3339), deviceID, e.Version, e.Generation, e.Fingerprint)
 	return n == 1, err
+}
+
+// ConfirmNativeSignInKeys enrolls a phone that got its mail keys with its native sign-in, so no
+// delivery names them. It reports false, and changes nothing, for a phone in any other state.
+// The caller has checked e against the account's current material.
+func (s *Store) ConfirmNativeSignInKeys(deviceID string, e DeviceEnrollment, openpgp []string) (bool, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" || e.Version == 0 || e.Fingerprint == "" {
+		return false, nil
+	}
+	caps, err := encodeOpenPGP(openpgp)
+	if err != nil {
+		return false, err
+	}
+	n, err := s.run(`UPDATE native_devices SET encryption_enrolled = 1, native_signin = 2, openpgp = ?, updated_at = ?,
+		   enrolled_version = ?, enrolled_generation = ?, enrolled_fingerprint = ?
+		 WHERE device_id = ? AND native_signin IN (1, 2)`, sharedConfirmSignInKeys,
+		caps, time.Now().UTC().Format(time.RFC3339), e.Version, e.Generation, e.Fingerprint, deviceID)
+	return n == 1, err
+}
+
+// ForgetNativeDeviceEnrollment is the owner ending a device's encryption by removing its
+// sealing. Unlike the device's own "no", it also ends a phone's right to confirm keys itself:
+// such a phone could otherwise re-open its own send gate.
+func (s *Store) ForgetNativeDeviceEnrollment(deviceID string) error {
+	deviceID = strings.TrimSpace(deviceID)
+	n, err := s.run(`UPDATE native_devices
+		 SET encryption_enrolled = 0, enrolled_version = 0, enrolled_generation = 0, enrolled_fingerprint = '',
+		     native_signin = CASE WHEN native_signin = 2 THEN 0 ELSE native_signin END, updated_at = ?
+		 WHERE device_id = ?`, sharedForgetEnrollment, time.Now().UTC().Format(time.RFC3339), deviceID)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("forget enrollment: no such device %q", deviceID)
+	}
+	return nil
 }
 
 // SetNativeDeviceEncryptionEnrolled records the device's own answer to "can I
@@ -1937,6 +2008,9 @@ func (s *Store) SetNativeDeviceEncryptionEnrolled(deviceID string, enrolled bool
 // was published for a superseded identity, and forcing the device to re-publish
 // makes re-enrollment start from device ground truth rather than from a server
 // record nobody has re-verified.
+//
+// native_signin stays: it is what still tells a phone that holds the superseded keys from one
+// that never had any.
 //
 // The pairing itself is untouched — push, sync and the approver flag all keep
 // working. Rotation invalidates a sealing, not a device.

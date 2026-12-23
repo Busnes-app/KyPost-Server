@@ -773,10 +773,17 @@ const (
  SET enrollment_public_key = $3, enrollment_key_at = $4, enrollment_envelope_versions = $5, openpgp = $6, updated_at = $7
  WHERE org_id = $1 AND scope_id = $2 AND device_id = $8`
 	sharedRecordDelivery = `UPDATE kypost_user_state.native_devices
- SET encryption_enrolled = 0, enrolled_version = $3, enrolled_generation = $4, enrolled_fingerprint = $5, updated_at = $6
+ SET encryption_enrolled = 0, enrolled_version = $3, enrolled_generation = $4, enrolled_fingerprint = $5, native_signin = 0, updated_at = $6
  WHERE org_id = $1 AND scope_id = $2 AND device_id = $7`
 	sharedConfirmEnrollment = `UPDATE kypost_user_state.native_devices SET encryption_enrolled = 1, openpgp = COALESCE($3, openpgp), updated_at = $4
  WHERE org_id = $1 AND scope_id = $2 AND device_id = $5 AND enrolled_version = $6 AND enrolled_generation = $7 AND enrolled_fingerprint = $8`
+	sharedConfirmSignInKeys = `UPDATE kypost_user_state.native_devices SET encryption_enrolled = 1, native_signin = 2, openpgp = $3, updated_at = $4,
+     enrolled_version = $5, enrolled_generation = $6, enrolled_fingerprint = $7
+ WHERE org_id = $1 AND scope_id = $2 AND device_id = $8 AND native_signin IN (1, 2)`
+	sharedForgetEnrollment = `UPDATE kypost_user_state.native_devices
+ SET encryption_enrolled = 0, enrolled_version = 0, enrolled_generation = 0, enrolled_fingerprint = '',
+     native_signin = CASE WHEN native_signin = 2 THEN 0 ELSE native_signin END, updated_at = $3
+ WHERE org_id = $1 AND scope_id = $2 AND device_id = $4`
 	sharedSetEnrolled = `UPDATE kypost_user_state.native_devices SET encryption_enrolled = 1, openpgp = COALESCE($3, openpgp), updated_at = $4
  WHERE org_id = $1 AND scope_id = $2 AND device_id = $5`
 	sharedClearEnrolled = `UPDATE kypost_user_state.native_devices

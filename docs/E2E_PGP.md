@@ -849,7 +849,8 @@ Implemented:
   transport copy exists, the device must still publish the key it was sealed
   to; any mismatch, including an acknowledgement with no delivery behind it,
   is `409 {"pgpStateChanged": true, ...current values...}` and records
-  nothing. A legacy account keeps the boolean semantics (metadata, if
+  nothing. The one exception is an iPhone that got its mail keys while signing
+  in; see [phones that signed in](#phones-that-signed-in-natively). A legacy account keeps the boolean semantics (metadata, if
   sent, is checked with generation 0). `false` clears the marker and the
   delivery record, so a fresh delivery is needed before the device can be
   enrolled again. The device record exposes
@@ -1636,8 +1637,9 @@ counts only phones that can currently be used, leaving out those an hour or more
 their end time (`state.HostedNativeDeviceBounds`): they are refused until they sign in
 again. A phone that signs in again with an app too old for v6 cannot open mail
 encrypted to v6 meanwhile. It must update the app and set up encrypted mail once
-more, and can then read all of it. Self-hosted phones always count. No-device accounts are
-ready; failed state reads are never readiness. A v6 certificate that is expired,
+more, and can then read all of it. Self-hosted phones always count, and so do all phones
+except one that [signed in and has no mail keys yet](#phones-that-signed-in-natively).
+No-device accounts are ready; failed state reads are never readiness. A v6 certificate that is expired,
 revoked or cannot encrypt now is never ready. Until ready, incoming encryption,
 Sent, drafts and autosaves use v4. The browser validates its unlocked ring against
 a fresh snapshot before self-encryption; missing or changed inventories refuse.
@@ -1661,6 +1663,35 @@ carries `X-KyPost-Classical-Recipients` inside its protected content, so a PQ Se
 copy still names classical deliveries without exposing Bcc on the wire. The web
 reader instead shows provenance as described below. Existing archives remain as
 received until P6; outside v6 publication remains P5.
+
+### Phones that signed in natively
+
+Each native sign-in adds a device row, before the phone holds any mail key. The
+server-owned `native_devices.native_signin` says where such a phone stands. It is
+never in an API response, and no request can set it directly.
+
+| Value | Meaning | `v6Ready` |
+|---|---|---|
+| 0 | every other phone: paired, enrolled at any time, or written by an older server | counts |
+| 1 | signed in natively, no mail keys yet | left out |
+| 2 | iPhone that opened the account's own `keyring/1:` copy at sign-in and said so | counts |
+
+| Event | Value |
+|---|---|
+| native sign-in adds the row | 1 |
+| browser delivers a sealing to the phone | 1 or 2 to 0; it confirms like any enrolled phone |
+| iPhone reports the current ring on `enrollment-state` | 1 to 2; 2 stays |
+| owner removes the phone's copy | 2 to 0, so the phone cannot vouch for itself again |
+| pairing again: a new secret under the same ID, or a push token match | 0 |
+| key change, push address, codec report, `encryptionEnrolled: false` | unchanged |
+
+The iPhone's report counts only with value 1 or 2, platform `ios`, envelope version 6,
+`v6` and `rfc9980` in the same request, the account's current generation and
+fingerprint, a v2 keyring, and a stored password envelope framed as `keyring/1:`.
+Everything else is the usual 409. After a key change a phone at 2 holds mail back until
+it has the new ring and reports it. A delivery recorded by an older server during a
+rollout leaves 1 behind; `PGPV6Ready` then counts the phone because of its delivery record.
+Native sign-in must not be switched on before every replica knows the column.
 
 ## Message protection in the web reader
 

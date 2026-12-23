@@ -274,6 +274,13 @@ func (s *Server) handlePGPDeviceEnrollmentState(w http.ResponseWriter, r *http.R
 			http.Error(w, "could not store the enrollment state", http.StatusInternalServerError)
 			return
 		}
+		if !confirmed && confirmsSignInKeys(device, u, req.EnvelopeVersion, caps) {
+			confirmed, err = store.ConfirmNativeSignInKeys(device.DeviceID, state.DeviceEnrollment{Version: req.EnvelopeVersion, Generation: *req.MaterialGeneration, Fingerprint: u.PGPFingerprint}, caps)
+			if err != nil {
+				http.Error(w, "could not store the enrollment state", http.StatusInternalServerError)
+				return
+			}
+		}
 	}
 	if !confirmed {
 		writeJSON(w, http.StatusConflict, map[string]any{
@@ -287,4 +294,16 @@ func (s *Server) handlePGPDeviceEnrollmentState(w http.ResponseWriter, r *http.R
 	s.logger.Info("pgp enrollment acknowledged", "user_id", userID, "device_id", device.DeviceID,
 		"version", strconv.Itoa(req.EnvelopeVersion), "generation", strconv.FormatUint(generation, 10))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// confirmsSignInKeys is the one exception to "an acknowledgement never creates a delivery". An
+// iPhone's native sign-in hands it the key that opens the account's own keyring/1 copy, so it
+// has the whole ring without a sealing. The store refuses a phone it did not mark; only a v4+v6
+// ring held by an app that can use both counts. A false claim from a stolen device credential
+// moves the account to the newer key and reveals nothing.
+func confirmsSignInKeys(device state.NativeDevice, u users.User, version int, caps []string) bool {
+	return device.Platform == "ios" && version == 6 &&
+		slices.Contains(caps, "v6") && slices.Contains(caps, "rfc9980") &&
+		u.PGPKeyring != nil && u.PGPKeyring.Version == 2 && u.PGPProtection() == users.PGPProtectionClient &&
+		keyringEnvelopeOK(u.PGPPrivateKeyWrapped)
 }
