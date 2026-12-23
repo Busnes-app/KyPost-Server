@@ -101,9 +101,16 @@ names the reason only after the secret was checked. Act on `code`, never on the 
 | `429` with `Retry-After` | Too many failed attempts from this address | Wait |
 | `401` without one of these codes | Unknown device or wrong secret | Ask for a new pairing; not a reason to erase |
 
-A phone told `session_expired` after such a restore hears `device_revoked` once its person is
-deactivated or removed. A later sign-out at KyIdentity doesn't change its answer: its sign-in
+The person comes first, also for a phone whose sign-in is already over: told
+`session_expired`, it hears `device_revoked` once its person is deactivated, removed or
+unlinked or their organisation is deleted, and `org_not_active` while the organisation is
+suspended. A later sign-out at KyIdentity doesn't change its answer: its sign-in
 is already over, and the server doesn't keep which one it was.
+
+**Upgrading a server with several replicas:** don't restore KyIdentity from a backup until
+every KyPost replica runs the version that knows `sign_in_again`. An earlier replica records
+the phones it signs out then as revoked for good; they stay `device_revoked`, also after the
+update, and their apps erase their data.
 
 A device paired with a QR code gets `org_not_active` too, and a plain `401` where a
 signed-in device gets `device_revoked` or `session_expired`. An app that doesn't know

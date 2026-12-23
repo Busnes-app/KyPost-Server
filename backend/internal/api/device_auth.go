@@ -261,17 +261,41 @@ func (s *Server) checkRevokedNativeDevice(ctx context.Context, deviceID, deviceS
 	if !tomb.SignInAgain {
 		return retryAfterDeviceRevoked
 	}
-	// Somebody deactivated or removed since is gone, whatever ended the sign-in first.
+	// Somebody who lost their access since is gone, whatever ended the sign-in first.
 	u, err := s.users.Get(tomb.UserID)
-	switch {
-	case errors.Is(err, users.ErrNotFound):
-		return retryAfterDeviceRevoked
-	case err != nil:
-		return retryAfterKDFBusy
-	case !u.Active || s.multiTenant() && u.OrgID == "":
+	if errors.Is(err, users.ErrNotFound) {
 		return retryAfterDeviceRevoked
 	}
+	if err != nil {
+		return retryAfterKDFBusy
+	}
+	temporary, standing := s.accountStanding(u, s.multiTenant(), s.orgServe(ctx, u.OrgID), nil)
+	switch {
+	case standing != nil && !temporary:
+		return s.standingRefusal(ctx, u, standing)
+	// An old organisation list still says active: the sign-in is over either way.
+	case standing != nil && !errors.Is(standing, tenancy.ErrStale):
+		return retryAfterKDFBusy
+	}
 	return retryAfterSessionExpired
+}
+
+// standingRefusal is what a device whose secret was verified is told for accountStanding's
+// final refusal of its person. That answers everything about the person first, so
+// ErrNotServed is only ever the organisation: the app must not take it for a removed
+// device. Deleted is final, though: its members are gone, not waiting.
+func (s *Server) standingRefusal(ctx context.Context, u users.User, standing error) time.Duration {
+	if !errors.Is(standing, tenancy.ErrNotServed) {
+		return retryAfterDeviceRevoked
+	}
+	o, err := tenancy.LookupOrg(ctx, s.tenancy, u.OrgID)
+	switch {
+	case err != nil:
+		return retryAfterKDFBusy
+	case o.Status == suitedir.OrgDeleted:
+		return retryAfterDeviceRevoked
+	}
+	return retryAfterOrgNotActive
 }
 
 // deviceAuthFromRequest resolves and authenticates the paired device calling
@@ -408,22 +432,11 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	}
 	if standing != nil && !temporary {
 		s.deviceLockout.cancelAttempt(strike)
-		// accountStanding answers everything about the person first, so this is only ever
-		// the organisation: the app must not take it for a removed device.
-		if errors.Is(standing, tenancy.ErrNotServed) {
-			// Deleted is final: its members are gone, not waiting.
-			o, err := tenancy.LookupOrg(r.Context(), s.tenancy, u.OrgID)
-			switch {
-			case err != nil:
-				return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
-			case o.Status != suitedir.OrgDeleted:
-				return "", state.NativeDevice{}, 0, false, retryAfterOrgNotActive
-			}
+		refusal := s.standingRefusal(r.Context(), u, standing)
+		if refusal == retryAfterDeviceRevoked && dev.SSOIssuer == "" {
+			refusal = 0
 		}
-		if dev.SSOIssuer != "" {
-			return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
-		}
-		return "", state.NativeDevice{}, 0, false, 0
+		return "", state.NativeDevice{}, 0, false, refusal
 	}
 	// MustChangePassword confines a SESSION to the password-change and logout
 	// routes (see withAuth and withMailAuth). A device credential was exempt

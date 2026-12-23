@@ -1,6 +1,7 @@
 package api
 
 import (
+	"database/sql"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -402,5 +403,76 @@ func TestSignInAgainIsKeptWithTheLogout(t *testing.T) {
 	}
 	if code, reason := phoneAnswer(t, srv, late); code != http.StatusUnauthorized || reason != "device_revoked" {
 		t.Fatalf("after an ordinary logout: %d %q, want 401 device_revoked", code, reason)
+	}
+}
+
+// A phone whose sign-in ended (its tombstone answers) and one still signed in are asked the
+// same about their person: whatever took their access away comes first, then what cannot be
+// read. Only when nothing is known against the person do the two differ.
+func TestEndedSignInFollowsThePersonLikeALivePhone(t *testing.T) {
+	exec := func(query string) func(*testing.T, *Server, *sql.DB, string) {
+		return func(t *testing.T, _ *Server, db *sql.DB, _ string) {
+			t.Helper()
+			if _, err := db.Exec(query); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	status := func(status string) func(*testing.T, *Server, *sql.DB, string) {
+		return func(t *testing.T, _ *Server, db *sql.DB, _ string) {
+			t.Helper()
+			setOrg(t, db, orgA, status, true, `{}`)
+		}
+	}
+	type answer struct {
+		code   int
+		reason string
+	}
+	revoked := answer{http.StatusUnauthorized, "device_revoked"}
+	expired := answer{http.StatusUnauthorized, "session_expired"}
+	later := answer{code: http.StatusServiceUnavailable}
+	for _, c := range []struct {
+		name        string
+		change      func(t *testing.T, srv *Server, db *sql.DB, user string)
+		live, ended answer
+	}{
+		{"nothing changed", func(*testing.T, *Server, *sql.DB, string) {}, answer{code: http.StatusOK}, expired},
+		{"person deactivated", func(t *testing.T, srv *Server, _ *sql.DB, user string) {
+			if _, err := srv.users.Deactivate(user); err != nil {
+				t.Fatal(err)
+			}
+		}, revoked, revoked},
+		{"link revoked", func(t *testing.T, srv *Server, _ *sql.DB, user string) {
+			if err := srv.users.RevokeSSOLink(user); err != nil {
+				t.Fatal(err)
+			}
+		}, revoked, revoked},
+		{"organisation deleted, its member not purged yet", status("deleted"), revoked, revoked},
+		{"organisation suspended", status("suspended"), answer{http.StatusForbidden, "org_not_active"}, answer{http.StatusForbidden, "org_not_active"}},
+		{"organisations unreadable", exec(`ALTER TABLE orgs RENAME TO orgs_away`), later, later},
+		// Its last known state is active: the ended sign-in is over either way.
+		{"organisation list out of date", func(t *testing.T, _ *Server, db *sql.DB, _ string) {
+			agePoll(t, db, orgA, tenancy.StaleAfter+time.Hour)
+		}, later, expired},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			srv, idp, db := nativeMultiSSOServer(t)
+			alice := provisionMember(t, srv, db, "alice", orgA)
+			ended := signedInPhone(t, srv, idp, "sid-ended")
+			if err := srv.endSSOSessions(); err != nil {
+				t.Fatal(err)
+			}
+			live := signedInPhone(t, srv, idp, "sid-live")
+			c.change(t, srv, db, alice.ID)
+			for name, p := range map[string]struct {
+				phone
+				want answer
+			}{"live": {live, c.live}, "ended": {ended, c.ended}} {
+				code, reason := phoneAnswer(t, srv, p.phone)
+				if code != p.want.code || p.want.reason != "" && reason != p.want.reason {
+					t.Errorf("%s phone: %d %q, want %d %q", name, code, reason, p.want.code, p.want.reason)
+				}
+			}
+		})
 	}
 }

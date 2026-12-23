@@ -186,29 +186,34 @@ type orgsRead struct {
 func (s *Server) pollOrgsShared(ctx context.Context) error {
 	s.orgsReadMu.Lock()
 	read := s.orgsReadNext
-	if read == nil {
+	first := read == nil
+	if first {
 		read = &orgsRead{done: make(chan struct{})}
 		s.orgsReadNext = read
-		go func() {
-			defer close(read.done)
-			s.orgsReadRun.Lock()
-			defer s.orgsReadRun.Unlock()
-			s.orgsReadMu.Lock()
-			s.orgsReadNext = nil
-			s.orgsReadMu.Unlock()
-			// Not the first caller's context: the others wait for it too.
-			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), orgsReadTimeout)
-			defer cancel()
-			read.err = s.pollOrgs(ctx, time.Now())
-		}()
 	}
 	s.orgsReadMu.Unlock()
+	if first {
+		// Not the first caller's context: the others wait for it too.
+		go s.runOrgsRead(context.WithoutCancel(ctx), read)
+	}
 	select {
 	case <-read.done:
 		return read.err
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func (s *Server) runOrgsRead(ctx context.Context, read *orgsRead) {
+	defer close(read.done)
+	s.orgsReadRun.Lock()
+	defer s.orgsReadRun.Unlock()
+	s.orgsReadMu.Lock()
+	s.orgsReadNext = nil // from here on a caller waits for the next one
+	s.orgsReadMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, orgsReadTimeout)
+	defer cancel()
+	read.err = s.pollOrgs(ctx, time.Now())
 }
 
 // endSSOSessions deletes every SSO session (including narrow native setup tokens),
