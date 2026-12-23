@@ -83,7 +83,7 @@ func (s *Server) handleStageOrgBlock(w http.ResponseWriter, r *http.Request) {
 	}
 	lifetime := int64(180)
 	if action.Action != "list" {
-		if !s.confirmSSOStepUp(w, r, token) {
+		if !s.confirmSSOStepUp(w, r, ac.UserID, token) {
 			return
 		}
 		lifetime = int64(ssoStepUpGrantTTL.Seconds())

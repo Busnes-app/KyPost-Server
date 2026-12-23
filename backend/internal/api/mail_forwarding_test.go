@@ -65,7 +65,7 @@ func TestForwardConfirmAndConsentHTTP(t *testing.T) {
 				if proof == "wrong" {
 					digest = sha256.Sum256([]byte("another action"))
 				}
-				grant := ssoStepUp{Session: sessionHash(token), Action: hex.EncodeToString(digest[:]), Expires: time.Now().Add(time.Minute), Verified: true, Started: true}
+				grant := ssoStepUp{Session: sessionHash(token), Action: hex.EncodeToString(digest[:]), Expires: time.Now().Add(time.Minute), Verified: true, Started: true, Proof: testProof(s, u.ID)}
 				if err := s.putStepUp("forward-proof", grant); err != nil {
 					t.Fatal(err)
 				}

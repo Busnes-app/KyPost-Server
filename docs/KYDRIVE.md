@@ -182,7 +182,8 @@ means: hide the KyDrive options.
   `links` request is refused here, before KyDrive is asked: 409
   `guest_links_off` when the status does not offer them, 400 when `days` is
   not 1 to `guestMaxDays`, 403 `step_up_required` unless this session passed
-  `POST /api/auth/step-up` in the last 10 minutes (`Session.SteppedUpAt`; a
+  `POST /api/auth/step-up` in the last 10 minutes and the account's sign-in is
+  unchanged since (`Session.SteppedUpAt`, `StepUpProof`; a
   paired device has no session and never qualifies). Only then is
   `audience:"guest"` sent, and the answer must be a `/g/#…` link on the paired
   origin (an `/l/` answer, from a KyDrive that ignored `audience`, is 502).

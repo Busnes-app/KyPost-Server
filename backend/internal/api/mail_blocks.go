@@ -69,7 +69,7 @@ func (s *Server) handleMailBlocks(w http.ResponseWriter, r *http.Request) {
 				writeUnavailable(w)
 				return
 			}
-			if !s.confirmSSOStepUp(w, r, token) {
+			if !s.confirmSSOStepUp(w, r, sess.UserID, token) {
 				return
 			}
 		} else {

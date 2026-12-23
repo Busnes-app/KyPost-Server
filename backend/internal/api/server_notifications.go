@@ -8,6 +8,7 @@
 package api
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -399,6 +400,11 @@ func (s *Server) handleNotificationPairing(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
+	proof, err := s.stampProof(r.Context(), ac.UserID)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	// The token mints a device credential that outlives the session, so a
 	// session alone may not ask for one. PageStepUp leans on the Security
 	// page's own step-up (credential and second factor) instead; a stale one
@@ -414,7 +420,7 @@ func (s *Server) handleNotificationPairing(w http.ResponseWriter, r *http.Reques
 	}
 	if cred.PageStepUp {
 		if !s.stepUpFresh(r, securityPageStepUpWindow) {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "step_up_required"})
+			writeStepUpRequired(w)
 			return
 		}
 	} else if !s.confirmActor(w, r, ac.UserID, cred.AuthSecret) {
@@ -430,26 +436,50 @@ func (s *Server) handleNotificationPairing(w http.ResponseWriter, r *http.Reques
 		id := sess.SSO
 		ssoID = &id
 	}
-	s.writeNotificationPairingWithSSO(w, ac.UserID, false, ssoID)
+	store, subscriberID, ok := s.provenPairingSubscriber(r.Context(), w, ac.UserID, proof,
+		func() (bool, error) { return s.sessionStands(r, ac.UserID, cred.PageStepUp) },
+		func() { s.refuseLapsedProof(w, r) })
+	if ok {
+		s.writePairingResponseWithSSO(w, store, subscriberID, false, ssoID)
+	}
 }
 
-// writeNotificationPairing mints a native pairing token for userID. direct is
-// true only when the token goes back in the response to the client that proved
-// the credential itself; see pairingTokenClaims.Direct.
-func (s *Server) writeNotificationPairing(w http.ResponseWriter, userID string, direct bool) {
-	s.writeNotificationPairingWithSSO(w, userID, direct, nil)
-}
-
-func (s *Server) writeNotificationPairingWithSSO(w http.ResponseWriter, userID string, direct bool, ssoID *sso.SessionIdentity) {
+// provenPairingSubscriber is pairingSubscriber for a caller whose proof was checked after
+// proof (stampProof) was read. It holds the user's pairing lock, as a revocation does on every
+// replica, and calls refuse once the proof no longer stands or still, when set, says that what
+// the caller checked beside it is over. The ID handed out is the one proof was read with.
+func (s *Server) provenPairingSubscriber(ctx context.Context, w http.ResponseWriter, userID string, proof proofStamp, still func() (bool, error), refuse func()) (*state.Store, string, bool) {
+	if s.pairingBeforeIssue != nil {
+		s.pairingBeforeIssue()
+	}
+	release, err := s.holdUserPairing(ctx, userID)
+	if err != nil {
+		writeUnavailable(w)
+		return nil, "", false
+	}
+	defer release()
 	store, subscriberID, ok := s.pairingSubscriber(w, userID)
 	if !ok {
-		return
+		return nil, "", false
 	}
-	s.writePairingResponseWithSSO(w, store, subscriberID, direct, ssoID)
+	stands, err := s.proofStands(ctx, userID, proof)
+	if err == nil && stands && still != nil {
+		stands, err = still()
+	}
+	if err != nil {
+		writeSessionError(w, err)
+		return nil, "", false
+	}
+	if !stands || subscriberID != proof.Subscriber {
+		refuse()
+		return nil, "", false
+	}
+	return store, subscriberID, true
 }
 
 // pairingSubscriber returns the subscriber id a pairing token is minted for.
-// A token is only as live as this id: revocation rotates it under pairingMu.
+// A token is only as live as this id: revocation rotates it under the user's pairing lock.
+// To give out a token, call provenPairingSubscriber.
 func (s *Server) pairingSubscriber(w http.ResponseWriter, userID string) (*state.Store, string, bool) {
 	store, err := s.userStore(userID)
 	if err != nil {
@@ -816,7 +846,7 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 		return
 	}
 
-	registeredDeviceID, devices, ok := s.persistNativeDevice(w, r, store, ownerID, device, req.EncryptionEnrolled)
+	registeredDeviceID, devices, ok := s.persistNativeDevice(w, r, store, ownerID, subscriberID, device, req.EncryptionEnrolled)
 	if !ok {
 		return
 	}
@@ -835,9 +865,10 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 
 // persistNativeDevice writes device to ownerID's account and returns the id it
 // was stored under and the account's device count. Used by direct registration
-// and by approval of a pending device. On ok=false it has written the response.
+// and by approval of a pending device. subscriberID is the pairing ID the caller checked:
+// a device written after it rotated is taken back. On ok=false it has written the response.
 // Caller holds pairingMu.
-func (s *Server) persistNativeDevice(w http.ResponseWriter, r *http.Request, store *state.Store, ownerID string, device state.NativeDevice, encryptionEnrolled *bool) (string, int, bool) {
+func (s *Server) persistNativeDevice(w http.ResponseWriter, r *http.Request, store *state.Store, ownerID, subscriberID string, device state.NativeDevice, encryptionEnrolled *bool) (string, int, bool) {
 	// Reserve the ID in this process until persistence commits. Multi mode's
 	// server IDs do not depend on this hint for cross-replica uniqueness.
 	reservation, reserved := s.reserveDeviceID(ownerID, device.DeviceID)
@@ -897,6 +928,19 @@ func (s *Server) persistNativeDevice(w http.ResponseWriter, r *http.Request, sto
 	// requested ID never got a record, so Commit settles that one too. The
 	// deferred Release above becomes a no-op.
 	reservation.Commit(registeredDeviceID)
+
+	// A revocation that could not wait for the pairing lock rotates the ID before it lists the
+	// devices: it saw this one, or this sees the new ID.
+	if store.SubscriberID() != subscriberID {
+		if _, err := store.RemoveNativeDevice(registeredDeviceID); err != nil {
+			s.logger.Error("device of a revoked pairing not removed", "user_id", ownerID, "device_id", registeredDeviceID, "error", err.Error())
+		}
+		s.userMu.Lock()
+		delete(s.deviceIndex, registeredDeviceID)
+		s.userMu.Unlock()
+		writeJSON(w, http.StatusGone, map[string]any{"error": "this pairing request is no longer valid; pair the device again"})
+		return "", 0, false
+	}
 
 	// Written against registeredDeviceID rather than the requested id, because
 	// the upsert may have merged this registration into an existing row.

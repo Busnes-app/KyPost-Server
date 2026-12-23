@@ -25,6 +25,7 @@ version.
 
 ### Fixed
 
+- **A confirmation belongs to the sign-in it was given for.** Changing the password, signing out everywhere or an administrator's reset now also ends an earlier "Confirm it's you" and every pairing code already on screen: pairing a phone, approving one, creating an agent token or linking KySignOn asks for a fresh confirmation. After this update each signed-in browser is asked once more; during a rolling update a confirmation given to an old replica is asked for again by a new one.
 - **Signing in on a phone no longer puts a hosted account back on the older encryption key.** A phone that has just signed in holds no mail keys yet, so new mail goes on using the post-quantum key until that phone gets them.
 - **Mail opens at once after the encryption setup.** On hosted servers the page could send a request every few milliseconds when setup had finished, until one failed, and then say that Mail was temporarily unavailable. It now asks once and waits for the answer.
 - **A phone that expired long ago no longer keeps a hosted account on the older encryption key.** New mail now uses the post-quantum key once every hosted phone that can currently be used is ready for it; phones at least an hour past their 14-day idle or 30-day limit no longer hold it back. A phone that signs in again with an older app shows that mail as not readable until the app is updated and encrypted mail is set up on it again. Self-hosted phones have no such limit and count as before.

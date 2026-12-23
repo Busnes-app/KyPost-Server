@@ -101,7 +101,11 @@ type Session struct {
 	// attacker-writable: whoever holds the session controls their own cookie
 	// jar. A fact recorded on the session cannot be written by the caller at
 	// all, so there is nothing to forge and no token to leak.
-	SSOLinkGrantedAt time.Time
+	// Its JSON name is new with SSOLinkProof: an older replica, which would not check the
+	// proof, sees no grant.
+	SSOLinkGrantedAt time.Time `json:"SSOLinkAt,omitzero"`
+	// SSOLinkProof is the sign-in the grant was given for; see proofStands.
+	SSOLinkProof proofStamp `json:",omitzero"`
 	// SSOLinkState is the state token of the ONE flow SSOLinkGrantedAt
 	// authorizes. Without it the grant authorizes any link-mode callback that
 	// arrives in the window, and the state cookie is unsigned and
@@ -113,7 +117,11 @@ type Session struct {
 	SSOLinkState string
 	// SteppedUpAt is when this session last passed POST /api/auth/step-up.
 	// Only stepUpFresh reads it, for KyDrive guest links and device pairing.
-	SteppedUpAt time.Time
+	// Its JSON name is new with StepUpProof: an older replica, which would not check the
+	// proof, sees no step-up, and one it writes itself is not seen here.
+	SteppedUpAt time.Time `json:"StepUpAt,omitzero"`
+	// StepUpProof is the sign-in the step-up was made for; see proofStands.
+	StepUpProof proofStamp `json:",omitzero"`
 	// SSO names the provider login this session was minted from, so a
 	// back-channel logout token can find it. Zero for a password login.
 	SSO sso.SessionIdentity
@@ -1049,6 +1057,11 @@ func (s *Server) revokeUserSessions(userID, keepToken string) error {
 		if _, err := s.shared.RevokeUserSessions(ctx, userID, keep); err != nil {
 			s.logger.Error("sessions could not be revoked", "user_id", userID, "error", err.Error())
 			return fmt.Errorf("%w: %v", errSharedUnavailable, err)
+		}
+		if keep != "" {
+			// A spared session's KySignOn confirmations end by their proofStamp. This is for a
+			// replica of an older version, which does not read it.
+			_ = s.shared.DropUserChallenges(ctx, "stepup:", keep)
 		}
 		s.mfaChallenges.DeleteByUser(userID)
 		return nil

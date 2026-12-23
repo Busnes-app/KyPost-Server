@@ -27,7 +27,8 @@ import (
 // A caller who skips the page and posts straight to the endpoints gets nowhere
 // new, because every endpoint that matters still re-verifies for itself.
 //
-// It records one thing: Session.SteppedUpAt, the time of the last success.
+// It records Session.SteppedUpAt, the time of the last success, and what the account's sign-in
+// was before it (Session.StepUpProof), so a password change or any revocation ends it.
 // stepUpFresh reads it for exactly two decisions:
 //   - KyDrive guest links (docs/KYDRIVE.md "Guest links"): a step-up within the
 //     last 10 minutes before a send that makes links for people outside the
@@ -55,11 +56,16 @@ func (s *Server) handleAuthStepUp(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
+	proof, err := s.stampProof(r.Context(), ac.UserID)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	// An SSO session has no password to re-enter; it proves presence to
 	// KySignOn instead, and KySignOn applies its own second factor.
 	if sess, token, ok := s.sessionOf(r); ok && sess.SSOKySignOn {
-		if s.confirmSSOStepUp(w, r, token) {
-			s.recordStepUp(token)
+		if s.confirmSSOStepUp(w, r, sess.UserID, token) {
+			s.recordStepUp(token, proof)
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		}
 		return
@@ -107,17 +113,18 @@ func (s *Server) handleAuthStepUp(w http.ResponseWriter, r *http.Request) {
 	s.passwordChangeLockout.recordSuccess(s.stepUpLockoutKey(ac.UserID, r))
 	s.mfaLockout.recordSuccess(ac.UserID)
 	if _, token, ok := s.sessionOf(r); ok {
-		s.recordStepUp(token)
+		s.recordStepUp(token, proof)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// recordStepUp stamps the session with the time it last proved itself here.
-func (s *Server) recordStepUp(token string) {
+// recordStepUp stamps the session with the time it last proved itself here, and with proof,
+// read before it did: a revocation since then ends the step-up, though not the session.
+func (s *Server) recordStepUp(token string, proof proofStamp) {
 	ctx, cancel := sharedContext()
 	defer cancel()
 	if _, err := s.changeSession(ctx, token, func(sess *Session) bool {
-		sess.SteppedUpAt = time.Now()
+		sess.SteppedUpAt, sess.StepUpProof = time.Now(), proof
 		return true
 	}); err != nil {
 		s.logger.Error("step-up could not be recorded on the session", "error", err.Error())
@@ -129,7 +136,7 @@ func (s *Server) recordStepUp(token string) {
 const stepUpClockSkew = 30 * time.Second
 
 // stepUpFresh reports whether this request's session stepped up within the
-// last d. A request without a session (a paired device) never has. A stamp
+// last d and its account's sign-in is unchanged since. A request without a session (a paired device) never has. A stamp
 // more than stepUpClockSkew in the future is not fresh.
 func (s *Server) stepUpFresh(r *http.Request, d time.Duration) bool {
 	sess, _, ok := s.sessionOf(r)
@@ -137,7 +144,11 @@ func (s *Server) stepUpFresh(r *http.Request, d time.Duration) bool {
 		return false
 	}
 	age := time.Since(sess.SteppedUpAt)
-	return age >= -stepUpClockSkew && age <= d
+	if age < -stepUpClockSkew || age > d {
+		return false
+	}
+	stands, err := s.proofStands(r.Context(), sess.UserID, sess.StepUpProof)
+	return err == nil && stands
 }
 
 // confirmSecondFactor verifies a TOTP code, or a one-time recovery code in its

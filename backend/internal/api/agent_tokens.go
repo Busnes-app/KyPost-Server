@@ -194,6 +194,11 @@ func (s *Server) handleCreateAgentToken(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, agentScopeError, http.StatusBadRequest)
 		return
 	}
+	proof, err := s.stampProof(r.Context(), ac.UserID)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	if !s.confirmActor(w, r, ac.UserID, req.AuthSecret) {
 		return
 	}
@@ -227,7 +232,7 @@ func (s *Server) handleCreateAgentToken(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
-	if !s.keepAgentToken(w, r, ac.UserID, id, now.Unix()) {
+	if !s.keepAgentToken(w, r, ac.UserID, id, now.Unix(), proof) {
 		return
 	}
 	s.logAgentToken(ac.UserID, "agent_token.create", id, req.Scope)
@@ -236,11 +241,16 @@ func (s *Server) handleCreateAgentToken(w http.ResponseWriter, r *http.Request) 
 
 // keepAgentToken is asked after a token is written and before its secret is returned: a
 // sign-out everywhere that was applied meanwhile deleted what it found, so the token is
-// withdrawn here (applyAgentTokensLogout). Not knowing withdraws it too. On false the
-// response has been written.
-func (s *Server) keepAgentToken(w http.ResponseWriter, r *http.Request, userID, id string, createdAt int64) bool {
+// withdrawn here (applyAgentTokensLogout). So is one whose proof no longer stands: a
+// revocation that spared this session deletes tokens too. Not knowing withdraws it as well. On
+// false the response has been written.
+func (s *Server) keepAgentToken(w http.ResponseWriter, r *http.Request, userID, id string, createdAt int64, proof proofStamp) bool {
 	signedOut, err := s.agentTokenSignedOut(userID, createdAt)
+	stands := false
 	if err == nil && !signedOut {
+		stands, err = s.proofStands(r.Context(), userID, proof)
+	}
+	if stands && err == nil {
 		return true
 	}
 	// Failing leaves a token whose secret nobody was given.
@@ -249,6 +259,10 @@ func (s *Server) keepAgentToken(w http.ResponseWriter, r *http.Request, userID, 
 	}
 	if err != nil {
 		writeUnavailable(w)
+		return false
+	}
+	if !signedOut {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Confirm it's you again: your account's sign-in changed, so this token was not kept"})
 		return false
 	}
 	writeJSON(w, http.StatusConflict, map[string]any{"error": "you signed out everywhere at the same time, so this token was not kept; create a new one"})
@@ -323,6 +337,11 @@ func (s *Server) handleRenewAgentToken(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not renew AI agent token", http.StatusInternalServerError)
 		return
 	}
+	proof, err := s.stampProof(r.Context(), ac.UserID)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	if !s.confirmActor(w, r, ac.UserID, req.AuthSecret) {
 		return
 	}
@@ -354,7 +373,7 @@ func (s *Server) handleRenewAgentToken(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
-	if !s.keepAgentToken(w, r, ac.UserID, t.ID, now.Unix()) {
+	if !s.keepAgentToken(w, r, ac.UserID, t.ID, now.Unix(), proof) {
 		return
 	}
 	s.logAgentToken(ac.UserID, "agent_token.renew", t.ID, t.Scope)
