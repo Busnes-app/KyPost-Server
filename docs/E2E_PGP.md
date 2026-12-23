@@ -1091,10 +1091,14 @@ Self-hosted installs keep everything above unchanged.
   invalidated when the device is removed, unpaired, or deregistered) and accepted only on
   `POST /api/auth/sso/keyring-binding`, `POST /api/pgp/identity/client`, and
   `POST /api/pgp/identity/pqc` (under the same two-stage insert-only `delivered` allowance, failing closed with
-  `403 step_up_required` without step-up fallback). Back-channel logout and SSO configuration changes revoke native SSO
+  `403 step_up_required` without step-up fallback). Back-channel logout and SSO configuration changes end native SSO
   devices (and device auth also refuses any SSO device whose issuer/client ID no longer matches current SSO settings)
-  and record 100-day tombstones (`revoked_native_devices`) so verified requests receive `401 device_revoked` vs
-  `401 session_expired`.
+  and record 100-day tombstones (`revoked_native_devices`), so verified requests receive `401 device_revoked` or
+  `401 session_expired`. A logout that KyIdentity sends only because the organisation stopped (`ky_reason: "org_not_active"`) leaves the
+  device: it answers `403 org_not_active` until the organisation is active again, unless a second logout without the
+  reason follows. With `ky_reason: "sign_in_again"` (KyIdentity was restored from a backup) the device ends as
+  `session_expired`. Any other reason counts as none. See
+  [Why a paired device is refused](CLIENTS-AND-PUSH.md#why-a-paired-device-is-refused).
 
 ### Cold start
 
@@ -1627,7 +1631,12 @@ refusals still apply. The route cannot retire v4 or overwrite an installed v6 ke
 
 Bootstrap adds `publicKeyV6`, `fingerprintV6`, and boolean `v6Ready`. Readiness is
 computed from all paired devices on each use, requiring `openpgp` v6+rfc9980 and
-confirmed X-Wing delivery of the current complete ring. No-device accounts are
+confirmed X-Wing delivery of the current complete ring. For a hosted account it
+counts only phones that can currently be used, leaving out those an hour or more past
+their end time (`state.HostedNativeDeviceBounds`): they are refused until they sign in
+again. A phone that signs in again with an app too old for v6 cannot open mail
+encrypted to v6 meanwhile. It must update the app and set up encrypted mail once
+more, and can then read all of it. Self-hosted phones always count. No-device accounts are
 ready; failed state reads are never readiness. A v6 certificate that is expired,
 revoked or cannot encrypt now is never ready. Until ready, incoming encryption,
 Sent, drafts and autosaves use v4. The browser validates its unlocked ring against

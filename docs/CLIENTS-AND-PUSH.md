@@ -87,6 +87,37 @@ Firebase credential guidance:
 - A central **push relay** (a Cloudflare Worker) delivers native push. The relay holds the one Firebase service account that the published mobile app is built against. This lets anyone run their own server with the same app, with no Firebase account and no recompile.
 - `google-services.json` belongs in the mobile project, usually at `app/google-services.json` in the Android app module. Never commit it.
 
+### Why a paired device is refused
+
+Every route that takes a paired device's credentials answers a refusal the same way, and
+names the reason only after the secret was checked. Act on `code`, never on the text:
+
+| Answer | What it means | What the app does |
+| --- | --- | --- |
+| `401` `device_revoked` | The person was deactivated, removed or unlinked, the account is another person's now, the organisation was deleted, or this device was removed or signed out at KyIdentity | Erase the account's data on the device |
+| `401` `session_expired` | Only the sign-in is over: it expired, the sign-in settings changed, or KyIdentity was restored from a backup | Keep the data and ask for a sign-in |
+| `403` `org_not_active` | The person's organisation is known to be suspended or not served | Keep the data and the credential, say so, and try again later. No new pairing is needed |
+| `503` with `Retry-After` | Not known right now | Keep everything and try again |
+| `429` with `Retry-After` | Too many failed attempts from this address | Wait |
+| `401` without one of these codes | Unknown device or wrong secret | Ask for a new pairing; not a reason to erase |
+
+The person comes first, also for a phone whose sign-in is already over: told
+`session_expired`, it hears `device_revoked` once its person is deactivated, removed or
+unlinked or their organisation is deleted, and `org_not_active` while the organisation is
+suspended. A later sign-out at KyIdentity doesn't change its answer: its sign-in
+is already over, and the server doesn't keep which one it was.
+
+**Upgrading a server with several replicas:** don't restore KyIdentity from a backup until
+every KyPost replica runs the version that knows `sign_in_again`. An earlier replica records
+the phones it signs out then as revoked for good; they stay `device_revoked`, also after the
+update, and their apps erase their data.
+
+A device paired with a QR code gets `org_not_active` too. On a hosted server it belongs to the
+KyIdentity sign-in of the browser that showed the code, and gets the same answers as a
+signed-in device. Without such a sign-in, as on a self-hosted server, it gets a plain `401`
+where a signed-in device gets `device_revoked` or `session_expired`. An app that doesn't know
+`org_not_active` must treat any other `403` as an error to show, never as a removal.
+
 ## Push Relays (Cloudflare Workers)
 
 Cloudflare Workers deliver native push. The project maintainer runs them.

@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -60,6 +61,9 @@ type IdP struct {
 
 	signKey    *rsa.PrivateKey
 	foreignKey *rsa.PrivateKey
+
+	// Suite, when set, answers /api/suite/ paths (KyIdentity's app feeds).
+	Suite http.Handler
 }
 
 type authCode struct {
@@ -204,6 +208,10 @@ func (i *IdP) AuthorizeFor(t *testing.T, rawAuthURL string, claims map[string]an
 }
 
 func (i *IdP) route(w http.ResponseWriter, r *http.Request) {
+	if i.Suite != nil && strings.HasPrefix(r.URL.Path, "/api/suite/") {
+		i.Suite.ServeHTTP(w, r)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	switch r.URL.Path {
 	case "/.well-known/openid-configuration":
