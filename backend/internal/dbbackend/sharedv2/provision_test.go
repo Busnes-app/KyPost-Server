@@ -207,6 +207,17 @@ func TestProvisionRefusesStrangers(t *testing.T) {
 		{`ALTER SCHEMA kypost_ingress OWNER TO kypost`, `ALTER SCHEMA kypost_ingress OWNER TO kypost_owner`, "schema kypost_ingress belongs to kypost"},
 		{`CREATE TYPE kypost_mail.planted AS ENUM (); ALTER TYPE kypost_mail.planted OWNER TO kypost`, `DROP TYPE kypost_mail.planted`, "type kypost_mail.planted belongs to kypost"},
 		{`GRANT SELECT (value) ON kypost_state.meta TO pg_monitor`, `REVOKE ALL ON kypost_state.meta FROM pg_monitor`, "table kypost_state.meta is granted to pg_monitor"},
+		// Rights by which a role could still put something there, or that no REVOKE here takes away.
+		{`GRANT CREATE ON SCHEMA kypost_mail TO kypost`, `REVOKE CREATE ON SCHEMA kypost_mail FROM kypost`, "schema kypost_mail gives kypost CREATE"},
+		{`GRANT CREATE ON SCHEMA kypost_state TO PUBLIC`, `REVOKE CREATE ON SCHEMA kypost_state FROM PUBLIC`, "schema kypost_state gives PUBLIC CREATE"},
+		{`GRANT USAGE ON SCHEMA kypost_mail TO PUBLIC`, `REVOKE USAGE ON SCHEMA kypost_mail FROM PUBLIC`, "schema kypost_mail is granted to PUBLIC"},
+		{`GRANT SELECT ON kypost_state.meta TO PUBLIC`, `REVOKE SELECT ON kypost_state.meta FROM PUBLIC`, "table kypost_state.meta is granted to PUBLIC"},
+		{`GRANT TRIGGER ON kypost_mail.messages TO kypost_receiving`, `REVOKE TRIGGER ON kypost_mail.messages FROM kypost_receiving`, "table kypost_mail.messages gives kypost_receiving TRIGGER"},
+		{`GRANT SELECT ON kypost_state.meta TO kypost WITH GRANT OPTION`, `REVOKE GRANT OPTION FOR SELECT ON kypost_state.meta FROM kypost`, "table kypost_state.meta gives kypost SELECT with the right to pass it on"},
+		{`ALTER DEFAULT PRIVILEGES IN SCHEMA kypost_mail GRANT SELECT ON TABLES TO kypost_receiving`, `ALTER DEFAULT PRIVILEGES IN SCHEMA kypost_mail REVOKE SELECT ON TABLES FROM kypost_receiving`, "give kypost_receiving SELECT"},
+		{`ALTER DEFAULT PRIVILEGES FOR ROLE kypost_owner GRANT INSERT ON TABLES TO PUBLIC`, `ALTER DEFAULT PRIVILEGES FOR ROLE kypost_owner REVOKE INSERT ON TABLES FROM PUBLIC`, "default privileges of kypost_owner give PUBLIC INSERT"},
+		{`DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO kypost', current_database()); END $$`, `DO $$ BEGIN EXECUTE format('REVOKE CREATE ON DATABASE %I FROM kypost', current_database()); END $$`, "the database gives kypost CREATE"},
+		{`DO $$ BEGIN EXECUTE format('ALTER DATABASE %I OWNER TO kypost', current_database()); END $$`, `DO $$ BEGIN EXECUTE format('ALTER DATABASE %I OWNER TO kypost_owner', current_database()); END $$`, "the database belongs to kypost"},
 	} {
 		if _, err := e.super.Exec(ctx, x.plant); err != nil {
 			t.Fatal(x.want, err)
@@ -218,13 +229,78 @@ func TestProvisionRefusesStrangers(t *testing.T) {
 			t.Fatal(x.want, err)
 		}
 	}
-	// A grant an earlier release gave a role of ours, and this one does not, is taken away.
-	if _, err := e.super.Exec(ctx, `GRANT TRUNCATE ON kypost_mail.messages, kypost_state.meta TO kypost`); err != nil {
+	// What an earlier release gave a role of ours, and this one does not, is taken away: grants,
+	// row policies and rights on the database.
+	if _, err := e.super.Exec(ctx, `GRANT TRUNCATE ON kypost_mail.messages, kypost_state.meta TO kypost, kypost_sysfn;
+ GRANT USAGE ON SCHEMA kypost_cloudflare TO kypost_purge, kypost_sysfn;
+ GRANT EXECUTE ON FUNCTION kypost_rls.capability(TEXT[]) TO kypost;
+ CREATE POLICY from_before ON kypost_mail.messages TO kypost USING (true);
+ CREATE POLICY from_before ON kypost_volumes.documents TO kypost USING (true);
+ DO $$ BEGIN EXECUTE format('GRANT TEMPORARY ON DATABASE %I TO PUBLIC, kypost', current_database()); END $$`); err != nil {
 		t.Fatal(err)
 	}
 	e.provision(t, purge[0].PublicKey)
-	if n := count(t, e.super, `SELECT count(*) FROM unnest(ARRAY['kypost_mail.messages', 'kypost_state.meta']) AS r WHERE has_table_privilege('kypost', r, 'TRUNCATE')`); n != 0 {
-		t.Errorf("%d tables keep an old grant", n)
+	for what, query := range map[string]string{
+		"tables":     `SELECT count(*) FROM unnest(ARRAY['kypost_mail.messages', 'kypost_state.meta']) AS r, unnest(ARRAY['kypost', 'kypost_sysfn']) AS who WHERE has_table_privilege(who, r, 'TRUNCATE')`,
+		"schemas":    `SELECT count(*) FROM unnest(ARRAY['kypost_purge', 'kypost_sysfn']) AS who WHERE has_schema_privilege(who, 'kypost_cloudflare', 'USAGE')`,
+		"functions":  `SELECT count(*) FROM pg_proc WHERE oid = 'kypost_rls.capability(text[])'::regprocedure AND has_function_privilege('kypost', oid, 'EXECUTE')`,
+		"policies":   `SELECT count(*) FROM pg_policy WHERE polname = 'from_before'`,
+		"a database": `SELECT count(*) FROM unnest(ARRAY['kypost', 'kypost_receiving', 'kypost_purge', 'kypost_sysfn']) AS who WHERE has_database_privilege(who, current_database(), 'TEMPORARY') OR has_database_privilege(who, current_database(), 'CREATE')`,
+	} {
+		if n := count(t, e.super, query); n != 0 {
+			t.Errorf("%s: %d old grants stay", what, n)
+		}
+	}
+}
+
+// Nobody but a superuser is a member of a role of ours, directly or through others, and those
+// are members of nothing. Roles are the cluster's, so a new, empty database is refused too.
+func TestProvisionRefusesMembersOfItsRoles(t *testing.T) {
+	e := setup(t)
+	ctx := t.Context()
+	release, err := sharedv2test.LockRoles(ctx) // the memberships are everybody's
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	suffix := fmt.Sprintf("%x", time.Now().UnixNano())
+	login, between := "kt_login_"+suffix, "kt_between_"+suffix
+	defer func() {
+		if _, err := e.super.Exec(context.Background(), `DROP ROLE IF EXISTS `+login+`, `+between); err != nil {
+			t.Error(err)
+		}
+	}()
+	if _, err := e.super.Exec(ctx, `CREATE ROLE `+login+` LOGIN; CREATE ROLE `+between); err != nil {
+		t.Fatal(err)
+	}
+	empty, err := pgx.Connect(ctx, dbbackend.FreshDatabaseForTest(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer empty.Close(context.Background())
+	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	for _, x := range []struct{ grant, undo, want string }{
+		{`GRANT kypost_sysfn TO ` + login, `REVOKE kypost_sysfn FROM ` + login, "role " + login + " is a member of kypost_sysfn"},
+		{`GRANT kypost_owner TO ` + login + ` WITH INHERIT FALSE, SET TRUE`, `REVOKE kypost_owner FROM ` + login, "role " + login + " is a member of kypost_owner"},
+		{`GRANT kypost_sysfn TO ` + between + ` WITH INHERIT FALSE; GRANT ` + between + ` TO ` + login, `REVOKE kypost_sysfn FROM ` + between, "is a member of kypost_sysfn"},
+		{`GRANT kypost TO ` + login, `REVOKE kypost FROM ` + login, "role " + login + " is a member of kypost "},
+		{`GRANT kypost_owner TO kypost_receiving`, `REVOKE kypost_owner FROM kypost_receiving`, "role kypost_receiving is a member of kypost_owner"},
+		{`GRANT pg_read_all_data TO kypost`, `REVOKE pg_read_all_data FROM kypost`, "role kypost is a member of pg_read_all_data"},
+	} {
+		if _, err := e.super.Exec(ctx, x.grant); err != nil {
+			t.Fatal(x.grant, err)
+		}
+		for name, conn := range map[string]*pgx.Conn{"a provisioned": e.super, "an empty": empty} {
+			if err := sharedv2.Provision(ctx, conn, e.scopeKeys(t), purge); err == nil || !strings.Contains(err.Error(), x.want) {
+				t.Errorf("%s database after %s: %v", name, x.grant, err)
+			}
+		}
+		if _, err := e.super.Exec(ctx, x.undo); err != nil {
+			t.Fatal(x.undo, err)
+		}
+	}
+	if err := sharedv2.Provision(ctx, empty, e.scopeKeys(t), purge); err != nil {
+		t.Fatal("the empty database afterwards:", err)
 	}
 }
 
