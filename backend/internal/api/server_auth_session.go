@@ -89,9 +89,8 @@ type Session struct {
 	// generation answers "unavailable" instead of ending the session; it never lets
 	// the session act.
 	MovingUntil time.Time `json:",omitzero"`
-	// revocations is Server.revocations+1 as read before a password sign-in
-	// checked the credential; zero skips the check.
-	revocations uint64
+	// proof is the sign-in this session is minted for (mintSession). It is not kept.
+	proof proofStamp
 	// SSOLinkGrantedAt is when this session last proved its credential and
 	// second factor at handleSSOLinkStart. It authorizes exactly one SSO link
 	// and is cleared when that link is written, so it cannot be replayed.
@@ -487,8 +486,10 @@ func (s *Server) verifyLogin(w http.ResponseWriter, r *http.Request, accountLock
 	// Transparently upgrade a hash written at an older, cheaper Argon2id cost.
 	// Best-effort: a failure keeps the old hash and retries next sign-in.
 	if users.NeedsRehash(u.PasswordHash) {
-		if err := s.users.RehashPassword(r.Context(), u.ID, authSecret); err != nil {
+		if upgraded, err := s.users.RehashPassword(r.Context(), u.ID, authSecret); err != nil {
 			s.logger.Error("password hash upgrade failed", "user_id", u.ID, "error", err.Error())
+		} else {
+			u = upgraded // the caller stamps the account as it is now (signInVersion)
 		}
 	}
 	// A correct password proves whoever is at this address holds THIS
@@ -519,13 +520,21 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
-	revocations, err := s.revocationMark(r.Context()) // before verifyLogin reads the credential
+	mark, err := s.revocationMark(r.Context()) // before verifyLogin reads the credential
 	if err != nil {
 		writeUnavailable(w)
 		return
 	}
 	u, ok := s.verifyLogin(w, r, s.loginLockout, req.Username, req.AuthSecret, req.CaptchaToken, nil)
 	if !ok {
+		return
+	}
+	// Without proofFence's time: the password was right for u as verifyLogin read it, so a reset
+	// before that read asked for the new one, and a reset after it shows in proof. The time
+	// would only turn away somebody who signs in right after a reset.
+	proof, err := s.stampSince(proofStamp{Revocations: mark}, u)
+	if err != nil {
+		writeTryLater(w)
 		return
 	}
 	if u.Paused { // only somebody with the right password is told
@@ -549,7 +558,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		ch, err := s.mfaChallenges.CreateFenced(u.ID, revocations+1)
+		kept, err := json.Marshal(proof)
+		if err != nil {
+			http.Error(w, "session creation failed", http.StatusInternalServerError)
+			return
+		}
+		ch, err := s.mfaChallenges.CreateProven(u.ID, mark+1, kept)
 		if err != nil {
 			http.Error(w, "session creation failed", http.StatusInternalServerError)
 			return
@@ -557,7 +571,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		// The same fence mintSession applies to a password-only sign-in: a
 		// revocation since the credential was read drops this challenge, and
 		// one after this check purges it (revokeUserSessions).
-		revoked, err := s.revokedSince(r.Context(), u.ID, revocations)
+		revoked, err := s.revokedSince(r.Context(), u.ID, mark)
 		if err != nil {
 			s.mfaChallenges.Delete(ch.ID)
 			writeUnavailable(w)
@@ -625,8 +639,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.mintSession(w, r, Session{UserID: u.ID, revocations: revocations + 1}); err != nil {
-		http.Error(w, "session creation failed", http.StatusInternalServerError)
+	if err := s.mintSession(w, r, Session{UserID: u.ID, proof: proof}); err != nil {
+		writeSessionNotMade(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mustChangePassword": u.MustChangePassword})
@@ -679,8 +693,8 @@ func (s *Server) handleCSRFToken(w http.ResponseWriter, r *http.Request) {
 }
 
 // mintSession mints a session token for sess, records it, and sets the
-// kypost_session and csrf_token cookies. A nonzero sess.revocations is the
-// sign-in's revocation fence: a revocation since then refuses the session.
+// kypost_session and csrf_token cookies. sess.proof is the sign-in, stamped before it was
+// checked: when that no longer stands, the answer is state.ErrSessionFenced and no session.
 // The SSO callback also records the provider login the session came from.
 func (s *Server) mintSession(w http.ResponseWriter, r *http.Request, sess Session) error {
 	u, err := s.users.Get(sess.UserID)
@@ -722,6 +736,18 @@ func (s *Server) mintSession(w http.ResponseWriter, r *http.Request, sess Sessio
 	} else if err := s.putSession(token, sess); err != nil {
 		return err
 	}
+	if s.sessionBeforeCheck != nil {
+		s.sessionBeforeCheck()
+	}
+	// Once more, now that a revocation finds the session: one that lost its mark shows in the
+	// account or in the pairing ID. Nobody has the token yet.
+	if stands, err := s.proofStands(r.Context(), u.ID, sess.proof); err != nil || !stands {
+		_ = s.dropSession(r.Context(), token)
+		if err == nil {
+			err = fmt.Errorf("%w: the account's sign-in changed meanwhile", state.ErrSessionFenced)
+		}
+		return err
+	}
 	secure := isRequestSecure(r)
 	sessCookie := &http.Cookie{Name: "kypost_session", Value: token, Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode}
 	// Deliberately NOT HttpOnly: the frontend must be able to read this and
@@ -740,6 +766,22 @@ func (s *Server) mintSession(w http.ResponseWriter, r *http.Request, sess Sessio
 	return nil
 }
 
+// challengeProof reads the stamp a second-factor challenge was made with. One that an older
+// version made has none, and the person signs in again.
+func challengeProof(kept json.RawMessage) (proof proofStamp) {
+	_ = json.Unmarshal(kept, &proof) // the zero stamp never stands
+	return proof
+}
+
+// writeSessionNotMade answers a sign-in that was proven and still got no session.
+func writeSessionNotMade(w http.ResponseWriter, err error) {
+	if errors.Is(err, state.ErrSessionFenced) {
+		writeSignInChanged(w)
+		return
+	}
+	http.Error(w, "session creation failed", http.StatusInternalServerError)
+}
+
 // putSession records a minted session in memory, refusing it if the sign-in's fences moved:
 // under sessMu, which endSSOSessions and revokeUserSessions hold while moving them.
 func (s *Server) putSession(token string, sess Session) error {
@@ -748,7 +790,7 @@ func (s *Server) putSession(token string, sess Session) error {
 	if sess.SSO.Subject != "" && sess.SSOEpoch != s.ssoEpoch.Load() {
 		return fmt.Errorf("%w: SSO settings changed during sign-in", state.ErrSessionFenced)
 	}
-	if sess.revocations != 0 && s.revokedAt[sess.UserID] >= sess.revocations {
+	if sess.proof != (proofStamp{}) && s.revokedAt[sess.UserID] > sess.proof.Revocations {
 		return fmt.Errorf("%w: account credentials were revoked during sign-in", state.ErrSessionFenced)
 	}
 	s.sessions[token] = sess
@@ -763,8 +805,8 @@ func (s *Server) putSharedSession(ctx context.Context, token string, sess Sessio
 		return err
 	}
 	fence := state.SessionFence{Revocations: math.MaxUint64, CheckSSO: sess.SSO.Subject != "", SSOEpoch: sess.SSOEpoch}
-	if sess.revocations != 0 {
-		fence.Revocations = sess.revocations - 1
+	if sess.proof != (proofStamp{}) {
+		fence.Revocations = sess.proof.Revocations
 	}
 	ctx, cancel := context.WithTimeout(ctx, sharedTimeout)
 	defer cancel()
@@ -864,8 +906,8 @@ func (s *Server) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
 	s.mfaLockout.recordSuccess(ch.UserID)
 
 	s.mfaChallenges.Delete(ch.ID)
-	if err := s.mintSession(w, r, Session{UserID: u.ID, revocations: ch.Fence}); err != nil {
-		http.Error(w, "session creation failed", http.StatusInternalServerError)
+	if err := s.mintSession(w, r, Session{UserID: u.ID, proof: challengeProof(ch.Proof)}); err != nil {
+		writeSessionNotMade(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mustChangePassword": u.MustChangePassword})
@@ -922,8 +964,8 @@ func (s *Server) handleMFARecoveryCode(w http.ResponseWriter, r *http.Request) {
 	s.mfaLockout.recordSuccess(ch.UserID)
 
 	s.mfaChallenges.Delete(ch.ID)
-	if err := s.mintSession(w, r, Session{UserID: u.ID, revocations: ch.Fence}); err != nil {
-		http.Error(w, "session creation failed", http.StatusInternalServerError)
+	if err := s.mintSession(w, r, Session{UserID: u.ID, proof: challengeProof(ch.Proof)}); err != nil {
+		writeSessionNotMade(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mustChangePassword": u.MustChangePassword})

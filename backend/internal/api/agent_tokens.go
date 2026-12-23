@@ -427,17 +427,17 @@ func (s *Server) handleDeleteAgentToken(w http.ResponseWriter, r *http.Request) 
 // agentTokenEnded reports whether t is from before its account's agent tokens were last ended,
 // so that one the revocation could not delete is refused all the same. The pairing ID is
 // rotated by exactly those revocations. A token from before the ID was stored with it has only
-// its age: it works until a rotation that is clearly later.
+// its age: it works only when it is clearly younger than the last rotation.
 func (s *Server) agentTokenEnded(t state.AgentToken) (bool, error) {
 	pairingID, rotatedAt, err := s.subscriberOf(t.UserID)
 	if t.PairingID == "" {
-		return rotatedAt > (t.CreatedAt+agentTokenClockSkew)*1000, err
+		return rotatedAt != 0 && rotatedAt > (t.CreatedAt-agentTokenClockSkew)*1000, err
 	}
 	return pairingID != t.PairingID, err
 }
 
-// agentTokenClockSkew is how far, in seconds, the clock that gave CreatedAt may be behind the
-// database's.
+// agentTokenClockSkew is how far, in seconds, the clock that gave CreatedAt may be ahead of
+// the database's.
 const agentTokenClockSkew = 30
 
 // logAgentToken records a token lifecycle event: the owner and the token ID,

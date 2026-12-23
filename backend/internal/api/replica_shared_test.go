@@ -184,7 +184,7 @@ func TestSessionsAreSharedAcrossReplicas(t *testing.T) {
 	if err := a.revokeUserSessions(u.ID, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.putSharedSession(context.Background(), "late-token", Session{UserID: u.ID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), revocations: mark + 1}); err == nil {
+	if err := b.putSharedSession(context.Background(), "late-token", Session{UserID: u.ID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), proof: proofStamp{Revocations: mark, Credential: "signed in"}}); err == nil {
 		t.Fatal("B minted a session across a revocation on A")
 	}
 

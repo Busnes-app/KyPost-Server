@@ -221,7 +221,7 @@ func TestUnflaggedDeviceCannotApprove(t *testing.T) {
 	if eligible, err := mfaApproverDevices(store); err != nil || len(eligible) != 0 {
 		t.Fatalf("eligible approvers = %v (%v), want none", eligible, err)
 	}
-	ch, err := srv.mfaChallenges.Create(u.ID)
+	ch, err := srv.testChallenge(u.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

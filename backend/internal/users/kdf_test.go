@@ -169,7 +169,8 @@ func TestEveryDerivationEntryPointSharesTheOneLimit(t *testing.T) {
 			return err
 		}},
 		{"Store.RehashPassword", func() error {
-			return store.RehashPassword(ctx, bootstrap.ID, "correct-horse-battery-staple")
+			_, err := store.RehashPassword(ctx, bootstrap.ID, "correct-horse-battery-staple")
+			return err
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -33,7 +33,7 @@ func TestOneTimeAuthorityIsSpentOnceAcrossReplicas(t *testing.T) {
 	now := time.Now()
 	for round := range 5 {
 		// An MFA challenge's TOTP step, and an approved push's finish.
-		ch, err := a.mfaChallenges.CreateFenced("user-1", 1)
+		ch, err := a.mfaChallenges.CreateProven("user-1", 1, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -43,7 +43,7 @@ func TestOneTimeAuthorityIsSpentOnceAcrossReplicas(t *testing.T) {
 		if n := race(func(srv *Server) bool { return srv.mfaChallenges.ConsumeTOTPStep(ch.ID, 42) == nil }, a, b); n != 1 {
 			t.Fatalf("round %d: TOTP step consumed %d times", round, n)
 		}
-		push, _ := a.mfaChallenges.CreateFenced("user-1", 1)
+		push, _ := a.mfaChallenges.CreateProven("user-1", 1, nil)
 		if _, err := b.mfaChallenges.ResolvePushWithMatch(push.ID, "dev", true, push.MatchDigits); err != nil {
 			t.Fatal(err)
 		}

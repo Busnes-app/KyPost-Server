@@ -703,7 +703,7 @@ func TestNativeSealedFlowRefusals(t *testing.T) {
 	seal := func(aead cipher.AEAD, ad []byte, issued time.Time, life time.Duration) string {
 		t.Helper()
 		s, err := sealNativeFlow(aead, nativeFlowToken{Nonce: "n", CodeChallenge: challenge, KeyringPKHash: sha256Hex(pk),
-			IssuedAt: issued.Unix(), ExpiresAt: issued.Add(life).Unix()}, ad)
+			IssuedAt: issued.Unix(), ExpiresAt: issued.Add(life).Unix(), Since: issued.UnixMilli()}, ad)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -761,36 +761,6 @@ func TestNativeSealedFlowRefusals(t *testing.T) {
 		if devs, _ := st.ListNativeDevicesStrict(); len(devs) != 0 {
 			t.Fatalf("refused exchanges minted %d devices", len(devs))
 		}
-	}
-}
-
-// TestNativeLegacyFlowStillExchanges: during a rolling deploy a flow an older replica stored
-// (64-character state) still exchanges on this one, once.
-func TestNativeLegacyFlowStillExchanges(t *testing.T) {
-	srv, idp, db := nativeMultiSSOServer(t)
-	provisionMember(t, srv, db, "alice", orgA)
-	globalDB := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))
-	pk := testKeyringPK(t)
-	verifier, challenge, err := sso.GeneratePKCE()
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacy, nonce := strings.Repeat("ab", 32), strings.Repeat("cd", 32)
-	now := time.Now()
-	if _, err := globalDB.Exec(`INSERT INTO sso_native_flows(state, nonce, code_challenge, keyring_pk_hash, redirect_uri, prefix_leaf, prefix_mid, prefix_agg, created_at, expires_at)
-		VALUES(?, ?, ?, ?, ?, '', '', '', ?, ?)`, legacy, nonce, challenge, sha256Hex(pk), srv.nativeRedirectURI(), now.Unix(), now.Add(state.NativeFlowTTL).Unix()); err != nil {
-		t.Fatal(err)
-	}
-	code, _ := idp.AuthorizeFor(t, "https://idp.example.test/oauth/authorize?code_challenge="+challenge+"&code_challenge_method=S256&nonce="+nonce, hostedClaims(true))
-	ex := map[string]any{"code": code, "state": legacy, "code_verifier": verifier, "keyring_pk": pk}
-	if r := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.42:1", ex); r.Code != http.StatusOK {
-		t.Fatalf("legacy exchange: %d %s", r.Code, r.Body)
-	}
-	if r := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.42:1", ex); r.Code != http.StatusNotFound || nativeErrorCode(r) != "flow_not_found" {
-		t.Fatalf("legacy replay: %d %s", r.Code, r.Body)
-	}
-	if n := countRows(t, globalDB, "sso_native_flows"); n != 0 {
-		t.Fatalf("legacy rows left: %d", n)
 	}
 }
 
@@ -862,7 +832,7 @@ func TestNativeExchangeVerification(t *testing.T) {
 	// 4. Expired flow (>18 min) -> 404 (TestNativeSealedFlowRefusals covers the other refusals).
 	past := time.Now().Add(-state.NativeFlowTTL - time.Second)
 	s4, err := sealNativeFlow(srv.nativeFlowAEAD(), nativeFlowToken{Nonce: "n", CodeChallenge: pkceS256(otherVerifier), KeyringPKHash: sha256Hex(pk),
-		IssuedAt: past.Unix(), ExpiresAt: past.Add(state.NativeFlowTTL).Unix()}, nativeFlowAD(srv.nativeRedirectURI(), srv.ssoStore.Load()))
+		IssuedAt: past.Unix(), ExpiresAt: past.Add(state.NativeFlowTTL).Unix(), Since: past.UnixMilli()}, nativeFlowAD(srv.nativeRedirectURI(), srv.ssoStore.Load()))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -18,8 +18,9 @@ import (
 // still noticed by what it did write.
 //
 // Read it first, check the proof, then ask proofStands under the user's pairing lock
-// (holdUserPairing) right before the device, link or token is given out. A provider names the
-// account only in its answer: read proofFence first then, and stampSince once it is known.
+// (holdUserPairing) right before the device, link or token is given out; mintSession asks it
+// for a session, once that is written. A sign-in names the account only when it is proven: read
+// proofFence first then, and stampSince once it is known.
 type proofStamp struct {
 	Revocations uint64 // revocationMark
 	Credential  string // signInVersion
@@ -29,7 +30,17 @@ type proofStamp struct {
 	Since int64 `json:",omitempty"`
 }
 
+// stampProof reads the pairing ID before the rest: a revocation in between is seen by the ID
+// it rotated even when its mark was lost. That is as strict as proofFence's time, without its
+// margin, so somebody who has just changed the password can confirm at once.
 func (s *Server) stampProof(ctx context.Context, userID string) (proofStamp, error) {
+	subscriber, _, err := s.subscriberOf(userID)
+	if err != nil {
+		return proofStamp{}, err
+	}
+	if s.stampAfterSubscriber != nil {
+		s.stampAfterSubscriber()
+	}
 	mark, err := s.revocationMark(ctx)
 	if err != nil {
 		return proofStamp{}, err
@@ -38,7 +49,7 @@ func (s *Server) stampProof(ctx context.Context, userID string) (proofStamp, err
 	if err != nil {
 		return proofStamp{}, err
 	}
-	return s.stampSince(proofStamp{Revocations: mark}, u)
+	return proofStamp{Revocations: mark, Credential: signInVersion(u), Subscriber: subscriber}, nil
 }
 
 // fenceMargin covers a rotation that read the clock just before proofFence and was committed
@@ -65,10 +76,15 @@ func (s *Server) stampSince(fence proofStamp, u users.User) (proofStamp, error) 
 }
 
 // subscriberOf reads userID's pairing ID and when it was last rotated. It creates none: a
-// request that has proven nothing yet writes nothing.
+// request that has proven nothing yet writes nothing. An account whose mailbox is still being
+// set up has none. Whoever gives a device out opens the store with its full checks (userStore).
 func (s *Server) subscriberOf(userID string) (id string, rotatedAt int64, err error) {
-	store, err := s.userStore(userID)
+	u, err := s.users.Get(userID)
 	if err != nil {
+		return "", 0, err
+	}
+	store, err := s.signInStore(u)
+	if err != nil || store == nil {
 		return "", 0, err
 	}
 	return store.Subscriber()
