@@ -25,6 +25,7 @@ version.
 
 ### Fixed
 
+- **The daemon's log no longer gets a line for each idle check of each mailbox.** `user poll tick summary` is written only when a check processed mail, failed or was rate-limited, so other lines stay in the log longer. The health page still shows the last check.
 - **Signing in on a phone no longer puts a hosted account back on the older encryption key.** A phone that has just signed in holds no mail keys yet, so new mail goes on using the post-quantum key until that phone gets them.
 - **Mail opens at once after the encryption setup.** On hosted servers the page could send a request every few milliseconds when setup had finished, until one failed, and then say that Mail was temporarily unavailable. It now asks once and waits for the answer.
 - **A phone that expired long ago no longer keeps a hosted account on the older encryption key.** New mail now uses the post-quantum key once every hosted phone that can currently be used is ready for it; phones at least an hour past their 14-day idle or 30-day limit no longer hold it back. A phone that signs in again with an older app shows that mail as not readable until the app is updated and encrypted mail is set up on it again. Self-hosted phones have no such limit and count as before.
