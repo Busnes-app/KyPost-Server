@@ -270,6 +270,36 @@ func RenewDeviceWait(ctx context.Context, usersDir string) error {
 	return err
 }
 
+// RelistDevices lists the phones of one account under usersDir anew, for one that was found
+// missing. Until that has worked the account counts as not listed.
+func RelistDevices(ctx context.Context, usersDir, userID string) error {
+	if _, err := root(ctx); err != nil {
+		return err
+	}
+	users, err := directoryPrefix(usersDir)
+	if err != nil {
+		return err
+	}
+	db, err := pool("", false, true)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	notes, cancel := context.WithTimeout(ctx, deviceFillNote)
+	defer cancel()
+	var schema string
+	path := users + userID + "/state.db"
+	err = db.QueryRowContext(notes, `INSERT INTO kypost_catalog.devices_unlisted (schema, users) SELECT schema, ? FROM kypost_catalog.stores WHERE path = ?
+ ON CONFLICT (schema) DO UPDATE SET until = excluded.until, failed = false RETURNING schema`, users, path).Scan(&schema)
+	if err == nil {
+		err = trackAccount(ctx, schema, path)
+	}
+	if err != nil {
+		return scrub(err, current().url)
+	}
+	return nil
+}
+
 // trackAccount takes the account's own writer lock, as any write to it does, and not the
 // catalog's. The lock on its native_devices is not waited for longer than half a second,
 // because every later write of that account's phones waits behind it.

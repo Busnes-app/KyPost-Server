@@ -820,6 +820,7 @@ func TestSyncWebhookHeldSharedPairingLockAnswers503WithRetryAfter(t *testing.T) 
 		{name: "disabled", eventType: "user.updated", active: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			normal := syncFenceBudget
 			setSyncFenceBudgetForTest(t, 150*time.Millisecond)
 			srv := newDirectoryTestServer(t)
 			srv.UseSharedState(srv.globalStore)
@@ -906,6 +907,7 @@ func TestSyncWebhookHeldSharedPairingLockAnswers503WithRetryAfter(t *testing.T) 
 
 			releasePairing()
 			released = true
+			syncFenceBudget = normal // nothing is held: a busy machine gets its usual time
 
 			retry := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, tc.eventType, "retry-shared-pairing-"+tc.name, 2, scimUser(sub, "sharedpair"+tc.name, tc.active))
 			if got := directoryStatus(t, retry); got != "applied" {
