@@ -45,7 +45,7 @@ func bindExit(r *receivingRuntime, id, recipient, source string) int {
 // and deleted answer exactly as an unknown address (exit 3, 550 5.1.1); the staff org
 // always receives.
 func TestHostedBindOrgStatus(t *testing.T) {
-	r, _ := importFixture(t, receivingOrgA, receivingOrgB)
+	r, created := importFixture(t, receivingOrgA, receivingOrgB)
 	ctx := context.Background()
 	unknown := r.bind(ctx, "unknown", tlsSender, "nobody@example.test")
 	if receivingExit(unknown) != 3 {
@@ -78,6 +78,14 @@ func TestHostedBindOrgStatus(t *testing.T) {
 		}
 	}
 	want("active", 0)
+	if _, err := r.accounts.SetPaused(created[0].ID, true); err != nil {
+		t.Fatal(err)
+	}
+	want("app off for the person", 12)
+	if _, err := r.accounts.SetPaused(created[0].ID, false); err != nil {
+		t.Fatal(err)
+	}
+	want("app on again", 0)
 	status(receivingOrgA, suitedir.OrgSuspended, true)
 	want("suspended", 12)
 	status(receivingOrgA, suitedir.OrgActive, false)

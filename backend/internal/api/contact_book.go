@@ -45,7 +45,7 @@ func (s *Server) withNativeBookMember(next http.HandlerFunc) http.HandlerFunc {
 			writeUnavailable(w)
 			return
 		}
-		if !user.Active || user.Role == users.RoleAdmin || user.OrgID != ac.OrgID || user.SSOSub != ac.bookSubject {
+		if !user.Active || user.Paused || user.Role == users.RoleAdmin || user.OrgID != ac.OrgID || user.SSOSub != ac.bookSubject {
 			writeNativeError(w, http.StatusForbidden, "native_book_required")
 			return
 		}

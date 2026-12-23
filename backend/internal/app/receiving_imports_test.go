@@ -407,6 +407,22 @@ func TestLeasedImportSuspendedOrgImports(t *testing.T) {
 	}
 }
 
+// The app turned off between accepting a message and storing it: the message is stored.
+func TestLeasedImportAppOffImports(t *testing.T) {
+	r, created := importFixture(t, receivingOrgA, receivingOrgB)
+	deliver(t, r, "accepted-before", "one@example.test")
+	if _, err := r.accounts.SetPaused(created[0].ID, true); err != nil {
+		t.Fatal(err)
+	}
+	pass(t, r, "w")
+	if s := stateOf(t, r, receivingGateway, "accepted-before"); s != "archived" {
+		t.Fatalf("accepted mail is %s", s)
+	}
+	if got := inbox(t, r, created[0]); !slices.Equal(got, []string{"accepted-before"}) {
+		t.Fatalf("inbox: %v", got)
+	}
+}
+
 // An org missing from the cache: its mailbox waits, the other mailbox imports, and the
 // first good poll releases it. Bind refuses an uncached org (exit 12), so the mail was
 // accepted before a restore emptied the cache (tenancy.ForgetRestored).
