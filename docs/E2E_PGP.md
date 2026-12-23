@@ -1711,11 +1711,13 @@ hasn't named yet, Send stops once and names them.
 - **Keys** (`resolveHostedRecipients`, `recipientKey`): `check` marks addresses on the
   server's own domains with `hosted`; only for those is the key fetched. A key saved in
   Contacts can't replace that answer, only stop the send: when it differs, or when the
-  server has no key any more. If only the v6 key is new, the confirmed v4 key stays in use.
+  server has no key any more. If any saved key is confirmed, only confirmed ones count. If
+  only the v6 key is new, the confirmed v4 key stays in use.
   Outside addresses get an encrypted copy only with a confirmed key in Contacts.
 - **A confirmed key that can't be used** (expired, revoked, damaged; `brokenKey`) is not "no
   key" either. Compose asks: get the new key, or go on without it. Only that answer, given
   for this message, sends a readable copy or a one-time link. Pressing Send again doesn't.
+  If the server has a new key for that person, the send stops until the contact is updated.
 - **Unknown is not "no key":** if a lookup fails or leaves someone out, nothing is sent.
 - **Copies:** one encrypted copy for To and Cc per key type, one for each Bcc; one readable
   copy for To and Cc, one for each Bcc. All go in one `/api/mail/send-pgp` request. Each

@@ -519,13 +519,22 @@ export function recipientKey(
   if (!server.usable) {
     throw new Error(`${address} had a key in your Contacts and has none now. Ask them about it, then remove the saved key to send without it. Nothing was sent.`);
   }
-  if (saved.some((k) => k.fingerprint.toUpperCase() === server.fingerprint?.toUpperCase())) return server;
+  // Once a key is confirmed, one that nobody confirmed vouches for nothing.
+  const confirmed = saved.filter((k) => k.confirmed);
+  const pins = confirmed.length > 0 ? confirmed : saved;
+  if (pins.some((k) => k.fingerprint.toUpperCase() === server.fingerprint?.toUpperCase())) return server;
   const version = server.selectedCapability === "v4" ? 4 : 6;
   // Only a new v6 key beside a saved v4 one is no contradiction. The confirmed key stays in use.
-  if (version === 6 && saved.every((k) => k.version === 4)) {
-    const kept = own(saved);
+  if (version === 6 && pins.every((k) => k.version === 4)) {
+    const kept = own(pins);
+    if (kept.brokenKey) {
+      throw new Error(`The key you confirmed for ${address} can't be used: it has expired, was revoked or is damaged. They have a new key now. Check its fingerprint with them, then update the contact. Nothing was sent.`);
+    }
     return kept.usable ? kept : server;
   }
+  // The server picks a key we can sign for, so a v4 one beside a confirmed v6 key may only
+  // mean that we can't sign for that. own says so.
+  if (signs && version === 4 && !signs.has(6) && pins.every((k) => k.version === 6)) own(pins);
   throw new Error(`The key of ${address} changed. That is what a new key looks like, and also what an interception looks like. Check the new fingerprint with them, then update the contact. Nothing was sent.`);
 }
 

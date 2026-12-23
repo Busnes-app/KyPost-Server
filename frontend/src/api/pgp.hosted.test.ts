@@ -28,6 +28,9 @@ describe("recipientKey", () => {
     ["the server's key without a contact", answer(6, "S6"), [], "server S6"],
     ["the server's key when the contact has the same", answer(6, "s6"), [key(6, "S6"), key(4, "S4")], "server s6"],
     ["the confirmed v4 key while only the v6 one is new", answer(6, "S6"), [key(4, "S4")], "key S4"],
+    ["the confirmed v4 key, though the new v6 one is saved unconfirmed", answer(6, "S6"), [key(6, "S6", { confirmed: false }), key(4, "S4")], "key S4"],
+    ["the server's key beside an unconfirmed v4 key that expired", answer(6, "S6"), [key(4, "S4", { confirmed: false, encrypts: false })], "server S6"],
+    ["the server's renewed copy of a confirmed key that expired", answer(4, "S4"), [key(4, "S4", { encrypts: false })], "server S4"],
     ["the server's key beside a v4 key nobody confirmed", answer(6, "S6"), [key(4, "S4", { confirmed: false })], "server S6"],
     ["no key where the server has none", none, [], undefined],
     ["a confirmed key of an outside contact", undefined, [key(4, "O4")], "key O4"],
@@ -44,6 +47,11 @@ describe("recipientKey", () => {
     ["another v6 key", answer(6, "NEW"), [key(6, "OLD"), key(4, "S4")], /changed/],
     ["another v4 key nobody confirmed", answer(4, "NEW"), [key(4, "OLD", { confirmed: false })], /changed/],
     ["v4 where Contacts has v6", answer(4, "S4"), [key(6, "S6")], /changed/],
+    ["another v4 key that is saved, but not the confirmed one", answer(4, "NEW"), [key(4, "OLD"), key(4, "NEW", { confirmed: false })], /changed/],
+    ["another v6 key that is saved, but not the confirmed one", answer(6, "NEW"), [key(6, "OLD"), key(6, "NEW", { confirmed: false })], /changed/],
+    ["v4 that is saved unconfirmed where v6 is confirmed", answer(4, "S4"), [key(6, "S6"), key(4, "S4", { confirmed: false })], /changed/],
+    ["a new v6 key while the confirmed v4 one can't be used", answer(6, "NEW"), [key(4, "OLD", { encrypts: false })], /can't be used.*update the contact/],
+    ["a new v6 key saved unconfirmed while the confirmed v4 one can't be used", answer(6, "NEW"), [key(6, "NEW", { confirmed: false }), key(4, "OLD", { encrypts: false })], /can't be used/],
     ["no key any more", none, [key(4, "OLD")], /none now/],
     ["two different outside keys", undefined, [key(4, "A"), key(4, "B")], /more than one/]
   ])("stops the send for %s", (_name, server, keys, why) => {
@@ -57,6 +65,16 @@ describe("recipientKey", () => {
     expect(broken(key(6, "O6", { encrypts: false }), key(4, "O4"))).toBeUndefined();
     expect(broken(key(4, "O4", { encrypts: false, confirmed: false }))).toBeUndefined();
     expect(broken()).toBeUndefined();
+  });
+
+  it("says that our signing key doesn't match, not that their key changed", () => {
+    const v4 = answer(4, "S4");
+    for (const keys of [[key(6, "S6")], [key(6, "S6"), key(4, "S4", { confirmed: false })]]) {
+      expect(() => recipientKey("a@x.test", v4, keys, new Set([4]))).toThrow(/signing key doesn't match/);
+      // Able to sign for v6, the server should have named the v6 key.
+      expect(() => recipientKey("a@x.test", v4, keys, new Set([4, 6]))).toThrow(/changed/);
+    }
+    expect(() => recipientKey("a@x.test", v4, [key(6, "S6"), key(4, "OLD")], new Set([4]))).toThrow(/changed/);
   });
 
   it("never turns a key we can't sign for into a readable copy", () => {
