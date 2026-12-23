@@ -300,7 +300,7 @@ func (s *Server) claimSend(ctx context.Context, claim state.SealedSend) (job str
 	case err != nil:
 		if claim.Mailbox == "" { // may be stored; for a native mailbox the retry asks the outbox
 			dbbackend.Owe(func(ctx context.Context) error {
-				return s.globalStore.ReleaseSealedSend(ctx, claim.MessageID, claim.Job)
+				return s.globalStore.ForgetSealedSend(ctx, claim)
 			})
 		}
 		return "", errUnavailable
@@ -339,7 +339,7 @@ func (s *Server) endClaim(claim state.SealedSend, f *itipRefusal) {
 	}
 	dbbackend.Owe(func(ctx context.Context) error {
 		if f != nil {
-			return s.globalStore.ReleaseSealedSend(ctx, claim.MessageID, claim.Job)
+			return s.globalStore.ForgetSealedSend(ctx, claim)
 		}
 		_, err := s.globalStore.MoveSealedSend(ctx, claim, "", claim.ExpiresAt)
 		return err

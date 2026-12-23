@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"sync"
 	"testing"
 )
 
@@ -17,7 +18,7 @@ func TestSealedSendRows(t *testing.T) {
 	if got, ok, err := s.ClaimSealedSend(ctx, SealedSend{MessageID: "m1", UserID: "u1", Job: "j2", ExpiresAt: 100}); ok || got != r || err != nil {
 		t.Fatal("second claim", ok, err)
 	}
-	if err := s.ReleaseSealedSend(ctx, "m1", "j2"); err != nil {
+	if err := s.ForgetSealedSend(ctx, SealedSend{MessageID: "m1", UserID: "u1", Job: "j2", ExpiresAt: 100}); err != nil {
 		t.Fatal(err)
 	}
 	if rows, err := s.ExpiredSealedSends(ctx, 100, 10); err != nil || len(rows) != 1 || rows[0] != r {
@@ -70,5 +71,48 @@ func TestSweepSparesAClaimTakenUpAgain(t *testing.T) {
 		if rows, err := s.ExpiredSealedSends(ctx, 200, 10); err != nil || len(rows) != 0 {
 			t.Fatal("not deleted as read", rows, err)
 		}
+	}
+}
+
+// Retries that give a claim the job and expiry it already has are still told apart: one of them
+// goes on, and a sweep that read the claim before that deletes nothing.
+func TestSealedSendMoveWithTheSameValues(t *testing.T) {
+	ctx := context.Background()
+	s := newScheduledStore(t)
+	r := SealedSend{MessageID: "m", UserID: "u1", Mailbox: "u1", Job: "j", ExpiresAt: 100}
+	if _, fresh, err := s.ClaimSealedSend(ctx, r); err != nil || !fresh {
+		t.Fatal(fresh, err)
+	}
+	const retries = 8
+	moved, errs := make([]bool, retries), make([]error, retries)
+	var wg sync.WaitGroup
+	for i := range retries {
+		wg.Go(func() { moved[i], errs[i] = s.MoveSealedSend(ctx, r, r.Job, r.ExpiresAt) })
+	}
+	wg.Wait()
+	won := 0
+	for i := range retries {
+		if errs[i] != nil {
+			t.Fatal(errs[i])
+		}
+		if moved[i] {
+			won++
+		}
+	}
+	if won != 1 {
+		t.Fatalf("%d of %d retries took up one claim, want 1", won, retries)
+	}
+	if err := s.ForgetSealedSend(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	r.Generation = 1
+	if got, fresh, err := s.ClaimSealedSend(ctx, SealedSend{MessageID: "m", UserID: "u1", Mailbox: "u1", Job: "other", ExpiresAt: 100}); err != nil || fresh || got != r {
+		t.Fatalf("after an old sweep: %+v fresh=%v %v, want %+v", got, fresh, err, r)
+	}
+	if err := s.ForgetSealedSend(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := s.ExpiredSealedSends(ctx, 100, 10); err != nil || len(rows) != 0 {
+		t.Fatal("not deleted as read", rows, err)
 	}
 }

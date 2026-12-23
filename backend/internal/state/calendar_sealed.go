@@ -13,10 +13,11 @@ import (
 // SealedSend is the claim of one suite send: a KyCalendar sealed send (docs/calendar-sealed-send.md)
 // under the client's message ID, or a KyPulse alert under KyPulseClaim. It names the user, the
 // native outbox job carrying it (Mailbox "" for an IMAP send) and the expiry, Unix seconds. Job
-// is also the claim's token; "" says that an IMAP send was handed over. It holds no content.
+// is also the claim's token; "" says that an IMAP send was handed over. Generation counts how often
+// the claim was taken up again, 0 for a new one. It holds no content.
 type SealedSend struct {
 	MessageID, UserID, Mailbox, Job string
-	ExpiresAt                       int64
+	ExpiresAt, Generation           int64
 }
 
 const kypulseClaim = "kypulse:"
@@ -44,8 +45,8 @@ func (s *Store) ClaimSealedSend(ctx context.Context, r SealedSend) (claim Sealed
 		err := s.db.QueryRowContext(pgdialect.AtomicWrite(ctx), `INSERT INTO calendar_sealed_sends (message_id, user_id, mailbox, job, expires_at) VALUES (?, ?, ?, ?, ?)
 ON CONFLICT (message_id) DO NOTHING RETURNING job`, r.MessageID, r.UserID, r.Mailbox, r.Job, r.ExpiresAt).Scan(&claim.Job)
 		if errors.Is(err, sql.ErrNoRows) {
-			err = s.db.QueryRowContext(ctx, `SELECT user_id, mailbox, job, expires_at FROM calendar_sealed_sends WHERE message_id = ?`, r.MessageID).
-				Scan(&claim.UserID, &claim.Mailbox, &claim.Job, &claim.ExpiresAt)
+			err = s.db.QueryRowContext(ctx, `SELECT user_id, mailbox, job, expires_at, generation FROM calendar_sealed_sends WHERE message_id = ?`, r.MessageID).
+				Scan(&claim.UserID, &claim.Mailbox, &claim.Job, &claim.ExpiresAt, &claim.Generation)
 		}
 		return err
 	})
@@ -54,26 +55,21 @@ ON CONFLICT (message_id) DO NOTHING RETURNING job`, r.MessageID, r.UserID, r.Mai
 
 // MoveSealedSend gives the claim read as r another job, "" once an IMAP send was handed over, and
 // another expiry, and reports whether it was still as read. Of two that read the same claim, one
-// goes on: a retry that takes it up keeps the sweep, which saw it expired, from deleting it.
+// goes on: a retry that takes it up keeps the sweep, which saw it expired, from deleting it. Each
+// move raises the generation, so that holds when job and expiry stay the same.
 func (s *Store) MoveSealedSend(ctx context.Context, r SealedSend, job string, expires int64) (moved bool, err error) {
 	var got string
-	err = s.db.QueryRowContext(pgdialect.AtomicWrite(ctx), `UPDATE calendar_sealed_sends SET job = ?, expires_at = ? WHERE message_id = ? AND job = ? AND expires_at = ? RETURNING job`,
-		job, expires, r.MessageID, r.Job, r.ExpiresAt).Scan(&got)
+	err = s.db.QueryRowContext(pgdialect.AtomicWrite(ctx), `UPDATE calendar_sealed_sends SET job = ?, expires_at = ?, generation = generation + 1 WHERE message_id = ? AND job = ? AND expires_at = ? AND generation = ? RETURNING job`,
+		job, expires, r.MessageID, r.Job, r.ExpiresAt, r.Generation).Scan(&got)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	return err == nil, err
 }
 
-// ReleaseSealedSend undoes this attempt's claim: it was refused before anything could go out.
-func (s *Store) ReleaseSealedSend(ctx context.Context, messageID, job string) error {
-	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `DELETE FROM calendar_sealed_sends WHERE message_id = ? AND job = ?`, messageID, job)
-	return err
-}
-
 // ExpiredSealedSends lists up to limit sends whose payload expired at or before now.
 func (s *Store) ExpiredSealedSends(ctx context.Context, now int64, limit int) ([]SealedSend, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT message_id, user_id, mailbox, job, expires_at FROM calendar_sealed_sends WHERE expires_at <= ? ORDER BY expires_at LIMIT ?`, now, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT message_id, user_id, mailbox, job, expires_at, generation FROM calendar_sealed_sends WHERE expires_at <= ? ORDER BY expires_at LIMIT ?`, now, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +77,7 @@ func (s *Store) ExpiredSealedSends(ctx context.Context, now int64, limit int) ([
 	var out []SealedSend
 	for rows.Next() {
 		var r SealedSend
-		if err := rows.Scan(&r.MessageID, &r.UserID, &r.Mailbox, &r.Job, &r.ExpiresAt); err != nil {
+		if err := rows.Scan(&r.MessageID, &r.UserID, &r.Mailbox, &r.Job, &r.ExpiresAt, &r.Generation); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -89,8 +85,9 @@ func (s *Store) ExpiredSealedSends(ctx context.Context, now int64, limit int) ([
 	return out, rows.Err()
 }
 
-// ForgetSealedSend deletes the claim read as r, once its job is gone, unless it changed since.
+// ForgetSealedSend deletes the claim as it was read or made, unless it changed since: once its job
+// is gone, or when this attempt was refused before anything could go out.
 func (s *Store) ForgetSealedSend(ctx context.Context, r SealedSend) error {
-	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `DELETE FROM calendar_sealed_sends WHERE message_id = ? AND job = ? AND expires_at = ?`, r.MessageID, r.Job, r.ExpiresAt)
+	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `DELETE FROM calendar_sealed_sends WHERE message_id = ? AND job = ? AND expires_at = ? AND generation = ?`, r.MessageID, r.Job, r.ExpiresAt, r.Generation)
 	return err
 }

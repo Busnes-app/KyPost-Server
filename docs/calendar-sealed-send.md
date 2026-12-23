@@ -144,7 +144,7 @@ payload.
   held for a suspended org, quarantined or uncertain. A submission already in flight gets 15
   minutes to finish first; the outbox never starts one after `expires`.
 - The dedupe record is one row in the state store's `calendar_sealed_sends`: the message ID,
-  the outbox job and `expires`, with no content. It is written just before sending and removed
+  the outbox job, `expires` and how often a retry took it up again, with no content. It is written just before sending and removed
   again only when KyPost refused before anything could go out. The row alone never answers
   `duplicate`. For a native mailbox the outbox decides: without the job, the retry sends, under
   the same job, so that an earlier request still running can't send a second copy; with an
