@@ -164,6 +164,54 @@ func TestRestoredDatabaseRefusesAStart(t *testing.T) {
 	refused("a mark between two raises", g, st)
 	ck(g.accept(ctx, st))
 
+	// A replica cut off from the bucket, by an error or by no answer, still follows the
+	// database's own mark while others raise it, and stops when that goes down. It raises
+	// nothing, and a database it cannot read either changes nothing.
+	wait := restoreMarkWait
+	defer func() { restoreMarkWait = wait }()
+	for _, silent := range []bool{false, true} {
+		cut := transport.Clone()
+		cut.Proxy = func(r *http.Request) (*url.URL, error) {
+			if silent {
+				<-r.Context().Done()
+			}
+			return nil, errors.New("cut off")
+		}
+		http.DefaultTransport = cut
+		objects, err := openObjects([]string{"uat-1"})
+		http.DefaultTransport = transport
+		ck(err)
+		alone := &restoreGuard{objects: objects}
+		before, err := st.RestoreMark(ctx)
+		ck(err)
+		alone.seen.Store(before)
+		ck(g.tick(ctx, st, -time.Hour)) // another replica raises it
+		raised, err := st.RestoreMark(ctx)
+		ck(err)
+		if silent {
+			restoreMarkWait = time.Second
+		}
+		gone, cancel := context.WithCancel(ctx)
+		cancel()
+		if err := alone.tick(gone, st, -time.Hour); err == nil || errors.As(err, new(restoredError)) || alone.seen.Load() != before {
+			t.Fatalf("neither mark read: seen %d of %d: %v", alone.seen.Load(), before, err)
+		}
+		if err := alone.tick(ctx, st, -time.Hour); err == nil || errors.As(err, new(restoredError)) || alone.seen.Load() != raised {
+			t.Fatalf("cut off: seen %d, want %d: %v", alone.seen.Load(), raised, err)
+		}
+		if after, err := st.RestoreMark(ctx); err != nil || after != raised {
+			t.Fatalf("raised without the bucket: %d, want %d: %v", after, raised, err)
+		}
+		_, err = db.Exec(`UPDATE kypost_state.meta SET value=(value::bigint-1)::text WHERE key='restore_mark'`)
+		ck(err)
+		var restored restoredError
+		if err := alone.tick(ctx, st, -time.Hour); !errors.As(err, &restored) || alone.seen.Load() != raised {
+			t.Fatalf("cut off, on a restored database: seen %d: %v", alone.seen.Load(), err)
+		}
+		restoreMarkWait = wait
+		ck(g.accept(ctx, st))
+	}
+
 	// A backup from ten minutes ago; then one from before there was a mark.
 	_, err = st.AcceptRestoreMark(ctx, first+1000)
 	ck(err)

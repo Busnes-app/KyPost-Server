@@ -195,7 +195,14 @@ What the check cannot detect:
 - `receiving receipt-keys`, which works with its own database role: do not run it
   before the restored database is fenced;
 - a dump loaded into the database without ending its connections: a running process
-  notices within about a minute.
+  notices within about a minute;
+- at a running process's first connection, a restore to a moment between its own last
+  look at the mark and a later raise by another process: it notices at its next look,
+  within about a minute and a half;
+- after `KY_CELLS` was changed to other cells only and back again, a restore to that
+  time: the mark of the cells served before stopped then, and only marks of cells in
+  `KY_CELLS` count. Buckets may be shared, so another deployment's mark says nothing
+  about this database.
 
 So run the command after every restore, also when KyPost would start.
 
@@ -204,7 +211,8 @@ What does not trip it:
 - a failover to a synchronous standby, a rolling update, and several replicas
   starting at once;
 - a bucket that does not answer: a start fails and is tried again, as before, and a
-  running process logs it and goes on;
+  running process logs it, keeps comparing the database's mark with the highest it saw
+  there itself, and goes on;
 - an existing cell without a mark: it starts and creates one;
 - a new database beside an old bucket. New means that KyPost's catalog lists no store
   at all; a database with any store and no mark is refused once the bucket has one;

@@ -19,6 +19,9 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
+// restoreMarkWait bounds each half of a look: the bucket's mark, and the rest. Tests shorten it.
+var restoreMarkWait = 30 * time.Second
+
 const (
 	restoreMarkEvery = time.Minute
 	// restoreMarkAge is how old the mark gets, which with restoreMarkEvery bounds what a restore
@@ -133,21 +136,28 @@ func (g *restoreGuard) accept(ctx context.Context, st *state.Store) error {
 // tick compares the marks and raises them when they are due. Every process compares; one at
 // a time raises and writes, or an older mark that reaches the bucket late would lower it.
 // Who does not get the lock leaves both to its holder and looks again at its next tick.
+//
+// The database's own mark is compared and seen also when the bucket fails or does not answer:
+// other processes may still raise it, and a process cut off from the bucket for long would
+// otherwise take a database restored to after its last look for a current one.
 func (g *restoreGuard) tick(ctx context.Context, st *state.Store, age time.Duration) error {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	asking, cancel := context.WithTimeout(ctx, restoreMarkWait)
 	defer cancel()
-	bucket, err := g.objects.RestoreMark(ctx)
-	if err != nil {
-		return err // not raised either: that could lift a restored database over the bucket
-	}
+	bucket, unread := g.objects.RestoreMark(asking) // 0 with an error
+	ctx, cancel = context.WithTimeout(ctx, restoreMarkWait)
+	defer cancel()
+	known := max(bucket, g.seen.Load()) // before the query: both are committed by now
 	mark, due, err := st.RestoreMarkDue(ctx, age)
 	switch {
 	case err != nil:
-		return err
-	case mark < bucket:
-		return restoredError{mark, bucket}
+		return errors.Join(unread, err)
+	case mark < known:
+		return restoredError{mark, known}
 	}
 	g.seen.Store(mark) // only tick runs beside checkConnection, so it never goes down
+	if unread != nil {
+		return unread // not raised: that could lift a restored database over the bucket
+	}
 	if !due && mark == bucket {
 		return nil
 	}
