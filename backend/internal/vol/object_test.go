@@ -295,3 +295,48 @@ func TestObjectThreadKey(t *testing.T) {
 		t.Fatalf("another cell's path: %v", err)
 	}
 }
+
+// The bucket's restore mark never goes down, also when storage carries out a write after a
+// later one: a restore between the two would pass for a current database.
+func TestALateRestoreMarkLowersNothing(t *testing.T) {
+	for name, open := range map[string]func(*testing.T) (*vol.Object, *s3.Client){
+		"minio": func(t *testing.T) (*vol.Object, *s3.Client) { return objecttest.New(t, "c1") },
+		"fake":  func(t *testing.T) (*vol.Object, *s3.Client) { return objecttest.NewFake(t, true, "c1") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			o, c := open(t)
+			ctx := t.Context()
+			id, err := vol.NewObjectID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			prefix := vol.DefaultAppPrefix + "/restore/" + id + "/"
+			is := func(want int64, objects int) {
+				t.Helper()
+				mark, err := o.RestoreMark(ctx, id)
+				page, listErr := c.ListObjects(ctx, prefix, "")
+				if err != nil || listErr != nil || mark != want || len(page.Objects) != objects {
+					t.Fatalf("mark %d in %d objects, want %d in %d: %v %v", mark, len(page.Objects), want, objects, err, listErr)
+				}
+			}
+			is(0, 0)
+			for _, mark := range []int64{999, 1000, 1300, 1300} { // one digit more, and a repeated write
+				if err := o.SetRestoreMark(ctx, id, mark); err != nil {
+					t.Fatal(err)
+				}
+				is(mark, 1)
+			}
+			if _, err := c.Put(ctx, prefix+"1000", strings.NewReader("1000"), 4); err != nil {
+				t.Fatal(err)
+			}
+			is(1300, 2)
+			if err := o.SetRestoreMark(ctx, id, 1600); err != nil {
+				t.Fatal(err)
+			}
+			is(1600, 1)
+			if other, err := o.RestoreMark(ctx, id+"0"); err != nil || other != 0 {
+				t.Fatal("another database's mark:", other, err)
+			}
+		})
+	}
+}

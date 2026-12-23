@@ -118,6 +118,39 @@ func TestNativeRestoreQualification(t *testing.T) {
 		}
 	})
 
+	// The next restore finds the last one released, its qualification still there. A crash
+	// after any write must leave native mail refused and nothing to release.
+	t.Run("crash-while-holding", func(t *testing.T) {
+		crash := errors.New("crash")
+		for i, step := range []string{"hold", "earlier qualification", "earlier release", "epoch", ""} {
+			dir := restore(t)
+			state := filepath.Join(dir, "state")
+			if err := os.Rename(filepath.Join(state, sso.NativeRestoreHoldFile), filepath.Join(state, sso.NativeRestoreReleasedFile)); err != nil {
+				t.Fatal(err)
+			}
+			ran := 0
+			err := beginRestoreHold(state, func(name string) error {
+				if name == step {
+					return crash
+				}
+				ran++
+				return nil
+			})
+			if ran != i || errors.Is(err, crash) != (step != "") {
+				t.Fatalf("%q: %d writes, %v", step, ran, err)
+			}
+			if held := errors.Is(sso.RequireNativeRestoreReleased(state), sso.ErrNativeRestoreHold); held != (i > 0) {
+				t.Fatalf("%q: held %v", step, held)
+			}
+			if _, err := check(dir); err == nil {
+				t.Fatalf("%q: qualified for release", step)
+			}
+			if _, released, err := sso.NewLifecycleStore(filepath.Join(dir, "config")).NativeRestoreReleased(state); i > 0 && (released || err != nil) {
+				t.Fatalf("%q: released %v %v", step, released, err)
+			}
+		}
+	})
+
 	t.Run("release-status", func(t *testing.T) {
 		dir := restore(t)
 		configDir, stateRoot := filepath.Join(dir, "config"), filepath.Join(dir, "state")
