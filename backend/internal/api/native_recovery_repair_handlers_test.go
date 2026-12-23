@@ -582,6 +582,16 @@ func TestRepairEndsWithItsEvidence(t *testing.T) {
 	}
 	ended, cancel := context.WithCancel(t.Context())
 	cancel()
+	signedIn := func() bool {
+		_, ok, err := f.s.lookupSession(t.Context(), f.nativeCookie.Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	if err := f.s.revokeSharedCredentials(ended, []string{f.native.ID}, ""); !errors.Is(err, context.Canceled) || !signedIn() {
+		t.Fatalf("sessions were ended after the end: %v", err)
+	}
 	if err := f.s.revokeUserDevices(ended, f.native.ID, accessEnded); !errors.Is(err, context.Canceled) {
 		t.Fatalf("writes were begun after the end: %v", err)
 	}
@@ -592,5 +602,9 @@ func TestRepairEndsWithItsEvidence(t *testing.T) {
 	defer store.Close()
 	if devices, err := store.ListNativeDevicesStrict(); err != nil || len(devices) != 1 || store.SubscriberID() != f.subscriber {
 		t.Fatalf("%d devices, %v", len(devices), err)
+	}
+	// Every other revocation is carried through, whatever becomes of the request.
+	if err := f.s.revokeUserCredentialsContext(ended, f.native, "", true); signedIn() {
+		t.Fatalf("a session outlived a revocation whose request had ended: %v", err)
 	}
 }

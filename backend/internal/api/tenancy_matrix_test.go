@@ -354,7 +354,7 @@ func seedMasked(fx *orgFixture, m orgMember) string {
 
 func seedStepUp(fx *orgFixture, m orgMember) string {
 	id := newID(fx)
-	if err := fx.srv.putStepUp(id, ssoStepUp{Session: sessionHash("session-token-" + m.ID), Action: "seed", Created: time.Now(), Expires: time.Now().Add(5 * time.Minute)}); err != nil {
+	if err := fx.srv.putStepUp(id, ssoStepUp{Session: sessionHash("session-token-" + m.ID), Action: "seed", Created: time.Now(), Expires: time.Now().Add(5 * time.Minute), Proof: testProof(fx.srv, m.ID)}); err != nil {
 		fx.t.Fatal(err)
 	}
 	return id

@@ -252,7 +252,7 @@ func (s *Server) confirmForwardingActor(w http.ResponseWriter, r *http.Request, 
 		return false
 	}
 	if sess.SSOKySignOn {
-		return s.confirmSSOStepUp(w, r, token)
+		return s.confirmSSOStepUp(w, r, u.ID, token)
 	}
 	if !s.confirmAccountCredentialNoRecord(w, r, u.ID, c.AuthSecret) || u.TOTPEnabled && !s.confirmSecondFactor(w, r, u, strings.TrimSpace(c.Code)) {
 		return false

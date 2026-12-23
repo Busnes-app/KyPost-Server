@@ -13,6 +13,24 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
+// testProof is userID's sign-in as it is now, for a step-up a test writes itself.
+func testProof(s *Server, userID string) proofStamp {
+	p, err := s.stampProof(context.Background(), userID)
+	if err != nil {
+		panic(err)
+	}
+	return p
+}
+
+// testSessionProof is testProof for the account token is signed in as.
+func testSessionProof(s *Server, token string) proofStamp {
+	sess, _, err := s.lookupSession(context.Background(), token)
+	if err != nil {
+		panic(err)
+	}
+	return testProof(s, sess.UserID)
+}
+
 // authRequestAs simulates an authenticated request the way a real browser
 // client would: a session cookie plus the matching X-CSRF-Token header (see
 // csrfCheckOK), since state-changing requests are rejected without both.
@@ -26,10 +44,10 @@ func authRequestAs(s *Server, req *http.Request, userID string) {
 		ctx := context.Background()
 		old, _, _ := s.lookupSession(ctx, token)
 		_ = s.dropSession(ctx, token)
-		_ = s.putSharedSession(ctx, token, Session{UserID: userID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(24 * time.Hour), CSRFToken: csrfToken, SteppedUpAt: old.SteppedUpAt, CredentialGeneration: gen})
+		_ = s.putSharedSession(ctx, token, Session{UserID: userID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(24 * time.Hour), CSRFToken: csrfToken, SteppedUpAt: old.SteppedUpAt, StepUpProof: old.StepUpProof, CredentialGeneration: gen})
 	} else {
 		s.sessMu.Lock()
-		s.sessions[token] = Session{UserID: userID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(24 * time.Hour), CSRFToken: csrfToken, SteppedUpAt: s.sessions[token].SteppedUpAt, CredentialGeneration: gen}
+		s.sessions[token] = Session{UserID: userID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(24 * time.Hour), CSRFToken: csrfToken, SteppedUpAt: s.sessions[token].SteppedUpAt, StepUpProof: s.sessions[token].StepUpProof, CredentialGeneration: gen}
 		s.sessMu.Unlock()
 	}
 	// Represent a fully-onboarded session: users are created with

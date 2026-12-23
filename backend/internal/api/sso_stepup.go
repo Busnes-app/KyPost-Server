@@ -50,6 +50,8 @@ type ssoStepUp struct {
 	Expires  time.Time `json:"expires"`
 	Started  bool      `json:"started"`
 	Verified bool      `json:"verified"`
+	// Proof is the account's sign-in when the challenge was minted; see proofStands.
+	Proof proofStamp `json:"proof,omitzero"`
 }
 
 type actionDigestKey struct{}
@@ -102,12 +104,13 @@ func (s *Server) confirmActor(w http.ResponseWriter, r *http.Request, userID, au
 	if !ok || !sess.SSOKySignOn {
 		return s.confirmAccountCredential(w, r, userID, authSecret)
 	}
-	return s.confirmSSOStepUp(w, r, token)
+	return s.confirmSSOStepUp(w, r, sess.UserID, token)
 }
 
 // confirmSSOStepUp spends the verified grant the request names, or mints a
-// challenge and answers 403 so the client can go and earn one.
-func (s *Server) confirmSSOStepUp(w http.ResponseWriter, r *http.Request, sessionToken string) bool {
+// challenge and answers 403 so the client can go and earn one. A grant earned before the
+// account's sign-in changed is dropped and asked for again.
+func (s *Server) confirmSSOStepUp(w http.ResponseWriter, r *http.Request, userID, sessionToken string) bool {
 	action, _ := r.Context().Value(actionDigestKey{}).(string)
 	if action == "" {
 		// The route forgot withActionDigest; refusing is the safe answer.
@@ -119,39 +122,54 @@ func (s *Server) confirmSSOStepUp(w http.ResponseWriter, r *http.Request, sessio
 	now := time.Now()
 	if id := r.Header.Get(stepUpHeader); id != "" {
 		otherOrg := false
+		var proof proofStamp
 		ok := s.editStepUp(id, func(c *ssoStepUp, found bool) (rowEdit, bool) {
 			if found && c.Session == sessionHash(sessionToken) && c.Action == action && c.Verified && now.Before(c.Expires) {
 				if c.Org != org {
 					otherOrg = true
 					return rowKeep, false
 				}
+				proof = c.Proof
 				return rowDrop, true
 			}
 			return rowKeep, false
 		})
 		if otherOrg {
 			// The org switched since the step-up: ask for a new one, for this org.
-			return s.mintSSOStepUp(w, sessionToken, action, org, now)
+			return s.mintSSOStepUp(w, r, userID, sessionToken, action, org, now)
 		}
 		if !ok {
 			http.Error(w, "the KySignOn confirmation is expired, spent or for a different action; try again", http.StatusForbidden)
 			return false
 		}
+		stands, err := s.proofStands(r.Context(), userID, proof)
+		if err != nil {
+			writeUnavailable(w)
+			return false
+		}
+		if !stands {
+			return s.mintSSOStepUp(w, r, userID, sessionToken, action, org, now)
+		}
 		s.logger.Info("SSO step-up consumed", "challenge_id", id)
 		return true
 	}
-	return s.mintSSOStepUp(w, sessionToken, action, org, now)
+	return s.mintSSOStepUp(w, r, userID, sessionToken, action, org, now)
 }
 
 // mintSSOStepUp records a challenge for action and org and answers 403 sso_step_up_required.
-func (s *Server) mintSSOStepUp(w http.ResponseWriter, sessionToken, action, org string, now time.Time) bool {
+func (s *Server) mintSSOStepUp(w http.ResponseWriter, r *http.Request, userID, sessionToken, action, org string, now time.Time) bool {
+	proof, err := s.stampProof(r.Context(), userID)
+	if err != nil {
+		writeUnavailable(w)
+		return false
+	}
 	id, err := sso.RandomToken(16)
 	if err != nil {
 		http.Error(w, "reauthentication unavailable", http.StatusInternalServerError)
 		return false
 	}
 	id = "rea_" + id
-	if err := s.putStepUp(id, ssoStepUp{Session: sessionHash(sessionToken), Action: action, Org: org, Created: now, Expires: now.Add(ssoStepUpTTL)}); err != nil {
+	if err := s.putStepUp(id, ssoStepUp{Session: sessionHash(sessionToken), Action: action, Org: org, Created: now, Expires: now.Add(ssoStepUpTTL), Proof: proof}); err != nil {
 		writeUnavailable(w)
 		return false
 	}

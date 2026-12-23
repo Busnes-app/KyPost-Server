@@ -101,7 +101,11 @@ type Session struct {
 	// attacker-writable: whoever holds the session controls their own cookie
 	// jar. A fact recorded on the session cannot be written by the caller at
 	// all, so there is nothing to forge and no token to leak.
-	SSOLinkGrantedAt time.Time
+	// Its JSON name is new with SSOLinkProof: an older replica, which would not check the
+	// proof, sees no grant.
+	SSOLinkGrantedAt time.Time `json:"SSOLinkAt,omitzero"`
+	// SSOLinkProof is the sign-in the grant was given for; see proofStands.
+	SSOLinkProof proofStamp `json:",omitzero"`
 	// SSOLinkState is the state token of the ONE flow SSOLinkGrantedAt
 	// authorizes. Without it the grant authorizes any link-mode callback that
 	// arrives in the window, and the state cookie is unsigned and
@@ -113,7 +117,11 @@ type Session struct {
 	SSOLinkState string
 	// SteppedUpAt is when this session last passed POST /api/auth/step-up.
 	// Only stepUpFresh reads it, for KyDrive guest links and device pairing.
-	SteppedUpAt time.Time
+	// Its JSON name is new with StepUpProof: an older replica, which would not check the
+	// proof, sees no step-up, and one it writes itself is not seen here.
+	SteppedUpAt time.Time `json:"StepUpAt,omitzero"`
+	// StepUpProof is the sign-in the step-up was made for; see proofStands.
+	StepUpProof proofStamp `json:",omitzero"`
 	// SSO names the provider login this session was minted from, so a
 	// back-channel logout token can find it. Zero for a password login.
 	SSO sso.SessionIdentity
@@ -1039,16 +1047,20 @@ func (s *Server) revokeSessionsFirst(w http.ResponseWriter, userID, keepToken st
 // legitimate user, or an admin on their behalf, takes one of those recovery
 // actions, rather than staying valid for the remaining 24h sliding window.
 func (s *Server) revokeUserSessions(userID, keepToken string) error {
-	return s.revokeUsersSessions([]string{userID}, keepToken)
+	return s.revokeUsersSessions(context.Background(), []string{userID}, keepToken)
 }
 
-// revokeUsersSessions is revokeUserSessions for several accounts, in one transaction.
-func (s *Server) revokeUsersSessions(userIDs []string, keepToken string) error {
+// revokeUsersSessions is revokeUserSessions for several accounts, in one transaction. It
+// changes nothing once ctx has ended.
+func (s *Server) revokeUsersSessions(ctx context.Context, userIDs []string, keepToken string) error {
 	if len(userIDs) == 0 {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.shared != nil {
-		ctx, cancel := sharedContext()
+		ctx, cancel := context.WithTimeout(ctx, sharedTimeout)
 		defer cancel()
 		keep := ""
 		if keepToken != "" {
@@ -1060,6 +1072,11 @@ func (s *Server) revokeUsersSessions(userIDs []string, keepToken string) error {
 		}
 		for _, id := range userIDs {
 			s.mfaChallenges.DeleteByUser(id)
+		}
+		if keep != "" {
+			// A spared session's KySignOn confirmations end by their proofStamp. This is for a
+			// replica of an older version, which does not read it.
+			_ = s.shared.DropUserChallenges(ctx, "stepup:", keep)
 		}
 		return nil
 	}

@@ -71,6 +71,18 @@ describe("pairing step-up", () => {
     await waitFor(() => expect(mintPairing).toHaveBeenLastCalledWith({ ssoSession: true, accountPassword: "" }));
   });
 
+  it("asks again when the sign-in changed while the confirmation was checked", async () => {
+    vi.mocked(mintPairing).mockRejectedValueOnce(stale()).mockRejectedValueOnce(stale());
+    const onStatus = vi.fn();
+    render(<PairingPanel onDevicesMayHaveChanged={() => {}} onStatus={onStatus} />);
+    fireEvent.click(screen.getByRole("button", { name: "Show pairing code" }));
+    fireEvent.change(await screen.findByLabelText("Account password"), { target: { value: "account-pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "Show pairing code" }));
+    await waitFor(() => expect(onStatus).toHaveBeenCalledTimes(2));
+    expect(onStatus).toHaveBeenLastCalledWith("Your confirmation has expired. Confirm it is you to show a pairing code.");
+    expect(screen.getByLabelText("Account password")).toBeTruthy();
+  });
+
   it("treats a 403 that is not step_up_required as an ordinary refusal", async () => {
     vi.mocked(mintPairing).mockRejectedValueOnce(new HttpError("forbidden", 403, null));
     const onStatus = vi.fn();

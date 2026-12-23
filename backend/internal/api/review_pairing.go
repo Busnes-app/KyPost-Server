@@ -29,10 +29,14 @@ func (s *Server) handleReviewPairing(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
-	mark, err := s.revocationMark(r.Context()) // before verifyLogin reads the credential
-	if err != nil {
-		writeUnavailable(w)
-		return
+	// The account is the configured one, not the one the request names, so the answer's timing
+	// says nothing. A name nobody has keeps the zero stamp, and verifyLogin refuses it.
+	var proof proofStamp
+	if review, err := s.users.GetByUsername(reviewUsername); err == nil {
+		if proof, err = s.stampProof(r.Context(), review.ID); err != nil {
+			writeUnavailable(w)
+			return
+		}
 	}
 	u, ok := s.verifyLogin(w, r, s.reviewPairingLockout, req.Username, req.AuthSecret, req.CaptchaToken, func(u users.User) bool {
 		return users.NormalizeUsername(u.Username) == reviewUsername
@@ -44,7 +48,7 @@ func (s *Server) handleReviewPairing(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "review account requires an interactive sign-in", http.StatusForbidden)
 		return
 	}
-	store, subscriberID, ok := s.provenPairingSubscriber(r.Context(), w, u.ID, mark, nil)
+	store, subscriberID, ok := s.provenPairingSubscriber(r.Context(), w, u.ID, proof, nil, func() { writeSignInChanged(w) })
 	if ok {
 		// direct: the token goes back to the client that proved the credential itself.
 		s.writePairingResponseWithSSO(w, store, subscriberID, true, nil)

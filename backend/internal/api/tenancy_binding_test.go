@@ -554,7 +554,7 @@ func TestTenancyRefusesSSOLinkAndUnlink(t *testing.T) {
 		}
 	}
 	rec := httptest.NewRecorder()
-	srv.linkSSOIdentity(rec, httptest.NewRequest(http.MethodGet, "/", nil), member.ID, &sso.SSOTokenClaims{Issuer: member.SSOIssuer, Sub: "other"})
+	srv.linkSSOIdentity(rec, httptest.NewRequest(http.MethodGet, "/", nil), member.ID, proofStamp{}, &sso.SSOTokenClaims{Issuer: member.SSOIssuer, Sub: "other"})
 	if u, _ := srv.users.Get(member.ID); rec.Code != http.StatusNotFound || u.SSOSub != "alice" {
 		t.Fatalf("link: status %d, subject %q", rec.Code, u.SSOSub)
 	}

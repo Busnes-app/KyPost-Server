@@ -23,7 +23,8 @@ func TestPairingTokenRefusedAfterRevocation(t *testing.T) {
 		},
 		"session stepped up": func(t *testing.T, s *Server, u users.User) *httptest.ResponseRecorder {
 			authRequestAs(s, httptest.NewRequest(http.MethodGet, "/", nil), u.ID)
-			if ok, err := s.changeSession(t.Context(), "session-token-"+u.ID, func(sess *Session) bool { sess.SteppedUpAt = time.Now(); return true }); err != nil || !ok {
+			proof := testProof(s, u.ID)
+			if ok, err := s.changeSession(t.Context(), "session-token-"+u.ID, func(sess *Session) bool { sess.SteppedUpAt, sess.StepUpProof = time.Now(), proof; return true }); err != nil || !ok {
 				t.Fatal("step up", ok, err)
 			}
 			return deviceGrantCall(t, s, u.ID, http.MethodPost, "/api/notifications/pairing", `{"pageStepUp":true}`)
@@ -35,27 +36,27 @@ func TestPairingTokenRefusedAfterRevocation(t *testing.T) {
 			return reviewPairing(s, map[string]string{"username": u.Username, "authSecret": testAuthSecret(s, u.Username, password)}, "203.0.113.90:1")
 		},
 	}
-	// other is where the reset runs.
+	// other is where the reset runs. spared says that the session is still there
+	// afterwards, so the person is asked to confirm instead of to sign in.
 	events := map[string]struct {
 		during func(t *testing.T, other *Server, u users.User)
-		want   int
+		spared bool
 	}{
-		"nothing": {func(*testing.T, *Server, users.User) {}, http.StatusOK},
-		"reset": {func(t *testing.T, other *Server, u users.User) {
+		"reset": {during: func(t *testing.T, other *Server, u users.User) {
 			if _, err := other.users.SetPassword(context.Background(), u.ID, "another-testpassword-1", false, nil); err != nil {
 				t.Error(err)
 			}
 			if err := other.revokeAllUserCredentials(u); err != nil {
 				t.Error(err)
 			}
-		}, http.StatusForbidden},
-		"reset that spares the session": {func(t *testing.T, other *Server, u users.User) {
+		}},
+		"reset that spares the session": {spared: true, during: func(t *testing.T, other *Server, u users.User) {
 			if err := other.revokeAllUserCredentialsExcept(u, "session-token-"+u.ID); err != nil {
 				t.Error(err)
 			}
-		}, http.StatusForbidden},
+		}},
 		// The request waits for it, instead of being answered from before it.
-		"reset under way": {func(t *testing.T, other *Server, u users.User) {
+		"reset under way": {during: func(t *testing.T, other *Server, u users.User) {
 			release, err := other.holdUserPairing(context.Background(), u.ID)
 			if err != nil {
 				t.Error(err)
@@ -66,7 +67,32 @@ func TestPairingTokenRefusedAfterRevocation(t *testing.T) {
 				time.Sleep(50 * time.Millisecond)
 				_ = other.revokeUserSessions(u.ID, "") // a failure shows as a token given out
 			}()
-		}, http.StatusForbidden},
+		}},
+		// Any one of the three things a revocation leaves behind is enough.
+		"only the stamp was written": {spared: true, during: func(t *testing.T, other *Server, u users.User) {
+			if err := other.revokeUserSessions(u.ID, "session-token-"+u.ID); err != nil {
+				t.Error(err)
+			}
+		}},
+		"only the pairing ID rotated": {spared: true, during: func(t *testing.T, other *Server, u users.User) {
+			if err := other.revokeUserDevices(t.Context(), u.ID, credentialsChanged); err != nil {
+				t.Error(err)
+			}
+		}},
+		"only the password changed": {spared: true, during: func(t *testing.T, other *Server, u users.User) {
+			if _, err := other.users.SetPassword(context.Background(), u.ID, "another-testpassword-1", false, nil); err != nil {
+				t.Error(err)
+			}
+		}},
+		"only deactivated and back": {during: func(t *testing.T, other *Server, u users.User) {
+			if _, err := other.users.Deactivate(u.ID); err != nil {
+				t.Error(err)
+			}
+			if _, err := other.users.Reactivate(u.ID); err != nil {
+				t.Error(err)
+			}
+		}},
+		"nothing": {during: func(*testing.T, *Server, users.User) {}},
 	}
 	for way, call := range ways {
 		for event, e := range events {
@@ -88,8 +114,17 @@ func TestPairingTokenRefusedAfterRevocation(t *testing.T) {
 				ran := false
 				s.pairingBeforeIssue = func() { ran = true; e.during(t, other, u) }
 				rec := call(t, s, u)
-				if !ran || rec.Code != e.want || strings.Contains(rec.Body.String(), `"pairingToken"`) != (e.want == http.StatusOK) {
-					t.Fatalf("paused: %v, status %d body %s, want %d", ran, rec.Code, rec.Body.String(), e.want)
+				want, text := http.StatusUnauthorized, "unauthorized"
+				switch {
+				case event == "nothing":
+					want, text = http.StatusOK, `"pairingToken"`
+				case way == "review password":
+					want, text = http.StatusForbidden, "Sign in again"
+				case e.spared:
+					want, text = http.StatusForbidden, "Confirm it's you again"
+				}
+				if !ran || rec.Code != want || !strings.Contains(rec.Body.String(), text) || want != http.StatusOK && strings.Contains(rec.Body.String(), `"pairingToken"`) {
+					t.Fatalf("paused: %v, status %d body %s, want %d %q", ran, rec.Code, rec.Body.String(), want, text)
 				}
 			})
 		}
@@ -106,25 +141,34 @@ func TestPairingTokenRefusedAfterSignOut(t *testing.T) {
 		}
 	}
 	rec := deviceGrantCall(t, s, u.ID, http.MethodPost, "/api/notifications/pairing", `{"authSecret":"`+userAuthSecret(s, u.ID, deviceGrantPassword)+`"}`)
-	if rec.Code != http.StatusForbidden || strings.Contains(rec.Body.String(), `"pairingToken"`) {
+	if rec.Code != http.StatusUnauthorized || strings.Contains(rec.Body.String(), `"pairingToken"`) {
 		t.Fatalf("status %d body %s", rec.Code, rec.Body.String())
 	}
 }
 
 // TestNativeSignOnRefusedAfterRevocationKeepingTheLink: a reset may leave the link to the
-// provider alone; the sign-on that was under way is still an old one.
+// provider alone; the sign-on that was under way is still an old one, whatever part of the
+// reset it can see.
 func TestNativeSignOnRefusedAfterRevocationKeepingTheLink(t *testing.T) {
-	s, idp := nativeSignOnServer(t)
-	u := linkedPasswordAccount(t, s)
-	s.pairingBeforeIssue = func() {
-		if err := s.revokeUserCredentials(u, "", true); err != nil {
-			t.Error(err)
-		}
-	}
-	idp.SetClaims(deviceClaims(nil))
-	rec := httptest.NewRecorder()
-	s.handleNativeSignOn(rec, signOnRequest(idp.IDToken()))
-	if rec.Code != http.StatusForbidden || strings.Contains(rec.Body.String(), "pairingToken") {
-		t.Fatalf("status %d body %s", rec.Code, rec.Body.String())
+	for name, during := range map[string]func(s *Server, u users.User) error{
+		"whole":                func(s *Server, u users.User) error { return s.revokeUserCredentials(u, "", true) },
+		"only the stamp":       func(s *Server, u users.User) error { return s.revokeUserSessions(u.ID, "") },
+		"only the ID rotation": func(s *Server, u users.User) error { return s.revokeUserDevices(t.Context(), u.ID, credentialsChanged) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, idp := nativeSignOnServer(t)
+			u := linkedPasswordAccount(t, s)
+			s.pairingBeforeIssue = func() {
+				if err := during(s, u); err != nil {
+					t.Error(err)
+				}
+			}
+			idp.SetClaims(deviceClaims(nil))
+			rec := httptest.NewRecorder()
+			s.handleNativeSignOn(rec, signOnRequest(idp.IDToken()))
+			if rec.Code != http.StatusForbidden || strings.Contains(rec.Body.String(), "pairingToken") {
+				t.Fatalf("status %d body %s", rec.Code, rec.Body.String())
+			}
+		})
 	}
 }

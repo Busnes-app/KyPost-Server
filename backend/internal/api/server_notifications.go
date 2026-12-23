@@ -400,7 +400,7 @@ func (s *Server) handleNotificationPairing(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
-	mark, err := s.revocationMark(r.Context()) // before the session and the credential are checked below
+	proof, err := s.stampProof(r.Context(), ac.UserID)
 	if err != nil {
 		writeUnavailable(w)
 		return
@@ -420,7 +420,7 @@ func (s *Server) handleNotificationPairing(w http.ResponseWriter, r *http.Reques
 	}
 	if cred.PageStepUp {
 		if !s.stepUpFresh(r, securityPageStepUpWindow) {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "step_up_required"})
+			writeStepUpRequired(w)
 			return
 		}
 	} else if !s.confirmActor(w, r, ac.UserID, cred.AuthSecret) {
@@ -436,21 +436,19 @@ func (s *Server) handleNotificationPairing(w http.ResponseWriter, r *http.Reques
 		id := sess.SSO
 		ssoID = &id
 	}
-	store, subscriberID, ok := s.provenPairingSubscriber(r.Context(), w, ac.UserID, mark, func() (bool, error) {
-		now, live, err := s.currentUser(r)
-		return live && now.UserID == ac.UserID, err
-	})
+	store, subscriberID, ok := s.provenPairingSubscriber(r.Context(), w, ac.UserID, proof,
+		func() (bool, error) { return s.sessionStands(r, ac.UserID, cred.PageStepUp) },
+		func() { s.refuseLapsedProof(w, r) })
 	if ok {
 		s.writePairingResponseWithSSO(w, store, subscriberID, false, ssoID)
 	}
 }
 
-// provenPairingSubscriber is pairingSubscriber for a caller whose proof was checked after mark
-// (revocationMark) was read. It holds the user's pairing lock, as a revocation does on every
-// replica, and refuses once the user was revoked since mark or still, when set, says the proof
-// no longer counts. The id is read before both checks: a revocation that could not take the
-// lock marks the user before it rotates the id, so a new id is never given to an old proof.
-func (s *Server) provenPairingSubscriber(ctx context.Context, w http.ResponseWriter, userID string, mark uint64, still func() (bool, error)) (*state.Store, string, bool) {
+// provenPairingSubscriber is pairingSubscriber for a caller whose proof was checked after
+// proof (stampProof) was read. It holds the user's pairing lock, as a revocation does on every
+// replica, and calls refuse once the proof no longer stands or still, when set, says that what
+// the caller checked beside it is over. The ID handed out is the one proof was read with.
+func (s *Server) provenPairingSubscriber(ctx context.Context, w http.ResponseWriter, userID string, proof proofStamp, still func() (bool, error), refuse func()) (*state.Store, string, bool) {
 	if s.pairingBeforeIssue != nil {
 		s.pairingBeforeIssue()
 	}
@@ -464,17 +462,16 @@ func (s *Server) provenPairingSubscriber(ctx context.Context, w http.ResponseWri
 	if !ok {
 		return nil, "", false
 	}
-	revoked, err := s.revokedSince(ctx, userID, mark)
-	valid := !revoked
-	if err == nil && valid && still != nil {
-		valid, err = still()
+	stands, err := s.proofStands(ctx, userID, proof)
+	if err == nil && stands && still != nil {
+		stands, err = still()
 	}
 	if err != nil {
 		writeSessionError(w, err)
 		return nil, "", false
 	}
-	if !valid {
-		http.Error(w, "Access denied: your account's sign-in changed. Sign in again.", http.StatusForbidden)
+	if !stands || subscriberID != proof.Subscriber {
+		refuse()
 		return nil, "", false
 	}
 	return store, subscriberID, true
@@ -849,7 +846,7 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 		return
 	}
 
-	registeredDeviceID, devices, ok := s.persistNativeDevice(w, r, store, ownerID, device, req.EncryptionEnrolled)
+	registeredDeviceID, devices, ok := s.persistNativeDevice(w, r, store, ownerID, subscriberID, device, req.EncryptionEnrolled)
 	if !ok {
 		return
 	}
@@ -868,9 +865,10 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 
 // persistNativeDevice writes device to ownerID's account and returns the id it
 // was stored under and the account's device count. Used by direct registration
-// and by approval of a pending device. On ok=false it has written the response.
+// and by approval of a pending device. subscriberID is the pairing ID the caller checked:
+// a device written after it rotated is taken back. On ok=false it has written the response.
 // Caller holds pairingMu.
-func (s *Server) persistNativeDevice(w http.ResponseWriter, r *http.Request, store *state.Store, ownerID string, device state.NativeDevice, encryptionEnrolled *bool) (string, int, bool) {
+func (s *Server) persistNativeDevice(w http.ResponseWriter, r *http.Request, store *state.Store, ownerID, subscriberID string, device state.NativeDevice, encryptionEnrolled *bool) (string, int, bool) {
 	// Reserve the ID in this process until persistence commits. Multi mode's
 	// server IDs do not depend on this hint for cross-replica uniqueness.
 	reservation, reserved := s.reserveDeviceID(ownerID, device.DeviceID)
@@ -930,6 +928,19 @@ func (s *Server) persistNativeDevice(w http.ResponseWriter, r *http.Request, sto
 	// requested ID never got a record, so Commit settles that one too. The
 	// deferred Release above becomes a no-op.
 	reservation.Commit(registeredDeviceID)
+
+	// A revocation that could not wait for the pairing lock rotates the ID before it lists the
+	// devices: it saw this one, or this sees the new ID.
+	if store.SubscriberID() != subscriberID {
+		if _, err := store.RemoveNativeDevice(registeredDeviceID); err != nil {
+			s.logger.Error("device of a revoked pairing not removed", "user_id", ownerID, "device_id", registeredDeviceID, "error", err.Error())
+		}
+		s.userMu.Lock()
+		delete(s.deviceIndex, registeredDeviceID)
+		s.userMu.Unlock()
+		writeJSON(w, http.StatusGone, map[string]any{"error": "this pairing request is no longer valid; pair the device again"})
+		return "", 0, false
+	}
 
 	// Written against registeredDeviceID rather than the requested id, because
 	// the upsert may have merged this registration into an existing row.

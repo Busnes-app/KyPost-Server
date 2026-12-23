@@ -1116,7 +1116,7 @@ func (s *Server) revokeSharedCredentials(ctx context.Context, userIDs []string, 
 	if len(userIDs) == 0 {
 		return nil
 	}
-	err := s.revokeUsersSessions(userIDs, keepSessionToken)
+	err := s.revokeUsersSessions(ctx, userIDs, keepSessionToken)
 	if s.globalStore == nil {
 		return err
 	}
@@ -1225,10 +1225,8 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 	writes := context.Background()
 	if recovery {
 		writes = ctx
-	} else {
-		if err := s.revokeSharedCredentials(ctx, []string{u.ID}, keepSessionToken); err != nil {
-			errs = append(errs, err)
-		}
+	} else if err := s.revokeSharedCredentials(writes, []string{u.ID}, keepSessionToken); err != nil {
+		errs = append(errs, err)
 	}
 	if err := s.revokeUserDevices(writes, u.ID, why); err != nil {
 		errs = append(errs, err)
@@ -1352,6 +1350,7 @@ func (s *Server) revokeUserDevices(ctx context.Context, userID string, why devic
 // their Sub stops resolving to any account. The stale index entry has to go
 // with it — subIndex is a lazily-rebuilt cache, so leaving the old ID mapped
 // would keep answering for exactly the tokens this is meant to invalidate.
+// It also ends every proof still being checked (proofStamp.Subscriber).
 func (s *Server) revokePairingTokens(store *state.Store, userID string) error {
 	previous, err := store.RotateSubscriberID()
 	if err != nil {

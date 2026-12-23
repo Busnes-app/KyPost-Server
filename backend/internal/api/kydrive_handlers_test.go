@@ -684,11 +684,12 @@ func cmpOr(p *string, def string) string {
 
 // stepUp marks ann's test session as having stepped up at t.
 func (f *driveFixture) stepUp(at time.Time) {
+	proof := testProof(f.srv, f.ann.ID)
 	f.srv.sessMu.Lock()
 	defer f.srv.sessMu.Unlock()
 	tok := "session-token-" + f.ann.ID
 	sess := f.srv.sessions[tok]
-	sess.SteppedUpAt = at
+	sess.SteppedUpAt, sess.StepUpProof = at, proof
 	f.srv.sessions[tok] = sess
 }
 

@@ -57,7 +57,7 @@ func (s *Server) handleNativeSignOn(w http.ResponseWriter, r *http.Request) {
 // exclusive when auto-provisioning), runs admission and subscriber lookup, and
 // releases the fence before returning so the caller's SPKI probe runs unlocked.
 func (s *Server) admitNativeSignOn(ctx context.Context, w http.ResponseWriter, claims *sso.SSOTokenClaims, settings sso.SSOSettings) (*state.Store, string, sso.SessionIdentity, bool) {
-	mark, err := s.revocationMark(ctx)
+	proof, err := s.stampSSOProof(ctx, claims) // before the fences and the link are checked below
 	if err != nil {
 		writeUnavailable(w)
 		return nil, "", sso.SessionIdentity{}, false
@@ -128,10 +128,16 @@ func (s *Server) admitNativeSignOn(ctx context.Context, w http.ResponseWriter, c
 	// admin reset, deactivation) flags the link and rotates the subscriber id under the
 	// user's pairing lock, so recheck and read the id under it: a revocation that lands
 	// after the unlock rotates the id this token is minted for.
-	store, subID, ok := s.provenPairingSubscriber(ctx, w, user.ID, mark, func() (bool, error) {
+	if proof == (proofStamp{}) { // this sign-on created the account
+		if proof, err = s.stampProof(ctx, user.ID); err != nil {
+			writeUnavailable(w)
+			return nil, "", sso.SessionIdentity{}, false
+		}
+	}
+	store, subID, ok := s.provenPairingSubscriber(ctx, w, user.ID, proof, func() (bool, error) {
 		current, err := s.users.Get(user.ID)
 		return err == nil && current.Active && current.SSOSub == claims.Sub && !current.SSOLinkRevoked(), nil
-	})
+	}, func() { writeSignInChanged(w) })
 	return store, subID, identity, ok
 }
 

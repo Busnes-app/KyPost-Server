@@ -158,7 +158,7 @@ func (s *Server) requirePGPStepUp(w http.ResponseWriter, r *http.Request, userID
 		return s.confirmAccountCredential(w, r, userID, authSecret)
 	}
 	if sess, token, ok := s.sessionOf(r); ok && sess.SSOKySignOn {
-		return s.confirmSSOStepUp(w, r, token)
+		return s.confirmSSOStepUp(w, r, userID, token)
 	}
 	writeJSON(w, http.StatusConflict, map[string]any{
 		"error":   "kysignon_required",

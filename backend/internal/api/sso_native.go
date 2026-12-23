@@ -534,6 +534,11 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	proof, err := s.stampSSOProof(r.Context(), claims)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	// Hold the directory lock across directory fence, user resolution, logout fence, and
 	// credential minting so offboarding or logout lands wholly before or wholly after.
 	releaseDir, err := s.ssoLifecycle.LockDirectory()
@@ -713,6 +718,19 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		}
 		s.logger.Error("failed to persist native setup session", "user_id", user.ID, "error", err.Error())
 		writeUnavailable(w)
+		return
+	}
+	// The same for a revocation that could not write its fence: it rotated the pairing ID or
+	// changed the account before it listed the devices.
+	stands, err := s.proofStands(r.Context(), user.ID, proof)
+	if err != nil || !stands {
+		_ = s.dropSession(r.Context(), setupToken)
+		s.removeNativeSSODevice(r.Context(), user.ID, deviceID)
+		if err != nil {
+			writeUnavailable(w)
+			return
+		}
+		writeNativeError(w, http.StatusForbidden, "session_revoked")
 		return
 	}
 	// Post-persist logout check: closes the race where a concurrent back-channel logout
