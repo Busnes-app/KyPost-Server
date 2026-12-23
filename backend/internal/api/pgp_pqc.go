@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
@@ -226,10 +227,9 @@ func (s *Server) internalPQIndexFor(sender users.User, resolver *keyResolver) (*
 
 // provenAddresses are the addresses that stand for this account to other
 // accounts: for native accounts, all active addresses across the primary
-// mailbox and active prepared extra mailboxes, except masked addresses and
-// shared mailboxes, which have no key of their own; otherwise, DKIM domain-proven
-// send-as aliases. The IMAP login and code-confirmed aliases are self-declared
-// and never count.
+// mailbox and active prepared extra mailboxes (hasOwnKey says which of them have
+// a key); otherwise, DKIM domain-proven send-as aliases. The IMAP login and
+// code-confirmed aliases are self-declared and never count.
 func (s *Server) provenAddresses(userID string) ([]string, error) {
 	a, native, err := s.nativeMailAssignment(context.Background(), userID)
 	if err != nil {
@@ -242,28 +242,12 @@ func (s *Server) provenAddresses(userID string) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			var settings config.UserSettings
-			// Most accounts have only their primary address and cost no settings read.
-			if slices.ContainsFunc(all, func(m sso.NativeMailbox) bool { return m.ID == userID && len(m.Addresses) > 1 }) {
-				if settings, err = config.LoadUserSettings(s.userSettingsPath(userID)); err != nil {
-					return nil, err
-				}
-			}
 			for _, m := range all {
 				if m.User != userID || (m.Kind == "extra" && (m.State != "active" || !m.Prepared)) {
 					continue
 				}
-				if m.Kind == "extra" && s.multiTenant() {
-					members, err := tenancy.MailboxMembers(context.Background(), s.tenancy, m.ID)
-					if err != nil {
-						return nil, err
-					}
-					if len(members) > 0 {
-						continue
-					}
-				}
 				for _, x := range m.Addresses {
-					if _, masked := settings.Masked(x.Address); x.State == "active" && !masked {
+					if x.State == "active" {
 						out = append(out, strings.TrimSpace(x.Address))
 					}
 				}
@@ -288,6 +272,40 @@ func (s *Server) provenAddresses(userID string) ([]string, error) {
 	return out, nil
 }
 
+// hasOwnKey reports whether address, one of u's, has u's key as its own: the one
+// answer for key lookup, WKD and Autocrypt. Of the addresses hosted here a masked,
+// refused, inactive or foreign one has none, and neither has a shared mailbox's.
+// It reads the current state on every call; an error means unknown, so no key.
+func (s *Server) hasOwnKey(ctx context.Context, u users.User, address string) (bool, error) {
+	if u.NativeMailboxIssuer == "" || s.ssoLifecycle == nil {
+		return true, nil
+	}
+	x, tagged, err := s.ssoLifecycle.NativeAddressForContext(ctx, strings.ToLower(strings.TrimSpace(address)))
+	if err != nil || x.Address == "" {
+		return err == nil, err // a send-as alias elsewhere
+	}
+	boxes, err := s.ssoLifecycle.NativeMailboxesOf(u.ID)
+	if err != nil {
+		return false, err
+	}
+	i := slices.IndexFunc(boxes, func(m sso.NativeMailbox) bool { return m.ID == x.Mailbox })
+	if x.State != "active" || i < 0 || boxes[i].Kind == "extra" && (boxes[i].State != "active" || !boxes[i].Prepared) {
+		return false, nil
+	}
+	settings, err := config.LoadUserSettings(s.userSettingsPath(u.ID))
+	if err != nil {
+		return false, err
+	}
+	if _, masked := settings.Masked(x.Address); masked || settings.RefusesAddress(x.Address, tagged, time.Now()) {
+		return false, nil
+	}
+	if boxes[i].Kind != "extra" || !s.multiTenant() {
+		return true, nil // only a hosted server shares mailboxes
+	}
+	members, err := tenancy.MailboxMembers(ctx, s.tenancy, x.Mailbox)
+	return err == nil && len(members) == 0, err
+}
+
 // Internal discovery uses only the sender's own organization and only proven
 // address bindings; an address two accounts prove is ambiguous and yields no
 // internal key. Existing contact pins still veto a changed certificate;
@@ -307,6 +325,12 @@ func (s *Server) localPQRecipient(sender users.User, address string, resolver *k
 	}
 	u, ok := idx.owners[norm]
 	if !ok {
+		return resolvedKey{}, false, nil
+	}
+	if own, err := s.hasOwnKey(context.Background(), u, address); !own {
+		if err != nil {
+			s.logger.Error("internal PQ discovery could not read the address's state", "user_id", u.ID, "error", err.Error())
+		}
 		return resolvedKey{}, false, nil
 	}
 	c, found, err := findContact(resolver.store, address)

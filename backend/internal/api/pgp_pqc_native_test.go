@@ -192,27 +192,91 @@ func TestMaskedAddressHasNoKeyToLookUp(t *testing.T) {
 	}
 }
 
+// useKeyNaming gives u a key whose user ID is address, as an imported one may have.
+func useKeyNaming(t *testing.T, s *Server, u users.User, address string) {
+	t.Helper()
+	key := must1(pgpmailtest.GenerateIdentity(u.Username, address))
+	info := must1(pgpmail.InspectPublicKey(key.ArmoredPublicKey))
+	must1(s.users.SetPGPIdentityClientProtected(u.ID, info.Fingerprint, info.KeyID, info.ArmoredPublicKey, `{"v":2}`, "generated", "now", nil))
+}
+
+// Mail from an address without a key of its own advertises none, whatever the
+// account's key names.
+func TestMaskedAddressAdvertisesNoKey(t *testing.T) {
+	t.Setenv("SECRET_DIR", t.TempDir())
+	s, owner, call := maskedFixture(t)
+	const alias = "sales@example.test"
+	if _, err := s.ssoLifecycle.AddNativeAlias(t.Context(), s.stateDir, owner.ID, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.globalStore.SetSetting(maskedDomainsSetting, "example.test"); err != nil {
+		t.Fatal(err)
+	}
+	var m config.MaskedAddress
+	if w := call("POST", "/api/addresses/masked", `{"domain":"example.test"}`); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &m) != nil {
+		t.Fatal("masked create", w.Code, w.Body)
+	}
+	useKeyNaming(t, s, owner, m.Address)
+	if got := s.outboundAutocryptHeader(owner.ID, m.Address); got != "" {
+		t.Errorf("a masked address advertises %q", got)
+	}
+	useKeyNaming(t, s, owner, alias)
+	if s.outboundAutocryptHeader(owner.ID, alias) == "" {
+		t.Error("an alias no longer advertises its key")
+	}
+	if err := vol.OpenDocument(s.userSettingsPath(owner.ID)).Write([]byte("maskedAddresses: {")); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.outboundAutocryptHeader(owner.ID, alias); got != "" {
+		t.Errorf("an address advertises %q while the settings can't be read", got)
+	}
+}
+
 // Mail to a shared mailbox is encrypted to all its members when it arrives, so
 // its address has no single key to look up. Without members it is its owner's.
 func TestSharedMailboxHasNoKeyToLookUp(t *testing.T) {
 	fx, _ := newOrgFixture(t)
 	s := fx.srv
 	ownerV6 := testV6Key(t, "owner@example.test", true)
-	equipPQKey(t, s, must1(s.users.Get(fx.a.ID)), "owner@example.test", ownerV6)
-	sender := equipPQKey(t, s, must1(s.users.Get(fx.other.ID)), "sender@example.test", testV6Key(t, "sender@example.test", true))
 	a, _, err := s.nativeMailboxAssignment(t.Context(), fx.a.ID, fx.a.extra)
 	check(fx, err)
+	// The key names the mailbox's address, as WKD and Autocrypt need.
+	equipPQKey(t, s, must1(s.users.Get(fx.a.ID)), a.Address, ownerV6)
+	sender := equipPQKey(t, s, must1(s.users.Get(fx.other.ID)), "sender@example.test", testV6Key(t, "sender@example.test", true))
+	// One request's resolver: members added while it runs count too.
+	resolver := &keyResolver{store: must1(s.userContactsStore(sender.ID)), preferV6: true}
 	lookup := func() resolvedKey {
 		t.Helper()
-		rk, _, err := s.localPQRecipient(sender, a.Address, &keyResolver{store: must1(s.userContactsStore(sender.ID)), preferV6: true})
+		rk, _, err := s.localPQRecipient(sender, a.Address, resolver)
 		check(fx, err)
 		return rk
+	}
+	store := must1(s.wkdPublishStore())
+	must1(store.Create("example.test"))
+	check(fx, store.SetVerified("example.test", true, time.Now()))
+	seedVerifiedSendAs(t, s, fx.a.ID, a.Address)
+	local, _, _ := strings.Cut(a.Address, "@")
+	wkd := func() int {
+		return doRaw(t, s, "GET", "/.well-known/openpgpkey/example.test/hu/"+wkdHashLocalPart(local), "", nil).Code
 	}
 	if rk := lookup(); rk.Armored != ownerV6 {
 		t.Fatalf("an extra mailbox without members lost its key: %+v", rk)
 	}
+	if code := wkd(); code != http.StatusOK {
+		t.Fatal("WKD without members:", code)
+	}
 	check(fx, tenancy.SetMailboxMembers(t.Context(), s.tenancy, fx.a.extra, []string{fx.other.ID}))
 	if rk := lookup(); rk != (resolvedKey{}) {
-		t.Fatalf("a shared mailbox has a key: tier %q, fingerprint %s", rk.Tier, rk.Fingerprint)
+		t.Errorf("a shared mailbox has a key: tier %q, fingerprint %s", rk.Tier, rk.Fingerprint)
+	}
+	if code := wkd(); code != http.StatusNotFound {
+		t.Error("WKD answers a shared mailbox with", code)
+	}
+	if got := s.outboundAutocryptHeader(fx.a.ID, a.Address); got != "" {
+		t.Errorf("a shared mailbox advertises %q", got)
+	}
+	check(fx, tenancy.SetMailboxMembers(t.Context(), s.tenancy, fx.a.extra, nil))
+	if s.outboundAutocryptHeader(fx.a.ID, a.Address) == "" {
+		t.Error("an extra mailbox without members no longer advertises its key")
 	}
 }

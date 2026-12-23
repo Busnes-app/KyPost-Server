@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net"
@@ -9,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpdiscovery"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/wkdpublish"
@@ -361,18 +361,16 @@ func (s *Server) publishableAddressesAt(u users.User, domain string) []string {
 			// under an address whose verification this process cannot confirm.
 			return nil
 		}
-		// A masked address has no key of its own, proven or not.
-		settings, serr := config.LoadUserSettings(s.userSettingsPath(u.ID))
-		if serr != nil {
-			return nil
-		}
 		for _, alias := range verified {
 			// A code-confirmed alias may send; only the DKIM proof publishes.
 			if !alias.DomainProven() {
 				continue
 			}
 			addr := strings.ToLower(strings.TrimSpace(alias.Email))
-			if _, masked := settings.Masked(addr); !masked && domainOfEmail(addr) == domain {
+			if domainOfEmail(addr) != domain {
+				continue
+			}
+			if own, err := s.hasOwnKey(context.Background(), u, addr); err == nil && own {
 				out = append(out, addr)
 			}
 		}
