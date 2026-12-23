@@ -404,9 +404,10 @@ func TestRestoreRevokesDevicesInLegacyState(t *testing.T) {
 func TestRestoreKeepsTheInstallsDevicesForALocalHeir(t *testing.T) {
 	linked := users.User{ID: "linked", Username: "a", SSOSub: "subject", Role: users.RoleAdmin, Active: true, CreatedAt: "2026-02-01T00:00:00Z"}
 	local := users.User{ID: "local", Username: "b", Role: users.RoleAdmin, Active: true, CreatedAt: "2026-01-01T00:00:00Z"}
-	same, off, native := local, local, local
+	same, off, native := local, local, linked
 	same.CreatedAt = linked.CreatedAt // of the same second, the first by name
 	off.Active = false
+	native.ID, native.CreatedAt = "native", local.CreatedAt
 	native.NativeMailboxIssuer, native.NativeMailboxSource = "https://id.example.test", "source"
 	for name, tc := range map[string]struct {
 		accounts []users.User
