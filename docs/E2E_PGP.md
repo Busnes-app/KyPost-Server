@@ -1348,6 +1348,33 @@ changes no one's keys and no encryption output.
   `publicKey`/the send path still use the v4 key whenever there is one: no
   KyPost sender can encrypt to a v6 PQC key yet. P4 changes that.
 
+### Mail between members of a hosted server
+
+A hosted server accepts mail to a member with a usable key only encrypted to that key.
+Self-hosted servers have no such rule.
+
+- **Who counts:** every address on the server that has a key of its own, in any
+  organisation, by the same classification as the key lookup. Masked addresses and
+  shared mailboxes have none. The sender's contacts and lookup allowance play no part.
+- **Where:** `requireMemberEncryption` (`api/member_encryption.go`) runs in both send
+  routes, before anything is charged or stored, and in `NativeOutbound.queue`, which
+  every native message passes. There, `CheckEncryption` missing for an account in an
+  organisation refuses the message, so a new caller can't leave it out.
+- **What is checked:** the message holds nothing but ciphertext and its envelope says
+  nothing (`outboundscan.SealedMail`), and one of its session keys names a key of the
+  recipient that can be encrypted to now, v4 or v6 (`pgpmail.AddressedTo`). The server
+  can't open the message, so it can't tell whether a named session key really works.
+- **Kept copies:** Sent and Drafts copies must pass `SealedMail` too.
+- **Exceptions, a closed list:** calendar mail, automatic replies and notices, which this
+  server writes itself (`mailbox.OutboundJob.ServerWritten`). No request field sets them.
+- **Accepted mail:** a message already in the outbox goes out as it was accepted, also
+  when it is retried. Scheduled mail is checked when it is accepted and when it is due;
+  a recipient who has a key by then sends it back to Drafts.
+- **Unknown is not "no key":** a state that can't be read answers `503`, and nothing is sent.
+- **Switch:** `KYPOST_INTERNAL_ENCRYPTION` ([CONFIGURATION.md](CONFIGURATION.md)). Each
+  finding is one log line, `member encryption`, with the path, mode, reason and number of
+  recipients, and no address.
+
 ## Mobile plan
 
 **Historical design and compatibility notes.** The former server-custody choice
