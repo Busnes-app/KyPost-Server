@@ -526,6 +526,12 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     ? [...boxAddresses, composeFrom]
     : boxAddresses;
 
+  // A signature names the account's key, so mail from a masked address has none.
+  // composeSign keeps the user's choice for when they pick another From.
+  const maskedAddresses = mailboxOf(composeMailbox)?.masked ?? [];
+  const composeFromMasked = maskedAddresses.includes(composeFrom) || maskedAddresses.includes(plusBase(composeFrom));
+  const signing = composeSign && !composeFromMasked;
+
   /** Pins compose to the selected mailbox, sending from its primary address. */
   function pinComposeMailbox(id = selectedMailboxId()) {
     setComposeMailbox(id);
@@ -830,7 +836,7 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     }
     let cancelled = false;
     const timeoutId = setTimeout(() => {
-      checkPGPRecipients(addresses, composeSign)
+      checkPGPRecipients(addresses, signing)
         .then(({ results }) => {
           if (cancelled) return;
           const missing = results.filter((r) => !r.hasKey).map((r) => r.address);
@@ -854,7 +860,7 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       cancelled = true;
       clearTimeout(timeoutId);
     };
-  }, [composeEncrypt, composeSign, composeTo, composeCc, composeBcc]);
+  }, [composeEncrypt, signing, composeTo, composeCc, composeBcc]);
 
   // Derived, not stored: the wording depends on composeSendLinkForKeyless, which
   // the user can flip without triggering a fresh recipient-key check, so this
@@ -975,6 +981,7 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       sentCopy,
       sentCopyEncrypted: true,
       mode: "html",
+      signed: true,
       materialGeneration: await unlockedMaterialGeneration(),
       ...(await scheduleFields(to, body, sendAt, true, hold))
     }, sendHeaders(owner));
@@ -995,7 +1002,7 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     const bccList = splitAddressList(serializeRecipientField(composeBcc));
     const toList = splitAddressList(to);
 
-    const { results } = await resolveRecipientKeys([...toList, ...ccList, ...bccList], composeSign);
+    const { results } = await resolveRecipientKeys([...toList, ...ccList, ...bccList], signing);
     const keyFor = new Map(results.filter((r) => r.usable && r.publicKey).map((r) => [r.address.toLowerCase(), r.publicKey!]));
     const missing = [...toList, ...ccList, ...bccList].filter((addr) => !keyFor.has(addr.toLowerCase()));
 
@@ -1077,7 +1084,7 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
             (keyedBcc.length > 0 ? ` with ${keyedBcc.length} Bcc recipient(s).` : ".")
         );
       }
-      const deliveries = await buildEncryptedDeliveries(envelope, "text/html; charset=UTF-8", body, groups, composeSign, composeAttachments);
+      const deliveries = await buildEncryptedDeliveries(envelope, "text/html; charset=UTF-8", body, groups, signing, composeAttachments);
       // The Sent copy is encrypted to our own key before it leaves the browser.
       // It used to be the raw composer HTML, which handed the server the
       // cleartext of a message it had just been given only as ciphertext — and
@@ -1086,7 +1093,7 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       const classicalRecipients = groups.filter(group => group.quantumSafe !== true).flatMap(group => group.recipients);
       requireSendOwner(owner);
       setComposeClassicalRecipients(classicalRecipients);
-      const sentCopy = await buildEncryptedSentCopy(envelope, "text/html; charset=UTF-8", body, composeSign, composeAttachments, classicalRecipients);
+      const sentCopy = await buildEncryptedSentCopy(envelope, "text/html; charset=UTF-8", body, signing, composeAttachments, classicalRecipients);
       sent = await sendClientEncryptedMail({
         from: clientSenderAddress(),
         // The real subject travels inside the ciphertext as a protected
@@ -1099,6 +1106,7 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
         sentCopy,
         sentCopyEncrypted: true,
         mode: "html",
+        signed: signing,
         materialGeneration: await unlockedMaterialGeneration(),
         ...(await scheduleFields(to, body, sendAt, true, held))
       }, sendHeaders(owner));
@@ -1188,7 +1196,7 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       // ciphertext. Falling through to /api/mail/send here would get a 409
       // (the server refuses rather than silently sending in the clear).
       let result: SendResult;
-      if ((composeEncrypt || composeSign) && isClientProtected()) {
+      if ((composeEncrypt || signing) && isClientProtected()) {
         result = composeEncrypt ? await sendComposeEncryptedLocally(owner, to, body, sendAt, hold) : await sendComposeSignedLocally(owner, to, body, sendAt, hold);
       } else {
         // A client-custody account's drafts are encrypted, so a scheduled or
@@ -1217,7 +1225,7 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
           mode: "html",
           attachments: composeAttachments.map(({ name, mimeType, dataBase64 }) => ({ name, mimeType, dataBase64 })),
           encrypt: composeEncrypt,
-          sign: composeSign,
+          sign: signing,
           allowPickupFallback,
           ...scheduled,
           ...pgpDraft
@@ -1471,7 +1479,7 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     composeFrom, setComposeFrom, composeFromChoices, composeFromRequired, sendAsOptions,
     composeTo, setComposeTo, composeCc, setComposeCc, composeBcc, setComposeBcc, addTokenToField,
     composeSubject, setComposeSubject, composeAttachments, removeComposeAttachment, handleAttachmentPick, composeFilesBlocked,
-    composeEncrypt, setComposeEncrypt, setComposeEncryptOverridden, composeSign, setComposeSign, composeSignOverridden,
+    composeEncrypt, setComposeEncrypt, setComposeEncryptOverridden, composeSign: signing, composeFromMasked, setComposeSign, composeSignOverridden,
     composeSendLinkForKeyless, setComposeSendLinkForKeyless, composeRecipientTiers, composeRecipientKeyWarning, composeQuantumWarning,
     composeUnlockOpen, setComposeUnlockOpen, composeSnapshotPending, restoreComposeSnapshot, settleSendAfterUnlock,
     quillEditorRef: setQuillHost, attachmentInputRef,

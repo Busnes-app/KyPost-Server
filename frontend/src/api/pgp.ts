@@ -460,6 +460,8 @@ export function sendClientEncryptedMail(payload: {
   /** Asserts sentCopy is ciphertext. The server refuses to store it otherwise. */
   sentCopyEncrypted: boolean;
   mode: string;
+  /** Whether the deliveries are signed. The server requires false from a masked address. */
+  signed: boolean;
   /** The keyring generation the message was encrypted and signed with. The server refuses a stale one on a converted account. */
   materialGeneration?: number;
   /** Schedules the send (RFC 3339); every delivery must already be dated then. */

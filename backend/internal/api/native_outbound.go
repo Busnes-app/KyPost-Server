@@ -237,6 +237,23 @@ func (s *Server) nativeFrom(a sso.NativeAssignment, requested string) (string, b
 	return requested, !settings.RefusesAddress(x.Address, tagged, time.Now()), nil
 }
 
+// maskedFrom reports whether from, which nativeFrom allowed for a, is a masked address.
+func (s *Server) maskedFrom(a sso.NativeAssignment, from string) (bool, error) {
+	if from == a.Address {
+		return false, nil
+	}
+	x, _, err := s.ssoLifecycle.NativeAddressFor(from)
+	if err != nil {
+		return false, err
+	}
+	settings, err := config.LoadUserSettings(s.userSettingsPath(a.UserID()))
+	if err != nil {
+		return false, err
+	}
+	_, masked := settings.Masked(x.Address)
+	return masked, nil
+}
+
 // refuseNativeFrom answers an unusable From; it reports whether it wrote.
 func (s *Server) refuseNativeFrom(w http.ResponseWriter, a sso.NativeAssignment, requested string) (string, bool) {
 	from, allowed, err := s.nativeFrom(a, requested)

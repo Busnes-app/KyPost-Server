@@ -39,12 +39,12 @@ vi.mock("../lib/pgpSession", () => ({
 }));
 vi.mock("../lib/keyVault", () => ({ isUnlocked: () => true, keySession: () => () => {} }));
 
-const buildEncryptedDeliveries = vi.fn(async (_envelope: { date?: Date }) => [{ recipients: ["bob@example.com"], ciphertext: "wire" }]);
+const buildEncryptedDeliveries = vi.fn(async (_envelope: { date?: Date }, _sign?: boolean) => [{ recipients: ["bob@example.com"], ciphertext: "wire" }]);
 const buildEncryptedDraft = vi.fn(async (_envelope: { date?: Date }) => "draft-ciphertext");
 const sealToSelf = vi.fn(async (_text: string): Promise<string> => "sealed-test");
 vi.mock("../lib/pgpClient", () => ({
   splitEncryptionGroups: async (groups: unknown[]) => groups,
-  buildEncryptedDeliveries: (envelope: { date?: Date }) => buildEncryptedDeliveries(envelope),
+  buildEncryptedDeliveries: (envelope: { date?: Date }, _type: string, _body: string, _groups: unknown, sign: boolean) => buildEncryptedDeliveries(envelope, sign),
   unlockedMaterialGeneration: async () => 1,
   buildEncryptedDraft: (envelope: { date?: Date }) => buildEncryptedDraft(envelope),
   buildEncryptedSentCopy: async () => "sent-ciphertext",
@@ -117,5 +117,36 @@ describe("reply identity through draft recovery", () => {
     await waitFor(() => expect(result.current.composeSubject).toBe("Re: kept"));
     expect(result.current.composeFrom).toBe("quiet.otter.4821@example.com");
     expect(result.current.composeFromRequired).toBe(false);
+  });
+});
+
+describe("mail from a masked address", () => {
+  const masked = "quiet.otter.4821@example.com";
+  const boxes = [{ ...mailboxes[0], masked: [masked] }];
+  afterEach(() => { session.clientProtected = false; });
+
+  it.each([masked, "quiet.otter.4821+shop@example.com"])("is encrypted but never signed from %s, and another From signs again", async (from) => {
+    session.clientProtected = true;
+    const { result } = renderHook(() => useCompose({ userId: "u1", mailboxes: boxes }));
+    act(() => result.current.openDraftInCompose({ from, sentTo: "bob@example.com", subject: "Re: hi", body: "<p>x</p>", intent: "reply", mailbox: "" }));
+    act(() => { result.current.setComposeSign(true); result.current.setComposeEncrypt(true); });
+    expect(result.current.composeFromMasked).toBe(true);
+    expect(result.current.composeSign).toBe(false);
+    act(() => result.current.setComposeFrom("alice@example.com"));
+    expect(result.current.composeSign).toBe(true);
+    act(() => result.current.setComposeFrom(from));
+    await act(() => result.current.sendComposeEmail());
+    expect(buildEncryptedDeliveries).toHaveBeenCalledWith(expect.objectContaining({ from }), false);
+    expect(sendClientEncryptedMail).toHaveBeenCalledWith(expect.objectContaining({ from, signed: false }));
+  });
+
+  it("goes out as ordinary mail when only Sign was on", async () => {
+    session.clientProtected = true;
+    const { result } = renderHook(() => useCompose({ userId: "u1", mailboxes: boxes }));
+    act(() => result.current.openDraftInCompose({ from: masked, sentTo: "bob@example.com", subject: "Re: hi", body: "<p>x</p>", intent: "reply", mailbox: "" }));
+    act(() => { result.current.setComposeSign(true); result.current.setComposeEncrypt(false); });
+    await act(() => result.current.sendComposeEmail());
+    expect(sendClientEncryptedMail).not.toHaveBeenCalled();
+    expect(postJSON).toHaveBeenCalledWith("/api/mail/send", expect.objectContaining({ from: masked, sign: false }));
   });
 });
