@@ -852,6 +852,10 @@ func DDLFingerprint(ctx context.Context, ddl string) ([]string, error) {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	// Transactions are read-only while Inspecting; this one is always rolled back.
+	if _, err := tx.ExecContext(ctx, `SET TRANSACTION READ WRITE`); err != nil {
+		return nil, err
+	}
 	if _, err := tx.ExecContext(ctx, `CREATE SCHEMA kypost_probe; SET LOCAL search_path TO kypost_probe, public`); err != nil {
 		return nil, err
 	}

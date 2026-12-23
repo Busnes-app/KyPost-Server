@@ -2,6 +2,8 @@ package mailbox
 
 import (
 	"context"
+	"fmt"
+	"io/fs"
 	"sync"
 	"testing"
 
@@ -107,4 +109,19 @@ func SetThreadBackfillBatchForTest(t *testing.T, n int) {
 	old := threadBackfillBatch
 	threadBackfillBatch = n
 	t.Cleanup(func() { threadBackfillBatch = old })
+}
+
+// ReplacedDuringLossCheckForTest has the body of the one message with a failed read replaced
+// (replace) between that read and what is recorded about it: first its end, then another try.
+func (s *Store) ReplacedDuringLossCheckForTest(ctx context.Context, replace func()) error {
+	missing, err := s.missingBodies(ctx)
+	if err != nil || len(missing) != 1 {
+		return fmt.Errorf("%d bodies with a failed read: %w", len(missing), err)
+	}
+	replace()
+	if err := s.clearLoss(ctx, missing[0]); err != nil {
+		return err
+	}
+	s.bodyLost(ctx, missing[0].id, fmt.Errorf("%w: %w", errUnavailable, fs.ErrNotExist))
+	return nil
 }

@@ -281,7 +281,7 @@ func TestNativeStartAndExchangeFullFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	issued := setupExpiry.Add(-5 * time.Minute)
-	idle, hard := issued.Add(14*24*time.Hour), issued.Add(30*24*time.Hour)
+	idle, hard := issued.Add(14*24*time.Hour), time.Unix(min(issued.Unix(), dev.SSOIssuedAt), 0).UTC().Add(30*24*time.Hour)
 	if dev.ExpiresAt != idle.Unix() || dev.HardExpiresAt != hard.Unix() ||
 		ex.ExpiresAt != idle.Format(time.RFC3339) || ex.HardExpiresAt != hard.Format(time.RFC3339) {
 		t.Fatalf("native expiry: stored %d/%d, response %s/%s, want %v/%v", dev.ExpiresAt, dev.HardExpiresAt, ex.ExpiresAt, ex.HardExpiresAt, idle, hard)
@@ -1066,6 +1066,7 @@ func TestNativeDeviceLifetimeRenewalAndExpiry(t *testing.T) {
 		Platform:   "android",
 		UserID:     u.ID,
 		SecretHash: users.HashDeviceSecret(legSecret),
+		SSOSubject: u.SSOSub, SSOIssuedAt: time.Now().Unix(),
 	}
 	if err := uStore.UpsertNativeDeviceByID(legDev); err != nil {
 		t.Fatal(err)
@@ -1083,7 +1084,7 @@ func TestNativeDeviceLifetimeRenewalAndExpiry(t *testing.T) {
 // removes them from native_devices (keeping ListNativeDevicesStrict live-only), writes
 // 100-day tombstones returning 401 device_revoked ONLY after secret verification (generic
 // 401 on wrong secret / unknown ID / day-101 lapsed tombstone), SSO config change revokes
-// native devices, deactivation returns device_revoked, and DB faults return 503 (never 401).
+// native devices (session_expired), deactivation returns device_revoked, and DB faults return 503 (never 401).
 func TestNativeBackchannelLogoutAndTombstoneTiers(t *testing.T) {
 	srv, idp, db := nativeMultiSSOServer(t)
 	u := provisionMember(t, srv, db, "alice", orgA)
@@ -1185,7 +1186,8 @@ func TestNativeBackchannelLogoutAndTombstoneTiers(t *testing.T) {
 		t.Fatalf("dev2 after subject logout = %d %s, want 401 device_revoked", r.Code, r.Body)
 	}
 
-	// Mint dev3 and verify SSO config change (endSSOSessions) revokes it with 401 device_revoked.
+	// Mint dev3 and verify SSO config change (endSSOSessions) ends it with 401 session_expired:
+	// the sign-in is over, the person is not.
 	c3 := hostedClaims(true)
 	c3["sid"] = "sid-dev-3"
 	c3["iat"] = time.Now().Add(10 * time.Second).Unix()
@@ -1196,8 +1198,8 @@ func TestNativeBackchannelLogoutAndTombstoneTiers(t *testing.T) {
 	if err := srv.endSSOSessions(); err != nil {
 		t.Fatalf("endSSOSessions: %v", err)
 	}
-	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", dev3.DeviceID, dev3.DeviceSecret, nil); r.Code != http.StatusUnauthorized || nativeErrorCode(r) != "device_revoked" {
-		t.Fatalf("dev3 after endSSOSessions = %d %s, want 401 device_revoked", r.Code, r.Body)
+	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", dev3.DeviceID, dev3.DeviceSecret, nil); r.Code != http.StatusUnauthorized || nativeErrorCode(r) != "session_expired" {
+		t.Fatalf("dev3 after endSSOSessions = %d %s, want 401 session_expired", r.Code, r.Body)
 	}
 
 	// Mint dev3b and verify self-deregister removes it and writes a 100-day tombstone.
@@ -1334,6 +1336,53 @@ func TestNativeRoutesHostedOnlyAndFallbackPages(t *testing.T) {
 	}
 }
 
+// The Apple association file is served only by a multi-tenant host that names an app, and
+// naming one does not switch the native sign-in routes on.
+func TestAppleAppSiteAssociationRoute(t *testing.T) {
+	const path = "/.well-known/apple-app-site-association"
+	const body = `{"webcredentials":{"apps":["TATYN4X57D.org.kysecurity.mail"]}}`
+	get := func(srv *Server, path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		srv.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec
+	}
+	single, _ := setupSSOTestServer(t)
+	single.appleAppSite = body
+	if rec := get(single, path); rec.Code != http.StatusNotFound {
+		t.Errorf("single-tenant = %d, want 404", rec.Code)
+	}
+	hosted, _, _ := nativeMultiSSOServer(t)
+	hosted.appleAppSite = ""
+	if rec := get(hosted, path); rec.Code != http.StatusNotFound {
+		t.Errorf("unset = %d, want 404", rec.Code)
+	}
+	hosted.androidAssetLinks, hosted.appleAppSite = "", body
+	rec := get(hosted, path)
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "application/json" ||
+		rec.Header().Get("Cache-Control") != "public, max-age=3600" ||
+		rec.Header().Get("Location") != "" || rec.Body.String() != body {
+		t.Errorf("set: code=%d hdr=%v body=%s", rec.Code, rec.Header(), rec.Body)
+	}
+	head := httptest.NewRecorder()
+	hosted.routes().ServeHTTP(head, httptest.NewRequest(http.MethodHead, path, nil))
+	if head.Code != http.StatusOK || head.Header().Get("Content-Type") != "application/json" ||
+		head.Header().Get("Cache-Control") != "public, max-age=3600" {
+		t.Errorf("HEAD: code=%d hdr=%v", head.Code, head.Header())
+	}
+	for _, p := range []string{nativeCallbackPath, "/.well-known/assetlinks.json"} {
+		if rec := get(hosted, p); rec.Code != http.StatusNotFound {
+			t.Errorf("Apple app ID alone switched on %s: %d", p, rec.Code)
+		}
+	}
+	start := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/native/oidc/start", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	hosted.routes().ServeHTTP(start, req)
+	if start.Code != http.StatusNotFound {
+		t.Errorf("Apple app ID alone switched on native sign-in: %d", start.Code)
+	}
+}
+
 // TestNativeExchangeRacingSSOConfigChange verifies that an SSO configuration change or
 // account credential revocation racing with native OIDC exchange can never leave an
 // orphaned device credential behind, and that deviceAuthSnapshot rejects any SSO device
@@ -1437,7 +1486,7 @@ func TestNativeExchangeRacingSSOConfigChange(t *testing.T) {
 	})
 
 	// Defense in depth: even if an SSO device row remained in native_devices after an SSO
-	// client ID change, deviceAuthSnapshot must reject it with 401 device_revoked.
+	// client ID change, deviceAuthSnapshot must reject it with 401 session_expired.
 	t.Run("device_auth_rejects_mismatched_sso_client", func(t *testing.T) {
 		srv, idp, db := nativeMultiSSOServer(t)
 		u := provisionMember(t, srv, db, "mismatchuser", orgA)
@@ -1461,8 +1510,8 @@ func TestNativeExchangeRacingSSOConfigChange(t *testing.T) {
 			t.Fatal(err)
 		}
 		rec := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", ex.DeviceID, ex.DeviceSecret, nil)
-		if rec.Code != http.StatusUnauthorized || nativeErrorCode(rec) != "device_revoked" {
-			t.Fatalf("stale-client device auth = %d %s, want 401 device_revoked", rec.Code, rec.Body.String())
+		if rec.Code != http.StatusUnauthorized || nativeErrorCode(rec) != "session_expired" {
+			t.Fatalf("stale-client device auth = %d %s, want 401 session_expired", rec.Code, rec.Body.String())
 		}
 	})
 
@@ -1697,13 +1746,13 @@ func TestNativeDeviceAuthSSOStorageFaultReturns503(t *testing.T) {
 	assert503BothRoutes("nil ssoStore")
 	srv.ssoStore = savedStore
 
-	// Valid config that explicitly disables SSO still produces 401 device_revoked.
+	// Valid config that explicitly disables SSO ends the sign-in: 401 session_expired.
 	if err := srv.ssoStore.Save(sso.SSOSettings{Enabled: false}); err != nil {
 		t.Fatal(err)
 	}
 	rDis := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", ex.DeviceID, ex.DeviceSecret, nil)
-	if rDis.Code != http.StatusUnauthorized || nativeErrorCode(rDis) != "device_revoked" {
-		t.Fatalf("explicitly disabled SSO = %d %s, want 401 device_revoked", rDis.Code, rDis.Body)
+	if rDis.Code != http.StatusUnauthorized || nativeErrorCode(rDis) != "session_expired" {
+		t.Fatalf("explicitly disabled SSO = %d %s, want 401 session_expired", rDis.Code, rDis.Body)
 	}
 }
 
@@ -2102,7 +2151,7 @@ func TestRevokedNativeDeviceTombstoneQuotaKeepsSurvivingDevice(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("upsert %s: %v", id, err)
 		}
-		n, err := srv.revokeNativeDevicesForUser(context.Background(), u.ID, func(d state.NativeDevice) bool { return d.DeviceID == id })
+		n, err := srv.revokeNativeDevicesForUser(context.Background(), u.ID, false, func(d state.NativeDevice) bool { return d.DeviceID == id })
 		if err != nil || n != 1 {
 			t.Fatalf("revoke %s: n=%d err=%v", id, n, err)
 		}

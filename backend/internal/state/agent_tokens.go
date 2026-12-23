@@ -161,6 +161,16 @@ func (s *Store) DeleteUserAgentTokens(ctx context.Context, userID string) error 
 	return err
 }
 
+// DeleteAgentTokensCreatedBy revokes userID's tokens created, or last renewed, at or before
+// until, and returns how many.
+func (s *Store) DeleteAgentTokensCreatedBy(ctx context.Context, userID string, until int64) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM agent_tokens WHERE user_id=? AND created_at<=?`, userID, until)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // TouchAgentToken records a use of id at now.
 func (s *Store) TouchAgentToken(ctx context.Context, id string, now int64) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE agent_tokens SET last_used_at=? WHERE id=?`, now, id)

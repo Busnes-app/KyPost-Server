@@ -18,9 +18,8 @@ import (
 	"syscall"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/directfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 )
@@ -110,9 +109,14 @@ func runReceivingServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer dbbackend.CheckConnections(nil)
 	if tls {
-		return runReceivingServeTLS(args[1], guard)
+		return guard.outcome(runReceivingServeTLS(args[1], guard))
 	}
+	return guard.outcome(runReceivingServeSocket(guard))
+}
+
+func runReceivingServeSocket(guard *restoreGuard) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	mode, _, err := config.Tenancy()
@@ -346,10 +350,10 @@ func sameUser(conn *net.UnixConn) bool {
 	if err != nil {
 		return false
 	}
-	var cred *unix.Ucred
+	var uid uint32
 	var credErr error
-	if err := raw.Control(func(fd uintptr) { cred, credErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) }); err != nil || credErr != nil {
+	if err := raw.Control(func(fd uintptr) { uid, credErr = peerUID(int(fd)) }); err != nil || credErr != nil {
 		return false
 	}
-	return cred.Uid == uint32(os.Getuid())
+	return uid == uint32(os.Getuid())
 }

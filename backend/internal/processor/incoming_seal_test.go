@@ -674,6 +674,53 @@ func (m lostMail) LostMessages(context.Context) (ids []int64, err error) {
 	return ids, nil
 }
 
+// One tick's batch holds the messages that are back and the ones not looked at yet, half and
+// half: neither waits for the other.
+func TestSealBacklogSharesItsBatch(t *testing.T) {
+	p, uc, _ := incomingPollerForTest(t)
+	ctx := context.Background()
+	client := sweepMailbox(t, uc, "b")
+	for i := range 7 {
+		if err := client.ImportMessage(ctx, "Archive", bytes.Replace(sealRaw, []byte("10:00"), fmt.Appendf(nil, "1%d:00", i+1), 1), mailbox.ImportMeta{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refs, err := client.MessagesAfter(ctx, 0, 10)
+	if err != nil || len(refs) != 8 {
+		t.Fatalf("mailbox: %d messages: %v", len(refs), err)
+	}
+	mail := lostMail{client, map[int64]error{}}
+	for _, r := range refs[:4] {
+		mail.failed[r.ID] = imapadapter.ErrBodyLost
+	}
+	uc.mail, uc.mailbox, uc.primary = mail, uc.id, uc.store
+	cache, _ := mailcache.New(t.TempDir())
+	backlogBatch = 4
+	t.Cleanup(func() { backlogBatch = 100 })
+	if err := p.sealBacklog(ctx, uc, cache); err != nil { // steps over the four
+		t.Fatal(err)
+	}
+	clear(mail.failed)
+	for tick, want := range []string{"[0 1 4 5]", "[0 1 2 3 4 5 6 7]"} {
+		if err := p.sealBacklog(ctx, uc, cache); err != nil {
+			t.Fatal(err)
+		}
+		var sealed []int
+		for i, r := range refs {
+			raw, err := client.GetRawMessage(ctx, r.Folder, int(r.ID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if isSealed(raw) {
+				sealed = append(sealed, i)
+			}
+		}
+		if fmt.Sprint(sealed) != want {
+			t.Fatalf("encrypted after tick %d: %v, want %s", tick+1, sealed, want)
+		}
+	}
+}
+
 // A lost body is stepped over, also when the message was about to be replaced, and encrypted
 // once it is back. A body that only cannot be read now stops the sweep, as before.
 func TestSealBacklogStepsOverALostBody(t *testing.T) {

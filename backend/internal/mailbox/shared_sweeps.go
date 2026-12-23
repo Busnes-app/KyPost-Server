@@ -171,27 +171,39 @@ func MissingBodiesShared(ctx context.Context, after MailboxRef, limit int) ([]Ma
 func (s *Store) lossRowShared(ctx context.Context, id int64) (lossRow, error) {
 	var r lossRow
 	err := s.readShared(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `SELECT object, missing_since, missing_tries, extract(epoch FROM statement_timestamp())::bigint
- FROM kypost_mail.bodies WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3`, s.org(), s.mbx(), id).Scan(&r.object, &r.since, &r.tries, &r.now); err != nil {
-			return err
-		}
-		rows, err := tx.Query(ctx, `SELECT object, size, sha256 FROM kypost_mail.bodies
- WHERE org_id = $1 AND mailbox_id = $2 AND message_id < $3 AND missing_tries = 0 ORDER BY random() LIMIT 3`, s.org(), s.mbx(), id)
+		return tx.QueryRow(ctx, `SELECT object, size, sha256, missing_since, missing_tries, extract(epoch FROM statement_timestamp())::bigint
+ FROM kypost_mail.bodies WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3`, s.org(), s.mbx(), id).Scan(&r.body.object, &r.body.size, &r.body.sum, &r.since, &r.tries, &r.now)
+	})
+	return r, err
+}
+
+func (s *Store) olderBodiesShared(ctx context.Context, id int64, n int) (out []storedBody, err error) {
+	err = s.readShared(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT message_id, object, size, sha256 FROM kypost_mail.bodies
+ WHERE org_id = $1 AND mailbox_id = $2 AND message_id < $3 AND missing_tries = 0 ORDER BY message_id DESC LIMIT $4`, s.org(), s.mbx(), id, n)
 		if err != nil {
 			return err
 		}
-		r.older, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (b storedBody, err error) {
-			return b, row.Scan(&b.object, &b.size, &b.sum)
+		out, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (b storedBody, err error) {
+			return b, row.Scan(&b.id, &b.object, &b.size, &b.sum)
 		})
 		return err
 	})
-	return r, err
+	return out, err
+}
+
+func (s *Store) firstLossShared(ctx context.Context, objects []string, now int64) error {
+	return s.tx(ctx, false, false, func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE kypost_mail.bodies SET missing_since = $3, missing_tries = 1
+ WHERE org_id = $1 AND mailbox_id = $2 AND missing_tries = 0 AND object = ANY ($4)`, s.org(), s.mbx(), now, objects)
+		return err
+	})
 }
 
 func (s *Store) countLossShared(ctx context.Context, id int64, r lossRow, tries int64) (counted bool, err error) {
 	err = s.tx(ctx, false, false, func(ctx context.Context, tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE kypost_mail.bodies SET missing_since = $4, missing_tries = $7
- WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3 AND object = $5 AND missing_tries = $6`, s.org(), s.mbx(), id, r.since, r.object, r.tries, tries)
+ WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3 AND object = $5 AND missing_tries = $6`, s.org(), s.mbx(), id, r.since, r.body.object, r.tries, tries)
 		counted = tag.RowsAffected() == 1
 		return err
 	})
@@ -213,10 +225,10 @@ func (s *Store) missingBodiesShared(ctx context.Context) (out []missingBody, err
 	return out, err
 }
 
-func (s *Store) clearLossShared(ctx context.Context, id int64) error {
+func (s *Store) clearLossShared(ctx context.Context, b missingBody) error {
 	return s.tx(ctx, false, false, func(ctx context.Context, tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE kypost_mail.bodies SET missing_since = 0, missing_tries = 0
- WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3`, s.org(), s.mbx(), id)
+ WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3 AND object = $4 AND size = $5 AND sha256 = $6`, s.org(), s.mbx(), b.id, b.object, b.size, b.sum)
 		return err
 	})
 }

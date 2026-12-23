@@ -762,8 +762,12 @@ function randomToken(): string {
  * This emits the full envelope — From, To, Cc, Subject, Date, MIME-Version —
  * not just the Content-Type. /api/mail/send-pgp relays these bytes verbatim,
  * so anything omitted here is simply absent from the delivered mail.
+ *
+ * The server's outbound scan accepts exactly the line written before the first
+ * boundary. Exported for the fixture that holds both sides to it
+ * (testdata/pgp-mime-web.eml).
  */
-function wrapAsPGPMime(envelope: MessageEnvelope, armoredMessage: string): string {
+export function wrapAsPGPMime(envelope: MessageEnvelope, armoredMessage: string): string {
   const from = sanitizeHeaderValue(envelope.from);
   if (!from) {
     // The server binds every delivery's From to the account and refuses an

@@ -113,7 +113,7 @@ func (s *Server) pgpV6Ready(u users.User) bool {
 	if err != nil {
 		return false
 	}
-	ready, err := store.PGPV6Ready(u.PGPKeyring.MaterialGeneration, u.PGPFingerprint)
+	ready, err := store.PGPV6Ready(u.PGPKeyring.MaterialGeneration, u.PGPFingerprint, u.OrgID != "")
 	return err == nil && ready
 }
 

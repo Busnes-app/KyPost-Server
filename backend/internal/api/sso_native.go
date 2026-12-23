@@ -267,6 +267,19 @@ func (s *Server) handleAssetLinks(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(s.androidAssetLinks))
 }
 
+// handleAppleAppSiteAssociation tells iOS which app may receive this host's sign-in
+// callback. It switches nothing else on: native sign-in still needs Android's file.
+func (s *Server) handleAppleAppSiteAssociation(w http.ResponseWriter, r *http.Request) {
+	if !s.multiTenant() || s.appleAppSite == "" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(s.appleAppSite))
+}
+
 // handleNativeAndroidCallback is the fail-closed fallback when Android App Link
 // verification did not intercept https://<host>/auth/android/callback. Hosted only
 // with valid Asset Links; runs purely in memory so it still clears #kh= during a DB outage.
@@ -617,8 +630,6 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 	setupToken := nativeSetupTokenPrefix + setupRand
 
 	mintNow := time.Now().UTC()
-	expiresAt := mintNow.Add(state.HostedNativeDeviceIdleTTL)
-	hardExpiresAt := mintNow.Add(state.HostedNativeDeviceHardTTL)
 	setupExpiresAt := mintNow.Add(nativeSetupTokenTTL)
 
 	// Persist the paired device FIRST, then mint the epoch- and revocation-fenced setup
@@ -641,9 +652,10 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		SSOSubject:    claims.Sub,
 		SSOSID:        claims.SessionID,
 		SSOIssuedAt:   claims.IssuedAt,
-		ExpiresAt:     expiresAt.Unix(),
-		HardExpiresAt: hardExpiresAt.Unix(),
+		ExpiresAt:     mintNow.Add(state.HostedNativeDeviceIdleTTL).Unix(),
+		HardExpiresAt: mintNow.Add(state.HostedNativeDeviceHardTTL).Unix(),
 	}
+	dev.ExpiresAt, dev.HardExpiresAt, _ = state.HostedNativeDeviceBounds(dev)
 	if s.nativeExchangeBeforeDevicePersist != nil {
 		s.nativeExchangeBeforeDevicePersist()
 	}
@@ -725,8 +737,8 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		"userId":              user.ID,
 		"orgId":               org,
 		"handoffExpected":     present,
-		"expiresAt":           expiresAt.Format(time.RFC3339),
-		"hardExpiresAt":       hardExpiresAt.Format(time.RFC3339),
+		"expiresAt":           time.Unix(dev.ExpiresAt, 0).UTC().Format(time.RFC3339),
+		"hardExpiresAt":       time.Unix(dev.HardExpiresAt, 0).UTC().Format(time.RFC3339),
 	})
 }
 
@@ -921,6 +933,12 @@ func (s *Server) withNativeSetupAuth(nativeHandler, cookieHandler http.HandlerFu
 // recordRevokedNativeDevice persists a 100-day tombstone in root state.db for a revoked
 // native SSO device (dev.SSOIssuer != ""). Legacy paired devices need no tombstone.
 func (s *Server) recordRevokedNativeDevice(ctx context.Context, dev state.NativeDevice) error {
+	return s.recordEndedNativeDevice(ctx, dev, false)
+}
+
+// recordEndedNativeDevice is recordRevokedNativeDevice, naming whether only the sign-in
+// ended (state.RevokedNativeDevice.SignInAgain).
+func (s *Server) recordEndedNativeDevice(ctx context.Context, dev state.NativeDevice, signInAgain bool) error {
 	if dev.SSOIssuer == "" || dev.DeviceID == "" || dev.SecretHash == "" {
 		return nil
 	}
@@ -936,6 +954,8 @@ func (s *Server) recordRevokedNativeDevice(ctx context.Context, dev state.Native
 		UserID:     dev.UserID,
 		SecretHash: dev.SecretHash,
 		RowLive:    true,
+
+		SignInAgain: signInAgain,
 	}, time.Now().UTC())
 }
 
@@ -1015,11 +1035,11 @@ func (s *Server) revokeAllNativeSetupSessionsForUser(ctx context.Context, userID
 // revokeNativeDevicesForUser removes every native SSO device of userID satisfying match,
 // recording a 100-day tombstone for each before removing it from native_devices, and
 // invalidates any paired setup sessions after releasing pairingMu.
-func (s *Server) revokeNativeDevicesForUser(ctx context.Context, userID string, match func(state.NativeDevice) bool) (int, error) {
+func (s *Server) revokeNativeDevicesForUser(ctx context.Context, userID string, signInAgain bool, match func(state.NativeDevice) bool) (int, error) {
 	if !s.userHasStateDB(userID) {
 		return 0, nil
 	}
-	removedIDs, err := s.revokeNativeDevicesLocked(ctx, userID, match)
+	removedIDs, err := s.revokeNativeDevicesLocked(ctx, userID, signInAgain, match)
 	if len(removedIDs) > 0 {
 		if serr := s.revokeNativeSetupSessionsForDevices(ctx, userID, removedIDs...); serr != nil && err == nil {
 			err = serr
@@ -1028,7 +1048,7 @@ func (s *Server) revokeNativeDevicesForUser(ctx context.Context, userID string, 
 	return len(removedIDs), err
 }
 
-func (s *Server) revokeNativeDevicesLocked(ctx context.Context, userID string, match func(state.NativeDevice) bool) ([]string, error) {
+func (s *Server) revokeNativeDevicesLocked(ctx context.Context, userID string, signInAgain bool, match func(state.NativeDevice) bool) ([]string, error) {
 	s.pairingMu.Lock()
 	defer s.pairingMu.Unlock()
 	release, err := s.holdUserPairing(ctx, userID)
@@ -1049,7 +1069,7 @@ func (s *Server) revokeNativeDevicesLocked(ctx context.Context, userID string, m
 			if dev.UserID == "" {
 				dev.UserID = userID
 			}
-			if err := s.recordRevokedNativeDevice(ctx, dev); err != nil {
+			if err := s.recordEndedNativeDevice(ctx, dev, signInAgain); err != nil {
 				return err
 			}
 			if _, err := s.removeRevokedNativeDevice(ctx, store, dev); err != nil {
@@ -1076,7 +1096,7 @@ func (s *Server) userHasStateDB(userID string) bool {
 }
 
 // revokeAllNativeSSODevices revokes every native SSO device across all accounts when SSO
-// settings change or SSO is disabled.
+// settings change or SSO is disabled. Nobody lost their access: the apps ask for a sign-in.
 func (s *Server) revokeAllNativeSSODevices(ctx context.Context) error {
 	if s.users == nil {
 		return nil
@@ -1086,7 +1106,7 @@ func (s *Server) revokeAllNativeSSODevices(ctx context.Context) error {
 		return err
 	}
 	for _, u := range all {
-		if _, err := s.revokeNativeDevicesForUser(ctx, u.ID, func(dev state.NativeDevice) bool {
+		if _, err := s.revokeNativeDevicesForUser(ctx, u.ID, true, func(dev state.NativeDevice) bool {
 			return dev.SSOIssuer != ""
 		}); err != nil {
 			return err

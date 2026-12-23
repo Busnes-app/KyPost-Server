@@ -283,6 +283,11 @@ func column(ctx context.Context, db *sql.DB, query string, each func(string)) er
 }
 
 func (r *RestoredDatabase) inspectStores(ctx context.Context, report *RestoreReport) error {
+	// Opening the address ledger compares its schema: a damaged one is refused here, not
+	// after the first fences.
+	if _, err := r.Life.NativeRestoreMailboxes(r.StateDir); err != nil {
+		return fmt.Errorf("nothing was changed: the address ledger cannot be used: %w", err)
+	}
 	err := r.each(tenancy.Kind, func(_ dbbackend.Store, db *sql.DB) (err error) {
 		report.RestoredLosses, err = tenancy.ReadRestoredLosses(ctx, db, time.Now(), func(mailbox string) (string, error) {
 			a, ok, err := r.Life.NativeMailboxAssignment(mailbox)

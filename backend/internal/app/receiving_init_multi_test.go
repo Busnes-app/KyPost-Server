@@ -357,11 +357,11 @@ func receivingStartsKeepToTheRestoreMark(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mark, err := st.RestoreMark(t.Context())
+	id, mark, err := st.RestoreMark(t.Context())
 	if err != nil || mark == 0 {
 		t.Fatal("the servers left no mark:", mark, err)
 	}
-	if err := g.objects.SetRestoreMark(t.Context(), mark+600); err != nil {
+	if err := g.objects.SetRestoreMark(t.Context(), id, mark+600); err != nil {
 		t.Fatal(err)
 	}
 	for name, f := range forms {

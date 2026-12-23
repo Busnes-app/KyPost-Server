@@ -232,6 +232,7 @@ var (
 	errMailUnauthorized   = errors.New("unauthorized")
 	errMailDeviceRevoked  = errors.New("device_revoked")
 	errMailSessionExpired = errors.New("session_expired")
+	errMailOrgNotActive   = errors.New("org_not_active")
 )
 
 // mailAdmissionError keeps the administrator refusal distinct (403, see
@@ -736,6 +737,9 @@ func (s *Server) resolveMailAuthContext(r *http.Request) (AuthContext, error) {
 		if retryAfter == retryAfterSessionExpired {
 			return AuthContext{}, errMailSessionExpired
 		}
+		if retryAfter == retryAfterOrgNotActive {
+			return AuthContext{}, errMailOrgNotActive
+		}
 		if retryAfter > 0 {
 			return AuthContext{}, &mailLockedOutError{retryAfter: retryAfter}
 		}
@@ -746,6 +750,9 @@ func (s *Server) resolveMailAuthContext(r *http.Request) (AuthContext, error) {
 		return AuthContext{}, &mailLockedOutError{retryAfter: kdfMaxQueueWait(), kdfBusy: true}
 	}
 	if !ok {
+		if org != "" { // stopped since the check above
+			return AuthContext{}, errMailOrgNotActive
+		}
 		return AuthContext{}, errMailUnauthorized
 	}
 	if _, _, err := s.nativeMailAssignment(r.Context(), userID); err != nil {
