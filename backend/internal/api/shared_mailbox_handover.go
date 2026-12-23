@@ -179,7 +179,7 @@ func (s *Server) auditHandOver(box, outcome string, h handOver) error {
 	if err := s.backup.Audit(handOverAudit, "system", "mailbox:"+box, outcome, map[string]any{"id": h.ID, "from": h.From, "to": h.To}); err != nil {
 		return err
 	}
-	s.logger.Info("native mailbox change", "actor", "system", "action", "hand_over", "target", box, "from", h.From, "to", h.To, "result", outcome)
+	s.logger.Info("native mailbox change", "actor", "system", "action", "hand_over", "target", box, "src", h.From, "dst", h.To, "result", outcome)
 	return nil
 }
 
