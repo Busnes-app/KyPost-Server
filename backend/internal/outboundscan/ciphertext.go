@@ -31,6 +31,10 @@ var ciphertextParts = [2]map[string][]string{
 	},
 }
 
+// boundaries are the only separators, since a message shows its own: random hex behind the
+// name each app gives it (web, Android and Apple; Linux).
+var boundaries = regexp.MustCompile(`^(kypost-pgp-boundary-[0-9a-f]{24}|=_kypost_[0-9a-f]{32}_=)$`)
+
 // armorVersion is the one line an armor may carry before its data: the library's name.
 var armorVersion = regexp.MustCompile(`^Version: (BCPG|GopenPGP|OpenPGP\.js) v?[0-9][0-9A-Za-z.-]{0,15}$`)
 
@@ -55,7 +59,7 @@ func OnlyCiphertext(raw []byte, more ...string) bool {
 		}
 	}
 	_, params, err := mime.ParseMediaType(message.Header.Get("Content-Type"))
-	if err != nil || len(params) != 2 { // protocol and boundary, which encrypted needs
+	if err != nil || len(params) != 2 || !boundaries.MatchString(params["boundary"]) { // and protocol, which encrypted needs
 		return false
 	}
 	parts := multipart.NewReader(message.Body, params["boundary"])

@@ -268,6 +268,9 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 			if len(recipients) == 0 || raw == "" {
 				continue
 			}
+			if s.multiTenant() {
+				raw = string(outboundscan.WithoutNames([]byte(raw)))
+			}
 			if err := validateDeliveryFrom(raw, from); err != nil {
 				http.Error(w, fmt.Sprintf("delivery %d: %s", i, err), http.StatusForbidden)
 				return
@@ -281,6 +284,10 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 			}
 			deliveries = append(deliveries, mailbox.OutboundDelivery{Recipients: recipients, Raw: []byte(raw)})
 		}
+		if s.multiTenant() {
+			req.SentCopy, req.DraftCopy = string(outboundscan.WithoutNames([]byte(req.SentCopy))), string(outboundscan.WithoutNames([]byte(req.DraftCopy)))
+			keptSent = string(outboundscan.WithoutNames([]byte(keptSent)))
+		}
 		for _, kept := range []string{strings.TrimSpace(keptSent), strings.TrimSpace(req.DraftCopy)} {
 			if !masked || kept == "" {
 				continue
@@ -289,6 +296,20 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": maskedCopyMessage, "code": "masked_sender_signed"})
 				return
 			}
+		}
+		if err := s.requireMemberEncryption(r.Context(), u.ID, "send-pgp", deliveries); refuseMemberEncryption(w, err, false) {
+			return
+		}
+		storedSent, storedDraft := "", ""
+		if draft, want := sentCopyDraft(req); want {
+			storedSent = string(draft.Raw)
+		}
+		if !req.sendAt.IsZero() {
+			storedDraft = strings.TrimSpace(req.DraftCopy)
+		}
+		if !s.savedCopySealed("send-pgp", storedSent, storedDraft) {
+			writeEncryptionRequired(w, savedCopyReadableMessage, []string{}, false)
+			return
 		}
 		var sent []byte
 		warning := ""

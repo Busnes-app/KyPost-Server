@@ -135,9 +135,14 @@ func TestSuiteHealthReportsUnreadableRecipients(t *testing.T) {
 	status("ok")
 	srv.markRecipientKeysUnread(errors.New("a@example.test: damaged"))
 	status("degraded")
-	old := time.Now().Add(-recipientKeysUnreadFor - time.Minute).Unix()
-	if err := srv.globalStore.SetSetting(recipientKeysUnreadSetting, strconv.FormatInt(old, 10)); err != nil {
-		t.Fatal(err)
+	stored := func(ago time.Duration, want string) {
+		t.Helper()
+		if err := srv.globalStore.SetSetting(recipientKeysUnreadSetting, strconv.FormatInt(time.Now().Add(-ago).Unix(), 10)); err != nil {
+			t.Fatal(err)
+		}
+		status(want)
 	}
-	status("ok")
+	// A failure 59 seconds after the stored one isn't stored, and shows for 15 minutes too.
+	stored(15*time.Minute+50*time.Second, "degraded")
+	stored(17*time.Minute, "ok")
 }

@@ -120,13 +120,17 @@ func (e *unreadableAddress) Error() string { return e.err.Error() }
 func (e *unreadableAddress) Unwrap() error { return e.err }
 
 // recipientKeysFailed tells the monitor of every failure, and the log at most once a
-// minute for the same account and address, since a client asks again and again.
+// minute for the same account and address, since a client asks again and again. An account
+// has a few lines a minute for all addresses together, so invented ones can't fill the log.
 func (s *Server) recipientKeysFailed(userID string, err error) {
 	s.markRecipientKeysUnread(err)
 	var at *unreadableAddress
 	address := ""
 	if errors.As(err, &at) {
 		address = at.address
+	}
+	if ok, _ := s.keyErrorLogAccount.allow(userID); !ok {
+		return
 	}
 	if ok, _ := s.keyErrorLog.allow(userID + "\x00" + address); ok {
 		s.logger.Error("recipient keys could not be read", "user_id", userID, "error", err.Error())
@@ -148,12 +152,16 @@ func (s *Server) hostedRecipientKeys(w http.ResponseWriter, r *http.Request, sen
 	case err == nil:
 		return keys, true
 	case errors.Is(err, tenancy.ErrKeyLookupQuota):
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"code": "key_lookup_limit", "error": "Too many new addresses looked up today. Try again later."})
+		writeKeyLookupLimit(w)
 	default:
 		s.recipientKeysFailed(sender.ID, err)
 		writeUnavailable(w)
 	}
 	return nil, false
+}
+
+func writeKeyLookupLimit(w http.ResponseWriter) {
+	writeJSON(w, http.StatusTooManyRequests, map[string]string{"code": "key_lookup_limit", "error": "Too many new addresses looked up today. Try again later."})
 }
 
 func (s *Server) chargeKeyLookups(ctx context.Context, sender users.User, keys map[string]resolvedKey) error {

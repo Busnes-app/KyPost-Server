@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/mail"
+	"slices"
 	"strings"
 	"time"
 
@@ -396,10 +397,22 @@ func (s *Server) keyOwnerOf(ctx context.Context, asker, address string) (hosted 
 }
 
 // keyless reports whether address is hosted here and has no key of its own, so that no
-// contact, WKD or pinned key may stand in for it.
+// contact, WKD or pinned key may stand in for it. An address on a retired domain is served
+// elsewhere, whatever the ledger still keeps of it (as in internalAccounts).
 func (s *Server) keyless(ctx context.Context, address string) (bool, error) {
 	if parsed, err := mail.ParseAddress(address); err == nil {
 		address = parsed.Address
+	}
+	if s.ssoLifecycle != nil {
+		set, err := s.nativeDomains.ReadSet()
+		if err != nil {
+			s.markRecipientKeysUnread(err)
+			s.logger.Error("recipient key lookup could not read the mail domains", "error", err.Error())
+			return false, err
+		}
+		if slices.Contains(set.Retired, sso.AddressDomain(address)) {
+			return false, nil
+		}
 	}
 	hosted, owner, err := s.keyOwnerOf(ctx, "", address)
 	if err != nil {

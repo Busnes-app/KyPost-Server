@@ -66,6 +66,9 @@ type NativeOutbound struct {
 	SESConfigSet string
 	CellSigner   mailmsg.FeedbackSigner
 	Safety       *state.Store
+	// CheckEncryption is the hosted send rule, asked before anything is stored. Nil refuses
+	// every new job of an org-bound owner that ServerWritten doesn't except.
+	CheckEncryption func(context.Context, mailbox.OutboundJob) error
 	// LocalBlocked optionally overrides the default receiving-store sender-block
 	// lookup for same-cell native-to-native local delivery.
 	LocalBlocked func(ctx context.Context, recipient NativeAssignment, orgID, from string, raw []byte) (bool, error)
@@ -376,6 +379,12 @@ func DeviceAuthorityCurrent(u users.User, job mailbox.OutboundJob, device state.
 // queue holds current authority through both enqueue and the primary claim so
 // a worker cannot win the first attempt between the foreground's transactions.
 func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mailbox.OutboundJob, claimPrimary bool) (nativeOutboundClaim, error) {
+	// Before the fences below: it takes its own.
+	if s.CheckEncryption != nil && !job.ServerWritten() {
+		if err := s.CheckEncryption(ctx, job); err != nil {
+			return nativeOutboundClaim{}, err
+		}
+	}
 	scanErr := s.CheckSafety(ctx, mailboxID, id, job)
 	if scanErr != nil && !errors.Is(scanErr, outboundscan.ErrPending) {
 		return nativeOutboundClaim{}, scanErr
@@ -386,6 +395,9 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 	}
 	var claim nativeOutboundClaim
 	err := s.withAuthority(ctx, mailboxID, job.From, allRecipients, func(ctx context.Context, u users.User, a NativeAssignment, x NativeAddress, d DirectoryState, relay mailmsg.DomainRelay, relayErr error, localSet map[string]bool, box *mailbox.Store, key []byte, unproven error) error {
+		if u.OrgID != "" && s.CheckEncryption == nil && !job.ServerWritten() {
+			return ErrNativeProvisioning
+		}
 		external, err := s.checkExternal(ctx, u.OrgID, allRecipients)
 		if err != nil {
 			return err

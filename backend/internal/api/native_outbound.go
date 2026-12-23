@@ -24,6 +24,9 @@ func (s *Server) nativeOutbound() sso.NativeOutbound {
 	if s.multiTenant() {
 		a := s.sendAdmitter()
 		out.Admission = a.Admit
+		out.CheckEncryption = func(ctx context.Context, job mailbox.OutboundJob) error {
+			return s.requireMemberEncryption(ctx, "", "outbox", job.Deliveries)
+		}
 	}
 	if s.globalStore != nil {
 		out.Feedback = s.globalStore
@@ -53,6 +56,9 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 	first, sendErr := sender.Send(sendCtx, mailboxID, id, job)
 	if sso.Refused(sendErr) {
 		writeSafetyRefusal(w, sendErr)
+		return
+	}
+	if refuseMemberEncryption(w, sendErr, !enrollment) {
 		return
 	}
 	if errors.Is(sendErr, outboundscan.ErrPending) {

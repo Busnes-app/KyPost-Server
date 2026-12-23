@@ -42,13 +42,16 @@ var (
 // caller's AuthContext and is not a cross-user hop. Each needs a reason a reviewer can
 // check; adding one is not a way to green the scan.
 var orgAdmitExempt = map[string]string{
-	"keyOwnerOf":   "recipient keys across the whole cell, by owner decision of 23 Dec 2026: its callers use only the public key of one exact address",
-	"internalKeys": "the account keyOwnerOf found (above); only its public key is used",
+	"keyOwnerOf":              "recipient keys across the whole cell, by owner decision of 23 Dec 2026: its callers use only the public key of one exact address",
+	"internalKeys":            "the account keyOwnerOf found (above); only its public key is used",
+	"requireMemberEncryption": "the account keyOwnerOf found (above); only the IDs of its public keys are used",
 	// Authentication: the credential names the account, which becomes the caller.
 	"currentUser":                      orgExemptAuthN + " (the session's account; it sets AuthContext.OrgID)",
 	"mintSession":                      orgExemptAuthN + " (the session just minted for its account)",
-	"deviceAuthSnapshot":               orgExemptAuthN + " (the paired device's owner; refuses an org-less account in multi mode)",
+	"deviceAuthOnce":                   orgExemptAuthN + " (the paired device's owner; refuses an org-less account in multi mode)",
 	"checkRevokedNativeDevice":         orgExemptAuthN + " (the removed device's owner, once its secret was verified; it admits nothing, only names the reason)",
+	"purgeBlock":                       orgExemptWorker + " (the purge of the org or member itself)",
+	"recordPurgedDevices":              orgExemptWorker + " (the purge of the org or member itself)",
 	"removedDeviceRowThere":            orgExemptWorker + " (the hourly clean-up of removed devices' tombstones)",
 	"orgStoppedOrPaused":               orgExemptAuthN + " (the verified logout token's account, org-checked by logoutOrgStatus)",
 	"withMCPAuth":                      orgExemptAuthN + " (the agent token's account; sets OrgID)",
@@ -89,6 +92,7 @@ var orgAdmitExempt = map[string]string{
 	"sweepDeviceIndex":              orgExemptWorker,
 	"purgeLeft":                     orgExemptWorker + " (the purge's final check reads only its own org's snapshot)",
 	"rescanDeviceIndex":             orgExemptWorker,
+	"readLivePhones":                orgExemptWorker,
 	"rescanSubscriberIndex":         orgExemptWorker,
 	"resyncOOOCalendars":            orgExemptWorker,
 	"StartNativeProvisioning":       orgExemptWorker + " (the ledger's subjects)",

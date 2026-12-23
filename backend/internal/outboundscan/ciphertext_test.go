@@ -30,7 +30,8 @@ func TestOnlyCiphertext(t *testing.T) {
 		return strings.Replace(web, old, replacement, 1)
 	}
 	header := func(line string) string { return change("MIME-Version: 1.0\r\n", line+"\r\nMIME-Version: 1.0\r\n") }
-	// Written by the apps' own code: Android with Bouncy Castle, Apple with GopenPGP.
+	// Written by the apps' own code: Android with Bouncy Castle, Apple with GopenPGP, Linux
+	// with its PgpMimeWriter around Apple's ciphertext.
 	app := func(name string) string {
 		t.Helper()
 		b, err := os.ReadFile("../../../testdata/" + name)
@@ -39,7 +40,8 @@ func TestOnlyCiphertext(t *testing.T) {
 		}
 		return string(b)
 	}
-	android, apple := app("pgp-mime-android.eml"), app("pgp-mime-apple.eml")
+	android, apple, linux := app("pgp-mime-android.eml"), app("pgp-mime-apple.eml"), app("pgp-mime-linux.eml")
+	separator := func(with string) string { return strings.ReplaceAll(web, boundary[2:], with) }
 	if !strings.Contains(android, "\nVersion: BCPG v") {
 		t.Error("the Android sample isn't Bouncy Castle's")
 	}
@@ -47,6 +49,7 @@ func TestOnlyCiphertext(t *testing.T) {
 		"web":                  web,
 		"Android":              android,
 		"Apple":                apple,
+		"Linux":                linux,
 		"Linux writes no line": change(preamble, ""),
 		"threaded, with Cc":    header("Cc: c@outside.test\r\nIn-Reply-To: <1@x.test>\r\nReferences: <0@x.test>\r\n <1@x.test>"),
 		"Android's library":    change(begin, begin+"Version: BCPG v1.78.1\r\n"),
@@ -84,6 +87,11 @@ func TestOnlyCiphertext(t *testing.T) {
 		"text around the ciphertext": change(begin, "text\r\n"+begin),
 		"a comment in the armor":     change(begin, begin+"Comment: text\r\n"),
 		"text as the version":        change(begin, begin+"Version: text\r\n"),
+		"text as the separator":      separator("text"),
+		"text in the separator":      separator("kypost-pgp-boundary-text07070707070707070707"),
+		"text behind the separator":  separator(boundary[2:] + "text"),
+		"text before the separator":  separator("text" + boundary[2:]),
+		"text in Linux's separator":  strings.ReplaceAll(linux, "=_kypost_", "=_text_"),
 		"a signed message":           change("multipart/encrypted; protocol=\"application/pgp-encrypted\"", "multipart/signed; protocol=\"application/pgp-signature\""),
 		"plain mail":                 "From: me@local.test\r\nTo: you@outside.test\r\n\r\ntext\r\n",
 	} {

@@ -225,6 +225,7 @@ func TestRunServerLocalPreSortVisibleBeforeAndAfterDaemon(t *testing.T) {
 			if tc.hosted {
 				t.Setenv("KYPOST_SEND_EXTERNAL_DOMAINS", "")
 				sender.Orgs = orgGate
+				sender.CheckEncryption = func(context.Context, mailbox.OutboundJob) error { return nil }
 				sender.Admission = func(context.Context, string, users.User, []string, config.SendQuota, time.Time) (time.Duration, error) {
 					return 0, nil
 				}

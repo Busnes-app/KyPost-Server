@@ -60,7 +60,7 @@ import (
 
 // Server holds the HTTP surface and its process-wide state.
 //
-// LOCK ORDER: orgsReadRun before encPolicyMu before cfgMu before pairingMu before sessMu before userMu before ollamaMu before serverMu before
+// LOCK ORDER: livePhonesMu before orgsReadRun before encPolicyMu before cfgMu before pairingMu before sessMu before userMu before ollamaMu before serverMu before
 // pinProbeMu before linuxClientMu before backupDrainMu before stepUpMu before exportMu before importPublishMu before importMu before nameCheckMu before orgsReadMu. Never the reverse.
 // The sso-lifecycle file lock (sso.LifecycleStore) ranks before all of them and
 // is not modelled by lockRank or TestLockOrderIsRespected: hold no Server mutex
@@ -277,8 +277,9 @@ type Server struct {
 	accountWriteLimiter *keyedLimiter
 	// keysUnreadMarked is when this process last stored the recipient key alert.
 	keysUnreadMarked atomic.Int64
-	// keyErrorLog spaces the log lines about recipient keys that can't be read.
-	keyErrorLog *keyedLimiter
+	// keyErrorLogAccount and keyErrorLog space the log lines about recipient keys that can't
+	// be read: per account, and per account and address.
+	keyErrorLogAccount, keyErrorLog *keyedLimiter
 	// peopleLimiter meters GET /api/suite/people per account (autocomplete).
 	peopleLimiter *keyedLimiter
 	// kydriveLimiter meters every /api/kydrive route per account.
@@ -467,6 +468,9 @@ type Server struct {
 	// account's SQLite store, and an unauthenticated caller can force a cache
 	// miss on every request just by varying the device id.
 	deviceRescan *keyedLimiter
+	// livePhones' present or last search, guarded by livePhonesMu.
+	livePhonesMu   sync.Mutex
+	livePhonesScan *phoneScan
 
 	// wkdStore is the single instance-level WKD domain-claim store, injected
 	// once at construction (NewServer) and shared with the poller process —
@@ -651,6 +655,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		forwardConfirmLimiter:    newKeyedLimiter(10, 0.5),
 		sesLimiter:               newKeyedLimiter(sesRateBurst, sesRateRefillPerSec),
 		accountWriteLimiter:      newKeyedLimiter(accountWriteBurst, accountWriteRefillPerSec),
+		keyErrorLogAccount:       newKeyedLimiter(5, 5.0/60),
 		keyErrorLog:              newKeyedLimiter(1, 1.0/60),
 		peopleLimiter:            newKeyedLimiter(30, 2),
 		kydriveLimiter:           newKeyedLimiter(kydriveBurst, kydriveRefillPerSec),
