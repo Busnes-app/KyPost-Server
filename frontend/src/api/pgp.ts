@@ -432,6 +432,8 @@ export type ResolvedRecipientKey = {
   fingerprint?: string;
   tier: PGPRecipientTier;
   usable: boolean;
+  /** Contacts holds a confirmed key that can't be used now. Ask before anything readable goes out. */
+  brokenKey?: boolean;
 };
 
 /** Resolves recipients to actual public keys, running the server's discovery ladder. */
@@ -493,7 +495,7 @@ export function recipientKey(
     const key = usable.find((k) => !signs || signs.has(k.version));
     if (!key) {
       if (usable.length > 0) throw new Error(`Your signing key doesn't match the key saved for ${address}. Turn off Sign, or add a matching key in Security.`);
-      return { address, tier: "none", usable: false };
+      return { address, tier: "none", usable: false, ...(keys.some((k) => k.confirmed) ? { brokenKey: true } : {}) };
     }
     if (usable.some((k) => k.version === key.version && k.fingerprint !== key.fingerprint)) {
       throw new Error(`Contacts holds more than one key for ${address}. Keep the right one there, then send again.`);

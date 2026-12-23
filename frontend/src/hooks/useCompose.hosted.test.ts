@@ -17,10 +17,11 @@ vi.mock("../api/client", () => ({
   mailboxHeaders: () => ({})
 }));
 
-type Key = { address: string; usable: boolean; tier: string; publicKey?: string; selectedCapability?: string };
+type Key = { address: string; usable: boolean; brokenKey?: boolean; tier: string; publicKey?: string; selectedCapability?: string };
 const keyless = new Set<string>();
+const broken = new Set<string>();
 const keysFor = async (addresses: string[]): Promise<{ results: Key[] }> => ({
-  results: addresses.map((address) => (keyless.has(address) ? { address, usable: false, tier: "none" } : { address, usable: true, tier: "verified", publicKey: `key of ${address}`, selectedCapability: "pq" }))
+  results: addresses.map((address) => (broken.has(address) ? { address, usable: false, tier: "none", brokenKey: true } : keyless.has(address) ? { address, usable: false, tier: "none" } : { address, usable: true, tier: "verified", publicKey: `key of ${address}`, selectedCapability: "pq" }))
 });
 const resolveHostedRecipients = vi.fn(keysFor);
 const resolveRecipientKeys = vi.fn(keysFor);
@@ -62,7 +63,7 @@ vi.mock("../lib/pgpClient", () => ({
     groups.map((g) => ({ recipients: g.recipients, ciphertext: shown("sealed", e, ` keys:${g.publicKeys} signed:${sign}`) })),
   buildSignedDelivery: async (e: Envelope, _t: string, _b: string, recipients: string[]) => ({ recipients, ciphertext: shown("readable", e) }),
   buildEncryptedSentCopy: (...args: unknown[]) => buildEncryptedSentCopy(...args),
-  buildEncryptedDraft: async () => "draft-ciphertext",
+  buildEncryptedDraft: async (e: Envelope & { bcc?: string[] }) => `draft To:${e.to} Cc:${e.cc} Bcc:${e.bcc}`,
   unlockedMaterialGeneration: async () => 1,
   encryptedAttachmentBudget: (copies: number) => budget(copies),
   sealToSelf: async () => "sealed",
@@ -80,6 +81,7 @@ afterEach(() => {
   resolveHostedRecipients.mockReset().mockImplementation(keysFor);
   budget.mockReset().mockReturnValue(1 << 20);
   keyless.clear();
+  broken.clear();
   session.clientProtected = true;
   window.sessionStorage.clear();
 });
@@ -202,6 +204,65 @@ describe("hosted compose", () => {
     const outside = await compose({ to: ["out@far.test"], ...options });
     await act(() => outside.current.sendComposeEmail());
     expect(postJSON).toHaveBeenCalledWith("/api/mail/send", expect.objectContaining({ encrypt: false, sign: false, allowPickupFallback: false }));
+  });
+
+  it.each(["readable copy", "one-time link"])("asks before a %s goes to someone whose confirmed key can't be used", async (kind) => {
+    broken.add("old@far.test");
+    const result = await compose({ to: ["bob@example.com", "old@far.test"] });
+    if (kind === "one-time link") act(() => result.current.setComposeSendLinkForKeyless(true));
+    expect(result.current.composeCopies).toEqual({ encrypted: ["bob@example.com"], readable: [], broken: ["old@far.test"] });
+    // Pressing Send again is no answer.
+    for (let i = 0; i < 2; i++) await act(() => result.current.sendComposeEmail());
+    expect(result.current.composeError).toMatch(/key you confirmed for old@far\.test can't be used.*Nothing was sent/);
+    expect(sendClientEncryptedMail).not.toHaveBeenCalled();
+    expect(postJSON).not.toHaveBeenCalled();
+    act(() => result.current.sendWithoutBrokenKeys());
+    expect(result.current.composeCopies).toEqual({ encrypted: ["bob@example.com"], readable: ["old@far.test"] });
+    await act(() => result.current.sendComposeEmail());
+    expect(sent().deliveries.map((d) => d.ciphertext.split(" ")[0])).toEqual(kind === "readable copy" ? ["sealed", "readable"] : ["sealed"]);
+    expect(createSealedPickup).toHaveBeenCalledTimes(kind === "readable copy" ? 0 : 1);
+  });
+
+  it("asks again in the next message", async () => {
+    broken.add("old@far.test");
+    const result = await compose({ to: ["old@far.test"] });
+    act(() => result.current.sendWithoutBrokenKeys());
+    await act(() => result.current.sendComposeEmail());
+    expect(sendClientEncryptedMail).toHaveBeenCalledTimes(1);
+    act(() => result.current.openDraftInCompose({ from: "alice@example.com", sentTo: "old@far.test", cc: "", bcc: "", subject: "next", body: "<p>x</p>", mailbox: "", attachments: [] }));
+    await waitFor(() => expect(result.current.composeCopies?.broken).toEqual(["old@far.test"]));
+  });
+
+  it("splits an unsigned message: a draft for those without a key, the rest stays open", async () => {
+    keyless.add("out@far.test").add("b-out@far.test");
+    const result = await compose({ to: ["bob@example.com", "out@far.test"], cc: ["cc@example.com"], bcc: ["b-out@far.test"], sign: false });
+    expect(result.current.composeCannotMix && result.current.composeCanSplit).toBe(true);
+    await act(() => result.current.splitCompose());
+    expect(postJSON.mock.calls.map(([url, body]) => [url, body.to, body.pgpDraft])).toEqual([["/api/mail/draft", "out@far.test", "draft To:out@far.test Cc: Bcc:b-out@far.test"]]);
+    expect([result.current.composeTo, result.current.composeCc, result.current.composeBcc].map((f) => f.tokens.map((t) => t.email))).toEqual([["bob@example.com"], ["cc@example.com"], []]);
+    expect(result.current.composeSuccess).toContain("The message for out@far.test, b-out@far.test is in Drafts");
+    expect(result.current.composeSubject).toBe("plans");
+    await waitFor(() => expect(result.current.composeCopies?.readable).toEqual([]));
+    expect(result.current.composeCannotMix).toBe(false);
+    expect(sendClientEncryptedMail).not.toHaveBeenCalled();
+  });
+
+  it("changes nothing when the draft can't be saved, and offers no split that would leave a To empty", async () => {
+    keyless.add("out@far.test");
+    const failing = await compose({ to: ["bob@example.com", "out@far.test"], sign: false });
+    postJSON.mockRejectedValue(new Error("full"));
+    await act(() => failing.current.splitCompose());
+    expect(failing.current.composeTo.tokens.map((t) => t.email)).toEqual(["bob@example.com", "out@far.test"]);
+    expect(failing.current.composeError).toContain("Draft not saved: full");
+    cleanup();
+    keyless.add("b1@far.test").add("b2@far.test");
+    const hidden = await compose({ to: ["bob@example.com"], bcc: ["b1@far.test", "b2@far.test"], sign: false });
+    expect([hidden.current.composeCannotMix, hidden.current.composeCanSplit]).toEqual([true, false]);
+    cleanup();
+    postJSON.mockReset().mockResolvedValue({});
+    const moved = await compose({ to: ["out@far.test"], cc: ["bob@example.com"], sign: false });
+    await act(() => moved.current.splitCompose());
+    expect([moved.current.composeTo, moved.current.composeCc].map((f) => f.tokens.map((t) => t.email))).toEqual([["bob@example.com"], []]);
   });
 
   it("offers a one-time link instead of the readable copy, only to those without a key", async () => {

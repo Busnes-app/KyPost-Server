@@ -45,6 +45,15 @@ describe("recipientKey", () => {
     expect(() => recipientKey("a@x.test", server, keys)).toThrow(why);
   });
 
+  it("tells a confirmed key that can't be used from no key", () => {
+    const broken = (...keys: SavedKey[]) => recipientKey("a@x.test", undefined, keys).brokenKey;
+    expect(broken(key(4, "O4", { encrypts: false }))).toBe(true);
+    expect(broken(key(6, "O6", { encrypts: false }), key(4, "O4", { confirmed: false }))).toBe(true);
+    expect(broken(key(6, "O6", { encrypts: false }), key(4, "O4"))).toBeUndefined();
+    expect(broken(key(4, "O4", { encrypts: false, confirmed: false }))).toBeUndefined();
+    expect(broken()).toBeUndefined();
+  });
+
   it("never turns a key we can't sign for into a readable copy", () => {
     expect(() => recipientKey("a@x.test", undefined, [key(6, "O6")], new Set([4]))).toThrow(/signing key/);
     expect(recipientKey("a@x.test", undefined, [key(6, "O6"), key(4, "O4")], new Set([4])).publicKey).toBe("key O4");

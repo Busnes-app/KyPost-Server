@@ -1693,8 +1693,8 @@ received until P6; outside v6 publication remains P5.
 
 There is no Encrypt switch (`nativeOnly` on `/api/auth/me` says the server is hosted).
 Whoever has a key gets an encrypted copy. Everyone else gets a readable, signed one, which
-the server can read while delivering it. Compose says so before Send: "Encrypted for 2
-people. Readable copy for: name@example.com." If a readable copy would go to someone it
+the server can read while delivering it. Compose names everyone by what they get before
+Send: "Encrypted for: anna@example.com. Readable copy for: name@example.net." If a readable copy would go to someone it
 hasn't named yet, Send stops once and names them.
 
 - **Keys** (`resolveHostedRecipients`, `recipientKey`): `check` marks addresses on the
@@ -1702,6 +1702,9 @@ hasn't named yet, Send stops once and names them.
   Contacts can't replace that answer, only stop the send: when it differs, or when the
   server has no key any more. If only the v6 key is new, the confirmed v4 key stays in use.
   Outside addresses get an encrypted copy only with a confirmed key in Contacts.
+- **A confirmed key that can't be used** (expired, revoked, damaged; `brokenKey`) is not "no
+  key" either. Compose asks: get the new key, or go on without it. Only that answer, given
+  for this message, sends a readable copy or a one-time link. Pressing Send again doesn't.
 - **Unknown is not "no key":** if a lookup fails or leaves someone out, nothing is sent.
 - **Copies:** one encrypted copy for To and Cc per key type, one for each Bcc; one readable
   copy for To and Cc, one for each Bcc. All go in one `/api/mail/send-pgp` request. Each
@@ -1709,6 +1712,9 @@ hasn't named yet, Send stops once and names them.
   a held draft count towards the size limit; past it compose points to KyDrive.
 - **Unsigned:** `send-pgp` takes no unsigned readable copy, so without a signature (always so
   from a masked address) a message goes to people with keys or to people without, not both.
+  Compose names those without, says why it isn't signed and what helps, and offers **Split
+  into two messages**: a draft for them, while the window keeps the others. It isn't offered
+  when one of the two would have nobody in To. Nothing is sent by it.
 - **`encryption_required`:** someone got or changed a key since the lookup. Compose looks again
   and sends once more, then keeps the message and says so.
 - **One-time links** are offered instead of the readable copy, never to someone with a key.

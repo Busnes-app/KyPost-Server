@@ -257,7 +257,7 @@ export type SavedKey = {
   capability: "pq" | "v6" | "v4";
   /** A person confirmed it. */
   confirmed: boolean;
-  /** It can encrypt now. */
+  /** It can encrypt now: not expired, revoked or damaged. */
   encrypts: boolean;
 };
 
@@ -292,19 +292,25 @@ export async function signingVersionsNow(): Promise<Set<number>> {
 export async function savedKeys(addresses: string[]): Promise<Map<string, SavedKey[]>> {
   const out = new Map<string, SavedKey[]>();
   if (!privateContacts()) return out;
+  await pgpEngine(); // an engine that can't load says nothing about a key
   return withBook(async rows => {
     for (const address of addresses.map(a => a.trim().toLowerCase())) {
       const keys: SavedKey[] = [];
       for (const row of rows.filter(r => r.emails?.some(e => e.value.trim().toLowerCase() === address))) {
-        const confirmed = await confirmedKeys(row);
-        for (const publicKey of [row.pgpKeyV6, row.pgpKey]) {
+        for (const [publicKey, pin, verified, version] of [
+          [row.pgpKeyV6, row.pgpKeyV6Fingerprint, row.pgpKeyV6Verified, 6],
+          [row.pgpKey, row.pgpKeyFingerprint, row.pgpKeyVerified, 4],
+        ] as const) {
           if (!publicKey) continue;
-          const info = await publicInfo(publicKey);
-          keys.push({
-            publicKey, fingerprint: info.fingerprint, version: info.version, capability: capability(info),
-            confirmed: confirmed.some(k => k.info.fingerprint === info.fingerprint),
-            encrypts: Boolean(info.encryptionAlgorithm) && (!info.expires || info.expires * 1000 > Date.now())
-          });
+          const info = await publicInfo(publicKey).catch(() => null);
+          // Damaged, or not the key that was confirmed. It still says that a key was.
+          const damaged = !info || (verified && info.fingerprint !== pin) || (version === 6 && info.version !== 6);
+          keys.push(damaged
+            ? { publicKey, fingerprint: pin ?? "", version, capability: version === 6 ? "v6" : "v4", confirmed: Boolean(verified), encrypts: false }
+            : {
+              publicKey, fingerprint: info.fingerprint, version: info.version, capability: capability(info), confirmed: Boolean(verified),
+              encrypts: Boolean(info.encryptionAlgorithm) && (!info.expires || info.expires * 1000 > Date.now())
+            });
         }
       }
       if (keys.length) out.set(address, keys);

@@ -29,11 +29,19 @@ try {
       await field.press('Enter');
     };
     await add('To', input.To);
-    await expect(compose.getByText('Encrypted for 1 person.', { exact: true })).toBeVisible();
+    await expect(compose.getByText(`Encrypted for: ${input.To}.`, { exact: true })).toBeVisible();
     await add('To', input.Outside);
     await add('Bcc', input.Bcc);
-    const note = compose.getByText(`Encrypted for 2 people. Readable copy for: ${input.Outside}.`);
-    await expect(note).toBeVisible();
+    // The key is still locked, so Sign is off: said before Send, with both ways out.
+    const cannotMix = compose.getByText(`These people can't get the same message: ${input.Outside}.`);
+    await expect(cannotMix).toBeVisible();
+    await expect(cannotMix).toContainText('turn on Sign');
+    await expect(compose.getByRole('button', { name: 'Split into two messages', exact: true })).toBeVisible();
+    if (input.Shots) {
+      await mkdir(input.Shots, { recursive: true });
+      await page.screenshot({ path: join(input.Shots, `hosted-compose-split-${width}-${colorScheme}.png`) });
+    }
+    const note = compose.getByText(`Encrypted for: ${input.To}, ${input.Bcc}. Readable copy for: ${input.Outside}.`);
     await compose.getByPlaceholder('Subject', { exact: true }).fill('Saturday');
     await compose.locator('.ql-editor').fill('Meet at the old mill.');
     const sign = compose.getByRole('checkbox', { name: 'Sign', exact: true });

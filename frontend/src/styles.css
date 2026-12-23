@@ -3567,6 +3567,10 @@ pre {
   margin: 0;
 }
 
+.compose-copies-action > button {
+  margin: 6px 16px 0;
+}
+
 .compose-pgp-warning {
   margin: 4px 16px 0;
   font-size: 0.82rem;

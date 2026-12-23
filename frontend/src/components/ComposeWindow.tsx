@@ -6,7 +6,7 @@ import { ScheduleDialog } from "./ScheduleDialog";
 import { SendHoldBar } from "./SendHoldBar";
 import { SessionMovedNotice } from "./SessionMovedNotice";
 import { useDialogOpen } from "../hooks/useDialogOpen";
-import type { CloseBlocked, Compose, ComposeCopies } from "../hooks/useCompose";
+import { brokenKeyText, cannotMixText, type CloseBlocked, type Compose, type ComposeCopies } from "../hooks/useCompose";
 import { useAuth } from "../auth";
 import { contactToToken } from "../lib/recipients";
 import { isClientProtected } from "../lib/pgpSession";
@@ -25,17 +25,17 @@ const CLOSE_BLOCKED: Record<CloseBlocked, string> = {
   kept: "This message isn't stored, because your earlier unsent draft is. Use Save Draft to keep it. If you close now, the text is lost."
 };
 
-/** On a hosted server: who gets an encrypted copy and who doesn't, said before Send. */
-function copiesNote(copies: ComposeCopies, linked: boolean): string {
-  if (copies.problem) return copies.problem;
-  const { encrypted, readable } = copies;
+/** On a hosted server: what each person gets, said before Send. */
+function copiesNote({ encrypted, readable, problem }: ComposeCopies, linked: boolean): string {
+  if (problem) return problem;
   const names = readable.join(", ");
-  const count = `Encrypted for ${encrypted.length} ${encrypted.length === 1 ? "person" : "people"}.`;
-  const first = encrypted.length > 0 ? count : "Not end-to-end encrypted.";
-  if (readable.length === 0) return first;
-  return linked
-    ? `${first} One-time link for: ${names}.`
-    : `${first} Readable copy for: ${names}. No encryption key is available for them, so ${APP_NAME}'s server can read that copy while delivering it.`;
+  const parts = encrypted.length > 0 ? [`Encrypted for: ${encrypted.join(", ")}.`] : readable.length > 0 ? ["Not end-to-end encrypted."] : [];
+  if (readable.length > 0) {
+    parts.push(linked
+      ? `One-time link for: ${names}.`
+      : `Readable copy for: ${names}. No encryption key is available for them, so ${APP_NAME}'s server can read that copy while delivering it.`);
+  }
+  return parts.join(" ");
 }
 
 /** The compose dialog. All state lives in useCompose, which App owns so pages can open it. */
@@ -46,7 +46,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
     composeTo, setComposeTo, composeCc, setComposeCc, composeBcc, setComposeBcc, addTokenToField,
     composeSubject, setComposeSubject, composeAttachments, removeComposeAttachment, handleAttachmentPick, composeFilesBlocked,
     composeEncrypt, setComposeEncrypt, setComposeEncryptOverridden, composeSign, composeFromMasked, setComposeSign, composeSignOverridden,
-    composeSendLinkForKeyless, setComposeSendLinkForKeyless, composeRecipientTiers, composeRecipientKeyWarning, composeQuantumWarning, composeHosted, composeCopies,
+    composeSendLinkForKeyless, setComposeSendLinkForKeyless, composeRecipientTiers, composeRecipientKeyWarning, composeQuantumWarning, composeHosted, composeCopies, composeCannotMix, composeCanSplit, splitCompose, sendWithoutBrokenKeys,
     composeUnlockOpen, setComposeUnlockOpen, composeSnapshotPending, restoreComposeSnapshot, settleSendAfterUnlock,
     quillEditorRef, attachmentInputRef,
     closeComposeWindow, closeComposeAnyway, trashComposeDraft, sendComposeEmail, saveComposeDraft, drive,
@@ -110,8 +110,21 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
               <div role="status">
                 {composeCopies && (composeCopies.problem || composeCopies.encrypted.length + composeCopies.readable.length > 0) ? (
                   <p className={composeCopies.problem || composeCopies.readable.length > 0 ? "compose-pgp-warning" : "compose-connection-hint"}>
-                    {copiesNote(composeCopies, composeSendLinkForKeyless)}
+                    {composeCannotMix === true ? cannotMixText(composeCopies.readable, composeFromMasked === true) : copiesNote(composeCopies, composeSendLinkForKeyless)}
                   </p>
+                ) : null}
+                {composeCannotMix === true && composeCanSplit === true ? (
+                  <div className="compose-copies-action">
+                    <button type="button" disabled={composeSending || composeSavingDraft} onClick={() => void splitCompose()}>Split into two messages</button>
+                  </div>
+                ) : null}
+                {composeCopies?.broken ? (
+                  <div className="compose-copies-action">
+                    <p className="compose-pgp-warning">{brokenKeyText(composeCopies.broken)}</p>
+                    <button type="button" disabled={composeSending || composeSavingDraft} onClick={sendWithoutBrokenKeys}>
+                      {composeSendLinkForKeyless ? "Send them a one-time link" : "Send them a readable copy"}
+                    </button>
+                  </div>
                 ) : null}
               </div>
             ) : null}

@@ -52,15 +52,31 @@ describe("ComposeWindow New meeting", () => {
       render(<ComposeWindow compose={fake({ ...compose, composeEncrypt: true, composeHosted: true, composeSendLinkForKeyless: false, ...fields })} mailboxes={[]} />);
       return document.body.textContent ?? "";
     };
-    expect(show({ composeCopies: { encrypted: ["a@x.test"], readable: [] } })).toContain("Encrypted for 1 person.");
+    expect(show({ composeCopies: { encrypted: ["a@x.test"], readable: [] } })).toContain("Encrypted for: a@x.test.");
     expect(screen.queryByRole("checkbox", { name: "Encrypt", hidden: true })).toBeNull();
     expect(screen.queryByRole("checkbox", { name: /One-time link/, hidden: true })).toBeNull();
     const mixed = { composeCopies: { encrypted: ["a@x.test", "b@x.test"], readable: ["c@y.test"] } };
-    expect(show(mixed)).toContain("Encrypted for 2 people. Readable copy for: c@y.test.");
+    expect(show(mixed)).toContain("Encrypted for: a@x.test, b@x.test. Readable copy for: c@y.test.");
     expect(screen.getByRole("checkbox", { name: /One-time link/, hidden: true })).toBeTruthy();
-    expect(show({ ...mixed, composeSendLinkForKeyless: true })).toContain("Encrypted for 2 people. One-time link for: c@y.test.");
+    expect(show({ ...mixed, composeSendLinkForKeyless: true })).toContain("Encrypted for: a@x.test, b@x.test. One-time link for: c@y.test.");
     expect(show({ composeCopies: { encrypted: [], readable: ["c@y.test"] } })).toContain("Not end-to-end encrypted. Readable copy for: c@y.test.");
     expect(show({ composeCopies: { encrypted: [], readable: [], problem: "Try again." } })).toContain("Try again.");
+    // A message that can't go to all of them: who, why, and the way out.
+    const splitCompose = vi.fn();
+    const stuck = show({ ...mixed, composeCannotMix: true, composeCanSplit: true, splitCompose });
+    expect(stuck).toContain("These people can't get the same message: c@y.test. Send it in two messages, or take them out. This message isn't signed because Sign is off");
+    expect(stuck).not.toContain("Readable copy for");
+    screen.getByRole("button", { name: "Split into two messages", hidden: true }).click();
+    expect(splitCompose).toHaveBeenCalledTimes(1);
+    expect(show({ ...mixed, composeCannotMix: true, composeCanSplit: false, composeFromMasked: true })).toContain("choose another From address");
+    expect(screen.queryByRole("button", { name: "Split into two messages", hidden: true })).toBeNull();
+    // A confirmed key that can't be used: a question, not a readable copy.
+    const sendWithoutBrokenKeys = vi.fn();
+    const asked = show({ composeCopies: { encrypted: ["a@x.test"], readable: [], broken: ["d@y.test"] }, sendWithoutBrokenKeys });
+    expect(asked).toContain("The key you confirmed for d@y.test can't be used");
+    expect(asked).not.toContain("Readable copy for");
+    screen.getByRole("button", { name: "Send them a readable copy", hidden: true }).click();
+    expect(sendWithoutBrokenKeys).toHaveBeenCalledTimes(1);
     show({ composeCopies: null, composeEncryptBlocked: "No key." });
     expect(screen.queryByRole("button", { name: "Turn off Encrypt" })).toBeNull();
   });

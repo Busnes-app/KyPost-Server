@@ -5,7 +5,7 @@ import { createGroup, deleteGroup, listGroups } from "../api/groups";
 import { lock, unlockWithArmoredKey } from "./keyVault";
 import { getPGPMessagePayload, checkPGPRecipients, resolveRecipientKeys } from "../api/pgp";
 import { exportBook, importBook } from "./contactFiles";
-import { setContactSession, openPhoto, localSigners, withBook, migrateWithoutMissingPhotos } from "./contactBook";
+import { savedKeys, setContactSession, openPhoto, localSigners, withBook, migrateWithoutMissingPhotos } from "./contactBook";
 import { wasmEngine } from "./pgpEngineWasm";
 import type { CachedKek } from "../ky-ui/keyring.js";
 
@@ -259,6 +259,24 @@ it("selects confirmed v6 or v4 according to signing material, including a v6-onl
   } finally {
     lock();
   }
+});
+
+it("still reports a confirmed key that is damaged or not the confirmed one, as unusable", async () => {
+  const email = "person@example.test";
+  const { armoredPublicKey } = await wasmEngine.generate([{ name: input.fn, email }], "v4");
+  snapshot.legacy = [{ ...input, uid: "one", createdAt: "", updatedAt: "", rev: 1, pgpKey: armoredPublicKey }];
+  const [row] = await listContacts();
+  const pin = row.pgpKeyFingerprint!;
+  const saved = async () => (await savedKeys([email])).get(email);
+  expect(await saved()).toMatchObject([{ fingerprint: pin, confirmed: false, encrypts: true }]);
+  await confirmContactPGPKey(row.uid, pin, { ssoSession: true, accountPassword: "" });
+  expect(await saved()).toMatchObject([{ fingerprint: pin, confirmed: true, encrypts: true }]);
+  // Stored contacts are checked when written, so the damage is made here.
+  const inspect = vi.spyOn(wasmEngine, "inspect").mockRejectedValue(new Error("damaged"));
+  expect(await saved()).toMatchObject([{ fingerprint: pin, confirmed: true, encrypts: false }]);
+  inspect.mockRestore();
+  await withBook(rows => { rows[0].pgpKeyFingerprint = "0000"; });
+  expect(await saved()).toMatchObject([{ confirmed: true, encrypts: false }]);
 });
 
 it.each([
