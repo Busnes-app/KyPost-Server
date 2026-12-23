@@ -201,7 +201,7 @@ func TestLongTransactionLeavesAFreshMark(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(`UPDATE kypost_catalog.commit_marks SET created = created - interval '2 hours'`); err != nil {
+	if _, err := tx.Exec(`UPDATE kypost_catalog.commit_marks SET created = created - interval '26 hours'`); err != nil {
 		t.Fatal(err)
 	}
 	interrupt(true, func() {
@@ -255,7 +255,7 @@ func TestPruneCommitMarks(t *testing.T) {
 	if _, err := root(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := catalog.Exec(`INSERT INTO kypost_catalog.commit_marks(id,created) SELECT gen_random_uuid(), now() - CASE WHEN g<=5001 THEN interval '61 minutes' ELSE interval '59 minutes' END FROM generate_series(1,5003) g`); err != nil {
+	if _, err := catalog.Exec(`INSERT INTO kypost_catalog.commit_marks(id,created) SELECT gen_random_uuid(), now() - CASE WHEN g<=5001 THEN interval '1501 minutes' ELSE interval '1499 minutes' END FROM generate_series(1,5003) g`); err != nil {
 		t.Fatal(err)
 	}
 	if err := PruneCommitMarks(t.Context()); err != nil {
