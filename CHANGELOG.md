@@ -19,9 +19,13 @@ version.
 
 ## Unreleased
 
+### Before you update
+
+- **Hosted servers with phone sign-in switched on cannot take this update one replica at a time.** This applies when `KY_ANDROID_ASSETLINKS_JSON` or `KY_APPLE_APP_ID` is set. A new replica refuses to start and names `SERVER_BASE_URL`, whose record now also says whether phone sign-in is on, and the old ones go on working. Stop every replica, run `kypost-server accept-replica-config` once with the new image, then start them. Without these settings nothing changes, and a rolling update works. From this version on, switching phone sign-in on for the first time or off again needs the same stop. Before going back to an older version, switch it off that way first. See [the steps](docs/E2E_PGP.md#hard-condition-for-switching-native-sign-in-on).
+
 ### Fixed
 
-- **Masked addresses have no key of their own to look up.** The same goes for the address of a shared mailbox. Mail to them is encrypted when it arrives, as before.
+- **Signing in on a phone no longer puts a hosted account back on the older encryption key.** A phone that has just signed in holds no mail keys yet, so new mail goes on using the post-quantum key until that phone gets them.
 - **Mail opens at once after the encryption setup.** On hosted servers the page could send a request every few milliseconds when setup had finished, until one failed, and then say that Mail was temporarily unavailable. It now asks once and waits for the answer.
 - **A phone that expired long ago no longer keeps a hosted account on the older encryption key.** New mail now uses the post-quantum key once every hosted phone that can currently be used is ready for it; phones at least an hour past their 14-day idle or 30-day limit no longer hold it back. A phone that signs in again with an older app shows that mail as not readable until the app is updated and encrypted mail is set up on it again. Self-hosted phones have no such limit and count as before.
 - **Encrypted mail from our own apps is no longer refused as if it had files.** With the outbound safety checks on, encrypted mail from the web, Android and Apple apps to outside recipients, and from new accounts to anyone, was answered with "files can't be attached". The check now knows the one explanatory line these apps write above the encrypted part. The fix is on the server; no app needs an update.
@@ -49,6 +53,7 @@ version.
 - **Provisioning two databases of one PostgreSQL cluster at once no longer fails (KyPost database redesign; not used at runtime yet).** `kypost-server shared-v2 provision` sets up roles that belong to the whole cluster. If another database's run changes the same role at that moment, it now rolls back and runs again, at most 10 times, instead of stopping with `tuple concurrently updated`.
 - **An organisation added after a backup reports its storage again after a restore.** In hosted (multi-tenant) mode such an organisation has no row in the restored database, so its usage reports counted from 1 again. KyIdentity ignored them as older than the ones it already had, and the organisation could store nothing new until the count caught up. The count now starts at the current time in milliseconds.
 - **A restore hold kept in the database can be seen and released.** On a hosted (table-mode) install the hold is a database row, but the status page and the release looked for a file, so they reported that there was no hold while sign-in and mail stayed closed. Both now look where the hold is kept, and so does `kypost-server restore status`, which stopped there because it wanted the accounts in a file. `apply-setup` and `setup-status` work on settings kept in files, so they now refuse such an install instead of missing its hold.
+- **Masked addresses have no key of their own to look up.** The same goes for the address of a shared mailbox. Mail to them is encrypted when it arrives, as before.
 
 ### Changed
 
