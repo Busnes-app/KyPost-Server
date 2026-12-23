@@ -134,6 +134,18 @@ func (f *copiesFixture) storeReadable(t *testing.T, name string, store func(raw 
 	}
 }
 
+// storeCopy stores raw in Sent as it is.
+func (f *copiesFixture) storeCopy(t *testing.T, name string, raw []byte) {
+	t.Helper()
+	f.unseal()
+	defer f.seal()
+	id, err := f.store.Append(t.Context(), "Sent", bytes.NewReader(raw), false)
+	if err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	f.raw[name], f.ids[name] = raw, id
+}
+
 func (f *copiesFixture) setKey(t *testing.T, id string) {
 	t.Helper()
 	key, err := pgpmailtest.GenerateIdentity("Alice", "alice@example.com")
@@ -395,8 +407,52 @@ func TestStoredCopiesLeaveSharedOnesAlone(t *testing.T) {
 	}
 }
 
+// Only a copy that is encrypted and nothing else is passed over as such. One that says it is,
+// but holds readable text or a broken encrypted part, is left alone and counted as unclear.
+func TestStoredCopiesDontTrustAnEncryptedLabel(t *testing.T) {
+	f := newCopiesFixture(t, true)
+	u, err := f.p.users.Get(f.uc.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := must1(pgpmail.EncryptStoredMIME(ownCopyRaw("x"), u.PGPPublicKey))
+	header, body, ok := bytes.Cut(good, []byte("\r\n\r\n"))
+	if !ok {
+		t.Fatal("no header end")
+	}
+	join := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
+	broken := bytes.Replace(body, []byte("-----BEGIN PGP MESSAGE-----"), []byte("-----BEGIN PGP MESSAGE-----\r\n\r\nAAAA"), 1)
+	unclear := 0
+	for name, raw := range map[string][]byte{
+		"encrypted":             good,
+		"text before":           join(header, []byte("\r\n\r\nreadable text\r\n"), body),
+		"text before, broken":   join(header, []byte("\r\n\r\nreadable text\r\n"), broken),
+		"broken":                join(header, []byte("\r\n\r\n"), broken),
+		"text after":            join(good, []byte("\r\nreadable text\r\n")),
+		"only the content type": []byte("Subject: s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nreadable text\r\n--b--\r\n"),
+	} {
+		f.storeCopy(t, name, raw)
+		if name != "encrypted" {
+			unclear++
+		}
+	}
+	f.pass(t)
+	for name, want := range f.raw {
+		if name == "sent" || name == "draft" || name == "archived" {
+			continue
+		}
+		m := f.rows(t)[f.ids[name]]
+		if raw, err := f.store.Raw(t.Context(), m.Folder, m.ID); err != nil || !bytes.Equal(raw, want) {
+			t.Errorf("%s was changed (%v)", name, err)
+		}
+	}
+	if c := f.counts(t); c != (storedCopyCounts{Readable: 3, Sealed: 3, Unclear: unclear}) {
+		t.Fatalf("counts %+v, want %d unclear", c, unclear)
+	}
+}
+
 // What happens to a message while it is being sealed wins, and a pass that stops at any step
-// leaves the readable original or the sealed copy, and one original at most.
+// leaves the readable original or the sealed copy.
 func TestStoredCopiesInterrupted(t *testing.T) {
 	stopped := errors.New("stopped here")
 	for name, c := range map[string]struct {
@@ -481,7 +537,7 @@ func TestStoredCopiesCheckWhatTheyStore(t *testing.T) {
 	}
 }
 
-// Two replicas on the same mailbox at once seal every copy once and keep one original each.
+// Two replicas on the same mailbox at once: every copy is sealed, and its original is kept.
 func TestStoredCopiesByTwoReplicas(t *testing.T) {
 	f := newCopiesFixture(t, true)
 	var wg sync.WaitGroup
@@ -497,8 +553,8 @@ func TestStoredCopiesByTwoReplicas(t *testing.T) {
 	}
 	f.sealed(t, "both", "sent", "draft", "archived")
 	for _, name := range []string{"sent", "draft", "archived"} {
-		if n := f.originals(name); n != 1 {
-			t.Errorf("%s: %d originals", name, n)
+		if got, err := f.store.DeletedOriginal(t.Context(), f.ids[name]); err != nil || !bytes.Equal(got, f.raw[name]) {
+			t.Errorf("%s: original %q (%v)", name, got, err)
 		}
 	}
 }

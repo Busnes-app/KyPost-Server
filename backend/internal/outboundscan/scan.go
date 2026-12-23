@@ -184,6 +184,10 @@ func cutNewline(b []byte) ([]byte, bool) {
 	return bytes.CutPrefix(bytes.TrimPrefix(b, []byte("\r")), []byte("\n"))
 }
 
+// EndToEndEncrypted reports whether raw is end-to-end encrypted mail and nothing else: its
+// packets parse, and there is no readable text around the encrypted part.
+func EndToEndEncrypted(raw []byte) bool { return encrypted(raw) != nil }
+
 // encrypted returns the header block of end-to-end encrypted mail, or nil for any other.
 // The block is every byte the header reader took, whatever its line endings, so no
 // visible header can sit outside of what is scanned.

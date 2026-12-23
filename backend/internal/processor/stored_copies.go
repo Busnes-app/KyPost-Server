@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"mime"
 	"path/filepath"
 	"strconv"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/outboundscan"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -39,7 +41,7 @@ type storedCopySealer interface {
 type storedCopyCounts struct {
 	Readable int `json:"readable,omitempty"` // found readable; those sealed since included
 	Sealed   int `json:"sealed,omitempty"`   // sealed by this pass
-	Unclear  int `json:"unclear,omitempty"`  // readable, and nothing says whose copy it is
+	Unclear  int `json:"unclear,omitempty"`  // nothing says whose copy it is, or what is encrypted in it
 	NoRoom   int `json:"noRoom,omitempty"`   // too large once sealed, or over the quota
 	Kept     int `json:"kept,omitempty"`     // left readable: no undo, or the sealed copy failed its check
 	Lost     int `json:"lost,omitempty"`     // its body cannot be read
@@ -167,16 +169,12 @@ func (p *Poller) sealStoredCopies(ctx context.Context, uc userCtx, cache backlog
 		if err != nil {
 			return more, errors.Join(err, finish())
 		}
-		parsed, perr := imapadapter.ParseRawContent(raw)
-		encrypted := perr == nil && parsed.Content.PGPEncrypted
-		if ref.Origin == "" {
-			if !encrypted {
-				cur.Counts.Unclear++
-			}
+		if outboundscan.EndToEndEncrypted(raw) {
 			cur.After = ref.ID
 			continue
 		}
-		if encrypted {
+		if ref.Origin == "" || claimsEncrypted(raw) {
+			cur.Counts.Unclear++
 			cur.After = ref.ID
 			continue
 		}
@@ -290,6 +288,18 @@ func (p *Poller) sealedToOwner(uc userCtx, u users.User, out []byte) bool {
 	}
 	preferred, err := IncomingPublicKey(u, func() (*state.Store, error) { return uc.primary, nil })
 	return err == nil && pgpmail.AddressedTo(out, preferred)
+}
+
+// claimsEncrypted reports whether raw, which is not plainly end-to-end encrypted mail, says it
+// is encrypted, or can't be read as mail at all. Such a copy may hold readable text beside a
+// broken encrypted part, and sealing it again could make it unreadable to every app.
+func claimsEncrypted(raw []byte) bool {
+	parsed, err := imapadapter.ParseRawContent(raw)
+	if err != nil || parsed.Content.PGPEncrypted {
+		return true
+	}
+	mediaType, _, err := mime.ParseMediaType(parsed.Header.Get("Content-Type"))
+	return err != nil && parsed.Header.Get("Content-Type") != "" || mediaType == "multipart/encrypted"
 }
 
 // storedCopySealed reports whether id is stored encrypted, or gone.

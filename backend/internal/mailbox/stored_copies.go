@@ -1,7 +1,6 @@
 package mailbox
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // Sealing the own copies stored before own copies were sealed (processor.sealStoredCopies;
@@ -105,14 +106,13 @@ func (c *Client) ReplaceStoredCopy(ctx context.Context, folder string, id int64,
 	return err
 }
 
-// keepOriginal writes message id's body, if it lived in its row, to object storage and names
-// it for a tombstone; one that is an object already keeps it and needs none (""). The row's
-// digest is how the original is found again, so one that doesn't name these bytes refuses.
+// keepOriginal writes a body that lived in its row to object storage and names it for a
+// tombstone; one that is an object already keeps it and needs none (""). The row's digest is
+// how the original is found again, so one that doesn't name these bytes refuses.
 //
-// The name comes from the message and its content: a pass that stopped between this write and
-// its commit finds the object and writes no second one. It is never removed here, since
-// another replica may have committed it; without a tombstone the orphan sweep ends it.
-func (s *Store) keepOriginal(ctx context.Context, id int64, raw []byte, digest string, inRow bool) (string, error) {
+// Every attempt writes a new object. An earlier one's may be an orphan that the sweep has just
+// decided to delete, so it is never taken up again; the sweep ends it.
+func (s *Store) keepOriginal(ctx context.Context, raw []byte, digest string, inRow bool) (string, error) {
 	sum := sha256.Sum256(raw)
 	if s.objects == nil || !strings.EqualFold(digest, hex.EncodeToString(sum[:])) {
 		return "", ErrOriginalNotKept
@@ -120,10 +120,9 @@ func (s *Store) keepOriginal(ctx context.Context, id int64, raw []byte, digest s
 	if !inRow {
 		return "", nil
 	}
-	name := sha256.Sum256(fmt.Appendf(nil, "original\x00%s\x00%d\x00%x", s.bodyPrefix, id, sum))
-	object := hex.EncodeToString(name[:16])
-	if got, _, err := s.objects.Read(ctx, s.bodyPrefix+object); err == nil && bytes.Equal(got, raw) {
-		return object, nil
+	object, err := vol.NewObjectID()
+	if err != nil {
+		return "", err
 	}
 	if _, err := s.objects.Write(ctx, s.bodyPrefix+object, raw, 0); err != nil {
 		return "", fmt.Errorf("the original was not kept: %w", err)

@@ -607,7 +607,7 @@ func (c *Client) replaceRawCASShared(ctx context.Context, folder string, uid int
 			if err := tx.QueryRow(ctx, `SELECT digest FROM kypost_mail.messages WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`, s.org(), s.mbx(), int64(uid)).Scan(&digest); err != nil {
 				return err
 			}
-			kept, err := s.keepOriginal(ctx, int64(uid), oldRaw, digest, object == nil)
+			kept, err := s.keepOriginal(ctx, oldRaw, digest, object == nil)
 			if err != nil {
 				return err
 			}

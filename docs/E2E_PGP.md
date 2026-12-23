@@ -661,7 +661,8 @@ numbers to the log and changes nothing. `on` seals them in place.
 
 - **Which copies:** live messages without a receipt that were first stored in Sent or Drafts,
   wherever they are now, imported ones included. The change log says where a message was first
-  stored; one it doesn't name is counted as unclear and left alone. Received mail has a receipt
+  stored; one it doesn't name is counted as unclear and left alone. So is a copy that says it is
+  encrypted but holds readable text around the encrypted part, or whose encrypted part is broken. Received mail has a receipt
   and is never touched, also when its owner moved it to Sent. Copies in an outside IMAP mailbox
   stay as they are.
 - **Which accounts:** only those whose own copies are sealed today, to the same key.
@@ -679,7 +680,8 @@ numbers to the log and changes nothing. `on` seals them in place.
   goes on with the new key, as mail that arrives then does.
 - **Way back:** the readable original is kept as a deleted body for 30 days. A small one, which
   lived in the database row, is written to object storage first; without object storage there is
-  no way back, so `on` only counts. It counts neither towards the quota nor in an export, and an
+  no way back, so `on` only counts. An attempt that fails after that leaves one more such copy,
+  which goes the same way. It counts neither towards the quota nor in an export, and an
   erasure of the account removes it at once.
 - **What stays for a while:** those originals, database remnants until the next vacuum, and
   backups until they expire.

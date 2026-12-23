@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 // CheckStoredCopies runs an own copy's replacement on any layout: listing, grants, the kept
@@ -123,22 +125,30 @@ func TestStoredCopyLayouts(t *testing.T) {
 	}, func() int64 { _, n := usage(t, s); return n })
 }
 
-// A crash between writing the original and the commit leaves the readable row; the next pass
-// finds that original and writes no second one.
-func TestStoredCopyCrashKeepsOneOriginal(t *testing.T) {
+// A crash between writing the original and the commit leaves the readable row and an orphan.
+// Much later the sweep decides to delete that orphan, and just then the pass tries again: the
+// original it keeps is another object, so the deletion can't take it.
+func TestStoredCopyRetryOutlivesTheOrphanSweep(t *testing.T) {
 	f := objectBodiesOnHetzner(t)
-	SetObjectThreshold(1) // the sealed copy is an object too, so its commit has a hook
+	SetObjectThreshold(1 << 20)
 	t.Cleanup(func() { SetObjectThreshold(0) })
 	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
 	c, err := NewClient(s, "one@example.test")
 	must(t, err)
 	ctx, raw := context.Background(), []byte("From: one@example.test\r\nSubject: s\r\n\r\nreadable\r\n")
-	SetObjectThreshold(1 << 20)
 	id, err := s.Append(ctx, "Sent", bytes.NewReader(raw), false)
 	must(t, err)
-	SetObjectThreshold(1)
+	SetObjectThreshold(1) // the sealed copy is an object too, so its commit has a hook
 	h := sha256.Sum256(raw)
 	sum, sealed := hex.EncodeToString(h[:]), []byte("From: one@example.test\r\nSubject: ...\r\n\r\nsealed\r\n")
+	originals := func() (out []string) {
+		for _, key := range f.keys(t, testOwner) {
+			if b, _, err := f.o.Read(ctx, key); err == nil && bytes.Equal(b, raw) {
+				out = append(out, strings.TrimPrefix(key, s.bodyPrefix))
+			}
+		}
+		return out
+	}
 	bodyCommitHook = func() error { return errors.New("crashed") }
 	t.Cleanup(func() { bodyCommitHook = nil })
 	if err := c.ReplaceStoredCopy(ctx, "Sent", id, sum, sealed); err == nil {
@@ -148,14 +158,26 @@ func TestStoredCopyCrashKeepsOneOriginal(t *testing.T) {
 	if b, err := s.Raw(ctx, "Sent", id); err != nil || !bytes.Equal(b, raw) {
 		t.Fatalf("after the crash: %q %v", b, err)
 	}
-	must(t, c.ReplaceStoredCopy(ctx, "Sent", id, sum, sealed))
-	originals := 0
-	for _, key := range f.keys(t, testOwner) {
-		if b, _, err := f.o.Read(ctx, key); err == nil && bytes.Equal(b, raw) {
-			originals++
-		}
+	orphan := originals()
+	if len(orphan) != 1 {
+		t.Fatalf("orphans %v, want the first attempt's", orphan)
 	}
-	if b, err := s.DeletedOriginal(ctx, id); err != nil || !bytes.Equal(b, raw) || originals != 1 {
-		t.Fatalf("original %q (%v), %d of them", b, err, originals)
+	if _, err := s.SweepBodies(ctx); err != nil || len(originals()) != 1 {
+		t.Fatalf("first sweep: %v (%v)", originals(), err)
+	}
+	_, err = s.db.Exec("UPDATE body_orphans SET seen_at=seen_at-?", 31*86400)
+	must(t, err)
+
+	now := time.Now().Unix()
+	if drop, err := s.judge(ctx, orphan[0], now, now-int64(BodyRetention/time.Second)); err != nil || !drop {
+		t.Fatalf("the sweep keeps an old orphan: %v %v", drop, err)
+	}
+	must(t, c.ReplaceStoredCopy(ctx, "Sent", id, sum, sealed)) // between the decision and the deletion
+	must(t, f.o.Remove(ctx, s.bodyPrefix+orphan[0], 1))
+	if _, err := s.SweepBodies(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := s.DeletedOriginal(ctx, id); err != nil || !bytes.Equal(b, raw) || len(originals()) != 1 {
+		t.Fatalf("original %q (%v), objects %v", b, err, originals())
 	}
 }

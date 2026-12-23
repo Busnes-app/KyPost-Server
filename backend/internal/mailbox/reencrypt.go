@@ -184,7 +184,7 @@ func (c *Client) replaceRawCAS(ctx context.Context, folder string, uid int, expe
 		return 0, err
 	}
 	if keep {
-		kept, err := c.store.keepOriginal(ctx, int64(uid), oldRaw, digest, inRow)
+		kept, err := c.store.keepOriginal(ctx, oldRaw, digest, inRow)
 		if err != nil {
 			return 0, err
 		}
