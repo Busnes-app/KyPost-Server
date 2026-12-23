@@ -31,6 +31,8 @@ type LogoutEvent struct {
 	SessionID   string `json:"sid,omitempty"`
 	IssuedAt    int64  `json:"issuedAt"`
 	RetainUntil int64  `json:"retainUntil"`
+	// SignInAgain keeps LogoutSignInAgain: what it covers has expired, not been revoked.
+	SignInAgain bool `json:"signInAgain,omitempty"`
 }
 
 // Covers reports whether this logout ends the session with identity id.
@@ -178,6 +180,12 @@ func logoutKey(issuer, clientID, jti string) string {
 // complete after it.
 func (s *LifecycleStore) RecordLogout(clientID string, c oidcverify.LogoutClaims, retainUntil time.Time) (LogoutEvent, bool, error) {
 	ev := NewLogoutEvent(clientID, c, retainUntil)
+	fresh, err := s.RecordLogoutEvent(ev, c.JWTID)
+	return ev, fresh, err
+}
+
+// RecordLogoutEvent is RecordLogout for an event the caller built, whose token had jti.
+func (s *LifecycleStore) RecordLogoutEvent(ev LogoutEvent, jti string) (bool, error) {
 	fresh := false
 	err := s.update(func(w authorityWriter) error {
 		f, err := w.Lifecycle()
@@ -190,7 +198,7 @@ func (s *LifecycleStore) RecordLogout(clientID string, c oidcverify.LogoutClaims
 				delete(f.Logouts, k)
 			}
 		}
-		key := logoutKey(c.Issuer, clientID, c.JWTID)
+		key := logoutKey(ev.Issuer, ev.ClientID, jti)
 		if _, seen := f.Logouts[key]; seen {
 			return nil
 		}
@@ -198,7 +206,7 @@ func (s *LifecycleStore) RecordLogout(clientID string, c oidcverify.LogoutClaims
 		fresh = true
 		return w.PutLifecycle(f)
 	})
-	return ev, fresh, err
+	return fresh, err
 }
 
 // NewLogoutEvent is the event RecordLogout records for c, which says which sessions it ends.
@@ -244,18 +252,29 @@ func (s *LifecycleStore) RecordSignOnJTI(issuer, clientID, jti string, expiresAt
 // this identity, so the callback refuses to mint a session for a login the
 // provider ended while the browser was still on its way back.
 func (s *LifecycleStore) LoggedOut(id SessionIdentity) (bool, error) {
+	out, _, err := s.LoggedOutHow(id)
+	return out, err
+}
+
+// LoggedOutHow is LoggedOut, also naming whether only the sign-in ended: every logout that
+// covers the login said LogoutSignInAgain.
+func (s *LifecycleStore) LoggedOutHow(id SessionIdentity) (out, signInAgain bool, err error) {
 	var logouts map[string]LogoutEvent
-	err := s.authority().View(context.Background(), func(r authorityReader) (err error) {
+	err = s.authority().View(context.Background(), func(r authorityReader) (err error) {
 		logouts, err = r.Logouts()
 		return err
 	})
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	for _, ev := range logouts {
-		if ev.Covers(id) {
-			return true, nil
+		if !ev.Covers(id) {
+			continue
 		}
+		if !ev.SignInAgain {
+			return true, false, nil
+		}
+		out, signInAgain = true, true
 	}
-	return false, nil
+	return out, signInAgain, nil
 }

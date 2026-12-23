@@ -509,3 +509,32 @@ func TestRevokedNativeDeviceTombstoneQuotaKeepsLiveRows(t *testing.T) {
 		t.Fatal("released tombstone was not evicted as the oldest")
 	}
 }
+
+// A device whose sign-in ended may later be revoked for good, never the other way round;
+// a tombstone from before the distinction counts as revoked.
+func TestRevokedNativeDeviceNeverBecomesSignInAgain(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx, now := context.Background(), time.Now()
+	record := func(signInAgain bool) {
+		t.Helper()
+		if err := st.RecordRevokedNativeDevice(ctx, RevokedNativeDevice{DeviceID: "d", UserID: "u", SecretHash: "h", SignInAgain: signInAgain}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, step := range []struct{ write, want bool }{{true, true}, {true, true}, {false, false}, {true, false}} {
+		record(step.write)
+		if got, ok, err := st.GetRevokedNativeDevice(ctx, "d", now); err != nil || !ok || got.SignInAgain != step.want {
+			t.Fatalf("after writing %v: %+v %v %v, want %v", step.write, got, ok, err, step.want)
+		}
+	}
+	if _, err := st.db.Exec(`INSERT INTO revoked_native_devices(device_id, user_id, secret_hash, revoked_at, expires_at) VALUES('old', 'u', 'h', 1, ?)`, now.Add(time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := st.GetRevokedNativeDevice(ctx, "old", now); err != nil || !ok || got.SignInAgain {
+		t.Fatalf("an older tombstone: %+v %v %v", got, ok, err)
+	}
+}

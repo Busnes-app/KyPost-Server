@@ -1,6 +1,7 @@
 package sso
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -76,6 +77,25 @@ func TestLogoutEventCovers(t *testing.T) {
 	for _, tc := range cases {
 		if got := tc.ev.Covers(base); got != tc.want {
 			t.Errorf("%s: Covers = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// LoggedOutHow says "sign in again" only while every logout covering the login said so, also
+// after a restart.
+func TestLoggedOutHowKeepsTheReason(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	id := SessionIdentity{Issuer: "https://idp.example", ClientID: "kypost", Subject: "alice", SessionID: "sid-1", IssuedAt: now}
+	claims := oidcverify.LogoutClaims{Issuer: id.Issuer, Subject: id.Subject, SessionID: id.SessionID, IssuedAt: now}
+	for i, step := range []struct{ again, want bool }{{true, true}, {false, false}, {true, false}} {
+		ev := NewLogoutEvent(id.ClientID, claims, now.Add(time.Hour))
+		ev.SignInAgain = step.again
+		if fresh, err := NewLifecycleStore(dir).RecordLogoutEvent(ev, fmt.Sprint("jti-", i)); err != nil || !fresh {
+			t.Fatalf("record %d: %v %v", i, fresh, err)
+		}
+		if out, again, err := NewLifecycleStore(dir).LoggedOutHow(id); err != nil || !out || again != step.want {
+			t.Fatalf("after %d: out %v again %v (%v), want again %v", i, out, again, err, step.want)
 		}
 	}
 }
