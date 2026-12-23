@@ -13,6 +13,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/outboundscan"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -50,8 +51,9 @@ var errMemberKeys = errors.New("recipient keys could not be read")
 // gets only a copy encrypted to their key, and nothing without one. A delivery without Raw is
 // one this server would build, so it could read it. A server for one organisation has no such rule.
 //
-// It never looks at the lookup allowance or at the sender's contacts, and no request field
-// changes it. Whose key counts is internalAccounts' answer, the one the lookup gives, so a
+// It never looks at the sender's contacts, and no request field changes it. A refusal tells
+// who has a key, so it counts towards the sender's lookup limits as a lookup does; past them
+// it is ErrKeyLookupQuota and names nobody. Whose key counts is internalAccounts' answer, the one the lookup gives, so a
 // domain not verified yet or a hole in the ledger refuses the send too. sender is the account,
 // empty for the outbox; path names the caller in the log, where each finding is one line.
 func (s *Server) requireMemberEncryption(ctx context.Context, sender, path string, deliveries []mailbox.OutboundDelivery) error {
@@ -127,6 +129,24 @@ func (s *Server) requireMemberEncryption(ctx context.Context, sender, path strin
 	if len(refused.recipients) == 0 || mode == config.EncryptionReport {
 		return nil
 	}
+	if sender == "" {
+		return refused
+	}
+	told := map[string]resolvedKey{}
+	for _, recipient := range refused.recipients {
+		told[strings.ToLower(strings.TrimSpace(recipient))] = resolvedKey{Usable: !slices.Contains(refused.noKey, recipient)}
+	}
+	u, err := s.users.Get(sender)
+	if err == nil {
+		err = s.chargeKeyLookups(ctx, u, told)
+	}
+	switch {
+	case errors.Is(err, tenancy.ErrKeyLookupQuota):
+		return err
+	case err != nil:
+		s.recipientKeysFailed(sender, err)
+		return fmt.Errorf("%w: %w", errMemberKeys, err)
+	}
 	return refused
 }
 
@@ -184,6 +204,8 @@ func refuseMemberEncryption(w http.ResponseWriter, err error, clientSide bool) b
 	switch {
 	case errors.As(err, &refused):
 		writeEncryptionRequired(w, refused.Error(), refused.recipients, clientSide, refused.noKey...)
+	case errors.Is(err, tenancy.ErrKeyLookupQuota):
+		writeKeyLookupLimit(w)
 	case errors.Is(err, errMemberKeys):
 		writeUnavailable(w)
 	default:

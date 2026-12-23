@@ -148,12 +148,16 @@ func (s *Server) hostedRecipientKeys(w http.ResponseWriter, r *http.Request, sen
 	case err == nil:
 		return keys, true
 	case errors.Is(err, tenancy.ErrKeyLookupQuota):
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"code": "key_lookup_limit", "error": "Too many new addresses looked up today. Try again later."})
+		writeKeyLookupLimit(w)
 	default:
 		s.recipientKeysFailed(sender.ID, err)
 		writeUnavailable(w)
 	}
 	return nil, false
+}
+
+func writeKeyLookupLimit(w http.ResponseWriter) {
+	writeJSON(w, http.StatusTooManyRequests, map[string]string{"code": "key_lookup_limit", "error": "Too many new addresses looked up today. Try again later."})
 }
 
 func (s *Server) chargeKeyLookups(ctx context.Context, sender users.User, keys map[string]resolvedKey) error {
