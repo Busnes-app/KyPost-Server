@@ -166,6 +166,36 @@ describe("hosted compose", () => {
     expect(postJSON).not.toHaveBeenCalled();
   });
 
+  it("looks up complete addresses only, never one being typed", async () => {
+    const result = await compose({ to: ["bob@example.com"] });
+    await waitFor(() => expect(resolveHostedRecipients).toHaveBeenCalledTimes(1));
+    vi.useFakeTimers();
+    try {
+      for (let n = 1; n <= "carol@example.com".length; n++) {
+        act(() => result.current.setComposeCc({ tokens: [], draft: "carol@example.com".slice(0, n) }));
+        await act(() => vi.advanceTimersByTimeAsync(1000));
+      }
+      expect(resolveHostedRecipients).toHaveBeenCalledTimes(1);
+      expect(result.current.composeCopies).toEqual({ encrypted: ["bob@example.com"], readable: [] });
+      act(() => result.current.setComposeCc(field("carol@example.com")));
+      await act(() => vi.advanceTimersByTimeAsync(1000));
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(resolveHostedRecipients.mock.calls.map(([asked]) => asked)).toEqual([["bob@example.com"], ["bob@example.com", "carol@example.com"]]);
+  });
+
+  it("asks about an address still being typed when Send is pressed", async () => {
+    keyless.add("out@far.test");
+    const result = await compose({ to: ["bob@example.com"] });
+    act(() => result.current.setComposeCc({ tokens: [], draft: "out@far.test" }));
+    await act(() => result.current.sendComposeEmail());
+    expect(result.current.composeError).toContain("out@far.test");
+    expect(sendClientEncryptedMail).not.toHaveBeenCalled();
+    await act(() => result.current.sendComposeEmail());
+    expect(sent().deliveries.map((d) => d.recipients)).toEqual([["bob@example.com"], ["out@far.test"]]);
+  });
+
   it("sends nothing before the mail key is ready", async () => {
     const result = await compose({ to: ["bob@example.com"] });
     session.clientProtected = false;

@@ -1,7 +1,7 @@
 import { privateContacts, withBook, findRow, localRecipients, localSigners, savedKeys, signingVersionsNow, type SavedKey } from "../lib/contactBook";
 import { withSSOStepUp } from "./stepup";
 import { parseKeyringMetadata, type KeyringMetadata } from "../lib/pgpKeyring";
-import { getJSON, postJSON, putJSON, deleteJSON } from "./client";
+import { getJSON, postJSON, putJSON, deleteJSON, HttpError } from "./client";
 import { credentialFields, deriveCredential } from "./auth";
 import type { HpkeDeviceEnvelope } from "../lib/deviceEnrollment";
 import { parseEnvelope, type RecoveryBackup, type WrappedKeyEnvelope } from "../lib/keyVault";
@@ -458,6 +458,18 @@ export async function resolveRecipientKeys(addresses: string[], sign = false): P
  * Throws when anything can't be told. That is never "no key".
  */
 export async function resolveHostedRecipients(addresses: string[], sign: boolean): Promise<{ results: ResolvedRecipientKey[] }> {
+  try {
+    return await hostedRecipients(addresses, sign);
+  } catch (e) {
+    if (e instanceof HttpError && e.status === 429 && (e.body as { code?: unknown } | null)?.code === "key_lookup_limit") throw new Error(KEY_LOOKUP_LIMIT);
+    throw e;
+  }
+}
+
+/** The caller keeps the message: nothing goes out, readable or not, until the lookup works again. */
+export const KEY_LOOKUP_LIMIT = "Too many new addresses were looked up today, so it can't be told who gets encrypted mail. Nothing was sent. Keep this message as a draft and try again later, or take out the newest addresses.";
+
+async function hostedRecipients(addresses: string[], sign: boolean): Promise<{ results: ResolvedRecipientKey[] }> {
   const bare = (address: string) => (/<([^<>]+)>\s*$/.exec(address)?.[1] ?? address).trim().toLowerCase();
   const asked = [...new Set(addresses.map(bare))];
   const unknown = () => new Error("Could not check who can receive encrypted mail. Try again.");

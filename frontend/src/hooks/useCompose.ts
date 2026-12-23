@@ -810,6 +810,15 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     };
   }, [composeOpen]);
 
+  // Who the key lookups below ask about, one address a line. A hosted server limits new
+  // addresses a day, so there an address counts once it is complete (a chip, which leaving
+  // the field makes of it too), never while it is typed. The send asks about all of them.
+  const lookedUp = [composeTo, composeCc, composeBcc]
+    .flatMap((f) => [...f.tokens.map((t) => t.email), ...(hosted ? [] : [f.draft])])
+    .map((a) => a.trim())
+    .filter(Boolean)
+    .join("\n");
+
   // Spec §6: when autoEncryptWhenKeyKnown is on, silently flip Encrypt on once
   // every current recipient already has a usable pinned key. Uses only the
   // contact-data-only recipients-check (no network discovery), never
@@ -821,10 +830,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     if (composeEncryptOverridden) return;
     // A save or send under way uses the choice it started with.
     if (composeSending || composeSavingDraft) return;
-    const addresses = [composeTo, composeCc, composeBcc]
-      .flatMap((f) => [...f.tokens.map((t) => t.email), f.draft])
-      .map((a) => a.trim())
-      .filter(Boolean);
+    const addresses = lookedUp ? lookedUp.split("\n") : [];
     if (addresses.length === 0) return;
     let cancelled = false;
     const timeoutId = setTimeout(() => {
@@ -845,7 +851,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
       cancelled = true;
       clearTimeout(timeoutId);
     };
-  }, [pgpDiscoverySettings, composeEncrypt, composeEncryptOverridden, composeSending, composeSavingDraft, composeTo, composeCc, composeBcc]);
+  }, [pgpDiscoverySettings, composeEncrypt, composeEncryptOverridden, composeSending, composeSavingDraft, lookedUp]);
 
   function copiesOf(results: ResolvedRecipientKey[]): ComposeCopies {
     const names = (rs: ResolvedRecipientKey[]) => rs.map((r) => r.address);
@@ -872,10 +878,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
       setComposeRecipientTiers({});
       return;
     }
-    const addresses = [composeTo, composeCc, composeBcc]
-      .flatMap((f) => [...f.tokens.map((t) => t.email), f.draft])
-      .map((a) => a.trim())
-      .filter(Boolean);
+    const addresses = lookedUp ? lookedUp.split("\n") : [];
     if (addresses.length === 0) {
       setComposeClassicalRecipients([]);
       setComposeMissingKeyRecipients([]);
@@ -925,7 +928,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
       cancelled = true;
       clearTimeout(timeoutId);
     };
-  }, [hosted, composeEncrypt, signing, composeTo, composeCc, composeBcc]);
+  }, [hosted, composeEncrypt, signing, lookedUp]);
 
   // Derived, not stored: the wording depends on composeSendLinkForKeyless, which
   // the user can flip without triggering a fresh recipient-key check, so this

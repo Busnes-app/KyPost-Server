@@ -1,7 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const postJSON = vi.fn(async (_url: string, _body: { addresses: string[] }): Promise<unknown> => ({ results: [] }));
-vi.mock("./client", () => ({ postJSON: (url: string, body: { addresses: string[] }) => postJSON(url, body), getJSON: vi.fn(), putJSON: vi.fn(), deleteJSON: vi.fn() }));
+vi.mock("./client", () => ({ postJSON: (url: string, body: { addresses: string[] }) => postJSON(url, body), getJSON: vi.fn(), putJSON: vi.fn(), deleteJSON: vi.fn(),
+  HttpError: class HttpError extends Error {
+    constructor(message: string, public status: number, public body: unknown) { super(message); }
+  }
+}));
 const saved = new Map<string, SavedKey[]>();
 vi.mock("../lib/contactBook", () => ({
   savedKeys: async () => saved,
@@ -10,7 +14,8 @@ vi.mock("../lib/contactBook", () => ({
 }));
 
 import type { SavedKey } from "../lib/contactBook";
-import { recipientKey, resolveHostedRecipients, type ResolvedRecipientKey } from "./pgp";
+import { HttpError } from "./client";
+import { KEY_LOOKUP_LIMIT, recipientKey, resolveHostedRecipients, type ResolvedRecipientKey } from "./pgp";
 
 const key = (version: 4 | 6, fingerprint: string, more: Partial<SavedKey> = {}): SavedKey =>
   ({ publicKey: `key ${fingerprint}`, fingerprint, version, capability: version === 6 ? "pq" : "v4", confirmed: true, encrypts: true, ...more });
@@ -80,6 +85,13 @@ describe("resolveHostedRecipients", () => {
   it.each(["check", "resolve"])("treats a recipient missing from the %s answer as unknown, not as keyless", async (missing) => {
     postJSON.mockImplementation(async (url, { addresses }) => ({ results: url.endsWith(`/${missing}`) ? [] : addresses.map((a) => status(a, true)) }));
     await expect(resolveHostedRecipients(["bob@home.test"], true)).rejects.toThrow("Could not check");
+  });
+
+  it("says what to do past the daily limit, and answers for nobody", async () => {
+    postJSON.mockRejectedValueOnce(new HttpError("request failed: 429", 429, { code: "key_lookup_limit" }));
+    await expect(resolveHostedRecipients(["a@x.test"], true)).rejects.toThrow(KEY_LOOKUP_LIMIT);
+    postJSON.mockRejectedValueOnce(new HttpError("request failed: 429", 429, { error: "slow down" }));
+    await expect(resolveHostedRecipients(["a@x.test"], true)).rejects.toThrow("request failed: 429");
   });
 
   it("fails when the server can't tell", async () => {
