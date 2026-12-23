@@ -32,10 +32,10 @@ and message delivery separately to establish progress and capacity.
 
 `kypost-server shared-v2 provision` prepares a PostgreSQL 18 database for the
 shared-table layout of the database redesign
-([spec](superpowers/specs/2026-12-20-kypost-db-redesign.md)). It is an operator
-tool for staging the later migration. Nothing in this release reads the new
-schemas, and the server refuses to start on a provisioned database
-(`storage_layout = shared_v2`). It needs:
+([spec](superpowers/specs/2026-12-20-kypost-db-redesign.md)). A
+multi-tenant server serves the layout its database records
+(`storage_layout = shared_v2`); a single-tenant one refuses such a database. An
+existing database is never converted. Provisioning needs:
 
 - `--database-url-file`: a file holding a **superuser** URL (creating a
   `BYPASSRLS` role requires one). This is not the runtime `KYPOST_DATABASE_URL`.
@@ -48,7 +48,9 @@ schemas, and the server refuses to start on a provisioned database
 Start with a new, empty database (encoding `UTF8`, locale `C`): provisioning
 creates every table, in one transaction. A database a server of today's layout
 has used is refused, not converted. The database must belong to a superuser or
-to `kypost_owner`.
+to `kypost_owner`. Give it object storage of its own (a bucket or prefix no other
+database used): a server takes a new database beside another one's restore marks
+for a restored one and refuses to start.
 
 KyPost's six roles belong to the whole PostgreSQL cluster, not to one database.
 So also for a new, empty database, provisioning refuses when one of them is a

@@ -125,8 +125,8 @@ func (e *Env) Int(t testing.TB, sql string, args ...any) int64 {
 	return n
 }
 
-// Serve makes the process serve this database's layout until the test ends, as a release
-// after the cutover does: the stores as kypost_system, the tenants as kypost.
+// Serve makes the process serve this database's layout until the test ends, as a multi-tenant
+// server does: the stores as kypost_system, the tenants as kypost.
 func (e *Env) Serve(t testing.TB) {
 	t.Helper()
 	release, err := sharedv2.Release()

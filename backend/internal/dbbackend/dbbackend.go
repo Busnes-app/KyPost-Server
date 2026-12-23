@@ -346,15 +346,14 @@ func prepareServer(scan func(sql string, dest ...any) error, exec func(sql strin
 }
 
 // ErrSharedLayout refuses a database provisioned for the shared_v2 layout (KyPost
-// database redesign): this build's stores serve only the per-store schema layout.
-var ErrSharedLayout = errors.New("this database uses the shared_v2 storage layout, which this build's stores do not serve yet; run a shared_v2 release")
+// database redesign) to a process that did not call ServeSharedLayout.
+var ErrSharedLayout = errors.New("this database uses the shared_v2 storage layout, which only a multi-tenant server serves (KYPOST_TENANCY=multi)")
 
 var sharedLayoutSeen atomic.Bool
 
 // SharedLayoutSeen reports whether this process found a database recording
 // the shared_v2 layout. The replica fingerprint derives its rls-scope.key
-// requirement from it, so once the cutover lets such a database open, the
-// key is required without another change.
+// requirement from it.
 func SharedLayoutSeen() bool { return sharedLayoutSeen.Load() }
 
 // checkLayout is the storage_layout fence: kypost_state.meta records
