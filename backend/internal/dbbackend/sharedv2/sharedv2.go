@@ -102,6 +102,8 @@ func ParsePurgeKeys(b []byte) ([]PurgeKey, error) {
 // lists are deactivated). The roles are cluster-wide while its
 // lock holds in one database, so provisioning two databases of a cluster at
 // once can lose a race for a role's row; that rolls back whole and runs again.
+// A run waits its turn behind another one in the same database, and at most three
+// seconds for any other lock.
 func Provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, purge []PurgeKey) error {
 	if len(scope) == 0 || len(purge) == 0 {
 		return errors.New("provisioning needs at least one scope key and one purge verify key")
@@ -123,7 +125,7 @@ func Provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, 
 		if err = provision(ctx, conn, scope, purge); !roleRaced(err) {
 			var pg *pgconn.PgError
 			if errors.As(err, &pg) && pg.Code == "55P03" {
-				return fmt.Errorf("a table is in use, or another database of this cluster is being provisioned, and nothing was changed; stop the servers, or wait for a quiet moment, and run provisioning again: %w", err)
+				return fmt.Errorf("a table or one of KyPost's roles is in use, perhaps because another database of this cluster is being provisioned, and nothing was changed; stop the servers, or wait for a quiet moment, and run provisioning again: %w", err)
 			}
 			return err
 		}
@@ -146,6 +148,12 @@ func roleRaced(err error) bool {
 func provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, purge []PurgeKey) error {
 	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT pg_catalog.pg_advisory_xact_lock($1)`, provisionLock); err != nil {
+			return err
+		}
+		// A second run in this database has waited its turn above, holding nothing. Every later
+		// wait is short: for a role's row, which another database's provisioning may hold, and
+		// for a table, where requests queue behind this transaction's own wait.
+		if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout TO '3s'`); err != nil {
 			return err
 		}
 		// Every name below resolves in pg_catalog or is written with its schema: other roles
@@ -173,11 +181,6 @@ func provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, 
 			return err
 		}
 		if err := refuseStrangers(ctx, tx); err != nil {
-			return err
-		}
-		// From here on tables are locked until the commit. A request that waits for one queues
-		// behind this transaction's own wait, so that one is short.
-		if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout TO '3s'`); err != nil {
 			return err
 		}
 		if err := dbbackend.ProvisionFixed(ctx, tx); err != nil {
