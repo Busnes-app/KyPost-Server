@@ -418,14 +418,14 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	// writing the tombstone and removing the live row). Only one with this secret counts: a
 	// device paired again has another.
 	//
-	// When tombstones cannot be read, a signed-in device waits (503). A QR-paired one goes on:
-	// on a self-hosted server that is every phone, and its row, read just now, still pairs it.
-	if dev.SSOIssuer != "" && s.nativeFlowStore() == nil {
+	// When tombstones cannot be read, every device waits (503): a row that is still there does
+	// not show that it was not removed.
+	if s.nativeFlowStore() == nil {
 		s.deviceLockout.cancelAttempt(strike)
 		return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 	}
 	revRetry := s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
-	if revRetry != 0 && (revRetry != retryAfterKDFBusy || dev.SSOIssuer != "") {
+	if revRetry != 0 {
 		if revRetry != retryAfterKDFBusy {
 			s.deviceSecretCache.delete(deviceID)
 			s.finishDeviceRemoval(r.Context(), store, dev)
