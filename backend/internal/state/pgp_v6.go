@@ -26,7 +26,7 @@ func (s *Store) PGPV6Ready(generation uint64, fingerprint string, hosted bool) (
 	}
 	cutoff := time.Now().Add(-expiredPhoneMargin).Unix()
 	for _, d := range devices {
-		// Signed in, never given mail keys: it opens no encrypted mail in either format until it
+		// Signed in, never handed mail keys (it moves on before they leave the server): it opens no encrypted mail in either format until it
 		// enrolls, and enrolling hands it the current ring or refuses it. A recorded delivery means
 		// a replica older than this column gave it keys without moving it on.
 		if d.NativeSignIn == NativeSignInNoKeys && d.EnrolledVersion == 0 {

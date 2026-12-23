@@ -84,6 +84,9 @@ var nativeCallbackCSP = func() string {
 
 type nativeSetupTokenKey struct{}
 
+// nativeSetupDeviceKey names the phone whose setup token this request carries.
+type nativeSetupDeviceKey struct{}
+
 func nativeSetupTokenFromContext(r *http.Request) (string, bool) {
 	tok, ok := r.Context().Value(nativeSetupTokenKey{}).(string)
 	return tok, ok && tok != ""
@@ -926,6 +929,7 @@ func (s *Server) withNativeSetupAuth(nativeHandler, cookieHandler http.HandlerFu
 			SSOSession:      sess.SSOKySignOn,
 		}
 		ctx := context.WithValue(withAuthContext(r.Context(), ac), nativeSetupTokenKey{}, tok)
+		ctx = context.WithValue(ctx, nativeSetupDeviceKey{}, dev.DeviceID)
 		nativeHandler(w, r.WithContext(ctx))
 	}
 }
@@ -1096,7 +1100,7 @@ func (s *Server) userHasStateDB(userID string) bool {
 }
 
 // revokeAllNativeSSODevices revokes every native SSO device across all accounts when SSO
-// settings change or SSO is disabled. Nobody lost their access: the apps ask for a sign-in.
+// settings change or SSO is disabled, and the browser push subscriptions of those sign-ins. Nobody lost their access: the apps ask for a sign-in.
 func (s *Server) revokeAllNativeSSODevices(ctx context.Context) error {
 	if s.users == nil {
 		return nil
@@ -1105,12 +1109,25 @@ func (s *Server) revokeAllNativeSSODevices(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// One account's failure is reported at the end and never keeps the next one signed in.
+	var errs []error
 	for _, u := range all {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
 		if _, err := s.revokeNativeDevicesForUser(ctx, u.ID, true, func(dev state.NativeDevice) bool {
 			return dev.SSOIssuer != ""
 		}); err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("end the devices of %s: %w", u.ID, err))
+		}
+		if !s.userHasStateDB(u.ID) {
+			continue
+		}
+		if err := s.withUserStoreForRevocation(u.ID, func(store *state.Store) error {
+			return store.EndNotificationSubscriptions(func(sub state.NotificationSubscription) bool { return sub.SSOIssuer != "" })
+		}); err != nil {
+			errs = append(errs, fmt.Errorf("end the push subscriptions of %s: %w", u.ID, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }

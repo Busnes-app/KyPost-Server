@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -736,4 +737,46 @@ func TestTableRecoveryRejectsDuplicateIssuerSubject(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(before, after) {
 		t.Fatal("duplicate refusal changed accounts", err)
 	}
+}
+
+// LinkedSubjects answers for any issuer, or none, and only for the subjects asked about.
+func TestLinkedSubjects(t *testing.T) {
+	check := func(t *testing.T, s *Store, asked []string, want map[string]bool) {
+		t.Helper()
+		if got, err := s.LinkedSubjects(asked); err != nil || !maps.Equal(got, want) {
+			t.Fatalf("%v: %v %v, want %v", asked, got, err, want)
+		}
+	}
+	create := func(t *testing.T, s *Store) {
+		t.Helper()
+		for name, issuer := range map[string]string{"first": "https://one.example", "second": "https://two.example"} {
+			if _, err := s.CreateSSOUserIssuer(issuer, name, RoleUser, "sub-"+name, "", "", ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	asked := []string{"sub-second", "absent"}
+	t.Run("files", func(t *testing.T) {
+		s, err := LoadOrMigrate(context.Background(), t.TempDir(), filepath.Join(t.TempDir(), "admin.env"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		create(t, s)
+		if _, err := s.CreateSSOUser("unbound", RoleUser, "sub-unbound", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		check(t, s, asked, map[string]bool{"sub-second": true})
+		check(t, s, []string{"sub-unbound"}, map[string]bool{"sub-unbound": true})
+		check(t, s, nil, map[string]bool{})
+	})
+	t.Run("tables", func(t *testing.T) {
+		a, b, db := accountStores(t)
+		create(t, a)
+		// The records themselves are never read.
+		if _, err := db.Exec(`UPDATE accounts SET record = ?`, []byte("damaged")); err != nil {
+			t.Fatal(err)
+		}
+		check(t, b, asked, map[string]bool{"sub-second": true})
+		check(t, b, nil, map[string]bool{})
+	})
 }

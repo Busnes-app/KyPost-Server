@@ -512,7 +512,9 @@ func (s *Store) pushAuthScopeShared(ctx context.Context, tx pgx.Tx, create bool)
 func (s *Store) listSubscriptionsShared() ([]NotificationSubscription, error) {
 	var out []NotificationSubscription
 	err := s.stx(context.Background(), true, false, func(ctx context.Context, tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT endpoint, auth, p256dh, user_agent, updated_at FROM kypost_user_state.notifications
+		// The columns follow NotificationSubscription's field order; pgx refuses a different number.
+		rows, err := tx.Query(ctx, `SELECT endpoint, auth, p256dh, user_agent, updated_at,
+ sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, session_mark FROM kypost_user_state.notifications
  WHERE org_id = $1 AND scope_id = $2 ORDER BY seq`, s.org(), s.sid())
 		if err != nil {
 			return err
@@ -555,11 +557,15 @@ func (s *Store) upsertSubscriptionShared(sub NotificationSubscription) error {
 				return err
 			}
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO kypost_user_state.notifications (org_id, scope_id, endpoint, auth, p256dh, user_agent, updated_at, seq)
- VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		_, err := tx.Exec(ctx, `INSERT INTO kypost_user_state.notifications (org_id, scope_id, endpoint, auth, p256dh, user_agent, updated_at, seq,
+ sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, session_mark)
+ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
  ON CONFLICT (org_id, scope_id, endpoint) DO UPDATE SET auth = excluded.auth, p256dh = excluded.p256dh,
- user_agent = excluded.user_agent, updated_at = excluded.updated_at`,
-			s.org(), s.sid(), sub.Endpoint, sealed, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq)
+ user_agent = excluded.user_agent, updated_at = excluded.updated_at, sso_issuer = excluded.sso_issuer,
+ sso_client_id = excluded.sso_client_id, sso_subject = excluded.sso_subject, sso_sid = excluded.sso_sid,
+ sso_issued_at = excluded.sso_issued_at, session_mark = excluded.session_mark`,
+			s.org(), s.sid(), sub.Endpoint, sealed, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq,
+			sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject, sub.SSOSID, sub.SSOIssuedAt, sub.SessionMark)
 		return err
 	})
 }
@@ -765,7 +771,11 @@ const (
 	sharedRedactDecisions  = `UPDATE kypost_user_state.decisions SET subject = '' WHERE org_id = $1 AND scope_id = $2
  AND message_id = $3 AND subject <> ''`
 	sharedRemoveSubscription = `DELETE FROM kypost_user_state.notifications WHERE org_id = $1 AND scope_id = $2 AND endpoint = $3`
-	sharedRenewDevice        = `UPDATE kypost_user_state.native_devices SET expires_at = $3, hard_expires_at = $4
+	sharedHoldsSubscription  = `SELECT EXISTS(SELECT 1 FROM kypost_user_state.notifications WHERE org_id = $1 AND scope_id = $2 AND endpoint = $3)`
+	sharedHoldsDevice        = `SELECT EXISTS(SELECT 1 FROM kypost_user_state.native_devices WHERE org_id = $1 AND scope_id = $2 AND device_id = $3 AND secret_hash = $4)`
+	sharedEndSubscription    = `DELETE FROM kypost_user_state.notifications WHERE org_id = $1 AND scope_id = $2 AND endpoint = $3
+ AND sso_issuer = $4 AND sso_client_id = $5 AND sso_subject = $6 AND sso_sid = $7 AND sso_issued_at = $8 AND updated_at = $9`
+	sharedRenewDevice = `UPDATE kypost_user_state.native_devices SET expires_at = $3, hard_expires_at = $4
  WHERE org_id = $1 AND scope_id = $2 AND device_id = $5 AND secret_hash = $6 AND expires_at = $7
    AND (hard_expires_at = 0 OR hard_expires_at >= $4)`
 	sharedRemoveDevice     = `DELETE FROM kypost_user_state.native_devices WHERE org_id = $1 AND scope_id = $2 AND device_id = $3`
@@ -779,7 +789,13 @@ const (
  WHERE org_id = $1 AND scope_id = $2 AND device_id = $5 AND enrolled_version = $6 AND enrolled_generation = $7 AND enrolled_fingerprint = $8`
 	sharedConfirmSignInKeys = `UPDATE kypost_user_state.native_devices SET encryption_enrolled = 1, native_signin = 2, openpgp = $3, updated_at = $4,
      enrolled_version = $5, enrolled_generation = $6, enrolled_fingerprint = $7
- WHERE org_id = $1 AND scope_id = $2 AND device_id = $8 AND native_signin IN (1, 2) AND enrolled_generation <= $9`
+ WHERE org_id = $1 AND scope_id = $2 AND device_id = $8 AND native_signin <> 0 AND enrolled_generation <= $9`
+	sharedMayHoldSignInKeys = `UPDATE kypost_user_state.native_devices SET native_signin = 3, updated_at = $3
+ WHERE org_id = $1 AND scope_id = $2 AND device_id = $4 AND (native_signin = 1 OR native_signin < 0)`
+	sharedKeyWriteStarts = `UPDATE kypost_user_state.native_devices SET ` + keyWriteStarts + `, updated_at = $3
+ WHERE org_id = $1 AND scope_id = $2 AND device_id = $4 AND (native_signin = 1 OR native_signin < 0)`
+	sharedKeyWriteFailed = `UPDATE kypost_user_state.native_devices SET ` + keyWriteFailed + `, updated_at = $3
+ WHERE org_id = $1 AND scope_id = $2 AND device_id = $4 AND native_signin < 0`
 	sharedForgetEnrollment = `UPDATE kypost_user_state.native_devices
  SET encryption_enrolled = 0, enrolled_version = 0, enrolled_generation = 0, enrolled_fingerprint = '',
      ` + removeCopy + `, updated_at = $3

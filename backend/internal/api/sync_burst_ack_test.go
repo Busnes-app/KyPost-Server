@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"os"
@@ -17,11 +18,34 @@ import (
 // event "outcome uncertain" and holds the connector.
 const kyIdentityDeliveryTimeout = 5 * time.Second
 
+// The two waits in one directory event fit into the sender's timeout with a second to spare, and
+// provisioning gets no longer than its own. No clock is read, so a busy machine changes nothing.
+func TestDirectoryEventWaitsFitTheTimeout(t *testing.T) {
+	useRealInlineBudget(t)
+	if spare := kyIdentityDeliveryTimeout - syncFenceBudget - inlineProvisionBudget; spare < time.Second {
+		t.Fatalf("locks %s and provisioning %s leave %s of %s", syncFenceBudget, inlineProvisionBudget, spare, kyIdentityDeliveryTimeout)
+	}
+	fx, _ := newOrgFixture(t)
+	asked := false
+	err := fx.srv.provisionInline(t.Context(), func(ctx context.Context, _, _ string) error {
+		asked = true
+		latest := time.Now().Add(inlineProvisionBudget)
+		if end, ok := ctx.Deadline(); !ok || end.After(latest) {
+			t.Errorf("provisioning may run until %v (%v), want %v at the latest", end, ok, latest)
+		}
+		return nil
+	}, "issuer", "subject")
+	if err != nil || !asked {
+		t.Fatalf("not provisioned inline: %v", err)
+	}
+}
+
 // A burst of sign-ups must be acknowledged inside KyIdentity's timeout, event after event.
 // When lock contention hits syncFenceBudget, KyPost answers 503 + Retry-After before the
 // 5-second timeout and the sender retries cleanly until every event is applied.
 // KT_BURST sets the size (default 100); the PR's table used 1,000 on PostgreSQL.
 func TestDirectoryBurstAckTime(t *testing.T) {
+	useRealInlineBudget(t)
 	n := 100
 	if v, err := strconv.Atoi(os.Getenv("KT_BURST")); err == nil && v > 0 {
 		n = v

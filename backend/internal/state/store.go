@@ -72,6 +72,14 @@ type NotificationSubscription struct {
 	P256DH    string `json:"p256dh"`
 	UserAgent string `json:"userAgent,omitempty"`
 	UpdatedAt string `json:"updatedAt"`
+	// The sign-in of the web session that stored it, as NativeDevice has. Empty without one.
+	SSOIssuer   string `json:"-"`
+	SSOClientID string `json:"-"`
+	SSOSubject  string `json:"-"`
+	SSOSID      string `json:"-"`
+	SSOIssuedAt int64  `json:"-"`
+	// SessionMark names that web session, any kind of sign-in. It is no credential.
+	SessionMark string `json:"-"`
 }
 
 type NativeDevice struct {
@@ -156,9 +164,12 @@ type NativeDevice struct {
 // NativeSignInKeys says how a phone that signed in natively stands with the account's mail
 // keys. A key change clears the enrollment record, so that record alone cannot tell a phone
 // that never had keys from one still holding older ones; this can.
+//
+// Below 0 the phone is making the account's keys itself, or a write of them ended unclear. That
+// counts like NativeSignInMayHoldKeys.
 type NativeSignInKeys int
 
-// Both read the row as it was, so they belong in the statement that clears the delivery record.
+// All read the row as it was, so they belong in the statement that clears the delivery record.
 const (
 	// forgetDelivery: a phone at 1 with a delivery on record got it from an older server that did
 	// not move it to 0. Clearing the record must not make it look keyless again.
@@ -166,6 +177,9 @@ const (
 	// removeCopy ends a phone's right to confirm keys by itself. An iPhone may hold them since its
 	// sign-in without having said so; an Android phone gets them only by a delivery.
 	removeCopy = `native_signin = CASE WHEN native_signin = 1 AND enrolled_version = 0 AND platform <> 'ios' THEN 1 ELSE 0 END`
+	// Below 0 the value counts running key writes: -1 is one, -2 two.
+	keyWriteStarts = `native_signin = CASE WHEN native_signin = 1 THEN -1 ELSE native_signin - 1 END`
+	keyWriteFailed = `native_signin = CASE WHEN native_signin = -1 THEN 1 ELSE native_signin + 1 END`
 )
 
 const (
@@ -174,9 +188,12 @@ const (
 	NativeSignInNone NativeSignInKeys = 0
 	// NativeSignInNoKeys has no mail keys yet, so it holds nothing back (PGPV6Ready).
 	NativeSignInNoKeys NativeSignInKeys = 1
-	// NativeSignInOwnKeys got its mail keys with the sign-in and confirmed them; after a key
-	// change it fetches and confirms them again itself.
+	// NativeSignInOwnKeys got its mail keys without a delivery and proved them; after a key
+	// change it fetches and proves them again itself.
 	NativeSignInOwnKeys NativeSignInKeys = 2
+	// NativeSignInMayHoldKeys has been handed a copy it can open, or made the keys itself, and has
+	// not confirmed. It counts like NativeSignInNone, so a key change cannot leave it behind unseen.
+	NativeSignInMayHoldKeys NativeSignInKeys = 3
 )
 
 const (
@@ -1210,12 +1227,92 @@ func (s *Store) pullAfter(after int64) (int64, []pullRow, error) {
 
 // ---- web push subscriptions ------------------------------------------------
 
+// subscriptionsWithoutSignInEnd is when a hosted subscription from before sign-ins were
+// stored ends. A visit until then gives it one, and every subscription stored since has one
+// (api.storeSessionSubscription), so only a browser not used until then loses its own.
+var subscriptionsWithoutSignInEnd = time.Date(2027, time.January, 25, 0, 0, 0, 0, time.UTC)
+
+// LiveNotificationSubscriptions lists the subscriptions that may be sent to. In hosted
+// multi-tenant mode one ends HostedNativeDeviceHardTTL after its sign-in, as a phone does,
+// and is removed here.
+func (s *Store) LiveNotificationSubscriptions(hosted bool, now time.Time) ([]NotificationSubscription, error) {
+	subs, err := s.ListNotificationSubscriptionsStrict()
+	if err != nil || !hosted {
+		return subs, err
+	}
+	return slices.DeleteFunc(subs, func(sub NotificationSubscription) bool {
+		end := subscriptionsWithoutSignInEnd
+		if sub.SSOIssuedAt > 0 {
+			end = time.Unix(sub.SSOIssuedAt, 0).Add(HostedNativeDeviceHardTTL)
+		}
+		if now.Before(end) {
+			return false
+		}
+		_, _ = s.EndNotificationSubscription(sub) // else the next listing does
+		return true
+	}), nil
+}
+
+// HoldsNotificationSubscription reports whether endpoint is still stored for this account.
+func (s *Store) HoldsNotificationSubscription(endpoint string) (held bool, err error) {
+	if s.shared != nil {
+		err = s.row(sharedHoldsSubscription, []any{endpoint}, &held)
+		return held, err
+	}
+	err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM notifications WHERE endpoint = ?)`, endpoint).Scan(&held)
+	return held, err
+}
+
+// HoldsNativeDevice reports whether deviceID is still paired with that secret.
+func (s *Store) HoldsNativeDevice(deviceID, secretHash string) (held bool, err error) {
+	if s.shared != nil {
+		err = s.row(sharedHoldsDevice, []any{deviceID, secretHash}, &held)
+		return held, err
+	}
+	err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM native_devices WHERE device_id = ? AND secret_hash = ?)`, deviceID, secretHash).Scan(&held)
+	return held, err
+}
+
+// EndNotificationSubscriptions removes the subscriptions match names.
+func (s *Store) EndNotificationSubscriptions(match func(NotificationSubscription) bool) error {
+	subs, err := s.ListNotificationSubscriptionsStrict()
+	if err != nil {
+		return err
+	}
+	for _, sub := range subs {
+		if !match(sub) {
+			continue
+		}
+		if _, err := s.EndNotificationSubscription(sub); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// EndNotificationSubscription removes sub only while it is still what was read or stored: a
+// later sign-in, or a later visit, may have stored the same endpoint since.
+func (s *Store) EndNotificationSubscription(sub NotificationSubscription) (bool, error) {
+	args := []any{sub.Endpoint, sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject, sub.SSOSID, sub.SSOIssuedAt, sub.UpdatedAt}
+	if s.shared != nil {
+		n, err := s.exec(sharedEndSubscription, args...)
+		return n > 0, err
+	}
+	res, err := s.db.Exec(`DELETE FROM notifications WHERE endpoint = ? AND sso_issuer = ? AND sso_client_id = ?
+		AND sso_subject = ? AND sso_sid = ? AND sso_issued_at = ? AND updated_at = ?`, args...)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 func (s *Store) ListNotificationSubscriptionsStrict() ([]NotificationSubscription, error) {
 	if s.shared != nil {
 		return s.listSubscriptionsShared()
 	}
 	rows, err := s.db.Query(
-		`SELECT endpoint, auth, p256dh, user_agent, updated_at FROM notifications ORDER BY seq`)
+		`SELECT endpoint, auth, p256dh, user_agent, updated_at, sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, session_mark FROM notifications ORDER BY seq`)
 	if err != nil {
 		slog.Error("state read failed", "field", "notifications", "dir", s.baseDir, "error", err.Error())
 		return nil, err
@@ -1224,7 +1321,7 @@ func (s *Store) ListNotificationSubscriptionsStrict() ([]NotificationSubscriptio
 	hasSealed := false
 	for rows.Next() {
 		var n NotificationSubscription
-		if err := rows.Scan(&n.Endpoint, &n.Auth, &n.P256DH, &n.UserAgent, &n.UpdatedAt); err != nil {
+		if err := rows.Scan(&n.Endpoint, &n.Auth, &n.P256DH, &n.UserAgent, &n.UpdatedAt, &n.SSOIssuer, &n.SSOClientID, &n.SSOSubject, &n.SSOSID, &n.SSOIssuedAt, &n.SessionMark); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -1323,12 +1420,17 @@ func (s *Store) UpsertNotificationSubscription(sub NotificationSubscription) err
 			}
 		}
 		_, err := tx.Exec(
-			`INSERT INTO notifications(endpoint, auth, p256dh, user_agent, updated_at, seq)
-			 VALUES(?, ?, ?, ?, ?, ?)
+			`INSERT INTO notifications(endpoint, auth, p256dh, user_agent, updated_at, seq,
+			   sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, session_mark)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(endpoint) DO UPDATE SET
 			   auth = excluded.auth, p256dh = excluded.p256dh,
-			   user_agent = excluded.user_agent, updated_at = excluded.updated_at`,
-			sub.Endpoint, sealed, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq)
+			   user_agent = excluded.user_agent, updated_at = excluded.updated_at,
+			   sso_issuer = excluded.sso_issuer, sso_client_id = excluded.sso_client_id,
+			   sso_subject = excluded.sso_subject, sso_sid = excluded.sso_sid, sso_issued_at = excluded.sso_issued_at,
+			   session_mark = excluded.session_mark`,
+			sub.Endpoint, sealed, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq,
+			sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject, sub.SSOSID, sub.SSOIssuedAt, sub.SessionMark)
 		return err
 	})
 }
@@ -1928,6 +2030,30 @@ func (s *Store) ConfirmNativeDeviceEnrollment(deviceID string, e DeviceEnrollmen
 	return n == 1, err
 }
 
+// NativeSignInMayHoldKeys moves a phone from "no keys", or from a running key write, to "may hold
+// them". Call it before the keys leave the server. Every other value stays.
+func (s *Store) NativeSignInMayHoldKeys(deviceID string) error {
+	return s.moveSignIn(`native_signin = 3`, `(native_signin = 1 OR native_signin < 0)`, sharedMayHoldSignInKeys, deviceID)
+}
+
+// NativeSignInKeyWriteStarts counts one more running key write by a phone without keys, so that
+// NativeSignInKeyWriteFailed can take back exactly this one.
+func (s *Store) NativeSignInKeyWriteStarts(deviceID string) error {
+	return s.moveSignIn(keyWriteStarts, `(native_signin = 1 OR native_signin < 0)`, sharedKeyWriteStarts, deviceID)
+}
+
+// NativeSignInKeyWriteFailed ends a key write that changed nothing. The phone is back at "no keys"
+// once every running one failed; after one succeeded this changes nothing.
+func (s *Store) NativeSignInKeyWriteFailed(deviceID string) error {
+	return s.moveSignIn(keyWriteFailed, `native_signin < 0`, sharedKeyWriteFailed, deviceID)
+}
+
+func (s *Store) moveSignIn(set, from, shared, deviceID string) error {
+	_, err := s.run(`UPDATE native_devices SET `+set+`, updated_at = ? WHERE device_id = ? AND `+from,
+		shared, time.Now().UTC().Format(time.RFC3339), strings.TrimSpace(deviceID))
+	return err
+}
+
 // ConfirmNativeSignInKeys enrolls a phone that got its mail keys with its native sign-in, so no
 // delivery names them. It reports false, and changes nothing, for a phone in any other state.
 // The caller has checked e against the account's current material and the phone's proof. It never
@@ -1943,7 +2069,7 @@ func (s *Store) ConfirmNativeSignInKeys(deviceID string, e DeviceEnrollment, ope
 	}
 	n, err := s.run(`UPDATE native_devices SET encryption_enrolled = 1, native_signin = 2, openpgp = ?, updated_at = ?,
 		   enrolled_version = ?, enrolled_generation = ?, enrolled_fingerprint = ?
-		 WHERE device_id = ? AND native_signin IN (1, 2) AND enrolled_generation <= ?`, sharedConfirmSignInKeys,
+		 WHERE device_id = ? AND native_signin <> 0 AND enrolled_generation <= ?`, sharedConfirmSignInKeys,
 		caps, time.Now().UTC().Format(time.RFC3339), e.Version, e.Generation, e.Fingerprint, deviceID, e.Generation)
 	return n == 1, err
 }
