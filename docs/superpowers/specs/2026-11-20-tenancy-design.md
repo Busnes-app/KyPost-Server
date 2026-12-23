@@ -693,8 +693,9 @@ What staff can and cannot reach:
   cannot run export for a user (root `AGENTS.md` "user mail import and export"). Staff cannot set
   a password, change an email, or sign in as a user.
 - **Whole-install capsule** (`POST /api/admin/backup/export-capsule`, `api/server.go:698`). It
-  contains every org's mail (unverified in detail). It stays a platform route, and its audit line
-  names it as cross-org. It is the operator's backup path, not a support tool.
+  contains every org's mail (unverified in detail). The capsule
+  routes are platform routes and refuse in multi mode with `409 capsules_off`, and the schedule
+  does not run: the operator backs up the database and the object storage instead.
 
 Single mode: no class changes anything. Today's administrators keep every route.
 

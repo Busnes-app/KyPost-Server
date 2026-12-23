@@ -14,6 +14,18 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
+// realInlineBudget is the server's own limit, before TestMain changes it.
+var realInlineBudget = inlineProvisionBudget
+
+// useRealInlineBudget is for tests of how fast a directory event is answered: they mean nothing
+// with TestMain's minute.
+func useRealInlineBudget(t *testing.T) {
+	t.Helper()
+	old := inlineProvisionBudget
+	inlineProvisionBudget = realInlineBudget
+	t.Cleanup(func() { inlineProvisionBudget = old })
+}
+
 // This package's tests are dominated by Argon2id: it mints or verifies one on
 // nearly every request that touches auth. Nothing here asserts how expensive a
 // hash is, only what the handlers do with one, so the cost is lowered to the
@@ -54,7 +66,7 @@ func TestMain(m *testing.M) {
 	sso.SetTransport(noNetwork{})
 	// Past its second, provisioning inside a directory event is left to the worker, which no
 	// test here runs. On a busy machine the next line then finds no account. Tests about that
-	// second set their own.
+	// second set their own, and tests of the answer time use the real one (useRealInlineBudget).
 	inlineProvisionBudget = time.Minute
 	code := m.Run()
 	restoreIterations()

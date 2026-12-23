@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -73,7 +74,7 @@ var restoredTables = map[string]struct{ fenced, kept []string }{
 }
 
 // restoredDocuments is every document name of a table-mode install, and whether the
-// command removes or replaces it. An unlisted one is refused, as a table is.
+// command removes or replaces it; "*" stands for an ID. An unlisted one is refused, as a table is.
 var restoredDocuments = map[string]bool{
 	sso.NativeRestoreHoldFile: true, sso.NativeRestoreQualificationFile: true, sso.NativeRestoreReleasedFile: true,
 	// Passwords for this server's address books and for outside mail and calendar servers.
@@ -82,8 +83,32 @@ var restoredDocuments = map[string]bool{
 	"kycalendar-deferred.json": false, "kycalendar-e2ee.json": false, "kycalendar-flags.json": false, "kycalendar-invitations.json": false,
 	"mail-defaults.json": false, "mailcache.json": false, "mfa-clear-all.done": false, "mfa-clear-all.progress": false,
 	"native-domain.json": false, "native-domains.json": false, "native-mailbox.json": false, "native-provisioning.json": false, "native-relay.json": false,
-	"pgp-discovery-suppressions.json": false, "pgp-discovery.json": false, "pickup": false, "rules.json": false, "send_as_aliases.json": false,
+	"pgp-discovery-suppressions.json": false, "pgp-discovery.json": false, "pickup": false, "rules.json": false, "sealed-backlog-*.json": false, "send_as_aliases.json": false,
 	"sso-lifecycle.json": false, "sso.json": false, "tuning.md": false, "wkd-domains.json": false,
+}
+
+// documentID is what "*" stands for: the characters of a mailbox ID.
+var documentID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// knownDocument reports whether the document's path is listed: by its own name or a directory
+// of records. A name with an ID is only the document's own, in one person's directory.
+func knownDocument(path string) bool {
+	parts := strings.Split(path, "/")
+	for name := range restoredDocuments {
+		before, after, hasID := strings.Cut(name, "*")
+		if !hasID {
+			if slices.Contains(parts, name) {
+				return true
+			}
+			continue
+		}
+		id, starts := strings.CutPrefix(parts[len(parts)-1], before)
+		id, ends := strings.CutSuffix(id, after)
+		if starts && ends && documentID.MatchString(id) && len(parts) == 3 && parts[0] == "users" {
+			return true
+		}
+	}
+	return false
 }
 
 const restoredCredentials = `path LIKE '%/carddav-auth.json' OR path LIKE '%/carddav-client.json' OR path LIKE '%/imap-config.json'`
@@ -244,7 +269,7 @@ func (r *RestoredDatabase) inspectDocuments(ctx context.Context, report *Restore
 	return r.each(volumes.Kind, func(_ dbbackend.Store, db *sql.DB) error {
 		unknown := map[string]bool{}
 		if err := column(ctx, db, `SELECT path FROM documents ORDER BY path`, func(path string) {
-			if !slices.ContainsFunc(strings.Split(path, "/"), func(part string) bool { _, ok := restoredDocuments[part]; return ok }) {
+			if !knownDocument(path) {
 				unknown[filepath.Base(path)] = true
 			}
 		}); err != nil {
@@ -301,7 +326,15 @@ func (r *RestoredDatabase) inspectStores(ctx context.Context, report *RestoreRep
 	if err != nil {
 		return err
 	}
+	unknown := map[string]bool{}
 	if err := r.each(state.Kind, func(_ dbbackend.Store, db *sql.DB) error {
+		if err := column(ctx, db, `SELECT key FROM meta`, func(key string) {
+			if state.RestoredMeta[key] == "" && !state.BackupSetting(key) {
+				unknown[key] = true
+			}
+		}); err != nil {
+			return err
+		}
 		var returned, interrupted int
 		var mark int64 // the install's own store has it, the mailboxes' have none
 		err := db.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE status='scheduled'), count(*) FILTER (WHERE status IN ('sending','uncertain')),
@@ -315,6 +348,9 @@ func (r *RestoredDatabase) inspectStores(ctx context.Context, report *RestoreRep
 		return err
 	}); err != nil {
 		return err
+	}
+	for _, key := range slices.Sorted(maps.Keys(unknown)) {
+		report.Refusals = append(report.Refusals, "unknown setting "+key)
 	}
 	return r.each(mailbox.Kind, func(s dbbackend.Store, db *sql.DB) error {
 		report.Mailboxes++

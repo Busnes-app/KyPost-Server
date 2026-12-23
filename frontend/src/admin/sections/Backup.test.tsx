@@ -321,3 +321,18 @@ it("Refresh says it is loading, keeps focus, and on success moves focus to the h
   answer({ keyId: "k", paired: false, localDir: "/b", localCopies: [], intervalSec: 0, recent: [], excluded: "x" });
   await waitFor(() => expect(document.activeElement?.textContent).toBe("Sealed backups"));
 });
+
+it("says why a multi-tenant server makes no capsules and offers no action", async () => {
+  vi.mocked(getJSON).mockResolvedValue({
+    off: "Sealed backups are off on a multi-tenant server.",
+    paired: false,
+    localCopies: [],
+    intervalSec: 0,
+    recent: [],
+    excluded: "",
+  });
+  render(<Backup />);
+  await screen.findByText("Sealed backups are off on a multi-tenant server.");
+  expect(screen.queryAllByRole("button")).toEqual([]);
+  expect(screen.getByText("Recent backup activity")).toBeTruthy();
+});
