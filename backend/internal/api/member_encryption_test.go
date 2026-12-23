@@ -433,7 +433,7 @@ func TestUnreadableMemberKeysStopTheSend(t *testing.T) {
 			if err := fx.srv.recipientKeysHealth(t.Context()); err != nil {
 				t.Errorf("degraded before anything failed: %v", err)
 			}
-			if err := fx.srv.requireMemberEncryption(t.Context(), "", "outbox", []mailbox.OutboundDelivery{{Recipients: []string{b}}}); !errors.Is(err, errMemberKeys) {
+			if err := fx.srv.requireMemberEncryption(t.Context(), AuthContext{}, "outbox", []mailbox.OutboundDelivery{{Recipients: []string{b}}}); !errors.Is(err, errMemberKeys) {
 				t.Errorf("the outbox: %v", err)
 			}
 			for name, w := range map[string]*httptest.ResponseRecorder{
