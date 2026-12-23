@@ -150,6 +150,31 @@ func (s *Store) ReleaseRevokedNativeDevice(ctx context.Context, deviceID string)
 	return err
 }
 
+// RowLiveRevokedNativeDevices lists the tombstones whose device row may still be there.
+func (s *Store) RowLiveRevokedNativeDevices(ctx context.Context) ([]RevokedNativeDevice, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT device_id, user_id, secret_hash FROM revoked_native_devices WHERE row_live = 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RevokedNativeDevice
+	for rows.Next() {
+		var rec RevokedNativeDevice
+		if err := rows.Scan(&rec.DeviceID, &rec.UserID, &rec.SecretHash); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// ReleaseGoneNativeDevice is ReleaseRevokedNativeDevice for the tombstone as it was listed:
+// one written since, for the same ID paired and removed again, stays.
+func (s *Store) ReleaseGoneNativeDevice(ctx context.Context, rec RevokedNativeDevice) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE revoked_native_devices SET row_live = 0 WHERE device_id = ? AND secret_hash = ?`, rec.DeviceID, rec.SecretHash)
+	return err
+}
+
 // PruneExpiredRevokedNativeDevices deletes tombstones past their retention window, so the
 // table shrinks without waiting for another revocation.
 func (s *Store) PruneExpiredRevokedNativeDevices(ctx context.Context, now time.Time) error {

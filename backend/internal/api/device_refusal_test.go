@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -887,4 +888,73 @@ func TestFailedRemovalIsFinishedLater(t *testing.T) {
 	if err := rows.QueryRow(`SELECT COUNT(*) FROM native_devices`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("%d rows left (%v)", n, err)
 	}
+}
+
+// A removal that stopped between writing its tombstone and deleting the row: while the row is
+// there, the clean-up leaves the tombstone however old it is. Once the row went another way,
+// the tombstone lapses after its 100 days like any other.
+func TestTombstoneLapsesOnceItsRowIsGone(t *testing.T) {
+	srv := newTestServer(t)
+	user := srv.mustBootstrapUserID(t)
+	store, err := srv.userStore(user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tombstones := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))
+	phones := map[string]phone{}
+	for _, id := range []string{"gone", "stays", "again"} {
+		var p phone
+		p.id, p.secret = pairNativeDevice(t, srv, user, id)
+		phones[id] = p
+		dev, _, err := store.GetNativeDevice(p.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.recordRevokedNativeDevice(t.Context(), dev); err != nil { // and no delete
+			t.Fatal(err)
+		}
+	}
+	sweep := func(want ...string) {
+		t.Helper()
+		srv.releaseGoneDevices(t.Context(), srv.globalStore)
+		if err := srv.globalStore.PruneExpiredRevokedNativeDevices(t.Context(), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := tombstones.Query(`SELECT device_id FROM revoked_native_devices ORDER BY device_id`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var got []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, id)
+		}
+		if err := rows.Err(); err != nil || !slices.Equal(got, want) {
+			t.Fatalf("tombstones %v (%v), want %v", got, err, want)
+		}
+	}
+	// "gone" as idle expiry removes it, "again" paired anew under its ID.
+	if _, err := store.RemoveNativeDevice("gone"); err != nil {
+		t.Fatal(err)
+	}
+	pairNativeDevice(t, srv, user, "again")
+	sweep("again", "gone", "stays") // within the 100 days all are kept
+	if code, reason := phoneAnswer(t, srv, phones["gone"]); code != http.StatusUnauthorized || reason != "device_revoked" {
+		t.Fatalf("within the 100 days: %d %q", code, reason)
+	}
+	if _, err := tombstones.Exec(`UPDATE revoked_native_devices SET expires_at = 1`); err != nil {
+		t.Fatal(err)
+	}
+	sweep("stays")
+	plainAnswer(t, srv, phones["gone"])
+	stays := phones["stays"]
+	if rec := nativeDeviceRequest(srv, http.MethodGet, "/api/client/version", stays.id, stays.secret, nil); rec.Code != http.StatusUnauthorized || nativeErrorCode(rec) != "device_revoked" {
+		t.Fatalf("its row is still there: %d %s, want 401 device_revoked", rec.Code, rec.Body)
+	}
+	// The refusal finished that removal; the next clean-up ends its tombstone too.
+	sweep()
 }

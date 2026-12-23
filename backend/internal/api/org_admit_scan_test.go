@@ -47,6 +47,7 @@ var orgAdmitExempt = map[string]string{
 	"mintSession":                      orgExemptAuthN + " (the session just minted for its account)",
 	"deviceAuthSnapshot":               orgExemptAuthN + " (the paired device's owner; refuses an org-less account in multi mode)",
 	"checkRevokedNativeDevice":         orgExemptAuthN + " (the removed device's owner, once its secret was verified; it admits nothing, only names the reason)",
+	"removedDeviceRowThere":            orgExemptWorker + " (the hourly clean-up of removed devices' tombstones)",
 	"withMCPAuth":                      orgExemptAuthN + " (the agent token's account; sets OrgID)",
 	"handleLogin":                      orgExemptAuthN + " (the password's account)",
 	"handleLoginParams":                "pre-authentication salt lookup by username; it answers an unknown name the same way and reads no store",
