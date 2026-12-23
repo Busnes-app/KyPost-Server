@@ -410,7 +410,7 @@ func (s *Server) localPQRecipient(sender users.User, address string, resolver *k
 		return resolvedKey{}, false, nil
 	}
 	u, ok := idx.owners[norm]
-	if !ok {
+	if !ok || !s.orgAdmit(AuthContext{OrgID: sender.OrgID}, u) {
 		return resolvedKey{}, false, nil
 	}
 	if own, err := s.hasOwnKey(context.Background(), u, address); err != nil || !own {
