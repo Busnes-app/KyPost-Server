@@ -281,7 +281,7 @@ func TestNativeStartAndExchangeFullFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	issued := setupExpiry.Add(-5 * time.Minute)
-	idle, hard := issued.Add(14*24*time.Hour), issued.Add(30*24*time.Hour)
+	idle, hard := issued.Add(14*24*time.Hour), time.Unix(min(issued.Unix(), dev.SSOIssuedAt), 0).UTC().Add(30*24*time.Hour)
 	if dev.ExpiresAt != idle.Unix() || dev.HardExpiresAt != hard.Unix() ||
 		ex.ExpiresAt != idle.Format(time.RFC3339) || ex.HardExpiresAt != hard.Format(time.RFC3339) {
 		t.Fatalf("native expiry: stored %d/%d, response %s/%s, want %v/%v", dev.ExpiresAt, dev.HardExpiresAt, ex.ExpiresAt, ex.HardExpiresAt, idle, hard)
@@ -1066,6 +1066,7 @@ func TestNativeDeviceLifetimeRenewalAndExpiry(t *testing.T) {
 		Platform:   "android",
 		UserID:     u.ID,
 		SecretHash: users.HashDeviceSecret(legSecret),
+		SSOSubject: u.SSOSub, SSOIssuedAt: time.Now().Unix(),
 	}
 	if err := uStore.UpsertNativeDeviceByID(legDev); err != nil {
 		t.Fatal(err)

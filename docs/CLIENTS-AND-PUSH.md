@@ -101,6 +101,11 @@ names the reason only after the secret was checked. Act on `code`, never on the 
 | `429` with `Retry-After` | Too many failed attempts from this address | Wait |
 | `401` without one of these codes | Unknown device or wrong secret | Ask for a new pairing; not a reason to erase |
 
+In hosted (multi-tenant) mode every paired device ends 14 days after its last use and at
+the latest 30 days after the sign-in it came from, QR-paired ones included; use never moves
+the second limit. A device stored without a sign-in is `session_expired` too. Self-hosted
+QR-paired devices have no such limit.
+
 The person comes first, also for a phone whose sign-in is already over: told
 `session_expired`, it hears `device_revoked` once its person is deactivated, removed or
 unlinked or their organisation is deleted, and `org_not_active` while the organisation is
@@ -114,8 +119,7 @@ update, and their apps erase their data.
 
 A device paired with a QR code gets `org_not_active` too. On a hosted server it belongs to the
 KyIdentity sign-in of the browser that showed the code, and gets the same answers as a
-signed-in device. Without such a sign-in, as on a self-hosted server, it gets a plain `401`
-where a signed-in device gets `device_revoked` or `session_expired`. An app that doesn't know
+signed-in device. On a self-hosted server it gets a plain `401` where a signed-in device gets `device_revoked` or `session_expired`. An app that doesn't know
 `org_not_active` must treat any other `403` as an error to show, never as a removal.
 
 ## Push Relays (Cloudflare Workers)
