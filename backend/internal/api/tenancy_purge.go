@@ -271,11 +271,9 @@ func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope) error 
 // recordPurgedDevices stores why for every phone of id whose row is still there, before any
 // step deletes it: the last step keeps of it only what names nobody (state.PurgeUsers).
 //
-// Under the lock a pairing holds from its erasureBegun check to its write: one that passed
+// Under the lock (holdUserPairing) a pairing holds from its erasureBegun check to its write: one that passed
 // the check has written its row by now, and none is written after this.
 func (s *Server) recordPurgedDevices(ctx context.Context, id string) error {
-	s.pairingMu.Lock()
-	defer s.pairingMu.Unlock()
 	release, err := s.holdUserPairing(ctx, id)
 	if err != nil {
 		return err
