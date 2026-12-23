@@ -178,7 +178,8 @@ func (g *restoreGuard) checkConnection(ctx context.Context, c *pgx.Conn) error {
 		return err
 	}
 	var mark int64
-	err = c.QueryRow(ctx, `SELECT value::bigint FROM `+dbbackend.QuoteIdent(schema)+`.meta WHERE key=$1`, state.MetaRestoreMark).Scan(&mark)
+	// One round trip: a statement prepared here would cost every new connection a second one.
+	err = c.QueryRow(ctx, `SELECT value::bigint FROM `+dbbackend.QuoteIdent(schema)+`.meta WHERE key=$1`, pgx.QueryExecModeExec, state.MetaRestoreMark).Scan(&mark)
 	var pg *pgconn.PgError
 	if errors.Is(err, pgx.ErrNoRows) || errors.As(err, &pg) && pg.Code == "42P01" {
 		mark, err = 0, nil // no mark, or no such store
