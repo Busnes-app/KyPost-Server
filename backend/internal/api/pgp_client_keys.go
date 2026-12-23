@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -16,6 +17,72 @@ import (
 // many User IDs is still well under this. The server never parses the blob,
 // so a cap is the only validation available to it.
 const maxWrappedKeyBytes = users.MaxWrappedEnvelopeBytes
+
+// beforeServingWrappedKey notes that an iPhone is about to get a copy its native sign-in can open.
+// From then on it counts (state.NativeSignInMayHoldKeys): otherwise a key change before it confirms
+// would send it mail it cannot open. The account is read again after the note, so the copy it gets
+// is no older than that. Android opens no such copy. On false the answer is written.
+func (s *Server) beforeServingWrappedKey(w http.ResponseWriter, ac AuthContext, u users.User) (users.User, bool) {
+	if ac.DeviceID == "" || !keyringEnvelopeOK(u.PGPPrivateKeyWrapped) {
+		return u, true
+	}
+	store, err := s.userStore(ac.UserID)
+	if err != nil {
+		writeUnavailable(w)
+		return u, false
+	}
+	d, ok, err := store.GetNativeDevice(ac.DeviceID)
+	if err == nil && ok && d.Platform == "ios" && (d.NativeSignIn == state.NativeSignInNoKeys || d.NativeSignIn < 0) {
+		if err = store.NativeSignInMayHoldKeys(ac.DeviceID); err == nil {
+			u, err = s.users.Get(ac.UserID)
+		}
+	}
+	if err != nil {
+		writeUnavailable(w)
+		return u, false
+	}
+	return u, true
+}
+
+// writeAccountKeys runs a write that gives the account new keys. A phone that makes them with its
+// setup token holds them without a delivery, so it counts from before the write. Only a write that
+// changed nothing takes that back, and only its own part: another one by the same phone may be
+// running or done (state.NativeSignInKeyWriteFailed). before is the account as the caller read it.
+func (s *Server) writeAccountKeys(r *http.Request, before users.User, write func() (users.User, error)) (users.User, error) {
+	deviceID, ok := r.Context().Value(nativeSetupDeviceKey{}).(string)
+	if !ok {
+		return write()
+	}
+	store, err := s.userStore(before.ID)
+	if err != nil {
+		return users.User{}, err
+	}
+	if err := store.NativeSignInKeyWriteStarts(deviceID); err != nil {
+		return users.User{}, err
+	}
+	u, err := write()
+	var merr error
+	if err == nil {
+		merr = store.NativeSignInMayHoldKeys(deviceID)
+	} else {
+		// An error does not always mean nothing was written. When in doubt the phone counts.
+		var now users.User
+		now, merr = s.users.Get(before.ID)
+		if merr == nil && now.PGPRevision == before.PGPRevision {
+			if keyWriteFailedHook != nil {
+				keyWriteFailedHook()
+			}
+			merr = store.NativeSignInKeyWriteFailed(deviceID)
+		}
+	}
+	if merr != nil {
+		s.logger.Error("a phone's key write could not be closed; the phone counts as holding keys", "user_id", before.ID, "device_id", deviceID, "error", merr.Error())
+	}
+	return u, err
+}
+
+// keyWriteFailedHook is a test seam: after a failed write read the account, before it is taken back.
+var keyWriteFailedHook func()
 
 // handlePGPWrappedKey returns the caller's own wrapped private key envelope
 // so their browser can unwrap it locally.
@@ -38,6 +105,9 @@ func (s *Server) handlePGPWrappedKey(w http.ResponseWriter, r *http.Request) {
 	}
 	if u.PGPFingerprint == "" {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "no pgp identity configured"})
+		return
+	}
+	if u, ok = s.beforeServingWrappedKey(w, ac, u); !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -123,9 +193,11 @@ func (s *Server) handlePGPIdentityClient(w http.ResponseWriter, r *http.Request)
 	if source != "imported" {
 		source = "generated"
 	}
-	u, err := s.users.SetPGPIdentityClientProtected(
-		ac.UserID, info.Fingerprint, info.KeyID, info.ArmoredPublicKey,
-		wrapped, source, time.Now().UTC().Format(time.RFC3339), req.ExpectedRevision)
+	u, err := s.writeAccountKeys(r, cur, func() (users.User, error) {
+		return s.users.SetPGPIdentityClientProtected(
+			ac.UserID, info.Fingerprint, info.KeyID, info.ArmoredPublicKey,
+			wrapped, source, time.Now().UTC().Format(time.RFC3339), req.ExpectedRevision)
+	})
 	if err != nil {
 		writeUserStoreError(w, err)
 		return

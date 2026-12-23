@@ -325,6 +325,9 @@ func TestProvisionRefusesThePerStoreLayout(t *testing.T) {
 	}
 }
 
+// busyText starts what Provision says after a lock wait of three seconds.
+const busyText = "a table or one of KyPost's roles is in use"
+
 // A server's open transaction does not make provisioning wait, and every request queue
 // behind it, until it ends.
 func TestProvisionGivesUpOnABusyTable(t *testing.T) {
@@ -339,13 +342,37 @@ func TestProvisionGivesUpOnABusyTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
-	if err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), purge); err == nil || !strings.Contains(err.Error(), "a table is in use, or another database") {
+	if err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), purge); err == nil || !strings.Contains(err.Error(), busyText) {
 		t.Fatalf("provisioning beside an open transaction: %v", err)
 	}
 	if err := busy.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
 	e.provision(t, purge[0].PublicKey)
+}
+
+// The same for a role's row that another transaction keeps: the wait for it is as short.
+func TestProvisionGivesUpOnABusyRole(t *testing.T) {
+	e := setup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	release, err := sharedv2test.LockRoles(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	other, err := e.connect(t, "").Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Rollback(context.Background()) }()
+	if _, err := other.Exec(ctx, `ALTER ROLE kypost_owner NOLOGIN`); err != nil {
+		t.Fatal(err)
+	}
+	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	if err := sharedv2.Provision(ctx, e.connect(t, ""), e.scopeKeys(t), purge); err == nil || !strings.Contains(err.Error(), busyText) {
+		t.Fatalf("provisioning beside a held role: %v", err)
+	}
 }
 
 // Another database's provisioning holds the cluster-wide role rows: this one
@@ -437,6 +464,22 @@ ALTER TABLE kypost_mail.messages DROP COLUMN expunged_at`); err != nil {
 	}
 	if n := count(t, e.super, `SELECT count(*) FROM pg_attribute WHERE attrelid = 'kypost_mail.messages'::regclass AND attname = 'expunged_at'`); n != 1 {
 		t.Fatal("expunged_at was not added")
+	}
+}
+
+// A database with phones in it, provisioned before native_signin, gets the column with 0.
+func TestProvisionAddsNativeSignInToExistingDevices(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	if _, err := e.super.Exec(ctx, `ALTER TABLE kypost_user_state.native_devices DROP COLUMN native_signin;
+INSERT INTO kypost_user_state.native_devices (org_id, scope_id, device_id, platform, seq) VALUES ('orgA', 'userA', 'phone', 'android', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		e.provision(t, e.purgePriv.Public().(ed25519.PublicKey))
+		if n := count(t, e.super, `SELECT count(*) FROM kypost_user_state.native_devices WHERE device_id = 'phone' AND native_signin = 0`); n != 1 {
+			t.Fatal("the paired phone did not get native_signin = 0")
+		}
 	}
 }
 
