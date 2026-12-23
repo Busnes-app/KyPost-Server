@@ -36,10 +36,10 @@ func CheckBuildIssuer(issuer string) error {
 
 // hostedCommands are what a hosted build runs besides the server modes (flags only): the
 // multi-aware receiving family, the replica handshake, the entrypoint's native migration and
-// the shared_v2 layout provisioning/probe (KyPost database redesign) and the body size
-// measurement of the hosted layout. The others (setup wizard, backup verbs,
+// the shared_v2 layout provisioning/probe (KyPost database redesign), the body size
+// measurement of the hosted layout and the fences after a database restore. The others (setup wizard, backup verbs,
 // migrate-to-postgres) act on a single-tenant install.
-var hostedCommands = []string{"receiving", "accept-replica-config", "migrate-native", "shared-v2", "body-size-histogram"}
+var hostedCommands = []string{"receiving", "accept-replica-config", "migrate-native", "shared-v2", "body-size-histogram", "fence-restored-database"}
 
 // HostedCommand refuses, in a hosted build, every command outside hostedCommands and every
 // KYPOST_TENANCY but exactly multi (unset included), before any single-tenant default.

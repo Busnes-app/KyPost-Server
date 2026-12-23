@@ -63,6 +63,11 @@ type User struct {
 	CreatedAt          string           `json:"createdAt"`
 	UpdatedAt          string           `json:"updatedAt"`
 	DeactivatedAt      string           `json:"deactivatedAt,omitempty"`
+	// Paused is set while the directory has this app turned off for the person's
+	// organisation or for everyone. The person is refused everywhere, but nothing they hold
+	// ends and their addresses stay. Only the directory sets and lifts it; a deactivation
+	// replaces it.
+	Paused bool `json:"paused,omitempty"`
 	// CredentialGeneration rises with every real role change and every
 	// deactivation, in the same account write. A browser session or AI agent
 	// token is valid only under the generation it was issued with, so one from
@@ -356,6 +361,7 @@ type Public struct {
 	Username           string `json:"username"`
 	Role               Role   `json:"role"`
 	Active             bool   `json:"active"`
+	Paused             bool   `json:"paused,omitempty"`
 	MustChangePassword bool   `json:"mustChangePassword"`
 	CreatedAt          string `json:"createdAt"`
 	UpdatedAt          string `json:"updatedAt"`
@@ -391,6 +397,7 @@ func (u User) Public() Public {
 		Username:           u.Username,
 		Role:               u.Role,
 		Active:             u.Active,
+		Paused:             u.Paused,
 		MustChangePassword: u.MustChangePassword,
 		CreatedAt:          u.CreatedAt,
 		UpdatedAt:          u.UpdatedAt,
@@ -1918,8 +1925,17 @@ func (s *Store) Deactivate(id string) (User, error) {
 		if u.Active {
 			u.RaiseCredentialGeneration()
 		}
-		u.Active = false
+		u.Active, u.Paused = false, false
 		u.DeactivatedAt = time.Now().UTC().Format(time.RFC3339)
+		return nil
+	})
+}
+
+// SetPaused sets or lifts User.Paused. A deactivated account stays as it is: a pause never
+// brings back somebody who lost their access.
+func (s *Store) SetPaused(id string, paused bool) (User, error) {
+	return s.mutate(id, func(u *User) error {
+		u.Paused = paused && u.Active
 		return nil
 	})
 }

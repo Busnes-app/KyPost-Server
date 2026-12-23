@@ -87,7 +87,7 @@ type histogramReport struct {
 	Note              string           `json:"note"`
 }
 
-func runBodySizeHistogram(args []string, out io.Writer) error {
+func runBodySizeHistogram(args []string, out io.Writer) (result error) {
 	fs := flag.NewFlagSet("body-size-histogram", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	corpus := fs.String("corpus", "", "synthetic or real: what the stored mail is")
@@ -108,6 +108,11 @@ func runBodySizeHistogram(args []string, out io.Writer) error {
 	if err := dbbackend.Check(ctx); err != nil {
 		return err
 	}
+	ctx, ended, err := guardCommand(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { result = ended(result) }()
 	h, schemas, err := measureBodySizes(ctx, *maxSchemas, *timeout)
 	if err != nil {
 		return err

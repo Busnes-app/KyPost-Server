@@ -609,6 +609,34 @@ func TestNativeLocalDeliveryHostedPaidGateAndRealOrgGate(t *testing.T) {
 		t.Fatalf("failed import kept its pool reservation: before=%+v after=%+v err=%v", before, after, err)
 	}
 
+	// The app turned off for the recipient -> retryable 451, like a suspended org below.
+	bobID := ""
+	all, err := sender.Accounts.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range all {
+		if u.OrgID == orgB {
+			bobID = u.ID
+		}
+	}
+	if _, err := sender.Accounts.SetPaused(bobID, true); err != nil {
+		t.Fatal(err)
+	}
+	idOff, _ := fsutil.NewUUIDv4()
+	_, err = sender.Send(ctx, alice.ID, idOff, mailbox.OutboundJob{
+		From:            "alice@example.test",
+		NativeSendEpoch: alice.NativeSendEpoch,
+		PGPRevision:     alice.PGPRevision,
+		Deliveries:      []mailbox.OutboundDelivery{{Recipients: []string{"bob@example.test"}, Raw: rawLocal}},
+	})
+	if off := new(textproto.Error); !errors.As(err, &off) || off.Code != 451 {
+		t.Fatalf("app off for the recipient: got %v, want 451", err)
+	}
+	if _, err := sender.Accounts.SetPaused(bobID, false); err != nil {
+		t.Fatal(err)
+	}
+
 	// Recipient org suspended -> retryable 451.
 	applyOrg(orgB, suitedir.OrgSuspended, "eu-central-1", 2)
 	idSusp, _ := fsutil.NewUUIDv4()

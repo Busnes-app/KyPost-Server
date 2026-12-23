@@ -147,6 +147,17 @@ func TestNativeOutboundHoldsANotServedOrg(t *testing.T) {
 	}
 	// Resumed: the job is claimed again (the closed port then refuses it).
 	apply("active", 3)
+	// Served, but the app is off for the sender: held the same way.
+	if _, err := sender.Accounts.SetPaused(u.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sender.Submit(ctx, u.ID, id, 0); !errors.Is(err, ErrNativeOutboundHeld) {
+		t.Fatalf("app off: Submit %v, want held", err)
+	}
+	queued("app off")
+	if _, err := sender.Accounts.SetPaused(u.ID, false); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := sender.Submit(ctx, u.ID, id, 0); errors.Is(err, ErrNativeOutboundHeld) {
 		t.Fatal("an active org's send is still held")
 	}

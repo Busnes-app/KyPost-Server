@@ -686,6 +686,9 @@ func (s *Server) scheduledAuthority(ctx context.Context, j scheduledJob, now tim
 	if !u.Active || u.MustChangePassword || u.NativeSendEpoch != j.Job.NativeSendEpoch || (s.multiTenant() && u.OrgID == "") {
 		return reasonAccount, nil
 	}
+	if u.Paused {
+		return reasonHeld, nil
+	}
 	if sso.SenderAuthorityCurrent(u, j.Job) != nil {
 		return reasonKeys, nil
 	}
