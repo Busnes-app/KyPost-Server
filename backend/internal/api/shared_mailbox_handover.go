@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,6 +17,10 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
+// errMembersUnconfirmed: a restore takes away every member list, since it cannot know who left
+// after the backup. Until the hold is released, a mailbox without a list may have members.
+var errMembersUnconfirmed = errors.New("its members are not confirmed since the restore")
+
 // sharedMailboxes is the ledger's view of a mailbox's members (sso.SharedMailboxes). Its
 // methods run under the directory fence, inside the ledger's write.
 type sharedMailboxes struct{ s *Server }
@@ -27,6 +32,13 @@ func (h sharedMailboxes) Members(ctx context.Context, box, owner string) ([]stri
 	from, err := h.s.users.Get(owner)
 	if err != nil {
 		return nil, err
+	}
+	if _, held := h.s.heldEpoch(); held {
+		if listed, err := tenancy.MembersListed(ctx, h.s.tenancy, box); err != nil {
+			return nil, err
+		} else if !listed {
+			return nil, fmt.Errorf("mailbox %s: %w", box, errMembersUnconfirmed)
+		}
 	}
 	ids, err := tenancy.MailboxMembers(ctx, h.s.tenancy, box)
 	if err != nil {

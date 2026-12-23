@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
@@ -427,5 +428,53 @@ func TestAMemberChangeCannotCrossAHandOver(t *testing.T) {
 	left, err := tenancy.MailboxMembers(context.Background(), fx.srv.tenancy, box)
 	if owner, ownerErr := fx.srv.extraMailboxOwner(box); err != nil || ownerErr != nil || owner != fx.a.ID || !slices.Contains(left, fx.other.ID) {
 		t.Fatal("after the hand-over", owner, left, err, ownerErr)
+	}
+}
+
+// TestARestoreDoesNotEraseASharedMailbox: a restore takes the member lists away, and then
+// KyIdentity names who was erased since the backup. The erased owner's mailbox waits until
+// staff confirm its members, or that it has none.
+func TestARestoreDoesNotEraseASharedMailbox(t *testing.T) {
+	for name, confirmed := range map[string]bool{"a member": true, "nobody": false} {
+		t.Run(name, func(t *testing.T) {
+			fx, _, staff := staffFixture(t)
+			px, ctx, box := &purgeFixture{orgFixture: fx, db: fx.srv.tenancy}, context.Background(), fx.other.extra
+			check(fx, tenancy.SetMailboxMembers(ctx, px.db, box, []string{fx.a.ID}))
+			epoch := heldAfterRestore(t, px)
+			_, err := px.db.Exec(`DELETE FROM mailbox_members`)
+			check(fx, err)
+			idp := newOrgsIdP(t)
+			pointAtOrgs(t, fx.srv, idp, "suite-secret")
+			idp.mu.Lock()
+			idp.erased = []erasedSubject{{Sub: "member-a2", OrgID: orgA, Revision: 1}}
+			idp.mu.Unlock()
+			idp.set(0, listed(orgA, suitedir.OrgActive, 5), listed(orgB, suitedir.OrgActive, 6))
+			if err := fx.srv.restoreReads(ctx, epoch, time.Now()); !errors.Is(err, errMembersUnconfirmed) {
+				t.Fatal("the erasure did not wait for the members:", err)
+			}
+			check(fx, fx.srv.runPurges(ctx, time.Now()))
+			if owner, err := fx.srv.extraMailboxOwner(box); err != nil || owner != fx.other.ID {
+				t.Fatal("the mailbox did not wait with its owner", owner, err)
+			}
+			if read, err := tenancy.RestoreRead(ctx, px.db, epoch); err != nil || read {
+				t.Fatal("the hold could be released", err)
+			}
+			body := `{"members":[]}`
+			if confirmed {
+				body = `{"members":["` + fx.a.ID + `"]}`
+			}
+			if w := fx.staffCall(staff, "POST", "/api/admin/mailboxes/"+box+"/members", body, orgA); w.Code != http.StatusOK {
+				t.Fatal("staff could not confirm the members", w.Code, w.Body)
+			}
+			check(fx, fx.srv.restoreReads(ctx, epoch, time.Now()))
+			check(fx, fx.srv.runPurges(ctx, time.Now()))
+			owner, err := fx.srv.extraMailboxOwner(box)
+			if confirmed && (err != nil || owner != fx.a.ID) {
+				t.Fatal("the mailbox did not pass to its member", owner, err)
+			}
+			if _, ok, err := fx.srv.ssoLifecycle.NativeMailboxAssignment(box); !confirmed && (ok || err != nil) {
+				t.Fatal("a mailbox confirmed as nobody else's stayed", err)
+			}
+		})
 	}
 }

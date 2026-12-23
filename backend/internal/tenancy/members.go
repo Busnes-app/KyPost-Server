@@ -37,6 +37,13 @@ func MailboxMembers(ctx context.Context, db *sql.DB, mailbox string) ([]string, 
 	return out, nil
 }
 
+// MembersListed reports whether anybody ever saved a member list for mailbox, an empty one
+// included.
+func MembersListed(ctx context.Context, db *sql.DB, mailbox string) (listed bool, err error) {
+	err = db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM mailbox_members WHERE mailbox = ?)`, mailbox).Scan(&listed)
+	return listed, err
+}
+
 // MailBlockOwner resolves the install's org and shared-mailbox policy scope.
 func MailBlockOwner(db *sql.DB) func(context.Context, string, string, string) (string, bool, error) {
 	if db == nil {

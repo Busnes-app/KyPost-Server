@@ -126,6 +126,9 @@ Amendment of 2026-12-23. A shared mailbox outlives its owner.
   (`mailbox.hand_over`, opaque IDs) come first and can be repeated. An erasure passes the mailboxes
   on and commits that under the directory fence before it records what it will delete, so a hand-over,
   an erasure and a change of members cannot cross. If a hand-over fails, the erasure does not start.
+  After a restore nobody can know from the database who was a member last. While the restore hold
+  stands, a mailbox without a saved member list therefore stops its owner's erasure, and the log
+  names the mailbox, until staff save a list. An empty list means nobody.
 - **Reading.** Mail sealed to the members opens for the new owner as before. Mail encrypted to the
   former owner alone stays in place, and the web client says "Encrypted for people who no longer
   have access to this mailbox".

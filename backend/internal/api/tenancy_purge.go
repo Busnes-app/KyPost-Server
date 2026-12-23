@@ -94,8 +94,21 @@ func (s *Server) beginPurge(ctx context.Context, scope tenancy.PurgeScope, now t
 	if scope.Org == s.staffOrg || !config.ValidOrgID(scope.Org) {
 		return nil
 	}
-	return s.withAccountOrgFence(ctx, scope.Org, false, func(ctx context.Context) error { return s.beginPurgeHeld(ctx, scope, now) })
+	return s.withAccountOrgFence(ctx, scope.Org, false, func(ctx context.Context) error {
+		if scope.Subject != "" {
+			fctx, release, err := s.ssoLifecycle.LockDirectoryContext(ctx)
+			if err != nil {
+				return err
+			}
+			defer release()
+			ctx = fctx
+		}
+		return s.beginPurgeHeld(ctx, scope, now)
+	})
 }
+
+// beginPurgeHeld is beginPurge for a caller that holds the org's fence and, for one member,
+// the directory fence.
 func (s *Server) beginPurgeHeld(ctx context.Context, scope tenancy.PurgeScope, now time.Time) error {
 	if scope.Org == s.staffOrg || !config.ValidOrgID(scope.Org) {
 		return nil
@@ -103,16 +116,24 @@ func (s *Server) beginPurgeHeld(ctx context.Context, scope tenancy.PurgeScope, n
 	if done, err := tenancy.Purged(ctx, s.tenancy, scope.Org, scope.Subject); err != nil || done {
 		return err
 	}
-	// A member's shared mailboxes pass to the others and are committed as theirs before the
-	// snapshot says what goes. eraseMember holds the directory fence through both.
-	if scope.Subject != "" {
-		if err := s.ssoLifecycle.HandOverMailboxesHeld(ctx, s.ssoStore.Load().IssuerURL, scope.Subject); err != nil {
-			return err
-		}
-	}
 	snap, err := s.purgeSnapshot(ctx, scope)
 	if err != nil {
 		return err
+	}
+	// A member's shared mailboxes pass to the others and are committed as theirs before the
+	// snapshot that counts says what goes. The caller holds the directory fence through all.
+	if scope.Subject != "" {
+		for _, member := range snap.Subjects {
+			if err := s.ssoLifecycle.HandOverMailboxesHeld(ctx, member.Issuer, member.Subject); err != nil {
+				if errors.Is(err, errMembersUnconfirmed) {
+					s.logger.Error("an erasure waits: confirm who has access to the mailbox, or that nobody has", "error", err.Error())
+				}
+				return err
+			}
+		}
+		if snap, err = s.purgeSnapshot(ctx, scope); err != nil {
+			return err
+		}
 	}
 	_, err = tenancy.StartPurge(ctx, s.tenancy, scope, snap, now)
 	return err
