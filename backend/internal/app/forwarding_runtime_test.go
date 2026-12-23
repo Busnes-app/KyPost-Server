@@ -41,7 +41,6 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 		redirect   string
 	}{
 		{"keep-copy", ingress.ScanClean, true, true, false, 250, true, ""},
-		{"paused-while-preparing", ingress.ScanClean, true, true, false, 250, true, ""},
 		{"no-copy-only-on-acceptance", ingress.ScanClean, false, true, false, 250, false, ""},
 		{"no-copy-uncertain-falls-back", ingress.ScanClean, false, true, false, 0, true, ""},
 		{"unknown-scanner-verdict", ingress.ScanUnknown, false, false, false, 0, true, ""},
@@ -194,8 +193,10 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 				if _, err := r.accounts.SetPaused(u.ID, true); err != nil {
 					t.Fatal(err)
 				}
-				if err := r.dispatchForwards(ctx); err != nil {
-					t.Fatal(err)
+				for range 5 { // more often than a job has attempts
+					if err := r.dispatchForwards(ctx); err != nil {
+						t.Fatal(err)
+					}
 				}
 				if jobs, err := r.holding.ReadyForwardAttempts(ctx); err != nil || len(jobs) != 1 || len(observed) != 0 {
 					t.Fatalf("paused owner: %d jobs left, %d sent (%v)", len(jobs), len(observed), err)
@@ -204,19 +205,23 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if tc.name == "paused-while-preparing" {
-				forwardPreparedHook = func() {
-					if _, err := r.accounts.SetPaused(u.ID, true); err != nil {
-						t.Error(err)
+			if tc.name == "keep-copy" { // a pause can't come between the check and the attempt
+				tried := 0
+				forwardBeginHook = func() {
+					tried++
+					short, stop := context.WithTimeout(ctx, 200*time.Millisecond)
+					defer stop()
+					if _, release, err := r.life.LockDirectorySubjectContext(short, u.SSOIssuer, u.SSOSub); err == nil {
+						release()
+						t.Error("a directory update got its lock while a forward began")
 					}
 				}
-				err := r.dispatchForwards(ctx)
-				forwardPreparedHook = nil
-				outcomes, oerr := r.holding.ForwardOutcomes(ctx, u.ID)
-				if err != nil || oerr != nil || len(observed) != 0 || outcomes != (ingress.ForwardOutcomes{Pending: 1}) {
-					t.Fatalf("sent %d, outcomes %+v (%v, %v); want it kept for a later attempt", len(observed), outcomes, err, oerr)
-				}
-				return
+				t.Cleanup(func() {
+					forwardBeginHook = nil
+					if tried == 0 {
+						t.Error("the forward's start was not reached")
+					}
+				})
 			}
 			if err := r.dispatchForwards(ctx); err != nil {
 				t.Fatal(err)
