@@ -943,15 +943,36 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err == nil {
+		// Read before the session goes: whose it is. Its push subscription goes with it, also
+		// when the page could not remove it or is gone.
+		sess, known, _ := s.lookupSession(r.Context(), c.Value)
 		if err := s.dropSession(r.Context(), c.Value); err != nil {
 			writeUnavailable(w)
 			return
+		}
+		if known {
+			s.endSessionSubscriptions(sess.UserID, sessionMark(c.Value))
 		}
 	}
 	secure := isRequestSecure(r)
 	http.SetCookie(w, &http.Cookie{Name: "kypost_session", Value: "", Path: "/", Expires: time.Unix(0, 0), MaxAge: -1, HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode})
 	http.SetCookie(w, &http.Cookie{Name: "csrf_token", Value: "", Path: "/", Expires: time.Unix(0, 0), MaxAge: -1, HttpOnly: false, Secure: secure, SameSite: http.SameSiteLaxMode})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// endSessionSubscriptions removes the push subscriptions userID's session mark stored. The
+// session is gone already, so none is stored after this (handleNotificationSubscriptions
+// takes its own back). A failure never holds back a sign-out: it is retried, then logged.
+func (s *Server) endSessionSubscriptions(userID, mark string) {
+	var err error
+	for range 3 {
+		if err = s.withUserStoreForRevocation(userID, func(store *state.Store) error {
+			return store.EndNotificationSubscriptions(func(sub state.NotificationSubscription) bool { return sub.SessionMark == mark })
+		}); err == nil || errors.Is(err, users.ErrNotFound) {
+			return
+		}
+	}
+	s.logger.Error("push subscription of a signed-out session not removed", "user_id", userID, "error", err.Error())
 }
 
 // currentSessionToken returns the kypost_session cookie value on r, or "" if

@@ -92,7 +92,8 @@ Firebase credential guidance:
 A browser's push subscription outlives the web session, so notifications go on while nobody
 has KyPost open. It ends when:
 
-- the person signs out in that browser, or turns notifications off there
+- the person signs out in that browser, or turns notifications off there. The server removes it
+  itself, also when the page could not
 - KyIdentity ends the sign-in it was stored in: a sign-out, "Sign out other sessions" or an
   administrator's "Revoke sessions" (hosted servers)
 - the password is changed or reset, two-factor sign-in is cleared, or the account is

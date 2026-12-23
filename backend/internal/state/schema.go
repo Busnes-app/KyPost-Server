@@ -565,6 +565,7 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	{"notifications", "sso_subject", "TEXT NOT NULL DEFAULT ''"},
 	{"notifications", "sso_sid", "TEXT NOT NULL DEFAULT ''"},
 	{"notifications", "sso_issued_at", "INTEGER NOT NULL DEFAULT 0"},
+	{"notifications", "session_mark", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "sso_issuer", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "sso_client_id", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "sso_subject", "TEXT NOT NULL DEFAULT ''"},

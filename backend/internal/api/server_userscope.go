@@ -1237,12 +1237,14 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 // succeeds.
 func (s *Server) revokeUserDevices(userID string) error {
 	return s.withUserStoreForRevocation(userID, func(store *state.Store) error {
-		if err := store.EndNotificationSubscriptions(func(state.NotificationSubscription) bool { return true }); err != nil {
-			return fmt.Errorf("remove browser push subscriptions: %w", err)
+		// A failure here is reported, but the devices are ended first.
+		pushErr := store.EndNotificationSubscriptions(func(state.NotificationSubscription) bool { return true })
+		if pushErr != nil {
+			pushErr = fmt.Errorf("remove browser push subscriptions: %w", pushErr)
 		}
 		devices, err := store.ListNativeDevicesStrict()
 		if err != nil {
-			return err
+			return errors.Join(pushErr, err)
 		}
 		for _, dev := range devices {
 			if dev.SSOIssuer != "" {
@@ -1250,17 +1252,17 @@ func (s *Server) revokeUserDevices(userID string) error {
 					dev.UserID = userID
 				}
 				if err := s.recordRevokedNativeDevice(context.Background(), dev); err != nil {
-					return fmt.Errorf("record revoked native device %q: %w", dev.DeviceID, err)
+					return errors.Join(pushErr, fmt.Errorf("record revoked native device %q: %w", dev.DeviceID, err))
 				}
 			}
 			if _, err := s.removeRevokedNativeDevice(context.Background(), store, dev); err != nil {
-				return fmt.Errorf("remove native device %q: %w", dev.DeviceID, err)
+				return errors.Join(pushErr, fmt.Errorf("remove native device %q: %w", dev.DeviceID, err))
 			}
 			s.userMu.Lock()
 			delete(s.deviceIndex, dev.DeviceID)
 			s.userMu.Unlock()
 		}
-		return nil
+		return pushErr
 	})
 }
 

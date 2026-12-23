@@ -326,7 +326,7 @@ func TestSharedHostedResendShowsNoSubject(t *testing.T) {
 	}
 }
 
-// The web fanout asks before every subscription after the first, and on "no"
+// The web fanout asks before every subscription, and on "no"
 // leaves the rest open. (netguard refuses a loopback push service, so whether
 // one was reached cannot be seen here; what is asked and left open can.)
 func TestWebPushStopsWhenNotKept(t *testing.T) {
@@ -339,6 +339,9 @@ func TestWebPushStopsWhenNotKept(t *testing.T) {
 	var keys []string
 	for i := range 4 {
 		sub := state.NotificationSubscription{Endpoint: fmt.Sprintf("https://127.0.0.1:1/%d", i)}
+		if err := store.UpsertNotificationSubscription(sub); err != nil {
+			t.Fatal(err)
+		}
 		subs, keys = append(subs, sub), append(keys, WebPushKey(sub.Endpoint))
 	}
 	asked := 0

@@ -164,7 +164,11 @@ func (s *Server) handleNotificationSubscriptions(w http.ResponseWriter, r *http.
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "known": false, "subscriptions": len(live)})
 			return
 		}
-		if sess, _, ok := s.sessionOf(r); ok && sess.SSO.Subject != "" {
+		sess, token, ok := s.sessionOf(r)
+		if ok {
+			sub.SessionMark = sessionMark(token)
+		}
+		if ok && sess.SSO.Subject != "" {
 			sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject = sess.SSO.Issuer, sess.SSO.ClientID, sess.SSO.Subject
 			sub.SSOSID, sub.SSOIssuedAt = sess.SSO.SessionID, sess.SSO.IssuedAt.Unix()
 		}
@@ -188,7 +192,7 @@ func (s *Server) handleNotificationSubscriptions(w http.ResponseWriter, r *http.
 		// A logout or revocation since withAuth admitted this request has already removed
 		// what it found.
 		if _, _, live := s.sessionOf(r); !live {
-			_ = store.EndNotificationSubscription(sub) // a newer sign-in may have stored it since
+			_, _ = store.EndNotificationSubscription(sub) // a newer sign-in may have stored it since
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}

@@ -3,6 +3,10 @@ package processor
 import (
 	"context"
 	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -95,6 +99,11 @@ func TestPushAsksBeforeEachDestination(t *testing.T) {
 			return nil
 		}))
 		devices := []state.NativeDevice{{DeviceID: "one", Platform: "android", PushToken: "t1"}, {DeviceID: "two", Platform: "android", PushToken: "t2"}}
+		for _, d := range devices {
+			if err := uc.store.UpsertNativeDeviceByID(d); err != nil {
+				t.Fatal(err)
+			}
+		}
 		// No relay is configured, so every phone it turns to fails and is counted here.
 		tried := 0
 		out, err := SendNativePushToDevices(t.Context(), NewNativePushDispatcher(p.log, "", "", nil), p.health, uc.store, devices,
@@ -115,3 +124,102 @@ func TestPushAsksBeforeEachDestination(t *testing.T) {
 type orgGateFunc func() error
 
 func (f orgGateFunc) Serve(context.Context, string) error { return f() }
+
+// A browser signed out, or a phone removed, after the fanout listed it is not sent to. When
+// its row cannot be read it stays to be sent. A push service that calls an endpoint gone ends
+// the subscription that was sent to, not one a later visit stored under it.
+func TestPushReachesOnlyWhatIsStillThere(t *testing.T) {
+	t.Setenv("SECRET_DIR", t.TempDir())
+	device := keyedUnifiedPushDevice(t)
+	keyPath, public := writeVAPIDKeyFile(t)
+	previous := webPushDial
+	webPushDial = (&net.Dialer{}).DialContext
+	t.Cleanup(func() { webPushDial = previous })
+	for _, c := range []struct {
+		name          string
+		answer        int
+		before        func(t *testing.T, s *state.Store, sub state.NotificationSubscription)
+		during        func(t *testing.T, s *state.Store, sub state.NotificationSubscription)
+		reached, open int
+		left          int
+	}{
+		{name: "there", answer: http.StatusCreated, reached: 1, left: 1},
+		{name: "signed out since it was listed", answer: http.StatusCreated, before: func(t *testing.T, s *state.Store, sub state.NotificationSubscription) {
+			if _, err := s.RemoveNotificationSubscription(sub.Endpoint); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "unreadable", answer: http.StatusCreated, before: func(t *testing.T, s *state.Store, _ state.NotificationSubscription) {
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}, open: 1, left: -1},
+		{name: "gone", answer: http.StatusGone, reached: 1},
+		{name: "gone, stored again meanwhile", answer: http.StatusGone, during: func(t *testing.T, s *state.Store, sub state.NotificationSubscription) {
+			sub.UpdatedAt = "later"
+			if err := s.UpsertNotificationSubscription(sub); err != nil {
+				t.Error(err)
+			}
+		}, reached: 1, left: 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			store, err := state.New(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			var sub state.NotificationSubscription
+			reached := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				reached++
+				if c.during != nil {
+					c.during(t, store, sub)
+				}
+				w.WriteHeader(c.answer)
+			}))
+			t.Cleanup(server.Close)
+			sub = state.NotificationSubscription{Endpoint: server.URL + "/1", P256DH: device.P256DH, Auth: device.Auth, UpdatedAt: "first"}
+			if err := store.UpsertNotificationSubscription(sub); err != nil {
+				t.Fatal(err)
+			}
+			if c.before != nil {
+				c.before(t, store, sub)
+			}
+			out, err := SendWebPushTo(t.Context(), store, []state.NotificationSubscription{sub}, public, keyPath, 60, []byte(`{}`), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reached != c.reached || len(out.Open) != c.open {
+				t.Errorf("reached %d, open %d; want %d, %d", reached, len(out.Open), c.reached, c.open)
+			}
+			if c.left >= 0 {
+				if subs, err := store.ListNotificationSubscriptionsStrict(); err != nil || len(subs) != c.left {
+					t.Errorf("%d left (%v), want %d", len(subs), err, c.left)
+				}
+			}
+		})
+	}
+
+	// The same for a phone: removed, or paired again with another secret, since it was listed.
+	p, uc, _ := incomingPollerForTest(t)
+	listed := []state.NativeDevice{{DeviceID: "kept", Platform: "android", PushToken: "1", SecretHash: "a"}, {DeviceID: "removed", Platform: "android", PushToken: "2", SecretHash: "b"}, {DeviceID: "again", Platform: "android", PushToken: "3", SecretHash: "c"}}
+	for _, d := range listed {
+		if d.DeviceID == "removed" {
+			continue
+		}
+		if d.DeviceID == "again" {
+			d.SecretHash = "new"
+		}
+		if err := uc.store.UpsertNativeDeviceByID(d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var tried []string
+	if _, err := SendNativePushToDevices(t.Context(), NewNativePushDispatcher(p.log, "", "", nil), p.health, uc.store, listed, NativePushMessage{Title: "t"},
+		func(d state.NativeDevice, _ string, _ error) { tried = append(tried, d.DeviceID) }); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(tried, []string{"kept"}) {
+		t.Errorf("tried %q, want only the phone still paired", tried)
+	}
+}

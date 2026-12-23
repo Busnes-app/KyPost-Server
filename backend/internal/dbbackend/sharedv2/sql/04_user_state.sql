@@ -101,6 +101,8 @@ ALTER TABLE kypost_user_state.notifications ADD COLUMN IF NOT EXISTS sso_client_
 ALTER TABLE kypost_user_state.notifications ADD COLUMN IF NOT EXISTS sso_subject TEXT NOT NULL DEFAULT '';
 ALTER TABLE kypost_user_state.notifications ADD COLUMN IF NOT EXISTS sso_sid TEXT NOT NULL DEFAULT '';
 ALTER TABLE kypost_user_state.notifications ADD COLUMN IF NOT EXISTS sso_issued_at BIGINT NOT NULL DEFAULT 0;
+-- The web session that stored it last: signing out of that session removes it.
+ALTER TABLE kypost_user_state.notifications ADD COLUMN IF NOT EXISTS session_mark TEXT NOT NULL DEFAULT '';
 -- Part B (spec §3.2 item 3): a new-mail notification recorded in the same
 -- transaction as its message's decision, until every destination is reached,
 -- gone, or the notification is too old to be useful. It stores no content: a

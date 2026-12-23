@@ -513,7 +513,7 @@ func (s *Store) listSubscriptionsShared() ([]NotificationSubscription, error) {
 	var out []NotificationSubscription
 	err := s.stx(context.Background(), true, false, func(ctx context.Context, tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT endpoint, auth, p256dh, user_agent, updated_at,
- sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at FROM kypost_user_state.notifications
+ sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, session_mark FROM kypost_user_state.notifications
  WHERE org_id = $1 AND scope_id = $2 ORDER BY seq`, s.org(), s.sid())
 		if err != nil {
 			return err
@@ -557,14 +557,14 @@ func (s *Store) upsertSubscriptionShared(sub NotificationSubscription) error {
 			}
 		}
 		_, err := tx.Exec(ctx, `INSERT INTO kypost_user_state.notifications (org_id, scope_id, endpoint, auth, p256dh, user_agent, updated_at, seq,
- sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at)
- VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+ sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, session_mark)
+ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
  ON CONFLICT (org_id, scope_id, endpoint) DO UPDATE SET auth = excluded.auth, p256dh = excluded.p256dh,
  user_agent = excluded.user_agent, updated_at = excluded.updated_at, sso_issuer = excluded.sso_issuer,
  sso_client_id = excluded.sso_client_id, sso_subject = excluded.sso_subject, sso_sid = excluded.sso_sid,
- sso_issued_at = excluded.sso_issued_at`,
+ sso_issued_at = excluded.sso_issued_at, session_mark = excluded.session_mark`,
 			s.org(), s.sid(), sub.Endpoint, sealed, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq,
-			sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject, sub.SSOSID, sub.SSOIssuedAt)
+			sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject, sub.SSOSID, sub.SSOIssuedAt, sub.SessionMark)
 		return err
 	})
 }
@@ -770,6 +770,8 @@ const (
 	sharedRedactDecisions  = `UPDATE kypost_user_state.decisions SET subject = '' WHERE org_id = $1 AND scope_id = $2
  AND message_id = $3 AND subject <> ''`
 	sharedRemoveSubscription = `DELETE FROM kypost_user_state.notifications WHERE org_id = $1 AND scope_id = $2 AND endpoint = $3`
+	sharedHoldsSubscription  = `SELECT EXISTS(SELECT 1 FROM kypost_user_state.notifications WHERE org_id = $1 AND scope_id = $2 AND endpoint = $3)`
+	sharedHoldsDevice        = `SELECT EXISTS(SELECT 1 FROM kypost_user_state.native_devices WHERE org_id = $1 AND scope_id = $2 AND device_id = $3 AND secret_hash = $4)`
 	sharedEndSubscription    = `DELETE FROM kypost_user_state.notifications WHERE org_id = $1 AND scope_id = $2 AND endpoint = $3
  AND sso_issuer = $4 AND sso_client_id = $5 AND sso_subject = $6 AND sso_sid = $7 AND sso_issued_at = $8 AND updated_at = $9`
 	sharedRenewDevice = `UPDATE kypost_user_state.native_devices SET expires_at = $3, hard_expires_at = $4

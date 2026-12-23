@@ -53,6 +53,9 @@ func WebPushKey(endpoint string) string {
 // itself has already synced either way.
 const pushFanoutBudget = 60 * time.Second
 
+// webPushDial refuses private addresses; tests that need an answer dial their own server.
+var webPushDial = netguard.Dialer(nil)
+
 // SendWebPushTo dispatches payloadBytes to subs (store's subscriptions, filtered by the
 // caller) via the standard Web Push protocol, using the VAPID key material at
 // privateKeyPath/publicKey and the given ttlSeconds. Subscriptions the push
@@ -93,7 +96,7 @@ func SendWebPushTo(ctx context.Context, store *state.Store, subs []state.Notific
 		// rather than refusing produces the same outcome.
 		HTTPClient: &http.Client{
 			Timeout:   15 * time.Second,
-			Transport: &http.Transport{DialContext: netguard.Dialer(nil)},
+			Transport: &http.Transport{DialContext: webPushDial},
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -105,7 +108,7 @@ func SendWebPushTo(ctx context.Context, store *state.Store, subs []state.Notific
 
 	sent := 0
 	failed := 0
-	staleEndpoints := []string{}
+	var stale []state.NotificationSubscription
 	var open []string
 	for i, sub := range subs {
 		// Budget spent (or shutdown, or no longer ours): stop dialling. The rest are counted
@@ -118,6 +121,14 @@ func SendWebPushTo(ctx context.Context, store *state.Store, subs []state.Notific
 				open = append(open, WebPushKey(rest.Endpoint))
 			}
 			break
+		}
+		// Removed since it was listed, as by a sign-out: nothing left to reach. Not known: later.
+		if held, err := store.HoldsNotificationSubscription(sub.Endpoint); err != nil {
+			failed++
+			open = append(open, WebPushKey(sub.Endpoint))
+			continue
+		} else if !held {
+			continue
 		}
 		resp, err := webpush.SendNotificationWithContext(ctx, payloadBytes, &webpush.Subscription{
 			Endpoint: sub.Endpoint,
@@ -138,15 +149,15 @@ func SendWebPushTo(ctx context.Context, store *state.Store, subs []state.Notific
 		}
 		failed++
 		if resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusNotFound {
-			staleEndpoints = append(staleEndpoints, sub.Endpoint)
+			stale = append(stale, sub)
 		} else {
 			open = append(open, WebPushKey(sub.Endpoint))
 		}
 	}
 
 	removed := 0
-	for _, endpoint := range staleEndpoints {
-		ok, err := store.RemoveNotificationSubscription(endpoint)
+	for _, sub := range stale { // not what a later visit stored under the endpoint
+		ok, err := store.EndNotificationSubscription(sub)
 		if err == nil && ok {
 			removed++
 		}
@@ -340,6 +351,13 @@ func SendNativePushToDevices(ctx context.Context, dispatcher *NativePushDispatch
 				reopen(rest)
 			}
 			break
+		}
+		if held, err := store.HoldsNativeDevice(device.DeviceID, device.SecretHash); err != nil {
+			failed++
+			reopen(device)
+			continue
+		} else if !held {
+			continue // removed since it was listed
 		}
 		platform := strings.ToLower(strings.TrimSpace(device.Platform))
 		if platform == "" {

@@ -77,6 +77,8 @@ type NotificationSubscription struct {
 	SSOSubject  string `json:"-"`
 	SSOSID      string `json:"-"`
 	SSOIssuedAt int64  `json:"-"`
+	// SessionMark names that web session, any kind of sign-in. It is no credential.
+	SessionMark string `json:"-"`
 }
 
 type NativeDevice struct {
@@ -1207,9 +1209,29 @@ func (s *Store) LiveNotificationSubscriptions(hosted bool, now time.Time) ([]Not
 		if now.Before(end) {
 			return false
 		}
-		_ = s.EndNotificationSubscription(sub) // else the next listing does
+		_, _ = s.EndNotificationSubscription(sub) // else the next listing does
 		return true
 	}), nil
+}
+
+// HoldsNotificationSubscription reports whether endpoint is still stored for this account.
+func (s *Store) HoldsNotificationSubscription(endpoint string) (held bool, err error) {
+	if s.shared != nil {
+		err = s.row(sharedHoldsSubscription, []any{endpoint}, &held)
+		return held, err
+	}
+	err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM notifications WHERE endpoint = ?)`, endpoint).Scan(&held)
+	return held, err
+}
+
+// HoldsNativeDevice reports whether deviceID is still paired with that secret.
+func (s *Store) HoldsNativeDevice(deviceID, secretHash string) (held bool, err error) {
+	if s.shared != nil {
+		err = s.row(sharedHoldsDevice, []any{deviceID, secretHash}, &held)
+		return held, err
+	}
+	err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM native_devices WHERE device_id = ? AND secret_hash = ?)`, deviceID, secretHash).Scan(&held)
+	return held, err
 }
 
 // EndNotificationSubscriptions removes the subscriptions match names.
@@ -1222,7 +1244,7 @@ func (s *Store) EndNotificationSubscriptions(match func(NotificationSubscription
 		if !match(sub) {
 			continue
 		}
-		if err := s.EndNotificationSubscription(sub); err != nil {
+		if _, err := s.EndNotificationSubscription(sub); err != nil {
 			return err
 		}
 	}
@@ -1231,15 +1253,19 @@ func (s *Store) EndNotificationSubscriptions(match func(NotificationSubscription
 
 // EndNotificationSubscription removes sub only while it is still what was read or stored: a
 // later sign-in, or a later visit, may have stored the same endpoint since.
-func (s *Store) EndNotificationSubscription(sub NotificationSubscription) error {
+func (s *Store) EndNotificationSubscription(sub NotificationSubscription) (bool, error) {
 	args := []any{sub.Endpoint, sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject, sub.SSOSID, sub.SSOIssuedAt, sub.UpdatedAt}
 	if s.shared != nil {
-		_, err := s.exec(sharedEndSubscription, args...)
-		return err
+		n, err := s.exec(sharedEndSubscription, args...)
+		return n > 0, err
 	}
-	_, err := s.db.Exec(`DELETE FROM notifications WHERE endpoint = ? AND sso_issuer = ? AND sso_client_id = ?
+	res, err := s.db.Exec(`DELETE FROM notifications WHERE endpoint = ? AND sso_issuer = ? AND sso_client_id = ?
 		AND sso_subject = ? AND sso_sid = ? AND sso_issued_at = ? AND updated_at = ?`, args...)
-	return err
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 func (s *Store) ListNotificationSubscriptionsStrict() ([]NotificationSubscription, error) {
@@ -1247,7 +1273,7 @@ func (s *Store) ListNotificationSubscriptionsStrict() ([]NotificationSubscriptio
 		return s.listSubscriptionsShared()
 	}
 	rows, err := s.db.Query(
-		`SELECT endpoint, auth, p256dh, user_agent, updated_at, sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at FROM notifications ORDER BY seq`)
+		`SELECT endpoint, auth, p256dh, user_agent, updated_at, sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, session_mark FROM notifications ORDER BY seq`)
 	if err != nil {
 		slog.Error("state read failed", "field", "notifications", "dir", s.baseDir, "error", err.Error())
 		return nil, err
@@ -1256,7 +1282,7 @@ func (s *Store) ListNotificationSubscriptionsStrict() ([]NotificationSubscriptio
 	hasSealed := false
 	for rows.Next() {
 		var n NotificationSubscription
-		if err := rows.Scan(&n.Endpoint, &n.Auth, &n.P256DH, &n.UserAgent, &n.UpdatedAt, &n.SSOIssuer, &n.SSOClientID, &n.SSOSubject, &n.SSOSID, &n.SSOIssuedAt); err != nil {
+		if err := rows.Scan(&n.Endpoint, &n.Auth, &n.P256DH, &n.UserAgent, &n.UpdatedAt, &n.SSOIssuer, &n.SSOClientID, &n.SSOSubject, &n.SSOSID, &n.SSOIssuedAt, &n.SessionMark); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -1356,15 +1382,16 @@ func (s *Store) UpsertNotificationSubscription(sub NotificationSubscription) err
 		}
 		_, err := tx.Exec(
 			`INSERT INTO notifications(endpoint, auth, p256dh, user_agent, updated_at, seq,
-			   sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at)
-			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			   sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, session_mark)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(endpoint) DO UPDATE SET
 			   auth = excluded.auth, p256dh = excluded.p256dh,
 			   user_agent = excluded.user_agent, updated_at = excluded.updated_at,
 			   sso_issuer = excluded.sso_issuer, sso_client_id = excluded.sso_client_id,
-			   sso_subject = excluded.sso_subject, sso_sid = excluded.sso_sid, sso_issued_at = excluded.sso_issued_at`,
+			   sso_subject = excluded.sso_subject, sso_sid = excluded.sso_sid, sso_issued_at = excluded.sso_issued_at,
+			   session_mark = excluded.session_mark`,
 			sub.Endpoint, sealed, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq,
-			sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject, sub.SSOSID, sub.SSOIssuedAt)
+			sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject, sub.SSOSID, sub.SSOIssuedAt, sub.SessionMark)
 		return err
 	})
 }

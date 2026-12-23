@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 func hostedBrowser(t *testing.T, srv *Server, idp *ssotest.IdP, sub, sid, org string) *http.Cookie {
@@ -171,5 +173,92 @@ func TestEndedSessionTakesBackOnlyItsOwnSubscription(t *testing.T) {
 			}
 			subscriptionsLeft(t, srv, alice.ID, c.left...)
 		})
+	}
+}
+
+// Signing out ends the subscription that session stored, whatever the page managed to do, on
+// a self-hosted server too. Another browser's stays, one a later session took over stays, and
+// a session that merely ran out ends nothing.
+func TestSignOutEndsItsOwnPushSubscription(t *testing.T) {
+	for _, mode := range []string{"self-hosted", "hosted"} {
+		t.Run(mode, func(t *testing.T) {
+			var srv *Server
+			var signIn func(sid string) *http.Cookie
+			if mode == "hosted" {
+				s, idp, db := nativeMultiSSOServer(t)
+				provisionMember(t, s, db, "alice", orgA)
+				srv, signIn = s, func(sid string) *http.Cookie { return hostedBrowser(t, s, idp, "alice", sid, orgA) }
+			} else {
+				s, idp := setupSSOTestServer(t)
+				srv, signIn = s, func(sid string) *http.Cookie { return ssoSignIn(t, s, idp, "alice", sid) }
+			}
+			signOut := func(c *http.Cookie) {
+				t.Helper()
+				r := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+				r.AddCookie(c)
+				r.Header.Set("X-CSRF-Token", sessionOfCookie(t, srv, c).CSRFToken)
+				rec := httptest.NewRecorder()
+				if srv.routes().ServeHTTP(rec, r); rec.Code != http.StatusOK {
+					t.Fatalf("sign-out: %d %s", rec.Code, rec.Body)
+				}
+			}
+			const at = "https://93.184.216.34/"
+			first, other := signIn("sid-first"), signIn("sid-other")
+			u, err := srv.users.GetBySSOSub("alice")
+			if err != nil {
+				t.Fatal(err)
+			}
+			storeSubscription(t, srv, first, at+"shared", false)
+			storeSubscription(t, srv, other, at+"other", false)
+			later := signIn("sid-later")
+			storeSubscription(t, srv, later, at+"shared", false) // the same browser's next visit
+			signOut(first)
+			subscriptionsLeft(t, srv, u.ID, "other", "shared")
+			signOut(later)
+			subscriptionsLeft(t, srv, u.ID, "other")
+
+			// Ran out: the sweeper forgets the session, the subscription goes on.
+			if err := srv.dropSession(t.Context(), other.Value); err != nil {
+				t.Fatal(err)
+			}
+			signOut(signIn("sid-last"))
+			subscriptionsLeft(t, srv, u.ID, "other")
+			if err := srv.withUserStoreForRevocation(u.ID, func(store *state.Store) error {
+				subs, err := store.ListNotificationSubscriptionsStrict()
+				if err == nil && (subs[0].SessionMark != sessionMark(other.Value) || strings.Contains(subs[0].SessionMark, other.Value)) {
+					t.Errorf("mark %q", subs[0].SessionMark)
+				}
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// Browser subscriptions that cannot be removed are reported, but never keep a phone paired.
+func TestPhonesEndWhenSubscriptionsCannot(t *testing.T) {
+	srv := newTestServer(t)
+	srv.mustBootstrapUserID(t)
+	u, err := srv.users.Create(t.Context(), "quinn", "quinn-password-long", users.RoleUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairNativeDevice(t, srv, u.ID, "phone")
+	db := openTestStateDB(t, filepath.Join(srv.userStateDir(u.ID), "state.db"))
+	if _, err := db.Exec(`ALTER TABLE notifications RENAME TO notifications_away`); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.revokeUserDevices(u.ID); err == nil {
+		t.Error("the failure was not reported")
+	}
+	if err := srv.withUserStoreForRevocation(u.ID, func(store *state.Store) error {
+		devices, err := store.ListNativeDevicesStrict()
+		if len(devices) != 0 {
+			t.Errorf("%d phones still paired", len(devices))
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
