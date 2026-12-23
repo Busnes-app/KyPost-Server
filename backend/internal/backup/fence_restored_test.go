@@ -3,8 +3,11 @@ package backup
 import (
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
@@ -26,6 +29,11 @@ func TestRestoredInventoryIsComplete(t *testing.T) {
 		}
 	}
 	dbbackend.RequirePostgres(t)
+	compare := func(kind string, have []string) {
+		if want := slices.Sorted(slices.Values(slices.Concat(restoredTables[kind].fenced, restoredTables[kind].kept))); !slices.Equal(slices.Sorted(slices.Values(have)), want) {
+			t.Errorf("%s has the tables %q, restoredTables lists %q", kind, have, want)
+		}
+	}
 	seen := []string{"catalog", "receipt"} // their schemas are not stores
 	for _, kind := range dbbackend.KindsForTest() {
 		seen = append(seen, kind.Name)
@@ -38,11 +46,28 @@ func TestRestoredInventoryIsComplete(t *testing.T) {
 			t.Fatal(kind.Name, err)
 		}
 		_ = db.Close()
-		slices.Sort(have)
-		if want := slices.Sorted(slices.Values(slices.Concat(restoredTables[kind.Name].fenced, restoredTables[kind.Name].kept))); !slices.Equal(have, want) {
-			t.Errorf("%s has the tables %q, restoredTables lists %q", kind.Name, have, want)
-		}
+		compare(kind.Name, have)
 	}
+	tx, err := dbbackend.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var catalog string // the opened stores made it
+	if err := tx.QueryRow(`SELECT COALESCE(string_agg(tablename, ' '),'') FROM pg_tables WHERE schemaname='kypost_catalog'`).Scan(&catalog); err != nil {
+		t.Fatal(err)
+	}
+	compare("catalog", strings.Fields(catalog))
+	// Its installer needs a second role, so its statements are read instead.
+	src, err := os.ReadFile("../receipt/keys.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var receipt []string
+	for _, m := range regexp.MustCompile(`CREATE TABLE IF NOT EXISTS kypost_receipt\.([a-z_]+)`).FindAllStringSubmatch(string(src), -1) {
+		receipt = append(receipt, m[1])
+	}
+	compare("receipt", receipt)
 	if slices.Sort(seen); !slices.Equal(seen, slices.Sorted(maps.Keys(restoredTables))) {
 		t.Errorf("store kinds %q, restoredTables lists %q", seen, slices.Sorted(maps.Keys(restoredTables)))
 	}

@@ -68,13 +68,26 @@ export function KeyringLockedPage({ code, scope, onSignOut }: { code: string; sc
   );
 }
 
-/** The retry-only /setup/encryption screen for a hosted member whose key setup did not finish. */
-export function KeyringRetryPage({ status, scope, onRefresh }: { status: KeyringStatus; scope: KeyringScope; onRefresh: () => Promise<void> }) {
+/**
+ * The retry-only /setup/encryption screen for a hosted member whose key setup did not finish.
+ * `owed` is the server's last answer: while it still wants setup, the mail pages send the member
+ * here, so this page must not send them back. App asks again once the key is ready.
+ */
+export function KeyringRetryPage({ status, scope, owed, onRefresh }: { status: KeyringStatus; scope: KeyringScope; owed: boolean; onRefresh: () => Promise<void> }) {
   const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    if (status.status === "ready") void onRefresh();
-  }, [status.status, onRefresh]);
-  if (status.status === "ready") return <Navigate to="/read" replace />;
+  if (status.status === "ready" && !owed) return <Navigate to="/read" replace />;
+  if (status.status === "ready") {
+    return (
+      <section className="panel sec-page">
+        <p role="status">Opening your mailbox…</p>
+        <div className="actions">
+          <button type="button" className="btn" disabled={busy} onClick={() => { setBusy(true); void onRefresh().finally(() => setBusy(false)); }}>
+            Check again
+          </button>
+        </div>
+      </section>
+    );
+  }
   if (status.status === "checking") return <p role="status">Setting up email encryption…</p>;
   return (
     <section className="panel sec-page" aria-labelledby="encryption-setup-heading">

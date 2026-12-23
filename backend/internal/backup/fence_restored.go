@@ -73,7 +73,7 @@ var restoredTables = map[string]struct{ fenced, kept []string }{
 }
 
 // restoredDocuments is every document name of a table-mode install, and whether the
-// command removes or replaces it. An unlisted one is refused, as a table is.
+// command removes or replaces it; "*" stands for an ID. An unlisted one is refused, as a table is.
 var restoredDocuments = map[string]bool{
 	sso.NativeRestoreHoldFile: true, sso.NativeRestoreQualificationFile: true, sso.NativeRestoreReleasedFile: true,
 	// Passwords for this server's address books and for outside mail and calendar servers.
@@ -82,8 +82,20 @@ var restoredDocuments = map[string]bool{
 	"kycalendar-deferred.json": false, "kycalendar-e2ee.json": false, "kycalendar-flags.json": false, "kycalendar-invitations.json": false,
 	"mail-defaults.json": false, "mailcache.json": false, "mfa-clear-all.done": false, "mfa-clear-all.progress": false,
 	"native-domain.json": false, "native-domains.json": false, "native-mailbox.json": false, "native-provisioning.json": false, "native-relay.json": false,
-	"pgp-discovery-suppressions.json": false, "pgp-discovery.json": false, "pickup": false, "rules.json": false, "send_as_aliases.json": false,
+	"pgp-discovery-suppressions.json": false, "pgp-discovery.json": false, "pickup": false, "rules.json": false, "sealed-backlog-*.json": false, "send_as_aliases.json": false,
 	"sso-lifecycle.json": false, "sso.json": false, "tuning.md": false, "wkd-domains.json": false,
+}
+
+// knownDocument reports whether a segment of the document's path, its own name or a directory
+// of records, is listed.
+func knownDocument(path string) bool {
+	for name := range restoredDocuments {
+		// A listed name is a valid pattern: the inventory test matches each one.
+		if slices.ContainsFunc(strings.Split(path, "/"), func(part string) bool { ok, _ := filepath.Match(name, part); return ok }) {
+			return true
+		}
+	}
+	return false
 }
 
 const restoredCredentials = `path LIKE '%/carddav-auth.json' OR path LIKE '%/carddav-client.json' OR path LIKE '%/imap-config.json'`
@@ -244,7 +256,7 @@ func (r *RestoredDatabase) inspectDocuments(ctx context.Context, report *Restore
 	return r.each(volumes.Kind, func(_ dbbackend.Store, db *sql.DB) error {
 		unknown := map[string]bool{}
 		if err := column(ctx, db, `SELECT path FROM documents ORDER BY path`, func(path string) {
-			if !slices.ContainsFunc(strings.Split(path, "/"), func(part string) bool { _, ok := restoredDocuments[part]; return ok }) {
+			if !knownDocument(path) {
 				unknown[filepath.Base(path)] = true
 			}
 		}); err != nil {
