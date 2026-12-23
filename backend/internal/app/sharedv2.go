@@ -19,8 +19,22 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2"
 )
 
-// runSharedV2 is `kypost-server shared-v2 provision|check`, the only way into the
-// shared_v2 layout foundation (KyPost database redesign PR 1). provision runs as a
+// serveSharedLayout opens the shared_v2 layout to a multi-tenant server. A single-tenant one
+// has no organizations to keep apart and still refuses such a database.
+func serveSharedLayout() error {
+	if mode, _, _ := config.Tenancy(); mode != config.TenancyMulti {
+		return nil // an unusable setting is reported by whoever needs it
+	}
+	release, err := sharedv2.Release()
+	if err != nil {
+		return err
+	}
+	dbbackend.ServeSharedLayout(release)
+	return nil
+}
+
+// runSharedV2 is `kypost-server shared-v2 provision|check`, the only way to make a
+// database of the shared_v2 layout (KyPost database redesign PR 1). provision runs as a
 // PostgreSQL superuser named by --database-url-file and refuses a database that
 // still holds legacy per-user stores; check probes the runtime role's containment.
 func runSharedV2(args []string, out io.Writer) error {
