@@ -6,7 +6,6 @@ package sharedv2test
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
 	"net/url"
@@ -35,7 +34,6 @@ import (
 type Env struct {
 	SuperURL string
 	Super    *pgx.Conn
-	Purge    ed25519.PrivateKey // signs purge orders for key 1, cell "testcell"
 	ScopeKey dbbackend.ScopeKey // key 1, the runtime's capability and proof key
 }
 
@@ -66,13 +64,11 @@ func Setup(t testing.TB) *Env {
 		t.Fatal(err)
 	}
 	e.ScopeKey = keys[0]
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	e.Purge = priv
 	if e.Super, err = pgx.Connect(context.Background(), e.SuperURL); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = e.Super.Close(context.Background()) })
-	if err := Provision(context.Background(), e.Super, keys, []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: pub}}); err != nil {
+	if err := Provision(context.Background(), e.Super, keys, PurgeKeys()); err != nil {
 		t.Fatalf("provision: %v", err)
 	}
 	dbbackend.UseDatabaseForTest(t, e.RoleURL("kypost"))

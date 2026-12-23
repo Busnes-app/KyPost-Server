@@ -1,5 +1,5 @@
 -- Spec §4.1 Layer 2.3: the audited SECURITY DEFINER system and purge
--- functions, nine from the spec plus #10 (PR 2b retention) and #11/#12 (PR 3
+-- functions, the spec's nine, #7's list, #10 (PR 2b retention) and #11/#12 (PR 3
 -- decisions retention). Each is owned by kypost_sysfn (#11 by kypost_owner),
 -- pins search_path = pg_catalog, schema-qualifies every relation and
 -- function, and returns no body, subject, sender, header or PII. #1-#6 and
@@ -9,7 +9,7 @@
 -- signed order that authorized the row. Legacy rows carry no hash, so no
 -- sys_purge_* call accepts them until sys_authorize_purge adopts the row:
 -- a fully checked signed order for the same (org_id, subject) sets the hash
--- once, only if every legacy member snapshot row is also in the order.
+-- once, only if every legacy member snapshot row is also in the order's list.
 ALTER TABLE kypost_tenancy.org_purges
     ADD COLUMN IF NOT EXISTS state TEXT NOT NULL DEFAULT 'admission_blocked'
         CHECK (state IN ('admission_blocked', 'db_rows_removed', 's3_objects_deleted', 'backups_expired')),
@@ -210,18 +210,59 @@ AS $fn$
     WHERE p_kind = 'subscriber' AND p_key <> '' AND s.subscriber_id = p_key AND s.status = 'active'
 $fn$;
 
--- mailbox_owned_by: does this subject own the mailbox now? The founder in the
--- mailbox's row owns it until a shared mailbox passes on, which one ledger row
--- records (handover:<mailbox ID>, a JSON array of issuer and subject).
-CREATE OR REPLACE FUNCTION kypost_tenancy.mailbox_owned_by(p_mailbox TEXT, p_founder_issuer TEXT, p_founder TEXT, p_issuer TEXT, p_subject TEXT)
-RETURNS BOOLEAN
-LANGUAGE sql STABLE
+-- #7: everything an erasure of this org (issuer and subject '') or of this member covers,
+-- one line for each entry, each ended by a line feed: <kind> TAB <issuer> TAB <id>, kind
+-- mailbox, subject or user, the issuer only for a subject. The lines ascend in byte order,
+-- so one set has one encoding and one hash. KyPost sends the list to the purge authority;
+-- sys_authorize_purge builds it again and compares, so an order can name nothing foreign
+-- and leave nothing out.
+CREATE OR REPLACE FUNCTION kypost_tenancy.sys_purge_list(p_org_id TEXT, p_issuer TEXT, p_subject TEXT)
+RETURNS BYTEA
+LANGUAGE plpgsql STABLE SECURITY DEFINER
 SET search_path = pg_catalog
 AS $fn$
-    SELECT COALESCE((
-        SELECT h.value::JSONB ->> 0 = p_issuer AND h.value::JSONB ->> 1 = p_subject
-        FROM kypost_native_authority.meta AS h WHERE h.key = 'handover:' || p_mailbox),
-        p_founder_issuer = p_issuer AND p_founder = p_subject)
+DECLARE
+    v_list TEXT;
+    v_bad  BOOLEAN;
+BEGIN
+    IF COALESCE(p_org_id, '') = '' OR p_issuer IS NULL OR p_subject IS NULL OR (p_issuer = '') <> (p_subject = '') THEN
+        RAISE EXCEPTION 'purge list: name an org, or an org, issuer and subject' USING ERRCODE = '22023';
+    END IF;
+    SELECT COALESCE(pg_catalog.string_agg(x.line || E'\n', '' ORDER BY x.line COLLATE "C"), ''),
+           COALESCE(pg_catalog.bool_or(x.issuer || x.id ~ E'[\\x01-\\x1f\\x7f]' OR x.id = ''), false)
+    INTO v_list, v_bad
+    FROM (
+        SELECT e.issuer, e.id, e.kind || E'\t' || e.issuer || E'\t' || e.id AS line
+        FROM (
+            -- A mailbox belongs to its founder until it passes on, which one ledger row records
+            -- (handover:<mailbox ID>, a JSON array of issuer and subject). A shared mailbox with
+            -- another owner stays when its founder goes.
+            SELECT 'mailbox' AS kind, '' AS issuer, b.mailbox_id AS id
+            FROM kypost_mail.mailboxes AS b
+            LEFT JOIN kypost_native_authority.meta AS h ON h.key = 'handover:' || b.mailbox_id
+            WHERE b.org_id = p_org_id AND b.status <> 'purged' AND (p_subject = ''
+                OR COALESCE(h.value::JSONB ->> 0, b.issuer) = p_issuer AND COALESCE(h.value::JSONB ->> 1, b.subject) = p_subject)
+            UNION
+            -- The account's issuer and subject are the only user -> subject relation. A user
+            -- scope without an account goes with its org, not with a member.
+            SELECT s.scope_kind, '', s.scope_id
+            FROM kypost_user_state.scopes AS s
+            WHERE s.org_id = p_org_id AND s.status <> 'purged' AND (p_subject = ''
+                OR s.scope_kind = 'user' AND EXISTS (
+                    SELECT 1 FROM kypost_volumes.accounts AS a
+                    WHERE a.id = s.scope_id AND a.issuer = p_issuer AND a.subject = p_subject))
+            UNION
+            SELECT 'subject', o.issuer, o.subject
+            FROM kypost_tenancy.subject_orgs AS o
+            WHERE o.org_id = p_org_id AND (p_subject = '' OR o.issuer = p_issuer AND o.subject = p_subject)) AS e) AS x;
+    IF v_bad THEN
+        RAISE EXCEPTION 'purge list: an ID is empty or has a control character' USING ERRCODE = '22023';
+    END IF;
+    IF p_subject <> '' AND v_list !~ E'(^|\\n)subject\t' THEN
+        RAISE EXCEPTION 'purge list: this org has no such member' USING ERRCODE = '02000';
+    END IF;
+    RETURN pg_catalog.convert_to(v_list, 'UTF8');
+END
 $fn$;
 
 -- #7: verifies a fresh purge order from the pinned purge authority and records
@@ -232,16 +273,11 @@ $fn$;
 --    "cell":C,"list_sha256":H,"list_count":N,"nonce":R,"issued_at":T}
 -- Ed25519 signs the bytes; SLH-DSA-SHA2-192s signs them in its pure form with
 -- an empty context (FIPS 205 algorithm 22). I and S are '' for a whole org.
---
--- p_list is everything the order covers, one line for each entry, each ended
--- by a line feed: <kind> TAB <issuer> TAB <id>, kind mailbox, subject or user,
--- the issuer only for a subject. The lines ascend strictly in byte order, so
--- one set has one encoding and one hash. Every entry must be bound to O (and
--- S) by rows already here, and the list must be complete.
+-- H and N are of sys_purge_list as it is now.
 --
 -- Returns the order's SHA-256, stored as org_purges.auth_order_hash.
 DROP FUNCTION IF EXISTS kypost_tenancy.sys_authorize_purge(BYTEA, SMALLINT, BYTEA);
-CREATE OR REPLACE FUNCTION kypost_tenancy.sys_authorize_purge(p_order BYTEA, p_list BYTEA, p_key_id SMALLINT, p_ed25519 BYTEA, p_slhdsa BYTEA)
+CREATE OR REPLACE FUNCTION kypost_tenancy.sys_authorize_purge(p_order BYTEA, p_key_id SMALLINT, p_ed25519 BYTEA, p_slhdsa BYTEA)
 RETURNS BYTEA
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog
@@ -251,6 +287,7 @@ DECLARE
     v_ed     BYTEA;
     v_slh    BYTEA;
     v_cell   TEXT;
+    v_text   TEXT;
     v_order  JSONB;
     v_list   TEXT;
     v_hash   BYTEA := pg_catalog.sha256(p_order);
@@ -259,14 +296,13 @@ DECLARE
     v_org    TEXT;
     v_subj   TEXT;
     v_iss    TEXT;
-    v_bad    TEXT;
     v_n      BIGINT;
 BEGIN
     IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
         RAISE EXCEPTION 'purge order refused: authorize at READ COMMITTED' USING ERRCODE = '42501';
     END IF;
-    IF p_order IS NULL OR p_list IS NULL OR p_key_id IS NULL OR p_ed25519 IS NULL OR p_slhdsa IS NULL
-       OR pg_catalog.length(p_order) > 4096 OR pg_catalog.length(p_list) > 67108864
+    IF p_order IS NULL OR p_key_id IS NULL OR p_ed25519 IS NULL OR p_slhdsa IS NULL
+       OR pg_catalog.length(p_order) > 4096
        OR pg_catalog.length(p_ed25519) <> 64 OR pg_catalog.length(p_slhdsa) <> 16224
        OR pg_catalog.substr(p_order, 1, pg_catalog.length(c_head)) <> c_head THEN
         RAISE EXCEPTION 'purge order refused: malformed' USING ERRCODE = '42501';
@@ -281,7 +317,8 @@ BEGIN
         RAISE EXCEPTION 'purge order refused: signature' USING ERRCODE = '42501';
     END IF;
     BEGIN
-        v_order := pg_catalog.convert_from(pg_catalog.substr(p_order, pg_catalog.length(c_head) + 1), 'UTF8')::JSONB;
+        v_text := pg_catalog.convert_from(pg_catalog.substr(p_order, pg_catalog.length(c_head) + 1), 'UTF8');
+        v_order := v_text::JSONB;
     EXCEPTION WHEN OTHERS THEN
         RAISE EXCEPTION 'purge order refused: not JSON' USING ERRCODE = '42501';
     END;
@@ -291,16 +328,17 @@ BEGIN
     v_org := v_order ->> 'org_id';
     v_iss := v_order ->> 'issuer';
     v_subj := v_order ->> 'subject';
-    IF (SELECT pg_catalog.array_agg(j.key || ' ' || pg_catalog.jsonb_typeof(j.value) ORDER BY j.key COLLATE "C")
-        FROM pg_catalog.jsonb_each(v_order) AS j) IS DISTINCT FROM ARRAY[
+    -- As JSON, not JSONB: a key given twice is seen twice here.
+    IF (SELECT pg_catalog.array_agg(j.key || ' ' || pg_catalog.json_typeof(j.value) ORDER BY j.key COLLATE "C")
+        FROM pg_catalog.json_each(v_text::JSON) AS j) IS DISTINCT FROM ARRAY[
             'cell string', 'database string', 'issued_at number', 'issuer string', 'kind string', 'list_count number',
             'list_sha256 string', 'nonce string', 'org_id string', 'subject string']
        OR v_order ->> 'cell' <> v_cell
        OR v_order ->> 'database' IS DISTINCT FROM (SELECT d.id FROM kypost_rls.database_id AS d)
        OR v_org = ''
-       OR CASE v_order ->> 'kind' WHEN 'org' THEN v_iss <> '' OR v_subj <> ''
-                                  WHEN 'member' THEN v_iss = '' OR v_subj = ''
-                                  ELSE TRUE END
+       OR (CASE v_order ->> 'kind' WHEN 'org' THEN v_iss <> '' OR v_subj <> ''
+                                   WHEN 'member' THEN v_iss = '' OR v_subj = ''
+                                   ELSE TRUE END)
        OR v_order ->> 'nonce' !~ '^[A-Za-z0-9_-]{16,128}$'
        OR v_order ->> 'list_count' !~ '^[0-9]{1,9}$'
        OR v_order ->> 'issued_at' !~ '^[0-9]{1,12}$' THEN
@@ -311,33 +349,22 @@ BEGIN
        OR pg_catalog.to_timestamp(v_issued::DOUBLE PRECISION) > v_now + INTERVAL '60 seconds' THEN
         RAISE EXCEPTION 'purge order refused: stale' USING ERRCODE = '42501';
     END IF;
-    IF v_order ->> 'list_sha256' <> pg_catalog.encode(pg_catalog.sha256(p_list), 'hex') THEN
-        RAISE EXCEPTION 'purge order refused: another list' USING ERRCODE = '42501';
-    END IF;
-    BEGIN
-        v_list := pg_catalog.convert_from(p_list, 'UTF8');
-    EXCEPTION WHEN OTHERS THEN
-        RAISE EXCEPTION 'purge order refused: list' USING ERRCODE = '42501';
-    END;
-    IF v_list !~ E'\n$' OR EXISTS (
-        SELECT 1 FROM (
-            SELECT l.line, pg_catalog.lag(l.line) OVER (ORDER BY l.n) AS prior
-            FROM pg_catalog.string_to_table(pg_catalog.left(v_list, -1), E'\n') WITH ORDINALITY AS l(line, n)) AS x
-        WHERE x.line !~ E'^(mailbox|user)\t\t[^\\x01-\\x1f\\x7f]+$' AND x.line !~ E'^subject\t[^\\x01-\\x1f\\x7f]+\t[^\\x01-\\x1f\\x7f]+$'
-           OR x.line COLLATE "C" <= x.prior COLLATE "C")
-       OR pg_catalog.length(v_list) - pg_catalog.length(pg_catalog.replace(v_list, E'\n', '')) <> (v_order ->> 'list_count')::BIGINT THEN
-        RAISE EXCEPTION 'purge order refused: list' USING ERRCODE = '42501';
-    END IF;
-    -- Serialize with parent inserts of this org (forbid_purged_admission):
-    -- every check below runs after any racing insert has committed.
-    PERFORM pg_catalog.pg_advisory_xact_lock(
-        pg_catalog.hashtextextended('kypost-purge-admission/' || v_org, 0));
     BEGIN
         INSERT INTO kypost_rls.purge_nonces (nonce, used_at)
         VALUES (v_order ->> 'nonce', pg_catalog.floor(pg_catalog.date_part('epoch', v_now))::BIGINT);
     EXCEPTION WHEN unique_violation THEN
         RAISE EXCEPTION 'purge order refused: replayed' USING ERRCODE = '42501';
     END;
+    -- Serialize with parent inserts of this org (forbid_purged_admission):
+    -- the list below is read after any racing insert has committed.
+    PERFORM pg_catalog.pg_advisory_xact_lock(
+        pg_catalog.hashtextextended('kypost-purge-admission/' || v_org, 0));
+    v_list := pg_catalog.convert_from(kypost_tenancy.sys_purge_list(v_org, v_iss, v_subj), 'UTF8');
+    v_n := pg_catalog.length(v_list) - pg_catalog.length(pg_catalog.replace(v_list, E'\n', ''));
+    IF v_order ->> 'list_sha256' <> pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(v_list, 'UTF8')), 'hex')
+       OR (v_order ->> 'list_count')::BIGINT <> v_n THEN
+        RAISE EXCEPTION 'purge order refused: another list' USING ERRCODE = '42501';
+    END IF;
     -- A new scope gets a new row. An unsigned row for the same scope, recorded
     -- when the erasure was asked for, is adopted: the hash is set once, its
     -- started_at and state are kept. Any other existing row is refused.
@@ -346,80 +373,17 @@ BEGIN
             pg_catalog.floor(pg_catalog.date_part('epoch', v_now))::BIGINT, 'admission_blocked', v_hash)
     ON CONFLICT (org_id, subject) DO UPDATE SET auth_order_hash = EXCLUDED.auth_order_hash
     WHERE p.auth_order_hash IS NULL AND p.state = 'admission_blocked';
-    GET DIAGNOSTICS v_n = ROW_COUNT;
-    IF v_n = 0 THEN
+    IF NOT FOUND THEN
         RAISE EXCEPTION 'purge order refused: a purge for this scope is already recorded' USING ERRCODE = '42501';
     END IF;
     INSERT INTO kypost_tenancy.org_purge_members (org_id, subject, kind, issuer, id)
     SELECT v_org, v_subj, pg_catalog.split_part(l.line, E'\t', 1), pg_catalog.split_part(l.line, E'\t', 2), pg_catalog.split_part(l.line, E'\t', 3)
-    FROM pg_catalog.string_to_table(pg_catalog.left(v_list, -1), E'\n') AS l(line)
+    FROM pg_catalog.string_to_table(v_list, E'\n') AS l(line) WHERE l.line <> ''
     ON CONFLICT DO NOTHING;
-    -- From here on the recorded entries are the list. More of them than the
-    -- order counts: the unsigned row named an entry that the order lacks, and
-    -- nothing unsigned may gain authority.
-    IF (SELECT count(*) FROM kypost_tenancy.org_purge_members AS m WHERE m.org_id = v_org AND m.subject = v_subj)
-       <> (v_order ->> 'list_count')::BIGINT THEN
+    -- More entries than the list has: the unsigned row named one that the
+    -- order lacks, and nothing unsigned may gain authority.
+    IF (SELECT count(*) FROM kypost_tenancy.org_purge_members AS m WHERE m.org_id = v_org AND m.subject = v_subj) <> v_n THEN
         RAISE EXCEPTION 'purge order refused: a purge for this scope is already recorded with other entries' USING ERRCODE = '42501';
-    END IF;
-    -- Defence in depth against a signer bug or a mixed-up list: every entry
-    -- must be bound to the order's org (and subject) by rows already in this
-    -- database.
-    --  mailbox  one of this org; for a member, one the subject owns now: a
-    --           shared mailbox that passed on is its new owner's
-    --           (kypost_native_authority.meta, handover:<mailbox ID>).
-    --  user     a user scope of this org; for a member, one whose account is
-    --           positively that subject's. The account's issuer and subject
-    --           are the only user -> subject relation: a user with no account
-    --           row is bound to no subject and is refused.
-    --  subject  recorded for this org; for a member, that subject, which must
-    --           itself be in the list.
-    SELECT m.kind INTO v_bad FROM kypost_tenancy.org_purge_members AS m
-    WHERE m.org_id = v_org AND m.subject = v_subj AND NOT CASE m.kind
-        WHEN 'mailbox' THEN EXISTS (
-            SELECT 1 FROM kypost_mail.mailboxes AS b
-            WHERE b.mailbox_id = m.id AND b.org_id = v_org
-              AND (v_subj = '' OR kypost_tenancy.mailbox_owned_by(b.mailbox_id, b.issuer, b.subject, v_iss, v_subj)))
-        WHEN 'user' THEN EXISTS (
-            SELECT 1 FROM kypost_user_state.scopes AS s
-            WHERE s.scope_id = m.id AND s.org_id = v_org AND s.scope_kind = 'user')
-            AND (v_subj = '' OR EXISTS (
-                SELECT 1 FROM kypost_volumes.accounts AS a
-                WHERE a.id = m.id AND a.issuer = v_iss AND a.subject = v_subj))
-        ELSE (v_subj = '' OR (m.issuer = v_iss AND m.id = v_subj)) AND EXISTS (
-            SELECT 1 FROM kypost_tenancy.subject_orgs AS o
-            WHERE o.issuer = m.issuer AND o.subject = m.id AND o.org_id = v_org)
-        END
-    LIMIT 1;
-    IF FOUND THEN
-        RAISE EXCEPTION 'purge order refused: a % entry is not bound to the order''s org and subject', v_bad USING ERRCODE = '42501';
-    END IF;
-    -- And the list may omit nothing the scope owns.
-    IF EXISTS (
-        SELECT 1 FROM kypost_mail.mailboxes AS b
-        WHERE b.org_id = v_org AND b.status <> 'purged'
-          AND (v_subj = '' OR kypost_tenancy.mailbox_owned_by(b.mailbox_id, b.issuer, b.subject, v_iss, v_subj))
-          AND NOT EXISTS (
-              SELECT 1 FROM kypost_tenancy.org_purge_members AS m
-              WHERE m.org_id = v_org AND m.subject = v_subj AND m.kind = 'mailbox' AND m.issuer = '' AND m.id = b.mailbox_id))
-    OR EXISTS (
-        SELECT 1 FROM kypost_user_state.scopes AS s
-        WHERE s.org_id = v_org AND s.status <> 'purged'
-          AND (v_subj = '' OR (s.scope_kind = 'user' AND EXISTS (
-              SELECT 1 FROM kypost_volumes.accounts AS a
-              WHERE a.id = s.scope_id AND a.issuer = v_iss AND a.subject = v_subj)))
-          AND NOT EXISTS (
-              SELECT 1 FROM kypost_tenancy.org_purge_members AS m
-              WHERE m.org_id = v_org AND m.subject = v_subj AND m.kind = s.scope_kind AND m.issuer = '' AND m.id = s.scope_id))
-    OR EXISTS (
-        SELECT 1 FROM kypost_tenancy.subject_orgs AS o
-        WHERE o.org_id = v_org AND (v_subj = '' OR (o.issuer = v_iss AND o.subject = v_subj))
-          AND NOT EXISTS (
-              SELECT 1 FROM kypost_tenancy.org_purge_members AS m
-              WHERE m.org_id = v_org AND m.subject = v_subj AND m.kind = 'subject' AND m.issuer = o.issuer AND m.id = o.subject))
-    OR (v_subj <> '' AND NOT EXISTS (
-        SELECT 1 FROM kypost_tenancy.org_purge_members AS m
-        WHERE m.org_id = v_org AND m.subject = v_subj AND m.kind = 'subject')) THEN
-        RAISE EXCEPTION 'purge order refused: it omits rows the purged scope owns' USING ERRCODE = '42501';
     END IF;
     RETURN v_hash;
 END

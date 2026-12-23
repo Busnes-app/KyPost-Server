@@ -2,7 +2,6 @@ package sharedv2_test
 
 import (
 	"context"
-	"crypto/ed25519"
 	"fmt"
 	"strings"
 	"testing"
@@ -111,7 +110,9 @@ func TestSystemRoleIsContained(t *testing.T) {
 		`UPDATE kypost_tenancy.org_purges SET state = 'done'`,
 		`INSERT INTO kypost_tenancy.org_purges (org_id, subject, step, started_at, auth_order_hash) VALUES ('orgA', '', 0, 1, '\x00')`,
 		`DELETE FROM kypost_tenancy.org_purges`,
-		`SELECT kypost_tenancy.sys_authorize_purge('\x00', 1::smallint, '\x00')`,
+		`SELECT kypost_tenancy.sys_authorize_purge('\x00', 1::smallint, '\x00', '\x00')`,
+		`SELECT kypost_tenancy.sys_purge_list('orgA', '', '')`,
+		`SELECT count(*) FROM kypost_rls.database_id`,
 		`SELECT kypost_mail.sys_purge_mailbox('orgA', 'mbxA')`,
 		`SELECT kypost_user_state.sys_purge_scope('orgA', 'userA')`,
 		// Its own role, other roles, grants and policies.
@@ -172,7 +173,7 @@ func TestProvisionRefusesANewerReleasesDatabase(t *testing.T) {
 	if err := e.super.QueryRow(ctx, all).Scan(&before); err != nil {
 		t.Fatal(err)
 	}
-	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	purge := sharedv2test.PurgeKeys()
 	if err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), purge); err == nil || !strings.Contains(err.Error(), "a newer release provisioned this database") {
 		t.Fatal("provisioning over a newer release:", err)
 	}

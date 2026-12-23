@@ -1,7 +1,7 @@
 -- Ownership and function ACLs, normalized last so every run converges.
 -- kypost_owner owns every schema, table, sequence and trigger function;
 -- kypost_sysfn owns only the capability verifiers, binder and proof check,
--- the Ed25519 helpers and the SECURITY DEFINER functions (system, purge,
+-- the signature checks and the SECURITY DEFINER functions (system, purge,
 -- bootstrap resolvers) but one: kypost_owner owns
 -- sys_rotate_decision_partitions.
 -- EXECUTE is revoked from PUBLIC on every function and granted back only
@@ -44,7 +44,7 @@ BEGIN
         IF t.nspname = 'kypost_user_state' AND t.proname = 'sys_rotate_decision_partitions' THEN
             -- Partition DDL needs the table's owner (07_sysfn.sql #11).
             EXECUTE pg_catalog.format('ALTER FUNCTION %s OWNER TO kypost_owner', t.fn);
-        ELSIF t.prosecdef OR (t.nspname = 'kypost_rls' AND (t.proname IN ('capability', 'bind_capability', 'verify_proof') OR t.proname LIKE 'ed\_%' OR t.proname = 'ed25519_verify')) THEN
+        ELSIF t.prosecdef OR (t.nspname = 'kypost_rls' AND (t.proname IN ('capability', 'bind_capability', 'verify_proof') OR t.proname LIKE 'ed\_%' OR t.proname IN ('ed25519_verify', 'slhdsa_verify_internal'))) THEN
             EXECUTE pg_catalog.format('ALTER FUNCTION %s OWNER TO kypost_sysfn', t.fn);
         ELSE
             EXECUTE pg_catalog.format('ALTER FUNCTION %s OWNER TO kypost_owner', t.fn);
@@ -68,7 +68,7 @@ GRANT SELECT, INSERT ON kypost_tenancy.org_purges, kypost_tenancy.org_purge_memb
 -- UPDATE. forbid_purge_regression lets state move forward and
 -- auth_order_hash be set once (sys_authorize_purge adopting a legacy row).
 GRANT UPDATE (state, auth_order_hash) ON kypost_tenancy.org_purges TO kypost_sysfn;
--- sys_authorize_purge binds every entry of its list to these rows (org, subject).
+-- sys_purge_list lists what an erasure covers from these rows.
 GRANT USAGE ON SCHEMA kypost_volumes TO kypost_sysfn;
 GRANT SELECT ON kypost_tenancy.subject_orgs TO kypost_sysfn;
 GRANT SELECT (id, issuer, subject) ON kypost_volumes.accounts TO kypost_sysfn;
@@ -157,7 +157,11 @@ GRANT EXECUTE ON FUNCTION
     kypost_ingress.sys_prune_forward_jobs()
 TO kypost, kypost_receiving;
 GRANT EXECUTE ON FUNCTION
-    kypost_tenancy.sys_authorize_purge(BYTEA, BYTEA, SMALLINT, BYTEA, BYTEA),
+    kypost_tenancy.sys_purge_list(TEXT, TEXT, TEXT),
+    kypost_tenancy.sys_authorize_purge(BYTEA, SMALLINT, BYTEA, BYTEA),
     kypost_mail.sys_purge_mailbox(TEXT, TEXT),
     kypost_user_state.sys_purge_scope(TEXT, TEXT)
 TO kypost_purge;
+-- An erasure's request names the database it is for.
+GRANT USAGE ON SCHEMA kypost_rls TO kypost_purge;
+GRANT SELECT ON kypost_rls.database_id TO kypost_purge;
