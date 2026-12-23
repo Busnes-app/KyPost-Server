@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
@@ -471,5 +473,62 @@ func TestNativeRecoveryRepairHTTPRechecksConfirmedActor(t *testing.T) {
 				t.Fatal("stale proof repaired account", err)
 			}
 		})
+	}
+}
+
+// TestRepairLimitFollowsProgress: a repair may take as long as it needs while steps finish, and
+// ends once none has for the limit.
+func TestRepairLimitFollowsProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, step, cancel := progressContext(t.Context(), nativeRecoveryStall)
+		defer cancel()
+		for range 10 {
+			time.Sleep(nativeRecoveryStall - time.Second)
+			step()
+		}
+		if ctx.Err() != nil {
+			t.Fatal("ended although every step finished in time")
+		}
+		time.Sleep(nativeRecoveryStall + time.Second)
+		if !errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+			t.Fatalf("a stalled repair goes on: %v", context.Cause(ctx))
+		}
+		step()
+		if ctx.Err() == nil {
+			t.Fatal("a late step revived it")
+		}
+	})
+}
+
+// TestRepairCleanupStopsBetweenAccounts: the shared credentials are the first step, each account
+// is one more, and no account is begun once the repair has ended.
+func TestRepairCleanupStopsBetweenAccounts(t *testing.T) {
+	f := nativeRepairHTTPFixture(t, "inactive", false)
+	devices := func() int {
+		store, err := state.OpenNative(f.s.userStateDir(f.native.ID), f.native.NativeMailboxSource)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		list, err := store.ListNativeDevicesStrict()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(list)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if err := f.s.revokeNativeRecoveryCredentials(ctx, []users.User{f.native}, cancel); !errors.Is(err, context.Canceled) {
+		t.Fatalf("an ended repair went on: %v", err)
+	}
+	if w := gatedCall(t, f.s, f.nativeCookie, "GET", "/api/admin/mail-domain", "", ""); w.Code != 401 || devices() != 1 {
+		t.Fatalf("after the first step: old session answers %d, %d devices", w.Code, devices())
+	}
+	steps := 0
+	if err := f.s.revokeNativeRecoveryCredentials(t.Context(), []users.User{f.native}, func() { steps++ }); err != nil {
+		t.Fatal(err)
+	}
+	if steps != 2 || devices() != 0 {
+		t.Fatalf("%d steps, %d devices left", steps, devices())
 	}
 }
