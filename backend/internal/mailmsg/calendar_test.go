@@ -197,3 +197,43 @@ func TestBuildCalendarMethod(t *testing.T) {
 		}
 	}
 }
+
+// Every client's REPLY (docs/NATIVE-RSVP.md) keeps its subject and body; anything
+// else a client writes around it is replaced, and an answer that names nobody or
+// says nothing is refused.
+func TestCalendarAnswerText(t *testing.T) {
+	reply := func(old, replacement string) []byte {
+		return []byte(strings.Replace("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:e1@x.test\r\nRECURRENCE-ID:20270101T100000Z\r\nSEQUENCE:2\r\nDTSTAMP:20261223T100000Z\r\nORGANIZER:mailto:Boss@x.test\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:b@x.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n", old, replacement, 1))
+	}
+	long := strings.Repeat("ä", 300)
+	for name, tt := range map[string]struct {
+		reply                  []byte
+		client, subject, state string
+	}{
+		"accepted":    {reply("", ""), "Accepted: Team  lunch", "Accepted: Team lunch", "accepted"},
+		"tentative":   {reply("ACCEPTED", "TENTATIVE"), "Tentative: Lunch", "Tentative: Lunch", "tentatively accepted"},
+		"declined":    {reply("ACCEPTED", "declined"), "Declined: Lunch", "Declined: Lunch", "declined"},
+		"other text":  {reply("", ""), "Please call me", "Accepted: Invitation", "accepted"},
+		"other verb":  {reply("", ""), "Declined: Lunch", "Accepted: Invitation", "accepted"},
+		"no subject":  {reply("", ""), "", "Accepted: Invitation", "accepted"},
+		"long title":  {reply("", ""), "Accepted: " + long, "Accepted: " + long[:2*maxAnswerTitle] + "…", "accepted"},
+		"more params": {reply(";PARTSTAT=ACCEPTED", `;CN="B: b";PARTSTAT="ACCEPTED";RSVP=TRUE`), "Accepted: Lunch", "Accepted: Lunch", "accepted"},
+	} {
+		organizer, subject, body, err := CalendarAnswerText(tt.reply, tt.client)
+		if err != nil || organizer != "boss@x.test" || subject != tt.subject || body != "b@x.test has "+tt.state+" this invitation." {
+			t.Errorf("%s: %q %q %q %v", name, organizer, subject, body, err)
+		}
+	}
+	for name, ics := range map[string][]byte{
+		"no organizer":       reply("ORGANIZER:mailto:Boss@x.test\r\n", ""),
+		"organizer not mail": reply("mailto:Boss@x.test", "https://x.test/boss"),
+		"no attendee":        reply("ATTENDEE;PARTSTAT=ACCEPTED:mailto:b@x.test\r\n", ""),
+		"two attendees":      reply("ATTENDEE;", "ATTENDEE:mailto:c@x.test\r\nATTENDEE;"),
+		"no answer":          reply(";PARTSTAT=ACCEPTED", ""),
+		"unknown answer":     reply("ACCEPTED", "DELEGATED"),
+	} {
+		if _, _, _, err := CalendarAnswerText(ics, "Accepted: Lunch"); !errors.Is(err, ErrCalendarReply) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

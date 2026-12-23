@@ -555,6 +555,24 @@ func composeSend(m mailmsg.Message, bcc []string) (wire, sent []byte, recipients
 	return wire, m.Build(), append(append(append([]string{}, m.To...), m.CC...), bcc...)
 }
 
+// hostedCalendarAnswer holds a calendar reply on a hosted server to an answer and
+// nothing else: only the organizer gets it, without files, in the server's words.
+func hostedCalendarAnswer(req *mailRequest) error {
+	organizer, subject, body, err := mailmsg.CalendarAnswerText(req.CalendarReply, req.Subject)
+	if err != nil {
+		return err
+	}
+	if len(req.To) != 1 || len(req.CC)+len(req.BCC) != 0 || !strings.EqualFold(req.To[0], organizer) {
+		return errors.New("a calendar reply goes to the organizer of the event only")
+	}
+	if len(req.Attachments) != 0 {
+		return errors.New("a calendar reply carries no files")
+	}
+	req.Subject, req.Body, req.Mode = subject, body, "plain"
+	req.EncodedBody = base64.StdEncoding.EncodeToString([]byte(body))
+	return nil
+}
+
 // calendarReplySentKey marks a request whose message carries a built
 // calendarReply part, for the success response.
 type calendarReplySentKey struct{}
@@ -637,6 +655,12 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		if req.CalendarReply, err = mailmsg.CalendarReply(*req.CalendarReplyICS); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
+		}
+		if s.multiTenant() {
+			if err := hostedCalendarAnswer(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
 		}
 	}
 	toList, ccList, bccList := req.To, req.CC, req.BCC

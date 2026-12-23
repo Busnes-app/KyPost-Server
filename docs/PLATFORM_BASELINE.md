@@ -362,7 +362,12 @@ exactly one `VEVENT`; line endings are normalised to CRLF. The server does
 not check UID/SEQUENCE/ATTENDEE — copy them from the invite. A refusal is 400
 with the reason; `encrypt` or `sign` with `calendarReply` is 400 (an
 organizer's calendar cannot read a PGP-wrapped reply). Address it to the
-invite's ORGANIZER; drafts ignore the field. A successful send that carried
+invite's ORGANIZER; drafts ignore the field. On a hosted server the reply is only
+an answer: 400 unless the ORGANIZER is the one recipient, there are no attachments
+and there is one ATTENDEE with PARTSTAT `ACCEPTED`, `TENTATIVE` or `DECLINED`. The
+server writes the body and the subject's verb itself as in
+[NATIVE-RSVP.md](NATIVE-RSVP.md) and keeps only the event's title (up to 200
+characters) from the subject. A successful send that carried
 the part answers `"calendarReply": true` beside `ok`/`sentSaved`/`warning`.
 A server without RSVP support ignores the field and sends a plain email with
 no `calendarReply` in the response: treat a 200 without it as "RSVP not

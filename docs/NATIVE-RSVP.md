@@ -60,6 +60,8 @@ POST /api/mail/send
 - `attendee` is the first of the user's own addresses for this mailbox that
   the invitation lists as an ATTENDEE (case-insensitive), else the primary
   address. Without one, do not send.
+- Hosted servers refuse other recipients and attachments (400), and write the body
+  and the subject's verb themselves, in the words below.
 - Subject verbs are `Accepted`, `Tentative` and `Declined`. The title is the
   SUMMARY with whitespace collapsed, or `Invitation` when there is none.
 - Body verbs are `accepted`, `tentatively accepted` and `declined`.

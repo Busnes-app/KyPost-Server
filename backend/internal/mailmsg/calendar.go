@@ -45,7 +45,7 @@ type calendarScan struct {
 	events  int
 	// Per top-level VEVENT property values, in order.
 	uids, organizers, summaries []string
-	attendees                   []string
+	attendees, partstats        []string
 	lines                       []string
 }
 
@@ -99,7 +99,7 @@ func scanCalendar(ics string, limit int) (calendarScan, string) {
 			return c, "has a line without a value"
 		}
 		for _, p := range params {
-			if len(p) > maxCalendarParamBytes {
+			if _, v, _ := strings.Cut(p, "="); len(v) > maxCalendarParamBytes {
 				return c, "has a parameter value over 1 KiB"
 			}
 		}
@@ -144,6 +144,11 @@ func scanCalendar(ics string, limit int) (calendarScan, string) {
 		case "ATTENDEE":
 			if inEvent {
 				c.attendees = append(c.attendees, calendarAddress(value))
+				for _, p := range params {
+					if k, v, _ := strings.Cut(p, "="); strings.EqualFold(k, "PARTSTAT") {
+						c.partstats = append(c.partstats, strings.ToUpper(strings.Trim(v, `"`)))
+					}
+				}
 			}
 		case "SUMMARY":
 			if inEvent {
@@ -159,7 +164,7 @@ func scanCalendar(ics string, limit int) (calendarScan, string) {
 
 // splitContentLine splits "NAME;P=v;Q=\"a:b\":value" (RFC 5545 §3.1) at the
 // first colon outside a quoted parameter value, returning the uppercased name
-// and each parameter value.
+// and each parameter as "NAME=value".
 func splitContentLine(line string) (name string, params []string, value string, ok bool) {
 	quoted, seg := false, 0
 	for i := 0; i < len(line); i++ {
@@ -174,8 +179,7 @@ func splitContentLine(line string) (name string, params []string, value string, 
 		if part := line[seg:i]; seg == 0 {
 			name = strings.ToUpper(part)
 		} else {
-			_, v, _ := strings.Cut(part, "=")
-			params = append(params, v)
+			params = append(params, part)
 		}
 		seg = i + 1
 		if c == ':' {
@@ -289,4 +293,46 @@ func ITIPSubject(it ITIP) string {
 		return "Reply"
 	}
 	return "Invitation"
+}
+
+// calendarAnswers maps a PARTSTAT to its subject and body verbs (docs/NATIVE-RSVP.md).
+var calendarAnswers = map[string][2]string{
+	"ACCEPTED":  {"Accepted", "accepted"},
+	"TENTATIVE": {"Tentative", "tentatively accepted"},
+	"DECLINED":  {"Declined", "declined"},
+}
+
+// maxAnswerTitle bounds the event title in an answer's subject, in characters.
+const maxAnswerTitle = 200
+
+// CalendarAnswerText is the mail around a REPLY that CalendarReply accepted: who
+// gets it and its fixed subject and body. Of the client's subject only the event's
+// title is kept, which a REPLY does not carry.
+func CalendarAnswerText(reply []byte, clientSubject string) (organizer, subject, body string, err error) {
+	c, reason := scanCalendar(string(reply), MaxCalendarReplyBytes)
+	var verbs [2]string
+	if reason == "" {
+		if len(c.partstats) == 1 {
+			verbs = calendarAnswers[c.partstats[0]]
+		}
+		switch {
+		case len(c.organizers) != 1 || c.organizers[0] == "":
+			reason = "needs one mailto: ORGANIZER"
+		case len(c.attendees) != 1 || c.attendees[0] == "":
+			reason = "needs one mailto: ATTENDEE"
+		case verbs[0] == "":
+			reason = "needs PARTSTAT ACCEPTED, TENTATIVE or DECLINED"
+		}
+	}
+	if reason != "" {
+		return "", "", "", fmt.Errorf("%w: calendar reply %s", ErrCalendarReply, reason)
+	}
+	title, ok := strings.CutPrefix(strings.Join(strings.Fields(clientSubject), " "), verbs[0]+": ")
+	if !ok {
+		title = "Invitation"
+	}
+	if t := []rune(title); len(t) > maxAnswerTitle {
+		title = string(t[:maxAnswerTitle]) + "…"
+	}
+	return c.organizers[0], verbs[0] + ": " + title, c.attendees[0] + " has " + verbs[1] + " this invitation.", nil
 }
