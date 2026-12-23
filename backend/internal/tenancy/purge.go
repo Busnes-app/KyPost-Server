@@ -185,9 +185,11 @@ func FinishPurge(ctx context.Context, db *sql.DB, scope PurgeScope, now, storage
 	return tx.Commit()
 }
 
-// DeletedOrgs lists the cached orgs whose status is deleted.
-func DeletedOrgs(ctx context.Context, db *sql.DB) ([]string, error) {
-	return queryColumn(ctx, db, `SELECT id FROM orgs WHERE status = ? ORDER BY id`, suitedir.OrgDeleted)
+// DeletedOrgsToPurge lists the cached deleted orgs without a purge row of their own, live
+// or done. A purge row of one member does not count, and ForgetRestored deletes the done
+// rows, so a restored install purges every deleted org again.
+func DeletedOrgsToPurge(ctx context.Context, db *sql.DB) ([]string, error) {
+	return queryColumn(ctx, db, `SELECT id FROM orgs WHERE status = ? AND NOT EXISTS (SELECT 1 FROM org_purges p WHERE p.org_id = orgs.id AND p.subject = '') ORDER BY id`, suitedir.OrgDeleted)
 }
 
 // OrgSubjects lists org's recorded subjects; a non-empty subject limits it to that one.

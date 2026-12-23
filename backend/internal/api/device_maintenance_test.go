@@ -16,6 +16,7 @@ import (
 )
 
 func TestSweepDeviceIndexDoesNotRetainMaintenanceStores(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "the in-memory device index")
 	t.Setenv("STATE_DIR", t.TempDir())
 	s := newTestServer(t)
 	first := s.mustBootstrapUserID(t)
@@ -36,8 +37,8 @@ func TestSweepDeviceIndexDoesNotRetainMaintenanceStores(t *testing.T) {
 	}
 	seen := s.userLastSeen[warm]
 	s.deviceIndex["sweep-stale"] = second
-	reservation, ok := s.reserveDeviceID(first, "sweep-inflight")
-	if !ok {
+	reservation, err := s.reserveDeviceID(t.Context(), first, "sweep-inflight")
+	if err != nil {
 		t.Fatal("reservation refused")
 	}
 	defer reservation.Release()
@@ -75,7 +76,7 @@ func TestSweepDeviceIndexDoesNotRetainMaintenanceStores(t *testing.T) {
 	if n := s.sweepDeviceIndex(); n != 1 || s.deviceIndex["sweep-second"] != "" {
 		t.Fatal("maintenance used stale device rows after independent unpair")
 	}
-	if other, ok := s.reserveDeviceID(warm, "sweep-live"); ok {
+	if other, err := s.reserveDeviceID(t.Context(), warm, "sweep-live"); err == nil {
 		other.Release()
 		t.Fatal("maintenance allowed cross-owner device collision")
 	}

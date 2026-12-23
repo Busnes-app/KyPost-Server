@@ -285,6 +285,9 @@ func (s *Server) checkRevokedNativeDevice(ctx context.Context, deviceID, deviceS
 // ErrNotServed is only ever the organisation: the app must not take it for a removed
 // device. Deleted is final, though: its members are gone, not waiting.
 func (s *Server) standingRefusal(ctx context.Context, u users.User, standing error) time.Duration {
+	if errors.Is(standing, errPaused) {
+		return retryAfterOrgNotActive
+	}
 	if !errors.Is(standing, tenancy.ErrNotServed) {
 		return retryAfterDeviceRevoked
 	}
@@ -296,6 +299,21 @@ func (s *Server) standingRefusal(ctx context.Context, u users.User, standing err
 		return retryAfterDeviceRevoked
 	}
 	return retryAfterOrgNotActive
+}
+
+// finishDeviceRemoval tries the delete again that failed when dev's tombstone was written,
+// then lets the tombstone lapse. Until it works the tombstone keeps refusing the phone. A row
+// that is no longer dev's, or gone, is left to releaseGoneDevices: dev was read before.
+func (s *Server) finishDeviceRemoval(ctx context.Context, store *state.Store, dev state.NativeDevice) {
+	removed, err := store.RemoveNativeDeviceWithSecret(dev.DeviceID, dev.SecretHash)
+	if err == nil && removed {
+		if flowStore := s.nativeFlowStore(); flowStore != nil {
+			err = flowStore.ReleaseRevokedNativeDevice(ctx, dev.DeviceID, dev.SecretHash)
+		}
+	}
+	if err != nil {
+		s.logger.Error("removed device's row still not deleted", "user_id", dev.UserID, "device_id", dev.DeviceID, "error", err.Error())
+	}
 }
 
 // deviceAuthFromRequest resolves and authenticates the paired device calling
@@ -347,6 +365,7 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 		return "", state.NativeDevice{}, 0, false, 0
 	}
 	unknownKey := s.deviceUnknownLockoutKey(r)
+	unlisted := false
 	failUnknown := func() (string, state.NativeDevice, uint64, bool, time.Duration) {
 		allowed, wait, strike := s.deviceLockout.tryAttempt(unknownKey)
 		if !allowed {
@@ -355,9 +374,21 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 			}
 			return "", state.NativeDevice{}, 0, false, wait
 		}
-		return "", state.NativeDevice{}, 0, false, s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
+		// A phone that was ended has its reason on record for every server, so it hears that
+		// first. Any other may be one that is not listed yet: "come back later", and no strike.
+		wait = s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
+		if wait == 0 && unlisted {
+			s.deviceLockout.cancelAttempt(strike)
+			wait = retryAfterKDFBusy
+		}
+		return "", state.NativeDevice{}, 0, false, wait
 	}
-	ownerID, okOwner := s.lookupUserByDevice(deviceID)
+	ownerID, okOwner, err := s.lookupUserByDevice(r.Context(), deviceID)
+	unlisted = errors.Is(err, errDevicesUnlisted)
+	if err != nil && !unlisted {
+		s.logger.Error("device owner lookup failed", "device_id", deviceID, "error", err.Error())
+		return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
+	}
 	if !okOwner {
 		return failUnknown()
 	}
@@ -389,25 +420,34 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	if wait > 0 {
 		return "", state.NativeDevice{}, 0, false, wait
 	}
+	// A device paired again under its ID answers for its present secret only. An earlier one
+	// is a plain 401, whatever a tombstone says of it: that phone was superseded, not removed,
+	// and it is usually the same phone, which would erase what it has just fetched when a late
+	// request with its old secret heard device_revoked.
+	//
 	// Secret verification refunds any reservation on success so downstream
 	// checks (tombstone, deactivation, expiry) hold no lockout strike.
 	if okSecret, secretRetry := s.verifyKnownDeviceSecret(r, knownKey, unknownKey, deviceID, dev.SecretHash, deviceSecret); !okSecret {
 		return "", state.NativeDevice{}, 0, false, secretRetry
 	}
 	var strike lockoutReservation
-	// Reject a live native SSO device if a matching revocation tombstone already exists
-	// (crash or delete failure between writing the tombstone and removing the live row).
-	if dev.SSOIssuer != "" {
-		if s.nativeFlowStore() == nil {
-			s.deviceLockout.cancelAttempt(strike)
-			return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
+	// Reject a live device whose tombstone exists already (crash or delete failure between
+	// writing the tombstone and removing the live row). Only one with this secret counts: a
+	// device paired again has another.
+	//
+	// When tombstones cannot be read, every device waits (503): a row that is still there does
+	// not show that it was not removed.
+	if s.nativeFlowStore() == nil {
+		s.deviceLockout.cancelAttempt(strike)
+		return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
+	}
+	revRetry := s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
+	if revRetry != 0 {
+		if revRetry != retryAfterKDFBusy {
+			s.deviceSecretCache.delete(deviceID)
+			s.finishDeviceRemoval(r.Context(), store, dev)
 		}
-		if revRetry := s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike); revRetry != 0 {
-			if revRetry != retryAfterKDFBusy {
-				s.deviceSecretCache.delete(deviceID)
-			}
-			return "", state.NativeDevice{}, 0, false, revRetry
-		}
+		return "", state.NativeDevice{}, 0, false, revRetry
 	}
 	// Deactivation must revoke device access immediately, exactly as
 	// currentUser enforces it on the session path — not only once the device
@@ -432,11 +472,7 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	}
 	if standing != nil && !temporary {
 		s.deviceLockout.cancelAttempt(strike)
-		refusal := s.standingRefusal(r.Context(), u, standing)
-		if refusal == retryAfterDeviceRevoked && dev.SSOIssuer == "" {
-			refusal = 0
-		}
-		return "", state.NativeDevice{}, 0, false, refusal
+		return "", state.NativeDevice{}, 0, false, s.standingRefusal(r.Context(), u, standing)
 	}
 	// MustChangePassword confines a SESSION to the password-change and logout
 	// routes (see withAuth and withMailAuth). A device credential was exempt

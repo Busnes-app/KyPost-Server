@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
@@ -1506,8 +1507,15 @@ func insertDevice(e execer, scope string, d NativeDevice, seq int) error {
 		   hard_expires_at = excluded.hard_expires_at, book_org = excluded.book_org,
 		   native_signin = excluded.native_signin`,
 		append(args, seq)...)
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) && pg.Code == "23505" && pg.ConstraintName == "devices_pkey" {
+		return ErrDeviceElsewhere // kypost_catalog.note_device
+	}
 	return err
 }
+
+// ErrDeviceElsewhere refuses a device ID that another account on this database holds.
+var ErrDeviceElsewhere = errors.New("the device ID belongs to another account")
 
 // RenewNativeDeviceExpiry conditionally slides expires_at (and backfills hard_expires_at)
 // only while deviceID still holds secretHash and prevExpiresAt. hard_expires_at only ever
@@ -1829,6 +1837,14 @@ func (s *Store) RemoveNativeDevice(deviceID string) (bool, error) {
 	}
 	n, err := s.run(`DELETE FROM native_devices WHERE device_id = ?`,
 		sharedRemoveDevice, deviceID)
+	return n > 0, err
+}
+
+// RemoveNativeDeviceWithSecret is RemoveNativeDevice only while deviceID still has that
+// secret: paired again since, it stays.
+func (s *Store) RemoveNativeDeviceWithSecret(deviceID, secretHash string) (removed bool, err error) {
+	n, err := s.run(`DELETE FROM native_devices WHERE device_id = ? AND secret_hash = ?`,
+		sharedRemoveDevice+` AND secret_hash = $4`, deviceID, secretHash)
 	return n > 0, err
 }
 

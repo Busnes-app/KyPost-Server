@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"io"
 	"net/http"
@@ -178,7 +179,9 @@ func (s *Server) StartUserStoreSweeper(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.sweepDeviceIndex()
+			if !dbbackend.Postgres() {
+				s.sweepDeviceIndex()
+			}
 			s.sweepIdleUserStores(time.Now())
 		}
 	}
@@ -713,6 +716,9 @@ func (s *Server) mailFor(r *http.Request) (imapadapter.Client, error) {
 // account already configured through the web UI.
 func (s *Server) resolveMailAuthContext(r *http.Request) (AuthContext, error) {
 	ac, ok, err := s.currentUser(r)
+	if errors.Is(err, errPaused) {
+		return AuthContext{}, errMailOrgNotActive
+	}
 	if err != nil {
 		return AuthContext{}, fmt.Errorf("%w: %v", errSharedUnavailable, err)
 	}
@@ -844,17 +850,33 @@ func (s *Server) rescanSubscriberIndex() {
 }
 
 // lookupUserByDevice maps a per-device ID back to its owning user, for the
-// ongoing device-auth path (mail/contacts/pull/push-approve/deregister).
-// Lazily rebuilt on a miss, mirroring lookupUserBySubscriber.
-func (s *Server) lookupUserByDevice(deviceID string) (string, bool) {
+// ongoing device-auth path (mail/contacts/pull/push-approve/deregister). It only
+// finds the account, whose own store decides.
+//
+// On Postgres every server asks the database's list (dbbackend.DeviceAccount) and
+// keeps nothing in memory; errDevicesUnlisted means that the list is not complete yet,
+// so an ID it lacks may still be somebody's. On SQLite the index below is lazily
+// rebuilt on a miss, mirroring lookupUserBySubscriber.
+func (s *Server) lookupUserByDevice(ctx context.Context, deviceID string) (string, bool, error) {
 	deviceID = strings.TrimSpace(deviceID)
 	if deviceID == "" {
-		return "", false
+		return "", false, nil
+	}
+	if dbbackend.Postgres() {
+		userID, unfinished, err := dbbackend.DeviceAccount(ctx, s.usersStateDir(), deviceID)
+		if err == nil && unfinished {
+			err = errDevicesUnlisted
+			select {
+			case s.trackDevices <- struct{}{}:
+			default:
+			}
+		}
+		return userID, userID != "", err
 	}
 	s.userMu.Lock()
 	if userID, ok := s.deviceIndex[deviceID]; ok {
 		s.userMu.Unlock()
-		return userID, true
+		return userID, true, nil
 	}
 	s.userMu.Unlock()
 
@@ -873,7 +895,59 @@ func (s *Server) lookupUserByDevice(deviceID string) (string, bool) {
 	s.userMu.Lock()
 	defer s.userMu.Unlock()
 	userID, ok := s.deviceIndex[deviceID]
-	return userID, ok
+	return userID, ok, nil
+}
+
+var (
+	errDevicesUnlisted = errors.New("the list of paired devices is not complete yet")
+	errDeviceTaken     = errors.New("the device ID belongs to another account")
+)
+
+func (s *Server) usersStateDir() string { return filepath.Join(s.stateDir, "users") }
+
+// The pace of StartDeviceTracker: between two passes at least the first, and until every
+// account is listed another try after the second.
+const (
+	deviceTrackGap   = 5 * time.Second
+	deviceTrackRetry = time.Minute
+)
+
+// StartDeviceTracker lists the phones of accounts from before the shared list, in every
+// server that starts, and afterwards of those an earlier version made meanwhile, when a
+// request finds the list incomplete. With nothing left it sends no statement.
+func (s *Server) StartDeviceTracker(ctx context.Context) {
+	if !dbbackend.Postgres() {
+		return
+	}
+	var full time.Time // the last pass that also tried the accounts that failed
+	for {
+		again := time.Since(full) >= deviceTrackRetry
+		if again {
+			full = time.Now()
+		}
+		left, err := dbbackend.TrackDevices(ctx, s.usersStateDir(), again)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			s.logger.Error("paired devices could not be listed", "error", err.Error())
+		}
+		var retry <-chan time.Time
+		if left > 0 || err != nil {
+			retry = time.After(time.Until(full.Add(deviceTrackRetry)))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(deviceTrackGap):
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-retry:
+		case <-s.trackDevices:
+		}
+	}
 }
 
 // reserveDeviceID atomically reserves deviceID for ownerID in the shared
@@ -896,34 +970,49 @@ func (s *Server) lookupUserByDevice(deviceID string) (string, bool) {
 // first wins — so the defer is safe on every return path, including the success
 // path that has already committed.
 //
-// An empty deviceID is a no-op (ok=true); the server mints a fresh random UUID.
-func (s *Server) reserveDeviceID(ownerID, deviceID string) (*deviceReservation, bool) {
+// An empty deviceID is a no-op; the server mints a fresh random UUID.
+//
+// On Postgres the database refuses a second account when the row is written
+// (state.ErrDeviceElsewhere), on whichever server, so nothing is reserved here. Only a
+// single-tenant ID, which the client chooses, is looked up first: while the list is
+// incomplete nobody may take an ID that another account may hold.
+func (s *Server) reserveDeviceID(ctx context.Context, ownerID, deviceID string) (*deviceReservation, error) {
 	deviceID = strings.TrimSpace(deviceID)
+	if dbbackend.Postgres() {
+		if !s.multiTenant() {
+			if owner, found, err := s.lookupUserByDevice(ctx, deviceID); err != nil {
+				return nil, err
+			} else if found && owner != ownerID {
+				return nil, errDeviceTaken
+			}
+		}
+		return nil, nil
+	}
 	if deviceID == "" {
-		return &deviceReservation{srv: s, ownerID: ownerID}, true
+		return &deviceReservation{srv: s, ownerID: ownerID}, nil
 	}
 	// Warm the index from disk on a miss, so a device registered before this process
 	// started is still honored by the check below. Outside the critical section
 	// because it does disk I/O and takes userMu itself — which is why
 	// rescanDeviceIndex must merge rather than replace: a rescan triggered here must
 	// not wipe a reservation another in-flight registration has not yet persisted.
-	s.lookupUserByDevice(deviceID)
+	_, _, _ = s.lookupUserByDevice(ctx, deviceID)
 
 	s.userMu.Lock()
 	defer s.userMu.Unlock()
 	if existing, exists := s.deviceIndex[deviceID]; exists && existing != ownerID {
-		return nil, false
+		return nil, errDeviceTaken
 	}
 	s.deviceIndex[deviceID] = ownerID
 	// Mark it in-flight so sweepDeviceIndex, which decides what is residue by
 	// looking at DISK, does not mistake a reservation that has not reached disk
 	// yet for an orphan and delete it.
 	s.deviceReserving[deviceID]++
-	return &deviceReservation{srv: s, ownerID: ownerID, deviceID: deviceID}, true
+	return &deviceReservation{srv: s, ownerID: ownerID, deviceID: deviceID}, nil
 }
 
 // deviceReservation is one outstanding claim on a device ID, held from
-// reserveDeviceID until Commit or Release settles it.
+// reserveDeviceID until Commit or Release settles it; nil (Postgres) is none.
 //
 // Release and Commit share the `done` flag rather than being independent,
 // because the handler arms Release with defer and then calls Commit on success:
@@ -1082,14 +1171,34 @@ func (s *Server) revokeUserCredentials(u users.User, keepSessionToken string, pr
 }
 
 func (s *Server) revokeUserCredentialsContext(ctx context.Context, u users.User, keepSessionToken string, preserveSSOLink bool) error {
-	return s.revokeUserCredentialsHeld(ctx, u, keepSessionToken, preserveSSOLink, nil, nil)
+	// Callers pass the account as they just wrote it: inactive after a deactivation, and for a
+	// password or second factor reset on somebody already deactivated.
+	why := credentialsChanged
+	if !u.Active {
+		why = accessEnded
+	}
+	return s.revokeUserCredentialsHeld(ctx, u, keepSessionToken, preserveSSOLink, why, nil, nil)
 }
+
+// deviceEnding is why every device of an account ends, which decides what each is told.
+type deviceEnding int
+
+const (
+	// The person lost their access: every device is revoked, and its app erases its data.
+	accessEnded deviceEnding = iota
+	// A password or second factor was changed or reset; the person stays. A signed-in device
+	// is revoked; a QR-paired one gets a plain 401, on which no app erases.
+	credentialsChanged
+	// What an earlier deactivation left behind, cleared because the person gets their access
+	// back: nothing may make their app erase now. A signed-in device signs in again.
+	accessReturning
+)
 
 // revokeUserCredentialsHeld is revokeUserCredentialsContext with two steps run
 // under the same pairing locks: guard, before anything is revoked (false
 // revokes nothing), and after, once everything was revoked without error. An
 // activation uses them so that its check, clean-up and write are one step.
-func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, keepSessionToken string, preserveSSOLink bool, guard func() (bool, error), after func() error) error {
+func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, keepSessionToken string, preserveSSOLink bool, why deviceEnding, guard func() (bool, error), after func() error) error {
 	deadline, bounded := vol.LockDeadline(ctx)
 	if bounded {
 		if err := ctx.Err(); err != nil {
@@ -1149,7 +1258,7 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 	if err := s.revokeUserSessions(u.ID, keepSessionToken); err != nil {
 		errs = append(errs, err)
 	}
-	if err := s.revokeUserDevices(u.ID); err != nil {
+	if err := s.revokeUserDevices(u.ID, why); err != nil {
 		errs = append(errs, err)
 	}
 	s.dropPendingDevicesLocked(u.ID)
@@ -1235,7 +1344,10 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 // action that cuts off web sessions (see revokeUserSessions). Best-effort:
 // errors are logged, not fatal, so revocation of the primary credential still
 // succeeds.
-func (s *Server) revokeUserDevices(userID string) error {
+//
+// why comes from the caller, not from the account as it is now: an activation clears old
+// devices while the account is still inactive.
+func (s *Server) revokeUserDevices(userID string, why deviceEnding) error {
 	return s.withUserStoreForRevocation(userID, func(store *state.Store) error {
 		// A failure here is reported, but the devices are ended first.
 		pushErr := store.EndNotificationSubscriptions(func(state.NotificationSubscription) bool { return true })
@@ -1246,23 +1358,34 @@ func (s *Server) revokeUserDevices(userID string) error {
 		if err != nil {
 			return errors.Join(pushErr, err)
 		}
+		var named, plain []state.NativeDevice // named are told why
 		for _, dev := range devices {
-			if dev.SSOIssuer != "" {
-				if dev.UserID == "" {
-					dev.UserID = userID
-				}
-				if err := s.recordRevokedNativeDevice(context.Background(), dev); err != nil {
-					return errors.Join(pushErr, fmt.Errorf("record revoked native device %q: %w", dev.DeviceID, err))
-				}
+			if dev.UserID == "" {
+				dev.UserID = userID
 			}
+			if dev.SSOIssuer != "" || why == accessEnded {
+				named = append(named, dev)
+			} else {
+				plain = append(plain, dev)
+			}
+		}
+		errs := []error{pushErr}
+		if err := s.recordEndedNativeDevice(context.Background(), why == accessReturning, named...); err != nil {
+			// Their rows stay, for a retry. Somebody who lost their access is refused by
+			// the account itself meanwhile.
+			errs = append(errs, fmt.Errorf("record revoked native devices: %w", err))
+			named = nil
+		}
+		for _, dev := range append(plain, named...) {
 			if _, err := s.removeRevokedNativeDevice(context.Background(), store, dev); err != nil {
-				return errors.Join(pushErr, fmt.Errorf("remove native device %q: %w", dev.DeviceID, err))
+				errs = append(errs, fmt.Errorf("remove native device %q: %w", dev.DeviceID, err))
+				continue
 			}
 			s.userMu.Lock()
 			delete(s.deviceIndex, dev.DeviceID)
 			s.userMu.Unlock()
 		}
-		return pushErr
+		return errors.Join(errs...)
 	})
 }
 
