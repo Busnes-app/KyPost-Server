@@ -5,9 +5,11 @@ package sso
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -131,9 +133,9 @@ func TestNativeRepairDiscoveryErrorsAndCancellation(t *testing.T) {
 // the reads, one large cell's discovery stalled every sign-in behind it.
 func TestNativeRepairDiscoveryReadsAccountsWithoutTheDirectoryFence(t *testing.T) {
 	f := newAddressFixture(t, "one")
-	old := readLinkedAccounts
+	old := readAllAccounts
 	var fenceFree error
-	readLinkedAccounts = func(a *users.Store, issuer string) ([]users.User, error) {
+	readAllAccounts = func(a *users.Store) ([]users.User, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 		defer cancel()
 		_, release, err := f.life.LockDirectoryContext(ctx)
@@ -141,13 +143,123 @@ func TestNativeRepairDiscoveryReadsAccountsWithoutTheDirectoryFence(t *testing.T
 			release()
 		}
 		fenceFree = err
-		return old(a, issuer)
+		return old(a)
 	}
-	t.Cleanup(func() { readLinkedAccounts = old })
+	t.Cleanup(func() { readAllAccounts = old })
 	if _, err := f.life.NativeDirectoryRepairSubjects(context.Background(), nativeIssuer, f.accounts); err != nil {
 		t.Fatal(err)
 	}
 	if fenceFree != nil {
 		t.Fatalf("the directory fence was held while accounts were read: %v", fenceFree)
 	}
+}
+
+// countLifecycleReads counts reads of the whole lifecycle until the test ends.
+func countLifecycleReads(t *testing.T) *atomic.Int64 {
+	t.Helper()
+	var n atomic.Int64
+	lifecycleReadHook = func() { n.Add(1) }
+	t.Cleanup(func() { lifecycleReadHook = nil })
+	return &n
+}
+
+// People who never got the app stay in the directory as inactive subjects. A pass over many
+// of them costs its one snapshot, and anything that could still owe work stays listed.
+func TestNativeRepairDiscoverySkipsOnlyFinishedInactiveSubjects(t *testing.T) {
+	const otherIssuer = "https://other.example"
+	idle := func(i int) string { return fmt.Sprintf("idle-%d", i) }
+	setup := func(t *testing.T, n int) (addressFixture, func(want ...string)) {
+		f := newAddressFixture(t, "one")
+		for i := range n {
+			nativeDesired(t, f.life, idle(i), idle(i)+"@example.test", 1, false)
+		}
+		return f, func(want ...string) {
+			t.Helper()
+			got, err := f.life.NativeDirectoryRepairSubjects(context.Background(), nativeIssuer, f.accounts)
+			slices.Sort(got)
+			if err != nil || !slices.Equal(got, want) {
+				t.Fatalf("discovery: got %v, %v; want %v", got, err, want)
+			}
+		}
+	}
+	stubAccounts := func(t *testing.T, read func(*users.Store) ([]users.User, error)) {
+		old := readAllAccounts
+		readAllAccounts = read
+		t.Cleanup(func() { readAllAccounts = old })
+	}
+
+	t.Run("many finished subjects cost one read", func(t *testing.T) {
+		f, discover := setup(t, 65)
+		reads := countLifecycleReads(t)
+		discover()
+		if n := reads.Load(); n != 1 {
+			t.Fatalf("%d whole-lifecycle reads for one pass, want 1", n)
+		}
+		for i := range 65 {
+			if err := f.life.CheckNativeReleaseFloor(nativeIssuer, idle(i), DirectoryState{Revision: 1}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n := reads.Load(); n != 1 {
+			t.Fatalf("the release floor check read the whole lifecycle %d times", n-1)
+		}
+	})
+	t.Run("reactivated", func(t *testing.T) {
+		f, discover := setup(t, 2)
+		nativeDesired(t, f.life, idle(0), idle(0)+"@example.test", 2, true)
+		discover(idle(0))
+	})
+	t.Run("reactivated under a release floor", func(t *testing.T) {
+		f, discover := setup(t, 1)
+		if err := f.life.RecordNativeReleaseFloors(nativeIssuer, map[string]NativeReleaseFloor{idle(0): {Revision: 1}}); err != nil {
+			t.Fatal(err)
+		}
+		discover()
+		nativeDesired(t, f.life, idle(0), idle(0)+"@example.test", 2, true)
+		discover(idle(0))
+	})
+	t.Run("account without a ledger row", func(t *testing.T) {
+		f, discover := setup(t, 2)
+		u, err := f.accounts.CreateSSOUserIssuer(nativeIssuer, "late", users.RoleUser, idle(0), "late", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// An external account is no repair work, before and after this rule.
+		discover()
+		stubAccounts(t, func(a *users.Store) ([]users.User, error) {
+			all, err := a.List()
+			for i := range all {
+				if all[i].ID == u.ID {
+					all[i].NativeMailboxIssuer, all[i].NativeMailboxSource = nativeIssuer, "source"
+				}
+			}
+			return all, err
+		})
+		discover(idle(0))
+	})
+	t.Run("account of another issuer", func(t *testing.T) {
+		f, discover := setup(t, 2)
+		if _, err := f.accounts.CreateSSOUserIssuer(otherIssuer, "foreign", users.RoleUser, idle(0), "foreign", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		discover(idle(0))
+	})
+	t.Run("ledger row without an account", func(t *testing.T) {
+		f, discover := setup(t, 1)
+		stubAccounts(t, func(*users.Store) ([]users.User, error) { return nil, nil })
+		nativeDesired(t, f.life, "one", "one@example.test", 2, false)
+		discover("one")
+	})
+	t.Run("failed domain change", func(t *testing.T) {
+		f, discover := setup(t, 1)
+		nativeDesired(t, f.life, "one", "one@example.test", 2, false)
+		editAssignment(t, f.life, func(a *NativeAssignment) { a.Status, a.Failure = "failed", "domain_change" })
+		stubAccounts(t, func(*users.Store) ([]users.User, error) { return nil, nil })
+		discover("one")
+	})
+	t.Run("failed account read", func(t *testing.T) {
+		_, discover := setup(t, 2)
+		stubAccounts(t, func(*users.Store) ([]users.User, error) { return nil, errors.New("read failed") })
+		discover(idle(0), idle(1), "one")
+	})
 }

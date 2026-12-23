@@ -47,7 +47,7 @@ var eraseAfterPurgeHook func() error
 
 // runPurges starts a purge for every deleted org without one, then runs every live purge.
 func (s *Server) runPurges(ctx context.Context, now time.Time) error {
-	orgs, err := tenancy.DeletedOrgs(ctx, s.tenancy)
+	orgs, err := tenancy.DeletedOrgsToPurge(ctx, s.tenancy)
 	if err != nil {
 		return err
 	}
