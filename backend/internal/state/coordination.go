@@ -28,6 +28,12 @@ func nowMillis() string {
 	return dbbackend.SQL("CAST(unixepoch('subsec') * 1000 AS INTEGER)", "CAST(EXTRACT(EPOCH FROM statement_timestamp()) * 1000 AS BIGINT)")
 }
 
+// NowMillis is the time by the database's clock, which every replica shares.
+func (s *Store) NowMillis(ctx context.Context) (ms int64, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT `+nowMillis()).Scan(&ms)
+	return ms, err
+}
+
 var errInvalidKey = errors.New("state: invalid coordination key")
 
 // TakeAttempt counts one hit in key's window and reports whether it is within limit, with the

@@ -43,13 +43,16 @@ const (
 )
 
 type ssoStepUp struct {
-	Session  string    `json:"session"` // sessionHash of the session it belongs to
-	Action   string    `json:"action"`
-	Org      string    `json:"org,omitempty"` // staff org selected when minted (multi mode)
-	Created  time.Time `json:"created"`
-	Expires  time.Time `json:"expires"`
-	Started  bool      `json:"started"`
-	Verified bool      `json:"verified"`
+	Session string    `json:"session"` // sessionHash of the session it belongs to
+	Action  string    `json:"action"`
+	Org     string    `json:"org,omitempty"` // staff org selected when minted (multi mode)
+	Created time.Time `json:"created"`
+	Expires time.Time `json:"expires"`
+	Started bool      `json:"started"`
+	// Verified has a JSON name of its own since Proof exists: a replica of an older version,
+	// which does not check Proof, sees no verified challenge, and one it verifies counts for
+	// nothing here.
+	Verified bool `json:"proven"`
 	// Proof is the account's sign-in when the challenge was minted; see proofStands.
 	Proof proofStamp `json:"proof,omitzero"`
 }
@@ -83,12 +86,18 @@ func withActionDigestLimit(limit int64, next http.HandlerFunc) http.HandlerFunc 
 // sessionOf returns the live session behind the request's cookie and its token.
 // Narrow native setup tokens (kyp_setup_ / NativeSetupOnly) are never admitted as cookies.
 func (s *Server) sessionOf(r *http.Request) (Session, string, bool) {
+	sess, token, ok, _ := s.readSession(r)
+	return sess, token, ok
+}
+
+// readSession is sessionOf for a caller that tells "signed out" from "could not be read".
+func (s *Server) readSession(r *http.Request) (sess Session, token string, ok bool, err error) {
 	c, err := r.Cookie("kypost_session")
 	if err != nil || c.Value == "" || strings.HasPrefix(c.Value, nativeSetupTokenPrefix) {
-		return Session{}, "", false
+		return Session{}, "", false, nil
 	}
-	sess, ok, err := s.lookupSession(r.Context(), c.Value)
-	return sess, c.Value, ok && err == nil && !sess.NativeSetupOnly && !s.sessionExpired(sess, time.Now())
+	sess, ok, err = s.lookupSession(r.Context(), c.Value)
+	return sess, c.Value, ok && err == nil && !sess.NativeSetupOnly && !s.sessionExpired(sess, time.Now()), err
 }
 
 // confirmActor is the step-up a sensitive action takes: a fresh action-bound
@@ -100,7 +109,11 @@ func (s *Server) sessionOf(r *http.Request) (Session, string, bool) {
 // on its own for an account that has none. It writes the response and
 // returns false when the caller may not proceed.
 func (s *Server) confirmActor(w http.ResponseWriter, r *http.Request, userID, authSecret string) bool {
-	sess, token, ok := s.sessionOf(r)
+	sess, token, ok, err := s.readSession(r)
+	if err != nil {
+		writeUnavailable(w)
+		return false
+	}
 	if !ok || !sess.SSOKySignOn {
 		return s.confirmAccountCredential(w, r, userID, authSecret)
 	}

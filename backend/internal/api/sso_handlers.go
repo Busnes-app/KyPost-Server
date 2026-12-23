@@ -18,6 +18,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/ssoroute"
 	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -391,6 +392,11 @@ func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	revocations, err := s.revocationMark(r.Context()) // before the person signs in at the provider
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	slot, err := s.ssoStates.reserve(s.limiterAddr(r), time.Now())
 	if err != nil {
 		code, retry := http.StatusTooManyRequests, "60"
@@ -406,7 +412,7 @@ func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 		s.ssoStates.release(slot) // no state issued: the slot goes back
 		return                    // startSSOFlow wrote the response
 	}
-	s.ssoStates.commit(slot, state, time.Now())
+	s.ssoStates.commit(slot, state, revocations+1, time.Now())
 	if loopMarker != "" {
 		writeSSOLoopCookie(w, loopMarker, int(ssoroute.LoopWindow/time.Second))
 	}
@@ -597,6 +603,11 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		writeUnavailable(w)
 		return
 	}
+	revocations, err := s.revocationMark(r.Context()) // lowered below to the one from the start
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	settings := s.ssoStore.Load()
 	if !settings.Enabled || settings.IssuerURL == "" {
 		http.Error(w, "Single Sign-On is not configured or disabled", http.StatusServiceUnavailable)
@@ -624,13 +635,13 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	expectedState, codeVerifier, nonce, mode := parts[0], parts[1], parts[2], parts[3]
 
-	state := r.URL.Query().Get("state")
+	flowState := r.URL.Query().Get("state")
 	code := r.URL.Query().Get("code")
-	if state == "" || code == "" {
+	if flowState == "" || code == "" {
 		http.Error(w, "missing state or authorization code", http.StatusBadRequest)
 		return
 	}
-	if !hmac.Equal([]byte(state), []byte(expectedState)) {
+	if !hmac.Equal([]byte(flowState), []byte(expectedState)) {
 		http.Error(w, "invalid or mismatched SSO state parameter", http.StatusBadRequest)
 		return
 	}
@@ -676,8 +687,12 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	// outbound call: the checks above cost nothing, and charging junk for them
 	// would be a way to deny a NAT its own sign-ins. A state the login route
 	// issued was paid for there.
-	if !s.ssoStates.take(state, time.Now()) && s.ssoRateLimited(w, r) {
+	fence, issued := s.ssoStates.take(flowState, time.Now())
+	if !issued && s.ssoRateLimited(w, r) {
 		return
+	}
+	if issued && fence != 0 {
+		revocations = min(revocations, fence-1)
 	}
 
 	provider, _, err := s.ssoProvider(r, settings)
@@ -808,7 +823,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	appAdmin := !exportOnly && s.ssoAppAdmin(claims, settings, org)
-	sess := Session{UserID: user.ID, SSO: identity, SSOAppAdmin: appAdmin, SSOKySignOn: claims.KySignOn(), SSOEpoch: epoch, ExportOnly: exportOnly}
+	sess := Session{UserID: user.ID, SSO: identity, SSOAppAdmin: appAdmin, SSOKySignOn: claims.KySignOn(), SSOEpoch: epoch, revocations: revocations + 1, ExportOnly: exportOnly}
 	if len(parts) >= 5 && browser && s.multiTenant() && !exportOnly && keyringhandoff.ValidatePublicKey(parts[4]) == nil && keyringReturnOK(returnTo) {
 		// handoff_expected and delivered come from the verified token, never the browser.
 		// Admin, staff and export-only sessions hold no suite key: never expected, never allowed.
@@ -818,7 +833,10 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 			UserID: claims.Sub, ClientID: settings.ClientID, RedirectURI: s.ssoRedirectURI(), Code: code, Nonce: nonce, KeyringPK: parts[4]}
 		sess.KeyringBindingAt, sess.KeyringDelivered = time.Now(), present && delivered
 	}
-	if err := s.mintSession(w, r.WithContext(held), sess); err != nil {
+	if err := s.mintSession(w, r.WithContext(held), sess); errors.Is(err, state.ErrSessionFenced) {
+		writeSignInChanged(w)
+		return
+	} else if err != nil {
 		http.Error(w, "failed to initialize session", http.StatusInternalServerError)
 		return
 	}

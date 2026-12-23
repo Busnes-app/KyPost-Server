@@ -109,6 +109,10 @@ type nativeFlowToken struct {
 	KeyringPKHash string `json:"k"` // SHA-256(keyring_pk), hex
 	IssuedAt      int64  `json:"i"`
 	ExpiresAt     int64  `json:"e"` // IssuedAt + state.NativeFlowTTL
+	// Revocations and Since are proofFence at the start, before the person signed in at the
+	// provider. Since is 0 in a flow that an older version started: the exchange's own then.
+	Revocations uint64 `json:"r,omitempty"`
+	Since       int64  `json:"s,omitempty"`
 }
 
 // nativeFlowAEAD is AES-256-GCM (random 96-bit nonce) under a key derived by HKDF from the
@@ -359,6 +363,11 @@ func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
 		writeUnavailable(w)
 		return
 	}
+	fence, err := s.proofFence(r.Context())
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	// Nothing is stored: the flow is sealed into the state the app carries to the exchange.
 	now := time.Now().UTC()
 	stateTok, err := sealNativeFlow(aead, nativeFlowToken{
@@ -367,6 +376,8 @@ func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
 		KeyringPKHash: sha256Hex(req.KeyringPK),
 		IssuedAt:      now.Unix(),
 		ExpiresAt:     now.Add(state.NativeFlowTTL).Unix(),
+		Revocations:   fence.Revocations,
+		Since:         fence.Since,
 	}, nativeFlowAD(redirectURI, settings))
 	if err != nil {
 		writeUnavailable(w)
@@ -438,7 +449,7 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		writeUnavailable(w)
 		return
 	}
-	revMark, err := s.revocationMark(r.Context())
+	fence, err := s.proofFence(r.Context())
 	if err != nil {
 		writeUnavailable(w)
 		return
@@ -461,6 +472,11 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 			return
 		}
 		flow = state.NativeFlow{Nonce: tok.Nonce, CodeChallenge: tok.CodeChallenge, KeyringPKHash: tok.KeyringPKHash, RedirectURI: redirectURI}
+		if tok.Since != 0 {
+			// The lower mark: without a shared store it starts again with the process.
+			fence.Revocations = min(fence.Revocations, tok.Revocations)
+			fence.Since = min(fence.Since, tok.Since)
+		}
 	} else {
 		flowStore := s.nativeFlowStore()
 		if flowStore == nil {
@@ -534,11 +550,6 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	proof, err := s.stampSSOProof(r.Context(), claims)
-	if err != nil {
-		writeUnavailable(w)
-		return
-	}
 	// Hold the directory lock across directory fence, user resolution, logout fence, and
 	// credential minting so offboarding or logout lands wholly before or wholly after.
 	releaseDir, err := s.ssoLifecycle.LockDirectory()
@@ -604,7 +615,7 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		writeNativeError(w, http.StatusForbidden, "session_revoked")
 		return
 	}
-	revoked, err := s.revokedSince(r.Context(), user.ID, revMark)
+	revoked, err := s.revokedSince(r.Context(), user.ID, fence.Revocations)
 	if err != nil {
 		writeUnavailable(w)
 		return
@@ -614,6 +625,11 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	proof, err := s.stampSince(fence, user)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	_, subscriberID, subscriberOK := s.pairingSubscriber(w, user.ID)
 	if !subscriberOK {
 		return
@@ -702,7 +718,7 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		SSOAppAdmin:           false,
 		SSOKySignOn:           claims.KySignOn(),
 		SSOEpoch:              epoch,
-		revocations:           revMark + 1,
+		revocations:           fence.Revocations + 1,
 		NativeSetupOnly:       true,
 		NativeSetupDeviceID:   deviceID,
 		NativeSetupSecretHash: secretHash,

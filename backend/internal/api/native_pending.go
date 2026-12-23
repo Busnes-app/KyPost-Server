@@ -401,7 +401,12 @@ func (s *Server) handleNativePendingApprove(w http.ResponseWriter, r *http.Reque
 	usePageStepUp := cred.PageStepUp != nil && *cred.PageStepUp ||
 		(cred.PageStepUp == nil && cred.AuthSecret == "" && r.Header.Get(stepUpHeader) == "")
 	if usePageStepUp {
-		if !s.stepUpFresh(r, securityPageStepUpWindow) {
+		fresh, err := s.stepUpFresh(r, securityPageStepUpWindow)
+		if err != nil {
+			writeUnavailable(w)
+			return
+		}
+		if !fresh {
 			writeStepUpRequired(w)
 			return
 		}

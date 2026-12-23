@@ -24,6 +24,14 @@ var (
 type issuedSSO struct {
 	client string // the ephemeral iphash bucket of the starting address; memory only
 	at     time.Time
+	issuedState
+}
+
+// issuedState is what a state's row holds.
+type issuedState struct {
+	// Fence is revocationMark+1 as read before the person was sent to the provider, so that a
+	// revocation while they are there refuses the sign-in. 0: a version before this issued it.
+	Fence uint64 `json:"fence,omitempty"`
 }
 
 // issuedSSOStates holds the states handleSSOLogin issued after charging the
@@ -102,16 +110,16 @@ func (s *issuedSSOStates) reserve(client string, now time.Time) (ssoReservation,
 
 // commit records state as issued in the slot r reserved. A slot already gone
 // (expired) records nothing locally: that state's callback pays, as an unrecorded one does.
-func (s *issuedSSOStates) commit(r ssoReservation, state string, now time.Time) {
+func (s *issuedSSOStates) commit(r ssoReservation, state string, fence uint64, now time.Time) {
 	s.mu.Lock()
 	if e, ok := s.held[uint64(r)]; ok {
 		delete(s.held, uint64(r))
-		s.at[state] = issuedSSO{client: e.client, at: now}
+		s.at[state] = issuedSSO{client: e.client, at: now, issuedState: issuedState{fence}}
 	}
 	s.mu.Unlock()
 	if s.shared != nil {
-		// Only the state: no address and no address hash leaves this replica.
-		_ = putRow(s.shared, "sso-state", state, "", struct{}{}, now.Add(issuedSSOStateTTL), false) // unrecorded: its callback pays
+		// Only the state and its fence: no address and no address hash leaves this replica.
+		_ = putRow(s.shared, "sso-state", state, "", issuedState{fence}, now.Add(issuedSSOStateTTL), false) // unrecorded: its callback pays
 	}
 }
 
@@ -138,8 +146,8 @@ func (s *issuedSSOStates) dropLocked(state string, e issuedSSO) {
 	s.uncountLocked(e.client)
 }
 
-// take reports whether state was issued and is unexpired, and forgets it.
-func (s *issuedSSOStates) take(state string, now time.Time) bool {
+// take reports whether state was issued and is unexpired, with its fence, and forgets it.
+func (s *issuedSSOStates) take(state string, now time.Time) (fence uint64, ok bool) {
 	s.mu.Lock()
 	e, ok := s.at[state]
 	if ok {
@@ -147,12 +155,14 @@ func (s *issuedSSOStates) take(state string, now time.Time) bool {
 	}
 	s.mu.Unlock()
 	if s.shared != nil {
-		return editRow(s.shared, "sso-state", state, func(_ *struct{}, found bool) (rowEdit, bool) {
-			if found {
+		var row issuedState
+		ok = editRow(s.shared, "sso-state", state, func(v *issuedState, found bool) (rowEdit, bool) {
+			if row = *v; found {
 				return rowDrop, true
 			}
 			return rowKeep, false
 		})
+		return row.Fence, ok
 	}
-	return ok && now.Sub(e.at) <= issuedSSOStateTTL
+	return e.Fence, ok && now.Sub(e.at) <= issuedSSOStateTTL
 }

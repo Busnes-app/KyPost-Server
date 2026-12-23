@@ -419,7 +419,12 @@ func (s *Server) handleNotificationPairing(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if cred.PageStepUp {
-		if !s.stepUpFresh(r, securityPageStepUpWindow) {
+		fresh, err := s.stepUpFresh(r, securityPageStepUpWindow)
+		if err != nil {
+			writeUnavailable(w)
+			return
+		}
+		if !fresh {
 			writeStepUpRequired(w)
 			return
 		}
@@ -458,6 +463,8 @@ func (s *Server) provenPairingSubscriber(ctx context.Context, w http.ResponseWri
 		return nil, "", false
 	}
 	defer release()
+	// Before the check, which refuses an ID that a revocation rotated; the account's first one is
+	// created here, by somebody who has proven who they are.
 	store, subscriberID, ok := s.pairingSubscriber(w, userID)
 	if !ok {
 		return nil, "", false
@@ -470,7 +477,7 @@ func (s *Server) provenPairingSubscriber(ctx context.Context, w http.ResponseWri
 		writeSessionError(w, err)
 		return nil, "", false
 	}
-	if !stands || subscriberID != proof.Subscriber {
+	if !stands {
 		refuse()
 		return nil, "", false
 	}

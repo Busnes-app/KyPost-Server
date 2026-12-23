@@ -137,10 +137,14 @@ func (s *Server) handleMFAPushEnabled(w http.ResponseWriter, r *http.Request) {
 	if !s.confirmActor(w, r, ac.UserID, req.AuthSecret) {
 		return
 	}
-	if _, err := s.users.SetPushMFAEnabled(u.ID, req.Enabled); err != nil {
+	after, err := s.users.SetPushMFAEnabled(u.ID, req.Enabled)
+	if err != nil {
 		http.Error(w, "failed to update push 2fa", http.StatusInternalServerError)
 		return
 	}
+	before := after
+	before.PushMFAEnabled = !req.Enabled
+	s.carryStepUp(r, before, after)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pushMfaEnabled": req.Enabled})
 }
 
