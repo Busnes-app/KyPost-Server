@@ -60,8 +60,9 @@ Run it again to rotate keys (keys absent from the files are deactivated) and for
 a release that changes tables, because the runtime role cannot create or change
 them. Use that release's image, before its servers start. A rerun locks tables
 until it is done, so do it in a maintenance window. If a table is in use, or
-another database of the cluster is being provisioned, it gives up after about
-three seconds, changes nothing and says so.
+another database of the cluster is being provisioned and keeps one of KyPost's
+roles, it waits about three seconds for it, then gives up, changes nothing and
+says so. A second run in the same database waits until the first one is done.
 
 The database keeps a list of the releases it was provisioned for
 (`kypost_catalog.releases`), so servers of the release before still start during a

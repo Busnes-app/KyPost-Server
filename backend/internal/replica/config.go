@@ -131,7 +131,8 @@ var PerHost = []string{
 	"MADDY_PROOF_BINARY", "OLLAMA_LIVE_TEST", "RECEIVING_PROOF_IMAGE", "RSPAMD_PROOF", "UPDATE_AUTHORITY_GOLDEN",
 }
 
-func trim(v string) string  { return strings.TrimSpace(v) }
+func trim(v string) string { return strings.TrimSpace(v) }
+
 func lower(v string) string { return strings.ToLower(strings.TrimSpace(v)) }
 
 // number compares a numeric setting as its parsed value, unset as its default.
@@ -201,7 +202,15 @@ func Fingerprint(totpKeyPath string, getenv func(string) string, keys map[string
 	}
 	out := map[string]string{KeyField: sum(KeyField, "")}
 	for name, canon := range Shared {
-		out[name] = sum(name, canon(getenv(name)))
+		v := canon(getenv(name))
+		// While phones can sign in, every replica must know native_devices.native_signin. Every
+		// version compares SERVER_BASE_URL, so one from before that column never runs beside
+		// one with sign-in on, whether it has the setting or not. Switching sign-in on is
+		// therefore never a rolling change either.
+		if name == "SERVER_BASE_URL" && phoneSignIn(getenv) {
+			v += " native_signin"
+		}
+		out[name] = sum(name, v)
 	}
 	for name, canon := range MultiShared {
 		v := canon(getenv(name))
@@ -227,6 +236,12 @@ func Fingerprint(totpKeyPath string, getenv func(string) string, keys map[string
 		out[name] = sum(name, hex.EncodeToString(digest[:]))
 	}
 	return out, nil
+}
+
+// phoneSignIn says whether phones can sign in here: multi mode with either platform's setting.
+func phoneSignIn(getenv func(string) string) bool {
+	return getenv("KYPOST_TENANCY") == config.TenancyMulti &&
+		(trim(getenv(config.AndroidAssetLinksEnv)) != "" || trim(getenv(config.AppleAppIDEnv)) != "")
 }
 
 // Diff names the settings whose fingerprints differ, sorted, never their values. A differing
@@ -292,7 +307,11 @@ func mismatch(fields []string) error {
 	if len(fields) == 1 && fields[0] == KeyField {
 		return fmt.Errorf("%w: %s is not the deployment's key; every replica must mount the same private volume", ErrConfigMismatch, KeyField)
 	}
-	return fmt.Errorf("%w: %s. Make them equal on every replica, or after a deliberate change stop every replica and run kypost-server accept-replica-config", ErrConfigMismatch, strings.Join(fields, ", "))
+	hint := ""
+	if slices.Contains(fields, "SERVER_BASE_URL") {
+		hint = " (SERVER_BASE_URL also records whether phone sign-in is on, by " + config.AndroidAssetLinksEnv + " or " + config.AppleAppIDEnv + ")"
+	}
+	return fmt.Errorf("%w: %s%s. Make them equal on every replica, or after a deliberate change stop every replica and run kypost-server accept-replica-config", ErrConfigMismatch, strings.Join(fields, ", "), hint)
 }
 
 // Accept rewrites the record from this process's settings after a deliberate change and
