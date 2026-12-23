@@ -582,8 +582,12 @@ func TestRepairEndsWithItsEvidence(t *testing.T) {
 	}
 	ended, cancel := context.WithCancel(t.Context())
 	cancel()
+	// The repair's shared step ended the old sessions; this one is new.
+	if err := f.s.putSession("new-session", Session{UserID: f.native.ID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
 	signedIn := func() bool {
-		_, ok, err := f.s.lookupSession(t.Context(), f.nativeCookie.Value)
+		_, ok, err := f.s.lookupSession(t.Context(), "new-session")
 		if err != nil {
 			t.Fatal(err)
 		}
