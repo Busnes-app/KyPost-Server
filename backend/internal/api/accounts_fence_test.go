@@ -208,7 +208,7 @@ func TestTablePurgeSnapshotWaitsForThreeRecordProvisioning(t *testing.T) {
 	}
 }
 
-const orgFencePIDQuery = `SELECT pid FROM pg_locks CROSS JOIN (SELECT ('x'||left(encode(sha256(convert_to(current_schema()||':'||?, 'UTF8')),'hex'),16))::bit(64)::bigint AS k) AS named WHERE locktype='advisory' AND objsubid=1 AND granted AND classid::bigint=((k>>32)&4294967295) AND objid::bigint=(k&4294967295)`
+const orgFencePIDQuery = `SELECT pid FROM pg_locks CROSS JOIN (SELECT ('x'||left(encode(sha256(convert_to(current_schema()||':'||?, 'UTF8')),'hex'),16))::bit(64)::bigint AS k) AS named WHERE locktype='advisory' AND objsubid=1 AND granted AND classid::bigint=((k>>32)&4294967295) AND objid::bigint=(k&4294967295) AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`
 
 func TestTableStaffProvisioningKeepsMailboxlessCacheExemption(t *testing.T) {
 	dbbackend.RequirePostgres(t)
