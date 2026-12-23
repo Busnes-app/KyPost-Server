@@ -491,13 +491,13 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 			}
 			if loggedOut {
 				s.deviceLockout.cancelAttempt(strike)
-				if signInAgain {
+				switch {
+				case dev.SSOIssuer == "":
+					return "", state.NativeDevice{}, 0, false, 0
+				case signInAgain:
 					return "", state.NativeDevice{}, 0, false, retryAfterSessionExpired
 				}
-				if dev.SSOIssuer != "" {
-					return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
-				}
-				return "", state.NativeDevice{}, 0, false, 0
+				return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
 			}
 		}
 		now := time.Now().UTC()

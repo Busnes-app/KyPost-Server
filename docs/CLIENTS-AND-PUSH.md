@@ -117,8 +117,9 @@ every KyPost replica runs the version that knows `sign_in_again`. An earlier rep
 the phones it signs out then as revoked for good; they stay `device_revoked`, also after the
 update, and their apps erase their data.
 
-A device paired with a QR code gets `org_not_active` too, and a plain `401` where a
-signed-in device gets `device_revoked` or `session_expired`. An app that doesn't know
+A device paired with a QR code gets `org_not_active` too. On a hosted server it belongs to the
+KyIdentity sign-in of the browser that showed the code, and gets the same answers as a
+signed-in device. On a self-hosted server it gets a plain `401` where a signed-in device gets `device_revoked` or `session_expired`. An app that doesn't know
 `org_not_active` must treat any other `403` as an error to show, never as a removal.
 
 ## Push Relays (Cloudflare Workers)
