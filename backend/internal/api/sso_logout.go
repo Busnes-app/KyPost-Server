@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/oidcverify"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -92,6 +93,12 @@ func (s *Server) handleSSOBackchannelLogout(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		logoutOrg = sso.LogoutOrg(token)
+	}
+	if strings.HasPrefix(claims.SessionID, agentTokensLogoutPrefix) {
+		s.applyAgentTokensLogout(w, r, settings.ClientID, claims, gen)
+		return
+	}
+	if s.multiTenant() {
 		switch sso.LogoutReason(token) {
 		case sso.LogoutOrgNotActive:
 			s.applyOrgStoppedLogout(w, r, logoutOrg, gen)
@@ -176,6 +183,106 @@ func (s *Server) applyOrgStoppedLogout(w http.ResponseWriter, r *http.Request, o
 	}
 	s.logger.Info("SSO back-channel logout: organisation status read, devices kept")
 	writeJSON(w, http.StatusOK, map[string]any{"status": "org_status_read"})
+}
+
+// agentTokensLogoutPrefix starts the sid of a logout that names no session: KyIdentity
+// sends it to KyPost when a person signs out everywhere, "agents.<unix seconds>.<64 hex>".
+// A real sid has no dot.
+const agentTokensLogoutPrefix = "agents."
+
+// agentTokensCutoff reads such a logout: every token created or renewed at or before until
+// ends. The smaller of the sid's time and the token's own decides, never the arrival, so a
+// late or repeated delivery ends nothing newer.
+func agentTokensCutoff(ev sso.LogoutEvent) (until int64, ok bool) {
+	marker, ok := strings.CutPrefix(ev.SessionID, agentTokensLogoutPrefix)
+	if !ok {
+		return 0, false
+	}
+	seconds, random, _ := strings.Cut(marker, ".")
+	at, err := strconv.ParseUint(seconds, 10, 63)
+	if err != nil || at == 0 || !isLowerHex(random, 64) || ev.Subject == "" {
+		return 0, false
+	}
+	return min(int64(at), ev.IssuedAt), true
+}
+
+// applyAgentTokensLogout ends the person's AI agent tokens and nothing else: no session,
+// phone or pairing.
+//
+// A token can be written while this runs. Here the logout is recorded and the tokens are
+// deleted again; a create or renew writes its token and then looks for the record
+// (agentTokenSignedOut). Whichever commits second sees the other.
+func (s *Server) applyAgentTokensLogout(w http.ResponseWriter, r *http.Request, clientID string, claims oidcverify.LogoutClaims, gen int64) {
+	retain := time.Now().Add(ssoLoginLifetime)
+	if claims.ReplayUntil.After(retain) {
+		retain = claims.ReplayUntil
+	}
+	event := sso.NewLogoutEvent(clientID, claims, retain)
+	until, ok := agentTokensCutoff(event)
+	if !ok {
+		http.Error(w, "invalid logout token", http.StatusBadRequest)
+		return
+	}
+	u, err := s.users.GetBySSOSubIssuer(claims.Issuer, claims.Subject)
+	known := !errors.Is(err, users.ErrNotFound)
+	// A conflict is an account whose ownership is unclear: its tokens may be this person's,
+	// so KyIdentity must not hear that they ended.
+	if known && (err != nil || s.globalStore == nil) {
+		writeUnavailable(w)
+		return
+	}
+	var ended int64
+	end := func() bool {
+		if !known {
+			return true
+		}
+		n, err := s.globalStore.DeleteAgentTokensCreatedBy(r.Context(), u.ID, until)
+		ended += n
+		if err != nil {
+			s.logger.Error("agent tokens not ended by a sign-out; KyIdentity sends it again", "user_id", u.ID, "error", err.Error())
+			writeUnavailable(w)
+		}
+		return err == nil
+	}
+	// Before the token is recorded, so a failure can be delivered again.
+	if !end() {
+		return
+	}
+	if s.agentTokenHook != nil {
+		s.agentTokenHook("record")
+	}
+	fresh, err := s.ssoLifecycle.RecordLogoutEvent(event, claims.JWTID)
+	if err != nil {
+		s.logger.Error("SSO logout was not recorded", "error", err.Error())
+		http.Error(w, "logout was not committed", http.StatusInternalServerError)
+		return
+	}
+	if !fresh {
+		http.Error(w, "logout token was already used", http.StatusBadRequest)
+		return
+	}
+	if !end() { // the next delivery has a new jti and ends them
+		return
+	}
+	if s.loginParamsLimiter != nil {
+		s.loginParamsLimiter.refund(s.limiterAddr(r), gen)
+	}
+	if known {
+		s.logger.Info("agent token change", "actor", u.ID, "action", "agent_token.signed_out_everywhere", "target", "agent_token:all", "count", strconv.FormatInt(ended, 10), "result", "ok")
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "logged_out"})
+}
+
+// agentTokenSignedOut reports whether userID signed out everywhere at or after createdAt.
+func (s *Server) agentTokenSignedOut(userID string, createdAt int64) (bool, error) {
+	u, err := s.users.Get(userID)
+	if err != nil || u.SSOSub == "" {
+		return false, err
+	}
+	return s.ssoLifecycle.AnyLogout(func(ev sso.LogoutEvent) bool {
+		until, ok := agentTokensCutoff(ev)
+		return ok && ev.Issuer == u.SSOIssuer && ev.Subject == u.SSOSub && createdAt <= until
+	})
 }
 
 // orgsRead is one pollOrgs that callers wait for together.
