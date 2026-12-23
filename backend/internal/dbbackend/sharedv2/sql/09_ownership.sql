@@ -61,14 +61,14 @@ $own$;
 -- DROP or TRUNCATE anywhere; no SELECT on messages.subject or
 -- message_bodies.raw (column-level grants on the two body-bearing tables).
 GRANT USAGE ON SCHEMA kypost_rls, kypost_mail, kypost_user_state, kypost_tenancy TO kypost_sysfn;
-GRANT SELECT ON kypost_rls.scope_keys, kypost_rls.purge_verify_keys TO kypost_sysfn;
+GRANT SELECT ON kypost_rls.scope_keys, kypost_rls.purge_verify_keys, kypost_rls.database_id TO kypost_sysfn;
 GRANT SELECT, INSERT ON kypost_rls.purge_nonces TO kypost_sysfn;
 GRANT SELECT, INSERT ON kypost_tenancy.org_purges, kypost_tenancy.org_purge_members TO kypost_sysfn;
 -- sys_purge_* lock the authorizing row FOR SHARE, which PostgreSQL gates on
 -- UPDATE. forbid_purge_regression lets state move forward and
 -- auth_order_hash be set once (sys_authorize_purge adopting a legacy row).
 GRANT UPDATE (state, auth_order_hash) ON kypost_tenancy.org_purges TO kypost_sysfn;
--- sys_authorize_purge binds every order member to these rows (org, subject).
+-- sys_authorize_purge binds every entry of its list to these rows (org, subject).
 GRANT USAGE ON SCHEMA kypost_volumes TO kypost_sysfn;
 GRANT SELECT ON kypost_tenancy.subject_orgs TO kypost_sysfn;
 GRANT SELECT (id, issuer, subject) ON kypost_volumes.accounts TO kypost_sysfn;
@@ -120,6 +120,7 @@ GRANT SELECT (arrived), DELETE ON kypost_ingress.forward_receipts TO kypost_sysf
 GRANT USAGE ON SCHEMA kypost_native_authority TO kypost_sysfn;
 GRANT SELECT (address, mailbox, state) ON kypost_native_authority.addresses TO kypost_sysfn;
 GRANT SELECT (id, issuer, subject, state) ON kypost_native_authority.mailboxes TO kypost_sysfn;
+GRANT SELECT (key, value) ON kypost_native_authority.meta TO kypost_sysfn;
 GRANT SELECT (message_id, user_id) ON kypost_state.ses_messages TO kypost_sysfn;
 GRANT SELECT (message_id, canonical_id) ON kypost_state.ses_message_aliases TO kypost_sysfn;
 
@@ -156,7 +157,7 @@ GRANT EXECUTE ON FUNCTION
     kypost_ingress.sys_prune_forward_jobs()
 TO kypost, kypost_receiving;
 GRANT EXECUTE ON FUNCTION
-    kypost_tenancy.sys_authorize_purge(BYTEA, SMALLINT, BYTEA),
+    kypost_tenancy.sys_authorize_purge(BYTEA, BYTEA, SMALLINT, BYTEA, BYTEA),
     kypost_mail.sys_purge_mailbox(TEXT, TEXT),
     kypost_user_state.sys_purge_scope(TEXT, TEXT)
 TO kypost_purge;

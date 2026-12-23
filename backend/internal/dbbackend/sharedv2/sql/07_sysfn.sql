@@ -210,62 +210,100 @@ AS $fn$
     WHERE p_kind = 'subscriber' AND p_key <> '' AND s.subscriber_id = p_key AND s.status = 'active'
 $fn$;
 
--- #7: verifies a fresh Ed25519-signed purge order from the pinned purge
--- authority and records it atomically. The signed bytes are UTF-8 JSON:
---   {"v":"kypost-purge-order/1","cell":C,"org_id":O,"subject":S,
---    "members":[{"kind":K,"issuer":I,"id":ID},...],"nonce":N,"issued_at":T}
--- S is '' for a whole-org purge, else the purged KyIdentity subject. Members
--- are {"kind":"mailbox"|"user","issuer":"",...} or {"kind":"subject",...},
--- each bound to O (and S) by rows already here; the list must be complete.
+-- mailbox_owned_by: does this subject own the mailbox now? The founder in the
+-- mailbox's row owns it until a shared mailbox passes on, which one ledger row
+-- records (handover:<mailbox ID>, a JSON array of issuer and subject).
+CREATE OR REPLACE FUNCTION kypost_tenancy.mailbox_owned_by(p_mailbox TEXT, p_founder_issuer TEXT, p_founder TEXT, p_issuer TEXT, p_subject TEXT)
+RETURNS BOOLEAN
+LANGUAGE sql STABLE
+SET search_path = pg_catalog
+AS $fn$
+    SELECT COALESCE((
+        SELECT h.value::JSONB ->> 0 = p_issuer AND h.value::JSONB ->> 1 = p_subject
+        FROM kypost_native_authority.meta AS h WHERE h.key = 'handover:' || p_mailbox),
+        p_founder_issuer = p_issuer AND p_founder = p_subject)
+$fn$;
+
+-- #7: verifies a fresh purge order from the pinned purge authority and records
+-- it atomically. Both signatures cover the same bytes: a first line that names
+-- the purpose and version, then UTF-8 JSON with exactly these keys:
+--   kypost-purge-order/2
+--   {"kind":"org"|"member","org_id":O,"issuer":I,"subject":S,"database":D,
+--    "cell":C,"list_sha256":H,"list_count":N,"nonce":R,"issued_at":T}
+-- Ed25519 signs the bytes; SLH-DSA-SHA2-192s signs them in its pure form with
+-- an empty context (FIPS 205 algorithm 22). I and S are '' for a whole org.
+--
+-- p_list is everything the order covers, one line for each entry, each ended
+-- by a line feed: <kind> TAB <issuer> TAB <id>, kind mailbox, subject or user,
+-- the issuer only for a subject. The lines ascend strictly in byte order, so
+-- one set has one encoding and one hash. Every entry must be bound to O (and
+-- S) by rows already here, and the list must be complete.
+--
 -- Returns the order's SHA-256, stored as org_purges.auth_order_hash.
-CREATE OR REPLACE FUNCTION kypost_tenancy.sys_authorize_purge(p_order_bytes BYTEA, p_key_id SMALLINT, p_sig BYTEA)
+DROP FUNCTION IF EXISTS kypost_tenancy.sys_authorize_purge(BYTEA, SMALLINT, BYTEA);
+CREATE OR REPLACE FUNCTION kypost_tenancy.sys_authorize_purge(p_order BYTEA, p_list BYTEA, p_key_id SMALLINT, p_ed25519 BYTEA, p_slhdsa BYTEA)
 RETURNS BYTEA
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog
 AS $fn$
 DECLARE
-    v_pub    BYTEA;
+    c_head   CONSTANT BYTEA := '\x6b79706f73742d70757267652d6f726465722f320a'; -- kypost-purge-order/2 LF
+    v_ed     BYTEA;
+    v_slh    BYTEA;
     v_cell   TEXT;
     v_order  JSONB;
-    v_hash   BYTEA := pg_catalog.sha256(p_order_bytes);
+    v_list   TEXT;
+    v_hash   BYTEA := pg_catalog.sha256(p_order);
     v_now    TIMESTAMPTZ := pg_catalog.statement_timestamp();
     v_issued BIGINT;
-    v_member JSONB;
     v_org    TEXT;
     v_subj   TEXT;
     v_iss    TEXT;
-    v_kind   TEXT;
-    v_id     TEXT;
-    v_ok     BOOLEAN;
+    v_bad    TEXT;
     v_n      BIGINT;
 BEGIN
     IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
         RAISE EXCEPTION 'purge order refused: authorize at READ COMMITTED' USING ERRCODE = '42501';
     END IF;
-    IF p_order_bytes IS NULL OR p_sig IS NULL OR p_key_id IS NULL
-       OR pg_catalog.length(p_order_bytes) > 65536 OR pg_catalog.length(p_sig) <> 64 THEN
+    IF p_order IS NULL OR p_list IS NULL OR p_key_id IS NULL OR p_ed25519 IS NULL OR p_slhdsa IS NULL
+       OR pg_catalog.length(p_order) > 4096 OR pg_catalog.length(p_list) > 67108864
+       OR pg_catalog.length(p_ed25519) <> 64 OR pg_catalog.length(p_slhdsa) <> 16224
+       OR pg_catalog.substr(p_order, 1, pg_catalog.length(c_head)) <> c_head THEN
         RAISE EXCEPTION 'purge order refused: malformed' USING ERRCODE = '42501';
     END IF;
-    SELECT k.public_key, k.cell INTO v_pub, v_cell
+    SELECT k.public_key, k.slhdsa_public_key, k.cell INTO v_ed, v_slh, v_cell
     FROM kypost_rls.purge_verify_keys AS k
     WHERE k.key_id = p_key_id AND k.active
       AND (k.expires_at = 0 OR pg_catalog.to_timestamp(k.expires_at::DOUBLE PRECISION) > v_now);
-    IF NOT FOUND OR NOT kypost_rls.ed25519_verify(v_pub, p_order_bytes, p_sig) THEN
+    IF NOT FOUND
+       OR kypost_rls.ed25519_verify(v_ed, p_order, p_ed25519) IS DISTINCT FROM TRUE
+       OR kypost_rls.slhdsa_verify_internal(v_slh, '\x0000'::BYTEA || p_order, p_slhdsa) IS DISTINCT FROM TRUE THEN
         RAISE EXCEPTION 'purge order refused: signature' USING ERRCODE = '42501';
     END IF;
     BEGIN
-        v_order := pg_catalog.convert_from(p_order_bytes, 'UTF8')::JSONB;
+        v_order := pg_catalog.convert_from(pg_catalog.substr(p_order, pg_catalog.length(c_head) + 1), 'UTF8')::JSONB;
     EXCEPTION WHEN OTHERS THEN
         RAISE EXCEPTION 'purge order refused: not JSON' USING ERRCODE = '42501';
     END;
-    IF pg_catalog.jsonb_typeof(v_order) IS DISTINCT FROM 'object'
-       OR v_order ->> 'v' IS DISTINCT FROM 'kypost-purge-order/1'
-       OR v_order ->> 'cell' IS DISTINCT FROM v_cell
-       OR COALESCE(v_order ->> 'org_id', '') = ''
-       OR pg_catalog.jsonb_typeof(v_order -> 'subject') IS DISTINCT FROM 'string'
-       OR pg_catalog.jsonb_typeof(v_order -> 'members') IS DISTINCT FROM 'array'
-       OR COALESCE(v_order ->> 'nonce', '') !~ '^[A-Za-z0-9_-]{16,128}$'
-       OR COALESCE(v_order ->> 'issued_at', '') !~ '^[0-9]{1,12}$' THEN
+    IF pg_catalog.jsonb_typeof(v_order) IS DISTINCT FROM 'object' THEN
+        RAISE EXCEPTION 'purge order refused: fields' USING ERRCODE = '42501';
+    END IF;
+    v_org := v_order ->> 'org_id';
+    v_iss := v_order ->> 'issuer';
+    v_subj := v_order ->> 'subject';
+    IF (SELECT pg_catalog.array_agg(j.key || ' ' || pg_catalog.jsonb_typeof(j.value) ORDER BY j.key COLLATE "C")
+        FROM pg_catalog.jsonb_each(v_order) AS j) IS DISTINCT FROM ARRAY[
+            'cell string', 'database string', 'issued_at number', 'issuer string', 'kind string', 'list_count number',
+            'list_sha256 string', 'nonce string', 'org_id string', 'subject string']
+       OR v_order ->> 'cell' <> v_cell
+       OR v_order ->> 'database' IS DISTINCT FROM (SELECT d.id FROM kypost_rls.database_id AS d)
+       OR v_org = ''
+       OR CASE v_order ->> 'kind' WHEN 'org' THEN v_iss <> '' OR v_subj <> ''
+                                  WHEN 'member' THEN v_iss = '' OR v_subj = ''
+                                  ELSE TRUE END
+       OR v_order ->> 'nonce' !~ '^[A-Za-z0-9_-]{16,128}$'
+       OR v_order ->> 'list_count' !~ '^[0-9]{1,9}$'
+       OR v_order ->> 'issued_at' !~ '^[0-9]{1,12}$' THEN
         RAISE EXCEPTION 'purge order refused: fields' USING ERRCODE = '42501';
     END IF;
     v_issued := (v_order ->> 'issued_at')::BIGINT;
@@ -273,113 +311,116 @@ BEGIN
        OR pg_catalog.to_timestamp(v_issued::DOUBLE PRECISION) > v_now + INTERVAL '60 seconds' THEN
         RAISE EXCEPTION 'purge order refused: stale' USING ERRCODE = '42501';
     END IF;
-    -- Defence in depth against a signer bug or a mixed-up member list: every
-    -- member must be bound to the order's org (and subject) by rows already
-    -- in this database, and the order may omit nothing the scope owns. A
-    -- whole-org purge has subject ''; a member purge names one KyIdentity
-    -- subject, which must itself be a 'subject' member.
-    v_org := v_order ->> 'org_id';
-    v_subj := v_order ->> 'subject';
+    IF v_order ->> 'list_sha256' <> pg_catalog.encode(pg_catalog.sha256(p_list), 'hex') THEN
+        RAISE EXCEPTION 'purge order refused: another list' USING ERRCODE = '42501';
+    END IF;
+    BEGIN
+        v_list := pg_catalog.convert_from(p_list, 'UTF8');
+    EXCEPTION WHEN OTHERS THEN
+        RAISE EXCEPTION 'purge order refused: list' USING ERRCODE = '42501';
+    END;
+    IF v_list !~ E'\n$' OR EXISTS (
+        SELECT 1 FROM (
+            SELECT l.line, pg_catalog.lag(l.line) OVER (ORDER BY l.n) AS prior
+            FROM pg_catalog.string_to_table(pg_catalog.left(v_list, -1), E'\n') WITH ORDINALITY AS l(line, n)) AS x
+        WHERE x.line !~ E'^(mailbox|user)\t\t[^\\x01-\\x1f\\x7f]+$' AND x.line !~ E'^subject\t[^\\x01-\\x1f\\x7f]+\t[^\\x01-\\x1f\\x7f]+$'
+           OR x.line COLLATE "C" <= x.prior COLLATE "C")
+       OR pg_catalog.length(v_list) - pg_catalog.length(pg_catalog.replace(v_list, E'\n', '')) <> (v_order ->> 'list_count')::BIGINT THEN
+        RAISE EXCEPTION 'purge order refused: list' USING ERRCODE = '42501';
+    END IF;
     -- Serialize with parent inserts of this org (forbid_purged_admission):
     -- every check below runs after any racing insert has committed.
     PERFORM pg_catalog.pg_advisory_xact_lock(
         pg_catalog.hashtextextended('kypost-purge-admission/' || v_org, 0));
-    IF v_subj <> '' THEN
-        SELECT e ->> 'issuer' INTO v_iss
-        FROM pg_catalog.jsonb_array_elements(v_order -> 'members') AS e
-        WHERE e ->> 'kind' = 'subject' AND e ->> 'id' = v_subj
-        LIMIT 1;
-        IF v_iss IS NULL THEN
-            RAISE EXCEPTION 'purge order refused: the purged subject is not a member' USING ERRCODE = '42501';
-        END IF;
-    END IF;
-    FOR v_member IN SELECT e FROM pg_catalog.jsonb_array_elements(v_order -> 'members') AS e LOOP
-        IF pg_catalog.jsonb_typeof(v_member) IS DISTINCT FROM 'object'
-           OR pg_catalog.jsonb_typeof(v_member -> 'issuer') IS DISTINCT FROM 'string'
-           OR COALESCE(v_member ->> 'id', '') = '' THEN
-            RAISE EXCEPTION 'purge order refused: member' USING ERRCODE = '42501';
-        END IF;
-        v_kind := v_member ->> 'kind';
-        v_id := v_member ->> 'id';
-        v_ok := CASE v_kind
-            -- A mailbox of this org; in a member purge, one the subject owns.
-            WHEN 'mailbox' THEN v_member ->> 'issuer' = '' AND EXISTS (
-                SELECT 1 FROM kypost_mail.mailboxes AS b
-                WHERE b.mailbox_id = v_id AND b.org_id = v_org
-                  AND (v_subj = '' OR (b.issuer = v_iss AND b.subject = v_subj)))
-            -- A user scope of this org; in a member purge, a user whose
-            -- account is positively that subject's. The account's SSO
-            -- issuer/subject (kypost_volumes.accounts, the table-mode
-            -- users.json) is the only user -> subject relation, as in the
-            -- legacy snapshot (api/tenancy_purge.go): a user with no account
-            -- row is bound to no subject and is refused. The completeness
-            -- check below uses the same predicate.
-            WHEN 'user' THEN v_member ->> 'issuer' = '' AND EXISTS (
-                SELECT 1 FROM kypost_user_state.scopes AS s
-                WHERE s.scope_id = v_id AND s.org_id = v_org AND s.scope_kind = 'user')
-                AND (v_subj = '' OR EXISTS (
-                    SELECT 1 FROM kypost_volumes.accounts AS a
-                    WHERE a.id = v_id AND a.issuer = v_iss AND a.subject = v_subj))
-            -- A subject recorded for this org; in a member purge, that subject.
-            WHEN 'subject' THEN v_member ->> 'issuer' <> '' AND (v_subj = '' OR v_id = v_subj) AND EXISTS (
-                SELECT 1 FROM kypost_tenancy.subject_orgs AS o
-                WHERE o.issuer = v_member ->> 'issuer' AND o.subject = v_id AND o.org_id = v_org)
-            ELSE FALSE
-        END;
-        IF NOT v_ok THEN
-            RAISE EXCEPTION 'purge order refused: a % member is not bound to the order''s org and subject', v_kind
-                USING ERRCODE = '42501';
-        END IF;
-    END LOOP;
-    IF EXISTS (
-        SELECT 1 FROM kypost_mail.mailboxes AS b
-        WHERE b.org_id = v_org AND b.status <> 'purged'
-          AND (v_subj = '' OR (b.issuer = v_iss AND b.subject = v_subj))
-          AND NOT (v_order -> 'members') @> pg_catalog.jsonb_build_array(
-              pg_catalog.jsonb_build_object('kind', 'mailbox', 'id', b.mailbox_id)))
-    OR EXISTS (
-        SELECT 1 FROM kypost_user_state.scopes AS s
-        WHERE s.org_id = v_org AND s.status <> 'purged'
-          AND (v_subj = '' OR (s.scope_kind = 'user' AND EXISTS (
-              SELECT 1 FROM kypost_volumes.accounts AS a
-              WHERE a.id = s.scope_id AND a.issuer = v_iss AND a.subject = v_subj)))
-          AND NOT (v_order -> 'members') @> pg_catalog.jsonb_build_array(
-              pg_catalog.jsonb_build_object('kind', s.scope_kind, 'id', s.scope_id)))
-    OR (v_subj = '' AND EXISTS (
-        SELECT 1 FROM kypost_tenancy.subject_orgs AS o
-        WHERE o.org_id = v_org
-          AND NOT (v_order -> 'members') @> pg_catalog.jsonb_build_array(
-              pg_catalog.jsonb_build_object('kind', 'subject', 'issuer', o.issuer, 'id', o.subject)))) THEN
-        RAISE EXCEPTION 'purge order refused: it omits rows the purged scope owns' USING ERRCODE = '42501';
-    END IF;
     BEGIN
         INSERT INTO kypost_rls.purge_nonces (nonce, used_at)
         VALUES (v_order ->> 'nonce', pg_catalog.floor(pg_catalog.date_part('epoch', v_now))::BIGINT);
     EXCEPTION WHEN unique_violation THEN
         RAISE EXCEPTION 'purge order refused: replayed' USING ERRCODE = '42501';
     END;
-    -- A new scope gets a new row. An unsigned legacy row for the same scope
-    -- is adopted (hash set once, its started_at and state kept) only when its
-    -- member snapshot adds nothing the signed order lacks, so no unsigned
-    -- member gains authority. Any other existing row is refused.
+    -- A new scope gets a new row. An unsigned row for the same scope, recorded
+    -- when the erasure was asked for, is adopted: the hash is set once, its
+    -- started_at and state are kept. Any other existing row is refused.
     INSERT INTO kypost_tenancy.org_purges AS p (org_id, subject, step, started_at, state, auth_order_hash)
     VALUES (v_org, v_subj, 0,
             pg_catalog.floor(pg_catalog.date_part('epoch', v_now))::BIGINT, 'admission_blocked', v_hash)
     ON CONFLICT (org_id, subject) DO UPDATE SET auth_order_hash = EXCLUDED.auth_order_hash
-    WHERE p.auth_order_hash IS NULL AND p.state = 'admission_blocked'
-      AND NOT EXISTS (
-          SELECT 1 FROM kypost_tenancy.org_purge_members AS m
-          WHERE m.org_id = v_org AND m.subject = v_subj
-            AND NOT (v_order -> 'members') @> pg_catalog.jsonb_build_array(
-                pg_catalog.jsonb_build_object('kind', m.kind, 'issuer', m.issuer, 'id', m.id)));
+    WHERE p.auth_order_hash IS NULL AND p.state = 'admission_blocked';
     GET DIAGNOSTICS v_n = ROW_COUNT;
     IF v_n = 0 THEN
         RAISE EXCEPTION 'purge order refused: a purge for this scope is already recorded' USING ERRCODE = '42501';
     END IF;
     INSERT INTO kypost_tenancy.org_purge_members (org_id, subject, kind, issuer, id)
-    SELECT v_org, v_subj, e ->> 'kind', e ->> 'issuer', e ->> 'id'
-    FROM pg_catalog.jsonb_array_elements(v_order -> 'members') AS e
+    SELECT v_org, v_subj, pg_catalog.split_part(l.line, E'\t', 1), pg_catalog.split_part(l.line, E'\t', 2), pg_catalog.split_part(l.line, E'\t', 3)
+    FROM pg_catalog.string_to_table(pg_catalog.left(v_list, -1), E'\n') AS l(line)
     ON CONFLICT DO NOTHING;
+    -- From here on the recorded entries are the list. More of them than the
+    -- order counts: the unsigned row named an entry that the order lacks, and
+    -- nothing unsigned may gain authority.
+    IF (SELECT count(*) FROM kypost_tenancy.org_purge_members AS m WHERE m.org_id = v_org AND m.subject = v_subj)
+       <> (v_order ->> 'list_count')::BIGINT THEN
+        RAISE EXCEPTION 'purge order refused: a purge for this scope is already recorded with other entries' USING ERRCODE = '42501';
+    END IF;
+    -- Defence in depth against a signer bug or a mixed-up list: every entry
+    -- must be bound to the order's org (and subject) by rows already in this
+    -- database.
+    --  mailbox  one of this org; for a member, one the subject owns now: a
+    --           shared mailbox that passed on is its new owner's
+    --           (kypost_native_authority.meta, handover:<mailbox ID>).
+    --  user     a user scope of this org; for a member, one whose account is
+    --           positively that subject's. The account's issuer and subject
+    --           are the only user -> subject relation: a user with no account
+    --           row is bound to no subject and is refused.
+    --  subject  recorded for this org; for a member, that subject, which must
+    --           itself be in the list.
+    SELECT m.kind INTO v_bad FROM kypost_tenancy.org_purge_members AS m
+    WHERE m.org_id = v_org AND m.subject = v_subj AND NOT CASE m.kind
+        WHEN 'mailbox' THEN EXISTS (
+            SELECT 1 FROM kypost_mail.mailboxes AS b
+            WHERE b.mailbox_id = m.id AND b.org_id = v_org
+              AND (v_subj = '' OR kypost_tenancy.mailbox_owned_by(b.mailbox_id, b.issuer, b.subject, v_iss, v_subj)))
+        WHEN 'user' THEN EXISTS (
+            SELECT 1 FROM kypost_user_state.scopes AS s
+            WHERE s.scope_id = m.id AND s.org_id = v_org AND s.scope_kind = 'user')
+            AND (v_subj = '' OR EXISTS (
+                SELECT 1 FROM kypost_volumes.accounts AS a
+                WHERE a.id = m.id AND a.issuer = v_iss AND a.subject = v_subj))
+        ELSE (v_subj = '' OR (m.issuer = v_iss AND m.id = v_subj)) AND EXISTS (
+            SELECT 1 FROM kypost_tenancy.subject_orgs AS o
+            WHERE o.issuer = m.issuer AND o.subject = m.id AND o.org_id = v_org)
+        END
+    LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'purge order refused: a % entry is not bound to the order''s org and subject', v_bad USING ERRCODE = '42501';
+    END IF;
+    -- And the list may omit nothing the scope owns.
+    IF EXISTS (
+        SELECT 1 FROM kypost_mail.mailboxes AS b
+        WHERE b.org_id = v_org AND b.status <> 'purged'
+          AND (v_subj = '' OR kypost_tenancy.mailbox_owned_by(b.mailbox_id, b.issuer, b.subject, v_iss, v_subj))
+          AND NOT EXISTS (
+              SELECT 1 FROM kypost_tenancy.org_purge_members AS m
+              WHERE m.org_id = v_org AND m.subject = v_subj AND m.kind = 'mailbox' AND m.issuer = '' AND m.id = b.mailbox_id))
+    OR EXISTS (
+        SELECT 1 FROM kypost_user_state.scopes AS s
+        WHERE s.org_id = v_org AND s.status <> 'purged'
+          AND (v_subj = '' OR (s.scope_kind = 'user' AND EXISTS (
+              SELECT 1 FROM kypost_volumes.accounts AS a
+              WHERE a.id = s.scope_id AND a.issuer = v_iss AND a.subject = v_subj)))
+          AND NOT EXISTS (
+              SELECT 1 FROM kypost_tenancy.org_purge_members AS m
+              WHERE m.org_id = v_org AND m.subject = v_subj AND m.kind = s.scope_kind AND m.issuer = '' AND m.id = s.scope_id))
+    OR EXISTS (
+        SELECT 1 FROM kypost_tenancy.subject_orgs AS o
+        WHERE o.org_id = v_org AND (v_subj = '' OR (o.issuer = v_iss AND o.subject = v_subj))
+          AND NOT EXISTS (
+              SELECT 1 FROM kypost_tenancy.org_purge_members AS m
+              WHERE m.org_id = v_org AND m.subject = v_subj AND m.kind = 'subject' AND m.issuer = o.issuer AND m.id = o.subject))
+    OR (v_subj <> '' AND NOT EXISTS (
+        SELECT 1 FROM kypost_tenancy.org_purge_members AS m
+        WHERE m.org_id = v_org AND m.subject = v_subj AND m.kind = 'subject')) THEN
+        RAISE EXCEPTION 'purge order refused: it omits rows the purged scope owns' USING ERRCODE = '42501';
+    END IF;
     RETURN v_hash;
 END
 $fn$;
