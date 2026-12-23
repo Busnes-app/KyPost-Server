@@ -505,7 +505,7 @@ func TestRevokedNativeDeviceTombstoneQuotaKeepsLiveRows(t *testing.T) {
 	}
 
 	// Once the row delete is confirmed the tombstone is subject to the cap again.
-	if err := st.ReleaseRevokedNativeDevice(ctx, "old-live"); err != nil {
+	if err := st.ReleaseRevokedNativeDevice(ctx, "old-live", "h"); err != nil {
 		t.Fatal(err)
 	}
 	record("u1", "n7", 12, false)
@@ -545,7 +545,7 @@ func TestRevokedNativeDeviceOutlivesItsRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	held("pruned by another removal", "row-left", true)
-	if err := st.ReleaseRevokedNativeDevice(t.Context(), "row-left"); err != nil {
+	if err := st.ReleaseRevokedNativeDevice(t.Context(), "row-left", "h"); err != nil {
 		t.Fatal(err)
 	}
 	held("delete confirmed", "row-left", false)

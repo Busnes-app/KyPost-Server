@@ -947,15 +947,10 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err == nil {
-		// Read before the session goes: whose it is. Its push subscription goes with it, also
-		// when the page could not remove it or is gone.
-		sess, known, _ := s.lookupSession(r.Context(), c.Value)
-		if err := s.dropSession(r.Context(), c.Value); err != nil {
+		if err := s.signOutSession(r.Context(), c.Value); err != nil {
+			s.logger.Error("not signed out; the page tries again", "error", err.Error())
 			writeUnavailable(w)
 			return
-		}
-		if known {
-			s.endSessionSubscriptions(sess.UserID, sessionMark(c.Value))
 		}
 	}
 	secure := isRequestSecure(r)
@@ -964,19 +959,54 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// endSessionSubscriptions removes the push subscriptions userID's session mark stored. The
-// session is gone already, so none is stored after this (handleNotificationSubscriptions
-// takes its own back). A failure never holds back a sign-out: it is retried, then logged.
-func (s *Server) endSessionSubscriptions(userID, mark string) {
+// signOutSession ends the session token names and the push subscriptions it stored, also when
+// the page could not remove them or is gone. The subscriptions go first: when they can't, the
+// session stays and the sign-out is refused, since nothing would try again after a yes.
+//
+// One is stored only under the same lock and by a live session (handleNotificationSubscriptions),
+// so none can come between the two steps or after them.
+func (s *Server) signOutSession(ctx context.Context, token string) error {
+	sess, known, err := s.lookupSession(ctx, token)
+	if err != nil {
+		return err
+	}
+	if known {
+		release, err := s.holdUserPairing(ctx, sess.UserID)
+		if err != nil {
+			return err
+		}
+		defer release()
+		mark := sessionMark(token)
+		if err := s.endSubscriptions(sess.UserID, func(sub state.NotificationSubscription) bool { return sub.SessionMark == mark }); err != nil {
+			return err
+		}
+	}
+	return s.dropSession(ctx, token)
+}
+
+// endOtherSubscriptions removes every push subscription of userID that keepToken's session did
+// not store, after the other sessions were ended: a stolen one must not go on hearing of mail.
+func (s *Server) endOtherSubscriptions(ctx context.Context, userID, keepToken string) error {
+	release, err := s.holdUserPairing(ctx, userID)
+	if err != nil {
+		return err
+	}
+	defer release()
+	mark := sessionMark(keepToken)
+	return s.endSubscriptions(userID, func(sub state.NotificationSubscription) bool { return sub.SessionMark != mark })
+}
+
+// endSubscriptions removes userID's push subscriptions that match, trying three times.
+func (s *Server) endSubscriptions(userID string, match func(state.NotificationSubscription) bool) error {
 	var err error
 	for range 3 {
 		if err = s.withUserStoreForRevocation(userID, func(store *state.Store) error {
-			return store.EndNotificationSubscriptions(func(sub state.NotificationSubscription) bool { return sub.SessionMark == mark })
+			return store.EndNotificationSubscriptions(match)
 		}); err == nil || errors.Is(err, users.ErrNotFound) {
-			return
+			return nil
 		}
 	}
-	s.logger.Error("push subscription of a signed-out session not removed", "user_id", userID, "error", err.Error())
+	return fmt.Errorf("remove browser push subscriptions: %w", err)
 }
 
 // currentSessionToken returns the kypost_session cookie value on r, or "" if

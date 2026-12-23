@@ -1,7 +1,9 @@
 package api
 
 import (
+	"cmp"
 	"context"
+	"strconv"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -34,18 +36,20 @@ func (s *Server) StartRevokedNativeDeviceSweeper(ctx context.Context) {
 // tombstone would otherwise never end or make room. One whose row is still there stays, since
 // it alone keeps the removed device out.
 func (s *Server) releaseGoneDevices(ctx context.Context, tombstones *state.Store) {
-	kept, err := tombstones.RowLiveRevokedNativeDevices(ctx)
+	kept, first := tombstones.RowLiveRevokedNativeDevices(ctx)
+	failed := 0
 	for _, rec := range kept {
-		var there bool
-		if there, err = s.removedDeviceRowThere(rec); err == nil && !there {
-			err = tombstones.ReleaseGoneNativeDevice(ctx, rec)
+		there, err := s.removedDeviceRowThere(rec)
+		if err == nil && !there {
+			err = tombstones.ReleaseRevokedNativeDevice(ctx, rec.DeviceID, rec.SecretHash)
 		}
-		if err != nil {
-			break // read again next time; until then it stays
+		if err != nil { // it stays and is looked at next time; the others go on
+			failed++
+			first = cmp.Or(first, err)
 		}
 	}
-	if err != nil && ctx.Err() == nil {
-		s.logger.Error("tombstones of removed devices not checked", "error", err.Error())
+	if first != nil && ctx.Err() == nil {
+		s.logger.Error("tombstones of removed devices not checked", "count", strconv.Itoa(failed), "error", first.Error())
 	}
 }
 

@@ -154,15 +154,8 @@ func (s *Server) handleNotificationSubscriptions(w http.ResponseWriter, r *http.
 			http.Error(w, "failed to read notification subscriptions", http.StatusServiceUnavailable)
 			return
 		}
-		sess, token, ok := s.sessionOf(r)
-		if ok {
-			sub.SessionMark = sessionMark(token)
-		}
-		if ok && sess.SSO.Subject != "" {
-			sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject = sess.SSO.Issuer, sess.SSO.ClientID, sess.SSO.Subject
-			sub.SSOSID, sub.SSOIssuedAt = sess.SSO.SessionID, sess.SSO.IssuedAt.Unix()
-		}
-		if err := store.UpsertNotificationSubscription(sub); err != nil {
+		live, err := s.storeSessionSubscription(r, store, &sub)
+		if err != nil {
 			// 409, not 500: the request is well-formed and the server is fine
 			// — this account is simply at its cap and has to unsubscribe
 			// something before adding another. Refreshing a subscription that
@@ -173,16 +166,19 @@ func (s *Server) handleNotificationSubscriptions(w http.ResponseWriter, r *http.
 				})
 				return
 			}
-			http.Error(w, "failed to persist notification subscription", http.StatusInternalServerError)
+			http.Error(w, "failed to persist notification subscription", http.StatusServiceUnavailable)
 			return
 		}
 		if s.pushStoredHook != nil {
 			s.pushStoredHook()
 		}
-		// A logout or revocation since withAuth admitted this request has already removed
-		// what it found.
-		if _, _, live := s.sessionOf(r); !live {
-			_, _ = store.EndNotificationSubscription(sub) // a newer sign-in may have stored it since
+		// Not every end of a session takes the lock a sign-out takes: look once more.
+		if live {
+			if _, _, live = s.sessionOf(r); !live {
+				_, _ = store.EndNotificationSubscription(sub) // a newer sign-in may have stored it since
+			}
+		}
+		if !live {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -219,6 +215,36 @@ func (s *Server) handleNotificationSubscriptions(w http.ResponseWriter, r *http.
 		count := len(subs)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": removed, "subscriptions": count})
 	}
+}
+
+// storeSessionSubscription stores sub under r's session, if that is still live, and reports
+// whether it was. A sign-out takes the same lock (signOutSession).
+func (s *Server) storeSessionSubscription(r *http.Request, store *state.Store, sub *state.NotificationSubscription) (live bool, err error) {
+	ac, ok := authFromContext(r)
+	if !ok {
+		return false, nil
+	}
+	release, err := s.holdUserPairing(r.Context(), ac.UserID)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	sess, token, live := s.sessionOf(r)
+	if !live {
+		return false, nil
+	}
+	sub.SessionMark = sessionMark(token)
+	// A hosted one ends 30 days after its sign-in, so it always has one. KyIdentity's token has a
+	// positive time (sso.Provider); a session without one began when it was minted.
+	sub.SSOIssuedAt = sess.IssuedAt.Unix()
+	if sess.SSO.Subject != "" {
+		sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject = sess.SSO.Issuer, sess.SSO.ClientID, sess.SSO.Subject
+		sub.SSOSID = sess.SSO.SessionID
+		if at := sess.SSO.IssuedAt.Unix(); at > 0 {
+			sub.SSOIssuedAt = at
+		}
+	}
+	return true, store.UpsertNotificationSubscription(*sub)
 }
 
 func (s *Server) handleNotificationTest(w http.ResponseWriter, r *http.Request) {
@@ -940,7 +966,7 @@ func (s *Server) handleNotificationNativeDevices(w http.ResponseWriter, r *http.
 				existingDev.UserID = ownerID
 			}
 			if err := s.recordRevokedNativeDevice(r.Context(), existingDev); err != nil {
-				http.Error(w, "failed to remove native device", http.StatusInternalServerError)
+				s.writeRemovalNotRecorded(w, err)
 				return
 			}
 		}
@@ -1020,20 +1046,22 @@ func (s *Server) handleNotificationNativeUnpair(w http.ResponseWriter, r *http.R
 	if ac, ok := authFromContext(r); ok {
 		ownerID = ac.UserID
 	}
+	for i := range devices {
+		if ownerID == "" && devices[i].UserID != "" {
+			ownerID = devices[i].UserID
+		}
+		if devices[i].UserID == "" {
+			devices[i].UserID = ownerID
+		}
+	}
+	if err := s.recordRevokedNativeDevice(r.Context(), devices...); err != nil {
+		s.writeRemovalNotRecorded(w, err)
+		return
+	}
 	removed := 0
 	for _, device := range devices {
 		if strings.TrimSpace(device.DeviceID) == "" {
 			continue
-		}
-		if ownerID == "" && device.UserID != "" {
-			ownerID = device.UserID
-		}
-		if device.UserID == "" {
-			device.UserID = ownerID
-		}
-		if err := s.recordRevokedNativeDevice(r.Context(), device); err != nil {
-			http.Error(w, "failed to revoke paired devices", http.StatusInternalServerError)
-			return
 		}
 		ok, err := s.removeRevokedNativeDevice(r.Context(), store, device)
 		if err != nil {
@@ -1086,7 +1114,7 @@ func (s *Server) handleNotificationNativeDeregister(w http.ResponseWriter, r *ht
 		device.UserID = userID
 	}
 	if err := s.recordRevokedNativeDevice(r.Context(), device); err != nil {
-		http.Error(w, "failed to remove device", http.StatusInternalServerError)
+		s.writeRemovalNotRecorded(w, err)
 		return
 	}
 	if _, err := s.removeRevokedNativeDevice(r.Context(), store, device); err != nil {

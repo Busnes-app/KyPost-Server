@@ -7,11 +7,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/health"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -226,5 +228,101 @@ func TestPushReachesOnlyWhatIsStillThere(t *testing.T) {
 	}
 	if !slices.Equal(tried, []string{"kept"}) {
 		t.Errorf("tried %q, want only the phone still paired", tried)
+	}
+}
+
+// A first attempt can fail and a second follow seconds later: after a pause, with a new relay
+// key or with a new access token. Whoever was removed or stopped meanwhile gets none.
+func TestPushAsksAgainBeforeEachAttempt(t *testing.T) {
+	t.Setenv("SECRET_DIR", t.TempDir())
+	refused := func(code int, body string) func(http.ResponseWriter) {
+		return func(w http.ResponseWriter) { w.WriteHeader(code); _, _ = w.Write([]byte(body)) }
+	}
+	senders := map[string]struct {
+		first  func(http.ResponseWriter)
+		sender func(t *testing.T, ts *httptest.Server) (*NativePushDispatcher, state.NativeDevice)
+	}{}
+	relay := func(t *testing.T, ts *httptest.Server) (*NativePushDispatcher, state.NativeDevice) {
+		s, _ := renewTestSender(t, ts.URL)
+		s.client = ts.Client()
+		return &NativePushDispatcher{fcmSender: s}, state.NativeDevice{Platform: "android", PushToken: "token"}
+	}
+	fcm := func(t *testing.T, ts *httptest.Server) (*NativePushDispatcher, state.NativeDevice) {
+		s, _ := newFakeFCM(t)
+		s.tokenURL, s.sendURL, s.client = ts.URL+"/token", ts.URL+"/send", ts.Client()
+		return &NativePushDispatcher{fcmDirect: s}, androidDevice
+	}
+	unified := func(t *testing.T, ts *httptest.Server) (*NativePushDispatcher, state.NativeDevice) {
+		keyPath, public := writeVAPIDKeyFile(t)
+		s := NewUnifiedPushSender(nil, public, keyPath)
+		s.client = ts.Client()
+		d := keyedUnifiedPushDevice(t)
+		d.PushToken = ts.URL + "/up"
+		return &NativePushDispatcher{unifiedPushSender: s}, d
+	}
+	add := func(name string, first func(http.ResponseWriter), sender func(*testing.T, *httptest.Server) (*NativePushDispatcher, state.NativeDevice)) {
+		senders[name] = struct {
+			first  func(http.ResponseWriter)
+			sender func(t *testing.T, ts *httptest.Server) (*NativePushDispatcher, state.NativeDevice)
+		}{first, sender}
+	}
+	add("relay, failed", refused(503, ""), relay)
+	add("relay, new key", refused(401, `{"code":"key_superseded"}`), relay)
+	add("direct, failed", refused(503, ""), fcm)
+	add("direct, new access token", refused(401, ""), fcm)
+	add("UnifiedPush, failed", refused(503, ""), unified)
+	for name, c := range senders {
+		for what, want := range map[string]struct{ sends, open int }{"nothing changed": {3, 0}, "removed": {2, 0}, "stopped": {1, 2}} {
+			t.Run(name+", "+what, func(t *testing.T) {
+				store := must1(state.New(t.TempDir()))
+				t.Cleanup(func() { _ = store.Close() })
+				var mu sync.Mutex
+				sends, stopped := 0, false
+				var devices []state.NativeDevice
+				ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/register":
+						w.WriteHeader(http.StatusCreated)
+						_, _ = w.Write([]byte(`{"key":"key-1"}`))
+						return
+					case "/token":
+						_, _ = w.Write([]byte(`{"access_token":"a","expires_in":3600}`))
+						return
+					}
+					mu.Lock()
+					defer mu.Unlock()
+					if sends++; sends > 1 {
+						w.WriteHeader(http.StatusOK)
+						return
+					}
+					switch what {
+					case "removed":
+						if _, err := store.RemoveNativeDevice(devices[0].DeviceID); err != nil {
+							t.Error(err)
+						}
+					case "stopped":
+						stopped = true
+					}
+					c.first(w)
+				}))
+				t.Cleanup(ts.Close)
+				dispatcher, device := c.sender(t, ts)
+				for _, id := range []string{"first", "second"} {
+					device.DeviceID, device.SecretHash = id, id
+					if err := store.UpsertNativeDeviceByID(device); err != nil {
+						t.Fatal(err)
+					}
+					devices = append(devices, device)
+				}
+				out, err := SendNativePushToDevices(t.Context(), dispatcher, health.NewService(), store, devices, NativePushMessage{Title: "t", Keep: func() bool {
+					mu.Lock()
+					defer mu.Unlock()
+					return !stopped
+				}}, nil)
+				if err != nil || sends != want.sends || len(out.Open) != want.open {
+					t.Fatalf("%d requests, %q open (%v), want %d, %d", sends, out.Open, err, want.sends, want.open)
+				}
+			})
+		}
 	}
 }

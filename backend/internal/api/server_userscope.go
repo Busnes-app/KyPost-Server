@@ -1272,23 +1272,34 @@ func (s *Server) revokeUserDevices(userID string, why deviceEnding) error {
 		if err != nil {
 			return errors.Join(pushErr, err)
 		}
+		var named, plain []state.NativeDevice // named are told why
 		for _, dev := range devices {
-			if dev.SSOIssuer != "" || why == accessEnded {
-				if dev.UserID == "" {
-					dev.UserID = userID
-				}
-				if err := s.recordEndedNativeDevice(context.Background(), dev, why == accessReturning); err != nil {
-					return errors.Join(pushErr, fmt.Errorf("record revoked native device %q: %w", dev.DeviceID, err))
-				}
+			if dev.UserID == "" {
+				dev.UserID = userID
 			}
+			if dev.SSOIssuer != "" || why == accessEnded {
+				named = append(named, dev)
+			} else {
+				plain = append(plain, dev)
+			}
+		}
+		errs := []error{pushErr}
+		if err := s.recordEndedNativeDevice(context.Background(), why == accessReturning, named...); err != nil {
+			// Their rows stay, for a retry. Somebody who lost their access is refused by
+			// the account itself meanwhile.
+			errs = append(errs, fmt.Errorf("record revoked native devices: %w", err))
+			named = nil
+		}
+		for _, dev := range append(plain, named...) {
 			if _, err := s.removeRevokedNativeDevice(context.Background(), store, dev); err != nil {
-				return errors.Join(pushErr, fmt.Errorf("remove native device %q: %w", dev.DeviceID, err))
+				errs = append(errs, fmt.Errorf("remove native device %q: %w", dev.DeviceID, err))
+				continue
 			}
 			s.userMu.Lock()
 			delete(s.deviceIndex, dev.DeviceID)
 			s.userMu.Unlock()
 		}
-		return pushErr
+		return errors.Join(errs...)
 	})
 }
 

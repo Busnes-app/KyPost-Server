@@ -345,26 +345,46 @@ func SendNativePushToDevices(ctx context.Context, dispatcher *NativePushDispatch
 		}
 	}
 	for i, device := range devices {
-		if ctx.Err() != nil || message.Keep != nil && !message.Keep() {
-			failed += len(devices) - i
-			for _, rest := range devices[i:] {
-				reopen(rest)
+		message.still = func() error {
+			if message.Keep != nil && !message.Keep() {
+				return errPushStopped
 			}
-			break
+			held, err := store.HoldsNativeDevice(device.DeviceID, device.SecretHash)
+			switch {
+			case err != nil:
+				return errPushUnknown
+			case !held:
+				return errPushGone // removed since it was listed
+			}
+			return nil
 		}
-		if held, err := store.HoldsNativeDevice(device.DeviceID, device.SecretHash); err != nil {
-			failed++
-			reopen(device)
-			continue
-		} else if !held {
-			continue // removed since it was listed
+		err := errPushStopped
+		if ctx.Err() == nil {
+			err = message.still()
 		}
 		platform := strings.ToLower(strings.TrimSpace(device.Platform))
 		if platform == "" {
 			platform = "android" // default for unknown/empty
 		}
 
-		err := sendWithRetry(ctx, dispatcher, device, message)
+		if err == nil {
+			err = sendWithRetry(ctx, dispatcher, device, message)
+		}
+		if errors.Is(err, errPushStopped) {
+			failed += len(devices) - i
+			for _, rest := range devices[i:] {
+				reopen(rest)
+			}
+			break
+		}
+		if errors.Is(err, errPushGone) {
+			continue
+		}
+		if errors.Is(err, errPushUnknown) {
+			failed++
+			reopen(device)
+			continue
+		}
 		if err != nil {
 			failed++
 			if errors.Is(err, ErrNativeDeviceStale) {

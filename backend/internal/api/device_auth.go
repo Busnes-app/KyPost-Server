@@ -302,12 +302,13 @@ func (s *Server) standingRefusal(ctx context.Context, u users.User, standing err
 }
 
 // finishDeviceRemoval tries the delete again that failed when dev's tombstone was written,
-// then lets the tombstone lapse. Until it works the tombstone keeps refusing the phone.
+// then lets the tombstone lapse. Until it works the tombstone keeps refusing the phone. A row
+// that is no longer dev's, or gone, is left to releaseGoneDevices: dev was read before.
 func (s *Server) finishDeviceRemoval(ctx context.Context, store *state.Store, dev state.NativeDevice) {
-	err := store.RemoveNativeDeviceWithSecret(dev.DeviceID, dev.SecretHash)
-	if err == nil {
+	removed, err := store.RemoveNativeDeviceWithSecret(dev.DeviceID, dev.SecretHash)
+	if err == nil && removed {
 		if flowStore := s.nativeFlowStore(); flowStore != nil {
-			err = flowStore.ReleaseRevokedNativeDevice(ctx, dev.DeviceID)
+			err = flowStore.ReleaseRevokedNativeDevice(ctx, dev.DeviceID, dev.SecretHash)
 		}
 	}
 	if err != nil {

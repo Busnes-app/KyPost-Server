@@ -934,45 +934,50 @@ func (s *Server) withNativeSetupAuth(nativeHandler, cookieHandler http.HandlerFu
 	}
 }
 
-// recordRevokedNativeDevice persists a 100-day tombstone in root state.db for a revoked
-// device, so that it can still be told why it is refused.
-func (s *Server) recordRevokedNativeDevice(ctx context.Context, dev state.NativeDevice) error {
-	return s.recordEndedNativeDevice(ctx, dev, false)
+// recordRevokedNativeDevice persists a 100-day tombstone in root state.db for each revoked
+// device, all or none, so that it can still be told why it is refused.
+func (s *Server) recordRevokedNativeDevice(ctx context.Context, devs ...state.NativeDevice) error {
+	return s.recordEndedNativeDevice(ctx, false, devs...)
 }
 
 // recordEndedNativeDevice is recordRevokedNativeDevice, naming whether only the sign-in
 // ended (state.RevokedNativeDevice.SignInAgain).
-func (s *Server) recordEndedNativeDevice(ctx context.Context, dev state.NativeDevice, signInAgain bool) error {
-	if dev.DeviceID == "" || dev.SecretHash == "" {
+//
+// On an error no device row may be deleted: the phone would get a plain 401 for good and
+// keep its mail. The row stays until a later removal can store why.
+func (s *Server) recordEndedNativeDevice(ctx context.Context, signInAgain bool, devs ...state.NativeDevice) error {
+	var recs []state.RevokedNativeDevice
+	for _, dev := range devs {
+		if dev.DeviceID == "" || dev.SecretHash == "" {
+			continue
+		}
+		// The tombstone (root state.db) and the device row (user state.db) are different
+		// databases, so no transaction spans both: the tombstone goes first, flagged live so
+		// the quota keeps it, and removeRevokedNativeDevice releases it once the row delete
+		// succeeds. It also refuses a row whose delete fails.
+		recs = append(recs, state.RevokedNativeDevice{
+			DeviceID:    dev.DeviceID,
+			UserID:      dev.UserID,
+			SecretHash:  dev.SecretHash,
+			RowLive:     true,
+			SignInAgain: signInAgain,
+		})
+	}
+	if len(recs) == 0 {
 		return nil
 	}
-	// A tombstone also refuses a row whose delete fails. A signed-in device needs it; for a
-	// QR-paired one a tombstone that cannot be written never stands in the way of the removal.
-	paired := dev.SSOIssuer == ""
 	flowStore := s.nativeFlowStore()
 	if flowStore == nil {
-		if paired {
-			s.logger.Error("removed device cannot be told why", "user_id", dev.UserID, "device_id", dev.DeviceID, "error", "global state store unavailable")
-			return nil
-		}
 		return errors.New("global state store unavailable")
 	}
-	// The tombstone (root state.db) and the device row (user state.db) are different
-	// databases, so no transaction spans both: the tombstone goes first, flagged live so the
-	// quota keeps it, and removeRevokedNativeDevice releases it once the row delete succeeds.
-	err := flowStore.RecordRevokedNativeDevice(ctx, state.RevokedNativeDevice{
-		DeviceID:   dev.DeviceID,
-		UserID:     dev.UserID,
-		SecretHash: dev.SecretHash,
-		RowLive:    true,
+	return flowStore.RecordRevokedNativeDevices(ctx, recs, time.Now().UTC())
+}
 
-		SignInAgain: signInAgain,
-	}, time.Now().UTC())
-	if err != nil && paired {
-		s.logger.Error("removed device cannot be told why", "user_id", dev.UserID, "device_id", dev.DeviceID, "error", err.Error())
-		return nil
-	}
-	return err
+// writeRemovalNotRecorded answers a removal whose reason could not be stored: nothing was
+// removed.
+func (s *Server) writeRemovalNotRecorded(w http.ResponseWriter, err error) {
+	s.logger.Error("phone not removed: why could not be stored", "error", err.Error())
+	writeTryLater(w)
 }
 
 // removeRevokedNativeDevice deletes dev's row after recordRevokedNativeDevice and releases the
@@ -985,7 +990,7 @@ func (s *Server) removeRevokedNativeDevice(ctx context.Context, store *state.Sto
 	if dev.DeviceID != "" && dev.SecretHash != "" {
 		if flowStore := s.nativeFlowStore(); flowStore != nil {
 			// Best effort: a failed release only leaves the tombstone protected.
-			if rerr := flowStore.ReleaseRevokedNativeDevice(ctx, dev.DeviceID); rerr != nil {
+			if rerr := flowStore.ReleaseRevokedNativeDevice(ctx, dev.DeviceID, dev.SecretHash); rerr != nil {
 				s.logger.Error("release revoked native device failed", "error", rerr.Error())
 			}
 		}
@@ -1085,7 +1090,7 @@ func (s *Server) revokeNativeDevicesLocked(ctx context.Context, userID string, s
 			if dev.UserID == "" {
 				dev.UserID = userID
 			}
-			if err := s.recordEndedNativeDevice(ctx, dev, signInAgain); err != nil {
+			if err := s.recordEndedNativeDevice(ctx, signInAgain, dev); err != nil {
 				return err
 			}
 			if _, err := s.removeRevokedNativeDevice(ctx, store, dev); err != nil {

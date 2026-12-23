@@ -7,12 +7,14 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -346,10 +348,12 @@ func TestStoppedOrgLogoutsShareOneRead(t *testing.T) {
 	for range 20 {
 		deliver()
 	}
-	for waiting := false; !waiting; time.Sleep(time.Millisecond) {
-		srv.orgsReadMu.Lock()
-		waiting = srv.orgsReadNext != nil
-		srv.orgsReadMu.Unlock()
+	// All 20 wait for the second read before the first ends. One still between its status check
+	// and joining could otherwise come after the second began, and rightly ask for another.
+	for deadline := time.Now().Add(time.Minute); waitingForOrgsRead() < 21; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d logouts wait for a read, want 21", waitingForOrgsRead())
+		}
 	}
 	close(release)
 	wg.Wait()
@@ -358,10 +362,30 @@ func TestStoppedOrgLogoutsShareOneRead(t *testing.T) {
 	}
 	deliver()
 	wg.Wait()
-	// The third is for a logout that came while the second was running.
-	if n := reads() - before; n < 2 || n > 3 {
-		t.Fatalf("22 logouts read the organisation list %d times, want 2 or 3", n)
+	if n := reads() - before; n != 2 {
+		t.Fatalf("22 logouts read the organisation list %d times, want 2", n)
 	}
+}
+
+// waitingForOrgsRead counts the goroutines blocked in pollOrgsShared's select: callers that
+// have joined a read which has not ended.
+func waitingForOrgsRead() int {
+	buf := make([]byte, 1<<20)
+	for n := runtime.Stack(buf, true); ; n = runtime.Stack(buf, true) {
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	waiting := 0
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		state, _, _ := strings.Cut(g, "\n")
+		if strings.Contains(state, "[select") && strings.Contains(g, ".pollOrgsShared(") {
+			waiting++
+		}
+	}
+	return waiting
 }
 
 // A sign-in that lands between a restore's logout and its second pass is covered by the
@@ -640,8 +664,7 @@ func TestQRPairedPhoneIsToldWhy(t *testing.T) {
 }
 
 // After 100 days nothing is known any more. A phone paired again under the same ID works,
-// whatever its old tombstone says. A record that cannot be written never keeps a lost phone
-// paired.
+// whatever its old tombstone says.
 func TestQRPairedPhoneTombstoneLimits(t *testing.T) {
 	srv := newTestServer(t)
 	user := srv.mustBootstrapUserID(t)
@@ -669,12 +692,132 @@ func TestQRPairedPhoneTombstoneLimits(t *testing.T) {
 	if code, reason := phoneAnswer(t, srv, again); code != http.StatusOK {
 		t.Fatalf("paired again: %d %q", code, reason)
 	}
+}
 
-	working := srv.globalStore
-	srv.globalStore = nil
-	remove(again.id)
-	srv.globalStore = working
-	plainAnswer(t, srv, again)
+// breakTombstoneWrites lets root state.db refuse new tombstones, reads going on, until the
+// returned call.
+func breakTombstoneWrites(t *testing.T, srv *Server) (repair func()) {
+	t.Helper()
+	db := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))
+	broken, repaired := `CREATE TRIGGER no_tombstones BEFORE INSERT ON revoked_native_devices BEGIN SELECT RAISE(ABORT, 'disk full'); END`, `DROP TRIGGER no_tombstones`
+	if dbbackend.Postgres() {
+		broken, repaired = `ALTER TABLE revoked_native_devices ADD CONSTRAINT no_tombstones CHECK (false) NOT VALID`, `ALTER TABLE revoked_native_devices DROP CONSTRAINT no_tombstones`
+	}
+	exec := func(query string) {
+		t.Helper()
+		if _, err := db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(broken)
+	return func() { t.Helper(); exec(repaired) }
+}
+
+// No phone is removed before why can be stored: the removal is refused whole, the phone stays
+// as it was, and once the store works again it hears that it was removed.
+func TestPhoneIsNotRemovedWithoutAReason(t *testing.T) {
+	hears := func(t *testing.T, srv *Server, when string, p phone, code int, reason string) {
+		t.Helper()
+		if got, why := phoneAnswer(t, srv, p); got != code || why != reason {
+			t.Fatalf("%s: %s hears %d %q, want %d %q", when, p.id, got, why, code, reason)
+		}
+	}
+	rows := func(t *testing.T, srv *Server, user string, want int) {
+		t.Helper()
+		store, err := srv.userStore(user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if devices := mustNativeDevices(t, store); len(devices) != want {
+			t.Fatalf("%d phones paired, want %d", len(devices), want)
+		}
+	}
+	for name, c := range map[string]struct {
+		remove  func(*testing.T, *Server, string, phone) int
+		removed []string
+	}{
+		"one in the web app": {func(t *testing.T, srv *Server, user string, _ phone) int {
+			return deviceGrantCall(t, srv, user, http.MethodDelete, "/api/notifications/native/devices", `{"deviceId":"one"}`).Code
+		}, []string{"one"}},
+		"all in the web app": {func(t *testing.T, srv *Server, user string, _ phone) int {
+			return deviceGrantCall(t, srv, user, http.MethodPost, "/api/notifications/native/unpair", "").Code
+		}, []string{"one", "two"}},
+		"by the phone itself": {func(_ *testing.T, srv *Server, _ string, p phone) int {
+			return nativeDeviceRequest(srv, http.MethodPost, "/api/notifications/native/deregister", p.id, p.secret, nil).Code
+		}, []string{"one"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, u := newPendingServer(t)
+			phones := map[string]phone{}
+			for _, id := range []string{"one", "two"} {
+				var p phone
+				p.id, p.secret = pairNativeDevice(t, srv, u.ID, id)
+				phones[id] = p
+			}
+			repair := breakTombstoneWrites(t, srv)
+			if code := c.remove(t, srv, u.ID, phones["one"]); code != http.StatusServiceUnavailable {
+				t.Fatalf("while why cannot be stored: %d, want 503", code)
+			}
+			rows(t, srv, u.ID, 2)
+			for _, p := range phones {
+				hears(t, srv, "nothing removed", p, http.StatusOK, "")
+			}
+			repair()
+			if code := c.remove(t, srv, u.ID, phones["one"]); code != http.StatusOK {
+				t.Fatalf("again: %d", code)
+			}
+			rows(t, srv, u.ID, 2-len(c.removed))
+			for id, p := range phones {
+				if slices.Contains(c.removed, id) {
+					hears(t, srv, "removed", p, http.StatusUnauthorized, "device_revoked")
+				} else {
+					hears(t, srv, "the other", p, http.StatusOK, "")
+				}
+			}
+		})
+	}
+	t.Run("account disabled", func(t *testing.T) {
+		srv := newTestServer(t)
+		admin := srv.mustBootstrapUserID(t)
+		u, err := srv.users.Create(t.Context(), "quinn", "quinn-password-long", users.RoleUser)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var p phone
+		p.id, p.secret = pairNativeDevice(t, srv, u.ID, "phone")
+		disable := func() int {
+			r := httptest.NewRequest(http.MethodPost, "/", nil)
+			authRequestAs(srv, r, admin)
+			r.SetPathValue("id", u.ID)
+			rec := httptest.NewRecorder()
+			srv.handleUsersDeactivate(rec, r)
+			return rec.Code
+		}
+		repair := breakTombstoneWrites(t, srv)
+		if code := disable(); code != http.StatusInternalServerError {
+			t.Fatalf("disable: %d, want the failure reported", code)
+		}
+		rows(t, srv, u.ID, 1)
+		hears(t, srv, "disabled, not recorded", p, http.StatusUnauthorized, "device_revoked") // at once
+		repair()
+		if code := disable(); code != http.StatusOK {
+			t.Fatalf("disable again: %d", code)
+		}
+		rows(t, srv, u.ID, 0)
+		hears(t, srv, "recorded", p, http.StatusUnauthorized, "device_revoked")
+	})
+	t.Run("password changed", func(t *testing.T) { // needs no reason, so nothing keeps the phone in
+		srv := newTestServer(t)
+		user := srv.mustBootstrapUserID(t)
+		var p phone
+		p.id, p.secret = pairNativeDevice(t, srv, user, "phone")
+		breakTombstoneWrites(t, srv)
+		if err := srv.revokeUserDevices(user, credentialsChanged); err != nil {
+			t.Fatal(err)
+		}
+		rows(t, srv, user, 0)
+		plainAnswer(t, srv, p)
+	})
 }
 
 // What the clean-up tells a phone comes from why it runs, not from the account's state at
@@ -874,8 +1017,8 @@ func TestFailedRemovalIsFinishedLater(t *testing.T) {
 		t.Fatal(err)
 	}
 	exec(tombstones, `UPDATE revoked_native_devices SET expires_at = 1`)
-	if err := store.RemoveNativeDeviceWithSecret("phone", "another secret's hash"); err != nil {
-		t.Fatal(err)
+	if removed, err := store.RemoveNativeDeviceWithSecret("phone", "another secret's hash"); err != nil || removed {
+		t.Fatal(removed, err)
 	}
 	paired(true)
 	rec := nativeDeviceRequest(srv, http.MethodGet, "/api/client/version", p.id, p.secret, nil)
@@ -887,6 +1030,66 @@ func TestFailedRemovalIsFinishedLater(t *testing.T) {
 	var n int
 	if err := rows.QueryRow(`SELECT COUNT(*) FROM native_devices`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("%d rows left (%v)", n, err)
+	}
+
+	// A late request of that phone, which read the row before it went, meets the same ID paired
+	// and removed again. The newer removal couldn't delete its row either, and stays in force.
+	p.id, p.secret = pairNativeDevice(t, srv, user, "phone")
+	newer, _, err := store.GetNativeDevice(p.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.recordRevokedNativeDevice(t.Context(), newer); err != nil {
+		t.Fatal(err)
+	}
+	srv.finishDeviceRemoval(t.Context(), store, dev)
+	if err := srv.globalStore.ReleaseRevokedNativeDevice(t.Context(), dev.DeviceID, dev.SecretHash); err != nil {
+		t.Fatal(err)
+	}
+	paired(true)
+	exec(tombstones, `UPDATE revoked_native_devices SET expires_at = 1`)
+	if err := srv.globalStore.PruneExpiredRevokedNativeDevices(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if rec := nativeDeviceRequest(srv, http.MethodGet, "/api/client/version", p.id, p.secret, nil); rec.Code != http.StatusUnauthorized || nativeErrorCode(rec) != "device_revoked" {
+		t.Fatalf("the newer one after 100 days: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// One person's store that can't be read holds up nobody else's tombstones, and its own stay.
+func TestTombstoneCleanUpGoesOnPastABrokenStore(t *testing.T) {
+	srv := newTestServer(t)
+	var ids []string
+	for _, name := range []string{"ann", "ben", "cat"} {
+		u, err := srv.users.Create(t.Context(), name, name+"-password-long", users.RoleUser)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pairNativeDevice(t, srv, u.ID, name)
+		store, err := srv.userStore(u.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dev, _, err := store.GetNativeDevice(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.recordRevokedNativeDevice(t.Context(), dev); err != nil {
+			t.Fatal(err)
+		}
+		if name == "ann" { // the first one listed
+			if _, err := openTestStateDB(t, filepath.Join(srv.userStateDir(u.ID), "state.db")).Exec(`ALTER TABLE native_devices RENAME TO away`); err != nil {
+				t.Fatal(err)
+			}
+		} else if _, err := store.RemoveNativeDevice(name); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, name)
+	}
+	srv.releaseGoneDevices(t.Context(), srv.globalStore)
+	kept, err := srv.globalStore.RowLiveRevokedNativeDevices(t.Context())
+	if err != nil || len(kept) != 1 || kept[0].DeviceID != "ann" {
+		t.Fatalf("still protected %+v (%v), want ann's only of %v", kept, err, ids)
 	}
 }
 
