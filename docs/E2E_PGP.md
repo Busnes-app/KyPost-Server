@@ -1651,11 +1651,15 @@ Browser recipient resolution prefers usable pinned v6 certificates and eligible
 same-organization KyPost accounts, preserving both TOFU pins. An account owns an
 address for internal discovery only through its native mailbox or a DKIM
 domain-proven send-as alias, never its self-declared IMAP login; an address two
-accounts prove yields no internal key. Masked addresses and shared mailboxes have no
+accounts prove yields no internal key. While the addresses of one active account of the
+organization can't be read, nobody knows whose an address is, so `check` and `resolve` answer
+its colleagues `503` for every address. The log names the account by its ID: restore its data
+from a backup, or deactivate it until then. Masked addresses and shared mailboxes have no
 key of their own to look up, here or over WKD, and mail from them carries no
 `Autocrypt` header (`hasOwnKey`). For every address in this server's ledger the current
 state is read first (`keyless`): one without a key of its own gets none from a contact, a
-pin or WKD either. If that state can't be read, `check`, `resolve` and the server's own
+pin or WKD either. WKD and the keyserver are never asked about it (`mayAskOutside`, the first step
+of both lookups). If that state can't be read, `check`, `resolve` and the server's own
 encryption answer `503`, never "no key", and nothing is sent. `check` and `resolve` take `acceptsV6`:
 only a client that sends `true` gets a v6 key. The web app does; the Android, Apple and
 Linux apps send only the addresses and get the v4 key of a contact, a colleague or a WKD
@@ -1711,7 +1715,8 @@ fingerprint, a v2 keyring, a stored password envelope framed as `keyring/1:`, an
 kypost-signin-keys/v1\n<deviceId>\n<materialGeneration>\n<fingerprint, upper case>
 ```
 
-with no newline at the end. The proof is needed because nothing was delivered to this
+with no newline at the end. `testdata/signin-keys-proof.json` is a fixed example that the server
+and the iPhone app both test. The proof is needed because nothing was delivered to this
 phone, and an enrolled phone may also use the device's PGP send routes: a stolen device
 credential alone must open neither. The record never goes back to an older generation,
 and the account is read again after the write; if its ring changed, the answer is 409.

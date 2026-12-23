@@ -323,6 +323,34 @@ func TestMaskedSendIsNeverSigned(t *testing.T) {
 			t.Errorf("%s: %d %s", name, w.Code, w.Body)
 		}
 	}
+	// The copies to keep must hide the owner as well.
+	good := encrypted(m.Address, "")
+	for name, tt := range map[string]struct {
+		copy    string
+		refused bool
+	}{
+		"as the delivery":       {good, false},
+		"with blind recipients": {encrypted(m.Address, "Bcc: b@nowhere.invalid\r\n"), false},
+		"from the owner":        {encrypted("one@example.test", ""), true},
+		"with a key":            {encrypted(m.Address, "Autocrypt: addr=one@example.test; keydata=eA==\r\n"), true},
+		"with another header":   {encrypted(m.Address, "X-Anything: one@example.test\r\n"), true},
+		"signed only":           {signed(m.Address), true},
+	} {
+		for _, draft := range []bool{false, true} {
+			req := clientEncryptedSendRequest{From: m.Address, To: []string{"visible@nowhere.invalid"}, Signed: &no, Deliveries: []clientEncryptedDelivery{{Recipients: []string{"visible@nowhere.invalid"}, Ciphertext: good}}}
+			if req.SentCopy, req.SentCopyEncrypted = tt.copy, true; draft {
+				req.SentCopy, req.DraftCopy = good, tt.copy
+			}
+			body, err := json.Marshal(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := call("POST", "/api/mail/send-pgp", string(body))
+			if refused := strings.Contains(w.Body.String(), "masked_sender_signed"); refused != tt.refused || refused != (w.Code == http.StatusForbidden) || strings.Contains(w.Body.String(), "outboxId") == refused {
+				t.Errorf("copy %s, draft %t: %d %s", name, draft, w.Code, w.Body)
+			}
+		}
+	}
 	if w := call("POST", "/api/mail/send", `{"to":"visible@nowhere.invalid","subject":"s","body":"b","sign":true,"from":"`+m.Address+`"}`); w.Code < 400 || strings.Contains(w.Body.String(), "outboxId") {
 		t.Error("the server signed for a masked address:", w.Code, w.Body)
 	}

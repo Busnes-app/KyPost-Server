@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/sendas"
@@ -146,8 +148,9 @@ func cantTell(t *testing.T, s *Server, senderID, address string) {
 	}
 }
 
-// While one account's addresses can't be read, nobody knows who owns a colleague's: that
-// is an error for an address hosted here, and changes nothing for one elsewhere.
+// While one account's addresses can't be read, nobody knows whose an address is: that is
+// an error for each of them, hosted here or proven elsewhere, and never "no key". The log
+// names the account, and deactivating it lets the others go on.
 func TestUnknownOwnershipIsNotNoKey(t *testing.T) {
 	t.Setenv("SECRET_DIR", t.TempDir())
 	s, u, _ := maskedFixture(t)
@@ -161,9 +164,18 @@ func TestUnknownOwnershipIsNotNoKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.userSendAs = map[string]*sendas.Store{}
+	logs := &syncBuffer{}
+	s.logger = must1(logging.NewWithOutput(logs))
 	cantTell(t, s, u.ID, "one@example.test")
-	if got := askRecipient(t, s, u.ID, "check", "x@nowhere.invalid", false); got.HasKey {
-		t.Errorf("outside address: %+v", got)
+	cantTell(t, s, u.ID, "local@elsewhere.invalid")
+	if line := logs.take(); !strings.Contains(line, other.ID) || !strings.Contains(line, "deactivate the account") {
+		t.Errorf("the log doesn't help the operator: %s", line)
+	}
+	must1(s.users.Deactivate(other.ID))
+	for address, want := range map[string]bool{"one@example.test": true, "x@nowhere.invalid": false} {
+		if got := askRecipient(t, s, u.ID, "check", address, false); got.HasKey != want {
+			t.Errorf("%s after the account is deactivated: %+v", address, got)
+		}
 	}
 }
 
@@ -199,8 +211,38 @@ func TestMaskedAddressHasNoKeyToLookUp(t *testing.T) {
 		t.Helper()
 		return buildPGPRecipientPlan(t.Context(), []string{m.Address}, nil, nil, &keyResolver{keyless: s.keyless, store: must1(s.userContactsStore(sender.ID))})
 	}
+	// The world's keyserver has a key for every address, and is asked only about those
+	// that may have one.
+	asked := 0
+	keyserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked++
+		_, _ = w.Write([]byte(owner.PGPPublicKey))
+	}))
+	t.Cleanup(keyserver.Close)
+	allowLoopbackOutboundForTest(t)
+	was, wkd := keyserverBaseURL, wkdBaseURLOverride
+	t.Cleanup(func() { keyserverBaseURL, wkdBaseURLOverride = was, wkd })
+	keyserverBaseURL, wkdBaseURLOverride = keyserver.URL, keyserver.URL
+	outside := func(address string, code, questions int) {
+		t.Helper()
+		asked = 0
+		w := call("GET", "/api/pgp/keyserver/lookup?email="+url.QueryEscape(address), "")
+		if w.Code != code || asked != questions || code != 200 && strings.Contains(w.Body.String(), "KEY") {
+			t.Errorf("keyserver lookup of %s: %d after %d questions, %s", address, w.Code, asked, w.Body)
+		}
+		if questions > 0 {
+			return
+		}
+		if _, err := fetchWKDKeys(t.Context(), s.keyless, address); err == nil || asked != 0 {
+			t.Errorf("WKD was asked about %s: %v", address, err)
+		}
+	}
 	lookups := func() {
 		t.Helper()
+		for _, address := range []string{m.Address, strings.ToUpper(m.Address), strings.Replace(m.Address, "@", "+tag@", 1), "X <" + m.Address + ">"} {
+			outside(address, http.StatusNotFound, 0)
+		}
+		outside("x@nowhere.invalid", http.StatusOK, 1)
 		if p := must1(plan()); len(p.withoutKeyEmails) != 1 || len(p.toCCKeys) != 0 {
 			t.Errorf("the server's own encryption found a key: %+v", p)
 		}
@@ -245,6 +287,7 @@ func TestMaskedAddressHasNoKeyToLookUp(t *testing.T) {
 	}
 	for _, address := range []string{alias, m.Address} {
 		cantTell(t, s, sender.ID, address)
+		outside(address, http.StatusServiceUnavailable, 0)
 		local, _, _ := strings.Cut(address, "@")
 		if w := doRaw(t, s, "GET", "/.well-known/openpgpkey/example.test/hu/"+wkdHashLocalPart(local), "", nil); w.Code != http.StatusNotFound {
 			t.Errorf("WKD answers %s with %d while the settings can't be read", address, w.Code)

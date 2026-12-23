@@ -30,11 +30,26 @@ func TestOnlyCiphertext(t *testing.T) {
 		return strings.Replace(web, old, replacement, 1)
 	}
 	header := func(line string) string { return change("MIME-Version: 1.0\r\n", line+"\r\nMIME-Version: 1.0\r\n") }
+	// Written by the apps' own code: Android with Bouncy Castle, Apple with GopenPGP.
+	app := func(name string) string {
+		t.Helper()
+		b, err := os.ReadFile("../../../testdata/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	android, apple := app("pgp-mime-android.eml"), app("pgp-mime-apple.eml")
+	if !strings.Contains(android, "\nVersion: BCPG v") {
+		t.Error("the Android sample isn't Bouncy Castle's")
+	}
 	for name, raw := range map[string]string{
-		"web, Android and Apple": web,
-		"Linux writes no line":   change(preamble, ""),
-		"threaded, with Cc":      header("Cc: c@outside.test\r\nIn-Reply-To: <1@x.test>\r\nReferences: <0@x.test>\r\n <1@x.test>"),
-		"Android's library":      change(begin, begin+"Version: BCPG v1.78.1\r\n"),
+		"web":                  web,
+		"Android":              android,
+		"Apple":                apple,
+		"Linux writes no line": change(preamble, ""),
+		"threaded, with Cc":    header("Cc: c@outside.test\r\nIn-Reply-To: <1@x.test>\r\nReferences: <0@x.test>\r\n <1@x.test>"),
+		"Android's library":    change(begin, begin+"Version: BCPG v1.78.1\r\n"),
 	} {
 		if !OnlyCiphertext([]byte(raw)) {
 			t.Errorf("%s: refused", name)
@@ -75,5 +90,11 @@ func TestOnlyCiphertext(t *testing.T) {
 		if OnlyCiphertext([]byte(raw)) {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+	// A kept copy may name the blind recipients, once, and nothing more.
+	bcc := header("Bcc: b@outside.test")
+	if OnlyCiphertext([]byte(bcc)) || !OnlyCiphertext([]byte(bcc), "Bcc") || OnlyCiphertext([]byte(header("Bcc: b@outside.test\r\nBcc: text")), "Bcc") ||
+		OnlyCiphertext([]byte(header("Autocrypt: addr=me@local.test; keydata=eA==")), "Bcc") {
+		t.Error("Bcc on a kept copy")
 	}
 }

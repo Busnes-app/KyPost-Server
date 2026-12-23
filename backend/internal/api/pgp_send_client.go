@@ -281,6 +281,15 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 			}
 			deliveries = append(deliveries, mailbox.OutboundDelivery{Recipients: recipients, Raw: []byte(raw)})
 		}
+		for _, kept := range []string{strings.TrimSpace(keptSent), strings.TrimSpace(req.DraftCopy)} {
+			if !masked || kept == "" {
+				continue
+			}
+			if !unsignedDelivery(kept, req.Signed, "Bcc") || validateDeliveryFrom(kept, from) != nil {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": maskedCopyMessage, "code": "masked_sender_signed"})
+				return
+			}
+		}
 		var sent []byte
 		warning := ""
 		if draft, want := sentCopyDraft(req); want {
@@ -718,10 +727,12 @@ func validateDeliveryFrom(delivery, authorizedFrom string) error {
 
 const maskedSignedMessage = "Mail from a masked address can't be signed. Turn off Sign, or update this app if it is off; nothing was sent"
 
-// unsignedDelivery reports whether a client-built delivery shows nothing but ciphertext
-// and an envelope, and the client says there is no signature inside.
-func unsignedDelivery(raw string, signed *bool) bool {
-	return signed != nil && !*signed && outboundscan.OnlyCiphertext([]byte(raw))
+const maskedCopyMessage = "The copy to keep of mail from a masked address must be encrypted, unsigned and from that address. Update this app; nothing was sent"
+
+// unsignedDelivery reports whether a client-built message shows nothing but ciphertext and
+// an envelope, which may have the headers in more, and the client says it isn't signed.
+func unsignedDelivery(raw string, signed *bool, more ...string) bool {
+	return signed != nil && !*signed && outboundscan.OnlyCiphertext([]byte(raw), more...)
 }
 
 // sentCopyDraft decides what, if anything, to append to the Sent folder for a

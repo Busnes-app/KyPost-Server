@@ -36,8 +36,9 @@ var armorVersion = regexp.MustCompile(`^Version: (BCPG|GopenPGP|OpenPGP\.js) v?[
 
 // OnlyCiphertext reports whether raw is one RFC 3156 encrypted message and shows nothing
 // else: only envelopeHeaders, exactly the control and the ciphertext part, and nothing
-// readable before, between or after them or in the armor. It can't see inside.
-func OnlyCiphertext(raw []byte) bool {
+// readable before, between or after them or in the armor. It can't see inside. A copy the
+// sender keeps may show the headers in more too.
+func OnlyCiphertext(raw []byte, more ...string) bool {
 	// The header reader drops a line without a name and keeps a lone carriage return, so
 	// neither would show below.
 	lines := bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
@@ -49,7 +50,7 @@ func OnlyCiphertext(raw []byte) bool {
 		return false
 	}
 	for name, values := range message.Header {
-		if len(values) != 1 || !slices.Contains(envelopeHeaders, name) {
+		if len(values) != 1 || !slices.Contains(envelopeHeaders, name) && !slices.Contains(more, name) {
 			return false
 		}
 	}
