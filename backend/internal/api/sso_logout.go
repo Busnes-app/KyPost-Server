@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/oidcverify"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -26,6 +26,9 @@ import (
 // flows). A logout record is retained at least this long past its own token
 // expiry so an in-flight callback or exchange still hits the fence.
 const ssoLoginLifetime = state.NativeFlowTTL
+
+// orgsReadTimeout bounds one shared read of the organisation list.
+const orgsReadTimeout = 30 * time.Second
 
 // maxLogoutTokenBytes bounds the form body. A logout token is a few hundred
 // bytes of RS256 JWT.
@@ -78,7 +81,7 @@ func (s *Server) handleSSOBackchannelLogout(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "invalid logout token", http.StatusBadRequest)
 		return
 	}
-	logoutOrg := ""
+	logoutOrg, signInAgain := "", false
 	if s.multiTenant() {
 		switch s.logoutOrgStatus(r.Context(), token, settings.IssuerURL, claims.Subject) {
 		case http.StatusBadRequest:
@@ -90,6 +93,31 @@ func (s *Server) handleSSOBackchannelLogout(w http.ResponseWriter, r *http.Reque
 		}
 		logoutOrg = sso.LogoutOrg(token)
 	}
+	if strings.HasPrefix(claims.SessionID, agentTokensLogoutPrefix) {
+		s.applyAgentTokensLogout(w, r, settings.ClientID, claims, gen)
+		return
+	}
+	switch reason := sso.LogoutReason(token); {
+	case reason == sso.LogoutOrgNotActive:
+		keep, err := s.orgStoppedOrPaused(r.Context(), claims, logoutOrg)
+		if err != nil {
+			// The error can quote an org ID; the line names none.
+			s.logger.Error("SSO logout for a stopped organisation or app not applied; KyIdentity sends it again", "error", "the organisation's or the person's status could not be read")
+			writeUnavailable(w)
+			return
+		}
+		if keep {
+			if s.loginParamsLimiter != nil {
+				s.loginParamsLimiter.refund(s.limiterAddr(r), gen)
+			}
+			s.logger.Info("SSO back-channel logout: already refused by status, sign-in kept")
+			writeJSON(w, http.StatusOK, map[string]any{"status": "org_status_read"})
+			return
+		}
+		signInAgain = true
+	case reason == sso.LogoutSignInAgain && s.multiTenant():
+		signInAgain = true // ended like any other, but the phone keeps its data
+	}
 
 	retain := time.Now().Add(ssoLoginLifetime)
 	if claims.ReplayUntil.After(retain) {
@@ -99,13 +127,14 @@ func (s *Server) handleSSOBackchannelLogout(w http.ResponseWriter, r *http.Reque
 	// the provider's retry is not refused as a replay. A replayed token ends them again,
 	// which only repeats a logout.
 	event := sso.NewLogoutEvent(settings.ClientID, claims, retain)
+	event.SignInAgain = signInAgain
 	revoked, err := s.revokeSessionsCoveredBy(r.Context(), event, logoutOrg)
 	if err != nil {
 		s.logger.Error("SSO logout not applied: its sessions could not be ended", "error", err.Error())
 		writeUnavailable(w)
 		return
 	}
-	_, fresh, err := s.ssoLifecycle.RecordLogout(settings.ClientID, claims, retain)
+	fresh, err := s.ssoLifecycle.RecordLogoutEvent(event, claims.JWTID)
 	if err != nil {
 		s.logger.Error("SSO logout was not recorded", "error", err.Error())
 		http.Error(w, "logout was not committed", http.StatusInternalServerError)
@@ -130,6 +159,192 @@ func (s *Server) handleSSOBackchannelLogout(w http.ResponseWriter, r *http.Reque
 	}
 	s.logger.Info("SSO back-channel logout applied", "jti", claims.JWTID, "sessions", strconv.Itoa(revoked))
 	writeJSON(w, http.StatusOK, map[string]any{"status": "logged_out"})
+}
+
+// orgStoppedOrPaused decides a logout that came only because the organisation stopped or this
+// app was turned off (sso.LogoutOrgNotActive). A phone erases its data when it is told it was
+// revoked, and this person has lost nothing of their own, so their sign-ins are kept (true)
+// where something else refuses them until it is over: the organisation's status, read now
+// rather than at the next poll, or a pause (pauseEvent). Nothing is recorded then. If one of
+// them is disabled or signs out later, KyIdentity sends the logout again without the reason.
+//
+// Otherwise nothing here would refuse them: the app is off for everyone or for the staff
+// organisation, which no organisation's status says, and the update that pauses them is
+// late or lost; or all of it is over already. The two look the same, so the sign-in ends as
+// expired, which erases nothing.
+//
+// An error is 503, and KyIdentity delivers again.
+func (s *Server) orgStoppedOrPaused(ctx context.Context, claims oidcverify.LogoutClaims, org string) (bool, error) {
+	if s.multiTenant() {
+		if _, held := s.heldEpoch(); held { // the restore reads the list itself, in full
+			return false, sso.ErrNativeRestoreHold
+		}
+	}
+	u, err := s.users.GetBySSOSubIssuer(claims.Issuer, claims.Subject)
+	switch {
+	case errors.Is(err, users.ErrNotFound), errors.Is(err, users.ErrNativeAccountConflict): // as for any logout
+	case err != nil:
+		return false, err
+	case u.Active && u.Paused:
+		return true, nil
+	}
+	if !s.multiTenant() || org == s.staffOrg { // orgServe never refuses the staff organisation
+		return false, nil
+	}
+	// One per member's sign-in arrives, so an organisation already known as stopped is not
+	// read again.
+	if served, err := s.orgServed(ctx, users.User{OrgID: org}); err == nil && !served {
+		return true, nil
+	}
+	// KyIdentity commits the status, its revision and the logouts in one transaction, and this
+	// read begins after the logout arrived, so it can't miss a stop.
+	if err := s.pollOrgsShared(ctx); err != nil {
+		return false, err
+	}
+	served, err := s.orgServed(ctx, users.User{OrgID: org})
+	return !served, err
+}
+
+// agentTokensLogoutPrefix starts the sid of a logout that names no session: KyIdentity
+// sends it to KyPost when a person signs out everywhere, "agents.<unix seconds>.<64 hex>".
+// A real sid has no dot.
+const agentTokensLogoutPrefix = "agents."
+
+// agentTokensCutoff reads such a logout: every token created or renewed at or before until
+// ends. The smaller of the sid's time and the token's own decides, never the arrival, so a
+// late or repeated delivery ends nothing newer.
+func agentTokensCutoff(ev sso.LogoutEvent) (until int64, ok bool) {
+	marker, ok := strings.CutPrefix(ev.SessionID, agentTokensLogoutPrefix)
+	if !ok {
+		return 0, false
+	}
+	seconds, random, _ := strings.Cut(marker, ".")
+	at, err := strconv.ParseUint(seconds, 10, 63)
+	if err != nil || at == 0 || !isLowerHex(random, 64) || ev.Subject == "" {
+		return 0, false
+	}
+	return min(int64(at), ev.IssuedAt), true
+}
+
+// applyAgentTokensLogout ends the person's AI agent tokens and nothing else: no session,
+// phone or pairing.
+//
+// A token can be written while this runs. Here the logout is recorded and the tokens are
+// deleted again; a create or renew writes its token and then looks for the record
+// (agentTokenSignedOut). Whichever commits second sees the other.
+func (s *Server) applyAgentTokensLogout(w http.ResponseWriter, r *http.Request, clientID string, claims oidcverify.LogoutClaims, gen int64) {
+	retain := time.Now().Add(ssoLoginLifetime)
+	if claims.ReplayUntil.After(retain) {
+		retain = claims.ReplayUntil
+	}
+	event := sso.NewLogoutEvent(clientID, claims, retain)
+	until, ok := agentTokensCutoff(event)
+	if !ok {
+		http.Error(w, "invalid logout token", http.StatusBadRequest)
+		return
+	}
+	u, err := s.users.GetBySSOSubIssuer(claims.Issuer, claims.Subject)
+	known := !errors.Is(err, users.ErrNotFound)
+	// A conflict is an account whose ownership is unclear: its tokens may be this person's,
+	// so KyIdentity must not hear that they ended.
+	if known && (err != nil || s.globalStore == nil) {
+		writeUnavailable(w)
+		return
+	}
+	var ended int64
+	end := func() bool {
+		if !known {
+			return true
+		}
+		n, err := s.globalStore.DeleteAgentTokensCreatedBy(r.Context(), u.ID, until)
+		ended += n
+		if err != nil {
+			s.logger.Error("agent tokens not ended by a sign-out; KyIdentity sends it again", "user_id", u.ID, "error", err.Error())
+			writeUnavailable(w)
+		}
+		return err == nil
+	}
+	// Before the token is recorded, so a failure can be delivered again.
+	if !end() {
+		return
+	}
+	if s.agentTokenHook != nil {
+		s.agentTokenHook("record")
+	}
+	fresh, err := s.ssoLifecycle.RecordLogoutEvent(event, claims.JWTID)
+	if err != nil {
+		s.logger.Error("SSO logout was not recorded", "error", err.Error())
+		http.Error(w, "logout was not committed", http.StatusInternalServerError)
+		return
+	}
+	if !fresh {
+		http.Error(w, "logout token was already used", http.StatusBadRequest)
+		return
+	}
+	if !end() { // the next delivery has a new jti and ends them
+		return
+	}
+	if s.loginParamsLimiter != nil {
+		s.loginParamsLimiter.refund(s.limiterAddr(r), gen)
+	}
+	if known {
+		s.logger.Info("agent token change", "actor", u.ID, "action", "agent_token.signed_out_everywhere", "target", "agent_token:all", "count", strconv.FormatInt(ended, 10), "result", "ok")
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "logged_out"})
+}
+
+// agentTokenSignedOut reports whether userID signed out everywhere at or after createdAt.
+func (s *Server) agentTokenSignedOut(userID string, createdAt int64) (bool, error) {
+	u, err := s.users.Get(userID)
+	if err != nil || u.SSOSub == "" {
+		return false, err
+	}
+	return s.ssoLifecycle.AnyLogout(func(ev sso.LogoutEvent) bool {
+		until, ok := agentTokensCutoff(ev)
+		return ok && ev.Issuer == u.SSOIssuer && ev.Subject == u.SSOSub && createdAt <= until
+	})
+}
+
+// orgsRead is one pollOrgs that callers wait for together.
+type orgsRead struct {
+	done chan struct{}
+	err  error
+}
+
+// pollOrgsShared runs pollOrgs once for every caller waiting for it. Nobody joins a read
+// that already began, since it can be older than what the caller was told: they share the
+// one after it, so there is never more than one running and one waiting.
+func (s *Server) pollOrgsShared(ctx context.Context) error {
+	s.orgsReadMu.Lock()
+	read := s.orgsReadNext
+	first := read == nil
+	if first {
+		read = &orgsRead{done: make(chan struct{})}
+		s.orgsReadNext = read
+	}
+	s.orgsReadMu.Unlock()
+	if first {
+		// Not the first caller's context: the others wait for it too.
+		go s.runOrgsRead(context.WithoutCancel(ctx), read)
+	}
+	select {
+	case <-read.done:
+		return read.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Server) runOrgsRead(ctx context.Context, read *orgsRead) {
+	defer close(read.done)
+	s.orgsReadRun.Lock()
+	defer s.orgsReadRun.Unlock()
+	s.orgsReadMu.Lock()
+	s.orgsReadNext = nil // from here on a caller waits for the next one
+	s.orgsReadMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, orgsReadTimeout)
+	defer cancel()
+	read.err = s.pollOrgs(ctx, time.Now())
 }
 
 // endSSOSessions deletes every SSO session (including narrow native setup tokens),
@@ -202,7 +417,7 @@ func (s *Server) revokeSessionsCoveredBy(ctx context.Context, event sso.LogoutEv
 }
 
 // revokeNativeDevicesCoveredBy removes hosted native devices (and pending
-// approvals) of the user bound to event.Issuer/event.Subject that event covers,
+// approvals, and browser push subscriptions) of the user bound to event.Issuer/event.Subject that event covers,
 // gated by checkAccountOrg against the logout token's verified org_id.
 func (s *Server) revokeNativeDevicesCoveredBy(ctx context.Context, event sso.LogoutEvent, logoutOrg string) (int, error) {
 	if s.users == nil || !config.ValidOrgID(logoutOrg) {
@@ -234,14 +449,15 @@ func (s *Server) revokeNativeDevicesCoveredBy(ctx context.Context, event sso.Log
 	}
 
 	// If this user has never created a per-user state database, they hold no devices.
-	statePath := filepath.Join(s.userStateDir(u.ID), "state.db")
-	if !dbbackend.Postgres() {
-		if _, stErr := os.Stat(statePath); errors.Is(stErr, os.ErrNotExist) {
-			return 0, nil
-		}
+	if !s.userHasState(u.ID) {
+		return 0, nil
 	}
 	removed := 0
+	var pushErr error // reported, so the logout is delivered again, but the devices end first
 	err = s.withUserStoreForRevocation(u.ID, func(store *state.Store) error {
+		pushErr = store.EndNotificationSubscriptions(func(sub state.NotificationSubscription) bool {
+			return event.Covers(subscriptionSSOIdentity(sub))
+		})
 		devices, err := store.ListNativeDevicesStrict()
 		if err != nil {
 			return err
@@ -253,7 +469,7 @@ func (s *Server) revokeNativeDevicesCoveredBy(ctx context.Context, event sso.Log
 			if dev.UserID == "" {
 				dev.UserID = u.ID
 			}
-			if err := s.recordRevokedNativeDevice(ctx, dev); err != nil {
+			if err := s.recordEndedNativeDevice(ctx, event.SignInAgain, dev); err != nil {
 				return err
 			}
 			ok, err := s.removeRevokedNativeDevice(ctx, store, dev)
@@ -270,9 +486,19 @@ func (s *Server) revokeNativeDevicesCoveredBy(ctx context.Context, event sso.Log
 		return nil
 	})
 	if errors.Is(err, dbbackend.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
-		return 0, nil
+		err = nil
 	}
-	return removed, err
+	return removed, errors.Join(err, pushErr)
+}
+
+func subscriptionSSOIdentity(sub state.NotificationSubscription) sso.SessionIdentity {
+	return sso.SessionIdentity{
+		Issuer:    sub.SSOIssuer,
+		ClientID:  sub.SSOClientID,
+		Subject:   sub.SSOSubject,
+		SessionID: sub.SSOSID,
+		IssuedAt:  time.Unix(sub.SSOIssuedAt, 0),
+	}
 }
 
 func nativeDeviceCoveredByLogout(dev state.NativeDevice, event sso.LogoutEvent) bool {

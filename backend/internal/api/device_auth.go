@@ -8,14 +8,17 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -221,6 +224,11 @@ const (
 	retryAfterKDFBusy        = -1 * time.Second
 	retryAfterDeviceRevoked  = -2 * time.Second
 	retryAfterSessionExpired = -3 * time.Second
+	// The person's organisation is known not to be served now: nothing is wrong with the
+	// device or the person, and both go on once it is.
+	retryAfterOrgNotActive = -4 * time.Second
+	// The device index did not know the device and does now: look again (deviceAuthSnapshot).
+	retryAfterDeviceFound = -5 * time.Second
 )
 
 // verifyDeviceSecret is users.VerifyDeviceSecret; tests override it to count
@@ -228,7 +236,8 @@ const (
 var verifyDeviceSecret = users.VerifyDeviceSecret
 
 // checkRevokedNativeDevice consults the 100-day revocation tombstones in root state.db
-// and emits retryAfterDeviceRevoked ONLY after constant-time secret verification succeeds
+// and emits retryAfterDeviceRevoked (or retryAfterSessionExpired, when only the sign-in
+// ended and the person still has their access) ONLY after constant-time secret verification succeeds
 // (preventing device-ID enumeration). A database fault returns retryAfterKDFBusy (503).
 func (s *Server) checkRevokedNativeDevice(ctx context.Context, deviceID, deviceSecret string, strike lockoutReservation) time.Duration {
 	flowStore := s.nativeFlowStore()
@@ -252,7 +261,204 @@ func (s *Server) checkRevokedNativeDevice(ctx context.Context, deviceID, deviceS
 		return 0
 	}
 	s.deviceLockout.cancelAttempt(strike)
-	return retryAfterDeviceRevoked
+	if !tomb.SignInAgain {
+		return retryAfterDeviceRevoked
+	}
+	// Somebody who lost their access since is gone, whatever ended the sign-in first.
+	u, err := s.users.Get(tomb.UserID)
+	if errors.Is(err, users.ErrNotFound) {
+		return retryAfterDeviceRevoked
+	}
+	if err != nil {
+		return retryAfterKDFBusy
+	}
+	temporary, standing := s.accountStanding(u, s.multiTenant(), s.orgServe(ctx, u.OrgID), nil)
+	switch {
+	case standing != nil && !temporary:
+		return s.standingRefusal(ctx, u, standing)
+	// An old organisation list still says active: the sign-in is over either way.
+	case standing != nil && !errors.Is(standing, tenancy.ErrStale):
+		return retryAfterKDFBusy
+	}
+	return retryAfterSessionExpired
+}
+
+// checkErasedNativeDevice answers a device the index doesn't know and that has no tombstone:
+// revoked when its secret is one an erasure kept (state.NativeDeviceErased) and no phone of any
+// account has it now, unavailable when either cannot be told, else 0. The strike goes back in
+// both cases, as checkRevokedNativeDevice does it.
+//
+// The index alone is no proof: it can miss a phone whose row a restore brought back, and the
+// answer makes the phone erase its mail.
+func (s *Server) checkErasedNativeDevice(ctx context.Context, deviceID, deviceSecret string, strike lockoutReservation) time.Duration {
+	flowStore := s.nativeFlowStore()
+	if flowStore == nil || !s.multiTenant() { // only the org purge writes them
+		return 0
+	}
+	hash := users.HashDeviceSecret(deviceSecret)
+	erased, err := flowStore.NativeDeviceErased(ctx, hash, time.Now())
+	if err != nil {
+		s.deviceLockout.cancelAttempt(strike)
+		return retryAfterKDFBusy
+	}
+	if !erased {
+		return 0
+	}
+	phones, err := s.livePhones(ctx)
+	if err != nil {
+		s.deviceLockout.cancelAttempt(strike)
+		s.logger.Error("an erased phone waits: not every account's phones could be read", "error", err.Error())
+		return retryAfterKDFBusy
+	}
+	phone, there := phones[hash]
+	switch {
+	case !there:
+		s.deviceLockout.cancelAttempt(strike)
+		return retryAfterDeviceRevoked
+	case phone.DeviceID != deviceID:
+		return 0 // a phone's secret with another's ID
+	}
+	s.deviceLockout.cancelAttempt(strike)
+	s.userMu.Lock()
+	s.deviceIndex[deviceID] = phone.UserID
+	s.userMu.Unlock()
+	return retryAfterDeviceFound
+}
+
+// phoneScan is one reading of every phone of every account; done is closed once the rest is set.
+type phoneScan struct {
+	done  chan struct{}
+	at    time.Time
+	found map[string]state.NativeDevice
+	err   error
+}
+
+var (
+	// livePhonesWait is how long a phone waits for a search, and livePhonesLimit how long one may
+	// take. ponytail: about 1 ms an account on a local PostgreSQL, so
+	// roughly 8,000 accounts in that wait; where a search takes longer, a phone gets 503 and has to ask
+	// again within deviceRescanInterval after it; a table of phones across accounts is the way out.
+	livePhonesWait  = 10 * time.Second
+	livePhonesLimit = 5 * time.Minute
+)
+
+// livePhones is every phone of every account by the hash of its secret, or an error when one
+// account could not be read or it takes too long. Only the holder of an erased phone's secret
+// causes the search. There is never more than one, and its result, failed or not, serves
+// everybody for deviceRescanInterval. What it found can be that old: a row comes back only with
+// a restored database, for which every server is stopped.
+func (s *Server) livePhones(ctx context.Context) (map[string]state.NativeDevice, error) {
+	s.livePhonesMu.Lock()
+	scan := s.livePhonesScan
+	if scan != nil {
+		select {
+		case <-scan.done:
+			if time.Since(scan.at) >= deviceRescanInterval {
+				scan = nil
+			}
+		default:
+		}
+	}
+	if scan == nil {
+		scan = &phoneScan{done: make(chan struct{})}
+		s.livePhonesScan = scan
+		go func() { // not the first caller's request: the others wait for it too
+			defer close(scan.done)
+			ctx, cancel := context.WithTimeout(context.Background(), livePhonesLimit)
+			defer cancel()
+			scan.found, scan.err = s.readLivePhones(ctx)
+			scan.at = time.Now()
+		}()
+	}
+	s.livePhonesMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, livePhonesWait)
+	defer cancel()
+	select {
+	case <-scan.done:
+		return scan.found, scan.err
+	case <-ctx.Done():
+		return nil, fmt.Errorf("the search for a phone has not ended: %w", ctx.Err())
+	}
+}
+
+// readLivePhonesHook, when set by a test, runs before each account is read.
+var readLivePhonesHook func(userID string)
+
+func (s *Server) readLivePhones(ctx context.Context) (map[string]state.NativeDevice, error) {
+	all, err := s.users.List()
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]state.NativeDevice{}
+	for _, u := range all {
+		if readLivePhonesHook != nil {
+			readLivePhonesHook(u.ID)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		devices, err := s.everyDevice(u.ID)
+		if err != nil {
+			return nil, fmt.Errorf("read the phones of %s: %w", u.ID, err)
+		}
+		for _, d := range devices {
+			out[d.SecretHash] = state.NativeDevice{DeviceID: d.DeviceID, UserID: u.ID}
+		}
+	}
+	return out, nil
+}
+
+// everyDevice is every device row of userID, or an error: none only when there is provably
+// none. An account's state from before SQLite (state.json) is imported by reading it; where it
+// was not, as beside a native account's store, its phones are unknown.
+func (s *Server) everyDevice(userID string) ([]state.NativeDevice, error) {
+	if !s.userHasState(userID) {
+		return nil, nil
+	}
+	devices, err := s.deviceDiscoveryRows(userID)
+	if err != nil {
+		return nil, err
+	}
+	if s.userHasOldState(userID) {
+		return nil, errors.New("the account's state.json was not imported")
+	}
+	return devices, nil
+}
+
+// standingRefusal is what a device whose secret was verified is told for accountStanding's
+// final refusal of its person. That answers everything about the person first, so
+// ErrNotServed is only ever the organisation: the app must not take it for a removed
+// device. Deleted is final, though: its members are gone, not waiting.
+func (s *Server) standingRefusal(ctx context.Context, u users.User, standing error) time.Duration {
+	if errors.Is(standing, errPaused) {
+		return retryAfterOrgNotActive
+	}
+	if !errors.Is(standing, tenancy.ErrNotServed) {
+		return retryAfterDeviceRevoked
+	}
+	o, err := tenancy.LookupOrg(ctx, s.tenancy, u.OrgID)
+	switch {
+	case err != nil:
+		return retryAfterKDFBusy
+	case o.Status == suitedir.OrgDeleted:
+		return retryAfterDeviceRevoked
+	}
+	return retryAfterOrgNotActive
+}
+
+// finishDeviceRemoval tries the delete again that failed when dev's tombstone was written,
+// then lets the tombstone lapse. Until it works the tombstone keeps refusing the phone. A row
+// that is no longer dev's, or gone, is left to releaseGoneDevices: dev was read before.
+func (s *Server) finishDeviceRemoval(ctx context.Context, store *state.Store, dev state.NativeDevice) {
+	removed, err := store.RemoveNativeDeviceWithSecret(dev.DeviceID, dev.SecretHash)
+	if err == nil && removed {
+		if flowStore := s.nativeFlowStore(); flowStore != nil {
+			err = flowStore.ReleaseRevokedNativeDevice(ctx, dev.DeviceID, dev.SecretHash)
+		}
+	}
+	if err != nil {
+		s.logger.Error("removed device's row still not deleted", "user_id", dev.UserID, "device_id", dev.DeviceID, "error", err.Error())
+	}
 }
 
 // deviceAuthFromRequest resolves and authenticates the paired device calling
@@ -299,6 +505,17 @@ func (s *Server) deviceAuthFromRequest(r *http.Request) (userID string, device s
 // Retain the exact user authority snapshot that admitted the credential, rather
 // than attaching a newer account epoch after verification completed.
 func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device state.NativeDevice, epoch uint64, ok bool, retryAfter time.Duration) {
+	userID, device, epoch, ok, retryAfter = s.deviceAuthOnce(r)
+	if retryAfter == retryAfterDeviceFound {
+		userID, device, epoch, ok, retryAfter = s.deviceAuthOnce(r)
+	}
+	if retryAfter == retryAfterDeviceFound { // gone again since it was found
+		retryAfter = retryAfterKDFBusy
+	}
+	return
+}
+
+func (s *Server) deviceAuthOnce(r *http.Request) (userID string, device state.NativeDevice, epoch uint64, ok bool, retryAfter time.Duration) {
 	deviceID, deviceSecret := deviceCredentialsFromRequest(r)
 	if deviceID == "" || deviceSecret == "" {
 		return "", state.NativeDevice{}, 0, false, 0
@@ -312,7 +529,11 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 			}
 			return "", state.NativeDevice{}, 0, false, wait
 		}
-		return "", state.NativeDevice{}, 0, false, s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
+		refusal := s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
+		if refusal == 0 {
+			refusal = s.checkErasedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
+		}
+		return "", state.NativeDevice{}, 0, false, refusal
 	}
 	ownerID, okOwner := s.lookupUserByDevice(deviceID)
 	if !okOwner {
@@ -346,25 +567,34 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	if wait > 0 {
 		return "", state.NativeDevice{}, 0, false, wait
 	}
+	// A device paired again under its ID answers for its present secret only. An earlier one
+	// is a plain 401, whatever a tombstone says of it: that phone was superseded, not removed,
+	// and it is usually the same phone, which would erase what it has just fetched when a late
+	// request with its old secret heard device_revoked.
+	//
 	// Secret verification refunds any reservation on success so downstream
 	// checks (tombstone, deactivation, expiry) hold no lockout strike.
 	if okSecret, secretRetry := s.verifyKnownDeviceSecret(r, knownKey, unknownKey, deviceID, dev.SecretHash, deviceSecret); !okSecret {
 		return "", state.NativeDevice{}, 0, false, secretRetry
 	}
 	var strike lockoutReservation
-	// Reject a live native SSO device if a matching revocation tombstone already exists
-	// (crash or delete failure between writing the tombstone and removing the live row).
-	if dev.SSOIssuer != "" {
-		if s.nativeFlowStore() == nil {
-			s.deviceLockout.cancelAttempt(strike)
-			return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
+	// Reject a live device whose tombstone exists already (crash or delete failure between
+	// writing the tombstone and removing the live row). Only one with this secret counts: a
+	// device paired again has another.
+	//
+	// When tombstones cannot be read, every device waits (503): a row that is still there does
+	// not show that it was not removed.
+	if s.nativeFlowStore() == nil {
+		s.deviceLockout.cancelAttempt(strike)
+		return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
+	}
+	revRetry := s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
+	if revRetry != 0 {
+		if revRetry != retryAfterKDFBusy {
+			s.deviceSecretCache.delete(deviceID)
+			s.finishDeviceRemoval(r.Context(), store, dev)
 		}
-		if revRetry := s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike); revRetry != 0 {
-			if revRetry == retryAfterDeviceRevoked {
-				s.deviceSecretCache.delete(deviceID)
-			}
-			return "", state.NativeDevice{}, 0, false, revRetry
-		}
+		return "", state.NativeDevice{}, 0, false, revRetry
 	}
 	// Deactivation must revoke device access immediately, exactly as
 	// currentUser enforces it on the session path — not only once the device
@@ -389,10 +619,7 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	}
 	if standing != nil && !temporary {
 		s.deviceLockout.cancelAttempt(strike)
-		if dev.SSOIssuer != "" {
-			return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
-		}
-		return "", state.NativeDevice{}, 0, false, 0
+		return "", state.NativeDevice{}, 0, false, s.standingRefusal(r.Context(), u, standing)
 	}
 	// MustChangePassword confines a SESSION to the password-change and logout
 	// routes (see withAuth and withMailAuth). A device credential was exempt
@@ -426,8 +653,9 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 		}
 		if !settings.Enabled || settings.IssuerURL == "" || settings.ClientID == "" ||
 			dev.SSOIssuer != settings.IssuerURL || dev.SSOClientID != settings.ClientID {
+			// The credential is over, the person is not: sign in again.
 			s.deviceLockout.cancelAttempt(strike)
-			return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
+			return "", state.NativeDevice{}, 0, false, retryAfterSessionExpired
 		}
 	}
 	if s.multiTenant() {
@@ -439,17 +667,20 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 			return "", state.NativeDevice{}, 0, false, 0
 		}
 		if dev.SSOSubject != "" {
-			loggedOut, lerr := s.ssoLifecycle.LoggedOut(deviceSSOIdentity(dev))
+			loggedOut, signInAgain, lerr := s.ssoLifecycle.LoggedOutHow(deviceSSOIdentity(dev))
 			if lerr != nil {
 				s.deviceLockout.cancelAttempt(strike)
 				return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 			}
 			if loggedOut {
 				s.deviceLockout.cancelAttempt(strike)
-				if dev.SSOIssuer != "" {
-					return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
+				switch {
+				case dev.SSOIssuer == "":
+					return "", state.NativeDevice{}, 0, false, 0
+				case signInAgain:
+					return "", state.NativeDevice{}, 0, false, retryAfterSessionExpired
 				}
-				return "", state.NativeDevice{}, 0, false, 0
+				return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
 			}
 		}
 		now := time.Now().UTC()
@@ -457,10 +688,7 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 		idleExp, hardExp, okBounds := state.HostedNativeDeviceBounds(dev)
 		if !okBounds || nowUnix >= idleExp || nowUnix >= hardExp {
 			s.deviceLockout.cancelAttempt(strike)
-			if dev.SSOIssuer != "" {
-				return "", state.NativeDevice{}, 0, false, retryAfterSessionExpired
-			}
-			return "", state.NativeDevice{}, 0, false, 0
+			return "", state.NativeDevice{}, 0, false, retryAfterSessionExpired
 		}
 		// Last, so it hides none of the refusals above: a stale or unreadable org
 		// cache is "come back later", not a dead credential.
@@ -693,6 +921,10 @@ func writeDeviceAuthFailure(w http.ResponseWriter, retryAfter time.Duration) {
 	}
 	if retryAfter == retryAfterSessionExpired {
 		writeNativeError(w, http.StatusUnauthorized, "session_expired")
+		return
+	}
+	if retryAfter == retryAfterOrgNotActive {
+		writeNativeError(w, http.StatusForbidden, "org_not_active")
 		return
 	}
 	if retryAfter > 0 {

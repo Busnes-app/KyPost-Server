@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"regexp"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -45,7 +47,9 @@ type calendarScan struct {
 	events  int
 	// Per top-level VEVENT property values, in order.
 	uids, organizers, summaries []string
-	attendees                   []string
+	rawUIDs                     []string // exactly as written, spaces included
+	attendees, partstats        []string
+	sequences, recurrences      []string // recurrences keep the whole unfolded line
 	lines                       []string
 }
 
@@ -99,7 +103,7 @@ func scanCalendar(ics string, limit int) (calendarScan, string) {
 			return c, "has a line without a value"
 		}
 		for _, p := range params {
-			if len(p) > maxCalendarParamBytes {
+			if _, v, _ := strings.Cut(p, "="); len(v) > maxCalendarParamBytes {
 				return c, "has a parameter value over 1 KiB"
 			}
 		}
@@ -136,6 +140,15 @@ func scanCalendar(ics string, limit int) (calendarScan, string) {
 		case "UID":
 			if inEvent {
 				c.uids = append(c.uids, strings.TrimSpace(value))
+				c.rawUIDs = append(c.rawUIDs, value)
+			}
+		case "SEQUENCE":
+			if inEvent {
+				c.sequences = append(c.sequences, strings.TrimSpace(value))
+			}
+		case "RECURRENCE-ID":
+			if inEvent {
+				c.recurrences = append(c.recurrences, line)
 			}
 		case "ORGANIZER":
 			if inEvent {
@@ -144,6 +157,11 @@ func scanCalendar(ics string, limit int) (calendarScan, string) {
 		case "ATTENDEE":
 			if inEvent {
 				c.attendees = append(c.attendees, calendarAddress(value))
+				for _, p := range params {
+					if k, v, _ := strings.Cut(p, "="); strings.EqualFold(k, "PARTSTAT") {
+						c.partstats = append(c.partstats, strings.ToUpper(strings.Trim(v, `"`)))
+					}
+				}
 			}
 		case "SUMMARY":
 			if inEvent {
@@ -159,7 +177,7 @@ func scanCalendar(ics string, limit int) (calendarScan, string) {
 
 // splitContentLine splits "NAME;P=v;Q=\"a:b\":value" (RFC 5545 §3.1) at the
 // first colon outside a quoted parameter value, returning the uppercased name
-// and each parameter value.
+// and each parameter as "NAME=value".
 func splitContentLine(line string) (name string, params []string, value string, ok bool) {
 	quoted, seg := false, 0
 	for i := 0; i < len(line); i++ {
@@ -174,8 +192,7 @@ func splitContentLine(line string) (name string, params []string, value string, 
 		if part := line[seg:i]; seg == 0 {
 			name = strings.ToUpper(part)
 		} else {
-			_, v, _ := strings.Cut(part, "=")
-			params = append(params, v)
+			params = append(params, part)
 		}
 		seg = i + 1
 		if c == ':' {
@@ -289,4 +306,158 @@ func ITIPSubject(it ITIP) string {
 		return "Reply"
 	}
 	return "Invitation"
+}
+
+// calendarAnswers maps a PARTSTAT to its subject and body verbs (docs/NATIVE-RSVP.md).
+var calendarAnswers = map[string][2]string{
+	"ACCEPTED":  {"Accepted", "accepted"},
+	"TENTATIVE": {"Tentative", "tentatively accepted"},
+	"DECLINED":  {"Declined", "declined"},
+}
+
+// maxAnswerTitle bounds the event title in an answer's subject, in characters, and
+// maxAnswerUID the event's ID, in bytes as written.
+const (
+	maxAnswerTitle = 120
+	maxAnswerUID   = 1000
+)
+
+// The forms of the values an answer returns to the organizer's calendar.
+var (
+	answerSequence   = regexp.MustCompile(`^[0-9]{1,10}$`)
+	answerRecurrence = regexp.MustCompile(`^[0-9]{8}(T[0-9]{6}Z?)?$`)
+	answerZone       = regexp.MustCompile(`^[A-Za-z0-9 ._+/-]{1,64}$`)
+)
+
+// maxAnswerAddress is the longest address of an answer (RFC 5321 path).
+const maxAnswerAddress = 254
+
+// answerUID reports whether an event's ID, as written in the invitation, can go back.
+// Outlook, Google, Apple and Zoom each have their own form, so any text does that is not
+// blank and holds no control character or line break, escaped ones included.
+func answerUID(uid string) bool {
+	text := strings.NewReplacer(`\\`, `\`, `\n`, "\n", `\N`, "\n").Replace(uid)
+	return strings.TrimSpace(uid) != "" && len(uid) <= maxAnswerUID &&
+		!strings.ContainsFunc(text, func(r rune) bool { return unicode.In(r, unicode.Cc, unicode.Zl, unicode.Zp) })
+}
+
+// CalendarAnswer is one whole answer to an invitation, written by KyPost.
+type CalendarAnswer struct {
+	Organizer, Attendee, Subject, Body string
+	ICS                                []byte
+}
+
+// NewCalendarAnswer writes the answer that a REPLY accepted by CalendarReply stands
+// for. It takes over only the values the organizer's calendar needs to find the event
+// and the attendee's answer; every other property and parameter is dropped. Of the
+// client's subject only the event's title is kept, which a REPLY does not carry.
+func NewCalendarAnswer(reply []byte, clientSubject string, now time.Time) (CalendarAnswer, error) {
+	c, reason := scanCalendar(string(reply), MaxCalendarReplyBytes)
+	var verbs [2]string
+	var sequence, recurrence string
+	if reason == "" {
+		if len(c.partstats) == 1 {
+			verbs = calendarAnswers[c.partstats[0]]
+		}
+		switch {
+		case len(c.rawUIDs) != 1 || !answerUID(c.rawUIDs[0]):
+			reason = "needs one UID of at most 1000 bytes without control characters"
+		case len(c.organizers) != 1 || c.organizers[0] == "" || len(c.organizers[0]) > maxAnswerAddress:
+			reason = "needs one mailto: ORGANIZER"
+		case len(c.attendees) != 1 || c.attendees[0] == "" || len(c.attendees[0]) > maxAnswerAddress:
+			reason = "needs one mailto: ATTENDEE"
+		case verbs[0] == "":
+			reason = "needs PARTSTAT ACCEPTED, TENTATIVE or DECLINED"
+		case len(c.sequences) > 1 || len(c.sequences) == 1 && !answerSequence.MatchString(c.sequences[0]):
+			reason = "has an unusable SEQUENCE"
+		case len(c.recurrences) > 1:
+			reason = "has more than one RECURRENCE-ID"
+		case len(c.recurrences) == 1:
+			recurrence, reason = answerRecurrenceLine(c.recurrences[0])
+		}
+	}
+	if reason != "" {
+		return CalendarAnswer{}, fmt.Errorf("%w: calendar reply %s", ErrCalendarReply, reason)
+	}
+	if len(c.sequences) == 1 {
+		sequence = "SEQUENCE:" + c.sequences[0]
+	}
+	title, ok := strings.CutPrefix(strings.Join(strings.Fields(clientSubject), " "), verbs[0]+": ")
+	if !ok {
+		title = "Invitation"
+	}
+	if t := []rune(title); len(t) > maxAnswerTitle {
+		title = string(t[:maxAnswerTitle]) + "…"
+	}
+	var ics strings.Builder
+	for _, line := range []string{
+		"BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//KyPost//Server//EN", "METHOD:REPLY", "BEGIN:VEVENT",
+		"UID:" + c.rawUIDs[0], recurrence, sequence, "DTSTAMP:" + now.UTC().Format("20060102T150405Z"),
+		"ORGANIZER:mailto:" + c.organizers[0],
+		"ATTENDEE;PARTSTAT=" + c.partstats[0] + ":mailto:" + c.attendees[0],
+		"END:VEVENT", "END:VCALENDAR",
+	} {
+		if line != "" {
+			writeFolded(&ics, line)
+		}
+	}
+	return CalendarAnswer{
+		Organizer: c.organizers[0],
+		Attendee:  c.attendees[0],
+		Subject:   verbs[0] + ": " + title,
+		Body:      c.attendees[0] + " has " + verbs[1] + " this invitation.",
+		ICS:       []byte(ics.String()),
+	}, nil
+}
+
+// answerRecurrenceLine rewrites a RECURRENCE-ID with its date and, where given, its
+// value type and time zone, without which it names another occurrence.
+func answerRecurrenceLine(line string) (out, reason string) {
+	const unusable = "has an unusable RECURRENCE-ID"
+	_, params, value, ok := splitContentLine(line)
+	if value = strings.TrimSpace(value); !ok || !answerRecurrence.MatchString(value) {
+		return "", unusable
+	}
+	out = "RECURRENCE-ID"
+	seen := map[string]bool{}
+	for _, p := range params {
+		k, v, _ := strings.Cut(p, "=")
+		k, v = strings.ToUpper(strings.TrimSpace(k)), strings.Trim(strings.TrimSpace(v), `"`)
+		switch k {
+		case "VALUE":
+			if v = strings.ToUpper(v); v != "DATE" && v != "DATE-TIME" {
+				return "", unusable
+			}
+		case "TZID":
+			if !answerZone.MatchString(v) {
+				return "", unusable
+			}
+		case "RANGE": // an answer for several occurrences would become one for a single one
+			return "", unusable
+		default:
+			continue
+		}
+		if seen[k] {
+			return "", unusable
+		}
+		seen[k] = true
+		out += ";" + k + "=" + v
+	}
+	return out + ":" + value, ""
+}
+
+// writeFolded writes a content line folded at 75 octets without splitting a UTF-8
+// sequence (RFC 5545 §3.1).
+func writeFolded(b *strings.Builder, line string) {
+	octets := 0
+	for _, r := range line {
+		if n := utf8.RuneLen(r); octets+n > 75 {
+			b.WriteString("\r\n ")
+			octets = 1 + n
+		} else {
+			octets += n
+		}
+		b.WriteRune(r)
+	}
+	b.WriteString("\r\n")
 }

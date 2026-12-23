@@ -16,6 +16,7 @@ import { useDialogOpen } from "./hooks/useDialogOpen";
 import { clearPGPSession, loadPGPSession } from "./lib/pgpSession";
 import { setContactSession } from "./lib/contactBook";
 import { KeyringLockedPage, KeyringRetryPage, forgetKeyring, useHostedKeyring } from "./components/HostedKeyring";
+import { dropPushSubscription, renewPushSubscription } from "./lib/browserPush";
 import { finishSignOutWipe, wipeForSignOut } from "./lib/hostedKeyring";
 import { attachArchiveReencryptWatcher } from "./lib/pgpArchiveReencrypt";
 import { LoginPage } from "./pages/LoginPage";
@@ -98,7 +99,10 @@ export function App() {
   const navigate = useNavigate();
   const [auth, setAuth] = useState<(AuthState & { locallySignedOut?: boolean }) | null>(null);
   // The session lookup got no answer, a 5xx or a 429: not signed out, unavailable.
-  const [unavailable, setUnavailable] = useState(false);
+  // "off": this app is turned off for the person's organisation; nothing of theirs has ended.
+  const [unavailable, setUnavailable] = useState<"" | "down" | "off">("");
+  // While it is off: the session /api/auth/me named, for signing out; none without a session.
+  const [offSession, setOffSession] = useState<{ userId: string; mark: string } | null>(null);
   // A sign-out under way or not confirmed (app/signOut.ts), or refused because
   // this browser signed in again since: each replaces the whole app.
   const [signOutState, setSignOutState] = useState<"" | SignOutScreen>("");
@@ -224,7 +228,7 @@ export function App() {
       // it stays unfinished.
       const pending = signOutFlags();
       if (pending.length && next.authenticated && !next.sessionMark) throw new Error("the sign-in answer names no session");
-      setUnavailable(false);
+      setUnavailable("");
       if (next.authenticated && next.sessionMark && pending.includes(next.sessionMark)) {
         if (!bindSessionUser(next.userId ?? "")) return false;
         enterAccount(next.userId ?? "");
@@ -259,6 +263,14 @@ export function App() {
       // says now: a sign-in form here could never sign in (every request but
       // /me is refused until a reload), and it would hide the text on screen.
       if (sessionMovedNow()) return false;
+      const refusal = e instanceof HttpError && e.status === 403 ? (e.body as { code?: string; userId?: string; sessionMark?: string } | null) : null;
+      const off = refusal?.code === "org_not_active";
+      const offMark = (off && refusal?.sessionMark) || "";
+      // The app is off, and the session it names is the one being signed out: finish that.
+      if (offMark && signOutFlags().includes(offMark)) {
+        await signOutNow(refusal?.userId ?? "", offMark);
+        return false;
+      }
       // With a sign-out unfinished, only a definite "signed out" (a 200 saying
       // so, above) ends it: KyPost answers /me with no error status of its own,
       // so a 401, 403 or 404 here comes from something in front of it.
@@ -266,14 +278,19 @@ export function App() {
         setSignOutState("notYet");
         return false;
       }
+      if (off) {
+        setOffSession(offMark ? { userId: refusal?.userId ?? "", mark: offMark } : null);
+        setUnavailable("off");
+        return true;
+      }
       // No answer, a 5xx or a 429 says nothing about the session: the server (or its
       // database) is down, and showing the sign-in form would read as "signed out".
       // Only a real refusal is signed out.
       if (!(e instanceof HttpError) || e.status >= 500 || e.status === 429) {
-        setUnavailable(true);
+        setUnavailable("down");
         return true;
       }
-      setUnavailable(false);
+      setUnavailable("");
       void forgetKeyring(); // a refused session (back-channel logout, revocation) takes its key with it
       clearPGPSession();
       bindSessionUser("");
@@ -296,6 +313,9 @@ export function App() {
   const keyring = useHostedKeyring(auth);
   // The server clears KeySetupGate once the pair is written; re-read it so mail opens.
   const keyringReady = keyring?.status === "ready" && Boolean(auth?.encryptionSetup?.required);
+  // Best effort: a failure leaves the subscription as it was until the next visit.
+  const signedInAs = auth?.authenticated ? (auth.userId ?? "") : "";
+  useEffect(() => { if (signedInAs) renewPushSubscription().catch(() => {}); }, [signedInAs]);
   const reloadAuth = useEffectEvent(() => { void refreshAuth(); });
   useEffect(() => { if (keyringReady) reloadAuth(); }, [keyringReady]);
   const initializeAuth = useEffectEvent(() => { void refreshAuth(); });
@@ -460,7 +480,7 @@ export function App() {
       await deleteJSON<{ ok: boolean }>("/api/notifications/subscriptions", {
         endpoint: subscription.endpoint
       });
-      await subscription.unsubscribe();
+      await dropPushSubscription(subscription);
     } catch {
       // Ignored on purpose: logout must proceed regardless.
     }
@@ -505,6 +525,7 @@ export function App() {
       return;
     }
     setSignOutState("");
+    setUnavailable("");
     authCall.current++; // a /me answer still on its way is about the account signed out
     chooseMailbox("");
     setMailboxNotice("");
@@ -786,14 +807,23 @@ export function App() {
           </div>
           <div className="ky-auth-card ky-unavailable">
             <div role="alert">
-              <h2>{APP_NAME} is temporarily unavailable</h2>
-              <p>You have not been signed out. Try again in a moment.</p>
+              <h2>{unavailable === "off" ? `${APP_NAME} is turned off for your organisation` : `${APP_NAME} is temporarily unavailable`}</h2>
+              <p>
+                {unavailable === "off"
+                  ? "Nothing was deleted, and you have not been signed out. It works again once your administrator turns it back on."
+                  : "You have not been signed out. Try again in a moment."}
+              </p>
             </div>
             {/* aria-disabled, not disabled: focus stays on the button while it retries. */}
             <button type="button" className="ky-auth-submit" aria-disabled={retrying} onClick={() => void retryAuth()}>
               {retrying ? "Trying…" : "Try again"}
             </button>
-            <p role="status">{stillUnavailable ? "Still unavailable." : ""}</p>
+            {unavailable === "off" && offSession && (
+              <button type="button" className="button secondary" onClick={() => void signOutNow(offSession.userId, offSession.mark)}>
+                Sign out
+              </button>
+            )}
+            <p role="status">{stillUnavailable ? (unavailable === "off" ? "Still turned off." : "Still unavailable.") : ""}</p>
           </div>
         </div>
         <LegalFooter />
@@ -1250,7 +1280,7 @@ export function App() {
           />
           <Route path="/contacts" element={protect(<ContactsPage calendarOrigin={meetingOrigin} chatOrigin={elementOrigin} />)} />
           <Route path="/scheduled" element={mailPage(<ScheduledPage key={selectedMailbox} />)} />
-          <Route path="/setup/encryption" element={protect(auth.keyring && keyring ? <KeyringRetryPage status={keyring} scope={auth.keyring} onRefresh={refreshAuth} /> : <EncryptionSetupPage onRefresh={refreshAuth} />)} />
+          <Route path="/setup/encryption" element={protect(auth.keyring && keyring ? <KeyringRetryPage status={keyring} scope={auth.keyring} owed={Boolean(auth.encryptionSetup?.required)} onRefresh={refreshAuth} /> : <EncryptionSetupPage onRefresh={refreshAuth} />)} />
           {/* The admin panels. protect(..., true) redirects non-admins to
               /read; the server enforces every one of these regardless. */}
           <Route path="/admin/server" element={protect(settingsPage(<ServerPanel />), true)} />

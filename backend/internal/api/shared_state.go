@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/brand"
@@ -92,10 +93,14 @@ const pairingLockWait = 10 * time.Second
 
 // holdUserPairing serializes userID's device approval, native registration and credential
 // revocation across replicas on PostgreSQL, from the subscriber check through the device
-// write; pairingMu covers one process only. Taken after pairingMu. A no-op in memory mode.
+// write; in memory mode, in this process. Browser push subscriptions are stored and ended with
+// their session under it too, without pairingMu, which is everybody's: it guards the pending
+// devices in memory, and whoever needs both takes it first.
 func (s *Server) holdUserPairing(ctx context.Context, userID string) (func(), error) {
 	if s.shared == nil {
-		return func() {}, nil
+		ctx, cancel := context.WithTimeout(ctx, pairingLockWait)
+		defer cancel()
+		return s.pairingHolds.take(ctx, userID)
 	}
 	wait := pairingLockWait
 	boundedByLockDeadline := false
@@ -116,6 +121,39 @@ func (s *Server) holdUserPairing(ctx context.Context, userID string) (func(), er
 		return nil, fmt.Errorf("%w: %w", state.ErrFenceWait, err)
 	}
 	return release, err
+}
+
+// userHolds is a lock for each user, in this process. The zero value is ready.
+type userHolds struct {
+	mu   sync.Mutex
+	held map[string]chan struct{} // closed at the release
+}
+
+func (h *userHolds) take(ctx context.Context, userID string) (release func(), err error) {
+	for {
+		h.mu.Lock()
+		released, busy := h.held[userID]
+		if !busy {
+			if h.held == nil {
+				h.held = map[string]chan struct{}{}
+			}
+			mine := make(chan struct{})
+			h.held[userID] = mine
+			h.mu.Unlock()
+			return func() {
+				h.mu.Lock()
+				delete(h.held, userID)
+				h.mu.Unlock()
+				close(mine)
+			}, nil
+		}
+		h.mu.Unlock()
+		select {
+		case <-released:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 func sharedContext() (context.Context, context.CancelFunc) {
@@ -358,6 +396,23 @@ func (s *Server) currentSSOEpoch(ctx context.Context) (uint64, error) {
 func writeTryLater(w http.ResponseWriter) {
 	w.Header().Set("Retry-After", strconv.Itoa(int(sharedTimeout.Seconds())))
 	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"code": "unavailable", "error": brand.Name() + " is temporarily unavailable. Try again shortly."})
+}
+
+// writeSessionError answers currentUser's error. The session is kept either way.
+func writeSessionError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errPaused) {
+		writePaused(w)
+		return
+	}
+	writeUnavailable(w)
+}
+
+// writePaused is the answer to a paused person (users.User.Paused): the same code a phone
+// gets, with a sentence for people.
+func writePaused(w http.ResponseWriter) { writeJSON(w, http.StatusForbidden, pausedAnswer()) }
+
+func pausedAnswer() map[string]any {
+	return map[string]any{"code": "org_not_active", "error": brand.Name() + " is turned off for your organisation at the moment. Nothing was deleted; it works again once your administrator turns it back on."}
 }
 
 // writeUnavailable is the answer when the session or security state cannot be read: the

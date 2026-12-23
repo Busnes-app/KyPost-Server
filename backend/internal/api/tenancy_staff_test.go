@@ -19,6 +19,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/sendas"
 	"github.com/Busnes-app/kypost-server/backend/internal/sesfeedback"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -56,7 +57,9 @@ func (fx *orgFixture) staffCall(staff users.User, method, path, body, org string
 // staffCallGrant is staffCall with the write's grant shaped by grant first.
 func (fx *orgFixture) staffCallGrant(staff users.User, method, path, body, org string, grant func(*ssoStepUp)) *httptest.ResponseRecorder {
 	fx.t.Helper()
-	sess := Session{UserID: staff.ID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), CSRFToken: "staff-csrf", SSOKySignOn: true}
+	sess := Session{UserID: staff.ID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), CSRFToken: "staff-csrf", SSOKySignOn: true, SSOAppAdmin: true}
+	settings := fx.srv.ssoStore.Load()
+	sess.SSO = sso.SessionIdentity{Issuer: settings.IssuerURL, ClientID: settings.ClientID, Subject: staff.SSOSub, IssuedAt: sess.IssuedAt}
 	if fx.srv.shared != nil {
 		ctx := context.Background()
 		_ = fx.srv.dropSession(ctx, staffToken)
@@ -411,6 +414,42 @@ func TestTenancyK6RefusalsAnswer404(t *testing.T) {
 	}
 	if fx.srv.ssoStore.Load().AutoProvision {
 		t.Error("AutoProvision was stored in multi mode")
+	}
+}
+
+// A multi-tenant server makes no capsules: every backup route but the status refuses with the
+// reason, before a credential is asked for or an intent is recorded, and the status names it.
+func TestMultiTenantRefusesCapsules(t *testing.T) {
+	fx, _, staff := staffFixture(t)
+	last, refused := fx.lastAudit(), 0
+	for _, r := range crossOrgRoutes(t) {
+		if !strings.HasPrefix(r.pattern, "/api/admin/backup/") {
+			continue
+		}
+		w := fx.staffCall(staff, r.method, r.pattern, `{}`, "")
+		var got struct{ Code, Error, Off string }
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(r.key(), err, w.Body)
+		}
+		if r.pattern == "/api/admin/backup/status" {
+			if w.Code != http.StatusOK || got.Off != capsulesOff {
+				t.Errorf("%s: %d %s", r.key(), w.Code, w.Body)
+			}
+			continue
+		}
+		refused++
+		if w.Code != http.StatusConflict || got.Code != "capsules_off" || got.Error != capsulesOff {
+			t.Errorf("%s: %d %s", r.key(), w.Code, w.Body)
+		}
+	}
+	if refused != 7 {
+		t.Errorf("found %d capsule routes, want 7", refused)
+	}
+	if rows := fx.auditSince(last); len(rows) != 0 {
+		t.Errorf("a refused capsule route wrote %+v", rows)
+	}
+	if w := fx.call(fx.a, http.MethodPost, "/api/admin/backup/run", `{}`, nil); w.Code != http.StatusForbidden {
+		t.Errorf("a member: %d %s", w.Code, w.Body)
 	}
 }
 

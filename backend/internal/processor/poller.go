@@ -37,6 +37,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/sorter"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"github.com/Busnes-app/kypost-server/backend/internal/wkdpublish"
@@ -889,7 +890,9 @@ func (p *Poller) tick() {
 	endReading()
 
 	for _, u := range all {
-		if !u.Active {
+		// A paused person's mail waits as it is: the checkpoint stays, so their rules and
+		// sorting run on all of it once they are back.
+		if !u.Active || u.Paused {
 			continue
 		}
 		modTime := time.Time{}
@@ -1050,6 +1053,9 @@ func mailCacheEntriesFromMessages(messages []imapadapter.Message) []mailcache.En
 func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime time.Time) error {
 	key := quietKey(u.ID, mailboxID)
 	p.setQuiet(key, quietMailbox{})
+	if !p.mayAct(u.ID) { // the tick's list can be minutes old by now
+		return nil
+	}
 	uc, a, err := p.mailboxTickContext(u, mailboxID, imapConfigModTime)
 	if err != nil {
 		return err
@@ -1099,6 +1105,10 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	mailCache := p.warmMailCache(u.ID, a, messages)
 	headersNeeded, headersErr := p.loadBatchHeaders(ctx, &uc, messages)
 	res := p.processBatch(ctx, uc, messages, mailCache, headersNeeded, headersErr)
+	if !p.mayAct(u.ID) {
+		p.commitCheckpoint(uc, checkpoint, nextCheckpoint, res.deferredIDs)
+		return res.ledgerErr
+	}
 	if mailboxID == "" && uc.kycalSub != "" {
 		p.processDeferred(ctx, uc)
 	}
@@ -1395,7 +1405,7 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 	// valid answer — see flagAppImpersonation.
 	ownAddress := p.accountAddress(uc.id)
 
-	if uc.kycalSub != "" {
+	if uc.kycalSub != "" && p.mayAct(uc.id) {
 		p.retryForwards(ctx, uc)
 	}
 	var res tickResult
@@ -1435,6 +1445,11 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 		}
 		uc := uc
 		uc.claim = lease
+		if !p.mayAct(uc.id) {
+			p.log.Info("account paused or ended, deferring remaining emails", "user_id", uc.id)
+			res.deferFrom(messages[i:])
+			break
+		}
 		// Anti-phishing runs ahead of everything below: a security verdict must
 		// not be rationed by the rate limit, nor skipped by a rule that moves,
 		// deletes or stops, or by a classifier failure. Flagging first also means
@@ -1518,6 +1533,10 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 			res.deferFrom(messages[i:])
 			break
 		}
+		if !p.mayAct(uc.id) { // again: forwarding and replying above can take a while
+			res.deferFrom(messages[i:])
+			break
+		}
 		messageCtx, messageCancel := context.WithTimeout(ctx, perMessageTimeout)
 		err = p.handleMessage(messageCtx, uc, msg)
 		messageCancel()
@@ -1525,7 +1544,7 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 		case errors.Is(err, errIncomingRateLimited):
 			res.rateLimited++
 			res.deferredIDs = append(res.deferredIDs, msg.ID)
-		case errors.Is(err, state.ErrLeaseLost):
+		case errors.Is(err, state.ErrLeaseLost), errors.Is(err, errMayNotAct):
 			res.deferredIDs = append(res.deferredIDs, msg.ID)
 		case err != nil:
 			res.failed++
@@ -2101,6 +2120,9 @@ func (p *Poller) handleMessage(ctx context.Context, uc userCtx, msg imapadapter.
 		if err != nil {
 			return err
 		}
+		if !p.mayAct(uc.id) { // the model can take minutes
+			return errMayNotAct
+		}
 		// No sender, subject, or user-defined label names. This logger writes
 		// to the instance-wide stderr log that GET /api/logs serves to ANY
 		// admin. Sender, subject, and label are recorded in the user's own
@@ -2227,6 +2249,73 @@ func (p *Poller) maybeSendPushNotification(uc userCtx, msg imapadapter.Message, 
 	p.webPushTo(uc, msg, selectedLabel, messageKeywords, pushTo{})
 }
 
+// errMayNotAct leaves a message for a later tick, uncounted: its owner may not be served now.
+var errMayNotAct = errors.New("the account is paused or ended")
+
+// mayAct reports whether background work may still act for userID: not once they are paused
+// (users.User.Paused) or their access ended, nor while that cannot be read. Asked right
+// before each step that works on their mail or sends something, since one tick can take
+// minutes. Storing mail that was accepted earlier never asks.
+func (p *Poller) mayAct(userID string) bool {
+	if p.users == nil {
+		return true
+	}
+	u, err := p.users.Get(userID)
+	if err != nil {
+		p.log.Error("cannot check an account before acting for it", "user_id", userID, "error", err.Error())
+		return false
+	}
+	return u.Active && !u.Paused
+}
+
+// errNotifyLater leaves a notification open: its recipient is refused now, but not for good.
+var errNotifyLater = errors.New("the recipient may not be notified now")
+
+// mayNotify reports whether uc's person may be told about mail now. Somebody deactivated or
+// removed never hears of it. An organisation that is not served, or whose status is too old
+// or unreadable, may be back before the notification stops being timely: an error.
+func (p *Poller) mayNotify(uc userCtx) (bool, error) {
+	if p.users == nil {
+		return true, nil
+	}
+	u, err := p.users.Get(uc.id)
+	if errors.Is(err, users.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		p.log.Error("cannot check a notification's recipient", "user_id", uc.id, "error", err.Error())
+		return false, err
+	}
+	if !u.Active {
+		return false, nil
+	}
+	if u.Paused {
+		return false, errNotifyLater
+	}
+	if p.orgGate == nil {
+		return true, nil
+	}
+	switch err = p.orgGate.Serve(p.lifetimeCtx(), u.OrgID); {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, tenancy.ErrNotServed): // tenancy.ErrStale included
+		return false, errNotifyLater
+	}
+	p.log.Error("cannot check a notification's organisation", "user_id", uc.id, "error", "organisation cache unreadable")
+	return false, err
+}
+
+// keepNotifying asks mayNotify before each destination, besides keep.
+func (p *Poller) keepNotifying(uc userCtx, keep func() bool) func() bool {
+	return func() bool {
+		if keep != nil && !keep() {
+			return false
+		}
+		ok, err := p.mayNotify(uc)
+		return ok && err == nil
+	}
+}
+
 // pushTo narrows one channel's send of a pending notification (sendPending);
 // the zero value sends once to every destination.
 type pushTo struct {
@@ -2253,7 +2342,12 @@ func (p *Poller) webPushTo(uc userCtx, msg imapadapter.Message, selectedLabel st
 		return done
 	}
 
-	subs, err := uc.primaryStore().ListNotificationSubscriptionsStrict()
+	if ok, err := p.mayNotify(uc); err != nil {
+		return nil
+	} else if !ok {
+		return done
+	}
+	subs, err := uc.primaryStore().LiveNotificationSubscriptions(p.orgGate != nil, time.Now())
 	if err != nil {
 		p.log.Error("failed to list notification subscriptions", "user_id", uc.id, "error", err.Error())
 		return nil
@@ -2326,7 +2420,7 @@ func (p *Poller) webPushTo(uc userCtx, msg imapadapter.Message, selectedLabel st
 		return done
 	}
 
-	outcome, err := SendWebPushTo(p.lifetimeCtx(), uc.primaryStore(), subs, publicKey, privateKeyPath, 300, payloadBytes, to.keep)
+	outcome, err := SendWebPushTo(p.lifetimeCtx(), uc.primaryStore(), subs, publicKey, privateKeyPath, 300, payloadBytes, p.keepNotifying(uc, to.keep))
 	if err != nil {
 		p.log.Error("failed to load notification private key", "error", err.Error())
 		return keys
@@ -2359,10 +2453,22 @@ func (p *Poller) nativePushTo(uc userCtx, msg imapadapter.Message, selectedLabel
 		return done
 	}
 
+	if ok, err := p.mayNotify(uc); err != nil {
+		return nil
+	} else if !ok {
+		return done
+	}
 	devices, err := uc.primaryStore().ListNativeDevicesStrict()
 	if err != nil {
 		p.log.Error("failed to list native devices", "user_id", uc.id, "error", err.Error())
 		return nil
+	}
+	if p.orgGate != nil { // one past its sign-in is refused, so it hears nothing either
+		now := time.Now().Unix()
+		devices = slices.DeleteFunc(devices, func(d state.NativeDevice) bool {
+			end, _, ok := state.HostedNativeDeviceBounds(d)
+			return !ok || now >= end
+		})
 	}
 	if to.only != nil {
 		devices = slices.DeleteFunc(devices, func(d state.NativeDevice) bool { return !slices.Contains(to.only, strings.TrimSpace(d.DeviceID)) })
@@ -2388,7 +2494,7 @@ func (p *Poller) nativePushTo(uc userCtx, msg imapadapter.Message, selectedLabel
 	// title/body are duplicated into data so a mobile client that renders its
 	// own notification from the data payload shows the sender and subject
 	// instead of a generic fallback.
-	notification := NativePushMessage{Title: title, Body: body, Data: data, Org: uc.kycalOrg, Since: to.since, Keep: to.keep}
+	notification := NativePushMessage{Title: title, Body: body, Data: data, Org: uc.kycalOrg, Since: to.since, Keep: p.keepNotifying(uc, to.keep)}
 
 	outcome, err := SendNativePushToDevices(p.lifetimeCtx(), p.nativePushDispatcher, p.health, uc.primaryStore(), devices, notification, func(device state.NativeDevice, platform string, sendErr error) {
 		// This fires only after sendWithRetry has spent its attempts — transient

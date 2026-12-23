@@ -45,25 +45,23 @@ func TestDaemonHeartbeatContinuesDuringBlockedTick(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("scheduled tick did not enter the blocking mailbox")
 	}
-	initial, ok := health.DecodeDaemonReport(store.DaemonHealth())
-	if !ok {
+	if _, ok := health.DecodeDaemonReport(store.DaemonHealth()); !ok {
 		t.Fatal("missing eager daemon report")
 	}
 	// A live heartbeat must carry an observed failure, not invent a healthy state.
 	p.health.MarkUnhealthy("test mailbox failure")
 	p.health.RecordClassifierFailure()
+	// A heartbeat already on its way may still store the state from before. One that
+	// shows both failures was written after them, and while the tick is blocked.
 	deadline := time.Now().Add(daemonHeartbeatInterval + 5*time.Second)
 	for time.Now().Before(deadline) {
 		report, valid := health.DecodeDaemonReport(store.DaemonHealth())
-		if valid && report.AtUTC != initial.AtUTC {
-			if report.PollingHealthy || !report.ClassifierFailing {
-				t.Fatal("heartbeat concealed a subsystem failure")
-			}
+		if valid && !report.PollingHealthy && report.ClassifierFailing {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatal("long poll tick prevented the independent daemon heartbeat")
+	t.Fatalf("no heartbeat reported the failures during the long poll tick; the last report: %s", store.DaemonHealth())
 }
 
 // A tick that hangs after a good one must not keep reporting the good one's verdict.

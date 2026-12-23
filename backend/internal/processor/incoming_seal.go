@@ -29,7 +29,7 @@ func IncomingPublicKey(u users.User, devices func() (*state.Store, error)) (stri
 		if err != nil {
 			return "", err
 		}
-		ready, err := st.PGPV6Ready(u.PGPKeyring.MaterialGeneration, u.PGPFingerprint)
+		ready, err := st.PGPV6Ready(u.PGPKeyring.MaterialGeneration, u.PGPFingerprint, u.OrgID != "")
 		if err != nil {
 			return "", err
 		}

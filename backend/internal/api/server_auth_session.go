@@ -520,6 +520,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if u.Paused { // only somebody with the right password is told
+		writePaused(w)
+		return
+	}
 
 	// Second-factor users must clear a challenge before a session exists. No
 	// cookie is set here; the client receives a challenge id plus the methods it
@@ -638,10 +642,10 @@ func (s *Server) handleCaptchaConfig(w http.ResponseWriter, r *http.Request) {
 // no CORS headers, so a cross-origin page can trigger this GET but never read
 // the token; possession of the session cookie remains the only way to obtain it.
 func (s *Server) handleCSRFToken(w http.ResponseWriter, r *http.Request) {
-	if _, ok, err := s.currentUser(r); err != nil {
-		writeUnavailable(w)
+	if _, ok, err := s.currentUser(r); err != nil && !errors.Is(err, errPaused) { // paused: for signing out (withAuth)
+		writeSessionError(w, err)
 		return
-	} else if !ok {
+	} else if err == nil && !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
@@ -943,7 +947,8 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err == nil {
-		if err := s.dropSession(r.Context(), c.Value); err != nil {
+		if err := s.signOutSession(r.Context(), c.Value); err != nil {
+			s.logger.Error("not signed out; the page tries again", "error", err.Error())
 			writeUnavailable(w)
 			return
 		}
@@ -952,6 +957,56 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{Name: "kypost_session", Value: "", Path: "/", Expires: time.Unix(0, 0), MaxAge: -1, HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode})
 	http.SetCookie(w, &http.Cookie{Name: "csrf_token", Value: "", Path: "/", Expires: time.Unix(0, 0), MaxAge: -1, HttpOnly: false, Secure: secure, SameSite: http.SameSiteLaxMode})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// signOutSession ends the session token names and the push subscriptions it stored, also when
+// the page could not remove them or is gone. The subscriptions go first: when they can't, the
+// session stays and the sign-out is refused, since nothing would try again after a yes.
+//
+// One is stored only under the same lock and by a live session (handleNotificationSubscriptions),
+// so none can come between the two steps or after them.
+func (s *Server) signOutSession(ctx context.Context, token string) error {
+	sess, known, err := s.lookupSession(ctx, token)
+	if err != nil {
+		return err
+	}
+	if known {
+		release, err := s.holdUserPairing(ctx, sess.UserID)
+		if err != nil {
+			return err
+		}
+		defer release()
+		mark := sessionMark(token)
+		if err := s.endSubscriptions(sess.UserID, func(sub state.NotificationSubscription) bool { return sub.SessionMark == mark }); err != nil {
+			return err
+		}
+	}
+	return s.dropSession(ctx, token)
+}
+
+// endOtherSubscriptions removes every push subscription of userID that keepToken's session did
+// not store, after the other sessions were ended: a stolen one must not go on hearing of mail.
+func (s *Server) endOtherSubscriptions(ctx context.Context, userID, keepToken string) error {
+	release, err := s.holdUserPairing(ctx, userID)
+	if err != nil {
+		return err
+	}
+	defer release()
+	mark := sessionMark(keepToken)
+	return s.endSubscriptions(userID, func(sub state.NotificationSubscription) bool { return sub.SessionMark != mark })
+}
+
+// endSubscriptions removes userID's push subscriptions that match, trying three times.
+func (s *Server) endSubscriptions(userID string, match func(state.NotificationSubscription) bool) error {
+	var err error
+	for range 3 {
+		if err = s.withUserStoreForRevocation(userID, func(store *state.Store) error {
+			return store.EndNotificationSubscriptions(match)
+		}); err == nil || errors.Is(err, users.ErrNotFound) {
+			return nil
+		}
+	}
+	return fmt.Errorf("remove browser push subscriptions: %w", err)
 }
 
 // currentSessionToken returns the kypost_session cookie value on r, or "" if
@@ -1019,8 +1074,19 @@ func (s *Server) revokeUserSessions(userID, keepToken string) error {
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	var detail meDetail
 	ac, ok, err := s.currentUser(r.WithContext(withMeDetail(r.Context(), &detail)))
+	if errors.Is(err, errPaused) {
+		// The page names the session when it signs out (postSignOut).
+		answer := pausedAnswer()
+		if token := currentSessionToken(r); token != "" {
+			if sess, _, live := s.sessionOf(r); live {
+				answer["userId"], answer["sessionMark"] = sess.UserID, sessionMark(token)
+			}
+		}
+		writeJSON(w, http.StatusForbidden, answer)
+		return
+	}
 	if err != nil {
-		writeUnavailable(w)
+		writeSessionError(w, err)
 		return
 	}
 	if !ok {
@@ -1287,8 +1353,15 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ac, ok, err := s.currentUser(r)
+		// A paused person reaches nothing but the way out: signing out must work on a shared
+		// computer whatever else is refused.
+		if errors.Is(err, errPaused) && r.URL.Path == "/api/auth/logout" {
+			if sess, _, live := s.sessionOf(r); live {
+				ac, ok, err = AuthContext{UserID: sess.UserID, SessionCSRFToken: sess.CSRFToken}, true, nil
+			}
+		}
 		if err != nil {
-			writeUnavailable(w)
+			writeSessionError(w, err)
 			return
 		}
 		if !ok {
@@ -1397,6 +1470,10 @@ func (s *Server) withMailAuth(next http.HandlerFunc) http.HandlerFunc {
 			}
 			if errors.Is(err, errMailSessionExpired) {
 				writeNativeError(w, http.StatusUnauthorized, "session_expired")
+				return
+			}
+			if errors.Is(err, errMailOrgNotActive) {
+				writeNativeError(w, http.StatusForbidden, "org_not_active")
 				return
 			}
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
@@ -1585,7 +1662,8 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 	// Only a definite refusal ends the session (accountStanding); a temporary
 	// one is 503, and the session stays.
 	temporary, standing := s.accountStanding(u, sess.SSO.Subject != "", orgErr, restoreErr)
-	over := uErr != nil || ssoStale || standing != nil && !temporary
+	// A pause (errPaused) is definite too, but it ends nothing.
+	over := uErr != nil || ssoStale || standing != nil && !temporary && !errors.Is(standing, errPaused)
 	// A session from before a role change or deactivation is over, deleted or not,
 	// whatever is temporarily unknown.
 	stale := uErr == nil && sess.CredentialGeneration != u.CredentialGeneration

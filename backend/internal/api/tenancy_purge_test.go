@@ -238,8 +238,10 @@ func TestOrgPurgeResumesFromEveryStep(t *testing.T) {
 	for _, kill := range kills {
 		t.Run(fmt.Sprint("kill=", kill), func(t *testing.T) {
 			px := newPurgeFixture(t)
+			phones := hostedPhones(t, px, px.a)
 			px.purgeOrgA(t, kill)
 			px.assertPurged(t)
+			px.phonesHear(t, "purged", phones, http.StatusUnauthorized, "device_revoked")
 		})
 	}
 }
@@ -360,6 +362,10 @@ func TestOrgPurgeRunsAgainAfterARestore(t *testing.T) {
 	}
 	if w := px.call(px.b, http.MethodGet, "/api/contact-book", "", nil); w.Code != http.StatusUnauthorized {
 		t.Fatal("an org was served before a poll after the restore", w.Code)
+	}
+	// Leases do not survive a restore: the importer takes org B's again.
+	if _, err := tenancy.TakeImportLease(ctx, px.db, px.b.ID, "importer"); err != nil {
+		t.Fatal(err)
 	}
 	setOrg(t, px.db, orgB, "active", true, `{}`)
 	px.bDigest = px.orgDigest(px.b)

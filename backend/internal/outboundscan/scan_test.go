@@ -674,6 +674,24 @@ func TestRspamdRejectActionIsSpam(t *testing.T) {
 	}
 }
 
+// The apps of both flavours may send through either flavour of the server, and nothing
+// but their exact placeholder may.
+func TestPlaceholderSubjectOfEitherFlavour(t *testing.T) {
+	const ky, krotri = "[Encrypted] Email Sent by KyPost", "[Encrypted] Email sent by Krotri Mail"
+	for subject, want := range map[string]bool{
+		ky: true, krotri: true, "...": true, "": true, "=?utf-8?q?=5BEncrypted=5D_Email_sent_by_Krotri_Mail?=": true,
+		krotri + " hello": false, "hello " + krotri: false, "[Encrypted] Email sent by": false,
+		"[Encrypted] Email sent by hello": false, strings.ToUpper(krotri): false, krotri + ky: false,
+	} {
+		if got := placeholderSubject([]byte("Subject: " + subject + "\r\n\r\nx")); got != want {
+			t.Errorf("%q: %v", subject, got)
+		}
+	}
+	if placeholderSubject([]byte("Subject: " + ky + "\r\nSubject: " + krotri + "\r\n\r\nx")) {
+		t.Error("two subjects passed")
+	}
+}
+
 // Encrypted mail skips content scanning, so its visible Subject must be a placeholder.
 func TestEncryptedOuterSubjectIsPlaceholder(t *testing.T) {
 	identity, err := pgpmailtest.GenerateIdentity("Scanner test", "a@outside.test")

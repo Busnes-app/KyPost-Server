@@ -60,8 +60,8 @@ import (
 
 // Server holds the HTTP surface and its process-wide state.
 //
-// LOCK ORDER: encPolicyMu before cfgMu before pairingMu before sessMu before userMu before ollamaMu before serverMu before
-// pinProbeMu before linuxClientMu before backupDrainMu before stepUpMu before exportMu before importPublishMu before importMu before nameCheckMu. Never the reverse.
+// LOCK ORDER: livePhonesMu before orgsReadRun before encPolicyMu before cfgMu before pairingMu before sessMu before userMu before ollamaMu before serverMu before
+// pinProbeMu before linuxClientMu before backupDrainMu before stepUpMu before exportMu before importPublishMu before importMu before nameCheckMu before orgsReadMu. Never the reverse.
 // The sso-lifecycle file lock (sso.LifecycleStore) ranks before all of them and
 // is not modelled by lockRank or TestLockOrderIsRespected: hold no Server mutex
 // when calling LockDirectory, ApplyDirectory, RecordLogout or RecordSignOnJTI.
@@ -126,14 +126,22 @@ type Server struct {
 	// Native sign-on holds it from its account recheck through the subscriber
 	// read, so revocation lands wholly before (refused) or after (id rotated).
 	pairingMu sync.Mutex
+	// pairingHolds is holdUserPairing's lock in memory mode.
+	pairingHolds userHolds
 	// pendingDevices holds devices awaiting approval, keyed by device id;
 	// guarded by pairingMu. See native_pending.go.
 	pendingDevices map[string]*pendingDevice
 	// Test seams, nil in production. handleNativeSignOn: BeforeAdmit before it
 	// takes the directory lock, AfterAdmit after the fence read, BeforeIssue
 	// before pairingMu. ssoCallbackAfterResolve: after resolveSSOUser.
-	nativeSignOnBeforeAdmit           func()
-	nativeSignOnAfterAdmit            func()
+	nativeSignOnBeforeAdmit func()
+	nativeSignOnAfterAdmit  func()
+	// pushStoredHook runs after a browser push subscription is stored, before its session is
+	// checked again.
+	pushStoredHook func()
+	// agentTokenHook runs in a create or renew before its "write", and in a sign-out before
+	// its "record".
+	agentTokenHook                    func(point string)
 	nativeSignOnBeforeIssue           func()
 	ssoCallbackAfterResolve           func()
 	ssoCallbackBeforeProvisionUpgrade func()
@@ -162,6 +170,11 @@ type Server struct {
 	// disableAuthBatchPG forces currentUserDetail onto the unbatched path in
 	// parity and regression tests.
 	disableAuthBatchPG bool
+	// pollOrgsShared: orgsReadNext is the read that has not begun, under orgsReadMu;
+	// orgsReadRun is held while one runs.
+	orgsReadMu   sync.Mutex
+	orgsReadNext *orgsRead
+	orgsReadRun  sync.Mutex
 	// ssoSessionsEndFault, when it returns an error, fails endSSOSessions and
 	// revokeSessionsCoveredBy before they change anything.
 	ssoSessionsEndFault func() error
@@ -450,6 +463,9 @@ type Server struct {
 	// account's SQLite store, and an unauthenticated caller can force a cache
 	// miss on every request just by varying the device id.
 	deviceRescan *keyedLimiter
+	// livePhones' present or last search, guarded by livePhonesMu.
+	livePhonesMu   sync.Mutex
+	livePhonesScan *phoneScan
 
 	// wkdStore is the single instance-level WKD domain-claim store, injected
 	// once at construction (NewServer) and shared with the poller process —
@@ -852,13 +868,13 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/mail-relay/dkim/rotate", s.withPlatformAdmin(withActionDigest(s.handleDKIMRotate)))
 	mux.HandleFunc("POST /api/admin/mail-relay/dkim/confirm", s.withPlatformAdmin(withActionDigest(s.handleDKIMConfirm)))
 
-	mux.HandleFunc("POST /api/admin/backup/run", s.withPlatformAdmin(withActionDigest(s.handleBackupRun)))
-	mux.HandleFunc("POST /api/admin/backup/drill", s.withPlatformAdmin(withActionDigest(s.handleBackupDrill)))
-	mux.HandleFunc("POST /api/admin/backup/export-capsule", s.withPlatformAdmin(withActionDigest(s.handleBackupExport)))
-	mux.HandleFunc("POST /api/admin/backup/pair-remote", s.withPlatformAdmin(withActionDigest(s.handleBackupPair)))
-	mux.HandleFunc("DELETE /api/admin/backup/pairing", s.withPlatformAdmin(withActionDigest(s.handleBackupUnpair)))
-	mux.HandleFunc("POST /api/admin/backup/pin-key", s.withPlatformAdmin(withActionDigest(s.handleBackupPinKey)))
-	mux.HandleFunc("PUT /api/admin/backup/schedule", s.withPlatformAdmin(withActionDigest(s.handleBackupSchedule)))
+	mux.HandleFunc("POST /api/admin/backup/run", s.withPlatformAdmin(s.capsulesOffInMulti(withActionDigest(s.handleBackupRun))))
+	mux.HandleFunc("POST /api/admin/backup/drill", s.withPlatformAdmin(s.capsulesOffInMulti(withActionDigest(s.handleBackupDrill))))
+	mux.HandleFunc("POST /api/admin/backup/export-capsule", s.withPlatformAdmin(s.capsulesOffInMulti(withActionDigest(s.handleBackupExport))))
+	mux.HandleFunc("POST /api/admin/backup/pair-remote", s.withPlatformAdmin(s.capsulesOffInMulti(withActionDigest(s.handleBackupPair))))
+	mux.HandleFunc("DELETE /api/admin/backup/pairing", s.withPlatformAdmin(s.capsulesOffInMulti(withActionDigest(s.handleBackupUnpair))))
+	mux.HandleFunc("POST /api/admin/backup/pin-key", s.withPlatformAdmin(s.capsulesOffInMulti(withActionDigest(s.handleBackupPinKey))))
+	mux.HandleFunc("PUT /api/admin/backup/schedule", s.withPlatformAdmin(s.capsulesOffInMulti(withActionDigest(s.handleBackupSchedule))))
 	mux.HandleFunc("/api/health", withPublicRoute(s.handleHealth))
 	mux.HandleFunc("GET /livez", withPublicRoute(s.handleLivez))
 	mux.HandleFunc("GET /readyz", withPublicRoute(s.handleReadyz))

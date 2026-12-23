@@ -43,6 +43,8 @@ const (
 // receiving grace dates of an overrun (storage.go). masked_creations is each org's
 // masked-address creations of the last 24 hours (masked.go).
 // Shared volume documents live separately in volumes.db (MH2).
+const gatewaysKept = `CREATE TRIGGER IF NOT EXISTS receiving_gateways_kept BEFORE DELETE ON receiving_gateways BEGIN SELECT RAISE(ABORT, 'gateway pins are never deleted'); END;`
+
 const sqliteSchema = `
 CREATE TABLE IF NOT EXISTS orgs (
  id TEXT PRIMARY KEY,
@@ -63,7 +65,7 @@ CREATE TABLE IF NOT EXISTS receiving_gateways (
  id TEXT NOT NULL, spki_sha256 TEXT NOT NULL UNIQUE,
  created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER, retired_at INTEGER,
  PRIMARY KEY(id, spki_sha256));
-CREATE TRIGGER IF NOT EXISTS receiving_gateways_kept BEFORE DELETE ON receiving_gateways BEGIN SELECT RAISE(ABORT, 'gateway pins are never deleted'); END;
+` + gatewaysKept + `
 CREATE TRIGGER IF NOT EXISTS receiving_gateways_final BEFORE UPDATE ON receiving_gateways
  WHEN NEW.id IS NOT OLD.id OR NEW.spki_sha256 IS NOT OLD.spki_sha256 OR NEW.created_at IS NOT OLD.created_at
   OR NEW.expires_at IS NOT OLD.expires_at OR (OLD.revoked_at IS NOT NULL AND NEW.revoked_at IS NOT OLD.revoked_at)

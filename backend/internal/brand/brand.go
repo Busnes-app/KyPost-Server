@@ -60,6 +60,12 @@ func Suite() string { return selected.Suite }
 // EncryptedMailSubject is the outer Subject of new encrypted mail.
 func EncryptedMailSubject() string { return selected.Strings.EncryptedMailSubject }
 
+// EncryptedMailSubjects is that Subject in every flavour: an app of one flavour may send
+// through a server of the other.
+func EncryptedMailSubjects() []string {
+	return []string{load(false).Strings.EncryptedMailSubject, load(true).Strings.EncryptedMailSubject}
+}
+
 // CheckFrontend refuses a web app in dir whose page title is not this build's name. The
 // hosted build runs it at startup, so a hosted image that carries the Ky web app (built
 // without KY_BRAND=krotri) never serves it.

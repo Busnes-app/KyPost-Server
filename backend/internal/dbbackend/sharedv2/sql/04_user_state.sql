@@ -95,6 +95,14 @@ CREATE TABLE IF NOT EXISTS kypost_user_state.notifications (
     PRIMARY KEY (org_id, scope_id, endpoint),
     FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
 );
+-- The sign-in the subscription was made in: a logout for it removes the subscription.
+ALTER TABLE kypost_user_state.notifications ADD COLUMN IF NOT EXISTS sso_issuer TEXT NOT NULL DEFAULT '';
+ALTER TABLE kypost_user_state.notifications ADD COLUMN IF NOT EXISTS sso_client_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE kypost_user_state.notifications ADD COLUMN IF NOT EXISTS sso_subject TEXT NOT NULL DEFAULT '';
+ALTER TABLE kypost_user_state.notifications ADD COLUMN IF NOT EXISTS sso_sid TEXT NOT NULL DEFAULT '';
+ALTER TABLE kypost_user_state.notifications ADD COLUMN IF NOT EXISTS sso_issued_at BIGINT NOT NULL DEFAULT 0;
+-- The web session that stored it last: signing out of that session removes it.
+ALTER TABLE kypost_user_state.notifications ADD COLUMN IF NOT EXISTS session_mark TEXT NOT NULL DEFAULT '';
 -- Part B (spec §3.2 item 3): a new-mail notification recorded in the same
 -- transaction as its message's decision, until every destination is reached,
 -- gone, or the notification is too old to be useful. It stores no content: a
@@ -155,6 +163,8 @@ CREATE TABLE IF NOT EXISTS kypost_user_state.native_devices (
     PRIMARY KEY (org_id, scope_id, device_id),
     FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
 );
+-- Added after the first databases were provisioned; 0 counts as an ordinary paired phone.
+ALTER TABLE kypost_user_state.native_devices ADD COLUMN IF NOT EXISTS native_signin BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS native_devices_push ON kypost_user_state.native_devices (org_id, scope_id, push_token, platform);
 CREATE TABLE IF NOT EXISTS kypost_user_state.pull_notifications (
     org_id     TEXT   NOT NULL,

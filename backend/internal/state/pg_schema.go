@@ -24,6 +24,12 @@ CREATE INDEX IF NOT EXISTS decisions_message_id ON decisions(message_id);
 CREATE TABLE IF NOT EXISTS notifications (
  endpoint TEXT PRIMARY KEY, auth TEXT NOT NULL DEFAULT '', p256dh TEXT NOT NULL DEFAULT '',
  user_agent TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '', seq BIGINT NOT NULL);
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS sso_issuer TEXT NOT NULL DEFAULT '';
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS sso_client_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS sso_subject TEXT NOT NULL DEFAULT '';
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS sso_sid TEXT NOT NULL DEFAULT '';
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS sso_issued_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS session_mark TEXT NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS native_devices (
  device_id TEXT PRIMARY KEY, platform TEXT NOT NULL DEFAULT '', push_token TEXT NOT NULL DEFAULT '',
  device_name TEXT NOT NULL DEFAULT '', app_version TEXT NOT NULL DEFAULT '', user_agent TEXT NOT NULL DEFAULT '',
@@ -43,6 +49,7 @@ ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS sso_issued_at BIGINT NOT NUL
 ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS expires_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS book_org TEXT NOT NULL DEFAULT '';
 ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS hard_expires_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS native_signin BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS native_devices_push ON native_devices(push_token, platform);
 CREATE TABLE IF NOT EXISTS pull_notifications (
  seq BIGINT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
@@ -139,6 +146,7 @@ CREATE TABLE IF NOT EXISTS revoked_native_devices (
  device_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, secret_hash TEXT NOT NULL,
  revoked_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, row_live BIGINT NOT NULL DEFAULT 0);
 ALTER TABLE revoked_native_devices ADD COLUMN IF NOT EXISTS row_live BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE revoked_native_devices ADD COLUMN IF NOT EXISTS sign_in_again BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS revoked_native_devices_user ON revoked_native_devices(user_id);
 CREATE INDEX IF NOT EXISTS revoked_native_devices_expiry ON revoked_native_devices(expires_at);
 ` + pgExternalCellSchema + directFeedbackSchema + reportsSchema + `

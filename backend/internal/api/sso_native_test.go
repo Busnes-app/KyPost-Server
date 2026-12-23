@@ -281,7 +281,7 @@ func TestNativeStartAndExchangeFullFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	issued := setupExpiry.Add(-5 * time.Minute)
-	idle, hard := issued.Add(14*24*time.Hour), issued.Add(30*24*time.Hour)
+	idle, hard := issued.Add(14*24*time.Hour), time.Unix(min(issued.Unix(), dev.SSOIssuedAt), 0).UTC().Add(30*24*time.Hour)
 	if dev.ExpiresAt != idle.Unix() || dev.HardExpiresAt != hard.Unix() ||
 		ex.ExpiresAt != idle.Format(time.RFC3339) || ex.HardExpiresAt != hard.Format(time.RFC3339) {
 		t.Fatalf("native expiry: stored %d/%d, response %s/%s, want %v/%v", dev.ExpiresAt, dev.HardExpiresAt, ex.ExpiresAt, ex.HardExpiresAt, idle, hard)
@@ -314,10 +314,19 @@ func TestNativeStartAndExchangeFullFlow(t *testing.T) {
 		t.Fatal("expected 429 with Retry-After on POST /api/auth/sso/keyring-binding after 10/min")
 	}
 
+	if d := deviceByID(t, srv, u.ID, ex.DeviceID); d.NativeSignIn != state.NativeSignInNoKeys {
+		t.Fatalf("native_signin = %d after the binding alone", d.NativeSignIn)
+	}
 	// Stage 0: POST /api/pgp/identity/client under kyp_setup_... allowance.
 	v4ID, err := pgpmailtest.GenerateIdentity("Alice", "alice@example.test")
 	if err != nil {
 		t.Fatal(err)
+	}
+	refused := nativeSetupRequest(srv, http.MethodPost, "/api/pgp/identity/client", ex.SetupToken, map[string]any{
+		"publicKey": "not a key", "wrapped": keyringEnvelope(), "source": "generated", "expectedRevision": 0,
+	})
+	if d := deviceByID(t, srv, u.ID, ex.DeviceID); refused.Code != http.StatusBadRequest || d.NativeSignIn != state.NativeSignInNoKeys {
+		t.Fatalf("refused key write: %d %s, native_signin = %d", refused.Code, refused.Body, d.NativeSignIn)
 	}
 	stage0 := nativeSetupRequest(srv, http.MethodPost, "/api/pgp/identity/client", ex.SetupToken, map[string]any{
 		"publicKey":        v4ID.ArmoredPublicKey,
@@ -328,6 +337,9 @@ func TestNativeStartAndExchangeFullFlow(t *testing.T) {
 	if stage0.Code != http.StatusOK {
 		t.Fatalf("stage 0 client key write: %d %s", stage0.Code, stage0.Body)
 	}
+	if d := deviceByID(t, srv, u.ID, ex.DeviceID); d.NativeSignIn != state.NativeSignInMayHoldKeys {
+		t.Fatalf("native_signin = %d for a phone that made the account's keys", d.NativeSignIn)
+	}
 	var s0Resp struct {
 		Fingerprint string `json:"fingerprint"`
 		PGPRevision uint64 `json:"pgpRevision"`
@@ -337,7 +349,7 @@ func TestNativeStartAndExchangeFullFlow(t *testing.T) {
 	}
 
 	// Stage 1: POST /api/pgp/identity/pqc under the same two-stage allowance.
-	v6Pub, err := pgpmailtest.GenerateV6PublicKey("Alice", address, true)
+	v6Pub, sign, err := pgpmailtest.GenerateV6Signer("Alice", address)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,6 +404,25 @@ func TestNativeStartAndExchangeFullFlow(t *testing.T) {
 	if !strings.HasPrefix(bootOut.WrappedPrivateKey, keyringEnvelopePrefix) || bootOut.PublicKeyV6 == "" {
 		t.Fatalf("unexpected bootstrap payload: %+v", bootOut)
 	}
+
+	// The phone made these keys and no browser will deliver them: its own proof ends the wait.
+	expectV6Ready(t, srv, u.ID, false)
+	proof, err := sign(signInMessage(ex.DeviceID, 1, s0Resp.Fingerprint))
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := json.Marshal(map[string]any{
+		"encryptionEnrolled": true, "envelopeVersion": 6, "materialGeneration": 1, "fingerprint": s0Resp.Fingerprint,
+		"openpgp": []string{"v4", "v6", "rfc9980"}, "proof": proof,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack := nativeDeviceRequest(srv, http.MethodPost, "/api/pgp/device/enrollment-state", ex.DeviceID, ex.DeviceSecret, report)
+	if ack.Code != http.StatusOK {
+		t.Fatalf("proof of the keys it made: %d %s", ack.Code, ack.Body)
+	}
+	expectV6Ready(t, srv, u.ID, true)
 }
 
 // TestNativeStartRateLimit: the pure start admits an office behind one address (200 Android
@@ -1066,6 +1097,7 @@ func TestNativeDeviceLifetimeRenewalAndExpiry(t *testing.T) {
 		Platform:   "android",
 		UserID:     u.ID,
 		SecretHash: users.HashDeviceSecret(legSecret),
+		SSOSubject: u.SSOSub, SSOIssuedAt: time.Now().Unix(),
 	}
 	if err := uStore.UpsertNativeDeviceByID(legDev); err != nil {
 		t.Fatal(err)
@@ -1083,7 +1115,7 @@ func TestNativeDeviceLifetimeRenewalAndExpiry(t *testing.T) {
 // removes them from native_devices (keeping ListNativeDevicesStrict live-only), writes
 // 100-day tombstones returning 401 device_revoked ONLY after secret verification (generic
 // 401 on wrong secret / unknown ID / day-101 lapsed tombstone), SSO config change revokes
-// native devices, deactivation returns device_revoked, and DB faults return 503 (never 401).
+// native devices (session_expired), deactivation returns device_revoked, and DB faults return 503 (never 401).
 func TestNativeBackchannelLogoutAndTombstoneTiers(t *testing.T) {
 	srv, idp, db := nativeMultiSSOServer(t)
 	u := provisionMember(t, srv, db, "alice", orgA)
@@ -1185,7 +1217,8 @@ func TestNativeBackchannelLogoutAndTombstoneTiers(t *testing.T) {
 		t.Fatalf("dev2 after subject logout = %d %s, want 401 device_revoked", r.Code, r.Body)
 	}
 
-	// Mint dev3 and verify SSO config change (endSSOSessions) revokes it with 401 device_revoked.
+	// Mint dev3 and verify SSO config change (endSSOSessions) ends it with 401 session_expired:
+	// the sign-in is over, the person is not.
 	c3 := hostedClaims(true)
 	c3["sid"] = "sid-dev-3"
 	c3["iat"] = time.Now().Add(10 * time.Second).Unix()
@@ -1196,8 +1229,8 @@ func TestNativeBackchannelLogoutAndTombstoneTiers(t *testing.T) {
 	if err := srv.endSSOSessions(); err != nil {
 		t.Fatalf("endSSOSessions: %v", err)
 	}
-	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", dev3.DeviceID, dev3.DeviceSecret, nil); r.Code != http.StatusUnauthorized || nativeErrorCode(r) != "device_revoked" {
-		t.Fatalf("dev3 after endSSOSessions = %d %s, want 401 device_revoked", r.Code, r.Body)
+	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", dev3.DeviceID, dev3.DeviceSecret, nil); r.Code != http.StatusUnauthorized || nativeErrorCode(r) != "session_expired" {
+		t.Fatalf("dev3 after endSSOSessions = %d %s, want 401 session_expired", r.Code, r.Body)
 	}
 
 	// Mint dev3b and verify self-deregister removes it and writes a 100-day tombstone.
@@ -1484,7 +1517,7 @@ func TestNativeExchangeRacingSSOConfigChange(t *testing.T) {
 	})
 
 	// Defense in depth: even if an SSO device row remained in native_devices after an SSO
-	// client ID change, deviceAuthSnapshot must reject it with 401 device_revoked.
+	// client ID change, deviceAuthSnapshot must reject it with 401 session_expired.
 	t.Run("device_auth_rejects_mismatched_sso_client", func(t *testing.T) {
 		srv, idp, db := nativeMultiSSOServer(t)
 		u := provisionMember(t, srv, db, "mismatchuser", orgA)
@@ -1508,8 +1541,8 @@ func TestNativeExchangeRacingSSOConfigChange(t *testing.T) {
 			t.Fatal(err)
 		}
 		rec := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", ex.DeviceID, ex.DeviceSecret, nil)
-		if rec.Code != http.StatusUnauthorized || nativeErrorCode(rec) != "device_revoked" {
-			t.Fatalf("stale-client device auth = %d %s, want 401 device_revoked", rec.Code, rec.Body.String())
+		if rec.Code != http.StatusUnauthorized || nativeErrorCode(rec) != "session_expired" {
+			t.Fatalf("stale-client device auth = %d %s, want 401 session_expired", rec.Code, rec.Body.String())
 		}
 	})
 
@@ -1744,13 +1777,13 @@ func TestNativeDeviceAuthSSOStorageFaultReturns503(t *testing.T) {
 	assert503BothRoutes("nil ssoStore")
 	srv.ssoStore = savedStore
 
-	// Valid config that explicitly disables SSO still produces 401 device_revoked.
+	// Valid config that explicitly disables SSO ends the sign-in: 401 session_expired.
 	if err := srv.ssoStore.Save(sso.SSOSettings{Enabled: false}); err != nil {
 		t.Fatal(err)
 	}
 	rDis := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", ex.DeviceID, ex.DeviceSecret, nil)
-	if rDis.Code != http.StatusUnauthorized || nativeErrorCode(rDis) != "device_revoked" {
-		t.Fatalf("explicitly disabled SSO = %d %s, want 401 device_revoked", rDis.Code, rDis.Body)
+	if rDis.Code != http.StatusUnauthorized || nativeErrorCode(rDis) != "session_expired" {
+		t.Fatalf("explicitly disabled SSO = %d %s, want 401 session_expired", rDis.Code, rDis.Body)
 	}
 }
 
@@ -2149,7 +2182,7 @@ func TestRevokedNativeDeviceTombstoneQuotaKeepsSurvivingDevice(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("upsert %s: %v", id, err)
 		}
-		n, err := srv.revokeNativeDevicesForUser(context.Background(), u.ID, func(d state.NativeDevice) bool { return d.DeviceID == id })
+		n, err := srv.revokeNativeDevicesForUser(context.Background(), u.ID, false, func(d state.NativeDevice) bool { return d.DeviceID == id })
 		if err != nil || n != 1 {
 			t.Fatalf("revoke %s: n=%d err=%v", id, n, err)
 		}

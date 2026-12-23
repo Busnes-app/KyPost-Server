@@ -27,6 +27,7 @@ import (
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
@@ -808,7 +809,7 @@ func safeRule(id string) bool {
 }
 
 // placeholderSubject reports whether encrypted mail's outer Subject is empty or a
-// known encrypted-mail placeholder: this build's, Ky's pre-rename one, or "...".
+// known encrypted-mail placeholder: either flavour's, or "...".
 func placeholderSubject(raw []byte) bool {
 	message, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil || len(message.Header["Subject"]) > 1 {
@@ -818,11 +819,6 @@ func placeholderSubject(raw []byte) bool {
 	if err != nil {
 		return false
 	}
-	switch strings.TrimSpace(subject) {
-	case "", "...", pgpmail.OuterPlaceholderSubject, legacyPlaceholderSubject:
-		return true
-	}
-	return false
+	subject = strings.TrimSpace(subject)
+	return subject == "" || subject == "..." || slices.Contains(brand.EncryptedMailSubjects(), subject)
 }
-
-const legacyPlaceholderSubject = "[Encrypted] Email Sent by KyPost"

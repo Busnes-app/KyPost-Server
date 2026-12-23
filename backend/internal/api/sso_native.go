@@ -84,6 +84,9 @@ var nativeCallbackCSP = func() string {
 
 type nativeSetupTokenKey struct{}
 
+// nativeSetupDeviceKey names the phone whose setup token this request carries.
+type nativeSetupDeviceKey struct{}
+
 func nativeSetupTokenFromContext(r *http.Request) (string, bool) {
 	tok, ok := r.Context().Value(nativeSetupTokenKey{}).(string)
 	return tok, ok && tok != ""
@@ -630,8 +633,6 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 	setupToken := nativeSetupTokenPrefix + setupRand
 
 	mintNow := time.Now().UTC()
-	expiresAt := mintNow.Add(state.HostedNativeDeviceIdleTTL)
-	hardExpiresAt := mintNow.Add(state.HostedNativeDeviceHardTTL)
 	setupExpiresAt := mintNow.Add(nativeSetupTokenTTL)
 
 	// Persist the paired device FIRST, then mint the epoch- and revocation-fenced setup
@@ -654,9 +655,10 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		SSOSubject:    claims.Sub,
 		SSOSID:        claims.SessionID,
 		SSOIssuedAt:   claims.IssuedAt,
-		ExpiresAt:     expiresAt.Unix(),
-		HardExpiresAt: hardExpiresAt.Unix(),
+		ExpiresAt:     mintNow.Add(state.HostedNativeDeviceIdleTTL).Unix(),
+		HardExpiresAt: mintNow.Add(state.HostedNativeDeviceHardTTL).Unix(),
 	}
+	dev.ExpiresAt, dev.HardExpiresAt, _ = state.HostedNativeDeviceBounds(dev)
 	if s.nativeExchangeBeforeDevicePersist != nil {
 		s.nativeExchangeBeforeDevicePersist()
 	}
@@ -666,6 +668,10 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 	if err := s.persistNativeSSODevice(r.Context(), user.ID, dev, mintNow); err != nil {
 		if errors.Is(err, state.ErrRegistrationLimit) {
 			writeNativeError(w, http.StatusConflict, "device_limit_reached")
+			return
+		}
+		if errors.Is(err, errAccountErased) {
+			writeNativeError(w, http.StatusForbidden, "session_revoked")
 			return
 		}
 		s.logger.Error("failed to persist native SSO device", "user_id", user.ID, "error", err.Error())
@@ -738,8 +744,8 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		"userId":              user.ID,
 		"orgId":               org,
 		"handoffExpected":     present,
-		"expiresAt":           expiresAt.Format(time.RFC3339),
-		"hardExpiresAt":       hardExpiresAt.Format(time.RFC3339),
+		"expiresAt":           time.Unix(dev.ExpiresAt, 0).UTC().Format(time.RFC3339),
+		"hardExpiresAt":       time.Unix(dev.HardExpiresAt, 0).UTC().Format(time.RFC3339),
 	})
 }
 
@@ -750,6 +756,9 @@ func (s *Server) mintNativeSetupSession(ctx context.Context, token string, sess 
 	return s.putSession(token, sess)
 }
 
+// errAccountErased refuses a phone whose account's erasure has begun.
+var errAccountErased = errors.New("the account is being erased")
+
 func (s *Server) persistNativeSSODevice(ctx context.Context, userID string, dev state.NativeDevice, now time.Time) error {
 	s.pairingMu.Lock()
 	defer s.pairingMu.Unlock()
@@ -758,6 +767,11 @@ func (s *Server) persistNativeSSODevice(ctx context.Context, userID string, dev 
 		return err
 	}
 	defer release()
+	if begun, err := s.erasureBegun(ctx, userID); err != nil {
+		return err
+	} else if begun {
+		return errAccountErased
+	}
 	store, err := s.userStore(userID)
 	if err != nil {
 		return err
@@ -766,7 +780,7 @@ func (s *Server) persistNativeSSODevice(ctx context.Context, userID string, dev 
 	if err != nil {
 		return err
 	}
-	if err := store.UpsertNativeDeviceByID(dev); err != nil {
+	if err := store.AddNativeSignInDevice(dev); err != nil {
 		return err
 	}
 	s.userMu.Lock()
@@ -843,6 +857,10 @@ func (s *Server) withNativeSetupAuth(nativeHandler, cookieHandler http.HandlerFu
 		temporary, standing := false, uerr
 		if uerr == nil {
 			temporary, standing = s.accountStanding(u, true, s.orgServe(r.Context(), u.OrgID), s.requireAccountRestoreReleased(u))
+		}
+		if uerr == nil && errors.Is(standing, errPaused) {
+			writePaused(w)
+			return
 		}
 		ssoStale := sess.SSO.Subject == "" || u.SSOSub != sess.SSO.Subject || sess.SSOEpoch != epoch
 		if uerr != nil || ssoStale || standing != nil && !temporary || u.OrgID == "" ||
@@ -927,29 +945,55 @@ func (s *Server) withNativeSetupAuth(nativeHandler, cookieHandler http.HandlerFu
 			SSOSession:      sess.SSOKySignOn,
 		}
 		ctx := context.WithValue(withAuthContext(r.Context(), ac), nativeSetupTokenKey{}, tok)
+		ctx = context.WithValue(ctx, nativeSetupDeviceKey{}, dev.DeviceID)
 		nativeHandler(w, r.WithContext(ctx))
 	}
 }
 
-// recordRevokedNativeDevice persists a 100-day tombstone in root state.db for a revoked
-// native SSO device (dev.SSOIssuer != ""). Legacy paired devices need no tombstone.
-func (s *Server) recordRevokedNativeDevice(ctx context.Context, dev state.NativeDevice) error {
-	if dev.SSOIssuer == "" || dev.DeviceID == "" || dev.SecretHash == "" {
+// recordRevokedNativeDevice persists a 100-day tombstone in root state.db for each revoked
+// device, all or none, so that it can still be told why it is refused.
+func (s *Server) recordRevokedNativeDevice(ctx context.Context, devs ...state.NativeDevice) error {
+	return s.recordEndedNativeDevice(ctx, false, devs...)
+}
+
+// recordEndedNativeDevice is recordRevokedNativeDevice, naming whether only the sign-in
+// ended (state.RevokedNativeDevice.SignInAgain).
+//
+// On an error no device row may be deleted: the phone would get a plain 401 for good and
+// keep its mail. The row stays until a later removal can store why.
+func (s *Server) recordEndedNativeDevice(ctx context.Context, signInAgain bool, devs ...state.NativeDevice) error {
+	var recs []state.RevokedNativeDevice
+	for _, dev := range devs {
+		if dev.DeviceID == "" || dev.SecretHash == "" {
+			continue
+		}
+		// The tombstone (root state.db) and the device row (user state.db) are different
+		// databases, so no transaction spans both: the tombstone goes first, flagged live so
+		// the quota keeps it, and removeRevokedNativeDevice releases it once the row delete
+		// succeeds. It also refuses a row whose delete fails.
+		recs = append(recs, state.RevokedNativeDevice{
+			DeviceID:    dev.DeviceID,
+			UserID:      dev.UserID,
+			SecretHash:  dev.SecretHash,
+			RowLive:     true,
+			SignInAgain: signInAgain,
+		})
+	}
+	if len(recs) == 0 {
 		return nil
 	}
 	flowStore := s.nativeFlowStore()
 	if flowStore == nil {
 		return errors.New("global state store unavailable")
 	}
-	// The tombstone (root state.db) and the device row (user state.db) are different
-	// databases, so no transaction spans both: the tombstone goes first, flagged live so the
-	// quota keeps it, and removeRevokedNativeDevice releases it once the row delete succeeds.
-	return flowStore.RecordRevokedNativeDevice(ctx, state.RevokedNativeDevice{
-		DeviceID:   dev.DeviceID,
-		UserID:     dev.UserID,
-		SecretHash: dev.SecretHash,
-		RowLive:    true,
-	}, time.Now().UTC())
+	return flowStore.RecordRevokedNativeDevices(ctx, recs, time.Now().UTC())
+}
+
+// writeRemovalNotRecorded answers a removal whose reason could not be stored: nothing was
+// removed.
+func (s *Server) writeRemovalNotRecorded(w http.ResponseWriter, err error) {
+	s.logger.Error("phone not removed: why could not be stored", "error", err.Error())
+	writeTryLater(w)
 }
 
 // removeRevokedNativeDevice deletes dev's row after recordRevokedNativeDevice and releases the
@@ -959,10 +1003,10 @@ func (s *Server) removeRevokedNativeDevice(ctx context.Context, store *state.Sto
 	if err != nil {
 		return false, err
 	}
-	if dev.SSOIssuer != "" && dev.DeviceID != "" && dev.SecretHash != "" {
+	if dev.DeviceID != "" && dev.SecretHash != "" {
 		if flowStore := s.nativeFlowStore(); flowStore != nil {
 			// Best effort: a failed release only leaves the tombstone protected.
-			if rerr := flowStore.ReleaseRevokedNativeDevice(ctx, dev.DeviceID); rerr != nil {
+			if rerr := flowStore.ReleaseRevokedNativeDevice(ctx, dev.DeviceID, dev.SecretHash); rerr != nil {
 				s.logger.Error("release revoked native device failed", "error", rerr.Error())
 			}
 		}
@@ -1028,11 +1072,11 @@ func (s *Server) revokeAllNativeSetupSessionsForUser(ctx context.Context, userID
 // revokeNativeDevicesForUser removes every native SSO device of userID satisfying match,
 // recording a 100-day tombstone for each before removing it from native_devices, and
 // invalidates any paired setup sessions after releasing pairingMu.
-func (s *Server) revokeNativeDevicesForUser(ctx context.Context, userID string, match func(state.NativeDevice) bool) (int, error) {
-	if !s.userHasStateDB(userID) {
+func (s *Server) revokeNativeDevicesForUser(ctx context.Context, userID string, signInAgain bool, match func(state.NativeDevice) bool) (int, error) {
+	if !s.userHasState(userID) {
 		return 0, nil
 	}
-	removedIDs, err := s.revokeNativeDevicesLocked(ctx, userID, match)
+	removedIDs, err := s.revokeNativeDevicesLocked(ctx, userID, signInAgain, match)
 	if len(removedIDs) > 0 {
 		if serr := s.revokeNativeSetupSessionsForDevices(ctx, userID, removedIDs...); serr != nil && err == nil {
 			err = serr
@@ -1041,7 +1085,7 @@ func (s *Server) revokeNativeDevicesForUser(ctx context.Context, userID string, 
 	return len(removedIDs), err
 }
 
-func (s *Server) revokeNativeDevicesLocked(ctx context.Context, userID string, match func(state.NativeDevice) bool) ([]string, error) {
+func (s *Server) revokeNativeDevicesLocked(ctx context.Context, userID string, signInAgain bool, match func(state.NativeDevice) bool) ([]string, error) {
 	s.pairingMu.Lock()
 	defer s.pairingMu.Unlock()
 	release, err := s.holdUserPairing(ctx, userID)
@@ -1062,7 +1106,7 @@ func (s *Server) revokeNativeDevicesLocked(ctx context.Context, userID string, m
 			if dev.UserID == "" {
 				dev.UserID = userID
 			}
-			if err := s.recordRevokedNativeDevice(ctx, dev); err != nil {
+			if err := s.recordEndedNativeDevice(ctx, signInAgain, dev); err != nil {
 				return err
 			}
 			if _, err := s.removeRevokedNativeDevice(ctx, store, dev); err != nil {
@@ -1078,18 +1122,30 @@ func (s *Server) revokeNativeDevicesLocked(ctx context.Context, userID string, m
 	return removedIDs, err
 }
 
-func (s *Server) userHasStateDB(userID string) bool {
+// userHasState reports whether userID may have any state stored: false only when there is
+// provably none. On PostgreSQL the catalog says so for every replica: an account's store is in it
+// from its creation until its erasure. dbbackend.Held does not: on a live install it is true for
+// every account, and a purge that starts again would open a store it had already erased.
+func (s *Server) userHasState(userID string) bool {
 	path := filepath.Join(s.userStateDir(userID), "state.db")
 	if dbbackend.Postgres() {
-		held, err := dbbackend.Held(path)
-		return err != nil || held
+		if held, err := dbbackend.Exists(path); err != nil || held {
+			return true
+		}
 	}
-	_, err := os.Stat(path)
-	return err == nil
+	_, err := os.Lstat(path)
+	return !errors.Is(err, os.ErrNotExist) || s.userHasOldState(userID)
+}
+
+// userHasOldState reports whether userID has state from before SQLite that was not imported
+// yet, or that this cannot be told.
+func (s *Server) userHasOldState(userID string) bool {
+	_, err := os.Lstat(filepath.Join(s.userStateDir(userID), "state.json"))
+	return !errors.Is(err, os.ErrNotExist)
 }
 
 // revokeAllNativeSSODevices revokes every native SSO device across all accounts when SSO
-// settings change or SSO is disabled.
+// settings change or SSO is disabled, and the browser push subscriptions of those sign-ins. Nobody lost their access: the apps ask for a sign-in.
 func (s *Server) revokeAllNativeSSODevices(ctx context.Context) error {
 	if s.users == nil {
 		return nil
@@ -1098,12 +1154,25 @@ func (s *Server) revokeAllNativeSSODevices(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// One account's failure is reported at the end and never keeps the next one signed in.
+	var errs []error
 	for _, u := range all {
-		if _, err := s.revokeNativeDevicesForUser(ctx, u.ID, func(dev state.NativeDevice) bool {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		if _, err := s.revokeNativeDevicesForUser(ctx, u.ID, true, func(dev state.NativeDevice) bool {
 			return dev.SSOIssuer != ""
 		}); err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("end the devices of %s: %w", u.ID, err))
+		}
+		if !s.userHasState(u.ID) {
+			continue
+		}
+		if err := s.withUserStoreForRevocation(u.ID, func(store *state.Store) error {
+			return store.EndNotificationSubscriptions(func(sub state.NotificationSubscription) bool { return sub.SSOIssuer != "" })
+		}); err != nil {
+			errs = append(errs, fmt.Errorf("end the push subscriptions of %s: %w", u.ID, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }

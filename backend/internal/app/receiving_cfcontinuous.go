@@ -919,6 +919,11 @@ func runCloudflareContinuous(args []string, output io.Writer) (result error) {
 	if err != nil || origin == "" {
 		return errors.Join(errors.New("set "+cfOriginEnv+" to the Worker origin"), err)
 	}
+	ctx, ended, err := guardCommand(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { result = ended(result) }()
 	// A held restore cannot receive, so it must not take receiving away from
 	// the host that can.
 	r, err := openReceivingRuntime(ctx, false)

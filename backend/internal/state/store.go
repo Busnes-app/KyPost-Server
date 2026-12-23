@@ -72,6 +72,14 @@ type NotificationSubscription struct {
 	P256DH    string `json:"p256dh"`
 	UserAgent string `json:"userAgent,omitempty"`
 	UpdatedAt string `json:"updatedAt"`
+	// The sign-in of the web session that stored it, as NativeDevice has. Empty without one.
+	SSOIssuer   string `json:"-"`
+	SSOClientID string `json:"-"`
+	SSOSubject  string `json:"-"`
+	SSOSID      string `json:"-"`
+	SSOIssuedAt int64  `json:"-"`
+	// SessionMark names that web session, any kind of sign-in. It is no credential.
+	SessionMark string `json:"-"`
 }
 
 type NativeDevice struct {
@@ -149,20 +157,70 @@ type NativeDevice struct {
 	// Only a fresh native OIDC exchange with key delivery grants encrypted book access.
 	// Ordinary push updates use SetNativeDevicePush. Replacement registrations get no grant.
 	BookOrg string `json:"-"`
+	// NativeSignIn is written only by this server: no request field reaches it.
+	NativeSignIn NativeSignInKeys `json:"-"`
 }
+
+// NativeSignInKeys says how a phone that signed in natively stands with the account's mail
+// keys. A key change clears the enrollment record, so that record alone cannot tell a phone
+// that never had keys from one still holding older ones; this can.
+//
+// Below 0 the phone is making the account's keys itself, or a write of them ended unclear. That
+// counts like NativeSignInMayHoldKeys.
+type NativeSignInKeys int
+
+// All read the row as it was, so they belong in the statement that clears the delivery record.
+const (
+	// forgetDelivery: a phone at 1 with a delivery on record got it from an older server that did
+	// not move it to 0. Clearing the record must not make it look keyless again.
+	forgetDelivery = `native_signin = CASE WHEN native_signin = 1 AND enrolled_version <> 0 THEN 0 ELSE native_signin END`
+	// removeCopy ends a phone's right to confirm keys by itself. An iPhone may hold them since its
+	// sign-in without having said so; an Android phone gets them only by a delivery.
+	removeCopy = `native_signin = CASE WHEN native_signin = 1 AND enrolled_version = 0 AND platform <> 'ios' THEN 1 ELSE 0 END`
+	// Below 0 the value counts running key writes: -1 is one, -2 two.
+	keyWriteStarts = `native_signin = CASE WHEN native_signin = 1 THEN -1 ELSE native_signin - 1 END`
+	keyWriteFailed = `native_signin = CASE WHEN native_signin = -1 THEN 1 ELSE native_signin + 1 END`
+)
+
+const (
+	// NativeSignInNone is every phone that did not sign in natively, and any phone that has had
+	// an enrollment delivery. It holds the account on the older key until it confirms.
+	NativeSignInNone NativeSignInKeys = 0
+	// NativeSignInNoKeys has no mail keys yet, so it holds nothing back (PGPV6Ready).
+	NativeSignInNoKeys NativeSignInKeys = 1
+	// NativeSignInOwnKeys got its mail keys without a delivery and proved them; after a key
+	// change it fetches and proves them again itself.
+	NativeSignInOwnKeys NativeSignInKeys = 2
+	// NativeSignInMayHoldKeys has been handed a copy it can open, or made the keys itself, and has
+	// not confirmed. It counts like NativeSignInNone, so a key change cannot leave it behind unseen.
+	NativeSignInMayHoldKeys NativeSignInKeys = 3
+)
 
 const (
 	// HostedNativeDeviceIdleTTL and HostedNativeDeviceHardTTL cap native device
-	// credentials in hosted multi-tenant mode (14d sliding idle / 30d absolute).
+	// credentials in hosted multi-tenant mode (14d sliding idle / 30d absolute, counted
+	// from the sign-in the device came from).
 	HostedNativeDeviceIdleTTL     = 14 * 24 * time.Hour
 	HostedNativeDeviceHardTTL     = 30 * 24 * time.Hour
 	HostedNativeDeviceSlideWindow = 5 * time.Minute
 )
 
 // HostedNativeDeviceBounds returns the effective (idleExp, hardExp) unix seconds
-// for dev in hosted multi-tenant mode. Pre-existing rows without explicit columns
-// fall back to RegisteredAt+30d / UpdatedAt+14d; untimestamped rows fail closed.
+// for dev in hosted multi-tenant mode. The hard end is never later than 30 days after its
+// sign-in token, whatever the row says: KyIdentity can only sign out what it still
+// remembers. A device without a sign-in fails closed, as no logout can name it.
 func HostedNativeDeviceBounds(dev NativeDevice) (idleExp, hardExp int64, ok bool) {
+	if dev.SSOSubject == "" || dev.SSOIssuedAt <= 0 {
+		return 0, 0, false
+	}
+	idleExp, hardExp, ok = storedDeviceBounds(dev)
+	hardExp = min(hardExp, dev.SSOIssuedAt+int64(HostedNativeDeviceHardTTL/time.Second))
+	return min(idleExp, hardExp), hardExp, ok
+}
+
+// storedDeviceBounds reads the row's own limits. Pre-existing rows without explicit columns
+// fall back to RegisteredAt+30d / UpdatedAt+14d; untimestamped rows fail closed.
+func storedDeviceBounds(dev NativeDevice) (idleExp, hardExp int64, ok bool) {
 	if dev.ExpiresAt > 0 && dev.HardExpiresAt > 0 {
 		return min(dev.ExpiresAt, dev.HardExpiresAt), dev.HardExpiresAt, true
 	}
@@ -1169,12 +1227,92 @@ func (s *Store) pullAfter(after int64) (int64, []pullRow, error) {
 
 // ---- web push subscriptions ------------------------------------------------
 
+// subscriptionsWithoutSignInEnd is when a hosted subscription from before sign-ins were
+// stored ends. A visit until then gives it one, and every subscription stored since has one
+// (api.storeSessionSubscription), so only a browser not used until then loses its own.
+var subscriptionsWithoutSignInEnd = time.Date(2027, time.January, 25, 0, 0, 0, 0, time.UTC)
+
+// LiveNotificationSubscriptions lists the subscriptions that may be sent to. In hosted
+// multi-tenant mode one ends HostedNativeDeviceHardTTL after its sign-in, as a phone does,
+// and is removed here.
+func (s *Store) LiveNotificationSubscriptions(hosted bool, now time.Time) ([]NotificationSubscription, error) {
+	subs, err := s.ListNotificationSubscriptionsStrict()
+	if err != nil || !hosted {
+		return subs, err
+	}
+	return slices.DeleteFunc(subs, func(sub NotificationSubscription) bool {
+		end := subscriptionsWithoutSignInEnd
+		if sub.SSOIssuedAt > 0 {
+			end = time.Unix(sub.SSOIssuedAt, 0).Add(HostedNativeDeviceHardTTL)
+		}
+		if now.Before(end) {
+			return false
+		}
+		_, _ = s.EndNotificationSubscription(sub) // else the next listing does
+		return true
+	}), nil
+}
+
+// HoldsNotificationSubscription reports whether endpoint is still stored for this account.
+func (s *Store) HoldsNotificationSubscription(endpoint string) (held bool, err error) {
+	if s.shared != nil {
+		err = s.row(sharedHoldsSubscription, []any{endpoint}, &held)
+		return held, err
+	}
+	err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM notifications WHERE endpoint = ?)`, endpoint).Scan(&held)
+	return held, err
+}
+
+// HoldsNativeDevice reports whether deviceID is still paired with that secret.
+func (s *Store) HoldsNativeDevice(deviceID, secretHash string) (held bool, err error) {
+	if s.shared != nil {
+		err = s.row(sharedHoldsDevice, []any{deviceID, secretHash}, &held)
+		return held, err
+	}
+	err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM native_devices WHERE device_id = ? AND secret_hash = ?)`, deviceID, secretHash).Scan(&held)
+	return held, err
+}
+
+// EndNotificationSubscriptions removes the subscriptions match names.
+func (s *Store) EndNotificationSubscriptions(match func(NotificationSubscription) bool) error {
+	subs, err := s.ListNotificationSubscriptionsStrict()
+	if err != nil {
+		return err
+	}
+	for _, sub := range subs {
+		if !match(sub) {
+			continue
+		}
+		if _, err := s.EndNotificationSubscription(sub); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// EndNotificationSubscription removes sub only while it is still what was read or stored: a
+// later sign-in, or a later visit, may have stored the same endpoint since.
+func (s *Store) EndNotificationSubscription(sub NotificationSubscription) (bool, error) {
+	args := []any{sub.Endpoint, sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject, sub.SSOSID, sub.SSOIssuedAt, sub.UpdatedAt}
+	if s.shared != nil {
+		n, err := s.exec(sharedEndSubscription, args...)
+		return n > 0, err
+	}
+	res, err := s.db.Exec(`DELETE FROM notifications WHERE endpoint = ? AND sso_issuer = ? AND sso_client_id = ?
+		AND sso_subject = ? AND sso_sid = ? AND sso_issued_at = ? AND updated_at = ?`, args...)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 func (s *Store) ListNotificationSubscriptionsStrict() ([]NotificationSubscription, error) {
 	if s.shared != nil {
 		return s.listSubscriptionsShared()
 	}
 	rows, err := s.db.Query(
-		`SELECT endpoint, auth, p256dh, user_agent, updated_at FROM notifications ORDER BY seq`)
+		`SELECT endpoint, auth, p256dh, user_agent, updated_at, sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, session_mark FROM notifications ORDER BY seq`)
 	if err != nil {
 		slog.Error("state read failed", "field", "notifications", "dir", s.baseDir, "error", err.Error())
 		return nil, err
@@ -1183,7 +1321,7 @@ func (s *Store) ListNotificationSubscriptionsStrict() ([]NotificationSubscriptio
 	hasSealed := false
 	for rows.Next() {
 		var n NotificationSubscription
-		if err := rows.Scan(&n.Endpoint, &n.Auth, &n.P256DH, &n.UserAgent, &n.UpdatedAt); err != nil {
+		if err := rows.Scan(&n.Endpoint, &n.Auth, &n.P256DH, &n.UserAgent, &n.UpdatedAt, &n.SSOIssuer, &n.SSOClientID, &n.SSOSubject, &n.SSOSID, &n.SSOIssuedAt, &n.SessionMark); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -1282,12 +1420,17 @@ func (s *Store) UpsertNotificationSubscription(sub NotificationSubscription) err
 			}
 		}
 		_, err := tx.Exec(
-			`INSERT INTO notifications(endpoint, auth, p256dh, user_agent, updated_at, seq)
-			 VALUES(?, ?, ?, ?, ?, ?)
+			`INSERT INTO notifications(endpoint, auth, p256dh, user_agent, updated_at, seq,
+			   sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, session_mark)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(endpoint) DO UPDATE SET
 			   auth = excluded.auth, p256dh = excluded.p256dh,
-			   user_agent = excluded.user_agent, updated_at = excluded.updated_at`,
-			sub.Endpoint, sealed, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq)
+			   user_agent = excluded.user_agent, updated_at = excluded.updated_at,
+			   sso_issuer = excluded.sso_issuer, sso_client_id = excluded.sso_client_id,
+			   sso_subject = excluded.sso_subject, sso_sid = excluded.sso_sid, sso_issued_at = excluded.sso_issued_at,
+			   session_mark = excluded.session_mark`,
+			sub.Endpoint, sealed, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq,
+			sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject, sub.SSOSID, sub.SSOIssuedAt, sub.SessionMark)
 		return err
 	})
 }
@@ -1311,7 +1454,7 @@ const deviceColumns = `device_id, platform, push_token, device_name, app_version
 	user_agent, registered_at, updated_at, user_id, mfa_approver, transport, secret_hash,
 	enrollment_public_key, enrollment_key_at, encryption_enrolled, p256dh, auth, enrollment_envelope_versions,
 	enrolled_version, enrolled_generation, enrolled_fingerprint, openpgp,
-	sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, expires_at, hard_expires_at, book_org`
+	sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, expires_at, hard_expires_at, book_org, native_signin`
 
 func scanDeviceRaw(rows interface{ Scan(...any) error }) (NativeDevice, error) {
 	var d NativeDevice
@@ -1321,7 +1464,7 @@ func scanDeviceRaw(rows interface{ Scan(...any) error }) (NativeDevice, error) {
 		&d.UserAgent, &d.RegisteredAt, &d.UpdatedAt, &d.UserID, &approver, &d.Transport, &d.SecretHash,
 		&d.EnrollmentPublicKey, &d.EnrollmentKeyAt, &enrolled, &d.P256DH, &d.Auth, &versions,
 		&d.EnrolledVersion, &d.EnrolledGeneration, &d.EnrolledFingerprint, &openpgp,
-		&d.SSOIssuer, &d.SSOClientID, &d.SSOSubject, &d.SSOSID, &d.SSOIssuedAt, &d.ExpiresAt, &d.HardExpiresAt, &d.BookOrg)
+		&d.SSOIssuer, &d.SSOClientID, &d.SSOSubject, &d.SSOSID, &d.SSOIssuedAt, &d.ExpiresAt, &d.HardExpiresAt, &d.BookOrg, &d.NativeSignIn)
 	if err != nil {
 		return d, err
 	}
@@ -1341,7 +1484,7 @@ func insertDevice(e execer, scope string, d NativeDevice, seq int) error {
 	}
 	_, err = e.Exec(
 		`INSERT INTO native_devices(`+deviceColumns+`, seq)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(device_id) DO UPDATE SET
 		   platform = excluded.platform, push_token = excluded.push_token,
 		   device_name = excluded.device_name, app_version = excluded.app_version,
@@ -1360,13 +1503,15 @@ func insertDevice(e execer, scope string, d NativeDevice, seq int) error {
 		   sso_issuer = excluded.sso_issuer, sso_client_id = excluded.sso_client_id,
 		   sso_subject = excluded.sso_subject, sso_sid = excluded.sso_sid,
 		   sso_issued_at = excluded.sso_issued_at, expires_at = excluded.expires_at,
-		   hard_expires_at = excluded.hard_expires_at, book_org = excluded.book_org`,
+		   hard_expires_at = excluded.hard_expires_at, book_org = excluded.book_org,
+		   native_signin = excluded.native_signin`,
 		append(args, seq)...)
 	return err
 }
 
 // RenewNativeDeviceExpiry conditionally slides expires_at (and backfills hard_expires_at)
-// only while deviceID still holds secretHash and prevExpiresAt.
+// only while deviceID still holds secretHash and prevExpiresAt. hard_expires_at only ever
+// moves earlier.
 func (s *Store) RenewNativeDeviceExpiry(ctx context.Context, deviceID, secretHash string, prevExpiresAt, hardExpiresAt, nextExpiresAt int64) (bool, error) {
 	if s.shared != nil {
 		var n int64
@@ -1380,7 +1525,7 @@ func (s *Store) RenewNativeDeviceExpiry(ctx context.Context, deviceID, secretHas
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE native_devices SET expires_at = ?, hard_expires_at = ?
 		 WHERE device_id = ? AND secret_hash = ? AND expires_at = ?
-		   AND (hard_expires_at = 0 OR hard_expires_at = ?)`,
+		   AND (hard_expires_at = 0 OR hard_expires_at >= ?)`,
 		nextExpiresAt, hardExpiresAt, deviceID, secretHash, prevExpiresAt, hardExpiresAt)
 	if err != nil {
 		return false, err
@@ -1492,6 +1637,7 @@ func (s *Store) GetNativeDevice(deviceID string) (NativeDevice, bool, error) {
 // see enrollmentState, which does that for the enrollment columns exactly as
 // the lines above do for MFAApprover.
 func (s *Store) UpsertNativeDevice(device NativeDevice) error {
+	device.NativeSignIn = NativeSignInNone
 	if s.shared != nil {
 		return s.upsertDeviceShared(device, true)
 	}
@@ -1501,6 +1647,18 @@ func (s *Store) UpsertNativeDevice(device NativeDevice) error {
 // UpsertNativeDeviceByID preserves only an exact ID match. Multi-tenant
 // registration uses this so a new server ID is never replaced by a token match.
 func (s *Store) UpsertNativeDeviceByID(device NativeDevice) error {
+	device.NativeSignIn = NativeSignInNone
+	return s.upsertNativeDeviceByID(device)
+}
+
+// AddNativeSignInDevice stores the phone a native sign-in just made, under its new server ID,
+// as one without mail keys. It is the only way in for that state.
+func (s *Store) AddNativeSignInDevice(device NativeDevice) error {
+	device.NativeSignIn = NativeSignInNoKeys
+	return s.upsertNativeDeviceByID(device)
+}
+
+func (s *Store) upsertNativeDeviceByID(device NativeDevice) error {
 	if s.shared != nil {
 		return s.upsertDeviceShared(device, false)
 	}
@@ -1558,16 +1716,17 @@ func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken
 
 	var existingSeq sql.NullInt64
 	var existingRegistered, existingSecret, existingBookOrg string
+	var existingNativeSignIn NativeSignInKeys
 	var existingApprover int
 	var existing enrollmentState
 	var existingSSO deviceSSOState
 	err = tx.QueryRow(
-		`SELECT seq, registered_at, mfa_approver, secret_hash, book_org,
+		`SELECT seq, registered_at, mfa_approver, secret_hash, book_org, native_signin,
 		        enrollment_public_key, enrollment_key_at, encryption_enrolled, enrollment_envelope_versions,
 		        enrolled_version, enrolled_generation, enrolled_fingerprint, openpgp,
 		        sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, expires_at, hard_expires_at
 		 FROM native_devices WHERE device_id = ?`,
-		device.DeviceID).Scan(&existingSeq, &existingRegistered, &existingApprover, &existingSecret, &existingBookOrg,
+		device.DeviceID).Scan(&existingSeq, &existingRegistered, &existingApprover, &existingSecret, &existingBookOrg, &existingNativeSignIn,
 		&existing.publicKey, &existing.keyAt, &existing.enrolled, &existing.versions,
 		&existing.version, &existing.generation, &existing.fingerprint, &existing.openpgp,
 		&existingSSO.issuer, &existingSSO.clientID, &existingSSO.subject, &existingSSO.sid,
@@ -1581,7 +1740,7 @@ func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken
 			return err
 		}
 		if device.SSOIssuer == "" && existingSecret != "" && existingSecret == device.SecretHash {
-			device.BookOrg = existingBookOrg
+			device.BookOrg, device.NativeSignIn = existingBookOrg, existingNativeSignIn
 		}
 		existingSSO.preserveInto(&device)
 		return insertDevice(tx, scope, device, int(existingSeq.Int64))
@@ -1670,6 +1829,14 @@ func (s *Store) RemoveNativeDevice(deviceID string) (bool, error) {
 	}
 	n, err := s.run(`DELETE FROM native_devices WHERE device_id = ?`,
 		sharedRemoveDevice, deviceID)
+	return n > 0, err
+}
+
+// RemoveNativeDeviceWithSecret is RemoveNativeDevice only while deviceID still has that
+// secret: paired again since, it stays.
+func (s *Store) RemoveNativeDeviceWithSecret(deviceID, secretHash string) (removed bool, err error) {
+	n, err := s.run(`DELETE FROM native_devices WHERE device_id = ? AND secret_hash = ?`,
+		sharedRemoveDevice+` AND secret_hash = $4`, deviceID, secretHash)
 	return n > 0, err
 }
 
@@ -1831,14 +1998,15 @@ type DeviceEnrollment struct {
 
 // RecordNativeDeviceDelivery writes what the server just delivered to the
 // device, unconfirmed: the enrolled marker is cleared until the device
-// acknowledges exactly this. A newer delivery supersedes an older one.
+// acknowledges exactly this. A newer delivery supersedes an older one. From here on it is an
+// ordinary enrolled phone, however it signed in: once delivered, it may hold keys, so it counts.
 func (s *Store) RecordNativeDeviceDelivery(deviceID string, e DeviceEnrollment) error {
 	deviceID = strings.TrimSpace(deviceID)
 	if deviceID == "" {
 		return fmt.Errorf("delivery: empty device id")
 	}
 	n, err := s.run(`UPDATE native_devices
-		 SET encryption_enrolled = 0, enrolled_version = ?, enrolled_generation = ?, enrolled_fingerprint = ?, updated_at = ?
+		 SET encryption_enrolled = 0, enrolled_version = ?, enrolled_generation = ?, enrolled_fingerprint = ?, native_signin = 0, updated_at = ?
 		 WHERE device_id = ?`, sharedRecordDelivery,
 		e.Version, e.Generation, e.Fingerprint, time.Now().UTC().Format(time.RFC3339), deviceID)
 	if err != nil {
@@ -1870,6 +2038,68 @@ func (s *Store) ConfirmNativeDeviceEnrollment(deviceID string, e DeviceEnrollmen
 	return n == 1, err
 }
 
+// NativeSignInMayHoldKeys moves a phone from "no keys", or from a running key write, to "may hold
+// them". Call it before the keys leave the server. Every other value stays.
+func (s *Store) NativeSignInMayHoldKeys(deviceID string) error {
+	return s.moveSignIn(`native_signin = 3`, `(native_signin = 1 OR native_signin < 0)`, sharedMayHoldSignInKeys, deviceID)
+}
+
+// NativeSignInKeyWriteStarts counts one more running key write by a phone without keys, so that
+// NativeSignInKeyWriteFailed can take back exactly this one.
+func (s *Store) NativeSignInKeyWriteStarts(deviceID string) error {
+	return s.moveSignIn(keyWriteStarts, `(native_signin = 1 OR native_signin < 0)`, sharedKeyWriteStarts, deviceID)
+}
+
+// NativeSignInKeyWriteFailed ends a key write that changed nothing. The phone is back at "no keys"
+// once every running one failed; after one succeeded this changes nothing.
+func (s *Store) NativeSignInKeyWriteFailed(deviceID string) error {
+	return s.moveSignIn(keyWriteFailed, `native_signin < 0`, sharedKeyWriteFailed, deviceID)
+}
+
+func (s *Store) moveSignIn(set, from, shared, deviceID string) error {
+	_, err := s.run(`UPDATE native_devices SET `+set+`, updated_at = ? WHERE device_id = ? AND `+from,
+		shared, time.Now().UTC().Format(time.RFC3339), strings.TrimSpace(deviceID))
+	return err
+}
+
+// ConfirmNativeSignInKeys enrolls a phone that got its mail keys with its native sign-in, so no
+// delivery names them. It reports false, and changes nothing, for a phone in any other state.
+// The caller has checked e against the account's current material and the phone's proof. It never
+// goes back to an older generation.
+func (s *Store) ConfirmNativeSignInKeys(deviceID string, e DeviceEnrollment, openpgp []string) (bool, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" || e.Version == 0 || e.Fingerprint == "" {
+		return false, nil
+	}
+	caps, err := encodeOpenPGP(openpgp)
+	if err != nil {
+		return false, err
+	}
+	n, err := s.run(`UPDATE native_devices SET encryption_enrolled = 1, native_signin = 2, openpgp = ?, updated_at = ?,
+		   enrolled_version = ?, enrolled_generation = ?, enrolled_fingerprint = ?
+		 WHERE device_id = ? AND native_signin <> 0 AND enrolled_generation <= ?`, sharedConfirmSignInKeys,
+		caps, time.Now().UTC().Format(time.RFC3339), e.Version, e.Generation, e.Fingerprint, deviceID, e.Generation)
+	return n == 1, err
+}
+
+// ForgetNativeDeviceEnrollment is the owner ending a device's encryption by removing its
+// sealing. Unlike the device's own "no", it also ends a phone's right to confirm keys itself
+// (removeCopy): such a phone could otherwise re-open its own send gate.
+func (s *Store) ForgetNativeDeviceEnrollment(deviceID string) error {
+	deviceID = strings.TrimSpace(deviceID)
+	n, err := s.run(`UPDATE native_devices
+		 SET encryption_enrolled = 0, enrolled_version = 0, enrolled_generation = 0, enrolled_fingerprint = '',
+		     `+removeCopy+`, updated_at = ?
+		 WHERE device_id = ?`, sharedForgetEnrollment, time.Now().UTC().Format(time.RFC3339), deviceID)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("forget enrollment: no such device %q", deviceID)
+	}
+	return nil
+}
+
 // SetNativeDeviceEncryptionEnrolled records the device's own answer to "can I
 // still decrypt". Both directions must work — see EncryptionEnrolled. An absent
 // device is an error, for the same reason as SetNativeDeviceEnrollmentKey.
@@ -1889,7 +2119,8 @@ func (s *Store) SetNativeDeviceEncryptionEnrolled(deviceID string, enrolled bool
 	shared := sharedSetEnrolled
 	if !enrolled {
 		query = `UPDATE native_devices
-		 SET encryption_enrolled = 0, enrolled_version = 0, enrolled_generation = 0, enrolled_fingerprint = '', openpgp = COALESCE(?, openpgp), updated_at = ?
+		 SET encryption_enrolled = 0, enrolled_version = 0, enrolled_generation = 0, enrolled_fingerprint = '',
+		     ` + forgetDelivery + `, openpgp = COALESCE(?, openpgp), updated_at = ?
 		 WHERE device_id = ?`
 		shared = sharedClearEnrolled
 	}
@@ -1924,13 +2155,15 @@ func (s *Store) SetNativeDeviceEncryptionEnrolled(deviceID string, enrolled bool
 // makes re-enrollment start from device ground truth rather than from a server
 // record nobody has re-verified.
 //
+// native_signin still tells a phone that holds the superseded keys from one that never had any.
+//
 // The pairing itself is untouched — push, sync and the approver flag all keep
 // working. Rotation invalidates a sealing, not a device.
 func (s *Store) ClearDeviceEnrollments() (int, error) {
 	n, err := s.run(`UPDATE native_devices
 		 SET enrollment_public_key = '', enrollment_key_at = '', enrollment_envelope_versions = '[]',
 		     encryption_enrolled = 0, enrolled_version = 0, enrolled_generation = 0, enrolled_fingerprint = '',
-		     updated_at = ?
+		     `+forgetDelivery+`, updated_at = ?
 		 WHERE enrollment_public_key != '' OR enrollment_key_at != ''
 		    OR encryption_enrolled != 0 OR enrollment_envelope_versions NOT IN ('[]', '[2]')
 		    OR enrolled_version != 0 OR enrolled_generation != 0 OR enrolled_fingerprint != ''`,
