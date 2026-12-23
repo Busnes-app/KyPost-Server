@@ -17,7 +17,7 @@ const (
 	// continues to receive 401 device_revoked after secret verification for 100 days.
 	RevocationTombstoneTTL = 100 * 24 * time.Hour
 
-	// Retained tombstones are bounded per user and in total; the oldest go first.
+	// Retained tombstones are bounded per user and in total; the writer's own go first, then the oldest.
 	// Eviction skips tombstones flagged RowLive (the device row delete may have failed), so
 	// the caps are soft there. A tombstone with no live row has nothing left to refuse, so
 	// an evicted device only ever gets a generic 401.
@@ -101,10 +101,10 @@ func (s *Store) RecordRevokedNativeDevice(ctx context.Context, rec RevokedNative
 			return err
 		}
 		// Rewriting this device's own row does not grow the table, so it is never counted.
-		if err := evictOldestRevoked(ctx, tx, perUser, `user_id = ? AND device_id != ?`, rec.UserID, rec.DeviceID); err != nil {
+		if err := evictOldestRevoked(ctx, tx, rec.UserID, perUser, `user_id = ? AND device_id != ?`, rec.UserID, rec.DeviceID); err != nil {
 			return err
 		}
-		if err := evictOldestRevoked(ctx, tx, total, `device_id != ?`, rec.DeviceID); err != nil {
+		if err := evictOldestRevoked(ctx, tx, rec.UserID, total, `device_id != ?`, rec.DeviceID); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx,
@@ -123,9 +123,10 @@ func (s *Store) RecordRevokedNativeDevice(ctx context.Context, rec RevokedNative
 }
 
 // evictOldestRevoked deletes the oldest evictable tombstones matching where until fewer than
-// limit remain, leaving room for one insert. Tombstones flagged row_live are skipped, so when
+// limit remain, leaving room for one insert. userID's own go before anybody else's, so one
+// person's many removals never push out another's while they still have any. Tombstones flagged row_live are skipped, so when
 // only those remain the limit is exceeded rather than a protective tombstone evicted.
-func evictOldestRevoked(ctx context.Context, tx *sql.Tx, limit int, where string, args ...any) error {
+func evictOldestRevoked(ctx context.Context, tx *sql.Tx, userID string, limit int, where string, args ...any) error {
 	var n int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM revoked_native_devices WHERE `+where, args...).Scan(&n); err != nil {
 		return err
@@ -135,8 +136,9 @@ func evictOldestRevoked(ctx context.Context, tx *sql.Tx, limit int, where string
 	}
 	_, err := tx.ExecContext(ctx,
 		`DELETE FROM revoked_native_devices WHERE device_id IN (
-		   SELECT device_id FROM revoked_native_devices WHERE row_live = 0 AND (`+where+`) ORDER BY revoked_at ASC, device_id ASC LIMIT ?)`,
-		append(args, n-limit+1)...)
+		   SELECT device_id FROM revoked_native_devices WHERE row_live = 0 AND (`+where+`) 
+		   ORDER BY CASE WHEN user_id = ? THEN 0 ELSE 1 END, revoked_at ASC, device_id ASC LIMIT ?)`,
+		append(args, userID, n-limit+1)...)
 	return err
 }
 

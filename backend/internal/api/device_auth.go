@@ -400,19 +400,22 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 		return "", state.NativeDevice{}, 0, false, secretRetry
 	}
 	var strike lockoutReservation
-	// Reject a live native SSO device if a matching revocation tombstone already exists
-	// (crash or delete failure between writing the tombstone and removing the live row).
-	if dev.SSOIssuer != "" {
-		if s.nativeFlowStore() == nil {
-			s.deviceLockout.cancelAttempt(strike)
-			return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
+	// Reject a live device whose tombstone exists already (crash or delete failure between
+	// writing the tombstone and removing the live row). Only one with this secret counts: a
+	// device paired again has another.
+	//
+	// When tombstones cannot be read, a signed-in device waits (503). A QR-paired one goes on:
+	// on a self-hosted server that is every phone, and its row, read just now, still pairs it.
+	if dev.SSOIssuer != "" && s.nativeFlowStore() == nil {
+		s.deviceLockout.cancelAttempt(strike)
+		return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
+	}
+	revRetry := s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
+	if revRetry != 0 && (revRetry != retryAfterKDFBusy || dev.SSOIssuer != "") {
+		if revRetry != retryAfterKDFBusy {
+			s.deviceSecretCache.delete(deviceID)
 		}
-		if revRetry := s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike); revRetry != 0 {
-			if revRetry != retryAfterKDFBusy {
-				s.deviceSecretCache.delete(deviceID)
-			}
-			return "", state.NativeDevice{}, 0, false, revRetry
-		}
+		return "", state.NativeDevice{}, 0, false, revRetry
 	}
 	// Deactivation must revoke device access immediately, exactly as
 	// currentUser enforces it on the session path — not only once the device

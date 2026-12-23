@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -319,7 +320,7 @@ func TestRevokedNativeDeviceTombstoneQuota(t *testing.T) {
 		t.Fatal("per-user cap crossed users")
 	}
 
-	// Total: u2 and u3 push past 5 rows; the globally oldest (u1's) go, whoever owns the new row.
+	// Total: u2 and u3 push past 5 rows; the globally oldest (u1's) go for a writer without any of their own.
 	record("u3", "c0", 8)
 	var n int
 	if err := st.db.QueryRow(`SELECT COUNT(*) FROM revoked_native_devices`).Scan(&n); err != nil || n != 5 {
@@ -328,8 +329,8 @@ func TestRevokedNativeDeviceTombstoneQuota(t *testing.T) {
 	if held("a2") || !held("a3") || !held("a4") || !held("c0") {
 		t.Fatal("total cap did not evict the oldest first")
 	}
-	record("u3", "c1", 9)
-	if held("a3") || !held("c1") {
+	record("u4", "d0", 9)
+	if held("a3") || !held("c0") || !held("d0") {
 		t.Fatal("total cap did not evict the oldest first on the next insert")
 	}
 
@@ -511,6 +512,48 @@ func TestRevokedNativeDeviceTombstoneQuotaKeepsLiveRows(t *testing.T) {
 	if held("old-live") {
 		t.Fatal("released tombstone was not evicted as the oldest")
 	}
+}
+
+// At the total cap a person's own tombstones make room first, and only then the oldest of
+// anybody's: many removals by one never push out what another's phone still has to hear.
+func TestRevokedNativeDeviceQuotaTakesTheWritersOwnFirst(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	RevokedNativeDeviceCapsForTest.PerUser.Store(10)
+	RevokedNativeDeviceCapsForTest.Total.Store(4)
+	t.Cleanup(func() {
+		RevokedNativeDeviceCapsForTest.PerUser.Store(0)
+		RevokedNativeDeviceCapsForTest.Total.Store(0)
+	})
+	base := time.Unix(1_700_000_000, 0).UTC()
+	left := func(want ...string) {
+		t.Helper()
+		var got []string
+		for _, id := range []string{"quiet-1", "quiet-2", "b-1", "b-2", "b-3", "b-4", "b-5", "new"} {
+			if _, ok, err := st.GetRevokedNativeDevice(t.Context(), id, base.Add(time.Hour)); err != nil {
+				t.Fatal(err)
+			} else if ok {
+				got = append(got, id)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("left %q, want %q", got, want)
+		}
+	}
+	for i, d := range []struct{ user, id string }{{"quiet", "quiet-1"}, {"quiet", "quiet-2"}, {"busy", "b-1"}, {"busy", "b-2"}, {"busy", "b-3"}, {"busy", "b-4"}, {"busy", "b-5"}} {
+		if err := st.RecordRevokedNativeDevice(t.Context(), RevokedNativeDevice{DeviceID: d.id, UserID: d.user, SecretHash: "h"}, base.Add(time.Duration(i)*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	left("quiet-1", "quiet-2", "b-4", "b-5")
+	// Somebody with none of their own: the oldest goes.
+	if err := st.RecordRevokedNativeDevice(t.Context(), RevokedNativeDevice{DeviceID: "new", UserID: "third", SecretHash: "h"}, base.Add(10*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	left("quiet-2", "b-4", "b-5", "new")
 }
 
 // A device whose sign-in ended may later be revoked for good, never the other way round;

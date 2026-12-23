@@ -942,8 +942,8 @@ func (s *Server) recordEndedNativeDevice(ctx context.Context, dev state.NativeDe
 	if dev.DeviceID == "" || dev.SecretHash == "" {
 		return nil
 	}
-	// A signed-in device needs its tombstone: it also refuses a row whose delete failed. For
-	// a QR-paired one it only names the reason, so it never stands in the way of the removal.
+	// A tombstone also refuses a row whose delete fails. A signed-in device needs it; for a
+	// QR-paired one a tombstone that cannot be written never stands in the way of the removal.
 	paired := dev.SSOIssuer == ""
 	flowStore := s.nativeFlowStore()
 	if flowStore == nil {

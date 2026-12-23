@@ -768,3 +768,57 @@ func TestSupersededSecretIsAPlainRefusal(t *testing.T) {
 		t.Fatalf("paired again: %d %q", code, reason)
 	}
 }
+
+// Removing a phone writes why before it deletes the row. When the delete fails, the phone is
+// refused all the same. Paired again under that ID it has another secret and works. When the
+// reasons cannot be read, no QR-paired phone is locked out; a signed-in one waits.
+func TestQRPairedPhoneIsRefusedThoughItsRowStayed(t *testing.T) {
+	srv := newTestServer(t)
+	user := srv.mustBootstrapUserID(t)
+	var p, other phone
+	p.id, p.secret = pairNativeDevice(t, srv, user, "phone")
+	other.id, other.secret = pairNativeDevice(t, srv, user, "tablet")
+	store, err := srv.userStore(user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, _, err := store.GetNativeDevice(p.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.recordRevokedNativeDevice(t.Context(), dev); err != nil { // and no delete
+		t.Fatal(err)
+	}
+	for range deviceMaxFailures + 2 {
+		if code, reason := phoneAnswer(t, srv, p); code != http.StatusUnauthorized || reason != "device_revoked" {
+			t.Fatalf("row still there: %d %q, want 401 device_revoked", code, reason)
+		}
+	}
+	plainAnswer(t, srv, phone{p.id, "wrong-secret"})
+	works := func(when string, p phone) {
+		t.Helper()
+		if code, reason := phoneAnswer(t, srv, p); code != http.StatusOK {
+			t.Fatalf("%s: %d %q", when, code, reason)
+		}
+	}
+	works("the other phone", other)
+
+	var again phone
+	again.id, again.secret = pairNativeDevice(t, srv, user, "phone")
+	works("paired again", again)
+	plainAnswer(t, srv, p)
+
+	broken, err := state.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := broken.Close(); err != nil {
+		t.Fatal(err)
+	}
+	global := srv.globalStore
+	srv.globalStore = broken
+	works("reasons unreadable", other)
+	srv.globalStore = nil
+	works("no reasons kept", other)
+	srv.globalStore = global
+}
