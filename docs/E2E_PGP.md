@@ -1680,18 +1680,30 @@ never in an API response, and no request can set it directly.
 |---|---|
 | native sign-in adds the row | 1 |
 | browser delivers a sealing to the phone | 1 or 2 to 0; it confirms like any enrolled phone |
-| iPhone reports the current ring on `enrollment-state` | 1 to 2; 2 stays |
-| owner removes the phone's copy | 2 to 0, so the phone cannot vouch for itself again |
+| iPhone proves the current ring on `enrollment-state` | 1 to 2; 2 stays |
+| owner removes the phone's copy | 2 to 0, and an iPhone at 1 to 0: it may hold the keys without having said so. An Android phone at 1 stays |
+| a delivery record is cleared (key change, `encryptionEnrolled: false`) while the value is 1 | 0: an older server made that delivery |
 | pairing again: a new secret under the same ID, or a push token match | 0 |
-| key change, push address, codec report, `encryptionEnrolled: false` | unchanged |
+| any other key change or `encryptionEnrolled: false`; push address, codec report | unchanged |
 
 The iPhone's report counts only with value 1 or 2, platform `ios`, envelope version 6,
 `v6` and `rfc9980` in the same request, the account's current generation and
-fingerprint, a v2 keyring, and a stored password envelope framed as `keyring/1:`.
+fingerprint, a v2 keyring, a stored password envelope framed as `keyring/1:`, and a
+`proof`: an armored detached signature by the account's v6 key over the UTF-8 bytes
+
+```text
+kypost-signin-keys/v1\n<deviceId>\n<materialGeneration>\n<fingerprint, upper case>
+```
+
+with no newline at the end. The proof is needed because nothing was delivered to this
+phone, and an enrolled phone may also use the device's PGP send routes: a stolen device
+credential alone must open neither. The record never goes back to an older generation,
+and the account is read again after the write; if its ring changed, the answer is 409.
 Everything else is the usual 409. After a key change a phone at 2 holds mail back until
 it has the new ring and reports it. A delivery recorded by an older server during a
 rollout leaves 1 behind; `PGPV6Ready` then counts the phone because of its delivery record.
-Native sign-in must not be switched on before every replica knows the column.
+Native sign-in must not be switched on before every replica knows the column, and must be
+switched off before a rollback to a version without it.
 
 ## Message protection in the web reader
 

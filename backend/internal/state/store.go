@@ -158,6 +158,16 @@ type NativeDevice struct {
 // that never had keys from one still holding older ones; this can.
 type NativeSignInKeys int
 
+// Both read the row as it was, so they belong in the statement that clears the delivery record.
+const (
+	// forgetDelivery: a phone at 1 with a delivery on record got it from an older server that did
+	// not move it to 0. Clearing the record must not make it look keyless again.
+	forgetDelivery = `native_signin = CASE WHEN native_signin = 1 AND enrolled_version <> 0 THEN 0 ELSE native_signin END`
+	// removeCopy ends a phone's right to confirm keys by itself. An iPhone may hold them since its
+	// sign-in without having said so; an Android phone gets them only by a delivery.
+	removeCopy = `native_signin = CASE WHEN native_signin = 1 AND enrolled_version = 0 AND platform <> 'ios' THEN 1 ELSE 0 END`
+)
+
 const (
 	// NativeSignInNone is every phone that did not sign in natively, and any phone that has had
 	// an enrollment delivery. It holds the account on the older key until it confirms.
@@ -1920,7 +1930,8 @@ func (s *Store) ConfirmNativeDeviceEnrollment(deviceID string, e DeviceEnrollmen
 
 // ConfirmNativeSignInKeys enrolls a phone that got its mail keys with its native sign-in, so no
 // delivery names them. It reports false, and changes nothing, for a phone in any other state.
-// The caller has checked e against the account's current material.
+// The caller has checked e against the account's current material and the phone's proof. It never
+// goes back to an older generation.
 func (s *Store) ConfirmNativeSignInKeys(deviceID string, e DeviceEnrollment, openpgp []string) (bool, error) {
 	deviceID = strings.TrimSpace(deviceID)
 	if deviceID == "" || e.Version == 0 || e.Fingerprint == "" {
@@ -1932,19 +1943,19 @@ func (s *Store) ConfirmNativeSignInKeys(deviceID string, e DeviceEnrollment, ope
 	}
 	n, err := s.run(`UPDATE native_devices SET encryption_enrolled = 1, native_signin = 2, openpgp = ?, updated_at = ?,
 		   enrolled_version = ?, enrolled_generation = ?, enrolled_fingerprint = ?
-		 WHERE device_id = ? AND native_signin IN (1, 2)`, sharedConfirmSignInKeys,
-		caps, time.Now().UTC().Format(time.RFC3339), e.Version, e.Generation, e.Fingerprint, deviceID)
+		 WHERE device_id = ? AND native_signin IN (1, 2) AND enrolled_generation <= ?`, sharedConfirmSignInKeys,
+		caps, time.Now().UTC().Format(time.RFC3339), e.Version, e.Generation, e.Fingerprint, deviceID, e.Generation)
 	return n == 1, err
 }
 
 // ForgetNativeDeviceEnrollment is the owner ending a device's encryption by removing its
-// sealing. Unlike the device's own "no", it also ends a phone's right to confirm keys itself:
-// such a phone could otherwise re-open its own send gate.
+// sealing. Unlike the device's own "no", it also ends a phone's right to confirm keys itself
+// (removeCopy): such a phone could otherwise re-open its own send gate.
 func (s *Store) ForgetNativeDeviceEnrollment(deviceID string) error {
 	deviceID = strings.TrimSpace(deviceID)
 	n, err := s.run(`UPDATE native_devices
 		 SET encryption_enrolled = 0, enrolled_version = 0, enrolled_generation = 0, enrolled_fingerprint = '',
-		     native_signin = CASE WHEN native_signin = 2 THEN 0 ELSE native_signin END, updated_at = ?
+		     `+removeCopy+`, updated_at = ?
 		 WHERE device_id = ?`, sharedForgetEnrollment, time.Now().UTC().Format(time.RFC3339), deviceID)
 	if err != nil {
 		return err
@@ -1974,7 +1985,8 @@ func (s *Store) SetNativeDeviceEncryptionEnrolled(deviceID string, enrolled bool
 	shared := sharedSetEnrolled
 	if !enrolled {
 		query = `UPDATE native_devices
-		 SET encryption_enrolled = 0, enrolled_version = 0, enrolled_generation = 0, enrolled_fingerprint = '', openpgp = COALESCE(?, openpgp), updated_at = ?
+		 SET encryption_enrolled = 0, enrolled_version = 0, enrolled_generation = 0, enrolled_fingerprint = '',
+		     ` + forgetDelivery + `, openpgp = COALESCE(?, openpgp), updated_at = ?
 		 WHERE device_id = ?`
 		shared = sharedClearEnrolled
 	}
@@ -2009,8 +2021,7 @@ func (s *Store) SetNativeDeviceEncryptionEnrolled(deviceID string, enrolled bool
 // makes re-enrollment start from device ground truth rather than from a server
 // record nobody has re-verified.
 //
-// native_signin stays: it is what still tells a phone that holds the superseded keys from one
-// that never had any.
+// native_signin still tells a phone that holds the superseded keys from one that never had any.
 //
 // The pairing itself is untouched — push, sync and the approver flag all keep
 // working. Rotation invalidates a sealing, not a device.
@@ -2018,7 +2029,7 @@ func (s *Store) ClearDeviceEnrollments() (int, error) {
 	n, err := s.run(`UPDATE native_devices
 		 SET enrollment_public_key = '', enrollment_key_at = '', enrollment_envelope_versions = '[]',
 		     encryption_enrolled = 0, enrolled_version = 0, enrolled_generation = 0, enrolled_fingerprint = '',
-		     updated_at = ?
+		     `+forgetDelivery+`, updated_at = ?
 		 WHERE enrollment_public_key != '' OR enrollment_key_at != ''
 		    OR encryption_enrolled != 0 OR enrollment_envelope_versions NOT IN ('[]', '[2]')
 		    OR enrolled_version != 0 OR enrolled_generation != 0 OR enrolled_fingerprint != ''`,

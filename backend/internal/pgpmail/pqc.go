@@ -78,3 +78,18 @@ func SignsNow(armored string) bool {
 	now := time.Now().Unix()
 	return !key.IsRevoked(now) && !key.IsExpired(now) && key.CanVerify(now)
 }
+
+// SignedBy reports whether signature is a valid detached signature over data by armoredPublicKey,
+// a certificate that is usable now.
+func SignedBy(armoredPublicKey string, data, armoredSignature []byte) bool {
+	key, err := crypto.NewKeyFromArmored(armoredPublicKey)
+	if err != nil {
+		return false
+	}
+	verifier, err := crypto.PGP().Verify().VerificationKey(key).New()
+	if err != nil {
+		return false
+	}
+	result, err := verifier.VerifyDetached(data, armoredSignature, crypto.Armor)
+	return err == nil && result.SignatureError() == nil
+}

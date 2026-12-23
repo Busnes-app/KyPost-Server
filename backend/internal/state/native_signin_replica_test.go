@@ -1,6 +1,19 @@
 package state
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+// DeliverLikeAnOlderServer is RecordNativeDeviceDelivery as written before native_signin.
+func (s *Store) DeliverLikeAnOlderServer(deviceID string, e DeviceEnrollment) error {
+	_, err := s.run(`UPDATE native_devices
+		 SET encryption_enrolled = 0, enrolled_version = ?, enrolled_generation = ?, enrolled_fingerprint = ?, updated_at = ?
+		 WHERE device_id = ?`, strings.Replace(sharedRecordDelivery, " native_signin = 0,", "", 1),
+		e.Version, e.Generation, e.Fingerprint, time.Now().UTC().Format(time.RFC3339), deviceID)
+	return err
+}
 
 // During a rollout an older server writes the same rows without knowing native_signin.
 func TestNativeSignInBesideAnOlderReplica(t *testing.T) {
@@ -23,13 +36,4 @@ func TestNativeSignInBesideAnOlderReplica(t *testing.T) {
 	if _, err := s.RemoveNativeDevice("old"); err != nil {
 		t.Fatal(err)
 	}
-	// Its delivery to a phone that signed in here leaves the value behind: the record still counts.
-	if err := s.AddNativeSignInDevice(NativeDevice{DeviceID: "new", Platform: "android"}); err != nil {
-		t.Fatal(err)
-	}
-	ready(true)
-	if _, err := s.db.Exec(`UPDATE native_devices SET encryption_enrolled = 0, enrolled_version = 6, enrolled_generation = 1, enrolled_fingerprint = '` + fp + `' WHERE device_id = 'new'`); err != nil {
-		t.Fatal(err)
-	}
-	ready(false)
 }

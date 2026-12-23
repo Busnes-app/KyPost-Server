@@ -6,7 +6,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,10 +21,10 @@ import (
 )
 
 // signInRing gives a converted account its v6 key, sealed the way native sign-in opens it.
-func signInRing(t *testing.T, srv *Server, wrapped string) users.User {
+func signInRing(t *testing.T, srv *Server, wrapped string) (users.User, func([]byte) (string, error)) {
 	t.Helper()
 	u := convertedUser(t, srv)
-	pq, err := pgpmailtest.GenerateV6PublicKey("Ring", "ring@example.invalid", true)
+	pq, sign, err := pgpmailtest.GenerateV6Signer("Ring", "ring@example.invalid")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +41,7 @@ func signInRing(t *testing.T, srv *Server, wrapped string) users.User {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return u
+	return u, sign
 }
 
 // signInPhone adds a phone the way the native exchange does; PR B adds the iPhone's own route.
@@ -58,9 +61,19 @@ func signInPhone(t *testing.T, srv *Server, userID, id, platform string) func(*h
 	return func(r *http.Request) { setDeviceHeaders(r, id, "secret-"+id) }
 }
 
-func signInAck(u users.User) map[string]any {
+// signInMessage is written out here on purpose: the iPhone app signs these exact bytes.
+func signInMessage(deviceID string, generation uint64, fingerprint string) []byte {
+	return []byte(fmt.Sprintf("kypost-signin-keys/v1\n%s\n%d\n%s", deviceID, generation, strings.ToUpper(fingerprint)))
+}
+
+func signInAck(t *testing.T, u users.User, sign func([]byte) (string, error)) map[string]any {
+	t.Helper()
+	proof, err := sign(signInMessage("phone", u.PGPKeyring.MaterialGeneration, u.PGPFingerprint))
+	if err != nil {
+		t.Fatal(err)
+	}
 	return map[string]any{"encryptionEnrolled": true, "envelopeVersion": 6, "materialGeneration": u.PGPKeyring.MaterialGeneration,
-		"fingerprint": u.PGPFingerprint, "openpgp": []string{"v4", "v6", "rfc9980"}}
+		"fingerprint": u.PGPFingerprint, "openpgp": []string{"v4", "v6", "rfc9980"}, "proof": proof}
 }
 
 func expectV6Ready(t *testing.T, srv *Server, userID string, want bool) {
@@ -80,6 +93,8 @@ func TestIPhoneConfirmsItsSignInKeys(t *testing.T) {
 	for name, tc := range map[string]struct {
 		platform, wrapped string
 		paired            bool
+		signs             string // the phone and ring its proof names, if not its own
+		generation        uint64
 		change            func(body map[string]any)
 		want              int
 	}{
@@ -94,6 +109,17 @@ func TestIPhoneConfirmsItsSignInKeys(t *testing.T) {
 		"no v6":            {change: func(b map[string]any) { b["openpgp"] = []string{"v4", "rfc9980"} }, want: http.StatusConflict},
 		"no rfc9980":       {change: func(b map[string]any) { b["openpgp"] = []string{"v4", "v6"} }, want: http.StatusConflict},
 		"codecs left out":  {change: func(b map[string]any) { delete(b, "openpgp") }, want: http.StatusConflict},
+		"no proof":         {change: func(b map[string]any) { delete(b, "proof") }, want: http.StatusConflict},
+		"broken proof":     {change: func(b map[string]any) { b["proof"] = "x" }, want: http.StatusConflict},
+		"own key's proof": {change: func(b map[string]any) {
+			_, own, err := pgpmailtest.GenerateV6Signer("Thief", "ring@example.invalid")
+			if err != nil {
+				t.Fatal(err)
+			}
+			b["proof"], _ = own(signInMessage("phone", 2, b["fingerprint"].(string)))
+		}, want: http.StatusConflict},
+		"another phone's proof": {signs: "other", generation: 2, want: http.StatusConflict},
+		"an older ring's proof": {signs: "phone", generation: 1, want: http.StatusConflict},
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv := newTestServer(t)
@@ -103,7 +129,7 @@ func TestIPhoneConfirmsItsSignInKeys(t *testing.T) {
 			if tc.wrapped == "" {
 				tc.wrapped = keyringEnvelope()
 			}
-			u := signInRing(t, srv, tc.wrapped)
+			u, sign := signInRing(t, srv, tc.wrapped)
 			auth := signInPhone(t, srv, u.ID, "phone", tc.platform)
 			if tc.paired {
 				store, err := srv.userStore(u.ID)
@@ -119,9 +145,16 @@ func TestIPhoneConfirmsItsSignInKeys(t *testing.T) {
 				}
 			}
 			before := deviceByID(t, srv, u.ID, "phone")
-			body := signInAck(u)
+			body := signInAck(t, u, sign)
 			if tc.change != nil {
 				tc.change(body)
+			}
+			if tc.signs != "" {
+				proof, err := sign(signInMessage(tc.signs, tc.generation, u.PGPFingerprint))
+				if err != nil {
+					t.Fatal(err)
+				}
+				body["proof"] = proof
 			}
 			if rec := deviceJSON(t, srv, auth, http.MethodPost, path, body); rec.Code != tc.want {
 				t.Fatal(rec.Code, rec.Body.String())
@@ -131,22 +164,54 @@ func TestIPhoneConfirmsItsSignInKeys(t *testing.T) {
 				if d.NativeSignIn != before.NativeSignIn || d.EncryptionEnrolled || d.EnrolledVersion != 0 {
 					t.Fatalf("a refused report changed the phone: %+v", d)
 				}
+				generation := uint64(2)
+				if srv.requireCurrentGeneration(httptest.NewRecorder(), AuthContext{UserID: u.ID, DeviceID: "phone"}, &generation, u) {
+					t.Fatal("a refused report opened PGP sends")
+				}
 				return
 			}
 			if d.NativeSignIn != state.NativeSignInOwnKeys || !d.EncryptionEnrolled || d.EnrolledVersion != 6 || d.EnrolledGeneration != 2 {
 				t.Fatalf("not recorded: %+v", d)
 			}
 			expectV6Ready(t, srv, u.ID, true)
+			// What a stolen credential would be after: until then the phone cannot send.
+			ac, generation := AuthContext{UserID: u.ID, DeviceID: "phone"}, uint64(2)
+			if rec := httptest.NewRecorder(); !srv.requireCurrentGeneration(rec, ac, &generation, u) {
+				t.Fatal("a confirmed phone cannot send", rec.Code, rec.Body.String())
+			}
 			// The owner takes the copy back: the phone counts, and cannot vouch for itself again.
 			if rec := sessionJSON(t, srv, u.ID, http.MethodDelete, "/api/pgp/identity/envelope/device:phone", map[string]any{"expectedRevision": u.PGPRevision, "authSecret": deliveryAuth}); rec.Code != http.StatusOK {
 				t.Fatal(rec.Code, rec.Body.String())
 			}
 			expectV6Ready(t, srv, u.ID, false)
-			if rec := deviceJSON(t, srv, auth, http.MethodPost, path, signInAck(u)); rec.Code != http.StatusConflict {
+			if rec := deviceJSON(t, srv, auth, http.MethodPost, path, signInAck(t, u, sign)); rec.Code != http.StatusConflict {
 				t.Fatal("re-opened its own gate", rec.Code, rec.Body.String())
 			}
 			expectV6Ready(t, srv, u.ID, false)
 		})
+	}
+}
+
+// The account gets a new ring while the phone's report is on its way in.
+func TestIPhoneConfirmationOfAReplacedRingIsRefused(t *testing.T) {
+	srv := newTestServer(t)
+	u, sign := signInRing(t, srv, keyringEnvelope())
+	auth := signInPhone(t, srv, u.ID, "phone", "ios")
+	enrollmentConfirmedHook = func() {
+		older := strings.Repeat("AB", 20) // an older key joins the ring
+		if _, err := srv.users.CommitPGPKeyring(context.Background(), u.ID, users.PGPKeyringUpdate{
+			ExpectedRevision: u.PGPRevision, MaterialGeneration: 3, PublicKey: u.PGPPublicKey, Source: "generated",
+			PrimaryFingerprints: append([]string{older}, u.PGPKeyring.PrimaryFingerprints...),
+			KeyFingerprints:     append([]string{older}, u.PGPKeyring.KeyFingerprints...),
+			PasswordEnvelope:    keyringEnvelope(), RecoveryEnvelope: `{"v":2,"recovery":"ring"}`,
+		}); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { enrollmentConfirmedHook = nil })
+	rec := deviceJSON(t, srv, auth, http.MethodPost, "/api/pgp/device/enrollment-state", signInAck(t, u, sign))
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"materialGeneration":3`) {
+		t.Fatal(rec.Code, rec.Body.String())
 	}
 }
 
@@ -155,7 +220,7 @@ const signInOtherFP = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
 // An Android phone holds nothing back until its mail keys are on the way.
 func TestAndroidSignInThenEnrollment(t *testing.T) {
 	srv := newTestServer(t)
-	u := signInRing(t, srv, keyringEnvelope())
+	u, sign := signInRing(t, srv, keyringEnvelope())
 	expectV6Ready(t, srv, u.ID, true)
 	auth := signInPhone(t, srv, u.ID, "phone", "android")
 	expectV6Ready(t, srv, u.ID, true)
@@ -182,7 +247,7 @@ func TestAndroidSignInThenEnrollment(t *testing.T) {
 		t.Fatal("still marked as without keys after a delivery")
 	}
 	expectV6Ready(t, srv, u.ID, false)
-	if rec := deviceJSON(t, srv, auth, http.MethodPost, "/api/pgp/device/enrollment-state", signInAck(u)); rec.Code != http.StatusOK {
+	if rec := deviceJSON(t, srv, auth, http.MethodPost, "/api/pgp/device/enrollment-state", signInAck(t, u, sign)); rec.Code != http.StatusOK {
 		t.Fatal(rec.Code, rec.Body.String())
 	}
 	expectV6Ready(t, srv, u.ID, true)

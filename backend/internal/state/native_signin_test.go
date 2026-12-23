@@ -116,7 +116,7 @@ func TestNativeSignInMoves(t *testing.T) {
 				must(t, err)
 			}, map[state.NativeSignInKeys]state.NativeSignInKeys{none: none, noKeys: noKeys, own: own}},
 			{"owner removes the copy", func(t *testing.T, s *state.Store) { must(t, s.ForgetNativeDeviceEnrollment(signInDev)) },
-				map[state.NativeSignInKeys]state.NativeSignInKeys{none: none, noKeys: noKeys, own: none}},
+				map[state.NativeSignInKeys]state.NativeSignInKeys{none: none, noKeys: none, own: none}},
 			{"phone says no", func(t *testing.T, s *state.Store) { must(t, s.SetNativeDeviceEncryptionEnrolled(signInDev, false)) },
 				map[state.NativeSignInKeys]state.NativeSignInKeys{none: none, noKeys: noKeys, own: own}},
 			{"publishes an enrollment key", func(t *testing.T, s *state.Store) {
@@ -195,15 +195,59 @@ func TestNativeSignInAndReadiness(t *testing.T) {
 			}
 			expectReady(t, s, 2, false)
 		})
-		t.Run("copy removed by the owner", func(t *testing.T) {
+		// An older server delivered to a phone at 1 and left the value. Whatever clears that record
+		// must not make the phone look keyless.
+		for name, clearIt := range map[string]func(s *state.Store) error{
+			"key change":    func(s *state.Store) error { _, err := s.ClearDeviceEnrollments(); return err },
+			"phone says no": func(s *state.Store) error { return s.SetNativeDeviceEncryptionEnrolled(signInDev, false) },
+			"owner removes": func(s *state.Store) error { return s.ForgetNativeDeviceEnrollment(signInDev) },
+		} {
+			t.Run("delivered by an older server, "+name, func(t *testing.T) {
+				s := open(t)
+				row := signInRow("h")
+				row.Platform = "android"
+				must(t, s.AddNativeSignInDevice(row))
+				expectReady(t, s, 1, true)
+				must(t, s.DeliverLikeAnOlderServer(signInDev, ring(1)))
+				expectSignIn(t, s, state.NativeSignInNoKeys)
+				expectReady(t, s, 1, false)
+				must(t, clearIt(s))
+				expectSignIn(t, s, state.NativeSignInNone)
+				expectReady(t, s, 2, false)
+			})
+		}
+		t.Run("never back to an older ring", func(t *testing.T) {
 			s := open(t)
-			bring(t, s, state.NativeSignInOwnKeys)
-			must(t, s.ForgetNativeDeviceEnrollment(signInDev))
-			if ok, err := s.ConfirmNativeSignInKeys(signInDev, ring(1), signInCaps); err != nil || ok {
-				t.Fatal("re-opened its own gate", ok, err)
+			bring(t, s, state.NativeSignInNoKeys)
+			for _, step := range []struct {
+				generation uint64
+				ok         bool
+			}{{2, true}, {1, false}, {2, true}} {
+				if ok, err := s.ConfirmNativeSignInKeys(signInDev, ring(step.generation), signInCaps); err != nil || ok != step.ok {
+					t.Fatal(step.generation, ok, err)
+				}
+				expectReady(t, s, 2, true)
 			}
-			expectReady(t, s, 1, false)
 		})
+		t.Run("Android without keys keeps its place when the owner removes a copy", func(t *testing.T) {
+			s := open(t)
+			row := signInRow("h")
+			row.Platform = "android"
+			must(t, s.AddNativeSignInDevice(row))
+			must(t, s.ForgetNativeDeviceEnrollment(signInDev))
+			expectSignIn(t, s, state.NativeSignInNoKeys)
+		})
+		for _, from := range []state.NativeSignInKeys{state.NativeSignInNoKeys, state.NativeSignInOwnKeys} {
+			t.Run("copy removed by the owner", func(t *testing.T) {
+				s := open(t)
+				bring(t, s, from)
+				must(t, s.ForgetNativeDeviceEnrollment(signInDev))
+				if ok, err := s.ConfirmNativeSignInKeys(signInDev, ring(1), signInCaps); err != nil || ok {
+					t.Fatal("re-opened its own gate", ok, err)
+				}
+				expectReady(t, s, 1, false)
+			})
+		}
 		t.Run("beside an unconfirmed paired phone", func(t *testing.T) {
 			s := open(t)
 			bring(t, s, state.NativeSignInNoKeys)
