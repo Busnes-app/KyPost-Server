@@ -220,11 +220,11 @@ func TestMaskedAddressHasNoKeyToLookUp(t *testing.T) {
 	}))
 	t.Cleanup(keyserver.Close)
 	allowLoopbackOutboundForTest(t)
-	was, wkd := keyserverBaseURL, wkdBaseURLOverride
-	t.Cleanup(func() { keyserverBaseURL, wkdBaseURLOverride = was, wkd })
-	keyserverBaseURL, wkdBaseURLOverride = keyserver.URL, keyserver.URL
 	outside := func(address string, code, questions int) {
 		t.Helper()
+		was, wkd := keyserverBaseURL, wkdBaseURLOverride
+		defer func() { keyserverBaseURL, wkdBaseURLOverride = was, wkd }()
+		keyserverBaseURL, wkdBaseURLOverride = keyserver.URL, keyserver.URL
 		asked = 0
 		w := call("GET", "/api/pgp/keyserver/lookup?email="+url.QueryEscape(address), "")
 		if w.Code != code || asked != questions || code != 200 && strings.Contains(w.Body.String(), "KEY") {
