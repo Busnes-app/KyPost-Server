@@ -316,13 +316,18 @@ func runReceivingGateway(args []string, output io.Writer) (result error) {
 		}
 		slog.Info("receiving gateway", "actor", "operator", "task_id", "native-receiving", "action", args[0], "target", id, "result", status, "correlation_id", pin[:min(len(pin), 16)])
 	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ctx, ended, err := guardCommand(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { result = ended(result) }()
 	db, err := receivingMultiStore()
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	now := time.Now()
 	switch args[0] {
 	case "add":
@@ -339,7 +344,7 @@ func runReceivingGateway(args []string, output io.Writer) (result error) {
 }
 
 // runReceivingServeTLS answers MX hosts on a private address until SIGTERM.
-func runReceivingServeTLS(address string) error {
+func runReceivingServeTLS(address string, guard *restoreGuard) error {
 	db, err := receivingMultiStore()
 	if err != nil {
 		return err
@@ -371,6 +376,9 @@ func runReceivingServeTLS(address string) error {
 		return err
 	}
 	defer r.close()
+	if err := awaitRestoreRun(ctx, r.state); err != nil {
+		return err
+	}
 	stopSigner, err := r.startReceiptSigner(ctx)
 	if err != nil {
 		return err
@@ -384,7 +392,8 @@ func runReceivingServeTLS(address string) error {
 		return err
 	}
 	slog.Info("receiving server listening", "actor", "receiving-tls", "task_id", "native-receiving")
-	return serveReceiving(ctx, ln, func(conn net.Conn) { r.serveTLS(conn, db, cert) })
+	ctx, ended := guard.watch(ctx, r.state)
+	return ended(serveReceiving(ctx, ln, func(conn net.Conn) { r.serveTLS(conn, db, cert) }))
 }
 
 // serveTLS authenticates one MX host by its pin, then answers one command under that
