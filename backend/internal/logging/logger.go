@@ -47,6 +47,7 @@ var (
 	_ = kylog.DeclareString("revision")
 	_ = kylog.DeclareString("event_id")
 	_ = kylog.DeclareString("file")
+	_ = kylog.DeclareString("parts")
 	_ = kylog.DeclareString("path")
 	_ = kylog.DeclareString("model")
 	_ = kylog.DeclareString("mode")
