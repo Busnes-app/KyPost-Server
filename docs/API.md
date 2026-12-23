@@ -302,7 +302,7 @@ Single-tenant groups:
 AI agents (MCP):
 
 - `GET /api/agent-tokens` (the signed-in user's AI agent tokens: label, scope `mcp:read` or `mcp:organize`, last use, `revokeAfter`, plus `expiresAt`/`expired` in hosted multi-tenant mode where tokens carry a 90-day absolute cap; never the token)
-- `POST /api/agent-tokens` (step-up: `authSecret` or KySignOn; `{label, scope}`, scope required; returns the token once; 20 per user, 403 for administrators)
+- `POST /api/agent-tokens` (step-up: `authSecret` or KySignOn; `{label, scope}`, scope required; returns the token once; 20 per user, 403 for administrators, 409 when you signed out everywhere at the same moment)
 - `PUT /api/agent-tokens/{id}` (step-up; `{scope}`, changes the access level)
 - `POST /api/agent-tokens/{id}/renew` (step-up; rotates the token secret immediately, resets the 90-day hosted expiry, and returns the new token once)
 - POST, PUT and DELETE above also need the session's CSRF token and refuse a foreign or opaque `Origin` or `Sec-Fetch-Site: cross-site` with 403

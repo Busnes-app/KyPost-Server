@@ -248,6 +248,24 @@ func (s *LifecycleStore) RecordSignOnJTI(issuer, clientID, jti string, expiresAt
 	return fresh, err
 }
 
+// AnyLogout reports whether match holds for a recorded logout. They stay at least as long as
+// a sign-in can take (RecordLogout).
+func (s *LifecycleStore) AnyLogout(match func(LogoutEvent) bool) (bool, error) {
+	var logouts map[string]LogoutEvent
+	if err := s.authority().View(context.Background(), func(r authorityReader) (err error) {
+		logouts, err = r.Logouts()
+		return err
+	}); err != nil {
+		return false, err
+	}
+	for _, ev := range logouts {
+		if match(ev) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // LoggedOut reports whether an accepted logout already covers a login with
 // this identity, so the callback refuses to mint a session for a login the
 // provider ended while the browser was still on its way back.
