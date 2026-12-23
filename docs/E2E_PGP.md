@@ -1648,7 +1648,8 @@ Browser recipient resolution prefers usable pinned v6 certificates and eligible
 same-organization KyPost accounts, preserving both TOFU pins. An account owns an
 address for internal discovery only through its native mailbox or a DKIM
 domain-proven send-as alias, never its self-declared IMAP login; an address two
-accounts prove yields no internal key. `check` and `resolve` take `sign`: a signed
+accounts prove yields no internal key. Masked addresses and shared mailboxes have no
+key of their own to look up, here or over WKD. `check` and `resolve` take `sign`: a signed
 send by a sender without a v6 certificate keeps v4 keys, since a v6 delivery needs
 a v6 signing certificate. Server-custody senders keep their existing v4 resolver. To/Cc are partitioned by actual key version and
 selected encryption algorithm; every Bcc remains alone. Each copy retains identical

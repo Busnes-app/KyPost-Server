@@ -5,12 +5,18 @@ package api
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 func equipPQKey(t *testing.T, s *Server, u users.User, addr, pq string) users.User {
@@ -101,5 +107,112 @@ func TestInternalPQDiscoveryIncludesNativeAliasesAndExtraMailboxes(t *testing.T)
 		if got := askRecipient(t, srv, sender.ID, "check", addr, false); got.HasKey || got.Capability == "pq" {
 			t.Fatalf("disabled extra mailbox address %s still discovered: %+v", addr, got)
 		}
+	}
+}
+
+// sameAsUnknown fails unless both recipient routes answer address exactly as one nobody holds.
+func sameAsUnknown(t *testing.T, s *Server, senderID, address string) {
+	t.Helper()
+	for _, endpoint := range []string{"check", "resolve"} {
+		want := askRecipient(t, s, senderID, endpoint, "nobody@example.test", false)
+		want.Address = address
+		if got := askRecipient(t, s, senderID, endpoint, address, false); got != want {
+			t.Errorf("%s answers %s unlike an unknown address: key %t, capability %q", endpoint, address, got.HasKey || got.PublicKey != "", got.Capability)
+		}
+	}
+}
+
+// A masked address has no key of its own to look up, for a colleague, for its
+// owner or over WKD; the owner's other addresses keep theirs.
+func TestMaskedAddressHasNoKeyToLookUp(t *testing.T) {
+	t.Setenv("SECRET_DIR", t.TempDir())
+	s, owner, call := maskedFixture(t)
+	two := scimUser("native-runtime-two", "runtime-two", true)
+	two["emails"] = []map[string]any{{"value": "two@example.test", "primary": true}}
+	directoryStatus(t, postDirectory(t, s, testSyncKey, "user.created", "masked-two", 1, two))
+	sender := must1(s.users.GetBySSOSubIssuer("https://idp.example", "native-runtime-two"))
+	ownerV6 := testV6Key(t, "one@example.test", true)
+	owner = equipPQKey(t, s, owner, "one@example.test", ownerV6)
+	sender = equipPQKey(t, s, sender, "two@example.test", testV6Key(t, "two@example.test", true))
+	const alias = "sales@example.test"
+	if _, err := s.ssoLifecycle.AddNativeAlias(t.Context(), s.stateDir, owner.ID, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.globalStore.SetSetting(maskedDomainsSetting, "example.test"); err != nil {
+		t.Fatal(err)
+	}
+	var m config.MaskedAddress
+	if w := call("POST", "/api/addresses/masked", `{"domain":"example.test"}`); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &m) != nil {
+		t.Fatal("masked create", w.Code, w.Body)
+	}
+	lookups := func() {
+		t.Helper()
+		for _, asker := range []string{sender.ID, owner.ID} {
+			for _, address := range []string{m.Address, strings.ToUpper(m.Address), strings.Replace(m.Address, "@", "+tag@", 1)} {
+				sameAsUnknown(t, s, asker, address)
+			}
+			for _, address := range []string{"one@example.test", alias} {
+				if got := askRecipient(t, s, asker, "resolve", address, false); got.PublicKey != ownerV6 {
+					t.Errorf("%s lost its key: %+v", address, got)
+				}
+			}
+		}
+	}
+	lookups()
+	for _, state := range []string{"paused", "active"} {
+		if w := call("PUT", "/api/addresses/masked/"+m.Address, `{"state":"`+state+`"}`); w.Code != 200 {
+			t.Fatal(state, w.Code, w.Body)
+		}
+		lookups()
+	}
+
+	store := must1(s.wkdPublishStore())
+	must1(store.Create("example.test"))
+	if err := store.SetVerified("example.test", true, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for address, want := range map[string]int{alias: http.StatusOK, m.Address: http.StatusNotFound} {
+		seedVerifiedSendAs(t, s, owner.ID, address)
+		local, _, _ := strings.Cut(address, "@")
+		if w := doRaw(t, s, "GET", "/.well-known/openpgpkey/example.test/hu/"+wkdHashLocalPart(local), "", nil); w.Code != want {
+			t.Errorf("WKD answers %s with %d, want %d", address, w.Code, want)
+		}
+	}
+
+	// Which addresses are masked is unknown now: none of the owner's aliases answers.
+	if err := vol.OpenDocument(s.userSettingsPath(owner.ID)).Write([]byte("maskedAddresses: {")); err != nil {
+		t.Fatal(err)
+	}
+	for _, address := range []string{alias, m.Address} {
+		sameAsUnknown(t, s, sender.ID, address)
+		local, _, _ := strings.Cut(address, "@")
+		if w := doRaw(t, s, "GET", "/.well-known/openpgpkey/example.test/hu/"+wkdHashLocalPart(local), "", nil); w.Code != http.StatusNotFound {
+			t.Errorf("WKD answers %s with %d while the settings can't be read", address, w.Code)
+		}
+	}
+}
+
+// Mail to a shared mailbox is encrypted to all its members when it arrives, so
+// its address has no single key to look up. Without members it is its owner's.
+func TestSharedMailboxHasNoKeyToLookUp(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	s := fx.srv
+	ownerV6 := testV6Key(t, "owner@example.test", true)
+	equipPQKey(t, s, must1(s.users.Get(fx.a.ID)), "owner@example.test", ownerV6)
+	sender := equipPQKey(t, s, must1(s.users.Get(fx.other.ID)), "sender@example.test", testV6Key(t, "sender@example.test", true))
+	a, _, err := s.nativeMailboxAssignment(t.Context(), fx.a.ID, fx.a.extra)
+	check(fx, err)
+	lookup := func() resolvedKey {
+		t.Helper()
+		rk, _, err := s.localPQRecipient(sender, a.Address, &keyResolver{store: must1(s.userContactsStore(sender.ID)), preferV6: true})
+		check(fx, err)
+		return rk
+	}
+	if rk := lookup(); rk.Armored != ownerV6 {
+		t.Fatalf("an extra mailbox without members lost its key: %+v", rk)
+	}
+	check(fx, tenancy.SetMailboxMembers(t.Context(), s.tenancy, fx.a.extra, []string{fx.other.ID}))
+	if rk := lookup(); rk != (resolvedKey{}) {
+		t.Fatalf("a shared mailbox has a key: tier %q, fingerprint %s", rk.Tier, rk.Fingerprint)
 	}
 }

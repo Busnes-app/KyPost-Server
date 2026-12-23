@@ -5,9 +5,13 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/ProtonMail/gopenpgp/v3/crypto"
 )
@@ -221,7 +225,8 @@ func (s *Server) internalPQIndexFor(sender users.User, resolver *keyResolver) (*
 
 // provenAddresses are the addresses that stand for this account to other
 // accounts: for native accounts, all active addresses across the primary
-// mailbox and active prepared extra mailboxes; otherwise, DKIM domain-proven
+// mailbox and active prepared extra mailboxes, except masked addresses and
+// shared mailboxes, which have no key of their own; otherwise, DKIM domain-proven
 // send-as aliases. The IMAP login and code-confirmed aliases are self-declared
 // and never count.
 func (s *Server) provenAddresses(userID string) ([]string, error) {
@@ -236,12 +241,28 @@ func (s *Server) provenAddresses(userID string) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
+			var settings config.UserSettings
+			// Most accounts have only their primary address and cost no settings read.
+			if slices.ContainsFunc(all, func(m sso.NativeMailbox) bool { return m.ID == userID && len(m.Addresses) > 1 }) {
+				if settings, err = config.LoadUserSettings(s.userSettingsPath(userID)); err != nil {
+					return nil, err
+				}
+			}
 			for _, m := range all {
 				if m.User != userID || (m.Kind == "extra" && (m.State != "active" || !m.Prepared)) {
 					continue
 				}
+				if m.Kind == "extra" && s.multiTenant() {
+					members, err := tenancy.MailboxMembers(context.Background(), s.tenancy, m.ID)
+					if err != nil {
+						return nil, err
+					}
+					if len(members) > 0 {
+						continue
+					}
+				}
 				for _, x := range m.Addresses {
-					if x.State == "active" {
+					if _, masked := settings.Masked(x.Address); x.State == "active" && !masked {
 						out = append(out, strings.TrimSpace(x.Address))
 					}
 				}
