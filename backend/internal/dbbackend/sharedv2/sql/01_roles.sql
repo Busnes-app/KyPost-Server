@@ -55,6 +55,8 @@ ALTER ROLE kypost SET transaction_timeout = '60s';
 -- transaction, so this role has no transaction_timeout.
 ALTER ROLE kypost_system SET idle_in_transaction_session_timeout = '30s';
 ALTER ROLE kypost_system SET statement_timeout = '60s';
+-- One mailbox is erased in one statement, however large it is.
+ALTER ROLE kypost_purge SET idle_in_transaction_session_timeout = '30s';
 -- A slow statement is logged without its values: they hold addresses, token hashes and
 -- the proofs of the resolvers (08_fixed.sql). Only a superuser may change this.
 ALTER ROLE kypost SET log_parameter_max_length = 0;

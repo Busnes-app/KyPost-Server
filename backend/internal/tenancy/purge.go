@@ -14,6 +14,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
 )
 
@@ -119,7 +120,11 @@ func ReadPurgeStatus(ctx context.Context, db *sql.DB, scope PurgeScope) (PurgeSt
 
 // LivePurges lists the purges not yet marked done.
 func LivePurges(ctx context.Context, db *sql.DB) ([]PurgeScope, error) {
-	rows, err := db.QueryContext(ctx, `SELECT org_id, subject FROM org_purges WHERE done_at IS NULL ORDER BY org_id, subject`)
+	return purgeScopes(ctx, db, `SELECT org_id, subject FROM org_purges WHERE done_at IS NULL ORDER BY org_id, subject`)
+}
+
+func purgeScopes(ctx context.Context, db *sql.DB, query string, args ...any) ([]PurgeScope, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -133,6 +138,33 @@ func LivePurges(ctx context.Context, db *sql.DB) ([]PurgeScope, error) {
 		out = append(out, s)
 	}
 	return out, rows.Err()
+}
+
+// The states of a purge on the shared_v2 layout, in their order (sys_advance_purge).
+const (
+	AdmissionBlocked = "admission_blocked"
+	RowsRemoved      = "db_rows_removed"
+	ObjectsDeleted   = "s3_objects_deleted"
+	BackupsExpired   = "backups_expired"
+)
+
+// SharedPurge is how far scope's purge got there: the runner's last finished step, the
+// erased storage, and the hash of the signed order, nil while there is none.
+type SharedPurge struct {
+	Step  int
+	State string
+	Order []byte
+}
+
+func ReadSharedPurge(ctx context.Context, db *sql.DB, scope PurgeScope) (p SharedPurge, err error) {
+	err = db.QueryRowContext(ctx, `SELECT step, state, auth_order_hash FROM org_purges WHERE org_id = ? AND subject = ?`, scope.Org, scope.Subject).Scan(&p.Step, &p.State, &p.Order)
+	return p, err
+}
+
+// ExpiredPurges lists the finished purges of the shared_v2 layout whose backups have expired
+// since. The last state says so.
+func ExpiredPurges(ctx context.Context, db *sql.DB, now time.Time) ([]PurgeScope, error) {
+	return purgeScopes(ctx, db, `SELECT org_id, subject FROM org_purges WHERE done_at IS NOT NULL AND state = ? AND storage_erasure_due_at < ? ORDER BY org_id, subject`, ObjectsDeleted, now.Unix())
 }
 
 // PurgeLive is nil while scope has a row not yet marked done: the key of the ledger's
@@ -189,8 +221,13 @@ func FinishPurge(ctx context.Context, db *sql.DB, scope PurgeScope, now, storage
  ON CONFLICT DO NOTHING`, now.Unix(), scope.Org, scope.Subject); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM org_purge_members WHERE org_id = ? AND subject = ?`, scope.Org, scope.Subject); err != nil {
+	// The shared_v2 layout keeps a signed purge's entries: they keep the erased IDs out.
+	if shared, err := dbbackend.ServesShared(ctx); err != nil {
 		return err
+	} else if !shared {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM org_purge_members WHERE org_id = ? AND subject = ?`, scope.Org, scope.Subject); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

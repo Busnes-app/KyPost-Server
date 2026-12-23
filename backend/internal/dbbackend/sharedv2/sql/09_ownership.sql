@@ -119,9 +119,15 @@ GRANT SELECT (arrived), DELETE ON kypost_ingress.forward_receipts TO kypost_sysf
 -- The dispatch resolvers (#17, #18) read only the columns that map a key to
 -- its owner.
 GRANT USAGE ON SCHEMA kypost_native_authority TO kypost_sysfn;
-GRANT SELECT (address, mailbox, state) ON kypost_native_authority.addresses TO kypost_sysfn;
-GRANT SELECT (id, issuer, subject, state) ON kypost_native_authority.mailboxes TO kypost_sysfn;
-GRANT SELECT (key, value) ON kypost_native_authority.meta TO kypost_sysfn;
+GRANT SELECT (address, mailbox, state), DELETE ON kypost_native_authority.addresses TO kypost_sysfn;
+GRANT SELECT (id, issuer, subject, state, kind), UPDATE (state), DELETE ON kypost_native_authority.mailboxes TO kypost_sysfn;
+GRANT SELECT (key, value), DELETE ON kypost_native_authority.meta TO kypost_sysfn;
+-- sys_purge_ledger scrubs the rest of a person's ledger rows.
+GRANT SELECT (address, mailbox), DELETE ON kypost_native_authority.address_history TO kypost_sysfn;
+GRANT SELECT (address), DELETE ON kypost_native_authority.routes_pending TO kypost_sysfn;
+GRANT SELECT (issuer, subject), DELETE ON kypost_native_authority.directory_primary_emails TO kypost_sysfn;
+GRANT SELECT (issuer, subject), UPDATE (desired_active) ON kypost_native_authority.accounts TO kypost_sysfn;
+GRANT SELECT (issuer, subject), UPDATE (resource, active) ON kypost_native_authority.directory TO kypost_sysfn;
 GRANT SELECT (message_id, user_id) ON kypost_state.ses_messages TO kypost_sysfn;
 GRANT SELECT (message_id, canonical_id) ON kypost_state.ses_message_aliases TO kypost_sysfn;
 
@@ -162,8 +168,9 @@ GRANT EXECUTE ON FUNCTION
     kypost_tenancy.sys_authorize_purge(BYTEA, SMALLINT, BYTEA, BYTEA),
     kypost_mail.sys_purge_mailbox(TEXT, TEXT),
     kypost_user_state.sys_purge_scope(TEXT, TEXT),
+    kypost_native_authority.sys_purge_ledger(TEXT, TEXT, TEXT[]),
     kypost_tenancy.sys_advance_purge(TEXT, TEXT, TEXT)
 TO kypost_purge;
 -- An erasure's request names the database it is for.
-GRANT USAGE ON SCHEMA kypost_rls TO kypost_purge;
+GRANT USAGE ON SCHEMA kypost_rls, kypost_native_authority TO kypost_purge;
 GRANT SELECT ON kypost_rls.database_id TO kypost_purge;

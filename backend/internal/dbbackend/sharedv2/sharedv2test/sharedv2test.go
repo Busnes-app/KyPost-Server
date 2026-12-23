@@ -8,6 +8,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -151,14 +153,23 @@ func (e *Env) Mount(t testing.TB) {
 	t.Cleanup(release)
 	for root, dir := range map[string]string{"state": stateDir, "config": configDir} {
 		table, err := vol.NewTable(db, root, vol.TableOptions{MasterKey: bytes.Repeat([]byte{7}, 32),
+			Owner: func(_ context.Context, path string, body []byte) (string, error) { // as app's table
+				kind, rest, _ := strings.Cut(path, "/")
+				if kind == "pickup" {
+					var record struct{ SenderUserID string }
+					err := json.Unmarshal(body, &record)
+					return record.SenderUserID, err
+				}
+				id, _, _ := strings.Cut(rest, "/")
+				a, found, err := sso.NewLifecycleStore(configDir).NativeMailboxAssignment(id)
+				if kind != "mailboxes" || err != nil || !found {
+					return "", errors.Join(vol.ErrPath, err)
+				}
+				return a.UserID(), nil
+			},
 			Org: func(ctx context.Context, id string) (org string, err error) {
 				err = db.QueryRowContext(ctx, `SELECT convert_from(record, 'UTF8')::jsonb->>'orgId' FROM accounts WHERE id = ?`, id).Scan(&org)
 				return org, err
-			},
-			Owner: func(_ context.Context, path string, _ []byte) (string, error) {
-				id, _, _ := strings.Cut(strings.TrimPrefix(path, "mailboxes/"), "/")
-				a, _, err := sso.NewLifecycleStore(configDir).NativeMailboxAssignment(id)
-				return a.UserID(), err
 			}})
 		if err != nil {
 			t.Fatal(err)

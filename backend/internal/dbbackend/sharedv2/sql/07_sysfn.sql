@@ -552,6 +552,69 @@ BEGIN
 END
 $fn$;
 
+-- #9a: erases what the ledger has on a signed purge's mailboxes and people: the
+-- addresses, their history and routes, extra mailboxes and hand-overs. The caller
+-- names the addresses it has tombstoned; one that is missing there would be free
+-- for somebody else, so nothing is erased then. An address that has passed to
+-- another mailbox stays that mailbox's, and only the history here goes. A primary
+-- mailbox stays as a disabled marker, and a person's rows as the revision fence,
+-- without personal data.
+CREATE OR REPLACE FUNCTION kypost_native_authority.sys_purge_ledger(p_org_id TEXT, p_subject TEXT, p_tombstoned TEXT[])
+RETURNS BIGINT
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_mailboxes TEXT[];
+    v_addresses TEXT[];
+    v_rows      BIGINT := 0;
+    v_n         BIGINT;
+BEGIN
+    PERFORM 1 FROM kypost_tenancy.org_purges AS p
+    WHERE p.org_id = p_org_id AND p.subject = p_subject AND p.auth_order_hash IS NOT NULL
+    FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'no authorized purge for this scope' USING ERRCODE = '42501';
+    END IF;
+    SELECT pg_catalog.array_agg(m.id) INTO v_mailboxes FROM kypost_tenancy.org_purge_members AS m
+    WHERE m.org_id = p_org_id AND m.subject = p_subject AND m.kind = 'mailbox';
+    SELECT COALESCE(pg_catalog.array_agg(a.address), '{}') INTO v_addresses
+    FROM kypost_native_authority.addresses AS a WHERE a.mailbox = ANY (v_mailboxes);
+    IF NOT v_addresses <@ COALESCE(p_tombstoned, '{}') THEN
+        RAISE EXCEPTION 'an address of this purge has no tombstone' USING ERRCODE = '55000';
+    END IF;
+    DELETE FROM kypost_native_authority.address_history WHERE address = ANY (v_addresses) OR mailbox = ANY (v_mailboxes);
+    GET DIAGNOSTICS v_n = ROW_COUNT; v_rows := v_rows + v_n;
+    DELETE FROM kypost_native_authority.addresses WHERE address = ANY (v_addresses);
+    GET DIAGNOSTICS v_n = ROW_COUNT; v_rows := v_rows + v_n;
+    DELETE FROM kypost_native_authority.routes_pending WHERE address = ANY (v_addresses);
+    GET DIAGNOSTICS v_n = ROW_COUNT; v_rows := v_rows + v_n;
+    DELETE FROM kypost_native_authority.mailboxes WHERE id = ANY (v_mailboxes) AND kind = 'extra';
+    GET DIAGNOSTICS v_n = ROW_COUNT; v_rows := v_rows + v_n;
+    UPDATE kypost_native_authority.mailboxes SET state = 'disabled' WHERE id = ANY (v_mailboxes) AND state <> 'disabled';
+    DELETE FROM kypost_native_authority.meta WHERE key IN (SELECT x.prefix || u.id
+        FROM pg_catalog.unnest(v_mailboxes) AS u(id), (VALUES ('handover:'), ('kept:'), ('passed:')) AS x(prefix));
+    UPDATE kypost_native_authority.accounts AS a SET desired_active = 0
+    FROM kypost_tenancy.org_purge_members AS m
+    WHERE m.org_id = p_org_id AND m.subject = p_subject AND m.kind = 'subject' AND a.issuer = m.issuer AND a.subject = m.id;
+    UPDATE kypost_native_authority.directory AS d SET resource = NULL, active = 0
+    FROM kypost_tenancy.org_purge_members AS m
+    WHERE m.org_id = p_org_id AND m.subject = p_subject AND m.kind = 'subject' AND d.issuer = m.issuer AND d.subject = m.id;
+    DELETE FROM kypost_native_authority.directory_primary_emails AS e
+    USING kypost_tenancy.org_purge_members AS m
+    WHERE m.org_id = p_org_id AND m.subject = p_subject AND m.kind = 'subject' AND e.issuer = m.issuer AND e.subject = m.id;
+    GET DIAGNOSTICS v_n = ROW_COUNT; v_rows := v_rows + v_n;
+    RETURN v_rows;
+END
+$fn$;
+-- The ledger's rows are never deleted but by that function.
+CREATE OR REPLACE TRIGGER mailboxes_no_delete BEFORE DELETE ON kypost_native_authority.mailboxes
+    FOR EACH ROW WHEN (current_user <> 'kypost_sysfn') EXECUTE FUNCTION kypost_native_authority.authority_abort('native authority rows are never deleted');
+CREATE OR REPLACE TRIGGER addresses_no_delete BEFORE DELETE ON kypost_native_authority.addresses
+    FOR EACH ROW WHEN (current_user <> 'kypost_sysfn') EXECUTE FUNCTION kypost_native_authority.authority_abort('native authority rows are never deleted');
+CREATE OR REPLACE TRIGGER address_history_no_delete BEFORE DELETE ON kypost_native_authority.address_history
+    FOR EACH ROW WHEN (current_user <> 'kypost_sysfn') EXECUTE FUNCTION kypost_native_authority.authority_abort('native authority rows are never deleted');
+
 -- #9b: moves a signed purge to its next state, and only if that is true as far
 -- as the database can see:
 --   db_rows_removed     no table of kypost_mail or kypost_user_state has a row

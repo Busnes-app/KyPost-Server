@@ -122,6 +122,7 @@ kypost_native_authority.meta SELECT, INSERT, UPDATE, DELETE
 	sso.authorityExists
 	sso.authorityTablesV3
 	sso.mailOnlyState
+	sso.sqliteTx.bumpChange
 	sso.sqliteTx.flush
 	sso.sqliteTx.readMeta
 	sso.subjectQuery
@@ -542,6 +543,7 @@ kypost_tenancy.mailbox_members SELECT, INSERT, UPDATE, DELETE
 kypost_tenancy.org_purges SELECT, INSERT (org_id, subject, step, started_at), UPDATE (step, done_at, storage_erasure_due_at)
 	tenancy.BindUserAccount
 	tenancy.DeletedOrgsToPurge
+	tenancy.ExpiredPurges
 	tenancy.ExtendPurge
 	tenancy.FinishPurge
 	tenancy.HandOverMembers
@@ -551,6 +553,7 @@ kypost_tenancy.org_purges SELECT, INSERT (org_id, subject, step, started_at), UP
 	tenancy.PurgeStep
 	tenancy.Purged
 	tenancy.ReadPurgeStatus
+	tenancy.ReadSharedPurge
 	tenancy.StartPurge
 	tenancy.forgetRestored
 kypost_tenancy.org_purge_members SELECT, INSERT, DELETE

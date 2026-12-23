@@ -83,7 +83,7 @@ var restoredTables = map[string]struct{ fenced, kept []string }{
 		kept: []string{"decisions", "deferrals", "ooo_messages", "ooo_senders", "processed", "pull_notifications", "scope_meta", "snoozes",
 			"sorter_corrections", "sorter_predictions"},
 	},
-	"kypost_rls": {kept: []string{"purge_nonces", "purge_verify_keys", "scope_keys"}},
+	"kypost_rls": {fenced: []string{"database_id"}, kept: []string{"purge_nonces", "purge_verify_keys", "scope_keys"}},
 }
 
 // sharedSchemas are the schemas of the shared_v2 layout that are no store.
@@ -541,6 +541,11 @@ func (r *RestoredDatabase) Fence(ctx context.Context, alone func(context.Context
 			return r.Users.ClearRestoredCredentials(ctx)
 		}},
 		{"organisations", func() error {
+			if r.shared {
+				if err := dbbackend.ReplaceDatabaseID(ctx); err != nil {
+					return err
+				}
+			}
 			return r.each(tenancy.Kind, func(_ dbbackend.Store, db *sql.DB) error { return tenancy.ForgetRestored(ctx, db) })
 		}},
 		// createdAt precedes the token fence, whose cutoff is then later by construction (P7).

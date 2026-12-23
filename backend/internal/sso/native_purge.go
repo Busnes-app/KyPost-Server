@@ -102,7 +102,10 @@ func ownerMailboxes(t *sqliteTx, owners []PurgeOwner) ([]string, error) {
 //     without its primary address); primary mailboxes stay as disabled tombstones;
 //   - accounts stay inactive; directory rows stay as the revision fence, inactive and
 //     without their resource; primary-email rows are deleted.
-func (s *LifecycleStore) PurgeNative(ctx context.Context, owners []PurgeOwner, live func() error, tomb func([]string) error) error {
+//
+// On the shared_v2 layout only a signed purge may delete ledger rows, so there erase does all
+// of that (sys_purge_ledger, over its own connection); elsewhere it is nil.
+func (s *LifecycleStore) PurgeNative(ctx context.Context, owners []PurgeOwner, live func() error, tomb, erase func([]string) error) error {
 	return s.v3(ctx, true, func(t *sqliteTx) error {
 		if err := live(); err != nil {
 			return err
@@ -131,6 +134,12 @@ func (s *LifecycleStore) PurgeNative(ctx context.Context, owners []PurgeOwner, l
 		exec := func(q string, args ...any) error {
 			_, err := t.c.ExecContext(ctx, q, args...)
 			return err
+		}
+		if erase != nil {
+			if err := erase(addresses); err != nil {
+				return err
+			}
+			return t.bumpChange()
 		}
 		for _, name := range purgeTriggers {
 			q := "DROP TRIGGER " + name
@@ -179,13 +188,17 @@ func (s *LifecycleStore) PurgeNative(ctx context.Context, owners []PurgeOwner, l
 				return err
 			}
 		}
-		// The Cloudflare routing table republishes on this mark.
-		n, err := t.Change()
-		if err != nil {
-			return err
-		}
-		return exec("UPDATE meta SET value = ? WHERE key = 'change'", strconv.FormatInt(n+1, 10))
+		return t.bumpChange()
 	})
+}
+
+// bumpChange makes the Cloudflare routing table republish.
+func (t *sqliteTx) bumpChange() error {
+	n, err := t.Change()
+	if err == nil {
+		_, err = t.c.ExecContext(t.ctx, "UPDATE meta SET value = ? WHERE key = 'change'", strconv.FormatInt(n+1, 10))
+	}
+	return err
 }
 
 // NativePurgeLeft counts what PurgeNative should have removed and did not, for the owners

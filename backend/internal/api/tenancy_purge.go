@@ -78,7 +78,7 @@ func (s *Server) runPurges(ctx context.Context, now time.Time) error {
 		return errors.Join(append(errs, err)...)
 	}
 	for _, scope := range live {
-		if err := s.purge(ctx, scope); err != nil {
+		if err := s.purge(ctx, scope); err != nil && !errors.Is(err, errPurgeShared) {
 			errs = append(errs, err)
 		}
 	}
@@ -116,7 +116,16 @@ func (s *Server) handlePurgeStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if shared && status.DoneAt == nil {
-		status.WaitingFor = "erasure_order" // errPurgeShared
+		at, err := tenancy.ReadSharedPurge(r.Context(), s.tenancy, tenancy.PurgeScope{Org: org, Subject: query.Get("subject")})
+		switch {
+		case err != nil:
+			writeUnavailable(w)
+			return
+		case at.Order == nil:
+			status.WaitingFor = "erasure_order"
+		case at.State != tenancy.ObjectsDeleted:
+			status.WaitingFor = "storage_erasure"
+		}
 	}
 	writeJSON(w, http.StatusOK, status)
 }
@@ -323,14 +332,18 @@ func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope) error 
 			return fmt.Errorf("%w (%s: %d)", errPurgeLeft, check, n)
 		}
 	}
-	scopeName := "org"
-	if scope.Subject != "" {
-		scopeName = "member"
-	}
 	doneAt := time.Now().UTC().Truncate(time.Second)
-	details := map[string]any{
-		"scope": scopeName, "accounts": len(snap.Users), "mailboxes": len(snap.Mailboxes), "subjects": len(snap.Subjects),
+	var order []byte
+	if shared, err := dbbackend.ServesShared(ctx); err != nil {
+		return err
+	} else if shared {
+		at, err := tenancy.ReadSharedPurge(ctx, s.tenancy, scope)
+		if err != nil {
+			return err
+		}
+		order = at.Order
 	}
+	details := purgeDetails(scope, snap, order, nil)
 	var storageErasureDueAt time.Time
 	if s.objects != nil {
 		days, err := config.ObjectVersionDays()
@@ -483,16 +496,22 @@ func purgeDirs(configDir, stateDir string, users, mailboxes []string) ([]string,
 	return slices.Compact(dirs), nil
 }
 
-// errPurgeShared keeps a purge recorded and owed: its access is ended (steps 1 and 2), its
-// storage is not touched yet.
-var errPurgeShared = errors.New("erasing mail on the shared_v2 layout needs its signed purge order, which this version does not send yet")
+// errPurgeShared is a purge that waits for the daemon's part (Eraser): its access is ended
+// (steps 1 and 2), its storage is not all gone.
+var errPurgeShared = errors.New("the daemon has not erased this purge's storage yet")
 
 // Step 3: storage, then the users' pickup records.
 func (s *Server) purgeStorage(ctx context.Context, scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot) error {
 	if shared, err := dbbackend.ServesShared(ctx); err != nil {
 		return err
 	} else if shared {
-		return errPurgeShared
+		at, err := tenancy.ReadSharedPurge(ctx, s.tenancy, scope)
+		if err != nil {
+			return err
+		}
+		if at.State != tenancy.ObjectsDeleted {
+			return errPurgeShared
+		}
 	}
 	// Removing accounts first closes the same-database owner guard. A paused D
 	// writer cannot recreate a document or org key after the following deletes.
@@ -506,7 +525,7 @@ func (s *Server) purgeStorage(ctx context.Context, scope tenancy.PurgeScope, sna
 		return err
 	}
 	// Purge hides current objects now; only the bucket lifecycle expires older versions.
-	for _, prefix := range s.objectPrefixes(scope, snap) {
+	for _, prefix := range purgeObjectPrefixes(s.objects, s.cells, scope, snap) {
 		if err := s.objects.RemoveAll(ctx, prefix); err != nil {
 			return err
 		}
@@ -535,6 +554,10 @@ func (s *Server) purgeStorage(ctx context.Context, scope tenancy.PurgeScope, sna
 // batches would be the upgrade if that ever runs short.
 func PurgeStorage(ctx context.Context, configDir, stateDir string, userIDs, mailboxes []string) error {
 	dirs, err := purgeDirs(configDir, stateDir, userIDs, mailboxes)
+	if err != nil {
+		return err
+	}
+	shared, err := dbbackend.ServesShared(ctx)
 	if err != nil {
 		return err
 	}
@@ -571,7 +594,9 @@ func PurgeStorage(ctx context.Context, configDir, stateDir string, userIDs, mail
 	}
 	for _, dir := range dirs {
 		if dbbackend.Postgres() {
-			if users.TableMode(configDir) {
+			if shared {
+				// No store of its own: the signed purge's entries keep the ID out for good.
+			} else if users.TableMode(configDir) {
 				if err := dbbackend.TombstoneDir(ctx, dir); err != nil {
 					return err
 				}
@@ -595,21 +620,25 @@ func PurgeStorage(ctx context.Context, configDir, stateDir string, userIDs, mail
 
 // Step 4: tombstone every address, then scrub the ledger under the named trigger
 // exception, then drop the tombstoned addresses from the receiving tombstones. It looks for
-// those it adds to only, or reads every receiving tombstone if only is nil.
+// those it adds to only, or reads every receiving tombstone if only is nil. On the shared_v2
+// layout the daemon did the ledger's part (Eraser.eraseLedger), so only is nil from here on.
 func (s *Server) purgeLedger(ctx context.Context, scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot, key []byte, only []string) ([]string, error) {
-	if len(snap.Subjects) > 0 {
+	shared, err := dbbackend.ServesShared(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if shared {
+		only = nil
+	}
+	if len(snap.Subjects) > 0 && !shared {
 		err := s.ssoLifecycle.PurgeNative(ctx, purgeOwners(snap.Subjects),
 			func() error { return tenancy.PurgeLive(ctx, s.tenancy, scope) },
 			func(addresses []string) error {
 				if only != nil { // added, not set: a repeated transaction may find none left
 					only = append(only, addresses...)
 				}
-				hashes := make([]string, len(addresses))
-				for i, a := range addresses {
-					hashes[i] = tenancy.Tombstone(key, a)
-				}
-				return tenancy.AddTombstones(ctx, s.tenancy, hashes)
-			})
+				return tombstoneAddresses(ctx, s.tenancy, key, addresses)
+			}, nil)
 		if err != nil && !errors.Is(err, sso.ErrNoNativeLedger) {
 			return nil, err
 		}
@@ -638,6 +667,14 @@ func (s *Server) tombstoned(ctx context.Context, key []byte) (func(address strin
 	}, nil
 }
 
+func tombstoneAddresses(ctx context.Context, db *sql.DB, key []byte, addresses []string) error {
+	hashes := make([]string, len(addresses))
+	for i, a := range addresses {
+		hashes[i] = tenancy.Tombstone(key, a)
+	}
+	return tenancy.AddTombstones(ctx, db, hashes)
+}
+
 // Step 5: the users' memberships and root-store rows (and an org's SES breaker), their
 // users.json records, then their user_orgs rows.
 func (s *Server) purgeRoot(ctx context.Context, scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot) error {
@@ -662,19 +699,19 @@ func (s *Server) purgeRoot(ctx context.Context, scope tenancy.PurgeScope, snap t
 // derived store of the classification to one of them.
 var purgeChecks = []string{"users.json", "user_orgs", "root-state", "directories", "schemas", "pickup", "ingress", "ledger", "documents", "doc_keys", "objects", "shared_reads"}
 
-// objectPrefixes selects the whole org or only the snapshot's mailboxes in each served cell.
-func (s *Server) objectPrefixes(scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot) []string {
-	if s.objects == nil {
+// purgeObjectPrefixes selects the whole org or only the snapshot's mailboxes in each served cell.
+func purgeObjectPrefixes(objects *vol.Object, cells []string, scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot) []string {
+	if objects == nil {
 		return nil
 	}
 	var prefixes []string
-	for _, cell := range s.cells {
+	for _, cell := range cells {
 		if scope.Subject == "" {
-			prefixes = append(prefixes, s.objects.BodyPrefix(cell, scope.Org))
+			prefixes = append(prefixes, objects.BodyPrefix(cell, scope.Org))
 			continue
 		}
 		for _, mailbox := range snap.Mailboxes {
-			prefixes = append(prefixes, s.objects.BodyPrefix(cell, scope.Org, mailbox))
+			prefixes = append(prefixes, objects.BodyPrefix(cell, scope.Org, mailbox))
 		}
 	}
 	return prefixes
@@ -722,7 +759,7 @@ func (s *Server) purgeLeft(ctx context.Context, snap tenancy.PurgeSnapshot, addr
 			n, err := s.readsLeft(ctx, scope.Org, snap.Users)
 			note("shared_reads", n, err)
 		}
-		for _, prefix := range s.objectPrefixes(scope, snap) {
+		for _, prefix := range purgeObjectPrefixes(s.objects, s.cells, scope, snap) {
 			keys, err := s.objects.List(ctx, prefix)
 			note("objects", len(keys), err)
 		}
@@ -743,7 +780,10 @@ func (s *Server) purgeLeft(ctx context.Context, snap tenancy.PurgeSnapshot, addr
 			note("directories", 0, err)
 		}
 	}
-	if dbbackend.Postgres() {
+	// On the shared_v2 layout sys_advance_purge counted the mail and the state instead.
+	if shared, err := dbbackend.ServesShared(ctx); err != nil {
+		note("schemas", 0, err)
+	} else if dbbackend.Postgres() && !shared {
 		stores, err := dbbackend.Stores(ctx)
 		note("schemas", 0, err)
 		if users.TableMode(s.configDir) {

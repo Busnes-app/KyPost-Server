@@ -1,0 +1,203 @@
+package api
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol/objecttest"
+)
+
+// sharedErasure is the purge fixture on the shared_v2 layout and the two halves that erase
+// there: the runner as kypost_system, and the daemon as kypost_purge with KyIdentity's orders.
+type sharedErasure struct {
+	*purgeFixture
+	e       *sharedv2test.Env
+	daemon  *Eraser
+	refuse  bool // KyIdentity does not sign
+	change  func(*sharedv2test.PurgeOrder)
+	audited []string
+}
+
+func newSharedErasure(t *testing.T) *sharedErasure {
+	t.Helper()
+	x := &sharedErasure{e: sharedv2test.Setup(t)}
+	x.e.Serve(t)
+	x.e.Mount(t)
+	t.Setenv("KYPOST_STAFF_ORG_ID", staffOrg)
+	t.Setenv(dbbackend.EnvPurgeURL, x.e.RoleURL("kypost_purge"))
+	t.Cleanup(mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
+		return raw, nil, func() {}, nil
+	}))
+	x.purgeFixture = newPurgeFixture(t)
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id, secret, _ := r.BasicAuth()
+		var req purgeRequest
+		if r.URL.Path != "/api/suite/purge-orders" || r.Method != http.MethodPost || id != "kypost" || secret != "a secret" || json.NewDecoder(r.Body).Decode(&req) != nil {
+			t.Errorf("a request %s %s by %q", r.Method, r.URL.Path, id)
+		}
+		if x.refuse {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":"not_erased"}`))
+			return
+		}
+		o := sharedv2test.PurgeOrder{Kind: "org", OrgID: req.OrgID, Issuer: req.Issuer, Subject: req.Subject, Database: req.Database, Cell: "testcell", Nonce: rand.Text(), IssuedAt: time.Now().Unix()}.Covering(string(req.List))
+		if req.Subject != "" {
+			o.Kind = "member"
+		}
+		if x.change != nil {
+			x.change(&o)
+		}
+		ed, slh := sharedv2test.Authority().Sign(o.Bytes())
+		_ = json.NewEncoder(w).Encode(purgeOrder{Order: o.Bytes(), KeyID: 1, Ed25519: ed, SLHDSA: slh})
+	}))
+	t.Cleanup(idp.Close)
+	settings := sso.NewStore(t.TempDir())
+	check(x.orgFixture, settings.Save(sso.SSOSettings{Enabled: true, IssuerURL: idp.URL, ClientID: "kypost", ClientSecret: "a secret"}))
+	x.daemon = &Eraser{DB: x.db, SSO: settings, Ledger: sso.NewLifecycleStore(x.srv.configDir), Logger: x.srv.logger,
+		Audit: func(action, _, target, outcome string, details map[string]any) error {
+			x.audited = append(x.audited, fmt.Sprint(action, " ", target, " ", outcome, " ", details))
+			return nil
+		}}
+	return x
+}
+
+// erase is one pass of each half, as every minute.
+func (x *sharedErasure) erase(ctx context.Context) error {
+	x.daemon.Objects, x.daemon.Cells = x.srv.objects, x.srv.cells
+	if err := x.srv.runPurges(ctx, time.Now()); err != nil {
+		return fmt.Errorf("the runner: %w", err)
+	}
+	return x.daemon.pass(ctx, time.Now())
+}
+
+func (x *sharedErasure) rows(org string) int64 {
+	return x.e.Int(x.t, `SELECT (SELECT count(*) FROM kypost_mail.messages WHERE org_id = $1) + (SELECT count(*) FROM kypost_user_state.scopes WHERE org_id = $1)`, org)
+}
+
+func TestSharedMemberErasure(t *testing.T) {
+	x := newSharedErasure(t)
+	others := x.rows(orgB)
+	checkMemberErasure(t, x.purgeFixture, func(ctx context.Context) error {
+		if err := x.erase(ctx); err != nil {
+			return err
+		}
+		return x.srv.runPurges(ctx, time.Now())
+	})
+	if x.rows(orgB) != others {
+		t.Error("another org's rows changed")
+	}
+	if n := x.e.Int(t, `SELECT (SELECT count(*) FROM kypost_mail.mailboxes WHERE mailbox_id IN ($1, $2)) + (SELECT count(*) FROM kypost_user_state.scopes WHERE scope_id IN ($1, $2))`, x.other.ID, x.other.extra); n != 0 {
+		t.Errorf("%d rows of the member are left", n)
+	}
+}
+
+func TestSharedOrgErasure(t *testing.T) {
+	x := newSharedErasure(t)
+	ctx := t.Context()
+	objects, _ := objecttest.NewFake(t, true, "testcell")
+	x.srv.objects, x.srv.cells = objects, []string{"testcell"}
+	for _, m := range []orgMember{x.a, x.b} {
+		id, err := vol.NewObjectID()
+		check(x.orgFixture, err)
+		_, err = objects.Write(ctx, objects.BodyPrefix("testcell", m.OrgID, m.ID)+id, []byte("sealed"), 0)
+		check(x.orgFixture, err)
+	}
+	waitingFor := func() string {
+		w := httptest.NewRecorder()
+		x.srv.handlePurgeStatus(w, httptest.NewRequest("GET", "/api/admin/tenancy/purge-status?org="+orgA, nil))
+		var status tenancy.PurgeStatus
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &status) != nil {
+			t.Fatalf("the status: %d %s", w.Code, w.Body)
+		}
+		if status.DoneAt != nil {
+			return "done"
+		}
+		return status.WaitingFor
+	}
+	others, before := x.rows(orgB), x.rows(orgA)
+	setOrg(t, x.db, orgA, "deleted", false, `{}`)
+
+	// Nothing is erased without the role, by another role, without KyIdentity's order, or with
+	// one that the database does not take.
+	for _, c := range []struct {
+		url    string
+		refuse bool
+		change func(*sharedv2test.PurgeOrder)
+		want   string
+	}{
+		{"", false, nil, dbbackend.ErrNoPurgeURL.Error()},
+		{x.e.RoleURL("kypost_system"), false, nil, "not the role kypost_purge"},
+		{x.e.RoleURL("kypost_purge"), true, nil, "not_erased"},
+		{x.e.RoleURL("kypost_purge"), true, nil, "not_erased"},
+		{x.e.RoleURL("kypost_purge"), false, func(o *sharedv2test.PurgeOrder) { o.IssuedAt -= 400 }, "stale"},
+		{x.e.RoleURL("kypost_purge"), false, func(o *sharedv2test.PurgeOrder) { o.ListCount++ }, "another list"},
+	} {
+		t.Setenv(dbbackend.EnvPurgeURL, c.url)
+		x.refuse, x.change = c.refuse, c.change
+		if err := x.erase(ctx); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Fatalf("want %q: %v", c.want, err)
+		}
+		if got := waitingFor(); got != "erasure_order" || x.rows(orgA) != before {
+			t.Fatalf("after %q: waits for %q, %d rows of %d", c.want, got, x.rows(orgA), before)
+		}
+	}
+	if len(x.audited) != 3 || !strings.HasPrefix(x.audited[0], "tenancy.purge_order org:"+orgA+" failed map[reason:KyIdentity did not sign") {
+		t.Fatalf("three reasons, each audited once: %q", x.audited)
+	}
+
+	// A crash after the rows: the next pass goes on, and needs no second order.
+	x.refuse, x.change = false, nil
+	x.srv.objects = nil
+	if err := x.erase(ctx); err == nil {
+		t.Fatal("erased without the bucket")
+	}
+	x.srv.objects, x.refuse = objects, true
+	if err := x.srv.runPurges(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitingFor(); got != "storage_erasure" || x.rows(orgA) != 0 {
+		t.Fatalf("halfway: waits for %q, %d rows", got, x.rows(orgA))
+	}
+	check(x.orgFixture, x.erase(ctx))
+	check(x.orgFixture, x.srv.runPurges(ctx, time.Now()))
+	if got := waitingFor(); got != "done" {
+		t.Fatalf("at the end: waits for %q", got)
+	}
+	x.assertPurged(t)
+	if x.rows(orgB) != others {
+		t.Error("another org's rows changed")
+	}
+	if keys, err := objects.List(ctx, objects.BodyPrefix("testcell", orgB, x.b.ID)); err != nil || len(keys) != 1 {
+		t.Errorf("another org's objects: %v %v", keys, err)
+	}
+	var order string
+	check(x.orgFixture, x.db.QueryRow(`SELECT encode(auth_order_hash, 'hex') FROM org_purges WHERE org_id = ?`, orgA).Scan(&order))
+	if n := x.e.Int(t, `SELECT count(*) FROM kypost_state.backup_audit WHERE action = 'tenancy.purge' AND details LIKE '%' || $1 || '%'`, order); n != 1 || !strings.Contains(x.audited[len(x.audited)-1], order) {
+		t.Errorf("the order's hash is not in the audit: %d, %q", n, x.audited)
+	}
+
+	// The last state comes when the backups are gone, by the database's clock.
+	if err := x.daemon.pass(ctx, time.Now().Add(36*24*time.Hour)); err == nil || !strings.Contains(err.Error(), "have not expired") {
+		t.Errorf("the caller's clock: %v", err)
+	}
+	if _, err := x.db.Exec(`UPDATE org_purges SET storage_erasure_due_at = 1`); err != nil {
+		t.Fatal(err)
+	}
+	check(x.orgFixture, x.daemon.pass(ctx, time.Now()))
+	if n := x.e.Int(t, `SELECT count(*) FROM kypost_tenancy.org_purges WHERE state = 'backups_expired'`); n != 1 {
+		t.Error("the last state is not recorded")
+	}
+}

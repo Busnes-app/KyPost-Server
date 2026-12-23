@@ -674,6 +674,8 @@ func runDaemonRole(owned context.Context, d runDeps, backups *sync.WaitGroup) er
 		return err
 	}
 	defer func() { cancel(); <-backupDone }()
+	erasures := startErasures(roleCtx, d)
+	defer func() { cancel(); <-erasures }()
 	poller.Start()
 	d.logger.Info("poller goroutine started")
 	<-owned.Done()
@@ -685,6 +687,21 @@ func runDaemonRole(owned context.Context, d runDeps, backups *sync.WaitGroup) er
 	// its state directory, while those were still writing to it.
 	poller.Wait()
 	return nil
+}
+
+// startErasures runs the daemon's part of the purges on the shared_v2 layout (api.Eraser).
+func startErasures(ctx context.Context, d runDeps) (done chan struct{}) {
+	done = make(chan struct{})
+	audit := func(action, actor, target, outcome string, details map[string]any) error {
+		svc, err := newBackupService(d.store)
+		if err != nil {
+			return err
+		}
+		return svc.Audit(action, actor, target, outcome, details)
+	}
+	e := &api.Eraser{DB: d.tenancy, SSO: sso.NewStore(d.configDir), Ledger: sso.NewLifecycleStore(d.configDir), Objects: d.objects, Cells: d.cells, Audit: audit, Logger: d.logger}
+	go func() { defer close(done); e.Run(ctx) }()
+	return done
 }
 
 // exitCause is the error a run ends with: the health monitor's restart, or a role that could
@@ -773,6 +790,9 @@ func runSweepers(ctx context.Context, logger *logging.Logger, drain time.Duratio
 }
 
 func runServer(ctx context.Context, d runDeps) error {
+	if dbbackend.HasPurgeURL() {
+		return errors.New("KYPOST_PURGE_DATABASE_URL and its _FILE are the daemon's: remove them from the web server, which may not erase mail")
+	}
 	instance, release, err := startReplica(ctx, d, "api")
 	if err != nil {
 		if ctx.Err() != nil {

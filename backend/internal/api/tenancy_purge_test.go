@@ -135,8 +135,8 @@ func (px *purgeFixture) assertPurged(t *testing.T) {
 	if err := px.db.QueryRow(`SELECT count(*) FROM org_purges WHERE org_id = ? AND subject = '' AND done_at IS NOT NULL`, orgA).Scan(&done); err != nil || done != 1 {
 		t.Fatalf("org_purges not done: %d %v", done, err)
 	}
-	if err := px.db.QueryRow(`SELECT count(*) FROM org_purge_members`).Scan(&members); err != nil || members != 0 {
-		t.Fatalf("snapshot kept: %d %v", members, err)
+	if err := px.db.QueryRow(`SELECT count(*) FROM org_purge_members`).Scan(&members); err != nil || (members != 0) != sharedFixture(t) {
+		t.Fatalf("the snapshot goes, and a signed purge's entries stay: %d %v", members, err)
 	}
 	for _, m := range []orgMember{px.a, px.other} {
 		if _, err := srv.users.Get(m.ID); !errors.Is(err, users.ErrNotFound) {
@@ -276,7 +276,7 @@ func TestOrgPurgeResumesAfterTheLedgerAlone(t *testing.T) {
 						hashes[i] = tenancy.Tombstone(key, a)
 					}
 					return tenancy.AddTombstones(ctx, px.db, hashes)
-				}))
+				}, nil))
 				if late {
 					check(px.orgFixture, tenancy.ExtendPurge(ctx, px.db, scope, snap))
 				}
@@ -344,7 +344,7 @@ func TestOrgPurgeRefusals(t *testing.T) {
 	t.Run("no live row", func(t *testing.T) {
 		px := newPurgeFixture(t)
 		owners := []sso.PurgeOwner{{Issuer: px.srv.ssoStore.Load().IssuerURL, Subject: "member-a"}}
-		err := px.srv.ssoLifecycle.PurgeNative(ctx, owners, func() error { return tenancy.PurgeLive(ctx, px.db, tenancy.PurgeScope{Org: orgA}) }, func([]string) error { return nil })
+		err := px.srv.ssoLifecycle.PurgeNative(ctx, owners, func() error { return tenancy.PurgeLive(ctx, px.db, tenancy.PurgeScope{Org: orgA}) }, func([]string) error { return nil }, nil)
 		if !errors.Is(err, tenancy.ErrNoLivePurge) {
 			t.Fatal("ledger scrubbed without a live purge:", err)
 		}
@@ -386,7 +386,7 @@ func TestOrgPurgeKeepsTheLedgerTriggers(t *testing.T) {
 	px := newPurgeFixture(t)
 	px.purgeOrgA(t, 0)
 	err := px.srv.ssoLifecycle.PurgeNative(context.Background(), []sso.PurgeOwner{{Issuer: px.srv.ssoStore.Load().IssuerURL, Subject: "member-b"}},
-		func() error { return nil }, func([]string) error { return errKilled })
+		func() error { return nil }, func([]string) error { return errKilled }, nil)
 	if !errors.Is(err, errKilled) {
 		t.Fatal(err)
 	}
