@@ -97,15 +97,16 @@ func TestKeptRows(t *testing.T) {
 
 // fakeMembers is every mailbox's member list with the accounts' standings.
 type fakeMembers struct {
-	member    string
-	standings map[string]Standing
+	member              string
+	standings           map[string]Standing
+	noList, noStandings error
 }
 
 func (f fakeMembers) Members(context.Context, string, string) ([]string, error) {
-	return []string{f.member}, nil
+	return []string{f.member}, f.noList
 }
 func (f fakeMembers) Standings(context.Context, []string) (map[string]Standing, error) {
-	return f.standings, nil
+	return f.standings, f.noStandings
 }
 func (f fakeMembers) HandOver(context.Context, string, string, string, bool) error { return nil }
 
@@ -126,7 +127,7 @@ func TestLocalDeliveryToAKeptMailbox(t *testing.T) {
 		alice Standing
 		code  int
 	}{{StandingOpen, 0}, {StandingPaused, 451}, {StandingOpen, 0}, {StandingClosed, 550}} {
-		fx.life.Shared = fakeMembers{fx.alice.ID, map[string]Standing{fx.bob.ID: StandingClosed, fx.alice.ID: tc.alice}}
+		fx.life.Shared = fakeMembers{member: fx.alice.ID, standings: map[string]Standing{fx.bob.ID: StandingClosed, fx.alice.ID: tc.alice}}
 		held, release, err := fx.life.LockDirectoryContext(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -153,5 +154,37 @@ func TestLocalDeliveryToAKeptMailbox(t *testing.T) {
 	}
 	if n, _ := inboxCountAndBody(t, openBox(t, fx.stateRoot, a), "INBOX"); n != 2 {
 		t.Fatal("messages in the mailbox:", n)
+	}
+}
+
+// TestAnUnreadableMemberListClosesNothing: an event that disables the owner is never held up,
+// and a mailbox whose members can't be read then stays as open as it was until the next event.
+func TestAnUnreadableMemberListClosesNothing(t *testing.T) {
+	for name, broken := range map[string]fakeMembers{"members": {noList: errors.New("unreadable")}, "accounts": {noStandings: errors.New("unreadable")}} {
+		t.Run(name, func(t *testing.T) {
+			ctx, fx := context.Background(), newLocalPairFixture(t, nativeLimits)
+			box, err := fx.life.CreateNativeMailbox(ctx, fx.stateRoot, fx.bob.ID, "team@example.test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			is := func(kept, state string) {
+				t.Helper()
+				a, _, err := fx.life.NativeMailboxAssignment(box.ID)
+				x, xerr := fx.life.NativeAddress("team@example.test")
+				if err != nil || xerr != nil || a.Kept != kept || x.State != state {
+					t.Fatalf("kept %q and %s, want %q and %s: %v %v", a.Kept, x.State, kept, state, err, xerr)
+				}
+			}
+			broken.member, broken.standings = fx.alice.ID, map[string]Standing{fx.bob.ID: StandingClosed}
+			fx.life.Shared = broken
+			nativeDesired(t, fx.life, "bob", "bob@example.test", 2, false)
+			is(MembersOpen, "active")
+			fx.life.Shared = fakeMembers{member: fx.alice.ID, standings: broken.standings} // alice has ended
+			nativeDesired(t, fx.life, "bob", "bob@example.test", 3, false)
+			is("", "disabled")
+			fx.life.Shared = broken
+			nativeDesired(t, fx.life, "bob", "bob@example.test", 4, false)
+			is("", "disabled") // and opens nothing
+		})
 	}
 }
