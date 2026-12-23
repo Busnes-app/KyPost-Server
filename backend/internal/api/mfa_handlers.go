@@ -226,7 +226,7 @@ func (s *Server) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to disable two-factor auth", http.StatusInternalServerError)
 		return
 	}
-	if err := s.revokeUserSessions(u.ID, currentSessionToken(r)); err != nil {
+	if err := s.revokeOtherSessions(r); err != nil {
 		http.Error(w, "two-factor auth disabled, but signing out your other sessions failed; retry", http.StatusServiceUnavailable)
 		return
 	}
@@ -254,11 +254,24 @@ func (s *Server) handleMFARecoveryCodesRegenerate(w http.ResponseWriter, r *http
 		http.Error(w, "failed to store recovery codes", http.StatusInternalServerError)
 		return
 	}
-	if err := s.revokeUserSessions(u.ID, currentSessionToken(r)); err != nil {
+	if err := s.revokeOtherSessions(r); err != nil {
 		http.Error(w, "recovery codes replaced, but signing out your other sessions failed; regenerate again", http.StatusServiceUnavailable)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "recoveryCodes": codes})
+}
+
+// revokeOtherSessions ends every session of the caller but r's own, and their push subscriptions.
+func (s *Server) revokeOtherSessions(r *http.Request) error {
+	ac, ok := authFromContext(r)
+	if !ok {
+		return errors.New("no auth context on request")
+	}
+	keep := currentSessionToken(r)
+	if err := s.revokeUserSessions(ac.UserID, keep); err != nil {
+		return err
+	}
+	return s.endOtherSubscriptions(r.Context(), ac.UserID, keep)
 }
 
 // requirePasswordConfirm decodes an {authSecret} body, loads the caller, and
