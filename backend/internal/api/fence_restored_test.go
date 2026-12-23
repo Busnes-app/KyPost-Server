@@ -185,7 +185,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 
 	// A crash before every step but the first leaves the hold without a marker; the repeat finishes.
 	crash := errors.New("crash")
-	for _, step := range []string{"hold", "earlier qualification", "earlier release", "epoch", "forwarding", "mailboxes", "state", "credentials", "organisations", "tokens", "qualification"} {
+	for _, step := range []string{"hold", "earlier qualification", "earlier release", "epoch", "forwarding", "mailboxes", "state", "devices", "credentials", "organisations", "tokens", "qualification"} {
 		r := database()
 		if _, err := r.Inspect(ctx); err != nil {
 			t.Fatal(step, err)

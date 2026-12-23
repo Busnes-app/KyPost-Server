@@ -365,6 +365,7 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 		return "", state.NativeDevice{}, 0, false, 0
 	}
 	unknownKey := s.deviceUnknownLockoutKey(r)
+	unlisted := false
 	failUnknown := func() (string, state.NativeDevice, uint64, bool, time.Duration) {
 		allowed, wait, strike := s.deviceLockout.tryAttempt(unknownKey)
 		if !allowed {
@@ -373,9 +374,21 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 			}
 			return "", state.NativeDevice{}, 0, false, wait
 		}
-		return "", state.NativeDevice{}, 0, false, s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
+		// A phone that was ended has its reason on record for every server, so it hears that
+		// first. Any other may be one that is not listed yet: "come back later", and no strike.
+		wait = s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
+		if wait == 0 && unlisted {
+			s.deviceLockout.cancelAttempt(strike)
+			wait = retryAfterKDFBusy
+		}
+		return "", state.NativeDevice{}, 0, false, wait
 	}
-	ownerID, okOwner := s.lookupUserByDevice(deviceID)
+	ownerID, okOwner, err := s.lookupUserByDevice(r.Context(), deviceID)
+	unlisted = errors.Is(err, errDevicesUnlisted)
+	if err != nil && !unlisted {
+		s.logger.Error("device owner lookup failed", "device_id", deviceID, "error", err.Error())
+		return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
+	}
 	if !okOwner {
 		return failUnknown()
 	}
