@@ -81,6 +81,7 @@ type sharedRows interface {
 	Challenge(ctx context.Context, key string) ([]byte, bool, error)
 	SwapChallenge(ctx context.Context, key string, old, data []byte) (bool, error)
 	TakeChallenge(ctx context.Context, key string, old []byte) (bool, error)
+	UserChallenges(ctx context.Context, prefix, userID string) (map[string][]byte, error)
 	DropUserChallenges(ctx context.Context, prefix, userID string) error
 }
 
