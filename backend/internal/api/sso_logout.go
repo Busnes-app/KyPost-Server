@@ -448,7 +448,7 @@ func (s *Server) revokeNativeDevicesCoveredBy(ctx context.Context, event sso.Log
 			if dev.UserID == "" {
 				dev.UserID = u.ID
 			}
-			if err := s.recordEndedNativeDevice(ctx, dev, event.SignInAgain); err != nil {
+			if err := s.recordEndedNativeDevice(ctx, event.SignInAgain, dev); err != nil {
 				return err
 			}
 			ok, err := s.removeRevokedNativeDevice(ctx, store, dev)
