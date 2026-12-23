@@ -65,6 +65,7 @@ func (s *Server) requireMemberEncryption(ctx context.Context, path string, deliv
 		return err
 	})
 	if err != nil {
+		s.markRecipientKeysUnread(err)
 		s.countMemberEncryption(path, mode, "keys_unreadable", 1)
 		if mode == config.EncryptionReport {
 			return nil

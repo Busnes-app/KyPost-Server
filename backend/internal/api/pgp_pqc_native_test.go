@@ -166,8 +166,14 @@ func TestUnknownOwnershipIsNotNoKey(t *testing.T) {
 	s.userSendAs = map[string]*sendas.Store{}
 	logs := &syncBuffer{}
 	s.logger = must1(logging.NewWithOutput(logs))
+	if err := s.recipientKeysHealth(t.Context()); err != nil {
+		t.Errorf("degraded before anything failed: %v", err)
+	}
 	cantTell(t, s, u.ID, "one@example.test")
 	cantTell(t, s, u.ID, "local@elsewhere.invalid")
+	if s.recipientKeysHealth(t.Context()) == nil {
+		t.Error("the monitor isn't told")
+	}
 	if line := logs.take(); !strings.Contains(line, other.ID) || !strings.Contains(line, "deactivate the account") {
 		t.Errorf("the log doesn't help the operator: %s", line)
 	}

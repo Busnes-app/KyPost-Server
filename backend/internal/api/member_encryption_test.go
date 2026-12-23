@@ -190,22 +190,27 @@ func TestKeptCopiesAreEncrypted(t *testing.T) {
 	b, bUser := fx.equip(fx.b)
 	good := fx.sealed(b, bUser.PGPPublicKey)
 	bad := strings.Replace(good, pgpmail.OuterPlaceholderSubject, "confidential", 1)
-	later := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	at := sendTime()
+	dated := strings.Replace(good, "Wed, 23 Dec 2026 10:00:00 +0000", at.Format(time.RFC1123Z), 1)
+	later := at.Format(time.RFC3339)
 	for name, tt := range map[string]struct {
 		sent, draft, at string
 		refused         bool
 	}{
-		"both encrypted":       {good, good, later, false},
+		"both encrypted":       {dated, dated, later, false},
 		"sent encrypted":       {good, "", "", false},
 		"a subject on sent":    {bad, "", "", true},
-		"a subject on a draft": {good, bad, later, true},
+		"a subject on a draft": {dated, bad, later, true},
 	} {
-		before := fx.pending()
-		w := fx.sendPGP(clientEncryptedSendRequest{To: []string{b}, Deliveries: []clientEncryptedDelivery{to(b, good)}, SentCopy: tt.sent, SentCopyEncrypted: true, DraftCopy: tt.draft, SendAt: tt.at})
+		before, delivery := fx.pending(), good
+		if tt.at != "" {
+			delivery = dated
+		}
+		w := fx.sendPGP(clientEncryptedSendRequest{To: []string{b}, Deliveries: []clientEncryptedDelivery{to(b, delivery)}, SentCopy: tt.sent, SentCopyEncrypted: true, DraftCopy: tt.draft, SendAt: tt.at})
 		if tt.refused {
 			refusedFor(t, name, w, false)
 			fx.queued(w, before)
-		} else if w.Code >= 300 {
+		} else if tt.at != "" && w.Code != http.StatusAccepted || tt.at == "" && fx.queued(w, before) == nil {
 			t.Errorf("%s: %d %s", name, w.Code, w.Body)
 		}
 	}
@@ -260,6 +265,9 @@ func TestUnreadableMemberKeysStopTheSend(t *testing.T) {
 	b, bUser := fx.equip(fx.b)
 	check(fx.orgFixture, vol.OpenDocument(fx.srv.userSettingsPath(fx.b.ID)).Write([]byte("maskedAddresses: {")))
 	before := fx.pending()
+	if err := fx.srv.recipientKeysHealth(t.Context()); err != nil {
+		t.Errorf("degraded before anything failed: %v", err)
+	}
 	for name, w := range map[string]*httptest.ResponseRecorder{
 		"encrypted": fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(b, fx.sealed(b, bUser.PGPPublicKey))}}),
 		"readable":  fx.call(fx.a, http.MethodPost, "/api/mail/send", `{"to":"`+b+`","subject":"s","body":"b"}`, nil),
@@ -267,6 +275,9 @@ func TestUnreadableMemberKeysStopTheSend(t *testing.T) {
 		if fx.queued(w, before) != nil || w.Code != http.StatusServiceUnavailable || strings.Contains(w.Body.String(), "@") {
 			t.Errorf("%s: %d %s", name, w.Code, w.Body)
 		}
+	}
+	if fx.srv.recipientKeysHealth(t.Context()) == nil {
+		t.Error("the monitor isn't told")
 	}
 	if w := fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(outsider, fx.readable(outsider))}}); fx.queued(w, before) == nil {
 		t.Errorf("mail to someone else: %d %s", w.Code, w.Body)
