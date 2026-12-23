@@ -20,12 +20,17 @@ import (
 // service starts: storage format (v1 -> v2 -> v3), then the deployment's
 // mailbox limits. A failure leaves native mail and SSO refused, never
 // password logins or IMAP.
-func runMigrateNative(args []string) error {
+func runMigrateNative(args []string) (result error) {
 	if len(args) != 0 {
 		return errors.New("usage: kypost-server migrate-native")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
+	ctx, ended, err := guardCommand(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { result = ended(result) }()
 	migrated, err := sso.MigrateNative(ctx, config.ConfigDir(), filepath.Join(config.SecretDir(), "native-relay.key"))
 	if err == nil {
 		// Then v2 -> v3 (native-authority.db), every SSO install included.
@@ -47,13 +52,13 @@ func runMigrateNative(args []string) error {
 			migrated = migrated || raised
 		}
 	}
-	result := "unchanged"
+	outcome := "unchanged"
 	if err != nil {
-		result = "failed"
+		outcome = "failed"
 	} else if migrated {
-		result = "migrated"
+		outcome = "migrated"
 	}
-	slog.Info("native storage migration", "actor", "entrypoint", "task_id", "migrate-native", "action", "migrate", "target", "native-config", "result", result)
+	slog.Info("native storage migration", "actor", "entrypoint", "task_id", "migrate-native", "action", "migrate", "target", "native-config", "result", outcome)
 	switch {
 	case errors.Is(err, sso.ErrNativeMailboxLimits):
 		return fmt.Errorf("native mailbox limits: %w", err)

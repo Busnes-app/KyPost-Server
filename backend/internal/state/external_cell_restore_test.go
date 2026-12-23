@@ -66,7 +66,7 @@ func TestExternalCellRestoreFenceOnlyHosted(t *testing.T) {
 func TestExternalCellRestoreFenceUsesSharedClockAndFailsClosed(t *testing.T) {
 	s := newScheduledStore(t)
 	ctx, now := context.Background(), time.Now()
-	if err := setMeta(s.db, externalCellRestoreKey, strconv.FormatInt(now.Add(24*time.Hour).Unix(), 10)); err != nil {
+	if err := setMeta(s.db, ExternalCellRestoreKey, strconv.FormatInt(now.Add(24*time.Hour).Unix(), 10)); err != nil {
 		t.Fatal(err)
 	}
 	callerClock := now
@@ -76,7 +76,7 @@ func TestExternalCellRestoreFenceUsesSharedClockAndFailsClosed(t *testing.T) {
 	if _, err := s.SpendExternalCell(ctx, "held", 1, 500, callerClock); !errors.Is(err, ErrExternalCellBudget) {
 		t.Fatal("replica clock bypassed hold", err)
 	}
-	if err := setMeta(s.db, externalCellRestoreKey, "damaged"); err != nil {
+	if err := setMeta(s.db, ExternalCellRestoreKey, "damaged"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.SpendExternalCell(ctx, "damaged", 1, 500, now); err == nil {
