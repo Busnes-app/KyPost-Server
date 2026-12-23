@@ -75,15 +75,18 @@ func (h sharedMailboxes) Members(ctx context.Context, box, owner string) ([]stri
 	return out, nil
 }
 
-func (h sharedMailboxes) Closed(ctx context.Context, userIDs []string) (map[string]bool, error) {
-	closed := make(map[string]bool, len(userIDs))
+func (h sharedMailboxes) Closed(ctx context.Context, userIDs []string) (closed, ended map[string]bool, err error) {
+	closed, ended = make(map[string]bool, len(userIDs)), make(map[string]bool, len(userIDs))
 	for _, id := range userIDs {
-		closed[id] = true
+		closed[id], ended[id] = true, true
 	}
-	return closed, h.s.users.WithCurrentUsersByIDs(ctx, userIDs, func(all []users.User) error {
+	return closed, ended, h.s.users.WithCurrentUsersByIDs(ctx, userIDs, func(all []users.User) error {
 		for _, u := range all {
 			if u.Active && !u.SSOLinkRevoked() {
 				delete(closed, u.ID)
+			}
+			if u.Active || !u.DirectoryDeleted {
+				delete(ended, u.ID)
 			}
 		}
 		return nil
@@ -223,7 +226,7 @@ func (s *Server) passMailboxesOn(ctx context.Context) {
 	}
 	ctx, release, err := s.ssoLifecycle.LockDirectoryContext(ctx)
 	if err == nil {
-		err = s.ssoLifecycle.HandOverMailboxesHeld(ctx, "", "")
+		err = s.ssoLifecycle.HandOverMailboxesHeld(ctx, "", "", "")
 		release()
 	}
 	if err != nil {

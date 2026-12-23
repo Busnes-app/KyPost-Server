@@ -108,13 +108,17 @@ a re-grant.
 
 Amendment of 2026-12-23. A shared mailbox outlives its owner.
 
-- **One rule** for an owner who is disabled, deleted or erased in KyIdentity, or deactivated here:
-  the mailbox passes to the member with the oldest active Mail account. Only the person's own
-  access counts. A suspended org or Mail switched off for an org changes no owner.
+- **One rule:** when the owner is deleted or erased in KyIdentity, the mailbox passes to the member
+  with the oldest active Mail account.
+- **A disabled owner** (in KyIdentity, or deactivated here) keeps the mailbox, and it is closed
+  until they are enabled. Somebody who is disabled may come back, and an older KyIdentity reports a
+  suspended org the same way, person by person. Staff who don't want to wait save the member list:
+  that gives the mailbox to a member under the rule above. A suspended org or Mail switched off for
+  an org changes no owner.
 - **Members** are native accounts of the owner's org who are not being erased. The administrator
   role gives no preference: it belongs to staff, who have no mailbox.
-- **Nobody to take it:** it waits with its owner, closed, and opens again as soon as the owner or
-  a member is enabled, or staff add a member. An erased owner's mailbox passes to a member who is
+- **Nobody to take it:** it waits with its deleted owner, closed, and opens again as soon as a
+  member is enabled, or staff add a member. An erased owner's mailbox passes to a member who is
   only disabled and waits there. With no member at all it is erased with its owner.
 - **The former owner** stays in the list as an ordinary member, so they can go on reading if they
   come back. That can make the list one longer than the limit.

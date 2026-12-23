@@ -124,7 +124,7 @@ func (s *Server) beginPurgeHeld(ctx context.Context, scope tenancy.PurgeScope, n
 	// snapshot that counts says what goes. The caller holds the directory fence through all.
 	if scope.Subject != "" {
 		for _, member := range snap.Subjects {
-			if err := s.ssoLifecycle.HandOverMailboxesHeld(ctx, member.Issuer, member.Subject); err != nil {
+			if err := s.ssoLifecycle.HandOverMailboxesHeld(ctx, member.Issuer, member.Subject, ""); err != nil {
 				if errors.Is(err, errMembersUnconfirmed) {
 					s.logger.Error("an erasure waits: confirm who has access to the mailbox, or that nobody has", "error", err.Error())
 				}

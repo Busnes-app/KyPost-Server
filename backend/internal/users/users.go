@@ -63,6 +63,9 @@ type User struct {
 	CreatedAt          string           `json:"createdAt"`
 	UpdatedAt          string           `json:"updatedAt"`
 	DeactivatedAt      string           `json:"deactivatedAt,omitempty"`
+	// DirectoryDeleted: the directory deleted the person's account, so the deactivation is not
+	// one they come back from. A shared mailbox they own passes to a member. Private.
+	DirectoryDeleted bool `json:"directoryDeleted,omitempty"`
 	// CredentialGeneration rises with every real role change and every
 	// deactivation, in the same account write. A browser session or AI agent
 	// token is valid only under the generation it was issued with, so one from
@@ -1947,7 +1950,15 @@ func guardNotLastActiveAdmin(all []User, target User) error {
 func (s *Store) Reactivate(id string) (User, error) {
 	return s.mutate(id, func(u *User) error {
 		u.Active = true
-		u.DeactivatedAt = ""
+		u.DeactivatedAt, u.DirectoryDeleted = "", false
+		return nil
+	})
+}
+
+// SetDirectoryDeleted sets User.DirectoryDeleted on a deactivated account.
+func (s *Store) SetDirectoryDeleted(id string) (User, error) {
+	return s.mutate(id, func(u *User) error {
+		u.DirectoryDeleted = !u.Active
 		return nil
 	})
 }

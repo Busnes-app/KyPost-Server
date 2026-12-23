@@ -85,6 +85,15 @@ func (hx *handoverFixture) event(kind, sub string, active bool) {
 	}
 }
 
+// staffPass is what saving the mailbox's member list does for a mailbox that waits.
+func (hx *handoverFixture) staffPass() {
+	hx.t.Helper()
+	ctx, release, err := hx.srv.ssoLifecycle.LockDirectoryContext(context.Background())
+	check(hx.orgFixture, err)
+	defer release()
+	check(hx.orgFixture, hx.srv.ssoLifecycle.HandOverMailboxesHeld(ctx, "", "", hx.box))
+}
+
 func (hx *handoverFixture) erase(sub string) {
 	hx.t.Helper()
 	hx.event("user.erased", sub, false)
@@ -131,14 +140,20 @@ func (hx *handoverFixture) reads(u users.User, id string) bool {
 // generation it always had, and the owner admits it.
 func (hx *handoverFixture) owner(want users.User, open bool) {
 	hx.t.Helper()
-	got, err := hx.srv.extraMailboxOwner(hx.box)
-	if err != nil || got != want.ID {
-		hx.t.Fatalf("the mailbox belongs to %q, want %q: %v", got, want.ID, err)
-	}
+	hx.holds(want, open)
 	addresses, err := hx.srv.ssoLifecycle.NativeAddresses()
 	x := addresses[hx.address]
 	if err != nil || x.Mailbox != hx.box || (x.State == "active") != open || open && x.Generation != hx.generation {
 		hx.t.Fatalf("address %+v, want open %v: %v", x, open, err)
+	}
+}
+
+// holds is owner without the address, whose generation rises when its owner is disabled.
+func (hx *handoverFixture) holds(want users.User, open bool) {
+	hx.t.Helper()
+	got, err := hx.srv.extraMailboxOwner(hx.box)
+	if err != nil || got != want.ID {
+		hx.t.Fatalf("the mailbox belongs to %q, want %q: %v", got, want.ID, err)
 	}
 	a, native, err := hx.srv.nativeMailboxAssignment(context.Background(), want.ID, hx.box)
 	if admitted := err == nil && native && a.Address == hx.address; admitted != open {
@@ -201,12 +216,15 @@ func TestTableDocumentsErasingAnOwnerKeepsTheSharedMailbox(t *testing.T) {
 
 func runEraseOwner(t *testing.T, tableMode bool) {
 	hx := newHandoverFixture(t, tableMode)
-	late := hx.join("member-a5")
-	hx.members(late.ID, hx.a.ID)
+	first, late := hx.a.User, hx.join("member-a5")
+	if first.CreatedAt == late.CreatedAt && first.ID > late.ID { // the same second
+		first, late = late, first
+	}
+	hx.members(late.ID, first.ID)
 	early := hx.deliver("before")
 	hx.erase("member-a2")
-	hx.owner(hx.a.User, true) // the older account
-	if !hx.reads(hx.a.User, early) || !hx.reads(late, early) {
+	hx.owner(first, true) // the older account
+	if !hx.reads(first, early) || !hx.reads(late, early) {
 		t.Fatal("the members lost earlier mail")
 	}
 	left, err := tenancy.MailboxMembers(context.Background(), hx.db, hx.box)
@@ -214,18 +232,18 @@ func runEraseOwner(t *testing.T, tableMode bool) {
 		t.Fatal("members after the erasure", left, err)
 	}
 	next := hx.deliver("after")
-	if !hx.reads(hx.a.User, next) || !hx.reads(late, next) {
+	if !hx.reads(first, next) || !hx.reads(late, next) {
 		t.Fatal("new mail is not sealed to the new owner and the member")
 	}
-	hx.passed(hx.other.User, hx.a.User)
-	hx.erase("member-a")
+	hx.passed(hx.other.User, first)
+	hx.erase(first.SSOSub)
 	hx.owner(late, true)
 	last := hx.deliver("last")
 	if !hx.reads(late, last) || !hx.reads(late, early) {
 		t.Fatal("the second new owner cannot read")
 	}
 	// With nobody left the mailbox goes with its owner.
-	hx.erase("member-a5")
+	hx.erase(late.SSOSub)
 	if _, ok, err := hx.srv.ssoLifecycle.NativeMailboxAssignment(hx.box); ok || err != nil {
 		t.Fatal("the mailbox outlived everybody", err)
 	}
@@ -234,8 +252,9 @@ func runEraseOwner(t *testing.T, tableMode bool) {
 	}
 }
 
-// TestAClosedOwnersSharedMailboxPassesOn: one rule for an owner whose own access ends, in the
-// directory or here. They come back as an ordinary member who can read the earlier mail.
+// TestAClosedOwnersSharedMailboxPassesOn: a deleted owner loses the mailbox at once. A disabled
+// one, in the directory or here, finds it as it was, unless staff gave it away. A former owner
+// who comes back is an ordinary member who can read the earlier mail.
 func TestAClosedOwnersSharedMailboxPassesOn(t *testing.T) {
 	ctx := context.Background()
 	here := func(off, on func(*handoverFixture) (users.User, error)) func(*handoverFixture, bool) {
@@ -264,7 +283,22 @@ func TestAClosedOwnersSharedMailboxPassesOn(t *testing.T) {
 			hx.members(hx.a.ID)
 			early := hx.deliver("before")
 			set(hx, false)
-			hx.owner(hx.a.User, true)
+			if name != "deleted" {
+				hx.holds(hx.other.User, false)
+				set(hx, true)
+				hx.holds(hx.other.User, true)
+				set(hx, false)
+				hx.holds(hx.other.User, false)
+				if n := len(hx.audited()); n != 0 {
+					t.Fatal("a hand-over began for a disabled owner", n)
+				}
+				hx.staffPass()
+			}
+			open := hx.holds
+			if name == "deleted" {
+				open = hx.owner
+			}
+			open(hx.a.User, true)
 			between := hx.deliver("while closed")
 			if hx.reads(hx.other.User, early) || !hx.reads(hx.a.User, early) || !hx.reads(hx.a.User, between) {
 				t.Fatal("a closed account reads, or the new owner does not")
@@ -275,7 +309,7 @@ func TestAClosedOwnersSharedMailboxPassesOn(t *testing.T) {
 			}
 			hx.restorable()
 			set(hx, true)
-			hx.owner(hx.a.User, true)
+			open(hx.a.User, true)
 			after := hx.deliver("back")
 			for _, id := range []string{owned, early, after} {
 				if !hx.reads(hx.other.User, id) {
@@ -290,6 +324,29 @@ func TestAClosedOwnersSharedMailboxPassesOn(t *testing.T) {
 	}
 }
 
+// TestASuspensionPersonByPersonChangesNoOwner: a directory that gives no reason suspends an
+// organisation by disabling everybody in it, one after the other.
+func TestASuspensionPersonByPersonChangesNoOwner(t *testing.T) {
+	hx := newHandoverFixture(t, false)
+	hx.members(hx.a.ID, hx.join("member-a5").ID)
+	people := []string{"member-a2", "member-a", "member-a5"}
+	for range people {
+		for _, sub := range people {
+			hx.event("user.updated", sub, false)
+			hx.srv.passMailboxesOn(context.Background())
+		}
+		hx.owner(hx.other.User, false)
+		for _, sub := range people {
+			hx.event("user.updated", sub, true)
+		}
+		hx.holds(hx.other.User, true)
+		people = append(people[1:], people[0])
+	}
+	if n := len(hx.audited()); n != 0 {
+		t.Fatal("hand-overs began", n)
+	}
+}
+
 // TestAClosedOwnersSharedMailboxWaits: with nobody to take it the mailbox stays with its
 // owner, closed, until somebody comes back or staff adds a member.
 func TestAClosedOwnersSharedMailboxWaits(t *testing.T) {
@@ -301,10 +358,10 @@ func TestAClosedOwnersSharedMailboxWaits(t *testing.T) {
 	if err != nil || addresses[hx.address].State != "active" || len(hx.audited()) != 0 {
 		t.Fatalf("the owner came back to a closed mailbox: %+v %v", addresses[hx.address], err)
 	}
-	// Everybody disabled: it waits, and opens again with the first one back.
+	// The owner deleted and the others disabled: it opens again with the first one back.
 	hx.members(hx.a.ID)
 	hx.event("user.updated", "member-a", false)
-	hx.event("user.updated", "member-a2", false)
+	hx.event("user.deleted", "member-a2", false)
 	if owner, err := hx.srv.extraMailboxOwner(hx.box); err != nil || owner != hx.other.ID {
 		t.Fatal("a mailbox passed to a closed account", owner, err)
 	}
@@ -404,7 +461,7 @@ func TestAnInterruptedHandOverIsRepeated(t *testing.T) {
 func TestOrgPurgeTakesHandedOverMailboxes(t *testing.T) {
 	hx := newHandoverFixture(t, false)
 	hx.members(hx.a.ID)
-	hx.event("user.updated", "member-a2", false)
+	hx.event("user.deleted", "member-a2", false)
 	hx.owner(hx.a.User, true)
 	hx.purgeOrgA(t, 0)
 	hx.assertPurged(t)
@@ -433,7 +490,9 @@ func TestAMemberChangeCannotCrossAHandOver(t *testing.T) {
 	}
 	_, err = fx.srv.users.Deactivate(fx.other.ID)
 	check(fx, err)
-	check(fx, life.HandOverMailboxesHeld(ctx, "", ""))
+	_, err = fx.srv.users.SetDirectoryDeleted(fx.other.ID)
+	check(fx, err)
+	check(fx, life.HandOverMailboxesHeld(ctx, "", "", ""))
 	release()
 	if w := <-answer; w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "owner_changed") {
 		t.Fatal("a list made for the former owner was taken", w.Code, w.Body)
@@ -508,20 +567,20 @@ func (hx *handoverFixture) grants(u users.User) int {
 // TestAnErasedOwnerLeavesNoReadGrants: neither the erasure nor an earlier hand-over leaves
 // rows of theirs in the mailbox that stays, and the final check counts them.
 func TestAnErasedOwnerLeavesNoReadGrants(t *testing.T) {
-	for name, disabledFirst := range map[string]bool{"erased": false, "disabled before": true} {
+	for name, deletedFirst := range map[string]bool{"erased": false, "deleted before": true} {
 		t.Run(name, func(t *testing.T) {
 			hx, ctx := newHandoverFixture(t, false), context.Background()
 			hx.members(hx.a.ID)
 			hx.deliver("before")
-			if disabledFirst {
-				hx.event("user.updated", "member-a2", false)
+			if deletedFirst {
+				hx.event("user.deleted", "member-a2", false)
 				if hx.grants(hx.other.User) != 1 {
-					t.Fatal("the disabled owner has no way back to earlier mail")
+					t.Fatal("the deleted owner has no way back to earlier mail")
 				}
 			}
 			hx.event("user.erased", "member-a2", false)
 			hx.owner(hx.a.User, true)
-			if !disabledFirst && hx.grants(hx.other.User) != 0 {
+			if !deletedFirst && hx.grants(hx.other.User) != 0 {
 				t.Fatal("an erased owner was given grants")
 			}
 			// A message sealed in the meantime grants them again after the step that drops them.
@@ -566,7 +625,7 @@ func TestAHandOverThatStoppedHalfwayIsRepeated(t *testing.T) {
 	}
 	_, err = db.Exec(stop)
 	check(hx.orgFixture, err)
-	hx.event("user.updated", "member-a2", false)
+	hx.event("user.deleted", "member-a2", false)
 	hx.owner(hx.other.User, false)
 	_, err = db.Exec(undo)
 	check(hx.orgFixture, err)
@@ -605,7 +664,7 @@ func TestAHandOverSendsNothingOfTheFormerOwner(t *testing.T) {
 	body, _ := json.Marshal(map[string]any{"to": to, "subject": "later", "body": "later", "sendAt": at.Format(time.RFC3339)})
 	id := scheduledID(t, fx.call(fx.other, http.MethodPost, "/api/mail/send", string(body), map[string]string{mailboxHeader: box}))
 
-	if w := postDirectory(t, s, testSyncKey, "user.updated", "ev-off", 2, orgUser("member-a2", orgA, false)); w.Code != http.StatusOK {
+	if w := postDirectory(t, s, testSyncKey, "user.deleted", "ev-off", 2, orgUser("member-a2", orgA, false)); w.Code != http.StatusOK {
 		t.Fatal(w.Code, w.Body)
 	}
 	if owner, err := s.extraMailboxOwner(box); err != nil || owner != fx.a.ID {

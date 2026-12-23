@@ -600,7 +600,7 @@ func (s *LifecycleStore) ApplyDirectoryErasureHeld(
 // recorded: a demotion clears legacyMixedUse, and every ledger address is set
 // to its desired state with a generation bump (writeNative), its route
 // written inactive. In the same write a shared mailbox whose owner has lost
-// access passes to a member (passOn). Any load or write failure fails the event, so the sender
+// it passes to a member (passOn). Any load or write failure fails the event, so the sender
 // retries it and the rule converges.
 func (s *LifecycleStore) syncNativeDirectory(ctx context.Context, w authorityWriter, key string, d DirectoryState) error {
 	// Any load failure (a corrupt ledger) fails the event. Unmigrated storage
@@ -618,7 +618,7 @@ func (s *LifecycleStore) syncNativeDirectory(ctx context.Context, w authorityWri
 	}
 	directory = maps.Clone(directory)
 	directory[key] = d
-	if _, err := s.passOn(ctx, &f, directory, ""); err != nil {
+	if _, err := s.passOn(ctx, &f, directory, "", ""); err != nil {
 		return err
 	}
 	return s.writeNative(w, f, map[string]DirectoryState{key: d}, true)

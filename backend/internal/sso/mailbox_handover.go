@@ -12,8 +12,8 @@ import (
 )
 
 // A shared mailbox outlives its owner. The founder in its ledger row never changes: storage,
-// routes, bindings and queued mail are bound to it. When the owner's own access ends, the
-// mailbox passes to a member, and the ledger names the account that owns it now in one meta
+// routes, bindings and queued mail are bound to it. When the owner's own access ends for good,
+// the mailbox passes to a member, and the ledger names the account that owns it now in one meta
 // row, handover:<mailbox ID> = ["issuer","subject"]. No row means the founder owns it.
 
 const handoverPrefix = "handover:"
@@ -23,8 +23,9 @@ const handoverPrefix = "handover:"
 type SharedMailboxes interface {
 	// Members lists the accounts besides owner that may own mailbox, first choice first.
 	Members(ctx context.Context, mailbox, owner string) ([]string, error)
-	// Closed names those of the accounts that are deactivated or gone.
-	Closed(ctx context.Context, userIDs []string) (map[string]bool, error)
+	// Closed names those of the accounts that are deactivated or gone, and of them those that
+	// ended: they are gone or the directory deleted them, so they cannot come back.
+	Closed(ctx context.Context, userIDs []string) (closed, ended map[string]bool, err error)
 	// HandOver makes everything outside the ledger ready for the new owner and records it.
 	// It runs before the ledger change commits, so it must be repeatable. erased says that
 	// the former owner is being erased and keeps nothing.
@@ -60,15 +61,16 @@ func handovers(meta [][]any) (map[string]string, error) {
 	return out, nil
 }
 
-// passOn gives every shared mailbox whose owner has no access of their own to the first
-// member who has. With nobody to take it, it waits with its owner. The mailboxes of erased
-// (an account key, "" for none) must not go with them while anybody is left: a member who
-// is only disabled takes them then, and an error stops the erasure. Other mailboxes' errors
-// leave them waiting; every directory event tries again.
+// passOn gives every shared mailbox whose owner has lost it to the first member who has
+// access of their own. With nobody to take it, it waits with its owner. The mailboxes of
+// erased (an account key, "" for none) must not go with them while anybody is left: a member
+// who is only disabled takes them then, and an error stops the erasure. Other mailboxes'
+// errors leave them waiting; every directory event tries again. staff is the mailbox whose
+// member list staff have just saved, "" for none.
 //
 // ponytail: each event asks for the members of every waiting mailbox; keep them apart if a
 // cell ever has many.
-func (s *LifecycleStore) passOn(ctx context.Context, f *nativeAssignments, directory map[string]DirectoryState, erased string) (bool, error) {
+func (s *LifecycleStore) passOn(ctx context.Context, f *nativeAssignments, directory map[string]DirectoryState, erased, staff string) (bool, error) {
 	if s.Shared == nil {
 		return false, nil
 	}
@@ -81,7 +83,7 @@ func (s *LifecycleStore) passOn(ctx context.Context, f *nativeAssignments, direc
 	if len(boxes) == 0 {
 		return false, nil
 	}
-	closed, err := s.Shared.Closed(ctx, slices.Compact(slices.Sorted(slices.Values(owners))))
+	closed, ended, err := s.Shared.Closed(ctx, slices.Compact(slices.Sorted(slices.Values(owners))))
 	if err != nil {
 		if erased != "" {
 			return false, err
@@ -100,11 +102,15 @@ func (s *LifecycleStore) passOn(ctx context.Context, f *nativeAssignments, direc
 		d := directory[key]
 		return member(key) && d.Active && d.Resource != nil && !closed[f.Accounts[key].Owner.Mailbox]
 	}
+	// lost is the whole rule for when an owner without access loses the mailbox. Somebody who
+	// is only disabled may come back, and an older directory reports a suspended organisation
+	// the same way, so theirs waits for them or for staff.
+	lost := func(id, key, owner string) bool { return key == erased || ended[owner] || id == staff }
 	changed := false
 	for i, id := range boxes {
 		m := f.stored.Mailboxes[id]
 		key := m.account()
-		if open(key) {
+		if open(key) || !lost(id, key, owners[i]) {
 			continue
 		}
 		heir, err := s.heir(ctx, id, owners[i], closed, func(user string) bool { return open(keys[user]) }, func(user string) bool { return key == erased && member(keys[user]) })
@@ -135,7 +141,7 @@ func (s *LifecycleStore) heir(ctx context.Context, mailbox, owner string, closed
 	if err != nil {
 		return "", err
 	}
-	more, err := s.Shared.Closed(ctx, members)
+	more, _, err := s.Shared.Closed(ctx, members)
 	if err != nil {
 		return "", err
 	}
@@ -154,7 +160,7 @@ func (s *LifecycleStore) heir(ctx context.Context, mailbox, owner string, closed
 // erasure (subject under issuer, whose mailboxes must not go with them), after a member was
 // added, and after an account was switched on or off here. The caller holds
 // LockDirectoryContext, so no directory event and no change of members can cross it.
-func (s *LifecycleStore) HandOverMailboxesHeld(ctx context.Context, issuer, subject string) error {
+func (s *LifecycleStore) HandOverMailboxesHeld(ctx context.Context, issuer, subject, staff string) error {
 	if s.Shared == nil {
 		return nil
 	}
@@ -170,7 +176,7 @@ func (s *LifecycleStore) HandOverMailboxesHeld(ctx context.Context, issuer, subj
 		if err != nil || len(f.Accounts) == 0 {
 			return err
 		}
-		if changed, err := s.passOn(ctx, &f, directory, erased); err != nil || !changed {
+		if changed, err := s.passOn(ctx, &f, directory, erased, staff); err != nil || !changed {
 			return err
 		}
 		return s.writeNative(w, f, nil, true)
