@@ -391,6 +391,63 @@ func TestErasedPhoneWhileTheListIsUnfinished(t *testing.T) {
 	hear("readable, erased", http.StatusUnauthorized, "device_revoked", gone)
 }
 
+// A phone the list misses can ask as often as it likes while its account can't be listed: the
+// account's hour ends when it would have, and unknown phones hear 401 again.
+func TestRelistedAccountKeepsItsHour(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	px := newPurgeFixture(t)
+	living := hostedPhones(t, px, px.other)[:1]
+	never := phone{id: "never-" + newID(px.orgFixture), secret: "a secret nobody has"}
+	px.keepErasedMarker(t, living[0])
+	forgetPhones(t, px.srv)
+	schema, _, err := dbbackend.SchemaName(px.srv.userStateDir(px.other.ID) + "/state.db")
+	check(px.orgFixture, err)
+	bystander, _, err := dbbackend.SchemaName(px.srv.userStateDir(px.a.ID) + "/state.db")
+	check(px.orgFixture, err)
+	db, err := dbbackend.Pool(bystander, false) // the account's own would hold its writer lock too
+	check(px.orgFixture, err)
+	t.Cleanup(func() { _ = db.Close() })
+	// A write to the account's phones that doesn't end: they can be read but not listed.
+	held, err := db.BeginTx(t.Context(), nil)
+	check(px.orgFixture, err)
+	defer func() { _ = held.Rollback() }()
+	_, err = held.Exec(`LOCK TABLE ` + dbbackend.QuoteIdent(schema) + `.native_devices IN ROW EXCLUSIVE MODE`)
+	check(px.orgFixture, err)
+	const busy = "server is busy verifying credentials, try again shortly"
+	row := func() (until time.Time, failed bool) {
+		t.Helper()
+		check(px.orgFixture, db.QueryRow(`SELECT until, failed FROM kypost_catalog.devices_unlisted WHERE schema = ?`, schema).Scan(&until, &failed))
+		return until, failed
+	}
+	asksAgain := func(step string, failed bool) {
+		t.Helper()
+		end, _ := row()
+		for range 3 {
+			px.phonesHear(t, step, living, http.StatusServiceUnavailable, busy)
+		}
+		if now, is := row(); !now.Equal(end) || is != failed {
+			t.Fatalf("%s: the wait ends at %v, failed %v; want %v, %v", step, now, is, end, failed)
+		}
+	}
+	px.phonesHear(t, "entered", living, http.StatusServiceUnavailable, busy)
+	if end, _ := row(); time.Until(end) < 59*time.Minute {
+		t.Fatalf("a new row waits until %v, want its hour", end)
+	}
+	asksAgain("in its hour", false)
+	if left, err := dbbackend.TrackDevices(t.Context(), px.srv.usersStateDir(), true); left != 1 || err != nil {
+		t.Fatal(left, err)
+	}
+	asksAgain("tried and failed", true)
+	px.phonesHear(t, "unknown, in the hour", []phone{never}, http.StatusServiceUnavailable, busy)
+	onCatalog(t, `UPDATE kypost_catalog.devices_unlisted SET until = now() - interval '1 minute' WHERE schema = ?`, schema)
+	asksAgain("after its hour", true)
+	plainAnswer(t, px.srv, never)
+
+	check(px.orgFixture, held.Rollback())
+	px.phonesHear(t, "free again", living, http.StatusOK, "")
+	plainAnswer(t, px.srv, never)
+}
+
 // oldAccount is a member of org A whose state, with one phone, is still the state.json from
 // before SQLite.
 func oldAccount(t *testing.T, px *purgeFixture, name string) (users.User, phone) {

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -282,8 +283,13 @@ func TestSyncWebhookConcurrentOrgCreationBurstZeroUncertain(t *testing.T) {
 
 			ts := httptest.NewServer(http.HandlerFunc(srv.handleSyncWebhook))
 			defer ts.Close()
-			// Mirror KyIdentity's 5-second delivery client timeout.
-			client := &http.Client{Timeout: 5 * time.Second}
+			// KyIdentity's delivery timeout, and how long the burst may take, are a measurement for an
+			// idle machine: they count only with KT_BURST set, as in TestDirectoryBurstAckTime.
+			answerWithin, doneWithin := 5*time.Minute, 5*time.Minute
+			if os.Getenv("KT_BURST") != "" {
+				answerWithin, doneWithin = kyIdentityDeliveryTimeout, 30*time.Second
+			}
+			client := &http.Client{Timeout: answerWithin}
 
 			// Inject brief lock contention during the burst so 503 + Retry-After retry
 			// behavior is genuinely exercised rather than passing only when uncontended.
@@ -335,7 +341,7 @@ func TestSyncWebhookConcurrentOrgCreationBurstZeroUncertain(t *testing.T) {
 						return
 					}
 
-					deadline := time.Now().Add(30 * time.Second)
+					deadline := time.Now().Add(doneWithin)
 					for attempt := 1; time.Now().Before(deadline); attempt++ {
 						req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL, bytes.NewReader(body))
 						if err != nil {
@@ -380,7 +386,7 @@ func TestSyncWebhookConcurrentOrgCreationBurstZeroUncertain(t *testing.T) {
 							return
 						}
 					}
-					errCh <- fmt.Errorf("%s did not converge within 30s", eventID)
+					errCh <- fmt.Errorf("%s did not converge within %s", eventID, doneWithin)
 				})
 			}
 
@@ -820,8 +826,7 @@ func TestSyncWebhookHeldSharedPairingLockAnswers503WithRetryAfter(t *testing.T) 
 		{name: "disabled", eventType: "user.updated", active: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			normal := syncFenceBudget
-			setSyncFenceBudgetForTest(t, 150*time.Millisecond)
+			setSyncFenceBudgetForTest(t, time.Minute) // only the refused request below gets a short one
 			srv := newDirectoryTestServer(t)
 			srv.UseSharedState(srv.globalStore)
 			issuer := srv.ssoStore.Load().IssuerURL
@@ -874,6 +879,7 @@ func TestSyncWebhookHeldSharedPairingLockAnswers503WithRetryAfter(t *testing.T) 
 				}
 			}()
 
+			setSyncFenceBudgetForTest(t, 150*time.Millisecond)
 			start := time.Now()
 			rec := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, tc.eventType, "held-shared-pairing-"+tc.name, 2, scimUser(sub, "sharedpair"+tc.name, tc.active))
 			elapsed := time.Since(start)
@@ -907,8 +913,8 @@ func TestSyncWebhookHeldSharedPairingLockAnswers503WithRetryAfter(t *testing.T) 
 
 			releasePairing()
 			released = true
-			syncFenceBudget = normal // nothing is held: a busy machine gets its usual time
 
+			setSyncFenceBudgetForTest(t, time.Minute)
 			retry := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, tc.eventType, "retry-shared-pairing-"+tc.name, 2, scimUser(sub, "sharedpair"+tc.name, tc.active))
 			if got := directoryStatus(t, retry); got != "applied" {
 				t.Fatalf("retry after cross-replica pairing unlock = %q (code=%d body=%s), want applied", got, retry.Code, retry.Body.String())

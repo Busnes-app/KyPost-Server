@@ -271,7 +271,8 @@ func RenewDeviceWait(ctx context.Context, usersDir string) error {
 }
 
 // RelistDevices lists the phones of one account under usersDir anew, for one that was found
-// missing. Until that has worked the account counts as not listed.
+// missing. Until that has worked the account counts as not listed. One that waits already keeps
+// the end of its wait: a phone can ask again and again while its account can't be listed.
 func RelistDevices(ctx context.Context, usersDir, userID string) error {
 	if _, err := root(ctx); err != nil {
 		return err
@@ -289,8 +290,9 @@ func RelistDevices(ctx context.Context, usersDir, userID string) error {
 	defer cancel()
 	var schema string
 	path := users + userID + "/state.db"
-	err = db.QueryRowContext(notes, `INSERT INTO kypost_catalog.devices_unlisted (schema, users) SELECT schema, ? FROM kypost_catalog.stores WHERE path = ?
- ON CONFLICT (schema) DO UPDATE SET until = excluded.until, failed = false RETURNING schema`, users, path).Scan(&schema)
+	err = db.QueryRowContext(notes, `WITH account AS (SELECT schema FROM kypost_catalog.stores WHERE path = ?),
+ entered AS (INSERT INTO kypost_catalog.devices_unlisted (schema, users) SELECT schema, ? FROM account ON CONFLICT (schema) DO NOTHING)
+ SELECT schema FROM account`, path, users).Scan(&schema)
 	if err == nil {
 		err = trackAccount(ctx, schema, path)
 	}
