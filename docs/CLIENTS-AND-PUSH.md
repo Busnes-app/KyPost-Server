@@ -87,6 +87,34 @@ Firebase credential guidance:
 - A central **push relay** (a Cloudflare Worker) delivers native push. The relay holds the one Firebase service account that the published mobile app is built against. This lets anyone run their own server with the same app, with no Firebase account and no recompile.
 - `google-services.json` belongs in the mobile project, usually at `app/google-services.json` in the Android app module. Never commit it.
 
+### When browser notifications end
+
+A browser's push subscription outlives the web session, so notifications go on while nobody
+has KyPost open. It ends when:
+
+- the person signs out in that browser, or turns notifications off there. The server removes it
+  itself, also when the page could not. While it can't be removed, signing out is refused and
+  can be tried again
+- KyIdentity ends the sign-in it was stored in: a sign-out, "Sign out other sessions" or an
+  administrator's "Revoke sessions" (hosted servers)
+- the password is changed or reset, two-factor sign-in is cleared, or the account is
+  deactivated
+- the person turns two-factor sign-in off or makes new recovery codes in another browser
+- 30 days have passed since the sign-in (hosted servers)
+- somebody else signs in to KyPost in the same browser
+
+Each visit stores it again under the present sign-in, so a browser in regular use never
+notices. One the browser has no record for could belong to several accounts, so the next
+visit replaces it without asking; if that fails, **Settings > Notifications** says that they
+are off in this browser. Subscriptions from before this version end on 25 January 2027 at the latest, unless
+that browser is used before. On a self-hosted server a KyIdentity logout and the 30 days
+don't apply.
+
+Before each notification, to a browser or a phone, KyPost checks its recipient. Somebody
+deactivated gets none, and neither does a hosted phone past its sign-in. While an organisation
+is suspended, the app is turned off for it, or its status is too old or unreadable, its members get none either; their
+subscriptions stay.
+
 ### Why a paired device is refused
 
 Every route that takes a paired device's credentials answers a refusal the same way, and
@@ -96,10 +124,10 @@ names the reason only after the secret was checked. Act on `code`, never on the 
 | --- | --- | --- |
 | `401` `device_revoked` | The person was deactivated, removed or unlinked, the account is another person's now, the organisation was deleted, or this device was removed or signed out at KyIdentity | Erase the account's data on the device |
 | `401` `session_expired` | Only the sign-in is over: it expired, the sign-in settings changed, or KyIdentity was restored from a backup | Keep the data and ask for a sign-in |
-| `403` `org_not_active` | The person's organisation is known to be suspended or not served | Keep the data and the credential, say so, and try again later. No new pairing is needed |
+| `403` `org_not_active` | The person's organisation is known to be suspended or not served, or this app is turned off for them | Keep the data and the credential, say so, and try again later. No new pairing is needed |
 | `503` with `Retry-After` | Not known right now | Keep everything and try again |
 | `429` with `Retry-After` | Too many failed attempts from this address | Wait |
-| `401` without one of these codes | Unknown device or wrong secret | Ask for a new pairing; not a reason to erase |
+| `401` without one of these codes | Unknown device, wrong secret, or a pairing that ended while its person stayed | Ask for a new pairing; not a reason to erase |
 
 In hosted (multi-tenant) mode every paired device ends 14 days after its last use and at
 the latest 30 days after the sign-in it came from, QR-paired ones included; use never moves
@@ -119,7 +147,14 @@ update, and their apps erase their data.
 
 A device paired with a QR code gets `org_not_active` too. On a hosted server it belongs to the
 KyIdentity sign-in of the browser that showed the code, and gets the same answers as a
-signed-in device. On a self-hosted server it gets a plain `401` where a signed-in device gets `device_revoked` or `session_expired`. An app that doesn't know
+signed-in device. On a self-hosted server it hears `device_revoked` when its account is
+disabled or removed, or when the phone itself is removed. Ending every pairing because the
+password was changed or reset, or two-factor sign-in was cleared, gives it a plain `401` (pair
+again, keep the data), because its person is still there. The server can say why for 100 days
+after a removal; then it is a plain `401` too. So is the earlier secret of a phone that was
+paired again under the same device ID: it was superseded, not removed. A pairing left over from
+an earlier deactivation ends with a plain `401` when the person gets their access back. It keeps the device ID, the account ID, the
+hash of the device secret and the time for that, nothing else. An app that doesn't know
 `org_not_active` must treat any other `403` as an error to show, never as a removal.
 
 ## Push Relays (Cloudflare Workers)

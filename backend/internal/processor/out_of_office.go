@@ -262,7 +262,7 @@ func (p *Poller) outOfOfficeReply(ctx context.Context, uc userCtx, msg imapadapt
 
 func (p *Poller) sendOutOfOffice(ctx context.Context, uc userCtx, orig oooOriginal, account, subject, logID string, now time.Time, skip func(string), cfg config.Config, domains *sso.NativeDomainStore) {
 	u, err := p.users.Get(uc.id)
-	if err != nil || !u.Active {
+	if err != nil || !u.Active || u.Paused {
 		skip("account")
 		return
 	}

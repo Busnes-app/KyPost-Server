@@ -748,7 +748,7 @@ func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer stri
 				return nil
 			},
 			func(ctx context.Context) (bool, error) {
-				return s.applyDirectoryUserContext(ctx, issuer, u)
+				return s.applyDirectoryUserContext(ctx, issuer, u, false)
 			},
 		)
 		var refusal *syncRefusal

@@ -436,7 +436,7 @@ CREATE TRIGGER IF NOT EXISTS sso_native_flows_no_prefix_update BEFORE UPDATE ON 
 WHEN NEW.prefix_leaf <> '' OR NEW.prefix_mid <> '' OR NEW.prefix_agg <> ''
 BEGIN SELECT RAISE(ABORT, 'sso_native_flows stores no address prefix'); END;
 CREATE INDEX IF NOT EXISTS sso_native_flows_expiry ON sso_native_flows(expires_at);
--- 100-day revocation tombstones for revoked native SSO devices (root state.db), keeping
+-- 100-day revocation tombstones for removed native devices (root state.db), keeping
 -- per-user native_devices live-only while allowing verified secret checks to return device_revoked.
 CREATE TABLE IF NOT EXISTS revoked_native_devices (
 	device_id   TEXT PRIMARY KEY,
@@ -560,6 +560,12 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	// receiving the unencrypted payload its client build can read.
 	{"native_devices", "p256dh", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "auth", "TEXT NOT NULL DEFAULT ''"},
+	{"notifications", "sso_issuer", "TEXT NOT NULL DEFAULT ''"},
+	{"notifications", "sso_client_id", "TEXT NOT NULL DEFAULT ''"},
+	{"notifications", "sso_subject", "TEXT NOT NULL DEFAULT ''"},
+	{"notifications", "sso_sid", "TEXT NOT NULL DEFAULT ''"},
+	{"notifications", "sso_issued_at", "INTEGER NOT NULL DEFAULT 0"},
+	{"notifications", "session_mark", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "sso_issuer", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "sso_client_id", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "sso_subject", "TEXT NOT NULL DEFAULT ''"},
