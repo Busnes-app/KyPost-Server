@@ -110,7 +110,7 @@ func TestExchangeFenceIsOlderThanTheSignIn(t *testing.T) {
 		"no revocation": func(*testing.T, *Server, users.User) {},
 		"only the ID rotation": func(t *testing.T, s *Server, u users.User) {
 			rotateOnly(t, s, u.ID)
-			time.Sleep(fenceMargin) // so that the exchange's own fence is later: the one from the start counts
+			afterFence() // so that the exchange's own fence is later: the one from the start counts
 		},
 		"only the stamp": func(t *testing.T, s *Server, u users.User) {
 			if err := s.revokeUserSessions(u.ID, ""); err != nil {
@@ -202,6 +202,10 @@ func (f webSignIn) run(t *testing.T, meanwhile func()) *httptest.ResponseRecorde
 	return rec
 }
 
+// afterFence waits until a sign-in that begins now is clearly later than a revocation written
+// before: at exactly fenceMargin the two times can still be the same millisecond.
+func afterFence() { time.Sleep(fenceMargin + 50*time.Millisecond) }
+
 // halves are the ways a revocation can be written when one half is lost.
 var halves = map[string]func(*testing.T, *Server, string){
 	"without the mark": rotateOnly,
@@ -233,7 +237,7 @@ func TestWebSignInDuringARevocation(t *testing.T) {
 			f.end.sessionBeforeCheck = now
 			refused("while the session was written", f.run(t, func() {}))
 			f.end.sessionBeforeCheck = nil
-			time.Sleep(fenceMargin)
+			afterFence()
 			if rec := f.run(t, func() {}); rec.Code != http.StatusFound || sessionCookieFrom(rec) == nil {
 				t.Fatalf("signed in again: %d %s", rec.Code, rec.Body)
 			}
