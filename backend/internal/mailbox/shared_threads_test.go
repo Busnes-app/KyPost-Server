@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/mail"
 	"slices"
@@ -787,6 +788,38 @@ func TestSharedLostBody(t *testing.T) {
 	if polls != 7 {
 		t.Errorf("lost after %d polls ten minutes apart, want 7", polls)
 	}
+	// Many more lost ones and one readable, the oldest: the next loss still takes an hour.
+	for i := range 40 {
+		appendThread(t, s, bigThreadMsg(fmt.Sprintf("<m%d@x.test>", i)))
+	}
+	for id := int64(3); id <= 42; id++ {
+		k, err := s.BodyKeyForTest(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bucket.Delete(ctx, k, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.messages SET seen = false WHERE mailbox_id = 'mbxA'`); err != nil {
+		t.Fatal(err)
+	}
+	for polls = 1; ; polls++ {
+		if _, _, err := c.ListUnreadInbox(ctx, "41"); err == nil {
+			break
+		} else if polls == 10 {
+			t.Fatalf("still held up among many lost bodies: %v", err)
+		}
+		if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.bodies SET missing_since = missing_since - 600 WHERE missing_tries > 0`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if polls != 7 {
+		t.Errorf("lost after %d polls among many lost bodies, want 7", polls)
+	}
+	if _, err := e.Super.Exec(ctx, `DELETE FROM kypost_mail.bodies WHERE mailbox_id = 'mbxA' AND message_id > 2`); err != nil {
+		t.Fatal(err)
+	}
 	missing := func() int {
 		t.Helper()
 		m, err := mailbox.MissingBodiesShared(ctx, mailbox.MailboxRef{}, 10)
@@ -803,5 +836,37 @@ func TestSharedLostBody(t *testing.T) {
 	}
 	if n, _, err := s.LostBodies(ctx); err != nil || n != 0 || missing() != 0 {
 		t.Fatalf("%d lost bodies, %d mailboxes listed after the restore: %v", n, missing(), err)
+	}
+}
+
+// TestReplacedBodyKeepsItsOwnCount on the shared layout.
+func TestSharedReplacedBodyKeepsItsOwnCount(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := context.Background()
+	mailbox.FakeObjectBucketForTest(t)
+	mailbox.SetObjectThreshold(1024)
+	t.Cleanup(func() { mailbox.SetObjectThreshold(0) })
+	s := sharedStore(t, "mbxA")
+	for _, id := range []string{"<a@x.test>", "<b@x.test>", "<c@x.test>", "<d@x.test>"} {
+		appendThread(t, s, bigThreadMsg(id))
+	}
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := e.Super.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tries := range []int64{0, 3} {
+		exec(`UPDATE kypost_mail.bodies SET missing_since = 1, missing_tries = 2 WHERE mailbox_id = 'mbxA' AND message_id = 2`)
+		if err := s.ReplacedDuringLossCheckForTest(ctx, func() {
+			exec(`WITH other AS (DELETE FROM kypost_mail.bodies WHERE mailbox_id = 'mbxA' AND message_id = (SELECT max(message_id) FROM kypost_mail.bodies WHERE mailbox_id = 'mbxA')
+ RETURNING object, size, sha256) UPDATE kypost_mail.bodies AS b SET object = o.object, size = o.size, sha256 = o.sha256, missing_since = $1, missing_tries = $1
+ FROM other AS o WHERE b.mailbox_id = 'mbxA' AND b.message_id = 2`, tries)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if n := e.Int(t, `SELECT missing_tries FROM kypost_mail.bodies WHERE mailbox_id = 'mbxA' AND message_id = 2`); n != tries {
+			t.Errorf("a body with %d failed reads in its place: %d", tries, n)
+		}
 	}
 }

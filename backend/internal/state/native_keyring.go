@@ -78,6 +78,10 @@ type RevokedNativeDevice struct {
 	// RowLive marks a tombstone written before its device row is deleted. It stays set
 	// until ReleaseRevokedNativeDevice, and the quota never evicts it.
 	RowLive bool
+	// SignInAgain marks a device whose sign-in ended while its person kept their access
+	// (the sign-in settings changed): the app may keep its data. A device once revoked
+	// for good never becomes one.
+	SignInAgain bool
 }
 
 // RecordRevokedNativeDevice persists a 100-day tombstone in root state.db. In the same
@@ -104,15 +108,16 @@ func (s *Store) RecordRevokedNativeDevice(ctx context.Context, rec RevokedNative
 			return err
 		}
 		_, err := tx.ExecContext(ctx,
-			`INSERT INTO revoked_native_devices(device_id, user_id, secret_hash, revoked_at, expires_at, row_live)
-			 VALUES(?, ?, ?, ?, ?, ?)
+			`INSERT INTO revoked_native_devices(device_id, user_id, secret_hash, revoked_at, expires_at, row_live, sign_in_again)
+			 VALUES(?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(device_id) DO UPDATE SET
 			   user_id = excluded.user_id,
 			   secret_hash = excluded.secret_hash,
 			   revoked_at = excluded.revoked_at,
 			   expires_at = excluded.expires_at,
-			   row_live = excluded.row_live`,
-			rec.DeviceID, rec.UserID, rec.SecretHash, rec.RevokedAt, rec.ExpiresAt, boolInt(rec.RowLive))
+			   row_live = excluded.row_live,
+			   sign_in_again = CASE WHEN revoked_native_devices.sign_in_again = 0 THEN 0 ELSE excluded.sign_in_again END`,
+			rec.DeviceID, rec.UserID, rec.SecretHash, rec.RevokedAt, rec.ExpiresAt, boolInt(rec.RowLive), boolInt(rec.SignInAgain))
 		return err
 	})
 }
@@ -157,11 +162,13 @@ func (s *Store) GetRevokedNativeDevice(ctx context.Context, deviceID string, now
 		return RevokedNativeDevice{}, false, nil
 	}
 	var rec RevokedNativeDevice
+	var signInAgain int64
 	err := s.db.QueryRowContext(ctx,
-		`SELECT device_id, user_id, secret_hash, revoked_at, expires_at
+		`SELECT device_id, user_id, secret_hash, revoked_at, expires_at, sign_in_again
 		 FROM revoked_native_devices WHERE device_id = ? AND expires_at > ?`,
 		deviceID, now.UTC().Unix()).
-		Scan(&rec.DeviceID, &rec.UserID, &rec.SecretHash, &rec.RevokedAt, &rec.ExpiresAt)
+		Scan(&rec.DeviceID, &rec.UserID, &rec.SecretHash, &rec.RevokedAt, &rec.ExpiresAt, &signInAgain)
+	rec.SignInAgain = signInAgain != 0
 	if errors.Is(err, sql.ErrNoRows) {
 		return RevokedNativeDevice{}, false, nil
 	}

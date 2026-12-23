@@ -794,7 +794,7 @@ const (
 	sharedRemoveSubscription = `DELETE FROM kypost_user_state.notifications WHERE org_id = $1 AND scope_id = $2 AND endpoint = $3`
 	sharedRenewDevice        = `UPDATE kypost_user_state.native_devices SET expires_at = $3, hard_expires_at = $4
  WHERE org_id = $1 AND scope_id = $2 AND device_id = $5 AND secret_hash = $6 AND expires_at = $7
-   AND (hard_expires_at = 0 OR hard_expires_at = $4)`
+   AND (hard_expires_at = 0 OR hard_expires_at >= $4)`
 	sharedRemoveDevice     = `DELETE FROM kypost_user_state.native_devices WHERE org_id = $1 AND scope_id = $2 AND device_id = $3`
 	sharedSetEnrollmentKey = `UPDATE kypost_user_state.native_devices
  SET enrollment_public_key = $3, enrollment_key_at = $4, enrollment_envelope_versions = $5, openpgp = $6, updated_at = $7

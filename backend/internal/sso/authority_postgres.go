@@ -153,15 +153,25 @@ var pgAuthorityFingerprint = sync.OnceValues(func() ([]string, error) {
 
 var pgAuthorityPools = struct {
 	sync.Mutex
-	m map[string]*sql.DB
-}{m: map[string]*sql.DB{}}
+	m map[string]pgAuthorityHandle
+}{m: map[string]pgAuthorityHandle{}}
+
+// pgAuthorityHandle is a held pool, and whether it was opened to look only.
+type pgAuthorityHandle struct {
+	*sql.DB
+	looks bool
+}
 
 // pgAuthorityPool is the held, verified pool on the schema for path.
 func pgAuthorityPool(ctx context.Context, path string) (*sql.DB, error) {
 	pgAuthorityPools.Lock()
 	defer pgAuthorityPools.Unlock()
-	if db := pgAuthorityPools.m[path]; db != nil {
-		return db, nil
+	looks := dbbackend.Inspects()
+	if held := pgAuthorityPools.m[path]; held.DB != nil && held.looks == looks {
+		return held.DB, nil
+	} else if held.DB != nil {
+		_ = held.Close() // a handle keeps the rights it was opened with
+		delete(pgAuthorityPools.m, path)
 	}
 	db, err := dbbackend.Open(path, dbbackend.Options{Kind: AuthorityKind})
 	if errors.Is(err, os.ErrNotExist) {
@@ -186,7 +196,7 @@ func pgAuthorityPool(ctx context.Context, path string) (*sql.DB, error) {
 		_ = db.Close()
 		return nil, authorityErr(err)
 	}
-	pgAuthorityPools.m[path] = db
+	pgAuthorityPools.m[path] = pgAuthorityHandle{db, looks}
 	return db, nil
 }
 
@@ -194,8 +204,8 @@ func pgAuthorityPool(ctx context.Context, path string) (*sql.DB, error) {
 func dropPGAuthorityPool(path string) {
 	pgAuthorityPools.Lock()
 	defer pgAuthorityPools.Unlock()
-	if db := pgAuthorityPools.m[path]; db != nil {
-		_ = db.Close()
+	if held := pgAuthorityPools.m[path]; held.DB != nil {
+		_ = held.Close()
 		delete(pgAuthorityPools.m, path)
 	}
 }

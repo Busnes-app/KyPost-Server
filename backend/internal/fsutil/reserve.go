@@ -14,18 +14,13 @@ var ErrDriveReserve = errors.New("the drive reserve is reached; new mail waits u
 var statfs = syscall.Statfs
 
 // DiskSpace reports the bytes an unprivileged writer may still use, and the
-// size, of the filesystem holding path. Block counts are in fragment-size
-// units (Frsize; Bsize is only the preferred I/O size when it is set). Tests
-// replace it.
+// size, of the filesystem holding path. Tests replace it.
 var DiskSpace = func(path string) (free, total uint64, err error) {
 	var st syscall.Statfs_t
 	if err := statfs(path, &st); err != nil {
 		return 0, 0, err
 	}
-	unit := uint64(st.Frsize)
-	if unit == 0 {
-		unit = uint64(st.Bsize)
-	}
+	unit := blockUnit(&st)
 	return st.Bavail * unit, st.Blocks * unit, nil
 }
 

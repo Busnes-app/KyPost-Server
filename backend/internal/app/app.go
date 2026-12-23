@@ -43,7 +43,7 @@ import (
 )
 
 // Run dispatches the process mode and blocks until shutdown for long-running modes.
-func Run(args []string) error {
+func Run(args []string) (err error) {
 	// Every way in, first: a hosted build has no single-tenant mode to fall back to.
 	if err := config.HostedCommand(args); err != nil {
 		return err
@@ -98,7 +98,9 @@ func Run(args []string) error {
 		}
 	}
 	// Before any store opens: a Postgres configuration that cannot be used refuses
-	// every command instead of falling back to SQLite.
+	// every command instead of falling back to SQLite. It comes before the check for a
+	// restored database, since it touches no row: it creates the citext extension and the
+	// store catalog where they are missing (root in dbbackend).
 	if err := dbbackend.Check(context.Background()); err != nil {
 		return err
 	}
@@ -175,7 +177,8 @@ func Run(args []string) error {
 	// Past the release gate: every cell a multi start serves needs its masked relay region code
 	// (MH9), checked before any store opens.
 	if tmode, _, _ := config.Tenancy(); tmode == config.TenancyMulti {
-		cells, err := config.Cells(os.Getenv("KY_CELLS"))
+		var cells []string // no :=, the deferred outcome needs Run's own err
+		cells, err = config.Cells(os.Getenv("KY_CELLS"))
 		if err == nil {
 			err = tenancy.CheckRelayCodes(cells)
 		}
@@ -188,6 +191,10 @@ func Run(args []string) error {
 		if err != nil {
 			return err
 		}
+		defer func() {
+			dbbackend.CheckConnections(nil)
+			err = guard.outcome(err)
+		}()
 	}
 	feedbackSigner, err := tenancy.LoadFeedbackSigner(config.SecretDir())
 	if err != nil {

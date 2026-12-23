@@ -239,6 +239,9 @@ func CheckEnv() error {
 	if _, err := AndroidAssetLinks(); err != nil {
 		bad = append(bad, err.Error())
 	}
+	if _, err := AppleAppSiteAssociation(); err != nil {
+		bad = append(bad, err.Error())
+	}
 	if mode, _, err := Tenancy(); err != nil {
 		bad = append(bad, err.Error())
 	} else if mode == TenancyMulti && !MultiTenantBuild {

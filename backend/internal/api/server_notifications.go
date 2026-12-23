@@ -803,6 +803,7 @@ func (s *Server) persistNativeDevice(w http.ResponseWriter, r *http.Request, sto
 		nowUnix := time.Now().UTC().Unix()
 		device.ExpiresAt = nowUnix + int64(state.HostedNativeDeviceIdleTTL/time.Second)
 		device.HardExpiresAt = nowUnix + int64(state.HostedNativeDeviceHardTTL/time.Second)
+		device.ExpiresAt, device.HardExpiresAt, _ = state.HostedNativeDeviceBounds(device)
 	}
 	if err := upsert(device); err != nil {
 		// See the same branch on the web-push subscription handler: at the cap

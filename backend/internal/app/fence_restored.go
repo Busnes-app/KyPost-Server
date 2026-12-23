@@ -128,7 +128,7 @@ func runFenceRestored(args []string, stdout io.Writer) error {
 			_ = st.Close()
 		}
 	}()
-	restored.Accept = func(ctx context.Context) error { return (&restoreGuard{objects: objects}).accept(ctx, st) }
+	restored.Accept = func(ctx context.Context) error { return newRestoreGuard(objects).accept(ctx, st) }
 	err = restored.Run(ctx, locks, alone, func(report *backup.RestoreReport) error {
 		if err := show(report); err != nil {
 			return err
@@ -141,6 +141,10 @@ func runFenceRestored(args []string, stdout io.Writer) error {
 		}
 		var err error
 		if objects, closeStores, err = openRestoredStores(ctx, restored, staffOrg, cells); err != nil {
+			return err
+		}
+		// The ledger's own handle for the changes, compared as the report's was.
+		if _, err := restored.Life.NativeRestoreMailboxes(stateDir); err != nil {
 			return err
 		}
 		if st, err = state.New(stateDir); err != nil {
