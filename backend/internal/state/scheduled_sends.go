@@ -80,7 +80,8 @@ func (s *Store) AddScheduledSend(ctx context.Context, r ScheduledSend, limit int
 			if is, err = dbbackend.Committed(ctx, tx, xact); err != nil || !is {
 				return err
 			}
-			return tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM scheduled_sends WHERE id=? AND user_id=?)`, r.ID, r.UserID).Scan(&is)
+			return tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM scheduled_sends WHERE id=? AND user_id=? AND mailbox=? AND send_at=? AND created_at=?)`,
+				r.ID, r.UserID, r.Mailbox, r.SendAt, r.CreatedAt).Scan(&is)
 		})
 		return is, err
 	})

@@ -165,9 +165,13 @@ func (s *Store) txSettled(ctx context.Context, xact *string, fn func(context.Con
 	if refused {
 		return err
 	}
-	return dbbackend.SettleCommit(ctx, err, *xact, func(ctx context.Context) (is bool, err error) {
+	return s.settleShared(ctx, err, *xact, landed)
+}
+
+func (s *Store) settleShared(ctx context.Context, err error, xact string, landed func(context.Context, pgx.Tx) (bool, error)) error {
+	return dbbackend.SettleCommit(ctx, err, xact, func(ctx context.Context) (is bool, err error) {
 		err = s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) (err error) {
-			if err = tx.QueryRow(ctx, dbbackend.CommittedSQL, *xact).Scan(&is); err != nil || !is {
+			if err = tx.QueryRow(ctx, dbbackend.CommittedSQL, xact).Scan(&is); err != nil || !is {
 				return err
 			}
 			is, err = landed(ctx, tx)
@@ -206,7 +210,7 @@ type appendShared struct {
 func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, error) {
 	var id int64
 	var dup bool
-	var xact string
+	var xact, at string
 	err := s.txSettled(ctx, &xact, func(ctx context.Context, tx pgx.Tx) error {
 		if a.gateway != "" {
 			var oldEnvelope, oldDigest, oldCopyID string
@@ -254,7 +258,7 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 		if err := s.checkPool(ctx, int64(len(a.raw)), a.gateway != ""); err != nil {
 			return err
 		}
-		headers, at, err := rawMetadata(a.raw)
+		headers, received, err := rawMetadata(a.raw)
 		if err != nil {
 			return err
 		}
@@ -268,11 +272,12 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 		if a.imported != nil {
 			seen, starred = !a.imported.Unseen, a.imported.Starred
 			if !a.imported.Received.IsZero() {
-				at = a.imported.Received.UTC()
+				received = a.imported.Received.UTC()
 			}
 		}
+		at = received.Format(time.RFC3339)
 		if id, err = s.insertMessageShared(ctx, tx, newMessage{folder: a.folder, raw: a.raw, stored: a.stored, pending: a.pending,
-			isPGP: a.isPGP, digest: a.digest, headers: headers, subject: subject, at: at.Format(time.RFC3339), seen: seen, starred: starred, draft: a.draft,
+			isPGP: a.isPGP, digest: a.digest, headers: headers, subject: subject, at: at, seen: seen, starred: starred, draft: a.draft,
 			copyID: a.copy.id, xact: &xact}); err != nil {
 			return err
 		}
@@ -304,7 +309,7 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 				if _, err := tx.Exec(ctx, "SAVEPOINT apply_verdict"); err != nil {
 					return err
 				}
-				nextFolder, verr := s.applyVerdictShared(ctx, tx, id, at, a.verdict)
+				nextFolder, verr := s.applyVerdictShared(ctx, tx, id, received, a.verdict)
 				if verr != nil {
 					if ctx.Err() != nil {
 						return verr
@@ -322,7 +327,7 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 					folder = nextFolder
 				}
 			} else {
-				if folder, err = s.applyVerdictShared(ctx, tx, id, at, a.verdict); err != nil {
+				if folder, err = s.applyVerdictShared(ctx, tx, id, received, a.verdict); err != nil {
 					return err
 				}
 			}
@@ -331,10 +336,8 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 			return err
 		}
 		return committing(a.pending)
-	}, func(ctx context.Context, tx pgx.Tx) (is bool, err error) {
-		err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.messages WHERE org_id = $1 AND mailbox_id = $2 AND id = $3 AND digest = $4)`,
-			s.org(), s.mbx(), id, a.digest).Scan(&is)
-		return is, err
+	}, func(ctx context.Context, tx pgx.Tx) (bool, error) {
+		return s.writtenShared(ctx, tx, written{id: id, folder: a.folder, digest: a.digest, copyID: a.copy.id, at: at, gateway: a.gateway, delivery: a.delivery, envelope: a.envelope})
 	})
 	if err != nil {
 		return 0, err
@@ -344,6 +347,11 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 	}
 	s.notifyPoolCommit(ctx)
 	return id, nil
+}
+
+func (s *Store) writtenShared(ctx context.Context, tx pgx.Tx, w written) (is bool, err error) {
+	err = tx.QueryRow(ctx, writtenSQL("kypost_mail.messages", "kypost_mail.receipts", "m.org_id = $9 AND m.mailbox_id = $10"), append(w.args(), s.org(), s.mbx())...).Scan(&is)
+	return is, err
 }
 
 // usageShared reads the trigger-kept counters on the parent row.

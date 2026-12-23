@@ -785,7 +785,8 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	}
 	if err = commitBody(tx, pending); err != nil {
 		_ = tx.Rollback() // its lock, where the commit was never sent
-		if err = s.settle(ctx, err, xact, "SELECT EXISTS (SELECT 1 FROM messages WHERE id=? AND digest=?)", id, digest); err != nil {
+		w := written{id: id, folder: folder, digest: digest, copyID: copy.id, at: at.Format(time.RFC3339), gateway: gateway, delivery: delivery, envelope: envelope}
+		if err = s.settle(ctx, err, xact, w.stored); err != nil {
 			return 0, err
 		}
 	}
@@ -793,20 +794,46 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	return id, nil
 }
 
-// settle is dbbackend.SettleCommit for a write of this mailbox, whose row exists looks for. A
+// written is what makes a stored message this very write. The transaction's number and the
+// counter's ID alone don't: after a failover the new primary can give out both again, to another
+// write with the same bytes. A received message is told by its receipt, which never changes and
+// names one delivery of one server; its folder may already be another (a rule, the person).
+// Any other write is told by its folder, bytes and time. A row equal in all of that is the same
+// message in the same place, whoever wrote it: "stored" is true, and nothing is missing.
+type written struct {
+	id                                                      int64
+	folder, digest, copyID, at, gateway, delivery, envelope string
+}
+
+func (w written) args() []any {
+	return []any{w.id, w.digest, w.copyID, w.gateway, w.delivery, w.envelope, w.folder, w.at}
+}
+
+func (w written) stored(ctx context.Context, tx *sql.Tx) (is bool, err error) {
+	err = tx.QueryRowContext(ctx, writtenSQL("messages", "receipts", "true"), w.args()...).Scan(&is)
+	return is, err
+}
+
+// writtenSQL looks for written's row, its args in $1 to $8; scope limits m and r to one mailbox.
+func writtenSQL(messages, receipts, scope string) string {
+	return `SELECT EXISTS (SELECT 1 FROM ` + messages + ` AS m WHERE ` + scope + ` AND m.id = $1 AND m.digest = $2 AND m.copy_id = $3
+ AND CASE WHEN $4::text = '' THEN m.folder = $7 AND m.at_utc = $8
+ ELSE EXISTS (SELECT 1 FROM ` + receipts + ` AS r WHERE ` + strings.ReplaceAll(scope, "m.", "r.") + ` AND r.gateway = $4 AND r.delivery = $5 AND r.envelope = $6 AND r.digest = $2 AND r.message_id = $1) END)`
+}
+
+// settle is dbbackend.SettleCommit for a write of this mailbox, whose row landed looks for. A
 // write transaction takes the store's lock when it begins, so a commit still running is over.
-func (s *Store) settle(ctx context.Context, err error, xact, exists string, args ...any) error {
-	return dbbackend.SettleCommit(ctx, err, xact, func(ctx context.Context) (is bool, err error) {
+func (s *Store) settle(ctx context.Context, err error, xact string, landed func(context.Context, *sql.Tx) (bool, error)) error {
+	return dbbackend.SettleCommit(ctx, err, xact, func(ctx context.Context) (bool, error) {
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
 			return false, err
 		}
 		defer func() { _ = tx.Rollback() }()
-		if is, err = dbbackend.Committed(ctx, tx, xact); err != nil || !is {
+		if is, err := dbbackend.Committed(ctx, tx, xact); err != nil || !is {
 			return false, err
 		}
-		err = tx.QueryRowContext(ctx, exists, args...).Scan(&is)
-		return is, err
+		return landed(ctx, tx)
 	})
 }
 

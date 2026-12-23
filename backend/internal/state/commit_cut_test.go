@@ -31,7 +31,7 @@ func TestScheduledWithoutAnAnswer(t *testing.T) {
 // A scheduled message is only called stored when this very one is: not when its ID is taken,
 // and not when its commit never happened and another got the ID.
 func TestScheduledUnderATakenID(t *testing.T) {
-	lose, lost := dbbackend.LoseCommitForTest(t)
+	interrupt, interrupted := dbbackend.InterruptCommitForTest(t)
 	s, err := New(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -46,12 +46,12 @@ func TestScheduledUnderATakenID(t *testing.T) {
 	if err := add("one", "second"); err == nil {
 		t.Error("the ID is taken, and it was reported as stored")
 	}
-	lose(func() {
+	interrupt(false, func() {
 		if err := add("two", "other"); err != nil {
 			t.Error(err)
 		}
 	})
-	if err, ran := add("two", "lost"), lost(); err == nil || !ran {
+	if err, ran := add("two", "lost"), interrupted(); err == nil || !ran {
 		t.Errorf("reported as stored (%v), and another is", ran)
 	}
 }

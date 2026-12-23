@@ -28,9 +28,11 @@ func Committed(ctx context.Context, tx *sql.Tx, xact string) (is bool, err error
 // as failed what is stored: the person or the sending server repeats it, and there are two. Only
 // an error of the COMMIT itself belongs here; any other says that nothing is stored.
 //
-// landed asks, on another connection, whether xact was committed and its row is there: IDs from
-// a counter are given out again after a rollback, and a promoted standby can use a transaction's
-// number again, but not both for the same write. It must first take the lock the write held, so
+// landed asks, on another connection, whether xact was committed and its row is there. IDs from
+// a counter are given out again after a rollback, and a promoted standby can give out both the
+// ID and the transaction's number again, so the row must be equal in all that tells this write
+// from another one: then it is the same thing in the same place, whoever wrote it. What others
+// may have changed since (a worker sent it, a rule moved it) must not count. landed must first take the lock the write held, so
 // that a commit still running is waited for. nil means the write is stored; otherwise err comes
 // back, also when nobody answered in time or the answer is unclear. Then the outcome stays
 // unknown, and nothing the write names may be deleted.
