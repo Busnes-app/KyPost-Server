@@ -453,8 +453,9 @@ A run covers up to 10,000 people, in signed parts of 1,000. It has one hour from
 to the release (`run.expiresAt`; `run.secondsLeft` counts down). When the time is over the run
 ends, the hold stays and nothing has been opened: start a new run.
 
-**Start at a quiet hour.** The resync in step 2 makes sign-ins and token refreshes at KyIdentity
-wait, for every organisation: about 9 seconds for 10,000 people. Never use two connections at once.
+**Start at a quiet hour.** While step 2 queues the resync, about 9 seconds for 10,000 people,
+sign-ins and token refreshes at KyIdentity wait, for every organisation, and fail after 5
+seconds. Never use two connections at once.
 
 You need a global administrator at KyIdentity and an unlinked local administrator with a
 password session here. The calls to KyIdentity are described in its `KYPOST_RECOVERY_EVIDENCE.md`.
