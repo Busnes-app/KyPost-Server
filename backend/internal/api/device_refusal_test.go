@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -372,10 +373,12 @@ func TestStoppedOrgLogoutsShareOneRead(t *testing.T) {
 	for range 20 {
 		deliver()
 	}
-	for waiting := false; !waiting; time.Sleep(time.Millisecond) {
-		srv.orgsReadMu.Lock()
-		waiting = srv.orgsReadNext != nil
-		srv.orgsReadMu.Unlock()
+	// All 20 wait for the second read before the first ends. One still between its status check
+	// and joining could otherwise come after the second began, and rightly ask for another.
+	for deadline := time.Now().Add(time.Minute); waitingForOrgsRead() < 21; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d logouts wait for a read, want 21", waitingForOrgsRead())
+		}
 	}
 	close(release)
 	wg.Wait()
@@ -384,10 +387,30 @@ func TestStoppedOrgLogoutsShareOneRead(t *testing.T) {
 	}
 	deliver()
 	wg.Wait()
-	// The third is for a logout that came while the second was running.
-	if n := reads() - before; n < 2 || n > 3 {
-		t.Fatalf("22 logouts read the organisation list %d times, want 2 or 3", n)
+	if n := reads() - before; n != 2 {
+		t.Fatalf("22 logouts read the organisation list %d times, want 2", n)
 	}
+}
+
+// waitingForOrgsRead counts the goroutines blocked in pollOrgsShared's select: callers that
+// have joined a read which has not ended.
+func waitingForOrgsRead() int {
+	buf := make([]byte, 1<<20)
+	for n := runtime.Stack(buf, true); ; n = runtime.Stack(buf, true) {
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	waiting := 0
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		state, _, _ := strings.Cut(g, "\n")
+		if strings.Contains(state, "[select") && strings.Contains(g, ".pollOrgsShared(") {
+			waiting++
+		}
+	}
+	return waiting
 }
 
 // A sign-in that lands between a restore's logout and its second pass is covered by the
