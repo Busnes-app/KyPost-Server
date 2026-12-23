@@ -80,6 +80,7 @@ func FreshDatabaseForTest(t testing.TB) string {
 	productionNames.Store(true)
 	t.Cleanup(func() {
 		productionNames.Store(false)
+		sharedLayoutSeen.Store(false) // seen in this database only
 		db, err := sql.Open("pgx", base)
 		if err == nil {
 			_, _ = db.Exec(`DROP DATABASE IF EXISTS ` + name + ` WITH (FORCE)`)
