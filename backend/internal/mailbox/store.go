@@ -783,10 +783,27 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 		return 0, err
 	}
 	if err = commitBody(tx, pending); err != nil {
-		return 0, err
+		_ = tx.Rollback() // its lock, where the commit was never sent
+		if err = s.settle(ctx, err, "SELECT EXISTS (SELECT 1 FROM messages WHERE id=? AND digest=?)", id, digest); err != nil {
+			return 0, err
+		}
 	}
 	s.notifyPoolCommit(ctx)
 	return id, nil
+}
+
+// settle is dbbackend.SettleCommit for a write of this mailbox, which exists says is stored. A
+// write transaction takes the store's lock when it begins, so a commit still running is over.
+func (s *Store) settle(ctx context.Context, err error, exists string, args ...any) error {
+	return dbbackend.SettleCommit(ctx, err, func(ctx context.Context) (is bool, err error) {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return false, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		err = tx.QueryRowContext(ctx, exists, args...).Scan(&is)
+		return is, err
+	})
 }
 
 func change(ctx context.Context, tx *sql.Tx, id int64, folder string, removed bool) error {

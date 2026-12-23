@@ -63,7 +63,13 @@ func (s *Store) AddScheduledSend(ctx context.Context, r ScheduledSend, limit int
 		WHERE n < ?8 AND bytes + coalesce(length(?5::bytea),0) <= ?9`),
 		r.ID, r.UserID, r.Mailbox, r.SendAt, r.Sealed, r.Summary, r.CreatedAt, limit, maxBytes)
 	if err != nil {
-		return err
+		// Answered as failed, a stored one is scheduled again and goes out twice.
+		return dbbackend.SettleCommit(ctx, err, func(ctx context.Context) (is bool, err error) {
+			err = s.txContext(pgdialect.ScopedWrite(ctx, pgdialect.ScheduledUser.Key(r.UserID)), func(tx *sql.Tx) error {
+				return tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM scheduled_sends WHERE id=?)`, r.ID).Scan(&is)
+			})
+			return is, err
+		})
 	}
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return errors.Join(ErrScheduledFull, err)

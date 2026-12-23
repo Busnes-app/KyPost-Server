@@ -238,7 +238,9 @@ func (s *Store) QueueOutbound(ctx context.Context, master []byte, id string, job
 		return err
 	}
 	if err = tx.Commit(); err != nil {
-		return err
+		if err = s.settle(ctx, err, "SELECT EXISTS (SELECT 1 FROM outbox WHERE id=?)", id); err != nil {
+			return err
+		}
 	}
 	s.notifyPoolCommit(ctx)
 	return nil

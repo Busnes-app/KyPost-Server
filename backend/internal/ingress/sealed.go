@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sync/atomic"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -91,7 +92,7 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 		if err != nil || !t.matchesSender(sender) || t.digest != digest {
 			return ErrConflict
 		}
-		return tx.Commit()
+		return s.settleAccept(ctx, tx.Commit(), gateway, id, sender, digest)
 	}
 	if err != nil {
 		return err
@@ -103,7 +104,7 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 		if oldDigest != digest {
 			return ErrConflict
 		}
-		return tx.Commit()
+		return s.settleAccept(ctx, tx.Commit(), gateway, id, sender, digest)
 	}
 	bindings, err := readBindings(ctx, tx, gateway, id)
 	if err != nil {
@@ -137,7 +138,7 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 		if err := archive(ctx, tx, s.postgres, "INSERT", "imported", "gateway=? AND id=? AND state='staged'", gateway, id); err != nil {
 			return err
 		}
-		return tx.Commit()
+		return s.settleAccept(ctx, tx.Commit(), gateway, id, sender, digest)
 	}
 	err = saveCopyReceipts(ctx, tx, gateway, id, headers, bound, copies != nil, junk)
 	if err != nil {
@@ -159,7 +160,7 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 				return err
 			}
 		}
-		return tx.Commit()
+		return s.settleAccept(ctx, tx.Commit(), gateway, id, sender, digest)
 	}
 	var size int64
 	for m, c := range copies {
@@ -208,7 +209,29 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 			return err
 		}
 	}
-	return tx.Commit()
+	return s.settleAccept(ctx, tx.Commit(), gateway, id, sender, digest)
+}
+
+// settleAccept is dbbackend.SettleCommit for an acceptance: answered as failed, a stored
+// message is sent again, under a new ID, and arrives twice.
+func (s *Store) settleAccept(ctx context.Context, err error, gateway, id, sender, digest string) error {
+	return dbbackend.SettleCommit(ctx, err, func(ctx context.Context) (bool, error) {
+		tx, err := s.db.BeginTx(ctx, nil) // takes the store's lock, as the acceptance did
+		if err != nil {
+			return false, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		var state, stored string
+		err = tx.QueryRowContext(ctx, "SELECT state,digest FROM deliveries WHERE gateway=? AND id=?", gateway, id).Scan(&state, &stored)
+		if errors.Is(err, sql.ErrNoRows) {
+			t, err := archivedDelivery(ctx, tx, gateway, id)
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+			return err == nil && t.matchesSender(sender) && t.digest == digest, err
+		}
+		return err == nil && state != "staged" && stored == digest, err
+	})
 }
 
 func readCopies(ctx context.Context, tx *sql.Tx, gateway, id string) (map[string]Copy, error) {

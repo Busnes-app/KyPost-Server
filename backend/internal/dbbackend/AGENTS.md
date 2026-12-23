@@ -32,6 +32,7 @@ Chooses where every store keeps its databases: SQLite files (default) or one Pos
 ## Work Guidance
 
 - Add a translator rule only when it is true token by token; otherwise give the statement a Postgres text at its call site.
+- **A commit that returns an error may have been carried out** (failover, PgBouncer restart). Delete nothing the write names, and ask `SettleCommit` before answering that it failed, wherever the caller would repeat it: `landed` looks for this very write on another connection, under the lock the write held. `CutCommitForTest(t)` breaks the connection after a commit. Used by `mailbox` (`append`, `QueueOutbound`, both layouts), `ingress.AcceptStamped` and `state.AddScheduledSend`.
 - A synctest bubble that reaches Postgres calls `BubblePoolForTest(t)` first, with the bubble's `t`. That gives the bubble its own pool and catalog handle, created and closed inside it. Borrowing from a pool created outside a bubble is a fatal `WaitGroup` error whenever pgxpool opens a connection inside the bubble. Take long fake-time sleeps before the call: the pool's health check ticks in bubble time.
 
 ## Verification

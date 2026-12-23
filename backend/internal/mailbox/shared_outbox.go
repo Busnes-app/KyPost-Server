@@ -68,7 +68,7 @@ func (s *Store) readOutboundShared(ctx context.Context, master []byte, id string
 
 func (s *Store) queueOutboundShared(ctx context.Context, master []byte, id string, job OutboundJob, plain, sealed []byte) error {
 	replay := false
-	err := s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.txSettled(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		var exists bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.outbox WHERE org_id = $1 AND mailbox_id = $2 AND id = $3)`,
 			s.org(), s.mbx(), id).Scan(&exists); err != nil {
@@ -106,6 +106,9 @@ func (s *Store) queueOutboundShared(ctx context.Context, master []byte, id strin
 		_, err = tx.Exec(ctx, `INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state)
  SELECT $1, $2, $3, g, 'queued' FROM pg_catalog.generate_series(0, $4::bigint - 1) AS g`, s.org(), s.mbx(), id, len(job.Deliveries))
 		return err
+	}, func(ctx context.Context, tx pgx.Tx) (is bool, err error) {
+		err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.outbox WHERE org_id = $1 AND mailbox_id = $2 AND id = $3)`, s.org(), s.mbx(), id).Scan(&is)
+		return is, err
 	})
 	if err == nil && !replay {
 		s.notifyPoolCommit(ctx)

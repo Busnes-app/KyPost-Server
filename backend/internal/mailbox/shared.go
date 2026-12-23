@@ -153,6 +153,27 @@ func (s *Store) tx(ctx context.Context, readOnly, lock bool, fn func(context.Con
 	return dbbackend.ScopedTx(ctx, *s.shared, dbbackend.TxOptions{ReadOnly: readOnly, Lock: lock}, fn)
 }
 
+// txSettled is tx for a write under the mailbox lock whose commit may answer nothing: landed
+// says, under the same lock, whether it is stored (dbbackend.SettleCommit).
+func (s *Store) txSettled(ctx context.Context, fn func(context.Context, pgx.Tx) error, landed func(context.Context, pgx.Tx) (bool, error)) error {
+	refused := false
+	err := s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+		err := fn(ctx, tx)
+		refused = err != nil
+		return err
+	})
+	if refused {
+		return err
+	}
+	return dbbackend.SettleCommit(ctx, err, func(ctx context.Context) (is bool, err error) {
+		err = s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) (err error) {
+			is, err = landed(ctx, tx)
+			return err
+		})
+		return is, err
+	})
+}
+
 func (s *Store) org() string { return s.shared.OrgID }
 func (s *Store) mbx() string { return s.shared.EntityID }
 
@@ -182,7 +203,7 @@ type appendShared struct {
 func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, error) {
 	var id int64
 	var dup bool
-	err := s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.txSettled(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		if a.gateway != "" {
 			var oldEnvelope, oldDigest, oldCopyID string
 			// A retired message (sys_retire_mailbox_rows) leaves its receipt
@@ -306,6 +327,10 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 			return err
 		}
 		return committing(a.pending)
+	}, func(ctx context.Context, tx pgx.Tx) (is bool, err error) {
+		err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.messages WHERE org_id = $1 AND mailbox_id = $2 AND id = $3 AND digest = $4)`,
+			s.org(), s.mbx(), id, a.digest).Scan(&is)
+		return is, err
 	})
 	if err != nil {
 		return 0, err
