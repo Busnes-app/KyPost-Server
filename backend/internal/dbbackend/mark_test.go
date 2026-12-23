@@ -249,6 +249,39 @@ func TestStartTakesNoLockOnTheMarks(t *testing.T) {
 	}
 }
 
+// An earlier build made the table with the start of the transaction as the mark's time, and it
+// keeps that default. A mark still gets the time it was left at.
+func TestMarkOfALongTransactionInAnOldTable(t *testing.T) {
+	FreshDatabaseForTest(t)
+	if _, err := root(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalog.Exec(`DROP TABLE kypost_catalog.commit_marks;
+CREATE TABLE kypost_catalog.commit_marks (id UUID PRIMARY KEY, created TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (created, id));
+` + pgdialect.MarkDDL); err != nil {
+		t.Fatal(err)
+	}
+	pool, err := sharedPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(t.Context())) }()
+	var late bool
+	if _, err := tx.Exec(t.Context(), `SELECT pg_sleep(0.05)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(t.Context(), pgdialect.MarkSQL(pgdialect.NewMark())); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRow(t.Context(), `SELECT created >= now() + interval '50 milliseconds' FROM kypost_catalog.commit_marks`).Scan(&late); err != nil || !late {
+		t.Errorf("the mark has the time the transaction began (%v)", err)
+	}
+}
+
 // Only marks nobody asks for any more are deleted.
 func TestPruneCommitMarks(t *testing.T) {
 	FreshDatabaseForTest(t)
