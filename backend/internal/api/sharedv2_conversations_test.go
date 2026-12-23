@@ -28,6 +28,11 @@ type headersOnly struct{ imapadapter.Client }
 func sharedThreadClient(t *testing.T) (*mailbox.Store, *mailbox.Client) {
 	t.Helper()
 	ctx := context.Background()
+	// Multi mode stores nothing without the seal every mailbox-writing process
+	// installs; these accounts have no key, so it stores the bytes as they are.
+	t.Cleanup(mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
+		return raw, nil, func() {}, nil
+	}))
 	o, _ := objecttest.NewFake(t, false, "c1")
 	mailbox.SetObjectBodies(func(mailbox.Owner) (*vol.Object, mailbox.BodyScope, error) {
 		return o, mailbox.BodyScope{Cell: "c1", Org: "0d6c8d5e-5f4e-4c1a-9a43-6f2b1c0e7a01"}, nil
