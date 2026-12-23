@@ -72,6 +72,14 @@ type NotificationSubscription struct {
 	P256DH    string `json:"p256dh"`
 	UserAgent string `json:"userAgent,omitempty"`
 	UpdatedAt string `json:"updatedAt"`
+	// The sign-in of the web session that stored it, as NativeDevice has. Empty without one.
+	SSOIssuer   string `json:"-"`
+	SSOClientID string `json:"-"`
+	SSOSubject  string `json:"-"`
+	SSOSID      string `json:"-"`
+	SSOIssuedAt int64  `json:"-"`
+	// SessionMark names that web session, any kind of sign-in. It is no credential.
+	SessionMark string `json:"-"`
 }
 
 type NativeDevice struct {
@@ -1182,12 +1190,92 @@ func (s *Store) pullAfter(after int64) (int64, []pullRow, error) {
 
 // ---- web push subscriptions ------------------------------------------------
 
+// subscriptionsWithoutSignInEnd is when a hosted subscription from before sign-ins were
+// stored ends. A visit until then gives it one, and every subscription stored since has one
+// (api.storeSessionSubscription), so only a browser not used until then loses its own.
+var subscriptionsWithoutSignInEnd = time.Date(2027, time.January, 25, 0, 0, 0, 0, time.UTC)
+
+// LiveNotificationSubscriptions lists the subscriptions that may be sent to. In hosted
+// multi-tenant mode one ends HostedNativeDeviceHardTTL after its sign-in, as a phone does,
+// and is removed here.
+func (s *Store) LiveNotificationSubscriptions(hosted bool, now time.Time) ([]NotificationSubscription, error) {
+	subs, err := s.ListNotificationSubscriptionsStrict()
+	if err != nil || !hosted {
+		return subs, err
+	}
+	return slices.DeleteFunc(subs, func(sub NotificationSubscription) bool {
+		end := subscriptionsWithoutSignInEnd
+		if sub.SSOIssuedAt > 0 {
+			end = time.Unix(sub.SSOIssuedAt, 0).Add(HostedNativeDeviceHardTTL)
+		}
+		if now.Before(end) {
+			return false
+		}
+		_, _ = s.EndNotificationSubscription(sub) // else the next listing does
+		return true
+	}), nil
+}
+
+// HoldsNotificationSubscription reports whether endpoint is still stored for this account.
+func (s *Store) HoldsNotificationSubscription(endpoint string) (held bool, err error) {
+	if s.shared != nil {
+		err = s.row(sharedHoldsSubscription, []any{endpoint}, &held)
+		return held, err
+	}
+	err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM notifications WHERE endpoint = ?)`, endpoint).Scan(&held)
+	return held, err
+}
+
+// HoldsNativeDevice reports whether deviceID is still paired with that secret.
+func (s *Store) HoldsNativeDevice(deviceID, secretHash string) (held bool, err error) {
+	if s.shared != nil {
+		err = s.row(sharedHoldsDevice, []any{deviceID, secretHash}, &held)
+		return held, err
+	}
+	err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM native_devices WHERE device_id = ? AND secret_hash = ?)`, deviceID, secretHash).Scan(&held)
+	return held, err
+}
+
+// EndNotificationSubscriptions removes the subscriptions match names.
+func (s *Store) EndNotificationSubscriptions(match func(NotificationSubscription) bool) error {
+	subs, err := s.ListNotificationSubscriptionsStrict()
+	if err != nil {
+		return err
+	}
+	for _, sub := range subs {
+		if !match(sub) {
+			continue
+		}
+		if _, err := s.EndNotificationSubscription(sub); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// EndNotificationSubscription removes sub only while it is still what was read or stored: a
+// later sign-in, or a later visit, may have stored the same endpoint since.
+func (s *Store) EndNotificationSubscription(sub NotificationSubscription) (bool, error) {
+	args := []any{sub.Endpoint, sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject, sub.SSOSID, sub.SSOIssuedAt, sub.UpdatedAt}
+	if s.shared != nil {
+		n, err := s.exec(sharedEndSubscription, args...)
+		return n > 0, err
+	}
+	res, err := s.db.Exec(`DELETE FROM notifications WHERE endpoint = ? AND sso_issuer = ? AND sso_client_id = ?
+		AND sso_subject = ? AND sso_sid = ? AND sso_issued_at = ? AND updated_at = ?`, args...)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 func (s *Store) ListNotificationSubscriptionsStrict() ([]NotificationSubscription, error) {
 	if s.shared != nil {
 		return s.listSubscriptionsShared()
 	}
 	rows, err := s.db.Query(
-		`SELECT endpoint, auth, p256dh, user_agent, updated_at FROM notifications ORDER BY seq`)
+		`SELECT endpoint, auth, p256dh, user_agent, updated_at, sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, session_mark FROM notifications ORDER BY seq`)
 	if err != nil {
 		slog.Error("state read failed", "field", "notifications", "dir", s.baseDir, "error", err.Error())
 		return nil, err
@@ -1196,7 +1284,7 @@ func (s *Store) ListNotificationSubscriptionsStrict() ([]NotificationSubscriptio
 	hasSealed := false
 	for rows.Next() {
 		var n NotificationSubscription
-		if err := rows.Scan(&n.Endpoint, &n.Auth, &n.P256DH, &n.UserAgent, &n.UpdatedAt); err != nil {
+		if err := rows.Scan(&n.Endpoint, &n.Auth, &n.P256DH, &n.UserAgent, &n.UpdatedAt, &n.SSOIssuer, &n.SSOClientID, &n.SSOSubject, &n.SSOSID, &n.SSOIssuedAt, &n.SessionMark); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -1295,12 +1383,17 @@ func (s *Store) UpsertNotificationSubscription(sub NotificationSubscription) err
 			}
 		}
 		_, err := tx.Exec(
-			`INSERT INTO notifications(endpoint, auth, p256dh, user_agent, updated_at, seq)
-			 VALUES(?, ?, ?, ?, ?, ?)
+			`INSERT INTO notifications(endpoint, auth, p256dh, user_agent, updated_at, seq,
+			   sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, session_mark)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(endpoint) DO UPDATE SET
 			   auth = excluded.auth, p256dh = excluded.p256dh,
-			   user_agent = excluded.user_agent, updated_at = excluded.updated_at`,
-			sub.Endpoint, sealed, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq)
+			   user_agent = excluded.user_agent, updated_at = excluded.updated_at,
+			   sso_issuer = excluded.sso_issuer, sso_client_id = excluded.sso_client_id,
+			   sso_subject = excluded.sso_subject, sso_sid = excluded.sso_sid, sso_issued_at = excluded.sso_issued_at,
+			   session_mark = excluded.session_mark`,
+			sub.Endpoint, sealed, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq,
+			sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject, sub.SSOSID, sub.SSOIssuedAt, sub.SessionMark)
 		return err
 	})
 }
