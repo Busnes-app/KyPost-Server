@@ -630,8 +630,6 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 	setupToken := nativeSetupTokenPrefix + setupRand
 
 	mintNow := time.Now().UTC()
-	expiresAt := mintNow.Add(state.HostedNativeDeviceIdleTTL)
-	hardExpiresAt := mintNow.Add(state.HostedNativeDeviceHardTTL)
 	setupExpiresAt := mintNow.Add(nativeSetupTokenTTL)
 
 	// Persist the paired device FIRST, then mint the epoch- and revocation-fenced setup
@@ -654,9 +652,10 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		SSOSubject:    claims.Sub,
 		SSOSID:        claims.SessionID,
 		SSOIssuedAt:   claims.IssuedAt,
-		ExpiresAt:     expiresAt.Unix(),
-		HardExpiresAt: hardExpiresAt.Unix(),
+		ExpiresAt:     mintNow.Add(state.HostedNativeDeviceIdleTTL).Unix(),
+		HardExpiresAt: mintNow.Add(state.HostedNativeDeviceHardTTL).Unix(),
 	}
+	dev.ExpiresAt, dev.HardExpiresAt, _ = state.HostedNativeDeviceBounds(dev)
 	if s.nativeExchangeBeforeDevicePersist != nil {
 		s.nativeExchangeBeforeDevicePersist()
 	}
@@ -738,8 +737,8 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		"userId":              user.ID,
 		"orgId":               org,
 		"handoffExpected":     present,
-		"expiresAt":           expiresAt.Format(time.RFC3339),
-		"hardExpiresAt":       hardExpiresAt.Format(time.RFC3339),
+		"expiresAt":           time.Unix(dev.ExpiresAt, 0).UTC().Format(time.RFC3339),
+		"hardExpiresAt":       time.Unix(dev.HardExpiresAt, 0).UTC().Format(time.RFC3339),
 	})
 }
 
