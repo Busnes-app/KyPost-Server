@@ -525,7 +525,9 @@ KyIdentity primary ([spec](NATIVE_ADDRESSING_V2.md#mailbox-storage)).
 - **Desired-state rule.** An extra mailbox's addresses are `active` only while
   the mailbox is prepared and not administrator-disabled, besides the owner
   terms above, so subject deactivation or promotion disables every mailbox of
-  the subject and disable/re-enable bump generations through the same rule.
+  the subject and disable/re-enable bump generations through the same rule. A
+  shared mailbox kept open for its members is the exception: its addresses stay
+  `active` under the same generation.
 - **Admin API** (same gates, audit and error mapping as the address routes;
   audit names the mailbox, never an address):
   - `GET /api/admin/mailboxes[?user=<id>]` lists mailboxes with `kind` and
