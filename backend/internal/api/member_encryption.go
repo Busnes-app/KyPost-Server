@@ -18,6 +18,7 @@ import (
 
 const (
 	encryptionRequiredMessage = "Mail to Krotri members must be encrypted on your device. Nothing was sent. Update the app or use webmail."
+	calendarAnswerMessage     = "The organizer is on this server too, so this answer can't go as readable mail. Nothing was sent. Answer in your calendar."
 	savedCopyReadableMessage  = "The copy of this message to keep must be encrypted on your device. Nothing was sent. Update the app or use webmail."
 )
 
@@ -41,9 +42,6 @@ func (s *Server) requireMemberEncryption(ctx context.Context, path string, deliv
 		return nil
 	}
 	mode, _ := config.InternalEncryption() // enforce beside an error
-	if mode == config.EncryptionOff {
-		return nil
-	}
 	var recipients []string
 	for _, d := range deliveries {
 		recipients = append(recipients, d.Recipients...)
@@ -130,7 +128,7 @@ func (s *Server) countMemberEncryption(path, mode, reason string, recipients int
 // savedCopySealed is the rule for the copies a client asks to keep, in Sent or in Drafts.
 func (s *Server) savedCopySealed(path string, copies ...string) bool {
 	mode, _ := config.InternalEncryption()
-	if !s.multiTenant() || mode == config.EncryptionOff || !slices.ContainsFunc(copies, func(raw string) bool {
+	if !s.multiTenant() || !slices.ContainsFunc(copies, func(raw string) bool {
 		return strings.TrimSpace(raw) != "" && !outboundscan.SealedMail([]byte(raw))
 	}) {
 		return true

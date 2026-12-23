@@ -367,13 +367,19 @@ func (s *Server) sendNativeITIPJob(ctx context.Context, feature string, u users.
 		return refuse(http.StatusUnprocessableEntity, "bad_ics", "the invitation cannot be sent as mail")
 	}
 	job := mailbox.OutboundJob{From: from, Deliveries: []mailbox.OutboundDelivery{{Recipients: recipients, Raw: raw}}, Sent: sent,
-		NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision, ExpiresAt: expiresAt, System: feature == "kypulse", Calendar: feature == "kycalendar"}
+		NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision, ExpiresAt: expiresAt, System: feature == "kypulse"}
 	if u.PGPKeyring != nil {
 		job.MaterialGeneration = u.PGPKeyring.MaterialGeneration
 	}
 	sender := s.nativeOutbound()
 	sendCtx := mailbox.WithLocalSortBudget(ctx)
 	first, sendErr := sender.Send(sendCtx, mailboxID, id, job)
+	if errors.As(sendErr, new(*encryptionRequired)) {
+		return refuse(http.StatusConflict, "encryption_required", "a recipient on this server has a key, so this can't go to them as readable mail; nothing was sent")
+	}
+	if errors.Is(sendErr, errMemberKeys) { // asked before the job is stored
+		return errUnavailable
+	}
 	if first.Queued {
 		f := refuse(http.StatusAccepted, "queued", "queued until outside sending capacity is available; delivery will retry automatically")
 		f.keep = true

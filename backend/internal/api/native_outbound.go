@@ -44,7 +44,6 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 	if !ok {
 		return
 	}
-	job.Calendar, _ = r.Context().Value(calendarReplySentKey{}).(bool)
 	id, err := fsutil.NewUUIDv4()
 	if err != nil {
 		http.Error(w, "cannot create native delivery intent; retry later", http.StatusServiceUnavailable)

@@ -1,33 +1,22 @@
 package config
 
 import (
+	"cmp"
 	"strings"
 	"testing"
 )
 
-// A hosted start needs enforce; only a staging server may do less. Every refusal still
-// yields enforce.
+// A hosted start needs a mode, and every refusal still yields enforce.
 func TestInternalEncryption(t *testing.T) {
-	for _, tt := range []struct {
-		mode, staging, want string
-		ok                  bool
-	}{
-		{"enforce", "", EncryptionEnforce, true}, {"enforce", "true", EncryptionEnforce, true},
-		{"report", "true", EncryptionReport, true}, {"off", "true", EncryptionOff, true},
-		{"report", "", EncryptionEnforce, false}, {"off", "false", EncryptionEnforce, false}, {"off", "", EncryptionEnforce, false},
-		{"", "", EncryptionEnforce, false}, {"", "true", EncryptionEnforce, false}, {"Off", "true", EncryptionEnforce, false},
-		{"off", "yes", EncryptionEnforce, false},
-	} {
-		t.Setenv(InternalEncryptionEnv, tt.mode)
-		t.Setenv(InternalEncryptionStagingEnv, tt.staging)
-		if got, err := InternalEncryption(); got != tt.want || (err == nil) != tt.ok {
-			t.Errorf("%q, staging %q: %q, %v", tt.mode, tt.staging, got, err)
+	for mode, want := range map[string]string{"enforce": EncryptionEnforce, " report ": EncryptionReport, "": "", "off": "", "Report": ""} {
+		t.Setenv(InternalEncryptionEnv, mode)
+		if got, err := InternalEncryption(); got != cmp.Or(want, EncryptionEnforce) || (err == nil) != (want != "") {
+			t.Errorf("%q: %q, %v", mode, got, err)
 		}
 	}
 	// The start check asks for it in multi mode only.
 	hostedScannerEnv(t)
 	t.Setenv(InternalEncryptionEnv, "")
-	t.Setenv(InternalEncryptionStagingEnv, "")
 	if err := CheckEnv(); err != nil {
 		t.Errorf("a server for one organisation: %v", err)
 	}

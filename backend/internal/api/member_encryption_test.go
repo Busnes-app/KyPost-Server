@@ -238,15 +238,31 @@ func TestServerBuiltMailNeverGoesToMembersWithAKey(t *testing.T) {
 			t.Errorf("%s: %d %s", body, w.Code, w.Body)
 		}
 	}
-	// The closed list: what the server writes itself stays readable.
+	// An answer to an invitation is no exception: it goes to organizers without a key here.
 	answer := `{"to":"` + b + `","subject":"Accepted: Lunch","body":"x","calendarReply":{"ics":"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:e1@x.test\r\nORGANIZER:mailto:` + b + `\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:` + fx.from + `\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"}}`
-	if job := fx.queued(fx.call(fx.a, http.MethodPost, "/api/mail/send", strings.ReplaceAll(answer, "\r\n", `\r\n`), nil), fx.pending()); job == nil || !job.Calendar {
-		t.Errorf("a calendar answer: %+v", job)
+	before := fx.pending()
+	w := fx.call(fx.a, http.MethodPost, "/api/mail/send", answer, nil)
+	refusedFor(t, "an answer to a member", w, false, b)
+	fx.queued(w, before)
+	if w := fx.call(fx.a, http.MethodPost, "/api/mail/send", strings.ReplaceAll(answer, b, outsider), nil); fx.queued(w, before) == nil {
+		t.Errorf("an answer to someone else: %d %s", w.Code, w.Body)
 	}
+	// Nor is what KyCalendar sends.
+	ics := []byte("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n")
+	for _, method := range []string{"REQUEST", "CANCEL", "REPLY"} {
+		for to, refused := range map[string]bool{b: true, outsider: false} {
+			before := fx.pending()
+			wire := mailmsg.Message{From: fx.from, To: []string{to}, Subject: "s", Body: "b", Calendar: ics, CalendarMethod: method}.Build()
+			f := fx.srv.sendNativeITIP(t.Context(), "kycalendar", must1(fx.srv.users.Get(fx.a.ID)), fx.a.ID, fx.from, []string{to}, wire, wire)
+			if got := f != nil && f.code == "encryption_required"; got != refused || slices.Equal(fx.pending(), before) != refused {
+				t.Errorf("%s to %s: %+v", method, to, f)
+			}
+		}
+	}
+	// The closed list: what the server writes itself.
 	u := must1(fx.srv.users.Get(fx.a.ID))
 	for name, set := range map[string]func(*mailbox.OutboundJob){
 		"":           func(*mailbox.OutboundJob) {},
-		"calendar":   func(j *mailbox.OutboundJob) { j.Calendar = true },
 		"system":     func(j *mailbox.OutboundJob) { j.System = true },
 		"auto reply": func(j *mailbox.OutboundJob) { j.AutoReply = true },
 	} {
@@ -302,25 +318,21 @@ func TestScheduledMailToANewKeyReturns(t *testing.T) {
 	}
 }
 
-// Report and off are for a staging server; anything unclear enforces.
+// Report sends and counts; anything unclear enforces.
 func TestMemberEncryptionModes(t *testing.T) {
 	fx := newRuleFixture(t)
 	b, _ := fx.equip(fx.b)
-	for _, tt := range []struct {
-		mode, staging string
-		sent, logged  bool
-	}{{"enforce", "", false, true}, {"", "", false, true}, {"report", "", false, true}, {"off", "", false, true}, {"typo", "true", false, true}, {"report", "true", true, true}, {"off", "true", true, false}} {
-		t.Setenv(config.InternalEncryptionEnv, tt.mode)
-		t.Setenv(config.InternalEncryptionStagingEnv, tt.staging)
+	for mode, sent := range map[string]bool{"enforce": false, "": false, "off": false, "report": true} {
+		t.Setenv(config.InternalEncryptionEnv, mode)
 		fx.logs.take()
 		before := fx.pending()
 		w := fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(b, fx.readable(b))}})
 		logs := fx.logs.take()
-		if (fx.queued(w, before) != nil) != tt.sent || strings.Contains(logs, "member encryption") != tt.logged {
-			t.Errorf("%+v: %d %s\n%s", tt, w.Code, w.Body, logs)
+		if (fx.queued(w, before) != nil) != sent || !strings.Contains(logs, "member encryption") {
+			t.Errorf("%q: %d %s\n%s", mode, w.Code, w.Body, logs)
 		}
 		if strings.Contains(logs, b) || strings.Contains(logs, fx.b.ID) {
-			t.Errorf("%+v: the log names the recipient: %s", tt, logs)
+			t.Errorf("%q: the log names the recipient: %s", mode, logs)
 		}
 	}
 }

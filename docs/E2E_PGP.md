@@ -1365,15 +1365,20 @@ Self-hosted servers have no such rule.
   recipient that can be encrypted to now, v4 or v6 (`pgpmail.AddressedTo`). The server
   can't open the message, so it can't tell whether a named session key really works.
 - **Kept copies:** Sent and Drafts copies must pass `SealedMail` too.
-- **Exceptions, a closed list:** calendar mail, automatic replies and notices, which this
-  server writes itself (`mailbox.OutboundJob.ServerWritten`). No request field sets them.
+- **Exceptions, a closed list:** automatic replies and notices, which this server writes
+  itself (`mailbox.OutboundJob.ServerWritten`). No request field sets them.
+- **Calendar mail is no exception:** an invitation, change, cancellation or answer is
+  readable, so it goes by mail only to people without a key here, such as everyone on
+  another server. KyCalendar gets `409 encryption_required` and nothing is sent.
 - **Accepted mail:** a message already in the outbox goes out as it was accepted, also
   when it is retried. Scheduled mail is checked when it is accepted and when it is due;
   a recipient who has a key by then sends it back to Drafts.
 - **Unknown is not "no key":** a state that can't be read answers `503`, and nothing is sent.
 - **Switch:** `KYPOST_INTERNAL_ENCRYPTION` ([CONFIGURATION.md](CONFIGURATION.md)). Each
   finding is one log line, `member encryption`, with the path, mode, reason and number of
-  recipients, and no address.
+  recipients, and no address. With `report` a message that would be refused is sent. A send
+  is checked by its route and again by the outbox, so count the lines with path `outbox`,
+  and `saved_copy` from the routes.
 
 ## Mobile plan
 
