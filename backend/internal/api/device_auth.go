@@ -14,8 +14,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -221,6 +223,9 @@ const (
 	retryAfterKDFBusy        = -1 * time.Second
 	retryAfterDeviceRevoked  = -2 * time.Second
 	retryAfterSessionExpired = -3 * time.Second
+	// The person's organisation is known not to be served now: nothing is wrong with the
+	// device or the person, and both go on once it is.
+	retryAfterOrgNotActive = -4 * time.Second
 )
 
 // verifyDeviceSecret is users.VerifyDeviceSecret; tests override it to count
@@ -228,7 +233,8 @@ const (
 var verifyDeviceSecret = users.VerifyDeviceSecret
 
 // checkRevokedNativeDevice consults the 100-day revocation tombstones in root state.db
-// and emits retryAfterDeviceRevoked ONLY after constant-time secret verification succeeds
+// and emits retryAfterDeviceRevoked (or retryAfterSessionExpired, when only the sign-in
+// ended and the person still has their access) ONLY after constant-time secret verification succeeds
 // (preventing device-ID enumeration). A database fault returns retryAfterKDFBusy (503).
 func (s *Server) checkRevokedNativeDevice(ctx context.Context, deviceID, deviceSecret string, strike lockoutReservation) time.Duration {
 	flowStore := s.nativeFlowStore()
@@ -252,7 +258,20 @@ func (s *Server) checkRevokedNativeDevice(ctx context.Context, deviceID, deviceS
 		return 0
 	}
 	s.deviceLockout.cancelAttempt(strike)
-	return retryAfterDeviceRevoked
+	if !tomb.SignInAgain {
+		return retryAfterDeviceRevoked
+	}
+	// Somebody deactivated or removed since is gone, whatever ended the sign-in first.
+	u, err := s.users.Get(tomb.UserID)
+	switch {
+	case errors.Is(err, users.ErrNotFound):
+		return retryAfterDeviceRevoked
+	case err != nil:
+		return retryAfterKDFBusy
+	case !u.Active || s.multiTenant() && u.OrgID == "":
+		return retryAfterDeviceRevoked
+	}
+	return retryAfterSessionExpired
 }
 
 // deviceAuthFromRequest resolves and authenticates the paired device calling
@@ -360,7 +379,7 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 			return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 		}
 		if revRetry := s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike); revRetry != 0 {
-			if revRetry == retryAfterDeviceRevoked {
+			if revRetry != retryAfterKDFBusy {
 				s.deviceSecretCache.delete(deviceID)
 			}
 			return "", state.NativeDevice{}, 0, false, revRetry
@@ -389,6 +408,18 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	}
 	if standing != nil && !temporary {
 		s.deviceLockout.cancelAttempt(strike)
+		// accountStanding answers everything about the person first, so this is only ever
+		// the organisation: the app must not take it for a removed device.
+		if errors.Is(standing, tenancy.ErrNotServed) {
+			// Deleted is final: its members are gone, not waiting.
+			o, err := tenancy.LookupOrg(r.Context(), s.tenancy, u.OrgID)
+			switch {
+			case err != nil:
+				return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
+			case o.Status != suitedir.OrgDeleted:
+				return "", state.NativeDevice{}, 0, false, retryAfterOrgNotActive
+			}
+		}
 		if dev.SSOIssuer != "" {
 			return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
 		}
@@ -426,8 +457,9 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 		}
 		if !settings.Enabled || settings.IssuerURL == "" || settings.ClientID == "" ||
 			dev.SSOIssuer != settings.IssuerURL || dev.SSOClientID != settings.ClientID {
+			// The credential is over, the person is not: sign in again.
 			s.deviceLockout.cancelAttempt(strike)
-			return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
+			return "", state.NativeDevice{}, 0, false, retryAfterSessionExpired
 		}
 	}
 	if s.multiTenant() {
@@ -693,6 +725,10 @@ func writeDeviceAuthFailure(w http.ResponseWriter, retryAfter time.Duration) {
 	}
 	if retryAfter == retryAfterSessionExpired {
 		writeNativeError(w, http.StatusUnauthorized, "session_expired")
+		return
+	}
+	if retryAfter == retryAfterOrgNotActive {
+		writeNativeError(w, http.StatusForbidden, "org_not_active")
 		return
 	}
 	if retryAfter > 0 {

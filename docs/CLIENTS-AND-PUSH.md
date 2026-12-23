@@ -87,6 +87,24 @@ Firebase credential guidance:
 - A central **push relay** (a Cloudflare Worker) delivers native push. The relay holds the one Firebase service account that the published mobile app is built against. This lets anyone run their own server with the same app, with no Firebase account and no recompile.
 - `google-services.json` belongs in the mobile project, usually at `app/google-services.json` in the Android app module. Never commit it.
 
+### Why a paired device is refused
+
+Every route that takes a paired device's credentials answers a refusal the same way, and
+names the reason only after the secret was checked. Act on `code`, never on the text:
+
+| Answer | What it means | What the app does |
+| --- | --- | --- |
+| `401` `device_revoked` | The person was deactivated, removed or unlinked, the account is another person's now, the organisation was deleted, or this device was removed or signed out at KyIdentity | Erase the account's data on the device |
+| `401` `session_expired` | Only the sign-in is over: it expired, the sign-in settings changed, or KyIdentity was restored from a backup | Keep the data and ask for a sign-in |
+| `403` `org_not_active` | The person's organisation is known to be suspended or not served | Keep the data and the credential, say so, and try again later. No new pairing is needed |
+| `503` with `Retry-After` | Not known right now | Keep everything and try again |
+| `429` with `Retry-After` | Too many failed attempts from this address | Wait |
+| `401` without one of these codes | Unknown device or wrong secret | Ask for a new pairing; not a reason to erase |
+
+A device paired with a QR code gets `org_not_active` too, and a plain `401` where a
+signed-in device gets `device_revoked` or `session_expired`. An app that doesn't know
+`org_not_active` must treat any other `403` as an error to show, never as a removal.
+
 ## Push Relays (Cloudflare Workers)
 
 Cloudflare Workers deliver native push. The project maintainer runs them.

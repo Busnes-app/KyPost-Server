@@ -1399,6 +1399,10 @@ func (s *Server) withMailAuth(next http.HandlerFunc) http.HandlerFunc {
 				writeNativeError(w, http.StatusUnauthorized, "session_expired")
 				return
 			}
+			if errors.Is(err, errMailOrgNotActive) {
+				writeNativeError(w, http.StatusForbidden, "org_not_active")
+				return
+			}
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}

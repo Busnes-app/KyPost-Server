@@ -1,0 +1,297 @@
+package api
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
+)
+
+// suiteFeed makes idp answer /api/suite/orgs, as KyIdentity does.
+func suiteFeed(t *testing.T, idp *ssotest.IdP) *orgsIdP {
+	t.Helper()
+	feed := newOrgsIdP(t)
+	idp.Suite = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.SetBasicAuth("kypost", "suite-secret") // newOrgsIdP checks for its own client
+		feed.Config.Handler.ServeHTTP(w, r)
+	})
+	previous := http.DefaultTransport
+	http.DefaultTransport = idp.Transport() // trusts idp's certificate
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	return feed
+}
+
+// backchannelLogout delivers a logout token, with KyIdentity's reason if any, and returns the answer's status.
+func backchannelLogout(t *testing.T, srv *Server, idp *ssotest.IdP, sub, sid, org, reason string) int {
+	t.Helper()
+	token := idp.LogoutToken(t, sub, sid, func(c map[string]any) {
+		c["org_id"] = org
+		if reason != "" {
+			c["ky_reason"] = reason
+		}
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/oidc/backchannel-logout", strings.NewReader(url.Values{"logout_token": {token}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+	return rec.Code
+}
+
+type phone struct{ id, secret string }
+
+// phoneAnswer is what a phone gets on a mail route and on a device route: both the same.
+func phoneAnswer(t *testing.T, srv *Server, p phone) (int, string) {
+	t.Helper()
+	mail := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", p.id, p.secret, nil)
+	device := nativeDeviceRequest(srv, http.MethodGet, "/api/client/version", p.id, p.secret, nil)
+	if mail.Code != device.Code || nativeErrorCode(mail) != nativeErrorCode(device) {
+		t.Fatalf("mail route %d %s, device route %d %s", mail.Code, mail.Body, device.Code, device.Body)
+	}
+	if mail.Code == http.StatusOK {
+		return mail.Code, ""
+	}
+	return mail.Code, nativeErrorCode(mail)
+}
+
+func signedInPhone(t *testing.T, srv *Server, idp *ssotest.IdP, sid string) phone {
+	t.Helper()
+	claims := hostedClaims(true)
+	claims["sid"] = sid
+	ex, rec := nativeStartAndExchange(t, srv, idp, claims, testKeyringPK(t), "198.51.100.80:1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("exchange: %d %s", rec.Code, rec.Body)
+	}
+	return phone{ex.DeviceID, ex.DeviceSecret}
+}
+
+// KyIdentity suspends an organisation and, in the same step, logs out its members. A phone
+// hears that the organisation is not active, never that it was removed, keeps its
+// credential, and goes on once the organisation is active again.
+func TestSuspendedOrgKeepsItsPhones(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	alice := provisionMember(t, srv, db, "alice", orgA)
+	feed := suiteFeed(t, idp)
+	p := signedInPhone(t, srv, idp, "sid-phone")
+	pairedID, pairedSecret := pairNativeDevice(t, srv, alice.ID, "paired-phone")
+	paired := phone{pairedID, pairedSecret}
+	revision := orgRow(t, db, orgA).Revision
+
+	// The cache still says active; only KyIdentity's list knows.
+	feed.set(0, listed(orgA, "suspended", revision+1))
+	// Unreadable list: KyIdentity must deliver again, and nothing has ended.
+	feed.set(http.StatusBadGateway)
+	if code := backchannelLogout(t, srv, idp, "alice", "sid-phone", orgA, "org_not_active"); code != http.StatusServiceUnavailable {
+		t.Fatalf("logout while the organisation list is unreadable: %d, want 503", code)
+	}
+	if code, reason := phoneAnswer(t, srv, p); code != http.StatusOK {
+		t.Fatalf("phone after a logout that was not applied: %d %q", code, reason)
+	}
+	feed.set(0, listed(orgA, "suspended", revision+1))
+	if code := backchannelLogout(t, srv, idp, "alice", "sid-phone", orgA, "org_not_active"); code != http.StatusOK {
+		t.Fatalf("logout for the suspension: %d", code)
+	}
+	for name, p := range map[string]phone{"signed in": p, "paired": paired} {
+		for range deviceMaxFailures + 2 { // no lockout either
+			if code, reason := phoneAnswer(t, srv, p); code != http.StatusForbidden || reason != "org_not_active" {
+				t.Fatalf("%s phone of a suspended organisation: %d %q, want 403 org_not_active", name, code, reason)
+			}
+		}
+	}
+	if _, gone, err := srv.nativeFlowStore().GetRevokedNativeDevice(t.Context(), p.id, time.Now()); err != nil || gone {
+		t.Fatalf("the suspension left a tombstone (%v)", err)
+	}
+	// The suspension stays known however old the last poll is.
+	agePoll(t, db, orgA, tenancy.StaleAfter+time.Hour)
+	if code, reason := phoneAnswer(t, srv, p); code != http.StatusForbidden || reason != "org_not_active" {
+		t.Fatalf("suspended, old cache: %d %q", code, reason)
+	}
+
+	feed.set(0, listed(orgA, "active", revision+2))
+	if err := srv.pollOrgs(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for name, p := range map[string]phone{"signed in": p, "paired": paired} {
+		if code, reason := phoneAnswer(t, srv, p); code != http.StatusOK {
+			t.Fatalf("the same %s phone once active again: %d %q", name, code, reason)
+		}
+	}
+
+	// Deleted is final.
+	setOrg(t, db, orgA, "deleted", true, `{}`)
+	if code, reason := phoneAnswer(t, srv, p); code != http.StatusUnauthorized || reason != "device_revoked" {
+		t.Fatalf("deleted organisation: %d %q, want 401 device_revoked", code, reason)
+	}
+}
+
+// A person disabled or removed is device_revoked whatever else is true: in a suspended
+// organisation, and after the sign-in settings changed.
+func TestDeactivatedPersonsPhoneIsRevoked(t *testing.T) {
+	for name, before := range map[string]func(*testing.T, *Server, *ssotest.IdP, *orgsIdP, int64){
+		"active organisation": func(*testing.T, *Server, *ssotest.IdP, *orgsIdP, int64) {},
+		"suspended organisation": func(t *testing.T, srv *Server, idp *ssotest.IdP, feed *orgsIdP, revision int64) {
+			feed.set(0, listed(orgA, "suspended", revision+1))
+			if code := backchannelLogout(t, srv, idp, "alice", "sid-phone", orgA, "org_not_active"); code != http.StatusOK {
+				t.Fatalf("logout: %d", code)
+			}
+		},
+		"sign-in settings changed": func(t *testing.T, srv *Server, _ *ssotest.IdP, _ *orgsIdP, _ int64) {
+			if err := srv.endSSOSessions(); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, idp, db := nativeMultiSSOServer(t)
+			alice := provisionMember(t, srv, db, "alice", orgA)
+			feed := suiteFeed(t, idp)
+			p := signedInPhone(t, srv, idp, "sid-phone")
+			before(t, srv, idp, feed, orgRow(t, db, orgA).Revision)
+			if _, reason := phoneAnswer(t, srv, p); reason == "device_revoked" {
+				t.Fatal("revoked before the person was")
+			}
+			if _, err := srv.users.Deactivate(alice.ID); err != nil {
+				t.Fatal(err)
+			}
+			if code, reason := phoneAnswer(t, srv, p); code != http.StatusUnauthorized || reason != "device_revoked" {
+				t.Fatalf("deactivated person's phone: %d %q, want 401 device_revoked", code, reason)
+			}
+		})
+	}
+}
+
+// KyIdentity disables a member while their organisation is suspended: their phone is
+// revoked at once and stays so once the organisation is active again; the other member's
+// phone goes on.
+func TestMemberDisabledWhileOrgIsSuspended(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	provisionMember(t, srv, db, "alice", orgA)
+	provisionMember(t, srv, db, "bob", orgA)
+	feed := suiteFeed(t, idp)
+	alice := signedInPhone(t, srv, idp, "sid-alice")
+	claims := hostedClaims(true)
+	claims["sub"], claims["preferred_username"], claims["email"], claims["sid"] = "bob", "u_bob", "bob@example.com", "sid-bob"
+	ex, rec := nativeStartAndExchange(t, srv, idp, claims, testKeyringPK(t), "198.51.100.81:1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("exchange: %d %s", rec.Code, rec.Body)
+	}
+	bob := phone{ex.DeviceID, ex.DeviceSecret}
+	revision := orgRow(t, db, orgA).Revision
+	feed.set(0, listed(orgA, "suspended", revision+1))
+	for _, who := range []string{"alice", "bob"} {
+		if code := backchannelLogout(t, srv, idp, who, "sid-"+who, orgA, "org_not_active"); code != http.StatusOK {
+			t.Fatalf("logout of %s: %d", who, code)
+		}
+	}
+
+	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.updated", "ev-alice-off", 2, orgUser("alice", orgA, false))); got != "applied" {
+		t.Fatalf("disable: %q", got)
+	}
+	revoked := func(when string) {
+		t.Helper()
+		if code, reason := phoneAnswer(t, srv, alice); code != http.StatusUnauthorized || reason != "device_revoked" {
+			t.Fatalf("%s, the disabled member's phone: %d %q, want 401 device_revoked", when, code, reason)
+		}
+	}
+	revoked("suspended")
+	if code, reason := phoneAnswer(t, srv, bob); code != http.StatusForbidden || reason != "org_not_active" {
+		t.Fatalf("suspended, the other member's phone: %d %q", code, reason)
+	}
+	feed.set(0, listed(orgA, "active", revision+2))
+	if err := srv.pollOrgs(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	revoked("active again")
+	if code, reason := phoneAnswer(t, srv, bob); code != http.StatusOK {
+		t.Fatalf("active again, the other member's phone: %d %q", code, reason)
+	}
+}
+
+// A logout without the reason is somebody's: it revokes that phone, whatever the
+// organisation's state, and only that one.
+func TestOrdinaryLogoutRevokesThePhone(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	provisionMember(t, srv, db, "alice", orgA)
+	p, other := signedInPhone(t, srv, idp, "sid-phone"), signedInPhone(t, srv, idp, "sid-other")
+	setOrg(t, db, orgA, "suspended", true, `{}`)
+	if code := backchannelLogout(t, srv, idp, "alice", "sid-phone", orgA, ""); code != http.StatusOK {
+		t.Fatalf("logout: %d", code)
+	}
+	if code, reason := phoneAnswer(t, srv, p); code != http.StatusUnauthorized || reason != "device_revoked" {
+		t.Fatalf("logged-out phone: %d %q, want 401 device_revoked", code, reason)
+	}
+	setOrg(t, db, orgA, "active", true, `{}`)
+	if code, reason := phoneAnswer(t, srv, other); code != http.StatusOK {
+		t.Fatalf("the person's other phone: %d %q", code, reason)
+	}
+}
+
+// A phone kept while its organisation is stopped is still revoked by a later logout without
+// the reason: KyIdentity sends one when the person is disabled or signs out meanwhile.
+func TestSecondLogoutRevokesAKeptPhone(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	provisionMember(t, srv, db, "alice", orgA)
+	feed := suiteFeed(t, idp)
+	p, other := signedInPhone(t, srv, idp, "sid-phone"), signedInPhone(t, srv, idp, "sid-other")
+	revision := orgRow(t, db, orgA).Revision
+	feed.set(0, listed(orgA, "suspended", revision+1))
+	for _, sid := range []string{"sid-phone", "sid-other"} {
+		if code := backchannelLogout(t, srv, idp, "alice", sid, orgA, "org_not_active"); code != http.StatusOK {
+			t.Fatalf("logout for the suspension: %d", code)
+		}
+	}
+	if code, reason := phoneAnswer(t, srv, p); code != http.StatusForbidden || reason != "org_not_active" {
+		t.Fatalf("suspended: %d %q", code, reason)
+	}
+	if code := backchannelLogout(t, srv, idp, "alice", "sid-phone", orgA, ""); code != http.StatusOK {
+		t.Fatalf("second logout: %d", code)
+	}
+	if code, reason := phoneAnswer(t, srv, p); code != http.StatusUnauthorized || reason != "device_revoked" {
+		t.Fatalf("after the second logout: %d %q, want 401 device_revoked", code, reason)
+	}
+	feed.set(0, listed(orgA, "active", revision+2))
+	if err := srv.pollOrgs(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if code, reason := phoneAnswer(t, srv, p); code != http.StatusUnauthorized || reason != "device_revoked" {
+		t.Fatalf("active again: %d %q, want 401 device_revoked", code, reason)
+	}
+	if code, reason := phoneAnswer(t, srv, other); code != http.StatusOK {
+		t.Fatalf("the phone that was not logged out again: %d %q", code, reason)
+	}
+}
+
+// After KyIdentity was restored from a backup every sign-in is over but nobody is gone: the
+// phone is session_expired and keeps its data. A reason this version doesn't know is none.
+func TestSignInAgainLogoutExpiresThePhone(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	alice := provisionMember(t, srv, db, "alice", orgA)
+	p, other := signedInPhone(t, srv, idp, "sid-phone"), signedInPhone(t, srv, idp, "sid-other")
+	for sid, reason := range map[string]string{"sid-phone": "sign_in_again", "sid-other": "something_new"} {
+		if code := backchannelLogout(t, srv, idp, "alice", sid, orgA, reason); code != http.StatusOK {
+			t.Fatalf("logout %q: %d", reason, code)
+		}
+	}
+	for range deviceMaxFailures + 2 {
+		if code, reason := phoneAnswer(t, srv, p); code != http.StatusUnauthorized || reason != "session_expired" {
+			t.Fatalf("after the restore: %d %q, want 401 session_expired", code, reason)
+		}
+	}
+	if code, reason := phoneAnswer(t, srv, other); code != http.StatusUnauthorized || reason != "device_revoked" {
+		t.Fatalf("unknown reason: %d %q, want 401 device_revoked", code, reason)
+	}
+	again := signedInPhone(t, srv, idp, "sid-new")
+	if code, reason := phoneAnswer(t, srv, again); code != http.StatusOK {
+		t.Fatalf("signed in again: %d %q", code, reason)
+	}
+	if _, err := srv.users.Deactivate(alice.ID); err != nil {
+		t.Fatal(err)
+	}
+	if code, reason := phoneAnswer(t, srv, p); code != http.StatusUnauthorized || reason != "device_revoked" {
+		t.Fatalf("deactivated afterwards: %d %q, want 401 device_revoked", code, reason)
+	}
+}
