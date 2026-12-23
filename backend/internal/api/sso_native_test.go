@@ -1335,6 +1335,53 @@ func TestNativeRoutesHostedOnlyAndFallbackPages(t *testing.T) {
 	}
 }
 
+// The Apple association file is served only by a multi-tenant host that names an app, and
+// naming one does not switch the native sign-in routes on.
+func TestAppleAppSiteAssociationRoute(t *testing.T) {
+	const path = "/.well-known/apple-app-site-association"
+	const body = `{"webcredentials":{"apps":["TATYN4X57D.org.kysecurity.mail"]}}`
+	get := func(srv *Server, path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		srv.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec
+	}
+	single, _ := setupSSOTestServer(t)
+	single.appleAppSite = body
+	if rec := get(single, path); rec.Code != http.StatusNotFound {
+		t.Errorf("single-tenant = %d, want 404", rec.Code)
+	}
+	hosted, _, _ := nativeMultiSSOServer(t)
+	hosted.appleAppSite = ""
+	if rec := get(hosted, path); rec.Code != http.StatusNotFound {
+		t.Errorf("unset = %d, want 404", rec.Code)
+	}
+	hosted.androidAssetLinks, hosted.appleAppSite = "", body
+	rec := get(hosted, path)
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "application/json" ||
+		rec.Header().Get("Cache-Control") != "public, max-age=3600" ||
+		rec.Header().Get("Location") != "" || rec.Body.String() != body {
+		t.Errorf("set: code=%d hdr=%v body=%s", rec.Code, rec.Header(), rec.Body)
+	}
+	head := httptest.NewRecorder()
+	hosted.routes().ServeHTTP(head, httptest.NewRequest(http.MethodHead, path, nil))
+	if head.Code != http.StatusOK || head.Header().Get("Content-Type") != "application/json" ||
+		head.Header().Get("Cache-Control") != "public, max-age=3600" {
+		t.Errorf("HEAD: code=%d hdr=%v", head.Code, head.Header())
+	}
+	for _, p := range []string{nativeCallbackPath, "/.well-known/assetlinks.json"} {
+		if rec := get(hosted, p); rec.Code != http.StatusNotFound {
+			t.Errorf("Apple app ID alone switched on %s: %d", p, rec.Code)
+		}
+	}
+	start := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/native/oidc/start", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	hosted.routes().ServeHTTP(start, req)
+	if start.Code != http.StatusNotFound {
+		t.Errorf("Apple app ID alone switched on native sign-in: %d", start.Code)
+	}
+}
+
 // TestNativeExchangeRacingSSOConfigChange verifies that an SSO configuration change or
 // account credential revocation racing with native OIDC exchange can never leave an
 // orphaned device credential behind, and that deviceAuthSnapshot rejects any SSO device

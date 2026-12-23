@@ -267,6 +267,19 @@ func (s *Server) handleAssetLinks(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(s.androidAssetLinks))
 }
 
+// handleAppleAppSiteAssociation tells iOS which app may receive this host's sign-in
+// callback. It switches nothing else on: native sign-in still needs Android's file.
+func (s *Server) handleAppleAppSiteAssociation(w http.ResponseWriter, r *http.Request) {
+	if !s.multiTenant() || s.appleAppSite == "" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(s.appleAppSite))
+}
+
 // handleNativeAndroidCallback is the fail-closed fallback when Android App Link
 // verification did not intercept https://<host>/auth/android/callback. Hosted only
 // with valid Asset Links; runs purely in memory so it still clears #kh= during a DB outage.

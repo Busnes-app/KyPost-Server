@@ -601,8 +601,24 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 		sealed, digest, members = true, pre.digest, pre.members // ImportSealed: the edge sealed it
 	} else if gateway != "" || imported != nil {
 		var release func()
-		sealed, raw, members, release, err = s.sealIncoming(ctx, raw, limit)
+		sealCtx := ctx
+		if imported != nil && ownCopyFolder(folder) {
+			// An import into Sent or Drafts is the account's own copy: sealed
+			// whatever the incoming policy says; too large is skipped, as received
+			// mail is. digest stays the imported bytes', so duplicates still match.
+			sealCtx = OwnCopy(ctx)
+		}
+		sealed, raw, members, release, err = s.sealIncoming(sealCtx, raw, limit)
 		// Held through the commit below: the key cannot change before the message lands.
+		defer release()
+		if err != nil {
+			return 0, err
+		}
+	} else if ownCopyFolder(folder) {
+		// The account's own Sent or Drafts copy: sealed like received mail, large
+		// files left out of the copy so it fits (sealOwnCopy).
+		var release func()
+		sealed, raw, release, _, err = s.sealOwnCopy(ctx, raw, limit)
 		defer release()
 		if err != nil {
 			return 0, err
