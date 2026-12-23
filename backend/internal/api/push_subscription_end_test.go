@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -260,5 +261,87 @@ func TestPhonesEndWhenSubscriptionsCannot(t *testing.T) {
 		return err
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// breakSubscriptions makes user's push subscriptions unreadable until the returned call.
+func breakSubscriptions(t *testing.T, srv *Server, user string) (repair func()) {
+	t.Helper()
+	db := openTestStateDB(t, filepath.Join(srv.userStateDir(user), "state.db"))
+	rename := func(from, to string) {
+		t.Helper()
+		if _, err := db.Exec(`ALTER TABLE ` + from + ` RENAME TO ` + to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rename("notifications", "notifications_away")
+	return func() { t.Helper(); rename("notifications_away", "notifications") }
+}
+
+// A KyIdentity logout ends the phone even when the browser subscription cannot be removed. It
+// is refused then and not recorded: the very same delivery finishes it.
+func TestLogoutEndsThePhoneBeforeTheSubscription(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	alice := provisionMember(t, srv, db, "alice", orgA)
+	p := signedInPhone(t, srv, idp, "sid-1")
+	storeSubscription(t, srv, hostedBrowser(t, srv, idp, "alice", "sid-1", orgA), "https://93.184.216.34/browser", false)
+	repair := breakSubscriptions(t, srv, alice.ID)
+	token := idp.LogoutToken(t, "alice", "sid-1", func(c map[string]any) { c["org_id"] = orgA })
+	deliver := func(when string, want int) {
+		t.Helper()
+		if rec := postLogout(srv, logoutForm(token)); rec.Code != want {
+			t.Fatalf("%s: %d %s, want %d", when, rec.Code, rec.Body, want)
+		}
+	}
+	deliver("subscriptions unreadable", http.StatusServiceUnavailable)
+	if code, reason := phoneAnswer(t, srv, p); code != http.StatusUnauthorized || reason != "device_revoked" {
+		t.Fatalf("phone after the failed delivery: %d %q", code, reason)
+	}
+	if out, err := srv.ssoLifecycle.LoggedOut(sso.SessionIdentity{Issuer: idp.URL(), ClientID: idp.ClientID, Subject: "alice", SessionID: "sid-1"}); err != nil || out {
+		t.Fatalf("a delivery that failed was recorded: %v %v", out, err)
+	}
+	repair()
+	subscriptionsLeft(t, srv, alice.ID, "browser")
+	deliver("delivered again", http.StatusOK)
+	subscriptionsLeft(t, srv, alice.ID)
+	deliver("a real replay", http.StatusBadRequest)
+}
+
+// Changed sign-in settings end everybody's phones, whichever account's subscriptions fail.
+func TestSettingsChangeEndsEveryPhoneDespiteAFailure(t *testing.T) {
+	for _, broken := range []string{"alice", "bob"} {
+		t.Run(broken, func(t *testing.T) {
+			srv, idp, db := nativeMultiSSOServer(t)
+			phones, ids := map[string]phone{}, map[string]string{}
+			for sub, org := range map[string]string{"alice": orgA, "bob": orgB} {
+				ids[sub] = provisionMember(t, srv, db, sub, org).ID
+				storeSubscription(t, srv, hostedBrowser(t, srv, idp, sub, "sid-"+sub, org), "https://93.184.216.34/"+sub, false)
+				claims := hostedClaims(true)
+				claims["sub"], claims["preferred_username"], claims["sid"], claims["org_id"] = sub, "u_"+sub, "sid-phone-"+sub, org
+				claims["keyring_handoff"].(map[string]any)["org_id"] = org
+				ex, rec := nativeStartAndExchange(t, srv, idp, claims, testKeyringPK(t), "198.51.100.82:1")
+				if rec.Code != http.StatusOK {
+					t.Fatalf("exchange %s: %d %s", sub, rec.Code, rec.Body)
+				}
+				phones[sub] = phone{ex.DeviceID, ex.DeviceSecret}
+			}
+			repair := breakSubscriptions(t, srv, ids[broken])
+			if err := srv.endSSOSessions(); err == nil {
+				t.Error("the failure was not reported")
+			}
+			for sub, p := range phones {
+				if code, reason := phoneAnswer(t, srv, p); code != http.StatusUnauthorized || reason != "session_expired" {
+					t.Errorf("%s's phone: %d %q", sub, code, reason)
+				}
+			}
+			repair()
+			for sub, id := range ids {
+				if sub == broken {
+					subscriptionsLeft(t, srv, id, sub)
+				} else {
+					subscriptionsLeft(t, srv, id)
+				}
+			}
+		})
 	}
 }
