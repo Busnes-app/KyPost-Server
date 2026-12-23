@@ -413,6 +413,7 @@ func (s *Service) Audit(action, actor, target, outcome string, details map[strin
 
 // Status is what the screen renders.
 type Status struct {
+	Off           string                     `json:"off,omitempty"` // why this server makes no capsules
 	KeyID         string                     `json:"keyId,omitempty"`
 	Threshold     int                        `json:"threshold,omitempty"`
 	TotalShares   int                        `json:"totalShares,omitempty"`

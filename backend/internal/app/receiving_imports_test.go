@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -231,6 +232,17 @@ func removeStorage(dir string) error {
 		}
 	}
 	return os.RemoveAll(dir)
+}
+
+// waitsForQuota returns once an import is past its first check and the opening of its
+// mailbox, at the quota lock the test holds. The package's tests don't run in parallel, so it
+// is the test's own import.
+func waitsForQuota(t *testing.T) {
+	t.Helper()
+	waitFor(t, 30*time.Second, "an import at the quota lock", func() bool {
+		stacks := make([]byte, 1<<20)
+		return bytes.Contains(stacks[:runtime.Stack(stacks, true)], []byte("receivingRuntime).quotaFence("))
+	})
 }
 
 // purgedClean is the purge's final check for receiving: no mailbox directory, no mailbox
@@ -460,7 +472,7 @@ func TestLeasedImportPurgeFence(t *testing.T) {
 		done := make(chan error, 1)
 		lease(t, r, a.Owner.Mailbox, "w")
 		go func() { _, err := r.importObligationWithBatch(ctx, "w", o, a.Owner.Mailbox, nil); done <- err }()
-		time.Sleep(300 * time.Millisecond) // the worker has passed its first check and waits for the lock
+		waitsForQuota(t) // so the purge cannot take the storage from under a worker still opening it
 		setOrg(t, r.tenancy, receivingOrgA, suitedir.OrgDeleted)
 		if err := removeStorage(a.Dir(r.stateDir)); err != nil {
 			t.Fatal(err)
@@ -487,7 +499,7 @@ func TestLeasedImportPurgeFence(t *testing.T) {
 		lease(t, r, m, "slow")
 		done := make(chan error, 1)
 		go func() { _, err := r.importObligationWithBatch(ctx, "slow", o, m, nil); done <- err }()
-		time.Sleep(300 * time.Millisecond)
+		waitsForQuota(t)
 		expireImportLease(t, r, m)
 		lease(t, r, m, "new")
 		release()
