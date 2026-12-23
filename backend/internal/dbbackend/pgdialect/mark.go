@@ -46,7 +46,11 @@ func NewMark() string {
 // MarkSQL is leaveMark with a NewMark in its text, for a simple-protocol BEGIN.
 func MarkSQL(mark string) string { return strings.Replace(leaveMark, "$1", "'"+mark+"'", 1) }
 
-// markFresh is how old a mark may be at its COMMIT, far below the hour PruneMarks leaves it.
+// MarksKept is how long PruneMarks leaves a mark. A claim can be given back for as long as a
+// database is allowed to be away, a day, and needs its mark until then.
+const MarksKept = 25 * time.Hour
+
+// markFresh is how old a mark may be at its COMMIT, far below MarksKept.
 // A transaction that has run longer leaves a new one (stale): the first could be deleted between
 // the commit and the question. A var for tests.
 var markFresh = 20 * time.Minute
@@ -132,12 +136,12 @@ func markStored(ctx context.Context, pool *pgxpool.Pool, mark string) (stored bo
 	return false, err
 }
 
-// PruneMarks deletes marks older than an hour, which nobody asks for any more, in batches.
+// PruneMarks deletes marks older than MarksKept, which nobody asks for any more, in batches.
 func PruneMarks(ctx context.Context, pool *pgxpool.Pool) error {
 	const batch = 5000
 	for {
 		tag, err := pool.Exec(ctx, `DELETE FROM kypost_catalog.commit_marks WHERE id IN (
- SELECT id FROM kypost_catalog.commit_marks WHERE created < now() - interval '1 hour' ORDER BY created LIMIT $1)`, batch)
+ SELECT id FROM kypost_catalog.commit_marks WHERE created < now() - $2 * interval '1 second' ORDER BY created LIMIT $1)`, batch, int64(MarksKept/time.Second))
 		if err != nil || tag.RowsAffected() < batch {
 			return err
 		}
