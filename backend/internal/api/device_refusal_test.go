@@ -822,3 +822,53 @@ func TestQRPairedPhoneIsRefusedThoughItsRowStayed(t *testing.T) {
 	works("no reasons kept", other)
 	srv.globalStore = global
 }
+
+// A phone whose row could not be deleted stays refused after the 100 days, and its next
+// request deletes the row. Only then does the reason lapse. A phone paired again meanwhile
+// keeps its new row.
+func TestFailedRemovalIsFinishedLater(t *testing.T) {
+	srv := newTestServer(t)
+	user := srv.mustBootstrapUserID(t)
+	store, err := srv.userStore(user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tombstones := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))
+	rows := openTestStateDB(t, filepath.Join(srv.userStateDir(user), "state.db"))
+	exec := func(db *sql.DB, query string) {
+		t.Helper()
+		if _, err := db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paired := func(want bool) {
+		t.Helper()
+		if _, ok, err := store.GetNativeDevice("phone"); err != nil || ok != want {
+			t.Fatalf("row there %v (%v), want %v", ok, err, want)
+		}
+	}
+	var p phone
+	p.id, p.secret = pairNativeDevice(t, srv, user, "phone")
+	dev, _, err := store.GetNativeDevice(p.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.recordRevokedNativeDevice(t.Context(), dev); err != nil { // and no delete
+		t.Fatal(err)
+	}
+	exec(tombstones, `UPDATE revoked_native_devices SET expires_at = 1`)
+	if err := store.RemoveNativeDeviceWithSecret("phone", "another secret's hash"); err != nil {
+		t.Fatal(err)
+	}
+	paired(true)
+	rec := nativeDeviceRequest(srv, http.MethodGet, "/api/client/version", p.id, p.secret, nil)
+	if rec.Code != http.StatusUnauthorized || nativeErrorCode(rec) != "device_revoked" {
+		t.Fatalf("after 100 days: %d %s", rec.Code, rec.Body)
+	}
+	paired(false)
+	plainAnswer(t, srv, p)
+	var n int
+	if err := rows.QueryRow(`SELECT COUNT(*) FROM native_devices`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("%d rows left (%v)", n, err)
+	}
+}

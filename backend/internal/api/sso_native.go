@@ -948,6 +948,7 @@ func (s *Server) recordEndedNativeDevice(ctx context.Context, dev state.NativeDe
 	flowStore := s.nativeFlowStore()
 	if flowStore == nil {
 		if paired {
+			s.logger.Error("removed device cannot be told why", "user_id", dev.UserID, "device_id", dev.DeviceID, "error", "global state store unavailable")
 			return nil
 		}
 		return errors.New("global state store unavailable")

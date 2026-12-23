@@ -298,6 +298,20 @@ func (s *Server) standingRefusal(ctx context.Context, u users.User, standing err
 	return retryAfterOrgNotActive
 }
 
+// finishDeviceRemoval tries the delete again that failed when dev's tombstone was written,
+// then lets the tombstone lapse. Until it works the tombstone keeps refusing the phone.
+func (s *Server) finishDeviceRemoval(ctx context.Context, store *state.Store, dev state.NativeDevice) {
+	err := store.RemoveNativeDeviceWithSecret(dev.DeviceID, dev.SecretHash)
+	if err == nil {
+		if flowStore := s.nativeFlowStore(); flowStore != nil {
+			err = flowStore.ReleaseRevokedNativeDevice(ctx, dev.DeviceID)
+		}
+	}
+	if err != nil {
+		s.logger.Error("removed device's row still not deleted", "user_id", dev.UserID, "device_id", dev.DeviceID, "error", err.Error())
+	}
+}
+
 // deviceAuthFromRequest resolves and authenticates the paired device calling
 // r: it extracts deviceId/deviceSecret from headers, finds which user owns
 // deviceId, loads that user's live NativeDevice record by ID, and verifies
@@ -414,6 +428,7 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	if revRetry != 0 && (revRetry != retryAfterKDFBusy || dev.SSOIssuer != "") {
 		if revRetry != retryAfterKDFBusy {
 			s.deviceSecretCache.delete(deviceID)
+			s.finishDeviceRemoval(r.Context(), store, dev)
 		}
 		return "", state.NativeDevice{}, 0, false, revRetry
 	}

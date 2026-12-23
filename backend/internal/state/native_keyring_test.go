@@ -514,6 +514,43 @@ func TestRevokedNativeDeviceTombstoneQuotaKeepsLiveRows(t *testing.T) {
 	}
 }
 
+// A tombstone whose device row may still be there is all that refuses it: it outlives its
+// 100 days, whichever way tombstones are pruned, until the delete is confirmed.
+func TestRevokedNativeDeviceOutlivesItsRow(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	base := time.Unix(1_700_000_000, 0).UTC()
+	late := base.Add(RevocationTombstoneTTL + time.Hour)
+	for id, live := range map[string]bool{"row-left": true, "row-gone": false} {
+		if err := st.RecordRevokedNativeDevice(t.Context(), RevokedNativeDevice{DeviceID: id, UserID: "u", SecretHash: "h", RowLive: live}, base); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held := func(when, id string, want bool) {
+		t.Helper()
+		if _, ok, err := st.GetRevokedNativeDevice(t.Context(), id, late); err != nil || ok != want {
+			t.Fatalf("%s: %s held %v (%v), want %v", when, id, ok, err, want)
+		}
+	}
+	held("lapsed", "row-left", true)
+	held("lapsed", "row-gone", false)
+	if err := st.PruneExpiredRevokedNativeDevices(t.Context(), late); err != nil {
+		t.Fatal(err)
+	}
+	held("pruned", "row-left", true)
+	if err := st.RecordRevokedNativeDevice(t.Context(), RevokedNativeDevice{DeviceID: "another", UserID: "u", SecretHash: "h"}, late); err != nil {
+		t.Fatal(err)
+	}
+	held("pruned by another removal", "row-left", true)
+	if err := st.ReleaseRevokedNativeDevice(t.Context(), "row-left"); err != nil {
+		t.Fatal(err)
+	}
+	held("delete confirmed", "row-left", false)
+}
+
 // At the total cap a person's own tombstones make room first, and only then the oldest of
 // anybody's: many removals by one never push out what another's phone still has to hear.
 func TestRevokedNativeDeviceQuotaTakesTheWritersOwnFirst(t *testing.T) {
