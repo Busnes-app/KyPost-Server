@@ -125,7 +125,7 @@ func (s *Server) clearDeviceEnrollment(w http.ResponseWriter, userID, deviceID s
 	if !ok {
 		return true
 	}
-	if err := store.SetNativeDeviceEncryptionEnrolled(deviceID, false); err != nil {
+	if err := store.ForgetNativeDeviceEnrollment(deviceID); err != nil {
 		http.Error(w, "the sealing was removed but the device's enrollment could not be cleared; retry", http.StatusInternalServerError)
 		return false
 	}
