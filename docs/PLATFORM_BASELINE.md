@@ -364,12 +364,12 @@ with the reason; `encrypt` or `sign` with `calendarReply` is 400 (an
 organizer's calendar cannot read a PGP-wrapped reply). Address it to the
 invite's ORGANIZER; drafts ignore the field. On a hosted server the reply is only
 an answer: 400 unless the ORGANIZER is the one recipient, there are no attachments
-and there is one ATTENDEE with PARTSTAT `ACCEPTED`, `TENTATIVE` or `DECLINED`. The
+and there is one ATTENDEE, the address it is sent from, with PARTSTAT `ACCEPTED`, `TENTATIVE` or `DECLINED`. The
 server writes the reply, the body and the subject's verb itself as in
-[NATIVE-RSVP.md](NATIVE-RSVP.md). It takes over the UID (at most 255 characters, no
-spaces), SEQUENCE, RECURRENCE-ID with its VALUE and TZID (no RANGE), the ORGANIZER and
+[NATIVE-RSVP.md](NATIVE-RSVP.md). It takes over the UID (at most 1,000
+bytes, exactly as written), SEQUENCE, RECURRENCE-ID with its VALUE and TZID (no RANGE), the ORGANIZER and
 the ATTENDEE, sets DTSTAMP to its own time, drops every other property and parameter,
-and keeps only the event's title (up to 200 characters) from the subject. A successful send that carried
+and keeps only the event's title (up to 120 characters) from the subject. A successful send that carried
 the part answers `"calendarReply": true` beside `ok`/`sentSaved`/`warning`.
 A server without RSVP support ignores the field and sends a plain email with
 no `calendarReply` in the response: treat a 200 without it as "RSVP not

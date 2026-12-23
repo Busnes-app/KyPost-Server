@@ -47,6 +47,7 @@ type calendarScan struct {
 	events  int
 	// Per top-level VEVENT property values, in order.
 	uids, organizers, summaries []string
+	rawUIDs                     []string // exactly as written, spaces included
 	attendees, partstats        []string
 	sequences, recurrences      []string // recurrences keep the whole unfolded line
 	lines                       []string
@@ -139,6 +140,7 @@ func scanCalendar(ics string, limit int) (calendarScan, string) {
 		case "UID":
 			if inEvent {
 				c.uids = append(c.uids, strings.TrimSpace(value))
+				c.rawUIDs = append(c.rawUIDs, value)
 			}
 		case "SEQUENCE":
 			if inEvent {
@@ -313,12 +315,15 @@ var calendarAnswers = map[string][2]string{
 	"DECLINED":  {"Declined", "declined"},
 }
 
-// maxAnswerTitle bounds the event title in an answer's subject, in characters.
-const maxAnswerTitle = 200
+// maxAnswerTitle bounds the event title in an answer's subject, in characters, and
+// maxAnswerUID the event's ID, in bytes as written.
+const (
+	maxAnswerTitle = 120
+	maxAnswerUID   = 1000
+)
 
 // The forms of the values an answer returns to the organizer's calendar.
 var (
-	answerUID        = regexp.MustCompile(`^[!-~]{1,255}$`)
 	answerSequence   = regexp.MustCompile(`^[0-9]{1,10}$`)
 	answerRecurrence = regexp.MustCompile(`^[0-9]{8}(T[0-9]{6}Z?)?$`)
 	answerZone       = regexp.MustCompile(`^[A-Za-z0-9 ._+/-]{1,64}$`)
@@ -327,10 +332,19 @@ var (
 // maxAnswerAddress is the longest address of an answer (RFC 5321 path).
 const maxAnswerAddress = 254
 
+// answerUID reports whether an event's ID, as written in the invitation, can go back.
+// Outlook, Google, Apple and Zoom each have their own form, so any text does that is not
+// blank and holds no control character or line break, escaped ones included.
+func answerUID(uid string) bool {
+	text := strings.NewReplacer(`\\`, `\`, `\n`, "\n", `\N`, "\n").Replace(uid)
+	return strings.TrimSpace(uid) != "" && len(uid) <= maxAnswerUID &&
+		!strings.ContainsFunc(text, func(r rune) bool { return unicode.In(r, unicode.Cc, unicode.Zl, unicode.Zp) })
+}
+
 // CalendarAnswer is one whole answer to an invitation, written by KyPost.
 type CalendarAnswer struct {
-	Organizer, Subject, Body string
-	ICS                      []byte
+	Organizer, Attendee, Subject, Body string
+	ICS                                []byte
 }
 
 // NewCalendarAnswer writes the answer that a REPLY accepted by CalendarReply stands
@@ -346,8 +360,8 @@ func NewCalendarAnswer(reply []byte, clientSubject string, now time.Time) (Calen
 			verbs = calendarAnswers[c.partstats[0]]
 		}
 		switch {
-		case len(c.uids) != 1 || !answerUID.MatchString(c.uids[0]):
-			reason = "needs one UID of at most 255 characters without spaces"
+		case len(c.rawUIDs) != 1 || !answerUID(c.rawUIDs[0]):
+			reason = "needs one UID of at most 1000 bytes without control characters"
 		case len(c.organizers) != 1 || c.organizers[0] == "" || len(c.organizers[0]) > maxAnswerAddress:
 			reason = "needs one mailto: ORGANIZER"
 		case len(c.attendees) != 1 || c.attendees[0] == "" || len(c.attendees[0]) > maxAnswerAddress:
@@ -378,7 +392,7 @@ func NewCalendarAnswer(reply []byte, clientSubject string, now time.Time) (Calen
 	var ics strings.Builder
 	for _, line := range []string{
 		"BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//KyPost//Server//EN", "METHOD:REPLY", "BEGIN:VEVENT",
-		"UID:" + c.uids[0], recurrence, sequence, "DTSTAMP:" + now.UTC().Format("20060102T150405Z"),
+		"UID:" + c.rawUIDs[0], recurrence, sequence, "DTSTAMP:" + now.UTC().Format("20060102T150405Z"),
 		"ORGANIZER:mailto:" + c.organizers[0],
 		"ATTENDEE;PARTSTAT=" + c.partstats[0] + ":mailto:" + c.attendees[0],
 		"END:VEVENT", "END:VCALENDAR",
@@ -389,6 +403,7 @@ func NewCalendarAnswer(reply []byte, clientSubject string, now time.Time) (Calen
 	}
 	return CalendarAnswer{
 		Organizer: c.organizers[0],
+		Attendee:  c.attendees[0],
 		Subject:   verbs[0] + ": " + title,
 		Body:      c.attendees[0] + " has " + verbs[1] + " this invitation.",
 		ICS:       []byte(ics.String()),
