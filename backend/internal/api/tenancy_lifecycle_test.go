@@ -578,9 +578,9 @@ func TestDeviceAndAgentRefusalsBeforeStaleCache(t *testing.T) {
 		mcp        int
 	}{
 		{"none", func(*testing.T) {}, live, live, 0},
-		{"deactivated", account("active", false), retryAfterDeviceRevoked, 0, http.StatusUnauthorized},
-		{"no org", account("orgId", ""), retryAfterDeviceRevoked, 0, http.StatusUnauthorized},
-		{"link revoked", account("ssoLinkRevokedAt", 1), retryAfterDeviceRevoked, 0, 0},
+		{"deactivated", account("active", false), retryAfterDeviceRevoked, retryAfterDeviceRevoked, http.StatusUnauthorized},
+		{"no org", account("orgId", ""), retryAfterDeviceRevoked, retryAfterDeviceRevoked, http.StatusUnauthorized},
+		{"link revoked", account("ssoLinkRevokedAt", 1), retryAfterDeviceRevoked, retryAfterDeviceRevoked, 0},
 		// A role change ends agent tokens; paired devices carry no generation and stay.
 		{"earlier generation", account("credentialGeneration", 1), live, live, http.StatusUnauthorized},
 		{"password change owed", account("mustChangePassword", true), 0, 0, 0},

@@ -1082,14 +1082,34 @@ func (s *Server) revokeUserCredentials(u users.User, keepSessionToken string, pr
 }
 
 func (s *Server) revokeUserCredentialsContext(ctx context.Context, u users.User, keepSessionToken string, preserveSSOLink bool) error {
-	return s.revokeUserCredentialsHeld(ctx, u, keepSessionToken, preserveSSOLink, nil, nil)
+	// Callers pass the account as they just wrote it: inactive after a deactivation, and for a
+	// password or second factor reset on somebody already deactivated.
+	why := credentialsChanged
+	if !u.Active {
+		why = accessEnded
+	}
+	return s.revokeUserCredentialsHeld(ctx, u, keepSessionToken, preserveSSOLink, why, nil, nil)
 }
+
+// deviceEnding is why every device of an account ends, which decides what each is told.
+type deviceEnding int
+
+const (
+	// The person lost their access: every device is revoked, and its app erases its data.
+	accessEnded deviceEnding = iota
+	// A password or second factor was changed or reset; the person stays. A signed-in device
+	// is revoked; a QR-paired one gets a plain 401, on which no app erases.
+	credentialsChanged
+	// What an earlier deactivation left behind, cleared because the person gets their access
+	// back: nothing may make their app erase now. A signed-in device signs in again.
+	accessReturning
+)
 
 // revokeUserCredentialsHeld is revokeUserCredentialsContext with two steps run
 // under the same pairing locks: guard, before anything is revoked (false
 // revokes nothing), and after, once everything was revoked without error. An
 // activation uses them so that its check, clean-up and write are one step.
-func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, keepSessionToken string, preserveSSOLink bool, guard func() (bool, error), after func() error) error {
+func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, keepSessionToken string, preserveSSOLink bool, why deviceEnding, guard func() (bool, error), after func() error) error {
 	deadline, bounded := vol.LockDeadline(ctx)
 	if bounded {
 		if err := ctx.Err(); err != nil {
@@ -1149,7 +1169,7 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 	if err := s.revokeUserSessions(u.ID, keepSessionToken); err != nil {
 		errs = append(errs, err)
 	}
-	if err := s.revokeUserDevices(u.ID); err != nil {
+	if err := s.revokeUserDevices(u.ID, why); err != nil {
 		errs = append(errs, err)
 	}
 	s.dropPendingDevicesLocked(u.ID)
@@ -1229,35 +1249,54 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 	return after()
 }
 
-// revokeUserDevices removes every paired native device for userID from both
+// revokeUserDevices removes every browser push subscription and paired native device for userID from both
 // the per-user store and the global deviceIndex, so an admin-driven
 // deactivate / password-reset / MFA-clear cuts off device access with the same
 // action that cuts off web sessions (see revokeUserSessions). Best-effort:
 // errors are logged, not fatal, so revocation of the primary credential still
 // succeeds.
-func (s *Server) revokeUserDevices(userID string) error {
+//
+// why comes from the caller, not from the account as it is now: an activation clears old
+// devices while the account is still inactive.
+func (s *Server) revokeUserDevices(userID string, why deviceEnding) error {
 	return s.withUserStoreForRevocation(userID, func(store *state.Store) error {
+		// A failure here is reported, but the devices are ended first.
+		pushErr := store.EndNotificationSubscriptions(func(state.NotificationSubscription) bool { return true })
+		if pushErr != nil {
+			pushErr = fmt.Errorf("remove browser push subscriptions: %w", pushErr)
+		}
 		devices, err := store.ListNativeDevicesStrict()
 		if err != nil {
-			return err
+			return errors.Join(pushErr, err)
 		}
+		var named, plain []state.NativeDevice // named are told why
 		for _, dev := range devices {
-			if dev.SSOIssuer != "" {
-				if dev.UserID == "" {
-					dev.UserID = userID
-				}
-				if err := s.recordRevokedNativeDevice(context.Background(), dev); err != nil {
-					return fmt.Errorf("record revoked native device %q: %w", dev.DeviceID, err)
-				}
+			if dev.UserID == "" {
+				dev.UserID = userID
 			}
+			if dev.SSOIssuer != "" || why == accessEnded {
+				named = append(named, dev)
+			} else {
+				plain = append(plain, dev)
+			}
+		}
+		errs := []error{pushErr}
+		if err := s.recordEndedNativeDevice(context.Background(), why == accessReturning, named...); err != nil {
+			// Their rows stay, for a retry. Somebody who lost their access is refused by
+			// the account itself meanwhile.
+			errs = append(errs, fmt.Errorf("record revoked native devices: %w", err))
+			named = nil
+		}
+		for _, dev := range append(plain, named...) {
 			if _, err := s.removeRevokedNativeDevice(context.Background(), store, dev); err != nil {
-				return fmt.Errorf("remove native device %q: %w", dev.DeviceID, err)
+				errs = append(errs, fmt.Errorf("remove native device %q: %w", dev.DeviceID, err))
+				continue
 			}
 			s.userMu.Lock()
 			delete(s.deviceIndex, dev.DeviceID)
 			s.userMu.Unlock()
 		}
-		return nil
+		return errors.Join(errs...)
 	})
 }
 

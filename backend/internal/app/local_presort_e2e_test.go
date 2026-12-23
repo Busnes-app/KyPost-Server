@@ -135,6 +135,8 @@ func TestRunServerLocalPreSortVisibleBeforeAndAfterDaemon(t *testing.T) {
 				SecretHash:    users.HashDeviceSecret(deviceSecret),
 				ExpiresAt:     nowUnix + 3600,
 				HardExpiresAt: nowUnix + 7200,
+				SSOSubject:    bob.SSOSub,
+				SSOIssuedAt:   nowUnix,
 			}); err != nil {
 				t.Fatal(err)
 			}

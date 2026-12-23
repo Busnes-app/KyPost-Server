@@ -149,14 +149,22 @@ func pairNativeDevice(t *testing.T, srv *Server, userID, deviceID string) (id, s
 	if err != nil {
 		t.Fatalf("HashPassword: %v", err)
 	}
-	if err := store.UpsertNativeDevice(state.NativeDevice{
+	dev := state.NativeDevice{
 		DeviceID:    deviceID,
 		Platform:    "android",
 		PushToken:   "tok-" + deviceID,
 		UserID:      userID,
 		MFAApprover: true,
 		SecretHash:  hash,
-	}); err != nil {
+	}
+	if srv.multiTenant() { // a hosted device always comes from a sign-in
+		u, err := srv.users.Get(userID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dev.SSOSubject, dev.SSOIssuedAt = u.SSOSub, time.Now().Unix()
+	}
+	if err := store.UpsertNativeDevice(dev); err != nil {
 		t.Fatalf("UpsertNativeDevice: %v", err)
 	}
 	srv.userMu.Lock()

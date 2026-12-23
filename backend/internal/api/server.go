@@ -132,8 +132,14 @@ type Server struct {
 	// Test seams, nil in production. handleNativeSignOn: BeforeAdmit before it
 	// takes the directory lock, AfterAdmit after the fence read, BeforeIssue
 	// before pairingMu. ssoCallbackAfterResolve: after resolveSSOUser.
-	nativeSignOnBeforeAdmit           func()
-	nativeSignOnAfterAdmit            func()
+	nativeSignOnBeforeAdmit func()
+	nativeSignOnAfterAdmit  func()
+	// pushStoredHook runs after a browser push subscription is stored, before its session is
+	// checked again.
+	pushStoredHook func()
+	// agentTokenHook runs in a create or renew before its "write", and in a sign-out before
+	// its "record".
+	agentTokenHook                    func(point string)
 	nativeSignOnBeforeIssue           func()
 	ssoCallbackAfterResolve           func()
 	ssoCallbackBeforeProvisionUpgrade func()

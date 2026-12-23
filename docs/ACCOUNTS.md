@@ -20,6 +20,10 @@ Commands and unlinked file paths below are relative to the repository root.
   written. If they cannot be ended, the role stays as it was and the change reports an
   error; try again. Paired devices keep working: nothing they can reach depends on the
   role. Administrators who change their own role stay signed in on the page they used.
+- Signing out of a browser doesn't end AI agent tokens. A password change does. So do "Sign
+  out other sessions" and an administrator's "Revoke sessions" in KyIdentity: every token
+  created or renewed until then ends, and the agents need new ones. KyPost and KyIdentity
+  compare times, so keep both servers' clocks in step (NTP).
 - Don't change roles while an update is rolling out. A server still on the earlier
   version changes a role without marking older sign-ins as ended.
 

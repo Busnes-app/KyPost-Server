@@ -53,28 +53,23 @@ func WebPushKey(endpoint string) string {
 // itself has already synced either way.
 const pushFanoutBudget = 60 * time.Second
 
-// SendWebPush dispatches payloadBytes to every push subscription in store
-// via the standard Web Push protocol, using the VAPID key material at
+// webPushDial refuses private addresses; tests that need an answer dial their own server.
+var webPushDial = netguard.Dialer(nil)
+
+// SendWebPushTo dispatches payloadBytes to subs (store's subscriptions, filtered by the
+// caller) via the standard Web Push protocol, using the VAPID key material at
 // privateKeyPath/publicKey and the given ttlSeconds. Subscriptions the push
-// service reports as gone (410/404) are removed from store. If store has no
-// subscriptions, the VAPID key is never loaded and a zero-value outcome is
+// service reports as gone (410/404) are removed from store. If subs is
+// empty, the VAPID key is never loaded and a zero-value outcome is
 // returned. An error is returned only when the VAPID private key could not
 // be loaded — per-subscription dispatch failures are reflected in the
 // returned outcome, not as an error.
 //
 // ctx bounds the whole fanout (further capped at pushFanoutBudget) and carries
 // cancellation, so a shutdown does not have to wait out a hung push service.
-func SendWebPush(ctx context.Context, store *state.Store, publicKey, privateKeyPath string, ttlSeconds int, payloadBytes []byte) (WebPushOutcome, error) {
-	subs, err := store.ListNotificationSubscriptionsStrict()
-	if err != nil {
-		return WebPushOutcome{}, err
-	}
-	return SendWebPushTo(ctx, store, subs, publicKey, privateKeyPath, ttlSeconds, payloadBytes, nil)
-}
-
-// SendWebPushTo is SendWebPush to exactly subs (a caller-filtered subset of
-// store's subscriptions). keep, when not nil, is asked before each one after the
-// first: false stops the fanout and leaves the rest open.
+//
+// keep, when not nil, is asked before each one: false stops the fanout and
+// leaves the rest open.
 func SendWebPushTo(ctx context.Context, store *state.Store, subs []state.NotificationSubscription, publicKey, privateKeyPath string, ttlSeconds int, payloadBytes []byte, keep func() bool) (WebPushOutcome, error) {
 	if len(subs) == 0 {
 		return WebPushOutcome{}, nil
@@ -92,7 +87,7 @@ func SendWebPushTo(ctx context.Context, store *state.Store, subs []state.Notific
 		TTL:             ttlSeconds,
 		// webpush-go otherwise builds a bare &http.Client{} and calls
 		// SendNotificationWithContext(context.Background(), ...): no timeout,
-		// redirects followed, nothing cancellable. SendWebPush runs inside the
+		// redirects followed, nothing cancellable. SendWebPushTo runs inside the
 		// goroutine that poller.tick's wg.Wait() awaits, and tick holds a
 		// size-1 semaphore across every user — so one endpoint that accepts the
 		// connection and never answers stopped mail polling, classification and
@@ -101,7 +96,7 @@ func SendWebPushTo(ctx context.Context, store *state.Store, subs []state.Notific
 		// rather than refusing produces the same outcome.
 		HTTPClient: &http.Client{
 			Timeout:   15 * time.Second,
-			Transport: &http.Transport{DialContext: netguard.Dialer(nil)},
+			Transport: &http.Transport{DialContext: webPushDial},
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -113,19 +108,27 @@ func SendWebPushTo(ctx context.Context, store *state.Store, subs []state.Notific
 
 	sent := 0
 	failed := 0
-	staleEndpoints := []string{}
+	var stale []state.NotificationSubscription
 	var open []string
 	for i, sub := range subs {
 		// Budget spent (or shutdown, or no longer ours): stop dialling. The rest are counted
 		// failed because that is what they are — the notification did not
 		// reach them — and reporting them any other way would make an
 		// abandoned fanout look like a complete one.
-		if ctx.Err() != nil || i > 0 && keep != nil && !keep() {
+		if ctx.Err() != nil || keep != nil && !keep() {
 			failed += len(subs) - i
 			for _, rest := range subs[i:] {
 				open = append(open, WebPushKey(rest.Endpoint))
 			}
 			break
+		}
+		// Removed since it was listed, as by a sign-out: nothing left to reach. Not known: later.
+		if held, err := store.HoldsNotificationSubscription(sub.Endpoint); err != nil {
+			failed++
+			open = append(open, WebPushKey(sub.Endpoint))
+			continue
+		} else if !held {
+			continue
 		}
 		resp, err := webpush.SendNotificationWithContext(ctx, payloadBytes, &webpush.Subscription{
 			Endpoint: sub.Endpoint,
@@ -146,15 +149,15 @@ func SendWebPushTo(ctx context.Context, store *state.Store, subs []state.Notific
 		}
 		failed++
 		if resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusNotFound {
-			staleEndpoints = append(staleEndpoints, sub.Endpoint)
+			stale = append(stale, sub)
 		} else {
 			open = append(open, WebPushKey(sub.Endpoint))
 		}
 	}
 
 	removed := 0
-	for _, endpoint := range staleEndpoints {
-		ok, err := store.RemoveNotificationSubscription(endpoint)
+	for _, sub := range stale { // not what a later visit stored under the endpoint
+		ok, err := store.EndNotificationSubscription(sub)
 		if err == nil && ok {
 			removed++
 		}
@@ -310,6 +313,9 @@ func SendNativePushToDevices(ctx context.Context, dispatcher *NativePushDispatch
 			deviceIDs = append(deviceIDs, id)
 		}
 	}
+	if message.Keep != nil && !message.Keep() { // before the queue, which is a delivery too
+		return NativePushOutcome{Devices: len(devices), Failed: len(devices), Open: deviceIDs}, nil
+	}
 	queueErr := store.EnqueuePullNotification(state.PullNotification{Title: message.Title, Body: message.Body, Data: message.Data, DeviceIDs: deviceIDs, Since: message.Since})
 	if store.NativeDeliveryMode() == state.DeliveryModePull {
 		if queueErr != nil {
@@ -339,19 +345,46 @@ func SendNativePushToDevices(ctx context.Context, dispatcher *NativePushDispatch
 		}
 	}
 	for i, device := range devices {
-		if ctx.Err() != nil || i > 0 && message.Keep != nil && !message.Keep() {
-			failed += len(devices) - i
-			for _, rest := range devices[i:] {
-				reopen(rest)
+		message.still = func() error {
+			if message.Keep != nil && !message.Keep() {
+				return errPushStopped
 			}
-			break
+			held, err := store.HoldsNativeDevice(device.DeviceID, device.SecretHash)
+			switch {
+			case err != nil:
+				return errPushUnknown
+			case !held:
+				return errPushGone // removed since it was listed
+			}
+			return nil
+		}
+		err := errPushStopped
+		if ctx.Err() == nil {
+			err = message.still()
 		}
 		platform := strings.ToLower(strings.TrimSpace(device.Platform))
 		if platform == "" {
 			platform = "android" // default for unknown/empty
 		}
 
-		err := sendWithRetry(ctx, dispatcher, device, message)
+		if err == nil {
+			err = sendWithRetry(ctx, dispatcher, device, message)
+		}
+		if errors.Is(err, errPushStopped) {
+			failed += len(devices) - i
+			for _, rest := range devices[i:] {
+				reopen(rest)
+			}
+			break
+		}
+		if errors.Is(err, errPushGone) {
+			continue
+		}
+		if errors.Is(err, errPushUnknown) {
+			failed++
+			reopen(device)
+			continue
+		}
 		if err != nil {
 			failed++
 			if errors.Is(err, ErrNativeDeviceStale) {
