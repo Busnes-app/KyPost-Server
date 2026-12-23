@@ -320,7 +320,7 @@ func TestExpiredMFAChallengesAreSweptWithoutBeingAccessed(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 	for i := 0; i < 25; i++ {
-		if _, err := srv.mfaChallenges.Create(u.ID); err != nil {
+		if _, err := srv.testChallenge(u.ID); err != nil {
 			t.Fatalf("Create challenge: %v", err)
 		}
 	}
@@ -343,7 +343,7 @@ func TestMFAChallengeSweeperLeavesLiveChallengesAlone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	ch, err := srv.mfaChallenges.Create(u.ID)
+	ch, err := srv.testChallenge(u.ID)
 	if err != nil {
 		t.Fatalf("Create challenge: %v", err)
 	}

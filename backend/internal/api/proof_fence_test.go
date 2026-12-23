@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -72,20 +74,23 @@ func TestSignOnTokenFromBeforeARevocation(t *testing.T) {
 	if err != nil || rotated == 0 {
 		t.Fatalf("rotated at %d: %v", rotated, err)
 	}
-	// Three seconds ago, so that this sign-on's own fence is later.
-	setMetaRow(t, srv, u.ID, "subscriber_rotated_at", strconv.FormatInt(rotated-3000, 10))
+	// A minute ago, so that this sign-on's own fence is later.
+	revoked := time.UnixMilli(rotated).Add(-time.Minute)
+	setMetaRow(t, srv, u.ID, "subscriber_rotated_at", strconv.FormatInt(revoked.UnixMilli(), 10))
 	for jti, tc := range map[string]struct {
 		signedIn time.Time
 		want     int
 	}{
-		"before": {time.UnixMilli(rotated).Add(-time.Minute), http.StatusForbidden},
-		"after":  {time.UnixMilli(rotated), http.StatusOK},
+		"a minute before": {revoked.Add(-time.Minute), http.StatusForbidden},
+		// The provider's clock may be 30 seconds ahead: this can still be from before.
+		"20 seconds after": {revoked.Add(20 * time.Second), http.StatusForbidden},
+		"40 seconds after": {revoked.Add(40 * time.Second), http.StatusOK},
 	} {
 		idp.SetClaims(deviceClaims(map[string]any{"iat": tc.signedIn.Unix(), "jti": jti}))
 		rec := httptest.NewRecorder()
 		srv.handleNativeSignOn(rec, signOnRequest(idp.IDToken()))
 		if rec.Code != tc.want {
-			t.Errorf("signed in %s the revocation: %d %s, want %d", jti, rec.Code, rec.Body, tc.want)
+			t.Errorf("token made %s the revocation: %d %s, want %d", jti, rec.Code, rec.Body, tc.want)
 		}
 	}
 }
@@ -144,9 +149,18 @@ func TestExchangeFenceIsOlderThanTheSignIn(t *testing.T) {
 	}
 }
 
-// TestWebSignInDuringARevocation: the browser's sign-in through the provider is refused when
-// the revocation came while the person was there, or while the answer was being checked.
-func TestWebSignInDuringARevocation(t *testing.T) {
+// webSignIn is the browser's sign-in through the provider, which starts on one server and ends
+// on another when there is a shared store.
+type webSignIn struct {
+	start, end *Server
+	idp        *ssotest.IdP
+	user       users.User
+	// returnTo is where a browser is sent; "" is a client without one.
+	returnTo string
+}
+
+func newWebSignIn(t *testing.T) webSignIn {
+	t.Helper()
 	srv, idp := setupSSOTestServer(t)
 	next := srv
 	if dbbackend.Postgres() {
@@ -155,44 +169,365 @@ func TestWebSignInDuringARevocation(t *testing.T) {
 		srv.UseSharedState(srv.globalStore)
 		next.UseSharedState(next.globalStore)
 	}
-	u := linkedPasswordAccount(t, srv)
-	revoke := func() {
-		if err := srv.revokeUserSessions(u.ID, ""); err != nil {
+	return webSignIn{start: srv, end: next, idp: idp, user: linkedPasswordAccount(t, srv)}
+}
+
+func (f webSignIn) begin() *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	path := "/api/auth/sso/login"
+	if f.returnTo != "" {
+		path += "?returnTo=" + url.QueryEscape(f.returnTo)
+	}
+	r := httptest.NewRequest(http.MethodGet, path, nil)
+	r.Host = ssoTestHost
+	f.start.handleSSOLogin(rec, r)
+	return rec
+}
+
+func (f webSignIn) run(t *testing.T, meanwhile func()) *httptest.ResponseRecorder {
+	t.Helper()
+	start := f.begin()
+	if start.Code != http.StatusFound {
+		t.Fatalf("start: %d %s", start.Code, start.Body)
+	}
+	code, flow := f.idp.AuthorizeFor(t, start.Header().Get("Location"), map[string]any{"sub": f.user.SSOSub, "preferred_username": "alice", "sid": "sid-web"})
+	meanwhile()
+	r := httptest.NewRequest(http.MethodGet, "/api/auth/sso/callback?code="+url.QueryEscape(code)+"&state="+url.QueryEscape(flow), nil)
+	r.Host = ssoTestHost
+	for _, c := range start.Result().Cookies() {
+		r.AddCookie(c)
+	}
+	rec := httptest.NewRecorder()
+	f.end.handleSSOCallback(rec, r)
+	return rec
+}
+
+// halves are the ways a revocation can be written when one half is lost.
+var halves = map[string]func(*testing.T, *Server, string){
+	"without the mark": rotateOnly,
+	"without the new pairing ID": func(t *testing.T, s *Server, userID string) {
+		if err := s.revokeUserSessions(userID, ""); err != nil {
 			t.Error(err)
 		}
+	},
+}
+
+// TestWebSignInDuringARevocation: the browser's sign-in through the provider is refused when
+// the revocation came while the person was there, or while the answer was being checked,
+// whichever half of it was written.
+func TestWebSignInDuringARevocation(t *testing.T) {
+	for half, revoke := range halves {
+		t.Run(half, func(t *testing.T) {
+			f := newWebSignIn(t)
+			now := func() { revoke(t, f.start, f.user.ID) }
+			refused := func(when string, rec *httptest.ResponseRecorder) {
+				t.Helper()
+				if rec.Code != http.StatusForbidden || sessionCookieFrom(rec) != nil {
+					t.Fatalf("revoked %s: %d %s", when, rec.Code, rec.Body)
+				}
+			}
+			refused("at the provider", f.run(t, now))
+			f.end.ssoCallbackAfterResolve = now
+			refused("before the account was read", f.run(t, func() {}))
+			f.end.ssoCallbackAfterResolve = nil
+			f.end.sessionBeforeCheck = now
+			refused("while the session was written", f.run(t, func() {}))
+			f.end.sessionBeforeCheck = nil
+			time.Sleep(fenceMargin)
+			if rec := f.run(t, func() {}); rec.Code != http.StatusFound || sessionCookieFrom(rec) == nil {
+				t.Fatalf("signed in again: %d %s", rec.Code, rec.Body)
+			}
+		})
 	}
-	signIn := func(meanwhile func()) *httptest.ResponseRecorder {
+}
+
+// TestWebSignInNeedsItsStart: the browser writes the state cookie, so only the server's own
+// record says when a sign-in began. Without all of it the person starts again.
+func TestWebSignInNeedsItsStart(t *testing.T) {
+	f := newWebSignIn(t)
+	f.returnTo = "/read"
+	change := func(edit func(*issuedState) bool) func() {
+		return func() {
+			if s := &f.start.ssoStates; s.shared == nil {
+				for state, e := range s.at {
+					if edit(&e.issuedState) {
+						s.at[state] = e
+					} else {
+						delete(s.at, state)
+					}
+				}
+				return
+			}
+			db := openTestStateDB(t, filepath.Join(f.start.stateDir, "state.db"))
+			var data []byte
+			if err := db.QueryRow(`SELECT data FROM auth_challenges WHERE key LIKE 'sso-state:%'`).Scan(&data); err != nil {
+				t.Fatal(err)
+			}
+			var issued issuedState
+			if err := json.Unmarshal(data, &issued); err != nil {
+				t.Fatal(err)
+			}
+			query, args := `DELETE FROM auth_challenges WHERE key LIKE 'sso-state:%'`, []any(nil)
+			if edit(&issued) {
+				data, _ = json.Marshal(issued)
+				query, args = `UPDATE auth_challenges SET data=$1 WHERE key LIKE 'sso-state:%'`, []any{data}
+			}
+			if _, err := db.Exec(query, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for name, edit := range map[string]func(*issuedState) bool{
+		"no record":                              func(*issuedState) bool { return false },
+		"a record without the time":              func(i *issuedState) bool { i.Since = 0; return true },
+		"a record from a version without either": func(i *issuedState) bool { *i = issuedState{}; return true },
+	} {
+		rec := f.run(t, change(edit))
+		if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/login?") || sessionCookieFrom(rec) != nil {
+			t.Errorf("%s: %d %s, want the sign-in page", name, rec.Code, rec.Header().Get("Location"))
+		}
+	}
+	if rec := f.run(t, func() {}); rec.Code != http.StatusFound || sessionCookieFrom(rec) == nil {
+		t.Fatalf("with its record: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// failingRows can't record anything.
+type failingRows struct{ recordingRows }
+
+func (*failingRows) PutChallenge(context.Context, string, string, []byte, int64) error {
+	return errors.New("no database")
+}
+
+// TestWebSignInWithoutARecordIsNotStarted: nobody is sent to the provider for a sign-in that
+// could not be finished, and the address keeps its place.
+func TestWebSignInWithoutARecordIsNotStarted(t *testing.T) {
+	f := newWebSignIn(t)
+	f.start.ssoStates.shared, f.start.ssoStates.perClient = &failingRows{}, 1
+	for range 2 {
+		rec := f.begin()
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Location") != "" || rec.Header().Get("Retry-After") == "" {
+			t.Fatalf("%d, to %q", rec.Code, rec.Header().Get("Location"))
+		}
+		cookies := rec.Result().Cookies()
+		if len(cookies) == 0 || cookies[len(cookies)-1].MaxAge >= 0 {
+			t.Fatalf("a sign-in's cookie was left: %v", cookies)
+		}
+	}
+}
+
+// TestPasswordSignInDuringARevocation: the same for a sign-in with the password alone, and with
+// each second factor, whose challenge carries what the password was checked against.
+func TestPasswordSignInDuringARevocation(t *testing.T) {
+	login := func(t *testing.T, s *Server, u users.User) *httptest.ResponseRecorder {
+		return doJSON(s, s.handleLogin, http.MethodPost, "/api/auth/login", map[string]string{"username": u.Username, "authSecret": userAuthSecret(s, u.ID, deviceGrantPassword)})
+	}
+	second := map[string]func(*testing.T, *Server, *Server, users.User) func(meanwhile func()) *httptest.ResponseRecorder{
+		"password": func(t *testing.T, s, _ *Server, u users.User) func(func()) *httptest.ResponseRecorder {
+			return func(meanwhile func()) *httptest.ResponseRecorder {
+				s.sessionBeforeCheck = meanwhile
+				defer func() { s.sessionBeforeCheck = nil }()
+				return login(t, s, u)
+			}
+		},
+	}
+	withCode := func(finish func(*testing.T, *Server, string, string, string) *httptest.ResponseRecorder) func(*testing.T, *Server, *Server, users.User) func(func()) *httptest.ResponseRecorder {
+		return func(t *testing.T, s, next *Server, u users.User) func(func()) *httptest.ResponseRecorder {
+			secret, codes := enrollTOTP(t, s, u.ID)
+			return func(meanwhile func()) *httptest.ResponseRecorder {
+				var ch struct{ ChallengeID string }
+				if rec := login(t, s, u); rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &ch) != nil || ch.ChallengeID == "" {
+					t.Fatalf("login: %d %s", rec.Code, rec.Body)
+				}
+				// A revocation also deletes the challenge; this one was already being finished.
+				kept, ok := s.mfaChallenges.Get(ch.ChallengeID)
+				if !ok {
+					t.Fatal("no challenge")
+				}
+				meanwhile()
+				again, err := s.mfaChallenges.CreateProven(u.ID, kept.Fence, kept.Proof)
+				if err != nil {
+					t.Fatal(err)
+				}
+				used := codes[0]
+				codes = codes[1:]
+				return finish(t, next, again.ID, secret, used)
+			}
+		}
+	}
+	second["code"] = withCode(func(t *testing.T, s *Server, id, secret, _ string) *httptest.ResponseRecorder {
+		return doJSON(s, s.handleMFATOTP, http.MethodPost, "/api/auth/mfa/totp", map[string]string{"challengeId": id, "code": totpCodeForTest(t, secret, time.Now())})
+	})
+	second["recovery code"] = withCode(func(t *testing.T, s *Server, id, _, code string) *httptest.ResponseRecorder {
+		return doJSON(s, s.handleMFARecoveryCode, http.MethodPost, "/api/auth/mfa/recovery", map[string]string{"challengeId": id, "code": code})
+	})
+	for half, revoke := range halves {
+		for name, set := range second {
+			t.Run(name+" "+half, func(t *testing.T) {
+				s, next, u := proofServers(t)
+				signIn := set(t, s, next, u)
+				if rec := signIn(func() { revoke(t, s, u.ID) }); rec.Code != http.StatusForbidden || sessionCookieFrom(rec) != nil {
+					t.Fatalf("%d %s, want to sign in again", rec.Code, rec.Body)
+				}
+				if name == "code" {
+					return // the code is used up for its half minute
+				}
+				if rec := signIn(func() {}); rec.Code != http.StatusOK || sessionCookieFrom(rec) == nil {
+					t.Fatalf("again: %d %s", rec.Code, rec.Body)
+				}
+			})
+		}
+	}
+}
+
+// TestChallengeWithoutAProof: one that an older version made says nothing of the account.
+func TestChallengeWithoutAProof(t *testing.T) {
+	s, _, u := proofServers(t)
+	secret, _ := enrollTOTP(t, s, u.ID)
+	ch, err := s.mfaChallenges.CreateProven(u.ID, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := doJSON(s, s.handleMFATOTP, http.MethodPost, "/api/auth/mfa/totp", map[string]string{"challengeId": ch.ID, "code": totpCodeForTest(t, secret, time.Now())}); rec.Code != http.StatusForbidden || sessionCookieFrom(rec) != nil {
+		t.Fatalf("%d %s, want to sign in again", rec.Code, rec.Body)
+	}
+}
+
+// TestSignInWhoseHashIsUpgraded: the upgrade changes the stored hash, and the sign-in that
+// caused it goes on.
+func TestSignInWhoseHashIsUpgraded(t *testing.T) {
+	s, _, u := proofServers(t)
+	stale := staleArgon2Hash(t, "any")
+	_ = stale // raises the cost for this test, so u's hash is stale too
+	before := u.PasswordHash
+	rec := doJSON(s, s.handleLogin, http.MethodPost, "/api/auth/login", map[string]string{"username": u.Username, "authSecret": userAuthSecret(s, u.ID, deviceGrantPassword)})
+	if now, err := s.users.Get(u.ID); err != nil || now.PasswordHash == before {
+		t.Fatalf("the hash was not upgraded: %v", err)
+	}
+	if rec.Code != http.StatusOK || sessionCookieFrom(rec) == nil {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+}
+
+// TestSignInWithoutAMailboxYet: the pairing ID lives beside the mail, and signing in must not
+// wait for that.
+func TestSignInWithoutAMailboxYet(t *testing.T) {
+	s, _, _ := proofServers(t)
+	if store, err := s.signInStore(users.User{ID: "being-set-up", NativeMailboxIssuer: "https://id.example"}); store != nil || err != nil {
+		t.Fatalf("%v %v", store, err)
+	}
+}
+
+// TestRevocationWhileAProofIsStamped: one that loses its mark between the reads is seen.
+func TestRevocationWhileAProofIsStamped(t *testing.T) {
+	s, _, u := proofServers(t)
+	for half, revoke := range map[string]func(*testing.T, *Server, string){"nothing": func(*testing.T, *Server, string) {}, "without the mark": rotateOnly} {
+		s.stampAfterSubscriber = func() { revoke(t, s, u.ID) }
+		proof, err := s.stampProof(t.Context(), u.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stands, err := s.proofStands(t.Context(), u.ID, proof)
+		if want := half == "nothing"; err != nil || stands != want {
+			t.Errorf("%s: stands %v %v, want %v", half, stands, err, want)
+		}
+	}
+}
+
+// TestLinkAskedForWhileAProofIsStamped: the same at the request, for each half that can be lost
+// between stampProof's reads. Without the rotation it is the account's new password, or the
+// end of the session, that refuses the link.
+func TestLinkAskedForWhileAProofIsStamped(t *testing.T) {
+	const password = "proof-old-testpassword"
+	s, _, u := proofServers(t)
+	setPassword := func(to string) {
 		t.Helper()
-		start := httptest.NewRecorder()
-		r := httptest.NewRequest(http.MethodGet, "/api/auth/sso/login", nil)
-		r.Host = ssoTestHost
-		srv.handleSSOLogin(start, r)
-		if start.Code != http.StatusFound {
-			t.Fatalf("start: %d %s", start.Code, start.Body)
+		if _, err := s.users.SetPassword(t.Context(), u.ID, to, false, nil); err != nil {
+			t.Fatal(err)
 		}
-		code, flow := idp.AuthorizeFor(t, start.Header().Get("Location"), map[string]any{"sub": u.SSOSub, "preferred_username": "alice", "sid": "sid-web"})
-		meanwhile()
-		r = httptest.NewRequest(http.MethodGet, "/api/auth/sso/callback?code="+url.QueryEscape(code)+"&state="+url.QueryEscape(flow), nil)
-		r.Host = ssoTestHost
-		for _, c := range start.Result().Cookies() {
-			r.AddCookie(c)
-		}
-		rec := httptest.NewRecorder()
-		next.handleSSOCallback(rec, r)
-		return rec
 	}
-	refused := func(when string, rec *httptest.ResponseRecorder) {
+	for name, c := range map[string]struct {
+		between func()
+		want    int
+	}{
+		"nothing happens":                     {func() {}, http.StatusOK},
+		"without the mark":                    {func() { rotateOnly(t, s, u.ID) }, http.StatusForbidden},
+		"without the rotation, session ended": {func() { halves["without the new pairing ID"](t, s, u.ID) }, http.StatusUnauthorized},
+		"without the rotation, new password instead": {func() {
+			setPassword("proof-new-testpassword")
+			if err := s.revokeUserSessions(u.ID, "session-token-"+u.ID); err != nil {
+				t.Error(err)
+			}
+		}, http.StatusForbidden},
+	} {
+		setPassword(password)
+		body := `{"authSecret":"` + userAuthSecret(s, u.ID, password) + `"}`
+		s.stampAfterSubscriber = c.between
+		rec := deviceGrantCall(t, s, u.ID, http.MethodPost, "/api/notifications/pairing", body)
+		s.stampAfterSubscriber = nil
+		if rec.Code != c.want || (rec.Code != http.StatusOK && strings.Contains(rec.Body.String(), "pairingToken")) {
+			t.Errorf("%s: %d %s, want %d", name, rec.Code, rec.Body, c.want)
+		}
+	}
+}
+
+// TestPairingLinkAfterARevocation: a link on screen ends with either half, and one from a
+// version that did not record the mark isn't accepted.
+func TestPairingLinkAfterARevocation(t *testing.T) {
+	s, _, u := proofServers(t)
+	mint := func() (id, token string) {
 		t.Helper()
-		if rec.Code != http.StatusForbidden || sessionCookieFrom(rec) != nil {
-			t.Fatalf("revoked %s: %d %s", when, rec.Code, rec.Body)
+		store, err := s.userStore(u.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id, err = store.GetOrCreateSubscriberID(); err != nil {
+			t.Fatal(err)
+		}
+		if token, _, err = s.mintTestPairing(id, true, nil); err != nil {
+			t.Fatal(err)
+		}
+		return id, token
+	}
+	id, token := mint()
+	if rec, _ := registerToken(t, s, id, token, "phone"); rec.Code != http.StatusOK {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	for half, revoke := range halves {
+		id, token = mint()
+		revoke(t, s, u.ID)
+		if rec, _ := registerToken(t, s, id, token, "phone-2"); rec.Code != http.StatusUnauthorized {
+			t.Errorf("revoked %s: %d %s", half, rec.Code, rec.Body)
 		}
 	}
-	refused("at the provider", signIn(revoke))
-	next.ssoCallbackAfterResolve = revoke
-	refused("during the callback", signIn(func() {}))
-	next.ssoCallbackAfterResolve = nil
-	if rec := signIn(func() {}); rec.Code != http.StatusFound || sessionCookieFrom(rec) == nil {
-		t.Fatalf("signed in again: %d %s", rec.Code, rec.Body)
+	id, _ = mint()
+	token, _, err := s.createPairingToken(id, pairingPurposeNativeDevice, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec, _ := registerToken(t, s, id, token, "phone-3"); rec.Code != http.StatusUnauthorized {
+		t.Errorf("from an older version: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// TestAppFlowWithoutItsStart: a flow that doesn't say when it began is over; the app starts again.
+func TestAppFlowWithoutItsStart(t *testing.T) {
+	srv, _, _ := nativeMultiSSOServer(t)
+	verifier, challenge, err := sso.GeneratePKCE()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk, now := testKeyringPK(t), time.Now()
+	flow, err := sealNativeFlow(srv.nativeFlowAEAD(), nativeFlowToken{Nonce: "n", CodeChallenge: challenge, KeyringPKHash: sha256Hex(pk),
+		IssuedAt: now.Unix(), ExpiresAt: now.Add(state.NativeFlowTTL).Unix()}, nativeFlowAD(srv.nativeRedirectURI(), srv.ssoStore.Load()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, st := range map[string]string{"sealed": flow, "stored by an older version": strings.Repeat("ab", 32)} {
+		rec := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.92:1", map[string]any{"code": "c", "state": st, "code_verifier": verifier, "keyring_pk": pk})
+		if rec.Code != http.StatusNotFound || nativeErrorCode(rec) != "flow_not_found" {
+			t.Errorf("%s: %d %s", name, rec.Code, rec.Body)
+		}
 	}
 }
 
@@ -266,11 +601,12 @@ func TestAgentTokenThatCouldNotBeDeleted(t *testing.T) {
 	}
 }
 
-// TestAgentTokenFromBeforePairingIDs: one without it works until a later rotation.
+// TestAgentTokenFromBeforePairingIDs: one without it works only when it is clearly younger than
+// the last rotation.
 func TestAgentTokenFromBeforePairingIDs(t *testing.T) {
 	srv, _, user, _ := linkedAgentOwner(t)
 	_, old := seedAgentToken(t, srv, user, state.AgentScopeRead, time.Now().Add(-time.Hour))
-	_, recent := seedAgentToken(t, srv, user, state.AgentScopeRead, time.Now())
+	_, recent := seedAgentToken(t, srv, user, state.AgentScopeRead, time.Now().Add(10*time.Second)) // by a clock that is ahead
 	if !mcpWorks(t, srv, old) {
 		t.Fatal("refused although nothing was revoked")
 	}
@@ -278,8 +614,12 @@ func TestAgentTokenFromBeforePairingIDs(t *testing.T) {
 	if mcpWorks(t, srv, old) {
 		t.Error("an hour older than the revocation, and it works")
 	}
-	if !mcpWorks(t, srv, recent) {
-		t.Error("made at the time of the revocation, by another clock: refused")
+	if mcpWorks(t, srv, recent) {
+		t.Error("made just before the revocation, by a clock that is ahead, and it works")
+	}
+	_, later := seedAgentToken(t, srv, user, state.AgentScopeRead, time.Now().Add((agentTokenClockSkew+2)*time.Second))
+	if !mcpWorks(t, srv, later) {
+		t.Error("made after the revocation: refused")
 	}
 }
 

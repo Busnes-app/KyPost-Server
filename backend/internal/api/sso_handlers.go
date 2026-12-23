@@ -392,7 +392,7 @@ func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	revocations, err := s.revocationMark(r.Context()) // before the person signs in at the provider
+	fence, err := s.proofFence(r.Context()) // before the person signs in at the provider
 	if err != nil {
 		writeUnavailable(w)
 		return
@@ -412,7 +412,16 @@ func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 		s.ssoStates.release(slot) // no state issued: the slot goes back
 		return                    // startSSOFlow wrote the response
 	}
-	s.ssoStates.commit(slot, state, revocations+1, time.Now())
+	ttl := issuedSSOStateTTL
+	if keyringPK != "" {
+		ttl = keyringFlowTTL // as the cookie
+	}
+	if err := s.ssoStates.commit(slot, state, issuedStateOf(fence), time.Now(), ttl); err != nil {
+		s.logger.Error("a sign-in could not be started: its state was not recorded", "error", err.Error())
+		http.SetCookie(w, &http.Cookie{Name: ssoCookieName, Path: "/", HttpOnly: true, Secure: isRequestSecure(r), MaxAge: -1})
+		writeTryLater(w)
+		return
+	}
 	if loopMarker != "" {
 		writeSSOLoopCookie(w, loopMarker, int(ssoroute.LoopWindow/time.Second))
 	}
@@ -603,7 +612,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		writeUnavailable(w)
 		return
 	}
-	revocations, err := s.revocationMark(r.Context()) // lowered below to the one from the start
+	fence, err := s.proofFence(r.Context()) // lowered below to the one from the start
 	if err != nil {
 		writeUnavailable(w)
 		return
@@ -687,12 +696,20 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	// outbound call: the checks above cost nothing, and charging junk for them
 	// would be a way to deny a NAT its own sign-ins. A state the login route
 	// issued was paid for there.
-	fence, issued := s.ssoStates.take(flowState, time.Now())
-	if !issued && s.ssoRateLimited(w, r) {
+	issued, paid := s.ssoStates.take(flowState, time.Now())
+	if !paid && s.ssoRateLimited(w, r) {
 		return
 	}
-	if issued && fence != 0 {
-		revocations = min(revocations, fence-1)
+	// A link and a step-up have their own record of how they began; a sign-in has this one, and
+	// without it nobody can say whether a revocation came in between.
+	if linkUserID == "" && !strings.HasPrefix(mode, ssoModeStepUp+":") {
+		started, ok := issued.proofFence()
+		if !paid || !ok {
+			http.Error(w, "this sign-in has expired; sign in again", http.StatusForbidden)
+			return
+		}
+		// The lower mark: without a shared store it starts again with the process.
+		fence.Revocations, fence.Since = min(fence.Revocations, started.Revocations), min(fence.Since, started.Since)
 	}
 
 	provider, _, err := s.ssoProvider(r, settings)
@@ -798,6 +815,11 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Access denied: your "+brand.Name()+" account is deactivated.", http.StatusForbidden)
 		return
 	}
+	proof, err := s.stampSince(fence, user)
+	if err != nil {
+		writeTryLater(w)
+		return
+	}
 
 	// The provider may have ended this login while the browser was on its way
 	// back; a logout token that already arrived fences the session it names.
@@ -823,7 +845,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	appAdmin := !exportOnly && s.ssoAppAdmin(claims, settings, org)
-	sess := Session{UserID: user.ID, SSO: identity, SSOAppAdmin: appAdmin, SSOKySignOn: claims.KySignOn(), SSOEpoch: epoch, revocations: revocations + 1, ExportOnly: exportOnly}
+	sess := Session{UserID: user.ID, SSO: identity, SSOAppAdmin: appAdmin, SSOKySignOn: claims.KySignOn(), SSOEpoch: epoch, proof: proof, ExportOnly: exportOnly}
 	if len(parts) >= 5 && browser && s.multiTenant() && !exportOnly && keyringhandoff.ValidatePublicKey(parts[4]) == nil && keyringReturnOK(returnTo) {
 		// handoff_expected and delivered come from the verified token, never the browser.
 		// Admin, staff and export-only sessions hold no suite key: never expected, never allowed.

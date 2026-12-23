@@ -144,6 +144,8 @@ type Server struct {
 	agentTokenHook                    func(point string)
 	nativeSignOnBeforeIssue           func()
 	pairingBeforeIssue                func() // before a proof is checked again for a pairing token
+	stampAfterSubscriber              func() // in stampProof, after its first read
+	sessionBeforeCheck                func() // in mintSession, after the write
 	ssoCallbackAfterResolve           func()
 	ssoCallbackBeforeProvisionUpgrade func()
 	// nativeApproveBeforePersist runs between a device approval's subscriber check and

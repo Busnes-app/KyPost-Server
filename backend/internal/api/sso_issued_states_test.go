@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,7 +61,7 @@ func (s *issuedSSOStates) taken(state string, now time.Time) bool {
 func (s *issuedSSOStates) issue(state, client string, now time.Time) error {
 	slot, err := s.reserve(client, now)
 	if err == nil {
-		s.commit(slot, state, 0, now)
+		err = s.commit(slot, state, issuedState{Fence: 1, Since: 1}, now, issuedSSOStateTTL)
 	}
 	return err
 }
@@ -140,7 +141,9 @@ func TestIssuedSSOStatesFullRefusesAndKeepsInFlight(t *testing.T) {
 		}
 	}
 	for i, slot := range pending {
-		s.commit(slot, fmt.Sprint("office-late-", i), 0, now)
+		if err := s.commit(slot, fmt.Sprint("office-late-", i), issuedState{Fence: 1, Since: 1}, now, issuedSSOStateTTL); err != nil {
+			t.Fatal(err)
+		}
 		if !s.taken(fmt.Sprint("office-late-", i), now.Add(time.Minute)) {
 			t.Fatalf("office start %d reserved before the fill lost its slot", i)
 		}
@@ -214,7 +217,9 @@ func TestIssuedSSOStatesConcurrentStartsNeverPassCaps(t *testing.T) {
 				<-gate
 				if slot, err := s.reserve(client(i), time.Now()); err == nil {
 					admitted.Add(1)
-					s.commit(slot, fmt.Sprint("st-", i), 0, time.Now())
+					if err := s.commit(slot, fmt.Sprint("st-", i), issuedState{Fence: 1, Since: 1}, time.Now(), issuedSSOStateTTL); err != nil {
+						t.Error(err)
+					}
 				}
 			}()
 		}
@@ -304,8 +309,8 @@ func TestSSOStateSharedRowCarriesNoAddress(t *testing.T) {
 	}
 	p := rows.puts[0]
 	hash := srv.limiterAddr(req)
-	if !strings.HasPrefix(p.key, "sso-state:") || p.owner != "" || p.data != `{"fence":1}` {
-		t.Fatalf("sso-state row = %+v, want key sso-state:<state>, no owner, data only its fence", p)
+	if !strings.HasPrefix(p.key, "sso-state:") || p.owner != "" || !regexp.MustCompile(`^\{"fence":1,"since":[0-9]{13}\}$`).MatchString(p.data) {
+		t.Fatalf("sso-state row = %+v, want key sso-state:<state>, no owner, data only when it began", p)
 	}
 	for _, field := range []string{p.key, p.owner, p.data} {
 		if strings.Contains(field, "198.51.100") || strings.Contains(field, hash) || strings.Contains(field, "iph_") {

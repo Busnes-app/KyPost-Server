@@ -23,6 +23,9 @@ import (
 
 const nativeSignOnMaxAge = 5 * time.Minute
 
+// nativeSignOnClockSkew is how far the provider's clock may be ahead.
+const nativeSignOnClockSkew = 30 * time.Second
+
 // handleNativeSignOn turns a KyIdentity device-grant ID token, plus proof of
 // the app key the token names, into the same single-use pairing deep link the
 // password path mints. The route is withTokenAuth; verifyNativeSignOnToken is
@@ -37,8 +40,9 @@ func (s *Server) handleNativeSignOn(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// The person signed in when the token was made, up to nativeSignOnMaxAge ago.
-	fence.Since = min(fence.Since, claims.IssuedAt*1000)
+	// The person signed in when the token was made, up to nativeSignOnMaxAge ago, by the
+	// provider's clock, which may be ahead.
+	fence.Since = min(fence.Since, time.Unix(claims.IssuedAt, 0).Add(-nativeSignOnClockSkew).UnixMilli())
 
 	if s.nativeSignOnBeforeAdmit != nil {
 		s.nativeSignOnBeforeAdmit()
@@ -56,7 +60,7 @@ func (s *Server) handleNativeSignOn(w http.ResponseWriter, r *http.Request) {
 		if s.multiTenant() {
 			bind = &ssoID
 		}
-		s.writePairingResponseWithSSO(w, store, subscriberID, true, bind)
+		s.writePairingResponseWithSSO(w, store, subscriberID, fence, true, bind)
 	}
 }
 
@@ -196,7 +200,7 @@ func (s *Server) verifyNativeSignOnToken(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "Access denied: the identity token is too old. Sign in again.", http.StatusForbidden)
 		return nil, settings, false
 	}
-	if age < -30*time.Second {
+	if age < -nativeSignOnClockSkew {
 		http.Error(w, "Access denied: the identity token is not valid yet.", http.StatusForbidden)
 		return nil, settings, false
 	}

@@ -172,7 +172,7 @@ func TestNativeAuthRestorePreservesOutstandingMFA(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret, codes := enrollTOTP(t, s, u.ID)
-	ch, err := s.mfaChallenges.Create(u.ID)
+	ch, err := s.testChallenge(u.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +252,7 @@ func TestNativeAuthRestoreProvisionedDerivedPushAndQR(t *testing.T) {
 	if _, err := s.users.SetPushMFAEnabled(u.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	ch, err := s.mfaChallenges.Create(u.ID)
+	ch, err := s.testChallenge(u.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,9 +377,9 @@ func TestSecondFactorUnreadableHoldMarker(t *testing.T) {
 	if _, err := s.users.SetPushMFAEnabled(u.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	markAuthRestoreNative(t, s, u.ID, "both")
+	markAuthRestoreNative(t, s, u.ID, "issuer")
 	approved := func() (string, string) {
-		ch, err := s.mfaChallenges.Create(u.ID)
+		ch, err := s.testChallenge(u.ID)
 		if err != nil {
 			t.Fatal(err)
 		}

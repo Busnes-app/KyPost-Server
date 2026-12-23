@@ -36,6 +36,13 @@ function loginServerMessage(err: unknown): string | undefined {
   return err.message.startsWith(prefix) ? err.message.slice(prefix.length) : undefined;
 }
 
+// The account was reset while this sign-in was under way (writeSignInChanged): it is over, and
+// no further code or approval can finish it.
+const SIGN_IN_CHANGED = "Your account changed while you were signing in. Sign in again.";
+function signInChanged(err: unknown): boolean {
+  return err instanceof HttpError && err.status === 403 && err.message.includes("sign-in changed");
+}
+
 type LoginPageProps = {
   auth: AuthState;
   onAuthChanged: () => Promise<void> | void;
@@ -378,7 +385,9 @@ function PasswordLogin({ auth, onAuthChanged, mode = "login", initialUsername = 
       setStatus(
         message.includes("429")
           ? "Too many failed attempts. Please wait a few minutes before trying again."
-          : loginServerMessage(err) ?? "Login failed. Check username and password."
+          : signInChanged(err)
+            ? SIGN_IN_CHANGED
+            : loginServerMessage(err) ?? "Login failed. Check username and password."
       );
     } finally {
       // CAPTCHA tokens are single-use: always get a fresh challenge for the
@@ -405,7 +414,12 @@ function PasswordLogin({ auth, onAuthChanged, mode = "login", initialUsername = 
       setMfaFinishSecret("");
       setMfaCode("");
       finishSignIn(Boolean(res.mustChangePassword));
-    } catch {
+    } catch (err) {
+      if (signInChanged(err)) {
+        setMfaChallengeId("");
+        setStatus(SIGN_IN_CHANGED);
+        return;
+      }
       setStatus(useRecoveryCode ? "Invalid recovery code." : "Invalid authentication code.");
     } finally {
       setBusy(false);
@@ -462,8 +476,12 @@ function PasswordLogin({ auth, onAuthChanged, mode = "login", initialUsername = 
             setMfaMode("totp");
           }
         }
-      } catch {
-        // Transient error; keep polling until the challenge resolves or expires.
+      } catch (err) {
+        if (!cancelled && signInChanged(err)) {
+          setMfaChallengeId("");
+          setStatus(SIGN_IN_CHANGED);
+        }
+        // Otherwise transient; keep polling until the challenge resolves or expires.
       }
     }, 1500);
     return () => {
