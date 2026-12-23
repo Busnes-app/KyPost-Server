@@ -123,6 +123,16 @@ func (s *LifecycleStore) nativeRecoveryInputs(root string, settings SSOSettings,
 // recoveryInputs computes the challenge from one read of lifecycle and ledger,
 // so the digest depends on their decoded values, never on their storage.
 func recoveryInputs(epoch string, settings SSOSettings, key []byte, accounts []users.User, f lifecycleFile, ledger nativeAssignments) (NativeRecoveryChallenge, map[string]int64, map[string]bool, error) {
+	c, revisions, eligible, err := recoverySubjects(epoch, settings, key, accounts, f, ledger, false)
+	if err == nil && len(c.Subjects) > nativeRecoveryV1People {
+		return NativeRecoveryChallenge{}, nil, nil, ErrNativeRecovery
+	}
+	return c, revisions, eligible, err
+}
+
+// recoverySubjects lists everybody KyPost knows, for either version. large is version 2: what an
+// ended run of version 1 left behind raises a person's number there and blocks nothing.
+func recoverySubjects(epoch string, settings SSOSettings, key []byte, accounts []users.User, f lifecycleFile, ledger nativeAssignments, large bool) (NativeRecoveryChallenge, map[string]int64, map[string]bool, error) {
 	var err error
 	revisions := map[string]int64{}
 	directory := map[string]DirectoryState{}
@@ -222,7 +232,7 @@ func recoveryInputs(epoch string, settings SSOSettings, key []byte, accounts []u
 		}
 		if issuer == settings.IssuerURL {
 			// Never discard an unsafe preview barrier or a partial-publication fence.
-			if published[k] && rev >= directory[k].Revision && !f.RecoveryRepairBarriers[k].matches(nativeOwners[k], rev) {
+			if !large && published[k] && rev >= directory[k].Revision && !f.RecoveryRepairBarriers[k].matches(nativeOwners[k], rev) {
 				return NativeRecoveryChallenge{}, nil, nil, ErrNativeRecovery
 			}
 			if err = add(subject, rev); err != nil {
@@ -237,9 +247,6 @@ func recoveryInputs(epoch string, settings SSOSettings, key []byte, accounts []u
 	slices.Sort(subjects)
 	if len(subjects) == 0 {
 		return NativeRecoveryChallenge{}, nil, nil, errNativeRecoveryNoSubjects
-	}
-	if len(subjects) > 256 {
-		return NativeRecoveryChallenge{}, nil, nil, ErrNativeRecovery
 	}
 	slices.SortFunc(authority, func(a, b accountAuthority) int { return strings.Compare(a.ID, b.ID) })
 	fingerprint := sha256.Sum256(key)

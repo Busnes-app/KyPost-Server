@@ -82,6 +82,7 @@ func recoveryParts(nonce string, subjects []string) []NativeRecoveryPartRequest 
 type recoveryRun struct {
 	Epoch          string    `json:"epoch"`
 	Issuer         string    `json:"issuer"`
+	ClientID       string    `json:"clientId"`
 	SystemID       string    `json:"systemId"`
 	KeyFingerprint string    `json:"keyFingerprint"`
 	Nonce          string    `json:"nonce"`
@@ -96,17 +97,17 @@ func (r recoveryRun) parts() int { return (r.Count + nativeRecoveryPart - 1) / n
 // recoveryStart is one person of the run and the highest number KyPost held for them when it
 // began: their evidence must be newer.
 type recoveryStart struct {
-	ID    string
-	Start int64
+	ID    string `json:"id"`
+	Start int64  `json:"start"`
 }
 
 // recoveryPerson is what KyIdentity signed about one person. Revision 0 is null: it has no
 // record of them at this connector.
 type recoveryPerson struct {
-	ID       string
-	Revision int64
-	Deleted  bool
-	Profile  DirectoryUser
+	ID       string        `json:"id"`
+	Revision int64         `json:"revision,omitempty"`
+	Deleted  bool          `json:"deleted,omitempty"`
+	Profile  DirectoryUser `json:"profile"`
 }
 
 // event is the directory update the evidence stands for, with what KyIdentity leaves out.

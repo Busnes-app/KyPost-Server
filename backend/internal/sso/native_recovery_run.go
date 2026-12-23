@@ -1,0 +1,411 @@
+package sso
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/syncauth"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+)
+
+// The run of version 2 lives in documents beside the lifecycle, all written under the exclusive
+// directory fence: the run with its list (written once), one per imported part (written once),
+// and the progress, which is small and written for every person. The progress names its run by
+// nonce and is written first: from then on nobody works on the old run, whatever else is left.
+const (
+	recoveryRunFile      = "native-recovery-run.json"
+	recoveryProgressFile = "native-recovery-progress.json"
+)
+
+func recoveryPartFile(part int) string { return fmt.Sprintf("native-recovery-part-%d.json", part) }
+
+type recoveryRunDoc struct {
+	recoveryRun
+	People []recoveryStart `json:"people"`
+}
+
+type recoveryPartDoc struct {
+	Nonce  string           `json:"nonce"`
+	Digest string           `json:"digest"`
+	People []recoveryPerson `json:"people"`
+}
+
+type recoveryProgress struct {
+	Nonce string `json:"nonce"`
+	// Closed holds the people an administrator confirmed as having no access, sorted.
+	Closed []string `json:"closed,omitempty"`
+	// Done has one bit for each person of the run whose repair is finished.
+	Done        []byte     `json:"done,omitempty"`
+	CompletedAt *time.Time `json:"completedAt,omitempty"`
+}
+
+func (p recoveryProgress) done(i int) bool { return i/8 < len(p.Done) && p.Done[i/8]&(1<<(i%8)) != 0 }
+
+func (p *recoveryProgress) setDone(i int, done bool) {
+	if need := i/8 + 1; len(p.Done) < need {
+		p.Done = append(p.Done, make([]byte, need-len(p.Done))...)
+	}
+	if done {
+		p.Done[i/8] |= 1 << (i % 8)
+	} else {
+		p.Done[i/8] &^= 1 << (i % 8)
+	}
+}
+
+func (s *LifecycleStore) recoveryDoc(name string) *vol.Document {
+	return vol.OpenDocument(filepath.Join(filepath.Dir(s.path), name))
+}
+
+// readRecoveryDoc reports false for a document that does not exist.
+func (s *LifecycleStore) readRecoveryDoc(ctx context.Context, name string, into any) (bool, error) {
+	raw, err := s.recoveryDoc(name).ReadContext(ctx)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, json.Unmarshal(raw, into)
+}
+
+func (s *LifecycleStore) writeRecoveryDoc(ctx context.Context, name string, v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.recoveryDoc(name).Replace(raw)
+}
+
+// loadRecoveryRun reads the open run and its progress, whether or not its time is over; ok is
+// false when there is none.
+func (s *LifecycleStore) loadRecoveryRun(ctx context.Context) (run recoveryRunDoc, progress recoveryProgress, ok bool, err error) {
+	if ok, err = s.readRecoveryDoc(ctx, recoveryProgressFile, &progress); err != nil || !ok || progress.Nonce == "" {
+		return recoveryRunDoc{}, recoveryProgress{}, false, err
+	}
+	if ok, err = s.readRecoveryDoc(ctx, recoveryRunFile, &run); err != nil || !ok || run.Nonce != progress.Nonce {
+		return recoveryRunDoc{}, recoveryProgress{}, false, err
+	}
+	return run, progress, true, nil
+}
+
+// recoveryPart reads an imported part of run; nil when it has not been imported.
+func (s *LifecycleStore) recoveryPart(ctx context.Context, run recoveryRun, part int) (*recoveryPartDoc, error) {
+	var doc recoveryPartDoc
+	if ok, err := s.readRecoveryDoc(ctx, recoveryPartFile(part), &doc); err != nil || !ok || doc.Nonce != run.Nonce {
+		return nil, err
+	}
+	return &doc, nil
+}
+
+// endRecoveryRunHeld drops the run and everything it stored. Caller holds the directory fence.
+func (s *LifecycleStore) endRecoveryRunHeld(ctx context.Context) error {
+	names := []string{recoveryProgressFile} // first: it names the run
+	for part := 1; part <= nativeRecoveryPeople/nativeRecoveryPart; part++ {
+		names = append(names, recoveryPartFile(part))
+	}
+	for _, name := range append(names, recoveryRunFile) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := vol.RemoveFile(filepath.Join(filepath.Dir(s.path), name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// recoveryRunReasons says why run can't be used now. It compares what the run is bound to, not
+// one digest over everything, so directory events do not end it.
+func (s *LifecycleStore) recoveryRunReasons(root string, settings SSOSettings, key []byte, run recoveryRun, now time.Time) error {
+	epoch, err := nativeRecoveryEpoch(root)
+	if err != nil {
+		return err
+	}
+	fingerprint := sha256.Sum256(key)
+	switch {
+	case !now.Before(run.ExpiresAt):
+		return recoveryRefused("the run ended at %s; request a new challenge", run.ExpiresAt.UTC().Format(time.RFC3339))
+	case epoch != run.Epoch:
+		return recoveryRefused("the data was restored again since the challenge; request a new challenge")
+	case !settings.Enabled || settings.IssuerURL != run.Issuer || settings.ClientID != run.ClientID || hex.EncodeToString(fingerprint[:]) != run.KeyFingerprint:
+		return recoveryRefused("the pairing key or the sign-on settings changed since the challenge; request a new challenge")
+	}
+	return nil
+}
+
+// openRecoveryRunHeld is loadRecoveryRun for a caller that needs a usable run.
+func (s *LifecycleStore) openRecoveryRunHeld(ctx context.Context, root string, settings SSOSettings, key []byte, now time.Time) (recoveryRunDoc, recoveryProgress, error) {
+	run, progress, ok, err := s.loadRecoveryRun(ctx)
+	if err != nil {
+		return run, progress, err
+	}
+	if !ok {
+		return run, progress, recoveryRefused("no run is open; request a challenge")
+	}
+	return run, progress, s.recoveryRunReasons(root, settings, key, run.recoveryRun, now)
+}
+
+// BeginNativeRecoverySetHeld starts a run of version 2 and ends whatever ran before, of either
+// version. It returns what KyIdentity has to sign. Caller holds the fences of
+// BeginNativeRecoveryHeld, which stays the way for up to 256 people.
+func (s *LifecycleStore) BeginNativeRecoverySetHeld(ctx context.Context, root string, settings SSOSettings, key []byte, accounts []users.User, systemID, fingerprint string) ([]NativeRecoveryPartRequest, time.Time, error) {
+	epoch, err := nativeRecoveryEpoch(root)
+	if err != nil || !settings.Enabled || settings.IssuerURL == "" || settings.ClientID == "" || len(key) < syncauth.MinKeyBytes || !nativeRecoveryIdentifier(systemID) {
+		return nil, time.Time{}, ErrNativeRecovery
+	}
+	f, err := s.load()
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	ledger, err := s.loadNative()
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	c, start, _, err := recoverySubjects(epoch, settings, key, accounts, f, ledger, true)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	if fingerprint != c.KeyFingerprint {
+		return nil, time.Time{}, ErrNativeRecovery
+	}
+	if len(c.Subjects) > nativeRecoveryPeople {
+		return nil, time.Time{}, recoveryRefused("KyPost knows %d people here and one run covers at most %d", len(c.Subjects), nativeRecoveryPeople)
+	}
+	if err := s.raiseRecoveryStarts(ctx, settings.IssuerURL, f, start); err != nil {
+		return nil, time.Time{}, err
+	}
+	nonce, err := RandomToken(32)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	now := time.Now().UTC()
+	run := recoveryRunDoc{recoveryRun: recoveryRun{Epoch: epoch, Issuer: settings.IssuerURL, ClientID: settings.ClientID, SystemID: systemID, KeyFingerprint: c.KeyFingerprint, Nonce: nonce,
+		Count: len(c.Subjects), SetSHA256: recoverySetSHA256(c.Subjects), CreatedAt: now, ExpiresAt: now.Add(nativeRecoveryRunTime)}}
+	for _, id := range c.Subjects {
+		run.People = append(run.People, recoveryStart{ID: id, Start: start[id]})
+	}
+	// From the first write nobody works on the old run any more. Its numbers count until the new
+	// list, which has taken them over, replaces it; the new run is open with the last write.
+	if err := s.writeRecoveryDoc(ctx, recoveryProgressFile, recoveryProgress{}); err != nil {
+		return nil, time.Time{}, err
+	}
+	f.RecoveryChallenge, f.RecoveryReceipt, f.RecoveryRepair, f.RestoreRelease = nil, nil, nil, nil
+	if err := s.persistLifecycle(f); err != nil {
+		return nil, time.Time{}, err
+	}
+	if err := s.writeRecoveryDoc(ctx, recoveryRunFile, run); err != nil {
+		return nil, time.Time{}, err
+	}
+	if err := s.writeRecoveryDoc(ctx, recoveryProgressFile, recoveryProgress{Nonce: nonce}); err != nil {
+		return nil, time.Time{}, err
+	}
+	return recoveryParts(nonce, c.Subjects), run.ExpiresAt, nil
+}
+
+// raiseRecoveryStarts takes the highest number KyPost has seen for each person: start holds the
+// directory's and version 1's, this adds the lasting floors of an earlier release and what the
+// last run stored, ended or not.
+func (s *LifecycleStore) raiseRecoveryStarts(ctx context.Context, issuer string, f lifecycleFile, start map[string]int64) error {
+	raise := func(id string, revision int64) {
+		if have, known := start[id]; known {
+			start[id] = max(have, revision)
+		}
+	}
+	for id := range start {
+		raise(id, f.ReleaseFloors[directoryKey(issuer, id)].Revision)
+	}
+	var old recoveryRunDoc
+	if ok, err := s.readRecoveryDoc(ctx, recoveryRunFile, &old); err != nil || !ok || old.Issuer != issuer {
+		return err
+	}
+	for _, p := range old.People {
+		raise(p.ID, p.Start)
+	}
+	for part := 1; part <= old.parts(); part++ {
+		doc, err := s.recoveryPart(ctx, old.recoveryRun, part)
+		if err != nil {
+			return err
+		}
+		if doc != nil {
+			for _, p := range doc.People {
+				raise(p.ID, p.Revision)
+			}
+		}
+	}
+	return nil
+}
+
+// ImportNativeRecoveryPartHeld checks one signed part and stores it. The same part again
+// changes nothing, a different one is refused. Caller holds the directory fence.
+func (s *LifecycleStore) ImportNativeRecoveryPartHeld(ctx context.Context, root string, settings SSOSettings, key, body []byte, headers syncauth.Headers) error {
+	now := time.Now().UTC()
+	run, _, err := s.openRecoveryRunHeld(ctx, root, settings, key, now)
+	if err != nil {
+		return err
+	}
+	part, people, err := verifyRecoveryPart(run.recoveryRun, run.People, key, body, headers, now)
+	if err != nil {
+		return err
+	}
+	sum := sha256.Sum256(body)
+	digest := hex.EncodeToString(sum[:])
+	old, err := s.recoveryPart(ctx, run.recoveryRun, part)
+	if err != nil {
+		return err
+	}
+	if old != nil {
+		if old.Digest != digest {
+			return recoveryRefused("part %d was imported already, with other content; start a new run to replace it", part)
+		}
+		return nil
+	}
+	return s.writeRecoveryDoc(ctx, recoveryPartFile(part), recoveryPartDoc{Nonce: run.Nonce, Digest: digest, People: people})
+}
+
+// NativeRecoveryRunStatus is what an administrator sees of a run.
+type NativeRecoveryRunStatus struct {
+	ExpiresAt     time.Time  `json:"expiresAt"`
+	People        int        `json:"people"`
+	Parts         int        `json:"parts"`
+	MissingParts  []int      `json:"missingParts"`
+	WithoutRecord []string   `json:"withoutRecord"` // KyIdentity has no record of them and nothing covers them yet
+	Closed        []string   `json:"closed"`        // confirmed as having no access
+	Repaired      int        `json:"repaired"`
+	RepairedAt    *time.Time `json:"repairedAt,omitempty"`
+}
+
+// NativeRecoveryRun reports the run that is open, or nil. It takes no fence, so it is advisory.
+func (s *LifecycleStore) NativeRecoveryRun(ctx context.Context) (*NativeRecoveryRunStatus, error) {
+	run, progress, ok, err := s.loadRecoveryRun(ctx)
+	if err != nil || !ok {
+		return nil, err
+	}
+	st := &NativeRecoveryRunStatus{ExpiresAt: run.ExpiresAt, People: run.Count, Parts: run.parts(), MissingParts: []int{}, WithoutRecord: []string{}, Closed: append([]string{}, progress.Closed...), RepairedAt: progress.CompletedAt}
+	evidence, missing, err := s.recoveryEvidence(ctx, run)
+	if err != nil {
+		return nil, err
+	}
+	st.MissingParts = append(st.MissingParts, missing...)
+	open, err := s.withoutRecord(ctx, run, evidence)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range open {
+		if _, closed := slices.BinarySearch(progress.Closed, id); !closed {
+			st.WithoutRecord = append(st.WithoutRecord, id)
+		}
+	}
+	for i := range run.People {
+		if progress.done(i) {
+			st.Repaired++
+		}
+	}
+	return st, nil
+}
+
+// recoveryEvidence reads every imported part: one entry for each person of run, in its order,
+// with an empty ID where the part is missing.
+func (s *LifecycleStore) recoveryEvidence(ctx context.Context, run recoveryRunDoc) (people []recoveryPerson, missing []int, err error) {
+	people = make([]recoveryPerson, len(run.People))
+	for part := 1; part <= run.parts(); part++ {
+		doc, err := s.recoveryPart(ctx, run.recoveryRun, part)
+		if err != nil {
+			return nil, nil, err
+		}
+		if doc == nil {
+			missing = append(missing, part)
+			continue
+		}
+		copy(people[(part-1)*nativeRecoveryPart:], doc.People)
+	}
+	return people, missing, nil
+}
+
+// withoutRecord lists the people KyIdentity has no record of and who got no update since the
+// challenge either.
+func (s *LifecycleStore) withoutRecord(ctx context.Context, run recoveryRunDoc, evidence []recoveryPerson) ([]string, error) {
+	var ids []string
+	starts := map[string]int64{}
+	for i, p := range evidence {
+		if p.ID != "" && p.Revision == 0 {
+			ids = append(ids, p.ID)
+			starts[p.ID] = run.People[i].Start
+		}
+	}
+	versions, err := s.DirectoryVersions(ctx, run.Issuer, ids)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(ids, func(id string) bool { return versions[id].Revision > starts[id] }), nil
+}
+
+// CloseNativeRecoveryPeopleHeld records that exactly ids have no access: everybody KyIdentity has
+// no record of, and, with a statement of open updates, everybody it names. Their repair runs
+// (again) afterwards. Caller holds the directory fence.
+func (s *LifecycleStore) CloseNativeRecoveryPeopleHeld(ctx context.Context, root string, settings SSOSettings, key []byte, nonce string, ids []string, statement []byte, headers syncauth.Headers) error {
+	now := time.Now().UTC()
+	run, progress, err := s.openRecoveryRunHeld(ctx, root, settings, key, now)
+	if err != nil {
+		return err
+	}
+	if nonce != run.Nonce {
+		return recoveryRefused("the confirmation belongs to another run")
+	}
+	evidence, missing, err := s.recoveryEvidence(ctx, run)
+	if err != nil {
+		return err
+	}
+	if len(missing) > 0 {
+		return recoveryRefused("parts are missing: %v", missing)
+	}
+	want, err := s.withoutRecord(ctx, run, evidence)
+	if err != nil {
+		return err
+	}
+	if len(want) == len(run.People) {
+		return recoveryRefused("KyIdentity has no record of anybody here, so the pairing is wrong and not the people")
+	}
+	if len(statement) > 0 {
+		open, err := verifyRecoveryStatement(run.recoveryRun, key, statement, headers, now)
+		if err != nil {
+			return err
+		}
+		for _, p := range run.People {
+			if open[p.ID] != "" {
+				want = append(want, p.ID)
+			}
+		}
+	}
+	isClosed := func(id string) bool { _, ok := slices.BinarySearch(progress.Closed, id); return ok }
+	want = slices.DeleteFunc(want, isClosed)
+	slices.Sort(want)
+	want = slices.Compact(want)
+	if len(want)+len(progress.Closed) >= len(run.People) {
+		return recoveryRefused("everybody can't be closed; the pairing is wrong and not the people")
+	}
+	given := slices.Sorted(slices.Values(ids))
+	if len(given) == 0 || !slices.Equal(given, want) {
+		return recoveryRefused("the confirmation must name exactly these people: %v", want)
+	}
+	progress.Closed = append(progress.Closed, want...)
+	slices.Sort(progress.Closed)
+	for i, p := range run.People {
+		if _, ok := slices.BinarySearch(want, p.ID); ok {
+			progress.setDone(i, false)
+		}
+	}
+	progress.CompletedAt = nil
+	return s.writeRecoveryDoc(ctx, recoveryProgressFile, progress)
+}
