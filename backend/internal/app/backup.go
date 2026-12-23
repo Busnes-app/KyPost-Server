@@ -348,7 +348,14 @@ func scheduledRun(ctx context.Context, svc *backup.Service, logger *logging.Logg
 	logger.Info("scheduled backup done", "capsule_id", res.Manifest.CapsuleID, "bytes", strconv.Itoa(res.SizeBytes))
 }
 
+// startBackupLoop runs scheduled capsules. A multi-tenant server makes none, whatever schedule
+// is stored: its operator backs up the database and the object storage.
 func startBackupLoop(ctx context.Context, d runDeps, runs *sync.WaitGroup) (<-chan struct{}, error) {
+	if d.tenancy != nil {
+		done := make(chan struct{})
+		close(done)
+		return done, nil
+	}
 	svc, err := newBackupService(d.store)
 	if err != nil {
 		return nil, err

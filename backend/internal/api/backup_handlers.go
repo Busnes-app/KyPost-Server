@@ -122,6 +122,22 @@ func (s *Server) backupAudit(w http.ResponseWriter, action, actor, target, outco
 	return true
 }
 
+// capsulesOff tells staff why a multi-tenant server makes no capsules.
+const capsulesOff = "Sealed backups are off on a multi-tenant server. The hosting operator backs up its database and object storage instead."
+
+// capsulesOffInMulti refuses the capsule routes in multi mode with the reason, before any
+// credential, intent or pairing. A capsule would hold every organization's data, and cannot
+// be made once a person was erased.
+func (s *Server) capsulesOffInMulti(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.multiTenant() {
+			writeJSON(w, http.StatusConflict, map[string]any{"code": "capsules_off", "error": capsulesOff})
+			return
+		}
+		next(w, r)
+	}
+}
+
 func (s *Server) handleBackupStatus(w http.ResponseWriter, r *http.Request) {
 	if s.backup == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "backup unavailable: state store did not open"})
@@ -138,6 +154,9 @@ func (s *Server) handleBackupStatus(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", "5")
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"code": "unavailable", "error": "backup status could not be read"})
 		return
+	}
+	if s.multiTenant() {
+		st.Off = capsulesOff
 	}
 	writeJSON(w, http.StatusOK, st)
 }

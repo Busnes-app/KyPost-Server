@@ -210,7 +210,7 @@ func TestCapabilityInFlightStatementBoundedByStatementTimeout(t *testing.T) {
 	if err := c.QueryRow(ctx, `SHOW statement_timeout`).Scan(&timeout); err != nil || timeout != "30s" {
 		t.Fatalf("runtime statement_timeout = %q, %v; want 30s", timeout, err)
 	}
-	// Unix() drops the fraction, so two seconds leave a window of at least one.
+	// The expiry is in whole seconds, so this leaves between one and two.
 	tx := e.capTx(t, c, "mailbox", "orgA", "mbxA", time.Now().Add(2*time.Second).Unix(), "")
 	if n := count(t, tx, `SELECT count(*) FROM kypost_mail.messages, pg_catalog.pg_sleep(3)`); n != 2 {
 		t.Fatalf("a statement started inside the window read %d rows, want 2", n)

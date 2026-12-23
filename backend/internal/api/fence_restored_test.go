@@ -20,13 +20,17 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/ky-primitives/syncauth"
+	"github.com/Busnes-app/kypost-server/backend/internal/adapters/classifier"
 	"github.com/Busnes-app/kypost-server/backend/internal/backup"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/health"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
+	"github.com/Busnes-app/kypost-server/backend/internal/processor"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -361,6 +365,11 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		t.Errorf("unknown table: %q %v", report.Refusals, err)
 	}
 	exec(root, "state", `DROP TABLE from_a_newer_version`)
+	exec(root, "state", `INSERT INTO meta(key,value) VALUES('tick:from_a_newer_version','1')`)
+	if report, err = database().Inspect(ctx); err != nil || !slices.Equal(report.Refusals, []string{"unknown setting tick:from_a_newer_version"}) {
+		t.Errorf("unknown setting: %q %v", report.Refusals, err)
+	}
+	exec(root, "state", `DELETE FROM meta WHERE key LIKE 'tick:%'`)
 	exec(documents, "volumes", `UPDATE doc_keys SET wrapped='damaged' WHERE org_id=?`, orgB)
 	if report, err = database().Inspect(ctx); err != nil || len(report.Refusals) != 1 || !strings.Contains(report.Refusals[0], "documents.key does not open") {
 		t.Errorf("a key that does not open: %q %v", report.Refusals, err)
@@ -401,7 +410,11 @@ func TestHostedRestoreToMailAgain(t *testing.T) {
 	})
 	t.Cleanup(func() { mailmsg.SetRelayTransportForTest(nil) })
 
-	b, err := old.users.Get(fx.b.ID)
+	identity, err := pgpmailtest.GenerateIdentity("Member B", "member-b@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := old.users.SetPGPIdentityClientProtected(fx.b.ID, identity.Fingerprint, identity.KeyID, identity.ArmoredPublicKey, `{"v":1}`, "generated", "now", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -413,6 +426,18 @@ func TestHostedRestoreToMailAgain(t *testing.T) {
 	}
 	seedDevice(fx, fx.b)
 	fx.message(fx.b)
+	// The mail worker ran before the backup too: it writes documents that no handler does.
+	poller, err := processor.New(config.Default(), old.logger, old.globalStore, old.users, old.stateDir, old.configDir, &health.Service{},
+		classifier.NewHTTPClient("http://127.0.0.1:1", "", "", "", time.Second), nil) // nothing listens there
+	if err != nil {
+		t.Fatal(err)
+	}
+	poller.EnableNativeMail()
+	poller.TriggerNow()
+	var sealed int
+	if err := documents.QueryRow(`SELECT count(*) FROM documents WHERE path LIKE '%/sealed-backlog-%'`).Scan(&sealed); err != nil || sealed == 0 {
+		t.Fatal("the mail worker encrypted no stored message:", err)
+	}
 
 	bucket, _ := objecttest.NewFake(t, true, "test-1")
 	// mark raises the restore mark as a running server does and reports a database behind it.

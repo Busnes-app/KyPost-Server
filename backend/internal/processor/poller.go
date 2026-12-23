@@ -37,6 +37,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/sorter"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"github.com/Busnes-app/kypost-server/backend/internal/wkdpublish"
@@ -2293,6 +2294,48 @@ func (p *Poller) maybeSendPushNotification(uc userCtx, msg imapadapter.Message, 
 	p.webPushTo(uc, msg, selectedLabel, messageKeywords, pushTo{})
 }
 
+// errNotifyLater leaves a notification open: its recipient is refused now, but not for good.
+var errNotifyLater = errors.New("the recipient may not be notified now")
+
+// mayNotify reports whether uc's person may be told about mail now. Somebody deactivated or
+// removed never hears of it. An organisation that is not served, or whose status is too old
+// or unreadable, may be back before the notification stops being timely: an error.
+func (p *Poller) mayNotify(uc userCtx) (bool, error) {
+	if p.users == nil {
+		return true, nil
+	}
+	u, err := p.users.Get(uc.id)
+	if errors.Is(err, users.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		p.log.Error("cannot check a notification's recipient", "user_id", uc.id, "error", err.Error())
+		return false, err
+	}
+	if !u.Active || p.orgGate == nil {
+		return u.Active, nil
+	}
+	switch err = p.orgGate.Serve(p.lifetimeCtx(), u.OrgID); {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, tenancy.ErrNotServed): // tenancy.ErrStale included
+		return false, errNotifyLater
+	}
+	p.log.Error("cannot check a notification's organisation", "user_id", uc.id, "error", "organisation cache unreadable")
+	return false, err
+}
+
+// keepNotifying asks mayNotify before each destination, besides keep.
+func (p *Poller) keepNotifying(uc userCtx, keep func() bool) func() bool {
+	return func() bool {
+		if keep != nil && !keep() {
+			return false
+		}
+		ok, err := p.mayNotify(uc)
+		return ok && err == nil
+	}
+}
+
 // pushTo narrows one channel's send of a pending notification (sendPending);
 // the zero value sends once to every destination.
 type pushTo struct {
@@ -2319,7 +2362,12 @@ func (p *Poller) webPushTo(uc userCtx, msg imapadapter.Message, selectedLabel st
 		return done
 	}
 
-	subs, err := uc.primaryStore().ListNotificationSubscriptionsStrict()
+	if ok, err := p.mayNotify(uc); err != nil {
+		return nil
+	} else if !ok {
+		return done
+	}
+	subs, err := uc.primaryStore().LiveNotificationSubscriptions(p.orgGate != nil, time.Now())
 	if err != nil {
 		p.log.Error("failed to list notification subscriptions", "user_id", uc.id, "error", err.Error())
 		return nil
@@ -2392,7 +2440,7 @@ func (p *Poller) webPushTo(uc userCtx, msg imapadapter.Message, selectedLabel st
 		return done
 	}
 
-	outcome, err := SendWebPushTo(p.lifetimeCtx(), uc.primaryStore(), subs, publicKey, privateKeyPath, 300, payloadBytes, to.keep)
+	outcome, err := SendWebPushTo(p.lifetimeCtx(), uc.primaryStore(), subs, publicKey, privateKeyPath, 300, payloadBytes, p.keepNotifying(uc, to.keep))
 	if err != nil {
 		p.log.Error("failed to load notification private key", "error", err.Error())
 		return keys
@@ -2425,10 +2473,22 @@ func (p *Poller) nativePushTo(uc userCtx, msg imapadapter.Message, selectedLabel
 		return done
 	}
 
+	if ok, err := p.mayNotify(uc); err != nil {
+		return nil
+	} else if !ok {
+		return done
+	}
 	devices, err := uc.primaryStore().ListNativeDevicesStrict()
 	if err != nil {
 		p.log.Error("failed to list native devices", "user_id", uc.id, "error", err.Error())
 		return nil
+	}
+	if p.orgGate != nil { // one past its sign-in is refused, so it hears nothing either
+		now := time.Now().Unix()
+		devices = slices.DeleteFunc(devices, func(d state.NativeDevice) bool {
+			end, _, ok := state.HostedNativeDeviceBounds(d)
+			return !ok || now >= end
+		})
 	}
 	if to.only != nil {
 		devices = slices.DeleteFunc(devices, func(d state.NativeDevice) bool { return !slices.Contains(to.only, strings.TrimSpace(d.DeviceID)) })
@@ -2454,7 +2514,7 @@ func (p *Poller) nativePushTo(uc userCtx, msg imapadapter.Message, selectedLabel
 	// title/body are duplicated into data so a mobile client that renders its
 	// own notification from the data payload shows the sender and subject
 	// instead of a generic fallback.
-	notification := NativePushMessage{Title: title, Body: body, Data: data, Org: uc.kycalOrg, Since: to.since, Keep: to.keep}
+	notification := NativePushMessage{Title: title, Body: body, Data: data, Org: uc.kycalOrg, Since: to.since, Keep: p.keepNotifying(uc, to.keep)}
 
 	outcome, err := SendNativePushToDevices(p.lifetimeCtx(), p.nativePushDispatcher, p.health, uc.primaryStore(), devices, notification, func(device state.NativeDevice, platform string, sendErr error) {
 		// This fires only after sendWithRetry has spent its attempts — transient
