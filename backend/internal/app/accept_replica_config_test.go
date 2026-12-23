@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/base64"
 	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -119,7 +122,24 @@ func TestAcceptReplicaConfigObjectStorage(t *testing.T) {
 	t.Setenv("KY_CELLS", "eu-central-1")
 	t.Setenv("KYPOST_NATIVE_MAIL", "true")
 	setObjectStorageEnv(t)
-	t.Setenv("KYPOST_S3_PREFIX", "")
+	t.Setenv("KYPOST_S3_PREFIX", "kypost")
+	// The command may ask the bucket first: every host name leads to an empty one here.
+	bucket := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !r.URL.Query().Has("list-type") {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+	}))
+	t.Cleanup(bucket.Close)
+	toBucket := bucket.Client().Transport.(*http.Transport).Clone()
+	toBucket.TLSClientConfig.ServerName = "example.com"
+	toBucket.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, network, bucket.Listener.Addr().String())
+	}
+	transport := http.DefaultTransport
+	http.DefaultTransport = toBucket
+	t.Cleanup(func() { http.DefaultTransport = transport })
 	if err := runAcceptReplicaConfig(nil, io.Discard); err != nil {
 		t.Fatal(err)
 	}
