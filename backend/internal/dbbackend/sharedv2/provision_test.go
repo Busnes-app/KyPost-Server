@@ -84,8 +84,8 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 			}
 		}
 	}
-	if definers != 23 { // 3 verifiers + the 12 audited system/purge functions + 2 bootstrap resolvers + 2 ingress prunes + 2 dispatch resolvers + the thread backfill list + the unsettled-mailbox list
-		t.Errorf("%d SECURITY DEFINER functions, want 23", definers)
+	if definers != 24 { // 3 verifiers + the 12 audited system/purge functions + 2 bootstrap resolvers + 2 ingress prunes + 2 dispatch resolvers + the thread backfill list + the unsettled-mailbox list + the missing-body list
+		t.Errorf("%d SECURITY DEFINER functions, want 24", definers)
 	}
 
 	// Shared tables: owned by kypost_owner, FORCE RLS, one tenant_iso policy each.
@@ -217,6 +217,22 @@ ALTER TABLE kypost_mail.messages DROP COLUMN expunged_at`); err != nil {
 	}
 	if n := count(t, e.super, `SELECT count(*) FROM pg_attribute WHERE attrelid = 'kypost_mail.messages'::regclass AND attname = 'expunged_at'`); n != 1 {
 		t.Fatal("expunged_at was not added")
+	}
+}
+
+// A database with phones in it, provisioned before native_signin, gets the column with 0.
+func TestProvisionAddsNativeSignInToExistingDevices(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	if _, err := e.super.Exec(ctx, `ALTER TABLE kypost_user_state.native_devices DROP COLUMN native_signin;
+INSERT INTO kypost_user_state.native_devices (org_id, scope_id, device_id, platform, seq) VALUES ('orgA', 'userA', 'phone', 'android', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		e.provision(t, e.purgePriv.Public().(ed25519.PublicKey))
+		if n := count(t, e.super, `SELECT count(*) FROM kypost_user_state.native_devices WHERE device_id = 'phone' AND native_signin = 0`); n != 1 {
+			t.Fatal("the paired phone did not get native_signin = 0")
+		}
 	}
 }
 

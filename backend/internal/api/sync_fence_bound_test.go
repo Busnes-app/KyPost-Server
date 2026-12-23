@@ -257,6 +257,7 @@ func TestSyncWebhookConcurrentOrgCreationBurstZeroUncertain(t *testing.T) {
 				dbbackend.RequirePostgres(t)
 			}
 			setSyncFenceBudgetForTest(t, 250*time.Millisecond)
+			useRealInlineBudget(t)
 
 			var srv *Server
 			var issuer string

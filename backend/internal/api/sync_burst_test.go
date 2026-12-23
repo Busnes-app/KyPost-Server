@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -213,5 +214,37 @@ func TestDirectoryRapidEventsAreAcknowledgedUnprovisioned(t *testing.T) {
 		if !provisioned(t, srv, fmt.Sprintf("rapid-%d", i)) {
 			t.Fatalf("rapid-%d was not provisioned by the worker", i)
 		}
+	}
+}
+
+// Somebody who first arrives inactive is no work for the worker; made active later, they
+// are provisioned by its next pass.
+func TestInactiveArrivalIsProvisionedOnceActive(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	srv := fx.srv
+	old := inlineProvisionBudget
+	inlineProvisionBudget = time.Nanosecond
+	t.Cleanup(func() { inlineProvisionBudget = old })
+	issuer := srv.ssoStore.Load().IssuerURL
+	listed := func() bool {
+		t.Helper()
+		subjects, err := srv.ssoLifecycle.NativeDirectoryRepairSubjects(t.Context(), issuer, srv.users)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.Contains(subjects, "later")
+	}
+	directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "ev-later-1", 1, orgUser("later", orgA, false)))
+	srv.repairPass(t.Context(), issuer)
+	if listed() || provisioned(t, srv, "later") {
+		t.Fatal("an inactive arrival is repair work")
+	}
+	directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.updated", "ev-later-2", 2, orgUser("later", orgA, true)))
+	if !listed() {
+		t.Fatal("a reactivated subject is not repair work")
+	}
+	srv.repairPass(t.Context(), issuer)
+	if !provisioned(t, srv, "later") {
+		t.Fatal("the worker did not provision a reactivated subject")
 	}
 }

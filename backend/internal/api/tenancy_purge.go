@@ -47,7 +47,7 @@ var eraseAfterPurgeHook func() error
 
 // runPurges starts a purge for every deleted org without one, then runs every live purge.
 func (s *Server) runPurges(ctx context.Context, now time.Time) error {
-	orgs, err := tenancy.DeletedOrgs(ctx, s.tenancy)
+	orgs, err := tenancy.DeletedOrgsToPurge(ctx, s.tenancy)
 	if err != nil {
 		return err
 	}
@@ -753,7 +753,7 @@ func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer stri
 				return nil
 			},
 			func(ctx context.Context) (bool, error) {
-				return s.applyDirectoryUserContext(ctx, issuer, u)
+				return s.applyDirectoryUserContext(ctx, issuer, u, false)
 			},
 		)
 		var refusal *syncRefusal

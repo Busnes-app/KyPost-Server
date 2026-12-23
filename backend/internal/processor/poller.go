@@ -886,7 +886,9 @@ func (p *Poller) tick() {
 	endReading()
 
 	for _, u := range all {
-		if !u.Active {
+		// A paused person's mail waits as it is: the checkpoint stays, so their rules and
+		// sorting run on all of it once they are back.
+		if !u.Active || u.Paused {
 			continue
 		}
 		modTime := time.Time{}
@@ -1047,6 +1049,9 @@ func mailCacheEntriesFromMessages(messages []imapadapter.Message) []mailcache.En
 func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime time.Time) error {
 	key := quietKey(u.ID, mailboxID)
 	p.setQuiet(key, quietMailbox{})
+	if !p.mayAct(u.ID) { // the tick's list can be minutes old by now
+		return nil
+	}
 	uc, a, err := p.mailboxTickContext(u, mailboxID, imapConfigModTime)
 	if err != nil {
 		return err
@@ -1096,6 +1101,10 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	mailCache := p.warmMailCache(u.ID, a, messages)
 	headersNeeded, headersErr := p.loadBatchHeaders(ctx, &uc, messages)
 	res := p.processBatch(ctx, uc, messages, mailCache, headersNeeded, headersErr)
+	if !p.mayAct(u.ID) {
+		p.commitCheckpoint(uc, checkpoint, nextCheckpoint, res.deferredIDs)
+		return res.ledgerErr
+	}
 	if mailboxID == "" && uc.kycalSub != "" {
 		p.processDeferred(ctx, uc)
 	}
@@ -1131,7 +1140,9 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	}
 
 	p.recordTick(uc, len(messages), res, checkpointHeld)
-	if res.ledgerErr == nil && res.failed == 0 && len(res.deferredIDs) == 0 && !checkpointHeld {
+	// Only a pass that found no mail is quiet: this one may have stopped before a body it
+	// could not read, or at the batch limit.
+	if len(messages) == 0 && res.ledgerErr == nil && res.failed == 0 && len(res.deferredIDs) == 0 && !checkpointHeld {
 		p.setQuiet(key, quiet)
 	}
 	// Returned last: the work this tick did is persisted; the error only changes
@@ -1332,7 +1343,7 @@ func (p *Poller) loadBatchHeaders(ctx context.Context, uc *userCtx, messages []i
 	}
 	uids := make([]int, 0, len(messages))
 	for _, m := range messages {
-		if uid, err := strconv.Atoi(strings.TrimSpace(m.ID)); err == nil && !m.TooLarge {
+		if uid, err := strconv.Atoi(strings.TrimSpace(m.ID)); err == nil && !m.TooLarge && !m.Lost {
 			uids = append(uids, uid)
 		}
 	}
@@ -1387,7 +1398,7 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 	// valid answer — see flagAppImpersonation.
 	ownAddress := p.accountAddress(uc.id)
 
-	if uc.kycalSub != "" {
+	if uc.kycalSub != "" && p.mayAct(uc.id) {
 		p.retryForwards(ctx, uc)
 	}
 	var res tickResult
@@ -1427,20 +1438,28 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 		}
 		uc := uc
 		uc.claim = lease
+		if !p.mayAct(uc.id) {
+			p.log.Info("account paused or ended, deferring remaining emails", "user_id", uc.id)
+			res.deferFrom(messages[i:])
+			break
+		}
 		// Anti-phishing runs ahead of everything below: a security verdict must
 		// not be rationed by the rate limit, nor skipped by a rule that moves,
 		// deletes or stops, or by a classifier failure. Flagging first also means
 		// the keyword travels with the message if a rule moves it.
-		phish := p.flagAppImpersonation(ctx, uc, msg, ownAddress)
-		if phish {
-			p.mirrorPhishKeyword(mailCache, msg)
-		}
-		if p.orgGate == nil && harvestEnabled {
-			p.harvestAutocrypt(ctx, uc, msg, harvestSuppressed)
-		}
-		p.forwardInvitation(ctx, uc, msg)
-		if !phish && (p.orgGate == nil || !msg.PGPEncrypted) {
-			p.outOfOfficeReply(ctx, uc, msg, ownAddress)
+		// A lost message has only its envelope: handleMessage records the loss, nothing else runs.
+		if !msg.Lost {
+			phish := p.flagAppImpersonation(ctx, uc, msg, ownAddress)
+			if phish {
+				p.mirrorPhishKeyword(mailCache, msg)
+			}
+			if p.orgGate == nil && harvestEnabled {
+				p.harvestAutocrypt(ctx, uc, msg, harvestSuppressed)
+			}
+			p.forwardInvitation(ctx, uc, msg)
+			if !phish && (p.orgGate == nil || !msg.PGPEncrypted) {
+				p.outOfOfficeReply(ctx, uc, msg, ownAddress)
+			}
 		}
 		// Messages already sorted at import (rules and labels applied in their
 		// storing transaction) skip header re-checks, embedding/LLM rate quota,
@@ -1507,6 +1526,10 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 			res.deferFrom(messages[i:])
 			break
 		}
+		if !p.mayAct(uc.id) { // again: forwarding and replying above can take a while
+			res.deferFrom(messages[i:])
+			break
+		}
 		messageCtx, messageCancel := context.WithTimeout(ctx, perMessageTimeout)
 		err = p.handleMessage(messageCtx, uc, msg)
 		messageCancel()
@@ -1514,7 +1537,7 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 		case errors.Is(err, errIncomingRateLimited):
 			res.rateLimited++
 			res.deferredIDs = append(res.deferredIDs, msg.ID)
-		case errors.Is(err, state.ErrLeaseLost):
+		case errors.Is(err, state.ErrLeaseLost), errors.Is(err, errMayNotAct):
 			res.deferredIDs = append(res.deferredIDs, msg.ID)
 		case err != nil:
 			res.failed++
@@ -1990,6 +2013,9 @@ func (p *Poller) reloadConfigIfChanged(ctx context.Context) {
 }
 
 func (p *Poller) handleMessage(ctx context.Context, uc userCtx, msg imapadapter.Message) error {
+	if msg.Lost {
+		return imapadapter.ErrBodyLost
+	}
 	if msg.ParseError {
 		return imapadapter.ErrMalformedMIME
 	}
@@ -2086,6 +2112,9 @@ func (p *Poller) handleMessage(ctx context.Context, uc userCtx, msg imapadapter.
 		label, err := p.classifyMessage(ctx, uc, msg, allowlist)
 		if err != nil {
 			return err
+		}
+		if !p.mayAct(uc.id) { // the model can take minutes
+			return errMayNotAct
 		}
 		// No sender, subject, or user-defined label names. This logger writes
 		// to the instance-wide stderr log that GET /api/logs serves to ANY
@@ -2213,6 +2242,25 @@ func (p *Poller) maybeSendPushNotification(uc userCtx, msg imapadapter.Message, 
 	p.webPushTo(uc, msg, selectedLabel, messageKeywords, pushTo{})
 }
 
+// errMayNotAct leaves a message for a later tick, uncounted: its owner may not be served now.
+var errMayNotAct = errors.New("the account is paused or ended")
+
+// mayAct reports whether background work may still act for userID: not once they are paused
+// (users.User.Paused) or their access ended, nor while that cannot be read. Asked right
+// before each step that works on their mail or sends something, since one tick can take
+// minutes. Storing mail that was accepted earlier never asks.
+func (p *Poller) mayAct(userID string) bool {
+	if p.users == nil {
+		return true
+	}
+	u, err := p.users.Get(userID)
+	if err != nil {
+		p.log.Error("cannot check an account before acting for it", "user_id", userID, "error", err.Error())
+		return false
+	}
+	return u.Active && !u.Paused
+}
+
 // errNotifyLater leaves a notification open: its recipient is refused now, but not for good.
 var errNotifyLater = errors.New("the recipient may not be notified now")
 
@@ -2231,8 +2279,14 @@ func (p *Poller) mayNotify(uc userCtx) (bool, error) {
 		p.log.Error("cannot check a notification's recipient", "user_id", uc.id, "error", err.Error())
 		return false, err
 	}
-	if !u.Active || p.orgGate == nil {
-		return u.Active, nil
+	if !u.Active {
+		return false, nil
+	}
+	if u.Paused {
+		return false, errNotifyLater
+	}
+	if p.orgGate == nil {
+		return true, nil
 	}
 	switch err = p.orgGate.Serve(p.lifetimeCtx(), u.OrgID); {
 	case err == nil:

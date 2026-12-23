@@ -67,6 +67,11 @@ type inboxEmail struct {
 	PGPVerified          bool   `json:"pgpVerified,omitempty"`
 	PGPSignerFingerprint string `json:"pgpSignerFingerprint,omitempty"`
 	PGPDecryptError      string `json:"pgpDecryptError,omitempty"`
+	// BodyUnavailable is set when the server holds the body but could not read it now:
+	// the row's body and PGP fields are unknown, and GET /api/mail/body asks again.
+	// BodyLost is set beside it when the body is gone for good.
+	BodyUnavailable bool `json:"bodyUnavailable,omitempty"`
+	BodyLost        bool `json:"bodyLost,omitempty"`
 	// ChangeType is only ever set on a delta (since=) response: "new" (Body
 	// populated, client should insert) or "updated" (flags/label changed,
 	// Body intentionally empty — the client already has it cached). Absent
@@ -889,6 +894,8 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 			PGPVerified:          pgpVerified,
 			PGPSignerFingerprint: pgpSignerFingerprint,
 			PGPDecryptError:      pgpDecryptError,
+			BodyUnavailable:      contents[e.UID].Unavailable,
+			BodyLost:             contents[e.UID].Lost,
 			ChangeType:           "new",
 		})
 	}
@@ -1406,6 +1413,11 @@ func (s *Server) handleInboxActions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// lostCountingSearch is a mail client that knows which messages' text is lost.
+type lostCountingSearch interface {
+	SearchCountingLost(ctx context.Context, folder, field, query string, limit, before int) ([]imapadapter.Overview, int, error)
+}
+
 func (s *Server) handleMailSearch(w http.ResponseWriter, r *http.Request) {
 	mailClient, err := s.mailFor(r)
 	if err != nil {
@@ -1457,8 +1469,15 @@ func (s *Server) handleMailSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	allowedKeywords := collectAllowedKeywords(s.userLabels(ac.UserID))
 
-	results, err := mailClient.SearchMessages(r.Context(), mailbox, field, q, limit, 0)
-	if err != nil {
+	var results []imapadapter.Overview
+	lost := 0
+	if native, ok := mailClient.(lostCountingSearch); ok {
+		results, lost, err = native.SearchCountingLost(r.Context(), mailbox, field, q, limit, 0)
+	} else {
+		results, err = mailClient.SearchMessages(r.Context(), mailbox, field, q, limit, 0)
+	}
+	incomplete := errors.Is(err, imapadapter.ErrIncomplete)
+	if err != nil && !incomplete {
 		http.Error(w, fmt.Sprintf("search failed: %v", err), http.StatusServiceUnavailable)
 		return
 	}
@@ -1485,7 +1504,12 @@ func (s *Server) handleMailSearch(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"results": out,
-	})
+	answer := map[string]any{"results": out}
+	if incomplete {
+		answer["incomplete"] = true
+	}
+	if lost > 0 {
+		answer["lostNotSearched"] = lost
+	}
+	writeJSON(w, http.StatusOK, answer)
 }

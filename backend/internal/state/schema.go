@@ -164,7 +164,8 @@ CREATE TABLE IF NOT EXISTS native_devices (
 	sso_issued_at   INTEGER NOT NULL DEFAULT 0,
 	expires_at      INTEGER NOT NULL DEFAULT 0,
 	hard_expires_at INTEGER NOT NULL DEFAULT 0,
-	book_org TEXT NOT NULL DEFAULT ''
+	book_org TEXT NOT NULL DEFAULT '',
+	native_signin INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS native_devices_push ON native_devices(push_token, platform);
 
@@ -574,6 +575,8 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	{"native_devices", "expires_at", "INTEGER NOT NULL DEFAULT 0"},
 	{"native_devices", "book_org", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "hard_expires_at", "INTEGER NOT NULL DEFAULT 0"},
+	// 0 counts as an ordinary paired phone (NativeSignInKeys).
+	{"native_devices", "native_signin", "INTEGER NOT NULL DEFAULT 0"},
 	// A notification queued before recipients were recorded decodes as "",
 	// addressed to every device, which is what the queue meant at the time.
 	{"pull_notifications", "device_ids", "TEXT NOT NULL DEFAULT ''"},
@@ -678,6 +681,8 @@ const (
 	// cannot see the daemon process's in-memory health.Service. See
 	// health/daemon.go.
 	metaDaemonHealth = "daemon_health"
+	// How many message bodies the last hourly check found lost (api/body_sweep.go).
+	metaLostBodies = "lost_bodies"
 	// Bumped in the same transaction as every change to sorter_corrections, so
 	// the daemon retrains a user's sorter only when the API process (or it) has
 	// actually recorded something new.

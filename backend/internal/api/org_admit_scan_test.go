@@ -50,6 +50,7 @@ var orgAdmitExempt = map[string]string{
 	"purgeBlock":                       orgExemptWorker + " (the purge of the org or member itself)",
 	"recordPurgedDevices":              orgExemptWorker + " (the purge of the org or member itself)",
 	"removedDeviceRowThere":            orgExemptWorker + " (the hourly clean-up of removed devices' tombstones)",
+	"orgStoppedOrPaused":               orgExemptAuthN + " (the verified logout token's account, org-checked by logoutOrgStatus)",
 	"withMCPAuth":                      orgExemptAuthN + " (the agent token's account; sets OrgID)",
 	"handleLogin":                      orgExemptAuthN + " (the password's account)",
 	"handleLoginParams":                "pre-authentication salt lookup by username; it answers an unknown name the same way and reads no store",

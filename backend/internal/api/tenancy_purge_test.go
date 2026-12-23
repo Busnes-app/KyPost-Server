@@ -363,6 +363,10 @@ func TestOrgPurgeRunsAgainAfterARestore(t *testing.T) {
 	if w := px.call(px.b, http.MethodGet, "/api/contact-book", "", nil); w.Code != http.StatusUnauthorized {
 		t.Fatal("an org was served before a poll after the restore", w.Code)
 	}
+	// Leases do not survive a restore: the importer takes org B's again.
+	if _, err := tenancy.TakeImportLease(ctx, px.db, px.b.ID, "importer"); err != nil {
+		t.Fatal(err)
+	}
 	setOrg(t, px.db, orgB, "active", true, `{}`)
 	px.bDigest = px.orgDigest(px.b)
 	px.purgeOrgA(t, 0)

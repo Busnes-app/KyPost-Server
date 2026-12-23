@@ -156,7 +156,7 @@ CREATE TRIGGER IF NOT EXISTS outbox_delivery_insert AFTER INSERT ON outbox_deliv
 CREATE TRIGGER IF NOT EXISTS mailbox_insert AFTER INSERT ON messages BEGIN UPDATE usage SET records=records+1,payload_bytes=payload_bytes+coalesce(length(NEW.raw),0) WHERE id=1; END;
 CREATE TRIGGER IF NOT EXISTS mailbox_raw_update AFTER UPDATE OF raw ON messages BEGIN UPDATE usage SET payload_bytes=payload_bytes-coalesce(length(OLD.raw),0)+coalesce(length(NEW.raw),0) WHERE id=1; END;
 CREATE TRIGGER IF NOT EXISTS mailbox_delete AFTER DELETE ON messages BEGIN UPDATE usage SET records=records-1,payload_bytes=payload_bytes-coalesce(length(OLD.raw),0) WHERE id=1; END;
-CREATE TABLE IF NOT EXISTS bodies (message_id INTEGER PRIMARY KEY REFERENCES messages(id), object TEXT NOT NULL UNIQUE, size INTEGER NOT NULL, sha256 BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS bodies (message_id INTEGER PRIMARY KEY REFERENCES messages(id), object TEXT NOT NULL UNIQUE, size INTEGER NOT NULL, sha256 BLOB NOT NULL, missing_since INTEGER NOT NULL DEFAULT 0, missing_tries INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS body_tombstones (object TEXT PRIMARY KEY, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS body_orphans (object TEXT PRIMARY KEY, seen_at INTEGER NOT NULL);
 CREATE TRIGGER IF NOT EXISTS body_insert AFTER INSERT ON bodies BEGIN UPDATE usage SET payload_bytes=payload_bytes+NEW.size WHERE id=1; END;
@@ -385,6 +385,17 @@ func (s *Store) initialize() error {
 	} else { // dbbackend.Open ran pgSchema
 		if _, err = tx.Exec(schema); err != nil {
 			return err
+		}
+		for _, column := range []string{"missing_since", "missing_tries"} {
+			var has int
+			if err := tx.QueryRow("SELECT count(*) FROM pragma_table_info('bodies') WHERE name=?", column).Scan(&has); err != nil {
+				return err
+			}
+			if has == 0 {
+				if _, err := tx.Exec("ALTER TABLE bodies ADD COLUMN " + column + " INTEGER NOT NULL DEFAULT 0"); err != nil {
+					return err
+				}
+			}
 		}
 		var hasCopyID int
 		if err := tx.QueryRow("SELECT count(*) FROM pragma_table_info('messages') WHERE name='copy_id'").Scan(&hasCopyID); err != nil {

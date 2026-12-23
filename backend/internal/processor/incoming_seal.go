@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
@@ -28,7 +29,7 @@ func IncomingPublicKey(u users.User, devices func() (*state.Store, error)) (stri
 		if err != nil {
 			return "", err
 		}
-		ready, err := st.PGPV6Ready(u.PGPKeyring.MaterialGeneration, u.PGPFingerprint)
+		ready, err := st.PGPV6Ready(u.PGPKeyring.MaterialGeneration, u.PGPFingerprint, u.OrgID != "")
 		if err != nil {
 			return "", err
 		}
@@ -225,6 +226,7 @@ type backlogSealer interface {
 	MessagesAfter(context.Context, int64, int) ([]mailbox.Ref, error)
 	GetRawMessage(context.Context, string, int) ([]byte, error)
 	ReplaceRawMessageCAS(context.Context, string, int, string, []byte) (int, error)
+	LostMessages(context.Context) ([]int64, error)
 	MailSourceIdentity() string
 	Scrub(context.Context)
 }
@@ -242,12 +244,16 @@ type backlogCursor struct {
 	// Pending is a message whose replacement may have committed but whose plaintext
 	// residue (cache, decisions, notifications) is not yet confirmed gone.
 	Pending int64 `json:"pending,omitempty"`
+	// Lost are messages stepped over because their body counts as lost. One whose body is
+	// back is encrypted then (returned).
+	Lost []int64 `json:"lost,omitempty"`
 }
 
 // sealBacklog encrypts mail a native mailbox holds in plaintext (received while its
 // owner had no usable key) once the owner has one: up to backlogBatch messages a tick,
 // in ID order, resuming from a cursor bound to the mailbox's source. Idempotent: mail
 // already encrypted is skipped, and each replacement is compare-and-swap on the bytes.
+// A message whose body is lost is stepped over and remembered; any other failure stops it.
 func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache) error {
 	mail, ok := uc.mail.(backlogSealer)
 	if !ok || uc.mailbox == "" || (p.globalStore != nil && p.globalStore.IncomingEncryptionOff()) {
@@ -294,9 +300,18 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 			return err
 		}
 	}
-	refs, err := mail.MessagesAfter(ctx, cur.After, backlogBatch)
-	if err != nil || len(refs) == 0 {
+	// One batch for both: half for those that are back, so neither keeps the other waiting.
+	back, err := returned(ctx, mail, cur.Lost, backlogBatch/2)
+	if err != nil {
 		return err
+	}
+	refs, err := mail.MessagesAfter(ctx, cur.After, backlogBatch-len(back))
+	if err != nil {
+		return err
+	}
+	refs = append(back, refs...)
+	if len(refs) == 0 {
+		return nil
 	}
 	devices := func(string) func() (*state.Store, error) {
 		return func() (*state.Store, error) { return uc.primary, nil }
@@ -308,6 +323,14 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 			// Moved (same ID, new folder) or deleted since listed: keep the cursor so the
 			// next tick re-lists it; a deleted one is simply not listed again.
 			break
+		}
+		if errors.Is(err, imapadapter.ErrBodyLost) {
+			p.log.Error("stored message is lost, so it was not encrypted; that happens when its content is back", "user_id", uc.id, "message_id", fmt.Sprint(ref.ID))
+			cur.After = max(cur.After, ref.ID)
+			if !slices.Contains(cur.Lost, ref.ID) {
+				cur.Lost = append(cur.Lost, ref.ID)
+			}
+			continue
 		}
 		if err != nil {
 			return err
@@ -348,7 +371,8 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 			}
 			cur.Pending = 0
 		}
-		cur.After = ref.ID
+		cur.After = max(cur.After, ref.ID)
+		cur.Lost = slices.DeleteFunc(cur.Lost, func(id int64) bool { return id == ref.ID })
 	}
 	if cleared {
 		mail.Scrub(ctx)
@@ -356,8 +380,37 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 	return saveBacklog(doc, cur)
 }
 
+// returned lists up to limit messages of lost whose body no longer counts as lost. A
+// deleted one stays in lost and is not listed.
+//
+// ponytail: a deleted one costs a one-row read each tick; drop it from the cursor if a
+// mailbox ever loses many.
+func returned(ctx context.Context, mail backlogSealer, lost []int64, limit int) (out []mailbox.Ref, err error) {
+	if len(lost) == 0 {
+		return nil, nil
+	}
+	still, err := mail.LostMessages(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range lost {
+		if slices.Contains(still, id) || len(out) == limit {
+			continue
+		}
+		refs, err := mail.MessagesAfter(ctx, id-1, 1)
+		if err != nil {
+			return nil, err
+		}
+		if len(refs) == 1 && refs[0].ID == id {
+			out = append(out, refs[0])
+		}
+	}
+	return out, nil
+}
+
 // replaced reports whether pending message id's replacement committed: it is stored
-// encrypted, or gone (its residue then names nothing readable).
+// encrypted, or gone (its residue then names nothing readable). A lost body no longer says,
+// so its residue goes too: only a cached plaintext subject is at stake.
 func replaced(ctx context.Context, mail backlogSealer, id int64) (bool, error) {
 	refs, err := mail.MessagesAfter(ctx, id-1, 1)
 	if err != nil {
@@ -367,7 +420,7 @@ func replaced(ctx context.Context, mail backlogSealer, id int64) (bool, error) {
 		return true, nil
 	}
 	raw, err := mail.GetRawMessage(ctx, refs[0].Folder, int(id))
-	if errors.Is(err, imapadapter.ErrMessageNotFound) {
+	if errors.Is(err, imapadapter.ErrMessageNotFound) || errors.Is(err, imapadapter.ErrBodyLost) {
 		return true, nil
 	}
 	if err != nil {

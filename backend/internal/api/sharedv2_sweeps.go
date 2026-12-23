@@ -119,6 +119,28 @@ func (s *Server) sweepBodiesShared(ctx context.Context, now time.Time, after *ma
 	return deleted
 }
 
+// lostBodiesShared is the lost-body half of sweepBodies on the shared_v2 layout: it reads
+// again only in mailboxes with a counted failed read (sys_missing_bodies).
+//
+// ponytail: past 1,000 such mailboxes the number is one pass's share, not the total.
+func (s *Server) lostBodiesShared(ctx context.Context, after *mailbox.MailboxRef) (lost int) {
+	err := mailboxPassShared(ctx, after, mailbox.MissingBodiesShared, func(m mailbox.MailboxRef) {
+		err := s.withSharedMailbox(ctx, m, func(box *mailbox.Store) error {
+			n, waiting, err := box.LostBodies(ctx)
+			lost += n
+			s.logWaitingBodies(m.Mailbox, waiting)
+			return err
+		})
+		if err != nil {
+			s.logger.Error("lost message body check failed for a mailbox", "target", m.Mailbox, "error", err.Error())
+		}
+	})
+	if err != nil && ctx.Err() == nil {
+		s.logger.Error("lost message body check could not list mailboxes", "error", err.Error())
+	}
+	return lost
+}
+
 // withSharedMailbox opens m under its own capability and runs fn on it; a
 // mailbox no longer assigned is skipped.
 func (s *Server) withSharedMailbox(ctx context.Context, m mailbox.MailboxRef, fn func(*mailbox.Store) error) error {

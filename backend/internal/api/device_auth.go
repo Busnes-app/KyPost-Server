@@ -430,6 +430,9 @@ func (s *Server) everyDevice(userID string) ([]state.NativeDevice, error) {
 // ErrNotServed is only ever the organisation: the app must not take it for a removed
 // device. Deleted is final, though: its members are gone, not waiting.
 func (s *Server) standingRefusal(ctx context.Context, u users.User, standing error) time.Duration {
+	if errors.Is(standing, errPaused) {
+		return retryAfterOrgNotActive
+	}
 	if !errors.Is(standing, tenancy.ErrNotServed) {
 		return retryAfterDeviceRevoked
 	}

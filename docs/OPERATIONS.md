@@ -52,6 +52,174 @@ it is safe and is how keys rotate: keys absent from the files are deactivated.
 `BYPASSRLS`, no `CREATE`, no access to the key table) and a forged capability is
 refused.
 
+### After restoring a hosted database
+
+A hosted cell's PostgreSQL is restored by PostgreSQL's own backup (for example
+pgBackRest), which knows nothing about mail: every queued mail is queued again,
+and every device, session and permission removed since the backup is valid again.
+Run `kypost-server fence-restored-database` after **every** such restore, before
+any KyPost process starts. The [start check](#the-start-check-for-a-restored-database)
+refuses a start without it in most cases, not in all.
+
+1. Keep every KyPost process stopped (servers, workers, MX hosts), and keep
+   monitors and `psql` out of the database. PgBouncer may stay: the command waits
+   10 seconds for what it or a stopped process leaves behind, so it needs a short
+   `server_lifetime` for this database. That closes no session a running process
+   still holds. If one is left, the refusal names its user, its age and, if it is a
+   known one, its application. KyPost's servers have an empty one.
+2. With the cell's own environment, keys and image version, run
+   `kypost-server fence-restored-database`. It prints a report and exits non-zero.
+   Every connection it uses is read-only for PostgreSQL, so it changes nothing, not
+   even the tables of an older version. Keep the report: it lists the access the
+   next step removes.
+3. Run it again with `--confirm <cell> --reason <text>`, the cell as `KY_CELLS`
+   names it. The reason and the report go to the audit log before the first
+   change. If it stops, keep everything stopped and repeat the same command until
+   it says it has fenced. A server of this version or a newer one that starts
+   meanwhile waits for it to end and sends nothing; an older one does not wait.
+4. Start KyPost with `KYPOST_NATIVE_RESTORE_RELEASE=true`. Native mail is held.
+   Follow [the release](NATIVE_RESTORE_RELEASE.md) as a staff administrator:
+   challenge, evidence, repair, release. It is refused until KyIdentity has
+   answered since the restore. Afterwards stop KyPost, remove the variable, run
+   `kypost-server accept-replica-config` (it is a setting every replica must
+   share) and start again.
+5. Go through the report's two lists of removed access, [as described below](#access-that-the-report-lists),
+   and re-check what it says it does not cover.
+
+Its last step, after every fence and the release's marker, lets KyPost start again
+on this database. A run that ends before that leaves every start refused.
+
+It refuses, changing nothing, when another session is connected, when `--confirm`
+names another cell, and when the database holds a table, document or setting this
+version does not know or a key that does not open (`refusals`): use the version that ran
+before the restore, or a newer one. It also stops, changing nothing, when the
+tables are too old for this version to read: then use the version that ran before
+the restore. It stops the same way when the address ledger's tables are damaged:
+restore another backup. Only a run that is confirmed and not refused brings tables up to date.
+
+What it does: queued mail is stopped for good and a mail that was being sent stays
+uncertain, so nothing is sent twice; scheduled mail returns to Drafts;
+forwarding is off; message references, sessions, paired devices, push targets,
+agent tokens, app passwords, local passwords and stored outside passwords end;
+sign-in tokens from before the restore are refused; outside sending waits 24
+hours; the organisation list is read again from KyIdentity, and storage reports
+continue above every number used before.
+
+The report (IDs, counts and public keys; no address, subject or secret):
+
+- `sharedMailboxes` (mailbox, members and who may report junk, member or not, as
+  IDs, per organisation) and `gateways` (ID and key fingerprint): removed, because a member
+  or key may have been revoked since the backup. They are
+  [candidates to confirm](#access-that-the-report-lists), not a list to add back.
+- `changesMissingSince`: everything up to this time was restored; changes after it are
+  missing or may be. Empty if KyPost never set its mark in this database.
+- `missingBodies`: messages per mailbox whose content the bucket no longer holds.
+- `dkim`: the DNS records the restored signing keys need. `receiptKeys`: the
+  receipt signing keys and their restored state.
+- `notCovered`: read it every time. Above all, a single message deleted for good
+  after the backup can appear again.
+
+##### Access that the report lists
+
+`sharedMailboxes` and `gateways` show who had access at the time of the backup. The
+restored database cannot know what was revoked after `changesMissingSince`, so adding
+an entry back unchecked could give someone access that was already taken away. Until
+an entry is added again, nobody has that access. For each one:
+
+- **Members and junk reporters:** send each organisation's administrator their own
+  entries only, with names instead of IDs, and ask who should have access today. Add
+  only those the administrator confirms. The administrator can also add them.
+- **Gateways:** add a key only if the host is still in service, the host holds that key
+  now (`openssl pkey -in mx.key -pubout -outform DER | openssl dgst -sha256 -r` prints its
+  fingerprint; OpenSSL 3.5 or newer), and your own record of
+  changes shows no `receiving gateway revoke` or `retire` for it since then. KyPost logs
+  these commands only in the output of the command itself. If anything is unclear, make a
+  new key on the host with `receiving gateway keygen` and add that one.
+- **Anything that nobody confirms stays out.** Note who confirmed what, and when.
+
+`scripts/test-pgbackrest-restore.sh` proves the whole path, from a real pgBackRest
+restore to mail received and sent and through PgBouncer, on a throwaway database.
+
+#### The start check for a restored database
+
+The database and the bucket hold the same mark: the database's clock in seconds,
+which only goes up. Running processes check it every minute. About every five
+minutes one of them, under a lock, raises it, first in the database and then in the
+bucket. A database whose
+mark is below the bucket's has lost what it had already stored: it was restored.
+Then `--mode server`, `--mode daemon` and `receiving serve` refuse to start before
+they open a store, and so do the commands that work on the database themselves:
+`receiving init`, `bind`, `accept`, `quarantine`, `blocks`, `gateway add`, `revoke`
+and `retire`, `cloudflare` (not its `init` and `status`), `accept-replica-config`,
+`migrate-native` and `body-size-histogram`. Every process also checks each new database connection before
+anything uses it, from before it opens its first store, and compares the marks once
+more before it serves. PostgreSQL ends every connection when it is restored. The
+first new connection to a PostgreSQL that was started again, or to another database,
+therefore reads the bucket's mark once for the whole process, so the process does
+nothing on the restored database and stops (`/readyz` turns 503 first). If the bucket
+does not answer then, new connections fail until it does. The log line says how far back the database is and
+names the command. Kubernetes starts the process again and again; it never becomes
+ready, and the line is also in the container's termination message.
+
+What the check cannot detect:
+
+- a restore that goes back less than about five minutes from the last moment
+  KyPost ran, or longer if the bucket could not be written in that time;
+- a restore to a time before this version first ran, if the bucket never got a mark;
+- a mark that was deleted from the bucket, or a restored copy that is started with
+  another bucket or prefix;
+- `receiving receipt-keys`, which works with its own database role: do not run it
+  before the restored database is fenced;
+- a dump loaded into the database without ending its connections: a running process
+  notices within about a minute.
+
+So run the command after every restore, also when KyPost would start.
+
+What does not trip it:
+
+- a failover to a synchronous standby, a rolling update, and several replicas
+  starting at once;
+- a bucket that does not answer: a start fails and is tried again, as before, and a
+  running process logs it and goes on, unless PostgreSQL was started again too;
+- an existing cell without a mark: it starts and creates one;
+- a new database beside an old bucket. New means that KyPost's catalog lists no store
+  at all; a database with any store and no mark is refused once the bucket has one, also
+  one that was restored right after a first start had found it empty;
+- any change of `KY_CELLS`, also one made together with a restore: the mark belongs to
+  the database, not to a cell.
+
+An existing database that has no mark yet is refused if the bucket already has a mark
+under the same prefix, since it could be a backup from before the first mark. So give
+each deployment its own prefix (`KYPOST_S3_PREFIX`) before it runs this version.
+
+**A copy of a database always gets its own bucket or its own prefix**, also for a short
+test. Two running copies with the same bucket and prefix write to the same message
+objects, and one can overwrite or delete what the other still needs. The mark is no
+protection: it stops one of the two, and that can be the live one. If it happened:
+
+1. Stop every process of the copy at once and take its bucket settings away.
+2. If the live cell runs, leave it running. If it refuses to start, its mark is only
+   behind the copy's. It still has to be fenced: treat it as a restore and run the command.
+3. Look for messages whose content is missing or damaged. For each affected object, bring
+   back the version from before the copy started (the bucket keeps old versions for 35 days).
+
+A new database whose very first start is interrupted within its first moments is
+refused as well: it has one store and no mark. `fence-restored-database` cannot help,
+since there is nothing to fence, and says so. If
+`SELECT path FROM kypost_catalog.stores` lists only `state/state.db`, nothing was
+ever stored in it: drop the database, create it again, empty, and start KyPost.
+
+A failover that lost committed changes is refused too, as the small restore it is.
+Treat it as one: stop every KyPost process and run the command.
+
+Each mark is one small object, `<prefix>/restore/<name>/<mark>`, and the highest counts, so
+a write that storage carries out late cannot put an older mark in its place. After writing
+one, KyPost deletes the lower ones. The name is random, is made with the first mark and stays
+in the database (`restore_id` in the state store's `meta`), so a restored database still finds
+its marks. The objects are outside `cells/`, so no purge, orphan check or storage report meets
+them. The deleted ones, about 24,000 versions and delete markers in 35 days, expire with the
+bucket's other noncurrent versions. Never expire a current object under `<prefix>/restore/`.
+
 ### Body size histogram
 
 `kypost-server body-size-histogram -corpus synthetic|real -mail-rate N
@@ -62,7 +230,8 @@ It prints JSON aggregates (no org, mailbox or message identifier). Run it as the
 runtime role (the runtime `KYPOST_DATABASE_URL`) from the same image version as
 the servers: it refuses bad flags before connecting, then runs the database
 startup check (`dbbackend.Check`, which creates the `citext` extension and the
-catalog if they are missing), and measures in read-only transactions. A database
+catalog if they are missing), refuses [a restored database](#the-start-check-for-a-restored-database)
+in multi-tenant mode, and measures in read-only transactions. A database
 error is reported as a fixed message with its SQLSTATE, never the driver's text,
 which can name a mailbox's schema; run it again.
 
@@ -92,15 +261,53 @@ shrink a database that already holds larger bodies.
 A lower threshold trades database disk, WAL and backup size for object reads.
 Listing a folder reads no bodies. Opening a message over the threshold is one
 read. These read many, at most four at once: an inbox load that finds new mail,
-a search (it stops with an error after five seconds), and, on today's table
+a search (it stops after five seconds and says that it is incomplete), and, on today's table
 layout, every load of the conversation view. Measure the bucket's read time from
 the servers before lowering it.
 
 A read that gets no answer within about a second (longer for a large body) is
 asked once more, with a longer limit. If that fails too, an inbox load lists the
 message without its body and asks again next time, opening the message answers
-502, the poller stops before it and retries on its next pass, and a search or
-the conversation view that needs it fails.
+502 and the web app offers Try again, the poller stops before it and retries on
+its next pass, a search returns its other matches and says that it is
+incomplete, and the conversation view that needs it fails.
+
+#### Lost message bodies
+
+A body that is gone from the bucket ("not found") or damaged there must not hold
+up its mailbox for ever. It counts as lost after seven failed reads ten minutes
+apart, so after about an hour, and a try counts only while an older body of the
+same mailbox can be read. An outage or a refused key therefore loses nothing.
+Another endpoint, bucket or prefix doesn't either: the API and the daemon refuse to
+start with one until you confirm it with
+[`accept-replica-config`](RUNNING.md). Before you confirm a move to another bucket,
+check that the copy is complete: a message missing from it counts as lost after
+about an hour. A lost message is not deleted; it opens again when its object is back.
+
+If the mailbox has no older body that can be read, nothing shows that KyPost looks
+in the right place. Such a body never counts as lost by itself, and the mailbox's new
+mail waits for you. Every hour the log has the error
+`stored message bodies are missing or damaged and hold up their mailbox` with the
+mailbox. Check the bucket and prefix, then bring the object back as below. If it is
+gone for good, the mailbox goes on once the person marks the message as read, moves
+or deletes it.
+
+Then the poller steps over the message: no rules, sorting or automatic reply, one
+failed entry in the decision log, and the person is notified. Sender, subject and
+date stay, and opening the message says that its content was lost.
+
+An hourly check reads these bodies again. While any are lost it logs the error
+`stored message bodies are lost` with their number, which staff also see as
+`lostMessageBodies` in `/api/status`; alert on it from one. To repair, bring the
+object back from the bucket's older versions (remove the delete marker or copy
+the version over the key). The message then opens again at once, and the next
+check takes it off the count. A check that could not read every mailbox can raise
+the number but not lower it. Rules are not run on it afterwards.
+
+A search says how many messages' text it could not look at because it is lost.
+Stored mail that is encrypted later, once the person has a key, is stepped over in
+the same way: a lost message is logged once, the rest is encrypted, and the lost
+one is encrypted when the hourly check has found it again.
 
 ## Updating KyPost
 

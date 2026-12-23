@@ -84,6 +84,9 @@ var nativeCallbackCSP = func() string {
 
 type nativeSetupTokenKey struct{}
 
+// nativeSetupDeviceKey names the phone whose setup token this request carries.
+type nativeSetupDeviceKey struct{}
+
 func nativeSetupTokenFromContext(r *http.Request) (string, bool) {
 	tok, ok := r.Context().Value(nativeSetupTokenKey{}).(string)
 	return tok, ok && tok != ""
@@ -777,7 +780,7 @@ func (s *Server) persistNativeSSODevice(ctx context.Context, userID string, dev 
 	if err != nil {
 		return err
 	}
-	if err := store.UpsertNativeDeviceByID(dev); err != nil {
+	if err := store.AddNativeSignInDevice(dev); err != nil {
 		return err
 	}
 	s.userMu.Lock()
@@ -854,6 +857,10 @@ func (s *Server) withNativeSetupAuth(nativeHandler, cookieHandler http.HandlerFu
 		temporary, standing := false, uerr
 		if uerr == nil {
 			temporary, standing = s.accountStanding(u, true, s.orgServe(r.Context(), u.OrgID), s.requireAccountRestoreReleased(u))
+		}
+		if uerr == nil && errors.Is(standing, errPaused) {
+			writePaused(w)
+			return
 		}
 		ssoStale := sess.SSO.Subject == "" || u.SSOSub != sess.SSO.Subject || sess.SSOEpoch != epoch
 		if uerr != nil || ssoStale || standing != nil && !temporary || u.OrgID == "" ||
@@ -938,6 +945,7 @@ func (s *Server) withNativeSetupAuth(nativeHandler, cookieHandler http.HandlerFu
 			SSOSession:      sess.SSOKySignOn,
 		}
 		ctx := context.WithValue(withAuthContext(r.Context(), ac), nativeSetupTokenKey{}, tok)
+		ctx = context.WithValue(ctx, nativeSetupDeviceKey{}, dev.DeviceID)
 		nativeHandler(w, r.WithContext(ctx))
 	}
 }

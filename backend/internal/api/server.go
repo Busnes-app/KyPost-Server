@@ -868,13 +868,13 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/mail-relay/dkim/rotate", s.withPlatformAdmin(withActionDigest(s.handleDKIMRotate)))
 	mux.HandleFunc("POST /api/admin/mail-relay/dkim/confirm", s.withPlatformAdmin(withActionDigest(s.handleDKIMConfirm)))
 
-	mux.HandleFunc("POST /api/admin/backup/run", s.withPlatformAdmin(withActionDigest(s.handleBackupRun)))
-	mux.HandleFunc("POST /api/admin/backup/drill", s.withPlatformAdmin(withActionDigest(s.handleBackupDrill)))
-	mux.HandleFunc("POST /api/admin/backup/export-capsule", s.withPlatformAdmin(withActionDigest(s.handleBackupExport)))
-	mux.HandleFunc("POST /api/admin/backup/pair-remote", s.withPlatformAdmin(withActionDigest(s.handleBackupPair)))
-	mux.HandleFunc("DELETE /api/admin/backup/pairing", s.withPlatformAdmin(withActionDigest(s.handleBackupUnpair)))
-	mux.HandleFunc("POST /api/admin/backup/pin-key", s.withPlatformAdmin(withActionDigest(s.handleBackupPinKey)))
-	mux.HandleFunc("PUT /api/admin/backup/schedule", s.withPlatformAdmin(withActionDigest(s.handleBackupSchedule)))
+	mux.HandleFunc("POST /api/admin/backup/run", s.withPlatformAdmin(s.capsulesOffInMulti(withActionDigest(s.handleBackupRun))))
+	mux.HandleFunc("POST /api/admin/backup/drill", s.withPlatformAdmin(s.capsulesOffInMulti(withActionDigest(s.handleBackupDrill))))
+	mux.HandleFunc("POST /api/admin/backup/export-capsule", s.withPlatformAdmin(s.capsulesOffInMulti(withActionDigest(s.handleBackupExport))))
+	mux.HandleFunc("POST /api/admin/backup/pair-remote", s.withPlatformAdmin(s.capsulesOffInMulti(withActionDigest(s.handleBackupPair))))
+	mux.HandleFunc("DELETE /api/admin/backup/pairing", s.withPlatformAdmin(s.capsulesOffInMulti(withActionDigest(s.handleBackupUnpair))))
+	mux.HandleFunc("POST /api/admin/backup/pin-key", s.withPlatformAdmin(s.capsulesOffInMulti(withActionDigest(s.handleBackupPinKey))))
+	mux.HandleFunc("PUT /api/admin/backup/schedule", s.withPlatformAdmin(s.capsulesOffInMulti(withActionDigest(s.handleBackupSchedule))))
 	mux.HandleFunc("/api/health", withPublicRoute(s.handleHealth))
 	mux.HandleFunc("GET /livez", withPublicRoute(s.handleLivez))
 	mux.HandleFunc("GET /readyz", withPublicRoute(s.handleReadyz))
@@ -1771,6 +1771,13 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		if limit, err := config.ExternalCellRecipientsPerDay.Get(); err == nil {
 			if budget, err := s.globalStore.ExternalCellUsage(r.Context(), limit, time.Now()); err == nil {
 				resp["externalSendBudget"] = budget
+			}
+		}
+		if s.objects != nil {
+			if lost, err := s.globalStore.LostBodies(); err != nil {
+				s.logger.Error("status: lost message count read failed", "error", err.Error())
+			} else {
+				resp["lostMessageBodies"] = lost
 			}
 		}
 	}

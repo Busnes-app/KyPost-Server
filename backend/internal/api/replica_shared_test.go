@@ -47,7 +47,7 @@ func replicaOf(t *testing.T, a *Server) *Server {
 	b := NewServer(config.Default(), logger, health.NewService(), usersStore, nil, wkd)
 	b.pairingSecret = a.pairingSecret
 	b.stateDir, b.configDir, b.configPath = a.stateDir, a.configDir, a.configPath
-	b.ssoStore = sso.NewStore(a.configDir)
+	b.ssoStore = sso.NewStoreWithState(a.configDir, a.stateDir)
 	b.nativeDomains = sso.NewNativeDomainStore(a.configDir)
 	b.ssoLifecycle = sso.NewLifecycleStore(a.configDir)
 	b.totpSecretKeyPath, b.pgpPrivateKeyPath = a.totpSecretKeyPath, a.pgpPrivateKeyPath

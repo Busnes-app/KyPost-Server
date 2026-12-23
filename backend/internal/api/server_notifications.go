@@ -706,6 +706,11 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 		}
 	}
 
+	if u.Paused { // before the token is used up: it pairs once the app is on again
+		writeNativeError(w, http.StatusForbidden, "org_not_active")
+		return
+	}
+
 	// Multi mode retains a supplied ID only for a device in this owner's
 	// store whose current secret was proved. All other registrations get a
 	// server ID, independent of another replica's discovery hints.

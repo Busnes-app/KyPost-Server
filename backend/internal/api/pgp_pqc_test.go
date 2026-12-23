@@ -111,6 +111,17 @@ func TestPQCConversionHTTPAndReadiness(t *testing.T) {
 	if ok, err := store.ConfirmNativeDeviceEnrollment(device, delivery, caps); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
+	if err := store.UpsertNativeDevice(state.NativeDevice{DeviceID: "gone", Platform: "android", PushToken: "gone", ExpiresAt: 1, HardExpiresAt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	hosted := current
+	hosted.OrgID = "org-1"
+	if s.pgpV6Ready(current) || !s.pgpV6Ready(hosted) {
+		t.Fatal("only a hosted account leaves out an expired phone")
+	}
+	if ok, err := store.RemoveNativeDevice("gone"); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
 	if !s.pgpV6Ready(current) {
 		t.Fatal("confirmed capable ring did not enable v6")
 	}

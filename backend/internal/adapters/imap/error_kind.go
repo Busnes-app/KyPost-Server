@@ -38,6 +38,8 @@ func ErrorKind(err error) string {
 		return "imap_cas_mismatch"
 	case errors.Is(err, ErrCondstoreUnsupported):
 		return "imap_condstore_unsupported"
+	case errors.Is(err, ErrBodyLost):
+		return "body_lost"
 	case errors.Is(err, ErrMalformedMIME):
 		return "imap_malformed_mime"
 	case errors.Is(err, ErrNoMessageID):
