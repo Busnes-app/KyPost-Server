@@ -885,6 +885,14 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 // a device written after it rotated is taken back. On ok=false it has written the response.
 // Caller holds pairingMu.
 func (s *Server) persistNativeDevice(w http.ResponseWriter, r *http.Request, store *state.Store, ownerID, subscriberID string, device state.NativeDevice, encryptionEnrolled *bool) (string, int, bool) {
+	switch begun, err := s.erasureBegun(r.Context(), ownerID); {
+	case err != nil:
+		writeUnavailable(w)
+		return "", 0, false
+	case begun:
+		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
+		return "", 0, false
+	}
 	// Reserve the ID in this process until persistence commits. Multi mode's
 	// server IDs do not depend on this hint for cross-replica uniqueness.
 	reservation, reserved := s.reserveDeviceID(ownerID, device.DeviceID)
