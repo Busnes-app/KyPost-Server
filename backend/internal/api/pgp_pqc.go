@@ -86,12 +86,13 @@ func (s *Server) handlePGPUpgradePQC(w http.ResponseWriter, r *http.Request) {
 		}
 		seen[address] = true
 	}
-	u, err = s.users.CommitPGPKeyring(r.Context(), u.ID, users.PGPKeyringUpdate{
+	update := users.PGPKeyringUpdate{
 		ExpectedRevision: *req.ExpectedRevision, MaterialGeneration: req.Keyring.MaterialGeneration,
 		PrimaryFingerprints: req.Keyring.PrimaryFingerprints, KeyFingerprints: req.Keyring.KeyFingerprints,
 		PublicKey: u.PGPPublicKey, PublicKeyV6: req.PublicKeyV6, PasswordEnvelope: req.Wrapped,
 		RecoveryEnvelope: req.RecoveryEnvelope, Source: "generated",
-	})
+	}
+	u, err = s.writeAccountKeys(r, u, func() (users.User, error) { return s.users.CommitPGPKeyring(r.Context(), ac.UserID, update) })
 	if err != nil {
 		writeUserStoreError(w, err)
 		return

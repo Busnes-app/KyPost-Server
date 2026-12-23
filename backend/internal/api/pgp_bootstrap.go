@@ -49,6 +49,10 @@ func (s *Server) handlePGPBootstrap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if u, ok = s.beforeServingWrappedKey(w, ac, u); !ok {
+		return
+	}
+
 	protection := u.PGPProtection()
 	resp := map[string]any{
 		// hasIdentity is deliberately separate from protection: an account

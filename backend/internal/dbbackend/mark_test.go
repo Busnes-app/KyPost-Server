@@ -180,7 +180,7 @@ func TestSettleAsksAgainWhenRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	began := time.Now()
-	if err := pgdialect.Settle(pool, lost, stored); err != lost || time.Since(began) > 5*time.Second {
+	if err := pgdialect.Settle(pool, lost, stored); !errors.Is(err, lost) || time.Since(began) > 5*time.Second {
 		t.Errorf("without the table: %v after %v", err, time.Since(began))
 	}
 }
