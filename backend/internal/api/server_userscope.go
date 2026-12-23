@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"io"
 	"net/http"
@@ -178,7 +179,9 @@ func (s *Server) StartUserStoreSweeper(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.sweepDeviceIndex()
+			if !dbbackend.Postgres() {
+				s.sweepDeviceIndex()
+			}
 			s.sweepIdleUserStores(time.Now())
 		}
 	}
@@ -847,17 +850,33 @@ func (s *Server) rescanSubscriberIndex() {
 }
 
 // lookupUserByDevice maps a per-device ID back to its owning user, for the
-// ongoing device-auth path (mail/contacts/pull/push-approve/deregister).
-// Lazily rebuilt on a miss, mirroring lookupUserBySubscriber.
-func (s *Server) lookupUserByDevice(deviceID string) (string, bool) {
+// ongoing device-auth path (mail/contacts/pull/push-approve/deregister). It only
+// finds the account, whose own store decides.
+//
+// On Postgres every server asks the database's list (dbbackend.DeviceAccount) and
+// keeps nothing in memory; errDevicesUnlisted means that the list is not complete yet,
+// so an ID it lacks may still be somebody's. On SQLite the index below is lazily
+// rebuilt on a miss, mirroring lookupUserBySubscriber.
+func (s *Server) lookupUserByDevice(ctx context.Context, deviceID string) (string, bool, error) {
 	deviceID = strings.TrimSpace(deviceID)
 	if deviceID == "" {
-		return "", false
+		return "", false, nil
+	}
+	if dbbackend.Postgres() {
+		userID, unfinished, err := dbbackend.DeviceAccount(ctx, s.usersStateDir(), deviceID)
+		if err == nil && unfinished {
+			err = errDevicesUnlisted
+			select {
+			case s.trackDevices <- struct{}{}:
+			default:
+			}
+		}
+		return userID, userID != "", err
 	}
 	s.userMu.Lock()
 	if userID, ok := s.deviceIndex[deviceID]; ok {
 		s.userMu.Unlock()
-		return userID, true
+		return userID, true, nil
 	}
 	s.userMu.Unlock()
 
@@ -876,7 +895,64 @@ func (s *Server) lookupUserByDevice(deviceID string) (string, bool) {
 	s.userMu.Lock()
 	defer s.userMu.Unlock()
 	userID, ok := s.deviceIndex[deviceID]
-	return userID, ok
+	return userID, ok, nil
+}
+
+var (
+	errDevicesUnlisted = errors.New("the list of paired devices is not complete yet")
+	errDeviceTaken     = errors.New("the device ID belongs to another account")
+)
+
+func (s *Server) usersStateDir() string { return filepath.Join(s.stateDir, "users") }
+
+// The pace of StartDeviceTracker: between two passes at least the first, until every account
+// is listed another try after the second, and then one look after the third. That is within
+// the hour an unknown device ID waits for an account an earlier version has made since.
+const (
+	deviceTrackGap   = 5 * time.Second
+	deviceTrackRetry = time.Minute
+	deviceTrackIdle  = 30 * time.Minute
+)
+
+// StartDeviceTracker lists the phones of accounts from before the shared list, in every
+// server that starts, and afterwards of those an earlier version made meanwhile, when a
+// request finds the list incomplete or after deviceTrackIdle.
+func (s *Server) StartDeviceTracker(ctx context.Context) {
+	if !dbbackend.Postgres() {
+		return
+	}
+	if err := dbbackend.RenewDeviceWait(ctx, s.usersStateDir()); err != nil && ctx.Err() == nil {
+		s.logger.Error("the wait for paired devices that are not listed was not renewed", "error", err.Error())
+	}
+	var full time.Time // the last pass that also tried the accounts that failed
+	for {
+		again := time.Since(full) >= deviceTrackRetry
+		if again {
+			full = time.Now()
+		}
+		left, err := dbbackend.TrackDevices(ctx, s.usersStateDir(), again)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			s.logger.Error("paired devices could not be listed", "error", err.Error())
+		}
+		retry := time.After(deviceTrackIdle)
+		if left > 0 || err != nil {
+			retry = time.After(time.Until(full.Add(deviceTrackRetry)))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(deviceTrackGap):
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-retry:
+		case <-s.trackDevices:
+		}
+	}
 }
 
 // reserveDeviceID atomically reserves deviceID for ownerID in the shared
@@ -899,34 +975,49 @@ func (s *Server) lookupUserByDevice(deviceID string) (string, bool) {
 // first wins — so the defer is safe on every return path, including the success
 // path that has already committed.
 //
-// An empty deviceID is a no-op (ok=true); the server mints a fresh random UUID.
-func (s *Server) reserveDeviceID(ownerID, deviceID string) (*deviceReservation, bool) {
+// An empty deviceID is a no-op; the server mints a fresh random UUID.
+//
+// On Postgres the database refuses a second account when the row is written
+// (state.ErrDeviceElsewhere), on whichever server, so nothing is reserved here. Only a
+// single-tenant ID, which the client chooses, is looked up first: while the list is
+// incomplete nobody may take an ID that another account may hold.
+func (s *Server) reserveDeviceID(ctx context.Context, ownerID, deviceID string) (*deviceReservation, error) {
 	deviceID = strings.TrimSpace(deviceID)
+	if dbbackend.Postgres() {
+		if !s.multiTenant() {
+			if owner, found, err := s.lookupUserByDevice(ctx, deviceID); err != nil {
+				return nil, err
+			} else if found && owner != ownerID {
+				return nil, errDeviceTaken
+			}
+		}
+		return nil, nil
+	}
 	if deviceID == "" {
-		return &deviceReservation{srv: s, ownerID: ownerID}, true
+		return &deviceReservation{srv: s, ownerID: ownerID}, nil
 	}
 	// Warm the index from disk on a miss, so a device registered before this process
 	// started is still honored by the check below. Outside the critical section
 	// because it does disk I/O and takes userMu itself — which is why
 	// rescanDeviceIndex must merge rather than replace: a rescan triggered here must
 	// not wipe a reservation another in-flight registration has not yet persisted.
-	s.lookupUserByDevice(deviceID)
+	_, _, _ = s.lookupUserByDevice(ctx, deviceID)
 
 	s.userMu.Lock()
 	defer s.userMu.Unlock()
 	if existing, exists := s.deviceIndex[deviceID]; exists && existing != ownerID {
-		return nil, false
+		return nil, errDeviceTaken
 	}
 	s.deviceIndex[deviceID] = ownerID
 	// Mark it in-flight so sweepDeviceIndex, which decides what is residue by
 	// looking at DISK, does not mistake a reservation that has not reached disk
 	// yet for an orphan and delete it.
 	s.deviceReserving[deviceID]++
-	return &deviceReservation{srv: s, ownerID: ownerID, deviceID: deviceID}, true
+	return &deviceReservation{srv: s, ownerID: ownerID, deviceID: deviceID}, nil
 }
 
 // deviceReservation is one outstanding claim on a device ID, held from
-// reserveDeviceID until Commit or Release settles it.
+// reserveDeviceID until Commit or Release settles it; nil (Postgres) is none.
 //
 // Release and Commit share the `done` flag rather than being independent,
 // because the handler arms Release with defer and then calls Commit on success:
@@ -1343,7 +1434,11 @@ func (s *Server) rescanDeviceIndex() {
 // selected owner's normal userStore and device/mail admission still validate
 // current storage, ownership, restore state and credentials on every request.
 func (s *Server) deviceDiscoveryRows(userID string) ([]state.NativeDevice, error) {
-	if store, err := state.OpenReadOnly(s.userStateDir(userID)); err == nil {
+	// With an older state.json still beside it, the database may be empty: importing it needs
+	// the path below.
+	if store, err := state.OpenReadOnly(s.userStateDir(userID)); err == nil && s.userHasOldState(userID) {
+		_ = store.Close()
+	} else if err == nil {
 		devices, readErr := store.ListNativeDevicesStrict()
 		closeErr := store.Close()
 		if readErr == nil && closeErr == nil {

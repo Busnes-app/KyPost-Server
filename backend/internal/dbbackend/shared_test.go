@@ -13,12 +13,16 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgtest"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const orgRowsDDL = `CREATE TABLE IF NOT EXISTS org_rows (org TEXT NOT NULL, n BIGINT NOT NULL)`
@@ -753,5 +757,132 @@ func TestSharedPoolMaxSchemasPerConnRecyclesBackends(t *testing.T) {
 	}
 	if len(pids) < 2 {
 		t.Fatalf("expected backend retirement across %d distinct stores with cap=3, saw only %d PID(s): %v", len(stores), len(pids), pids)
+	}
+}
+
+// CheckConnections takes the process for one with a single database. A test that moves on to
+// another one leaves no pool behind that could still open connections, now or by itself later.
+func TestALeftDatabaseOpensNoConnection(t *testing.T) {
+	RequirePostgres(t)
+	pool := func() *pgxpool.Pool {
+		t.Helper()
+		if _, err := root(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return pools[selected.url]
+	}
+	left := []*pgxpool.Pool{pool()}
+	t.Run("switched", func(t *testing.T) {
+		FreshDatabaseForTest(t)
+		left = append(left, pool())
+		u, err := url.Parse(FreshDatabaseForTest(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var other atomic.Pointer[string]
+		CheckConnections(func(ctx context.Context, c *pgx.Conn) error {
+			var name string
+			err := c.QueryRow(ctx, `SELECT current_database()`, pgx.QueryExecModeExec).Scan(&name)
+			if err == nil && name != strings.TrimPrefix(u.Path, "/") {
+				other.Store(&name)
+			}
+			return err
+		})
+		defer CheckConnections(nil)
+		for _, p := range left {
+			if c, err := p.Acquire(t.Context()); err == nil {
+				c.Release()
+			}
+		}
+		if name := other.Load(); name != nil {
+			t.Errorf("the process is at %s, and the check was asked about %s", u.Path, *name)
+		}
+	})
+	if db, err := root(t.Context()); err != nil || db.PingContext(t.Context()) != nil {
+		t.Error("the first database does not work after the switch back:", err)
+	}
+}
+
+// A store opened before a visit to SQLite works during and after it. A visit on the way to
+// another database keeps nothing of the first one.
+func TestASwitchToSQLiteKeepsThePool(t *testing.T) {
+	RequirePostgres(t)
+	FreshDatabaseForTest(t)
+	store, err := Open(filepath.Join(t.TempDir(), "state.db"), Options{Kind: "test", DDL: orgRowsDDL, Create: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	mu.Lock()
+	first := pools[selected.url]
+	mu.Unlock()
+	t.Run("sqlite", func(t *testing.T) {
+		SetURLForTest(t, "")
+		if err := store.PingContext(t.Context()); err != nil {
+			t.Error("during the switch:", err)
+		}
+	})
+	if err := store.PingContext(t.Context()); err != nil {
+		t.Error("after the switch back:", err)
+	}
+	t.Run("another", func(t *testing.T) {
+		u, err := url.Parse(current().url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.Path = "/another"
+		SetURLForTest(t, "")
+		if err := first.Ping(t.Context()); err != nil {
+			t.Error("the visit to SQLite closed the pool:", err)
+		}
+		SetURLForTest(t, u.String())
+		if err := first.Ping(t.Context()); err == nil {
+			t.Error("the first database's pool is still open")
+		}
+	})
+}
+
+// A test that starts on SQLite and visits PostgreSQL leaves no pool behind, but one that was
+// there before the visit stays.
+func TestAVisitToPostgresClosesItsPool(t *testing.T) {
+	RequirePostgres(t)
+	FreshDatabaseForTest(t)
+	u, err := url.Parse(current().url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	q.Set("application_name", "kt_visit")
+	u.RawQuery = q.Encode()
+	SetURLForTest(t, "")
+	visit := func(t *testing.T) *pgxpool.Pool {
+		SetURLForTest(t, u.String())
+		store, err := Open(filepath.Join(t.TempDir(), "state.db"), Options{Kind: "test", DDL: orgRowsDDL, Create: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		return pools[u.String()]
+	}
+	var pool *pgxpool.Pool
+	t.Run("first", func(t *testing.T) {
+		pool = visit(t)
+		t.Run("sqlite", func(t *testing.T) { SetURLForTest(t, "") })
+		t.Run("again", func(t *testing.T) {
+			SetURLForTest(t, "")
+			if again := visit(t); again != pool {
+				t.Error("the second visit opened another pool")
+			}
+		})
+		if err := pool.Ping(t.Context()); err != nil {
+			t.Error("closed while its test still runs:", err)
+		}
+	})
+	if err := pool.Ping(t.Context()); err == nil {
+		t.Error("the pool is still open after its test")
 	}
 }
