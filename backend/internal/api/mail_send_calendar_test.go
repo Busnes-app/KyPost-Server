@@ -174,7 +174,7 @@ func TestHostedCalendarReplyIsOnlyAnAnswer(t *testing.T) {
 	send := func(change map[string]any) *httptest.ResponseRecorder {
 		t.Helper()
 		payload := map[string]any{"to": strings.ToUpper(organizer.Address), "from": from.Address, "subject": "Accepted: Team lunch", "body": "Something <b>else</b>", "mode": "html",
-			"calendarReply": map[string]string{"ics": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:e1@x.test\r\nORGANIZER:mailto:" + organizer.Address + "\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:" + from.Address + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"}}
+			"calendarReply": map[string]string{"ics": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:e1@x.test\r\nDESCRIPTION:Something else\r\nX-NOTE:Something else\r\nORGANIZER;CN=Something else:mailto:" + organizer.Address + "\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:" + from.Address + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"}}
 		for k, v := range change {
 			payload[k] = v
 		}
@@ -212,6 +212,10 @@ func TestHostedCalendarReplyIsOnlyAnAnswer(t *testing.T) {
 	raw := job.Deliveries[0].Raw
 	mail, err := enmime.ReadEnvelope(bytes.NewReader(raw))
 	check(fx, err)
+	calendar := mail.Root.DepthMatchFirst(func(p *enmime.Part) bool { return p.ContentType == "text/calendar" })
+	if calendar == nil || !bytes.Contains(calendar.Content, []byte("UID:e1@x.test\r\n")) || !bytes.Contains(calendar.Content, []byte("PARTSTAT=ACCEPTED")) || bytes.Contains(calendar.Content, []byte("Something")) {
+		t.Fatalf("calendar part: %+v", calendar)
+	}
 	if got := strings.TrimSpace(mail.Text); mail.GetHeader("Subject") != "Accepted: Team lunch" || got != from.Address+" has accepted this invitation." || strings.Contains(string(raw), "text/html") || !strings.Contains(string(raw), "text/calendar; method=REPLY") {
 		t.Fatalf("answer goes out as %q %q:\n%s", mail.GetHeader("Subject"), got, raw)
 	}

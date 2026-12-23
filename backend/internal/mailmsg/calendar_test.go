@@ -198,42 +198,81 @@ func TestBuildCalendarMethod(t *testing.T) {
 	}
 }
 
-// Every client's REPLY (docs/NATIVE-RSVP.md) keeps its subject and body; anything
-// else a client writes around it is replaced, and an answer that names nobody or
-// says nothing is refused.
-func TestCalendarAnswerText(t *testing.T) {
-	reply := func(old, replacement string) []byte {
-		return []byte(strings.Replace("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:e1@x.test\r\nRECURRENCE-ID:20270101T100000Z\r\nSEQUENCE:2\r\nDTSTAMP:20261223T100000Z\r\nORGANIZER:mailto:Boss@x.test\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:b@x.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n", old, replacement, 1))
+// Every client's REPLY (docs/NATIVE-RSVP.md) keeps its meaning; anything else a client
+// writes in or around it is dropped, and one that names nobody or says nothing is refused.
+func TestNewCalendarAnswer(t *testing.T) {
+	const base = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//KyPost//Android//EN\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:e1@x.test\r\nRECURRENCE-ID;TZID=Europe/Berlin:20270101T100000\r\nSEQUENCE:2\r\nDTSTAMP:20261223T100000Z\r\nORGANIZER:mailto:Boss@x.test\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:b@x.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	now := time.Date(2026, 12, 24, 9, 30, 0, 0, time.FixedZone("", 3600))
+	const recurrence, sequence = "RECURRENCE-ID;TZID=Europe/Berlin:20270101T100000\r\n", "SEQUENCE:2\r\n"
+	want := func(uid, middle, partstat string) string {
+		return "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//KyPost//Server//EN\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:" + uid + "\r\n" + middle +
+			"DTSTAMP:20261224T083000Z\r\nORGANIZER:mailto:boss@x.test\r\nATTENDEE;PARTSTAT=" + partstat + ":mailto:b@x.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
 	}
-	long := strings.Repeat("ä", 300)
+	reply := func(old, replacement string) []byte {
+		t.Helper()
+		if !strings.Contains(base, old) {
+			t.Fatalf("no %q in the reply", old)
+		}
+		return []byte(strings.Replace(base, old, replacement, 1))
+	}
+	long, uid := strings.Repeat("ä", 300), strings.Repeat("u", 255)
 	for name, tt := range map[string]struct {
-		reply                  []byte
-		client, subject, state string
+		reply                      []byte
+		client, subject, verb, ics string
 	}{
-		"accepted":    {reply("", ""), "Accepted: Team  lunch", "Accepted: Team lunch", "accepted"},
-		"tentative":   {reply("ACCEPTED", "TENTATIVE"), "Tentative: Lunch", "Tentative: Lunch", "tentatively accepted"},
-		"declined":    {reply("ACCEPTED", "declined"), "Declined: Lunch", "Declined: Lunch", "declined"},
-		"other text":  {reply("", ""), "Please call me", "Accepted: Invitation", "accepted"},
-		"other verb":  {reply("", ""), "Declined: Lunch", "Accepted: Invitation", "accepted"},
-		"no subject":  {reply("", ""), "", "Accepted: Invitation", "accepted"},
-		"long title":  {reply("", ""), "Accepted: " + long, "Accepted: " + long[:2*maxAnswerTitle] + "…", "accepted"},
-		"more params": {reply(";PARTSTAT=ACCEPTED", `;CN="B: b";PARTSTAT="ACCEPTED";RSVP=TRUE`), "Accepted: Lunch", "Accepted: Lunch", "accepted"},
+		"accepted":      {reply("", ""), "Accepted: Team  lunch", "Accepted: Team lunch", "accepted", want("e1@x.test", recurrence+sequence, "ACCEPTED")},
+		"tentative":     {reply("ACCEPTED", "TENTATIVE"), "Tentative: Lunch", "Tentative: Lunch", "tentatively accepted", want("e1@x.test", recurrence+sequence, "TENTATIVE")},
+		"declined":      {reply("ACCEPTED", "declined"), "Declined: Lunch", "Declined: Lunch", "declined", want("e1@x.test", recurrence+sequence, "DECLINED")},
+		"other text":    {reply("", ""), "Please call me", "Accepted: Invitation", "accepted", want("e1@x.test", recurrence+sequence, "ACCEPTED")},
+		"other verb":    {reply("", ""), "Declined: Lunch", "Accepted: Invitation", "accepted", want("e1@x.test", recurrence+sequence, "ACCEPTED")},
+		"no subject":    {reply("", ""), "", "Accepted: Invitation", "accepted", want("e1@x.test", recurrence+sequence, "ACCEPTED")},
+		"long title":    {reply("", ""), "Accepted: " + long, "Accepted: " + long[:2*maxAnswerTitle] + "…", "accepted", want("e1@x.test", recurrence+sequence, "ACCEPTED")},
+		"whole series":  {reply(recurrence, ""), "Accepted: Lunch", "Accepted: Lunch", "accepted", want("e1@x.test", sequence, "ACCEPTED")},
+		"no sequence":   {reply(recurrence+sequence, ""), "Accepted: Lunch", "Accepted: Lunch", "accepted", want("e1@x.test", "", "ACCEPTED")},
+		"all-day":       {reply(";TZID=Europe/Berlin:20270101T100000", ";VALUE=DATE:20270101"), "Accepted: Lunch", "Accepted: Lunch", "accepted", want("e1@x.test", "RECURRENCE-ID;VALUE=DATE:20270101\r\n"+sequence, "ACCEPTED")},
+		"UTC":           {reply(";TZID=Europe/Berlin:20270101T100000", ":20270101T100000Z"), "Accepted: Lunch", "Accepted: Lunch", "accepted", want("e1@x.test", "RECURRENCE-ID:20270101T100000Z\r\n"+sequence, "ACCEPTED")},
+		"Windows zone":  {reply("Europe/Berlin", `"W. Europe Standard Time"`), "Accepted: Lunch", "Accepted: Lunch", "accepted", want("e1@x.test", "RECURRENCE-ID;TZID=W. Europe Standard Time:20270101T100000\r\n"+sequence, "ACCEPTED")},
+		"folded UID":    {reply("e1@x.test", uid[:60]+"\r\n "+uid[60:]), "Accepted: Lunch", "Accepted: Lunch", "accepted", want(uid[:71]+"\r\n "+uid[71:145]+"\r\n "+uid[145:219]+"\r\n "+uid[219:], recurrence+sequence, "ACCEPTED")},
+		"extra content": {[]byte(strings.NewReplacer("//Android//", "//free text//", "SEQUENCE", "SUMMARY:free text\r\nDESCRIPTION:free text\r\nCOMMENT:free text\r\nX-NOTE:free text\r\nATTACH:https://x.test/free\r\nBEGIN:VALARM\r\nUID:free\r\nDESCRIPTION:free text\r\nEND:VALARM\r\nSEQUENCE", ";TZID", ";X-NOTE=free text;TZID", "UID:e1", "UID;X-NOTE=free text:e1", "ORGANIZER:", "ORGANIZER;CN=free text:", ";PARTSTAT=ACCEPTED", `;CN="free: text";PARTSTAT="ACCEPTED";RSVP=TRUE`, "END:VCALENDAR", "BEGIN:VTIMEZONE\r\nTZID:free text\r\nEND:VTIMEZONE\r\nEND:VCALENDAR").Replace(base)), "Accepted: Lunch", "Accepted: Lunch", "accepted", want("e1@x.test", recurrence+sequence, "ACCEPTED")},
 	} {
-		organizer, subject, body, err := CalendarAnswerText(tt.reply, tt.client)
-		if err != nil || organizer != "boss@x.test" || subject != tt.subject || body != "b@x.test has "+tt.state+" this invitation." {
-			t.Errorf("%s: %q %q %q %v", name, organizer, subject, body, err)
+		got, err := NewCalendarAnswer(tt.reply, tt.client, now)
+		if err != nil || got.Organizer != "boss@x.test" || got.Subject != tt.subject || got.Body != "b@x.test has "+tt.verb+" this invitation." || string(got.ICS) != tt.ics {
+			t.Errorf("%s: %v\n%+v\n%s", name, err, got, got.ICS)
+			continue
+		}
+		if _, err := CalendarReply(string(got.ICS)); err != nil {
+			t.Errorf("%s: KyPost refuses its own answer: %v", name, err)
+		}
+		for line := range strings.SplitSeq(string(got.ICS), "\r\n") {
+			if len(line) > 75 {
+				t.Errorf("%s: a line of %d octets", name, len(line))
+			}
 		}
 	}
 	for name, ics := range map[string][]byte{
+		"no UID":             reply("UID:e1@x.test\r\n", ""),
+		"two UIDs":           reply("UID:e1@x.test", "UID:e1@x.test\r\nUID:e2@x.test"),
+		"a sentence as UID":  reply("e1@x.test", "please call me"),
+		"long UID":           reply("e1@x.test", uid+"u"),
+		"bad sequence":       reply("SEQUENCE:2", "SEQUENCE:two"),
+		"two sequences":      reply("SEQUENCE:2", "SEQUENCE:2\r\nSEQUENCE:3"),
+		"bad recurrence":     reply("20270101T100000", "next Friday"),
+		"two recurrences":    reply("SEQUENCE:2", "RECURRENCE-ID:20270102"),
+		"bad zone":           reply("Europe/Berlin", "call me: now!"),
+		"long zone":          reply("Europe/Berlin", strings.Repeat("z", 65)),
+		"two zones":          reply("TZID=Europe/Berlin", "TZID=Europe/Berlin;TZID=Europe/Paris"),
+		"bad value type":     reply("TZID=Europe/Berlin", "VALUE=TEXT"),
+		"several at once":    reply("TZID=Europe/Berlin", "RANGE=THISANDFUTURE"),
 		"no organizer":       reply("ORGANIZER:mailto:Boss@x.test\r\n", ""),
 		"organizer not mail": reply("mailto:Boss@x.test", "https://x.test/boss"),
 		"no attendee":        reply("ATTENDEE;PARTSTAT=ACCEPTED:mailto:b@x.test\r\n", ""),
+		"long attendee":      reply("mailto:b@x.test", "mailto:"+strings.Repeat("b", 250)+"@x.test"),
 		"two attendees":      reply("ATTENDEE;", "ATTENDEE:mailto:c@x.test\r\nATTENDEE;"),
 		"no answer":          reply(";PARTSTAT=ACCEPTED", ""),
 		"unknown answer":     reply("ACCEPTED", "DELEGATED"),
 	} {
-		if _, _, _, err := CalendarAnswerText(ics, "Accepted: Lunch"); !errors.Is(err, ErrCalendarReply) {
-			t.Errorf("%s: %v", name, err)
+		if got, err := NewCalendarAnswer(ics, "Accepted: Lunch", now); !errors.Is(err, ErrCalendarReply) {
+			t.Errorf("%s: %v\n%s", name, err, got.ICS)
 		}
 	}
 }
