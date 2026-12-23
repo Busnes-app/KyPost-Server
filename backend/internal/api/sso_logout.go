@@ -166,6 +166,10 @@ func (s *Server) applyOrgStoppedLogout(w http.ResponseWriter, r *http.Request, o
 			writeUnavailable(w)
 			return
 		}
+		// Still active after this read is not a reason to ask for another delivery.
+		// KyIdentity commits the status, its revision and the logouts in one transaction and
+		// lists from the same database, and this read began after the logout arrived. So the
+		// organisation was resumed since, and its members go on.
 	}
 	if s.loginParamsLimiter != nil {
 		s.loginParamsLimiter.refund(s.limiterAddr(r), gen)
