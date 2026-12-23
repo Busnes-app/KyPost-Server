@@ -1190,7 +1190,8 @@ func (s *Store) pullAfter(after int64) (int64, []pullRow, error) {
 // ---- web push subscriptions ------------------------------------------------
 
 // subscriptionsWithoutSignInEnd is when a hosted subscription from before sign-ins were
-// stored ends. A visit until then gives it one.
+// stored ends. A visit until then gives it one, and every subscription stored since has one
+// (api.storeSessionSubscription), so only a browser not used until then loses its own.
 var subscriptionsWithoutSignInEnd = time.Date(2027, time.January, 25, 0, 0, 0, 0, time.UTC)
 
 // LiveNotificationSubscriptions lists the subscriptions that may be sent to. In hosted

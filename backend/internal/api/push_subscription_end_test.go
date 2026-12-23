@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -278,7 +279,10 @@ func TestSubscriptionStoredDuringSignOut(t *testing.T) {
 	for range 5 {
 		c := hostedBrowser(t, srv, idp, "alice", "sid-1", orgA)
 		stored, out := make(chan int, 1), make(chan int, 1)
-		srv.pairingMu.Lock()
+		release, err := srv.holdUserPairing(t.Context(), alice.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
 		go func() { stored <- postSubscription(t, srv, c, "https://93.184.216.34/browser").Code }()
 		select {
 		case code := <-stored:
@@ -293,7 +297,7 @@ func TestSubscriptionStoredDuringSignOut(t *testing.T) {
 			out <- code
 		case <-time.After(100 * time.Millisecond):
 		}
-		srv.pairingMu.Unlock()
+		release()
 		if code := <-out; code != http.StatusOK {
 			t.Fatalf("sign-out: %d", code)
 		}
@@ -301,6 +305,81 @@ func TestSubscriptionStoredDuringSignOut(t *testing.T) {
 			t.Fatalf("store: %d", code)
 		}
 		subscriptionsLeft(t, srv, alice.ID)
+	}
+}
+
+// One person's store that doesn't answer holds up nobody else: others store subscriptions,
+// sign out and pair phones meanwhile.
+func TestBlockedStoreHoldsUpNobodyElse(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	alice, bob := provisionMember(t, srv, db, "alice", orgA), provisionMember(t, srv, db, "bob", orgB)
+	slow, quick := hostedBrowser(t, srv, idp, "alice", "sid-a", orgA), hostedBrowser(t, srv, idp, "bob", "sid-b", orgB)
+	storeSubscription(t, srv, slow, "https://93.184.216.34/alice")
+	block, err := openTestStateDB(t, filepath.Join(srv.userStateDir(alice.ID), "state.db")).BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = block.Rollback() }()
+	if _, err := block.Exec(`UPDATE notifications SET endpoint = endpoint`); err != nil {
+		t.Fatal(err)
+	}
+	out := make(chan int, 1)
+	go func() { out <- signOutOf(t, srv, slow) }()
+	time.Sleep(200 * time.Millisecond) // until it waits for the store
+	start := time.Now()
+	storeSubscription(t, srv, quick, "https://93.184.216.34/bob")
+	if err := srv.persistNativeSSODevice(t.Context(), bob.ID, state.NativeDevice{DeviceID: "bobs-phone", Platform: "android", PushToken: "push-bob", UserID: bob.ID, SecretHash: users.HashDeviceSecret("s")}, start); err != nil {
+		t.Fatal(err)
+	}
+	if code := signOutOf(t, srv, quick); code != http.StatusOK {
+		t.Fatalf("the other sign-out: %d", code)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("it took %s", took)
+	}
+	select {
+	case code := <-out:
+		t.Fatalf("the blocked sign-out answered: %d", code)
+	default:
+	}
+	if err := block.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if code := <-out; code != http.StatusOK {
+		t.Fatalf("the blocked sign-out in the end: %d", code)
+	}
+	subscriptionsLeft(t, srv, alice.ID)
+}
+
+// Whatever a hosted session came from, what it stores has a sign-in time: it ends 30 days
+// after that, and never at once with the subscriptions from before there was one.
+func TestHostedSubscriptionAlwaysHasASignInTime(t *testing.T) {
+	srv, _, db := nativeMultiSSOServer(t)
+	alice := provisionMember(t, srv, db, "alice", orgA)
+	identity := sso.SessionIdentity{Issuer: "https://id.test", ClientID: "kypost", Subject: alice.SSOSub}
+	for name, sess := range map[string]Session{"no provider": {UserID: alice.ID}, "no time": {UserID: alice.ID, SSO: identity}} {
+		c := signInSession(t, srv, sess)
+		r := httptest.NewRequest(http.MethodPost, "/", nil)
+		r.AddCookie(c)
+		store, err := srv.userStore(alice.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub := state.NotificationSubscription{Endpoint: "https://93.184.216.34/x", UpdatedAt: name}
+		r = r.WithContext(context.WithValue(r.Context(), authContextKey{}, AuthContext{UserID: alice.ID}))
+		if live, err := srv.storeSessionSubscription(r, store, &sub); err != nil || !live {
+			t.Fatalf("%s: %v %v", name, live, err)
+		}
+		signedIn := time.Unix(sub.SSOIssuedAt, 0)
+		if time.Since(signedIn) > time.Minute {
+			t.Errorf("%s: signed in at %s", name, signedIn)
+		}
+		for _, at := range []struct{ days, left int }{{29, 1}, {30, 0}} {
+			subs, err := store.LiveNotificationSubscriptions(true, signedIn.Add(time.Duration(at.days)*24*time.Hour))
+			if err != nil || len(subs) != at.left {
+				t.Errorf("%s: %d after %d days (%v), want %d", name, len(subs), at.days, err, at.left)
+			}
+		}
 	}
 }
 
