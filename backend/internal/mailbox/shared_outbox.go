@@ -3,12 +3,10 @@ package mailbox
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/directfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 )
@@ -70,8 +68,7 @@ func (s *Store) readOutboundShared(ctx context.Context, master []byte, id string
 
 func (s *Store) queueOutboundShared(ctx context.Context, master []byte, id string, job OutboundJob, plain, sealed []byte) error {
 	replay := false
-	var xact string
-	err := s.txSettled(ctx, &xact, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.txSettled(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		var exists bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.outbox WHERE org_id = $1 AND mailbox_id = $2 AND id = $3)`,
 			s.org(), s.mbx(), id).Scan(&exists); err != nil {
@@ -96,8 +93,8 @@ func (s *Store) queueOutboundShared(ctx context.Context, master []byte, id strin
 		if err != nil {
 			return err
 		}
-		if err := tx.QueryRow(ctx, `INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, ciphertext, sent_bytes, sent_reserved)
- VALUES ($1, $2, $3, $4, $5, $6) RETURNING `+dbbackend.Xact(), s.org(), s.mbx(), id, sealed, sentBytes, reserved).Scan(&xact); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, ciphertext, sent_bytes, sent_reserved)
+ VALUES ($1, $2, $3, $4, $5, $6)`, s.org(), s.mbx(), id, sealed, sentBytes, reserved); err != nil {
 			return err
 		}
 		if job.Independent {
@@ -109,9 +106,6 @@ func (s *Store) queueOutboundShared(ctx context.Context, master []byte, id strin
 		_, err = tx.Exec(ctx, `INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state)
  SELECT $1, $2, $3, g, 'queued' FROM pg_catalog.generate_series(0, $4::bigint - 1) AS g`, s.org(), s.mbx(), id, len(job.Deliveries))
 		return err
-	}, func(ctx context.Context, tx pgx.Tx) (bool, error) {
-		prior, _, _, err := s.loadOutboundShared(ctx, tx, master, id)
-		return queued(prior, plain, err)
 	})
 	if err == nil && !replay {
 		s.notifyPoolCommit(ctx)
@@ -121,8 +115,8 @@ func (s *Store) queueOutboundShared(ctx context.Context, master []byte, id strin
 
 func (s *Store) claimOutboundShared(ctx context.Context, master []byte, id string, sequence int, generation string) (OutboundDelivery, string, error) {
 	var delivery OutboundDelivery
-	var claim, xact string
-	err := s.txSettled(ctx, &xact, func(ctx context.Context, tx pgx.Tx) error {
+	var claim string
+	err := s.txSettled(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		job, statuses, _, err := s.loadOutboundShared(ctx, tx, master, id)
 		if err != nil || sequence < 0 || sequence >= len(statuses) || job.RelayGeneration != generation || job.intent != nil {
 			return ErrOutbound
@@ -133,20 +127,16 @@ func (s *Store) claimOutboundShared(ctx context.Context, master []byte, id strin
 		if claim, err = fsutil.NewUUIDv4(); err != nil {
 			return err
 		}
-		err = tx.QueryRow(ctx, `UPDATE kypost_mail.outbox_deliveries SET state = 'submitting', claim = $5, attempts = attempts + 1, next_attempt = 0
- WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = $4 AND next_attempt <= `+sharedNow+` RETURNING `+dbbackend.Xact(), s.org(), s.mbx(), id, sequence, claim).Scan(&xact)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrOutbound
-		}
+		tag, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET state = 'submitting', claim = $5, attempts = attempts + 1, next_attempt = 0
+ WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = $4 AND next_attempt <= `+sharedNow, s.org(), s.mbx(), id, sequence, claim)
 		if err != nil {
 			return err
 		}
+		if tag.RowsAffected() != 1 {
+			return ErrOutbound
+		}
 		delivery = job.Deliveries[sequence]
 		return nil
-	}, func(ctx context.Context, tx pgx.Tx) (is bool, err error) {
-		err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.outbox_deliveries
- WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = $4 AND claim = $5 AND state = 'submitting')`, s.org(), s.mbx(), id, sequence, claim).Scan(&is)
-		return is, err
 	})
 	if err != nil {
 		return OutboundDelivery{}, "", err

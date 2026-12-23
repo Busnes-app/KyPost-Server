@@ -21,6 +21,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -194,7 +195,7 @@ func (s *Store) QueueOutbound(ctx context.Context, master []byte, id string, job
 		return err
 	}
 	defer release()
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(pgdialect.Settled(ctx), nil)
 	if err != nil {
 		return err
 	}
@@ -221,8 +222,7 @@ func (s *Store) QueueOutbound(ctx context.Context, master []byte, id string, job
 	if err != nil {
 		return err
 	}
-	var xact string
-	if err = tx.QueryRowContext(ctx, "INSERT INTO outbox(id,ciphertext,sent_bytes,sent_reserved) VALUES(?,?,?,?) RETURNING "+dbbackend.Xact(), id, sealed, sentBytes, reserved).Scan(&xact); err != nil {
+	if _, err = tx.ExecContext(ctx, "INSERT INTO outbox(id,ciphertext,sent_bytes,sent_reserved) VALUES(?,?,?,?)", id, sealed, sentBytes, reserved); err != nil {
 		return err
 	}
 	if job.Independent {
@@ -239,12 +239,7 @@ func (s *Store) QueueOutbound(ctx context.Context, master []byte, id string, job
 		return err
 	}
 	if err = tx.Commit(); err != nil {
-		if err = s.settle(ctx, err, xact, func(ctx context.Context, tx *sql.Tx) (bool, error) {
-			prior, _, _, err := s.readOutbound(ctx, tx, master, id)
-			return queued(prior, plain, err)
-		}); err != nil {
-			return err
-		}
+		return err
 	}
 	s.notifyPoolCommit(ctx)
 	return nil
@@ -287,18 +282,6 @@ func sameOutbound(prior OutboundJob, plain []byte) bool {
 		old, plain = digest, sum[:]
 	}
 	return bytes.Equal(old, plain)
-}
-
-// queued says whether the job that a commit without an answer was to store is there, as prior or
-// err was read. A worker may have claimed, sent and compacted it already, so its row can be
-// changed; its intent stays, whole or as a digest. No other job gets in that way: under this ID
-// only the same intent counts, sender, recipients, bytes and Sent copy alike, and that is the
-// same message, which a replay of QueueOutbound accepts too.
-func queued(prior OutboundJob, plain []byte, err error) (bool, error) {
-	if errors.Is(err, ErrOutbound) {
-		return false, nil
-	}
-	return err == nil && sameOutbound(prior, plain), err
 }
 
 // outboundFits checks a new job against the mailbox's usage and the drive and
@@ -501,7 +484,8 @@ func (s *Store) ClaimOutbound(ctx context.Context, master []byte, id string, seq
 	if s.shared != nil {
 		return s.claimOutboundShared(ctx, master, id, sequence, generation)
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	// Nothing is sent yet: a claim that is stored and looks failed would never be sent at all.
+	tx, err := s.db.BeginTx(pgdialect.Settled(ctx), nil)
 	if err != nil {
 		return OutboundDelivery{}, "", err
 	}
@@ -522,22 +506,20 @@ func (s *Store) ClaimOutbound(ctx context.Context, master []byte, id string, seq
 	if s.table {
 		query += " AND next_attempt<=unixepoch()"
 	}
-	var xact string
-	if err = tx.QueryRowContext(ctx, query+" RETURNING "+dbbackend.Xact(), claim, id, sequence).Scan(&xact); errors.Is(err, sql.ErrNoRows) {
-		return OutboundDelivery{}, "", ErrOutbound
-	} else if err != nil {
-		return OutboundDelivery{}, "", err
-	}
-	// Nothing is sent yet: a claim that is stored and looks failed would never be sent at all.
-	// The claim is this attempt's own random token, so its row is nobody else's.
-	err = s.settle(ctx, tx.Commit(), xact, func(ctx context.Context, tx *sql.Tx) (is bool, err error) {
-		err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM outbox_deliveries WHERE job=? AND sequence=? AND claim=? AND state='submitting')", id, sequence, claim).Scan(&is)
-		return is, err
-	})
+	result, err := tx.ExecContext(ctx, query, claim, id, sequence)
 	if err != nil {
 		return OutboundDelivery{}, "", err
 	}
-	return job.Deliveries[sequence], claim, nil
+	if s.table {
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return OutboundDelivery{}, "", err
+		}
+		if changed != 1 {
+			return OutboundDelivery{}, "", ErrOutbound
+		}
+	}
+	return job.Deliveries[sequence], claim, tx.Commit()
 }
 
 // CompleteOutbound fences late/duplicate completions by the immutable attempt

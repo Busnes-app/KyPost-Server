@@ -13,7 +13,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
-	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -600,7 +600,7 @@ func (s NativeOutbound) Queue(ctx context.Context, mailboxID, id string, job mai
 func (s NativeOutbound) Send(ctx context.Context, mailboxID, id string, job mailbox.OutboundJob) (NativeOutboundResult, error) {
 	claim, err := s.queue(ctx, mailboxID, id, job, true)
 	if err != nil {
-		s.giveBack(ctx, claim)
+		s.giveBack(claim)
 		return NativeOutboundResult{Queued: errors.Is(err, state.ErrExternalCellBudget)}, err
 	}
 	return s.deliver(ctx, claim)
@@ -609,11 +609,11 @@ func (s NativeOutbound) Send(ctx context.Context, mailboxID, id string, job mail
 // giveBack ends a claim that is stored although its authority then failed, as when a
 // failover breaks the connection holding the fences. Nothing was sent, so the delivery waits for
 // its next attempt, which checks the authority again; left alone it would never be sent.
-func (s NativeOutbound) giveBack(ctx context.Context, c nativeOutboundClaim) {
+func (s NativeOutbound) giveBack(c nativeOutboundClaim) {
 	if c.token == "" {
 		return
 	}
-	_ = dbbackend.Ask(ctx, func(ctx context.Context) error {
+	_ = pgdialect.Ask(func(ctx context.Context) error {
 		box, err := mailbox.OpenExisting(filepath.Join(c.dir, "mailbox"), c.owner, c.limits, c.source)
 		if err != nil {
 			return err
@@ -721,7 +721,7 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 		})
 	})
 	if err != nil {
-		s.giveBack(ctx, claim)
+		s.giveBack(claim)
 		return NativeOutboundResult{Queued: errors.Is(err, state.ErrExternalCellBudget)}, err
 	}
 	return s.deliver(ctx, claim)

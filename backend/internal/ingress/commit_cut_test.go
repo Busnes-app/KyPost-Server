@@ -1,10 +1,6 @@
 package ingress
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
-	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -71,73 +67,46 @@ func TestLostAcceptanceIsNotAnothers(t *testing.T) {
 	}
 }
 
-// Even with the same transaction number, an acceptance that differs in one thing is another one,
-// while the message is held and once it is in every mailbox.
-func TestAcceptanceOfAnotherMessage(t *testing.T) {
-	dbbackend.RequirePostgres(t)
+// Between an acceptance's commit and the question what became of it, one of two mailboxes can be
+// done with the message, or staff can discard it. It was accepted all the same.
+func TestAcceptedAndHandledMeanwhile(t *testing.T) {
+	interrupt, interrupted := dbbackend.InterruptCommitForTest(t)
 	s, err := Open(filepath.Join(t.TempDir(), "receiving"), ReceivingLimits)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
-	route := Route{Address: "alice@example.test", Issuer: "https://id.test", Subject: "alice", Mailbox: "m1", Generation: 1, Active: true, ValidUntil: time.Now().Add(time.Hour)}
-	if err := s.SetRoute(t.Context(), route); err != nil {
-		t.Fatal(err)
+	const sender = "a@outside.test"
+	for _, name := range []string{"alice", "bob"} {
+		if err := s.SetRoute(t.Context(), Route{Address: name + "@example.test", Issuer: "https://id.test", Subject: name, Mailbox: name, Generation: 1, Active: true, ValidUntil: time.Now().Add(time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	raw, sender := []byte("Subject: s\r\n\r\nbody\r\n"), "a@outside.test"
-	sum := sha256.Sum256(raw)
-	for _, sealed := range []bool{false, true} {
-		id := map[bool]string{false: "plain", true: "sealed"}[sealed]
-		own := acceptance{gateway: "maddy", id: id, sender: sender, digest: hex.EncodeToString(sum[:]), recipients: []string{route.Address}}
-		if sealed {
-			own.copies = map[string]Copy{"m1": {Raw: []byte("this copy"), Kind: CopyOwner}}
-		}
-		if err := s.Bind(t.Context(), "maddy", id, sender, route.Address); err != nil {
-			t.Fatal(err)
-		}
-		if sealed {
-			err = s.AcceptSealed(t.Context(), "maddy", id, sender, raw, own.copies)
-		} else {
-			err = s.Accept(t.Context(), "maddy", id, sender, bytes.NewReader(raw))
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		var xact string
-		if err := s.db.QueryRow("SELECT xmin::text FROM deliveries WHERE id=?", id).Scan(&xact); err != nil {
-			t.Fatal(err)
-		}
-		others := map[string]func(*acceptance){
-			"id":              func(w *acceptance) { w.id = "x" },
-			"sender":          func(w *acceptance) { w.sender = "b@outside.test" },
-			"digest":          func(w *acceptance) { w.digest = "x" },
-			"recipient":       func(w *acceptance) { w.recipients = []string{"bob@example.test"} },
-			"more recipients": func(w *acceptance) { w.recipients = append([]string{"aa@example.test"}, w.recipients...) },
-			"verdict":         func(w *acceptance) { w.verdict = ScanSuspect },
-			"copy":            func(w *acceptance) { w.copies = map[string]Copy{"m1": {Raw: []byte("other copy"), Kind: CopyOwner}} },
-		}
-		check := func(when string) {
-			t.Helper()
-			if err := s.settleAccept(t.Context(), errors.New("no answer"), xact, own); err != nil {
-				t.Errorf("%s, %s: its own row: %v", id, when, err)
+	for id, handle := range map[string]func(id string) (string, error){
+		"quarantined": func(id string) (string, error) {
+			return s.Complete(t.Context(), "maddy", id, map[string]Done{"alice": Imported, "bob": Retired})
+		},
+		"discarded": func(id string) (string, error) {
+			if _, err := s.Complete(t.Context(), "maddy", id, map[string]Done{"alice": Retired, "bob": Retired}); err != nil {
+				return "", err
 			}
-			for field, change := range others {
-				w := own
-				if change(&w); s.settleAccept(t.Context(), errors.New("no answer"), xact, w) == nil {
-					t.Errorf("%s, %s: an acceptance with another %s takes the row for its own", id, when, field)
-				}
+			return s.Discard(t.Context(), "maddy", id)
+		},
+	} {
+		for _, name := range []string{"alice", "bob"} {
+			if err := s.Bind(t.Context(), "maddy", id, sender, name+"@example.test"); err != nil {
+				t.Fatal(err)
 			}
 		}
-		check("held")
-		tx, err := s.db.BeginTx(t.Context(), nil)
-		if err != nil {
-			t.Fatal(err)
+		interrupt(true, func() {
+			if got, err := handle(id); err != nil || got != id {
+				t.Errorf("%s: %q %v", id, got, err)
+			}
+		})
+		err := s.AcceptSealed(t.Context(), "maddy", id, sender, []byte("Subject: s\r\n\r\nbody\r\n"), map[string]Copy{
+			"alice": {Raw: []byte("for alice"), Kind: CopyOwner}, "bob": {Raw: []byte("for bob"), Kind: CopyOwner}})
+		if ran := interrupted(); err != nil || !ran {
+			t.Errorf("accepted, %s, and answered with %v (%v)", id, err, ran)
 		}
-		if err := errors.Join(archive(t.Context(), tx, true, "INSERT", "imported", "gateway=? AND id=?", "maddy", id), tx.Commit()); err != nil {
-			t.Fatal(err)
-		}
-		delete(others, "verdict") // the tombstone keeps neither; the mail is delivered
-		delete(others, "copy")
-		check("delivered")
 	}
 }
