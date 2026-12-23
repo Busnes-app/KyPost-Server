@@ -432,12 +432,11 @@ func (s *Server) revokeNativeDevicesCoveredBy(ctx context.Context, event sso.Log
 		}
 	}
 	removed := 0
+	var pushErr error // reported, so the logout is delivered again, but the devices end first
 	err = s.withUserStoreForRevocation(u.ID, func(store *state.Store) error {
-		if err := store.EndNotificationSubscriptions(func(sub state.NotificationSubscription) bool {
+		pushErr = store.EndNotificationSubscriptions(func(sub state.NotificationSubscription) bool {
 			return event.Covers(subscriptionSSOIdentity(sub))
-		}); err != nil {
-			return err
-		}
+		})
 		devices, err := store.ListNativeDevicesStrict()
 		if err != nil {
 			return err
@@ -466,9 +465,9 @@ func (s *Server) revokeNativeDevicesCoveredBy(ctx context.Context, event sso.Log
 		return nil
 	})
 	if errors.Is(err, dbbackend.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
-		return 0, nil
+		err = nil
 	}
-	return removed, err
+	return removed, errors.Join(err, pushErr)
 }
 
 func subscriptionSSOIdentity(sub state.NotificationSubscription) sso.SessionIdentity {
