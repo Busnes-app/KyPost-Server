@@ -329,6 +329,9 @@ func Run(args []string) (err error) {
 	var cells []string
 	var objects *vol.Object
 	if tenancyMode == config.TenancyMulti {
+		if mode, _ := config.InternalEncryption(); mode != config.EncryptionEnforce {
+			logger.Warn("member encryption is only counted, not enforced", "KYPOST_INTERNAL_ENCRYPTION", mode)
+		}
 		cells, err = config.Cells(os.Getenv("KY_CELLS"))
 		if err != nil {
 			return err

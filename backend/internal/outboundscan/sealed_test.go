@@ -35,6 +35,12 @@ func TestSealedMail(t *testing.T) {
 			t.Errorf("%s: refused:\n%.400s", name, raw)
 		}
 	}
+	// Written by the apps' own code (see TestOnlyCiphertext).
+	for _, name := range []string{"pgp-mime-android.eml", "pgp-mime-apple.eml"} {
+		if raw, err := os.ReadFile("../../../testdata/" + name); err != nil || !SealedMail(raw) {
+			t.Errorf("%s: refused: %v", name, err)
+		}
+	}
 	for name, raw := range map[string]string{
 		"a real subject":        with(subject, "Subject: confidential\r\n"),
 		"more than the subject": with(subject, "Subject: [Encrypted] Email sent by Krotri Mail: text\r\n"),
