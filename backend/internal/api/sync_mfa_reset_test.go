@@ -265,6 +265,7 @@ func TestDirectoryMFAResetCancelAfterCleanupRetainsTokenFence(t *testing.T) {
 
 func TestDirectoryMFAResetHeldPairingLockAnswers503RetainsFenceAndRetries(t *testing.T) {
 	dbbackend.RequirePostgres(t)
+	normal := syncFenceBudget
 	setSyncFenceBudgetForTest(t, 200*time.Millisecond)
 
 	srv, idp := nativeSignOnServer(t)
@@ -348,6 +349,8 @@ func TestDirectoryMFAResetHeldPairingLockAnswers503RetainsFenceAndRetries(t *tes
 	}
 
 	releasePairing()
+	short := syncFenceBudget
+	syncFenceBudget = normal // nothing is held: a busy machine gets its usual time
 	if got := directoryStatus(t, postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.mfa_reset", "reset-held-pairing", 2, profile(true))); got != sso.DirectoryApplied {
 		t.Fatalf("mfa_reset retry status = %q, want %q", got, sso.DirectoryApplied)
 	}
@@ -365,6 +368,7 @@ func TestDirectoryMFAResetHeldPairingLockAnswers503RetainsFenceAndRetries(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
+	syncFenceBudget = short
 	startDel := time.Now()
 	delRec := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.deleted", "delete-held-pairing", 3, profile(false))
 	elapsedDel := time.Since(startDel)
@@ -386,6 +390,7 @@ func TestDirectoryMFAResetHeldPairingLockAnswers503RetainsFenceAndRetries(t *tes
 	}
 
 	releasePairing2()
+	syncFenceBudget = normal
 	if got := directoryStatus(t, postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.deleted", "delete-held-pairing", 3, profile(false))); got != sso.DirectoryApplied {
 		t.Fatalf("user.deleted retry status = %q, want %q", got, sso.DirectoryApplied)
 	}

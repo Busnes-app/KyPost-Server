@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"strings"
+	"time"
 )
 
 // The root store's tables keyed by an account's user_id (tenancy design, Store inventory,
@@ -43,8 +44,8 @@ var (
  + (SELECT count(*) FROM revoked_native_devices WHERE user_id = ?)`
 )
 
-// PurgeUsers deletes every root-store row of the accounts, in one transaction. Multi-tenant
-// only (the org purge).
+// PurgeUsers deletes every root-store row of the accounts, in one transaction, and keeps of
+// each tombstone only what names nobody (keepErasedDevices). Multi-tenant only (the org purge).
 func (s *Store) PurgeUsers(ctx context.Context, ids []string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -52,6 +53,9 @@ func (s *Store) PurgeUsers(ctx context.Context, ids []string) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	for _, id := range ids {
+		if err := keepErasedDevices(ctx, tx, id, time.Now()); err != nil {
+			return err
+		}
 		for _, q := range purgeDeletes {
 			if _, err := tx.ExecContext(ctx, q, id); err != nil {
 				return err

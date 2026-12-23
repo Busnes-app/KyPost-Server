@@ -445,7 +445,7 @@ func (s *Server) writeNotificationPairingWithSSO(w http.ResponseWriter, userID s
 	if !ok {
 		return
 	}
-	s.writePairingResponseWithSSO(w, store, subscriberID, direct, ssoID)
+	s.writePairingResponseWithSSO(w, store, userID, subscriberID, direct, ssoID)
 }
 
 // pairingSubscriber returns the subscriber id a pairing token is minted for.
@@ -483,7 +483,7 @@ func (s *Server) hostedSSOIdentityValidForUser(id *sso.SessionIdentity, u users.
 	return true
 }
 
-func (s *Server) writePairingResponseWithSSO(w http.ResponseWriter, store *state.Store, subscriberID string, direct bool, ssoID *sso.SessionIdentity) {
+func (s *Server) writePairingResponseWithSSO(w http.ResponseWriter, store *state.Store, account, subscriberID string, direct bool, ssoID *sso.SessionIdentity) {
 	if s.multiTenant() && !completeSSOIdentity(ssoID) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
@@ -532,7 +532,7 @@ func (s *Server) writePairingResponseWithSSO(w http.ResponseWriter, store *state
 		resp["configurationError"] = configurationError
 	}
 	if configured {
-		token, expiresAt, err := s.mintPairingTokenWithSSO(subscriberID, pairingPurposeNativeDevice, time.Duration(pairingTTLSeconds)*time.Second, direct, ssoID)
+		token, expiresAt, err := s.mintPairingTokenWithSSO(account, subscriberID, pairingPurposeNativeDevice, time.Duration(pairingTTLSeconds)*time.Second, direct, ssoID)
 		if err != nil {
 			s.logger.Error("failed to create pairing token", "subscriber_id", subscriberID, "error", err.Error())
 			http.Error(w, "failed to prepare mobile pairing", http.StatusInternalServerError)
@@ -664,7 +664,11 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 	// Resolved BEFORE the nonce is consumed so that the re-pair check below can
 	// refuse without burning the token: a legitimate device that omits its
 	// secret would otherwise have to send the user back to the QR screen.
-	ownerID, okOwner := s.lookupUserBySubscriber(subscriberID)
+	// The token names the account; one from before it did is found by this server's index.
+	ownerID, okOwner := claims.Account, claims.Account != ""
+	if !okOwner {
+		ownerID, okOwner = s.lookupUserBySubscriber(subscriberID)
+	}
 	if !okOwner {
 		http.Error(w, "unknown subscriber", http.StatusUnauthorized)
 		return
@@ -681,6 +685,10 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 	}
 	defer release()
 	store, err := s.userStore(ownerID)
+	if errors.Is(err, users.ErrNotFound) { // removed since the token was made
+		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
+		return
+	}
 	if err != nil {
 		http.Error(w, "failed to open user state", http.StatusInternalServerError)
 		return
@@ -803,7 +811,12 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 			device.DeviceID = id
 		}
 		if !s.multiTenant() {
-			if owner, found := s.lookupUserByDevice(device.DeviceID); found && owner != ownerID {
+			owner, found, err := s.lookupUserByDevice(r.Context(), device.DeviceID)
+			if err != nil {
+				writeUnavailable(w)
+				return
+			}
+			if found && owner != ownerID {
 				http.Error(w, "device id already registered", http.StatusConflict)
 				return
 			}
@@ -838,17 +851,28 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 // and by approval of a pending device. On ok=false it has written the response.
 // Caller holds pairingMu.
 func (s *Server) persistNativeDevice(w http.ResponseWriter, r *http.Request, store *state.Store, ownerID string, device state.NativeDevice, encryptionEnrolled *bool) (string, int, bool) {
+	switch begun, err := s.erasureBegun(r.Context(), ownerID); {
+	case err != nil:
+		writeUnavailable(w)
+		return "", 0, false
+	case begun:
+		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
+		return "", 0, false
+	}
 	// Reserve the ID in this process until persistence commits. Multi mode's
 	// server IDs do not depend on this hint for cross-replica uniqueness.
-	reservation, reserved := s.reserveDeviceID(ownerID, device.DeviceID)
-	if !reserved {
-		if s.multiTenant() {
+	refused := func(err error) (string, int, bool) {
+		if s.multiTenant() || !errors.Is(err, errDeviceTaken) && !errors.Is(err, state.ErrDeviceElsewhere) {
 			writeUnavailable(w)
 			return "", 0, false
 		}
 		// Single mode keeps client-chosen IDs for existing clients.
 		http.Error(w, "device id already registered", http.StatusConflict)
 		return "", 0, false
+	}
+	reservation, err := s.reserveDeviceID(r.Context(), ownerID, device.DeviceID)
+	if err != nil {
+		return refused(err)
 	}
 	defer reservation.Release()
 
@@ -869,6 +893,9 @@ func (s *Server) persistNativeDevice(w http.ResponseWriter, r *http.Request, sto
 				"error": fmt.Sprintf("this account already has the maximum of %d paired devices; unpair one first", state.MaxNativeDevices),
 			})
 			return "", 0, false
+		}
+		if errors.Is(err, state.ErrDeviceElsewhere) {
+			return refused(err)
 		}
 		http.Error(w, "failed to persist native device", http.StatusInternalServerError)
 		return "", 0, false
@@ -1289,6 +1316,9 @@ type pairingTokenClaims struct {
 	// pairing), never rendered as a QR code or link. Only such a token
 	// registers a device without approval. Signed, so it cannot be added.
 	Direct bool `json:"direct,omitempty"`
+	// Account is whose token it is, so that any server can redeem it. It only finds the
+	// account: Sub must still be the account's present subscriber ID.
+	Account string `json:"acct,omitempty"`
 	// SSO binds a hosted multi-tenant pairing token to the SSO session that
 	// minted it so back-channel logout revokes devices paired from it.
 	SSO *sso.SessionIdentity `json:"sso,omitempty"`
@@ -1299,10 +1329,10 @@ func (s *Server) createPairingToken(subscriberID, purpose string, ttl time.Durat
 }
 
 func (s *Server) mintPairingToken(subscriberID, purpose string, ttl time.Duration, direct bool) (string, time.Time, error) {
-	return s.mintPairingTokenWithSSO(subscriberID, purpose, ttl, direct, nil)
+	return s.mintPairingTokenWithSSO("", subscriberID, purpose, ttl, direct, nil)
 }
 
-func (s *Server) mintPairingTokenWithSSO(subscriberID, purpose string, ttl time.Duration, direct bool, ssoID *sso.SessionIdentity) (string, time.Time, error) {
+func (s *Server) mintPairingTokenWithSSO(account, subscriberID, purpose string, ttl time.Duration, direct bool, ssoID *sso.SessionIdentity) (string, time.Time, error) {
 	if ttl <= 0 {
 		ttl = 90 * time.Second
 	}
@@ -1318,6 +1348,7 @@ func (s *Server) mintPairingTokenWithSSO(subscriberID, purpose string, ttl time.
 		Nonce:   hex.EncodeToString(nonceBytes),
 		Purpose: purpose,
 		Direct:  direct,
+		Account: account,
 		SSO:     ssoID,
 	}
 	payload, err := json.Marshal(claims)
