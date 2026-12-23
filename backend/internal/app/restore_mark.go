@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -26,6 +27,8 @@ const (
 	// can go back unnoticed: about five minutes. Each raise is one more version of one object,
 	// kept 35 days in a hosted bucket: about 12,000 of them, and at one a minute 50,000.
 	restoreMarkAge = 4 * time.Minute
+	// restoreMarkLock is held from raising the database's mark until the bucket has it.
+	restoreMarkLock = "restore-mark"
 )
 
 // restoredError ends every hosted process on a database that was restored and not fenced:
@@ -54,6 +57,9 @@ type restoreGuard struct {
 	// server names the database server's run and the database that were compared with the
 	// bucket. A restore, a failover or a database made again changes it.
 	server atomic.Pointer[string]
+	// first is set while this process gives a database it found empty its first mark. Its own
+	// connections then meet a store without a mark, beside a bucket that may have old ones.
+	first atomic.Bool
 	// turn is held while one connection asks the bucket for all that wait.
 	turn     chan struct{}
 	failed   error
@@ -147,12 +153,14 @@ func checkRestored(ctx context.Context) (guard *restoreGuard, err error) {
 		return nil, err
 	}
 	if len(stores) == 0 { // a new database: nothing in it can be from before
+		g.first.Store(true)
+		defer g.first.Store(false)
 		st, err := state.New(config.StateDir())
 		if err != nil {
 			return nil, err
 		}
 		defer st.Close()
-		return g, g.accept(ctx, st)
+		return g, g.mark(ctx, st, false)
 	}
 	read := func(context.Context) (string, int64, error) { return "", 0, nil }
 	if slices.ContainsFunc(stores, func(s dbbackend.Store) bool {
@@ -177,28 +185,53 @@ func checkRestored(ctx context.Context) (guard *restoreGuard, err error) {
 	return g, nil
 }
 
-// accept makes st's database the current one. It needs no lock: the fence command is alone,
-// and in a new database the marks of two first starts are seconds apart.
+// accept makes st's fenced database the current one, whatever the bucket's mark says.
 func (g *restoreGuard) accept(ctx context.Context, st *state.Store) error {
-	id, _, err := st.RestoreMark(ctx)
-	if err != nil {
-		return err
-	}
-	var bucket int64
-	if id != "" {
-		if bucket, err = g.objects.RestoreMark(ctx, id); err != nil {
+	return g.mark(ctx, st, true)
+}
+
+// mark gives st's database a mark that starts are accepted with: a fenced one always gets a
+// new mark, and a new one its first, unless another first start was faster; then the two are
+// compared as at any start. It waits for tick's lock and holds it until the bucket has the
+// mark, or a write that hangs could put the bucket's back below a later one.
+func (g *restoreGuard) mark(ctx context.Context, st *state.Store, fenced bool) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	for {
+		won, err := st.WithLock(ctx, restoreMarkLock, func(ctx context.Context) error {
+			id, mark, err := st.RestoreMark(ctx)
+			if err != nil {
+				return err
+			}
+			var bucket int64
+			if id != "" {
+				if bucket, err = g.objects.RestoreMark(ctx, id); err != nil {
+					return err
+				}
+			}
+			switch {
+			case fenced || id == "":
+				if mark, err = st.AcceptRestoreMark(ctx, bucket); err == nil {
+					id, _, err = st.RestoreMark(ctx)
+				}
+				if err != nil {
+					return err
+				}
+			case mark < bucket:
+				return g.refuse(restoredError{mark, bucket})
+			}
+			g.seen.Store(mark)
+			return g.objects.SetRestoreMark(ctx, id, mark)
+		})
+		if won || err != nil {
 			return err
 		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for another process to write the restore mark: %w", ctx.Err())
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
-	mark, err := st.AcceptRestoreMark(ctx, bucket)
-	if err != nil {
-		return err
-	}
-	if id, _, err = st.RestoreMark(ctx); err != nil {
-		return err
-	}
-	g.seen.Store(mark)
-	return g.objects.SetRestoreMark(ctx, id, mark)
 }
 
 // tick compares the marks and raises them when they are due. Every process compares; one at
@@ -225,7 +258,7 @@ func (g *restoreGuard) tick(ctx context.Context, st *state.Store, age time.Durat
 	if !due && mark == bucket {
 		return nil
 	}
-	_, err = st.WithLock(ctx, "restore-mark", func(ctx context.Context) error {
+	_, err = st.WithLock(ctx, restoreMarkLock, func(ctx context.Context) error {
 		raised, err := st.RaiseRestoreMark(ctx, mark, age)
 		if err == nil && id == "" {
 			id, _, err = st.RestoreMark(ctx) // the first mark has just named it
@@ -286,7 +319,7 @@ func (g *restoreGuard) checkConnection(ctx context.Context, c *pgx.Conn) error {
 		return g.refuse(restoredError{mark, seen})
 	}
 	known := func() bool { s := g.server.Load(); return s != nil && *s == server }
-	if fresh || known() {
+	if fresh || known() || id == "" && g.first.Load() {
 		return nil
 	}
 	select {

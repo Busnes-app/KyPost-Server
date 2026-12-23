@@ -150,8 +150,8 @@ mark is below the bucket's has lost what it had already stored: it was restored.
 Then `--mode server`, `--mode daemon` and `receiving serve` refuse to start before
 they open a store, and so do the commands that work on the database themselves:
 `receiving init`, `bind`, `accept`, `quarantine`, `blocks`, `gateway add`, `revoke`
-and `retire`, `cloudflare` (not its `init` and `status`), `accept-replica-config` and
-`migrate-native`. Every process also checks each new database connection before
+and `retire`, `cloudflare` (not its `init` and `status`), `accept-replica-config`,
+`migrate-native` and `body-size-histogram`. Every process also checks each new database connection before
 anything uses it, from before it opens its first store, and compares the marks once
 more before it serves. PostgreSQL ends every connection when it is restored. The
 first new connection to a PostgreSQL that was started again, or to another database,
@@ -191,6 +191,17 @@ An existing database that has no mark yet is refused if the bucket already has a
 under the same prefix, since it could be a backup from before the first mark. So give
 each deployment its own prefix (`KYPOST_S3_PREFIX`) before it runs this version.
 
+**A copy of a database always gets its own bucket or its own prefix**, also for a short
+test. Two running copies with the same bucket and prefix write to the same message
+objects, and one can overwrite or delete what the other still needs. The mark is no
+protection: it stops one of the two, and that can be the live one. If it happened:
+
+1. Stop every process of the copy at once and take its bucket settings away.
+2. If the live cell runs, leave it running. If it refuses to start, its mark is only
+   behind the copy's. It still has to be fenced: treat it as a restore and run the command.
+3. Look for messages whose content is missing or damaged. For each affected object, bring
+   back the version from before the copy started (the bucket keeps old versions for 35 days).
+
 A new database whose very first start is interrupted within its first moments is
 refused as well: it has one store and no mark. `fence-restored-database` cannot help,
 since there is nothing to fence, and says so. If
@@ -216,7 +227,8 @@ It prints JSON aggregates (no org, mailbox or message identifier). Run it as the
 runtime role (the runtime `KYPOST_DATABASE_URL`) from the same image version as
 the servers: it refuses bad flags before connecting, then runs the database
 startup check (`dbbackend.Check`, which creates the `citext` extension and the
-catalog if they are missing), and measures in read-only transactions. A database
+catalog if they are missing), refuses [a restored database](#the-start-check-for-a-restored-database)
+in multi-tenant mode, and measures in read-only transactions. A database
 error is reported as a fixed message with its SQLSTATE, never the driver's text,
 which can name a mailbox's schema; run it again.
 

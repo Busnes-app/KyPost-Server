@@ -72,7 +72,8 @@ func TestRestoredDatabaseRefusesAStart(t *testing.T) {
 		if _, err := checkRestored(ctx); !errors.As(err, &restored) {
 			t.Fatalf("%s: start: %v", what, err)
 		}
-		for _, args := range [][]string{{"--mode", "server"}, {"--mode", "daemon"}, {"receiving", "serve", "--tls", "10.0.0.1:1"}} {
+		for _, args := range [][]string{{"--mode", "server"}, {"--mode", "daemon"}, {"receiving", "serve", "--tls", "10.0.0.1:1"},
+			{"body-size-histogram", "-corpus", "synthetic", "-mail-rate", "1", "-read-rate", "1"}} {
 			if args[0] == "--mode" && !taggedBuild {
 				continue // this build has no hosted mode
 			}
@@ -205,12 +206,60 @@ func TestRestoredDatabaseRefusesAStart(t *testing.T) {
 	if _, err := checkRestored(ctx); !errors.As(err, new(restoredError)) {
 		t.Fatalf("a database with one store and no state store, %s: %v", next, err)
 	}
+	t.Setenv("KYPOST_DATABASE_MIN_CONNS", "0") // so a first start opens connections after its first store
 	dbbackend.FreshDatabaseForTest(t)
+	dbbackend.ResetPoolsForTest()
 	for range 2 {
 		if _, err := checkRestored(ctx); err != nil {
 			t.Fatal("a new database:", err)
 		}
 	}
+
+	// Two first starts at once: the first one's write hangs while the second one starts and
+	// serves. The bucket never ends up below the database, which would accept a restore.
+	dbbackend.CheckConnections(nil)
+	dbbackend.FreshDatabaseForTest(t)
+	st, err = state.New(config.StateDir())
+	ck(err)
+	defer st.Close()
+	at, release = make(chan struct{}), make(chan struct{})
+	once = sync.Once{}
+	http.DefaultTransport = hanging
+	slow, err := openObjects([]string{"uat-1"})
+	ck(err)
+	http.DefaultTransport = transport
+	wg.Go(func() {
+		if err := newRestoreGuard(slow).mark(ctx, st, false); err != nil {
+			t.Error("the slow first start:", err)
+		}
+	})
+	<-at
+	second := make(chan struct{})
+	wg.Go(func() {
+		defer close(second)
+		late := newRestoreGuard(g.objects)
+		if err := errors.Join(late.mark(ctx, st, false), late.tick(ctx, st, -time.Hour)); err != nil {
+			t.Error("the second first start:", err)
+		}
+	})
+	select {
+	case <-second:
+		t.Error("the second first start did not wait for the first one's mark to reach the bucket")
+	case <-time.After(time.Second):
+	}
+	close(release)
+	wg.Wait()
+	id, last, err := st.RestoreMark(ctx)
+	ck(err)
+	if bucket, err := g.objects.RestoreMark(ctx, id); err != nil || bucket != last {
+		t.Fatalf("after two first starts the bucket has %d and the database %d: %v", bucket, last, err)
+	}
+	// One that finds the database restored since the other's mark refuses it.
+	ck(g.objects.SetRestoreMark(ctx, id, last+1))
+	if err := newRestoreGuard(g.objects).mark(ctx, st, false); !errors.As(err, new(restoredError)) {
+		t.Fatal("a first start took a database below the bucket:", err)
+	}
+	ck(newRestoreGuard(g.objects).accept(ctx, st))
 
 	// No answer from the bucket: a start fails and says why, a running process goes on, and
 	// the database's mark stays, which could otherwise overtake the bucket's.
@@ -375,15 +424,15 @@ func TestNewConnectionsFindARestore(t *testing.T) {
 	}
 	// Another run of it that lost nothing: one question for all of them.
 	restore := dbbackend.BackupForTest(t)
+	before = calls.Load() // before the restore: the pool opens connections by itself
 	restore()
-	before = calls.Load()
 	ck(use())
 	if n := calls.Load() - before; n != 1 {
 		t.Errorf("new connections to a database made again asked the bucket %d times, want once", n)
 	}
 	// No answer: they fail together, nothing is taken for restored, and an answer later is enough.
-	restore()
 	down.Store(true)
+	restore()
 	if err := use(); err == nil || g.outcome(nil) != nil {
 		t.Fatalf("without the bucket: %v, %v", err, g.outcome(nil))
 	}

@@ -98,7 +98,9 @@ func Run(args []string) (err error) {
 		}
 	}
 	// Before any store opens: a Postgres configuration that cannot be used refuses
-	// every command instead of falling back to SQLite.
+	// every command instead of falling back to SQLite. It comes before the check for a
+	// restored database, since it touches no row: it creates the citext extension and the
+	// store catalog where they are missing (root in dbbackend).
 	if err := dbbackend.Check(context.Background()); err != nil {
 		return err
 	}
