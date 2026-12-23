@@ -320,7 +320,7 @@ func NewRowWriterConnector(pool *pgxpool.Pool, schema string) driver.Connector {
 
 func newConnector(pool *pgxpool.Pool, readOnly, rowWrites bool, schema string) driver.Connector {
 	writer, _ := LockKeys(SearchPath(schema))
-	return &connector{base: stdlib.GetPoolConnector(pool), txSlots: txSlotsFor(pool), readOnly: readOnly, lockKey: writer, rowWrites: rowWrites, schema: schema}
+	return &connector{base: stdlib.GetPoolConnector(pool), pool: pool, txSlots: txSlotsFor(pool), readOnly: readOnly, lockKey: writer, rowWrites: rowWrites, schema: schema}
 }
 
 // Transactions may hold at most half of a pool, and fence sessions (state) a quarter, so a
@@ -394,6 +394,7 @@ func LockKeys(schema string) (writer, migration int64) {
 
 type connector struct {
 	base      driver.Connector
+	pool      *pgxpool.Pool
 	txSlots   *Slots
 	readOnly  bool
 	lockKey   int64
@@ -544,7 +545,8 @@ func (c *conn) markCleanRead() {
 	}
 }
 
-func (c *conn) lock(ctx context.Context) error {
+// lock takes the store's locks and then leaves mark, unless it is "", in the same round trips.
+func (c *conn) lock(ctx context.Context, mark string) error {
 	// Resolve the effective namespace after the lock, not an MVCC catalog row.
 	const namespace = `SELECT COALESCE(current_schema()=$1,false)`
 	check := func(row pgx.Row) error {
@@ -562,19 +564,25 @@ func (c *conn) lock(ctx context.Context) error {
 		if _, err := c.inner.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", []driver.NamedValue{{Ordinal: 1, Value: c.lockKey}}); err != nil {
 			return err
 		}
-		if c.requiredSchema != "" {
+		if mark == "" && c.requiredSchema != "" {
 			return check(c.inner.Conn().QueryRow(ctx, namespace, c.requiredSchema))
+		} else if mark == "" {
+			return nil
 		}
-		return nil
 	}
 	var batch pgx.Batch
-	batch.Queue("SELECT pg_advisory_xact_lock_shared($1)", c.lockKey)
+	if scoped(ctx) {
+		batch.Queue("SELECT pg_advisory_xact_lock_shared($1)", c.lockKey)
+	}
 	for _, key := range keys {
 		hi, lo := key.args()
 		batch.Queue("SELECT pg_advisory_xact_lock($1, $2)", hi, lo)
 	}
 	if c.requiredSchema != "" {
 		batch.Queue(namespace, c.requiredSchema).QueryRow(check)
+	}
+	if mark != "" {
+		batch.Queue(leaveMark, mark)
 	}
 	return c.inner.Conn().SendBatch(ctx, &batch).Close()
 }
@@ -632,26 +640,31 @@ func (c *conn) beginTx(ctx context.Context, opts driver.TxOptions, slot bool) (d
 		c.freeSlot()
 		return nil, err
 	}
+	var mark string
 	if !opts.ReadOnly && !c.rowWrites {
-		if err := c.lock(ctx); err != nil {
+		if settled(ctx) {
+			mark = NewMark()
+		}
+		if err := c.lock(ctx, mark); err != nil {
 			_ = tx.Rollback()
 			c.freeSlot()
 			return nil, err
 		}
 	}
 	c.inTx = true
-	return &txn{tx: tx, c: c}, nil
+	return &txn{tx: tx, c: c, mark: mark}, nil
 }
 
 type txn struct {
-	tx driver.Tx
-	c  *conn
+	tx   driver.Tx
+	c    *conn
+	mark string // left by a Settled transaction
 }
 
 func (t *txn) Commit() error {
 	t.c.inTx = false
 	defer t.c.freeSlot()
-	return t.tx.Commit()
+	return t.c.settle(t.tx.Commit(), t.mark)
 }
 
 func (t *txn) Rollback() error {

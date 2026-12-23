@@ -2,10 +2,6 @@ package mailbox_test
 
 import (
 	"bytes"
-	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -176,84 +172,36 @@ func TestQueuedJobAWorkerFinished(t *testing.T) {
 	}
 }
 
-// Even with the same transaction number and ID, a row that differs in one thing is another
-// write. What others may change since doesn't count: a received message can have been moved.
-func TestStoredMessageOfAnotherWrite(t *testing.T) {
+// The person's other window can move a message between its commit and the question what became of
+// it: its row is no longer where it was written, and it is stored all the same.
+func TestStoredMessageMovedMeanwhile(t *testing.T) {
 	for _, layout := range []string{"per account", "shared"} {
 		t.Run(layout, func(t *testing.T) {
 			dbbackend.RequirePostgres(t)
 			if layout == "shared" {
 				sharedv2test.Setup(t)
 			}
+			interrupt, interrupted := dbbackend.InterruptCommitForTest(t)
 			s := cutStore(t, layout)
-			raw := msg("same", "bytes")
-			sum := sha256.Sum256(raw)
-			digest, at := hex.EncodeToString(sum[:]), "2026-06-01T10:00:00Z"
-			draft, err := s.Append(t.Context(), "Drafts", bytes.NewReader(raw), true)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got, err := s.Import(t.Context(), receipt("one"), bytes.NewReader(raw))
-			if err != nil {
-				t.Fatal(err)
-			}
-			envelope, err := mailbox.ReceiptEnvelope(receipt("one"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			for name, own := range map[string]mailbox.Written{
-				"saved":    {ID: draft, Folder: "Drafts", Digest: digest, At: at},
-				"received": {ID: got, Folder: "INBOX", Digest: digest, At: at, Gateway: "gw", Delivery: "one", Envelope: envelope},
-			} {
-				if err := mailbox.StoredAs(t.Context(), s, own.ID, own); err != nil {
-					t.Errorf("%s: its own row: %v", name, err)
-				}
-				others := map[string]func(*mailbox.Written){
-					"id": func(w *mailbox.Written) { w.ID += 100 }, "digest": func(w *mailbox.Written) { w.Digest = "x" }, "copy": func(w *mailbox.Written) { w.CopyID = "x" },
-				}
-				if name == "saved" {
-					others["folder"] = func(w *mailbox.Written) { w.Folder = "Sent" }
-					others["time"] = func(w *mailbox.Written) { w.At = "2026-06-01T10:00:01Z" }
-				} else {
-					others["gateway"] = func(w *mailbox.Written) { w.Gateway = "x" }
-					others["delivery"] = func(w *mailbox.Written) { w.Delivery = "two" }
-					others["envelope"] = func(w *mailbox.Written) { w.Envelope = "x" }
-				}
-				for field, change := range others {
-					w := own
-					if change(&w); mailbox.StoredAs(t.Context(), s, own.ID, w) == nil {
-						t.Errorf("%s: a write with another %s takes the row for its own", name, field)
+			for _, folder := range []string{"Drafts", "Sent"} {
+				interrupt(true, func() {
+					list, err := s.List(t.Context(), folder, 0, 10)
+					if err != nil || len(list) != 1 {
+						t.Errorf("%s: %d messages (%v)", folder, len(list), err)
+						return
 					}
+					if err := s.Move(t.Context(), folder, list[0].ID, "Archive"); err != nil {
+						t.Error(err)
+					}
+				})
+				_, err := s.Append(t.Context(), folder, bytes.NewReader(msg(folder, "body")), true)
+				if ran := interrupted(); err != nil || !ran {
+					t.Errorf("%s: stored, moved, and reported as %v (%v)", folder, err, ran)
 				}
 			}
-			own := mailbox.Written{ID: got, Folder: "Archive", Digest: digest, At: at, Gateway: "gw", Delivery: "one", Envelope: envelope}
-			if err := mailbox.StoredAs(t.Context(), s, got, own); err != nil {
-				t.Errorf("received and moved: %v", err)
+			if list, err := s.List(t.Context(), "Archive", 0, 10); err != nil || len(list) != 2 {
+				t.Errorf("%d messages (%v), want 2", len(list), err)
 			}
 		})
-	}
-}
-
-// Only what is stored is called stored: a commit that failed stays failed.
-func TestSettleCommitThatFailed(t *testing.T) {
-	dbbackend.RequirePostgres(t)
-	failed := errors.New("failed")
-	asked := 0
-	for _, landed := range []bool{false, true} {
-		err := dbbackend.SettleCommit(t.Context(), failed, "1", func(ctx context.Context) (bool, error) {
-			if asked++; asked == 1 {
-				return false, errors.New("no database yet") // asked again
-			}
-			return landed, nil
-		})
-		if landed != (err == nil) || !landed && !errors.Is(err, failed) {
-			t.Errorf("landed %v: %v", landed, err)
-		}
-	}
-	if err := dbbackend.SettleCommit(t.Context(), failed, "", func(context.Context) (bool, error) { asked++; return true, nil }); !errors.Is(err, failed) {
-		t.Errorf("a transaction that wrote nothing: %v", err)
-	}
-	if asked != 3 {
-		t.Errorf("asked %d times, want 3", asked)
 	}
 }

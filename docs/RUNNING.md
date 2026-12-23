@@ -137,7 +137,8 @@ so the database owner needs no superuser) and its catalog.
 Each SQLite file becomes its own schema: `state.db` is `kypost_state`, the receiving
 databases `kypost_ingress` and `kypost_cloudflare`, `native-authority.db`
 `kypost_native_authority`, and each account's or mailbox's `state.db` and `mailbox.db` a
-`kypost_f_<hash>` schema. `kypost_catalog.stores` maps each file's path to its schema.
+`kypost_f_<hash>` schema. `kypost_catalog.stores` maps each file's path to its schema. `kypost_catalog.commit_marks` holds
+short-lived marks of recent writes ([failover](OPERATIONS.md#postgresql-failover)).
 The directories stay: JSON settings, keys and contacts are still files in `CONFIG_DIR`,
 `SECRET_DIR` and `STATE_DIR`, so mount those volumes as before.
 

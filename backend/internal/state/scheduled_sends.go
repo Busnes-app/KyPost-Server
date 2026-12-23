@@ -53,38 +53,22 @@ func (s *Store) AddScheduledSend(ctx context.Context, r ScheduledSend, limit int
 		return err
 	}
 	r.CreatedAt = created.Unix()
-	var xact string
-	var refused error
-	scope := pgdialect.ScopedWrite(ctx, pgdialect.ScheduledUser.Key(r.UserID))
-	err = s.txContext(scope, func(tx *sql.Tx) error {
-		refused = tx.QueryRowContext(ctx, dbbackend.SQL(`INSERT INTO scheduled_sends(id,user_id,mailbox,send_at,status,sealed,summary,created_at)
+	res, err := s.db.ExecContext(pgdialect.Settled(pgdialect.ScopedWrite(ctx, pgdialect.ScheduledUser.Key(r.UserID))), dbbackend.SQL(`INSERT INTO scheduled_sends(id,user_id,mailbox,send_at,status,sealed,summary,created_at)
 		SELECT ?1,?2,?3,?4,'scheduled',?5,?6,?7 FROM (SELECT count(*) AS n, coalesce(sum(length(sealed)),0) AS bytes
 			FROM scheduled_sends WHERE user_id=?2 AND status IN ('scheduled','sending','returning'))
-		WHERE n < ?8 AND bytes + coalesce(length(?5),0) <= ?9 RETURNING `,
-			`INSERT INTO scheduled_sends(id,user_id,mailbox,send_at,status,sealed,summary,created_at)
+		WHERE n < ?8 AND bytes + coalesce(length(?5),0) <= ?9`,
+		`INSERT INTO scheduled_sends(id,user_id,mailbox,send_at,status,sealed,summary,created_at)
 		SELECT ?1::text,?2::text,?3::text,?4::bigint,'scheduled',?5::bytea,?6::bytea,?7::bigint FROM (SELECT count(*) AS n, coalesce(sum(length(sealed)),0) AS bytes
 			FROM scheduled_sends WHERE user_id=?2 AND status IN ('scheduled','sending','returning')) q
-		WHERE n < ?8 AND bytes + coalesce(length(?5::bytea),0) <= ?9 RETURNING `)+dbbackend.Xact(),
-			r.ID, r.UserID, r.Mailbox, r.SendAt, r.Sealed, r.Summary, r.CreatedAt, limit, maxBytes).Scan(&xact)
-		return refused
-	})
-	switch {
-	case errors.Is(refused, sql.ErrNoRows):
-		return ErrScheduledFull
-	case refused != nil:
-		return refused
+		WHERE n < ?8 AND bytes + coalesce(length(?5::bytea),0) <= ?9`),
+		r.ID, r.UserID, r.Mailbox, r.SendAt, r.Sealed, r.Summary, r.CreatedAt, limit, maxBytes)
+	if err != nil {
+		return err
 	}
-	// Answered as failed, a stored one is scheduled again and goes out twice.
-	return dbbackend.SettleCommit(ctx, err, xact, func(ctx context.Context) (is bool, err error) {
-		err = s.txContext(pgdialect.ScopedWrite(ctx, pgdialect.ScheduledUser.Key(r.UserID)), func(tx *sql.Tx) error {
-			if is, err = dbbackend.Committed(ctx, tx, xact); err != nil || !is {
-				return err
-			}
-			return tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM scheduled_sends WHERE id=? AND user_id=? AND mailbox=? AND send_at=? AND created_at=?)`,
-				r.ID, r.UserID, r.Mailbox, r.SendAt, r.CreatedAt).Scan(&is)
-		})
-		return is, err
-	})
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return errors.Join(ErrScheduledFull, err)
+	}
+	return nil
 }
 
 // scheduledTableMode only resolves the mount; state.db remains a SQL store.

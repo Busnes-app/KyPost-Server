@@ -8,12 +8,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"maps"
 	"slices"
-	"strings"
 	"sync/atomic"
 
-	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -82,7 +80,7 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 	}
 	hash := sha256.Sum256(raw)
 	digest := hex.EncodeToString(hash[:])
-	tx, err := s.admissionTx(ctx)
+	tx, err := s.admissionTx(pgdialect.Settled(ctx)) // told "later", the sender sends it again
 	if err != nil {
 		return err
 	}
@@ -133,23 +131,14 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 			return err
 		}
 	}
-	w := acceptance{gateway: gateway, id: id, sender: sender, digest: digest, verdict: verdict, copies: copies}
-	for _, b := range bindings {
-		if _, dropped := drops[b.Mailbox]; dropped {
-			b.Address = blockReplayToken(digest, b.Address)
-		}
-		w.recipients = append(w.recipients, b.Address)
-	}
-	slices.Sort(w.recipients)
-	var xact string
 	if len(bound) == 0 {
-		if err := tx.QueryRowContext(ctx, `UPDATE deliveries SET sender=?,digest=? WHERE gateway=? AND id=? RETURNING `+dbbackend.Xact(), blockReplayToken(digest, sender), digest, gateway, id).Scan(&xact); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET sender=?,digest=? WHERE gateway=? AND id=?`, blockReplayToken(digest, sender), digest, gateway, id); err != nil {
 			return err
 		}
 		if err := archive(ctx, tx, s.postgres, "INSERT", "imported", "gateway=? AND id=? AND state='staged'", gateway, id); err != nil {
 			return err
 		}
-		return s.settleAccept(ctx, tx.Commit(), xact, w)
+		return tx.Commit()
 	}
 	err = saveCopyReceipts(ctx, tx, gateway, id, headers, bound, copies != nil, junk)
 	if err != nil {
@@ -163,7 +152,7 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 		if err := s.admitOrgPayload(ctx, tx, gateway, id, size, nil); err != nil {
 			return err
 		}
-		if err := tx.QueryRowContext(ctx, "UPDATE deliveries SET raw=?,digest=?,state='pending',scan_verdict=? WHERE gateway=? AND id=? RETURNING "+dbbackend.Xact(), clean, digest, verdict, gateway, id).Scan(&xact); err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE deliveries SET raw=?,digest=?,state='pending',scan_verdict=? WHERE gateway=? AND id=?", clean, digest, verdict, gateway, id); err != nil {
 			return err
 		}
 		if sender != "" && gateway == LocalSMTPGateway && s.orgOf == nil {
@@ -171,7 +160,7 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 				return err
 			}
 		}
-		return s.settleAccept(ctx, tx.Commit(), xact, w)
+		return tx.Commit()
 	}
 	var size int64
 	for m, c := range copies {
@@ -212,7 +201,7 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 			return err
 		}
 	}
-	if err := tx.QueryRowContext(ctx, "UPDATE deliveries SET raw=NULL,digest=?,state='pending',scan_verdict=? WHERE gateway=? AND id=? RETURNING "+dbbackend.Xact(), digest, verdict, gateway, id).Scan(&xact); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE deliveries SET raw=NULL,digest=?,state='pending',scan_verdict=? WHERE gateway=? AND id=?", digest, verdict, gateway, id); err != nil {
 		return err
 	}
 	if localSeal {
@@ -220,65 +209,7 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 			return err
 		}
 	}
-	return s.settleAccept(ctx, tx.Commit(), xact, w)
-}
-
-// acceptance is what makes a stored delivery this very acceptance. The transaction's number and
-// the gateway's ID alone don't: after a failover the new primary can give out the number again,
-// to another acceptance under the same ID.
-type acceptance struct {
-	gateway, id, sender, digest string
-	recipients                  []string // a blocked one as its token (settleMailBlocks)
-	verdict                     ScanVerdict
-	copies                      map[string]Copy
-}
-
-// settleAccept is dbbackend.SettleCommit for an acceptance: answered as failed, a stored
-// message is sent again, under a new ID, and arrives twice.
-func (s *Store) settleAccept(ctx context.Context, err error, xact string, w acceptance) error {
-	return dbbackend.SettleCommit(ctx, err, xact, func(ctx context.Context) (bool, error) {
-		tx, err := s.db.BeginTx(ctx, nil) // takes the store's lock, as the acceptance did
-		if err != nil {
-			return false, err
-		}
-		defer func() { _ = tx.Rollback() }()
-		if is, err := dbbackend.Committed(ctx, tx, xact); err != nil || !is {
-			return false, err
-		}
-		return w.stored(ctx, tx)
-	})
-}
-
-// stored looks for w. While the delivery is held, its copies must be w's too: each is sealed
-// anew, so equal bytes are w's own. Once every mailbox has it, sender, bytes and recipients are
-// left; equal, the same message reached the same people, and nobody misses it.
-func (w acceptance) stored(ctx context.Context, tx *sql.Tx) (bool, error) {
-	var state, sender, digest string
-	var verdict ScanVerdict
-	err := tx.QueryRowContext(ctx, "SELECT state,sender,digest,scan_verdict FROM deliveries WHERE gateway=? AND id=?", w.gateway, w.id).Scan(&state, &sender, &digest, &verdict)
-	if errors.Is(err, sql.ErrNoRows) {
-		t, err := archivedDelivery(ctx, tx, w.gateway, w.id)
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
-		}
-		slices.Sort(t.recipients)
-		return err == nil && t.matchesSender(w.sender) && t.digest == w.digest && slices.Equal(t.recipients, w.recipients), err
-	}
-	if err != nil || state == "staged" || sender != w.sender || digest != w.digest || verdict != w.verdict {
-		return false, err
-	}
-	var recipients string
-	if err := tx.QueryRowContext(ctx, `SELECT coalesce(string_agg(address,chr(10)),'') FROM (SELECT address FROM bindings WHERE gateway=? AND id=?
-	 UNION ALL SELECT recipient FROM mail_block_rcpts WHERE gateway=? AND id=?) AS rcpts`, w.gateway, w.id, w.gateway, w.id).Scan(&recipients); err != nil {
-		return false, err
-	}
-	found := strings.Split(recipients, "\n")
-	slices.Sort(found)
-	if !slices.Equal(found, w.recipients) {
-		return false, nil
-	}
-	copies, err := readCopies(ctx, tx, w.gateway, w.id)
-	return err == nil && maps.EqualFunc(copies, w.copies, func(a, b Copy) bool { return a.Kind == b.Kind && bytes.Equal(a.Raw, b.Raw) }), err
+	return tx.Commit()
 }
 
 func readCopies(ctx context.Context, tx *sql.Tx, gateway, id string) (map[string]Copy, error) {

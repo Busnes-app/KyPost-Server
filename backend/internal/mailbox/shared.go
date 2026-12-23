@@ -153,32 +153,10 @@ func (s *Store) tx(ctx context.Context, readOnly, lock bool, fn func(context.Con
 	return dbbackend.ScopedTx(ctx, *s.shared, dbbackend.TxOptions{ReadOnly: readOnly, Lock: lock}, fn)
 }
 
-// txSettled is tx for a write under the mailbox lock whose commit may answer nothing: fn sets
-// xact, and landed looks for its row under the same lock (dbbackend.SettleCommit).
-func (s *Store) txSettled(ctx context.Context, xact *string, fn func(context.Context, pgx.Tx) error, landed func(context.Context, pgx.Tx) (bool, error)) error {
-	refused := false
-	err := s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
-		err := fn(ctx, tx)
-		refused = err != nil
-		return err
-	})
-	if refused {
-		return err
-	}
-	return s.settleShared(ctx, err, *xact, landed)
-}
-
-func (s *Store) settleShared(ctx context.Context, err error, xact string, landed func(context.Context, pgx.Tx) (bool, error)) error {
-	return dbbackend.SettleCommit(ctx, err, xact, func(ctx context.Context) (is bool, err error) {
-		err = s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) (err error) {
-			if err = tx.QueryRow(ctx, dbbackend.CommittedSQL, xact).Scan(&is); err != nil || !is {
-				return err
-			}
-			is, err = landed(ctx, tx)
-			return err
-		})
-		return is, err
-	})
+// txSettled is tx for a write under the mailbox lock which the caller would repeat if its commit
+// were taken for failed (pgdialect.Settled).
+func (s *Store) txSettled(ctx context.Context, fn func(context.Context, pgx.Tx) error) error {
+	return dbbackend.ScopedTx(ctx, *s.shared, dbbackend.TxOptions{Lock: true, Settle: true}, fn)
 }
 
 func (s *Store) org() string { return s.shared.OrgID }
@@ -210,8 +188,7 @@ type appendShared struct {
 func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, error) {
 	var id int64
 	var dup bool
-	var xact, at string
-	err := s.txSettled(ctx, &xact, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.txSettled(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		if a.gateway != "" {
 			var oldEnvelope, oldDigest, oldCopyID string
 			// A retired message (sys_retire_mailbox_rows) leaves its receipt
@@ -258,7 +235,7 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 		if err := s.checkPool(ctx, int64(len(a.raw)), a.gateway != ""); err != nil {
 			return err
 		}
-		headers, received, err := rawMetadata(a.raw)
+		headers, at, err := rawMetadata(a.raw)
 		if err != nil {
 			return err
 		}
@@ -272,13 +249,12 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 		if a.imported != nil {
 			seen, starred = !a.imported.Unseen, a.imported.Starred
 			if !a.imported.Received.IsZero() {
-				received = a.imported.Received.UTC()
+				at = a.imported.Received.UTC()
 			}
 		}
-		at = received.Format(time.RFC3339)
 		if id, err = s.insertMessageShared(ctx, tx, newMessage{folder: a.folder, raw: a.raw, stored: a.stored, pending: a.pending,
-			isPGP: a.isPGP, digest: a.digest, headers: headers, subject: subject, at: at, seen: seen, starred: starred, draft: a.draft,
-			copyID: a.copy.id, xact: &xact}); err != nil {
+			isPGP: a.isPGP, digest: a.digest, headers: headers, subject: subject, at: at.Format(time.RFC3339), seen: seen, starred: starred, draft: a.draft,
+			copyID: a.copy.id}); err != nil {
 			return err
 		}
 		if a.sealed {
@@ -309,7 +285,7 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 				if _, err := tx.Exec(ctx, "SAVEPOINT apply_verdict"); err != nil {
 					return err
 				}
-				nextFolder, verr := s.applyVerdictShared(ctx, tx, id, received, a.verdict)
+				nextFolder, verr := s.applyVerdictShared(ctx, tx, id, at, a.verdict)
 				if verr != nil {
 					if ctx.Err() != nil {
 						return verr
@@ -327,7 +303,7 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 					folder = nextFolder
 				}
 			} else {
-				if folder, err = s.applyVerdictShared(ctx, tx, id, received, a.verdict); err != nil {
+				if folder, err = s.applyVerdictShared(ctx, tx, id, at, a.verdict); err != nil {
 					return err
 				}
 			}
@@ -336,8 +312,6 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 			return err
 		}
 		return committing(a.pending)
-	}, func(ctx context.Context, tx pgx.Tx) (bool, error) {
-		return s.writtenShared(ctx, tx, written{id: id, folder: a.folder, digest: a.digest, copyID: a.copy.id, at: at, gateway: a.gateway, delivery: a.delivery, envelope: a.envelope})
 	})
 	if err != nil {
 		return 0, err
@@ -347,11 +321,6 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 	}
 	s.notifyPoolCommit(ctx)
 	return id, nil
-}
-
-func (s *Store) writtenShared(ctx context.Context, tx pgx.Tx, w written) (is bool, err error) {
-	err = tx.QueryRow(ctx, writtenSQL("kypost_mail.messages", "kypost_mail.receipts", "m.org_id = $9 AND m.mailbox_id = $10"), append(w.args(), s.org(), s.mbx())...).Scan(&is)
-	return is, err
 }
 
 // usageShared reads the trigger-kept counters on the parent row.
@@ -369,7 +338,6 @@ type newMessage struct {
 	pending                                     *pendingBody
 	isPGP, seen, starred, draft                 bool
 	headers                                     mail.Header
-	xact                                        *string // set to the transaction's dbbackend.Xact, when not nil
 }
 
 // insertMessageShared takes the next message ID from the parent row and
@@ -386,11 +354,8 @@ func (s *Store) insertMessageShared(ctx context.Context, tx pgx.Tx, m newMessage
 	// UPDATE waits for, so no row lands at a version the backfill has passed.
 	var id int64
 	var ver int
-	if m.xact == nil {
-		m.xact = new(string)
-	}
 	if err := tx.QueryRow(ctx, `UPDATE kypost_mail.mailboxes SET next_message_id = next_message_id + 1
- WHERE org_id = $1 AND mailbox_id = $2 RETURNING next_message_id - 1, active_thread_key_ver, `+dbbackend.Xact(), s.org(), s.mbx()).Scan(&id, &ver, m.xact); err != nil {
+ WHERE org_id = $1 AND mailbox_id = $2 RETURNING next_message_id - 1, active_thread_key_ver`, s.org(), s.mbx()).Scan(&id, &ver); err != nil {
 		return 0, err
 	}
 	if threadVersionHook != nil {

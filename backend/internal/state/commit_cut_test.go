@@ -55,3 +55,22 @@ func TestScheduledUnderATakenID(t *testing.T) {
 		t.Errorf("reported as stored (%v), and another is", ran)
 	}
 }
+
+// A sweeper can take a scheduled message between its commit and the question what became of it.
+func TestScheduledAndClaimedMeanwhile(t *testing.T) {
+	interrupt, interrupted := dbbackend.InterruptCommitForTest(t)
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	interrupt(true, func() {
+		if row, ok, err := s.ClaimScheduledSend(t.Context(), 200, "worker"); err != nil || !ok || row.ID != "one" {
+			t.Error(row, ok, err)
+		}
+	})
+	err = s.AddScheduledSend(t.Context(), ScheduledSend{ID: "one", UserID: "u", Mailbox: "u", SendAt: 100, CreatedAt: 1, Sealed: []byte("job"), Summary: []byte("sum")}, 50, 1<<30)
+	if ran := interrupted(); err != nil || !ran {
+		t.Errorf("stored, claimed, and reported as %v (%v)", err, ran)
+	}
+}
