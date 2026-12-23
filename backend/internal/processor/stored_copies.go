@@ -31,7 +31,6 @@ type storedCopySealer interface {
 	SealStoredCopy(context.Context, []byte) (bool, []byte, func(), error)
 	ReplaceStoredCopy(context.Context, string, int64, string, []byte) error
 	CopyGranted(context.Context, int64) (bool, error)
-	DropCopyGrants(context.Context, int64) (bool, error)
 	MailSourceIdentity() string
 	Scrub(context.Context)
 }
@@ -44,18 +43,16 @@ type storedCopyCounts struct {
 	NoRoom   int `json:"noRoom,omitempty"`   // too large once sealed, or over the quota
 	Kept     int `json:"kept,omitempty"`     // left readable: no undo, or the sealed copy failed its check
 	Lost     int `json:"lost,omitempty"`     // its body cannot be read
-	Granted  int `json:"granted,omitempty"`  // members could read it
+	Shared   int `json:"shared,omitempty"`   // readable, imported, and members can read it: left alone
 }
 
 type storedCopyCursor struct {
 	Source string `json:"source"`
 	Mode   string `json:"mode"`
-	Key    string `json:"key"` // the fingerprint the pass seals to
 	After  int64  `json:"after"`
 	// Pending is a copy whose replacement may have committed but whose plaintext residue is
 	// not yet confirmed gone.
 	Pending int64            `json:"pending,omitempty"`
-	Stopped bool             `json:"stopped,omitempty"` // the key changed since the pass began
 	Counts  storedCopyCounts `json:"counts"`
 	Logged  storedCopyCounts `json:"logged"`
 }
@@ -102,7 +99,7 @@ func (p *Poller) sealStoredCopies(ctx context.Context, uc userCtx, cache backlog
 		cur = storedCopyCursor{}
 	}
 	if cur.Source != mail.MailSourceIdentity() || cur.Mode != mode {
-		cur = storedCopyCursor{Source: mail.MailSourceIdentity(), Mode: mode, Key: u.PGPFingerprint}
+		cur = storedCopyCursor{Source: mail.MailSourceIdentity(), Mode: mode}
 	}
 	save := func() error {
 		data, err := json.Marshal(cur)
@@ -126,16 +123,6 @@ func (p *Poller) sealStoredCopies(ctx context.Context, uc userCtx, cache backlog
 			return false, err
 		}
 	}
-	stop := func() error {
-		if !cur.Stopped {
-			cur.Stopped = true
-			p.log.Warn("sealing stored copies stopped for a mailbox: its key changed since it began", "user_id", uc.id)
-		}
-		return save()
-	}
-	if mode == config.StoredCopiesOn && (cur.Stopped || cur.Key != u.PGPFingerprint) {
-		return false, stop()
-	}
 	refs, err := mail.StoredCopiesAfter(ctx, cur.After, storedCopyBatch)
 	if err != nil || len(refs) == 0 {
 		return false, err
@@ -151,7 +138,7 @@ func (p *Poller) sealStoredCopies(ctx context.Context, uc userCtx, cache backlog
 			cur.Logged = c
 			p.log.Info("own copies stored readable", "user_id", uc.id, "mode", mode, "undo", strconv.FormatBool(mail.KeepsDeletedBodies()),
 				"readable", strconv.Itoa(c.Readable), "sealed", strconv.Itoa(c.Sealed), "unclear", strconv.Itoa(c.Unclear), "no_room", strconv.Itoa(c.NoRoom),
-				"kept", strconv.Itoa(c.Kept), "lost", strconv.Itoa(c.Lost), "granted", strconv.Itoa(c.Granted))
+				"kept", strconv.Itoa(c.Kept), "lost", strconv.Itoa(c.Lost), "shared", strconv.Itoa(c.Shared))
 		}
 		if cur == before {
 			return nil
@@ -189,21 +176,20 @@ func (p *Poller) sealStoredCopies(ctx context.Context, uc userCtx, cache backlog
 			cur.After = ref.ID
 			continue
 		}
-		if ref.Imported {
-			granted, err := mail.CopyGranted(ctx, ref.ID)
-			if err == nil && granted && mode == config.StoredCopiesOn {
-				_, err = mail.DropCopyGrants(ctx, ref.ID)
-			}
-			if err != nil {
-				return more, errors.Join(err, finish())
-			}
-			if granted {
-				cur.Counts.Granted++
-			}
-		}
 		if encrypted {
 			cur.After = ref.ID
 			continue
+		}
+		if ref.Imported { // only an import could be granted to a shared mailbox's members
+			shared, err := mail.CopyGranted(ctx, ref.ID)
+			if err != nil {
+				return more, errors.Join(err, finish())
+			}
+			if shared {
+				cur.Counts.Shared++
+				cur.After = ref.ID
+				continue
+			}
 		}
 		if mode == config.StoredCopiesCount {
 			cur.Counts.Readable++
@@ -221,14 +207,13 @@ func (p *Poller) sealStoredCopies(ctx context.Context, uc userCtx, cache backlog
 		if err := save(); err != nil {
 			return more, err
 		}
-		outcome, err := p.sealStoredCopy(ctx, uc, mail, ref, raw, cur.Key)
+		outcome, err := p.sealStoredCopy(ctx, uc, mail, ref, raw, u.PGPFingerprint)
 		switch outcome {
 		case copyRetry:
 			if errors.Is(err, errKeyChanged) {
-				cur.Pending = 0
-				return false, stop()
+				err = nil // the next tick goes on, with the new key
 			}
-			more = err == nil // moved, deleted or edited under us: next tick
+			more = err == nil // or moved, deleted or edited under us: next tick
 			return more, errors.Join(err, finish())
 		case copySealed:
 			if err := p.dropPlaintextResidue(uc, cache, ref.ID); err != nil {

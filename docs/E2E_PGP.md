@@ -667,16 +667,16 @@ numbers to the log and changes nothing. `on` seals them in place.
 - **Which accounts:** only those whose own copies are sealed today, to the same key.
 - **What changes:** the body and the subject column, as for received mail sealed later. Folder,
   date, flags, labels, thread and ID stay. Apps get it as an ordinary change; no notification,
-  rule, forward or out-of-office reply runs. On imported copies, what members of a shared
-  mailbox could read of them is taken away.
+  rule, forward or out-of-office reply runs.
+- **Shared mailboxes:** an imported copy that other members can read is left alone and counted.
 - **Checked before replacing:** the sealed copy parses, is addressed to the account's key and has
   a plausible size. Nothing is ever left out to make it fit: a copy that is too large, or has no
   room in the quota, stays readable and is counted.
 - **Steps:** 25 messages a mailbox and tick, after received mail, and none once a tick has used
   half its interval. Each replacement is one transaction, made only if the bytes are still the
   ones that were read. A stopped pass goes on from its cursor.
-- **Key change:** if the account's key changes after the pass began, its mailbox stops there.
-  Setting `count` and then `on` again starts it over.
+- **Key change:** if the account's key changes while a tick runs, that tick stops there; the next
+  goes on with the new key, as mail that arrives then does.
 - **Way back:** the readable original is kept as a deleted body for 30 days. A small one, which
   lived in the database row, is written to object storage first; without object storage there is
   no way back, so `on` only counts. It counts neither towards the quota nor in an export, and an
@@ -689,7 +689,7 @@ numbers to the log and changes nothing. `on` seals them in place.
 
 The log line `own copies stored readable` carries the account ID and numbers: `readable`,
 `sealed`, `unclear`, `no_room`, `kept` (stayed readable because its original could not be found
-again, or the sealed copy failed its check), `lost` (its body cannot be read) and `granted`.
+again, or the sealed copy failed its check), `lost` (its body cannot be read) and `shared`.
 
 **Bringing one back** within the 30 days, as the runtime user, with the mailbox ID and the
 message's number:

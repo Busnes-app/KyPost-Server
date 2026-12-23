@@ -290,26 +290,36 @@ func TestStoredCopiesStopAndResume(t *testing.T) {
 		t.Fatal("first message: nothing left")
 	}
 	f.sealed(t, "one", "sent")
-	f.setKey(t, f.uc.id)
-	for range 3 {
-		f.pass(t)
-	}
-	f.sealed(t, "key changed", "sent")
-	// An operator starts over: count, then on.
-	f.p.SetStoredCopies(config.StoredCopiesCount)
-	f.pass(t)
-	f.p.SetStoredCopies(config.StoredCopiesOn)
+	f.setKey(t, f.uc.id) // the rest goes to the new key, like mail that arrives now
 	for f.pass(t) {
 	}
-	f.sealed(t, "started over", "sent", "draft", "archived")
+	f.sealed(t, "key changed", "sent", "draft", "archived")
+	u, err := f.p.users.Get(f.uc.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]bool{"sent": false, "draft": true} {
+		folder := map[string]string{"sent": "Sent", "draft": "Drafts"}[name]
+		if raw, err := f.store.Raw(t.Context(), folder, f.ids[name]); err != nil || pgpmail.AddressedTo(raw, u.PGPPublicKey) != want {
+			t.Fatalf("%s sealed to the new key %v (%v), want %v", name, !want, err, want)
+		}
+	}
 }
 
 // hookedCopies runs a hook around one call of the mailbox.
 type hookedCopies struct {
 	*mailbox.Client
 	before  func()
+	shared  int64 // a message members can read
 	sealed  func(out []byte) []byte
 	replace func(next func() error) error
+}
+
+func (h *hookedCopies) CopyGranted(ctx context.Context, id int64) (bool, error) {
+	if id == h.shared {
+		return true, nil
+	}
+	return h.Client.CopyGranted(ctx, id)
 }
 
 func (h *hookedCopies) SealStoredCopy(ctx context.Context, raw []byte) (bool, []byte, func(), error) {
@@ -331,15 +341,47 @@ func (h *hookedCopies) ReplaceStoredCopy(ctx context.Context, folder string, id 
 	return next()
 }
 
-// The key replaced after the pass read the account: nothing is sealed to the new one.
+// The key replaced after the pass read the account: that pass stops, the next goes on with it.
 func TestStoredCopiesStopOnAKeyChangeUnderWay(t *testing.T) {
 	f := newCopiesFixture(t, true)
-	f.uc.mail = &hookedCopies{Client: f.client, before: func() { f.setKey(t, f.uc.id) }}
-	f.pass(t)
-	f.pass(t)
+	h := &hookedCopies{Client: f.client}
+	h.before = func() { f.setKey(t, f.uc.id) }
+	f.uc.mail = h
+	if !f.pass(t) {
+		t.Fatal("the pass says nothing is left")
+	}
 	f.sealed(t, "key replaced meanwhile")
 	if n := f.originals("sent"); n != 0 {
 		t.Fatalf("%d originals", n)
+	}
+	h.before = nil
+	f.pass(t)
+	f.sealed(t, "next tick", "sent", "draft", "archived")
+}
+
+// Imported Sent and Drafts copies are own copies too, but one that members of a shared mailbox
+// can read stays as it is and is counted.
+func TestStoredCopiesLeaveSharedOnesAlone(t *testing.T) {
+	f := newCopiesFixture(t, true)
+	remove := mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) { return raw, nil, func() {}, nil })
+	for _, name := range []string{"imported", "shared"} {
+		f.raw[name] = ownCopyRaw(name)
+		if err := f.client.ImportMessage(t.Context(), "Sent", f.raw[name], mailbox.ImportMeta{}); err != nil {
+			t.Fatal(err)
+		}
+		list, err := f.store.List(t.Context(), "Sent", 0, 1)
+		if err != nil || len(list) != 1 {
+			t.Fatal(list, err)
+		}
+		f.ids[name] = list[0].ID
+	}
+	remove()
+	t.Cleanup(mailbox.InstallSeal(IncomingSeal(f.p.users, f.p.stateDir, f.p.globalStore, nil)))
+	f.uc.mail = &hookedCopies{Client: f.client, shared: f.ids["shared"]}
+	f.pass(t)
+	f.sealed(t, "shared", "sent", "draft", "archived", "imported")
+	if c := f.counts(t); c != (storedCopyCounts{Readable: 4, Sealed: 4, Shared: 1}) {
+		t.Fatalf("counts %+v", c)
 	}
 }
 

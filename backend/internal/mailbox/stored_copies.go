@@ -131,31 +131,6 @@ func (s *Store) keepOriginal(ctx context.Context, id int64, raw []byte, digest s
 	return object, nil
 }
 
-// DropCopyGrants takes away what members of a shared mailbox could read of the account's own
-// copy id. It reports whether there was anything.
-func (c *Client) DropCopyGrants(ctx context.Context, id int64) (bool, error) {
-	defer runtime.KeepAlive(c)
-	if err := c.checkAccess(ctx); err != nil {
-		return false, err
-	}
-	s := c.store
-	if s.shared != nil {
-		var n int64
-		err := s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
-			tag, err := tx.Exec(ctx, `DELETE FROM kypost_mail.shared_reads WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3`, s.org(), s.mbx(), id)
-			n = tag.RowsAffected()
-			return err
-		})
-		return n > 0, err
-	}
-	res, err := s.db.ExecContext(ctx, "DELETE FROM shared_reads WHERE message_id=?", id)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	return n > 0, err
-}
-
 // CopyGranted reports whether a member can read message id.
 func (c *Client) CopyGranted(ctx context.Context, id int64) (granted bool, err error) {
 	defer runtime.KeepAlive(c)

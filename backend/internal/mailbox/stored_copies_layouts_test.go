@@ -57,11 +57,6 @@ func CheckStoredCopies(t *testing.T, s *Store, objects func() int, age func(days
 	if ok, err := c.CopyGranted(ctx, imported); err != nil || !ok {
 		t.Fatalf("grant not seen: %v %v", ok, err)
 	}
-	for _, want := range []bool{true, false} {
-		if ok, err := c.DropCopyGrants(ctx, imported); err != nil || ok != want {
-			t.Fatalf("drop: %v %v, want %v", ok, err, want)
-		}
-	}
 
 	before := objects()
 	usedBefore := used()
@@ -86,6 +81,19 @@ func CheckStoredCopies(t *testing.T, s *Store, objects func() int, age func(days
 	}
 	if b, err := s.Raw(ctx, "Sent", sent); err != nil || !bytes.Equal(b, sealed) {
 		t.Fatalf("stored %q %v", b, err)
+	}
+	exported := 0
+	folders, err := c.ExportFolders(ctx, "")
+	must(t, err)
+	must(t, c.Export(ctx, folders, func(m ExportMessage) error {
+		exported++
+		if bytes.Equal(m.Raw, raw("sent")) {
+			t.Errorf("message %d: the export holds the kept original", m.ID)
+		}
+		return nil
+	}))
+	if exported != 6 {
+		t.Errorf("exported %d messages, want 6", exported)
 	}
 	if _, err := s.SweepBodies(ctx); err != nil || objects()-before != 2 {
 		t.Fatalf("swept early: %d left (%v)", objects()-before, err)
