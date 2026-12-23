@@ -99,7 +99,8 @@ export function App() {
   const navigate = useNavigate();
   const [auth, setAuth] = useState<(AuthState & { locallySignedOut?: boolean }) | null>(null);
   // The session lookup got no answer, a 5xx or a 429: not signed out, unavailable.
-  const [unavailable, setUnavailable] = useState(false);
+  // "off": this app is turned off for the person's organisation; nothing of theirs has ended.
+  const [unavailable, setUnavailable] = useState<"" | "down" | "off">("");
   // A sign-out under way or not confirmed (app/signOut.ts), or refused because
   // this browser signed in again since: each replaces the whole app.
   const [signOutState, setSignOutState] = useState<"" | SignOutScreen>("");
@@ -225,7 +226,7 @@ export function App() {
       // it stays unfinished.
       const pending = signOutFlags();
       if (pending.length && next.authenticated && !next.sessionMark) throw new Error("the sign-in answer names no session");
-      setUnavailable(false);
+      setUnavailable("");
       if (next.authenticated && next.sessionMark && pending.includes(next.sessionMark)) {
         if (!bindSessionUser(next.userId ?? "")) return false;
         enterAccount(next.userId ?? "");
@@ -267,14 +268,18 @@ export function App() {
         setSignOutState("notYet");
         return false;
       }
+      if (e instanceof HttpError && e.status === 403 && (e.body as { code?: string } | null)?.code === "org_not_active") {
+        setUnavailable("off");
+        return true;
+      }
       // No answer, a 5xx or a 429 says nothing about the session: the server (or its
       // database) is down, and showing the sign-in form would read as "signed out".
       // Only a real refusal is signed out.
       if (!(e instanceof HttpError) || e.status >= 500 || e.status === 429) {
-        setUnavailable(true);
+        setUnavailable("down");
         return true;
       }
-      setUnavailable(false);
+      setUnavailable("");
       void forgetKeyring(); // a refused session (back-channel logout, revocation) takes its key with it
       clearPGPSession();
       bindSessionUser("");
@@ -790,14 +795,18 @@ export function App() {
           </div>
           <div className="ky-auth-card ky-unavailable">
             <div role="alert">
-              <h2>{APP_NAME} is temporarily unavailable</h2>
-              <p>You have not been signed out. Try again in a moment.</p>
+              <h2>{unavailable === "off" ? `${APP_NAME} is turned off for your organisation` : `${APP_NAME} is temporarily unavailable`}</h2>
+              <p>
+                {unavailable === "off"
+                  ? "Nothing was deleted, and you have not been signed out. It works again once your administrator turns it back on."
+                  : "You have not been signed out. Try again in a moment."}
+              </p>
             </div>
             {/* aria-disabled, not disabled: focus stays on the button while it retries. */}
             <button type="button" className="ky-auth-submit" aria-disabled={retrying} onClick={() => void retryAuth()}>
               {retrying ? "Trying…" : "Try again"}
             </button>
-            <p role="status">{stillUnavailable ? "Still unavailable." : ""}</p>
+            <p role="status">{stillUnavailable ? (unavailable === "off" ? "Still turned off." : "Still unavailable.") : ""}</p>
           </div>
         </div>
         <LegalFooter />

@@ -2231,8 +2231,14 @@ func (p *Poller) mayNotify(uc userCtx) (bool, error) {
 		p.log.Error("cannot check a notification's recipient", "user_id", uc.id, "error", err.Error())
 		return false, err
 	}
-	if !u.Active || p.orgGate == nil {
-		return u.Active, nil
+	if !u.Active {
+		return false, nil
+	}
+	if u.Paused {
+		return false, errNotifyLater
+	}
+	if p.orgGate == nil {
+		return true, nil
 	}
 	switch err = p.orgGate.Serve(p.lifetimeCtx(), u.OrgID); {
 	case err == nil:

@@ -843,6 +843,10 @@ func (s *Server) withNativeSetupAuth(nativeHandler, cookieHandler http.HandlerFu
 		if uerr == nil {
 			temporary, standing = s.accountStanding(u, true, s.orgServe(r.Context(), u.OrgID), s.requireAccountRestoreReleased(u))
 		}
+		if uerr == nil && errors.Is(standing, errPaused) {
+			writePaused(w)
+			return
+		}
 		ssoStale := sess.SSO.Subject == "" || u.SSOSub != sess.SSO.Subject || sess.SSOEpoch != epoch
 		if uerr != nil || ssoStale || standing != nil && !temporary || u.OrgID == "" ||
 			sess.NativeSetupDeviceID == "" || sess.NativeSetupSecretHash == "" {

@@ -1,0 +1,319 @@
+//go:build linux
+
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
+)
+
+// pausable is alice with one of everything that signs her in.
+type pausable struct {
+	srv      *Server
+	idp      *ssotest.IdP
+	user     users.User
+	browser  *http.Cookie
+	phone    phone
+	agent    string
+	revision int
+}
+
+func newPausable(t *testing.T) (*pausable, func(status string)) {
+	t.Helper()
+	srv, idp, db := nativeMultiSSOServer(t)
+	alice := provisionMember(t, srv, db, "alice", orgA)
+	p := &pausable{srv: srv, idp: idp, user: alice, revision: 1}
+	p.browser = hostedBrowser(t, srv, idp, "alice", "sid-browser", orgA)
+	storeSubscription(t, srv, p.browser, "https://93.184.216.34/browser", false)
+	p.phone = signedInPhone(t, srv, idp, "sid-phone")
+	_, p.agent = seedAgentToken(t, srv, alice.ID, state.AgentScopeRead, time.Now())
+	return p, func(status string) { t.Helper(); setOrg(t, db, orgA, status, true, `{}`) }
+}
+
+// update delivers KyIdentity's next word on alice. With the app off she has no role here and
+// no addresses in it, as for somebody who lost their access.
+func (p *pausable) update(t *testing.T, active bool, reason string) {
+	t.Helper()
+	p.revision++
+	u := orgUser("alice", orgA, active)
+	if !active {
+		u["emails"] = []map[string]any{}
+	}
+	if reason != "" {
+		u["ky_reason"] = reason
+	}
+	if got := directoryStatus(t, postDirectory(t, p.srv, testSyncKey, "user.updated", fmt.Sprint("ev-alice-", p.revision), p.revision, u)); got != "applied" {
+		t.Fatalf("update %d: %q", p.revision, got)
+	}
+}
+
+type appOffAnswer struct {
+	code   int
+	reason string
+}
+
+func (p *pausable) want(t *testing.T, when string, phoneWant, browserWant, agentWant appOffAnswer) {
+	t.Helper()
+	if code, reason := phoneAnswer(t, p.srv, p.phone); code != phoneWant.code || reason != phoneWant.reason {
+		t.Errorf("%s: phone %d %q, want %v", when, code, reason, phoneWant)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/api/notifications/preferences", nil)
+	r.AddCookie(p.browser)
+	rec := httptest.NewRecorder()
+	p.srv.routes().ServeHTTP(rec, r)
+	if rec.Code != browserWant.code || browserWant.reason != "" && nativeErrorCode(rec) != browserWant.reason {
+		t.Errorf("%s: browser %d %s, want %v", when, rec.Code, rec.Body, browserWant)
+	}
+	// Without its mailbox the token's owner is challenged after everything asked here.
+	agent := rawMCP(t, p.srv, listToolsRPC, bearerHeader(p.agent))
+	if agentWant.reason != "" && (agent.Code != agentWant.code || nativeErrorCode(agent) != agentWant.reason) {
+		t.Errorf("%s: agent %d %s, want %v", when, agent.Code, agent.Body, agentWant)
+	}
+	if held, err := p.srv.globalStore.AgentTokens(t.Context(), p.user.ID); err != nil || (len(held) == 1) != (phoneWant.reason != "device_revoked") {
+		t.Errorf("%s: %d agent tokens held (%v)", when, len(held), err)
+	}
+}
+
+var (
+	appOffOK      = appOffAnswer{code: http.StatusOK}
+	appOffPaused  = appOffAnswer{http.StatusForbidden, "org_not_active"}
+	appOffRevoked = appOffAnswer{http.StatusUnauthorized, "device_revoked"}
+	appOffGone    = appOffAnswer{code: http.StatusUnauthorized}
+)
+
+// The app turned off for an organisation or for everyone refuses the person everywhere and
+// ends nothing: turned on again, the same browser, phone, agent and subscription go on.
+func TestAppOffPausesThePerson(t *testing.T) {
+	p, _ := newPausable(t)
+	p.want(t, "before", appOffOK, appOffOK, appOffOK)
+	for range 2 { // said twice, at two revisions
+		p.update(t, false, "org_not_active")
+		p.want(t, "app off", appOffPaused, appOffPaused, appOffPaused)
+	}
+	subscriptionsLeft(t, p.srv, p.user.ID, "browser")
+	me := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	me.AddCookie(p.browser)
+	rec := httptest.NewRecorder()
+	p.srv.routes().ServeHTTP(rec, me)
+	if rec.Code != http.StatusForbidden || nativeErrorCode(rec) != "org_not_active" {
+		t.Errorf("/api/auth/me: %d %s", rec.Code, rec.Body)
+	}
+	claims := hostedClaims(true)
+	claims["sid"] = "sid-again"
+	p.idp.SetClaims(claims)
+	if rec := runSSOFlow(t, p.srv, p.idp, nil, false); rec.Code != http.StatusForbidden || sessionCookieFrom(rec) != nil {
+		t.Errorf("sign-in while off: %d %s", rec.Code, rec.Body)
+	}
+	p.update(t, true, "")
+	p.want(t, "on again", appOffOK, appOffOK, appOffOK)
+	subscriptionsLeft(t, p.srv, p.user.ID, "browser")
+	if u, _ := p.srv.users.Get(p.user.ID); u.CredentialGeneration != p.user.CredentialGeneration || u.Role != p.user.Role {
+		t.Errorf("account changed: %+v", u)
+	}
+}
+
+// A paused person can still sign out, and only with the session's own token.
+func TestAppOffStillLetsPeopleSignOut(t *testing.T) {
+	p, _ := newPausable(t)
+	csrf := sessionOfCookie(t, p.srv, p.browser).CSRFToken
+	p.update(t, false, "org_not_active")
+	signOut := func(token string) int {
+		r := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+		r.AddCookie(p.browser)
+		r.Header.Set("X-CSRF-Token", token)
+		rec := httptest.NewRecorder()
+		p.srv.routes().ServeHTTP(rec, r)
+		return rec.Code
+	}
+	if code := signOut("wrong"); code != http.StatusForbidden {
+		t.Fatalf("sign-out without its token: %d", code)
+	}
+	subscriptionsLeft(t, p.srv, p.user.ID, "browser")
+	if code := signOut(csrf); code != http.StatusOK {
+		t.Fatalf("sign-out: %d", code)
+	}
+	subscriptionsLeft(t, p.srv, p.user.ID)
+	p.update(t, true, "")
+	if sessionAlive(p.srv, p.browser) {
+		t.Fatal("the session came back with the app")
+	}
+}
+
+// Somebody's own access ending is final at once, also when they were only paused; and a pause
+// never brings back somebody who lost it.
+func TestAccessEndedOutranksAPause(t *testing.T) {
+	for _, reason := range []string{"access_ended", "", "something_new"} {
+		t.Run("reason "+reason, func(t *testing.T) {
+			p, _ := newPausable(t)
+			p.update(t, false, "org_not_active")
+			p.update(t, false, reason)
+			p.want(t, "access ended", appOffRevoked, appOffGone, appOffAnswer{})
+			subscriptionsLeft(t, p.srv, p.user.ID)
+			p.update(t, false, "org_not_active")
+			p.want(t, "paused afterwards", appOffRevoked, appOffGone, appOffAnswer{})
+			if u, _ := p.srv.users.Get(p.user.ID); u.Active || u.Paused {
+				t.Fatalf("active %v paused %v, want neither", u.Active, u.Paused)
+			}
+			p.update(t, true, "")
+			p.want(t, "access given back", appOffRevoked, appOffGone, appOffAnswer{})
+		})
+	}
+}
+
+// With the organisation suspended and the app off, both have to be lifted. A deleted
+// organisation is final, and one whose status cannot be read changes nothing for a paused
+// person.
+func TestAppOffAndTheOrganisation(t *testing.T) {
+	p, org := newPausable(t)
+	p.update(t, false, "org_not_active")
+	org("suspended")
+	if code, reason := phoneAnswer(t, p.srv, p.phone); code != 403 || reason != "org_not_active" {
+		t.Fatalf("both: %d %q", code, reason)
+	}
+	org("active")
+	p.want(t, "app still off", appOffPaused, appOffPaused, appOffPaused)
+	org("suspended")
+	p.update(t, true, "")
+	if code, reason := phoneAnswer(t, p.srv, p.phone); code != 403 || reason != "org_not_active" {
+		t.Fatalf("still suspended: %d %q", code, reason)
+	}
+	org("active")
+	if code, reason := phoneAnswer(t, p.srv, p.phone); code != 200 {
+		t.Fatalf("both lifted: %d %q", code, reason)
+	}
+	p.update(t, false, "org_not_active")
+	if _, err := p.srv.tenancy.Exec(`UPDATE orgs SET polled_at = polled_at - ?`, int64((tenancy.StaleAfter+time.Hour)/time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if code, reason := phoneAnswer(t, p.srv, p.phone); code != 403 || reason != "org_not_active" {
+		t.Fatalf("paused, organisation list out of date: %d %q", code, reason)
+	}
+	org("deleted")
+	if code, reason := phoneAnswer(t, p.srv, p.phone); code != 401 || reason != "device_revoked" {
+		t.Fatalf("organisation deleted: %d %q", code, reason)
+	}
+}
+
+// Deactivated here by an administrator, then the app is turned off: the person is not
+// brought back as merely paused, and the mail stays refused.
+func TestAppOffNeverRevivesADeactivatedPerson(t *testing.T) {
+	p, _ := newPausable(t)
+	if _, err := p.srv.users.Deactivate(p.user.ID); err != nil {
+		t.Fatal(err)
+	}
+	p.update(t, false, "org_not_active")
+	if u, _ := p.srv.users.Get(p.user.ID); u.Active || u.Paused {
+		t.Fatalf("active %v paused %v, want neither", u.Active, u.Paused)
+	}
+	if d, _, err := p.srv.ssoLifecycle.Directory(p.idp.URL(), "alice"); err != nil || d.Active {
+		t.Fatalf("directory still active (%v)", err)
+	}
+	if code, reason := phoneAnswer(t, p.srv, p.phone); code != 401 || reason != "device_revoked" {
+		t.Fatalf("phone: %d %q", code, reason)
+	}
+}
+
+// An administrator's edit neither lifts nor ends a pause; deactivating on purpose does end
+// the person's access.
+func TestAdministratorCannotEditAPausedPerson(t *testing.T) {
+	srv := newTestServer(t)
+	admin := srv.mustBootstrapUserID(t)
+	u, err := srv.users.Create(t.Context(), "quinn", "quinn-password-long", users.RoleUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.users.SetPaused(u.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := srv.users.Get(u.ID)
+	act := func(handler http.HandlerFunc, method, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "/", strings.NewReader(body))
+		authRequestAs(srv, r, admin)
+		r.SetPathValue("id", u.ID)
+		rec := httptest.NewRecorder()
+		handler(rec, r)
+		return rec
+	}
+	for name, rec := range map[string]*httptest.ResponseRecorder{
+		"role":       act(srv.handleUsersUpdate, http.MethodPut, `{"role":"admin"}`),
+		"password":   act(srv.handleUsersResetPassword, http.MethodPost, `{"password":"another-long-password"}`),
+		"second":     act(srv.handleUsersClearMFA, http.MethodPost, ``),
+		"reactivate": act(srv.handleUsersReactivate, http.MethodPost, ``),
+	} {
+		if rec.Code != http.StatusConflict || nativeErrorCode(rec) != "paused" {
+			t.Errorf("%s: %d %s, want 409", name, rec.Code, rec.Body)
+		}
+	}
+	if after, _ := srv.users.Get(u.ID); !after.Paused || after.CredentialGeneration != before.CredentialGeneration || after.PasswordHash != before.PasswordHash || after.Role != before.Role {
+		t.Fatalf("changed: %+v", after)
+	}
+	// The right password is told why; a wrong one learns nothing.
+	login := func(secret string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]string{"username": "quinn", "authSecret": secret})
+		rec := httptest.NewRecorder()
+		srv.handleLogin(rec, httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewReader(body)))
+		return rec
+	}
+	if rec := login(testAuthSecret(srv, "quinn", "quinn-password-long")); rec.Code != http.StatusForbidden || nativeErrorCode(rec) != "org_not_active" {
+		t.Errorf("password sign-in: %d %s", rec.Code, rec.Body)
+	}
+	if rec := login(testAuthSecret(srv, "quinn", "wrong-password-long")); rec.Code != http.StatusUnauthorized {
+		t.Errorf("wrong password: %d %s", rec.Code, rec.Body)
+	}
+	if rec := act(srv.handleUsersDeactivate, http.MethodPost, ``); rec.Code != http.StatusOK {
+		t.Fatalf("deactivate: %d %s", rec.Code, rec.Body)
+	}
+	if after, _ := srv.users.Get(u.ID); after.Active || after.Paused {
+		t.Fatalf("deactivated: %+v", after)
+	}
+}
+
+// A paused person keeps their mailbox and address, so receiving can answer "later" and store
+// what it accepted already; somebody whose access ended does not.
+func TestAppOffKeepsTheAddress(t *testing.T) {
+	s := newNativeRuntimeServer(t)
+	directoryStatus(t, postDirectory(t, s, testSyncKey, "user.created", "create", 1, runtimeDirectoryUser(true)))
+	at := func(when, want string) {
+		t.Helper()
+		if x, err := s.ssoLifecycle.NativeAddress("one@example.test"); err != nil || x.State != want || want == "active" && x.Generation != 1 {
+			t.Fatalf("%s: address %+v (%v), want %s", when, x, err, want)
+		}
+	}
+	at("before", "active")
+	for i, step := range []struct {
+		active bool
+		reason string
+		want   string
+	}{{false, "org_not_active", "active"}, {true, "", "active"}, {false, "org_not_active", "active"}, {false, "access_ended", "disabled"}} {
+		u := runtimeDirectoryUser(step.active)
+		if step.reason != "" {
+			u["ky_reason"], u["emails"] = step.reason, []map[string]any{}
+		}
+		directoryStatus(t, postDirectory(t, s, testSyncKey, "user.updated", fmt.Sprint("step-", i), i+2, u))
+		at(fmt.Sprint("step ", i), step.want)
+		// What the directory last said about them stays: role and address, which such an
+		// update does not carry. Accepted mail is stored under it.
+		d, _, err := s.ssoLifecycle.Directory("https://idp.example", "native-runtime-one")
+		if err != nil || d.Revision != int64(i+2) || step.want == "active" && (!d.Active || len(d.Resource.Emails) != 1) {
+			t.Fatalf("step %d: directory %+v (%v)", i, d, err)
+		}
+		u2, err := s.users.GetBySSOSubIssuer("https://idp.example", "native-runtime-one")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.nativeMailAssignment(t.Context(), u2.ID); (err == nil) != (step.want == "active") {
+			t.Fatalf("step %d: mailbox admission %v", i, err)
+		}
+	}
+}

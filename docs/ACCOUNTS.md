@@ -54,6 +54,36 @@ Accounts live in `/kypost/config/users.json`. The roles are `admin` and `user`.
   their data on disk until you remove it manually.
 - KyPost does not let you deactivate or demote the last active admin.
 
+### When the app is turned off in KyIdentity
+
+Turning this app off for an organisation, or for everyone, is not a deactivation. KyIdentity
+says so for each person (`ky_reason: "org_not_active"`), and KyPost pauses them:
+
+- **Refused everywhere** with `403 org_not_active`: the web app, phones, AI agents and new
+  sign-ins. They get no notifications. Signing out still works.
+- **Nothing ends.** Sessions, phones, agent tokens, addresses and mail stay, and work again
+  when the app is turned back on. If the organisation is suspended too, both have to be
+  lifted.
+- **New mail waits at its sender** (`451`), also from people on the same server. If the app
+  stays off for longer than the sender keeps trying, often a few days, the sender gets a
+  bounce. Mail that was accepted before is still stored.
+- **Mail the person sent before** waits in the outbox. Scheduled mail that comes due goes back
+  to Drafts; its entry under Scheduled says that sending was paused.
+- **Administrators** see "App turned off" in the user list. Changing the role, password or
+  two-factor sign-in, and reactivating, answer `409`: turn the app on in KyIdentity first.
+  Deactivating works and ends the person's access.
+- **Somebody's own access ending** (disabled, removed, or losing the app themselves) is still a
+  deactivation, also while they are paused.
+
+**Upgrading several replicas:** don't turn the app off in KyIdentity until every replica runs
+this version. An earlier one deactivates the people instead, ends their sign-ins, and refuses
+their mail for good (`550`).
+
+**Before going back to an earlier version, or restoring KyPost from a backup:** turn the app on
+again for everybody it is off for, and check that no user is shown as "App turned off". An
+earlier version doesn't know the pause and lets those people in. After a restore, somebody whose
+app is off can be found deactivated.
+
 Per-user data layout:
 
 - `/kypost/config/users/<userID>/`: encrypted IMAP credentials, tuning prompt (`tuning.md`), notification preferences (`config.yaml`)

@@ -110,7 +110,7 @@ don't apply.
 
 Before each notification, to a browser or a phone, KyPost checks its recipient. Somebody
 deactivated gets none, and neither does a hosted phone past its sign-in. While an organisation
-is suspended, or its status is too old or unreadable, its members get none either; their
+is suspended, the app is turned off for it, or its status is too old or unreadable, its members get none either; their
 subscriptions stay.
 
 ### Why a paired device is refused
@@ -122,7 +122,7 @@ names the reason only after the secret was checked. Act on `code`, never on the 
 | --- | --- | --- |
 | `401` `device_revoked` | The person was deactivated, removed or unlinked, the account is another person's now, the organisation was deleted, or this device was removed or signed out at KyIdentity | Erase the account's data on the device |
 | `401` `session_expired` | Only the sign-in is over: it expired, the sign-in settings changed, or KyIdentity was restored from a backup | Keep the data and ask for a sign-in |
-| `403` `org_not_active` | The person's organisation is known to be suspended or not served | Keep the data and the credential, say so, and try again later. No new pairing is needed |
+| `403` `org_not_active` | The person's organisation is known to be suspended or not served, or this app is turned off for them | Keep the data and the credential, say so, and try again later. No new pairing is needed |
 | `503` with `Retry-After` | Not known right now | Keep everything and try again |
 | `429` with `Retry-After` | Too many failed attempts from this address | Wait |
 | `401` without one of these codes | Unknown device, wrong secret, or a pairing that ended while its person stayed | Ask for a new pairing; not a reason to erase |

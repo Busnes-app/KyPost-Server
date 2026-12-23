@@ -223,6 +223,13 @@ func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "directory event was not applied", http.StatusInternalServerError)
 			return
 		}
+		paused, err := s.pauseEvent(settings.IssuerURL, eventType, &u, body)
+		if err != nil {
+			releaseDir()
+			s.logger.Error("directory event was not applied", "event_id", event.ID, "error", err.Error())
+			http.Error(w, "directory event was not applied", http.StatusInternalServerError)
+			return
+		}
 		if s.multiTenant() {
 			if _, status, err := s.bindDirectoryOrg(fctx, settings.IssuerURL, event.ID, body, &u); err != nil {
 				releaseDir()
@@ -234,7 +241,7 @@ func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		syncStatus, syncApplied = s.applyVerifiedSync(w, r.WithContext(fctx), settings, event, u, body, revision)
+		syncStatus, syncApplied = s.applyVerifiedSync(w, r.WithContext(fctx), settings, event, u, body, revision, paused && *u.Active) // bindDirectoryOrg can still end it
 		releaseDir()
 	}
 
@@ -299,9 +306,15 @@ func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 
 // applyVerifiedSync receives only a verified, org-admitted directory event whose
 // directory subject lock is already held on r.Context().
-func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, settings sso.SSOSettings, event syncauth.Event, u sso.DirectoryUser, body []byte, revision int64) (string, bool) {
+func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, settings sso.SSOSettings, event syncauth.Event, u sso.DirectoryUser, body []byte, revision int64, paused bool) (string, bool) {
 	status, err := s.ssoLifecycle.ApplyDirectoryUserHeld(r.Context(), settings.IssuerURL, event, u, sso.EventDigest(event.Type, body), func(ctx context.Context) (bool, error) {
-		fence, err := s.applyDirectoryUserContext(ctx, settings.IssuerURL, u)
+		var fence bool
+		var err error
+		if paused {
+			err = s.pauseAccount(settings.IssuerURL, u.ID)
+		} else {
+			fence, err = s.applyDirectoryUserContext(ctx, settings.IssuerURL, u)
+		}
 		if err != nil || event.Type != "user.mfa_reset" {
 			return fence, err
 		}
@@ -483,8 +496,58 @@ func (s *Server) applyDirectoryUserContext(ctx context.Context, issuer string, u
 			}
 			return false, &syncRefusal{http.StatusInternalServerError, errors.New("failed to reactivate user")}
 		}
+	} else if existing.Paused {
+		// Nothing was ended, so nothing is owed: the kept sign-ins work again.
+		if _, err := s.users.SetPaused(existing.ID, false); err != nil {
+			status, err := syncErrStatus(err, "failed to resume user")
+			return false, &syncRefusal{status, err}
+		}
+		s.logger.Info("account resumed", "user_id", existing.ID)
 	}
 	return fence, nil
+}
+
+// pauseEvent reports whether a verified event only turns this app off for the person's
+// organisation or for everyone (ky_reason org_not_active) and there is somebody to pause. It
+// then makes u what the directory last said about them, at the event's revision: they keep
+// their role and addresses, so accepted mail is still stored and receiving can answer "later".
+// Any other reason, or none, is somebody's own access ending. So is a pause for somebody whose
+// access has ended already or was never set up. The subject lock is held.
+func (s *Server) pauseEvent(issuer, eventType string, u *sso.DirectoryUser, body []byte) (bool, error) {
+	var reason struct {
+		KyReason string `json:"ky_reason"`
+	}
+	if *u.Active || eventType == "user.deleted" || json.Unmarshal(body, &reason) != nil || reason.KyReason != sso.LogoutOrgNotActive {
+		return false, nil
+	}
+	existing, err := s.users.GetBySSOSubIssuer(issuer, u.ID)
+	if errors.Is(err, users.ErrNotFound) || errors.Is(err, users.ErrNativeAccountConflict) || err == nil && !existing.Active {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	d, known, err := s.ssoLifecycle.Directory(issuer, u.ID)
+	if err != nil || !known || !d.Active || d.Resource == nil {
+		return false, err
+	}
+	version := u.Meta.Version
+	*u = *d.Resource
+	u.Meta.Version = version
+	return true, nil
+}
+
+func (s *Server) pauseAccount(issuer, subject string) error {
+	u, err := s.users.GetBySSOSubIssuer(issuer, subject)
+	if err == nil {
+		_, err = s.users.SetPaused(u.ID, true)
+	}
+	if err != nil {
+		status, err := syncErrStatus(err, "failed to pause user")
+		return &syncRefusal{status, err}
+	}
+	s.logger.Info("account paused", "user_id", u.ID)
+	return nil
 }
 
 // provisionDirectoryUser creates a non-native account, the only kind an

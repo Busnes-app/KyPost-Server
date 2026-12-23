@@ -362,6 +362,21 @@ func writeTryLater(w http.ResponseWriter) {
 
 // writeUnavailable is the answer when the session or security state cannot be read: the
 // caller is not signed out, the service is.
+// writeSessionError answers currentUser's error. The session is kept either way.
+func writeSessionError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errPaused) {
+		writePaused(w)
+		return
+	}
+	writeUnavailable(w)
+}
+
+// writePaused is the answer to a paused person (users.User.Paused): the same code a phone
+// gets, with a sentence for people.
+func writePaused(w http.ResponseWriter) {
+	writeJSON(w, http.StatusForbidden, map[string]any{"code": "org_not_active", "error": brand.Name() + " is turned off for your organisation at the moment. Nothing was deleted; it works again once your administrator turns it back on."})
+}
+
 func writeUnavailable(w http.ResponseWriter) {
 	w.Header().Set("Retry-After", strconv.Itoa(int(sharedTimeout.Seconds())))
 	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"code": "unavailable", "error": brand.Name() + " is temporarily unavailable; you have not been signed out. Try again shortly."})

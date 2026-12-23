@@ -713,6 +713,9 @@ func (s *Server) mailFor(r *http.Request) (imapadapter.Client, error) {
 // account already configured through the web UI.
 func (s *Server) resolveMailAuthContext(r *http.Request) (AuthContext, error) {
 	ac, ok, err := s.currentUser(r)
+	if errors.Is(err, errPaused) {
+		return AuthContext{}, errMailOrgNotActive
+	}
 	if err != nil {
 		return AuthContext{}, fmt.Errorf("%w: %v", errSharedUnavailable, err)
 	}
