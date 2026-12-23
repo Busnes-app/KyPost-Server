@@ -5,12 +5,15 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/health"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
@@ -45,7 +48,6 @@ func TestPushNamesItsDevice(t *testing.T) {
 		{name: "explicit transport", data: mail, device: state.NativeDevice{Platform: "android", Transport: "FCM", PushToken: "token"}, named: true},
 		{name: "no data", device: android, named: true},
 		{name: "as long as it may be", data: filled(fcmMaxData - idBytes), device: android, named: true},
-		{name: "one byte longer", data: filled(fcmMaxData - idBytes + 1), device: android},
 		{name: "Apple", data: mail, device: state.NativeDevice{Platform: "ios", PushToken: "token"}},
 		{name: "UnifiedPush", data: mail, device: state.NativeDevice{Platform: "android", Transport: "unifiedpush",
 			P256DH: base64.RawURLEncoding.EncodeToString(uaPrivate.PublicKey().Bytes()), Auth: base64.RawURLEncoding.EncodeToString(auth)}},
@@ -130,5 +132,88 @@ func TestPushNamesItsDevice(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A push whose preview is more than FCM takes is shortened until it fits, and never goes without
+// its device ID: by the relay and direct.
+func TestPushIsShortenedForFCM(t *testing.T) {
+	t.Setenv("SECRET_DIR", t.TempDir())
+	const id = "7e4c1f0a-52b6-4a0e-9d57-0c9b7a1e2f33"
+	const sender = "\"Alice\" <alice@example.com>"
+	mail := func(messageID, subject string) map[string]string {
+		msg := imapadapter.Message{ID: messageID, Sender: sender, Subject: subject}
+		title, body := buildNativeNotificationText(msg, true)
+		return buildNativePushData(msg, []string{"Work", "Bills"}, title, body, true)
+	}
+	// The subject is in it three times: the longest that fits, and one more byte in one of them.
+	room := fcmMaxData - fcmDataSize(mail("INBOX:1", "")) - len(deviceField) - len(id)
+	room += len("You have a new email.") // an empty subject's body
+	fits := mail("INBOX:1", strings.Repeat("s", room/3))
+	fits["url"] += strings.Repeat("/", room%3)
+	over := maps.Clone(fits)
+	over["body"] += "s"
+	keywords := mail("INBOX:1", strings.Repeat("s", 1300))
+	keywords["Keywords"] = strings.Repeat("k", 500) + ",Work,and more"
+
+	for _, c := range []struct {
+		name  string
+		data  map[string]string
+		check func(data map[string]string) bool
+	}{
+		{"the longest that fits", fits, func(d map[string]string) bool { return fcmDataSize(d) == fcmMaxData && d["subject"] == fits["subject"] }},
+		{"one byte more", over, func(d map[string]string) bool { return len(d["subject"]) == 512 && d["senderName"] == sender }},
+		// 512 is inside a character in the first, and on its end in the second.
+		{"characters of three bytes", mail("INBOX:1", strings.Repeat("\u20ac", 500)), func(d map[string]string) bool { return d["emailSubject"] == strings.Repeat("\u20ac", 170) }},
+		{"characters of four bytes", mail("INBOX:1", strings.Repeat("\U0001F600", 400)), func(d map[string]string) bool { return d["emailSubject"] == strings.Repeat("\U0001F600", 128) }},
+		{"a subject that is no text", mail("INBOX:1", strings.Repeat("a\xff", 500)), func(d map[string]string) bool { return strings.HasPrefix(d["subject"], "a\uFFFDa\uFFFD") }},
+		{"whole keywords only", keywords, func(d map[string]string) bool { return d["Keywords"] == strings.Repeat("k", 500)+",Work" }},
+		{"little room", mail(strings.Repeat("m", 3600), strings.Repeat("s", 900)), func(d map[string]string) bool { return len(d["subject"]) == 64 && d["senderName"] == sender }},
+		{"no room for a preview", mail(strings.Repeat("m", 3990), "Hello"), func(d map[string]string) bool {
+			return maps.Equal(d, map[string]string{"messageId": strings.Repeat("m", 3990), "url": "/read", "deviceId": id})
+		}},
+		{"a sign-in request", map[string]string{"type": "mfa_challenge", "challengeId": "c1", "matchDigits": "42", "userAgent": strings.Repeat("u", 5000)}, func(d map[string]string) bool {
+			return d["type"] == "mfa_challenge" && d["challengeId"] == "c1" && d["matchDigits"] == "42" && len(d["userAgent"]) == 512
+		}},
+	} {
+		for _, direct := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, direct %v", c.name, direct), func(t *testing.T) {
+				var body []byte
+				server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { body, _ = io.ReadAll(r.Body) }))
+				t.Cleanup(server.Close)
+				relay, _ := renewTestSender(t, server.URL)
+				relay.client = server.Client()
+				dispatcher := &NativePushDispatcher{fcmSender: relay}
+				var google *fakeGoogle
+				if direct {
+					dispatcher.fcmDirect, google = newFakeFCM(t)
+				}
+				before := maps.Clone(c.data)
+				if err := dispatcher.Send(t.Context(), state.NativeDevice{DeviceID: id, Platform: "android", PushToken: "token"}, NativePushMessage{Data: c.data}); err != nil {
+					t.Fatal(err)
+				}
+				var sent struct {
+					Data map[string]string `json:"data"`
+				}
+				if direct {
+					var message struct {
+						Message json.RawMessage `json:"message"`
+					}
+					if err := json.Unmarshal(google.sendBodies[0], &message); err != nil {
+						t.Fatal(err)
+					}
+					body = message.Message
+				}
+				if err := json.Unmarshal(body, &sent); err != nil {
+					t.Fatalf("%v: %s", err, body)
+				}
+				if size := fcmDataSize(sent.Data); size > fcmMaxData || sent.Data["deviceId"] != id || !c.check(sent.Data) {
+					t.Errorf("%d bytes, sent %q", size, sent.Data)
+				}
+				if !maps.Equal(c.data, before) {
+					t.Error("the message itself was changed")
+				}
+			})
+		}
 	}
 }
