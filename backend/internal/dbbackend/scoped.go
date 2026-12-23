@@ -219,10 +219,10 @@ func ScopedTx(ctx context.Context, s Scope, o TxOptions, fn func(context.Context
 	if sel.err != nil {
 		return sel.err
 	}
-	if sel.url == "" {
+	if sel.tenant == "" {
 		return errors.New("dbbackend: scoped transactions need PostgreSQL")
 	}
-	return sharedTx(ctx, sel.url, func(c *pgx.Conn) (string, error) {
+	return sharedTx(ctx, sel.tenant, func(c *pgx.Conn) (string, error) {
 		// Signed only once a connection is held, so time spent waiting for the
 		// pool (up to pgdialect.PoolWait) never eats into the capability's TTL.
 		exp := time.Now().Add(CapabilityTTL).Unix()
@@ -239,10 +239,10 @@ func SystemTx(ctx context.Context, fn func(context.Context, pgx.Tx) error) error
 	if sel.err != nil {
 		return sel.err
 	}
-	if sel.url == "" {
+	if sel.tenant == "" {
 		return errors.New("dbbackend: system transactions need PostgreSQL")
 	}
-	return sharedTx(ctx, sel.url, func(*pgx.Conn) (string, error) {
+	return sharedTx(ctx, sel.tenant, func(*pgx.Conn) (string, error) {
 		return "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE", nil
 	}, fn)
 }
@@ -335,11 +335,11 @@ func BootstrapConn(ctx context.Context, fn func(context.Context, *pgx.Conn) erro
 	if sel.err != nil {
 		return sel.err
 	}
-	if sel.url == "" {
+	if sel.tenant == "" {
 		return errors.New("dbbackend: bootstrap transactions need PostgreSQL")
 	}
 	mu.Lock()
-	pool, err := sharedLocked(sel.url)
+	pool, err := sharedLocked(sel.tenant)
 	mu.Unlock()
 	if err != nil {
 		return err

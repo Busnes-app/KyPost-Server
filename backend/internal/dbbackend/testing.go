@@ -175,7 +175,7 @@ func SetURLForTest(t testing.TB, rawURL string) {
 		s := load()
 		old = &s
 	}
-	swap(&selection{url: rawURL})
+	swap(&selection{url: rawURL, tenant: rawURL})
 	t.Cleanup(func() {
 		swap(old)
 		if rawURL == old.url {
@@ -186,6 +186,25 @@ func SetURLForTest(t testing.TB, rawURL string) {
 		p := pools[rawURL]
 		keyHoldSlots.Delete(pools[rawURL])
 		delete(pools, rawURL)
+		mu.Unlock()
+		if p != nil {
+			p.Close()
+		}
+	})
+}
+
+// SetURLsForTest is SetURLForTest with the shared_v2 layout's two roles: the stores' handles
+// as system and scoped transactions as tenant.
+func SetURLsForTest(t testing.TB, system, tenant string) {
+	t.Helper()
+	SetURLForTest(t, system)
+	mu.Lock()
+	selected.tenant = tenant
+	mu.Unlock()
+	t.Cleanup(func() {
+		mu.Lock()
+		p := pools[tenant]
+		delete(pools, tenant)
 		mu.Unlock()
 		if p != nil {
 			p.Close()
@@ -223,7 +242,7 @@ func BubblePoolForTest(t *testing.T) {
 	own := u.String()
 	mu.Lock()
 	old, oldCatalog, oldReady := selected, catalog, ready
-	selected, catalog, ready = &selection{url: own}, nil, false
+	selected, catalog, ready = &selection{url: own, tenant: own}, nil, false
 	sweptURLs[own] = true // same database: the outer URL's sweep already ran
 	mu.Unlock()
 	t.Cleanup(func() {

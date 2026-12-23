@@ -40,7 +40,7 @@ func pgAdmitSlots() (*dbbackend.Slots, error) {
 	if s := pgAdmitSlotPool.byDSN[key]; s != nil {
 		return s, nil
 	}
-	size, err := dbbackend.PoolSize()
+	size, err := dbbackend.StorePoolSize()
 	if err != nil {
 		return nil, err
 	}

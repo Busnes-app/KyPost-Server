@@ -29,6 +29,10 @@ import (
 const (
 	EnvURL     = "KYPOST_DATABASE_URL"
 	EnvURLFile = "KYPOST_DATABASE_URL_FILE"
+	// EnvSystemURL is the same database as kypost_system (sharedv2/system_areas.txt), beside
+	// EnvURL as kypost. Only the shared_v2 layout has the two roles.
+	EnvSystemURL     = "KYPOST_SYSTEM_DATABASE_URL"
+	EnvSystemURLFile = "KYPOST_SYSTEM_DATABASE_URL_FILE"
 	// EnvTestURL puts a test binary's stores on Postgres; it is ignored outside tests.
 	EnvTestURL = "KYPOST_TEST_DATABASE_URL"
 	// EnvTestSkipStaleSweep skips the startup stale-schema sweep in child test helpers
@@ -37,16 +41,23 @@ const (
 )
 
 var (
-	ErrBoth    = errors.New("set KYPOST_DATABASE_URL or KYPOST_DATABASE_URL_FILE, not both")
-	ErrURLFile = errors.New("KYPOST_DATABASE_URL_FILE cannot be read or is empty")
+	ErrBoth    = errors.New("set a database URL or its _FILE, not both (KYPOST_DATABASE_URL, KYPOST_SYSTEM_DATABASE_URL)")
+	ErrURLFile = errors.New("a database URL's file (KYPOST_DATABASE_URL_FILE, KYPOST_SYSTEM_DATABASE_URL_FILE) cannot be read or is empty")
+	// ErrRoles refuses connections that are not the layout's.
+	ErrRoles = errors.New("the shared_v2 layout needs KYPOST_DATABASE_URL as the role kypost and KYPOST_SYSTEM_DATABASE_URL as kypost_system, both on the same database; today's layout has no second URL")
 	// ErrNotFound is a missing database on Postgres; it is an os.ErrNotExist, as a
 	// missing file is.
 	ErrNotFound = fmt.Errorf("database not found in the Postgres catalog: %w", os.ErrNotExist)
 )
 
+// A process on the shared_v2 layout has two pools. The database, not the code, keeps them
+// apart: a store's own handle (Open, Pool) runs as kypost_system, which has no right on mail
+// and mailbox state, and a scoped transaction as kypost, which sees no tenant's row without
+// its capability. So a query on the wrong one is refused or finds nothing.
 type selection struct {
-	url string // "" is SQLite
-	err error  // a Postgres configuration that cannot be used; never falls back to SQLite
+	url    string // the stores' handles, the catalog and the locks; "" is SQLite
+	tenant string // ScopedTx, SystemTx and BootstrapConn; url itself on today's layout
+	err    error  // a Postgres configuration that cannot be used; never falls back to SQLite
 }
 
 var (
@@ -70,30 +81,46 @@ func current() selection {
 }
 
 func load() selection {
-	raw, file := os.Getenv(EnvURL), os.Getenv(EnvURLFile)
+	raw, err := readURL(EnvURL, EnvURLFile)
+	if raw == "" && err == nil && testHook() {
+		raw = os.Getenv(EnvTestURL)
+	}
+	system, systemErr := readURL(EnvSystemURL, EnvSystemURLFile)
+	if err == nil {
+		err = systemErr
+	}
+	if system == "" {
+		return selection{url: raw, tenant: raw, err: err}
+	}
+	if raw == "" && err == nil {
+		err = ErrRoles
+	}
+	return selection{url: system, tenant: raw, err: err}
+}
+
+func readURL(env, fileEnv string) (string, error) {
+	raw, file := os.Getenv(env), os.Getenv(fileEnv)
 	switch {
 	case raw != "" && file != "":
-		return selection{err: ErrBoth}
+		return "", ErrBoth
 	case file != "":
 		b, err := os.ReadFile(file)
 		raw = strings.TrimSpace(string(b))
 		if err != nil || raw == "" {
-			return selection{err: ErrURLFile}
+			return "", ErrURLFile
 		}
-	case raw == "" && testHook():
-		raw = os.Getenv(EnvTestURL)
 	}
 	if raw == "" {
-		return selection{}
+		return "", nil
 	}
 	// A URL, not a keyword DSN: the stores set search_path in its query.
 	if u, err := url.Parse(raw); err != nil || u.Scheme != "postgres" && u.Scheme != "postgresql" {
-		return selection{url: raw, err: pgdialect.ErrBadURL}
+		return raw, pgdialect.ErrBadURL
 	}
 	if _, err := pgdialect.Config(raw); err != nil {
-		return selection{url: raw, err: pgdialect.ErrBadURL}
+		return raw, pgdialect.ErrBadURL
 	}
-	return selection{url: raw}
+	return raw, nil
 }
 
 // Postgres reports whether the stores run on Postgres. A configuration error still
@@ -167,7 +194,10 @@ func root(ctx context.Context) (*sql.DB, error) {
 	if served = errors.Is(err, ErrSharedLayout) && release != ""; served {
 		err = checkRelease(ctx, catalog, release)
 	}
-	if errors.Is(err, ErrSharedLayout) || errors.Is(err, ErrNotProvisioned) {
+	if err == nil {
+		err = checkRolesLocked(ctx, catalog, s)
+	}
+	if errors.Is(err, ErrSharedLayout) || errors.Is(err, ErrNotProvisioned) || errors.Is(err, ErrRoles) {
 		return nil, fmt.Errorf("Postgres at %s: %w", where, err)
 	} else if err != nil {
 		return nil, fmt.Errorf("Postgres at %s: %w", where, scrub(err, s.url))
@@ -311,6 +341,34 @@ func checkRelease(ctx context.Context, db *sql.DB, definitions string) error {
 	}
 	if !known {
 		return ErrNotProvisioned
+	}
+	return nil
+}
+
+// checkRolesLocked refuses two URLs on today's layout, and on shared_v2 anything but
+// kypost_system for the stores and kypost for the tenants, on one database. Swapped or equal
+// roles would fail closed too, but only query by query.
+func checkRolesLocked(ctx context.Context, stores *sql.DB, s selection) error {
+	if !served {
+		if s.tenant != s.url {
+			return ErrRoles
+		}
+		return nil
+	}
+	const who = `SELECT session_user::text, current_database() || ' ' || pg_postmaster_start_time()`
+	var system, tenant, at, tenantAt string
+	if err := stores.QueryRowContext(ctx, who).Scan(&system, &at); err != nil {
+		return err
+	}
+	p, err := sharedLocked(s.tenant)
+	if err != nil {
+		return err
+	}
+	if err := p.QueryRow(ctx, who).Scan(&tenant, &tenantAt); err != nil {
+		return scrub(err, s.tenant)
+	}
+	if system != "kypost_system" || tenant != "kypost" || at != tenantAt {
+		return fmt.Errorf("%w (the stores connect as %s, the tenants as %s, the same database: %t)", ErrRoles, system, tenant, at == tenantAt)
 	}
 	return nil
 }

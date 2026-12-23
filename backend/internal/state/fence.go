@@ -53,7 +53,7 @@ func fenceSlots() (*dbbackend.Slots, error) {
 	fencePools.Lock()
 	defer fencePools.Unlock()
 	if fencePools.slots == nil {
-		size, err := dbbackend.PoolSize()
+		size, err := dbbackend.StorePoolSize()
 		if err != nil {
 			return nil, err
 		}
