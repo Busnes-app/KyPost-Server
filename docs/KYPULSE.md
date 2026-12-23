@@ -40,7 +40,7 @@ and is answered by the event ID's claim (below); any other failure is 401
 `{"error":"Bad signature","code":"bad_signature"}`. The event ID is stable across
 KyPulse's retries of one alert: `kypulse-alert-<KyPulse event id>`, or
 `kypulse-test-<random>` for a test. KyPost claims an event ID
-for a day before it sends. A retry is `duplicate` only when the first request was handed over:
+before it sends, for a day and for as long as its message may still be delivered. A retry is `duplicate` only when the first request was handed over:
 the relay took it, or the outbox holds it and finishes it. If it wasn't, the retry sends. If it
 may have gone out and KyPost can't tell, the retry is refused with `not_confirmed` and nothing
 is sent again.

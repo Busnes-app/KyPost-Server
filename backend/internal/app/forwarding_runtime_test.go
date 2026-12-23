@@ -17,6 +17,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -54,7 +55,7 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 		{"redirect-edit-cancels-before-dispatch", 0, ingress.ScanClean, false, false, true, 0, true, "only"},
 		{"final-junk-prevents-redirect", 0, ingress.ScanClean, false, false, false, 0, true, "junk"},
 		{"attempt-without-an-answer-is-sent", 1, ingress.ScanClean, true, true, false, 250, true, ""},
-		{"authority-lost-gives-the-attempt-back", 2, ingress.ScanClean, true, false, false, 0, true, ""},
+		{"unsettled-attempt-is-given-back", 2, ingress.ScanClean, true, false, false, 0, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var after func(string, int32)
@@ -202,23 +203,19 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 				after("INSERT INTO forward_attempts", tc.cuts)
 			}
 			if tc.cuts > 1 {
-				k, from := jobs[0], "attempt@return.example.test"
-				payload := profile.key("payload")
-				if err := r.withForwardRules(ctx, u.ID, nil, func(policy, _ string) error {
-					k.Policy = policy
-					return r.life.WithNativeForwardingAccess(ctx, r.stateDir, r.configDir, sso.NewStore(r.configDir), r.domains, r.accounts, u.ID, target, func(ctx context.Context, stamp string) error {
-						_, err := r.holding.BeginForwardAttempt(ctx, k, stamp, from, payload[:])
-						return err
-					})
-				}); err != nil {
-					t.Fatal(err)
+				// Nobody can say in time whether the attempt is stored. It is, and nothing was sent:
+				// it is given back, doesn't count, and is due again. Its own answer may get lost too.
+				defer pgdialect.SettleWaitForTest(time.Nanosecond)()
+				defer dbbackend.OweEveryForTest(20 * time.Millisecond)()
+				if err := r.dispatchForwards(ctx); err == nil || cut() != tc.cuts || len(observed) != 0 {
+					t.Fatal(err, cut(), len(observed))
 				}
-				// Not sent, and not taken for sent: it waits for its next attempt.
-				if err := r.giveBackForward(k, from); err != nil || cut() != tc.cuts {
-					t.Fatal(err, cut())
-				}
-				if got, err := r.holding.ForwardOutcomes(ctx, u.ID); err != nil || got.Relayed != 0 || got.Uncertain != 0 || got.Pending != 1 {
+				got, err := r.holding.ForwardOutcomes(ctx, u.ID)
+				if err != nil || got.Relayed != 0 || got.Uncertain != 0 || got.Pending != 1 {
 					t.Fatalf("%+v %v", got, err)
+				}
+				if jobs, err := r.holding.ReadyForwardAttempts(ctx); err != nil || len(jobs) != 1 {
+					t.Fatal("not due again", jobs, err)
 				}
 				return
 			}

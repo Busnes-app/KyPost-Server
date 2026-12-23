@@ -176,13 +176,13 @@ func (s *Server) sendKyPulseAlert(ctx context.Context, eventID string, body []by
 	if err != nil {
 		return errUnavailable
 	}
-	claim := state.SealedSend{MessageID: state.KyPulseClaim(u.ID, eventID), UserID: u.ID, Mailbox: out.mailbox, Job: id, ExpiresAt: time.Now().Add(24 * time.Hour).Unix()}
+	claim := state.SealedSend{MessageID: state.KyPulseClaim(u.ID, eventID), UserID: u.ID, Mailbox: out.mailbox, Job: id, ExpiresAt: time.Now().Add(kypulseClaimFor).Unix()}
 	if claim.Job, f = s.claimSend(ctx, claim); f != nil {
 		return f
 	}
 	out.job = claim.Job
 	f = s.admitKyPulseAlert(ctx, u, out, eventID, recipients, req.Subject, req.Text)
-	s.endClaim(ctx, claim, f)
+	s.endClaim(claim, f)
 	return f
 }
 

@@ -32,7 +32,7 @@ import (
 // starting replica and a writer wait for each other; so the index for PruneMarks is part of the
 // table, not a CREATE INDEX of its own, which locks the table even when there is nothing to do.
 const MarkDDL = `CREATE TABLE IF NOT EXISTS kypost_catalog.commit_marks (
- id UUID PRIMARY KEY, created TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (created, id));`
+ id UUID PRIMARY KEY, created TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(), UNIQUE (created, id));`
 
 const leaveMark = `INSERT INTO kypost_catalog.commit_marks (id) VALUES ($1::text::uuid)`
 
@@ -46,6 +46,25 @@ func NewMark() string {
 // MarkSQL is leaveMark with a NewMark in its text, for a simple-protocol BEGIN.
 func MarkSQL(mark string) string { return strings.Replace(leaveMark, "$1", "'"+mark+"'", 1) }
 
+// markFresh is how old a mark may be at its COMMIT, far below the hour PruneMarks leaves it.
+// A transaction that has run longer leaves a new one (stale): the first could be deleted between
+// the commit and the question. A var for tests.
+var markFresh = 20 * time.Minute
+
+// stale reports whether a transaction that left its mark at left needs a new one to commit.
+func stale(left time.Time) bool { return time.Since(left) > markFresh }
+
+// CommitMarked commits tx, begun at began with mark, and returns the mark to settle with.
+func CommitMarked(ctx context.Context, tx pgx.Tx, mark string, began time.Time) (string, error) {
+	if mark != "" && stale(began) {
+		mark = NewMark()
+		if _, err := tx.Exec(ctx, leaveMark, mark); err != nil {
+			return "", err // no COMMIT was sent, so there is nothing to ask
+		}
+	}
+	return mark, tx.Commit(ctx)
+}
+
 type settledKey struct{}
 
 // Settled is for the context of one BeginTx or one standalone write: its commit reports an error
@@ -56,32 +75,55 @@ func Settled(ctx context.Context) context.Context { return context.WithValue(ctx
 func settled(ctx context.Context) bool { return ctx.Value(settledKey{}) == true }
 
 // settleWait bounds how long Settle asks: a failover or a PgBouncer restart is usually over by
-// then, and an SMTP sender still waits.
-const settleWait = 10 * time.Second
+// then, and an SMTP sender still waits. A var for tests.
+var settleWait = 10 * time.Second
 
 // Settle finds out what became of the transaction that left mark and whose COMMIT returned err:
 // nil if it was carried out, else err. After err the outcome can still be unknown, so nothing
-// the write names may be deleted.
+// the write names may be deleted. An error that asking again can't change ends it at once.
 func Settle(pool *pgxpool.Pool, err error, mark string) error {
 	if err == nil || mark == "" {
 		return err
 	}
+	// Not the caller's context: its end may be why the commit failed.
 	stored := false
-	if askErr := Ask(func(ctx context.Context) (err error) { stored, err = markStored(ctx, pool, mark); return err }); askErr == nil && stored {
+	askErr := Ask(func(ctx context.Context) (err error) { stored, err = markStored(ctx, pool, mark); return err })
+	switch {
+	case askErr != nil:
+		return &Unsettled{Err: err, Mark: mark, pool: pool}
+	case stored:
 		return nil
 	}
 	return err
 }
 
-// Ask repeats ask until it returns nil, for as long as Settle waits for a database that is away.
+// Unsettled is a COMMIT's error Err after which nobody could say in time whether it was carried
+// out.
+type Unsettled struct {
+	Err  error
+	Mark string
+	pool *pgxpool.Pool
+}
+
+func (u *Unsettled) Error() string { return u.Err.Error() }
+func (u *Unsettled) Unwrap() error { return u.Err }
+
+// Stored asks again. It is no once ConsumeMark took the mark.
+func (u *Unsettled) Stored(ctx context.Context) (bool, error) { return markStored(ctx, u.pool, u.Mark) }
+
+// ConsumeMark deletes mark $1. In the transaction that undoes the marked one, it makes that
+// happen once: whoever deletes no row must change nothing.
+const ConsumeMark = `DELETE FROM kypost_catalog.commit_marks WHERE id = $1::text::uuid`
+
+// Ask repeats ask for up to settleWait until it returns nil, or an error that asking again can't
+// change.
 func Ask(ask func(context.Context) error) error {
-	// Not the caller's context: its end may be why the commit failed.
 	ctx, cancel := context.WithTimeout(context.Background(), settleWait)
 	defer cancel()
 	for {
 		err := ask(ctx)
-		if err == nil {
-			return nil
+		if err == nil || permanent(err) {
+			return err
 		}
 		select {
 		case <-ctx.Done():
@@ -89,6 +131,12 @@ func Ask(ask func(context.Context) error) error {
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
+}
+
+// permanent reports a server's error that is the same every time: a missing object or right.
+func permanent(err error) bool {
+	pg := (*pgconn.PgError)(nil)
+	return errors.As(err, &pg) && (strings.HasPrefix(pg.Code, "42") || strings.HasPrefix(pg.Code, "3F"))
 }
 
 // markStored leaves the same mark itself and rolls back. PostgreSQL lets that wait for a
@@ -136,4 +184,18 @@ func (c *conn) settle(err error, mark string) error {
 		c.inner = nil
 	}
 	return Settle(c.c.pool, err, mark)
+}
+
+// MarkFreshForTest sets markFresh until the returned func is called.
+func MarkFreshForTest(d time.Duration) (restore func()) {
+	old := markFresh
+	markFresh = d
+	return func() { markFresh = old }
+}
+
+// SettleWaitForTest sets settleWait until the returned func is called.
+func SettleWaitForTest(d time.Duration) (restore func()) {
+	old := settleWait
+	settleWait = d
+	return func() { settleWait = old }
 }

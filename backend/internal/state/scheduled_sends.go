@@ -112,7 +112,34 @@ func (s *Store) ClaimScheduledSend(ctx context.Context, now int64, claimant stri
 	if errors.Is(err, sql.ErrNoRows) {
 		return ScheduledSend{}, false, nil
 	}
+	s.releaseScheduled(err, r.ID, ScheduledSending, ScheduledWaiting)
 	return r, err == nil, err
+}
+
+// releaseScheduled moves row id from "from" back to "to" when the commit of its claim failed with
+// err and may be stored: nothing was done under it. The claimant names the process, not the claim,
+// so the claim's mark makes sure that a later one is never touched.
+func (s *Store) releaseScheduled(err error, id, from, to string) {
+	var unsettled *pgdialect.Unsettled
+	if !errors.As(err, &unsettled) {
+		return
+	}
+	dbbackend.Owe(func(ctx context.Context) error {
+		if stored, err := unsettled.Stored(ctx); err != nil || !stored {
+			return err
+		}
+		return s.txContext(ctx, func(tx *sql.Tx) error {
+			res, err := tx.ExecContext(ctx, pgdialect.ConsumeMark, unsettled.Mark)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil || n == 0 {
+				return err // given back before, and that answer was lost
+			}
+			_, err = tx.ExecContext(ctx, `UPDATE scheduled_sends SET status=? WHERE id=? AND status=?`, to, id, from)
+			return err
+		})
+	})
 }
 
 // DelayScheduledSend anchors relative retry/draft delays to the committing
@@ -145,6 +172,7 @@ func (s *Store) moveScheduledSend(ctx context.Context, id, from, to, reason, nex
 func (s *Store) ClaimScheduledReturn(ctx context.Context, id, claimant string) (bool, error) {
 	res, err := s.db.ExecContext(pgdialect.Settled(ctx), `UPDATE scheduled_sends SET status='drafting', claimant=? WHERE id=? AND status='returning'`, claimant, id)
 	if err != nil {
+		s.releaseScheduled(err, id, ScheduledDrafting, ScheduledReturning)
 		return false, err
 	}
 	n, err := res.RowsAffected()
