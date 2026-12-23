@@ -334,5 +334,15 @@ func TestMemberEncryptionModes(t *testing.T) {
 		if strings.Contains(logs, b) || strings.Contains(logs, fx.b.ID) {
 			t.Errorf("%q: the log names the recipient: %s", mode, logs)
 		}
+		// A KyCalendar that doesn't know the refusal yet loses no invitation while the mode is report.
+		for _, method := range []string{"REQUEST", "CANCEL", "REPLY"} {
+			before := fx.pending()
+			wire := mailmsg.Message{From: fx.from, To: []string{b}, Subject: "s", Body: "b", Calendar: []byte("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"), CalendarMethod: method}.Build()
+			f := fx.srv.sendNativeITIP(t.Context(), "kycalendar", must1(fx.srv.users.Get(fx.a.ID)), fx.a.ID, fx.from, []string{b}, wire, wire)
+			refused := f != nil && f.code == "encryption_required"
+			if refused == sent || slices.Equal(fx.pending(), before) == sent || !strings.Contains(fx.logs.take(), "member encryption") {
+				t.Errorf("%q: %s from KyCalendar: %+v", mode, method, f)
+			}
+		}
 	}
 }
