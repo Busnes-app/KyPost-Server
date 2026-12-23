@@ -29,8 +29,9 @@ const (
 // own disk. The volume-free test allows these and nothing else.
 var HostFiles = []string{"state/imports/*/upload-*", "state/mail-bulk.json", "state/recovery.pub", "state/recovery-pin.generation"}
 
-// Targets is every file store by the name the code spells it with. A TargetFile entry says
-// why it still lives on the host's disk; each one keeps table mode from starting.
+// Targets is every file store by the name the code spells it with; "*" stands for an ID in
+// it. A TargetFile entry says why it still lives on the host's disk; each one keeps table
+// mode from starting.
 var Targets = map[string]Target{
 	"users.json": TargetDatabase, "admin.env": TargetAbsent, "first-run-password.txt": TargetAbsent,
 	"config.yaml": TargetDocuments, "mail-defaults.json": TargetDocuments, "sso.json": TargetDocuments,
@@ -42,7 +43,7 @@ var Targets = map[string]Target{
 	"imap-config.json": TargetDocuments, "tuning.md": TargetDocuments, "carddav-auth.json": TargetDocuments, "carddav-client.json": TargetDocuments,
 	"contacts.json": TargetDocuments, "groups.json": TargetDocuments, "rules.json": TargetDocuments, "send_as_aliases.json": TargetDocuments,
 	"pgp-discovery.json": TargetDocuments, "pgp-discovery-suppressions.json": TargetDocuments,
-	"kycalendar-invitations.json": TargetDocuments, "kycalendar-flags.json": TargetDocuments, "kycalendar-deferred.json": TargetDocuments, "incoming-encryption.json": TargetDocuments,
+	"kycalendar-invitations.json": TargetDocuments, "kycalendar-flags.json": TargetDocuments, "kycalendar-deferred.json": TargetDocuments, "incoming-encryption.json": TargetDocuments, "sealed-backlog-*.json": TargetDocuments,
 	"mailcache.json": TargetDocuments, "native-mailbox.json": TargetDocuments, "outbox-idle": TargetAbsent,
 	"pickup": TargetDocuments, "imports": TargetHost, "contact-photos": TargetDocuments,
 	"native-restore-hold.json": TargetDocuments, "native-restore-qualification.json": TargetDocuments,

@@ -53,10 +53,29 @@ type NativePushMessage struct {
 	// It is never sent.
 	Org string
 	// Since marks a repeat (state.PullNotification.Since), and Keep, when set,
-	// is asked before each device after the first: false stops the fanout and
+	// is asked before each device and each request: false stops the fanout and
 	// leaves the rest open. Neither is sent.
 	Since time.Time
 	Keep  func() bool
+	// still is Keep and the device's own row, set by SendNativePushToDevices.
+	still func() error
+}
+
+// Why a request to a device is not made; none is a failure of the relay, nor retried.
+var (
+	errPushStopped = errors.New("notifying stopped")
+	errPushGone    = errors.New("the device is no longer paired")
+	errPushUnknown = errors.New("cannot tell whether the device is still paired")
+)
+
+// mayStill says whether the message may still go to its device. Every sender asks right
+// before each request, the repeated ones included: a failed attempt, a new relay key or a
+// new access token can take many seconds.
+func (m NativePushMessage) mayStill() error {
+	if m.still == nil {
+		return nil
+	}
+	return m.still()
 }
 
 // RelaySender forwards native push requests to the central Cloudflare Worker
@@ -427,6 +446,9 @@ func (s *UnifiedPushSender) Send(ctx context.Context, device state.NativeDevice,
 		return fmt.Errorf("failed to marshal payload: %w", err)
 	}
 
+	if err := message.mayStill(); err != nil {
+		return err
+	}
 	return s.sendEncrypted(ctx, endpointURL, device, body)
 }
 
@@ -677,6 +699,9 @@ func (s *RelaySender) Send(ctx context.Context, device state.NativeDevice, messa
 		return err
 	}
 
+	if err := message.mayStill(); err != nil {
+		return err
+	}
 	code, trimmed, header, err := s.post(ctx, apiKey, body)
 	if err != nil {
 		return err
@@ -685,6 +710,9 @@ func (s *RelaySender) Send(ctx context.Context, device state.NativeDevice, messa
 		renewed, rerr := s.renewKey(apiKey)
 		if rerr != nil {
 			return &relayStatusError{Code: code, Body: trimmed, RetryAfter: parseRetryAfter(header), err: fmt.Errorf("push relay send failed: status=%d response=%s; re-registration: %w", code, trimmed, rerr)}
+		}
+		if err := message.mayStill(); err != nil {
+			return err
 		}
 		if code, trimmed, header, err = s.post(ctx, renewed, body); err != nil {
 			return err
