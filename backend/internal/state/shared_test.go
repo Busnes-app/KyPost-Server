@@ -355,7 +355,9 @@ func TestSharedStateDevices(t *testing.T) {
 		hash string
 		left bool
 	}{{"other", true}, {"h3", false}} {
-		must(t, a.RemoveNativeDeviceWithSecret("dev3", step.hash))
+		if removed, err := a.RemoveNativeDeviceWithSecret("dev3", step.hash); err != nil || removed == step.left {
+			t.Fatalf("removing dev3 with %s: %v, %v", step.hash, removed, err)
+		}
 		if _, ok, err := a.GetNativeDevice("dev3"); err != nil || ok != step.left {
 			t.Fatalf("dev3 after removing it with %s: %v, %v", step.hash, ok, err)
 		}

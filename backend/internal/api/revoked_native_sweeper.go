@@ -41,7 +41,7 @@ func (s *Server) releaseGoneDevices(ctx context.Context, tombstones *state.Store
 	for _, rec := range kept {
 		there, err := s.removedDeviceRowThere(rec)
 		if err == nil && !there {
-			err = tombstones.ReleaseGoneNativeDevice(ctx, rec)
+			err = tombstones.ReleaseRevokedNativeDevice(ctx, rec.DeviceID, rec.SecretHash)
 		}
 		if err != nil { // it stays and is looked at next time; the others go on
 			failed++

@@ -998,7 +998,7 @@ func (s *Server) removeRevokedNativeDevice(ctx context.Context, store *state.Sto
 	if dev.DeviceID != "" && dev.SecretHash != "" {
 		if flowStore := s.nativeFlowStore(); flowStore != nil {
 			// Best effort: a failed release only leaves the tombstone protected.
-			if rerr := flowStore.ReleaseRevokedNativeDevice(ctx, dev.DeviceID); rerr != nil {
+			if rerr := flowStore.ReleaseRevokedNativeDevice(ctx, dev.DeviceID, dev.SecretHash); rerr != nil {
 				s.logger.Error("release revoked native device failed", "error", rerr.Error())
 			}
 		}

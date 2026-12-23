@@ -204,9 +204,10 @@ func evictOldestRevoked(ctx context.Context, tx *sql.Tx, userID string, limit in
 }
 
 // ReleaseRevokedNativeDevice clears RowLive once the device row is confirmed deleted,
-// making the tombstone subject to the quota.
-func (s *Store) ReleaseRevokedNativeDevice(ctx context.Context, deviceID string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE revoked_native_devices SET row_live = 0 WHERE device_id = ?`, deviceID)
+// making the tombstone subject to the quota. Only the one of that row: a tombstone written
+// since, for the same ID paired and removed again, has another secret and stays.
+func (s *Store) ReleaseRevokedNativeDevice(ctx context.Context, deviceID, secretHash string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE revoked_native_devices SET row_live = 0 WHERE device_id = ? AND secret_hash = ?`, deviceID, secretHash)
 	return err
 }
 
@@ -226,13 +227,6 @@ func (s *Store) RowLiveRevokedNativeDevices(ctx context.Context) ([]RevokedNativ
 		out = append(out, rec)
 	}
 	return out, rows.Err()
-}
-
-// ReleaseGoneNativeDevice is ReleaseRevokedNativeDevice for the tombstone as it was listed:
-// one written since, for the same ID paired and removed again, stays.
-func (s *Store) ReleaseGoneNativeDevice(ctx context.Context, rec RevokedNativeDevice) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE revoked_native_devices SET row_live = 0 WHERE device_id = ? AND secret_hash = ?`, rec.DeviceID, rec.SecretHash)
-	return err
 }
 
 // PruneExpiredRevokedNativeDevices deletes tombstones past their retention window, so the

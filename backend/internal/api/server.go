@@ -126,6 +126,8 @@ type Server struct {
 	// Native sign-on holds it from its account recheck through the subscriber
 	// read, so revocation lands wholly before (refused) or after (id rotated).
 	pairingMu sync.Mutex
+	// pairingHolds is holdUserPairing's lock in memory mode.
+	pairingHolds userHolds
 	// pendingDevices holds devices awaiting approval, keyed by device id;
 	// guarded by pairingMu. See native_pending.go.
 	pendingDevices map[string]*pendingDevice

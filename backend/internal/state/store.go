@@ -1190,7 +1190,8 @@ func (s *Store) pullAfter(after int64) (int64, []pullRow, error) {
 // ---- web push subscriptions ------------------------------------------------
 
 // subscriptionsWithoutSignInEnd is when a hosted subscription from before sign-ins were
-// stored ends. A visit until then gives it one.
+// stored ends. A visit until then gives it one, and every subscription stored since has one
+// (api.storeSessionSubscription), so only a browser not used until then loses its own.
 var subscriptionsWithoutSignInEnd = time.Date(2027, time.January, 25, 0, 0, 0, 0, time.UTC)
 
 // LiveNotificationSubscriptions lists the subscriptions that may be sent to. In hosted
@@ -1780,10 +1781,10 @@ func (s *Store) RemoveNativeDevice(deviceID string) (bool, error) {
 
 // RemoveNativeDeviceWithSecret is RemoveNativeDevice only while deviceID still has that
 // secret: paired again since, it stays.
-func (s *Store) RemoveNativeDeviceWithSecret(deviceID, secretHash string) error {
-	_, err := s.run(`DELETE FROM native_devices WHERE device_id = ? AND secret_hash = ?`,
+func (s *Store) RemoveNativeDeviceWithSecret(deviceID, secretHash string) (removed bool, err error) {
+	n, err := s.run(`DELETE FROM native_devices WHERE device_id = ? AND secret_hash = ?`,
 		sharedRemoveDevice+` AND secret_hash = $4`, deviceID, secretHash)
-	return err
+	return n > 0, err
 }
 
 // enrollmentState is the enrollment half of an existing device row, read before

@@ -967,8 +967,6 @@ func (s *Server) signOutSession(ctx context.Context, token string) error {
 		return err
 	}
 	if known {
-		s.pairingMu.Lock()
-		defer s.pairingMu.Unlock()
 		release, err := s.holdUserPairing(ctx, sess.UserID)
 		if err != nil {
 			return err
@@ -985,8 +983,6 @@ func (s *Server) signOutSession(ctx context.Context, token string) error {
 // endOtherSubscriptions removes every push subscription of userID that keepToken's session did
 // not store, after the other sessions were ended: a stolen one must not go on hearing of mail.
 func (s *Server) endOtherSubscriptions(ctx context.Context, userID, keepToken string) error {
-	s.pairingMu.Lock()
-	defer s.pairingMu.Unlock()
 	release, err := s.holdUserPairing(ctx, userID)
 	if err != nil {
 		return err
