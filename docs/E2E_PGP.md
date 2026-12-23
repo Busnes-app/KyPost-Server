@@ -1628,8 +1628,11 @@ refusals still apply. The route cannot retire v4 or overwrite an installed v6 ke
 Bootstrap adds `publicKeyV6`, `fingerprintV6`, and boolean `v6Ready`. Readiness is
 computed from all paired devices on each use, requiring `openpgp` v6+rfc9980 and
 confirmed X-Wing delivery of the current complete ring. For a hosted account it
-leaves out phones past their end time (`state.HostedNativeDeviceBounds`): those are
-refused until they sign in again. Self-hosted phones always count. No-device accounts are
+counts only phones that can currently be used, leaving out those an hour or more past
+their end time (`state.HostedNativeDeviceBounds`): they are refused until they sign in
+again. A phone that signs in again with an app too old for v6 cannot open mail
+encrypted to v6 meanwhile. It must update the app and set up encrypted mail once
+more, and can then read all of it. Self-hosted phones always count. No-device accounts are
 ready; failed state reads are never readiness. A v6 certificate that is expired,
 revoked or cannot encrypt now is never ready. Until ready, incoming encryption,
 Sent, drafts and autosaves use v4. The browser validates its unlocked ring against

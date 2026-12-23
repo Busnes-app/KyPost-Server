@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// A hosted phone past its end time is refused everywhere, so it must not hold the account
+// A hosted phone past its end time (and a margin for clocks) is refused everywhere, so it must not hold the account
 // on the older key. Whether it once confirmed makes no difference, and signing in again
 // makes it count again. Self-hosted phones have no end time and always count.
 func TestPGPV6ReadySkipsExpiredHostedPhones(t *testing.T) {
@@ -28,19 +28,27 @@ func TestPGPV6ReadySkipsExpiredHostedPhones(t *testing.T) {
 			t.Fatal(ok, err)
 		}
 	}
+	// A live hosted phone always carries the sign-in it came from.
+	signedIn := func(d NativeDevice, ago time.Duration) NativeDevice {
+		d.SSOSubject, d.SSOIssuedAt = "sub", at(-ago)
+		return d
+	}
 	for name, tc := range map[string]struct {
 		phone            NativeDevice
 		confirmed        uint64 // generation, 0 for never
 		hosted, selfHost bool   // wanted answer in each mode
 	}{
-		"expired, never confirmed":  {NativeDevice{ExpiresAt: at(-1), HardExpiresAt: at(day)}, 0, true, false},
-		"expired, confirmed before": {NativeDevice{ExpiresAt: at(-1), HardExpiresAt: at(day)}, 1, true, false},
-		"past the hard limit":       {NativeDevice{ExpiresAt: at(day), HardExpiresAt: at(-1)}, 0, true, false},
-		"live, never confirmed":     {NativeDevice{ExpiresAt: at(day), HardExpiresAt: at(2 * day)}, 0, false, false},
-		"live, confirmed before":    {NativeDevice{ExpiresAt: at(day), HardExpiresAt: at(2 * day)}, 1, false, false},
-		"live, confirmed":           {NativeDevice{ExpiresAt: at(day), HardExpiresAt: at(2 * day)}, 2, true, true},
-		"no end time, long unused":  {NativeDevice{RegisteredAt: stamp(-31 * day)}, 0, true, false},
-		"no end time, just paired":  {NativeDevice{RegisteredAt: stamp(-time.Minute)}, 0, false, false},
+		"expired, never confirmed":  {signedIn(NativeDevice{ExpiresAt: at(-day), HardExpiresAt: at(day)}, 15*day), 0, true, false},
+		"expired, confirmed before": {signedIn(NativeDevice{ExpiresAt: at(-day), HardExpiresAt: at(day)}, 15*day), 1, true, false},
+		"past the hard limit":       {signedIn(NativeDevice{ExpiresAt: at(day), HardExpiresAt: at(-day)}, 29*day), 0, true, false},
+		"expired, no sign-in":       {NativeDevice{ExpiresAt: at(-day), HardExpiresAt: at(-day)}, 0, true, false},
+		"just inside the margin":    {signedIn(NativeDevice{ExpiresAt: at(time.Minute - expiredPhoneMargin), HardExpiresAt: at(day)}, 15*day), 0, false, false},
+		"just past the margin":      {signedIn(NativeDevice{ExpiresAt: at(-time.Minute - expiredPhoneMargin), HardExpiresAt: at(day)}, 15*day), 0, true, false},
+		"live, never confirmed":     {signedIn(NativeDevice{ExpiresAt: at(day), HardExpiresAt: at(2 * day)}, day), 0, false, false},
+		"live, confirmed before":    {signedIn(NativeDevice{ExpiresAt: at(day), HardExpiresAt: at(2 * day)}, day), 1, false, false},
+		"live, confirmed":           {signedIn(NativeDevice{ExpiresAt: at(day), HardExpiresAt: at(2 * day)}, day), 2, true, true},
+		"no end time, long unused":  {signedIn(NativeDevice{RegisteredAt: stamp(-31 * day)}, 31*day), 0, true, false},
+		"no end time, just paired":  {signedIn(NativeDevice{RegisteredAt: stamp(-time.Minute)}, time.Minute), 0, false, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := enrollmentTestStore(t)
@@ -57,7 +65,7 @@ func TestPGPV6ReadySkipsExpiredHostedPhones(t *testing.T) {
 				}
 			}
 			// A live phone still decides, whatever expired ones do.
-			if err := s.UpsertNativeDevice(NativeDevice{DeviceID: "other", Platform: "ios", PushToken: "tok2", ExpiresAt: at(day), HardExpiresAt: at(2 * day)}); err != nil {
+			if err := s.UpsertNativeDevice(signedIn(NativeDevice{DeviceID: "other", Platform: "ios", PushToken: "tok2", ExpiresAt: at(day), HardExpiresAt: at(2 * day)}, day)); err != nil {
 				t.Fatal(err)
 			}
 			if ready, err := s.PGPV6Ready(2, fp, true); err != nil || ready {
@@ -67,14 +75,14 @@ func TestPGPV6ReadySkipsExpiredHostedPhones(t *testing.T) {
 	}
 	t.Run("signs in again", func(t *testing.T) {
 		s := enrollmentTestStore(t)
-		phone := NativeDevice{DeviceID: "phone", Platform: "android", PushToken: "tok", ExpiresAt: at(-1), HardExpiresAt: at(-1)}
+		phone := signedIn(NativeDevice{DeviceID: "phone", Platform: "android", PushToken: "tok", ExpiresAt: at(-day), HardExpiresAt: at(-day)}, 31*day)
 		if err := s.UpsertNativeDevice(phone); err != nil {
 			t.Fatal(err)
 		}
 		if ready, err := s.PGPV6Ready(2, fp, true); err != nil || !ready {
 			t.Fatal("expired phone counted", ready, err)
 		}
-		phone.ExpiresAt, phone.HardExpiresAt = at(day), at(2*day)
+		phone.ExpiresAt, phone.HardExpiresAt, phone.SSOIssuedAt = at(day), at(2*day), at(0)
 		if err := s.UpsertNativeDevice(phone); err != nil {
 			t.Fatal(err)
 		}
