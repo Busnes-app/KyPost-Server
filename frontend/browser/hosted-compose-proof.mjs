@@ -47,10 +47,13 @@ try {
     await compose.locator('.ql-editor').fill('Meet at the old mill.');
     const sign = compose.getByRole('checkbox', { name: 'Sign', exact: true });
     await sign.check();
-    await expect(note).toBeVisible();
-    const box = await note.boundingBox();
-    expect(box.x).toBeGreaterThanOrEqual(0);
-    expect(box.x + box.width).toBeLessThanOrEqual(width + 1);
+    // Ticking Sign asks again, so the note goes and comes back.
+    await expect(async () => {
+      const box = await note.boundingBox();
+      expect(box).not.toBeNull();
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(width + 1);
+    }).toPass({ timeout: 10000 });
     if (input.Shots) {
       await mkdir(input.Shots, { recursive: true });
       await page.screenshot({ path: join(input.Shots, `hosted-compose-${width}-${colorScheme}.png`) });
