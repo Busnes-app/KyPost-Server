@@ -32,6 +32,7 @@ func TestPushLooksAtItsRecipient(t *testing.T) {
 		gate        error
 		single      bool
 		deactivated bool
+		paused      bool
 		signedIn    time.Duration // ago
 		sent, open  bool
 	}{
@@ -40,6 +41,7 @@ func TestPushLooksAtItsRecipient(t *testing.T) {
 		{name: "suspended", gate: tenancy.ErrNotServed, open: true},
 		{name: "organisations unreadable", gate: errors.New("unreadable"), open: true},
 		{name: "deactivated", deactivated: true},
+		{name: "app off for the person", paused: true, open: true},
 		{name: "past its sign-in", signedIn: 31 * 24 * time.Hour},
 		{name: "self-hosted", single: true, signedIn: 31 * 24 * time.Hour, sent: true},
 		{name: "self-hosted, deactivated", single: true, deactivated: true},
@@ -66,6 +68,9 @@ func TestPushLooksAtItsRecipient(t *testing.T) {
 				if _, err := p.users.Deactivate(uc.id); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if _, err := p.users.SetPaused(uc.id, c.paused); err != nil {
+				t.Fatal(err)
 			}
 			uc.settings = config.UserNotificationSettings{Mode: "all"}
 			msg := imapadapter.Message{ID: "INBOX:1", Sender: "bob@example.com"}

@@ -54,7 +54,7 @@ func multiReceivingFixture(t *testing.T) *tlsFixture {
 	quarantineCLI(t, r)
 	t.Setenv("KYPOST_TENANCY", config.TenancyMulti)
 	testOrgKeys(t)
-	setObjectStorageEnv(t)
+	fakeBucketEnv(t)
 	t.Setenv("KY_CELLS", "test-1")
 	t.Setenv("KYPOST_STAFF_ORG_ID", tlsStaffOrg)
 	t.Setenv("SECRET_DIR", t.TempDir())
@@ -556,6 +556,7 @@ func TestReceivingTLSRefusedOutsideMultiMode(t *testing.T) {
 		if mode == config.TenancyMulti {
 			t.Setenv("KYPOST_STAFF_ORG_ID", tlsStaffOrg) // multi in the environment, but no multi record
 			t.Setenv("KY_CELLS", "test-1")
+			fakeBucketEnv(t) // the start check comes first
 		}
 		if err := runReceivingServe([]string{"--tls", "127.0.0.1:2526"}); !errors.Is(err, errReceivingSingle) {
 			t.Errorf("%q: serve --tls: %v", mode, err)

@@ -166,6 +166,11 @@ func TestScheduledNativeSendReturnsToDraftsWhenSecurityChanges(t *testing.T) {
 		schedule     func(t *testing.T, f *nativeScheduled, at time.Time) string
 		change       func(t *testing.T, f *nativeScheduled)
 	}{
+		{name: "app turned off", reason: reasonHeld, change: func(t *testing.T, f *nativeScheduled) {
+			if _, err := f.s.users.SetPaused(f.u.ID, true); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		{name: "password changed", reason: reasonAccount, change: func(t *testing.T, f *nativeScheduled) {
 			before, _ := f.s.users.Get(f.u.ID)
 			u, err := f.s.users.SetPassword(ctx, f.u.ID, "a-new-password-for-test", false, nil)

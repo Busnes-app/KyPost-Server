@@ -167,6 +167,10 @@ type PoolOptions struct {
 	MaxSchemasPerConn     int           // when > 0, retires a connection after touching this many distinct schemas
 }
 
+// OnConnect, when set, checks every connection a pool opens before its first use; an error
+// closes it and fails the borrow (dbbackend.CheckConnections).
+var OnConnect atomic.Pointer[func(context.Context, *pgx.Conn) error]
+
 // NewPool opens a process's shared pgxpool with bounded warm floor (MinConns),
 // burst ceiling (MaxConns), optional idle burst reclamation (MaxConnIdleTime),
 // optional connection lifetime recycling (MaxConnLifetime + jitter), and
@@ -222,13 +226,24 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 		}
 	}
 	maxSchemas := max(0, opts.MaxSchemasPerConn)
-	pc.AfterConnect = func(_ context.Context, c *pgx.Conn) error {
+	pc.AfterConnect = func(ctx context.Context, c *pgx.Conn) error {
+		if check := OnConnect.Load(); check != nil {
+			if err := (*check)(ctx, c); err != nil {
+				return err
+			}
+		}
 		c.TypeMap().RegisterType(&pgtype.Type{Name: "timestamptz", OID: pgtype.TimestamptzOID, Codec: &pgtype.TimestamptzCodec{ScanLocation: time.UTC}})
 		connStates.Store(c, &connState{maxSchemas: maxSchemas})
 		return nil
 	}
 	pc.BeforeClose = func(c *pgx.Conn) {
 		connStates.Delete(c)
+	}
+	fullReset := resetSQL
+	if name := cfg.RuntimeParams["application_name"]; name != "" {
+		// RESET ALL goes back to the value the server session started with. Behind PgBouncer
+		// that is not this client's name, and dbbackend.OnlySession tells sessions by it.
+		fullReset += `; SELECT set_config('application_name', '` + strings.ReplaceAll(name, "'", "''") + `', false)`
 	}
 	pc.AfterRelease = func(c *pgx.Conn) bool {
 		var mode int32
@@ -257,7 +272,7 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		sqlText := resetSQL
+		sqlText := fullReset
 		if mode == 1 {
 			sqlText = lightResetSQL
 			lightResetCount.Add(1)
