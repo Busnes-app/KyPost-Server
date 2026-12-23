@@ -42,16 +42,22 @@ func SettleCommit(ctx context.Context, err error, xact string, landed func(conte
 	if err == nil || xact == "" {
 		return err // a SQLite commit says what it did
 	}
+	is := false
+	if askErr := Ask(ctx, func(ctx context.Context) (err error) { is, err = landed(ctx); return err }); askErr == nil && is {
+		return nil
+	}
+	return err
+}
+
+// Ask repeats ask until it returns nil, for as long as SettleCommit waits for a database.
+func Ask(ctx context.Context, ask func(context.Context) error) error {
 	// Past the caller's own end: it may be why the commit failed.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleWait)
 	defer cancel()
 	for {
-		is, askErr := landed(ctx)
-		switch {
-		case askErr == nil && is:
+		err := ask(ctx)
+		if err == nil {
 			return nil
-		case askErr == nil:
-			return err
 		}
 		select {
 		case <-ctx.Done():

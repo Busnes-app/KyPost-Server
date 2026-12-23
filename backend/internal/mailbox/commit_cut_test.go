@@ -67,6 +67,17 @@ func TestCommitWithoutAnAnswer(t *testing.T) {
 			if stored, _, _, err := s.ReadOutbound(t.Context(), master, id); err != nil || len(stored.Deliveries) != 1 {
 				t.Fatalf("queued: %+v %v", stored, err)
 			}
+			var claim string
+			lost("a claim to send", func() (err error) {
+				_, claim, err = s.ClaimOutbound(t.Context(), master, id, 0, mailbox.OutboxGeneration)
+				return err
+			})
+			if _, _, err := s.ClaimOutbound(t.Context(), master, id, 0, mailbox.OutboxGeneration); !errors.Is(err, mailbox.ErrOutbound) {
+				t.Errorf("claimed twice: %v", err)
+			}
+			if err := s.CompleteOutbound(t.Context(), master, id, 0, claim, nil); err != nil {
+				t.Errorf("the claim is no use: %v", err)
+			}
 		})
 	}
 }

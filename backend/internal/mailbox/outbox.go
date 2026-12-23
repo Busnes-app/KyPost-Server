@@ -508,20 +508,18 @@ func (s *Store) ClaimOutbound(ctx context.Context, master []byte, id string, seq
 	if s.table {
 		query += " AND next_attempt<=unixepoch()"
 	}
-	result, err := tx.ExecContext(ctx, query, claim, id, sequence)
+	var xact string
+	if err = tx.QueryRowContext(ctx, query+" RETURNING "+dbbackend.Xact(), claim, id, sequence).Scan(&xact); errors.Is(err, sql.ErrNoRows) {
+		return OutboundDelivery{}, "", ErrOutbound
+	} else if err != nil {
+		return OutboundDelivery{}, "", err
+	}
+	// Nothing is sent yet: a claim that is stored and looks failed would never be sent at all.
+	err = s.settle(ctx, tx.Commit(), xact, "SELECT EXISTS(SELECT 1 FROM outbox_deliveries WHERE job=? AND sequence=? AND claim=? AND state='submitting')", id, sequence, claim)
 	if err != nil {
 		return OutboundDelivery{}, "", err
 	}
-	if s.table {
-		changed, err := result.RowsAffected()
-		if err != nil {
-			return OutboundDelivery{}, "", err
-		}
-		if changed != 1 {
-			return OutboundDelivery{}, "", ErrOutbound
-		}
-	}
-	return job.Deliveries[sequence], claim, tx.Commit()
+	return job.Deliveries[sequence], claim, nil
 }
 
 // CompleteOutbound fences late/duplicate completions by the immutable attempt
