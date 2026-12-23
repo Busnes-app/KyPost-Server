@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -102,13 +103,15 @@ func (o *Object) scope(path string) (string, error) {
 	switch {
 	case len(p) == 7 && p[0] == o.app && p[1] == "cells" && p[3] == "bodies":
 	case len(p) == 5 && p[0] == o.app && p[1] == "cells" && p[3] == "probe":
+	case len(p) == 4 && p[0] == o.app && p[1] == "restore":
+		return "", nil // a database's, not a cell's
 	default:
 		return "", ErrPath
 	}
 	if !slices.Contains(o.cells, p[2]) {
 		return "", ErrCell
 	}
-	if p[3] == "probe" {
+	if len(p) != 7 {
 		return "", nil
 	}
 	return p[4], nil
@@ -235,7 +238,7 @@ func (o *Object) Read(ctx context.Context, path string) ([]byte, int64, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	if org == "" { // a probe is not sealed
+	if org == "" { // a probe or a restore mark is not sealed
 		return sealed, 1, nil
 	}
 	aead, err := o.aead(ctx, org)
@@ -337,6 +340,10 @@ func (o *Object) List(ctx context.Context, prefix string) ([]string, error) {
 	if err := o.checkPrefix(prefix); err != nil {
 		return nil, err
 	}
+	return o.keys(ctx, prefix)
+}
+
+func (o *Object) keys(ctx context.Context, prefix string) ([]string, error) {
 	var keys []string
 	next := ""
 	for range 1 << 20 { // a bound, not a limit any mailbox reaches
@@ -462,6 +469,66 @@ func (o *Object) probe(ctx context.Context, path, id string) (err error) {
 	}
 	if _, _, err := o.Read(ctx, path); !errors.Is(err, s3.ErrNotFound) {
 		return errors.New("object storage probe: a deleted key still reads")
+	}
+	return nil
+}
+
+// restoreMarks holds the marks, "<app>/restore/<state.MetaRestoreID>/<mark>". They lie outside
+// cells/, so no purge, orphan sweep or body check meets them, and which cells are served does
+// not matter. Every mark is an object of its own and the highest counts: storage may carry out
+// a write long after its sender gave up, and a later mark must stand then.
+func (o *Object) restoreMarks() string { return o.app + "/restore/" }
+
+// RestoreMark is the highest restore mark (state.RestoreMark) of the database named id, 0
+// without one.
+func (o *Object) RestoreMark(ctx context.Context, id string) (int64, error) {
+	marks, err := o.restoreMarksOf(ctx, id)
+	if err != nil || len(marks) == 0 {
+		return 0, err
+	}
+	return slices.Max(marks), nil
+}
+
+func (o *Object) restoreMarksOf(ctx context.Context, id string) ([]int64, error) {
+	prefix := o.restoreMarks() + id + "/"
+	keys, err := o.keys(ctx, prefix)
+	if err != nil {
+		return nil, fmt.Errorf("listing the bucket's restore marks: %w", err)
+	}
+	marks := make([]int64, len(keys))
+	for i, key := range keys {
+		if marks[i], err = strconv.ParseInt(strings.TrimPrefix(key, prefix), 10, 64); err != nil || marks[i] < 1 {
+			return nil, errors.New("a restore mark in the bucket is not a number")
+		}
+	}
+	return marks, nil
+}
+
+// AnyRestoreMark reports whether the bucket has a mark of any database.
+func (o *Object) AnyRestoreMark(ctx context.Context) (bool, error) {
+	page, err := o.c.ListObjects(ctx, o.restoreMarks(), "")
+	if err != nil {
+		return false, fmt.Errorf("listing the bucket's restore marks: %w", err)
+	}
+	return len(page.Objects) != 0, nil
+}
+
+// SetRestoreMark writes a mark of the database named id and then removes the lower ones.
+func (o *Object) SetRestoreMark(ctx context.Context, id string, mark int64) error {
+	path := func(mark int64) string { return o.restoreMarks() + id + "/" + strconv.FormatInt(mark, 10) }
+	if _, err := o.Write(ctx, path(mark), []byte(strconv.FormatInt(mark, 10)), 0); err != nil {
+		return fmt.Errorf("writing the bucket's restore mark: %w", err)
+	}
+	marks, err := o.restoreMarksOf(ctx, id)
+	if err != nil {
+		return err
+	}
+	for _, old := range marks {
+		if old < mark {
+			if err := o.Remove(ctx, path(old), 1); err != nil {
+				return fmt.Errorf("removing an old restore mark from the bucket: %w", err)
+			}
+		}
 	}
 	return nil
 }
