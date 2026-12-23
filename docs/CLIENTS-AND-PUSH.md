@@ -155,6 +155,12 @@ an earlier deactivation ends with a plain `401` when the person gets their acces
 hash of the device secret and the time for that, nothing else. An app that doesn't know
 `org_not_active` must treat any other `403` as an error to show, never as a removal.
 
+When a person's data is erased, or their whole organisation's (hosted servers), a phone that
+connects only afterwards still hears `device_revoked` for 100 days. For that the server keeps the
+hash of the phone's random secret and the day, and nothing that names a phone, a person or an
+organisation. The records of removed phones hold at most 50,000 rows; when that is reached, those
+of erased accounts go last, and a log line says how many went early.
+
 ## Push Relays (Cloudflare Workers)
 
 Cloudflare Workers deliver native push. The project maintainer runs them.

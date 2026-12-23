@@ -593,6 +593,52 @@ func TestRevokedNativeDeviceQuotaTakesTheWritersOwnFirst(t *testing.T) {
 	left("quiet-2", "b-4", "b-5", "new")
 }
 
+// When the table is full, tombstones that still name an account go first, oldest first, and
+// what an erasure kept goes last.
+func TestErasedDevicesAreEvictedLast(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	RevokedNativeDeviceCapsForTest.Total.Store(3)
+	t.Cleanup(func() { RevokedNativeDeviceCapsForTest.Total.Store(0) })
+	ctx, now := t.Context(), time.Now()
+	record := func(id, user string, at time.Time) {
+		t.Helper()
+		if err := st.RecordRevokedNativeDevice(ctx, RevokedNativeDevice{DeviceID: id, UserID: user, SecretHash: "sha256:" + id}, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	left := func(when string, erased bool, want ...string) {
+		t.Helper()
+		if ok, err := st.NativeDeviceErased(ctx, "sha256:gone", now); err != nil || ok != erased {
+			t.Fatalf("%s: erased account's phone known %v (%v), want %v", when, ok, err, erased)
+		}
+		for _, id := range want {
+			if _, ok, err := st.GetRevokedNativeDevice(ctx, id, now); err != nil || !ok {
+				t.Fatalf("%s: %s is gone (%v)", when, id, err)
+			}
+		}
+	}
+	record("gone", "erased-user", now.Add(-48*time.Hour))
+	if err := st.PurgeUsers(ctx, []string{"erased-user"}); err != nil {
+		t.Fatal(err)
+	}
+	record("a", "a", now)
+	record("b", "b", now)
+	left("full", true, "a", "b")
+	record("c", "c", now.Add(time.Second))
+	left("one over", true, "b", "c")
+	for _, id := range []string{"b", "c"} { // rows that may not go
+		if _, err := st.db.Exec(`UPDATE revoked_native_devices SET row_live = 1 WHERE device_id = ?`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record("d", "d", now)
+	left("nothing else can go", false, "b", "c", "d")
+}
+
 // A device whose sign-in ended may later be revoked for good, never the other way round;
 // a tombstone from before the distinction counts as revoked.
 func TestRevokedNativeDeviceNeverBecomesSignInAgain(t *testing.T) {

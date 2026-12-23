@@ -268,10 +268,30 @@ func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope) error 
 	return tenancy.FinishPurge(ctx, s.tenancy, scope, doneAt, storageErasureDueAt)
 }
 
-// Step 1: end every session, delete agent tokens and scheduled sends, cancel imports.
+// recordPurgedDevices stores why for every phone of id whose row is still there, before any
+// step deletes it: the last step keeps of it only what names nobody (state.PurgeUsers).
+func (s *Server) recordPurgedDevices(ctx context.Context, id string) error {
+	if !s.userHasStateDB(id) {
+		return nil // an earlier pass stored it and deleted the rows
+	}
+	devices, err := s.deviceDiscoveryRows(id)
+	if err != nil {
+		return err
+	}
+	for i := range devices {
+		devices[i].UserID = id
+	}
+	return s.recordRevokedNativeDevice(ctx, devices...)
+}
+
+// Step 1: end every session, store why for each phone, delete agent tokens and scheduled
+// sends, cancel imports.
 func (s *Server) purgeBlock(ctx context.Context, snap tenancy.PurgeSnapshot) error {
 	for _, id := range snap.Users {
 		if err := s.revokeUserSessions(id, ""); err != nil {
+			return err
+		}
+		if err := s.recordPurgedDevices(ctx, id); err != nil {
 			return err
 		}
 		if err := s.globalStore.DeleteUserAgentTokens(ctx, id); err != nil {

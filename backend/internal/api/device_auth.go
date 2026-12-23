@@ -280,6 +280,26 @@ func (s *Server) checkRevokedNativeDevice(ctx context.Context, deviceID, deviceS
 	return retryAfterSessionExpired
 }
 
+// checkErasedNativeDevice answers a device that has neither a row nor a tombstone: revoked when
+// its secret is one an erasure kept (state.NativeDeviceErased), unavailable when that cannot be
+// read, else 0. The strike goes back in both cases, as checkRevokedNativeDevice does it.
+func (s *Server) checkErasedNativeDevice(ctx context.Context, deviceSecret string, strike lockoutReservation) time.Duration {
+	flowStore := s.nativeFlowStore()
+	if flowStore == nil || !s.multiTenant() { // only the org purge writes them
+		return 0
+	}
+	erased, err := flowStore.NativeDeviceErased(ctx, users.HashDeviceSecret(deviceSecret), time.Now())
+	switch {
+	case err != nil:
+		s.deviceLockout.cancelAttempt(strike)
+		return retryAfterKDFBusy
+	case erased:
+		s.deviceLockout.cancelAttempt(strike)
+		return retryAfterDeviceRevoked
+	}
+	return 0
+}
+
 // standingRefusal is what a device whose secret was verified is told for accountStanding's
 // final refusal of its person. That answers everything about the person first, so
 // ErrNotServed is only ever the organisation: the app must not take it for a removed
@@ -369,7 +389,11 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 			}
 			return "", state.NativeDevice{}, 0, false, wait
 		}
-		return "", state.NativeDevice{}, 0, false, s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
+		refusal := s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
+		if refusal == 0 {
+			refusal = s.checkErasedNativeDevice(r.Context(), deviceSecret, strike)
+		}
+		return "", state.NativeDevice{}, 0, false, refusal
 	}
 	ownerID, okOwner := s.lookupUserByDevice(deviceID)
 	if !okOwner {
