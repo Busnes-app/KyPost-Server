@@ -50,6 +50,21 @@ func newAddressFixture(t testing.TB, subjects ...string) addressFixture {
 	return f
 }
 
+// A lookup the ledger can't answer is told apart from one it answers with "nobody".
+func TestUnreadableLedgerIsNoRefusal(t *testing.T) {
+	f := newAddressFixture(t, "one")
+	for address, held := range map[string]bool{"one@example.test": true, "one+tag@example.test": true, "nobody@example.test": false} {
+		if x, _, err := f.life.NativeAddressFor(address); err != nil || (x.Address != "") != held {
+			t.Errorf("%s: %+v, %v", address, x, err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if x, _, err := f.life.NativeAddressForContext(ctx, "one@example.test"); !errors.Is(err, ErrNativeUnreadable) || x.Address != "" {
+		t.Errorf("without an answer: %+v, %v", x, err)
+	}
+}
+
 func (f addressFixture) address(t *testing.T, address string) NativeAddress {
 	t.Helper()
 	addresses, err := f.life.NativeAddresses()

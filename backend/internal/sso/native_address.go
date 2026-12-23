@@ -3,6 +3,7 @@ package sso
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -79,8 +80,8 @@ func (s *LifecycleStore) nativeAddress(ctx context.Context, address string) (a N
 		}
 		return err
 	})
-	if err != nil {
-		return NativeAddress{}, err
+	if err != nil { // a lookup refuses nothing: every error means the ledger can't tell
+		return NativeAddress{}, fmt.Errorf("%w: %w", ErrNativeUnreadable, err)
 	}
 	return a, nil
 }
@@ -106,6 +107,7 @@ func (s *LifecycleStore) NativeAddressMailboxes(address string) (held []string, 
 // new addresses refused "+" keeps its owner, and an inactive one refuses
 // rather than falling to the base's owner); otherwise the part before the
 // first +. tagged reports that the tag was dropped; no record is the zero value.
+// Every error is ErrNativeUnreadable: the address's state is unknown.
 func (s *LifecycleStore) NativeAddressFor(address string) (NativeAddress, bool, error) {
 	return s.NativeAddressForContext(context.Background(), address)
 }

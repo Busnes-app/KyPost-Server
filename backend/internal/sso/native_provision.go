@@ -20,6 +20,11 @@ import (
 
 var ErrNativeProvisioning = errors.New("native provisioning refused; preserve storage and reconcile verified identity, domain and address ownership")
 
+// ErrNativeUnreadable says that the address ledger could not answer, so nothing is known
+// about the address: not that it is refused, free or somebody's. It wraps the
+// cause, often ErrNativeProvisioning, so existing refusal paths still apply; check for it first.
+var ErrNativeUnreadable = errors.New("the address ledger could not be read")
+
 // ErrNativeAdministrator is the administrator-separation refusal. It wraps
 // ErrNativeProvisioning, so every existing refusal path still applies.
 var ErrNativeAdministrator = fmt.Errorf("%w: administrator identities have no mailbox; use your everyday identity", ErrNativeProvisioning)
