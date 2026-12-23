@@ -84,7 +84,8 @@ func TestPushLooksAtItsRecipient(t *testing.T) {
 // The recipient is asked for before each destination, the first included: an organisation
 // stopped during a fanout ends it there and leaves the rest to be sent.
 func TestPushAsksBeforeEachDestination(t *testing.T) {
-	for allowed := range 3 {
+	// The questions: before the pull queue, before the first phone, before the second.
+	for allowed := range 4 {
 		p, uc, _ := incomingPollerForTest(t)
 		asked := 0
 		p.SetOrgGate(orgGateFunc(func() error {
@@ -105,7 +106,7 @@ func TestPushAsksBeforeEachDestination(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if tried != allowed || len(out.Open) != 2 || (len(queued) == 1) != (allowed > 0) {
+		if tried != max(allowed-1, 0) || len(out.Open) != 2 || (len(queued) == 1) != (allowed > 0) {
 			t.Errorf("allowed %d: tried %d, still open %q, queued %d", allowed, tried, out.Open, len(queued))
 		}
 	}

@@ -334,7 +334,7 @@ func SendNativePushToDevices(ctx context.Context, dispatcher *NativePushDispatch
 		}
 	}
 	for i, device := range devices {
-		if ctx.Err() != nil || i > 0 && message.Keep != nil && !message.Keep() {
+		if ctx.Err() != nil || message.Keep != nil && !message.Keep() {
 			failed += len(devices) - i
 			for _, rest := range devices[i:] {
 				reopen(rest)

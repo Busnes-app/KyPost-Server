@@ -30,6 +30,16 @@ func hostedBrowser(t *testing.T, srv *Server, idp *ssotest.IdP, sub, sid, org st
 // storeSubscription posts endpoint as the page of c's session does and returns the answer.
 func storeSubscription(t *testing.T, srv *Server, c *http.Cookie, endpoint string, renew bool) map[string]any {
 	t.Helper()
+	rec := postSubscription(t, srv, c, endpoint, renew)
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("store %s: %d %s", endpoint, rec.Code, rec.Body)
+	}
+	return out
+}
+
+func postSubscription(t *testing.T, srv *Server, c *http.Cookie, endpoint string, renew bool) *httptest.ResponseRecorder {
+	t.Helper()
 	p256dh, auth := validWebPushKeys(t)
 	body, _ := json.Marshal(map[string]any{"endpoint": endpoint, "keys": map[string]string{"p256dh": p256dh, "auth": auth}})
 	path := "/api/notifications/subscriptions"
@@ -41,11 +51,7 @@ func storeSubscription(t *testing.T, srv *Server, c *http.Cookie, endpoint strin
 	r.Header.Set("X-CSRF-Token", sessionOfCookie(t, srv, c).CSRFToken)
 	rec := httptest.NewRecorder()
 	srv.routes().ServeHTTP(rec, r)
-	var out map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK {
-		t.Fatalf("store %s: %d %s", endpoint, rec.Code, rec.Body)
-	}
-	return out
+	return rec
 }
 
 func subscriptionsLeft(t *testing.T, srv *Server, user string, want ...string) {
@@ -129,4 +135,41 @@ func TestPushSubscriptionRenewal(t *testing.T) {
 		t.Fatal(code)
 	}
 	subscriptionsLeft(t, srv, alice.ID)
+}
+
+// A request whose session ends while it stores its subscription takes back what it wrote, and
+// only that: not what a newer sign-in, or the same one a moment later, stored since.
+func TestEndedSessionTakesBackOnlyItsOwnSubscription(t *testing.T) {
+	const endpoint = "https://93.184.216.34/shared"
+	for _, c := range []struct {
+		name, laterSID string
+		left           []string
+	}{
+		{"nothing stored since", "", nil},
+		{"a newer sign-in stored it", "sid-new", []string{"shared"}},
+		{"the same sign-in stored it again", "sid-old", []string{"shared"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			srv, idp, db := nativeMultiSSOServer(t)
+			alice := provisionMember(t, srv, db, "alice", orgA)
+			old := hostedBrowser(t, srv, idp, "alice", "sid-old", orgA)
+			var later *http.Cookie
+			if c.laterSID != "" {
+				later = hostedBrowser(t, srv, idp, "alice", c.laterSID, orgA)
+			}
+			srv.pushStoredHook = func() {
+				srv.pushStoredHook = nil
+				if later != nil {
+					storeSubscription(t, srv, later, endpoint, false)
+				}
+				if err := srv.dropSession(t.Context(), old.Value); err != nil {
+					t.Error(err)
+				}
+			}
+			if rec := postSubscription(t, srv, old, endpoint, false); rec.Code != http.StatusUnauthorized {
+				t.Fatalf("ended session: %d %s", rec.Code, rec.Body)
+			}
+			subscriptionsLeft(t, srv, alice.ID, c.left...)
+		})
+	}
 }

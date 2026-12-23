@@ -147,7 +147,8 @@ func (s *Server) handleNotificationSubscriptions(w http.ResponseWriter, r *http.
 			Auth:      payload.Keys.Auth,
 			P256DH:    payload.Keys.P256DH,
 			UserAgent: "",
-			UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+			// To the nanosecond: it also tells this write from the next one (EndNotificationSubscription).
+			UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano),
 		}
 		// Also makes room: ended ones no longer count against the cap.
 		live, err := store.LiveNotificationSubscriptions(s.multiTenant(), time.Now())
@@ -181,10 +182,13 @@ func (s *Server) handleNotificationSubscriptions(w http.ResponseWriter, r *http.
 			http.Error(w, "failed to persist notification subscription", http.StatusInternalServerError)
 			return
 		}
+		if s.pushStoredHook != nil {
+			s.pushStoredHook()
+		}
 		// A logout or revocation since withAuth admitted this request has already removed
 		// what it found.
 		if _, _, live := s.sessionOf(r); !live {
-			_, _ = store.RemoveNotificationSubscription(sub.Endpoint)
+			_ = store.EndNotificationSubscription(sub) // a newer sign-in may have stored it since
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
