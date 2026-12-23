@@ -389,6 +389,11 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	if wait > 0 {
 		return "", state.NativeDevice{}, 0, false, wait
 	}
+	// A device paired again under its ID answers for its present secret only. An earlier one
+	// is a plain 401, whatever a tombstone says of it: that phone was superseded, not removed,
+	// and it is usually the same phone, which would erase what it has just fetched when a late
+	// request with its old secret heard device_revoked.
+	//
 	// Secret verification refunds any reservation on success so downstream
 	// checks (tombstone, deactivation, expiry) hold no lockout strike.
 	if okSecret, secretRetry := s.verifyKnownDeviceSecret(r, knownKey, unknownKey, deviceID, dev.SecretHash, deviceSecret); !okSecret {

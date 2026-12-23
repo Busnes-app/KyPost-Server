@@ -1082,14 +1082,34 @@ func (s *Server) revokeUserCredentials(u users.User, keepSessionToken string, pr
 }
 
 func (s *Server) revokeUserCredentialsContext(ctx context.Context, u users.User, keepSessionToken string, preserveSSOLink bool) error {
-	return s.revokeUserCredentialsHeld(ctx, u, keepSessionToken, preserveSSOLink, nil, nil)
+	// Callers pass the account as they just wrote it: inactive after a deactivation, and for a
+	// password or second factor reset on somebody already deactivated.
+	why := credentialsChanged
+	if !u.Active {
+		why = accessEnded
+	}
+	return s.revokeUserCredentialsHeld(ctx, u, keepSessionToken, preserveSSOLink, why, nil, nil)
 }
+
+// deviceEnding is why every device of an account ends, which decides what each is told.
+type deviceEnding int
+
+const (
+	// The person lost their access: every device is revoked, and its app erases its data.
+	accessEnded deviceEnding = iota
+	// A password or second factor was changed or reset; the person stays. A signed-in device
+	// is revoked; a QR-paired one gets a plain 401, on which no app erases.
+	credentialsChanged
+	// What an earlier deactivation left behind, cleared because the person gets their access
+	// back: nothing may make their app erase now. A signed-in device signs in again.
+	accessReturning
+)
 
 // revokeUserCredentialsHeld is revokeUserCredentialsContext with two steps run
 // under the same pairing locks: guard, before anything is revoked (false
 // revokes nothing), and after, once everything was revoked without error. An
 // activation uses them so that its check, clean-up and write are one step.
-func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, keepSessionToken string, preserveSSOLink bool, guard func() (bool, error), after func() error) error {
+func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, keepSessionToken string, preserveSSOLink bool, why deviceEnding, guard func() (bool, error), after func() error) error {
 	deadline, bounded := vol.LockDeadline(ctx)
 	if bounded {
 		if err := ctx.Err(); err != nil {
@@ -1149,7 +1169,7 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 	if err := s.revokeUserSessions(u.ID, keepSessionToken); err != nil {
 		errs = append(errs, err)
 	}
-	if err := s.revokeUserDevices(u.ID); err != nil {
+	if err := s.revokeUserDevices(u.ID, why); err != nil {
 		errs = append(errs, err)
 	}
 	s.dropPendingDevicesLocked(u.ID)
@@ -1236,15 +1256,9 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 // errors are logged, not fatal, so revocation of the primary credential still
 // succeeds.
 //
-// A QR-paired device is told that it was revoked only when its account is deactivated or
-// gone, which the callers write first: a password change or an MFA reset also ends every
-// device, but its person stays, and an app erases its data on that answer.
-func (s *Server) revokeUserDevices(userID string) error {
-	u, err := s.users.Get(userID)
-	if err != nil && !errors.Is(err, users.ErrNotFound) {
-		return err
-	}
-	gone := err != nil || !u.Active
+// why comes from the caller, not from the account as it is now: an activation clears old
+// devices while the account is still inactive.
+func (s *Server) revokeUserDevices(userID string, why deviceEnding) error {
 	return s.withUserStoreForRevocation(userID, func(store *state.Store) error {
 		// A failure here is reported, but the devices are ended first.
 		pushErr := store.EndNotificationSubscriptions(func(state.NotificationSubscription) bool { return true })
@@ -1256,11 +1270,11 @@ func (s *Server) revokeUserDevices(userID string) error {
 			return errors.Join(pushErr, err)
 		}
 		for _, dev := range devices {
-			if dev.SSOIssuer != "" || gone {
+			if dev.SSOIssuer != "" || why == accessEnded {
 				if dev.UserID == "" {
 					dev.UserID = userID
 				}
-				if err := s.recordRevokedNativeDevice(context.Background(), dev); err != nil {
+				if err := s.recordEndedNativeDevice(context.Background(), dev, why == accessReturning); err != nil {
 					return errors.Join(pushErr, fmt.Errorf("record revoked native device %q: %w", dev.DeviceID, err))
 				}
 			}

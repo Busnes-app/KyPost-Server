@@ -147,7 +147,9 @@ signed-in device. On a self-hosted server it hears `device_revoked` when its acc
 disabled or removed, or when the phone itself is removed. Ending every pairing because the
 password was changed or reset, or two-factor sign-in was cleared, gives it a plain `401` (pair
 again, keep the data), because its person is still there. The server can say why for 100 days
-after a removal; then it is a plain `401` too. It keeps the device ID, the account ID, the
+after a removal; then it is a plain `401` too. So is the earlier secret of a phone that was
+paired again under the same device ID: it was superseded, not removed. A pairing left over from
+an earlier deactivation ends with a plain `401` when the person gets their access back. It keeps the device ID, the account ID, the
 hash of the device secret and the time for that, nothing else. An app that doesn't know
 `org_not_active` must treat any other `403` as an error to show, never as a removal.
 

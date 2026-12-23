@@ -675,3 +675,96 @@ func TestQRPairedPhoneTombstoneLimits(t *testing.T) {
 	srv.globalStore = working
 	plainAnswer(t, srv, again)
 }
+
+// What the clean-up tells a phone comes from why it runs, not from the account's state at
+// that moment. A pairing an earlier deactivation left behind is cleared while the account is
+// still inactive, but its person is just getting their access back.
+func TestDeviceEndingComesFromItsCause(t *testing.T) {
+	const newPassword = `{"password":"another-long-password"}`
+	for _, c := range []struct {
+		name    string
+		end     func(t *testing.T, srv *Server, act func(http.HandlerFunc, string), u users.User)
+		revoked bool
+	}{
+		{"activation clears what was left", func(t *testing.T, srv *Server, _ func(http.HandlerFunc, string), u users.User) {
+			if _, err := srv.activateAccount(t.Context(), u); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"reactivated by an administrator", func(_ *testing.T, srv *Server, act func(http.HandlerFunc, string), _ users.User) {
+			act(srv.handleUsersReactivate, ``)
+		}, false},
+		{"password reset while deactivated", func(_ *testing.T, srv *Server, act func(http.HandlerFunc, string), _ users.User) {
+			act(srv.handleUsersResetPassword, newPassword)
+		}, true},
+		{"second factor cleared while deactivated", func(_ *testing.T, srv *Server, act func(http.HandlerFunc, string), _ users.User) {
+			act(srv.handleUsersClearMFA, ``)
+		}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			srv := newTestServer(t)
+			admin := srv.mustBootstrapUserID(t)
+			u, err := srv.users.Create(t.Context(), "quinn", "quinn-password-long", users.RoleUser)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var p phone
+			p.id, p.secret = pairNativeDevice(t, srv, u.ID, "left-behind")
+			if u, err = srv.users.Deactivate(u.ID); err != nil { // its clean-up never ran
+				t.Fatal(err)
+			}
+			c.end(t, srv, func(handler http.HandlerFunc, body string) {
+				r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+				authRequestAs(srv, r, admin)
+				r.SetPathValue("id", u.ID)
+				rec := httptest.NewRecorder()
+				if handler(rec, r); rec.Code != http.StatusOK {
+					t.Fatalf("%d %s", rec.Code, rec.Body)
+				}
+			}, u)
+			if !c.revoked {
+				plainAnswer(t, srv, p)
+			} else if code, reason := phoneAnswer(t, srv, p); code != http.StatusUnauthorized || reason != "device_revoked" {
+				t.Fatalf("%d %q, want 401 device_revoked", code, reason)
+			}
+		})
+	}
+}
+
+// The same clean-up at activation asks a signed-in phone to sign in again.
+func TestActivationAsksASignedInPhoneToSignIn(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	alice := provisionMember(t, srv, db, "alice", orgA)
+	p := signedInPhone(t, srv, idp, "sid-phone")
+	inactive, err := srv.users.Deactivate(alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.activateAccount(t.Context(), inactive); err != nil {
+		t.Fatal(err)
+	}
+	if code, reason := phoneAnswer(t, srv, p); code != http.StatusUnauthorized || reason != "session_expired" {
+		t.Fatalf("%d %q, want 401 session_expired", code, reason)
+	}
+}
+
+// Paired again under its ID, a phone answers for its present secret. A late request with the
+// earlier one learns nothing: it is usually the same phone, and must not erase.
+func TestSupersededSecretIsAPlainRefusal(t *testing.T) {
+	srv := newTestServer(t)
+	user := srv.mustBootstrapUserID(t)
+	var old, present phone
+	old.id, old.secret = pairNativeDevice(t, srv, user, "phone")
+	r := httptest.NewRequest(http.MethodDelete, "/", strings.NewReader(`{"deviceId":"phone"}`))
+	authRequestAs(srv, r, user)
+	rec := httptest.NewRecorder()
+	srv.withAuth(srv.handleNotificationNativeDevices)(rec, r)
+	if code, reason := phoneAnswer(t, srv, old); code != http.StatusUnauthorized || reason != "device_revoked" {
+		t.Fatalf("removed: %d %q", code, reason)
+	}
+	present.id, present.secret = pairNativeDevice(t, srv, user, "phone")
+	plainAnswer(t, srv, old)
+	if code, reason := phoneAnswer(t, srv, present); code != http.StatusOK {
+		t.Fatalf("paired again: %d %q", code, reason)
+	}
+}
