@@ -387,7 +387,8 @@ is for the single container: with replicas it refuses and prints these commands,
 automatic updates stop too. Disable the timer
 (`systemctl --user disable --now kypost-update.timer`) and upgrade by hand. A release that changes a shared setting's default also needs
 `accept-replica-config` (below) after the replicas stop. So does the first update to the version that
-added `native_signin`, if `KY_ANDROID_ASSETLINKS_JSON` or `KY_APPLE_APP_ID` is set
+added `native_signin`, if `KY_ANDROID_ASSETLINKS_JSON` or `KY_APPLE_APP_ID` is set, and switching
+phone sign-in on or off with them; the refusal then names `SERVER_BASE_URL`
 ([why](E2E_PGP.md#hard-condition-for-switching-native-sign-in-on)).
 
 **Shared and per-host settings.** Every replica must have the same shared settings: the

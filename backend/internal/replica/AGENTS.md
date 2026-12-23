@@ -25,7 +25,7 @@ The PostgreSQL replica startup checks: one volume set, one host, no single-consu
 
 - Outbound scanner settings are `Shared` and compared as their effective values (unset is the default; `KYPOST_OUTBOUND_SCAN` is `PerHost` because the build and the shared URL decide it), so a replica without scanning is refused beside one that scans, in either start order. Upgraded records merge the five entries once.
 
-- `KY_ANDROID_ASSETLINKS_JSON` and `KY_APPLE_APP_ID` join only when set, in multi mode with ` native_signin` added to the value: a server from before that column never runs beside a newer one while phones can sign in, and a rolling update still works while they cannot (`TestNativeSignInRefusesServersWithoutTheColumn`).
+- `KY_ANDROID_ASSETLINKS_JSON` and `KY_APPLE_APP_ID` join only when set. In multi mode with either one set (`phoneSignIn`), ` native_signin` is added to the recorded `SERVER_BASE_URL`, which every version compares: a server from before that column, with or without the setting, never runs beside one with sign-in on, and switching sign-in on or off needs `accept-replica-config`. Adding the second platform and updating with sign-in off stay rolling (`TestNativeSignInRefusesServersWithoutTheColumn`, `TestSwitchingPhoneSignInOnNeedsAccept`).
 
 - `KYPOST_SSO_START_PER_MINUTE` joins the fingerprint only when set to something other than its default (300; `unlessDefault`), so unset and the Compose default leave every existing record unchanged (`TestSSOStartRateDefaultKeepsTheRecord`). Each replica meters SSO starts in its own memory.
 
