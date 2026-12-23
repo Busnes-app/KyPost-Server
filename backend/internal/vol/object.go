@@ -103,7 +103,7 @@ func (o *Object) scope(path string) (string, error) {
 	switch {
 	case len(p) == 7 && p[0] == o.app && p[1] == "cells" && p[3] == "bodies":
 	case len(p) == 5 && p[0] == o.app && p[1] == "cells" && p[3] == "probe":
-	case len(p) == 3 && p[0] == o.app && p[1] == "restore":
+	case len(p) == 4 && p[0] == o.app && p[1] == "restore":
 		return "", nil // a database's, not a cell's
 	default:
 		return "", ErrPath
@@ -340,6 +340,10 @@ func (o *Object) List(ctx context.Context, prefix string) ([]string, error) {
 	if err := o.checkPrefix(prefix); err != nil {
 		return nil, err
 	}
+	return o.keys(ctx, prefix)
+}
+
+func (o *Object) keys(ctx context.Context, prefix string) ([]string, error) {
 	var keys []string
 	next := ""
 	for range 1 << 20 { // a bound, not a limit any mailbox reaches
@@ -469,26 +473,35 @@ func (o *Object) probe(ctx context.Context, path, id string) (err error) {
 	return nil
 }
 
-// restoreMarks holds one mark per database, "<app>/restore/<state.MetaRestoreID>": the only
-// objects written again and again, whose old versions expire with the bucket's other
-// noncurrent ones. They lie outside cells/, so no purge, orphan sweep or body check meets
-// them, and which cells are served does not matter.
+// restoreMarks holds the marks, "<app>/restore/<state.MetaRestoreID>/<mark>". They lie outside
+// cells/, so no purge, orphan sweep or body check meets them, and which cells are served does
+// not matter. Every mark is an object of its own and the highest counts: storage may carry out
+// a write long after its sender gave up, and a later mark must stand then.
 func (o *Object) restoreMarks() string { return o.app + "/restore/" }
 
-// RestoreMark is the restore mark (state.RestoreMark) of the database named id, 0 without one.
+// RestoreMark is the highest restore mark (state.RestoreMark) of the database named id, 0
+// without one.
 func (o *Object) RestoreMark(ctx context.Context, id string) (int64, error) {
-	body, _, err := o.Read(ctx, o.restoreMarks()+id)
-	if errors.Is(err, s3.ErrNotFound) {
-		return 0, nil
+	marks, err := o.restoreMarksOf(ctx, id)
+	if err != nil || len(marks) == 0 {
+		return 0, err
 	}
+	return slices.Max(marks), nil
+}
+
+func (o *Object) restoreMarksOf(ctx context.Context, id string) ([]int64, error) {
+	prefix := o.restoreMarks() + id + "/"
+	keys, err := o.keys(ctx, prefix)
 	if err != nil {
-		return 0, fmt.Errorf("reading the bucket's restore mark: %w", err)
+		return nil, fmt.Errorf("listing the bucket's restore marks: %w", err)
 	}
-	mark, err := strconv.ParseInt(string(body), 10, 64)
-	if err != nil || mark < 1 {
-		return 0, errors.New("the bucket's restore mark is not a number")
+	marks := make([]int64, len(keys))
+	for i, key := range keys {
+		if marks[i], err = strconv.ParseInt(strings.TrimPrefix(key, prefix), 10, 64); err != nil || marks[i] < 1 {
+			return nil, errors.New("a restore mark in the bucket is not a number")
+		}
 	}
-	return mark, nil
+	return marks, nil
 }
 
 // AnyRestoreMark reports whether the bucket has a mark of any database.
@@ -500,10 +513,22 @@ func (o *Object) AnyRestoreMark(ctx context.Context) (bool, error) {
 	return len(page.Objects) != 0, nil
 }
 
-// SetRestoreMark writes the bucket's mark of the database named id.
+// SetRestoreMark writes a mark of the database named id and then removes the lower ones.
 func (o *Object) SetRestoreMark(ctx context.Context, id string, mark int64) error {
-	if _, err := o.Write(ctx, o.restoreMarks()+id, []byte(strconv.FormatInt(mark, 10)), 0); err != nil {
+	path := func(mark int64) string { return o.restoreMarks() + id + "/" + strconv.FormatInt(mark, 10) }
+	if _, err := o.Write(ctx, path(mark), []byte(strconv.FormatInt(mark, 10)), 0); err != nil {
 		return fmt.Errorf("writing the bucket's restore mark: %w", err)
+	}
+	marks, err := o.restoreMarksOf(ctx, id)
+	if err != nil {
+		return err
+	}
+	for _, old := range marks {
+		if old < mark {
+			if err := o.Remove(ctx, path(old), 1); err != nil {
+				return fmt.Errorf("removing an old restore mark from the bucket: %w", err)
+			}
+		}
 	}
 	return nil
 }

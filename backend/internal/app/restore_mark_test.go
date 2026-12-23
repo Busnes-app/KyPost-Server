@@ -218,6 +218,34 @@ func TestRestoredDatabaseRefusesAStart(t *testing.T) {
 		}
 	}
 
+	// An empty database beside this bucket, restored to a backup without a mark before a first
+	// start has given it one: the first start does not take the old data for its own.
+	dbbackend.CheckConnections(nil)
+	db, err = sql.Open("pgx", dbbackend.FreshDatabaseForTest(t))
+	ck(err)
+	old, err := state.New(config.StateDir())
+	ck(err)
+	ck(old.SetSetting("x", "from the backup"))
+	ck(old.Close())
+	restore := dbbackend.BackupForTest(t)
+	_, err = db.Exec(`DROP SCHEMA kypost_state, kypost_catalog CASCADE`)
+	ck(errors.Join(err, db.Close()))
+	dbbackend.Inspecting(false) // drops the catalog's handle, so that it is created again
+	late = newRestoreGuard(g.objects)
+	dbbackend.CheckConnections(late.checkConnection)
+	if stores, err := dbbackend.Stores(ctx); err != nil || len(stores) != 0 {
+		t.Fatal("the database is not empty:", stores, err)
+	}
+	restore()
+	if st, err := state.New(config.StateDir()); err == nil {
+		err = late.mark(ctx, st, false)
+		_ = st.Close()
+		t.Error("a first start opened a restored database; its first mark:", err)
+	}
+	if err := late.outcome(nil); !errors.As(err, new(restoredError)) {
+		t.Error("the first start goes on:", err)
+	}
+
 	// Two first starts at once: the first one's write hangs while the second one starts and
 	// serves. The bucket never ends up below the database, which would accept a restore.
 	dbbackend.CheckConnections(nil)
@@ -440,11 +468,16 @@ func TestNewConnectionsFindARestore(t *testing.T) {
 		t.Fatalf("without the bucket: %v, %v", err, g.outcome(nil))
 	}
 	down.Store(false)
-	for began := time.Now(); use() != nil; time.Sleep(100 * time.Millisecond) {
+	// One at a time: just then some may still get the failure and others the answer.
+	for began := time.Now(); ; time.Sleep(100 * time.Millisecond) {
+		if _, err := st.Setting("x"); err == nil {
+			break
+		}
 		if time.Since(began) > 20*time.Second {
 			t.Fatal("the connections did not come back with the bucket")
 		}
 	}
+	ck(use())
 	// Another replica raises the mark, which this one has not seen; then the restore.
 	seen := g.seen.Load()
 	ck(newRestoreGuard(g.objects).tick(ctx, st, -time.Hour))

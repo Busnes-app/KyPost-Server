@@ -100,7 +100,7 @@ func (e errReader) Read([]byte) (int, error) { return 0, e.err }
 
 // runReceivingServe opens the receiving runtime once, as the daemon's import
 // loop does, and answers forwarded commands until SIGTERM.
-func runReceivingServe(args []string) (err error) {
+func runReceivingServe(args []string) error {
 	tls := len(args) == 2 && args[0] == "--tls"
 	if !tls && len(args) != 0 {
 		return errors.New("usage: receiving serve")
@@ -109,13 +109,14 @@ func runReceivingServe(args []string) (err error) {
 	if err != nil {
 		return err
 	}
-	defer func() {
-		dbbackend.CheckConnections(nil)
-		err = guard.outcome(err)
-	}()
+	defer dbbackend.CheckConnections(nil)
 	if tls {
-		return runReceivingServeTLS(args[1], guard)
+		return guard.outcome(runReceivingServeTLS(args[1], guard))
 	}
+	return guard.outcome(runReceivingServeSocket(guard))
+}
+
+func runReceivingServeSocket(guard *restoreGuard) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	mode, _, err := config.Tenancy()

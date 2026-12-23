@@ -24,8 +24,9 @@ import (
 const (
 	restoreMarkEvery = time.Minute
 	// restoreMarkAge is how old the mark gets, which with restoreMarkEvery bounds what a restore
-	// can go back unnoticed: about five minutes. Each raise is one more version of one object,
-	// kept 35 days in a hosted bucket: about 12,000 of them, and at one a minute 50,000.
+	// can go back unnoticed: about five minutes. Each raise is one more object and the delete
+	// marker of the one before, kept 35 days in a hosted bucket: about 24,000, and at one a
+	// minute 100,000. Every look lists past them.
 	restoreMarkAge = 4 * time.Minute
 	// restoreMarkLock is held from raising the database's mark until the bucket has it.
 	restoreMarkLock = "restore-mark"
@@ -57,9 +58,10 @@ type restoreGuard struct {
 	// server names the database server's run and the database that were compared with the
 	// bucket. A restore, a failover or a database made again changes it.
 	server atomic.Pointer[string]
-	// first is set while this process gives a database it found empty its first mark. Its own
-	// connections then meet a store without a mark, beside a bucket that may have old ones.
-	first atomic.Bool
+	// empty is the same name of the last database that a connection found without a store.
+	// Stores without a mark that appear in it later, in the same run, are new ones, whatever
+	// old marks the bucket has. After a restore it is another run.
+	empty atomic.Pointer[string]
 	// turn is held while one connection asks the bucket for all that wait.
 	turn     chan struct{}
 	failed   error
@@ -153,8 +155,6 @@ func checkRestored(ctx context.Context) (guard *restoreGuard, err error) {
 		return nil, err
 	}
 	if len(stores) == 0 { // a new database: nothing in it can be from before
-		g.first.Store(true)
-		defer g.first.Store(false)
 		st, err := state.New(config.StateDir())
 		if err != nil {
 			return nil, err
@@ -193,7 +193,8 @@ func (g *restoreGuard) accept(ctx context.Context, st *state.Store) error {
 // mark gives st's database a mark that starts are accepted with: a fenced one always gets a
 // new mark, and a new one its first, unless another first start was faster; then the two are
 // compared as at any start. It waits for tick's lock and holds it until the bucket has the
-// mark, or a write that hangs could put the bucket's back below a later one.
+// mark. A database restored since it was seen empty cannot pass for a new one here: the
+// restore ended every connection, and checkConnection refuses the next.
 func (g *restoreGuard) mark(ctx context.Context, st *state.Store, fenced bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -235,7 +236,7 @@ func (g *restoreGuard) mark(ctx context.Context, st *state.Store, fenced bool) e
 }
 
 // tick compares the marks and raises them when they are due. Every process compares; one at
-// a time raises and writes, or an older mark that reaches the bucket late would lower it.
+// a time raises and writes. A write that arrives late lowers nothing: the highest mark counts.
 // Who does not get the lock leaves both to its holder and looks again at its next tick.
 func (g *restoreGuard) tick(ctx context.Context, st *state.Store, age time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -297,8 +298,8 @@ func readConnection(ctx context.Context, c *pgx.Conn) (id string, mark int64, se
 	}
 	var stores bool
 	err = c.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM kypost_catalog.stores WHERE kind<>'purged'), `+run, pgx.QueryExecModeExec).Scan(&stores, &server)
-	if missing(err) {
-		return "", 0, "", true, nil
+	if missing(err) { // not even a catalog
+		err = c.QueryRow(ctx, `SELECT `+run, pgx.QueryExecModeExec).Scan(&server)
 	}
 	return "", 0, server, !stores, err
 }
@@ -318,8 +319,12 @@ func (g *restoreGuard) checkConnection(ctx context.Context, c *pgx.Conn) error {
 	if mark < seen {
 		return g.refuse(restoredError{mark, seen})
 	}
-	known := func() bool { s := g.server.Load(); return s != nil && *s == server }
-	if fresh || known() || id == "" && g.first.Load() {
+	is := func(run *atomic.Pointer[string]) bool { s := run.Load(); return s != nil && *s == server }
+	known := func() bool { return is(&g.server) }
+	if fresh {
+		g.empty.Store(&server)
+	}
+	if fresh || known() || id == "" && is(&g.empty) {
 		return nil
 	}
 	select {

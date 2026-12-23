@@ -183,7 +183,8 @@ What does not trip it:
   running process logs it and goes on, unless PostgreSQL was started again too;
 - an existing cell without a mark: it starts and creates one;
 - a new database beside an old bucket. New means that KyPost's catalog lists no store
-  at all; a database with any store and no mark is refused once the bucket has one;
+  at all; a database with any store and no mark is refused once the bucket has one, also
+  one that was restored right after a first start had found it empty;
 - any change of `KY_CELLS`, also one made together with a restore: the mark belongs to
   the database, not to a cell.
 
@@ -211,11 +212,13 @@ ever stored in it: drop the database, create it again, empty, and start KyPost.
 A failover that lost committed changes is refused too, as the small restore it is.
 Treat it as one: stop every KyPost process and run the command.
 
-The mark is one small object, `<prefix>/restore/<name>`. The name is random, is made with
-the first mark and stays in the database (`restore_id` in the state store's `meta`), so a
-restored database still finds its mark. The object is outside `cells/`, so no purge,
-orphan check or storage report meets it. Its old versions, about 12,000 in 35 days, expire
-with the bucket's other noncurrent versions. Never expire the current one.
+Each mark is one small object, `<prefix>/restore/<name>/<mark>`, and the highest counts, so
+a write that storage carries out late cannot put an older mark in its place. After writing
+one, KyPost deletes the lower ones. The name is random, is made with the first mark and stays
+in the database (`restore_id` in the state store's `meta`), so a restored database still finds
+its marks. The objects are outside `cells/`, so no purge, orphan check or storage report meets
+them. The deleted ones, about 24,000 versions and delete markers in 35 days, expire with the
+bucket's other noncurrent versions. Never expire a current object under `<prefix>/restore/`.
 
 ### Body size histogram
 
