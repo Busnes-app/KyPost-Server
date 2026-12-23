@@ -56,7 +56,7 @@ func (s *Server) releaseGoneDevices(ctx context.Context, tombstones *state.Store
 // removedDeviceRowThere reports whether the row rec was written for still exists. One paired
 // again under the same ID has another secret.
 func (s *Server) removedDeviceRowThere(rec state.RevokedNativeDevice) (bool, error) {
-	if !s.userHasStateDB(rec.UserID) {
+	if !s.userHasState(rec.UserID) {
 		return false, nil
 	}
 	store, err := s.userStore(rec.UserID)
