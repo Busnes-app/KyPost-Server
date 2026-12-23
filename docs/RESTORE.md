@@ -418,9 +418,9 @@ Off unless `KYPOST_NATIVE_RESTORE_RELEASE=true`; while pending qualification,
 enable it only for a deliberate release. The signed evidence lives about five
 minutes, so script steps 2–5 and run them back to back.
 
-**A server with more than 256 people can't be released yet.** One export of evidence covers
-at most 256 people, those who left included, so the challenge is refused and the hold stays.
-Know this before relying on a restore of a server that large.
+**A hosted cell, and a server with more than 256 people**, uses a
+[run in parts](#releasing-a-hosted-cell-or-more-than-256-people) instead of the steps here.
+People who left count too.
 
 1. Sign in as an unlinked local administrator with a password session
    (not native, not KySignOn). Verify a mail domain's DNS record is published.
@@ -446,6 +446,61 @@ nothing, so retry. `200` with `confirmed:false` means released but not yet
 confirmed durable: repeat the request. A repeated request after success answers
 `alreadyReleased:true`. Do not downgrade below this version
 afterwards ([rollback](NATIVE_RESTORE_RELEASE.md#rollback)).
+
+### Releasing a hosted cell, or more than 256 people
+
+A run covers up to 10,000 people, in signed parts of 1,000. It has one hour from the challenge
+to the release (`run.expiresAt`; `run.secondsLeft` counts down). When the time is over the run
+ends, the hold stays and nothing has been opened: start a new run.
+
+**Start at a quiet hour.** The resync in step 2 makes sign-ins and token refreshes at KyIdentity
+wait, for every organisation: about 9 seconds for 10,000 people. Never use two connections at once.
+
+You need a global administrator at KyIdentity and an unlinked local administrator with a
+password session here. The calls to KyIdentity are described in its `KYPOST_RECOVERY_EVIDENCE.md`.
+Send each of its signed answers unchanged as
+`{bodyBase64,signature,timestamp,eventType,eventId}`: the exact bytes in base64 and the four
+signature headers.
+
+1. **Challenge.** `POST /api/admin/native-recovery/challenge` as above. The answer has `run`: the
+   `nonce`, `expiresAt`, and in `requests` one ready request for each part.
+2. **Resync.** At KyIdentity, `POST /api/admin/systems/{id}/resync` with `{"nonce":"…"}`, the nonce
+   of the run. Without it the release is refused: nobody would hear of a person who joined after
+   the backup.
+3. **Parts.** Send each entry of `requests` to KyIdentity's `recovery-evidence` and its answer to
+   `POST /api/admin/native-recovery/part`, in any order. This asks for no confirmation, but for
+   the administrator's session. `run.missingParts` in the status names what is still missing.
+4. **People without a record.** `run.withoutRecord` lists people KyIdentity has no record of. A new
+   person's first update can take a minute, so look again first. Give whoever should have Mail
+   the app in KyIdentity. Confirm the others with
+   `POST /api/admin/native-recovery/confirm` and `{nonce, people, authSecret}`, naming exactly the
+   people listed. They are paused, not ended: they can't sign in, their mail waits at the sender,
+   nothing is deleted, and the next update that gives them the app opens them again. To end
+   somebody's access for good, remove them in KyIdentity.
+5. **Repair.** `POST /api/admin/native-recovery/repair` with `{authSecret}` answers `202` and goes on
+   by itself, also after a restart of KyPost. `run.repaired` of `run.people` shows how far it is, and
+   `run.failed` says why somebody could not be repaired; they are tried again every minute.
+6. **Release.** When `run.repairedAt` is set, get KyIdentity's statement (`recovery-release` with the
+   nonce) and send it within 5 minutes: `POST /api/admin/native-recovery/release` with
+   `{authSecret, statement}`, on a server with the bundled receiver also `confirm`. The refusal
+   says how many updates are still open and names the first 50 people. Wait and get a new
+   statement. If an update can't arrive, `confirm` with that `statement` pauses the people of this
+   run it names. Somebody who isn't in the run can't be confirmed: their update must arrive.
+
+KyPost does with each person what KyIdentity signed:
+
+| KyIdentity says | In KyPost |
+| --- | --- |
+| active | the account is open; the person signs in again |
+| inactive with `access_ended`, or deleted | the access ends |
+| inactive because the app is off, without a reason, or with a reason this version doesn't know | paused, nothing is deleted |
+| no record | the release waits until an update comes or you confirm; then paused |
+
+**Phones after a restore.** The phones of everybody with a mailbox on this server have to sign in or be
+paired again: the restore removes them. **No phone is told to erase its mail**, also not one that was removed after the backup, or whose
+owner has left: KyPost no longer knows about the removal. Such a phone gets nothing new, but keeps
+what it had already stored. So tell people to remove a lost phone again, in case it was
+paired again since, and to erase it with the phone's own remote erase.
 
 Read the [pinned identity authority findings](NATIVE_RESTORE_AUTHORITY.md) before changing hold release: ordinary KyIdentity resync does not establish complete offboarding evidence.
 

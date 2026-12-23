@@ -17,8 +17,8 @@ import (
 )
 
 // Version 2 of the recovery evidence: a set of more than nativeRecoveryV1People people, signed
-// in parts. ky-launch docs/kypost/2026-12-23-release-large-cell-after-restore.md has the format,
-// docs/NATIVE_RESTORE_AUTHORITY.md the steps. Version 1 is unchanged up to its limit.
+// in parts. KyIdentity's docs/KYPOST_RECOVERY_EVIDENCE.md has the format,
+// docs/NATIVE_RESTORE_AUTHORITY.md the rules here. Version 1 is unchanged up to its limit.
 const (
 	nativeRecoveryV1People = 256
 	nativeRecoveryPeople   = 10_000

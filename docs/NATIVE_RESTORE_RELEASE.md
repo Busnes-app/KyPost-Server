@@ -49,6 +49,8 @@ Hold check, verified: `reconcileNativeSubject`, `AllocateNativeAccount` and the 
 
 ## Release operation
 
+A [run in parts](NATIVE_RESTORE_AUTHORITY.md#version-2-a-run-in-parts) meets P1 and P2 with its finished repair and KyIdentity's statement of open updates instead of one export. Its release skips the account and row changes of steps 6 to 8, which the repair has made, and still writes every floor. Q1's five minutes then apply to the statement.
+
 `POST /api/admin/native-recovery/release` with `{authSecret}`, plus `"confirm": "original-host-decommissioned"` on the Maddy profile (`KYPOST_NATIVE_RECEIVER=true` or `config/receiving.conf` present; an unreadable config state refuses). Exact-action CSRF and step-up, API only. Off: `404`; an invalid flag value: `409`; no hold and no release: `409` "no native restore hold".
 
 1. Flag, P6 session check, step-up (P5), then P6 on the confirmed account.
