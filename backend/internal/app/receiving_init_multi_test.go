@@ -225,7 +225,6 @@ func TestReceivingInitMultiOnPostgres(t *testing.T) {
 // it stores. The backup knows the binding, so only the guard refuses the message.
 func nothingIsStoredInADatabaseRestoredUnderACommand(t *testing.T, msg string) {
 	t.Setenv("LOG_DIR", t.TempDir())
-	t.Cleanup(func() { dbbackend.CheckConnections(nil) })
 	st, err := state.New(config.StateDir())
 	if err != nil {
 		t.Fatal(err)
@@ -247,7 +246,6 @@ func nothingIsStoredInADatabaseRestoredUnderACommand(t *testing.T, msg string) {
 			t.Fatal(id, "bind:", err)
 		}
 	}
-	dbbackend.CheckConnections(nil)
 	restore := dbbackend.BackupForTest(t)
 	if err := g.tick(t.Context(), st, -time.Hour); err != nil {
 		t.Fatal("raising the mark:", err)
@@ -273,7 +271,6 @@ func nothingIsStoredInADatabaseRestoredUnderACommand(t *testing.T, msg string) {
 		if !asked {
 			t.Fatal("accept did not prove the domain")
 		}
-		dbbackend.CheckConnections(nil)
 		holding, errOpen := ingress.OpenExisting(filepath.Join(config.StateDir(), "receiving"), receivingLimits)
 		if errOpen != nil {
 			t.Fatal(errOpen)
@@ -300,6 +297,7 @@ func nothingIsStoredInADatabaseRestoredUnderACommand(t *testing.T, msg string) {
 // fence-restored-database is at work: neither listens before it ends. On a restored database
 // neither starts, and the command the SMTP engine runs without a server refuses too.
 func receivingStartsKeepToTheRestoreMark(t *testing.T) {
+	t.Cleanup(func() { dbbackend.CheckConnections(nil) })
 	st, err := state.New(config.StateDir())
 	if err != nil {
 		t.Fatal(err)

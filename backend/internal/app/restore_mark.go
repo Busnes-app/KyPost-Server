@@ -253,11 +253,14 @@ func (g *restoreGuard) watch(ctx context.Context, st *state.Store) (watched cont
 // ponytail: it raises no mark. The servers do, and a command ends within two minutes.
 func guardCommand(ctx context.Context) (guarded context.Context, ended func(error) error, err error) {
 	g, err := checkRestored(ctx)
-	if err != nil {
-		return nil, nil, err
+	if err != nil || g == nil {
+		return ctx, func(err error) error { return err }, err
 	}
-	guarded, ended = g.watch(ctx, nil)
-	return guarded, ended, nil
+	guarded, watched := g.watch(ctx, nil)
+	return guarded, func(err error) error {
+		dbbackend.CheckConnections(nil)
+		return watched(err)
+	}, nil
 }
 
 // openObjects is the bucket without any organisation's key.
