@@ -483,6 +483,10 @@ recorded as `address_conflict`.
   address, the Message-ID domain is its domain, DKIM signs `d=` that domain
   with no `i=`, and no Reply-To, Sender or Autocrypt header names the primary
   (`TestMaskedSendLeaksNoPrimaryAddress`, `TestDKIMSignatureCarriesNoIdentity`).
+  It is never signed with the account's PGP key: the web app turns signing off for
+  it, and `/api/mail/send-pgp` refuses a signed delivery, a key header, or an
+  encrypted delivery whose client doesn't say `signed: false`, since the server
+  can't look inside (`TestMaskedSendIsNeverSigned`).
   Out-of-office never answers mail whose delivery receipt names a masked
   address (even when To/Cc names a regular alias), since its reply comes from
   the account address. The web client replies from the address the receipt

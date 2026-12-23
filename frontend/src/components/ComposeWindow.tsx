@@ -32,7 +32,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
     composeFrom, setComposeFrom, composeFromChoices, composeFromRequired, sendAsOptions,
     composeTo, setComposeTo, composeCc, setComposeCc, composeBcc, setComposeBcc, addTokenToField,
     composeSubject, setComposeSubject, composeAttachments, removeComposeAttachment, handleAttachmentPick, composeFilesBlocked,
-    composeEncrypt, setComposeEncrypt, setComposeEncryptOverridden, composeSign, setComposeSign, composeSignOverridden,
+    composeEncrypt, setComposeEncrypt, setComposeEncryptOverridden, composeSign, composeFromMasked, setComposeSign, composeSignOverridden,
     composeSendLinkForKeyless, setComposeSendLinkForKeyless, composeRecipientTiers, composeRecipientKeyWarning, composeQuantumWarning,
     composeUnlockOpen, setComposeUnlockOpen, composeSnapshotPending, restoreComposeSnapshot, settleSendAfterUnlock,
     quillEditorRef, attachmentInputRef,
@@ -273,13 +273,14 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                   Encrypt
                 </label>
                 <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: "0.85rem" }}>
-                  <input type="checkbox" checked={composeSign} onChange={(e) => {
+                  <input type="checkbox" checked={composeSign} disabled={composeFromMasked === true} aria-describedby={composeFromMasked === true ? "compose-sign-masked" : undefined} onChange={(e) => {
                     composeSignOverridden.current = true;
                     setComposeSign(e.target.checked);
                   }} />
                   Sign
                 </label>
                 {!composeSign ? <span className="ky-status">Unsigned</span> : null}
+                {composeFromMasked === true ? <span id="compose-sign-masked" className="compose-files-blocked">Mail from a masked address isn't signed: a signature would name your key.</span> : null}
                 {composeEncrypt ? (
                   <label
                     style={{ display: "flex", alignItems: "center", gap: 4, fontSize: "0.85rem" }}
