@@ -1666,6 +1666,17 @@ visible To/Cc headers and uses the matching active signing certificate, never du
 signatures. Sign-only mail uses v4. The WASM engine independently refuses mixed
 v4/v6 keys. No delivery contains both v6 and v3 PKESKs.
 
+**Hosted cells** (`internalKeys`). `check` and `resolve` classify an address on one of
+the cell's own mail domains first, in every organisation, and that answer is final: no
+contact, pin or WKD key replaces it. The account's key is v6 or v4 by the rules above.
+Every address without a key gets the same answer: unknown, disabled, not set up, masked
+or shared. If anything needed for the answer can't be read, the whole request is `503`,
+never "no key", and a client must then send nothing. New hosted addresses are limited
+per member (200 a rolling day, none after 50 without a key) and per organisation; past
+that the answer is `429 {"code":"key_lookup_limit"}`. An address looked up in the last
+day is free. The count holds a keyed hash of each address for a day
+(`tenancy.key_lookups`). One request takes at most 100 addresses.
+
 Compose marks classical recipients **Not quantum-safe**. The encrypted Sent entity
 carries `X-KyPost-Classical-Recipients` inside its protected content, so a PQ Sent
 copy still names classical deliveries without exposing Bcc on the wire. The web

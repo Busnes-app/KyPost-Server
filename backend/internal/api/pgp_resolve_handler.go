@@ -61,9 +61,9 @@ func (s *Server) handlePGPRecipientsResolve(w http.ResponseWriter, r *http.Reque
 	// The sibling bound to /api/pgp/recipients/check and to the send path: this
 	// loop carries the same per-address contacts-file re-read, plus outbound WKD
 	// and keyserver lookups on top of it.
-	if len(req.Addresses) > maxRecipientsPerSend {
+	if len(req.Addresses) > s.recipientLimit() {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
-			"error": fmt.Sprintf("too many addresses (maximum %d)", maxRecipientsPerSend),
+			"error": fmt.Sprintf("too many addresses (maximum %d)", s.recipientLimit()),
 		})
 		return
 	}
@@ -92,7 +92,12 @@ func (s *Server) handlePGPRecipientsResolve(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "failed to load pgp discovery suppressions", http.StatusInternalServerError)
 		return
 	}
-	resolver := &keyResolver{keyless: s.keyless, v4Only: !req.AcceptsV6, preferV6: req.AcceptsV6 && preferV6(u, req.Sign), store: contactsStore, settings: settings, discover: true, suppressed: suppressed}
+	useV6 := req.AcceptsV6 && preferV6(u, req.Sign)
+	hosted, ok := s.hostedRecipientKeys(w, r, u, addresses, useV6)
+	if !ok {
+		return
+	}
+	resolver := &keyResolver{keyless: s.keyless, v4Only: !req.AcceptsV6, preferV6: useV6, store: contactsStore, settings: settings, discover: true, suppressed: suppressed}
 
 	type result struct {
 		Address     string `json:"address"`
@@ -115,7 +120,10 @@ func (s *Server) handlePGPRecipientsResolve(w http.ResponseWriter, r *http.Reque
 			continue
 		}
 		seen[strings.ToLower(clean)] = true
-		rk, err := s.resolveRecipient(r.Context(), u, clean, resolver)
+		rk, internal := hosted[strings.ToLower(clean)]
+		if !internal {
+			rk, err = s.resolveRecipient(r.Context(), u, clean, resolver)
+		}
 		if err != nil {
 			writeUnavailable(w)
 			return

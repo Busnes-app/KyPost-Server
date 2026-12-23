@@ -134,9 +134,9 @@ func (s *Server) handlePGPRecipientsCheck(w http.ResponseWriter, r *http.Request
 	// file, so cost is O(addresses x contacts). Unlike the send path this loop
 	// makes no network call, so there is nothing that would notice a client
 	// disconnect — an uncapped list is uninterruptible work.
-	if len(req.Addresses) > maxRecipientsPerSend {
+	if len(req.Addresses) > s.recipientLimit() {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
-			"error": fmt.Sprintf("too many addresses (maximum %d)", maxRecipientsPerSend),
+			"error": fmt.Sprintf("too many addresses (maximum %d)", s.recipientLimit()),
 		})
 		return
 	}
@@ -165,10 +165,20 @@ func (s *Server) handlePGPRecipientsCheck(w http.ResponseWriter, r *http.Request
 		writeUserStoreError(w, err)
 		return
 	}
-	resolver := &keyResolver{keyless: s.keyless, v4Only: !req.AcceptsV6, store: contactsStore, preferV6: req.AcceptsV6 && preferV6(sender, req.Sign)}
+	useV6 := req.AcceptsV6 && preferV6(sender, req.Sign)
+	hosted, ok := s.hostedRecipientKeys(w, r, sender, req.Addresses, useV6)
+	if !ok {
+		return
+	}
+	resolver := &keyResolver{keyless: s.keyless, v4Only: !req.AcceptsV6, store: contactsStore, preferV6: useV6}
 	statuses := make([]addressStatus, 0, len(req.Addresses))
 	for _, addr := range req.Addresses {
 		status := addressStatus{Address: addr, Tier: string(tierNone)}
+		if rk, internal := hosted[strings.ToLower(strings.TrimSpace(addr))]; internal {
+			status.HasKey, status.Tier, status.Capability, status.SelectedCapability = rk.Usable, string(rk.Tier), rk.Capability, rk.SelectedCapability
+			statuses = append(statuses, status)
+			continue
+		}
 		// Before any stored key: an address hosted here may have none of its own.
 		none, err := s.keyless(r.Context(), addr)
 		if err != nil {

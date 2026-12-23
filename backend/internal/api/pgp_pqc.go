@@ -192,10 +192,11 @@ func preferV6(sender users.User, sign bool) bool {
 
 // resolveRecipient is the contact/WKD ladder, then internal discovery, which
 // gives the account's v6 key when the resolver may choose v6 and its v4 key
-// otherwise. A broken pin is never overridden.
+// otherwise. A broken pin is never overridden. A hosted cell's own addresses never get
+// here (internalKeys), so there an address is always an outside one.
 func (s *Server) resolveRecipient(ctx context.Context, sender users.User, address string, resolver *keyResolver) (resolvedKey, error) {
 	rk := resolver.resolve(ctx, address)
-	if rk.Err != nil || rk.Tier == tierKeyChanged {
+	if rk.Err != nil || rk.Tier == tierKeyChanged || s.multiTenant() {
 		return rk, rk.Err
 	}
 	want := "v4"

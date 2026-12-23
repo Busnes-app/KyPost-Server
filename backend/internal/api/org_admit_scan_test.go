@@ -42,6 +42,7 @@ var (
 // caller's AuthContext and is not a cross-user hop. Each needs a reason a reviewer can
 // check; adding one is not a way to green the scan.
 var orgAdmitExempt = map[string]string{
+	"internalKey": "recipient-key lookup across the whole cell, by owner decision of 23 Dec 2026: it answers only a public key or none, for one exact address",
 	// Authentication: the credential names the account, which becomes the caller.
 	"currentUser":                      orgExemptAuthN + " (the session's account; it sets AuthContext.OrgID)",
 	"mintSession":                      orgExemptAuthN + " (the session just minted for its account)",
