@@ -122,7 +122,7 @@ func (s *LifecycleStore) NativeRestoreReleaseStatus(stateRoot, secretDir string,
 		return !st.Preconditions[i].OK && !st.Preconditions[i].CheckedAtRelease
 	}
 	if failed("P3") {
-		st.NextSteps = append(st.NextSteps, "Resolve the P3 reasons; a missing or stale qualification marker needs a fresh restore with this version.")
+		st.NextSteps = append(st.NextSteps, "Resolve the P3 reasons; a missing or stale qualification marker needs a fresh restore with this version, or on a hosted cell kypost-server fence-restored-database with every KyPost process stopped.")
 	}
 	if errors.Is(inputErr, errNativeRecoveryNoSubjects) {
 		st.NextSteps = append(st.NextSteps, "This hold has no native subjects; wait for the zero-subject release path.")

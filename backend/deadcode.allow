@@ -41,7 +41,8 @@ github.com/Busnes-app/kypost-server/backend/internal/mailmsg.SetRelayTransportFo
 
 # The Postgres test hooks every store package's tests share: they point the
 # process at a database (SetURLForTest, ReloadForTest, FreshDatabaseForTest,
-# BubblePoolForTest for synctest bubbles),
+# BubblePoolForTest for synctest bubbles), back it up and restore it
+# (BackupForTest), close its connections (ResetPoolsForTest),
 # read the catalog, drop one database, and skip by backend. They reach
 # dbbackend's unexported selection; the mutating ones panic outside a test binary.
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.CutCommitForTest
@@ -52,6 +53,8 @@ github.com/Busnes-app/kypost-server/backend/internal/dbbackend.SetURLForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.ReloadForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.FreshDatabaseForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.BubblePoolForTest
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.BackupForTest
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.ResetPoolsForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.CatalogUnderForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.RemoveFileForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.OnPostgresTest

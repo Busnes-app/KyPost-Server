@@ -41,6 +41,7 @@ func seedTenancy(t *testing.T, s *Service) (tombstone string) {
 		`INSERT INTO subject_orgs(issuer, subject, org_id) VALUES('https://identity.example.test', 's-kept', '` + keptOrg + `')`,
 		`INSERT INTO sender_blocks(id, kind, value, until, source, level, created_at, actor, reason) VALUES('b1', 'domain', 'spam.example', NULL, 'manual', 0, 1, 'staff', 'test')`,
 		`INSERT INTO receiving_gateways(id, spki_sha256, created_at, expires_at) VALUES('mx-1', 'aa', 1, 99999999999)`,
+		`INSERT INTO receiving_gateways(id, spki_sha256, created_at, expires_at, revoked_at) VALUES('mx-1', 'bb', 1, 99999999999, 2)`,
 		`INSERT INTO org_purges(org_id, subject, step, started_at, done_at) VALUES('` + purgedOrg + `', '', 5, 1, 2)`,
 	} {
 		var args []any
@@ -82,9 +83,9 @@ func countRows(t *testing.T, db *sql.DB, query string) int {
 	return n
 }
 
-// checkRestoredTenancy is what a restore must leave in tenancy.db: blocks, pins, org
-// roots, the live purge and its snapshot, and tombstones kept; the org cache and finished
-// purges gone, so no org is served before a poll and every deleted org is purged again.
+// checkRestoredTenancy is what a restore must leave in tenancy.db: blocks, revoked pins, org
+// roots, the live purge and its snapshot, and tombstones kept; the org cache, live pins and
+// finished purges gone, so no org is served before a poll and every deleted org is purged again.
 func checkRestoredTenancy(t *testing.T, db *sql.DB, tombstone string) {
 	t.Helper()
 	for query, want := range map[string]int{
@@ -95,7 +96,8 @@ func checkRestoredTenancy(t *testing.T, db *sql.DB, tombstone string) {
 		`SELECT count(*) FROM user_orgs WHERE org_id = '` + keptOrg + `'`:          1,
 		`SELECT count(*) FROM subject_orgs WHERE org_id = '` + keptOrg + `'`:       1,
 		`SELECT count(*) FROM sender_blocks WHERE value = 'spam.example'`:          1,
-		`SELECT count(*) FROM receiving_gateways WHERE id = 'mx-1'`:                1,
+		`SELECT count(*) FROM receiving_gateways WHERE revoked_at IS NULL`:         0,
+		`SELECT count(*) FROM receiving_gateways WHERE spki_sha256 = 'bb'`:         1,
 		`SELECT count(*) FROM address_tombstones WHERE hmac = '` + tombstone + `'`: 1,
 	} {
 		if got := countRows(t, db, query); got != want {

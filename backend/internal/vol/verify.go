@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"path/filepath"
 )
 
 // VerifySnapshot authenticates every wrapped data key and document in an offline SQLite
@@ -17,20 +18,7 @@ func VerifySnapshot(ctx context.Context, db *sql.DB, master []byte, orgFor func(
 		return errors.New("vol: documents.key is required to restore sealed documents")
 	}
 	t := &Table{db: db, master: master, orgFor: orgFor}
-	rows, err := db.QueryContext(ctx, `SELECT org_id FROM doc_keys`)
-	if err != nil {
-		return err
-	}
-	var orgs []string
-	for rows.Next() {
-		var org string
-		if err := rows.Scan(&org); err != nil {
-			rows.Close()
-			return err
-		}
-		orgs = append(orgs, org)
-	}
-	err = errors.Join(rows.Err(), rows.Close())
+	orgs, err := keyOrgs(ctx, db)
 	if err != nil {
 		return err
 	}
@@ -39,7 +27,7 @@ func VerifySnapshot(ctx context.Context, db *sql.DB, master []byte, orgFor func(
 			return err
 		}
 	}
-	rows, err = db.QueryContext(ctx, `SELECT root,path FROM documents ORDER BY root,path`)
+	rows, err := db.QueryContext(ctx, `SELECT root,path FROM documents ORDER BY root,path`)
 	if err != nil {
 		return err
 	}
@@ -67,4 +55,42 @@ func VerifySnapshot(ctx context.Context, db *sql.DB, master []byte, orgFor func(
 		}
 	}
 	return nil
+}
+
+// UnopenedOrgKeys lists the organisations whose data key the mounted table's master key
+// does not open: a database restored beside another install's documents.key.
+func UnopenedOrgKeys(ctx context.Context, root string) ([]string, error) {
+	m, _ := mounted(filepath.Join(root, "objects"), func(m *mount) bool { _, ok := m.volume.(*Table); return ok })
+	if m == nil {
+		return nil, errNoTable
+	}
+	t := m.volume.(*Table)
+	orgs, err := keyOrgs(ctx, t.db)
+	if err != nil {
+		return nil, err
+	}
+	var unopened []string
+	for _, org := range orgs {
+		if _, err := t.dataKey(ctx, t.db, org, false); err != nil {
+			unopened = append(unopened, org)
+		}
+	}
+	return unopened, nil
+}
+
+func keyOrgs(ctx context.Context, db *sql.DB) ([]string, error) {
+	rows, err := db.QueryContext(ctx, `SELECT org_id FROM doc_keys ORDER BY org_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var orgs []string
+	for rows.Next() {
+		var org string
+		if err := rows.Scan(&org); err != nil {
+			return nil, err
+		}
+		orgs = append(orgs, org)
+	}
+	return orgs, rows.Err()
 }

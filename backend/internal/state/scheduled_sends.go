@@ -4,8 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -275,33 +273,3 @@ func (s *Store) scheduledRows(ctx context.Context, query string, args ...any) ([
 
 // ScheduledRestored is the reason restored waiting mail goes back to Drafts.
 const ScheduledRestored = "restored from a backup; review it and send again"
-
-// FenceRestoredScheduledSends runs on stopped restore staging: the original
-// server may already have sent what the backup still lists as waiting, so
-// waiting rows return to Drafts and interrupted ones become uncertain.
-func FenceRestoredScheduledSends(stateDir string) (err error) {
-	if err := dbbackend.SQLiteOnly(filepath.Join(stateDir, "state.db")); err != nil {
-		return err
-	}
-	absolute, err := filepath.Abs(filepath.Join(stateDir, "state.db"))
-	if err != nil {
-		return err
-	}
-	if _, err := os.Lstat(absolute); errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: absolute}).String()+"?mode=rw&_pragma=busy_timeout(5000)")
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, db.Close()) }()
-	var tables int
-	if err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='scheduled_sends'").Scan(&tables); err != nil || tables == 0 {
-		return err
-	}
-	if _, err = db.Exec(`UPDATE scheduled_sends SET status='returning', reason=?, next_attempt=0 WHERE status='scheduled'`, ScheduledRestored); err != nil {
-		return err
-	}
-	_, err = db.Exec(`UPDATE scheduled_sends SET status='uncertain', reason=?, sealed=NULL WHERE status='sending'`, ScheduledInterrupted)
-	return err
-}

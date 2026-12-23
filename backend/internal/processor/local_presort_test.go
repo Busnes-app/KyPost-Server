@@ -214,6 +214,40 @@ func TestLocalPreSortSelfHostedAISortingDefersToPoller(t *testing.T) {
 	}
 }
 
+// Mail a paused person's mailbox keeps readable is left to the poller, which waits for them;
+// what is sealed as it is stored is sorted then, since nobody but them can read it later.
+func TestPausedOwnersMailIsSortedOnlyIfSealed(t *testing.T) {
+	p, uc, owner, _, _, _, _, _ := importSortFixture(t)
+	rs, err := p.userRulesStore(uc.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rs.Upsert(rules.Rule{Name: "archive-stop", Enabled: true,
+		Match:   rules.MatchGroup{Op: "allof", Conditions: []rules.Condition{{Field: "subject", Comparator: "contains", Value: "archive-now"}}},
+		Actions: []rules.Action{{Type: "archive"}, {Type: "stop"}}}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(when string, paused, received, local bool) {
+		t.Helper()
+		if _, err := p.users.SetPaused(uc.id, paused); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := p.SortIncoming(t.Context(), owner, importRaw("please archive-now", "hello")); ok != received {
+			t.Errorf("%s: received mail sorted %v, want %v", when, ok, received)
+		}
+		if _, ok := p.SortLocalIncoming(t.Context(), owner, importRaw("please archive-now", "hello")); ok != local {
+			t.Errorf("%s: mail from the same server sorted %v, want %v", when, ok, local)
+		}
+	}
+	check("sealed", false, true, true)
+	check("sealed, paused", true, true, true)
+	if _, err := p.users.ClearPGPIdentity(uc.id, nil); err != nil {
+		t.Fatal(err)
+	}
+	check("readable", false, false, true)
+	check("readable, paused", true, false, false)
+}
+
 // 50 recipients evaluated through real SortLocalIncoming + rules.Evaluate under
 // one shared WithLocalSortBudget: total time is bounded by the single whole-send
 // budget and remaining recipients fall back unlabelled cleanly.
