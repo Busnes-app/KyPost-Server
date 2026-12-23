@@ -113,6 +113,11 @@ export function bindSessionUser(id: string): boolean {
   return true;
 }
 
+/** The account this tab is bound to; "" when signed out. */
+export function sessionUserId(): string {
+  return sessionUser;
+}
+
 function markSessionMoved() {
   if (sessionMoved) return;
   sessionMoved = true;

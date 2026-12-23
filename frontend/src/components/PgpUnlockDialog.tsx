@@ -41,6 +41,8 @@ export function PgpUnlockDialog({ open, reason, onUnlocked, onCancel }: Props) {
   // on something else.
   const attempt = useRef(0);
   const cancel = () => { attempt.current++; onCancel(); };
+  // So does the page going away: the next one may be another account's.
+  useEffect(() => () => { attempt.current++; }, []);
 
   // Never leave a typed password sitting in component state once the dialog
   // is dismissed, however it was dismissed.

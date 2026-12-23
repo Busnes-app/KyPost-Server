@@ -7,7 +7,7 @@
 
 import { ENCRYPTED_SUBJECT } from "../brand";
 import { type BoundSignerKey } from "../api/pgp";
-import { requireUnlockedKeyMaterial } from "./keyVault";
+import { keySession, requireUnlockedKeyMaterial } from "./keyVault";
 import { pgpEngine, type KeyInfo, type PgpEngine, type SignatureCheck } from "./pgpEngine";
 import { parseKeyring } from "./pgpKeyring";
 import { arrivalReceipt, messageProtection, parseMimeContent, type BodyMode, type MessageProtection, type MimeAttachment, type ProtectedHeaders } from "./mimeContent";
@@ -226,6 +226,7 @@ export async function decryptMessage(
   signerKeys: BoundSignerKey[],
   senderAddress: string
 ): Promise<DecryptedMessage> {
+  const stillOpen = keySession();
   const engine = await pgpEngine();
   const decryptionKeys = await ringKeys();
 
@@ -236,6 +237,8 @@ export async function decryptMessage(
     verificationKeys,
     maxBytes: MAX_DECRYPTED_BYTES
   });
+
+  stillOpen();
 
   const signatures = result.signatures;
   const signed = signatures.length > 0;
@@ -274,6 +277,7 @@ export async function decryptMessage(
  * costs the decrypt and a header parse. Throws VaultLockedError if locked.
  */
 export async function decryptForList(payload: string): Promise<{ protectedHeaders: ProtectedHeaders; body: string; bodyMode?: BodyMode }> {
+  const stillOpen = keySession();
   const engine = await pgpEngine();
   const result = await engine.decrypt({
     armoredMessage: extractArmoredMessage(payload),
@@ -281,6 +285,7 @@ export async function decryptForList(payload: string): Promise<{ protectedHeader
     verificationKeys: [],
     maxBytes: MAX_DECRYPTED_BYTES
   });
+  stillOpen();
   const parsed = parseMimeContent(result.data, { maxAttachments: 0, maxAttachmentBytes: 0 });
   return { protectedHeaders: parsed?.protectedHeaders ?? {}, body: parsed ? parsed.body : result.data, bodyMode: parsed?.mode };
 }
@@ -452,6 +457,7 @@ export async function buildEncryptedDeliveries(
   sign: boolean,
   attachments: EncryptedAttachment[] = []
 ): Promise<EncryptedDelivery[]> {
+  const stillOpen = keySession();
   const engine = await pgpEngine();
   const ring = sign ? await parseKeyring(requireUnlockedKeyMaterial()) : undefined;
   const protectedContent = buildProtectedContent(contentType, body, { subject: envelope.subject }, attachments);
@@ -473,6 +479,7 @@ export async function buildEncryptedDeliveries(
       ciphertext: wrapAsPGPMime(envelope, armored)
     });
   }
+  if (sign) stillOpen();
   return deliveries;
 }
 
@@ -495,10 +502,12 @@ export async function buildSignedDelivery(
   attachments: EncryptedAttachment[] = []
 ): Promise<EncryptedDelivery> {
   const signedPart = buildProtectedContent(contentType, body, { subject: envelope.subject }, attachments, true);
+  const stillOpen = keySession();
   const { armoredSignature, hashAlgorithm } = await (await pgpEngine()).signDetached(
     new TextEncoder().encode(signedPart),
     await signOnlyKey()
   );
+  stillOpen();
   const hash = MICALG_BY_HASH[hashAlgorithm] ?? "pgp-sha256";
   return { recipients, ciphertext: wrapAsSignedMime(envelope, signedPart, armoredSignature, hash) };
 }
@@ -540,6 +549,7 @@ export async function buildEncryptedSentCopy(
   attachments: EncryptedAttachment[] = [],
   classicalRecipients: string[] = []
 ): Promise<string> {
+  const stillOpen = keySession();
   const ownKey = await selfEncryptionKey();
   const armored = await (await pgpEngine()).encrypt({
     text: buildProtectedContent(contentType, body, { subject: envelope.subject, classicalRecipients: classicalRecipients.join(", ") || undefined }, attachments),
@@ -547,6 +557,7 @@ export async function buildEncryptedSentCopy(
     encryptionKeys: [ownKey],
     signingKey: sign ? ownKey : undefined
   });
+  stillOpen();
   return wrapAsPGPMime(envelope, armored);
 }
 
@@ -571,7 +582,9 @@ export async function buildEncryptedDraft(
     { subject: envelope.subject, to: envelope.to.join(", "), cc: (envelope.cc ?? []).join(", "), bcc: (envelope.bcc ?? []).join(", ") },
     attachments
   );
+  const stillOpen = keySession();
   const armored = await (await pgpEngine()).encrypt({ text: content, encryptionKeys: [await selfEncryptionKey()] });
+  stillOpen();
   return wrapAsPGPMime(envelope, armored);
 }
 
@@ -581,12 +594,17 @@ export async function buildEncryptedDraft(
  * once the vault is unlocked again.
  */
 export async function sealToSelf(text: string): Promise<string> {
-  return (await pgpEngine()).encrypt({ text, encryptionKeys: [await selfEncryptionKey()] });
+  const stillOpen = keySession();
+  const sealed = await (await pgpEngine()).encrypt({ text, encryptionKeys: [await selfEncryptionKey()] });
+  stillOpen();
+  return sealed;
 }
 
 export async function openSealedToSelf(armored: string): Promise<string> {
+  const stillOpen = keySession();
   const engine = await pgpEngine();
   const result = await engine.decrypt({ armoredMessage: armored, decryptionKeys: await ringKeys(), verificationKeys: [], maxBytes: MAX_DECRYPTED_BYTES });
+  stillOpen();
   return result.data;
 }
 

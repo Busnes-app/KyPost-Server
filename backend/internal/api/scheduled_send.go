@@ -208,6 +208,12 @@ func openScheduledRow(key []byte, r state.ScheduledSend) (scheduledJob, error) {
 	return j, nil
 }
 
+// writeEncryptedDraftRequired refuses to keep a message marked Encrypt in
+// Drafts as readable text. Clients act on the code.
+func writeEncryptedDraftRequired(w http.ResponseWriter, msg string) {
+	writeJSON(w, http.StatusConflict, map[string]any{"error": msg, "code": "encrypted_draft_required"})
+}
+
 // scheduledDraft is what returns to Drafts if the send cannot go out. An
 // account whose drafts are encrypted, or an encrypted send, never gets a
 // plaintext one: the browser's pgpDraft, else the self-encrypted Sent copy.
@@ -225,7 +231,7 @@ func scheduledDraft(w http.ResponseWriter, req mailRequest, u users.User, encryp
 	}
 	if req.Encrypt {
 		if len(encryptedCopy) == 0 {
-			http.Error(w, "scheduling an encrypted message needs a PGP key of your own, so it can return to Drafts encrypted", http.StatusConflict)
+			writeEncryptedDraftRequired(w, "scheduling an encrypted message needs a PGP key of your own, so it can return to Drafts encrypted")
 			return imapadapter.DraftMessage{}, false
 		}
 		return imapadapter.DraftMessage{To: req.To, Subject: pgpmail.OuterPlaceholderSubject, Raw: encryptedCopy}, true

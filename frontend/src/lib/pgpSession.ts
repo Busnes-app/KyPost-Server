@@ -7,6 +7,7 @@
 // SecurityPage, ReadPage, and compose all read one source of truth instead of
 // each deciding for themselves and disagreeing.
 
+import { sessionUserId } from "../api/client";
 import {
   getPGPBootstrap,
   getPasswordSnapshot,
@@ -30,6 +31,7 @@ import {
   unwrapPrivateKey,
   wrapPrivateKey,
   restoreRecoveryBackup,
+  setVaultOwnerCheck,
   type RecoveryBackup
 } from "./keyVault";
 
@@ -46,7 +48,7 @@ export type PGPSessionState = {
 
 let state: PGPSessionState = { loaded: false, bootstrap: null, unlocked: false, error: "" };
 let sessionGeneration = 0;
-let unlockedIdentity: Pick<PGPIdentity, "fingerprint" | "pgpRevision"> | null = null;
+let unlockedIdentity: (Pick<PGPIdentity, "fingerprint" | "pgpRevision"> & { userId: string }) | null = null;
 const listeners = new Set<(s: PGPSessionState) => void>();
 
 function emit() {
@@ -59,6 +61,11 @@ function setState(patch: Partial<PGPSessionState>) {
   state = { ...state, ...patch };
   emit();
 }
+
+// The held key counts only for the account and identity it was opened for, so
+// one that outlived its session, or arrived late, is never another account's.
+setVaultOwnerCheck(() => !!unlockedIdentity && unlockedIdentity.userId === sessionUserId()
+  && (!state.bootstrap || unlockedIdentity.fingerprint.toUpperCase() === state.bootstrap.fingerprint.toUpperCase()));
 
 // Keep `unlocked` in step with the vault even when something else locks it
 // (logout, an explicit lock button).
@@ -84,10 +91,14 @@ export function pgpSessionState(): PGPSessionState {
  * refresh it (e.g. after generating a key or migrating).
  */
 export async function loadPGPSession(): Promise<PGPSessionState> {
+  const generation = sessionGeneration;
   try {
     const bootstrap = await getPGPBootstrap();
-    setState({ loaded: true, bootstrap, unlocked: isUnlocked(), error: "" });
+    if (generation !== sessionGeneration) return state; // about a session that ended meanwhile
+    state = { ...state, bootstrap }; // isUnlocked compares the held key with it
+    setState({ loaded: true, unlocked: isUnlocked(), error: "" });
   } catch (e) {
+    if (generation !== sessionGeneration) return state;
     // A failed bootstrap must not read as "this account has no key" — that
     // is how a client ends up offering to generate a second identity over
     // an existing one.
@@ -130,7 +141,7 @@ export function accountAddress(): string {
 
 /** True when a PGP operation would need an unlock the user has not done. */
 export function needsUnlock(): boolean {
-  return isClientProtected() && !state.unlocked;
+  return isClientProtected() && !(state.unlocked && isUnlocked());
 }
 
 /**
@@ -144,15 +155,17 @@ export async function unlockPGPSession(password: string): Promise<void> {
   if (!envelope) {
     throw new Error("No wrapped private key is stored for this account.");
   }
+  const userId = sessionUserId();
   await unlock(envelope, password);
-  unlockedIdentity = snapshot ? { fingerprint: snapshot.fingerprint, pgpRevision: snapshot.pgpRevision } : null;
+  unlockedIdentity = snapshot ? { fingerprint: snapshot.fingerprint, pgpRevision: snapshot.pgpRevision, userId } : null;
   setState({ unlocked: true });
 }
 
 /** Bind generated/restored plaintext to its confirmed commit, never a later fetch. */
 export function acceptCommittedPGPKey(armored: string, identity: Pick<PGPIdentity, "fingerprint" | "pgpRevision">): void {
   unlockWithArmoredKey(armored);
-  unlockedIdentity = { fingerprint: identity.fingerprint, pgpRevision: identity.pgpRevision };
+  unlockedIdentity = { fingerprint: identity.fingerprint, pgpRevision: identity.pgpRevision, userId: sessionUserId() };
+  emit(); // the notice above went out before the key had its owner
 }
 
 /** A refreshed bootstrap must never give an older unlocked key a newer revision. */
