@@ -350,6 +350,13 @@ func TestHostedNativeDeviceCeilingAndBackchannelLogout(t *testing.T) {
 		t.Fatalf("hosted device initial hard delta = %ds, want ~30d", got)
 	}
 
+	// The 30 days count from the sign-in, not from the pairing.
+	signedIn := time.Now().UTC().Add(-23 * time.Hour).Truncate(time.Second)
+	lateID, _ := pairDirectWithSSO("fcm-token-late-pairing", &sso.SessionIdentity{Issuer: idp.URL(), ClientID: clientID, Subject: "alice", SessionID: "sid-late", IssuedAt: signedIn})
+	if late, _, err := store.GetNativeDevice(lateID); err != nil || late.HardExpiresAt != signedIn.Add(30*24*time.Hour).Unix() {
+		t.Fatalf("paired 23 hours after the sign-in: hard end %d (%v), want %d", late.HardExpiresAt, err, signedIn.Add(30*24*time.Hour).Unix())
+	}
+
 	// Slide idle window and clamp to HardExpiresAt (at day 25, idle clamps to +5d hard cap, not +14d).
 	uDB := openStateDBForTest(t, srv.userStateDir(u.ID))
 	hardIn5d := time.Now().UTC().Add(5 * 24 * time.Hour).Unix()
@@ -437,6 +444,8 @@ func TestHostedNativeDeviceCeilingAndBackchannelLogout(t *testing.T) {
 			PushToken:  "tok-" + id,
 			UserID:     u.ID,
 			SecretHash: users.HashDeviceSecret(secret),
+			SSOIssuer:  idp.URL(), SSOClientID: clientID, SSOSubject: "alice", SSOSID: "sid-legacy",
+			SSOIssuedAt: now.Unix() + 2, // after the subject-wide logout above
 		}); err != nil {
 			t.Fatalf("seed legacy %s: %v", id, err)
 		}
@@ -901,6 +910,7 @@ func TestScheduledNativeSendRejectsExpiredLegacyDevice(t *testing.T) {
 			PushToken:  "push-" + devID,
 			UserID:     u.ID,
 			SecretHash: users.HashDeviceSecret(secret),
+			SSOSubject: u.SSOSub, SSOIssuedAt: now.Unix(),
 		}); err != nil {
 			t.Fatalf("seed %s: %v", devID, err)
 		}
@@ -1384,6 +1394,7 @@ func TestHostedLegacyDeviceRefusedAfterSSOLinkRevocation(t *testing.T) {
 		PushToken:  "tok-" + devID,
 		UserID:     u.ID,
 		SecretHash: users.HashDeviceSecret(devSecret),
+		SSOSubject: u.SSOSub, SSOIssuedAt: time.Now().Unix(),
 	}); err != nil {
 		t.Fatalf("seed legacy device: %v", err)
 	}
