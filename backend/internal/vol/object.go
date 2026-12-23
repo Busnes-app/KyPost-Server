@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -100,13 +101,14 @@ func (o *Object) scope(path string) (string, error) {
 	switch {
 	case len(p) == 7 && p[0] == o.app && p[1] == "cells" && p[3] == "bodies":
 	case len(p) == 5 && p[0] == o.app && p[1] == "cells" && p[3] == "probe":
+	case len(p) == 3 && p[0] == o.app && p[1] == "restore":
 	default:
 		return "", ErrPath
 	}
 	if !slices.Contains(o.cells, p[2]) {
 		return "", ErrCell
 	}
-	if p[3] == "probe" {
+	if len(p) != 7 {
 		return "", nil
 	}
 	return p[4], nil
@@ -233,7 +235,7 @@ func (o *Object) Read(ctx context.Context, path string) ([]byte, int64, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	if org == "" { // a probe is not sealed
+	if org == "" { // a probe or a restore mark is not sealed
 		return sealed, 1, nil
 	}
 	aead, err := o.aead(ctx, org)
@@ -460,6 +462,55 @@ func (o *Object) probe(ctx context.Context, path, id string) (err error) {
 	}
 	if _, _, err := o.Read(ctx, path); !errors.Is(err, s3.ErrNotFound) {
 		return errors.New("object storage probe: a deleted key still reads")
+	}
+	return nil
+}
+
+// restoreMarks holds one mark per cell, "<app>/restore/<cell>": the only objects written again
+// and again, whose old versions expire with the bucket's other noncurrent ones. It lies
+// outside cells/, so no purge, orphan sweep or body check meets it, and one short listing
+// shows every cell's.
+func (o *Object) restoreMarks() string { return o.app + "/restore/" }
+
+// RestoreMark is the highest restore mark (state.RestoreMark) of the cells served, 0 without
+// one. SetRestoreMark writes all of them, so serving one more cell, whatever its name, changes
+// nothing.
+func (o *Object) RestoreMark(ctx context.Context) (highest int64, err error) {
+	for _, cell := range o.cells {
+		body, _, err := o.Read(ctx, o.restoreMarks()+cell)
+		if errors.Is(err, s3.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("reading the bucket's restore mark: %w", err)
+		}
+		mark, err := strconv.ParseInt(string(body), 10, 64)
+		if err != nil || mark < 1 {
+			return 0, errors.New("the bucket's restore mark is not a number")
+		}
+		highest = max(highest, mark)
+	}
+	return highest, nil
+}
+
+// OtherRestoreMark reports whether the bucket has a mark of a cell that is not served.
+func (o *Object) OtherRestoreMark(ctx context.Context) (bool, error) {
+	// ponytail: the first page, 1000 cells; a deployment serves at most 32.
+	page, err := o.c.ListObjects(ctx, o.restoreMarks(), "")
+	if err != nil {
+		return false, fmt.Errorf("listing the bucket's restore marks: %w", err)
+	}
+	return slices.ContainsFunc(page.Objects, func(m s3.Object) bool {
+		return !slices.Contains(o.cells, strings.TrimPrefix(m.Key, o.restoreMarks()))
+	}), nil
+}
+
+// SetRestoreMark writes the bucket's mark for every cell served.
+func (o *Object) SetRestoreMark(ctx context.Context, mark int64) error {
+	for _, cell := range o.cells {
+		if _, err := o.Write(ctx, o.restoreMarks()+cell, []byte(strconv.FormatInt(mark, 10)), 0); err != nil {
+			return fmt.Errorf("writing the bucket's restore mark: %w", err)
+		}
 	}
 	return nil
 }

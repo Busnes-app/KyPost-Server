@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
@@ -122,6 +123,23 @@ func Check(ctx context.Context) error {
 	return err
 }
 
+// inspecting is set while the process may only look (Inspecting).
+var inspecting atomic.Bool
+
+// Inspecting switches the process between looking at a database and using it. While it looks,
+// PostgreSQL refuses every write of a handle opened since, Open creates and changes no
+// schema, and Check no catalog: a store that is missing is ErrNotFound. A handle keeps what
+// it was opened with, so open them again afterwards. fence-restored-database only.
+func Inspecting(on bool) {
+	mu.Lock()
+	defer mu.Unlock()
+	inspecting.Store(on)
+	if catalog != nil {
+		_ = catalog.Close()
+	}
+	catalog, ready = nil, false
+}
+
 func root(ctx context.Context) (*sql.DB, error) {
 	s := current()
 	if s.err != nil {
@@ -130,7 +148,7 @@ func root(ctx context.Context) (*sql.DB, error) {
 	mu.Lock()
 	defer mu.Unlock()
 	if catalog == nil {
-		db, err := facadeLocked(s.url, "", false, false)
+		db, err := facadeLocked(s.url, "", inspecting.Load(), false)
 		if err != nil {
 			return nil, err
 		}
@@ -149,10 +167,25 @@ func root(ctx context.Context) (*sql.DB, error) {
 		return nil, fmt.Errorf("Postgres at %s: %w", where, scrub(err, s.url))
 	}
 	if err := prepareServer(func(q string, dest ...any) error { return catalog.QueryRowContext(ctx, q).Scan(dest...) },
-		func(q string) error { _, err := catalog.ExecContext(ctx, q); return err }); err != nil {
+		func(q string) error {
+			if inspecting.Load() {
+				return nil // what is missing is reported, not created
+			}
+			_, err := catalog.ExecContext(ctx, q)
+			return err
+		}); err != nil {
 		return nil, fmt.Errorf("Postgres at %s: %w", where, scrub(err, s.url))
 	}
-	if testHook() && os.Getenv(EnvTestSkipStaleSweep) == "" && !sweptURLs[s.url] {
+	if inspecting.Load() {
+		var present bool
+		if err := catalog.QueryRowContext(ctx, `SELECT to_regclass('kypost_catalog.stores') IS NOT NULL`).Scan(&present); err != nil {
+			return nil, scrub(err, s.url)
+		}
+		if !present {
+			return nil, fmt.Errorf("the database on %s holds no KyPost data", where)
+		}
+	}
+	if testHook() && !inspecting.Load() && os.Getenv(EnvTestSkipStaleSweep) == "" && !sweptURLs[s.url] {
 		if err := dropStaleTestSchemas(ctx, catalog); err != nil {
 			return nil, err
 		}
@@ -314,6 +347,9 @@ type Options struct {
 // keeps SQLite's one writer per file; reads take no lock. The handle holds no connection:
 // each statement or transaction borrows one from the process's shared pool (shared.go).
 func Open(path string, o Options) (*sql.DB, error) {
+	if inspecting.Load() {
+		o.Create, o.ReadOnly, o.RowWrites = false, true, false
+	}
 	ctx := context.Background()
 	cat, err := root(ctx)
 	if err != nil {
@@ -363,6 +399,9 @@ func pool(schema string, readOnly, rowWrites bool) (*sql.DB, error) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
+	if inspecting.Load() {
+		readOnly, rowWrites = true, false
+	}
 	return facadeLocked(s.url, schema, readOnly, rowWrites)
 }
 
@@ -743,3 +782,51 @@ func SQLiteOnly(path string) error {
 	}
 	return nil
 }
+
+// OnlySession refuses while any session but this process's own, which carry name as their
+// application_name, is connected to the database. A role that may not see other sessions'
+// details still sees that they exist. Sessions a stopped process or PgBouncer leaves behind
+// (its login query runs in this database, and it closes one a second after its last use) get
+// onlySessionWait to go. So a process that comes and goes within it is not reported: what
+// such a process may do is the caller's to prevent, with a lock.
+func OnlySession(ctx context.Context, name string) error {
+	cat, err := root(ctx)
+	if err != nil {
+		return err
+	}
+	var own string
+	if err := cat.QueryRowContext(ctx, `SELECT current_setting('application_name')`).Scan(&own); err != nil {
+		return scrub(err, current().url)
+	}
+	if own != name {
+		return errors.New("the database URL or the pooler sets another application_name; remove it so that this command can tell its sessions from others")
+	}
+	for deadline := time.Now().Add(onlySessionWait); ; {
+		var others int
+		var which string
+		// Background workers have no role; a pooler or a monitor counts as somebody else.
+		// Name and age tell a running server from a login lookup that is about to go; a role that
+		// may not see them gets NULL and unknown. Any client picks its own name, so only known
+		// ones are printed; KyPost's servers set none.
+		if err := cat.QueryRowContext(ctx, `SELECT count(*), COALESCE(string_agg(DISTINCT format('%s %s since %s', usename, CASE
+  WHEN application_name IN ('', 'pgbouncer', 'psql', 'postgres_exporter') THEN quote_literal(application_name)
+  WHEN application_name LIKE 'fence-restored-database-%' THEN 'fence-restored-database'
+  WHEN application_name IS NULL THEN 'unknown' ELSE 'another application' END, COALESCE(date_trunc('second', now() - backend_start)::text, 'unknown')), '; '), '') FROM pg_stat_activity
+ WHERE datname = current_database() AND usesysid IS NOT NULL AND application_name IS DISTINCT FROM ?`, name).Scan(&others, &which); err != nil {
+			return scrub(err, current().url)
+		}
+		if others == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%d other sessions are connected to this database (user, application and age: %s); stop every KyPost process and close them first", others, which)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+const onlySessionWait = 10 * time.Second

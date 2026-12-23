@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -26,6 +29,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol/objecttest"
+	"github.com/Busnes-app/kypost-server/backend/internal/worker"
 )
 
 // Run 6a P3: on a multi replica `receiving init` creates the PostgreSQL-held buffer,
@@ -47,7 +51,7 @@ func TestReceivingInitMultiOnPostgres(t *testing.T) {
 		"KY_CELLS": "test-1", "KYPOST_STAFF_ORG_ID": tlsStaffOrg, "KYPOST_RECEIVING_REMOTE": ""} {
 		t.Setenv(k, v)
 	}
-	setObjectStorageEnv(t)
+	fakeBucketEnv(t) // every command that works itself asks it
 	testOrgKeys(t)
 	provisionTableKeys(t, secretDir)
 	st, err := state.New(stateDir)
@@ -204,6 +208,8 @@ func TestReceivingInitMultiOnPostgres(t *testing.T) {
 	}
 
 	stop()
+	nothingIsStoredInADatabaseRestoredUnderACommand(t, msg)
+	receivingStartsKeepToTheRestoreMark(t)
 
 	// The owner-only check stays.
 	if err := os.Chmod(dir, 0o750); err != nil {
@@ -211,5 +217,183 @@ func TestReceivingInitMultiOnPostgres(t *testing.T) {
 	}
 	if _, _, err := replica(); err == nil || !strings.Contains(err.Error(), "owner-only") {
 		t.Fatal("a group-readable receiving directory was accepted:", err)
+	}
+}
+
+// nothingIsStoredInADatabaseRestoredUnderACommand accepts a message without a server and has
+// the database replaced by its backup after the command's first look at the marks, right before
+// it stores. The backup knows the binding, so only the guard refuses the message.
+func nothingIsStoredInADatabaseRestoredUnderACommand(t *testing.T, msg string) {
+	t.Setenv("LOG_DIR", t.TempDir())
+	st, err := state.New(config.StateDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	g, err := checkRestored(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The commands find a hosted cell's accounts only where its documents are mounted.
+	release, err := startDocuments(t.Context(), config.ConfigDir(), config.StateDir(), config.SecretDir(), config.TenancyMulti)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	stays, replaced := "stays", "restored-underneath"
+	for _, id := range []string{stays, replaced} {
+		if err := runReceivingCommand([]string{"bind", id, tlsSender, "one@example.test"}, nil); err != nil {
+			t.Fatal(id, "bind:", err)
+		}
+	}
+	restore := dbbackend.BackupForTest(t)
+	if err := g.tick(t.Context(), st, -time.Hour); err != nil {
+		t.Fatal("raising the mark:", err)
+	}
+	accept := func(id string, underneath func()) (string, error) {
+		t.Helper()
+		// accept proves the domain right before it stores the message.
+		stub, asked := newNativeDomains, false
+		defer func() { newNativeDomains = stub }()
+		newNativeDomains = func(dir string) *sso.NativeDomainStore {
+			s := stub(dir)
+			s.SetLookupForTest(func(context.Context, string) ([]string, error) {
+				d, err := s.Read()
+				if !asked {
+					asked = true
+					underneath()
+				}
+				return []string{d.RecordValue()}, err
+			})
+			return s
+		}
+		err := runReceivingCommand([]string{"accept", id, tlsSender}, strings.NewReader(msg))
+		if !asked {
+			t.Fatal("accept did not prove the domain")
+		}
+		holding, errOpen := ingress.OpenExisting(filepath.Join(config.StateDir(), "receiving"), receivingLimits)
+		if errOpen != nil {
+			t.Fatal(errOpen)
+		}
+		defer holding.Close()
+		d, errRead := holding.GetMetadata(t.Context(), receivingGateway, id)
+		if errRead != nil {
+			t.Fatal(errRead)
+		}
+		return d.State, err
+	}
+	if got, err := accept(stays, func() {}); err != nil || got != "pending" {
+		t.Fatalf("accept on the same database: %q, %v", got, err)
+	}
+	if got, err := accept(replaced, restore); !errors.As(err, new(restoredError)) || got != "staged" {
+		t.Fatalf("accept on a database restored underneath: %q, %v", got, err)
+	}
+	if err := g.accept(t.Context(), st); err != nil { // as the fence does
+		t.Fatal(err)
+	}
+}
+
+// receivingStartsKeepToTheRestoreMark starts both forms of the receiving server while a
+// fence-restored-database is at work: neither listens before it ends. On a restored database
+// neither starts, and the command the SMTP engine runs without a server refuses too.
+func receivingStartsKeepToTheRestoreMark(t *testing.T) {
+	t.Cleanup(func() { dbbackend.CheckConnections(nil) })
+	st, err := state.New(config.StateDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	const address = "127.0.0.1:32526"
+	forms := map[string]struct{ args, dial []string }{
+		"socket": {nil, []string{"unix", receivingSocket()}},
+		"tls":    {[]string{"--tls", address}, []string{"tcp", address}},
+	}
+	for name, f := range forms {
+		listens := func() bool {
+			c, err := net.DialTimeout(f.dial[0], f.dial[1], time.Second)
+			if err == nil {
+				_ = c.Close()
+			}
+			return err == nil
+		}
+		ended := make(chan error, 1)
+		if won, err := st.WithLock(t.Context(), "role:"+worker.RoleRestore, func(context.Context) error {
+			go func() { ended <- runReceivingServe(f.args) }()
+			for range 20 {
+				select {
+				case err := <-ended:
+					return fmt.Errorf("ended: %w", err)
+				case <-time.After(100 * time.Millisecond):
+				}
+				if listens() {
+					return errors.New("listens during the run")
+				}
+			}
+			return nil
+		}); err != nil || !won {
+			t.Fatal(name, won, err)
+		}
+		for wait := time.Now(); !listens(); time.Sleep(50 * time.Millisecond) {
+			select {
+			case err := <-ended:
+				t.Fatal(name, "after the run:", err)
+			default:
+			}
+			if time.Since(wait) > 20*time.Second {
+				t.Fatal(name, "does not listen after the run")
+			}
+		}
+		// It listens, so it handles the signal.
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-ended; err != nil {
+			t.Fatal(name, "end:", err)
+		}
+		dbbackend.CheckConnections(nil)
+	}
+
+	g, err := checkRestored(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mark, err := st.RestoreMark(t.Context())
+	if err != nil || mark == 0 {
+		t.Fatal("the servers left no mark:", mark, err)
+	}
+	if err := g.objects.SetRestoreMark(t.Context(), mark+600); err != nil {
+		t.Fatal(err)
+	}
+	for name, f := range forms {
+		if err := runReceivingServe(f.args); !errors.As(err, new(restoredError)) {
+			t.Error(name, "on a restored database:", err)
+		}
+	}
+	pin := strings.Repeat("ab", 32)
+	for name, command := range map[string]func() error{
+		"init": func() error { return runReceivingCommand([]string{"init"}, nil) },
+		"bind": func() error {
+			return runReceivingCommand([]string{"bind", "restored", tlsSender, "one@example.test"}, nil)
+		},
+		"accept": func() error {
+			return runReceivingCommand([]string{"accept", "restored", tlsSender}, strings.NewReader(""))
+		},
+		"discard": func() error {
+			return runReceivingQuarantine([]string{"discard", receivingGateway, "x", "--confirm", "x"}, io.Discard)
+		},
+		"block": func() error {
+			return runReceivingBlocks([]string{"add", "domain", "example.org", "--confirm", "example.org"}, io.Discard)
+		},
+		"gateway":  func() error { return runReceivingGateway([]string{"add", "mx-test-1", pin}, io.Discard) },
+		"pickup":   func() error { return runCloudflareReceiving([]string{"route", "one@example.test"}, io.Discard) },
+		"settings": func() error { return runAcceptReplicaConfig(nil, io.Discard) },
+		"migrate":  func() error { return runMigrateNative(nil) },
+	} {
+		if err := command(); !errors.As(err, new(restoredError)) {
+			t.Error("the command", name, "on a restored database:", err)
+		}
+	}
+	if err := g.accept(t.Context(), st); err != nil {
+		t.Fatal(err)
 	}
 }

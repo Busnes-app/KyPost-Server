@@ -34,7 +34,7 @@ vi.mock("../lib/pgpSession", () => ({
   pgpSessionState: () => ({ bootstrap: null }),
   subscribePGPSession: () => () => {}
 }));
-vi.mock("../lib/keyVault", () => ({ isUnlocked: () => false }));
+vi.mock("../lib/keyVault", () => ({ isUnlocked: () => false, keySession: () => () => {} }));
 vi.mock("../lib/pgpClient", () => ({
   buildEncryptedDeliveries: vi.fn(),
   unlockedMaterialGeneration: async () => 1,
@@ -132,7 +132,7 @@ describe("compose signatures", () => {
       expect(body()).toBe(`<p><br></p>${MAIN}<p><br></p><p>On Monday, Bob wrote:</p><blockquote>hi</blockquote>`)
     );
 
-    act(() => result.current.closeComposeWindow());
+    await act(() => result.current.closeComposeWindow());
     act(() => result.current.openDraftInCompose({ intent: "forward", body: REPLY }));
     await waitFor(() => expect(getSignatures).toHaveBeenCalledTimes(2));
     await act(async () => {});

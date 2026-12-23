@@ -20,6 +20,8 @@ export function useHostedKeyring(auth: AuthState | null): KeyringStatus | null {
   const key = scope ? JSON.stringify(scope) : "";
   const started = useRef("");
   useEffect(() => {
+    // Signed out: the key went with the session, so the next sign-in brings it up again.
+    if (!scope) started.current = "";
     if (!scope || started.current === key) return;
     started.current = key;
     void bringUpHostedKeyring(scope);

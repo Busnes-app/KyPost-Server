@@ -91,6 +91,61 @@ func TestNativeOutboundAliasFromIsFencedByGeneration(t *testing.T) {
 	}
 }
 
+// The sweep comes back for the notice an ended Sent copy left owed, until it is told.
+func TestNativeOutboundRecoverDeliversOwedNotice(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "edits mailbox.db as a SQLite file")
+	ctx := context.Background()
+	sender, u, job := outboundFixture(t)
+	t.Cleanup(mailbox.InstallSeal(func(ctx context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
+		if mailbox.IsOwnCopy(ctx) {
+			return nil, nil, nil, mailbox.ErrOwnCopyUnsealable
+		}
+		return raw, nil, func() {}, nil
+	}))
+	job.Sent = job.Deliveries[0].Raw
+	id, err := fsutil.NewUUIDv4()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = sender.Queue(ctx, u.ID, id, job); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(sender.StateRoot, "users", u.ID, "mailbox", "mailbox.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec("UPDATE outbox SET created_at=created_at-8*86400; UPDATE outbox_deliveries SET state='accepted',attempts=1,claim='" + id + "',next_attempt=0")
+	_ = db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	inbox := func() int {
+		box, _, err := sender.openStorage(u.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer box.Close()
+		messages, err := box.List(ctx, "INBOX", 0, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(messages)
+	}
+	down := errors.New("storage pool unreachable")
+	mailbox.SetPoolCheck(func(context.Context, mailbox.Owner, int64) error { return down })
+	t.Cleanup(func() { mailbox.SetPoolCheck(nil) })
+	if err = sender.Recover(ctx, u.ID, id); !errors.Is(err, down) || inbox() != 0 {
+		t.Fatal("the copy did not end with its notice owed", err, inbox())
+	}
+	mailbox.SetPoolCheck(nil)
+	if err = sender.Recover(ctx, u.ID, id); !errors.Is(err, mailbox.ErrOwnCopyNotKept) || inbox() != 1 {
+		t.Fatal("the owed notice was not delivered", err, inbox())
+	}
+	if err = sender.Recover(ctx, u.ID, id); err != nil || inbox() != 1 {
+		t.Fatal("the notice was not settled", err, inbox())
+	}
+}
+
 func TestNativeOutboundQueueRefusesUnownedFrom(t *testing.T) {
 	ctx := context.Background()
 	sender, u, job := outboundFixture(t)

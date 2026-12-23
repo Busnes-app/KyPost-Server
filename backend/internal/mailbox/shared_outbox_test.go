@@ -205,3 +205,105 @@ func TestSharedOutboxFeedback(t *testing.T) {
 	}
 	usageMatches(t, e, "mbxA")
 }
+
+// On the shared layout too, a Sent copy that cannot be sealed ends after a week:
+// the outbox keeps no copy or reservation, the Inbox has the notice, and the
+// counters still match a recount.
+func TestSharedUnsealableCopyEnds(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := context.Background()
+	t.Cleanup(mailbox.InstallSeal(func(ctx context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
+		if mailbox.IsOwnCopy(ctx) {
+			return nil, nil, nil, mailbox.ErrOwnCopyUnsealable
+		}
+		return raw, nil, func() {}, nil
+	}))
+	s := sharedStore(t, "mbxA") // its own pass-through seal is not installed over this one
+	master, id, gen := mailbox.OutboxMaster, mailbox.OutboxTestID, mailbox.OutboxGeneration
+	job := mailbox.OutboxTestJob()
+	job.Sent = []byte("From: alice@example.test\r\nTo: visible@outside.test\r\nSubject: Secret plans\r\n\r\nThe plan is on.\r\n")
+	if err := s.QueueOutbound(ctx, master, id, job); err != nil {
+		t.Fatal(err)
+	}
+	_, claim, err := s.ClaimOutbound(ctx, master, id, 0, gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteOutbound(ctx, master, id, 0, claim, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.outbox SET created_at = created_at - 8 * 86400 WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`, org, "mbxA", id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.FileOutboundSent(ctx, master, id); !errors.Is(err, mailbox.ErrOwnCopyNotKept) {
+		t.Fatalf("after a week: %v", err)
+	}
+	if pending, err := s.PendingOutbound(ctx, 10); err != nil || len(pending) != 0 {
+		t.Fatalf("still retried: %v, %v", pending, err)
+	}
+	inbox, err := s.List(ctx, "INBOX", 0, 10)
+	if err != nil || len(inbox) != 1 {
+		t.Fatalf("Inbox = %+v, %v; want the notice", inbox, err)
+	}
+	notice, err := s.Raw(ctx, "INBOX", inbox[0].ID)
+	if err != nil || !bytes.Contains(notice, []byte("visible@outside.test")) || bytes.Contains(notice, []byte("Secret plans")) {
+		t.Fatalf("notice %q, %v", notice, err)
+	}
+	usageMatches(t, e, "mbxA")
+}
+
+// The own-copy checks of owncopy_layouts_test.go on the shared layout. Each seal
+// has to be in place before sharedStore installs its pass-through one.
+func TestSharedOwnCopyLayouts(t *testing.T) {
+	setup := func(t *testing.T) (*sharedv2test.Env, *mailbox.Store) {
+		e := sharedv2test.Setup(t)
+		if err := mailbox.PrepareShared(context.Background(), org, owner("mbxA"), limits, true); err != nil {
+			t.Fatal(err)
+		}
+		s, err := mailbox.OpenShared(context.Background(), org, owner("mbxA"), limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return e, s
+	}
+	stored := func(t *testing.T, e *sharedv2test.Env) (n int64) {
+		if err := e.Super.QueryRow(context.Background(), `SELECT payload_bytes FROM kypost_mail.mailboxes WHERE org_id = $1 AND mailbox_id = $2`, org, "mbxA").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	t.Run("notice waits for room", func(t *testing.T) {
+		e, s := setup(t)
+		mailbox.CheckNoticeWaitsForRoom(t, s, func(days int) {
+			if _, err := e.Super.Exec(context.Background(), `UPDATE kypost_mail.outbox SET created_at = created_at - $3 WHERE org_id = $1 AND mailbox_id = $2`, org, "mbxA", days*86400); err != nil {
+				t.Fatal(err)
+			}
+		})
+		usageMatches(t, e, "mbxA")
+	})
+	t.Run("filing marks the pool dirty", func(t *testing.T) {
+		e, s := setup(t)
+		mailbox.CheckFilingMarksPoolDirty(t, s, func() int64 { return stored(t, e) })
+		usageMatches(t, e, "mbxA")
+	})
+	t.Run("key held until committed", func(t *testing.T) {
+		_, s := setup(t)
+		reader, err := mailbox.OpenShared(context.Background(), org, owner("mbxA"), limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		mailbox.CheckKeyHeldUntilCommitted(t, s, func(folder string) int {
+			messages, err := reader.List(context.Background(), folder, 0, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return len(messages)
+		})
+	})
+	t.Run("members get no grant", func(t *testing.T) {
+		_, s := setup(t)
+		mailbox.CheckOwnCopiesGrantMembersNothing(t, s)
+	})
+}

@@ -62,7 +62,8 @@ func assertSealed(t *testing.T, s *Store, dir, folder string, id int64) {
 }
 
 // File imports (mbox, EML, IMAP) are sealed like delivered mail; re-importing the same
-// message is still a duplicate; drafts are the user's own and are not sealed here.
+// message is still a duplicate; a draft is the user's own copy and is sealed too
+// (owncopy.go).
 func TestSealImportedMail(t *testing.T) {
 	installTestSeal(t)
 	ctx := context.Background()
@@ -83,8 +84,8 @@ func TestSealImportedMail(t *testing.T) {
 	assertSealed(t, s, dir, "Archive", list[0].ID)
 	draft, err := s.Append(ctx, "Drafts", bytes.NewReader(testRaw), true)
 	must(t, err)
-	if got, err := s.Raw(ctx, "Drafts", draft); err != nil || !bytes.Equal(got, testRaw) {
-		t.Fatal("a draft was sealed")
+	if got, err := s.Raw(ctx, "Drafts", draft); err != nil || bytes.Equal(got, testRaw) {
+		t.Fatal("a draft, the account's own copy, was stored readable")
 	}
 }
 

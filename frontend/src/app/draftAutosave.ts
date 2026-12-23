@@ -40,6 +40,7 @@
 import type { ComposeAttachment } from "./types";
 import { needsUnlock, pgpCustody } from "../lib/pgpSession";
 import { openSealedToSelf, sealToSelf } from "../lib/pgpClient";
+import { keySession } from "../lib/keyVault";
 
 /** Bump when the stored shape changes; a mismatch discards rather than guesses. */
 const SNAPSHOT_VERSION = 2;
@@ -176,6 +177,8 @@ export type DraftSnapshot = {
   /** The mailbox compose was pinned to ("" is the primary, and what older snapshots read as) and its From. */
   mailbox: string;
   from: string;
+  /** Encrypt was ticked: restored, so a reload cannot turn it into a draft saved as readable text. */
+  encrypt?: boolean;
   savedAt: string;
 };
 
@@ -188,6 +191,7 @@ export type DraftInput = {
   attachments: ComposeAttachment[];
   mailbox: string;
   from: string;
+  encrypt?: boolean;
 };
 
 /**
@@ -197,7 +201,7 @@ export type DraftInput = {
  * markup before deciding — otherwise every freshly opened compose window looks
  * like unsaved work and stomps a real snapshot with an empty one.
  */
-export function hasContent(draft: Omit<DraftInput, "mailbox" | "from">): boolean {
+export function hasContent(draft: Omit<DraftInput, "mailbox" | "from" | "encrypt">): boolean {
   const bodyText = new DOMParser().parseFromString(draft.body, "text/html").body.textContent?.trim() ?? "";
   return Boolean(
     draft.to.trim() ||
@@ -207,6 +211,11 @@ export function hasContent(draft: Omit<DraftInput, "mailbox" | "from">): boolean
       bodyText ||
       draft.attachments.length
   );
+}
+
+/** Whether a snapshot can be written now: the PGP state has loaded, and a key to seal to is open if the account has one. */
+export function canStoreSnapshot(): boolean {
+  return pgpCustody() !== "unknown" && !needsUnlock();
 }
 
 /**
@@ -223,18 +232,14 @@ export function hasContent(draft: Omit<DraftInput, "mailbox" | "from">): boolean
  * snapshot for what may be a client-custody account is the wrong default.
  */
 export async function saveDraftSnapshot(userId: string, draft: DraftInput): Promise<"saved" | "skipped" | "failed"> {
-  if (!userId) return "skipped";
+  if (!userId || !canStoreSnapshot()) return "skipped";
   const custody = pgpCustody();
-  if (custody === "unknown") return "skipped";
-  if (custody === "client" && needsUnlock()) return "skipped";
-  // Sealing is asynchronous and a clear is not. A clear that lands while
-  // the seal is in flight (Save Draft, Trash, logout, all a second after the
-  // last keystroke) must win, or the write below resurrects what was just
-  // discarded.
-  const generation = clearGeneration.get(userId) ?? 0;
+  // Sealing is asynchronous. A clear or a newer save that lands while this
+  // seal is in flight must win, or the write below resurrects what was just
+  // discarded, or puts back an older Encrypt choice.
+  const generation = bumpGeneration(userId);
   try {
     if (!hasContent(draft)) {
-      bumpClearGeneration(userId);
       draftStorage().removeItem(storageKey(userId));
       return "saved";
     }
@@ -246,13 +251,14 @@ export async function saveDraftSnapshot(userId: string, draft: DraftInput): Prom
       body: draft.body,
       attachmentNames: draft.attachments.map((a) => a.name),
       mailbox: draft.mailbox,
-      from: draft.from
+      from: draft.from,
+      encrypt: draft.encrypt === true
     };
     const savedAt = new Date().toISOString();
     let stored: StoredSnapshot;
     if (custody === "client") {
       const sealed = await sealToSelf(JSON.stringify(fields));
-      if ((clearGeneration.get(userId) ?? 0) !== generation) return "skipped";
+      if (snapshotGeneration.get(userId) !== generation) return "skipped";
       stored = { version: SNAPSHOT_VERSION, savedAt, sealed };
     } else {
       stored = { version: SNAPSHOT_VERSION, savedAt, fields };
@@ -267,10 +273,29 @@ export async function saveDraftSnapshot(userId: string, draft: DraftInput): Prom
 }
 
 /**
- * loadDraftSnapshot returns the stored draft; "locked" when one is sealed and
- * the vault is not open, so the caller can ask for an unlock and try again;
- * null if there is none, it is unreadable, or another version wrote it.
+ * Seals a snapshot stored in the clear before the account had a key of its
+ * own. Called whenever the PGP session changes; does nothing until the vault
+ * is open, because the key to seal to comes from the unlocked keyring.
+ *
+ * ponytail: until that unlock the text stays readable in this tab's storage.
+ * Sealing it while locked would need a public key checked without the vault.
  */
+export async function sealStoredSnapshot(userId: string): Promise<void> {
+  if (!userId || pgpCustody() !== "client" || needsUnlock()) return;
+  try {
+    const raw = draftStorage().getItem(storageKey(userId));
+    if (!raw) return;
+    const { fields, ...rest } = JSON.parse(raw) as StoredSnapshot;
+    if (!fields) return;
+    const sealed = await sealToSelf(JSON.stringify(fields));
+    // Whatever was written or cleared meanwhile is newer.
+    if (draftStorage().getItem(storageKey(userId)) !== raw) return;
+    draftStorage().setItem(storageKey(userId), JSON.stringify({ ...rest, sealed }));
+  } catch {
+    // Left as it was: it may be the only copy, and it still expires.
+  }
+}
+
 /**
  * Whether a snapshot is stored for userId, without reading, decrypting,
  * expiring or deleting it (loadDraftSnapshot deletes what it cannot open,
@@ -284,30 +309,45 @@ export function hasDraftSnapshot(userId: string): boolean {
   }
 }
 
+/**
+ * loadDraftSnapshot returns the stored draft; "locked" when the account's own
+ * key is not open, so the caller can ask for an unlock and try again (also for
+ * one stored before that key existed, or when it locks while the copy is being
+ * opened); null if there is none, it is unreadable, or another version wrote
+ * it. What cannot be restored is deleted, but only the copy that was read: a
+ * newer one may have been stored while the old one was being opened.
+ */
 export async function loadDraftSnapshot(userId: string): Promise<DraftSnapshot | "locked" | null> {
   if (!userId) return null;
+  const stillOpen = keySession();
+  let raw: string | null = null;
+  const dropRead = () => {
+    if (draftStorage().getItem(storageKey(userId)) === raw) draftStorage().removeItem(storageKey(userId));
+  };
   try {
-    const raw = draftStorage().getItem(storageKey(userId));
+    raw = draftStorage().getItem(storageKey(userId));
     if (!raw) return null;
     const stored = JSON.parse(raw) as Partial<StoredSnapshot>;
     if (stored?.version !== SNAPSHOT_VERSION) {
-      draftStorage().removeItem(storageKey(userId));
+      dropRead();
       return null;
     }
     // Expire on read as well as on the startup sweep: this is the path that
     // must never hand back a stale draft, whatever the sweep did or didn't
     // catch (storage written by another tab since startup, a clock change).
     if (isExpired(stored.savedAt, Date.now())) {
-      draftStorage().removeItem(storageKey(userId));
+      dropRead();
       return null;
     }
+    // A sealed copy is also locked before the PGP state has loaded, or it
+    // would be taken for unreadable below and deleted.
+    if (needsUnlock() || (typeof stored.sealed === "string" && !canStoreSnapshot())) return "locked";
     let fields: Partial<NonNullable<StoredSnapshot["fields"]>> | undefined = stored.fields;
     if (typeof stored.sealed === "string") {
-      if (needsUnlock()) return "locked";
       fields = JSON.parse(await openSealedToSelf(stored.sealed)) as typeof fields;
     }
     if (!fields || typeof fields !== "object") {
-      draftStorage().removeItem(storageKey(userId));
+      dropRead();
       return null;
     }
     return {
@@ -322,13 +362,21 @@ export async function loadDraftSnapshot(userId: string): Promise<DraftSnapshot |
         : [],
       mailbox: typeof fields.mailbox === "string" ? fields.mailbox : "",
       from: typeof fields.from === "string" ? fields.from : "",
+      encrypt: fields.encrypt === true,
       savedAt: stored.savedAt ?? ""
     };
   } catch {
+    // The key locked meanwhile: that says nothing about the copy.
+    if (!canStoreSnapshot()) return "locked";
+    try {
+      stillOpen();
+    } catch {
+      return loadDraftSnapshot(userId); // and is open again
+    }
     // Unreadable, or sealed under a key this vault no longer holds. Either
     // way it cannot be restored, and it must not linger.
     try {
-      draftStorage().removeItem(storageKey(userId));
+      dropRead();
     } catch {
       // See saveDraftSnapshot.
     }
@@ -341,20 +389,35 @@ export async function loadDraftSnapshot(userId: string): Promise<DraftSnapshot |
  * (sent, or written to a real IMAP draft) or deliberately abandoned (trashed),
  * and on logout so the next person at this browser cannot read it.
  */
-/** Bumped by every clear so an in-flight save can tell it has been overtaken. */
-const clearGeneration = new Map<string, number>();
+/** Bumped by every save and clear so an in-flight save can tell it has been overtaken. */
+const snapshotGeneration = new Map<string, number>();
 
-function bumpClearGeneration(userId: string): void {
-  clearGeneration.set(userId, (clearGeneration.get(userId) ?? 0) + 1);
+function bumpGeneration(userId: string): number {
+  const next = (snapshotGeneration.get(userId) ?? 0) + 1;
+  snapshotGeneration.set(userId, next);
+  return next;
 }
 
 export function clearDraftSnapshot(userId: string): void {
   if (!userId) return;
-  bumpClearGeneration(userId);
+  bumpGeneration(userId);
   try {
     draftStorage().removeItem(storageKey(userId));
   } catch {
     // See saveDraftSnapshot.
+  }
+}
+
+/** Drops every other account's draft in this tab, one still being sealed included. Called when userId signs in. */
+export function clearOtherDraftSnapshots(userId: string): void {
+  let stored: string[] = [];
+  try {
+    stored = Object.keys(draftStorage()).filter((k) => k.startsWith(KEY_PREFIX)).map((k) => k.slice(KEY_PREFIX.length));
+  } catch {
+    // See saveDraftSnapshot.
+  }
+  for (const id of new Set([...stored, ...snapshotGeneration.keys()])) {
+    if (id !== userId) clearDraftSnapshot(id);
   }
 }
 

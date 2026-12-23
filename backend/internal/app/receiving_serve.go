@@ -102,11 +102,16 @@ func (e errReader) Read([]byte) (int, error) { return 0, e.err }
 // runReceivingServe opens the receiving runtime once, as the daemon's import
 // loop does, and answers forwarded commands until SIGTERM.
 func runReceivingServe(args []string) error {
-	if len(args) == 2 && args[0] == "--tls" {
-		return runReceivingServeTLS(args[1])
-	}
-	if len(args) != 0 {
+	tls := len(args) == 2 && args[0] == "--tls"
+	if !tls && len(args) != 0 {
 		return errors.New("usage: receiving serve")
+	}
+	guard, err := checkRestored(context.Background())
+	if err != nil {
+		return err
+	}
+	if tls {
+		return runReceivingServeTLS(args[1], guard)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -127,6 +132,9 @@ func runReceivingServe(args []string) error {
 	}
 	defer r.close()
 	if r.tenancy != nil {
+		if err := awaitRestoreRun(ctx, r.state); err != nil {
+			return err
+		}
 		if err := r.openHostedSorter(); err != nil {
 			return err
 		}
@@ -136,7 +144,8 @@ func runReceivingServe(args []string) error {
 		return err
 	}
 	slog.Info("receiving server listening", "actor", receivingGateway, "task_id", "native-receiving")
-	return serveReceiving(ctx, ln, func(conn net.Conn) { r.serveConn(conn.(*net.UnixConn)) })
+	ctx, ended := guard.watch(ctx, r.state)
+	return ended(serveReceiving(ctx, ln, func(conn net.Conn) { r.serveConn(conn.(*net.UnixConn)) }))
 }
 
 // serveReceiving answers connections until ctx ends, at most receivingServeHandlers at once.

@@ -71,6 +71,9 @@ func Run(args []string) error {
 	if len(args) > 0 && args[0] == "shared-v2" {
 		return runSharedV2(args[1:], os.Stdout)
 	}
+	if len(args) > 0 && args[0] == fenceRestoredCommand {
+		return runFenceRestored(args[1:], os.Stdout)
+	}
 	// Validates its flags before connecting, then runs dbbackend.Check itself.
 	if len(args) > 0 && args[0] == "body-size-histogram" {
 		return runBodySizeHistogram(args[1:], os.Stdout)
@@ -168,6 +171,7 @@ func Run(args []string) error {
 	if err = config.CheckEnv(); err != nil {
 		return err
 	}
+	var guard *restoreGuard
 	// Past the release gate: every cell a multi start serves needs its masked relay region code
 	// (MH9), checked before any store opens.
 	if tmode, _, _ := config.Tenancy(); tmode == config.TenancyMulti {
@@ -177,6 +181,9 @@ func Run(args []string) error {
 		}
 		if err == nil {
 			err = probeObjectStorage(cells)
+		}
+		if err == nil {
+			guard, err = checkRestored(context.Background())
 		}
 		if err != nil {
 			return err
@@ -400,6 +407,7 @@ func Run(args []string) error {
 	// lets tests drive shutdown without signalling the whole process.
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
+	ctx, ended := guard.watch(ctx, store)
 	go kycal.Run(ctx, kyIdentityDirectory(configDir), logger)
 	if *mode != "daemon" {
 		dir := kyIdentityDirectory(configDir)
@@ -414,11 +422,11 @@ func Run(args []string) error {
 	}
 	switch *mode {
 	case "daemon":
-		return runDaemon(ctx, deps)
+		return ended(runDaemon(ctx, deps))
 	case "server":
-		return runServer(ctx, deps)
+		return ended(runServer(ctx, deps))
 	case "all":
-		return runAll(ctx, deps)
+		return ended(runAll(ctx, deps))
 	default:
 		return errors.New("invalid mode; expected daemon, server, all, or bootstrap-admin")
 	}

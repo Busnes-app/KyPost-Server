@@ -160,8 +160,8 @@ RUN set -eu; \
 	dir=/opt/kypost/models/potion-base-8M; \
 	base="https://huggingface.co/minishlab/potion-base-8M/resolve/${EMBED_MODEL_REVISION}"; \
 	mkdir -p "$dir"; \
-	curl -fsSL -o "$dir/model.safetensors" "$base/model.safetensors"; \
-	curl -fsSL -o "$dir/tokenizer.json" "$base/tokenizer.json"; \
+	curl -fsSL --retry 5 --retry-delay 15 --retry-max-time 300 -o "$dir/model.safetensors" "$base/model.safetensors"; \
+	curl -fsSL --retry 5 --retry-delay 15 --retry-max-time 300 -o "$dir/tokenizer.json" "$base/tokenizer.json"; \
 	printf '%s  %s\n%s  %s\n' \
 		"${EMBED_MODEL_SHA256}" "$dir/model.safetensors" \
 		"${EMBED_TOKENIZER_SHA256}" "$dir/tokenizer.json" | sha256sum -c -; \
