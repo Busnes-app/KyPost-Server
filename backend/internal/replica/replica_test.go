@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -543,6 +544,33 @@ func TestCellsAreSharedOnlyWhenSet(t *testing.T) {
 	}
 }
 
+// KY_APPLE_APP_ID joins the record only when set. A replica that has it runs beside one that
+// does not, in either order (a rollout, and a rollback to a build that does not know it);
+// two different IDs are refused.
+func TestAppleAppIDIsSharedOnlyWhenSet(t *testing.T) {
+	key := fingerprintKey(t)
+	with := func(id string) map[string]string {
+		got, err := Fingerprint(key, env(map[string]string{config.AppleAppIDEnv: id}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	unset, production, staging := with(""), with("TATYN4X57D.org.kysecurity.mail"), with("TATYN4X57D.org.kysecurity.mail.staging")
+	if _, ok := unset[config.AppleAppIDEnv]; ok {
+		t.Error("an unset app ID is in the record")
+	}
+	if got := Diff(unset, staging); len(got) != 0 {
+		t.Errorf("adding it beside a replica without it: %v", got)
+	}
+	if got := Diff(staging, unset); len(got) != 0 {
+		t.Errorf("rolling back to a build without it: %v", got)
+	}
+	if got := Diff(production, staging); !slices.Equal(got, []string{config.AppleAppIDEnv}) {
+		t.Errorf("two different app IDs: %v", got)
+	}
+}
+
 // A replica serving other cells than the deployment's record is refused at start.
 func TestReplicaWithOtherCellsRefused(t *testing.T) {
 	dbbackend.RequirePostgres(t)
@@ -600,5 +628,42 @@ func TestScannerSettingsComparedWhenUnset(t *testing.T) {
 		if err := CheckConfig(ctx, globalStore(t, dir), key, nil); !errors.Is(err, ErrConfigMismatch) || !strings.Contains(err.Error(), "KYPOST_OUTBOUND_RSPAMD_URL") {
 			t.Fatalf("mixed scanning replicas: %v", err)
 		}
+	}
+}
+
+// Another bucket, endpoint or prefix refuses the start, so no process reads message bodies
+// from a place this deployment did not write them to: also when the prefix was never set, or
+// is no longer.
+func TestCheckConfigRefusesAnotherBucket(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	key := fingerprintKey(t)
+	for name, c := range map[string]struct{ before, after map[string]string }{
+		"bucket":           {nil, map[string]string{"KYPOST_S3_BUCKET": "copy"}},
+		"endpoint":         {nil, map[string]string{"KYPOST_S3_ENDPOINT": "https://other.example.test"}},
+		"prefix":           {map[string]string{"KYPOST_S3_PREFIX": "mail"}, map[string]string{"KYPOST_S3_PREFIX": "mial"}},
+		"prefix set":       {nil, map[string]string{"KYPOST_S3_PREFIX": "mail"}},
+		"prefix taken out": {map[string]string{"KYPOST_S3_PREFIX": "mail"}, map[string]string{"KYPOST_S3_PREFIX": ""}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("KYPOST_TENANCY", "multi")
+			t.Setenv("KYPOST_S3_ENDPOINT", "https://s3.example.test")
+			t.Setenv("KYPOST_S3_BUCKET", "mail")
+			t.Setenv("KYPOST_S3_PREFIX", "")
+			for k, v := range c.before {
+				t.Setenv(k, v)
+			}
+			dir := t.TempDir()
+			if err := CheckConfig(t.Context(), globalStore(t, dir), key, nil); err != nil {
+				t.Fatal(err)
+			}
+			var changed string
+			for k, v := range c.after {
+				changed = k
+				t.Setenv(k, v)
+			}
+			if err := CheckConfig(t.Context(), globalStore(t, dir), key, nil); !errors.Is(err, ErrConfigMismatch) || !strings.Contains(err.Error(), changed) {
+				t.Fatalf("a start with another %s: %v", changed, err)
+			}
+		})
 	}
 }

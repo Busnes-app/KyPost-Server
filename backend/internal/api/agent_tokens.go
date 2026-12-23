@@ -208,6 +208,9 @@ func (s *Server) handleCreateAgentToken(w http.ResponseWriter, r *http.Request) 
 		expiresAt = now.Add(agentTokenMaxLifetime).Unix()
 	}
 	t := state.AgentToken{ID: id, UserID: ac.UserID, Label: label, Hash: hash, Scope: req.Scope, CreatedAt: now.Unix(), ExpiresAt: expiresAt, CredentialGeneration: ac.CredentialGeneration}
+	if s.agentTokenHook != nil {
+		s.agentTokenHook("write")
+	}
 	switch err := s.globalStore.CreateAgentToken(r.Context(), t, maxAgentTokensPerUser); {
 	case errors.Is(err, state.ErrAgentTokenLimit):
 		http.Error(w, "revoke an AI agent token before creating another", http.StatusConflict)
@@ -224,8 +227,32 @@ func (s *Server) handleCreateAgentToken(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
+	if !s.keepAgentToken(w, r, ac.UserID, id, now.Unix()) {
+		return
+	}
 	s.logAgentToken(ac.UserID, "agent_token.create", id, req.Scope)
 	writeJSON(w, http.StatusCreated, map[string]any{"token": token, "agentToken": viewOfAgentToken(t, now)})
+}
+
+// keepAgentToken is asked after a token is written and before its secret is returned: a
+// sign-out everywhere that was applied meanwhile deleted what it found, so the token is
+// withdrawn here (applyAgentTokensLogout). Not knowing withdraws it too. On false the
+// response has been written.
+func (s *Server) keepAgentToken(w http.ResponseWriter, r *http.Request, userID, id string, createdAt int64) bool {
+	signedOut, err := s.agentTokenSignedOut(userID, createdAt)
+	if err == nil && !signedOut {
+		return true
+	}
+	// Failing leaves a token whose secret nobody was given.
+	if derr := s.globalStore.DeleteAgentToken(r.Context(), userID, id); derr != nil && !errors.Is(derr, state.ErrAgentTokenNotFound) {
+		s.logger.Error("agent token not withdrawn", "user_id", userID, "error", derr.Error())
+	}
+	if err != nil {
+		writeUnavailable(w)
+		return false
+	}
+	writeJSON(w, http.StatusConflict, map[string]any{"error": "you signed out everywhere at the same time, so this token was not kept; create a new one"})
+	return false
 }
 
 // handleSetAgentTokenScope changes a token's access level. Widening an agent's
@@ -311,6 +338,9 @@ func (s *Server) handleRenewAgentToken(w http.ResponseWriter, r *http.Request) {
 	if s.multiTenant() {
 		expiresAt = now.Add(agentTokenMaxLifetime).Unix()
 	}
+	if s.agentTokenHook != nil {
+		s.agentTokenHook("write")
+	}
 	switch err := s.globalStore.RenewAgentToken(r.Context(), ac.UserID, t.ID, hash, now.Unix(), expiresAt, ac.CredentialGeneration); {
 	case errors.Is(err, state.ErrAgentTokenNotFound):
 		http.Error(w, "AI agent token not found", http.StatusNotFound)
@@ -322,6 +352,9 @@ func (s *Server) handleRenewAgentToken(w http.ResponseWriter, r *http.Request) {
 	if _, _, live := s.sessionOf(r); !live {
 		_ = s.globalStore.DeleteAgentToken(r.Context(), ac.UserID, t.ID)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		return
+	}
+	if !s.keepAgentToken(w, r, ac.UserID, t.ID, now.Unix()) {
 		return
 	}
 	s.logAgentToken(ac.UserID, "agent_token.renew", t.ID, t.Scope)

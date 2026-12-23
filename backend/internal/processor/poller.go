@@ -1505,16 +1505,19 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 		// not be rationed by the rate limit, nor skipped by a rule that moves,
 		// deletes or stops, or by a classifier failure. Flagging first also means
 		// the keyword travels with the message if a rule moves it.
-		phish := p.flagAppImpersonation(ctx, uc, msg, ownAddress)
-		if phish {
-			p.mirrorPhishKeyword(mailCache, msg)
-		}
-		if p.orgGate == nil && harvestEnabled {
-			p.harvestAutocrypt(ctx, uc, msg, harvestSuppressed)
-		}
-		p.forwardInvitation(ctx, uc, msg)
-		if !phish && (p.orgGate == nil || !msg.PGPEncrypted) {
-			p.outOfOfficeReply(ctx, uc, msg, ownAddress)
+		// A lost message has only its envelope: handleMessage records the loss, nothing else runs.
+		if !msg.Lost {
+			phish := p.flagAppImpersonation(ctx, uc, msg, ownAddress)
+			if phish {
+				p.mirrorPhishKeyword(mailCache, msg)
+			}
+			if p.orgGate == nil && harvestEnabled {
+				p.harvestAutocrypt(ctx, uc, msg, harvestSuppressed)
+			}
+			p.forwardInvitation(ctx, uc, msg)
+			if !phish && (p.orgGate == nil || !msg.PGPEncrypted) {
+				p.outOfOfficeReply(ctx, uc, msg, ownAddress)
+			}
 		}
 		// Messages already sorted at import (rules and labels applied in their
 		// storing transaction) skip header re-checks, embedding/LLM rate quota,

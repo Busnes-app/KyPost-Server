@@ -111,6 +111,17 @@ func TestLostBody(t *testing.T) {
 				t.Errorf("%d lost bodies, %d waiting: %v", n, waiting, err)
 			}
 
+			// A message expunged while the check runs is not counted any more.
+			var kept storedBody
+			must(t, s.db.QueryRow("SELECT object,size,sha256 FROM bodies WHERE message_id=?", ids[1]).Scan(&kept.object, &kept.size, &kept.sum))
+			b.onGet = func() { _, _ = s.db.Exec("DELETE FROM bodies WHERE message_id=?", ids[1]) }
+			if n, waiting, err := s.LostBodies(ctx); err != nil || n != 0 || waiting != 0 {
+				t.Errorf("%d lost bodies, %d waiting after the expunge: %v", n, waiting, err)
+			}
+			b.onGet = nil
+			_, err = s.db.Exec("INSERT INTO bodies(message_id,object,size,sha256,missing_since,missing_tries) VALUES(?,?,?,?,1,?)", ids[1], kept.object, kept.size, kept.sum, lostTries)
+			must(t, err)
+
 			// Brought back, it is shown at once and no longer counted.
 			b.swap(path, old)
 			if got, err := c.GetMessageBodies(ctx, "INBOX", ids); err != nil || !strings.Contains(got[ids[1]].Body, "needle1") || got[ids[1]].Lost {
@@ -139,7 +150,7 @@ func TestOutageAndWrongPrefixLoseNothing(t *testing.T) {
 		var tries int
 		must(t, s.db.QueryRow("SELECT max(missing_tries) FROM bodies").Scan(&tries))
 		lost, waiting, err := s.LostBodies(context.Background())
-		if err != nil || lost != 0 || waiting != wantWaiting || tries != wantWaiting {
+		if err != nil || lost != 0 || waiting != wantWaiting || tries != min(wantWaiting, 1) {
 			t.Errorf("%d lost, %d waiting, %d tries, want %d waiting: %v", lost, waiting, tries, wantWaiting, err)
 		}
 	}
@@ -164,7 +175,7 @@ func TestOutageAndWrongPrefixLoseNothing(t *testing.T) {
 		for i := range 2 {
 			appendLoss(t, s, 3+i)
 		}
-		never(t, s, c, fmt.Sprint(ids[0]), 1)
+		never(t, s, c, fmt.Sprint(ids[0]), 2) // it and the older one, which the search read
 	})
 	// Nor does it lose the first body, which has no older one to compare with.
 	t.Run("a wrong prefix from the first body on", func(t *testing.T) {
@@ -194,11 +205,34 @@ func TestLostHourNeedsAnOlderBody(t *testing.T) {
 			if _, waiting, err := s.LostBodies(context.Background()); err != nil || waiting != 1 {
 				t.Fatalf("%d waiting: %v", waiting, err)
 			}
-			// The first try is on record and LostBodies made the second.
-			if n, _ := passes(t, s, c, fmt.Sprint(ids[0]), lostStep, 20); n != lostTries-2 {
-				t.Errorf("lost %d polls after the first older body read, want %d", n, lostTries-2)
+			// The first try is on record and LostBodies made the second; the third is a step later,
+			// although the first is days old.
+			if n, _ := passes(t, s, c, fmt.Sprint(ids[0]), lostStep, 20); n != lostTries-1 {
+				t.Errorf("lost %d polls after the first older body read, want %d", n, lostTries-1)
 			}
 		})
+	}
+}
+
+// One readable body, the oldest, among many damaged ones is proof enough: the search finds it,
+// and every later try begins with it.
+func TestLostAmongManyDamagedBodies(t *testing.T) {
+	b, s, c, ids := lossMailbox(t, 60)
+	for _, id := range ids[1:59] {
+		b.swap(objectPath(t, s, id), nil)
+	}
+	checkpoint := fmt.Sprint(ids[57])
+	if n, lost := passes(t, s, c, checkpoint, lostStep, 20); n != lostTries || fmt.Sprint(lost) != "[true false]" {
+		t.Fatalf("past the lost body after %d polls, handed %v, want %d polls", n, lost, lostTries)
+	}
+	b.watchFree()
+	if reads, _ := s.olderReads(context.Background(), int64(ids[58]), 1); !reads || len(b.asked) != 1 {
+		t.Errorf("found an older body: %v, after %d reads, want 1", reads, len(b.asked))
+	}
+	// Without it nothing else is lost, however many are gone.
+	b.swap(objectPath(t, s, ids[0]), nil)
+	if n, _ := passes(t, s, c, fmt.Sprint(ids[30]), 24*time.Hour, 20); n != 0 {
+		t.Errorf("lost after %d polls with no older body that reads", n)
 	}
 }
 
@@ -221,6 +255,31 @@ func TestOldInsertIntoBodies(t *testing.T) {
 		must(t, s.db.QueryRow("SELECT missing_since,missing_tries FROM bodies WHERE message_id=?", id).Scan(&since, &tries))
 		if since != 0 || tries != 0 {
 			t.Errorf("%s: missing_since %d, missing_tries %d", q, since, tries)
+		}
+	}
+}
+
+// What is recorded about a failed read, or about the body being back, is about the object that
+// was read: a body stored in its place in between keeps its own count.
+func TestReplacedBodyKeepsItsOwnCount(t *testing.T) {
+	ctx := context.Background()
+	for what, tries := range map[string]int{"a healthy body": 0, "a body with failed reads": 3} {
+		_, s, _, ids := lossMailbox(t, 3)
+		_, err := s.db.Exec("UPDATE bodies SET missing_since=1,missing_tries=2 WHERE message_id=?", ids[1])
+		must(t, err)
+		other := appendLoss(t, s, 9) // its object takes the message's place
+		must(t, s.ReplacedDuringLossCheckForTest(ctx, func() {
+			var b storedBody
+			must(t, s.db.QueryRow("SELECT object,size,sha256 FROM bodies WHERE message_id=?", other).Scan(&b.object, &b.size, &b.sum))
+			_, err := s.db.Exec("DELETE FROM bodies WHERE message_id=?", other)
+			must(t, err)
+			_, err = s.db.Exec("UPDATE bodies SET object=?,size=?,sha256=?,missing_since=?,missing_tries=? WHERE message_id=?", b.object, b.size, b.sum, tries, tries, ids[1])
+			must(t, err)
+		}))
+		var got int
+		must(t, s.db.QueryRow("SELECT missing_tries FROM bodies WHERE message_id=?", ids[1]).Scan(&got))
+		if got != tries {
+			t.Errorf("%s in its place: %d failed reads, want its own %d", what, got, tries)
 		}
 	}
 }

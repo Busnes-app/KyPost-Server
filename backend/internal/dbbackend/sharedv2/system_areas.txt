@@ -147,6 +147,7 @@ kypost_state.agent_tokens SELECT, INSERT, UPDATE, DELETE
 	state.Store.BackfillAgentTokenExpiry
 	state.Store.CreateAgentToken
 	state.Store.DeleteAgentToken
+	state.Store.DeleteAgentTokensCreatedBy
 	state.Store.DeleteStaleAgentTokens
 	state.Store.DeleteUserAgentTokens
 	state.Store.ExpireIdleAgentTokens
@@ -675,6 +676,7 @@ kypost_ingress.sealed SELECT, INSERT, UPDATE, DELETE
 [platform] Platform: no tenant's rows; ends when no other area is left
 kypost_catalog.stores SELECT
 	api.Server.readAuthSnapshotPG
+	app.readConnection
 	dbbackend.CatalogUnderForTest
 	dbbackend.CreateSchemaTx
 	dbbackend.DirectoryTombstoned
@@ -720,7 +722,6 @@ kypost_state.meta SELECT, INSERT, UPDATE, DELETE
 	state.Store.EndSSOSessions
 	state.Store.RaiseRestoreMark
 	state.Store.RecordTenancy
-	state.Store.RestoreMark
 	state.Store.RestoreMarkDue
 	state.Store.RevokeUserSessions
 	state.Store.SessionWithSSOEpoch
