@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Tests run their stores on Postgres when KYPOST_TEST_DATABASE_URL is set: a store at a
@@ -155,6 +157,11 @@ func ResetPoolsForTest() {
 }
 
 // SetURLForTest points the process at rawURL ("" for SQLite) until the test ends.
+//
+// It closes the pool of the database it leaves, both ways: a process has one database, and
+// CheckConnections counts on that. A pool that stayed would open connections by itself
+// (EnvMinConns), and the check would take the other database for this one, restored. A store
+// opened before the switch is of no use after it; the first open afterwards makes a new pool.
 func SetURLForTest(t testing.TB, rawURL string) {
 	t.Helper()
 	if !testing.Testing() {
@@ -162,11 +169,20 @@ func SetURLForTest(t testing.TB, rawURL string) {
 	}
 	swap := func(s *selection) {
 		mu.Lock()
-		defer mu.Unlock()
 		if catalog != nil {
 			_ = catalog.Close()
 		}
+		var left *pgxpool.Pool
+		if selected != nil && selected.url != s.url {
+			left = pools[selected.url]
+			delete(pools, selected.url)
+			keyHoldSlots.Delete(left)
+		}
 		catalog, ready, selected = nil, false, s
+		mu.Unlock()
+		if left != nil {
+			left.Close()
+		}
 	}
 	mu.Lock()
 	old := selected
@@ -176,21 +192,7 @@ func SetURLForTest(t testing.TB, rawURL string) {
 		old = &s
 	}
 	swap(&selection{url: rawURL})
-	t.Cleanup(func() {
-		swap(old)
-		if rawURL == old.url {
-			return
-		}
-		// The test's own shared pool goes with it.
-		mu.Lock()
-		p := pools[rawURL]
-		keyHoldSlots.Delete(pools[rawURL])
-		delete(pools, rawURL)
-		mu.Unlock()
-		if p != nil {
-			p.Close()
-		}
-	})
+	t.Cleanup(func() { swap(old) })
 }
 
 // BubblePoolForTest gives a synctest bubble connections of its own. Call it

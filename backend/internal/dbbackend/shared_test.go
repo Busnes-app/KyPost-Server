@@ -13,12 +13,16 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgtest"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const orgRowsDDL = `CREATE TABLE IF NOT EXISTS org_rows (org TEXT NOT NULL, n BIGINT NOT NULL)`
@@ -753,5 +757,50 @@ func TestSharedPoolMaxSchemasPerConnRecyclesBackends(t *testing.T) {
 	}
 	if len(pids) < 2 {
 		t.Fatalf("expected backend retirement across %d distinct stores with cap=3, saw only %d PID(s): %v", len(stores), len(pids), pids)
+	}
+}
+
+// CheckConnections takes the process for one with a single database. A test that moves on to
+// another one leaves no pool behind that could still open connections, now or by itself later.
+func TestALeftDatabaseOpensNoConnection(t *testing.T) {
+	RequirePostgres(t)
+	pool := func() *pgxpool.Pool {
+		t.Helper()
+		if _, err := root(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return pools[selected.url]
+	}
+	left := []*pgxpool.Pool{pool()}
+	t.Run("switched", func(t *testing.T) {
+		FreshDatabaseForTest(t)
+		left = append(left, pool())
+		u, err := url.Parse(FreshDatabaseForTest(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var other atomic.Pointer[string]
+		CheckConnections(func(ctx context.Context, c *pgx.Conn) error {
+			var name string
+			err := c.QueryRow(ctx, `SELECT current_database()`, pgx.QueryExecModeExec).Scan(&name)
+			if err == nil && name != strings.TrimPrefix(u.Path, "/") {
+				other.Store(&name)
+			}
+			return err
+		})
+		defer CheckConnections(nil)
+		for _, p := range left {
+			if c, err := p.Acquire(t.Context()); err == nil {
+				c.Release()
+			}
+		}
+		if name := other.Load(); name != nil {
+			t.Errorf("the process is at %s, and the check was asked about %s", u.Path, *name)
+		}
+	})
+	if db, err := root(t.Context()); err != nil || db.PingContext(t.Context()) != nil {
+		t.Error("the first database does not work after the switch back:", err)
 	}
 }
