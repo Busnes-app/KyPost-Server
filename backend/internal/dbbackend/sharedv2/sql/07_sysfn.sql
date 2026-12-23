@@ -42,6 +42,33 @@ CREATE OR REPLACE TRIGGER forbid_purge_regression
     BEFORE UPDATE OR DELETE ON kypost_tenancy.org_purges
     FOR EACH ROW EXECUTE FUNCTION kypost_tenancy.forbid_purge_regression();
 
+-- What a signed purge covers is fixed with the order: kypost_system writes an
+-- unsigned request, and may add nothing to it afterwards. The entries stay for
+-- good, so forbid_purged_admission keeps every erased ID out.
+CREATE OR REPLACE FUNCTION kypost_tenancy.forbid_signed_purge_change()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_row  RECORD := COALESCE(NEW, OLD);
+    v_hash BYTEA;
+BEGIN
+    -- Locked before it is judged: a racing sys_authorize_purge has either
+    -- committed its hash here or counts this change.
+    SELECT p.auth_order_hash INTO v_hash FROM kypost_tenancy.org_purges AS p
+    WHERE p.org_id = v_row.org_id AND p.subject = v_row.subject
+    FOR SHARE;
+    IF TG_OP = 'UPDATE' OR v_hash IS NOT NULL THEN
+        RAISE EXCEPTION 'the entries of a signed purge are fixed' USING ERRCODE = '42501';
+    END IF;
+    RETURN v_row;
+END
+$fn$;
+CREATE OR REPLACE TRIGGER forbid_signed_purge_change
+    BEFORE INSERT OR UPDATE OR DELETE ON kypost_tenancy.org_purge_members
+    FOR EACH ROW EXECUTE FUNCTION kypost_tenancy.forbid_signed_purge_change();
+
 -- #1
 CREATE OR REPLACE FUNCTION kypost_mail.sys_org_usage_totals(p_org_ids TEXT[])
 RETURNS TABLE (org_id TEXT, total_records BIGINT, total_payload_bytes BIGINT)
@@ -243,6 +270,14 @@ BEGIN
             WHERE b.org_id = p_org_id AND b.status <> 'purged' AND (p_subject = ''
                 OR COALESCE(h.value::JSONB ->> 0, b.issuer) = p_issuer AND COALESCE(h.value::JSONB ->> 1, b.subject) = p_subject)
             UNION
+            -- One that the ledger has and that no mail was ever stored for.
+            SELECT 'mailbox', '', l.id
+            FROM kypost_native_authority.mailboxes AS l
+            LEFT JOIN kypost_native_authority.meta AS h ON h.key = 'handover:' || l.id
+            JOIN kypost_tenancy.subject_orgs AS o
+              ON o.issuer = COALESCE(h.value::JSONB ->> 0, l.issuer) AND o.subject = COALESCE(h.value::JSONB ->> 1, l.subject)
+            WHERE o.org_id = p_org_id AND (p_subject = '' OR o.issuer = p_issuer AND o.subject = p_subject)
+            UNION
             -- The account's issuer and subject are the only user -> subject relation. A user
             -- scope without an account goes with its org, not with a member.
             SELECT s.scope_kind, '', s.scope_id
@@ -251,6 +286,18 @@ BEGIN
                 OR s.scope_kind = 'user' AND EXISTS (
                     SELECT 1 FROM kypost_volumes.accounts AS a
                     WHERE a.id = s.scope_id AND a.issuer = p_issuer AND a.subject = p_subject))
+            UNION
+            -- An account without a scope: its owner never signed in, or a start was cut short
+            -- between the account, its org and its scope.
+            SELECT 'user', '', a.id
+            FROM kypost_volumes.accounts AS a
+            LEFT JOIN kypost_tenancy.user_orgs AS u ON u.user_id = a.id
+            LEFT JOIN kypost_tenancy.subject_orgs AS o ON o.issuer = a.issuer AND o.subject = a.subject
+            WHERE COALESCE(u.org_id, o.org_id) = p_org_id AND (p_subject = '' OR a.issuer = p_issuer AND a.subject = p_subject)
+            UNION
+            SELECT 'user', '', u.user_id
+            FROM kypost_tenancy.user_orgs AS u
+            WHERE u.org_id = p_org_id AND p_subject = ''
             UNION
             SELECT 'subject', o.issuer, o.subject
             FROM kypost_tenancy.subject_orgs AS o
@@ -370,8 +417,8 @@ BEGIN
     -- started_at and state are kept. Any other existing row is refused.
     INSERT INTO kypost_tenancy.org_purges AS p (org_id, subject, step, started_at, state, auth_order_hash)
     VALUES (v_org, v_subj, 0,
-            pg_catalog.floor(pg_catalog.date_part('epoch', v_now))::BIGINT, 'admission_blocked', v_hash)
-    ON CONFLICT (org_id, subject) DO UPDATE SET auth_order_hash = EXCLUDED.auth_order_hash
+            pg_catalog.floor(pg_catalog.date_part('epoch', v_now))::BIGINT, 'admission_blocked', NULL)
+    ON CONFLICT (org_id, subject) DO UPDATE SET state = p.state -- for its row lock
     WHERE p.auth_order_hash IS NULL AND p.state = 'admission_blocked';
     IF NOT FOUND THEN
         RAISE EXCEPTION 'purge order refused: a purge for this scope is already recorded' USING ERRCODE = '42501';
@@ -385,6 +432,8 @@ BEGIN
     IF (SELECT count(*) FROM kypost_tenancy.org_purge_members AS m WHERE m.org_id = v_org AND m.subject = v_subj) <> v_n THEN
         RAISE EXCEPTION 'purge order refused: a purge for this scope is already recorded with other entries' USING ERRCODE = '42501';
     END IF;
+    -- Last: from here on forbid_signed_purge_change lets no entry in or out.
+    UPDATE kypost_tenancy.org_purges SET auth_order_hash = v_hash WHERE org_id = v_org AND subject = v_subj;
     RETURN v_hash;
 END
 $fn$;
@@ -500,6 +549,68 @@ BEGIN
         v_rows := v_rows + v_n;
     END LOOP;
     RETURN v_rows;
+END
+$fn$;
+
+-- #9b: moves a signed purge to its next state, and only if that is true as far
+-- as the database can see:
+--   db_rows_removed     no table of kypost_mail or kypost_user_state has a row
+--                       that the purge covers, but the object names below;
+--   s3_objects_deleted  the caller found no object left in the bucket; the
+--                       names of deleted objects go with it;
+--   backups_expired     storage_erasure_due_at has passed.
+-- A state already reached is no error, so an interrupted purge repeats a call.
+CREATE OR REPLACE FUNCTION kypost_tenancy.sys_advance_purge(p_org_id TEXT, p_subject TEXT, p_state TEXT)
+RETURNS VOID
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    c_order CONSTANT TEXT[] := ARRAY['admission_blocked', 'db_rows_removed', 's3_objects_deleted', 'backups_expired'];
+    c_mine  CONSTANT TEXT := ' WHERE t.org_id = $1 AND ($2 = '''' OR EXISTS (SELECT 1 FROM kypost_tenancy.org_purge_members AS m
+        WHERE m.org_id = $1 AND m.subject = $2 AND m.kind <> ''subject'' AND m.id = t.%I))';
+    v_state TEXT;
+    v_due   BIGINT;
+    v_left  BOOLEAN;
+    t       RECORD;
+BEGIN
+    SELECT p.state, p.storage_erasure_due_at INTO v_state, v_due
+    FROM kypost_tenancy.org_purges AS p
+    WHERE p.org_id = p_org_id AND p.subject = p_subject AND p.auth_order_hash IS NOT NULL
+    FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'no authorized purge for this scope' USING ERRCODE = '42501';
+    END IF;
+    IF pg_catalog.array_position(c_order, v_state) >= pg_catalog.array_position(c_order, p_state) THEN
+        RETURN;
+    END IF;
+    IF pg_catalog.array_position(c_order, v_state) + 1 IS DISTINCT FROM pg_catalog.array_position(c_order, p_state) THEN
+        RAISE EXCEPTION 'a purge in state % does not move to %', v_state, p_state USING ERRCODE = '42501';
+    END IF;
+    FOR t IN
+        SELECT n.nspname, c.relname, a.attname, c.relname IN ('body_tombstones', 'body_orphans') AS objects
+        FROM pg_catalog.pg_class AS c
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+        LEFT JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid AND a.attnum > 0
+            AND a.attname = CASE n.nspname WHEN 'kypost_mail' THEN 'mailbox_id' ELSE 'scope_id' END
+        WHERE n.nspname IN ('kypost_mail', 'kypost_user_state') AND c.relkind IN ('r', 'p') AND NOT c.relispartition
+        ORDER BY 1, 2
+    LOOP
+        -- A table without the column fails here: format refuses a NULL name.
+        IF p_state = 'db_rows_removed' AND NOT t.objects THEN
+            EXECUTE pg_catalog.format('SELECT EXISTS (SELECT 1 FROM %I.%I AS t' || c_mine || ')', t.nspname, t.relname, t.attname)
+                INTO v_left USING p_org_id, p_subject;
+            IF v_left THEN
+                RAISE EXCEPTION 'the purge has rows left in %.%', t.nspname, t.relname USING ERRCODE = '55000';
+            END IF;
+        ELSIF p_state = 's3_objects_deleted' AND t.objects THEN
+            EXECUTE pg_catalog.format('DELETE FROM %I.%I AS t' || c_mine, t.nspname, t.relname, t.attname) USING p_org_id, p_subject;
+        END IF;
+    END LOOP;
+    IF p_state = 'backups_expired' AND COALESCE(pg_catalog.to_timestamp(v_due::DOUBLE PRECISION) > pg_catalog.statement_timestamp(), TRUE) THEN
+        RAISE EXCEPTION 'the backups of this purge have not expired' USING ERRCODE = '55000';
+    END IF;
+    UPDATE kypost_tenancy.org_purges SET state = p_state WHERE org_id = p_org_id AND subject = p_subject;
 END
 $fn$;
 

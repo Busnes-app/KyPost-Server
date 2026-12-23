@@ -86,7 +86,8 @@ GRANT SELECT, DELETE ON
     kypost_user_state.deferrals, kypost_user_state.sorter_predictions, kypost_user_state.sorter_corrections,
     kypost_user_state.snoozes, kypost_user_state.ooo_messages, kypost_user_state.ooo_senders
 TO kypost_sysfn;
-GRANT SELECT, INSERT ON kypost_mail.body_tombstones TO kypost_sysfn;
+GRANT SELECT, INSERT, DELETE ON kypost_mail.body_tombstones TO kypost_sysfn;
+GRANT SELECT, DELETE ON kypost_mail.body_orphans TO kypost_sysfn;
 GRANT UPDATE (status, purged_at) ON kypost_mail.mailboxes, kypost_user_state.scopes TO kypost_sysfn;
 -- sys_purge_mailbox's deletes fire the shared usage and mailbox_dirty triggers.
 GRANT UPDATE (records, payload_bytes) ON kypost_mail.mailboxes TO kypost_sysfn;
@@ -160,7 +161,8 @@ GRANT EXECUTE ON FUNCTION
     kypost_tenancy.sys_purge_list(TEXT, TEXT, TEXT),
     kypost_tenancy.sys_authorize_purge(BYTEA, SMALLINT, BYTEA, BYTEA),
     kypost_mail.sys_purge_mailbox(TEXT, TEXT),
-    kypost_user_state.sys_purge_scope(TEXT, TEXT)
+    kypost_user_state.sys_purge_scope(TEXT, TEXT),
+    kypost_tenancy.sys_advance_purge(TEXT, TEXT, TEXT)
 TO kypost_purge;
 -- An erasure's request names the database it is for.
 GRANT USAGE ON SCHEMA kypost_rls TO kypost_purge;

@@ -267,6 +267,30 @@ func TestPurgeList(t *testing.T) {
 	if err := authorize(p, sharedv2test.NewPurgeOrder(t, e.super, "orgA", "", "")); err != nil {
 		t.Errorf("a complete org purge: %v", err)
 	}
+	// Provisioning cut short: a mailbox only the ledger has, one of them passed on, an account
+	// no org names yet, and an org's user that has no account. An account of another org is not
+	// taken along by its subject.
+	if _, err := e.super.Exec(ctx, `
+		INSERT INTO kypost_native_authority.mailboxes (id, issuer, subject, kind, state, state_root, message_bytes, payload_bytes, records, source)
+		SELECT v.id, issuer, v.subject, kind, state, state_root, message_bytes, payload_bytes, records, source
+		FROM kypost_native_authority.mailboxes, (VALUES ('ledger', 'subjectB'), ('ledgerGiven', 'subjectA')) AS v(id, subject) WHERE mailboxes.id = 'mbxB';
+		INSERT INTO kypost_native_authority.meta (key, value) VALUES ('handover:ledgerGiven', '["iss","subjectB"]');
+		INSERT INTO kypost_volumes.accounts (id, username, issuer, subject, record) VALUES ('unbound', 'unbound', 'iss', 'subjectU', '\x00'), ('elsewhere', 'elsewhere', 'iss', 'subjectV', '\x00');
+		INSERT INTO kypost_tenancy.subject_orgs (issuer, subject, org_id) VALUES ('iss', 'subjectU', 'orgB'), ('iss', 'subjectV', 'orgB');
+		INSERT INTO kypost_tenancy.user_orgs (user_id, org_id) VALUES ('elsewhere', 'orgC'), ('noaccount', 'orgB')`); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := list("orgB", "iss", "subjectU"), entry("subject", "iss", "subjectU")+entry("user", "", "unbound"); got != want {
+		t.Errorf("a member whose account no org names: %q, want %q", got, want)
+	}
+	mailboxes, subject := entry("mailbox", "", "ledger")+entry("mailbox", "", "ledgerGiven")+entry("mailbox", "", "mbxB"), entry("subject", "iss", "subjectB")
+	if got, want := list("orgB", "iss", "subjectB"), mailboxes+subject+entry("user", "", "userB"); got != want {
+		t.Errorf("a member with ledger mailboxes: %q, want %q", got, want)
+	}
+	if got, want := list("orgB", "", ""), mailboxes+subject+entry("subject", "iss", "subjectU")+entry("subject", "iss", "subjectV")+
+		entry("user", "", "noaccount")+entry("user", "", "unbound")+entry("user", "", "userB"); got != want {
+		t.Errorf("a half-provisioned org: %q, want %q", got, want)
+	}
 	if _, err := e.super.Exec(ctx, insertMailbox, "orgB", "two\nlines", "subjectB"); err != nil {
 		t.Fatal(err)
 	}
@@ -461,11 +485,11 @@ func TestPurgeMemberKindMustMatchTheResource(t *testing.T) {
 		       ('orgB', 'userB', 'iss', 'subjectB', 'active', 1, 1, 1, 'ns', 'rg', 1),
 		       ('orgB', 'userQ', 'iss', 'subjectB', 'active', 1, 1, 1, 'ns', 'rg', 1);
 		INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at) VALUES ('orgB', 'userQ', 'user', 'purged', 1);
-		INSERT INTO kypost_tenancy.org_purges (org_id, subject, step, started_at, state, auth_order_hash)
-		VALUES ('orgA', 'subjectA', 0, 0, 'admission_blocked', '\x01'), ('orgB', 'subjectB', 0, 0, 'admission_blocked', '\x02');
+		INSERT INTO kypost_tenancy.org_purges (org_id, subject, step, started_at) VALUES ('orgA', 'subjectA', 0, 0), ('orgB', 'subjectB', 0, 0);
 		INSERT INTO kypost_tenancy.org_purge_members (org_id, subject, kind, issuer, id) VALUES
 		       ('orgA', 'subjectA', 'user', '', 'userA'), ('orgA', 'subjectA', 'user', '', 'userA2'),
-		       ('orgB', 'subjectB', 'mailbox', '', 'userB'), ('orgB', 'subjectB', 'mailbox', '', 'userQ')`); err != nil {
+		       ('orgB', 'subjectB', 'mailbox', '', 'userB'), ('orgB', 'subjectB', 'mailbox', '', 'userQ');
+		UPDATE kypost_tenancy.org_purges SET auth_order_hash = '\x01'`); err != nil {
 		t.Fatal(err)
 	}
 	p := e.connect(t, "kypost_purge")
@@ -552,6 +576,103 @@ func TestSignedOrderAdoptsLegacyPurgeRow(t *testing.T) {
 	}
 	if n := count(t, e.super, `SELECT count(*) FROM kypost_tenancy.org_purges WHERE org_id = 'orgB' AND auth_order_hash IS NULL`); n != 1 {
 		t.Error("the refused adoption changed the legacy row")
+	}
+}
+
+// Nothing unsigned joins or leaves a signed purge, and its state says only what is true.
+func TestSignedPurgeIsFixedAndAdvances(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	p, system := e.connect(t, "kypost_purge"), e.connect(t, "kypost_system")
+	const add = `INSERT INTO kypost_tenancy.org_purge_members (org_id, subject, kind, issuer, id) VALUES ('orgA', 'subjectA', 'mailbox', '', $1)`
+	exec := func(c *pgx.Conn, sql string, args ...any) error {
+		_, err := c.Exec(ctx, sql, args...)
+		return err
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	advance := func(state string) error {
+		return exec(p, `SELECT kypost_tenancy.sys_advance_purge('orgA', 'subjectA', $1)`, state)
+	}
+	must(exec(system, `INSERT INTO kypost_tenancy.org_purges (org_id, subject, step, started_at) VALUES ('orgA', 'subjectA', 0, 1)`))
+	must(exec(system, add, "mbxA"))
+	if err := advance("db_rows_removed"); sqlState(err) != "42501" {
+		t.Errorf("an unsigned purge advances: %v", err)
+	}
+
+	// An entry added while the order is judged: the order waits for it, and then counts it.
+	late, err := system.Begin(ctx)
+	must(err)
+	_, err = late.Exec(ctx, add, "mbxX")
+	must(err)
+	order := e.memberPurge(t, "A")
+	done := make(chan error, 1)
+	go func() { done <- authorize(p, order) }()
+	for wait := time.Now().Add(20 * time.Second); count(t, e.super, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND usename = 'kypost_purge' AND wait_event_type = 'Lock'`) == 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(wait) {
+			t.Fatal("the order did not wait for the late entry")
+		}
+	}
+	must(late.Commit(ctx))
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "other entries") {
+		t.Fatalf("an order beside a late entry: %v", err)
+	}
+	must(exec(system, `DELETE FROM kypost_tenancy.org_purge_members WHERE id = 'mbxX'`))
+	must(authorize(p, e.memberPurge(t, "A")))
+	for _, sql := range []string{
+		`INSERT INTO kypost_tenancy.org_purge_members (org_id, subject, kind, issuer, id) VALUES ('orgA', 'subjectA', 'mailbox', '', 'mbxB')`,
+		`DELETE FROM kypost_tenancy.org_purge_members WHERE org_id = 'orgA'`,
+		`UPDATE kypost_tenancy.org_purge_members SET id = 'mbxB' WHERE org_id = 'orgA'`,
+	} {
+		if err := exec(e.super, sql); sqlState(err) != "42501" {
+			t.Errorf("%s: %v", sql, err)
+		}
+	}
+
+	left := func(err error) bool { return err != nil && strings.Contains(err.Error(), "rows left") }
+	if err := advance("s3_objects_deleted"); sqlState(err) != "42501" {
+		t.Errorf("a state left out: %v", err)
+	}
+	if err := advance("db_rows_removed"); !left(err) {
+		t.Errorf("with every row there: %v", err)
+	}
+	must(exec(p, `SELECT kypost_mail.sys_purge_mailbox('orgA', 'mbxA')`))
+	if err := advance("db_rows_removed"); !left(err) {
+		t.Errorf("with the user's rows there: %v", err)
+	}
+	must(exec(p, `SELECT kypost_user_state.sys_purge_scope('orgA', 'userA')`))
+	must(exec(e.super, `INSERT INTO kypost_mail.body_orphans (org_id, mailbox_id, object, seen_at) VALUES ('orgA', 'mbxA', 'o', 1), ('orgA', 'other', 'o2', 1)`))
+	names := func() int {
+		return count(t, e.super, `SELECT (SELECT count(*) FROM kypost_mail.body_tombstones WHERE org_id = 'orgA') + (SELECT count(*) FROM kypost_mail.body_orphans WHERE org_id = 'orgA')`)
+	}
+	must(advance("db_rows_removed"))
+	must(advance("db_rows_removed"))
+	if n := names(); n != 3 {
+		t.Errorf("%d object names before the bucket is empty, want 3", n)
+	}
+	must(advance("s3_objects_deleted"))
+	if n := names(); n != 1 {
+		t.Errorf("%d object names after, want the other mailbox's", n)
+	}
+	if err := advance("backups_expired"); sqlState(err) != "55000" {
+		t.Errorf("backups expired without a date: %v", err)
+	}
+	must(exec(system, `UPDATE kypost_tenancy.org_purges SET storage_erasure_due_at = $1`, time.Now().Add(time.Hour).Unix()))
+	if err := advance("backups_expired"); sqlState(err) != "55000" {
+		t.Errorf("backups expired before their date: %v", err)
+	}
+	must(exec(system, `UPDATE kypost_tenancy.org_purges SET storage_erasure_due_at = 1`))
+	must(advance("backups_expired"))
+	must(advance("db_rows_removed")) // behind it: no error, and no way back
+	if n := count(t, e.super, `SELECT count(*) FROM kypost_tenancy.org_purges WHERE state = 'backups_expired'`); n != 1 {
+		t.Error("the last state is not recorded")
+	}
+	if err := exec(system, `SELECT kypost_tenancy.sys_advance_purge('orgA', 'subjectA', 'backups_expired')`); sqlState(err) != "42501" {
+		t.Errorf("kypost_system moves the state: %v", err)
 	}
 }
 
