@@ -794,6 +794,12 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		References:  references,
 		Calendar:    req.CalendarReply,
 	}, bccList)
+	// An answer to an invitation is written by this server and must stay readable.
+	if req.CalendarReply == nil {
+		if err := s.requireMemberEncryption(r.Context(), "send", []mailbox.OutboundDelivery{{Recipients: recipients}}); refuseMemberEncryption(w, err, true) {
+			return
+		}
+	}
 	// Links only: refused before the server could encrypt files out of sight.
 	if native && len(req.Attachments) > 0 {
 		if err := s.filesRefused(recipients); err != nil {
@@ -862,6 +868,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
+		job.Calendar = req.CalendarReply != nil
 		j := scheduledJob{Native: native, Job: job, Username: accountAddr, RequestedFrom: req.From, Draft: draft, Delayed: req.Delayed}
 		if sent, save := sentCopyDraftForSend(toList, ccList, bccList, sentCopy); save {
 			j.Sent = &sent

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
@@ -72,6 +73,7 @@ func setObjectStorageEnv(t *testing.T) {
 	t.Setenv("KYPOST_S3_BUCKET", "kypost-test")
 	t.Setenv("KYPOST_S3_ACCESS_KEY", "test-access")
 	t.Setenv("KYPOST_S3_SECRET_KEY", "test-secret-value")
+	t.Setenv(config.InternalEncryptionEnv, config.EncryptionEnforce)
 }
 
 // A multi start without object storage is refused before anything is written (MH11), and

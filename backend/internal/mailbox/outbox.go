@@ -54,6 +54,9 @@ type OutboundJob struct {
 	AutoReply bool `json:",omitempty"`
 	// System marks a server-generated suite notification for Feedback-ID.
 	System bool `json:",omitempty"`
+	// Calendar marks an invitation, update or answer this server wrote, which the other
+	// side's calendar must be able to read.
+	Calendar bool `json:",omitempty"`
 	// Ended is set once the Sent copy was given up (endOwnCopy): Sent is gone, and
 	// what the account must still be told is kept until it has been.
 	Ended *endedCopy `json:",omitempty"`
@@ -62,6 +65,10 @@ type OutboundJob struct {
 	// Sent copy or frozen authority left, and is never claimable.
 	intent []byte
 }
+
+// ServerWritten is the closed list of mail that may go unencrypted to a recipient with a
+// key: only server code sets these three, never a request field.
+func (j OutboundJob) ServerWritten() bool { return j.AutoReply || j.System || j.Calendar }
 
 // outboundReceipt replaces a finished job's sealed intent. Receipt leads the
 // JSON, so a sealed OutboundJob (which starts with "From") never matches

@@ -26,19 +26,38 @@ import (
 // callers answer 503 and nothing is sent. No refusal of the ledger is read as an answer
 // either, since it reports failed reads as refusals too (sso.ErrNativeProvisioning).
 func (s *Server) internalKeys(ctx context.Context, addresses []string, preferV6 bool) (map[string]resolvedKey, error) {
-	set, err := s.nativeDomains.ReadSet()
+	out := map[string]resolvedKey{}
+	err := s.internalAccounts(ctx, addresses, func(address string, u *users.User) error {
+		rk, err := resolvedKey{Tier: tierNone}, error(nil)
+		if u != nil {
+			rk, err = s.accountKey(*u, preferV6)
+		}
+		out[address] = rk
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	if len(set.Domains) == 0 {
-		return nil, errors.New("no mail domain is configured")
+	return out, nil
+}
+
+// internalAccounts calls visit once for each address on the cell's own mail domains, with
+// the active account whose key it may have, or nil for none. See internalKeys.
+func (s *Server) internalAccounts(ctx context.Context, addresses []string, visit func(address string, u *users.User) error) error {
+	set, err := s.nativeDomains.ReadSet()
+	if err != nil {
+		return err
 	}
-	out := map[string]resolvedKey{}
+	if len(set.Domains) == 0 {
+		return errors.New("no mail domain is configured")
+	}
+	done := map[string]bool{}
 	for _, address := range addresses {
 		asked := strings.ToLower(strings.TrimSpace(address))
-		if _, done := out[asked]; done {
+		if done[asked] {
 			continue
 		}
+		done[asked] = true
 		// However it is written (quotes, a display name), a hosted address is never taken
 		// for an outside one.
 		address = asked
@@ -49,31 +68,32 @@ func (s *Server) internalKeys(ctx context.Context, addresses []string, preferV6 
 		if !set.Domains[sso.AddressDomain(address)].Established {
 			continue
 		}
-		rk := resolvedKey{Tier: tierNone}
+		var u *users.User
 		if parseErr == nil {
-			if rk, err = s.internalKey(ctx, address, preferV6); err != nil {
-				return nil, err
+			if u, err = s.internalAccount(ctx, address); err != nil {
+				return err
 			}
 		}
-		out[asked] = rk
+		if err := visit(asked, u); err != nil {
+			return err
+		}
 	}
-	return out, nil
+	return nil
 }
 
-func (s *Server) internalKey(ctx context.Context, address string, preferV6 bool) (resolvedKey, error) {
-	none := resolvedKey{Tier: tierNone}
+func (s *Server) internalAccount(ctx context.Context, address string) (*users.User, error) {
 	_, owner, err := s.keyOwnerOf(ctx, address)
 	if err != nil || owner == "" {
-		return none, err
+		return nil, err
 	}
 	u, err := s.users.Get(owner)
 	if errors.Is(err, users.ErrNotFound) {
-		return none, nil
+		return nil, nil
 	}
 	if err != nil || !u.Active {
-		return none, err
+		return nil, err
 	}
-	return s.accountKey(u, preferV6)
+	return &u, nil
 }
 
 // hostedRecipientKeys is internalKeys for the lookup routes: it counts the addresses

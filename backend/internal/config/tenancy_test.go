@@ -51,6 +51,7 @@ func TestCheckEnvRefusesMulti(t *testing.T) {
 	t.Setenv("KYPOST_STAFF_ORG_ID", "6f1c2b9e-3d4a-4f5b-8c7d-0e1f2a3b4c5d")
 	t.Setenv("KYPOST_NATIVE_MAIL", "true")
 	setS3(t)
+	t.Setenv(InternalEncryptionEnv, EncryptionEnforce)
 	if err := CheckEnv(); taggedBuild && err != nil || !taggedBuild && (err == nil || !strings.Contains(err.Error(), ErrMultiTenancyUnavailable.Error())) {
 		t.Fatalf("multi, test build %v: %v", taggedBuild, err)
 	}
@@ -78,6 +79,7 @@ func TestCheckEnvMultiRequiresNativeMail(t *testing.T) {
 	t.Setenv("KY_CELLS", "test-1")
 	t.Setenv("KYPOST_STAFF_ORG_ID", "6f1c2b9e-3d4a-4f5b-8c7d-0e1f2a3b4c5d")
 	setS3(t)
+	t.Setenv(InternalEncryptionEnv, EncryptionEnforce)
 	for _, v := range []string{"", "false", "bogus"} {
 		t.Setenv("KYPOST_NATIVE_MAIL", v)
 		err := CheckEnv()
