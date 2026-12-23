@@ -224,8 +224,6 @@ func (s *Server) storeSessionSubscription(r *http.Request, store *state.Store, s
 	if !ok {
 		return false, nil
 	}
-	s.pairingMu.Lock()
-	defer s.pairingMu.Unlock()
 	release, err := s.holdUserPairing(r.Context(), ac.UserID)
 	if err != nil {
 		return false, err
@@ -236,9 +234,15 @@ func (s *Server) storeSessionSubscription(r *http.Request, store *state.Store, s
 		return false, nil
 	}
 	sub.SessionMark = sessionMark(token)
+	// A hosted one ends 30 days after its sign-in, so it always has one. KyIdentity's token has a
+	// positive time (sso.Provider); a session without one began when it was minted.
+	sub.SSOIssuedAt = sess.IssuedAt.Unix()
 	if sess.SSO.Subject != "" {
 		sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject = sess.SSO.Issuer, sess.SSO.ClientID, sess.SSO.Subject
-		sub.SSOSID, sub.SSOIssuedAt = sess.SSO.SessionID, sess.SSO.IssuedAt.Unix()
+		sub.SSOSID = sess.SSO.SessionID
+		if at := sess.SSO.IssuedAt.Unix(); at > 0 {
+			sub.SSOIssuedAt = at
+		}
 	}
 	return true, store.UpsertNotificationSubscription(*sub)
 }
