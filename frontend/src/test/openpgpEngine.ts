@@ -62,7 +62,12 @@ export const openpgpEngine: PgpEngine = {
       keyIDs: members.map((m) => m.getKeyID().toHex().toUpperCase()),
       fingerprints: members.map((m) => m.getFingerprint().toUpperCase()),
       encryptionAlgorithm: await key.getEncryptionKey().then(k => k.keyPacket.algorithm, () => 0),
-      algorithms: members.map((m) => m.keyPacket.algorithm)
+      algorithms: members.map((m) => m.keyPacket.algorithm),
+      encryptionKey: await key.getEncryptionKey().then(k => k.getFingerprint().toUpperCase(), () => ""),
+      revoked: [
+        ...(await key.isRevoked() ? [key.getFingerprint().toUpperCase()] : []),
+        ...(await Promise.all(key.subkeys.map(async s => s.revocationSignatures.length > 0 ? [s.getFingerprint().toUpperCase()] : []))).flat()
+      ]
     };
   },
 

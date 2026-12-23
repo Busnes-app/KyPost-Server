@@ -1716,6 +1716,9 @@ hasn't named yet, Send stops once and names them.
   only the v6 key is new, the confirmed v4 key stays in use: compose asks the server for its
   v4 key too, and uses that one if it is the confirmed key. If it isn't, the send stops.
   Fingerprints are computed from the keys, not taken from the answer.
+  The server's copy must be valid by itself: not expired, not revoked. If it is, it may stand
+  in for a confirmed key whose saved copy has expired. A revocation in a saved copy of the
+  same key always stops the send, also when the server's copy doesn't carry it.
   Outside addresses get an encrypted copy only with a confirmed key in Contacts.
 - **A confirmed key that can't be used** (expired, revoked, damaged; `brokenKey`) is not "no
   key" either. Compose asks: get the new key, or go on without it. Only that answer, given

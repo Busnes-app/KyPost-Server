@@ -1,4 +1,5 @@
 // @vitest-environment node
+import * as openpgp from "openpgp";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { confirmContactPGPKey, createContact, listContacts, searchContacts, updateContact, deleteContact, uploadContactPhoto, type Contact } from "../api/contacts";
 import { createGroup, deleteGroup, listGroups } from "../api/groups";
@@ -277,6 +278,24 @@ it("still reports a confirmed key that is damaged or not the confirmed one, as u
   inspect.mockRestore();
   await withBook(rows => { rows[0].pgpKeyFingerprint = "0000"; });
   expect(await saved()).toMatchObject([{ confirmed: true, encrypts: false }]);
+});
+
+it("tells a saved key that was revoked from one that expired", async () => {
+  const email = "person@example.test";
+  const saved = async (pgpKey: string) => {
+    setContactSession({ scope, load: async () => key });
+    snapshot = { revision: 0, book: null, org: scope.orgId, subject: scope.userId,
+      legacy: [{ ...input, uid: "one", createdAt: "", updatedAt: "", rev: 1, pgpKey }] };
+    return (await savedKeys([email])).get(email);
+  };
+  const userIDs = [{ name: input.fn, email }];
+  const { privateKey, publicKey } = await openpgp.generateKey({ userIDs, format: "object" });
+  const fingerprint = publicKey.getFingerprint().toUpperCase();
+  expect(await saved(publicKey.armor())).toMatchObject([{ fingerprint, encrypts: true, revoked: [] }]);
+  const whole = await openpgp.revokeKey({ key: privateKey, format: "object" });
+  expect(await saved(whole.publicKey.armor())).toMatchObject([{ fingerprint, encrypts: false, revoked: [fingerprint] }]);
+  const old = await openpgp.generateKey({ userIDs, format: "object", date: new Date(Date.now() - 86_400_000), keyExpirationTime: 60 });
+  expect(await saved(old.publicKey.armor())).toMatchObject([{ encrypts: false, revoked: [] }]);
 });
 
 it.each([

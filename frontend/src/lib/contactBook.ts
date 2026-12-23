@@ -259,6 +259,8 @@ export type SavedKey = {
   confirmed: boolean;
   /** It can encrypt now: not expired, revoked or damaged. */
   encrypts: boolean;
+  /** What this copy revokes: fingerprints of the key itself or of its subkeys. */
+  revoked: string[];
 };
 
 async function confirmedKeys(row: Contact) {
@@ -306,10 +308,11 @@ export async function savedKeys(addresses: string[]): Promise<Map<string, SavedK
           // Damaged, or not the key that was confirmed. It still says that a key was.
           const damaged = !info || (verified && info.fingerprint !== pin) || (version === 6 && info.version !== 6);
           keys.push(damaged
-            ? { publicKey, fingerprint: pin ?? "", version, capability: version === 6 ? "v6" : "v4", confirmed: Boolean(verified), encrypts: false }
+            ? { publicKey, fingerprint: pin ?? "", version, capability: version === 6 ? "v6" : "v4", confirmed: Boolean(verified), encrypts: false, revoked: [] }
             : {
               publicKey, fingerprint: info.fingerprint, version: info.version, capability: capability(info), confirmed: Boolean(verified),
-              encrypts: Boolean(info.encryptionAlgorithm) && (!info.expires || info.expires * 1000 > Date.now())
+              encrypts: Boolean(info.encryptionAlgorithm) && (!info.expires || info.expires * 1000 > Date.now()),
+              revoked: info.revoked
             });
         }
       }

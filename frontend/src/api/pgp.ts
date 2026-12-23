@@ -4,6 +4,7 @@ import { parseKeyringMetadata, type KeyringMetadata } from "../lib/pgpKeyring";
 import { getJSON, postJSON, putJSON, deleteJSON, HttpError } from "./client";
 import { credentialFields, deriveCredential } from "./auth";
 import type { HpkeDeviceEnvelope } from "../lib/deviceEnrollment";
+import type { KeyInfo } from "../lib/pgpEngine";
 import { parseEnvelope, type RecoveryBackup, type WrappedKeyEnvelope } from "../lib/keyVault";
 
 export type PGPIdentity = {
@@ -489,17 +490,21 @@ async function hostedRecipients(addresses: string[], sign: boolean): Promise<{ r
   const saved = await savedKeys(asked);
   // Contacts are compared with the key itself, not with what the answer calls it.
   const known = hosted.filter((a) => saved.has(a) && server.get(a)?.usable);
-  for (const a of known) {
-    const r = server.get(a)!;
-    if ((await publicInfo(r.publicKey!)).fingerprint.toUpperCase() !== r.fingerprint!.toUpperCase()) throw unknown();
-  }
+  const check = async (a: string, r: ResolvedRecipientKey) => {
+    if (!r.publicKey) throw unknown();
+    const info = await publicInfo(r.publicKey);
+    if (info.fingerprint.toUpperCase() !== r.fingerprint?.toUpperCase()) throw unknown();
+    stillGood(a, info, saved.get(a)!);
+  };
+  for (const a of known) await check(a, server.get(a)!);
   // A saved v4 key beside the server's v6 one: only the server's own v4 key tells whether it is current.
   const older = known.filter((a) => server.get(a)!.selectedCapability !== "v4" && pinsOf(saved.get(a)!).every((k) => k.version === 4));
   const current = new Map<string, ResolvedRecipientKey>();
   if (older.length > 0) {
     const { results } = await postJSON<{ results: ResolvedRecipientKey[] }>("/api/pgp/recipients/resolve", { addresses: older, ...request, acceptsV6: false });
     for (const r of results) {
-      if (r.usable && (!r.publicKey || (await publicInfo(r.publicKey)).fingerprint.toUpperCase() !== r.fingerprint?.toUpperCase())) throw unknown();
+      if (!saved.has(bare(r.address))) throw unknown();
+      if (r.usable) await check(bare(r.address), r);
       current.set(bare(r.address), r);
     }
     if (older.some((a) => !current.has(a))) throw unknown();
@@ -510,6 +515,20 @@ async function hostedRecipients(addresses: string[], sign: boolean): Promise<{ r
 }
 
 const signingMismatch = (address: string) => `Your signing key doesn't match the key saved for ${address}. Turn off Sign, or add a matching key in Security.`;
+
+/**
+ * The server's copy of a key must be valid by itself. A revocation in a saved copy of the same
+ * key counts even where the server's copy doesn't carry it: only the key's owner can make one.
+ */
+export function stillGood(address: string, server: KeyInfo, saved: SavedKey[]) {
+  const same = saved.filter((k) => k.fingerprint.toUpperCase() === server.fingerprint.toUpperCase());
+  if (same.some((k) => k.revoked.some((f) => f === server.fingerprint || f === server.encryptionKey))) {
+    throw new Error(`The key of ${address} was revoked: the copy in your Contacts says so. Ask them which key is theirs now, then update the contact. Nothing was sent.`);
+  }
+  if (!server.encryptionAlgorithm || (server.expires && server.expires * 1000 <= Date.now())) {
+    throw new Error(`The key of ${address} can't be used: it has expired, was revoked or is damaged. Ask them to renew it. Nothing was sent.`);
+  }
+}
 
 /** The saved keys that count: once a key is confirmed, one that nobody confirmed vouches for nothing. */
 function pinsOf(saved: SavedKey[]): SavedKey[] {
