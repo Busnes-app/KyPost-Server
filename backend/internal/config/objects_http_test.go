@@ -15,7 +15,7 @@ import (
 func TestObjectHTTPKeepsConnections(t *testing.T) {
 	var opened atomic.Int32
 	arrived := make(chan struct{}, 16)
-	release := make(chan struct{})
+	release := make(chan struct{}, 32) // never blocks when a request fails
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		if r.ProtoMajor != 1 {
 			t.Errorf("%s: a stalled read would hold up every other", r.Proto)
@@ -32,7 +32,12 @@ func TestObjectHTTPKeepsConnections(t *testing.T) {
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 	c := objectHTTP()
-	c.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs}
+	// Only the trusted root changes: what the client offers the server stays its own.
+	tr := c.Transport.(*http.Transport)
+	if tr.TLSClientConfig == nil { // GODEBUG=http2client=0
+		tr.TLSClientConfig = new(tls.Config)
+	}
+	tr.TLSClientConfig.RootCAs = srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
 	for range 2 {
 		var wg sync.WaitGroup
 		for range 16 {
@@ -40,6 +45,7 @@ func TestObjectHTTPKeepsConnections(t *testing.T) {
 				resp, err := c.Get(srv.URL)
 				if err != nil {
 					t.Error(err)
+					arrived <- struct{}{} // do not wait for a request that failed
 					return
 				}
 				_, _ = io.Copy(io.Discard, resp.Body)

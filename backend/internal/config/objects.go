@@ -62,6 +62,11 @@ func objectHTTP() *http.Client {
 	t.MaxIdleConnsPerHost = 16
 	t.Protocols = new(http.Protocols)
 	t.Protocols.SetHTTP1(true)
+	if t.TLSClientConfig != nil {
+		// The clone still offers the default transport's h2; a bucket that picks it would
+		// get HTTP/1.1 on an HTTP/2 connection and close it.
+		t.TLSClientConfig.NextProtos = nil
+	}
 	return &http.Client{Transport: t, Timeout: 30 * time.Second}
 }
 
