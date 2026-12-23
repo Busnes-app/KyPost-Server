@@ -512,6 +512,7 @@ func (s *Store) pushAuthScopeShared(ctx context.Context, tx pgx.Tx, create bool)
 func (s *Store) listSubscriptionsShared() ([]NotificationSubscription, error) {
 	var out []NotificationSubscription
 	err := s.stx(context.Background(), true, false, func(ctx context.Context, tx pgx.Tx) error {
+		// The columns follow NotificationSubscription's field order; pgx refuses a different number.
 		rows, err := tx.Query(ctx, `SELECT endpoint, auth, p256dh, user_agent, updated_at,
  sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, session_mark FROM kypost_user_state.notifications
  WHERE org_id = $1 AND scope_id = $2 ORDER BY seq`, s.org(), s.sid())
