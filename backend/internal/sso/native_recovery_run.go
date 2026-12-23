@@ -171,7 +171,7 @@ func (s *LifecycleStore) openRecoveryRunHeld(ctx context.Context, root string, s
 // BeginNativeRecoverySetHeld starts a run of version 2 and ends whatever ran before, of either
 // version. It returns what KyIdentity has to sign. Caller holds the fences of
 // BeginNativeRecoveryHeld, which stays the way for up to 256 people.
-func (s *LifecycleStore) BeginNativeRecoverySetHeld(ctx context.Context, root string, settings SSOSettings, key []byte, accounts []users.User, systemID, fingerprint string) ([]NativeRecoveryPartRequest, time.Time, error) {
+func (s *LifecycleStore) BeginNativeRecoverySetHeld(ctx context.Context, root string, settings SSOSettings, key []byte, accounts []users.User, systemID, fingerprint string, hosted bool) ([]NativeRecoveryPartRequest, time.Time, error) {
 	epoch, err := nativeRecoveryEpoch(root)
 	if err != nil || !settings.Enabled || settings.IssuerURL == "" || settings.ClientID == "" || len(key) < syncauth.MinKeyBytes || !nativeRecoveryIdentifier(systemID) {
 		return nil, time.Time{}, ErrNativeRecovery
@@ -202,7 +202,7 @@ func (s *LifecycleStore) BeginNativeRecoverySetHeld(ctx context.Context, root st
 		return nil, time.Time{}, err
 	}
 	now := time.Now().UTC()
-	run := recoveryRunDoc{recoveryRun: recoveryRun{Epoch: epoch, Issuer: settings.IssuerURL, ClientID: settings.ClientID, SystemID: systemID, KeyFingerprint: c.KeyFingerprint, Nonce: nonce,
+	run := recoveryRunDoc{recoveryRun: recoveryRun{Epoch: epoch, Issuer: settings.IssuerURL, ClientID: settings.ClientID, SystemID: systemID, Hosted: hosted, KeyFingerprint: c.KeyFingerprint, Nonce: nonce,
 		Count: len(c.Subjects), SetSHA256: recoverySetSHA256(c.Subjects), CreatedAt: now, ExpiresAt: now.Add(nativeRecoveryRunTime)}}
 	for _, id := range c.Subjects {
 		run.People = append(run.People, recoveryStart{ID: id, Start: start[id]})
@@ -287,13 +287,13 @@ func (s *LifecycleStore) ImportNativeRecoveryPartHeld(ctx context.Context, root 
 
 // NativeRecoveryRunStatus is what an administrator sees of a run.
 type NativeRecoveryRunStatus struct {
-	ExpiresAt     time.Time  `json:"expiresAt"`
-	People        int        `json:"people"`
-	Parts         int        `json:"parts"`
-	MissingParts  []int      `json:"missingParts"`
-	WithoutRecord []string   `json:"withoutRecord"` // KyIdentity has no record of them and nothing covers them yet
-	Closed        []string   `json:"closed"`        // confirmed as having no access
-	Repaired      int        `json:"repaired"`
+	ExpiresAt     time.Time `json:"expiresAt"`
+	People        int       `json:"people"`
+	Parts         int       `json:"parts"`
+	MissingParts  []int     `json:"missingParts"`
+	WithoutRecord []string  `json:"withoutRecord"` // KyIdentity has no record of them and nothing covers them yet
+	Closed        []string  `json:"closed"`        // confirmed as having no access
+	Repaired      int       `json:"repaired"`
 	// The repair goes on by itself from its request until everybody is done.
 	RepairRequestedAt *time.Time `json:"repairRequestedAt,omitempty"`
 	RepairedAt        *time.Time `json:"repairedAt,omitempty"`

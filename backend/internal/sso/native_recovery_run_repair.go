@@ -96,9 +96,10 @@ func (s *LifecycleStore) NativeRecoveryRepairOpen(ctx context.Context) (*NativeR
 // NativeRecoveryRepairSteps is the caller's part of one person's repair. All of it runs while
 // the caller holds that person's directory lock.
 type NativeRecoveryRepairSteps struct {
-	// Admit applies what the installation adds to any update of u, as for a directory event.
+	// Admit applies what the installation adds to any update of u, as for a directory event:
+	// orgID, "" when the evidence names none, must be the organisation the person has already.
 	// erased: the person's data was erased, so nothing about them may be written back.
-	Admit func(ctx context.Context, u *DirectoryUser) (erased bool, err error)
+	Admit func(ctx context.Context, u *DirectoryUser, orgID string) (erased bool, err error)
 	// Account makes the local account match u, as for a directory event. again: u is what the
 	// directory held already, so a pause it does not mention stays.
 	Account func(ctx context.Context, u DirectoryUser, again bool) (fence bool, err error)
@@ -132,7 +133,7 @@ func (s *LifecycleStore) RepairNativeRecoveryPersonHeld(ctx context.Context, roo
 		return err
 	}
 	u := DirectoryUser{ID: start.ID, ExternalID: start.ID, Active: new(false)}
-	erased, err := steps.Admit(ctx, &u)
+	erased, err := steps.Admit(ctx, &u, evidence.OrgID)
 	if err != nil {
 		return err
 	}
@@ -154,7 +155,7 @@ func (s *LifecycleStore) RepairNativeRecoveryPersonHeld(ctx context.Context, roo
 		err = s.closeDirectoryHeld(ctx, r.Issuer, start.ID, max(row.Revision, evidence.Revision, start.Start, 1), erased, account(u, false))
 	case evidence.Revision > row.Revision:
 		eventType, profile := evidence.event()
-		if _, err = steps.Admit(ctx, &profile); err != nil {
+		if _, err = steps.Admit(ctx, &profile, evidence.OrgID); err != nil {
 			return err
 		}
 		var raw []byte

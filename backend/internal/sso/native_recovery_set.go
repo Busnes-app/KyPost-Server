@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 )
 
 // Version 2 of the recovery evidence: a set of more than nativeRecoveryV1People people, signed
@@ -22,8 +23,10 @@ const (
 	nativeRecoveryV1People = 256
 	nativeRecoveryPeople   = 10_000
 	nativeRecoveryPart     = 1_000
-	// nativeRecoveryRunTime bounds the whole run and each part's validity.
-	nativeRecoveryRunTime = 60 * time.Minute
+	// nativeRecoveryRunTime bounds the whole run, nativeRecoveryPartTime the import of one part
+	// after KyIdentity signed it.
+	nativeRecoveryRunTime  = 60 * time.Minute
+	nativeRecoveryPartTime = 60 * time.Minute
 
 	MaxNativeRecoveryPartBytes      = 8 << 20
 	MaxNativeRecoveryStatementBytes = 256 << 10
@@ -84,6 +87,7 @@ type recoveryRun struct {
 	Issuer         string    `json:"issuer"`
 	ClientID       string    `json:"clientId"`
 	SystemID       string    `json:"systemId"`
+	Hosted         bool      `json:"hosted,omitempty"` // every person belongs to an organisation
 	KeyFingerprint string    `json:"keyFingerprint"`
 	Nonce          string    `json:"nonce"`
 	Count          int       `json:"count"`
@@ -107,6 +111,7 @@ type recoveryPerson struct {
 	ID       string        `json:"id"`
 	Revision int64         `json:"revision,omitempty"`
 	Deleted  bool          `json:"deleted,omitempty"`
+	OrgID    string        `json:"org,omitempty"` // hosted: as in an ordinary update; the repair compares it
 	Profile  DirectoryUser `json:"profile"`
 }
 
@@ -136,7 +141,7 @@ func verifyRecoveryPart(run recoveryRun, set []recoveryStart, key, body []byte, 
 	if len(body) == 0 || len(body) > MaxNativeRecoveryPartBytes || headers.EventType != recoveryPartEvent {
 		return 0, nil, recoveryRefused("this is not a signed part")
 	}
-	event, err := syncauth.Verify(key, headers, body, syncauth.Options{Window: nativeRecoveryRunTime, Now: func() time.Time { return now }})
+	event, err := syncauth.Verify(key, headers, body, syncauth.Options{Window: nativeRecoveryPartTime, Now: func() time.Time { return now }})
 	if err != nil {
 		return 0, nil, recoveryRefused("the part's signature or its time does not verify; request the part again")
 	}
@@ -166,7 +171,7 @@ func verifyRecoveryPart(run recoveryRun, set []recoveryStart, key, body []byte, 
 		return 0, nil, recoveryRefused("the part belongs to another run")
 	}
 	if !event.At.Equal(e.IssuedAt.Truncate(time.Second)) || e.IssuedAt.After(now.Add(syncauth.DefaultWindow)) ||
-		!e.ExpiresAt.After(e.IssuedAt) || e.ExpiresAt.Sub(e.IssuedAt) > nativeRecoveryRunTime || !now.Before(e.ExpiresAt) {
+		!e.ExpiresAt.After(e.IssuedAt) || e.ExpiresAt.Sub(e.IssuedAt) > nativeRecoveryPartTime || !now.Before(e.ExpiresAt) {
 		return 0, nil, recoveryRefused("part %d is no longer valid; request it again", e.Part)
 	}
 	from := (e.Part - 1) * nativeRecoveryPart
@@ -180,10 +185,24 @@ func verifyRecoveryPart(run recoveryRun, set []recoveryStart, key, body []byte, 
 			return 0, nil, recoveryRefused("part %d does not hold exactly its people", e.Part)
 		}
 		p := recoveryPerson{ID: sub.ID, Deleted: sub.Deleted}
+		profile := struct {
+			DirectoryUser
+			OrgID *string `json:"org_id"`
+		}{}
+		usable := len(sub.Profile) <= maxNativeRecoveryProfileBytes && decodeStrict(sub.Profile, &profile)
+		p.Profile = profile.DirectoryUser
 		var roles []json.RawMessage
-		if len(sub.Profile) > maxNativeRecoveryProfileBytes || !decodeStrict(sub.Profile, &p.Profile) || p.Profile.Schemas != nil || p.Profile.Meta.Version != "" ||
+		if !usable || p.Profile.Schemas != nil || p.Profile.Meta.Version != "" ||
 			p.Profile.ID != sub.ID || p.Profile.ExternalID != sub.ID || p.Profile.Active == nil || json.Unmarshal(p.Profile.Roles, &roles) != nil || roles == nil {
 			return 0, nil, recoveryRefused("the profile of %s is not usable", sub.ID)
+		}
+		switch {
+		case !run.Hosted && profile.OrgID != nil:
+			return 0, nil, recoveryRefused("the profile of %s names an organisation, and this server has none", sub.ID)
+		case profile.OrgID != nil && !config.ValidOrgID(*profile.OrgID), run.Hosted && *p.Profile.Active && profile.OrgID == nil:
+			return 0, nil, recoveryRefused("the profile of %s does not name its organisation", sub.ID)
+		case profile.OrgID != nil:
+			p.OrgID = *profile.OrgID
 		}
 		if sub.Revision == nil {
 			if *p.Profile.Active || sub.Deleted {
@@ -220,22 +239,28 @@ func verifyRecoveryStatement(run recoveryRun, key, body []byte, headers syncauth
 		return nil, recoveryRefused("the statement's signature does not verify or it is older than 5 minutes; get a new one")
 	}
 	var e struct {
-		Version   int       `json:"version"`
-		Issuer    string    `json:"issuer"`
-		SystemID  string    `json:"systemId"`
-		Nonce     string    `json:"nonce"`
-		IssuedAt  time.Time `json:"issuedAt"`
-		OpenCount int       `json:"openCount"`
-		Open      []struct {
+		Version      int       `json:"version"`
+		Issuer       string    `json:"issuer"`
+		SystemID     string    `json:"systemId"`
+		Nonce        string    `json:"nonce"`
+		IssuedAt     time.Time `json:"issuedAt"`
+		ResyncQueued *bool     `json:"resyncQueued"`
+		OpenCount    int       `json:"openCount"`
+		Open         []struct {
 			ID    string `json:"id"`
 			State string `json:"state"`
 		} `json:"open"`
 	}
-	if !decodeStrict(body, &e) || e.Version != 2 || !event.At.Equal(e.IssuedAt.Truncate(time.Second)) {
+	if !decodeStrict(body, &e) || e.Version != 2 || e.ResyncQueued == nil || !event.At.Equal(e.IssuedAt.Truncate(time.Second)) {
 		return nil, recoveryRefused("the statement is not in the format of version 2")
 	}
 	if e.Issuer != run.Issuer || e.SystemID != run.SystemID || e.Nonce != run.Nonce || headers.EventID != run.Nonce+".release" {
 		return nil, recoveryRefused("the statement belongs to another run")
+	}
+	// Without it nobody would hear of a person who was added after the backup: their update has
+	// long arrived, and this KyPost has forgotten them.
+	if !*e.ResyncQueued {
+		return nil, recoveryRefused("KyIdentity has not queued the resync of this run; start it there with this run's challenge, wait until its updates have arrived and get a new statement")
 	}
 	open := make(map[string]string, len(e.Open))
 	for _, o := range e.Open {

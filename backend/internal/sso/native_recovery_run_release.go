@@ -6,13 +6,16 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
-// releaseReasons is P1 and P2 of a run: the repair is finished for everybody, everybody KyPost
+// runReleaseReasons is P1 and P2 of a run: the repair is finished for everybody, everybody KyPost
 // knows is covered by it, and every account is still as the directory says. named holds the
 // people of a statement of open updates. It also returns each person's lasting floor.
 func (s *LifecycleStore) runReleaseReasons(ctx context.Context, f lifecycleFile, run recoveryRunDoc, progress recoveryProgress, known []string, accounts []users.User, named map[string]string) (journal, authority []string, floors map[string]NativeReleaseFloor, err error) {
@@ -27,6 +30,12 @@ func (s *LifecycleStore) runReleaseReasons(ctx context.Context, f lifecycleFile,
 		return []string{"all parts are here but the repair has not run"}, []string{"no repair to compare with current authority"}, nil, nil
 	case progress.CompletedAt == nil:
 		journal = append(journal, "the repair is not finished")
+	}
+	// Known or not: a first update may have arrived and a second one be open.
+	for _, id := range slices.Sorted(maps.Keys(named)) {
+		if !run.lists(id) {
+			journal = append(journal, "an update of "+id+", who is not in this run, has not arrived ("+named[id]+")")
+		}
 	}
 	floors = make(map[string]NativeReleaseFloor, len(run.People))
 	for i, p := range run.People {
@@ -70,7 +79,7 @@ func (s *LifecycleStore) runReleaseReasons(ctx context.Context, f lifecycleFile,
 }
 
 func (r recoveryRunDoc) lists(id string) bool {
-	_, ok := r.find(id)
+	_, ok := slices.BinarySearchFunc(r.People, id, func(p recoveryStart, id string) int { return strings.Compare(p.ID, id) })
 	return ok
 }
 
@@ -115,7 +124,6 @@ func (s *LifecycleStore) PlanNativeRecoveryRunReleaseHeld(ctx context.Context, r
 	}
 	add("P1", journal)
 	add("P2", authority)
-	add("", nil)
 	q, qualErr := checkRestoreQualification(s, root)
 	var unqualified *NativeRestoreUnqualifiedError
 	switch {
@@ -135,6 +143,6 @@ func (s *LifecycleStore) PlanNativeRecoveryRunReleaseHeld(ctx context.Context, r
 	sum := sha256.Sum256(statement)
 	return &NativeRestoreReleasePlan{
 		Record: NativeRestoreReleaseRecord{Epoch: run.Epoch, Nonce: run.Nonce, ReceiptDigest: hex.EncodeToString(sum[:]), AfterDigest: current.AuthorityDigest, Actor: actor, At: now},
-		s:      s, root: root, issuer: run.Issuer, floors: floors, rows: map[string]DirectoryState{}, run: true,
+		s:      s, root: root, issuer: run.Issuer, floors: floors, rows: map[string]DirectoryState{},
 	}, nil
 }

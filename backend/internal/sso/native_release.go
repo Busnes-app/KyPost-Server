@@ -395,6 +395,10 @@ func (s *LifecycleStore) CompleteNativeRestoreRelease(root string) error {
 		if record.CompletedAt != nil {
 			return nil
 		}
+		// A run of version 2 holds the evidence about everybody: it goes with the release.
+		if err := s.endRecoveryRunHeld(context.Background()); err != nil {
+			return err
+		}
 		f, err := w.Lifecycle()
 		if err != nil {
 			return err

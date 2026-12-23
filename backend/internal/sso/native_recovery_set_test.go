@@ -66,7 +66,7 @@ func signedPart(t *testing.T, run recoveryRun, set []recoveryStart, part int, at
 		subjects = append(subjects, anyMap{"id": s.ID, "revision": s.Start + 1, "profile": anyMap{"id": s.ID, "externalId": s.ID, "userName": s.ID, "active": true, "roles": []any{}, "emails": []any{}}})
 	}
 	return signRecovery(t, recoveryPartEvent, run.Nonce+"."+fmt.Sprint(part), at, anyMap{"version": 2, "issuer": run.Issuer, "systemId": run.SystemID, "nonce": run.Nonce, "part": part, "parts": run.parts(),
-		"setCount": run.Count, "setSha256": run.SetSHA256, "issuedAt": at, "expiresAt": at.Add(nativeRecoveryRunTime), "subjects": subjects}, change)
+		"setCount": run.Count, "setSha256": run.SetSHA256, "issuedAt": at, "expiresAt": at.Add(nativeRecoveryPartTime), "subjects": subjects}, change)
 }
 
 func signRecovery(t *testing.T, eventType, id string, at time.Time, body anyMap, change func(anyMap)) ([]byte, syncauth.Headers) {
@@ -103,7 +103,7 @@ func TestRecoveryPartIsChecked(t *testing.T) {
 		"the run ended":            {1, run.ExpiresAt, nil, "the run ended"},
 		"signed ahead of us":       {1, at.Add(-5*time.Minute - time.Second), nil, "no longer valid"},
 		"expired":                  {1, at.Add(time.Minute), func(m anyMap) { m["expiresAt"] = at.Add(time.Minute) }, "no longer valid"},
-		"valid for too long":       {1, at, func(m anyMap) { m["expiresAt"] = at.Add(nativeRecoveryRunTime + time.Second) }, "no longer valid"},
+		"valid for too long":       {1, at, func(m anyMap) { m["expiresAt"] = at.Add(nativeRecoveryPartTime + time.Second) }, "no longer valid"},
 		"another second":           {1, at, func(m anyMap) { m["issuedAt"] = at.Add(time.Second) }, "no longer valid"},
 		"another run":              {1, at, func(m anyMap) { m["nonce"] = strings.Repeat("cd", 32) }, "another run"},
 		"another set":              {1, at, func(m anyMap) { m["setSha256"] = strings.Repeat("0", 64) }, "another run"},
@@ -163,14 +163,52 @@ func TestRecoveryStatementIsChecked(t *testing.T) {
 		"an unknown state":   {at, func(m anyMap) { m["open"] = []any{anyMap{"id": "p00001", "state": "fine"}} }, "format"},
 		"another run":        {at, func(m anyMap) { m["nonce"] = strings.Repeat("cd", 32) }, "another run"},
 		"another second":     {at, func(m anyMap) { m["issuedAt"] = at.Add(-time.Second) }, "format"},
+		"no resync":          {at, func(m anyMap) { m["resyncQueued"] = false }, "not queued the resync"},
+		"silent about it":    {at, func(m anyMap) { delete(m, "resyncQueued") }, "format"},
 	} {
-		body, h := signRecovery(t, recoveryStatementEvent, run.Nonce+".release", at, anyMap{"version": 2, "issuer": run.Issuer, "systemId": run.SystemID, "nonce": run.Nonce, "issuedAt": at, "openCount": 1, "open": one}, c.change)
+		body, h := signRecovery(t, recoveryStatementEvent, run.Nonce+".release", at, anyMap{"version": 2, "issuer": run.Issuer, "systemId": run.SystemID, "nonce": run.Nonce, "issuedAt": at, "resyncQueued": true, "openCount": 1, "open": one}, c.change)
 		open, err := verifyRecoveryStatement(run, recoverySetKey, body, h, c.now)
 		if c.reason == "" {
 			if err != nil || len(open) != 1 || open["p00001"] != "failing" {
 				t.Errorf("%s: %v, %v", name, open, err)
 			}
 		} else if err == nil || !strings.Contains(err.Error(), c.reason) {
+			t.Errorf("%s: %v, want %q", name, err, c.reason)
+		}
+	}
+}
+
+// A hosted server needs to know everybody's organisation, a self-hosted one has none.
+func TestRecoveryPartNamesTheOrganisation(t *testing.T) {
+	const org = "019b0000-0000-7000-8000-00000000000a"
+	for name, c := range map[string]struct {
+		hosted, active bool
+		org            any
+		reason         string
+	}{
+		"hosted, active":               {true, true, org, ""},
+		"hosted, inactive":             {true, false, org, ""},
+		"hosted, inactive without one": {true, false, nil, ""},
+		"hosted, active without one":   {true, true, nil, "does not name its organisation"},
+		"hosted, not an organisation":  {true, true, "acme", "does not name its organisation"},
+		"hosted, inactive, not one":    {true, false, "", "does not name its organisation"},
+		"self-hosted":                  {false, true, org, "this server has none"},
+	} {
+		run, set := recoverySet(2)
+		run.Hosted = c.hosted
+		at := run.CreatedAt.Add(time.Minute)
+		body, h := signedPart(t, run, set, 1, at, func(m anyMap) {
+			for _, s := range m["subjects"].([]any) {
+				p := s.(anyMap)["profile"].(anyMap)
+				if p["active"] = c.active; c.org != nil {
+					p["org_id"] = c.org
+				}
+			}
+		})
+		_, people, err := verifyRecoveryPart(run, set, recoverySetKey, body, h, at)
+		if want, _ := c.org.(string); c.reason == "" && (err != nil || people[0].OrgID != want) {
+			t.Errorf("%s: %+v %v", name, people, err)
+		} else if c.reason != "" && (err == nil || !strings.Contains(err.Error(), c.reason)) {
 			t.Errorf("%s: %v, want %q", name, err, c.reason)
 		}
 	}

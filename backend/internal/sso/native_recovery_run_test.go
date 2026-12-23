@@ -58,7 +58,7 @@ func newRecoveryRunFixture(t *testing.T, n int) recoveryRunFixture {
 func (fx recoveryRunFixture) begin(t *testing.T) (recoveryRunDoc, []NativeRecoveryPartRequest) {
 	t.Helper()
 	fingerprint := sha256.Sum256(recoverySetKey)
-	requests, _, err := fx.life.BeginNativeRecoverySetHeld(fx.ctx, fx.root, fx.settings, recoverySetKey, nil, "sys", hex.EncodeToString(fingerprint[:]))
+	requests, _, err := fx.life.BeginNativeRecoverySetHeld(fx.ctx, fx.root, fx.settings, recoverySetKey, nil, "sys", hex.EncodeToString(fingerprint[:]), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +207,7 @@ func TestRecoveryRunClosesExactlyThePeopleWithoutARecord(t *testing.T) {
 	}
 	// An update nobody can settle: the statement names the person, and only then they can be closed.
 	wantRefused(t, confirm(run.Nonce, nil, syncauth.Headers{}, "p00009"), "exactly")
-	statement, headers := signRecovery(t, recoveryStatementEvent, run.Nonce+".release", time.Now(), anyMap{"version": 2, "issuer": run.Issuer, "systemId": run.SystemID, "nonce": run.Nonce, "issuedAt": time.Now(),
+	statement, headers := signRecovery(t, recoveryStatementEvent, run.Nonce+".release", time.Now(), anyMap{"version": 2, "issuer": run.Issuer, "systemId": run.SystemID, "nonce": run.Nonce, "issuedAt": time.Now(), "resyncQueued": true,
 		"openCount": 2, "open": []any{anyMap{"id": "p00009", "state": "refused"}, anyMap{"id": "somebody-new", "state": "waiting"}}}, nil)
 	if err := confirm(run.Nonce, statement, headers, "p00009"); err != nil {
 		t.Fatal(err)
@@ -231,6 +231,146 @@ func TestRecoveryRunClosesExactlyThePeopleWithoutARecord(t *testing.T) {
 func TestRecoveryRunRefusesTooManyPeople(t *testing.T) {
 	fx := newRecoveryRunFixture(t, nativeRecoveryPeople+1)
 	fingerprint := sha256.Sum256(recoverySetKey)
-	_, _, err := fx.life.BeginNativeRecoverySetHeld(fx.ctx, fx.root, fx.settings, recoverySetKey, nil, "sys", hex.EncodeToString(fingerprint[:]))
+	_, _, err := fx.life.BeginNativeRecoverySetHeld(fx.ctx, fx.root, fx.settings, recoverySetKey, nil, "sys", hex.EncodeToString(fingerprint[:]), false)
 	wantRefused(t, err, "10001 people")
+}
+
+// repair runs the whole repair, with an installation that adds nothing.
+func (fx recoveryRunFixture) repair(t *testing.T) {
+	t.Helper()
+	if _, err := fx.life.RequestNativeRecoveryRunRepairHeld(fx.ctx, fx.root, fx.settings, recoverySetKey); err != nil {
+		t.Fatal(err)
+	}
+	r, err := fx.life.NativeRecoveryRepairOpen(fx.ctx)
+	if err != nil || r == nil {
+		t.Fatal("no repair is open", err)
+	}
+	steps := NativeRecoveryRepairSteps{
+		Admit:   func(context.Context, *DirectoryUser, string) (bool, error) { return false, nil },
+		Account: func(context.Context, DirectoryUser, bool) (bool, error) { return false, nil },
+		End:     func(context.Context) error { return nil },
+	}
+	for _, i := range r.Order {
+		if err := fx.life.RepairNativeRecoveryPersonHeld(fx.ctx, fx.root, fx.settings, recoverySetKey, r, i, steps); err != nil {
+			t.Fatal(r.Subject(i), err)
+		}
+	}
+}
+
+// update delivers an ordinary directory update.
+func (fx recoveryRunFixture) update(t *testing.T, id string, revision int64, active bool) {
+	t.Helper()
+	_, resource := recoveryPerson{ID: id, Revision: revision, Profile: DirectoryUser{ID: id, ExternalID: id, UserName: id, Active: &active, Roles: []byte(`[]`)}}.event()
+	event := syncauth.Event{ID: fmt.Sprint(id, ".", revision), Type: "user.updated", At: time.Now()}
+	if got, err := fx.life.ApplyDirectoryUserHeld(fx.ctx, fx.settings.IssuerURL, event, resource, event.ID, func(context.Context) (bool, error) { return false, nil }); err != nil || got != DirectoryApplied {
+		t.Fatal(got, err)
+	}
+}
+
+// reasons is what stands against the release while KyIdentity still has the updates of named.
+func (fx recoveryRunFixture) reasons(t *testing.T, named map[string]string) string {
+	t.Helper()
+	run, progress, ok, err := fx.life.loadRecoveryRun(fx.ctx)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	f, err := fx.life.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var known []string
+	for _, row := range f.Directory {
+		if row.Resource != nil {
+			known = append(known, row.Resource.ID)
+		}
+	}
+	journal, authority, _, err := fx.life.runReleaseReasons(fx.ctx, f, run, progress, known, nil, named)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(append(journal, authority...), "; ")
+}
+
+// Somebody added after the backup is known only once their update came, and even then a second
+// one, which may take their access away, holds the release.
+func TestRecoveryRunWaitsForPeopleItDoesNotList(t *testing.T) {
+	fx := newRecoveryRunFixture(t, 3)
+	run, _ := fx.begin(t)
+	if err := fx.importPart(t, run, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	fx.repair(t)
+	want := func(when string, named map[string]string, reason string) {
+		t.Helper()
+		if got := fx.reasons(t, named); reason == "" && got != "" || !strings.Contains(got, reason) {
+			t.Errorf("%s: %q, want %q", when, got, reason)
+		}
+	}
+	open := map[string]string{"added-later": "waiting"}
+	want("nothing open", nil, "")
+	want("the first update is open", open, "added-later, who is not in this run, has not arrived (waiting)")
+	fx.update(t, "added-later", 7, true)
+	want("the first arrived, a second is open", open, "added-later, who is not in this run, has not arrived (waiting)")
+	fx.update(t, "added-later", 8, false)
+	want("both arrived", nil, "")
+	want("an update of somebody listed", map[string]string{"p00001": "failing"}, "p00001 has not arrived (failing)")
+}
+
+// The resync sends everybody's update again: whatever its number, it doesn't undo the evidence.
+func TestRecoveryRunGoesOnWithTheUpdatesOfItsResync(t *testing.T) {
+	fx := newRecoveryRunFixture(t, 3)
+	run, _ := fx.begin(t)
+	fx.update(t, "p00000", 20, true) // before the part was signed
+	if err := fx.importPart(t, run, 1, func(m anyMap) {
+		for i, s := range m["subjects"].([]any) {
+			s.(anyMap)["revision"] = 30 + i
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fx.repair(t)
+	if covered, err := fx.life.CoveredByRecoveryEvidence(fx.settings.IssuerURL, "p00001", 25); err != nil || !covered {
+		t.Errorf("an update from before the part: covered %v %v", covered, err)
+	}
+	fx.update(t, "p00001", 40, true) // first tried after it
+	if got := fx.reasons(t, nil); got != "" {
+		t.Errorf("%q", got)
+	}
+}
+
+// A confirmation that somebody has no access is not for good: their next update opens them.
+func TestRecoveryRunClosedPersonOpensAgain(t *testing.T) {
+	for _, when := range []string{"before the repair", "after the repair"} {
+		fx := newRecoveryRunFixture(t, 3)
+		run, _ := fx.begin(t)
+		if err := fx.importPart(t, run, 1, func(m anyMap) {
+			p := m["subjects"].([]any)[1].(anyMap)
+			p["revision"] = nil
+			p["profile"].(anyMap)["active"] = false
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := fx.life.CloseNativeRecoveryPeopleHeld(fx.ctx, fx.root, fx.settings, recoverySetKey, run.Nonce, []string{"p00001"}, nil, syncauth.Headers{}); err != nil {
+			t.Fatal(err)
+		}
+		if when == "before the repair" {
+			fx.update(t, "p00001", 6, true)
+			fx.repair(t)
+		} else {
+			fx.repair(t)
+			if d, _, err := fx.life.Directory(fx.settings.IssuerURL, "p00001"); err != nil || d.Active {
+				t.Fatalf("closed: %+v %v", d, err)
+			}
+			if got := fx.reasons(t, nil); got != "" {
+				t.Errorf("closed: %q", got)
+			}
+			fx.update(t, "p00001", 6, true)
+		}
+		if d, _, err := fx.life.Directory(fx.settings.IssuerURL, "p00001"); err != nil || !d.Active || d.Revision != 6 {
+			t.Errorf("%s: %+v %v", when, d, err)
+		}
+		if got := fx.reasons(t, nil); got != "" {
+			t.Errorf("%s: %q", when, got)
+		}
+	}
 }
