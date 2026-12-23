@@ -308,6 +308,13 @@ func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 // applyVerifiedSync receives only a verified, org-admitted directory event whose
 // directory subject lock is already held on r.Context().
 func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, settings sso.SSOSettings, event syncauth.Event, u sso.DirectoryUser, body []byte, revision int64, paused bool) (string, bool) {
+	// Evidence of a restore that is newer than the event holds the person's whole state, and
+	// their credentials ended with it: the sender is told it arrived, or it stays open there.
+	if covered, err := s.ssoLifecycle.CoveredByRecoveryEvidence(settings.IssuerURL, u.ID, revision); err == nil && covered {
+		s.logger.Info("directory event superseded by restore evidence", "event_id", event.ID, "revision", strconv.FormatInt(revision, 10))
+		writeJSON(w, http.StatusOK, map[string]any{"status": "superseded", "eventId": event.ID, "version": u.Meta.Version})
+		return "", false
+	}
 	status, err := s.ssoLifecycle.ApplyDirectoryUserHeld(r.Context(), settings.IssuerURL, event, u, sso.EventDigest(event.Type, body), func(ctx context.Context) (bool, error) {
 		fence, err := s.applyDirectoryUserContext(ctx, settings.IssuerURL, u, paused)
 		if err != nil || event.Type != "user.mfa_reset" {

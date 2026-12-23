@@ -15,6 +15,9 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
+// maxNamedWaiting bounds how many people with an open update a refusal names.
+const maxNamedWaiting = 50
+
 // runReleaseReasons is P1 and P2 of a run: the repair is finished for everybody, everybody KyPost
 // knows is covered by it, and every account is still as the directory says. named holds the
 // people of a statement of open updates. It also returns each person's lasting floor.
@@ -31,10 +34,11 @@ func (s *LifecycleStore) runReleaseReasons(ctx context.Context, f lifecycleFile,
 	case progress.CompletedAt == nil:
 		journal = append(journal, "the repair is not finished")
 	}
+	var waiting []string
 	// Known or not: a first update may have arrived and a second one be open.
 	for _, id := range slices.Sorted(maps.Keys(named)) {
 		if !run.lists(id) {
-			journal = append(journal, "an update of "+id+", who is not in this run, has not arrived ("+named[id]+")")
+			waiting = append(waiting, "an update of "+id+", who is not in this run, has not arrived ("+named[id]+")")
 		}
 	}
 	floors = make(map[string]NativeReleaseFloor, len(run.People))
@@ -42,7 +46,7 @@ func (s *LifecycleStore) runReleaseReasons(ctx context.Context, f lifecycleFile,
 		row, ok := f.Directory[directoryKey(run.Issuer, p.ID)]
 		closed := progress.closes(p, evidence[i], row.Revision)
 		if named[p.ID] != "" && !(closed && !row.Active) {
-			journal = append(journal, "an update of "+p.ID+" has not arrived ("+named[p.ID]+")")
+			waiting = append(waiting, "an update of "+p.ID+" has not arrived ("+named[p.ID]+")")
 		}
 		if !progress.done(i) {
 			continue
@@ -52,6 +56,12 @@ func (s *LifecycleStore) runReleaseReasons(ctx context.Context, f lifecycleFile,
 			continue
 		}
 		floors[p.ID] = NativeReleaseFloor{Revision: max(row.Revision, evidence[i].Revision, p.Start, 1), Active: row.Active}
+	}
+	if n := len(waiting); n > 0 {
+		journal = append(journal, fmt.Sprintf("updates of %d people have not arrived yet; the run ends at %s", n, run.ExpiresAt.UTC().Format(time.RFC3339)))
+		if journal = append(journal, waiting[:min(n, maxNamedWaiting)]...); n > maxNamedWaiting {
+			journal = append(journal, fmt.Sprintf("and %d more; the statement names them", n-maxNamedWaiting))
+		}
 	}
 	// Somebody new since the challenge came with their own update and has no old credentials.
 	for _, id := range known {
@@ -76,6 +86,16 @@ func (s *LifecycleStore) runReleaseReasons(ctx context.Context, f lifecycleFile,
 		}
 	}
 	return journal, authority, floors, nil
+}
+
+// runInputs is everybody KyPost knows now, and a digest of their authority.
+func (s *LifecycleStore) runInputs(run recoveryRun, settings SSOSettings, key []byte, accounts []users.User, f lifecycleFile) (NativeRecoveryChallenge, error) {
+	ledger, err := s.loadNative()
+	if err != nil {
+		return NativeRecoveryChallenge{}, err
+	}
+	c, _, _, err := recoverySubjects(run.Epoch, settings, key, accounts, f, ledger, true)
+	return c, err
 }
 
 func (r recoveryRunDoc) lists(id string) bool {
@@ -104,11 +124,7 @@ func (s *LifecycleStore) PlanNativeRecoveryRunReleaseHeld(ctx context.Context, r
 	if err != nil {
 		return nil, err
 	}
-	ledger, err := s.loadNative()
-	if err != nil {
-		return nil, err
-	}
-	current, _, _, err := recoverySubjects(run.Epoch, settings, key, accounts, f, ledger, true)
+	current, err := s.runInputs(run.recoveryRun, settings, key, accounts, f)
 	if err != nil {
 		return nil, &NativeRestoreRefusedError{[]string{"P2: " + uncomputedAuthority}}
 	}

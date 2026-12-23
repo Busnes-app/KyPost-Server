@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -61,6 +62,9 @@ type NativeRecoveryRepair struct {
 // Subject is the person at i, one of Order.
 func (r *NativeRecoveryRepair) Subject(i int) string { return r.run.People[i].ID }
 
+// OrgID is the organisation the evidence names for the person at i, or "".
+func (r *NativeRecoveryRepair) OrgID(i int) string { return r.people[i].OrgID }
+
 // Nonce is the run it belongs to.
 func (r *NativeRecoveryRepair) Nonce() string { return r.run.Nonce }
 
@@ -98,8 +102,9 @@ func (s *LifecycleStore) NativeRecoveryRepairOpen(ctx context.Context) (*NativeR
 type NativeRecoveryRepairSteps struct {
 	// Admit applies what the installation adds to any update of u, as for a directory event:
 	// orgID, "" when the evidence names none, must be the organisation the person has already.
-	// erased: the person's data was erased, so nothing about them may be written back.
-	Admit func(ctx context.Context, u *DirectoryUser, orgID string) (erased bool, err error)
+	// reason is the update's ky_reason. erased: the person's data was erased, so nothing about
+	// them may be written back.
+	Admit func(ctx context.Context, u *DirectoryUser, orgID, reason string) (erased bool, err error)
 	// Account makes the local account match u, as for a directory event. again: u is what the
 	// directory held already, so a pause it does not mention stays.
 	Account func(ctx context.Context, u DirectoryUser, again bool) (fence bool, err error)
@@ -133,7 +138,7 @@ func (s *LifecycleStore) RepairNativeRecoveryPersonHeld(ctx context.Context, roo
 		return err
 	}
 	u := DirectoryUser{ID: start.ID, ExternalID: start.ID, Active: new(false)}
-	erased, err := steps.Admit(ctx, &u, evidence.OrgID)
+	erased, err := steps.Admit(ctx, &u, evidence.OrgID, "")
 	if err != nil {
 		return err
 	}
@@ -155,7 +160,7 @@ func (s *LifecycleStore) RepairNativeRecoveryPersonHeld(ctx context.Context, roo
 		err = s.closeDirectoryHeld(ctx, r.Issuer, start.ID, max(row.Revision, evidence.Revision, start.Start, 1), erased, account(u, false))
 	case evidence.Revision > row.Revision:
 		eventType, profile := evidence.event()
-		if _, err = steps.Admit(ctx, &profile, evidence.OrgID); err != nil {
+		if _, err = steps.Admit(ctx, &profile, evidence.OrgID, evidence.Reason); err != nil {
 			return err
 		}
 		var raw []byte
@@ -182,8 +187,19 @@ func (s *LifecycleStore) RepairNativeRecoveryPersonHeld(ctx context.Context, roo
 	progress.setDone(i, true)
 	if progress.allDone(len(r.run.People)) {
 		now := time.Now().UTC()
-		progress.CompletedAt = &now
+		progress.CompletedAt, progress.Failed = &now, nil
 	}
+	return s.writeRecoveryDoc(ctx, recoveryProgressFile, progress)
+}
+
+// RecordNativeRecoveryFailuresHeld keeps for the status why people of the run could not be
+// repaired in the last pass; they are tried again. Caller holds the directory fence.
+func (s *LifecycleStore) RecordNativeRecoveryFailuresHeld(ctx context.Context, r *NativeRecoveryRepair, failed map[string]string) error {
+	_, progress, ok, err := s.loadRecoveryRun(ctx)
+	if err != nil || !ok || progress.Nonce != r.run.Nonce || maps.Equal(progress.Failed, failed) {
+		return err
+	}
+	progress.Failed = failed
 	return s.writeRecoveryDoc(ctx, recoveryProgressFile, progress)
 }
 

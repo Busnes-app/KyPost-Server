@@ -22,6 +22,9 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
+// ErrNativeRecoveryLarge: version 1 can't hold everybody KyPost knows here; version 2 can.
+var ErrNativeRecoveryLarge = fmt.Errorf("%w: more than %d people need version 2", ErrNativeRecovery, nativeRecoveryV1People)
+
 const MaxNativeRecoveryEvidenceBytes = 256 << 10
 
 var ErrNativeRecovery = errors.New("native recovery evidence refused; preserve the hold and request fresh complete evidence for the current authority")
@@ -125,7 +128,7 @@ func (s *LifecycleStore) nativeRecoveryInputs(root string, settings SSOSettings,
 func recoveryInputs(epoch string, settings SSOSettings, key []byte, accounts []users.User, f lifecycleFile, ledger nativeAssignments) (NativeRecoveryChallenge, map[string]int64, map[string]bool, error) {
 	c, revisions, eligible, err := recoverySubjects(epoch, settings, key, accounts, f, ledger, false)
 	if err == nil && len(c.Subjects) > nativeRecoveryV1People {
-		return NativeRecoveryChallenge{}, nil, nil, ErrNativeRecovery
+		return NativeRecoveryChallenge{}, nil, nil, ErrNativeRecoveryLarge
 	}
 	return c, revisions, eligible, err
 }
@@ -293,6 +296,9 @@ func (s *LifecycleStore) BeginNativeRecoveryHeld(ctx context.Context, root strin
 	c.ExpiresAt = c.CreatedAt.Add(15 * time.Minute)
 	f, err := s.load()
 	if err != nil {
+		return NativeRecoveryChallenge{}, err
+	}
+	if err = s.endRecoveryRunHeld(ctx); err != nil {
 		return NativeRecoveryChallenge{}, err
 	}
 	f.RecoveryChallenge = &c

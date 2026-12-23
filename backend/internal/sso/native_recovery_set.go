@@ -111,7 +111,8 @@ type recoveryPerson struct {
 	ID       string        `json:"id"`
 	Revision int64         `json:"revision,omitempty"`
 	Deleted  bool          `json:"deleted,omitempty"`
-	OrgID    string        `json:"org,omitempty"` // hosted: as in an ordinary update; the repair compares it
+	OrgID    string        `json:"org,omitempty"`    // hosted: as in an ordinary update; the repair compares it
+	Reason   string        `json:"reason,omitempty"` // why they are inactive, as ky_reason in an update
 	Profile  DirectoryUser `json:"profile"`
 }
 
@@ -187,10 +188,11 @@ func verifyRecoveryPart(run recoveryRun, set []recoveryStart, key, body []byte, 
 		p := recoveryPerson{ID: sub.ID, Deleted: sub.Deleted}
 		profile := struct {
 			DirectoryUser
-			OrgID *string `json:"org_id"`
+			OrgID    *string `json:"org_id"`
+			KyReason string  `json:"ky_reason"`
 		}{}
 		usable := len(sub.Profile) <= maxNativeRecoveryProfileBytes && decodeStrict(sub.Profile, &profile)
-		p.Profile = profile.DirectoryUser
+		p.Profile, p.Reason = profile.DirectoryUser, profile.KyReason
 		var roles []json.RawMessage
 		if !usable || p.Profile.Schemas != nil || p.Profile.Meta.Version != "" ||
 			p.Profile.ID != sub.ID || p.Profile.ExternalID != sub.ID || p.Profile.Active == nil || json.Unmarshal(p.Profile.Roles, &roles) != nil || roles == nil {
@@ -204,8 +206,11 @@ func verifyRecoveryPart(run recoveryRun, set []recoveryStart, key, body []byte, 
 		case profile.OrgID != nil:
 			p.OrgID = *profile.OrgID
 		}
+		if p.Reason != "" && (*p.Profile.Active || sub.Deleted) {
+			return 0, nil, recoveryRefused("the profile of %s is not usable", sub.ID)
+		}
 		if sub.Revision == nil {
-			if *p.Profile.Active || sub.Deleted {
+			if *p.Profile.Active || sub.Deleted || p.Reason != "" {
 				return 0, nil, recoveryRefused("%s has no record in KyIdentity but a state", sub.ID)
 			}
 			people = append(people, p)

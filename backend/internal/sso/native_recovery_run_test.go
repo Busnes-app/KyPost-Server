@@ -58,7 +58,7 @@ func newRecoveryRunFixture(t *testing.T, n int) recoveryRunFixture {
 func (fx recoveryRunFixture) begin(t *testing.T) (recoveryRunDoc, []NativeRecoveryPartRequest) {
 	t.Helper()
 	fingerprint := sha256.Sum256(recoverySetKey)
-	requests, _, err := fx.life.BeginNativeRecoverySetHeld(fx.ctx, fx.root, fx.settings, recoverySetKey, nil, "sys", hex.EncodeToString(fingerprint[:]), false)
+	begun, err := fx.life.BeginNativeRecoverySetHeld(fx.ctx, fx.root, fx.settings, recoverySetKey, nil, "sys", hex.EncodeToString(fingerprint[:]), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +66,7 @@ func (fx recoveryRunFixture) begin(t *testing.T) (recoveryRunDoc, []NativeRecove
 	if err != nil || !ok {
 		t.Fatal("no run is open", err)
 	}
-	return run, requests
+	return run, begun.Requests
 }
 
 func (fx recoveryRunFixture) importPart(t *testing.T, run recoveryRunDoc, part int, change func(anyMap)) error {
@@ -180,7 +180,7 @@ func TestRecoveryRunClosesExactlyThePeopleWithoutARecord(t *testing.T) {
 		}
 	}
 	confirm := func(nonce string, statement []byte, headers syncauth.Headers, ids ...string) error {
-		return fx.life.CloseNativeRecoveryPeopleHeld(fx.ctx, fx.root, fx.settings, recoverySetKey, nonce, ids, statement, headers)
+		return fx.life.CloseNativeRecoveryPeopleHeld(fx.ctx, fx.root, fx.settings, recoverySetKey, nonce, ids, statement, headers, func() error { return nil })
 	}
 	wantRefused(t, confirm(run.Nonce, nil, syncauth.Headers{}, "p00001"), "parts are missing")
 	if err := fx.importPart(t, run, 1, none(1, 2, 3)); err != nil {
@@ -231,7 +231,7 @@ func TestRecoveryRunClosesExactlyThePeopleWithoutARecord(t *testing.T) {
 func TestRecoveryRunRefusesTooManyPeople(t *testing.T) {
 	fx := newRecoveryRunFixture(t, nativeRecoveryPeople+1)
 	fingerprint := sha256.Sum256(recoverySetKey)
-	_, _, err := fx.life.BeginNativeRecoverySetHeld(fx.ctx, fx.root, fx.settings, recoverySetKey, nil, "sys", hex.EncodeToString(fingerprint[:]), false)
+	_, err := fx.life.BeginNativeRecoverySetHeld(fx.ctx, fx.root, fx.settings, recoverySetKey, nil, "sys", hex.EncodeToString(fingerprint[:]), false)
 	wantRefused(t, err, "10001 people")
 }
 
@@ -246,7 +246,7 @@ func (fx recoveryRunFixture) repair(t *testing.T) {
 		t.Fatal("no repair is open", err)
 	}
 	steps := NativeRecoveryRepairSteps{
-		Admit:   func(context.Context, *DirectoryUser, string) (bool, error) { return false, nil },
+		Admit:   func(context.Context, *DirectoryUser, string, string) (bool, error) { return false, nil },
 		Account: func(context.Context, DirectoryUser, bool) (bool, error) { return false, nil },
 		End:     func(context.Context) error { return nil },
 	}
@@ -350,7 +350,7 @@ func TestRecoveryRunClosedPersonOpensAgain(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := fx.life.CloseNativeRecoveryPeopleHeld(fx.ctx, fx.root, fx.settings, recoverySetKey, run.Nonce, []string{"p00001"}, nil, syncauth.Headers{}); err != nil {
+		if err := fx.life.CloseNativeRecoveryPeopleHeld(fx.ctx, fx.root, fx.settings, recoverySetKey, run.Nonce, []string{"p00001"}, nil, syncauth.Headers{}, func() error { return nil }); err != nil {
 			t.Fatal(err)
 		}
 		if when == "before the repair" {

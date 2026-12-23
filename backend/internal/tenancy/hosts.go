@@ -47,7 +47,7 @@ var Targets = map[string]Target{
 	"mailcache.json": TargetDocuments, "native-mailbox.json": TargetDocuments, "outbox-idle": TargetAbsent,
 	"pickup": TargetDocuments, "imports": TargetHost, "contact-photos": TargetDocuments,
 	"native-restore-hold.json": TargetDocuments, "native-restore-qualification.json": TargetDocuments,
-	"native-restore-released.json": TargetDocuments, "mfa-clear-all.done": TargetDocuments, "mfa-clear-all.progress": TargetDocuments,
+	"native-restore-released.json": TargetDocuments, "native-recovery-run.json": TargetDocuments, "native-recovery-progress.json": TargetDocuments, "native-recovery-part-*.json": TargetDocuments, "mfa-clear-all.done": TargetDocuments, "mfa-clear-all.progress": TargetDocuments,
 	"backups": TargetAbsent, "mail-bulk.json": TargetHost, "backup-operation.lock": TargetFence,
 	"replica-volume.id": TargetAbsent, "server-instance.lock": TargetAbsent,
 	"recovery.pub": TargetHost, "recovery-pin.generation": TargetHost,

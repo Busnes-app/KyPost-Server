@@ -82,6 +82,8 @@ var restoredDocuments = map[string]bool{
 	"config.yaml": false, "contact-photos": false, "contacts.json": false, "groups.json": false, "incoming-encryption.json": false,
 	"kycalendar-deferred.json": false, "kycalendar-e2ee.json": false, "kycalendar-flags.json": false, "kycalendar-invitations.json": false,
 	"mail-defaults.json": false, "mailcache.json": false, "mfa-clear-all.done": false, "mfa-clear-all.progress": false,
+	// An open recovery run ends with the restore, which it names; its numbers count for the next.
+	"native-recovery-run.json": false, "native-recovery-progress.json": false, "native-recovery-part-*.json": false,
 	"native-domain.json": false, "native-domains.json": false, "native-mailbox.json": false, "native-provisioning.json": false, "native-relay.json": false,
 	"pgp-discovery-suppressions.json": false, "pgp-discovery.json": false, "pickup": false, "rules.json": false, "sealed-backlog-*.json": false, "send_as_aliases.json": false,
 	"sso-lifecycle.json": false, "sso.json": false, "tuning.md": false, "wkd-domains.json": false,
@@ -91,9 +93,11 @@ var restoredDocuments = map[string]bool{
 var documentID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 // knownDocument reports whether the document's path is listed: by its own name or a directory
-// of records. A name with an ID is only the document's own, in one person's directory.
+// of records. A name with an ID is only the document's own, in one person's directory or, for a
+// part of a recovery run, at the top.
 func knownDocument(path string) bool {
 	parts := strings.Split(path, "/")
+	personal := len(parts) == 3 && parts[0] == "users"
 	for name := range restoredDocuments {
 		before, after, hasID := strings.Cut(name, "*")
 		if !hasID {
@@ -104,7 +108,7 @@ func knownDocument(path string) bool {
 		}
 		id, starts := strings.CutPrefix(parts[len(parts)-1], before)
 		id, ends := strings.CutSuffix(id, after)
-		if starts && ends && documentID.MatchString(id) && len(parts) == 3 && parts[0] == "users" {
+		if starts && ends && documentID.MatchString(id) && (personal && before != "native-recovery-part-" || len(parts) == 1 && before == "native-recovery-part-") {
 			return true
 		}
 	}

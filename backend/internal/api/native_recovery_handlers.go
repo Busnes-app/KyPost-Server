@@ -3,7 +3,6 @@ package api
 import (
 	"cmp"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,6 +47,12 @@ type nativeRecoveryOperator struct {
 
 // Confirmation happens once; later commits recheck its original witnesses.
 func (s *Server) confirmNativeRecoveryOperator(w http.ResponseWriter, r *http.Request, credential nativeRecoveryCredential) (nativeRecoveryOperator, bool) {
+	operator, ok := s.nativeRecoveryOperator(w, r)
+	return operator, ok && s.confirmActor(w, r, operator.actor.ID, credential.AuthSecret)
+}
+
+// nativeRecoveryOperator is the administrator behind the request, without a step-up.
+func (s *Server) nativeRecoveryOperator(w http.ResponseWriter, r *http.Request) (nativeRecoveryOperator, bool) {
 	var operator nativeRecoveryOperator
 	ac, ok := authFromContext(r)
 	if !ok {
@@ -73,7 +79,7 @@ func (s *Server) confirmNativeRecoveryOperator(w http.ResponseWriter, r *http.Re
 		http.Error(w, "a usable legacy recovery administrator is required; sign in again", http.StatusForbidden)
 		return operator, false
 	}
-	return operator, s.confirmActor(w, r, ac.UserID, credential.AuthSecret)
+	return operator, true
 }
 
 // operatorSessionValid reports whether live is still the session the operator proved
@@ -149,7 +155,7 @@ func (s *Server) nativeRecoveryAdmin(w http.ResponseWriter, r *http.Request, cre
 		return false
 	}
 	if err := s.withNativeRecoveryOperator(ctx, operator, action); err != nil {
-		http.Error(w, "recovery evidence refused; preserve the hold, sign in again and request fresh evidence for current authority", http.StatusConflict)
+		s.writeRecoveryRefused(w, err)
 		return false
 	}
 	return true
@@ -179,14 +185,26 @@ func (s *Server) handleNativeRecoveryChallenge(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var challenge sso.NativeRecoveryChallenge
-	if !s.nativeRecoveryAdmin(w, r, request.nativeRecoveryCredential, func(ctx context.Context, settings sso.SSOSettings, all []users.User) error {
-		var err error
-		challenge, err = s.ssoLifecycle.BeginNativeRecoveryHeld(ctx, s.stateDir, settings, []byte(s.pairingSecret), all, request.SystemID, request.KeyFingerprint)
+	var run *sso.NativeRecoveryRunRequest
+	if !s.nativeRecoveryAdmin(w, r, request.nativeRecoveryCredential, func(ctx context.Context, settings sso.SSOSettings, all []users.User) (err error) {
+		// A hosted cell always takes version 2: only its statement proves the resync that names
+		// people who are missing from the backup.
+		if !s.multiTenant() {
+			if challenge, err = s.ssoLifecycle.BeginNativeRecoveryHeld(ctx, s.stateDir, settings, []byte(s.pairingSecret), all, request.SystemID, request.KeyFingerprint); !errors.Is(err, sso.ErrNativeRecoveryLarge) {
+				return err
+			}
+		}
+		run, err = s.ssoLifecycle.BeginNativeRecoverySetHeld(ctx, s.stateDir, settings, []byte(s.pairingSecret), all, request.SystemID, request.KeyFingerprint, s.multiTenant())
 		return err
 	}) {
 		return
 	}
 	ac, _ := authFromContext(r)
+	if run != nil {
+		s.logger.Info("native recovery run started", "actor", ac.UserID, "people", strconv.Itoa(run.People), "parts", strconv.Itoa(len(run.Requests)))
+		writeJSON(w, 200, map[string]any{"run": run, "restoreHeld": true})
+		return
+	}
 	s.logger.Info("native recovery challenge recorded", "actor", ac.UserID, "correlation_id", challenge.Epoch)
 	writeJSON(w, 200, map[string]any{"challenge": challenge, "restoreHeld": true})
 }
@@ -194,21 +212,16 @@ func (s *Server) handleNativeRecoveryEvidence(w http.ResponseWriter, r *http.Req
 	w.Header().Set("Cache-Control", "no-store")
 	var request struct {
 		nativeRecoveryCredential
-		BodyBase64 string `json:"bodyBase64"`
-		Signature  string `json:"signature"`
-		Timestamp  string `json:"timestamp"`
-		EventType  string `json:"eventType"`
-		EventID    string `json:"eventId"`
+		signedRecoveryUpload
 	}
 	if !decodeNativeRecoveryRequest(w, r, maxNativeRecoveryUploadBytes, &request) {
 		return
 	}
-	body, err := base64.StdEncoding.Strict().DecodeString(request.BodyBase64)
-	if err != nil || len(body) == 0 || len(body) > sso.MaxNativeRecoveryEvidenceBytes || base64.StdEncoding.EncodeToString(body) != request.BodyBase64 {
-		http.Error(w, "invalid evidence; preserve exact provider bytes in canonical base64", http.StatusBadRequest)
+	body, headers, ok := request.decode(sso.MaxNativeRecoveryEvidenceBytes)
+	if !ok {
+		http.Error(w, invalidRecoveryUpload, http.StatusBadRequest)
 		return
 	}
-	headers := syncauth.Headers{Signature: request.Signature, Timestamp: request.Timestamp, EventType: request.EventType, EventID: request.EventID}
 	if !s.nativeRecoveryAdmin(w, r, request.nativeRecoveryCredential, func(ctx context.Context, settings sso.SSOSettings, all []users.User) error {
 		return s.ssoLifecycle.AcceptNativeRecoveryHeld(ctx, s.stateDir, settings, []byte(s.pairingSecret), all, body, headers)
 	}) {
@@ -239,10 +252,20 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 	}
 	var request struct {
 		nativeRecoveryCredential
-		Confirm string `json:"confirm"`
+		Confirm   string                `json:"confirm"`
+		Statement *signedRecoveryUpload `json:"statement"` // of the open updates; for a run in parts
 	}
-	if !decodeNativeRecoveryRequest(w, r, 8192, &request) {
+	if !decodeNativeRecoveryRequest(w, r, maxNativeRecoveryUploadBytes, &request) {
 		return
+	}
+	var statement []byte
+	var headers syncauth.Headers
+	if request.Statement != nil {
+		var ok bool
+		if statement, headers, ok = request.Statement.decode(sso.MaxNativeRecoveryStatementBytes); !ok {
+			http.Error(w, invalidRecoveryUpload, http.StatusBadRequest)
+			return
+		}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 	defer cancel()
@@ -346,7 +369,16 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 				if err != nil {
 					return nil, nil, nil, err
 				}
-				if plan, err = s.ssoLifecycle.PlanNativeRestoreReleaseHeld(s.stateDir, settings, []byte(s.pairingSecret), all, actor.ID, time.Now().UTC()); err != nil {
+				large, err := s.nativeRecoveryRunDecides(ctx)
+				if err != nil {
+					return nil, nil, release, err
+				}
+				if large {
+					plan, err = s.ssoLifecycle.PlanNativeRecoveryRunReleaseHeld(ctx, s.stateDir, settings, []byte(s.pairingSecret), all, statement, headers, actor.ID, time.Now().UTC())
+				} else {
+					plan, err = s.ssoLifecycle.PlanNativeRestoreReleaseHeld(s.stateDir, settings, []byte(s.pairingSecret), all, actor.ID, time.Now().UTC())
+				}
+				if err != nil {
 					return nil, nil, release, err
 				}
 				rec := plan.Record

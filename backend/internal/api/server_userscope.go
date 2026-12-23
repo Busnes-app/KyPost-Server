@@ -1099,7 +1099,7 @@ func (s *Server) revokeNativeRecoveryCredentials(ctx context.Context, all []user
 			errs = append(errs, sso.ErrNativeRecovery)
 			break
 		}
-		if s.ssoLifecycle.ValidateNativeUserOwnership(s.stateDir, u) != nil {
+		if (u.NativeMailboxIssuer != "" || u.NativeMailboxSource != "") && s.ssoLifecycle.ValidateNativeUserOwnership(s.stateDir, u) != nil {
 			errs = append(errs, sso.ErrNativeRecovery)
 		} else if err := s.revokeUserCredentialsHeld(ctx, u, "", true, endingOf(u), true, nil, nil); err != nil {
 			errs = append(errs, err)

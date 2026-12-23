@@ -86,6 +86,9 @@ func TestKnownDocument(t *testing.T) {
 		"sealed-backlog-a.json":                      false,
 		"unknown/u1/sealed-backlog-a.json":           false,
 		"users/u1/unknown.json":                      false,
+		"native-recovery-part-10.json":               true,
+		"native-recovery-part-.json":                 false,
+		"users/u1/native-recovery-part-1.json":       false,
 	} {
 		if knownDocument(path) != want {
 			t.Errorf("%s: known is not %v", path, want)

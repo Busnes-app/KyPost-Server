@@ -1,6 +1,7 @@
 package sso
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"slices"
@@ -32,6 +33,7 @@ type NativeRestoreReleaseStatus struct {
 	ReleaseEnabled bool                        `json:"releaseEnabled"`
 	Cloudflare     string                      `json:"cloudflare,omitempty"` // live, fenced or error; omitted when not configured
 	NextSteps      []string                    `json:"nextSteps"`
+	Run            *NativeRecoveryRunStatus    `json:"run,omitempty"` // the open run of version 2
 }
 
 // NativeRestoreReleaseStatus changes no state and takes no locks; SQLite may
@@ -64,7 +66,28 @@ func (s *LifecycleStore) NativeRestoreReleaseStatus(stateRoot, secretDir string,
 	f, loadErr := s.load()
 	current, revisions, _, inputErr := s.nativeRecoveryInputs(stateRoot, settings, key, accounts)
 	var journal, authority []string
+	run, progress, open, runErr := s.loadRecoveryRun(context.Background())
+	if open {
+		// Version 1's inputs refuse a set this large; the run has its own.
+		current, inputErr = s.runInputs(run.recoveryRun, settings, key, accounts, f)
+	}
 	switch {
+	case runErr != nil:
+		journal, authority = []string{"the recovery run is unreadable"}, []string{"the recovery run is unreadable"}
+	case open && loadErr == nil && inputErr == nil:
+		var err error
+		if st.Run, err = s.NativeRecoveryRun(context.Background()); err == nil {
+			err = s.recoveryRunReasons(stateRoot, settings, key, run.recoveryRun, now)
+		}
+		if err == nil {
+			journal, authority, _, err = s.runReleaseReasons(context.Background(), f, run, progress, current.Subjects, accounts, nil)
+		}
+		var refused *NativeRecoveryRefusedError
+		if errors.As(err, &refused) {
+			journal, authority = refused.Reasons, []string{"no repair to compare with current authority"}
+		} else if err != nil {
+			journal, authority = []string{"the recovery run is unreadable"}, []string{"the recovery run is unreadable"}
+		}
 	case loadErr != nil:
 		journal, authority = []string{"sso-lifecycle.json is unreadable"}, []string{"sso-lifecycle.json is unreadable"}
 	case errors.Is(inputErr, errNativeRecoveryNoSubjects):
@@ -98,6 +121,9 @@ func (s *LifecycleStore) NativeRestoreReleaseStatus(stateRoot, secretDir string,
 	if f.RecoveryReceipt != nil {
 		challenge = &f.RecoveryReceipt.Challenge
 	}
+	if open {
+		challenge = &NativeRecoveryChallenge{CreatedAt: run.CreatedAt}
+	}
 	if !q.CreatedAt.IsZero() && q.Epoch != st.Epoch {
 		check("P7", []string{"not evaluated: the qualification marker belongs to another restore epoch (P3)"})
 	} else {
@@ -126,8 +152,10 @@ func (s *LifecycleStore) NativeRestoreReleaseStatus(stateRoot, secretDir string,
 	}
 	if errors.Is(inputErr, errNativeRecoveryNoSubjects) {
 		st.NextSteps = append(st.NextSteps, "This hold has no native subjects; wait for the zero-subject release path.")
+	} else if st.Run != nil && st.Run.SecondsLeft > 0 {
+		st.NextSteps = append(st.NextSteps, st.Run.nextStep())
 	} else if failed("P1") || failed("P2") || failed("P7") || failed("P9") {
-		st.NextSteps = append(st.NextSteps, "Request a new recovery challenge, import fresh KyIdentity evidence and run repair within the evidence window (POST /api/admin/native-recovery/challenge, /evidence, /repair).")
+		st.NextSteps = append(st.NextSteps, "Request a new recovery challenge, import fresh KyIdentity evidence and run repair within the evidence window (POST /api/admin/native-recovery/challenge, /evidence or, when the challenge came in parts, /part, then /repair).")
 	}
 	if failed("P8") {
 		st.NextSteps = append(st.NextSteps, "Configure a mail domain; release needs fresh DNS proof for at least one.")
