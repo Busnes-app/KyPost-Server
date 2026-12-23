@@ -52,6 +52,10 @@ func TestMain(m *testing.M) {
 	// issuer must fail it at once rather than reach the network; tests with a
 	// real provider install ssotest's transport.
 	sso.SetTransport(noNetwork{})
+	// Past its second, provisioning inside a directory event is left to the worker, which no
+	// test here runs. On a busy machine the next line then finds no account. Tests about that
+	// second set their own.
+	inlineProvisionBudget = time.Minute
 	code := m.Run()
 	restoreIterations()
 	restoreParams()
