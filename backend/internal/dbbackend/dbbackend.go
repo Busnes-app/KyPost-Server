@@ -41,7 +41,7 @@ const (
 )
 
 var (
-	ErrBoth    = errors.New("set a database URL or its _FILE, not both (KYPOST_DATABASE_URL, KYPOST_SYSTEM_DATABASE_URL)")
+	ErrBoth    = errors.New("set KYPOST_DATABASE_URL or KYPOST_DATABASE_URL_FILE, not both; the same goes for KYPOST_SYSTEM_DATABASE_URL and its _FILE")
 	ErrURLFile = errors.New("a database URL's file (KYPOST_DATABASE_URL_FILE, KYPOST_SYSTEM_DATABASE_URL_FILE) cannot be read or is empty")
 	// ErrRoles refuses connections that are not the layout's.
 	ErrRoles = errors.New("the shared_v2 layout needs KYPOST_DATABASE_URL as the role kypost and KYPOST_SYSTEM_DATABASE_URL as kypost_system, both on the same database; today's layout has no second URL")
