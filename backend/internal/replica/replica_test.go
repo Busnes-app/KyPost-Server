@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -540,6 +541,33 @@ func TestCellsAreSharedOnlyWhenSet(t *testing.T) {
 	}
 	if err := mismatch(Diff(a, c)); strings.Contains(err.Error(), "us-east") {
 		t.Errorf("the refusal carries a value: %v", err)
+	}
+}
+
+// KY_APPLE_APP_ID joins the record only when set. A replica that has it runs beside one that
+// does not, in either order (a rollout, and a rollback to a build that does not know it);
+// two different IDs are refused.
+func TestAppleAppIDIsSharedOnlyWhenSet(t *testing.T) {
+	key := fingerprintKey(t)
+	with := func(id string) map[string]string {
+		got, err := Fingerprint(key, env(map[string]string{config.AppleAppIDEnv: id}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	unset, production, staging := with(""), with("TATYN4X57D.org.kysecurity.mail"), with("TATYN4X57D.org.kysecurity.mail.staging")
+	if _, ok := unset[config.AppleAppIDEnv]; ok {
+		t.Error("an unset app ID is in the record")
+	}
+	if got := Diff(unset, staging); len(got) != 0 {
+		t.Errorf("adding it beside a replica without it: %v", got)
+	}
+	if got := Diff(staging, unset); len(got) != 0 {
+		t.Errorf("rolling back to a build without it: %v", got)
+	}
+	if got := Diff(production, staging); !slices.Equal(got, []string{config.AppleAppIDEnv}) {
+		t.Errorf("two different app IDs: %v", got)
 	}
 }
 
