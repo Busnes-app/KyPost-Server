@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
-	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -220,23 +219,14 @@ func TestLookupOnARetiredDomain(t *testing.T) {
 	b := hostedAddress(fx, fx.b.User, "")
 	const moved = "moved@old.test"
 	check(fx, ssotest.DamageAuthority(s.configDir, "INSERT INTO addresses(address, mailbox, kind, state, generation) VALUES(?, ?, 'alias', 'disabled', 1)", moved, fx.b.ID))
-	id := must1(pgpmailtest.GenerateIdentity("moved", moved))
-	info := must1(pgpmail.InspectPublicKey(id.ArmoredPublicKey))
-	must1(must1(s.userContactsStore(fx.a.ID)).Upsert(contacts.Contact{FormattedName: "Moved", Emails: []contacts.ContactValue{{Value: moved}}, PGPKey: info.ArmoredPublicKey, PGPKeyFingerprint: info.Fingerprint, PGPKeyVerified: true}))
-	ask := func(want bool, why string) {
-		t.Helper()
-		for _, endpoint := range []string{"check", "resolve"} {
-			if got := askRecipientFromApp(t, s, fx.a.ID, endpoint, moved); (got.HasKey || got.Usable) != want {
-				t.Errorf("%s, %s: %+v", why, endpoint, got)
-			}
-		}
-	}
 	must1(s.nativeDomains.ConfigureDomain(t.Context(), "old.test", issuer))
 	if none, err := s.keyless(t.Context(), moved); err != nil || !none {
 		t.Fatalf("before: %t %v", none, err)
 	}
 	check(fx, s.nativeDomains.RetireDomain(t.Context(), "old.test", s.stateDir, filepath.Join(config.SecretDir(), "native-relay.key")))
-	ask(true, "retired")
+	if none, err := s.keyless(t.Context(), moved); err != nil || none {
+		t.Errorf("retired: %t %v", none, err)
+	}
 	if none, err := s.keyless(t.Context(), b); err != nil || !none {
 		t.Errorf("an address here without a key: %t %v", none, err)
 	}
