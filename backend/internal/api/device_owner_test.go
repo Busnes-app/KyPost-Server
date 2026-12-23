@@ -16,6 +16,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -171,7 +172,8 @@ func TestUnfinishedDeviceListSaysTryAgain(t *testing.T) {
 }
 
 // An unknown phone that costs no strike, because the list is unfinished, is limited by its
-// address. A listed phone at the same address is not, and neither is another address.
+// address. A listed phone at the same address is not, one that was ended still hears why, and
+// another address has its own limit.
 func TestUnlistedPhonesAreLimitedByAddress(t *testing.T) {
 	dbbackend.RequirePostgres(t)
 	a, idp, db := nativeMultiSSOServer(t)
@@ -180,7 +182,17 @@ func TestUnlistedPhonesAreLimitedByAddress(t *testing.T) {
 	if _, err := a.userStore(bob.ID); err != nil {
 		t.Fatal(err)
 	}
-	listed := signedInPhone(t, a, idp, "sid-1")
+	listed, ended := signedInPhone(t, a, idp, "sid-1"), signedInPhone(t, a, idp, "sid-2")
+	if err := a.recordRevokedNativeDevice(t.Context(), state.NativeDevice{DeviceID: ended.id, UserID: alice.ID, SecretHash: users.HashDeviceSecret(ended.secret)}); err != nil {
+		t.Fatal(err)
+	}
+	store, err := a.userStore(alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := store.RemoveNativeDevice(ended.id); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
 	unlistAccount(t, a, bob.ID)
 	b := anotherServer(t, a, db)
 	now := time.Now()
@@ -200,6 +212,9 @@ func TestUnlistedPhonesAreLimitedByAddress(t *testing.T) {
 	}
 	if wait := ask(never, "203.0.113.7"); wait != deviceUnlistedWait {
 		t.Fatalf("over the limit: %v", wait)
+	}
+	if wait := ask(ended, "203.0.113.7"); wait != retryAfterDeviceRevoked {
+		t.Fatalf("an ended phone at the same address: %v", wait)
 	}
 	if wait := ask(never, "203.0.113.8"); wait != retryAfterKDFBusy {
 		t.Fatalf("another address: %v", wait)

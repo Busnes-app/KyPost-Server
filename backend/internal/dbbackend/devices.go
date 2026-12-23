@@ -22,31 +22,51 @@ import (
 //
 // devices_unlisted has the accounts whose phones are not in the list: those from before it,
 // and those an earlier version makes, which the trigger on stores enters. An unknown device
-// ID waits for one of them until "until", which is set when it could not be listed. It is a
-// table of its own so that nothing that holds the account's row in stores keeps that from
-// being written, and so that the question for the last "until" is one step in one index,
-// whatever the planner knows (TestUnknownPhoneReadsNoAccounts).
+// ID waits for one of them until "until", which the row has from the start, so that it ends
+// also where nothing more can be written to the row. failed marks one that could not be
+// listed. It is a table of its own so that nothing that holds the account's row in stores
+// matters, and so that the question for the last "until" is one step in one index, whatever
+// the planner knows (TestUnknownPhoneReadsNoAccounts).
 //
-// The tables are made only where they are missing: even CREATE INDEX IF NOT EXISTS takes a
-// lock, and root holds stores, which a pairing on another server reads after devices.
+// Each object is made only where it is missing: even CREATE INDEX IF NOT EXISTS takes a lock,
+// and root holds stores, which a pairing on another server reads after devices. If a table or
+// the trigger was missing, every account is listed anew. Two servers that start together do
+// this one after the other: catalog runs a write in a transaction that takes the catalog's
+// writer lock first (pgdialect's autoWrap), and to_regclass looks only after that
+// (TestServersStartTogether).
 const devicesDDL = `
 CREATE OR REPLACE FUNCTION kypost_catalog.note_account() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
  INSERT INTO kypost_catalog.devices_unlisted (schema, users) SELECT schema, regexp_replace(path, '[^/]+/state[.]db$', '')
   FROM kypost_catalog.stores WHERE schema = NEW.schema AND ` + accountStores + ` ON CONFLICT (schema) DO UPDATE SET users = excluded.users;
  RETURN NULL; END $$;
-DO $do$ BEGIN IF to_regclass('kypost_catalog.devices') IS NULL THEN
- CREATE TABLE kypost_catalog.devices (
-  users TEXT NOT NULL, device_id TEXT NOT NULL,
-  schema TEXT NOT NULL REFERENCES kypost_catalog.stores(schema) ON UPDATE CASCADE ON DELETE CASCADE,
-  paired TIMESTAMPTZ NOT NULL, PRIMARY KEY (users, device_id));
- CREATE INDEX devices_schema ON kypost_catalog.devices(schema);
- CREATE TABLE kypost_catalog.devices_unlisted (
-  schema TEXT PRIMARY KEY REFERENCES kypost_catalog.stores(schema) ON UPDATE CASCADE ON DELETE CASCADE,
-  users TEXT NOT NULL, until TIMESTAMPTZ NOT NULL DEFAULT 'infinity');
- CREATE INDEX devices_unlisted_until ON kypost_catalog.devices_unlisted(users, until);
- CREATE TRIGGER stores_unlisted AFTER INSERT OR UPDATE OF path ON kypost_catalog.stores FOR EACH ROW EXECUTE FUNCTION kypost_catalog.note_account();
- ` + unlistAccounts + `;
-END IF; END $do$;
+DO $do$ DECLARE anew BOOLEAN := false; BEGIN
+ IF to_regclass('kypost_catalog.devices') IS NULL THEN
+  CREATE TABLE kypost_catalog.devices (
+   users TEXT NOT NULL, device_id TEXT NOT NULL,
+   schema TEXT NOT NULL REFERENCES kypost_catalog.stores(schema) ON UPDATE CASCADE ON DELETE CASCADE,
+   paired TIMESTAMPTZ NOT NULL, PRIMARY KEY (users, device_id));
+  anew := true;
+ END IF;
+ IF to_regclass('kypost_catalog.devices_schema') IS NULL THEN
+  CREATE INDEX devices_schema ON kypost_catalog.devices(schema);
+ END IF;
+ IF to_regclass('kypost_catalog.devices_unlisted') IS NULL THEN
+  CREATE TABLE kypost_catalog.devices_unlisted (
+   schema TEXT PRIMARY KEY REFERENCES kypost_catalog.stores(schema) ON UPDATE CASCADE ON DELETE CASCADE,
+   users TEXT NOT NULL, until TIMESTAMPTZ NOT NULL DEFAULT now() + ` + deviceFillPatience + `, failed BOOLEAN NOT NULL DEFAULT false);
+  anew := true;
+ END IF;
+ IF to_regclass('kypost_catalog.devices_unlisted_until') IS NULL THEN
+  CREATE INDEX devices_unlisted_until ON kypost_catalog.devices_unlisted(users, until);
+ END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'kypost_catalog.stores'::regclass AND tgname = 'stores_unlisted') THEN
+  CREATE TRIGGER stores_unlisted AFTER INSERT OR UPDATE OF path ON kypost_catalog.stores FOR EACH ROW EXECUTE FUNCTION kypost_catalog.note_account();
+  anew := true;
+ END IF;
+ IF anew THEN
+  ` + unlistAccounts + `;
+ END IF;
+END $do$;
 CREATE OR REPLACE FUNCTION kypost_catalog.device_paired(registered_at TEXT) RETURNS timestamptz LANGUAGE sql STABLE AS $$
  SELECT CASE WHEN registered_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$'
   AND pg_input_is_valid(registered_at, 'timestamptz') THEN registered_at::timestamptz ELSE '-infinity' END $$;
@@ -71,11 +91,11 @@ const accountStores = `kind IN ('state', '` + pendingPrefix + `state') AND path 
 
 // unlistAccounts has every account listed anew.
 const unlistAccounts = `INSERT INTO kypost_catalog.devices_unlisted (schema, users) SELECT schema, regexp_replace(path, '[^/]+/state[.]db$', '')
-  FROM kypost_catalog.stores WHERE ` + accountStores + ` ON CONFLICT (schema) DO UPDATE SET until = 'infinity'`
+  FROM kypost_catalog.stores WHERE ` + accountStores + ` ON CONFLICT (schema) DO UPDATE SET until = excluded.until, failed = false`
 
-// deviceFillPatience is how long one account that cannot be listed keeps an unknown device
-// ID at "try again". After it, once every other account is listed, an unknown ID is unknown
-// again; the account is still tried and still logged.
+// deviceFillPatience is how long one account that is not listed keeps an unknown device ID at
+// "try again". After it, once every other account is listed, an unknown ID is unknown again;
+// the account is still tried and still logged.
 const deviceFillPatience = `interval '1 hour'`
 
 // How long the fill works on one account at most, on the note that it failed, and in one
@@ -152,9 +172,9 @@ func TrackDevices(ctx context.Context, usersDir string, again bool) (left int, e
 	if err != nil {
 		return 0, err
 	}
-	rows, err := cat.QueryContext(ctx, `SELECT s.path, u.schema, u.until <> 'infinity' FROM kypost_catalog.devices_unlisted u
+	rows, err := cat.QueryContext(ctx, `SELECT s.path, u.schema, u.failed FROM kypost_catalog.devices_unlisted u
  JOIN kypost_catalog.stores s ON s.schema = u.schema
- WHERE u.users = ? ORDER BY 3, CASE WHEN u.until = 'infinity' THEN s.path END, random()`, users)
+ WHERE u.users = ? ORDER BY 3, CASE WHEN NOT u.failed THEN s.path END, random()`, users)
 	if err != nil {
 		return 0, err
 	}
@@ -214,17 +234,40 @@ func TrackDevices(ctx context.Context, usersDir string, again bool) (left int, e
 	return left, nil
 }
 
-// noteFailing keeps since when the account could not be listed: deviceFillPatience before
-// the end of the wait for it.
+// noteFailing marks an account that could not be listed and returns since when it is not. It
+// never makes the wait for it longer.
 func noteFailing(ctx context.Context, notes *sql.DB, schema string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, deviceFillNote)
 	defer cancel()
 	var since time.Time
-	if err := notes.QueryRowContext(ctx, `UPDATE kypost_catalog.devices_unlisted SET until = LEAST(until, now() + `+deviceFillPatience+`)
+	if err := notes.QueryRowContext(ctx, `UPDATE kypost_catalog.devices_unlisted SET failed = true, until = LEAST(until, now() + `+deviceFillPatience+`)
  WHERE schema = ? RETURNING until - `+deviceFillPatience, schema).Scan(&since); err != nil {
 		return "", err
 	}
 	return since.UTC().Format(time.RFC3339), nil
+}
+
+// RenewDeviceWait starts the wait anew for the accounts under usersDir that nobody has tried
+// to list and whose wait is over: those an earlier version made while no server of this one
+// ran. A server calls it once when it starts. A row that somebody holds keeps its end.
+func RenewDeviceWait(ctx context.Context, usersDir string) error {
+	if _, err := root(ctx); err != nil {
+		return err
+	}
+	users, err := directoryPrefix(usersDir)
+	if err != nil {
+		return err
+	}
+	db, err := pool("", false, true)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(ctx, deviceFillAccount)
+	defer cancel()
+	_, err = db.ExecContext(ctx, `UPDATE kypost_catalog.devices_unlisted SET until = now() + `+deviceFillPatience+` WHERE schema IN (
+ SELECT schema FROM kypost_catalog.devices_unlisted WHERE users = ? AND until <= now() AND NOT failed FOR UPDATE SKIP LOCKED)`, users)
+	return err
 }
 
 // trackAccount takes the account's own writer lock, as any write to it does, and not the

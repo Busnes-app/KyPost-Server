@@ -905,19 +905,24 @@ var (
 
 func (s *Server) usersStateDir() string { return filepath.Join(s.stateDir, "users") }
 
-// The pace of StartDeviceTracker: between two passes at least the first, and until every
-// account is listed another try after the second.
+// The pace of StartDeviceTracker: between two passes at least the first, until every account
+// is listed another try after the second, and then one look after the third. That is within
+// the hour an unknown device ID waits for an account an earlier version has made since.
 const (
 	deviceTrackGap   = 5 * time.Second
 	deviceTrackRetry = time.Minute
+	deviceTrackIdle  = 30 * time.Minute
 )
 
 // StartDeviceTracker lists the phones of accounts from before the shared list, in every
 // server that starts, and afterwards of those an earlier version made meanwhile, when a
-// request finds the list incomplete. With nothing left it sends no statement.
+// request finds the list incomplete or after deviceTrackIdle.
 func (s *Server) StartDeviceTracker(ctx context.Context) {
 	if !dbbackend.Postgres() {
 		return
+	}
+	if err := dbbackend.RenewDeviceWait(ctx, s.usersStateDir()); err != nil && ctx.Err() == nil {
+		s.logger.Error("the wait for paired devices that are not listed was not renewed", "error", err.Error())
 	}
 	var full time.Time // the last pass that also tried the accounts that failed
 	for {
@@ -932,7 +937,7 @@ func (s *Server) StartDeviceTracker(ctx context.Context) {
 		if err != nil {
 			s.logger.Error("paired devices could not be listed", "error", err.Error())
 		}
-		var retry <-chan time.Time
+		retry := time.After(deviceTrackIdle)
 		if left > 0 || err != nil {
 			retry = time.After(time.Until(full.Add(deviceTrackRetry)))
 		}

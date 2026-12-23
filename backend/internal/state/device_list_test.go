@@ -263,12 +263,12 @@ func TestDeviceListPassesAHeldAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer notes.Close()
-	res, err := notes.Exec(`UPDATE kypost_catalog.devices_unlisted SET until=until-interval '61 minutes' WHERE schema=? AND until<now()+interval '1 hour'`, schema("a"))
+	res, err := notes.Exec(`UPDATE kypost_catalog.devices_unlisted SET until=until-interval '61 minutes' WHERE schema=? AND failed`, schema("a"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
-		t.Fatal("its hour did not start")
+		t.Fatal("it was not noted that it failed")
 	}
 	if got := holder("own-a"); got != "" {
 		t.Fatalf("an hour later: %q", got)
@@ -284,6 +284,53 @@ func TestDeviceListPassesAHeldAccount(t *testing.T) {
 	}
 	if got := holder("own-a"); got != "a" {
 		t.Fatalf("free again: %q", got)
+	}
+}
+
+// The wait for an account ends an hour after it was entered, also when nothing can be written
+// to its row. An account nobody has tried yet gets a new hour from a server that starts.
+func TestDeviceListWaitEndsByItself(t *testing.T) {
+	stores, holder, change, schema := deviceAccounts(t, "a", "b")
+	unlist(change, schema("a"), schema("b"))
+	usersDir := filepath.Dir(stores["a"].baseDir)
+	change(`UPDATE kypost_catalog.devices_unlisted SET until=until-interval '1 hour'+interval '3 seconds' WHERE schema=?`, schema("a"))
+	held, err := dbbackend.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = held.Rollback() }()
+	if _, err := held.Exec(`SELECT 1 FROM kypost_catalog.devices_unlisted WHERE schema=? FOR UPDATE`, schema("a")); err != nil {
+		t.Fatal(err)
+	}
+	if got := holder("x"); got != "unfinished" {
+		t.Fatalf("both accounts to list: %q", got)
+	}
+	start := time.Now()
+	if left, err := dbbackend.TrackDevices(t.Context(), usersDir, true); left != 1 || err != nil {
+		t.Fatal(left, err)
+	}
+	time.Sleep(time.Until(start.Add(3100 * time.Millisecond)))
+	if err := dbbackend.RenewDeviceWait(t.Context(), usersDir); err != nil {
+		t.Fatal(err)
+	}
+	if got := holder("x"); got != "" {
+		t.Fatalf("the hour is over and the row held: %q", got)
+	}
+	if err := held.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbbackend.RenewDeviceWait(t.Context(), usersDir); err != nil {
+		t.Fatal(err)
+	}
+	if got := holder("x"); got != "unfinished" {
+		t.Fatalf("a server starts: %q", got)
+	}
+	change(`UPDATE kypost_catalog.devices_unlisted SET failed=true, until=now() WHERE schema=?`, schema("a"))
+	if err := dbbackend.RenewDeviceWait(t.Context(), usersDir); err != nil {
+		t.Fatal(err)
+	}
+	if got := holder("x"); got != "" {
+		t.Fatalf("a server starts, the account failed before: %q", got)
 	}
 }
 

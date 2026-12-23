@@ -376,11 +376,6 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	unknownKey := s.deviceUnknownLockoutKey(r)
 	unlisted := false
 	failUnknown := func() (string, state.NativeDevice, uint64, bool, time.Duration) {
-		if unlisted { // no strike below, so a limit of its own
-			if ok, _ := s.deviceUnlistedLimiter.allow(s.limiterAddr(r)); !ok {
-				return "", state.NativeDevice{}, 0, false, deviceUnlistedWait
-			}
-		}
 		allowed, wait, strike := s.deviceLockout.tryAttempt(unknownKey)
 		if !allowed {
 			if strike.unavailable {
@@ -389,11 +384,16 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 			return "", state.NativeDevice{}, 0, false, wait
 		}
 		// A phone that was ended has its reason on record for every server, so it hears that
-		// first. Any other may be one that is not listed yet: "come back later", and no strike.
+		// first, however many others ask from its address.
 		wait = s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
 		if wait == 0 && unlisted {
+			// It may be one that is not listed yet: "come back later". That costs no strike, so it
+			// has a limit of its own.
 			s.deviceLockout.cancelAttempt(strike)
 			wait = retryAfterKDFBusy
+			if ok, _ := s.deviceUnlistedLimiter.allow(s.limiterAddr(r)); !ok {
+				wait = deviceUnlistedWait
+			}
 		}
 		return "", state.NativeDevice{}, 0, false, wait
 	}

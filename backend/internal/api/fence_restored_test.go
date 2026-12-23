@@ -250,7 +250,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	var phones, accounts int
-	err = tx.QueryRow(`SELECT (SELECT count(*) FROM kypost_catalog.devices), (SELECT count(*) FROM kypost_catalog.stores WHERE kind = 'state' AND path LIKE '%/users/%' AND schema NOT IN (SELECT schema FROM kypost_catalog.devices_unlisted WHERE until = 'infinity'))`).Scan(&phones, &accounts)
+	err = tx.QueryRow(`SELECT (SELECT count(*) FROM kypost_catalog.devices), (SELECT count(*) FROM kypost_catalog.stores WHERE kind = 'state' AND path LIKE '%/users/%' AND schema NOT IN (SELECT schema FROM kypost_catalog.devices_unlisted WHERE until > now() AND NOT failed))`).Scan(&phones, &accounts)
 	if _ = tx.Rollback(); err != nil || phones != 0 || accounts != 0 {
 		t.Fatalf("after the fences %d phones and %d accounts are listed (%v)", phones, accounts, err)
 	}

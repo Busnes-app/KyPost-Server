@@ -334,7 +334,7 @@ Each PostgreSQL server that starts also lists the paired phones of accounts that
 done, a phone that is not listed is answered `503` (try again), or `429` if its address asks more than 20 times a second for
 long. If one account cannot be listed, for example because its
 tables are damaged or another program holds them, the others are still listed, and the log says every minute "the phones of an account are not listed for
-the other servers" with the account's ID and since when. After an hour an unknown phone is
+the other servers" with the account's ID and since when. An hour after the account was entered an unknown phone is
 refused (`401`) again, and the log line stays until the account is repaired. The line "two accounts had one device ID" names a phone that must sign in again.
 Going back to an earlier version needs no step: it keeps pairing and removing phones, and
 the next update lists what it added.
