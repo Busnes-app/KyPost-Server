@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net/textproto"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -214,6 +216,88 @@ func TestStoredMessageMovedMeanwhile(t *testing.T) {
 			if list, err := s.List(t.Context(), "Archive", 0, 10); err != nil || len(list) != 2 {
 				t.Errorf("%d messages (%v), want 2", len(list), err)
 			}
+		})
+	}
+}
+
+// The same for a write that ran for longer than its first mark may be old.
+func TestLongWriteWithoutAnAnswer(t *testing.T) {
+	for _, layout := range []string{"per account", "shared"} {
+		t.Run(layout, func(t *testing.T) {
+			dbbackend.RequirePostgres(t)
+			if layout == "shared" {
+				sharedv2test.Setup(t)
+			}
+			arm, cut := dbbackend.CutCommitForTest(t)
+			s := cutStore(t, layout)
+			defer pgdialect.MarkFreshForTest(0)()
+			arm(1)
+			if _, err := s.Append(t.Context(), "Drafts", bytes.NewReader(msg("long", "body")), true); err != nil || cut() != 1 {
+				t.Errorf("stored, and reported as %v (%d)", err, cut())
+			}
+		})
+	}
+}
+
+// An attempt after which nothing was sent doesn't count: however often the sender check fails,
+// the delivery keeps its six tries at the relay, and what it had before.
+func TestReleasedAttemptsDoNotCount(t *testing.T) {
+	layouts := []string{"per account"}
+	if dbbackend.Postgres() {
+		layouts = append(layouts, "shared")
+	}
+	for _, layout := range layouts {
+		t.Run(layout, func(t *testing.T) {
+			if layout == "shared" {
+				sharedv2test.Setup(t)
+			}
+			s := cutStore(t, layout)
+			master, id, job := mailbox.OutboxMaster, mailbox.OutboxTestID, mailbox.OutboxTestJob()
+			job.Sent = nil
+			if err := s.QueueOutbound(t.Context(), master, id, job); err != nil {
+				t.Fatal(err)
+			}
+			check := func(state string, attempts int) {
+				t.Helper()
+				_, statuses, _, err := s.ReadOutbound(t.Context(), master, id)
+				if err != nil || statuses[0].State != state || statuses[0].Attempts != attempts {
+					t.Fatalf("%+v %v, want %s after %d", statuses, err, state, attempts)
+				}
+			}
+			claim := func() string {
+				t.Helper()
+				mailbox.DueNowForTest(t, s, id)
+				_, claim, err := s.ClaimOutbound(t.Context(), master, id, 0, mailbox.OutboxGeneration)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return claim
+			}
+			for range 7 {
+				held := claim()
+				if err := s.ReleaseOutbound(t.Context(), id, 0, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"); err != nil {
+					t.Fatal(err)
+				}
+				check("submitting", 1) // another claim's release changes nothing
+				for range 2 {
+					if err := s.ReleaseOutbound(t.Context(), id, 0, held); err != nil {
+						t.Fatal(err)
+					}
+					check("queued", 0)
+				}
+			}
+			if err := s.CompleteOutbound(t.Context(), master, id, 0, claim(), &textproto.Error{Code: 451}); err != nil {
+				t.Fatal(err)
+			}
+			check("retryable", 1)
+			if err := s.ReleaseOutbound(t.Context(), id, 0, claim()); err != nil {
+				t.Fatal(err)
+			}
+			check("retryable", 1)
+			if err := s.CompleteOutbound(t.Context(), master, id, 0, claim(), nil); err != nil {
+				t.Fatal(err)
+			}
+			check("accepted", 2)
 		})
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -263,5 +264,18 @@ func TestRestoreCLIFencesTheOrgCache(t *testing.T) {
 		if err := restored.QueryRow(query).Scan(&n); err != nil || n != want {
 			t.Errorf("%s = %d (%v), want %d", query, n, err, want)
 		}
+	}
+}
+
+// A multi-tenant server runs no scheduled capsules, whatever schedule is stored.
+func TestMultiTenantStartsNoBackupLoop(t *testing.T) {
+	done, err := startBackupLoop(t.Context(), runDeps{tenancy: new(sql.DB)}, new(sync.WaitGroup))
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	default:
+		t.Fatal("the schedule loop runs")
 	}
 }

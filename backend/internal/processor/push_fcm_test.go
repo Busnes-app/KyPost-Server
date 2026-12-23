@@ -459,6 +459,9 @@ func TestDirectPushOverTheLimitIsSkipped(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := store.UpsertNativeDevice(androidDevice); err != nil {
+		t.Fatal(err)
+	}
 	d := &NativePushDispatcher{fcmDirect: budgetedSender{fcm: s, budget: pushBudget{store: store}}}
 	var logged []error
 	out, err := SendNativePushToDevices(context.Background(), d, health.NewService(), store, []state.NativeDevice{androidDevice},

@@ -652,18 +652,26 @@ func (c *conn) beginTx(ctx context.Context, opts driver.TxOptions, slot bool) (d
 		}
 	}
 	c.inTx = true
-	return &txn{tx: tx, c: c, mark: mark}, nil
+	return &txn{tx: tx, c: c, mark: mark, began: time.Now()}, nil
 }
 
 type txn struct {
-	tx   driver.Tx
-	c    *conn
-	mark string // left by a Settled transaction
+	tx    driver.Tx
+	c     *conn
+	mark  string // left by a Settled transaction
+	began time.Time
 }
 
 func (t *txn) Commit() error {
 	t.c.inTx = false
 	defer t.c.freeSlot()
+	if t.mark != "" && stale(t.began) {
+		t.mark = NewMark()
+		if _, err := t.c.inner.ExecContext(context.Background(), leaveMark, []driver.NamedValue{{Ordinal: 1, Value: t.mark}}); err != nil {
+			_ = t.tx.Rollback() // no COMMIT was sent, so there is nothing to ask
+			return err
+		}
+	}
 	return t.c.settle(t.tx.Commit(), t.mark)
 }
 

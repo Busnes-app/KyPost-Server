@@ -1,15 +1,19 @@
+//go:build linux
+
 package api
 
 import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/Busnes-app/kypost-server/backend/internal/suitepair"
-
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
@@ -75,16 +79,49 @@ func TestSuiteSendWithAnUnendedClaim(t *testing.T) {
 	}
 }
 
-// A KyPulse alert's claim ends after a day without touching its outbox job.
-func TestKyPulseClaimIsSwept(t *testing.T) {
-	f := newPulseFixture(t)
-	f.srv.SetKyPulse(suitepair.New(KyPulsePeer, nil, pulseSecret, nil))
-	r := state.SealedSend{MessageID: state.KyPulseClaim(f.userID, "ev"), UserID: f.userID, Mailbox: f.userID, Job: "11111111-1111-4111-8111-111111111111", ExpiresAt: 100}
-	if _, fresh, err := f.srv.globalStore.ClaimSealedSend(context.Background(), r); err != nil || !fresh {
+// A KyPulse alert's claim ends after a day, but not while its message may still be delivered.
+func TestKyPulseClaimLastsAsLongAsItsJob(t *testing.T) {
+	s, u, _ := maskedFixture(t)
+	ctx := t.Context()
+	key, err := cryptutil.LoadOrCreateKey(filepath.Join(config.SecretDir(), "native-relay.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _, err := s.nativeMailAssignment(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	box, err := mailbox.OpenExisting(filepath.Join(s.userStateDir(u.ID), "mailbox"), a.Owner, a.Limits, a.Source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer box.Close()
+	const job, generation = "11111111-1111-4111-8111-111111111111", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	if err := box.QueueOutbound(ctx, key, job, mailbox.OutboundJob{From: a.Address, RelayGeneration: generation, DirectoryRevision: 1, Deliveries: []mailbox.OutboundDelivery{{
+		Recipients: []string{"ops@x.test"}, Raw: []byte("From: " + a.Address + "\r\nTo: ops@x.test\r\nSubject: s\r\n\r\nb\r\n")}}}); err != nil {
+		t.Fatal(err)
+	}
+	r := state.SealedSend{MessageID: state.KyPulseClaim(u.ID, "ev"), UserID: u.ID, Mailbox: u.ID, Job: job, ExpiresAt: 100}
+	if _, fresh, err := s.globalStore.ClaimSealedSend(ctx, r); err != nil || !fresh {
 		t.Fatal(fresh, err)
 	}
-	f.srv.sweepSealedSends(context.Background(), time.Unix(100, 0))
-	if _, fresh, err := f.srv.globalStore.ClaimSealedSend(context.Background(), r); err != nil || !fresh {
-		t.Fatal("expired claim kept", fresh, err)
+	now := time.Unix(100, 0)
+	kept := func(want bool) {
+		t.Helper()
+		s.sweepSealedSends(ctx, now)
+		now = now.Add(kypulseClaimFor)
+		if rows, err := s.globalStore.ExpiredSealedSends(ctx, now.Unix(), 10); err != nil || (len(rows) == 1) != want {
+			t.Fatalf("claims %+v (%v), want one: %v", rows, err, want)
+		}
 	}
+	kept(true) // queued
+	_, claim, err := box.ClaimOutbound(ctx, key, job, 0, generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept(true) // being sent
+	if err := box.CompleteOutbound(ctx, key, job, 0, claim, nil); err != nil {
+		t.Fatal(err)
+	}
+	kept(false)
 }

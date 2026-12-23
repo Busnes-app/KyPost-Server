@@ -16,6 +16,7 @@ import { useDialogOpen } from "./hooks/useDialogOpen";
 import { clearPGPSession, loadPGPSession } from "./lib/pgpSession";
 import { setContactSession } from "./lib/contactBook";
 import { KeyringLockedPage, KeyringRetryPage, forgetKeyring, useHostedKeyring } from "./components/HostedKeyring";
+import { dropPushSubscription, renewPushSubscription } from "./lib/browserPush";
 import { finishSignOutWipe, wipeForSignOut } from "./lib/hostedKeyring";
 import { attachArchiveReencryptWatcher } from "./lib/pgpArchiveReencrypt";
 import { LoginPage } from "./pages/LoginPage";
@@ -296,6 +297,9 @@ export function App() {
   const keyring = useHostedKeyring(auth);
   // The server clears KeySetupGate once the pair is written; re-read it so mail opens.
   const keyringReady = keyring?.status === "ready" && Boolean(auth?.encryptionSetup?.required);
+  // Best effort: a failure leaves the subscription as it was until the next visit.
+  const signedInAs = auth?.authenticated ? (auth.userId ?? "") : "";
+  useEffect(() => { if (signedInAs) renewPushSubscription().catch(() => {}); }, [signedInAs]);
   const reloadAuth = useEffectEvent(() => { void refreshAuth(); });
   useEffect(() => { if (keyringReady) reloadAuth(); }, [keyringReady]);
   const initializeAuth = useEffectEvent(() => { void refreshAuth(); });
@@ -460,7 +464,7 @@ export function App() {
       await deleteJSON<{ ok: boolean }>("/api/notifications/subscriptions", {
         endpoint: subscription.endpoint
       });
-      await subscription.unsubscribe();
+      await dropPushSubscription(subscription);
     } catch {
       // Ignored on purpose: logout must proceed regardless.
     }
@@ -1250,7 +1254,7 @@ export function App() {
           />
           <Route path="/contacts" element={protect(<ContactsPage calendarOrigin={meetingOrigin} chatOrigin={elementOrigin} />)} />
           <Route path="/scheduled" element={mailPage(<ScheduledPage key={selectedMailbox} />)} />
-          <Route path="/setup/encryption" element={protect(auth.keyring && keyring ? <KeyringRetryPage status={keyring} scope={auth.keyring} onRefresh={refreshAuth} /> : <EncryptionSetupPage onRefresh={refreshAuth} />)} />
+          <Route path="/setup/encryption" element={protect(auth.keyring && keyring ? <KeyringRetryPage status={keyring} scope={auth.keyring} owed={Boolean(auth.encryptionSetup?.required)} onRefresh={refreshAuth} /> : <EncryptionSetupPage onRefresh={refreshAuth} />)} />
           {/* The admin panels. protect(..., true) redirects non-admins to
               /read; the server enforces every one of these regardless. */}
           <Route path="/admin/server" element={protect(settingsPage(<ServerPanel />), true)} />

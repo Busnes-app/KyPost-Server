@@ -134,7 +134,7 @@ func TestSettleWaitsForARunningCommit(t *testing.T) {
 }
 
 // Marks outlive a failover, and a server that can't take the question gives no answer: a standby
-// not promoted yet refuses the insert, as here a missing table does. It is asked again.
+// not promoted yet refuses the insert as read-only, as a trigger does here. It is asked again.
 func TestSettleAsksAgainWhenRefused(t *testing.T) {
 	FreshDatabaseForTest(t)
 	if _, err := root(t.Context()); err != nil {
@@ -157,7 +157,8 @@ func TestSettleAsksAgainWhenRefused(t *testing.T) {
 		mark string
 		want error
 	}{{stored, nil}, {pgdialect.NewMark(), lost}} {
-		if _, err := catalog.Exec(`ALTER TABLE kypost_catalog.commit_marks RENAME TO away`); err != nil {
+		if _, err := catalog.Exec(`CREATE FUNCTION kypost_catalog.refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'read-only' USING ERRCODE = '25006'; END $$;
+ CREATE TRIGGER refuse BEFORE INSERT ON kypost_catalog.commit_marks FOR EACH ROW EXECUTE FUNCTION kypost_catalog.refuse()`); err != nil {
 			t.Fatal(err)
 		}
 		answer := make(chan error, 1)
@@ -167,12 +168,52 @@ func TestSettleAsksAgainWhenRefused(t *testing.T) {
 			t.Fatalf("a refusal was taken for an answer: %v", err)
 		case <-time.After(500 * time.Millisecond):
 		}
-		if _, err := catalog.Exec(`ALTER TABLE kypost_catalog.away RENAME TO commit_marks`); err != nil {
+		if _, err := catalog.Exec(`DROP FUNCTION kypost_catalog.refuse() CASCADE`); err != nil {
 			t.Fatal(err)
 		}
 		if err := <-answer; err != c.want {
 			t.Errorf("%v, want %v", err, c.want)
 		}
+	}
+	// What asking again can't change ends it at once, and the outcome stays unknown.
+	if _, err := catalog.Exec(`DROP TABLE kypost_catalog.commit_marks`); err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	if err := pgdialect.Settle(pool, lost, stored); err != lost || time.Since(began) > 5*time.Second {
+		t.Errorf("without the table: %v after %v", err, time.Since(began))
+	}
+}
+
+// A transaction can run longer than marks are kept. It leaves a new one before it commits, so
+// the sweep can't take it for old between the commit and the question.
+func TestLongTransactionLeavesAFreshMark(t *testing.T) {
+	FreshDatabaseForTest(t)
+	interrupt, interrupted := InterruptCommitForTest(t)
+	defer pgdialect.MarkFreshForTest(0)()
+	db, err := Open(filepath.Join(t.TempDir(), "long.db"), Options{DDL: `CREATE TABLE t (id BIGINT PRIMARY KEY)`, Create: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	tx, err := db.BeginTx(pgdialect.Settled(t.Context()), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`UPDATE kypost_catalog.commit_marks SET created = created - interval '2 hours'`); err != nil {
+		t.Fatal(err)
+	}
+	interrupt(true, func() {
+		if err := PruneCommitMarks(t.Context()); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := tx.Commit(); err != nil || !interrupted() {
+		t.Errorf("stored, and reported as %v", err)
+	}
+	if n := markRows(t); n != 1 {
+		t.Errorf("%d marks, want the fresh one", n)
 	}
 }
 

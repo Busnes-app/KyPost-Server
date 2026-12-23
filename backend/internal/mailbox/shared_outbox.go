@@ -113,11 +113,11 @@ func (s *Store) queueOutboundShared(ctx context.Context, master []byte, id strin
 	return err
 }
 
-func (s *Store) outboundProgressShared(ctx context.Context, id string) (progress string, err error) {
+func (s *Store) outboundProgressShared(ctx context.Context, id string) (progress string, open bool, err error) {
 	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
-		return tx.QueryRow(ctx, outboundProgress+"kypost_mail.outbox_deliveries WHERE org_id = $1 AND mailbox_id = $2 AND job = $3", s.org(), s.mbx(), id).Scan(&progress)
+		return tx.QueryRow(ctx, outboundProgress+"kypost_mail.outbox_deliveries WHERE org_id = $1 AND mailbox_id = $2 AND job = $3", s.org(), s.mbx(), id).Scan(&progress, &open)
 	})
-	return progress, err
+	return progress, open, err
 }
 
 func (s *Store) claimOutboundShared(ctx context.Context, master []byte, id string, sequence int, generation string) (OutboundDelivery, string, error) {
@@ -145,10 +145,15 @@ func (s *Store) claimOutboundShared(ctx context.Context, master []byte, id strin
 		delivery = job.Deliveries[sequence]
 		return nil
 	})
-	if err != nil {
-		return OutboundDelivery{}, "", err
-	}
-	return delivery, claim, nil
+	return delivery, claim, err
+}
+
+func (s *Store) releaseOutboundShared(ctx context.Context, id string, sequence int, claim string) error {
+	return s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET `+releaseSet+`, next_attempt = `+sharedNow+` + `+releasePause+`
+ WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = $4 AND claim = $5 AND state = 'submitting'`, s.org(), s.mbx(), id, sequence, claim)
+		return err
+	})
 }
 
 func (s *Store) completeOutboundShared(ctx context.Context, master []byte, id string, sequence int, claim string, submission error, feedbackID string) error {

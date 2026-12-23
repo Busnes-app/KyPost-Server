@@ -12,6 +12,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -102,7 +103,7 @@ func (s *Server) serveSealed(w http.ResponseWriter, r *http.Request, eventType s
 		f = s.sendITIP(r.Context(), ev.ID, body, sealed)
 	}
 	if sealed != nil && sealed.claimed {
-		s.endClaim(r.Context(), state.SealedSend{MessageID: sealed.mail.MessageID, Mailbox: sealed.mailbox, Job: sealed.job}, f)
+		s.endClaim(state.SealedSend{MessageID: sealed.mail.MessageID, Mailbox: sealed.mailbox, Job: sealed.job}, f)
 	}
 	if f == nil {
 		s.logger.Info("kycalendar sealed send completed", "event_id", ev.ID)
@@ -243,7 +244,10 @@ func (s *Server) StartSealedSendSweeper(ctx context.Context) {
 	}
 }
 
-const sealedSweepInterval = 5 * time.Minute
+const (
+	sealedSweepInterval = 5 * time.Minute
+	kypulseClaimFor     = 24 * time.Hour
+)
 
 func (s *Server) sweepSealedSends(ctx context.Context, now time.Time) {
 	rows, err := s.globalStore.ExpiredSealedSends(ctx, now.Unix(), 500)
@@ -252,8 +256,18 @@ func (s *Server) sweepSealedSends(ctx context.Context, now time.Time) {
 		return
 	}
 	for _, row := range rows {
-		done := row.Mailbox == "" || row.KyPulse()
-		if !done {
+		done := row.Mailbox == ""
+		if !done && row.KyPulse() {
+			// The job ends by itself. Its claim stays while it may still deliver, and at least the
+			// day it was made for: KyPulse repeats an alert for about 40 seconds.
+			_, open, err := s.nativeOutbound().Progress(ctx, row.Mailbox, row.Job)
+			if done = err == nil && !open; !done {
+				if err := s.globalStore.PostponeSealedSend(ctx, row.MessageID, now.Add(kypulseClaimFor).Unix()); err != nil {
+					s.logger.Error("kypulse claim not postponed", "correlation_id", row.Job)
+				}
+				continue
+			}
+		} else if !done {
 			done, err = s.nativeOutbound().Expire(ctx, row.Mailbox, row.Job, now)
 			if err != nil {
 				s.logger.Error("kycalendar sealed job not expired yet", "correlation_id", row.Job)
@@ -284,6 +298,11 @@ func (s *Server) claimSend(ctx context.Context, claim state.SealedSend) (job str
 	prior, fresh, err := s.globalStore.ClaimSealedSend(ctx, claim)
 	switch {
 	case err != nil:
+		if claim.Mailbox == "" { // may be stored; for a native mailbox the retry asks the outbox
+			dbbackend.Owe(func(ctx context.Context) error {
+				return s.globalStore.ReleaseSealedSend(ctx, claim.MessageID, claim.Job)
+			})
+		}
 		return "", errUnavailable
 	case fresh:
 		return claim.Job, nil
@@ -292,7 +311,7 @@ func (s *Server) claimSend(ctx context.Context, claim state.SealedSend) (job str
 	case prior.Mailbox == "" || prior.Mailbox != claim.Mailbox:
 		return "", errNotConfirmed
 	}
-	progress, err := s.nativeOutbound().Progress(ctx, prior.Mailbox, prior.Job)
+	progress, _, err := s.nativeOutbound().Progress(ctx, prior.Mailbox, prior.Job)
 	switch {
 	case err != nil:
 		return "", errUnavailable
@@ -313,18 +332,15 @@ func (s *Server) claimSend(ctx context.Context, claim state.SealedSend) (job str
 // endClaim records what became of an IMAP send, f as it was answered: handed over, or refused
 // before anything could go out, which frees the ID. In between it stays not confirmed. A native
 // send needs none of it: the outbox knows.
-func (s *Server) endClaim(ctx context.Context, claim state.SealedSend, f *itipRefusal) {
-	ctx = context.WithoutCancel(ctx)
-	var err error
-	switch {
-	case claim.Mailbox != "" || f != nil && f.keep:
+func (s *Server) endClaim(claim state.SealedSend, f *itipRefusal) {
+	if claim.Mailbox != "" || f != nil && f.keep {
 		return
-	case f == nil:
-		_, err = s.globalStore.MoveSealedSend(ctx, claim.MessageID, claim.Job, "")
-	default:
-		err = s.globalStore.ReleaseSealedSend(ctx, claim.MessageID, claim.Job)
 	}
-	if err != nil {
-		s.logger.Error("suite send claim not updated", "correlation_id", claim.Job)
-	}
+	dbbackend.Owe(func(ctx context.Context) error {
+		if f != nil {
+			return s.globalStore.ReleaseSealedSend(ctx, claim.MessageID, claim.Job)
+		}
+		_, err := s.globalStore.MoveSealedSend(ctx, claim.MessageID, claim.Job, "")
+		return err
+	})
 }

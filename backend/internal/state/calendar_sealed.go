@@ -33,7 +33,13 @@ func (s *Store) ClaimSealedSend(ctx context.Context, r SealedSend) (claim Sealed
 	if r.MessageID == "" || r.UserID == "" || r.Job == "" || r.ExpiresAt <= 0 {
 		return SealedSend{}, false, errInvalidKey
 	}
-	err = askAgain(ctx, func(ctx context.Context) error {
+	// Safe to repeat while PostgreSQL is away. An AtomicWrite commits by itself, without a mark
+	// (pgdialect.Settled); the claim's random job serves as one.
+	ask := func(statement func(context.Context) error) error { return statement(ctx) }
+	if dbbackend.Postgres() {
+		ask = pgdialect.Ask
+	}
+	err = ask(func(ctx context.Context) error {
 		claim = r
 		err := s.db.QueryRowContext(pgdialect.AtomicWrite(ctx), `INSERT INTO calendar_sealed_sends (message_id, user_id, mailbox, job, expires_at) VALUES (?, ?, ?, ?, ?)
 ON CONFLICT (message_id) DO NOTHING RETURNING job`, r.MessageID, r.UserID, r.Mailbox, r.Job, r.ExpiresAt).Scan(&claim.Job)
@@ -46,36 +52,27 @@ ON CONFLICT (message_id) DO NOTHING RETURNING job`, r.MessageID, r.UserID, r.Mai
 	return claim, err == nil && claim.Job == r.Job, err // the job is this attempt's own: its claim, also when the answer was lost
 }
 
-// askAgain repeats a statement that is safe to repeat while PostgreSQL is away. An AtomicWrite
-// commits by itself, without a mark (pgdialect.Settled); here the claim's random job is one.
-func askAgain(ctx context.Context, statement func(context.Context) error) error {
-	if !dbbackend.Postgres() {
-		return statement(ctx)
+// MoveSealedSend gives a claim another job, "" once an IMAP send was handed over, and reports
+// whether the claim was still job's. It is safe to repeat.
+func (s *Store) MoveSealedSend(ctx context.Context, messageID, job, next string) (moved bool, err error) {
+	var got string
+	err = s.db.QueryRowContext(pgdialect.AtomicWrite(ctx), `UPDATE calendar_sealed_sends SET job = ? WHERE message_id = ? AND job IN (?, ?) RETURNING job`, next, messageID, job, next).Scan(&got)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
 	}
-	return pgdialect.Ask(statement)
+	return err == nil, err
 }
 
-// MoveSealedSend gives a claim another job, "" once an IMAP send was handed over, and reports
-// whether the claim was still job's.
-func (s *Store) MoveSealedSend(ctx context.Context, messageID, job, next string) (moved bool, err error) {
-	err = askAgain(ctx, func(ctx context.Context) error {
-		var got string
-		err := s.db.QueryRowContext(pgdialect.AtomicWrite(ctx), `UPDATE calendar_sealed_sends SET job = ? WHERE message_id = ? AND job IN (?, ?) RETURNING job`, next, messageID, job, next).Scan(&got)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		moved = err == nil
-		return err
-	})
-	return moved, err
+// PostponeSealedSend keeps a claim until expires.
+func (s *Store) PostponeSealedSend(ctx context.Context, messageID string, expires int64) error {
+	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `UPDATE calendar_sealed_sends SET expires_at = ? WHERE message_id = ?`, expires, messageID)
+	return err
 }
 
 // ReleaseSealedSend undoes this attempt's claim: it was refused before anything could go out.
 func (s *Store) ReleaseSealedSend(ctx context.Context, messageID, job string) error {
-	return askAgain(ctx, func(ctx context.Context) error {
-		_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `DELETE FROM calendar_sealed_sends WHERE message_id = ? AND job = ?`, messageID, job)
-		return err
-	})
+	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `DELETE FROM calendar_sealed_sends WHERE message_id = ? AND job = ?`, messageID, job)
+	return err
 }
 
 // ExpiredSealedSends lists up to limit sends whose payload expired at or before now.
