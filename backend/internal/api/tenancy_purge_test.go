@@ -38,8 +38,7 @@ type purgeFixture struct {
 	aAddress []string
 }
 
-//
-// On PostgreSQL its stores have the names they have on a live install, in a database of its own:
+// newPurgeFixture builds a purgeFixture. On PostgreSQL its stores have the names they have on a live install, in a database of its own:
 // what a purge finds there differs from what it finds under test names (dbbackend.Held).
 func newPurgeFixture(t *testing.T) *purgeFixture {
 	t.Helper()
