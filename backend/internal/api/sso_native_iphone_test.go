@@ -51,6 +51,9 @@ func TestIPhoneSignsIn(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatal(rec.Code, rec.Body)
 	}
+	if ex.KeyringDelivered == nil || !*ex.KeyringDelivered {
+		t.Fatal("the reply does not say that a key was delivered:", rec.Body)
+	}
 	d := deviceByID(t, srv, u.ID, ex.DeviceID)
 	if d.Platform != "ios" || d.Transport != "apns" || d.NativeSignIn != state.NativeSignInNoKeys {
 		t.Fatalf("platform %q, transport %q, native_signin %d", d.Platform, d.Transport, d.NativeSignIn)

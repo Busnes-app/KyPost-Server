@@ -800,8 +800,10 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		"userId":              user.ID,
 		"orgId":               org,
 		"handoffExpected":     present,
-		"expiresAt":           time.Unix(dev.ExpiresAt, 0).UTC().Format(time.RFC3339),
-		"hardExpiresAt":       time.Unix(dev.HardExpiresAt, 0).UTC().Format(time.RFC3339),
+		// KyIdentity's own verdict, so an app whose callback lost the key can tell.
+		"keyringDelivered": present && delivered,
+		"expiresAt":        time.Unix(dev.ExpiresAt, 0).UTC().Format(time.RFC3339),
+		"hardExpiresAt":    time.Unix(dev.HardExpiresAt, 0).UTC().Format(time.RFC3339),
 	})
 }
 

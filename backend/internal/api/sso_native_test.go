@@ -79,6 +79,7 @@ type nativeExchangeResult struct {
 	UserID              string `json:"userId"`
 	OrgID               string `json:"orgId"`
 	HandoffExpected     bool   `json:"handoffExpected"`
+	KeyringDelivered    *bool  `json:"keyringDelivered"`
 	ExpiresAt           string `json:"expiresAt"`
 	HardExpiresAt       string `json:"hardExpiresAt"`
 }
@@ -935,6 +936,9 @@ func TestNativeSetupTokenScopeAndDeliveredGate(t *testing.T) {
 	exNoDel, rec := nativeStartAndExchange(t, srv, idp, hostedClaims(false), pk, "198.51.100.40:1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("exchange delivered=false: %d %s", rec.Code, rec.Body)
+	}
+	if !exNoDel.HandoffExpected || exNoDel.KeyringDelivered == nil || *exNoDel.KeyringDelivered {
+		t.Fatal("a sign-in without a delivered key must say so:", rec.Body)
 	}
 	if bRec := nativeSetupRequest(srv, http.MethodPost, "/api/auth/sso/keyring-binding", exNoDel.SetupToken, nil); bRec.Code != http.StatusOK {
 		t.Fatalf("claim binding delivered=false: %d %s", bRec.Code, bRec.Body)
