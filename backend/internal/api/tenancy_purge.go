@@ -279,10 +279,7 @@ func (s *Server) recordPurgedDevices(ctx context.Context, id string) error {
 		return err
 	}
 	defer release()
-	if !s.userHasStateDB(id) {
-		return nil // an earlier pass stored it and deleted the rows
-	}
-	devices, err := s.deviceDiscoveryRows(id)
+	devices, err := s.everyDevice(id) // none once an earlier pass has stored it and deleted the rows
 	if err != nil {
 		return err
 	}

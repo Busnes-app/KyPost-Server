@@ -4,18 +4,22 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -274,8 +278,14 @@ func forgetPhones(t *testing.T, srv *Server) {
 		t.Fatal("the device index may still be rebuilt")
 	}
 	srv.livePhonesMu.Lock()
-	srv.livePhonesAt = time.Time{}
+	srv.livePhonesScan = nil
 	srv.livePhonesMu.Unlock()
+}
+
+func lastPhoneScan(srv *Server) *phoneScan {
+	srv.livePhonesMu.Lock()
+	defer srv.livePhonesMu.Unlock()
+	return srv.livePhonesScan
 }
 
 // A living phone never hears that its account is gone, also when this server doesn't know it
@@ -319,21 +329,113 @@ func TestLivePhoneIsFoundBeforeItIsCalledErased(t *testing.T) {
 	rename("native_devices_away", "native_devices")
 
 	// Asking again and again, under any device ID, causes no second search meanwhile.
-	px.srv.livePhonesMu.Lock()
-	at := px.srv.livePhonesAt
-	px.srv.livePhonesMu.Unlock()
+	last := lastPhoneScan(px.srv)
 	for range 3 {
 		px.phonesHear(t, "asked again", []phone{{id: newID(px.orgFixture), secret: gone[0].secret}}, http.StatusServiceUnavailable, busy)
 	}
-	px.srv.livePhonesMu.Lock()
-	again := px.srv.livePhonesAt
-	px.srv.livePhonesAt = again.Add(-deviceRescanInterval)
-	px.srv.livePhonesMu.Unlock()
-	if !again.Equal(at) {
+	if lastPhoneScan(px.srv) != last {
 		t.Error("searched again at once")
 	}
+	last.at = last.at.Add(-deviceRescanInterval)
 	px.phonesHear(t, "read again, restored", restored, http.StatusOK, "")
 	px.phonesHear(t, "read again, erased", gone, http.StatusUnauthorized, "device_revoked")
+}
+
+// oldAccount is a member of org A whose state, with one phone, is still the state.json from
+// before SQLite.
+func oldAccount(t *testing.T, px *purgeFixture, name string) (users.User, phone) {
+	t.Helper()
+	u, err := px.srv.users.CreateSSOUserIssuer(px.srv.ssoStore.Load().IssuerURL, name, users.RoleUser, name, name, name+"@signin.test", orgA)
+	check(px.orgFixture, err)
+	check(px.orgFixture, tenancy.BindUser(t.Context(), px.db, u.ID, orgA))
+	p := phone{id: name + "-phone", secret: "secret of " + name}
+	now := time.Now().UTC().Format(time.RFC3339)
+	raw, err := json.Marshal(map[string]any{"nativeDevices": []state.NativeDevice{{DeviceID: p.id, Platform: "android", PushToken: "push-" + name, UserID: u.ID, SecretHash: users.HashDeviceSecret(p.secret), RegisteredAt: now, UpdatedAt: now}}})
+	check(px.orgFixture, err)
+	dir := px.srv.userStateDir(u.ID)
+	check(px.orgFixture, os.MkdirAll(dir, 0o700))
+	check(px.orgFixture, os.WriteFile(filepath.Join(dir, "state.json"), raw, 0o600))
+	return u, p
+}
+
+// An account nobody opened since before SQLite has its phones in state.json: they are read, and
+// where that fails nobody is told to erase and nothing is purged.
+func TestPhonesOfAnOldAccountCount(t *testing.T) {
+	px := newPurgeFixture(t)
+	gone := []phone{{id: "gone", secret: "the secret of an erased phone"}}
+	px.keepErasedMarker(t, gone[0])
+
+	broken, brokenPhone := oldAccount(t, px, "broken")
+	px.keepErasedMarker(t, brokenPhone)
+	path := filepath.Join(px.srv.userStateDir(broken.ID), "state.json")
+	good, err := os.ReadFile(path)
+	check(px.orgFixture, err)
+	check(px.orgFixture, os.WriteFile(path, []byte("{"), 0o600))
+	forgetPhones(t, px.srv)
+	for _, p := range []phone{brokenPhone, gone[0]} {
+		if code, reason := phoneAnswer(t, px.srv, p); code != http.StatusServiceUnavailable {
+			t.Fatalf("unreadable state.json: %d %q, want 503", code, reason)
+		}
+	}
+	setOrg(t, px.db, orgA, "deleted", false, `{}`)
+	if err := px.srv.runPurges(t.Context(), time.Now()); err == nil {
+		t.Fatal("purged without reading every phone")
+	}
+	check(px.orgFixture, os.WriteFile(path, good, 0o600))
+	forgetPhones(t, px.srv)
+	found, err := px.srv.livePhones(t.Context())
+	check(px.orgFixture, err)
+	if p := found[users.HashDeviceSecret(brokenPhone.secret)]; p.DeviceID != brokenPhone.id || p.UserID != broken.ID {
+		t.Fatalf("found %+v, want the phone in state.json", p)
+	}
+	forgetPhones(t, px.srv)
+	px.phonesHear(t, "found nowhere", gone, http.StatusUnauthorized, "device_revoked")
+
+	check(px.orgFixture, px.srv.runPurges(t.Context(), time.Now()))
+	forgetPhones(t, px.srv) // the last search still knows it, which means 503 for 30 seconds
+	px.phonesHear(t, "purged", []phone{brokenPhone}, http.StatusUnauthorized, "device_revoked")
+
+	// Never opened before its purge.
+	px = newPurgeFixture(t)
+	_, dormant := oldAccount(t, px, "dormant")
+	setOrg(t, px.db, orgA, "deleted", false, `{}`)
+	check(px.orgFixture, px.srv.runPurges(t.Context(), time.Now()))
+	px.phonesHear(t, "purged unopened", []phone{dormant}, http.StatusUnauthorized, "device_revoked")
+}
+
+// A search that stalls holds nobody longer than the wait, and there is never a second one.
+func TestPhoneSearchThatStalls(t *testing.T) {
+	px := newPurgeFixture(t)
+	gone := phone{id: "gone", secret: "the secret of an erased phone"}
+	px.keepErasedMarker(t, gone)
+	forgetPhones(t, px.srv)
+	began, release := make(chan struct{}, 100), make(chan struct{})
+	readLivePhonesHook = func(string) { began <- struct{}{}; <-release }
+	wait := livePhonesWait
+	livePhonesWait = 100 * time.Millisecond
+	t.Cleanup(func() { readLivePhonesHook, livePhonesWait = nil, wait })
+	var asking sync.WaitGroup
+	for range 10 {
+		asking.Go(func() {
+			if _, err := px.srv.livePhones(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("while it stalls: %v", err)
+			}
+		})
+	}
+	asking.Wait()
+	if n := len(began); n != 1 {
+		t.Errorf("%d searches, want 1", n)
+	}
+	if code, _ := phoneAnswer(t, px.srv, gone); code != http.StatusServiceUnavailable {
+		t.Errorf("while it stalls: %d, want 503", code)
+	}
+	scan := lastPhoneScan(px.srv)
+	close(release)
+	<-scan.done
+	px.phonesHear(t, "it ended", []phone{gone}, http.StatusUnauthorized, "device_revoked")
+	if lastPhoneScan(px.srv) != scan {
+		t.Error("its result was not used")
+	}
 }
 
 // A phone whose row is back, as after restoring a backup, is judged by its account: it works

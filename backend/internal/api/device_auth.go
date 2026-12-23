@@ -304,7 +304,7 @@ func (s *Server) checkErasedNativeDevice(ctx context.Context, deviceID, deviceSe
 	if !erased {
 		return 0
 	}
-	phones, err := s.livePhones()
+	phones, err := s.livePhones(ctx)
 	if err != nil {
 		s.deviceLockout.cancelAttempt(strike)
 		s.logger.Error("an erased phone waits: not every account's phones could be read", "error", err.Error())
@@ -325,33 +325,79 @@ func (s *Server) checkErasedNativeDevice(ctx context.Context, deviceID, deviceSe
 	return retryAfterDeviceFound
 }
 
-// livePhones is every phone of every account by the hash of its secret, or an error when one
-// account could not be read. Only the holder of an erased phone's secret causes the search, and
-// however many ask, or one repeats it, it runs once in deviceRescanInterval, failed or not.
-// What it found can be that old: a row comes back only with a restored database, for which
-// every server is stopped.
-func (s *Server) livePhones() (map[string]state.NativeDevice, error) {
-	s.livePhonesMu.Lock()
-	defer s.livePhonesMu.Unlock()
-	if !s.livePhonesAt.IsZero() && time.Since(s.livePhonesAt) < deviceRescanInterval {
-		return s.livePhonesFound, s.livePhonesErr
-	}
-	s.livePhonesFound, s.livePhonesErr = s.readLivePhones()
-	s.livePhonesAt = time.Now()
-	return s.livePhonesFound, s.livePhonesErr
+// phoneScan is one reading of every phone of every account; done is closed once the rest is set.
+type phoneScan struct {
+	done  chan struct{}
+	at    time.Time
+	found map[string]state.NativeDevice
+	err   error
 }
 
-func (s *Server) readLivePhones() (map[string]state.NativeDevice, error) {
+var (
+	// livePhonesWait is how long a phone waits for a search, and livePhonesLimit how long one may
+	// take. ponytail: about 1 ms an account on a local PostgreSQL, so
+	// roughly 8,000 accounts in that wait; where a search takes longer, a phone gets 503 and has to ask
+	// again within deviceRescanInterval after it; a table of phones across accounts is the way out.
+	livePhonesWait  = 10 * time.Second
+	livePhonesLimit = 5 * time.Minute
+)
+
+// livePhones is every phone of every account by the hash of its secret, or an error when one
+// account could not be read or it takes too long. Only the holder of an erased phone's secret
+// causes the search. There is never more than one, and its result, failed or not, serves
+// everybody for deviceRescanInterval. What it found can be that old: a row comes back only with
+// a restored database, for which every server is stopped.
+func (s *Server) livePhones(ctx context.Context) (map[string]state.NativeDevice, error) {
+	s.livePhonesMu.Lock()
+	scan := s.livePhonesScan
+	if scan != nil {
+		select {
+		case <-scan.done:
+			if time.Since(scan.at) >= deviceRescanInterval {
+				scan = nil
+			}
+		default:
+		}
+	}
+	if scan == nil {
+		scan = &phoneScan{done: make(chan struct{})}
+		s.livePhonesScan = scan
+		go func() { // not the first caller's request: the others wait for it too
+			defer close(scan.done)
+			ctx, cancel := context.WithTimeout(context.Background(), livePhonesLimit)
+			defer cancel()
+			scan.found, scan.err = s.readLivePhones(ctx)
+			scan.at = time.Now()
+		}()
+	}
+	s.livePhonesMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, livePhonesWait)
+	defer cancel()
+	select {
+	case <-scan.done:
+		return scan.found, scan.err
+	case <-ctx.Done():
+		return nil, fmt.Errorf("the search for a phone has not ended: %w", ctx.Err())
+	}
+}
+
+// readLivePhonesHook, when set by a test, runs before each account is read.
+var readLivePhonesHook func(userID string)
+
+func (s *Server) readLivePhones(ctx context.Context) (map[string]state.NativeDevice, error) {
 	all, err := s.users.List()
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]state.NativeDevice{}
 	for _, u := range all {
-		if !s.userHasStateDB(u.ID) {
-			continue
+		if readLivePhonesHook != nil {
+			readLivePhonesHook(u.ID)
 		}
-		devices, err := s.deviceDiscoveryRows(u.ID)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		devices, err := s.everyDevice(u.ID)
 		if err != nil {
 			return nil, fmt.Errorf("read the phones of %s: %w", u.ID, err)
 		}
@@ -360,6 +406,23 @@ func (s *Server) readLivePhones() (map[string]state.NativeDevice, error) {
 		}
 	}
 	return out, nil
+}
+
+// everyDevice is every device row of userID, or an error: none only when there is provably
+// none. An account's state from before SQLite (state.json) is imported by reading it; where it
+// was not, as beside a native account's store, its phones are unknown.
+func (s *Server) everyDevice(userID string) ([]state.NativeDevice, error) {
+	if !s.userHasState(userID) {
+		return nil, nil
+	}
+	devices, err := s.deviceDiscoveryRows(userID)
+	if err != nil {
+		return nil, err
+	}
+	if s.userHasOldState(userID) {
+		return nil, errors.New("the account's state.json was not imported")
+	}
+	return devices, nil
 }
 
 // standingRefusal is what a device whose secret was verified is told for accountStanding's

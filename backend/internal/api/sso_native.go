@@ -1065,7 +1065,7 @@ func (s *Server) revokeAllNativeSetupSessionsForUser(ctx context.Context, userID
 // recording a 100-day tombstone for each before removing it from native_devices, and
 // invalidates any paired setup sessions after releasing pairingMu.
 func (s *Server) revokeNativeDevicesForUser(ctx context.Context, userID string, signInAgain bool, match func(state.NativeDevice) bool) (int, error) {
-	if !s.userHasStateDB(userID) {
+	if !s.userHasState(userID) {
 		return 0, nil
 	}
 	removedIDs, err := s.revokeNativeDevicesLocked(ctx, userID, signInAgain, match)
@@ -1114,13 +1114,22 @@ func (s *Server) revokeNativeDevicesLocked(ctx context.Context, userID string, s
 	return removedIDs, err
 }
 
-func (s *Server) userHasStateDB(userID string) bool {
+// userHasState reports whether userID may have any state stored: false only when there is
+// provably none. On PostgreSQL that is never known without opening it.
+func (s *Server) userHasState(userID string) bool {
 	path := filepath.Join(s.userStateDir(userID), "state.db")
 	if dbbackend.Postgres() {
 		held, err := dbbackend.Held(path)
-		return err != nil || held
+		return err != nil || held || s.userHasOldState(userID)
 	}
-	_, err := os.Stat(path)
+	_, err := os.Lstat(path)
+	return !errors.Is(err, os.ErrNotExist) || s.userHasOldState(userID)
+}
+
+// userHasOldState reports whether userID has state from before SQLite that was not imported
+// yet, or that this cannot be told.
+func (s *Server) userHasOldState(userID string) bool {
+	_, err := os.Lstat(filepath.Join(s.userStateDir(userID), "state.json"))
 	return !errors.Is(err, os.ErrNotExist)
 }
 
@@ -1145,7 +1154,7 @@ func (s *Server) revokeAllNativeSSODevices(ctx context.Context) error {
 		}); err != nil {
 			errs = append(errs, fmt.Errorf("end the devices of %s: %w", u.ID, err))
 		}
-		if !s.userHasStateDB(u.ID) {
+		if !s.userHasState(u.ID) {
 			continue
 		}
 		if err := s.withUserStoreForRevocation(u.ID, func(store *state.Store) error {

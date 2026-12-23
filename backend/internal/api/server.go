@@ -463,11 +463,9 @@ type Server struct {
 	// account's SQLite store, and an unauthenticated caller can force a cache
 	// miss on every request just by varying the device id.
 	deviceRescan *keyedLimiter
-	// livePhones' last search, guarded by livePhonesMu, which is held while it runs.
-	livePhonesMu    sync.Mutex
-	livePhonesAt    time.Time
-	livePhonesFound map[string]state.NativeDevice
-	livePhonesErr   error
+	// livePhones' present or last search, guarded by livePhonesMu.
+	livePhonesMu   sync.Mutex
+	livePhonesScan *phoneScan
 
 	// wkdStore is the single instance-level WKD domain-claim store, injected
 	// once at construction (NewServer) and shared with the poller process —

@@ -1340,7 +1340,11 @@ func (s *Server) rescanDeviceIndex() {
 // selected owner's normal userStore and device/mail admission still validate
 // current storage, ownership, restore state and credentials on every request.
 func (s *Server) deviceDiscoveryRows(userID string) ([]state.NativeDevice, error) {
-	if store, err := state.OpenReadOnly(s.userStateDir(userID)); err == nil {
+	// With an older state.json still beside it, the database may be empty: importing it needs
+	// the path below.
+	if store, err := state.OpenReadOnly(s.userStateDir(userID)); err == nil && s.userHasOldState(userID) {
+		_ = store.Close()
+	} else if err == nil {
 		devices, readErr := store.ListNativeDevicesStrict()
 		closeErr := store.Close()
 		if readErr == nil && closeErr == nil {
