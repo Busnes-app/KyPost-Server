@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/mail"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -276,11 +277,16 @@ func TestMaskedSendIsNeverSigned(t *testing.T) {
 	if _, err := mailmsg.SaveDomainRelay(context.Background(), filepath.Join(s.configDir, "native-relay.json"), filepath.Join(config.SecretDir(), "native-relay.key"), mailmsg.DomainRelay{Mode: "direct", Domains: []string{"example.test"}, Issuer: "https://idp.example", Host: "mail.example.test"}); err != nil {
 		t.Fatal(err)
 	}
+	file, err := os.ReadFile("../../../testdata/pgp-mime-web.eml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ciphertext := must1(pgpmail.ExtractPGPMIMEEncryptedPayload(file))
 	head := func(from, extra string) string {
 		return "From: " + from + "\r\nTo: visible@nowhere.invalid\r\nSubject: " + pgpmail.OuterPlaceholderSubject + "\r\nDate: Wed, 23 Dec 2026 10:00:00 +0000\r\n" + extra + "MIME-Version: 1.0\r\n"
 	}
 	encrypted := func(from, extra string) string {
-		return head(from, extra) + "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nxx\r\n-----END PGP MESSAGE-----\r\n--b--\r\n"
+		return head(from, extra) + "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n" + ciphertext + "\r\n--b--\r\n"
 	}
 	signed := func(from string) string {
 		return head(from, "") + "Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; micalg=pgp-sha512; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nxx\r\n-----END PGP SIGNATURE-----\r\n--b--\r\n"
@@ -297,6 +303,10 @@ func TestMaskedSendIsNeverSigned(t *testing.T) {
 		"not said":           {m.Address, encrypted(m.Address, ""), nil, true},
 		"signed only":        {m.Address, signed(m.Address), &no, true},
 		"key header":         {m.Address, encrypted(m.Address, "Autocrypt: addr=x@example.test; keydata=eA==\r\n"), &no, true},
+		"another key header": {m.Address, encrypted(m.Address, "Autocrypt-Gossip: addr=x@example.test;\r\n keydata=eA==\r\nAutocrypt-Gossip: addr=y@example.test; keydata=eA==\r\n"), &no, true},
+		"a part beside it":   {m.Address, strings.Replace(encrypted(m.Address, ""), "--b--", "--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b--", 1), &no, true},
+		"text beside it":     {m.Address, strings.Replace(encrypted(m.Address, ""), "\r\n\r\n--b", "\r\n\r\nhi\r\n--b", 1), &no, true},
+		"alias, a part more": {alias, strings.Replace(encrypted(alias, ""), "--b--", "--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b--", 1), nil, false},
 		"tagged":             {tagged, encrypted(tagged, ""), &yes, true},
 		"alias, signed":      {alias, encrypted(alias, ""), &yes, false},
 		"alias, not said":    {alias, encrypted(alias, ""), nil, false},

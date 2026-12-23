@@ -6,14 +6,19 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
+	"github.com/Busnes-app/kypost-server/backend/internal/sendas"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -127,6 +132,41 @@ func sameAsUnknown(t *testing.T, s *Server, senderID, address string) {
 	}
 }
 
+// cantTell fails unless both recipient routes answer 503 for address, naming nobody.
+func cantTell(t *testing.T, s *Server, senderID, address string) {
+	t.Helper()
+	for _, endpoint := range []string{"check", "resolve"} {
+		r := httptest.NewRequest("POST", "/api/pgp/recipients/"+endpoint, strings.NewReader(fmt.Sprintf(`{"addresses":["x@nowhere.invalid",%q]}`, address)))
+		authRequestAs(s, r, senderID)
+		w := httptest.NewRecorder()
+		s.routes().ServeHTTP(w, r)
+		if w.Code != http.StatusServiceUnavailable || strings.Contains(w.Body.String(), "@") || strings.Contains(w.Body.String(), "results") {
+			t.Errorf("%s answers %s with %d %s", endpoint, address, w.Code, w.Body)
+		}
+	}
+}
+
+// While one account's addresses can't be read, nobody knows who owns a colleague's: that
+// is an error for an address hosted here, and changes nothing for one elsewhere.
+func TestUnknownOwnershipIsNotNoKey(t *testing.T) {
+	t.Setenv("SECRET_DIR", t.TempDir())
+	s, u, _ := maskedFixture(t)
+	u = equipPQKey(t, s, u, "one@example.test", testV6Key(t, "one@example.test", true))
+	other := must1(s.users.Create(t.Context(), "local", "local-testpassword", users.RoleUser))
+	proveAlias(t, s, other.ID, "local@elsewhere.invalid")
+	if got := askRecipient(t, s, u.ID, "check", "one@example.test", false); !got.HasKey {
+		t.Fatalf("%+v", got)
+	}
+	if err := vol.OpenDocument(filepath.Join(s.userStateDir(other.ID), "send_as_aliases.json")).Write([]byte("{")); err != nil {
+		t.Fatal(err)
+	}
+	s.userSendAs = map[string]*sendas.Store{}
+	cantTell(t, s, u.ID, "one@example.test")
+	if got := askRecipient(t, s, u.ID, "check", "x@nowhere.invalid", false); got.HasKey {
+		t.Errorf("outside address: %+v", got)
+	}
+}
+
 // A masked address has no key of its own to look up, for a colleague, for its
 // owner or over WKD; the owner's other addresses keep theirs.
 func TestMaskedAddressHasNoKeyToLookUp(t *testing.T) {
@@ -150,8 +190,20 @@ func TestMaskedAddressHasNoKeyToLookUp(t *testing.T) {
 	if w := call("POST", "/api/addresses/masked", `{"domain":"example.test"}`); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &m) != nil {
 		t.Fatal("masked create", w.Code, w.Body)
 	}
+	// A key someone saved for the masked address is no way round it, in any lookup.
+	for _, asker := range []string{sender.ID, owner.ID} {
+		must1(must1(s.userContactsStore(asker)).Upsert(contacts.Contact{FormattedName: "Saved", Emails: []contacts.ContactValue{{Value: m.Address}},
+			PGPKey: owner.PGPPublicKey, PGPKeyFingerprint: owner.PGPFingerprint, PGPKeyV6: ownerV6, PGPKeyV6Fingerprint: owner.PGPFingerprintV6}))
+	}
+	plan := func() (pgpRecipientPlan, error) {
+		t.Helper()
+		return buildPGPRecipientPlan(t.Context(), []string{m.Address}, nil, nil, &keyResolver{keyless: s.keyless, store: must1(s.userContactsStore(sender.ID))})
+	}
 	lookups := func() {
 		t.Helper()
+		if p := must1(plan()); len(p.withoutKeyEmails) != 1 || len(p.toCCKeys) != 0 {
+			t.Errorf("the server's own encryption found a key: %+v", p)
+		}
 		for _, asker := range []string{sender.ID, owner.ID} {
 			for _, address := range []string{m.Address, strings.ToUpper(m.Address), strings.Replace(m.Address, "@", "+tag@", 1)} {
 				sameAsUnknown(t, s, asker, address)
@@ -184,12 +236,15 @@ func TestMaskedAddressHasNoKeyToLookUp(t *testing.T) {
 		}
 	}
 
-	// Which addresses are masked is unknown now: none of the owner's aliases answers.
+	// Which addresses are masked is unknown now, which is never "no key".
 	if err := vol.OpenDocument(s.userSettingsPath(owner.ID)).Write([]byte("maskedAddresses: {")); err != nil {
 		t.Fatal(err)
 	}
+	if p, err := plan(); err == nil {
+		t.Errorf("the server's own encryption goes on: %+v", p)
+	}
 	for _, address := range []string{alias, m.Address} {
-		sameAsUnknown(t, s, sender.ID, address)
+		cantTell(t, s, sender.ID, address)
 		local, _, _ := strings.Cut(address, "@")
 		if w := doRaw(t, s, "GET", "/.well-known/openpgpkey/example.test/hu/"+wkdHashLocalPart(local), "", nil); w.Code != http.StatusNotFound {
 			t.Errorf("WKD answers %s with %d while the settings can't be read", address, w.Code)

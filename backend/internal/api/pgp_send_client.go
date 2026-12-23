@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/mail"
 	"net/textproto"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +18,7 @@ import (
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/outboundscan"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/sendas"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -718,19 +718,10 @@ func validateDeliveryFrom(delivery, authorizedFrom string) error {
 
 const maskedSignedMessage = "Mail from a masked address can't be signed. Turn off Sign, or update this app if it is off; nothing was sent"
 
-// keyHeaders are the headers that carry or name a sender's key.
-var keyHeaders = []string{"Autocrypt", "Openpgp", "X-Pgp-Key", "X-Pgp-Fingerprint"}
-
-// unsignedDelivery reports whether a client-built delivery shows no signature or key
-// outside its encryption and the client says there is no signature inside either.
+// unsignedDelivery reports whether a client-built delivery shows nothing but ciphertext
+// and an envelope, and the client says there is no signature inside.
 func unsignedDelivery(raw string, signed *bool) bool {
-	hdr, err := deliveryHeaderFields(raw)
-	if err != nil || signed == nil || *signed {
-		return false
-	}
-	mediaType, _ := deliveryMediaType(hdr)
-	return strings.EqualFold(mediaType, "multipart/encrypted") &&
-		!slices.ContainsFunc(keyHeaders, func(name string) bool { return len(hdr[name]) > 0 })
+	return signed != nil && !*signed && outboundscan.OnlyCiphertext([]byte(raw))
 }
 
 // sentCopyDraft decides what, if anything, to append to the Sent folder for a

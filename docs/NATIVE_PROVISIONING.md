@@ -484,9 +484,12 @@ recorded as `address_conflict`.
   with no `i=`, and no Reply-To, Sender or Autocrypt header names the primary
   (`TestMaskedSendLeaksNoPrimaryAddress`, `TestDKIMSignatureCarriesNoIdentity`).
   It is never signed with the account's PGP key: the web app turns signing off for
-  it, and `/api/mail/send-pgp` refuses a signed delivery, a key header, or an
-  encrypted delivery whose client doesn't say `signed: false`, since the server
-  can't look inside (`TestMaskedSendIsNeverSigned`).
+  it, and `/api/mail/send-pgp` takes from it only encrypted deliveries whose client
+  says `signed: false`, since the server can't look inside. Outside the ciphertext such a
+  delivery may show only `From`, `To`, `Cc`, `Subject`, `Date`, `MIME-Version`,
+  `Content-Type` and the reply headers the server adds, and exactly the two RFC 3156
+  parts with nothing before, between or after them (`outboundscan.OnlyCiphertext`,
+  `TestMaskedSendIsNeverSigned`).
   Out-of-office never answers mail whose delivery receipt names a masked
   address (even when To/Cc names a regular alias), since its reply comes from
   the account address. The web client replies from the address the receipt

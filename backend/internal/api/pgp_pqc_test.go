@@ -287,6 +287,57 @@ func TestRecipientVersionFollowsSenderSigningCertificates(t *testing.T) {
 	}
 }
 
+// Whoever has only a v6 key has no usable key for an app that doesn't say it can encrypt
+// to v6, whether a contact, a WKD answer or a colleague's account holds it.
+func TestAppsThatDoNotAskForV6GetNoV6OnlyKey(t *testing.T) {
+	s := newTestServer(t)
+	sender := pqAccount(t, s, "sender", testV6Key(t, "sender@example.invalid", true))
+	const pinned, wkd, colleague = "pinned@example.invalid", "bob@example.net", "v6only@example.invalid"
+	k6 := testV6Key(t, pinned, true)
+	must1(must1(s.userContactsStore(sender.ID)).Upsert(contacts.Contact{FormattedName: "Pinned", Emails: []contacts.ContactValue{{Value: pinned}},
+		PGPKey: k6, PGPKeyFingerprint: fingerprintOf(t, k6)}))
+	serveWKD(t, binaryKey(t, testV6Key(t, wkd, true)))
+	info := must1(pgpmail.InspectPQCKey(testV6Key(t, colleague, true)))
+	account := must1(s.users.Create(t.Context(), "v6only", "v6only-testpassword", users.RoleUser))
+	must1(s.users.SetPGPIdentityClientProtected(account.ID, info.Fingerprint, info.KeyID, info.ArmoredPublicKey, `{"v":2}`, "imported", "now", nil))
+	proveAlias(t, s, account.ID, colleague)
+	for _, to := range []string{pinned, wkd, colleague} {
+		if got := askRecipient(t, s, sender.ID, "resolve", to, false); !got.Usable || got.SelectedCapability != "pq" {
+			t.Errorf("web, %s: %+v", to, got)
+		}
+		for _, endpoint := range []string{"resolve", "check"} {
+			if got := askRecipientFromApp(t, s, sender.ID, endpoint, to); got.Usable || got.HasKey || got.PublicKey != "" || got.Capability != "" || got.Tier != string(tierNone) {
+				t.Errorf("app, %s %s: %+v", endpoint, to, got)
+			}
+		}
+	}
+}
+
+// A colleague with a v4 key alone, or whose v6 key isn't ready yet, is found with the v4
+// key by every client.
+func TestColleagueWithOnlyV4IsFound(t *testing.T) {
+	s := newTestServer(t)
+	sender := pqAccount(t, s, "sender", testV6Key(t, "sender@example.invalid", true))
+	classic, waiting := pqAccount(t, s, "classic", ""), pqAccount(t, s, "waiting", testV6Key(t, "waiting@example.invalid", true))
+	if err := must1(s.userStore(waiting.ID)).UpsertNativeDevice(state.NativeDevice{DeviceID: "old-phone", DeviceName: "Old phone", Platform: "android"}); err != nil {
+		t.Fatal(err)
+	}
+	if s.pgpV6Ready(waiting) {
+		t.Fatal("the account is ready for v6 with an old phone")
+	}
+	for address, u := range map[string]users.User{"classic@example.invalid": classic, "waiting@example.invalid": waiting} {
+		proveAlias(t, s, u.ID, address)
+		for _, got := range []recipientAnswer{askRecipient(t, s, sender.ID, "resolve", address, false), askRecipientFromApp(t, s, sender.ID, "resolve", address)} {
+			if !got.Usable || got.PublicKey != u.PGPPublicKey || got.SelectedCapability != "v4" || got.Capability != "v4" {
+				t.Errorf("resolve %s: %+v", address, got)
+			}
+		}
+		if got := askRecipientFromApp(t, s, sender.ID, "check", address); !got.HasKey || got.SelectedCapability != "v4" {
+			t.Errorf("check %s: %+v", address, got)
+		}
+	}
+}
+
 // An app that doesn't say it can encrypt to v6 gets the v4 key, whether the v6
 // key is a contact's or a colleague's; a changed pin still gives it none.
 func TestAppsThatDoNotAskForV6GetTheV4Key(t *testing.T) {
