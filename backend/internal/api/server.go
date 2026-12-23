@@ -286,6 +286,7 @@ type Server struct {
 	nativeExchangeLimiter *keyedLimiter
 	keyringBindingLimiter *keyedLimiter
 	androidAssetLinks     string
+	appleAppSite          string
 	mfaPushLimiter        *keyedLimiter
 	sendAsCooldown        *keyedLimiter
 	// kypulseConfirmCooldown spaces KyPulse confirmation mails per user|address.
@@ -674,6 +675,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 	// CheckEnv refused a bad topic or configuration set at startup; nil keeps feedback off.
 	s.sesVerifier, _ = config.SESVerifier()
 	s.androidAssetLinks, _ = config.AndroidAssetLinks()
+	s.appleAppSite, _ = config.AppleAppSiteAssociation()
 	s.ssoLifecycle.Purged = s.mailboxPurged
 	if globalStore != nil {
 		bc, err := config.LoadBackupConfig()
@@ -767,6 +769,7 @@ func (s *Server) routesAuth(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/auth/native/oidc/exchange", withPublicRoute(s.handleNativeOIDCExchange))
 	mux.HandleFunc("GET /auth/android/callback", withPublicRoute(s.handleNativeAndroidCallback))
 	mux.HandleFunc("GET /.well-known/assetlinks.json", withPublicRoute(s.handleAssetLinks))
+	mux.HandleFunc("GET /.well-known/apple-app-site-association", withPublicRoute(s.handleAppleAppSiteAssociation))
 	mux.HandleFunc("POST /api/auth/sso/keyring-binding", s.withNativeSetupAuth(s.handleKeyringBinding, s.withAuth(s.withSameOrigin(s.handleKeyringBinding))))
 	mux.HandleFunc("GET /api/auth/oidc/callback", withPublicRoute(s.handleSSOCallback))
 	mux.HandleFunc("GET /auth/sso/callback", withPublicRoute(s.handleSSOCallback))
