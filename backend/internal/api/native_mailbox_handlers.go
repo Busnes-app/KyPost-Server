@@ -130,6 +130,7 @@ func usedBytes(m sso.NativeMailbox) *int64 {
 type clientAddress struct {
 	Address string `json:"address"`
 	Kind    string `json:"kind"`
+	Masked  bool   `json:"masked,omitempty"`
 }
 
 // handleMailboxes lists the caller's accessible mailboxes (primary first) and
@@ -152,6 +153,11 @@ func (s *Server) handleMailboxes(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "mailbox authority is unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	settings, err := config.LoadUserSettings(s.userSettingsPath(ac.UserID))
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	for _, m := range all {
 		// The primary was admitted above; its ledger state may lag a
 		// reactivation until the worker reconciles it.
@@ -169,7 +175,8 @@ func (s *Server) handleMailboxes(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, x := range m.Addresses {
 			if x.State == "active" {
-				box.Addresses = append(box.Addresses, clientAddress{Address: x.Address, Kind: x.Kind})
+				_, masked := settings.Masked(x.Address)
+				box.Addresses = append(box.Addresses, clientAddress{Address: x.Address, Kind: x.Kind, Masked: masked})
 			}
 		}
 		if m.Kind == "primary" {
