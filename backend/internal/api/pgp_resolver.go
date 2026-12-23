@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/mail"
 	"strings"
 
@@ -85,7 +87,30 @@ type keyResolver struct {
 	internalPQ *internalPQIndex
 	// keyless is Server.keyless: an address hosted here without a key of its own gets
 	// none from any rung, and an unreadable state is an error.
-	keyless func(ctx context.Context, address string) (bool, error)
+	keyless keylessFunc
+}
+
+type keylessFunc func(ctx context.Context, address string) (bool, error)
+
+var (
+	errNoOwnKey     = errors.New("the address is hosted here and has no key of its own")
+	errAddressState = errors.New("the address's state could not be read")
+)
+
+// mayAskOutside is the first step of every question to WKD or a keyserver: none is asked
+// about an address hosted here without a key of its own (errNoOwnKey), or while that can't
+// be told (errAddressState). Both lookups take keyless so that no caller can leave it out.
+func mayAskOutside(ctx context.Context, keyless keylessFunc, email string) error {
+	if keyless == nil {
+		return errAddressState
+	}
+	switch none, err := keyless(ctx, email); {
+	case err != nil:
+		return fmt.Errorf("%w: %w", errAddressState, err)
+	case none:
+		return errNoOwnKey
+	}
+	return nil
 }
 
 // findContact returns the first contact whose email matches, case-
@@ -286,7 +311,11 @@ func (kr *keyResolver) ladder(ctx context.Context, email string) resolvedKey {
 		return resolvedKey{Tier: tierNone}
 	}
 
-	if certs, err := fetchWKDKeys(ctx, email); err == nil {
+	certs, err := fetchWKDKeys(ctx, kr.keyless, email)
+	if errors.Is(err, errAddressState) {
+		return resolvedKey{Tier: tierNone, Err: err}
+	}
+	if err == nil {
 		v4, v6, use, changed := pickWKD(c, certs)
 		if changed {
 			return resolvedKey{Tier: tierKeyChanged}
@@ -304,7 +333,11 @@ func (kr *keyResolver) ladder(ctx context.Context, email string) resolvedKey {
 		return resolvedKey{Armored: use.Armored, Fingerprint: use.Fingerprint, Tier: tierWKD, Usable: true, Capability: best.Class.capability(), SelectedCapability: use.Class.capability()}
 	}
 
-	if _, fp, st, err := keyserverLookup(ctx, email); err == nil && st.Usable() {
+	_, fp, st, err := keyserverLookup(ctx, kr.keyless, email)
+	if errors.Is(err, errAddressState) {
+		return resolvedKey{Tier: tierNone, Err: err}
+	}
+	if err == nil && st.Usable() {
 		if pinnedFP != "" && !strings.EqualFold(pinnedFP, fp) {
 			return resolvedKey{Tier: tierKeyChanged}
 		}

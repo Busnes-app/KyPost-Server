@@ -31,7 +31,10 @@ var errKeyserverKeyNotFound = errors.New("no key found for this address")
 // expired, or UID mismatch); keys.openpgp.org is looked up by-email, so
 // there's no UID to check here. Callers (handlePGPKeyserverLookup and the
 // send-time ladder) apply their own usability policy.
-func keyserverLookup(ctx context.Context, email string) (armored, fingerprint string, status pgpmail.KeyStatus, err error) {
+func keyserverLookup(ctx context.Context, keyless keylessFunc, email string) (armored, fingerprint string, status pgpmail.KeyStatus, err error) {
+	if err := mayAskOutside(ctx, keyless, email); err != nil {
+		return "", "", pgpmail.KeyStatus{}, err
+	}
 	lookupURL := keyserverBaseURL + "/vks/v1/by-email/" + url.PathEscape(email)
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -81,9 +84,13 @@ func (s *Server) handlePGPKeyserverLookup(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	armored, fingerprint, status, err := keyserverLookup(r.Context(), email)
+	armored, fingerprint, status, err := keyserverLookup(r.Context(), s.keyless, email)
 	if err != nil {
-		if errors.Is(err, errKeyserverKeyNotFound) {
+		if errors.Is(err, errAddressState) {
+			writeUnavailable(w)
+			return
+		}
+		if errors.Is(err, errKeyserverKeyNotFound) || errors.Is(err, errNoOwnKey) {
 			http.Error(w, "no key found for this address", http.StatusNotFound)
 			return
 		}

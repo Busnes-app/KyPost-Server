@@ -174,7 +174,7 @@ func TestFetchWKDKeyDirectMethod(t *testing.T) {
 	wkdBaseURLOverride = srv.URL
 	defer func() { wkdBaseURLOverride = "" }()
 
-	certs, err := fetchWKDKeys(context.Background(), "bob@example.com")
+	certs, err := fetchWKDKeys(context.Background(), notHosted, "bob@example.com")
 	if err != nil {
 		t.Fatalf("fetchWKDKeys: %v", err)
 	}
@@ -196,7 +196,7 @@ func TestFetchWKDKeyNotFound(t *testing.T) {
 	wkdBaseURLOverride = srv.URL
 	defer func() { wkdBaseURLOverride = "" }()
 
-	if _, err := fetchWKDKeys(context.Background(), "nobody@example.com"); err == nil {
+	if _, err := fetchWKDKeys(context.Background(), notHosted, "nobody@example.com"); err == nil {
 		t.Fatalf("expected error when no key is published")
 	}
 }

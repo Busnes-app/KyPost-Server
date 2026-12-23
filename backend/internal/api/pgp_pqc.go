@@ -246,13 +246,11 @@ func (s *Server) internalPQIndexFor(sender users.User, resolver *keyResolver) (*
 		}
 		addresses, err := s.provenAddresses(u.ID)
 		if err != nil {
-			// Unknown ownership closes internal discovery, not the whole resolve.
-			s.logger.Error("internal PQ discovery could not read proven addresses", "user_id", u.ID, "error", err.Error())
+			// Nobody knows whose the other addresses are then, so every lookup in this
+			// organization fails until the operator acts. Go on: name each such account.
+			s.logger.Error("key lookups for this account's whole organization are stopped: its addresses can't be read; restore its data from a backup, or deactivate the account until then", "user_id", u.ID, "error", err.Error())
 			idx.failed = true
-			if resolver != nil {
-				resolver.internalPQ = idx
-			}
-			return idx, nil
+			continue
 		}
 		seenForUser := make(map[string]bool, len(addresses))
 		for _, a := range addresses {
@@ -398,12 +396,7 @@ func (s *Server) localPQRecipient(sender users.User, address string, resolver *k
 		return resolvedKey{}, false, err
 	}
 	if idx.failed {
-		// Of an address hosted here it is known that somebody has a key for it.
-		hosted, _, err := s.keyOwnerOf(context.Background(), address)
-		if err == nil && hosted {
-			err = errors.New("internal discovery could not read who owns a hosted address")
-		}
-		return resolvedKey{}, false, err
+		return resolvedKey{}, false, errors.New("internal discovery could not read every colleague's addresses")
 	}
 	norm := strings.ToLower(strings.TrimSpace(address))
 	if idx.ambiguous[norm] {
