@@ -323,6 +323,9 @@ func TestProvisionRefusesThePerStoreLayout(t *testing.T) {
 	}
 }
 
+// busyText starts what Provision says after a lock wait of three seconds.
+const busyText = "a table or one of KyPost's roles is in use"
+
 // A server's open transaction does not make provisioning wait, and every request queue
 // behind it, until it ends.
 func TestProvisionGivesUpOnABusyTable(t *testing.T) {
@@ -337,13 +340,37 @@ func TestProvisionGivesUpOnABusyTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
-	if err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), purge); err == nil || !strings.Contains(err.Error(), "a table is in use, or another database") {
+	if err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), purge); err == nil || !strings.Contains(err.Error(), busyText) {
 		t.Fatalf("provisioning beside an open transaction: %v", err)
 	}
 	if err := busy.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
 	e.provision(t, purge[0].PublicKey)
+}
+
+// The same for a role's row that another transaction keeps: the wait for it is as short.
+func TestProvisionGivesUpOnABusyRole(t *testing.T) {
+	e := setup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	release, err := sharedv2test.LockRoles(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	other, err := e.connect(t, "").Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Rollback(context.Background()) }()
+	if _, err := other.Exec(ctx, `ALTER ROLE kypost_owner NOLOGIN`); err != nil {
+		t.Fatal(err)
+	}
+	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	if err := sharedv2.Provision(ctx, e.connect(t, ""), e.scopeKeys(t), purge); err == nil || !strings.Contains(err.Error(), busyText) {
+		t.Fatalf("provisioning beside a held role: %v", err)
+	}
 }
 
 // Another database's provisioning holds the cluster-wide role rows: this one
