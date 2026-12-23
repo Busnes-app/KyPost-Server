@@ -659,6 +659,39 @@ func TestRulesRun_FetchesBodyWhenRuleNeedsIt(t *testing.T) {
 	}
 }
 
+// A body that cannot be read now fails the run; one that is gone for good leaves only its own
+// message out, also for a rule that an empty body would match.
+func TestRulesRun_LostBody(t *testing.T) {
+	srv, fake, userID := setupRulesRunTest(t,
+		[]imapadapter.Overview{{MessageID: "1", UID: 1, Sender: "a@example.com"}, {MessageID: "2", UID: 2, Sender: "b@example.com"}},
+		map[int]string{1: "plain text"})
+	store, err := srv.userRulesStore(userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Upsert(rules.Rule{Name: "no secret", Enabled: true,
+		Match:   rules.MatchGroup{Op: "allof", Conditions: []rules.Condition{{Field: "body", Comparator: "contains", Value: "secret", Negate: true}}},
+		Actions: []rules.Action{{Type: "archive"}}}); err != nil {
+		t.Fatal(err)
+	}
+	run := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/rules/run", strings.NewReader(`{"mailbox":"INBOX"}`))
+		authRequest(srv, req)
+		rec := httptest.NewRecorder()
+		srv.routes().ServeHTTP(rec, req)
+		return rec
+	}
+	fake.bodyUnavailable = map[int]bool{2: true}
+	if rec := run(); rec.Code != http.StatusBadGateway || len(fake.inboxActions) != 0 {
+		t.Fatalf("a body that may come back: %d %s, actions %v", rec.Code, rec.Body, fake.inboxActions)
+	}
+	fake.bodyLost = map[int]bool{2: true}
+	var result rulesRunResult
+	if rec := run(); rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil || result.Matched != 1 || result.Applied != 1 {
+		t.Fatalf("a lost body: %d %s", rec.Code, rec.Body)
+	}
+}
+
 // A header rule fetches exactly the headers it names and matches on any copy.
 func TestRulesRun_FetchesHeadersWhenRuleNeedsThem(t *testing.T) {
 	srv, fake, userID := setupRulesRunTest(t,

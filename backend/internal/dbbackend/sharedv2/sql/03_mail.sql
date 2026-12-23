@@ -292,6 +292,11 @@ CREATE TABLE IF NOT EXISTS kypost_mail.bodies (
     PRIMARY KEY (org_id, mailbox_id, message_id),
     FOREIGN KEY (org_id, mailbox_id, message_id) REFERENCES kypost_mail.messages (org_id, mailbox_id, id) ON DELETE RESTRICT
 );
+-- Failed reads of the object, from the first at missing_since: from 7 on the
+-- body counts as lost (mailbox/lost.go).
+ALTER TABLE kypost_mail.bodies ADD COLUMN IF NOT EXISTS missing_since BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE kypost_mail.bodies ADD COLUMN IF NOT EXISTS missing_tries BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS bodies_missing ON kypost_mail.bodies (org_id, mailbox_id) WHERE missing_tries > 0;
 -- No FK to mailboxes: S3 tombstones outlive mailbox erasure until SweepBodies
 -- confirms the object is gone.
 CREATE TABLE IF NOT EXISTS kypost_mail.body_tombstones (

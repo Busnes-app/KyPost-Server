@@ -60,8 +60,8 @@ import (
 
 // Server holds the HTTP surface and its process-wide state.
 //
-// LOCK ORDER: encPolicyMu before cfgMu before pairingMu before sessMu before userMu before ollamaMu before serverMu before
-// pinProbeMu before linuxClientMu before backupDrainMu before stepUpMu before exportMu before importPublishMu before importMu before nameCheckMu. Never the reverse.
+// LOCK ORDER: orgsReadRun before encPolicyMu before cfgMu before pairingMu before sessMu before userMu before ollamaMu before serverMu before
+// pinProbeMu before linuxClientMu before backupDrainMu before stepUpMu before exportMu before importPublishMu before importMu before nameCheckMu before orgsReadMu. Never the reverse.
 // The sso-lifecycle file lock (sso.LifecycleStore) ranks before all of them and
 // is not modelled by lockRank or TestLockOrderIsRespected: hold no Server mutex
 // when calling LockDirectory, ApplyDirectory, RecordLogout or RecordSignOnJTI.
@@ -162,6 +162,11 @@ type Server struct {
 	// disableAuthBatchPG forces currentUserDetail onto the unbatched path in
 	// parity and regression tests.
 	disableAuthBatchPG bool
+	// pollOrgsShared: orgsReadNext is the read that has not begun, under orgsReadMu;
+	// orgsReadRun is held while one runs.
+	orgsReadMu   sync.Mutex
+	orgsReadNext *orgsRead
+	orgsReadRun  sync.Mutex
 	// ssoSessionsEndFault, when it returns an error, fails endSSOSessions and
 	// revokeSessionsCoveredBy before they change anything.
 	ssoSessionsEndFault func() error
@@ -1755,6 +1760,13 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		if limit, err := config.ExternalCellRecipientsPerDay.Get(); err == nil {
 			if budget, err := s.globalStore.ExternalCellUsage(r.Context(), limit, time.Now()); err == nil {
 				resp["externalSendBudget"] = budget
+			}
+		}
+		if s.objects != nil {
+			if lost, err := s.globalStore.LostBodies(); err != nil {
+				s.logger.Error("status: lost message count read failed", "error", err.Error())
+			} else {
+				resp["lostMessageBodies"] = lost
 			}
 		}
 	}

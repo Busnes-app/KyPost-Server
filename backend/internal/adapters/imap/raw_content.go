@@ -14,6 +14,13 @@ import (
 
 var ErrMalformedMIME = errors.New("mail MIME cannot be parsed; original mail retained")
 
+// ErrBodyLost is a stored message whose content is gone from object storage for good.
+var ErrBodyLost = errors.New("the content of this message was lost in storage; only its sender, subject and date are left")
+
+// ErrIncomplete marks a search that could not look at every message: what it returns
+// beside it matches, but there may be more.
+var ErrIncomplete = errors.New("some messages could not be searched")
+
 // ErrInlineParseLimit reports that a message exceeded the raw-size, header-size,
 // or MIME-part budget for synchronous inline parsing.
 var ErrInlineParseLimit = errors.New("message exceeds inline MIME parse limits")

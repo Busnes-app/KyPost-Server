@@ -220,7 +220,7 @@ describe("a body that will not load says so", () => {
     renderReadPage();
 
     await user.click(await screen.findByText("Weekly Digest"));
-    await waitFor(() => expect(readerBodyHtml()).toContain("could not load this message"));
+    await waitFor(() => expect(readerBodyHtml()).toContain("This message couldn't be loaded."));
     await user.click(screen.getByRole("button", { name: "Close" }));
 
     // The retry succeeds this time.
@@ -237,7 +237,22 @@ describe("a body that will not load says so", () => {
     renderReadPage();
 
     await user.click(await screen.findByText("Weekly Digest"));
-    await waitFor(() => expect(readerBodyHtml()).toContain("could not load this message"));
+    await waitFor(() => expect(readerBodyHtml()).toContain("This message couldn't be loaded."));
     expect(readerBodyHtml()).not.toContain("No message body available.");
+
+    mockEndpoints(() => Promise.resolve({ body: "recovered", bodyMode: "plain" }));
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(readerBodyHtml()).toContain("recovered"));
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  it("says when the content is lost, and offers no other try", async () => {
+    mockEndpoints(() => Promise.reject(Object.assign(new Error("request failed: 410"), { status: 410 })));
+    const user = userEvent.setup();
+    renderReadPage();
+
+    await user.click(await screen.findByText("Weekly Digest"));
+    await waitFor(() => expect(readerBodyHtml()).toContain("The content of this message was lost."));
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
   });
 });

@@ -1130,7 +1130,9 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	}
 
 	p.recordTick(uc, len(messages), res, checkpointHeld)
-	if res.ledgerErr == nil && res.failed == 0 && len(res.deferredIDs) == 0 && !checkpointHeld {
+	// Only a pass that found no mail is quiet: this one may have stopped before a body it
+	// could not read, or at the batch limit.
+	if len(messages) == 0 && res.ledgerErr == nil && res.failed == 0 && len(res.deferredIDs) == 0 && !checkpointHeld {
 		p.setQuiet(key, quiet)
 	}
 	// Returned last: the work this tick did is persisted; the error only changes
@@ -1331,7 +1333,7 @@ func (p *Poller) loadBatchHeaders(ctx context.Context, uc *userCtx, messages []i
 	}
 	uids := make([]int, 0, len(messages))
 	for _, m := range messages {
-		if uid, err := strconv.Atoi(strings.TrimSpace(m.ID)); err == nil && !m.TooLarge {
+		if uid, err := strconv.Atoi(strings.TrimSpace(m.ID)); err == nil && !m.TooLarge && !m.Lost {
 			uids = append(uids, uid)
 		}
 	}
@@ -1430,16 +1432,19 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 		// not be rationed by the rate limit, nor skipped by a rule that moves,
 		// deletes or stops, or by a classifier failure. Flagging first also means
 		// the keyword travels with the message if a rule moves it.
-		phish := p.flagAppImpersonation(ctx, uc, msg, ownAddress)
-		if phish {
-			p.mirrorPhishKeyword(mailCache, msg)
-		}
-		if p.orgGate == nil && harvestEnabled {
-			p.harvestAutocrypt(ctx, uc, msg, harvestSuppressed)
-		}
-		p.forwardInvitation(ctx, uc, msg)
-		if !phish && (p.orgGate == nil || !msg.PGPEncrypted) {
-			p.outOfOfficeReply(ctx, uc, msg, ownAddress)
+		// A lost message has only its envelope: handleMessage records the loss, nothing else runs.
+		if !msg.Lost {
+			phish := p.flagAppImpersonation(ctx, uc, msg, ownAddress)
+			if phish {
+				p.mirrorPhishKeyword(mailCache, msg)
+			}
+			if p.orgGate == nil && harvestEnabled {
+				p.harvestAutocrypt(ctx, uc, msg, harvestSuppressed)
+			}
+			p.forwardInvitation(ctx, uc, msg)
+			if !phish && (p.orgGate == nil || !msg.PGPEncrypted) {
+				p.outOfOfficeReply(ctx, uc, msg, ownAddress)
+			}
 		}
 		// Messages already sorted at import (rules and labels applied in their
 		// storing transaction) skip header re-checks, embedding/LLM rate quota,
@@ -1989,6 +1994,9 @@ func (p *Poller) reloadConfigIfChanged(ctx context.Context) {
 }
 
 func (p *Poller) handleMessage(ctx context.Context, uc userCtx, msg imapadapter.Message) error {
+	if msg.Lost {
+		return imapadapter.ErrBodyLost
+	}
 	if msg.ParseError {
 		return imapadapter.ErrMalformedMIME
 	}
