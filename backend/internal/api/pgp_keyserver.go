@@ -166,6 +166,9 @@ func (s *Server) handlePGPRecipientsCheck(w http.ResponseWriter, r *http.Request
 		// SelectedCapability is the class of the certificate selected for
 		// this send ("pq", "v6", "v4"), accounting for signer compatibility.
 		SelectedCapability string `json:"selectedCapability,omitempty"`
+		// Hosted: on this server's own mail domains, so the answer is final. Says nothing
+		// about whether the address exists.
+		Hosted bool `json:"hosted,omitempty"`
 	}
 	sender, err := s.users.Get(ac.UserID)
 	if err != nil {
@@ -182,6 +185,7 @@ func (s *Server) handlePGPRecipientsCheck(w http.ResponseWriter, r *http.Request
 	for _, addr := range req.Addresses {
 		status := addressStatus{Address: addr, Tier: string(tierNone)}
 		if rk, internal := hosted[strings.ToLower(strings.TrimSpace(addr))]; internal {
+			status.Hosted = true
 			status.HasKey, status.Tier, status.Capability, status.SelectedCapability = rk.Usable, string(rk.Tier), rk.Capability, rk.SelectedCapability
 			statuses = append(statuses, status)
 			continue
