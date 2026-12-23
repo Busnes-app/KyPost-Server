@@ -8,6 +8,7 @@
 package api
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -399,6 +400,11 @@ func (s *Server) handleNotificationPairing(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
+	mark, err := s.revocationMark(r.Context()) // before the session and the credential are checked below
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	// The token mints a device credential that outlives the session, so a
 	// session alone may not ask for one. PageStepUp leans on the Security
 	// page's own step-up (credential and second factor) instead; a stale one
@@ -430,26 +436,53 @@ func (s *Server) handleNotificationPairing(w http.ResponseWriter, r *http.Reques
 		id := sess.SSO
 		ssoID = &id
 	}
-	s.writeNotificationPairingWithSSO(w, ac.UserID, false, ssoID)
+	store, subscriberID, ok := s.provenPairingSubscriber(r.Context(), w, ac.UserID, mark, func() (bool, error) {
+		now, live, err := s.currentUser(r)
+		return live && now.UserID == ac.UserID, err
+	})
+	if ok {
+		s.writePairingResponseWithSSO(w, store, subscriberID, false, ssoID)
+	}
 }
 
-// writeNotificationPairing mints a native pairing token for userID. direct is
-// true only when the token goes back in the response to the client that proved
-// the credential itself; see pairingTokenClaims.Direct.
-func (s *Server) writeNotificationPairing(w http.ResponseWriter, userID string, direct bool) {
-	s.writeNotificationPairingWithSSO(w, userID, direct, nil)
-}
-
-func (s *Server) writeNotificationPairingWithSSO(w http.ResponseWriter, userID string, direct bool, ssoID *sso.SessionIdentity) {
+// provenPairingSubscriber is pairingSubscriber for a caller whose proof was checked after mark
+// (revocationMark) was read. It holds the user's pairing lock, as a revocation does on every
+// replica, and refuses once the user was revoked since mark or still, when set, says the proof
+// no longer counts. The id is read before both checks: a revocation that could not take the
+// lock marks the user before it rotates the id, so a new id is never given to an old proof.
+func (s *Server) provenPairingSubscriber(ctx context.Context, w http.ResponseWriter, userID string, mark uint64, still func() (bool, error)) (*state.Store, string, bool) {
+	if s.pairingBeforeIssue != nil {
+		s.pairingBeforeIssue()
+	}
+	release, err := s.holdUserPairing(ctx, userID)
+	if err != nil {
+		writeUnavailable(w)
+		return nil, "", false
+	}
+	defer release()
 	store, subscriberID, ok := s.pairingSubscriber(w, userID)
 	if !ok {
-		return
+		return nil, "", false
 	}
-	s.writePairingResponseWithSSO(w, store, subscriberID, direct, ssoID)
+	revoked, err := s.revokedSince(ctx, userID, mark)
+	valid := !revoked
+	if err == nil && valid && still != nil {
+		valid, err = still()
+	}
+	if err != nil {
+		writeSessionError(w, err)
+		return nil, "", false
+	}
+	if !valid {
+		http.Error(w, "Access denied: your account's sign-in changed. Sign in again.", http.StatusForbidden)
+		return nil, "", false
+	}
+	return store, subscriberID, true
 }
 
 // pairingSubscriber returns the subscriber id a pairing token is minted for.
-// A token is only as live as this id: revocation rotates it under pairingMu.
+// A token is only as live as this id: revocation rotates it under the user's pairing lock.
+// To give out a token, call provenPairingSubscriber.
 func (s *Server) pairingSubscriber(w http.ResponseWriter, userID string) (*state.Store, string, bool) {
 	store, err := s.userStore(userID)
 	if err != nil {

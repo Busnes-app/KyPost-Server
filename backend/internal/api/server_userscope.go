@@ -1075,7 +1075,8 @@ func (s *Server) revokeAllUserCredentialsExcept(u users.User, keepSessionToken s
 // Recovery keeps local link-revocation flags intact; only transport/session
 // credentials are deleted after exact native ownership and the hold are checked. Sessions and
 // agent tokens end for all accounts at once, the rest one account after another; step is
-// called as each part is done.
+// called as each part is done. A part that fails does not keep the others from being done, and
+// all errors are returned together; only the end of ctx or of the hold stops it.
 func (s *Server) revokeNativeRecoveryCredentials(ctx context.Context, all []users.User, step func()) error {
 	if !errors.Is(sso.RequireNativeRestoreReleased(s.stateDir), sso.ErrNativeRestoreHold) {
 		return sso.ErrNativeRecovery
@@ -1084,23 +1085,28 @@ func (s *Server) revokeNativeRecoveryCredentials(ctx context.Context, all []user
 	for i, u := range all {
 		ids[i] = u.ID
 	}
-	if err := s.revokeSharedCredentials(ctx, ids, ""); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
+	errs := []error{s.revokeSharedCredentials(ctx, ids, "")}
 	step()
 	for _, u := range all {
 		if err := ctx.Err(); err != nil {
-			return err
+			errs = append(errs, err)
+			break
 		}
-		if s.ssoLifecycle.ValidateNativeUserOwnership(s.stateDir, u) != nil || !errors.Is(sso.RequireNativeRestoreReleased(s.stateDir), sso.ErrNativeRestoreHold) {
-			return sso.ErrNativeRecovery
+		if !errors.Is(sso.RequireNativeRestoreReleased(s.stateDir), sso.ErrNativeRestoreHold) {
+			errs = append(errs, sso.ErrNativeRecovery)
+			break
 		}
-		if err := s.revokeUserCredentialsHeld(ctx, u, "", true, endingOf(u), true, nil, nil); err != nil {
-			return err
+		if s.ssoLifecycle.ValidateNativeUserOwnership(s.stateDir, u) != nil {
+			errs = append(errs, sso.ErrNativeRecovery)
+		} else if err := s.revokeUserCredentialsHeld(ctx, u, "", true, endingOf(u), true, nil, nil); err != nil {
+			errs = append(errs, err)
 		}
 		step()
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // revokeSharedCredentials ends what one store keeps for every account: the sessions, except
@@ -1156,8 +1162,10 @@ const (
 // under the same pairing locks: guard, before anything is revoked (false
 // revokes nothing), and after, once everything was revoked without error. An
 // activation uses them so that its check, clean-up and write are one step.
-// sharedDone says that revokeSharedCredentials was called for u already.
-func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, keepSessionToken string, preserveSSOLink bool, why deviceEnding, sharedDone bool, guard func() (bool, error), after func() error) error {
+// recovery is the clean-up after a restore: revokeSharedCredentials was called for u already,
+// and no write is begun once ctx has ended. Everybody else's revocation, once begun, is
+// carried through whatever becomes of ctx.
+func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, keepSessionToken string, preserveSSOLink bool, why deviceEnding, recovery bool, guard func() (bool, error), after func() error) error {
 	deadline, bounded := vol.LockDeadline(ctx)
 	if bounded {
 		if err := ctx.Err(); err != nil {
@@ -1214,17 +1222,26 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 			return err
 		}
 	}
-	if !sharedDone {
+	writes := context.Background()
+	if recovery {
+		writes = ctx
+	} else {
 		if err := s.revokeSharedCredentials(ctx, []string{u.ID}, keepSessionToken); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	if err := s.revokeUserDevices(u.ID, why); err != nil {
+	if err := s.revokeUserDevices(writes, u.ID, why); err != nil {
 		errs = append(errs, err)
+	}
+	if err := writes.Err(); err != nil {
+		return errors.Join(append(errs, err)...)
 	}
 	s.dropPendingDevicesLocked(u.ID)
 	// Remove any legacy app-password hash retained by an upgrade.
 	if err := vol.OpenDocument(s.userCardDAVAuthPath(u.ID)).Update(func() error {
+		if err := writes.Err(); err != nil {
+			return err
+		}
 		if err := vol.RemoveFile(s.userCardDAVAuthPath(u.ID)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -1268,14 +1285,17 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 // succeeds.
 //
 // why comes from the caller, not from the account as it is now: an activation clears old
-// devices while the account is still inactive.
-func (s *Server) revokeUserDevices(userID string, why deviceEnding) error {
+// devices while the account is still inactive. No write is begun once ctx has ended.
+func (s *Server) revokeUserDevices(ctx context.Context, userID string, why deviceEnding) error {
 	return s.withUserStoreForRevocation(userID, func(store *state.Store) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// First, so that a pairing which is not serialized with this either fails its check of
 		// the ID or is among the devices below.
 		tokenErr := s.revokePairingTokens(store, userID)
 		// A failure here is reported, but the devices are ended first.
-		pushErr := store.EndNotificationSubscriptions(func(state.NotificationSubscription) bool { return true })
+		pushErr := store.EndNotificationSubscriptions(func(state.NotificationSubscription) bool { return ctx.Err() == nil })
 		if pushErr != nil {
 			pushErr = fmt.Errorf("remove browser push subscriptions: %w", pushErr)
 		}
@@ -1295,14 +1315,17 @@ func (s *Server) revokeUserDevices(userID string, why deviceEnding) error {
 			}
 		}
 		errs := []error{tokenErr, pushErr}
-		if err := s.recordEndedNativeDevice(context.Background(), why == accessReturning, named...); err != nil {
+		if err := s.recordEndedNativeDevice(ctx, why == accessReturning, named...); err != nil {
 			// Their rows stay, for a retry. Somebody who lost their access is refused by
 			// the account itself meanwhile.
 			errs = append(errs, fmt.Errorf("record revoked native devices: %w", err))
 			named = nil
 		}
 		for _, dev := range append(plain, named...) {
-			if _, err := s.removeRevokedNativeDevice(context.Background(), store, dev); err != nil {
+			if err := ctx.Err(); err != nil {
+				return errors.Join(append(errs, err)...)
+			}
+			if _, err := s.removeRevokedNativeDevice(ctx, store, dev); err != nil {
 				errs = append(errs, fmt.Errorf("remove native device %q: %w", dev.DeviceID, err))
 				continue
 			}

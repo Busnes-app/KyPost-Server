@@ -29,6 +29,11 @@ func (s *Server) handleReviewPairing(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
+	mark, err := s.revocationMark(r.Context()) // before verifyLogin reads the credential
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	u, ok := s.verifyLogin(w, r, s.reviewPairingLockout, req.Username, req.AuthSecret, req.CaptchaToken, func(u users.User) bool {
 		return users.NormalizeUsername(u.Username) == reviewUsername
 	})
@@ -39,5 +44,9 @@ func (s *Server) handleReviewPairing(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "review account requires an interactive sign-in", http.StatusForbidden)
 		return
 	}
-	s.writeNotificationPairing(w, u.ID, true)
+	store, subscriberID, ok := s.provenPairingSubscriber(r.Context(), w, u.ID, mark, nil)
+	if ok {
+		// direct: the token goes back to the client that proved the credential itself.
+		s.writePairingResponseWithSSO(w, store, subscriberID, true, nil)
+	}
 }

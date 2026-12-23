@@ -189,7 +189,11 @@ func nativeRepairHTTPFixture(t *testing.T, scenario string, revoked bool) native
 		subjects = append(subjects, map[string]any{"id": subject, "revision": 2, "profile": profile})
 	}
 	now := time.Now().UTC()
-	rawEvidence, _ := json.Marshal(map[string]any{"version": 1, "issuer": c.Issuer, "systemId": c.SystemID, "nonce": c.Nonce, "issuedAt": now, "expiresAt": now.Add(5 * time.Minute), "subjects": subjects})
+	valid := 5 * time.Minute
+	if scenario == "short-evidence" {
+		valid = 8 * time.Second
+	}
+	rawEvidence, _ := json.Marshal(map[string]any{"version": 1, "issuer": c.Issuer, "systemId": c.SystemID, "nonce": c.Nonce, "issuedAt": now, "expiresAt": now.Add(valid), "subjects": subjects})
 	headers, err := syncauth.Sign([]byte(testSyncKey), now, "recovery.evidence", c.Nonce, rawEvidence)
 	if err != nil {
 		t.Fatal(err)
@@ -533,5 +537,60 @@ func TestRepairCleanupStopsBetweenAccounts(t *testing.T) {
 	}
 	if steps != 2 || devices() != 0 {
 		t.Fatalf("%d steps, %d devices left", steps, devices())
+	}
+}
+
+// TestRepairCleanupGoesOnAfterAnError: what fails for all, or for one account, is reported and
+// keeps no other account from being cleaned up.
+func TestRepairCleanupGoesOnAfterAnError(t *testing.T) {
+	f := nativeRepairHTTPFixture(t, "active-admin", false)
+	closed, err := state.New(f.s.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = closed.Close()
+	open := f.s.globalStore
+	f.s.globalStore = closed // no agent token can be ended
+	defer func() { f.s.globalStore = open }()
+	steps := 0
+	err = f.s.revokeNativeRecoveryCredentials(t.Context(), []users.User{{ID: "nobody"}, f.native}, func() { steps++ })
+	if err == nil || !strings.Contains(err.Error(), "agent tokens") || !errors.Is(err, sso.ErrNativeRecovery) {
+		t.Fatalf("both failures belong in the error: %v", err)
+	}
+	store, serr := state.OpenNative(f.s.userStateDir(f.native.ID), f.native.NativeMailboxSource)
+	if serr != nil {
+		t.Fatal(serr)
+	}
+	defer store.Close()
+	devices, serr := store.ListNativeDevicesStrict()
+	if serr != nil || len(devices) != 0 || store.SubscriberID() == f.subscriber || steps != 3 {
+		t.Fatalf("the healthy account was left alone: %d devices, %d steps, %v; %v", len(devices), steps, serr, err)
+	}
+}
+
+// TestRepairEndsWithItsEvidence: a repair that waits for a pairing lock ends when the evidence
+// does, long before the limit for a step, and has begun no write for that account.
+func TestRepairEndsWithItsEvidence(t *testing.T) {
+	f := nativeRepairHTTPFixture(t, "short-evidence", false)
+	f.s.pairingMu.Lock()
+	start := time.Now()
+	w := gatedCall(t, f.s, f.cookie, "POST", nativeRepairPath, nativeRepairBody(f.s), "")
+	took := time.Since(start)
+	f.s.pairingMu.Unlock()
+	if intent, complete := repairLifecycle(t, f.s); w.Code != http.StatusConflict || !intent || complete || took > nativeRecoveryStall/2 {
+		t.Fatalf("status %d after %s, intent %v, complete %v", w.Code, took, intent, complete)
+	}
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := f.s.revokeUserDevices(ended, f.native.ID, accessEnded); !errors.Is(err, context.Canceled) {
+		t.Fatalf("writes were begun after the end: %v", err)
+	}
+	store, err := state.OpenNative(f.s.userStateDir(f.native.ID), f.native.NativeMailboxSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if devices, err := store.ListNativeDevicesStrict(); err != nil || len(devices) != 1 || store.SubscriberID() != f.subscriber {
+		t.Fatalf("%d devices, %v", len(devices), err)
 	}
 }
