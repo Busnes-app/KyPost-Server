@@ -1,0 +1,80 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const postJSON = vi.fn(async (_url: string, _body: { addresses: string[] }): Promise<unknown> => ({ results: [] }));
+vi.mock("./client", () => ({ postJSON: (url: string, body: { addresses: string[] }) => postJSON(url, body), getJSON: vi.fn(), putJSON: vi.fn(), deleteJSON: vi.fn() }));
+const saved = new Map<string, SavedKey[]>();
+vi.mock("../lib/contactBook", () => ({
+  savedKeys: async () => saved,
+  signingVersionsNow: async () => new Set([4, 6]),
+  privateContacts: () => true
+}));
+
+import type { SavedKey } from "../lib/contactBook";
+import { recipientKey, resolveHostedRecipients, type ResolvedRecipientKey } from "./pgp";
+
+const key = (version: 4 | 6, fingerprint: string, more: Partial<SavedKey> = {}): SavedKey =>
+  ({ publicKey: `key ${fingerprint}`, fingerprint, version, capability: version === 6 ? "pq" : "v4", confirmed: true, encrypts: true, ...more });
+const answer = (version: 4 | 6, fingerprint: string): ResolvedRecipientKey =>
+  ({ address: "a@x.test", usable: true, tier: "verified", publicKey: `server ${fingerprint}`, fingerprint, selectedCapability: version === 6 ? "pq" : "v4" });
+const none: ResolvedRecipientKey = { address: "a@x.test", usable: false, tier: "none" };
+
+describe("recipientKey", () => {
+  it.each<[string, ResolvedRecipientKey | undefined, SavedKey[], string | undefined]>([
+    ["the server's key without a contact", answer(6, "S6"), [], "server S6"],
+    ["the server's key when the contact has the same", answer(6, "s6"), [key(6, "S6"), key(4, "S4")], "server s6"],
+    ["the confirmed v4 key while only the v6 one is new", answer(6, "S6"), [key(4, "S4")], "key S4"],
+    ["the server's key beside a v4 key nobody confirmed", answer(6, "S6"), [key(4, "S4", { confirmed: false })], "server S6"],
+    ["no key where the server has none", none, [], undefined],
+    ["a confirmed key of an outside contact", undefined, [key(4, "O4")], "key O4"],
+    ["no key for an outside contact nobody confirmed", undefined, [key(4, "O4", { confirmed: false })], undefined],
+    ["no key for an outside contact whose key expired", undefined, [key(4, "O4", { encrypts: false })], undefined],
+    ["no key for a stranger outside", undefined, [], undefined]
+  ])("uses %s", (_name, server, keys, want) => {
+    const got = recipientKey("a@x.test", server, keys);
+    expect([got.usable, got.publicKey]).toEqual([want !== undefined, want]);
+  });
+
+  it.each<[string, ResolvedRecipientKey | undefined, SavedKey[], RegExp]>([
+    ["another v4 key", answer(4, "NEW"), [key(4, "OLD")], /changed/],
+    ["another v6 key", answer(6, "NEW"), [key(6, "OLD"), key(4, "S4")], /changed/],
+    ["another v4 key nobody confirmed", answer(4, "NEW"), [key(4, "OLD", { confirmed: false })], /changed/],
+    ["v4 where Contacts has v6", answer(4, "S4"), [key(6, "S6")], /changed/],
+    ["no key any more", none, [key(4, "OLD")], /none now/],
+    ["two different outside keys", undefined, [key(4, "A"), key(4, "B")], /more than one/]
+  ])("stops the send for %s", (_name, server, keys, why) => {
+    expect(() => recipientKey("a@x.test", server, keys)).toThrow(why);
+  });
+
+  it("never turns a key we can't sign for into a readable copy", () => {
+    expect(() => recipientKey("a@x.test", undefined, [key(6, "O6")], new Set([4]))).toThrow(/signing key/);
+    expect(recipientKey("a@x.test", undefined, [key(6, "O6"), key(4, "O4")], new Set([4])).publicKey).toBe("key O4");
+  });
+});
+
+describe("resolveHostedRecipients", () => {
+  beforeEach(() => { postJSON.mockReset(); saved.clear(); });
+  const status = (address: string, hosted: boolean) => ({ address, hasKey: false, ...(hosted ? { hosted } : {}) });
+
+  it("looks up keys for the server's own addresses only, and answers for each as it was typed", async () => {
+    postJSON.mockImplementation(async (url, { addresses }) => ({
+      results: url.endsWith("/check") ? addresses.map((a) => status(a, a.endsWith("@home.test")))
+        : addresses.map((a) => (a === "none@home.test" ? { ...none, address: a } : { ...answer(6, "S6"), address: a }))
+    }));
+    const { results } = await resolveHostedRecipients(["Bob <Bob@home.test>", "none@home.test", "out@far.test", "bob@home.test"], true);
+    expect(results.map((r) => [r.address, r.usable])).toEqual([["Bob <Bob@home.test>", true], ["none@home.test", false], ["out@far.test", false], ["bob@home.test", true]]);
+    expect(postJSON.mock.calls.map(([url, body]) => [url, body])).toEqual([
+      ["/api/pgp/recipients/check", { addresses: ["bob@home.test", "none@home.test", "out@far.test"], sign: true, acceptsV6: true }],
+      ["/api/pgp/recipients/resolve", { addresses: ["bob@home.test", "none@home.test"], sign: true, acceptsV6: true }]
+    ]);
+  });
+
+  it.each(["check", "resolve"])("treats a recipient missing from the %s answer as unknown, not as keyless", async (missing) => {
+    postJSON.mockImplementation(async (url, { addresses }) => ({ results: url.endsWith(`/${missing}`) ? [] : addresses.map((a) => status(a, true)) }));
+    await expect(resolveHostedRecipients(["bob@home.test"], true)).rejects.toThrow("Could not check");
+  });
+
+  it("fails when the server can't tell", async () => {
+    postJSON.mockRejectedValue(new Error("503"));
+    await expect(resolveHostedRecipients(["bob@home.test"], true)).rejects.toThrow("503");
+  });
+});

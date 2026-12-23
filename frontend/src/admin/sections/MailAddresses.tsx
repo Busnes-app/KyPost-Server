@@ -22,7 +22,8 @@ export function MailAddresses() {
 }
 
 function MailAddressesForm() {
-  const ssoSession = useAuth().ssoSession === true;
+  const { nativeOnly, ...auth } = useAuth();
+  const ssoSession = auth.ssoSession === true;
   const live = useRef(false);
   const refreshGeneration = useRef(0);
   const inFlight = useRef(false);
@@ -198,6 +199,7 @@ function MailAddressesForm() {
       </select></label>
       <label>Alias address<input value={address} placeholder="sales@example.com" autoComplete="off" onChange={e => setAddress(e.target.value)} /></label>
       <p>ASCII address on a configured mail domain; stored in lowercase. An address KyPost has ever held, or any KyIdentity primary address, is refused; a released alias returns only through Reassign.</p>
+      {nativeOnly && <p>Someone who writes to an alias can see the mailbox's main address, because it is part of the encryption key. To keep it private, use a masked address instead (Settings → Mail → Addresses).</p>}
       <button className="button secondary" disabled={!unlocked || !addTo || !typed} onClick={() => void act({ action: "add", address: typed, mailbox: addTo },
         `Add ${typed} to ${label(addTo)}? KyPost holds this address permanently: records are never deleted, and releasing it later only reserves it.`)}>Add alias</button>
       <h4>New mailbox</h4>

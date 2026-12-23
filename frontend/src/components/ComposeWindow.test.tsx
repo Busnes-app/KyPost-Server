@@ -45,6 +45,26 @@ describe("ComposeWindow New meeting", () => {
     expect(sign().disabled).toBe(false);
   });
 
+  it("on a hosted server says who gets which copy, and has no Encrypt switch", () => {
+    HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
+    const show = (fields: Record<string, unknown>) => {
+      cleanup();
+      render(<ComposeWindow compose={fake({ ...compose, composeEncrypt: true, composeHosted: true, composeSendLinkForKeyless: false, ...fields })} mailboxes={[]} />);
+      return document.body.textContent ?? "";
+    };
+    expect(show({ composeCopies: { encrypted: ["a@x.test"], readable: [] } })).toContain("Encrypted for 1 person.");
+    expect(screen.queryByRole("checkbox", { name: "Encrypt", hidden: true })).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: /One-time link/, hidden: true })).toBeNull();
+    const mixed = { composeCopies: { encrypted: ["a@x.test", "b@x.test"], readable: ["c@y.test"] } };
+    expect(show(mixed)).toContain("Encrypted for 2 people. Readable copy for: c@y.test.");
+    expect(screen.getByRole("checkbox", { name: /One-time link/, hidden: true })).toBeTruthy();
+    expect(show({ ...mixed, composeSendLinkForKeyless: true })).toContain("Encrypted for 2 people. One-time link for: c@y.test.");
+    expect(show({ composeCopies: { encrypted: [], readable: ["c@y.test"] } })).toContain("Not end-to-end encrypted. Readable copy for: c@y.test.");
+    expect(show({ composeCopies: { encrypted: [], readable: [], problem: "Try again." } })).toContain("Try again.");
+    show({ composeCopies: null, composeEncryptBlocked: "No key." });
+    expect(screen.queryByRole("button", { name: "Turn off Encrypt" })).toBeNull();
+  });
+
   it("announces the payment refusal and keeps billing outside the draft tab", () => {
     HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
     const blocked = fake({ ...compose, composeError: "Sending outside Krotri unlocks when your subscription starts. Nothing was sent.", composeBillingURL: "https://billing.krotri.app/billing" });

@@ -1,4 +1,4 @@
-import { privateContacts, withBook, findRow, localRecipients, localSigners } from "../lib/contactBook";
+import { privateContacts, withBook, findRow, localRecipients, localSigners, savedKeys, signingVersionsNow, type SavedKey } from "../lib/contactBook";
 import { withSSOStepUp } from "./stepup";
 import { parseKeyringMetadata, type KeyringMetadata } from "../lib/pgpKeyring";
 import { getJSON, postJSON, putJSON, deleteJSON } from "./client";
@@ -39,6 +39,8 @@ export type PGPRecipientStatus = {
   address: string;
   hasKey: boolean;
   tier?: PGPRecipientTier;
+  /** On the server's own mail domains: its answer is final. Hosted servers only. */
+  hosted?: boolean;
 };
 
 export type DiscoverySettings = {
@@ -443,6 +445,74 @@ export async function resolveRecipientKeys(addresses: string[], sign = false): P
     return { results: [...local, ...remote.results.filter(r => allowed.has(r.address.trim().toLowerCase()))] };
   }
   return postJSON<{ results: ResolvedRecipientKey[] }>("/api/pgp/recipients/resolve", { addresses, sign, acceptsV6: true });
+}
+
+/**
+ * Which key each recipient's copy is encrypted to on a hosted server, or none for a
+ * readable copy. The server decides for addresses on its own domains, and a key saved in
+ * Contacts can only stop the send (see recipientKey). Outside addresses use a confirmed
+ * saved key and nothing else, so the server looks nothing up for them.
+ *
+ * Throws when anything can't be told. That is never "no key".
+ */
+export async function resolveHostedRecipients(addresses: string[], sign: boolean): Promise<{ results: ResolvedRecipientKey[] }> {
+  const bare = (address: string) => (/<([^<>]+)>\s*$/.exec(address)?.[1] ?? address).trim().toLowerCase();
+  const asked = [...new Set(addresses.map(bare))];
+  const unknown = () => new Error("Could not check who can receive encrypted mail. Try again.");
+  const request = { sign, acceptsV6: true };
+  const checked = new Map((await postJSON<{ results: PGPRecipientStatus[] }>("/api/pgp/recipients/check", { addresses: asked, ...request }))
+    .results.map((r) => [bare(r.address), r]));
+  if (asked.some((a) => !checked.has(a))) throw unknown();
+  const hosted = asked.filter((a) => checked.get(a)?.hosted);
+  const server = new Map<string, ResolvedRecipientKey>();
+  if (hosted.length > 0) {
+    const { results } = await postJSON<{ results: ResolvedRecipientKey[] }>("/api/pgp/recipients/resolve", { addresses: hosted, ...request });
+    for (const r of results) server.set(bare(r.address), r);
+    if (hosted.some((a) => { const r = server.get(a); return !r || (r.usable && !(r.publicKey && r.fingerprint)); })) throw unknown();
+  }
+  const saved = await savedKeys(asked);
+  const signs = sign ? await signingVersionsNow() : undefined;
+  const chosen = new Map(asked.map((a) => [a, recipientKey(a, server.get(a), saved.get(a) ?? [], signs)]));
+  return { results: addresses.map((address) => ({ ...chosen.get(bare(address))!, address })) };
+}
+
+/**
+ * One recipient's key. server is absent for an outside address.
+ *
+ * A saved key that the server's answer contradicts stops the send: it is what a new key
+ * looks like, and what a swapped one looks like. Readable instead is not offered.
+ */
+export function recipientKey(
+  address: string,
+  server: ResolvedRecipientKey | undefined,
+  saved: SavedKey[],
+  signs?: Set<number>
+): ResolvedRecipientKey {
+  const own = (keys: SavedKey[]): ResolvedRecipientKey => {
+    const usable = keys.filter((k) => k.confirmed && k.encrypts).sort((a, b) => b.version - a.version);
+    const key = usable.find((k) => !signs || signs.has(k.version));
+    if (!key) {
+      if (usable.length > 0) throw new Error(`Your signing key doesn't match the key saved for ${address}. Turn off Sign, or add a matching key in Security.`);
+      return { address, tier: "none", usable: false };
+    }
+    if (usable.some((k) => k.version === key.version && k.fingerprint !== key.fingerprint)) {
+      throw new Error(`Contacts holds more than one key for ${address}. Keep the right one there, then send again.`);
+    }
+    return { address, tier: "verified", usable: true, publicKey: key.publicKey, fingerprint: key.fingerprint, capability: usable[0].capability, selectedCapability: key.capability };
+  };
+  if (!server) return own(saved);
+  if (saved.length === 0) return server;
+  if (!server.usable) {
+    throw new Error(`${address} had a key in your Contacts and has none now. Ask them about it, then remove the saved key to send without it. Nothing was sent.`);
+  }
+  if (saved.some((k) => k.fingerprint.toUpperCase() === server.fingerprint?.toUpperCase())) return server;
+  const version = server.selectedCapability === "v4" ? 4 : 6;
+  // Only a new v6 key beside a saved v4 one is no contradiction. The confirmed key stays in use.
+  if (version === 6 && saved.every((k) => k.version === 4)) {
+    const kept = own(saved);
+    return kept.usable ? kept : server;
+  }
+  throw new Error(`The key of ${address} changed. That is what a new key looks like, and also what an interception looks like. Check the new fingerprint with them, then update the contact. Nothing was sent.`);
 }
 
 export type ClientEncryptedDelivery = { recipients: string[]; ciphertext: string };

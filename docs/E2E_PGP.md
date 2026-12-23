@@ -1156,7 +1156,8 @@ Web UI (wired):
   server only ever stores ciphertext for this mode, unlike the `server`-custody
   fallback described below, which stores plaintext. The checkbox is off by
   default, so the refusal is what a client-protected sender gets unless they
-  explicitly choose the weaker path.
+  explicitly choose the weaker path. Hosted servers differ: see
+  [Compose on a hosted server](#compose-on-a-hosted-server).
 - **Password change**: rewraps the key, unwrapping before the password write
   so a failure leaves nothing half-applied.
 
@@ -1687,6 +1688,33 @@ carries `X-KyPost-Classical-Recipients` inside its protected content, so a PQ Se
 copy still names classical deliveries without exposing Bcc on the wire. The web
 reader instead shows provenance as described below. Existing archives remain as
 received until P6; outside v6 publication remains P5.
+
+### Compose on a hosted server
+
+There is no Encrypt switch (`nativeOnly` on `/api/auth/me` says the server is hosted).
+Whoever has a key gets an encrypted copy. Everyone else gets a readable, signed one, which
+the server can read while delivering it. Compose says so before Send: "Encrypted for 2
+people. Readable copy for: name@example.com." If a readable copy would go to someone it
+hasn't named yet, Send stops once and names them.
+
+- **Keys** (`resolveHostedRecipients`, `recipientKey`): `check` marks addresses on the
+  server's own domains with `hosted`; only for those is the key fetched. A key saved in
+  Contacts can't replace that answer, only stop the send: when it differs, or when the
+  server has no key any more. If only the v6 key is new, the confirmed v4 key stays in use.
+  Outside addresses get an encrypted copy only with a confirmed key in Contacts.
+- **Unknown is not "no key":** if a lookup fails or leaves someone out, nothing is sent.
+- **Copies:** one encrypted copy for To and Cc per key type, one for each Bcc; one readable
+  copy for To and Cc, one for each Bcc. All go in one `/api/mail/send-pgp` request. Each
+  shows the full To and Cc, and none names a Bcc recipient. All of them, the Sent copy and
+  a held draft count towards the size limit; past it compose points to KyDrive.
+- **Unsigned:** `send-pgp` takes no unsigned readable copy, so without a signature (always so
+  from a masked address) a message goes to people with keys or to people without, not both.
+- **`encryption_required`:** someone got or changed a key since the lookup. Compose looks again
+  and sends once more, then keeps the message and says so.
+- **One-time links** are offered instead of the readable copy, never to someone with a key.
+- **Sent copy:** `X-KyPost-Encrypted-Recipients` and `X-KyPost-Readable-Recipients` inside the
+  ciphertext record who got what. The reader shows "Partly encrypted" or "Not end-to-end
+  encrypted" from them. A message sent without any signature and without any key has no such record.
 
 ### Phones that signed in natively
 

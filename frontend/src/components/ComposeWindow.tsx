@@ -6,7 +6,7 @@ import { ScheduleDialog } from "./ScheduleDialog";
 import { SendHoldBar } from "./SendHoldBar";
 import { SessionMovedNotice } from "./SessionMovedNotice";
 import { useDialogOpen } from "../hooks/useDialogOpen";
-import type { CloseBlocked, Compose } from "../hooks/useCompose";
+import type { CloseBlocked, Compose, ComposeCopies } from "../hooks/useCompose";
 import { useAuth } from "../auth";
 import { contactToToken } from "../lib/recipients";
 import { isClientProtected } from "../lib/pgpSession";
@@ -15,7 +15,7 @@ import { CloseIcon } from "../pages/read/icons";
 import type { UserMailbox } from "../app/mailboxes";
 import { openNewMeeting } from "../lib/meetingLink";
 import { ComposeDrive, DriveAttachMenu } from "./ComposeDrive";
-import { DRIVE_NAME } from "../brand";
+import { APP_NAME, DRIVE_NAME } from "../brand";
 
 /** Said when Close was pressed and the text could not be stored. */
 const CLOSE_BLOCKED: Record<CloseBlocked, string> = {
@@ -25,6 +25,19 @@ const CLOSE_BLOCKED: Record<CloseBlocked, string> = {
   kept: "This message isn't stored, because your earlier unsent draft is. Use Save Draft to keep it. If you close now, the text is lost."
 };
 
+/** On a hosted server: who gets an encrypted copy and who doesn't, said before Send. */
+function copiesNote(copies: ComposeCopies, linked: boolean): string {
+  if (copies.problem) return copies.problem;
+  const { encrypted, readable } = copies;
+  const names = readable.join(", ");
+  const count = `Encrypted for ${encrypted.length} ${encrypted.length === 1 ? "person" : "people"}.`;
+  const first = encrypted.length > 0 ? count : "Not end-to-end encrypted.";
+  if (readable.length === 0) return first;
+  return linked
+    ? `${first} One-time link for: ${names}.`
+    : `${first} Readable copy for: ${names}. No encryption key is available for them, so ${APP_NAME}'s server can read that copy while delivering it.`;
+}
+
 /** The compose dialog. All state lives in useCompose, which App owns so pages can open it. */
 export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { compose: Compose; mailboxes: UserMailbox[]; calendarOrigin?: string }) {
   const {
@@ -33,7 +46,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
     composeTo, setComposeTo, composeCc, setComposeCc, composeBcc, setComposeBcc, addTokenToField,
     composeSubject, setComposeSubject, composeAttachments, removeComposeAttachment, handleAttachmentPick, composeFilesBlocked,
     composeEncrypt, setComposeEncrypt, setComposeEncryptOverridden, composeSign, composeFromMasked, setComposeSign, composeSignOverridden,
-    composeSendLinkForKeyless, setComposeSendLinkForKeyless, composeRecipientTiers, composeRecipientKeyWarning, composeQuantumWarning,
+    composeSendLinkForKeyless, setComposeSendLinkForKeyless, composeRecipientTiers, composeRecipientKeyWarning, composeQuantumWarning, composeHosted, composeCopies,
     composeUnlockOpen, setComposeUnlockOpen, composeSnapshotPending, restoreComposeSnapshot, settleSendAfterUnlock,
     quillEditorRef, attachmentInputRef,
     closeComposeWindow, closeComposeAnyway, trashComposeDraft, sendComposeEmail, saveComposeDraft, drive,
@@ -93,6 +106,16 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
               <p className="compose-pgp-warning">{composeRecipientKeyWarning}</p>
             ) : null}
 
+            {composeHosted === true ? (
+              <div role="status">
+                {composeCopies && (composeCopies.problem || composeCopies.encrypted.length + composeCopies.readable.length > 0) ? (
+                  <p className={composeCopies.problem || composeCopies.readable.length > 0 ? "compose-pgp-warning" : "compose-connection-hint"}>
+                    {copiesNote(composeCopies, composeSendLinkForKeyless)}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+
             <SessionMovedNotice />
             {composeError ? <p className="notice notice-error" role="alert" style={{ margin: 0 }}>
               {composeError}{composeBillingURL ? <> <a href={composeBillingURL} target="_blank" rel="noopener noreferrer">Open billing</a></> : null}
@@ -102,10 +125,10 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                 <span>{composeEncryptBlocked}</span>
                 {/* A new tab: this window holds the message, and attachments live nowhere else. */}
                 <a href="/settings/account?tab=mail" target="_blank" rel="noopener noreferrer">Set up a key</a>
-                <button type="button" onClick={() => {
+                {composeHosted === true ? null : <button type="button" onClick={() => {
                   turnOffComposeEncrypt();
                   saveDraftRef.current?.focus();
-                }}>Turn off Encrypt</button>
+                }}>Turn off Encrypt</button>}
               </div>
             ) : null}
             {composeCloseBlocked ? (
@@ -260,7 +283,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
             />
             <footer className="compose-footer">
             <div className="compose-security" role="group" aria-label="Message security">
-                <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: "0.85rem" }}>
+                {composeHosted === true ? null : <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: "0.85rem" }}>
                   <input
                     type="checkbox"
                     checked={composeEncrypt}
@@ -271,7 +294,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                     }}
                   />
                   Encrypt
-                </label>
+                </label>}
                 <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: "0.85rem" }}>
                   <input type="checkbox" checked={composeSign} disabled={composeFromMasked === true} aria-describedby={composeFromMasked === true ? "compose-sign-masked" : undefined} onChange={(e) => {
                     composeSignOverridden.current = true;
@@ -281,7 +304,20 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                 </label>
                 {!composeSign ? <span className="ky-status">Unsigned</span> : null}
                 {composeFromMasked === true ? <span id="compose-sign-masked" className="compose-files-blocked">Mail from a masked address isn't signed: a signature would name your key.</span> : null}
-                {composeEncrypt ? (
+                {composeHosted === true ? (composeSendLinkForKeyless || (composeCopies?.readable.length ?? 0) > 0) && (
+                  <label
+                    style={{ display: "flex", alignItems: "center", gap: 4, fontSize: "0.85rem" }}
+                    title="People without an encryption key get a one-time link instead of a readable copy. The key is in the link, so anyone who can read that email can open the message."
+                  >
+                    <input
+                      type="checkbox"
+                      checked={composeSendLinkForKeyless}
+                      disabled={composeSending || composeSavingDraft}
+                      onChange={(e) => setComposeSendLinkForKeyless(e.target.checked)}
+                    />
+                    One-time link instead of a readable copy
+                  </label>
+                ) : composeEncrypt ? (
                   <label
                     style={{ display: "flex", alignItems: "center", gap: 4, fontSize: "0.85rem" }}
                     title={
