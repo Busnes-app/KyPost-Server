@@ -21,6 +21,7 @@ version.
 
 ### Fixed
 
+- **A new masked address is always in your list.** When the connection to PostgreSQL broke while KyPost made one, the address could receive mail without being listed. It now stays in the list, so you can use, pause or delete it. One that wasn't made after all shows as deleted within about a minute.
 - **Encrypted invitations, KyPulse alerts, scheduled and forwarded messages aren't lost after a database failover.** When the connection to PostgreSQL broke just as KyPost took one of them on, it was never sent. For an encrypted invitation or an alert, KyPost then even told KyCalendar or KyPulse that it had been. Now it is sent. KyPost says "already sent" only when it really handed the first one over; if it can't tell, it answers `409 not_confirmed` and doesn't send again.
 - **A message isn't left unsent after a database failover.** When the connection to PostgreSQL broke just as KyPost took a message from the outbox to send it, the message stayed there unsent and later showed as uncertain. KyPost now sends it at once, or on the next attempt after checking the sender again.
 - **No second copy after a database failover.** When PostgreSQL stored a message but the connection broke before it said so, KyPost reported a failure: a sending server delivered the message again, and a person saved a draft or scheduled a message twice. KyPost now asks the database for up to ten seconds what became of it. Message bodies were never deleted in this case.
