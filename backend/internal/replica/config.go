@@ -98,6 +98,8 @@ var PerHost = []string{
 	// Only where a replica places new bodies: every body resolves through its bodies row, so
 	// replicas that differ store differently but read alike (CONFIGURATION.md asks for one value).
 	"KYPOST_BODY_OBJECT_THRESHOLD",
+	// How many mailboxes one poller works on at once; follows the pool size below.
+	"KYPOST_WAKE_WORKERS",
 	// Process-local database pool tuning (API, daemon, and receiving size pools independently;
 	// KYPOST_DATABASE_MAX_CONN_LIFETIME cannot be disabled — startup enforces 10s..24h).
 	"KYPOST_DATABASE_URL", "KYPOST_RECEIPT_SIGNER_DATABASE_URL", "KYPOST_DATABASE_URL_FILE", "KYPOST_SYSTEM_DATABASE_URL", "KYPOST_SYSTEM_DATABASE_URL_FILE", "KYPOST_SYSTEM_DATABASE_POOL_SIZE", "KYPOST_DATABASE_POOL_SIZE", "KYPOST_DATABASE_MIN_CONNS", "KYPOST_DATABASE_MAX_CONN_LIFETIME", "PGSSLMODE", "BOOTSTRAP_ADMIN_USER", "BOOTSTRAP_ADMIN_PASS",
