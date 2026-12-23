@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
@@ -376,27 +377,41 @@ func TestSignInAgainIsKeptWithTheLogout(t *testing.T) {
 		t.Fatal(err)
 	}
 	late := phone{"late-phone", kept.secret}
+	// Paired with a QR code: on a hosted server it carries the web session's sign-in, so it is
+	// told the same. One stored without a provider is named by no logout.
+	paired, plain := phone{"paired-phone", kept.secret}, phone{"plain-phone", kept.secret}
+	add := func(p phone, dev state.NativeDevice) {
+		dev.DeviceID, dev.PushToken = p.id, ""
+		if err := store.UpsertNativeDeviceByID(dev); err != nil {
+			t.Error(err)
+		}
+		srv.userMu.Lock()
+		srv.deviceIndex[p.id] = alice.ID
+		srv.userMu.Unlock()
+	}
+	web := state.NativeDevice{Platform: "android", UserID: alice.ID, SecretHash: dev.SecretHash}
+	add(plain, state.NativeDevice{Platform: "android", UserID: alice.ID, SecretHash: dev.SecretHash, SSOSubject: "alice"})
+	signIn := deviceSSOIdentity(dev)
+	applyDeviceSSOIdentity(&web, &signIn)
 	passes := 0
 	srv.ssoSessionsEndFault = func() error {
 		if passes++; passes != 2 {
 			return nil
 		}
-		dev.DeviceID, dev.PushToken = late.id, ""
-		if err := store.UpsertNativeDeviceByID(dev); err != nil {
-			t.Error(err)
-		}
-		srv.userMu.Lock()
-		srv.deviceIndex[late.id] = alice.ID
-		srv.userMu.Unlock()
+		add(late, dev)
+		add(paired, web)
 		return errors.New("second pass fails")
 	}
 	if code := backchannelLogout(t, srv, idp, "alice", "sid-phone", orgA, "sign_in_again"); code != http.StatusServiceUnavailable || passes != 2 {
 		t.Fatalf("logout: %d after %d passes, want 503 after 2", code, passes)
 	}
-	for name, p := range map[string]phone{"ended": kept, "late": late} {
+	for name, p := range map[string]phone{"ended": kept, "late": late, "QR-paired": paired} {
 		if code, reason := phoneAnswer(t, srv, p); code != http.StatusUnauthorized || reason != "session_expired" {
 			t.Fatalf("%s phone: %d %q, want 401 session_expired", name, code, reason)
 		}
+	}
+	if code, reason := phoneAnswer(t, srv, plain); code != http.StatusOK {
+		t.Fatalf("phone without a provider: %d %q, want it left alone", code, reason)
 	}
 	if code := backchannelLogout(t, srv, idp, "alice", "sid-phone", orgA, ""); code != http.StatusOK {
 		t.Fatalf("ordinary logout: %d", code)
