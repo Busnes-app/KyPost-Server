@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -52,6 +53,9 @@ type NativePushMessage struct {
 	// Org is the account's org, for the direct FCM per-org limit; empty in single mode.
 	// It is never sent.
 	Org string
+	// account is the subscriber ID of the account the message is for, set by
+	// SendNativePushToDevices. Send names it to FCM devices.
+	account string
 	// Since marks a repeat (state.PullNotification.Since), and Keep, when set,
 	// is asked before each device and each request: false stops the fanout and
 	// leaves the rest open. Neither is sent.
@@ -632,22 +636,48 @@ type nativeSender interface {
 	Send(ctx context.Context, device state.NativeDevice, message NativePushMessage) error
 }
 
+// pushTransport is the device's explicit Transport, or the one its Platform implies (legacy).
+func pushTransport(device state.NativeDevice) string {
+	if transport := strings.ToLower(strings.TrimSpace(device.Transport)); transport != "" {
+		return transport
+	}
+	switch strings.ToLower(strings.TrimSpace(device.Platform)) {
+	case "ios", "macos":
+		return "apns"
+	default:
+		return "fcm"
+	}
+}
+
+const (
+	// subscriberField names the account a push is for, in its data.
+	subscriberField = "subscriberId"
+	// fcmMaxData is FCM's limit on a message's data, keys and values together.
+	fcmMaxData = 4096
+)
+
+// namingAccount returns data with the account it is for. Firebase can hold a push for a phone
+// that has another account by the time it arrives; the app drops one that names the wrong one.
+// data itself stays as it is, since the pull queue has it too. A push that only this would make
+// too long for FCM goes without, and is shown as one from an older server.
+func namingAccount(data map[string]string, account string) map[string]string {
+	size := len(subscriberField) + len(account)
+	for k, v := range data {
+		size += len(k) + len(v)
+	}
+	if account == "" || size > fcmMaxData {
+		return data
+	}
+	named := make(map[string]string, len(data)+1)
+	maps.Copy(named, data)
+	named[subscriberField] = account
+	return named
+}
+
 // selectSender returns the appropriate sender for a device based on its Transport
 // and Platform, or an error if no sender is available.
 func (d *NativePushDispatcher) selectSender(device state.NativeDevice) (nativeSender, error) {
-	transport := strings.ToLower(strings.TrimSpace(device.Transport))
-
-	// If transport is explicit, use it; otherwise derive from platform (legacy).
-	if transport == "" {
-		switch strings.ToLower(strings.TrimSpace(device.Platform)) {
-		case "ios", "macos":
-			transport = "apns"
-		default:
-			transport = "fcm"
-		}
-	}
-
-	switch transport {
+	switch transport := pushTransport(device); transport {
 	case "unifiedpush":
 		return d.unifiedPushSender, nil
 	case "apns":
@@ -673,6 +703,11 @@ func (d *NativePushDispatcher) Send(ctx context.Context, device state.NativeDevi
 	sender, err := d.selectSender(device)
 	if err != nil {
 		return err
+	}
+	// Only here: UnifiedPush encrypts to the keys of one registration, so a phone that has
+	// another account by then can't read the message, and Apple's apps don't look.
+	if pushTransport(device) == "fcm" {
+		message.Data = namingAccount(message.Data, message.account)
 	}
 	return sender.Send(ctx, device, message)
 }
