@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -209,6 +211,46 @@ func TestHostedLookupOnADomainNotVerified(t *testing.T) {
 	refusedLookup(t, fx, "an unknown address there", "nobody@example.test")
 }
 
+// A retired domain is served elsewhere: its new host's key counts, whatever the ledger
+// still has of its addresses. A domain set that can't be read is no answer.
+func TestLookupOnARetiredDomain(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	s := fx.srv
+	issuer := must1(s.nativeDomains.ReadSet()).Issuer
+	b := hostedAddress(fx, fx.b.User, "")
+	const moved = "moved@old.test"
+	check(fx, ssotest.DamageAuthority(s.configDir, "INSERT INTO addresses(address, mailbox, kind, state, generation) VALUES(?, ?, 'alias', 'disabled', 1)", moved, fx.b.ID))
+	id := must1(pgpmailtest.GenerateIdentity("moved", moved))
+	info := must1(pgpmail.InspectPublicKey(id.ArmoredPublicKey))
+	must1(must1(s.userContactsStore(fx.a.ID)).Upsert(contacts.Contact{FormattedName: "Moved", Emails: []contacts.ContactValue{{Value: moved}}, PGPKey: info.ArmoredPublicKey, PGPKeyFingerprint: info.Fingerprint, PGPKeyVerified: true}))
+	ask := func(want bool, why string) {
+		t.Helper()
+		for _, endpoint := range []string{"check", "resolve"} {
+			if got := askRecipientFromApp(t, s, fx.a.ID, endpoint, moved); (got.HasKey || got.Usable) != want {
+				t.Errorf("%s, %s: %+v", why, endpoint, got)
+			}
+		}
+	}
+	must1(s.nativeDomains.ConfigureDomain(t.Context(), "old.test", issuer))
+	if none, err := s.keyless(t.Context(), moved); err != nil || !none {
+		t.Fatalf("before: %t %v", none, err)
+	}
+	check(fx, s.nativeDomains.RetireDomain(t.Context(), "old.test", s.stateDir, filepath.Join(config.SecretDir(), "native-relay.key")))
+	ask(true, "retired")
+	if none, err := s.keyless(t.Context(), b); err != nil || !none {
+		t.Errorf("an address here without a key: %t %v", none, err)
+	}
+	unreadable := t.TempDir()
+	check(fx, vol.OpenDocument(filepath.Join(unreadable, sso.NativeDomainsFile)).Write([]byte("{")))
+	s.nativeDomains = sso.NewNativeDomainStore(unreadable)
+	if none, err := s.keyless(t.Context(), moved); err == nil {
+		t.Errorf("an unreadable domain set: %t", none)
+	}
+	if s.recipientKeysHealth(t.Context()) == nil {
+		t.Error("the monitor isn't told")
+	}
+}
+
 // The mail domains and the ledger are one reading: a change in between answers 503.
 func TestHostedLookupWhileADomainChanges(t *testing.T) {
 	fx, _ := newOrgFixture(t)
@@ -343,6 +385,7 @@ func TestUnreadableKeysAreLoggedOnceAMinute(t *testing.T) {
 	s := fx.srv
 	now := time.Now()
 	s.keyErrorLog.now = func() time.Time { return now }
+	s.keyErrorLogAccount.now = s.keyErrorLog.now
 	b, extra := hostedAddress(fx, fx.b.User, ""), hostedAddress(fx, fx.b.User, fx.b.extra)
 	check(fx, vol.OpenDocument(s.userSettingsPath(fx.b.ID)).Write([]byte("maskedAddresses: {")))
 	ask := func(asker orgMember, address string) int {
@@ -369,6 +412,24 @@ func TestUnreadableKeysAreLoggedOnceAMinute(t *testing.T) {
 	now = now.Add(61 * time.Second)
 	if ask(fx.a, b) != 1 {
 		t.Error("nothing is logged a minute later")
+	}
+	// Invented addresses on a domain that isn't verified: a few lines, however many are asked.
+	must1(s.nativeDomains.ConfigureDomain(t.Context(), "custom.test", must1(s.nativeDomains.ReadSet()).Issuer))
+	now = now.Add(5 * time.Minute)
+	lines := 0
+	for i := range 30 {
+		lines += ask(fx.a, fmt.Sprintf("invented%d@custom.test", i))
+	}
+	if lines != 5 {
+		t.Errorf("%d lines for 30 addresses of one account", lines)
+	}
+	check(fx, s.globalStore.SetSetting(recipientKeysUnreadSetting, "0"))
+	s.keysUnreadMarked.Store(0)
+	if ask(fx.a, "another@custom.test") != 0 || s.recipientKeysHealth(t.Context()) == nil {
+		t.Error("past the budget the monitor isn't told")
+	}
+	if ask(fx.other, b) != 1 {
+		t.Error("one account's failures hide another's")
 	}
 }
 

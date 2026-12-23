@@ -1680,7 +1680,8 @@ or its account is deactivated or has no key yet. Everything else is `503` for th
 request, never "no key", and a client must then send nothing. That covers a failed read,
 a state the ledger never holds on purpose (an address in use without a mailbox, storage,
 account or user record), a mail domain that is configured but not verified, and a change
-to the domains during the lookup. The log has one line a minute per account and address.
+to the domains during the lookup. The log has one line a minute per
+account and address, and at most five a minute per account.
 
 New hosted addresses are limited per member (200 a rolling day) and per organisation; past
 that the answer is `429 {"code":"key_lookup_limit"}`. After 50 addresses without a key,

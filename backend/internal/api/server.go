@@ -277,8 +277,9 @@ type Server struct {
 	accountWriteLimiter *keyedLimiter
 	// keysUnreadMarked is when this process last stored the recipient key alert.
 	keysUnreadMarked atomic.Int64
-	// keyErrorLog spaces the log lines about recipient keys that can't be read.
-	keyErrorLog *keyedLimiter
+	// keyErrorLogAccount and keyErrorLog space the log lines about recipient keys that can't
+	// be read: per account, and per account and address.
+	keyErrorLogAccount, keyErrorLog *keyedLimiter
 	// peopleLimiter meters GET /api/suite/people per account (autocomplete).
 	peopleLimiter *keyedLimiter
 	// kydriveLimiter meters every /api/kydrive route per account.
@@ -651,6 +652,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		forwardConfirmLimiter:    newKeyedLimiter(10, 0.5),
 		sesLimiter:               newKeyedLimiter(sesRateBurst, sesRateRefillPerSec),
 		accountWriteLimiter:      newKeyedLimiter(accountWriteBurst, accountWriteRefillPerSec),
+		keyErrorLogAccount:       newKeyedLimiter(5, 5.0/60),
 		keyErrorLog:              newKeyedLimiter(1, 1.0/60),
 		peopleLimiter:            newKeyedLimiter(30, 2),
 		kydriveLimiter:           newKeyedLimiter(kydriveBurst, kydriveRefillPerSec),
