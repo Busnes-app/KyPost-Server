@@ -678,7 +678,11 @@ numbers to the log and changes nothing. `on` seals them in place.
   half its interval. Each replacement is one transaction, made only if the bytes are still the
   ones that were read. A stopped pass goes on from its cursor.
 - **One bad copy never stops the rest:** whatever is wrong with a single copy is counted and the
-  pass goes on. Only an error that can go away by itself, such as an outage, holds it.
+  pass goes on. A copy moved meanwhile is read where it is now. One that can't be encrypted, or is
+  listed but can't be found, is tried in three ticks first; the log then says why (`kind`). Only
+  an error that can go away by itself, such as an outage, holds the pass longer.
+- **Changing the setting** forgets the counts and starts again from the first message, but first
+  finishes what a stopped pass still owed. `off` leaves that until the next `count` or `on`.
 - **Key change:** if the account's key changes while a tick runs, that tick stops there; the next
   goes on with the new key, as mail that arrives then does.
 - **Way back:** the readable original is kept as a deleted body for 30 days. A small one, which

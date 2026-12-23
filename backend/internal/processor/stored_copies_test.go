@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol/objecttest"
@@ -485,9 +487,9 @@ func TestOneStoredCopyNeverStopsTheOthers(t *testing.T) {
 		want      storedCopyCounts
 	}{
 		"larger than a limit lowered since": {raw: mailmsg.ErrMessageTooLarge, passes: 1, want: storedCopyCounts{Readable: 2, Sealed: 2, NoRoom: 1}},
-		"listed but not there":              {raw: imapadapter.ErrMessageNotFound, passes: 2, want: storedCopyCounts{Readable: 2, Sealed: 2, Lost: 1}},
-		"can't be encrypted":                {seal: errSealFailed, passes: 1, want: storedCopyCounts{Readable: 3, Sealed: 2, Kept: 1}},
-		"no plausible size":                 {seal: mailbox.ErrSealedSize, passes: 1, want: storedCopyCounts{Readable: 3, Sealed: 2, Kept: 1}},
+		"live but never there":              {raw: imapadapter.ErrMessageNotFound, passes: storedCopyTries, want: storedCopyCounts{Readable: 2, Sealed: 2, Lost: 1}},
+		"can't be encrypted":                {seal: sealError{errors.New("bad")}, passes: storedCopyTries, want: storedCopyCounts{Readable: 3, Sealed: 2, Kept: 1}},
+		"no plausible size":                 {seal: mailbox.ErrSealedSize, passes: storedCopyTries, want: storedCopyCounts{Readable: 3, Sealed: 2, Kept: 1}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newCopiesFixture(t, true)
@@ -506,7 +508,13 @@ func TestOneStoredCopyNeverStopsTheOthers(t *testing.T) {
 					return nil
 				},
 			}
-			for range tc.passes {
+			for n := range tc.passes {
+				if n > 0 { // held up, and nothing counted, until the last try
+					f.sealed(t, "held up")
+					if c := f.counts(t); c != (storedCopyCounts{}) {
+						t.Fatalf("counted after %d tries: %+v", n, c)
+					}
+				}
 				f.pass(t)
 			}
 			f.sealed(t, "after the pass", "draft", "archived")
@@ -515,6 +523,52 @@ func TestOneStoredCopyNeverStopsTheOthers(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("encrypted at the second try", func(t *testing.T) {
+		f := newCopiesFixture(t, true)
+		fails := 1
+		f.uc.mail = &hookedCopies{Client: f.client, seal: func([]byte) error {
+			if fails--; fails >= 0 {
+				return sealError{errors.New("for now")}
+			}
+			return nil
+		}}
+		f.pass(t)
+		f.pass(t)
+		f.sealed(t, "second try", "sent", "draft", "archived")
+	})
+
+	// Moved between the listing and each read, it is still found and sealed in the same pass.
+	t.Run("moved twice", func(t *testing.T) {
+		f := newCopiesFixture(t, true)
+		way := [][2]string{{"Sent", "Archive"}, {"Archive", "INBOX"}}
+		f.uc.mail = &hookedCopies{Client: f.client, raw: func(id int) error {
+			if int64(id) == f.ids["sent"] && len(way) > 0 {
+				f.move(t, "sent", way[0][0], way[0][1])
+				way = way[1:]
+			}
+			return nil
+		}}
+		f.pass(t)
+		f.sealed(t, "after the pass", "sent", "draft", "archived")
+		if c := f.counts(t); c != (storedCopyCounts{Readable: 3, Sealed: 3}) {
+			t.Fatalf("counts %+v", c)
+		}
+	})
+	t.Run("deleted since listed", func(t *testing.T) {
+		f := newCopiesFixture(t, true)
+		f.uc.mail = &hookedCopies{Client: f.client, raw: func(id int) error {
+			if int64(id) == f.ids["sent"] {
+				return f.store.Delete(t.Context(), "Sent", int64(id))
+			}
+			return nil
+		}}
+		f.pass(t)
+		f.sealed(t, "after the pass", "draft", "archived")
+		if c := f.counts(t); c != (storedCopyCounts{Readable: 2, Sealed: 2}) {
+			t.Fatalf("counts %+v", c)
+		}
+	})
 
 	t.Run("an outage", func(t *testing.T) {
 		f := newCopiesFixture(t, true)
@@ -546,6 +600,56 @@ func TestOneStoredCopyNeverStopsTheOthers(t *testing.T) {
 		f.pass(t)
 		f.sealed(t, "after the pass", "draft", "archived")
 	})
+}
+
+// A pass that stops right after replacing a copy owes the removal of its old subject. The next
+// pass does it whatever mode it runs in, and also after a time with the pass off.
+func TestStoredCopiesFinishWhatAStoppedPassOwes(t *testing.T) {
+	for name, modes := range map[string][]string{
+		"on":             {config.StoredCopiesOn},
+		"count":          {config.StoredCopiesCount},
+		"off, then on":   {config.StoredCopiesOff, config.StoredCopiesOn},
+		"count, then on": {config.StoredCopiesCount, config.StoredCopiesOn},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCopiesFixture(t, true)
+			if err := f.uc.store.AddDecision(state.Decision{MessageID: strconv.FormatInt(f.ids["sent"], 10), Subject: "the old subject", Status: "x", AtUTC: "2026-12-01T00:00:00Z"}); err != nil {
+				t.Fatal(err)
+			}
+			named := func() bool {
+				t.Helper()
+				ds, err := f.uc.store.DecisionsStrict(10)
+				if err != nil || len(ds) != 1 {
+					t.Fatal(ds, err)
+				}
+				return ds[0].Subject != ""
+			}
+			stopped := errors.New("stopped")
+			f.uc.mail = &hookedCopies{Client: f.client, replace: func(next func() error) error {
+				if err := next(); err != nil {
+					t.Error(err)
+				}
+				return stopped
+			}}
+			if _, err := f.p.sealStoredCopies(t.Context(), f.uc, f.cache); !errors.Is(err, stopped) {
+				t.Fatal(err)
+			}
+			f.uc.mail = f.client
+			if !named() {
+				t.Fatal("nothing owed: the test shows nothing")
+			}
+			for _, mode := range modes {
+				f.p.SetStoredCopies(mode)
+				f.pass(t)
+				if mode != config.StoredCopiesOff && named() {
+					t.Fatalf("mode %s left the old subject", mode)
+				}
+			}
+			if last := modes[len(modes)-1]; last == config.StoredCopiesOn {
+				f.sealed(t, "in the end", "sent", "draft", "archived")
+			}
+		})
+	}
 }
 
 // What happens to a message while it is being sealed wins, and a pass that stops at any step
