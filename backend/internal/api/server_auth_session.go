@@ -520,6 +520,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if u.Paused { // only somebody with the right password is told
+		writePaused(w)
+		return
+	}
 
 	// Second-factor users must clear a challenge before a session exists. No
 	// cookie is set here; the client receives a challenge id plus the methods it
@@ -638,10 +642,10 @@ func (s *Server) handleCaptchaConfig(w http.ResponseWriter, r *http.Request) {
 // no CORS headers, so a cross-origin page can trigger this GET but never read
 // the token; possession of the session cookie remains the only way to obtain it.
 func (s *Server) handleCSRFToken(w http.ResponseWriter, r *http.Request) {
-	if _, ok, err := s.currentUser(r); err != nil {
-		writeUnavailable(w)
+	if _, ok, err := s.currentUser(r); err != nil && !errors.Is(err, errPaused) { // paused: for signing out (withAuth)
+		writeSessionError(w, err)
 		return
-	} else if !ok {
+	} else if err == nil && !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
@@ -1070,8 +1074,19 @@ func (s *Server) revokeUserSessions(userID, keepToken string) error {
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	var detail meDetail
 	ac, ok, err := s.currentUser(r.WithContext(withMeDetail(r.Context(), &detail)))
+	if errors.Is(err, errPaused) {
+		// The page names the session when it signs out (postSignOut).
+		answer := pausedAnswer()
+		if token := currentSessionToken(r); token != "" {
+			if sess, _, live := s.sessionOf(r); live {
+				answer["userId"], answer["sessionMark"] = sess.UserID, sessionMark(token)
+			}
+		}
+		writeJSON(w, http.StatusForbidden, answer)
+		return
+	}
 	if err != nil {
-		writeUnavailable(w)
+		writeSessionError(w, err)
 		return
 	}
 	if !ok {
@@ -1338,8 +1353,15 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ac, ok, err := s.currentUser(r)
+		// A paused person reaches nothing but the way out: signing out must work on a shared
+		// computer whatever else is refused.
+		if errors.Is(err, errPaused) && r.URL.Path == "/api/auth/logout" {
+			if sess, _, live := s.sessionOf(r); live {
+				ac, ok, err = AuthContext{UserID: sess.UserID, SessionCSRFToken: sess.CSRFToken}, true, nil
+			}
+		}
 		if err != nil {
-			writeUnavailable(w)
+			writeSessionError(w, err)
 			return
 		}
 		if !ok {
@@ -1640,7 +1662,8 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 	// Only a definite refusal ends the session (accountStanding); a temporary
 	// one is 503, and the session stays.
 	temporary, standing := s.accountStanding(u, sess.SSO.Subject != "", orgErr, restoreErr)
-	over := uErr != nil || ssoStale || standing != nil && !temporary
+	// A pause (errPaused) is definite too, but it ends nothing.
+	over := uErr != nil || ssoStale || standing != nil && !temporary && !errors.Is(standing, errPaused)
 	// A session from before a role change or deactivation is over, deleted or not,
 	// whatever is temporarily unknown.
 	stale := uErr == nil && sess.CredentialGeneration != u.CredentialGeneration

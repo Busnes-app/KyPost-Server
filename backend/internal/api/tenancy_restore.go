@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/kypost-server/backend/internal/backup"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
@@ -186,8 +188,29 @@ func (s *Server) restoreReleaseRefusal(ctx context.Context) (string, error) {
 		return why, nil
 	}
 	read, err := tenancy.RestoreRead(ctx, s.tenancy, epoch)
-	if err != nil || read {
+	if err != nil {
 		return "", err
 	}
-	return why, nil
+	if !read {
+		return why, nil
+	}
+	return s.restoredLeft(ctx)
+}
+
+// restoredLeft reads the fences from the data itself: a marker written by hand, or by an
+// older command, does not release what it did not fence. A missing or unusable marker is
+// P3's to refuse, with its reasons. SQLite multi installs exist only in tests.
+func (s *Server) restoredLeft(ctx context.Context) (string, error) {
+	if !dbbackend.Postgres() {
+		return "", nil
+	}
+	q, _ := s.ssoLifecycle.CheckNativeRestoreQualification(s.stateDir)
+	if q.CreatedAt.IsZero() {
+		return "", nil
+	}
+	left, err := backup.RestoredLeft(ctx, q.CreatedAt)
+	if err != nil || len(left) == 0 {
+		return "", err
+	}
+	return "P3: " + strings.Join(left, "; ") + ": stop every KyPost process and repeat fence-restored-database", nil
 }

@@ -19,6 +19,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/sendas"
 	"github.com/Busnes-app/kypost-server/backend/internal/sesfeedback"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -56,7 +57,9 @@ func (fx *orgFixture) staffCall(staff users.User, method, path, body, org string
 // staffCallGrant is staffCall with the write's grant shaped by grant first.
 func (fx *orgFixture) staffCallGrant(staff users.User, method, path, body, org string, grant func(*ssoStepUp)) *httptest.ResponseRecorder {
 	fx.t.Helper()
-	sess := Session{UserID: staff.ID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), CSRFToken: "staff-csrf", SSOKySignOn: true}
+	sess := Session{UserID: staff.ID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), CSRFToken: "staff-csrf", SSOKySignOn: true, SSOAppAdmin: true}
+	settings := fx.srv.ssoStore.Load()
+	sess.SSO = sso.SessionIdentity{Issuer: settings.IssuerURL, ClientID: settings.ClientID, Subject: staff.SSOSub, IssuedAt: sess.IssuedAt}
 	if fx.srv.shared != nil {
 		ctx := context.Background()
 		_ = fx.srv.dropSession(ctx, staffToken)

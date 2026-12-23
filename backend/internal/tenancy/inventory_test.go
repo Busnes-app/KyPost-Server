@@ -2,12 +2,18 @@ package tenancy
 
 import (
 	"database/sql"
+	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -16,7 +22,7 @@ import (
 	_ "github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	_ "github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	_ "github.com/Busnes-app/kypost-server/backend/internal/sso"
-	_ "github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
 )
 
@@ -112,7 +118,7 @@ var fileClass = map[string]string{
 	"imap-config.json": absent, "tuning.md": derived, "carddav-auth.json": derived, "carddav-client.json": derived,
 	"contacts.json": derived, "groups.json": derived, "rules.json": derived, "send_as_aliases.json": derived,
 	"pgp-discovery.json": derived, "pgp-discovery-suppressions.json": derived,
-	"kycalendar-invitations.json": derived, "kycalendar-flags.json": derived, "kycalendar-deferred.json": derived, "incoming-encryption.json": derived,
+	"kycalendar-invitations.json": derived, "kycalendar-flags.json": derived, "kycalendar-deferred.json": derived, "incoming-encryption.json": derived, "sealed-backlog-*.json": derived,
 	// Per mailbox.
 	"mailcache.json": derived, "native-mailbox.json": derived, "outbox-idle": derived,
 	// Owner-keyed records in install directories.
@@ -147,17 +153,126 @@ var notStores = map[string]string{
 	"%s.%x.lock": "a lock name pattern", "snap-%d.db": "a snapshot scratch name",
 }
 
+// notStoreNames are the other names that the code joins into a path ("*" stands for an ID or
+// other part known only at runtime): directories, and files that are no document. A name that is
+// only an ID and an ending is listed with its source file.
+var notStoreNames = strings.Fields(`
+ account backup-scratch bulk cgroup complaints config data dnsbl fs incoming-key keys kypost-backup-scratch mail mailbox
+ mailboxes objects private receiving secret state sys users
+ .native-prepare-* .listing .quota .well-known index.html installer-setup jwks.json memory.max model.safetensors
+ mx-feedback-smtp.sock mx-smtp.sock receiver.sock outbox-idle.lock outbox-idle.tmp quota-* quota-*.lock slot-*
+ b-* snap-*.db native-provisioning.json.v2-migrated sso-lifecycle.json.v2-migrated state.json.migrated
+ pgpmail/pickup.go:*.json receipt/keys.go:*.key fsutil/lock.go:*.lock sso/ssotest/authority.go:*.lock sso/native_migrate.go:*.v1-migrated
+`)
+
+// builtNames are the names, or segments of one, that the sources join into a path or build
+// around an ID. A name no literal gives a clue to comes out as "*" and is left out.
+func builtNames(t *testing.T, sources map[string]string) (names, metaKeys map[string]bool) {
+	t.Helper()
+	names, metaKeys = map[string]bool{}, map[string]bool{}
+	consts, files := map[string]string{}, map[string]*ast.File{}
+	scoped := func(file, name string) string {
+		if ast.IsExported(name) {
+			return name
+		}
+		return filepath.Dir(file) + "." + name
+	}
+	for name, src := range sources {
+		f, err := parser.ParseFile(token.NewFileSet(), name, src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[name] = f
+		ast.Inspect(f, func(n ast.Node) bool {
+			if v, ok := n.(*ast.ValueSpec); ok {
+				for i, value := range v.Values {
+					if l, ok := value.(*ast.BasicLit); ok && l.Kind == token.STRING {
+						s, _ := strconv.Unquote(l.Value)
+						consts[scoped(name, v.Names[i].Name)] = s
+						if filepath.Base(filepath.Dir(name)) == "state" && metaConst.MatchString(v.Names[i].Name) {
+							metaKeys[s] = true
+						}
+					}
+				}
+			}
+			return true
+		})
+	}
+	var file string // the one that text reads
+	var text func(ast.Expr) string
+	text = func(e ast.Expr) string {
+		switch e := e.(type) {
+		case *ast.BasicLit:
+			if s, err := strconv.Unquote(e.Value); err == nil && e.Kind == token.STRING {
+				return s
+			}
+		case *ast.Ident:
+			if s, ok := consts[scoped(file, e.Name)]; ok {
+				return s
+			}
+		case *ast.SelectorExpr:
+			return text(e.Sel)
+		case *ast.CallExpr:
+			if types.ExprString(e.Fun) == "fmt.Sprintf" {
+				return formatVerb.ReplaceAllString(text(e.Args[0]), "*")
+			}
+		case *ast.BinaryExpr:
+			if e.Op == token.ADD {
+				return strings.ReplaceAll(text(e.X)+text(e.Y), "**", "*")
+			}
+		}
+		return "*"
+	}
+	// key is the argument of each function that reads or writes one meta key.
+	key := map[string]int{"setMeta": 1, "metaString": 1, "Setting": 0, "SetSetting": 0, "DeleteSetting": 0, "get": 0, "set": 0, "metaGet": 0, "metaSet": 0, "setUpdateNotified": 0, "Set": 0}
+	for name, f := range files {
+		file = name
+		add := func(s string) {
+			for part := range strings.SplitSeq(s, "/") {
+				if strings.HasPrefix(part, "*.") {
+					part = strings.TrimPrefix(filepath.ToSlash(file), "../") + ":" + part
+				}
+				if part != "" && part != "*" {
+					names[part] = true
+				}
+			}
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.CallExpr:
+				called := types.ExprString(n.Fun)
+				called = called[strings.LastIndex(called, ".")+1:]
+				if i, ok := key[called]; ok && i < len(n.Args) && metaUsers.MatchString(filepath.ToSlash(file)) && metaKey.MatchString(text(n.Args[i])) &&
+					(called != "Set" || filepath.Base(filepath.Dir(file)) == "backup") {
+					metaKeys[text(n.Args[i])] = true
+				}
+				if fun, ok := n.Fun.(*ast.SelectorExpr); ok && fun.Sel.Name == "Join" && slices.Contains([]string{"filepath", "path"}, types.ExprString(fun.X)) {
+					for _, arg := range n.Args {
+						add(text(arg))
+					}
+				}
+			case *ast.BinaryExpr:
+				if s := text(n); fileEnding.MatchString(s) && !strings.ContainsAny(s, " :") {
+					add(s)
+				}
+			}
+			return true
+		})
+	}
+	return names, metaKeys
+}
+
 // fileName is a quoted file-like literal; extras are store names without an extension.
 var (
 	fileName = regexp.MustCompile(`"([A-Za-z0-9_.<>*%-]*\.(?:json|yaml|yml|key|env|txt|pem|conf|repo|db|md|lock|id))"`)
-	extras   = []string{"contact-photos", "quota-", "outbox-idle", "pickup", "imports", "mfa-clear-all.done", "mfa-clear-all.progress", "backups", "push_relay_key", "apns_relay_key", "recovery.pub", "recovery-pin.generation", "receipt-signer"}
-	ddlTable = regexp.MustCompile(`(?i)CREATE TABLE (?:IF NOT EXISTS )?(?:(?:kypost_catalog|kypost_receipt)\.)?([a-z_]+)`)
+	// fileEnding is how a built name ends.
+	fileEnding = regexp.MustCompile(`\.(?:json|yaml|yml|key|env|txt|pem|conf|repo|db|md|lock|id)$`)
+	formatVerb = regexp.MustCompile(`%[-+#0-9.]*[a-z]`)
+	extras     = []string{"contact-photos", "quota-", "outbox-idle", "pickup", "imports", "mfa-clear-all.done", "mfa-clear-all.progress", "backups", "push_relay_key", "apns_relay_key", "recovery.pub", "recovery-pin.generation", "receipt-signer"}
+	ddlTable   = regexp.MustCompile(`(?i)CREATE TABLE (?:IF NOT EXISTS )?(?:(?:kypost_catalog|kypost_receipt)\.)?([a-z_]+)`)
 )
 
-// TestEveryStoreIsClassified fails on a table of any store kind, or a file name the code
-// spells, that has no class, and on a class nothing names any more. A new store kind must
-// be registered here and classified.
-func TestEveryStoreIsClassified(t *testing.T) {
+func serverSources() map[string]string {
 	sources := map[string]string{}
 	_ = filepath.WalkDir("..", func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
@@ -167,7 +282,78 @@ func TestEveryStoreIsClassified(t *testing.T) {
 		sources[p] = string(b)
 		return err
 	})
+	return sources
+}
 
+var (
+	metaUsers = regexp.MustCompile(`/(?:state|api|app|backup|replica|processor|dbbackend)/`)
+	metaKey   = regexp.MustCompile(`^[a-z][a-z_]*$`)
+	metaConst = regexp.MustCompile(`^[mM]eta[A-Z]`)
+	metaSQL   = regexp.MustCompile(`meta(?: WHERE key ?= ?|\(key, ?value\) (?:VALUES ?\(|SELECT ))'([a-z_]+)'`)
+)
+
+// TestEveryMetaKeyIsDecidedForARestore fails on a key that the code reads or writes and
+// state.RestoredMeta lacks, and on one that a restore treats otherwise than it says.
+func TestEveryMetaKeyIsDecidedForARestore(t *testing.T) {
+	sources := serverSources()
+	_, keys := builtNames(t, sources)
+	for file, src := range sources {
+		if metaUsers.MatchString(filepath.ToSlash(file)) {
+			for _, m := range metaSQL.FindAllStringSubmatch(src, -1) {
+				keys[m[1]] = true
+			}
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(keys)) {
+		if state.RestoredMeta[key] == "" && !state.BackupSetting(key) {
+			t.Errorf("the code uses the meta key %q, which state.RestoredMeta lacks", key)
+		}
+	}
+	if len(keys) < 30 {
+		t.Errorf("only %d meta keys found: this test no longer reads the code", len(keys))
+	}
+
+	path := filepath.Join(t.TempDir(), "state.db")
+	kind, _ := dbbackend.KindOf("state.db")
+	if err := kind.CreateSQLite(path); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	before := func(key string) string {
+		return map[string]string{"tenancy_mode": "multi", "external_cell_restore_until": "1"}[key]
+	}
+	for key := range state.RestoredMeta {
+		if _, err := db.Exec(`INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, before(key)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := state.FenceRestored(t.Context(), db, true); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range state.RestoredMeta {
+		did, after := "kept", ""
+		if err := db.QueryRow(`SELECT value FROM meta WHERE key=?`, key).Scan(&after); errors.Is(err, sql.ErrNoRows) {
+			did = "ended"
+		} else if err != nil {
+			t.Fatal(err)
+		} else if after != before(key) {
+			did = "renewed"
+		}
+		if did != want {
+			t.Errorf("%s: a restore leaves it %s, state.RestoredMeta says %s", key, did, want)
+		}
+	}
+}
+
+// TestEveryStoreIsClassified fails on a table of any store kind, or a file name the code
+// spells, that has no class, and on a class nothing names any more. A new store kind must
+// be registered here and classified.
+func TestEveryStoreIsClassified(t *testing.T) {
+	sources := serverSources()
 	registrations := 0
 	for _, src := range sources {
 		registrations += strings.Count(src, "dbbackend.Register(")
@@ -222,9 +408,17 @@ func TestEveryStoreIsClassified(t *testing.T) {
 			}
 		}
 	}
+	built, _ := builtNames(t, sources)
+	maps.Copy(named, built)
+	for _, n := range notStoreNames {
+		if !built[n] {
+			t.Errorf("notStoreNames lists %s, which nothing joins into a path", n)
+		}
+	}
 	for _, n := range slices.Sorted(maps.Keys(named)) {
 		_, store := fileClass[n]
 		_, skip := notStores[n]
+		skip = skip || slices.Contains(notStoreNames, n)
 		switch {
 		case store && skip:
 			t.Errorf("%s is both a store and not one", n)

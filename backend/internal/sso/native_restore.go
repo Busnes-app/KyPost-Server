@@ -48,39 +48,58 @@ func (s *LifecycleStore) FenceRestoredNativeTokens(stateRoot string, accounts []
 		if _, err := s.ValidateNativeSnapshot(stateRoot, accounts); err != nil {
 			return err
 		}
-		f, err := w.Lifecycle()
-		if err != nil {
-			return err
-		}
-		// Every published ledger account, including one users.json does not
-		// list: allocation can publish its reserved subject later.
-		ledger, _, err := s.loadNativeLedger(true)
-		if err != nil {
-			return err
-		}
-		// Include every timestamp the verifier could have admitted before this
-		// fence, including its 30-second future skew and the current second.
-		cutoff := time.Now().Unix() + 31
-		changed := false
-		for key, a := range ledger.Accounts {
-			if a.Source == "" {
-				continue
-			}
-			d, ok := f.Directory[key]
-			if !ok {
-				return ErrNativeProvisioning
-			}
-			if d.RevokedBefore < cutoff {
-				d.RevokedBefore = cutoff
-				f.Directory[key] = d
-				changed = true
-			}
-		}
-		if !changed {
-			return nil
-		}
-		return w.PutLifecycle(f)
+		return s.raiseRestoredTokenFences(w, false)
 	})
+}
+
+// FenceRestoredTokens is the same fence on a restored PostgreSQL authority that no other
+// process uses, where fence-restored-database has set the hold. It covers every person of
+// the cell: staff may have no mailbox.
+func (s *LifecycleStore) FenceRestoredTokens() error {
+	return s.update(func(w authorityWriter) error { return s.raiseRestoredTokenFences(w, true) })
+}
+
+func (s *LifecycleStore) raiseRestoredTokenFences(w authorityWriter, everyone bool) error {
+	f, err := w.Lifecycle()
+	if err != nil {
+		return err
+	}
+	// Every published ledger account, including one users.json does not
+	// list: allocation can publish its reserved subject later.
+	ledger, _, err := s.loadNativeLedger(true)
+	if err != nil {
+		return err
+	}
+	// Include every timestamp the verifier could have admitted before this
+	// fence, including its 30-second future skew and the current second.
+	cutoff := time.Now().Unix() + 31
+	changed := false
+	raise := func(key string, d DirectoryState) {
+		if d.RevokedBefore < cutoff {
+			d.RevokedBefore = cutoff
+			f.Directory[key] = d
+			changed = true
+		}
+	}
+	for key, a := range ledger.Accounts {
+		if a.Source == "" {
+			continue
+		}
+		d, ok := f.Directory[key]
+		if !ok {
+			return ErrNativeProvisioning
+		}
+		raise(key, d)
+	}
+	if everyone {
+		for key, d := range f.Directory {
+			raise(key, d)
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return w.PutLifecycle(f)
 }
 
 // ValidateNativeSnapshot checks historical local consistency, never live access.

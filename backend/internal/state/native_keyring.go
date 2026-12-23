@@ -17,7 +17,7 @@ const (
 	// continues to receive 401 device_revoked after secret verification for 100 days.
 	RevocationTombstoneTTL = 100 * 24 * time.Hour
 
-	// Retained tombstones are bounded per user and in total; the oldest go first.
+	// Retained tombstones are bounded per user and in total; the writer's own go first, then the oldest.
 	// Eviction skips tombstones flagged RowLive (the device row delete may have failed), so
 	// the caps are soft there. A tombstone with no live row has nothing left to refuse, so
 	// an evicted device only ever gets a generic 401.
@@ -68,7 +68,7 @@ func (s *Store) ConsumeNativeFlow(ctx context.Context, stateToken string, now ti
 	return f, err
 }
 
-// RevokedNativeDevice is a 100-day tombstone for a revoked native SSO device.
+// RevokedNativeDevice is a 100-day tombstone for a removed native device, signed in or paired with a QR code.
 type RevokedNativeDevice struct {
 	DeviceID   string
 	UserID     string
@@ -76,7 +76,8 @@ type RevokedNativeDevice struct {
 	RevokedAt  int64
 	ExpiresAt  int64
 	// RowLive marks a tombstone written before its device row is deleted. It stays set
-	// until ReleaseRevokedNativeDevice, and the quota never evicts it.
+	// until ReleaseRevokedNativeDevice; until then it neither lapses nor is evicted, since
+	// it is all that refuses a row whose delete failed.
 	RowLive bool
 	// SignInAgain marks a device whose sign-in ended while its person kept their access
 	// (the sign-in settings changed): the app may keep its data. A device once revoked
@@ -88,44 +89,55 @@ type RevokedNativeDevice struct {
 // transaction it prunes lapsed tombstones and evicts the oldest ones (by revoked_at) that
 // the per-user and total caps would otherwise exceed, never one flagged RowLive.
 func (s *Store) RecordRevokedNativeDevice(ctx context.Context, rec RevokedNativeDevice, now time.Time) error {
+	return s.RecordRevokedNativeDevices(ctx, []RevokedNativeDevice{rec}, now)
+}
+
+// RecordRevokedNativeDevices is RecordRevokedNativeDevice for several devices: all are
+// recorded or none.
+func (s *Store) RecordRevokedNativeDevices(ctx context.Context, recs []RevokedNativeDevice, now time.Time) error {
 	nowUnix := now.UTC().Unix()
-	if rec.RevokedAt == 0 {
-		rec.RevokedAt = nowUnix
-	}
-	if rec.ExpiresAt == 0 {
-		rec.ExpiresAt = time.Unix(rec.RevokedAt, 0).UTC().Add(RevocationTombstoneTTL).Unix()
-	}
 	perUser, total := revokedNativeCaps()
 	return s.txContext(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM revoked_native_devices WHERE expires_at <= ?`, nowUnix); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM revoked_native_devices WHERE expires_at <= ? AND row_live = 0`, nowUnix); err != nil {
 			return err
 		}
-		// Rewriting this device's own row does not grow the table, so it is never counted.
-		if err := evictOldestRevoked(ctx, tx, perUser, `user_id = ? AND device_id != ?`, rec.UserID, rec.DeviceID); err != nil {
-			return err
+		for _, rec := range recs {
+			if rec.RevokedAt == 0 {
+				rec.RevokedAt = nowUnix
+			}
+			if rec.ExpiresAt == 0 {
+				rec.ExpiresAt = time.Unix(rec.RevokedAt, 0).UTC().Add(RevocationTombstoneTTL).Unix()
+			}
+			// Rewriting this device's own row does not grow the table, so it is never counted.
+			if err := evictOldestRevoked(ctx, tx, rec.UserID, perUser, `user_id = ? AND device_id != ?`, rec.UserID, rec.DeviceID); err != nil {
+				return err
+			}
+			if err := evictOldestRevoked(ctx, tx, rec.UserID, total, `device_id != ?`, rec.DeviceID); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO revoked_native_devices(device_id, user_id, secret_hash, revoked_at, expires_at, row_live, sign_in_again)
+				 VALUES(?, ?, ?, ?, ?, ?, ?)
+				 ON CONFLICT(device_id) DO UPDATE SET
+				   user_id = excluded.user_id,
+				   secret_hash = excluded.secret_hash,
+				   revoked_at = excluded.revoked_at,
+				   expires_at = excluded.expires_at,
+				   row_live = excluded.row_live,
+				   sign_in_again = CASE WHEN revoked_native_devices.sign_in_again = 0 THEN 0 ELSE excluded.sign_in_again END`,
+				rec.DeviceID, rec.UserID, rec.SecretHash, rec.RevokedAt, rec.ExpiresAt, boolInt(rec.RowLive), boolInt(rec.SignInAgain)); err != nil {
+				return err
+			}
 		}
-		if err := evictOldestRevoked(ctx, tx, total, `device_id != ?`, rec.DeviceID); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx,
-			`INSERT INTO revoked_native_devices(device_id, user_id, secret_hash, revoked_at, expires_at, row_live, sign_in_again)
-			 VALUES(?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(device_id) DO UPDATE SET
-			   user_id = excluded.user_id,
-			   secret_hash = excluded.secret_hash,
-			   revoked_at = excluded.revoked_at,
-			   expires_at = excluded.expires_at,
-			   row_live = excluded.row_live,
-			   sign_in_again = CASE WHEN revoked_native_devices.sign_in_again = 0 THEN 0 ELSE excluded.sign_in_again END`,
-			rec.DeviceID, rec.UserID, rec.SecretHash, rec.RevokedAt, rec.ExpiresAt, boolInt(rec.RowLive), boolInt(rec.SignInAgain))
-		return err
+		return nil
 	})
 }
 
 // evictOldestRevoked deletes the oldest evictable tombstones matching where until fewer than
-// limit remain, leaving room for one insert. Tombstones flagged row_live are skipped, so when
+// limit remain, leaving room for one insert. userID's own go before anybody else's, so one
+// person's many removals never push out another's while they still have any. Tombstones flagged row_live are skipped, so when
 // only those remain the limit is exceeded rather than a protective tombstone evicted.
-func evictOldestRevoked(ctx context.Context, tx *sql.Tx, limit int, where string, args ...any) error {
+func evictOldestRevoked(ctx context.Context, tx *sql.Tx, userID string, limit int, where string, args ...any) error {
 	var n int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM revoked_native_devices WHERE `+where, args...).Scan(&n); err != nil {
 		return err
@@ -135,26 +147,47 @@ func evictOldestRevoked(ctx context.Context, tx *sql.Tx, limit int, where string
 	}
 	_, err := tx.ExecContext(ctx,
 		`DELETE FROM revoked_native_devices WHERE device_id IN (
-		   SELECT device_id FROM revoked_native_devices WHERE row_live = 0 AND (`+where+`) ORDER BY revoked_at ASC, device_id ASC LIMIT ?)`,
-		append(args, n-limit+1)...)
+		   SELECT device_id FROM revoked_native_devices WHERE row_live = 0 AND (`+where+`)
+		   ORDER BY CASE WHEN user_id = ? THEN 0 ELSE 1 END, revoked_at ASC, device_id ASC LIMIT ?)`,
+		append(args, userID, n-limit+1)...)
 	return err
 }
 
 // ReleaseRevokedNativeDevice clears RowLive once the device row is confirmed deleted,
-// making the tombstone subject to the quota.
-func (s *Store) ReleaseRevokedNativeDevice(ctx context.Context, deviceID string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE revoked_native_devices SET row_live = 0 WHERE device_id = ?`, deviceID)
+// making the tombstone subject to the quota. Only the one of that row: a tombstone written
+// since, for the same ID paired and removed again, has another secret and stays.
+func (s *Store) ReleaseRevokedNativeDevice(ctx context.Context, deviceID, secretHash string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE revoked_native_devices SET row_live = 0 WHERE device_id = ? AND secret_hash = ?`, deviceID, secretHash)
 	return err
+}
+
+// RowLiveRevokedNativeDevices lists the tombstones whose device row may still be there.
+func (s *Store) RowLiveRevokedNativeDevices(ctx context.Context) ([]RevokedNativeDevice, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT device_id, user_id, secret_hash FROM revoked_native_devices WHERE row_live = 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RevokedNativeDevice
+	for rows.Next() {
+		var rec RevokedNativeDevice
+		if err := rows.Scan(&rec.DeviceID, &rec.UserID, &rec.SecretHash); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
 }
 
 // PruneExpiredRevokedNativeDevices deletes tombstones past their retention window, so the
 // table shrinks without waiting for another revocation.
 func (s *Store) PruneExpiredRevokedNativeDevices(ctx context.Context, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM revoked_native_devices WHERE expires_at <= ?`, now.UTC().Unix())
+	_, err := s.db.ExecContext(ctx, `DELETE FROM revoked_native_devices WHERE expires_at <= ? AND row_live = 0`, now.UTC().Unix())
 	return err
 }
 
-// GetRevokedNativeDevice returns a live (unexpired) revocation tombstone for deviceID.
+// GetRevokedNativeDevice returns deviceID's revocation tombstone while it is unexpired or
+// flagged RowLive.
 // Returns (zero, false, nil) when no live tombstone exists; returns a non-nil error on DB fault.
 func (s *Store) GetRevokedNativeDevice(ctx context.Context, deviceID string, now time.Time) (RevokedNativeDevice, bool, error) {
 	deviceID = strings.TrimSpace(deviceID)
@@ -165,7 +198,7 @@ func (s *Store) GetRevokedNativeDevice(ctx context.Context, deviceID string, now
 	var signInAgain int64
 	err := s.db.QueryRowContext(ctx,
 		`SELECT device_id, user_id, secret_hash, revoked_at, expires_at, sign_in_again
-		 FROM revoked_native_devices WHERE device_id = ? AND expires_at > ?`,
+		 FROM revoked_native_devices WHERE device_id = ? AND (expires_at > ? OR row_live = 1)`,
 		deviceID, now.UTC().Unix()).
 		Scan(&rec.DeviceID, &rec.UserID, &rec.SecretHash, &rec.RevokedAt, &rec.ExpiresAt, &signInAgain)
 	rec.SignInAgain = signInAgain != 0
