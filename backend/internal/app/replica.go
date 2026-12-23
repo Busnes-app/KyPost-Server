@@ -197,6 +197,17 @@ func runAcceptReplicaConfig(args []string, stdout io.Writer) (result error) {
 	if err := dbbackend.Check(context.Background()); err != nil {
 		return err
 	}
+	mode, _, err := config.Tenancy()
+	if err != nil {
+		return err
+	}
+	if mode == config.TenancyMulti {
+		if native, err := config.NativeMailEnabled(); err != nil {
+			return err
+		} else if !native {
+			return errors.New("KYPOST_TENANCY=multi requires KYPOST_NATIVE_MAIL=true")
+		}
+	}
 	ctx, ended, err := guardCommand(context.Background())
 	if err != nil {
 		return err
@@ -213,17 +224,6 @@ func runAcceptReplicaConfig(args []string, stdout io.Writer) (result error) {
 	}
 	if len(live) > 0 {
 		return fmt.Errorf("%d replica process(es) are running; stop every replica first (docker compose stop kypost-server), then run this again", len(live))
-	}
-	mode, _, err := config.Tenancy()
-	if err != nil {
-		return err
-	}
-	if mode == config.TenancyMulti {
-		if native, err := config.NativeMailEnabled(); err != nil {
-			return err
-		} else if !native {
-			return errors.New("KYPOST_TENANCY=multi requires KYPOST_NATIVE_MAIL=true")
-		}
 	}
 	table, err := documentTableMode(ctx, config.StateDir(), mode)
 	if err != nil {
