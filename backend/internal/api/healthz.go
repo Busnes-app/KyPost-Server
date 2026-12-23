@@ -13,9 +13,11 @@ import (
 
 const (
 	recipientKeysUnreadSetting = "recipient_keys_unread_at"
-	// recipientKeysUnreadFor is how long one failure shows: longer than the monitor needs
-	// to see it twice, and every further try of a sender renews it.
-	recipientKeysUnreadFor = 15 * time.Minute
+	// recipientKeysUnreadEvery is how often a failure is stored at most.
+	recipientKeysUnreadEvery = time.Minute
+	// recipientKeysUnreadFor is how long a stored failure shows: 15 minutes, longer than the
+	// monitor needs to see it twice, and what a later failure may have gone unstored.
+	recipientKeysUnreadFor = 15*time.Minute + recipientKeysUnreadEvery
 )
 
 var recipientKeysUnread = suitehealth.DeclareReason("state_unreadable")
@@ -28,7 +30,7 @@ func (s *Server) markRecipientKeysUnread(err error) {
 		return
 	}
 	now := time.Now().Unix()
-	if last := s.keysUnreadMarked.Load(); now-last < 60 || !s.keysUnreadMarked.CompareAndSwap(last, now) {
+	if last := s.keysUnreadMarked.Load(); now-last < int64(recipientKeysUnreadEvery/time.Second) || !s.keysUnreadMarked.CompareAndSwap(last, now) {
 		return
 	}
 	if err := s.globalStore.SetSetting(recipientKeysUnreadSetting, strconv.FormatInt(now, 10)); err != nil {

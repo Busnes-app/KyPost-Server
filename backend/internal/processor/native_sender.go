@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	webpush "github.com/SherClockHolmes/webpush-go"
 
@@ -632,22 +633,90 @@ type nativeSender interface {
 	Send(ctx context.Context, device state.NativeDevice, message NativePushMessage) error
 }
 
+// pushTransport is the device's explicit Transport, or the one its Platform implies (legacy).
+func pushTransport(device state.NativeDevice) string {
+	if transport := strings.ToLower(strings.TrimSpace(device.Transport)); transport != "" {
+		return transport
+	}
+	switch strings.ToLower(strings.TrimSpace(device.Platform)) {
+	case "ios", "macos":
+		return "apns"
+	default:
+		return "fcm"
+	}
+}
+
+const (
+	// deviceField names the paired device a push is for, in its data.
+	deviceField = "deviceId"
+	// fcmMaxData is FCM's limit on a message's data, keys and values together, in bytes.
+	fcmMaxData = 4096
+	// fcmPreviewBytes is where shortening a preview starts, and fcmMinPreviewBytes where it
+	// ends: a shorter one says nothing.
+	fcmPreviewBytes    = 512
+	fcmMinPreviewBytes = 64
+)
+
+// fcmPreviewFields are the fields a push can do without: what Content Preview adds to a new
+// mail and to a sign-in request.
+var fcmPreviewFields = []string{"sender", "senderName", "subject", "emailSubject", "title", "body", "Keywords", "userAgent"}
+
+// namingDevice returns data with the paired device it is for. Firebase can hold a push for a
+// phone that is paired with another account by the time it arrives, under another ID; the app
+// drops one that names the wrong ID, so none goes without. Not the account's own ID, which
+// would let the relay and Google link its phones. When all of it is more than FCM takes, the
+// preview is shortened, and left out if that is not enough: what remains is the push somebody
+// without previews gets. data itself stays as it is: the other devices and the pull queue have
+// it too.
+func namingDevice(data map[string]string, deviceID string) map[string]string {
+	named := make(map[string]string, len(data)+1)
+	for k, v := range data {
+		named[k] = strings.ToValidUTF8(v, "\uFFFD") // as JSON has it, or the size is wrong
+	}
+	named[deviceField] = deviceID
+	for limit := fcmPreviewBytes; fcmDataSize(named) > fcmMaxData; limit /= 2 {
+		for _, k := range fcmPreviewFields {
+			if limit < fcmMinPreviewBytes {
+				delete(named, k)
+			} else if v, ok := named[k]; ok {
+				cut := cutAtRune(v, limit)
+				if k == "Keywords" && cut != v { // whole keywords only: a part can be another one
+					cut = cut[:max(0, strings.LastIndexByte(cut, ','))]
+				}
+				named[k] = cut
+			}
+		}
+		if limit < fcmMinPreviewBytes {
+			break
+		}
+	}
+	return named
+}
+
+func fcmDataSize(data map[string]string) int {
+	size := 0
+	for k, v := range data {
+		size += len(k) + len(v)
+	}
+	return size
+}
+
+// cutAtRune is the longest start of the valid UTF-8 text s that has at most limit bytes and
+// ends with a whole character.
+func cutAtRune(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	for !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit]
+}
+
 // selectSender returns the appropriate sender for a device based on its Transport
 // and Platform, or an error if no sender is available.
 func (d *NativePushDispatcher) selectSender(device state.NativeDevice) (nativeSender, error) {
-	transport := strings.ToLower(strings.TrimSpace(device.Transport))
-
-	// If transport is explicit, use it; otherwise derive from platform (legacy).
-	if transport == "" {
-		switch strings.ToLower(strings.TrimSpace(device.Platform)) {
-		case "ios", "macos":
-			transport = "apns"
-		default:
-			transport = "fcm"
-		}
-	}
-
-	switch transport {
+	switch transport := pushTransport(device); transport {
 	case "unifiedpush":
 		return d.unifiedPushSender, nil
 	case "apns":
@@ -673,6 +742,11 @@ func (d *NativePushDispatcher) Send(ctx context.Context, device state.NativeDevi
 	sender, err := d.selectSender(device)
 	if err != nil {
 		return err
+	}
+	// Only here: UnifiedPush encrypts to the keys of one registration, so a phone that has
+	// another account by then can't read the message, and Apple's apps don't look.
+	if pushTransport(device) == "fcm" {
+		message.Data = namingDevice(message.Data, strings.TrimSpace(device.DeviceID))
 	}
 	return sender.Send(ctx, device, message)
 }

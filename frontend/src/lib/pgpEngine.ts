@@ -27,6 +27,10 @@ export type KeyInfo = {
   fingerprints: string[];
   algorithms: number[];
   encryptionAlgorithm: number;
+  /** Fingerprint of the key a message would be encrypted to now; "" when there is none. */
+  encryptionKey: string;
+  /** Fingerprints of the members this copy revokes: the primary alone stands for the whole key. */
+  revoked: string[];
 };
 
 /** One signature found in a message. keyID or fingerprint may be "" when the packet omits it. */

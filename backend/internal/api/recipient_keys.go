@@ -120,13 +120,17 @@ func (e *unreadableAddress) Error() string { return e.err.Error() }
 func (e *unreadableAddress) Unwrap() error { return e.err }
 
 // recipientKeysFailed tells the monitor of every failure, and the log at most once a
-// minute for the same account and address, since a client asks again and again.
+// minute for the same account and address, since a client asks again and again. An account
+// has a few lines a minute for all addresses together, so invented ones can't fill the log.
 func (s *Server) recipientKeysFailed(userID string, err error) {
 	s.markRecipientKeysUnread(err)
 	var at *unreadableAddress
 	address := ""
 	if errors.As(err, &at) {
 		address = at.address
+	}
+	if ok, _ := s.keyErrorLogAccount.allow(userID); !ok {
+		return
 	}
 	if ok, _ := s.keyErrorLog.allow(userID + "\x00" + address); ok {
 		s.logger.Error("recipient keys could not be read", "user_id", userID, "error", err.Error())

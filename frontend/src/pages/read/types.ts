@@ -1,4 +1,4 @@
-import type { MessageProtection, MimeAttachment } from "../../lib/mimeContent";
+import type { MessageProtection, MimeAttachment, ProtectedHeaders } from "../../lib/mimeContent";
 import type { DraftComposePayload, InboxFolder } from "../../app/types";
 
 // Shared shapes for the read view: the message record the inbox API returns,
@@ -51,6 +51,7 @@ export type InboxEmail = {
 export type DecryptedView = {
   receipt?: string;
   protection?: MessageProtection;
+  protectedHeaders?: ProtectedHeaders;
   body: string;
   /**
    * Which MIME part `body` came from, read by pgpClient off the decrypted
