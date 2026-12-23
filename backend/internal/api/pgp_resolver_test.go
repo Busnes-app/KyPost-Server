@@ -15,6 +15,9 @@ import (
 	"github.com/ProtonMail/gopenpgp/v3/crypto"
 )
 
+// notHosted is keyless for addresses on other servers.
+func notHosted(context.Context, string) (bool, error) { return false, nil }
+
 func TestResolveUsesWKDAndPinsContact(t *testing.T) {
 	allowLoopbackOutboundForTest(t)
 	id, err := pgpmailtest.GenerateIdentity("Erin", "erin@example.com")
@@ -39,7 +42,7 @@ func TestResolveUsesWKDAndPinsContact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("contacts.New: %v", err)
 	}
-	kr := &keyResolver{store: store, settings: pgpdiscovery.Settings{StoreDiscoveredKeys: true}, discover: true}
+	kr := &keyResolver{keyless: notHosted, store: store, settings: pgpdiscovery.Settings{StoreDiscoveredKeys: true}, discover: true}
 
 	got := kr.resolve(context.Background(), "erin@example.com")
 	if !got.Usable || got.Tier != tierWKD {
@@ -118,7 +121,7 @@ func TestResolveTOFUMismatchDoesNotSwitch(t *testing.T) {
 		t.Fatalf("Upsert: %v", err)
 	}
 
-	kr := &keyResolver{store: store, settings: pgpdiscovery.Settings{StoreDiscoveredKeys: true}, discover: true}
+	kr := &keyResolver{keyless: notHosted, store: store, settings: pgpdiscovery.Settings{StoreDiscoveredKeys: true}, discover: true}
 
 	got := kr.resolve(context.Background(), "alice@example.com")
 	if got.Tier != tierKeyChanged {
@@ -227,7 +230,7 @@ func TestResolvePreservesManualVerificationOnSameFingerprint(t *testing.T) {
 		t.Fatalf("Upsert: %v", err)
 	}
 
-	kr := &keyResolver{store: store, settings: pgpdiscovery.Settings{StoreDiscoveredKeys: true}, discover: true}
+	kr := &keyResolver{keyless: notHosted, store: store, settings: pgpdiscovery.Settings{StoreDiscoveredKeys: true}, discover: true}
 
 	got := kr.resolve(context.Background(), "alice@example.com")
 	if !got.Usable || got.Tier != tierWKD {
@@ -273,7 +276,7 @@ func TestResolveMarksDiscoveryCreatedOnNewContact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("contacts.New: %v", err)
 	}
-	kr := &keyResolver{store: store, settings: pgpdiscovery.Settings{StoreDiscoveredKeys: true}, discover: true}
+	kr := &keyResolver{keyless: notHosted, store: store, settings: pgpdiscovery.Settings{StoreDiscoveredKeys: true}, discover: true}
 
 	if got := kr.resolve(context.Background(), "gale@example.com"); got.Tier != tierWKD {
 		t.Fatalf("expected tierWKD, got %+v", got)
@@ -319,7 +322,7 @@ func TestResolveDoesNotMarkDiscoveryCreatedOnExistingContact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	kr := &keyResolver{store: store, settings: pgpdiscovery.Settings{StoreDiscoveredKeys: true}, discover: true}
+	kr := &keyResolver{keyless: notHosted, store: store, settings: pgpdiscovery.Settings{StoreDiscoveredKeys: true}, discover: true}
 
 	if got := kr.resolve(context.Background(), "hana@example.com"); got.Tier != tierWKD {
 		t.Fatalf("expected tierWKD, got %+v", got)
@@ -350,6 +353,7 @@ func TestResolveSkipsSuppressedAddress(t *testing.T) {
 		t.Fatalf("contacts.New: %v", err)
 	}
 	kr := &keyResolver{
+		keyless:    notHosted,
 		store:      store,
 		settings:   pgpdiscovery.Settings{StoreDiscoveredKeys: true},
 		discover:   true,
@@ -387,6 +391,7 @@ func TestResolveSuppressionDoesNotBlockManualKey(t *testing.T) {
 		t.Fatalf("Upsert: %v", err)
 	}
 	kr := &keyResolver{
+		keyless:    notHosted,
 		store:      store,
 		settings:   pgpdiscovery.Settings{StoreDiscoveredKeys: true},
 		discover:   true,

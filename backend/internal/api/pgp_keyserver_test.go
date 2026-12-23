@@ -30,7 +30,7 @@ func TestKeyserverLookupReturnsKey(t *testing.T) {
 	keyserverBaseURL = srv.URL
 	defer func() { keyserverBaseURL = old }()
 
-	armored, fp, status, err := keyserverLookup(context.Background(), "carol@example.com")
+	armored, fp, status, err := keyserverLookup(context.Background(), notHosted, "carol@example.com")
 	if err != nil {
 		t.Fatalf("keyserverLookup: %v", err)
 	}
