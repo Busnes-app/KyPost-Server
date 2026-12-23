@@ -5,8 +5,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -478,5 +481,69 @@ func TestNewConnectionsFindARestore(t *testing.T) {
 	watched, ended := starting.watch(ctx, st)
 	if watched.Err() == nil || !errors.As(ended(nil), new(restoredError)) {
 		t.Fatal("it served before the last look at the mark")
+	}
+}
+
+// A start whose database is restored after the first look opens no store and still says what
+// to do: the refusal, not the store's own error.
+func TestAStartSaysThatItsDatabaseWasRestored(t *testing.T) {
+	if !taggedBuild {
+		t.Skip("this build has no hosted mode")
+	}
+	dbbackend.RequirePostgres(t)
+	dbbackend.FreshDatabaseForTest(t)
+	root := t.TempDir()
+	// The start reads this file between its first look at the marks and its first store. As a
+	// pipe it holds the start there until the restore is done.
+	pipe := filepath.Join(root, "keys")
+	ck := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ck(syscall.Mkfifo(pipe, 0o600))
+	for key, value := range map[string]string{"CONFIG_DIR": filepath.Join(root, "config"), "STATE_DIR": filepath.Join(root, "state"), "SECRET_DIR": filepath.Join(root, "secret"), "LOG_DIR": filepath.Join(root, "log"),
+		"KYPOST_TENANCY": config.TenancyMulti, "KYPOST_STAFF_ORG_ID": "00000000-0000-0000-0000-000000000001", "KY_CELLS": "uat-1", "KYPOST_NATIVE_MAIL": "true", "KYPOST_CALENDAR_SENDING_KEYS_FILE": pipe} {
+		t.Setenv(key, value)
+	}
+	fakeBucketEnv(t)
+	ctx := t.Context()
+	st, err := state.New(config.StateDir())
+	ck(err)
+	defer st.Close()
+	g, err := checkRestored(ctx)
+	ck(err)
+	ck(g.tick(ctx, st, restoreMarkAge))
+	restore := dbbackend.BackupForTest(t)
+	ck(g.tick(ctx, st, -time.Hour))
+
+	ended := make(chan error, 1)
+	go func() { ended <- Run([]string{"--mode", "server"}) }()
+	opened := make(chan *os.File, 1)
+	go func() {
+		if f, err := os.OpenFile(pipe, os.O_WRONLY, 0); err == nil {
+			opened <- f
+		}
+	}()
+	var f *os.File
+	select {
+	case f = <-opened:
+	case err := <-ended:
+		t.Fatal("the start ended before its first store:", err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the start never read its keys")
+	}
+	restore()
+	dbbackend.Inspecting(false) // drops the catalog's handle, so the first store fails with an error of its own
+	_, err = fmt.Fprintf(f, `{"format":"kypost-sending-keys/1","cells":{"us-east-2":[{"version":1,"seed":%q,"not_after":4102444800}]}}`, base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	ck(errors.Join(err, f.Close()))
+	select {
+	case err := <-ended:
+		if !errors.As(err, new(restoredError)) {
+			t.Fatal("the start ended with:", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the start went on")
 	}
 }

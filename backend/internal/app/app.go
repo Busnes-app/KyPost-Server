@@ -177,7 +177,8 @@ func Run(args []string) (err error) {
 	// Past the release gate: every cell a multi start serves needs its masked relay region code
 	// (MH9), checked before any store opens.
 	if tmode, _, _ := config.Tenancy(); tmode == config.TenancyMulti {
-		cells, err := config.Cells(os.Getenv("KY_CELLS"))
+		var cells []string // no :=, the deferred outcome needs Run's own err
+		cells, err = config.Cells(os.Getenv("KY_CELLS"))
 		if err == nil {
 			err = tenancy.CheckRelayCodes(cells)
 		}
