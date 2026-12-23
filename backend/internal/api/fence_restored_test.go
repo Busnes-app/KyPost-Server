@@ -365,6 +365,11 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		t.Errorf("unknown table: %q %v", report.Refusals, err)
 	}
 	exec(root, "state", `DROP TABLE from_a_newer_version`)
+	exec(root, "state", `INSERT INTO meta(key,value) VALUES('tick:from_a_newer_version','1')`)
+	if report, err = database().Inspect(ctx); err != nil || !slices.Equal(report.Refusals, []string{"unknown setting tick:from_a_newer_version"}) {
+		t.Errorf("unknown setting: %q %v", report.Refusals, err)
+	}
+	exec(root, "state", `DELETE FROM meta WHERE key LIKE 'tick:%'`)
 	exec(documents, "volumes", `UPDATE doc_keys SET wrapped='damaged' WHERE org_id=?`, orgB)
 	if report, err = database().Inspect(ctx); err != nil || len(report.Refusals) != 1 || !strings.Contains(report.Refusals[0], "documents.key does not open") {
 		t.Errorf("a key that does not open: %q %v", report.Refusals, err)

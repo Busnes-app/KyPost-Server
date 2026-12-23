@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
@@ -60,6 +61,34 @@ func fenceStaged(stateDir string, fence func(*sql.Tx, tableTest) error) (err err
 		return err
 	}
 	return tx.Commit()
+}
+
+// RestoredMeta is every key of the meta table, but for those of KyPost's own backups
+// (BackupSetting), and what fence-restored-database does to it in the install's own store:
+// "ended", "renewed" or "kept". The command refuses a database with any other key, so one
+// stays listed for as long as a database may hold it.
+var RestoredMeta = map[string]string{
+	// Records of the old deployment's live processes and sign-ins.
+	"replica_config_fingerprint": "ended", "replica_volume_id": "ended", "sso_epoch": "ended", "session_revocation_seq": "ended",
+	// A pairing token names the subscriber; outside sending waits.
+	"subscriber_id": "renewed", "external_cell_restore_until": "renewed",
+	// What the install is, and settings: later changes to them are lost (RestoreReport.NotCovered).
+	"tenancy_mode": "kept", "staff_org_id": "kept", "storage_layout": "kept", "volume_stores": "kept", "json_migrated_at": "kept", "mail_source": "kept",
+	"encryption_policy": "kept", "masked_address_domains": "kept", "rate_limit_exempt_networks": "kept", "native_delivery_mode": "kept",
+	// The mark itself: the command raises it with its last step.
+	"restore_id": "kept", "restore_mark": "kept",
+	// Progress and notices. The next pass goes on from them, or finds the same work again.
+	"ai_credits_exhausted": "kept", "ai_credits_exhausted_at": "kept", "checkpoint": "kept", "checkpoint_held_since": "kept", "daemon_health": "kept",
+	"external_cell_budget_alert": "kept", "external_cell_budget_seeded": "kept", "last_cleanup_at": "kept", "last_poll_tick": "kept", "lost_bodies": "kept",
+	"ollama_update_notified_version": "kept", "server_update_notified_version": "kept", "pull_seq": "kept", "sorter_generation": "kept",
+	// The browser push keys' scope stays with the push keys; every target is removed.
+	"push_auth_scope": "kept", "push_auth_scrub_pending": "kept", "push_auth_swept_at": "kept",
+}
+
+// BackupSetting reports whether a meta key is a setting of KyPost's own backups. The backup
+// client writes some of them; a restore keeps them all, and a hosted cell has none.
+func BackupSetting(key string) bool {
+	return strings.HasPrefix(key, "kyrecovery_") || strings.HasPrefix(key, "backup_")
 }
 
 // FenceRestoredScheduledSends: the original server may already have sent what the backup

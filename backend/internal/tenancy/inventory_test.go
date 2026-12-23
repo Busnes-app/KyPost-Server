@@ -161,7 +161,7 @@ var notStoreNames = strings.Fields(`
  mailboxes objects private receiving secret state sys users
  .native-prepare-* .listing .quota .well-known index.html installer-setup jwks.json memory.max model.safetensors
  mx-feedback-smtp.sock mx-smtp.sock receiver.sock outbox-idle.lock outbox-idle.tmp quota-* quota-*.lock slot-*
- native-provisioning.json.v2-migrated sso-lifecycle.json.v2-migrated state.json.migrated
+ b-* snap-*.db native-provisioning.json.v2-migrated sso-lifecycle.json.v2-migrated state.json.migrated
  pgpmail/pickup.go:*.json receipt/keys.go:*.key fsutil/lock.go:*.lock sso/ssotest/authority.go:*.lock sso/native_migrate.go:*.v1-migrated
 `)
 
@@ -212,6 +212,10 @@ func builtNames(t *testing.T, sources map[string]string) (names, metaKeys map[st
 			}
 		case *ast.SelectorExpr:
 			return text(e.Sel)
+		case *ast.CallExpr:
+			if types.ExprString(e.Fun) == "fmt.Sprintf" {
+				return formatVerb.ReplaceAllString(text(e.Args[0]), "*")
+			}
 		case *ast.BinaryExpr:
 			if e.Op == token.ADD {
 				return strings.ReplaceAll(text(e.X)+text(e.Y), "**", "*")
@@ -263,6 +267,7 @@ var (
 	fileName = regexp.MustCompile(`"([A-Za-z0-9_.<>*%-]*\.(?:json|yaml|yml|key|env|txt|pem|conf|repo|db|md|lock|id))"`)
 	// fileEnding is how a built name ends.
 	fileEnding = regexp.MustCompile(`\.(?:json|yaml|yml|key|env|txt|pem|conf|repo|db|md|lock|id)$`)
+	formatVerb = regexp.MustCompile(`%[-+#0-9.]*[a-z]`)
 	extras     = []string{"contact-photos", "quota-", "outbox-idle", "pickup", "imports", "mfa-clear-all.done", "mfa-clear-all.progress", "backups", "push_relay_key", "apns_relay_key", "recovery.pub", "recovery-pin.generation", "receipt-signer"}
 	ddlTable   = regexp.MustCompile(`(?i)CREATE TABLE (?:IF NOT EXISTS )?(?:(?:kypost_catalog|kypost_receipt)\.)?([a-z_]+)`)
 )
@@ -280,28 +285,6 @@ func serverSources() map[string]string {
 	return sources
 }
 
-// restoredMeta is every key of state.db's meta table and what fence-restored-database does
-// to it in the install's own store: "ended", "renewed" or "kept".
-var restoredMeta = map[string]string{
-	// Records of the old deployment's live processes and sign-ins.
-	"replica_config_fingerprint": "ended", "replica_volume_id": "ended", "sso_epoch": "ended", "session_revocation_seq": "ended",
-	// A pairing token names the subscriber; outside sending waits.
-	"subscriber_id": "renewed", "external_cell_restore_until": "renewed",
-	// What the install is, and settings: later changes to them are lost (RestoreReport.NotCovered).
-	"tenancy_mode": "kept", "staff_org_id": "kept", "storage_layout": "kept", "volume_stores": "kept", "json_migrated_at": "kept", "mail_source": "kept",
-	"encryption_policy": "kept", "masked_address_domains": "kept", "rate_limit_exempt_networks": "kept", "native_delivery_mode": "kept",
-	// The mark itself: the command raises it with its last step.
-	"restore_id": "kept", "restore_mark": "kept",
-	// Progress and notices. The next pass goes on from them, or finds the same work again.
-	"ai_credits_exhausted": "kept", "ai_credits_exhausted_at": "kept", "checkpoint": "kept", "checkpoint_held_since": "kept", "daemon_health": "kept",
-	"external_cell_budget_alert": "kept", "external_cell_budget_seeded": "kept", "last_cleanup_at": "kept", "last_poll_tick": "kept", "lost_bodies": "kept",
-	"ollama_update_notified_version": "kept", "server_update_notified_version": "kept", "pull_seq": "kept", "sorter_generation": "kept",
-	// The browser push keys' scope stays with the push keys; every target is removed.
-	"push_auth_scope": "kept", "push_auth_scrub_pending": "kept", "push_auth_swept_at": "kept",
-	// KyPost's own backups, which a hosted cell does not have.
-	"backup_bulk_last": "kept", "backup_last_attempt": "kept", "kyrecovery_key_id": "kept", "kyrecovery_pin_generation": "kept", "kyrecovery_public_key": "kept",
-}
-
 var (
 	metaUsers = regexp.MustCompile(`/(?:state|api|app|backup|replica|processor|dbbackend)/`)
 	metaKey   = regexp.MustCompile(`^[a-z][a-z_]*$`)
@@ -310,7 +293,7 @@ var (
 )
 
 // TestEveryMetaKeyIsDecidedForARestore fails on a key that the code reads or writes and
-// restoredMeta lacks, and on one that a restore treats otherwise than it says.
+// state.RestoredMeta lacks, and on one that a restore treats otherwise than it says.
 func TestEveryMetaKeyIsDecidedForARestore(t *testing.T) {
 	sources := serverSources()
 	_, keys := builtNames(t, sources)
@@ -321,8 +304,13 @@ func TestEveryMetaKeyIsDecidedForARestore(t *testing.T) {
 			}
 		}
 	}
-	if have, want := slices.Sorted(maps.Keys(keys)), slices.Sorted(maps.Keys(restoredMeta)); !slices.Equal(have, want) {
-		t.Errorf("the code uses the meta keys %q, restoredMeta lists %q", have, want)
+	for _, key := range slices.Sorted(maps.Keys(keys)) {
+		if state.RestoredMeta[key] == "" && !state.BackupSetting(key) {
+			t.Errorf("the code uses the meta key %q, which state.RestoredMeta lacks", key)
+		}
+	}
+	if len(keys) < 30 {
+		t.Errorf("only %d meta keys found: this test no longer reads the code", len(keys))
 	}
 
 	path := filepath.Join(t.TempDir(), "state.db")
@@ -338,7 +326,7 @@ func TestEveryMetaKeyIsDecidedForARestore(t *testing.T) {
 	before := func(key string) string {
 		return map[string]string{"tenancy_mode": "multi", "external_cell_restore_until": "1"}[key]
 	}
-	for key := range restoredMeta {
+	for key := range state.RestoredMeta {
 		if _, err := db.Exec(`INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, before(key)); err != nil {
 			t.Fatal(err)
 		}
@@ -346,7 +334,7 @@ func TestEveryMetaKeyIsDecidedForARestore(t *testing.T) {
 	if err := state.FenceRestored(t.Context(), db, true); err != nil {
 		t.Fatal(err)
 	}
-	for key, want := range restoredMeta {
+	for key, want := range state.RestoredMeta {
 		did, after := "kept", ""
 		if err := db.QueryRow(`SELECT value FROM meta WHERE key=?`, key).Scan(&after); errors.Is(err, sql.ErrNoRows) {
 			did = "ended"
@@ -356,7 +344,7 @@ func TestEveryMetaKeyIsDecidedForARestore(t *testing.T) {
 			did = "renewed"
 		}
 		if did != want {
-			t.Errorf("%s: a restore leaves it %s, restoredMeta says %s", key, did, want)
+			t.Errorf("%s: a restore leaves it %s, state.RestoredMeta says %s", key, did, want)
 		}
 	}
 }
