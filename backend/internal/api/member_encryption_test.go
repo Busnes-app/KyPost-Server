@@ -106,6 +106,17 @@ func (fx *ruleFixture) pending() []string {
 	return append(ids, list.Body.String())
 }
 
+// calendarMail sends what KyCalendar would, and reports whether the outbox holds it. The
+// test's relay is a closed port, so a stored message waits there for its next try.
+func (fx *ruleFixture) calendarMail(method, to string) (*itipRefusal, bool) {
+	fx.t.Helper()
+	ctx, id := fx.t.Context(), newID(fx.orgFixture)
+	wire := mailmsg.Message{From: fx.from, To: []string{to}, Subject: "s", Body: "b", Calendar: []byte("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"), CalendarMethod: method}.Build()
+	f := fx.srv.sendNativeITIPJob(ctx, "kycalendar", must1(fx.srv.users.Get(fx.a.ID)), fx.a.ID, id, 0, fx.from, []string{to}, wire, wire)
+	job, _, _, err := fx.box.ReadOutbound(ctx, fx.key, id)
+	return f, err == nil && slices.Equal(job.Deliveries[0].Recipients, []string{to})
+}
+
 // refusedFor fails unless w is the rule's answer naming exactly recipients.
 func refusedFor(t *testing.T, name string, w *httptest.ResponseRecorder, clientSide bool, recipients ...string) {
 	t.Helper()
@@ -248,14 +259,10 @@ func TestServerBuiltMailNeverGoesToMembersWithAKey(t *testing.T) {
 		t.Errorf("an answer to someone else: %d %s", w.Code, w.Body)
 	}
 	// Nor is what KyCalendar sends.
-	ics := []byte("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n")
 	for _, method := range []string{"REQUEST", "CANCEL", "REPLY"} {
 		for to, refused := range map[string]bool{b: true, outsider: false} {
-			before := fx.pending()
-			wire := mailmsg.Message{From: fx.from, To: []string{to}, Subject: "s", Body: "b", Calendar: ics, CalendarMethod: method}.Build()
-			f := fx.srv.sendNativeITIP(t.Context(), "kycalendar", must1(fx.srv.users.Get(fx.a.ID)), fx.a.ID, fx.from, []string{to}, wire, wire)
-			if got := f != nil && f.code == "encryption_required"; got != refused || slices.Equal(fx.pending(), before) != refused {
-				t.Errorf("%s to %s: %+v", method, to, f)
+			if f, stored := fx.calendarMail(method, to); (f != nil && f.code == "encryption_required") != refused || stored == refused {
+				t.Errorf("%s to %s: stored %v, %+v", method, to, stored, f)
 			}
 		}
 	}
@@ -336,12 +343,9 @@ func TestMemberEncryptionModes(t *testing.T) {
 		}
 		// A KyCalendar that doesn't know the refusal yet loses no invitation while the mode is report.
 		for _, method := range []string{"REQUEST", "CANCEL", "REPLY"} {
-			before := fx.pending()
-			wire := mailmsg.Message{From: fx.from, To: []string{b}, Subject: "s", Body: "b", Calendar: []byte("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"), CalendarMethod: method}.Build()
-			f := fx.srv.sendNativeITIP(t.Context(), "kycalendar", must1(fx.srv.users.Get(fx.a.ID)), fx.a.ID, fx.from, []string{b}, wire, wire)
-			refused := f != nil && f.code == "encryption_required"
-			if refused == sent || slices.Equal(fx.pending(), before) == sent || !strings.Contains(fx.logs.take(), "member encryption") {
-				t.Errorf("%q: %s from KyCalendar: %+v", mode, method, f)
+			f, stored := fx.calendarMail(method, b)
+			if refused := f != nil && f.code == "encryption_required"; refused == sent || stored != sent || !strings.Contains(fx.logs.take(), "member encryption") {
+				t.Errorf("%q: %s from KyCalendar: stored %v, %+v", mode, method, stored, f)
 			}
 		}
 	}
