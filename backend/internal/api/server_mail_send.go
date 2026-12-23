@@ -555,6 +555,25 @@ func composeSend(m mailmsg.Message, bcc []string) (wire, sent []byte, recipients
 	return wire, m.Build(), append(append(append([]string{}, m.To...), m.CC...), bcc...)
 }
 
+// hostedCalendarAnswer replaces a calendar reply on a hosted server with an answer
+// KyPost writes itself: only the organizer gets it, and without files. It returns the
+// attendee, who must be the authorised sender.
+func hostedCalendarAnswer(req *mailRequest, now time.Time) (attendee string, err error) {
+	answer, err := mailmsg.NewCalendarAnswer(req.CalendarReply, req.Subject, now)
+	if err != nil {
+		return "", err
+	}
+	if len(req.To) != 1 || len(req.CC)+len(req.BCC) != 0 || !strings.EqualFold(req.To[0], answer.Organizer) {
+		return "", errors.New("a calendar reply goes to the organizer of the event only")
+	}
+	if len(req.Attachments) != 0 {
+		return "", errors.New("a calendar reply carries no files")
+	}
+	req.CalendarReply, req.Subject, req.Body, req.Mode = answer.ICS, answer.Subject, answer.Body, "plain"
+	req.EncodedBody = base64.StdEncoding.EncodeToString([]byte(answer.Body))
+	return answer.Attendee, nil
+}
+
 // calendarReplySentKey marks a request whose message carries a built
 // calendarReply part, for the success response.
 type calendarReplySentKey struct{}
@@ -628,6 +647,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Send only: drafts ignore calendarReply.
+	attendee := ""
 	if req.CalendarReplyICS != nil {
 		// An RSVP answers now; the organizer's calendar reads a late one as current.
 		if !req.SendAt.IsZero() {
@@ -637,6 +657,12 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		if req.CalendarReply, err = mailmsg.CalendarReply(*req.CalendarReplyICS); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
+		}
+		if s.multiTenant() {
+			if attendee, err = hostedCalendarAnswer(&req, time.Now()); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
 		}
 	}
 	toList, ccList, bccList := req.To, req.CC, req.BCC
@@ -722,6 +748,10 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fromMsg, fromStatus)
 			return
 		}
+	}
+	if attendee != "" && !strings.EqualFold(attendee, envelopeFrom) {
+		http.Error(w, "a calendar reply answers for the address it is sent from only", http.StatusBadRequest)
+		return
 	}
 	// Mail built here in the clear carries the user's name beside their own
 	// primary address; encrypted mail keeps the outer From bare, a send-as

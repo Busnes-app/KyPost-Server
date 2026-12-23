@@ -74,6 +74,7 @@ func TestDeviceDiscoveryFallsBackForOlderStorage(t *testing.T) {
 }
 
 func TestDeviceDiscoveryDoesNotRetainAccountStores(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "the in-memory device index")
 	t.Setenv("STATE_DIR", t.TempDir())
 	s := newTestServer(t)
 	first := s.mustBootstrapUserID(t)
@@ -88,8 +89,8 @@ func TestDeviceDiscoveryDoesNotRetainAccountStores(t *testing.T) {
 	clear(s.userStores)
 	clear(s.userLastSeen)
 	clear(s.deviceIndex)
-	reservation, ok := s.reserveDeviceID(first, "discovery-pending")
-	if !ok {
+	reservation, err := s.reserveDeviceID(t.Context(), first, "discovery-pending")
+	if err != nil {
 		t.Fatal("reserve pending device")
 	}
 	defer reservation.Release()
@@ -102,7 +103,7 @@ func TestDeviceDiscoveryDoesNotRetainAccountStores(t *testing.T) {
 			t.Fatalf("owner hint for %s = %q, want %q", id, s.deviceIndex[id], owner)
 		}
 	}
-	if other, ok := s.reserveDeviceID(second, "discovery-first"); ok {
+	if other, err := s.reserveDeviceID(t.Context(), second, "discovery-first"); err == nil {
 		other.Release()
 		t.Fatal("read-only discovery lost the persisted cross-owner collision")
 	}
