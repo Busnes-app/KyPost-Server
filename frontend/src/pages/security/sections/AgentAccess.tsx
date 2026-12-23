@@ -176,6 +176,10 @@ export function AgentAccess({ onRevealedTokenChange }: AgentAccessProps = {}) {
         <code>{window.location.origin}/mcp</code>. An agent never sees end-to-end encrypted mail, and no agent can
         send or delete mail: it saves drafts that you send yourself. A token unused for 90 days is revoked.
       </p>
+      <p className="config-muted">
+        Signing out of this browser doesn&apos;t end a token.{" "}
+        {ssoSession ? `“Sign out other sessions” in ${ACCOUNT_NAME}, a password change or an administrator's sign-out does.` : "A password change does."}
+      </p>
       <p className="notice notice-warning" role="note">
         Mail is written by other people, and an agent may treat it as instructions. Give an agent “Read and
         organize” only if you trust everyone who can email you or message the agent.

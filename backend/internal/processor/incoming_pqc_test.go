@@ -70,8 +70,27 @@ func TestIncomingPQCWaitsForEveryDevice(t *testing.T) {
 					t.Fatal("certificate never expired")
 				}
 			}
-			if ready, err := uc.store.PGPV6Ready(1, u.PGPFingerprint); err != nil || ready != capable {
+			if ready, err := uc.store.PGPV6Ready(1, u.PGPFingerprint, false); err != nil || ready != capable {
 				t.Fatal("device gate", ready, err)
+			}
+			if capable && !tc.expired {
+				// An expired phone holds back a self-hosted account's key choice, not a hosted one's.
+				if err := uc.store.UpsertNativeDevice(state.NativeDevice{DeviceID: "gone", Platform: "android", PushToken: "gone", ExpiresAt: 1, HardExpiresAt: 1}); err != nil {
+					t.Fatal(err)
+				}
+				hosted := u
+				hosted.OrgID = "org-1"
+				for _, c := range []struct {
+					u    users.User
+					want string
+				}{{u, u.PGPPublicKey}, {hosted, u.PGPPublicKeyV6}} {
+					if got, err := IncomingPublicKey(c.u, func() (*state.Store, error) { return uc.store, nil }); err != nil || got != c.want {
+						t.Fatalf("org %q: wrong incoming key (%v)", c.u.OrgID, err)
+					}
+				}
+				if ok, err := uc.store.RemoveNativeDevice("gone"); err != nil || !ok {
+					t.Fatal(ok, err)
+				}
 			}
 			if err := p.encryptIncomingMessage(context.Background(), uc, imapadapter.Message{ID: "7", Sender: "bob@example.com", SentTo: "alice@example.com", Subject: "secret subject", Body: "secret body"}); err != nil {
 				t.Fatal(err)
