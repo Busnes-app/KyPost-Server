@@ -249,7 +249,7 @@ func (s *Server) handleSSOStepUpCancel(w http.ResponseWriter, r *http.Request) {
 func (s *Server) completeSSOStepUp(w http.ResponseWriter, r *http.Request, id string, claims *sso.SSOTokenClaims) {
 	w.Header().Set("Cache-Control", "no-store")
 	if _, ok, err := s.currentUser(r); err != nil {
-		writeUnavailable(w)
+		writeSessionError(w, err)
 		return
 	} else if !ok {
 		http.Error(w, "sign in before confirming an action", http.StatusUnauthorized)

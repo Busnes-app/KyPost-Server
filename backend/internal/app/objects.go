@@ -20,15 +20,7 @@ import (
 // probeObjectStorage refuses a multi start whose bucket refuses the credentials or is not
 // versioned (MH11, vol.Object.Probe), before any store opens.
 func probeObjectStorage(cells []string) error {
-	c, err := config.ObjectStorage()
-	if err != nil {
-		return err
-	}
-	app, err := config.ObjectPrefix()
-	if err != nil {
-		return err
-	}
-	o, err := vol.NewObject(c, app, cells, nil)
+	o, err := openObjects(cells)
 	if err != nil {
 		return err
 	}

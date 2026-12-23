@@ -292,7 +292,7 @@ func (e *receivingCommandError) Error() string { return e.err.Error() }
 func (e *receivingCommandError) Unwrap() error { return e.err }
 func (e *receivingCommandError) ExitCode() int { return e.code }
 
-func runReceivingCommand(args []string, input io.Reader) error {
+func runReceivingCommand(args []string, input io.Reader) (result error) {
 	if err := checkReceivingArgs(args); err != nil {
 		return err
 	}
@@ -313,7 +313,15 @@ func runReceivingCommand(args []string, input io.Reader) error {
 		if err, served := forwardReceiving(ctx, args, &input); served {
 			return err
 		}
-	} else {
+	}
+	// Without a server this command works itself: nothing may do that on a restored database.
+	ctx, ended, err := guardCommand(ctx)
+	if err != nil {
+		logReceiving(receivingGateway, args, false, err)
+		return &receivingCommandError{err: err, code: 1}
+	}
+	defer func() { result = ended(result) }()
+	if args[0] == "init" {
 		// Init opens the stores as serve and the daemon do: in table mode the
 		// accounts and documents live in PostgreSQL (Run 6a P3).
 		mode, _, err := config.Tenancy()
@@ -333,6 +341,11 @@ func runReceivingCommand(args []string, input io.Reader) error {
 		return &receivingCommandError{err: err, code: receivingExit(err)}
 	}
 	defer r.close()
+	if args[0] != "init" && r.tenancy != nil {
+		if err := awaitRestoreRun(ctx, r.state); err != nil {
+			return &receivingCommandError{err: err, code: 1}
+		}
+	}
 	if r.tenancy != nil && args[0] == "accept" {
 		if err := r.openHostedSorter(); err != nil {
 			return &receivingCommandError{err: err, code: 1}
@@ -848,6 +861,15 @@ func (r *receivingRuntime) bindExpected(ctx context.Context, id, sender, recipie
 	// an unavailable mailbox, a temporary error senders retry for days.
 	if _, err := r.activeAddress(recipient); err != nil {
 		return err
+	}
+	// A paused person's mail waits at its sender like a suspended organisation's. Mail a
+	// hosted gateway accepted before (expected is set) is stored.
+	if expected == nil {
+		if u, err := r.accounts.Get(a.UserID()); err != nil && !errors.Is(err, users.ErrNotFound) {
+			return err
+		} else if err == nil && u.Active && u.Paused {
+			return errOrgUnavailable
+		}
 	}
 	// So is a refused plus tag or a paused or expired masked address: the
 	// sender learns nothing an unknown address would not tell them.

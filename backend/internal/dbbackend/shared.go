@@ -243,6 +243,23 @@ func multiTimeouts(rawURL string) (string, error) {
 	return u.String(), nil
 }
 
+// CheckConnections runs check on every connection the process opens from now on, before
+// anything uses it, and closes the ones it has as they come free, so that they are opened
+// again under it. A database that is replaced underneath the process ends every connection,
+// so nothing reads or writes the new one unchecked. nil ends the checks.
+func CheckConnections(check func(context.Context, *pgx.Conn) error) {
+	if check == nil {
+		pgdialect.OnConnect.Store(nil)
+		return
+	}
+	pgdialect.OnConnect.Store(&check)
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range pools {
+		p.Reset()
+	}
+}
+
 // facadeLocked is a handle on schema over the shared pool. It keeps no idle connection.
 func facadeLocked(rawURL, schema string, readOnly, rowWrites bool) (*sql.DB, error) {
 	p, err := sharedLocked(rawURL)
