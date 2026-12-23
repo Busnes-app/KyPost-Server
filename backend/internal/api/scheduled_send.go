@@ -218,13 +218,10 @@ func writeEncryptedDraftRequired(w http.ResponseWriter, msg string) {
 // scheduledDraft is what returns to Drafts if the send cannot go out. An
 // account whose drafts are encrypted, or an encrypted send, never gets a
 // plaintext one: the browser's pgpDraft, else the self-encrypted Sent copy.
-func scheduledDraft(w http.ResponseWriter, req mailRequest, u users.User, encryptedCopy []byte) (imapadapter.DraftMessage, bool) {
+func (s *Server) scheduledDraft(w http.ResponseWriter, req mailRequest, u users.User, encryptedCopy []byte) (imapadapter.DraftMessage, bool) {
 	if req.PGPDraft != "" {
-		if err := validatePGPMimeDeliveryShape(req.PGPDraft); err != nil {
-			http.Error(w, "encrypted draft: "+err.Error(), http.StatusBadRequest)
-			return imapadapter.DraftMessage{}, false
-		}
-		return imapadapter.DraftMessage{To: req.To, Subject: pgpmail.OuterPlaceholderSubject, Raw: []byte(req.PGPDraft)}, true
+		raw, ok := s.encryptedDraft(w, "send", req.PGPDraft, savedCopyReadableMessage)
+		return imapadapter.DraftMessage{To: req.To, Subject: pgpmail.OuterPlaceholderSubject, Raw: raw}, ok
 	}
 	if u.PGPProtection() == users.PGPProtectionClient {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "scheduling needs an encrypted copy of the draft; reload this client", "clientSideNeeded": true})

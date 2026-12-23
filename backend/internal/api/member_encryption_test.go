@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -63,8 +64,11 @@ func (fx *ruleFixture) sealed(to string, keys ...string) string {
 	return fx.wrap(to, must1(pgpmail.ExtractPGPMIMEEncryptedPayload(wire)))
 }
 
+// appBoundary is a separator as the web app writes it.
+const appBoundary = "kypost-pgp-boundary-070707070707070707070707"
+
 func (fx *ruleFixture) wrap(to, armored string) string {
-	return fx.head(to, pgpmail.OuterPlaceholderSubject) + "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n" + armored + "\r\n--b--\r\n"
+	return fx.head(to, pgpmail.OuterPlaceholderSubject) + "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=" + appBoundary + "\r\n\r\n--" + appBoundary + "\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--" + appBoundary + "\r\nContent-Type: application/octet-stream\r\n\r\n" + armored + "\r\n--" + appBoundary + "--\r\n"
 }
 
 func (fx *ruleFixture) readable(to string) string {
@@ -170,8 +174,9 @@ func TestMembersGetEncryptedMailOnly(t *testing.T) {
 		"readable beside an outer":  {[]clientEncryptedDelivery{{Recipients: []string{outsider, b}, Ciphertext: fx.readable(b)}}, []string{b}},
 		"one of two copies":         {[]clientEncryptedDelivery{to(b, sealed), to(c, fx.readable(c))}, []string{c}},
 		"a subject outside":         {[]clientEncryptedDelivery{to(b, strings.Replace(sealed, pgpmail.OuterPlaceholderSubject, "confidential", 1))}, []string{b}},
+		"text as the separator":     {[]clientEncryptedDelivery{to(b, strings.ReplaceAll(sealed, appBoundary, "confidential"))}, []string{b}},
 		"another header outside":    {[]clientEncryptedDelivery{to(b, "X-Anything: text\r\n"+sealed)}, []string{b}},
-		"text beside the encrypted": {[]clientEncryptedDelivery{to(b, strings.Replace(sealed, "\r\n\r\n--b", "\r\n\r\ntext\r\n--b", 1))}, []string{b}},
+		"text beside the encrypted": {[]clientEncryptedDelivery{to(b, strings.Replace(sealed, "\r\n\r\n--"+appBoundary, "\r\n\r\ntext\r\n--"+appBoundary, 1))}, []string{b}},
 	} {
 		before := fx.pending()
 		w := fx.sendPGP(clientEncryptedSendRequest{Deliveries: tt.deliveries})
@@ -224,6 +229,65 @@ func TestKeptCopiesAreEncrypted(t *testing.T) {
 			fx.queued(w, before)
 		} else if tt.at != "" && w.Code != http.StatusAccepted || tt.at == "" && fx.queued(w, before) == nil {
 			t.Errorf("%s: %d %s", name, w.Code, w.Body)
+		}
+	}
+}
+
+// So are the drafts of every app, saved by themselves or for scheduled mail to someone outside.
+func TestDraftsAreEncrypted(t *testing.T) {
+	fx := newRuleFixture(t)
+	drafts := func() []string {
+		t.Helper()
+		out := []string{}
+		for _, m := range must1(fx.box.List(t.Context(), "Drafts", 0, 100)) {
+			out = append(out, string(must1(fx.box.Raw(t.Context(), "Drafts", m.ID))))
+		}
+		return out
+	}
+	save := func(raw string) *httptest.ResponseRecorder {
+		return fx.call(fx.a, http.MethodPost, "/api/mail/draft", string(must1(json.Marshal(map[string]any{"to": "", "pgpDraft": raw}))), nil)
+	}
+	schedule := func(raw string) *httptest.ResponseRecorder {
+		return fx.call(fx.a, http.MethodPost, "/api/mail/send", string(must1(json.Marshal(map[string]any{"to": outsider, "subject": "s", "body": "b", "sendAt": sendTime().Format(time.RFC3339), "pgpDraft": raw}))), nil)
+	}
+	mine := func(raw string) string { return strings.Replace(raw, "From: me@local.test", "From: "+fx.from, 1) }
+	apps := map[string]string{}
+	for _, app := range []string{"web", "android", "apple", "linux"} {
+		apps[app] = mine(string(must1(os.ReadFile("../../../testdata/pgp-mime-" + app + ".eml"))))
+	}
+	for app, raw := range apps {
+		if w := save(raw); w.Code != http.StatusOK || !slices.Contains(drafts(), raw) {
+			t.Errorf("%s: %d %s, or not kept as it is", app, w.Code, w.Body)
+		}
+	}
+	good := apps["web"]
+	toLine := good[strings.Index(good, "To: "):strings.Index(good, "Subject: ")]
+	half := strings.Replace(good, toLine, "To: \"B, C\" <b@x.test>, bo\r\nCc: \r\n", 1)
+	if w := save(half); w.Code != http.StatusOK || !slices.Contains(drafts(), strings.Replace(good, toLine, "To: \r\nCc: \r\n", 1)) {
+		t.Errorf("a half typed address: %d %s", w.Code, w.Body)
+	}
+	if w := schedule(good); w.Code != http.StatusAccepted {
+		t.Errorf("scheduled: %d %s", w.Code, w.Body)
+	}
+	for name, raw := range map[string]string{
+		"a subject":             strings.Replace(good, "Subject: ", "Subject: confidential ", 1),
+		"text as the separator": strings.ReplaceAll(good, "kypost-pgp-boundary-", "confidential-"),
+	} {
+		for path, post := range map[string]func(string) *httptest.ResponseRecorder{"draft": save, "send": schedule} {
+			t.Setenv(config.InternalEncryptionEnv, "enforce")
+			fx.logs.take()
+			stored, pending := drafts(), fx.pending()
+			refusedFor(t, name+" to "+path, post(raw), false)
+			if logs := fx.logs.take(); !strings.Contains(logs, "member encryption") || !strings.Contains(logs, "path="+path) && !strings.Contains(logs, `"path":"`+path+`"`) {
+				t.Errorf("%s to %s isn't counted: %s", name, path, logs)
+			}
+			if !slices.Equal(drafts(), stored) || !slices.Equal(fx.pending(), pending) {
+				t.Errorf("%s to %s: refused, but stored", name, path)
+			}
+			t.Setenv(config.InternalEncryptionEnv, "report")
+			if w := post(raw); w.Code != http.StatusOK && w.Code != http.StatusAccepted || !strings.Contains(fx.logs.take(), "member encryption") {
+				t.Errorf("%s to %s while counting: %d %s", name, path, w.Code, w.Body)
+			}
 		}
 	}
 }

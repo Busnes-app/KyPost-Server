@@ -36,7 +36,7 @@ func TestSealedMail(t *testing.T) {
 		}
 	}
 	// Written by the apps' own code (see TestOnlyCiphertext).
-	for _, name := range []string{"pgp-mime-android.eml", "pgp-mime-apple.eml"} {
+	for _, name := range []string{"pgp-mime-android.eml", "pgp-mime-apple.eml", "pgp-mime-linux.eml"} {
 		if raw, err := os.ReadFile("../../../testdata/" + name); err != nil || !SealedMail(raw) {
 			t.Errorf("%s: refused: %v", name, err)
 		}
@@ -78,6 +78,18 @@ func TestWithoutNames(t *testing.T) {
 		"":                                               "",
 	} {
 		if got := string(WithoutNames([]byte(in))); got != want {
+			t.Errorf("%q\n got %q\nwant %q", in, got, want)
+		}
+	}
+}
+
+// A draft may be saved while an address is half typed.
+func TestDraftWithoutNames(t *testing.T) {
+	for in, want := range map[string]string{
+		"To: \"B, C\" <b@x.test>, bo\r\nCc: C <c@x.test>\r\nSubject: text\r\n\r\nTo: bo\r\n": "To: \r\nCc: c@x.test\r\nSubject: text\r\n\r\nTo: bo\r\n",
+		"To: \r\nCc: a@x.test\r\n\r\n": "To: \r\nCc: a@x.test\r\n\r\n",
+	} {
+		if got := string(DraftWithoutNames([]byte(in))); got != want {
 			t.Errorf("%q\n got %q\nwant %q", in, got, want)
 		}
 	}

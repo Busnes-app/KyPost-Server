@@ -286,7 +286,7 @@ func TestMaskedSendIsNeverSigned(t *testing.T) {
 		return "From: " + from + "\r\nTo: visible@nowhere.invalid\r\nSubject: " + pgpmail.OuterPlaceholderSubject + "\r\nDate: Wed, 23 Dec 2026 10:00:00 +0000\r\n" + extra + "MIME-Version: 1.0\r\n"
 	}
 	encrypted := func(from, extra string) string {
-		return head(from, extra) + "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n" + ciphertext + "\r\n--b--\r\n"
+		return head(from, extra) + "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=" + appBoundary + "\r\n\r\n--" + appBoundary + "\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--" + appBoundary + "\r\nContent-Type: application/octet-stream\r\n\r\n" + ciphertext + "\r\n--" + appBoundary + "--\r\n"
 	}
 	signed := func(from string) string {
 		return head(from, "") + "Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; micalg=pgp-sha512; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nxx\r\n-----END PGP SIGNATURE-----\r\n--b--\r\n"

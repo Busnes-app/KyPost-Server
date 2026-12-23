@@ -860,7 +860,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "account unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		draft, ok := scheduledDraft(w, req, u, encryptedCopy)
+		draft, ok := s.scheduledDraft(w, req, u, encryptedCopy)
 		if !ok {
 			return
 		}
@@ -1262,14 +1262,14 @@ func (s *Server) serveDraftSave(w http.ResponseWriter, r *http.Request, mailClie
 	// Bcc are not carried at all: To is already visible in the wrapper, the
 	// rest travels only inside the ciphertext.
 	if req.PGPDraft != "" {
-		if err := validatePGPMimeDeliveryShape(req.PGPDraft); err != nil {
-			http.Error(w, "encrypted draft: "+err.Error(), http.StatusBadRequest)
+		raw, ok := s.encryptedDraft(w, "draft", req.PGPDraft, draftReadableMessage)
+		if !ok {
 			return
 		}
 		if err := mailClient.SaveDraft(r.Context(), imapadapter.DraftMessage{
 			To:      req.To,
 			Subject: pgpmail.OuterPlaceholderSubject,
-			Raw:     []byte(req.PGPDraft),
+			Raw:     raw,
 		}); err != nil {
 			http.Error(w, "failed to save draft", http.StatusBadGateway)
 			return

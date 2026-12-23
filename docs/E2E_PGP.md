@@ -1364,7 +1364,10 @@ Self-hosted servers have no such rule.
   nothing (`outboundscan.SealedMail`), and one of its session keys names a key of the
   recipient that can be encrypted to now, v4 or v6 (`pgpmail.AddressedTo`). The server
   can't open the message, so it can't tell whether a named session key really works.
-- **Kept copies:** Sent and Drafts copies must pass `SealedMail` too.
+  The separator between the parts is visible, so only the random ones our apps write pass.
+- **Kept copies:** Sent and Drafts copies must pass `SealedMail` too, also a draft saved by
+  itself. To and Cc of a draft that aren't addresses yet are emptied outside; the app keeps
+  what was typed inside the ciphertext.
 - **Exceptions, a closed list:** automatic replies and notices, which this server writes
   itself (`mailbox.OutboundJob.ServerWritten`). No request field sets them.
 - **Calendar mail is no exception:** an invitation, change, cancellation or answer is

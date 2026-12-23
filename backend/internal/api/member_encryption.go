@@ -19,6 +19,7 @@ import (
 const (
 	encryptionRequiredMessage = "Mail to people on this server must be encrypted on your device. Nothing was sent. Update the app or use webmail."
 	calendarAnswerMessage     = "The organizer is on this server too, so this answer can't go as readable mail. Nothing was sent. Answer in your calendar."
+	draftReadableMessage      = "Drafts must be encrypted on your device. Nothing was saved. Update the app or use webmail."
 	savedCopyReadableMessage  = "The copy of this message to keep must be encrypted on your device. Nothing was sent. Update the app or use webmail."
 )
 
@@ -137,6 +138,22 @@ func (s *Server) savedCopySealed(path string, copies ...string) bool {
 	}
 	s.countMemberEncryption(path, mode, "saved_copy", 1)
 	return mode == config.EncryptionReport
+}
+
+// encryptedDraft is the draft a client encrypted, ready to keep, or its refusal is written.
+func (s *Server) encryptedDraft(w http.ResponseWriter, path, raw, refusal string) ([]byte, bool) {
+	if err := validatePGPMimeDeliveryShape(raw); err != nil {
+		http.Error(w, "encrypted draft: "+err.Error(), http.StatusBadRequest)
+		return nil, false
+	}
+	if s.multiTenant() {
+		raw = string(outboundscan.DraftWithoutNames([]byte(raw)))
+	}
+	if !s.savedCopySealed(path, raw) {
+		writeEncryptionRequired(w, refusal, []string{}, false)
+		return nil, false
+	}
+	return []byte(raw), true
 }
 
 // refuseMemberEncryption answers err if it is requireMemberEncryption's; it reports whether it was.
