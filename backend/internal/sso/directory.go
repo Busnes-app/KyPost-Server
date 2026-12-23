@@ -759,16 +759,12 @@ func (s *LifecycleStore) NativeDirectoryRepairSubjects(ctx context.Context, issu
 		return nil, err
 	}
 	// A failed read leaves every subject as work for the normal path, as a failed lookup did.
-	all, lookupErr := readAllAccounts(accounts)
-	bySub := make(map[string]users.User, len(all))
-	anyIssuer := make(map[string]bool, len(all))
-	for _, u := range all {
-		anyIssuer[u.SSOSub] = true
-		if u.SSOIssuer == issuer {
-			bySub[u.SSOSub] = u
-		}
+	linked, lookupErr := readLinkedAccounts(accounts, issuer)
+	bySub := make(map[string]users.User, len(linked))
+	for _, u := range linked {
+		bySub[u.SSOSub] = u
 	}
-	var subjects []string
+	var subjects, idle []string
 	for key, d := range f.Directory {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -777,16 +773,14 @@ func (s *LifecycleStore) NativeDirectoryRepairSubjects(ctx context.Context, issu
 			continue
 		}
 		a, reserved := assignments.Accounts[key]
-		// Nothing is owed for an inactive subject that never got an account or a ledger row:
-		// reconciling it returns at once, after reads that add up over many such people. An
-		// account under any issuer keeps it (a conflict to report), and so does a failed
-		// lookup. A reactivation is a new directory state, so the next pass returns it.
-		if lookupErr == nil && !d.Active && !reserved && !anyIssuer[d.Resource.ID] {
+		u, found := bySub[d.Resource.ID]
+		if lookupErr == nil && !found && !d.Active && !reserved {
+			idle = append(idle, d.Resource.ID)
 			continue
 		}
 		// An account missing here, or one another issuer's mailbox owns, is work for the
 		// normal path, as a failed lookup was.
-		if u, found := bySub[d.Resource.ID]; found && (u.NativeMailboxSource == "" || u.NativeMailboxIssuer == issuer) {
+		if found && (u.NativeMailboxSource == "" || u.NativeMailboxIssuer == issuer) {
 			if u.NativeMailboxIssuer == "" && u.NativeMailboxSource == "" {
 				continue // Existing external/admin accounts never migrate through repair.
 			}
@@ -799,12 +793,28 @@ func (s *LifecycleStore) NativeDirectoryRepairSubjects(ctx context.Context, issu
 		// including unpublished storage and issuer conflicts. No guessed owner.
 		subjects = append(subjects, d.Resource.ID)
 	}
+	// Nothing is owed for an inactive subject that never got an account or a ledger row:
+	// reconciling it returns at once, after reads that add up over many such people. An
+	// account under another issuer keeps it (a conflict to report), and so does a failed
+	// read. A reactivation is a new directory state, so the next pass returns it.
+	if len(idle) > 0 {
+		elsewhere, err := readLinkedSubjects(accounts, idle)
+		for _, subject := range idle {
+			if err != nil || elsewhere[subject] {
+				subjects = append(subjects, subject)
+			}
+		}
+	}
 	return subjects, nil
 }
 
-// readAllAccounts is the account read of repair discovery, a seam for the test that it
-// runs without the directory fence.
-var readAllAccounts = func(a *users.Store) ([]users.User, error) { return a.List() }
+// readLinkedAccounts and readLinkedSubjects are the account reads of repair discovery,
+// seams for the tests that they run without the directory fence and that a failure skips
+// nobody.
+var (
+	readLinkedAccounts = func(a *users.Store, issuer string) ([]users.User, error) { return a.ListBySSOIssuer(issuer) }
+	readLinkedSubjects = func(a *users.Store, subjects []string) (map[string]bool, error) { return a.LinkedSubjects(subjects) }
+)
 
 func (s *LifecycleStore) repairSnapshot(ctx context.Context) (f lifecycleFile, assignments nativeAssignments, err error) {
 	ctx, release, err := s.lockDirectoryShared(ctx)
