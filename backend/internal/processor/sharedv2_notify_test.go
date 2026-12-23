@@ -309,6 +309,12 @@ func TestSharedHostedResendShowsNoSubject(t *testing.T) {
 	e, uc, mail := sharedNotifyScope(t)
 	p, relay := newNotifyPoller(t)
 	p.SetOrgGate(denyOrgGate{})
+	for _, d := range []string{"a", "b"} { // a hosted phone without a live sign-in hears nothing
+		if err := uc.store.UpsertNativeDevice(state.NativeDevice{DeviceID: "dev-" + d, Platform: "android", PushToken: "token-" + d,
+			SSOIssuer: "https://id.example", SSOClientID: "kypost", SSOSubject: "sub-u1", SSOSID: "sid-" + d, SSOIssuedAt: time.Now().Unix()}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	uc.settings.ContentPreview = true
 	mail.due["m1"] = true
 	n := &state.PendingNotification{MessageID: "m1"}
