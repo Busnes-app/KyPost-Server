@@ -27,6 +27,7 @@ type sharedErasure struct {
 	e       *sharedv2test.Env
 	daemon  *Eraser
 	refuse  bool // KyIdentity does not sign
+	busy    bool // it answers that it has no time
 	change  func(*sharedv2test.PurgeOrder)
 	audited []string
 	later   time.Duration // the daemon's clock
@@ -48,6 +49,11 @@ func newSharedErasure(t *testing.T) *sharedErasure {
 		var req purgeRequest
 		if r.URL.Path != "/api/suite/purge-orders" || r.Method != http.MethodPost || id != "kypost" || secret != "a secret" || json.NewDecoder(r.Body).Decode(&req) != nil {
 			t.Errorf("a request %s %s by %q", r.Method, r.URL.Path, id)
+		}
+		if x.busy {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"database_busy"}`))
+			return
 		}
 		if x.refuse {
 			w.WriteHeader(http.StatusConflict)
@@ -130,6 +136,16 @@ func TestSharedOrgErasure(t *testing.T) {
 	}
 	others, before := x.rows(orgB), x.rows(orgA)
 	setOrg(t, x.db, orgA, "deleted", false, `{}`)
+
+	// KyIdentity has no time: that is not a refusal, so the next pass asks again (below).
+	x.busy = true
+	if err := x.erase(ctx); err == nil || !strings.Contains(err.Error(), "database_busy") || len(x.audited) != 0 {
+		t.Fatalf("a busy KyIdentity: %v, audited %q", err, x.audited)
+	}
+	if err := x.erase(ctx); err == nil {
+		t.Fatal("a busy KyIdentity was not asked again")
+	}
+	x.busy = false
 
 	// Nothing is erased without the role, by another role, without KyIdentity's order, or with
 	// one that the database does not take.

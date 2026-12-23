@@ -117,7 +117,7 @@ daemon, and only with an order that KyIdentity signed for exactly that erasure:
 - The [purge status](API.md#api-highlights) says what an erasure waits for. The
   audit log has the order's SHA-256 hash and counts, and each reason for which
   one did not start (`tenancy.purge_order`, `failed`). It is tried again every
-  minute, and after a refusal by KyIdentity every hour, because a person has to
+  minute, also when KyIdentity answers that it is busy (503, only logged), and after a refusal by KyIdentity every hour, because a person has to
   settle that: KyIdentity's `purge_refused` alert and its contract name the reasons.
   Nothing has to be started by hand.
 - An erasure that was interrupted goes on where it stopped, with the same order.

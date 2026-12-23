@@ -267,10 +267,13 @@ func erasureReason(err error) string {
 func (e *Eraser) authorize(ctx context.Context, conn *pgx.Conn, scope tenancy.PurgeScope, now time.Time) ([]byte, error) {
 	hash, err := e.requestAndAuthorize(ctx, conn, scope)
 	outcome, details := "verified", map[string]any{"order": hex.EncodeToString(hash)}
+	var refused *orderRefused
+	if errors.As(err, &refused) && refused.status == http.StatusServiceUnavailable {
+		return nil, err // it was busy and refused nothing; the next pass asks again
+	}
 	if err != nil {
 		last, this := e.refused[scope], refusedErasure{reason: erasureReason(err)}
-		var refused *orderRefused
-		if errors.As(err, &refused) && refused.status == http.StatusConflict {
+		if refused != nil && refused.status == http.StatusConflict {
 			this.until = now.Add(refusalInterval)
 		}
 		if e.refused == nil {
