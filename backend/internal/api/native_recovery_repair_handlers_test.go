@@ -571,6 +571,22 @@ func TestRepairCleanupGoesOnAfterAnError(t *testing.T) {
 	}
 }
 
+// announce is a context that says when somebody first asks whether it has ended.
+type announce struct {
+	context.Context
+	asked chan struct{}
+}
+
+func (a announce) Err() error {
+	err := a.Context.Err()
+	select {
+	case <-a.asked:
+	default:
+		close(a.asked)
+	}
+	return err
+}
+
 // TestRepairEndsWithItsEvidence: a repair that waits for a pairing lock ends when the evidence
 // does, long before the limit for a step, and has begun no write for that account.
 func TestRepairEndsWithItsEvidence(t *testing.T) {
@@ -599,6 +615,24 @@ func TestRepairEndsWithItsEvidence(t *testing.T) {
 	if err := f.s.revokeSharedCredentials(ended, []string{f.native.ID}, ""); !errors.Is(err, context.Canceled) || !signedIn() {
 		t.Fatalf("sessions were ended after the end: %v", err)
 	}
+	// The end comes while the step waits for the sessions of a server that keeps them in memory.
+	kept := f.s.shared
+	f.s.shared = nil
+	f.s.sessMu.Lock()
+	mark := f.s.revocations.Load()
+	f.s.sessions["in-memory"] = Session{UserID: f.native.ID}
+	waiting, end := context.WithCancel(t.Context())
+	entered, result := make(chan struct{}), make(chan error, 1)
+	go func() {
+		result <- f.s.revokeUsersSessions(announce{waiting, entered}, []string{f.native.ID}, "")
+	}()
+	<-entered // it has seen that the repair goes on
+	end()
+	f.s.sessMu.Unlock()
+	if err := <-result; !errors.Is(err, context.Canceled) || f.s.revocations.Load() != mark || len(f.s.sessions) == 0 {
+		t.Fatalf("sessions were ended after a wait past the end: %v", err)
+	}
+	f.s.shared = kept
 	if err := f.s.revokeUserDevices(ended, f.native.ID, accessEnded); !errors.Is(err, context.Canceled) {
 		t.Fatalf("writes were begun after the end: %v", err)
 	}

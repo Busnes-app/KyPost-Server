@@ -2,6 +2,8 @@ package api
 
 import (
 	"errors"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 )
@@ -62,8 +64,8 @@ func (i issuedState) proofFence() (fence proofStamp, ok bool) {
 // written to the shared table.
 //
 // ponytail: per replica. On PostgreSQL a state redeemed on another replica stays
-// counted here until its TTL, so one replica admits at most perClient starts per
-// address per issuedSSOStateTTL.
+// counted here until its TTL or until a cap binds: then the states whose row is gone are
+// dropped first, at most once a second (forgetFinishedLocked).
 type issuedSSOStates struct {
 	mu sync.Mutex
 	at map[string]issuedSSO
@@ -73,7 +75,8 @@ type issuedSSOStates struct {
 	seq       uint64
 	counts    map[string]int
 	swept     time.Time
-	perClient int // 0 is issuedSSOStateCap
+	asked     time.Time // when the shared rows were last read for a cap that binds
+	perClient int       // 0 is issuedSSOStateCap
 	// shared, when set (UseSharedState), holds the states as auth_challenges rows, so a
 	// callback on another replica redeems the state this one issued, once.
 	shared sharedRows
@@ -93,7 +96,8 @@ func (s *issuedSSOStates) reserve(client string, now time.Time) (ssoReservation,
 	if limit <= 0 {
 		limit = issuedSSOStateCap
 	}
-	full := s.counts[client] >= limit || s.lenLocked() >= issuedSSOStateCap
+	capped := func() bool { return s.counts[client] >= limit || s.lenLocked() >= issuedSSOStateCap }
+	full := capped()
 	// Expired entries go at most once a second, or every 100ms while a cap binds.
 	if gap := now.Sub(s.swept); gap >= time.Second || (full && gap >= 100*time.Millisecond) {
 		s.swept = now
@@ -109,6 +113,10 @@ func (s *issuedSSOStates) reserve(client string, now time.Time) (ssoReservation,
 			}
 		}
 	}
+	if s.shared != nil && capped() && now.Sub(s.asked) >= time.Second {
+		s.asked = now
+		s.forgetFinishedLocked()
+	}
 	switch {
 	case s.counts[client] >= limit:
 		return 0, errSSOAddressBusy
@@ -119,6 +127,32 @@ func (s *issuedSSOStates) reserve(client string, now time.Time) (ssoReservation,
 	s.held[s.seq] = issuedSSO{client: client, at: now}
 	s.counts[client]++
 	return ssoReservation(s.seq), nil
+}
+
+// forgetFinishedLocked drops the states another replica has redeemed: their row is gone. It
+// lets go of mu while it reads the rows; when they can't be read it drops nothing.
+func (s *issuedSSOStates) forgetFinishedLocked() {
+	// commit writes the row before it enters the state here, so each of these had one.
+	issued := slices.Collect(maps.Keys(s.at))
+	s.mu.Unlock()
+	ctx, cancel := sharedContext()
+	rows, err := s.shared.UserChallenges(ctx, "sso-state:", "")
+	cancel()
+	if err == nil {
+		issued = slices.DeleteFunc(issued, func(state string) bool {
+			_, live := rows[rowKeyOf("sso-state", state)]
+			return live
+		})
+	}
+	s.mu.Lock()
+	if err != nil {
+		return
+	}
+	for _, state := range issued {
+		if e, ok := s.at[state]; ok {
+			s.dropLocked(state, e)
+		}
+	}
 }
 
 // errSSOSlotGone: the start took longer than a sign-in may, so its slot has expired.

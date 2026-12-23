@@ -288,7 +288,10 @@ func (*recordingRows) SwapChallenge(context.Context, string, []byte, []byte) (bo
 	return false, nil
 }
 func (*recordingRows) TakeChallenge(context.Context, string, []byte) (bool, error) { return false, nil }
-func (*recordingRows) DropUserChallenges(context.Context, string, string) error    { return nil }
+func (*recordingRows) UserChallenges(context.Context, string, string) (map[string][]byte, error) {
+	return nil, errors.New("not kept")
+}
+func (*recordingRows) DropUserChallenges(context.Context, string, string) error { return nil }
 
 // In shared mode the sso-state row is the state alone: no owner, no address and no
 // address hash.

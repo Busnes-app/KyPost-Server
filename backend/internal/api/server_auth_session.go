@@ -1124,6 +1124,9 @@ func (s *Server) revokeUsersSessions(ctx context.Context, userIDs []string, keep
 	}
 	s.sessMu.Lock()
 	defer s.sessMu.Unlock()
+	if err := ctx.Err(); err != nil { // it can end while the lock is waited for
+		return err
+	}
 	if s.revokedAt == nil {
 		s.revokedAt = map[string]uint64{}
 	}
