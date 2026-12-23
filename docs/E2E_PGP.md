@@ -1096,7 +1096,8 @@ Self-hosted installs keep everything above unchanged.
   and record 100-day tombstones (`revoked_native_devices`), so verified requests receive `401 device_revoked` or
   `401 session_expired`. A logout that KyIdentity sends only because the organisation stopped (`ky_reason: "org_not_active"`) leaves the
   device: it answers `403 org_not_active` until the organisation is active again, unless a second logout without the
-  reason follows. With `ky_reason: "sign_in_again"` (KyIdentity was restored from a backup) the device ends as
+  reason follows. If neither the organisation's status nor a pause of the person refuses it (the app is off for
+  everyone and the update is late), the device ends as `session_expired`. With `ky_reason: "sign_in_again"` (KyIdentity was restored from a backup) the device ends as
   `session_expired`. Any other reason counts as none. See
   [Why a paired device is refused](CLIENTS-AND-PUSH.md#why-a-paired-device-is-refused).
 

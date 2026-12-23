@@ -66,6 +66,10 @@ says so for each person (`ky_reason: "org_not_active"`), and KyPost pauses them:
 - **Nothing ends.** Sessions, phones, agent tokens, addresses and mail stay, and work again
   when the app is turned back on. If the organisation is suspended too, both have to be
   lifted.
+- **If the update is late,** KyIdentity's logout can arrive first. While neither the
+  organisation's status nor a pause refuses the person, that web session, and a hosted phone of
+  the same sign-in, end as `session_expired`: they sign in again later, and no app erases
+  anything. Self-hosted phones and AI agents go on until the update arrives.
 - **New mail waits at its sender** (`451`), also from people on the same server. If the app
   stays off for longer than the sender keeps trying, often a few days, the sender gets a
   bounce. Mail that was accepted before is still stored.
@@ -80,6 +84,10 @@ says so for each person (`ky_reason: "org_not_active"`), and KyPost pauses them:
   Deactivating works and ends the person's access.
 - **Somebody's own access ending** (disabled, removed, or losing the app themselves) is still a
   deactivation, also while they are paused.
+
+**Update KyPost before KyIdentity,** self-hosted too: first every KyPost to this version, then
+KyIdentity to one that sends `ky_reason`. Don't turn the app off before both are done. An earlier
+KyPost takes the update for the end of each person's access.
 
 **Upgrading several replicas:** don't turn the app off in KyIdentity until every replica runs
 this version. An earlier one deactivates the people instead, ends their sign-ins, and refuses

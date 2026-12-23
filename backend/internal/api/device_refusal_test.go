@@ -137,8 +137,8 @@ func TestSuspendedOrgKeepsItsPhones(t *testing.T) {
 	}
 }
 
-// An organisation suspended and resumed before its members' logouts arrive: they are done,
-// nothing has ended and the members are served.
+// An organisation suspended and resumed before its members' logouts arrive looks like an app
+// turned off for everyone (TestAppOffWithoutItsUpdate): the sign-ins end as expired.
 func TestLogoutForAnOrgResumedSince(t *testing.T) {
 	srv, idp, db := nativeMultiSSOServer(t)
 	provisionMember(t, srv, db, "alice", orgA)
@@ -158,11 +158,11 @@ func TestLogoutForAnOrgResumedSince(t *testing.T) {
 			t.Fatalf("logout of %s: %d, want 200", sid, code)
 		}
 	}
-	if code, reason := phoneAnswer(t, srv, p); code != http.StatusOK {
-		t.Fatalf("phone: %d %q", code, reason)
+	if code, reason := phoneAnswer(t, srv, p); code != http.StatusUnauthorized || reason != "session_expired" {
+		t.Fatalf("phone: %d %q, want 401 session_expired", code, reason)
 	}
-	if !sessionAlive(srv, browser) {
-		t.Fatal("the web session ended")
+	if sessionAlive(srv, browser) {
+		t.Fatal("the web session goes on")
 	}
 }
 

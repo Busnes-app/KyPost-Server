@@ -128,6 +128,138 @@ func TestAppOffPausesThePerson(t *testing.T) {
 	}
 }
 
+// phoneOfSignIn pairs a phone with the sign-in sid, as a QR code shown by that browser does.
+func phoneOfSignIn(t *testing.T, srv *Server, u users.User, sid string) phone {
+	t.Helper()
+	store, err := srv.userStore(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := phone{id: "phone-of-" + sid, secret: "secret of " + sid}
+	set, now := srv.ssoStore.Load(), time.Now().UTC()
+	if err := store.UpsertNativeDeviceByID(state.NativeDevice{
+		DeviceID: p.id, Platform: "android", PushToken: "push-" + sid, UserID: u.ID, SecretHash: users.HashDeviceSecret(p.secret),
+		SSOIssuer: set.IssuerURL, SSOClientID: set.ClientID, SSOSubject: u.SSOSub, SSOSID: sid, SSOIssuedAt: now.Unix(),
+		ExpiresAt: now.Add(time.Hour).Unix(), HardExpiresAt: now.Add(time.Hour).Unix(), RegisteredAt: now.Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// The app is off for everyone, or for the staff organisation. No organisation's status says
+// so, and the update that pauses the person is withheld: the sign-in ends at once, as expired,
+// and no phone erases. The update then pauses them as ever.
+func TestAppOffWithoutItsUpdate(t *testing.T) {
+	for name, org := range map[string]string{"for everyone": orgA, "for the staff organisation": staffOrg} {
+		t.Run(name, func(t *testing.T) {
+			srv, idp, db := nativeMultiSSOServer(t)
+			var roles []any
+			if org == staffOrg { // its people are administrators here
+				roles = []any{"kypost.admin"}
+			}
+			alice := provisionMember(t, srv, db, "alice", org, roles...)
+			feed := suiteFeed(t, idp)
+			if org != staffOrg {
+				feed.set(0, listed(org, "active", orgRow(t, db, org).Revision))
+			}
+			browser, other := hostedBrowser(t, srv, idp, "alice", "sid-1", org), hostedBrowser(t, srv, idp, "alice", "sid-2", org)
+			p, otherPhone := phoneOfSignIn(t, srv, alice, "sid-1"), phoneOfSignIn(t, srv, alice, "sid-2")
+			hears := func(when string, p phone, code int, reason string) {
+				t.Helper()
+				if got, why := phoneAnswer(t, srv, p); got != code || why != reason {
+					t.Errorf("%s: %s hears %d %q, want %d %q", when, p.id, got, why, code, reason)
+				}
+			}
+			hears("before", p, http.StatusOK, "")
+			if code := backchannelLogout(t, srv, idp, "alice", "sid-1", org, "org_not_active"); code != http.StatusOK {
+				t.Fatalf("logout: %d", code)
+			}
+			hears("no update yet", p, http.StatusUnauthorized, "session_expired")
+			hears("no update yet", otherPhone, http.StatusOK, "") // its own logout does that
+			if sessionAlive(srv, browser) || !sessionAlive(srv, other) {
+				t.Error("not exactly the sign-in named by the logout ended")
+			}
+			revision := 1
+			update := func(active bool, reason string) {
+				t.Helper()
+				revision++
+				u := orgUser("alice", org, active, roles...)
+				if reason != "" {
+					u["ky_reason"] = reason
+				}
+				directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.updated", fmt.Sprint("ev-late-", revision), revision, u))
+			}
+			update(false, "org_not_active")
+			if u, _ := srv.users.Get(alice.ID); !u.Active || !u.Paused {
+				t.Fatalf("active %v paused %v, want a pause", u.Active, u.Paused)
+			}
+			hears("paused", p, http.StatusForbidden, "org_not_active")
+			hears("paused", otherPhone, http.StatusForbidden, "org_not_active")
+			// Known as paused now, so a later logout ends nothing.
+			if code := backchannelLogout(t, srv, idp, "alice", "sid-2", org, "org_not_active"); code != http.StatusOK {
+				t.Fatalf("logout while paused: %d", code)
+			}
+			update(true, "")
+			hears("on again", p, http.StatusUnauthorized, "session_expired")
+			hears("on again", otherPhone, http.StatusOK, "")
+			if !sessionAlive(srv, other) || !sessionAlive(srv, hostedBrowser(t, srv, idp, "alice", "sid-3", org)) {
+				t.Error("on again: a kept or a new sign-in doesn't work")
+			}
+			update(false, "access_ended")
+			hears("access ended", p, http.StatusUnauthorized, "device_revoked")
+		})
+	}
+}
+
+// Self-hosted, a logout ends the web session it names and no phone, whatever its reason. The
+// phone has no sign-in, so it goes on until the update pauses the person.
+func TestAppOffSelfHosted(t *testing.T) {
+	srv, idp := setupSSOTestServer(t)
+	srv.pairingSecret = testSyncKey
+	update := func(revision int, active bool, reason string) {
+		t.Helper()
+		u := scimUser("alice", "u_alice", active)
+		if reason != "" {
+			u["ky_reason"] = reason
+		}
+		directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.updated", fmt.Sprint("ev-own-", revision), revision, u))
+	}
+	update(1, true, "")
+	first, second := ssoSignIn(t, srv, idp, "alice", "sid-1"), ssoSignIn(t, srv, idp, "alice", "sid-2")
+	u, err := srv.users.GetBySSOSub("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p phone
+	p.id, p.secret = pairNativeDevice(t, srv, u.ID, "phone")
+	hears := func(when string, code int, reason string) {
+		t.Helper()
+		if got, why := phoneAnswer(t, srv, p); got != code || why != reason {
+			t.Errorf("%s: phone hears %d %q, want %d %q", when, got, why, code, reason)
+		}
+	}
+	logout := func(sid string) {
+		t.Helper()
+		if rec := postLogout(srv, logoutForm(idp.LogoutToken(t, "alice", sid, func(c map[string]any) { c["ky_reason"] = "org_not_active" }))); rec.Code != http.StatusOK {
+			t.Fatalf("logout of %s: %d %s", sid, rec.Code, rec.Body)
+		}
+	}
+	logout("sid-1")
+	hears("logout first", http.StatusOK, "")
+	if sessionAlive(srv, first) || !sessionAlive(srv, second) {
+		t.Error("not exactly the session named by the logout ended")
+	}
+	update(2, false, "org_not_active")
+	hears("paused", http.StatusForbidden, "org_not_active")
+	logout("sid-2")
+	update(3, true, "")
+	hears("on again", http.StatusOK, "")
+	if !sessionAlive(srv, second) {
+		t.Error("the session kept by the pause ended")
+	}
+}
+
 // A paused person can still sign out, and only with the session's own token.
 func TestAppOffStillLetsPeopleSignOut(t *testing.T) {
 	p, _ := newPausable(t)
