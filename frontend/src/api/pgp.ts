@@ -1,4 +1,4 @@
-import { privateContacts, withBook, findRow, localRecipients, localSigners, savedKeys, signingVersionsNow, type SavedKey } from "../lib/contactBook";
+import { privateContacts, withBook, findRow, localRecipients, localSigners, publicInfo, savedKeys, signingVersionsNow, type SavedKey } from "../lib/contactBook";
 import { withSSOStepUp } from "./stepup";
 import { parseKeyringMetadata, type KeyringMetadata } from "../lib/pgpKeyring";
 import { getJSON, postJSON, putJSON, deleteJSON, HttpError } from "./client";
@@ -487,13 +487,39 @@ async function hostedRecipients(addresses: string[], sign: boolean): Promise<{ r
     if (hosted.some((a) => { const r = server.get(a); return !r || (r.usable && !(r.publicKey && r.fingerprint)); })) throw unknown();
   }
   const saved = await savedKeys(asked);
+  // Contacts are compared with the key itself, not with what the answer calls it.
+  const known = hosted.filter((a) => saved.has(a) && server.get(a)?.usable);
+  for (const a of known) {
+    const r = server.get(a)!;
+    if ((await publicInfo(r.publicKey!)).fingerprint.toUpperCase() !== r.fingerprint!.toUpperCase()) throw unknown();
+  }
+  // A saved v4 key beside the server's v6 one: only the server's own v4 key tells whether it is current.
+  const older = known.filter((a) => server.get(a)!.selectedCapability !== "v4" && pinsOf(saved.get(a)!).every((k) => k.version === 4));
+  const current = new Map<string, ResolvedRecipientKey>();
+  if (older.length > 0) {
+    const { results } = await postJSON<{ results: ResolvedRecipientKey[] }>("/api/pgp/recipients/resolve", { addresses: older, ...request, acceptsV6: false });
+    for (const r of results) {
+      if (r.usable && (!r.publicKey || (await publicInfo(r.publicKey)).fingerprint.toUpperCase() !== r.fingerprint?.toUpperCase())) throw unknown();
+      current.set(bare(r.address), r);
+    }
+    if (older.some((a) => !current.has(a))) throw unknown();
+  }
   const signs = sign ? await signingVersionsNow() : undefined;
-  const chosen = new Map(asked.map((a) => [a, recipientKey(a, server.get(a), saved.get(a) ?? [], signs)]));
+  const chosen = new Map(asked.map((a) => [a, recipientKey(a, server.get(a), saved.get(a) ?? [], signs, current.get(a))]));
   return { results: addresses.map((address) => ({ ...chosen.get(bare(address))!, address })) };
 }
 
+const signingMismatch = (address: string) => `Your signing key doesn't match the key saved for ${address}. Turn off Sign, or add a matching key in Security.`;
+
+/** The saved keys that count: once a key is confirmed, one that nobody confirmed vouches for nothing. */
+function pinsOf(saved: SavedKey[]): SavedKey[] {
+  const confirmed = saved.filter((k) => k.confirmed);
+  return confirmed.length > 0 ? confirmed : saved;
+}
+
 /**
- * One recipient's key. server is absent for an outside address.
+ * One recipient's key. server is absent for an outside address; serverV4 is the server's v4
+ * key, asked for when it chose v6 and Contacts has v4 alone.
  *
  * A saved key that the server's answer contradicts stops the send: it is what a new key
  * looks like, and what a swapped one looks like. Readable instead is not offered.
@@ -502,13 +528,14 @@ export function recipientKey(
   address: string,
   server: ResolvedRecipientKey | undefined,
   saved: SavedKey[],
-  signs?: Set<number>
+  signs?: Set<number>,
+  serverV4?: ResolvedRecipientKey
 ): ResolvedRecipientKey {
   const own = (keys: SavedKey[]): ResolvedRecipientKey => {
     const usable = keys.filter((k) => k.confirmed && k.encrypts).sort((a, b) => b.version - a.version);
     const key = usable.find((k) => !signs || signs.has(k.version));
     if (!key) {
-      if (usable.length > 0) throw new Error(`Your signing key doesn't match the key saved for ${address}. Turn off Sign, or add a matching key in Security.`);
+      if (usable.length > 0) throw new Error(signingMismatch(address));
       return { address, tier: "none", usable: false, ...(keys.some((k) => k.confirmed) ? { brokenKey: true } : {}) };
     }
     if (usable.some((k) => k.version === key.version && k.fingerprint !== key.fingerprint)) {
@@ -521,18 +548,21 @@ export function recipientKey(
   if (!server.usable) {
     throw new Error(`${address} had a key in your Contacts and has none now. Ask them about it${server.unreachable ? "" : ", then remove the saved key to send without it"}. Nothing was sent.`);
   }
-  // Once a key is confirmed, one that nobody confirmed vouches for nothing.
-  const confirmed = saved.filter((k) => k.confirmed);
-  const pins = confirmed.length > 0 ? confirmed : saved;
-  if (pins.some((k) => k.fingerprint.toUpperCase() === server.fingerprint?.toUpperCase())) return server;
+  const pins = pinsOf(saved);
+  const pinned = (key: ResolvedRecipientKey) => pins.some((k) => k.fingerprint.toUpperCase() === key.fingerprint?.toUpperCase());
+  if (pinned(server)) return server;
   const version = server.selectedCapability === "v4" ? 4 : 6;
-  // Only a new v6 key beside a saved v4 one is no contradiction. The confirmed key stays in use.
+  // A new v6 key is no contradiction while the saved v4 key is still theirs. A confirmed one
+  // then stays in use, as the server has it now.
   if (version === 6 && pins.every((k) => k.version === 4)) {
-    const kept = own(pins);
-    if (kept.brokenKey) {
+    if (serverV4?.usable && pinned(serverV4)) {
+      if (!pins[0].confirmed) return server;
+      if (signs && !signs.has(4)) throw new Error(signingMismatch(address));
+      return serverV4;
+    }
+    if (own(pins).brokenKey) {
       throw new Error(`The key you confirmed for ${address} can't be used: it has expired, was revoked or is damaged. They have a new key now. Check its fingerprint with them, then update the contact. Nothing was sent.`);
     }
-    return kept.usable ? kept : server;
   }
   // The server picks a key we can sign for, so a v4 one beside a confirmed v6 key may only
   // mean that we can't sign for that. own says so.

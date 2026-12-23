@@ -9,6 +9,7 @@ vi.mock("./client", () => ({ postJSON: (url: string, body: { addresses: string[]
 const saved = new Map<string, SavedKey[]>();
 vi.mock("../lib/contactBook", () => ({
   savedKeys: async () => saved,
+  publicInfo: async (key: string) => ({ fingerprint: key.split(" ")[1] }),
   signingVersionsNow: async () => new Set([4, 6]),
   privateContacts: () => true
 }));
@@ -24,25 +25,31 @@ const answer = (version: 4 | 6, fingerprint: string): ResolvedRecipientKey =>
 const none: ResolvedRecipientKey = { address: "a@x.test", usable: false, tier: "none" };
 
 describe("recipientKey", () => {
-  it.each<[string, ResolvedRecipientKey | undefined, SavedKey[], string | undefined]>([
+  it.each<[string, ResolvedRecipientKey | undefined, SavedKey[], string | undefined, ResolvedRecipientKey?]>([
     ["the server's key without a contact", answer(6, "S6"), [], "server S6"],
     ["the server's key when the contact has the same", answer(6, "s6"), [key(6, "S6"), key(4, "S4")], "server s6"],
-    ["the confirmed v4 key while only the v6 one is new", answer(6, "S6"), [key(4, "S4")], "key S4"],
-    ["the confirmed v4 key, though the new v6 one is saved unconfirmed", answer(6, "S6"), [key(6, "S6", { confirmed: false }), key(4, "S4")], "key S4"],
-    ["the server's key beside an unconfirmed v4 key that expired", answer(6, "S6"), [key(4, "S4", { confirmed: false, encrypts: false })], "server S6"],
+    ["the confirmed v4 key while only the v6 one is new", answer(6, "S6"), [key(4, "S4")], "server s4", answer(4, "s4")],
+    ["the server's renewed v4 key while only the v6 one is new", answer(6, "S6"), [key(4, "S4", { encrypts: false })], "server S4", answer(4, "S4")],
+    ["the confirmed v4 key, though the new v6 one is saved unconfirmed", answer(6, "S6"), [key(6, "S6", { confirmed: false }), key(4, "S4")], "server S4", answer(4, "S4")],
+    ["the server's key beside an unconfirmed v4 key that expired", answer(6, "S6"), [key(4, "S4", { confirmed: false, encrypts: false })], "server S6", answer(4, "S4")],
     ["the server's renewed copy of a confirmed key that expired", answer(4, "S4"), [key(4, "S4", { encrypts: false })], "server S4"],
-    ["the server's key beside a v4 key nobody confirmed", answer(6, "S6"), [key(4, "S4", { confirmed: false })], "server S6"],
+    ["the server's key beside a v4 key nobody confirmed", answer(6, "S6"), [key(4, "S4", { confirmed: false })], "server S6", answer(4, "S4")],
     ["no key where the server has none", none, [], undefined],
     ["a confirmed key of an outside contact", undefined, [key(4, "O4")], "key O4"],
     ["no key for an outside contact nobody confirmed", undefined, [key(4, "O4", { confirmed: false })], undefined],
     ["no key for an outside contact whose key expired", undefined, [key(4, "O4", { encrypts: false })], undefined],
     ["no key for a stranger outside", undefined, [], undefined]
-  ])("uses %s", (_name, server, keys, want) => {
-    const got = recipientKey("a@x.test", server, keys);
+  ])("uses %s", (_name, server, keys, want, serverV4) => {
+    const got = recipientKey("a@x.test", server, keys, undefined, serverV4);
     expect([got.usable, got.publicKey]).toEqual([want !== undefined, want]);
   });
 
-  it.each<[string, ResolvedRecipientKey | undefined, SavedKey[], RegExp]>([
+  it.each<[string, ResolvedRecipientKey | undefined, SavedKey[], RegExp, ResolvedRecipientKey?]>([
+    ["new v4 and v6 keys where Contacts has the old v4 one", answer(6, "NEW6"), [key(4, "OLD")], /changed/, answer(4, "NEW4")],
+    ["the same with an old v4 key nobody confirmed", answer(6, "NEW6"), [key(4, "OLD", { confirmed: false })], /changed/, answer(4, "NEW4")],
+    ["the same with both new keys saved unconfirmed", answer(6, "NEW6"), [key(4, "OLD"), key(6, "NEW6", { confirmed: false }), key(4, "NEW4", { confirmed: false })], /changed/, answer(4, "NEW4")],
+    ["a v6 key alone where Contacts has a v4 one", answer(6, "NEW6"), [key(4, "OLD")], /changed/, none],
+    ["a v6 key when the server didn't say which v4 key is current", answer(6, "NEW6"), [key(4, "OLD")], /changed/],
     ["another v4 key", answer(4, "NEW"), [key(4, "OLD")], /changed/],
     ["another v6 key", answer(6, "NEW"), [key(6, "OLD"), key(4, "S4")], /changed/],
     ["another v4 key nobody confirmed", answer(4, "NEW"), [key(4, "OLD", { confirmed: false })], /changed/],
@@ -54,8 +61,8 @@ describe("recipientKey", () => {
     ["a new v6 key saved unconfirmed while the confirmed v4 one can't be used", answer(6, "NEW"), [key(6, "NEW", { confirmed: false }), key(4, "OLD", { encrypts: false })], /can't be used/],
     ["no key any more", none, [key(4, "OLD")], /none now/],
     ["two different outside keys", undefined, [key(4, "A"), key(4, "B")], /more than one/]
-  ])("stops the send for %s", (_name, server, keys, why) => {
-    expect(() => recipientKey("a@x.test", server, keys)).toThrow(why);
+  ])("stops the send for %s", (_name, server, keys, why, serverV4) => {
+    expect(() => recipientKey("a@x.test", server, keys, undefined, serverV4)).toThrow(why);
   });
 
   it("tells a confirmed key that can't be used from no key", () => {
@@ -75,6 +82,7 @@ describe("recipientKey", () => {
       expect(() => recipientKey("a@x.test", v4, keys, new Set([4, 6]))).toThrow(/changed/);
     }
     expect(() => recipientKey("a@x.test", v4, [key(6, "S6"), key(4, "OLD")], new Set([4]))).toThrow(/changed/);
+    expect(() => recipientKey("a@x.test", answer(6, "S6"), [key(4, "S4")], new Set([6]), v4)).toThrow(/signing key doesn't match/);
   });
 
   it("never turns a key we can't sign for into a readable copy", () => {
@@ -112,6 +120,32 @@ describe("resolveHostedRecipients", () => {
     saved.set("none@home.test", [key(4, "OLD")]);
     await expect(ask({ encryptedOnly: true })).rejects.toThrow(/none now\. Ask them about it\. Nothing was sent/);
     await expect(ask({})).rejects.toThrow(/remove the saved key/);
+  });
+
+  describe("with a saved v4 key where the server chose v6", () => {
+    const send = async (v4: object | undefined, v6: object = {}) => {
+      saved.set("bob@home.test", [key(4, "S4")]);
+      postJSON.mockImplementation(async (url, body) => ({ results: body.addresses.flatMap((a): object[] =>
+        url.endsWith("/check") ? [status(a, true)]
+          : (body as { acceptsV6?: boolean }).acceptsV6 ? [{ ...answer(6, "S6"), address: a, ...v6 }]
+            : v4 ? [{ ...answer(4, "S4"), address: a, ...v4 }] : []) }));
+      return (await resolveHostedRecipients(["bob@home.test"], true)).results[0].publicKey;
+    };
+
+    it("asks whether the saved key is current, and uses the server's copy of it", async () => {
+      expect(await send({})).toBe("server S4");
+      expect(postJSON.mock.calls.slice(-1)[0]).toEqual(["/api/pgp/recipients/resolve", { addresses: ["bob@home.test"], sign: true, acceptsV6: false }]);
+    });
+
+    it("sends nothing to a key that is no longer theirs", async () => {
+      await expect(send({ publicKey: "server NEW", fingerprint: "NEW" })).rejects.toThrow(/changed/);
+    });
+
+    it("sends nothing without an answer, or when a key isn't the one the answer names", async () => {
+      await expect(send(undefined)).rejects.toThrow("Could not check");
+      await expect(send({ publicKey: "server OTHER" })).rejects.toThrow("Could not check");
+      await expect(send({}, { publicKey: "server OTHER" })).rejects.toThrow("Could not check");
+    });
   });
 
   it.each(["check", "resolve"])("treats a recipient missing from the %s answer as unknown, not as keyless", async (missing) => {

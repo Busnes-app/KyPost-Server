@@ -1713,7 +1713,9 @@ hasn't named yet, Send stops once and names them.
   server's own domains with `hosted`; only for those is the key fetched. A key saved in
   Contacts can't replace that answer, only stop the send: when it differs, or when the
   server has no key any more. If any saved key is confirmed, only confirmed ones count. If
-  only the v6 key is new, the confirmed v4 key stays in use.
+  only the v6 key is new, the confirmed v4 key stays in use: compose asks the server for its
+  v4 key too, and uses that one if it is the confirmed key. If it isn't, the send stops.
+  Fingerprints are computed from the keys, not taken from the answer.
   Outside addresses get an encrypted copy only with a confirmed key in Contacts.
 - **A confirmed key that can't be used** (expired, revoked, damaged; `brokenKey`) is not "no
   key" either. Compose asks: get the new key, or go on without it. Only that answer, given
