@@ -515,6 +515,11 @@ func (s *Server) purgeRoot(ctx context.Context, scope tenancy.PurgeScope, snap t
 	if err := s.dropFromMailboxes(ctx, snap.Users); err != nil {
 		return err
 	}
+	if scope.Subject != "" { // an org's mailboxes are gone by now
+		if err := s.dropReads(ctx, scope.Org, snap.Users); err != nil {
+			return err
+		}
+	}
 	if err := s.globalStore.PurgeUsers(ctx, rootStateKeys(snap, scope)); err != nil {
 		return err
 	}
@@ -526,7 +531,7 @@ func (s *Server) purgeRoot(ctx context.Context, scope tenancy.PurgeScope, snap t
 
 // purgeChecks names the final check's parts; tenancy.PurgeCoverage maps every org-owned and
 // derived store of the classification to one of them.
-var purgeChecks = []string{"users.json", "user_orgs", "root-state", "directories", "schemas", "pickup", "ingress", "ledger", "documents", "doc_keys", "objects"}
+var purgeChecks = []string{"users.json", "user_orgs", "root-state", "directories", "schemas", "pickup", "ingress", "ledger", "documents", "doc_keys", "objects", "shared_reads"}
 
 // objectPrefixes selects the whole org or only the snapshot's mailboxes in each served cell.
 func (s *Server) objectPrefixes(scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot) []string {
@@ -584,6 +589,9 @@ func (s *Server) purgeLeft(ctx context.Context, snap tenancy.PurgeSnapshot, gone
 		if scope.Subject == "" {
 			n, err := volumes.KeyRows(ctx, s.stateDir, scope.Org)
 			note("doc_keys", n, err)
+		} else {
+			n, err := s.readsLeft(ctx, scope.Org, snap.Users)
+			note("shared_reads", n, err)
 		}
 		for _, prefix := range s.objectPrefixes(scope, snap) {
 			keys, err := s.objects.List(ctx, prefix)

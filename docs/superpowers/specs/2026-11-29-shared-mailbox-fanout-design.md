@@ -118,12 +118,21 @@ Amendment of 2026-12-23. A shared mailbox outlives its owner.
   only disabled and waits there. With no member at all it is erased with its owner.
 - **The former owner** stays in the list as an ordinary member, so they can go on reading if they
   come back. That can make the list one longer than the limit.
-- **What stays the same:** the address and its generation, the mail, routes, queued mail and the
-  storage's identity. All of them are bound to the founder in the ledger row, which never changes.
+- **Queued mail** names the account that queued it (`OutboundJob.Account`) and goes out only while
+  that account owns the mailbox. After a hand-over the former owner's automatic answers and other
+  waiting messages are dropped, and scheduled ones become drafts in the mailbox when they are due.
+- **An erased owner** gets no read grants, and those from an earlier hand-over are deleted. The
+  erasure's final check counts them (`shared_reads`) in every shared mailbox of the org.
+- **What stays the same:** the address and its generation, the mail, routes and the storage's
+  identity. All of them are bound to the founder in the ledger row, which never changes.
   The current owner is one `meta` row, `handover:<mailbox ID>`.
 - **Order.** The directory event that ends the access also passes the mailbox on, in one ledger
-  write. The member list, the owner of the mailbox's documents and the audit entry
-  (`mailbox.hand_over`, opaque IDs) come first and can be repeated. An erasure passes the mailboxes
+  write. The audit entry `mailbox.hand_over` "started" (an ID, and the opaque IDs of the mailbox
+  and both accounts), the member list, the former owner's read grants and the owner of the
+  mailbox's documents come first. They can be repeated, and if one fails nothing passes on. After
+  each org poll `finishHandOvers` writes "completed" under the same ID once the ledger names the
+  new owner, and for a day it repeats a hand-over that started and did not happen. A "started"
+  without "completed" is one that did not happen. An erasure passes the mailboxes
   on and commits that under the directory fence before it records what it will delete, so a hand-over,
   an erasure and a change of members cannot cross. If a hand-over fails, the erasure does not start.
   After a restore nobody can know from the database who was a member last. While the restore hold

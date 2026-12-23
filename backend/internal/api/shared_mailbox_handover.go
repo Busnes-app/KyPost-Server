@@ -3,12 +3,15 @@ package api
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -87,41 +90,129 @@ func (h sharedMailboxes) Closed(ctx context.Context, userIDs []string) (map[stri
 	})
 }
 
-// HandOver keeps the former owner as a member who can go on reading, gives the mailbox's
-// documents to the new owner's account and writes the audit entry.
-func (h sharedMailboxes) HandOver(ctx context.Context, box, from, to string) error {
-	if h.s.backup == nil {
-		return errors.New("a mailbox hand-over needs the audit log")
-	}
+const handOverAudit = "mailbox.hand_over"
+
+type handOver struct {
+	ID   string `json:"id"`
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+// HandOver records that the mailbox is to pass on, keeps the former owner as a member who can
+// go on reading, unless they are being erased, and gives the mailbox's documents to the new
+// owner's account. Every step can be repeated and any failure leaves the owner as it is. The
+// ledger commits after it, so finishHandOvers records that it has happened.
+func (h sharedMailboxes) HandOver(ctx context.Context, box, from, to string, erased bool) (err error) {
+	defer func() {
+		if err != nil {
+			h.s.logger.Error("a shared mailbox was not passed on; it is tried again", "target", box, "error", err.Error())
+		}
+	}()
 	a, ok, err := h.s.ssoLifecycle.NativeMailboxAssignment(box)
 	if err != nil || !ok {
 		return cmp.Or(err, sso.ErrNativeMailboxUnknown)
 	}
+	if err := h.s.startHandOver(ctx, box, from, to); err != nil {
+		return err
+	}
 	if err := tenancy.KeepFormerOwner(ctx, h.s.tenancy, box, from); err != nil {
 		return err
 	}
-	if err := vol.OpenDocument(a.Dir(h.s.stateDir)).ChangeOwner(ctx, to); err != nil {
-		return err
+	if !erased {
+		st, err := h.s.openAssigned(a)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		if err := st.GrantReads(ctx, from, pgpmail.OuterPlaceholderSubject); err != nil {
+			return err
+		}
 	}
-	// What the former owner can still read is a comfort, never a reason to keep the
-	// mailbox closed for everybody else.
-	if err := h.grantReads(ctx, a, from); err != nil {
-		h.s.logger.Error("a former mailbox owner may not see its earlier mail", "target", box, "error", err.Error())
-	}
-	if err := h.s.backup.Audit("mailbox.hand_over", "system", "mailbox:"+box, "verified", map[string]any{"from": from, "to": to}); err != nil {
-		return err
-	}
-	h.s.logger.Info("native mailbox change", "actor", "system", "action", "hand_over", "target", box, "from", from, "to", to, "result", "ok")
-	return nil
+	return vol.OpenDocument(a.Dir(h.s.stateDir)).ChangeOwner(ctx, to)
 }
 
-func (h sharedMailboxes) grantReads(ctx context.Context, a sso.NativeAssignment, member string) error {
-	st, err := mailbox.OpenExisting(filepath.Join(a.Dir(h.s.stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
+func (s *Server) openAssigned(a sso.NativeAssignment) (*mailbox.Store, error) {
+	return mailbox.OpenExisting(filepath.Join(a.Dir(s.stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
+}
+
+// startHandOver writes the audit entry for a hand-over that is about to happen, once however
+// often it is tried.
+func (s *Server) startHandOver(ctx context.Context, box, from, to string) error {
+	if s.backup == nil {
+		return errors.New("a mailbox hand-over needs the audit log")
+	}
+	open, err := s.globalStore.UnfinishedAudits(ctx, handOverAudit)
 	if err != nil {
 		return err
 	}
-	defer st.Close()
-	return st.GrantReads(ctx, member, pgpmail.OuterPlaceholderSubject)
+	for _, row := range open {
+		var h handOver
+		if row.Target != "mailbox:"+box || json.Unmarshal([]byte(row.Details), &h) != nil {
+			continue
+		}
+		if h.From == from && h.To == to {
+			return nil
+		}
+		if h.To == from { // happened, and the mailbox passes on again already
+			if err := s.auditHandOver(box, "completed", h); err != nil {
+				return err
+			}
+		}
+	}
+	id, err := fsutil.NewUUIDv4()
+	if err != nil {
+		return err
+	}
+	return s.auditHandOver(box, "started", handOver{ID: id, From: from, To: to})
+}
+
+// auditHandOver writes opaque account and mailbox IDs only.
+func (s *Server) auditHandOver(box, outcome string, h handOver) error {
+	if err := s.backup.Audit(handOverAudit, "system", "mailbox:"+box, outcome, map[string]any{"id": h.ID, "from": h.From, "to": h.To}); err != nil {
+		return err
+	}
+	s.logger.Info("native mailbox change", "actor", "system", "action", "hand_over", "target", box, "from", h.From, "to", h.To, "result", outcome)
+	return nil
+}
+
+// handOverRetry is how long finishHandOvers itself repeats a hand-over that did not happen;
+// after it only the next directory event does.
+const handOverRetry = 24 * time.Hour
+
+// finishHandOvers completes the audit entries of hand-overs the ledger has committed. One that
+// has started and not happened is tried again. It runs after every org poll, so a process that
+// ends in between leaves nothing behind.
+func (s *Server) finishHandOvers(ctx context.Context, now time.Time) error {
+	if s.backup == nil || !s.nativeMail {
+		return nil
+	}
+	open, err := s.globalStore.UnfinishedAudits(ctx, handOverAudit)
+	if err != nil {
+		return err
+	}
+	tried := false
+	for _, row := range open {
+		var h handOver
+		if err := json.Unmarshal([]byte(row.Details), &h); err != nil {
+			return err
+		}
+		box := strings.TrimPrefix(row.Target, "mailbox:")
+		owner, err := s.extraMailboxOwner(box)
+		if at, atErr := time.Parse(time.RFC3339, row.At); err == nil && owner != h.To && !tried && atErr == nil && now.Sub(at) < handOverRetry {
+			tried = true
+			s.passMailboxesOn(ctx)
+			owner, err = s.extraMailboxOwner(box)
+		}
+		if err != nil {
+			return err
+		}
+		if owner == h.To {
+			if err := s.auditHandOver(box, "completed", h); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // passMailboxesOn applies the hand-over rule after an account was switched on or off here,
@@ -163,4 +254,75 @@ func (s *Server) dropFromMailboxes(ctx context.Context, ids []string) error {
 		}
 	}
 	return nil
+}
+
+// eachSharedMailbox runs fn on every additional mailbox of org that none of ids owns.
+//
+// ponytail: it opens each of them; keep an index of the grants if erasures ever need it.
+func (s *Server) eachSharedMailbox(ctx context.Context, org string, ids []string, fn func(*mailbox.Store) error) error {
+	if !s.nativeMail {
+		return nil
+	}
+	all, err := s.ssoLifecycle.NativeMailboxesWithoutAddresses()
+	if err != nil {
+		return err
+	}
+	for _, m := range all {
+		if m.Kind != "extra" || slices.Contains(ids, m.User) {
+			continue
+		}
+		u, err := s.users.Get(m.User)
+		if errors.Is(err, users.ErrNotFound) {
+			continue // its own purge takes it
+		}
+		if err != nil {
+			return err
+		}
+		if u.OrgID != org {
+			continue
+		}
+		a, ok, err := s.ssoLifecycle.NativeMailboxAssignment(m.ID)
+		if err != nil {
+			return err
+		}
+		if !ok || a.Source == "" {
+			continue
+		}
+		st, err := s.openAssigned(a)
+		if err != nil {
+			return err
+		}
+		err = fn(st)
+		_ = st.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// dropReads takes erased accounts' grants out of the mailboxes that stay.
+func (s *Server) dropReads(ctx context.Context, org string, ids []string) error {
+	return s.eachSharedMailbox(ctx, org, ids, func(st *mailbox.Store) error {
+		for _, id := range ids {
+			if err := st.DropReads(ctx, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Server) readsLeft(ctx context.Context, org string, ids []string) (left int, err error) {
+	err = s.eachSharedMailbox(ctx, org, ids, func(st *mailbox.Store) error {
+		for _, id := range ids {
+			n, err := st.ReadGrants(ctx, id)
+			if err != nil {
+				return err
+			}
+			left += n
+		}
+		return nil
+	})
+	return left, err
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/processor"
@@ -171,6 +172,23 @@ func (hx *handoverFixture) audited() (rows []state.BackupAudit) {
 	return rows
 }
 
+// passed asserts that the audit log holds one hand-over, started and completed under one ID,
+// with opaque IDs only.
+func (hx *handoverFixture) passed(from, to users.User) {
+	hx.t.Helper()
+	check(hx.orgFixture, hx.srv.finishHandOvers(context.Background(), time.Now()))
+	check(hx.orgFixture, hx.srv.finishHandOvers(context.Background(), time.Now()))
+	rows := hx.audited() // newest first
+	if len(rows) != 2 || rows[0].Outcome != "completed" || rows[1].Outcome != "started" || rows[0].Details != rows[1].Details {
+		hx.t.Fatalf("audit %+v", rows)
+	}
+	var h map[string]string
+	check(hx.orgFixture, json.Unmarshal([]byte(rows[0].Details), &h))
+	if rows[0].Actor != "system" || rows[0].Target != "mailbox:"+hx.box || len(h) != 3 || len(h["id"]) != 36 || h["from"] != from.ID || h["to"] != to.ID || len(from.ID) != 36 {
+		hx.t.Fatalf("audit %+v", rows[0])
+	}
+}
+
 // TestErasingAnOwnerKeepsTheSharedMailbox: a shared mailbox outlives its owner. It passes to
 // a member, with its address and its mail, before anything of the erased owner is deleted,
 // and goes on receiving, sealed to those who are left. It goes only with its last owner.
@@ -199,10 +217,7 @@ func runEraseOwner(t *testing.T, tableMode bool) {
 	if !hx.reads(hx.a.User, next) || !hx.reads(late, next) {
 		t.Fatal("new mail is not sealed to the new owner and the member")
 	}
-	rows := hx.audited()
-	if len(rows) != 1 || rows[0].Actor != "system" || rows[0].Target != "mailbox:"+hx.box || string(rows[0].Details) != `{"from":"`+hx.other.ID+`","to":"`+hx.a.ID+`"}` {
-		t.Fatalf("audit %+v", rows)
-	}
+	hx.passed(hx.other.User, hx.a.User)
 	hx.erase("member-a")
 	hx.owner(late, true)
 	last := hx.deliver("last")
@@ -270,9 +285,7 @@ func TestAClosedOwnersSharedMailboxPassesOn(t *testing.T) {
 			if w := hx.call(hx.other, http.MethodPost, "/api/inbox/folders", `{"mailbox":"x"}`, map[string]string{mailboxHeader: hx.box}); w.Code != http.StatusNotFound {
 				t.Fatal("the former owner still writes as the owner", w.Code, w.Body)
 			}
-			if rows := hx.audited(); len(rows) != 1 {
-				t.Fatalf("audit %+v", rows)
-			}
+			hx.passed(hx.other.User, hx.a.User)
 		})
 	}
 }
@@ -357,7 +370,7 @@ func TestAnInterruptedHandOverIsRepeated(t *testing.T) {
 	if w := postDirectory(t, hx.srv, testSyncKey, "user.erased", "ev-erase", 2, event); w.Code == http.StatusOK {
 		t.Fatal("an erasure went on without the hand-over", w.Body)
 	}
-	if owner, err := hx.srv.extraMailboxOwner(hx.box); err != nil || owner != hx.other.ID {
+	if owner, err := hx.srv.extraMailboxOwner(hx.box); err != nil || owner != hx.other.ID || len(hx.audited()) != 0 {
 		t.Fatal("a failed hand-over changed the owner", owner, err)
 	}
 	if live, err := tenancy.LivePurges(context.Background(), hx.db); err != nil || len(live) != 0 {
@@ -476,5 +489,153 @@ func TestARestoreDoesNotEraseASharedMailbox(t *testing.T) {
 				t.Fatal("a mailbox confirmed as nobody else's stayed", err)
 			}
 		})
+	}
+}
+
+// grants counts who may read the mailbox's mail as a member.
+func (hx *handoverFixture) grants(u users.User) int {
+	hx.t.Helper()
+	a, _, err := hx.srv.ssoLifecycle.NativeMailboxAssignment(hx.box)
+	check(hx.orgFixture, err)
+	st, err := hx.srv.openAssigned(a)
+	check(hx.orgFixture, err)
+	defer st.Close()
+	n, err := st.ReadGrants(context.Background(), u.ID)
+	check(hx.orgFixture, err)
+	return n
+}
+
+// TestAnErasedOwnerLeavesNoReadGrants: neither the erasure nor an earlier hand-over leaves
+// rows of theirs in the mailbox that stays, and the final check counts them.
+func TestAnErasedOwnerLeavesNoReadGrants(t *testing.T) {
+	for name, disabledFirst := range map[string]bool{"erased": false, "disabled before": true} {
+		t.Run(name, func(t *testing.T) {
+			hx, ctx := newHandoverFixture(t, false), context.Background()
+			hx.members(hx.a.ID)
+			hx.deliver("before")
+			if disabledFirst {
+				hx.event("user.updated", "member-a2", false)
+				if hx.grants(hx.other.User) != 1 {
+					t.Fatal("the disabled owner has no way back to earlier mail")
+				}
+			}
+			hx.event("user.erased", "member-a2", false)
+			hx.owner(hx.a.User, true)
+			if !disabledFirst && hx.grants(hx.other.User) != 0 {
+				t.Fatal("an erased owner was given grants")
+			}
+			// A message sealed in the meantime grants them again after the step that drops them.
+			a, _, err := hx.srv.ssoLifecycle.NativeMailboxAssignment(hx.box)
+			check(hx.orgFixture, err)
+			late := true
+			purgeStepHook = func(step int) error {
+				if step != -5 || !late {
+					return nil
+				}
+				late = false
+				st, err := hx.srv.openAssigned(a)
+				check(hx.orgFixture, err)
+				defer st.Close()
+				return st.GrantReads(ctx, hx.other.ID, pgpmail.OuterPlaceholderSubject)
+			}
+			defer func() { purgeStepHook = nil }()
+			if err := hx.srv.runPurges(ctx, time.Now()); !errors.Is(err, errPurgeLeft) || !strings.Contains(err.Error(), "shared_reads: 1") {
+				t.Fatal("the final check overlooked a grant:", err)
+			}
+			check(hx.orgFixture, hx.srv.runPurges(ctx, time.Now()))
+			if hx.grants(hx.other.User) != 0 {
+				t.Fatal("grants of an erased account stay")
+			}
+		})
+	}
+}
+
+// TestAHandOverThatStoppedHalfwayIsRepeated: the former owner's way back to earlier mail is
+// part of the hand-over, so it fails with it, and the org poll repeats it without another
+// directory event. The audit entry says completed only once the ledger has the new owner.
+func TestAHandOverThatStoppedHalfwayIsRepeated(t *testing.T) {
+	hx, ctx := newHandoverFixture(t, false), context.Background()
+	hx.members(hx.a.ID)
+	early := hx.deliver("before")
+	a, _, err := hx.srv.ssoLifecycle.NativeMailboxAssignment(hx.box)
+	check(hx.orgFixture, err)
+	db := openMailboxDB(t, filepath.Join(a.Dir(hx.srv.stateDir), "mailbox", "mailbox.db"))
+	stop, undo := "CREATE TRIGGER stop BEFORE INSERT ON shared_reads BEGIN SELECT RAISE(ABORT, 'stopped'); END", "DROP TRIGGER stop"
+	if dbbackend.Postgres() {
+		stop, undo = "ALTER TABLE shared_reads ADD CONSTRAINT stop CHECK (message_id < 0) NOT VALID", "ALTER TABLE shared_reads DROP CONSTRAINT stop"
+	}
+	_, err = db.Exec(stop)
+	check(hx.orgFixture, err)
+	hx.event("user.updated", "member-a2", false)
+	hx.owner(hx.other.User, false)
+	_, err = db.Exec(undo)
+	check(hx.orgFixture, err)
+	if rows := hx.audited(); len(rows) != 1 || rows[0].Outcome != "started" {
+		t.Fatalf("audit of a hand-over that has not happened: %+v", rows)
+	}
+	check(hx.orgFixture, hx.srv.finishHandOvers(ctx, time.Now().Add(2*handOverRetry)))
+	hx.owner(hx.other.User, false) // given up: only a directory event tries again
+	hx.passed(hx.other.User, hx.a.User)
+	if _, native, err := hx.srv.nativeMailboxAssignment(ctx, hx.a.ID, hx.box); err != nil || !native {
+		t.Fatal("the new owner is not admitted", err)
+	}
+	hx.event("user.updated", "member-a2", true)
+	if !hx.reads(hx.other.User, early) {
+		t.Fatal("the former owner came back and cannot read earlier mail")
+	}
+}
+
+// TestAHandOverSendsNothingOfTheFormerOwner: two accounts without keys can hold the very same
+// send authority, so a queued job names its account. An automatic answer is dropped, a
+// scheduled message goes to the mailbox's Drafts.
+func TestAHandOverSendsNothingOfTheFormerOwner(t *testing.T) {
+	px, ctx := newPurgeFixture(t), context.Background()
+	fx, s, box := px.orgFixture, px.srv, px.other.extra
+	check(fx, tenancy.SetMailboxMembers(ctx, px.db, box, []string{fx.a.ID}))
+	from, to := "member-a2-box@example.test", "member-a@example.test"
+	job := func(u users.User, account string) mailbox.OutboundJob {
+		raw, err := mailmsg.NormalizeSMTPMessage(mailmsg.Message{From: from, To: []string{to}, Subject: "queued", Body: "queued"}.Build())
+		check(fx, err)
+		return mailbox.OutboundJob{From: from, Deliveries: []mailbox.OutboundDelivery{{Recipients: []string{to}, Raw: raw}}, NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision, Account: account, AutoReply: true}
+	}
+	waiting := map[string]string{"its own": newID(fx), "from before accounts were named": newID(fx)}
+	check(fx, s.nativeOutbound().Queue(ctx, box, waiting["its own"], job(fx.other.User, fx.other.ID)))
+	check(fx, s.nativeOutbound().Queue(ctx, box, waiting["from before accounts were named"], job(fx.other.User, "")))
+	at := sendTime()
+	body, _ := json.Marshal(map[string]any{"to": to, "subject": "later", "body": "later", "sendAt": at.Format(time.RFC3339)})
+	id := scheduledID(t, fx.call(fx.other, http.MethodPost, "/api/mail/send", string(body), map[string]string{mailboxHeader: box}))
+
+	if w := postDirectory(t, s, testSyncKey, "user.updated", "ev-off", 2, orgUser("member-a2", orgA, false)); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body)
+	}
+	if owner, err := s.extraMailboxOwner(box); err != nil || owner != fx.a.ID {
+		t.Fatal("the mailbox did not pass on", owner, err)
+	}
+	heir, err := s.users.Get(fx.a.ID)
+	check(fx, err)
+	if heir.NativeSendEpoch != fx.other.NativeSendEpoch || heir.PGPRevision != fx.other.PGPRevision {
+		t.Fatal("the accounts differ, so this would show nothing")
+	}
+	for name, id := range waiting {
+		if _, err := s.nativeOutbound().Submit(ctx, box, id, 0); !errors.Is(err, sso.ErrNativeOutboundStale) {
+			t.Fatal("the former owner's queued answer,", name, err)
+		}
+	}
+	if err := s.nativeOutbound().Queue(ctx, box, newID(fx), job(heir, fx.other.ID)); !errors.Is(err, sso.ErrNativeOutboundStale) {
+		t.Fatal("a job made before the hand-over was queued after it", err)
+	}
+	check(fx, s.nativeOutbound().Queue(ctx, box, newID(fx), job(heir, heir.ID)))
+
+	s.sweepScheduledSends(ctx, clockAt(at))
+	if row, _, err := s.globalStore.GetScheduledSend(ctx, id); err != nil || row.Status != "returned" {
+		t.Fatal("scheduled by the former owner:", row.Status, row.Reason, err)
+	}
+	a, _, err := s.ssoLifecycle.NativeMailboxAssignment(box)
+	check(fx, err)
+	st, err := s.openAssigned(a)
+	check(fx, err)
+	defer st.Close()
+	if drafts, err := st.List(ctx, "Drafts", 0, 10); err != nil || len(drafts) != 1 {
+		t.Fatal("the draft is not in the mailbox", drafts, err)
 	}
 }

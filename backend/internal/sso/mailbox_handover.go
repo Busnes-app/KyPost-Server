@@ -26,8 +26,9 @@ type SharedMailboxes interface {
 	// Closed names those of the accounts that are deactivated or gone.
 	Closed(ctx context.Context, userIDs []string) (map[string]bool, error)
 	// HandOver makes everything outside the ledger ready for the new owner and records it.
-	// It runs before the ledger change commits, so it must be repeatable.
-	HandOver(ctx context.Context, mailbox, from, to string) error
+	// It runs before the ledger change commits, so it must be repeatable. erased says that
+	// the former owner is being erased and keeps nothing.
+	HandOver(ctx context.Context, mailbox, from, to string, erased bool) error
 }
 
 // account is the key of the account that owns the mailbox now.
@@ -108,7 +109,7 @@ func (s *LifecycleStore) passOn(ctx context.Context, f *nativeAssignments, direc
 		}
 		heir, err := s.heir(ctx, id, owners[i], closed, func(user string) bool { return open(keys[user]) }, func(user string) bool { return key == erased && member(keys[user]) })
 		if err == nil && heir != "" {
-			err = s.Shared.HandOver(ctx, id, owners[i], heir)
+			err = s.Shared.HandOver(ctx, id, owners[i], heir, key == erased)
 		}
 		if err != nil {
 			if key == erased {
