@@ -69,7 +69,7 @@ func (s *Store) RepairNativeAccounts(ctx context.Context, issuer string, repairs
 			if u.NativeMailboxIssuer != issuer || u.NativeMailboxSource != repair.Source || u.SSOSub != repair.Subject || s.accounts != nil && u.SSOIssuer != issuer {
 				return ErrNativeAccountConflict
 			}
-			if u.Active == repair.Active && u.Role == repair.Role {
+			if u.Active == repair.Active && u.Role == repair.Role && !u.Paused {
 				continue
 			}
 			if u.Active != repair.Active {
@@ -78,7 +78,7 @@ func (s *Store) RepairNativeAccounts(ctx context.Context, issuer string, repairs
 					u.DeactivatedAt = now
 				}
 			}
-			u.Active, u.Role, u.UpdatedAt = repair.Active, repair.Role, now
+			u.Active, u.Role, u.Paused, u.UpdatedAt = repair.Active, repair.Role, false, now
 		}
 		// Never leave a repaired instance without an active administrator. The API
 		// separately requires a usable legacy recovery administrator while held.
@@ -172,4 +172,25 @@ func (s *Store) DeactivateForRestoreRelease(ctx context.Context, prepare func(cu
 		}
 		return nil
 	}, commit)
+}
+
+// ClearRestoredCredentials removes every account's password, authenticator and recovery
+// codes after a database restore, which may have brought back ones their owners had
+// changed. Encrypted private keys and the salt their owners unlock them with stay.
+func (s *Store) ClearRestoredCredentials(ctx context.Context) error {
+	if err := s.lockContext(ctx); err != nil {
+		return err
+	}
+	defer s.mu.Unlock()
+	return s.withWriteLock(ctx, func() error {
+		f, err := s.readFileUnlocked()
+		if err != nil {
+			return err
+		}
+		for i := range f.Users {
+			u := &f.Users[i]
+			u.PasswordHash, u.TOTPEnabled, u.TOTPSecretEnc, u.TOTPConfirmedAt, u.RecoveryCodesHash, u.PushMFAEnabled = "", false, "", "", nil, false
+		}
+		return s.writeFileUnlocked(f)
+	})
 }

@@ -77,13 +77,18 @@ func (floor NativeReleaseFloor) refuses(revision int64, active bool) bool {
 }
 
 // CheckNativeReleaseFloor refuses provisioning from retained directory state
-// the release evidence superseded; the disable path always passes.
+// the release evidence superseded; the disable path always passes. It reads the
+// subject's one floor, never the whole lifecycle: repair calls it per subject.
 func (s *LifecycleStore) CheckNativeReleaseFloor(issuer, subject string, d DirectoryState) error {
-	f, err := s.load()
-	if err != nil {
+	var floor NativeReleaseFloor
+	var ok bool
+	if err := s.authority().View(context.Background(), func(r authorityReader) (err error) {
+		floor, ok, err = r.ReleaseFloor(issuer, subject)
+		return err
+	}); err != nil {
 		return err
 	}
-	if floor, ok := f.ReleaseFloors[directoryKey(issuer, subject)]; ok && floor.refuses(d.Revision, d.Active) {
+	if ok && floor.refuses(d.Revision, d.Active) {
 		return ErrNativeReleaseFloor
 	}
 	return nil

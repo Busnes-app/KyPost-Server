@@ -123,8 +123,12 @@ func TestAcceptReplicaConfigObjectStorage(t *testing.T) {
 	t.Setenv("KYPOST_NATIVE_MAIL", "true")
 	setObjectStorageEnv(t)
 	t.Setenv("KYPOST_S3_PREFIX", "kypost")
-	// The command may ask the bucket first: every host name leads to an empty one here.
+	// The command asks the bucket first, and marks the new database in it: every host name
+	// leads to an empty one here.
 	bucket := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			return
+		}
 		if !r.URL.Query().Has("list-type") {
 			http.NotFound(w, r)
 			return

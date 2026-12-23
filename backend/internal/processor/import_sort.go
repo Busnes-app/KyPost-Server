@@ -74,6 +74,11 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 	if hosted == nil && !local && usableIncomingKey(u) != nil {
 		return mailbox.Verdict{}, false, nil
 	}
+	// Mail a paused person's mailbox keeps readable is the poller's to sort once they are
+	// back. What is sealed now can't be read then, so it is sorted here as always.
+	if u.Paused && usableIncomingKey(u) != nil {
+		return mailbox.Verdict{}, false, nil
+	}
 	if err := ctx.Err(); err != nil {
 		return mailbox.Verdict{}, false, err
 	}

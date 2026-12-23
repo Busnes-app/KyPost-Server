@@ -1,0 +1,212 @@
+package state
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+)
+
+// The restore fences of a state.db, one implementation each: restore runs them on its
+// stopped, staged SQLite file, fence-restored-database on the restored PostgreSQL schemas.
+
+// tableTest reports whether the database has a table. A capsule can be older than one.
+type tableTest func(name string) (bool, error)
+
+func everyTable(string) (bool, error) { return true, nil }
+
+// fenceStaged runs fence in one transaction on a restore's staged global state.db. A
+// missing file has nothing to fence.
+func fenceStaged(stateDir string, fence func(*sql.Tx, tableTest) error) (err error) {
+	path, err := filepath.Abs(filepath.Join(stateDir, "state.db"))
+	if err != nil {
+		return err
+	}
+	if err := dbbackend.SQLiteOnly(path); err != nil {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("restored state is not a regular database")
+	}
+	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: path}).String()+"?mode=rw&_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)")
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := fence(tx, func(name string) (bool, error) {
+		var n int
+		err := tx.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?`, name).Scan(&n)
+		return n != 0, err
+	}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// RestoredMeta is every key of the meta table, but for those of KyPost's own backups
+// (BackupSetting), and what fence-restored-database does to it in the install's own store:
+// "ended", "renewed" or "kept". The command refuses a database with any other key, so one
+// stays listed for as long as a database may hold it.
+var RestoredMeta = map[string]string{
+	// Records of the old deployment's live processes and sign-ins.
+	"replica_config_fingerprint": "ended", "replica_volume_id": "ended", "sso_epoch": "ended", "session_revocation_seq": "ended",
+	// A pairing token names the subscriber; outside sending waits.
+	"subscriber_id": "renewed", "external_cell_restore_until": "renewed",
+	// What the install is, and settings: later changes to them are lost (RestoreReport.NotCovered).
+	"tenancy_mode": "kept", "staff_org_id": "kept", "storage_layout": "kept", "volume_stores": "kept", "json_migrated_at": "kept", "mail_source": "kept",
+	"encryption_policy": "kept", "masked_address_domains": "kept", "rate_limit_exempt_networks": "kept", "native_delivery_mode": "kept",
+	// The mark itself: the command raises it with its last step.
+	"restore_id": "kept", "restore_mark": "kept",
+	// Progress and notices. The next pass goes on from them, or finds the same work again.
+	"ai_credits_exhausted": "kept", "ai_credits_exhausted_at": "kept", "checkpoint": "kept", "checkpoint_held_since": "kept", "daemon_health": "kept",
+	"external_cell_budget_alert": "kept", "external_cell_budget_seeded": "kept", "last_cleanup_at": "kept", "last_poll_tick": "kept", "lost_bodies": "kept",
+	"ollama_update_notified_version": "kept", "server_update_notified_version": "kept", "pull_seq": "kept", "sorter_generation": "kept",
+	// The browser push keys' scope stays with the push keys; every target is removed.
+	"push_auth_scope": "kept", "push_auth_scrub_pending": "kept", "push_auth_swept_at": "kept",
+}
+
+// BackupSetting reports whether a meta key is a setting of KyPost's own backups. The backup
+// client writes some of them; a restore keeps them all, and a hosted cell has none.
+func BackupSetting(key string) bool {
+	return strings.HasPrefix(key, "kyrecovery_") || strings.HasPrefix(key, "backup_")
+}
+
+// FenceRestoredScheduledSends: the original server may already have sent what the backup
+// still lists as waiting, so waiting rows return to Drafts and interrupted ones become
+// uncertain.
+func FenceRestoredScheduledSends(stateDir string) error {
+	return fenceStaged(stateDir, fenceScheduledSends)
+}
+
+func fenceScheduledSends(tx *sql.Tx, has tableTest) error {
+	if ok, err := has("scheduled_sends"); err != nil || !ok {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE scheduled_sends SET status='returning', reason=?, next_attempt=0 WHERE status='scheduled'`, ScheduledRestored); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`UPDATE scheduled_sends SET status='uncertain', reason=?, sealed=NULL WHERE status='sending'`, ScheduledInterrupted)
+	return err
+}
+
+// FenceRestoredExternalCellBudget holds a multi install's outside sending for 24 hours: a
+// snapshot cannot account for deliveries made after it was taken.
+func FenceRestoredExternalCellBudget(stateDir string) error {
+	return fenceStaged(stateDir, fenceExternalCellBudget)
+}
+
+func fenceExternalCellBudget(tx *sql.Tx, _ tableTest) error {
+	mode, err := metaString(tx, MetaTenancyMode)
+	if err != nil || mode == "" || mode == "single" {
+		return err
+	}
+	if mode != "multi" {
+		return errors.New("outside sending restore tenancy is unknown")
+	}
+	prior, err := externalCellRestoreUntil(tx)
+	if err != nil {
+		return err
+	}
+	until := max(prior, time.Now().Add(24*time.Hour).Unix())
+	return setMeta(tx, ExternalCellRestoreKey, strconv.FormatInt(until, 10))
+}
+
+// FenceRestoredAgentTokens revokes every agent token: the backup may hold tokens the user
+// had already revoked, and an agent reconnects with a fresh token after a restore.
+func FenceRestoredAgentTokens(stateDir string) error {
+	return fenceStaged(stateDir, fenceAgentTokens)
+}
+
+func fenceAgentTokens(tx *sql.Tx, has tableTest) error {
+	if ok, err := has("agent_tokens"); err != nil || !ok {
+		return err
+	}
+	_, err := tx.Exec(`DELETE FROM agent_tokens`)
+	return err
+}
+
+// ResetReplicaState clears what belonged to the old deployment's live processes: sessions
+// and their revocation marks, one-time authority, unfinished app sign-ins, rate windows,
+// registered instances, import jobs, the shared configuration record, the volume ID, the SSO
+// epoch and the revocation sequence. Spent challenges and replay IDs still inside their
+// window are kept (they only refuse); expired ones go.
+func ResetReplicaState(stateDir string) error { return fenceStaged(stateDir, resetReplicaState) }
+
+func resetReplicaState(tx *sql.Tx, has tableTest) error {
+	now := time.Now().UnixMilli()
+	for _, table := range []string{"sessions", "session_revocations", "auth_challenges", "sso_native_flows", "security_windows", "replica_instances", "import_jobs", "spent_challenges", "replay_ids"} {
+		if ok, err := has(table); err != nil {
+			return err
+		} else if !ok {
+			continue
+		}
+		q := `DELETE FROM ` + table
+		if table == "spent_challenges" || table == "replay_ids" {
+			q += ` WHERE expires_at <= ` + strconv.FormatInt(now, 10)
+		}
+		if _, err := tx.Exec(q); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(`DELETE FROM meta WHERE key IN ('replica_config_fingerprint', 'replica_volume_id', 'sso_epoch', 'session_revocation_seq')`)
+	return err
+}
+
+// RevokeRestoredDevices removes an account's notification targets and paired devices, and
+// with a new subscriber ID every outstanding stateless pairing token.
+func RevokeRestoredDevices(tx *sql.Tx) error {
+	subscriber, err := fsutil.NewUUIDv4()
+	if err != nil {
+		return err
+	}
+	for _, q := range []string{`DELETE FROM native_devices`, `DELETE FROM notifications`} {
+		if _, err := tx.Exec(q); err != nil {
+			return err
+		}
+	}
+	// A pairing token names the ID, so without one there is no token to refuse.
+	_, err = tx.Exec(`UPDATE meta SET value=? WHERE key=?`, subscriber, metaSubscriberID)
+	return err
+}
+
+// FenceRestored runs every fence above, in one transaction, on a restored PostgreSQL state
+// schema that no other process uses. Only the global store holds the deployment's tables'
+// rows; an account's store holds devices.
+func FenceRestored(ctx context.Context, db *sql.DB, global bool) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if global {
+		for _, fence := range []func(*sql.Tx, tableTest) error{fenceScheduledSends, fenceExternalCellBudget, fenceAgentTokens, resetReplicaState} {
+			if err := fence(tx, everyTable); err != nil {
+				return err
+			}
+		}
+	}
+	if err := RevokeRestoredDevices(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
