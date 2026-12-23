@@ -251,8 +251,8 @@ func (p *Poller) sealStoredCopies(ctx context.Context, uc userCtx, cache backlog
 			if !cur.giveUp(ref.ID) {
 				return true, finish()
 			}
-			// The kind only: the error can quote the message.
-			p.log.Error("a stored copy stays readable: it could not be sealed", "user_id", uc.id, "kind", kind, "tries", strconv.Itoa(cur.Tries))
+			// The kind of failure only: the error can quote the message.
+			p.log.Error("a stored copy stays readable: it could not be sealed", "user_id", uc.id, "reason", kind, "attempts", strconv.Itoa(cur.Tries))
 			outcome, err = copyKept, nil
 		}
 		switch outcome {

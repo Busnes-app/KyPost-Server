@@ -679,7 +679,7 @@ numbers to the log and changes nothing. `on` seals them in place.
   ones that were read. A stopped pass goes on from its cursor.
 - **One bad copy never stops the rest:** whatever is wrong with a single copy is counted and the
   pass goes on. A copy moved meanwhile is read where it is now. One that can't be encrypted, or is
-  listed but can't be found, is tried in three ticks first; the log then says why (`kind`). Only
+  listed but can't be found, is tried in three ticks first; the log then says why (`reason`). Only
   an error that can go away by itself, such as an outage, holds the pass longer.
 - **Changing the setting** forgets the counts and starts again from the first message, but first
   finishes what a stopped pass still owed. `off` leaves that until the next `count` or `on`.
