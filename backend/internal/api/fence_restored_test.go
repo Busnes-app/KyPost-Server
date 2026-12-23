@@ -418,13 +418,22 @@ func TestHostedRestoreToMailAgain(t *testing.T) {
 	// mark raises the restore mark as a running server does and reports a database behind it.
 	mark := func(st *state.Store) (behind bool) {
 		t.Helper()
-		seen, err := bucket.RestoreMark(ctx)
+		id, _, err := st.RestoreMark(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
+		var seen int64
+		if id != "" {
+			if seen, err = bucket.RestoreMark(ctx, id); err != nil {
+				t.Fatal(err)
+			}
+		}
 		mark, err := st.RaiseRestoreMark(ctx, seen, -time.Hour)
+		if err == nil {
+			id, _, err = st.RestoreMark(ctx)
+		}
 		if err == nil && mark > seen {
-			err = bucket.SetRestoreMark(ctx, mark)
+			err = bucket.SetRestoreMark(ctx, id, mark)
 		}
 		if err != nil {
 			t.Fatal(err)
@@ -454,7 +463,11 @@ func TestHostedRestoreToMailAgain(t *testing.T) {
 	})
 	srv.useTenancy(old.tenancy, staffOrg)
 	restored := &backup.RestoredDatabase{ConfigDir: srv.configDir, StateDir: srv.stateDir, SecretDir: secrets, Users: srv.users, Life: srv.ssoLifecycle, Accept: func(ctx context.Context) error {
-		seen, err := bucket.RestoreMark(ctx)
+		id, _, err := srv.globalStore.RestoreMark(ctx)
+		if err != nil {
+			return err
+		}
+		seen, err := bucket.RestoreMark(ctx, id)
 		if err != nil {
 			return err
 		}

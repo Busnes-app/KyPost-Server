@@ -21,6 +21,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/directfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 )
@@ -101,7 +102,7 @@ func (e errReader) Read([]byte) (int, error) { return 0, e.err }
 
 // runReceivingServe opens the receiving runtime once, as the daemon's import
 // loop does, and answers forwarded commands until SIGTERM.
-func runReceivingServe(args []string) error {
+func runReceivingServe(args []string) (err error) {
 	tls := len(args) == 2 && args[0] == "--tls"
 	if !tls && len(args) != 0 {
 		return errors.New("usage: receiving serve")
@@ -110,6 +111,10 @@ func runReceivingServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer func() {
+		dbbackend.CheckConnections(nil)
+		err = guard.outcome(err)
+	}()
 	if tls {
 		return runReceivingServeTLS(args[1], guard)
 	}

@@ -43,7 +43,7 @@ import (
 )
 
 // Run dispatches the process mode and blocks until shutdown for long-running modes.
-func Run(args []string) error {
+func Run(args []string) (err error) {
 	// Every way in, first: a hosted build has no single-tenant mode to fall back to.
 	if err := config.HostedCommand(args); err != nil {
 		return err
@@ -188,6 +188,10 @@ func Run(args []string) error {
 		if err != nil {
 			return err
 		}
+		defer func() {
+			dbbackend.CheckConnections(nil)
+			err = guard.outcome(err)
+		}()
 	}
 	feedbackSigner, err := tenancy.LoadFeedbackSigner(config.SecretDir())
 	if err != nil {

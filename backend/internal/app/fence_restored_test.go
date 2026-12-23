@@ -272,7 +272,7 @@ func TestFenceRestoredCommandOnAnUnfinishedFirstStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := objects.SetRestoreMark(t.Context(), 1000); err != nil {
+	if err := objects.SetRestoreMark(t.Context(), "an-older-database", 1000); err != nil {
 		t.Fatal(err)
 	}
 	st, err := state.New(config.StateDir())

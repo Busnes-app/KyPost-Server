@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -35,29 +36,91 @@ func (e restoredError) Error() string {
 	at := func(mark int64) string { return time.Unix(mark, 0).UTC().Format(time.RFC3339) }
 	hint := ""
 	back := "its last mark is from " + at(e.database) + ", " + (time.Duration(e.bucket-e.database) * time.Second).String() + " before the bucket's"
-	switch {
-	case e.bucket == 0:
-		return "this database may have been restored from a backup: the bucket has a restore mark, but not of a cell in KY_CELLS; serve one of the earlier cells too, or, if it was restored, stop every KyPost process and run: kypost-server " + fenceRestoredCommand
-	case e.database == 0:
-		back = "it has no mark, and the bucket's is from " + at(e.bucket)
+	if e.database == 0 {
+		back = "it has no mark, and the bucket has one"
 		hint = " (a new database whose very first start was interrupted is refused too: docs/OPERATIONS.md, \"The start check for a restored database\")"
 	}
 	return "this database was restored from a backup and is not safe to use: " + back + "; stop every KyPost process and run: kypost-server " + fenceRestoredCommand + hint
 }
 
 // restoreGuard compares the database's restore mark with the bucket's (state.RestoreMark).
-// The bucket is always read first: a mark that is in it was committed before, so a database
-// that lost nothing is never below it, however many processes raise it.
+// The bucket is always read before the mark it is compared with: a mark that is in it was
+// committed before, so a database that lost nothing is never below it, however many processes
+// raise it.
 type restoreGuard struct {
 	objects *vol.Object
 	// seen is the highest mark this process knows to be committed in the database.
 	seen atomic.Int64
+	// server names the database server's run and the database that were compared with the
+	// bucket. A restore, a failover or a database made again changes it.
+	server atomic.Pointer[string]
+	// turn is held while one connection asks the bucket for all that wait.
+	turn     chan struct{}
+	failed   error
+	failedAt time.Time
+	// refused is closed once with the refusal that ends the process.
+	once    sync.Once
+	refused chan struct{}
+	refusal restoredError
+}
+
+func newRestoreGuard(objects *vol.Object) *restoreGuard {
+	return &restoreGuard{objects: objects, turn: make(chan struct{}, 1), refused: make(chan struct{})}
+}
+
+// refuse ends the process if err says that its database was restored.
+func (g *restoreGuard) refuse(err error) error {
+	if restored := (restoredError{}); errors.As(err, &restored) {
+		g.once.Do(func() { g.refusal = restored; close(g.refused) })
+	}
+	return err
+}
+
+// outcome is err, or the refusal that caused it.
+func (g *restoreGuard) outcome(err error) error {
+	if g != nil {
+		select {
+		case <-g.refused:
+			return g.refusal
+		default:
+		}
+	}
+	return err
+}
+
+// compare reads the bucket and then, with read, the database's name and mark, and refuses a
+// database below the bucket. One without a name has no mark: it is older than every mark, so
+// any mark in the bucket refuses it.
+func (g *restoreGuard) compare(ctx context.Context, id string, read func(context.Context) (string, int64, error)) (mark, bucket int64, err error) {
+	for {
+		marked := false
+		if id == "" {
+			marked, err = g.objects.AnyRestoreMark(ctx)
+		} else {
+			bucket, err = g.objects.RestoreMark(ctx, id)
+		}
+		if err != nil {
+			return 0, 0, err
+		}
+		now, mark, err := read(ctx)
+		switch {
+		case err != nil:
+			return 0, 0, err
+		case now != id: // another process has just made the first mark
+			id = now
+		case marked || mark < bucket:
+			return 0, 0, g.refuse(restoredError{mark, bucket})
+		default:
+			return mark, bucket, nil
+		}
+	}
 }
 
 // checkRestored refuses a hosted server process on a restored database, before it opens a
-// store. It returns nil without object storage or PostgreSQL. A bucket that does not answer
-// is an error too: the process ends and is started again.
-func checkRestored(ctx context.Context) (*restoreGuard, error) {
+// store, and has every connection checked from here on, until dbbackend.CheckConnections(nil).
+// It returns nil without object storage or PostgreSQL. A bucket that does not answer is an
+// error too: the process ends and is started again.
+func checkRestored(ctx context.Context) (guard *restoreGuard, err error) {
 	if mode, _, err := config.Tenancy(); err != nil || mode != config.TenancyMulti || !dbbackend.Postgres() {
 		return nil, err
 	}
@@ -71,18 +134,14 @@ func checkRestored(ctx context.Context) (*restoreGuard, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	g := &restoreGuard{objects: objects}
-	bucket, err := objects.RestoreMark(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if bucket == 0 {
-		// Only a bucket without any mark says nothing. Beside another cell's, these cells are
-		// new to an old database, or the database is new.
-		if other, err := objects.OtherRestoreMark(ctx); err != nil || !other {
-			return g, err // no mark anywhere yet: watch creates it
+	g := newRestoreGuard(objects)
+	dbbackend.CheckConnections(g.checkConnection)
+	defer func() {
+		if err != nil {
+			dbbackend.CheckConnections(nil)
+			guard, err = nil, g.outcome(err)
 		}
-	}
+	}()
 	stores, err := dbbackend.Stores(ctx)
 	if err != nil {
 		return nil, err
@@ -95,7 +154,7 @@ func checkRestored(ctx context.Context) (*restoreGuard, error) {
 		defer st.Close()
 		return g, g.accept(ctx, st)
 	}
-	var mark int64
+	read := func(context.Context) (string, int64, error) { return "", 0, nil }
 	if slices.ContainsFunc(stores, func(s dbbackend.Store) bool {
 		return !s.Pending() && s.LivePath() == filepath.Join(config.StateDir(), "state.db")
 	}) {
@@ -104,12 +163,15 @@ func checkRestored(ctx context.Context) (*restoreGuard, error) {
 			return nil, err
 		}
 		defer st.Close()
-		if mark, err = st.RestoreMark(ctx); err != nil {
-			return nil, err
-		}
+		read = st.RestoreMark
 	}
-	if mark < bucket || bucket == 0 {
-		return nil, restoredError{mark, bucket}
+	id, _, err := read(ctx)
+	if err != nil {
+		return nil, err
+	}
+	mark, _, err := g.compare(ctx, id, read)
+	if err != nil {
+		return nil, err
 	}
 	g.seen.Store(mark)
 	return g, nil
@@ -118,16 +180,25 @@ func checkRestored(ctx context.Context) (*restoreGuard, error) {
 // accept makes st's database the current one. It needs no lock: the fence command is alone,
 // and in a new database the marks of two first starts are seconds apart.
 func (g *restoreGuard) accept(ctx context.Context, st *state.Store) error {
-	bucket, err := g.objects.RestoreMark(ctx)
+	id, _, err := st.RestoreMark(ctx)
 	if err != nil {
 		return err
+	}
+	var bucket int64
+	if id != "" {
+		if bucket, err = g.objects.RestoreMark(ctx, id); err != nil {
+			return err
+		}
 	}
 	mark, err := st.AcceptRestoreMark(ctx, bucket)
 	if err != nil {
 		return err
 	}
+	if id, _, err = st.RestoreMark(ctx); err != nil {
+		return err
+	}
 	g.seen.Store(mark)
-	return g.objects.SetRestoreMark(ctx, mark)
+	return g.objects.SetRestoreMark(ctx, id, mark)
 }
 
 // tick compares the marks and raises them when they are due. Every process compares; one at
@@ -136,16 +207,19 @@ func (g *restoreGuard) accept(ctx context.Context, st *state.Store) error {
 func (g *restoreGuard) tick(ctx context.Context, st *state.Store, age time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	bucket, err := g.objects.RestoreMark(ctx)
+	id, _, err := st.RestoreMark(ctx)
+	if err != nil {
+		return err
+	}
+	var due bool
+	mark, bucket, err := g.compare(ctx, id, func(ctx context.Context) (string, int64, error) {
+		var mark int64
+		var err error
+		id, mark, due, err = st.RestoreMarkDue(ctx, age)
+		return id, mark, err
+	})
 	if err != nil {
 		return err // not raised either: that could lift a restored database over the bucket
-	}
-	mark, due, err := st.RestoreMarkDue(ctx, age)
-	switch {
-	case err != nil:
-		return err
-	case mark < bucket:
-		return restoredError{mark, bucket}
 	}
 	g.seen.Store(mark) // only tick runs beside checkConnection, so it never goes down
 	if !due && mark == bucket {
@@ -153,47 +227,98 @@ func (g *restoreGuard) tick(ctx context.Context, st *state.Store, age time.Durat
 	}
 	_, err = st.WithLock(ctx, "restore-mark", func(ctx context.Context) error {
 		raised, err := st.RaiseRestoreMark(ctx, mark, age)
+		if err == nil && id == "" {
+			id, _, err = st.RestoreMark(ctx) // the first mark has just named it
+		}
 		switch {
 		case err != nil:
 			return err
 		case raised < mark:
-			return restoredError{raised, mark}
+			return g.refuse(restoredError{raised, mark})
 		}
 		g.seen.Store(raised)
-		return g.objects.SetRestoreMark(ctx, raised)
+		return g.objects.SetRestoreMark(ctx, id, raised)
 	})
 	return err
 }
 
-// checkConnection refuses a new connection to a database below the last mark this process
-// saw in it. It asks no bucket: another process may have raised the mark since the last tick,
-// which is within what restoreMarkAge lets go unnoticed until the next one.
+// readConnection is the database's name in the bucket and its mark as c sees them, which
+// server run and database c is connected to, and whether that database is new: it has no
+// store at all, so nothing in it can be from before.
+func readConnection(ctx context.Context, c *pgx.Conn) (id string, mark int64, server string, fresh bool, err error) {
+	schema, _, err := dbbackend.SchemaName(filepath.Join(config.StateDir(), "state.db"))
+	if err != nil {
+		return "", 0, "", false, err
+	}
+	const run = `(SELECT oid::text FROM pg_database WHERE datname=current_database())||' '||pg_postmaster_start_time()::text`
+	missing := func(err error) bool {
+		var pg *pgconn.PgError
+		return errors.As(err, &pg) && pg.Code == "42P01"
+	}
+	// One round trip: a statement prepared here would cost every new connection a second one.
+	meta := dbbackend.QuoteIdent(schema) + ".meta"
+	err = c.QueryRow(ctx, `SELECT COALESCE((SELECT value FROM `+meta+` WHERE key=$1),''), COALESCE((SELECT value::bigint FROM `+meta+` WHERE key=$2),0), `+run,
+		pgx.QueryExecModeExec, state.MetaRestoreID, state.MetaRestoreMark).Scan(&id, &mark, &server)
+	if !missing(err) {
+		return id, mark, server, false, err
+	}
+	var stores bool
+	err = c.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM kypost_catalog.stores WHERE kind<>'purged'), `+run, pgx.QueryExecModeExec).Scan(&stores, &server)
+	if missing(err) {
+		return "", 0, "", true, nil
+	}
+	return "", 0, server, !stores, err
+}
+
+// checkConnection refuses a new connection to a restored database, before anything uses it.
+// PostgreSQL ends every connection to be restored, so none can miss it. The mark alone does
+// not tell: another process may have raised it since this one last looked. So the first
+// connection to another run of the server, or to another database, asks the bucket, and all
+// that open meanwhile wait for its answer. Without an answer they fail, and one of them asks
+// again two seconds later. Every other connection costs one statement and no request.
 func (g *restoreGuard) checkConnection(ctx context.Context, c *pgx.Conn) error {
 	seen := g.seen.Load() // before the query: what was seen by now was committed by now
-	if seen == 0 {
-		return nil
-	}
-	schema, _, err := dbbackend.SchemaName(filepath.Join(config.StateDir(), "state.db"))
+	id, mark, server, fresh, err := readConnection(ctx, c)
 	if err != nil {
 		return err
 	}
-	var mark int64
-	// One round trip: a statement prepared here would cost every new connection a second one.
-	err = c.QueryRow(ctx, `SELECT value::bigint FROM `+dbbackend.QuoteIdent(schema)+`.meta WHERE key=$1`, pgx.QueryExecModeExec, state.MetaRestoreMark).Scan(&mark)
-	var pg *pgconn.PgError
-	if errors.Is(err, pgx.ErrNoRows) || errors.As(err, &pg) && pg.Code == "42P01" {
-		mark, err = 0, nil // no mark, or no such store
+	if mark < seen {
+		return g.refuse(restoredError{mark, seen})
 	}
-	if err == nil && mark < seen {
-		return restoredError{mark, seen}
+	known := func() bool { s := g.server.Load(); return s != nil && *s == server }
+	if fresh || known() {
+		return nil
+	}
+	select {
+	case g.turn <- struct{}{}:
+		defer func() { <-g.turn }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if known() {
+		return nil
+	}
+	if g.failed != nil && time.Since(g.failedAt) < 2*time.Second {
+		return g.failed
+	}
+	asking, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, _, err = g.compare(asking, id, func(ctx context.Context) (string, int64, error) {
+		id, mark, _, _, err := readConnection(ctx, c)
+		return id, mark, err
+	})
+	if ctx.Err() == nil { // a caller that gave up says nothing about the bucket
+		g.failed, g.failedAt = err, time.Now()
+	}
+	if err == nil {
+		g.server.Store(&server)
 	}
 	return err
 }
 
-// watch ticks now and every minute for as long as the process runs (never without a state
-// store), and checks every database connection it opens in between. PostgreSQL has to end all of them to be restored, so from
-// the first statement on, whoever sends it (a role's work, a request, an import), nothing acts
-// on a restored database. That ends the returned context; ended makes it the run's error.
+// watch compares the marks once more, before the caller serves anything, and then every
+// minute for as long as the process runs (never without a state store). A refusal, by it or by
+// a new connection, ends the returned context; ended makes it the run's error.
 //
 // ponytail: a dump loaded into the running database keeps the connections, so the next tick
 // finds it; a hosted cell is restored with pgBackRest, which cannot do that.
@@ -201,49 +326,41 @@ func (g *restoreGuard) watch(ctx context.Context, st *state.Store) (watched cont
 	if g == nil {
 		return ctx, func(err error) error { return err }
 	}
-	ctx, stop := context.WithCancelCause(ctx)
-	stopped := func(err error) bool {
-		var restored restoredError
-		if !errors.As(err, &restored) {
-			return false
+	ctx, stop := context.WithCancel(ctx)
+	go func() {
+		select {
+		case <-g.refused:
+			slog.Error("stopping: " + g.refusal.Error())
+			stop()
+		case <-ctx.Done():
 		}
-		if ctx.Err() == nil {
-			slog.Error("stopping: " + restored.Error())
-		}
-		stop(restored)
-		return true
-	}
-	dbbackend.CheckConnections(func(ctx context.Context, c *pgx.Conn) error {
-		err := g.checkConnection(ctx, c)
-		stopped(err)
-		return err
-	})
+	}()
+	var first error
 	look := func() {
 		for {
-			err := g.tick(ctx, st, restoreMarkAge)
-			if stopped(err) {
-				return
-			}
-			if err != nil && ctx.Err() == nil {
-				slog.Error("the restore mark was not checked or not raised; trying again in a minute", "error", err.Error())
-			}
 			select {
 			case <-ctx.Done():
 				return
 			case <-time.After(restoreMarkEvery):
 			}
+			if err := g.tick(ctx, st, restoreMarkAge); err != nil && ctx.Err() == nil && g.outcome(nil) == nil {
+				slog.Error("the restore mark was not checked or not raised; trying again in a minute", "error", err.Error())
+			}
 		}
 	}
 	if st != nil {
-		go look()
+		if first = g.tick(ctx, st, restoreMarkAge); first != nil {
+			stop()
+		} else {
+			go look()
+		}
 	}
 	return ctx, func(err error) error {
-		var restored restoredError
-		if errors.As(context.Cause(ctx), &restored) {
-			err = restored
+		stop()
+		if first != nil {
+			err = first
 		}
-		stop(nil)
-		return err
+		return g.outcome(err)
 	}
 }
 

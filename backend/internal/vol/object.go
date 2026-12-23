@@ -104,6 +104,7 @@ func (o *Object) scope(path string) (string, error) {
 	case len(p) == 7 && p[0] == o.app && p[1] == "cells" && p[3] == "bodies":
 	case len(p) == 5 && p[0] == o.app && p[1] == "cells" && p[3] == "probe":
 	case len(p) == 3 && p[0] == o.app && p[1] == "restore":
+		return "", nil // a database's, not a cell's
 	default:
 		return "", ErrPath
 	}
@@ -468,51 +469,41 @@ func (o *Object) probe(ctx context.Context, path, id string) (err error) {
 	return nil
 }
 
-// restoreMarks holds one mark per cell, "<app>/restore/<cell>": the only objects written again
-// and again, whose old versions expire with the bucket's other noncurrent ones. It lies
-// outside cells/, so no purge, orphan sweep or body check meets it, and one short listing
-// shows every cell's.
+// restoreMarks holds one mark per database, "<app>/restore/<state.MetaRestoreID>": the only
+// objects written again and again, whose old versions expire with the bucket's other
+// noncurrent ones. They lie outside cells/, so no purge, orphan sweep or body check meets
+// them, and which cells are served does not matter.
 func (o *Object) restoreMarks() string { return o.app + "/restore/" }
 
-// RestoreMark is the highest restore mark (state.RestoreMark) of the cells served, 0 without
-// one. SetRestoreMark writes all of them, so serving one more cell, whatever its name, changes
-// nothing.
-func (o *Object) RestoreMark(ctx context.Context) (highest int64, err error) {
-	for _, cell := range o.cells {
-		body, _, err := o.Read(ctx, o.restoreMarks()+cell)
-		if errors.Is(err, s3.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return 0, fmt.Errorf("reading the bucket's restore mark: %w", err)
-		}
-		mark, err := strconv.ParseInt(string(body), 10, 64)
-		if err != nil || mark < 1 {
-			return 0, errors.New("the bucket's restore mark is not a number")
-		}
-		highest = max(highest, mark)
+// RestoreMark is the restore mark (state.RestoreMark) of the database named id, 0 without one.
+func (o *Object) RestoreMark(ctx context.Context, id string) (int64, error) {
+	body, _, err := o.Read(ctx, o.restoreMarks()+id)
+	if errors.Is(err, s3.ErrNotFound) {
+		return 0, nil
 	}
-	return highest, nil
+	if err != nil {
+		return 0, fmt.Errorf("reading the bucket's restore mark: %w", err)
+	}
+	mark, err := strconv.ParseInt(string(body), 10, 64)
+	if err != nil || mark < 1 {
+		return 0, errors.New("the bucket's restore mark is not a number")
+	}
+	return mark, nil
 }
 
-// OtherRestoreMark reports whether the bucket has a mark of a cell that is not served.
-func (o *Object) OtherRestoreMark(ctx context.Context) (bool, error) {
-	// ponytail: the first page, 1000 cells; a deployment serves at most 32.
+// AnyRestoreMark reports whether the bucket has a mark of any database.
+func (o *Object) AnyRestoreMark(ctx context.Context) (bool, error) {
 	page, err := o.c.ListObjects(ctx, o.restoreMarks(), "")
 	if err != nil {
 		return false, fmt.Errorf("listing the bucket's restore marks: %w", err)
 	}
-	return slices.ContainsFunc(page.Objects, func(m s3.Object) bool {
-		return !slices.Contains(o.cells, strings.TrimPrefix(m.Key, o.restoreMarks()))
-	}), nil
+	return len(page.Objects) != 0, nil
 }
 
-// SetRestoreMark writes the bucket's mark for every cell served.
-func (o *Object) SetRestoreMark(ctx context.Context, mark int64) error {
-	for _, cell := range o.cells {
-		if _, err := o.Write(ctx, o.restoreMarks()+cell, []byte(strconv.FormatInt(mark, 10)), 0); err != nil {
-			return fmt.Errorf("writing the bucket's restore mark: %w", err)
-		}
+// SetRestoreMark writes the bucket's mark of the database named id.
+func (o *Object) SetRestoreMark(ctx context.Context, id string, mark int64) error {
+	if _, err := o.Write(ctx, o.restoreMarks()+id, []byte(strconv.FormatInt(mark, 10)), 0); err != nil {
+		return fmt.Errorf("writing the bucket's restore mark: %w", err)
 	}
 	return nil
 }

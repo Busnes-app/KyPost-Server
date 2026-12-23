@@ -43,6 +43,7 @@ func fakeBucketEnv(t *testing.T) (env map[string]string, stop func()) {
 	for key, value := range env {
 		t.Setenv(key, value)
 	}
+	t.Cleanup(func() { dbbackend.CheckConnections(nil) }) // checkRestored's
 	return env, srv.Close
 }
 
@@ -82,9 +83,9 @@ func TestRestoredDatabaseRefusesAStart(t *testing.T) {
 		if msg := restored.Error(); !strings.Contains(msg, "kypost-server fence-restored-database") || strings.Contains(msg, "127.0.0.1") || strings.Contains(msg, "/mark") {
 			t.Fatalf("%s: message: %s", what, msg)
 		}
-		before, err := st.RestoreMark(ctx)
+		_, before, err := st.RestoreMark(ctx)
 		ck(err)
-		watched, ended := g.watch(ctx, st)
+		watched, ended := newRestoreGuard(g.objects).watch(ctx, st)
 		select {
 		case <-watched.Done():
 		case <-time.After(20 * time.Second):
@@ -93,8 +94,7 @@ func TestRestoredDatabaseRefusesAStart(t *testing.T) {
 		if err := ended(nil); !errors.As(err, &restored) {
 			t.Fatalf("%s: a running process ended with: %v", what, err)
 		}
-		dbbackend.CheckConnections(nil)
-		if after, err := st.RestoreMark(ctx); err != nil || after != before {
+		if _, after, err := st.RestoreMark(ctx); err != nil || after != before {
 			t.Fatalf("%s: the mark went from %d to %d: %v", what, before, after, err)
 		}
 	}
@@ -106,13 +106,13 @@ func TestRestoredDatabaseRefusesAStart(t *testing.T) {
 	g, err := checkRestored(ctx)
 	ck(err)
 	ck(g.tick(ctx, st, restoreMarkAge))
-	first, err := st.RestoreMark(ctx)
+	id, first, err := st.RestoreMark(ctx)
 	ck(err)
-	if bucket, err := g.objects.RestoreMark(ctx); err != nil || first == 0 || bucket != first {
+	if bucket, err := g.objects.RestoreMark(ctx, id); err != nil || first == 0 || bucket != first {
 		t.Fatalf("the first marks: %d and %d: %v", first, bucket, err)
 	}
 	ck(g.tick(ctx, st, restoreMarkAge))
-	if again, err := st.RestoreMark(ctx); err != nil || again != first {
+	if _, again, err := st.RestoreMark(ctx); err != nil || again != first {
 		t.Fatalf("raised before it was due: %d, %d: %v", first, again, err)
 	}
 	// Many replicas that start and raise at once never refuse each other.
@@ -181,26 +181,21 @@ func TestRestoredDatabaseRefusesAStart(t *testing.T) {
 
 	ck(g.accept(ctx, st))
 
-	// Serving one more cell, first by name, changes nothing: a current database starts, an
-	// older one is refused. Neither does replacing all of them make it a new one.
+	// The mark is the database's, whatever cells are served: a database from between two
+	// marks is refused also when the cell that had the later one is not served any more.
 	ck(g.tick(ctx, st, -time.Hour))
-	t.Setenv("KY_CELLS", "a-new-1,uat-1")
-	more, err := checkRestored(ctx)
-	ck(err)
-	_, err = db.Exec(`UPDATE kypost_state.meta SET value=(value::bigint-600)::text WHERE key='restore_mark'`)
-	ck(err)
-	if _, err := checkRestored(ctx); !errors.As(err, new(restoredError)) { // not refused(): a release has no relay code for these cells
-		t.Fatal("an older mark and a new first cell:", err)
-	}
-	ck(more.accept(ctx, st)) // now both cells have the mark
-	t.Setenv("KY_CELLS", "a-new-1")
-	_, err = checkRestored(ctx)
-	ck(err)
 	t.Setenv("KY_CELLS", "b-new-1")
-	if _, err := checkRestored(ctx); !errors.As(err, new(restoredError)) || !strings.Contains(err.Error(), "KY_CELLS") {
-		t.Fatal("only cells without a mark beside another's:", err)
-	}
+	other, err := checkRestored(ctx)
+	ck(err)
+	ck(other.tick(ctx, st, -time.Hour))
 	t.Setenv("KY_CELLS", "uat-1")
+	_, err = db.Exec(`UPDATE kypost_state.meta SET value=(value::bigint-1)::text WHERE key='restore_mark'`)
+	ck(err)
+	if _, err := checkRestored(ctx); !errors.As(err, new(restoredError)) {
+		t.Fatal("a cell that was served before the last mark:", err)
+	}
+	ck(g.accept(ctx, st))
+	dbbackend.CheckConnections(nil)
 
 	// Only a database without any store is a new one.
 	next := dbbackend.FreshDatabaseForTest(t)
@@ -222,7 +217,7 @@ func TestRestoredDatabaseRefusesAStart(t *testing.T) {
 	st, err = state.New(config.StateDir())
 	ck(err)
 	defer st.Close()
-	before, err := st.RestoreMark(ctx)
+	_, before, err := st.RestoreMark(ctx)
 	ck(err)
 	stopBucket()
 	if _, err := checkRestored(ctx); err == nil || errors.As(err, new(restoredError)) {
@@ -233,7 +228,7 @@ func TestRestoredDatabaseRefusesAStart(t *testing.T) {
 	if err := g.tick(quick, st, -time.Hour); err == nil || errors.As(err, new(restoredError)) {
 		t.Fatal("a check without the bucket:", err)
 	}
-	if after, err := st.RestoreMark(ctx); err != nil || after != before {
+	if _, after, err := st.RestoreMark(ctx); err != nil || after != before {
 		t.Fatalf("raised without the bucket: %d, %d: %v", before, after, err)
 	}
 }
@@ -269,7 +264,6 @@ func TestNothingActsOnADatabaseRestoredUnderneath(t *testing.T) {
 
 	began := time.Now()
 	ctx, ended := g.watch(t.Context(), st)
-	t.Cleanup(func() { dbbackend.CheckConnections(nil) })
 	var sentAgain, reads, owned atomic.Int64
 	send := func(ctx context.Context) {
 		for ctx.Err() == nil {
@@ -308,5 +302,132 @@ func TestNothingActsOnADatabaseRestoredUnderneath(t *testing.T) {
 	wg.Wait()
 	if n := sentAgain.Load(); n != 0 || owned.Load() != 1 {
 		t.Errorf("queued mail was sent %d times from the restored database, and the role was won %d times", n, owned.Load())
+	}
+}
+
+// bucketCalls counts the requests to the bucket and lets them fail while down is set.
+func bucketCalls(t *testing.T) (calls *atomic.Int64, down *atomic.Bool) {
+	calls, down = new(atomic.Int64), new(atomic.Bool)
+	transport := http.DefaultTransport.(*http.Transport)
+	counting := transport.Clone()
+	counting.Proxy = func(*http.Request) (*url.URL, error) { // only to see each request before it is sent
+		calls.Add(1)
+		if down.Load() {
+			return nil, errors.New("the bucket does not answer")
+		}
+		return nil, nil
+	}
+	http.DefaultTransport = counting
+	t.Cleanup(func() { http.DefaultTransport = transport })
+	return calls, down
+}
+
+// A restore ends every connection, so the first new one finds it, whatever this process knew:
+// another replica may have raised the mark since, and the process may not serve yet.
+func TestNewConnectionsFindARestore(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	dbbackend.FreshDatabaseForTest(t)
+	root := t.TempDir()
+	for key, value := range map[string]string{"CONFIG_DIR": filepath.Join(root, "config"), "STATE_DIR": filepath.Join(root, "state"),
+		"KYPOST_TENANCY": config.TenancyMulti, "KYPOST_STAFF_ORG_ID": "00000000-0000-0000-0000-000000000001", "KY_CELLS": "uat-1", "KYPOST_NATIVE_MAIL": "true"} {
+		t.Setenv(key, value)
+	}
+	fakeBucketEnv(t)
+	calls, down := bucketCalls(t)
+	ctx := t.Context()
+	ck := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := state.New(config.StateDir())
+	ck(err)
+	defer st.Close()
+	ck(st.SetSetting("x", "y"))
+	// use opens many new connections at once.
+	use := func() (failed error) {
+		var wg sync.WaitGroup
+		errs := make([]error, 8)
+		for i := range errs {
+			wg.Go(func() { _, errs[i] = st.Setting("x") })
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if (err == nil) != (errs[0] == nil) {
+				t.Fatal("some connections worked and some did not:", errs)
+			}
+		}
+		return errs[0]
+	}
+
+	g, err := checkRestored(ctx)
+	ck(err)
+	ck(g.tick(ctx, st, restoreMarkAge))
+	// The same database: new connections ask nothing.
+	dbbackend.ResetPoolsForTest()
+	ck(use())
+	before := calls.Load()
+	dbbackend.ResetPoolsForTest()
+	ck(use())
+	if n := calls.Load() - before; n != 0 {
+		t.Errorf("new connections to the same database asked the bucket %d times", n)
+	}
+	// Another run of it that lost nothing: one question for all of them.
+	restore := dbbackend.BackupForTest(t)
+	restore()
+	before = calls.Load()
+	ck(use())
+	if n := calls.Load() - before; n != 1 {
+		t.Errorf("new connections to a database made again asked the bucket %d times, want once", n)
+	}
+	// No answer: they fail together, nothing is taken for restored, and an answer later is enough.
+	restore()
+	down.Store(true)
+	if err := use(); err == nil || g.outcome(nil) != nil {
+		t.Fatalf("without the bucket: %v, %v", err, g.outcome(nil))
+	}
+	down.Store(false)
+	for began := time.Now(); use() != nil; time.Sleep(100 * time.Millisecond) {
+		if time.Since(began) > 20*time.Second {
+			t.Fatal("the connections did not come back with the bucket")
+		}
+	}
+	// Another replica raises the mark, which this one has not seen; then the restore.
+	seen := g.seen.Load()
+	ck(newRestoreGuard(g.objects).tick(ctx, st, -time.Hour))
+	restore()
+	if err := use(); err == nil || g.seen.Load() != seen {
+		t.Fatal("a mark that only another replica saw did not refuse the restored database:", err)
+	}
+	if err := g.outcome(nil); !errors.As(err, new(restoredError)) {
+		t.Fatal("the process goes on:", err)
+	}
+
+	// The same between the check at the start and serving.
+	dbbackend.CheckConnections(nil)
+	ck(newRestoreGuard(g.objects).accept(ctx, st))
+	starting, err := checkRestored(ctx)
+	ck(err)
+	restore()
+	if err := use(); err == nil {
+		t.Fatal("a store opened on a database that was restored during the start")
+	}
+	if _, ended := starting.watch(ctx, st); !errors.As(ended(nil), new(restoredError)) {
+		t.Fatal("the start went on")
+	}
+	// And without a connection that ended: the last look comes before anything is served.
+	dbbackend.CheckConnections(nil)
+	ck(newRestoreGuard(g.objects).accept(ctx, st))
+	starting, err = checkRestored(ctx)
+	ck(err)
+	_, err = st.AcceptRestoreMark(ctx, 0)
+	ck(err)
+	id, mark, err := st.RestoreMark(ctx)
+	ck(err)
+	ck(g.objects.SetRestoreMark(ctx, id, mark+1))
+	watched, ended := starting.watch(ctx, st)
+	if watched.Err() == nil || !errors.As(ended(nil), new(restoredError)) {
+		t.Fatal("it served before the last look at the mark")
 	}
 }
