@@ -179,6 +179,28 @@ func TestRecoveryStatementIsChecked(t *testing.T) {
 }
 
 // A hosted server needs to know everybody's organisation, a self-hosted one has none.
+func TestRecoveryStandingEndsOnlyTheRemoved(t *testing.T) {
+	for p, want := range map[*recoveryPerson]string{
+		{}: LogoutOrgNotActive, {Reason: LogoutOrgNotActive}: LogoutOrgNotActive, {Reason: "something_new"}: LogoutOrgNotActive,
+		{Reason: "access_ended"}: "access_ended", {Deleted: true}: "access_ended", {Deleted: true, Reason: "something_new"}: "access_ended",
+	} {
+		if got := p.standing(); got != want {
+			t.Errorf("%+v: %s, want %s", *p, got, want)
+		}
+	}
+	run, set := recoverySet(2)
+	at := run.CreatedAt.Add(time.Minute)
+	body, h := signedPart(t, run, set, 1, at, func(m anyMap) {
+		s := m["subjects"].([]any)[0].(anyMap)
+		s["deleted"] = true
+		p := s["profile"].(anyMap)
+		p["active"], p["ky_reason"] = false, "access_ended"
+	})
+	if _, people, err := verifyRecoveryPart(run, set, recoverySetKey, body, h, at); err != nil || !people[0].Deleted || people[0].Reason != "access_ended" {
+		t.Fatalf("a deleted person with a reason: %+v %v", people, err)
+	}
+}
+
 func TestRecoveryPartNamesTheOrganisation(t *testing.T) {
 	const org = "019b0000-0000-7000-8000-00000000000a"
 	for name, c := range map[string]struct {

@@ -256,9 +256,9 @@ func TestRecoveryRunReleasesAHostedCell(t *testing.T) {
 	if st := c.status(); st.Repaired != 4 || st.RepairedAt == nil || len(st.Failed) != 0 || len(st.AddressChanged) != 0 {
 		t.Fatalf("%+v", st)
 	}
-	for sub, active := range map[string]bool{"member-a": false, "member-a2": false, "member-b": true, "staff-1": true} {
-		if u := c.user(sub); u.Active != active {
-			t.Errorf("%s: active is %v", sub, u.Active)
+	for sub, active := range map[string]bool{"member-a": false, "member-a2": true, "member-b": true, "staff-1": true} {
+		if u := c.user(sub); u.Active != active || u.Paused != (sub == "member-a2") {
+			t.Errorf("%s: active is %v, paused %v", sub, u.Active, u.Paused)
 		}
 	}
 	for _, m := range []orgMember{c.a, c.other, c.b} {
@@ -323,7 +323,7 @@ func TestRecoveryRunReleasesAHostedCell(t *testing.T) {
 	// A later update opens the closed person again.
 	c.kid.people["member-a2"] = orgUser("member-a2", orgA, true)
 	directoryStatus(t, c.kid.update(srv, "member-a2"))
-	if !c.user("member-a2").Active {
+	if u := c.user("member-a2"); !u.Active || u.Paused {
 		t.Fatal("a newer update did not open the account")
 	}
 }
@@ -392,18 +392,113 @@ func TestRecoveryRunRepairGoesOn(t *testing.T) {
 	}
 }
 
-// TestRecoveryRunPausesAStoppedOrganisation: evidence that says why pauses, as an update does.
-func TestRecoveryRunPausesAStoppedOrganisation(t *testing.T) {
-	c := newRecoveryCell(t)
-	c.kid.people["member-b"] = map[string]any{"id": "member-b", "org_id": orgB, "active": false, "ky_reason": sso.LogoutOrgNotActive}
+// TestRecoveryRunTellsPhones: what the repair makes of each person, and what their signed-in
+// phone hears. Only a removal erases it, whether the evidence or an update says so first; the
+// rest wait or sign in again.
+func TestRecoveryRunTellsPhones(t *testing.T) {
+	const (
+		again, wait, erase = "session_expired", "org_not_active", "device_revoked"
+		on, none           = "on", "no record" // the person has the app; KyIdentity knows nobody (the administrator confirms it)
+		secret             = "phone-secret"
+	)
+	// Everything else is the ky_reason of somebody inactive, "" for none.
+	said := func(sub, what string) map[string]any {
+		switch u := orgUser(sub, orgB, what == on); what {
+		case none:
+			return nil
+		case on, "":
+			return u
+		default:
+			u["ky_reason"] = what
+			return u
+		}
+	}
+	type step struct{ says, heard string }
+	cases := []struct {
+		before string // an update that arrives before the evidence; "-": none
+		step          // the evidence, and what the phone hears after the repair
+		gone   bool
+		after  []step // updates that arrive then
+	}{
+		{"-", step{on, again}, false, []step{{"access_ended", erase}}},
+		{"-", step{"org_not_active", wait}, false, []step{{on, again}}},
+		{"-", step{"", wait}, false, []step{{"org_not_active", wait}, {"access_ended", erase}}},
+		{"-", step{"something_new", wait}, false, []step{{on, again}}},
+		{"org_not_active", step{"", wait}, false, []step{{on, again}}},
+		{"-", step{"access_ended", erase}, false, []step{{"access_ended", erase}}},
+		{"access_ended", step{"", erase}, false, nil},
+		{"-", step{"access_ended", erase}, true, nil},
+		{"-", step{"", erase}, true, nil},
+		{"-", step{none, wait}, false, []step{{on, again}}},
+		{"-", step{none, wait}, false, []step{{"org_not_active", wait}, {"access_ended", erase}}},
+		{"org_not_active", step{none, wait}, false, []step{{on, again}}},
+	}
+	name := func(i int) string { return fmt.Sprintf("person-%02d", i) }
+	c := newRecoveryCell(t, func(px *purgeFixture) {
+		issuer := px.srv.ssoStore.Load().IssuerURL
+		for i := range cases {
+			directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.updated", "seed-"+name(i), 1, orgUser(name(i), orgB, true)))
+			if err := px.srv.reconcileNativeSubject(t.Context(), issuer, name(i)); err != nil {
+				t.Fatal(err)
+			}
+			u, err := px.srv.users.GetBySSOSub(name(i))
+			if err != nil {
+				t.Fatal(err)
+			}
+			store, err := px.srv.userStore(u.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.UpsertNativeDevice(state.NativeDevice{DeviceID: "phone-" + name(i), UserID: u.ID, Platform: "android", SecretHash: users.HashDeviceSecret(secret), SSOIssuer: issuer, SSOSubject: name(i)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	hears := func(i int, when, want string) {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, "/api/inbox", nil)
+		r.Header.Set("X-Kypost-Device-Id", "phone-"+name(i))
+		r.Header.Set("X-Kypost-Device-Secret", secret)
+		_, _, ok, retry := c.srv.deviceAuthFromRequest(r)
+		rec := httptest.NewRecorder()
+		writeDeviceAuthFailure(rec, retry)
+		if ok || !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("%+v, %s: let in %v, hears %d %s, want %s", cases[i], when, ok, rec.Code, rec.Body, want)
+		}
+		if u := c.user(name(i)); u.Active != (want != erase) || u.Paused != (want == wait) {
+			t.Errorf("%+v, %s: active %v, paused %v", cases[i], when, u.Active, u.Paused)
+		}
+	}
+	unknown := []string{}
+	for i, tc := range cases {
+		if tc.before != "-" {
+			c.kid.people[name(i)] = said(name(i), tc.before)
+			directoryStatus(t, c.kid.update(c.srv, name(i)))
+		}
+		c.kid.people[name(i)], c.kid.gone[name(i)] = said(name(i), tc.says), tc.gone
+		if tc.says == none {
+			unknown = append(unknown, name(i))
+		}
+	}
 	run := c.begin()
 	c.want(c.call("part", c.kid.part(run.Requests[0])), 200)
+	c.want(c.call("confirm", map[string]any{"nonce": run.Nonce, "people": unknown}), 200)
 	c.repair()
-	if u := c.user("member-b"); !u.Active || !u.Paused {
-		t.Fatalf("active %v, paused %v", u.Active, u.Paused)
+	if st := c.status(); st.RepairedAt == nil || len(st.Failed) != 0 {
+		t.Fatalf("%+v", st)
 	}
-	if _, live, _ := c.srv.lookupSession(t.Context(), "session-"+c.b.ID); live {
-		t.Fatal("an old session survived")
+	if !dbbackend.OnPostgresTest() { // the marker of the restore command is missing there
+		if w := c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, false, nil)}); strings.Contains(w.Body.String(), "changed since") {
+			t.Fatal(w.Body)
+		}
+	}
+	for i, tc := range cases {
+		hears(i, "after the repair", tc.heard)
+		for _, next := range tc.after {
+			c.kid.people[name(i)] = said(name(i), next.says)
+			directoryStatus(t, c.kid.update(c.srv, name(i)))
+			hears(i, "then "+next.says, next.heard)
+		}
 	}
 }
 

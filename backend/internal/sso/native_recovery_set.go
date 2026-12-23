@@ -34,6 +34,8 @@ const (
 
 	recoveryPartEvent      = "recovery.evidence.part"
 	recoveryStatementEvent = "recovery.release"
+
+	recoveryAccessEnded = "access_ended" // ky_reason: the person was disabled or lost the app
 )
 
 // NativeRecoveryRefusedError says why a part, a repair or a release was refused. Reasons name
@@ -112,8 +114,19 @@ type recoveryPerson struct {
 	Revision int64         `json:"revision,omitempty"`
 	Deleted  bool          `json:"deleted,omitempty"`
 	OrgID    string        `json:"org,omitempty"`    // hosted: as in an ordinary update; the repair compares it
-	Reason   string        `json:"reason,omitempty"` // why they are inactive, as ky_reason in an update
+	Reason   string        `json:"reason,omitempty"` // why they are inactive (ky_reason); see standing
 	Profile  DirectoryUser `json:"profile"`
+}
+
+// standing is the ky_reason the repair acts on for somebody inactive. Only a deletion or
+// access_ended ends a person's access. No reason, or one this version doesn't know, is not
+// confirmed: the person is paused, as when the app is turned off, until an update says more. An
+// ordinary update without a reason still ends their access.
+func (p recoveryPerson) standing() string {
+	if p.Deleted || p.Reason == recoveryAccessEnded {
+		return recoveryAccessEnded
+	}
+	return LogoutOrgNotActive
 }
 
 // event is the directory update the evidence stands for, with what KyIdentity leaves out.
@@ -206,7 +219,7 @@ func verifyRecoveryPart(run recoveryRun, set []recoveryStart, key, body []byte, 
 		case profile.OrgID != nil:
 			p.OrgID = *profile.OrgID
 		}
-		if p.Reason != "" && (*p.Profile.Active || sub.Deleted) {
+		if p.Reason != "" && *p.Profile.Active {
 			return 0, nil, recoveryRefused("the profile of %s is not usable", sub.ID)
 		}
 		if sub.Revision == nil {

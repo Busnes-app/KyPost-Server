@@ -44,14 +44,16 @@ func (s *LifecycleStore) runReleaseReasons(ctx context.Context, f lifecycleFile,
 	floors = make(map[string]NativeReleaseFloor, len(run.People))
 	for i, p := range run.People {
 		row, ok := f.Directory[directoryKey(run.Issuer, p.ID)]
+		// A closed person is kept out by the closing itself: paused, or inactive without an account.
 		closed := progress.closes(p, evidence[i], row.Revision)
-		if named[p.ID] != "" && !(closed && !row.Active) {
+		kept := closed && (!row.Active || row.EventID == recoveryClosedEventID)
+		if named[p.ID] != "" && !kept {
 			waiting = append(waiting, "an update of "+p.ID+" has not arrived ("+named[p.ID]+")")
 		}
 		if !progress.done(i) {
 			continue
 		}
-		if !ok || row.Active && (closed || row.Revision < evidence[i].Revision || evidence[i].Revision == 0 && row.Revision <= p.Start) {
+		if !ok || row.Active && !kept && (closed || row.Revision < evidence[i].Revision || evidence[i].Revision == 0 && row.Revision <= p.Start) {
 			authority = append(authority, "the directory entry of "+p.ID+" changed since its repair; run the repair again")
 			continue
 		}
@@ -81,7 +83,7 @@ func (s *LifecycleStore) runReleaseReasons(ctx context.Context, f lifecycleFile,
 		if row.Active && HasAdminRole(row.Resource.Roles) {
 			role = users.RoleAdmin
 		}
-		if u.Active != row.Active || row.Active && u.Role != role {
+		if u.Active != row.Active || row.Active && u.Role != role || row.Active && row.EventID == recoveryClosedEventID && !u.Paused {
 			authority = append(authority, "account "+u.ID+" is not what the directory says; run the repair again")
 		}
 	}

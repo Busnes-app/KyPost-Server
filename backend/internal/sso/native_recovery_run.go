@@ -43,8 +43,8 @@ type recoveryPartDoc struct {
 
 type recoveryProgress struct {
 	Nonce string `json:"nonce"`
-	// Closed holds the people an administrator confirmed as having no access, sorted, each with
-	// the number the directory held for them then. A newer update still decides.
+	// Closed holds the people an administrator confirmed to be kept out, sorted, each with the
+	// number the directory held for them then: paused, not ended. A newer update still decides.
 	Closed []recoveryStart `json:"closed,omitempty"`
 	// Done has one bit for each person of the run whose repair is finished.
 	Done        []byte     `json:"done,omitempty"`
@@ -316,7 +316,7 @@ type NativeRecoveryRunStatus struct {
 	Parts         int       `json:"parts"`
 	MissingParts  []int     `json:"missingParts"`
 	WithoutRecord []string  `json:"withoutRecord"` // KyIdentity has no record of them and nothing covers them yet
-	Closed        []string  `json:"closed"`        // confirmed as having no access
+	Closed        []string  `json:"closed"`        // confirmed to be kept out
 	Repaired      int       `json:"repaired"`
 	SecondsLeft   int64     `json:"secondsLeft"` // until ExpiresAt; 0: the run is over and the hold stays
 	// Failed holds the people whose repair failed in the last pass, and why. They are tried again.
@@ -335,7 +335,7 @@ func (st NativeRecoveryRunStatus) nextStep() string {
 	case len(st.MissingParts) > 0:
 		return fmt.Sprintf("Get parts %v signed by KyIdentity and import them (POST /api/admin/native-recovery/part). Start the resync of this run in KyIdentity, with the challenge's nonce.", st.MissingParts)
 	case len(st.WithoutRecord) > 0:
-		return "KyIdentity has no record of the people in run.withoutRecord: give them the app there, or confirm that they have no access (POST /api/admin/native-recovery/confirm)."
+		return "KyIdentity has no record of the people in run.withoutRecord: give them the app there, or confirm that they are kept out until it says more (POST /api/admin/native-recovery/confirm)."
 	case st.RepairRequestedAt == nil:
 		return "Start the repair (POST /api/admin/native-recovery/repair)."
 	case st.RepairedAt == nil:
@@ -438,7 +438,7 @@ func (s *LifecycleStore) uncovered(ctx context.Context, run recoveryRunDoc, prog
 	return open, err
 }
 
-// CloseNativeRecoveryPeopleHeld records that exactly ids have no access: everybody KyIdentity has
+// CloseNativeRecoveryPeopleHeld records that exactly ids are to be kept out: everybody KyIdentity has
 // no record of, and, with a statement of open updates, everybody it names. Their repair runs
 // (again) afterwards. audit runs right before the one write. Caller holds the directory fence.
 func (s *LifecycleStore) CloseNativeRecoveryPeopleHeld(ctx context.Context, root string, settings SSOSettings, key []byte, nonce string, ids []string, statement []byte, headers syncauth.Headers, audit func() error) error {
