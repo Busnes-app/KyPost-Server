@@ -126,6 +126,8 @@ type Server struct {
 	// Native sign-on holds it from its account recheck through the subscriber
 	// read, so revocation lands wholly before (refused) or after (id rotated).
 	pairingMu sync.Mutex
+	// pairingHolds is holdUserPairing's lock in memory mode.
+	pairingHolds userHolds
 	// pendingDevices holds devices awaiting approval, keyed by device id;
 	// guarded by pairingMu. See native_pending.go.
 	pendingDevices map[string]*pendingDevice
@@ -134,6 +136,9 @@ type Server struct {
 	// before pairingMu. ssoCallbackAfterResolve: after resolveSSOUser.
 	nativeSignOnBeforeAdmit func()
 	nativeSignOnAfterAdmit  func()
+	// pushStoredHook runs after a browser push subscription is stored, before its session is
+	// checked again.
+	pushStoredHook func()
 	// agentTokenHook runs in a create or renew before its "write", and in a sign-out before
 	// its "record".
 	agentTokenHook                    func(point string)
@@ -860,13 +865,13 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/mail-relay/dkim/rotate", s.withPlatformAdmin(withActionDigest(s.handleDKIMRotate)))
 	mux.HandleFunc("POST /api/admin/mail-relay/dkim/confirm", s.withPlatformAdmin(withActionDigest(s.handleDKIMConfirm)))
 
-	mux.HandleFunc("POST /api/admin/backup/run", s.withPlatformAdmin(withActionDigest(s.handleBackupRun)))
-	mux.HandleFunc("POST /api/admin/backup/drill", s.withPlatformAdmin(withActionDigest(s.handleBackupDrill)))
-	mux.HandleFunc("POST /api/admin/backup/export-capsule", s.withPlatformAdmin(withActionDigest(s.handleBackupExport)))
-	mux.HandleFunc("POST /api/admin/backup/pair-remote", s.withPlatformAdmin(withActionDigest(s.handleBackupPair)))
-	mux.HandleFunc("DELETE /api/admin/backup/pairing", s.withPlatformAdmin(withActionDigest(s.handleBackupUnpair)))
-	mux.HandleFunc("POST /api/admin/backup/pin-key", s.withPlatformAdmin(withActionDigest(s.handleBackupPinKey)))
-	mux.HandleFunc("PUT /api/admin/backup/schedule", s.withPlatformAdmin(withActionDigest(s.handleBackupSchedule)))
+	mux.HandleFunc("POST /api/admin/backup/run", s.withPlatformAdmin(s.capsulesOffInMulti(withActionDigest(s.handleBackupRun))))
+	mux.HandleFunc("POST /api/admin/backup/drill", s.withPlatformAdmin(s.capsulesOffInMulti(withActionDigest(s.handleBackupDrill))))
+	mux.HandleFunc("POST /api/admin/backup/export-capsule", s.withPlatformAdmin(s.capsulesOffInMulti(withActionDigest(s.handleBackupExport))))
+	mux.HandleFunc("POST /api/admin/backup/pair-remote", s.withPlatformAdmin(s.capsulesOffInMulti(withActionDigest(s.handleBackupPair))))
+	mux.HandleFunc("DELETE /api/admin/backup/pairing", s.withPlatformAdmin(s.capsulesOffInMulti(withActionDigest(s.handleBackupUnpair))))
+	mux.HandleFunc("POST /api/admin/backup/pin-key", s.withPlatformAdmin(s.capsulesOffInMulti(withActionDigest(s.handleBackupPinKey))))
+	mux.HandleFunc("PUT /api/admin/backup/schedule", s.withPlatformAdmin(s.capsulesOffInMulti(withActionDigest(s.handleBackupSchedule))))
 	mux.HandleFunc("/api/health", withPublicRoute(s.handleHealth))
 	mux.HandleFunc("GET /livez", withPublicRoute(s.handleLivez))
 	mux.HandleFunc("GET /readyz", withPublicRoute(s.handleReadyz))

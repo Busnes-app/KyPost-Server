@@ -112,6 +112,9 @@ func (s *FCMSender) Send(ctx context.Context, device state.NativeDevice, message
 		if err != nil {
 			return err
 		}
+		if err := message.mayStill(); err != nil {
+			return err
+		}
 		status, resp, header, err := s.post(ctx, access, body)
 		if err != nil {
 			return err

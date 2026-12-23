@@ -64,6 +64,7 @@ func TestSharedPresortedMailWakesAndNotifiesOnce(t *testing.T) {
 	uc.mail = mail
 
 	p, _ := newTickTestPoller(t, nil)
+	p.users = nil // u1 has a mailbox here and no account; push_recipient_test.go checks recipients
 	push, relay := newNotifyPoller(t)
 	p.log, p.nativePushDispatcher = push.log, push.nativePushDispatcher
 
