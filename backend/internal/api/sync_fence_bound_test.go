@@ -117,8 +117,8 @@ func TestSyncWebhookHeldLockAnswers503WithRetryAfterAndNoWrite(t *testing.T) {
 			{name: "sso-subject", fence: func(issuer, subject string) string { return vol.FenceSSOSubjectName(issuer, subject) }},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				setSyncFenceBudgetForTest(t, 200*time.Millisecond)
 				fx, _ := newOrgFixture(t)
+				setSyncFenceBudgetForTest(t, 200*time.Millisecond)
 				srv := fx.srv
 				mountServerDocuments(t, srv)
 				issuer := srv.ssoStore.Load().IssuerURL
@@ -466,8 +466,8 @@ func TestSyncWebhookErasedHeldLockAnswers503AndNoWrite(t *testing.T) {
 			{name: "sso-lifecycle", fence: vol.FenceSSOLifecycle},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				setSyncFenceBudgetForTest(t, 200*time.Millisecond)
 				fx, _ := newOrgFixture(t)
+				setSyncFenceBudgetForTest(t, 200*time.Millisecond)
 				srv := fx.srv
 				mountServerDocuments(t, srv)
 				issuer := srv.ssoStore.Load().IssuerURL
@@ -692,7 +692,7 @@ func TestSyncWebhookHeldPairingMutexAnswers503WithRetryAfter(t *testing.T) {
 		{name: "disabled", eventType: "user.updated", active: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSyncFenceBudgetForTest(t, 150*time.Millisecond)
+			setSyncFenceBudgetForTest(t, time.Minute) // only the refused request below gets a short one
 			srv := newDirectoryTestServer(t)
 			issuer := srv.ssoStore.Load().IssuerURL
 			sub := "sub-pairing-mu-" + tc.name
@@ -736,6 +736,7 @@ func TestSyncWebhookHeldPairingMutexAnswers503WithRetryAfter(t *testing.T) {
 				}
 			}()
 
+			setSyncFenceBudgetForTest(t, 150*time.Millisecond)
 			start := time.Now()
 			rec := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, tc.eventType, "held-pairing-mu-"+tc.name, 2, scimUser(sub, "pairingmu"+tc.name, tc.active))
 			elapsed := time.Since(start)
@@ -774,6 +775,7 @@ func TestSyncWebhookHeldPairingMutexAnswers503WithRetryAfter(t *testing.T) {
 			srv.pairingMu.Unlock()
 			released = true
 
+			setSyncFenceBudgetForTest(t, time.Minute)
 			retry := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, tc.eventType, "retry-pairing-mu-"+tc.name, 2, scimUser(sub, "pairingmu"+tc.name, tc.active))
 			if got := directoryStatus(t, retry); got != "applied" {
 				t.Fatalf("retry after pairingMu unlock = %q (code=%d body=%s), want applied", got, retry.Code, retry.Body.String())
@@ -820,7 +822,7 @@ func TestSyncWebhookHeldSharedPairingLockAnswers503WithRetryAfter(t *testing.T) 
 		{name: "disabled", eventType: "user.updated", active: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSyncFenceBudgetForTest(t, 150*time.Millisecond)
+			setSyncFenceBudgetForTest(t, time.Minute) // only the refused request below gets a short one
 			srv := newDirectoryTestServer(t)
 			srv.UseSharedState(srv.globalStore)
 			issuer := srv.ssoStore.Load().IssuerURL
@@ -873,6 +875,7 @@ func TestSyncWebhookHeldSharedPairingLockAnswers503WithRetryAfter(t *testing.T) 
 				}
 			}()
 
+			setSyncFenceBudgetForTest(t, 150*time.Millisecond)
 			start := time.Now()
 			rec := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, tc.eventType, "held-shared-pairing-"+tc.name, 2, scimUser(sub, "sharedpair"+tc.name, tc.active))
 			elapsed := time.Since(start)
@@ -907,6 +910,7 @@ func TestSyncWebhookHeldSharedPairingLockAnswers503WithRetryAfter(t *testing.T) 
 			releasePairing()
 			released = true
 
+			setSyncFenceBudgetForTest(t, time.Minute)
 			retry := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, tc.eventType, "retry-shared-pairing-"+tc.name, 2, scimUser(sub, "sharedpair"+tc.name, tc.active))
 			if got := directoryStatus(t, retry); got != "applied" {
 				t.Fatalf("retry after cross-replica pairing unlock = %q (code=%d body=%s), want applied", got, retry.Code, retry.Body.String())
