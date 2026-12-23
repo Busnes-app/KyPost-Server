@@ -140,8 +140,8 @@ const erasedDevicePrefix = "erased/"
 
 // keepErasedDevices replaces user's tombstones by rows that name no device and no account,
 // only the hash of the device's random secret and the day of the erasure, for the usual 100
-// days: a phone that connects only now still learns that its account is gone. The caller
-// deletes the tombstones in the same transaction.
+// days from the end of that day, so never less: a phone that connects only now still learns
+// that its account is gone. The caller deletes the tombstones in the same transaction.
 func keepErasedDevices(ctx context.Context, tx *sql.Tx, userID string, now time.Time) error {
 	if userID == "" {
 		return nil // those rows are what this writes
@@ -152,7 +152,7 @@ func keepErasedDevices(ctx context.Context, tx *sql.Tx, userID string, now time.
 		 SELECT DISTINCT ? || secret_hash, '', secret_hash, CAST(? AS BIGINT), CAST(? AS BIGINT), 0, 0
 		 FROM revoked_native_devices WHERE user_id = ? AND secret_hash LIKE 'sha256:%'
 		 ON CONFLICT(device_id) DO UPDATE SET revoked_at = excluded.revoked_at, expires_at = excluded.expires_at`,
-		erasedDevicePrefix, day.Unix(), day.Add(RevocationTombstoneTTL).Unix(), userID)
+		erasedDevicePrefix, day.Unix(), day.Add(24*time.Hour+RevocationTombstoneTTL).Unix(), userID)
 	return err
 }
 

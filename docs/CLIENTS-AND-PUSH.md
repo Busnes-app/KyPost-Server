@@ -158,7 +158,7 @@ hash of the device secret and the time for that, nothing else. An app that doesn
 `org_not_active` must treat any other `403` as an error to show, never as a removal.
 
 When a person's data is erased, or their whole organisation's (hosted servers), a phone that
-connects only afterwards still hears `device_revoked` for 100 days. For that the server keeps the
+connects only afterwards still hears `device_revoked` for at least 100 days. For that the server keeps the
 hash of the phone's random secret and the day, and nothing that names a phone, a person or an
 organisation. Before the server says so, it looks through every account for a phone with that
 secret, since a restored backup can bring one back; while an account can't be read it answers `503`.

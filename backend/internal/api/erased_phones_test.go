@@ -96,7 +96,7 @@ func TestPhoneLearnsItsAccountWasErased(t *testing.T) {
 				var at, until, live, again int64
 				check(px.orgFixture, rows.Scan(&id, &user, &hash, &at, &until, &live, &again))
 				kept[hash] = true
-				if id != "erased/"+hash || user != "" || at%86400 != 0 || at > day || at < day-86400 || until != at+100*86400 || live != 0 || again != 0 {
+				if id != "erased/"+hash || user != "" || at%86400 != 0 || at > day || at < day-86400 || until != at+101*86400 || live != 0 || again != 0 {
 					t.Errorf("kept %q %q %q %d %d %d %d", id, user, hash, at, until, live, again)
 				}
 				if all := fmt.Sprint(id, user, hash); strings.Contains(all, px.other.ID) || strings.Contains(all, orgA) || strings.Contains(all, phones[0].id) || strings.Contains(all, phones[1].id) {
@@ -452,5 +452,24 @@ func TestRestoredPhoneIsJudgedByItsAccount(t *testing.T) {
 	var until int64
 	if err := root.QueryRow(`SELECT expires_at FROM revoked_native_devices WHERE device_id = ?`, "erased/"+hash).Scan(&until); err != nil || until < time.Now().Add(98*24*time.Hour).Unix() {
 		t.Fatalf("kept until %d (%v), want 100 days from the later erasure", until, err)
+	}
+}
+
+// On a live install, where stores have their production names, an account without a store counts
+// as one: a purge that starts again must pass the accounts it already erased.
+func TestAccountWithoutAStoreHasNoState(t *testing.T) {
+	dbbackend.FreshDatabaseForTest(t)
+	srv := newTestServer(t)
+	t.Setenv("STATE_DIR", srv.stateDir)
+	if srv.userHasState("somebody") {
+		t.Fatal("an account that has no store counts as having one")
+	}
+	store, err := state.New(srv.userStateDir("somebody"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if !srv.userHasState("somebody") {
+		t.Fatal("an account's store is not seen")
 	}
 }

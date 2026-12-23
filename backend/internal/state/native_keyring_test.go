@@ -639,6 +639,34 @@ func TestErasedDevicesAreEvictedLast(t *testing.T) {
 	left("nothing else can go", false, "b", "c", "d")
 }
 
+// What an erasure keeps names only the day, and lasts at least the full 100 days however late
+// on that day it was.
+func TestErasedDevicesLastTheirFullTime(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx, day := t.Context(), time.Date(2026, 5, 4, 0, 0, 0, 0, time.UTC)
+	for hash, at := range map[string]time.Time{"sha256:early": day, "sha256:late": day.Add(24*time.Hour - time.Minute)} {
+		if err := st.RecordRevokedNativeDevice(ctx, RevokedNativeDevice{DeviceID: hash, UserID: "u", SecretHash: hash}, at); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.tx(func(tx *sql.Tx) error { return keepErasedDevices(ctx, tx, "u", at) }); err != nil {
+			t.Fatal(err)
+		}
+		for after, want := range map[time.Duration]bool{RevocationTombstoneTTL - time.Second: true, RevocationTombstoneTTL + 24*time.Hour: false} {
+			if got, err := st.NativeDeviceErased(ctx, hash, at.Add(after)); err != nil || got != want {
+				t.Errorf("%s: known %v after the erasure: %v (%v), want %v", hash, after, got, err, want)
+			}
+		}
+		var kept int64
+		if err := st.db.QueryRow(`SELECT revoked_at FROM revoked_native_devices WHERE device_id = ?`, erasedDevicePrefix+hash).Scan(&kept); err != nil || kept != day.Unix() {
+			t.Errorf("%s: stored time %d (%v), want only the day %d", hash, kept, err, day.Unix())
+		}
+	}
+}
+
 // A device whose sign-in ended may later be revoked for good, never the other way round;
 // a tombstone from before the distinction counts as revoked.
 func TestRevokedNativeDeviceNeverBecomesSignInAgain(t *testing.T) {
