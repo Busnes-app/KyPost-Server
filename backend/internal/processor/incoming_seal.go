@@ -44,6 +44,9 @@ func IncomingPublicKey(u users.User, devices func() (*state.Store, error)) (stri
 // RSA). Its mail is kept as received until the backlog sweep seals it.
 var errNoIncomingKey = errors.New("no usable key to encrypt incoming mail to")
 
+// errSealFailed: a usable key was there, and this message could not be encrypted to it.
+var errSealFailed = errors.New("incoming encryption failed; mail not stored, check the PGP key")
+
 // sealTo returns raw encrypted to u's incoming key and every member's, or nil when raw is
 // already PGP-encrypted and stays as it is. With no usable key among them it is
 // errNoIncomingKey. One OpenPGP message cannot mix key versions: when the preferred keys
@@ -114,7 +117,7 @@ func sealTo(ctx context.Context, u users.User, raw []byte, devices func(id strin
 		return nil, nil, errNoIncomingKey
 	}
 	if err != nil {
-		return nil, nil, errors.New("incoming encryption failed; mail not stored, check the PGP key")
+		return nil, nil, errSealFailed
 	}
 	return sealed, granted, nil
 }

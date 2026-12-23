@@ -138,26 +138,33 @@ func ArchiveKeysForAccount(v4PublicKey, v6PublicKey string, ringKeyFingerprints 
 // error for plaintext, multipart/signed, malformed envelopes, or envelopes
 // with unexpected parts.
 func ExtractPGPMIMEEncryptedPayload(raw []byte) (string, error) {
+	_, armored, err := PGPMIMEParts(raw)
+	return armored, err
+}
+
+// PGPMIMEParts is ExtractPGPMIMEEncryptedPayload that also returns the decoded control part,
+// which may hold more than its Version line.
+func PGPMIMEParts(raw []byte) (control []byte, armored string, err error) {
 	if len(raw) == 0 {
-		return "", errors.New("empty message")
+		return nil, "", errors.New("empty message")
 	}
 	if int64(len(raw)) > mailmsg.MaxInboundMessageBytes {
-		return "", mailmsg.ErrMessageTooLarge
+		return nil, "", mailmsg.ErrMessageTooLarge
 	}
 	msg, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil {
-		return "", fmt.Errorf("parse RFC 5322 headers: %w", err)
+		return nil, "", fmt.Errorf("parse RFC 5322 headers: %w", err)
 	}
 	mediaType, params, err := mime.ParseMediaType(msg.Header.Get("Content-Type"))
 	if err != nil || !strings.EqualFold(mediaType, "multipart/encrypted") {
-		return "", errors.New("message is not multipart/encrypted")
+		return nil, "", errors.New("message is not multipart/encrypted")
 	}
 	if !strings.EqualFold(strings.TrimSpace(params["protocol"]), "application/pgp-encrypted") {
-		return "", errors.New("multipart/encrypted protocol is not application/pgp-encrypted")
+		return nil, "", errors.New("multipart/encrypted protocol is not application/pgp-encrypted")
 	}
 	boundary := params["boundary"]
 	if boundary == "" {
-		return "", errors.New("multipart/encrypted missing boundary")
+		return nil, "", errors.New("multipart/encrypted missing boundary")
 	}
 
 	mr := multipart.NewReader(msg.Body, boundary)
@@ -165,36 +172,36 @@ func ExtractPGPMIMEEncryptedPayload(raw []byte) (string, error) {
 	// Part 1: application/pgp-encrypted control part ("Version: 1").
 	part1, err := mr.NextPart()
 	if err != nil {
-		return "", fmt.Errorf("read PGP/MIME control part: %w", err)
+		return nil, "", fmt.Errorf("read PGP/MIME control part: %w", err)
 	}
 	p1Type, _, err := mime.ParseMediaType(part1.Header.Get("Content-Type"))
 	if err != nil || !strings.EqualFold(p1Type, "application/pgp-encrypted") {
 		_ = part1.Close()
-		return "", errors.New("PGP/MIME part 1 is not application/pgp-encrypted")
+		return nil, "", errors.New("PGP/MIME part 1 is not application/pgp-encrypted")
 	}
 	p1Body, err := readDecodedPart(part1, 4096)
 	_ = part1.Close()
 	if err != nil {
-		return "", fmt.Errorf("read PGP/MIME control part body: %w", err)
+		return nil, "", fmt.Errorf("read PGP/MIME control part body: %w", err)
 	}
 	if !hasPGPMIMEVersion1(p1Body) {
-		return "", errors.New("PGP/MIME control part missing Version: 1")
+		return nil, "", errors.New("PGP/MIME control part missing Version: 1")
 	}
 
 	// Part 2: application/octet-stream carrying the armored PGP MESSAGE.
 	part2, err := mr.NextPart()
 	if err != nil {
-		return "", fmt.Errorf("read PGP/MIME payload part: %w", err)
+		return nil, "", fmt.Errorf("read PGP/MIME payload part: %w", err)
 	}
 	p2Type, _, err := mime.ParseMediaType(part2.Header.Get("Content-Type"))
 	if err != nil || !strings.EqualFold(p2Type, "application/octet-stream") {
 		_ = part2.Close()
-		return "", errors.New("PGP/MIME part 2 is not application/octet-stream")
+		return nil, "", errors.New("PGP/MIME part 2 is not application/octet-stream")
 	}
 	p2Body, err := readDecodedPart(part2, mailmsg.MaxInboundMessageBytes)
 	_ = part2.Close()
 	if err != nil {
-		return "", fmt.Errorf("read PGP/MIME payload part body: %w", err)
+		return nil, "", fmt.Errorf("read PGP/MIME payload part body: %w", err)
 	}
 
 	// RFC 3156 §4 forbids more than two parts inside multipart/encrypted.
@@ -202,14 +209,14 @@ func ExtractPGPMIMEEncryptedPayload(raw []byte) (string, error) {
 		if extra != nil {
 			_ = extra.Close()
 		}
-		return "", errors.New("multipart/encrypted contains unexpected extra part")
+		return nil, "", errors.New("multipart/encrypted contains unexpected extra part")
 	}
 
-	armored := strings.TrimSpace(string(p2Body))
+	armored = strings.TrimSpace(string(p2Body))
 	if !isSingleArmoredPGPMessage(armored) {
-		return "", errors.New("PGP/MIME payload is not a single armored PGP MESSAGE")
+		return nil, "", errors.New("PGP/MIME payload is not a single armored PGP MESSAGE")
 	}
-	return armored, nil
+	return p1Body, armored, nil
 }
 
 func readDecodedPart(part *multipart.Part, maxBytes int64) ([]byte, error) {

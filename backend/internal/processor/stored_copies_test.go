@@ -5,6 +5,7 @@ package processor
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,9 +15,11 @@ import (
 	"testing"
 	"time"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -344,6 +347,17 @@ type hookedCopies struct {
 	shared  int64 // a message members can read
 	sealed  func(out []byte) []byte
 	replace func(next func() error) error
+	raw     func(id int) error // fails reading a message
+	seal    func(raw []byte) error
+}
+
+func (h *hookedCopies) GetRawMessage(ctx context.Context, folder string, id int) ([]byte, error) {
+	if h.raw != nil {
+		if err := h.raw(id); err != nil {
+			return nil, err
+		}
+	}
+	return h.Client.GetRawMessage(ctx, folder, id)
 }
 
 func (h *hookedCopies) CopyGranted(ctx context.Context, id int64) (bool, error) {
@@ -356,6 +370,11 @@ func (h *hookedCopies) CopyGranted(ctx context.Context, id int64) (bool, error) 
 func (h *hookedCopies) SealStoredCopy(ctx context.Context, raw []byte) (bool, []byte, func(), error) {
 	if h.before != nil {
 		h.before()
+	}
+	if h.seal != nil {
+		if err := h.seal(raw); err != nil {
+			return false, nil, func() {}, err
+		}
 	}
 	ok, out, release, err := h.Client.SealStoredCopy(ctx, raw)
 	if h.sealed != nil {
@@ -409,6 +428,8 @@ func TestStoredCopiesLeaveSharedOnesAlone(t *testing.T) {
 
 // Only a copy that is encrypted and nothing else is passed over as such. One that says it is,
 // but holds readable text or a broken encrypted part, is left alone and counted as unclear.
+const inlinePGP = "-----BEGIN PGP MESSAGE-----\r\n\r\nwcBMA0\r\n-----END PGP MESSAGE-----\r\n"
+
 func TestStoredCopiesDontTrustAnEncryptedLabel(t *testing.T) {
 	f := newCopiesFixture(t, true)
 	u, err := f.p.users.Get(f.uc.id)
@@ -424,12 +445,16 @@ func TestStoredCopiesDontTrustAnEncryptedLabel(t *testing.T) {
 	broken := bytes.Replace(body, []byte("-----BEGIN PGP MESSAGE-----"), []byte("-----BEGIN PGP MESSAGE-----\r\n\r\nAAAA"), 1)
 	unclear := 0
 	for name, raw := range map[string][]byte{
-		"encrypted":             good,
-		"text before":           join(header, []byte("\r\n\r\nreadable text\r\n"), body),
-		"text before, broken":   join(header, []byte("\r\n\r\nreadable text\r\n"), broken),
-		"broken":                join(header, []byte("\r\n\r\n"), broken),
-		"text after":            join(good, []byte("\r\nreadable text\r\n")),
-		"only the content type": []byte("Subject: s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nreadable text\r\n--b--\r\n"),
+		"encrypted":              good,
+		"text before":            join(header, []byte("\r\n\r\nreadable text\r\n"), body),
+		"text before, broken":    join(header, []byte("\r\n\r\nreadable text\r\n"), broken),
+		"broken":                 join(header, []byte("\r\n\r\n"), broken),
+		"text after":             join(good, []byte("\r\nreadable text\r\n")),
+		"text after the version": bytes.Replace(good, []byte("\r\n\r\nVersion: 1"), []byte("\r\n\r\nVersion: 1\r\nreadable text"), 1),
+		"armor in the text":      []byte("Subject: s\r\n\r\nreadable text\r\n\r\n" + inlinePGP),
+		"armor, base64":          []byte("Subject: s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString([]byte(inlinePGP)) + "\r\n"),
+		"armor in html":          []byte("Subject: s\r\nMIME-Version: 1.0\r\nContent-Type: text/html\r\n\r\n<pre>" + inlinePGP + "</pre>\r\n"),
+		"only the content type":  []byte("Subject: s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nreadable text\r\n--b--\r\n"),
 	} {
 		f.storeCopy(t, name, raw)
 		if name != "encrypted" {
@@ -449,6 +474,78 @@ func TestStoredCopiesDontTrustAnEncryptedLabel(t *testing.T) {
 	if c := f.counts(t); c != (storedCopyCounts{Readable: 3, Sealed: 3, Unclear: unclear}) {
 		t.Fatalf("counts %+v, want %d unclear", c, unclear)
 	}
+}
+
+// A copy that can't be sealed for a reason of its own is counted and never holds up the ones
+// behind it. An error that can go away does hold the pass, and nothing is counted for it.
+func TestOneStoredCopyNeverStopsTheOthers(t *testing.T) {
+	for name, tc := range map[string]struct {
+		raw, seal error
+		passes    int
+		want      storedCopyCounts
+	}{
+		"larger than a limit lowered since": {raw: mailmsg.ErrMessageTooLarge, passes: 1, want: storedCopyCounts{Readable: 2, Sealed: 2, NoRoom: 1}},
+		"listed but not there":              {raw: imapadapter.ErrMessageNotFound, passes: 2, want: storedCopyCounts{Readable: 2, Sealed: 2, Lost: 1}},
+		"can't be encrypted":                {seal: errSealFailed, passes: 1, want: storedCopyCounts{Readable: 3, Sealed: 2, Kept: 1}},
+		"no plausible size":                 {seal: mailbox.ErrSealedSize, passes: 1, want: storedCopyCounts{Readable: 3, Sealed: 2, Kept: 1}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCopiesFixture(t, true)
+			f.uc.mail = &hookedCopies{
+				Client: f.client,
+				raw: func(id int) error {
+					if int64(id) == f.ids["sent"] {
+						return tc.raw
+					}
+					return nil
+				},
+				seal: func(raw []byte) error {
+					if bytes.Equal(raw, f.raw["sent"]) {
+						return tc.seal
+					}
+					return nil
+				},
+			}
+			for range tc.passes {
+				f.pass(t)
+			}
+			f.sealed(t, "after the pass", "draft", "archived")
+			if c := f.counts(t); c != tc.want {
+				t.Fatalf("counts %+v, want %+v", c, tc.want)
+			}
+		})
+	}
+
+	t.Run("an outage", func(t *testing.T) {
+		f := newCopiesFixture(t, true)
+		out := errors.New("no answer")
+		f.uc.mail = &hookedCopies{Client: f.client, raw: func(int) error { return out }}
+		if _, err := f.p.sealStoredCopies(t.Context(), f.uc, f.cache); !errors.Is(err, out) {
+			t.Fatal(err)
+		}
+		f.sealed(t, "during the outage")
+		f.uc.mail = f.client
+		f.pass(t)
+		f.sealed(t, "after it", "sent", "draft", "archived")
+	})
+
+	// The limit was lowered between a crash and the next pass.
+	t.Run("owed by a stopped pass", func(t *testing.T) {
+		f := newCopiesFixture(t, true)
+		stop := errors.New("stopped")
+		f.uc.mail = &hookedCopies{Client: f.client, replace: func(func() error) error { return stop }}
+		if _, err := f.p.sealStoredCopies(t.Context(), f.uc, f.cache); !errors.Is(err, stop) {
+			t.Fatal(err)
+		}
+		f.uc.mail = &hookedCopies{Client: f.client, raw: func(id int) error {
+			if int64(id) == f.ids["sent"] {
+				return mailmsg.ErrMessageTooLarge
+			}
+			return nil
+		}}
+		f.pass(t)
+		f.sealed(t, "after the pass", "draft", "archived")
+	})
 }
 
 // What happens to a message while it is being sealed wins, and a pass that stops at any step

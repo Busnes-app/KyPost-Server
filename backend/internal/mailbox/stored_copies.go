@@ -88,13 +88,16 @@ func (c *Client) KeepsDeletedBodies() bool { return c.store.objects != nil }
 // afterwards: there is no object storage, or the row's digest names other bytes.
 var ErrOriginalNotKept = errors.New("the original could not be found again after a replacement")
 
+// ErrSealedSize refuses a sealed copy much larger than encrypting makes it.
+var ErrSealedSize = errors.New("the sealed copy has no plausible size")
+
 // SealStoredCopy seals raw as sealOwnCopy would a new own copy, but never leaves anything
 // out. release ends the key hold; call it only after the commit. It is never nil.
 func (c *Client) SealStoredCopy(ctx context.Context, raw []byte) (sealed bool, out []byte, release func(), err error) {
 	sealed, out, _, release, err = SealFor(OwnCopy(ctx), c.store.owner, raw)
 	if err == nil && sealed && int64(len(out)) > sealGrowth(len(raw)) {
 		release()
-		return false, nil, func() {}, errors.New("the sealed copy has no plausible size")
+		return false, nil, func() {}, ErrSealedSize
 	}
 	return sealed, out, release, err
 }

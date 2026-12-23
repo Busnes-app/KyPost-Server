@@ -9,6 +9,7 @@ import (
 	"mime"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
@@ -42,8 +43,8 @@ type storedCopyCounts struct {
 	Readable int `json:"readable,omitempty"` // found readable; those sealed since included
 	Sealed   int `json:"sealed,omitempty"`   // sealed by this pass
 	Unclear  int `json:"unclear,omitempty"`  // nothing says whose copy it is, or what is encrypted in it
-	NoRoom   int `json:"noRoom,omitempty"`   // too large once sealed, or over the quota
-	Kept     int `json:"kept,omitempty"`     // left readable: no undo, or the sealed copy failed its check
+	NoRoom   int `json:"noRoom,omitempty"`   // too large, now or once sealed, or over the quota
+	Kept     int `json:"kept,omitempty"`     // left readable: no undo, not to be sealed, or the sealed copy failed its check
 	Lost     int `json:"lost,omitempty"`     // its body cannot be read
 	Shared   int `json:"shared,omitempty"`   // readable, imported, and members can read it: left alone
 }
@@ -54,9 +55,11 @@ type storedCopyCursor struct {
 	After  int64  `json:"after"`
 	// Pending is a copy whose replacement may have committed but whose plaintext residue is
 	// not yet confirmed gone.
-	Pending int64            `json:"pending,omitempty"`
-	Counts  storedCopyCounts `json:"counts"`
-	Logged  storedCopyCounts `json:"logged"`
+	Pending int64 `json:"pending,omitempty"`
+	// Gone is a copy that was listed and then not found, once.
+	Gone   int64            `json:"gone,omitempty"`
+	Counts storedCopyCounts `json:"counts"`
+	Logged storedCopyCounts `json:"logged"`
 }
 
 // SetStoredCopies sets what the poller does with own copies stored before own copies were
@@ -147,6 +150,8 @@ func (p *Poller) sealStoredCopies(ctx context.Context, uc userCtx, cache backlog
 		}
 		return save()
 	}
+	// Only an error that can go away by itself may end the pass before the cursor moves on:
+	// anything about the one message is counted, or it would hold up every later copy.
 	for _, ref := range refs {
 		if ctx.Err() != nil || p.tickLate() {
 			more = true
@@ -158,8 +163,17 @@ func (p *Poller) sealStoredCopies(ctx context.Context, uc userCtx, cache backlog
 		}
 		raw, err := mail.GetRawMessage(ctx, ref.Folder, int(ref.ID))
 		if errors.Is(err, imapadapter.ErrMessageNotFound) {
-			more = true // moved or deleted since listed: listed again, or not
-			break
+			if ref.ID != cur.Gone {
+				cur.Gone = ref.ID
+				more = true // moved or deleted since listed: listed again, or not
+				break
+			}
+			err = imapadapter.ErrBodyLost // listed twice, and never there
+		}
+		if errors.Is(err, mailmsg.ErrMessageTooLarge) { // the limit was lowered since
+			cur.Counts.NoRoom++
+			cur.After = ref.ID
+			continue
 		}
 		if errors.Is(err, imapadapter.ErrBodyLost) {
 			cur.Counts.Lost++
@@ -245,6 +259,10 @@ var errKeyChanged = errors.New("the account's key changed since sealing began")
 // replaced: it parses as encrypted mail, is addressed to the owner's key and has a plausible size.
 func (p *Poller) sealStoredCopy(ctx context.Context, uc userCtx, mail storedCopySealer, ref mailbox.StoredCopy, raw []byte, key string) (copyOutcome, error) {
 	sealed, out, release, err := mail.SealStoredCopy(ctx, raw)
+	if errors.Is(err, errSealFailed) || errors.Is(err, mailbox.ErrSealedSize) {
+		p.log.Error("a stored copy stays readable: it could not be sealed", "user_id", uc.id)
+		return copyKept, nil
+	}
 	if err != nil {
 		return copyRetry, err
 	}
@@ -291,18 +309,23 @@ func (p *Poller) sealedToOwner(uc userCtx, u users.User, out []byte) bool {
 }
 
 // claimsEncrypted reports whether raw, which is not plainly end-to-end encrypted mail, says it
-// is encrypted, or can't be read as mail at all. Such a copy may hold readable text beside a
-// broken encrypted part, and sealing it again could make it unreadable to every app.
+// is encrypted, has an armoured message in its text, or can't be read as mail at all. Such a
+// copy may hold readable text beside a broken encrypted part, and sealing it again could make
+// it unreadable to every app.
 func claimsEncrypted(raw []byte) bool {
 	parsed, err := imapadapter.ParseRawContent(raw)
 	if err != nil || parsed.Content.PGPEncrypted {
+		return true
+	}
+	if armor := "-----BEGIN PGP MESSAGE-----"; strings.Contains(parsed.Text, armor) || strings.Contains(parsed.HTML, armor) {
 		return true
 	}
 	mediaType, _, err := mime.ParseMediaType(parsed.Header.Get("Content-Type"))
 	return err != nil && parsed.Header.Get("Content-Type") != "" || mediaType == "multipart/encrypted"
 }
 
-// storedCopySealed reports whether id is stored encrypted, or gone.
+// storedCopySealed reports whether id is stored encrypted, or gone, or can no longer tell:
+// clearing up after a replacement that never was does no harm.
 func storedCopySealed(ctx context.Context, mail storedCopySealer, id int64) (bool, error) {
 	refs, err := mail.StoredCopiesAfter(ctx, id-1, 1)
 	if err != nil {
@@ -312,7 +335,7 @@ func storedCopySealed(ctx context.Context, mail storedCopySealer, id int64) (boo
 		return true, nil
 	}
 	raw, err := mail.GetRawMessage(ctx, refs[0].Folder, int(id))
-	if errors.Is(err, imapadapter.ErrMessageNotFound) || errors.Is(err, imapadapter.ErrBodyLost) {
+	if errors.Is(err, imapadapter.ErrMessageNotFound) || errors.Is(err, imapadapter.ErrBodyLost) || errors.Is(err, mailmsg.ErrMessageTooLarge) {
 		return true, nil
 	}
 	if err != nil {

@@ -185,8 +185,16 @@ func cutNewline(b []byte) ([]byte, bool) {
 }
 
 // EndToEndEncrypted reports whether raw is end-to-end encrypted mail and nothing else: its
-// packets parse, and there is no readable text around the encrypted part.
-func EndToEndEncrypted(raw []byte) bool { return encrypted(raw) != nil }
+// packets parse, there is no readable text around the encrypted part, and the control part
+// holds its version and nothing more. That last one is asked here only: Check, for outgoing
+// mail, takes what encrypted takes.
+func EndToEndEncrypted(raw []byte) bool {
+	if encrypted(raw) == nil {
+		return false
+	}
+	control, _, err := pgpmail.PGPMIMEParts(raw)
+	return err == nil && strings.EqualFold(string(bytes.TrimSpace(control)), "Version: 1")
+}
 
 // encrypted returns the header block of end-to-end encrypted mail, or nil for any other.
 // The block is every byte the header reader took, whatever its line endings, so no

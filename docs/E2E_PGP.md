@@ -662,7 +662,8 @@ numbers to the log and changes nothing. `on` seals them in place.
 - **Which copies:** live messages without a receipt that were first stored in Sent or Drafts,
   wherever they are now, imported ones included. The change log says where a message was first
   stored; one it doesn't name is counted as unclear and left alone. So is a copy that says it is
-  encrypted but holds readable text around the encrypted part, or whose encrypted part is broken. Received mail has a receipt
+  encrypted but holds readable text around the encrypted part or beside its version, or whose
+  encrypted part is broken, and one with a `BEGIN PGP MESSAGE` block in its text. Received mail has a receipt
   and is never touched, also when its owner moved it to Sent. Copies in an outside IMAP mailbox
   stay as they are.
 - **Which accounts:** only those whose own copies are sealed today, to the same key.
@@ -676,6 +677,8 @@ numbers to the log and changes nothing. `on` seals them in place.
 - **Steps:** 25 messages a mailbox and tick, after received mail, and none once a tick has used
   half its interval. Each replacement is one transaction, made only if the bytes are still the
   ones that were read. A stopped pass goes on from its cursor.
+- **One bad copy never stops the rest:** whatever is wrong with a single copy is counted and the
+  pass goes on. Only an error that can go away by itself, such as an outage, holds it.
 - **Key change:** if the account's key changes while a tick runs, that tick stops there; the next
   goes on with the new key, as mail that arrives then does.
 - **Way back:** the readable original is kept as a deleted body for 30 days. A small one, which
@@ -691,7 +694,7 @@ numbers to the log and changes nothing. `on` seals them in place.
 
 The log line `own copies stored readable` carries the account ID and numbers: `readable`,
 `sealed`, `unclear`, `no_room`, `kept` (stayed readable because its original could not be found
-again, or the sealed copy failed its check), `lost` (its body cannot be read) and `shared`.
+again, it can't be encrypted, or the sealed copy failed its check), `lost` (its body cannot be read) and `shared`.
 
 **Bringing one back** within the 30 days, as the runtime user, with the mailbox ID and the
 message's number:
