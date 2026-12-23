@@ -101,6 +101,11 @@ names the reason only after the secret was checked. Act on `code`, never on the 
 | `429` with `Retry-After` | Too many failed attempts from this address | Wait |
 | `401` without one of these codes | Unknown device or wrong secret | Ask for a new pairing; not a reason to erase |
 
+In hosted (multi-tenant) mode every paired device ends 14 days after its last use and at
+the latest 30 days after the sign-in it came from, QR-paired ones included; use never moves
+the second limit. A device stored without a sign-in is `session_expired` too. Self-hosted
+QR-paired devices have no such limit.
+
 The person comes first, also for a phone whose sign-in is already over: told
 `session_expired`, it hears `device_revoked` once its person is deactivated, removed or
 unlinked or their organisation is deleted, and `org_not_active` while the organisation is

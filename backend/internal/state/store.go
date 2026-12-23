@@ -152,16 +152,29 @@ type NativeDevice struct {
 
 const (
 	// HostedNativeDeviceIdleTTL and HostedNativeDeviceHardTTL cap native device
-	// credentials in hosted multi-tenant mode (14d sliding idle / 30d absolute).
+	// credentials in hosted multi-tenant mode (14d sliding idle / 30d absolute, counted
+	// from the sign-in the device came from).
 	HostedNativeDeviceIdleTTL     = 14 * 24 * time.Hour
 	HostedNativeDeviceHardTTL     = 30 * 24 * time.Hour
 	HostedNativeDeviceSlideWindow = 5 * time.Minute
 )
 
 // HostedNativeDeviceBounds returns the effective (idleExp, hardExp) unix seconds
-// for dev in hosted multi-tenant mode. Pre-existing rows without explicit columns
-// fall back to RegisteredAt+30d / UpdatedAt+14d; untimestamped rows fail closed.
+// for dev in hosted multi-tenant mode. The hard end is never later than 30 days after its
+// sign-in token, whatever the row says: KyIdentity can only sign out what it still
+// remembers. A device without a sign-in fails closed, as no logout can name it.
 func HostedNativeDeviceBounds(dev NativeDevice) (idleExp, hardExp int64, ok bool) {
+	if dev.SSOSubject == "" || dev.SSOIssuedAt <= 0 {
+		return 0, 0, false
+	}
+	idleExp, hardExp, ok = storedDeviceBounds(dev)
+	hardExp = min(hardExp, dev.SSOIssuedAt+int64(HostedNativeDeviceHardTTL/time.Second))
+	return min(idleExp, hardExp), hardExp, ok
+}
+
+// storedDeviceBounds reads the row's own limits. Pre-existing rows without explicit columns
+// fall back to RegisteredAt+30d / UpdatedAt+14d; untimestamped rows fail closed.
+func storedDeviceBounds(dev NativeDevice) (idleExp, hardExp int64, ok bool) {
 	if dev.ExpiresAt > 0 && dev.HardExpiresAt > 0 {
 		return min(dev.ExpiresAt, dev.HardExpiresAt), dev.HardExpiresAt, true
 	}
@@ -1365,7 +1378,8 @@ func insertDevice(e execer, scope string, d NativeDevice, seq int) error {
 }
 
 // RenewNativeDeviceExpiry conditionally slides expires_at (and backfills hard_expires_at)
-// only while deviceID still holds secretHash and prevExpiresAt.
+// only while deviceID still holds secretHash and prevExpiresAt. hard_expires_at only ever
+// moves earlier.
 func (s *Store) RenewNativeDeviceExpiry(ctx context.Context, deviceID, secretHash string, prevExpiresAt, hardExpiresAt, nextExpiresAt int64) (bool, error) {
 	if s.shared != nil {
 		var n int64
@@ -1379,7 +1393,7 @@ func (s *Store) RenewNativeDeviceExpiry(ctx context.Context, deviceID, secretHas
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE native_devices SET expires_at = ?, hard_expires_at = ?
 		 WHERE device_id = ? AND secret_hash = ? AND expires_at = ?
-		   AND (hard_expires_at = 0 OR hard_expires_at = ?)`,
+		   AND (hard_expires_at = 0 OR hard_expires_at >= ?)`,
 		nextExpiresAt, hardExpiresAt, deviceID, secretHash, prevExpiresAt, hardExpiresAt)
 	if err != nil {
 		return false, err

@@ -217,6 +217,9 @@ func TestNativeDevicePushRefreshPreservesSSOAndConditionalRenew(t *testing.T) {
 	if err != nil || stale {
 		t.Fatalf("RenewNativeDeviceExpiry stale hard deadline: updated=%v err=%v", stale, err)
 	}
+	if ok, err := st.RenewNativeDeviceExpiry(context.Background(), "dev-sso-1", "sha256:aaa", nextExp, hard-600, nextExp); err != nil || !ok {
+		t.Fatalf("RenewNativeDeviceExpiry to an earlier hard deadline: updated=%v err=%v", ok, err)
+	}
 	refresh.SecretHash = "different"
 	if err := st.UpsertNativeDeviceByID(refresh); err != nil {
 		t.Fatal(err)

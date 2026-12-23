@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -475,4 +476,51 @@ func TestEndedSignInFollowsThePersonLikeALivePhone(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A hosted phone ends 30 days after its sign-in, also one stored with a later end, and use
+// never moves that. One without a sign-in is over: no logout could name it. Both keep their
+// data and ask for a sign-in.
+func TestHostedPhoneEndsThirtyDaysAfterItsSignIn(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	alice := provisionMember(t, srv, db, "alice", orgA)
+	p := signedInPhone(t, srv, idp, "sid-phone")
+	rows := openTestStateDB(t, filepath.Join(srv.userStateDir(alice.ID), "state.db"))
+	const day = 24 * 60 * 60
+	set := func(issuedAt, expires, hard int64) {
+		t.Helper()
+		if _, err := rows.Exec(`UPDATE native_devices SET sso_issued_at = ?, expires_at = ?, hard_expires_at = ? WHERE device_id = ?`, issuedAt, expires, hard, p.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().Unix()
+
+	set(now-28*day, now+day, now+3*day)
+	if code, reason := phoneAnswer(t, srv, p); code != http.StatusOK {
+		t.Fatalf("28 days after the sign-in: %d %q", code, reason)
+	}
+	store, err := srv.userStore(alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dev, _, err := store.GetNativeDevice(p.id); err != nil || dev.ExpiresAt != now+2*day || dev.HardExpiresAt != now+2*day {
+		t.Fatalf("renewed to %d/%d (%v), want both %d", dev.ExpiresAt, dev.HardExpiresAt, err, now+2*day)
+	}
+
+	expired := func(when string) {
+		t.Helper()
+		for range deviceMaxFailures + 2 { // no lockout either
+			if code, reason := phoneAnswer(t, srv, p); code != http.StatusUnauthorized || reason != "session_expired" {
+				t.Fatalf("%s: %d %q, want 401 session_expired", when, code, reason)
+			}
+		}
+	}
+	set(now-30*day, now+day, now+3*day)
+	expired("30 days after the sign-in")
+
+	set(now, now+day, now+3*day)
+	if _, err := rows.Exec(`UPDATE native_devices SET sso_issuer = '', sso_client_id = '', sso_subject = '', sso_sid = '', sso_issued_at = 0 WHERE device_id = ?`, p.id); err != nil {
+		t.Fatal(err)
+	}
+	expired("no sign-in")
 }

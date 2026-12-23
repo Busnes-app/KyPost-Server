@@ -505,10 +505,7 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 		idleExp, hardExp, okBounds := state.HostedNativeDeviceBounds(dev)
 		if !okBounds || nowUnix >= idleExp || nowUnix >= hardExp {
 			s.deviceLockout.cancelAttempt(strike)
-			if dev.SSOIssuer != "" {
-				return "", state.NativeDevice{}, 0, false, retryAfterSessionExpired
-			}
-			return "", state.NativeDevice{}, 0, false, 0
+			return "", state.NativeDevice{}, 0, false, retryAfterSessionExpired
 		}
 		// Last, so it hides none of the refusals above: a stale or unreadable org
 		// cache is "come back later", not a dead credential.
