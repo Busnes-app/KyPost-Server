@@ -83,6 +83,13 @@ func (fx *ruleFixture) sendPGP(req clientEncryptedSendRequest) *httptest.Respons
 	return fx.call(fx.a, http.MethodPost, "/api/mail/send-pgp", string(must1(json.Marshal(req))), nil)
 }
 
+// askRecipientsRaw is the answer of both lookup routes about address.
+func askRecipientsRaw(t *testing.T, s *Server, asker, address string) string {
+	t.Helper()
+	body := `{"addresses":["` + address + `"]}`
+	return postKeys(s, asker, "check", body).Body.String() + postKeys(s, asker, "resolve", body).Body.String()
+}
+
 // queued returns the job an answer names, or nil when nothing new is stored anywhere.
 func (fx *ruleFixture) queued(w *httptest.ResponseRecorder, before []string) *mailbox.OutboundJob {
 	fx.t.Helper()
@@ -150,6 +157,7 @@ func TestMembersGetEncryptedMailOnly(t *testing.T) {
 	if w := fx.call(fx.b, http.MethodPost, "/api/addresses/masked", `{"domain":"example.test"}`, nil); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &masked) != nil {
 		t.Fatal("masked create", w.Code, w.Body)
 	}
+	noKey := map[string]bool{masked.Address: true, shared: true, fx.from: true, "nobody@example.test": true}
 	upper, tagged := strings.ToUpper(b), strings.Replace(b, "@", "+tag@", 1)
 	sealed := fx.sealed(b, bUser.PGPPublicKeyV6)
 	for name, tt := range map[string]struct {
@@ -161,9 +169,12 @@ func TestMembersGetEncryptedMailOnly(t *testing.T) {
 		"their other mailbox":       {[]clientEncryptedDelivery{to(bExtra, fx.sealed(bExtra, bUser.PGPPublicKey))}, nil},
 		"both in one copy":          {[]clientEncryptedDelivery{{Recipients: []string{b, c}, Ciphertext: fx.sealed(b+", "+c, bUser.PGPPublicKey, cUser.PGPPublicKey)}}, nil},
 		"someone else readable":     {[]clientEncryptedDelivery{to(b, sealed), to(outsider, fx.readable(outsider))}, nil},
-		"a masked address":          {[]clientEncryptedDelivery{to(masked.Address, fx.readable(masked.Address))}, nil},
-		"a shared mailbox":          {[]clientEncryptedDelivery{to(shared, fx.readable(shared))}, nil},
-		"no key":                    {[]clientEncryptedDelivery{to(fx.from, fx.readable(fx.from))}, nil},
+		"a masked address":          {[]clientEncryptedDelivery{to(masked.Address, fx.readable(masked.Address))}, []string{masked.Address}},
+		"a shared mailbox":          {[]clientEncryptedDelivery{to(shared, fx.readable(shared))}, []string{shared}},
+		"no key":                    {[]clientEncryptedDelivery{to(fx.from, fx.readable(fx.from))}, []string{fx.from}},
+		"nobody's":                  {[]clientEncryptedDelivery{to("nobody@example.test", fx.readable("nobody@example.test"))}, []string{"nobody@example.test"}},
+		"no key, encrypted":         {[]clientEncryptedDelivery{to(fx.from, fx.sealed(fx.from, stranger))}, []string{fx.from}},
+		"no key beside a key":       {[]clientEncryptedDelivery{to(b, sealed), to(fx.from, fx.readable(fx.from))}, []string{fx.from}},
 		"readable":                  {[]clientEncryptedDelivery{to(b, fx.readable(b))}, []string{b}},
 		"readable, upper case":      {[]clientEncryptedDelivery{to(upper, fx.readable(b))}, []string{upper}},
 		"readable, tagged":          {[]clientEncryptedDelivery{to(tagged, fx.readable(b))}, []string{tagged}},
@@ -183,6 +194,10 @@ func TestMembersGetEncryptedMailOnly(t *testing.T) {
 		job := fx.queued(w, before)
 		if tt.refused != nil {
 			refusedFor(t, name, w, false, tt.refused...)
+			// Why someone has no key is not told: a masked address would give itself away.
+			if none := noKey[tt.refused[0]]; strings.Contains(w.Body.String(), `"noKey":["`) != none || strings.Contains(w.Body.String(), noMemberKeyMessage) != none {
+				t.Errorf("%s: %s", name, w.Body)
+			}
 		}
 		if (job == nil) != (tt.refused != nil) {
 			t.Errorf("%s: %d %s", name, w.Code, w.Body)
@@ -245,7 +260,7 @@ func TestDraftsAreEncrypted(t *testing.T) {
 		return out
 	}
 	save := func(raw string) *httptest.ResponseRecorder {
-		return fx.call(fx.a, http.MethodPost, "/api/mail/draft", string(must1(json.Marshal(map[string]any{"to": "", "pgpDraft": raw}))), nil)
+		return fx.call(fx.a, http.MethodPost, "/api/mail/draft", string(must1(json.Marshal(map[string]any{"to": "you@x.test", "pgpDraft": raw}))), nil)
 	}
 	schedule := func(raw string) *httptest.ResponseRecorder {
 		return fx.call(fx.a, http.MethodPost, "/api/mail/send", string(must1(json.Marshal(map[string]any{"to": outsider, "subject": "s", "body": "b", "sendAt": sendTime().Format(time.RFC3339), "pgpDraft": raw}))), nil)
@@ -262,9 +277,9 @@ func TestDraftsAreEncrypted(t *testing.T) {
 	}
 	good := apps["web"]
 	toLine := good[strings.Index(good, "To: "):strings.Index(good, "Subject: ")]
-	half := strings.Replace(good, toLine, "To: \"B, C\" <b@x.test>, bo\r\nCc: \r\n", 1)
-	if w := save(half); w.Code != http.StatusOK || !slices.Contains(drafts(), strings.Replace(good, toLine, "To: \r\nCc: \r\n", 1)) {
-		t.Errorf("a half typed address: %d %s", w.Code, w.Body)
+	named := strings.Replace(good, toLine, "To: \"B, C\" <b@x.test>\r\n", 1)
+	if w := save(named); w.Code != http.StatusOK || !slices.Contains(drafts(), strings.Replace(good, toLine, "To: b@x.test\r\n", 1)) {
+		t.Errorf("a name in To: %d %s", w.Code, w.Body)
 	}
 	if w := schedule(good); w.Code != http.StatusAccepted {
 		t.Errorf("scheduled: %d %s", w.Code, w.Body)
@@ -292,8 +307,8 @@ func TestDraftsAreEncrypted(t *testing.T) {
 	}
 }
 
-// Mail this server would build is readable to it, so it goes only to people without a key.
-func TestServerBuiltMailNeverGoesToMembersWithAKey(t *testing.T) {
+// Mail this server would build is readable to it, so it goes only to other servers.
+func TestServerBuiltMailNeverGoesToMembers(t *testing.T) {
 	fx := newRuleFixture(t)
 	b, _ := fx.equip(fx.b)
 	for body, refused := range map[string][]string{
@@ -302,6 +317,7 @@ func TestServerBuiltMailNeverGoesToMembersWithAKey(t *testing.T) {
 		`{"to":"` + outsider + `","bcc":"` + b + `","subject":"s","body":"b"}`:                           {b},
 		`{"to":"` + b + `","subject":"s","body":"b","encrypt":true}`:                                     {b},
 		`{"to":"` + b + `","subject":"s","body":"b","sendAt":"` + sendTime().Format(time.RFC3339) + `"}`: {b},
+		`{"to":"` + fx.from + `","subject":"s","body":"b"}`:                                              {fx.from},
 		`{"to":"` + outsider + `","subject":"s","body":"b"}`:                                             nil,
 	} {
 		before := fx.pending()
@@ -314,7 +330,7 @@ func TestServerBuiltMailNeverGoesToMembersWithAKey(t *testing.T) {
 			t.Errorf("%s: %d %s", body, w.Code, w.Body)
 		}
 	}
-	// An answer to an invitation is no exception: it goes to organizers without a key here.
+	// An answer to an invitation is no exception: it goes to organizers elsewhere.
 	answer := `{"to":"` + b + `","subject":"Accepted: Lunch","body":"x","calendarReply":{"ics":"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:e1@x.test\r\nORGANIZER:mailto:` + b + `\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:` + fx.from + `\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"}}`
 	before := fx.pending()
 	w := fx.call(fx.a, http.MethodPost, "/api/mail/send", answer, nil)
@@ -393,17 +409,28 @@ func TestUnreadableMemberKeysStopTheSend(t *testing.T) {
 	}
 }
 
-// A scheduled message goes back to Drafts when a recipient has a key by the time it is due.
+// A scheduled message that a server took while it only counted goes back to Drafts when the
+// rule applies by the time it is due.
 func TestScheduledMailToANewKeyReturns(t *testing.T) {
+	for reason, withKey := range map[string]bool{reasonEncrypt: true, reasonNoKey: false} {
+		testScheduledMailReturns(t, reason, withKey)
+	}
+}
+
+func testScheduledMailReturns(t *testing.T, reason string, withKey bool) {
 	fx := newRuleFixture(t)
+	t.Setenv(config.InternalEncryptionEnv, "report")
 	b := hostedAddress(fx.orgFixture, fx.b.User, "")
 	f := &nativeScheduled{s: fx.srv, u: must1(fx.srv.users.Get(fx.a.ID)), box: fx.box, key: fx.key}
 	at := sendTime()
 	mail := map[string]any{"to": b, "subject": "later", "body": "b", "sendAt": at.Format(time.RFC3339)}
 	id := f.schedule(t, "/api/mail/send", mail, nil)
-	fx.equip(fx.b)
+	if withKey {
+		fx.equip(fx.b)
+	}
+	t.Setenv(config.InternalEncryptionEnv, "enforce")
 	fx.srv.sweepScheduledSends(t.Context(), clockAt(at))
-	if row := scheduledRow(t, fx.srv, id); row.Status != "returned" || row.Reason != reasonEncrypt {
+	if row := scheduledRow(t, fx.srv, id); row.Status != "returned" || row.Reason != reason {
 		t.Errorf("%s %q", row.Status, row.Reason)
 	}
 	if ids := must1(fx.box.PendingOutbound(t.Context(), 10)); len(ids) != 0 {
@@ -423,6 +450,14 @@ func TestMemberEncryptionModes(t *testing.T) {
 		logs := fx.logs.take()
 		if (fx.queued(w, before) != nil) != sent || !strings.Contains(logs, "member encryption") {
 			t.Errorf("%q: %d %s\n%s", mode, w.Code, w.Body, logs)
+		}
+		if got := askRecipientsRaw(t, fx.srv, fx.a.ID, b); strings.Contains(got, `"encryptedOnly":true`) == sent {
+			t.Errorf("%q: the lookup says %s", mode, got)
+		}
+		before = fx.pending()
+		w = fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(fx.from, fx.readable(fx.from))}})
+		if none := fx.logs.take(); (fx.queued(w, before) != nil) != sent || !strings.Contains(none, "no_key") {
+			t.Errorf("%q, no key: %d %s\n%s", mode, w.Code, w.Body, none)
 		}
 		if strings.Contains(logs, b) || strings.Contains(logs, fx.b.ID) {
 			t.Errorf("%q: the log names the recipient: %s", mode, logs)

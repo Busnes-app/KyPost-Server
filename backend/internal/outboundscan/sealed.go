@@ -63,13 +63,7 @@ func bareAddresses(value string) ([]string, bool) {
 // WithoutNames returns raw with the display names taken out of To and Cc, which the apps
 // pass on as the user typed them. A header that doesn't parse stays, for SealedMail to
 // refuse; every other byte is kept.
-func WithoutNames(raw []byte) []byte { return cleanRecipients(raw, false) }
-
-// DraftWithoutNames is WithoutNames for a draft, whose To and Cc may be half typed: one
-// that isn't addresses yet is emptied. The apps keep what was typed inside the ciphertext.
-func DraftWithoutNames(raw []byte) []byte { return cleanRecipients(raw, true) }
-
-func cleanRecipients(raw []byte, emptyText bool) []byte {
+func WithoutNames(raw []byte) []byte {
 	var out bytes.Buffer
 	rest := raw
 	for len(rest) > 0 {
@@ -82,7 +76,7 @@ func cleanRecipients(raw []byte, emptyText bool) []byte {
 		name, value, _ := strings.Cut(string(field), ":")
 		name = textproto.CanonicalMIMEHeaderKey(name)
 		if value = strings.NewReplacer("\r", "", "\n", "").Replace(value); (name == "To" || name == "Cc") && !onlyAddresses(value) {
-			if addresses, ok := bareAddresses(value); ok || emptyText {
+			if addresses, ok := bareAddresses(value); ok {
 				eol := "\n"
 				if bytes.HasSuffix(field, []byte("\r\n")) {
 					eol = "\r\n"

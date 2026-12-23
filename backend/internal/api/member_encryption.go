@@ -18,23 +18,37 @@ import (
 
 const (
 	encryptionRequiredMessage = "Mail to people on this server must be encrypted on your device. Nothing was sent. Update the app or use webmail."
+	noMemberKeyMessage        = "Some addresses on this server have no encryption key yet, or don't exist, so its members can't send to them. Nothing was sent."
 	calendarAnswerMessage     = "The organizer is on this server too, so this answer can't go as readable mail. Nothing was sent. Answer in your calendar."
 	draftReadableMessage      = "Drafts must be encrypted on your device. Nothing was saved. Update the app or use webmail."
 	savedCopyReadableMessage  = "The copy of this message to keep must be encrypted on your device. Nothing was sent. Update the app or use webmail."
 )
 
-// encryptionRequired refuses a message: these recipients have a key, and their copy isn't
-// encrypted to it.
-type encryptionRequired struct{ recipients []string }
+// encryptionRequired refuses a message: the copy of these recipients on the server isn't
+// encrypted to their key. noKey are those among them who have none; why isn't told, or it
+// would give masked addresses away.
+type encryptionRequired struct{ recipients, noKey []string }
 
-func (e *encryptionRequired) Error() string { return encryptionRequiredMessage }
+func (e *encryptionRequired) Error() string {
+	if len(e.noKey) == len(e.recipients) {
+		return noMemberKeyMessage
+	}
+	return encryptionRequiredMessage
+}
+
+// encryptedOnly reports whether this server's members get mail from each other only
+// encrypted. The lookup says so to clients, which then offer nothing else.
+func (s *Server) encryptedOnly() bool {
+	mode, _ := config.InternalEncryption()
+	return s.multiTenant() && mode != config.EncryptionReport
+}
 
 // errMemberKeys: whether a recipient has a key could not be told, so nothing was sent.
 var errMemberKeys = errors.New("recipient keys could not be read")
 
 // requireMemberEncryption is the send rule of a hosted server: each recipient on the cell
-// with a usable key gets only a copy encrypted to that key. A delivery without Raw is one
-// this server would build, so it could read it. A server for one organisation has no such rule.
+// gets only a copy encrypted to their key, and nothing without one. A delivery without Raw is
+// one this server would build, so it could read it. A server for one organisation has no such rule.
 //
 // It never looks at the lookup allowance or at the sender's contacts, and no request field
 // changes it. Whose key counts is internalAccounts' answer, the one the lookup gives, so a
@@ -50,9 +64,9 @@ func (s *Server) requireMemberEncryption(ctx context.Context, sender, path strin
 		recipients = append(recipients, d.Recipients...)
 	}
 	type certificates struct{ best, v4 string }
-	members := map[string]certificates{}
+	members, noKey := map[string]certificates{}, map[string]bool{}
 	err := s.internalAccounts(ctx, sender, recipients, func(address string, u *users.User) error {
-		if u == nil {
+		if noKey[address] = true; u == nil {
 			return nil
 		}
 		best, err := s.accountKey(*u, true)
@@ -62,6 +76,7 @@ func (s *Server) requireMemberEncryption(ctx context.Context, sender, path strin
 		v4, err := s.accountKey(*u, false)
 		if err == nil && best.Usable {
 			members[address] = certificates{best.Armored, v4.Armored}
+			delete(noKey, address)
 		}
 		return err
 	})
@@ -79,7 +94,13 @@ func (s *Server) requireMemberEncryption(ctx context.Context, sender, path strin
 		var message pgpmail.EncryptedPacketSummary
 		reason := ""
 		for _, recipient := range d.Recipients {
-			certs, member := members[strings.ToLower(strings.TrimSpace(recipient))]
+			address := strings.ToLower(strings.TrimSpace(recipient))
+			if noKey[address] {
+				counts["no_key"]++
+				refused.recipients, refused.noKey = append(refused.recipients, recipient), append(refused.noKey, recipient)
+				continue
+			}
+			certs, member := members[address]
 			if !member {
 				continue
 			}
@@ -147,7 +168,7 @@ func (s *Server) encryptedDraft(w http.ResponseWriter, path, raw, refusal string
 		return nil, false
 	}
 	if s.multiTenant() {
-		raw = string(outboundscan.DraftWithoutNames([]byte(raw)))
+		raw = string(outboundscan.WithoutNames([]byte(raw)))
 	}
 	if !s.savedCopySealed(path, raw) {
 		writeEncryptionRequired(w, refusal, []string{}, false)
@@ -162,7 +183,7 @@ func refuseMemberEncryption(w http.ResponseWriter, err error, clientSide bool) b
 	var refused *encryptionRequired
 	switch {
 	case errors.As(err, &refused):
-		writeEncryptionRequired(w, encryptionRequiredMessage, refused.recipients, clientSide)
+		writeEncryptionRequired(w, refused.Error(), refused.recipients, clientSide, refused.noKey...)
 	case errors.Is(err, errMemberKeys):
 		writeUnavailable(w)
 	default:
@@ -171,8 +192,11 @@ func refuseMemberEncryption(w http.ResponseWriter, err error, clientSide bool) b
 	return true
 }
 
-func writeEncryptionRequired(w http.ResponseWriter, message string, recipients []string, clientSide bool) {
+func writeEncryptionRequired(w http.ResponseWriter, message string, recipients []string, clientSide bool, noKey ...string) {
 	body := map[string]any{"error": message, "code": "encryption_required", "recipients": recipients}
+	if len(noKey) > 0 {
+		body["noKey"] = noKey
+	}
 	if clientSide {
 		body["clientSideNeeded"] = true
 	}

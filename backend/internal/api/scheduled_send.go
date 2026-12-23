@@ -77,6 +77,7 @@ const (
 	reasonLost     = "the scheduled message could not be opened; nothing was sent"
 	reasonGone     = "the account was removed; nothing was sent"
 	reasonNoDraft  = "it could not be saved to Drafts for a week; nothing was sent"
+	reasonNoKey    = "An address on this server has no encryption key any more, or doesn't exist, so nothing was sent."
 	reasonEncrypt  = "A recipient can now receive encrypted mail. Open the draft and send it again."
 	reasonName     = "the name beside your address is no longer allowed; review it and send again"
 )
@@ -617,6 +618,7 @@ func (s *Server) dispatchScheduled(ctx context.Context, j scheduledJob, now func
 	if j.Native {
 		// The outbox worker delivers it and files Sent; the job ID is the row's.
 		err := s.nativeOutbound().Queue(ctx, j.Mailbox, j.ID, j.Job)
+		var unencrypted *encryptionRequired
 		switch {
 		case err == nil:
 			if j.Delayed {
@@ -633,7 +635,10 @@ func (s *Server) dispatchScheduled(ctx context.Context, j scheduledJob, now func
 			return retry, reasonHeld
 		case sso.Refused(err), errors.Is(err, state.ErrSendTooLarge), errors.Is(err, state.ErrSendPaused), errors.As(err, new(*state.SuppressedError)):
 			return state.ScheduledReturning, err.Error()
-		case errors.As(err, new(*encryptionRequired)):
+		case errors.As(err, &unencrypted):
+			if len(unencrypted.noKey) > 0 {
+				return state.ScheduledReturning, reasonNoKey
+			}
 			return state.ScheduledReturning, reasonEncrypt
 		case errors.Is(err, sso.ErrNativeOutboundStale):
 			return state.ScheduledReturning, reasonSender

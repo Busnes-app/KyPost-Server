@@ -82,15 +82,3 @@ func TestWithoutNames(t *testing.T) {
 		}
 	}
 }
-
-// A draft may be saved while an address is half typed.
-func TestDraftWithoutNames(t *testing.T) {
-	for in, want := range map[string]string{
-		"To: \"B, C\" <b@x.test>, bo\r\nCc: C <c@x.test>\r\nSubject: text\r\n\r\nTo: bo\r\n": "To: \r\nCc: c@x.test\r\nSubject: text\r\n\r\nTo: bo\r\n",
-		"To: \r\nCc: a@x.test\r\n\r\n": "To: \r\nCc: a@x.test\r\n\r\n",
-	} {
-		if got := string(DraftWithoutNames([]byte(in))); got != want {
-			t.Errorf("%q\n got %q\nwant %q", in, got, want)
-		}
-	}
-}

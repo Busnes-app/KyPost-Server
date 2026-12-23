@@ -1350,12 +1350,16 @@ changes no one's keys and no encryption output.
 
 ### Mail between members of a hosted server
 
-A hosted server accepts mail to a member with a usable key only encrypted to that key.
+A hosted server accepts mail to an address of its own only encrypted to the key of that
+address. Without a usable key there is no readable copy instead: the message is refused.
 Self-hosted servers have no such rule.
 
-- **Who counts:** every address on the server that has a key of its own, in any
-  organisation, by the same classification as the key lookup. Masked addresses and
-  shared mailboxes have none. The sender's contacts and lookup allowance play no part.
+- **Who counts:** every address on the server's own mail domains, in any organisation, by
+  the same classification as the key lookup. Masked addresses and shared mailboxes have no
+  key yet. The sender's contacts and lookup allowance play no part.
+- **No key:** the refusal lists these addresses in `noKey` as well. It doesn't say why
+  (setup not finished, masked, shared, switched off, no such address), because the lookup
+  doesn't either: a masked address must look like any other.
 - **Where:** `requireMemberEncryption` (`api/member_encryption.go`) runs in both send
   routes, before anything is charged or stored, and in `NativeOutbound.queue`, which
   every native message passes. There, `CheckEncryption` missing for an account in an
@@ -1366,22 +1370,22 @@ Self-hosted servers have no such rule.
   can't open the message, so it can't tell whether a named session key really works.
   The separator between the parts is visible, so only the random ones our apps write pass.
 - **Kept copies:** Sent and Drafts copies must pass `SealedMail` too, also a draft saved by
-  itself. To and Cc of a draft that aren't addresses yet are emptied outside; the app keeps
-  what was typed inside the ciphertext.
+  itself.
 - **Exceptions, a closed list:** automatic replies and notices, which this server writes
   itself (`mailbox.OutboundJob.ServerWritten`). No request field sets them.
 - **Calendar mail is no exception:** an invitation, change, cancellation or answer is
-  readable, so it goes by mail only to people without a key here, such as everyone on
-  another server. KyCalendar gets `409 encryption_required` and nothing is sent.
+  readable, so it goes by mail only to people on other servers. KyCalendar gets `409 encryption_required` and nothing is sent.
 - **Accepted mail:** a message already in the outbox goes out as it was accepted, also
   when it is retried. Scheduled mail is checked when it is accepted and when it is due;
-  a recipient who has a key by then sends it back to Drafts.
+  if the rule refuses it by then, it goes back to Drafts.
 - **Unknown is not "no key":** a state that can't be read answers `503`, and nothing is sent.
 - **Switch:** `KYPOST_INTERNAL_ENCRYPTION` ([CONFIGURATION.md](CONFIGURATION.md)). Each
   finding is one log line, `member encryption`, with the path, mode, reason and number of
   recipients, and no address. With `report` a message that would be refused is sent. A send
   is checked by its route and again by the outbox, so count the lines with path `outbox`,
-  and `saved_copy` from the routes.
+  and `saved_copy` from the routes. Recipients without a key are the reason `no_key`.
+- **Clients follow the switch:** both lookup answers carry `encryptedOnly`, true while the
+  server refuses. A client then offers nothing readable for a `hosted` address.
 
 ## Mobile plan
 
