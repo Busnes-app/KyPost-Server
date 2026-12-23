@@ -153,8 +153,8 @@ func TestIPhoneConfirmsItsSignInKeys(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if moved, err := store.NativeSignInMayHoldKeys("phone"); err != nil || !moved {
-					t.Fatal(moved, err)
+				if err := store.NativeSignInMayHoldKeys("phone"); err != nil {
+					t.Fatal(err)
 				}
 				expectV6Ready(t, srv, u.ID, false)
 			}
@@ -206,21 +206,18 @@ func TestIPhoneConfirmsItsSignInKeys(t *testing.T) {
 	}
 }
 
-// A phone counts as a holder of the keys it makes from before the write; a write that changed
-// nothing leaves it as it was.
+// A phone counts as a holder of the keys it makes from before the write. A write that changed
+// nothing leaves it as it was, whatever another one by the same phone does meanwhile.
 func TestAPhoneThatMakesTheKeys(t *testing.T) {
 	failed := errors.New("write failed")
-	for name, tc := range map[string]struct {
-		changes, fails, already bool // the write changes the account, reports an error, the phone was at 3
-		meanwhile               bool // another failed write takes the note back during this one
-		want                    state.NativeSignInKeys
-	}{
-		"written":                     {changes: true, want: state.NativeSignInMayHoldKeys},
-		"written beside a failed one": {changes: true, meanwhile: true, want: state.NativeSignInMayHoldKeys},
-		"failed":                      {fails: true, want: state.NativeSignInNoKeys},
-		"failed after it was written": {changes: true, fails: true, want: state.NativeSignInMayHoldKeys},
-		"failed, but it held keys":    {fails: true, already: true, want: state.NativeSignInMayHoldKeys},
-	} {
+	type setup struct {
+		srv   *Server
+		u     users.User
+		store *state.Store
+		make  func(changes, fails bool, during func()) // one key write by the phone
+		is    func(state.NativeSignInKeys)
+	}
+	run := func(name string, fn func(t *testing.T, s setup)) {
 		t.Run(name, func(t *testing.T) {
 			srv := newTestServer(t)
 			u, _ := signInRing(t, srv, keyringEnvelope())
@@ -229,38 +226,79 @@ func TestAPhoneThatMakesTheKeys(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tc.already {
-				if _, err := store.NativeSignInMayHoldKeys("phone"); err != nil {
-					t.Fatal(err)
-				}
-			}
+			t.Cleanup(func() { keyWriteFailedHook = nil })
 			r := httptest.NewRequest(http.MethodPost, "/", nil)
 			r = r.WithContext(context.WithValue(r.Context(), nativeSetupDeviceKey{}, "phone"))
-			_, err = srv.writeAccountKeys(r, u, func() (users.User, error) {
-				if d := deviceByID(t, srv, u.ID, "phone"); d.NativeSignIn != state.NativeSignInMayHoldKeys {
-					t.Fatalf("native_signin = %d during the write", d.NativeSignIn)
-				}
-				if tc.meanwhile {
-					if err := store.NativeSignInMadeNoKeys("phone"); err != nil {
-						t.Fatal(err)
+			fn(t, setup{srv, u, store, func(changes, fails bool, during func()) {
+				t.Helper()
+				_, err := srv.writeAccountKeys(r, u, func() (users.User, error) {
+					expectV6Ready(t, srv, u.ID, false)
+					if during != nil {
+						during()
 					}
+					if changes {
+						growRing(t, srv, u)
+					}
+					if fails {
+						return users.User{}, failed
+					}
+					return u, nil
+				})
+				if fails != errors.Is(err, failed) {
+					t.Fatal(err)
 				}
-				if tc.changes {
-					growRing(t, srv, u)
+			}, func(want state.NativeSignInKeys) {
+				t.Helper()
+				if d := deviceByID(t, srv, u.ID, "phone"); d.NativeSignIn != want {
+					t.Fatalf("native_signin = %d, want %d", d.NativeSignIn, want)
 				}
-				if tc.fails {
-					return users.User{}, failed
-				}
-				return u, nil
-			})
-			if tc.fails != errors.Is(err, failed) {
-				t.Fatal(err)
-			}
-			if d := deviceByID(t, srv, u.ID, "phone"); d.NativeSignIn != tc.want {
-				t.Fatalf("native_signin = %d, want %d", d.NativeSignIn, tc.want)
-			}
+			}})
 		})
 	}
+	const noKeys, mayHold = state.NativeSignInNoKeys, state.NativeSignInMayHoldKeys
+	run("written", func(t *testing.T, s setup) { s.make(true, false, nil); s.is(mayHold) })
+	run("failed", func(t *testing.T, s setup) { s.make(false, true, nil); s.is(noKeys) })
+	run("failed after it was written", func(t *testing.T, s setup) {
+		s.make(true, true, nil)
+		s.is(-1)
+		expectV6Ready(t, s.srv, s.u.ID, false)
+	})
+	run("failed, but it held keys", func(t *testing.T, s setup) {
+		if err := s.store.NativeSignInMayHoldKeys("phone"); err != nil {
+			t.Fatal(err)
+		}
+		s.make(false, true, nil)
+		s.is(mayHold)
+	})
+	run("another write finishes after the failed one read the account", func(t *testing.T, s setup) {
+		keyWriteFailedHook = func() { keyWriteFailedHook = nil; s.make(true, false, nil); s.is(mayHold) }
+		s.make(false, true, nil)
+		s.is(mayHold)
+	})
+	run("another write fails while this one runs", func(t *testing.T, s setup) {
+		s.make(true, false, func() { s.make(false, true, nil); s.is(-1) })
+		s.is(mayHold)
+	})
+	run("both fail", func(t *testing.T, s setup) {
+		s.make(false, true, func() { s.make(false, true, nil) })
+		s.is(noKeys)
+	})
+	run("handed a copy while a write fails", func(t *testing.T, s setup) {
+		d := deviceByID(t, s.srv, s.u.ID, "phone")
+		if _, err := s.store.RemoveNativeDevice("phone"); err != nil {
+			t.Fatal(err)
+		}
+		d.Platform = "ios"
+		if err := s.store.AddNativeSignInDevice(d); err != nil {
+			t.Fatal(err)
+		}
+		s.make(false, true, func() {
+			if _, ok := s.srv.beforeServingWrappedKey(httptest.NewRecorder(), AuthContext{UserID: s.u.ID, DeviceID: "phone"}, s.u); !ok {
+				t.Fatal("not served")
+			}
+		})
+		s.is(mayHold)
+	})
 }
 
 // The account gets a new ring while the phone's report is on its way in.

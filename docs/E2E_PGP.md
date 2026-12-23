@@ -1676,20 +1676,24 @@ never in an API response, and no request can set it directly.
 | 1 | signed in natively, no mail keys yet | left out |
 | 2 | got the keys without a delivery and proved it | counts |
 | 3 | may hold keys nobody delivered, not proved yet | counts |
+| below 0 | is making the account's keys now, or such a write ended unclear; -1 is one write, -2 two | counts |
 
 | Event | Value |
 |---|---|
 | native sign-in adds the row | 1 |
-| the server is about to hand an iPhone the account's `keyring/1:` copy (`GET /api/pgp/bootstrap`, `GET /api/pgp/identity/wrapped`) | 1 to 3. Android opens no such copy and stays |
-| the phone writes the account's keys with its setup token | 1 to 3 just before the write; back to 1 if the write failed and the account is unchanged |
+| the server is about to hand an iPhone the account's `keyring/1:` copy (`GET /api/pgp/bootstrap`, `GET /api/pgp/identity/wrapped`) | 1 or below 0 to 3. Android opens no such copy and stays |
+| the phone writes the account's keys with its setup token | 1 to -1 just before the write, one lower for each further write at the same time. Written: 3. Failed with the account unchanged: one higher, and from -1 back to 1. Failed in any other way: stays |
 | browser delivers a sealing to the phone | 0; it confirms like any enrolled phone |
-| the phone proves the current ring on `enrollment-state` | 3 to 2; 2 stays. An iPhone also 1 to 2 |
+| the phone proves the current ring on `enrollment-state` | 3 or below 0 to 2; 2 stays. An iPhone also 1 to 2 |
 | owner removes the phone's copy | 0. An Android phone at 1 stays: it never had one |
 | a delivery record is cleared (key change, `encryptionEnrolled: false`) while the value is 1 | 0: an older server made that delivery |
 | pairing again: a new secret under the same ID, or a push token match | 0 |
 | any other key change or `encryptionEnrolled: false`; push address, codec report | unchanged |
 
-Such a report counts only at 2 or 3, or at 1 with platform `ios`. It needs envelope version 6,
+A failed write takes back only its own part, in one statement. So it cannot undo what another write
+by the same phone did in the meantime.
+
+Such a report counts only at 2, 3 or below 0, or at 1 with platform `ios`. It needs envelope version 6,
 `v6` and `rfc9980` in the same request, the account's current generation and
 fingerprint, a v2 keyring, a stored password envelope framed as `keyring/1:`, and a
 `proof`: an armored detached signature by the account's v6 key over the UTF-8 bytes
@@ -1705,10 +1709,10 @@ and the account is read again after the write; if its ring changed, the answer i
 Everything else is the usual 409. The certificate must still be able to sign: a proof made
 before it expired or was revoked does not count.
 
-A phone at 2 or 3 holds new mail on the older key until it has proved the current ring. So the
+A phone at 2, 3 or below 0 holds new mail on the older key until it has proved the current ring. So the
 iPhone app sends its proof right after signing in and after every key change.
 
-An Android phone reaches 3 only by making the account's keys with its setup token. No released Android
+An Android phone leaves 1 without a delivery only by making the account's keys with its setup token. No released Android
 app does that: Android 0.6.1.1 and today's `main` use the token only for
 `POST /api/auth/sso/keyring-binding`, and get their keys from a browser. So no Android release sends a
 proof, and none needs to. **The first Android release that makes the keys itself must send the proof
@@ -1720,21 +1724,26 @@ in the same change,** or the account stays on the older key until that phone is 
 a delivery without moving a 1 to 0. New mail could then use a key that phone does not have.
 Android sign-in is on when `KY_ANDROID_ASSETLINKS_JSON` names a KyPost package.
 
-- **Before switching it on,** check both. Every running replica must have the same image, at or
-  after the version that added the column. And the column must be there: see [Commands](#commands-for-native_signin).
-- **If it is already on,** switch it off before the first rollout of this version, or stop every
-  replica for that upgrade. A rolling upgrade with it on breaks this condition.
-- **Before a rollback** to a version without the column, switch it off.
+While native sign-in is on, the start check enforces this. `KY_ANDROID_ASSETLINKS_JSON` and
+`KY_APPLE_APP_ID` are in the replica configuration record together with the column's name. A server
+from before the column, with the same setting, therefore refuses to start beside a newer one, and a
+newer one refuses to start beside it. The error names the setting:
+`this replica's shared settings differ from the deployment's: KY_ANDROID_ASSETLINKS_JSON`.
+
+- **Updating to this version with either setting in place** needs every old replica stopped. A rolling
+  update stops at the first new replica, which refuses to start; the old ones go on working. Stop
+  every replica, run [`accept-replica-config`](RUNNING.md) once with the new image, then start them.
+  This is needed once, not for later updates.
+- **Updating with neither setting in place** can be rolling as before. If one was in place earlier,
+  switching it on again needs the same `accept-replica-config` step.
+- **Before switching it on,** check two things the start check cannot see. Every running replica must
+  already have an image with the column: an older one *without* the setting is not refused. And the
+  column must be there: see [Commands](#commands-for-native_signin).
+- **Before a rollback** to a version without the column, switch it off on every replica. A rollback with
+  the setting in place refuses to start; do not accept the record with the older image.
 - **After any time in which both versions ran,** or a rollback, stop the older servers and run the
   repair below once before switching it on again. The phones then count until a browser delivers the
   keys to them, or they sign in again.
-- **iPhones:** the start check enforces part of this. `KY_APPLE_APP_ID` joins the replica
-  configuration record together with the column's name, so an older server with the same app ID
-  refuses to start. A server without the setting is not refused, so the check above still applies.
-- **If `KY_APPLE_APP_ID` was set before the upgrade to this version,** the recorded value differs, and
-  every replica refuses to start and names that setting. That is expected. Stop every replica, run
-  [`accept-replica-config`](RUNNING.md) once with the new image, then start them. A rollback needs the
-  same step with the older image.
 
 #### Commands for native_signin
 

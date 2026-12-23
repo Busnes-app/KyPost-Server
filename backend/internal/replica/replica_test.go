@@ -114,28 +114,59 @@ func TestExternalCellBudgetDefaultIsShared(t *testing.T) {
 	}
 }
 
-// A server from before native_signin that has the same Apple app ID compared it as written, so it
-// does not start beside or after one that knows the column. Unset, nothing changes.
-func TestAppleAppIDRefusesServersWithoutNativeSignIn(t *testing.T) {
+// asBefore is the record a server from before native_signin wrote: these settings as written.
+func asBefore(t *testing.T, key string, vars map[string]string) map[string]string {
+	t.Helper()
+	single := maps.Clone(vars)
+	delete(single, "KYPOST_TENANCY") // only multi mode marks them
+	marked := []string{config.AndroidAssetLinksEnv, config.AppleAppIDEnv}
+	out, err := Fingerprint(key, env(vars), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unmarked, err := Fingerprint(key, env(single), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range marked {
+		if v, ok := unmarked[name]; ok {
+			out[name] = v
+		}
+	}
+	return out
+}
+
+// While phones can sign in, a server from before native_signin never runs beside one that knows it,
+// whichever starts second. With sign-in off a rolling update goes on working.
+func TestNativeSignInRefusesServersWithoutTheColumn(t *testing.T) {
 	key := fingerprintKey(t)
-	id := map[string]string{"KY_APPLE_APP_ID": "TATYN4X57D.org.kysecurity.mail"}
-	current, err := Fingerprint(key, env(id), nil)
-	if err != nil {
-		t.Fatal(err)
+	for _, name := range []string{config.AndroidAssetLinksEnv, config.AppleAppIDEnv} {
+		on := map[string]string{"KYPOST_TENANCY": "multi", name: "setting"}
+		current, err := Fingerprint(key, env(on), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		older := asBefore(t, key, on)
+		for order, names := range map[string][]string{"new after old": Diff(older, current), "old after new": Diff(current, older)} {
+			if !slices.Equal(names, []string{name}) {
+				t.Fatal(name, order, "would run together", names)
+			}
+		}
+		off, _ := Fingerprint(key, env(map[string]string{"KYPOST_TENANCY": "multi"}), nil)
+		if _, ok := off[name]; ok {
+			t.Fatal(name, "joined the record while unset")
+		}
+		// Switched off before the update: the record still holds the old value.
+		if names := append(Diff(older, off), Diff(off, older)...); len(names) != 0 {
+			t.Fatal(name, "a rolling update with sign-in off is refused", names)
+		}
 	}
-	now := MultiShared["KY_APPLE_APP_ID"]
-	MultiShared["KY_APPLE_APP_ID"] = trim
-	older, err := Fingerprint(key, env(id), nil)
-	MultiShared["KY_APPLE_APP_ID"] = now
-	if err != nil {
-		t.Fatal(err)
-	}
-	if names := Diff(current, older); !slices.Equal(names, []string{"KY_APPLE_APP_ID"}) {
-		t.Fatal("an older server would start", names)
-	}
-	unset, _ := Fingerprint(key, env(nil), nil)
-	if _, ok := unset["KY_APPLE_APP_ID"]; ok {
-		t.Fatal("joined the record while unset")
+	// Off everywhere, and single-tenant installs, where these settings switch nothing on.
+	for _, vars := range []map[string]string{{"KYPOST_TENANCY": "multi"}, {config.AndroidAssetLinksEnv: "setting", config.AppleAppIDEnv: "setting"}} {
+		current, _ := Fingerprint(key, env(vars), nil)
+		if names := Diff(asBefore(t, key, vars), current); len(names) != 0 {
+			t.Fatal("a rolling update is refused", vars, names)
+		}
 	}
 }
 

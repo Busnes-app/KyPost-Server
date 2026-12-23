@@ -79,7 +79,7 @@ var MultiShared = map[string]func(string) string{"KY_CELLS": list, "KYPOST_ORG_B
 	// install. Joining only when set leaves every existing record unchanged.
 	"KYPOST_SES_SNS_TOPIC_ARN": trim, "KYPOST_SES_CONFIGURATION_SET": trim, "KYPOST_SEND_MESSAGES_PER_HOUR": trim, "KYPOST_SEND_RECIPIENTS_PER_DAY": trim,
 	config.ExternalCellRecipientsPerDay.Key: trim, "KYPOST_DIRECT_REPORTERS": trim, tenancy.FeedbackDKIMSelectorEnv: trim,
-	config.AndroidAssetLinksEnv: trim, config.AppleAppIDEnv: appleSignIn,
+	config.AndroidAssetLinksEnv: trim, config.AppleAppIDEnv: trim,
 	// Each replica meters SSO starts in its own memory; its default compares as unset, so
 	// the Compose default leaves every existing record unchanged.
 	"KYPOST_SSO_START_PER_MINUTE": unlessDefault(strconv.Itoa(config.DefaultSSOStartPerMinute))}
@@ -132,15 +132,6 @@ var PerHost = []string{
 }
 
 func trim(v string) string { return strings.TrimSpace(v) }
-
-// appleSignIn also names native_devices.native_signin, which every replica must know before iPhones
-// sign in: a server from before it, with the same app ID, compares as different and does not start.
-func appleSignIn(v string) string {
-	if v = trim(v); v == "" {
-		return ""
-	}
-	return v + " native_signin"
-}
 
 func lower(v string) string { return strings.ToLower(strings.TrimSpace(v)) }
 
@@ -223,6 +214,11 @@ func Fingerprint(totpKeyPath string, getenv func(string) string, keys map[string
 		}
 		if name == "KYPOST_S3_PREFIX" && getenv("KYPOST_TENANCY") == config.TenancyMulti && v == "" {
 			v = vol.DefaultAppPrefix // what an unset prefix means: setting or removing one is a change
+		}
+		// While phones can sign in, every replica must know native_devices.native_signin: one from
+		// before it, with the same setting, compares as different and the two never run together.
+		if (name == config.AndroidAssetLinksEnv || name == config.AppleAppIDEnv) && getenv("KYPOST_TENANCY") == config.TenancyMulti && v != "" {
+			v += " native_signin"
 		}
 		if v != "" {
 			out[name] = sum(name, v)

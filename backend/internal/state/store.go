@@ -156,9 +156,12 @@ type NativeDevice struct {
 // NativeSignInKeys says how a phone that signed in natively stands with the account's mail
 // keys. A key change clears the enrollment record, so that record alone cannot tell a phone
 // that never had keys from one still holding older ones; this can.
+//
+// Below 0 the phone is making the account's keys itself, or a write of them ended unclear. That
+// counts like NativeSignInMayHoldKeys.
 type NativeSignInKeys int
 
-// Both read the row as it was, so they belong in the statement that clears the delivery record.
+// All read the row as it was, so they belong in the statement that clears the delivery record.
 const (
 	// forgetDelivery: a phone at 1 with a delivery on record got it from an older server that did
 	// not move it to 0. Clearing the record must not make it look keyless again.
@@ -166,6 +169,9 @@ const (
 	// removeCopy ends a phone's right to confirm keys by itself. An iPhone may hold them since its
 	// sign-in without having said so; an Android phone gets them only by a delivery.
 	removeCopy = `native_signin = CASE WHEN native_signin = 1 AND enrolled_version = 0 AND platform <> 'ios' THEN 1 ELSE 0 END`
+	// Below 0 the value counts running key writes: -1 is one, -2 two.
+	keyWriteStarts = `native_signin = CASE WHEN native_signin = 1 THEN -1 ELSE native_signin - 1 END`
+	keyWriteFailed = `native_signin = CASE WHEN native_signin = -1 THEN 1 ELSE native_signin + 1 END`
 )
 
 const (
@@ -1931,20 +1937,27 @@ func (s *Store) ConfirmNativeDeviceEnrollment(deviceID string, e DeviceEnrollmen
 	return n == 1, err
 }
 
-// NativeSignInMayHoldKeys moves a phone from "no keys" to "may hold them" and reports whether it
-// did. Call it before the keys leave the server, or before a write that makes them. Every other
-// value stays.
-func (s *Store) NativeSignInMayHoldKeys(deviceID string) (bool, error) {
-	n, err := s.run(`UPDATE native_devices SET native_signin = 3, updated_at = ? WHERE device_id = ? AND native_signin = 1`,
-		sharedMayHoldSignInKeys, time.Now().UTC().Format(time.RFC3339), strings.TrimSpace(deviceID))
-	return n == 1, err
+// NativeSignInMayHoldKeys moves a phone from "no keys", or from a running key write, to "may hold
+// them". Call it before the keys leave the server. Every other value stays.
+func (s *Store) NativeSignInMayHoldKeys(deviceID string) error {
+	return s.moveSignIn(`native_signin = 3`, `(native_signin = 1 OR native_signin < 0)`, sharedMayHoldSignInKeys, deviceID)
 }
 
-// NativeSignInMadeNoKeys takes a move by NativeSignInMayHoldKeys back: the write it was for failed.
-// Only the caller that made the move may do so.
-func (s *Store) NativeSignInMadeNoKeys(deviceID string) error {
-	_, err := s.run(`UPDATE native_devices SET native_signin = 1, updated_at = ? WHERE device_id = ? AND native_signin = 3 AND enrolled_version = 0`,
-		sharedMadeNoSignInKeys, time.Now().UTC().Format(time.RFC3339), strings.TrimSpace(deviceID))
+// NativeSignInKeyWriteStarts counts one more running key write by a phone without keys, so that
+// NativeSignInKeyWriteFailed can take back exactly this one.
+func (s *Store) NativeSignInKeyWriteStarts(deviceID string) error {
+	return s.moveSignIn(keyWriteStarts, `(native_signin = 1 OR native_signin < 0)`, sharedKeyWriteStarts, deviceID)
+}
+
+// NativeSignInKeyWriteFailed ends a key write that changed nothing. The phone is back at "no keys"
+// once every running one failed; after one succeeded this changes nothing.
+func (s *Store) NativeSignInKeyWriteFailed(deviceID string) error {
+	return s.moveSignIn(keyWriteFailed, `native_signin < 0`, sharedKeyWriteFailed, deviceID)
+}
+
+func (s *Store) moveSignIn(set, from, shared, deviceID string) error {
+	_, err := s.run(`UPDATE native_devices SET `+set+`, updated_at = ? WHERE device_id = ? AND `+from,
+		shared, time.Now().UTC().Format(time.RFC3339), strings.TrimSpace(deviceID))
 	return err
 }
 
@@ -1963,7 +1976,7 @@ func (s *Store) ConfirmNativeSignInKeys(deviceID string, e DeviceEnrollment, ope
 	}
 	n, err := s.run(`UPDATE native_devices SET encryption_enrolled = 1, native_signin = 2, openpgp = ?, updated_at = ?,
 		   enrolled_version = ?, enrolled_generation = ?, enrolled_fingerprint = ?
-		 WHERE device_id = ? AND native_signin IN (1, 2, 3) AND enrolled_generation <= ?`, sharedConfirmSignInKeys,
+		 WHERE device_id = ? AND native_signin <> 0 AND enrolled_generation <= ?`, sharedConfirmSignInKeys,
 		caps, time.Now().UTC().Format(time.RFC3339), e.Version, e.Generation, e.Fingerprint, deviceID, e.Generation)
 	return n == 1, err
 }

@@ -32,8 +32,8 @@ func (s *Server) beforeServingWrappedKey(w http.ResponseWriter, ac AuthContext, 
 		return u, false
 	}
 	d, ok, err := store.GetNativeDevice(ac.DeviceID)
-	if err == nil && ok && d.Platform == "ios" && d.NativeSignIn == state.NativeSignInNoKeys {
-		if _, err = store.NativeSignInMayHoldKeys(ac.DeviceID); err == nil {
+	if err == nil && ok && d.Platform == "ios" && (d.NativeSignIn == state.NativeSignInNoKeys || d.NativeSignIn < 0) {
+		if err = store.NativeSignInMayHoldKeys(ac.DeviceID); err == nil {
 			u, err = s.users.Get(ac.UserID)
 		}
 	}
@@ -45,9 +45,9 @@ func (s *Server) beforeServingWrappedKey(w http.ResponseWriter, ac AuthContext, 
 }
 
 // writeAccountKeys runs a write that gives the account new keys. A phone that makes them with its
-// setup token holds them without a delivery (state.NativeSignInMayHoldKeys). That is noted before
-// the write, so no answer in between leaves it uncounted, and taken back if nothing was written.
-// before is the account as the caller read it.
+// setup token holds them without a delivery, so it counts from before the write. Only a write that
+// changed nothing takes that back, and only its own part: another one by the same phone may be
+// running or done (state.NativeSignInKeyWriteFailed). before is the account as the caller read it.
 func (s *Server) writeAccountKeys(r *http.Request, before users.User, write func() (users.User, error)) (users.User, error) {
 	deviceID, ok := r.Context().Value(nativeSetupDeviceKey{}).(string)
 	if !ok {
@@ -57,30 +57,32 @@ func (s *Server) writeAccountKeys(r *http.Request, before users.User, write func
 	if err != nil {
 		return users.User{}, err
 	}
-	moved, err := store.NativeSignInMayHoldKeys(deviceID)
-	if err != nil {
+	if err := store.NativeSignInKeyWriteStarts(deviceID); err != nil {
 		return users.User{}, err
 	}
 	u, err := write()
+	var merr error
 	if err == nil {
-		// Again: another write by the same phone may have failed meanwhile and taken the note back.
-		if _, err := store.NativeSignInMayHoldKeys(deviceID); err != nil {
-			s.logger.Error("a phone that made the account's keys could not be marked again", "user_id", u.ID, "device_id", deviceID, "error", err.Error())
-		}
-		return u, nil
-	}
-	if moved {
+		merr = store.NativeSignInMayHoldKeys(deviceID)
+	} else {
 		// An error does not always mean nothing was written. When in doubt the phone counts.
-		now, gerr := s.users.Get(before.ID)
-		if gerr == nil && now.PGPRevision == before.PGPRevision {
-			gerr = store.NativeSignInMadeNoKeys(deviceID)
+		var now users.User
+		now, merr = s.users.Get(before.ID)
+		if merr == nil && now.PGPRevision == before.PGPRevision {
+			if keyWriteFailedHook != nil {
+				keyWriteFailedHook()
+			}
+			merr = store.NativeSignInKeyWriteFailed(deviceID)
 		}
-		if gerr != nil {
-			s.logger.Error("a phone stays marked as holding keys after a failed key write", "user_id", before.ID, "device_id", deviceID, "error", gerr.Error())
-		}
+	}
+	if merr != nil {
+		s.logger.Error("a phone's key write could not be closed; the phone counts as holding keys", "user_id", before.ID, "device_id", deviceID, "error", merr.Error())
 	}
 	return u, err
 }
+
+// keyWriteFailedHook is a test seam: after a failed write read the account, before it is taken back.
+var keyWriteFailedHook func()
 
 // handlePGPWrappedKey returns the caller's own wrapped private key envelope
 // so their browser can unwrap it locally.

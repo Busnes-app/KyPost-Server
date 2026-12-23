@@ -69,19 +69,13 @@ func bring(t *testing.T, s *state.Store, want state.NativeSignInKeys) {
 			t.Fatal(ok, err)
 		}
 	}
+	for value := state.NativeSignInKeys(0); value > want; value-- {
+		must(t, s.NativeSignInKeyWriteStarts(signInDev))
+	}
 	if want == state.NativeSignInMayHoldKeys {
-		mayHold(t, s)
+		must(t, s.NativeSignInMayHoldKeys(signInDev))
 	}
 	expectSignIn(t, s, want)
-}
-
-func mayHold(t *testing.T, s *state.Store) {
-	t.Helper()
-	before, _, err := s.GetNativeDevice(signInDev)
-	must(t, err)
-	if moved, err := s.NativeSignInMayHoldKeys(signInDev); err != nil || moved != (before.NativeSignIn == state.NativeSignInNoKeys) {
-		t.Fatalf("moved = %v, %v from %d", moved, err, before.NativeSignIn)
-	}
 }
 
 func expectSignIn(t *testing.T, s *state.Store, want state.NativeSignInKeys) {
@@ -103,12 +97,13 @@ func expectReady(t *testing.T, s *state.Store, generation uint64, want bool) {
 
 var signInStates = map[string]state.NativeSignInKeys{
 	"none": state.NativeSignInNone, "no keys": state.NativeSignInNoKeys, "own keys": state.NativeSignInOwnKeys,
-	"may hold keys": state.NativeSignInMayHoldKeys,
+	"may hold keys": state.NativeSignInMayHoldKeys, "making keys": -1,
 }
 
 // Every way a value changes, and the ones that must leave it alone.
 func TestNativeSignInMoves(t *testing.T) {
 	const none, noKeys, own, may = state.NativeSignInNone, state.NativeSignInNoKeys, state.NativeSignInOwnKeys, state.NativeSignInMayHoldKeys
+	const one, two = state.NativeSignInKeys(-1), state.NativeSignInKeys(-2) // running key writes
 	onBothLayouts(t, func(t *testing.T, open func(*testing.T) *state.Store) {
 		for _, tc := range []struct {
 			name string
@@ -116,44 +111,46 @@ func TestNativeSignInMoves(t *testing.T) {
 			want map[state.NativeSignInKeys]state.NativeSignInKeys
 		}{
 			{"enrollment delivery", func(t *testing.T, s *state.Store) { must(t, s.RecordNativeDeviceDelivery(signInDev, ring(1))) },
-				map[state.NativeSignInKeys]state.NativeSignInKeys{none: none, noKeys: none, own: none, may: none}},
-			{"handed a copy it can open", func(t *testing.T, s *state.Store) { mayHold(t, s) },
-				map[state.NativeSignInKeys]state.NativeSignInKeys{none: none, noKeys: may, own: own, may: may}},
-			{"the keys it was to make were not written", func(t *testing.T, s *state.Store) { must(t, s.NativeSignInMadeNoKeys(signInDev)) },
-				map[state.NativeSignInKeys]state.NativeSignInKeys{none: none, noKeys: noKeys, own: own, may: noKeys}},
+				map[state.NativeSignInKeys]state.NativeSignInKeys{one: none, two: none, none: none, noKeys: none, own: none, may: none}},
+			{"handed a copy it can open", func(t *testing.T, s *state.Store) { must(t, s.NativeSignInMayHoldKeys(signInDev)) },
+				map[state.NativeSignInKeys]state.NativeSignInKeys{one: may, two: may, none: none, noKeys: may, own: own, may: may}},
+			{"starts to make the keys", func(t *testing.T, s *state.Store) { must(t, s.NativeSignInKeyWriteStarts(signInDev)) },
+				map[state.NativeSignInKeys]state.NativeSignInKeys{none: none, noKeys: one, one: two, two: two - 1, own: own, may: may}},
+			{"failed to make the keys", func(t *testing.T, s *state.Store) { must(t, s.NativeSignInKeyWriteFailed(signInDev)) },
+				map[state.NativeSignInKeys]state.NativeSignInKeys{none: none, noKeys: noKeys, one: noKeys, two: one, own: own, may: may}},
 			{"own confirmation", func(t *testing.T, s *state.Store) {
 				d, _, _ := s.GetNativeDevice(signInDev)
 				ok, err := s.ConfirmNativeSignInKeys(signInDev, ring(1), signInCaps)
 				if err != nil || ok != (d.NativeSignIn != none) {
 					t.Fatalf("confirmed = %v, %v from %d", ok, err, d.NativeSignIn)
 				}
-			}, map[state.NativeSignInKeys]state.NativeSignInKeys{none: none, noKeys: own, own: own, may: own}},
+			}, map[state.NativeSignInKeys]state.NativeSignInKeys{one: own, two: own, none: none, noKeys: own, own: own, may: own}},
 			{"key change", func(t *testing.T, s *state.Store) {
 				_, err := s.ClearDeviceEnrollments()
 				must(t, err)
-			}, map[state.NativeSignInKeys]state.NativeSignInKeys{none: none, noKeys: noKeys, own: own, may: may}},
+			}, map[state.NativeSignInKeys]state.NativeSignInKeys{one: one, two: two, none: none, noKeys: noKeys, own: own, may: may}},
 			{"owner removes the copy", func(t *testing.T, s *state.Store) { must(t, s.ForgetNativeDeviceEnrollment(signInDev)) },
-				map[state.NativeSignInKeys]state.NativeSignInKeys{none: none, noKeys: none, own: none, may: none}},
+				map[state.NativeSignInKeys]state.NativeSignInKeys{one: none, two: none, none: none, noKeys: none, own: none, may: none}},
 			{"phone says no", func(t *testing.T, s *state.Store) { must(t, s.SetNativeDeviceEncryptionEnrolled(signInDev, false)) },
-				map[state.NativeSignInKeys]state.NativeSignInKeys{none: none, noKeys: noKeys, own: own, may: may}},
+				map[state.NativeSignInKeys]state.NativeSignInKeys{one: one, two: two, none: none, noKeys: noKeys, own: own, may: may}},
 			{"publishes an enrollment key", func(t *testing.T, s *state.Store) {
 				_, err := s.SetNativeDeviceEnrollmentKey(signInDev, "KEY", "now", []int{6}, signInCaps)
 				must(t, err)
-			}, map[state.NativeSignInKeys]state.NativeSignInKeys{none: none, noKeys: noKeys, own: own, may: may}},
+			}, map[state.NativeSignInKeys]state.NativeSignInKeys{one: one, two: two, none: none, noKeys: noKeys, own: own, may: may}},
 			{"new push address", func(t *testing.T, s *state.Store) {
 				if ok, err := s.SetNativeDevicePush(signInDev, "h", "fcm", "tok2", "", ""); err != nil || !ok {
 					t.Fatal(ok, err)
 				}
-			}, map[state.NativeSignInKeys]state.NativeSignInKeys{none: none, noKeys: noKeys, own: own, may: may}},
+			}, map[state.NativeSignInKeys]state.NativeSignInKeys{one: one, two: two, none: none, noKeys: noKeys, own: own, may: may}},
 			{"same credential registers", func(t *testing.T, s *state.Store) {
 				must(t, s.UpsertNativeDeviceByID(state.NativeDevice{DeviceID: signInDev, Platform: "ios", SecretHash: "h"}))
-			}, map[state.NativeSignInKeys]state.NativeSignInKeys{none: none, noKeys: noKeys, own: own, may: may}},
+			}, map[state.NativeSignInKeys]state.NativeSignInKeys{one: one, two: two, none: none, noKeys: noKeys, own: own, may: may}},
 			{"pairs again under its ID", func(t *testing.T, s *state.Store) {
 				must(t, s.UpsertNativeDevice(state.NativeDevice{DeviceID: signInDev, Platform: "ios", SecretHash: "new", NativeSignIn: own}))
-			}, map[state.NativeSignInKeys]state.NativeSignInKeys{none: none, noKeys: none, own: none, may: none}},
+			}, map[state.NativeSignInKeys]state.NativeSignInKeys{one: none, two: none, none: none, noKeys: none, own: none, may: none}},
 			{"pairs again by push token", func(t *testing.T, s *state.Store) {
 				must(t, s.UpsertNativeDevice(state.NativeDevice{DeviceID: "other", Platform: "ios", PushToken: "tok", SecretHash: "new", NativeSignIn: own}))
-			}, map[state.NativeSignInKeys]state.NativeSignInKeys{none: none, noKeys: none, own: none, may: none}},
+			}, map[state.NativeSignInKeys]state.NativeSignInKeys{one: none, two: none, none: none, noKeys: none, own: none, may: none}},
 		} {
 			for from, want := range tc.want {
 				t.Run(tc.name, func(t *testing.T) {
@@ -180,7 +177,7 @@ func TestNativeSignInAndReadiness(t *testing.T) {
 				_, err := s.ClearDeviceEnrollments()
 				must(t, err)
 				expectReady(t, s, 2, value == state.NativeSignInNoKeys)
-				if value == state.NativeSignInOwnKeys || value == state.NativeSignInMayHoldKeys {
+				if value == state.NativeSignInOwnKeys || value == state.NativeSignInMayHoldKeys || value < 0 {
 					// Older keys confirmed late change nothing; the new ones open the gate again.
 					if ok, err := s.ConfirmNativeSignInKeys(signInDev, ring(1), signInCaps); err != nil || !ok {
 						t.Fatal(ok, err)
@@ -254,7 +251,7 @@ func TestNativeSignInAndReadiness(t *testing.T) {
 			must(t, s.ForgetNativeDeviceEnrollment(signInDev))
 			expectSignIn(t, s, state.NativeSignInNoKeys)
 		})
-		for _, from := range []state.NativeSignInKeys{state.NativeSignInNoKeys, state.NativeSignInOwnKeys, state.NativeSignInMayHoldKeys} {
+		for _, from := range []state.NativeSignInKeys{state.NativeSignInNoKeys, state.NativeSignInOwnKeys, state.NativeSignInMayHoldKeys, -1} {
 			t.Run("copy removed by the owner", func(t *testing.T) {
 				s := open(t)
 				bring(t, s, from)
