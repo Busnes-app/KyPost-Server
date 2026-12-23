@@ -38,7 +38,7 @@ func TestStorageGrant(t *testing.T) {
 	if err != nil || s2 != s1+1 {
 		t.Fatalf("seq %d then %d %v", s1, s2, err)
 	}
-	if s, _, err := NextStorageSeq(ctx, db, orgTwo); err != nil || s != 1 {
+	if s, _, err := NextStorageSeq(ctx, db, orgTwo); err != nil || s < now.UnixMilli() {
 		t.Fatalf("another org's first seq %d %v", s, err)
 	}
 	want := Grant{Used: 10, Reported: 10, Revision: 1, Ceiling: 50, Expires: time.Unix(now.Add(time.Minute).Unix(), 0)}
@@ -60,6 +60,44 @@ func TestStorageGrant(t *testing.T) {
 	}
 	if _, last, err := NextStorageSeq(ctx, db, orgOne); err != nil || last != want {
 		t.Fatalf("the next report does not see the last grant: %+v %v", last, err)
+	}
+}
+
+// A restore to before an org's first report loses its row, while KyIdentity keeps the last
+// number it saw: the row made afterwards must start above it, drawn alone or in a batch.
+func TestStorageSeqAfterALostRowStaysAbove(t *testing.T) {
+	ctx := context.Background()
+	db := openCache(t).DB
+	draw := map[string]func() (int64, error){
+		"alone": func() (int64, error) {
+			n, _, err := NextStorageSeq(ctx, db, orgOne)
+			return n, err
+		},
+		"batch": func() (int64, error) {
+			n, _, err := NextStorageSeqs(ctx, db, []string{orgOne})
+			if err != nil {
+				return 0, err
+			}
+			return n[0], nil
+		},
+	}
+	for name, next := range draw {
+		var seen int64
+		for range 3 {
+			n, err := next()
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen = n
+		}
+		// A report runs about once a minute per org, so the clock is always ahead of the count.
+		time.Sleep(5 * time.Millisecond)
+		if _, err := db.ExecContext(ctx, `DELETE FROM org_storage WHERE org_id = ?`, orgOne); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := next(); err != nil || n <= seen {
+			t.Fatalf("%s: seq %d after the row was lost, KyIdentity holds %d: %v", name, n, seen, err)
+		}
 	}
 }
 
@@ -717,12 +755,13 @@ func TestStaleOverrunProbeCannotUndoRecovery(t *testing.T) {
 func TestStorageBatchMatchesSingleOrg(t *testing.T) {
 	ctx := context.Background()
 	db := openCache(t).DB
+	started := time.Now().UnixMilli()
 	s1, _, err := NextStorageSeq(ctx, db, orgOne) // orgOne already has a row; orgTwo does not
 	if err != nil {
 		t.Fatal(err)
 	}
 	seqs, lasts, err := NextStorageSeqs(ctx, db, []string{orgTwo, orgOne})
-	if err != nil || len(seqs) != 2 || seqs[0] != 1 || seqs[1] != s1+1 || len(lasts) != 2 {
+	if err != nil || len(seqs) != 2 || seqs[0] < started || seqs[1] != s1+1 || len(lasts) != 2 {
 		t.Fatalf("seqs %v %v", seqs, err)
 	}
 	again, _, err := NextStorageSeqs(ctx, db, []string{orgOne})

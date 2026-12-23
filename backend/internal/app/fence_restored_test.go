@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
@@ -121,6 +122,37 @@ func TestFenceRestoredCommand(t *testing.T) {
 		t.Fatal("a start on the restored database:", err)
 	}
 
+	// An older version's stores: a run that may write brings them up to date.
+	db, err := sql.Open("pgx", fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxIdleConns(0) // the command wants to be alone
+	if _, err := db.Exec(`UPDATE kypost_catalog.stores SET ddl='older'`); err != nil {
+		t.Fatal(err)
+	}
+	everything := func() string {
+		t.Helper()
+		// xmin is the transaction that wrote a row, so a replaced function or a row written
+		// back unchanged shows too.
+		var seen string
+		if err := db.QueryRow(`SELECT string_agg(relid || ' ' || (xpath('/row/h/text()', query_to_xml(format(
+ 'SELECT count(*) || md5(COALESCE(string_agg(t.xmin::text || t::text, '','' ORDER BY t.ctid), '''')) AS h FROM %s t', relid), false, true, '')))[1]::text, E'\n' ORDER BY relid)
+ FROM (SELECT c.oid::regclass::text AS relid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind='r' AND left(n.nspname,7)='kypost_'
+ UNION ALL SELECT unnest(ARRAY['pg_namespace','pg_attribute','pg_proc','pg_type','pg_constraint','pg_trigger','pg_extension','pg_index'])) r`).Scan(&seen); err != nil {
+			t.Fatal(err)
+		}
+		return seen
+	}
+	before := everything()
+	unchanged := func(run string) {
+		t.Helper()
+		if after := everything(); after != before {
+			t.Errorf("%s changed the database:\n%s\n\n%s", run, before, after)
+		}
+	}
+
 	run := func(args ...string) (string, error) {
 		cmd := exec.Command(bin, append([]string{fenceRestoredCommand}, args...)...)
 		cmd.Env = env
@@ -139,6 +171,7 @@ func TestFenceRestoredCommand(t *testing.T) {
 		if out, err := run(c.args...); err == nil || !strings.Contains(out, c.want) {
 			t.Fatalf("%q: %v\n%s", c.args, err, out)
 		}
+		unchanged(fmt.Sprintf("%q", c.args))
 	}
 	// Any client picks its own name, so only a known one is repeated.
 	for name, said := range map[string]string{"": "''", "psql": "'psql'", "do as I say": "another application"} {
@@ -156,6 +189,19 @@ func TestFenceRestoredCommand(t *testing.T) {
 		if err := other.Close(); err != nil {
 			t.Fatal(err)
 		}
+		unchanged("a run beside another session")
+	}
+	// Refused as late as possible: after the inspection, holding every lock.
+	if _, err := db.Exec(`CREATE TABLE kypost_state.from_the_future (x INT)`); err != nil {
+		t.Fatal(err)
+	}
+	before = everything()
+	if out, err := run(confirmed...); err == nil || !strings.Contains(out, "unknown table kypost_state.from_the_future") {
+		t.Fatalf("an unknown table: %v\n%s", err, out)
+	}
+	unchanged("a run that found an unknown table")
+	if _, err := db.Exec(`DROP TABLE kypost_state.from_the_future`); err != nil {
+		t.Fatal(err)
 	}
 	if held, started := held(); held || started != 0 {
 		t.Fatalf("a refused run changed something: held %v, %d runs audited", held, started)
@@ -175,5 +221,47 @@ func TestFenceRestoredCommand(t *testing.T) {
 	}
 	if err := starts(); err != nil {
 		t.Fatal("a start on the fenced database:", err)
+	}
+}
+
+// A new database whose very first start died after its first store: the start is refused beside
+// an older bucket's mark, the command has nothing to fence, and both name the way out.
+func TestFenceRestoredCommandOnAnUnfinishedFirstStart(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	bin := buildServer(t)
+	t.Setenv(dbbackend.EnvMinConns, "0")
+	fresh := dbbackend.FreshDatabaseForTest(t)
+	root := t.TempDir()
+	env := replicaEnv(root, fresh)
+	for key, value := range map[string]string{"CONFIG_DIR": filepath.Join(root, "config"), "STATE_DIR": filepath.Join(root, "state"), "SECRET_DIR": filepath.Join(root, "secret"), "LOG_DIR": filepath.Join(root, "log"),
+		"KYPOST_TENANCY": config.TenancyMulti, "KYPOST_STAFF_ORG_ID": "00000000-0000-0000-0000-000000000001", "KY_CELLS": "test-1"} {
+		t.Setenv(key, value)
+		env = append(env, key+"="+value)
+	}
+	fakeBucketEnv(t)
+	objects, err := openObjects([]string{"test-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := objects.SetRestoreMark(t.Context(), 1000); err != nil {
+		t.Fatal(err)
+	}
+	st, err := state.New(config.StateDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+	if _, err := checkRestored(t.Context()); !errors.As(err, new(restoredError)) || !strings.Contains(err.Error(), "OPERATIONS.md") {
+		t.Fatal("a start:", err)
+	}
+	dbbackend.ResetPoolsForTest()
+	cmd := exec.Command(bin, fenceRestoredCommand, "--confirm", "test-1", "--reason", "x")
+	cmd.Env = env
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "create it again, empty") {
+		t.Fatalf("the command: %v\n%s", err, out)
+	}
+	dbbackend.FreshDatabaseForTest(t) // as the text says
+	if _, err := checkRestored(t.Context()); err != nil {
+		t.Fatal("a start on the database created again:", err)
 	}
 }

@@ -8,8 +8,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Busnes-app/ky-primitives/recoveryclient"
 	"github.com/Busnes-app/kypost-server/backend/internal/backup"
@@ -20,6 +24,8 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
 )
 
 const fenceRestoredCommand = "fence-restored-database"
@@ -61,6 +67,10 @@ func runFenceRestored(args []string, stdout io.Writer) error {
 	if err := os.Setenv("PGAPPNAME", session); err != nil {
 		return err
 	}
+	// PostgreSQL itself keeps the report, and a run that is refused, from changing anything:
+	// the schemas are not brought up to date either before the run is confirmed and accepted.
+	dbbackend.Inspecting(true)
+	defer dbbackend.Inspecting(false)
 	ctx := context.Background()
 	if err := dbbackend.Check(ctx); err != nil {
 		return err
@@ -70,33 +80,19 @@ func runFenceRestored(args []string, stdout io.Writer) error {
 		return err
 	}
 	stateDir, configDir := config.StateDir(), config.ConfigDir()
-	releaseDocuments, err := startDocuments(ctx, configDir, stateDir, config.SecretDir(), mode)
-	if err != nil {
-		return err
+	for _, file := range []string{"state.db", volumes.File, tenancy.File} {
+		if held, err := dbbackend.Exists(filepath.Join(stateDir, file)); err != nil {
+			return err
+		} else if !held {
+			return fmt.Errorf("nothing was changed: this database has no %s and is not a complete KyPost install. If its very first start was interrupted, create it again, empty (docs/OPERATIONS.md, \"The start check for a restored database\")", file)
+		}
 	}
-	defer releaseDocuments()
-	client, err := config.ObjectStorage()
+	restored := &backup.RestoredDatabase{ConfigDir: configDir, StateDir: stateDir, SecretDir: config.SecretDir()}
+	objects, closeStores, err := openRestoredStores(ctx, restored, staffOrg, cells)
 	if err != nil {
-		return err
+		return olderSchema(err)
 	}
-	objects, unplace, err := useObjectBodies(client, staffOrg, cells, stateDir)
-	if err != nil {
-		return err
-	}
-	defer unplace()
-	accounts, err := users.OpenExisting(ctx, configDir)
-	if err != nil {
-		return err
-	}
-	accounts.StaffOrg = staffOrg
-	orgs, err := tenancy.Open(stateDir, false)
-	if err != nil {
-		return err
-	}
-	defer orgs.Close()
-	life := sso.NewLifecycleStore(configDir)
-	life.Purged = func(id string) (bool, error) { return tenancy.MailboxPurged(ctx, orgs, id) }
-	restored := &backup.RestoredDatabase{ConfigDir: configDir, StateDir: stateDir, SecretDir: config.SecretDir(), Users: accounts, Life: life}
+	defer func() { closeStores() }()
 	// Before the first change: the lists in it are gone from the database afterwards.
 	show := func(report *backup.RestoreReport) error {
 		enc := json.NewEncoder(stdout)
@@ -117,9 +113,8 @@ func runFenceRestored(args []string, stdout io.Writer) error {
 		if err == nil {
 			err = errFenceNotConfirmed
 		}
-		return err
+		return olderSchema(err)
 	}
-	// Read-only: opening the store to write may change its schema, and a refusal changes nothing.
 	locks, err := state.OpenReadOnly(stateDir)
 	if err != nil {
 		return err
@@ -138,6 +133,16 @@ func runFenceRestored(args []string, stdout io.Writer) error {
 		if err := show(report); err != nil {
 			return err
 		}
+		// Confirmed and accepted: from here on it writes, through handles opened again.
+		closeStores()
+		dbbackend.Inspecting(false)
+		if err := dbbackend.Check(ctx); err != nil {
+			return err
+		}
+		var err error
+		if objects, closeStores, err = openRestoredStores(ctx, restored, staffOrg, cells); err != nil {
+			return err
+		}
 		if st, err = state.New(stateDir); err != nil {
 			return err
 		}
@@ -153,7 +158,7 @@ func runFenceRestored(args []string, stdout io.Writer) error {
 		return nil
 	})
 	if svc == nil {
-		return err // refused before the first change
+		return olderSchema(err) // refused before the first change to data
 	}
 	details := map[string]any{}
 	if err != nil {
@@ -166,5 +171,59 @@ func runFenceRestored(args []string, stdout io.Writer) error {
 		return fmt.Errorf("the restored database is not finished; keep every KyPost process stopped and repeat the command: %w", err)
 	}
 	_, err = fmt.Fprintf(stdout, "Fenced at %s. Native mail is held until a staff administrator releases it.\n", time.Now().UTC().Format(time.RFC3339))
+	return err
+}
+
+// openRestoredStores mounts the documents, accounts and object bodies that r needs. After an
+// error nothing is left open, and closeStores does nothing.
+func openRestoredStores(ctx context.Context, r *backup.RestoredDatabase, staffOrg string, cells []string) (objects *vol.Object, closeStores func(), err error) {
+	var opened []func()
+	closeStores = func() {
+		for _, c := range slices.Backward(opened) {
+			c()
+		}
+		opened = nil
+	}
+	defer func() {
+		if err != nil {
+			closeStores()
+		}
+	}()
+	releaseDocuments, err := startDocuments(ctx, r.ConfigDir, r.StateDir, r.SecretDir, config.TenancyMulti)
+	if err != nil {
+		return nil, closeStores, err
+	}
+	opened = append(opened, releaseDocuments)
+	client, err := config.ObjectStorage()
+	if err != nil {
+		return nil, closeStores, err
+	}
+	objects, unplace, err := useObjectBodies(client, staffOrg, cells, r.StateDir)
+	if err != nil {
+		return nil, closeStores, err
+	}
+	opened = append(opened, unplace)
+	accounts, err := users.OpenExisting(ctx, r.ConfigDir)
+	if err != nil {
+		return nil, closeStores, err
+	}
+	accounts.StaffOrg = staffOrg
+	orgs, err := tenancy.Open(r.StateDir, false)
+	if err != nil {
+		return nil, closeStores, err
+	}
+	opened = append(opened, func() { _ = orgs.Close() })
+	r.Users, r.Life = accounts, sso.NewLifecycleStore(r.ConfigDir)
+	r.Life.Purged = func(id string) (bool, error) { return tenancy.MailboxPurged(ctx, orgs, id) }
+	return objects, closeStores, nil
+}
+
+// olderSchema explains a failed look at a database whose tables are older than this version:
+// they are brought up to date only by a run that was accepted.
+func olderSchema(err error) error {
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) && (pg.Code == "42P01" || pg.Code == "42703") {
+		return fmt.Errorf("nothing was changed: this version cannot read the tables of an older one; use the version that ran before the restore: %w", err)
+	}
 	return err
 }

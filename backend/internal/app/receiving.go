@@ -292,7 +292,7 @@ func (e *receivingCommandError) Error() string { return e.err.Error() }
 func (e *receivingCommandError) Unwrap() error { return e.err }
 func (e *receivingCommandError) ExitCode() int { return e.code }
 
-func runReceivingCommand(args []string, input io.Reader) error {
+func runReceivingCommand(args []string, input io.Reader) (result error) {
 	if err := checkReceivingArgs(args); err != nil {
 		return err
 	}
@@ -313,7 +313,15 @@ func runReceivingCommand(args []string, input io.Reader) error {
 		if err, served := forwardReceiving(ctx, args, &input); served {
 			return err
 		}
-	} else {
+	}
+	// Without a server this command works itself: nothing may do that on a restored database.
+	ctx, ended, err := guardCommand(ctx)
+	if err != nil {
+		logReceiving(receivingGateway, args, false, err)
+		return &receivingCommandError{err: err, code: 1}
+	}
+	defer func() { result = ended(result) }()
+	if args[0] == "init" {
 		// Init opens the stores as serve and the daemon do: in table mode the
 		// accounts and documents live in PostgreSQL (Run 6a P3).
 		mode, _, err := config.Tenancy()
@@ -326,13 +334,6 @@ func runReceivingCommand(args []string, input io.Reader) error {
 			return &receivingCommandError{err: err, code: 1}
 		}
 		defer release()
-	}
-	if args[0] != "init" {
-		// Without a server this command works itself: nothing may do that on a restored database.
-		if _, err := checkRestored(ctx); err != nil {
-			logReceiving(receivingGateway, args, false, err)
-			return &receivingCommandError{err: err, code: 1}
-		}
 	}
 	r, err := openReceivingRuntime(ctx, args[0] == "init")
 	if err != nil {

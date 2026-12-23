@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -50,7 +51,7 @@ func TestReceivingInitMultiOnPostgres(t *testing.T) {
 		"KY_CELLS": "test-1", "KYPOST_STAFF_ORG_ID": tlsStaffOrg, "KYPOST_RECEIVING_REMOTE": ""} {
 		t.Setenv(k, v)
 	}
-	setObjectStorageEnv(t)
+	fakeBucketEnv(t) // every command that works itself asks it
 	testOrgKeys(t)
 	provisionTableKeys(t, secretDir)
 	st, err := state.New(stateDir)
@@ -207,6 +208,7 @@ func TestReceivingInitMultiOnPostgres(t *testing.T) {
 	}
 
 	stop()
+	nothingIsStoredInADatabaseRestoredUnderACommand(t, msg)
 	receivingStartsKeepToTheRestoreMark(t)
 
 	// The owner-only check stays.
@@ -218,12 +220,83 @@ func TestReceivingInitMultiOnPostgres(t *testing.T) {
 	}
 }
 
+// nothingIsStoredInADatabaseRestoredUnderACommand accepts a message without a server and has
+// the database replaced by its backup after the command's first look at the marks, right before
+// it stores. The backup knows the binding, so only the guard refuses the message.
+func nothingIsStoredInADatabaseRestoredUnderACommand(t *testing.T, msg string) {
+	t.Setenv("LOG_DIR", t.TempDir())
+	st, err := state.New(config.StateDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	g, err := checkRestored(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The commands find a hosted cell's accounts only where its documents are mounted.
+	release, err := startDocuments(t.Context(), config.ConfigDir(), config.StateDir(), config.SecretDir(), config.TenancyMulti)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	stays, replaced := "stays", "restored-underneath"
+	for _, id := range []string{stays, replaced} {
+		if err := runReceivingCommand([]string{"bind", id, tlsSender, "one@example.test"}, nil); err != nil {
+			t.Fatal(id, "bind:", err)
+		}
+	}
+	restore := dbbackend.BackupForTest(t)
+	if err := g.tick(t.Context(), st, -time.Hour); err != nil {
+		t.Fatal("raising the mark:", err)
+	}
+	accept := func(id string, underneath func()) (string, error) {
+		t.Helper()
+		// accept proves the domain right before it stores the message.
+		stub, asked := newNativeDomains, false
+		defer func() { newNativeDomains = stub }()
+		newNativeDomains = func(dir string) *sso.NativeDomainStore {
+			s := stub(dir)
+			s.SetLookupForTest(func(context.Context, string) ([]string, error) {
+				d, err := s.Read()
+				if !asked {
+					asked = true
+					underneath()
+				}
+				return []string{d.RecordValue()}, err
+			})
+			return s
+		}
+		err := runReceivingCommand([]string{"accept", id, tlsSender}, strings.NewReader(msg))
+		if !asked {
+			t.Fatal("accept did not prove the domain")
+		}
+		holding, errOpen := ingress.OpenExisting(filepath.Join(config.StateDir(), "receiving"), receivingLimits)
+		if errOpen != nil {
+			t.Fatal(errOpen)
+		}
+		defer holding.Close()
+		d, errRead := holding.GetMetadata(t.Context(), receivingGateway, id)
+		if errRead != nil {
+			t.Fatal(errRead)
+		}
+		return d.State, err
+	}
+	if got, err := accept(stays, func() {}); err != nil || got != "pending" {
+		t.Fatalf("accept on the same database: %q, %v", got, err)
+	}
+	if got, err := accept(replaced, restore); !errors.As(err, new(restoredError)) || got != "staged" {
+		t.Fatalf("accept on a database restored underneath: %q, %v", got, err)
+	}
+	if err := g.accept(t.Context(), st); err != nil { // as the fence does
+		t.Fatal(err)
+	}
+}
+
 // receivingStartsKeepToTheRestoreMark starts both forms of the receiving server while a
 // fence-restored-database is at work: neither listens before it ends. On a restored database
 // neither starts, and the command the SMTP engine runs without a server refuses too.
 func receivingStartsKeepToTheRestoreMark(t *testing.T) {
-	fakeBucketEnv(t)
-	t.Setenv("LOG_DIR", t.TempDir())
 	t.Cleanup(func() { dbbackend.CheckConnections(nil) })
 	st, err := state.New(config.StateDir())
 	if err != nil {
@@ -296,8 +369,29 @@ func receivingStartsKeepToTheRestoreMark(t *testing.T) {
 			t.Error(name, "on a restored database:", err)
 		}
 	}
-	if err := runReceivingCommand([]string{"bind", "restored", tlsSender, "one@example.test"}, nil); !errors.As(err, new(restoredError)) {
-		t.Error("a command without a server on a restored database:", err)
+	pin := strings.Repeat("ab", 32)
+	for name, command := range map[string]func() error{
+		"init": func() error { return runReceivingCommand([]string{"init"}, nil) },
+		"bind": func() error {
+			return runReceivingCommand([]string{"bind", "restored", tlsSender, "one@example.test"}, nil)
+		},
+		"accept": func() error {
+			return runReceivingCommand([]string{"accept", "restored", tlsSender}, strings.NewReader(""))
+		},
+		"discard": func() error {
+			return runReceivingQuarantine([]string{"discard", receivingGateway, "x", "--confirm", "x"}, io.Discard)
+		},
+		"block": func() error {
+			return runReceivingBlocks([]string{"add", "domain", "example.org", "--confirm", "example.org"}, io.Discard)
+		},
+		"gateway":  func() error { return runReceivingGateway([]string{"add", "mx-test-1", pin}, io.Discard) },
+		"pickup":   func() error { return runCloudflareReceiving([]string{"route", "one@example.test"}, io.Discard) },
+		"settings": func() error { return runAcceptReplicaConfig(nil, io.Discard) },
+		"migrate":  func() error { return runMigrateNative(nil) },
+	} {
+		if err := command(); !errors.As(err, new(restoredError)) {
+			t.Error("the command", name, "on a restored database:", err)
+		}
 	}
 	if err := g.accept(t.Context(), st); err != nil {
 		t.Fatal(err)

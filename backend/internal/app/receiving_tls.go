@@ -316,13 +316,18 @@ func runReceivingGateway(args []string, output io.Writer) (result error) {
 		}
 		slog.Info("receiving gateway", "actor", "operator", "task_id", "native-receiving", "action", args[0], "target", id, "result", status, "correlation_id", pin[:min(len(pin), 16)])
 	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ctx, ended, err := guardCommand(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { result = ended(result) }()
 	db, err := receivingMultiStore()
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	now := time.Now()
 	switch args[0] {
 	case "add":

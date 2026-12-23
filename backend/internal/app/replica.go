@@ -183,7 +183,7 @@ func holdSQLiteInstance(stateDir string) (release func(), err error) {
 // deliberate change: PostgreSQL only, with no replica running, and only under the same
 // totp-secret.key. It prints and audits the names of the settings that changed, never a
 // value.
-func runAcceptReplicaConfig(args []string, stdout io.Writer) error {
+func runAcceptReplicaConfig(args []string, stdout io.Writer) (result error) {
 	if len(args) > 0 {
 		_, err := fmt.Fprintln(stdout, "usage: kypost-server accept-replica-config\n\nRecords this container's shared settings as the deployment's after you changed one on purpose.\nStop every replica first (docker compose stop kypost-server), then run it once with the new settings.\nIt prints the names of the settings that changed, never their values.")
 		if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
@@ -194,21 +194,8 @@ func runAcceptReplicaConfig(args []string, stdout io.Writer) error {
 	if !dbbackend.Postgres() {
 		return errors.New("accept-replica-config is for PostgreSQL replicas; a SQLite install has no shared configuration record")
 	}
-	ctx := context.Background()
-	if err := dbbackend.Check(ctx); err != nil {
+	if err := dbbackend.Check(context.Background()); err != nil {
 		return err
-	}
-	st, err := state.New(config.StateDir())
-	if err != nil {
-		return err
-	}
-	defer st.Close()
-	live, err := st.LiveInstances(ctx)
-	if err != nil {
-		return err
-	}
-	if len(live) > 0 {
-		return fmt.Errorf("%d replica process(es) are running; stop every replica first (docker compose stop kypost-server), then run this again", len(live))
 	}
 	mode, _, err := config.Tenancy()
 	if err != nil {
@@ -220,6 +207,23 @@ func runAcceptReplicaConfig(args []string, stdout io.Writer) error {
 		} else if !native {
 			return errors.New("KYPOST_TENANCY=multi requires KYPOST_NATIVE_MAIL=true")
 		}
+	}
+	ctx, ended, err := guardCommand(context.Background())
+	if err != nil {
+		return err
+	}
+	defer func() { result = ended(result) }()
+	st, err := state.New(config.StateDir())
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	live, err := st.LiveInstances(ctx)
+	if err != nil {
+		return err
+	}
+	if len(live) > 0 {
+		return fmt.Errorf("%d replica process(es) are running; stop every replica first (docker compose stop kypost-server), then run this again", len(live))
 	}
 	table, err := documentTableMode(ctx, config.StateDir(), mode)
 	if err != nil {

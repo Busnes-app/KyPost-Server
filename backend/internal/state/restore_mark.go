@@ -31,6 +31,16 @@ func (s *Store) RestoreMark(ctx context.Context) (int64, error) {
 	return strconv.ParseInt(v, 10, 64)
 }
 
+// RestoreMarkDue is RestoreMark, and whether RaiseRestoreMark would raise it.
+func (s *Store) RestoreMarkDue(ctx context.Context, age time.Duration) (mark int64, due bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT value::bigint, value::bigint NOT BETWEEN `+restoreMarkNow+`-?::bigint AND `+restoreMarkNow+` FROM meta WHERE key=?`,
+		int64(age/time.Second), MetaRestoreMark).Scan(&mark, &due)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, true, nil
+	}
+	return mark, due, err
+}
+
 // RaiseRestoreMark raises a mark that is older than age, or creates the first one, and
 // returns the mark that now stands. bucket is the bucket's mark, read before. A database
 // below it is never raised, in the same statement: a restore between two statements would

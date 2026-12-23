@@ -33,11 +33,16 @@ type restoredError struct{ database, bucket int64 }
 
 func (e restoredError) Error() string {
 	at := func(mark int64) string { return time.Unix(mark, 0).UTC().Format(time.RFC3339) }
+	hint := ""
 	back := "its last mark is from " + at(e.database) + ", " + (time.Duration(e.bucket-e.database) * time.Second).String() + " before the bucket's"
-	if e.database == 0 {
+	switch {
+	case e.bucket == 0:
+		return "this database may have been restored from a backup: the bucket has a restore mark, but not of a cell in KY_CELLS; serve one of the earlier cells too, or, if it was restored, stop every KyPost process and run: kypost-server " + fenceRestoredCommand
+	case e.database == 0:
 		back = "it has no mark, and the bucket's is from " + at(e.bucket)
+		hint = " (a new database whose very first start was interrupted is refused too: docs/OPERATIONS.md, \"The start check for a restored database\")"
 	}
-	return "this database was restored from a backup and is not safe to use: " + back + "; stop every KyPost process and run: kypost-server " + fenceRestoredCommand
+	return "this database was restored from a backup and is not safe to use: " + back + "; stop every KyPost process and run: kypost-server " + fenceRestoredCommand + hint
 }
 
 // restoreGuard compares the database's restore mark with the bucket's (state.RestoreMark).
@@ -68,8 +73,15 @@ func checkRestored(ctx context.Context) (*restoreGuard, error) {
 	defer cancel()
 	g := &restoreGuard{objects: objects}
 	bucket, err := objects.RestoreMark(ctx)
-	if err != nil || bucket == 0 {
-		return g, err // no mark anywhere yet: watch creates it
+	if err != nil {
+		return nil, err
+	}
+	if bucket == 0 {
+		// Only a bucket without any mark says nothing. Beside another cell's, these cells are
+		// new to an old database, or the database is new.
+		if other, err := objects.OtherRestoreMark(ctx); err != nil || !other {
+			return g, err // no mark anywhere yet: watch creates it
+		}
 	}
 	stores, err := dbbackend.Stores(ctx)
 	if err != nil {
@@ -96,14 +108,15 @@ func checkRestored(ctx context.Context) (*restoreGuard, error) {
 			return nil, err
 		}
 	}
-	if mark < bucket {
+	if mark < bucket || bucket == 0 {
 		return nil, restoredError{mark, bucket}
 	}
 	g.seen.Store(mark)
 	return g, nil
 }
 
-// accept makes st's database the current one.
+// accept makes st's database the current one. It needs no lock: the fence command is alone,
+// and in a new database the marks of two first starts are seconds apart.
 func (g *restoreGuard) accept(ctx context.Context, st *state.Store) error {
 	bucket, err := g.objects.RestoreMark(ctx)
 	if err != nil {
@@ -117,7 +130,9 @@ func (g *restoreGuard) accept(ctx context.Context, st *state.Store) error {
 	return g.objects.SetRestoreMark(ctx, mark)
 }
 
-// tick compares the marks and raises them when they are due.
+// tick compares the marks and raises them when they are due. Every process compares; one at
+// a time raises and writes, or an older mark that reaches the bucket late would lower it.
+// Who does not get the lock leaves both to its holder and looks again at its next tick.
 func (g *restoreGuard) tick(ctx context.Context, st *state.Store, age time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -125,7 +140,7 @@ func (g *restoreGuard) tick(ctx context.Context, st *state.Store, age time.Durat
 	if err != nil {
 		return err // not raised either: that could lift a restored database over the bucket
 	}
-	mark, err := st.RaiseRestoreMark(ctx, bucket, age)
+	mark, due, err := st.RestoreMarkDue(ctx, age)
 	switch {
 	case err != nil:
 		return err
@@ -133,10 +148,21 @@ func (g *restoreGuard) tick(ctx context.Context, st *state.Store, age time.Durat
 		return restoredError{mark, bucket}
 	}
 	g.seen.Store(mark) // only tick runs beside checkConnection, so it never goes down
-	if mark > bucket {
-		return g.objects.SetRestoreMark(ctx, mark)
+	if !due && mark == bucket {
+		return nil
 	}
-	return nil
+	_, err = st.WithLock(ctx, "restore-mark", func(ctx context.Context) error {
+		raised, err := st.RaiseRestoreMark(ctx, mark, age)
+		switch {
+		case err != nil:
+			return err
+		case raised < mark:
+			return restoredError{raised, mark}
+		}
+		g.seen.Store(raised)
+		return g.objects.SetRestoreMark(ctx, raised)
+	})
+	return err
 }
 
 // checkConnection refuses a new connection to a database below the last mark this process
@@ -163,8 +189,8 @@ func (g *restoreGuard) checkConnection(ctx context.Context, c *pgx.Conn) error {
 	return err
 }
 
-// watch ticks now and every minute for as long as the process runs, and checks every database
-// connection it opens in between. PostgreSQL has to end all of them to be restored, so from
+// watch ticks now and every minute for as long as the process runs (never without a state
+// store), and checks every database connection it opens in between. PostgreSQL has to end all of them to be restored, so from
 // the first statement on, whoever sends it (a role's work, a request, an import), nothing acts
 // on a restored database. That ends the returned context; ended makes it the run's error.
 //
@@ -191,14 +217,14 @@ func (g *restoreGuard) watch(ctx context.Context, st *state.Store) (watched cont
 		stopped(err)
 		return err
 	})
-	go func() {
+	look := func() {
 		for {
 			err := g.tick(ctx, st, restoreMarkAge)
 			if stopped(err) {
 				return
 			}
 			if err != nil && ctx.Err() == nil {
-				slog.Error("the restore mark was not checked; trying again in a minute", "error", err.Error())
+				slog.Error("the restore mark was not checked or not raised; trying again in a minute", "error", err.Error())
 			}
 			select {
 			case <-ctx.Done():
@@ -206,7 +232,10 @@ func (g *restoreGuard) watch(ctx context.Context, st *state.Store) (watched cont
 			case <-time.After(restoreMarkEvery):
 			}
 		}
-	}()
+	}
+	if st != nil {
+		go look()
+	}
 	return ctx, func(err error) error {
 		var restored restoredError
 		if errors.As(context.Cause(ctx), &restored) {
@@ -215,6 +244,23 @@ func (g *restoreGuard) watch(ctx context.Context, st *state.Store) (watched cont
 		stop(nil)
 		return err
 	}
+}
+
+// guardCommand is checkRestored and watch for a command that works in its own process, beside
+// the servers or without one: it is asked before the first store opens, the command works under
+// the returned context and passes its result through ended.
+//
+// ponytail: it raises no mark. The servers do, and a command ends within two minutes.
+func guardCommand(ctx context.Context) (guarded context.Context, ended func(error) error, err error) {
+	g, err := checkRestored(ctx)
+	if err != nil || g == nil {
+		return ctx, func(err error) error { return err }, err
+	}
+	guarded, watched := g.watch(ctx, nil)
+	return guarded, func(err error) error {
+		dbbackend.CheckConnections(nil)
+		return watched(err)
+	}, nil
 }
 
 // openObjects is the bucket without any organisation's key.
