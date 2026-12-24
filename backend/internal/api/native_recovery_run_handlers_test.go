@@ -195,6 +195,10 @@ func (c *recoveryCell) want(w *httptest.ResponseRecorder, code int, words ...str
 func (c *recoveryCell) status() *sso.NativeRecoveryRunStatus {
 	c.t.Helper()
 	w := c.staffCall(c.staff, http.MethodGet, "/api/admin/native-recovery/status", "", "")
+	if w.Code == http.StatusUnauthorized {
+		// The run just repaired this administrator too, which ends their session: sign in again.
+		w = c.staffCall(c.staff, http.MethodGet, "/api/admin/native-recovery/status", "", "")
+	}
 	var st sso.NativeRestoreReleaseStatus
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &st) != nil || st.Run == nil {
 		c.t.Fatal("status", w.Code, w.Body)

@@ -481,6 +481,8 @@ signature headers.
 5. **Repair.** `POST /api/admin/native-recovery/repair` with `{authSecret}` answers `202` and goes on
    by itself, also after a restart of KyPost. `run.repaired` of `run.people` shows how far it is, and
    `run.failed` says why somebody could not be repaired; they are tried again every minute.
+   The repair ends every session from before it, yours too if you sign in through KyIdentity: a
+   `401` in the middle means that your own account was just done. Sign in again; the run goes on.
 6. **Release.** When `run.repairedAt` is set, get KyIdentity's statement (`recovery-release` with the
    nonce) and send it within 5 minutes: `POST /api/admin/native-recovery/release` with
    `{authSecret, statement}`, on a server with the bundled receiver also `confirm`. The refusal
