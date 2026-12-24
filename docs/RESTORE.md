@@ -508,6 +508,12 @@ people, is refused by KyIdentity until the connection works again.
    read is named in the refusal and never left out: read the cause in the log and repair that store,
    or restore again.
 
+**Wait about half a minute before signing in through KyIdentity**, after
+`fence-restored-database`, after your own account's repair and after the release. Each of them
+refuses every sign-in from before it, with some seconds to spare for clocks that differ. Whoever is too
+quick reads "your directory access changed. Sign in again". No access is lost: signing in again a
+minute later works.
+
 KyPost does with each person what KyIdentity signed:
 
 | KyIdentity says | In KyPost |
