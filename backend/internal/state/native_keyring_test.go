@@ -665,6 +665,49 @@ func TestRestartEndedNativeDevices(t *testing.T) {
 	}
 }
 
+// On a full table a record that started again is not the oldest: it goes by when it lapses.
+func TestRestartedRecordOutlivesTheQuota(t *testing.T) {
+	for name, c := range map[string]struct {
+		perUser, total int64
+		filler         string
+	}{"one person's": {3, 100, "u"}, "all": {100, 3, "v"}} {
+		t.Run(name, func(t *testing.T) {
+			st, err := New(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			RevokedNativeDeviceCapsForTest.PerUser.Store(c.perUser)
+			RevokedNativeDeviceCapsForTest.Total.Store(c.total)
+			t.Cleanup(func() {
+				RevokedNativeDeviceCapsForTest.PerUser.Store(0)
+				RevokedNativeDeviceCapsForTest.Total.Store(0)
+			})
+			start := time.Unix(1_700_000_000, 0)
+			at := func(day int) time.Time { return start.Add(time.Duration(day) * 24 * time.Hour) }
+			record := func(user, id string, day int, again bool) {
+				t.Helper()
+				if err := st.RecordRevokedNativeDevice(t.Context(), RevokedNativeDevice{DeviceID: id, UserID: user, SecretHash: "h", SignInAgain: again}, at(day)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			record("u", "ended", 0, true)
+			record(c.filler, "one", 1, false)
+			record(c.filler, "two", 2, false)
+			if err := st.RestartEndedNativeDevices(t.Context(), "u", at(3)); err != nil {
+				t.Fatal(err)
+			}
+			record("w", "somebody", 4, false)
+			record(c.filler, "three", 5, false)
+			for id, want := range map[string]bool{"ended": true, "one": false, "three": true} {
+				if _, ok, err := st.GetRevokedNativeDevice(t.Context(), id, at(6)); err != nil || ok != want {
+					t.Errorf("%s: held=%v err=%v, want %v", id, ok, err, want)
+				}
+			}
+		})
+	}
+}
+
 // A sign-in that had only ended is revoked up to 97 days later: every device of it, no other
 // device, and from then on for another 100 days.
 func TestRevokeEndedNativeDevices(t *testing.T) {

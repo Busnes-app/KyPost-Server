@@ -1079,6 +1079,19 @@ func (s *Server) recordEndedNativeDevice(ctx context.Context, signInAgain bool, 
 	return flowStore.RecordRevokedNativeDevices(ctx, recs, time.Now().UTC())
 }
 
+// restartEndedNativeDevices keeps what phones whose sign-in had only ended are told for another
+// 100 days, because their person lost their access now (state.RestartEndedNativeDevices).
+func (s *Server) restartEndedNativeDevices(ctx context.Context, userID string) error {
+	store := s.nativeFlowStore()
+	if store == nil {
+		return errors.New("keep the record of ended native devices: global state store unavailable")
+	}
+	if err := store.RestartEndedNativeDevices(ctx, userID, time.Now()); err != nil {
+		return fmt.Errorf("keep the record of ended native devices: %w", err)
+	}
+	return nil
+}
+
 // writeRemovalNotRecorded answers a removal whose reason could not be stored: nothing was
 // removed.
 func (s *Server) writeRemovalNotRecorded(w http.ResponseWriter, err error) {

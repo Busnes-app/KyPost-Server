@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { APP_NAME } from "../../brand";
 import { Addresses } from "./Addresses";
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -43,6 +44,16 @@ it("creates, pauses and deletes a masked address", async () => {
   fireEvent.click(await screen.findByRole("button", { name: `Delete ${masked.address}` }));
   await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(true));
   expect(window.confirm).toHaveBeenCalledWith(expect.stringMatching(/never given to anyone again/));
+});
+
+it("says who can't write to a masked address, on every hosted server", async () => {
+  for (const [answer, shown] of [[{ ...base, membersCantMail: true }, true], [base, false], [{ ...base, membersCantMail: true, maskedDomains: [], masked: [] }, false]] as const) {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async () => json(answer)));
+    render(<Addresses />);
+    await screen.findByText("Masked addresses");
+    expect(screen.queryByRole("note")?.textContent).toBe(shown ? `People who use ${APP_NAME} can't write to a masked address yet. Everyone else can.` : undefined);
+    cleanup();
+  }
 });
 
 it("explains when no masked domain is set and when the mailbox is not hosted", async () => {

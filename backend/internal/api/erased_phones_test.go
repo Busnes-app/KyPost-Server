@@ -144,6 +144,36 @@ func TestTwoStepResetThenErased(t *testing.T) {
 	px.phonesHear(t, "erased", p, http.StatusUnauthorized, "device_revoked")
 }
 
+// An erasure starts the record of a phone whose sign-in had ended before again, so that it can't
+// lapse before the last step replaces it. It can't go on while that is not stored.
+func TestErasureRestartsTheRecordOfAnEndedPhone(t *testing.T) {
+	px := newPurgeFixture(t)
+	hostedPhones(t, px, px.other)
+	directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.mfa_reset", "ev-reset", 2, orgUser("member-a2", orgA, true)))
+	db := filepath.Join(px.srv.stateDir, "state.db")
+	root := openTestStateDB(t, db)
+	soon := time.Now().Add(48 * time.Hour).Unix()
+	if _, err := root.Exec(`UPDATE revoked_native_devices SET expires_at = ?`, soon); err != nil {
+		t.Fatal(err)
+	}
+	first := func() (n, at int64) {
+		t.Helper()
+		if err := root.QueryRow(`SELECT count(*), min(expires_at) FROM revoked_native_devices WHERE sign_in_again = 1`).Scan(&n, &at); err != nil {
+			t.Fatal(err)
+		}
+		return n, at
+	}
+	repair := refuseWrites(t, db, "revoked_native_devices", "sign_in_again = 1")
+	if err := px.srv.recordPurgedDevices(t.Context(), px.other.ID); err == nil {
+		t.Fatal("the erasure goes on without it")
+	}
+	repair()
+	check(px.orgFixture, px.srv.recordPurgedDevices(t.Context(), px.other.ID))
+	if n, at := first(); n != 2 || at < time.Now().Add(99*24*time.Hour).Unix() {
+		t.Fatalf("%d records, the first kept until %s", n, time.Unix(at, 0))
+	}
+}
+
 // qrPhone pairs a phone of m by the code its signed-in browser shows, and approves it there.
 func qrPhone(t *testing.T, px *purgeFixture, m orgMember) phone {
 	t.Helper()

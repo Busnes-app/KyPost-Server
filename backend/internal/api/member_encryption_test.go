@@ -511,6 +511,9 @@ func TestMemberEncryptionModes(t *testing.T) {
 		if got := askRecipientsRaw(t, fx.srv, fx.a.ID, b); strings.Contains(got, `"encryptedOnly":true`) == sent {
 			t.Errorf("%q: the lookup says %s", mode, got)
 		}
+		if v := maskedView(t, fx.call(fx.a, http.MethodGet, "/api/addresses", "", nil)); !v.MembersCantMail {
+			t.Errorf("%q: the address settings don't say who can't write to a masked address", mode)
+		}
 		before = fx.pending()
 		w = fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(fx.from, fx.readable(fx.from))}})
 		if none := fx.logs.take(); (fx.queued(w, before) != nil) != sent || !strings.Contains(none, "no_key") {
