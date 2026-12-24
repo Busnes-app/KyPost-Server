@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -655,11 +656,17 @@ func TestAMemberChangeCannotCrossAHandOver(t *testing.T) {
 	go func() {
 		answer <- fx.staffCall(staff, "POST", "/api/admin/mailboxes/"+box+"/members", `{"members":[]}`, orgA)
 	}()
-	select {
-	case w := <-answer:
-		release()
-		t.Fatal("the change did not wait for the fence", w.Code, w.Body)
-	case <-time.After(time.Second):
+	for atFence := false; !atFence; { // it has checked the list by then
+		select {
+		case w := <-answer:
+			release()
+			t.Fatal("the change did not wait for the fence", w.Code, w.Body)
+		case <-time.After(20 * time.Millisecond):
+		}
+		stacks := make([]byte, 4<<20)
+		for _, g := range strings.Split(string(stacks[:runtime.Stack(stacks, true)]), "\n\n") {
+			atFence = atFence || strings.Contains(g, ".handleMailboxMembers(") && strings.Contains(g, ".LockDirectoryContext(")
+		}
 	}
 	_, err = fx.srv.users.Deactivate(fx.other.ID)
 	check(fx, err)
