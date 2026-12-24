@@ -99,8 +99,11 @@ export function App() {
   const navigate = useNavigate();
   const [auth, setAuth] = useState<(AuthState & { locallySignedOut?: boolean }) | null>(null);
   // The session lookup got no answer, a 5xx or a 429: not signed out, unavailable.
-  // "off": this app is turned off for the person's organisation; nothing of theirs has ended.
+  // "off": this app is turned off or the person's organisation is not active; nothing of theirs has ended.
   const [unavailable, setUnavailable] = useState<"" | "down" | "off">("");
+  // Whether KyIdentity lets the organisation's people take their data out meanwhile.
+  const [offExport, setOffExport] = useState(false);
+  const [exportError, setExportError] = useState("");
   // While it is off: the session /api/auth/me named, for signing out; none without a session.
   const [offSession, setOffSession] = useState<{ userId: string; mark: string } | null>(null);
   // A sign-out under way or not confirmed (app/signOut.ts), or refused because
@@ -263,7 +266,7 @@ export function App() {
       // says now: a sign-in form here could never sign in (every request but
       // /me is refused until a reload), and it would hide the text on screen.
       if (sessionMovedNow()) return false;
-      const refusal = e instanceof HttpError && e.status === 403 ? (e.body as { code?: string; userId?: string; sessionMark?: string } | null) : null;
+      const refusal = e instanceof HttpError && e.status === 403 ? (e.body as { code?: string; userId?: string; sessionMark?: string; export?: boolean } | null) : null;
       const off = refusal?.code === "org_not_active";
       const offMark = (off && refusal?.sessionMark) || "";
       // The app is off, and the session it names is the one being signed out: finish that.
@@ -280,6 +283,7 @@ export function App() {
       }
       if (off) {
         setOffSession(offMark ? { userId: refusal?.userId ?? "", mark: offMark } : null);
+        setOffExport(refusal?.export === true);
         setUnavailable("off");
         return true;
       }
@@ -296,6 +300,19 @@ export function App() {
       bindSessionUser("");
       setAuth({ authenticated: false });
       return false;
+    }
+  }
+
+  // The sign-in KyIdentity then answers admits the export and nothing else (pages/ExportOnlyPage).
+  async function startExport() {
+    setExportError("");
+    try {
+      const { authorizeUrl } = await postJSON<{ authorizeUrl: string }>("/api/auth/oidc/login", { returnTo: "/settings/account?tab=export" });
+      const url = new URL(authorizeUrl);
+      if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("not a web address");
+      window.location.assign(url.href);
+    } catch {
+      setExportError("Could not open single sign-on. Try again.");
     }
   }
 
@@ -810,7 +827,7 @@ export function App() {
               <h2>{unavailable === "off" ? `${APP_NAME} is turned off for your organisation` : `${APP_NAME} is temporarily unavailable`}</h2>
               <p>
                 {unavailable === "off"
-                  ? "Nothing was deleted, and you have not been signed out. It works again once your administrator turns it back on."
+                  ? "Nothing was deleted, and you have not been signed out. It works again once your organisation is active and has it turned on."
                   : "You have not been signed out. Try again in a moment."}
               </p>
             </div>
@@ -818,6 +835,15 @@ export function App() {
             <button type="button" className="ky-auth-submit" aria-disabled={retrying} onClick={() => void retryAuth()}>
               {retrying ? "Trying…" : "Try again"}
             </button>
+            {unavailable === "off" && offExport && (
+              <>
+                <button type="button" className="button secondary" aria-describedby="off-export-note" onClick={() => void startExport()}>
+                  Download your data
+                </button>
+                <p id="off-export-note">This signs you in for the download only. You will have to sign in again once {APP_NAME} works again.</p>
+                <p role="alert">{exportError}</p>
+              </>
+            )}
             {unavailable === "off" && offSession && (
               <button type="button" className="button secondary" onClick={() => void signOutNow(offSession.userId, offSession.mark)}>
                 Sign out

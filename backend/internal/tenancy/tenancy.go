@@ -184,7 +184,7 @@ const pgStorageDirtyMigration = `ALTER TABLE org_storage
  ADD COLUMN IF NOT EXISTS scanned_gen BIGINT NOT NULL DEFAULT 0,
  ADD COLUMN IF NOT EXISTS clean_gen BIGINT NOT NULL DEFAULT 0;`
 
-const pgDDL = pgSchema + sharedJunkSchema + pgStorageErasureMigration + pgMemberSendMigration + pgExternalSendMigration + pgStorageDirtyMigration
+const pgDDL = pgSchema + sharedJunkSchema + pgStorageErasureMigration + pgMemberSendMigration + pgExternalSendMigration + pgExportMigration + pgStorageDirtyMigration
 
 func init() {
 	dbbackend.Register(dbbackend.Kind{Name: Kind, File: File, DDL: pgDDL, CreateSQLite: func(path string) error {
@@ -242,6 +242,10 @@ func openSQLite(path string, create bool) (*sql.DB, error) {
 		return nil, err
 	}
 	if err := migrateSQLiteExternalSend(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := migrateSQLiteExport(db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}

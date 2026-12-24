@@ -900,7 +900,7 @@ func (s *Server) checkDirectorySignIn(w http.ResponseWriter, issuer, sub string,
 // an authenticated session on that account — see linkSSOIdentity.
 //
 // admitExport admits an export_only token (the browser sign-in); device sign-on refuses it
-// like a token without an org. Such a token needs the account's org in deletion_scheduled.
+// like a token without an org. Such a token needs orgExportable.
 // When allowProvision is false, a subject that would be auto-provisioned returns
 // errSSONeedsProvision without writing a response so the caller can upgrade to
 // the exclusive directory fence first. A deactivated account returns the user
@@ -959,6 +959,9 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 			http.Error(w, "Access denied: this SSO link was revoked. "+remediation, http.StatusForbidden)
 			return users.User{}, standing
 		case errors.Is(standing, errPaused):
+			if orgErr != nil {
+				s.orgRefused("sign_in_org_status", user.ID)
+			}
 			writePaused(w)
 			return users.User{}, standing
 		case standing != nil:

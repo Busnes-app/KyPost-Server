@@ -44,6 +44,7 @@ var (
 var orgAdmitExempt = map[string]string{
 	// Authentication: the credential names the account, which becomes the caller.
 	"currentUser":                      orgExemptAuthN + " (the session's account; it sets AuthContext.OrgID)",
+	"mayExportWhilePaused":             orgExemptAuthN + " (the caller's own live session's account, refused as paused; it answers a yes or no)",
 	"mintSession":                      orgExemptAuthN + " (the session just minted for its account)",
 	"deviceAuthOnce":                   orgExemptAuthN + " (the paired device's owner; refuses an org-less account in multi mode)",
 	"checkRevokedNativeDevice":         orgExemptAuthN + " (the removed device's owner, once its secret was verified; it admits nothing, only names the reason)",
