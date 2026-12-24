@@ -115,12 +115,27 @@ func TestSharedMailboxReadsOnlySealedGrants(t *testing.T) {
 	for _, folder := range []string{"Projects", "Projects/Client", "Private"} {
 		check(fx, st.CreateFolder(ctx, folder))
 	}
-	check(fx, st.Move(ctx, "INBOX", int64(uid), "Projects/Client"))
-	for _, tt := range []struct{ parent, want string }{{"", "Projects"}, {"Projects", "Projects/Client"}} {
-		w := fx.call(fx.other, http.MethodGet, "/api/inbox/folders?parent="+tt.parent, "", selectBox)
+	folders := func(parent string) []inboxFolder {
+		t.Helper()
+		w := fx.call(fx.other, http.MethodGet, "/api/inbox/folders?parent="+parent, "", selectBox)
 		var result struct{ Folders []inboxFolder }
-		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &result) != nil || len(result.Folders) != 1 || result.Folders[0].Path != tt.want {
-			t.Fatalf("cannot navigate to %q: %d %s", tt.want, w.Code, w.Body)
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &result) != nil {
+			t.Fatalf("folders of %q: %d %s", parent, w.Code, w.Body)
+		}
+		return result.Folders
+	}
+	if got := folders(""); len(got) != 0 {
+		t.Fatalf("the inbox is listed as a folder: %v", got)
+	}
+	check(fx, st.CreateFolder(ctx, "INBOX/Team"))
+	check(fx, st.Move(ctx, "INBOX", int64(uid), "INBOX/Team"))
+	if got := folders(""); len(got) != 1 || got[0].Path != "INBOX/Team" {
+		t.Fatalf("the inbox's own folder is not listed at the top: %v", got)
+	}
+	check(fx, st.Move(ctx, "INBOX/Team", int64(uid), "Projects/Client"))
+	for _, tt := range []struct{ parent, want string }{{"", "Projects"}, {"Projects", "Projects/Client"}} {
+		if got := folders(tt.parent); len(got) != 1 || got[0].Path != tt.want {
+			t.Fatalf("cannot navigate to %q: %v", tt.want, got)
 		}
 	}
 	check(fx, st.Move(ctx, "Projects/Client", int64(uid), "INBOX"))

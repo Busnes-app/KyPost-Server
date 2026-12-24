@@ -26,7 +26,7 @@ version.
 ### Fixed
 
 - **Encrypted mail opens from search and from older pages.** Opening a message or a draft now asks the server whether it is encrypted or signed and has files, so it is decrypted, checked and shown wherever it was found. An encrypted draft that this browser can't decrypt stays closed and says why.
-- **Shared mailboxes stay open for their members.** Members can read them on the web again. Search, folders, flags and other changes are shown only to the owner; a member's replies and new mail go from their own mailbox.
+- **Shared mailboxes stay open for their members.** Members can read them on the web again. Search, folders, flags and other changes are shown only to the owner; a member's replies and new mail go from their own mailbox. Its folders are listed as in an own mailbox, without a second inbox.
 - **Replies, forwards and prints of encrypted mail carry its real subject** instead of the placeholder.
 - **Replies, forwards and drafts keep the whole text.** The editor no longer leaves out the quoted text of plain-text and many HTML messages, or parts of a draft another mail app wrote.
 - **A restore clears old phones and app passwords for every account that signs in through KyIdentity.** On a self-hosted server it did so only for accounts with a mailbox on the server. Accounts without one now also pair their phones again and set a new password for calendar and contacts apps after a restore. Local accounts keep theirs, as documented.
