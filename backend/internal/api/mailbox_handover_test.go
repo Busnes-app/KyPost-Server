@@ -717,6 +717,55 @@ func TestARestoreDoesNotEraseASharedMailbox(t *testing.T) {
 	}
 }
 
+// TestARestoresRepairPassesASharedMailboxOn: the owner was deleted after the backup, and only the
+// evidence of a recovery run says so. The mailbox passes on once staff have confirmed its members,
+// before or after the repair, and the release still goes through. A disabled owner keeps it.
+func TestARestoresRepairPassesASharedMailboxOn(t *testing.T) {
+	for name, tc := range map[string]struct{ deleted, before bool }{
+		"confirmed before the repair": {deleted: true, before: true},
+		"confirmed after the repair":  {deleted: true},
+		"only disabled":               {before: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newRecoveryCell(t)
+			srv, box := c.srv, c.other.extra
+			confirm := func() {
+				c.want(c.staffCall(c.staff, http.MethodPost, "/api/admin/mailboxes/"+box+"/members", `{"members":["`+c.a.ID+`"]}`, orgA), http.StatusOK)
+			}
+			owned := func(when string, want users.User, kept string) {
+				t.Helper()
+				a, ok, err := srv.ssoLifecycle.NativeMailboxAssignment(box)
+				if err != nil || !ok || a.UserID() != want.ID || a.Kept != kept {
+					t.Fatalf("%s: owner %s, kept %q, want %s, %q: %v", when, a.UserID(), a.Kept, want.ID, kept, err)
+				}
+			}
+			run := c.begin()
+			c.kid.people["member-a2"] = map[string]any{"id": "member-a2", "org_id": orgA, "active": false, "ky_reason": "access_ended"}
+			c.kid.gone["member-a2"] = tc.deleted
+			if tc.before {
+				confirm()
+			}
+			c.want(c.call("part", c.kid.part(run.Requests[0])), http.StatusOK)
+			c.repair()
+			heir, kept := c.a.User, ""
+			if !tc.deleted {
+				heir, kept = c.other.User, sso.MembersOpen
+			}
+			if !tc.before {
+				owned("after the repair", c.other.User, sso.MembersOpen)
+				c.fullStatus() // signs the administrator in again
+				confirm()
+			}
+			owned("before the release", heir, kept)
+			c.want(c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, true, nil)}), http.StatusOK, `"released":true`)
+			owned("after the release", heir, kept)
+			if w := c.purgeFixture.call(c.a, http.MethodGet, "/api/inbox", "", map[string]string{mailboxHeader: box}); w.Code != http.StatusOK {
+				t.Fatal("the member can't open the mailbox", w.Code, w.Body)
+			}
+		})
+	}
+}
+
 // grants counts who may read the mailbox's mail as a member.
 func (hx *handoverFixture) grants(u users.User) int {
 	hx.t.Helper()

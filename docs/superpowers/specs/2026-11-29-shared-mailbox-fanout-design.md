@@ -149,7 +149,9 @@ Amendment of 2026-12-23. A shared mailbox outlives its owner.
   Once it is recorded, its list stands: nobody can take over or be added to a mailbox in it.
   After a restore nobody can know from the database who was a member last. While the restore hold
   stands, a mailbox without a saved member list therefore stops its owner's erasure, and the log
-  names the mailbox, until staff save a list. An empty list means nobody.
+  names the mailbox, until staff save a list. An empty list means nobody. A deletion that only the
+  signed evidence of a recovery run reports counts like the directory event: the run's repair
+  records it on the account, and the mailbox passes on in that repair or when the list is saved.
 - **What waits for the owner.** Their rules still sort arriving mail. What the poller does later for
   an account (labels, notifications, mail stored without a key) waits until they are back.
 - **Reading.** Mail sealed to the members opens for the new owner as before. Mail encrypted to the

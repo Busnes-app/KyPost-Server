@@ -116,6 +116,8 @@ type NativeRecoveryRepairSteps struct {
 	// directory held already, so a pause it does not mention stays. paused: the run itself pauses
 	// them, so a pause that was lifted since comes back.
 	Account func(ctx context.Context, u DirectoryUser, again, paused bool) (fence bool, err error)
+	// Deleted records on the account Account closed that KyIdentity deleted the person.
+	Deleted func() error
 	// End ends every credential the person had before.
 	End func(ctx context.Context) error
 }
@@ -158,7 +160,11 @@ func (s *LifecycleStore) RepairNativeRecoveryPersonHeld(ctx context.Context, roo
 			if _, err := current(); err != nil {
 				return false, err
 			}
-			return steps.Account(ctx, u, again, again && evidence.paused(row))
+			fence, err := steps.Account(ctx, u, again, again && evidence.paused(row))
+			if err == nil && evidence.Deleted && !*u.Active && evidence.Revision >= row.Revision {
+				err = steps.Deleted()
+			}
+			return fence, err
 		}
 	}
 	switch {
