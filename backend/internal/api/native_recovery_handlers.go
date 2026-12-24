@@ -389,15 +389,14 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 			defer release()
 			attempt := s.ssoLifecycle.BeginNativeRestoreReleaseHeld(ctx, s.stateDir)
 			s.logUnreadMailboxes(attempt.Unread())
+			if large, err = s.nativeRecoveryRunDecides(ctx); err != nil {
+				return err
+			}
 			audited := false
-			// The database may ask to repeat this transaction, and prepare with it.
-			return s.users.DeactivateForRestoreRelease(ctx, func(all []users.User) ([]string, []string, func(), error) {
+			prepare := func(all []users.User) ([]string, []string, func(), error) {
 				release, err := s.lockNativeRecoveryOperator(operator, settings, all)
 				if err != nil {
 					return nil, nil, nil, err
-				}
-				if large, err = s.nativeRecoveryRunDecides(ctx); err != nil {
-					return nil, nil, release, err
 				}
 				if large {
 					plan, err = s.ssoLifecycle.PlanNativeRecoveryRunReleaseHeld(ctx, s.stateDir, settings, []byte(s.pairingSecret), all, attempt, statement, headers, actor.ID, time.Now().UTC())
@@ -428,7 +427,21 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 					err = s.releaseHit("intent")
 				}
 				return rec.Deactivated, rec.Demoted, release, err
-			}, func() error { return plan.Commit(ctx, s.nativeReleaseHit) })
+			}
+			commit := func() error { return plan.Commit(ctx, s.nativeReleaseHit) }
+			if !large { // the database may ask to repeat this transaction, and prepare with it
+				return s.users.DeactivateForRestoreRelease(ctx, prepare, commit)
+			}
+			return s.users.ReadForRestoreRelease(ctx, func(all []users.User) error {
+				_, _, release, err := prepare(all) // the release of a run changes no account
+				if release != nil {
+					defer release()
+				}
+				if err != nil {
+					return err
+				}
+				return commit()
+			})
 		})
 	}()
 	switch {

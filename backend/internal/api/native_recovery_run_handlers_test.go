@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
@@ -650,24 +649,44 @@ func TestRecoveryReleaseReadsBeforeItsTransaction(t *testing.T) {
 	c.want(w, 200, `"released":true`)
 }
 
-// TestRecoveryReleaseRepeatsItsTransaction: the database may refuse the account transaction and
-// ask to run it again, after the intent is written. It is the same attempt.
-func TestRecoveryReleaseRepeatsItsTransaction(t *testing.T) {
+// openAccountTransactions is the age in ms of the oldest open serializable transaction that has
+// read accounts, -1 for none. PostgreSQL keeps a record of every serializable transaction that
+// ends while another one is open, and refuses new ones everywhere when it has too many.
+const openAccountTransactions = `SELECT coalesce(max(extract(epoch FROM clock_timestamp() - a.xact_start) * 1000), -1)::bigint
+ FROM pg_stat_activity a JOIN pg_locks own ON own.pid = a.pid AND own.locktype = 'virtualxid' AND own.mode = 'ExclusiveLock'
+ JOIN pg_locks l ON l.virtualtransaction = own.virtualxid AND l.mode = 'SIReadLock' JOIN pg_class r ON r.oid = l.relation
+ WHERE a.datname = current_database() AND (r.relname LIKE 'accounts%')`
+
+// TestRecoveryReleaseHoldsNoAccountTransaction: a run's release changes no account and can take
+// long, so no account transaction is open meanwhile.
+func TestRecoveryReleaseHoldsNoAccountTransaction(t *testing.T) {
 	dbbackend.RequirePostgres(t)
 	c := newRecoveryCell(t)
 	release := c.ready()
-	tries := 0
+	open := func() (ms int64) {
+		if err := c.db.QueryRow(openAccountTransactions).Scan(&ms); err != nil {
+			t.Fatal(err)
+		}
+		return ms
+	}
+	if err := c.srv.users.DeactivateForRestoreRelease(t.Context(), func([]users.User) ([]string, []string, func(), error) {
+		if open() < 0 {
+			t.Error("the query does not see an open account transaction")
+		}
+		return nil, nil, nil, nil
+	}, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	points := 0
 	c.srv.nativeReleaseHit = func(point string) error {
-		if point == "intent" {
-			if tries++; tries < 3 {
-				return &pgconn.PgError{Code: "40001"}
-			}
+		if points++; open() >= 0 {
+			t.Error("open at", point)
 		}
 		return nil
 	}
 	c.want(release(), 200, `"released":true`)
-	if tries != 3 {
-		t.Error("tries:", tries)
+	if points != 4 {
+		t.Error("points:", points)
 	}
 }
 
@@ -776,17 +795,19 @@ func (c *recoveryCell) releaseAudit() (outcomes []string) {
 // intent does not cost the run. While the hold certainly stands, the next request takes over,
 // with a new statement and every check again. Once the hold is gone it only confirms.
 func TestRecoveryReleaseTakesOverABrokenOne(t *testing.T) {
-	const accounts, rename = "isolation level serializable", "DELETE FROM documents"
+	const intent, rename = "the statement's digest", "DELETE FROM documents"
 	for _, tc := range []struct {
 		name, point string
 		cut         *commitCut // nil: the server dies there
+		began       bool       // the intent is there
 		released    bool
 	}{
-		{"dead after the intent", "intent", nil, false},
-		{"dead before the rename", "lifecycle", nil, false},
-		{"commit of the accounts lost", "intent", &commitCut{text: accounts}, false},
-		{"commit of the rename lost", "lifecycle", &commitCut{text: rename}, false},
-		{"answer to the rename lost", "lifecycle", &commitCut{text: rename, sent: true}, true},
+		{"dead after the intent", "intent", nil, true, false},
+		{"dead before the rename", "lifecycle", nil, true, false},
+		{"commit of the intent lost", "", &commitCut{text: intent}, false, false},
+		{"answer to the intent lost", "", &commitCut{text: intent, sent: true}, true, false},
+		{"commit of the rename lost", "lifecycle", &commitCut{text: rename}, true, false},
+		{"answer to the rename lost", "lifecycle", &commitCut{text: rename, sent: true}, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var cutter *commitCutter
@@ -810,7 +831,15 @@ func TestRecoveryReleaseTakesOverABrokenOne(t *testing.T) {
 				}
 				return nil
 			}
-			first := map[string]any{"statement": c.kid.statement(run.Nonce, true, nil)}
+			statement := c.kid.statement(run.Nonce, true, nil)
+			first := map[string]any{"statement": statement}
+			if tc.point == "" {
+				raw, err := base64.StdEncoding.DecodeString(statement["bodyBase64"].(string))
+				if err != nil {
+					t.Fatal(err)
+				}
+				cutter.next.Store(&commitCut{text: fmt.Sprintf("%x", sha256.Sum256(raw)), sent: tc.cut.sent})
+			}
 			w := func() (w *httptest.ResponseRecorder) {
 				defer func() {
 					if v := recover(); v != nil && v != "the server dies" {
@@ -840,7 +869,9 @@ func TestRecoveryReleaseTakesOverABrokenOne(t *testing.T) {
 				before = append(before, "failed")
 			}
 			// Nothing is withdrawn before everything is right again.
-			c.want(c.call("release", first), http.StatusConflict, "get a new statement")
+			if tc.began {
+				c.want(c.call("release", first), http.StatusConflict, "get a new statement")
+			}
 			c.want(c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, true, map[string]string{"member-b": "waiting"})}), http.StatusConflict, "an update of member-b has not arrived")
 			marker := vol.OpenDocument(filepath.Join(c.srv.stateDir, sso.NativeRestoreReleasedFile))
 			hold := vol.OpenDocument(filepath.Join(c.srv.stateDir, sso.NativeRestoreHoldFile))
@@ -851,7 +882,9 @@ func TestRecoveryReleaseTakesOverABrokenOne(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			c.want(c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, true, nil)}), http.StatusConflict, "both the hold and its released marker exist")
+			if tc.began {
+				c.want(c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, true, nil)}), http.StatusConflict, "both the hold and its released marker exist")
+			}
 			if err := vol.RemoveFile(filepath.Join(c.srv.stateDir, sso.NativeRestoreReleasedFile)); err != nil {
 				t.Fatal(err)
 			}
@@ -860,13 +893,16 @@ func TestRecoveryReleaseTakesOverABrokenOne(t *testing.T) {
 			}
 			c.srv.nativeReleaseHit = func(point string) error {
 				now := vol.OpenDocument(filepath.Join(c.srv.stateDir, sso.NativeRestoreHoldFile))
-				if _, err := now.Read(); point == "intent" && (err != nil || now.IsTable() && now.Revision() == hold.Revision()) {
+				if _, err := now.Read(); tc.began && point == "intent" && (err != nil || now.IsTable() && now.Revision() == hold.Revision()) {
 					t.Error("a late rename could still end the hold", err)
 				}
 				return nil
 			}
 			c.want(c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, true, nil)}), 200, `"confirmed":true`)
-			if got := c.releaseAudit(); !slices.Equal(got, append(before, "withdrawn", "started", "completed")) {
+			if tc.began {
+				before = append(before, "withdrawn")
+			}
+			if got := c.releaseAudit(); !slices.Equal(got, append(before, "started", "completed")) {
 				t.Error("the audit:", got)
 			}
 			if releaseHeld(t, c.srv) {
@@ -1157,8 +1193,9 @@ func TestRecoveryRunAtScale(t *testing.T) {
 	}
 	name := func(i int) string { return fmt.Sprintf("p%05d", i) }
 	at := time.Now()
+	var longest atomic.Int64 // account transaction of this step, in ms
 	step := func(what string, n int) {
-		t.Logf("%-28s %8.1f s  %6.1f ms each", what, time.Since(at).Seconds(), time.Since(at).Seconds()*1000/float64(max(n, 1)))
+		t.Logf("%-28s %8.1f s  %6.1f ms each, longest account transaction %d ms", what, time.Since(at).Seconds(), time.Since(at).Seconds()*1000/float64(max(n, 1)), longest.Swap(0))
 		at = time.Now()
 	}
 	each := func(n int, work func(int)) {
@@ -1186,6 +1223,17 @@ func TestRecoveryRunAtScale(t *testing.T) {
 		return w
 	}
 	c := newRecoveryCell(t, func(px *purgeFixture) {
+		if dbbackend.Postgres() {
+			go func() {
+				for t.Context().Err() == nil {
+					var ms int64
+					if err := px.db.QueryRowContext(t.Context(), openAccountTransactions).Scan(&ms); err == nil && ms > longest.Load() {
+						longest.Store(ms)
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+			}()
+		}
 		for i := range people { // one after the other: they share one lock
 			if i%1000 == 999 {
 				t.Logf("%d people after %.0f s", i, time.Since(at).Seconds())
@@ -1241,14 +1289,6 @@ func TestRecoveryRunAtScale(t *testing.T) {
 		}
 	}
 	step("the updates of the resync", people)
-	c.srv.nativeReleaseHit = func(point string) error {
-		if point == "intent" && dbbackend.Postgres() { // the database ends an idle transaction after 30 s
-			var open float64
-			err := c.db.QueryRow(`SELECT coalesce(max(extract(epoch FROM clock_timestamp() - a.xact_start)), -1)::float8 FROM pg_stat_activity a JOIN pg_locks l USING (pid) JOIN pg_class r ON r.oid = l.relation WHERE l.mode = 'SIReadLock' AND r.relname = 'accounts'`).Scan(&open)
-			t.Logf("%-28s %8.1f s  %v", "in the account transaction", open, err)
-		}
-		return nil
-	}
 	w := c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, true, nil)})
 	c.want(w, 200, `"released":true`)
 	step("release", people)

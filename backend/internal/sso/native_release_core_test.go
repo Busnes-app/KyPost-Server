@@ -431,6 +431,32 @@ func TestNativeRestoreReleaseZeroSubjects(t *testing.T) {
 	}
 }
 
+// The database may refuse the account transaction after the intent is written and ask to run it
+// again. That is the same attempt; nobody else may take the intent over.
+func TestNativeRestoreReleaseRepeatsItsOwnIntent(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "simulates restore staging, which stays SQLite files on Postgres")
+	fx := releaseCoreFixture(t, true)
+	all, err := fx.accounts.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempt := fx.life.BeginNativeRestoreReleaseHeld(t.Context(), fx.root)
+	for try := range 3 {
+		plan, err := fx.life.PlanNativeRestoreReleaseHeld(fx.root, fx.settings, fx.key, all, attempt, "operator", time.Now().UTC())
+		if err == nil {
+			err = plan.RecordIntent(t.Context())
+		}
+		if err != nil {
+			t.Fatal("try", try, err)
+		}
+	}
+	other := fx.life.BeginNativeRestoreReleaseHeld(t.Context(), fx.root)
+	var refused *NativeRestoreRefusedError
+	if _, err = fx.life.PlanNativeRestoreReleaseHeld(fx.root, fx.settings, fx.key, all, other, "operator", time.Now().UTC()); !errors.As(err, &refused) || !strings.Contains(err.Error(), "interrupted") {
+		t.Fatal("another attempt took the intent over:", err)
+	}
+}
+
 // Each crash point, then the documented recovery: before the rename the intent
 // refuses a retry; a new challenge, fresh evidence and repair release cleanly.
 func TestNativeRestoreReleaseCrashPointsAndRecovery(t *testing.T) {
