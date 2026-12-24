@@ -493,7 +493,7 @@ func withCachedFlags(known map[int]mailcache.Entry, ov imapadapter.Overview, row
 
 // knownFlags reads that window; a failed read only leaves the flags off.
 func (s *Server) knownFlags(cache *mailcache.Store, mailbox string) map[int]mailcache.Entry {
-	known, err := cache.Classified(inboxCacheMailboxKey(mailbox))
+	known, err := cache.ByUID(inboxCacheMailboxKey(mailbox))
 	if err != nil {
 		s.logger.Error("could not read cached message flags", "error", err.Error())
 	}

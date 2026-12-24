@@ -356,9 +356,9 @@ func (s *Store) Snapshot(mailboxKey string, limit int) ([]Entry, bool, error) {
 	return out, true, nil
 }
 
-// Classified returns, by UID, the entries of mailboxKey's base window whose writer looked for
-// PGP content (Entry.PGPClassified), for lists that are built outside the window. Read-only.
-func (s *Store) Classified(mailboxKey string) (map[int]Entry, error) {
+// ByUID returns the entries of mailboxKey's base window, for lists that are built outside it.
+// Read-only.
+func (s *Store) ByUID(mailboxKey string) (map[int]Entry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.refreshFromDiskLocked(); err != nil {
@@ -367,9 +367,7 @@ func (s *Store) Classified(mailboxKey string) (map[int]Entry, error) {
 	out := map[int]Entry{}
 	if win := s.mailboxes[windowMailbox(mailboxKey)]; win != nil {
 		for _, e := range win.Entries {
-			if e.PGPClassified {
-				out[e.UID] = e
-			}
+			out[e.UID] = e
 		}
 	}
 	return out, nil
