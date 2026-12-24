@@ -1868,6 +1868,8 @@ hasn't named yet, Send stops once and names them.
 - **`encryption_required`:** someone got or changed a key since the lookup. Compose looks again
   and sends once more, then keeps the message and says so.
 - **One-time links** are offered instead of the readable copy, never to someone with a key.
+  The server delivers the mail with the link and its key, so the Sent copy lists those people as
+  readable copies.
 - **Sent copy:** `X-KyPost-Encrypted-Recipients` and `X-KyPost-Readable-Recipients` inside the
   ciphertext record who got what. The reader shows "Partly encrypted" or "Not end-to-end
   encrypted" from them. A message sent without any signature and without any key has no such record.
