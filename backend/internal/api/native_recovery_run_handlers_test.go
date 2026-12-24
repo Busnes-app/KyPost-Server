@@ -595,6 +595,9 @@ func TestRecoveryRunAtScale(t *testing.T) {
 	}
 	c := newRecoveryCell(t, func(px *purgeFixture) {
 		for i := range people { // one after the other: they share one lock
+			if i%1000 == 999 {
+				t.Logf("%d people after %.0f s", i, time.Since(at).Seconds())
+			}
 			sub := name(i)
 			if w := deliver(func() *httptest.ResponseRecorder {
 				return postDirectory(t, px.srv, testSyncKey, "user.updated", "seed-"+sub, 1, orgUser(sub, orgA, i < mailboxes))
