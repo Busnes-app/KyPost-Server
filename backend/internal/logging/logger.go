@@ -34,6 +34,7 @@ func (l *Logger) Suite() *kylog.Logger  { return l.suite }
 // Explicit product vocabulary. Unknown keys are dropped and counted by the
 // library; declarations never come from a request or a call site's key string.
 var (
+	_ = kylog.DeclareString("accounts")
 	_ = kylog.DeclareString("actor")
 	_ = kylog.DeclareString("since")
 	_ = kylog.DeclareString("task_id")

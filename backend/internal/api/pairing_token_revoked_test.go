@@ -75,7 +75,7 @@ func TestPairingTokenRefusedAfterRevocation(t *testing.T) {
 			}
 		}},
 		"only the pairing ID rotated": {spared: true, during: func(t *testing.T, other *Server, u users.User) {
-			if err := other.revokeUserDevices(u.ID, credentialsChanged); err != nil {
+			if err := other.revokeUserDevices(t.Context(), u.ID, credentialsChanged); err != nil {
 				t.Error(err)
 			}
 		}},
@@ -153,7 +153,7 @@ func TestNativeSignOnRefusedAfterRevocationKeepingTheLink(t *testing.T) {
 	for name, during := range map[string]func(s *Server, u users.User) error{
 		"whole":                func(s *Server, u users.User) error { return s.revokeUserCredentials(u, "", true) },
 		"only the stamp":       func(s *Server, u users.User) error { return s.revokeUserSessions(u.ID, "") },
-		"only the ID rotation": func(s *Server, u users.User) error { return s.revokeUserDevices(u.ID, credentialsChanged) },
+		"only the ID rotation": func(s *Server, u users.User) error { return s.revokeUserDevices(t.Context(), u.ID, credentialsChanged) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, idp := nativeSignOnServer(t)

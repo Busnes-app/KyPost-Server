@@ -416,7 +416,11 @@ the hold.
 
 Off unless `KYPOST_NATIVE_RESTORE_RELEASE=true`; while pending qualification,
 enable it only for a deliberate release. The signed evidence lives about five
-minutes, so script steps 2–5 and run them back to back:
+minutes, so script steps 2–5 and run them back to back.
+
+**A server with more than 256 people can't be released yet.** One export of evidence covers
+at most 256 people, those who left included, so the challenge is refused and the hold stays.
+Know this before relying on a restore of a server that large.
 
 1. Sign in as an unlinked local administrator with a password session
    (not native, not KySignOn). Verify a mail domain's DNS record is published.
