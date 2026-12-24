@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { firstAddressFromText, listAddressesFromText } from "./addressText";
+import { firstAddressFromText, listAddressesFromText, splitRecipients } from "./addressText";
 
 // A display name is attacker-controlled and is NOT authenticated by DKIM, SPF,
 // or DMARC — a message can be perfectly aligned and still carry a display name
@@ -54,6 +54,11 @@ describe("listAddressesFromText", () => {
   // list, silently adding the attacker to every reply.
   it("never picks up an address hidden in a display name", () => {
     expect(listAddressesFromText('"evil@attacker.tld" <bob@corp.com>')).toEqual(["bob@corp.com"]);
+  });
+
+  it("splits outside quoted names only, and everywhere when a quote never closes", () => {
+    expect(splitRecipients(String.raw`"Smith, \"Bob, B\"" <b@y.test>, , c@y.test`)).toEqual([String.raw`"Smith, \"Bob, B\"" <b@y.test>`, "c@y.test"]);
+    expect(splitRecipients('"Bob <b@y.test>, c@y.test')).toEqual(['"Bob <b@y.test>', "c@y.test"]);
   });
 
   it("does not split on a comma inside a quoted display name", () => {

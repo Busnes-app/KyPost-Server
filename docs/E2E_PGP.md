@@ -1874,7 +1874,14 @@ hasn't named yet, Send stops once and names them.
   ciphertext record who got what. The reader shows "Partly encrypted" or "Not end-to-end
   encrypted" from them. A message sent without any signature and without any key has no such record.
   The headers hold bare addresses. Whether a header is there decides the label, not whether its
-  entries can be shown: what isn't an address is never shown, and still counts.
+  entries can be shown: what isn't an address is never shown, and still counts. They count only in
+  the Sent folder, since anybody can write them into a message of theirs.
+- **A readable message sealed for storage:** the server writes `X-KyPost-Readable-Recipients` with To,
+  Cc and Bcc into its own ciphertext when it seals a Sent copy (`EncryptOwnCopyMIME`), so the reader
+  says "Not end-to-end encrypted" there too. Copies sealed before that have no record and read as
+  encrypted without saying by whom.
+- **What no app takes, though the server would:** quoted local parts, IP addresses after the `@`, and
+  zero-width joiners in a domain. The app names the entry, and nothing is sent.
 
 ### Phones that signed in natively
 

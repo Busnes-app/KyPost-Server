@@ -24,25 +24,21 @@
 
 import { bareEntry } from "./mailAddress";
 
-// Splits on commas that are not inside a quoted display name, so
-// `"Smith, Bob" <bob@corp.com>` stays one recipient.
-function splitTopLevel(value: string): string[] {
-  const parts: string[] = [];
-  let current = "";
-  let inQuotes = false;
-  for (const char of value) {
-    if (char === '"') {
-      inQuotes = !inQuotes;
-      current += char;
-    } else if (char === "," && !inQuotes) {
-      parts.push(current);
-      current = "";
-    } else {
-      current += char;
-    }
+/**
+ * The entries of a comma-separated address list, trimmed, without empty ones. A comma inside
+ * a quoted name splits nothing, so `"Smith, Bob" <bob@corp.com>` stays one recipient; a quote
+ * that never closes is an ordinary character.
+ */
+export function splitRecipients(list: string): string[] {
+  const entries = [""];
+  let quoted = false, escaped = false;
+  for (const char of list) {
+    if (char === '"' && !escaped) quoted = !quoted;
+    escaped = char === "\\" && quoted && !escaped;
+    if (char === "," && !quoted) entries.push("");
+    else entries[entries.length - 1] += char;
   }
-  parts.push(current);
-  return parts;
+  return (quoted ? list.split(",") : entries).map((entry) => entry.trim()).filter(Boolean);
 }
 
 // The addr-spec of one address entry: the last <...> group, else the bare value.
@@ -70,11 +66,11 @@ function addressOfEntry(entry: string): string {
 
 /** One value per entry of the list: its bare address, or "" for an entry that has none. */
 export function entryAddresses(value: string): string[] {
-  return splitTopLevel(value).filter((entry) => entry.trim() !== "").map(addressOfEntry);
+  return splitRecipients(value).map(addressOfEntry);
 }
 
 export function firstAddressFromText(value: string): string {
-  for (const entry of splitTopLevel(value)) {
+  for (const entry of splitRecipients(value)) {
     const address = addressOfEntry(entry);
     if (address !== "") {
       return address;
@@ -93,7 +89,7 @@ export function plusBase(address: string): string {
 export function listAddressesFromText(value: string): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
-  for (const entry of splitTopLevel(value)) {
+  for (const entry of splitRecipients(value)) {
     const address = addressOfEntry(entry);
     if (address === "" || seen.has(address.toLowerCase())) {
       continue;
