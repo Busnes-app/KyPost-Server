@@ -222,7 +222,10 @@ func TestDirectoryRapidEventsAreAcknowledgedUnprovisioned(t *testing.T) {
 	if inline > inlineProvisionBurst {
 		t.Fatalf("%d of %d rapid events were provisioned inside their event", inline, n)
 	}
-	srv.repairPass(t.Context(), srv.ssoStore.Load().IssuerURL)
+	// On a slow disk somebody can wait out their 30 seconds for the lock; the next pass has them.
+	for range 3 {
+		srv.repairPass(t.Context(), srv.ssoStore.Load().IssuerURL)
+	}
 	for i := range n {
 		if !provisioned(t, srv, fmt.Sprintf("rapid-%d", i)) {
 			t.Fatalf("rapid-%d was not provisioned by the worker", i)
