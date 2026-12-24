@@ -91,6 +91,7 @@ func TestNativeOutboundHoldsANotServedOrg(t *testing.T) {
 		t.Fatalf("queued a refused job: %v", err)
 	}
 	sender.CheckEncryption = func(context.Context, mailbox.OutboundJob) error { return nil }
+	sender.Sealed = func(context.Context, mailbox.OutboundDelivery) (bool, error) { return true, nil }
 	if err = sender.Queue(ctx, u.ID, id, job); err != nil {
 		t.Fatal(err)
 	}

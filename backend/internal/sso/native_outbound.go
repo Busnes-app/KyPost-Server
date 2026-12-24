@@ -3,6 +3,7 @@ package sso
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/textproto"
 	"os"
 	"path/filepath"
@@ -33,6 +34,13 @@ var ErrNativeOutboundHeld = errors.New("sending is held for this account; the jo
 // went on the account's SES suppression list after the job was admitted; the
 // job is quarantined, never sent.
 var ErrNativeOutboundSuppressed = errors.New("a recipient of this queued delivery is on the account's suppression list")
+
+// ErrNativeOutboundUnsealed refuses a queued delivery that the hosted send rule no longer
+// allows; Recover gives it back to its sender.
+var ErrNativeOutboundUnsealed = errors.New("a recipient of this queued delivery takes mail only encrypted to their current key")
+
+// errNativeOutboundKeys holds one delivery while its recipients' keys can't be read.
+var errNativeOutboundKeys = fmt.Errorf("recipient keys can't be read now: %w", ErrNativeOutboundHeld)
 
 // NativeOutbound coordinates current authority and durable storage, shared by
 // foreground sends and recovery workers. Construction alone authorizes nothing.
@@ -69,6 +77,10 @@ type NativeOutbound struct {
 	// CheckEncryption is the hosted send rule, asked before anything is stored. Nil refuses
 	// every new job of an org-bound owner that ServerWritten doesn't except.
 	CheckEncryption func(context.Context, mailbox.OutboundJob) error
+	// Sealed asks the same rule again before each attempt at a stored delivery: the message
+	// may have waited since before the rule applied, or a key was replaced since. An error
+	// holds the delivery. Nil holds what ServerWritten doesn't except of an org-bound owner.
+	Sealed func(context.Context, mailbox.OutboundDelivery) (bool, error)
 	// LocalBlocked optionally overrides the default receiving-store sender-block
 	// lookup for same-cell native-to-native local delivery.
 	LocalBlocked func(ctx context.Context, recipient NativeAssignment, orgID, from string, raw []byte) (bool, error)
@@ -631,6 +643,14 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 	if sequence < 0 || sequence >= len(stored.Deliveries) {
 		return NativeOutboundResult{}, mailbox.ErrOutbound
 	}
+	if s.Sealed != nil && !stored.ServerWritten() {
+		switch sealed, err := s.Sealed(ctx, stored.Deliveries[sequence]); {
+		case err != nil:
+			return NativeOutboundResult{}, errNativeOutboundKeys
+		case !sealed:
+			return NativeOutboundResult{}, ErrNativeOutboundUnsealed
+		}
+	}
 	if err := s.checkSafety(ctx, mailboxID, id, stored, stored.Deliveries[sequence].Recipients, true); err != nil {
 		return NativeOutboundResult{}, err
 	}
@@ -654,7 +674,7 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 		if !job.Independent && sequence > 0 && (len(statuses) == 0 || statuses[0].State != "accepted") {
 			return mailbox.ErrOutbound
 		}
-		if u.Paused || u.OrgID != "" && (s.Orgs == nil || s.Orgs.Serve(ctx, u.OrgID) != nil) {
+		if u.Paused || u.OrgID != "" && (s.Orgs == nil || s.Orgs.Serve(ctx, u.OrgID) != nil || s.Sealed == nil && !job.ServerWritten()) {
 			return ErrNativeOutboundHeld
 		}
 		if sequence < 0 || sequence >= len(job.Deliveries) {
@@ -1007,10 +1027,19 @@ func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error
 	if accepted && len(job.Sent) > 0 && sent == 0 || job.NoticeOwed() {
 		filingErr = errors.Join(filingErr, s.FileSent(ctx, mailboxID, id))
 	}
+	unsealed, err := s.recoverDeliveries(ctx, mailboxID, id, job, statuses, primaryAccepted)
+	if len(unsealed) > 0 {
+		err = errors.Join(err, s.returnUnsealed(ctx, mailboxID, id, unsealed))
+	}
+	return errors.Join(filingErr, err)
+}
+
+// recoverDeliveries tries what is due, and lists what the send rule no longer allows.
+func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id string, job mailbox.OutboundJob, statuses []mailbox.OutboundStatus, primaryAccepted bool) (unsealed []int, failed error) {
 	recoverCtx := mailbox.WithLocalSortBudget(ctx)
 	for _, status := range statuses {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return unsealed, ctx.Err()
 		}
 		if !job.Independent && status.Sequence > 0 && !primaryAccepted {
 			break
@@ -1019,8 +1048,18 @@ func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error
 			continue
 		}
 		result, submitErr := s.Submit(recoverCtx, mailboxID, id, status.Sequence)
+		switch {
+		case errors.Is(submitErr, ErrNativeOutboundUnsealed):
+			unsealed = append(unsealed, status.Sequence)
+			if !job.Independent {
+				return unsealed, failed
+			}
+			continue
+		case errors.Is(submitErr, errNativeOutboundKeys) && job.Independent:
+			continue // the others don't wait for this one's keys
+		}
 		if errors.Is(submitErr, ErrNativeOutboundHeld) || errors.Is(submitErr, state.ErrExternalCellBudget) || errors.Is(submitErr, state.ErrSendQuota) {
-			return filingErr
+			return unsealed, failed
 		}
 		if status.Sequence == 0 {
 			primaryAccepted = result.Accepted
@@ -1028,14 +1067,14 @@ func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error
 		if submitErr != nil {
 			if errors.Is(submitErr, ErrNativeOutboundStale) || errors.Is(submitErr, ErrNativeProvisioning) || errors.Is(submitErr, state.ErrNativeSendDevice) || errors.Is(submitErr, ErrNativeOutboundSuppressed) || tooLarge(submitErr) || Refused(submitErr) {
 				if quarantineErr := s.Quarantine(ctx, mailboxID, id, status.Sequence); quarantineErr != nil {
-					return quarantineErr
+					return unsealed, quarantineErr
 				}
 			}
-			filingErr = errors.Join(filingErr, submitErr)
+			failed = errors.Join(failed, submitErr)
 			if !job.Independent {
-				return filingErr
+				return unsealed, failed
 			}
 		}
 	}
-	return filingErr
+	return unsealed, failed
 }

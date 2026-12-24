@@ -64,8 +64,10 @@ type OutboundJob struct {
 }
 
 // ServerWritten is the closed list of mail that may go unencrypted to a recipient with a
-// key: only server code sets these two, never a request field. Calendar mail is not on it.
-func (j OutboundJob) ServerWritten() bool { return j.AutoReply || j.System }
+// key: automatic replies alone. The owner accepted that at launch they are encrypted only
+// when they arrive, and the website says so (23 Dec 2026). Only server code sets AutoReply,
+// never a request field. Calendar mail, KyPulse alerts and System are not on the list.
+func (j OutboundJob) ServerWritten() bool { return j.AutoReply }
 
 // outboundReceipt replaces a finished job's sealed intent. Receipt leads the
 // JSON, so a sealed OutboundJob (which starts with "From") never matches
