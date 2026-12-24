@@ -424,7 +424,7 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   key, the daemon's backlog sweep (`Poller.sealBacklog`) encrypts that mail in
   place in every folder, up to 100 messages per mailbox each tick, resuming from a
   cursor bound to the mailbox's source. Only received and imported mail is swept;
-  drafts and Sent copies stored before own copies were sealed are left as they are. A
+  drafts and Sent copies stored before own copies were sealed are [a pass of their own](#copies-stored-before). A
   message moved or deleted while a
   tick runs ends that tick without advancing the cursor, so it is never skipped.
   A message whose content is lost in object storage is logged, stepped over and
@@ -652,6 +652,64 @@ stored as it is. An account without its own key is unchanged.
 - Not covered: a replica running an earlier version still stores readable own
   copies until it is updated, so the pass that seals existing copies runs only once
   every replica is updated.
+
+### Copies stored before
+
+Copies stored before own copies were sealed stay readable until an operator sets
+`KYPOST_SEAL_STORED_COPIES` (`off` by default; `Poller.sealStoredCopies`). `count` writes
+numbers to the log and changes nothing. `on` seals them in place.
+
+- **Which copies:** live messages without a receipt that were first stored in Sent or Drafts,
+  wherever they are now, imported ones included. The change log says where a message was first
+  stored; one it doesn't name is counted as unclear and left alone. So is a copy that says it is
+  encrypted but holds readable text around the encrypted part or beside its version, or whose
+  encrypted part is broken, and one with a `BEGIN PGP MESSAGE` block in its text. Received mail has a receipt
+  and is never touched, also when its owner moved it to Sent. Copies in an outside IMAP mailbox
+  stay as they are.
+- **Which accounts:** only those whose own copies are sealed today, to the same key.
+- **What changes:** the body and the subject column, as for received mail sealed later. Folder,
+  date, flags, labels, thread and ID stay. Apps get it as an ordinary change; no notification,
+  rule, forward or out-of-office reply runs.
+- **Shared mailboxes:** an imported copy that other members can read is left alone and counted.
+- **Checked before replacing:** the sealed copy parses, is addressed to the account's key and has
+  a plausible size. Nothing is ever left out to make it fit: a copy that is too large, or has no
+  room in the quota, stays readable and is counted.
+- **Steps:** 25 messages a mailbox and tick, after received mail, and none once a tick has used
+  half its interval. Each replacement is one transaction, made only if the bytes are still the
+  ones that were read. A stopped pass goes on from its cursor.
+- **One bad copy never stops the rest:** whatever is wrong with a single copy is counted and the
+  pass goes on. A copy moved meanwhile is read where it is now. One that can't be encrypted, or is
+  listed but can't be found, is tried in three ticks first; the log then says why (`reason`). Only
+  an error that can go away by itself, such as an outage, holds the pass longer.
+- **Changing the setting** forgets the counts and starts again from the first message, but first
+  finishes what a stopped pass still owed. `off` leaves that until the next `count` or `on`.
+- **Key change:** if the account's key changes while a tick runs, that tick stops there; the next
+  goes on with the new key, as mail that arrives then does.
+- **Way back:** the readable original is kept as a deleted body for 30 days. A small one, which
+  lived in the database row, is written to object storage first; without object storage there is
+  no way back, so `on` only counts. An attempt that fails after that leaves one more such copy,
+  which goes the same way. It counts neither towards the quota nor in an export, and an
+  erasure of the account removes it at once.
+- **What stays for a while:** those originals, database remnants until the next vacuum, and
+  backups until they expire.
+- **Rolling back:** a sealed copy is ordinary encrypted mail to an earlier version. Nothing is
+  unsealed. An earlier version stores new readable copies again; the pass finds them by their
+  higher ID.
+
+The log line `own copies stored readable` carries the account ID and numbers: `readable`,
+`sealed`, `unclear`, `no_room`, `kept` (stayed readable because its original could not be found
+again, it can't be encrypted, or the sealed copy failed its check), `lost` (its body cannot be read) and `shared`.
+
+**Bringing one back** within the 30 days, as the runtime user, with the mailbox ID and the
+message's number:
+
+```sh
+docker compose exec --user kypost kypost-server \
+  kypost-server receiving original <mailbox> <message> --confirm <message> > original.eml
+```
+
+The file is the readable message; give it to its owner over a safe channel and delete it. The
+stored copy stays sealed. After the 30 days only the account's own key opens it.
 
 ### Copies in an outside mailbox (IMAP)
 
@@ -1371,7 +1429,7 @@ Self-hosted servers have no such rule.
   organisation refuses the message, so a new caller can't leave it out.
 - **What is checked:** the message holds nothing but ciphertext and its envelope says
   nothing (`outboundscan.SealedMail`), and one of its session keys names a key of the
-  recipient that can be encrypted to now, v4 or v6 (`pgpmail.AddressedTo`). The server
+  recipient that can be encrypted to now, v4 or v6 (`pgpmail.OpensWithCurrentKey`). The server
   can't open the message, so it can't tell whether a named session key really works.
   The separator between the parts is visible, so only the random ones our apps write pass.
 - **Kept copies:** Sent and Drafts copies must pass `SealedMail` too, also a draft saved by

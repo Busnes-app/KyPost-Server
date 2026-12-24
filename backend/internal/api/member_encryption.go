@@ -211,9 +211,9 @@ func (s *Server) memberEncryption(ctx context.Context, asker string, deliveries 
 			switch {
 			case reason != "":
 				counts[reason]++
-			case pgpmail.AddressedTo(message, certs.best):
+			case pgpmail.OpensWithCurrentKey(message, certs.best):
 				continue
-			case certs.v4 != "" && pgpmail.AddressedTo(message, certs.v4):
+			case certs.v4 != "" && pgpmail.OpensWithCurrentKey(message, certs.v4):
 				counts["v4_to_v6_ready"]++ // encrypted: allowed
 				continue
 			default:

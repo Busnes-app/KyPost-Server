@@ -42,7 +42,7 @@ func encryptedTo(t *testing.T, hidden bool, armored string) pgpmail.EncryptedPac
 	return summary
 }
 
-func TestAddressedTo(t *testing.T) {
+func TestOpensWithCurrentKey(t *testing.T) {
 	one, err := pgpmailtest.GenerateIdentity("one", "one@example.test")
 	if err != nil {
 		t.Fatal(err)
@@ -74,7 +74,7 @@ func TestAddressedTo(t *testing.T) {
 		"a v6 key not named":      {true, v6, v6, false},
 		"no certificate":          {false, v4, "text", false},
 	} {
-		if got := pgpmail.AddressedTo(encryptedTo(t, tt.hidden, tt.to), tt.cert); got != tt.want {
+		if got := pgpmail.OpensWithCurrentKey(encryptedTo(t, tt.hidden, tt.to), tt.cert); got != tt.want {
 			t.Errorf("%s: %t", name, got)
 		}
 	}
@@ -84,7 +84,7 @@ func TestAddressedTo(t *testing.T) {
 		t.Fatal(err)
 	}
 	primary := pgpmail.EncryptedPacketSummary{PKESKs: []pgpmail.PKESKInfo{{Version: 3, KeyID: key.GetKeyID()}}}
-	if pgpmail.AddressedTo(primary, v4) {
+	if pgpmail.OpensWithCurrentKey(primary, v4) {
 		t.Error("a key that only signs counts")
 	}
 }
