@@ -1,7 +1,6 @@
 package api
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -320,8 +319,13 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if multi {
-		if why, err := s.restoreReleaseRefusal(ctx); err != nil || why != "" {
-			refuse(cmp.Or(why, "the org cache is unreadable; retry"))
+		why, err := s.restoreReleaseRefusal(ctx)
+		if err != nil {
+			s.logger.Error("the release could not read the restored database; hold stays", "actor", actor.ID, "error", err.Error())
+			why = "the organisation records or a restored store can't be read; the log names it. Retry"
+		}
+		if why != "" {
+			refuse(why)
 			return
 		}
 	}

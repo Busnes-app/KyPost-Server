@@ -112,6 +112,12 @@ type recoveryCell struct {
 // before adds people while the cell is still open.
 func newRecoveryCell(t *testing.T, before ...func(*purgeFixture)) *recoveryCell {
 	t.Helper()
+	if dbbackend.Postgres() { // the release reads every store in the database, so no other test's
+		dirs := filepath.Dir(t.TempDir())
+		t.Setenv("STATE_DIR", dirs)
+		t.Setenv("CONFIG_DIR", dirs)
+		dbbackend.FreshDatabaseForTest(t)
+	}
 	px := newPurgeFixture(t)
 	for _, add := range before {
 		add(px)

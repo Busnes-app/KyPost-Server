@@ -761,7 +761,7 @@ func Stores(ctx context.Context) ([]Store, error) {
 // EachStore runs read for every live store of kind in one session, with the store's schema first
 // in the search path: opening 10,000 stores one after another takes minutes. read sees a store
 // as it is, since nothing brings its schema up to date here. A store whose read fails is named
-// in the error and doesn't stop the others.
+// in the error and doesn't stop the others, until 20 have failed.
 func EachStore(ctx context.Context, kind string, read func(Store, *sql.Tx) error) error {
 	all, err := Stores(ctx)
 	if err != nil {
@@ -792,6 +792,9 @@ func EachStore(ctx context.Context, kind string, read func(Store, *sql.Tx) error
 		_ = tx.Rollback()
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(failed, err)...)
+		}
+		if len(failed) >= 20 { // enough to act on
+			break
 		}
 	}
 	return errors.Join(failed...)
