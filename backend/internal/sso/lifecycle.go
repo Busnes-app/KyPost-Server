@@ -166,6 +166,21 @@ func (s *LifecycleStore) persistLifecycle(f lifecycleFile) error {
 	return s.authority().Update(context.Background(), func(w authorityWriter) error { return w.PutLifecycle(f) })
 }
 
+// changeLifecycle is one read, change and write of the lifecycle: whatever else changed since the
+// caller looked stays. The caller holds the directory lock.
+func (s *LifecycleStore) changeLifecycle(ctx context.Context, change func(*lifecycleFile) error) error {
+	return s.authority().Update(ctx, func(w authorityWriter) error {
+		f, err := w.Lifecycle()
+		if err == nil {
+			err = change(&f)
+		}
+		if err != nil {
+			return err
+		}
+		return w.PutLifecycle(f)
+	})
+}
+
 func logoutKey(issuer, clientID, jti string) string {
 	return issuer + "\x00" + clientID + "\x00" + jti
 }

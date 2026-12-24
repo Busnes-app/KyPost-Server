@@ -35,6 +35,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/pqtls"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/directfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
@@ -387,10 +388,15 @@ func runReceivingServeTLS(address string, guard *restoreGuard) error {
 	if err := r.openHostedSorter(); err != nil {
 		return err
 	}
+	defer dbbackend.EndLimits()
+	if err := dbbackend.LimitSessions(ctx); err != nil {
+		return err
+	}
 	ln, err := net.Listen("tcp", addr.String())
 	if err != nil {
 		return err
 	}
+	defer ln.Close()
 	slog.Info("receiving server listening", "actor", "receiving-tls", "task_id", "native-receiving")
 	ctx, ended := guard.watch(ctx, r.state)
 	return ended(serveReceiving(ctx, ln, func(conn net.Conn) { r.serveTLS(conn, db, cert) }))

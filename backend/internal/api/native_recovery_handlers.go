@@ -368,6 +368,7 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 	large := false // a run in parts
 	var refused *sso.NativeRestoreRefusedError
 	errAudit := errors.New("release audit unavailable")
+	audited := false
 	err = func() error {
 		ctx, release, err := vol.Lock(ctx, filepath.Join(s.configDir, sso.NativeDomainsFile), vol.FenceNativeDomains, vol.Gated)
 		if err != nil {
@@ -392,7 +393,6 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 			if large, err = s.nativeRecoveryRunDecides(ctx); err != nil {
 				return err
 			}
-			audited := false
 			prepare := func(all []users.User) ([]string, []string, func(), error) {
 				release, err := s.lockNativeRecoveryOperator(operator, settings, all)
 				if err != nil {
@@ -408,7 +408,7 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 				}
 				rec := plan.Record
 				if plan.Interrupted() {
-					if err = plan.SettleInterruptedHeld(); err != nil {
+					if err = plan.SettleInterruptedHeld(ctx); err != nil {
 						return nil, nil, release, err
 					}
 				}
@@ -463,8 +463,10 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusOK, map[string]any{"released": true, "confirmed": false, "epoch": plan.Record.Epoch, "error": "the hold is released but its durability is unconfirmed; repeat the request to confirm"})
 		return
 	case err != nil:
-		s.logger.Error("native restore hold release failed after its intent; hold stays", "actor", actor.ID, "correlation_id", plan.Record.Epoch, "error", logging.WithoutAddresses(err.Error()))
-		_ = s.backup.Audit("admin.native_restore_release", actor.ID, plan.Record.Epoch, "failed", nil)
+		s.logger.Error("native restore hold release interrupted; hold stays", "actor", actor.ID, "correlation_id", plan.Record.Epoch, "error", logging.WithoutAddresses(err.Error()))
+		if audited {
+			_ = s.backup.Audit("admin.native_restore_release", actor.ID, plan.Record.Epoch, "failed", nil)
+		}
 		if large {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "release interrupted. The run is kept: get a new statement from KyIdentity and send the release again"})
 			return

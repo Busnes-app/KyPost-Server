@@ -43,6 +43,9 @@ func (s *LifecycleStore) RequestNativeRecoveryRunRepairHeld(ctx context.Context,
 		return 0, recoveryRefused("KyIdentity has no record of these people; give them the app there, or confirm that they are kept out until it says more: %v", open)
 	}
 	if progress.CompletedAt != nil {
+		if err := s.settleOpenHoldHeld(ctx, root); err != nil {
+			return 0, err
+		}
 		progress.Done, progress.CompletedAt = nil, nil
 	}
 	if progress.RequestedAt == nil {
@@ -110,8 +113,9 @@ type NativeRecoveryRepairSteps struct {
 	// them may be written back.
 	Admit func(ctx context.Context, u *DirectoryUser, orgID, reason string) (erased bool, err error)
 	// Account makes the local account match u, as for a directory event. again: u is what the
-	// directory held already, so a pause it does not mention stays.
-	Account func(ctx context.Context, u DirectoryUser, again bool) (fence bool, err error)
+	// directory held already, so a pause it does not mention stays. paused: the run itself pauses
+	// them, so a pause that was lifted since comes back.
+	Account func(ctx context.Context, u DirectoryUser, again, paused bool) (fence bool, err error)
 	// End ends every credential the person had before.
 	End func(ctx context.Context) error
 }
@@ -154,12 +158,12 @@ func (s *LifecycleStore) RepairNativeRecoveryPersonHeld(ctx context.Context, roo
 			if _, err := current(); err != nil {
 				return false, err
 			}
-			return steps.Account(ctx, u, again)
+			return steps.Account(ctx, u, again, again && evidence.paused(row))
 		}
 	}
 	switch {
 	// An end that KyIdentity knows of wins over a confirmation, which only pauses.
-	case erased || progress.closes(start, evidence, row.Revision) && (!evidence.ends() || evidence.Revision <= row.Revision):
+	case erased || progress.closes(start, evidence, row.Revision) && (!evidence.ends() || evidence.Revision <= row.Revision) && !evidence.endsNow(row):
 		if !row.Active && known && (erased || row.EventID == recoveryClosedEventID) {
 			_, err = account(u, true)()
 			break
@@ -172,6 +176,8 @@ func (s *LifecycleStore) RepairNativeRecoveryPersonHeld(ctx context.Context, roo
 			}
 		}
 		err = s.closeDirectoryHeld(ctx, r.Issuer, u, max(row.Revision, evidence.Revision, start.Start, 1), erased, account(u, false))
+	case evidence.endsNow(row):
+		err = s.closeDirectoryHeld(ctx, r.Issuer, u, evidence.Revision, false, account(u, false))
 	case evidence.Revision > row.Revision:
 		eventType, profile := evidence.event()
 		if _, err = steps.Admit(ctx, &profile, evidence.OrgID, evidence.standing()); err != nil {
@@ -247,11 +253,14 @@ func (s *LifecycleStore) closeDirectoryHeld(ctx context.Context, issuer string, 
 		if err != nil {
 			return err
 		}
+		key := directoryKey(issuer, u.ID)
+		prior := f.Directory[key]
+		if prior.Revision > revision {
+			return recoveryRefused("a newer update of %s arrived in between", u.ID)
+		}
 		if _, err := apply(); err != nil {
 			return err
 		}
-		key := directoryKey(issuer, u.ID)
-		prior := f.Directory[key]
 		resource := u
 		if prior.Resource != nil && !erased && !*u.Active {
 			resource = *prior.Resource

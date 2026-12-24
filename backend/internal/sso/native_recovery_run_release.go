@@ -44,8 +44,10 @@ func (s *LifecycleStore) runReleaseReasons(ctx context.Context, f lifecycleFile,
 		}
 	}
 	floors = make(map[string]NativeReleaseFloor, len(run.People))
+	paused := map[string]bool{}
 	for i, p := range run.People {
 		row, ok := f.Directory[directoryKey(run.Issuer, p.ID)]
+		paused[p.ID] = evidence[i].paused(row)
 		// A closed person is kept out by the closing itself: paused, or inactive without an account.
 		closed := progress.closes(p, evidence[i], row.Revision)
 		kept := closed && (!row.Active || row.EventID == recoveryClosedEventID)
@@ -58,7 +60,7 @@ func (s *LifecycleStore) runReleaseReasons(ctx context.Context, f lifecycleFile,
 			}
 			continue
 		}
-		if !ok || row.Active && !kept && (closed || row.Revision < evidence[i].Revision || evidence[i].Revision == 0 && row.Revision <= p.Start) {
+		if !ok || row.Active && !kept && (closed || row.Revision < evidence[i].Revision || evidence[i].endsNow(row) || evidence[i].Revision == 0 && row.Revision <= p.Start) {
 			authority = append(authority, "the directory entry of "+p.ID+" changed since its repair; run the repair again")
 			continue
 		}
@@ -71,8 +73,10 @@ func (s *LifecycleStore) runReleaseReasons(ctx context.Context, f lifecycleFile,
 		}
 	}
 	// Somebody new since the challenge came with their own update and has no old credentials.
+	// One who was erased since has an inactive entry without a profile.
 	for _, id := range known {
-		if _, listed := floors[id]; !listed && f.Directory[directoryKey(run.Issuer, id)].Resource == nil && !run.lists(id) {
+		row := f.Directory[directoryKey(run.Issuer, id)]
+		if row.Resource == nil && (row.Active || row.Revision == 0) && !run.lists(id) {
 			authority = append(authority, id+" is not in the evidence and no update came for them; start a new run")
 		}
 	}
@@ -91,7 +95,7 @@ func (s *LifecycleStore) runReleaseReasons(ctx context.Context, f lifecycleFile,
 		if row.Active && HasAdminRole(row.Resource.Roles) {
 			role = users.RoleAdmin
 		}
-		if u.Active != row.Active || row.Active && u.Role != role || row.Active && row.EventID == recoveryClosedEventID && !u.Paused {
+		if u.Active != row.Active || row.Active && u.Role != role || paused[u.SSOSub] && !u.Paused {
 			authority = append(authority, "account "+u.ID+" is not what the directory says; run the repair again")
 		}
 	}
@@ -118,7 +122,14 @@ func (r recoveryRunDoc) lists(id string) bool {
 // no directory entry; the repair has done that. Caller holds the same fences.
 func (s *LifecycleStore) PlanNativeRecoveryRunReleaseHeld(ctx context.Context, root string, settings SSOSettings, key []byte, accounts []users.User, attempt *NativeRestoreReleaseAttempt, statement []byte, headers syncauth.Headers, actor string, now time.Time) (*NativeRestoreReleasePlan, error) {
 	var refused *NativeRecoveryRefusedError
+	hold, err := readRestoreHold(filepath.Join(root, NativeRestoreHoldFile))
+	if err != nil {
+		return nil, err
+	}
 	run, progress, err := s.openRecoveryRunHeld(ctx, root, settings, key, now)
+	if err == nil && run.Epoch != hold.epoch {
+		err = ErrNativeRecovery
+	}
 	if errors.As(err, &refused) {
 		return nil, &NativeRestoreRefusedError{refused.Reasons}
 	} else if err != nil {
@@ -180,7 +191,7 @@ func (s *LifecycleStore) PlanNativeRecoveryRunReleaseHeld(ctx context.Context, r
 	}
 	return &NativeRestoreReleasePlan{
 		Record: NativeRestoreReleaseRecord{Epoch: run.Epoch, Nonce: run.Nonce, ReceiptDigest: digest, AfterDigest: current.AuthorityDigest, Actor: actor, At: now},
-		s:      s, root: root, issuer: run.Issuer, floors: floors, rows: map[string]DirectoryState{}, attempt: attempt, earlier: earlier,
+		s:      s, root: root, issuer: run.Issuer, floors: floors, rows: map[string]DirectoryState{}, attempt: attempt, hold: hold, prior: f.RestoreRelease, earlier: earlier, run: &progress,
 	}, nil
 }
 

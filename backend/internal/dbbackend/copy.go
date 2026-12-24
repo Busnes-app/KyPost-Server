@@ -431,8 +431,9 @@ func exportInto(ctx context.Context, schema, kindName, dest string) error {
 		return err
 	}
 	defer func() { _ = src.Rollback() }()
-	// A large table keeps the snapshot open while SQLite writes; not the pool's 30 s limit.
-	if _, err := src.ExecContext(ctx, `SET LOCAL idle_in_transaction_session_timeout = 0`); err != nil {
+	// A large table keeps its statement and the snapshot open while SQLite writes; not the
+	// pool's limits.
+	if _, err := src.ExecContext(ctx, `SET LOCAL idle_in_transaction_session_timeout = 0; SET LOCAL statement_timeout = 0`); err != nil {
 		return err
 	}
 	pg, err := pgTables(ctx, src)
@@ -796,9 +797,19 @@ func EachStore(ctx context.Context, kind string, read func(Store, *sql.Tx) error
 			return err
 		}
 		defer func() { _ = tx.Rollback() }()
-		for range min(len(all), most) {
-			s := all[0]
+		next := all[:min(len(all), most)]
+		there, err := existingSchemas(ctx, tx, next)
+		if err != nil {
+			return err
+		}
+		for _, s := range next {
 			all = all[1:]
+			if !there[s.Schema] { // its tables would be looked for in "public"
+				if failed.add(s, errors.New("its schema is missing")); failed.enough() {
+					return nil
+				}
+				continue
+			}
 			_, err := tx.ExecContext(ctx, `SET LOCAL search_path TO `+QuoteIdent(s.Schema)+`, public`)
 			if err == nil {
 				err = c.Raw(func(dc any) error { pgdialect.NoteSchema(dc, s.Schema); return nil })
@@ -807,8 +818,7 @@ func EachStore(ctx context.Context, kind string, read func(Store, *sql.Tx) error
 				err = read(s, tx)
 			}
 			if err != nil {
-				failed.Paths = append(failed.Paths, s.Path)
-				failed.causes = append(failed.causes, fmt.Errorf("%s: %w", s.Path, err))
+				failed.add(s, err)
 				return nil // the transaction may be over
 			}
 		}
@@ -818,7 +828,7 @@ func EachStore(ctx context.Context, kind string, read func(Store, *sql.Tx) error
 		if err := errors.Join(chunk(), ctx.Err()); err != nil {
 			return errors.Join(append(failed.causes, err)...)
 		}
-		if len(failed.Paths) >= 20 { // enough to act on
+		if failed.enough() {
 			failed.Stopped = len(all) > 0
 			break
 		}
@@ -829,12 +839,41 @@ func EachStore(ctx context.Context, kind string, read func(Store, *sql.Tx) error
 	return &failed
 }
 
+func existingSchemas(ctx context.Context, tx *sql.Tx, stores []Store) (map[string]bool, error) {
+	names := make([]string, len(stores))
+	for i, s := range stores {
+		names[i] = s.Schema
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT nspname FROM pg_namespace WHERE nspname = ANY(?)`, names)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	there := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		there[name] = true
+	}
+	return there, rows.Err()
+}
+
 // UnreadStores names by catalog path the stores EachStore could not read, up to 20.
 type UnreadStores struct {
 	Paths   []string
 	Stopped bool // there are more, and nobody looked at them
 	causes  []error
 }
+
+func (e *UnreadStores) add(s Store, err error) {
+	e.Paths = append(e.Paths, s.Path)
+	e.causes = append(e.causes, fmt.Errorf("%s: %w", s.Path, err))
+}
+
+// enough: these are enough to act on.
+func (e *UnreadStores) enough() bool { return len(e.Paths) >= 20 }
 
 func (e *UnreadStores) Error() string   { return errors.Join(e.causes...).Error() }
 func (e *UnreadStores) Unwrap() []error { return e.causes }
