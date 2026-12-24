@@ -42,6 +42,14 @@ func TestRepairFinishesPeopleWhoAreGone(t *testing.T) {
 			}
 			directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.updated", "again", 3, orgUser("member-a2", orgA, false)))
 		}},
+		{"erased, named again, and the organisation deleted", "member-a2", false, func(t *testing.T, px *purgeFixture) {
+			directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.erased", "erased", 2, orgUser("member-a2", orgA, false)))
+			if err := px.srv.runPurges(t.Context(), time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.updated", "again", 3, orgUser("member-a2", orgA, false)))
+			setOrg(t, px.db, orgA, "deleted", true, "{}")
+		}},
 		{"the organisation was deleted", "member-b", true, func(t *testing.T, px *purgeFixture) {
 			mountServerDocuments(t, px.srv)
 			px.srv.inlineProvisionRate = newKeyedLimiter(0, 0) // the removal is left to the worker
