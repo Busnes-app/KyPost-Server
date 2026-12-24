@@ -60,7 +60,7 @@ import (
 
 // Server holds the HTTP surface and its process-wide state.
 //
-// LOCK ORDER: orgsReadRun before encPolicyMu before cfgMu before pairingMu before sessMu before userMu before ollamaMu before serverMu before
+// LOCK ORDER: livePhonesMu before orgsReadRun before encPolicyMu before cfgMu before pairingMu before sessMu before userMu before ollamaMu before serverMu before
 // pinProbeMu before linuxClientMu before backupDrainMu before stepUpMu before exportMu before importPublishMu before importMu before nameCheckMu before orgsReadMu. Never the reverse.
 // The sso-lifecycle file lock (sso.LifecycleStore) ranks before all of them and
 // is not modelled by lockRank or TestLockOrderIsRespected: hold no Server mutex
@@ -133,7 +133,7 @@ type Server struct {
 	pendingDevices map[string]*pendingDevice
 	// Test seams, nil in production. handleNativeSignOn: BeforeAdmit before it
 	// takes the directory lock, AfterAdmit after the fence read, BeforeIssue
-	// before pairingMu. ssoCallbackAfterResolve: after resolveSSOUser.
+	// before the pairing lock. ssoCallbackAfterResolve: after resolveSSOUser.
 	nativeSignOnBeforeAdmit func()
 	nativeSignOnAfterAdmit  func()
 	// pushStoredHook runs after a browser push subscription is stored, before its session is
@@ -143,6 +143,9 @@ type Server struct {
 	// its "record".
 	agentTokenHook                    func(point string)
 	nativeSignOnBeforeIssue           func()
+	pairingBeforeIssue                func() // before a proof is checked again for a pairing token
+	stampAfterSubscriber              func() // in stampProof, after its first read
+	sessionBeforeCheck                func() // in mintSession, after the write
 	ssoCallbackAfterResolve           func()
 	ssoCallbackBeforeProvisionUpgrade func()
 	// nativeApproveBeforePersist runs between a device approval's subscriber check and
@@ -463,6 +466,14 @@ type Server struct {
 	// account's SQLite store, and an unauthenticated caller can force a cache
 	// miss on every request just by varying the device id.
 	deviceRescan *keyedLimiter
+	// trackDevices wakes StartDeviceTracker: the shared list of phones is not complete.
+	trackDevices chan struct{}
+	// deviceUnlistedLimiter limits, per address, the unknown phones that cost no strike
+	// because that list is not complete.
+	deviceUnlistedLimiter *keyedLimiter
+	// livePhones' present or last search, guarded by livePhonesMu.
+	livePhonesMu   sync.Mutex
+	livePhonesScan *phoneScan
 
 	// wkdStore is the single instance-level WKD domain-claim store, injected
 	// once at construction (NewServer) and shared with the poller process —
@@ -657,6 +668,8 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		nativeStartLimiter:       newKeyedLimiter(nativeStartRateBurst, nativeStartRefillPerSec),
 		nativeExchangeLimiter:    newKeyedLimiter(nativeOIDCRateBurst, nativeOIDCRateRefillPerSec),
 		keyringBindingLimiter:    newKeyedLimiter(keyringBindingRateBurst, keyringBindingRefillPerSec),
+		trackDevices:             make(chan struct{}, 1),
+		deviceUnlistedLimiter:    newKeyedLimiter(deviceUnlistedBurst, deviceUnlistedRefillPerSec),
 		deviceRescan:             newKeyedLimiter(1, 1/deviceRescanInterval.Seconds()),
 		mfaPushLimiter:           newMfaPushLimiter(),
 		sendAsCooldown:           newCooldown(sendAsVerificationCooldownFor),
@@ -780,7 +793,8 @@ func (s *Server) routesAuth(mux *http.ServeMux) {
 	mux.HandleFunc("GET /auth/sso/login", withPublicRoute(s.handleSSOLogin))
 	mux.HandleFunc("POST /api/auth/native/oidc/start", withPublicRoute(s.handleNativeOIDCStart))
 	mux.HandleFunc("POST /api/auth/native/oidc/exchange", withPublicRoute(s.handleNativeOIDCExchange))
-	mux.HandleFunc("GET /auth/android/callback", withPublicRoute(s.handleNativeAndroidCallback))
+	mux.HandleFunc("GET /auth/android/callback", withPublicRoute(s.handleNativeCallback("android")))
+	mux.HandleFunc("GET /auth/ios/callback", withPublicRoute(s.handleNativeCallback("ios")))
 	mux.HandleFunc("GET /.well-known/assetlinks.json", withPublicRoute(s.handleAssetLinks))
 	mux.HandleFunc("GET /.well-known/apple-app-site-association", withPublicRoute(s.handleAppleAppSiteAssociation))
 	mux.HandleFunc("POST /api/auth/sso/keyring-binding", s.withNativeSetupAuth(s.handleKeyringBinding, s.withAuth(s.withSameOrigin(s.handleKeyringBinding))))

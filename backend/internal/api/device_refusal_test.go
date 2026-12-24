@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -265,6 +266,42 @@ func TestOrdinaryLogoutRevokesThePhone(t *testing.T) {
 	setOrg(t, db, orgA, "active", true, `{}`)
 	if code, reason := phoneAnswer(t, srv, other); code != http.StatusOK {
 		t.Fatalf("the person's other phone: %d %q", code, reason)
+	}
+}
+
+// The provider delivers a logout to any one replica. One that never opened the account ends
+// its phone all the same, everywhere.
+func TestLogoutOnAnotherReplicaEndsThePhone(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	a, idp, db := nativeMultiSSOServer(t)
+	a.configPath = filepath.Join(a.configDir, "config.yaml")
+	if err := config.Save(a.configPath, a.cfg); err != nil {
+		t.Fatal(err)
+	}
+	a.UseSharedState(a.globalStore)
+	alice := provisionMember(t, a, db, "alice", orgA)
+	p, other := signedInPhone(t, a, idp, "sid-phone"), signedInPhone(t, a, idp, "sid-other")
+	b := erasureReplica(t, a)
+	b.serverBaseURL = a.serverBaseURL
+	b.UseSharedState(b.globalStore)
+	if code := backchannelLogout(t, b, idp, "alice", "sid-phone", orgA, ""); code != http.StatusOK {
+		t.Fatalf("logout: %d", code)
+	}
+	// The recorded logout alone already refuses the phone, so look at its row first.
+	store, err := a.userStore(alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if devices, err := store.ListNativeDevicesStrict(); err != nil || len(devices) != 1 || devices[0].DeviceID != other.id {
+		t.Errorf("devices after the logout: %+v, %v; want only the other phone", devices, err)
+	}
+	for name, srv := range map[string]*Server{"A": a, "B": b} {
+		if code, reason := phoneAnswer(t, srv, p); code != http.StatusUnauthorized || reason != "device_revoked" {
+			t.Errorf("logged-out phone on %s: %d %q, want 401 device_revoked", name, code, reason)
+		}
+		if code, reason := phoneAnswer(t, srv, other); code != http.StatusOK {
+			t.Errorf("the person's other phone on %s: %d %q", name, code, reason)
+		}
 	}
 }
 
@@ -841,7 +878,7 @@ func TestPhoneIsNotRemovedWithoutAReason(t *testing.T) {
 		var p phone
 		p.id, p.secret = pairNativeDevice(t, srv, user, "phone")
 		breakTombstoneWrites(t, srv)
-		if err := srv.revokeUserDevices(user, credentialsChanged); err != nil {
+		if err := srv.revokeUserDevices(t.Context(), user, credentialsChanged); err != nil {
 			t.Fatal(err)
 		}
 		rows(t, srv, user, 0)

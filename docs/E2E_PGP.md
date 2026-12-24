@@ -1081,9 +1081,11 @@ Self-hosted installs keep everything above unchanged.
   `/setup/encryption` is a retry-only screen that finishes the v6 write under the normal step-up.
 - **Reload.** `/api/auth/me` carries `keyring` (issuer, org, user, client) for hosted members only; the browser
   opens `wrapped` with the cached key and makes no call to KyIdentity.
-- **Native Android sign-in (Wave 3).** `POST /api/auth/native/oidc/start` and `POST /api/auth/native/oidc/exchange`
+- **Native sign-in on Android (Wave 3) and iPhone.** `POST /api/auth/native/oidc/start` and `POST /api/auth/native/oidc/exchange`
   run the same X-Wing `#kh=` handoff over a verified `https://` App Link (`/auth/android/callback`, with a fail-closed
-  fallback page and `/.well-known/assetlinks.json` from `KY_ANDROID_ASSETLINKS_JSON`). All native OIDC routes stay
+  fallback page and `/.well-known/assetlinks.json` from `KY_ANDROID_ASSETLINKS_JSON`). An iPhone sends `platform: "ios"` and
+  uses `/auth/ios/callback`, which iOS hands only to the app in `/.well-known/apple-app-site-association`; its switch is
+  `KY_APPLE_APP_ID`, its device row says `ios` and `apns`, and a flow never finishes on the other platform. Android sign-in stays
   disabled (`404`) unless `KY_ANDROID_ASSETLINKS_JSON` contains valid Android Digital Asset Links statements pinning an
   approved KyPost Android package (`org.kysecurity.mail` and its channel/staging variants), `namespace: "android_app"`,
   `delegate_permission/common.handle_all_urls`, and uppercase SHA-256 signing certificate fingerprints. Exchange persists
@@ -1705,7 +1707,8 @@ fingerprint, a v2 keyring, a stored password envelope framed as `keyring/1:`, an
 kypost-signin-keys/v1\n<deviceId>\n<materialGeneration>\n<fingerprint, upper case>
 ```
 
-with no newline at the end. The proof is needed because nothing was delivered to this
+with no newline at the end. `testdata/signin-keys-proof.json` is a fixed example that the server
+and the iPhone app both test. The proof is needed because nothing was delivered to this
 phone, and an enrolled phone may also use the device's PGP send routes: a stolen device
 credential alone must open neither. The record never goes back to an older generation,
 and the account is read again after the write; if its ring changed, the answer is 409.
@@ -1725,7 +1728,8 @@ in the same change,** or the account stays on the older key until that phone is 
 
 **Never let a server without `native_signin` run while native sign-in is on.** Such a server clears
 a delivery without moving a 1 to 0. New mail could then use a key that phone does not have.
-Android sign-in is on when `KY_ANDROID_ASSETLINKS_JSON` names a KyPost package.
+Android sign-in is on when `KY_ANDROID_ASSETLINKS_JSON` names a KyPost package, iPhone sign-in when
+`KY_APPLE_APP_ID` is set.
 
 The start check enforces this. While `KY_ANDROID_ASSETLINKS_JSON` or `KY_APPLE_APP_ID` is set, the
 recorded value of `SERVER_BASE_URL` also carries the column's name. Every version compares that

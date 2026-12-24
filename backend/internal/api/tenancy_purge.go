@@ -296,8 +296,52 @@ func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope) error 
 	return tenancy.FinishPurge(ctx, s.tenancy, scope, doneAt, storageErasureDueAt)
 }
 
-// Step 1: end every session, delete agent tokens and scheduled sends, cancel imports.
+// recordPurgedDevices stores why for every phone of id whose row is still there, before any
+// step deletes it: the last step keeps of it only what names nobody (state.PurgeUsers).
+//
+// Under the lock (holdUserPairing) a pairing holds from its erasureBegun check to its write: one that passed
+// the check has written its row by now, and none is written after this.
+func (s *Server) recordPurgedDevices(ctx context.Context, id string) error {
+	release, err := s.holdUserPairing(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer release()
+	devices, err := s.everyDevice(id) // none once an earlier pass has stored it and deleted the rows
+	if err != nil {
+		return err
+	}
+	for i := range devices {
+		devices[i].UserID = id
+	}
+	return s.recordRevokedNativeDevice(ctx, devices...)
+}
+
+// erasureBegun reports whether the purge of userID or of its organisation was recorded. That
+// record is never withdrawn, and it is there before the purge's first step, on every replica.
+// The caller holds the pairing lock through its device write (recordPurgedDevices).
+func (s *Server) erasureBegun(ctx context.Context, userID string) (bool, error) {
+	if !s.multiTenant() {
+		return false, nil
+	}
+	u, err := s.users.Get(userID)
+	if errors.Is(err, users.ErrNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return tenancy.Purged(ctx, s.tenancy, u.OrgID, u.SSOSub)
+}
+
+// Step 1: store why for every phone, before anything at all is deleted; then end every
+// session, delete agent tokens and scheduled sends, cancel imports.
 func (s *Server) purgeBlock(ctx context.Context, snap tenancy.PurgeSnapshot) error {
+	for _, id := range snap.Users {
+		if err := s.recordPurgedDevices(ctx, id); err != nil {
+			return err
+		}
+	}
 	for _, id := range snap.Users {
 		if err := s.revokeUserSessions(id, ""); err != nil {
 			return err

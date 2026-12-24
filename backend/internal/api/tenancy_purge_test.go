@@ -238,8 +238,10 @@ func TestOrgPurgeResumesFromEveryStep(t *testing.T) {
 	for _, kill := range kills {
 		t.Run(fmt.Sprint("kill=", kill), func(t *testing.T) {
 			px := newPurgeFixture(t)
+			phones := hostedPhones(t, px, px.a)
 			px.purgeOrgA(t, kill)
 			px.assertPurged(t)
+			px.phonesHear(t, "purged", phones, http.StatusUnauthorized, "device_revoked")
 		})
 	}
 }

@@ -475,7 +475,7 @@ func writeUserStoreError(w http.ResponseWriter, err error) {
 func (s *Server) activateAccount(ctx context.Context, u users.User) (users.User, error) {
 	var current users.User
 	var storeErr error
-	err := s.revokeUserCredentialsHeld(ctx, u, "", false, accessReturning, func() (bool, error) {
+	err := s.revokeUserCredentialsHeld(ctx, u, "", false, accessReturning, false, func() (bool, error) {
 		cur, err := s.users.Get(u.ID)
 		if err != nil {
 			storeErr = err

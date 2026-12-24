@@ -275,16 +275,17 @@ func checkLayout(ctx context.Context, db *sql.DB) error {
 
 var errLocale = errors.New("the Postgres database must use encoding UTF8 with the C locale (LC_COLLATE and LC_CTYPE C), so names compare exactly as on SQLite; create it with CREATE DATABASE kypost ENCODING 'UTF8' LOCALE 'C' TEMPLATE template0")
 
-// catalogDDL is the same on every start and touches no row. On a database that already has
-// the catalog it only writes the function again, with the same text; in one from before the
-// stamp column it adds that column. So root may run it before the check for a restored
-// database (app/restore_mark.go), which reads this catalog. Keep it that way.
+// catalogDDL is the same on every start and changes no row of stores. On a database that
+// already has the catalog it only writes the functions again, with the same text; in one from
+// before the stamp it adds that column, and in one from before the list of phones the two
+// tables of that list, which name the accounts of stores. So root may run it before the check
+// for a restored database (app/restore_mark.go), which reads this catalog. Keep it that way.
 const catalogDDL = `CREATE SCHEMA IF NOT EXISTS kypost_catalog;
 CREATE TABLE IF NOT EXISTS kypost_catalog.stores (
  path TEXT PRIMARY KEY, schema TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, ddl TEXT NOT NULL);
 ALTER TABLE kypost_catalog.stores ADD COLUMN IF NOT EXISTS stamp BIGINT NOT NULL DEFAULT 0;
 CREATE OR REPLACE FUNCTION kypost_catalog.touch_store() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
- UPDATE kypost_catalog.stores SET stamp = stamp + 1 WHERE schema = TG_TABLE_SCHEMA; RETURN NULL; END $$`
+ UPDATE kypost_catalog.stores SET stamp = stamp + 1 WHERE schema = TG_TABLE_SCHEMA; RETURN NULL; END $$;` + devicesDDL
 
 // SchemaName maps a database path to its schema and catalog path. Under STATE_DIR or
 // CONFIG_DIR the catalog path is "state/<rel>" or "config/<rel>"; the install-wide
@@ -451,9 +452,11 @@ func CreateSchemaTx(ctx context.Context, tx *sql.Tx, schema, rel, kind, ddl stri
 			return fmt.Errorf("creating the %s schema: %w", kind, err)
 		}
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO kypost_catalog.stores(path, schema, kind, ddl) VALUES(?,?,?,?)
- ON CONFLICT(path) DO UPDATE SET ddl=excluded.ddl`, rel, schema, kind, ddlDigest(ddl))
-	return err
+	if _, err = tx.ExecContext(ctx, `INSERT INTO kypost_catalog.stores(path, schema, kind, ddl) VALUES(?,?,?,?)
+ ON CONFLICT(path) DO UPDATE SET ddl=excluded.ddl`, rel, schema, kind, ddlDigest(ddl)); err != nil || kind != "state" || ddl == "" {
+		return err
+	}
+	return trackDevicesTx(ctx, tx, schema, rel)
 }
 
 // Exists reports whether the catalog holds the database for path: the Postgres answer to
@@ -595,6 +598,18 @@ func Stage(ctx context.Context, moves map[string]string, beforeCommit func() err
 		}
 		if testHook() {
 			if _, err := tx.ExecContext(ctx, `COMMENT ON SCHEMA `+QuoteIdent(newSchema)+` IS 'path:`+strings.ReplaceAll(newRel, "'", "''")+`'`); err != nil {
+				return err
+			}
+		}
+		// The account has its place only now, so the list of its phones starts here.
+		if err := tx.QueryRowContext(ctx, `SELECT kind FROM kypost_catalog.stores WHERE path=?`, newRel).Scan(&kind); err != nil {
+			return err
+		}
+		if kind == pendingPrefix+"state" {
+			if _, err := tx.ExecContext(ctx, `SET LOCAL search_path TO `+QuoteIdent(newSchema)+`, public`); err != nil {
+				return err
+			}
+			if err := trackDevicesTx(ctx, tx, newSchema, newRel); err != nil {
 				return err
 			}
 		}

@@ -83,7 +83,7 @@ func (fx *orgFixture) staffCallGrant(staff users.User, method, path, body, org s
 		h := sha256.New()
 		h.Write([]byte(method + "\x00" + req.URL.RequestURI() + "\x00" + req.Header.Get("Content-Type") + "\x00" + body))
 		id := newID(fx)
-		g := ssoStepUp{Session: sessionHash(staffToken), Action: hex.EncodeToString(h.Sum(nil)), Verified: true, Created: time.Now(), Expires: time.Now().Add(5 * time.Minute)}
+		g := ssoStepUp{Session: sessionHash(staffToken), Action: hex.EncodeToString(h.Sum(nil)), Verified: true, Created: time.Now(), Expires: time.Now().Add(5 * time.Minute), Proof: testSessionProof(fx.srv, staffToken)}
 		grant(&g)
 		check(fx, fx.srv.putStepUp(id, g))
 		req.Header.Set(stepUpHeader, id)

@@ -117,6 +117,8 @@ type Poller struct {
 	wg      sync.WaitGroup
 	tickSem chan struct{}
 
+	pollHook func() // for tests: called after each mailbox pass that ran
+
 	// wkdStore is the single instance-level WKD domain-claim store, shared
 	// with (the same *wkdpublish.Store instance as) the API server — see
 	// wkdpublish.Store's doc comment for why a shared instance matters.
@@ -1624,20 +1626,26 @@ func (p *Poller) commitCheckpoint(uc userCtx, checkpoint, next string, deferredI
 	return held
 }
 
-// recordTick logs the tick summary and persists it for the health page. Only
+// recordTick logs the summary of a tick that did something, and persists every one for the
+// health page. A line for each idle tick would push all others out of a busy server's log. Only
 // completed ticks reach here: every early return leaves the previous record so
 // its age keeps growing, which is the outage signal. A failed write is logged,
 // not returned — the tick's work is already done.
 func (p *Poller) recordTick(uc userCtx, fetched int, res tickResult, checkpointHeld bool) {
-	p.log.Info(
-		"user poll tick summary",
-		"user_id", uc.id,
-		"fetched", strconv.Itoa(fetched),
-		"processed", strconv.Itoa(res.processed),
-		"skipped_seen", strconv.Itoa(res.skippedSeen),
-		"failed", strconv.Itoa(res.failed),
-		"deferred_rate_limited", strconv.Itoa(res.rateLimited),
-	)
+	if res.processed+res.failed+res.rateLimited > 0 {
+		p.log.Info(
+			"user poll tick summary",
+			"user_id", uc.id,
+			"fetched", strconv.Itoa(fetched),
+			"processed", strconv.Itoa(res.processed),
+			"skipped_seen", strconv.Itoa(res.skippedSeen),
+			"failed", strconv.Itoa(res.failed),
+			"deferred_rate_limited", strconv.Itoa(res.rateLimited),
+		)
+	}
+	if p.pollHook != nil {
+		p.pollHook()
+	}
 	if err := uc.store.RecordPollTick(state.PollTick{
 		AtUTC:          time.Now().UTC().Format(time.RFC3339),
 		Fetched:        fetched,

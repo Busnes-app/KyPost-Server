@@ -316,7 +316,12 @@ func (s *Server) handleKyDriveLink(w http.ResponseWriter, r *http.Request) {
 			writeDrive(w, http.StatusBadRequest, "bad_request", "days must be 1 to "+strconv.Itoa(st.GuestMaxDays))
 			return
 		}
-		if !s.stepUpFresh(r, guestStepUpWindow) {
+		fresh, err := s.stepUpFresh(r, guestStepUpWindow)
+		if err != nil {
+			writeDrive(w, http.StatusServiceUnavailable, "unavailable", "could not check your confirmation; try again")
+			return
+		}
+		if !fresh {
 			s.logger.Info("kydrive request refused", "actor", u.ID, "action", kydrive.EventLink, "result", "step_up_required")
 			writeDrive(w, http.StatusForbidden, "step_up_required", "confirm it is you before sending guest links")
 			return
