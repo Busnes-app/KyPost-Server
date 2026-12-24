@@ -136,6 +136,9 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 	var all []string
 	seenRecipients := map[string]bool{}
 	for i, delivery := range req.Deliveries {
+		if !s.asciiRecipients(w, delivery.Recipients) {
+			return
+		}
 		recipients, rerr := parseDeliveryRecipients(delivery.Recipients)
 		if rerr != nil {
 			http.Error(w, fmt.Sprintf("delivery %d: %s", i, rerr), http.StatusBadRequest)

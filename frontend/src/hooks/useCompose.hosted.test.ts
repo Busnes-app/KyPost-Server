@@ -34,7 +34,6 @@ vi.mock("../api/pgp", () => ({
   checkPGPRecipients: vi.fn(async () => ({ results: [] })),
   createSealedPickup: () => createSealedPickup(),
   getPGPDiscoverySettings: async () => null,
-  mailDomain: (address: string) => address.split("@")[1],
   resolveHostedRecipients: (addresses: string[], _sign: boolean, own: string[]) => (ownDomains = own, resolveHostedRecipients(addresses)),
   resolveRecipientKeys: (addresses: string[]) => resolveRecipientKeys(addresses),
   sendClientEncryptedMail: (req: Sent) => sendClientEncryptedMail(req)
@@ -313,6 +312,67 @@ describe("hosted compose", () => {
     expect(sendClientEncryptedMail).not.toHaveBeenCalled();
   });
 
+  /** Runs change while what save started waits for the server. */
+  async function whileSaving(save: () => Promise<unknown>, change: () => void) {
+    let answer = () => {};
+    postJSON.mockImplementationOnce(() => new Promise((resolve) => { answer = () => resolve({}); }));
+    const before = postJSON.mock.calls.length;
+    let done: Promise<unknown> = Promise.resolve();
+    act(() => { done = save(); });
+    await waitFor(() => expect(postJSON.mock.calls.length).toBe(before + 1));
+    act(change);
+    await act(async () => { answer(); await done; });
+  }
+
+  // The fields are locked meanwhile; if one changes all the same, nothing hidden may show.
+  it("leaves alone what changed while the split's draft was saved", async () => {
+    keyless.add("out@far.test").add("out2@far.test");
+    const emails = (r: Awaited<ReturnType<typeof compose>>) => [r.current.composeTo, r.current.composeCc, r.current.composeBcc].map((f) => [...f.tokens.map((t) => t.email), ...(f.draft ? [`draft ${f.draft}`] : [])]);
+    const during = async (result: Awaited<ReturnType<typeof compose>>, change: () => void) => {
+      await whileSaving(() => result.current.splitCompose(), change);
+      expect(result.current.composeError).toBe("");
+    };
+    // A single Bcc moves into To only while nobody else is there.
+    const hidden = await compose({ to: ["out@far.test"], bcc: ["bob@example.com"], sign: false });
+    await during(hidden, () => hidden.current.setComposeTo(field("out@far.test", "new@example.com")));
+    expect(emails(hidden)).toEqual([["new@example.com"], [], ["bob@example.com"]]);
+    cleanup();
+    const cc = await compose({ to: ["out@far.test"], cc: ["bob@example.com"], sign: false });
+    await during(cc, () => { cc.current.setComposeCc(field("carol@example.com")); cc.current.setComposeBcc(field("dan@example.com")); });
+    expect(emails(cc)).toEqual([["carol@example.com"], [], ["dan@example.com"]]);
+    cleanup();
+    // Text with two addresses that isn't a chip yet: only the one that left goes.
+    const typed = await compose({ to: ["bob@example.com", "out@far.test"], sign: false });
+    await during(typed, () => typed.current.setComposeTo({ tokens: field("bob@example.com").tokens, draft: "OUT@far.test; carol@example.com" }));
+    expect(emails(typed)).toEqual([["bob@example.com", "carol@example.com"], [], []]);
+  });
+
+  it("adds nobody while the message is saved", async () => {
+    const result = await compose({ to: ["bob@example.com"] });
+    await whileSaving(() => result.current.saveComposeDraft(), () => result.current.addTokenToField("to", { email: "eve@far.test", isCustom: true }));
+    expect(result.current.composeTo.tokens.map((t) => t.email)).toEqual(["bob@example.com"]);
+  });
+
+  it("uses one form of each address in the lookup, the message and the deliveries", async () => {
+    const result = await compose({ to: ["Bob@Example.com (Bob)"], cc: ['"carol"@example.com'] });
+    act(() => result.current.setComposeBcc({ tokens: [], draft: "Dan <dan@B\u00dcCHER.test>" }));
+    await act(() => result.current.sendComposeEmail());
+    expect(result.current.composeError).toBe("");
+    expect(sent()).toMatchObject({ to: ["Bob@example.com"], cc: ["carol@example.com"], bcc: ["dan@xn--bcher-kva.test"] });
+    expect(sent().deliveries.map((d) => d.recipients)).toEqual([["Bob@example.com", "carol@example.com"], ["dan@xn--bcher-kva.test"]]);
+    expect(resolveHostedRecipients).toHaveBeenLastCalledWith(["Bob@example.com", "carol@example.com", "dan@xn--bcher-kva.test"]);
+  });
+
+  it("drops what Send said about typed text once that text changes", async () => {
+    keyless.add("out@far.test");
+    const result = await compose({ to: ["bob@example.com"] });
+    act(() => result.current.setComposeCc({ tokens: [], draft: "out@far.test" }));
+    await act(() => result.current.sendComposeEmail());
+    expect(result.current.composeCopies?.readable).toEqual(["out@far.test"]);
+    act(() => result.current.setComposeCc({ tokens: [], draft: "carol@example.com" }));
+    expect(result.current.composeCopies).toMatchObject({ encrypted: ["bob@example.com"], readable: [] });
+  });
+
   it("changes nothing when the draft can't be saved, and offers no split that would leave a To empty", async () => {
     keyless.add("out@far.test");
     const failing = await compose({ to: ["bob@example.com", "out@far.test"], sign: false });
@@ -338,6 +398,8 @@ describe("hosted compose", () => {
     await act(() => result.current.sendComposeEmail());
     expect(sent().deliveries.map((d) => d.recipients)).toEqual([["bob@example.com"]]);
     expect(createSealedPickup).toHaveBeenCalledTimes(1);
+    // The server carries that link and its key, so the Sent copy says so.
+    expect(buildEncryptedSentCopy.mock.calls[0][6]).toEqual({ encrypted: ["bob@example.com"], readable: ["out@far.test"] });
     const notice = postJSON.mock.calls[0][1];
     expect(notice.to).toBe("out@far.test");
     expect(notice.body).not.toContain("cannot read it");

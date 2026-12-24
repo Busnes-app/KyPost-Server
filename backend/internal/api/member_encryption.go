@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,9 +12,12 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/outboundscan"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -63,7 +67,10 @@ func (s *Server) requireMemberEncryption(ctx context.Context, caller AuthContext
 	}
 	mode, _ := config.InternalEncryption() // enforce beside an error
 	if mode == config.EncryptionReport {
-		s.reportMemberEncryption(ctx, caller, path, deliveries)
+		// Once for each message, where every one passes; its route stays quiet.
+		if path == outboxPath {
+			s.reportMemberEncryption(ctx, deliveries)
+		}
 		return nil
 	}
 	refused, counts, err := s.memberEncryption(ctx, caller.UserID, deliveries)
@@ -72,8 +79,10 @@ func (s *Server) requireMemberEncryption(ctx context.Context, caller AuthContext
 		s.countMemberEncryption(path, mode, "keys_unreadable", 1)
 		return fmt.Errorf("%w: %w", errMemberKeys, err)
 	}
-	for reason, n := range counts {
-		s.countMemberEncryption(path, mode, reason, n)
+	if len(refused.recipients) > 0 || path == outboxPath { // what passes counts once, there
+		for reason, n := range counts {
+			s.countMemberEncryption(path, mode, reason, n)
+		}
 	}
 	if len(refused.recipients) == 0 {
 		return nil
@@ -112,16 +121,38 @@ func (s *Server) DeliverySealed(ctx context.Context, d mailbox.OutboundDelivery)
 	return err == nil, err
 }
 
+// SendRule is DeliverySealed for an outbox worker in a process without an api server: the same
+// reading, with only what it needs. The account stores it opens are closed with each answer.
+func SendRule(logger *logging.Logger, accounts *users.Store, global *state.Store, db *sql.DB, configDir, stateDir string) func(context.Context, mailbox.OutboundDelivery) (bool, error) {
+	domains, life := sso.NewNativeDomainStore(configDir), sso.NewLifecycleStore(configDir)
+	perAccount, perAddress := newKeyedLimiter(5, 5.0/60), newKeyedLimiter(1, 1.0/60)
+	return func(ctx context.Context, d mailbox.OutboundDelivery) (bool, error) {
+		s := &Server{logger: logger, users: accounts, globalStore: global, tenancy: db, configDir: configDir, stateDir: stateDir,
+			nativeDomains: domains, ssoLifecycle: life, keyErrorLogAccount: perAccount, keyErrorLog: perAddress,
+			userStores: map[string]*state.Store{}, userLastSeen: map[string]time.Time{}}
+		defer func() {
+			for _, st := range s.userStores {
+				_ = st.Close()
+			}
+		}()
+		return s.DeliverySealed(ctx, d)
+	}
+}
+
 // encryptionReportWait is the longest a send waits to be counted under report, and
-// maxEncryptionReports how many may still be reading; past either it goes out untold.
+// maxEncryptionReports how many may still be reading; past either it goes out untold. Few,
+// so that a slow database keeps its connections for the mail itself.
 var encryptionReportWait = time.Second
 
-const maxEncryptionReports = 16
+const maxEncryptionReports = 3
+
+// outboxPath names NativeOutbound.queue in the log.
+const outboxPath = "outbox"
 
 // reportMemberEncryption counts what enforce would refuse. It never changes or stops a send,
 // and holds it up for encryptionReportWait at most. The names that enforce would take out of
 // To and Cc don't count.
-func (s *Server) reportMemberEncryption(ctx context.Context, caller AuthContext, path string, deliveries []mailbox.OutboundDelivery) {
+func (s *Server) reportMemberEncryption(ctx context.Context, deliveries []mailbox.OutboundDelivery) {
 	recipients := 0
 	named := make([]mailbox.OutboundDelivery, 0, len(deliveries))
 	for _, d := range deliveries {
@@ -133,7 +164,7 @@ func (s *Server) reportMemberEncryption(ctx context.Context, caller AuthContext,
 	}
 	if s.encryptionReports.Add(1) > maxEncryptionReports {
 		s.encryptionReports.Add(-1)
-		s.countMemberEncryption(path, config.EncryptionReport, "not_told", recipients)
+		s.countMemberEncryption(outboxPath, config.EncryptionReport, "not_told", recipients)
 		return
 	}
 	type finding struct {
@@ -141,24 +172,25 @@ func (s *Server) reportMemberEncryption(ctx context.Context, caller AuthContext,
 		err    error
 	}
 	found := make(chan finding, 1)
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), encryptionReportWait)
+	// Canceled, not timed out: a reading given up here is no fault for the monitor.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 	go func() {
 		defer s.encryptionReports.Add(-1)
-		_, counts, err := s.memberEncryption(ctx, caller.UserID, named)
+		_, counts, err := s.memberEncryption(ctx, "", named)
 		found <- finding{counts, err}
 	}()
 	select {
 	case f := <-found:
 		if f.err != nil {
-			s.recipientKeysFailed(caller.UserID, f.err)
+			s.recipientKeysFailed("", f.err)
 			f.counts = map[string]int{"keys_unreadable": 1}
 		}
 		for reason, n := range f.counts {
-			s.countMemberEncryption(path, config.EncryptionReport, reason, n)
+			s.countMemberEncryption(outboxPath, config.EncryptionReport, reason, n)
 		}
-	case <-ctx.Done():
-		s.countMemberEncryption(path, config.EncryptionReport, "not_told", recipients)
+	case <-time.After(encryptionReportWait):
+		s.countMemberEncryption(outboxPath, config.EncryptionReport, "not_told", recipients)
 	}
 }
 

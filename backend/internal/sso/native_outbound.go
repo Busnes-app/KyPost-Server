@@ -643,12 +643,16 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 	if sequence < 0 || sequence >= len(stored.Deliveries) {
 		return NativeOutboundResult{}, mailbox.ErrOutbound
 	}
+	// Read before the fences below, since it takes its own; it counts only once they let the
+	// delivery go. A held, paused or stale job is theirs to decide.
+	var unsealed error
 	if s.Sealed != nil && !stored.ServerWritten() {
-		switch sealed, err := s.Sealed(ctx, stored.Deliveries[sequence]); {
-		case err != nil:
-			return NativeOutboundResult{}, errNativeOutboundKeys
-		case !sealed:
-			return NativeOutboundResult{}, ErrNativeOutboundUnsealed
+		sealed, err := s.Sealed(ctx, stored.Deliveries[sequence])
+		noteKeys(mailboxID, id, sequence, err != nil, s.now())
+		if err != nil {
+			unsealed = errNativeOutboundKeys
+		} else if !sealed {
+			unsealed = ErrNativeOutboundUnsealed
 		}
 	}
 	if err := s.checkSafety(ctx, mailboxID, id, stored, stored.Deliveries[sequence].Recipients, true); err != nil {
@@ -708,6 +712,9 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 			}
 		}
 		return s.withJobAuthority(ctx, u, a, x, d, relay, job, unproven, func(ctx context.Context) error {
+			if unsealed != nil {
+				return unsealed
+			}
 			var recipients []string
 			for _, delivery := range job.Deliveries {
 				recipients = append(recipients, delivery.Recipients...)
@@ -1051,7 +1058,7 @@ func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id str
 		}
 		result, submitErr := s.Submit(recoverCtx, mailboxID, id, status.Sequence)
 		unread := errors.Is(submitErr, errNativeOutboundKeys)
-		overdue := s.keysOverdue(ctx, mailboxID, id, status.Sequence, unread)
+		overdue := unread && s.keysOverdue(ctx, mailboxID, id, status.Sequence)
 		if errors.Is(submitErr, ErrNativeOutboundUnsealed) || overdue {
 			refused[status.Sequence] = returnedUnsealed
 			if overdue {

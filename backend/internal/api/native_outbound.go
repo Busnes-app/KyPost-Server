@@ -25,7 +25,7 @@ func (s *Server) nativeOutbound() sso.NativeOutbound {
 		a := s.sendAdmitter()
 		out.Admission = a.Admit
 		out.CheckEncryption = func(ctx context.Context, job mailbox.OutboundJob) error {
-			return s.requireMemberEncryption(ctx, AuthContext{}, "outbox", job.Deliveries)
+			return s.requireMemberEncryption(ctx, AuthContext{}, outboxPath, job.Deliveries)
 		}
 		out.Sealed = s.DeliverySealed
 	}

@@ -43,9 +43,11 @@ type RecipientFieldProps = {
   tiers?: Record<string, PGPRecipientTier>;
   /** What each recipient gets, by lower-case address; shown instead of tiers. */
   labels?: Record<string, string>;
+  /** While the message is saved or sent. */
+  disabled?: boolean;
 };
 
-export function RecipientField({ label, state, onDraftChange, onAddToken, onRemoveToken, tiers, labels }: RecipientFieldProps) {
+export function RecipientField({ label, state, onDraftChange, onAddToken, onRemoveToken, tiers, labels, disabled }: RecipientFieldProps) {
   const [dismissed, setDismissed] = useState(false);
   const [fieldError, setFieldError] = useState("");
   const justHandledRef = useRef(false);
@@ -148,6 +150,7 @@ export function RecipientField({ label, state, onDraftChange, onAddToken, onRemo
   return (
     <Combobox.Root<Chosen, true>
       multiple
+      disabled={disabled}
       items={results}
       filter={null}
       autoHighlight

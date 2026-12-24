@@ -22,6 +22,8 @@
 // Extracted from ReadPage.tsx so it can be tested directly — see
 // addressText.test.ts, whose vectors are mirrored in the other two clients.
 
+import { bareEntry } from "./mailAddress";
+
 // Splits on commas that are not inside a quoted display name, so
 // `"Smith, Bob" <bob@corp.com>` stays one recipient.
 function splitTopLevel(value: string): string[] {
@@ -49,6 +51,11 @@ function addressOfEntry(entry: string): string {
   const trimmed = entry.trim();
   if (trimmed === "") {
     return "";
+  }
+  // Without its comments and quotes, `bob@x.test (Bob)` is an address too.
+  const bare = bareEntry(trimmed);
+  if (/^[^\s@"]+@[^\s@"]+$/.test(bare)) {
+    return bare;
   }
   let candidate = trimmed;
   const close = trimmed.lastIndexOf(">");

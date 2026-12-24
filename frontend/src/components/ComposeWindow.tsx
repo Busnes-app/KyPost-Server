@@ -231,6 +231,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                   onRemoveToken={(index) => setComposeTo((prev) => ({ ...prev, tokens: prev.tokens.filter((_, i) => i !== index) }))}
                   tiers={composeRecipientTiers}
                   labels={copyLabels}
+                  disabled={composeSending || composeSavingDraft}
                 />
               </div>
               <div className="compose-field-row">
@@ -243,6 +244,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                   onRemoveToken={(index) => setComposeCc((prev) => ({ ...prev, tokens: prev.tokens.filter((_, i) => i !== index) }))}
                   tiers={composeRecipientTiers}
                   labels={copyLabels}
+                  disabled={composeSending || composeSavingDraft}
                 />
               </div>
               <div className="compose-field-row">
@@ -255,6 +257,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                   onRemoveToken={(index) => setComposeBcc((prev) => ({ ...prev, tokens: prev.tokens.filter((_, i) => i !== index) }))}
                   tiers={composeRecipientTiers}
                   labels={copyLabels}
+                  disabled={composeSending || composeSavingDraft}
                 />
               </div>
               <label className="compose-field-row">
@@ -320,7 +323,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                   Encrypt
                 </label>}
                 <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: "0.85rem" }}>
-                  <input type="checkbox" checked={composeSign} disabled={composeFromMasked === true} aria-describedby={composeFromMasked === true ? "compose-sign-masked" : undefined} onChange={(e) => {
+                  <input type="checkbox" checked={composeSign} disabled={composeFromMasked === true || composeSending || composeSavingDraft} aria-describedby={composeFromMasked === true ? "compose-sign-masked" : undefined} onChange={(e) => {
                     composeSignOverridden.current = true;
                     setComposeSign(e.target.checked);
                   }} />

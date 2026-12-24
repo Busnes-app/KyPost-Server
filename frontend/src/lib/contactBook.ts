@@ -1,3 +1,4 @@
+import { mailAddress } from "./mailAddress";
 import type { Group } from "../api/groups";
 import { openEnvelope, sealEnvelope, type CachedKek } from "../ky-ui/keyring.js";
 import { apiURL, getJSON, putJSON, postJSON } from "../api/client";
@@ -298,7 +299,7 @@ export async function savedKeys(addresses: string[]): Promise<Map<string, SavedK
   return withBook(async rows => {
     for (const address of addresses.map(a => a.trim().toLowerCase())) {
       const keys: SavedKey[] = [];
-      for (const row of rows.filter(r => r.emails?.some(e => e.value.trim().toLowerCase() === address))) {
+      for (const row of rows.filter(r => r.emails?.some(e => (mailAddress(e.value) || e.value.trim()).toLowerCase() === address))) {
         for (const [publicKey, pin, verified, version] of [
           [row.pgpKeyV6, row.pgpKeyV6Fingerprint, row.pgpKeyV6Verified, 6],
           [row.pgpKey, row.pgpKeyFingerprint, row.pgpKeyVerified, 4],
