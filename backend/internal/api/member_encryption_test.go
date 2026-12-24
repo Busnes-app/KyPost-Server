@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -712,43 +713,81 @@ func TestQueuedMailWaitsForUnreadableKeys(t *testing.T) {
 	}
 }
 
-// Report counts, and nothing else: the message stays as it was written, and reading the keys
-// doesn't hold it up.
+// Report counts, once for each message, and nothing else: the message stays as it was written,
+// and reading the keys neither holds it up nor piles up.
 func TestReportOnlyCounts(t *testing.T) {
 	fx := newRuleFixture(t)
 	t.Setenv(config.InternalEncryptionEnv, "report")
 	b, bUser := fx.equip(fx.b)
 	named := strings.Replace(fx.sealed(b, bUser.PGPPublicKeyV6), "To: "+b, "To: Team Lunch <"+b+">", 1)
-	send := func() (string, string) {
+	send := func(raw string) (string, string) {
 		t.Helper()
 		fx.logs.take()
 		before := fx.pending()
-		w := fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(b, named)}})
+		w := fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(b, raw)}})
 		job := fx.queued(w, before)
 		if job == nil {
 			t.Fatalf("%d %s", w.Code, w.Body)
 		}
 		return string(job.Deliveries[0].Raw), fx.logs.take()
 	}
-	raw, logs := send()
+	raw, logs := send(named)
 	if want := string(delivery(strings.TrimSpace(named), b).Raw); raw != want {
 		t.Error("changed under report")
 	}
 	if strings.Contains(logs, "member encryption") {
 		t.Errorf("a name in To is counted: %s", logs)
 	}
+	if _, logs := send(fx.readable(b)); strings.Count(logs, "member encryption") != 1 {
+		t.Errorf("one message, one count: %s", logs)
+	}
 	old := encryptionReportWait
 	encryptionReportWait = 50 * time.Millisecond
-	blocked := make(chan struct{})
-	keyReadHook = func(string) { <-blocked }
-	_, logs = send()
+	blocked, reads := make(chan struct{}), atomic.Int32{}
+	keyReadHook = func(string) { reads.Add(1); <-blocked }
+	for range maxEncryptionReports + 2 {
+		if _, logs = send(named); strings.Count(logs, "not_told") != 1 {
+			t.Errorf("a slow reading: %s", logs)
+		}
+	}
+	if n := reads.Load(); n != maxEncryptionReports {
+		t.Errorf("%d readings at once", n)
+	}
 	close(blocked)
 	for fx.srv.encryptionReports.Load() != 0 {
 		time.Sleep(time.Millisecond)
 	}
 	keyReadHook, encryptionReportWait = nil, old
-	if !strings.Contains(logs, "not_told") {
-		t.Errorf("a slow reading: %s", logs)
+	if n := reads.Load(); n != maxEncryptionReports {
+		t.Errorf("%d reads: a reading that was given up went on", n)
+	}
+	if err := fx.srv.recipientKeysHealth(t.Context()); err != nil {
+		t.Errorf("a slow reading is reported as a fault: %v", err)
+	}
+}
+
+// A worker without an api server asks the same rule, and keeps nothing open.
+func TestSendRuleOfAWorker(t *testing.T) {
+	fx := newRuleFixture(t)
+	b, bUser := fx.equip(fx.b)
+	s := fx.srv
+	sealed := SendRule(s.logger, s.users, s.globalStore, s.tenancy, s.configDir, s.stateDir)
+	for name, want := range map[string]struct {
+		raw, to string
+		sealed  bool
+	}{
+		"encrypted":       {fx.sealed(b, bUser.PGPPublicKeyV6), b, true},
+		"readable":        {fx.readable(b), b, false},
+		"no key":          {fx.readable(fx.from), fx.from, false},
+		"somewhere else ": {fx.readable(outsider), outsider, true},
+	} {
+		if ok, err := sealed(t.Context(), delivery(want.raw, want.to)); ok != want.sealed || err != nil {
+			t.Errorf("%s: %v %v", name, ok, err)
+		}
+	}
+	check(fx.orgFixture, vol.OpenDocument(s.userSettingsPath(fx.b.ID)).Write([]byte("maskedAddresses: {")))
+	if ok, err := sealed(t.Context(), delivery(fx.sealed(b, bUser.PGPPublicKeyV6), b)); ok || !errors.Is(err, errMemberKeys) {
+		t.Errorf("unreadable: %v %v", ok, err)
 	}
 }
 

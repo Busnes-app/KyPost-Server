@@ -352,7 +352,11 @@ func keyRead(what string) {
 // reads as one with: asker's own records are read then, and not used, so the time doesn't
 // tell which of the reasons it is. An empty asker does without that.
 func (s *Server) keyOwnerOf(ctx context.Context, asker, address string) (hosted bool, owner *users.User, err error) {
-	defer func() { s.markRecipientKeysUnread(err) }()
+	defer func() {
+		if ctx.Err() == nil { // given up by the caller, whatever the store says then
+			s.markRecipientKeysUnread(err)
+		}
+	}()
 	if s.ssoLifecycle == nil {
 		if s.multiTenant() {
 			return false, nil, errors.New("a hosted server without its address ledger")

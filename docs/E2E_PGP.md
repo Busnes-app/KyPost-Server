@@ -1453,9 +1453,9 @@ Self-hosted servers have no such rule.
   finding is one log line, `member encryption`, with the path, mode, reason and number of
   recipients (`count`), and no address. With `report` a message that would be refused is sent,
   exactly as it was written: also names in To and Cc stay, and don't count as a finding. Reading
-  the keys holds a send up for a second at most; past that the reason is `not_told`. A send
-  is checked by its route and again by the outbox, so count the lines with path `outbox`,
-  and `saved_copy` from the routes. Recipients without a key are the reason `no_key`.
+  the keys holds a send up for a second at most, for three sends at once; past either the
+  reason is `not_told`. Each message counts once, with path `outbox`; `saved_copy` comes from
+  the routes. Recipients without a key are the reason `no_key`.
 - **Clients follow the switch:** both lookup answers carry `encryptedOnly`, true while the
   server refuses. A client then offers nothing readable for a `hosted` address.
 

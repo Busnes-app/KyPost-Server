@@ -847,12 +847,12 @@ func newAPIServer(d runDeps, onConfigUpdated func(config.Config)) *api.Server {
 }
 
 // sendRule is the hosted send rule for an outbox worker that runs without, or before, the api
-// server: one that serves nothing answers it.
+// server.
 func sendRule(d runDeps) func(context.Context, mailbox.OutboundDelivery) (bool, error) {
 	if d.tenancy == nil || !d.nativeMail {
 		return nil
 	}
-	return newAPIServer(d, nil).DeliverySealed
+	return api.SendRule(d.logger, d.users, d.store, d.tenancy, d.configDir, d.stateDir)
 }
 
 // readinessDrainDelay is how long a PostgreSQL replica keeps serving after /readyz turns 503,

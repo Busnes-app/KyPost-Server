@@ -61,6 +61,9 @@ func (s *Server) internalAccounts(ctx context.Context, asker string, addresses [
 	}
 	done := map[string]bool{}
 	for _, address := range addresses {
+		if err := ctx.Err(); err != nil { // not every reading below stops by itself
+			return err
+		}
 		asked := strings.ToLower(strings.TrimSpace(address))
 		if done[asked] {
 			continue
@@ -98,6 +101,9 @@ func (s *Server) internalAccounts(ctx context.Context, asker string, addresses [
 		}
 		if !own {
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if err := visit(asked, u); err != nil {
 			return &unreadableAddress{asked, err}
