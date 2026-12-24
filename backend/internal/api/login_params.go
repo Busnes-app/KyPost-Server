@@ -50,7 +50,12 @@ func (s *Server) handleLoginParams(w http.ResponseWriter, r *http.Request) {
 	// session, and making them echo their own username back invites a caller to
 	// pass someone else's.
 	if username == "" {
-		if ac, ok, _ := s.currentUser(r); ok {
+		ac, ok, err := s.currentUser(r)
+		if err != nil { // made-up parameters would make the right password look wrong
+			writeSessionError(w, err)
+			return
+		}
+		if ok {
 			username = ac.Username
 		}
 	}

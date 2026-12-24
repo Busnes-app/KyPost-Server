@@ -693,7 +693,6 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		Platform:      platform,
 		DeviceName:    req.DeviceName,
 		AppVersion:    req.AppVersion,
-		UserAgent:     r.UserAgent(),
 		UserID:        user.ID,
 		Transport:     transport,
 		SecretHash:    secretHash,

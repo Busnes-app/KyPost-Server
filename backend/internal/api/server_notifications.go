@@ -731,6 +731,10 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 		return
 	}
 	u, err := s.users.Get(ownerID)
+	if err != nil && !errors.Is(err, users.ErrNotFound) {
+		writeUnavailable(w)
+		return
+	}
 	if err != nil || !u.Active || store.SubscriberID() != subscriberID {
 		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
 		return

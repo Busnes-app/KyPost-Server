@@ -1732,6 +1732,10 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 		}
 	}
 
+	// Only a missing account ends its sessions. One that can't be read now says nothing.
+	if uErr != nil && !errors.Is(uErr, users.ErrNotFound) {
+		return AuthContext{}, false, uErr
+	}
 	// An SSO session lives only as long as the link and the trust settings it
 	// was minted under.
 	ssoStale := sess.SSO.Subject != "" && (u.SSOSub != sess.SSO.Subject || sess.SSOEpoch != epoch)

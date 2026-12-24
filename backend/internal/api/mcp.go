@@ -176,6 +176,11 @@ func (s *Server) withMCPAuth(next http.Handler) http.Handler {
 		var standing error
 		if secretOK {
 			user, userErr = s.users.Get(tok.UserID)
+			if userErr != nil && !errors.Is(userErr, users.ErrNotFound) {
+				s.mcpLockout.cancelAttempt(strike)
+				writeUnavailable(w)
+				return
+			}
 			if userErr == nil {
 				temporary, standing = s.accountStanding(user, false, s.orgServe(ctx, user.OrgID), s.requireAccountRestoreReleased(user))
 			}
