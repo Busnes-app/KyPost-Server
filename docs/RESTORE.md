@@ -74,7 +74,7 @@ This resolver also sees IMAP, SMTP and WKD lookups. Verify container DNS with
   KyRecovery token under a distinct derivation label. Never replace this key.
 - Install-wide and per-user state.db snapshots including committed WAL rows,
   address books and other persistent state. Native-device secrets are in the
-  per-user databases. Capsules retain historical device/subscription evidence, but native restore revokes those registrations before publication. Pending encrypted pickup messages are included.
+  per-user databases. Capsules retain historical device/subscription evidence, but restore revokes those of every native mailbox and of every account that signs in through KyIdentity before publication; a local account keeps them. Pending encrypted pickup messages are included.
 - Scheduled mail (install-wide state.db, sealed under `SECRET_DIR/scheduled-send.key`;
   without that key it cannot be opened). Restore returns every waiting message to
   Drafts with the reason "restored from a backup" and marks interrupted ones
@@ -344,7 +344,13 @@ Do not prune while a restore reads the repository.
    browser push registrations and rotates the subscriber ID. Old device secrets,
    push-MFA approvers, enrollment acknowledgements and outstanding pairing tokens
    do not regain authority. Mail, pull-notification history and opaque wrapped
-   keys remain retained. After the account/device fence, remove each native CardDAV app-password hash; failure leaves staging held and unpublished. Legacy IMAP registrations and CardDAV credentials are unchanged.
+   keys remain retained. After the account/device fence, remove each native CardDAV app-password hash; failure leaves staging held and unpublished. The same goes for
+   every account that signs in through KyIdentity and has no native mailbox, on every
+   install: its devices, browser subscriptions, pairing tokens and CardDAV app password
+   are removed, also from a `state.json` that a server from before `state.db` left. The
+   install's own `state.json` loses them only if the administrator who would inherit it signs
+   in through KyIdentity. Those of a local account are unchanged. An account whose KyIdentity link was revoked, for example by
+   a change of identity provider, counts as local if it has a password of its own.
    After historical ownership and credential cleanup, restore atomically raises each published native subject’s existing directory ID-token cutoff to at least the current server time plus 31 seconds. This includes the accepted 30-second future clock skew; higher cutoffs and legacy directory entries remain unchanged. Earlier browser/device tokens are refused before grants. Wait for the cutoff interval to pass and obtain a new provider token after future recovery qualification. This does not prove fresh primary authentication or revoke local passwords/MFA recovery material. Missing authority or persistence failure keeps staging held and unpublished.
    Restore also rotates a separate mailbox reference generation, in every
    primary and extra mailbox, preserving the immutable encryption namespace. Native HTTP/notification references include
@@ -528,8 +534,10 @@ stages for inspection; deleting directories by prefix can erase mailbox data.
 Rollback keeps services stopped and retains the original volumes and failed
 staging; use a compatible binary, not an older writer that discards ownership.
 
-Native restore always revokes its historical device pairings. If compromise prompted
-recovery, also revoke affected legacy-account devices through Security, revoke old KyRecovery tokens at KyRecovery and pair again to the
+Restore always revokes the device pairings and CardDAV app passwords of native mailboxes
+and of accounts that sign in through KyIdentity: those people pair their phones and set up
+calendar and contacts apps again. If compromise prompted
+recovery, also revoke affected local-account devices through Security, revoke old KyRecovery tokens at KyRecovery and pair again to the
 same key. For a file-backed pairing secret, stop services and remove
 `/kypost/private/pairing.key` to generate a replacement on the next start; an explicit
 PAIRING_SECRET must instead be rotated in `.env`. Rotate externally issued relay

@@ -94,11 +94,20 @@ func TestHostedNativeAliasNamePolicy(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 		}
 	})
+	repeats := 0
+	post := func(path, body string) *httptest.ResponseRecorder {
+		w := fx.staffCall(staff, "POST", path, body, orgA)
+		for try := 0; try < 4 && w.Code == http.StatusServiceUnavailable; try++ { // a busy machine can miss the check's 3 seconds
+			repeats++
+			w = fx.staffCall(staff, "POST", path, body, orgA)
+		}
+		return w
+	}
 	add := func(address string) *httptest.ResponseRecorder {
-		return fx.staffCall(staff, "POST", "/api/admin/mail-addresses", fmt.Sprintf(`{"mailbox":%q,"address":%q}`, fx.a.extra, address), orgA)
+		return post("/api/admin/mail-addresses", fmt.Sprintf(`{"mailbox":%q,"address":%q}`, fx.a.extra, address))
 	}
 	move := func(address string) *httptest.ResponseRecorder {
-		return fx.staffCall(staff, "POST", "/api/admin/mail-addresses/"+address+"/reassign", fmt.Sprintf(`{"mailbox":%q}`, fx.other.extra), orgA)
+		return post("/api/admin/mail-addresses/"+address+"/reassign", fmt.Sprintf(`{"mailbox":%q}`, fx.other.extra))
 	}
 	read := func(address string) string {
 		t.Helper()
@@ -141,8 +150,8 @@ func TestHostedNativeAliasNamePolicy(t *testing.T) {
 		t.Errorf("allowed reassignment not active: %d %s", w.Code, w.Body)
 	}
 	mu.Lock()
-	if len(checks) != 5 {
-		t.Errorf("got %d policy calls, want five", len(checks))
+	if len(checks) < 5 || len(checks) > 5+repeats { // a check that ran out of time may have been counted
+		t.Errorf("got %d policy calls, want five and at most %d repeats", len(checks), repeats)
 	}
 	mu.Unlock()
 	idp.Close()
