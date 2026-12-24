@@ -362,6 +362,8 @@ func (s *Server) receiveDirectoryEvent(w http.ResponseWriter, r *http.Request, b
 		// unfinished work), and a burst is acknowledged at once, its provisioning left to the worker.
 		var err error
 		switch {
+		case sso.RequireNativeRestoreReleased(s.stateDir) != nil:
+			err = errProvisioningDeferred // the worker does it after the release, and says so once
 		case !s.multiTenant():
 			err = s.reconcileNativeSubject(r.Context(), settings.IssuerURL, u.ID)
 		case syncStatus == sso.DirectoryAlreadyApplied:
