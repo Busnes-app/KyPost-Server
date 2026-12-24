@@ -48,16 +48,22 @@ func qrTwin(t *testing.T, srv *Server, userID string, p phone, id string) phone 
 
 // A two-step reset ends every sign-in, and KyIdentity tells it twice: with the person's update
 // and with a logout. In whichever order they come, once or again, the phones are asked to sign
-// in again, also one that was switched off all the time. If the person is disabled or deleted
-// afterwards, every one of them hears that it was revoked (erased: TestTwoStepResetThenErased).
+// in again, also one that was switched off all the time. If the person is disabled or deleted, or
+// that sign-in revoked, afterwards, every one of them hears that it was revoked (erased:
+// TestTwoStepResetThenErased).
 func TestTwoStepResetAsksPhonesToSignInAgain(t *testing.T) {
 	reset, logout := "reset", "logout"
-	gone := map[string]func(*testing.T, *Server, int){
-		"disabled": func(t *testing.T, srv *Server, revision int) {
+	gone := map[string]func(*testing.T, *Server, *ssotest.IdP, int){
+		"disabled": func(t *testing.T, srv *Server, _ *ssotest.IdP, revision int) {
 			directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.updated", "off", revision, orgUser("alice", orgA, false)))
 		},
-		"deleted": func(t *testing.T, srv *Server, revision int) {
+		"deleted": func(t *testing.T, srv *Server, _ *ssotest.IdP, revision int) {
 			directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.deleted", "gone", revision, orgUser("alice", orgA, false)))
+		},
+		"sign-in revoked": func(t *testing.T, srv *Server, idp *ssotest.IdP, _ int) {
+			if code := backchannelLogout(t, srv, idp, "alice", "sid-phone", orgA, ""); code != http.StatusOK {
+				t.Fatalf("logout without a reason: %d", code)
+			}
 		},
 	}
 	for _, order := range [][]string{{reset}, {logout}, {reset, logout}, {logout, reset}, {reset, reset, logout, logout}, {logout, logout, reset, reset}} {
@@ -92,7 +98,7 @@ func TestTwoStepResetAsksPhonesToSignInAgain(t *testing.T) {
 						t.Fatal("agent tokens left", tokens, err)
 					}
 				}
-				end(t, srv, revision+1)
+				end(t, srv, idp, revision+1)
 				for name, p := range map[string]phone{"signed in": asks, "switched off": off, "QR-paired": paired} {
 					expectPhone(t, other, name+" once "+after, p, http.StatusUnauthorized, "device_revoked")
 				}
