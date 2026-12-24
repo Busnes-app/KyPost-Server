@@ -27,6 +27,8 @@ SELECT v.nsp, v.rel, v.class,
            'MBX(', '(SELECT v.mailbox_id FROM kypost_rls.verified_mailbox_cap() AS v) = (')
 FROM (VALUES
     ('kypost_catalog', 'stores', 'select', NULL),
+    ('kypost_catalog', 'devices', 'select', NULL),
+    ('kypost_catalog', 'devices_unlisted', 'select', NULL),
 
     ('kypost_volumes', 'accounts', 'rls', 'USR(id)'),
     ('kypost_volumes', 'documents', 'rls', 'USR(owner)'),

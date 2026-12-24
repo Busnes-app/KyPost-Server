@@ -344,7 +344,7 @@ it("reimports an exported book larger than 10 MiB across chunk boundaries", asyn
   expect(file.size).toBeGreaterThan(10 * 1024 * 1024);
   expect(await importBook(file)).toMatchObject({ imported: rows.length, skipped: 0 });
   expect((await listContacts())[rows.length - 1].notes).toBe(notes);
-});
+}, 120_000); // 11 MiB written, read and encrypted: seconds, or minutes on a busy machine
 
 it("keeps a split end marker and a final card without a newline", async () => {
   const first = "BEGIN:VCARD\r\nFN:First\r\nNOTE:";

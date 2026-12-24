@@ -27,7 +27,8 @@ import (
 // A caller who skips the page and posts straight to the endpoints gets nowhere
 // new, because every endpoint that matters still re-verifies for itself.
 //
-// It records one thing: Session.SteppedUpAt, the time of the last success.
+// It records Session.SteppedUpAt, the time of the last success, and what the account's sign-in
+// was before it (Session.StepUpProof), so a password change or any revocation ends it.
 // stepUpFresh reads it for exactly two decisions:
 //   - KyDrive guest links (docs/KYDRIVE.md "Guest links"): a step-up within the
 //     last 10 minutes before a send that makes links for people outside the
@@ -55,12 +56,21 @@ func (s *Server) handleAuthStepUp(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
+	proof, err := s.stampProof(r.Context(), ac.UserID)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	// An SSO session has no password to re-enter; it proves presence to
 	// KySignOn instead, and KySignOn applies its own second factor.
-	if sess, token, ok := s.sessionOf(r); ok && sess.SSOKySignOn {
-		if s.confirmSSOStepUp(w, r, token) {
-			s.recordStepUp(token)
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	sess, token, signedIn, err := s.readSession(r)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	if signedIn && sess.SSOKySignOn {
+		if s.confirmSSOStepUp(w, r, ac.UserID, token) {
+			s.finishStepUp(w, token, proof)
 		}
 		return
 	}
@@ -106,22 +116,26 @@ func (s *Server) handleAuthStepUp(w http.ResponseWriter, r *http.Request) {
 	// wrong password here deny the owner their own TOTP.
 	s.passwordChangeLockout.recordSuccess(s.stepUpLockoutKey(ac.UserID, r))
 	s.mfaLockout.recordSuccess(ac.UserID)
-	if _, token, ok := s.sessionOf(r); ok {
-		s.recordStepUp(token)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	s.finishStepUp(w, token, proof)
 }
 
-// recordStepUp stamps the session with the time it last proved itself here.
-func (s *Server) recordStepUp(token string) {
+// finishStepUp stamps the session with the time it last proved itself here, and with proof,
+// read before it did: a revocation since then ends the step-up, though not the session. A
+// request without a session (token "") has nothing to stamp.
+func (s *Server) finishStepUp(w http.ResponseWriter, token string, proof proofStamp) {
 	ctx, cancel := sharedContext()
 	defer cancel()
-	if _, err := s.changeSession(ctx, token, func(sess *Session) bool {
-		sess.SteppedUpAt = time.Now()
-		return true
-	}); err != nil {
-		s.logger.Error("step-up could not be recorded on the session", "error", err.Error())
+	if token != "" {
+		if _, err := s.changeSession(ctx, token, func(sess *Session) bool {
+			sess.SteppedUpAt, sess.StepUpProof = time.Now(), proof
+			return true
+		}); err != nil {
+			s.logger.Error("step-up could not be recorded on the session", "error", err.Error())
+			writeUnavailable(w)
+			return
+		}
 	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // stepUpClockSkew is how far ahead of this replica's clock a stamp may be: the
@@ -129,15 +143,19 @@ func (s *Server) recordStepUp(token string) {
 const stepUpClockSkew = 30 * time.Second
 
 // stepUpFresh reports whether this request's session stepped up within the
-// last d. A request without a session (a paired device) never has. A stamp
-// more than stepUpClockSkew in the future is not fresh.
-func (s *Server) stepUpFresh(r *http.Request, d time.Duration) bool {
-	sess, _, ok := s.sessionOf(r)
-	if !ok || sess.SteppedUpAt.IsZero() {
-		return false
+// last d and its account's sign-in is unchanged since. A request without a session (a paired device) never has. A stamp
+// more than stepUpClockSkew in the future is not fresh. On an error nothing is known: answer
+// 503, not that the person has to confirm again.
+func (s *Server) stepUpFresh(r *http.Request, d time.Duration) (bool, error) {
+	sess, _, ok, err := s.readSession(r)
+	if err != nil || !ok || sess.SteppedUpAt.IsZero() {
+		return false, err
 	}
 	age := time.Since(sess.SteppedUpAt)
-	return age >= -stepUpClockSkew && age <= d
+	if age < -stepUpClockSkew || age > d {
+		return false, nil
+	}
+	return s.proofStands(r.Context(), sess.UserID, sess.StepUpProof)
 }
 
 // confirmSecondFactor verifies a TOTP code, or a one-time recovery code in its

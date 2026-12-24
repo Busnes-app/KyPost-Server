@@ -683,6 +683,7 @@ func startBackgroundSweepers(ctx context.Context, srv *api.Server, d runDeps) (w
 		srv.StartMFAChallengeSweeper,
 		srv.StartPoWSweeper,
 		srv.StartUserStoreSweeper,
+		srv.StartDeviceTracker,
 		srv.StartConfigFollower,
 	}...)
 	elected := elect(ctx, d, worker.RoleAPISweepers, func(owned context.Context) {
