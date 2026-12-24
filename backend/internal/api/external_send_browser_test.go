@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
@@ -42,6 +44,11 @@ func TestExternalSendBrowserProof(t *testing.T) {
 	if err := tenancy.ApplyOrg(context.Background(), db, listed(orgA, "active", 100), time.Now(), tenancy.ExternalSend{State: "none"}); err != nil {
 		t.Fatal(err)
 	}
+	// Hosted compose signs what it sends readable, so the account needs its own key.
+	const password = "browser-proof-passphrase"
+	id := must1(pgpmailtest.GenerateIdentity("one", "one@example.test"))
+	info := must1(pgpmail.InspectPublicKey(id.ArmoredPublicKey))
+	must1(s.users.SetPGPIdentityClientProtected(u.ID, info.Fingerprint, info.KeyID, info.ArmoredPublicKey, wrapForBrowser(t, must1(id.ExportArmoredPrivateKey()), password), "generated", "now", nil))
 	auth := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
 	authRequestAs(s, auth, u.ID)
 	cookie, err := auth.Cookie("kypost_session")
@@ -51,7 +58,7 @@ func TestExternalSendBrowserProof(t *testing.T) {
 	server := httptest.NewServer(s.routes())
 	defer server.Close()
 	s.serverBaseURL = server.URL
-	input := struct{ URL, Session, CSRF, Shots string }{URL: server.URL, Session: cookie.Value, CSRF: auth.Header.Get("X-CSRF-Token"), Shots: os.Getenv("KYPOST_PAYMENT_SHOTS")}
+	input := struct{ URL, Session, CSRF, Password, Shots string }{Password: password, URL: server.URL, Session: cookie.Value, CSRF: auth.Header.Get("X-CSRF-Token"), Shots: os.Getenv("KYPOST_PAYMENT_SHOTS")}
 	raw, err := json.Marshal(input)
 	if err != nil {
 		t.Fatal(err)

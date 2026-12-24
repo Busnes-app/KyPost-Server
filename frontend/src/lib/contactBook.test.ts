@@ -1,11 +1,12 @@
 // @vitest-environment node
+import * as openpgp from "openpgp";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { confirmContactPGPKey, createContact, listContacts, searchContacts, updateContact, deleteContact, uploadContactPhoto, type Contact } from "../api/contacts";
 import { createGroup, deleteGroup, listGroups } from "../api/groups";
 import { lock, unlockWithArmoredKey } from "./keyVault";
 import { getPGPMessagePayload, checkPGPRecipients, resolveRecipientKeys } from "../api/pgp";
 import { exportBook, importBook } from "./contactFiles";
-import { setContactSession, openPhoto, localSigners, withBook, migrateWithoutMissingPhotos } from "./contactBook";
+import { savedKeys, setContactSession, openPhoto, localSigners, withBook, migrateWithoutMissingPhotos } from "./contactBook";
 import { wasmEngine } from "./pgpEngineWasm";
 import type { CachedKek } from "../ky-ui/keyring.js";
 
@@ -259,6 +260,49 @@ it("selects confirmed v6 or v4 according to signing material, including a v6-onl
   } finally {
     lock();
   }
+});
+
+it("still reports a confirmed key that is damaged or not the confirmed one, as unusable", async () => {
+  const email = "person@example.test";
+  const { armoredPublicKey } = await wasmEngine.generate([{ name: input.fn, email }], "v4");
+  snapshot.legacy = [{ ...input, uid: "one", createdAt: "", updatedAt: "", rev: 1, pgpKey: armoredPublicKey }];
+  const [row] = await listContacts();
+  const pin = row.pgpKeyFingerprint!;
+  const saved = async () => (await savedKeys([email])).get(email);
+  expect(await saved()).toMatchObject([{ fingerprint: pin, confirmed: false, encrypts: true }]);
+  await confirmContactPGPKey(row.uid, pin, { ssoSession: true, accountPassword: "" });
+  expect(await saved()).toMatchObject([{ fingerprint: pin, confirmed: true, encrypts: true }]);
+  // Stored contacts are checked when written, so the damage is made here.
+  const inspect = vi.spyOn(wasmEngine, "inspect").mockRejectedValue(new Error("damaged"));
+  expect(await saved()).toMatchObject([{ fingerprint: pin, confirmed: true, encrypts: false }]);
+  inspect.mockRestore();
+  await withBook(rows => { rows[0].pgpKeyFingerprint = "0000"; });
+  expect(await saved()).toMatchObject([{ confirmed: true, encrypts: false }]);
+});
+
+it("tells a saved key that was revoked from one that expired", async () => {
+  const email = "person@example.test";
+  const saved = async (pgpKey: string) => {
+    setContactSession({ scope, load: async () => key });
+    snapshot = { revision: 0, book: null, org: scope.orgId, subject: scope.userId,
+      legacy: [{ ...input, uid: "one", createdAt: "", updatedAt: "", rev: 1, pgpKey }] };
+    return (await savedKeys([email])).get(email);
+  };
+  const userIDs = [{ name: input.fn, email }];
+  const { privateKey, publicKey } = await openpgp.generateKey({ userIDs, format: "object" });
+  const fingerprint = publicKey.getFingerprint().toUpperCase();
+  expect(await saved(publicKey.armor())).toMatchObject([{ fingerprint, encrypts: true, revoked: [] }]);
+  const whole = await openpgp.revokeKey({ key: privateKey, format: "object" });
+  expect(await saved(whole.publicKey.armor())).toMatchObject([{ fingerprint, encrypts: false, revoked: [fingerprint] }]);
+  // Found however the contact's address is written.
+  for (const value of ["person@example.test (Person)", '"Person"@EXAMPLE.test']) {
+    setContactSession({ scope, load: async () => key });
+    snapshot = { revision: 0, book: null, org: scope.orgId, subject: scope.userId,
+      legacy: [{ ...input, emails: [{ value }], uid: "one", createdAt: "", updatedAt: "", rev: 1, pgpKey: publicKey.armor() }] };
+    expect((await savedKeys([email])).get(email)).toMatchObject([{ fingerprint }]);
+  }
+  const old = await openpgp.generateKey({ userIDs, format: "object", date: new Date(Date.now() - 86_400_000), keyExpirationTime: 60 });
+  expect(await saved(old.publicKey.armor())).toMatchObject([{ encrypts: false, revoked: [] }]);
 });
 
 it.each([
