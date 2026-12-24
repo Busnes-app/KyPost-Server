@@ -20,6 +20,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/syncauth"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -939,5 +940,61 @@ func TestSyncWebhookHeldSharedPairingLockAnswers503WithRetryAfter(t *testing.T) 
 				t.Fatalf("subscriber id did not rotate after retry: before=%q after=%q err=%v", subBefore, subAfterRetry, err)
 			}
 		})
+	}
+}
+
+// PostgreSQL's own lock_timeout can end the wait for the pairing lock before the event's
+// budget does. The event then still stops: it revokes nothing without the lock.
+func TestBoundedRevocationNeedsThePairingLock(t *testing.T) {
+	dbbackend.LockTimeoutForTest(t, 100*time.Millisecond)
+	srv := newDirectoryTestServer(t)
+	srv.UseSharedState(srv.globalStore)
+	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "seed", 1, scimUser("sub-lock", "lock", true))); got != "applied" {
+		t.Fatal(got)
+	}
+	u, err := srv.users.GetBySSOSubIssuer(srv.ssoStore.Load().IssuerURL, "sub-lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	if err := srv.putSharedSession(ctx, "tok", Session{UserID: u.ID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	release, err := srv.shared.Hold(ctx, "pairing:"+u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	start := time.Now()
+	if err := srv.revokeUserCredentialsContext(vol.WithLockDeadline(ctx, start.Add(500*time.Millisecond)), u, "", false); !errors.Is(err, state.ErrFenceWait) {
+		t.Errorf("without the lock: %v", err)
+	}
+	if d := time.Since(start); d < 400*time.Millisecond {
+		t.Errorf("gave up after %s, the event has 500 ms", d)
+	}
+	if _, present, err := srv.lookupSession(ctx, "tok"); err != nil || !present {
+		t.Errorf("revoked without the lock: %v %v", present, err)
+	}
+}
+
+// A replica whose database refuses the time limits is not ready.
+func TestReadyzWithRefusedLimits(t *testing.T) {
+	dbbackend.NoLimitsForTest(t)
+	srv := newDirectoryTestServer(t)
+	ready := func() int {
+		srv.ready.checked = time.Time{}
+		w := httptest.NewRecorder()
+		srv.routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		return w.Code
+	}
+	if got := ready(); got != http.StatusOK {
+		t.Fatal("before the limits are asked for:", got)
+	}
+	defer dbbackend.EndLimits()
+	if err := dbbackend.LimitSessions(t.Context()); !errors.Is(err, pgdialect.ErrLimits) {
+		t.Fatal(err)
+	}
+	if got := ready(); got != http.StatusServiceUnavailable {
+		t.Fatal("with every connection refused:", got)
 	}
 }

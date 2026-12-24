@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
 // checkIncomingKeyHolds: every hold is its own. A key change fails while any hold is
@@ -120,4 +121,39 @@ func TestHostedIncomingKeyHoldBudget(t *testing.T) {
 		t.Fatal("released hold did not free its slot:", err)
 	}
 	again()
+}
+
+// A key change that takes its time: the hold waits as long as its caller, not the pool's own
+// lock_timeout, and says that the wait ran out.
+func TestIncomingKeyHoldWaitsAsLongAsItsCaller(t *testing.T) {
+	dbbackend.FreshDatabaseForTest(t)
+	dbbackend.LockTimeoutForTest(t, 50*time.Millisecond)
+	a, _, _ := accountStores(t)
+	u, err := a.CreateSSOUserIssuer("https://issuer.example", "one", RoleUser, "one", "", "", "org-customer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	conn, err := a.accounts.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock(`+holdKey+`)`, a.holdName(u.ID)); err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, _, err := a.HoldIncomingKey(short, u.ID); !errors.Is(err, state.ErrFenceWait) {
+		t.Errorf("a wait that ran out: %v", err)
+	}
+	if d := time.Since(start); d < 350*time.Millisecond {
+		t.Errorf("gave up after %s, the caller has 400 ms", d)
+	}
+	time.AfterFunc(600*time.Millisecond, func() { discard(conn) })
+	_, release, err := a.HoldIncomingKey(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("a caller without a deadline: %v", err)
+	}
+	release()
 }
