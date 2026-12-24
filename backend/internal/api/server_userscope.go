@@ -1244,11 +1244,11 @@ type deviceEnding int
 const (
 	// The person lost their access: every device is revoked, and its app erases its data.
 	accessEnded deviceEnding = iota
-	// A password or second factor was changed or reset; the person stays. A signed-in device
-	// is revoked; a QR-paired one gets a plain 401, on which no app erases.
+	// A password or second factor was changed or reset; the person stays. Their devices have to
+	// sign in again, and no app erases.
 	credentialsChanged
 	// What an earlier deactivation left behind, cleared because the person gets their access
-	// back: nothing may make their app erase now. A signed-in device signs in again.
+	// back. Their devices are told the same.
 	accessReturning
 )
 
@@ -1395,7 +1395,9 @@ func (s *Server) revokeUserDevices(ctx context.Context, userID string, why devic
 		if err != nil {
 			return errors.Join(tokenErr, pushErr, err)
 		}
-		var named, plain []state.NativeDevice // named are told why
+		// Every device is told why. One without a sign-in ends even when that can't be stored,
+		// as long as its person stays: it then gets a plain 401, on which no app erases.
+		var named, plain []state.NativeDevice
 		for _, dev := range devices {
 			if dev.UserID == "" {
 				dev.UserID = userID
@@ -1407,7 +1409,10 @@ func (s *Server) revokeUserDevices(ctx context.Context, userID string, why devic
 			}
 		}
 		errs := []error{tokenErr, pushErr}
-		if err := s.recordEndedNativeDevice(ctx, why == accessReturning, named...); err != nil {
+		if err := s.recordEndedNativeDevice(ctx, why != accessEnded, plain...); err != nil {
+			s.logger.Error("phones ended without storing why", "user_id", userID, "error", err.Error())
+		}
+		if err := s.recordEndedNativeDevice(ctx, why != accessEnded, named...); err != nil {
 			// Their rows stay, for a retry. Somebody who lost their access is refused by
 			// the account itself meanwhile.
 			errs = append(errs, fmt.Errorf("record revoked native devices: %w", err))

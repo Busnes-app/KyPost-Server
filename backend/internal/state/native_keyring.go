@@ -61,9 +61,13 @@ type RevokedNativeDevice struct {
 	// it is all that refuses a row whose delete failed.
 	RowLive bool
 	// SignInAgain marks a device whose sign-in ended while its person kept their access
-	// (the sign-in settings changed): the app may keep its data. A device once revoked
-	// for good never becomes one.
+	// (the sign-in settings changed, their two-step sign-in was reset): the app may keep its
+	// data. A device once revoked for good never becomes one. Paired again it has another
+	// secret, and then its earlier removal says nothing about it.
 	SignInAgain bool
+	// SSOSID is the KyIdentity sign-in the device belonged to, so that a later logout of it
+	// still finds the device (RevokeEndedNativeDevices).
+	SSOSID string
 }
 
 // RecordRevokedNativeDevice persists a 100-day tombstone in root state.db. In the same
@@ -97,21 +101,37 @@ func (s *Store) RecordRevokedNativeDevices(ctx context.Context, recs []RevokedNa
 				return err
 			}
 			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO revoked_native_devices(device_id, user_id, secret_hash, revoked_at, expires_at, row_live, sign_in_again)
-				 VALUES(?, ?, ?, ?, ?, ?, ?)
+				`INSERT INTO revoked_native_devices(device_id, user_id, secret_hash, revoked_at, expires_at, row_live, sign_in_again, sso_sid)
+				 VALUES(?, ?, ?, ?, ?, ?, ?, ?)
 				 ON CONFLICT(device_id) DO UPDATE SET
 				   user_id = excluded.user_id,
 				   secret_hash = excluded.secret_hash,
 				   revoked_at = excluded.revoked_at,
 				   expires_at = excluded.expires_at,
 				   row_live = excluded.row_live,
-				   sign_in_again = CASE WHEN revoked_native_devices.sign_in_again = 0 THEN 0 ELSE excluded.sign_in_again END`,
-				rec.DeviceID, rec.UserID, rec.SecretHash, rec.RevokedAt, rec.ExpiresAt, boolInt(rec.RowLive), boolInt(rec.SignInAgain)); err != nil {
+				   sign_in_again = CASE WHEN revoked_native_devices.sign_in_again = 0 AND revoked_native_devices.secret_hash = excluded.secret_hash THEN 0 ELSE excluded.sign_in_again END,
+				   sso_sid = excluded.sso_sid`,
+				rec.DeviceID, rec.UserID, rec.SecretHash, rec.RevokedAt, rec.ExpiresAt, boolInt(rec.RowLive), boolInt(rec.SignInAgain), rec.SSOSID); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+// RevokeEndedNativeDevices revokes for good the devices of a person whose sign-in sid had only
+// ended (SignInAgain): a phone is lost, the password is changed first, and the sign-in is
+// revoked afterwards. Without a sid it is every such device that ended up to issuedAt. The
+// 100 days start again, since the phone has something new to hear.
+func (s *Store) RevokeEndedNativeDevices(ctx context.Context, userID, sid string, issuedAt int64, now time.Time) error {
+	which, arg := `sso_sid = ?`, any(sid)
+	if sid == "" {
+		which, arg = `revoked_at <= ?`, issuedAt
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE revoked_native_devices SET sign_in_again = 0, revoked_at = ?, expires_at = ?
+		 WHERE user_id = ? AND sign_in_again = 1 AND `+which,
+		now.UTC().Unix(), now.UTC().Add(RevocationTombstoneTTL).Unix(), userID, arg)
+	return err
 }
 
 // erasedDevicePrefix starts the key of a tombstone whose account was erased: the rest is the

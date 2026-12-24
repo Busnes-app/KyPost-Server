@@ -128,6 +128,22 @@ func TestPhoneLearnsItsAccountWasErased(t *testing.T) {
 	}
 }
 
+// A phone that was only asked to sign in again, because of a two-step reset, still learns that
+// its account was erased afterwards.
+func TestTwoStepResetThenErased(t *testing.T) {
+	px := newPurgeFixture(t)
+	p := hostedPhones(t, px, px.other)[:1]
+	directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.mfa_reset", "ev-reset", 2, orgUser("member-a2", orgA, true)))
+	px.phonesHear(t, "reset", p, http.StatusUnauthorized, "session_expired")
+	directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.erased", "ev-erase", 3, orgUser("member-a2", orgA, false)))
+	px.phonesHear(t, "to be erased", p, http.StatusUnauthorized, "device_revoked")
+	check(px.orgFixture, px.srv.runPurges(t.Context(), time.Now()))
+	if _, err := px.srv.users.Get(px.other.ID); !errors.Is(err, users.ErrNotFound) {
+		t.Fatal("the account is still there", err)
+	}
+	px.phonesHear(t, "erased", p, http.StatusUnauthorized, "device_revoked")
+}
+
 // qrPhone pairs a phone of m by the code its signed-in browser shows, and approves it there.
 func qrPhone(t *testing.T, px *purgeFixture, m orgMember) phone {
 	t.Helper()

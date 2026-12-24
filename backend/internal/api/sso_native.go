@@ -1041,6 +1041,7 @@ func (s *Server) recordEndedNativeDevice(ctx context.Context, signInAgain bool, 
 			SecretHash:  dev.SecretHash,
 			RowLive:     true,
 			SignInAgain: signInAgain,
+			SSOSID:      dev.SSOSID,
 		})
 	}
 	if len(recs) == 0 {

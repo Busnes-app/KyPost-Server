@@ -448,6 +448,18 @@ func (s *Server) revokeNativeDevicesCoveredBy(ctx context.Context, event sso.Log
 		return 0, err
 	}
 
+	// A phone that was only asked to sign in again has no row any more, and hears now that it
+	// was revoked.
+	if !event.SignInAgain {
+		ended := s.nativeFlowStore()
+		if ended == nil {
+			return 0, errors.New("global state store unavailable")
+		}
+		if err := ended.RevokeEndedNativeDevices(ctx, u.ID, event.SessionID, event.IssuedAt, time.Now()); err != nil {
+			return 0, fmt.Errorf("revoke ended native devices: %w", err)
+		}
+	}
+
 	// If this user has never created a per-user state database, they hold no devices.
 	if !s.userHasState(u.ID) {
 		return 0, nil

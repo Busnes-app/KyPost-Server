@@ -642,6 +642,66 @@ func TestErasedDevicesLastTheirFullTime(t *testing.T) {
 	}
 }
 
+// A sign-in that had only ended is revoked up to 97 days later: every device of it, no other
+// device, and from then on for another 100 days.
+func TestRevokeEndedNativeDevices(t *testing.T) {
+	const day = 24 * time.Hour
+	ended := time.Unix(1_700_000_000, 0)
+	late := ended.Add(97 * day)
+	for _, c := range []struct {
+		name, sid string
+		issued    time.Time
+		revoked   string
+	}{
+		{"one sign-in", "sid-1", late, "again lost twin"},
+		{"an unknown sign-in", "sid-9", late, ""},
+		{"all of them", "", ended, "again lost none other twin"},
+		{"all of them, asked for before they ended", "", ended.Add(-time.Second), ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			st, err := New(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			ctx := t.Context()
+			record := func(id, user, sid string) {
+				t.Helper()
+				if err := st.RecordRevokedNativeDevice(ctx, RevokedNativeDevice{DeviceID: id, UserID: user, SecretHash: "h-" + sid, SignInAgain: true, SSOSID: sid}, ended); err != nil {
+					t.Fatal(err)
+				}
+			}
+			record("lost", "u", "sid-1")
+			record("twin", "u", "sid-1")
+			record("again", "u", "sid-0") // its next sign-in is what counts
+			record("again", "u", "sid-1")
+			record("other", "u", "sid-2")
+			record("none", "u", "")
+			record("somebody", "v", "sid-1")
+			if err := st.RevokeEndedNativeDevices(ctx, "u", c.sid, c.issued.Unix(), late); err != nil {
+				t.Fatal(err)
+			}
+			var revoked []string
+			for _, id := range []string{"again", "lost", "none", "other", "somebody", "twin"} {
+				got, ok, err := st.GetRevokedNativeDevice(ctx, id, late)
+				if err != nil || !ok {
+					t.Fatal(id, ok, err)
+				}
+				until := ended.Add(100 * day)
+				if !got.SignInAgain {
+					revoked, until = append(revoked, id), late.Add(100*day)
+				}
+				if got.ExpiresAt != until.Unix() {
+					t.Errorf("%s is kept until %d, want %d", id, got.ExpiresAt, until.Unix())
+				}
+			}
+			if got := strings.Join(revoked, " "); got != c.revoked {
+				t.Errorf("revoked %q, want %q", got, c.revoked)
+			}
+		})
+	}
+}
+
 // A device whose sign-in ended may later be revoked for good, never the other way round;
 // a tombstone from before the distinction counts as revoked.
 func TestRevokedNativeDeviceNeverBecomesSignInAgain(t *testing.T) {
@@ -662,6 +722,13 @@ func TestRevokedNativeDeviceNeverBecomesSignInAgain(t *testing.T) {
 		if got, ok, err := st.GetRevokedNativeDevice(ctx, "d", now); err != nil || !ok || got.SignInAgain != step.want {
 			t.Fatalf("after writing %v: %+v %v %v, want %v", step.write, got, ok, err, step.want)
 		}
+	}
+	// Paired again under its ID it has another secret, and an ending of its own.
+	if err := st.RecordRevokedNativeDevice(ctx, RevokedNativeDevice{DeviceID: "d", UserID: "u", SecretHash: "h2", SignInAgain: true}, now); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := st.GetRevokedNativeDevice(ctx, "d", now); err != nil || !ok || got.SecretHash != "h2" || !got.SignInAgain {
+		t.Fatalf("paired again: %+v %v %v", got, ok, err)
 	}
 	if _, err := st.db.Exec(`INSERT INTO revoked_native_devices(device_id, user_id, secret_hash, revoked_at, expires_at) VALUES('old', 'u', 'h', 1, ?)`, now.Add(time.Hour).Unix()); err != nil {
 		t.Fatal(err)
