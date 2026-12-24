@@ -17,6 +17,7 @@ const token = "a".repeat(64);
 const mailboxes = { mailboxes: [
   { id: "user-1", kind: "primary", addresses: [{ address: "me@example.test", kind: "primary" }] },
   { id: "mbx-1", kind: "extra", addresses: [{ address: "sales@example.test", kind: "primary" }] },
+  { id: "mbx-2", kind: "shared", addresses: [{ address: "team@example.test", kind: "primary" }] },
 ] };
 let exportAnswer: () => Response;
 const fetchMock = vi.fn<typeof fetch>();
@@ -132,4 +133,10 @@ it("names the tab's account on the download, which the browser fetches without a
   view(user, `/settings/account?tab=export&export=busy&retry=${token}`);
   fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
   expect(assign).toHaveBeenCalledWith(`/api/export/${token}?kypostUser=user-1`);
+});
+
+it("offers only the mailboxes that are the user's own", async () => {
+  view();
+  const choices = await screen.findByLabelText<HTMLSelectElement>("Mailbox");
+  expect(Array.from(choices.options).map((o) => o.textContent)).toEqual(["me@example.test", "sales@example.test"]);
 });

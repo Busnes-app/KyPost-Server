@@ -169,7 +169,7 @@ func (s *Server) serveSharedMailbox(w http.ResponseWriter, r *http.Request, a ss
 			return
 		}
 		if r.Pattern == "GET /api/mail/body" {
-			writeJSON(w, http.StatusOK, map[string]any{"body": "", "bodyMode": "plain"})
+			writeJSON(w, http.StatusOK, map[string]any{"body": "", "bodyMode": "plain", "pgpEncrypted": true})
 			return
 		}
 		u, err := s.users.Get(ac.UserID)

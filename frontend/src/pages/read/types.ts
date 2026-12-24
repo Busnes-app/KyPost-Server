@@ -45,6 +45,15 @@ export type InboxEmail = {
   changeType?: "new" | "updated";
 };
 
+/**
+ * GET /api/mail/body. The flags are the server's last word on a message: rows from
+ * search, or below the list's window, may lack them. An older server leaves them out.
+ */
+export type MessageBody = Pick<InboxEmail, "bodyMode" | "receipt" | "pgpEncrypted" | "pgpSigned" | "pgpDecryptError" | "hasAttachments"> & {
+  body: string;
+  deliveredTo?: string[];
+};
+
 // DecryptedView is one locally-decrypted message: the plaintext body plus
 // what the signature check found. Held in component state only, so it is
 // gone on reload along with the key that produced it.

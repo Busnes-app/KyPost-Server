@@ -20,12 +20,16 @@ import (
 // handlePGPPayload and serveAttachmentDownload already use, for the same
 // reason.
 //
-// No PGP handling here on purpose. The server decrypts nothing now (see
-// decryptPGPPayload: client custody hands the ciphertext back, server custody
-// returns a migration error), so an encrypted message has no plaintext body on
-// this side under either mode. The browser fetches ciphertext or signed bytes
-// from /api/mail/pgp-payload and renders what it verified itself; this endpoint
-// returns exactly the body the list used to carry, and nothing more.
+// The server decrypts nothing (see decryptPGPPayload: client custody hands the
+// ciphertext back, server custody returns a migration error), so an encrypted
+// message has no plaintext body on this side under either mode. The browser
+// fetches ciphertext or signed bytes from /api/mail/pgp-payload and renders what
+// it verified itself.
+//
+// pgpEncrypted, pgpSigned and hasAttachments are always answered, true or false:
+// a row from search, from before= or woken from snooze may not carry them, and
+// they are what tells the client to decrypt or verify, and that it must not take
+// an empty body for an empty message.
 //
 // withMailAuth, not withAuth: a paired device authenticates with per-device
 // credentials and no session cookie, and needs this as much as the browser.
@@ -84,9 +88,21 @@ func (s *Server) handleMailBody(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if content.PGPEncryptedPayload != "" {
+		ac, _ := authFromContext(r)
+		content = s.decryptPGPMessageContent(ac.UserID, content.Sender, content)
+	} else if content.PGPSignaturePayload != "" {
+		content = s.markSignedOnlyMessageContent(content)
+	}
 	answer := map[string]any{
-		"body":     content.Body,
-		"bodyMode": content.BodyMode,
+		"body":           content.Body,
+		"bodyMode":       content.BodyMode,
+		"pgpEncrypted":   content.PGPEncrypted,
+		"pgpSigned":      content.PGPSigned,
+		"hasAttachments": content.HasAttachments,
+	}
+	if content.PGPDecryptError != "" {
+		answer["pgpDecryptError"] = content.PGPDecryptError
 	}
 	// Native mail names the addresses it was delivered to, so a reply can
 	// answer as a masked address the headers never show (Bcc).

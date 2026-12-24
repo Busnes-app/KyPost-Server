@@ -83,6 +83,10 @@ func TestSharedMailboxReadsOnlySealedGrants(t *testing.T) {
 	if _, err := pgpmailtest.DecryptMIME(payload.EncryptedPayload, key, nil); err != nil {
 		t.Fatalf("member cannot decrypt the granted message: %v", err)
 	}
+	// The row says so too, but a client opening by reference has only the body's answer.
+	if w := fx.call(fx.other, http.MethodGet, "/api/mail/body?messageId="+url.QueryEscape(shared), "", selectBox); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"pgpEncrypted":true`) {
+		t.Errorf("the body answer does not say the message is encrypted: %d %s", w.Code, w.Body)
+	}
 	for _, path := range []string{"/api/inbox/actions", "/api/inbox/folders", "/api/mail/send", "/api/import", "/api/export"} {
 		body := `{"mailbox":"` + box + `","format":"mbox"}`
 		want := http.StatusNotFound

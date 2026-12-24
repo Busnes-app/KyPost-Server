@@ -16,7 +16,7 @@ import {
   runRulesNow,
   updateRule
 } from "../../api/rules";
-import { mailboxName, useMailboxes } from "../../app/mailboxes";
+import { isOwnMailbox, mailboxName, useMailboxes } from "../../app/mailboxes";
 import { RulesHelpModal } from "../../components/RulesHelpModal";
 import { MailActionDialog } from "../../components/MailBlockDialog";
 import { withConfirmedMailAction, type MailActionProof } from "../../api/mailBlocks";
@@ -625,6 +625,7 @@ export function Filters() {
             <p className="security-muted">
               Apply every enabled rule to existing mail in a folder right now, independent of the automatic poller.
             </p>
+            {isOwnMailbox(mailboxes, selected) ? <>
             {runMailbox ? <p className="security-muted">Runs in the mailbox you have open: {mailboxName(runMailbox)}</p> : null}
             <label>
               <div>Folder</div>
@@ -635,6 +636,7 @@ export function Filters() {
                 {runBusy ? "Running…" : "Run rules now"}
               </button>
             </div>
+            </> : <p className="security-muted">A shared mailbox is open, and only its owner can run rules there. Open one of your own mailboxes to run them.</p>}
             {runError ? <p className="security-muted">{runError}</p> : null}
             {runResult ? (
               <ul className="rule-run-results">

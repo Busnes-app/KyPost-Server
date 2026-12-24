@@ -9,6 +9,17 @@ export type UserMailbox = { id: string; kind: "primary" | "extra" | "shared"; sh
 export type MailboxState = { mailboxes: UserMailbox[]; selected: string };
 export const MailboxContext = createContext<MailboxState>({ mailboxes: [], selected: "" });
 export const useMailboxes = () => useContext(MailboxContext);
+/**
+ * Whether the selected mailbox is the user's own. A member of a shared one only reads:
+ * search, flags, conversations, snoozes, rules and every change belong to its owner. The
+ * server answers a member's owner request "mailbox not found", which sends the app back
+ * to the primary, so those are neither offered nor asked, also not before the list says
+ * whose mailbox it is.
+ */
+export function isOwnMailbox(mailboxes: UserMailbox[], id: string): boolean {
+  const kind = mailboxes.find((m) => m.id === id)?.kind;
+  return !id || (kind !== undefined && kind !== "shared");
+}
 export const mailboxName = (m: UserMailbox) => m.addresses[0] ?? m.id;
 
 const extraID = /^mbx-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
