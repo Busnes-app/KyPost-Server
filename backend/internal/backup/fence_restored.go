@@ -69,7 +69,7 @@ var restoredTables = map[string]struct{ fenced, kept []string }{
 	volumes.Kind: {fenced: []string{"accounts", "documents"}, kept: []string{"doc_keys"}},
 	// Cloudflare receiving is single mode only: a hosted cell has no such store.
 	"cloudflare": {kept: []string{"blocks", "ledger", "revisions", "status", "tables"}},
-	"catalog":    {fenced: []string{"devices", "devices_unlisted"}, kept: []string{"stores"}},
+	"catalog":    {fenced: []string{"devices", "devices_unlisted"}, kept: []string{"commit_marks", "stores"}},
 	"receipt":    {kept: []string{"receipt_signers", "receipt_target", "receipt_verify_keys"}},
 }
 

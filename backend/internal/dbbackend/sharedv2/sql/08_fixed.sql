@@ -27,6 +27,7 @@ SELECT v.nsp, v.rel, v.class,
            'MBX(', '(SELECT v.mailbox_id FROM kypost_rls.verified_mailbox_cap() AS v) = (')
 FROM (VALUES
     ('kypost_catalog', 'stores', 'select', NULL),
+    ('kypost_catalog', 'commit_marks', 'dml', NULL),
     ('kypost_catalog', 'devices', 'select', NULL),
     ('kypost_catalog', 'devices_unlisted', 'select', NULL),
 
@@ -308,6 +309,9 @@ $seqs$;
 GRANT USAGE ON SCHEMA kypost_ingress, kypost_rls TO kypost_receiving;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA kypost_ingress TO kypost_receiving;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA kypost_ingress TO kypost_receiving;
+-- The mark an accepted message's transaction leaves (pgdialect.Settled).
+GRANT USAGE ON SCHEMA kypost_catalog TO kypost_receiving;
+GRANT INSERT ON kypost_catalog.commit_marks TO kypost_receiving;
 
 -- Purge workload: only the three purge functions (granted in 09).
 GRANT USAGE ON SCHEMA kypost_tenancy, kypost_mail, kypost_user_state TO kypost_purge;
