@@ -14,6 +14,13 @@ describe("readMailboxes", () => {
     expect(readMailboxes({ mailboxes: [] }, "u1")).toEqual([]);
   });
 
+  it("names the masked addresses", () => {
+    const addresses = [...primary.addresses, { address: "quiet.otter.4821@example.com", kind: "alias", masked: true }];
+    expect(readMailboxes({ mailboxes: [{ ...primary, addresses }] }, "u1")).toEqual([
+      { id: "u1", kind: "primary", addresses: ["me@example.com", "quiet.otter.4821@example.com"], masked: ["quiet.otter.4821@example.com"] }
+    ]);
+  });
+
   it.each([
     ["no list", {}],
     ["primary not first", { mailboxes: [team, primary] }],

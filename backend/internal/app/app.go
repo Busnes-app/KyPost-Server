@@ -336,6 +336,9 @@ func Run(args []string) (err error) {
 	var cells []string
 	var objects *vol.Object
 	if tenancyMode == config.TenancyMulti {
+		if mode, _ := config.InternalEncryption(); mode != config.EncryptionEnforce {
+			logger.Warn("member encryption is only counted, not enforced", "mode", mode)
+		}
 		cells, err = config.Cells(os.Getenv("KY_CELLS"))
 		if err != nil {
 			return err
@@ -472,10 +475,12 @@ type runDeps struct {
 	health            *health.Service
 	wkdStore          *wkdpublish.Store
 	tenancy           *sql.DB
-	staffOrg          string
-	cells             []string
-	objects           *vol.Object // MH11 message bodies; nil in single mode
-	localSorter       *processor.Poller
+	// sealed is the hosted send rule for a delivery about to leave the outbox (api DeliverySealed).
+	sealed      func(context.Context, mailbox.OutboundDelivery) (bool, error)
+	staffOrg    string
+	cells       []string
+	objects     *vol.Object // MH11 message bodies; nil in single mode
+	localSorter *processor.Poller
 }
 
 // defaultEmbedModelDir is where the Dockerfile installs potion-base-8M,
@@ -592,6 +597,7 @@ func runDaemon(ctx context.Context, d runDeps) error {
 	}
 	defer stopLocalSorter()
 	d.localSorter = localSorter
+	d.sealed = sendRule(d)
 	waitMail := electMailRuntime(ctx, d)
 	waitDaemon := elect(ctx, d, worker.RoleDaemon, func(owned context.Context) {
 		if err := runDaemonRole(owned, d, &backups); err != nil {
@@ -781,6 +787,7 @@ func runServer(ctx context.Context, d runDeps) error {
 		defer mailbox.SetPoolCheck(nil)
 		defer mailbox.SetPoolCommit(nil)
 	}
+	d.sealed = srv.DeliverySealed
 	if instance != "" {
 		srv.SetReplicaInstance(instance, d.store.InstanceLive)
 	}
@@ -843,6 +850,15 @@ func newAPIServer(d runDeps, onConfigUpdated func(config.Config)) *api.Server {
 	return srv
 }
 
+// sendRule is the hosted send rule for an outbox worker that runs without, or before, the api
+// server.
+func sendRule(d runDeps) func(context.Context, mailbox.OutboundDelivery) (bool, error) {
+	if d.tenancy == nil || !d.nativeMail {
+		return nil
+	}
+	return api.SendRule(d.logger, d.users, d.store, d.tenancy, d.configDir, d.stateDir)
+}
+
 // readinessDrainDelay is how long a PostgreSQL replica keeps serving after /readyz turns 503,
 // so the proxy's two failed checks a second apart take it out of rotation before the listener
 // closes. One SQLite container has no proxy to wait for.
@@ -882,6 +898,7 @@ func runAll(ctx context.Context, d runDeps) error {
 		defer mailbox.SetPoolCommit(nil)
 	}
 	go monitorHealth(ctx, d.logger, d.health, healthCheckInterval, restart)
+	d.sealed = sendRule(d)
 	outboundCtx, cancelOutbound := context.WithCancel(ctx)
 	outboundDone := startNativeOutbound(outboundCtx, d)
 	dkimDone := startDKIMRotation(outboundCtx, d)

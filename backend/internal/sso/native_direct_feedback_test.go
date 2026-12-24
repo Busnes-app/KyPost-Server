@@ -224,18 +224,20 @@ func TestRelayCellFeedbackCountsRecipientOnce(t *testing.T) {
 	checkedFeedback := &deadlineCheckFeedback{Store: ledger}
 	signer, _ := testCellSigner(t, secrets)
 	sender := NativeOutbound{
-		ConfigDir:  cfgDir,
-		StateRoot:  root,
-		SecretDir:  secrets,
-		Accounts:   accounts,
-		Domains:    domains,
-		Settings:   settings,
-		SendLedger: ledger,
-		Feedback:   checkedFeedback,
-		CellSigner: signer,
-		Orgs:       &tenancy.Gate{DB: cache, Cells: []string{"eu-central-1"}},
-		Admission:  admitter.Admit,
-		Install:    config.HostedSendQuota,
+		ConfigDir:       cfgDir,
+		StateRoot:       root,
+		SecretDir:       secrets,
+		Accounts:        accounts,
+		Domains:         domains,
+		Settings:        settings,
+		SendLedger:      ledger,
+		Feedback:        checkedFeedback,
+		CellSigner:      signer,
+		Orgs:            &tenancy.Gate{DB: cache, Cells: []string{"eu-central-1"}},
+		CheckEncryption: func(context.Context, mailbox.OutboundJob) error { return nil },
+		Sealed:          func(context.Context, mailbox.OutboundDelivery) (bool, error) { return true, nil },
+		Admission:       admitter.Admit,
+		Install:         config.HostedSendQuota,
 	}
 
 	// 98 prior recipients + 1 hard bounce: one more hard bounce on the 99th
