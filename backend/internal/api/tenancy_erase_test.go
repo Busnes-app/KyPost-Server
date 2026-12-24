@@ -1,12 +1,16 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,6 +19,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -66,6 +71,7 @@ func TestMemberErasurePurgesOnlyThatMember(t *testing.T) {
 		_, err := objects.Write(ctx, key, []byte("body"), 0)
 		check(px.orgFixture, err)
 	}
+	originalKey := px.keptOriginal(t, objects, cell, px.other)
 	if w := postDirectory(t, srv, testSyncKey, "user.erased", "ev-erase", 2, orgUser("member-a2", orgA, false)); w.Code != http.StatusOK {
 		t.Fatal("user.erased", w.Code, w.Body)
 	}
@@ -76,6 +82,7 @@ func TestMemberErasurePurgesOnlyThatMember(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertPurgeBodyMarked(t, client, erasedKey)
+	assertPurgeBodyMarked(t, client, originalKey) // at once, not after its 30 days
 	px.assertErasureWindow(t, px.other.SSOSub)
 	if keys, err := objects.List(ctx, vol.BodyPrefix(vol.DefaultAppPrefix, cell, orgA)); err != nil || len(keys) != 1 || keys[0] != keepKey {
 		t.Fatal("member erasure touched another mailbox or left a body current:", keys, err)
@@ -134,6 +141,46 @@ func TestMemberErasurePurgesOnlyThatMember(t *testing.T) {
 	if live, err := tenancy.LivePurges(ctx, px.db); err != nil || len(live) != 0 {
 		t.Fatal("a repeat started another purge", live, err)
 	}
+}
+
+// keptOriginal seals a copy m stored readable, as KYPOST_SEAL_STORED_COPIES=on does, and
+// returns the object that keeps its original for 30 days.
+func (px *purgeFixture) keptOriginal(t *testing.T, objects *vol.Object, cell string, m orgMember) string {
+	t.Helper()
+	ctx := context.Background()
+	mailbox.SetObjectBodies(func(mailbox.Owner) (*vol.Object, mailbox.BodyScope, error) {
+		return objects, mailbox.BodyScope{Cell: cell, Org: m.OrgID}, nil
+	})
+	defer mailbox.SetObjectBodies(nil)
+	t.Cleanup(mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
+		return raw, nil, func() {}, nil
+	}))
+	a, found, err := px.srv.ssoLifecycle.NativeMailboxAssignment(m.ID)
+	if err != nil || !found {
+		t.Fatal(found, err)
+	}
+	store, err := mailbox.OpenExisting(filepath.Join(a.Dir(px.srv.stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
+	check(px.orgFixture, err)
+	defer store.Close()
+	client, err := mailbox.NewClient(store, a.Address)
+	check(px.orgFixture, err)
+	raw := []byte("From: a@example.test\r\nSubject: s\r\n\r\nreadable\r\n")
+	id, err := store.Append(ctx, "Sent", bytes.NewReader(raw), false)
+	check(px.orgFixture, err)
+	prefix := objects.BodyPrefix(cell, m.OrgID, m.ID)
+	before, err := objects.List(ctx, prefix)
+	check(px.orgFixture, err)
+	sum := sha256.Sum256(raw)
+	check(px.orgFixture, client.ReplaceStoredCopy(ctx, "Sent", id, hex.EncodeToString(sum[:]), []byte("Subject: ...\r\n\r\nsealed\r\n")))
+	after, err := objects.List(ctx, prefix)
+	check(px.orgFixture, err)
+	for _, key := range after {
+		if body, _, err := objects.Read(ctx, key); err == nil && bytes.Equal(body, raw) && !slices.Contains(before, key) {
+			return key
+		}
+	}
+	t.Fatalf("no original among %v", after)
+	return ""
 }
 
 // TestMemberErasureRefusals: an erasure naming another org than the subject's is refused and

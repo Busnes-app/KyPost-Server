@@ -94,6 +94,12 @@ func (c *Client) GetRawMessage(ctx context.Context, folder string, uid int) ([]b
 // (folder, uid) in place when its current SHA-256 equals expectedSHA256,
 // preserving message ID, folder, flags, labels, received date, and receipts.
 func (c *Client) ReplaceRawMessageCAS(ctx context.Context, folder string, uid int, expectedSHA256 string, newRaw []byte) (int, error) {
+	return c.replaceRawCAS(ctx, folder, uid, expectedSHA256, newRaw, false)
+}
+
+// replaceRawCAS is ReplaceRawMessageCAS; keep also holds the replaced bytes for
+// BodyRetention, as a deleted body, wherever they were stored (ReplaceStoredCopy).
+func (c *Client) replaceRawCAS(ctx context.Context, folder string, uid int, expectedSHA256 string, newRaw []byte, keep bool) (int, error) {
 	defer runtime.KeepAlive(c)
 	if err := c.checkAccess(ctx); err != nil {
 		return 0, err
@@ -108,7 +114,7 @@ func (c *Client) ReplaceRawMessageCAS(ctx context.Context, folder string, uid in
 		return 0, mailmsg.ErrMessageTooLarge
 	}
 	if c.store.shared != nil {
-		return c.replaceRawCASShared(ctx, folder, uid, expectedSHA256, newRaw)
+		return c.replaceRawCASShared(ctx, folder, uid, expectedSHA256, newRaw, keep)
 	}
 
 	tx, err := c.store.db.BeginTx(ctx, nil)
@@ -119,11 +125,12 @@ func (c *Client) ReplaceRawMessageCAS(ctx context.Context, folder string, uid in
 
 	var oldRaw []byte
 	var oldSize int64
+	var digest string
 	err = tx.QueryRowContext(
 		ctx,
-		"SELECT CASE WHEN length(raw)<=? THEN raw ELSE NULL END, length(raw) FROM messages WHERE folder=? AND id=? AND raw IS NOT NULL",
+		"SELECT CASE WHEN length(raw)<=? THEN raw ELSE NULL END, length(raw), digest FROM messages WHERE folder=? AND id=? AND raw IS NOT NULL",
 		c.store.limits.MessageBytes, folder, int64(uid),
-	).Scan(&oldRaw, &oldSize)
+	).Scan(&oldRaw, &oldSize, &digest)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, imapadapter.ErrMessageNotFound
 	}
@@ -133,6 +140,7 @@ func (c *Client) ReplaceRawMessageCAS(ctx context.Context, folder string, uid in
 	if oldSize > c.store.limits.MessageBytes {
 		return 0, mailmsg.ErrMessageTooLarge
 	}
+	inRow := len(oldRaw) > 0
 	if oldRaw, err = c.store.body(ctx, tx, int64(uid), oldRaw, c.store.limits.MessageBytes); err != nil {
 		return 0, err
 	}
@@ -174,6 +182,17 @@ func (c *Client) ReplaceRawMessageCAS(ctx context.Context, folder string, uid in
 	defer c.store.release(ctx, pending)
 	if err := c.store.tombstone(ctx, tx, int64(uid)); err != nil {
 		return 0, err
+	}
+	if keep {
+		kept, err := c.store.keepOriginal(ctx, oldRaw, digest, inRow)
+		if err != nil {
+			return 0, err
+		}
+		if kept != "" {
+			if _, err := tx.ExecContext(ctx, "INSERT INTO body_tombstones VALUES(?,"+c.store.epoch()+")", kept); err != nil {
+				return 0, err
+			}
+		}
 	}
 	res, err := tx.ExecContext(
 		ctx,
