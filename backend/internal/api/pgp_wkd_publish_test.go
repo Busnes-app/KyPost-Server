@@ -767,7 +767,7 @@ func TestWKDServingPublishWKDV6OptInDualCert(t *testing.T) {
 
 	// Round-trip through fetchWKDKeys: both certificates parse cleanly and v6 PQC sorts first.
 	serveWKD(t, r2.Body.Bytes())
-	certs, err := fetchWKDKeys(context.Background(), "alice@example.com")
+	certs, err := fetchWKDKeys(context.Background(), notHosted, "alice@example.com")
 	if err != nil {
 		t.Fatalf("fetchWKDKeys on served dual-cert body: %v", err)
 	}

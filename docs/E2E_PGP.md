@@ -1653,13 +1653,48 @@ Browser recipient resolution prefers usable pinned v6 certificates and eligible
 same-organization KyPost accounts, preserving both TOFU pins. An account owns an
 address for internal discovery only through its native mailbox or a DKIM
 domain-proven send-as alias, never its self-declared IMAP login; an address two
-accounts prove yields no internal key. `check` and `resolve` take `sign`: a signed
+accounts prove yields no internal key. While the addresses of one active account of the
+organization can't be read, nobody knows whose an address is, so `check` and `resolve` answer
+its colleagues `503` for every address. The log names the account by its ID: restore its data
+from a backup, or deactivate it until then. Masked addresses and shared mailboxes have no
+key of their own to look up, here or over WKD, and mail from them carries no
+`Autocrypt` header (`hasOwnKey`). For every address in this server's ledger the current
+state is read first (`keyless`): one without a key of its own gets none from a contact, a
+pin or WKD either. WKD and the keyserver are never asked about it (`mayAskOutside`, the first step
+of both lookups). If that state can't be read, `check`, `resolve` and the server's own
+encryption answer `503`, never "no key", and nothing is sent. `check` and `resolve` take `acceptsV6`:
+only a client that sends `true` gets a v6 key. The web app does; the Android, Apple and
+Linux apps send only the addresses and get the v4 key of a contact, a colleague or a WKD
+answer, or none where there is only a v6 key. They also take `sign`: a signed
 send by a sender without a v6 certificate keeps v4 keys, since a v6 delivery needs
 a v6 signing certificate. Server-custody senders keep their existing v4 resolver. To/Cc are partitioned by actual key version and
 selected encryption algorithm; every Bcc remains alone. Each copy retains identical
 visible To/Cc headers and uses the matching active signing certificate, never dual
 signatures. Sign-only mail uses v4. The WASM engine independently refuses mixed
 v4/v6 keys. No delivery contains both v6 and v3 PKESKs.
+
+**Hosted cells** (`internalAccounts`, `keyOwnerOf`). `check` and `resolve` classify an address on
+one of the cell's configured mail domains first, in every organisation, and that answer
+is final: no contact, pin or WKD key replaces it. The account's key is v6 or v4 by the rules
+above. "No key" is a closed list, and each entry gets the same answer after the same
+reads: the address is unknown, disabled, released, masked, refused or a shared mailbox's,
+or its account is deactivated or has no key yet. Everything else is `503` for the whole
+request, never "no key", and a client must then send nothing. That covers a failed read,
+a state the ledger never holds on purpose (an address in use without a mailbox, storage,
+account or user record), a mail domain that is configured but not verified, and a change
+to the domains during the lookup. The log has one line a minute per
+account and address, and at most five a minute per account.
+
+New hosted addresses are limited per member (200 a rolling day) and per organisation; past
+that the answer is `429 {"code":"key_lookup_limit"}`. After 50 addresses without a key,
+another one without a key answers `429` too and still counts towards the 200, while those
+with a key are found as before. An address answered in the last day is free. The count
+holds a keyed hash of each address for a day (`tenancy.key_lookups`). One request takes at
+most 100 addresses.
+
+On `429` a client keeps the draft, says that too many new addresses were looked up today,
+and lets the sender try again later. It never sends readable mail instead. A client looks
+up an address once it is complete, never while it is being typed.
 
 Compose marks classical recipients **Not quantum-safe**. The encrypted Sent entity
 carries `X-KyPost-Classical-Recipients` inside its protected content, so a PQ Sent

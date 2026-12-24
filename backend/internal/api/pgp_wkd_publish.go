@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net"
@@ -366,7 +367,10 @@ func (s *Server) publishableAddressesAt(u users.User, domain string) []string {
 				continue
 			}
 			addr := strings.ToLower(strings.TrimSpace(alias.Email))
-			if domainOfEmail(addr) == domain {
+			if domainOfEmail(addr) != domain {
+				continue
+			}
+			if own, err := s.hasOwnKey(context.Background(), u, addr); err == nil && own {
 				out = append(out, addr)
 			}
 		}
