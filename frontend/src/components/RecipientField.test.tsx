@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { RecipientField } from "./RecipientField";
@@ -160,13 +160,39 @@ it("Tab never accepts a suggestion that is no longer listed (a stale highlight)"
   await waitFor(() => expect(box().getAttribute("aria-activedescendant")).toBeTruthy());
   await user.keyboard("{ArrowDown}{Enter}");
   expect(chips()).toEqual(["Alan Ames <alan@example.com>"]);
-  // The next search is still pending (debounced): no options are listed yet,
-  // so Tab must leave the field and commit the typed address on blur.
+  // Nobody matches this address, whether or not the next (debounced) search has
+  // answered yet, so Tab must leave the field and commit the typed address on blur.
+  vi.mocked(globalThis.fetch).mockImplementation(async () => json({ contacts: [], people: [] }));
   await user.type(box(), "zz@q.test");
   expect(screen.queryAllByRole("option")).toHaveLength(0);
   await user.tab();
   expect(chips()).toEqual(["Alan Ames <alan@example.com>", "zz@q.test"]);
   expect(screen.getByTestId("notice").textContent).toBe("");
+});
+
+it.each(["Tab", "Enter"])("%s right after typing on never accepts a suggestion for the earlier text", async (key) => {
+  const user = userEvent.setup();
+  render(<Harness />);
+  await typeAndWait(user, "al");
+  await waitFor(() => expect(box().getAttribute("aria-activedescendant")).toBeTruthy());
+  vi.mocked(globalThis.fetch).mockImplementation(() => new Promise(() => {})); // no answer yet
+  await user.type(box(), "fred@new.test");
+  expect(screen.queryAllByRole("option")).toHaveLength(0);
+  await user.keyboard(`{${key}}`);
+  expect(chips()).toEqual(["alfred@new.test"]);
+});
+
+it.each(["Tab", "Enter"])("%s right after typing on accepts a suggestion that still matches", async (key) => {
+  const user = userEvent.setup();
+  render(<Harness />);
+  await typeAndWait(user, "al");
+  await waitFor(() => expect(box().getAttribute("aria-activedescendant")).toBeTruthy());
+  vi.mocked(globalThis.fetch).mockImplementation(() => new Promise(() => {}));
+  await user.type(box(), "an");
+  expect(screen.getAllByRole("option")).toHaveLength(1);
+  await waitFor(() => expect(box().getAttribute("aria-activedescendant")).toBe(screen.getByRole("option").id));
+  await user.keyboard(`{${key}}`);
+  expect(chips()).toEqual(["Alan Ames <alan@example.com>"]);
 });
 
 it("a click on a suggestion chooses it; an organisation person without a name is their address", async () => {
@@ -300,4 +326,224 @@ it("No matches when nothing is found", async () => {
   await user.type(box(), "zz");
   expect(await screen.findByText("No matches")).toBeTruthy();
   expect(screen.queryAllByRole("option")).toHaveLength(0);
+});
+
+// A server that filters as the real one does. `hold()` makes it stop answering
+// until the returned function lets the answers through.
+type Person = { name: string; email: string | string[]; org?: boolean };
+function serve(all: Person[]) {
+  let people = all;
+  let gate: Promise<void> = Promise.resolve();
+  vi.mocked(globalThis.fetch).mockImplementation(async (input) => {
+    const url = new URL(String(input), "http://x");
+    const q = (url.searchParams.get("q") ?? "").toLowerCase();
+    await gate;
+    const hits = people.filter((p) => [p.name, ...[p.email].flat()].some((t) => t.toLowerCase().includes(q)));
+    if (url.pathname === "/api/contacts/search") {
+      return json({ contacts: hits.filter((p) => !p.org).map((p) => ({ uid: p.name, fn: p.name, emails: [p.email].flat().map((value) => ({ value })) })) });
+    }
+    if (url.pathname === "/api/suite/people") return json({ people: hits.filter((p) => p.org) });
+    return json({ people: [] });
+  });
+  return {
+    hold: () => {
+      let release!: () => void;
+      gate = new Promise((r) => { release = r; });
+      return async (next?: Person[]) => { if (next) people = next; await act(async () => release()); };
+    }
+  };
+}
+const joann: Person = { name: "Joann", email: "joann@x.test" };
+const ann: Person = { name: "Ann B", email: "ann@x.test" };
+const highlighted = () => {
+  const id = box().getAttribute("aria-activedescendant");
+  const shown = [...document.querySelectorAll("[role=option][data-highlighted]")];
+  // What a screen reader hears and what the eye sees are the same option.
+  expect(shown.map((o) => o.id)).toEqual(id ? [id] : []);
+  return shown[0]?.querySelector(".recipient-autocomplete-name")?.textContent ?? null;
+};
+const listedNames = () => [...document.querySelectorAll(".recipient-autocomplete-name")].map((o) => o.textContent);
+
+const ways: Array<[string, (user: ReturnType<typeof userEvent.setup>) => Promise<void>]> = [
+  ["Tab", (user) => user.tab()],
+  ["Enter", (user) => user.keyboard("{Enter}")],
+  ["a comma", (user) => user.keyboard(",")],
+  ["leaving the field", (user) => user.click(screen.getByText("after"))]
+];
+const cases = ways.flatMap(([way, finish]) => (["", ", before the server answered"] as const).map((late) => [way, late, finish] as const));
+
+/** Types a complete address: with the answer for it, or with only the one for its beginning. */
+async function typeAddress(user: ReturnType<typeof userEvent.setup>, server: ReturnType<typeof serve>, address: string, late: string) {
+  const at = address.indexOf("@");
+  await user.type(box(), address.slice(0, at));
+  await waitFor(() => expect(highlighted()).not.toBeNull());
+  const release = server.hold();
+  if (!late) await release();
+  await user.type(box(), address.slice(at));
+  if (!late) {
+    await waitFor(() => expect(vi.mocked(globalThis.fetch).mock.calls.map(([url]) => String(url))).toContainEqual(expect.stringMatching(new RegExp(`/api/suite/people\\?q=${encodeURIComponent(address)}$`))));
+    await act(() => new Promise((r) => setTimeout(r, 0)));
+  }
+  return release;
+}
+
+it.each(cases)("%s adds the complete address typed, not a longer one that contains it%s", async (_way, late, finish) => {
+  const user = userEvent.setup();
+  render(<Harness />);
+  await typeAddress(user, serve([joann]), "ann@x.test", late);
+  expect(listedNames()).toEqual(["Joann"]);
+  expect(highlighted()).toBeNull();
+  await finish(user);
+  expect(chips()).toEqual(["ann@x.test"]);
+  expect(box()).toHaveProperty("value", "");
+});
+
+it.each(cases)("%s takes the contact the typed address belongs to, in any case%s", async (_way, late, finish) => {
+  const user = userEvent.setup();
+  render(<Harness />);
+  await typeAddress(user, serve([joann, ann]), "ANN@X.test", late);
+  await waitFor(() => expect(highlighted()).toBe("Ann B"));
+  expect(listedNames()).toEqual(["Ann B"]);
+  await finish(user);
+  expect(chips()).toEqual(["Ann B <ann@x.test>"]);
+});
+
+it.each(cases)("%s adds an address typed in capitals, not a longer one that contains it%s", async (_way, late, finish) => {
+  const user = userEvent.setup();
+  render(<Harness />);
+  await typeAddress(user, serve([joann]), "ANN@X.test", late);
+  await finish(user);
+  expect(chips()).toEqual(["ANN@X.test"]);
+});
+
+it.each(cases)("%s takes the suggestion picked with the arrow keys%s", async (_way, late, finish) => {
+  const user = userEvent.setup();
+  render(<Harness />);
+  await typeAddress(user, serve([joann, { name: "Susann", email: "susann@x.test" }]), "ann@x.test", late);
+  await user.keyboard("{ArrowDown}{ArrowDown}");
+  expect(highlighted()).toBe("Susann");
+  await finish(user);
+  expect(chips()).toEqual(["Susann <susann@x.test>"]);
+});
+
+it("an answer arriving after the arrow key puts nobody else under the highlight", async () => {
+  const user = userEvent.setup();
+  render(<Harness />);
+  const release = await typeAddress(user, serve([joann]), "ann@x.test", "late");
+  await user.keyboard("{ArrowDown}");
+  await release([{ name: "Deann", email: "deann@x.test" }, joann]);
+  await new Promise((r) => setTimeout(r, 250));
+  expect(highlighted()).toBe("Joann");
+  await user.tab();
+  expect(chips()).toEqual(["Joann <joann@x.test>"]);
+});
+
+it("an arrow key's pick ends with the next letter, and with Escape", async () => {
+  const user = userEvent.setup();
+  render(<Harness />);
+  await typeAddress(user, serve([{ name: "Joann", email: "joann@x.test.au" }]), "ann@x.test", "");
+  await user.keyboard("{ArrowDown}");
+  expect(highlighted()).toBe("Joann");
+  await user.keyboard(".au");
+  expect(highlighted()).toBeNull();
+  await user.tab();
+  expect(chips()).toEqual(["ann@x.test.au"]);
+
+  await user.click(box());
+  await user.keyboard("nn@x.test");
+  await waitFor(() => expect(listedNames()).toEqual(["Joann"]));
+  await user.keyboard("{ArrowDown}{Escape}");
+  await user.tab();
+  expect(chips()).toEqual(["ann@x.test.au", "nn@x.test"]);
+});
+
+it.each(["", "late"])("a click takes the suggestion, a resting pointer doesn't (%s)", async (late) => {
+  const user = userEvent.setup();
+  render(<Harness />);
+  await typeAddress(user, serve([joann]), "ann@x.test", late);
+  await user.hover(screen.getByRole("option"));
+  expect(highlighted()).toBeNull();
+  await user.keyboard("{Enter}");
+  expect(chips()).toEqual(["ann@x.test"]);
+  cleanup();
+
+  render(<Harness />);
+  await typeAddress(user, serve([joann]), "ann@x.test", late);
+  await user.click(screen.getByRole("option"));
+  expect(chips()).toEqual(["Joann <joann@x.test>"]);
+});
+
+it.each(["Tab", "Enter"])("%s adds an address completed by a paste, with the earlier suggestion no longer highlighted", async (key) => {
+  const user = userEvent.setup();
+  render(<Harness />);
+  const server = serve([joann]);
+  await user.type(box(), "ann");
+  await waitFor(() => expect(highlighted()).toBe("Joann"));
+  server.hold();
+  await user.paste("@x.test");
+  expect(listedNames()).toEqual(["Joann"]);
+  expect(highlighted()).toBeNull();
+  await user.keyboard(`{${key}}`);
+  expect(chips()).toEqual(["ann@x.test"]);
+});
+
+it("highlights the typed address's contact when it arrives after the last key", async () => {
+  const user = userEvent.setup();
+  render(<Harness />);
+  const server = serve([joann, ann]);
+  const release = server.hold();
+  await user.click(box());
+  await user.paste(" ann@x.test ");
+  expect(highlighted()).toBeNull();
+  await release();
+  await waitFor(() => expect(highlighted()).toBe("Ann B"));
+  await user.keyboard("{Enter}");
+  expect(chips()).toEqual(["Ann B <ann@x.test>"]);
+});
+
+it.each<[string, Person, string]>([
+  ["a contact's second address", { name: "Ann B", email: ["ann@work.test", "ann@x.test"] }, "Ann B <ann@x.test>"],
+  ["somebody in the organisation", { ...ann, org: true }, "Ann B <ann@x.test>"]
+])("takes %s, behind a contact that only contains it", async (_what, person, chip) => {
+  const user = userEvent.setup();
+  render(<Harness />);
+  await typeAddress(user, serve([joann, person]), "ann@x.test", "");
+  await waitFor(() => expect(highlighted()).toBe("Ann B"));
+  await user.tab();
+  expect(chips()).toEqual([chip]);
+});
+
+it.each(["Tab", "Enter"])("%s on a name takes the highlighted suggestion", async (key) => {
+  const user = userEvent.setup();
+  render(<Harness />);
+  serve([joann, ann]);
+  await user.type(box(), "Ann B");
+  await waitFor(() => expect(highlighted()).toBe("Ann B"));
+  await user.keyboard(`{${key}}`);
+  expect(chips()).toEqual(["Ann B <ann@x.test>"]);
+});
+
+it.each(["", "late"])("a pasted list is nobody's address: no key turns it into a suggestion (%s)", async (late) => {
+  const user = userEvent.setup();
+  render(<Harness />);
+  const server = serve([joann, ann]);
+  await user.type(box(), "ann");
+  await waitFor(() => expect(highlighted()).not.toBeNull());
+  if (late) server.hold();
+  await user.clear(box());
+  await user.paste("ann@x.test, c@d.test; e@f.test");
+  if (!late) await screen.findByText("No matches");
+  expect(highlighted()).toBeNull();
+  await user.keyboard("{Enter}");
+  await user.tab();
+  expect(chips()).toEqual([]);
+  expect(box()).toHaveProperty("value", "ann@x.test, c@d.test; e@f.test");
+});
+
+it("Enter that ends an input method's composition adds nothing", async () => {
+  const user = userEvent.setup();
+  render(<Harness />);
+  await typeAddress(user, serve([joann]), "ann@x.test", "");
+  fireEvent.keyDown(box(), { key: "Enter", isComposing: true });
+  expect(chips()).toEqual([]);
 });

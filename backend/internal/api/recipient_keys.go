@@ -10,7 +10,6 @@ import (
 	"maps"
 	"net/http"
 	"net/mail"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -18,6 +17,7 @@ import (
 
 	"golang.org/x/net/idna"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -191,20 +191,8 @@ func (s *Server) recipientKeysFailed(userID string, err error) {
 		return
 	}
 	if ok, _ := s.keyErrorLog.allow(userID + "\x00" + address); ok {
-		s.logger.Error("recipient keys could not be read", "user_id", userID, "error", withoutAddresses(err.Error(), address))
+		s.logger.Error("recipient keys could not be read", "user_id", userID, "error", logging.WithoutAddresses(err.Error(), address))
 	}
-}
-
-// anyAddress is whatever looks like a mail address inside a text.
-var anyAddress = regexp.MustCompile(`[^\s"'<>(),;:=]+@[^\s"'<>(),;:=]+`)
-
-// withoutAddresses is an error's text for the log. A storage error can quote what it was
-// reading, so the address asked about and anything that looks like one are taken out.
-func withoutAddresses(text, asked string) string {
-	if asked != "" {
-		text = regexp.MustCompile(`(?i)`+regexp.QuoteMeta(asked)).ReplaceAllString(text, "[address]")
-	}
-	return anyAddress.ReplaceAllString(text, "[address]")
 }
 
 // hostedRecipientKeys is internalKeys for the lookup routes: it counts the addresses

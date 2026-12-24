@@ -1289,7 +1289,10 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   const runSearch = useEffectEvent(() => void performSearch());
   useEffect(() => {
     if (searchKey === lastSearchKeyRef.current) return;
-    const timer = setTimeout(() => runSearch(), 300);
+    const timer = setTimeout(() => {
+      // Enter may have searched for exactly this since the timer began.
+      if (searchKey !== lastSearchKeyRef.current) runSearch();
+    }, 300);
     return () => clearTimeout(timer);
   }, [searchKey]);
 
