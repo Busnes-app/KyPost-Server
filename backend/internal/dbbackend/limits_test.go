@@ -144,11 +144,10 @@ func TestEveryClientOfAServerProcessStartsAlike(t *testing.T) {
 	t.Cleanup(func() { pgdialect.LimitSessions.Store(false) })
 	ctx := context.Background()
 	plainURL := FreshDatabaseForTest(t)
-	url := plainURL + "&statement_timeout=60s&application_name=kypost-alike"
 	last, again := 0, 0
 	for i := range 12 {
-		// The server process may have been opened by somebody who asked for nothing.
-		plain, err := pgx.Connect(ctx, plainURL)
+		// The server process may have been opened by somebody who asked for other things only.
+		plain, err := pgx.Connect(ctx, plainURL+"&application_name=fence-restored-database-other")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -156,6 +155,11 @@ func TestEveryClientOfAServerProcessStartsAlike(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = plain.Close(ctx)
+		url, name := plainURL+"&statement_timeout=60s", "" // a server's pool has no name
+		if i%2 == 1 {
+			name = "kypost-alike"
+			url += "&application_name=" + name
+		}
 		p, err := pgdialect.NewPool(url, pgdialect.PoolOptions{MaxConns: 1})
 		if err != nil {
 			t.Fatal(err)
@@ -175,7 +179,7 @@ func TestEveryClientOfAServerProcessStartsAlike(t *testing.T) {
 				current_setting('default_transaction_read_only'), current_setting('default_transaction_isolation'))`).Scan(&pid, &got); err != nil {
 				t.Fatal(err)
 			}
-			if want := `1min 5s 30s "" kypost-alike off read committed`; got != want {
+			if want := `1min 5s 30s "" ` + name + ` off read committed`; got != want {
 				t.Errorf("client %d on process %d (before: %d), %s: %s, want %s", i, pid, last, when, got, want)
 			}
 			if pid == last && when == "after a release" {

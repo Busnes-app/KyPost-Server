@@ -429,8 +429,9 @@ func exportInto(ctx context.Context, schema, kindName, dest string) error {
 		return err
 	}
 	defer func() { _ = src.Rollback() }()
-	// A large table keeps the snapshot open while SQLite writes; not the pool's 30 s limit.
-	if _, err := src.ExecContext(ctx, `SET LOCAL idle_in_transaction_session_timeout = 0`); err != nil {
+	// A large table keeps its statement and the snapshot open while SQLite writes; not the
+	// pool's limits.
+	if _, err := src.ExecContext(ctx, `SET LOCAL idle_in_transaction_session_timeout = 0; SET LOCAL statement_timeout = 0`); err != nil {
 		return err
 	}
 	pg, err := pgTables(ctx, src)

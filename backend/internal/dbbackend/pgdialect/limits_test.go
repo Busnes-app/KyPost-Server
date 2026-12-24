@@ -26,6 +26,7 @@ func TestSessionLimitsWithoutStartupParameters(t *testing.T) {
 	LimitSessions.Store(true)
 	t.Cleanup(func() { LimitSessions.Store(false) })
 	ctx := context.Background()
+	bounded := &deadlines{}
 	open := func(statement string, startup map[string]string) *sql.DB {
 		t.Helper()
 		sep := "?"
@@ -42,7 +43,17 @@ func TestSessionLimitsWithoutStartupParameters(t *testing.T) {
 			delete(cfg.ConnConfig.RuntimeParams, name)
 		}
 		for name, v := range startup {
-			cfg.ConnConfig.RuntimeParams[name] = v
+			if name != "later" {
+				cfg.ConnConfig.RuntimeParams[name] = v
+			}
+		}
+		cfg.ConnConfig.Tracer = bounded
+		connect := cfg.AfterConnect
+		cfg.AfterConnect = func(ctx context.Context, c *pgx.Conn) error {
+			if _, err := c.Exec(ctx, startup["later"]); err != nil {
+				return err
+			}
+			return connect(ctx, c)
 		}
 		if p, err = pgxpool.NewWithConfig(ctx, cfg); err != nil {
 			t.Fatal(err)
@@ -69,6 +80,8 @@ func TestSessionLimitsWithoutStartupParameters(t *testing.T) {
 		{nil, "1min 5s 30s"},
 		{map[string]string{"statement_timeout": "30s", "idle_in_transaction_session_timeout": "15s"}, "30s 5s 15s"},
 		{map[string]string{"statement_timeout": "5min", "lock_timeout": "1s"}, "1min 1s 30s"},
+		// Set on a server session that started without them, as a pooler can: RESET ALL drops them.
+		{map[string]string{"later": "SET statement_timeout = '60s'; SET lock_timeout = '1s'"}, "1min 1s 30s"},
 	} {
 		db := open("60s", c.startup)
 		var pid int
@@ -82,6 +95,16 @@ func TestSessionLimitsWithoutStartupParameters(t *testing.T) {
 		if got, again := limits(db); got != c.want || again == pid {
 			t.Fatalf("started with %v, after a reconnect (%d, %d): %s, want %s", c.startup, pid, again, got, c.want)
 		}
+	}
+	if bounded.with == 0 || bounded.without != 0 {
+		t.Fatalf("the step that sets the limits has a deadline %d times and none %d times", bounded.with, bounded.without)
+	}
+	// Whoever started the server session, a pool without a name stays without one.
+	db := open("60s", map[string]string{"application_name": "fence-restored-database-other"})
+	limits(db)
+	var name string
+	if err := db.QueryRowContext(ctx, `SELECT current_setting('application_name')`).Scan(&name); err != nil || name != "" {
+		t.Fatalf("after a reset the session is called %q (%v)", name, err)
 	}
 	// A connection that was being opened while the limits were switched on, and one that was
 	// open before, are not lent any more.
@@ -125,7 +148,7 @@ func TestSessionLimitsWithoutStartupParameters(t *testing.T) {
 		t.Fatalf("opened during the switch and lent with lock_timeout %s", got)
 	}
 	var pg *pgconn.PgError
-	db := open("200ms", nil)
+	db = open("200ms", nil)
 	if _, err := db.ExecContext(ctx, `SELECT pg_sleep(20)`); !errors.As(err, &pg) || pg.Code != "57014" {
 		t.Fatalf("a statement over the limit: %v", err)
 	}
@@ -134,3 +157,19 @@ func TestSessionLimitsWithoutStartupParameters(t *testing.T) {
 		t.Fatalf("a connection whose limit could not be set was used: %v", err)
 	}
 }
+
+// deadlines counts the statements that set the limits, by whether they have a deadline.
+type deadlines struct{ with, without int }
+
+func (d *deadlines) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(q.SQL, "pg_settings") {
+		if _, ok := ctx.Deadline(); ok {
+			d.with++
+		} else {
+			d.without++
+		}
+	}
+	return ctx
+}
+
+func (*deadlines) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
