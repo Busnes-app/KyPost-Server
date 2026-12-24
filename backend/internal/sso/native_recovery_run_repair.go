@@ -110,8 +110,9 @@ type NativeRecoveryRepairSteps struct {
 	// them may be written back.
 	Admit func(ctx context.Context, u *DirectoryUser, orgID, reason string) (erased bool, err error)
 	// Account makes the local account match u, as for a directory event. again: u is what the
-	// directory held already, so a pause it does not mention stays.
-	Account func(ctx context.Context, u DirectoryUser, again bool) (fence bool, err error)
+	// directory held already, so a pause it does not mention stays. paused: the run itself pauses
+	// them, so a pause that was lifted since comes back.
+	Account func(ctx context.Context, u DirectoryUser, again, paused bool) (fence bool, err error)
 	// End ends every credential the person had before.
 	End func(ctx context.Context) error
 }
@@ -154,7 +155,7 @@ func (s *LifecycleStore) RepairNativeRecoveryPersonHeld(ctx context.Context, roo
 			if _, err := current(); err != nil {
 				return false, err
 			}
-			return steps.Account(ctx, u, again)
+			return steps.Account(ctx, u, again, again && evidence.paused(row))
 		}
 	}
 	switch {
@@ -247,11 +248,14 @@ func (s *LifecycleStore) closeDirectoryHeld(ctx context.Context, issuer string, 
 		if err != nil {
 			return err
 		}
+		key := directoryKey(issuer, u.ID)
+		prior := f.Directory[key]
+		if prior.Revision > revision {
+			return recoveryRefused("a newer update of %s arrived in between", u.ID)
+		}
 		if _, err := apply(); err != nil {
 			return err
 		}
-		key := directoryKey(issuer, u.ID)
-		prior := f.Directory[key]
 		resource := u
 		if prior.Resource != nil && !erased && !*u.Active {
 			resource = *prior.Resource

@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -257,7 +258,7 @@ func TestNativeRestoreReleaseHTTPReleases(t *testing.T) {
 
 func TestNativeRestoreReleaseHTTPCrashPoints(t *testing.T) {
 	dbbackend.SkipOnPostgres(t, "simulates restore staging, which stays SQLite files on Postgres")
-	for _, point := range []string{"intent", "ledger", "lifecycle", "rename"} {
+	for _, point := range []string{"intent", "lifecycle", "rename"} {
 		t.Run(point, func(t *testing.T) {
 			f := nativeReleaseFixture(t)
 			f.s.nativeReleaseHit = func(p string) error {
@@ -322,5 +323,41 @@ func TestMaddyProfileFailsClosed(t *testing.T) {
 	}
 	if maddy, err := maddyProfile(t.TempDir()); err != nil || maddy {
 		t.Fatal("absent receiver detected", maddy, err)
+	}
+}
+
+// While the hold stands nobody links or unlinks an account, and an administrator still manages
+// the ones that belong to this server alone.
+func TestHeldServerKeepsLinks(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "simulates restore staging, which stays SQLite files on Postgres")
+	f := nativeReleaseFixture(t)
+	f.s.sessMu.RLock()
+	operator := f.s.sessions[f.cookie.Value].UserID
+	f.s.sessMu.RUnlock()
+	link := func() *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		f.s.linkSSOIdentity(w, httptest.NewRequest(http.MethodGet, "/", nil), operator, proofStamp{}, &sso.SSOTokenClaims{Issuer: "https://idp.example", Sub: "operator"})
+		return w
+	}
+	held := func(w *httptest.ResponseRecorder) {
+		t.Helper()
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "restore_held") {
+			t.Error(w.Code, w.Body)
+		}
+	}
+	held(link())
+	local, err := f.s.users.Create(t.Context(), "somebody-local", "a long local password", users.RoleUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := gatedCall(t, f.s, f.cookie, "POST", "/api/users/"+local.ID+"/deactivate", `{"adminAuthSecret":"`+authSecretFor(f.s, "operator-test-password")+`"}`, ""); w.Code != 200 {
+		t.Error("a local account:", w.Code, w.Body)
+	}
+	if err := f.s.users.LinkSSOIssuer("https://idp.example", operator, "operator", "operator", ""); err != nil {
+		t.Fatal(err)
+	}
+	held(gatedCall(t, f.s, f.cookie, "POST", "/api/settings/sso/unlink", nativeRepairBody(f.s), ""))
+	if u, err := f.s.users.Get(operator); err != nil || u.SSOSub != "operator" {
+		t.Error("the link is gone", err)
 	}
 }

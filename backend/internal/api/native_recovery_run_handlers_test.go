@@ -684,7 +684,7 @@ func TestRecoveryReleaseHoldsNoAccountTransaction(t *testing.T) {
 		return nil
 	}
 	c.want(release(), 200, `"released":true`)
-	if points != 4 {
+	if points != 3 {
 		t.Error("points:", points)
 	}
 }
@@ -934,6 +934,194 @@ func TestRecoveryReleaseLateRename(t *testing.T) {
 	}
 }
 
+// TestRecoveryReleaseAfterANewChallenge: a release that lost its lock goes on after somebody
+// started again, and after the directory has moved. The hold stands and the newer entry stays.
+func TestRecoveryReleaseAfterANewChallenge(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	fingerprint := sha256.Sum256([]byte(testSyncKey))
+	challenges := map[string]func(*recoveryCell, []users.User) error{
+		"in parts": func(c *recoveryCell, all []users.User) error {
+			_, err := c.srv.ssoLifecycle.BeginNativeRecoverySetHeld(t.Context(), c.srv.stateDir, c.srv.ssoStore.Load(), []byte(testSyncKey), all, "paired-system", hex.EncodeToString(fingerprint[:]), true)
+			return err
+		},
+		"version 1": func(c *recoveryCell, all []users.User) error {
+			_, err := c.srv.ssoLifecycle.BeginNativeRecoveryHeld(t.Context(), c.srv.stateDir, c.srv.ssoStore.Load(), []byte(testSyncKey), all, "paired-system", hex.EncodeToString(fingerprint[:]))
+			return err
+		},
+	}
+	for name, challenge := range challenges {
+		for _, point := range []string{"plan", "intent", "lifecycle"} { // where the release stood still
+			for _, moved := range []bool{false, true} {
+				t.Run(fmt.Sprint(name, " after the ", point, ", directory moved ", moved), func(t *testing.T) {
+					c := newRecoveryCell(t)
+					life := c.srv.ssoLifecycle
+					run := c.begin()
+					c.want(c.call("part", c.kid.part(run.Requests[0])), 200)
+					c.repair()
+					all, err := c.srv.users.List()
+					if err != nil {
+						t.Fatal(err)
+					}
+					begun := false
+					again := func(at string) error {
+						if at != point {
+							return nil
+						}
+						begun = true
+						if err := challenge(c, all); err != nil {
+							t.Fatal(err)
+						}
+						if moved {
+							c.kid.next = 500
+							u := sso.DirectoryUser{Schemas: []string{"urn:ietf:params:scim:schemas:core:2.0:User"}, ID: "member-b", ExternalID: "member-b", UserName: "member-b", Active: new(true)}
+							u.Meta.Version = `W/"501"`
+							event := syncauth.Event{ID: "ev-moved", Type: "user.updated", At: time.Now()}
+							if _, err := life.ApplyDirectoryUserHeld(t.Context(), c.kid.issuer, event, u, "digest", func(context.Context) (bool, error) { return false, nil }); err != nil {
+								t.Fatal(err)
+							}
+						}
+						return nil
+					}
+					statement := c.kid.statement(run.Nonce, true, nil)
+					body, err := base64.StdEncoding.DecodeString(statement["bodyBase64"].(string))
+					if err != nil {
+						t.Fatal(err)
+					}
+					headers := syncauth.Headers{Signature: statement["signature"].(string), Timestamp: statement["timestamp"].(string), EventType: statement["eventType"].(string), EventID: statement["eventId"].(string)}
+					attempt := life.BeginNativeRestoreReleaseHeld(t.Context(), c.srv.stateDir)
+					plan, err := life.PlanNativeRecoveryRunReleaseHeld(t.Context(), c.srv.stateDir, c.srv.ssoStore.Load(), []byte(testSyncKey), all, attempt, body, headers, c.staff.ID, time.Now().UTC())
+					if err != nil {
+						t.Fatal(err)
+					}
+					_ = again("plan")
+					if err = plan.RecordIntent(t.Context()); err == nil {
+						_ = again("intent")
+						err = plan.Commit(t.Context(), again)
+					}
+					if err == nil || !begun || !releaseHeld(t, c.srv) {
+						t.Fatalf("the old release ended the hold (%v)", err)
+					}
+					if d, _, err := life.Directory(c.kid.issuer, "member-b"); err != nil || moved && d.Revision != 501 {
+						t.Fatalf("the newer entry is gone: %+v %v", d, err)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestRecoveryReleaseMeetsTheEarlierRename: the rename of a broken release commits while the next
+// one takes over. That is told as released and as nothing else, and repeating it confirms.
+func TestRecoveryReleaseMeetsTheEarlierRename(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	c := newRecoveryCell(t)
+	release := c.ready()
+	c.srv.nativeReleaseHit = func(point string) error {
+		if point == "lifecycle" {
+			return errors.New("crash")
+		}
+		return nil
+	}
+	c.want(release(), http.StatusConflict, "The run is kept")
+	c.srv.nativeReleaseHit = nil
+	documents, err := dbbackend.Open(filepath.Join(c.srv.stateDir, "volumes.db"), dbbackend.Options{Kind: "volumes"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer documents.Close()
+	tx, err := documents.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if n, err := tx.Exec(`UPDATE documents SET path=? WHERE path=?`, sso.NativeRestoreReleasedFile, sso.NativeRestoreHoldFile); err != nil {
+		t.Fatal(err)
+	} else if rows, _ := n.RowsAffected(); rows != 1 {
+		t.Fatal("no hold", rows)
+	}
+	answer := make(chan *httptest.ResponseRecorder, 1)
+	go func() { answer <- release() }()
+	for waiting, end := 0, time.Now().Add(30*time.Second); waiting == 0; time.Sleep(10 * time.Millisecond) {
+		if err := documents.QueryRow(`SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'`).Scan(&waiting); err != nil || time.Now().After(end) {
+			t.Fatal("the next release did not wait for the rename", err)
+		}
+		select {
+		case w := <-answer:
+			t.Fatal("the next release did not wait for the rename:", w.Code, w.Body)
+		default:
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	c.want(<-answer, 200, `"released":true`, `"confirmed":false`)
+	c.want(release(), 200, `"alreadyReleased":true`)
+	if got := c.releaseAudit(); !slices.Equal(got, []string{"started", "failed", "completed"}) {
+		t.Error("the audit:", got)
+	}
+}
+
+// TestHeldServerLeavesAccessToKyIdentity: until the release nobody changes the access of a linked
+// account here, not even between the release's checks and its last step.
+func TestHeldServerLeavesAccessToKyIdentity(t *testing.T) {
+	c := newRecoveryCell(t)
+	release := c.ready()
+	before := c.user("member-b")
+	refused := func() {
+		t.Helper()
+		for _, route := range []struct{ method, path, body string }{
+			{http.MethodPut, "", `{"role":"admin"}`}, {http.MethodPost, "/deactivate", ""}, {http.MethodPost, "/reactivate", ""},
+		} {
+			w := c.staffCall(c.staff, route.method, "/api/users/"+before.ID+route.path, route.body, orgB)
+			if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"restore_held"`) {
+				t.Error(route.path, w.Code, w.Body)
+			}
+		}
+		if u := c.user("member-b"); u.Active != before.Active || u.Role != before.Role || u.CredentialGeneration != before.CredentialGeneration {
+			t.Errorf("changed: %+v", u)
+		}
+	}
+	refused()
+	if dbbackend.Postgres() { // elsewhere the release holds the accounts' own lock
+		c.srv.nativeReleaseHit = func(point string) error {
+			if point == "lifecycle" {
+				c.srv.sessMu.RUnlock()
+				defer c.srv.sessMu.RLock()
+				refused()
+			}
+			return nil
+		}
+	}
+	c.want(release(), 200, `"released":true`)
+	if w := c.staffCall(c.staff, http.MethodPost, "/api/users/"+before.ID+"/deactivate", "", orgB); w.Code != 200 {
+		t.Error("after the release:", w.Code, w.Body)
+	}
+}
+
+// TestRecoveryReleaseMissesALiftedPause: whoever the evidence only pauses must be paused at
+// the release. The next repair sets the pause again, also on an account that was deactivated.
+func TestRecoveryReleaseMissesALiftedPause(t *testing.T) {
+	c := newRecoveryCell(t)
+	c.kid.people["member-b"] = orgUser("member-b", orgB, false)
+	c.kid.people["member-b"]["ky_reason"] = "org_not_active"
+	release := c.ready()
+	id := c.user("member-b").ID
+	for name, change := range map[string]func() error{
+		"lifted":      func() error { _, err := c.srv.users.SetPaused(id, false); return err },
+		"deactivated": func() error { _, err := c.srv.users.Deactivate(id); return err },
+	} {
+		if err := change(); err != nil {
+			t.Fatal(err)
+		}
+		c.want(release(), http.StatusConflict, "account "+id+" is not what the directory says")
+		c.repair()
+		if u := c.user("member-b"); !u.Active || !u.Paused {
+			t.Fatalf("%s, then repaired: active %v, paused %v", name, u.Active, u.Paused)
+		}
+	}
+	c.want(release(), 200, `"released":true`)
+}
+
 // TestRecoveryReleaseTakesALongStatement: many open updates make a statement longer than most
 // requests may be.
 func TestRecoveryReleaseTakesALongStatement(t *testing.T) {
@@ -1070,8 +1258,10 @@ func TestRecoveryRunTellsPhones(t *testing.T) {
 	if st := c.status(); st.RepairedAt == nil || len(st.Failed) != 0 {
 		t.Fatalf("%+v", st)
 	}
-	if w := c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, false, nil)}); strings.Contains(w.Body.String(), "changed since") {
-		t.Fatal(w.Body)
+	// One update that is still open is the only thing in the way.
+	w := c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, true, map[string]string{name(0): "waiting"})})
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "an update of "+name(0)+" has not arrived") || strings.Contains(w.Body.String(), "changed since") || strings.Contains(w.Body.String(), "is not what the directory says") {
+		t.Fatal(w.Code, w.Body)
 	}
 	for i, tc := range cases {
 		hears(i, "after the repair", tc.heard)

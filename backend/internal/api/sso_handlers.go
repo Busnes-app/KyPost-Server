@@ -894,6 +894,9 @@ func (s *Server) linkSSOIdentity(w http.ResponseWriter, r *http.Request, userID 
 		http.NotFound(w, r)
 		return
 	}
+	if s.refuseWhileHeld(w, true) {
+		return
+	}
 	// One subject, one account. Without this an identity already linked
 	// elsewhere could be attached a second time, and GetBySSOSub would then
 	// resolve a login to whichever of the two happened to be indexed.
@@ -1144,6 +1147,9 @@ func (s *Server) handleSSOUnlink(w http.ResponseWriter, r *http.Request) {
 	u, err := s.users.Get(auth.UserID)
 	if err != nil {
 		http.Error(w, "user unavailable", http.StatusInternalServerError)
+		return
+	}
+	if s.refuseWhileHeld(w, u.SSOSub != "") {
 		return
 	}
 	if u.SSOSub != "" && !u.HasLocalCredential() {

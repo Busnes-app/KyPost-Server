@@ -580,6 +580,14 @@ func (s *Server) applyDirectoryUserContext(ctx context.Context, issuer string, u
 			}
 			return false, &syncRefusal{http.StatusServiceUnavailable, &syncFailure{"failed to reactivate user", err}}
 		}
+		// Only the repair of a restore pauses somebody it finds deactivated: the hold keeps
+		// them out until this is written.
+		if paused {
+			if _, err := s.users.SetPaused(existing.ID, true); err != nil {
+				status, err := syncErrStatus(err, "failed to pause user")
+				return false, &syncRefusal{status, err}
+			}
+		}
 	} else if existing.Paused && !paused {
 		// Nothing was ended, so nothing is owed: the kept sign-ins work again.
 		if _, err := s.users.SetPaused(existing.ID, false); err != nil {

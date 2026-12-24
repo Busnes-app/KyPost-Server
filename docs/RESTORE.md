@@ -452,7 +452,9 @@ A `409` lists the failed preconditions and keeps the hold; one reading
 parts only a new statement: send the release again); a `503` wrote
 nothing, so retry. `200` with `confirmed:false` means released but not yet
 confirmed durable: repeat the request. A repeated request after success answers
-`alreadyReleased:true`. Do not downgrade below this version
+`alreadyReleased:true`. Until the release only KyIdentity decides about the accounts linked to
+it: changing their role, deactivating, reactivating, linking and unlinking answer `409`
+(`restore_held`). Do not downgrade below this version
 afterwards ([rollback](NATIVE_RESTORE_RELEASE.md#rollback)).
 
 ### Releasing a hosted cell, or more than 256 people

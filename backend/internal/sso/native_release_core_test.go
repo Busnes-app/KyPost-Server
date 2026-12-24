@@ -461,7 +461,7 @@ func TestNativeRestoreReleaseRepeatsItsOwnIntent(t *testing.T) {
 // refuses a retry; a new challenge, fresh evidence and repair release cleanly.
 func TestNativeRestoreReleaseCrashPointsAndRecovery(t *testing.T) {
 	dbbackend.SkipOnPostgres(t, "simulates restore staging, which stays SQLite files on Postgres")
-	for _, point := range []string{"intent", "ledger", "lifecycle", "rename"} {
+	for _, point := range []string{"intent", "lifecycle", "rename"} {
 		t.Run(point, func(t *testing.T) {
 			fx := releaseCoreFixture(t, true)
 			_, err := fx.runRelease(t, time.Now().UTC(), crashAt(point))

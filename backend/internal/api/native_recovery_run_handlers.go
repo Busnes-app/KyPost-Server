@@ -49,6 +49,10 @@ func (s *Server) writeRecoveryRefused(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "refused; the hold stays", "reasons": refused.Reasons, "restoreHeld": true})
 		return
 	}
+	if errors.Is(err, sso.ErrNativeReleaseUnconfirmed) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "an earlier release has just gone through; repeat the release request to confirm it"})
+		return
+	}
 	if !errors.Is(err, sso.ErrNativeRecovery) {
 		s.logger.Error("native recovery step failed; restore remains held", "error", logging.WithoutAddresses(err.Error()))
 	}
@@ -308,14 +312,14 @@ func (s *Server) recoverySteps(issuer, subject string) sso.NativeRecoveryRepairS
 			paused = paused && *u.Active
 			return tenancy.Purged(ctx, s.tenancy, org, subject)
 		},
-		Account: func(ctx context.Context, u sso.DirectoryUser, again bool) (bool, error) {
+		Account: func(ctx context.Context, u sso.DirectoryUser, again, pause bool) (bool, error) {
 			keep := paused
 			if again {
 				existing, _, err := account()
 				if err != nil {
 					return false, err
 				}
-				keep = existing.Paused
+				keep = existing.Paused || pause
 			}
 			return s.applyDirectoryUserContext(ctx, issuer, u, keep)
 		},

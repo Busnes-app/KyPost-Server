@@ -253,7 +253,7 @@ func (fx recoveryRunFixture) repair(t *testing.T) {
 	}
 	steps := NativeRecoveryRepairSteps{
 		Admit:   func(context.Context, *DirectoryUser, string, string) (bool, error) { return false, nil },
-		Account: func(context.Context, DirectoryUser, bool) (bool, error) { return false, nil },
+		Account: func(context.Context, DirectoryUser, bool, bool) (bool, error) { return false, nil },
 		End:     func(context.Context) error { return nil },
 	}
 	for _, i := range r.Order {
@@ -499,7 +499,7 @@ func TestRecoveryRunPauseKeepsRoles(t *testing.T) {
 				}
 				return false, nil
 			},
-			Account: func(context.Context, DirectoryUser, bool) (bool, error) { return false, nil },
+			Account: func(context.Context, DirectoryUser, bool, bool) (bool, error) { return false, nil },
 			End:     func(context.Context) error { return nil },
 		}
 		if err := fx.life.RepairNativeRecoveryPersonHeld(fx.ctx, fx.root, fx.settings, recoverySetKey, r, 0, steps); err != nil || !asked {
@@ -571,5 +571,42 @@ func TestQualificationNamesOnlyWhatItRead(t *testing.T) {
 	cancel()
 	if named, reasons, _ = all(over); named != 0 || !strings.Contains(reasons, "stopped before") {
 		t.Errorf("out of time, %d named: %s", named, reasons)
+	}
+}
+
+// Somebody who joined after the challenge and was erased since keeps an inactive entry without
+// a profile. Their update came, so they hold up nothing; one with no entry at all does.
+func TestRecoveryRunErasedNewcomerHoldsUpNothing(t *testing.T) {
+	fx := newRecoveryRunFixture(t, 2)
+	run, _ := fx.begin(t)
+	if err := fx.importPart(t, run, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	fx.repair(t)
+	doc, progress, _, err := fx.life.loadRecoveryRun(fx.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := fx.life.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Directory[directoryKey(run.Issuer, "erased")] = DirectoryState{Revision: 9, Digest: "d", EventID: "e"}
+	journal, authority, _, err := fx.life.runReleaseReasons(fx.ctx, f, doc, progress, []string{"erased", "unheard-of"}, nil, nil)
+	if err != nil || len(journal) != 0 || len(authority) != 1 || !strings.HasPrefix(authority[0], "unheard-of is not in the evidence") {
+		t.Fatal(journal, authority, err)
+	}
+}
+
+// Closing somebody never lowers their number, and nothing of theirs is touched then.
+func TestCloseDirectoryKeepsANewerUpdate(t *testing.T) {
+	fx := newRecoveryRunFixture(t, 1)
+	fx.update(t, "p00000", 20, true)
+	touched := false
+	u := DirectoryUser{ID: "p00000", ExternalID: "p00000", Active: new(false)}
+	err := fx.life.closeDirectoryHeld(fx.ctx, fx.settings.IssuerURL, u, 19, false, func() (bool, error) { touched = true; return false, nil })
+	wantRefused(t, err, "newer update of p00000")
+	if d, _, err := fx.life.Directory(fx.settings.IssuerURL, "p00000"); err != nil || touched || !d.Active || d.Revision != 20 {
+		t.Fatalf("%+v touched=%v %v", d, touched, err)
 	}
 }

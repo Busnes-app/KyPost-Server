@@ -27,23 +27,40 @@ func TestEachStoreReadsEveryStoreOfItsKind(t *testing.T) {
 			t.Fatal(err)
 		}
 		if i == 7 {
-			if _, err := db.Exec(`DROP TABLE mark`); err != nil {
+			if _, err := db.Exec(`ALTER TABLE mark RENAME COLUMN n TO m`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if i == 3 {
+			if _, err := db.Exec(`DROP SCHEMA ` + QuoteIdent(schemaOf(t, db)) + ` CASCADE`); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
+	// What a store without its schema would read instead.
+	cat, err := root(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cat.Exec(`CREATE TABLE public.mark (n BIGINT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cat.Exec(`INSERT INTO public.mark(n) VALUES(1000)`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = cat.Exec(`DROP TABLE public.mark`) })
 	const stores = 60 // more than one transaction reads
 	want := []int{}
 	for i := range stores {
 		open("each", i)
-		if i != 7 {
+		if i != 7 && i != 3 {
 			want = append(want, i)
 		}
 	}
 	open("other", 99)
 	got := []int{}
 	refused := errors.New("not this one")
-	err := EachStore(t.Context(), "each", func(_ Store, tx *sql.Tx) error {
+	err = EachStore(t.Context(), "each", func(_ Store, tx *sql.Tx) error {
 		var n int
 		if err := tx.QueryRow(`SELECT n FROM mark WHERE n >= ?`, 0).Scan(&n); err != nil {
 			return err
@@ -59,7 +76,7 @@ func TestEachStoreReadsEveryStoreOfItsKind(t *testing.T) {
 		t.Errorf("read %v, want %v", got, want)
 	}
 	var unread *UnreadStores
-	if !errors.Is(err, refused) || !errors.As(err, &unread) || len(unread.Paths) != 2 || !strings.HasSuffix(unread.Paths[0], "each-07.db") || !strings.HasSuffix(unread.Paths[1], "each-55.db") || !strings.Contains(err.Error(), "each-55.db") {
+	if !errors.Is(err, refused) || !errors.As(err, &unread) || len(unread.Paths) != 3 || !strings.HasSuffix(unread.Paths[0], "each-03.db") || !strings.HasSuffix(unread.Paths[1], "each-07.db") || !strings.HasSuffix(unread.Paths[2], "each-55.db") || !strings.Contains(err.Error(), "each-55.db") {
 		t.Errorf("the error is %v", err)
 	}
 }
@@ -114,4 +131,12 @@ func TestEachStoreOnlyReads(t *testing.T) {
 	if !errors.As(err, &unread) || len(unread.Paths) != 20 || !unread.Stopped || tried != 20 {
 		t.Errorf("tried %d: %v", tried, err)
 	}
+}
+
+func schemaOf(t *testing.T, db *sql.DB) (name string) {
+	t.Helper()
+	if err := db.QueryRow(`SELECT current_schema()`).Scan(&name); err != nil {
+		t.Fatal(err)
+	}
+	return name
 }

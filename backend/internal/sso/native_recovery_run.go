@@ -211,7 +211,7 @@ type NativeRecoveryRunRequest struct {
 // version. It returns what KyIdentity has to sign. Caller holds the fences of
 // BeginNativeRecoveryHeld, which stays the way for up to 256 people.
 func (s *LifecycleStore) BeginNativeRecoverySetHeld(ctx context.Context, root string, settings SSOSettings, key []byte, accounts []users.User, systemID, fingerprint string, hosted bool) (*NativeRecoveryRunRequest, error) {
-	epoch, err := nativeRecoveryEpoch(root)
+	hold, err := readRestoreHold(filepath.Join(root, NativeRestoreHoldFile))
 	if err != nil || !settings.Enabled || settings.IssuerURL == "" || settings.ClientID == "" || len(key) < syncauth.MinKeyBytes || !nativeRecoveryIdentifier(systemID) {
 		return nil, ErrNativeRecovery
 	}
@@ -223,7 +223,7 @@ func (s *LifecycleStore) BeginNativeRecoverySetHeld(ctx context.Context, root st
 	if err != nil {
 		return nil, err
 	}
-	c, start, _, err := recoverySubjects(epoch, settings, key, accounts, f, ledger, true)
+	c, start, _, err := recoverySubjects(hold.epoch, settings, key, accounts, f, ledger, true)
 	if err != nil {
 		return nil, err
 	}
@@ -241,18 +241,23 @@ func (s *LifecycleStore) BeginNativeRecoverySetHeld(ctx context.Context, root st
 		return nil, err
 	}
 	now := time.Now().UTC()
-	run := recoveryRunDoc{recoveryRun: recoveryRun{Epoch: epoch, Issuer: settings.IssuerURL, ClientID: settings.ClientID, SystemID: systemID, Hosted: hosted, KeyFingerprint: c.KeyFingerprint, Nonce: nonce,
+	run := recoveryRunDoc{recoveryRun: recoveryRun{Epoch: hold.epoch, Issuer: settings.IssuerURL, ClientID: settings.ClientID, SystemID: systemID, Hosted: hosted, KeyFingerprint: c.KeyFingerprint, Nonce: nonce,
 		Count: len(c.Subjects), SetSHA256: recoverySetSHA256(c.Subjects), CreatedAt: now, ExpiresAt: now.Add(nativeRecoveryRunTime)}}
 	for _, id := range c.Subjects {
 		run.People = append(run.People, recoveryStart{ID: id, Start: start[id]})
 	}
-	// From the first write nobody works on the old run any more. Its numbers count until the new
+	if err := s.settleHoldHeld(ctx, root, hold); err != nil {
+		return nil, err
+	}
+	// From here on nobody works on the old run any more. Its numbers count until the new
 	// list, which has taken them over, replaces it; the new run is open with the last write.
 	if err := s.writeRecoveryDoc(ctx, recoveryProgressFile, recoveryProgress{}); err != nil {
 		return nil, err
 	}
-	f.RecoveryChallenge, f.RecoveryReceipt, f.RecoveryRepair, f.RestoreRelease = nil, nil, nil, nil
-	if err := s.persistLifecycle(f); err != nil {
+	if err := s.changeLifecycle(ctx, func(f *lifecycleFile) error {
+		f.RecoveryChallenge, f.RecoveryReceipt, f.RecoveryRepair, f.RestoreRelease = nil, nil, nil, nil
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	if err := s.writeRecoveryDoc(ctx, recoveryRunFile, run); err != nil {
