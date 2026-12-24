@@ -235,6 +235,7 @@ func TestRelayCellFeedbackCountsRecipientOnce(t *testing.T) {
 		CellSigner:      signer,
 		Orgs:            &tenancy.Gate{DB: cache, Cells: []string{"eu-central-1"}},
 		CheckEncryption: func(context.Context, mailbox.OutboundJob) error { return nil },
+		Sealed:          func(context.Context, mailbox.OutboundDelivery) (bool, error) { return true, nil },
 		Admission:       admitter.Admit,
 		Install:         config.HostedSendQuota,
 	}

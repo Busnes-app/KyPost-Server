@@ -268,7 +268,7 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 			if len(recipients) == 0 || raw == "" {
 				continue
 			}
-			if s.multiTenant() {
+			if s.encryptedOnly() {
 				raw = string(outboundscan.WithoutNames([]byte(raw)))
 			}
 			if err := validateDeliveryFrom(raw, from); err != nil {
@@ -284,7 +284,7 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 			}
 			deliveries = append(deliveries, mailbox.OutboundDelivery{Recipients: recipients, Raw: []byte(raw)})
 		}
-		if s.multiTenant() {
+		if s.encryptedOnly() {
 			req.SentCopy, req.DraftCopy = string(outboundscan.WithoutNames([]byte(req.SentCopy))), string(outboundscan.WithoutNames([]byte(req.DraftCopy)))
 			keptSent = string(outboundscan.WithoutNames([]byte(keptSent)))
 		}

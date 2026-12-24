@@ -1373,17 +1373,25 @@ Self-hosted servers have no such rule.
   The separator between the parts is visible, so only the random ones our apps write pass.
 - **Kept copies:** Sent and Drafts copies must pass `SealedMail` too, also a draft saved by
   itself.
-- **Exceptions, a closed list:** automatic replies and notices, which this server writes
-  itself (`mailbox.OutboundJob.ServerWritten`). No request field sets them.
+- **The only exception:** automatic replies, which this server writes itself
+  (`mailbox.OutboundJob.ServerWritten`). They are encrypted when they arrive, not before. The
+  owner accepted this for launch, and the website says so. No request field makes a message one.
 - **Calendar mail is no exception:** an invitation, change, cancellation or answer is
   readable, so it goes by mail only to people on other servers. KyCalendar gets `409 encryption_required` and nothing is sent.
-- **Accepted mail:** a message already in the outbox goes out as it was accepted, also
-  when it is retried. Scheduled mail is checked when it is accepted and when it is due;
-  if the rule refuses it by then, it goes back to Drafts.
+- **Mail that waits is checked again** before every attempt to deliver it (`NativeOutbound.Sealed`,
+  `DeliverySealed`): it may have been stored while the server only counted, or a key was
+  replaced since. What the rule no longer allows isn't sent. The sender gets a notice in the
+  Inbox naming exactly who didn't get it, and where the message is: back in Drafts if nobody got
+  it, else in Sent. Deliveries to others go on. While a recipient's key can't be read, that
+  delivery waits and is tried again. A worker without the check holds all mail of organisations.
+- **Scheduled mail** is checked when it is accepted and when it is due; if the rule refuses it
+  by then, it goes back to Drafts.
 - **Unknown is not "no key":** a state that can't be read answers `503`, and nothing is sent.
 - **Switch:** `KYPOST_INTERNAL_ENCRYPTION` ([CONFIGURATION.md](CONFIGURATION.md)). Each
   finding is one log line, `member encryption`, with the path, mode, reason and number of
-  recipients, and no address. With `report` a message that would be refused is sent. A send
+  recipients (`count`), and no address. With `report` a message that would be refused is sent,
+  exactly as it was written: also names in To and Cc stay, and don't count as a finding. Reading
+  the keys holds a send up for a second at most; past that the reason is `not_told`. A send
   is checked by its route and again by the outbox, so count the lines with path `outbox`,
   and `saved_copy` from the routes. Recipients without a key are the reason `no_key`.
 - **Clients follow the switch:** both lookup answers carry `encryptedOnly`, true while the

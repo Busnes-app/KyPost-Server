@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -61,13 +62,116 @@ func (s *Server) requireMemberEncryption(ctx context.Context, caller AuthContext
 		return nil
 	}
 	mode, _ := config.InternalEncryption() // enforce beside an error
+	if mode == config.EncryptionReport {
+		s.reportMemberEncryption(ctx, caller, path, deliveries)
+		return nil
+	}
+	refused, counts, err := s.memberEncryption(ctx, caller.UserID, deliveries)
+	if err != nil {
+		s.recipientKeysFailed(caller.UserID, err)
+		s.countMemberEncryption(path, mode, "keys_unreadable", 1)
+		return fmt.Errorf("%w: %w", errMemberKeys, err)
+	}
+	for reason, n := range counts {
+		s.countMemberEncryption(path, mode, reason, n)
+	}
+	if len(refused.recipients) == 0 {
+		return nil
+	}
+	if caller.UserID == "" {
+		return refused
+	}
+	told := map[string]resolvedKey{}
+	for _, recipient := range refused.recipients {
+		told[strings.ToLower(strings.TrimSpace(recipient))] = resolvedKey{Usable: !slices.Contains(refused.noKey, recipient)}
+	}
+	u, err := s.users.Get(caller.UserID)
+	if err == nil {
+		err = s.chargeKeyLookups(ctx, u, told)
+	}
+	switch {
+	case errors.Is(err, tenancy.ErrKeyLookupQuota):
+		return err
+	case err != nil:
+		s.recipientKeysFailed(caller.UserID, err)
+		return fmt.Errorf("%w: %w", errMemberKeys, err)
+	}
+	return refused
+}
+
+// DeliverySealed asks the rule again for a stored delivery that is about to go out (sso
+// NativeOutbound.Sealed). Under report everything goes, counted once when it was stored.
+func (s *Server) DeliverySealed(ctx context.Context, d mailbox.OutboundDelivery) (bool, error) {
+	if !s.encryptedOnly() {
+		return true, nil
+	}
+	err := s.requireMemberEncryption(ctx, AuthContext{}, "dispatch", []mailbox.OutboundDelivery{d})
+	if errors.As(err, new(*encryptionRequired)) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// encryptionReportWait is the longest a send waits to be counted under report, and
+// maxEncryptionReports how many may still be reading; past either it goes out untold.
+var encryptionReportWait = time.Second
+
+const maxEncryptionReports = 16
+
+// reportMemberEncryption counts what enforce would refuse. It never changes or stops a send,
+// and holds it up for encryptionReportWait at most. The names that enforce would take out of
+// To and Cc don't count.
+func (s *Server) reportMemberEncryption(ctx context.Context, caller AuthContext, path string, deliveries []mailbox.OutboundDelivery) {
+	recipients := 0
+	named := make([]mailbox.OutboundDelivery, 0, len(deliveries))
+	for _, d := range deliveries {
+		recipients += len(d.Recipients)
+		if d.Raw != nil {
+			d.Raw = outboundscan.WithoutNames(d.Raw)
+		}
+		named = append(named, d)
+	}
+	if s.encryptionReports.Add(1) > maxEncryptionReports {
+		s.encryptionReports.Add(-1)
+		s.countMemberEncryption(path, config.EncryptionReport, "not_told", recipients)
+		return
+	}
+	type finding struct {
+		counts map[string]int
+		err    error
+	}
+	found := make(chan finding, 1)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), encryptionReportWait)
+	defer cancel()
+	go func() {
+		defer s.encryptionReports.Add(-1)
+		_, counts, err := s.memberEncryption(ctx, caller.UserID, named)
+		found <- finding{counts, err}
+	}()
+	select {
+	case f := <-found:
+		if f.err != nil {
+			s.recipientKeysFailed(caller.UserID, f.err)
+			f.counts = map[string]int{"keys_unreadable": 1}
+		}
+		for reason, n := range f.counts {
+			s.countMemberEncryption(path, config.EncryptionReport, reason, n)
+		}
+	case <-ctx.Done():
+		s.countMemberEncryption(path, config.EncryptionReport, "not_told", recipients)
+	}
+}
+
+// memberEncryption is the reading behind the rule: who is refused, and how many for which
+// reason. An error means that it can't be told for somebody.
+func (s *Server) memberEncryption(ctx context.Context, asker string, deliveries []mailbox.OutboundDelivery) (*encryptionRequired, map[string]int, error) {
 	var recipients []string
 	for _, d := range deliveries {
 		recipients = append(recipients, d.Recipients...)
 	}
 	type certificates struct{ best, v4 string }
 	members, noKey := map[string]certificates{}, map[string]bool{}
-	err := s.internalAccounts(ctx, caller.UserID, recipients, func(address string, u *users.User) error {
+	err := s.internalAccounts(ctx, asker, recipients, func(address string, u *users.User) error {
 		if noKey[address] = true; u == nil {
 			return nil
 		}
@@ -83,12 +187,7 @@ func (s *Server) requireMemberEncryption(ctx context.Context, caller AuthContext
 		return err
 	})
 	if err != nil {
-		s.recipientKeysFailed(caller.UserID, err)
-		s.countMemberEncryption(path, mode, "keys_unreadable", 1)
-		if mode == config.EncryptionReport {
-			return nil
-		}
-		return fmt.Errorf("%w: %w", errMemberKeys, err)
+		return nil, nil, err
 	}
 	refused := &encryptionRequired{}
 	counts := map[string]int{}
@@ -123,31 +222,7 @@ func (s *Server) requireMemberEncryption(ctx context.Context, caller AuthContext
 			refused.recipients = append(refused.recipients, recipient)
 		}
 	}
-	for reason, n := range counts {
-		s.countMemberEncryption(path, mode, reason, n)
-	}
-	if len(refused.recipients) == 0 || mode == config.EncryptionReport {
-		return nil
-	}
-	if caller.UserID == "" {
-		return refused
-	}
-	told := map[string]resolvedKey{}
-	for _, recipient := range refused.recipients {
-		told[strings.ToLower(strings.TrimSpace(recipient))] = resolvedKey{Usable: !slices.Contains(refused.noKey, recipient)}
-	}
-	u, err := s.users.Get(caller.UserID)
-	if err == nil {
-		err = s.chargeKeyLookups(ctx, u, told)
-	}
-	switch {
-	case errors.Is(err, tenancy.ErrKeyLookupQuota):
-		return err
-	case err != nil:
-		s.recipientKeysFailed(caller.UserID, err)
-		return fmt.Errorf("%w: %w", errMemberKeys, err)
-	}
-	return refused
+	return refused, counts, nil
 }
 
 // sealedPackets reads the packets of an encrypted message, or says why it isn't one.
@@ -166,14 +241,14 @@ func sealedPackets(raw []byte) (message pgpmail.EncryptedPacketSummary, reason s
 }
 
 func (s *Server) countMemberEncryption(path, mode, reason string, recipients int) {
-	s.logger.Info("member encryption", "path", path, "mode", mode, "reason", reason, "recipients", strconv.Itoa(recipients))
+	s.logger.Info("member encryption", "path", path, "mode", mode, "reason", reason, "count", strconv.Itoa(recipients))
 }
 
 // savedCopySealed is the rule for the copies a client asks to keep, in Sent or in Drafts.
 func (s *Server) savedCopySealed(path string, copies ...string) bool {
 	mode, _ := config.InternalEncryption()
 	if !s.multiTenant() || !slices.ContainsFunc(copies, func(raw string) bool {
-		return strings.TrimSpace(raw) != "" && !outboundscan.SealedMail([]byte(raw))
+		return strings.TrimSpace(raw) != "" && !outboundscan.SealedMail(outboundscan.WithoutNames([]byte(raw)))
 	}) {
 		return true
 	}
@@ -187,7 +262,7 @@ func (s *Server) encryptedDraft(w http.ResponseWriter, path, raw, refusal string
 		http.Error(w, "encrypted draft: "+err.Error(), http.StatusBadRequest)
 		return nil, false
 	}
-	if s.multiTenant() {
+	if s.encryptedOnly() {
 		raw = string(outboundscan.WithoutNames([]byte(raw)))
 	}
 	if !s.savedCopySealed(path, raw) {
