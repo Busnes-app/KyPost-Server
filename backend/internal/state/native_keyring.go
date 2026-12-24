@@ -141,6 +141,25 @@ func (s *Store) RevokeEndedNativeDevices(ctx context.Context, userID, sid string
 	return err
 }
 
+// EndedNativeDeviceIDs names the devices of a person whose sign-in had only ended and that are
+// still on record: the ones RevokeEndedNativeDevices can revoke.
+func (s *Store) EndedNativeDeviceIDs(ctx context.Context, userID string, now time.Time) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT device_id FROM revoked_native_devices WHERE user_id = ? AND sign_in_again = 1 AND expires_at > ?`, userID, now.UTC().Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 // RestartEndedNativeDevices gives the devices of a person whose sign-in had only ended another
 // 100 days, because the person lost their access now: the phone has to hear that. They stay
 // SignInAgain, so that a phone that asks once the person has their access back keeps its data.

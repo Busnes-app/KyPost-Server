@@ -327,7 +327,7 @@ Notifications (scoped to the signed-in user unless noted):
 - `GET /api/notifications/native/pairing-status` (device credentials): 202 pending, 200 approved, 410 denied or expired
 - `GET /api/notifications/native/tls-pin` (public, per-IP rate limited): `{host, pin, issuedAt, signature, signatureV2}`, dual-signed by the relay identity key with Ed25519 (`kypost-tls-pin/1\n<host>\n<pin>\n<issuedAt>`) and `hybridsig` ML-DSA-65 + Ed25519 (`kypost-tls-pin/2`, body `<host>\n<pin>\n<issuedAt>`). Approved register, approval-poll and refresh replies include `relayIdentityKey` and `relayIdentityKeyHybrid`; a device that holds them repins to a renewed certificate without a new pairing link. 503 when rollover is unavailable
 - `GET /api/notifications/native/pending`, `POST /api/notifications/native/pending/{deviceId}/approve` (requires fresh Security-page step-up or explicit confirmation, matching pairing mint) and `POST /api/notifications/native/pending/{deviceId}/deny`: the signed-in user's devices waiting for approval
-- `GET|DELETE /api/notifications/native/devices`
+- `GET|DELETE /api/notifications/native/devices` (`GET` also answers `endedDevices`: how many phones only have to sign in again, are no longer listed and are still revoked by `native/unpair`)
 - `PUT /api/notifications/native/mode` (relay push vs. app pull)
 - `PUT /api/notifications/native/devices/{deviceId}/mfa` (allow a device to approve sign-ins; step-up as above; a new device is not an approver)
 - `GET /api/notifications/native/pull` (every notification is queued here in both modes, addressed to the devices it was sent to, so a device that stops hearing from the relay can poll and catch up)
