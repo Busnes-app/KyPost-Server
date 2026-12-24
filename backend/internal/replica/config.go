@@ -67,6 +67,9 @@ var Shared = map[string]func(string) string{
 	// record merges this key automatically (Diff skips names absent from stored and
 	// CheckConfig merges them), so no accept-replica-config step is needed at default 64.
 	"KYPOST_DATABASE_MAX_SCHEMAS_PER_CONN": number("64"),
+	// on rewrites stored mail, and whichever replica is elected does it: compared even when
+	// unset, as off, so one replica can't have it on alone. An older record merges it.
+	"KYPOST_SEAL_STORED_COPIES": storedCopies,
 }
 
 // MultiShared are shared settings only multi mode sets (KY_CELLS, the cells this deployment
@@ -134,6 +137,13 @@ var PerHost = []string{
 func trim(v string) string { return strings.TrimSpace(v) }
 
 func lower(v string) string { return strings.ToLower(strings.TrimSpace(v)) }
+
+func storedCopies(v string) string {
+	if v = lower(v); v == "" {
+		return config.StoredCopiesOff
+	}
+	return v
+}
 
 // number compares a numeric setting as its parsed value, unset as its default.
 func number(def string) func(string) string {

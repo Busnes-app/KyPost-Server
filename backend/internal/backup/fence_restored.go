@@ -85,7 +85,7 @@ var restoredDocuments = map[string]bool{
 	// An open recovery run ends with the restore, which it names; its numbers count for the next.
 	"native-recovery-run.json": false, "native-recovery-progress.json": false, "native-recovery-part-*.json": false,
 	"native-domain.json": false, "native-domains.json": false, "native-mailbox.json": false, "native-provisioning.json": false, "native-relay.json": false,
-	"pgp-discovery-suppressions.json": false, "pgp-discovery.json": false, "pickup": false, "rules.json": false, "sealed-backlog-*.json": false, "send_as_aliases.json": false,
+	"pgp-discovery-suppressions.json": false, "pgp-discovery.json": false, "pickup": false, "rules.json": false, "sealed-backlog-*.json": false, "stored-copies-*.json": false, "send_as_aliases.json": false,
 	"sso-lifecycle.json": false, "sso.json": false, "tuning.md": false, "wkd-domains.json": false,
 }
 

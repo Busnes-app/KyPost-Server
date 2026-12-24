@@ -494,7 +494,7 @@ var PurgeCoverage = map[string]string{
 	"groups.json": "directories", "rules.json": "directories", "send_as_aliases.json": "directories",
 	"pgp-discovery.json": "directories", "pgp-discovery-suppressions.json": "directories",
 	"kycalendar-invitations.json": "directories", "kycalendar-flags.json": "directories", "kycalendar-deferred.json": "directories",
-	"incoming-encryption.json": "directories", "sealed-backlog-*.json": "directories", "mailcache.json": "directories", "native-mailbox.json": "directories",
+	"incoming-encryption.json": "directories", "sealed-backlog-*.json": "directories", "stored-copies-*.json": "directories", "mailcache.json": "directories", "native-mailbox.json": "directories",
 	"outbox-idle": "directories", "mailbox.db": "directories", "pickup": "pickup",
 	// An upload lives only while its job runs; the purge cancels the job, whose own exit
 	// removes the file, and deletes the import_jobs row.
