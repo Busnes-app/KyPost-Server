@@ -100,7 +100,7 @@ func TestWKDReadsEveryCertificateAndPicksV6PQC(t *testing.T) {
 	foreign := testV6Key(t, "mallory@example.com", true)
 	serveWKD(t, bytes.Join([][]byte{binaryKey(t, v4), binaryKey(t, foreign), binaryKey(t, v4pq), binaryKey(t, v6pq)}, nil))
 
-	certs, err := fetchWKDKeys(context.Background(), "bob@example.com")
+	certs, err := fetchWKDKeys(context.Background(), notHosted, "bob@example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestResolveWKDV4AndV6PinsBothAndReportsPQ(t *testing.T) {
 	v4, v6 := testV4Key(t, "bob@example.com"), testV6Key(t, "bob@example.com", true)
 	serveWKD(t, append(binaryKey(t, v6), binaryKey(t, v4)...))
 	store := must1(contacts.New(t.TempDir()))
-	kr := &keyResolver{store: store, settings: pgpdiscovery.Settings{StoreDiscoveredKeys: true}, discover: true}
+	kr := &keyResolver{keyless: notHosted, store: store, settings: pgpdiscovery.Settings{StoreDiscoveredKeys: true}, discover: true}
 
 	rk := kr.resolve(context.Background(), "bob@example.com")
 	if rk.Tier != tierWKD || !rk.Usable || rk.Capability != "pq" || rk.Fingerprint != fingerprintOf(t, v4) {

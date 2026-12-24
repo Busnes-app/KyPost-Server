@@ -97,11 +97,11 @@ export async function checkPGPRecipients(addresses: string[], sign = false): Pro
     const { results, unknown } = await localRecipients(addresses, false, sign);
     const local = results.map(r => ({ ...r, hasKey: r.usable }));
     if (!unknown.length) return { results: local };
-    const remote = await postJSON<{ results: PGPRecipientStatus[] }>("/api/pgp/recipients/check", { addresses: unknown, sign });
+    const remote = await postJSON<{ results: PGPRecipientStatus[] }>("/api/pgp/recipients/check", { addresses: unknown, sign, acceptsV6: true });
     const allowed = new Set(unknown.map(a => a.trim().toLowerCase()));
     return { results: [...local, ...remote.results.filter(r => allowed.has(r.address.trim().toLowerCase()))] };
   }
-  return postJSON<{ results: PGPRecipientStatus[] }>("/api/pgp/recipients/check", { addresses, sign });
+  return postJSON<{ results: PGPRecipientStatus[] }>("/api/pgp/recipients/check", { addresses, sign, acceptsV6: true });
 }
 
 export function getPGPDiscoverySettings(): Promise<DiscoverySettings> {
@@ -438,11 +438,11 @@ export async function resolveRecipientKeys(addresses: string[], sign = false): P
     const { results, unknown } = await localRecipients(addresses, true, sign);
     const local = results;
     if (!unknown.length) return { results: local };
-    const remote = await postJSON<{ results: ResolvedRecipientKey[] }>("/api/pgp/recipients/resolve", { addresses: unknown, sign });
+    const remote = await postJSON<{ results: ResolvedRecipientKey[] }>("/api/pgp/recipients/resolve", { addresses: unknown, sign, acceptsV6: true });
     const allowed = new Set(unknown.map(a => a.trim().toLowerCase()));
     return { results: [...local, ...remote.results.filter(r => allowed.has(r.address.trim().toLowerCase()))] };
   }
-  return postJSON<{ results: ResolvedRecipientKey[] }>("/api/pgp/recipients/resolve", { addresses, sign });
+  return postJSON<{ results: ResolvedRecipientKey[] }>("/api/pgp/recipients/resolve", { addresses, sign, acceptsV6: true });
 }
 
 export type ClientEncryptedDelivery = { recipients: string[]; ciphertext: string };
