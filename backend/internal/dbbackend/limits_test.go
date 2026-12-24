@@ -74,10 +74,15 @@ func TestSessionLimitsThroughPgBouncer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _, _ = c.Exec(ctx, `ALTER ROLE CURRENT_USER RESET idle_in_transaction_session_timeout`) }()
-	if err := LimitSessions(ctx); err != nil { // closes the connections: new ones get the role's settings
+	mu.Lock()
+	for _, p := range pools {
+		p.Reset()
+	}
+	mu.Unlock()
+	time.Sleep(2 * time.Second) // PgBouncer's server_lifetime in the script is 1 s: only new processes have the role's settings
+	if err := LimitSessions(ctx); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(2 * time.Second) // PgBouncer's server_lifetime in the script is 1 s
 	if got := show(); got != "30s 5s 15s" {
 		t.Fatalf("with the role's shorter limits: %s, want 30s 5s 15s", got)
 	}
