@@ -1863,6 +1863,8 @@ hasn't named yet, Send stops once and names them.
 - **Sent copy:** `X-KyPost-Encrypted-Recipients` and `X-KyPost-Readable-Recipients` inside the
   ciphertext record who got what. The reader shows "Partly encrypted" or "Not end-to-end
   encrypted" from them. A message sent without any signature and without any key has no such record.
+  The headers hold bare addresses. Whether a header is there decides the label, not whether its
+  entries can be shown: what isn't an address is never shown, and still counts.
 
 ### Phones that signed in natively
 
