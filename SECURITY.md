@@ -63,7 +63,7 @@ Hosted builds require a private Rspamd. Self-hosted native mail can opt in. Rspa
 
 ### Periodic device-index maintenance
 
-The API device-index sweep validates each owner's current native storage before
+On SQLite the API device-index sweep validates each owner's current native storage before
 reading device rows through temporary read-only handles. Compatible reads do
 not populate per-user store/activity caches. Older layouts and read/open/close
 failures retain the validated migration fallback. Validation or read failure is

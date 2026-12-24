@@ -69,7 +69,7 @@ var restoredTables = map[string]struct{ fenced, kept []string }{
 	volumes.Kind: {fenced: []string{"accounts", "documents"}, kept: []string{"doc_keys"}},
 	// Cloudflare receiving is single mode only: a hosted cell has no such store.
 	"cloudflare": {kept: []string{"blocks", "ledger", "revisions", "status", "tables"}},
-	"catalog":    {kept: []string{"stores"}},
+	"catalog":    {fenced: []string{"devices", "devices_unlisted"}, kept: []string{"stores"}},
 	"receipt":    {kept: []string{"receipt_signers", "receipt_target", "receipt_verify_keys"}},
 }
 
@@ -478,6 +478,7 @@ func (r *RestoredDatabase) Fence(ctx context.Context, alone func(context.Context
 				return state.FenceRestored(ctx, db, s.LivePath() == filepath.Join(r.StateDir, "state.db"))
 			})
 		}},
+		{"devices", func() error { return dbbackend.ForgetDevices(ctx) }},
 		{"credentials", func() error {
 			if err := r.each(volumes.Kind, func(_ dbbackend.Store, db *sql.DB) error {
 				_, err := db.ExecContext(ctx, `DELETE FROM documents WHERE `+restoredCredentials)

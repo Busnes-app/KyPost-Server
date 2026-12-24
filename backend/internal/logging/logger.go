@@ -35,6 +35,7 @@ func (l *Logger) Suite() *kylog.Logger  { return l.suite }
 // library; declarations never come from a request or a call site's key string.
 var (
 	_ = kylog.DeclareString("actor")
+	_ = kylog.DeclareString("since")
 	_ = kylog.DeclareString("task_id")
 	_ = kylog.DeclareString("target")
 	_ = kylog.DeclareString("result")

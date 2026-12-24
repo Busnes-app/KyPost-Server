@@ -297,6 +297,32 @@ func TestPollerLogsOmitUserDefinedLabelsKeywordsAndRules(t *testing.T) {
 	}
 }
 
+// A pass that found nothing to do is recorded for the health page, not logged.
+func TestIdlePassIsNotLogged(t *testing.T) {
+	p, _, u, _ := nativeMailboxFixture(t)
+	var out bytes.Buffer
+	p.log = must1(logging.NewWithOutput(&out))
+	st := must1(state.New(t.TempDir()))
+	for name, tt := range map[string]struct {
+		res    tickResult
+		logged bool
+	}{
+		"idle":         {tickResult{skippedSeen: 3}, false},
+		"processed":    {tickResult{processed: 1}, true},
+		"failed":       {tickResult{failed: 1}, true},
+		"rate limited": {tickResult{rateLimited: 1}, true},
+	} {
+		out.Reset()
+		p.recordTick(userCtx{id: u.ID, store: st}, 3, tt.res, false)
+		if got := strings.Contains(out.String(), "user poll tick summary"); got != tt.logged {
+			t.Errorf("%s: logged %t", name, got)
+		}
+		if tick, ok, _, err := st.LastPollTick(); err != nil || !ok || tick.SkippedSeen != tt.res.skippedSeen || tick.Processed != tt.res.processed {
+			t.Errorf("%s: recorded %+v", name, tick)
+		}
+	}
+}
+
 func TestIMAPAndProcessorErrorKindBounded(t *testing.T) {
 	const canary = "CanarySecretKeyword99"
 	cases := []struct {
