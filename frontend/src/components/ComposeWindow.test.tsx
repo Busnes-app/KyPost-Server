@@ -37,6 +37,16 @@ describe("ComposeWindow New meeting", () => {
     open.mockRestore();
   });
 
+  it("says why mail from a masked address isn't signed", () => {
+    HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
+    const { rerender } = render(<ComposeWindow compose={fake({ ...compose, composeSign: false, composeFromMasked: true })} mailboxes={[]} />);
+    const sign = () => screen.getByRole("checkbox", { name: "Sign", hidden: true }) as HTMLInputElement;
+    expect(sign().disabled).toBe(true);
+    expect(document.getElementById(sign().getAttribute("aria-describedby")!)?.textContent).toContain("masked address isn't signed");
+    rerender(<ComposeWindow compose={fake({ ...compose, composeSign: false, composeFromMasked: false })} mailboxes={[]} />);
+    expect(sign().disabled).toBe(false);
+  });
+
   it("announces the payment refusal and keeps billing outside the draft tab", () => {
     HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
     const blocked = fake({ ...compose, composeError: "Sending outside Krotri unlocks when your subscription starts. Nothing was sent.", composeBillingURL: "https://billing.krotri.app/billing" });
