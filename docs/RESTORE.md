@@ -411,7 +411,8 @@ precondition of docs/NATIVE_RESTORE_RELEASE.md (#331) has `ok` and `reasons`:
 - `P9` flags a hold with no native subjects; its release path comes later.
 - `checkedAtRelease:true` (`P4` floors, `P5` step-up, `P6` local-password
   administrator, `P8` fresh domain proof) can only be decided by the release
-  itself; `P8` lists each domain's last recorded proof.
+  itself; `P8` lists each domain's last recorded proof. While a repair in parts is running, `P3`
+  and `P7` say it too: they read every mailbox, and come back when the repair is done.
 
 `releaseEnabled` reports `KYPOST_NATIVE_RESTORE_RELEASE` (default off);
 `cloudflare` is `live`, `fenced` or `error` when Cloudflare receiving
@@ -455,9 +456,10 @@ afterwards ([rollback](NATIVE_RESTORE_RELEASE.md#rollback)).
 
 ### Releasing a hosted cell, or more than 256 people
 
-A run covers up to 10,000 people, in signed parts of 1,000. It has one hour from the challenge
-to the release (`run.expiresAt`; `run.secondsLeft` counts down). When the time is over the run
-ends, the hold stays and nothing has been opened: start a new run.
+A run covers up to 10,000 people, in signed parts of 1,000. It has four hours from the challenge
+to the release (`run.expiresAt`; `run.secondsLeft` counts down). With 10,000 people, plan for
+about an hour and a half; 2,000 take a few minutes. When the time is over the run ends, the hold
+stays and nothing has been opened: start a new run.
 
 **Start at a quiet hour.** While step 2 queues the resync, about 9 seconds for 10,000 people,
 sign-ins and token refreshes at KyIdentity wait, for every organisation, and fail after 5

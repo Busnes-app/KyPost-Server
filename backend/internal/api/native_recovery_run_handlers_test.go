@@ -214,16 +214,20 @@ func (c *recoveryCell) want(w *httptest.ResponseRecorder, code int, words ...str
 
 func (c *recoveryCell) status() *sso.NativeRecoveryRunStatus {
 	c.t.Helper()
+	return c.fullStatus().Run
+}
+
+func (c *recoveryCell) fullStatus() (st sso.NativeRestoreReleaseStatus) {
+	c.t.Helper()
 	w := c.staffCall(c.staff, http.MethodGet, "/api/admin/native-recovery/status", "", "")
 	if w.Code == http.StatusUnauthorized {
 		// The run just repaired this administrator too, which ends their session: sign in again.
 		w = c.staffCall(c.staff, http.MethodGet, "/api/admin/native-recovery/status", "", "")
 	}
-	var st sso.NativeRestoreReleaseStatus
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &st) != nil || st.Run == nil {
 		c.t.Fatal("status", w.Code, w.Body)
 	}
-	return st.Run
+	return st
 }
 
 func (c *recoveryCell) repair() {
@@ -388,6 +392,13 @@ func TestRecoveryRunRepairGoesOn(t *testing.T) {
 	if u := c.user("member-a"); u.OrgID != orgA {
 		t.Fatal("moved to", u.OrgID)
 	}
+	mailboxesRead := func() bool { // P3 reads every mailbox, so it waits until the repair is done
+		all := c.fullStatus().Preconditions
+		return !all[slices.IndexFunc(all, func(p sso.NativeRestoreReleaseCheck) bool { return p.ID == "P3" })].CheckedAtRelease
+	}
+	if mailboxesRead() {
+		t.Fatal("the status reads every mailbox during the repair")
+	}
 	c.want(c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, true, nil)}), http.StatusConflict, "the repair is not finished")
 	// Their own newer update settles it.
 	c.kid.people["member-a"]["org_id"] = orgA
@@ -408,7 +419,7 @@ func TestRecoveryRunRepairGoesOn(t *testing.T) {
 	}
 	cancel()
 	<-done
-	if st := c.status(); st.RepairedAt == nil || len(st.Failed) != 0 {
+	if st := c.status(); st.RepairedAt == nil || len(st.Failed) != 0 || !mailboxesRead() {
 		t.Fatalf("%+v", st)
 	}
 }
