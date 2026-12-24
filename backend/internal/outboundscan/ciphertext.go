@@ -74,7 +74,7 @@ func OnlyCiphertext(raw []byte, more ...string) bool {
 			}
 		}
 		if i == 0 {
-			if body, err := io.ReadAll(io.LimitReader(part, 64)); err != nil || strings.TrimSpace(string(body)) != "Version: 1" {
+			if body, err := io.ReadAll(io.LimitReader(part, 65)); err != nil || len(body) > 64 || strings.TrimSpace(string(body)) != "Version: 1" {
 				return false
 			}
 		}
@@ -83,7 +83,26 @@ func OnlyCiphertext(raw []byte, more ...string) bool {
 	if err != nil {
 		return false
 	}
-	head := strings.Split(strings.ReplaceAll(armored, "\r\n", "\n"), "\n")[1:]
-	blank := slices.IndexFunc(head, func(l string) bool { return strings.TrimSpace(l) == "" })
-	return blank == 0 || blank == 1 && armorVersion.MatchString(head[0])
+	armor := strings.Split(strings.TrimSpace(strings.ReplaceAll(armored, "\r\n", "\n")), "\n")
+	last := len(armor) - 1
+	if last < 3 || armor[0] != "-----BEGIN PGP MESSAGE-----" || armor[last] != "-----END PGP MESSAGE-----" {
+		return false
+	}
+	data := armor[1:last]
+	if armorVersion.MatchString(data[0]) {
+		data = data[1:]
+	}
+	// The armor reader stops at the checksum line, so what follows one would go unseen.
+	if n := len(data) - 1; len(data[n]) == 5 && data[n][0] == '=' && isBase64Chars(data[n][1:], false) {
+		data = data[:n]
+	}
+	if len(data) < 2 || strings.TrimSpace(data[0]) != "" {
+		return false
+	}
+	for i, line := range data[1:] {
+		if line == "" || !isBase64Chars(line, i == len(data)-2) {
+			return false
+		}
+	}
+	return true
 }
