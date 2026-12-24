@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/mail"
 	"strings"
 
@@ -43,7 +45,8 @@ type resolvedKey struct {
 	Fingerprint string
 	Tier        resolveTier
 	Usable      bool
-	// Err is set when the address book could not be read at all. It is not
+	// Err is set when the address book, or the state of an address hosted here, could not
+	// be read at all. It is not
 	// tierNone: tierNone means "this recipient has no key", which the send
 	// path answers by offering the plaintext pickup fallback. A storage fault
 	// reported as tierNone would invite the sender to downgrade a recipient
@@ -65,6 +68,9 @@ type resolvedKey struct {
 // pgpdiscovery.Settings and TOFU pinning against their contacts store.
 type keyResolver struct {
 	preferV6 bool // browser P4; legacy server senders keep their v4 signature path
+	// v4Only is set for a client that never said it can encrypt to v6: whichever rung finds
+	// a v6 key, that client has no usable key.
+	v4Only   bool
 	store    *contacts.Store
 	settings pgpdiscovery.Settings
 	// discover gates whether WKD/keyserver lookups run at all; false means
@@ -79,6 +85,32 @@ type keyResolver struct {
 	// internalPQ lazily caches the request-scoped proven-address index for
 	// internal PQ discovery so multi-recipient requests scan org accounts once.
 	internalPQ *internalPQIndex
+	// keyless is Server.keyless: an address hosted here without a key of its own gets
+	// none from any rung, and an unreadable state is an error.
+	keyless keylessFunc
+}
+
+type keylessFunc func(ctx context.Context, address string) (bool, error)
+
+var (
+	errNoOwnKey     = errors.New("the address is hosted here and has no key of its own")
+	errAddressState = errors.New("the address's state could not be read")
+)
+
+// mayAskOutside is the first step of every question to WKD or a keyserver: none is asked
+// about an address hosted here without a key of its own (errNoOwnKey), or while that can't
+// be told (errAddressState). Both lookups take keyless so that no caller can leave it out.
+func mayAskOutside(ctx context.Context, keyless keylessFunc, email string) error {
+	if keyless == nil {
+		return errAddressState
+	}
+	switch none, err := keyless(ctx, email); {
+	case err != nil:
+		return fmt.Errorf("%w: %w", errAddressState, err)
+	case none:
+		return errNoOwnKey
+	}
+	return nil
 }
 
 // findContact returns the first contact whose email matches, case-
@@ -207,7 +239,8 @@ func pickWKD(c contacts.Contact, certs []wkdCert) (v4, v6, use *wkdCert, changed
 	return chosen[false], chosen[true], use, !continuity
 }
 
-// resolve runs the discovery ladder for one recipient:
+// resolve runs the discovery ladder for one recipient, unless the address is hosted here
+// and has no key of its own (keyless), which is final:
 //
 //  1. A usable key already pinned to a contact wins immediately, silently
 //     (tierContactVerified) — no network calls.
@@ -225,11 +258,24 @@ func pickWKD(c contacts.Contact, certs []wkdCert) (v4, v6, use *wkdCert, changed
 //     never runs.
 //  5. Otherwise, tierNone.
 func (kr *keyResolver) resolve(ctx context.Context, email string) resolvedKey {
+	rk := kr.ladder(ctx, email)
+	if kr.v4Only && rk.Usable && keyVersionOf(rk.Armored) != 4 {
+		return resolvedKey{Tier: tierNone}
+	}
+	return rk
+}
+
+func (kr *keyResolver) ladder(ctx context.Context, email string) resolvedKey {
 	parsed, err := mail.ParseAddress(email)
 	if err != nil || parsed.Address != strings.TrimSpace(email) {
 		return resolvedKey{Tier: tierNone}
 	}
 	email = parsed.Address
+	if kr.keyless != nil {
+		if none, err := kr.keyless(ctx, email); err != nil || none {
+			return resolvedKey{Tier: tierNone, Err: err}
+		}
+	}
 	c, hasContact, err := findContact(kr.store, email)
 	if err != nil {
 		return resolvedKey{Tier: tierNone, Err: err}
@@ -265,7 +311,11 @@ func (kr *keyResolver) resolve(ctx context.Context, email string) resolvedKey {
 		return resolvedKey{Tier: tierNone}
 	}
 
-	if certs, err := fetchWKDKeys(ctx, email); err == nil {
+	certs, err := fetchWKDKeys(ctx, kr.keyless, email)
+	if errors.Is(err, errAddressState) {
+		return resolvedKey{Tier: tierNone, Err: err}
+	}
+	if err == nil {
 		v4, v6, use, changed := pickWKD(c, certs)
 		if changed {
 			return resolvedKey{Tier: tierKeyChanged}
@@ -283,7 +333,11 @@ func (kr *keyResolver) resolve(ctx context.Context, email string) resolvedKey {
 		return resolvedKey{Armored: use.Armored, Fingerprint: use.Fingerprint, Tier: tierWKD, Usable: true, Capability: best.Class.capability(), SelectedCapability: use.Class.capability()}
 	}
 
-	if _, fp, st, err := keyserverLookup(ctx, email); err == nil && st.Usable() {
+	_, fp, st, err := keyserverLookup(ctx, kr.keyless, email)
+	if errors.Is(err, errAddressState) {
+		return resolvedKey{Tier: tierNone, Err: err}
+	}
+	if err == nil && st.Usable() {
 		if pinnedFP != "" && !strings.EqualFold(pinnedFP, fp) {
 			return resolvedKey{Tier: tierKeyChanged}
 		}

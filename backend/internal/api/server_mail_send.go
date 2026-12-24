@@ -908,12 +908,12 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to load pgp discovery suppressions", http.StatusInternalServerError)
 		return
 	}
-	resolver := &keyResolver{store: contactsStore, settings: discoverySettings, discover: req.Encrypt, suppressed: suppressed}
+	resolver := &keyResolver{keyless: s.keyless, store: contactsStore, settings: discoverySettings, discover: req.Encrypt, suppressed: suppressed}
 	plan, perr := buildPGPRecipientPlan(r.Context(), toList, ccList, bccList, resolver)
 	if perr != nil {
 		// Refuse rather than treat unreadable contacts as "these recipients
 		// have no key" — that path offers the plaintext pickup fallback.
-		http.Error(w, "failed to read contacts", http.StatusInternalServerError)
+		writeUnavailable(w)
 		return
 	}
 

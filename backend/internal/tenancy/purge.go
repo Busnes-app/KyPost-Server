@@ -210,13 +210,16 @@ func OrgSubjects(ctx context.Context, db *sql.DB, org, subject string) ([]Subjec
 	return out, rows.Err()
 }
 
-// RemoveUserOrgs deletes the accounts' user_orgs rows (purge step 5).
+// RemoveUserOrgs deletes the accounts' user_orgs and key_lookups rows (purge step 5).
 func RemoveUserOrgs(ctx context.Context, db *sql.DB, ids []string) error {
 	for _, id := range ids {
 		if err := purgeReportGrants(ctx, db, "", id); err != nil {
 			return err
 		}
 		if _, err := db.ExecContext(ctx, `DELETE FROM shared_junk_moves WHERE actor=? OR owner_id=?`, id, id); err != nil {
+			return err
+		}
+		if _, err := db.ExecContext(ctx, `DELETE FROM key_lookups WHERE user_id = ?`, id); err != nil {
 			return err
 		}
 		if _, err := db.ExecContext(ctx, `DELETE FROM user_orgs WHERE user_id = ?`, id); err != nil {
@@ -226,12 +229,12 @@ func RemoveUserOrgs(ctx context.Context, db *sql.DB, ids []string) error {
 	return nil
 }
 
-// UserOrgRows counts the accounts' user_orgs rows (the final check).
+// UserOrgRows counts the rows RemoveUserOrgs deletes (the final check).
 func UserOrgRows(ctx context.Context, db *sql.DB, ids []string) (int, error) {
 	total := 0
 	for _, id := range ids {
 		var n int
-		if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM shared_junk_moves WHERE actor=? OR owner_id=?)+(SELECT count(*) FROM mailbox_report_grants WHERE actor=?)+(SELECT count(*) FROM user_orgs WHERE user_id = ?)`, id, id, id, id).Scan(&n); err != nil {
+		if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM shared_junk_moves WHERE actor=? OR owner_id=?)+(SELECT count(*) FROM mailbox_report_grants WHERE actor=?)+(SELECT count(*) FROM key_lookups WHERE user_id = ?)+(SELECT count(*) FROM user_orgs WHERE user_id = ?)`, id, id, id, id, id).Scan(&n); err != nil {
 			return 0, err
 		}
 		total += n
@@ -485,7 +488,7 @@ var PurgeCoverage = map[string]string{
 	"native-authority.directory": "ledger", "native-authority.directory_primary_emails": "ledger",
 	"native-authority.accounts": "ledger", "native-authority.mailboxes": "ledger", "native-authority.addresses": "ledger",
 	"native-authority.address_history": "ledger", "native-authority.routes_pending": "ledger",
-	"tenancy.user_orgs": "user_orgs", "tenancy.subject_orgs": "kept",
+	"tenancy.user_orgs": "user_orgs", "tenancy.key_lookups": "user_orgs", "tenancy.subject_orgs": "kept",
 	"users.json": "users.json", "quota-": "directories", "tuning.md": "directories",
 	"carddav-auth.json": "directories", "carddav-client.json": "directories", "contacts.json": "directories",
 	"groups.json": "directories", "rules.json": "directories", "send_as_aliases.json": "directories",
