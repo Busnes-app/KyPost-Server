@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ProtonMail/go-crypto/openpgp/armor"
+
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -838,6 +840,29 @@ func TestSendRuleOfAWorker(t *testing.T) {
 	check(fx.orgFixture, vol.OpenDocument(s.userSettingsPath(fx.b.ID)).Write([]byte("maskedAddresses: {")))
 	if ok, err := sealed(t.Context(), delivery(fx.sealed(b, bUser.PGPPublicKeyV6), b)); ok || !errors.Is(err, errMemberKeys) {
 		t.Errorf("unreadable: %v %v", ok, err)
+	}
+}
+
+// Text behind the last packet isn't ciphertext, however well it hides in the armor.
+func TestTextBehindThePacketsIsReadable(t *testing.T) {
+	key := must1(pgpmailtest.GenerateIdentity("b", "b@x.test")).ArmoredPublicKey
+	raw := (&ruleFixture{orgFixture: &orgFixture{t: t}, from: "a@x.test"}).sealed("b@x.test", key)
+	const head, foot = "-----BEGIN PGP MESSAGE-----", "-----END PGP MESSAGE-----"
+	start, end := strings.Index(raw, head)+len(head), strings.Index(raw, foot)
+	block := must1(armor.Decode(strings.NewReader(raw[start-len(head) : end+len(foot)])))
+	packets := must1(io.ReadAll(block.Body))
+	build := func(b []byte) []byte {
+		out := raw[:start] + "\r\n"
+		for line := range slices.Chunk([]byte(base64.StdEncoding.EncodeToString(b)), 64) {
+			out += "\r\n" + string(line)
+		}
+		return []byte(out + "\r\n" + raw[end:])
+	}
+	if _, reason := sealedPackets(build(packets)); reason != "" {
+		t.Fatalf("the message itself: %s", reason)
+	}
+	if _, reason := sealedPackets(build(append(packets, "meet me at noon"...))); reason == "" {
+		t.Error("text behind the packets passes")
 	}
 }
 

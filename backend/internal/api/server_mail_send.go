@@ -563,7 +563,8 @@ func hostedCalendarAnswer(req *mailRequest, now time.Time) (attendee string, err
 	if err != nil {
 		return "", err
 	}
-	if len(req.To) != 1 || len(req.CC)+len(req.BCC) != 0 || !strings.EqualFold(req.To[0], answer.Organizer) {
+	organizer, err := asciiAddress(answer.Organizer)
+	if err != nil || len(req.To) != 1 || len(req.CC)+len(req.BCC) != 0 || !strings.EqualFold(req.To[0], organizer) {
 		return "", errors.New("a calendar reply goes to the organizer of the event only")
 	}
 	if len(req.Attachments) != 0 {
@@ -643,7 +644,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, errMsg, http.StatusBadRequest)
 		return
 	}
-	if !s.preflightHostedRecipients(w, r, slices.Concat(req.To, req.CC, req.BCC)) {
+	if !s.asciiRecipients(w, req.To, req.CC, req.BCC) || !s.preflightHostedRecipients(w, r, slices.Concat(req.To, req.CC, req.BCC)) {
 		return
 	}
 	// Send only: drafts ignore calendarReply.

@@ -256,9 +256,12 @@ func (s *Server) sendITIP(ctx context.Context, eventID string, body []byte, seal
 	} else if it.Organizer != sender {
 		return refuse(http.StatusConflict, "bad_recipient", "from must be the ORGANIZER")
 	}
-	for _, rcpt := range recipients {
+	for i, rcpt := range recipients {
 		if !slices.Contains(allowed, rcpt) {
 			return refuse(http.StatusConflict, "bad_recipient", "every recipient must be named by the object")
+		}
+		if clean, err := asciiAddress(rcpt); err == nil && s.multiTenant() {
+			recipients[i] = clean // one that can't be converted is refused below as one without a key
 		}
 	}
 	if req.Method == "REPLY" {

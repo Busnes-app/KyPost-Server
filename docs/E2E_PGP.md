@@ -1458,6 +1458,10 @@ Self-hosted servers have no such rule.
   the routes. Recipients without a key are the reason `no_key`.
 - **Clients follow the switch:** both lookup answers carry `encryptedOnly`, true while the
   server refuses. A client then offers nothing readable for a `hosted` address.
+- **One form for each recipient:** no name, comment or quotes, and the domain in ASCII. The
+  lookup, saved keys, the rule and the delivery all use it (`asciiAddress`; the shared cases
+  for the apps are in `testdata/recipient-addresses.json`). A domain that can't be converted
+  counts as this server's without a key, never as one elsewhere.
 
 ## Mobile plan
 
