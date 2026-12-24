@@ -332,6 +332,10 @@ func TestSharedOwnCopyLayouts(t *testing.T) {
 
 func TestSharedReturnedMail(t *testing.T) {
 	mailbox.CheckReturnedMail(t, func(t *testing.T) (*mailbox.Store, *mailbox.Store, func()) {
+		// This layout keeps nothing without a seal. A seal the test has installed stays.
+		t.Cleanup(mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
+			return raw, nil, func() {}, nil
+		}))
 		e := sharedv2test.Setup(t)
 		if err := mailbox.PrepareShared(context.Background(), org, owner("mbxA"), limits, true); err != nil {
 			t.Fatal(err)
