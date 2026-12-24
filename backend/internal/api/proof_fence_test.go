@@ -23,7 +23,7 @@ import (
 // rotateOnly is a revocation whose stamp was lost: only the pairing ID says that it happened.
 func rotateOnly(t *testing.T, s *Server, userID string) {
 	t.Helper()
-	if err := s.revokeUserDevices(userID, credentialsChanged); err != nil {
+	if err := s.revokeUserDevices(t.Context(), userID, credentialsChanged); err != nil {
 		t.Error(err)
 	}
 }

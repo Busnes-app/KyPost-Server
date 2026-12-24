@@ -7,7 +7,40 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
+
+// nativeRecoveryStall is how long a repair may go without finishing a step. The whole run
+// takes longer the more accounts there are; it ends when the evidence expires.
+const nativeRecoveryStall = 30 * time.Second
+
+// progressContext is a context that ends once limit has passed since its start or the last step.
+func progressContext(parent context.Context, limit time.Duration) (ctx context.Context, step, cancel func()) {
+	ctx, end := context.WithCancelCause(parent)
+	t := time.AfterFunc(limit, func() { end(context.DeadlineExceeded) })
+	return ctx, func() { t.Reset(limit) }, func() { t.Stop(); end(nil) }
+}
+
+// repairedAccounts reads plan's accounts again, as the repair left them.
+func (s *Server) repairedAccounts(issuer string, plan []users.NativeAccountRepair) ([]users.User, error) {
+	all, err := s.users.List()
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]users.User, len(all))
+	for _, u := range all {
+		byID[u.ID] = u
+	}
+	out := make([]users.User, len(plan))
+	for i, repair := range plan {
+		u := byID[repair.ID]
+		if u.ID == "" || u.NativeMailboxIssuer != issuer || u.SSOSub != repair.Subject || u.NativeMailboxSource != repair.Source {
+			return nil, sso.ErrNativeRecovery
+		}
+		out[i] = u
+	}
+	return out, nil
+}
 
 func (s *Server) handleNativeRecoveryRepair(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -15,20 +48,30 @@ func (s *Server) handleNativeRecoveryRepair(w http.ResponseWriter, r *http.Reque
 	if !decodeNativeRecoveryRequest(w, r, 8192, &credential) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, step, cancel := progressContext(r.Context(), nativeRecoveryStall)
 	defer cancel()
 	r = r.WithContext(ctx)
 	operator, ok := s.confirmNativeRecoveryOperator(w, r, credential)
 	if !ok {
 		return
 	}
+	step()
 	var plan []users.NativeAccountRepair
+	var expires time.Time
 	err := s.withNativeRecoveryOperator(ctx, operator, func(ctx context.Context, settings sso.SSOSettings, all []users.User) error {
 		var err error
-		plan, err = s.ssoLifecycle.NativeRecoveryRepairPlanHeld(ctx, s.stateDir, settings, []byte(s.pairingSecret), all)
+		if plan, err = s.ssoLifecycle.NativeRecoveryRepairPlanHeld(ctx, s.stateDir, settings, []byte(s.pairingSecret), all); err != nil {
+			return err
+		}
+		expires, err = s.ssoLifecycle.NativeRecoveryExpiryHeld()
 		return err
 	})
 	if err == nil {
+		step()
+		// The run ends with the evidence, waiting for a lock included.
+		var end context.CancelFunc
+		ctx, end = context.WithDeadline(vol.WithLockDeadline(ctx, expires), expires)
+		defer end()
 		err = s.ssoStore.WithCurrentSettings(ctx, func(ctx context.Context, settings sso.SSOSettings) error {
 			if settings != operator.settings {
 				return sso.ErrNativeRecovery
@@ -49,19 +92,11 @@ func (s *Server) handleNativeRecoveryRepair(w http.ResponseWriter, r *http.Reque
 		})
 	}
 	if err == nil {
+		step()
 		// Account/session fences are released before cleanup reenters them.
-		for _, repair := range plan {
-			if err = ctx.Err(); err != nil {
-				break
-			}
-			u, lookupErr := s.users.Get(repair.ID)
-			if lookupErr != nil || u.NativeMailboxIssuer != operator.settings.IssuerURL || u.SSOSub != repair.Subject || u.NativeMailboxSource != repair.Source {
-				err = sso.ErrNativeRecovery
-				break
-			}
-			if err = s.revokeNativeRecoveryCredentials(u); err != nil {
-				break
-			}
+		var repaired []users.User
+		if repaired, err = s.repairedAccounts(operator.settings.IssuerURL, plan); err == nil {
+			err = s.revokeNativeRecoveryCredentials(ctx, repaired, step)
 		}
 	}
 	if err == nil {

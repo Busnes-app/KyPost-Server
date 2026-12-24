@@ -1460,7 +1460,7 @@ func TestNativeExchangeRacingSSOConfigChange(t *testing.T) {
 			srv, idp, db := nativeMultiSSOServer(t)
 			u := provisionMember(t, srv, db, "racestamp", orgA)
 			before(srv, func() {
-				if err := srv.revokeUserDevices(u.ID, credentialsChanged); err != nil {
+				if err := srv.revokeUserDevices(t.Context(), u.ID, credentialsChanged); err != nil {
 					t.Error(err)
 				}
 			})
