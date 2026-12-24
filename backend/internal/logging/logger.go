@@ -50,6 +50,7 @@ var (
 	_ = kylog.DeclareString("reason")
 	_ = kylog.DeclareString("revision")
 	_ = kylog.DeclareString("event_id")
+	_ = kylog.DeclareString("kyidentity_id")
 	_ = kylog.DeclareString("file")
 	_ = kylog.DeclareString("path")
 	_ = kylog.DeclareString("model")
