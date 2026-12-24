@@ -114,7 +114,7 @@ func (s *Server) bindDirectoryOrg(ctx context.Context, issuer, eventID string, b
 		}
 		switch {
 		case err != nil:
-			return "", http.StatusInternalServerError, errors.New("failed to read the org's state")
+			return "", http.StatusServiceUnavailable, &syncFailure{"failed to read the org's state", err}
 		case foreign:
 			s.logger.Info("directory event refused", "event_id", eventID, "reason", "org of another cell")
 			return "", http.StatusUnprocessableEntity, errors.New("directory event refused: the org is served by another cell")
@@ -137,18 +137,18 @@ func (s *Server) bindDirectoryOrg(ctx context.Context, issuer, eventID string, b
 	case errors.Is(err, users.ErrNativeAccountConflict):
 		return "", http.StatusUnprocessableEntity, errIssuerConflict
 	case !found && !errors.Is(err, users.ErrNotFound):
-		return "", http.StatusInternalServerError, errors.New("failed to look up user")
+		return "", http.StatusServiceUnavailable, &syncFailure{"failed to look up user", err}
 	}
 	if err := tenancy.BindSubject(ctx, s.tenancy, issuer, u.ID, ev.OrgID); errors.Is(err, tenancy.ErrOrgMismatch) {
 		return refused(existing.ID)
 	} else if err != nil {
-		return "", http.StatusInternalServerError, errors.New("failed to bind the subject's org")
+		return "", http.StatusServiceUnavailable, &syncFailure{"failed to bind the subject's org", err}
 	}
 	if found {
 		if err := s.checkAccountOrg(ctx, existing, ev.OrgID); errors.Is(err, tenancy.ErrOrgMismatch) {
 			return refused(existing.ID)
 		} else if err != nil {
-			return "", http.StatusInternalServerError, errors.New("failed to check the account's org")
+			return "", http.StatusServiceUnavailable, &syncFailure{"failed to check the account's org", err}
 		}
 	}
 	// A deleted org's subject, or a purged one, never gets an account again (K "Nothing is
@@ -160,7 +160,7 @@ func (s *Server) bindDirectoryOrg(ctx context.Context, issuer, eventID string, b
 		gone = o.Status == suitedir.OrgDeleted
 	}
 	if err != nil {
-		return "", http.StatusInternalServerError, errors.New("failed to read the org's state")
+		return "", http.StatusServiceUnavailable, &syncFailure{"failed to read the org's state", err}
 	}
 	if gone {
 		inactive := false

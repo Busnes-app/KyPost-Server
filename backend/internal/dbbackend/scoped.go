@@ -196,7 +196,7 @@ type TxOptions struct {
 	Settle bool
 }
 
-// IsLockWait reports a lock wait that ran past TxOptions.LockWait.
+// IsLockWait reports a lock wait that ran past TxOptions.LockWait or WaitForLock.
 func IsLockWait(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "55P03"

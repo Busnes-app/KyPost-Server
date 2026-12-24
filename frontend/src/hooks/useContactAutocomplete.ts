@@ -1,5 +1,5 @@
 import { privateContacts } from "../lib/contactBook";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { getJSON } from "../api/client";
 import { searchContacts } from "../api/contacts";
 
@@ -39,7 +39,8 @@ export function useContactAutocomplete(query: string, enabled: boolean) {
     const timeoutId = setTimeout(() => {
       const contacts = searchContacts(trimmed, 5)
         .then(({ contacts }) => contacts.flatMap((c) => {
-          const email = c.emails?.[0]?.value ?? "";
+          // A contact's other address, typed in full, is the one that is meant.
+          const email = (c.emails?.find((e) => e.value.trim().toLowerCase() === trimmed.toLowerCase()) ?? c.emails?.[0])?.value ?? "";
           return email ? [{ key: c.uid, name: c.fn, email, organisation: false }] : [];
         }))
         .catch(() => [] as Suggestion[]);
@@ -57,5 +58,13 @@ export function useContactAutocomplete(query: string, enabled: boolean) {
     };
   }, [query, enabled]);
 
-  return { results, loading, searched };
+  // Until the answer for this text is here, the results are an earlier text's.
+  // Offer only the ones that still match, or Tab and Enter would accept
+  // somebody else than the address just typed.
+  const typed = query.trim().toLowerCase();
+  const offered = useMemo(
+    () => loading ? results.filter((s) => s.name.toLowerCase().includes(typed) || s.email.toLowerCase().includes(typed)) : results,
+    [loading, results, typed]
+  );
+  return { results: offered, loading, searched };
 }
