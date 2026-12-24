@@ -277,7 +277,7 @@ func TestNoWayToSkipApproval(t *testing.T) {
 
 	// A token without the direct claim (every web-minted token, and every
 	// token minted before this change) is held pending.
-	plain, _, _ := srv.createPairingToken(sub, pairingPurposeNativeDevice, time.Minute)
+	plain, _, _ := srv.mintTestPairing("", sub, false, nil)
 	if rec, _ := registerToken(t, srv, sub, plain, "plain"); rec.Code != http.StatusAccepted {
 		t.Fatalf("plain token = %d, want 202", rec.Code)
 	}
@@ -295,7 +295,7 @@ func TestNoWayToSkipApproval(t *testing.T) {
 	}
 
 	// Request fields cannot ask for it either.
-	other, _, _ := srv.createPairingToken(sub, pairingPurposeNativeDevice, time.Minute)
+	other, _, _ := srv.mintTestPairing("", sub, false, nil)
 	body, _ := json.Marshal(map[string]any{"subscriberId": sub, "pairingToken": other, "deviceToken": "tok-x", "deviceId": "fields", "direct": true, "status": "approved"})
 	req := httptest.NewRequest(http.MethodPost, "/api/notifications/native/register", jsonBody(body))
 	rec := httptest.NewRecorder()
@@ -326,7 +326,7 @@ func TestDirectTokenRegistersAtOnce(t *testing.T) {
 	srv, u := newPendingServer(t)
 	store, _ := srv.userStore(u.ID)
 	sub, _ := store.GetOrCreateSubscriberID()
-	token, _, err := srv.mintPairingToken(sub, pairingPurposeNativeDevice, time.Minute, true)
+	token, _, err := srv.mintTestPairing("", sub, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -521,14 +521,14 @@ func TestApproveReturnsUnavailableWhenFinalPendingUpdateFails(t *testing.T) {
 }
 
 func stampSessionStepUp(srv *Server, userID string, at time.Time) {
-	token := "session-token-" + userID
+	token, proof := "session-token-"+userID, testProof(srv, userID)
 	if srv.shared != nil {
 		ctx := context.Background()
 		sess, ok, _ := srv.lookupSession(ctx, token)
 		if !ok {
 			sess = Session{UserID: userID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(24 * time.Hour), CSRFToken: "csrf-token-" + userID}
 		}
-		sess.SteppedUpAt = at
+		sess.SteppedUpAt, sess.StepUpProof = at, proof
 		_ = srv.dropSession(ctx, token)
 		_ = srv.putSharedSession(ctx, token, sess)
 		return
@@ -538,7 +538,7 @@ func stampSessionStepUp(srv *Server, userID string, at time.Time) {
 	if sess.UserID == "" {
 		sess = Session{UserID: userID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(24 * time.Hour), CSRFToken: "csrf-token-" + userID}
 	}
-	sess.SteppedUpAt = at
+	sess.SteppedUpAt, sess.StepUpProof = at, proof
 	srv.sessions[token] = sess
 	srv.sessMu.Unlock()
 }

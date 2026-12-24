@@ -878,7 +878,7 @@ func TestPhoneIsNotRemovedWithoutAReason(t *testing.T) {
 		var p phone
 		p.id, p.secret = pairNativeDevice(t, srv, user, "phone")
 		breakTombstoneWrites(t, srv)
-		if err := srv.revokeUserDevices(user, credentialsChanged); err != nil {
+		if err := srv.revokeUserDevices(t.Context(), user, credentialsChanged); err != nil {
 			t.Fatal(err)
 		}
 		rows(t, srv, user, 0)

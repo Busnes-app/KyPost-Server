@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
@@ -187,7 +189,11 @@ func nativeRepairHTTPFixture(t *testing.T, scenario string, revoked bool) native
 		subjects = append(subjects, map[string]any{"id": subject, "revision": 2, "profile": profile})
 	}
 	now := time.Now().UTC()
-	rawEvidence, _ := json.Marshal(map[string]any{"version": 1, "issuer": c.Issuer, "systemId": c.SystemID, "nonce": c.Nonce, "issuedAt": now, "expiresAt": now.Add(5 * time.Minute), "subjects": subjects})
+	valid := 5 * time.Minute
+	if scenario == "short-evidence" {
+		valid = 8 * time.Second
+	}
+	rawEvidence, _ := json.Marshal(map[string]any{"version": 1, "issuer": c.Issuer, "systemId": c.SystemID, "nonce": c.Nonce, "issuedAt": now, "expiresAt": now.Add(valid), "subjects": subjects})
 	headers, err := syncauth.Sign([]byte(testSyncKey), now, "recovery.evidence", c.Nonce, rawEvidence)
 	if err != nil {
 		t.Fatal(err)
@@ -433,6 +439,9 @@ func TestNativeRecoveryRepairHTTPRechecksConfirmedActor(t *testing.T) {
 				}
 				time.Sleep(time.Millisecond)
 			}
+			// Spent, but its proof is compared next. Let the repair get to the lock, so that its
+			// own check has to notice the change.
+			time.Sleep(100 * time.Millisecond)
 			actor, err := f.s.users.GetByUsername("recovery-operator")
 			if err != nil {
 				t.Fatal(err)
@@ -456,7 +465,7 @@ func TestNativeRecoveryRepairHTTPRechecksConfirmedActor(t *testing.T) {
 			released = true
 			select {
 			case w := <-done:
-				if w.Code != 409 {
+				if w.Code != 409 && !strings.Contains(w.Body.String(), "sso_step_up_required") {
 					t.Fatal("stale operator proof admitted", w.Code, w.Body.String())
 				}
 			case <-time.After(2 * time.Second):
@@ -471,5 +480,172 @@ func TestNativeRecoveryRepairHTTPRechecksConfirmedActor(t *testing.T) {
 				t.Fatal("stale proof repaired account", err)
 			}
 		})
+	}
+}
+
+// TestRepairLimitFollowsProgress: a repair may take as long as it needs while steps finish, and
+// ends once none has for the limit.
+func TestRepairLimitFollowsProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, step, cancel := progressContext(t.Context(), nativeRecoveryStall)
+		defer cancel()
+		for range 10 {
+			time.Sleep(nativeRecoveryStall - time.Second)
+			step()
+		}
+		if ctx.Err() != nil {
+			t.Fatal("ended although every step finished in time")
+		}
+		time.Sleep(nativeRecoveryStall + time.Second)
+		if !errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+			t.Fatalf("a stalled repair goes on: %v", context.Cause(ctx))
+		}
+		step()
+		if ctx.Err() == nil {
+			t.Fatal("a late step revived it")
+		}
+	})
+}
+
+// TestRepairCleanupStopsBetweenAccounts: the shared credentials are the first step, each account
+// is one more, and no account is begun once the repair has ended.
+func TestRepairCleanupStopsBetweenAccounts(t *testing.T) {
+	f := nativeRepairHTTPFixture(t, "inactive", false)
+	devices := func() int {
+		store, err := state.OpenNative(f.s.userStateDir(f.native.ID), f.native.NativeMailboxSource)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		list, err := store.ListNativeDevicesStrict()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(list)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if err := f.s.revokeNativeRecoveryCredentials(ctx, []users.User{f.native}, cancel); !errors.Is(err, context.Canceled) {
+		t.Fatalf("an ended repair went on: %v", err)
+	}
+	if err := f.s.revokeSharedCredentials(ctx, nil, ""); err != nil { // nobody: no statement, whatever ctx says
+		t.Fatal(err)
+	}
+	if w := gatedCall(t, f.s, f.nativeCookie, "GET", "/api/admin/mail-domain", "", ""); w.Code != 401 || devices() != 1 {
+		t.Fatalf("after the first step: old session answers %d, %d devices", w.Code, devices())
+	}
+	steps := 0
+	if err := f.s.revokeNativeRecoveryCredentials(t.Context(), []users.User{f.native}, func() { steps++ }); err != nil {
+		t.Fatal(err)
+	}
+	if steps != 2 || devices() != 0 {
+		t.Fatalf("%d steps, %d devices left", steps, devices())
+	}
+}
+
+// TestRepairCleanupGoesOnAfterAnError: what fails for all, or for one account, is reported and
+// keeps no other account from being cleaned up.
+func TestRepairCleanupGoesOnAfterAnError(t *testing.T) {
+	f := nativeRepairHTTPFixture(t, "active-admin", false)
+	closed, err := state.New(f.s.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = closed.Close()
+	open := f.s.globalStore
+	f.s.globalStore = closed // no agent token can be ended
+	defer func() { f.s.globalStore = open }()
+	steps := 0
+	err = f.s.revokeNativeRecoveryCredentials(t.Context(), []users.User{{ID: "nobody"}, f.native}, func() { steps++ })
+	if err == nil || !strings.Contains(err.Error(), "agent tokens") || !errors.Is(err, sso.ErrNativeRecovery) {
+		t.Fatalf("both failures belong in the error: %v", err)
+	}
+	store, serr := state.OpenNative(f.s.userStateDir(f.native.ID), f.native.NativeMailboxSource)
+	if serr != nil {
+		t.Fatal(serr)
+	}
+	defer store.Close()
+	devices, serr := store.ListNativeDevicesStrict()
+	if serr != nil || len(devices) != 0 || store.SubscriberID() == f.subscriber || steps != 3 {
+		t.Fatalf("the healthy account was left alone: %d devices, %d steps, %v; %v", len(devices), steps, serr, err)
+	}
+}
+
+// announce is a context that says when somebody first asks whether it has ended.
+type announce struct {
+	context.Context
+	asked chan struct{}
+}
+
+func (a announce) Err() error {
+	err := a.Context.Err()
+	select {
+	case <-a.asked:
+	default:
+		close(a.asked)
+	}
+	return err
+}
+
+// TestRepairEndsWithItsEvidence: a repair that waits for a pairing lock ends when the evidence
+// does, long before the limit for a step, and has begun no write for that account.
+func TestRepairEndsWithItsEvidence(t *testing.T) {
+	f := nativeRepairHTTPFixture(t, "short-evidence", false)
+	f.s.pairingMu.Lock()
+	start := time.Now()
+	w := gatedCall(t, f.s, f.cookie, "POST", nativeRepairPath, nativeRepairBody(f.s), "")
+	took := time.Since(start)
+	f.s.pairingMu.Unlock()
+	if intent, complete := repairLifecycle(t, f.s); w.Code != http.StatusConflict || !intent || complete || took > nativeRecoveryStall/2 {
+		t.Fatalf("status %d after %s, intent %v, complete %v", w.Code, took, intent, complete)
+	}
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	// The repair's shared step ended the old sessions; this one is new.
+	if err := f.s.putSession("new-session", Session{UserID: f.native.ID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	signedIn := func() bool {
+		_, ok, err := f.s.lookupSession(t.Context(), "new-session")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	if err := f.s.revokeSharedCredentials(ended, []string{f.native.ID}, ""); !errors.Is(err, context.Canceled) || !signedIn() {
+		t.Fatalf("sessions were ended after the end: %v", err)
+	}
+	// The end comes while the step waits for the sessions of a server that keeps them in memory.
+	kept := f.s.shared
+	f.s.shared = nil
+	f.s.sessMu.Lock()
+	mark := f.s.revocations.Load()
+	f.s.sessions["in-memory"] = Session{UserID: f.native.ID}
+	waiting, end := context.WithCancel(t.Context())
+	entered, result := make(chan struct{}), make(chan error, 1)
+	go func() {
+		result <- f.s.revokeUsersSessions(announce{waiting, entered}, []string{f.native.ID}, "")
+	}()
+	<-entered // it has seen that the repair goes on
+	end()
+	f.s.sessMu.Unlock()
+	if err := <-result; !errors.Is(err, context.Canceled) || f.s.revocations.Load() != mark || len(f.s.sessions) == 0 {
+		t.Fatalf("sessions were ended after a wait past the end: %v", err)
+	}
+	f.s.shared = kept
+	if err := f.s.revokeUserDevices(ended, f.native.ID, accessEnded); !errors.Is(err, context.Canceled) {
+		t.Fatalf("writes were begun after the end: %v", err)
+	}
+	store, err := state.OpenNative(f.s.userStateDir(f.native.ID), f.native.NativeMailboxSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if devices, err := store.ListNativeDevicesStrict(); err != nil || len(devices) != 1 || store.SubscriberID() != f.subscriber {
+		t.Fatalf("%d devices, %v", len(devices), err)
+	}
+	// Every other revocation is carried through, whatever becomes of the request.
+	if err := f.s.revokeUserCredentialsContext(ended, f.native, "", true); signedIn() {
+		t.Fatalf("a session outlived a revocation whose request had ended: %v", err)
 	}
 }
