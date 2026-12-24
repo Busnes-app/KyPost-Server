@@ -3,12 +3,15 @@
 package app
 
 import (
+	"bufio"
 	"context"
-	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -26,17 +29,74 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
-// Idle transaction budget (PostgreSQL, pg_stat_database) for 5 orgs of 60 members with
+// Idle transaction budget (PostgreSQL, countTransactions) for 5 orgs of 60 members with
 // nobody using anything: startup, the first storage report and ten quiet seconds. Main
 // spent 5,942 (the report read the whole authority ledger once per member); the fix about
 // 1,460, mostly startup and one photo-directory read per member. The budget sits between.
 const idleBudget = 2500
 
+// countTransactions puts a relay before the database at rawURL, for the rest of the test, and counts
+// the transactions that end at KyPost's request: the server then reports itself ready and idle.
+// Its own statistics count more: while tables change in any database of the server, it makes idle
+// connections catch up again and again, each time in a transaction.
+func countTransactions(t *testing.T, rawURL string) *atomic.Int64 {
+	t.Helper()
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	server, n := u.Host, new(atomic.Int64)
+	relay := func(client net.Conn) {
+		defer client.Close()
+		db, err := net.Dial("tcp", server)
+		if err != nil {
+			return
+		}
+		defer db.Close()
+		go func() { _, _ = io.Copy(db, client); _ = db.Close() }()
+		in := bufio.NewReader(db)
+		for head := make([]byte, 5); ; { // a type, then the length of the rest and of itself
+			if _, err := io.ReadFull(in, head); err != nil {
+				return
+			}
+			body := make([]byte, max(4, binary.BigEndian.Uint32(head[1:]))-4)
+			if _, err := io.ReadFull(in, body); err != nil {
+				return
+			}
+			if head[0] == 'Z' && string(body) == "I" {
+				n.Add(1)
+			}
+			if _, err := client.Write(append(head[:5:5], body...)); err != nil {
+				return
+			}
+		}
+	}
+	go func() {
+		for {
+			client, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go relay(client)
+		}
+	}()
+	q := u.Query()
+	q.Set("sslmode", "disable")
+	u.Host, u.RawQuery = l.Addr().String(), q.Encode()
+	dbbackend.SetURLForTest(t, u.String())
+	return n
+}
+
 // An idle multi-tenant cell must not spend database work per member: one storage report
 // reads the ledger once, and with nothing to do the sweepers and the daemon stay quiet.
 func TestIdleCellStatementBudget(t *testing.T) {
 	dbbackend.RequirePostgres(t)
-	fresh := dbbackend.FreshDatabaseForTest(t)
+	xacts := countTransactions(t, dbbackend.FreshDatabaseForTest(t))
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	root := t.TempDir()
@@ -105,18 +165,8 @@ func TestIdleCellStatementBudget(t *testing.T) {
 	srv := newAPIServer(d, nil)
 	srv.SetReplicaInstance(id, st.InstanceLive)
 
-	stats, err := sql.Open("pgx", fresh)
-	ck(err)
-	defer stats.Close()
-	// Transactions committed or rolled back in this test's database so far.
-	xacts := func() (n int64) {
-		time.Sleep(1500 * time.Millisecond) // the statistics flush within a second
-		ck(stats.QueryRow(`SELECT xact_commit + xact_rollback FROM pg_stat_database WHERE datname = current_database()`).Scan(&n))
-		return n
-	}
-
 	// Every loop a cell runs, from their start to ten seconds after the first storage report.
-	before := xacts()
+	before := xacts.Load()
 	var backups sync.WaitGroup
 	wait := startBackgroundSweepers(ctx, srv, d)
 	waitMail := electMailRuntime(ctx, d)
@@ -131,7 +181,7 @@ func TestIdleCellStatementBudget(t *testing.T) {
 		t.Fatal("the poller never reported")
 	}
 	time.Sleep(10 * time.Second)
-	if got := xacts() - before; got > idleBudget {
+	if got := xacts.Load() - before; got > idleBudget {
 		t.Fatalf("an idle cell of 300 members used %d transactions in its first report and ten quiet seconds; budget %d", got, idleBudget)
 	} else {
 		t.Logf("idle cell transactions: %d (budget %d)", got, idleBudget)
