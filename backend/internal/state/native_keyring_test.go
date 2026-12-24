@@ -583,13 +583,13 @@ func TestRestoredPhonesNeverPushOutARemoval(t *testing.T) {
 	if err := st.RecordRevokedNativeDevice(t.Context(), RevokedNativeDevice{DeviceID: "removed", UserID: "a", SecretHash: "h"}, old); err != nil {
 		t.Fatal(err)
 	}
-	notes := []RevokedNativeDevice{}
 	for _, id := range []string{"p-1", "p-2", "p-3", "p-4"} {
 		if err := st.UpsertNativeDevice(NativeDevice{DeviceID: id, UserID: "b", Platform: "android", SecretHash: "h-" + id}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if notes, err = RestoredPhones(t.Context(), st.db, "b", now); err != nil || len(notes) != 4 {
+	notes, err := RestoredPhones(t.Context(), st.db, "b", now)
+	if err != nil || len(notes) != 4 {
 		t.Fatal(notes, err)
 	}
 	notes = append([]RevokedNativeDevice{{DeviceID: "removed", UserID: "a", SecretHash: "h", RevokedAt: 1, ExpiresAt: now.Add(time.Hour).Unix(), SignInAgain: true}}, notes...)
