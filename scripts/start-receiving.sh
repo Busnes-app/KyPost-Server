@@ -21,9 +21,9 @@ binary=${KYPOST_RECEIVER_BINARY:-/opt/kypost/receiving/maddy}
 # Hash and execute the same open file; trusted host writes to that inode remain
 # operator authority. A read-only mount is required in the container profile.
 # A hosted MX takes its engine hash from the release pins (KYPOST_MADDY_SHA256, shared MX
-# design "Image pinning"); every other install keeps the built-in Maddy 0.9.5 hash.
-qualified=6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db
-engine='the qualified Maddy 0.9.5 binary'
+# design "Image pinning"); every other install keeps the built-in Maddy 0.9.8 hash.
+qualified=c4f9fe43caac9f193679f97f8763337ea17cb02748dba0ef22d955ebb9c3a242
+engine='the qualified Maddy 0.9.8 binary'
 if [ -n "${KYPOST_RECEIVING_REMOTE:-}" ]; then
     case "${KYPOST_MADDY_SHA256:-}" in
         *[!0-9a-f]*|'') bad=1 ;;
@@ -33,7 +33,7 @@ if [ -n "${KYPOST_RECEIVING_REMOTE:-}" ]; then
     qualified=$KYPOST_MADDY_SHA256
     engine='KYPOST_MADDY_SHA256'
 else
-    [ -z "${KYPOST_MADDY_SHA256:-}" ] || refuse 'KYPOST_MADDY_SHA256 applies only to a hosted MX; this install runs the qualified Maddy 0.9.5'
+    [ -z "${KYPOST_MADDY_SHA256:-}" ] || refuse 'KYPOST_MADDY_SHA256 applies only to a hosted MX; this install runs the qualified Maddy 0.9.8'
 fi
 exec 9< "$binary"
 [ "$(sha256sum /proc/self/fd/9 | cut -d ' ' -f 1)" = "$qualified" ] \
