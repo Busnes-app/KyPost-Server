@@ -10,6 +10,7 @@ import {
   createSealedPickup,
   getPGPBootstrap,
   getPGPDiscoverySettings,
+  mailDomain,
   resolveHostedRecipients,
   resolveRecipientKeys,
   sendClientEncryptedMail,
@@ -854,6 +855,13 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     };
   }, [pgpDiscoverySettings, composeEncrypt, composeEncryptOverridden, composeSending, composeSavingDraft, lookedUp]);
 
+  /** The hosted lookup, with the domains the person's own addresses are on. */
+  function hostedKeys(addresses: string[], sign: boolean) {
+    const own = [accountAddress(), ...mailboxes.flatMap((m) => m.addresses)].filter(Boolean);
+    return resolveHostedRecipients(addresses, sign, [...new Set(own.map(mailDomain))]);
+  }
+  const hostedKeysNow = useEffectEvent(hostedKeys);
+
   function copiesOf(results: ResolvedRecipientKey[]): ComposeCopies {
     const names = (rs: ResolvedRecipientKey[]) => rs.map((r) => r.address);
     const asks = (r: ResolvedRecipientKey) => !r.usable && Boolean(r.brokenKey) && !composeWithoutKey.includes(r.address.toLowerCase());
@@ -894,7 +902,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     const timeoutId = setTimeout(() => {
       if (hosted) {
         // The same answer the send uses, so what is said here is what happens.
-        resolveHostedRecipients(addresses, signing)
+        hostedKeysNow(addresses, signing)
           .then(({ results }) => {
             if (cancelled) return;
             setComposeCopies(copiesNow(results));
@@ -1081,7 +1089,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     const bccList = splitAddressList(serializeRecipientField(composeBcc));
     const toList = splitAddressList(to);
 
-    const { results } = await (hosted ? resolveHostedRecipients : resolveRecipientKeys)([...toList, ...ccList, ...bccList], signing);
+    const { results } = await (hosted ? hostedKeys : resolveRecipientKeys)([...toList, ...ccList, ...bccList], signing);
     const keyFor = new Map(results.filter((r) => r.usable && r.publicKey).map((r) => [r.address.toLowerCase(), r.publicKey!]));
     const missing = [...toList, ...ccList, ...bccList].filter((addr) => !keyFor.has(addr.toLowerCase()));
 

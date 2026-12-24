@@ -24,6 +24,7 @@ const unreachable = new Set<string>();
 const keysFor = async (addresses: string[]): Promise<{ results: Key[] }> => ({
   results: addresses.map((address) => (unreachable.has(address) ? { address, usable: false, tier: "none", unreachable: true } : broken.has(address) ? { address, usable: false, tier: "none", brokenKey: true } : keyless.has(address) ? { address, usable: false, tier: "none" } : { address, usable: true, tier: "verified", publicKey: `key of ${address}`, selectedCapability: "pq" }))
 });
+let ownDomains: string[] = [];
 const resolveHostedRecipients = vi.fn(keysFor);
 const resolveRecipientKeys = vi.fn(keysFor);
 type Sent = { deliveries: { recipients: string[]; ciphertext: string }[] } & Record<string, unknown>;
@@ -33,7 +34,8 @@ vi.mock("../api/pgp", () => ({
   checkPGPRecipients: vi.fn(async () => ({ results: [] })),
   createSealedPickup: () => createSealedPickup(),
   getPGPDiscoverySettings: async () => null,
-  resolveHostedRecipients: (addresses: string[]) => resolveHostedRecipients(addresses),
+  mailDomain: (address: string) => address.split("@")[1],
+  resolveHostedRecipients: (addresses: string[], _sign: boolean, own: string[]) => (ownDomains = own, resolveHostedRecipients(addresses)),
   resolveRecipientKeys: (addresses: string[]) => resolveRecipientKeys(addresses),
   sendClientEncryptedMail: (req: Sent) => sendClientEncryptedMail(req)
 }));
@@ -103,6 +105,11 @@ async function compose({ to = [] as string[], cc = [] as string[], bcc = [] as s
 const sent = () => sendClientEncryptedMail.mock.calls[0][0];
 
 describe("hosted compose", () => {
+  it("tells the lookup the domains of the person's own addresses", async () => {
+    await compose({ to: ["bob@example.com"] });
+    expect(ownDomains).toEqual(["example.com"]);
+  });
+
   it("encrypts without being asked, and has no switch for it", async () => {
     const result = await compose({ to: ["bob@example.com"] });
     expect(result.current.composeCopies).toEqual({ encrypted: ["bob@example.com"], readable: [] });

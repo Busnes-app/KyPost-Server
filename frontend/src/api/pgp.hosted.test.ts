@@ -105,7 +105,7 @@ describe("resolveHostedRecipients", () => {
       results: url.endsWith("/check") ? addresses.map((a) => status(a, a.endsWith("@home.test")))
         : addresses.map((a) => (a === "none@home.test" ? { ...none, address: a } : { ...answer(6, "S6"), address: a }))
     }));
-    const { results } = await resolveHostedRecipients(["Bob <Bob@home.test>", "none@home.test", "out@far.test", "bob@home.test"], true);
+    const { results } = await resolveHostedRecipients(["Bob <Bob@home.test>", "none@home.test", "out@far.test", "bob@home.test"], true, []);
     expect(results.map((r) => [r.address, r.usable])).toEqual([["Bob <Bob@home.test>", true], ["none@home.test", false], ["out@far.test", false], ["bob@home.test", true]]);
     expect(postJSON.mock.calls.map(([url, body]) => [url, body])).toEqual([
       ["/api/pgp/recipients/check", { addresses: ["bob@home.test", "none@home.test", "out@far.test"], sign: true, acceptsV6: true }],
@@ -117,7 +117,7 @@ describe("resolveHostedRecipients", () => {
     const ask = async (more: object, addresses = ["none@home.test", "bob@home.test", "out@far.test"]) => {
       postJSON.mockImplementation(async (url, { addresses }) => ({ ...more, results: addresses.map((a) =>
         url.endsWith("/check") ? status(a, a.endsWith("@home.test")) : a === "none@home.test" ? { ...none, address: a } : { ...answer(6, "S6"), address: a }) }));
-      return (await resolveHostedRecipients(addresses, true)).results.filter((r) => r.unreachable).map((r) => r.address);
+      return (await resolveHostedRecipients(addresses, true, [])).results.filter((r) => r.unreachable).map((r) => r.address);
     };
     expect(await ask({ encryptedOnly: true })).toEqual(["none@home.test"]);
     expect(await ask({ encryptedOnly: false })).toEqual([]);
@@ -134,7 +134,7 @@ describe("resolveHostedRecipients", () => {
         url.endsWith("/check") ? [status(a, true)]
           : (body as { acceptsV6?: boolean }).acceptsV6 ? [{ ...answer(6, "S6"), address: a, ...v6 }]
             : v4 ? [{ ...answer(4, "S4"), address: a, ...v4 }] : []) }));
-      return (await resolveHostedRecipients(["bob@home.test"], true)).results[0].publicKey;
+      return (await resolveHostedRecipients(["bob@home.test"], true, [])).results[0].publicKey;
     };
 
     it("asks whether the saved key is current, and uses the server's copy of it", async () => {
@@ -158,7 +158,7 @@ describe("resolveHostedRecipients", () => {
       saved.set("bob@home.test", keys);
       postJSON.mockImplementation(async (url, body) => ({ results: body.addresses.map((a) => url.endsWith("/check") ? status(a, true)
         : { ...((body as { acceptsV6?: boolean }).acceptsV6 && version === 6 ? answer(6, "S6") : answer(4, "S4")), address: a }) }));
-      return (await resolveHostedRecipients(["bob@home.test"], true)).results[0].publicKey;
+      return (await resolveHostedRecipients(["bob@home.test"], true, [])).results[0].publicKey;
     };
 
     it("uses the server's renewed copy when the confirmed one expired", async () => {
@@ -191,18 +191,33 @@ describe("resolveHostedRecipients", () => {
 
   it.each(["check", "resolve"])("treats a recipient missing from the %s answer as unknown, not as keyless", async (missing) => {
     postJSON.mockImplementation(async (url, { addresses }) => ({ results: url.endsWith(`/${missing}`) ? [] : addresses.map((a) => status(a, true)) }));
-    await expect(resolveHostedRecipients(["bob@home.test"], true)).rejects.toThrow("Could not check");
+    await expect(resolveHostedRecipients(["bob@home.test"], true, [])).rejects.toThrow("Could not check");
   });
 
   it("says what to do past the daily limit, and answers for nobody", async () => {
     postJSON.mockRejectedValueOnce(new HttpError("request failed: 429", 429, { code: "key_lookup_limit" }));
-    await expect(resolveHostedRecipients(["a@x.test"], true)).rejects.toThrow(KEY_LOOKUP_LIMIT);
+    await expect(resolveHostedRecipients(["a@x.test"], true, [])).rejects.toThrow(KEY_LOOKUP_LIMIT);
     postJSON.mockRejectedValueOnce(new HttpError("request failed: 429", 429, { error: "slow down" }));
-    await expect(resolveHostedRecipients(["a@x.test"], true)).rejects.toThrow("request failed: 429");
+    await expect(resolveHostedRecipients(["a@x.test"], true, [])).rejects.toThrow("request failed: 429");
+  });
+
+  it("gives nobody on the person's own mail domain a readable copy, whatever the server says of them", async () => {
+    for (const says of [{ hosted: false }, { hosted: true }, {}]) {
+      postJSON.mockImplementation(async (url, { addresses }) => ({ results: addresses.map((a) => (url.endsWith("/check") ? { address: a, hasKey: false, ...says } : { ...none, address: a })) }));
+      const { results } = await resolveHostedRecipients(["Ann <Ann@Home.test>", "out@far.test", "x@not-home.test", "x@sub.home.test"], true, ["home.TEST"]);
+      expect(results.map((r) => [r.usable, r.unreachable ?? false])).toEqual([[false, true], [false, false], [false, false], [false, false]]);
+    }
+    // A key the person confirmed still encrypts.
+    saved.set("ann@home.test", [key(4, "O4")]);
+    postJSON.mockImplementation(async (_url, { addresses }) => ({ results: addresses.map((a) => status(a, false)) }));
+    expect((await resolveHostedRecipients(["ann@home.test"], true, ["home.test"])).results[0]).toMatchObject({ usable: true, publicKey: "key O4" });
+    // One that can't be used now asks no question whose answer would be readable.
+    saved.set("ann@home.test", [key(4, "O4", { encrypts: false })]);
+    expect((await resolveHostedRecipients(["ann@home.test"], true, ["home.test"])).results[0]).toEqual({ address: "ann@home.test", tier: "none", usable: false, unreachable: true });
   });
 
   it("fails when the server can't tell", async () => {
     postJSON.mockRejectedValue(new Error("503"));
-    await expect(resolveHostedRecipients(["bob@home.test"], true)).rejects.toThrow("503");
+    await expect(resolveHostedRecipients(["bob@home.test"], true, [])).rejects.toThrow("503");
   });
 });

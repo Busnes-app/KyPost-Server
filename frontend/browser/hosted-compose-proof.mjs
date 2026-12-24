@@ -46,8 +46,10 @@ try {
     await compose.getByPlaceholder('Subject', { exact: true }).fill('Saturday');
     await compose.locator('.ql-editor').fill('Meet at the old mill.');
     const sign = compose.getByRole('checkbox', { name: 'Sign', exact: true });
-    await sign.check();
     // Ticking Sign asks again, so the note goes and comes back.
+    const signedLookup = page.waitForResponse((r) => r.url().endsWith('/api/pgp/recipients/check') && r.request().postDataJSON().sign === true);
+    await sign.check();
+    await signedLookup;
     await expect(async () => {
       const box = await note.boundingBox();
       expect(box).not.toBeNull();

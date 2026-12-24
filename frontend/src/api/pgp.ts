@@ -458,22 +458,32 @@ export async function resolveRecipientKeys(addresses: string[], sign = false): P
  * Contacts can only stop the send (see recipientKey). Outside addresses use a confirmed
  * saved key and nothing else, so the server looks nothing up for them.
  *
+ * ownDomains are the mail domains of the person's own addresses. Whatever the server answers,
+ * nobody there gets a readable copy: with no key they are unreachable.
+ *
  * Throws when anything can't be told. That is never "no key".
  */
-export async function resolveHostedRecipients(addresses: string[], sign: boolean): Promise<{ results: ResolvedRecipientKey[] }> {
+export async function resolveHostedRecipients(addresses: string[], sign: boolean, ownDomains: string[]): Promise<{ results: ResolvedRecipientKey[] }> {
   try {
-    return await hostedRecipients(addresses, sign);
+    const own = new Set(ownDomains.map((d) => d.toLowerCase()));
+    const { results } = await hostedRecipients(addresses, sign);
+    return { results: results.map((r) => (!r.usable && own.has(mailDomain(r.address)) ? { address: r.address, tier: "none", usable: false, unreachable: true } : r)) };
   } catch (e) {
     if (e instanceof HttpError && e.status === 429 && (e.body as { code?: unknown } | null)?.code === "key_lookup_limit") throw new Error(KEY_LOOKUP_LIMIT);
     throw e;
   }
 }
 
+const bareAddress = (address: string) => (/<([^<>]+)>\s*$/.exec(address)?.[1] ?? address).trim().toLowerCase();
+
+/** The domain of an address, lower case, with or without a name before it. */
+export const mailDomain = (address: string) => bareAddress(address).split("@").pop() ?? "";
+
 /** The caller keeps the message: nothing goes out, readable or not, until the lookup works again. */
 export const KEY_LOOKUP_LIMIT = "Too many new addresses were looked up today, so it can't be told who gets encrypted mail. Nothing was sent. Keep this message as a draft and try again later, or take out the newest addresses.";
 
 async function hostedRecipients(addresses: string[], sign: boolean): Promise<{ results: ResolvedRecipientKey[] }> {
-  const bare = (address: string) => (/<([^<>]+)>\s*$/.exec(address)?.[1] ?? address).trim().toLowerCase();
+  const bare = bareAddress;
   const asked = [...new Set(addresses.map(bare))];
   const unknown = () => new Error("Could not check who can receive encrypted mail. Try again.");
   const request = { sign, acceptsV6: true };

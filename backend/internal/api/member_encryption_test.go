@@ -3,11 +3,14 @@
 package api
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/mail"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,6 +24,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -395,7 +399,7 @@ func TestServerBuiltMailNeverGoesToMembers(t *testing.T) {
 			}
 		}
 	}
-	// The closed list: what the server writes itself.
+	// The closed list: automatic replies. A system message is on it no more.
 	u := must1(fx.srv.users.Get(fx.a.ID))
 	for name, set := range map[string]func(*mailbox.OutboundJob){
 		"":           func(*mailbox.OutboundJob) {},
@@ -405,7 +409,7 @@ func TestServerBuiltMailNeverGoesToMembers(t *testing.T) {
 		job := mailbox.OutboundJob{From: fx.from, NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision, Deliveries: []mailbox.OutboundDelivery{{Recipients: []string{b}, Raw: mailmsg.Message{From: fx.from, To: []string{b}, Subject: "s", Body: "b"}.Build()}}}
 		set(&job)
 		err := fx.srv.nativeOutbound().Queue(t.Context(), fx.a.ID, newID(fx.orgFixture), job)
-		if errors.As(err, new(*encryptionRequired)) != (name == "") || name != "" && err != nil {
+		if errors.As(err, new(*encryptionRequired)) != (name != "auto reply") || name == "auto reply" && err != nil {
 			t.Errorf("%q in the outbox: %v", name, err)
 		}
 	}
@@ -496,7 +500,7 @@ func TestMemberEncryptionModes(t *testing.T) {
 		before := fx.pending()
 		w := fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(b, fx.readable(b))}})
 		logs := fx.logs.take()
-		if (fx.queued(w, before) != nil) != sent || !strings.Contains(logs, "member encryption") {
+		if (fx.queued(w, before) != nil) != sent || !strings.Contains(logs, `"count":"1"`) {
 			t.Errorf("%q: %d %s\n%s", mode, w.Code, w.Body, logs)
 		}
 		if got := askRecipientsRaw(t, fx.srv, fx.a.ID, b); strings.Contains(got, `"encryptedOnly":true`) == sent {
@@ -519,6 +523,197 @@ func TestMemberEncryptionModes(t *testing.T) {
 			if refused := f != nil && f.code == "encryption_required"; refused == sent || stored != sent || !strings.Contains(fx.logs.take(), "member encryption") {
 				t.Errorf("%q: %s from KyCalendar: stored %v, %+v", mode, method, stored, f)
 			}
+		}
+	}
+}
+
+// texts are the messages in folder of the mailbox m, newest first.
+func (fx *ruleFixture) texts(m orgMember, folder string) []string {
+	fx.t.Helper()
+	box := fx.openMailbox(m)
+	var out []string
+	for _, msg := range must1(box.List(fx.t.Context(), folder, 0, 50)) {
+		out = append(out, string(must1(box.Raw(fx.t.Context(), folder, msg.ID))))
+	}
+	return out
+}
+
+// states tells for each delivery whether it was tried ("tried"), or its state. The test's
+// members have no storage and its relay is a closed port, so a delivery that the rule lets
+// go is tried and not accepted.
+func (fx *ruleFixture) states(id string) string {
+	fx.t.Helper()
+	_, statuses, _, err := fx.box.ReadOutbound(fx.t.Context(), fx.key, id)
+	check(fx.orgFixture, err)
+	var out []string
+	for _, st := range statuses {
+		if st.Attempts > 0 {
+			st.State = "tried"
+		}
+		out = append(out, st.State)
+	}
+	return strings.Join(out, " ")
+}
+
+// queue stores a message without trying to send it, as a full outside budget or an earlier
+// server version leaves one.
+func (fx *ruleFixture) queue(sent string, deliveries ...mailbox.OutboundDelivery) string {
+	fx.t.Helper()
+	u, id := must1(fx.srv.users.Get(fx.a.ID)), newID(fx.orgFixture)
+	check(fx.orgFixture, fx.srv.nativeOutbound().Queue(fx.t.Context(), fx.a.ID, id, mailbox.OutboundJob{From: fx.from, NativeSendEpoch: u.NativeSendEpoch,
+		PGPRevision: u.PGPRevision, Sent: []byte(sent), Deliveries: deliveries}))
+	return id
+}
+
+func delivery(raw string, recipients ...string) mailbox.OutboundDelivery {
+	return mailbox.OutboundDelivery{Recipients: recipients, Raw: must1(mailmsg.NormalizeSMTPMessage([]byte(raw)))}
+}
+
+// Mail that waited is checked again before it goes: what the rule no longer allows goes back
+// to its sender, who learns exactly who didn't get it.
+func TestQueuedMailIsCheckedAgain(t *testing.T) {
+	fx := newRuleFixture(t)
+	b, bUser := fx.equip(fx.b)
+	c, cUser := fx.equip(fx.other)
+	bExtra := hostedAddress(fx.orgFixture, fx.b.User, fx.b.extra)
+	recover := func(id string) {
+		t.Helper()
+		_ = fx.srv.nativeOutbound().Recover(t.Context(), fx.a.ID, id) // the relay answers nobody
+	}
+	// Queued while the server only counted.
+	t.Setenv(config.InternalEncryptionEnv, "report")
+	alone := fx.queue(fx.head(b, "alone")+"\r\nbody\r\n", delivery(fx.readable(b), b))
+	noCopy := fx.queue("", delivery(fx.readable(b), b))
+	mixed := fx.queue(fx.head(b, "mixed")+"\r\nbody\r\n", delivery(fx.readable(b), b, bExtra), delivery(fx.sealed(c, cUser.PGPPublicKey), c), delivery(fx.readable(outsider), outsider))
+	t.Setenv(config.InternalEncryptionEnv, "enforce")
+	for _, id := range []string{alone, noCopy, mixed} {
+		recover(id)
+		recover(id) // a second pass, or a second worker, tells nothing twice
+	}
+	if got := fx.states(alone) + "/" + fx.states(noCopy); got != "quarantined/quarantined" {
+		t.Error(got)
+	}
+	if got := fx.states(mixed); got != "quarantined quarantined tried tried" {
+		t.Errorf("mixed: %s", got)
+	}
+	if drafts := fx.texts(fx.a, "Drafts"); len(drafts) != 1 || !strings.Contains(drafts[0], "Subject: alone") {
+		t.Errorf("drafts: %q", drafts)
+	}
+	notices := fx.texts(fx.a, "INBOX")
+	if len(notices) != 3 {
+		t.Fatalf("%d notices: %q", len(notices), notices)
+	}
+	for i, want := range [][]string{{"didn't go to everyone", b + "\r\n" + bExtra, "open it in Sent"}, {"wasn't sent", b, "no copy of it"}, {"wasn't sent", b, "back in Drafts"}} {
+		msg := must1(mail.ReadMessage(strings.NewReader(notices[i])))
+		text := msg.Header.Get("Subject") + "\r\n" + string(must1(io.ReadAll(base64.NewDecoder(base64.StdEncoding, msg.Body))))
+		for _, part := range want {
+			if !strings.Contains(text, part) {
+				t.Errorf("notice %d lacks %q: %s", i, part, text)
+			}
+		}
+		if strings.Contains(text, outsider) || strings.Contains(text, "alone") {
+			t.Errorf("notice %d says too much: %s", i, text)
+		}
+	}
+
+	// Encrypted, but to a key that was replaced since.
+	former := must1(pgpmailtest.GenerateIdentity("b", b)).ArmoredPublicKey
+	t.Setenv(config.InternalEncryptionEnv, "report")
+	stale := fx.queue(fx.head(b, "stale")+"\r\nbody\r\n", delivery(fx.sealed(b, former), b))
+	fine := fx.queue(fx.head(b, "fine")+"\r\nbody\r\n", delivery(fx.sealed(b, bUser.PGPPublicKeyV6), b))
+	t.Setenv(config.InternalEncryptionEnv, "enforce")
+	recover(stale)
+	recover(fine)
+	if got := fx.states(stale) + "/" + fx.states(fine); got != "quarantined/tried" || len(fx.texts(fx.a, "Drafts")) != 2 {
+		t.Errorf("a former key, the current key: %s", got)
+	}
+	// Automatic replies keep their exception.
+	u, id := must1(fx.srv.users.Get(fx.a.ID)), newID(fx.orgFixture)
+	check(fx.orgFixture, fx.srv.nativeOutbound().Queue(t.Context(), fx.a.ID, id, mailbox.OutboundJob{From: fx.from, AutoReply: true, NativeSendEpoch: u.NativeSendEpoch,
+		PGPRevision: u.PGPRevision, Deliveries: []mailbox.OutboundDelivery{delivery(fx.readable(b), b)}}))
+	recover(id)
+	if fx.states(id) != "tried" {
+		t.Errorf("an automatic reply: %s", fx.states(id))
+	}
+}
+
+// While a key can't be read, that delivery waits and the others go.
+func TestQueuedMailWaitsForUnreadableKeys(t *testing.T) {
+	fx := newRuleFixture(t)
+	b, bUser := fx.equip(fx.b)
+	c, cUser := fx.equip(fx.other)
+	id := fx.queue(fx.head(b, "s")+"\r\nbody\r\n", delivery(fx.sealed(b, bUser.PGPPublicKey), b), delivery(fx.sealed(c, cUser.PGPPublicKey), c))
+	settings := vol.OpenDocument(fx.srv.userSettingsPath(fx.b.ID))
+	check(fx.orgFixture, settings.Write([]byte("maskedAddresses: {")))
+	_ = fx.srv.nativeOutbound().Recover(t.Context(), fx.a.ID, id)
+	if got := fx.states(id); got != "queued tried" {
+		t.Errorf("unreadable: %s", got)
+	}
+	if got := fx.texts(fx.a, "INBOX"); len(got) != 0 {
+		t.Errorf("a notice already: %q", got)
+	}
+	check(fx.orgFixture, settings.Write([]byte("{}")))
+	_ = fx.srv.nativeOutbound().Recover(t.Context(), fx.a.ID, id)
+	if got := fx.states(id); got != "tried tried" {
+		t.Errorf("readable again: %s", got)
+	}
+	// A worker without the rule sends nothing of a member's.
+	id = fx.queue(fx.head(b, "s")+"\r\nbody\r\n", delivery(fx.sealed(b, bUser.PGPPublicKey), b))
+	out := fx.srv.nativeOutbound()
+	out.Sealed = nil
+	if _, err := out.Submit(t.Context(), fx.a.ID, id, 0); !errors.Is(err, sso.ErrNativeOutboundHeld) || fx.states(id) != "queued" {
+		t.Errorf("without the rule: %v, %s", err, fx.states(id))
+	}
+}
+
+// Report counts, and nothing else: the message stays as it was written, and reading the keys
+// doesn't hold it up.
+func TestReportOnlyCounts(t *testing.T) {
+	fx := newRuleFixture(t)
+	t.Setenv(config.InternalEncryptionEnv, "report")
+	b, bUser := fx.equip(fx.b)
+	named := strings.Replace(fx.sealed(b, bUser.PGPPublicKeyV6), "To: "+b, "To: Team Lunch <"+b+">", 1)
+	send := func() (string, string) {
+		t.Helper()
+		fx.logs.take()
+		before := fx.pending()
+		w := fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(b, named)}})
+		job := fx.queued(w, before)
+		if job == nil {
+			t.Fatalf("%d %s", w.Code, w.Body)
+		}
+		return string(job.Deliveries[0].Raw), fx.logs.take()
+	}
+	raw, logs := send()
+	if want := string(delivery(strings.TrimSpace(named), b).Raw); raw != want {
+		t.Error("changed under report")
+	}
+	if strings.Contains(logs, "member encryption") {
+		t.Errorf("a name in To is counted: %s", logs)
+	}
+	old := encryptionReportWait
+	encryptionReportWait = 50 * time.Millisecond
+	blocked := make(chan struct{})
+	keyReadHook = func(string) { <-blocked }
+	_, logs = send()
+	close(blocked)
+	for fx.srv.encryptionReports.Load() != 0 {
+		time.Sleep(time.Millisecond)
+	}
+	keyReadHook, encryptionReportWait = nil, old
+	if !strings.Contains(logs, "not_told") {
+		t.Errorf("a slow reading: %s", logs)
+	}
+}
+
+// The line about keys that can't be read names nobody, whatever the error quotes.
+func TestUnreadableKeysLogNamesNobody(t *testing.T) {
+	fx := newRuleFixture(t)
+	for _, text := range []string{"read Anna@Example.test: denied", `Key (address)=(anna@example.test) exists`, "open /state/anna@example.test/x", `parse "Anna" <anna@example.test>, ben+tag@other.test`} {
+		fx.logs.take()
+		fx.srv.recipientKeysFailed(newID(fx.orgFixture), &unreadableAddress{"anna@example.test", errors.New(text)})
+		if logs := fx.logs.take(); !strings.Contains(logs, "recipient keys could not be read") || strings.Contains(logs, "@") || strings.Contains(strings.ToLower(logs), "example.test") {
+			t.Errorf("%s: %s", text, logs)
 		}
 	}
 }
