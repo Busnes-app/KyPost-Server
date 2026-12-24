@@ -403,9 +403,13 @@ func OrgCell(ctx context.Context, db *sql.DB, org, staffOrg string, cells []stri
 	return "", ErrOrgCell
 }
 
-// MailBlockOwner is MailBlockOwner for same-cell delivery (sso.MailBlockScopes).
-func (g *Gate) MailBlockOwner(ctx context.Context, issuer, subject, mailbox string) (string, bool, error) {
-	return MailBlockOwner(g.DB)(ctx, issuer, subject, mailbox)
+// MailBlockOwners is MailBlockOwner for same-cell delivery: nil without a tenancy database,
+// as on a server for one organisation.
+func (g *Gate) MailBlockOwners() func(ctx context.Context, issuer, subject, mailbox string) (org string, shared bool, err error) {
+	if g == nil {
+		return nil
+	}
+	return MailBlockOwner(g.DB)
 }
 
 // ReceiveLocal enforces recipient org status, cell membership and the org storage pool for

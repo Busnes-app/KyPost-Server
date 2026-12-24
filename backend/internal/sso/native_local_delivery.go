@@ -29,7 +29,7 @@ type receiveLocalGate interface {
 
 // mailBlockGate is implemented by tenancy.Gate for MailBlockScopes.
 type mailBlockGate interface {
-	MailBlockOwner(ctx context.Context, issuer, subject, mailbox string) (org string, shared bool, err error)
+	MailBlockOwners() func(ctx context.Context, issuer, subject, mailbox string) (org string, shared bool, err error)
 }
 
 func jobDeliveryKinds(job mailbox.OutboundJob) (hasRemote, hasLocal bool) {
@@ -342,6 +342,19 @@ func (s NativeOutbound) isLocalBlockedReadOnly(ctx context.Context, recipient Na
 // delivery retries instead of skipping blocks. A match reports blocked=true, so the caller
 // drops the message silently, and with recordDrop increments mail_block_days.
 func (s NativeOutbound) checkLocalMailBlock(ctx context.Context, recipient NativeAssignment, orgID, from string, raw []byte, recordDrop bool) (bool, error) {
+	var resolve MailBlockOwnerResolver
+	if gate, ok := s.Orgs.(mailBlockGate); ok {
+		resolve = gate.MailBlockOwners()
+	}
+	if resolve == nil && orgID != "" {
+		return false, ErrNativeProvisioning
+	}
+	// Before the store is looked for: on a hosted server a recipient without an organisation is
+	// refused, as mail from outside is.
+	scopes, err := MailBlockScopes(ctx, map[string]NativeAssignment{recipient.Owner.Mailbox: recipient}, resolve)
+	if err != nil {
+		return false, err
+	}
 	dir := filepath.Join(s.StateRoot, "receiving")
 	if dbbackend.Postgres() {
 		// Replica state is ephemeral: blocks live in Postgres, so ask the catalog.
@@ -365,18 +378,6 @@ func (s NativeOutbound) checkLocalMailBlock(ctx context.Context, recipient Nativ
 		return false, err
 	}
 	defer holding.Close()
-	var resolve MailBlockOwnerResolver
-	if orgID != "" {
-		gate, ok := s.Orgs.(mailBlockGate)
-		if !ok {
-			return false, ErrNativeProvisioning
-		}
-		resolve = gate.MailBlockOwner
-	}
-	scopes, err := MailBlockScopes(ctx, map[string]NativeAssignment{recipient.Owner.Mailbox: recipient}, resolve)
-	if err != nil {
-		return false, err
-	}
 	blocked, err := holding.BlockedMailboxes(ctx, scopes, from, raw)
 	if err != nil {
 		return false, err

@@ -403,7 +403,8 @@ func TestUncompilableRegexWithoutNegateDoesNotMatch(t *testing.T) {
 // inside is neither true nor false: no rule may act on it, however "not" and groups are nested.
 func TestEvaluate_EncryptedMailIsNotJudgedByItsOutside(t *testing.T) {
 	input := EvalInput{From: "bob@example.com", To: "alice@example.com", Subject: "[Encrypted]", Keywords: []string{"Bills"}, Folder: "INBOX",
-		Headers: map[string][]string{"Subject": {"[Encrypted]"}, "Content-Type": {"multipart/encrypted"}, "X-Spam-Flag": {"YES"}}}
+		Headers: map[string][]string{"Subject": {"[Encrypted]"}, "Content-Type": {"multipart/encrypted"}, "X-Spam-Flag": {"YES"},
+			"Mime-Version": {"1.0"}, "Content-Transfer-Encoding": {"7bit"}, "Content-Disposition": {"inline"}, "X-Kypost-Incoming": {"x"}}}
 	yes := Condition{Field: "from", Comparator: "contains", Value: "bob"}
 	for name, c := range map[string]Condition{
 		"subject":             {Field: "Subject", Comparator: "contains", Value: "invoice"},
@@ -414,6 +415,12 @@ func TestEvaluate_EncryptedMailIsNotJudgedByItsOutside(t *testing.T) {
 		"subject header":      {Field: "header", Header: "subject", Comparator: "contains", Value: "invoice"},
 		"content type":        {Field: "header", Header: "Content-Type", Comparator: "contains", Value: "text/plain"},
 		"header kept inside":  {Field: "header", Header: "List-Id", Comparator: "exists"},
+		"our MIME version":    {Field: "header", Header: "MIME-Version", Comparator: "exists"},
+		"our encoding":        {Field: "header", Header: "Content-Transfer-Encoding", Comparator: "is", Value: "7bit"},
+		"our disposition":     {Field: "header", Header: "Content-Disposition", Comparator: "contains", Value: "inline"},
+		"our marker":          {Field: "header", Header: "X-KyPost-Incoming", Comparator: "exists"},
+		"no blind copy":       {Field: "bcc", Comparator: "exists"},
+		"no Bcc header":       {Field: "header", Header: "Bcc", Comparator: "exists"},
 	} {
 		not := c
 		not.Negate = true
@@ -425,18 +432,19 @@ func TestEvaluate_EncryptedMailIsNotJudgedByItsOutside(t *testing.T) {
 		} {
 			rule := []Rule{{Name: "r", Enabled: true, Match: g, Actions: []Action{{Type: "delete"}}}}
 			input.Encrypted = true
-			if got := Evaluate(context.Background(), input, rule); len(got.Matched) != 0 {
-				t.Errorf("%s, %s: matched encrypted mail", name, shape)
+			if got := Evaluate(context.Background(), input, rule); len(got.Matched) != 0 || !got.Unjudged {
+				t.Errorf("%s, %s: matched encrypted mail, or didn't say it can't be judged: %+v", name, shape, got)
 			}
 		}
 		input.Encrypted = false
 		either := []Rule{{Enabled: true, Match: MatchGroup{Op: "anyof", Conditions: []Condition{c, not}}}}
-		if got := Evaluate(context.Background(), input, either); len(got.Matched) != 1 {
+		if got := Evaluate(context.Background(), input, either); len(got.Matched) != 1 || got.Unjudged {
 			t.Errorf("%s: readable mail isn't judged", name)
 		}
 	}
-	input.Encrypted = true
+	input.Encrypted, input.BCC = true, "alice@example.com"
 	for name, c := range map[string]Condition{
+		"blind copy":       {Field: "bcc", Comparator: "contains", Value: "alice"},
 		"sender":           yes,
 		"not sender":       {Field: "from", Comparator: "contains", Value: "carol", Negate: true},
 		"recipient":        {Field: "to", Comparator: "is", Value: "alice@example.com"},
@@ -449,10 +457,5 @@ func TestEvaluate_EncryptedMailIsNotJudgedByItsOutside(t *testing.T) {
 		if got := Evaluate(context.Background(), input, []Rule{{Name: "r", Enabled: true, Match: MatchGroup{Conditions: []Condition{c}}}}); len(got.Matched) != 1 {
 			t.Errorf("%s no longer works on encrypted mail", name)
 		}
-	}
-	unread := EvalInput{Subject: "hello", BodyUnread: true}
-	noInvoice := Condition{Field: "body", Comparator: "contains", Value: "invoice", Negate: true}
-	if got := Evaluate(context.Background(), unread, []Rule{{Enabled: true, Match: MatchGroup{Conditions: []Condition{noInvoice}}}}); len(got.Matched) != 0 {
-		t.Error("a body nobody read was judged")
 	}
 }

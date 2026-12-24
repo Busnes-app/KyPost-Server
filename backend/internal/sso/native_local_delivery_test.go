@@ -690,6 +690,7 @@ func TestNativeLocalDeliveryHostedPaidGateAndRealOrgGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	arrives("shared mailbox, organisation block", 2)
+	dropped("shared mailbox, organisation block", own, 1) // drops are counted for a person, and this is nobody's own
 	if err := holding.RemoveMailBlock(ctx, whole, block.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -857,4 +858,34 @@ func testCellSigner(t *testing.T, dir string) (mailmsg.FeedbackSigner, map[strin
 		t.Fatal(err)
 	}
 	return signer, map[string][]string{"platform._domainkey." + signer.Domain(): {"v=DKIM1; k=rsa; p=" + base64.StdEncoding.EncodeToString(pub)}}
+}
+
+// Which blocks count is decided by the server, not by the recipient's account: on a hosted one
+// an account without an organisation is refused, as for mail from outside, also while there are
+// no blocks at all. A server for one organisation has a gate without a database.
+func TestLocalMailBlockNeedsTheRecipientsOrganisation(t *testing.T) {
+	db, err := tenancy.Open(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	to := NativeAssignment{Owner: mailbox.Owner{Issuer: "https://id.example.test", Subject: "bob", Mailbox: "bob"}}
+	for name, tc := range map[string]struct {
+		orgs    *tenancy.Gate
+		org     string
+		refused bool
+	}{
+		"hosted, no organisation":          {&tenancy.Gate{DB: db}, "", true},
+		"one organisation":                 {&tenancy.Gate{}, "", false},
+		"no gate":                          {nil, "", false},
+		"an organisation, and no database": {&tenancy.Gate{}, "org", true},
+	} {
+		s := NativeOutbound{StateRoot: t.TempDir(), Orgs: tc.orgs}
+		for _, record := range []bool{true, false} {
+			blocked, err := s.checkLocalMailBlock(t.Context(), to, tc.org, "a@example.test", []byte("From: a@example.test\r\n\r\nx"), record)
+			if blocked || (err != nil) != tc.refused {
+				t.Errorf("%s: blocked=%v err=%v, want refused=%v", name, blocked, err, tc.refused)
+			}
+		}
+	}
 }

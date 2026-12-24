@@ -211,7 +211,7 @@ Filter Rules (the caller's own rules):
 - `PUT|DELETE /api/rules/{id}`
 - `POST /api/rules/reorder`
 - `GET|PUT /api/rules/{id}/sieve` (view and edit the raw Sieve script; only `redirect :copy` to a verified, owned address is accepted)
-- `POST /api/rules/run` (runs local actions on demand; `arrivalOnly` counts matching messages whose redirect was skipped; when a rule reads the body, a message whose body is gone for good is left out; conditions on what encryption hides, or on a message that can't be read, match nothing, also under `not`)
+- `POST /api/rules/run` (runs local actions on demand; `arrivalOnly` counts matching messages whose redirect was skipped; conditions on what encryption hides, or on the subject, text or most headers of a message that can't be read, match nothing, also under `not`; `unjudged` counts the messages a rule couldn't be judged on for that reason, as far as the run noticed: a message that no rule would have matched either way isn't read; `502` when mail can't be read now, and then nothing was applied)
 
 PGP:
 
