@@ -133,7 +133,7 @@ type Server struct {
 	pendingDevices map[string]*pendingDevice
 	// Test seams, nil in production. handleNativeSignOn: BeforeAdmit before it
 	// takes the directory lock, AfterAdmit after the fence read, BeforeIssue
-	// before pairingMu. ssoCallbackAfterResolve: after resolveSSOUser.
+	// before the pairing lock. ssoCallbackAfterResolve: after resolveSSOUser.
 	nativeSignOnBeforeAdmit func()
 	nativeSignOnAfterAdmit  func()
 	// pushStoredHook runs after a browser push subscription is stored, before its session is
@@ -143,6 +143,9 @@ type Server struct {
 	// its "record".
 	agentTokenHook                    func(point string)
 	nativeSignOnBeforeIssue           func()
+	pairingBeforeIssue                func() // before a proof is checked again for a pairing token
+	stampAfterSubscriber              func() // in stampProof, after its first read
+	sessionBeforeCheck                func() // in mintSession, after the write
 	ssoCallbackAfterResolve           func()
 	ssoCallbackBeforeProvisionUpgrade func()
 	// nativeApproveBeforePersist runs between a device approval's subscriber check and
@@ -468,6 +471,11 @@ type Server struct {
 	// account's SQLite store, and an unauthenticated caller can force a cache
 	// miss on every request just by varying the device id.
 	deviceRescan *keyedLimiter
+	// trackDevices wakes StartDeviceTracker: the shared list of phones is not complete.
+	trackDevices chan struct{}
+	// deviceUnlistedLimiter limits, per address, the unknown phones that cost no strike
+	// because that list is not complete.
+	deviceUnlistedLimiter *keyedLimiter
 	// livePhones' present or last search, guarded by livePhonesMu.
 	livePhonesMu   sync.Mutex
 	livePhonesScan *phoneScan
@@ -667,6 +675,8 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		nativeStartLimiter:       newKeyedLimiter(nativeStartRateBurst, nativeStartRefillPerSec),
 		nativeExchangeLimiter:    newKeyedLimiter(nativeOIDCRateBurst, nativeOIDCRateRefillPerSec),
 		keyringBindingLimiter:    newKeyedLimiter(keyringBindingRateBurst, keyringBindingRefillPerSec),
+		trackDevices:             make(chan struct{}, 1),
+		deviceUnlistedLimiter:    newKeyedLimiter(deviceUnlistedBurst, deviceUnlistedRefillPerSec),
 		deviceRescan:             newKeyedLimiter(1, 1/deviceRescanInterval.Seconds()),
 		mfaPushLimiter:           newMfaPushLimiter(),
 		sendAsCooldown:           newCooldown(sendAsVerificationCooldownFor),

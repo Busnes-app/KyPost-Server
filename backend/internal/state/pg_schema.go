@@ -103,6 +103,7 @@ CREATE TABLE IF NOT EXISTS agent_tokens (
  created_at BIGINT NOT NULL, last_used_at BIGINT NOT NULL DEFAULT 0);
 ALTER TABLE agent_tokens ADD COLUMN IF NOT EXISTS expires_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE agent_tokens ADD COLUMN IF NOT EXISTS credential_generation BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE agent_tokens ADD COLUMN IF NOT EXISTS pairing_id TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS agent_tokens_user ON agent_tokens(user_id);
 CREATE TABLE IF NOT EXISTS ooo_messages (message_key TEXT PRIMARY KEY, at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS calendar_sealed_sends (message_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, mailbox TEXT NOT NULL, job TEXT NOT NULL, expires_at BIGINT NOT NULL);
