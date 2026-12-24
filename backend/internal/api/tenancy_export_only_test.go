@@ -133,7 +133,8 @@ func TestExportOnlySessionWritesNothing(t *testing.T) {
 	if slices.Sort(got); !slices.Equal(got, others) {
 		t.Errorf("routes that aren't reads: %q, want %q", got, others)
 	}
-	for name, sealed := range map[string]bool{"encrypted book": true, "book from before the encryption": false} {
+	for _, name := range []string{"encrypted book", "book from before the encryption", "no book"} {
+		sealed, none := name == "encrypted book", name == "no book"
 		t.Run(name, func(t *testing.T) {
 			srv, idp, db := multiSSOServer(t)
 			alice := provisionMember(t, srv, db, "alice", orgA)
@@ -197,7 +198,11 @@ func TestExportOnlySessionWritesNothing(t *testing.T) {
 				"GET /api/contact-book":              "/api/contact-book",
 				"GET /api/contact-book/photos/{ref}": "/api/contact-book/photos/" + photo,
 			}
-			if !sealed {
+			if none {
+				if err := os.Remove(filepath.Join(srv.userStateDir(alice.ID), "contacts.json")); err != nil {
+					t.Fatal(err)
+				}
+			} else if !sealed {
 				reads["GET /api/contacts/{id}/photo"] = "/api/contacts/" + bob.UID + "/photo"
 			}
 			// The route list is the first barrier; the address book has its own.

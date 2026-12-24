@@ -62,7 +62,7 @@ function plainTextResponse(status: number, text: string): Response {
 // What login-params answers for any username: a salt and a work factor.
 const LOGIN_PARAMS = { salt: "c2FsdHNhbHRzYWx0c2FsdA==", iterations: 100_000 };
 
-function stubFetch(loginResponse: Response) {
+function stubFetch(loginResponse: Response, others: Record<string, Response> = {}) {
   vi.stubGlobal(
     "fetch",
     vi.fn((input: RequestInfo | URL) => {
@@ -81,6 +81,7 @@ function stubFetch(loginResponse: Response) {
       if (url.startsWith("/api/auth/login")) {
         return Promise.resolve(loginResponse);
       }
+      if (others[url]) return Promise.resolve(others[url]);
       return Promise.resolve(jsonResponse(200, {}));
     })
   );
@@ -91,6 +92,52 @@ async function submit(user: ReturnType<typeof userEvent.setup>) {
   await user.type(screen.getByLabelText("Password"), "whatever");
   await user.click(screen.getByRole("button", { name: "Sign in" }));
 }
+
+// An administrator resets the account while somebody signs in: no code or approval can finish
+// that sign-in any more, so the form starts over instead of asking for another code.
+describe("a sign-in that a reset has ended", () => {
+  const ended = () => plainTextResponse(403, "Access denied: your account's sign-in changed. Sign in again.\n");
+  const challenge = (methods: string[]) =>
+    jsonResponse(200, { mfaRequired: true, challengeId: "c1", methods, finishSecret: "s", matchDigits: "42" });
+  const startsOver = async () => {
+    await waitFor(
+      () => expect(screen.getByRole("status").textContent).toBe("Your account changed while you were signing in. Sign in again."),
+      { timeout: 4000 } // a loaded CI runner needs more than the default second
+    );
+    expect(screen.getByLabelText("Password")).toBeTruthy();
+  };
+
+  it("after the password", async () => {
+    stubFetch(ended());
+    const user = userEvent.setup();
+    renderLoginPage();
+    await submit(user);
+    await startsOver();
+  });
+
+  it("at the code", async () => {
+    stubFetch(challenge(["totp"]), { "/api/auth/mfa/totp": ended() });
+    const user = userEvent.setup();
+    renderLoginPage();
+    await submit(user);
+    await user.type(await screen.findByRole("textbox"), "123456");
+    await user.keyboard("{Enter}");
+    await startsOver();
+  });
+
+  it("at the approval", async () => {
+    stubFetch(challenge(["push"]), {
+      "/api/auth/mfa/push/poll": jsonResponse(200, { status: "approved" }),
+      "/api/auth/mfa/push/finish": ended()
+    });
+    const user = userEvent.setup();
+    renderLoginPage();
+    await submit(user);
+    await screen.findByText(/Tap this number/);
+    await waitFor(() => expect(screen.queryByText(/Tap this number/)).toBeNull(), { timeout: 4000 });
+    await startsOver();
+  });
+});
 
 describe("login failure surfaces the server's own message", () => {
   it("shows the pow expiry message instead of the generic credentials message", async () => {

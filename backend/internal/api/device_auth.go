@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -196,6 +197,15 @@ func (c *deviceSecretCache) delete(deviceID string) {
 	c.mu.Unlock()
 }
 
+// While the shared list of phones is unfinished, a phone it lacks costs no strike. An address
+// may ask 600 times at once and 20 times a second for as long, on each server: a whole office
+// whose phones all retry every 30 seconds. Past it the answer is 429, wait that long.
+const (
+	deviceUnlistedBurst        = 600
+	deviceUnlistedRefillPerSec = 20
+	deviceUnlistedWait         = 30 * time.Second
+)
+
 // deviceUnknownLockoutKey meters unknown device IDs per client source (IPv6
 // addresses share their /64 budget via limiterAddr). Unknown-ID floods
 // stay isolated from known paired devices behind the same NAT or /64.
@@ -227,7 +237,7 @@ const (
 	// The person's organisation is known not to be served now: nothing is wrong with the
 	// device or the person, and both go on once it is.
 	retryAfterOrgNotActive = -4 * time.Second
-	// The device index did not know the device and does now: look again (deviceAuthSnapshot).
+	// The device was not listed and is now: look again (deviceAuthSnapshot).
 	retryAfterDeviceFound = -5 * time.Second
 )
 
@@ -283,13 +293,14 @@ func (s *Server) checkRevokedNativeDevice(ctx context.Context, deviceID, deviceS
 	return retryAfterSessionExpired
 }
 
-// checkErasedNativeDevice answers a device the index doesn't know and that has no tombstone:
+// checkErasedNativeDevice answers a device the list (on SQLite the index) doesn't know and that has no tombstone:
 // revoked when its secret is one an erasure kept (state.NativeDeviceErased) and no phone of any
 // account has it now, unavailable when either cannot be told, else 0. The strike goes back in
 // both cases, as checkRevokedNativeDevice does it.
 //
-// The index alone is no proof: it can miss a phone whose row a restore brought back, and the
-// answer makes the phone erase its mail.
+// The list alone is no proof: it can miss a phone, and the answer makes the phone erase its
+// mail. So every account is read, by secret and not by ID. A phone found that way is listed
+// again, one that shows its secret under another ID is refused like any wrong ID.
 func (s *Server) checkErasedNativeDevice(ctx context.Context, deviceID, deviceSecret string, strike lockoutReservation) time.Duration {
 	flowStore := s.nativeFlowStore()
 	if flowStore == nil || !s.multiTenant() { // only the org purge writes them
@@ -319,6 +330,13 @@ func (s *Server) checkErasedNativeDevice(ctx context.Context, deviceID, deviceSe
 		return 0 // a phone's secret with another's ID
 	}
 	s.deviceLockout.cancelAttempt(strike)
+	if dbbackend.Postgres() {
+		if err := dbbackend.RelistDevices(ctx, s.usersStateDir(), phone.UserID); err != nil {
+			s.logger.Error("the phones of an account are not listed again", "user_id", phone.UserID, "device_id", deviceID, "error", err.Error())
+			return retryAfterKDFBusy
+		}
+		return retryAfterDeviceFound
+	}
 	s.userMu.Lock()
 	s.deviceIndex[deviceID] = phone.UserID
 	s.userMu.Unlock()
@@ -521,6 +539,7 @@ func (s *Server) deviceAuthOnce(r *http.Request) (userID string, device state.Na
 		return "", state.NativeDevice{}, 0, false, 0
 	}
 	unknownKey := s.deviceUnknownLockoutKey(r)
+	unlisted := false
 	failUnknown := func() (string, state.NativeDevice, uint64, bool, time.Duration) {
 		allowed, wait, strike := s.deviceLockout.tryAttempt(unknownKey)
 		if !allowed {
@@ -529,13 +548,29 @@ func (s *Server) deviceAuthOnce(r *http.Request) (userID string, device state.Na
 			}
 			return "", state.NativeDevice{}, 0, false, wait
 		}
-		refusal := s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
-		if refusal == 0 {
-			refusal = s.checkErasedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
+		// A phone that was ended has its reason on record for every server, so it hears that
+		// first, however many others ask from its address.
+		wait = s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
+		if wait == 0 {
+			wait = s.checkErasedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
 		}
-		return "", state.NativeDevice{}, 0, false, refusal
+		if wait == 0 && unlisted {
+			// It may be one that is not listed yet: "come back later". That costs no strike, so it
+			// has a limit of its own.
+			s.deviceLockout.cancelAttempt(strike)
+			wait = retryAfterKDFBusy
+			if ok, _ := s.deviceUnlistedLimiter.allow(s.limiterAddr(r)); !ok {
+				wait = deviceUnlistedWait
+			}
+		}
+		return "", state.NativeDevice{}, 0, false, wait
 	}
-	ownerID, okOwner := s.lookupUserByDevice(deviceID)
+	ownerID, okOwner, err := s.lookupUserByDevice(r.Context(), deviceID)
+	unlisted = errors.Is(err, errDevicesUnlisted)
+	if err != nil && !unlisted {
+		s.logger.Error("device owner lookup failed", "device_id", deviceID, "error", err.Error())
+		return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
+	}
 	if !okOwner {
 		return failUnknown()
 	}

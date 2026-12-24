@@ -114,6 +114,39 @@ func (s *Server) accountStanding(u users.User, ssoLink bool, orgErr, restoreErr 
 	return false, nil
 }
 
+// onHold reports whether u, whose link somebody else opens, is refused itself for now: paused,
+// or its organisation not served or not readable. The link then waits, unused.
+func (s *Server) onHold(ctx context.Context, u users.User) bool {
+	return u.Paused || s.orgServe(ctx, u.OrgID) != nil
+}
+
+// callerStanding is the caller's accountStanding now, not when the request was let in.
+func (s *Server) callerStanding(r *http.Request) (temporary bool, err error) {
+	ac, _ := authFromContext(r)
+	u, err := s.users.Get(ac.UserID)
+	if err != nil {
+		return true, err
+	}
+	return s.accountStanding(u, false, s.orgServe(r.Context(), u.OrgID), nil)
+}
+
+// stillServed asks again once a slow read is done, before its content leaves: the caller may
+// have been put on hold since the request was let in. It writes the refusal.
+func (s *Server) stillServed(w http.ResponseWriter, r *http.Request) bool {
+	temporary, standing := s.callerStanding(r)
+	switch {
+	case standing == nil:
+		return true
+	case errors.Is(standing, errPaused):
+		writePaused(w)
+	case temporary:
+		writeUnavailable(w)
+	default:
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+	}
+	return false
+}
+
 // secondFactorStanding is accountStanding for the account behind a second-factor
 // challenge; a missing account is refused.
 func (s *Server) secondFactorStanding(ctx context.Context, userID string) (u users.User, temporary bool, err error) {

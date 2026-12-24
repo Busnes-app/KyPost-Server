@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"regexp"
 	"sync"
@@ -54,7 +55,7 @@ func (s *Server) withNativeBookMember(next http.HandlerFunc) http.HandlerFunc {
 	})
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if !s.nativeAppLinksReady() {
+		if !s.nativeSignInReady() {
 			http.NotFound(w, r)
 			return
 		}
@@ -126,14 +127,18 @@ func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 		defer release()
 	}
 	store, err := s.contactsFor(r)
-	if err != nil {
+	empty := errors.Is(err, fs.ErrNotExist) // exportOnlyFinds
+	if err != nil && !empty {
 		http.Error(w, "contacts unavailable", documentStatus(err, http.StatusInternalServerError))
 		return
 	}
 	var frozen *groups.Store
 	if r.Method == http.MethodGet || native {
-		snap, err := store.Snapshot()
-		if err != nil {
+		var snap contacts.Snapshot
+		if !empty {
+			snap, err = store.Snapshot()
+		}
+		if err != nil && !empty {
 			http.Error(w, "contacts unavailable", documentStatus(err, http.StatusInternalServerError))
 			return
 		}
@@ -144,7 +149,7 @@ func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 				frozen = gs
 				legacyGroups, err = gs.List()
 			}
-			if err != nil {
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				http.Error(w, "contact groups unavailable", documentStatus(err, http.StatusInternalServerError))
 				return
 			}

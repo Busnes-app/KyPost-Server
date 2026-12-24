@@ -89,6 +89,9 @@ func (s *Server) driveAttachment(w http.ResponseWriter, r *http.Request) (driveA
 		writeDrive(w, http.StatusBadGateway, "mailbox_unavailable", "could not read the attachment")
 		return req, info, nil, false
 	}
+	if !s.stillServed(w, r) {
+		return req, info, nil, false
+	}
 	return req, info, content, true
 }
 

@@ -52,6 +52,7 @@ var orgAdmitExempt = map[string]string{
 	"recordPurgedDevices":              orgExemptWorker + " (the purge of the org or member itself)",
 	"removedDeviceRowThere":            orgExemptWorker + " (the hourly clean-up of removed devices' tombstones)",
 	"orgStoppedOrPaused":               orgExemptAuthN + " (the verified logout token's account, org-checked by logoutOrgStatus)",
+	"agentTokenEnded":                  orgExemptAuthN + " (the agent token's own account, for withMCPAuth)",
 	"withMCPAuth":                      orgExemptAuthN + " (the agent token's account; sets OrgID)",
 	"handleLogin":                      orgExemptAuthN + " (the password's account)",
 	"handleLoginParams":                "pre-authentication salt lookup by username; it answers an unknown name the same way and reads no store",
@@ -63,6 +64,8 @@ var orgAdmitExempt = map[string]string{
 	"resolveSSOUserMode":               orgExemptAuthN + " (the verified sign-in token's account, which it finds or provisions; rememberIdentityName reads only that account)",
 	"handleNativeOIDCExchange":         orgExemptAuthN + " (the native OIDC exchange's account, org-checked by tokenOrg and resolveSSOUser)",
 	"withNativeSetupAuth":              orgExemptAuthN + " (the narrow native setup token's account; checks orgServe and sets AuthContext.OrgID)",
+	"handleSSOCallback":                orgExemptAuthN + " (linkUserID is the session's own account, read by currentUser)",
+	"stepUpFresh":                      orgExemptAuthN + " (the session's own account; it is only compared)",
 	"linkSSOIdentity":                  "SSO link; it answers 404 in multi mode (PR 2) before this lookup",
 	"handleSSOBackchannelLogout":       "logoutOrgStatus is PR 2's org check for the logout token's sub",
 	"signOutSession":                   orgExemptAuthN + " (the account of the session being signed out)",
@@ -72,6 +75,8 @@ var orgAdmitExempt = map[string]string{
 	"handleNativePairingStatus":        orgExemptAuthN + " (the pending device's own secret)",
 	"handlePGPQRKey":                   orgExemptSigned + " (the QR pairing token's subject)",
 	"handleKyPulseConfirm":             orgExemptSigned + " (the confirmation link's account)",
+	"handleKyPulseConfirmPage":         orgExemptSigned + " (the confirmation link's account; only whether it is on hold)",
+	"pickupOnHold":                     orgExemptSigned + " (the sender of the link's record; only whether they are on hold)",
 	// The caller's own account, reached in a way the scan does not follow.
 	"handlePGPIdentityClient": "u is the record SetPGPIdentityClientProtected returns for ac.UserID",
 	"handleImportUpload":      "g is an import grant importGrantOf admits only for ac.UserID",
@@ -100,14 +105,15 @@ var orgAdmitExempt = map[string]string{
 	"handleHRMailbox": "answers 404 in multi mode before any lookup (K6)",
 	// Administrator routes (tenancy design "PR 4 as built"). Org-bound routes gate their
 	// path or body ID with staffTarget or staffMailboxAdmit; these are the rest.
-	"handleAdminUserIMAPConfig":  orgExemptRefused,
-	"handleUsersResetPassword":   orgExemptRefused,
-	"handleNativeRecoveryRepair": "platform route: whole-install native recovery, staff only (K7); it repairs the accounts the restored ledger names",
-	"handleUsersClearMFA":        "u is the record DisableTOTP returns for id, which staffTarget admitted",
-	"handleUsersDeactivate":      "u is the record Deactivate returns for id, which staffTarget admitted",
-	"handleUsersReactivate":      "u is the record Reactivate returns for id, which staffTarget admitted",
-	"handleUsersUpdate":          "u is the record SetRole returns for id, which staffTarget admitted",
-	"setNativeMailboxState":      "owner is the account of mailbox id, which staffMailboxAdmit admitted",
+	"handleAdminUserIMAPConfig":       orgExemptRefused,
+	"handleUsersResetPassword":        orgExemptRefused,
+	"handleNativeRecoveryRepair":      "platform route: whole-install native recovery, staff only (K7); it repairs the accounts the restored ledger names",
+	"revokeNativeRecoveryCredentials": "the second half of handleNativeRecoveryRepair, for the same accounts",
+	"handleUsersClearMFA":             "u is the record DisableTOTP returns for id, which staffTarget admitted",
+	"handleUsersDeactivate":           "u is the record Deactivate returns for id, which staffTarget admitted",
+	"handleUsersReactivate":           "u is the record Reactivate returns for id, which staffTarget admitted",
+	"handleUsersUpdate":               "u is the record SetRole returns for id, which staffTarget admitted",
+	"setNativeMailboxState":           "owner is the account of mailbox id, which staffMailboxAdmit admitted",
 }
 
 const (
