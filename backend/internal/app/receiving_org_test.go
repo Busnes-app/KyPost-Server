@@ -13,9 +13,11 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
@@ -362,5 +364,42 @@ func TestReceivingConcurrentPoolAdmission(t *testing.T) {
 	after, err := tenancy.StorageGrant(ctx, db, receivingOrgA)
 	if err != nil || after.Admitted != before.Admitted {
 		t.Fatalf("replay charged again: %+v -> %+v %v", before, after, err)
+	}
+}
+
+// Mail for a person whose storage exists but whose account does not is refused for now,
+// never stored: the sender's server keeps it until the account is there.
+func TestReceivingRefusesMailForPreparedStorage(t *testing.T) {
+	r, _ := receivingFixtureIn(t, receivingOrgA, receivingOrgA)
+	ctx := context.Background()
+	const issuer = "https://identity.example.test"
+	raw := []byte(`{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"id":"three","externalId":"three","userName":"three","active":true,"emails":[{"value":"three@signin.test","type":"work","primary":true},{"value":"three@example.test","type":"mailbox","primary":false}],"meta":{"version":"W/\"1\""}}`)
+	var resource sso.DirectoryUser
+	if err := json.Unmarshal(raw, &resource); err != nil {
+		t.Fatal(err)
+	}
+	ev := syncauth.Event{ID: "create-three", Type: "user.created", At: time.Now()}
+	if _, err := r.life.ApplyDirectoryUser(issuer, ev, resource, sso.EventDigest(ev.Type, raw), func() (bool, error) { return false, nil }); err != nil {
+		t.Fatal(err)
+	}
+	limits, asked := mailbox.Limits{MessageBytes: 5 << 20, PayloadBytes: 32 << 20, Records: 10000}, 0
+	r.life.OrgOnHold = func(context.Context, string) (bool, error) { asked++; return asked > 1, nil }
+	if _, err := r.life.AllocateNativeAccount(ctx, r.stateDir, issuer, "three", r.domains, r.accounts, limits, receivingOrgA); !errors.Is(err, sso.ErrOrgOnHold) {
+		t.Fatal(err)
+	}
+	a, _, err := r.life.NativeAssignment(issuer, "three")
+	if err != nil || !mailbox.HasPreparation(r.stateDir, a.Owner.Mailbox) {
+		t.Fatal("the test needs prepared storage", err)
+	}
+	err = r.bind(ctx, "early", tlsSender, "three@example.test")
+	if code := receivingExit(err); err == nil || code == 3 {
+		t.Fatalf("mail for prepared storage: exit %d, %v; want a temporary refusal", code, err)
+	}
+	r.life.OrgOnHold = nil
+	if _, err := r.life.AllocateNativeAccount(ctx, r.stateDir, issuer, "three", r.domains, r.accounts, limits, receivingOrgA); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.bind(ctx, "later", tlsSender, "three@example.test"); err != nil {
+		t.Fatal(err)
 	}
 }

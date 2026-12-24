@@ -294,10 +294,39 @@ are refused.
 
 Reuse an existing durable reservation's local ID or reserve a new UUID. Resolve
 username collisions under the users lock with a stable `native-<localID>` name.
-Prepare the mailbox, prebound state and manifest and durably acknowledge the
-source before exposing the user in `users.json`. An ordinary lazy state opener
-therefore cannot win first and create IMAP state. Existing linked IMAP accounts
-are refused before preparation; no migration or adoption is attempted.
+Existing linked IMAP accounts are refused before anything is reserved; no
+migration or adoption is attempted. A new account then takes three commits, all
+under the directory fence:
+
+1. **Storage.** The mailbox and prebound state are built. The ledger row stays
+   `pending` and names no source.
+2. **Account.** The transaction that adds the account first checks again, with
+   point reads only, that no restore hold stands, that the directory still has the
+   same active revision above the release floor, that the ledger still reserves
+   the address for this person, and that the organisation is not on hold. This
+   transaction is serializable, and PostgreSQL keeps finished serializable
+   transactions of every database in the cluster while one stays open, so no
+   storage work may run inside it.
+3. **Acknowledgement.** The manifest is written and the ledger row becomes
+   `applied` with the source.
+
+Until step 3 nothing is admitted: mail for the address is refused for now and the
+sending server tries again. An ordinary lazy state opener cannot win first,
+because the storage exists before the account does.
+
+An attempt that ends between the steps loses nothing. The next one, on any server,
+keeps the reserved ID and takes the storage over. If the person was deactivated or
+deleted first, no account is created and the next repair pass removes the storage
+(`DiscardUnclaimedStorage`); the reservation stays, so a return prepares it again.
+Storage with an account, or with an acknowledged source, is never removed this
+way. A preparation cut short earlier leaves only a `.native-prepare-*` stage; the
+same worker removes up to 20 per minute in each place (`SweepAbandonedStages`).
+Both hold the exclusive directory fence, under which every preparation runs, so
+neither can touch a running attempt.
+
+An organisation that is suspended or being deleted gets no new accounts. The
+attempt is repeated on every pass and does not count as a failed repair. An
+organisation whose app is only switched off is not on hold.
 
 Private `nativeMailboxIssuer` and `nativeMailboxSource` fields bind the user
 record to prepared ownership. Retries require the same issuer/subject/local ID
@@ -1521,11 +1550,13 @@ issuer/profile immutability, expiry/rotation, transient DNS failures, cancellati
 legacy refusal, stable reservations, username collision, retained raw mail,
 publication ordering and native login/directory/relink ownership. Existing
 preparation/reconciliation SIGKILL checks remain. Process crashes are not
-hardware power-loss evidence. A real allocator kill between acknowledgement and
-user publication remains a runtime activation gate.
+hardware power-loss evidence. `go test -race ./internal/sso -run
+'TestStorageIsBuilt|TestAnotherServer|TestRemovalBetween|TestDiscardKeeps|TestAccountTransactionChecks|TestOrgOnHold|TestTwoServersCreate|TestSweepRemoves'`
+ends, takes over and undoes an allocation between its commits, on files and, with
+`KYPOST_TEST_DATABASE_URL`, on PostgreSQL tables.
 
 Next qualify whole-stack backup/restore and allocator publication crashes, then
-qualify the opt-in runtime and its periodic repair at representative scale. Qualify storage waits, orphan cleanup, scale,
+qualify the opt-in runtime and its periodic repair at representative scale. Qualify storage waits, scale,
 representative receiver revocation/import load and runtime shutdown behavior
 before public transport activation; the local receiving/selector checks above
 are implemented. Durable scoped client deltas and relay readiness remain
