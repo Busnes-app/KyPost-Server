@@ -1814,9 +1814,10 @@ func TestRevokedNativeDeviceTombstoneQuotaEvictedStaysRefused(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("backchannel logout %d: %d %s", i, rec.Code, rec.Body)
 		}
-		// revoked_at has one-second resolution; space the tombstones so "oldest" is unambiguous.
-		if _, err := globalDB.Exec(`UPDATE revoked_native_devices SET revoked_at = ? WHERE device_id = ?`,
-			time.Now().Add(-time.Duration(len(devs)-i)*time.Hour).Unix(), devs[i].DeviceID); err != nil {
+		// Both times have one-second resolution; space the tombstones so "oldest" is unambiguous.
+		age := int64(len(devs)-i) * 3600
+		if _, err := globalDB.Exec(`UPDATE revoked_native_devices SET revoked_at = revoked_at - ?, expires_at = expires_at - ? WHERE device_id = ?`,
+			age, age, devs[i].DeviceID); err != nil {
 			t.Fatal(err)
 		}
 	}
