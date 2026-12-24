@@ -345,25 +345,28 @@ func (s *Server) userStore(userID string) (*state.Store, error) {
 // (never creating missing storage); all operational, pairing and mail routes
 // continue to use userStore with full validateUserStorage.
 func (s *Server) userSubscriberID(u users.User) string {
-	if u.ID == "" {
+	store, err := s.signInStore(u)
+	if err != nil || store == nil {
 		return ""
 	}
-	if u.NativeMailboxIssuer != "" && u.NativeMailboxSource == "" {
-		return ""
+	return store.SubscriberID()
+}
+
+// signInStore opens u's state for userSubscriberID and subscriberOf, or returns nil when u has
+// none yet.
+func (s *Server) signInStore(u users.User) (*state.Store, error) {
+	if u.ID == "" || u.NativeMailboxIssuer != "" && u.NativeMailboxSource == "" {
+		return nil, nil
 	}
 	if u.NativeMailboxSource != "" && !fsutil.SafePathComponent(u.ID) {
-		return ""
+		return nil, state.ErrMailSource
 	}
-	store, err := getOrCreateUserStore(&s.userMu, s.userStores, s.userLastSeen, &s.userStoreFlight, "state", u.ID, func() (*state.Store, error) {
+	return getOrCreateUserStore(&s.userMu, s.userStores, s.userLastSeen, &s.userStoreFlight, "state", u.ID, func() (*state.Store, error) {
 		if u.NativeMailboxSource != "" {
 			return state.OpenNative(s.userStateDir(u.ID), u.NativeMailboxSource)
 		}
 		return state.New(s.userStateDir(u.ID))
 	})
-	if err != nil {
-		return ""
-	}
-	return store.SubscriberID()
 }
 
 // Only credential deletion/rotation may open held native state. Do not cache it
@@ -1306,44 +1309,13 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 		s.logger.Info("kept sso link: account has no other credential",
 			"user_id", u.ID)
 	}
-	// Rotate the subscriber ID last, once the devices are gone.
-	//
-	// Everything above revokes something that EXISTS: a session, a device row, a
-	// stored credential. An outstanding native pairing token is none of those —
-	// it is a stateless HMAC over {sub, exp, nonce, purpose}, signed with the
-	// server-wide pairing secret and bound to nothing this function touches. So
-	// a token minted before an admin password reset still redeemed after one and
-	// minted a fresh device credential on an account the
-	// admin believed was secured. The single-use nonce guard does not help: the
-	// token is redeemed exactly once, just later than intended.
-	//
-	// Rotating the subscriber ID kills every outstanding token at once, because
-	// their Sub stops resolving to any account. The stale index entry has to go
-	// with it — subIndex is a lazily-rebuilt cache, so leaving the old ID mapped
-	// would keep answering for exactly the tokens this is meant to invalidate.
-	if err := s.withUserStoreForRevocation(u.ID, func(store *state.Store) error {
-		previous, err := store.RotateSubscriberID()
-		if err != nil {
-			s.logger.Error("failed to rotate subscriber id", "user_id", u.ID, "error", err.Error())
-			return fmt.Errorf("rotate subscriber id: %w", err)
-		}
-		if previous != "" {
-			s.userMu.Lock()
-			delete(s.subIndex, previous)
-			s.userMu.Unlock()
-		}
-		return nil
-	}); err != nil {
-		errs = append(errs, fmt.Errorf("revoke subscriber id: %w", err))
-	}
-
 	if err := errors.Join(errs...); err != nil || after == nil {
 		return err
 	}
 	return after()
 }
 
-// revokeUserDevices removes every browser push subscription and paired native device for userID from both
+// revokeUserDevices removes every browser push subscription, paired native device and open pairing token of userID from both
 // the per-user store and the global deviceIndex, so an admin-driven
 // deactivate / password-reset / MFA-clear cuts off device access with the same
 // action that cuts off web sessions (see revokeUserSessions). Best-effort:
@@ -1354,6 +1326,9 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 // devices while the account is still inactive.
 func (s *Server) revokeUserDevices(userID string, why deviceEnding) error {
 	return s.withUserStoreForRevocation(userID, func(store *state.Store) error {
+		// First, so that a pairing which is not serialized with this either fails its check of
+		// the ID or is among the devices below.
+		tokenErr := s.revokePairingTokens(store, userID)
 		// A failure here is reported, but the devices are ended first.
 		pushErr := store.EndNotificationSubscriptions(func(state.NotificationSubscription) bool { return true })
 		if pushErr != nil {
@@ -1361,7 +1336,7 @@ func (s *Server) revokeUserDevices(userID string, why deviceEnding) error {
 		}
 		devices, err := store.ListNativeDevicesStrict()
 		if err != nil {
-			return errors.Join(pushErr, err)
+			return errors.Join(tokenErr, pushErr, err)
 		}
 		var named, plain []state.NativeDevice // named are told why
 		for _, dev := range devices {
@@ -1374,7 +1349,7 @@ func (s *Server) revokeUserDevices(userID string, why deviceEnding) error {
 				plain = append(plain, dev)
 			}
 		}
-		errs := []error{pushErr}
+		errs := []error{tokenErr, pushErr}
 		if err := s.recordEndedNativeDevice(context.Background(), why == accessReturning, named...); err != nil {
 			// Their rows stay, for a retry. Somebody who lost their access is refused by
 			// the account itself meanwhile.
@@ -1392,6 +1367,36 @@ func (s *Server) revokeUserDevices(userID string, why deviceEnding) error {
 		}
 		return errors.Join(errs...)
 	})
+}
+
+// revokePairingTokens rotates the subscriber ID.
+//
+// Everything else revokes something that EXISTS: a session, a device row, a
+// stored credential. An outstanding native pairing token is none of those —
+// it is a stateless HMAC over {sub, exp, nonce, purpose}, signed with the
+// server-wide pairing secret and bound to nothing the others touch. So
+// a token minted before an admin password reset still redeemed after one and
+// minted a fresh device credential on an account the
+// admin believed was secured. The single-use nonce guard does not help: the
+// token is redeemed exactly once, just later than intended.
+//
+// Rotating the subscriber ID kills every outstanding token at once, because
+// their Sub stops resolving to any account. The stale index entry has to go
+// with it — subIndex is a lazily-rebuilt cache, so leaving the old ID mapped
+// would keep answering for exactly the tokens this is meant to invalidate.
+// It also ends every proof still being checked (proofStamp.Subscriber).
+func (s *Server) revokePairingTokens(store *state.Store, userID string) error {
+	previous, err := store.RotateSubscriberID()
+	if err != nil {
+		s.logger.Error("failed to rotate subscriber id", "user_id", userID, "error", err.Error())
+		return fmt.Errorf("rotate subscriber id: %w", err)
+	}
+	if previous != "" {
+		s.userMu.Lock()
+		delete(s.subIndex, previous)
+		s.userMu.Unlock()
+	}
+	return nil
 }
 
 // rescanDeviceIndex rebuilds deviceID -> userID across every per-user store.

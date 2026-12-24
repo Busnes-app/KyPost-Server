@@ -379,6 +379,11 @@ func (s *Server) handleNativePendingApprove(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
+	proof, err := s.stampProof(r.Context(), ac.UserID)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	// Approving persists a device credential that outlives the session, so a
 	// plain or stale session may not approve one. Empty body, {} and
 	// {"pageStepUp":true} check the Security page's own step-up; explicit
@@ -396,8 +401,13 @@ func (s *Server) handleNativePendingApprove(w http.ResponseWriter, r *http.Reque
 	usePageStepUp := cred.PageStepUp != nil && *cred.PageStepUp ||
 		(cred.PageStepUp == nil && cred.AuthSecret == "" && r.Header.Get(stepUpHeader) == "")
 	if usePageStepUp {
-		if !s.stepUpFresh(r, securityPageStepUpWindow) {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "step_up_required"})
+		fresh, err := s.stepUpFresh(r, securityPageStepUpWindow)
+		if err != nil {
+			writeUnavailable(w)
+			return
+		}
+		if !fresh {
+			writeStepUpRequired(w)
 			return
 		}
 	} else if !s.confirmActor(w, r, ac.UserID, cred.AuthSecret) {
@@ -413,6 +423,18 @@ func (s *Server) handleNativePendingApprove(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	defer release()
+	stands, err := s.proofStands(r.Context(), ac.UserID, proof)
+	if err == nil && stands {
+		stands, err = s.sessionStands(r, ac.UserID, usePageStepUp)
+	}
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	if !stands {
+		s.refuseLapsedProof(w, r) // a device still waiting goes on waiting
+		return
+	}
 	// Claim the entry first: of two approvals racing on two replicas, one persists the device.
 	claimAt := time.Now().UTC()
 	var p pendingDevice
@@ -473,7 +495,7 @@ func (s *Server) handleNativePendingApprove(w http.ResponseWriter, r *http.Reque
 	if s.nativeApproveBeforePersist != nil {
 		s.nativeApproveBeforePersist()
 	}
-	registeredID, devices, ok := s.persistNativeDevice(w, r, store, ac.UserID, p.Device, p.EncryptionEnrolled)
+	registeredID, devices, ok := s.persistNativeDevice(w, r, store, ac.UserID, p.SubscriberID, p.Device, p.EncryptionEnrolled)
 	if !ok {
 		drop()
 		return

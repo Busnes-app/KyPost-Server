@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,11 +52,16 @@ func TestSSOCallbackChargesAnUnissuedState(t *testing.T) {
 	}
 }
 
+func (s *issuedSSOStates) taken(state string, now time.Time) bool {
+	_, ok := s.take(state, now)
+	return ok
+}
+
 // issue reserves a slot for client and commits state into it, as handleSSOLogin does.
 func (s *issuedSSOStates) issue(state, client string, now time.Time) error {
 	slot, err := s.reserve(client, now)
 	if err == nil {
-		s.commit(slot, state, now)
+		err = s.commit(slot, state, issuedState{Fence: 1, Since: 1}, now, issuedSSOStateTTL)
 	}
 	return err
 }
@@ -65,13 +71,13 @@ func TestIssuedSSOStatesAreSingleUseAndExpire(t *testing.T) {
 	now := time.Now()
 	_ = s.issue("a", "c", now)
 	_ = s.issue("b", "c", now)
-	if !s.take("a", now) || s.take("a", now) {
+	if !s.taken("a", now) || s.taken("a", now) {
 		t.Fatal("an issued state did not redeem exactly once")
 	}
-	if s.take("b", now.Add(issuedSSOStateTTL+time.Second)) {
+	if s.taken("b", now.Add(issuedSSOStateTTL+time.Second)) {
 		t.Fatal("an expired state redeemed")
 	}
-	if s.take("never", now) {
+	if s.taken("never", now) {
 		t.Fatal("an unissued state redeemed")
 	}
 	if len(s.counts) != 0 {
@@ -95,7 +101,7 @@ func TestIssuedSSOStatesCapEachAddress(t *testing.T) {
 	if err := s.issue("e0", "elsewhere", now); err != nil {
 		t.Fatalf("another address refused: %v", err)
 	}
-	s.take("s0", now)
+	s.taken("s0", now)
 	if err := s.issue("s3", "office", now); err != nil {
 		t.Fatalf("a redeemed state did not free its slot: %v", err)
 	}
@@ -135,13 +141,15 @@ func TestIssuedSSOStatesFullRefusesAndKeepsInFlight(t *testing.T) {
 		}
 	}
 	for i, slot := range pending {
-		s.commit(slot, fmt.Sprint("office-late-", i), now)
-		if !s.take(fmt.Sprint("office-late-", i), now.Add(time.Minute)) {
+		if err := s.commit(slot, fmt.Sprint("office-late-", i), issuedState{Fence: 1, Since: 1}, now, issuedSSOStateTTL); err != nil {
+			t.Fatal(err)
+		}
+		if !s.taken(fmt.Sprint("office-late-", i), now.Add(time.Minute)) {
 			t.Fatalf("office start %d reserved before the fill lost its slot", i)
 		}
 	}
 	for i := range 200 {
-		if !s.take(fmt.Sprint("office-", i), now.Add(time.Minute)) {
+		if !s.taken(fmt.Sprint("office-", i), now.Add(time.Minute)) {
 			t.Fatalf("in-flight office sign-in %d was evicted by the fill", i)
 		}
 	}
@@ -209,7 +217,9 @@ func TestIssuedSSOStatesConcurrentStartsNeverPassCaps(t *testing.T) {
 				<-gate
 				if slot, err := s.reserve(client(i), time.Now()); err == nil {
 					admitted.Add(1)
-					s.commit(slot, fmt.Sprint("st-", i), time.Now())
+					if err := s.commit(slot, fmt.Sprint("st-", i), issuedState{Fence: 1, Since: 1}, time.Now(), issuedSSOStateTTL); err != nil {
+						t.Error(err)
+					}
 				}
 			}()
 		}
@@ -278,7 +288,10 @@ func (*recordingRows) SwapChallenge(context.Context, string, []byte, []byte) (bo
 	return false, nil
 }
 func (*recordingRows) TakeChallenge(context.Context, string, []byte) (bool, error) { return false, nil }
-func (*recordingRows) DropUserChallenges(context.Context, string, string) error    { return nil }
+func (*recordingRows) UserChallenges(context.Context, string, string) (map[string][]byte, error) {
+	return nil, errors.New("not kept")
+}
+func (*recordingRows) DropUserChallenges(context.Context, string, string) error { return nil }
 
 // In shared mode the sso-state row is the state alone: no owner, no address and no
 // address hash.
@@ -299,8 +312,8 @@ func TestSSOStateSharedRowCarriesNoAddress(t *testing.T) {
 	}
 	p := rows.puts[0]
 	hash := srv.limiterAddr(req)
-	if !strings.HasPrefix(p.key, "sso-state:") || p.owner != "" || p.data != "{}" {
-		t.Fatalf("sso-state row = %+v, want key sso-state:<state>, no owner, data {}", p)
+	if !strings.HasPrefix(p.key, "sso-state:") || p.owner != "" || !regexp.MustCompile(`^\{"fence":1,"since":[0-9]{13}\}$`).MatchString(p.data) {
+		t.Fatalf("sso-state row = %+v, want key sso-state:<state>, no owner, data only when it began", p)
 	}
 	for _, field := range []string{p.key, p.owner, p.data} {
 		if strings.Contains(field, "198.51.100") || strings.Contains(field, hash) || strings.Contains(field, "iph_") {

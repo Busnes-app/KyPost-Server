@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 )
 
 // Which account holds a paired phone, for every server on one database. The account's own
@@ -145,7 +147,7 @@ DELETE FROM kypost_catalog.devices WHERE schema = '`+schema+`'`); err != nil {
 		if !stays {
 			keeps, loses = id, keeps
 		}
-		slog.Warn("two accounts had one device ID; the later pairing keeps it, the other phone must sign in again", "device_id", device, "user_id", keeps, "target", loses)
+		slog.Warn("two accounts had one device ID; the later pairing keeps it, the other phone must sign in again", "device_id", device, "user_id", logging.Escape(keeps), "target", logging.Escape(loses))
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return err

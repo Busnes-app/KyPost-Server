@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -90,7 +89,7 @@ func TestNativeRegisterConcurrentSameDeviceIDOnlyOneOwnerWins(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetOrCreateSubscriberID: %v", err)
 		}
-		token, _, err := srv.mintPairingToken(subscriberID, pairingPurposeNativeDevice, time.Minute, true)
+		token, _, err := srv.mintTestPairing("", subscriberID, true, nil)
 		if err != nil {
 			t.Fatalf("createPairingToken: %v", err)
 		}

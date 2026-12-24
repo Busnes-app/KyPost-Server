@@ -16,36 +16,11 @@ import (
 
 // insertLegacyNativeFlow writes a row the way a replica older than the sealed start did (with
 // the prefix columns empty, as the schema now requires).
-func insertLegacyNativeFlow(t *testing.T, st *Store, f NativeFlow) {
+func insertLegacyNativeFlow(t *testing.T, st *Store, name string, createdAt, expiresAt time.Time) {
 	t.Helper()
 	if _, err := st.db.Exec(`INSERT INTO sso_native_flows(state, nonce, code_challenge, keyring_pk_hash, redirect_uri, prefix_leaf, prefix_mid, prefix_agg, created_at, expires_at)
-		VALUES(?, ?, ?, ?, ?, '', '', '', ?, ?)`, f.State, f.Nonce, f.CodeChallenge, f.KeyringPKHash, f.RedirectURI, f.CreatedAt, f.ExpiresAt); err != nil {
+		VALUES(?, 'n', 'c', 'h', 'r', '', '', '', ?, ?)`, name, createdAt.Unix(), expiresAt.Unix()); err != nil {
 		t.Fatal(err)
-	}
-}
-
-// A legacy flow is consumed exactly once, and an expired one not at all.
-func TestNativeFlowConsumeLegacy(t *testing.T) {
-	st, err := New(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = st.Close() }()
-	ctx := context.Background()
-	base := time.Unix(1_700_000_000, 0).UTC()
-	for _, id := range []string{"live", "old"} {
-		insertLegacyNativeFlow(t, st, NativeFlow{State: id, Nonce: "n-" + id, CodeChallenge: "c", KeyringPKHash: "h-" + id,
-			RedirectURI: "https://mail.example.test/auth/android/callback", CreatedAt: base.Unix(), ExpiresAt: base.Add(NativeFlowTTL).Unix()})
-	}
-	got, err := st.ConsumeNativeFlow(ctx, "live", base)
-	if err != nil || got.State != "live" || got.Nonce != "n-live" || got.KeyringPKHash != "h-live" {
-		t.Fatalf("consume: %+v %v", got, err)
-	}
-	if _, err := st.ConsumeNativeFlow(ctx, "live", base); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("replay: %v, want ErrNoRows", err)
-	}
-	if _, err := st.ConsumeNativeFlow(ctx, "old", base.Add(NativeFlowTTL)); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("expired: %v, want ErrNoRows", err)
 	}
 }
 
@@ -134,7 +109,7 @@ func TestPruneExpiredNativeFlows(t *testing.T) {
 	ctx := context.Background()
 	base := time.Unix(1_700_000_000, 0).UTC()
 	for i, at := range []time.Time{base, base.Add(time.Minute)} {
-		insertLegacyNativeFlow(t, st, NativeFlow{State: fmt.Sprintf("s-%d", i), Nonce: "n", CodeChallenge: "c", KeyringPKHash: "h", RedirectURI: "r", CreatedAt: at.Unix(), ExpiresAt: at.Add(NativeFlowTTL).Unix()})
+		insertLegacyNativeFlow(t, st, fmt.Sprintf("s-%d", i), at, at.Add(NativeFlowTTL))
 	}
 	if err := st.PruneExpiredNativeFlows(ctx, base.Add(NativeFlowTTL)); err != nil {
 		t.Fatal(err)

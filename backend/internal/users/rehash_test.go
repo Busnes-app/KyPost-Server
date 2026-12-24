@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -159,13 +160,17 @@ func TestRehashPasswordUpgradesInPlace(t *testing.T) {
 		t.Fatal("planted hash does not report as needing a rehash")
 	}
 
-	if err := store.RehashPassword(context.Background(), u.ID, secret); err != nil {
+	given := before
+	if err := store.RehashPassword(context.Background(), &given, secret); err != nil {
 		t.Fatalf("RehashPassword: %v", err)
 	}
 
 	after, err := store.Get(u.ID)
 	if err != nil {
 		t.Fatalf("Get after rehash: %v", err)
+	}
+	if !reflect.DeepEqual(given, after) {
+		t.Error("the caller's account is not the one that was written")
 	}
 	if NeedsRehash(after.PasswordHash) {
 		t.Errorf("hash still at the old cost after rehash: %q", after.PasswordHash)
@@ -200,8 +205,12 @@ func TestRehashPasswordRefusesAWrongCandidate(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 
-	if err := store.RehashPassword(context.Background(), u.ID, "attacker-chosen-password"); err == nil {
+	given := u
+	if err := store.RehashPassword(context.Background(), &given, "attacker-chosen-password"); err == nil {
 		t.Fatal("RehashPassword accepted a candidate that does not match the stored hash")
+	}
+	if !reflect.DeepEqual(given, u) {
+		t.Error("a refused upgrade changed the caller's account")
 	}
 
 	after, err := store.Get(u.ID)

@@ -95,10 +95,11 @@ func TestPairingAcceptsFreshSecurityPageStepUp(t *testing.T) {
 	srv.pairingSecret = "test-pairing-secret-at-least-32-bytes-long"
 	srv.serverBaseURL = "https://mail.example"
 	stamp := func(at time.Time) {
+		proof := testProof(srv, u.ID)
 		token := "session-token-" + u.ID
 		srv.sessMu.Lock()
 		sess := srv.sessions[token]
-		sess.SteppedUpAt = at
+		sess.SteppedUpAt, sess.StepUpProof = at, proof
 		srv.sessions[token] = sess
 		srv.sessMu.Unlock()
 	}
@@ -220,7 +221,7 @@ func TestUnflaggedDeviceCannotApprove(t *testing.T) {
 	if eligible, err := mfaApproverDevices(store); err != nil || len(eligible) != 0 {
 		t.Fatalf("eligible approvers = %v (%v), want none", eligible, err)
 	}
-	ch, err := srv.mfaChallenges.Create(u.ID)
+	ch, err := srv.testChallenge(u.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
