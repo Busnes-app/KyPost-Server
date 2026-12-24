@@ -15,6 +15,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -147,20 +148,40 @@ func isSyncBusy(err error) bool {
 // recorded, or its COMMIT brought no answer. Either way the same event may come again: the
 // revision and the event's ID are compared in the transaction that records them, and every
 // step before it can be repeated (TestDirectoryEventSurvivesEveryLostCommit).
-func (s *Server) writeSyncNotApplied(w http.ResponseWriter, eventID string, err error) {
+func (s *Server) writeSyncNotApplied(w http.ResponseWriter, eventID string, body []byte, err error) {
 	if isSyncBusy(err) {
 		writeSyncBusy(w)
 		return
 	}
-	s.logger.Error("directory event was not applied; the sender tries again", "event_id", eventID, "error", err.Error())
+	s.logger.Error("directory event was not applied; the sender tries again", "event_id", eventID, "error", syncErrorText(err, body))
 	w.Header().Set("Retry-After", "1")
 	http.Error(w, "directory event was not applied; retry later", http.StatusServiceUnavailable)
 }
 
+// syncErrorText is an error for the log: a database error can quote the person's record.
+func syncErrorText(err error, body []byte) string {
+	var u struct {
+		UserName    string `json:"userName"`
+		DisplayName string `json:"displayName"`
+		Name        struct {
+			Formatted string `json:"formatted"`
+		} `json:"name"`
+		Emails []struct {
+			Value string `json:"value"`
+		} `json:"emails"`
+	}
+	_ = json.Unmarshal(body, &u) // the event was read before; what is missing hides nothing
+	known := []string{u.DisplayName, u.Name.Formatted, u.UserName}
+	for _, e := range u.Emails {
+		known = append(known, e.Value)
+	}
+	return logging.WithoutAddresses(err.Error(), known...)
+}
+
 // writeSyncRefusal answers with the refusal's own text; what caused it goes to the log only.
-func (s *Server) writeSyncRefusal(w http.ResponseWriter, eventID string, status int, err error) {
+func (s *Server) writeSyncRefusal(w http.ResponseWriter, eventID string, body []byte, status int, err error) {
 	if cause := errors.Unwrap(err); cause != nil {
-		s.logger.Error("directory event was not applied; the sender tries again", "event_id", eventID, "reason", err.Error(), "error", cause.Error())
+		s.logger.Error("directory event was not applied; the sender tries again", "event_id", eventID, "reason", err.Error(), "error", syncErrorText(cause, body))
 	}
 	if status == http.StatusServiceUnavailable {
 		w.Header().Set("Retry-After", "1")
@@ -193,8 +214,13 @@ func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		r = r.WithContext(ctx)
 		body, err := io.ReadAll(io.LimitReader(r.Body, maxSyncEventBytes+1))
-		if err != nil || len(body) > maxSyncEventBytes {
-			http.Error(w, "failed to read body", http.StatusBadRequest)
+		if err != nil { // it broke off on the way: a 400 would end the event for good
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "the event did not arrive in full; send it again", http.StatusServiceUnavailable)
+			return
+		}
+		if len(body) > maxSyncEventBytes {
+			http.Error(w, "the event is too large", http.StatusBadRequest)
 			return
 		}
 		event, settings, ok := s.verifySyncEvent(r, body)
@@ -274,19 +300,19 @@ func (s *Server) receiveDirectoryEvent(w http.ResponseWriter, r *http.Request, b
 		// binding) so a lock wait timeout cleanly answers 503 with no side effects.
 		fctx, releaseDir, err := s.ssoLifecycle.LockDirectorySubjectContext(ctx, settings.IssuerURL, u.ID)
 		if err != nil {
-			s.writeSyncNotApplied(w, event.ID, err)
+			s.writeSyncNotApplied(w, event.ID, body, err)
 			return
 		}
 		paused, err := s.pauseEvent(settings.IssuerURL, eventType, &u, body)
 		if err != nil {
 			releaseDir()
-			s.writeSyncNotApplied(w, event.ID, err)
+			s.writeSyncNotApplied(w, event.ID, body, err)
 			return
 		}
 		if s.multiTenant() {
 			if _, status, err := s.bindDirectoryOrg(fctx, settings.IssuerURL, event.ID, body, &u); err != nil {
 				releaseDir()
-				s.writeSyncRefusal(w, event.ID, status, err)
+				s.writeSyncRefusal(w, event.ID, body, status, err)
 				return
 			}
 		}
@@ -345,7 +371,7 @@ func (s *Server) receiveDirectoryEvent(w http.ResponseWriter, r *http.Request, b
 		}
 		if err != nil {
 			if !errors.Is(err, errProvisioningDeferred) {
-				s.logger.Error("native mailbox provisioning pending", "event_id", event.ID, "error", err.Error())
+				s.logger.Error("native mailbox provisioning pending", "event_id", event.ID, "error", syncErrorText(err, body))
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"status": syncStatus, "eventId": event.ID, "version": u.Meta.Version, "mailboxStatus": "pending"})
 			return
@@ -399,10 +425,10 @@ func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, setti
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 		return "", false
 	case errors.As(err, &refusal):
-		s.writeSyncRefusal(w, event.ID, refusal.status, refusal.err)
+		s.writeSyncRefusal(w, event.ID, body, refusal.status, refusal.err)
 		return "", false
 	case err != nil:
-		s.writeSyncNotApplied(w, event.ID, err)
+		s.writeSyncNotApplied(w, event.ID, body, err)
 		return "", false
 	}
 	s.logger.Info("directory event "+status, "event_id", event.ID, "revision", strconv.FormatInt(revision, 10))

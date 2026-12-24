@@ -695,7 +695,7 @@ func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer stri
 		return
 	}
 	if err != nil {
-		s.writeSyncNotApplied(w, event.ID, err)
+		s.writeSyncNotApplied(w, event.ID, body, err)
 		return
 	}
 	if seen {
@@ -705,7 +705,7 @@ func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer stri
 	run := func(ctx context.Context) error {
 		fctx, releaseDir, err := s.ssoLifecycle.LockDirectoryContext(ctx)
 		if err != nil {
-			s.writeSyncNotApplied(w, event.ID, err)
+			s.writeSyncNotApplied(w, event.ID, body, err)
 			return nil
 		}
 		defer releaseDir()
@@ -716,7 +716,7 @@ func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer stri
 			return nil
 		}
 		if err != nil {
-			s.writeSyncNotApplied(w, event.ID, err)
+			s.writeSyncNotApplied(w, event.ID, body, err)
 			return nil
 		}
 		if seen {
@@ -725,7 +725,7 @@ func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer stri
 		}
 
 		if _, status, err := s.bindDirectoryOrg(fctx, issuer, event.ID, body, &u); err != nil {
-			s.writeSyncRefusal(w, event.ID, status, err)
+			s.writeSyncRefusal(w, event.ID, body, status, err)
 			return nil
 		}
 
@@ -755,13 +755,13 @@ func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer stri
 			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 			return nil
 		case errors.As(err, &refusal):
-			s.writeSyncRefusal(w, event.ID, refusal.status, refusal.err)
+			s.writeSyncRefusal(w, event.ID, body, refusal.status, refusal.err)
 			return nil
 		case beginFailed:
-			s.writeSyncNotApplied(w, event.ID, errErasureNotRecorded)
+			s.writeSyncNotApplied(w, event.ID, body, errErasureNotRecorded)
 			return nil
 		case err != nil:
-			s.writeSyncNotApplied(w, event.ID, err)
+			s.writeSyncNotApplied(w, event.ID, body, err)
 			return nil
 		}
 		if status != sso.DirectoryAlreadyApplied {
@@ -774,7 +774,7 @@ func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer stri
 		if !isSyncBusy(err) {
 			err = errErasureNotRecorded
 		}
-		s.writeSyncNotApplied(w, event.ID, err)
+		s.writeSyncNotApplied(w, event.ID, body, err)
 	}
 }
 

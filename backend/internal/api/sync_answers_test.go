@@ -1,8 +1,12 @@
 package api
 
 import (
+	"bufio"
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Busnes-app/ky-primitives/syncauth"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -373,4 +379,98 @@ func TestLateDirectoryEventAfterAnErasure(t *testing.T) {
 		dbbackend.RequirePostgres(t)
 		run(t, true)
 	})
+}
+
+// TestDirectoryEventCutOffIsSentAgain: the connection ends after half of the body. That says
+// nothing about the event, so the answer is a 503: a 400 would refuse a removal for good.
+func TestDirectoryEventCutOffIsSentAgain(t *testing.T) {
+	srv := newDirectoryTestServer(t)
+	directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "cut-1", 1, scimUser("cut", "cut", true)))
+	ts := httptest.NewServer(http.HandlerFunc(srv.handleSyncWebhook))
+	defer ts.Close()
+	gone := scimUser("cut", "cut", false)
+	gone["meta"] = map[string]any{"version": `W/"2"`}
+	body, err := json.Marshal(gone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(body, sent []byte) *http.Response {
+		t.Helper()
+		h, err := syncauth.Sign([]byte(testSyncKey), time.Now().UTC(), "user.updated", "cut-2", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, ts.URL+"/api/sync/webhook", nil)
+		h.Apply(req)
+		conn, err := net.Dial("tcp", ts.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		fmt.Fprintf(conn, "POST /api/sync/webhook HTTP/1.1\r\nHost: mail.test\r\nContent-Length: %d\r\n", len(body))
+		_ = req.Header.Write(conn)
+		_, _ = conn.Write(append([]byte("\r\n"), sent...))
+		if len(sent) < len(body) {
+			_ = conn.(*net.TCPConn).CloseWrite()
+		}
+		res, err := http.ReadResponse(bufio.NewReader(conn), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	if res := send(body, body[:len(body)/2]); res.StatusCode != http.StatusServiceUnavailable || res.Header.Get("Retry-After") == "" {
+		t.Fatalf("half a body: %d, Retry-After %q", res.StatusCode, res.Header.Get("Retry-After"))
+	}
+	if u, err := srv.users.GetBySSOSub("cut"); err != nil || !u.Active {
+		t.Fatal("half an event was applied", err)
+	}
+	if res := send(body, body); res.StatusCode != http.StatusOK {
+		t.Fatal("the whole event", res.StatusCode)
+	}
+	if u, err := srv.users.GetBySSOSub("cut"); err != nil || u.Active {
+		t.Fatal("still active", err)
+	}
+	large := bytes.Repeat([]byte("x"), maxSyncEventBytes+1)
+	if res := send(large, large); res.StatusCode != http.StatusBadRequest {
+		t.Fatal("too large", res.StatusCode)
+	}
+}
+
+// TestDirectoryEventLogNamesNobody: the log has the cause of a failure, but nothing about the
+// person that the cause quotes.
+func TestDirectoryEventLogNamesNobody(t *testing.T) {
+	fx, logs := newOrgFixture(t)
+	srv := fx.srv
+	const sub = "member-a2"
+	person := func(active bool) map[string]any {
+		u := orgUser(sub, orgA, active)
+		u["displayName"] = "Anna Kern"
+		return u
+	}
+	quoting := errors.New(`disk full while reading {"userName":"u_member-a2","displayName":"Anna Kern","mail":["member-a2@example.test","other@elsewhere.test"]}`)
+	check := func(id string, w *httptest.ResponseRecorder) {
+		t.Helper()
+		wantRetry(t, id, w)
+		line := ""
+		for l := range strings.Lines(logs.take()) {
+			if strings.Contains(l, id) && strings.Contains(l, "disk full") {
+				line = l
+			}
+		}
+		if !strings.Contains(line, "[removed]") {
+			t.Errorf("%s: the log lacks the cause: %q", id, line)
+		}
+		for _, private := range []string{"u_member-a2", "Anna", "Kern", "example.test", "elsewhere"} {
+			if strings.Contains(line, private) || strings.Contains(w.Body.String(), private) {
+				t.Errorf("%s: %q got out: %s %s", id, private, line, w.Body)
+			}
+		}
+	}
+	directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.updated", "quote-1", 2, person(false)))
+	activationCleanupHook = func() error { return quoting }
+	t.Cleanup(func() { activationCleanupHook, eraseAfterPurgeHook = nil, nil })
+	check("quote-2", postDirectory(t, srv, testSyncKey, "user.updated", "quote-2", 3, person(true)))
+	eraseAfterPurgeHook = func() error { return quoting }
+	check("quote-3", postDirectory(t, srv, testSyncKey, "user.erased", "quote-3", 4, person(false)))
 }
