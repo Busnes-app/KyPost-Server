@@ -1027,19 +1027,21 @@ func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error
 	if accepted && len(job.Sent) > 0 && sent == 0 || job.NoticeOwed() {
 		filingErr = errors.Join(filingErr, s.FileSent(ctx, mailboxID, id))
 	}
-	unsealed, err := s.recoverDeliveries(ctx, mailboxID, id, job, statuses, primaryAccepted)
-	if len(unsealed) > 0 {
-		err = errors.Join(err, s.returnUnsealed(ctx, mailboxID, id, unsealed))
+	refused, err := s.recoverDeliveries(ctx, mailboxID, id, job, statuses, primaryAccepted)
+	if len(refused) > 0 {
+		err = errors.Join(err, s.returnUnsealed(ctx, mailboxID, id, refused))
 	}
 	return errors.Join(filingErr, err)
 }
 
-// recoverDeliveries tries what is due, and lists what the send rule no longer allows.
-func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id string, job mailbox.OutboundJob, statuses []mailbox.OutboundStatus, primaryAccepted bool) (unsealed []int, failed error) {
+// recoverDeliveries tries what is due, and lists what ends here instead of being sent: what
+// the send rule no longer allows, and what waited too long for keys that can't be read.
+func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id string, job mailbox.OutboundJob, statuses []mailbox.OutboundStatus, primaryAccepted bool) (refused map[int]returnReason, failed error) {
+	refused = map[int]returnReason{}
 	recoverCtx := mailbox.WithLocalSortBudget(ctx)
 	for _, status := range statuses {
 		if ctx.Err() != nil {
-			return unsealed, ctx.Err()
+			return refused, ctx.Err()
 		}
 		if !job.Independent && status.Sequence > 0 && !primaryAccepted {
 			break
@@ -1048,18 +1050,23 @@ func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id str
 			continue
 		}
 		result, submitErr := s.Submit(recoverCtx, mailboxID, id, status.Sequence)
-		switch {
-		case errors.Is(submitErr, ErrNativeOutboundUnsealed):
-			unsealed = append(unsealed, status.Sequence)
+		unread := errors.Is(submitErr, errNativeOutboundKeys)
+		overdue := s.keysOverdue(ctx, mailboxID, id, status.Sequence, unread)
+		if errors.Is(submitErr, ErrNativeOutboundUnsealed) || overdue {
+			refused[status.Sequence] = returnedUnsealed
+			if overdue {
+				refused[status.Sequence] = returnedUnread
+			}
 			if !job.Independent {
-				return unsealed, failed
+				return refused, failed
 			}
 			continue
-		case errors.Is(submitErr, errNativeOutboundKeys) && job.Independent:
+		}
+		if unread && job.Independent {
 			continue // the others don't wait for this one's keys
 		}
 		if errors.Is(submitErr, ErrNativeOutboundHeld) || errors.Is(submitErr, state.ErrExternalCellBudget) || errors.Is(submitErr, state.ErrSendQuota) {
-			return unsealed, failed
+			return refused, failed
 		}
 		if status.Sequence == 0 {
 			primaryAccepted = result.Accepted
@@ -1067,14 +1074,14 @@ func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id str
 		if submitErr != nil {
 			if errors.Is(submitErr, ErrNativeOutboundStale) || errors.Is(submitErr, ErrNativeProvisioning) || errors.Is(submitErr, state.ErrNativeSendDevice) || errors.Is(submitErr, ErrNativeOutboundSuppressed) || tooLarge(submitErr) || Refused(submitErr) {
 				if quarantineErr := s.Quarantine(ctx, mailboxID, id, status.Sequence); quarantineErr != nil {
-					return unsealed, quarantineErr
+					return refused, quarantineErr
 				}
 			}
 			failed = errors.Join(failed, submitErr)
 			if !job.Independent {
-				return unsealed, failed
+				return refused, failed
 			}
 		}
 	}
-	return unsealed, failed
+	return refused, failed
 }
