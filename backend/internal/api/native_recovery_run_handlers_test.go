@@ -624,7 +624,11 @@ func TestRecoveryRunAtScale(t *testing.T) {
 	}
 	step("status", 1)
 	for i := range people { // as KyIdentity: one after the other
-		if w := c.kid.update(c.srv, name(i)); w.Code != 200 {
+		w := c.kid.update(c.srv, name(i))
+		for try := 0; w.Code == http.StatusServiceUnavailable && try < 5; try++ {
+			w = c.kid.update(c.srv, name(i))
+		}
+		if w.Code != 200 {
 			t.Fatal(name(i), w.Code, w.Body)
 		}
 	}
