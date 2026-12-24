@@ -152,6 +152,18 @@ func withDeadline(next http.Handler, d time.Duration) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		answerWithin(next, d, func(w http.ResponseWriter) {
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "request_timeout",
+				"error": brand.Name() + " could not finish this request in time. It may still take effect; check before retrying."})
+		}).ServeHTTP(w, r)
+	})
+}
+
+// answerWithin ends next's context after d and answers with late, whether or not next has
+// returned. What next holds, it holds until it does.
+func answerWithin(next http.Handler, d time.Duration, late func(http.ResponseWriter)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), d)
 		defer cancel()
 		tw := &bufferedWriter{h: http.Header{}, rc: http.NewResponseController(w)}
@@ -183,9 +195,7 @@ func withDeadline(next http.Handler, d time.Duration) http.Handler {
 			tw.mu.Lock()
 			defer tw.mu.Unlock()
 			tw.timedOut = true
-			w.Header().Set("Cache-Control", "no-store")
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "request_timeout",
-				"error": brand.Name() + " could not finish this request in time. It may still take effect; check before retrying."})
+			late(w)
 		}
 	})
 }
