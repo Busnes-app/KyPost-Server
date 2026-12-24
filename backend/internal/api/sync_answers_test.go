@@ -15,6 +15,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -277,7 +278,8 @@ func TestNewerDirectoryEventWaitsForTheOldStep(t *testing.T) {
 
 // TestLateDirectoryEventAfterAnErasure: the sender may deliver an old "created" or an update
 // after user.erased. Whatever its revision, and whether this server ever knew the person or
-// not, it brings back no account and no mailbox, before the purge has run and after.
+// not, it brings back no account and no mailbox: before the purge has run, after it, and after
+// a restore.
 func TestLateDirectoryEventAfterAnErasure(t *testing.T) {
 	run := func(t *testing.T, tables bool) {
 		px := newPurgeFixture(t)
@@ -347,6 +349,23 @@ func TestLateDirectoryEventAfterAnErasure(t *testing.T) {
 			}
 			nothing("purged")
 			late("after the purge", nothing)
+			// A restore forgets that the purge has finished. The person's own entry still knows the
+			// revision of the erasure, or a later one, and refuses everything from before it.
+			if err := tenancy.ForgetRestored(t.Context(), px.db); err != nil {
+				t.Fatal(err)
+			}
+			if gone, err := tenancy.Purged(t.Context(), px.db, orgA, sub); err != nil || gone {
+				t.Fatal("the restore kept the purge record", err)
+			}
+			setOrg(t, px.db, orgA, "active", true, `{}`)
+			for i, event := range []string{"user.created", "user.updated"} {
+				w := postDirectory(t, srv, testSyncKey, event, fmt.Sprintf("restored-%s-%d", sub, i), 1+3*i, orgUser(sub, orgA, true))
+				if w.Code != http.StatusUnprocessableEntity {
+					t.Fatalf("%s, restored: %d %s", sub, w.Code, w.Body)
+				}
+				_ = srv.reconcileNativeSubject(t.Context(), issuer, sub)
+				nothing("restored, " + event)
+			}
 		}
 	}
 	t.Run("files", func(t *testing.T) { run(t, false) })
