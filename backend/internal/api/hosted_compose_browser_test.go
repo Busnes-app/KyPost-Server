@@ -27,7 +27,10 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // composeProof runs the built web app in Chromium against the real routes. The relay is a
@@ -151,7 +154,17 @@ func TestHostedComposeKeyAfterLookupBrowserProof(t *testing.T) {
 	p := newComposeProof(t)
 	p.equip(p.a)
 	to, toKey := p.equip(p.b)
-	late := hostedAddress(p.orgFixture, p.other.User, "")
+	// On another mail domain of the server: on the sender's own one nobody is sent a readable
+	// copy, whatever the server says.
+	const late = "late@other-domain.test"
+	must1(p.srv.nativeDomains.ConfigureDomain(t.Context(), "other-domain.test", must1(p.srv.nativeDomains.ReadSet()).Issuer))
+	doc := vol.OpenDocument(filepath.Join(p.srv.configDir, sso.NativeDomainsFile))
+	var set map[string]any
+	check(p.orgFixture, json.Unmarshal(must1(doc.Read()), &set))
+	set["domains"].(map[string]any)["other-domain.test"].(map[string]any)["established"] = true
+	check(p.orgFixture, doc.Write(must1(json.Marshal(set))))
+	check(p.orgFixture, ssotest.DamageAuthority(p.srv.configDir, "INSERT INTO addresses(address, mailbox, kind, state, generation) VALUES(?, ?, 'alias', 'active', 1)", late, p.other.ID))
+	check(p.orgFixture, ssotest.DamageAuthority(p.srv.configDir, "INSERT INTO address_history(address, generation, mailbox) VALUES(?, 1, ?)", late, p.other.ID))
 	var lateKey *pgpmail.Identity
 	var first sync.Once
 	routes := p.srv.routes()
