@@ -97,8 +97,12 @@ var PoolWait = 10 * time.Second
 
 // resetSQL runs as a connection returns to the pool, off the caller's goroutine: it drops
 // every session lock, setting (scope, read-only, lock_timeout), listener, cursor and temp
-// table the borrower left. A connection it fails on is closed, never reused.
-const resetSQL = `SELECT pg_advisory_unlock_all(); RESET ALL; UNLISTEN *; CLOSE ALL; DISCARD TEMP`
+// table the borrower left. RESET ALL goes back to what the server session started with, which
+// behind a pooler is another client's search_path. A connection it fails on is closed, never
+// reused.
+const resetSQL = `SELECT pg_advisory_unlock_all(); RESET ALL; UNLISTEN *; CLOSE ALL; DISCARD TEMP; ` + unscopeSQL
+
+const unscopeSQL = `SELECT set_config('search_path', '""', false)`
 
 // lightResetSQL resets only the two settings scope() sets on a clean standalone
 // read-only borrow that never executed a transaction, write, advisory lock,
@@ -110,7 +114,8 @@ const lightResetSQL = `SELECT set_config('search_path', '""', false), set_config
 // PostgreSQL's per-backend RelCache/CatCache grows unboundedly across per-user
 // schemas (kypost_f_*).
 type connState struct {
-	limits     string // SQL that sets limitSessions' values again after RESET ALL
+	limited    bool   // limitSession has run
+	limits     string // SQL that sets its values again after RESET ALL
 	cleanMode  atomic.Int32
 	maxSchemas int
 	mu         sync.Mutex
@@ -195,8 +200,9 @@ func limitQuery(params map[string]string) string {
 	if limits == nil {
 		return ""
 	}
-	return `SELECT set_config(s.name, l.ms::text, false), s.name FROM (VALUES ` + strings.Join(limits, ", ") + `) AS l(name, ms)
- JOIN pg_settings AS s ON s.name = l.name WHERE s.setting::bigint NOT BETWEEN 1 AND l.ms`
+	// CASE: PostgreSQL may otherwise cast the settings that are not numbers before it joins.
+	return `SELECT pg_catalog.set_config(s.name, l.ms::text, false), s.name FROM (VALUES ` + strings.Join(limits, ", ") + `) AS l(name, ms)
+ JOIN pg_catalog.pg_settings AS s ON s.name = l.name WHERE CASE WHEN s.name = l.name THEN s.setting::bigint NOT BETWEEN 1 AND l.ms END`
 }
 
 // limitSession runs limitQuery and returns the SQL that sets the same values again: RESET ALL
@@ -283,9 +289,19 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 			if st.limits, err = limitSession(ctx, c, limits); err != nil {
 				return fmt.Errorf("%w: %w", ErrLimits, err)
 			}
+			st.limited = true
 		}
 		connStates.Store(c, st)
 		return nil
+	}
+	// One opened before LimitSessions, or while it was being switched on, is closed here and
+	// the borrow takes another.
+	pc.PrepareConn = func(_ context.Context, c *pgx.Conn) (bool, error) {
+		if limits == "" || !LimitSessions.Load() {
+			return true, nil
+		}
+		v, ok := connStates.Load(c)
+		return ok && v.(*connState).limited, nil
 	}
 	pc.BeforeClose = func(c *pgx.Conn) {
 		connStates.Delete(c)

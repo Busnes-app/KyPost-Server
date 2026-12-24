@@ -7,7 +7,9 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -80,6 +82,47 @@ func TestSessionLimitsWithoutStartupParameters(t *testing.T) {
 		if got, again := limits(db); got != c.want || again == pid {
 			t.Fatalf("started with %v, after a reconnect (%d, %d): %s, want %s", c.startup, pid, again, got, c.want)
 		}
+	}
+	// A connection that was being opened while the limits were switched on, and one that was
+	// open before, are not lent any more.
+	LimitSessions.Store(false)
+	p, err := NewPool(raw, PoolOptions{MaxConns: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := p.Config()
+	p.Close()
+	delete(cfg.ConnConfig.RuntimeParams, "lock_timeout")
+	checked, goOn := make(chan struct{}, 1), make(chan struct{})
+	connect := cfg.AfterConnect
+	cfg.AfterConnect = func(ctx context.Context, c *pgx.Conn) error {
+		err := connect(ctx, c)
+		select {
+		case checked <- struct{}{}: // the first one stops here, after it has looked at the switch
+			<-goOn
+		default:
+		}
+		return err
+	}
+	if p, err = pgxpool.NewWithConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	lent := make(chan string, 1)
+	go func() {
+		var got string
+		if err := p.QueryRow(ctx, `SELECT current_setting('lock_timeout')`).Scan(&got); err != nil {
+			got = err.Error()
+		}
+		lent <- got
+	}()
+	for p.Stat().ConstructingConns() == 0 || len(checked) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	LimitSessions.Store(true)
+	close(goOn)
+	if got := <-lent; got != "5s" {
+		t.Fatalf("opened during the switch and lent with lock_timeout %s", got)
 	}
 	var pg *pgconn.PgError
 	db := open("200ms", nil)

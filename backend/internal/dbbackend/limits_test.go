@@ -143,33 +143,47 @@ func TestEveryClientOfAServerProcessStartsAlike(t *testing.T) {
 	pgdialect.LimitSessions.Store(true)
 	t.Cleanup(func() { pgdialect.LimitSessions.Store(false) })
 	ctx := context.Background()
-	url := FreshDatabaseForTest(t) + "&statement_timeout=60s&application_name=kypost-alike"
+	plainURL := FreshDatabaseForTest(t)
+	url := plainURL + "&statement_timeout=60s&application_name=kypost-alike"
 	last, again := 0, 0
 	for i := range 12 {
+		// The server process may have been opened by somebody who asked for nothing.
+		plain, err := pgx.Connect(ctx, plainURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := plain.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&last); err != nil {
+			t.Fatal(err)
+		}
+		_ = plain.Close(ctx)
 		p, err := pgdialect.NewPool(url, pgdialect.PoolOptions{MaxConns: 1})
 		if err != nil {
 			t.Fatal(err)
 		}
-		c, err := p.Acquire(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var pid int
-		var got string
-		if err := c.QueryRow(ctx, `SELECT pg_backend_pid(), concat_ws(' ', current_setting('statement_timeout'), current_setting('lock_timeout'),
-			current_setting('idle_in_transaction_session_timeout'), current_setting('search_path'), current_setting('application_name'),
-			current_setting('default_transaction_read_only'), current_setting('default_transaction_isolation'))`).Scan(&pid, &got); err != nil {
-			t.Fatal(err)
-		}
-		if want := `1min 5s 30s "" kypost-alike off read committed`; got != want {
-			t.Errorf("client %d on process %d (before: %d): %s, want %s", i, pid, last, got, want)
-		}
-		if pid == last {
-			again++
-		}
-		last = pid
-		if _, err := c.Exec(ctx, `SET statement_timeout = 0; SET lock_timeout = 0; SET search_path = pg_temp; SET default_transaction_read_only = on; SET default_transaction_isolation = 'serializable'`); err != nil {
-			t.Fatal(err)
+		var c *pgxpool.Conn
+		for _, when := range []string{"at first use", "after a release"} {
+			if c != nil {
+				c.Release() // with a full reset
+			}
+			if c, err = p.Acquire(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var pid int
+			var got string
+			if err := c.QueryRow(ctx, `SELECT pg_backend_pid(), concat_ws(' ', current_setting('statement_timeout'), current_setting('lock_timeout'),
+				current_setting('idle_in_transaction_session_timeout'), current_setting('search_path'), current_setting('application_name'),
+				current_setting('default_transaction_read_only'), current_setting('default_transaction_isolation'))`).Scan(&pid, &got); err != nil {
+				t.Fatal(err)
+			}
+			if want := `1min 5s 30s "" kypost-alike off read committed`; got != want {
+				t.Errorf("client %d on process %d (before: %d), %s: %s, want %s", i, pid, last, when, got, want)
+			}
+			if pid == last && when == "after a release" {
+				again++
+			}
+			if _, err := c.Exec(ctx, `SET statement_timeout = 0; SET lock_timeout = 0; SET search_path = pg_temp; SET default_transaction_read_only = on; SET default_transaction_isolation = 'serializable'`); err != nil {
+				t.Fatal(err)
+			}
 		}
 		_ = c.Hijack().Close(ctx) // no reset of ours
 		p.Close()

@@ -563,7 +563,8 @@ URL sets its own.
 A running server also sets its `statement_timeout`, `lock_timeout` (5 s) and
 `idle_in_transaction_session_timeout` (30 s) on each connection itself, because PgBouncer drops
 what is sent at connect (`ignore_startup_parameters`). It only shortens: a shorter limit on the
-database role stays. A connection that does not take them is not used. When the database or its
+database role stays. A connection that does not take them, or was opened before, is not used. Waits that
+may take longer have their own limit, such as a start during a restore step. When the database or its
 pooler refuses them altogether, the server ends at start with `the database or its pooler does
 not take the session's time limits`, PostgreSQL's reason and what to check; if that begins while
 it runs, requests fail at once and `/readyz` answers 503. Operator commands (a

@@ -143,14 +143,16 @@ func runReceivingServeSocket(guard *restoreGuard) error {
 			return err
 		}
 	}
+	defer dbbackend.EndLimits()
+	if err := dbbackend.LimitSessions(ctx); err != nil {
+		return err
+	}
 	ln, err := listenReceiving(receivingSocket())
 	if err != nil {
 		return err
 	}
+	defer ln.Close()
 	slog.Info("receiving server listening", "actor", receivingGateway, "task_id", "native-receiving")
-	if err := dbbackend.LimitSessions(ctx); err != nil {
-		return err
-	}
 	ctx, ended := guard.watch(ctx, r.state)
 	return ended(serveReceiving(ctx, ln, func(conn net.Conn) { r.serveConn(conn.(*net.UnixConn)) }))
 }

@@ -422,6 +422,7 @@ func Run(args []string) (err error) {
 	// lets tests drive shutdown without signalling the whole process.
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
+	defer dbbackend.EndLimits()
 	if err := dbbackend.LimitSessions(ctx); err != nil {
 		return err
 	}
