@@ -118,8 +118,8 @@ func (s *Server) proofStands(ctx context.Context, userID string, p proofStamp) (
 // factor is on, the role or a deactivation. A request that turns a factor on itself carries its
 // session's step-up over (carryStepUp).
 //
-// ponytail: an upgrade of the password hash's cost changes it too, so the proof that caused the
-// upgrade is asked for once more. Version the password itself if that ever happens often.
+// ponytail: an upgrade of the password hash's cost changes it too, so a confirmation from before
+// the upgrade is asked for once more. Version the password itself if that ever happens often.
 func signInVersion(u users.User) string {
 	b, _ := json.Marshal([]any{u.Active, u.CredentialGeneration, u.PasswordHash, u.AuthDerivation, u.LoginSalt, u.LoginIterations, u.SSOIssuer, u.SSOSub, u.SSOLinkRevokedAt, u.TOTPEnabled, u.PushMFAEnabled})
 	sum := sha256.Sum256(b)

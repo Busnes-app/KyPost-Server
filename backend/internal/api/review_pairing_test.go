@@ -76,6 +76,45 @@ func TestReviewPairingRequiresOptInAndConfiguredAccountCredential(t *testing.T) 
 	}
 }
 
+// TestReviewPairingWhoseHashIsUpgraded: the password that raises the stored hash's cost gets its
+// link at once; one revocation half after it, or a changed password, still refuses it.
+func TestReviewPairingWhoseHashIsUpgraded(t *testing.T) {
+	const pw = "review-password-123"
+	for name, c := range map[string]struct {
+		between func(*testing.T, *Server, string)
+		want    int
+	}{
+		"nothing happens":  {func(*testing.T, *Server, string) {}, http.StatusOK},
+		"a new pairing ID": {rotateOnly, http.StatusForbidden},
+		"a new password": {func(t *testing.T, s *Server, id string) {
+			if _, err := s.users.SetPassword(t.Context(), id, "another-password-123", false, nil); err != nil {
+				t.Error(err)
+			}
+		}, http.StatusForbidden},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newTestServer(t)
+			srv.serverBaseURL = "http://review.example"
+			u, err := srv.users.Create(t.Context(), "play-review", pw, users.RoleUser)
+			if err != nil {
+				t.Fatal(err)
+			}
+			clearMustChangePassword(t, srv, u.ID)
+			t.Setenv("REVIEW_PAIRING_USERNAME", "play-review")
+			staleArgon2Hash(t, "any") // raises the cost for this test, so u's hash is stale too
+			srv.pairingBeforeIssue = func() {
+				if now, err := srv.users.Get(u.ID); err != nil || now.PasswordHash == u.PasswordHash {
+					t.Errorf("the hash was not upgraded: %v", err)
+				}
+				c.between(t, srv, u.ID)
+			}
+			if rec := reviewPairing(srv, map[string]string{"username": "play-review", "authSecret": testAuthSecret(srv, "play-review", pw)}, "203.0.113.92:1"); rec.Code != c.want {
+				t.Fatalf("%d %s, want %d", rec.Code, rec.Body, c.want)
+			}
+		})
+	}
+}
+
 // TestReviewPairingSharesLoginProtections: review pairing spends the same
 // per-IP lockout and refuses a held restore, like handleLogin.
 func TestReviewPairingSharesLoginProtections(t *testing.T) {
