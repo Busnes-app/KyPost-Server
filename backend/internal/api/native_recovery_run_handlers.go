@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
@@ -87,7 +88,8 @@ func (s *Server) handleNativeRecoveryPart(w http.ResponseWriter, r *http.Request
 		s.writeRecoveryRefused(w, err)
 		return
 	}
-	s.logger.Info("native recovery part recorded; restore remains held", "actor", operator.actor.ID, "part", headers.EventID)
+	nonce, part, _ := strings.Cut(headers.EventID, ".") // verified: the run's nonce and the part's number
+	s.logger.Info("native recovery part recorded; restore remains held", "actor", operator.actor.ID, "correlation_id", recoveryRunName(nonce), "part", part)
 	writeJSON(w, http.StatusOK, map[string]any{"partRecorded": true, "restoreHeld": true})
 }
 
@@ -179,7 +181,11 @@ func (s *Server) repairRecoveryRun(ctx context.Context) {
 	count := 0
 	for _, i := range repair.Order {
 		err := s.repairRecoveryPerson(ctx, repair, i)
-		if ctx.Err() != nil || errors.Is(err, sso.ErrNativeRecoveryRunOver) {
+		if errors.Is(err, sso.ErrNativeRecoveryRunOver) { // and so for everybody else
+			s.logger.Warn("native recovery repair stopped; restore remains held", "error", logging.WithoutAddresses(err.Error()))
+			return
+		}
+		if ctx.Err() != nil {
 			return
 		}
 		if err == nil {

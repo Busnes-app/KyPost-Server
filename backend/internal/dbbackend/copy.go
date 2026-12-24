@@ -18,6 +18,8 @@ import (
 	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
 
 // The table-by-table copy between a SQLite file and its Postgres schema, ported from
@@ -762,39 +764,62 @@ func Stores(ctx context.Context) ([]Store, error) {
 // in the search path: opening 10,000 stores one after another takes minutes. read sees a store
 // as it is, since nothing brings its schema up to date here. A store whose read fails doesn't
 // stop the others, until 20 have failed; the error then is an UnreadStores, which names them.
+// It only reads and waits for no writer, nor does one wait for it.
 func EachStore(ctx context.Context, kind string, read func(Store, *sql.Tx) error) error {
 	all, err := Stores(ctx)
 	if err != nil {
 		return err
 	}
 	all = slices.DeleteFunc(all, func(s Store) bool { return s.Kind != kind || s.Pending() })
+	if len(all) == 0 {
+		return nil
+	}
+	cat, err := root(ctx)
+	if err != nil {
+		return err
+	}
+	// A transaction keeps a lock on every table it read: 50 stores fit in any lock table. And no
+	// more than a connection may touch before the pool closes it.
+	most := 50
+	if n, err := PoolMaxSchemasPerConn(); err == nil && n > 0 {
+		most = min(most, n)
+	}
 	var failed UnreadStores
-	for len(all) > 0 {
-		tx, err := Begin(ctx)
+	chunk := func() error {
+		c, err := cat.Conn(ctx)
 		if err != nil {
-			return errors.Join(append(failed.causes, err)...)
+			return err
 		}
-		// A transaction keeps a lock on every table it read: 50 stores fit in any lock table.
-		n := 0
-		for n < min(len(all), 50) {
-			s := all[n]
-			n++
+		defer c.Close()
+		tx, err := c.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		for range min(len(all), most) {
+			s := all[0]
+			all = all[1:]
 			_, err := tx.ExecContext(ctx, `SET LOCAL search_path TO `+QuoteIdent(s.Schema)+`, public`)
+			if err == nil {
+				err = c.Raw(func(dc any) error { pgdialect.NoteSchema(dc, s.Schema); return nil })
+			}
 			if err == nil {
 				err = read(s, tx)
 			}
 			if err != nil {
 				failed.Paths = append(failed.Paths, s.Path)
 				failed.causes = append(failed.causes, fmt.Errorf("%s: %w", s.Path, err))
-				break // the transaction may be over
+				return nil // the transaction may be over
 			}
 		}
-		all = all[n:]
-		_ = tx.Rollback()
-		if err := ctx.Err(); err != nil {
+		return nil
+	}
+	for len(all) > 0 {
+		if err := errors.Join(chunk(), ctx.Err()); err != nil {
 			return errors.Join(append(failed.causes, err)...)
 		}
 		if len(failed.Paths) >= 20 { // enough to act on
+			failed.Stopped = len(all) > 0
 			break
 		}
 	}
@@ -806,8 +831,9 @@ func EachStore(ctx context.Context, kind string, read func(Store, *sql.Tx) error
 
 // UnreadStores names by catalog path the stores EachStore could not read, up to 20.
 type UnreadStores struct {
-	Paths  []string
-	causes []error
+	Paths   []string
+	Stopped bool // there are more, and nobody looked at them
+	causes  []error
 }
 
 func (e *UnreadStores) Error() string   { return errors.Join(e.causes...).Error() }

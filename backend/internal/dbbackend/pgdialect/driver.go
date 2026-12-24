@@ -153,6 +153,14 @@ func NoteConnSchema(c *pgx.Conn, schema string) {
 	}
 }
 
+// NoteSchema is NoteConnSchema for the driver connection of a *sql.Conn (Conn.Raw), whose
+// transaction reads more than one store.
+func NoteSchema(driverConn any, schema string) {
+	if c, ok := driverConn.(*conn); ok && c.inner != nil {
+		NoteConnSchema(c.inner.Conn(), schema)
+	}
+}
+
 // Test-observable reset and retirement counters (pgdialect tests only).
 var lightResetCount, fullResetCount, schemaRetireCount atomic.Int64
 

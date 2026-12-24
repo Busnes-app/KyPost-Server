@@ -852,7 +852,7 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/kymessage", s.withPlatformAdmin(s.handleAdminKyMessage))
 	mux.HandleFunc("GET /api/admin/native-recovery/status", s.withPlatformAdmin(s.handleNativeRecoveryStatus))
 	mux.HandleFunc("POST /api/admin/native-recovery/repair", s.withPlatformAdmin(withActionDigest(s.handleNativeRecoveryRepair)))
-	mux.HandleFunc("POST /api/admin/native-recovery/release", s.withPlatformAdmin(withActionDigest(s.handleNativeRecoveryRelease)))
+	mux.HandleFunc("POST /api/admin/native-recovery/release", s.withPlatformAdmin(withActionDigestLimit(maxNativeRecoveryUploadBytes, s.handleNativeRecoveryRelease)))
 	mux.HandleFunc("POST /api/admin/native-recovery/part", s.withPlatformAdmin(s.handleNativeRecoveryPart))
 	mux.HandleFunc("POST /api/admin/native-recovery/confirm", s.withPlatformAdmin(withActionDigestLimit(maxNativeRecoveryConfirmBytes, s.handleNativeRecoveryConfirm)))
 	mux.HandleFunc("POST /api/admin/native-recovery/challenge", s.withPlatformAdmin(withActionDigest(s.handleNativeRecoveryChallenge)))

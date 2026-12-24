@@ -129,6 +129,9 @@ func (p recoveryPerson) standing() string {
 	return LogoutOrgNotActive
 }
 
+// ends reports whether the evidence says that the person's access ended.
+func (p recoveryPerson) ends() bool { return !*p.Profile.Active && p.standing() == recoveryAccessEnded }
+
 // event is the directory update the evidence stands for, with what KyIdentity leaves out.
 func (p recoveryPerson) event() (eventType string, u DirectoryUser) {
 	eventType, u = "user.updated", p.Profile
@@ -137,6 +140,10 @@ func (p recoveryPerson) event() (eventType string, u DirectoryUser) {
 	}
 	u.Schemas = []string{scimUserSchema}
 	u.Meta.Version = `W/"` + strconv.FormatInt(p.Revision, 10) + `"`
+	if !*u.Active && !p.ends() {
+		// Evidence gives nobody inactive a role. A pause takes none away.
+		u.Roles = nil
+	}
 	return eventType, u
 }
 

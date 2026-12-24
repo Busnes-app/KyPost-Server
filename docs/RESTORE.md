@@ -448,7 +448,8 @@ inactive, records release floors and raises the ID-token fences. Then run a KyId
 restart the container to start receiving, and take over Cloudflare receiving
 explicitly if used. Quarantined mail stays quarantined; devices pair again.
 A `409` lists the failed preconditions and keeps the hold; one reading
-"interrupted" needs a new challenge, fresh evidence and repair; a `503` wrote
+"interrupted" needs a new challenge, fresh evidence and repair (a run in
+parts only a new statement: send the release again); a `503` wrote
 nothing, so retry. `200` with `confirmed:false` means released but not yet
 confirmed durable: repeat the request. A repeated request after success answers
 `alreadyReleased:true`. Do not downgrade below this version

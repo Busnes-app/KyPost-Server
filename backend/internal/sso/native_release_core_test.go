@@ -161,8 +161,9 @@ func (fx releaseFix) runRelease(t *testing.T, now time.Time, hit func(string) er
 	}
 	defer release()
 	var plan *NativeRestoreReleasePlan
+	attempt := fx.life.BeginNativeRestoreReleaseHeld(ctx, fx.root)
 	err = fx.accounts.DeactivateForRestoreRelease(ctx, func(all []users.User) ([]string, []string, func(), error) {
-		p, err := fx.life.PlanNativeRestoreReleaseHeld(fx.root, fx.settings, fx.key, all, "operator", now)
+		p, err := fx.life.PlanNativeRestoreReleaseHeld(fx.root, fx.settings, fx.key, all, attempt, "operator", now)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -276,7 +277,7 @@ func TestNativeRestoreReleaseAppliesEvidence(t *testing.T) {
 		t.Fatal("stale reactivation accepted", err)
 	}
 	// (c) status: released, resync required for the active floored subject.
-	st := fx.life.NativeRestoreReleaseStatus(fx.root, t.TempDir(), fx.settings, fx.key, all, time.Now())
+	st := fx.life.NativeRestoreReleaseStatus(t.Context(), fx.root, t.TempDir(), fx.settings, fx.key, all, time.Now())
 	if !st.Released || st.Held || !reflect.DeepEqual(st.ResyncSubjects, []string{"demoted-sub", "kept-sub", "two", "user-sub"}) || !slices.ContainsFunc(st.NextSteps, func(s string) bool { return strings.HasPrefix(s, "Run a KyIdentity resync") }) {
 		t.Fatalf("status %+v", st)
 	}
@@ -289,7 +290,7 @@ func TestNativeRestoreReleaseAppliesEvidence(t *testing.T) {
 	for _, sub := range st.ResyncSubjects {
 		nativeDesired(t, fx.life, sub, sub+"@example.test", 2, true)
 	}
-	if st = fx.life.NativeRestoreReleaseStatus(fx.root, t.TempDir(), fx.settings, fx.key, all, time.Now()); len(st.ResyncSubjects) != 0 || slices.ContainsFunc(st.NextSteps, func(s string) bool { return strings.HasPrefix(s, "Run a KyIdentity resync") }) {
+	if st = fx.life.NativeRestoreReleaseStatus(t.Context(), fx.root, t.TempDir(), fx.settings, fx.key, all, time.Now()); len(st.ResyncSubjects) != 0 || slices.ContainsFunc(st.NextSteps, func(s string) bool { return strings.HasPrefix(s, "Run a KyIdentity resync") }) {
 		t.Fatalf("resync step after a newer revision %+v", st)
 	}
 }
@@ -422,7 +423,8 @@ func TestNativeRestoreReleaseZeroSubjects(t *testing.T) {
 	if err := fsutil.PersistJSONFile(filepath.Join(root, NativeRestoreHoldFile), map[string]any{"version": 1, "epoch": releaseEpoch}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := NewLifecycleStore(config).PlanNativeRestoreReleaseHeld(root, SSOSettings{Enabled: true, IssuerURL: nativeIssuer, ClientID: "kypost"}, []byte(strings.Repeat("k", 32)), nil, "operator", time.Now())
+	life := NewLifecycleStore(config)
+	_, err := life.PlanNativeRestoreReleaseHeld(root, SSOSettings{Enabled: true, IssuerURL: nativeIssuer, ClientID: "kypost"}, []byte(strings.Repeat("k", 32)), nil, life.BeginNativeRestoreReleaseHeld(t.Context(), root), "operator", time.Now())
 	var refused *NativeRestoreRefusedError
 	if !errors.As(err, &refused) || !strings.HasPrefix(refused.Reasons[0], "P9:") {
 		t.Fatal(err)

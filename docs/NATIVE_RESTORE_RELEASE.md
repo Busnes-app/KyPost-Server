@@ -55,7 +55,7 @@ A [run in parts](NATIVE_RESTORE_AUTHORITY.md#version-2-a-run-in-parts) meets P1 
 
 1. Flag, P6 session check, step-up (P5), then P6 on the confirmed account.
 2. Maddy confirmation; a fresh `VerifyDomain` for every configured domain, outside the fences (P8).
-3. Fences: domain → settings → directory → users → session. At least one proof from step 2 is still current; P1, P2, P3, P7 and P9 are recomputed; no release intent for this epoch exists (a `restoreRelease` from another epoch, restored from a post-release backup, is replaced).
+3. Fences: domain → settings → directory → users → session. At least one proof from step 2 is still current; P1, P2, P3, P7 and P9 are recomputed; no release intent for this epoch exists (a `restoreRelease` from another epoch, restored from a post-release backup, is replaced; for a run in parts see [crash safety](#crash-safety)). P3 reads every mailbox, before the account transaction opens.
 
 The writes, in order, each a crash point:
 
@@ -67,11 +67,12 @@ The writes, in order, each a crash point:
 9. **Rename**: re-read the hold epoch; rename `native-restore-hold.json` → `native-restore-released.json` (epoch kept), `SyncDir`. `RequireNativeRestoreReleased` looks only for the hold, so this is release. In table mode both names are document rows: every reader goes through `vol.Exists`/`vol.OpenDocument`, never the file system.
 10. Completion audit under the release's original actor and time, naming the changed accounts, then `restoreRelease.completedAt`.
 
-Crash safety:
+### Crash safety
 
-- Before the rename (steps 5–8) the hold stays and the intent refuses a retry (`409`, "interrupted") until a new challenge clears it; that needs fresh evidence and repair, then a release (tested end to end from each point). Every write so far only deactivates, demotes or raises: accounts stay changed and floors only go up.
+- **A run in parts is not lost.** Its release changes no account, and what it writes before the rename only tightens. The next request may therefore withdraw the broken intent, under the same fences: the hold must stand, with no released marker of this epoch; the statement must be a new one; every check runs again. It then writes the hold again, unchanged. That waits for a rename the database may still be carrying out and fails if it went through; a later one no longer finds the revision it knows. Only then come the audit rows `withdrawn`, with the actor, and `started`. If the hold is gone, nothing is withdrawn and the request confirms the release.
+- For version 1, before the rename (steps 5–8) the hold stays and the intent refuses a retry (`409`, "interrupted") until a new challenge clears it; that needs fresh evidence and repair, then a release (tested end to end from each point). Every write so far only deactivates, demotes or raises: accounts stay changed and floors only go up.
 - After step 7 alone the ledger is ahead of the lifecycle for a subject deactivated at its own revision, so the snapshot check, and with it backups, refuse until that recovery completes. The hold covers the window; address states only got stricter.
-- After the rename the host is released. A later failure (`SyncDir`) answers `200 {released:true, confirmed:false}` without a failure audit; repeating the request answers `200 {alreadyReleased:true}` when the released marker's epoch matches `restoreRelease`, and writes the missing completion audit and `completedAt`.
+- After the rename the host is released. A later failure (`SyncDir`, or a connection that broke after the database had committed) answers `200 {released:true, confirmed:false}` without a failure audit; repeating the request answers `200 {alreadyReleased:true}` when the released marker's epoch matches `restoreRelease`, and writes the missing completion audit and `completedAt`.
 - Backups never collect the released marker.
 
 Still refused after release: Cloudflare takeover remains an explicit CLI step; receiving starts only on restart; quarantined outbound and inbound mail stay quarantined; devices re-pair.

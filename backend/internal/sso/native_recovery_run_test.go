@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
 )
@@ -450,5 +452,124 @@ func TestTableRecoveryProgressKeepsTheNewerOne(t *testing.T) {
 	}
 	if got, _, err := live.readRecoveryProgress(t.Context()); err != nil || len(got.Closed) != 1 || got.CompletedAt != nil || got.done(0) {
 		t.Fatalf("%+v %v", got, err)
+	}
+}
+
+// inactive makes the part's person at i somebody inactive, as KyIdentity states it: no roles.
+func inactive(i int, reason string, deleted bool) func(anyMap) {
+	return func(m anyMap) {
+		p := m["subjects"].([]any)[i].(anyMap)
+		p["profile"] = anyMap{"id": p["id"], "externalId": p["id"], "active": false, "roles": []any{}}
+		if reason != "" {
+			p["profile"].(anyMap)["ky_reason"] = reason
+		}
+		if deleted {
+			p["deleted"] = true
+		}
+	}
+}
+
+// Evidence says of nobody inactive which roles they have. For somebody who is only paused that
+// takes none away: the repair asks for the ones they had.
+func TestRecoveryRunPauseKeepsRoles(t *testing.T) {
+	for _, c := range []struct {
+		reason  string
+		deleted bool
+		stated  bool // the empty list is meant
+	}{{"org_not_active", false, false}, {"", false, false}, {"something_new", false, false}, {"access_ended", false, true}, {"access_ended", true, true}} {
+		fx := newRecoveryRunFixture(t, 2)
+		run, _ := fx.begin(t)
+		if err := fx.importPart(t, run, 1, inactive(0, c.reason, c.deleted)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fx.life.RequestNativeRecoveryRunRepairHeld(fx.ctx, fx.root, fx.settings, recoverySetKey); err != nil {
+			t.Fatal(err)
+		}
+		r, err := fx.life.NativeRecoveryRepairOpen(fx.ctx)
+		if err != nil || r == nil {
+			t.Fatal("no repair is open", err)
+		}
+		asked := false
+		steps := NativeRecoveryRepairSteps{
+			Admit: func(_ context.Context, u *DirectoryUser, _, reason string) (bool, error) {
+				if reason != "" {
+					if asked = true; (u.Roles != nil) != c.stated {
+						t.Errorf("%+v: roles %s", c, u.Roles)
+					}
+				}
+				return false, nil
+			},
+			Account: func(context.Context, DirectoryUser, bool) (bool, error) { return false, nil },
+			End:     func(context.Context) error { return nil },
+		}
+		if err := fx.life.RepairNativeRecoveryPersonHeld(fx.ctx, fx.root, fx.settings, recoverySetKey, r, 0, steps); err != nil || !asked {
+			t.Fatal(asked, err)
+		}
+	}
+}
+
+// The release believes each person's own mark, not only the date the repair was finished, and
+// no account that is open while the directory has nothing but an inactive number.
+func TestRecoveryRunReleaseChecksEverybody(t *testing.T) {
+	fx := newRecoveryRunFixture(t, 3)
+	run, _ := fx.begin(t)
+	if err := fx.importPart(t, run, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	fx.repair(t)
+	if got := fx.reasons(t, nil); got != "" {
+		t.Fatal(got)
+	}
+	_, progress, _, err := fx.life.loadRecoveryRun(fx.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	progress.setDone(1, false)
+	if err := fx.life.writeRecoveryProgress(fx.ctx, progress); err != nil {
+		t.Fatal(err)
+	}
+	if got := fx.reasons(t, nil); !strings.Contains(got, "p00001 has not been repaired") {
+		t.Errorf("%q", got)
+	}
+	f, err := fx.life.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Directory[directoryKey(run.Issuer, "p00002")] = DirectoryState{Revision: 9, Digest: "d", EventID: "e"}
+	_, authority, _, err := fx.life.runReleaseReasons(fx.ctx, f, run, progress, nil, []users.User{{ID: "account-2", SSOSub: "p00002", Active: true}}, nil)
+	if err != nil || !slices.ContainsFunc(authority, func(r string) bool { return strings.HasPrefix(r, "account account-2 is not") }) {
+		t.Errorf("%v %v", authority, err)
+	}
+}
+
+// Whatever can't be read is named, up to 20; what nobody has looked at is not called unreadable.
+func TestQualificationNamesOnlyWhatItRead(t *testing.T) {
+	fx := newRecoveryRunFixture(t, 1)
+	for i := range 30 {
+		dir := filepath.Join(fx.root, nativeMailboxesDir, fmt.Sprintf("box-%02d", i), "mailbox")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "mailbox.db"), []byte("no database"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all := func(ctx context.Context) (named int, reasons string, cause error) {
+		_, err := fx.life.CheckNativeRestoreQualification(ctx, fx.root)
+		var u *NativeRestoreUnqualifiedError
+		if !errors.As(err, &u) {
+			t.Fatal(err)
+		}
+		reasons = strings.Join(u.Reasons, "; ")
+		return strings.Count(reasons, "cannot be read"), reasons, u.Cause
+	}
+	named, reasons, cause := all(fx.ctx)
+	if named != 20 || !strings.Contains(reasons, "stopped before") || cause == nil || !strings.Contains(cause.Error(), "box-00") {
+		t.Errorf("%d named: %s, cause %v", named, reasons, cause)
+	}
+	over, cancel := context.WithCancel(fx.ctx)
+	cancel()
+	if named, reasons, _ = all(over); named != 0 || !strings.Contains(reasons, "stopped before") {
+		t.Errorf("out of time, %d named: %s", named, reasons)
 	}
 }

@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // maxNamedWaiting bounds how many people with an open update a refusal names.
@@ -51,6 +53,9 @@ func (s *LifecycleStore) runReleaseReasons(ctx context.Context, f lifecycleFile,
 			waiting = append(waiting, "an update of "+p.ID+" has not arrived ("+named[p.ID]+")")
 		}
 		if !progress.done(i) {
+			if progress.CompletedAt != nil {
+				authority = append(authority, p.ID+" has not been repaired; run the repair again")
+			}
 			continue
 		}
 		if !ok || row.Active && !kept && (closed || row.Revision < evidence[i].Revision || evidence[i].Revision == 0 && row.Revision <= p.Start) {
@@ -76,6 +81,9 @@ func (s *LifecycleStore) runReleaseReasons(ctx context.Context, f lifecycleFile,
 			continue
 		}
 		row, ok := f.Directory[directoryKey(run.Issuer, u.SSOSub)]
+		if ok && row.Resource == nil && !row.Active && u.Active {
+			authority = append(authority, "account "+u.ID+" is not what the directory says; run the repair again")
+		}
 		if !ok || row.Resource == nil {
 			continue // named above, or in the list and not done
 		}
@@ -108,7 +116,7 @@ func (r recoveryRunDoc) lists(id string) bool {
 // PlanNativeRecoveryRunReleaseHeld is PlanNativeRestoreReleaseHeld for a run: statement is
 // KyIdentity's signed list of the updates that are open now. The release changes no account and
 // no directory entry; the repair has done that. Caller holds the same fences.
-func (s *LifecycleStore) PlanNativeRecoveryRunReleaseHeld(ctx context.Context, root string, settings SSOSettings, key []byte, accounts []users.User, statement []byte, headers syncauth.Headers, actor string, now time.Time) (*NativeRestoreReleasePlan, error) {
+func (s *LifecycleStore) PlanNativeRecoveryRunReleaseHeld(ctx context.Context, root string, settings SSOSettings, key []byte, accounts []users.User, attempt *NativeRestoreReleaseAttempt, statement []byte, headers syncauth.Headers, actor string, now time.Time) (*NativeRestoreReleasePlan, error) {
 	var refused *NativeRecoveryRefusedError
 	run, progress, err := s.openRecoveryRunHeld(ctx, root, settings, key, now)
 	if errors.As(err, &refused) {
@@ -142,7 +150,7 @@ func (s *LifecycleStore) PlanNativeRecoveryRunReleaseHeld(ctx context.Context, r
 	}
 	add("P1", journal)
 	add("P2", authority)
-	q, qualErr := checkRestoreQualification(s, root)
+	q, qualErr := attempt.q, attempt.qualErr
 	var unqualified *NativeRestoreUnqualifiedError
 	switch {
 	case errors.As(qualErr, &unqualified):
@@ -152,15 +160,47 @@ func (s *LifecycleStore) PlanNativeRecoveryRunReleaseHeld(ctx context.Context, r
 	default:
 		add("P7", s.nativeRestoreTokenFenceReasons(f, q, &NativeRecoveryChallenge{CreatedAt: run.CreatedAt}))
 	}
-	if f.RestoreRelease != nil && f.RestoreRelease.Epoch == run.Epoch {
-		reasons = append(reasons, "an earlier release attempt for this hold was interrupted; request a new challenge and fresh evidence")
+	sum := sha256.Sum256(statement)
+	digest := hex.EncodeToString(sum[:])
+	var earlier *NativeRestoreReleaseRecord
+	if attempt.interrupted(f, run.Epoch) {
+		// The release of a run changes no account, and what it wrote before the rename only
+		// tightens. So while the hold stands, a new attempt may take the place of a broken one.
+		earlier = f.RestoreRelease
+		why, err := interruptedRunRelease(root, run.recoveryRun, *earlier, digest)
+		if err != nil {
+			return nil, err
+		}
+		if why != "" {
+			reasons = append(reasons, why)
+		}
 	}
 	if len(reasons) != 0 {
 		return nil, &NativeRestoreRefusedError{reasons}
 	}
-	sum := sha256.Sum256(statement)
 	return &NativeRestoreReleasePlan{
-		Record: NativeRestoreReleaseRecord{Epoch: run.Epoch, Nonce: run.Nonce, ReceiptDigest: hex.EncodeToString(sum[:]), AfterDigest: current.AuthorityDigest, Actor: actor, At: now},
-		s:      s, root: root, issuer: run.Issuer, floors: floors, rows: map[string]DirectoryState{},
+		Record: NativeRestoreReleaseRecord{Epoch: run.Epoch, Nonce: run.Nonce, ReceiptDigest: digest, AfterDigest: current.AuthorityDigest, Actor: actor, At: now},
+		s:      s, root: root, issuer: run.Issuer, floors: floors, rows: map[string]DirectoryState{}, attempt: attempt, earlier: earlier,
 	}, nil
+}
+
+// interruptedRunRelease says why the broken attempt earlier can't be replaced, "" if it can.
+func interruptedRunRelease(root string, run recoveryRun, earlier NativeRestoreReleaseRecord, statement string) (string, error) {
+	switch {
+	case earlier.Nonce != run.Nonce || earlier.CompletedAt != nil || len(earlier.Deactivated)+len(earlier.Demoted) != 0:
+		return "an earlier release attempt for this hold was interrupted; request a new challenge and fresh evidence", nil
+	case earlier.ReceiptDigest == statement:
+		return "an earlier release attempt with this statement was interrupted; get a new statement", nil
+	}
+	path := filepath.Join(root, NativeRestoreReleasedFile)
+	if marked, err := vol.Exists(path); err != nil || !marked {
+		return "", err
+	}
+	// One of another epoch belongs to a release before the restore.
+	if epoch, err := readRestoreEpoch(path); err != nil {
+		return "", err
+	} else if epoch == run.Epoch {
+		return "both the hold and its released marker exist; preserve the state and investigate", nil
+	}
+	return "", nil
 }

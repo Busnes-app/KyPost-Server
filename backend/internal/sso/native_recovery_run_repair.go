@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"strconv"
 	"strings"
@@ -127,6 +128,9 @@ func (s *LifecycleStore) RepairNativeRecoveryPersonHeld(ctx context.Context, roo
 		}
 		if err == nil {
 			err = s.recoveryRunReasons(root, settings, key, r.run.recoveryRun, time.Now())
+			if refused := (*NativeRecoveryRefusedError)(nil); errors.As(err, &refused) {
+				err = fmt.Errorf("%w: %w", ErrNativeRecoveryRunOver, err)
+			}
 		}
 		return p, err
 	}
@@ -154,7 +158,8 @@ func (s *LifecycleStore) RepairNativeRecoveryPersonHeld(ctx context.Context, roo
 		}
 	}
 	switch {
-	case erased || progress.closes(start, evidence, row.Revision):
+	// An end that KyIdentity knows of wins over a confirmation, which only pauses.
+	case erased || progress.closes(start, evidence, row.Revision) && (!evidence.ends() || evidence.Revision <= row.Revision):
 		if !row.Active && known && (erased || row.EventID == recoveryClosedEventID) {
 			_, err = account(u, true)()
 			break
@@ -230,7 +235,8 @@ func (p recoveryProgress) allDone(people int) bool {
 	return true
 }
 
-// ErrNativeRecoveryRunOver: the run ended or was replaced; its repair must touch nothing more.
+// ErrNativeRecoveryRunOver: the run ended, was replaced or no longer fits this server's settings;
+// its repair must touch nothing more.
 var ErrNativeRecoveryRunOver = errors.New("the recovery run is over")
 
 // closeDirectoryHeld writes u, somebody paused or inactive, at revision without an update of

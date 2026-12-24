@@ -34,8 +34,17 @@ type NativeRestoreQualification struct {
 	Mailboxes map[string]string `json:"mailboxes"`
 }
 
-// NativeRestoreUnqualifiedError lists every reason release must be refused.
-type NativeRestoreUnqualifiedError struct{ Reasons []string }
+// NativeRestoreUnqualifiedError lists every reason release must be refused. Cause says why
+// mailboxes could not be read: for the log, not for the answer.
+type NativeRestoreUnqualifiedError struct {
+	Reasons []string
+	Cause   error
+}
+
+func (e *NativeRestoreUnqualifiedError) Unwrap() error { return e.Cause }
+
+// errUnvisited is a mailbox nobody has tried to read, because the check stopped before it.
+var errUnvisited = errors.New("not looked at")
 
 func (e *NativeRestoreUnqualifiedError) Error() string {
 	return "native restore is not qualified for release: " + strings.Join(e.Reasons, "; ")
@@ -94,7 +103,7 @@ func NativeRestoreQualifiedAt(stateRoot string) time.Time {
 
 // CheckNativeRestoreQualification is read-only. It returns a
 // *NativeRestoreUnqualifiedError naming every failed precondition.
-func (s *LifecycleStore) CheckNativeRestoreQualification(stateRoot string) (NativeRestoreQualification, error) {
+func (s *LifecycleStore) CheckNativeRestoreQualification(ctx context.Context, stateRoot string) (NativeRestoreQualification, error) {
 	var reasons []string
 	epoch, err := nativeRecoveryEpoch(stateRoot)
 	if err != nil {
@@ -131,8 +140,26 @@ func (s *LifecycleStore) CheckNativeRestoreQualification(stateRoot string) (Nati
 	// Every mailbox is read once. The install's own state.db says which backend they are on.
 	pg, pgErr := dbbackend.Held(filepath.Join(stateRoot, "state.db"))
 	read := map[string]mailbox.Restored{}
+	unread := map[string]bool{} // tried on Postgres, by live path
+	var causes []error
+	stopped := false
 	if pgErr == nil && pg {
-		read, _ = mailbox.InspectAllRestored(context.Background()) // one it lacks is named below
+		var err error
+		read, err = mailbox.InspectAllRestored(ctx) // one it lacks is named below
+		var some *dbbackend.UnreadStores
+		if errors.As(err, &some) {
+			stopped = some.Stopped
+			for _, path := range some.Paths {
+				if live, err := filepath.Abs(dbbackend.Store{Path: path}.LivePath()); err == nil {
+					unread[live] = true
+				}
+			}
+		} else {
+			stopped = err != nil
+		}
+		if err != nil {
+			causes = append(causes, err)
+		}
 	}
 	inspect := func(path string) (mailbox.Restored, error) {
 		live, err := filepath.Abs(path)
@@ -140,14 +167,21 @@ func (s *LifecycleStore) CheckNativeRestoreQualification(stateRoot string) (Nati
 			return mailbox.Restored{}, err
 		}
 		m, ok := read[live]
-		if ok || pg {
-			if !ok {
-				err = os.ErrNotExist
-			}
-			return m, err
+		switch {
+		case ok:
+			return m, nil
+		case pg && stopped && !unread[live]:
+			return m, errUnvisited
+		case pg:
+			return m, os.ErrNotExist
+		}
+		if stopped = stopped || ctx.Err() != nil || len(causes) >= 20; stopped {
+			return m, errUnvisited
 		}
 		if m.Generation, m.Pending, err = mailbox.InspectRestored(path); err == nil {
 			read[live] = m
+		} else {
+			causes = append(causes, fmt.Errorf("%s: %w", filepath.Base(filepath.Dir(filepath.Dir(path))), err))
 		}
 		return m, err
 	}
@@ -160,6 +194,7 @@ func (s *LifecycleStore) CheckNativeRestoreQualification(stateRoot string) (Nati
 		m, err := inspect(filepath.Join(all[id].Dir, "mailbox/mailbox.db"))
 		recorded, listed := q.Mailboxes[id]
 		switch {
+		case errors.Is(err, errUnvisited):
 		case err != nil:
 			reasons = append(reasons, fmt.Sprintf("mailbox %s cannot be read", id))
 		case m.Generation == "":
@@ -184,14 +219,16 @@ func (s *LifecycleStore) CheckNativeRestoreQualification(stateRoot string) (Nati
 	if pgErr != nil {
 		reasons = append(reasons, "the mailbox databases cannot be listed")
 	} else if pg {
-		paths, err := dbbackend.StoresUnder(context.Background(), mailbox.Kind, filepath.Join(stateRoot, "users"), filepath.Join(stateRoot, nativeMailboxesDir))
+		paths, err := dbbackend.StoresUnder(ctx, mailbox.Kind, filepath.Join(stateRoot, "users"), filepath.Join(stateRoot, nativeMailboxesDir))
 		if err != nil {
 			reasons = append(reasons, "the mailbox databases cannot be listed")
 		}
 		for _, path := range paths {
 			rel, _ := filepath.Rel(stateRoot, path)
 			if m, err := inspect(path); err != nil {
-				reasons = append(reasons, fmt.Sprintf("mailbox database %s cannot be read", rel))
+				if !errors.Is(err, errUnvisited) {
+					reasons = append(reasons, fmt.Sprintf("mailbox database %s cannot be read", rel))
+				}
 			} else if m.Pending != 0 {
 				reasons = append(reasons, fmt.Sprintf("mailbox database %s has %d queued or retryable outbound deliveries", rel, m.Pending))
 			}
@@ -216,7 +253,9 @@ func (s *LifecycleStore) CheckNativeRestoreQualification(stateRoot string) (Nati
 			if !entry.Type().IsRegular() {
 				reasons = append(reasons, fmt.Sprintf("mailbox database %s is not a regular file", rel))
 			} else if m, err := inspect(path); err != nil {
-				reasons = append(reasons, fmt.Sprintf("mailbox database %s cannot be read", rel))
+				if !errors.Is(err, errUnvisited) {
+					reasons = append(reasons, fmt.Sprintf("mailbox database %s cannot be read", rel))
+				}
 			} else if m.Pending != 0 {
 				reasons = append(reasons, fmt.Sprintf("mailbox database %s has %d queued or retryable outbound deliveries", rel, m.Pending))
 			}
@@ -226,8 +265,11 @@ func (s *LifecycleStore) CheckNativeRestoreQualification(stateRoot string) (Nati
 			reasons = append(reasons, fmt.Sprintf("state/%s cannot be scanned", tree))
 		}
 	}
+	if stopped {
+		reasons = append(reasons, "the check stopped before it had read every mailbox: too many can't be read, or its time was over; the log has the cause")
+	}
 	if len(reasons) != 0 {
-		return q, &NativeRestoreUnqualifiedError{Reasons: reasons}
+		return q, &NativeRestoreUnqualifiedError{Reasons: reasons, Cause: errors.Join(causes...)}
 	}
 	return q, nil
 }
