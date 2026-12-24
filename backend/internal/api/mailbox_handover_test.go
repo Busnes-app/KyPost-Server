@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
@@ -80,9 +81,11 @@ func (hx *handoverFixture) join(sub string) users.User {
 func (hx *handoverFixture) event(kind, sub string, active bool) {
 	hx.t.Helper()
 	hx.revision++
-	if w := postDirectory(hx.t, hx.srv, testSyncKey, kind, "ev-"+sub+"-"+strconv.Itoa(hx.revision), hx.revision, orgUser(sub, orgA, active)); w.Code != http.StatusOK {
+	w := postDirectory(hx.t, hx.srv, testSyncKey, kind, "ev-"+sub+"-"+strconv.Itoa(hx.revision), hx.revision, orgUser(sub, orgA, active))
+	if w.Code != http.StatusOK {
 		hx.t.Fatal(kind, sub, w.Code, w.Body)
 	}
+	finishProvisioning(hx.t, hx.srv, w, sub) // no worker runs here
 }
 
 // pause turns the app off or on for one person as KyIdentity does for an organisation.
@@ -184,6 +187,10 @@ func (hx *handoverFixture) holds(want users.User, open bool) {
 	a, native, err := hx.srv.nativeMailboxAssignment(context.Background(), want.ID, hx.box)
 	if admitted := err == nil && native && a.Address == hx.address; admitted != open {
 		hx.t.Fatalf("the owner's mailbox admits %v, want %v: %+v %v", admitted, open, a, err)
+	}
+	// Whoever writes to its address gets an answer about its key: never an error.
+	if hosted, who, err := hx.srv.keyOwnerOf(context.Background(), "", hx.address); err != nil || !hosted || who != nil && who.ID != want.ID {
+		hx.t.Fatalf("the key of the mailbox's address: %v %v %v", hosted, who, err)
 	}
 }
 
@@ -863,6 +870,7 @@ func TestAHandOverThatStoppedHalfwayIsRepeated(t *testing.T) {
 // send authority, so a queued job names its account. An automatic answer is dropped, a
 // scheduled message goes to the mailbox's Drafts.
 func TestAHandOverSendsNothingOfTheFormerOwner(t *testing.T) {
+	t.Setenv(config.InternalEncryptionEnv, "report") // these accounts have no keys
 	px, ctx := newPurgeFixture(t), context.Background()
 	fx, s, box := px.orgFixture, px.srv, px.other.extra
 	check(fx, tenancy.SetMailboxMembers(ctx, px.db, box, []string{fx.a.ID}))

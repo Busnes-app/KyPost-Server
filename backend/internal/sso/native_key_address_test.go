@@ -20,7 +20,7 @@ func (c countingConn) QueryContext(ctx context.Context, q string, args ...any) (
 	return c.authorityConn.QueryContext(ctx, q, args...)
 }
 
-// The ledger states an address in one statement, whatever it finds, by NativeAddressFor's
+// The ledger states an address in two statements, whatever it finds, by NativeAddressFor's
 // order.
 func TestNativeKeyAddress(t *testing.T) {
 	ctx := context.Background()
@@ -60,7 +60,7 @@ func TestNativeKeyAddress(t *testing.T) {
 			tx.c = countingConn{tx.c, &reads}
 			_, err := tx.keyAddress(address)
 			return err
-		}); err != nil || reads != 1 {
+		}); err != nil || reads != 2 {
 			t.Errorf("%s: %d statements, %v", address, reads, err)
 		}
 	}
