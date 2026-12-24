@@ -685,6 +685,32 @@ hosted build on the replicas; public release images refuse multi mode:
   (proxy-shaped lines that were malformed and skipped). The counts are best-effort: any
   process in the container could write a line of the same shape.
 
+### Health
+
+`receiving serve --tls` answers two questions over plain HTTP on `127.0.0.1:2601`, inside its own
+container or pod only, with one word and no detail:
+
+- **`/livez`** is 200 while the process works, also while it waits for a restore. It never asks the
+  database or Rspamd. It is 503 only when every worker has been busy for 2 minutes and none has
+  finished (a command ends after 30 seconds at most). The log then says so once.
+- **`/readyz`** is 200 while the server takes connections, the database has answered within the last
+  minute and, with `KYPOST_RECEIVING_RSPAMD=true`, its own Rspamd within the last 6 seconds. The
+  minute is twice the 30 seconds that Patroni lets a dead leader's lease run by default, so a
+  failover does not take every server out at once: mail in that time gets a temporary refusal and
+  the sender tries again. With a longer lease, probes tolerate less than one failover.
+
+An orchestrator's HTTP probe goes to the pod's address and can't reach this, so run `curl`, which is
+part of both published images for this (`scripts/check-release-image.sh`), in the container:
+
+```yaml
+startupProbe:   { exec: { command: [curl, -fsS, -m, "2", -o, /dev/null, "http://127.0.0.1:2601/livez"] },  periodSeconds: 2,  failureThreshold: 90, timeoutSeconds: 3 }
+livenessProbe:  { exec: { command: [curl, -fsS, -m, "2", -o, /dev/null, "http://127.0.0.1:2601/livez"] },  periodSeconds: 10, failureThreshold: 6,  timeoutSeconds: 3 }
+readinessProbe: { exec: { command: [curl, -fsS, -m, "2", -o, /dev/null, "http://127.0.0.1:2601/readyz"] }, periodSeconds: 5,  failureThreshold: 2,  timeoutSeconds: 3 }
+```
+
+Start with `/livez`: a server that waits for a restore is alive but not ready. Update the image
+before you add the probes, and take the probes out before you go back to an older image.
+
 ### Receiving receipts
 
 Native receiving removes inbound `X-KyPost-Receipt` headers and their folded lines, then prepares one signed receipt for each bound mailbox. A receipt records the frozen recipient and address generation, authenticated sender and available DKIM/SPF evidence, the pre-stamp MIME digest and length, and a fresh nonce. Multiple aliases delivered to one mailbox share the copy and use the first frozen address in stored order. For SMTP, the IP comes from local Maddy or the enrolled MX gateway. Cloudflare pickup supplies no SMTP IP. A source cell and delivery ID require a valid DKIM signature covering the unique delivery-ID header from a configured cell's feedback domain.
