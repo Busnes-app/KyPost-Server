@@ -210,10 +210,16 @@ func TestExportOnlySessionWritesNothing(t *testing.T) {
 				r := httptest.NewRequest(method, "/api/contact-book", nil)
 				r.Pattern = "GET /api/contact-book"
 				r.AddCookie(cookie)
+				r.Header.Set("X-CSRF-Token", sessionOfCookie(t, srv, cookie).CSRFToken)
 				w := httptest.NewRecorder()
 				srv.withBookMember(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })(w, r)
-				if w.Code != want {
-					t.Errorf("%s of the book: %d, want %d", method, w.Code, want)
+				if w.Code != want || want == http.StatusForbidden && !strings.Contains(w.Body.String(), "hosted member session required") {
+					t.Errorf("%s of the book: %d %s, want %d", method, w.Code, w.Body, want)
+				}
+			}
+			for route := range reads {
+				if !exportOnlyRoutes[route] {
+					t.Errorf("%s is closed to an export-only session", route)
 				}
 			}
 			param := regexp.MustCompile(`\{[^}]*\}`)
