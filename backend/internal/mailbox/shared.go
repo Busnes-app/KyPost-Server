@@ -153,6 +153,12 @@ func (s *Store) tx(ctx context.Context, readOnly, lock bool, fn func(context.Con
 	return dbbackend.ScopedTx(ctx, *s.shared, dbbackend.TxOptions{ReadOnly: readOnly, Lock: lock}, fn)
 }
 
+// txSettled is tx for a write under the mailbox lock which the caller would repeat if its commit
+// were taken for failed (pgdialect.Settled).
+func (s *Store) txSettled(ctx context.Context, fn func(context.Context, pgx.Tx) error) error {
+	return dbbackend.ScopedTx(ctx, *s.shared, dbbackend.TxOptions{Lock: true, Settle: true}, fn)
+}
+
 func (s *Store) org() string { return s.shared.OrgID }
 func (s *Store) mbx() string { return s.shared.EntityID }
 
@@ -182,7 +188,7 @@ type appendShared struct {
 func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, error) {
 	var id int64
 	var dup bool
-	err := s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.txSettled(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		if a.gateway != "" {
 			var oldEnvelope, oldDigest, oldCopyID string
 			// A retired message (sys_retire_mailbox_rows) leaves its receipt
