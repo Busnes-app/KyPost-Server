@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"io"
 	"net/http"
@@ -178,7 +179,9 @@ func (s *Server) StartUserStoreSweeper(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.sweepDeviceIndex()
+			if !dbbackend.Postgres() {
+				s.sweepDeviceIndex()
+			}
 			s.sweepIdleUserStores(time.Now())
 		}
 	}
@@ -342,25 +345,28 @@ func (s *Server) userStore(userID string) (*state.Store, error) {
 // (never creating missing storage); all operational, pairing and mail routes
 // continue to use userStore with full validateUserStorage.
 func (s *Server) userSubscriberID(u users.User) string {
-	if u.ID == "" {
+	store, err := s.signInStore(u)
+	if err != nil || store == nil {
 		return ""
 	}
-	if u.NativeMailboxIssuer != "" && u.NativeMailboxSource == "" {
-		return ""
+	return store.SubscriberID()
+}
+
+// signInStore opens u's state for userSubscriberID and subscriberOf, or returns nil when u has
+// none yet.
+func (s *Server) signInStore(u users.User) (*state.Store, error) {
+	if u.ID == "" || u.NativeMailboxIssuer != "" && u.NativeMailboxSource == "" {
+		return nil, nil
 	}
 	if u.NativeMailboxSource != "" && !fsutil.SafePathComponent(u.ID) {
-		return ""
+		return nil, state.ErrMailSource
 	}
-	store, err := getOrCreateUserStore(&s.userMu, s.userStores, s.userLastSeen, &s.userStoreFlight, "state", u.ID, func() (*state.Store, error) {
+	return getOrCreateUserStore(&s.userMu, s.userStores, s.userLastSeen, &s.userStoreFlight, "state", u.ID, func() (*state.Store, error) {
 		if u.NativeMailboxSource != "" {
 			return state.OpenNative(s.userStateDir(u.ID), u.NativeMailboxSource)
 		}
 		return state.New(s.userStateDir(u.ID))
 	})
-	if err != nil {
-		return ""
-	}
-	return store.SubscriberID()
 }
 
 // Only credential deletion/rotation may open held native state. Do not cache it
@@ -847,17 +853,33 @@ func (s *Server) rescanSubscriberIndex() {
 }
 
 // lookupUserByDevice maps a per-device ID back to its owning user, for the
-// ongoing device-auth path (mail/contacts/pull/push-approve/deregister).
-// Lazily rebuilt on a miss, mirroring lookupUserBySubscriber.
-func (s *Server) lookupUserByDevice(deviceID string) (string, bool) {
+// ongoing device-auth path (mail/contacts/pull/push-approve/deregister). It only
+// finds the account, whose own store decides.
+//
+// On Postgres every server asks the database's list (dbbackend.DeviceAccount) and
+// keeps nothing in memory; errDevicesUnlisted means that the list is not complete yet,
+// so an ID it lacks may still be somebody's. On SQLite the index below is lazily
+// rebuilt on a miss, mirroring lookupUserBySubscriber.
+func (s *Server) lookupUserByDevice(ctx context.Context, deviceID string) (string, bool, error) {
 	deviceID = strings.TrimSpace(deviceID)
 	if deviceID == "" {
-		return "", false
+		return "", false, nil
+	}
+	if dbbackend.Postgres() {
+		userID, unfinished, err := dbbackend.DeviceAccount(ctx, s.usersStateDir(), deviceID)
+		if err == nil && unfinished {
+			err = errDevicesUnlisted
+			select {
+			case s.trackDevices <- struct{}{}:
+			default:
+			}
+		}
+		return userID, userID != "", err
 	}
 	s.userMu.Lock()
 	if userID, ok := s.deviceIndex[deviceID]; ok {
 		s.userMu.Unlock()
-		return userID, true
+		return userID, true, nil
 	}
 	s.userMu.Unlock()
 
@@ -876,7 +898,64 @@ func (s *Server) lookupUserByDevice(deviceID string) (string, bool) {
 	s.userMu.Lock()
 	defer s.userMu.Unlock()
 	userID, ok := s.deviceIndex[deviceID]
-	return userID, ok
+	return userID, ok, nil
+}
+
+var (
+	errDevicesUnlisted = errors.New("the list of paired devices is not complete yet")
+	errDeviceTaken     = errors.New("the device ID belongs to another account")
+)
+
+func (s *Server) usersStateDir() string { return filepath.Join(s.stateDir, "users") }
+
+// The pace of StartDeviceTracker: between two passes at least the first, until every account
+// is listed another try after the second, and then one look after the third. That is within
+// the hour an unknown device ID waits for an account an earlier version has made since.
+const (
+	deviceTrackGap   = 5 * time.Second
+	deviceTrackRetry = time.Minute
+	deviceTrackIdle  = 30 * time.Minute
+)
+
+// StartDeviceTracker lists the phones of accounts from before the shared list, in every
+// server that starts, and afterwards of those an earlier version made meanwhile, when a
+// request finds the list incomplete or after deviceTrackIdle.
+func (s *Server) StartDeviceTracker(ctx context.Context) {
+	if !dbbackend.Postgres() {
+		return
+	}
+	if err := dbbackend.RenewDeviceWait(ctx, s.usersStateDir()); err != nil && ctx.Err() == nil {
+		s.logger.Error("the wait for paired devices that are not listed was not renewed", "error", err.Error())
+	}
+	var full time.Time // the last pass that also tried the accounts that failed
+	for {
+		again := time.Since(full) >= deviceTrackRetry
+		if again {
+			full = time.Now()
+		}
+		left, err := dbbackend.TrackDevices(ctx, s.usersStateDir(), again)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			s.logger.Error("paired devices could not be listed", "error", err.Error())
+		}
+		retry := time.After(deviceTrackIdle)
+		if left > 0 || err != nil {
+			retry = time.After(time.Until(full.Add(deviceTrackRetry)))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(deviceTrackGap):
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-retry:
+		case <-s.trackDevices:
+		}
+	}
 }
 
 // reserveDeviceID atomically reserves deviceID for ownerID in the shared
@@ -899,34 +978,49 @@ func (s *Server) lookupUserByDevice(deviceID string) (string, bool) {
 // first wins — so the defer is safe on every return path, including the success
 // path that has already committed.
 //
-// An empty deviceID is a no-op (ok=true); the server mints a fresh random UUID.
-func (s *Server) reserveDeviceID(ownerID, deviceID string) (*deviceReservation, bool) {
+// An empty deviceID is a no-op; the server mints a fresh random UUID.
+//
+// On Postgres the database refuses a second account when the row is written
+// (state.ErrDeviceElsewhere), on whichever server, so nothing is reserved here. Only a
+// single-tenant ID, which the client chooses, is looked up first: while the list is
+// incomplete nobody may take an ID that another account may hold.
+func (s *Server) reserveDeviceID(ctx context.Context, ownerID, deviceID string) (*deviceReservation, error) {
 	deviceID = strings.TrimSpace(deviceID)
+	if dbbackend.Postgres() {
+		if !s.multiTenant() {
+			if owner, found, err := s.lookupUserByDevice(ctx, deviceID); err != nil {
+				return nil, err
+			} else if found && owner != ownerID {
+				return nil, errDeviceTaken
+			}
+		}
+		return nil, nil
+	}
 	if deviceID == "" {
-		return &deviceReservation{srv: s, ownerID: ownerID}, true
+		return &deviceReservation{srv: s, ownerID: ownerID}, nil
 	}
 	// Warm the index from disk on a miss, so a device registered before this process
 	// started is still honored by the check below. Outside the critical section
 	// because it does disk I/O and takes userMu itself — which is why
 	// rescanDeviceIndex must merge rather than replace: a rescan triggered here must
 	// not wipe a reservation another in-flight registration has not yet persisted.
-	s.lookupUserByDevice(deviceID)
+	_, _, _ = s.lookupUserByDevice(ctx, deviceID)
 
 	s.userMu.Lock()
 	defer s.userMu.Unlock()
 	if existing, exists := s.deviceIndex[deviceID]; exists && existing != ownerID {
-		return nil, false
+		return nil, errDeviceTaken
 	}
 	s.deviceIndex[deviceID] = ownerID
 	// Mark it in-flight so sweepDeviceIndex, which decides what is residue by
 	// looking at DISK, does not mistake a reservation that has not reached disk
 	// yet for an orphan and delete it.
 	s.deviceReserving[deviceID]++
-	return &deviceReservation{srv: s, ownerID: ownerID, deviceID: deviceID}, true
+	return &deviceReservation{srv: s, ownerID: ownerID, deviceID: deviceID}, nil
 }
 
 // deviceReservation is one outstanding claim on a device ID, held from
-// reserveDeviceID until Commit or Release settles it.
+// reserveDeviceID until Commit or Release settles it; nil (Postgres) is none.
 //
 // Release and Commit share the `done` flag rather than being independent,
 // because the handler arms Release with defer and then calls Commit on success:
@@ -1215,44 +1309,13 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 		s.logger.Info("kept sso link: account has no other credential",
 			"user_id", u.ID)
 	}
-	// Rotate the subscriber ID last, once the devices are gone.
-	//
-	// Everything above revokes something that EXISTS: a session, a device row, a
-	// stored credential. An outstanding native pairing token is none of those —
-	// it is a stateless HMAC over {sub, exp, nonce, purpose}, signed with the
-	// server-wide pairing secret and bound to nothing this function touches. So
-	// a token minted before an admin password reset still redeemed after one and
-	// minted a fresh device credential on an account the
-	// admin believed was secured. The single-use nonce guard does not help: the
-	// token is redeemed exactly once, just later than intended.
-	//
-	// Rotating the subscriber ID kills every outstanding token at once, because
-	// their Sub stops resolving to any account. The stale index entry has to go
-	// with it — subIndex is a lazily-rebuilt cache, so leaving the old ID mapped
-	// would keep answering for exactly the tokens this is meant to invalidate.
-	if err := s.withUserStoreForRevocation(u.ID, func(store *state.Store) error {
-		previous, err := store.RotateSubscriberID()
-		if err != nil {
-			s.logger.Error("failed to rotate subscriber id", "user_id", u.ID, "error", err.Error())
-			return fmt.Errorf("rotate subscriber id: %w", err)
-		}
-		if previous != "" {
-			s.userMu.Lock()
-			delete(s.subIndex, previous)
-			s.userMu.Unlock()
-		}
-		return nil
-	}); err != nil {
-		errs = append(errs, fmt.Errorf("revoke subscriber id: %w", err))
-	}
-
 	if err := errors.Join(errs...); err != nil || after == nil {
 		return err
 	}
 	return after()
 }
 
-// revokeUserDevices removes every browser push subscription and paired native device for userID from both
+// revokeUserDevices removes every browser push subscription, paired native device and open pairing token of userID from both
 // the per-user store and the global deviceIndex, so an admin-driven
 // deactivate / password-reset / MFA-clear cuts off device access with the same
 // action that cuts off web sessions (see revokeUserSessions). Best-effort:
@@ -1263,6 +1326,9 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 // devices while the account is still inactive.
 func (s *Server) revokeUserDevices(userID string, why deviceEnding) error {
 	return s.withUserStoreForRevocation(userID, func(store *state.Store) error {
+		// First, so that a pairing which is not serialized with this either fails its check of
+		// the ID or is among the devices below.
+		tokenErr := s.revokePairingTokens(store, userID)
 		// A failure here is reported, but the devices are ended first.
 		pushErr := store.EndNotificationSubscriptions(func(state.NotificationSubscription) bool { return true })
 		if pushErr != nil {
@@ -1270,7 +1336,7 @@ func (s *Server) revokeUserDevices(userID string, why deviceEnding) error {
 		}
 		devices, err := store.ListNativeDevicesStrict()
 		if err != nil {
-			return errors.Join(pushErr, err)
+			return errors.Join(tokenErr, pushErr, err)
 		}
 		var named, plain []state.NativeDevice // named are told why
 		for _, dev := range devices {
@@ -1283,7 +1349,7 @@ func (s *Server) revokeUserDevices(userID string, why deviceEnding) error {
 				plain = append(plain, dev)
 			}
 		}
-		errs := []error{pushErr}
+		errs := []error{tokenErr, pushErr}
 		if err := s.recordEndedNativeDevice(context.Background(), why == accessReturning, named...); err != nil {
 			// Their rows stay, for a retry. Somebody who lost their access is refused by
 			// the account itself meanwhile.
@@ -1301,6 +1367,36 @@ func (s *Server) revokeUserDevices(userID string, why deviceEnding) error {
 		}
 		return errors.Join(errs...)
 	})
+}
+
+// revokePairingTokens rotates the subscriber ID.
+//
+// Everything else revokes something that EXISTS: a session, a device row, a
+// stored credential. An outstanding native pairing token is none of those —
+// it is a stateless HMAC over {sub, exp, nonce, purpose}, signed with the
+// server-wide pairing secret and bound to nothing the others touch. So
+// a token minted before an admin password reset still redeemed after one and
+// minted a fresh device credential on an account the
+// admin believed was secured. The single-use nonce guard does not help: the
+// token is redeemed exactly once, just later than intended.
+//
+// Rotating the subscriber ID kills every outstanding token at once, because
+// their Sub stops resolving to any account. The stale index entry has to go
+// with it — subIndex is a lazily-rebuilt cache, so leaving the old ID mapped
+// would keep answering for exactly the tokens this is meant to invalidate.
+// It also ends every proof still being checked (proofStamp.Subscriber).
+func (s *Server) revokePairingTokens(store *state.Store, userID string) error {
+	previous, err := store.RotateSubscriberID()
+	if err != nil {
+		s.logger.Error("failed to rotate subscriber id", "user_id", userID, "error", err.Error())
+		return fmt.Errorf("rotate subscriber id: %w", err)
+	}
+	if previous != "" {
+		s.userMu.Lock()
+		delete(s.subIndex, previous)
+		s.userMu.Unlock()
+	}
+	return nil
 }
 
 // rescanDeviceIndex rebuilds deviceID -> userID across every per-user store.

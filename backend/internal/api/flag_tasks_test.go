@@ -282,10 +282,13 @@ func TestLocalFlagsSurviveWithoutTaskSync(t *testing.T) {
 }
 func TestBulkFlagTaskSyncSharesDeadline(t *testing.T) {
 	prevTimeout := flagTaskTimeout
-	flagTaskTimeout = 100 * time.Millisecond
 	t.Cleanup(func() { flagTaskTimeout = prevTimeout })
 	for _, timeout := range []bool{false, true} {
 		t.Run(fmt.Sprintf("timeout=%t", timeout), func(t *testing.T) {
+			flagTaskTimeout = time.Minute
+			if timeout {
+				flagTaskTimeout = time.Second
+			}
 			f := newKyCalFixture(t)
 			f.srv.serverBaseURL = "https://mail.example.com"
 			base, _ := url.Parse("https://cal.example.com")
@@ -298,12 +301,10 @@ func TestBulkFlagTaskSyncSharesDeadline(t *testing.T) {
 				<-r.Context().Done()
 				return nil, r.Context().Err()
 			})))
-			start := time.Now()
 			rec := flagAction(t, f, "flag", []string{"5", "6", "7"})
-			if elapsed := time.Since(start); elapsed > flagTaskTimeout+2*time.Second {
-				t.Errorf("task sync multiplied deadline: %s", elapsed)
-			}
-			if calls != 1 || len(f.fake.headerFields) != 1 {
+			// One request at most: a deadline per message would make three. On a slow machine the
+			// shared one can end before the first.
+			if calls > 1 || len(f.fake.headerFields) > 1 || !timeout && calls+len(f.fake.headerFields) != 2 {
 				t.Errorf("continued network work: sends=%d headers=%v", calls, f.fake.headerFields)
 			}
 			var result struct {

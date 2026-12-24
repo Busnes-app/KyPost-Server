@@ -72,6 +72,8 @@ var RestoredMeta = map[string]string{
 	"replica_config_fingerprint": "ended", "replica_volume_id": "ended", "sso_epoch": "ended", "session_revocation_seq": "ended",
 	// A pairing token names the subscriber; outside sending waits.
 	"subscriber_id": "renewed", "external_cell_restore_until": "renewed",
+	// When a revocation last renewed it. The new ID and the end of all sessions and agent tokens do the rest.
+	"subscriber_rotated_at": "kept",
 	// What the install is, and settings: later changes to them are lost (RestoreReport.NotCovered).
 	"tenancy_mode": "kept", "staff_org_id": "kept", "storage_layout": "kept", "volume_stores": "kept", "json_migrated_at": "kept", "mail_source": "kept",
 	"encryption_policy": "kept", "masked_address_domains": "kept", "rate_limit_exempt_networks": "kept", "native_delivery_mode": "kept",

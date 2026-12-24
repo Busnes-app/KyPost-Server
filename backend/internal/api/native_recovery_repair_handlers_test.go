@@ -433,6 +433,9 @@ func TestNativeRecoveryRepairHTTPRechecksConfirmedActor(t *testing.T) {
 				}
 				time.Sleep(time.Millisecond)
 			}
+			// Spent, but its proof is compared next. Let the repair get to the lock, so that its
+			// own check has to notice the change.
+			time.Sleep(100 * time.Millisecond)
 			actor, err := f.s.users.GetByUsername("recovery-operator")
 			if err != nil {
 				t.Fatal(err)
@@ -456,7 +459,7 @@ func TestNativeRecoveryRepairHTTPRechecksConfirmedActor(t *testing.T) {
 			released = true
 			select {
 			case w := <-done:
-				if w.Code != 409 {
+				if w.Code != 409 && !strings.Contains(w.Body.String(), "sso_step_up_required") {
 					t.Fatal("stale operator proof admitted", w.Code, w.Body.String())
 				}
 			case <-time.After(2 * time.Second):

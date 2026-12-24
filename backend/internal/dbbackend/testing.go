@@ -169,14 +169,14 @@ func SetURLForTest(t testing.TB, rawURL string) {
 	if !testing.Testing() {
 		panic("dbbackend: test hook called outside a test binary")
 	}
-	swap := func(s *selection) {
+	swap := func(s *selection, own string) {
 		mu.Lock()
 		if catalog != nil {
 			_ = catalog.Close()
 		}
 		var left []*pgxpool.Pool
 		for u, p := range pools {
-			if s.url != "" && u != s.url {
+			if s.url != "" && u != s.url || u == own {
 				left = append(left, p)
 				delete(pools, u)
 				keyHoldSlots.Delete(p)
@@ -190,13 +190,18 @@ func SetURLForTest(t testing.TB, rawURL string) {
 	}
 	mu.Lock()
 	old := selected
+	_, opened := pools[rawURL]
 	mu.Unlock()
 	if old == nil {
 		s := load()
 		old = &s
 	}
-	swap(&selection{url: rawURL})
-	t.Cleanup(func() { swap(old) })
+	swap(&selection{url: rawURL}, "")
+	own := rawURL // the pool this test opens goes with it, also back to SQLite
+	if opened || rawURL == old.url {
+		own = ""
+	}
+	t.Cleanup(func() { swap(old, own) })
 }
 
 // BubblePoolForTest gives a synctest bubble connections of its own. Call it
