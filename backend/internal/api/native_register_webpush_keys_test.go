@@ -14,7 +14,7 @@ import (
 // transport and WebPush key material, and returns the recorder.
 func registerWithKeys(t *testing.T, srv *Server, subscriberID, deviceID, transport, p256dh, auth string) *httptest.ResponseRecorder {
 	t.Helper()
-	token, _, err := srv.mintTestPairing(subscriberID, true, nil)
+	token, _, err := srv.mintTestPairing("", subscriberID, true, nil)
 	if err != nil {
 		t.Fatalf("createPairingToken: %v", err)
 	}

@@ -44,6 +44,9 @@ func (s *Server) handleReviewPairing(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The password was right for u, and checking it may have upgraded the stored hash. The ID and
+	// the mark stay those from before it.
+	proof.Credential = signInVersion(u)
 	if u.MustChangePassword || u.TOTPEnabled || u.PushMFAEnabled {
 		http.Error(w, "review account requires an interactive sign-in", http.StatusForbidden)
 		return
@@ -51,6 +54,6 @@ func (s *Server) handleReviewPairing(w http.ResponseWriter, r *http.Request) {
 	store, subscriberID, ok := s.provenPairingSubscriber(r.Context(), w, u.ID, proof, nil, func() { writeSignInChanged(w) })
 	if ok {
 		// direct: the token goes back to the client that proved the credential itself.
-		s.writePairingResponseWithSSO(w, store, subscriberID, proof, true, nil)
+		s.writePairingResponseWithSSO(w, store, u.ID, subscriberID, proof, true, nil)
 	}
 }
