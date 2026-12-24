@@ -3,7 +3,7 @@ import { APP_NAME } from "../../brand";
 import { HttpError, deleteJSON, getJSON, postJSON, putJSON, toErrorMessage } from "../../api/client";
 
 export type MaskedAddress = { address: string; note: string; state: "active" | "paused" | "deleted"; createdAt: number; expiresAt?: number };
-type State = { plusAddressing: boolean; maskedDomains: string[]; masked: MaskedAddress[]; maskedLimit: number; maskedPerDay: number; maskedOrgPerDay?: number; encryptedOnly?: boolean };
+type State = { plusAddressing: boolean; maskedDomains: string[]; masked: MaskedAddress[]; maskedLimit: number; maskedPerDay: number; maskedOrgPerDay?: number; membersCantMail?: boolean };
 
 const EXPIRY = [
   { value: "", label: "Masked: lasts until you delete it" },
@@ -99,7 +99,7 @@ export function Addresses() {
 
       <h4>Masked addresses</h4>
       <p className="config-muted">A random address that forwards to your inbox, so a shop or newsletter never learns your real one. Replies and new mail you send from it go out as the masked address. Pause one to refuse its mail; delete it when it gets spam. A deleted address is never given to anyone else.</p>
-      {state.encryptedOnly && (state.maskedDomains.length > 0 || current.length > 0) && <p className="notice notice-warning" role="note">People who use {APP_NAME} can&apos;t write to a masked address yet. Everyone else can.</p>}
+      {state.membersCantMail && (state.maskedDomains.length > 0 || current.length > 0) && <p className="notice notice-warning" role="note">People who use {APP_NAME} can&apos;t write to a masked address yet. Everyone else can.</p>}
       {state.maskedDomains.length === 0 ? <p>Your administrator has not set up masked addresses on this server yet.</p> : <>
         <div className="config-actions">
           {state.maskedDomains.length > 1 && <label>

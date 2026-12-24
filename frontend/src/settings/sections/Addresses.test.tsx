@@ -46,8 +46,8 @@ it("creates, pauses and deletes a masked address", async () => {
   expect(window.confirm).toHaveBeenCalledWith(expect.stringMatching(/never given to anyone again/));
 });
 
-it("says who can't write to a masked address, only where the server refuses their mail", async () => {
-  for (const [answer, shown] of [[{ ...base, encryptedOnly: true }, true], [base, false], [{ ...base, encryptedOnly: true, maskedDomains: [], masked: [] }, false]] as const) {
+it("says who can't write to a masked address, on every hosted server", async () => {
+  for (const [answer, shown] of [[{ ...base, membersCantMail: true }, true], [base, false], [{ ...base, membersCantMail: true, maskedDomains: [], masked: [] }, false]] as const) {
     vi.stubGlobal("fetch", vi.fn<typeof fetch>(async () => json(answer)));
     render(<Addresses />);
     await screen.findByText("Masked addresses");
