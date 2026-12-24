@@ -221,6 +221,11 @@ func Fingerprint(totpKeyPath string, getenv func(string) string, keys map[string
 		if name == "SERVER_BASE_URL" && phoneSignIn(getenv) {
 			v += " native_signin"
 		}
+		// The same for the hosted send rule while it is enforced: a replica from before it would
+		// send what the others refuse. Counting alone (report) stays a rolling update.
+		if name == "SERVER_BASE_URL" && getenv("KYPOST_TENANCY") == config.TenancyMulti && trim(getenv(config.InternalEncryptionEnv)) == config.EncryptionEnforce {
+			v += " internal_encryption"
+		}
 		out[name] = sum(name, v)
 	}
 	for name, canon := range MultiShared {
@@ -320,7 +325,7 @@ func mismatch(fields []string) error {
 	}
 	hint := ""
 	if slices.Contains(fields, "SERVER_BASE_URL") {
-		hint = " (SERVER_BASE_URL also records whether phone sign-in is on, by " + config.AndroidAssetLinksEnv + " or " + config.AppleAppIDEnv + ")"
+		hint = " (SERVER_BASE_URL also records whether phone sign-in is on, by " + config.AndroidAssetLinksEnv + " or " + config.AppleAppIDEnv + ", and whether " + config.InternalEncryptionEnv + " is " + config.EncryptionEnforce + ")"
 	}
 	return fmt.Errorf("%w: %s%s. Make them equal on every replica, or after a deliberate change stop every replica and run kypost-server accept-replica-config", ErrConfigMismatch, strings.Join(fields, ", "), hint)
 }

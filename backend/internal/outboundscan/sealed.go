@@ -11,6 +11,9 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 )
 
+// plainDate is a date alone: ParseDate also takes a comment behind it.
+var plainDate = regexp.MustCompile(`^[A-Z][a-z]{2}, [0-9]{1,2} [A-Z][a-z]{2} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} ([+-][0-9]{4}|GMT|UTC)$`)
+
 var messageIDs = regexp.MustCompile(`^<[^<>\s]+>(\s+<[^<>\s]+>)*$`)
 
 // SealedMail reports whether raw is OnlyCiphertext and its envelope says nothing either:
@@ -24,7 +27,7 @@ func SealedMail(raw []byte) bool {
 		return false
 	}
 	h := message.Header
-	if _, err := mail.ParseDate(h.Get("Date")); err != nil || h.Get("Mime-Version") != "1.0" || !slices.Contains(brand.EncryptedMailSubjects(), h.Get("Subject")) {
+	if _, err := mail.ParseDate(h.Get("Date")); err != nil || !plainDate.MatchString(h.Get("Date")) || h.Get("Mime-Version") != "1.0" || !slices.Contains(brand.EncryptedMailSubjects(), h.Get("Subject")) {
 		return false
 	}
 	if from, err := mail.ParseAddressList(h.Get("From")); err != nil || len(from) != 1 || !onlyAddresses(h.Get("From")) {

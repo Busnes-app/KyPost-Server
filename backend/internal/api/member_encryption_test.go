@@ -15,8 +15,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ProtonMail/go-crypto/openpgp/armor"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
@@ -535,7 +538,7 @@ func (fx *ruleFixture) texts(m orgMember, folder string) []string {
 	return out
 }
 
-// states tells for each delivery whether it was tried ("tried"), or its state. The test's
+// states tells for each delivery whether it was tried and may be again ("tried"), or its state. The test's
 // members have no storage and its relay is a closed port, so a delivery that the rule lets
 // go is tried and not accepted.
 func (fx *ruleFixture) states(id string) string {
@@ -544,7 +547,7 @@ func (fx *ruleFixture) states(id string) string {
 	check(fx.orgFixture, err)
 	var out []string
 	for _, st := range statuses {
-		if st.Attempts > 0 {
+		if st.Attempts > 0 && st.State != "failed" {
 			st.State = "tried"
 		}
 		out = append(out, st.State)
@@ -587,10 +590,10 @@ func TestQueuedMailIsCheckedAgain(t *testing.T) {
 		recover(id)
 		recover(id) // a second pass, or a second worker, tells nothing twice
 	}
-	if got := fx.states(alone) + "/" + fx.states(noCopy); got != "quarantined/quarantined" {
+	if got := fx.states(alone) + "/" + fx.states(noCopy); got != "failed/failed" {
 		t.Error(got)
 	}
-	if got := fx.states(mixed); got != "quarantined quarantined tried tried" {
+	if got := fx.states(mixed); got != "failed failed tried tried" {
 		t.Errorf("mixed: %s", got)
 	}
 	if drafts := fx.texts(fx.a, "Drafts"); len(drafts) != 1 || !strings.Contains(drafts[0], "Subject: alone") {
@@ -621,7 +624,7 @@ func TestQueuedMailIsCheckedAgain(t *testing.T) {
 	t.Setenv(config.InternalEncryptionEnv, "enforce")
 	recover(stale)
 	recover(fine)
-	if got := fx.states(stale) + "/" + fx.states(fine); got != "quarantined/tried" || len(fx.texts(fx.a, "Drafts")) != 2 {
+	if got := fx.states(stale) + "/" + fx.states(fine); got != "failed/tried" || len(fx.texts(fx.a, "Drafts")) != 2 {
 		t.Errorf("a former key, the current key: %s", got)
 	}
 	// Automatic replies keep their exception.
@@ -677,11 +680,12 @@ func TestQueuedMailWaitsForUnreadableKeys(t *testing.T) {
 	if got := recover(second, 0); got != "queued tried" { // the test's org is served for less than a day
 		t.Errorf("two people: %s", got)
 	}
-	if got := recover(first, 25*time.Hour) + "/" + recover(second, 25*time.Hour); got != "queued/quarantined tried" {
+	recover(second, 23*time.Hour) // it is tried all the time
+	if got := recover(first, 25*time.Hour) + "/" + recover(second, 25*time.Hour); got != "queued/failed tried" {
 		t.Errorf("a day later: %s", got)
 	}
 	for range 2 {
-		if got := recover(first, 27*time.Hour) + "/" + recover(second, 27*time.Hour); got != "quarantined/quarantined tried" {
+		if got := recover(first, 27*time.Hour) + "/" + recover(second, 27*time.Hour); got != "failed/failed tried" {
 			t.Errorf("past the limit: %s", got)
 		}
 	}
@@ -702,6 +706,17 @@ func TestQueuedMailWaitsForUnreadableKeys(t *testing.T) {
 	if got := fx.texts(fx.b, "INBOX"); len(got) != 0 {
 		t.Errorf("something arrived: %q", got)
 	}
+	// Nothing else that stops a delivery starts the count again.
+	check(fx.orgFixture, settings.Write([]byte("{}")))
+	id = alone()
+	unreadable()
+	recover(id, 24*time.Hour)
+	must1(fx.srv.users.SetPaused(fx.a.ID, true))
+	recover(id, 24*time.Hour+30*time.Minute)
+	must1(fx.srv.users.SetPaused(fx.a.ID, false))
+	if got := recover(id, 25*time.Hour+time.Minute); got != "failed" {
+		t.Errorf("a pause in between: %s", got)
+	}
 	// A worker without the rule sends nothing of a member's.
 	check(fx.orgFixture, settings.Write([]byte("{}")))
 	id = alone()
@@ -712,43 +727,142 @@ func TestQueuedMailWaitsForUnreadableKeys(t *testing.T) {
 	}
 }
 
-// Report counts, and nothing else: the message stays as it was written, and reading the keys
-// doesn't hold it up.
+// What stops all mail decides before the rule: the message waits as it is, and nobody is told
+// that it ended.
+func TestHeldMailIsNotReturned(t *testing.T) {
+	for why, hold := range map[string]func(*ruleFixture) (release func()){
+		"a paused person": func(fx *ruleFixture) func() {
+			must1(fx.srv.users.SetPaused(fx.a.ID, true))
+			return func() { must1(fx.srv.users.SetPaused(fx.a.ID, false)) }
+		},
+		"an organisation that isn't served": func(fx *ruleFixture) func() {
+			setOrg(t, fx.srv.tenancy, fx.a.OrgID, "suspended", true, `{}`)
+			return func() { setOrg(t, fx.srv.tenancy, fx.a.OrgID, "active", true, `{}`) }
+		},
+		"a restored server": func(fx *ruleFixture) func() {
+			hold := vol.OpenDocument(filepath.Join(fx.srv.stateDir, sso.NativeRestoreHoldFile))
+			check(fx.orgFixture, hold.Write([]byte("{}")))
+			return func() { check(fx.orgFixture, hold.Remove()) }
+		},
+	} {
+		t.Run(why, func(t *testing.T) {
+			fx := newRuleFixture(t)
+			b, _ := fx.equip(fx.b)
+			t.Setenv(config.InternalEncryptionEnv, "report")
+			id := fx.queue(fx.head(b, "held")+"\r\nbody\r\n", delivery(fx.readable(b), b))
+			t.Setenv(config.InternalEncryptionEnv, "enforce")
+			release := hold(fx)
+			_ = fx.srv.nativeOutbound().Recover(t.Context(), fx.a.ID, id)
+			release()
+			if got := fx.states(id); got != "queued" || len(fx.texts(fx.a, "INBOX")) != 0 || len(fx.texts(fx.a, "Drafts")) != 0 {
+				t.Errorf("held: %s", got)
+			}
+			_ = fx.srv.nativeOutbound().Recover(t.Context(), fx.a.ID, id)
+			if got := fx.states(id); got != "failed" || len(fx.texts(fx.a, "INBOX")) != 1 || len(fx.texts(fx.a, "Drafts")) != 1 {
+				t.Errorf("released: %s", got)
+			}
+		})
+	}
+}
+
+// Report counts, once for each message, and nothing else: the message stays as it was written,
+// and reading the keys neither holds it up nor piles up.
 func TestReportOnlyCounts(t *testing.T) {
 	fx := newRuleFixture(t)
 	t.Setenv(config.InternalEncryptionEnv, "report")
 	b, bUser := fx.equip(fx.b)
 	named := strings.Replace(fx.sealed(b, bUser.PGPPublicKeyV6), "To: "+b, "To: Team Lunch <"+b+">", 1)
-	send := func() (string, string) {
+	send := func(raw string) (string, string) {
 		t.Helper()
 		fx.logs.take()
 		before := fx.pending()
-		w := fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(b, named)}})
+		w := fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(b, raw)}})
 		job := fx.queued(w, before)
 		if job == nil {
 			t.Fatalf("%d %s", w.Code, w.Body)
 		}
 		return string(job.Deliveries[0].Raw), fx.logs.take()
 	}
-	raw, logs := send()
+	raw, logs := send(named)
 	if want := string(delivery(strings.TrimSpace(named), b).Raw); raw != want {
 		t.Error("changed under report")
 	}
 	if strings.Contains(logs, "member encryption") {
 		t.Errorf("a name in To is counted: %s", logs)
 	}
+	if _, logs := send(fx.readable(b)); strings.Count(logs, "member encryption") != 1 {
+		t.Errorf("one message, one count: %s", logs)
+	}
 	old := encryptionReportWait
 	encryptionReportWait = 50 * time.Millisecond
-	blocked := make(chan struct{})
-	keyReadHook = func(string) { <-blocked }
-	_, logs = send()
+	blocked, reads := make(chan struct{}), atomic.Int32{}
+	keyReadHook = func(string) { reads.Add(1); <-blocked }
+	for range maxEncryptionReports + 2 {
+		if _, logs = send(named); strings.Count(logs, "not_told") != 1 {
+			t.Errorf("a slow reading: %s", logs)
+		}
+	}
+	if n := reads.Load(); n != maxEncryptionReports {
+		t.Errorf("%d readings at once", n)
+	}
 	close(blocked)
 	for fx.srv.encryptionReports.Load() != 0 {
 		time.Sleep(time.Millisecond)
 	}
 	keyReadHook, encryptionReportWait = nil, old
-	if !strings.Contains(logs, "not_told") {
-		t.Errorf("a slow reading: %s", logs)
+	if n := reads.Load(); n != maxEncryptionReports {
+		t.Errorf("%d reads: a reading that was given up went on", n)
+	}
+	if err := fx.srv.recipientKeysHealth(t.Context()); err != nil {
+		t.Errorf("a slow reading is reported as a fault: %v", err)
+	}
+}
+
+// A worker without an api server asks the same rule, and keeps nothing open.
+func TestSendRuleOfAWorker(t *testing.T) {
+	fx := newRuleFixture(t)
+	b, bUser := fx.equip(fx.b)
+	s := fx.srv
+	sealed := SendRule(s.logger, s.users, s.globalStore, s.tenancy, s.configDir, s.stateDir)
+	for name, want := range map[string]struct {
+		raw, to string
+		sealed  bool
+	}{
+		"encrypted":       {fx.sealed(b, bUser.PGPPublicKeyV6), b, true},
+		"readable":        {fx.readable(b), b, false},
+		"no key":          {fx.readable(fx.from), fx.from, false},
+		"somewhere else ": {fx.readable(outsider), outsider, true},
+	} {
+		if ok, err := sealed(t.Context(), delivery(want.raw, want.to)); ok != want.sealed || err != nil {
+			t.Errorf("%s: %v %v", name, ok, err)
+		}
+	}
+	check(fx.orgFixture, vol.OpenDocument(s.userSettingsPath(fx.b.ID)).Write([]byte("maskedAddresses: {")))
+	if ok, err := sealed(t.Context(), delivery(fx.sealed(b, bUser.PGPPublicKeyV6), b)); ok || !errors.Is(err, errMemberKeys) {
+		t.Errorf("unreadable: %v %v", ok, err)
+	}
+}
+
+// Text behind the last packet isn't ciphertext, however well it hides in the armor.
+func TestTextBehindThePacketsIsReadable(t *testing.T) {
+	key := must1(pgpmailtest.GenerateIdentity("b", "b@x.test")).ArmoredPublicKey
+	raw := (&ruleFixture{orgFixture: &orgFixture{t: t}, from: "a@x.test"}).sealed("b@x.test", key)
+	const head, foot = "-----BEGIN PGP MESSAGE-----", "-----END PGP MESSAGE-----"
+	start, end := strings.Index(raw, head)+len(head), strings.Index(raw, foot)
+	block := must1(armor.Decode(strings.NewReader(raw[start-len(head) : end+len(foot)])))
+	packets := must1(io.ReadAll(block.Body))
+	build := func(b []byte) []byte {
+		out := raw[:start] + "\r\n"
+		for line := range slices.Chunk([]byte(base64.StdEncoding.EncodeToString(b)), 64) {
+			out += "\r\n" + string(line)
+		}
+		return []byte(out + "\r\n" + raw[end:])
+	}
+	if _, reason := sealedPackets(build(packets)); reason != "" {
+		t.Fatalf("the message itself: %s", reason)
+	}
+	if _, reason := sealedPackets(build(append(packets, "meet me at noon"...))); reason == "" {
+		t.Error("text behind the packets passes")
 	}
 }
 

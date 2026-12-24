@@ -3,8 +3,9 @@ package sso
 import (
 	"bytes"
 	"context"
-	"errors"
+	"maps"
 	"net/mail"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,10 +15,6 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 )
-
-// returnGateway is the receipt gateway of the notices below: one for each refusal, however
-// often or by how many workers it is tried.
-const returnGateway = "native-return"
 
 // returnReason is why a queued delivery ends without being sent.
 type returnReason int
@@ -36,22 +33,41 @@ const (
 	keysUnreadAtLeast = time.Hour
 )
 
-var keysUnreadSince sync.Map // mailbox/job/sequence -> time.Time
+// unreadKeys are the deliveries whose last reading of keys failed: since when, and when last.
+var unreadKeys = struct {
+	sync.Mutex
+	at map[string][2]time.Time
+}{at: map[string][2]time.Time{}}
 
-// keysOverdue notes whether a delivery's keys could be read just now, and reports whether
-// it has waited for them long enough.
-func (s NativeOutbound) keysOverdue(ctx context.Context, mailboxID, id string, sequence int, unread bool) bool {
-	key := mailboxID + "/" + id + "/" + strconv.Itoa(sequence)
-	if !unread {
-		keysUnreadSince.Delete(key)
-		return false
+func unreadKey(mailboxID, id string, sequence int) string {
+	return mailboxID + "/" + id + "/" + strconv.Itoa(sequence)
+}
+
+// noteKeys keeps the answer of a reading of keys. A delivery not read for a day is forgotten:
+// it ended for another reason.
+func noteKeys(mailboxID, id string, sequence int, failed bool, now time.Time) {
+	unreadKeys.Lock()
+	defer unreadKeys.Unlock()
+	key := unreadKey(mailboxID, id, sequence)
+	if !failed {
+		delete(unreadKeys.at, key)
+		return
 	}
-	now := time.Now()
-	if s.Now != nil {
-		now = s.Now()
+	maps.DeleteFunc(unreadKeys.at, func(_ string, at [2]time.Time) bool { return now.Sub(at[1]) > 24*time.Hour })
+	at, ok := unreadKeys.at[key]
+	if !ok {
+		at[0] = now
 	}
-	since, _ := keysUnreadSince.LoadOrStore(key, now)
-	if now.Sub(since.(time.Time)) < keysUnreadAtLeast {
+	at[1] = now
+	unreadKeys.at[key] = at
+}
+
+// keysOverdue reports whether a delivery whose keys can't be read has waited long enough.
+func (s NativeOutbound) keysOverdue(ctx context.Context, mailboxID, id string, sequence int) bool {
+	unreadKeys.Lock()
+	at, ok := unreadKeys.at[unreadKey(mailboxID, id, sequence)]
+	unreadKeys.Unlock()
+	if !ok || at[1].Sub(at[0]) < keysUnreadAtLeast {
 		return false
 	}
 	box, _, err := s.openStorage(mailboxID)
@@ -60,88 +76,67 @@ func (s NativeOutbound) keysOverdue(ctx context.Context, mailboxID, id string, s
 	}
 	defer box.Close()
 	queued, err := box.OutboundQueuedAt(ctx, id)
-	return err == nil && now.Sub(queued) >= keysUnreadLimit
+	return err == nil && at[1].Sub(queued) >= keysUnreadLimit
 }
 
 // returnUnsealed ends the refused deliveries of a stored message and tells the sender who
-// didn't get it and why. If nobody did or still may, the
-// sender's own copy goes back to Drafts, as a scheduled message does. The deliveries end last:
-// anything that fails before, a full mailbox too, is tried again on the next pass.
+// didn't get it and why (mailbox.Store.ReturnOutbound). Anything that fails is tried again on
+// the next pass, with a new answer of the rule.
 func (s NativeOutbound) returnUnsealed(ctx context.Context, mailboxID, id string, refused map[int]returnReason) error {
+	if err := RequireNativeRestoreReleased(s.StateRoot); err != nil {
+		return err
+	}
 	box, key, err := s.openStorage(mailboxID)
 	if err != nil {
 		return err
 	}
 	defer box.Close()
-	job, statuses, sent, err := box.ReadOutbound(ctx, key, id)
-	if err != nil {
-		return err
-	}
-	waiting := func(st mailbox.OutboundStatus) bool { return st.State == "queued" || st.State == "retryable" }
-	var ended []int
 	missed := map[returnReason][]string{}
-	others := sent > 0 // someone else got the message, or still may
-	for i, st := range statuses {
-		why, ends := refused[st.Sequence]
-		if !ends && !job.Independent {
-			// The rest of a message that isn't sent one by one waits for its first delivery.
-			why, ends = refused[0]
-		}
-		if ends && waiting(st) {
-			ended = append(ended, st.Sequence)
-			missed[why] = append(missed[why], job.Deliveries[i].Recipients...)
-		} else if st.State != "failed" && st.State != "quarantined" {
-			others = true
-		}
-	}
-	if len(ended) == 0 {
-		return nil
-	}
-	receipt := mailbox.Receipt{Gateway: returnGateway, Delivery: id + ":" + strconv.Itoa(ended[0]), Folder: "INBOX",
-		Recipients: []mailbox.Recipient{{Address: job.From, Generation: max(job.FromGeneration, 1)}}}
-	told, err := box.HasReceipt(ctx, receipt.Gateway, receipt.Delivery)
-	if err != nil {
-		return err
-	}
-	if !told {
-		if !others && len(job.Sent) > 0 {
-			if err := box.ReturnDraft(ctx, job.Sent); err != nil {
-				return err
+	err = box.ReturnOutbound(ctx, key, id, slices.Collect(maps.Keys(refused)), func(job mailbox.OutboundJob, ended []int, others, draft bool) []byte {
+		clear(missed)
+		for _, sequence := range ended {
+			why, ok := refused[sequence]
+			if !ok {
+				why = refused[0] // it waited for the first delivery
 			}
+			missed[why] = append(missed[why], job.Deliveries[sequence].Recipients...)
 		}
-		notice := returnNotice(job, missed, others, time.Now())
-		// ErrConflict: another worker's notice, from another second, was first.
-		if _, err := box.Import(ctx, receipt, bytes.NewReader(notice)); err != nil && !errors.Is(err, mailbox.ErrConflict) {
-			return err
-		}
-	}
-	for _, sequence := range ended {
-		err = errors.Join(err, box.QuarantineOutbound(ctx, id, sequence))
-		keysUnreadSince.Delete(mailboxID + "/" + id + "/" + strconv.Itoa(sequence))
+		return returnNotice(job, missed, others, draft, s.now())
+	})
+	if err != nil || s.Logger == nil {
+		return err
 	}
 	for why, recipients := range missed {
-		if s.Logger != nil {
-			s.Logger.Info("queued mail returned to its sender", "correlation_id", id, "reason", map[returnReason]string{returnedUnsealed: "encryption_required", returnedUnread: "keys_unreadable"}[why], "count", strconv.Itoa(len(recipients)))
-		}
+		s.Logger.Info("queued mail returned to its sender", "correlation_id", id, "reason", map[returnReason]string{returnedUnsealed: "encryption_required", returnedUnread: "keys_unreadable"}[why], "count", strconv.Itoa(len(recipients)))
 	}
-	return err
+	return nil
+}
+
+func (s NativeOutbound) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
 }
 
 // returnNotice tells the sender who didn't get the message, and where it is now.
-func returnNotice(job mailbox.OutboundJob, missed map[returnReason][]string, others bool, now time.Time) []byte {
+func returnNotice(job mailbox.OutboundJob, missed map[returnReason][]string, others, draft bool, now time.Time) []byte {
 	when := ""
 	if m, err := mail.ReadMessage(bytes.NewReader(job.Sent)); err == nil {
 		if at, err := m.Header.Date(); err == nil {
 			when = " of " + at.Format("2 January 2006, 15:04 -0700")
 		}
 	}
-	subject, next := "A message wasn't sent", "Nobody got it. It's back in Drafts: open it and send it again. Compose says so if someone can't be written to yet."
+	subject, next := "A message wasn't sent", "Nobody got it. Your mailbox has no copy of it. If it came from your calendar, send it again there."
+	if draft {
+		next = "Nobody got it. It's back in Drafts: open it and send it again. Compose says so if someone can't be written to yet."
+	}
 	if others {
 		subject = "A message didn't go to everyone"
 		next = "This changes nothing for the other recipients. Once one of them has it, your copy is in Sent: open it there to send it to the people above again."
 	}
-	if len(job.Sent) == 0 {
-		next = "Your mailbox has no copy of it. If it came from your calendar, send it again there."
+	if others && len(job.Sent) == 0 {
+		next = "This changes nothing for the other recipients. Your mailbox has no copy of it."
 	}
 	body := "Your message" + when + " was not sent to everyone it was meant for.\r\n\r\n"
 	for why, text := range []string{

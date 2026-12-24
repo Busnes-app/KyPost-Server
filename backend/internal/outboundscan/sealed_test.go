@@ -55,6 +55,7 @@ func TestSealedMail(t *testing.T) {
 		"text in To":            with(to, "To: text\r\n"),
 		"a name in Cc":          with(to, to+"Cc: text <c@x.test>\r\n"),
 		"text as the date":      with(date, "Date: text\r\n"),
+		"text after the zone":   with(date, "Date: Wed, 23 Dec 2026 10:00:00 +0000 (text to read)\r\n"),
 		"no date":               with(date, ""),
 		"another version":       with("MIME-Version: 1.0", "MIME-Version: 1.0 (text)"),
 		"text as threading":     with(to, to+"In-Reply-To: text\r\n"),
