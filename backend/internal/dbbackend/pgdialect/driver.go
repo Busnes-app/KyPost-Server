@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"io"
 	"math"
@@ -96,8 +97,12 @@ var PoolWait = 10 * time.Second
 
 // resetSQL runs as a connection returns to the pool, off the caller's goroutine: it drops
 // every session lock, setting (scope, read-only, lock_timeout), listener, cursor and temp
-// table the borrower left. A connection it fails on is closed, never reused.
-const resetSQL = `SELECT pg_advisory_unlock_all(); RESET ALL; UNLISTEN *; CLOSE ALL; DISCARD TEMP`
+// table the borrower left. RESET ALL goes back to what the server session started with, which
+// behind a pooler is another client's search_path. A connection it fails on is closed, never
+// reused.
+const resetSQL = `SELECT pg_advisory_unlock_all(); RESET ALL; UNLISTEN *; CLOSE ALL; DISCARD TEMP; ` + unscopeSQL
+
+const unscopeSQL = `SELECT set_config('search_path', '""', false)`
 
 // lightResetSQL resets only the two settings scope() sets on a clean standalone
 // read-only borrow that never executed a transaction, write, advisory lock,
@@ -109,6 +114,8 @@ const lightResetSQL = `SELECT set_config('search_path', '""', false), set_config
 // PostgreSQL's per-backend RelCache/CatCache grows unboundedly across per-user
 // schemas (kypost_f_*).
 type connState struct {
+	limited    bool   // limitSession has run
+	limits     string // SQL that sets its values again after RESET ALL
 	cleanMode  atomic.Int32
 	maxSchemas int
 	mu         sync.Mutex
@@ -153,6 +160,14 @@ func NoteConnSchema(c *pgx.Conn, schema string) {
 	}
 }
 
+// NoteSchema is NoteConnSchema for the driver connection of a *sql.Conn (Conn.Raw), whose
+// transaction reads more than one store.
+func NoteSchema(driverConn any, schema string) {
+	if c, ok := driverConn.(*conn); ok && c.inner != nil {
+		NoteConnSchema(c.inner.Conn(), schema)
+	}
+}
+
 // Test-observable reset and retirement counters (pgdialect tests only).
 var lightResetCount, fullResetCount, schemaRetireCount atomic.Int64
 
@@ -170,6 +185,49 @@ type PoolOptions struct {
 // OnConnect, when set, checks every connection a pool opens before its first use; an error
 // closes it and fails the borrow (dbbackend.CheckConnections).
 var OnConnect atomic.Pointer[func(context.Context, *pgx.Conn) error]
+
+// LimitSessions, when set, makes every connection a pool opens hold the timeouts its URL
+// asks for (dbbackend.LimitSessions).
+var LimitSessions atomic.Bool
+
+// ErrLimits is a connection that was closed because it did not take the timeouts.
+var ErrLimits = errors.New("the database or its pooler does not take the session's time limits")
+
+// limitQuery sets each timeout of params that the session lacks or holds longer, or would after
+// RESET ALL (a pooler may put a client's value on a server session that started without it), and
+// returns those it set. A shorter one, from the role or the database, stays.
+//
+// ponytail: a URL's own timeout counts only in Go's notation ("90s", not "90000" or "2min");
+// another one is still sent at connect, as ever, and lost behind PgBouncer.
+func limitQuery(params map[string]string) string {
+	var limits []string
+	for _, name := range []string{"statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout"} {
+		if d, err := time.ParseDuration(params[name]); err == nil && d >= time.Millisecond {
+			limits = append(limits, fmt.Sprintf("('%s', %d)", name, d.Milliseconds()))
+		}
+	}
+	if limits == nil {
+		return ""
+	}
+	// CASE: PostgreSQL may otherwise cast the settings that are not numbers before it joins.
+	return `SELECT pg_catalog.set_config(s.name, CASE WHEN s.setting::bigint BETWEEN 1 AND l.ms THEN s.setting ELSE l.ms::text END, false), s.name FROM (VALUES ` + strings.Join(limits, ", ") + `) AS l(name, ms)
+ JOIN pg_catalog.pg_settings AS s ON s.name = l.name WHERE CASE WHEN s.name = l.name THEN s.setting::bigint NOT BETWEEN 1 AND l.ms OR s.reset_val::bigint NOT BETWEEN 1 AND l.ms END`
+}
+
+// limitSession runs limitQuery and returns the SQL that sets the same values again: RESET ALL
+// goes back to what the server session started with, and PgBouncer started it.
+func limitSession(ctx context.Context, c *pgx.Conn, query string) (again string, err error) {
+	rows, err := c.Query(ctx, query)
+	if err != nil {
+		return "", err
+	}
+	var name, value string
+	_, err = pgx.ForEachRow(rows, []any{&value, &name}, func() error {
+		again += `; SELECT set_config('` + name + `', '` + value + `', false)`
+		return nil
+	})
+	return again, err
+}
 
 // NewPool opens a process's shared pgxpool with bounded warm floor (MinConns),
 // burst ceiling (MaxConns), optional idle burst reclamation (MaxConnIdleTime),
@@ -191,7 +249,14 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 	if minConns > math.MaxInt32 {
 		minConns = math.MaxInt32
 	}
+	limits := limitQuery(cfg.RuntimeParams)
 	cfg.RuntimeParams["search_path"] = Unscoped
+	// Sent also when empty, and set again after RESET ALL, which goes back to what the server
+	// session started with: behind PgBouncer that is another client's name, and
+	// dbbackend.OnlySession tells sessions by it.
+	name := cfg.RuntimeParams["application_name"]
+	cfg.RuntimeParams["application_name"] = name
+	fullReset := resetSQL + `; SELECT set_config('application_name', '` + strings.ReplaceAll(name, "'", "''") + `', false)`
 	pc, err := pgxpool.ParseConfig("")
 	if err != nil {
 		return nil, err
@@ -233,23 +298,41 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 			}
 		}
 		c.TypeMap().RegisterType(&pgtype.Type{Name: "timestamptz", OID: pgtype.TimestamptzOID, Codec: &pgtype.TimestamptzCodec{ScanLocation: time.UTC}})
-		connStates.Store(c, &connState{maxSchemas: maxSchemas})
+		st := &connState{maxSchemas: maxSchemas}
+		if limits != "" && LimitSessions.Load() {
+			if cfg.ConnectTimeout > 0 { // the pool gives this step no deadline
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, cfg.ConnectTimeout)
+				defer cancel()
+			}
+			var err error
+			if st.limits, err = limitSession(ctx, c, limits); err != nil {
+				return fmt.Errorf("%w: %w", ErrLimits, err)
+			}
+			st.limited = true
+		}
+		connStates.Store(c, st)
 		return nil
+	}
+	// One opened before LimitSessions, or while it was being switched on, is closed here and
+	// the borrow takes another.
+	pc.PrepareConn = func(_ context.Context, c *pgx.Conn) (bool, error) {
+		if limits == "" || !LimitSessions.Load() {
+			return true, nil
+		}
+		v, ok := connStates.Load(c)
+		return ok && v.(*connState).limited, nil
 	}
 	pc.BeforeClose = func(c *pgx.Conn) {
 		connStates.Delete(c)
 	}
-	fullReset := resetSQL
-	if name := cfg.RuntimeParams["application_name"]; name != "" {
-		// RESET ALL goes back to the value the server session started with. Behind PgBouncer
-		// that is not this client's name, and dbbackend.OnlySession tells sessions by it.
-		fullReset += `; SELECT set_config('application_name', '` + strings.ReplaceAll(name, "'", "''") + `', false)`
-	}
 	pc.AfterRelease = func(c *pgx.Conn) bool {
 		var mode int32
 		var retire bool
+		sqlText := fullReset
 		if v, ok := connStates.Load(c); ok {
 			st := v.(*connState)
+			sqlText += st.limits
 			mode = st.cleanMode.Swap(0)
 			retire = st.shouldRetire()
 		}
@@ -272,7 +355,6 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		sqlText := fullReset
 		if mode == 1 {
 			sqlText = lightResetSQL
 			lightResetCount.Add(1)

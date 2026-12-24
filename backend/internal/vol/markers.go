@@ -37,7 +37,10 @@ func (d *Document) SyncDir() error {
 // MoveTo atomically publishes a platform marker at its new name. A table move
 // deletes only the source revision the caller checked. Derived ciphertext cannot
 // move this way: its authentication binds its original path and owner.
-func (d *Document) MoveTo(path string) error {
+func (d *Document) MoveTo(ctx context.Context, path string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	to := OpenDocument(path)
 	if d.file != "" && to.file != "" {
 		return os.Rename(d.file, to.file)
@@ -50,7 +53,6 @@ func (d *Document) MoveTo(path string) error {
 	if own, err := owner(to.path); err != nil || own != "" {
 		return ErrPath
 	}
-	ctx := context.Background()
 	tx, err := source.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
