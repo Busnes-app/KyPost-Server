@@ -608,6 +608,7 @@ Every request answers within 14 seconds: past it KyPost answers `503` with `{"co
 | `/api/kydrive/` | 2 min | 3 min |
 | `/api/pgp/pickup` | 2 min | 3 min |
 | `/api/admin/native-recovery/repair` | 10 min | 11 min |
+| `/api/admin/native-recovery/release` | 10 min | 11 min |
 | `/api/admin/native-recovery/` | 2 min | 3 min |
 | `/api/admin/mail-relay` | 1 min | 2 min |
 | `/api/admin/mail-domain` | 1 min | 2 min |

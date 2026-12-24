@@ -236,6 +236,10 @@ func (s *Server) handleNativeRecoveryEvidence(w http.ResponseWriter, r *http.Req
 // no fence, so the operator states the original host can no longer receive.
 const nativeReleaseConfirm = "original-host-decommissioned"
 
+// nativeReleaseTime is for a cell of 10,000 people, with room: the checks read every mailbox
+// and account store once. It ends before the listener's WriteTimeout.
+const nativeReleaseTime = 9 * time.Minute
+
 // handleNativeRecoveryRelease releases a native restore hold (P1-P9 in
 // docs/NATIVE_RESTORE_RELEASE.md). Fences: domain -> settings -> directory ->
 // users -> session, held from the precondition checks through the rename.
@@ -267,7 +271,7 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 			return
 		}
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
+	ctx, cancel := context.WithTimeout(r.Context(), nativeReleaseTime)
 	defer cancel()
 	r = r.WithContext(ctx)
 	// P6 (owner decision Q2): only a password session of an unlinked local

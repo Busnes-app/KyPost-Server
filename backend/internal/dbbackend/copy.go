@@ -758,6 +758,45 @@ func Stores(ctx context.Context) ([]Store, error) {
 	return out, rows.Err()
 }
 
+// EachStore runs read for every live store of kind in one session, with the store's schema first
+// in the search path: opening 10,000 stores one after another takes minutes. read sees a store
+// as it is, since nothing brings its schema up to date here. A store whose read fails is named
+// in the error and doesn't stop the others.
+func EachStore(ctx context.Context, kind string, read func(Store, *sql.Tx) error) error {
+	all, err := Stores(ctx)
+	if err != nil {
+		return err
+	}
+	all = slices.DeleteFunc(all, func(s Store) bool { return s.Kind != kind || s.Pending() })
+	var failed []error
+	for len(all) > 0 {
+		tx, err := Begin(ctx)
+		if err != nil {
+			return errors.Join(append(failed, err)...)
+		}
+		// A transaction keeps a lock on every table it read: 50 stores fit in any lock table.
+		n := 0
+		for n < min(len(all), 50) {
+			s := all[n]
+			n++
+			_, err := tx.ExecContext(ctx, `SET LOCAL search_path TO `+QuoteIdent(s.Schema)+`, public`)
+			if err == nil {
+				err = read(s, tx)
+			}
+			if err != nil {
+				failed = append(failed, fmt.Errorf("%s: %w", s.Path, err))
+				break // the transaction may be over
+			}
+		}
+		all = all[n:]
+		_ = tx.Rollback()
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(failed, err)...)
+		}
+	}
+	return errors.Join(failed...)
+}
+
 // RowCounts counts every table of every catalogued schema in one snapshot, keyed by
 // catalog path then table: the check that a migration or restore committed what it
 // copied, and that a target is empty.

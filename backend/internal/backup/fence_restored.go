@@ -601,21 +601,11 @@ var restoredProbes = map[string][]struct {
 // RestoredLeft names what is still valid from before a restore's qualification at
 // createdAt, read from the data itself: a marker alone does not prove that the fences ran.
 func RestoredLeft(ctx context.Context, createdAt time.Time) ([]string, error) {
-	all, err := dbbackend.Stores(ctx)
-	if err != nil {
-		return nil, err
-	}
-	r := &RestoredDatabase{}
-	for _, s := range all {
-		if !s.Pending() {
-			r.stores = append(r.stores, s)
-		}
-	}
 	args := map[string][]any{"": nil, "text": {createdAt.UTC().Format(time.RFC3339)}, "s": {createdAt.Unix()}, "ms": {createdAt.UnixMilli()}}
 	left := []string{}
 	for _, kind := range slices.Sorted(maps.Keys(restoredProbes)) {
 		counts := make([]int, len(restoredProbes[kind]))
-		if err := r.each(kind, func(_ dbbackend.Store, db *sql.DB) error {
+		if err := dbbackend.EachStore(ctx, kind, func(_ dbbackend.Store, db *sql.Tx) error {
 			for i, p := range restoredProbes[kind] {
 				var n int
 				if err := db.QueryRowContext(ctx, p.query, args[p.unit]...).Scan(&n); err != nil {

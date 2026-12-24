@@ -495,6 +495,9 @@ signature headers.
    says how many updates are still open and names the first 50 people. Wait and get a new
    statement. If an update can't arrive, `confirm` with that `statement` pauses the people of this
    run it names. Somebody who isn't in the run can't be confirmed: their update must arrive.
+   The release first reads every mailbox and account once. With 10,000 people that can take some
+   minutes, and at most nine. If your connection ends before the answer, look at the status: if
+   the server is still held, send the release again.
 
 KyPost does with each person what KyIdentity signed:
 

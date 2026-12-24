@@ -523,7 +523,7 @@ func TestAppFlowWithoutItsStart(t *testing.T) {
 	}
 	pk, now := testKeyringPK(t), time.Now()
 	flow, err := sealNativeFlow(srv.nativeFlowAEAD(), nativeFlowToken{Nonce: "n", CodeChallenge: challenge, KeyringPKHash: sha256Hex(pk),
-		IssuedAt: now.Unix(), ExpiresAt: now.Add(state.NativeFlowTTL).Unix()}, nativeFlowAD(srv.nativeRedirectURI(), srv.ssoStore.Load()))
+		IssuedAt: now.Unix(), ExpiresAt: now.Add(state.NativeFlowTTL).Unix()}, nativeFlowAD(srv.nativeRedirectURI("android"), srv.ssoStore.Load()))
 	if err != nil {
 		t.Fatal(err)
 	}

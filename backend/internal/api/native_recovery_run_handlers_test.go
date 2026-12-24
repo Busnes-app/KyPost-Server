@@ -133,26 +133,45 @@ func newRecoveryCell(t *testing.T, before ...func(*purgeFixture)) *recoveryCell 
 	if err := tenancy.RecordRestoreRead(ctx, px.db, epoch, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if !dbbackend.OnPostgresTest() { // on PostgreSQL the command that writes the marker has its own tests
-		restored, err := srv.ssoLifecycle.NativeRestoreMailboxes(srv.stateDir)
+	restored, err := srv.ssoLifecycle.NativeRestoreMailboxes(srv.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pg, qualified := dbbackend.Postgres(), time.Now()
+	for _, m := range restored {
+		path := filepath.Join(m.Dir, "mailbox", "mailbox.db")
+		if !pg {
+			err = mailbox.RotateRestoredMessageReferences(path, m.Source)
+		} else if db, oerr := dbbackend.Open(path, dbbackend.Options{Kind: mailbox.Kind}); oerr != nil {
+			err = oerr
+		} else {
+			err = errors.Join(mailbox.FenceRestored(ctx, db, m.Source), db.Close())
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, m := range restored {
-			if err := mailbox.RotateRestoredMessageReferences(filepath.Join(m.Dir, "mailbox", "mailbox.db"), m.Source); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := srv.ssoLifecycle.RecordNativeRestoreQualification(srv.stateDir, time.Now().UTC()); err != nil {
+	}
+	if pg {
+		// The release looks for data from before the restore. These tests keep their phones and
+		// sessions, so for them it was long ago; fence-restored-database has its own tests.
+		qualified = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+		if err := srv.users.ClearRestoredCredentials(ctx); err != nil {
 			t.Fatal(err)
 		}
-		all, err := srv.users.List()
-		if err != nil {
-			t.Fatal(err)
+	}
+	if err := srv.ssoLifecycle.RecordNativeRestoreQualification(srv.stateDir, qualified); err != nil {
+		t.Fatal(err)
+	}
+	if pg {
+		err = srv.ssoLifecycle.FenceRestoredTokens()
+	} else {
+		var all []users.User
+		if all, err = srv.users.List(); err == nil {
+			err = srv.ssoLifecycle.FenceRestoredNativeTokens(srv.stateDir, all)
 		}
-		if err := srv.ssoLifecycle.FenceRestoredNativeTokens(srv.stateDir, all); err != nil {
-			t.Fatal(err)
-		}
+	}
+	if err != nil {
+		t.Fatal(err)
 	}
 	kid := &recoverySigner{t: t, issuer: srv.ssoStore.Load().IssuerURL, next: 100, gone: map[string]bool{}, people: map[string]map[string]any{
 		"member-a": orgUser("member-a", orgA, true), "member-a2": orgUser("member-a2", orgA, true), "member-b": orgUser("member-b", orgB, true),
@@ -293,9 +312,6 @@ func TestRecoveryRunReleasesAHostedCell(t *testing.T) {
 
 	release := func(resync bool, open map[string]string) *httptest.ResponseRecorder {
 		return c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, resync, open)})
-	}
-	if dbbackend.OnPostgresTest() {
-		return // the marker of the restore command is missing here
 	}
 	c.want(c.call("release", map[string]any{}), http.StatusConflict, "not a signed statement")
 	c.want(release(false, nil), http.StatusConflict, "has not queued the resync")
@@ -507,10 +523,8 @@ func testRecoveryRunTellsPhones(t *testing.T, removed bool) {
 	if st := c.status(); st.RepairedAt == nil || len(st.Failed) != 0 {
 		t.Fatalf("%+v", st)
 	}
-	if !dbbackend.OnPostgresTest() { // the marker of the restore command is missing there
-		if w := c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, false, nil)}); strings.Contains(w.Body.String(), "changed since") {
-			t.Fatal(w.Body)
-		}
+	if w := c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, false, nil)}); strings.Contains(w.Body.String(), "changed since") {
+		t.Fatal(w.Body)
 	}
 	if removed {
 		for i := range cases {
@@ -646,6 +660,9 @@ func TestRecoveryRunAtScale(t *testing.T) {
 	}
 	c := newRecoveryCell(t, func(px *purgeFixture) {
 		for i := range people { // one after the other: they share one lock
+			if i%1000 == 999 {
+				t.Logf("%d people after %.0f s", i, time.Since(at).Seconds())
+			}
 			sub := name(i)
 			if w := deliver(func() *httptest.ResponseRecorder {
 				return postDirectory(t, px.srv, testSyncKey, "user.updated", "seed-"+sub, 1, orgUser(sub, orgA, i < mailboxes))
@@ -698,13 +715,6 @@ func TestRecoveryRunAtScale(t *testing.T) {
 	}
 	step("the updates of the resync", people)
 	w := c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, true, nil)})
-	if dbbackend.OnPostgresTest() {
-		c.want(w, http.StatusConflict, "P3")
-		if strings.Contains(w.Body.String(), "P1") || strings.Contains(w.Body.String(), "P2") {
-			t.Fatal(w.Body)
-		}
-	} else {
-		c.want(w, 200, `"released":true`)
-	}
+	c.want(w, 200, `"released":true`)
 	step("release", people)
 }
