@@ -212,7 +212,7 @@ Filter Rules (the caller's own rules):
 - `PUT|DELETE /api/rules/{id}`
 - `POST /api/rules/reorder`
 - `GET|PUT /api/rules/{id}/sieve` (view and edit the raw Sieve script; only `redirect :copy` to a verified, owned address is accepted)
-- `POST /api/rules/run` (runs local actions on demand; `arrivalOnly` counts matching messages whose redirect was skipped; when a rule reads the body, a message whose body is gone for good is left out)
+- `POST /api/rules/run` (runs local actions on demand; `arrivalOnly` counts matching messages whose redirect was skipped; when a rule reads the body, a message whose body is gone for good is left out; conditions on what encryption hides, or on a message that can't be read, match nothing, also under `not`)
 
 PGP:
 

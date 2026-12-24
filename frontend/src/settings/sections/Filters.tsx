@@ -360,6 +360,7 @@ export function Filters() {
     <>
       <header className="security-header">
         <p>Automatically tag, move, or act on incoming mail — rules run on every new message and can also be run on demand against existing mail.</p>
+        <p>Rules about the subject or text can't look into encrypted mail, so they leave it alone; rules about the sender, recipients or labels still work.</p>
         <button type="button" className="contacts-action" onClick={() => setHelpOpen(true)}>
           How to write rules
         </button>

@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -750,7 +752,7 @@ func TestRulesRun_UnfetchedHeadersAreUnknownNotAbsent(t *testing.T) {
 			{MessageID: "1", UID: 1, Sender: "a@example.com", Subject: "s1"},
 			{MessageID: "2", UID: 2, Sender: "b@example.com", Subject: "s2"},
 		},
-		nil,
+		map[int]string{1: "readable", 2: "readable"},
 	)
 	fake.headerLines = map[int][]string{1: {}} // UID 2 not fetched
 	store, err := srv.userRulesStore(userID)
@@ -789,7 +791,7 @@ func TestRulesRun_UnfetchedHeadersUnknownThroughNegatedGroup(t *testing.T) {
 			{MessageID: "1", UID: 1, Sender: "a@example.com", Subject: "s1"},
 			{MessageID: "2", UID: 2, Sender: "b@example.com", Subject: "s2"},
 		},
-		nil,
+		map[int]string{1: "readable", 2: "readable"},
 	)
 	fake.headerLines = map[int][]string{1: {}} // UID 2 not fetched
 	store, err := srv.userRulesStore(userID)
@@ -901,5 +903,57 @@ func TestRulesRun_MalformedJSONReturns400(t *testing.T) {
 	srv.routes().ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for malformed JSON, got %d, body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// A rule about the subject or text leaves encrypted mail alone, and so does one about a message
+// nobody can read; rules about the sender still work, and read no message for it.
+func TestRulesRun_EncryptedMail(t *testing.T) {
+	const placeholder = "[Encrypted]"
+	not := func(field string) rules.MatchGroup {
+		return rules.MatchGroup{Op: "allof", Conditions: []rules.Condition{{Field: field, Comparator: "contains", Value: "invoice", Negate: true}}}
+	}
+	for name, tc := range map[string]struct {
+		match rules.MatchGroup
+		want  []string
+		reads int
+	}{
+		"not subject": {not("subject"), []string{"delete:1:INBOX"}, 5},
+		"not body":    {not("body"), []string{"delete:1:INBOX"}, 1},
+		"not header":  {rules.MatchGroup{Conditions: []rules.Condition{{Field: "header", Header: "List-Id", Comparator: "exists", Negate: true}}}, []string{"delete:1:INBOX"}, 5},
+		"not sender":  {not("from"), []string{"delete:1:INBOX", "delete:2:INBOX", "delete:3:INBOX", "delete:4:INBOX", "delete:5:INBOX"}, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var list []imapadapter.Overview
+			lines := map[int][]string{}
+			for uid := 1; uid <= 5; uid++ {
+				list = append(list, imapadapter.Overview{MessageID: strconv.Itoa(uid), UID: uid, Sender: "a@example.com", Subject: placeholder})
+				lines[uid] = []string{}
+			}
+			// 1 is readable, 2 and 3 are encrypted as each mail source says so, 4 wasn't read, 5 is lost.
+			srv, fake, userID := setupRulesRunTest(t, list, map[int]string{1: "text", 2: "", 3: ""})
+			fake.headerLines = lines
+			fake.bodyPGPEncrypted = map[int]bool{2: true}
+			fake.bodyPGPEncryptedPayload = map[int]string{3: "-----BEGIN PGP MESSAGE-----"}
+			fake.bodyUnavailable, fake.bodyLost = map[int]bool{5: true}, map[int]bool{5: true}
+			store, err := srv.userRulesStore(userID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.Upsert(rules.Rule{Name: name, Enabled: true, Match: tc.match, Actions: []rules.Action{{Type: "delete"}}}); err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/api/rules/run", strings.NewReader(`{"mailbox":"INBOX"}`))
+			authRequest(srv, req)
+			rec := httptest.NewRecorder()
+			srv.routes().ServeHTTP(rec, req)
+			var result rulesRunResult
+			if err := json.Unmarshal(rec.Body.Bytes(), &result); rec.Code != http.StatusOK || err != nil || result.Matched != len(tc.want) || result.Failed != 0 {
+				t.Fatalf("%d %s", rec.Code, rec.Body)
+			}
+			if !slices.Equal(fake.inboxActions, tc.want) || fake.bodiesCalls != tc.reads {
+				t.Fatalf("did %v with %d reads, want %v with %d", fake.inboxActions, fake.bodiesCalls, tc.want, tc.reads)
+			}
+		})
 	}
 }

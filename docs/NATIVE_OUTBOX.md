@@ -269,6 +269,7 @@ path, so a send mixing both still needs the relay and fails closed without it.
 - The recipient side re-checks a fresh domain proof, directory, active mailbox,
   recipient org receiving status, cell membership and the org storage pool
   (`tenancy.Gate.ReceiveLocal`), the mailbox quota, incoming PGP sealing and
-  sender blocks. Refusals are bounded SMTP-equivalent codes: 4xx retries, 5xx ends.
+  sender blocks (`MailBlockScopes`, as for mail from outside: a shared mailbox has only its
+  organisation's). Refusals are bounded SMTP-equivalent codes: 4xx retries, 5xx ends.
 - Replays are idempotent through the `native-local` receipt gateway
   (`<outbox id>:<sequence>`), checked before the pool is charged.
