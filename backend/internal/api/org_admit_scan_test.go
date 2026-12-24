@@ -75,6 +75,8 @@ var orgAdmitExempt = map[string]string{
 	"handleNativePairingStatus":        orgExemptAuthN + " (the pending device's own secret)",
 	"handlePGPQRKey":                   orgExemptSigned + " (the QR pairing token's subject)",
 	"handleKyPulseConfirm":             orgExemptSigned + " (the confirmation link's account)",
+	"handleKyPulseConfirmPage":         orgExemptSigned + " (the confirmation link's account; only whether it is on hold)",
+	"pickupOnHold":                     orgExemptSigned + " (the sender of the link's record; only whether they are on hold)",
 	// The caller's own account, reached in a way the scan does not follow.
 	"handlePGPIdentityClient": "u is the record SetPGPIdentityClientProtected returns for ac.UserID",
 	"handleImportUpload":      "g is an import grant importGrantOf admits only for ac.UserID",

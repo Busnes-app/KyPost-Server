@@ -70,6 +70,10 @@ func (s *Server) handlePGPQRKey(w http.ResponseWriter, r *http.Request) {
 			writeTryLater(w)
 			return
 		}
+		if s.onHold(r.Context(), u) { // the token stays unused here too
+			http.Error(w, "This code can't be used at the moment. Try again later.", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	// Single use. A two-minute window is not a substitute for it: the token
 	// travels in a URL and in a QR code on a screen, so anyone who photographs

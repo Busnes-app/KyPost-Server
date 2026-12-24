@@ -18,6 +18,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 // pickupLinkTTL is how long a pickup link stays valid if never viewed —
@@ -41,6 +42,10 @@ func (s *Server) handlePickup(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.validatePairingToken(id, token, pairingPurposePickupLink, time.Now()); err != nil {
 		http.Error(w, "this link is invalid or has expired", http.StatusForbidden)
+		return
+	}
+
+	if s.pickupOnHold(w, r, id) {
 		return
 	}
 
@@ -77,6 +82,26 @@ func (s *Server) handlePickup(w http.ResponseWriter, r *http.Request) {
 	s.serveServerSealedLandingPage(w, id, token)
 }
 
+// pickupOnHold answers a link whose sender is on hold (onHold), before anything consumes the
+// record: the link stays unused and keeps its own end date. The reader is an outsider, so
+// neither the organisation nor the reason is named. A record that is gone is left to the caller.
+func (s *Server) pickupOnHold(w http.ResponseWriter, r *http.Request, id string) bool {
+	sender, err := s.pickupStore.Sender(id)
+	if errors.Is(err, pgpmail.ErrPickupNotFound) {
+		return false
+	}
+	if err == nil {
+		var u users.User
+		u, err = s.users.Get(sender)
+		if err == nil && !s.onHold(r.Context(), u) || errors.Is(err, users.ErrNotFound) && !s.multiTenant() {
+			return false
+		}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	http.Error(w, "This message can't be opened at the moment. Try again later.", http.StatusServiceUnavailable)
+	return true
+}
+
 // handlePickupOpen consumes a server-sealed pickup record and renders it.
 //
 // POST /pickup/{id}/open?t=<token>
@@ -103,6 +128,9 @@ func (s *Server) handlePickupOpen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.pickupOnHold(w, r, id) {
+		return
+	}
 	subject, body, mode, err := s.pickupStore.View(id)
 	if err != nil {
 		http.Error(w, "this message has already been viewed or has expired", http.StatusGone)

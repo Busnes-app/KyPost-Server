@@ -104,7 +104,7 @@ Runtime:
 - `GET /api/setup` (reports whether the initial admin setup completed)
 - `GET /api/server/version` (the running version and whether a newer release exists)
 - `GET /api/ollama/version` (the classifier runtime's version)
-- `GET /pickup/{id}?t=<token>` (single-use mobile pickup link), plus `POST /pickup/{id}/open` and `POST /pickup/{id}/blob` for a client-sealed pickup
+- `GET /pickup/{id}?t=<token>` (single-use mobile pickup link), plus `POST /pickup/{id}/open` and `POST /pickup/{id}/blob` for a client-sealed pickup; all answer `503` and leave the link unused while its sender's organisation is not active or the app is turned off for the sender
 
 Config and data:
 
