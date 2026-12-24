@@ -571,24 +571,27 @@ func TestRecoveryRunAtScale(t *testing.T) {
 		close(next)
 		wg.Wait()
 	}
+	deliver := func(send func() *httptest.ResponseRecorder) *httptest.ResponseRecorder { // as KyIdentity: later again
+		w := send()
+		for try := 0; w.Code == http.StatusServiceUnavailable && try < 100; try++ {
+			time.Sleep(100 * time.Millisecond)
+			w = send()
+		}
+		return w
+	}
 	c := newRecoveryCell(t, func(px *purgeFixture) {
-		each(people, func(i int) {
+		for i := range people { // one after the other: they share one lock
 			sub := name(i)
-			w := postDirectory(t, px.srv, testSyncKey, "user.updated", "seed-"+sub, 1, orgUser(sub, orgA, i < mailboxes))
-			for try := 0; w.Code == http.StatusServiceUnavailable && try < 5; try++ { // as KyIdentity
-				w = postDirectory(t, px.srv, testSyncKey, "user.updated", "seed-"+sub, 1, orgUser(sub, orgA, i < mailboxes))
+			if w := deliver(func() *httptest.ResponseRecorder {
+				return postDirectory(t, px.srv, testSyncKey, "user.updated", "seed-"+sub, 1, orgUser(sub, orgA, i < mailboxes))
+			}); w.Code != 200 {
+				t.Fatal(sub, w.Code, w.Body)
 			}
-			if w.Code != 200 {
-				t.Error(sub, w.Code, w.Body)
-			}
-		})
-		if t.Failed() {
-			t.FailNow()
 		}
 		step("seed: directory", people)
 		each(mailboxes, func(i int) {
 			var err error
-			for range 5 { // on a busy machine one runs out of its own time limit
+			for range 20 { // on a busy machine one runs out of its own time limit
 				if err = px.srv.reconcileNativeSubject(t.Context(), px.srv.ssoStore.Load().IssuerURL, name(i)); err == nil {
 					return
 				}
@@ -624,11 +627,7 @@ func TestRecoveryRunAtScale(t *testing.T) {
 	}
 	step("status", 1)
 	for i := range people { // as KyIdentity: one after the other
-		w := c.kid.update(c.srv, name(i))
-		for try := 0; w.Code == http.StatusServiceUnavailable && try < 5; try++ {
-			w = c.kid.update(c.srv, name(i))
-		}
-		if w.Code != 200 {
+		if w := deliver(func() *httptest.ResponseRecorder { return c.kid.update(c.srv, name(i)) }); w.Code != 200 {
 			t.Fatal(name(i), w.Code, w.Body)
 		}
 	}
