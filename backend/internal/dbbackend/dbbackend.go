@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,8 +32,9 @@ const (
 	EnvURLFile = "KYPOST_DATABASE_URL_FILE"
 	// EnvTestURL puts a test binary's stores on Postgres; it is ignored outside tests.
 	EnvTestURL = "KYPOST_TEST_DATABASE_URL"
-	// EnvTestSkipStaleSweep skips the startup stale-schema sweep in child test helpers
-	// whose parent process already swept and still owns the run's schemas; ignored outside tests.
+	// EnvTestSkipStaleSweep skips the startup stale-schema sweep of the databases at these URLs
+	// ("1": of any). A test binary adds each one it swept, for its child processes, which would
+	// otherwise first drop what its earlier tests left; ignored outside tests.
 	EnvTestSkipStaleSweep = "KYPOST_TEST_SKIP_STALE_SWEEP"
 )
 
@@ -183,11 +185,14 @@ func root(ctx context.Context) (*sql.DB, error) {
 	} else if _, err := catalog.ExecContext(ctx, catalogDDL); err != nil {
 		return nil, fmt.Errorf("creating the store catalog on %s: %w", where, scrub(err, s.url))
 	}
-	if testHook() && !inspecting.Load() && os.Getenv(EnvTestSkipStaleSweep) == "" && !sweptURLs[s.url] {
+	if skip := strings.Fields(os.Getenv(EnvTestSkipStaleSweep)); testHook() && !inspecting.Load() && !slices.Contains(skip, "1") && !slices.Contains(skip, s.url) && !sweptURLs[s.url] {
 		if err := dropStaleTestSchemas(ctx, catalog); err != nil {
 			return nil, err
 		}
 		sweptURLs[s.url] = true
+		if err := os.Setenv(EnvTestSkipStaleSweep, strings.Join(append(skip, s.url), " ")); err != nil {
+			return nil, err
+		}
 	}
 	ready = true
 	slog.Info("database: Postgres", "action", "connect", "target", where)
