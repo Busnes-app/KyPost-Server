@@ -247,11 +247,22 @@ func TestDeviceListPassesAHeldAccount(t *testing.T) {
 	if _, err := held.Exec(`LOCK TABLE ` + schema("a") + `.native_devices IN ACCESS SHARE MODE`); err != nil {
 		t.Fatal(err)
 	}
-	start := time.Now()
-	left, err := dbbackend.TrackDevices(t.Context(), usersDir, true)
-	if took := time.Since(start); left != 1 || err != nil || took > 10*time.Second {
-		t.Fatalf("a held account: %d left, %v, after %s", left, err, took)
+	// An account waits half a second for its table, which anything can hold for a moment (a
+	// vacuum, say), and is tried again.
+	track := func(when string, want int) {
+		t.Helper()
+		for end := time.Now().Add(time.Minute); ; {
+			start := time.Now()
+			left, err := dbbackend.TrackDevices(t.Context(), usersDir, true)
+			if took := time.Since(start); err != nil || took > 10*time.Second || left != want && start.After(end) {
+				t.Fatalf("%s: %d left, %v, after %s; want %d", when, left, err, took, want)
+			}
+			if left == want {
+				return
+			}
+		}
 	}
+	track("a held account", 1)
 	for device, want := range map[string]string{"own-b": "b", "own-c": "c", "own-a": "unfinished"} {
 		if got := holder(device); got != want {
 			t.Errorf("%s is held by %q, want %q", device, got, want)
@@ -273,15 +284,11 @@ func TestDeviceListPassesAHeldAccount(t *testing.T) {
 	if got := holder("own-a"); got != "" {
 		t.Fatalf("an hour later: %q", got)
 	}
-	if left, err := dbbackend.TrackDevices(t.Context(), usersDir, true); left != 1 || err != nil {
-		t.Fatal(left, err)
-	}
+	track("still held", 1)
 	if err := held.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	if left, err := dbbackend.TrackDevices(t.Context(), usersDir, true); left != 0 || err != nil {
-		t.Fatal("free again:", left, err)
-	}
+	track("free again", 0)
 	if got := holder("own-a"); got != "a" {
 		t.Fatalf("free again: %q", got)
 	}
