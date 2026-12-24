@@ -45,6 +45,10 @@ github.com/Busnes-app/kypost-server/backend/internal/mailmsg.SetRelayTransportFo
 # (BackupForTest), close its connections (ResetPoolsForTest),
 # read the catalog, drop one database, and skip by backend. They reach
 # dbbackend's unexported selection; the mutating ones panic outside a test binary.
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.CutCommitForTest
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect.MarkFreshForTest
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.InterruptCommitForTest
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.commitRelay
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.SetURLForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.ReloadForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.FreshDatabaseForTest
