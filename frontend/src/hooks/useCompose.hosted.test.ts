@@ -39,6 +39,7 @@ vi.mock("../api/pgp", () => ({
   resolveRecipientKeys: (addresses: string[]) => resolveRecipientKeys(addresses),
   sendClientEncryptedMail: (req: Sent) => sendClientEncryptedMail(req)
 }));
+vi.mock("../brand", async (original) => ({ ...await original<object>(), HOSTED_MAIL_DOMAIN: "service.test" }));
 vi.mock("../api/sendas", () => ({ listSendAsAliases: async () => [] }));
 vi.mock("../api/signatures", () => ({ getSignatures: async () => { throw new Error("none"); } }));
 vi.mock("../api/scheduled", () => ({ getSendDelay: async () => 0, cancelScheduled: vi.fn() }));
@@ -105,9 +106,9 @@ async function compose({ to = [] as string[], cc = [] as string[], bcc = [] as s
 const sent = () => sendClientEncryptedMail.mock.calls[0][0];
 
 describe("hosted compose", () => {
-  it("tells the lookup the domains of the person's own addresses", async () => {
+  it("tells the lookup the service's domain and those of the person's own addresses", async () => {
     await compose({ to: ["bob@example.com"] });
-    expect(ownDomains).toEqual(["example.com"]);
+    expect(ownDomains).toEqual(["service.test", "example.com"]);
   });
 
   it("encrypts without being asked, and has no switch for it", async () => {

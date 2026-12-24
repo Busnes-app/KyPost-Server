@@ -1386,7 +1386,9 @@ Self-hosted servers have no such rule.
   replaced since. What the rule no longer allows isn't sent. The sender gets a notice in the
   Inbox naming exactly who didn't get it, and where the message is: back in Drafts if nobody got
   it, else in Sent. Deliveries to others go on. While a recipient's key can't be read, that
-  delivery waits and is tried again. A worker without the check holds all mail of organisations.
+  delivery waits and is tried again. A day after the message was queued it ends the same way,
+  once the keys have been unreadable for an hour at least; the notice then says that the keys
+  couldn't be read, not that there are none. A worker without the check holds all mail of organisations.
 - **Scheduled mail** is checked when it is accepted and when it is due; if the rule refuses it
   by then, it goes back to Drafts.
 - **Unknown is not "no key":** a state that can't be read answers `503`, and nothing is sent.
@@ -1781,11 +1783,12 @@ hasn't named yet, Send stops once and names them.
   turns this on. A server that only counts (`KYPOST_INTERNAL_ENCRYPTION=report`) doesn't
   send it, and such an address is then treated like an outside one. The reason isn't
   known: setup not finished, a masked address and no such address look alike.
-- **Nobody on the person's own mail domains gets a readable copy,** whatever the server answers
+- **Nobody on the hosted service's mail domain (`HOSTED_MAIL_DOMAIN`, set by the Krotri build) or
+  on the person's own mail domains gets a readable copy,** whatever the server answers
   (`resolveHostedRecipients`, `ownDomains`): neither `hosted: false` nor a missing `encryptedOnly`
   changes that. Without a usable key such an address can't be sent to, also while the server
   only counts. Nothing is remembered in the browser, so it can be written to as soon as it has
-  a key. The domains are those of the account's own addresses.
+  a key. Domains match exactly. Staging's domain is covered by the account's own addresses.
 - **Unknown is not "no key":** if a lookup fails or leaves someone out, nothing is sent.
 - **Copies:** one encrypted copy for To and Cc per key type, one for each Bcc; one readable
   copy for To and Cc, one for each Bcc. All go in one `/api/mail/send-pgp` request. Each

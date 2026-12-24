@@ -61,7 +61,7 @@ import {
   type DraftInput
 } from "../app/draftAutosave";
 import { useComposeDrive } from "./useComposeDrive";
-import { APP_NAME, DRIVE_NAME } from "../brand";
+import { APP_NAME, DRIVE_NAME, HOSTED_MAIL_DOMAIN } from "../brand";
 
 // loadQuill pulls the editor and its theme CSS in one chunk. The module is
 // cached after the first call, so reopening compose costs nothing.
@@ -855,10 +855,10 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     };
   }, [pgpDiscoverySettings, composeEncrypt, composeEncryptOverridden, composeSending, composeSavingDraft, lookedUp]);
 
-  /** The hosted lookup, with the domains the person's own addresses are on. */
+  /** The hosted lookup, with the domains that are surely on this server: the hosted service's and those of the person's own addresses. */
   function hostedKeys(addresses: string[], sign: boolean) {
     const own = [accountAddress(), ...mailboxes.flatMap((m) => m.addresses)].filter(Boolean);
-    return resolveHostedRecipients(addresses, sign, [...new Set(own.map(mailDomain))]);
+    return resolveHostedRecipients(addresses, sign, [...new Set([HOSTED_MAIL_DOMAIN, ...own.map(mailDomain)].filter(Boolean))]);
   }
   const hostedKeysNow = useEffectEvent(hostedKeys);
 

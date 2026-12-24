@@ -860,6 +860,12 @@ func (s *Store) prepareSent(ctx context.Context, master []byte, id string) (*rea
 	return &readySent{plain: sha256.Sum256(job.Sent), raw: raw, stored: stored, sealed: sealed, pending: pending, held: held, releaseKey: releaseKey}, nil
 }
 
+// OutboundQueuedAt is when job id was queued.
+func (s *Store) OutboundQueuedAt(ctx context.Context, id string) (time.Time, error) {
+	_, _, created, err := s.sentHeld(ctx, id)
+	return time.Unix(created, 0), err
+}
+
 // sentHeld is what job id holds for its Sent copy, what the mailbox uses, and when the
 // job was queued (Unix seconds).
 func (s *Store) sentHeld(ctx context.Context, id string) (held, used, created int64, err error) {
