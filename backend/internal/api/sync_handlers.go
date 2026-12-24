@@ -188,23 +188,26 @@ func (e *syncFailure) Unwrap() error { return e.cause }
 // 409, because the sender counts 409 on user.created as success.
 func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	answerWithin(http.HandlerFunc(s.receiveDirectoryEvent), syncAnswerTime, writeSyncBusy).ServeHTTP(w, r)
+	answerWithin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), syncWorkTime)
+		defer cancel()
+		r = r.WithContext(ctx)
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxSyncEventBytes+1))
+		if err != nil || len(body) > maxSyncEventBytes {
+			http.Error(w, "failed to read body", http.StatusBadRequest)
+			return
+		}
+		event, settings, ok := s.verifySyncEvent(r, body)
+		if !ok {
+			http.Error(w, "unauthorized sync request", http.StatusUnauthorized)
+			return
+		}
+		s.receiveDirectoryEvent(w, r, body, event, settings)
+	}), syncAnswerTime, writeSyncBusy).ServeHTTP(w, r)
 }
 
-func (s *Server) receiveDirectoryEvent(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), syncWorkTime)
-	defer cancel()
-	r = r.WithContext(ctx)
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxSyncEventBytes+1))
-	if err != nil || len(body) > maxSyncEventBytes {
-		http.Error(w, "failed to read body", http.StatusBadRequest)
-		return
-	}
-	event, settings, ok := s.verifySyncEvent(r, body)
-	if !ok {
-		http.Error(w, "unauthorized sync request", http.StatusUnauthorized)
-		return
-	}
+// receiveDirectoryEvent applies an event whose signature handleSyncWebhook has checked.
+func (s *Server) receiveDirectoryEvent(w http.ResponseWriter, r *http.Request, body []byte, event syncauth.Event, settings sso.SSOSettings) {
 	if settings.IssuerURL == "" {
 		http.Error(w, "Single Sign-On issuer is not configured", http.StatusServiceUnavailable)
 		return
