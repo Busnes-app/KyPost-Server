@@ -5,10 +5,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -177,17 +175,6 @@ func TestNativePlatformsDoNotMix(t *testing.T) {
 		}
 	}
 
-	// A flow an older replica stored is Android's. An iPhone request neither uses nor spends it.
-	global := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))
-	verifier, challenge, _ := sso.GeneratePKCE()
-	pk, legacy := testKeyringPK(t), strings.Repeat("ab", 32)
-	if _, err := global.Exec(`INSERT INTO sso_native_flows(state, nonce, code_challenge, keyring_pk_hash, redirect_uri, prefix_leaf, prefix_mid, prefix_agg, created_at, expires_at)
-		VALUES(?, 'n', ?, ?, ?, '', '', '', ?, ?)`, legacy, challenge, sha256Hex(pk), srv.nativeRedirectURI("android"), time.Now().Unix(), time.Now().Add(state.NativeFlowTTL).Unix()); err != nil {
-		t.Fatal(err)
-	}
-	if r := exchange("ios", "c", legacy, verifier, pk); r.Code != http.StatusNotFound || nativeErrorCode(r) != "flow_not_found" || countRows(t, global, "sso_native_flows") != 1 {
-		t.Errorf("stored Android flow on an iPhone: %d %s", r.Code, r.Body)
-	}
 	store, err := srv.userStore(u.ID)
 	if err != nil {
 		t.Fatal(err)

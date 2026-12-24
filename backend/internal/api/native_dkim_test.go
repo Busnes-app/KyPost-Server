@@ -462,8 +462,9 @@ func (f *dkimFixture) grantStepUp(method, path string, body []byte) string {
 	h.Write([]byte(method + "\x00" + path + "\x00application/json\x00"))
 	h.Write(body)
 	id := "dkim-grant-" + hex.EncodeToString(h.Sum(nil))[:16]
+	proof := testSessionProof(f.s, f.token)
 	f.s.stepUpMu.Lock()
-	f.s.stepUps[id] = ssoStepUp{Session: sessionHash(f.token), Action: hex.EncodeToString(h.Sum(nil)), Created: time.Now(), Expires: time.Now().Add(time.Minute), Started: true, Verified: true}
+	f.s.stepUps[id] = ssoStepUp{Session: sessionHash(f.token), Action: hex.EncodeToString(h.Sum(nil)), Created: time.Now(), Expires: time.Now().Add(time.Minute), Started: true, Verified: true, Proof: proof}
 	f.s.stepUpMu.Unlock()
 	return id
 }

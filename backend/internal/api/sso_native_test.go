@@ -616,14 +616,15 @@ func TestNativeStartStoresNothing(t *testing.T) {
 	if after := tableRowCounts(t, globalDB); fmt.Sprint(after) != fmt.Sprint(before) {
 		t.Fatalf("starts changed stored rows:\nbefore %v\nafter  %v", before, after)
 	}
-	// The sealed state holds only the flow fields, never the caller's address.
+	// The sealed state holds only the flow fields, never the caller's address. The revocation
+	// mark ("r") is left out while it is 0.
 	raw, _ := base64.RawURLEncoding.DecodeString(last.State)
 	plain, err := srv.nativeFlowAEAD().Open(nil, nil, raw, nativeFlowAD(srv.nativeRedirectURI("android"), srv.ssoStore.Load()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	var fields map[string]any
-	if err := json.Unmarshal(plain, &fields); err != nil || len(fields) != 5 || strings.Contains(string(plain), "2001:db8") {
+	if err := json.Unmarshal(plain, &fields); err != nil || len(fields) != 6 || fields["s"] == nil || strings.Contains(string(plain), "2001:db8") {
 		t.Fatalf("sealed state = %s (%v)", plain, err)
 	}
 
@@ -714,7 +715,7 @@ func TestNativeSealedFlowRefusals(t *testing.T) {
 	seal := func(aead cipher.AEAD, ad []byte, issued time.Time, life time.Duration) string {
 		t.Helper()
 		s, err := sealNativeFlow(aead, nativeFlowToken{Nonce: "n", CodeChallenge: challenge, KeyringPKHash: sha256Hex(pk),
-			IssuedAt: issued.Unix(), ExpiresAt: issued.Add(life).Unix()}, ad)
+			IssuedAt: issued.Unix(), ExpiresAt: issued.Add(life).Unix(), Since: issued.UnixMilli()}, ad)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -772,36 +773,6 @@ func TestNativeSealedFlowRefusals(t *testing.T) {
 		if devs, _ := st.ListNativeDevicesStrict(); len(devs) != 0 {
 			t.Fatalf("refused exchanges minted %d devices", len(devs))
 		}
-	}
-}
-
-// TestNativeLegacyFlowStillExchanges: during a rolling deploy a flow an older replica stored
-// (64-character state) still exchanges on this one, once.
-func TestNativeLegacyFlowStillExchanges(t *testing.T) {
-	srv, idp, db := nativeMultiSSOServer(t)
-	provisionMember(t, srv, db, "alice", orgA)
-	globalDB := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))
-	pk := testKeyringPK(t)
-	verifier, challenge, err := sso.GeneratePKCE()
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacy, nonce := strings.Repeat("ab", 32), strings.Repeat("cd", 32)
-	now := time.Now()
-	if _, err := globalDB.Exec(`INSERT INTO sso_native_flows(state, nonce, code_challenge, keyring_pk_hash, redirect_uri, prefix_leaf, prefix_mid, prefix_agg, created_at, expires_at)
-		VALUES(?, ?, ?, ?, ?, '', '', '', ?, ?)`, legacy, nonce, challenge, sha256Hex(pk), srv.nativeRedirectURI("android"), now.Unix(), now.Add(state.NativeFlowTTL).Unix()); err != nil {
-		t.Fatal(err)
-	}
-	code, _ := idp.AuthorizeFor(t, "https://idp.example.test/oauth/authorize?code_challenge="+challenge+"&code_challenge_method=S256&nonce="+nonce, hostedClaims(true))
-	ex := map[string]any{"code": code, "state": legacy, "code_verifier": verifier, "keyring_pk": pk}
-	if r := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.42:1", ex); r.Code != http.StatusOK {
-		t.Fatalf("legacy exchange: %d %s", r.Code, r.Body)
-	}
-	if r := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.42:1", ex); r.Code != http.StatusNotFound || nativeErrorCode(r) != "flow_not_found" {
-		t.Fatalf("legacy replay: %d %s", r.Code, r.Body)
-	}
-	if n := countRows(t, globalDB, "sso_native_flows"); n != 0 {
-		t.Fatalf("legacy rows left: %d", n)
 	}
 }
 
@@ -873,7 +844,7 @@ func TestNativeExchangeVerification(t *testing.T) {
 	// 4. Expired flow (>18 min) -> 404 (TestNativeSealedFlowRefusals covers the other refusals).
 	past := time.Now().Add(-state.NativeFlowTTL - time.Second)
 	s4, err := sealNativeFlow(srv.nativeFlowAEAD(), nativeFlowToken{Nonce: "n", CodeChallenge: pkceS256(otherVerifier), KeyringPKHash: sha256Hex(pk),
-		IssuedAt: past.Unix(), ExpiresAt: past.Add(state.NativeFlowTTL).Unix()}, nativeFlowAD(srv.nativeRedirectURI("android"), srv.ssoStore.Load()))
+		IssuedAt: past.Unix(), ExpiresAt: past.Add(state.NativeFlowTTL).Unix(), Since: past.UnixMilli()}, nativeFlowAD(srv.nativeRedirectURI("android"), srv.ssoStore.Load()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1482,7 +1453,30 @@ func TestNativeExchangeRacingSSOConfigChange(t *testing.T) {
 	}
 
 	// Account credential revocation racing between persist and setup-session mint must also
-	// fail closed and remove the device before responding.
+	// fail closed and remove the device before responding, even when its stamp was not written.
+	for name, before := range map[string]func(*Server, func()){
+		"persist": func(srv *Server, run func()) { srv.nativeExchangeBeforeDevicePersist = run },
+		"setup":   func(srv *Server, run func()) { srv.nativeExchangeBeforeSetupSession = run },
+	} {
+		t.Run("revocation_without_stamp_before_"+name, func(t *testing.T) {
+			srv, idp, db := nativeMultiSSOServer(t)
+			u := provisionMember(t, srv, db, "racestamp", orgA)
+			before(srv, func() {
+				if err := srv.revokeUserDevices(u.ID, credentialsChanged); err != nil {
+					t.Error(err)
+				}
+			})
+			_, rec := nativeStartAndExchange(t, srv, idp, map[string]any{
+				"sub": u.SSOSub, "preferred_username": u.Username, "email": u.Username + "@example.com", "org_id": orgA, "sid": "sid-stamp",
+				"keyring_handoff": map[string]any{"org_id": orgA, "delivered": true},
+			}, testKeyringPK(t), "198.51.100.72:1234")
+			if rec.Code != http.StatusForbidden || nativeErrorCode(rec) != "session_revoked" {
+				t.Fatalf("exchange = %d %s", rec.Code, rec.Body)
+			}
+			devicesLeft(t, srv, u.ID, 0)
+		})
+	}
+	// Account credential revocation racing between persist and setup-session mint likewise.
 	t.Run("account_revocation_races_exchange", func(t *testing.T) {
 		srv, idp, db := nativeMultiSSOServer(t)
 		u := provisionMember(t, srv, db, "raceacct", orgA)

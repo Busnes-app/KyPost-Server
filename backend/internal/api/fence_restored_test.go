@@ -67,6 +67,10 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	if _, err := srv.users.SetPassword(ctx, b.ID, "a password from the backup", false, nil); err != nil {
 		t.Fatal(err)
 	}
+	// Ended once before the backup, and used again since.
+	if err := srv.revokeUserDevices(b.ID, credentialsChanged); err != nil {
+		t.Fatal(err)
+	}
 	mintSessionForTest(srv, b.ID)
 	seedDevice(px.orgFixture, b)
 	seedOrgAgentToken(px.orgFixture, b)
@@ -185,7 +189,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 
 	// A crash before every step but the first leaves the hold without a marker; the repeat finishes.
 	crash := errors.New("crash")
-	for _, step := range []string{"hold", "earlier qualification", "earlier release", "epoch", "forwarding", "mailboxes", "state", "credentials", "organisations", "tokens", "qualification"} {
+	for _, step := range []string{"hold", "earlier qualification", "earlier release", "epoch", "forwarding", "mailboxes", "state", "devices", "credentials", "organisations", "tokens", "qualification"} {
 		r := database()
 		if _, err := r.Inspect(ctx); err != nil {
 			t.Fatal(step, err)
@@ -243,6 +247,16 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	q, err := life.CheckNativeRestoreQualification(srv.stateDir)
 	if err != nil {
 		t.Fatal("not qualified:", err)
+	}
+	// No phone is listed, and the next start lists whatever pairs again meanwhile.
+	tx, err := dbbackend.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var phones, accounts int
+	err = tx.QueryRow(`SELECT (SELECT count(*) FROM kypost_catalog.devices), (SELECT count(*) FROM kypost_catalog.stores WHERE kind = 'state' AND path LIKE '%/users/%' AND schema NOT IN (SELECT schema FROM kypost_catalog.devices_unlisted WHERE until > now() AND NOT failed))`).Scan(&phones, &accounts)
+	if _ = tx.Rollback(); err != nil || phones != 0 || accounts != 0 {
+		t.Fatalf("after the fences %d phones and %d accounts are listed (%v)", phones, accounts, err)
 	}
 
 	for _, c := range []struct {

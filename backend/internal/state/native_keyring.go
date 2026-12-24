@@ -40,33 +40,13 @@ func revokedNativeCaps() (perUser, total int) {
 	return perUser, total
 }
 
-// NativeFlow is one pending Android OIDC + keyring_pk authorization that a replica older than
-// the sealed native start stored in sso_native_flows. New flows store nothing (the API seals
-// them into the OAuth state); these legacy rows are only read, consumed once, and pruned at
-// their TTL. Only SHA-256(keyring_pk) is kept, and nothing about the client's address: the
-// prefix_* columns stay for older replicas during a rolling deploy, and the schema refuses
-// any write that is not empty there.
-type NativeFlow struct {
-	State, Nonce, CodeChallenge, KeyringPKHash, RedirectURI string
-	CreatedAt, ExpiresAt                                    int64
-}
-
-// PruneExpiredNativeFlows deletes expired legacy flows.
+// PruneExpiredNativeFlows deletes the expired sign-in flows of a replica older than the sealed
+// native start, which stored them. Nothing else reads the table: such a flow doesn't say when it
+// began, so the app starts again. Its prefix_* columns stay for those replicas during a rolling
+// deploy, and the schema refuses any write that is not empty there.
 func (s *Store) PruneExpiredNativeFlows(ctx context.Context, now time.Time) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM sso_native_flows WHERE expires_at <= ?`, now.UTC().Unix())
 	return err
-}
-
-// ConsumeNativeFlow atomically deletes and returns the live flow for state.
-// Returns sql.ErrNoRows when unknown, replayed, or expired.
-func (s *Store) ConsumeNativeFlow(ctx context.Context, stateToken string, now time.Time) (NativeFlow, error) {
-	var f NativeFlow
-	err := s.db.QueryRowContext(ctx,
-		`DELETE FROM sso_native_flows WHERE state = ? AND expires_at > ?
-		 RETURNING state, nonce, code_challenge, keyring_pk_hash, redirect_uri, created_at, expires_at`,
-		stateToken, now.UTC().Unix()).
-		Scan(&f.State, &f.Nonce, &f.CodeChallenge, &f.KeyringPKHash, &f.RedirectURI, &f.CreatedAt, &f.ExpiresAt)
-	return f, err
 }
 
 // RevokedNativeDevice is a 100-day tombstone for a removed native device, signed in or paired with a QR code.

@@ -843,3 +843,46 @@ func TestASwitchToSQLiteKeepsThePool(t *testing.T) {
 		}
 	})
 }
+
+// A test that starts on SQLite and visits PostgreSQL leaves no pool behind, but one that was
+// there before the visit stays.
+func TestAVisitToPostgresClosesItsPool(t *testing.T) {
+	RequirePostgres(t)
+	FreshDatabaseForTest(t)
+	u, err := url.Parse(current().url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	q.Set("application_name", "kt_visit")
+	u.RawQuery = q.Encode()
+	SetURLForTest(t, "")
+	visit := func(t *testing.T) *pgxpool.Pool {
+		SetURLForTest(t, u.String())
+		store, err := Open(filepath.Join(t.TempDir(), "state.db"), Options{Kind: "test", DDL: orgRowsDDL, Create: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		return pools[u.String()]
+	}
+	var pool *pgxpool.Pool
+	t.Run("first", func(t *testing.T) {
+		pool = visit(t)
+		t.Run("sqlite", func(t *testing.T) { SetURLForTest(t, "") })
+		t.Run("again", func(t *testing.T) {
+			SetURLForTest(t, "")
+			if again := visit(t); again != pool {
+				t.Error("the second visit opened another pool")
+			}
+		})
+		if err := pool.Ping(t.Context()); err != nil {
+			t.Error("closed while its test still runs:", err)
+		}
+	})
+	if err := pool.Ping(t.Context()); err == nil {
+		t.Error("the pool is still open after its test")
+	}
+}
