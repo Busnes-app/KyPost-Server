@@ -206,6 +206,7 @@ func verifyRecoveryPart(run recoveryRun, set []recoveryStart, key, body []byte, 
 		}{}
 		usable := len(sub.Profile) <= maxNativeRecoveryProfileBytes && decodeStrict(sub.Profile, &profile)
 		p.Profile, p.Reason = profile.DirectoryUser, profile.KyReason
+		p.Profile.DropUnusable()
 		var roles []json.RawMessage
 		if !usable || p.Profile.Schemas != nil || p.Profile.Meta.Version != "" ||
 			p.Profile.ID != sub.ID || p.Profile.ExternalID != sub.ID || p.Profile.Active == nil || json.Unmarshal(p.Profile.Roles, &roles) != nil || roles == nil {
