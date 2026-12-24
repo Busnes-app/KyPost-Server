@@ -54,6 +54,7 @@ func enterTableMode(t *testing.T, st *state.Store, configDir, stateDir, secretDi
 // receiving import and the API send mail without a worker role.
 func TestStartWaitsForARestoreRun(t *testing.T) {
 	dbbackend.FreshDatabaseForTest(t) // its own: the end of this test ends every lock's session
+	dbbackend.LockTimeoutForTest(t, 100*time.Millisecond)
 	d := newGracefulShutdownTestDeps(t)
 	started := make(chan error, 1)
 	if won, err := d.store.WithLock(t.Context(), "role:"+worker.RoleRestore, func(context.Context) error {

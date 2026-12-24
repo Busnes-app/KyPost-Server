@@ -564,6 +564,19 @@ mode one org's requests hold at most half of the transaction and fence slots, so
 leaves the rest to the others, and every statement has a 60 s `statement_timeout` unless the
 URL sets its own.
 
+A running server also sets its `statement_timeout`, `lock_timeout` (5 s) and
+`idle_in_transaction_session_timeout` (30 s) on each connection itself, because PgBouncer drops
+what is sent at connect (`ignore_startup_parameters`). It only shortens: a shorter limit on the
+database role stays. A connection that does not take them, or was opened before, is not used. Waits that
+may take longer have their own limit, such as a start during a restore step. When the database or its
+pooler refuses them altogether, the server ends at start with `the database or its pooler does
+not take the session's time limits`, PostgreSQL's reason and what to check; if that begins while
+it runs, requests fail at once and `/readyz` answers 503. Operator commands (a
+restore, a migration, a dump) keep the limits they had. This needs session pooling, as KyPost
+does anyway: under transaction pooling a setting stays on whichever server connection it
+reached, for other clients too. Behind PgBouncer, write a limit in the URL like
+`statement_timeout=90s`: in another notation (`90000`, `2min`) it is only sent at connect and lost.
+
 Size the database side as `replicas × processes per replica × KYPOST_DATABASE_POOL_SIZE` for
 KyPost, plus every other app's pool, plus a reserve, and keep the total under
 `max_connections`. Use PgBouncer in session mode only, never transaction pooling: each
