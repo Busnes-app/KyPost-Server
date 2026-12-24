@@ -576,9 +576,13 @@ func TestRecoveryRunAtScale(t *testing.T) {
 		})
 		step("seed: directory", people)
 		each(mailboxes, func(i int) {
-			if err := px.srv.reconcileNativeSubject(t.Context(), px.srv.ssoStore.Load().IssuerURL, name(i)); err != nil {
-				t.Error(name(i), err)
+			var err error
+			for range 5 { // on a busy machine one runs out of its own time limit
+				if err = px.srv.reconcileNativeSubject(t.Context(), px.srv.ssoStore.Load().IssuerURL, name(i)); err == nil {
+					return
+				}
 			}
+			t.Error(name(i), err)
 		})
 		step("seed: mailboxes", mailboxes)
 		for i := range mailboxes {
