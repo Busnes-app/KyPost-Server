@@ -167,7 +167,10 @@ A killed submitter remains `submitting`; no lease expiry reclaims it. Bounded,
 oldest-first work discovery excludes both `submitting` and `uncertain`. These
 require provider evidence or a deliberate retry decision before future tooling
 can act. Unclaimed work can become `quarantined` after authority/config changes;
-in-flight mail cannot be recalled. There is no automatic uncertain retry or
+in-flight mail cannot be recalled. On a hosted server a delivery whose recipient takes mail
+only encrypted to another key by now ends as `failed`. The same transaction tells the sender in
+the Inbox and, if nobody got the message, moves their copy back to Drafts
+([contract](E2E_PGP.md#mail-between-members-of-a-hosted-server)). There is no automatic uncertain retry or
 current operator reconciliation API.
 
 Sent filing needs accepted delivery evidence and consumes its reserved capacity

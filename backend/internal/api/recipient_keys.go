@@ -13,7 +13,11 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
+	"golang.org/x/net/idna"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -60,17 +64,26 @@ func (s *Server) internalAccounts(ctx context.Context, asker string, addresses [
 	}
 	done := map[string]bool{}
 	for _, address := range addresses {
+		if err := ctx.Err(); err != nil { // not every reading below stops by itself
+			return err
+		}
 		asked := strings.ToLower(strings.TrimSpace(address))
 		if done[asked] {
 			continue
 		}
 		done[asked] = true
-		// However it is written (quotes, a display name), a hosted address is never taken
-		// for an outside one.
+		// However it is written (quotes, a display name, umlauts), a hosted address is never
+		// taken for an outside one.
 		address = asked
-		parsed, parseErr := mail.ParseAddress(asked)
+		clean, parseErr := asciiAddress(asked)
+		if errors.Is(parseErr, errNoASCIIDomain) {
+			if err := visit(asked, nil); err != nil { // nobody can tell whose it is: no key, never outside
+				return &unreadableAddress{asked, err}
+			}
+			continue
+		}
 		if parseErr == nil {
-			address = strings.ToLower(parsed.Address)
+			address = strings.ToLower(clean)
 		}
 		name := sso.AddressDomain(address)
 		domain, own := set.Domains[name]
@@ -98,9 +111,15 @@ func (s *Server) internalAccounts(ctx context.Context, asker string, addresses [
 		if !own {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := visit(asked, u); err != nil {
 			return &unreadableAddress{asked, err}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	after, err := s.nativeDomains.ReadSet()
 	if err == nil && (after.Generation != set.Generation || !slices.Equal(after.Retired, set.Retired) ||
@@ -108,6 +127,45 @@ func (s *Server) internalAccounts(ctx context.Context, asker string, addresses [
 		err = errors.New("the mail domains changed during the reading")
 	}
 	return err
+}
+
+var errNoASCIIDomain = errors.New("the domain of a recipient address has no ASCII form")
+
+// asciiAddress is the one form of a recipient of a hosted server: no name, comment or quotes,
+// and the domain as the ledger, the domain settings and SMTP have it. The apps bring addresses
+// into the same form (testdata/recipient-addresses.json).
+func asciiAddress(entry string) (string, error) {
+	parsed, err := mail.ParseAddress(entry)
+	if err != nil {
+		return "", err
+	}
+	at := strings.LastIndexByte(parsed.Address, '@')
+	domain := strings.ToLower(parsed.Address[at+1:])
+	if strings.ContainsFunc(domain, func(r rune) bool { return r > unicode.MaxASCII }) {
+		if domain, err = idna.Lookup.ToASCII(domain); err != nil {
+			return "", errNoASCIIDomain
+		}
+	}
+	return parsed.Address[:at+1] + domain, nil
+}
+
+// asciiRecipients brings the recipients of a send into that form before anything reads them, or
+// answers the request and reports false. A server for one organisation takes them as they are.
+func (s *Server) asciiRecipients(w http.ResponseWriter, lists ...[]string) bool {
+	for _, list := range lists {
+		for i, entry := range list {
+			clean, err := asciiAddress(entry)
+			switch {
+			case !s.multiTenant() || strings.TrimSpace(entry) == "":
+			case err != nil:
+				http.Error(w, "invalid recipient address", http.StatusBadRequest)
+				return false
+			default:
+				list[i] = clean
+			}
+		}
+	}
+	return true
 }
 
 // unreadableAddress is an address whose state can't be told. Its text doesn't name it.
@@ -133,7 +191,7 @@ func (s *Server) recipientKeysFailed(userID string, err error) {
 		return
 	}
 	if ok, _ := s.keyErrorLog.allow(userID + "\x00" + address); ok {
-		s.logger.Error("recipient keys could not be read", "user_id", userID, "error", err.Error())
+		s.logger.Error("recipient keys could not be read", "user_id", userID, "error", logging.WithoutAddresses(err.Error(), address))
 	}
 }
 
@@ -152,12 +210,16 @@ func (s *Server) hostedRecipientKeys(w http.ResponseWriter, r *http.Request, sen
 	case err == nil:
 		return keys, true
 	case errors.Is(err, tenancy.ErrKeyLookupQuota):
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"code": "key_lookup_limit", "error": "Too many new addresses looked up today. Try again later."})
+		writeKeyLookupLimit(w)
 	default:
 		s.recipientKeysFailed(sender.ID, err)
 		writeUnavailable(w)
 	}
 	return nil, false
+}
+
+func writeKeyLookupLimit(w http.ResponseWriter) {
+	writeJSON(w, http.StatusTooManyRequests, map[string]string{"code": "key_lookup_limit", "error": "Too many new addresses looked up today. Try again later."})
 }
 
 func (s *Server) chargeKeyLookups(ctx context.Context, sender users.User, keys map[string]resolvedKey) error {

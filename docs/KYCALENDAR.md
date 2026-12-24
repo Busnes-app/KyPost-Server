@@ -104,6 +104,7 @@ Checks run in this order. Every refusal is `{"error","code"}`; codes are
 | 404 | `no_user` | No active account for `(issuer, sub)`, or its SSO link is revoked, or (native mail on) a dedicated administrator identity. |
 | 409 | `sending_off` | The user has not turned KyCalendar on. |
 | 409 | `no_mailbox` | No outgoing mail server configured. Native mailbox: native mail off, no domain relay, or the relay does not send for `from`'s domain. |
+| 409 | `encryption_required` | Hosted: a recipient is on the same server, so the message can't go to them as readable mail. Nothing was sent to anyone. Final: don't retry; reach members through KyCalendar itself. Only with `KYPOST_INTERNAL_ENCRYPTION=enforce`; with `report` the message is sent. |
 | 409 | `bad_from` | `from` is neither the account address nor a verified send-as alias. Native mailbox: `from` is not an active address of one of the user's own mailboxes. |
 | 422 | `bad_ics` | Not exactly one VCALENDAR whose single METHOD equals `method`, with VEVENTs sharing one UID and one mailto: ORGANIZER; over 1 MiB; a parameter value over 1 KiB; control characters. |
 | 409 | `bad_recipient` | REQUEST/CANCEL: `from` is not the ORGANIZER, or a recipient is not an ATTENDEE. REPLY: `from` is not an ATTENDEE, or a recipient is not the ORGANIZER. Case-insensitive. |

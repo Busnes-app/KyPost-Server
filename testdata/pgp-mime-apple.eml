@@ -1,0 +1,30 @@
+From: me@local.test
+To: you@local.test
+Cc: c@local.test
+Subject: [Encrypted] Email sent by Krotri Mail
+Date: Mon, 17 Aug 2026 20:53:20 +0000
+MIME-Version: 1.0
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary="kypost-pgp-boundary-ea4632474cbd8f64769296e0"
+
+This is an OpenPGP/MIME encrypted message (RFC 3156).
+--kypost-pgp-boundary-ea4632474cbd8f64769296e0
+Content-Type: application/pgp-encrypted
+Content-Description: PGP/MIME version identification
+
+Version: 1
+
+--kypost-pgp-boundary-ea4632474cbd8f64769296e0
+Content-Type: application/octet-stream; name="encrypted.asc"
+Content-Description: OpenPGP encrypted message
+Content-Disposition: inline; filename="encrypted.asc"
+
+-----BEGIN PGP MESSAGE-----
+
+wV4DO8arm0rVc+8SAQdAzUf4Lomy0PRe/Brl3L4wI+Xbv0SIxssGeuIp0K4ckC8w
+k/QhgtAmCaKMQVHf5N9YOatMoZjIIKm0wxWkG44MJeXAhMehRUeQFZAc9h9LLZsJ
+0koBChoa2Kj+aNWxgzmQGOLQxsLRR7knphHvjrTHBEs60Td7MU0UBvGmQ0yx8kJz
+DZ7LTKDXk0yAA0dHYBtxVkVOTcdvZAroMrAzvg==
+=7v+4
+-----END PGP MESSAGE-----
+
+--kypost-pgp-boundary-ea4632474cbd8f64769296e0--
