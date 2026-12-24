@@ -348,8 +348,8 @@ const exportOnlyLanding = "/settings/account?tab=export"
 var exportOnlyRoutes = map[string]bool{
 	"GET /api/auth/me": true, "GET /api/auth/csrf": true, "POST /api/auth/logout": true,
 	"POST /api/auth/oidc/step-up": true, "GET /api/auth/oidc/step-up/{id}": true, "DELETE /api/auth/oidc/step-up/{id}": true,
-	"GET /auth/sso/callback": true,
-	"GET /api/mailboxes":     true, "GET /api/export/folders": true, "POST /api/export": true, "GET /api/export/{token}": true,
+	"GET /api/auth/oidc/callback": true, "GET /auth/sso/callback": true, // the first is ssoRedirectURI
+	"GET /api/mailboxes": true, "GET /api/export/folders": true, "POST /api/export": true, "GET /api/export/{token}": true,
 }
 
 // orgExportable is nil while org's members may hold an export-only session

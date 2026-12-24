@@ -3,14 +3,19 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -209,6 +214,135 @@ func TestExportWhileOnHold(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// A person whose organisation is on hold gets their mail out: every request the export page
+// makes, in its order and through the real routes, with the confirmation at KyIdentity coming
+// back to the address the sign-in link names.
+func TestExportOnHoldFromSignInToFile(t *testing.T) {
+	for _, status := range []string{"deletion_scheduled", "suspended"} {
+		t.Run(status, func(t *testing.T) {
+			t.Setenv("SECRET_DIR", t.TempDir())
+			srv, idp, db := multiSSOServer(t)
+			hostMailDomain(t, srv, idp)
+			resp := postDirectory(t, srv, testSyncKey, "user.created", "ev-alice", 1, orgUser("alice", orgA, true))
+			finishProvisioning(t, srv, resp, "alice")
+			alice, err := srv.users.GetBySSOSub("alice")
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, _, err := srv.nativeMailAssignment(t.Context(), alice.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store, err := mailbox.OpenExisting(filepath.Join(srv.userStateDir(alice.ID), "mailbox"), a.Owner, a.Limits, a.Source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			raw := mailmsg.Message{From: "sender@outside.test", To: []string{a.Address}, Subject: "to be kept", Body: "text"}.Build()
+			if _, err := store.Import(t.Context(), mailbox.Receipt{Gateway: "qualified-test", Delivery: "one", Sender: "sender@outside.test", Recipients: []mailbox.Recipient{{Address: a.Address, Generation: 1}}}, bytes.NewReader(raw)); err != nil {
+				t.Fatal(err)
+			}
+			setOrgExport(t, db, orgA, status, true, `{}`, true)
+
+			claims := map[string]any{"sub": "alice", "preferred_username": "u_alice", "roles": []string{}, "org_id": orgA, "sid": "sid-export", "export_only": true, "amr": []string{"pwd", "otp", "mfa"}, "acr": "urn:kysignon:acr:mfa"}
+			cookies := map[string]*http.Cookie{}
+			call := func(method, path, body string, header map[string]string) *httptest.ResponseRecorder {
+				t.Helper()
+				r := httptest.NewRequest(method, path, strings.NewReader(body))
+				r.Host = ssoTestHost
+				r.Header.Set("Content-Type", "application/json")
+				for k, v := range header {
+					r.Header.Set(k, v)
+				}
+				for _, c := range cookies {
+					r.AddCookie(c)
+				}
+				rec := httptest.NewRecorder()
+				srv.routes().ServeHTTP(rec, r)
+				for _, c := range rec.Result().Cookies() {
+					cookies[c.Name] = c
+				}
+				return rec
+			}
+			ok := func(rec *httptest.ResponseRecorder, into any) *httptest.ResponseRecorder {
+				t.Helper()
+				if rec.Code != http.StatusOK {
+					t.Fatalf("%d %s", rec.Code, rec.Body)
+				}
+				if into != nil {
+					if err := json.Unmarshal(rec.Body.Bytes(), into); err != nil {
+						t.Fatal(err, rec.Body)
+					}
+				}
+				return rec
+			}
+			// KyIdentity sends the browser to the redirect_uri of the link it was given.
+			atKyIdentity := func(start *httptest.ResponseRecorder) *httptest.ResponseRecorder {
+				t.Helper()
+				var link struct{ AuthorizeURL string }
+				ok(start, &link)
+				u, err := url.Parse(link.AuthorizeURL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				back, err := url.Parse(u.Query().Get("redirect_uri"))
+				if err != nil || back.Path == "" {
+					t.Fatal(link.AuthorizeURL, err)
+				}
+				claims["auth_time"] = time.Now().Unix()
+				idp.SetClaims(claims)
+				code, state := idp.Authorize(t, link.AuthorizeURL)
+				return call(http.MethodGet, back.Path+"?"+url.Values{"code": {code}, "state": {state}}.Encode(), "", map[string]string{"Accept": "text/html", "Content-Type": ""})
+			}
+			if rec := atKyIdentity(call(http.MethodPost, "/api/auth/oidc/login", `{"returnTo":"`+exportOnlyLanding+`"}`, nil)); rec.Code != http.StatusFound || rec.Header().Get("Location") != exportOnlyLanding {
+				t.Fatalf("sign-in for the export: %d %q %s", rec.Code, rec.Header().Get("Location"), rec.Body)
+			}
+			var me struct{ ExportOnly, SSOSession bool }
+			if ok(call(http.MethodGet, "/api/auth/me", "", nil), &me); !me.ExportOnly || !me.SSOSession {
+				t.Fatalf("/api/auth/me: %+v, want an export-only session that confirms with KyIdentity", me)
+			}
+			var boxes struct{ Mailboxes []struct{ ID string } }
+			if ok(call(http.MethodGet, "/api/mailboxes", "", nil), &boxes); len(boxes.Mailboxes) != 1 {
+				t.Fatal("mailboxes", boxes)
+			}
+			ok(call(http.MethodGet, "/api/export/folders", "", map[string]string{"X-KyPost-Mailbox": boxes.Mailboxes[0].ID}), nil)
+			var csrf struct{ CSRFToken string }
+			ok(call(http.MethodGet, "/api/auth/csrf", "", nil), &csrf)
+			signed := map[string]string{"X-CSRF-Token": csrf.CSRFToken}
+
+			export := `{"mailbox":"` + boxes.Mailboxes[0].ID + `","folder":"","format":"mbox"}`
+			challenge := challengeFrom(t, call(http.MethodPost, "/api/export", export, signed))
+			if rec := atKyIdentity(call(http.MethodPost, "/api/auth/oidc/step-up", `{"challenge":"`+challenge+`"}`, signed)); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Identity confirmed") {
+				t.Fatalf("the confirmation: %d %s", rec.Code, rec.Body)
+			}
+			var confirmed struct{ Verified bool }
+			if ok(call(http.MethodGet, "/api/auth/oidc/step-up/"+challenge, "", nil), &confirmed); !confirmed.Verified {
+				t.Fatal("the page waits for ever")
+			}
+			signed[stepUpHeader] = challenge
+			var file struct {
+				URL      string
+				Messages int
+			}
+			if ok(call(http.MethodPost, "/api/export", export, signed), &file); file.Messages != 1 {
+				t.Fatal("export", file)
+			}
+			if rec := ok(call(http.MethodGet, file.URL, "", nil), nil); !strings.Contains(rec.Body.String(), "Subject: to be kept") {
+				t.Fatalf("the file: %s", rec.Body)
+			}
+			// Cancelling another confirmation, and signing out.
+			delete(signed, stepUpHeader)
+			challenge = challengeFrom(t, call(http.MethodPost, "/api/export", export, signed))
+			if rec := call(http.MethodDelete, "/api/auth/oidc/step-up/"+challenge, "", signed); rec.Code != http.StatusNoContent {
+				t.Fatalf("cancel: %d %s", rec.Code, rec.Body)
+			}
+			if rec := call(http.MethodPost, "/api/auth/logout", "", signed); rec.Code >= 300 {
+				t.Fatalf("sign out: %d %s", rec.Code, rec.Body)
+			}
+		})
 	}
 }
 
