@@ -472,6 +472,10 @@ Send each of its signed answers unchanged as
 `{bodyBase64,signature,timestamp,eventType,eventId}`: the exact bytes in base64 and the four
 signature headers.
 
+After a restore KyIdentity usually shows this server's connection as `failing`. A run goes on
+all the same: it uses evidence version 2. Version 1, for self-hosted servers with up to 256
+people, is refused by KyIdentity until the connection works again.
+
 1. **Challenge.** `POST /api/admin/native-recovery/challenge` as above. The answer has `run`: the
    `nonce`, `expiresAt`, and in `requests` one ready request for each part.
 2. **Resync.** At KyIdentity, `POST /api/admin/systems/{id}/resync` with `{"nonce":"…"}`, the nonce
