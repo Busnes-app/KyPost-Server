@@ -158,6 +158,9 @@ type Server struct {
 	// revokeUserCredentials finishes on a user.mfa_reset event, before the
 	// directory authority commits the new revision.
 	afterMFAResetCleanup func()
+	// betweenLogoutSteps runs in revokeNativeDevicesCoveredBy between the devices still paired
+	// and those that had already ended.
+	betweenLogoutSteps func()
 	// beforeSyncProvisionInline runs in handleSyncWebhook after the directory
 	// write commits and sync slots / org fence are released, before post-commit
 	// inline provisioning runs (nil in production).

@@ -140,8 +140,11 @@ unlinked or their organisation is deleted, and `org_not_active` while the organi
 suspended. On a hosted server it also hears `device_revoked` once KyIdentity revokes its sign-in
 afterwards: somebody loses a phone, changes the password first and presses "Revoke sessions"
 later. KyIdentity then sends a logout for the same sign-in again, without a reason. An answer
-only ever changes from expired to revoked, never back. This needs a phone that was signed out by
-this version or a later one; an earlier one didn't store which sign-in it was.
+given because a sign-in was revoked, or because the phone was still paired when its person or
+organisation lost their access or it was removed, never changes back. A phone whose sign-in had
+only expired hears `device_revoked` while its person has no access, and `session_expired` again
+once they have it back; if it didn't ask in between, it keeps its data. This needs a phone that
+was signed out by this version or a later one; an earlier one didn't store which sign-in it was.
 
 A new password, and a reset of the two-step sign-in, end every phone and AI agent token of the
 person and their sessions, but no app erases anything for it: the phones hear `session_expired`. That
@@ -150,23 +153,46 @@ holds for a change here, by the person or an administrator, and for KyIdentity's
 without that reason still revokes the phone, also when it comes later. One that was told
 `device_revoked` before keeps that answer.
 
-**Upgrading a server with several replicas:** don't restore KyIdentity from a backup, or reset
-anybody's password or two-step sign-in, until every KyPost replica runs the version that asks
-phones to sign in again for it. An earlier replica records the phones it signs out then as
-revoked for good; they stay `device_revoked`, also after the update, and their apps erase
-their data.
+**Upgrading a server with several replicas:** stop every old one before the first new one starts,
+and do the same when you go back to an older version. The two don't mix:
+
+- An old replica accepts "Revoke sessions" from KyIdentity with `200`, so it isn't sent again,
+  but doesn't tell a phone whose sign-in had already ended. A lost phone would keep its mail.
+- It doesn't store which sign-in belonged to a phone it signs out, so a later "Revoke sessions"
+  doesn't find that phone either.
+- It records phones it signs out for a password change, a reset of the two-step sign-in or a
+  restore of KyIdentity as revoked for good. They stay `device_revoked`, also after the update,
+  and their apps erase their data.
 
 A device paired with a QR code gets `org_not_active` too. On a hosted server it belongs to the
 KyIdentity sign-in of the browser that showed the code, and gets the same answers as a
 signed-in device. On a self-hosted server it hears `device_revoked` when its account is
 disabled or removed, or when the phone itself is removed, and `session_expired` when the
-password was changed or reset or two-factor sign-in was cleared: pair again, keep the data. The
-server can say why for 100 days after a removal; then it is a plain `401`. So is the earlier
-secret of a phone that was paired again under the same device ID: it was superseded, not
-removed. A pairing left over from an earlier deactivation ends as `session_expired` when the
-person gets their access back. The server keeps the device ID, the account ID, the
-hash of the device secret, the KyIdentity sign-in it belonged to and the time for that, nothing
-else. An app that doesn't know `org_not_active` must treat any other `403` as an error to show, never as a removal.
+password was changed or reset or two-factor sign-in was cleared: pair again, keep the data. A
+pairing left over from an earlier deactivation ends as `session_expired` when the person gets
+their access back.
+
+The server remembers an ended phone for 100 days, counted again from the day its sign-in is
+revoked or its person loses their access. For that it keeps the device ID, the account ID, the
+hash of the device secret, which KyIdentity sign-in it belonged to and when that was, and the
+time it ended, nothing else. A phone gets a plain `401`, and keeps its data, when the server
+has nothing on record for its secret:
+
+- the device was never paired here, or the secret is wrong;
+- the 100 days are over, or newer records took its place: the server keeps at most 100 for each
+  person and 50,000 in all;
+- the phone was paired again under the same device ID; its earlier secret was superseded, not
+  removed;
+- KyPost itself was restored from a backup, which ends all pairings; or
+- on a self-hosted server only: the password or second factor was changed there while the
+  reason couldn't be stored. A phone without a KyIdentity sign-in then ends all the same.
+  Everywhere else it stays paired until the reason is stored, and KyIdentity sends its message
+  again.
+
+A phone past its sign-in that gives up its place to a new one, on an account with the most
+phones it can have, is remembered in the same way.
+
+An app that doesn't know `org_not_active` must treat any other `403` as an error to show, never as a removal.
 
 When a person's data is erased, or their whole organisation's (hosted servers), a phone that
 connects only afterwards still hears `device_revoked` for at least 100 days. For that the server keeps the

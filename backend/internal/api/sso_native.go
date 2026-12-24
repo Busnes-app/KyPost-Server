@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -19,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -838,21 +840,43 @@ func (s *Server) persistNativeSSODevice(ctx context.Context, userID string, dev 
 	if err != nil {
 		return err
 	}
-	pruned, err := store.PruneExpiredNativeSSODevicesForSlot(now)
-	if err != nil {
+	if err := s.freeNativeDeviceSlot(ctx, store, userID, dev.DeviceID, now); err != nil {
 		return err
 	}
 	if err := store.AddNativeSignInDevice(dev); err != nil {
 		return err
 	}
 	s.userMu.Lock()
-	for _, id := range pruned {
-		delete(s.deviceIndex, id)
-	}
 	if !dbbackend.Postgres() {
 		s.deviceIndex[dev.DeviceID] = userID
 	}
 	s.userMu.Unlock()
+	return nil
+}
+
+// freeNativeDeviceSlot makes room for the device newID on an account at its limit: the sign-ins
+// that expired longest ago go. Each is recorded first, so that its phone still hears that it has
+// to sign in again and a later logout of its sign-in still finds it. If that fails, none goes.
+func (s *Server) freeNativeDeviceSlot(ctx context.Context, store *state.Store, userID, newID string, now time.Time) error {
+	devices, err := store.ListNativeDevicesStrict()
+	if err != nil || slices.ContainsFunc(devices, func(dev state.NativeDevice) bool { return dev.DeviceID == newID }) {
+		return err
+	}
+	expired := state.ExpiredNativeSignInsForSlot(devices, now)
+	for i := range expired {
+		expired[i].UserID = cmp.Or(expired[i].UserID, userID)
+	}
+	if err := s.recordEndedNativeDevice(ctx, true, expired...); err != nil {
+		return err
+	}
+	for _, dev := range expired {
+		if _, err := s.removeRevokedNativeDevice(ctx, store, dev); err != nil {
+			return err
+		}
+		s.userMu.Lock()
+		delete(s.deviceIndex, dev.DeviceID)
+		s.userMu.Unlock()
+	}
 	return nil
 }
 
@@ -1042,6 +1066,7 @@ func (s *Server) recordEndedNativeDevice(ctx context.Context, signInAgain bool, 
 			RowLive:     true,
 			SignInAgain: signInAgain,
 			SSOSID:      dev.SSOSID,
+			SSOIssuedAt: dev.SSOIssuedAt,
 		})
 	}
 	if len(recs) == 0 {

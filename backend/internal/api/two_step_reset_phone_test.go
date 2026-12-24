@@ -278,8 +278,10 @@ func TestTwoStepResetIsFinishedByTheNextDelivery(t *testing.T) {
 	devicesLeft(t, srv, alice.ID, 0)
 }
 
-// A new password at Mail itself ends a signed-in phone the same way.
-func TestPasswordResetAsksASignedInPhoneToSignIn(t *testing.T) {
+// Mail's own clean-up of a person's credentials, which a new password here runs on a
+// self-hosted server, ends a phone that has a sign-in the same way. (Hosted Mail has no
+// passwords of its own; a new one at KyIdentity arrives as a logout.)
+func TestOwnCleanUpAsksASignedInPhoneToSignIn(t *testing.T) {
 	srv, _, db := nativeMultiSSOServer(t)
 	alice := provisionMember(t, srv, db, "alice", orgA)
 	p := qrTwinOf(t, srv, alice, "phone")

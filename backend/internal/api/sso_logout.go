@@ -448,25 +448,32 @@ func (s *Server) revokeNativeDevicesCoveredBy(ctx context.Context, event sso.Log
 		return 0, err
 	}
 
+	removed := 0
+	// A user who has never created a per-user state database holds no devices.
+	if s.userHasState(u.ID) {
+		removed, err = s.revokeLiveDevicesCoveredBy(ctx, u.ID, event)
+	}
+	if s.betweenLogoutSteps != nil {
+		s.betweenLogoutSteps()
+	}
 	// A phone that was only asked to sign in again has no row any more, and hears now that it
-	// was revoked.
+	// was revoked. After the rows, so that one which ends meanwhile isn't missed.
 	if !event.SignInAgain {
-		ended := s.nativeFlowStore()
-		if ended == nil {
-			return 0, errors.New("global state store unavailable")
-		}
-		if err := ended.RevokeEndedNativeDevices(ctx, u.ID, event.SessionID, event.IssuedAt, time.Now()); err != nil {
-			return 0, fmt.Errorf("revoke ended native devices: %w", err)
+		if ended := s.nativeFlowStore(); ended == nil {
+			err = errors.Join(err, errors.New("global state store unavailable"))
+		} else if endedErr := ended.RevokeEndedNativeDevices(ctx, u.ID, event.SessionID, event.IssuedAt, time.Now()); endedErr != nil {
+			err = errors.Join(err, fmt.Errorf("revoke ended native devices: %w", endedErr))
 		}
 	}
+	return removed, err
+}
 
-	// If this user has never created a per-user state database, they hold no devices.
-	if !s.userHasState(u.ID) {
-		return 0, nil
-	}
+// revokeLiveDevicesCoveredBy is the part of revokeNativeDevicesCoveredBy that concerns the
+// devices still paired and the browsers' push subscriptions. Caller holds the pairing locks.
+func (s *Server) revokeLiveDevicesCoveredBy(ctx context.Context, userID string, event sso.LogoutEvent) (int, error) {
 	removed := 0
 	var pushErr error // reported, so the logout is delivered again, but the devices end first
-	err = s.withUserStoreForRevocation(u.ID, func(store *state.Store) error {
+	err := s.withUserStoreForRevocation(userID, func(store *state.Store) error {
 		pushErr = store.EndNotificationSubscriptions(func(sub state.NotificationSubscription) bool {
 			return event.Covers(subscriptionSSOIdentity(sub))
 		})
@@ -479,7 +486,7 @@ func (s *Server) revokeNativeDevicesCoveredBy(ctx context.Context, event sso.Log
 				continue
 			}
 			if dev.UserID == "" {
-				dev.UserID = u.ID
+				dev.UserID = userID
 			}
 			if err := s.recordEndedNativeDevice(ctx, event.SignInAgain, dev); err != nil {
 				return err

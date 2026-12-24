@@ -1244,9 +1244,11 @@ type deviceEnding int
 const (
 	// The person lost their access: every device is revoked, and its app erases its data.
 	accessEnded deviceEnding = iota
-	// A password or second factor was changed or reset; the person stays. Their devices have to
-	// sign in again, and no app erases.
+	// A password or second factor was changed or reset here; the person stays. Their devices
+	// have to sign in again, and no app erases.
 	credentialsChanged
+	// The same after a reset at KyIdentity, which sends it again when it fails.
+	credentialsResetRemotely
 	// What an earlier deactivation left behind, cleared because the person gets their access
 	// back. Their devices are told the same.
 	accessReturning
@@ -1379,7 +1381,13 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 // why comes from the caller, not from the account as it is now: an activation clears old
 // devices while the account is still inactive. No write is begun once ctx has ended.
 func (s *Server) revokeUserDevices(ctx context.Context, userID string, why deviceEnding) error {
-	return s.withUserStoreForRevocation(userID, func(store *state.Store) error {
+	var earlier error
+	if ended := s.nativeFlowStore(); why == accessEnded && ended != nil {
+		if earlier = ended.RestartEndedNativeDevices(ctx, userID, time.Now()); earlier != nil {
+			earlier = fmt.Errorf("keep the record of ended native devices: %w", earlier)
+		}
+	}
+	return errors.Join(earlier, s.withUserStoreForRevocation(userID, func(store *state.Store) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -1395,14 +1403,15 @@ func (s *Server) revokeUserDevices(ctx context.Context, userID string, why devic
 		if err != nil {
 			return errors.Join(tokenErr, pushErr, err)
 		}
-		// Every device is told why. One without a sign-in ends even when that can't be stored,
-		// as long as its person stays: it then gets a plain 401, on which no app erases.
+		// Every device is told why, and none ends before that is stored. Only on a self-hosted
+		// server, after a change made there or a restore, a device without a sign-in ends all
+		// the same. It then gets a plain 401, on which no app erases.
 		var named, plain []state.NativeDevice
 		for _, dev := range devices {
 			if dev.UserID == "" {
 				dev.UserID = userID
 			}
-			if dev.SSOIssuer != "" || why == accessEnded {
+			if dev.SSOIssuer != "" || why != credentialsChanged || s.multiTenant() {
 				named = append(named, dev)
 			} else {
 				plain = append(plain, dev)
@@ -1431,7 +1440,7 @@ func (s *Server) revokeUserDevices(ctx context.Context, userID string, why devic
 			s.userMu.Unlock()
 		}
 		return errors.Join(errs...)
-	})
+	}))
 }
 
 // revokePairingTokens rotates the subscriber ID.
