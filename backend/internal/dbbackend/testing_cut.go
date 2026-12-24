@@ -40,6 +40,22 @@ func InterruptCommitForTest(t testing.TB) (interrupt func(landed bool, meanwhile
 	}, func() bool { return ran.Swap(false) }
 }
 
+// LoseCommitForTest is CutCommitForTest for one commit further on: lose(skip, landed) lets skip
+// commits pass and loses the one after them, carried out or, with landed false, dropped. lost
+// reports whether there was one, and disarms.
+func LoseCommitForTest(t testing.TB) (lose func(skip int32, landed bool), lost func() bool) {
+	t.Helper()
+	var left atomic.Int32
+	var landed, done atomic.Bool
+	commitRelay(t, func() *lostAnswer {
+		if left.Add(-1) != 0 {
+			return nil
+		}
+		return &lostAnswer{landed: landed.Load(), then: func() { done.Store(true) }}
+	})
+	return func(skip int32, l bool) { landed.Store(l); left.Store(skip + 1) }, func() bool { left.Store(0); return done.Swap(false) }
+}
+
 type lostAnswer struct {
 	landed bool   // the commit reaches the server
 	then   func() // runs before the writer's connection breaks

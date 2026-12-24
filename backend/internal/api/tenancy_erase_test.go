@@ -460,8 +460,8 @@ func runMemberErasureCrashBetweenPurgeAndLedger(t *testing.T, tableMode bool) {
 	errCrash := errors.New("crash after the purge committed")
 	eraseAfterPurgeHook = func() error { return errCrash }
 	t.Cleanup(func() { eraseAfterPurgeHook = nil })
-	if w := postDirectory(t, a, testSyncKey, "user.erased", id, 2, orgUser("member-a2", orgA, false)); w.Code != http.StatusInternalServerError {
-		t.Fatalf("crashed erasure: status %d %s, want 500", w.Code, w.Body.String())
+	if w := postDirectory(t, a, testSyncKey, "user.erased", id, 2, orgUser("member-a2", orgA, false)); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("crashed erasure: status %d %s, want 503", w.Code, w.Body.String())
 	}
 	eraseAfterPurgeHook = nil
 	if purges(orgA) != 1 {
