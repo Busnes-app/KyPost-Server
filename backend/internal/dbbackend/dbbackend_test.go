@@ -388,6 +388,25 @@ func TestSkipStaleSweepSkipsOrphanCleanup(t *testing.T) {
 	if ok, err := Exists(orphan1); err != nil || ok {
 		t.Fatalf("orphan1 survived normal sweep: exists=%v err=%v", ok, err)
 	}
+	// A child of this process inherits its environment and leaves what is stale now alone, also
+	// after this process went to another database and back.
+	orphan3 := makeOrphan()
+	t.Run("another database", func(t *testing.T) {
+		FreshDatabaseForTest(t)
+		if _, err := root(ctx); err != nil {
+			t.Fatal(err)
+		}
+	})
+	mu.Lock()
+	ready = false
+	delete(sweptURLs, fresh)
+	mu.Unlock()
+	if _, err := root(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := Exists(orphan3); err != nil || !ok {
+		t.Fatalf("a child process swept again: exists=%v err=%v", ok, err)
+	}
 	if ok, err := Exists(live); err != nil || !ok {
 		t.Fatalf("the sweep dropped a live store without a directory: exists=%v err=%v", ok, err)
 	}
