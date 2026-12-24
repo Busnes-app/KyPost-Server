@@ -71,18 +71,17 @@ export function SenderName() {
         plus and shared addresses never show it. Encrypted mail carries it only inside the encryption.
       </p>
       {view.nameRefused ? <p className="notice notice-warning" role="note">“{view.name}” can't be used as a sender name, so your mail shows only your address. Choose another one.</p> : null}
-      <fieldset className="config-section">
-        <legend className="visually-hidden">Sender name</legend>
-        <label><input type="radio" name="kypost-sender-name" checked={choice === "identity"} onChange={() => setChoice("identity")} /> {identityLabel}</label>
-        <label><input type="radio" name="kypost-sender-name" checked={choice === "custom"} onChange={() => setChoice("custom")} /> A name of your own</label>
+      <div role="radiogroup" aria-label="Sender name">
+        <label className="config-checkbox"><input type="radio" name="kypost-sender-name" checked={choice === "identity"} onChange={() => setChoice("identity")} /><span>{identityLabel}</span></label>
+        <label className="config-checkbox"><input type="radio" name="kypost-sender-name" checked={choice === "none"} onChange={() => setChoice("none")} /><span>No name, the address only</span></label>
+        <label className="config-checkbox"><input type="radio" name="kypost-sender-name" checked={choice === "custom"} onChange={() => setChoice("custom")} /><span>A name of your own</span></label>
         {choice === "custom" ? (
           <label>
             Name
             <input type="text" value={custom} maxLength={MAX_SENDER_NAME} autoComplete="name" onChange={(event) => setCustom(event.target.value)} />
           </label>
         ) : null}
-        <label><input type="radio" name="kypost-sender-name" checked={choice === "none"} onChange={() => setChoice("none")} /> No name, the address only</label>
-      </fieldset>
+      </div>
       {ssoSession ? <p className="config-muted">You will confirm with {ACCOUNT_NAME}.</p> : <label>Account password<input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>}
       <div className="config-actions">
         <button type="button" className="btn-primary" onClick={() => void save()} disabled={busy || (!ssoSession && !password)}>

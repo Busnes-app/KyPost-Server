@@ -5344,6 +5344,13 @@ pre {
   margin: 0;
 }
 
+/* Settings → Mail → Sender name: one column of choices. */
+.sender-name-settings,
+.sender-name-settings > [role="radiogroup"] {
+  display: grid;
+  gap: 12px;
+}
+
 /* Settings → Mail → Signatures: one bordered group per signature. */
 .signature-item {
   margin: 12px 0 0;
