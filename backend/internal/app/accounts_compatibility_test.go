@@ -27,6 +27,7 @@ import (
 func TestHistoricalDocumentCapsuleRetainsAccountsThroughStartupRefusal(t *testing.T) {
 	dbbackend.RequirePostgres(t)
 	ctx := context.Background()
+	// The phone is the local account's: a restore removes those of one that signs in through KyIdentity.
 	retained := []users.User{
 		{ID: "retained-admin", Username: "retained-admin", Role: users.RoleAdmin, Active: true},
 		{ID: "retained-member", Username: "retained-member", Role: users.RoleUser, Active: true, SSOIssuer: "https://identity.example", SSOSub: "retained-subject"},
@@ -67,11 +68,11 @@ func TestHistoricalDocumentCapsuleRetainsAccountsThroughStartupRefusal(t *testin
 		if err = db.Close(); err != nil {
 			t.Fatal(err)
 		}
-		deviceStore, err := state.New(filepath.Join(root, "state", "users", retained[1].ID))
+		deviceStore, err := state.New(filepath.Join(root, "state", "users", retained[0].ID))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err = deviceStore.UpsertNativeDevice(state.NativeDevice{DeviceID: "retained-device", Platform: "android", UserID: retained[1].ID, PushToken: "synthetic-retained-token"}); err != nil {
+		if err = deviceStore.UpsertNativeDevice(state.NativeDevice{DeviceID: "retained-device", Platform: "android", UserID: retained[0].ID, PushToken: "synthetic-retained-token"}); err != nil {
 			t.Fatal(err)
 		}
 		devices, err = deviceStore.ListNativeDevicesStrict()
@@ -81,7 +82,7 @@ func TestHistoricalDocumentCapsuleRetainsAccountsThroughStartupRefusal(t *testin
 		if err = deviceStore.Close(); err != nil {
 			t.Fatal(err)
 		}
-		for _, path := range []string{"state/state.db", "state/volumes.db", "state/users/retained-member/state.db"} {
+		for _, path := range []string{"state/state.db", "state/volumes.db", "state/users/retained-admin/state.db"} {
 			raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(path)))
 			if err != nil {
 				t.Fatal(err)
@@ -135,7 +136,7 @@ func TestHistoricalDocumentCapsuleRetainsAccountsThroughStartupRefusal(t *testin
 			t.Fatal("refusal/retry changed databases", err)
 		}
 	}
-	deviceStore, err := state.New(filepath.Join(stateDir, "users", retained[1].ID))
+	deviceStore, err := state.New(filepath.Join(stateDir, "users", retained[0].ID))
 	if err != nil {
 		t.Fatal(err)
 	}
