@@ -704,6 +704,17 @@ func TestQueuedMailWaitsForUnreadableKeys(t *testing.T) {
 	if got := fx.texts(fx.b, "INBOX"); len(got) != 0 {
 		t.Errorf("something arrived: %q", got)
 	}
+	// Nothing else that stops a delivery starts the count again.
+	check(fx.orgFixture, settings.Write([]byte("{}")))
+	id = alone()
+	unreadable()
+	recover(id, 24*time.Hour)
+	must1(fx.srv.users.SetPaused(fx.a.ID, true))
+	recover(id, 24*time.Hour+30*time.Minute)
+	must1(fx.srv.users.SetPaused(fx.a.ID, false))
+	if got := recover(id, 25*time.Hour+time.Minute); got != "failed" {
+		t.Errorf("a pause in between: %s", got)
+	}
 	// A worker without the rule sends nothing of a member's.
 	check(fx.orgFixture, settings.Write([]byte("{}")))
 	id = alone()
@@ -711,6 +722,44 @@ func TestQueuedMailWaitsForUnreadableKeys(t *testing.T) {
 	out.Sealed = nil
 	if _, err := out.Submit(t.Context(), fx.a.ID, id, 0); !errors.Is(err, sso.ErrNativeOutboundHeld) || fx.states(id) != "queued" {
 		t.Errorf("without the rule: %v, %s", err, fx.states(id))
+	}
+}
+
+// What stops all mail decides before the rule: the message waits as it is, and nobody is told
+// that it ended.
+func TestHeldMailIsNotReturned(t *testing.T) {
+	for why, hold := range map[string]func(*ruleFixture) (release func()){
+		"a paused person": func(fx *ruleFixture) func() {
+			must1(fx.srv.users.SetPaused(fx.a.ID, true))
+			return func() { must1(fx.srv.users.SetPaused(fx.a.ID, false)) }
+		},
+		"an organisation that isn't served": func(fx *ruleFixture) func() {
+			setOrg(t, fx.srv.tenancy, fx.a.OrgID, "suspended", true, `{}`)
+			return func() { setOrg(t, fx.srv.tenancy, fx.a.OrgID, "active", true, `{}`) }
+		},
+		"a restored server": func(fx *ruleFixture) func() {
+			hold := vol.OpenDocument(filepath.Join(fx.srv.stateDir, sso.NativeRestoreHoldFile))
+			check(fx.orgFixture, hold.Write([]byte("{}")))
+			return func() { check(fx.orgFixture, hold.Remove()) }
+		},
+	} {
+		t.Run(why, func(t *testing.T) {
+			fx := newRuleFixture(t)
+			b, _ := fx.equip(fx.b)
+			t.Setenv(config.InternalEncryptionEnv, "report")
+			id := fx.queue(fx.head(b, "held")+"\r\nbody\r\n", delivery(fx.readable(b), b))
+			t.Setenv(config.InternalEncryptionEnv, "enforce")
+			release := hold(fx)
+			_ = fx.srv.nativeOutbound().Recover(t.Context(), fx.a.ID, id)
+			release()
+			if got := fx.states(id); got != "queued" || len(fx.texts(fx.a, "INBOX")) != 0 || len(fx.texts(fx.a, "Drafts")) != 0 {
+				t.Errorf("held: %s", got)
+			}
+			_ = fx.srv.nativeOutbound().Recover(t.Context(), fx.a.ID, id)
+			if got := fx.states(id); got != "failed" || len(fx.texts(fx.a, "INBOX")) != 1 || len(fx.texts(fx.a, "Drafts")) != 1 {
+				t.Errorf("released: %s", got)
+			}
+		})
 	}
 }
 
