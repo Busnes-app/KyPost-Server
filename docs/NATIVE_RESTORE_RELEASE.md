@@ -55,7 +55,7 @@ A [run in parts](NATIVE_RESTORE_AUTHORITY.md#version-2-a-run-in-parts) meets P1 
 
 1. Flag, P6 session check, step-up (P5), then P6 on the confirmed account.
 2. Maddy confirmation; a fresh `VerifyDomain` for every configured domain, outside the fences (P8).
-3. Fences: domain → settings → directory → users → session. At least one proof from step 2 is still current; P1, P2, P3, P7 and P9 are recomputed; no release intent for this epoch exists (a `restoreRelease` from another epoch, restored from a post-release backup, is replaced; for a run in parts see [crash safety](#crash-safety)). P3 reads every mailbox, before the account transaction opens.
+3. Fences: domain → settings → directory → users → session. At least one proof from step 2 is still current; P1, P2, P3, P7 and P9 are recomputed; no release intent for this epoch exists (a `restoreRelease` from another epoch, restored from a post-release backup, is replaced; for a run in parts see [crash safety](#crash-safety)). P3 reads every mailbox, before the account transaction opens. The release of a run in parts changes no account and opens no account transaction at all: one that stays open makes PostgreSQL refuse serializable writes of every database on that server in the end.
 
 The writes, in order, each a crash point:
 
