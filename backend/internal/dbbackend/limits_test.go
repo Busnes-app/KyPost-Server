@@ -76,3 +76,50 @@ func TestSessionLimitsThroughPgBouncer(t *testing.T) {
 		t.Fatalf("with the role's shorter limits: %s, want 30s 5s 15s", got)
 	}
 }
+
+// PgBouncer hands a server process from one client to the next, and what a client asked for at
+// connect may reach only the first of them. Every one starts with the same settings, whatever
+// the one before it left: the timeouts, the empty search_path, the name, reads and writes.
+func TestEveryClientOfAServerProcessStartsAlike(t *testing.T) {
+	if os.Getenv("KYPOST_TEST_PGBOUNCER") == "" {
+		t.Skip("set KYPOST_TEST_PGBOUNCER when KYPOST_TEST_DATABASE_URL goes through PgBouncer")
+	}
+	RequirePostgres(t)
+	pgdialect.LimitSessions.Store(true)
+	t.Cleanup(func() { pgdialect.LimitSessions.Store(false) })
+	ctx := context.Background()
+	url := FreshDatabaseForTest(t) + "&statement_timeout=60s&application_name=kypost-alike"
+	last, again := 0, 0
+	for i := range 12 {
+		p, err := pgdialect.NewPool(url, pgdialect.PoolOptions{MaxConns: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := p.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pid int
+		var got string
+		if err := c.QueryRow(ctx, `SELECT pg_backend_pid(), concat_ws(' ', current_setting('statement_timeout'), current_setting('lock_timeout'),
+			current_setting('idle_in_transaction_session_timeout'), current_setting('search_path'), current_setting('application_name'),
+			current_setting('default_transaction_read_only'), current_setting('default_transaction_isolation'))`).Scan(&pid, &got); err != nil {
+			t.Fatal(err)
+		}
+		if want := `1min 5s 30s "" kypost-alike off read committed`; got != want {
+			t.Errorf("client %d on process %d (before: %d): %s, want %s", i, pid, last, got, want)
+		}
+		if pid == last {
+			again++
+		}
+		last = pid
+		if _, err := c.Exec(ctx, `SET statement_timeout = 0; SET lock_timeout = 0; SET search_path = pg_temp; SET default_transaction_read_only = on; SET default_transaction_isolation = 'serializable'`); err != nil {
+			t.Fatal(err)
+		}
+		_ = c.Hijack().Close(ctx) // no reset of ours
+		p.Close()
+	}
+	if again < 2 {
+		t.Fatalf("only %d of 12 clients got the process of the one before: this proves nothing", again)
+	}
+}

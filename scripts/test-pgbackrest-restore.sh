@@ -24,7 +24,7 @@ restore)
 FROM postgres:18
 RUN apt-get update && apt-get install -y --no-install-recommends pgbackrest pgbouncer && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /repo && chown postgres /repo && printf '[global]\nrepo1-path=/repo\nrepo1-retention-full=1\nstart-fast=y\nlog-level-console=warn\n[t]\npg1-path=/pg\n' >/etc/pgbackrest.conf && install -d -o postgres -m 700 /pg
-RUN printf '[pgbouncer]\nlisten_addr=*\nlisten_port=6432\nauth_type=scram-sha-256\nauth_user=bouncer\nauth_file=/etc/pgbouncer/userlist.txt\npool_mode=session\nignore_startup_parameters=statement_timeout,lock_timeout,idle_in_transaction_session_timeout\n[databases]\n*=host=127.0.0.1 pool_size=52 server_lifetime=1\n' >/etc/pgbouncer/pgbouncer.ini && echo '"bouncer" "test"' >/etc/pgbouncer/userlist.txt && chown -R postgres /etc/pgbouncer
+RUN printf '[pgbouncer]\nlisten_addr=*\nlisten_port=6432\nauth_type=scram-sha-256\nauth_user=bouncer\nauth_file=/etc/pgbouncer/userlist.txt\npool_mode=session\nignore_startup_parameters=extra_float_digits,options,idle_in_transaction_session_timeout,statement_timeout,lock_timeout\n[databases]\n*=host=127.0.0.1 pool_size=52 server_lifetime=1\n' >/etc/pgbouncer/pgbouncer.ini && echo '"bouncer" "test"' >/etc/pgbouncer/userlist.txt && chown -R postgres /etc/pgbouncer
 ENV PGDATA=/pg
 D
 	trap 'docker rm -fv "$name" >/dev/null 2>&1 || true' EXIT
@@ -40,7 +40,7 @@ D
 	export KYPOST_PGBACKREST_CONTAINER=$name KYPOST_TEST_PGBACKREST=$here/test-pgbackrest-restore.sh
 	export KYPOST_TEST_DATABASE_URL="postgres://kypost:test@$port/kypost?sslmode=disable"
 	cd "$here/../backend"
-	KYPOST_TEST_PGBOUNCER=1 go test -count=1 -timeout 3m -v -run '^TestSessionLimitsThroughPgBouncer$' ./internal/dbbackend
+	KYPOST_TEST_PGBOUNCER=1 go test -count=1 -timeout 3m -v -run '^(TestSessionLimitsThroughPgBouncer|TestEveryClientOfAServerProcessStartsAlike)$' ./internal/dbbackend
 	go test -count=1 -p 1 -timeout 5m -v -run '^(TestHostedRestoreToMailAgain|TestFenceRestoredCommand|TestNothingActsOnADatabaseRestoredUnderneath)$' ./internal/api ./internal/app
 	;;
 *)
