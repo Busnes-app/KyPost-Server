@@ -174,6 +174,20 @@ func (s *Store) DeactivateForRestoreRelease(ctx context.Context, prepare func(cu
 	}, commit)
 }
 
+// ReadForRestoreRelease runs a release that changes no account. With accounts in a database no
+// transaction is open while release runs: it can take many seconds, and one open serializable
+// transaction can make the whole PostgreSQL server refuse the others. A file stays locked.
+func (s *Store) ReadForRestoreRelease(ctx context.Context, release func(current []User) error) error {
+	if s.accounts == nil {
+		return s.WithCurrentUsers(ctx, release)
+	}
+	var current []User
+	if err := s.WithCurrentUsers(ctx, func(all []User) error { current = all; return nil }); err != nil {
+		return err
+	}
+	return release(current)
+}
+
 // ClearRestoredCredentials removes every account's password, authenticator and recovery
 // codes after a database restore, which may have brought back ones their owners had
 // changed. Encrypted private keys and the salt their owners unlock them with stay.

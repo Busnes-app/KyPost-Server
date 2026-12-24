@@ -80,6 +80,25 @@ func directoryIdentifier(s string) bool {
 		!strings.ContainsFunc(s, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) })
 }
 
+// DropUnusable forgets the name and the addresses of somebody inactive when they are no valid
+// identifiers. KyIdentity only trims names, and PostgreSQL stores no NUL. Ending an access
+// needs just the subject and the revision, and refusing it for the rest would keep the access
+// for good; somebody active is still refused for the name.
+func (u *DirectoryUser) DropUnusable() {
+	if u.Active == nil || *u.Active {
+		return
+	}
+	if !directoryIdentifier(u.UserName) {
+		u.UserName = ""
+	}
+	for _, e := range u.Emails {
+		if !directoryIdentifier(e.Value) {
+			u.Emails = nil
+			break
+		}
+	}
+}
+
 // Revision validates the resource for an event of the given type and returns
 // its revision, the n in `W/"n"`.
 func (u DirectoryUser) Revision(eventType string) (int64, error) {

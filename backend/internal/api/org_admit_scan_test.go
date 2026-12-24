@@ -102,6 +102,9 @@ var orgAdmitExempt = map[string]string{
 	"resyncOOOCalendars":            orgExemptWorker,
 	"StartNativeProvisioning":       orgExemptWorker + " (the ledger's subjects)",
 	"repairPass":                    orgExemptWorker + " (the ledger's subjects; moved out of StartNativeProvisioning)",
+	"confirmNativeRecoveryOperator": "the signed-in administrator's own account, for the step-up",
+	"recoveryNames":                 "the names of the person signed evidence names, only to take them out of that person's own error line",
+	"repairRecoveryPerson":          "repairs the person signed evidence names, inside the organisation's fence that the evidence or the person's binding gives (recoveryOrg)",
 	"deactivateAndRevoke":           "revokes the account a signed, org-checked directory event (bindDirectoryOrg) deactivates",
 	// Peers.
 	"handleHRMailbox": "answers 404 in multi mode before any lookup (K6)",

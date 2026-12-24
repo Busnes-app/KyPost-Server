@@ -540,6 +540,10 @@ drills and exports, keeps serving for 5 seconds, then gives ordinary requests 20
 running backups up to 16 minutes. A daemon gives up its role first, so another takes over
 while it drains. The Docker healthcheck still uses `/api/health`.
 
+On a hosted server the 200 also carries `"tenancy_sync":"failing"` when no server has synced
+with KyIdentity for 5 minutes, or ever. Mail still works then, so keep routing to it, but raise
+an alert: after 24 hours without a sync everybody is refused. The server log has an error line for each failed try.
+
 **Connection budget.** Each KyPost process (the api, the daemon, and the receiving
 processes when enabled) holds up to `KYPOST_DATABASE_POOL_SIZE` server connections
 (default 16, from 4 to 1000; native-mail server/daemon startup requires at least 6). At start
@@ -618,6 +622,7 @@ Every request answers within 14 seconds: past it KyPost answers `503` with `{"co
 | `/api/kydrive/` | 2 min | 3 min |
 | `/api/pgp/pickup` | 2 min | 3 min |
 | `/api/admin/native-recovery/repair` | 10 min | 11 min |
+| `/api/admin/native-recovery/release` | 10 min | 11 min |
 | `/api/admin/native-recovery/` | 2 min | 3 min |
 | `/api/admin/mail-relay` | 1 min | 2 min |
 | `/api/admin/mail-domain` | 1 min | 2 min |
