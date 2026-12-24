@@ -376,6 +376,9 @@ func (s *Server) keyOwnerOf(ctx context.Context, asker, address string) (hosted 
 	}
 	keyRead("settings")
 	settings, settingsErr := config.LoadUserSettingsContext(ctx, s.userSettingsPath(id))
+	if err := ctx.Err(); err != nil { // the next reading can't be stopped
+		return held, nil, err
+	}
 	keyRead("account")
 	u, userErr := s.users.Get(id)
 	var members []string

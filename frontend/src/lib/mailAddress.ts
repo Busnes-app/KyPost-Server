@@ -55,5 +55,13 @@ export function mailAddress(entry: string): string {
 /** The domain of a recipient, or "". */
 export const mailDomain = (entry: string) => mailAddress(entry).split("@")[1] ?? "";
 
-export const notAnAddressText = (entries: string[]) =>
-  `${entries.join(", ")} can't be sent to: write ${entries.length > 1 ? "each address" : "the address"} as name@example.com, without anything around it.`;
+/** What keeps an entry from being an address that mail can go to, for the person who wrote it. */
+function whyNot(entry: string): string {
+  const [, local = "", domain = ""] = /^(.*)@([^@]*)$/s.exec(bareEntry(entry)) ?? [];
+  if (/^\[.*\]$|^[\d.]+$/.test(domain)) return "an IP address can't stand after the @. Use an address with a domain name.";
+  if (/[^ -~]/.test(local)) return "the part before the @ can only have letters from a to z, digits and signs, no accents or other scripts. Ask them for an address without those.";
+  return "write one address as name@example.com, without anything around it.";
+}
+
+/** Names the entries nothing can be sent to, and says what is wrong with each. */
+export const notAnAddressText = (entries: string[]) => entries.map((entry) => `${entry} can't be sent to: ${whyNot(entry)}`).join(" ");

@@ -118,6 +118,9 @@ func (s *Server) internalAccounts(ctx context.Context, asker string, addresses [
 			return &unreadableAddress{asked, err}
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	after, err := s.nativeDomains.ReadSet()
 	if err == nil && (after.Generation != set.Generation || !slices.Equal(after.Retired, set.Retired) ||
 		!maps.EqualFunc(after.Domains, set.Domains, func(a, b sso.NativeDomain) bool { return a.Established == b.Established })) {

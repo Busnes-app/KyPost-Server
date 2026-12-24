@@ -116,7 +116,7 @@ describe("resolveHostedRecipients", () => {
   it("finds the confirmed key and the own domain however the address is written", async () => {
     postJSON.mockImplementation(async (_url, { addresses }) => ({ results: addresses.map((a) => status(a, false)) }));
     saved.set("bob@out.test", [key(4, "O4")]);
-    for (const typed of ["bob@out.test (Bob)", '"bob"@out.test', '"eve@far.test" <bob@OUT.test>']) {
+    for (const typed of ["bob@out.test (Bob)", "bob@out.test(Bob)", "<bob@out.test> (Bob)", '"bob"@out.test', '"eve@far.test" <bob@OUT.test>']) {
       expect((await resolveHostedRecipients([typed], true, [])).results).toMatchObject([{ address: "bob@out.test", usable: true, publicKey: "key O4" }]);
     }
     expect((await resolveHostedRecipients(["ann@home.test (Ann)", "ann@B\u00dcCHER.test"], true, ["home.test", "xn--bcher-kva.test"])).results.map((r) => r.unreachable)).toEqual([true, true]);

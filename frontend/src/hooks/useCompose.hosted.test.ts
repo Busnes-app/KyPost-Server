@@ -312,6 +312,13 @@ describe("hosted compose", () => {
     expect(sendClientEncryptedMail).not.toHaveBeenCalled();
   });
 
+  it("splits off only those without a key when someone is in To and in Cc", async () => {
+    keyless.add("out@far.test");
+    const result = await compose({ to: ["bob@example.com", "out@far.test"], cc: ["bob@example.com", "cc@example.com"], bcc: ["bob@example.com"], sign: false });
+    await act(() => result.current.splitCompose());
+    expect([result.current.composeTo, result.current.composeCc, result.current.composeBcc].map((f) => f.tokens.map((t) => t.email))).toEqual([["bob@example.com"], ["bob@example.com", "cc@example.com"], ["bob@example.com"]]);
+  });
+
   /** Runs change while what save started waits for the server. */
   async function whileSaving(save: () => Promise<unknown>, change: () => void) {
     let answer = () => {};
