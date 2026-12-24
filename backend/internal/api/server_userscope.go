@@ -22,6 +22,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/groups"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/rules"
@@ -1221,7 +1222,7 @@ func (s *Server) revokeSharedCredentials(ctx context.Context, userIDs []string, 
 		return err
 	}
 	if tokenErr := s.globalStore.DeleteUserAgentTokens(ctx, userIDs...); tokenErr != nil {
-		s.logger.Error("failed to revoke agent tokens", "user_id", userIDs[0], "accounts", strconv.Itoa(len(userIDs)), "error", tokenErr.Error())
+		s.logger.Error("failed to revoke agent tokens", "user_id", userIDs[0], "accounts", strconv.Itoa(len(userIDs)), "error", logging.WithoutAddresses(tokenErr.Error()))
 		err = errors.Join(err, fmt.Errorf("revoke AI agent tokens: %w", tokenErr))
 	}
 	return err
@@ -1346,7 +1347,7 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 		}
 		return nil
 	}); err != nil {
-		s.logger.Error("failed to revoke carddav credential", "user_id", u.ID, "error", err.Error())
+		s.logger.Error("failed to revoke carddav credential", "user_id", u.ID, "error", logging.WithoutAddresses(err.Error(), u.Username))
 		errs = append(errs, fmt.Errorf("remove CardDAV credential: %w", err))
 	}
 	// Cut off the linked SSO identity — by flag, and only for an account that
@@ -1363,7 +1364,7 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 	// record is gone, which is nothing left to revoke.
 	if u.HasLocalCredential() && !preserveSSOLink {
 		if err := s.users.RevokeSSOLink(u.ID); err != nil && !errors.Is(err, users.ErrNotFound) {
-			s.logger.Error("failed to revoke sso link", "user_id", u.ID, "error", err.Error())
+			s.logger.Error("failed to revoke sso link", "user_id", u.ID, "error", logging.WithoutAddresses(err.Error(), u.Username))
 			errs = append(errs, fmt.Errorf("revoke SSO link: %w", err))
 		}
 	} else if u.SSOSub != "" && !preserveSSOLink {
@@ -1455,7 +1456,7 @@ func (s *Server) revokeUserDevices(ctx context.Context, userID string, why devic
 func (s *Server) revokePairingTokens(store *state.Store, userID string) error {
 	previous, err := store.RotateSubscriberID()
 	if err != nil {
-		s.logger.Error("failed to rotate subscriber id", "user_id", userID, "error", err.Error())
+		s.logger.Error("failed to rotate subscriber id", "user_id", userID, "error", logging.WithoutAddresses(err.Error()))
 		return fmt.Errorf("rotate subscriber id: %w", err)
 	}
 	if previous != "" {
