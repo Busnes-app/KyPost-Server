@@ -142,11 +142,33 @@ reply is on and inside its period. Only then does it fetch the raw message.
 - **External account:** the reply goes through the account's SMTP server, and a copy is
   appended to Sent, as the poller's existing oversize notice does.
 
+**Between people on a hosted server** the message never leaves the server, so the outbox itself
+offers it once it is stored and every lock is released (`sso.NativeOutbound.Arrived`,
+`processor.LocalReplies`). The sender doesn't wait for it.
+
+- **Who gets one:** somebody in the same organisation, read when the reply is sent. The outbox has
+  proved the sender's address, so no DKIM signature is asked for. People of other organisations are
+  outside. Blocked senders never get this far.
+- **Loops:** nothing the server writes itself is offered (`OutboundJob.AutoReply`, `System`). The
+  headers can't say so here, because encryption hides them.
+- **Once per message** counts the delivery's own number, since the apps show no `Message-ID`.
+- **No reply** also for mail to a masked address, to a mailbox others read too, or that a rule would
+  delete or put in Junk, and none from a disabled person or an organisation that isn't served.
+
+**On a hosted server a reply to anybody on the same server is encrypted** to the key they use now, or
+isn't sent (`api.MemberKeys`, `Poller.oooWire`): no key, a key that can't be read, and a masked or
+shared address, where a reply would show that somebody here owns it. "Only my contacts" is refused
+there, since the server can't read them; one saved earlier counts as off.
+
+Like the other automatic replies this is best effort. A stop of the server between storing the
+message and queueing the reply loses it, and at most 64 messages wait in each process. If the stop
+comes after the sender was noted as answered, they get no reply for up to four days.
+
 ## Routes
 
 | Route | Auth | Notes |
 |---|---|---|
-| `GET /api/mail/out-of-office` | session or paired device (`withMailAuth`) | `{settings…, active, remoteAllowed}`. `no-store`. |
+| `GET /api/mail/out-of-office` | session or paired device (`withMailAuth`) | `{settings…, active, remoteAllowed, contactsAllowed}`. `no-store`. |
 | `PUT /api/mail/out-of-office` | session + CSRF (`withAuth`), confirmed (`withSettingStepUp`) | Whole document, 32 KiB body limit, unknown fields refused. Needs the account credential (`authSecret` in the body) or, for a KySignOn session, an action-bound KySignOn confirmation (`403 sso_step_up_required`, replay with `X-Kypost-Step-Up`). Exception: a save that only turns a live reply off, with every other field as stored when the save runs (the inbox Turn off), needs none; any other difference needs the confirmation. A change is queued with the save (coalesced to one pending notice per setting kind, keeping the newest change time) and the poller puts a notice in the user's own inbox, retrying for up to 7 days and logging an error if it expires undelivered. Answers the stored document. |
 | MCP `get_out_of_office` | any agent token | |
 | MCP `set_out_of_office` | `mcp:organize` | Rules above. |

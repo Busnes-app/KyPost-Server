@@ -476,11 +476,13 @@ type runDeps struct {
 	wkdStore          *wkdpublish.Store
 	tenancy           *sql.DB
 	// sealed is the hosted send rule for a delivery about to leave the outbox (api DeliverySealed).
-	sealed      func(context.Context, mailbox.OutboundDelivery) (bool, error)
-	staffOrg    string
-	cells       []string
-	objects     *vol.Object // MH11 message bodies; nil in single mode
-	localSorter *processor.Poller
+	sealed func(context.Context, mailbox.OutboundDelivery) (bool, error)
+	// localReplies takes mail between people on a hosted server for an out-of-office reply.
+	localReplies func(sso.LocalArrival)
+	staffOrg     string
+	cells        []string
+	objects      *vol.Object // MH11 message bodies; nil in single mode
+	localSorter  *processor.Poller
 }
 
 // defaultEmbedModelDir is where the Dockerfile installs potion-base-8M,
@@ -597,6 +599,7 @@ func runDaemon(ctx context.Context, d runDeps) error {
 	}
 	defer stopLocalSorter()
 	d.localSorter = localSorter
+	d.localReplies = localReplies(ctx, d, localSorter)
 	d.sealed = sendRule(d)
 	waitMail := electMailRuntime(ctx, d)
 	waitDaemon := elect(ctx, d, worker.RoleDaemon, func(owned context.Context) {
@@ -644,6 +647,7 @@ func runDaemonRole(owned context.Context, d runDeps, backups *sync.WaitGroup) er
 	poller.SetStoredCopies(d.storedCopies)
 	if d.tenancy != nil {
 		poller.SetOrgGate(&tenancy.Gate{DB: d.tenancy, StaffOrg: d.staffOrg, Cells: d.cells})
+		poller.SetMemberKeys(memberKeys(d))
 	}
 	if d.nativeMail {
 		poller.EnableNativeMail()
@@ -771,6 +775,7 @@ func runServer(ctx context.Context, d runDeps) error {
 		return err
 	}
 	defer stopLocalSorter()
+	d.localReplies = localReplies(ctx, d, localSorter)
 	var onConfigUpdated func(config.Config)
 	if localSorter != nil {
 		onConfigUpdated = localSorter.UpdateConfig
@@ -829,6 +834,7 @@ func newAPIServer(d runDeps, onConfigUpdated func(config.Config)) *api.Server {
 	srv.SetKyCalendar(d.kycal)
 	srv.SetFeedbackSigner(d.feedbackSigner)
 	srv.SetSealedKeys(d.sealedKeys)
+	srv.SetLocalReplies(d.localReplies)
 	srv.SetKyDrive(d.kydrive)
 	srv.SetKyMessage(d.kymessage)
 	srv.SetKyPulse(d.kypulse)
@@ -857,6 +863,22 @@ func sendRule(d runDeps) func(context.Context, mailbox.OutboundDelivery) (bool, 
 		return nil
 	}
 	return api.SendRule(d.logger, d.users, d.store, d.tenancy, d.configDir, d.stateDir)
+}
+
+// memberKeys is the hosted key lookup for the replies a poller sends.
+func memberKeys(d runDeps) func(context.Context, string) (string, bool, error) {
+	if d.tenancy == nil {
+		return nil
+	}
+	return api.MemberKeys(d.logger, d.users, d.store, d.tenancy, d.configDir, d.stateDir)
+}
+
+// localReplies starts the out-of-office replies to mail between people on a hosted server.
+func localReplies(ctx context.Context, d runDeps, p *processor.Poller) func(sso.LocalArrival) {
+	if d.tenancy == nil || !d.nativeMail || p == nil {
+		return nil
+	}
+	return p.LocalReplies(ctx, sso.NewNativeDomainStore(d.configDir))
 }
 
 // readinessDrainDelay is how long a PostgreSQL replica keeps serving after /readyz turns 503,
@@ -929,6 +951,9 @@ func runAll(ctx context.Context, d runDeps) error {
 	defer mailbox.InstallSorter(poller.SortIncoming)()
 	defer mailbox.InstallLocalSorter(poller.SortLocalIncoming)()
 	poller.SetConfigPath(d.configPath)
+	// ponytail: the outbox worker started above has none, so here a delivery that needed a
+	// second try gets no reply. Hosted servers run as separate processes, where it does.
+	d.localReplies = localReplies(ctx, d, poller)
 	srv := newAPIServer(d, poller.UpdateConfig)
 	stopComplaints, err := startComplaints(d, srv)
 	if err != nil {
@@ -939,6 +964,7 @@ func runAll(ctx context.Context, d runDeps) error {
 	poller.SetStoredCopies(d.storedCopies)
 	if d.tenancy != nil {
 		poller.SetOrgGate(&tenancy.Gate{DB: d.tenancy, StaffOrg: d.staffOrg, Cells: d.cells})
+		poller.SetMemberKeys(memberKeys(d))
 		mailbox.SetPoolCheck(srv.StoragePoolCheck)
 		mailbox.SetPoolCommit(srv.StoragePoolCommit)
 	}
@@ -1301,6 +1327,7 @@ func installLocalSorter(d runDeps) (*processor.Poller, func(), error) {
 	}
 	if d.tenancy != nil {
 		p.SetOrgGate(&tenancy.Gate{DB: d.tenancy, StaffOrg: d.staffOrg, Cells: d.cells})
+		p.SetMemberKeys(memberKeys(d))
 	}
 	p.EnableNativeMail()
 	remove := mailbox.InstallLocalSorter(p.SortLocalIncoming)

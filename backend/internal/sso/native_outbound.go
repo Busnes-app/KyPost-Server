@@ -81,6 +81,9 @@ type NativeOutbound struct {
 	// may have waited since before the rule applied, or a key was replaced since. An error
 	// holds the delivery. Nil holds what ServerWritten doesn't except of an org-bound owner.
 	Sealed func(context.Context, mailbox.OutboundDelivery) (bool, error)
+	// Arrived, if set, is told of each new message to somebody who is away, after it is stored
+	// and every lock is released. It must not wait.
+	Arrived func(LocalArrival)
 	// LocalBlocked optionally overrides the default receiving-store sender-block
 	// lookup for same-cell native-to-native local delivery.
 	LocalBlocked func(ctx context.Context, recipient NativeAssignment, orgID, from string, raw []byte) (bool, error)

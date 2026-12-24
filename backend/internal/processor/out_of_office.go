@@ -18,6 +18,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/rules"
 	"github.com/Busnes-app/kypost-server/backend/internal/sendadmit"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -275,6 +276,18 @@ func (p *Poller) sendOutOfOffice(ctx context.Context, uc userCtx, orig oooOrigin
 		skip("no_text")
 		return
 	}
+	var inReplyTo string
+	var refs []string
+	if domains == nil {
+		inReplyTo, refs = mailmsg.ReplyThreading(orig.messageID, orig.references, orig.inReplyTo)
+	}
+	reply := mailmsg.Message{From: account, To: []string{orig.sender}, Subject: subject,
+		Body: text, Mode: "plain", InReplyTo: inReplyTo, References: refs, AutoReplied: true}.Stamp().Build()
+	wire, reason := p.oooWire(ctx, u, orig.sender, reply)
+	if reason != "" {
+		skip(reason)
+		return
+	}
 	sum := sha256.Sum256([]byte(uc.id + "\x00" + uc.mailbox + "\x00" + orig.messageID))
 	key := hex.EncodeToString(sum[:])
 	if ok, err := uc.primaryStore().ClaimOutOfOfficeReply(ctx, key, orig.sender, uc.ooo.Period, now.Unix()); err != nil || !ok {
@@ -285,14 +298,7 @@ func (p *Poller) sendOutOfOffice(ctx context.Context, uc userCtx, orig oooOrigin
 		skip(refused)
 		return
 	}
-	var inReplyTo string
-	var refs []string
-	if domains == nil {
-		inReplyTo, refs = mailmsg.ReplyThreading(orig.messageID, orig.references, orig.inReplyTo)
-	}
-	reply := mailmsg.Message{From: account, To: []string{orig.sender}, Subject: subject,
-		Body: text, Mode: "plain", InReplyTo: inReplyTo, References: refs, AutoReplied: true}.Stamp().Build()
-	if err := p.sendOOO(ctx, uc, u, account, orig.sender, reply, domains); err != nil {
+	if err := p.sendOOO(ctx, uc, u, account, orig.sender, reply, wire, domains); err != nil {
 		if domains != nil {
 			p.log.Error("out-of-office reply failed", "user_id", uc.id, "message_id", logID)
 		} else {
@@ -303,6 +309,43 @@ func (p *Poller) sendOutOfOffice(ctx context.Context, uc userCtx, orig oooOrigin
 	p.log.Info("out-of-office reply sent", "user_id", uc.id, "message_id", logID)
 }
 
+// oooWire is reply as it goes to sender. On a hosted server it goes nowhere for an
+// organisation that isn't served, and a person on the same server gets it encrypted to their
+// current key or not at all: none for a masked address, whose owner that would give away.
+func (p *Poller) oooWire(ctx context.Context, u users.User, sender string, reply []byte) (wire []byte, refused string) {
+	g := p.hostedGate()
+	if g == nil {
+		return reply, ""
+	}
+	if err := g.Serve(ctx, u.OrgID); err != nil {
+		return nil, "org_not_served"
+	}
+	if p.memberKey == nil {
+		return nil, "keys_unreadable"
+	}
+	key, member, err := p.memberKey(ctx, sender)
+	switch {
+	case err != nil:
+		return nil, "keys_unreadable"
+	case !member:
+		return reply, ""
+	case key == "":
+		return nil, "no_key"
+	}
+	if wire, err = pgpmail.EncryptMIME(reply, []string{key}, nil); err != nil {
+		return nil, "not_encrypted"
+	}
+	return wire, ""
+}
+
+// hostedGate is the gate of a server with many organisations, else nil.
+func (p *Poller) hostedGate() *tenancy.Gate {
+	if g, ok := p.orgGate.(*tenancy.Gate); ok && g != nil && g.DB != nil {
+		return g
+	}
+	return nil
+}
+
 func (p *Poller) oooText(ctx context.Context, uc userCtx, u users.User, sender string, cfg config.Config) (string, string) {
 	if p.oooLocal(ctx, uc, u, sender) {
 		return uc.ooo.LocalMessage, ""
@@ -310,7 +353,8 @@ func (p *Poller) oooText(ctx context.Context, uc userCtx, u users.User, sender s
 	if !cfg.OutOfOfficeRemote || uc.ooo.RemoteMode() == config.RemoteOff {
 		return "", "remote_off"
 	}
-	if uc.ooo.RemoteMode() == config.RemoteContacts && !uc.knownSenders[sender] {
+	// A hosted server can't read the contacts: "my contacts" is refused there, and an older one is nobody.
+	if uc.ooo.RemoteMode() == config.RemoteContacts && (p.hostedGate() != nil || !uc.knownSenders[sender]) {
 		return "", "not_contact"
 	}
 	return uc.ooo.RemoteMessage, ""
@@ -333,7 +377,7 @@ func oooSubject(s string) string {
 // directory match proves nothing (KyPost H1): a colleague is the owner of an
 // active native address who belongs to u's own org.
 func (p *Poller) oooLocal(ctx context.Context, uc userCtx, u users.User, sender string) bool {
-	if g, ok := p.orgGate.(*tenancy.Gate); ok && g != nil && g.DB != nil {
+	if p.hostedGate() != nil {
 		return p.oooSameOrg(u, sender)
 	}
 	if uc.mailbox != "" {
@@ -404,10 +448,11 @@ func (p *Poller) admitOOO(ctx context.Context, u users.User, key, sender string,
 }
 
 // sendOOO sends the reply from the mailbox: native mail through the outbox,
-// which files Sent; an external account through its SMTP server, then Sent.
-func (p *Poller) sendOOO(ctx context.Context, uc userCtx, u users.User, from, to string, raw []byte, domains *sso.NativeDomainStore) error {
+// which files Sent; an external account through its SMTP server, then Sent. raw is for Sent
+// and wire, which may be encrypted, for the outbox.
+func (p *Poller) sendOOO(ctx context.Context, uc userCtx, u users.User, from, to string, raw, wire []byte, domains *sso.NativeDomainStore) error {
 	if uc.mailbox != "" {
-		wire, err := mailmsg.NormalizeSMTPMessage(raw)
+		wire, err := mailmsg.NormalizeSMTPMessage(wire)
 		if err != nil {
 			return err
 		}

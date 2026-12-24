@@ -25,6 +25,7 @@ version.
 
 ### Fixed
 
+- **An out-of-office reply reaches colleagues on hosted servers.** Mail between people on the same server never got one. Colleagues now get it once per absence, or every four days, encrypted to their key; without a usable key none is sent. "Only my contacts" is no longer offered there, because the server can't read them.
 - **Filter rules no longer judge encrypted mail by its outside.** A rule such as "subject does not contain …" matched every encrypted message, because the server sees only a placeholder subject and no text. Such conditions now match nothing on encrypted mail, on arrival and with "Run rules now", and the same holds for a message whose text couldn't be read. Rules about the sender, recipients and labels work as before.
 - **A personal block no longer keeps mail from a shared mailbox.** For mail between people on the same hosted server, only the organisation's blocks now count there, as they already did for mail from outside.
 - **A restore clears old phones and app passwords for every account that signs in through KyIdentity.** On a self-hosted server it did so only for accounts with a mailbox on the server. Accounts without one now also pair their phones again and set a new password for calendar and contacts apps after a restore. Local accounts keep theirs, as documented.

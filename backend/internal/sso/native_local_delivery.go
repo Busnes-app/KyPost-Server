@@ -32,6 +32,17 @@ type mailBlockGate interface {
 	MailBlockOwner(ctx context.Context, issuer, subject, mailbox string) (org string, shared bool, err error)
 }
 
+// LocalArrival is a message that a person on this server wrote to another one, who is away.
+// Mail the server writes itself never is one, whatever its headers say: encryption hides them,
+// so two people who are away would otherwise answer each other.
+type LocalArrival struct {
+	ID          string // of the delivery, in this server's outboxes
+	Owner       mailbox.Owner
+	Account, To string // the recipient's own address, and the one it was sent to
+	From        string
+	Raw         []byte
+}
+
 func jobDeliveryKinds(job mailbox.OutboundJob) (hasRemote, hasLocal bool) {
 	for _, d := range job.Deliveries {
 		if d.Local {
@@ -116,6 +127,7 @@ func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim,
 	}
 
 	var result error
+	var arrived *LocalArrival
 	settingsErr := s.Settings.WithCurrentSettings(deliverCtx, func(ctx context.Context, settings SSOSettings) error {
 		if !settings.Enabled || settings.IssuerURL != current.Issuer {
 			result = &textproto.Error{Code: 451, Msg: "identity settings unavailable"}
@@ -311,12 +323,17 @@ func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim,
 				default:
 					result = &textproto.Error{Code: 451, Msg: "local delivery storage error"}
 				}
+			} else if s.Arrived != nil && !c.system && userSettings.OutOfOffice.ActiveAt(now) {
+				arrived = &LocalArrival{ID: receipt.Delivery, Owner: ra.Owner, Account: ra.Address, To: rcpt, From: c.from, Raw: raw}
 			}
 			return nil
 		})
 	})
 	if settingsErr != nil {
 		return &textproto.Error{Code: 451, Msg: "local delivery authority unavailable"}
+	}
+	if result == nil && arrived != nil {
+		s.Arrived(*arrived)
 	}
 	return result
 }
