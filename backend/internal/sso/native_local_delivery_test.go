@@ -522,16 +522,18 @@ func TestNativeLocalDeliveryHostedPaidGateAndRealOrgGate(t *testing.T) {
 
 	admitter := sendadmit.Admitter{Store: ledger, Tenancy: cache, LocalDomains: domains.InternalSendDomains()}
 	sender := NativeOutbound{
-		ConfigDir:  cfgDir,
-		StateRoot:  root,
-		SecretDir:  secrets,
-		Accounts:   accounts,
-		Domains:    domains,
-		Settings:   NewStore(cfgDir),
-		SendLedger: ledger,
-		Orgs:       &tenancy.Gate{DB: cache, Cells: []string{"eu-central-1"}},
-		Admission:  admitter.Admit,
-		Install:    config.HostedSendQuota,
+		ConfigDir:       cfgDir,
+		StateRoot:       root,
+		SecretDir:       secrets,
+		Accounts:        accounts,
+		Domains:         domains,
+		Settings:        NewStore(cfgDir),
+		SendLedger:      ledger,
+		Orgs:            &tenancy.Gate{DB: cache, Cells: []string{"eu-central-1"}},
+		CheckEncryption: func(context.Context, mailbox.OutboundJob) error { return nil },
+		Sealed:          func(context.Context, mailbox.OutboundDelivery) (bool, error) { return true, nil },
+		Admission:       admitter.Admit,
+		Install:         config.HostedSendQuota,
 	}
 
 	signer, txt := testCellSigner(t, secrets)

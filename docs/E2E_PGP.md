@@ -1408,6 +1408,61 @@ changes no one's keys and no encryption output.
   `publicKey`/the send path still use the v4 key whenever there is one: no
   KyPost sender can encrypt to a v6 PQC key yet. P4 changes that.
 
+### Mail between members of a hosted server
+
+A hosted server accepts mail to an address of its own only encrypted to the key of that
+address. Without a usable key there is no readable copy instead: the message is refused.
+Self-hosted servers have no such rule.
+
+- **Who counts:** every address on the server's own mail domains, in any organisation, by
+  the same classification as the key lookup. Masked addresses and shared mailboxes have no
+  key yet. The sender's contacts play no part.
+- **No key:** the refusal lists these addresses in `noKey` as well. It doesn't say why
+  (setup not finished, masked, shared, switched off, no such address), because the lookup
+  doesn't either: a masked address must look like any other. A refusal tells who has a key,
+  so its addresses count towards the sender's lookup limits; past them the answer is
+  `429 key_lookup_limit` and names nobody. Addresses already looked up that day are free.
+- **Where:** `requireMemberEncryption` (`api/member_encryption.go`) runs in both send
+  routes, before the sending quota is charged or anything is stored, and in `NativeOutbound.queue`, which
+  every native message passes. There, `CheckEncryption` missing for an account in an
+  organisation refuses the message, so a new caller can't leave it out.
+- **What is checked:** the message holds nothing but ciphertext and its envelope says
+  nothing (`outboundscan.SealedMail`), and one of its session keys names a key of the
+  recipient that can be encrypted to now, v4 or v6 (`pgpmail.OpensWithCurrentKey`). The server
+  can't open the message, so it can't tell whether a named session key really works.
+  The separator between the parts is visible, so only the random ones our apps write pass.
+- **Kept copies:** Sent and Drafts copies must pass `SealedMail` too, also a draft saved by
+  itself.
+- **The only exception:** automatic replies, which this server writes itself
+  (`mailbox.OutboundJob.ServerWritten`). They are encrypted when they arrive, not before. The
+  owner accepted this for launch, and the website says so. No request field makes a message one.
+- **Calendar mail is no exception:** an invitation, change, cancellation or answer is
+  readable, so it goes by mail only to people on other servers. KyCalendar gets `409 encryption_required` and nothing is sent.
+- **Mail that waits is checked again** before every attempt to deliver it (`NativeOutbound.Sealed`,
+  `DeliverySealed`): it may have been stored while the server only counted, or a key was
+  replaced since. What the rule no longer allows isn't sent. The sender gets a notice in the
+  Inbox naming exactly who didn't get it, and where the message is: back in Drafts if nobody got
+  it, else in Sent. Deliveries to others go on. While a recipient's key can't be read, that
+  delivery waits and is tried again. A day after the message was queued it ends the same way,
+  once the keys have been unreadable for an hour at least; the notice then says that the keys
+  couldn't be read, not that there are none. A worker without the check holds all mail of organisations.
+- **Scheduled mail** is checked when it is accepted and when it is due; if the rule refuses it
+  by then, it goes back to Drafts.
+- **Unknown is not "no key":** a state that can't be read answers `503`, and nothing is sent.
+- **Switch:** `KYPOST_INTERNAL_ENCRYPTION` ([CONFIGURATION.md](CONFIGURATION.md)). Each
+  finding is one log line, `member encryption`, with the path, mode, reason and number of
+  recipients (`count`), and no address. With `report` a message that would be refused is sent,
+  exactly as it was written: also names in To and Cc stay, and don't count as a finding. Reading
+  the keys holds a send up for a second at most, for three sends at once; past either the
+  reason is `not_told`. Each message counts once, with path `outbox`; `saved_copy` comes from
+  the routes. Recipients without a key are the reason `no_key`.
+- **Clients follow the switch:** both lookup answers carry `encryptedOnly`, true while the
+  server refuses. A client then offers nothing readable for a `hosted` address.
+- **One form for each recipient:** no name, comment or quotes, and the domain in ASCII. The
+  lookup, saved keys, the rule and the delivery all use it (`asciiAddress`; the shared cases
+  for the apps are in `testdata/recipient-addresses.json`). A domain that can't be converted
+  counts as this server's without a key, never as one elsewhere.
+
 ## Mobile plan
 
 **Historical design and compatibility notes.** The former server-custody choice

@@ -64,6 +64,7 @@ func startNativeOutbound(ctx context.Context, d runDeps) <-chan struct{} {
 			a := sendadmit.Admitter{Store: d.store, Tenancy: d.tenancy, StaffOrg: d.staffOrg, LocalDomains: sender.Domains.InternalSendDomains()}
 			return a.Admit(ctx, id, u, recipients, install, now)
 		}
+		sender.Sealed = d.sealed
 	}
 	return startNativeOutboundRuntime(ctx, d, sender)
 }
