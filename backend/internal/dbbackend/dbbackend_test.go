@@ -250,7 +250,7 @@ func TestCatalogAndExists(t *testing.T) {
 	if _, err := Open(path, Options{Kind: "state"}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("open without create: %v", err)
 	}
-	db, err := Open(path, Options{Kind: "state", DDL: `CREATE TABLE IF NOT EXISTS t (a TEXT)`, Create: true})
+	db, err := Open(path, Options{Kind: "state", DDL: `CREATE TABLE IF NOT EXISTS native_devices (device_id TEXT, registered_at TEXT)`, Create: true})
 	if err != nil {
 		t.Fatal(err)
 	}

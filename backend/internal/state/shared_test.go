@@ -350,6 +350,18 @@ func TestSharedStateDevices(t *testing.T) {
 	if err := a.UpsertNativeDeviceByID(state.NativeDevice{DeviceID: "devOver", Platform: "ios"}); !errors.Is(err, state.ErrRegistrationLimit) {
 		t.Fatalf("device over the limit: %v", err)
 	}
+	must(t, a.UpsertNativeDeviceByID(state.NativeDevice{DeviceID: "dev3", Platform: "ios", SecretHash: "h3"}))
+	for _, step := range []struct {
+		hash string
+		left bool
+	}{{"other", true}, {"h3", false}} {
+		if removed, err := a.RemoveNativeDeviceWithSecret("dev3", step.hash); err != nil || removed == step.left {
+			t.Fatalf("removing dev3 with %s: %v, %v", step.hash, removed, err)
+		}
+		if _, ok, err := a.GetNativeDevice("dev3"); err != nil || ok != step.left {
+			t.Fatalf("dev3 after removing it with %s: %v, %v", step.hash, ok, err)
+		}
+	}
 	if ok, err := a.RemoveNativeDevice("devNew"); err != nil || !ok {
 		t.Fatalf("RemoveNativeDevice = %v, %v", ok, err)
 	}

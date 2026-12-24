@@ -236,6 +236,10 @@ func TestNativeRecoveryRepairIntentPrecedesAccountsAndRetainsHold(t *testing.T) 
 		}
 		t.Run(name, func(t *testing.T) {
 			life, root, settings, key, accounts, u := publishedRecoveryFixture(t, false)
+			// Restored while the app was off for them: the repair's evidence decides.
+			if _, err := accounts.SetPaused(u.ID, true); err != nil {
+				t.Fatal(err)
+			}
 			before, _ := accounts.List()
 			oldDirectory, _, _ := life.Directory(settings.IssuerURL, u.SSOSub)
 			err := applyPublishedRecoveryBatch(t, life, root, settings, key, accounts, stopAfterIntent)
@@ -250,6 +254,9 @@ func TestNativeRecoveryRepairIntentPrecedesAccountsAndRetainsHold(t *testing.T) 
 			after, _ := accounts.List()
 			if stopAfterIntent && !reflect.DeepEqual(before, after) {
 				t.Fatal("accounts changed despite interruption")
+			}
+			if now, _ := accounts.Get(u.ID); now.Paused != stopAfterIntent {
+				t.Fatalf("paused %v after the repair", now.Paused)
 			}
 			if err = applyPublishedRecoveryBatch(t, life, root, settings, key, accounts, false); err == nil {
 				t.Fatal("existing repair journal silently reapplied")

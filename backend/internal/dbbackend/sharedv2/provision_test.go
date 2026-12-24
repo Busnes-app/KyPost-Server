@@ -220,6 +220,22 @@ ALTER TABLE kypost_mail.messages DROP COLUMN expunged_at`); err != nil {
 	}
 }
 
+// A database with phones in it, provisioned before native_signin, gets the column with 0.
+func TestProvisionAddsNativeSignInToExistingDevices(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	if _, err := e.super.Exec(ctx, `ALTER TABLE kypost_user_state.native_devices DROP COLUMN native_signin;
+INSERT INTO kypost_user_state.native_devices (org_id, scope_id, device_id, platform, seq) VALUES ('orgA', 'userA', 'phone', 'android', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		e.provision(t, e.purgePriv.Public().(ed25519.PublicKey))
+		if n := count(t, e.super, `SELECT count(*) FROM kypost_user_state.native_devices WHERE device_id = 'phone' AND native_signin = 0`); n != 1 {
+			t.Fatal("the paired phone did not get native_signin = 0")
+		}
+	}
+}
+
 func TestScopeKeyRotationRetiresTheOldKey(t *testing.T) {
 	e := setup(t)
 	ctx := context.Background()

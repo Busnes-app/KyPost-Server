@@ -720,6 +720,22 @@ func (t *sqliteTx) Directory(issuer, subject string) (DirectoryState, bool, erro
 	return s, true, d.err
 }
 
+func (t *sqliteTx) ReleaseFloor(issuer, subject string) (NativeReleaseFloor, bool, error) {
+	key := directoryKey(issuer, subject)
+	if t.lifePut != nil {
+		floor, ok := t.lifePut.ReleaseFloors[key]
+		return floor, ok, nil
+	}
+	row, ok, err := t.row("SELECT value FROM release_floors WHERE key = ?", pgRow(t.postgres, "release_floors", []any{key})...)
+	if err != nil || !ok {
+		return NativeReleaseFloor{}, false, err
+	}
+	d := &rowDecoder{}
+	var floor NativeReleaseFloor
+	d.json(row[0], &floor)
+	return floor, true, d.err
+}
+
 const accountColumns = `a.revision, a.digest, a.desired_active, a.status, a.failure, a.primary_mailbox, a.legacy_mixed_use,
   m.kind, m.issuer, m.subject, m.state_root, m.message_bytes, m.payload_bytes, m.records, m.source,
   (SELECT address FROM addresses WHERE mailbox = a.primary_mailbox AND kind = 'primary')`
@@ -877,9 +893,15 @@ func (t *sqliteTx) read(tables []string) (lifecycleFile, *nativeLedger, error) {
 	return r.decode()
 }
 
+// lifecycleReadHook is a test seam: called before every read of the whole lifecycle.
+var lifecycleReadHook func()
+
 // storedLifecycle is the committed lifecycle, read once.
 func (t *sqliteTx) storedLifecycle() (lifecycleFile, error) {
 	if t.life == nil {
+		if lifecycleReadHook != nil {
+			lifecycleReadHook()
+		}
 		life, _, err := t.read(lifecycleTablesV3)
 		if err != nil {
 			return lifecycleFile{}, err

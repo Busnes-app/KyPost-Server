@@ -140,7 +140,7 @@ func (s *Server) sendITIP(ctx context.Context, eventID string, body []byte, seal
 	case err != nil:
 		return errUnavailable
 	// Dedicated administrator identities have no mailbox in native mode.
-	case !u.Active || u.SSOLinkRevokedAt != 0 || s.nativeMail && u.Role == users.RoleAdmin || !s.peerOrgAdmit(body, u):
+	case !u.Active || u.Paused || u.SSOLinkRevokedAt != 0 || s.nativeMail && u.Role == users.RoleAdmin || !s.peerOrgAdmit(body, u):
 		return refuse(http.StatusNotFound, "no_user", "no active KyPost account for this subject")
 	}
 	settings, err := config.LoadUserSettings(s.userSettingsPath(u.ID))

@@ -163,6 +163,8 @@ CREATE TABLE IF NOT EXISTS kypost_user_state.native_devices (
     PRIMARY KEY (org_id, scope_id, device_id),
     FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
 );
+-- Added after the first databases were provisioned; 0 counts as an ordinary paired phone.
+ALTER TABLE kypost_user_state.native_devices ADD COLUMN IF NOT EXISTS native_signin BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS native_devices_push ON kypost_user_state.native_devices (org_id, scope_id, push_token, platform);
 CREATE TABLE IF NOT EXISTS kypost_user_state.pull_notifications (
     org_id     TEXT   NOT NULL,

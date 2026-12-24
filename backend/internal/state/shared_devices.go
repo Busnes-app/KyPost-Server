@@ -44,7 +44,7 @@ func deviceArgs(scope string, d NativeDevice) ([]any, error) {
 		d.RegisteredAt, d.UpdatedAt, d.UserID, boolToInt(d.MFAApprover), d.Transport, d.SecretHash,
 		d.EnrollmentPublicKey, d.EnrollmentKeyAt, boolToInt(d.EncryptionEnrolled),
 		d.P256DH, sealed, versions, d.EnrolledVersion, d.EnrolledGeneration, d.EnrolledFingerprint, openpgp,
-		d.SSOIssuer, d.SSOClientID, d.SSOSubject, d.SSOSID, d.SSOIssuedAt, d.ExpiresAt, d.HardExpiresAt, d.BookOrg}, nil
+		d.SSOIssuer, d.SSOClientID, d.SSOSubject, d.SSOSID, d.SSOIssuedAt, d.ExpiresAt, d.HardExpiresAt, d.BookOrg, d.NativeSignIn}, nil
 }
 
 // sharedDeviceUpsert is insertDevice's statement on the shared layout: every
@@ -127,12 +127,13 @@ func (s *Store) upsertDeviceShared(device NativeDevice, mergeToken bool) error {
 		}
 		var seq int64
 		var registered, secret, bookOrg string
+		var nativeSignIn NativeSignInKeys
 		var approver int
 		var e enrollmentState
 		var sso deviceSSOState
-		err := tx.QueryRow(ctx, `SELECT seq, registered_at, mfa_approver, secret_hash, book_org, `+storedDeviceColumns+`
+		err := tx.QueryRow(ctx, `SELECT seq, registered_at, mfa_approver, secret_hash, book_org, native_signin, `+storedDeviceColumns+`
  FROM kypost_user_state.native_devices WHERE org_id = $1 AND scope_id = $2 AND device_id = $3`, s.org(), s.sid(), device.DeviceID).
-			Scan(append([]any{&seq, &registered, &approver, &secret, &bookOrg}, storedDeviceTargets(&e, &sso)...)...)
+			Scan(append([]any{&seq, &registered, &approver, &secret, &bookOrg, &nativeSignIn}, storedDeviceTargets(&e, &sso)...)...)
 		if err == nil {
 			if registered != "" {
 				device.RegisteredAt = registered
@@ -142,7 +143,7 @@ func (s *Store) upsertDeviceShared(device NativeDevice, mergeToken bool) error {
 				return err
 			}
 			if device.SSOIssuer == "" && secret != "" && secret == device.SecretHash {
-				device.BookOrg = bookOrg
+				device.BookOrg, device.NativeSignIn = bookOrg, nativeSignIn
 			}
 			sso.preserveInto(&device)
 			return s.insertDeviceShared(ctx, tx, scope, device, seq)

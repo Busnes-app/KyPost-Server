@@ -862,6 +862,15 @@ func (r *receivingRuntime) bindExpected(ctx context.Context, id, sender, recipie
 	if _, err := r.activeAddress(recipient); err != nil {
 		return err
 	}
+	// A paused person's mail waits at its sender like a suspended organisation's. Mail a
+	// hosted gateway accepted before (expected is set) is stored.
+	if expected == nil {
+		if u, err := r.accounts.Get(a.UserID()); err != nil && !errors.Is(err, users.ErrNotFound) {
+			return err
+		} else if err == nil && u.Active && u.Paused {
+			return errOrgUnavailable
+		}
+	}
 	// So is a refused plus tag or a paused or expired masked address: the
 	// sender learns nothing an unknown address would not tell them.
 	if refused, err := r.refusesAddress(a.UserID(), recipient, tagged); err != nil || refused {

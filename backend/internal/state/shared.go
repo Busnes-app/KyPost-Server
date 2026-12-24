@@ -91,6 +91,7 @@ func (s *Store) row(q string, args []any, dest ...any) error {
 type metaRW interface {
 	get(key string) (string, error)
 	set(key, value string) error
+	now() (ms int64, err error) // the database's clock
 }
 
 type sqlMeta struct {
@@ -102,6 +103,10 @@ type sqlMeta struct {
 
 func (m sqlMeta) get(key string) (string, error) { return metaString(m.q, key) }
 func (m sqlMeta) set(key, value string) error    { return setMeta(m.q, key, value) }
+func (m sqlMeta) now() (ms int64, err error) {
+	err = m.q.QueryRow(`SELECT ` + nowMillis()).Scan(&ms)
+	return ms, err
+}
 
 // scopeColumns are the meta keys spec §2.3 makes columns of the scope row
 // (pull_seq, a counter, is used directly); every other key is a scope_meta row.
@@ -145,6 +150,11 @@ func (m pgMeta) set(key, value string) error {
 	_, err := m.tx.Exec(m.ctx, `INSERT INTO kypost_user_state.scope_meta (org_id, scope_id, key, value) VALUES ($1, $2, $3, $4)
  ON CONFLICT (org_id, scope_id, key) DO UPDATE SET value = excluded.value`, m.s.org(), m.s.sid(), key, value)
 	return err
+}
+
+func (m pgMeta) now() (ms int64, err error) {
+	err = m.tx.QueryRow(m.ctx, `SELECT `+nowMillis()).Scan(&ms)
+	return ms, err
 }
 
 // metaTx runs fn over this store's meta: reads as single statements, writes
@@ -783,18 +793,31 @@ const (
  SET enrollment_public_key = $3, enrollment_key_at = $4, enrollment_envelope_versions = $5, openpgp = $6, updated_at = $7
  WHERE org_id = $1 AND scope_id = $2 AND device_id = $8`
 	sharedRecordDelivery = `UPDATE kypost_user_state.native_devices
- SET encryption_enrolled = 0, enrolled_version = $3, enrolled_generation = $4, enrolled_fingerprint = $5, updated_at = $6
+ SET encryption_enrolled = 0, enrolled_version = $3, enrolled_generation = $4, enrolled_fingerprint = $5, native_signin = 0, updated_at = $6
  WHERE org_id = $1 AND scope_id = $2 AND device_id = $7`
 	sharedConfirmEnrollment = `UPDATE kypost_user_state.native_devices SET encryption_enrolled = 1, openpgp = COALESCE($3, openpgp), updated_at = $4
  WHERE org_id = $1 AND scope_id = $2 AND device_id = $5 AND enrolled_version = $6 AND enrolled_generation = $7 AND enrolled_fingerprint = $8`
+	sharedConfirmSignInKeys = `UPDATE kypost_user_state.native_devices SET encryption_enrolled = 1, native_signin = 2, openpgp = $3, updated_at = $4,
+     enrolled_version = $5, enrolled_generation = $6, enrolled_fingerprint = $7
+ WHERE org_id = $1 AND scope_id = $2 AND device_id = $8 AND native_signin <> 0 AND enrolled_generation <= $9`
+	sharedMayHoldSignInKeys = `UPDATE kypost_user_state.native_devices SET native_signin = 3, updated_at = $3
+ WHERE org_id = $1 AND scope_id = $2 AND device_id = $4 AND (native_signin = 1 OR native_signin < 0)`
+	sharedKeyWriteStarts = `UPDATE kypost_user_state.native_devices SET ` + keyWriteStarts + `, updated_at = $3
+ WHERE org_id = $1 AND scope_id = $2 AND device_id = $4 AND (native_signin = 1 OR native_signin < 0)`
+	sharedKeyWriteFailed = `UPDATE kypost_user_state.native_devices SET ` + keyWriteFailed + `, updated_at = $3
+ WHERE org_id = $1 AND scope_id = $2 AND device_id = $4 AND native_signin < 0`
+	sharedForgetEnrollment = `UPDATE kypost_user_state.native_devices
+ SET encryption_enrolled = 0, enrolled_version = 0, enrolled_generation = 0, enrolled_fingerprint = '',
+     ` + removeCopy + `, updated_at = $3
+ WHERE org_id = $1 AND scope_id = $2 AND device_id = $4`
 	sharedSetEnrolled = `UPDATE kypost_user_state.native_devices SET encryption_enrolled = 1, openpgp = COALESCE($3, openpgp), updated_at = $4
  WHERE org_id = $1 AND scope_id = $2 AND device_id = $5`
 	sharedClearEnrolled = `UPDATE kypost_user_state.native_devices
- SET encryption_enrolled = 0, enrolled_version = 0, enrolled_generation = 0, enrolled_fingerprint = '', openpgp = COALESCE($3, openpgp), updated_at = $4
+ SET encryption_enrolled = 0, enrolled_version = 0, enrolled_generation = 0, enrolled_fingerprint = '', ` + forgetDelivery + `, openpgp = COALESCE($3, openpgp), updated_at = $4
  WHERE org_id = $1 AND scope_id = $2 AND device_id = $5`
 	sharedClearEnrollments = `UPDATE kypost_user_state.native_devices
  SET enrollment_public_key = '', enrollment_key_at = '', enrollment_envelope_versions = '[]',
-     encryption_enrolled = 0, enrolled_version = 0, enrolled_generation = 0, enrolled_fingerprint = '', updated_at = $3
+     encryption_enrolled = 0, enrolled_version = 0, enrolled_generation = 0, enrolled_fingerprint = '', ` + forgetDelivery + `, updated_at = $3
  WHERE org_id = $1 AND scope_id = $2 AND (enrollment_public_key <> '' OR enrollment_key_at <> ''
     OR encryption_enrolled <> 0 OR enrollment_envelope_versions NOT IN ('[]', '[2]')
     OR enrolled_version <> 0 OR enrolled_generation <> 0 OR enrolled_fingerprint <> '')`

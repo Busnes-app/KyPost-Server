@@ -112,7 +112,7 @@ don't apply.
 
 Before each notification, to a browser or a phone, KyPost checks its recipient. Somebody
 deactivated gets none, and neither does a hosted phone past its sign-in. While an organisation
-is suspended, or its status is too old or unreadable, its members get none either; their
+is suspended, the app is turned off for it, or its status is too old or unreadable, its members get none either; their
 subscriptions stay.
 
 ### Why a paired device is refused
@@ -124,10 +124,10 @@ names the reason only after the secret was checked. Act on `code`, never on the 
 | --- | --- | --- |
 | `401` `device_revoked` | The person was deactivated, removed or unlinked, the account is another person's now, the organisation was deleted, or this device was removed or signed out at KyIdentity | Erase the account's data on the device |
 | `401` `session_expired` | Only the sign-in is over: it expired, the sign-in settings changed, or KyIdentity was restored from a backup | Keep the data and ask for a sign-in |
-| `403` `org_not_active` | The person's organisation is known to be suspended or not served | Keep the data and the credential, say so, and try again later. No new pairing is needed |
+| `403` `org_not_active` | The person's organisation is known to be suspended or not served, or this app is turned off for them | Keep the data and the credential, say so, and try again later. No new pairing is needed |
 | `503` with `Retry-After` | Not known right now | Keep everything and try again |
 | `429` with `Retry-After` | Too many failed attempts from this address | Wait |
-| `401` without one of these codes | Unknown device or wrong secret | Ask for a new pairing; not a reason to erase |
+| `401` without one of these codes | Unknown device, wrong secret, or a pairing that ended while its person stayed | Ask for a new pairing; not a reason to erase |
 
 In hosted (multi-tenant) mode every paired device ends 14 days after its last use and at
 the latest 30 days after the sign-in it came from, QR-paired ones included; use never moves
@@ -147,8 +147,24 @@ update, and their apps erase their data.
 
 A device paired with a QR code gets `org_not_active` too. On a hosted server it belongs to the
 KyIdentity sign-in of the browser that showed the code, and gets the same answers as a
-signed-in device. On a self-hosted server it gets a plain `401` where a signed-in device gets `device_revoked` or `session_expired`. An app that doesn't know
+signed-in device. On a self-hosted server it hears `device_revoked` when its account is
+disabled or removed, or when the phone itself is removed. Ending every pairing because the
+password was changed or reset, or two-factor sign-in was cleared, gives it a plain `401` (pair
+again, keep the data), because its person is still there. The server can say why for 100 days
+after a removal; then it is a plain `401` too. So is the earlier secret of a phone that was
+paired again under the same device ID: it was superseded, not removed. A pairing left over from
+an earlier deactivation ends with a plain `401` when the person gets their access back. It keeps the device ID, the account ID, the
+hash of the device secret and the time for that, nothing else. An app that doesn't know
 `org_not_active` must treat any other `403` as an error to show, never as a removal.
+
+When a person's data is erased, or their whole organisation's (hosted servers), a phone that
+connects only afterwards still hears `device_revoked` for at least 100 days. For that the server keeps the
+hash of the phone's random secret and the day, and nothing that names a phone, a person or an
+organisation. Before the server says so, it looks through every account for a phone with that
+secret, since a restored backup can bring one back; while an account can't be read it answers `503`.
+The records of removed phones hold at most 50,000 rows; when that is reached, those
+of erased accounts go last, and a log line says how many went early. A phone paired so long ago that
+its secret is stored as an old scrypt hash is not covered; it is refused already and has to pair again.
 
 ## Push Relays (Cloudflare Workers)
 
@@ -184,6 +200,19 @@ Self-hosters need no Firebase account and no Apple Developer account. You never 
 
 Relay operators deploy both Workers and can still mint keys by hand. See [`worker/README.md`](../worker/README.md) and [`worker-apns/README.md`](../worker-apns/README.md) for setup, secrets, and key management.
 
+### The phone a push is for
+
+An Android push through Firebase carries `deviceId` in its `data`: the opaque ID
+the phone got when it was paired. Firebase can deliver a push after the phone was
+paired with another account, where it has another ID, and the app drops one that
+doesn't name its own. A push without the field is shown, so older servers keep
+working.
+
+Firebase takes at most 4096 bytes of `data`. When the ID and a long preview exceed
+that, the server shortens the preview (sender, subject, keywords, browser name),
+and sends the push without one if it still doesn't fit. App Pull has the whole
+preview. App Pull, UnifiedPush and Apple pushes don't carry the ID.
+
 ## Direct FCM (hosted)
 
 The hosted install sends Android pushes to Firebase itself, so push never goes
@@ -198,7 +227,7 @@ account in the Firebase project the app is built against.
 - `PUSH_RELAY_URL` must then be empty: the server refuses to start with both.
   iPhone and Mac pushes still go through `APNS_RELAY_URL` when it is set.
 - The server sends what the relay sends: a data-only, high-priority FCM v1
-  message with the same `data`. Each replica signs an RS256 token request with
+  message with the same `data`, the phone's `deviceId` included. Each replica signs an RS256 token request with
   the messaging scope only and caches the access token until five minutes before
   it expires. A `404 UNREGISTERED` from FCM removes the device, as the relay's
   `410` does.

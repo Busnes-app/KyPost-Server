@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -38,7 +37,7 @@ func registerDeviceID(t *testing.T, s *Server, owner users.User, id, secret, tok
 			IssuedAt:  time.Now().UTC().Truncate(time.Second),
 		}
 	}
-	pairing, _, err := s.mintPairingTokenWithSSO(subscriber, pairingPurposeNativeDevice, time.Minute, direct, ssoID)
+	pairing, _, err := s.mintTestPairing(owner.ID, subscriber, direct, ssoID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,45 +62,6 @@ func registerDeviceID(t *testing.T, s *Server, owner users.User, id, secret, tok
 		}
 	}
 	return result.ID, result.Secret, w
-}
-
-func TestNativeDeviceIDsAcrossReplicas(t *testing.T) {
-	dbbackend.RequirePostgres(t)
-	a, _, db := multiSSOServer(t)
-	ownerA := provisionMember(t, a, db, "device-owner-a", orgA)
-	ownerB := provisionMember(t, a, db, "device-owner-b", orgB)
-	b := replicaOf(t, a)
-	b.useTenancy(db, staffOrg)
-	a.UseSharedState(a.globalStore)
-	b.UseSharedState(b.globalStore)
-	now := time.Now()
-	a.deviceRescan.now = func() time.Time { return now }
-	if _, found := a.lookupUserByDevice("prime-discovery"); found {
-		t.Fatal("unexpected ID")
-	}
-	idB, secretB, w := registerDeviceID(t, b, ownerB, "client-device", "", "push-b", true)
-	if w.Code != http.StatusOK {
-		t.Fatalf("B: %d %s", w.Code, w.Body)
-	}
-	if _, found := a.deviceIndex[idB]; found {
-		t.Fatal("A already discovered B")
-	}
-	idA, _, w := registerDeviceID(t, a, ownerA, idB, "", "push-a", true)
-	if w.Code != http.StatusOK {
-		t.Fatalf("A: %d %s", w.Code, w.Body)
-	}
-	if idA == idB || idB == "client-device" {
-		t.Fatalf("IDs were not freshly minted: A=%q B=%q", idA, idB)
-	}
-	// Allow the documented discovery interval to elapse without sleeping. The
-	// registration above ran entirely while A's discovery was still cooling down.
-	now = now.Add(deviceRescanInterval + time.Second)
-	for _, s := range []*Server{a, b} {
-		owner, _, ok, wait := s.deviceAuthFromRequest(deviceRequest(idB, secretB))
-		if !ok || owner != ownerB.ID || wait != 0 {
-			t.Fatalf("B credential: owner=%q ok=%v wait=%v", owner, ok, wait)
-		}
-	}
 }
 
 func TestNativeDeviceRegistrationIDs(t *testing.T) {

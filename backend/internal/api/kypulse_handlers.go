@@ -133,7 +133,7 @@ func (s *Server) sendKyPulseAlert(ctx context.Context, eventID string, body []by
 	case err != nil:
 		return errUnavailable
 	// Dedicated administrator identities have no mailbox in native mode.
-	case !u.Active || u.SSOLinkRevokedAt != 0 || s.nativeMail && u.Role == users.RoleAdmin || !s.peerOrgAdmit(body, u):
+	case !u.Active || u.Paused || u.SSOLinkRevokedAt != 0 || s.nativeMail && u.Role == users.RoleAdmin || !s.peerOrgAdmit(body, u):
 		return errNoUser
 	}
 	out, f := s.kypulseOutbox(ctx, u)

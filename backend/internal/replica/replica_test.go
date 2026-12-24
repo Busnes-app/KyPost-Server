@@ -114,6 +114,111 @@ func TestExternalCellBudgetDefaultIsShared(t *testing.T) {
 	}
 }
 
+// asBefore is the record a server from before native_signin wrote: its address as written.
+func asBefore(t *testing.T, key string, vars map[string]string) map[string]string {
+	t.Helper()
+	out, err := Fingerprint(key, env(vars), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := maps.Clone(vars)
+	delete(plain, config.AndroidAssetLinksEnv)
+	delete(plain, config.AppleAppIDEnv)
+	unmarked, err := Fingerprint(key, env(plain), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out["SERVER_BASE_URL"] = unmarked["SERVER_BASE_URL"]
+	return out
+}
+
+// While phones can sign in, a server from before native_signin never runs beside one that knows it,
+// whichever starts second and whether or not the older one has the setting. With sign-in off a
+// rolling update goes on working.
+func TestNativeSignInRefusesServersWithoutTheColumn(t *testing.T) {
+	key := fingerprintKey(t)
+	record := func(vars map[string]string) map[string]string {
+		got, err := Fingerprint(key, env(vars), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	off := map[string]string{"KYPOST_TENANCY": "multi", "SERVER_BASE_URL": "https://mail.example.org"}
+	both := maps.Clone(off)
+	for _, name := range []string{config.AndroidAssetLinksEnv, config.AppleAppIDEnv} {
+		on := maps.Clone(off)
+		on[name], both[name] = "setting", "setting"
+		for other, older := range map[string]map[string]string{
+			"an older one with the setting": asBefore(t, key, on), "an older one without it": asBefore(t, key, off),
+			"this version without it": record(off),
+		} {
+			for order, names := range map[string][]string{"after": Diff(older, record(on)), "before": Diff(record(on), older)} {
+				if !slices.Equal(names, []string{"SERVER_BASE_URL"}) {
+					t.Errorf("%s: started %s %s: %v", name, order, other, names)
+				}
+			}
+		}
+	}
+	// The second platform joins a running deployment: every replica already knows the column.
+	for _, name := range []string{config.AndroidAssetLinksEnv, config.AppleAppIDEnv} {
+		one := maps.Clone(both)
+		delete(one, name)
+		if names := append(Diff(record(one), record(both)), Diff(record(both), record(one))...); len(names) != 0 {
+			t.Errorf("adding %s to the other platform is refused: %v", name, names)
+		}
+	}
+	// Off everywhere, and single-tenant installs, where these settings switch nothing on.
+	single := maps.Clone(both)
+	delete(single, "KYPOST_TENANCY")
+	for _, vars := range []map[string]string{off, single} {
+		if names := Diff(asBefore(t, key, vars), record(vars)); len(names) != 0 {
+			t.Errorf("a rolling update is refused: %v %v", vars, names)
+		}
+	}
+}
+
+// Through the real record: switching phone sign-in on is refused until it is accepted, and then
+// every replica with it starts and one without it does not.
+func TestSwitchingPhoneSignInOnNeedsAccept(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	st, key := globalStore(t, t.TempDir()), fingerprintKey(t)
+	t.Setenv("KYPOST_TENANCY", "multi")
+	t.Setenv("SERVER_BASE_URL", "https://mail.example.org")
+	t.Setenv(config.AndroidAssetLinksEnv, "")
+	t.Setenv(config.AppleAppIDEnv, "")
+	start := func() error { return CheckConfig(t.Context(), st, key, nil) }
+	refused := func(when string) {
+		t.Helper()
+		err := start()
+		if !errors.Is(err, ErrConfigMismatch) || !strings.Contains(err.Error(), "SERVER_BASE_URL") || !strings.Contains(err.Error(), config.AppleAppIDEnv) {
+			t.Fatalf("%s: %v", when, err)
+		}
+	}
+	if err := start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(config.AppleAppIDEnv, "TATYN4X57D.org.kysecurity.mail")
+	refused("sign-in on beside replicas without it")
+	refused("a second try") // the refusal recorded nothing
+	if changed, err := Accept(t.Context(), st, key, nil); err != nil || !slices.Equal(changed, []string{"SERVER_BASE_URL"}) {
+		t.Fatal(changed, err)
+	}
+	for range 2 {
+		if err := start(); err != nil {
+			t.Fatal("a replica with the accepted settings:", err)
+		}
+	}
+	t.Setenv(config.AppleAppIDEnv, "")
+	refused("a replica without sign-in beside others with it")
+	if _, err := Accept(t.Context(), st, key, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := start(); err != nil {
+		t.Fatal("switched off and accepted:", err)
+	}
+}
+
 // The SSO start rate joins the record only when changed: unset and the Compose default
 // leave an existing record byte for byte as it was.
 func TestSSOStartRateDefaultKeepsTheRecord(t *testing.T) {

@@ -524,6 +524,8 @@ No P3 report enables a v6 account switch; P4/P5 must check all enrolled devices.
 - **The device id comes from the verified credential**, never from the body. A device that
   could name another's id could mark a healthy device unreadable, or — worse — mark a
   device readable that can read nothing.
+- **Phones that signed in natively:** an iPhone can confirm the ring it opened at sign-in
+  without a delivery, with a `proof` signed by the v6 key; see [the rules](E2E_PGP.md#phones-that-signed-in-natively).
 - **Metered** by `meterDeviceWrite`: it mutates on a device credential, which no shared
   middleware meters.
 

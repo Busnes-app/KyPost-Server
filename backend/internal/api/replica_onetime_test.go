@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -33,7 +34,7 @@ func TestOneTimeAuthorityIsSpentOnceAcrossReplicas(t *testing.T) {
 	now := time.Now()
 	for round := range 5 {
 		// An MFA challenge's TOTP step, and an approved push's finish.
-		ch, err := a.mfaChallenges.CreateFenced("user-1", 1)
+		ch, err := a.mfaChallenges.CreateProven("user-1", 1, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -43,7 +44,7 @@ func TestOneTimeAuthorityIsSpentOnceAcrossReplicas(t *testing.T) {
 		if n := race(func(srv *Server) bool { return srv.mfaChallenges.ConsumeTOTPStep(ch.ID, 42) == nil }, a, b); n != 1 {
 			t.Fatalf("round %d: TOTP step consumed %d times", round, n)
 		}
-		push, _ := a.mfaChallenges.CreateFenced("user-1", 1)
+		push, _ := a.mfaChallenges.CreateProven("user-1", 1, nil)
 		if _, err := b.mfaChallenges.ResolvePushWithMatch(push.ID, "dev", true, push.MatchDigits); err != nil {
 			t.Fatal(err)
 		}
@@ -73,7 +74,7 @@ func TestOneTimeAuthorityIsSpentOnceAcrossReplicas(t *testing.T) {
 		// An SSO sign-in state.
 		st := "state-" + string(rune('a'+round))
 		a.ssoStates.issue(st, "iph_test", now)
-		if n := race(func(srv *Server) bool { return srv.ssoStates.take(st, time.Now()) }, a, b); n != 1 {
+		if n := race(func(srv *Server) bool { return srv.ssoStates.taken(st, time.Now()) }, a, b); n != 1 {
 			t.Fatalf("round %d: SSO state taken %d times", round, n)
 		}
 
@@ -120,5 +121,42 @@ func TestOneTimeAuthorityIsSpentOnceAcrossReplicas(t *testing.T) {
 		}, a, b); n != 1 {
 			t.Fatalf("round %d: export grant downloaded %d times", round, n)
 		}
+	}
+}
+
+// Sign-ins begun at A and finished at B stop counting against their address at A once its cap
+// binds; the ones still open go on counting, and a finished one is never redeemable again.
+func TestSignInsFinishedElsewhereFreeTheirAddress(t *testing.T) {
+	a, b := sharedPair(t)
+	a.ssoStates.perClient = 3
+	now := time.Now()
+	begin := func(step, id string, at time.Time, want error) {
+		t.Helper()
+		if err := a.ssoStates.issue(id, "office", at); !errors.Is(err, want) {
+			t.Fatalf("%s: %v, want %v", step, err, want)
+		}
+	}
+	for _, id := range []string{"one", "two", "three"} {
+		begin("under the cap", id, now, nil)
+	}
+	begin("three open", "four", now, errSSOAddressBusy)
+	if !b.ssoStates.taken("one", now) || !b.ssoStates.taken("two", now) {
+		t.Fatal("B could not finish A's sign-ins")
+	}
+	begin("asked a moment ago", "four", now.Add(900*time.Millisecond), errSSOAddressBusy)
+	rows := a.ssoStates.shared
+	a.ssoStates.shared = &recordingRows{} // can't be asked
+	begin("the database doesn't answer", "four", now.Add(time.Second), errSSOAddressBusy)
+	a.ssoStates.shared = rows
+	begin("two finished at B", "four", now.Add(2*time.Second), nil)
+	begin("two finished at B", "five", now.Add(2*time.Second), nil)
+	begin("three open again", "six", now.Add(4*time.Second), errSSOAddressBusy)
+	for id, open := range map[string]bool{"one": false, "two": false, "three": true, "four": true, "five": true} {
+		if a.ssoStates.taken(id, now) != open {
+			t.Fatalf("%s: redeemable is not %v", id, open)
+		}
+	}
+	if n := len(a.ssoStates.at) + len(a.ssoStates.counts); n != 0 {
+		t.Fatalf("%d entries left", n)
 	}
 }

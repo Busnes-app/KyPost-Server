@@ -435,3 +435,35 @@ func (s *Store) ListBySSOIssuer(issuer string) ([]User, error) {
 	}
 	return slices.DeleteFunc(all, func(u User) bool { return u.SSOIssuer != issuer }), nil
 }
+
+// LinkedSubjects reports which of subjects an account is linked to under any issuer, or
+// none. In table mode it reads the subject column alone, never an account record.
+func (s *Store) LinkedSubjects(subjects []string) (map[string]bool, error) {
+	linked := map[string]bool{}
+	if len(subjects) == 0 {
+		return linked, nil
+	}
+	if s.accounts != nil {
+		rows, err := s.accounts.QueryContext(context.Background(), `SELECT DISTINCT subject FROM accounts WHERE subject = ANY(?)`, subjects)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var subject string
+			if err := rows.Scan(&subject); err != nil {
+				return nil, err
+			}
+			linked[subject] = true
+		}
+		return linked, rows.Err()
+	}
+	err := s.withCachedUsers(func(all []User) {
+		for _, u := range all {
+			if slices.Contains(subjects, u.SSOSub) {
+				linked[u.SSOSub] = true
+			}
+		}
+	})
+	return linked, err
+}

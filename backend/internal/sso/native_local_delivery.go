@@ -200,6 +200,10 @@ func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim,
 					result = &textproto.Error{Code: 550, Msg: "unknown recipient"}
 					return nil
 				}
+				if ru.Paused { // as an organisation that is not receiving now
+					result = &textproto.Error{Code: 451, Msg: "recipient mailbox unavailable"}
+					return nil
+				}
 				admitted, err := life.admitNativeMailbox(ctx, r, s.StateRoot, current.Issuer, ru, x.Mailbox, nil)
 				if err != nil {
 					if errors.Is(err, ErrNativeMailboxUnknown) || errors.Is(err, ErrNativeAdministrator) {

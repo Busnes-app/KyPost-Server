@@ -34,6 +34,8 @@ type authorityStore interface {
 type authorityReader interface {
 	Initialized() (bool, error)
 	Directory(issuer, subject string) (DirectoryState, bool, error)
+	// ReleaseFloor is the subject's restore release floor, if it has one.
+	ReleaseFloor(issuer, subject string) (NativeReleaseFloor, bool, error)
 	// Account is the subject's primary mailbox: account, mailbox and primary address.
 	Account(issuer, subject string) (NativeAssignment, bool, error)
 	// Mailbox resolves a primary or extra mailbox; see nativeAssignments.mailbox.
@@ -524,6 +526,12 @@ func (t *jsonAuthorityTx) Directory(issuer, subject string) (DirectoryState, boo
 	life, err := t.Lifecycle()
 	d, ok := life.Directory[directoryKey(issuer, subject)]
 	return d, ok, err
+}
+
+func (t *jsonAuthorityTx) ReleaseFloor(issuer, subject string) (NativeReleaseFloor, bool, error) {
+	life, err := t.Lifecycle()
+	floor, ok := life.ReleaseFloors[directoryKey(issuer, subject)]
+	return floor, ok, err
 }
 
 // readLedger is the format check and the ledger bytes it read.

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -98,14 +97,26 @@ func (s *Server) handleSSOBackchannelLogout(w http.ResponseWriter, r *http.Reque
 		s.applyAgentTokensLogout(w, r, settings.ClientID, claims, gen)
 		return
 	}
-	if s.multiTenant() {
-		switch sso.LogoutReason(token) {
-		case sso.LogoutOrgNotActive:
-			s.applyOrgStoppedLogout(w, r, logoutOrg, gen)
+	switch reason := sso.LogoutReason(token); {
+	case reason == sso.LogoutOrgNotActive:
+		keep, err := s.orgStoppedOrPaused(r.Context(), claims, logoutOrg)
+		if err != nil {
+			// The error can quote an org ID; the line names none.
+			s.logger.Error("SSO logout for a stopped organisation or app not applied; KyIdentity sends it again", "error", "the organisation's or the person's status could not be read")
+			writeUnavailable(w)
 			return
-		case sso.LogoutSignInAgain:
-			signInAgain = true // ended like any other, but the phone keeps its data
 		}
+		if keep {
+			if s.loginParamsLimiter != nil {
+				s.loginParamsLimiter.refund(s.limiterAddr(r), gen)
+			}
+			s.logger.Info("SSO back-channel logout: already refused by status, sign-in kept")
+			writeJSON(w, http.StatusOK, map[string]any{"status": "org_status_read"})
+			return
+		}
+		signInAgain = true
+	case reason == sso.LogoutSignInAgain && s.multiTenant():
+		signInAgain = true // ended like any other, but the phone keeps its data
 	}
 
 	retain := time.Now().Add(ssoLoginLifetime)
@@ -150,39 +161,48 @@ func (s *Server) handleSSOBackchannelLogout(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"status": "logged_out"})
 }
 
-// applyOrgStoppedLogout handles a logout that came only because the organisation stopped
-// (sso.LogoutOrgNotActive). It ends nothing itself: a phone erases its data when it is told it
-// was revoked, and this phone goes on once the organisation is active again. What has to
-// stop is the organisation, so its status is read now rather than at the next poll; from
-// then on every credential of its members is refused, the web sessions ended, by that
-// status. Unreadable is 503, and KyIdentity delivers again. Nothing is recorded: a replay
-// only reads the status once more. If one of them is disabled or signs out later, KyIdentity
-// sends the logout again without the reason, and that one ends the device.
-func (s *Server) applyOrgStoppedLogout(w http.ResponseWriter, r *http.Request, org string, gen int64) {
-	_, held := s.heldEpoch() // the restore reads the list itself, in full
-	if held {
-		writeUnavailable(w)
-		return
+// orgStoppedOrPaused decides a logout that came only because the organisation stopped or this
+// app was turned off (sso.LogoutOrgNotActive). A phone erases its data when it is told it was
+// revoked, and this person has lost nothing of their own, so their sign-ins are kept (true)
+// where something else refuses them until it is over: the organisation's status, read now
+// rather than at the next poll, or a pause (pauseEvent). Nothing is recorded then. If one of
+// them is disabled or signs out later, KyIdentity sends the logout again without the reason.
+//
+// Otherwise nothing here would refuse them: the app is off for everyone or for the staff
+// organisation, which no organisation's status says, and the update that pauses them is
+// late or lost; or all of it is over already. The two look the same, so the sign-in ends as
+// expired, which erases nothing.
+//
+// An error is 503, and KyIdentity delivers again.
+func (s *Server) orgStoppedOrPaused(ctx context.Context, claims oidcverify.LogoutClaims, org string) (bool, error) {
+	if s.multiTenant() {
+		if _, held := s.heldEpoch(); held { // the restore reads the list itself, in full
+			return false, sso.ErrNativeRestoreHold
+		}
+	}
+	u, err := s.users.GetBySSOSubIssuer(claims.Issuer, claims.Subject)
+	switch {
+	case errors.Is(err, users.ErrNotFound), errors.Is(err, users.ErrNativeAccountConflict): // as for any logout
+	case err != nil:
+		return false, err
+	case u.Active && u.Paused:
+		return true, nil
+	}
+	if !s.multiTenant() || org == s.staffOrg { // orgServe never refuses the staff organisation
+		return false, nil
 	}
 	// One per member's sign-in arrives, so an organisation already known as stopped is not
 	// read again.
-	if err := s.orgServe(r.Context(), org); !errors.Is(err, tenancy.ErrNotServed) || errors.Is(err, tenancy.ErrStale) {
-		if err := s.pollOrgsShared(r.Context()); err != nil {
-			// The error can quote an org ID; the line names none.
-			s.logger.Error("SSO logout for a stopped organisation not applied; KyIdentity sends it again", "error", "suite directory unavailable or its answer malformed")
-			writeUnavailable(w)
-			return
-		}
-		// Still active after this read is not a reason to ask for another delivery.
-		// KyIdentity commits the status, its revision and the logouts in one transaction and
-		// lists from the same database, and this read began after the logout arrived. So the
-		// organisation was resumed since, and its members go on.
+	if served, err := s.orgServed(ctx, users.User{OrgID: org}); err == nil && !served {
+		return true, nil
 	}
-	if s.loginParamsLimiter != nil {
-		s.loginParamsLimiter.refund(s.limiterAddr(r), gen)
+	// KyIdentity commits the status, its revision and the logouts in one transaction, and this
+	// read begins after the logout arrived, so it can't miss a stop.
+	if err := s.pollOrgsShared(ctx); err != nil {
+		return false, err
 	}
-	s.logger.Info("SSO back-channel logout: organisation status read, devices kept")
-	writeJSON(w, http.StatusOK, map[string]any{"status": "org_status_read"})
+	served, err := s.orgServed(ctx, users.User{OrgID: org})
+	return !served, err
 }
 
 // agentTokensLogoutPrefix starts the sid of a logout that names no session: KyIdentity
@@ -429,11 +449,8 @@ func (s *Server) revokeNativeDevicesCoveredBy(ctx context.Context, event sso.Log
 	}
 
 	// If this user has never created a per-user state database, they hold no devices.
-	statePath := filepath.Join(s.userStateDir(u.ID), "state.db")
-	if !dbbackend.Postgres() {
-		if _, stErr := os.Stat(statePath); errors.Is(stErr, os.ErrNotExist) {
-			return 0, nil
-		}
+	if !s.userHasState(u.ID) {
+		return 0, nil
 	}
 	removed := 0
 	var pushErr error // reported, so the logout is delivered again, but the devices end first
@@ -452,7 +469,7 @@ func (s *Server) revokeNativeDevicesCoveredBy(ctx context.Context, event sso.Log
 			if dev.UserID == "" {
 				dev.UserID = u.ID
 			}
-			if err := s.recordEndedNativeDevice(ctx, dev, event.SignInAgain); err != nil {
+			if err := s.recordEndedNativeDevice(ctx, event.SignInAgain, dev); err != nil {
 				return err
 			}
 			ok, err := s.removeRevokedNativeDevice(ctx, store, dev)

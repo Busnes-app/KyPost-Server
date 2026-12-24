@@ -608,7 +608,8 @@ report, within about a minute. An org KyIdentity has reported no pool for gets e
 The staff org is exempt, and the org status answers below come first.
 
 Org status at `RCPT`, from the replicas' org cache whatever its age: a suspended or disabled org,
-or one not in the cache, gets `451 4.2.1` (exit 12), so senders retry. `deletion_scheduled` and
+or one not in the cache, gets `451 4.2.1` (exit 12), so senders retry. So does an active address
+whose owner has the app [turned off in KyIdentity](ACCOUNTS.md#when-the-app-is-turned-off-in-kyidentity). `deletion_scheduled` and
 `deleted` get the unknown-address `550 5.1.1` (exit 3), and that mail is lost. The staff org
 always receives.
 

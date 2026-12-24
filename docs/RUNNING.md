@@ -316,6 +316,7 @@ else is per container.
 | MFA challenges, step-ups, SSO states, pairing nonces, pending device approvals, export grants | PostgreSQL, each spent once across replicas |
 | Login, DAV, MCP, MFA, device, password-change, IMAP-login and review-pairing lockouts, the login budget, office budgets | PostgreSQL windows on database time: the limits are the same in total, never N times |
 | Proof-of-work spent set, KyCalendar and suite replay guards | PostgreSQL |
+| Which account a paired phone belongs to | PostgreSQL (`kypost_catalog.devices`): a phone signed in, paired or removed on one replica is so on every other at the next request |
 | Per-account meters (people, KyDrive, KyMessages, MCP calls, WKD, account writes, push polls, TLS pin, MFA push), cooldowns, office exempt count | Per replica: with N replicas each allows up to N times its limit (O4) |
 | Mail-import links, IMAP grants and job status | PostgreSQL: a link or grant is spent once on any replica (an IMAP password sealed under `SECRET_DIR/imap-import.key`); status and cancel reach the replica running the job, which reads as interrupted if that replica stops. The job itself runs where its upload or start landed |
 | `config.yaml`, office networks | Re-read by every replica within 5 seconds of a change |
@@ -386,7 +387,10 @@ is shorter), and longer while a backup drains (up to 16 minutes). `./scripts/upd
 is for the single container: with replicas it refuses and prints these commands, so
 automatic updates stop too. Disable the timer
 (`systemctl --user disable --now kypost-update.timer`) and upgrade by hand. A release that changes a shared setting's default also needs
-`accept-replica-config` (below) after the replicas stop.
+`accept-replica-config` (below) after the replicas stop. So does the first update to the version that
+added `native_signin`, if `KY_ANDROID_ASSETLINKS_JSON` or `KY_APPLE_APP_ID` is set, and switching
+phone sign-in on or off with them; the refusal then names `SERVER_BASE_URL`
+([why](E2E_PGP.md#hard-condition-for-switching-native-sign-in-on)).
 
 **Shared and per-host settings.** Every replica must have the same shared settings: the
 server URL, CAPTCHA, proxies and office networks, native mail, integrations, push relays,
@@ -599,6 +603,7 @@ Every request answers within 14 seconds: past it KyPost answers `503` with `{"co
 | `/api/contacts/*/photo` | 2 min | 3 min |
 | `/api/kydrive/` | 2 min | 3 min |
 | `/api/pgp/pickup` | 2 min | 3 min |
+| `/api/admin/native-recovery/repair` | 10 min | 11 min |
 | `/api/admin/native-recovery/` | 2 min | 3 min |
 | `/api/admin/mail-relay` | 1 min | 2 min |
 | `/api/admin/mail-domain` | 1 min | 2 min |

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -106,6 +107,16 @@ func (s *Server) handleUsersCreate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, u.Public())
 }
 
+// refusePausedEdit refuses an administrator's change to a paused person, whose access and
+// sign-ins must be found as they were once the pause is lifted. Deactivating is not asked.
+func refusePausedEdit(w http.ResponseWriter, u users.User) bool {
+	if !u.Paused {
+		return false
+	}
+	writeJSON(w, http.StatusConflict, map[string]any{"code": "paused", "error": brand.Name() + " is turned off for this person's organisation in KyIdentity. Turn it on there first. You can still deactivate the account here."})
+	return true
+}
+
 func (s *Server) handleUsersUpdate(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
@@ -136,6 +147,9 @@ func (s *Server) handleUsersUpdate(w http.ResponseWriter, r *http.Request) {
 	before, err := s.users.Get(id)
 	if err != nil {
 		writeUserStoreError(w, err)
+		return
+	}
+	if refusePausedEdit(w, before) {
 		return
 	}
 	// An administrator changing their own role keeps the session in use.
@@ -183,6 +197,9 @@ func (s *Server) handleUsersResetPassword(w http.ResponseWriter, r *http.Request
 	before, err := s.users.Get(id)
 	if err != nil {
 		writeUserStoreError(w, err)
+		return
+	}
+	if refusePausedEdit(w, before) {
 		return
 	}
 	destroysClientKey := before.PGPProtection() == users.PGPProtectionClient
@@ -271,6 +288,9 @@ func (s *Server) handleUsersReactivate(w http.ResponseWriter, r *http.Request) {
 		writeUserStoreError(w, err)
 		return
 	}
+	if refusePausedEdit(w, before) {
+		return
+	}
 	u, err := s.activateAccount(r.Context(), before)
 	if err != nil && !errors.Is(err, errCredentialsNotEnded) {
 		writeUserStoreError(w, err)
@@ -294,7 +314,12 @@ func (s *Server) handleUsersClearMFA(w http.ResponseWriter, r *http.Request) {
 		writeUserStoreError(w, err)
 		return
 	}
-	if !s.revokeSessionsFirst(w, id, "") {
+	before, err := s.users.Get(id)
+	if err != nil {
+		writeUserStoreError(w, err)
+		return
+	}
+	if refusePausedEdit(w, before) || !s.revokeSessionsFirst(w, id, "") {
 		return
 	}
 	u, err := s.users.DisableTOTP(id)
@@ -448,7 +473,7 @@ func writeUserStoreError(w http.ResponseWriter, err error) {
 func (s *Server) activateAccount(ctx context.Context, u users.User) (users.User, error) {
 	var current users.User
 	var storeErr error
-	err := s.revokeUserCredentialsHeld(ctx, u, "", false, func() (bool, error) {
+	err := s.revokeUserCredentialsHeld(ctx, u, "", false, accessReturning, false, func() (bool, error) {
 		cur, err := s.users.Get(u.ID)
 		if err != nil {
 			storeErr = err

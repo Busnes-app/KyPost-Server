@@ -164,7 +164,8 @@ CREATE TABLE IF NOT EXISTS native_devices (
 	sso_issued_at   INTEGER NOT NULL DEFAULT 0,
 	expires_at      INTEGER NOT NULL DEFAULT 0,
 	hard_expires_at INTEGER NOT NULL DEFAULT 0,
-	book_org TEXT NOT NULL DEFAULT ''
+	book_org TEXT NOT NULL DEFAULT '',
+	native_signin INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS native_devices_push ON native_devices(push_token, platform);
 
@@ -339,7 +340,8 @@ CREATE TABLE IF NOT EXISTS agent_tokens (
 	created_at   INTEGER NOT NULL,
 	last_used_at INTEGER NOT NULL DEFAULT 0,
 	expires_at   INTEGER NOT NULL DEFAULT 0,
-	credential_generation INTEGER NOT NULL DEFAULT 0
+	credential_generation INTEGER NOT NULL DEFAULT 0,
+	pairing_id   TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS agent_tokens_user ON agent_tokens(user_id);
 
@@ -436,7 +438,7 @@ CREATE TRIGGER IF NOT EXISTS sso_native_flows_no_prefix_update BEFORE UPDATE ON 
 WHEN NEW.prefix_leaf <> '' OR NEW.prefix_mid <> '' OR NEW.prefix_agg <> ''
 BEGIN SELECT RAISE(ABORT, 'sso_native_flows stores no address prefix'); END;
 CREATE INDEX IF NOT EXISTS sso_native_flows_expiry ON sso_native_flows(expires_at);
--- 100-day revocation tombstones for revoked native SSO devices (root state.db), keeping
+-- 100-day revocation tombstones for removed native devices (root state.db), keeping
 -- per-user native_devices live-only while allowing verified secret checks to return device_revoked.
 CREATE TABLE IF NOT EXISTS revoked_native_devices (
 	device_id   TEXT PRIMARY KEY,
@@ -574,6 +576,8 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	{"native_devices", "expires_at", "INTEGER NOT NULL DEFAULT 0"},
 	{"native_devices", "book_org", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "hard_expires_at", "INTEGER NOT NULL DEFAULT 0"},
+	// 0 counts as an ordinary paired phone (NativeSignInKeys).
+	{"native_devices", "native_signin", "INTEGER NOT NULL DEFAULT 0"},
 	// A notification queued before recipients were recorded decodes as "",
 	// addressed to every device, which is what the queue meant at the time.
 	{"pull_notifications", "device_ids", "TEXT NOT NULL DEFAULT ''"},
@@ -586,6 +590,8 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	{"agent_tokens", "expires_at", "INTEGER NOT NULL DEFAULT 0"},
 	// A token created before generations existed decodes as 0, as does its account.
 	{"agent_tokens", "credential_generation", "INTEGER NOT NULL DEFAULT 0"},
+	// "" is a token from before this was recorded; see AgentToken.PairingID.
+	{"agent_tokens", "pairing_id", "TEXT NOT NULL DEFAULT ''"},
 }
 
 func applyAdditiveColumns(db *sql.DB) error {
@@ -660,14 +666,15 @@ type execer interface {
 }
 
 const (
-	metaCheckpoint         = "checkpoint"
-	metaSubscriberID       = "subscriber_id"
-	metaDeliveryMode       = "native_delivery_mode"
-	metaPullSeq            = "pull_seq"
-	metaAICreditsExhausted = "ai_credits_exhausted"
-	metaAICreditsAt        = "ai_credits_exhausted_at"
-	metaOllamaNotified     = "ollama_update_notified_version"
-	metaServerNotified     = "server_update_notified_version"
+	metaCheckpoint          = "checkpoint"
+	metaSubscriberID        = "subscriber_id"
+	metaSubscriberRotatedAt = "subscriber_rotated_at"
+	metaDeliveryMode        = "native_delivery_mode"
+	metaPullSeq             = "pull_seq"
+	metaAICreditsExhausted  = "ai_credits_exhausted"
+	metaAICreditsAt         = "ai_credits_exhausted_at"
+	metaOllamaNotified      = "ollama_update_notified_version"
+	metaServerNotified      = "server_update_notified_version"
 	// Poll observability. The health check watches IMAP reachability, not the
 	// poller, so a daemon that has stopped ticking looks identical to a healthy
 	// one from /api/health — these are what tell the two apart.

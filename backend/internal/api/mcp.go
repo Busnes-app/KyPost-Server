@@ -184,7 +184,17 @@ func (s *Server) withMCPAuth(next http.Handler) http.Handler {
 		// never says which.
 		now := time.Now()
 		// A token from before a role change or deactivation is over, deleted or not.
-		ok := secretOK && userErr == nil && state.IsAgentScope(tok.Scope) && tok.CredentialGeneration == user.CredentialGeneration && (standing == nil || temporary)
+		ok := secretOK && userErr == nil && state.IsAgentScope(tok.Scope) && tok.CredentialGeneration == user.CredentialGeneration && (standing == nil || temporary || errors.Is(standing, errPaused))
+		if ok {
+			ended, err := s.agentTokenEnded(tok)
+			if err != nil {
+				s.mcpLockout.cancelAttempt(strike)
+				w.Header().Set("Retry-After", "5")
+				http.Error(w, "agent tokens are unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			ok = !ended
+		}
 		if ok && s.multiTenant() {
 			if tok.ExpiresAt == 0 {
 				if err := s.globalStore.BackfillAgentTokenExpiry(ctx, now.Unix(), int64(agentTokenMaxLifetime/time.Second), tok.UserID, tok.ID); err != nil {
@@ -231,8 +241,8 @@ func (s *Server) withMCPAuth(next http.Handler) http.Handler {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "administrator accounts cannot use AI agents; use your everyday identity"})
 			return
 		}
-		if temporary { // last, so it hides no refusal above
-			writeUnavailable(w)
+		if standing != nil { // last, so it hides no refusal above
+			writeSessionError(w, standing)
 			return
 		}
 		// The same mail admission withMailAuth applies.

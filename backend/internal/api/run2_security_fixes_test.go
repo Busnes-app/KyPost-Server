@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -90,7 +89,7 @@ func TestNativeRegisterConcurrentSameDeviceIDOnlyOneOwnerWins(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetOrCreateSubscriberID: %v", err)
 		}
-		token, _, err := srv.mintPairingToken(subscriberID, pairingPurposeNativeDevice, time.Minute, true)
+		token, _, err := srv.mintTestPairing("", subscriberID, true, nil)
 		if err != nil {
 			t.Fatalf("createPairingToken: %v", err)
 		}
@@ -134,14 +133,12 @@ func TestNativeRegisterConcurrentSameDeviceIDOnlyOneOwnerWins(t *testing.T) {
 		t.Fatalf("HTTP 200 count = %d, want exactly 1 (the loser must get 409, not both succeed)", oks)
 	}
 
-	srv.userMu.Lock()
-	owner, ok := srv.deviceIndex["shared-explicit-device-id"]
-	srv.userMu.Unlock()
-	if !ok {
-		t.Fatal("deviceIndex has no entry for the contested deviceId")
+	owner, ok, err := srv.lookupUserByDevice(t.Context(), "shared-explicit-device-id")
+	if err != nil || !ok {
+		t.Fatal("no owner is found for the contested deviceId", err)
 	}
 	if owner != aliceID && owner != bob.ID {
-		t.Fatalf("deviceIndex owner = %q, want alice (%q) or bob (%q)", owner, aliceID, bob.ID)
+		t.Fatalf("owner = %q, want alice (%q) or bob (%q)", owner, aliceID, bob.ID)
 	}
 }
 

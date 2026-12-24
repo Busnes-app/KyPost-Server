@@ -535,3 +535,38 @@ it("finishes its own failed sign-out on reload after another tab's sign-out ran 
   expect(logoutCalls()[1].headers["X-KyPost-Session"]).toBe(markA);
   expect(flag()).toBe("");
 });
+
+describe("while the app is turned off", () => {
+  const off = { code: "org_not_active", error: "turned off", userId: "user-a", sessionMark: markA };
+  const turnOff = (body: object) => {
+    const answer = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => (url === "/api/auth/me" ? json(403, body) : answer(url, init))));
+  };
+
+  it("signs out from the page that says so", async () => {
+    turnOff(off);
+    await renderApp();
+    expect(await screen.findByText(/is turned off for your organisation/, {}, { timeout: 5000 })).toBeTruthy();
+    await signOut();
+    await waitFor(() => expect(assign).toHaveBeenCalledWith("/login?signedOut=1"), { timeout: 5000 });
+    expect(logoutCalls().map((c) => c.headers["X-KyPost-Session"])).toEqual([markA]);
+    expect(clearDraftSnapshot).toHaveBeenCalledWith("user-a");
+    expect(screen.queryByText(/is turned off for your organisation/)).toBeNull();
+    expect(flag()).toBe("");
+  });
+
+  it("finishes a sign-out begun before", async () => {
+    setFlags(markA);
+    turnOff(off);
+    await renderApp();
+    await waitFor(() => expect(assign).toHaveBeenCalledWith("/login?signedOut=1"), { timeout: 5000 });
+    expect(logoutCalls()).toHaveLength(1);
+  });
+
+  it("offers no sign-out without a session to name", async () => {
+    turnOff({ code: "org_not_active" });
+    await renderApp();
+    expect(await screen.findByText(/is turned off for your organisation/, {}, { timeout: 5000 })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Sign out" })).toBeNull();
+  });
+});

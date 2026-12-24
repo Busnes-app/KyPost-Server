@@ -117,6 +117,8 @@ type Poller struct {
 	wg      sync.WaitGroup
 	tickSem chan struct{}
 
+	pollHook func() // for tests: called after each mailbox pass that ran
+
 	// wkdStore is the single instance-level WKD domain-claim store, shared
 	// with (the same *wkdpublish.Store instance as) the API server — see
 	// wkdpublish.Store's doc comment for why a shared instance matters.
@@ -886,7 +888,9 @@ func (p *Poller) tick() {
 	endReading()
 
 	for _, u := range all {
-		if !u.Active {
+		// A paused person's mail waits as it is: the checkpoint stays, so their rules and
+		// sorting run on all of it once they are back.
+		if !u.Active || u.Paused {
 			continue
 		}
 		modTime := time.Time{}
@@ -1047,6 +1051,9 @@ func mailCacheEntriesFromMessages(messages []imapadapter.Message) []mailcache.En
 func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime time.Time) error {
 	key := quietKey(u.ID, mailboxID)
 	p.setQuiet(key, quietMailbox{})
+	if !p.mayAct(u.ID) { // the tick's list can be minutes old by now
+		return nil
+	}
 	uc, a, err := p.mailboxTickContext(u, mailboxID, imapConfigModTime)
 	if err != nil {
 		return err
@@ -1096,6 +1103,10 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	mailCache := p.warmMailCache(u.ID, a, messages)
 	headersNeeded, headersErr := p.loadBatchHeaders(ctx, &uc, messages)
 	res := p.processBatch(ctx, uc, messages, mailCache, headersNeeded, headersErr)
+	if !p.mayAct(u.ID) {
+		p.commitCheckpoint(uc, checkpoint, nextCheckpoint, res.deferredIDs)
+		return res.ledgerErr
+	}
 	if mailboxID == "" && uc.kycalSub != "" {
 		p.processDeferred(ctx, uc)
 	}
@@ -1389,7 +1400,7 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 	// valid answer — see flagAppImpersonation.
 	ownAddress := p.accountAddress(uc.id)
 
-	if uc.kycalSub != "" {
+	if uc.kycalSub != "" && p.mayAct(uc.id) {
 		p.retryForwards(ctx, uc)
 	}
 	var res tickResult
@@ -1429,6 +1440,11 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 		}
 		uc := uc
 		uc.claim = lease
+		if !p.mayAct(uc.id) {
+			p.log.Info("account paused or ended, deferring remaining emails", "user_id", uc.id)
+			res.deferFrom(messages[i:])
+			break
+		}
 		// Anti-phishing runs ahead of everything below: a security verdict must
 		// not be rationed by the rate limit, nor skipped by a rule that moves,
 		// deletes or stops, or by a classifier failure. Flagging first also means
@@ -1512,6 +1528,10 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 			res.deferFrom(messages[i:])
 			break
 		}
+		if !p.mayAct(uc.id) { // again: forwarding and replying above can take a while
+			res.deferFrom(messages[i:])
+			break
+		}
 		messageCtx, messageCancel := context.WithTimeout(ctx, perMessageTimeout)
 		err = p.handleMessage(messageCtx, uc, msg)
 		messageCancel()
@@ -1519,7 +1539,7 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 		case errors.Is(err, errIncomingRateLimited):
 			res.rateLimited++
 			res.deferredIDs = append(res.deferredIDs, msg.ID)
-		case errors.Is(err, state.ErrLeaseLost):
+		case errors.Is(err, state.ErrLeaseLost), errors.Is(err, errMayNotAct):
 			res.deferredIDs = append(res.deferredIDs, msg.ID)
 		case err != nil:
 			res.failed++
@@ -1605,20 +1625,26 @@ func (p *Poller) commitCheckpoint(uc userCtx, checkpoint, next string, deferredI
 	return held
 }
 
-// recordTick logs the tick summary and persists it for the health page. Only
+// recordTick logs the summary of a tick that did something, and persists every one for the
+// health page. A line for each idle tick would push all others out of a busy server's log. Only
 // completed ticks reach here: every early return leaves the previous record so
 // its age keeps growing, which is the outage signal. A failed write is logged,
 // not returned — the tick's work is already done.
 func (p *Poller) recordTick(uc userCtx, fetched int, res tickResult, checkpointHeld bool) {
-	p.log.Info(
-		"user poll tick summary",
-		"user_id", uc.id,
-		"fetched", strconv.Itoa(fetched),
-		"processed", strconv.Itoa(res.processed),
-		"skipped_seen", strconv.Itoa(res.skippedSeen),
-		"failed", strconv.Itoa(res.failed),
-		"deferred_rate_limited", strconv.Itoa(res.rateLimited),
-	)
+	if res.processed+res.failed+res.rateLimited > 0 {
+		p.log.Info(
+			"user poll tick summary",
+			"user_id", uc.id,
+			"fetched", strconv.Itoa(fetched),
+			"processed", strconv.Itoa(res.processed),
+			"skipped_seen", strconv.Itoa(res.skippedSeen),
+			"failed", strconv.Itoa(res.failed),
+			"deferred_rate_limited", strconv.Itoa(res.rateLimited),
+		)
+	}
+	if p.pollHook != nil {
+		p.pollHook()
+	}
 	if err := uc.store.RecordPollTick(state.PollTick{
 		AtUTC:          time.Now().UTC().Format(time.RFC3339),
 		Fetched:        fetched,
@@ -2095,6 +2121,9 @@ func (p *Poller) handleMessage(ctx context.Context, uc userCtx, msg imapadapter.
 		if err != nil {
 			return err
 		}
+		if !p.mayAct(uc.id) { // the model can take minutes
+			return errMayNotAct
+		}
 		// No sender, subject, or user-defined label names. This logger writes
 		// to the instance-wide stderr log that GET /api/logs serves to ANY
 		// admin. Sender, subject, and label are recorded in the user's own
@@ -2221,6 +2250,25 @@ func (p *Poller) maybeSendPushNotification(uc userCtx, msg imapadapter.Message, 
 	p.webPushTo(uc, msg, selectedLabel, messageKeywords, pushTo{})
 }
 
+// errMayNotAct leaves a message for a later tick, uncounted: its owner may not be served now.
+var errMayNotAct = errors.New("the account is paused or ended")
+
+// mayAct reports whether background work may still act for userID: not once they are paused
+// (users.User.Paused) or their access ended, nor while that cannot be read. Asked right
+// before each step that works on their mail or sends something, since one tick can take
+// minutes. Storing mail that was accepted earlier never asks.
+func (p *Poller) mayAct(userID string) bool {
+	if p.users == nil {
+		return true
+	}
+	u, err := p.users.Get(userID)
+	if err != nil {
+		p.log.Error("cannot check an account before acting for it", "user_id", userID, "error", err.Error())
+		return false
+	}
+	return u.Active && !u.Paused
+}
+
 // errNotifyLater leaves a notification open: its recipient is refused now, but not for good.
 var errNotifyLater = errors.New("the recipient may not be notified now")
 
@@ -2239,8 +2287,14 @@ func (p *Poller) mayNotify(uc userCtx) (bool, error) {
 		p.log.Error("cannot check a notification's recipient", "user_id", uc.id, "error", err.Error())
 		return false, err
 	}
-	if !u.Active || p.orgGate == nil {
-		return u.Active, nil
+	if !u.Active {
+		return false, nil
+	}
+	if u.Paused {
+		return false, errNotifyLater
+	}
+	if p.orgGate == nil {
+		return true, nil
 	}
 	switch err = p.orgGate.Serve(p.lifetimeCtx(), u.OrgID); {
 	case err == nil:

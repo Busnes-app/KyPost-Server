@@ -379,7 +379,8 @@ v4 keys remain: they can still read old mail and receive v4 mail. Only devices
 reporting v6/RFC 9980 and X-Wing support can receive the new complete ring. All
 paired devices must acknowledge its current material generation and fingerprint
 before incoming encryption, browser Sent/drafts/autosaves and internal discovery
-use v6. A missing report, old generation or failed state read closes the gate.
+use v6, except a phone that
+[signed in and has no mail keys yet](E2E_PGP.md#phones-that-signed-in-natively). A missing report, old generation or failed state read closes the gate.
 The browser has no device row. No-device accounts can use v6 immediately.
 
 `pgpClient.pqc.test.ts`, `pgpUpgrade.test.ts`, `TestPQCConversion*`,

@@ -234,6 +234,9 @@ func TestEnrollmentColumnsAreAddedToAnExistingDatabase(t *testing.T) {
 	if devices[0].BookOrg != "" {
 		t.Fatal("upgrade granted book access")
 	}
+	if devices[0].NativeSignIn != NativeSignInNone {
+		t.Fatal("upgrade left a paired phone out of the v6 gate")
+	}
 	if !slices.Equal(devices[0].EnrollmentEnvelopeVersions, []int{}) {
 		t.Fatal("migration defaulted capabilities to a version")
 	}

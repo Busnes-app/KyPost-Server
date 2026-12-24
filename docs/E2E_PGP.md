@@ -849,7 +849,8 @@ Implemented:
   transport copy exists, the device must still publish the key it was sealed
   to; any mismatch, including an acknowledgement with no delivery behind it,
   is `409 {"pgpStateChanged": true, ...current values...}` and records
-  nothing. A legacy account keeps the boolean semantics (metadata, if
+  nothing. The one exception is an iPhone that got its mail keys while signing
+  in; see [phones that signed in](#phones-that-signed-in-natively). A legacy account keeps the boolean semantics (metadata, if
   sent, is checked with generation 0). `false` clears the marker and the
   delivery record, so a fresh delivery is needed before the device can be
   enrolled again. The device record exposes
@@ -1096,7 +1097,8 @@ Self-hosted installs keep everything above unchanged.
   and record 100-day tombstones (`revoked_native_devices`), so verified requests receive `401 device_revoked` or
   `401 session_expired`. A logout that KyIdentity sends only because the organisation stopped (`ky_reason: "org_not_active"`) leaves the
   device: it answers `403 org_not_active` until the organisation is active again, unless a second logout without the
-  reason follows. With `ky_reason: "sign_in_again"` (KyIdentity was restored from a backup) the device ends as
+  reason follows. If neither the organisation's status nor a pause of the person refuses it (the app is off for
+  everyone and the update is late), the device ends as `session_expired`. With `ky_reason: "sign_in_again"` (KyIdentity was restored from a backup) the device ends as
   `session_expired`. Any other reason counts as none. See
   [Why a paired device is refused](CLIENTS-AND-PUSH.md#why-a-paired-device-is-refused).
 
@@ -1636,8 +1638,9 @@ counts only phones that can currently be used, leaving out those an hour or more
 their end time (`state.HostedNativeDeviceBounds`): they are refused until they sign in
 again. A phone that signs in again with an app too old for v6 cannot open mail
 encrypted to v6 meanwhile. It must update the app and set up encrypted mail once
-more, and can then read all of it. Self-hosted phones always count. No-device accounts are
-ready; failed state reads are never readiness. A v6 certificate that is expired,
+more, and can then read all of it. Self-hosted phones always count, and so do all phones
+except one that [signed in and has no mail keys yet](#phones-that-signed-in-natively).
+No-device accounts are ready; failed state reads are never readiness. A v6 certificate that is expired,
 revoked or cannot encrypt now is never ready. Until ready, incoming encryption,
 Sent, drafts and autosaves use v4. The browser validates its unlocked ring against
 a fresh snapshot before self-encryption; missing or changed inventories refuse.
@@ -1661,6 +1664,144 @@ carries `X-KyPost-Classical-Recipients` inside its protected content, so a PQ Se
 copy still names classical deliveries without exposing Bcc on the wire. The web
 reader instead shows provenance as described below. Existing archives remain as
 received until P6; outside v6 publication remains P5.
+
+### Phones that signed in natively
+
+Each native sign-in adds a device row, before the phone holds any mail key. The
+server-owned `native_devices.native_signin` says where such a phone stands. It is
+never in an API response, and no request can set it directly.
+
+| Value | Meaning | `v6Ready` |
+|---|---|---|
+| 0 | every other phone: paired, enrolled at any time, or written by an older server | counts |
+| 1 | signed in natively, no mail keys yet | left out |
+| 2 | got the keys without a delivery and proved it | counts |
+| 3 | may hold keys nobody delivered, not proved yet | counts |
+| below 0 | is making the account's keys now, or such a write ended unclear; -1 is one write, -2 two | counts |
+
+| Event | Value |
+|---|---|
+| native sign-in adds the row | 1 |
+| the server is about to hand an iPhone the account's `keyring/1:` copy (`GET /api/pgp/bootstrap`, `GET /api/pgp/identity/wrapped`) | 1 or below 0 to 3. Android opens no such copy and stays |
+| the phone writes the account's keys with its setup token | 1 to -1 just before the write, one lower for each further write at the same time. Written: 3. Failed with the account unchanged: one higher, and from -1 back to 1. Failed in any other way: stays |
+| browser delivers a sealing to the phone | 0; it confirms like any enrolled phone |
+| the phone proves the current ring on `enrollment-state` | 3 or below 0 to 2; 2 stays. An iPhone also 1 to 2 |
+| owner removes the phone's copy | 0. An Android phone at 1 stays: it never had one |
+| a delivery record is cleared (key change, `encryptionEnrolled: false`) while the value is 1 | 0: an older server made that delivery |
+| pairing again: a new secret under the same ID, or a push token match | 0 |
+| any other key change or `encryptionEnrolled: false`; push address, codec report | unchanged |
+
+A failed write takes back only its own part, in one statement. So it cannot undo what another write
+by the same phone did in the meantime.
+
+Such a report counts only at 2, 3 or below 0, or at 1 with platform `ios`. It needs envelope version 6,
+`v6` and `rfc9980` in the same request, the account's current generation and
+fingerprint, a v2 keyring, a stored password envelope framed as `keyring/1:`, and a
+`proof`: an armored detached signature by the account's v6 key over the UTF-8 bytes
+
+```text
+kypost-signin-keys/v1\n<deviceId>\n<materialGeneration>\n<fingerprint, upper case>
+```
+
+with no newline at the end. `testdata/signin-keys-proof.json` is a fixed example that the server
+and the iPhone app both test. The proof is needed because nothing was delivered to this
+phone, and an enrolled phone may also use the device's PGP send routes: a stolen device
+credential alone must open neither. The record never goes back to an older generation,
+and the account is read again after the write; if its ring changed, the answer is 409.
+Everything else is the usual 409. The certificate must still be able to sign: a proof made
+before it expired or was revoked does not count.
+
+A phone at 2, 3 or below 0 holds new mail on the older key until it has proved the current ring. So the
+iPhone app sends its proof right after signing in and after every key change.
+
+An Android phone leaves 1 without a delivery only by making the account's keys with its setup token. No released Android
+app does that: Android 0.6.1.1 and today's `main` use the token only for
+`POST /api/auth/sso/keyring-binding`, and get their keys from a browser. So no Android release sends a
+proof, and none needs to. **The first Android release that makes the keys itself must send the proof
+in the same change,** or the account stays on the older key until that phone is removed.
+
+#### Hard condition for switching native sign-in on
+
+**Never let a server without `native_signin` run while native sign-in is on.** Such a server clears
+a delivery without moving a 1 to 0. New mail could then use a key that phone does not have.
+Android sign-in is on when `KY_ANDROID_ASSETLINKS_JSON` names a KyPost package.
+
+The start check enforces this. While `KY_ANDROID_ASSETLINKS_JSON` or `KY_APPLE_APP_ID` is set, the
+recorded value of `SERVER_BASE_URL` also carries the column's name. Every version compares that
+value. So a server from before the column, with or without the setting, refuses to start beside
+one with sign-in on, and that one refuses to start beside it. The error is:
+`this replica's shared settings differ from the deployment's: SERVER_BASE_URL`.
+
+- **Switching sign-in on for the first time is not a rolling change,** and neither is switching it
+  off. The first replica with the change refuses to start; the others go on working. Stop every
+  replica, run [`accept-replica-config`](RUNNING.md) once with the new setting, then start them.
+  After that a replica without the setting refuses to start too. Adding the second platform to
+  the first can be rolling: every replica already knows the column.
+- **Updating to this version with either setting in place** needs every old replica stopped. A rolling
+  update stops at the first new replica, which refuses to start; the old ones go on working. Stop
+  every replica, run [`accept-replica-config`](RUNNING.md) once with the new image, then start them.
+  This is needed once, not for later updates.
+- **Updating with neither setting in place** can be rolling as before.
+- **Before switching it on,** check what the start check cannot see: the column must be there. See
+  [Commands](#commands-for-native_signin).
+- **Before a rollback** to a version without the column, switch it off as above. A rollback with it on
+  refuses to start; do not accept the record with the older image.
+- **After any time in which both versions ran,** or a rollback, stop the older servers and run the
+  repair below once before switching it on again. The phones then count until a browser delivers the
+  keys to them, or they sign in again.
+
+#### Commands for native_signin
+
+A database has one of two layouts, and each has its own commands. Today's servers keep one schema per
+account; there `kypost_catalog.stores` lists the schemas. The shared tables are `kypost_user_state`.
+Run them with `psql`, with every replica stopped for the repair. With Compose that is
+`docker compose exec -T postgres psql -U kypost -d kypost -X -v ON_ERROR_STOP=1`; elsewhere use the
+role of `KYPOST_DATABASE_URL`. The shared tables need a superuser: any other role sees no rows and
+changes none, without an error.
+
+**One schema per account.** Check:
+
+```sql
+-- check, one schema per account
+SELECT count(*) FILTER (WHERE a.attname IS NOT NULL) AS with_column,
+       count(*) FILTER (WHERE a.attname IS NULL) AS without_column
+  FROM kypost_catalog.stores s
+  JOIN pg_namespace n ON n.nspname = s.schema
+  JOIN pg_class t ON t.relnamespace = n.oid AND t.relname = 'native_devices'
+  LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = 'native_signin' AND NOT a.attisdropped;
+```
+
+`with_column` must be more than 0. If it is 0, the new version has not run on this database. The server
+adds the column when it opens an account, before it reads or writes a phone there, so
+`without_column` only counts accounts that nobody has opened since.
+
+Repair. The query writes one `UPDATE` per account and `\gexec` runs them:
+
+```sql
+-- repair, one schema per account
+SELECT format('UPDATE %I.native_devices SET native_signin = 0 WHERE native_signin <> 0', s.schema)
+  FROM kypost_catalog.stores s
+  JOIN pg_namespace n ON n.nspname = s.schema
+  JOIN pg_class t ON t.relnamespace = n.oid AND t.relname = 'native_devices'
+  JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = 'native_signin' AND NOT a.attisdropped
+ ORDER BY s.schema
+\gexec
+```
+
+**Shared tables.** Check; the answer must be 1:
+
+```sql
+-- check, shared tables
+SELECT count(*) FROM pg_attribute
+ WHERE attrelid = to_regclass('kypost_user_state.native_devices') AND attname = 'native_signin' AND NOT attisdropped;
+```
+
+Repair:
+
+```sql
+-- repair, shared tables
+UPDATE kypost_user_state.native_devices SET native_signin = 0 WHERE native_signin <> 0;
+```
 
 ## Message protection in the web reader
 
