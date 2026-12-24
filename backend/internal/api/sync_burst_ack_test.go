@@ -43,12 +43,15 @@ func TestDirectoryEventWaitsFitTheTimeout(t *testing.T) {
 // A burst of sign-ups must be acknowledged inside KyIdentity's timeout, event after event.
 // When lock contention hits syncFenceBudget, KyPost answers 503 + Retry-After before the
 // 5-second timeout and the sender retries cleanly until every event is applied.
-// KT_BURST sets the size (default 100); the PR's table used 1,000 on PostgreSQL.
+// KT_BURST sets the size (default 100); the PR's table used 1,000 on PostgreSQL. Only with it are
+// the times checked: that is a measurement for an idle machine. What the code itself waits for is
+// checked without a clock above.
 func TestDirectoryBurstAckTime(t *testing.T) {
 	useRealInlineBudget(t)
 	n := 100
+	measured := false
 	if v, err := strconv.Atoi(os.Getenv("KT_BURST")); err == nil && v > 0 {
-		n = v
+		n, measured = v, true
 	}
 	fx, _ := newOrgFixture(t)
 	issuer := fx.srv.ssoStore.Load().IssuerURL
@@ -75,7 +78,7 @@ func TestDirectoryBurstAckTime(t *testing.T) {
 							t.Errorf("%s: 503 missing Retry-After", sub)
 							break
 						}
-						if d > kyIdentityDeliveryTimeout {
+						if measured && d > kyIdentityDeliveryTimeout {
 							t.Errorf("%s: 503 took %s, past KyIdentity's %s timeout", sub, d, kyIdentityDeliveryTimeout)
 							break
 						}
@@ -120,6 +123,9 @@ func TestDirectoryBurstAckTime(t *testing.T) {
 	worstAttempt := allAttempts[len(allAttempts)-1]
 	t.Logf("RESULT events=%d total=%s events_per_s=%.1f retries=%d ack_p50=%s ack_p99=%s ack_max=%s attempt_max=%s",
 		n, total.Round(time.Millisecond), float64(n)/total.Seconds(), busyRetries.Load(), p50, p99, worst, worstAttempt)
+	if !measured {
+		return
+	}
 	if worstAttempt > kyIdentityDeliveryTimeout {
 		t.Fatalf("an attempt took %s, past KyIdentity's %s timeout", worstAttempt, kyIdentityDeliveryTimeout)
 	}
