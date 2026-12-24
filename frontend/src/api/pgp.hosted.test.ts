@@ -100,17 +100,38 @@ describe("resolveHostedRecipients", () => {
   beforeEach(() => { postJSON.mockReset(); saved.clear(); found.clear(); });
   const status = (address: string, hosted: boolean) => ({ address, hasKey: false, ...(hosted ? { hosted } : {}) });
 
-  it("looks up keys for the server's own addresses only, and answers for each as it was typed", async () => {
+  it("looks up keys for the server's own addresses only, and answers for each in its one form", async () => {
     postJSON.mockImplementation(async (url, { addresses }) => ({
       results: url.endsWith("/check") ? addresses.map((a) => status(a, a.endsWith("@home.test")))
         : addresses.map((a) => (a === "none@home.test" ? { ...none, address: a } : { ...answer(6, "S6"), address: a }))
     }));
     const { results } = await resolveHostedRecipients(["Bob <Bob@home.test>", "none@home.test", "out@far.test", "bob@home.test"], true, []);
-    expect(results.map((r) => [r.address, r.usable])).toEqual([["Bob <Bob@home.test>", true], ["none@home.test", false], ["out@far.test", false], ["bob@home.test", true]]);
+    expect(results.map((r) => [r.address, r.usable])).toEqual([["Bob@home.test", true], ["none@home.test", false], ["out@far.test", false], ["bob@home.test", true]]);
     expect(postJSON.mock.calls.map(([url, body]) => [url, body])).toEqual([
       ["/api/pgp/recipients/check", { addresses: ["bob@home.test", "none@home.test", "out@far.test"], sign: true, acceptsV6: true }],
       ["/api/pgp/recipients/resolve", { addresses: ["bob@home.test", "none@home.test"], sign: true, acceptsV6: true }]
     ]);
+  });
+
+  it("finds the confirmed key and the own domain however the address is written", async () => {
+    postJSON.mockImplementation(async (_url, { addresses }) => ({ results: addresses.map((a) => status(a, false)) }));
+    saved.set("bob@out.test", [key(4, "O4")]);
+    for (const typed of ["bob@out.test (Bob)", '"bob"@out.test', '"eve@far.test" <bob@OUT.test>']) {
+      expect((await resolveHostedRecipients([typed], true, [])).results).toMatchObject([{ address: "bob@out.test", usable: true, publicKey: "key O4" }]);
+    }
+    expect((await resolveHostedRecipients(["ann@home.test (Ann)", "ann@B\u00dcCHER.test"], true, ["home.test", "xn--bcher-kva.test"])).results.map((r) => r.unreachable)).toEqual([true, true]);
+    expect(postJSON.mock.calls.flatMap(([, body]) => body.addresses).join()).not.toMatch(/[^a-z0-9@.,-]/);
+  });
+
+  it("asks nobody about an entry that is no address, and names it", async () => {
+    await expect(resolveHostedRecipients(["bob@out.test", "bob@out.test eve@far.test"], true, [])).rejects.toThrow(/^bob@out\.test eve@far\.test can't be sent to.*Nothing was sent\./);
+    expect(postJSON).not.toHaveBeenCalled();
+  });
+
+  it("never suggests a readable copy for someone on an own domain", async () => {
+    saved.set("ann@home.test", [key(4, "O4")]);
+    postJSON.mockImplementation(async (url, { addresses }) => ({ results: addresses.map((a) => (url.endsWith("/check") ? status(a, true) : { ...none, address: a })) }));
+    await expect(resolveHostedRecipients(["ann@home.test"], true, ["home.test"])).rejects.toThrow(/none now\. Ask them about it\. Nothing was sent/);
   });
 
   it("gives an address here without a key no readable copy where the server takes none", async () => {

@@ -45,6 +45,17 @@ describe("ComposeWindow New meeting", () => {
     expect(sign().disabled).toBe(false);
   });
 
+  it.each(["composeSending", "composeSavingDraft"])("locks the recipients and Sign during %s", (busy) => {
+    HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
+    const locked = () => [...["To", "Cc", "Bcc"].map((f) => screen.getByRole("combobox", { name: `${f} recipients`, hidden: true })), screen.getByRole("checkbox", { name: "Sign", hidden: true })]
+      .map((e) => (e as HTMLInputElement).disabled);
+    const { rerender } = render(<ComposeWindow compose={fake({ ...compose, composeSign: true, composeFromMasked: false })} mailboxes={[]} />);
+    expect(locked()).toEqual([false, false, false, false]);
+    rerender(<ComposeWindow compose={fake({ ...compose, composeSign: true, composeFromMasked: false, [busy]: true })} mailboxes={[]} />);
+    expect(locked()).toEqual([true, true, true, true]);
+    expect(screen.getAllByRole("button", { name: /^Remove /, hidden: true }).map((b) => b.getAttribute("aria-disabled"))).toEqual(["true", "true", "true"]);
+  });
+
   it("on a hosted server says who gets which copy, and has no Encrypt switch", () => {
     HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
     const show = (fields: Record<string, unknown>) => {

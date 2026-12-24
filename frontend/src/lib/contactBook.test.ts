@@ -294,6 +294,13 @@ it("tells a saved key that was revoked from one that expired", async () => {
   expect(await saved(publicKey.armor())).toMatchObject([{ fingerprint, encrypts: true, revoked: [] }]);
   const whole = await openpgp.revokeKey({ key: privateKey, format: "object" });
   expect(await saved(whole.publicKey.armor())).toMatchObject([{ fingerprint, encrypts: false, revoked: [fingerprint] }]);
+  // Found however the contact's address is written.
+  for (const value of ["person@example.test (Person)", '"Person"@EXAMPLE.test']) {
+    setContactSession({ scope, load: async () => key });
+    snapshot = { revision: 0, book: null, org: scope.orgId, subject: scope.userId,
+      legacy: [{ ...input, emails: [{ value }], uid: "one", createdAt: "", updatedAt: "", rev: 1, pgpKey: publicKey.armor() }] };
+    expect((await savedKeys([email])).get(email)).toMatchObject([{ fingerprint }]);
+  }
   const old = await openpgp.generateKey({ userIDs, format: "object", date: new Date(Date.now() - 86_400_000), keyExpirationTime: 60 });
   expect(await saved(old.publicKey.armor())).toMatchObject([{ encrypts: false, revoked: [] }]);
 });

@@ -1852,6 +1852,10 @@ hasn't named yet, Send stops once and names them.
   only counts. Nothing is remembered in the browser, so it can be written to as soon as it has
   a key. Domains match exactly. Staging's domain is covered by the account's own addresses.
 - **Unknown is not "no key":** if a lookup fails or leaves someone out, nothing is sent.
+- **One form for each recipient** (`mailAddress`, the same as the server's and shared as
+  `testdata/recipient-addresses.json`): the chip, the lookup, saved contacts, the own domains and the
+  deliveries all use it. What gives no clean `local@domain` can't be sent to, and compose names it.
+- **While a message is saved or sent** its recipients and Sign are locked.
 - **Copies:** one encrypted copy for To and Cc per key type, one for each Bcc; one readable
   copy for To and Cc, one for each Bcc. All go in one `/api/mail/send-pgp` request. Each
   shows the full To and Cc, and none names a Bcc recipient. All of them, the Sent copy and

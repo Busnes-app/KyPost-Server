@@ -1,4 +1,5 @@
 import { privateContacts, withBook, findRow, localRecipients, localSigners, publicInfo, savedKeys, signingVersionsNow, type SavedKey } from "../lib/contactBook";
+import { mailAddress, mailDomain, notAnAddressText } from "../lib/mailAddress";
 import { withSSOStepUp } from "./stepup";
 import { parseKeyringMetadata, type KeyringMetadata } from "../lib/pgpKeyring";
 import { getJSON, postJSON, putJSON, deleteJSON, HttpError } from "./client";
@@ -466,25 +467,23 @@ export async function resolveRecipientKeys(addresses: string[], sign = false): P
  */
 export async function resolveHostedRecipients(addresses: string[], sign: boolean, ownDomains: string[]): Promise<{ results: ResolvedRecipientKey[] }> {
   try {
-    const own = new Set(ownDomains.map((d) => d.toLowerCase()));
-    const { results } = await hostedRecipients(addresses, sign);
-    return { results: results.map((r) => (!r.usable && own.has(mailDomain(r.address)) ? { address: r.address, tier: "none", usable: false, unreachable: true } : r)) };
+    const clean = addresses.map(mailAddress);
+    const bad = addresses.filter((_, i) => !clean[i]);
+    if (bad.length > 0) throw new Error(`${notAnAddressText(bad)} Nothing was sent.`);
+    return await hostedRecipients(clean, sign, new Set(ownDomains.map((d) => d.toLowerCase())));
   } catch (e) {
     if (e instanceof HttpError && e.status === 429 && (e.body as { code?: unknown } | null)?.code === "key_lookup_limit") throw new Error(KEY_LOOKUP_LIMIT);
     throw e;
   }
 }
 
-const bareAddress = (address: string) => (/<([^<>]+)>\s*$/.exec(address)?.[1] ?? address).trim().toLowerCase();
-
-/** The domain of an address, lower case, with or without a name before it. */
-export const mailDomain = (address: string) => bareAddress(address).split("@").pop() ?? "";
-
 /** The caller keeps the message: nothing goes out, readable or not, until the lookup works again. */
 export const KEY_LOOKUP_LIMIT = "Too many new addresses were looked up today, so it can't be told who gets encrypted mail. Nothing was sent. Keep this message as a draft and try again later, or take out the newest addresses.";
 
-async function hostedRecipients(addresses: string[], sign: boolean): Promise<{ results: ResolvedRecipientKey[] }> {
-  const bare = bareAddress;
+/** addresses are in their one form (mailAddress), and so are those of the results. */
+async function hostedRecipients(addresses: string[], sign: boolean, own: Set<string>): Promise<{ results: ResolvedRecipientKey[] }> {
+  const bare = (address: string) => address.trim().toLowerCase();
+  const here = (address: string) => own.has(mailDomain(address));
   const asked = [...new Set(addresses.map(bare))];
   const unknown = () => new Error("Could not check who can receive encrypted mail. Try again.");
   const request = { sign, acceptsV6: true };
@@ -495,7 +494,7 @@ async function hostedRecipients(addresses: string[], sign: boolean): Promise<{ r
   const server = new Map<string, ResolvedRecipientKey>();
   if (hosted.length > 0) {
     const { results } = await postJSON<{ results: ResolvedRecipientKey[] }>("/api/pgp/recipients/resolve", { addresses: hosted, ...request });
-    for (const r of results) server.set(bare(r.address), answer.encryptedOnly && !r.usable ? { ...r, unreachable: true } : r);
+    for (const r of results) server.set(bare(r.address), !r.usable && (answer.encryptedOnly || here(r.address)) ? { ...r, unreachable: true } : r);
     if (hosted.some((a) => { const r = server.get(a); return !r || (r.usable && !(r.publicKey && r.fingerprint)); })) throw unknown();
   }
   const saved = await savedKeys(asked);
@@ -522,7 +521,10 @@ async function hostedRecipients(addresses: string[], sign: boolean): Promise<{ r
   }
   const signs = sign ? await signingVersionsNow() : undefined;
   const chosen = new Map(asked.map((a) => [a, recipientKey(a, server.get(a), saved.get(a) ?? [], signs, current.get(a))]));
-  return { results: addresses.map((address) => ({ ...chosen.get(bare(address))!, address })) };
+  return { results: addresses.map((address) => {
+    const r = chosen.get(bare(address))!;
+    return !r.usable && here(address) ? { address, tier: "none", usable: false, unreachable: true } : { ...r, address };
+  }) };
 }
 
 const signingMismatch = (address: string) => `Your signing key doesn't match the key saved for ${address}. Turn off Sign, or add a matching key in Security.`;

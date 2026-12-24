@@ -1,0 +1,59 @@
+// The one form of a recipient on a hosted server: local@domain without name, comment or
+// quotes, the domain lower case and in ASCII. The lookup, saved keys, the domain rule and the
+// delivery all get this value. The server and the Android app use the same form:
+// testdata/recipient-addresses.json has the cases all three share.
+
+/**
+ * The address inside an entry as it is written there, or "" when quotes or comments don't
+ * end. The last <...> outside quotes and comments wins, else what is left without comments.
+ */
+export function bareEntry(entry: string): string {
+  let out = "", angle = "", open = -1, comments = 0, quoted = false;
+  for (let i = 0; i < entry.length; i++) {
+    const c = entry[i];
+    if (c === "\\" && (quoted || comments > 0)) {
+      if (quoted) out += c + (entry[i + 1] ?? "");
+      i++;
+    } else if (quoted) {
+      out += c;
+      quoted = c !== '"';
+    } else if (c === "(") comments++;
+    else if (comments > 0) comments -= c === ")" ? 1 : 0;
+    else {
+      out += c;
+      if (c === '"') quoted = true;
+      else if (c === "<") open = out.length;
+      else if (c === ">" && open >= 0) {
+        angle = out.slice(open, -1);
+        open = -1;
+      }
+    }
+  }
+  if (quoted || comments > 0) return "";
+  return (angle || out).trim().replace(/^"([^"\\\s@]+)"@/, "$1@");
+}
+
+function asciiDomain(domain: string): string {
+  if (/^[\x21-\x7e]*$/.test(domain)) return domain.toLowerCase();
+  // Only letters, digits, hyphens and dots reach the URL parser, which would read more into others.
+  if (!/^[\p{L}\p{M}\p{N}.。．｡-]+$/u.test(domain)) return "";
+  try {
+    return new URL(`http://${domain}`).hostname;
+  } catch {
+    return "";
+  }
+}
+
+/** The one form of a recipient, or "" for what isn't a clean local@domain: nothing can be sent there. */
+export function mailAddress(entry: string): string {
+  const [, local = "", typed = ""] = /^([\w!#$%&'*+/=?^`{|}~-]+(?:\.[\w!#$%&'*+/=?^`{|}~-]+)*)@([^@]+)$/.exec(bareEntry(entry)) ?? [];
+  const domain = asciiDomain(typed);
+  const clean = local.length <= 64 && domain.length <= 253 && /^(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z0-9-]*[a-z][a-z0-9-]*$/.test(domain) && !domain.endsWith("-");
+  return clean ? `${local}@${domain}` : "";
+}
+
+/** The domain of a recipient, or "". */
+export const mailDomain = (entry: string) => mailAddress(entry).split("@")[1] ?? "";
+
+export const notAnAddressText = (entries: string[]) =>
+  `${entries.join(", ")} can't be sent to: write ${entries.length > 1 ? "each address" : "the address"} as name@example.com, without anything around it.`;
