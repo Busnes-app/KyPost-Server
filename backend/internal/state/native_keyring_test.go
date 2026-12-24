@@ -3,7 +3,6 @@ package state
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -319,95 +318,40 @@ func TestRevokedNativeDeviceTombstoneQuota(t *testing.T) {
 	}
 }
 
-func TestPruneExpiredNativeSSODevicesForSlot(t *testing.T) {
-	st, err := New(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
+// Which phones make room on a full account: the sign-ins that expired longest ago, as few as
+// needed, never a live phone or one without a sign-in.
+func TestExpiredNativeSignInsForSlot(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	at := func(d time.Duration) int64 { return now.Add(d).Unix() }
+	device := func(id, issuer string, idle, hard int64) NativeDevice {
+		return NativeDevice{DeviceID: id, SSOIssuer: issuer, ExpiresAt: idle, HardExpiresAt: hard}
 	}
-	t.Cleanup(func() { _ = st.Close() })
-	now := time.Now().UTC()
-
-	// Fill MaxNativeDevices with 1 legacy device, 2 expired SSO devices (older + newer),
-	// and MaxNativeDevices-3 live SSO devices.
-	if err := st.UpsertNativeDeviceByID(NativeDevice{
-		DeviceID: "legacy-1", Platform: "android", SecretHash: "sha256:leg",
-	}); err != nil {
-		t.Fatal(err)
+	special := []NativeDevice{
+		device("no sign-in", "", at(-time.Hour), at(-time.Hour)),
+		device("newer", "id", at(-time.Hour), at(time.Hour)),
+		device("oldest", "id", at(time.Hour), at(-48*time.Hour)), // the hard end counts too
+		device("second", "id", at(-24*time.Hour), 0),
+		device("now", "id", 0, at(0)),
+		device("no time", "id", 0, 0),
 	}
-	if err := st.UpsertNativeDeviceByID(NativeDevice{
-		DeviceID: "sso-expired-old", Platform: "android", SecretHash: "sha256:old",
-		SSOIssuer: "https://id.example", SSOClientID: "kypost", SSOSubject: "sub-1",
-		ExpiresAt: now.Add(-48 * time.Hour).Unix(), HardExpiresAt: now.Add(10 * 24 * time.Hour).Unix(),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.UpsertNativeDeviceByID(NativeDevice{
-		DeviceID: "sso-expired-new", Platform: "android", SecretHash: "sha256:new",
-		SSOIssuer: "https://id.example", SSOClientID: "kypost", SSOSubject: "sub-1",
-		ExpiresAt: now.Add(-1 * time.Hour).Unix(), HardExpiresAt: now.Add(10 * 24 * time.Hour).Unix(),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < MaxNativeDevices-3; i++ {
-		if err := st.UpsertNativeDeviceByID(NativeDevice{
-			DeviceID: fmt.Sprintf("sso-live-%d", i), Platform: "android", SecretHash: "sha256:live",
-			SSOIssuer: "https://id.example", SSOClientID: "kypost", SSOSubject: "sub-1",
-			ExpiresAt: now.Add(HostedNativeDeviceIdleTTL).Unix(), HardExpiresAt: now.Add(HostedNativeDeviceHardTTL).Unix(),
-		}); err != nil {
-			t.Fatal(err)
+	full := func(over int) []NativeDevice {
+		devices := slices.Clone(special)
+		for i := len(devices); i < MaxNativeDevices+over; i++ {
+			devices = append(devices, device(fmt.Sprint("live-", i), "id", at(time.Hour), at(time.Hour)))
 		}
+		return devices
 	}
-
-	// Pruning at cap removes ONLY the oldest expired SSO device, leaving the newer
-	// expired SSO device intact so it can still answer session_expired.
-	pruned, err := st.PruneExpiredNativeSSODevicesForSlot(now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(pruned) != 1 || pruned[0] != "sso-expired-old" {
-		t.Fatalf("pruned = %v, want [sso-expired-old]", pruned)
-	}
-	if _, ok, err := st.GetNativeDevice("sso-expired-new"); err != nil || !ok {
-		t.Fatalf("newer expired SSO device should be preserved: ok=%v err=%v", ok, err)
-	}
-	if _, ok, err := st.GetNativeDevice("legacy-1"); err != nil || !ok {
-		t.Fatalf("legacy device must never be pruned: ok=%v err=%v", ok, err)
-	}
-
-	// Below cap, pruning is a no-op.
-	pruned, err = st.PruneExpiredNativeSSODevicesForSlot(now)
-	if err != nil || len(pruned) != 0 {
-		t.Fatalf("below-cap prune = (%v, %v), want ([], nil)", pruned, err)
-	}
-
-	// Re-filling to cap and inserting another live device automatically prunes the
-	// remaining expired SSO device inside UpsertNativeDeviceByID.
-	if err := st.UpsertNativeDeviceByID(NativeDevice{
-		DeviceID: "sso-live-extra-1", Platform: "android", SecretHash: "sha256:e1",
-		SSOIssuer: "https://id.example", SSOClientID: "kypost", SSOSubject: "sub-1",
-		ExpiresAt: now.Add(HostedNativeDeviceIdleTTL).Unix(), HardExpiresAt: now.Add(HostedNativeDeviceHardTTL).Unix(),
-	}); err != nil {
-		t.Fatalf("insert at cap-1: %v", err)
-	}
-	if err := st.UpsertNativeDeviceByID(NativeDevice{
-		DeviceID: "sso-live-extra-2", Platform: "android", SecretHash: "sha256:e2",
-		SSOIssuer: "https://id.example", SSOClientID: "kypost", SSOSubject: "sub-1",
-		ExpiresAt: now.Add(HostedNativeDeviceIdleTTL).Unix(), HardExpiresAt: now.Add(HostedNativeDeviceHardTTL).Unix(),
-	}); err != nil {
-		t.Fatalf("insert replacing expired slot: %v", err)
-	}
-	if _, ok, err := st.GetNativeDevice("sso-expired-new"); err != nil || ok {
-		t.Fatalf("second expired SSO device should have been pruned at cap: ok=%v err=%v", ok, err)
-	}
-
-	// Now all MaxNativeDevices slots are live/legacy: another insert must return ErrRegistrationLimit.
-	err = st.UpsertNativeDeviceByID(NativeDevice{
-		DeviceID: "sso-live-overflow", Platform: "android", SecretHash: "sha256:ov",
-		SSOIssuer: "https://id.example", SSOClientID: "kypost", SSOSubject: "sub-1",
-		ExpiresAt: now.Add(HostedNativeDeviceIdleTTL).Unix(), HardExpiresAt: now.Add(HostedNativeDeviceHardTTL).Unix(),
-	})
-	if !errors.Is(err, ErrRegistrationLimit) {
-		t.Fatalf("all-live overflow err = %v, want ErrRegistrationLimit", err)
+	for _, c := range []struct {
+		over int
+		want string
+	}{{-1, ""}, {0, "oldest"}, {1, "oldest second"}, {3, "oldest second newer now"}, {4, ""}} {
+		var got []string
+		for _, dev := range ExpiredNativeSignInsForSlot(full(c.over), now) {
+			got = append(got, dev.DeviceID)
+		}
+		if strings.Join(got, " ") != c.want {
+			t.Errorf("%d over the limit: %v, want %q", c.over, got, c.want)
+		}
 	}
 }
 
@@ -642,8 +586,147 @@ func TestErasedDevicesLastTheirFullTime(t *testing.T) {
 	}
 }
 
-// A device whose sign-in ended may later be revoked for good, never the other way round;
-// a tombstone from before the distinction counts as revoked.
+// Without a sign-in ID, a logout covers what was signed in up to its time. That is compared with
+// the sign-in's own time, since both come from the identity provider: this server's clock, which
+// says when the device ended here, may run ahead or behind. A record from before the sign-in's
+// time was kept has only that one.
+func TestRevokeEndedNativeDevicesComparesOneClock(t *testing.T) {
+	signedIn := time.Unix(1_700_000_000, 0)
+	for _, c := range []struct {
+		name          string
+		clock, logout time.Duration
+		revoked       string
+	}{
+		{"clocks agree", time.Second, 2 * time.Second, "known old"},
+		{"this clock 10 s ahead", 10 * time.Second, time.Second, "known"},
+		{"this clock 15 s behind, a late logout", -15 * time.Second, -5 * time.Second, "old"},
+		{"the same second", 0, 0, "known old"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			st, err := New(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			record := func(id string, issued int64) {
+				t.Helper()
+				if err := st.RecordRevokedNativeDevice(t.Context(), RevokedNativeDevice{DeviceID: id, UserID: "u", SecretHash: "h", SignInAgain: true, SSOIssuedAt: issued}, signedIn.Add(c.clock)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			record("known", signedIn.Add(-time.Hour).Unix()) // its next sign-in is what counts
+			record("known", signedIn.Unix())
+			record("old", 0)
+			if err := st.RevokeEndedNativeDevices(t.Context(), "u", "", signedIn.Add(c.logout).Unix(), signedIn); err != nil {
+				t.Fatal(err)
+			}
+			var revoked []string
+			for _, id := range []string{"known", "old"} {
+				got, ok, err := st.GetRevokedNativeDevice(t.Context(), id, signedIn)
+				if err != nil || !ok {
+					t.Fatal(id, ok, err)
+				}
+				if !got.SignInAgain {
+					revoked = append(revoked, id)
+				}
+			}
+			if got := strings.Join(revoked, " "); got != c.revoked {
+				t.Errorf("revoked %q, want %q", got, c.revoked)
+			}
+		})
+	}
+}
+
+// Restarting the ended devices of one person leaves their answer, a revoked device and everybody
+// else's as they are.
+func TestRestartEndedNativeDevices(t *testing.T) {
+	const day = 24 * time.Hour
+	ended := time.Unix(1_700_000_000, 0)
+	late := ended.Add(98 * day)
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for _, d := range []RevokedNativeDevice{{DeviceID: "ended", UserID: "u", SignInAgain: true}, {DeviceID: "revoked", UserID: "u"}, {DeviceID: "somebody", UserID: "v", SignInAgain: true}} {
+		d.SecretHash = "h"
+		if err := st.RecordRevokedNativeDevice(t.Context(), d, ended); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.RestartEndedNativeDevices(t.Context(), "u", late); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]time.Time{"ended": late.Add(100 * day), "revoked": ended.Add(100 * day), "somebody": ended.Add(100 * day)} {
+		got, ok, err := st.GetRevokedNativeDevice(t.Context(), id, late)
+		if err != nil || !ok || got.SignInAgain != (id != "revoked") || got.ExpiresAt != want.Unix() {
+			t.Errorf("%s: %+v %v %v, want it kept until %d", id, got, ok, err, want.Unix())
+		}
+	}
+}
+
+// A sign-in that had only ended is revoked up to 97 days later: every device of it, no other
+// device, and from then on for another 100 days.
+func TestRevokeEndedNativeDevices(t *testing.T) {
+	const day = 24 * time.Hour
+	ended := time.Unix(1_700_000_000, 0)
+	late := ended.Add(97 * day)
+	for _, c := range []struct {
+		name, sid string
+		issued    time.Time
+		revoked   string
+	}{
+		{"one sign-in", "sid-1", late, "again lost twin"},
+		{"an unknown sign-in", "sid-9", late, ""},
+		{"all of them", "", ended, "again lost none other twin"},
+		{"all of them, asked for before they ended", "", ended.Add(-time.Second), ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			st, err := New(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			ctx := t.Context()
+			record := func(id, user, sid string) {
+				t.Helper()
+				if err := st.RecordRevokedNativeDevice(ctx, RevokedNativeDevice{DeviceID: id, UserID: user, SecretHash: "h-" + sid, SignInAgain: true, SSOSID: sid}, ended); err != nil {
+					t.Fatal(err)
+				}
+			}
+			record("lost", "u", "sid-1")
+			record("twin", "u", "sid-1")
+			record("again", "u", "sid-0") // its next sign-in is what counts
+			record("again", "u", "sid-1")
+			record("other", "u", "sid-2")
+			record("none", "u", "")
+			record("somebody", "v", "sid-1")
+			if err := st.RevokeEndedNativeDevices(ctx, "u", c.sid, c.issued.Unix(), late); err != nil {
+				t.Fatal(err)
+			}
+			var revoked []string
+			for _, id := range []string{"again", "lost", "none", "other", "somebody", "twin"} {
+				got, ok, err := st.GetRevokedNativeDevice(ctx, id, late)
+				if err != nil || !ok {
+					t.Fatal(id, ok, err)
+				}
+				until := ended.Add(100 * day)
+				if !got.SignInAgain {
+					revoked, until = append(revoked, id), late.Add(100*day)
+				}
+				if got.ExpiresAt != until.Unix() {
+					t.Errorf("%s is kept until %d, want %d", id, got.ExpiresAt, until.Unix())
+				}
+			}
+			if got := strings.Join(revoked, " "); got != c.revoked {
+				t.Errorf("revoked %q, want %q", got, c.revoked)
+			}
+		})
+	}
+}
+
+// A device whose sign-in ended may later be revoked for good, never the other way round by
+// another ending of the same device; a tombstone from before the distinction counts as revoked.
 func TestRevokedNativeDeviceNeverBecomesSignInAgain(t *testing.T) {
 	st, err := New(t.TempDir())
 	if err != nil {
@@ -662,6 +745,13 @@ func TestRevokedNativeDeviceNeverBecomesSignInAgain(t *testing.T) {
 		if got, ok, err := st.GetRevokedNativeDevice(ctx, "d", now); err != nil || !ok || got.SignInAgain != step.want {
 			t.Fatalf("after writing %v: %+v %v %v, want %v", step.write, got, ok, err, step.want)
 		}
+	}
+	// Paired again under its ID it has another secret, and an ending of its own.
+	if err := st.RecordRevokedNativeDevice(ctx, RevokedNativeDevice{DeviceID: "d", UserID: "u", SecretHash: "h2", SignInAgain: true}, now); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := st.GetRevokedNativeDevice(ctx, "d", now); err != nil || !ok || got.SecretHash != "h2" || !got.SignInAgain {
+		t.Fatalf("paired again: %+v %v %v", got, ok, err)
 	}
 	if _, err := st.db.Exec(`INSERT INTO revoked_native_devices(device_id, user_id, secret_hash, revoked_at, expires_at) VALUES('old', 'u', 'h', 1, ?)`, now.Add(time.Hour).Unix()); err != nil {
 		t.Fatal(err)

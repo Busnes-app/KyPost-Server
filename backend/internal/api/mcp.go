@@ -688,6 +688,9 @@ func (t mcpTools) readMessage(ctx context.Context, _ *mcp.CallToolRequest, in re
 	if err != nil {
 		return nil, messageOut{}, err
 	}
+	if u, err := t.s.users.Get(t.caller.user.ID); err != nil || t.s.onHold(ctx, u) { // since the call was let in
+		return nil, messageOut{}, errors.New(msgMailUnavailable)
+	}
 	return nil, messageOut{Notice: untrustedNotice, Message: m}, nil
 }
 

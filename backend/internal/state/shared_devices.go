@@ -182,47 +182,10 @@ func (s *Store) upsertDeviceShared(device NativeDevice, mergeToken bool) error {
 			return err
 		}
 		if n >= MaxNativeDevices {
-			pruned, err := s.pruneSSODevicesShared(ctx, tx, time.Now().UTC().Unix(), n-MaxNativeDevices+1)
-			if err != nil {
-				return err
-			}
-			n -= len(pruned)
-		}
-		if n >= MaxNativeDevices {
 			return ErrRegistrationLimit
 		}
 		return s.insertDeviceShared(ctx, tx, scope, device, seq)
 	})
-}
-
-// pruneSSODevicesShared is pruneExpiredNativeSSODevicesTx in one statement.
-func (s *Store) pruneSSODevicesShared(ctx context.Context, tx pgx.Tx, nowUnix int64, need int) ([]string, error) {
-	if need <= 0 {
-		return nil, nil
-	}
-	rows, err := tx.Query(ctx, `DELETE FROM kypost_user_state.native_devices WHERE org_id = $1 AND scope_id = $2 AND device_id IN (
- SELECT device_id FROM kypost_user_state.native_devices
- WHERE org_id = $1 AND scope_id = $2 AND sso_issuer <> ''
-   AND ((expires_at > 0 AND expires_at <= $3) OR (hard_expires_at > 0 AND hard_expires_at <= $3))
- ORDER BY CASE WHEN expires_at > 0 AND (hard_expires_at = 0 OR expires_at <= hard_expires_at) THEN expires_at ELSE hard_expires_at END, seq
- LIMIT $4) RETURNING device_id`, s.org(), s.sid(), nowUnix, need)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, pgx.RowTo[string])
-}
-
-func (s *Store) pruneSSODevicesForSlotShared(now time.Time) (pruned []string, err error) {
-	err = s.stx(context.Background(), false, true, func(ctx context.Context, tx pgx.Tx) error {
-		var n int
-		if err := tx.QueryRow(ctx, `SELECT count(*) FROM kypost_user_state.native_devices WHERE org_id = $1 AND scope_id = $2`,
-			s.org(), s.sid()).Scan(&n); err != nil {
-			return err
-		}
-		pruned, err = s.pruneSSODevicesShared(ctx, tx, now.UTC().Unix(), n-MaxNativeDevices+1)
-		return err
-	})
-	return pruned, err
 }
 
 func (s *Store) setDevicePushShared(deviceID, secretHash, transport, pushToken, p256dh, auth string) (n int64, err error) {

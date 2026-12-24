@@ -185,6 +185,9 @@ func (s *Server) handlePickupBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.pickupOnHold(w, r, id) {
+		return
+	}
 	sealed, err := s.pickupStore.ViewClientSealed(id)
 	if errors.Is(err, pgpmail.ErrPickupNotClientSealed) {
 		// A server-sealed record reached the client-sealed route. The page

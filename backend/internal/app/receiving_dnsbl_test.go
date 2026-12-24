@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -827,12 +828,7 @@ func TestMXProxyBinaryLogsJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("STATE_DIR", state)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(freeTCPPort(t)))
 	stderr := &lockedBuffer{}
 	cmd := exec.Command(bin, "receiving", "mx-proxy", addr)
 	cmd.Stderr = stderr
@@ -842,6 +838,7 @@ func TestMXProxyBinaryLogsJSON(t *testing.T) {
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 	deadline := time.Now().Add(10 * time.Second)
 	var conn net.Conn
+	var err error
 	for {
 		if conn, err = net.Dial("tcp", addr); err == nil {
 			break

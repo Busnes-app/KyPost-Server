@@ -616,6 +616,9 @@ func (s *Server) renderKyPulseConfirm(w http.ResponseWriter, status int, token, 
 	_, _ = w.Write(buf.Bytes())
 }
 
+// kypulseLinkOnHold names neither the organisation nor the reason; the link stays unused.
+const kypulseLinkOnHold = "This link can't be used at the moment. Try again later."
+
 const kypulseLinkDead = "This link is invalid, has expired or was already used."
 
 // kypulseConfirmToken is the link's token, "" when links are off.
@@ -636,8 +639,13 @@ func kypulseSubject(claims pairingTokenClaims, err error) ([]string, bool) {
 // a mail scanner fetching the link confirms nothing.
 func (s *Server) handleKyPulseConfirmPage(w http.ResponseWriter, r *http.Request) {
 	token := s.kypulseConfirmToken(r)
-	if _, ok := kypulseSubject(s.decodeAndVerifyPairingToken(token, pairingPurposeKyPulse, time.Now())); token == "" || !ok {
+	sub, ok := kypulseSubject(s.decodeAndVerifyPairingToken(token, pairingPurposeKyPulse, time.Now()))
+	if token == "" || !ok {
 		s.renderKyPulseConfirm(w, http.StatusForbidden, "", kypulseLinkDead)
+		return
+	}
+	if u, err := s.users.Get(sub[0]); err == nil && s.onHold(r.Context(), u) {
+		s.renderKyPulseConfirm(w, http.StatusServiceUnavailable, "", kypulseLinkOnHold)
 		return
 	}
 	s.renderKyPulseConfirm(w, http.StatusOK, token, "")
@@ -657,6 +665,10 @@ func (s *Server) handleKyPulseConfirm(w http.ResponseWriter, r *http.Request) {
 	u, err := s.users.Get(sub[0])
 	if err != nil {
 		s.renderKyPulseConfirm(w, http.StatusGone, "", kypulseLinkDead)
+		return
+	}
+	if s.onHold(r.Context(), u) {
+		s.renderKyPulseConfirm(w, http.StatusServiceUnavailable, "", kypulseLinkOnHold)
 		return
 	}
 	userID := u.ID // the stored account's ID, not the link's text, names the settings path

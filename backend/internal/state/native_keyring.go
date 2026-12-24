@@ -1,10 +1,12 @@
 package state
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -61,9 +63,15 @@ type RevokedNativeDevice struct {
 	// it is all that refuses a row whose delete failed.
 	RowLive bool
 	// SignInAgain marks a device whose sign-in ended while its person kept their access
-	// (the sign-in settings changed): the app may keep its data. A device once revoked
-	// for good never becomes one.
+	// (the sign-in settings changed, their two-step sign-in was reset): the app may keep its
+	// data. A device once revoked for good never becomes one. Paired again it has another
+	// secret, and then its earlier removal says nothing about it.
 	SignInAgain bool
+	// SSOSID is the KyIdentity sign-in the device belonged to and SSOIssuedAt when that was,
+	// by KyIdentity's clock, so that a later logout of it still finds the device
+	// (RevokeEndedNativeDevices).
+	SSOSID      string
+	SSOIssuedAt int64
 }
 
 // RecordRevokedNativeDevice persists a 100-day tombstone in root state.db. In the same
@@ -97,21 +105,49 @@ func (s *Store) RecordRevokedNativeDevices(ctx context.Context, recs []RevokedNa
 				return err
 			}
 			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO revoked_native_devices(device_id, user_id, secret_hash, revoked_at, expires_at, row_live, sign_in_again)
-				 VALUES(?, ?, ?, ?, ?, ?, ?)
+				`INSERT INTO revoked_native_devices(device_id, user_id, secret_hash, revoked_at, expires_at, row_live, sign_in_again, sso_sid, sso_issued_at)
+				 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
 				 ON CONFLICT(device_id) DO UPDATE SET
 				   user_id = excluded.user_id,
 				   secret_hash = excluded.secret_hash,
 				   revoked_at = excluded.revoked_at,
 				   expires_at = excluded.expires_at,
 				   row_live = excluded.row_live,
-				   sign_in_again = CASE WHEN revoked_native_devices.sign_in_again = 0 THEN 0 ELSE excluded.sign_in_again END`,
-				rec.DeviceID, rec.UserID, rec.SecretHash, rec.RevokedAt, rec.ExpiresAt, boolInt(rec.RowLive), boolInt(rec.SignInAgain)); err != nil {
+				   sign_in_again = CASE WHEN revoked_native_devices.sign_in_again = 0 AND revoked_native_devices.secret_hash = excluded.secret_hash THEN 0 ELSE excluded.sign_in_again END,
+				   sso_sid = excluded.sso_sid,
+				   sso_issued_at = excluded.sso_issued_at`,
+				rec.DeviceID, rec.UserID, rec.SecretHash, rec.RevokedAt, rec.ExpiresAt, boolInt(rec.RowLive), boolInt(rec.SignInAgain), rec.SSOSID, rec.SSOIssuedAt); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+// RevokeEndedNativeDevices revokes for good the devices of a person whose sign-in sid had only
+// ended (SignInAgain): a phone is lost, the password is changed first, and the sign-in is
+// revoked afterwards. Without a sid it is every such device whose sign-in was issued up to
+// issuedAt; both times are KyIdentity's. The 100 days start again, since the phone has
+// something new to hear.
+func (s *Store) RevokeEndedNativeDevices(ctx context.Context, userID, sid string, issuedAt int64, now time.Time) error {
+	which, arg := `sso_sid = ?`, any(sid)
+	if sid == "" {
+		// A tombstone from before the sign-in's time was kept has only this server's own.
+		which, arg = `CASE WHEN sso_issued_at > 0 THEN sso_issued_at ELSE revoked_at END <= ?`, issuedAt
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE revoked_native_devices SET sign_in_again = 0, revoked_at = ?, expires_at = ?
+		 WHERE user_id = ? AND sign_in_again = 1 AND `+which,
+		now.UTC().Unix(), now.UTC().Add(RevocationTombstoneTTL).Unix(), userID, arg)
+	return err
+}
+
+// RestartEndedNativeDevices gives the devices of a person whose sign-in had only ended another
+// 100 days, because the person lost their access now: the phone has to hear that. They stay
+// SignInAgain, so that a phone that asks once the person has their access back keeps its data.
+func (s *Store) RestartEndedNativeDevices(ctx context.Context, userID string, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE revoked_native_devices SET expires_at = ? WHERE user_id = ? AND sign_in_again = 1`,
+		now.UTC().Add(RevocationTombstoneTTL).Unix(), userID)
+	return err
 }
 
 // erasedDevicePrefix starts the key of a tombstone whose account was erased: the rest is the
@@ -241,67 +277,26 @@ func (s *Store) GetRevokedNativeDevice(ctx context.Context, deviceID string, now
 	return rec, true, nil
 }
 
-// PruneExpiredNativeSSODevicesForSlot removes just enough oldest-expired native SSO
-// devices (sso_issuer != ”) to free one slot beneath MaxNativeDevices, preserving newer
-// expired devices so they can still answer session_expired. Legacy paired devices are
-// never pruned.
-func (s *Store) PruneExpiredNativeSSODevicesForSlot(now time.Time) ([]string, error) {
-	if s.shared != nil {
-		return s.pruneSSODevicesForSlotShared(now)
-	}
-	var pruned []string
-	err := s.tx(func(tx *sql.Tx) error {
-		n, err := countRows(tx, "native_devices")
-		if err != nil {
-			return err
-		}
-		if n < MaxNativeDevices {
-			return nil
-		}
-		pruned, err = pruneExpiredNativeSSODevicesTx(tx, now.UTC().Unix(), n-MaxNativeDevices+1)
-		return err
-	})
-	return pruned, err
-}
-
-func pruneExpiredNativeSSODevicesTx(tx *sql.Tx, nowUnix int64, need int) ([]string, error) {
+// ExpiredNativeSignInsForSlot picks the devices that make room for one more: those whose
+// sign-in (hosted) expired longest ago, as few as needed. None when there is room, or when they
+// would not make enough. The caller records each before it removes it.
+func ExpiredNativeSignInsForSlot(devices []NativeDevice, now time.Time) []NativeDevice {
+	need, at := len(devices)-MaxNativeDevices+1, now.UTC().Unix()
 	if need <= 0 {
-		return nil, nil
+		return nil
 	}
-	rows, err := tx.Query(
-		`SELECT device_id FROM native_devices
-		 WHERE sso_issuer != ''
-		   AND ((expires_at > 0 AND expires_at <= ?) OR (hard_expires_at > 0 AND hard_expires_at <= ?))
-		 ORDER BY
-		   CASE
-		     WHEN expires_at > 0 AND (hard_expires_at = 0 OR expires_at <= hard_expires_at) THEN expires_at
-		     ELSE hard_expires_at
-		   END ASC,
-		   seq ASC
-		 LIMIT ?`,
-		nowUnix, nowUnix, need)
-	if err != nil {
-		return nil, err
-	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
-			return nil, err
+	end := func(dev NativeDevice) int64 {
+		if dev.ExpiresAt > 0 && (dev.HardExpiresAt == 0 || dev.ExpiresAt <= dev.HardExpiresAt) {
+			return dev.ExpiresAt
 		}
-		ids = append(ids, id)
+		return dev.HardExpiresAt
 	}
-	if err := rows.Close(); err != nil {
-		return nil, err
+	expired := slices.DeleteFunc(slices.Clone(devices), func(dev NativeDevice) bool {
+		return dev.SSOIssuer == "" || end(dev) <= 0 || end(dev) > at
+	})
+	if len(expired) < need {
+		return nil
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	for _, id := range ids {
-		if _, err := tx.Exec(`DELETE FROM native_devices WHERE device_id = ?`, id); err != nil {
-			return nil, err
-		}
-	}
-	return ids, nil
+	slices.SortStableFunc(expired, func(a, b NativeDevice) int { return cmp.Compare(end(a), end(b)) })
+	return expired[:need]
 }

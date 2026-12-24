@@ -760,8 +760,16 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 		}
 	}
 
-	if u.Paused { // before the token is used up: it pairs once the app is on again
+	// Before the token is used up: it pairs once the app is on, or the organisation active, again.
+	switch temporary, standing := s.accountStanding(u, false, s.orgServe(r.Context(), u.OrgID), nil); {
+	case errors.Is(standing, errPaused):
 		writeNativeError(w, http.StatusForbidden, "org_not_active")
+		return
+	case temporary:
+		writeUnavailable(w)
+		return
+	case standing != nil:
+		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
 		return
 	}
 
@@ -930,6 +938,11 @@ func (s *Server) persistNativeDevice(w http.ResponseWriter, r *http.Request, sto
 		device.ExpiresAt = nowUnix + int64(state.HostedNativeDeviceIdleTTL/time.Second)
 		device.HardExpiresAt = nowUnix + int64(state.HostedNativeDeviceHardTTL/time.Second)
 		device.ExpiresAt, device.HardExpiresAt, _ = state.HostedNativeDeviceBounds(device)
+	}
+	if err := s.freeNativeDeviceSlot(r.Context(), store, ownerID, device.DeviceID, time.Now()); err != nil {
+		s.logger.Error("no room made for a new phone", "user_id", ownerID, "error", err.Error())
+		writeUnavailable(w)
+		return "", 0, false
 	}
 	if err := upsert(device); err != nil {
 		// See the same branch on the web-push subscription handler: at the cap

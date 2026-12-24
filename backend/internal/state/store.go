@@ -1838,13 +1838,6 @@ func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken
 		return err
 	}
 	if n >= MaxNativeDevices {
-		pruned, err := pruneExpiredNativeSSODevicesTx(tx, time.Now().UTC().Unix(), n-MaxNativeDevices+1)
-		if err != nil {
-			return err
-		}
-		n -= len(pruned)
-	}
-	if n >= MaxNativeDevices {
 		return ErrRegistrationLimit
 	}
 

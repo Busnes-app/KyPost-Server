@@ -168,6 +168,10 @@ func (s *Server) handlePGPPayload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !s.stillServed(w, r) {
+		return
+	}
+
 	responseBody := content.Body
 	if signedPartBase64 != "" {
 		responseBody = ""

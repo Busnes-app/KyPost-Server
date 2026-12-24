@@ -98,6 +98,25 @@ again for everybody it is off for, and check that no user is shown as "App turne
 earlier version doesn't know the pause and lets those people in. After a restore, somebody whose
 app is off can be found deactivated.
 
+### When an organisation is suspended
+
+In hosted (multi-tenant) mode an organisation that is suspended, or whose deletion is only
+scheduled, is refused the same way: everything answers `403 org_not_active`, nothing ends, and
+the same browsers, phones and agent tokens go on once it is active again. Sign-ins still end by
+their own expiry meanwhile. New mail waits at its sender while the organisation is suspended,
+and is refused (`550`) once its deletion is scheduled. An administrator can still sign everybody
+out. Only a completed deletion, or a move to another cell, ends the sign-ins for good.
+
+What the organisation's people sent to outsiders waits as well: a one-time link to a message, a
+QR code for a PGP key and a KyPulse confirmation link answer "try again later" without naming the
+organisation, stay unused, and keep their own end date. The same holds while the app is turned
+off for the person they belong to. Published PGP keys (WKD) stay available, so that nobody
+falls back to unencrypted mail.
+
+While the deletion is scheduled, or KyIdentity allows it for a suspended organisation, the page offers **Download your data**: a sign-in for the mail export
+and nothing else, for an hour. It replaces the browser's sign-in, so the person signs in once more
+when the organisation is active again. Phones and agent tokens never get one.
+
 Per-user data layout:
 
 - `/kypost/config/users/<userID>/`: encrypted IMAP credentials, tuning prompt (`tuning.md`), notification preferences (`config.yaml`)

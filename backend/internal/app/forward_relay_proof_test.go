@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -65,12 +66,7 @@ func TestForwardSMTPWireFixture(t *testing.T) {
 	}()
 	root := t.TempDir()
 	cert, keyPath, leaf := receivingTestCertificate(t, root)
-	port, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := port.Addr().String()
-	_ = port.Close()
+	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(freeTCPPort(t)))
 	config := fmt.Sprintf(`hostname relay.example.test
 state_dir %q
 runtime_dir %q
