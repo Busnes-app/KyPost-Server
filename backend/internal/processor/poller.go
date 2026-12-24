@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -76,6 +77,8 @@ func configStampOf(ctx context.Context, path string) configStamp {
 // credentials, checkpoint/processed state, tuning prompt, and notification
 // preferences are loaded per user.
 type Poller struct {
+	storedCopies    string       // SetStoredCopies
+	tickBegan       atomic.Int64 // UnixNano, tickLate
 	cfg             config.Config
 	cfgMu           sync.RWMutex
 	cfgPath         string
@@ -860,6 +863,7 @@ func (p *Poller) tick() {
 		return
 	}
 
+	p.tickBegan.Store(time.Now().UnixNano())
 	endReading := p.beginPoll("", "")
 	defer endReading()
 	all, err := p.users.List()
@@ -1129,6 +1133,7 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	// key for such an alias while recipients reject it for missing the address.
 
 	// Mail stored while the owner had no usable key is sealed once they have one.
+	moreCopies := false
 	if !uc.noIncomingKey {
 		cache := uc.mailCache
 		var err error
@@ -1139,13 +1144,16 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 			p.log.Error("incoming backlog encryption paused", "user_id", u.ID, "error", err.Error())
 		} else if err := p.sealBacklog(ctx, uc, cache); err != nil {
 			p.log.Error("incoming backlog encryption paused; plaintext mail retained until it resumes", "user_id", u.ID, "error_kind", processorErrorKind(err))
+		} else if moreCopies, err = p.sealStoredCopies(ctx, uc, cache); err != nil {
+			moreCopies = true // the next tick tries again, though the mailbox is quiet
+			p.log.Error("sealing stored copies paused; what is not sealed stays as it was", "user_id", u.ID, "error_kind", processorErrorKind(err))
 		}
 	}
 
 	p.recordTick(uc, len(messages), res, checkpointHeld)
 	// Only a pass that found no mail is quiet: this one may have stopped before a body it
 	// could not read, or at the batch limit.
-	if len(messages) == 0 && res.ledgerErr == nil && res.failed == 0 && len(res.deferredIDs) == 0 && !checkpointHeld {
+	if len(messages) == 0 && res.ledgerErr == nil && res.failed == 0 && len(res.deferredIDs) == 0 && !checkpointHeld && !moreCopies {
 		p.setQuiet(key, quiet)
 	}
 	// Returned last: the work this tick did is persisted; the error only changes

@@ -31,7 +31,10 @@ var errKeyserverKeyNotFound = errors.New("no key found for this address")
 // expired, or UID mismatch); keys.openpgp.org is looked up by-email, so
 // there's no UID to check here. Callers (handlePGPKeyserverLookup and the
 // send-time ladder) apply their own usability policy.
-func keyserverLookup(ctx context.Context, email string) (armored, fingerprint string, status pgpmail.KeyStatus, err error) {
+func keyserverLookup(ctx context.Context, keyless keylessFunc, email string) (armored, fingerprint string, status pgpmail.KeyStatus, err error) {
+	if err := mayAskOutside(ctx, keyless, email); err != nil {
+		return "", "", pgpmail.KeyStatus{}, err
+	}
 	lookupURL := keyserverBaseURL + "/vks/v1/by-email/" + url.PathEscape(email)
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -81,9 +84,13 @@ func (s *Server) handlePGPKeyserverLookup(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	armored, fingerprint, status, err := keyserverLookup(r.Context(), email)
+	armored, fingerprint, status, err := keyserverLookup(r.Context(), s.keyless, email)
 	if err != nil {
-		if errors.Is(err, errKeyserverKeyNotFound) {
+		if errors.Is(err, errAddressState) {
+			writeUnavailable(w)
+			return
+		}
+		if errors.Is(err, errKeyserverKeyNotFound) || errors.Is(err, errNoOwnKey) {
 			http.Error(w, "no key found for this address", http.StatusNotFound)
 			return
 		}
@@ -123,6 +130,7 @@ func (s *Server) handlePGPRecipientsCheck(w http.ResponseWriter, r *http.Request
 	var req struct {
 		Addresses []string `json:"addresses"`
 		Sign      bool     `json:"sign"`
+		AcceptsV6 bool     `json:"acceptsV6"` // apps that can't encrypt to v6 never say so
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		http.Error(w, "invalid request", http.StatusBadRequest)
@@ -133,9 +141,9 @@ func (s *Server) handlePGPRecipientsCheck(w http.ResponseWriter, r *http.Request
 	// file, so cost is O(addresses x contacts). Unlike the send path this loop
 	// makes no network call, so there is nothing that would notice a client
 	// disconnect — an uncapped list is uninterruptible work.
-	if len(req.Addresses) > maxRecipientsPerSend {
+	if len(req.Addresses) > s.recipientLimit() {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
-			"error": fmt.Sprintf("too many addresses (maximum %d)", maxRecipientsPerSend),
+			"error": fmt.Sprintf("too many addresses (maximum %d)", s.recipientLimit()),
 		})
 		return
 	}
@@ -158,16 +166,40 @@ func (s *Server) handlePGPRecipientsCheck(w http.ResponseWriter, r *http.Request
 		// SelectedCapability is the class of the certificate selected for
 		// this send ("pq", "v6", "v4"), accounting for signer compatibility.
 		SelectedCapability string `json:"selectedCapability,omitempty"`
+		// Hosted: on this server's own mail domains, so the answer is final. Says nothing
+		// about whether the address exists.
+		Hosted bool `json:"hosted,omitempty"`
 	}
 	sender, err := s.users.Get(ac.UserID)
 	if err != nil {
 		writeUserStoreError(w, err)
 		return
 	}
-	resolver := &keyResolver{store: contactsStore, preferV6: preferV6(sender, req.Sign)}
+	useV6 := req.AcceptsV6 && preferV6(sender, req.Sign)
+	hosted, ok := s.hostedRecipientKeys(w, r, sender, req.Addresses, useV6)
+	if !ok {
+		return
+	}
+	resolver := &keyResolver{keyless: s.keyless, v4Only: !req.AcceptsV6, store: contactsStore, preferV6: useV6}
 	statuses := make([]addressStatus, 0, len(req.Addresses))
 	for _, addr := range req.Addresses {
 		status := addressStatus{Address: addr, Tier: string(tierNone)}
+		if rk, internal := hosted[strings.ToLower(strings.TrimSpace(addr))]; internal {
+			status.Hosted = true
+			status.HasKey, status.Tier, status.Capability, status.SelectedCapability = rk.Usable, string(rk.Tier), rk.Capability, rk.SelectedCapability
+			statuses = append(statuses, status)
+			continue
+		}
+		// Before any stored key: an address hosted here may have none of its own.
+		none, err := s.keyless(r.Context(), addr)
+		if err != nil {
+			writeUnavailable(w)
+			return
+		}
+		if none {
+			statuses = append(statuses, status)
+			continue
+		}
 		c, ok, err := findKeyedContact(contactsStore, addr)
 		if err != nil {
 			http.Error(w, "failed to read contacts", http.StatusInternalServerError)
@@ -188,12 +220,12 @@ func (s *Server) handlePGPRecipientsCheck(w http.ResponseWriter, r *http.Request
 		if sender.PGPProtection() == users.PGPProtectionClient {
 			rk, err := s.resolveRecipient(r.Context(), sender, addr, resolver)
 			if err != nil {
-				http.Error(w, "recipient keys unavailable", http.StatusInternalServerError)
+				writeUnavailable(w)
 				return
 			}
 			status.HasKey, status.Tier, status.Capability, status.SelectedCapability = rk.Usable, string(rk.Tier), rk.Capability, rk.SelectedCapability
 		}
 		statuses = append(statuses, status)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"results": statuses})
+	writeJSON(w, http.StatusOK, map[string]any{"results": statuses, "encryptedOnly": s.encryptedOnly()})
 }

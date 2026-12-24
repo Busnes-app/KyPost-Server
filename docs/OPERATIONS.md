@@ -315,6 +315,17 @@ Stored mail that is encrypted later, once the person has a key, is stepped over 
 the same way: a lost message is logged once, the rest is encrypted, and the lost
 one is encrypted when the hourly check has found it again.
 
+### PostgreSQL failover
+
+Run a cell's PostgreSQL with a synchronous standby, and promote only that one. When a
+connection breaks during a commit, KyPost asks the database for up to ten seconds what
+became of that very transaction, and reports the message as stored if it was. For that, each such
+transaction leaves a random mark in `kypost_catalog.commit_marks`; marks are deleted after about
+a day and need no backup. A promoted
+asynchronous standby can lack commits the old primary had carried out: KyPost then reports a
+failure, as for any commit without an answer, and the message may be sent again. Promoting one is a
+[declared disaster](CELL-RECOVERY.md).
+
 ## Updating KyPost
 
 KyPost checks GitHub releases hourly. When a newer KyPost release is found, it

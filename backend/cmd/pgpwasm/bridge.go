@@ -36,6 +36,8 @@ type userID struct{ Name, Email string }
 
 type keyInfo struct {
 	EncryptionAlgorithm int      // currently selected encryption subkey, 0 when unusable
+	EncryptionKey       string   // its fingerprint, "" when unusable
+	Revoked             []string // fingerprints of the members this copy revokes
 	Fingerprint         string   // primary, upper-case hex
 	Version             int      // 4 or 6
 	IsPrivate           bool     // carries secret material
@@ -154,6 +156,16 @@ func inspect(data []byte) (keyInfo, error) {
 		Count: ring.CountEntities(), PublicKey: pub}
 	if encryption, ok := e.EncryptionKey(time.Now(), nil); ok {
 		info.EncryptionAlgorithm = int(encryption.PublicKey.PubKeyAlgo)
+		info.EncryptionKey = fmt.Sprintf("%X", encryption.PublicKey.Fingerprint)
+	}
+	if e.Revoked(time.Now()) {
+		info.Revoked = append(info.Revoked, info.Fingerprint)
+	}
+	for _, sub := range e.Subkeys {
+		binding, _ := sub.LatestValidBindingSignature(time.Now(), nil)
+		if sub.Revoked(binding, time.Now()) {
+			info.Revoked = append(info.Revoked, fmt.Sprintf("%X", sub.PublicKey.Fingerprint))
+		}
 	}
 	if key.IsPrivate() {
 		locked, err := key.IsLocked()

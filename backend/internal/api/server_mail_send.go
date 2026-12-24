@@ -563,7 +563,8 @@ func hostedCalendarAnswer(req *mailRequest, now time.Time) (attendee string, err
 	if err != nil {
 		return "", err
 	}
-	if len(req.To) != 1 || len(req.CC)+len(req.BCC) != 0 || !strings.EqualFold(req.To[0], answer.Organizer) {
+	organizer, err := asciiAddress(answer.Organizer)
+	if err != nil || len(req.To) != 1 || len(req.CC)+len(req.BCC) != 0 || !strings.EqualFold(req.To[0], organizer) {
 		return "", errors.New("a calendar reply goes to the organizer of the event only")
 	}
 	if len(req.Attachments) != 0 {
@@ -643,7 +644,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, errMsg, http.StatusBadRequest)
 		return
 	}
-	if !s.preflightHostedRecipients(w, r, slices.Concat(req.To, req.CC, req.BCC)) {
+	if !s.asciiRecipients(w, req.To, req.CC, req.BCC) || !s.preflightHostedRecipients(w, r, slices.Concat(req.To, req.CC, req.BCC)) {
 		return
 	}
 	// Send only: drafts ignore calendarReply.
@@ -794,6 +795,12 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		References:  references,
 		Calendar:    req.CalendarReply,
 	}, bccList)
+	if err := s.requireMemberEncryption(r.Context(), ac, "send", []mailbox.OutboundDelivery{{Recipients: recipients}}); err != nil && req.CalendarReply != nil && errors.As(err, new(*encryptionRequired)) {
+		writeEncryptionRequired(w, calendarAnswerMessage, recipients, false) // webmail can't send it either
+		return
+	} else if refuseMemberEncryption(w, err, true) {
+		return
+	}
 	// Links only: refused before the server could encrypt files out of sight.
 	if native && len(req.Attachments) > 0 {
 		if err := s.filesRefused(recipients); err != nil {
@@ -854,7 +861,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "account unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		draft, ok := scheduledDraft(w, req, u, encryptedCopy)
+		draft, ok := s.scheduledDraft(w, req, u, encryptedCopy)
 		if !ok {
 			return
 		}
@@ -908,12 +915,12 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to load pgp discovery suppressions", http.StatusInternalServerError)
 		return
 	}
-	resolver := &keyResolver{store: contactsStore, settings: discoverySettings, discover: req.Encrypt, suppressed: suppressed}
+	resolver := &keyResolver{keyless: s.keyless, store: contactsStore, settings: discoverySettings, discover: req.Encrypt, suppressed: suppressed}
 	plan, perr := buildPGPRecipientPlan(r.Context(), toList, ccList, bccList, resolver)
 	if perr != nil {
 		// Refuse rather than treat unreadable contacts as "these recipients
 		// have no key" — that path offers the plaintext pickup fallback.
-		http.Error(w, "failed to read contacts", http.StatusInternalServerError)
+		writeUnavailable(w)
 		return
 	}
 
@@ -1256,14 +1263,14 @@ func (s *Server) serveDraftSave(w http.ResponseWriter, r *http.Request, mailClie
 	// Bcc are not carried at all: To is already visible in the wrapper, the
 	// rest travels only inside the ciphertext.
 	if req.PGPDraft != "" {
-		if err := validatePGPMimeDeliveryShape(req.PGPDraft); err != nil {
-			http.Error(w, "encrypted draft: "+err.Error(), http.StatusBadRequest)
+		raw, ok := s.encryptedDraft(w, "draft", req.PGPDraft, draftReadableMessage)
+		if !ok {
 			return
 		}
 		if err := mailClient.SaveDraft(r.Context(), imapadapter.DraftMessage{
 			To:      req.To,
 			Subject: pgpmail.OuterPlaceholderSubject,
-			Raw:     []byte(req.PGPDraft),
+			Raw:     raw,
 		}); err != nil {
 			http.Error(w, "failed to save draft", http.StatusBadGateway)
 			return

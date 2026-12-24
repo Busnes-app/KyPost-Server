@@ -120,6 +120,9 @@ func Run(args []string) (err error) {
 		if len(args) > 1 && args[1] == "quarantine" {
 			return runReceivingQuarantine(args[2:], os.Stdout)
 		}
+		if len(args) > 1 && args[1] == "original" {
+			return runReceivingOriginal(args[2:], os.Stdout)
+		}
 		if len(args) > 1 && args[1] == "blocks" {
 			return runReceivingBlocks(args[2:], os.Stdout)
 		}
@@ -255,6 +258,10 @@ func Run(args []string) (err error) {
 	if _, err := config.SSOStartPerMinute(); err != nil {
 		return err
 	}
+	storedCopies, err := config.StoredCopies()
+	if err != nil {
+		return err
+	}
 	// The quota is native-only configuration: a bad value never stops IMAP.
 	if nativeMail {
 		quota, err := config.MailboxQuotaBytes()
@@ -329,6 +336,9 @@ func Run(args []string) (err error) {
 	var cells []string
 	var objects *vol.Object
 	if tenancyMode == config.TenancyMulti {
+		if mode, _ := config.InternalEncryption(); mode != config.EncryptionEnforce {
+			logger.Warn("member encryption is only counted, not enforced", "mode", mode)
+		}
 		cells, err = config.Cells(os.Getenv("KY_CELLS"))
 		if err != nil {
 			return err
@@ -379,6 +389,7 @@ func Run(args []string) (err error) {
 		feedbackSigner:    feedbackSigner,
 		nativeReceiving:   nativeReceiving,
 		aiSortingOffCause: aiSortingOffCause,
+		storedCopies:      storedCopies,
 		kycal:             kycal,
 		sealedKeys:        sealedKeys,
 		kydrive:           drive,
@@ -414,6 +425,10 @@ func Run(args []string) (err error) {
 	// lets tests drive shutdown without signalling the whole process.
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
+	defer dbbackend.EndLimits()
+	if err := dbbackend.LimitSessions(ctx); err != nil {
+		return err
+	}
 	ctx, ended := guard.watch(ctx, store)
 	go kycal.Run(ctx, kyIdentityDirectory(configDir), logger)
 	if *mode != "daemon" {
@@ -444,6 +459,7 @@ type runDeps struct {
 	nativeMail        bool
 	nativeReceiving   bool
 	aiSortingOffCause string // config.AISortingOff: "" while AI sorting is on
+	storedCopies      string // config.StoredCopies
 	kycal             *kycalendar.Client
 	sealedKeys        *kycalendar.SealedKeys
 	kydrive           *kydrive.Client
@@ -459,10 +475,12 @@ type runDeps struct {
 	health            *health.Service
 	wkdStore          *wkdpublish.Store
 	tenancy           *sql.DB
-	staffOrg          string
-	cells             []string
-	objects           *vol.Object // MH11 message bodies; nil in single mode
-	localSorter       *processor.Poller
+	// sealed is the hosted send rule for a delivery about to leave the outbox (api DeliverySealed).
+	sealed      func(context.Context, mailbox.OutboundDelivery) (bool, error)
+	staffOrg    string
+	cells       []string
+	objects     *vol.Object // MH11 message bodies; nil in single mode
+	localSorter *processor.Poller
 }
 
 // defaultEmbedModelDir is where the Dockerfile installs potion-base-8M,
@@ -579,6 +597,7 @@ func runDaemon(ctx context.Context, d runDeps) error {
 	}
 	defer stopLocalSorter()
 	d.localSorter = localSorter
+	d.sealed = sendRule(d)
 	waitMail := electMailRuntime(ctx, d)
 	waitDaemon := elect(ctx, d, worker.RoleDaemon, func(owned context.Context) {
 		if err := runDaemonRole(owned, d, &backups); err != nil {
@@ -622,6 +641,7 @@ func runDaemonRole(owned context.Context, d runDeps, backups *sync.WaitGroup) er
 		poller.SetOnConfigUpdated(d.localSorter.UpdateConfig)
 	}
 	poller.SetKyCalendar(d.kycal)
+	poller.SetStoredCopies(d.storedCopies)
 	if d.tenancy != nil {
 		poller.SetOrgGate(&tenancy.Gate{DB: d.tenancy, StaffOrg: d.staffOrg, Cells: d.cells})
 	}
@@ -691,6 +711,7 @@ func startBackgroundSweepers(ctx context.Context, srv *api.Server, d runDeps) (w
 			srv.StartContactsTombstoneSweeper,
 			srv.StartRevokedNativeDeviceSweeper,
 			srv.StartNativeFlowRowSweeper,
+			srv.StartCommitMarkSweeper,
 			srv.StartEnvelopeSweeper,
 			srv.StartBodySweeper,
 			srv.StartVersionMonitor,
@@ -698,6 +719,7 @@ func startBackgroundSweepers(ctx context.Context, srv *api.Server, d runDeps) (w
 			srv.StartReportSweeper,
 			srv.StartSealedSendSweeper,
 			srv.StartAgentTokenSweeper,
+			srv.StartKeyLookupSweeper,
 			srv.StartCredentialCleanupSweeper,
 			srv.StartFeedbackSweeper,
 			srv.StartOrgPoller,
@@ -765,6 +787,7 @@ func runServer(ctx context.Context, d runDeps) error {
 		defer mailbox.SetPoolCheck(nil)
 		defer mailbox.SetPoolCommit(nil)
 	}
+	d.sealed = srv.DeliverySealed
 	if instance != "" {
 		srv.SetReplicaInstance(instance, d.store.InstanceLive)
 	}
@@ -827,6 +850,15 @@ func newAPIServer(d runDeps, onConfigUpdated func(config.Config)) *api.Server {
 	return srv
 }
 
+// sendRule is the hosted send rule for an outbox worker that runs without, or before, the api
+// server.
+func sendRule(d runDeps) func(context.Context, mailbox.OutboundDelivery) (bool, error) {
+	if d.tenancy == nil || !d.nativeMail {
+		return nil
+	}
+	return api.SendRule(d.logger, d.users, d.store, d.tenancy, d.configDir, d.stateDir)
+}
+
 // readinessDrainDelay is how long a PostgreSQL replica keeps serving after /readyz turns 503,
 // so the proxy's two failed checks a second apart take it out of rotation before the listener
 // closes. One SQLite container has no proxy to wait for.
@@ -866,6 +898,7 @@ func runAll(ctx context.Context, d runDeps) error {
 		defer mailbox.SetPoolCommit(nil)
 	}
 	go monitorHealth(ctx, d.logger, d.health, healthCheckInterval, restart)
+	d.sealed = sendRule(d)
 	outboundCtx, cancelOutbound := context.WithCancel(ctx)
 	outboundDone := startNativeOutbound(outboundCtx, d)
 	dkimDone := startDKIMRotation(outboundCtx, d)
@@ -903,6 +936,7 @@ func runAll(ctx context.Context, d runDeps) error {
 	}
 	defer stopComplaints()
 	poller.SetKyCalendar(d.kycal)
+	poller.SetStoredCopies(d.storedCopies)
 	if d.tenancy != nil {
 		poller.SetOrgGate(&tenancy.Gate{DB: d.tenancy, StaffOrg: d.staffOrg, Cells: d.cells})
 		mailbox.SetPoolCheck(srv.StoragePoolCheck)

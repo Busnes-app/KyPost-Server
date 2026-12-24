@@ -24,6 +24,10 @@ func (s *Server) nativeOutbound() sso.NativeOutbound {
 	if s.multiTenant() {
 		a := s.sendAdmitter()
 		out.Admission = a.Admit
+		out.CheckEncryption = func(ctx context.Context, job mailbox.OutboundJob) error {
+			return s.requireMemberEncryption(ctx, AuthContext{}, outboxPath, job.Deliveries)
+		}
+		out.Sealed = s.DeliverySealed
 	}
 	if s.globalStore != nil {
 		out.Feedback = s.globalStore
@@ -53,6 +57,9 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 	first, sendErr := sender.Send(sendCtx, mailboxID, id, job)
 	if sso.Refused(sendErr) {
 		writeSafetyRefusal(w, sendErr)
+		return
+	}
+	if refuseMemberEncryption(w, sendErr, !enrollment) {
 		return
 	}
 	if errors.Is(sendErr, outboundscan.ErrPending) {
@@ -235,6 +242,23 @@ func (s *Server) nativeFrom(a sso.NativeAssignment, requested string) (string, b
 		return requested, false, err
 	}
 	return requested, !settings.RefusesAddress(x.Address, tagged, time.Now()), nil
+}
+
+// maskedFrom reports whether from, which nativeFrom allowed for a, is a masked address.
+func (s *Server) maskedFrom(a sso.NativeAssignment, from string) (bool, error) {
+	if from == a.Address {
+		return false, nil
+	}
+	x, _, err := s.ssoLifecycle.NativeAddressFor(from)
+	if err != nil {
+		return false, err
+	}
+	settings, err := config.LoadUserSettings(s.userSettingsPath(a.UserID()))
+	if err != nil {
+		return false, err
+	}
+	_, masked := settings.Masked(x.Address)
+	return masked, nil
 }
 
 // refuseNativeFrom answers an unusable From; it reports whether it wrote.

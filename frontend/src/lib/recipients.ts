@@ -1,4 +1,5 @@
 import type { Contact } from "../api/contacts";
+import { mailAddress } from "./mailAddress";
 
 export type RecipientToken = {
   email: string;
@@ -48,6 +49,11 @@ export function isPlausibleEmail(value: string): boolean {
  */
 export function splitAddressList(raw: string): string[] {
   return parseRecipientField(raw).tokens.map((t) => t.email);
+}
+
+/** The list with every address in its one form; what isn't an address stays as it is, for the send to refuse. */
+export function cleanAddressList(raw: string): string {
+  return splitAddressList(raw).map((a) => mailAddress(a) || a).join(", ");
 }
 
 /**

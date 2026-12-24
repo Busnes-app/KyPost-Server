@@ -336,10 +336,10 @@ func TestFolderAndMailboxNamesOmittedFromAPILogs(t *testing.T) {
 func TestWKDErrorsAndPGPHelperErrorsOmitEmailAddresses(t *testing.T) {
 	const canary = "canary-wkd-99@example.invalid"
 
-	if _, err := fetchWKDKeys(context.Background(), "not-an-email-"+canary[:6]); err == nil || strings.Contains(err.Error(), "not-an-email") {
+	if _, err := fetchWKDKeys(context.Background(), notHosted, "not-an-email-"+canary[:6]); err == nil || strings.Contains(err.Error(), "not-an-email") {
 		t.Fatalf("invalid email error leaked input: %v", err)
 	}
-	if _, err := fetchWKDKeys(context.Background(), "canary@bad_domain_name"); err == nil || strings.Contains(err.Error(), "bad_domain_name") {
+	if _, err := fetchWKDKeys(context.Background(), notHosted, "canary@bad_domain_name"); err == nil || strings.Contains(err.Error(), "bad_domain_name") {
 		t.Fatalf("invalid WKD domain error leaked domain: %v", err)
 	}
 
@@ -351,7 +351,7 @@ func TestWKDErrorsAndPGPHelperErrorsOmitEmailAddresses(t *testing.T) {
 	wkdBaseURLOverride = srv.URL
 	t.Cleanup(func() { wkdBaseURLOverride = oldOverride })
 
-	if _, err := fetchWKDKeys(context.Background(), canary); err == nil || strings.Contains(err.Error(), "canary-wkd-99") || strings.Contains(err.Error(), "example.invalid") {
+	if _, err := fetchWKDKeys(context.Background(), notHosted, canary); err == nil || strings.Contains(err.Error(), "canary-wkd-99") || strings.Contains(err.Error(), "example.invalid") {
 		t.Fatalf("fetchWKDKeys leaked email/URL into error: %v", err)
 	}
 

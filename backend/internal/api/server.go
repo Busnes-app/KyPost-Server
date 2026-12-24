@@ -278,6 +278,13 @@ type Server struct {
 	// through, so an unthrottled mutating route is an instance-wide stall that
 	// one session can drive. See withAuth and accountWriteBurst.
 	accountWriteLimiter *keyedLimiter
+	// keysUnreadMarked is when this process last stored the recipient key alert.
+	keysUnreadMarked atomic.Int64
+	// keyErrorLogAccount and keyErrorLog space the log lines about recipient keys that can't
+	// be read: per account, and per account and address.
+	keyErrorLogAccount, keyErrorLog *keyedLimiter
+	// encryptionReports is how many sends are being counted under report (reportMemberEncryption).
+	encryptionReports atomic.Int32
 	// peopleLimiter meters GET /api/suite/people per account (autocomplete).
 	peopleLimiter *keyedLimiter
 	// kydriveLimiter meters every /api/kydrive route per account.
@@ -658,6 +665,8 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		forwardConfirmLimiter:    newKeyedLimiter(10, 0.5),
 		sesLimiter:               newKeyedLimiter(sesRateBurst, sesRateRefillPerSec),
 		accountWriteLimiter:      newKeyedLimiter(accountWriteBurst, accountWriteRefillPerSec),
+		keyErrorLogAccount:       newKeyedLimiter(5, 5.0/60),
+		keyErrorLog:              newKeyedLimiter(1, 1.0/60),
 		peopleLimiter:            newKeyedLimiter(30, 2),
 		kydriveLimiter:           newKeyedLimiter(kydriveBurst, kydriveRefillPerSec),
 		kymessageLimiter:         newKeyedLimiter(kymessageBurst, kymessageRefillPerSec),

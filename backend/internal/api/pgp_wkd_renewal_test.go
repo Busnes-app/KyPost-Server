@@ -69,7 +69,7 @@ func TestWKDSecondaryAddressRenewsButAddsNoV4(t *testing.T) {
 
 	store := must1(contacts.New(t.TempDir()))
 	must1(store.Upsert(contacts.Contact{FormattedName: "Bob", Emails: []contacts.ContactValue{{Value: "bob@example.com"}, {Value: "bob@other.example"}}, PGPKey: expired, PGPKeySource: "qr", PGPKeyVerified: true}))
-	kr := &keyResolver{store: store, settings: pgpdiscovery.Settings{StoreDiscoveredKeys: true}, discover: true}
+	kr := &keyResolver{keyless: notHosted, store: store, settings: pgpdiscovery.Settings{StoreDiscoveredKeys: true}, discover: true}
 
 	for i := range 3 {
 		rk := kr.resolve(context.Background(), "bob@other.example")
@@ -98,7 +98,7 @@ func TestWKDPrimaryAddressAddsV4AndKeepsV6Pin(t *testing.T) {
 	serveWKD(t, append(binaryKey(t, renewed), binaryKey(t, k4)...))
 	store := must1(contacts.New(t.TempDir()))
 	must1(store.Upsert(contacts.Contact{FormattedName: "Bob", Emails: []contacts.ContactValue{{Value: "bob@example.com"}, {Value: "bob@other.example"}}, PGPKey: expired, PGPKeySource: "qr", PGPKeyVerified: true}))
-	kr := &keyResolver{store: store, settings: pgpdiscovery.Settings{StoreDiscoveredKeys: true}, discover: true}
+	kr := &keyResolver{keyless: notHosted, store: store, settings: pgpdiscovery.Settings{StoreDiscoveredKeys: true}, discover: true}
 
 	if rk := kr.resolve(context.Background(), "bob@example.com"); rk.Fingerprint != fingerprintOf(t, expired) {
 		t.Fatalf("encryption target = %s, want the pinned v6 key", rk.Fingerprint)

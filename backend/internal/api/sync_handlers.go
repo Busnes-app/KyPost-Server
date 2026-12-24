@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -30,6 +32,15 @@ const maxSyncEventBytes = 1 << 18
 // lock contention answer 503 with Retry-After before any write instead of timing
 // out and leaving the sender uncertain about whether a write landed.
 var syncFenceBudget = 3 * time.Second
+
+// KyIdentity waits 5 seconds and sends an event again after a 503. So an event's work ends at
+// syncWorkTime, and the answer is out by syncAnswerTime even if a step that takes no context is
+// still waiting for the database. That step keeps the subject's lock until it ends, so nothing
+// newer overtakes it.
+var (
+	syncWorkTime   = 3500 * time.Millisecond
+	syncAnswerTime = 4 * time.Second
+)
 
 func syncWebhookConcurrency() int {
 	if dbbackend.Postgres() {
@@ -129,27 +140,100 @@ func isSyncLockWait(err error) bool {
 	return errors.Is(err, state.ErrFenceWait) || errors.Is(err, vol.ErrLockWait)
 }
 
+func isSyncBusy(err error) bool {
+	return isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
+// writeSyncNotApplied answers any other failure: 503, never 500. The event's revision was not
+// recorded, or its COMMIT brought no answer. Either way the same event may come again: the
+// revision and the event's ID are compared in the transaction that records them, and every
+// step before it can be repeated (TestDirectoryEventSurvivesEveryLostCommit).
+func (s *Server) writeSyncNotApplied(w http.ResponseWriter, eventID string, body []byte, err error) {
+	if isSyncBusy(err) {
+		writeSyncBusy(w)
+		return
+	}
+	s.logger.Error("directory event was not applied; the sender tries again", "event_id", eventID, "error", syncErrorText(err, body))
+	w.Header().Set("Retry-After", "1")
+	http.Error(w, "directory event was not applied; retry later", http.StatusServiceUnavailable)
+}
+
+// syncErrorText is an error for the log: a database error can quote the person's record.
+func syncErrorText(err error, body []byte) string {
+	var u struct {
+		UserName    string `json:"userName"`
+		DisplayName string `json:"displayName"`
+		Name        struct {
+			Formatted string `json:"formatted"`
+		} `json:"name"`
+		Emails []struct {
+			Value string `json:"value"`
+		} `json:"emails"`
+	}
+	_ = json.Unmarshal(body, &u) // the event was read before; what is missing hides nothing
+	known := []string{u.DisplayName, u.Name.Formatted, u.UserName}
+	for _, e := range u.Emails {
+		known = append(known, e.Value)
+	}
+	return logging.WithoutAddresses(err.Error(), known...)
+}
+
+// writeSyncRefusal answers with the refusal's own text; what caused it goes to the log only.
+func (s *Server) writeSyncRefusal(w http.ResponseWriter, eventID string, body []byte, status int, err error) {
+	if cause := errors.Unwrap(err); cause != nil {
+		s.logger.Error("directory event was not applied; the sender tries again", "event_id", eventID, "reason", err.Error(), "error", syncErrorText(cause, body))
+	}
+	if status == http.StatusServiceUnavailable {
+		w.Header().Set("Retry-After", "1")
+	}
+	http.Error(w, err.Error(), status)
+}
+
+// syncFailure is a failure the sender hears as what, never with its cause.
+type syncFailure struct {
+	what  string
+	cause error
+}
+
+func (e *syncFailure) Error() string { return e.what + "; retry later" }
+func (e *syncFailure) Unwrap() error { return e.cause }
+
 // handleSyncWebhook receives KySignOn's desired state for one subject: a
 // SCIM User signed with syncauth, whose meta.version is a monotonic
 // revision. It is applied behind the revision fence in sso.LifecycleStore,
 // so a retry, a reordered delivery and a replayed capture all converge on
 // what the directory said last.
 //
-// Every persistence error reaches the sender: a 5xx means retry, a 4xx means
+// Every persistence error reaches the sender: a 503 means retry, a 4xx means
 // this will never work and an operator must look. Conflicts answer 422, not
 // 409, because the sender counts 409 on user.created as success.
 func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxSyncEventBytes+1))
-	if err != nil || len(body) > maxSyncEventBytes {
-		http.Error(w, "failed to read body", http.StatusBadRequest)
-		return
-	}
-	event, settings, ok := s.verifySyncEvent(r, body)
-	if !ok {
-		http.Error(w, "unauthorized sync request", http.StatusUnauthorized)
-		return
-	}
+	answerWithin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), syncWorkTime)
+		defer cancel()
+		r = r.WithContext(ctx)
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxSyncEventBytes+1))
+		if err != nil { // it broke off on the way: a 400 would end the event for good
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "the event did not arrive in full; send it again", http.StatusServiceUnavailable)
+			return
+		}
+		if len(body) > maxSyncEventBytes {
+			http.Error(w, "the event is too large", http.StatusBadRequest)
+			return
+		}
+		event, settings, ok := s.verifySyncEvent(r, body)
+		if !ok {
+			http.Error(w, "unauthorized sync request", http.StatusUnauthorized)
+			return
+		}
+		s.receiveDirectoryEvent(w, r, body, event, settings)
+	}), syncAnswerTime, writeSyncBusy).ServeHTTP(w, r)
+}
+
+// receiveDirectoryEvent applies an event whose signature handleSyncWebhook has checked.
+func (s *Server) receiveDirectoryEvent(w http.ResponseWriter, r *http.Request, body []byte, event syncauth.Event, settings sso.SSOSettings) {
 	if settings.IssuerURL == "" {
 		http.Error(w, "Single Sign-On issuer is not configured", http.StatusServiceUnavailable)
 		return
@@ -216,28 +300,19 @@ func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 		// binding) so a lock wait timeout cleanly answers 503 with no side effects.
 		fctx, releaseDir, err := s.ssoLifecycle.LockDirectorySubjectContext(ctx, settings.IssuerURL, u.ID)
 		if err != nil {
-			if isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-				writeSyncBusy(w)
-				return
-			}
-			s.logger.Error("directory event was not applied", "event_id", event.ID, "error", err.Error())
-			http.Error(w, "directory event was not applied", http.StatusInternalServerError)
+			s.writeSyncNotApplied(w, event.ID, body, err)
 			return
 		}
 		paused, err := s.pauseEvent(settings.IssuerURL, eventType, &u, body)
 		if err != nil {
 			releaseDir()
-			s.logger.Error("directory event was not applied", "event_id", event.ID, "error", err.Error())
-			http.Error(w, "directory event was not applied", http.StatusInternalServerError)
+			s.writeSyncNotApplied(w, event.ID, body, err)
 			return
 		}
 		if s.multiTenant() {
 			if _, status, err := s.bindDirectoryOrg(fctx, settings.IssuerURL, event.ID, body, &u); err != nil {
 				releaseDir()
-				if status == http.StatusServiceUnavailable {
-					w.Header().Set("Retry-After", "1")
-				}
-				http.Error(w, err.Error(), status)
+				s.writeSyncRefusal(w, event.ID, body, status, err)
 				return
 			}
 		}
@@ -296,7 +371,7 @@ func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			if !errors.Is(err, errProvisioningDeferred) {
-				s.logger.Error("native mailbox provisioning pending", "event_id", event.ID, "error", err.Error())
+				s.logger.Error("native mailbox provisioning pending", "event_id", event.ID, "error", syncErrorText(err, body))
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"status": syncStatus, "eventId": event.ID, "version": u.Meta.Version, "mailboxStatus": "pending"})
 			return
@@ -327,7 +402,7 @@ func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, setti
 			return false, &syncRefusal{http.StatusUnprocessableEntity, errIssuerConflict}
 		}
 		if err != nil {
-			return false, errors.New("failed to look up user")
+			return false, fmt.Errorf("failed to look up user: %w", err)
 		}
 		if !s.peerOrgAdmit(body, existing) {
 			return false, &syncRefusal{http.StatusUnprocessableEntity, errors.New("directory event refused: the subject is bound to another org")}
@@ -353,17 +428,10 @@ func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, setti
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 		return "", false
 	case errors.As(err, &refusal):
-		if refusal.status == http.StatusServiceUnavailable {
-			w.Header().Set("Retry-After", "1")
-		}
-		http.Error(w, refusal.Error(), refusal.status)
-		return "", false
-	case isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
-		writeSyncBusy(w)
+		s.writeSyncRefusal(w, event.ID, body, refusal.status, refusal.err)
 		return "", false
 	case err != nil:
-		s.logger.Error("directory event was not applied", "event_id", event.ID, "error", err.Error())
-		http.Error(w, "directory event was not applied", http.StatusInternalServerError)
+		s.writeSyncNotApplied(w, event.ID, body, err)
 		return "", false
 	}
 	s.logger.Info("directory event "+status, "event_id", event.ID, "revision", strconv.FormatInt(revision, 10))
@@ -448,7 +516,7 @@ func (s *Server) applyDirectoryUserContext(ctx context.Context, issuer string, u
 		return false, &syncRefusal{http.StatusUnprocessableEntity, errIssuerConflict}
 	}
 	if err != nil {
-		return false, errors.New("failed to look up user")
+		return false, fmt.Errorf("failed to look up user: %w", err)
 	}
 
 	if !active {
@@ -475,7 +543,7 @@ func (s *Server) applyDirectoryUserContext(ctx context.Context, issuer string, u
 		// or not, does not sign the last administrator out.
 		if role != users.RoleAdmin {
 			if last, err := s.isLastActiveAdmin(existing.ID); err != nil {
-				return false, errors.New("failed to set role")
+				return false, fmt.Errorf("failed to set role: %w", err)
 			} else if last && paused {
 				// The app going off is not refused for it: they are kept out, and the
 				// role is decided when the app is on again.
@@ -502,10 +570,10 @@ func (s *Server) applyDirectoryUserContext(ctx context.Context, issuer string, u
 		// The account stays inactive until activateAccount has ended every
 		// earlier credential; a failure is retried in full by redelivery.
 		if _, err := s.activateAccount(ctx, existing); err != nil {
-			if isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			if isSyncBusy(err) {
 				return false, &syncRefusal{http.StatusServiceUnavailable, errors.New("directory account authority is busy; retry later")}
 			}
-			return false, &syncRefusal{http.StatusInternalServerError, errors.New("failed to reactivate user")}
+			return false, &syncRefusal{http.StatusServiceUnavailable, &syncFailure{"failed to reactivate user", err}}
 		}
 	} else if existing.Paused && !paused {
 		// Nothing was ended, so nothing is owed: the kept sign-ins work again.
@@ -587,7 +655,7 @@ func accountResource(u users.User) *sso.DirectoryUser {
 func (s *Server) provisionDirectoryUser(ctx context.Context, issuer string, u sso.DirectoryUser, role users.Role) error {
 	org, err := s.subjectOrg(ctx, issuer, u.ID)
 	if err != nil {
-		return errors.New("the subject's org is not bound")
+		return fmt.Errorf("the subject's org is not bound: %w", err)
 	}
 	if s.multiTenant() && users.TableMode(s.configDir) && org != s.staffOrg {
 		o, err := tenancy.LookupOrg(ctx, s.tenancy, org)
@@ -611,7 +679,7 @@ func (s *Server) provisionDirectoryUser(ctx context.Context, issuer string, u ss
 		return &syncRefusal{status, err}
 	}
 	if err := s.bindNewAccount(ctx, created); err != nil {
-		return errors.New("failed to bind the account's org")
+		return fmt.Errorf("failed to bind the account's org: %w", err)
 	}
 	return nil
 }
@@ -656,10 +724,10 @@ func (s *Server) deactivateAndRevoke(ctx context.Context, userID string) (int, e
 // revokeForSync ends every credential u holds, within the sync deadline.
 func (s *Server) revokeForSync(ctx context.Context, u users.User) (int, error) {
 	if err := s.revokeAllUserCredentialsContext(ctx, u); err != nil {
-		if isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		if isSyncBusy(err) {
 			return http.StatusServiceUnavailable, errors.New("directory account authority is busy; retry later")
 		}
-		return http.StatusInternalServerError, errors.New("failed to revoke user credentials")
+		return http.StatusServiceUnavailable, &syncFailure{"failed to revoke user credentials", err}
 	}
 	return 0, nil
 }
@@ -678,6 +746,6 @@ func syncErrStatus(err error, what string) (int, error) {
 	case errors.Is(err, users.ErrUsernameInvalid):
 		return http.StatusBadRequest, errors.New(what + ": username is not representable here")
 	default:
-		return http.StatusInternalServerError, errors.New(what)
+		return http.StatusServiceUnavailable, &syncFailure{what, err}
 	}
 }
