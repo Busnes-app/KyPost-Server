@@ -3,7 +3,9 @@ package dbbackend
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"strconv"
@@ -262,14 +264,28 @@ func CheckConnections(check func(context.Context, *pgx.Conn) error) {
 
 // LimitSessions makes every connection the process opens from now on hold the timeouts its
 // pool asks for, also behind PgBouncer, which drops the ones sent at connect. Servers call it
-// once their stores are open; a command (a restore, a migration, a dump) keeps its own.
-func LimitSessions() {
+// once their stores are open; a command (a restore, a migration, a dump) keeps its own. It
+// opens one connection, so a server whose connections would all be refused ends here and says
+// why, instead of failing every request.
+func LimitSessions(ctx context.Context) error {
 	pgdialect.LimitSessions.Store(true)
 	mu.Lock()
-	defer mu.Unlock()
-	for _, p := range pools {
+	open := maps.Clone(pools)
+	mu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, pgdialect.PoolWait)
+	defer cancel()
+	for raw, p := range open {
 		p.Reset()
+		c, err := p.Acquire(ctx)
+		if errors.Is(err, pgdialect.ErrLimits) {
+			return fmt.Errorf("%w; check the settings of the database role, statement_timeout in the database URL, and that the pooler lets a session set statement_timeout, lock_timeout and idle_in_transaction_session_timeout", err) // a statement's error: no URL in it
+		}
+		if err != nil {
+			return scrubbed(err, raw)
+		}
+		c.Release()
 	}
+	return nil
 }
 
 // facadeLocked is a handle on schema over the shared pool. It keeps no idle connection.

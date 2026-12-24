@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Behind a real PgBouncer (scripts/test-pgbackrest-restore.sh starts one) the timeouts sent at
@@ -40,7 +42,9 @@ func TestSessionLimitsThroughPgBouncer(t *testing.T) {
 	if got := show(); got != "0 0 0" {
 		t.Fatalf("without LimitSessions: %s; does this PgBouncer drop the startup parameters?", got)
 	}
-	LimitSessions()
+	if err := LimitSessions(ctx); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { pgdialect.LimitSessions.Store(false) })
 	for range 20 { // first uses and resets of several connections
 		if got := show(); got != "1min 5s 30s" {
@@ -70,10 +74,56 @@ func TestSessionLimitsThroughPgBouncer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _, _ = c.Exec(ctx, `ALTER ROLE CURRENT_USER RESET idle_in_transaction_session_timeout`) }()
-	LimitSessions()             // closes the connections: new ones get the role's settings
+	if err := LimitSessions(ctx); err != nil { // closes the connections: new ones get the role's settings
+		t.Fatal(err)
+	}
 	time.Sleep(2 * time.Second) // PgBouncer's server_lifetime in the script is 1 s
 	if got := show(); got != "30s 5s 15s" {
 		t.Fatalf("with the role's shorter limits: %s, want 30s 5s 15s", got)
+	}
+}
+
+// When every connection is refused for its limits, the server ends at start and says why, and a
+// server that is running already gets the same answer for each use at once.
+func TestServerWithRefusedLimitsEndsAndSaysWhy(t *testing.T) {
+	RequirePostgres(t)
+	ctx := context.Background()
+	raw := FreshDatabaseForTest(t)
+	sep := "?"
+	if strings.Contains(raw, "?") {
+		sep = "&"
+	}
+	// A limit PostgreSQL doesn't take, left out at connect as behind PgBouncer.
+	p, err := pgdialect.NewPool(raw+sep+"statement_timeout=9999h", pgdialect.PoolOptions{MaxConns: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := p.Config()
+	p.Close()
+	delete(cfg.ConnConfig.RuntimeParams, "statement_timeout")
+	if p, err = pgxpool.NewWithConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	pools[raw] = p // FreshDatabaseForTest's clean-up closes it
+	mu.Unlock()
+	if err := p.Ping(ctx); err != nil {
+		t.Fatal("before the limits are asked for:", err)
+	}
+	t.Cleanup(func() { pgdialect.LimitSessions.Store(false) })
+	start := time.Now()
+	err = LimitSessions(ctx)
+	if !errors.Is(err, pgdialect.ErrLimits) || !strings.Contains(err.Error(), "check the settings of the database role") {
+		t.Fatalf("a server whose connections are all refused: %v", err)
+	}
+	t.Log(err)
+	for range 5 {
+		if err := p.Ping(ctx); !errors.Is(err, pgdialect.ErrLimits) {
+			t.Fatalf("a use after that: %v", err)
+		}
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("six refusals took %s", d)
 	}
 }
 

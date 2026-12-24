@@ -87,7 +87,7 @@ func TestSessionLimitsWithoutStartupParameters(t *testing.T) {
 		t.Fatalf("a statement over the limit: %v", err)
 	}
 	// 9,999 hours are more milliseconds than PostgreSQL takes.
-	if err := open("9999h", nil).PingContext(ctx); err == nil || !strings.Contains(err.Error(), "timeouts") {
+	if err := open("9999h", nil).PingContext(ctx); !errors.Is(err, ErrLimits) {
 		t.Fatalf("a connection whose limit could not be set was used: %v", err)
 	}
 }

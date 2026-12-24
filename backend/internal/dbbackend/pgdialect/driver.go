@@ -177,6 +177,9 @@ var OnConnect atomic.Pointer[func(context.Context, *pgx.Conn) error]
 // asks for (dbbackend.LimitSessions).
 var LimitSessions atomic.Bool
 
+// ErrLimits is a connection that was closed because it did not take the timeouts.
+var ErrLimits = errors.New("the database or its pooler does not take the session's time limits")
+
 // limitQuery sets each timeout of params that the session lacks or holds longer, and returns
 // those it set. A shorter one, from the role or the database, stays.
 //
@@ -278,7 +281,7 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 		if limits != "" && LimitSessions.Load() {
 			var err error
 			if st.limits, err = limitSession(ctx, c, limits); err != nil {
-				return fmt.Errorf("setting the session's timeouts: %w", err)
+				return fmt.Errorf("%w: %w", ErrLimits, err)
 			}
 		}
 		connStates.Store(c, st)
