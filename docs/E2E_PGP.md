@@ -1385,7 +1385,9 @@ Self-hosted servers have no such rule.
   replaced since. What the rule no longer allows isn't sent. The sender gets a notice in the
   Inbox naming exactly who didn't get it, and where the message is: back in Drafts if nobody got
   it, else in Sent. Deliveries to others go on. While a recipient's key can't be read, that
-  delivery waits and is tried again. A worker without the check holds all mail of organisations.
+  delivery waits and is tried again. A day after the message was queued it ends the same way,
+  once the keys have been unreadable for an hour at least; the notice then says that the keys
+  couldn't be read, not that there are none. A worker without the check holds all mail of organisations.
 - **Scheduled mail** is checked when it is accepted and when it is due; if the rule refuses it
   by then, it goes back to Drafts.
 - **Unknown is not "no key":** a state that can't be read answers `503`, and nothing is sent.

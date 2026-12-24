@@ -600,7 +600,7 @@ func TestQueuedMailIsCheckedAgain(t *testing.T) {
 	if len(notices) != 3 {
 		t.Fatalf("%d notices: %q", len(notices), notices)
 	}
-	for i, want := range [][]string{{"didn't go to everyone", b + "\r\n" + bExtra, "open it in Sent"}, {"wasn't sent", b, "no copy of it"}, {"wasn't sent", b, "back in Drafts"}} {
+	for i, want := range [][]string{{"didn't go to everyone", b + "\r\n" + bExtra, "your copy is in Sent"}, {"wasn't sent", b, "no copy of it"}, {"wasn't sent", b, "back in Drafts"}} {
 		msg := must1(mail.ReadMessage(strings.NewReader(notices[i])))
 		text := msg.Header.Get("Subject") + "\r\n" + string(must1(io.ReadAll(base64.NewDecoder(base64.StdEncoding, msg.Body))))
 		for _, part := range want {
@@ -634,28 +634,77 @@ func TestQueuedMailIsCheckedAgain(t *testing.T) {
 	}
 }
 
-// While a key can't be read, that delivery waits and the others go.
+// While a key can't be read, that delivery waits and the others go. After a day it ends, and
+// the sender hears that the keys couldn't be read.
 func TestQueuedMailWaitsForUnreadableKeys(t *testing.T) {
 	fx := newRuleFixture(t)
 	b, bUser := fx.equip(fx.b)
 	c, cUser := fx.equip(fx.other)
-	id := fx.queue(fx.head(b, "s")+"\r\nbody\r\n", delivery(fx.sealed(b, bUser.PGPPublicKey), b), delivery(fx.sealed(c, cUser.PGPPublicKey), c))
 	settings := vol.OpenDocument(fx.srv.userSettingsPath(fx.b.ID))
-	check(fx.orgFixture, settings.Write([]byte("maskedAddresses: {")))
-	_ = fx.srv.nativeOutbound().Recover(t.Context(), fx.a.ID, id)
-	if got := fx.states(id); got != "queued tried" {
-		t.Errorf("unreadable: %s", got)
+	unreadable := func() { check(fx.orgFixture, settings.Write([]byte("maskedAddresses: {"))) }
+	start := time.Now()
+	recover := func(id string, after time.Duration) string {
+		t.Helper()
+		out := fx.srv.nativeOutbound()
+		out.Now = func() time.Time { return start.Add(after) }
+		_ = out.Recover(t.Context(), fx.a.ID, id) // the relay answers nobody
+		return fx.states(id)
+	}
+	both := func() string {
+		return fx.queue(fx.head(b, "s")+"\r\nbody\r\n", delivery(fx.sealed(b, bUser.PGPPublicKey), b), delivery(fx.sealed(c, cUser.PGPPublicKey), c))
+	}
+	alone := func() string {
+		return fx.queue(fx.head(b, "alone")+"\r\nbody\r\n", delivery(fx.sealed(b, bUser.PGPPublicKey), b))
+	}
+	// Readable again before the limit: it goes, encrypted as it was.
+	id := both()
+	unreadable()
+	for _, after := range []time.Duration{0, 23 * time.Hour} {
+		if got := recover(id, after); got != "queued tried" {
+			t.Errorf("unreadable after %v: %s", after, got)
+		}
 	}
 	if got := fx.texts(fx.a, "INBOX"); len(got) != 0 {
 		t.Errorf("a notice already: %q", got)
 	}
 	check(fx.orgFixture, settings.Write([]byte("{}")))
-	_ = fx.srv.nativeOutbound().Recover(t.Context(), fx.a.ID, id)
-	if got := fx.states(id); got != "tried tried" {
+	if got := recover(id, 23*time.Hour+time.Minute); got != "tried tried" {
 		t.Errorf("readable again: %s", got)
 	}
+	// Past the limit. One failed reading of old mail is no reason yet.
+	first, second := alone(), both()
+	unreadable()
+	if got := recover(second, 0); got != "queued tried" { // the test's org is served for less than a day
+		t.Errorf("two people: %s", got)
+	}
+	if got := recover(first, 25*time.Hour) + "/" + recover(second, 25*time.Hour); got != "queued/quarantined tried" {
+		t.Errorf("a day later: %s", got)
+	}
+	for range 2 {
+		if got := recover(first, 27*time.Hour) + "/" + recover(second, 27*time.Hour); got != "quarantined/quarantined tried" {
+			t.Errorf("past the limit: %s", got)
+		}
+	}
+	if drafts := fx.texts(fx.a, "Drafts"); len(drafts) != 1 || !strings.Contains(drafts[0], "Subject: alone") {
+		t.Errorf("drafts: %q", drafts)
+	}
+	notices := fx.texts(fx.a, "INBOX")
+	if len(notices) != 2 {
+		t.Fatalf("%d notices", len(notices))
+	}
+	for i, where := range []string{"back in Drafts", "your copy is in Sent"} {
+		msg := must1(mail.ReadMessage(strings.NewReader(notices[i])))
+		text := string(must1(io.ReadAll(base64.NewDecoder(base64.StdEncoding, msg.Body))))
+		if !strings.Contains(text, "couldn't be read for a day") || !strings.Contains(text, "doesn't mean that they have none:\r\n\r\n"+b+"\r\n") || !strings.Contains(text, where) || strings.Contains(text, c) || strings.Contains(text, "only encrypted to the key") {
+			t.Errorf("notice %d: %s", i, text)
+		}
+	}
+	if got := fx.texts(fx.b, "INBOX"); len(got) != 0 {
+		t.Errorf("something arrived: %q", got)
+	}
 	// A worker without the rule sends nothing of a member's.
-	id = fx.queue(fx.head(b, "s")+"\r\nbody\r\n", delivery(fx.sealed(b, bUser.PGPPublicKey), b))
+	check(fx.orgFixture, settings.Write([]byte("{}")))
+	id = alone()
 	out := fx.srv.nativeOutbound()
 	out.Sealed = nil
 	if _, err := out.Submit(t.Context(), fx.a.ID, id, 0); !errors.Is(err, sso.ErrNativeOutboundHeld) || fx.states(id) != "queued" {
