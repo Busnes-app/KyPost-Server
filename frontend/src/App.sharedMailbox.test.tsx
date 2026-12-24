@@ -46,7 +46,7 @@ beforeEach(() => {
     if (url.startsWith("/api/inbox/folders")) return json(200, { folders: [{ path: mailbox ? "TeamOnly" : "MineOnly" }] });
     if (url.startsWith("/api/inbox?")) {
       const subject = mailbox ? "Team inbox" : "Primary inbox";
-      return json(200, { tabs: ["Primary"], byTab: { Primary: [{ messageId: subject, sender: "Ann <ann@b.test>", subject, status: "unread", atUtc: "2026-10-01T10:00:00Z", pgpEncrypted: mailbox !== null }] } });
+      return json(200, { tabs: ["Primary"], byTab: { Primary: [{ messageId: subject, sender: "Ann <ann@b.test>", sentTo: mailbox ? "team@example.com" : "me@example.com", subject, status: "unread", atUtc: "2026-10-01T10:00:00Z", pgpEncrypted: mailbox !== null }] } });
     }
     if (url.startsWith("/api/mail/body?")) return json(200, { body: "", bodyMode: "plain", pgpEncrypted: true });
     if (url.startsWith("/api/scheduled")) return json(200, { scheduled: [] });

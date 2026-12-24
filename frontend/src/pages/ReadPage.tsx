@@ -1743,8 +1743,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     }
   }
 
-  // None in a shared mailbox: a member answers from their own (useCompose pinComposeMailbox).
-  const ownAddresses = () => (ownBox ? mailboxes.find((m) => (box ? m.id === box : m.kind === "primary"))?.addresses ?? [] : []);
+  const ownAddresses = () => mailboxes.find((m) => (box ? m.id === box : m.kind === "primary"))?.addresses ?? [];
   const decryptedView = (item: InboxEmail) => decrypted[decryptedKey(item.messageId)];
 
   // The receipt's recipients come with the body; a failed fetch leaves the
