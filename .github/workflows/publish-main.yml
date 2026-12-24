@@ -52,10 +52,12 @@ jobs:
       IMAGE_NAME: ghcr.io/busnes-app/kypost-server
       TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
     steps:
-      # The default event commit, never a ref taken from workflow_run input.
-      # A rerun keeps that old commit; the gate also resolves live remote main.
+      # Check out the tested main commit (and history so the gate can verify it
+      # is on origin/main even if newer commits landed while CI ran).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.TESTED_SHA }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -73,14 +75,20 @@ jobs:
         run: |
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
-          main_sha="$(git ls-remote --exit-code origin refs/heads/main | cut -f1)"
-          # Not an error: main moving on while CI ran is ordinary, and the newer
-          # commit's own CI run publishes it. This is also what stops a re-run
-          # of an old commit's CI from moving the mutable :main tag backwards.
-          if [ "$sha" != "$TESTED_SHA" ] || [ "$sha" != "$main_sha" ]; then
-            echo "::notice::checkout ${sha}, tested ${TESTED_SHA}, and remote main ${main_sha} differ; skipping publish"
+          git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          main_sha="$(git rev-parse refs/remotes/origin/main)"
+          if [ "$sha" != "$TESTED_SHA" ] || ! git merge-base --is-ancestor "$sha" refs/remotes/origin/main; then
+            echo "::notice::checkout ${sha} is not an ancestor of origin/main (${main_sha}); skipping publish"
             echo "publish=false" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+          short_sha="${sha:0:12}"
+          echo "short_sha=${short_sha}" >> "$GITHUB_OUTPUT"
+          if [ "$sha" = "$main_sha" ]; then
+            echo "move_main=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::main moved to ${main_sha} while CI ran; publishing immutable :sha-${short_sha} only"
+            echo "move_main=false" >> "$GITHUB_OUTPUT"
           fi
           echo "tested commit: $sha"
 
@@ -142,14 +150,16 @@ jobs:
         if: steps.gate.outputs.publish == 'true'
         run: scripts/check-release-image.sh kypost-server:release-check
 
-      - name: Build and publish main tag
+      - name: Build and publish immutable SHA and main tags
         if: steps.gate.outputs.publish == 'true'
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: true
-          tags: ${{ env.IMAGE_NAME }}:main${{ matrix.suffix }}
+          tags: |
+            ${{ env.IMAGE_NAME }}:sha-${{ steps.gate.outputs.short_sha }}${{ matrix.suffix }}
+            ${{ steps.gate.outputs.move_main == 'true' && format('{0}:main{1}', env.IMAGE_NAME, matrix.suffix) || '' }}
           build-args: INSTALL_OLLAMA=${{ matrix.ollama }}
           provenance: mode=max
           sbom: true
