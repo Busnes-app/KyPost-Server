@@ -1144,6 +1144,7 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 		} else if err := p.sealBacklog(ctx, uc, cache); err != nil {
 			p.log.Error("incoming backlog encryption paused; plaintext mail retained until it resumes", "user_id", u.ID, "error_kind", processorErrorKind(err))
 		} else if moreCopies, err = p.sealStoredCopies(ctx, uc, cache); err != nil {
+			moreCopies = true // the next tick tries again, though the mailbox is quiet
 			p.log.Error("sealing stored copies paused; what is not sealed stays as it was", "user_id", u.ID, "error_kind", processorErrorKind(err))
 		}
 	}

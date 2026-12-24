@@ -153,9 +153,10 @@ func (p *Poller) sealStoredCopies(ctx context.Context, uc userCtx, cache backlog
 		cur = storedCopyCursor{Source: cur.Source, Mode: mode}
 	}
 	refs, err := mail.StoredCopiesAfter(ctx, cur.After, storedCopyBatch)
-	if err != nil || len(refs) == 0 {
+	if err != nil {
 		return false, err
 	}
+	// None left still ends the pass below: the batch before may have been the last, and full.
 	before, cleared := cur, false
 	more = len(refs) == storedCopyBatch
 	finish := func() error {

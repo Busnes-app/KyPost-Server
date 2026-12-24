@@ -12,12 +12,14 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
@@ -285,6 +287,40 @@ func TestStoredCopiesAreCountedThenSealed(t *testing.T) {
 	})
 	f.pass(t)
 	f.sealed(t, "later", "sent", "draft", "archived", "late")
+}
+
+// The summary is what an operator gets from count. It comes once, also when the last batch was
+// full, so that only the next tick finds nothing left.
+func TestStoredCopiesSummaryAfterAFullLastBatch(t *testing.T) {
+	for _, mode := range []string{config.StoredCopiesCount, config.StoredCopiesOn} {
+		t.Run(mode, func(t *testing.T) {
+			f := newCopiesFixture(t, true)
+			f.p.SetStoredCopies(mode)
+			refs, err := f.client.StoredCopiesAfter(t.Context(), 0, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := len(refs); i < 2*storedCopyBatch; i++ {
+				f.storeCopy(t, fmt.Sprintf("more-%d", i), ownCopyRaw(fmt.Sprintf("more-%d", i)))
+			}
+			var out bytes.Buffer
+			if f.p.log, err = logging.NewWithOutput(&out); err != nil {
+				t.Fatal(err)
+			}
+			for tick, want := range []struct {
+				more  bool
+				lines int
+			}{{true, 0}, {true, 0}, {false, 1}, {false, 1}} {
+				if more, lines := f.pass(t), strings.Count(out.String(), "own copies stored readable"); more != want.more || lines != want.lines {
+					t.Fatalf("tick %d: more %v and %d summaries, want %v and %d", tick+1, more, lines, want.more, want.lines)
+				}
+			}
+			c := f.counts(t)
+			if want := fmt.Sprintf(`"readable":"%d"`, c.Readable); c.Readable != 2*storedCopyBatch-1 || !strings.Contains(out.String(), want) || (mode == config.StoredCopiesOn) != (c.Sealed == c.Readable) {
+				t.Fatalf("counted %+v, logged %s", c, out.String())
+			}
+		})
+	}
 }
 
 // Without object storage there is no way back, so on only counts. An account without its own
