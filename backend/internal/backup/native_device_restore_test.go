@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/capsule"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
@@ -60,6 +61,8 @@ func TestNativeRestoreRevokesDevicesAndPairingPreservesMailAndLegacy(t *testing.
 		t.Fatal(err)
 	}
 	legacy := users.User{ID: "legacy", Username: "legacy", Role: users.RoleUser, Active: true}
+	// Signs in through KyIdentity and has no native mailbox.
+	linked := users.User{ID: "linked", Username: "linked", Role: users.RoleUser, Active: true, SSOSub: "subject-linked", SSOIssuer: u.NativeMailboxIssuer}
 	hash, err := users.HashPassword(ctx, "historical-carddav-password")
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +71,7 @@ func TestNativeRestoreRevokesDevicesAndPairingPreservesMailAndLegacy(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{u.ID, legacy.ID} {
+	for _, id := range []string{u.ID, legacy.ID, linked.ID} {
 		dir := filepath.Join(s.dirs.Config, "users", id)
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)
@@ -83,7 +86,13 @@ func TestNativeRestoreRevokesDevicesAndPairingPreservesMailAndLegacy(t *testing.
 	}
 	defer legacyStore.Close()
 	legacySubscriber := seedRestoreDevice(t, legacyStore, legacy.ID)
-	userBytes, err := json.Marshal(map[string]any{"users": []users.User{u, legacy}})
+	linkedStore, err := state.New(filepath.Join(s.dirs.State, "users", linked.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer linkedStore.Close()
+	linkedSubscriber := seedRestoreDevice(t, linkedStore, linked.ID)
+	userBytes, err := json.Marshal(map[string]any{"users": []users.User{u, legacy, linked}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,6 +207,7 @@ func TestNativeRestoreRevokesDevicesAndPairingPreservesMailAndLegacy(t *testing.
 	if _, ok, err := restoredLegacy.GetNativeDevice("old-device"); err != nil || !ok || restoredLegacy.SubscriberID() != legacySubscriber {
 		t.Fatal("legacy restore credentials changed")
 	}
+	requireRestoredDevicesGone(t, restored, linked.ID, linkedSubscriber)
 	restoredMail, err := mailbox.OpenExisting(filepath.Join(restoredAccount, "mailbox"), assignment.Owner, assignment.Limits, assignment.Source)
 	if err != nil {
 		t.Fatal(err)
@@ -265,11 +275,232 @@ func TestNativeRestoreDeviceRevocationSourceFenceAndAtomicFailure(t *testing.T) 
 	if _, ok, err := st.GetNativeDevice("old-device"); err != nil || ok || st.SubscriberID() == before {
 		t.Fatal("successful revocation retained authority")
 	}
+	// A file that a new start would import goes the same way.
+	writeLegacyState(t, "account")
+	if err := revokeRestoredDeviceCredentials(path, source); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile("account/state.json"); err != nil || strings.Contains(string(raw), "old-") {
+		t.Fatalf("the old file still has credentials: %v %s", err, raw)
+	}
 	missing := filepath.Join("account", "missing.db")
 	if err := revokeRestoredDeviceCredentials(missing, source); err == nil {
 		t.Fatal("missing account state adopted")
 	}
 	if _, err := os.Stat(missing); !os.IsNotExist(err) {
 		t.Fatal("missing account state recreated", err)
+	}
+}
+
+func requireRestoredDevicesGone(t *testing.T, restored, id, oldSubscriber string) {
+	t.Helper()
+	if _, err := os.Lstat(filepath.Join(restored, "config/users", id, "carddav-auth.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("%s: the restored app password stays: %v", id, err)
+	}
+	st, err := state.New(filepath.Join(restored, "state/users", id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, ok, err := st.GetNativeDevice("old-device"); err != nil || ok {
+		t.Errorf("%s: the restored device stays: %v", id, err)
+	}
+	if subs, err := st.ListNotificationSubscriptionsStrict(); err != nil || len(subs) != 0 {
+		t.Errorf("%s: restored notification targets stay: %v %v", id, subs, err)
+	}
+	if got := st.SubscriberID(); got == "" || got == oldSubscriber {
+		t.Errorf("%s: a restored pairing token still counts", id)
+	}
+	if checkpoint, err := st.Checkpoint(); err != nil || checkpoint != "retained-checkpoint" {
+		t.Errorf("%s: the checkpoint changed: %q %v", id, checkpoint, err)
+	}
+}
+
+// writeLegacyState writes what a server from before state.db kept for an account. The import
+// takes keys in any case.
+func writeLegacyState(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"state.json": `{"lastCheckpoint":"retained-checkpoint","processed":{"m1":"2026-10-03T00:00:00Z"},"pullSeq":9007199254740993,"subscriberId":"old-subscriber",
+ "notifications":[{"endpoint":"https://push.example.test/old-browser","auth":"old-auth","p256dh":"old-public-key"}],
+ "NativeDevices":[{"deviceId":"old-device","platform":"android","pushToken":"old-push-token","mfaApprover":true}]}`,
+		"decisions.json": `[{"messageId":"m1","sender":"a@example.test","label":"INBOX","status":"done","atUtc":"2026-10-03T00:00:00Z"}]`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestRestoreRevokesDevicesInLegacyState: an account last opened before state.db has them in
+// state.json, which the first start after the restore imports.
+func TestRestoreRevokesDevicesInLegacyState(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "edits staged SQLite files")
+	dir := t.TempDir()
+	body, err := json.Marshal(map[string]any{"users": []users.User{{ID: "never", SSOSub: "a", Role: users.RoleAdmin, Active: true}, {ID: "halfway", SSOSub: "b"}, {ID: "local"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "config"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config/users.json"), body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// halfway: a start that stopped between creating state.db and the import.
+	st, err := state.New(filepath.Join(dir, "state/users/halfway"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "state/users/halfway/state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM meta WHERE key='json_migrated_at'`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	for _, d := range []string{"", "users/never", "users/halfway", "users/local"} {
+		writeLegacyState(t, filepath.Join(dir, "state", d))
+	}
+	for range 2 {
+		if native, err := QuarantineNativeRestore(dir); native || err != nil {
+			t.Fatal(native, err)
+		}
+	}
+	// The install's own file, which a start copies to never, the first administrator.
+	if raw, err := os.ReadFile(filepath.Join(dir, "state/state.json")); err != nil || strings.Contains(string(raw), "old-") || !strings.Contains(string(raw), "9007199254740993") {
+		t.Errorf("the install's state.json: %v %s", err, raw)
+	}
+	for _, id := range []string{"never", "halfway"} {
+		if st, err = state.New(filepath.Join(dir, "state/users", id)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.GetOrCreateSubscriberID(); err != nil { // as the first pairing does
+			t.Fatal(err)
+		}
+		decisions, err := st.DecisionsStrict(10)
+		if err != nil || len(decisions) != 1 || st.ProcessedSince(time.Unix(0, 0)) != 1 {
+			t.Errorf("%s: the restore lost something else: %v %v", id, decisions, err)
+		}
+		_ = st.Close()
+		requireRestoredDevicesGone(t, dir, id, "old-subscriber")
+	}
+	if st, err = state.New(filepath.Join(dir, "state/users/local")); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, ok, err := st.GetNativeDevice("old-device"); err != nil || !ok || st.SubscriberID() != "old-subscriber" {
+		t.Error("a local account's devices changed:", ok, err)
+	}
+}
+
+// TestRestoreKeepsTheInstallsDevicesForALocalHeir: the install's own state.json loses them only
+// with the administrator a start would give it to.
+func TestRestoreKeepsTheInstallsDevicesForALocalHeir(t *testing.T) {
+	linked := users.User{ID: "linked", Username: "a", SSOSub: "subject", Role: users.RoleAdmin, Active: true, CreatedAt: "2026-02-01T00:00:00Z"}
+	local := users.User{ID: "local", Username: "b", Role: users.RoleAdmin, Active: true, CreatedAt: "2026-01-01T00:00:00Z"}
+	same, off, native := local, local, linked
+	same.CreatedAt = linked.CreatedAt // of the same second, the first by name
+	off.Active = false
+	native.ID, native.CreatedAt = "native", local.CreatedAt
+	native.NativeMailboxIssuer, native.NativeMailboxSource = "https://id.example.test", "source"
+	for name, tc := range map[string]struct {
+		accounts []users.User
+		kept     bool
+	}{
+		"a local administrator inherits it":  {[]users.User{linked, local}, true},
+		"a linked administrator inherits it": {[]users.User{off, linked}, false},
+		"the first by name is linked":        {[]users.User{same, linked}, false},
+		"nobody inherits it":                 {[]users.User{linked, native}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			body, err := json.Marshal(map[string]any{"users": tc.accounts})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(dir, "config"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "config/users.json"), body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			writeLegacyState(t, filepath.Join(dir, "state"))
+			if err := fenceRestoredLinkedAccounts(dir); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(filepath.Join(dir, "state/state.json"))
+			if kept := strings.Contains(string(raw), "old-device"); err != nil || kept != tc.kept || kept != strings.Contains(string(raw), "old-subscriber") {
+				t.Errorf("the devices are kept: %v, want %v: %v %s", kept, tc.kept, err, raw)
+			}
+		})
+	}
+}
+
+// TestRestoreRevokesDevicesOfLinkedAccounts: a restore without native mail clears them too,
+// and one that cannot is not published.
+func TestRestoreRevokesDevicesOfLinkedAccounts(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "edits staged SQLite files")
+	dir := t.TempDir()
+	accounts := []users.User{{ID: "linked", Username: "linked", SSOSub: "subject"}, {ID: "local", Username: "local"},
+		// After a change of identity provider: one signs in with a password, one not at all.
+		{ID: "unlinked", Username: "unlinked", SSOSub: "former", SSOLinkRevokedAt: 1, PasswordHash: "hash"}, {ID: "cut-off", Username: "cut-off", SSOSub: "former-2", SSOLinkRevokedAt: 1},
+		{ID: "never-opened", Username: "never-opened", SSOSub: "other"}}
+	subscribers := map[string]string{}
+	for _, id := range []string{"linked", "local", "unlinked", "cut-off"} {
+		st, err := state.New(filepath.Join(dir, "state/users", id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		subscribers[id] = seedRestoreDevice(t, st, id)
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "config/users", id), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "config/users", id, "carddav-auth.json"), []byte(`{"hash":"old"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body, err := json.Marshal(map[string]any{"users": accounts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config/users.json"), body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if native, err := QuarantineNativeRestore(dir); native || err != nil {
+			t.Fatal(native, err)
+		}
+	}
+	for _, id := range []string{"linked", "cut-off"} {
+		requireRestoredDevicesGone(t, dir, id, subscribers[id])
+	}
+	for _, id := range []string{"local", "unlinked"} {
+		st, err := state.New(filepath.Join(dir, "state/users", id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if _, ok, err := st.GetNativeDevice("old-device"); err != nil || !ok || st.SubscriberID() != subscribers[id] {
+			t.Errorf("%s: a local account's devices changed: %v %v", id, ok, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "config/users", id, "carddav-auth.json")); err != nil {
+			t.Errorf("%s: a local account's app password changed: %v", id, err)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "state/users/linked/state.db"), []byte("damaged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := QuarantineNativeRestore(dir); err == nil {
+		t.Error("a restore whose devices could not be removed was accepted")
 	}
 }

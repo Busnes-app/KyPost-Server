@@ -4244,6 +4244,10 @@ pre {
   color: var(--ink);
 }
 
+.recipient-autocomplete-row:hover {
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+
 .recipient-autocomplete-row[data-highlighted] {
   background: color-mix(in srgb, var(--accent) 18%, transparent);
 }

@@ -120,7 +120,8 @@ describe("a sign-in that a reset has ended", () => {
     const user = userEvent.setup();
     renderLoginPage();
     await submit(user);
-    await user.type(await screen.findByRole("textbox"), "123456");
+    // By its label: until the answer is here, "Username" is still on screen and is a textbox too.
+    await user.type(await screen.findByLabelText("Authentication code"), "123456");
     await user.keyboard("{Enter}");
     await startsOver();
   });

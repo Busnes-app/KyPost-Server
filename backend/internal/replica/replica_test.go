@@ -772,3 +772,25 @@ func TestCheckConfigRefusesAnotherBucket(t *testing.T) {
 		})
 	}
 }
+
+// One replica can't rewrite stored copies while the others don't: unset is off, and differs.
+func TestStoredCopiesSettingIsShared(t *testing.T) {
+	key := fingerprintKey(t)
+	const variable = "KYPOST_SEAL_STORED_COPIES"
+	of := func(v string) map[string]string {
+		t.Helper()
+		f, err := Fingerprint(key, env(map[string]string{variable: v}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	if names := Diff(of(""), of(" OFF ")); len(names) != 0 {
+		t.Fatal("unset and off differ", names)
+	}
+	for _, v := range []string{"count", "on"} {
+		if names := Diff(of(""), of(v)); !slices.Equal(names, []string{variable}) {
+			t.Fatalf("%s beside an unset replica was accepted: %v", v, names)
+		}
+	}
+}

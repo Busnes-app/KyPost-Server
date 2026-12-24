@@ -120,6 +120,9 @@ func Run(args []string) (err error) {
 		if len(args) > 1 && args[1] == "quarantine" {
 			return runReceivingQuarantine(args[2:], os.Stdout)
 		}
+		if len(args) > 1 && args[1] == "original" {
+			return runReceivingOriginal(args[2:], os.Stdout)
+		}
 		if len(args) > 1 && args[1] == "blocks" {
 			return runReceivingBlocks(args[2:], os.Stdout)
 		}
@@ -255,6 +258,10 @@ func Run(args []string) (err error) {
 	if _, err := config.SSOStartPerMinute(); err != nil {
 		return err
 	}
+	storedCopies, err := config.StoredCopies()
+	if err != nil {
+		return err
+	}
 	// The quota is native-only configuration: a bad value never stops IMAP.
 	if nativeMail {
 		quota, err := config.MailboxQuotaBytes()
@@ -379,6 +386,7 @@ func Run(args []string) (err error) {
 		feedbackSigner:    feedbackSigner,
 		nativeReceiving:   nativeReceiving,
 		aiSortingOffCause: aiSortingOffCause,
+		storedCopies:      storedCopies,
 		kycal:             kycal,
 		sealedKeys:        sealedKeys,
 		kydrive:           drive,
@@ -414,6 +422,10 @@ func Run(args []string) (err error) {
 	// lets tests drive shutdown without signalling the whole process.
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
+	defer dbbackend.EndLimits()
+	if err := dbbackend.LimitSessions(ctx); err != nil {
+		return err
+	}
 	ctx, ended := guard.watch(ctx, store)
 	go kycal.Run(ctx, kyIdentityDirectory(configDir), logger)
 	if *mode != "daemon" {
@@ -444,6 +456,7 @@ type runDeps struct {
 	nativeMail        bool
 	nativeReceiving   bool
 	aiSortingOffCause string // config.AISortingOff: "" while AI sorting is on
+	storedCopies      string // config.StoredCopies
 	kycal             *kycalendar.Client
 	sealedKeys        *kycalendar.SealedKeys
 	kydrive           *kydrive.Client
@@ -622,6 +635,7 @@ func runDaemonRole(owned context.Context, d runDeps, backups *sync.WaitGroup) er
 		poller.SetOnConfigUpdated(d.localSorter.UpdateConfig)
 	}
 	poller.SetKyCalendar(d.kycal)
+	poller.SetStoredCopies(d.storedCopies)
 	if d.tenancy != nil {
 		poller.SetOrgGate(&tenancy.Gate{DB: d.tenancy, StaffOrg: d.staffOrg, Cells: d.cells})
 	}
@@ -691,6 +705,7 @@ func startBackgroundSweepers(ctx context.Context, srv *api.Server, d runDeps) (w
 			srv.StartContactsTombstoneSweeper,
 			srv.StartRevokedNativeDeviceSweeper,
 			srv.StartNativeFlowRowSweeper,
+			srv.StartCommitMarkSweeper,
 			srv.StartEnvelopeSweeper,
 			srv.StartBodySweeper,
 			srv.StartVersionMonitor,
@@ -698,6 +713,7 @@ func startBackgroundSweepers(ctx context.Context, srv *api.Server, d runDeps) (w
 			srv.StartReportSweeper,
 			srv.StartSealedSendSweeper,
 			srv.StartAgentTokenSweeper,
+			srv.StartKeyLookupSweeper,
 			srv.StartCredentialCleanupSweeper,
 			srv.StartFeedbackSweeper,
 			srv.StartOrgPoller,
@@ -903,6 +919,7 @@ func runAll(ctx context.Context, d runDeps) error {
 	}
 	defer stopComplaints()
 	poller.SetKyCalendar(d.kycal)
+	poller.SetStoredCopies(d.storedCopies)
 	if d.tenancy != nil {
 		poller.SetOrgGate(&tenancy.Gate{DB: d.tenancy, StaffOrg: d.staffOrg, Cells: d.cells})
 		mailbox.SetPoolCheck(srv.StoragePoolCheck)
