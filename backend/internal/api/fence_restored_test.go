@@ -73,6 +73,11 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	}
 	mintSessionForTest(srv, b.ID)
 	seedDevice(px.orgFixture, b)
+	if store, err := srv.userStore(b.ID); err != nil {
+		t.Fatal(err)
+	} else if err := store.UpsertNativeDevice(state.NativeDevice{DeviceID: "phone", UserID: b.ID, Platform: "android", SecretHash: users.HashDeviceSecret("secret")}); err != nil {
+		t.Fatal(err)
+	}
 	seedOrgAgentToken(px.orgFixture, b)
 	exec := func(path, kind, query string, args ...any) {
 		t.Helper()

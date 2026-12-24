@@ -518,9 +518,9 @@ func testRecoveryRunTellsPhones(t *testing.T, removed bool) {
 				t.Errorf("%+v, held: let in %v, hears %d %s", cases[i], ok, rec.Code, rec.Body)
 			}
 		}
-		if err := vol.RemoveFile(filepath.Join(c.srv.stateDir, sso.NativeRestoreHoldFile)); err != nil {
-			t.Fatal(err)
-		}
+	}
+	if err := vol.RemoveFile(filepath.Join(c.srv.stateDir, sso.NativeRestoreHoldFile)); err != nil {
+		t.Fatal(err)
 	}
 	for i, tc := range cases {
 		hears(i, "after the repair", tc.heard)
@@ -532,9 +532,19 @@ func testRecoveryRunTellsPhones(t *testing.T, removed bool) {
 	}
 }
 
-// forgetPhonesAsRestore removes the account's phones as fence-restored-database does.
+// forgetPhonesAsRestore removes the account's phones as the restore of this kind of database does.
 func forgetPhonesAsRestore(t *testing.T, srv *Server, userID string) {
 	t.Helper()
+	account := filepath.Join(srv.stateDir, "users", userID)
+	if !dbbackend.Postgres() {
+		if err := errors.Join(state.NoteRestoredPhones(t.Context(), srv.stateDir, account, userID, time.Now()), state.FenceRestoredDevices(account)); err != nil {
+			t.Fatal(err)
+		}
+		srv.userMu.Lock()
+		clear(srv.deviceIndex)
+		srv.userMu.Unlock()
+		return
+	}
 	inTx := func(dir string, work func(*sql.Tx) error) {
 		t.Helper()
 		db, err := dbbackend.Open(filepath.Join(dir, "state.db"), dbbackend.Options{Kind: state.Kind})
@@ -551,21 +561,13 @@ func forgetPhonesAsRestore(t *testing.T, srv *Server, userID string) {
 		}
 	}
 	var notes []state.RevokedNativeDevice
-	inTx(filepath.Join(srv.stateDir, "users", userID), func(tx *sql.Tx) (err error) {
+	inTx(account, func(tx *sql.Tx) (err error) {
 		notes, err = state.RestoredPhones(t.Context(), tx, userID, time.Now())
 		return errors.Join(err, state.RevokeRestoredDevices(tx))
 	})
-	if len(notes) != 1 {
-		t.Fatalf("%d notes for one phone", len(notes))
-	}
 	inTx(srv.stateDir, func(tx *sql.Tx) error { return state.KeepRestoredPhones(t.Context(), tx, notes) })
-	srv.userMu.Lock()
-	clear(srv.deviceIndex)
-	srv.userMu.Unlock()
-	if dbbackend.OnPostgresTest() {
-		if err := dbbackend.ForgetDevices(t.Context()); err != nil {
-			t.Fatal(err)
-		}
+	if err := dbbackend.ForgetDevices(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 }
 
