@@ -139,7 +139,7 @@ func qrPhone(t *testing.T, px *purgeFixture, m orgMember) phone {
 	check(px.orgFixture, err)
 	now := time.Now()
 	srv.sessMu.Lock()
-	srv.sessions[token] = Session{UserID: m.ID, IssuedAt: now, ExpiresAt: now.Add(time.Hour), CSRFToken: csrf, SteppedUpAt: now, CredentialGeneration: u.CredentialGeneration, SSOKySignOn: true,
+	srv.sessions[token] = Session{UserID: m.ID, IssuedAt: now, ExpiresAt: now.Add(time.Hour), CSRFToken: csrf, SteppedUpAt: now, StepUpProof: testProof(srv, m.ID), CredentialGeneration: u.CredentialGeneration, SSOKySignOn: true,
 		SSO: sso.SessionIdentity{Issuer: srv.ssoStore.Load().IssuerURL, ClientID: "kypost", Subject: m.SSOSub, SessionID: "sid-browser", IssuedAt: now}}
 	srv.sessMu.Unlock()
 	browser := func(path string) *httptest.ResponseRecorder {
