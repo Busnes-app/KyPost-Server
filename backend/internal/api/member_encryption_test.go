@@ -181,6 +181,7 @@ func TestMembersGetEncryptedMailOnly(t *testing.T) {
 		}
 	}
 	upper, tagged := strings.ToUpper(b), strings.Replace(b, "@", "+tag@", 1)
+	upperLocal := must1(asciiAddress(upper)) // the domain in lower case, as every app has it
 	sealed := fx.sealed(b, bUser.PGPPublicKeyV6)
 	for name, tt := range map[string]struct {
 		deliveries []clientEncryptedDelivery
@@ -198,7 +199,7 @@ func TestMembersGetEncryptedMailOnly(t *testing.T) {
 		"no key, encrypted":         {[]clientEncryptedDelivery{to(fx.from, fx.sealed(fx.from, stranger))}, []string{fx.from}},
 		"no key beside a key":       {[]clientEncryptedDelivery{to(b, sealed), to(fx.from, fx.readable(fx.from))}, []string{fx.from}},
 		"readable":                  {[]clientEncryptedDelivery{to(b, fx.readable(b))}, []string{b}},
-		"readable, upper case":      {[]clientEncryptedDelivery{to(upper, fx.readable(b))}, []string{upper}},
+		"readable, upper case":      {[]clientEncryptedDelivery{to(upper, fx.readable(b))}, []string{upperLocal}},
 		"readable, tagged":          {[]clientEncryptedDelivery{to(tagged, fx.readable(b))}, []string{tagged}},
 		"readable, other mailbox":   {[]clientEncryptedDelivery{to(bExtra, fx.readable(bExtra))}, []string{bExtra}},
 		"readable, own org":         {[]clientEncryptedDelivery{to(c, fx.readable(c))}, []string{c}},
