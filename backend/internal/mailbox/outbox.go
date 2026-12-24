@@ -21,6 +21,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -200,7 +201,7 @@ func (s *Store) QueueOutbound(ctx context.Context, master []byte, id string, job
 		return err
 	}
 	defer release()
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(pgdialect.Settled(ctx), nil)
 	if err != nil {
 		return err
 	}
