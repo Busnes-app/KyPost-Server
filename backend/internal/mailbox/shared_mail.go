@@ -524,7 +524,7 @@ func (s *Store) listFolderIDsShared(ctx context.Context, folder string, after in
 	return out, err
 }
 
-func (c *Client) replaceRawCASShared(ctx context.Context, folder string, uid int, expectedSHA256 string, newRaw []byte) (int, error) {
+func (c *Client) replaceRawCASShared(ctx context.Context, folder string, uid int, expectedSHA256 string, newRaw []byte, keep bool) (int, error) {
 	s := c.store
 	limit := s.limits.MessageBytes
 	var delta int64
@@ -601,6 +601,22 @@ func (c *Client) replaceRawCASShared(ctx context.Context, folder string, uid int
 		ver, own, parents := k.columns(headers)
 		if err := s.dropBodyShared(ctx, tx, int64(uid)); err != nil {
 			return err
+		}
+		if keep {
+			var digest string
+			if err := tx.QueryRow(ctx, `SELECT digest FROM kypost_mail.messages WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`, s.org(), s.mbx(), int64(uid)).Scan(&digest); err != nil {
+				return err
+			}
+			kept, err := s.keepOriginal(ctx, oldRaw, digest, object == nil)
+			if err != nil {
+				return err
+			}
+			if kept != "" {
+				if _, err := tx.Exec(ctx, `INSERT INTO kypost_mail.body_tombstones (org_id, mailbox_id, object, at) VALUES ($1, $2, $3, `+sharedNow+`)`,
+					s.org(), s.mbx(), kept); err != nil {
+					return err
+				}
+			}
 		}
 		state := 1
 		if pending != nil {

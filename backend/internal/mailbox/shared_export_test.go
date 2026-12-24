@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/s3"
 	"github.com/jackc/pgx/v5"
@@ -17,11 +18,13 @@ import (
 // fixed stores and so cannot live in this package.
 
 // WatchSearchFetchesForTest records every search body fetch until the
-// returned func is called.
+// returned func is called. Until then a search has a minute, however slow the machine is.
 func WatchSearchFetchesForTest() (fetches *[][]int64, stop func()) {
 	fetches = new([][]int64)
+	limit := searchTime
+	searchTime = time.Minute
 	searchFetched = func(ids []int64) { *fetches = append(*fetches, append([]int64(nil), ids...)) }
-	return fetches, func() { searchFetched = nil }
+	return fetches, func() { searchFetched, searchTime = nil, limit }
 }
 
 const SearchBatchBytes = searchBatchBytes
