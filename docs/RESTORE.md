@@ -493,7 +493,9 @@ signature headers.
    run it names. Somebody who isn't in the run can't be confirmed: their update must arrive.
    The release first reads every mailbox and account once. With 10,000 people that can take some
    minutes, and at most nine. If your connection ends before the answer, look at the status: if
-   the server is still held, send the release again.
+   the server is still held, send the release again. A mailbox or account store it can't
+   read is named in the refusal and never left out: read the cause in the log and repair that store,
+   or restore again.
 
 KyPost does with each person what KyIdentity signed:
 

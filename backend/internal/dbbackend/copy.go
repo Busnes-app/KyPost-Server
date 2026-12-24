@@ -760,19 +760,19 @@ func Stores(ctx context.Context) ([]Store, error) {
 
 // EachStore runs read for every live store of kind in one session, with the store's schema first
 // in the search path: opening 10,000 stores one after another takes minutes. read sees a store
-// as it is, since nothing brings its schema up to date here. A store whose read fails is named
-// in the error and doesn't stop the others, until 20 have failed.
+// as it is, since nothing brings its schema up to date here. A store whose read fails doesn't
+// stop the others, until 20 have failed; the error then is an UnreadStores, which names them.
 func EachStore(ctx context.Context, kind string, read func(Store, *sql.Tx) error) error {
 	all, err := Stores(ctx)
 	if err != nil {
 		return err
 	}
 	all = slices.DeleteFunc(all, func(s Store) bool { return s.Kind != kind || s.Pending() })
-	var failed []error
+	var failed UnreadStores
 	for len(all) > 0 {
 		tx, err := Begin(ctx)
 		if err != nil {
-			return errors.Join(append(failed, err)...)
+			return errors.Join(append(failed.causes, err)...)
 		}
 		// A transaction keeps a lock on every table it read: 50 stores fit in any lock table.
 		n := 0
@@ -784,21 +784,34 @@ func EachStore(ctx context.Context, kind string, read func(Store, *sql.Tx) error
 				err = read(s, tx)
 			}
 			if err != nil {
-				failed = append(failed, fmt.Errorf("%s: %w", s.Path, err))
+				failed.Paths = append(failed.Paths, s.Path)
+				failed.causes = append(failed.causes, fmt.Errorf("%s: %w", s.Path, err))
 				break // the transaction may be over
 			}
 		}
 		all = all[n:]
 		_ = tx.Rollback()
 		if err := ctx.Err(); err != nil {
-			return errors.Join(append(failed, err)...)
+			return errors.Join(append(failed.causes, err)...)
 		}
-		if len(failed) >= 20 { // enough to act on
+		if len(failed.Paths) >= 20 { // enough to act on
 			break
 		}
 	}
-	return errors.Join(failed...)
+	if len(failed.Paths) == 0 {
+		return nil
+	}
+	return &failed
 }
+
+// UnreadStores names by catalog path the stores EachStore could not read, up to 20.
+type UnreadStores struct {
+	Paths  []string
+	causes []error
+}
+
+func (e *UnreadStores) Error() string   { return errors.Join(e.causes...).Error() }
+func (e *UnreadStores) Unwrap() []error { return e.causes }
 
 // RowCounts counts every table of every catalogued schema in one snapshot, keyed by
 // catalog path then table: the check that a migration or restore committed what it
