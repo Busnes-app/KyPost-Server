@@ -154,7 +154,8 @@ without that reason still revokes the phone, also when it comes later. One that 
 `device_revoked` before keeps that answer.
 
 **Upgrading a server with several replicas:** stop every old one before the first new one starts,
-and do the same when you go back to an older version. The two don't mix:
+and do the same when you go back to an older version. The two don't mix, and nothing checks that:
+an old replica starts and runs beside a new one, and `accept-replica-config` doesn't look for it.
 
 - An old replica accepts "Revoke sessions" from KyIdentity with `200`, so it isn't sent again,
   but doesn't tell a phone whose sign-in had already ended. A lost phone would keep its mail.

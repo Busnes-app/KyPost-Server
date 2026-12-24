@@ -1382,10 +1382,8 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 // devices while the account is still inactive. No write is begun once ctx has ended.
 func (s *Server) revokeUserDevices(ctx context.Context, userID string, why deviceEnding) error {
 	var earlier error
-	if ended := s.nativeFlowStore(); why == accessEnded && ended != nil {
-		if earlier = ended.RestartEndedNativeDevices(ctx, userID, time.Now()); earlier != nil {
-			earlier = fmt.Errorf("keep the record of ended native devices: %w", earlier)
-		}
+	if why == accessEnded {
+		earlier = s.restartEndedNativeDevices(ctx, userID)
 	}
 	return errors.Join(earlier, s.withUserStoreForRevocation(userID, func(store *state.Store) error {
 		if err := ctx.Err(); err != nil {

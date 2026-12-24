@@ -59,6 +59,22 @@ func TestDisablingRestartsTheRecordOfAnEndedPhone(t *testing.T) {
 	expectPhone(t, srv, "enabled again, had not asked", off, http.StatusUnauthorized, "session_expired")
 }
 
+// Without the store that keeps those records nothing is reported as done, so that KyIdentity
+// sends the message again.
+func TestDisablingNeedsTheRecordsOfEndedPhones(t *testing.T) {
+	srv, _, db := nativeMultiSSOServer(t)
+	u := provisionMember(t, srv, db, "alice", orgA)
+	if err := srv.revokeUserDevices(t.Context(), u.ID, accessEnded); err != nil {
+		t.Fatal(err)
+	}
+	store := srv.globalStore
+	srv.globalStore = nil
+	defer func() { srv.globalStore = store }()
+	if err := srv.revokeUserDevices(t.Context(), u.ID, accessEnded); err == nil {
+		t.Fatal("reported as done")
+	}
+}
+
 // subjectLogout delivers a logout that names the person and no sign-in, issued at.
 func subjectLogout(t *testing.T, srv *Server, idp *ssotest.IdP, sub string, at time.Time) {
 	t.Helper()
