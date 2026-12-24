@@ -46,8 +46,11 @@ github.com/Busnes-app/kypost-server/backend/internal/mailmsg.SetRelayTransportFo
 # read the catalog, drop one database, and skip by backend. They reach
 # dbbackend's unexported selection; the mutating ones panic outside a test binary.
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.CutCommitForTest
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.LockTimeoutForTest
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.LoseCommitForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect.MarkFreshForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.InterruptCommitForTest
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.NoLimitsForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.commitRelay
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.SetURLForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.ReloadForTest
@@ -103,7 +106,6 @@ github.com/Busnes-app/kypost-server/backend/internal/dbbackend.LoginProof
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.resolverProof
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.proofInput
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.bindSQL
-github.com/Busnes-app/kypost-server/backend/internal/dbbackend.IsLockWait
 github.com/Busnes-app/kypost-server/backend/internal/api.Server.readAuthSnapshotShared
 github.com/Busnes-app/kypost-server/backend/internal/sso.LifecycleStore.admitOpenMailboxShared
 # PR 3c: the shared_v2 sweeps (O(1) discovery, ingress prunes, the dispatch
