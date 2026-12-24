@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { Combobox } from "@base-ui/react/combobox";
 import type { PGPRecipientTier } from "../api/pgp";
@@ -31,6 +31,8 @@ function recipientTierBadge(tier: PGPRecipientTier | undefined): string | null {
 /** A chip already in the field, or the suggestion just chosen. */
 type Chosen = RecipientToken | Suggestion;
 
+const NOBODY: Suggestion[] = [];
+
 type RecipientFieldProps = {
   label: string; // "To", "Cc", "Bcc" — for placeholder/aria-label
   state: RecipientFieldState;
@@ -49,16 +51,38 @@ export function RecipientField({ label, state, onDraftChange, onAddToken, onRemo
   const justHandledRef = useRef(false);
   // The option Combobox has highlighted; Tab accepts it, as Enter does.
   const highlightedRef = useRef<Suggestion | undefined>(undefined);
+  // The option reached with the arrow keys, and the list it was in. That list
+  // stays until the text changes, so an answer arriving late can't put
+  // somebody else under the highlight.
+  const [picked, setPicked] = useState<{ item: Suggestion; list: Suggestion[] } | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const fieldRef = useRef<HTMLDivElement>(null);
 
   const trimmedDraft = state.draft.trim();
-  const { results, loading, searched } = useContactAutocomplete(state.draft, trimmedDraft.length > 0);
+  const { results: found, loading, searched } = useContactAutocomplete(state.draft, trimmedDraft.length > 0);
   const isOpen = !dismissed && (loading || searched);
+
+  // A complete address means itself, never a longer one that contains it: its
+  // own contact is the only suggestion, and without one nothing is highlighted
+  // until the person picks somebody.
+  const complete = isPlausibleEmail(trimmedDraft);
+  const exact = useMemo(
+    () => complete ? found.filter((s) => s.email.trim().toLowerCase() === trimmedDraft.toLowerCase()) : NOBODY,
+    [complete, found, trimmedDraft]
+  );
+  const results = picked?.list ?? (exact.length > 0 ? exact : found);
+  const quiet = complete && exact.length === 0;
+  // autoHighlight={false} leaves a highlight that is already there. Combobox
+  // drops it when the list is empty, so it is empty for one commit, before
+  // anything is painted.
+  const [settled, setSettled] = useState<Suggestion[] | null>(null);
+  useLayoutEffect(() => setSettled(quiet ? results : null), [quiet, results]);
+  const listed = quiet && settled !== results ? NOBODY : results;
 
   function selectContact(suggestion: Suggestion) {
     justHandledRef.current = true;
     highlightedRef.current = undefined;
+    setPicked(null);
     onAddToken({ email: suggestion.email, name: suggestion.name || undefined, isCustom: false });
     onDraftChange("");
     setFieldError("");
@@ -68,7 +92,10 @@ export function RecipientField({ label, state, onDraftChange, onAddToken, onRemo
   function commitDraft() {
     const trimmed = state.draft.trim();
     if (!trimmed) return;
-    if (isPlausibleEmail(trimmed)) {
+    const contact = complete ? picked?.item ?? exact[0] : undefined;
+    if (contact) {
+      selectContact(contact);
+    } else if (complete) {
       onAddToken({ email: trimmed, isCustom: true });
       onDraftChange("");
       setFieldError("");
@@ -82,6 +109,7 @@ export function RecipientField({ label, state, onDraftChange, onAddToken, onRemo
     justHandledRef.current = false;
     setFieldError("");
     setDismissed(false);
+    setPicked(null);
     onDraftChange(draft);
   }
 
@@ -100,11 +128,21 @@ export function RecipientField({ label, state, onDraftChange, onAddToken, onRemo
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLInputElement> & { preventBaseUIHandler: () => void }) {
+    if (complete && (event.key === "Tab" || event.key === "Enter") && !event.nativeEvent.isComposing) {
+      if (event.key === "Enter") {
+        if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+        event.preventDefault();
+        event.preventBaseUIHandler();
+      }
+      commitDraft();
+      justHandledRef.current = true;
+      return;
+    }
     if (event.key === "Tab") {
       // Only an option still listed: Base UI clears the highlight when the
       // list closes, but Tab must not depend on that timing.
       const highlighted = highlightedRef.current;
-      if (isOpen && highlighted && results.includes(highlighted)) {
+      if (isOpen && highlighted && listed.includes(highlighted)) {
         selectContact(highlighted);
       }
       return;
@@ -114,6 +152,7 @@ export function RecipientField({ label, state, onDraftChange, onAddToken, onRemo
         // Combobox closes the list; preventDefault keeps the compose <dialog>
         // from treating the same Escape as its own cancel.
         event.preventDefault();
+        setPicked(null);
       } else {
         // With the list closed, Combobox would clear every chip and the
         // draft. Escape belongs to the compose dialog then, as before.
@@ -146,9 +185,13 @@ export function RecipientField({ label, state, onDraftChange, onAddToken, onRemo
   return (
     <Combobox.Root<Chosen, true>
       multiple
-      items={results}
+      items={listed}
       filter={null}
-      autoHighlight
+      // "always" also highlights a contact that arrives after the last key; the
+      // Combobox type leaves it out, its root and Autocomplete take it.
+      autoHighlight={(quiet ? false : "always") as boolean}
+      // Only the arrow keys move what Tab and Enter take, not a resting pointer.
+      highlightItemOnHover={false}
       loopFocus={false}
       openOnInputClick={false}
       itemToStringLabel={(item) => item.email}
@@ -166,8 +209,9 @@ export function RecipientField({ label, state, onDraftChange, onAddToken, onRemo
       }}
       open={isOpen}
       onOpenChange={(open) => setDismissed(!open)}
-      onItemHighlighted={(item) => {
+      onItemHighlighted={(item, details) => {
         highlightedRef.current = item as Suggestion | undefined;
+        if (details.reason === "keyboard") setPicked(item ? { item: item as Suggestion, list: listed } : null);
       }}
     >
       <div className="compose-token-field-wrap" ref={wrapRef}>
@@ -196,7 +240,7 @@ export function RecipientField({ label, state, onDraftChange, onAddToken, onRemo
         <Combobox.Portal container={wrapRef}>
           <Combobox.Positioner className="recipient-autocomplete-positioner" anchor={fieldRef} side="bottom" align="start" sideOffset={3} alignOffset={1}>
             <Combobox.Popup className="recipient-autocomplete">
-              <RecipientAutocomplete query={state.draft} results={results} loading={loading} searched={searched} />
+              <RecipientAutocomplete query={state.draft} results={listed} loading={loading} searched={searched} />
             </Combobox.Popup>
           </Combobox.Positioner>
         </Combobox.Portal>
