@@ -232,7 +232,7 @@ All code under `backend/`. Produces the `kypost-server` binary consumed by the c
   | Session: code, recovery code, push | as above, kept in the challenge | second factor | `mintSession` | account or ID | mark, account |
   | Session: provider | `proofFence` before the person leaves, in the issued state | ID token | `mintSession` | time, ID or account | mark, account |
   | App's device and setup session (`native/oidc`) | `proofFence` before the person leaves, sealed in the flow | ID token | after both writes | time, ID or account | mark, account |
-  | Pairing token: Security page, review pairing | `stampProof` (ID, mark, account) before the proof | page step-up, password, KySignOn | under the pairing lock | ID or account | mark, account |
+  | Pairing token: Security page, review pairing | `stampProof` (ID, mark, account) before the proof; review pairing then takes the account as `verifyLogin` returns it, which may have upgraded its hash | page step-up, password, KySignOn | under the pairing lock | ID or account | mark, account |
   | Pairing token: app sign-on (`native/signon`) | `proofFence`, time lowered to the token's `iat` less 30 s | device-grant token | under the pairing lock | time, ID or account | mark, account |
   | Device: pairing token | ID and mark in the token, from before its proof | the token | under the pairing lock; the ID again after the write | ID | mark |
   | Device: approval | `stampProof` | page step-up, password, KySignOn | under the pairing lock | ID or account | mark, account |

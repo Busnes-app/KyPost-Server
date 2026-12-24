@@ -44,6 +44,9 @@ func (s *Server) handleReviewPairing(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The password was right for u, and checking it may have upgraded the stored hash. The ID and
+	// the mark stay those from before it.
+	proof.Credential = signInVersion(u)
 	if u.MustChangePassword || u.TOTPEnabled || u.PushMFAEnabled {
 		http.Error(w, "review account requires an interactive sign-in", http.StatusForbidden)
 		return
