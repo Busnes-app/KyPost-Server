@@ -126,6 +126,7 @@ FROM (VALUES
     ('kypost_tenancy', 'send_domains', 'select', NULL),
     ('kypost_tenancy', 'org_storage', 'select', NULL),
     ('kypost_tenancy', 'masked_creations', 'select', NULL),
+    ('kypost_tenancy', 'key_lookups', 'rls', 'ORG(org_id)'),
 
     ('kypost_native_authority', 'directory', 'rls_ro', '(issuer, subject) IN (SELECT s.issuer, s.subject FROM kypost_tenancy.subject_orgs AS s)'),
     ('kypost_native_authority', 'directory_primary_emails', 'rls_ro', '(issuer, subject) IN (SELECT s.issuer, s.subject FROM kypost_tenancy.subject_orgs AS s)'),

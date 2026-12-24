@@ -63,7 +63,7 @@ var restoredTables = map[string]struct{ fenced, kept []string }{
 	tenancy.Kind: {
 		fenced: []string{"foreign_orgs", "import_leases", "mailbox_members", "mailbox_report_grants", "org_poll", "org_purges", "org_storage", "orgs",
 			"receiving_gateways", "restore_reads", "send_domains"},
-		kept: []string{"address_tombstones", "masked_creations", "org_purge_members", "purged_mailboxes", "retired_bindings", "sender_blocks", "sender_evidence",
+		kept: []string{"address_tombstones", "key_lookups", "masked_creations", "org_purge_members", "purged_mailboxes", "retired_bindings", "sender_blocks", "sender_evidence",
 			"shared_junk_moves", "subject_orgs", "user_orgs"},
 	},
 	volumes.Kind: {fenced: []string{"accounts", "documents"}, kept: []string{"doc_keys"}},
@@ -83,7 +83,7 @@ var restoredDocuments = map[string]bool{
 	"kycalendar-deferred.json": false, "kycalendar-e2ee.json": false, "kycalendar-flags.json": false, "kycalendar-invitations.json": false,
 	"mail-defaults.json": false, "mailcache.json": false, "mfa-clear-all.done": false, "mfa-clear-all.progress": false,
 	"native-domain.json": false, "native-domains.json": false, "native-mailbox.json": false, "native-provisioning.json": false, "native-relay.json": false,
-	"pgp-discovery-suppressions.json": false, "pgp-discovery.json": false, "pickup": false, "rules.json": false, "sealed-backlog-*.json": false, "send_as_aliases.json": false,
+	"pgp-discovery-suppressions.json": false, "pgp-discovery.json": false, "pickup": false, "rules.json": false, "sealed-backlog-*.json": false, "stored-copies-*.json": false, "send_as_aliases.json": false,
 	"sso-lifecycle.json": false, "sso.json": false, "tuning.md": false, "wkd-domains.json": false,
 }
 

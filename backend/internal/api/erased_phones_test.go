@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -119,11 +120,76 @@ func TestPhoneLearnsItsAccountWasErased(t *testing.T) {
 			exec(`ALTER TABLE away RENAME TO revoked_native_devices`)
 			exec(`UPDATE revoked_native_devices SET expires_at = ?`, time.Now().Unix()-1)
 			check(px.orgFixture, px.srv.globalStore.PruneExpiredRevokedNativeDevices(t.Context(), time.Now()))
+			px.srv.deviceLockout = newFailureLockout(deviceMaxFailures, deviceLockoutFor) // the wrong secrets above count
 			for _, p := range phones {
 				plainAnswer(t, px.srv, p)
 			}
 		})
 	}
+}
+
+// qrPhone pairs a phone of m by the code its signed-in browser shows, and approves it there.
+func qrPhone(t *testing.T, px *purgeFixture, m orgMember) phone {
+	t.Helper()
+	srv := px.srv
+	srv.serverBaseURL = "https://mail.example"
+	srv.pinProbeHost, srv.pinProbeFailedAt = srv.serverBaseURL, time.Now() // no probe of that name
+	token, csrf := "browser-"+m.ID, "browser-csrf"
+	u, err := srv.users.Get(m.ID)
+	check(px.orgFixture, err)
+	now := time.Now()
+	srv.sessMu.Lock()
+	srv.sessions[token] = Session{UserID: m.ID, IssuedAt: now, ExpiresAt: now.Add(time.Hour), CSRFToken: csrf, SteppedUpAt: now, StepUpProof: testProof(srv, m.ID), CredentialGeneration: u.CredentialGeneration, SSOKySignOn: true,
+		SSO: sso.SessionIdentity{Issuer: srv.ssoStore.Load().IssuerURL, ClientID: "kypost", Subject: m.SSOSub, SessionID: "sid-browser", IssuedAt: now}}
+	srv.sessMu.Unlock()
+	browser := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"pageStepUp":true}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(&http.Cookie{Name: "kypost_session", Value: token})
+		req.Header.Set("X-CSRF-Token", csrf)
+		rec := httptest.NewRecorder()
+		srv.routes().ServeHTTP(rec, req)
+		return rec
+	}
+	var code struct {
+		SubscriberID string `json:"subscriberId"`
+		Token        string `json:"pairingToken"`
+	}
+	if rec := browser("/api/notifications/pairing"); rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &code) != nil {
+		t.Fatalf("QR code: %d %s", rec.Code, rec.Body)
+	}
+	rec, reg := registerToken(t, srv, code.SubscriberID, code.Token, "qr-"+newID(px.orgFixture))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("registration: %d %s", rec.Code, rec.Body)
+	}
+	if rec := browser("/api/notifications/native/pending/" + reg.DeviceID + "/approve"); rec.Code != http.StatusOK {
+		t.Fatalf("approval: %d %s", rec.Code, rec.Body)
+	}
+	return phone{reg.DeviceID, reg.DeviceSecret}
+}
+
+// The apps erase an account's data on device_revoked. The members of an organisation hear it once
+// it is deleted for good, never while it is suspended or its deletion is only scheduled.
+func TestPhonesOfAnOrganisationThatCloses(t *testing.T) {
+	px := newPurgeFixture(t)
+	phones := []phone{hostedPhones(t, px, px.other)[0], qrPhone(t, px, px.other)}
+	px.phonesHear(t, "active", phones, http.StatusOK, "")
+	for _, status := range []string{"suspended", "deletion_scheduled"} {
+		setOrg(t, px.db, orgA, status, true, `{}`)
+		check(px.orgFixture, px.srv.runPurges(t.Context(), time.Now()))
+		px.phonesHear(t, status, phones, http.StatusForbidden, "org_not_active")
+		setOrg(t, px.db, orgA, "active", true, `{}`)
+		px.phonesHear(t, "active after "+status, phones, http.StatusOK, "")
+	}
+	setOrg(t, px.db, orgA, "deleted", false, `{}`)
+	px.phonesHear(t, "deleted", phones, http.StatusUnauthorized, "device_revoked")
+	check(px.orgFixture, px.srv.runPurges(t.Context(), time.Now()))
+	px.phonesHear(t, "purged", phones, http.StatusUnauthorized, "device_revoked")
+	for _, p := range phones {
+		p.secret += "x"
+		plainAnswer(t, px.srv, p)
+	}
+	px.phonesHear(t, "purged, after a wrong secret", phones, http.StatusUnauthorized, "device_revoked")
 }
 
 // Why is stored before any row goes: while it can't be, the purge deletes no phone, and the
@@ -227,7 +293,7 @@ func TestPhonePairedWhileAPurgeBegins(t *testing.T) {
 					return nil
 				}
 				rec := httptest.NewRecorder()
-				if _, _, ok := pairing.persistNativeDevice(rec, httptest.NewRequest(http.MethodPost, "/x", nil), store, id, dev("late"), nil); ok || rec.Code != http.StatusUnauthorized {
+				if _, _, ok := pairing.persistNativeDevice(rec, httptest.NewRequest(http.MethodPost, "/x", nil), store, id, store.SubscriberID(), dev("late"), nil); ok || rec.Code != http.StatusUnauthorized {
 					t.Errorf("late pairing: %v %d", ok, rec.Code)
 				}
 				return nil

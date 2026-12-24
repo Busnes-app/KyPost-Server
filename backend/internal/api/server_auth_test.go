@@ -4,14 +4,52 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/Busnes-app/ky-primitives/password"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/password"
+	"github.com/Busnes-app/kypost-server/backend/internal/mfa"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
+
+// testProof is userID's sign-in as it is now, for a step-up a test writes itself.
+func testProof(s *Server, userID string) proofStamp {
+	p, err := s.stampProof(context.Background(), userID)
+	if err != nil {
+		panic(err)
+	}
+	return p
+}
+
+// testChallenge is a second-factor challenge for somebody whose password was right just now.
+func (s *Server) testChallenge(userID string) (mfa.Challenge, error) {
+	proof, err := json.Marshal(testProof(s, userID))
+	if err != nil {
+		return mfa.Challenge{}, err
+	}
+	return s.mfaChallenges.CreateProven(userID, 0, proof)
+}
+
+// mintTestPairing is a pairing token for somebody who has proven who they are just now.
+func (s *Server) mintTestPairing(account, subscriberID string, direct bool, ssoID *sso.SessionIdentity) (string, time.Time, error) {
+	mark, err := s.revocationMark(context.Background())
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	return s.mintToken(pairingTokenClaims{Account: account, Sub: subscriberID, Purpose: pairingPurposeNativeDevice, Direct: direct, SSO: ssoID, Revocations: mark + 1}, time.Minute)
+}
+
+// testSessionProof is testProof for the account token is signed in as.
+func testSessionProof(s *Server, token string) proofStamp {
+	sess, _, err := s.lookupSession(context.Background(), token)
+	if err != nil {
+		panic(err)
+	}
+	return testProof(s, sess.UserID)
+}
 
 // authRequestAs simulates an authenticated request the way a real browser
 // client would: a session cookie plus the matching X-CSRF-Token header (see
@@ -26,10 +64,10 @@ func authRequestAs(s *Server, req *http.Request, userID string) {
 		ctx := context.Background()
 		old, _, _ := s.lookupSession(ctx, token)
 		_ = s.dropSession(ctx, token)
-		_ = s.putSharedSession(ctx, token, Session{UserID: userID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(24 * time.Hour), CSRFToken: csrfToken, SteppedUpAt: old.SteppedUpAt, CredentialGeneration: gen})
+		_ = s.putSharedSession(ctx, token, Session{UserID: userID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(24 * time.Hour), CSRFToken: csrfToken, SteppedUpAt: old.SteppedUpAt, StepUpProof: old.StepUpProof, CredentialGeneration: gen})
 	} else {
 		s.sessMu.Lock()
-		s.sessions[token] = Session{UserID: userID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(24 * time.Hour), CSRFToken: csrfToken, SteppedUpAt: s.sessions[token].SteppedUpAt, CredentialGeneration: gen}
+		s.sessions[token] = Session{UserID: userID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(24 * time.Hour), CSRFToken: csrfToken, SteppedUpAt: s.sessions[token].SteppedUpAt, StepUpProof: s.sessions[token].StepUpProof, CredentialGeneration: gen}
 		s.sessMu.Unlock()
 	}
 	// Represent a fully-onboarded session: users are created with
@@ -647,7 +685,7 @@ func TestLoginOvertakenByRevocationMintsNoSession(t *testing.T) {
 // startSession signs userID in with no revocation fence, for tests that need
 // a session cookie without going through a login.
 func (s *Server) startSession(w http.ResponseWriter, r *http.Request, userID string) error {
-	return s.mintSession(w, r, Session{UserID: userID})
+	return s.mintSession(w, r, Session{UserID: userID, proof: testProof(s, userID)})
 }
 
 // staleArgon2Hash mints an Argon2id hash of secret below the current cost, and

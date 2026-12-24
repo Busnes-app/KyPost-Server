@@ -424,7 +424,7 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   key, the daemon's backlog sweep (`Poller.sealBacklog`) encrypts that mail in
   place in every folder, up to 100 messages per mailbox each tick, resuming from a
   cursor bound to the mailbox's source. Only received and imported mail is swept;
-  drafts and Sent copies stored before own copies were sealed are left as they are. A
+  drafts and Sent copies stored before own copies were sealed are [a pass of their own](#copies-stored-before). A
   message moved or deleted while a
   tick runs ends that tick without advancing the cursor, so it is never skipped.
   A message whose content is lost in object storage is logged, stepped over and
@@ -652,6 +652,64 @@ stored as it is. An account without its own key is unchanged.
 - Not covered: a replica running an earlier version still stores readable own
   copies until it is updated, so the pass that seals existing copies runs only once
   every replica is updated.
+
+### Copies stored before
+
+Copies stored before own copies were sealed stay readable until an operator sets
+`KYPOST_SEAL_STORED_COPIES` (`off` by default; `Poller.sealStoredCopies`). `count` writes
+numbers to the log and changes nothing. `on` seals them in place.
+
+- **Which copies:** live messages without a receipt that were first stored in Sent or Drafts,
+  wherever they are now, imported ones included. The change log says where a message was first
+  stored; one it doesn't name is counted as unclear and left alone. So is a copy that says it is
+  encrypted but holds readable text around the encrypted part or beside its version, or whose
+  encrypted part is broken, and one with a `BEGIN PGP MESSAGE` block in its text. Received mail has a receipt
+  and is never touched, also when its owner moved it to Sent. Copies in an outside IMAP mailbox
+  stay as they are.
+- **Which accounts:** only those whose own copies are sealed today, to the same key.
+- **What changes:** the body and the subject column, as for received mail sealed later. Folder,
+  date, flags, labels, thread and ID stay. Apps get it as an ordinary change; no notification,
+  rule, forward or out-of-office reply runs.
+- **Shared mailboxes:** an imported copy that other members can read is left alone and counted.
+- **Checked before replacing:** the sealed copy parses, is addressed to the account's key and has
+  a plausible size. Nothing is ever left out to make it fit: a copy that is too large, or has no
+  room in the quota, stays readable and is counted.
+- **Steps:** 25 messages a mailbox and tick, after received mail, and none once a tick has used
+  half its interval. Each replacement is one transaction, made only if the bytes are still the
+  ones that were read. A stopped pass goes on from its cursor.
+- **One bad copy never stops the rest:** whatever is wrong with a single copy is counted and the
+  pass goes on. A copy moved meanwhile is read where it is now. One that can't be encrypted, or is
+  listed but can't be found, is tried in three ticks first; the log then says why (`reason`). Only
+  an error that can go away by itself, such as an outage, holds the pass longer.
+- **Changing the setting** forgets the counts and starts again from the first message, but first
+  finishes what a stopped pass still owed. `off` leaves that until the next `count` or `on`.
+- **Key change:** if the account's key changes while a tick runs, that tick stops there; the next
+  goes on with the new key, as mail that arrives then does.
+- **Way back:** the readable original is kept as a deleted body for 30 days. A small one, which
+  lived in the database row, is written to object storage first; without object storage there is
+  no way back, so `on` only counts. An attempt that fails after that leaves one more such copy,
+  which goes the same way. It counts neither towards the quota nor in an export, and an
+  erasure of the account removes it at once.
+- **What stays for a while:** those originals, database remnants until the next vacuum, and
+  backups until they expire.
+- **Rolling back:** a sealed copy is ordinary encrypted mail to an earlier version. Nothing is
+  unsealed. An earlier version stores new readable copies again; the pass finds them by their
+  higher ID.
+
+The log line `own copies stored readable` carries the account ID and numbers: `readable`,
+`sealed`, `unclear`, `no_room`, `kept` (stayed readable because its original could not be found
+again, it can't be encrypted, or the sealed copy failed its check), `lost` (its body cannot be read) and `shared`.
+
+**Bringing one back** within the 30 days, as the runtime user, with the mailbox ID and the
+message's number:
+
+```sh
+docker compose exec --user kypost kypost-server \
+  kypost-server receiving original <mailbox> <message> --confirm <message> > original.eml
+```
+
+The file is the readable message; give it to its owner over a safe channel and delete it. The
+stored copy stays sealed. After the 30 days only the account's own key opens it.
 
 ### Copies in an outside mailbox (IMAP)
 
@@ -1079,9 +1137,11 @@ Self-hosted installs keep everything above unchanged.
   `/setup/encryption` is a retry-only screen that finishes the v6 write under the normal step-up.
 - **Reload.** `/api/auth/me` carries `keyring` (issuer, org, user, client) for hosted members only; the browser
   opens `wrapped` with the cached key and makes no call to KyIdentity.
-- **Native Android sign-in (Wave 3).** `POST /api/auth/native/oidc/start` and `POST /api/auth/native/oidc/exchange`
+- **Native sign-in on Android (Wave 3) and iPhone.** `POST /api/auth/native/oidc/start` and `POST /api/auth/native/oidc/exchange`
   run the same X-Wing `#kh=` handoff over a verified `https://` App Link (`/auth/android/callback`, with a fail-closed
-  fallback page and `/.well-known/assetlinks.json` from `KY_ANDROID_ASSETLINKS_JSON`). All native OIDC routes stay
+  fallback page and `/.well-known/assetlinks.json` from `KY_ANDROID_ASSETLINKS_JSON`). An iPhone sends `platform: "ios"` and
+  uses `/auth/ios/callback`, which iOS hands only to the app in `/.well-known/apple-app-site-association`; its switch is
+  `KY_APPLE_APP_ID`, its device row says `ios` and `apns`, and a flow never finishes on the other platform. Android sign-in stays
   disabled (`404`) unless `KY_ANDROID_ASSETLINKS_JSON` contains valid Android Digital Asset Links statements pinning an
   approved KyPost Android package (`org.kysecurity.mail` and its channel/staging variants), `namespace: "android_app"`,
   `delegate_permission/common.handle_all_urls`, and uppercase SHA-256 signing certificate fingerprints. Exchange persists
@@ -1651,13 +1711,48 @@ Browser recipient resolution prefers usable pinned v6 certificates and eligible
 same-organization KyPost accounts, preserving both TOFU pins. An account owns an
 address for internal discovery only through its native mailbox or a DKIM
 domain-proven send-as alias, never its self-declared IMAP login; an address two
-accounts prove yields no internal key. `check` and `resolve` take `sign`: a signed
+accounts prove yields no internal key. While the addresses of one active account of the
+organization can't be read, nobody knows whose an address is, so `check` and `resolve` answer
+its colleagues `503` for every address. The log names the account by its ID: restore its data
+from a backup, or deactivate it until then. Masked addresses and shared mailboxes have no
+key of their own to look up, here or over WKD, and mail from them carries no
+`Autocrypt` header (`hasOwnKey`). For every address in this server's ledger the current
+state is read first (`keyless`): one without a key of its own gets none from a contact, a
+pin or WKD either. WKD and the keyserver are never asked about it (`mayAskOutside`, the first step
+of both lookups). If that state can't be read, `check`, `resolve` and the server's own
+encryption answer `503`, never "no key", and nothing is sent. `check` and `resolve` take `acceptsV6`:
+only a client that sends `true` gets a v6 key. The web app does; the Android, Apple and
+Linux apps send only the addresses and get the v4 key of a contact, a colleague or a WKD
+answer, or none where there is only a v6 key. They also take `sign`: a signed
 send by a sender without a v6 certificate keeps v4 keys, since a v6 delivery needs
 a v6 signing certificate. Server-custody senders keep their existing v4 resolver. To/Cc are partitioned by actual key version and
 selected encryption algorithm; every Bcc remains alone. Each copy retains identical
 visible To/Cc headers and uses the matching active signing certificate, never dual
 signatures. Sign-only mail uses v4. The WASM engine independently refuses mixed
 v4/v6 keys. No delivery contains both v6 and v3 PKESKs.
+
+**Hosted cells** (`internalAccounts`, `keyOwnerOf`). `check` and `resolve` classify an address on
+one of the cell's configured mail domains first, in every organisation, and that answer
+is final: no contact, pin or WKD key replaces it. The account's key is v6 or v4 by the rules
+above. "No key" is a closed list, and each entry gets the same answer after the same
+reads: the address is unknown, disabled, released, masked, refused or a shared mailbox's,
+or its account is deactivated or has no key yet. Everything else is `503` for the whole
+request, never "no key", and a client must then send nothing. That covers a failed read,
+a state the ledger never holds on purpose (an address in use without a mailbox, storage,
+account or user record), a mail domain that is configured but not verified, and a change
+to the domains during the lookup. The log has one line a minute per
+account and address, and at most five a minute per account.
+
+New hosted addresses are limited per member (200 a rolling day) and per organisation; past
+that the answer is `429 {"code":"key_lookup_limit"}`. After 50 addresses without a key,
+another one without a key answers `429` too and still counts towards the 200, while those
+with a key are found as before. An address answered in the last day is free. The count
+holds a keyed hash of each address for a day (`tenancy.key_lookups`). One request takes at
+most 100 addresses.
+
+On `429` a client keeps the draft, says that too many new addresses were looked up today,
+and lets the sender try again later. It never sends readable mail instead. A client looks
+up an address once it is complete, never while it is being typed.
 
 Compose marks classical recipients **Not quantum-safe**. The encrypted Sent entity
 carries `X-KyPost-Classical-Recipients` inside its protected content, so a PQ Sent
@@ -1724,7 +1819,8 @@ in the same change,** or the account stays on the older key until that phone is 
 
 **Never let a server without `native_signin` run while native sign-in is on.** Such a server clears
 a delivery without moving a 1 to 0. New mail could then use a key that phone does not have.
-Android sign-in is on when `KY_ANDROID_ASSETLINKS_JSON` names a KyPost package.
+Android sign-in is on when `KY_ANDROID_ASSETLINKS_JSON` names a KyPost package, iPhone sign-in when
+`KY_APPLE_APP_ID` is set.
 
 The start check enforces this. While `KY_ANDROID_ASSETLINKS_JSON` or `KY_APPLE_APP_ID` is set, the
 recorded value of `SERVER_BASE_URL` also carries the column's name. Every version compares that

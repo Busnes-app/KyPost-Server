@@ -72,6 +72,8 @@ var RestoredMeta = map[string]string{
 	"replica_config_fingerprint": "ended", "replica_volume_id": "ended", "sso_epoch": "ended", "session_revocation_seq": "ended",
 	// A pairing token names the subscriber; outside sending waits.
 	"subscriber_id": "renewed", "external_cell_restore_until": "renewed",
+	// When a revocation last renewed it. The new ID and the end of all sessions and agent tokens do the rest.
+	"subscriber_rotated_at": "kept",
 	// What the install is, and settings: later changes to them are lost (RestoreReport.NotCovered).
 	"tenancy_mode": "kept", "staff_org_id": "kept", "storage_layout": "kept", "volume_stores": "kept", "json_migrated_at": "kept", "mail_source": "kept",
 	"encryption_policy": "kept", "masked_address_domains": "kept", "rate_limit_exempt_networks": "kept", "native_delivery_mode": "kept",
@@ -79,7 +81,7 @@ var RestoredMeta = map[string]string{
 	"restore_id": "kept", "restore_mark": "kept",
 	// Progress and notices. The next pass goes on from them, or finds the same work again.
 	"ai_credits_exhausted": "kept", "ai_credits_exhausted_at": "kept", "checkpoint": "kept", "checkpoint_held_since": "kept", "daemon_health": "kept",
-	"external_cell_budget_alert": "kept", "external_cell_budget_seeded": "kept", "last_cleanup_at": "kept", "last_poll_tick": "kept", "lost_bodies": "kept",
+	"external_cell_budget_alert": "kept", "external_cell_budget_seeded": "kept", "last_cleanup_at": "kept", "last_poll_tick": "kept", "recipient_keys_unread_at": "kept", "lost_bodies": "kept",
 	"ollama_update_notified_version": "kept", "server_update_notified_version": "kept", "pull_seq": "kept", "sorter_generation": "kept",
 	// The browser push keys' scope stays with the push keys; every target is removed.
 	"push_auth_scope": "kept", "push_auth_scrub_pending": "kept", "push_auth_swept_at": "kept",

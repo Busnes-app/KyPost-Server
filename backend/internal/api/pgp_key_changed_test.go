@@ -73,6 +73,7 @@ func TestKeyChangedRecipientIsNotTreatedAsKeyless(t *testing.T) {
 	}
 
 	resolver := &keyResolver{
+		keyless:  notHosted,
 		store:    store,
 		settings: pgpdiscovery.Settings{StoreDiscoveredKeys: true},
 		discover: true,

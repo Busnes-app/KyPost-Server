@@ -42,6 +42,7 @@ func withAuditLog(t *testing.T, srv *Server) {
 func signInSession(t *testing.T, srv *Server, sess Session) *http.Cookie {
 	t.Helper()
 	rec := httptest.NewRecorder()
+	sess.proof = testProof(srv, sess.UserID)
 	if err := srv.mintSession(rec, httptest.NewRequest(http.MethodPost, "/api/auth/login", nil), sess); err != nil {
 		t.Fatal(err)
 	}

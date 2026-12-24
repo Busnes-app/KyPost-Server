@@ -54,18 +54,26 @@ func backchannelLogout(t *testing.T, srv *Server, idp *ssotest.IdP, sub, sid, or
 
 type phone struct{ id, secret string }
 
-// phoneAnswer is what a phone gets on a mail route and on a device route: both the same.
+// eraseCheckRoutes are what the apps ask before they erase an account's data, two of them each:
+// mail routes and device routes, which refuse in code of their own.
+var eraseCheckRoutes = []string{"/api/pgp/bootstrap", "/api/client/version", "/api/settings/mail", "/api/notifications/native/pull"}
+
+// phoneAnswer is what a phone gets on every one of eraseCheckRoutes: the same.
 func phoneAnswer(t *testing.T, srv *Server, p phone) (int, string) {
 	t.Helper()
-	mail := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", p.id, p.secret, nil)
-	device := nativeDeviceRequest(srv, http.MethodGet, "/api/client/version", p.id, p.secret, nil)
-	if mail.Code != device.Code || nativeErrorCode(mail) != nativeErrorCode(device) {
-		t.Fatalf("mail route %d %s, device route %d %s", mail.Code, mail.Body, device.Code, device.Body)
+	var first *httptest.ResponseRecorder
+	for _, path := range eraseCheckRoutes {
+		rec := nativeDeviceRequest(srv, http.MethodGet, path, p.id, p.secret, nil)
+		if first == nil {
+			first = rec
+		} else if rec.Code != first.Code || rec.Code != http.StatusOK && nativeErrorCode(rec) != nativeErrorCode(first) {
+			t.Fatalf("%s: %d %s, %s: %d %s", eraseCheckRoutes[0], first.Code, first.Body, path, rec.Code, rec.Body)
+		}
 	}
-	if mail.Code == http.StatusOK {
-		return mail.Code, ""
+	if first.Code == http.StatusOK {
+		return first.Code, ""
 	}
-	return mail.Code, nativeErrorCode(mail)
+	return first.Code, nativeErrorCode(first)
 }
 
 func signedInPhone(t *testing.T, srv *Server, idp *ssotest.IdP, sid string) phone {
@@ -636,7 +644,7 @@ func TestHostedPhoneEndsThirtyDaysAfterItsSignIn(t *testing.T) {
 // that ended while its person stayed. No app erases on it.
 func plainAnswer(t *testing.T, srv *Server, p phone) {
 	t.Helper()
-	for _, path := range []string{"/api/pgp/bootstrap", "/api/client/version"} {
+	for _, path := range eraseCheckRoutes {
 		rec := nativeDeviceRequest(srv, http.MethodGet, path, p.id, p.secret, nil)
 		if code := nativeErrorCode(rec); rec.Code != http.StatusUnauthorized || code == "device_revoked" || code == "session_expired" {
 			t.Fatalf("%s: %d %s, want a plain 401", path, rec.Code, rec.Body)
@@ -878,7 +886,7 @@ func TestPhoneIsNotRemovedWithoutAReason(t *testing.T) {
 		var p phone
 		p.id, p.secret = pairNativeDevice(t, srv, user, "phone")
 		breakTombstoneWrites(t, srv)
-		if err := srv.revokeUserDevices(user, credentialsChanged); err != nil {
+		if err := srv.revokeUserDevices(t.Context(), user, credentialsChanged); err != nil {
 			t.Fatal(err)
 		}
 		rows(t, srv, user, 0)

@@ -34,6 +34,7 @@ func (l *Logger) Suite() *kylog.Logger  { return l.suite }
 // Explicit product vocabulary. Unknown keys are dropped and counted by the
 // library; declarations never come from a request or a call site's key string.
 var (
+	_ = kylog.DeclareString("accounts")
 	_ = kylog.DeclareString("actor")
 	_ = kylog.DeclareString("since")
 	_ = kylog.DeclareString("task_id")
@@ -50,6 +51,15 @@ var (
 	_ = kylog.DeclareString("path")
 	_ = kylog.DeclareString("model")
 	_ = kylog.DeclareString("mode")
+	// Counts of a mailbox's own copies (processor.storedCopyCounts), and whether there is a way back.
+	_ = kylog.DeclareString("readable")
+	_ = kylog.DeclareString("sealed")
+	_ = kylog.DeclareString("unclear")
+	_ = kylog.DeclareString("no_room")
+	_ = kylog.DeclareString("kept")
+	_ = kylog.DeclareString("lost")
+	_ = kylog.DeclareString("shared")
+	_ = kylog.DeclareString("undo")
 	_ = kylog.DeclareString("port")
 	_ = kylog.DeclareString("attempt")
 	_ = kylog.DeclareString("devices")

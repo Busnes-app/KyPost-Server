@@ -21,6 +21,9 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/wkdpublish"
 )
 
+// productionDirs makes newTestServer's directories STATE_DIR and CONFIG_DIR (newPurgeFixture).
+var productionDirs bool
+
 func newTestServer(t *testing.T) *Server {
 	t.Helper()
 
@@ -41,6 +44,10 @@ func newTestServer(t *testing.T) *Server {
 		t.Fatalf("logging.New: %v", err)
 	}
 	configDir := t.TempDir()
+	if productionDirs {
+		t.Setenv("STATE_DIR", stateDir)
+		t.Setenv("CONFIG_DIR", configDir)
+	}
 	// Every key NewServer resolves through config.SecretFile lands here rather
 	// than in the process default /kypost/private, which this binary cannot
 	// write: the pairing secret and the PoW key silently degraded, and the
@@ -188,7 +195,7 @@ func TestNativeRegisterStoresDevice(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetOrCreateSubscriberID: %v", err)
 	}
-	token, _, err := srv.mintPairingToken(subscriberID, pairingPurposeNativeDevice, time.Minute, true)
+	token, _, err := srv.mintTestPairing("", subscriberID, true, nil)
 	if err != nil {
 		t.Fatalf("createPairingToken: %v", err)
 	}
@@ -257,7 +264,7 @@ func TestNativeRegisterRejectsReplayedPairingToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetOrCreateSubscriberID: %v", err)
 	}
-	token, _, err := srv.mintPairingToken(subscriberID, pairingPurposeNativeDevice, time.Minute, true)
+	token, _, err := srv.mintTestPairing("", subscriberID, true, nil)
 	if err != nil {
 		t.Fatalf("createPairingToken: %v", err)
 	}

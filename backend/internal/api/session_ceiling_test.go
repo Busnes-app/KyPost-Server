@@ -300,9 +300,9 @@ func TestHostedNativeDeviceCeilingAndBackchannelLogout(t *testing.T) {
 
 	pairDirectWithSSO := func(pushTok string, ssoID *sso.SessionIdentity) (string, string) {
 		t.Helper()
-		pt, _, err := srv.mintPairingTokenWithSSO("", subID, pairingPurposeNativeDevice, time.Minute, true, ssoID)
+		pt, _, err := srv.mintTestPairing("", subID, true, ssoID)
 		if err != nil {
-			t.Fatalf("mintPairingTokenWithSSO: %v", err)
+			t.Fatalf("mintTestPairing: %v", err)
 		}
 		body, _ := json.Marshal(map[string]any{
 			"subscriberId": subID,
@@ -413,7 +413,7 @@ func TestHostedNativeDeviceCeilingAndBackchannelLogout(t *testing.T) {
 	}
 
 	// In-flight pairing token for already-logged-out sid-dev-1 must be refused on register.
-	ptLoggedOut, _, err := srv.mintPairingTokenWithSSO("", subID, pairingPurposeNativeDevice, time.Minute, true, sso1)
+	ptLoggedOut, _, err := srv.mintTestPairing("", subID, true, sso1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1100,7 +1100,7 @@ func TestHostedPairingRequiresLiveSSOSession(t *testing.T) {
 	if _, err := srv.changeSession(context.Background(), cookieNoSSO.Value, func(cur *Session) bool {
 		cur.SSO = sso.SessionIdentity{}
 		cur.SSOKySignOn = false
-		cur.SteppedUpAt = time.Now()
+		cur.SteppedUpAt, cur.StepUpProof = time.Now(), testProof(srv, cur.UserID)
 		return true
 	}); err != nil {
 		t.Fatalf("changeSession nosso: %v", err)
@@ -1119,7 +1119,7 @@ func TestHostedPairingRequiresLiveSSOSession(t *testing.T) {
 	// identity, and a pending device registered from it is dropped by SID back-channel logout.
 	cookieLive, sessLive := signInAlice("sid-pair-live")
 	if _, err := srv.changeSession(context.Background(), cookieLive.Value, func(cur *Session) bool {
-		cur.SteppedUpAt = time.Now()
+		cur.SteppedUpAt, cur.StepUpProof = time.Now(), testProof(srv, cur.UserID)
 		return true
 	}); err != nil {
 		t.Fatalf("changeSession live: %v", err)
@@ -1260,9 +1260,9 @@ func TestHostedPairingRejectsMissingSSOBinding(t *testing.T) {
 	clientID := srv.ssoStore.Load().ClientID
 	registerWith := func(name string, direct bool, ssoID *sso.SessionIdentity) *httptest.ResponseRecorder {
 		t.Helper()
-		pt, _, err := srv.mintPairingTokenWithSSO("", subID, pairingPurposeNativeDevice, time.Minute, direct, ssoID)
+		pt, _, err := srv.mintTestPairing("", subID, direct, ssoID)
 		if err != nil {
-			t.Fatalf("mintPairingTokenWithSSO(%s): %v", name, err)
+			t.Fatalf("mintTestPairing(%s): %v", name, err)
 		}
 		body, _ := json.Marshal(map[string]any{
 			"subscriberId": subID,
@@ -1318,7 +1318,7 @@ func TestHostedPairingRejectsMissingSSOBinding(t *testing.T) {
 		t.Fatalf("lookupSession: ok=%v err=%v", ok, err)
 	}
 	if _, err := srv.changeSession(context.Background(), cookie.Value, func(cur *Session) bool {
-		cur.SteppedUpAt = time.Now()
+		cur.SteppedUpAt, cur.StepUpProof = time.Now(), testProof(srv, cur.UserID)
 		return true
 	}); err != nil {
 		t.Fatalf("changeSession step-up: %v", err)

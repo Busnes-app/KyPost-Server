@@ -28,6 +28,7 @@ const (
 	// shared_v2 per-entity locks (KyPost DB redesign §3.3), keyed by (org, entity).
 	MailboxWrite
 	UserStateWrite
+	KeyLookupOrg
 )
 
 // WriteKey uses PostgreSQL's two-int key space, disjoint from LockKeys.
