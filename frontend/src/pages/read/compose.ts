@@ -34,7 +34,7 @@ export function escapeHtml(value: string): string {
 
 /** Plain text as the editor holds it: one block per line, with its runs of spaces. */
 function textLines(text: string, tag: "p" | "blockquote"): string {
-  return text.split(/\r?\n/).map((line) => `<${tag}>${escapeHtml(line).replace(/ (?= )/g, "\u00a0") || "<br>"}</${tag}>`).join("");
+  return text.trimEnd().split(/\r?\n/).map((line) => `<${tag}>${escapeHtml(line).replace(/ (?= )/g, "\u00a0") || "<br>"}</${tag}>`).join("");
 }
 
 // decrypted is the locally-decrypted view when there is one. Without it, quoting

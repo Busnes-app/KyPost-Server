@@ -48,8 +48,8 @@ it.each([
 });
 
 it("shows a quoted plain-text message as a quote, line by line", async () => {
-  const editor = await editing(buildReplyBody(mail({ body: "one\ntwo", bodyMode: "plain" })));
-  expect(Array.from(editor.querySelectorAll("blockquote")).map((q) => q.textContent)).toEqual(expect.arrayContaining(["one", "two"]));
+  const editor = await editing(buildReplyBody(mail({ body: "one\n\ntwo\r\n", bodyMode: "plain" })));
+  expect(Array.from(editor.querySelectorAll("blockquote")).map((q) => q.textContent)).toEqual(["one", "", "two"]);
 });
 
 it("keeps a draft of another client whole", async () => {
