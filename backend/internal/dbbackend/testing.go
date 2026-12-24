@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -89,6 +90,55 @@ func FreshDatabaseForTest(t testing.TB) string {
 		}
 	})
 	return fresh
+}
+
+// LockTimeoutForTest makes this process's connections wait at most lock for a lock, as the
+// pool's own limit does on a larger scale.
+func LockTimeoutForTest(t testing.TB, lock time.Duration) {
+	t.Helper()
+	RequirePostgres(t)
+	u, err := url.Parse(current().url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	q.Set("lock_timeout", lock.String())
+	u.RawQuery = q.Encode()
+	SetURLForTest(t, u.String())
+}
+
+// NoLimitsForTest gives the test a database of its own that works but refuses LimitSessions:
+// its role can't read the settings.
+func NoLimitsForTest(t testing.TB) {
+	t.Helper()
+	RequirePostgres(t)
+	base, name := current().url, ""
+	run := func(raw string, statements ...string) {
+		t.Helper()
+		db, err := sql.Open("pgx", raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		for _, q := range statements {
+			if _, err := db.Exec(q); err != nil {
+				t.Error(q, err)
+			}
+		}
+	}
+	t.Cleanup(func() { // after the database is gone
+		if name != "" {
+			run(base, `DROP ROLE IF EXISTS `+name)
+		}
+	})
+	u, err := url.Parse(FreshDatabaseForTest(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	name = strings.TrimPrefix(u.Path, "/")
+	run(u.String(), `CREATE ROLE `+name+` LOGIN PASSWORD 'test'`, `ALTER DATABASE `+name+` OWNER TO `+name, `REVOKE ALL ON pg_catalog.pg_settings FROM PUBLIC`)
+	u.User = url.UserPassword(name, "test")
+	SetURLForTest(t, u.String())
 }
 
 // EnvTestPgBackRest names a program that BackupForTest runs with "backup" and then "restore":

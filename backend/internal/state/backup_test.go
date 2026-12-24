@@ -7,6 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
 func TestSettingsRoundTrip(t *testing.T) {
@@ -91,5 +94,31 @@ func TestSnapshotDBCarriesUncheckpointedWALRow(t *testing.T) {
 	var v string
 	if err := db.QueryRow(`SELECT value FROM meta WHERE key = 'probe'`).Scan(&v); err != nil || v != "in-wal" {
 		t.Fatalf("snapshot missing the WAL row: v=%q err=%v", v, err)
+	}
+}
+
+// A snapshot of a large table reads for longer than a statement of the server may take. Here the
+// table is locked for that long.
+func TestSnapshotOutlastsTheStatementLimit(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	raw := dbbackend.FreshDatabaseForTest(t)
+	dbbackend.SetURLForTest(t, raw+"&statement_timeout=1s")
+	dir := t.TempDir()
+	s, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`LOCK TABLE meta IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(2*time.Second, func() { _ = tx.Rollback() })
+	if err := SnapshotDBToFile(t.Context(), filepath.Join(dir, "state.db"), filepath.Join(t.TempDir(), "copy.db")); err != nil {
+		t.Fatal(err)
 	}
 }
