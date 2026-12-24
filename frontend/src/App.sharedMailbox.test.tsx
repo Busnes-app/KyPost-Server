@@ -117,6 +117,33 @@ describe("a member in a shared mailbox", () => {
     await stillThere();
   });
 
+  it.each(["Snoozed", "Drafts"])("only reads in a folder named %s", async (folder) => {
+    const user = userEvent.setup();
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: query.includes("coarse"), addEventListener() {}, removeEventListener() {} }));
+    renderApp(`/read?mailbox=${folder}&box=${TEAM}`);
+    await user.click(await screen.findByText("Team inbox", {}, { timeout: 5000 }));
+    expect(await screen.findByRole("dialog", { name: "Team inbox" })).toBeTruthy();
+    expect(screen.queryByRole("dialog", { name: "New message" })).toBeNull();
+    // Shown wherever a swipe deletes or archives.
+    expect(screen.queryByText("Haptics")).toBeNull();
+    await stillThere();
+  });
+
+  it("writes from their own mailbox too when compose opened before the list arrived", async () => {
+    let arrive: (list: unknown) => void = () => {};
+    mailboxList = new Promise((resolve) => { arrive = resolve; });
+    const user = userEvent.setup();
+    renderApp();
+    await user.click(await screen.findByRole("button", { name: "New email" }, { timeout: 5000 }));
+    arrive({ mailboxes: [primary, team] });
+    await waitFor(() => expect(screen.getByRole<HTMLSelectElement>("combobox", { name: "From" }).value).toBe("me@example.com"));
+    await user.type(screen.getByLabelText("To recipients"), "x@y.test{Enter}");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(calls.filter((c) => c.url === "/api/mail/send")).toHaveLength(1));
+    expect(calls.find((c) => c.url === "/api/mail/send")?.mailbox).toBeNull();
+    await stillThere();
+  });
+
   it("sees their own scheduled mail, and no rule run", async () => {
     renderApp("/scheduled");
     expect(await screen.findByText("Nothing is scheduled.", {}, { timeout: 5000 })).toBeTruthy();
