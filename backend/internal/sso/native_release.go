@@ -127,6 +127,40 @@ func (e *NativeRestoreRefusedError) Error() string {
 	return "native restore hold release refused: " + strings.Join(e.Reasons, "; ")
 }
 
+// NativeRestoreReleaseAttempt is one request to release: what was read before its account
+// transaction, and the intent it wrote, as the database may ask to repeat that transaction.
+type NativeRestoreReleaseAttempt struct {
+	q       NativeRestoreQualification
+	qualErr error
+	intent  *NativeRestoreReleaseRecord
+}
+
+// BeginNativeRestoreReleaseHeld reads every mailbox (P3). That can take minutes, so it comes
+// before the account transaction, which the database ends when it is idle for 30 seconds.
+// Caller holds the directory fence until the release is over.
+func (s *LifecycleStore) BeginNativeRestoreReleaseHeld(ctx context.Context, root string) *NativeRestoreReleaseAttempt {
+	a := &NativeRestoreReleaseAttempt{}
+	a.q, a.qualErr = checkRestoreQualification(s, ctx, root)
+	return a
+}
+
+// Unread is why mailboxes could not be read, for the log; nil when all were.
+func (a *NativeRestoreReleaseAttempt) Unread() error { return qualificationCause(a.qualErr) }
+
+func qualificationCause(err error) error {
+	var unqualified *NativeRestoreUnqualifiedError
+	if errors.As(err, &unqualified) {
+		return unqualified.Cause
+	}
+	return err
+}
+
+// interrupted reports whether another attempt has left its intent for the hold of epoch.
+func (a *NativeRestoreReleaseAttempt) interrupted(f lifecycleFile, epoch string) bool {
+	r := f.RestoreRelease
+	return r != nil && r.Epoch == epoch && (a.intent == nil || r.Nonce != a.intent.Nonce || r.Actor != a.intent.Actor || !r.At.Equal(a.intent.At))
+}
+
 // NativeRestoreReleasePlan is everything one release writes, computed and
 // validated before the first write. Record.Deactivated and Record.Demoted are
 // the account changes (a); the release never activates or promotes.
@@ -137,12 +171,37 @@ type NativeRestoreReleasePlan struct {
 	issuer string
 	floors map[string]NativeReleaseFloor
 	rows   map[string]DirectoryState // evidence-inactive subjects whose row was active
+
+	attempt *NativeRestoreReleaseAttempt
+	hold    *vol.Document // as RecordIntent read it; the rename moves exactly that one
+	earlier *NativeRestoreReleaseRecord
+}
+
+// Interrupted reports that an earlier release of this run left its intent and nothing else that
+// counts. SettleInterruptedHeld, then an audit row, come before RecordIntent replaces it.
+func (p *NativeRestoreReleasePlan) Interrupted() bool { return p.earlier != nil }
+
+// SettleInterruptedHeld makes certain that the hold still stands and that the earlier release can
+// no longer take it. Its rename may still be on its way in the database: this write waits for it
+// and then finds the hold gone, or gives the hold a revision that the rename does not know.
+func (p *NativeRestoreReleasePlan) SettleInterruptedHeld() error {
+	path := filepath.Join(p.root, NativeRestoreHoldFile)
+	hold := vol.OpenDocument(path)
+	epoch, err := readRestoreEpochDocument(hold, path)
+	if err != nil || epoch != p.Record.Epoch {
+		return ErrNativeRecovery
+	}
+	body, err := hold.Read()
+	if err != nil {
+		return err
+	}
+	return hold.Write(body)
 }
 
 // PlanNativeRestoreReleaseHeld checks P1, P2, P3, P7 and P9 with the functions
 // status uses, under the caller's settings -> directory -> users fences, and
 // writes nothing. P5, P6 and P8 belong to the caller.
-func (s *LifecycleStore) PlanNativeRestoreReleaseHeld(root string, settings SSOSettings, key []byte, accounts []users.User, actor string, now time.Time) (*NativeRestoreReleasePlan, error) {
+func (s *LifecycleStore) PlanNativeRestoreReleaseHeld(root string, settings SSOSettings, key []byte, accounts []users.User, attempt *NativeRestoreReleaseAttempt, actor string, now time.Time) (*NativeRestoreReleasePlan, error) {
 	current, revisions, _, inputErr := s.nativeRecoveryInputs(root, settings, key, accounts)
 	if errors.Is(inputErr, errNativeRecoveryNoSubjects) {
 		return nil, &NativeRestoreRefusedError{[]string{"P9: zero-subject hold: its release path is not available yet"}}
@@ -163,7 +222,7 @@ func (s *LifecycleStore) PlanNativeRestoreReleaseHeld(root string, settings SSOS
 	journal, authority := s.completedRepairReasons(f, root, current, revisions, key, accounts, now)
 	add("P1", journal)
 	add("P2", authority)
-	q, qualErr := checkRestoreQualification(s, root)
+	q, qualErr := attempt.q, attempt.qualErr
 	var unqualified *NativeRestoreUnqualifiedError
 	switch {
 	case errors.As(qualErr, &unqualified):
@@ -178,7 +237,7 @@ func (s *LifecycleStore) PlanNativeRestoreReleaseHeld(root string, settings SSOS
 		add("P7", s.nativeRestoreTokenFenceReasons(f, q, &f.RecoveryReceipt.Challenge))
 	}
 	// A record from another epoch belongs to an earlier, restored-over release.
-	if f.RestoreRelease != nil && f.RestoreRelease.Epoch == current.Epoch {
+	if attempt.interrupted(f, current.Epoch) {
 		reasons = append(reasons, "an earlier release attempt for this hold was interrupted; request a new challenge and fresh evidence")
 	}
 	if len(reasons) != 0 {
@@ -194,7 +253,7 @@ func (s *LifecycleStore) PlanNativeRestoreReleaseHeld(root string, settings SSOS
 	p := &NativeRestoreReleasePlan{
 		Record: NativeRestoreReleaseRecord{Epoch: current.Epoch, Nonce: receipt.Challenge.Nonce, ReceiptDigest: repair.ReceiptDigest, AfterDigest: repair.AfterDigest, Actor: actor, At: now},
 		s:      s, root: root, issuer: current.Issuer,
-		floors: map[string]NativeReleaseFloor{}, rows: map[string]DirectoryState{},
+		floors: map[string]NativeReleaseFloor{}, rows: map[string]DirectoryState{}, attempt: attempt,
 	}
 	inactive, notAdmin := map[string]bool{}, map[string]bool{}
 	for _, sub := range evidence.Subjects {
@@ -242,13 +301,14 @@ func (s *LifecycleStore) PlanNativeRestoreReleaseHeld(root string, settings SSOS
 }
 
 // RecordIntent persists the release record before any account, ledger or
-// directory write. The caller holds the plan's fences.
+// directory write. The caller holds the plan's fences. When the account transaction runs again
+// the attempt replaces its own.
 func (p *NativeRestoreReleasePlan) RecordIntent(ctx context.Context) error {
 	f, err := p.s.load()
 	if err != nil {
 		return err
 	}
-	if f.RestoreRelease != nil && f.RestoreRelease.Epoch == p.Record.Epoch {
+	if p.attempt.interrupted(f, p.Record.Epoch) && !reflect.DeepEqual(f.RestoreRelease, p.earlier) {
 		return ErrNativeRecovery
 	}
 	if err = ctx.Err(); err != nil {
@@ -260,7 +320,7 @@ func (p *NativeRestoreReleasePlan) RecordIntent(ctx context.Context) error {
 		return ErrNativeRecovery
 	}
 	record := p.Record
-	f.RestoreRelease = &record
+	f.RestoreRelease, p.attempt.intent, p.hold = &record, &record, hold
 	return p.s.persistLifecycle(f)
 }
 
@@ -349,15 +409,18 @@ func (p *NativeRestoreReleasePlan) Commit(ctx context.Context, hit func(string) 
 	if err = hit("lifecycle"); err != nil {
 		return err
 	}
-	hold := vol.OpenDocument(filepath.Join(p.root, NativeRestoreHoldFile))
-	epoch, err := readRestoreEpochDocument(hold, filepath.Join(p.root, NativeRestoreHoldFile))
+	epoch, err := nativeRecoveryEpoch(p.root)
 	if err != nil || epoch != p.Record.Epoch {
 		return ErrNativeRecovery
 	}
-	if err = hold.MoveTo(filepath.Join(p.root, NativeRestoreReleasedFile)); err != nil {
+	if err = p.hold.MoveTo(filepath.Join(p.root, NativeRestoreReleasedFile)); err != nil {
+		// The connection can break after the database has committed.
+		if _, released, rerr := p.s.NativeRestoreReleased(p.root); rerr == nil && released {
+			return fmt.Errorf("%w: %w", ErrNativeReleaseUnconfirmed, err)
+		}
 		return err
 	}
-	if err = errors.Join(hold.SyncDir(), hit("rename")); err != nil {
+	if err = errors.Join(p.hold.SyncDir(), hit("rename")); err != nil {
 		return fmt.Errorf("%w: %w", ErrNativeReleaseUnconfirmed, err)
 	}
 	return nil

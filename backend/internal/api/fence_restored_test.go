@@ -209,7 +209,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		if err := sso.RequireNativeRestoreReleased(srv.stateDir); errors.Is(err, sso.ErrNativeRestoreHold) == (step == "hold") {
 			t.Fatalf("%s: hold after a crash: %v", step, err)
 		}
-		if _, err := life.CheckNativeRestoreQualification(srv.stateDir); err == nil {
+		if _, err := life.CheckNativeRestoreQualification(t.Context(), srv.stateDir); err == nil {
 			t.Fatalf("%s: qualified after a crash", step)
 		}
 	}
@@ -228,7 +228,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		}); !errors.Is(err, crash) {
 			t.Fatalf("fenced beside another process (%d): %v", seen, err)
 		}
-		if _, err := life.CheckNativeRestoreQualification(srv.stateDir); err == nil {
+		if _, err := life.CheckNativeRestoreQualification(t.Context(), srv.stateDir); err == nil {
 			t.Fatalf("qualified beside another process (%d)", seen)
 		}
 	}
@@ -240,14 +240,14 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.Accept = func(context.Context) error {
-		_, err := life.CheckNativeRestoreQualification(srv.stateDir)
+		_, err := life.CheckNativeRestoreQualification(t.Context(), srv.stateDir)
 		accepted++
 		return err
 	}
 	if err := r.Fence(ctx, alone); err != nil || accepted != 1 {
 		t.Fatal(accepted, err)
 	}
-	q, err := life.CheckNativeRestoreQualification(srv.stateDir)
+	q, err := life.CheckNativeRestoreQualification(t.Context(), srv.stateDir)
 	if err != nil {
 		t.Fatal("not qualified:", err)
 	}
@@ -574,7 +574,7 @@ func TestHostedRestoreToMailAgain(t *testing.T) {
 	if w := post("release", `{}`); w.Code != http.StatusConflict {
 		t.Fatalf("released before KyIdentity answered: %d %s", w.Code, w.Body)
 	}
-	q, err := srv.ssoLifecycle.CheckNativeRestoreQualification(srv.stateDir)
+	q, err := srv.ssoLifecycle.CheckNativeRestoreQualification(t.Context(), srv.stateDir)
 	if err != nil {
 		t.Fatal(err)
 	}

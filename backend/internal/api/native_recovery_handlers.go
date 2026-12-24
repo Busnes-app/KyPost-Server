@@ -17,6 +17,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -171,7 +172,16 @@ func (s *Server) handleNativeRecoveryStatus(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "account authority is unreadable; preserve it and repair", http.StatusServiceUnavailable)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.ssoLifecycle.NativeRestoreReleaseStatus(s.stateDir, config.SecretDir(), s.ssoStore.Load(), []byte(s.pairingSecret), all, time.Now().UTC()))
+	st := s.ssoLifecycle.NativeRestoreReleaseStatus(r.Context(), s.stateDir, config.SecretDir(), s.ssoStore.Load(), []byte(s.pairingSecret), all, time.Now().UTC())
+	s.logUnreadMailboxes(st.Unread)
+	writeJSON(w, http.StatusOK, st)
+}
+
+// logUnreadMailboxes keeps the cause of a failed P3, which the answer only names.
+func (s *Server) logUnreadMailboxes(cause error) {
+	if cause != nil {
+		s.logger.Error("mailboxes of the restored database could not be read; hold stays", "error", logging.WithoutAddresses(cause.Error()))
+	}
 }
 
 func (s *Server) handleNativeRecoveryChallenge(w http.ResponseWriter, r *http.Request) {
@@ -322,7 +332,7 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 	if multi {
 		why, err := s.restoreReleaseRefusal(ctx)
 		if err != nil {
-			s.logger.Error("the release could not read the restored database; hold stays", "actor", actor.ID, "error", err.Error())
+			s.logger.Error("the release could not read the restored database; hold stays", "actor", actor.ID, "error", logging.WithoutAddresses(err.Error()))
 			why = "the organisation records can't be read; the log has the cause. Retry"
 			if unread := (*dbbackend.UnreadStores)(nil); errors.As(err, &unread) {
 				why = "restored stores can't be read, so nobody knows what is in them: " + strings.Join(unread.Paths, ", ") + ". The log has the cause; none is left out of the check"
@@ -355,6 +365,7 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	var plan *sso.NativeRestoreReleasePlan
+	large := false // a run in parts
 	var refused *sso.NativeRestoreRefusedError
 	errAudit := errors.New("release audit unavailable")
 	err = func() error {
@@ -376,26 +387,42 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 				return err
 			}
 			defer release()
+			attempt := s.ssoLifecycle.BeginNativeRestoreReleaseHeld(ctx, s.stateDir)
+			s.logUnreadMailboxes(attempt.Unread())
+			audited := false
+			// The database may ask to repeat this transaction, and prepare with it.
 			return s.users.DeactivateForRestoreRelease(ctx, func(all []users.User) ([]string, []string, func(), error) {
 				release, err := s.lockNativeRecoveryOperator(operator, settings, all)
 				if err != nil {
 					return nil, nil, nil, err
 				}
-				large, err := s.nativeRecoveryRunDecides(ctx)
-				if err != nil {
+				if large, err = s.nativeRecoveryRunDecides(ctx); err != nil {
 					return nil, nil, release, err
 				}
 				if large {
-					plan, err = s.ssoLifecycle.PlanNativeRecoveryRunReleaseHeld(ctx, s.stateDir, settings, []byte(s.pairingSecret), all, statement, headers, actor.ID, time.Now().UTC())
+					plan, err = s.ssoLifecycle.PlanNativeRecoveryRunReleaseHeld(ctx, s.stateDir, settings, []byte(s.pairingSecret), all, attempt, statement, headers, actor.ID, time.Now().UTC())
 				} else {
-					plan, err = s.ssoLifecycle.PlanNativeRestoreReleaseHeld(s.stateDir, settings, []byte(s.pairingSecret), all, actor.ID, time.Now().UTC())
+					plan, err = s.ssoLifecycle.PlanNativeRestoreReleaseHeld(s.stateDir, settings, []byte(s.pairingSecret), all, attempt, actor.ID, time.Now().UTC())
 				}
 				if err != nil {
 					return nil, nil, release, err
 				}
 				rec := plan.Record
-				if err = s.backup.Audit("admin.native_restore_release", actor.ID, rec.Epoch, "started", map[string]any{"deactivate": rec.Deactivated, "demote": rec.Demoted}); err != nil {
-					return nil, nil, release, errAudit
+				if plan.Interrupted() {
+					if err = plan.SettleInterruptedHeld(); err != nil {
+						return nil, nil, release, err
+					}
+				}
+				if !audited {
+					if plan.Interrupted() {
+						if err = s.backup.Audit("admin.native_restore_release", actor.ID, rec.Epoch, "withdrawn", nil); err != nil {
+							return nil, nil, release, errAudit
+						}
+					}
+					if err = s.backup.Audit("admin.native_restore_release", actor.ID, rec.Epoch, "started", map[string]any{"deactivate": rec.Deactivated, "demote": rec.Demoted}); err != nil {
+						return nil, nil, release, errAudit
+					}
+					audited = true
 				}
 				if err = plan.RecordIntent(ctx); err == nil {
 					err = s.releaseHit("intent")
@@ -423,8 +450,12 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusOK, map[string]any{"released": true, "confirmed": false, "epoch": plan.Record.Epoch, "error": "the hold is released but its durability is unconfirmed; repeat the request to confirm"})
 		return
 	case err != nil:
-		s.logger.Error("native restore hold release failed after its intent; hold stays", "actor", actor.ID, "correlation_id", plan.Record.Epoch)
+		s.logger.Error("native restore hold release failed after its intent; hold stays", "actor", actor.ID, "correlation_id", plan.Record.Epoch, "error", logging.WithoutAddresses(err.Error()))
 		_ = s.backup.Audit("admin.native_restore_release", actor.ID, plan.Record.Epoch, "failed", nil)
+		if large {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "release interrupted. The run is kept: get a new statement from KyIdentity and send the release again"})
+			return
+		}
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "release interrupted; the hold stays. Request a new challenge, import fresh evidence, repair and release again", "restoreHeld": true})
 		return
 	}

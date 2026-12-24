@@ -63,3 +63,55 @@ func TestEachStoreReadsEveryStoreOfItsKind(t *testing.T) {
 		t.Errorf("the error is %v", err)
 	}
 }
+
+// EachStore waits for no writer of the catalog and holds none up, gives up after 20 failures
+// and says so, and its connections count what they touched, so the pool closes them.
+func TestEachStoreOnlyReads(t *testing.T) {
+	maxSchemasPerConnForTest.Store(3)
+	t.Cleanup(func() { maxSchemasPerConnForTest.Store(0) })
+	t.Setenv(EnvMaxSchemasPerConn, "3")
+	SharedPoolForTest(t, 4, true) // two transactions at a time
+	dir := t.TempDir()
+	const stores = 25
+	for i := range stores {
+		db, err := Open(filepath.Join(dir, fmt.Sprintf("reads-%02d.db", i)), Options{Kind: "reads", DDL: `CREATE TABLE IF NOT EXISTS mark (n BIGINT NOT NULL)`, Create: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = db.Close()
+	}
+	writer, err := Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	perBackend := map[int]int{}
+	if err := EachStore(t.Context(), "reads", func(_ Store, tx *sql.Tx) error {
+		var pid int
+		var ro string
+		if err := tx.QueryRow(`SELECT pg_backend_pid(), current_setting('transaction_read_only') FROM (SELECT count(*) FROM mark) m`).Scan(&pid, &ro); err != nil {
+			return err
+		}
+		if perBackend[pid]++; ro != "on" {
+			t.Error("the transaction can write")
+		}
+		return nil
+	}); err != nil {
+		t.Error("beside a writer:", err)
+	}
+	_ = writer.Rollback()
+	read := 0
+	for pid, n := range perBackend {
+		if read += n; n > 5 { // up to 2 from before, then 3 in one transaction
+			t.Errorf("backend %d read %d stores", pid, n)
+		}
+	}
+	if read != stores {
+		t.Errorf("read %d of %d", read, stores)
+	}
+	tried := 0
+	err = EachStore(t.Context(), "reads", func(Store, *sql.Tx) error { tried++; return errors.New("broken") })
+	var unread *UnreadStores
+	if !errors.As(err, &unread) || len(unread.Paths) != 20 || !unread.Stopped || tried != 20 {
+		t.Errorf("tried %d: %v", tried, err)
+	}
+}

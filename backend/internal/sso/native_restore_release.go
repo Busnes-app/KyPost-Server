@@ -34,13 +34,14 @@ type NativeRestoreReleaseStatus struct {
 	Cloudflare     string                      `json:"cloudflare,omitempty"` // live, fenced or error; omitted when not configured
 	NextSteps      []string                    `json:"nextSteps"`
 	Run            *NativeRecoveryRunStatus    `json:"run,omitempty"` // the open run of version 2
+	Unread         error                       `json:"-"`             // why mailboxes could not be read, for the log
 }
 
 // NativeRestoreReleaseStatus changes no state and takes no locks; SQLite may
 // create -shm/-wal companions beside mailbox databases. Lock-free reads can
 // mix two moments, so status is advisory: the release re-checks the same
 // functions under its fences. It never runs DNS.
-func (s *LifecycleStore) NativeRestoreReleaseStatus(stateRoot, secretDir string, settings SSOSettings, key []byte, accounts []users.User, now time.Time) NativeRestoreReleaseStatus {
+func (s *LifecycleStore) NativeRestoreReleaseStatus(ctx context.Context, stateRoot, secretDir string, settings SSOSettings, key []byte, accounts []users.User, now time.Time) NativeRestoreReleaseStatus {
 	st := NativeRestoreReleaseStatus{Preconditions: []NativeRestoreReleaseCheck{}, NextSteps: []string{}}
 	enabled, flagErr := config.NativeRestoreReleaseEnabled()
 	st.ReleaseEnabled = enabled
@@ -64,23 +65,26 @@ func (s *LifecycleStore) NativeRestoreReleaseStatus(stateRoot, secretDir string,
 	}
 
 	f, loadErr := s.load()
-	current, revisions, _, inputErr := s.nativeRecoveryInputs(stateRoot, settings, key, accounts)
 	var journal, authority []string
-	run, progress, open, runErr := s.loadRecoveryRun(context.Background())
+	var current NativeRecoveryChallenge
+	var revisions map[string]int64
+	var inputErr error
+	run, progress, open, runErr := s.loadRecoveryRun(ctx)
 	if open {
-		// Version 1's inputs refuse a set this large; the run has its own.
 		current, inputErr = s.runInputs(run.recoveryRun, settings, key, accounts, f)
+	} else {
+		current, revisions, _, inputErr = s.nativeRecoveryInputs(stateRoot, settings, key, accounts)
 	}
 	switch {
 	case runErr != nil:
 		journal, authority = []string{"the recovery run is unreadable"}, []string{"the recovery run is unreadable"}
 	case open && loadErr == nil && inputErr == nil:
 		var err error
-		if st.Run, err = s.NativeRecoveryRun(context.Background()); err == nil {
+		if st.Run, err = s.NativeRecoveryRun(ctx); err == nil {
 			err = s.recoveryRunReasons(stateRoot, settings, key, run.recoveryRun, now)
 		}
 		if err == nil {
-			journal, authority, _, err = s.runReleaseReasons(context.Background(), f, run, progress, current.Subjects, accounts, nil)
+			journal, authority, _, err = s.runReleaseReasons(ctx, f, run, progress, current.Subjects, accounts, nil)
 		}
 		var refused *NativeRecoveryRefusedError
 		if errors.As(err, &refused) {
@@ -110,7 +114,8 @@ func (s *LifecycleStore) NativeRestoreReleaseStatus(stateRoot, secretDir string,
 	var q NativeRestoreQualification
 	var qualErr error
 	if !repairing {
-		q, qualErr = checkRestoreQualification(s, stateRoot)
+		q, qualErr = checkRestoreQualification(s, ctx, stateRoot)
+		st.Unread = qualificationCause(qualErr)
 	}
 	var unqualified *NativeRestoreUnqualifiedError
 	if repairing {

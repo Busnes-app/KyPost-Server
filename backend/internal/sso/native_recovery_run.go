@@ -53,6 +53,8 @@ type recoveryProgress struct {
 	CompletedAt *time.Time `json:"completedAt,omitempty"`
 	// Failed says why people could not be repaired in the last pass, for the status only.
 	Failed map[string]string `json:"failed,omitempty"`
+	// read is the document at the revision this was read at; see writeRecoveryProgress.
+	read *vol.Document
 }
 
 // closes reports whether the confirmation is the last word on a person whose directory entry has
@@ -81,7 +83,11 @@ func (s *LifecycleStore) recoveryDoc(name string) *vol.Document {
 
 // readRecoveryDoc reports false for a document that does not exist.
 func (s *LifecycleStore) readRecoveryDoc(ctx context.Context, name string, into any) (bool, error) {
-	raw, err := s.recoveryDoc(name).ReadContext(ctx)
+	return readRecoveryDoc(ctx, s.recoveryDoc(name), into)
+}
+
+func readRecoveryDoc(ctx context.Context, doc *vol.Document, into any) (bool, error) {
+	raw, err := doc.ReadContext(ctx)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
@@ -102,10 +108,31 @@ func (s *LifecycleStore) writeRecoveryDoc(ctx context.Context, name string, v an
 	return s.recoveryDoc(name).Replace(raw)
 }
 
+func (s *LifecycleStore) readRecoveryProgress(ctx context.Context) (p recoveryProgress, ok bool, err error) {
+	doc := s.recoveryDoc(recoveryProgressFile)
+	ok, err = readRecoveryDoc(ctx, doc, &p)
+	p.read = doc
+	return p, ok, err
+}
+
+// writeRecoveryProgress writes what was made of p since it was read. Whoever changes the
+// progress holds the directory fence or a person's lock, and those exclude each other. Should a
+// server lose its lock without noticing, a newer progress still stays: this fails with vol.ErrStale.
+func (s *LifecycleStore) writeRecoveryProgress(ctx context.Context, p recoveryProgress) error {
+	raw, err := json.Marshal(p)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		return err
+	}
+	return p.read.Write(raw)
+}
+
 // loadRecoveryRun reads the open run and its progress, whether or not its time is over; ok is
 // false when there is none.
 func (s *LifecycleStore) loadRecoveryRun(ctx context.Context) (run recoveryRunDoc, progress recoveryProgress, ok bool, err error) {
-	if ok, err = s.readRecoveryDoc(ctx, recoveryProgressFile, &progress); err != nil || !ok || progress.Nonce == "" {
+	if progress, ok, err = s.readRecoveryProgress(ctx); err != nil || !ok || progress.Nonce == "" {
 		return recoveryRunDoc{}, recoveryProgress{}, false, err
 	}
 	if ok, err = s.readRecoveryDoc(ctx, recoveryRunFile, &run); err != nil || !ok || run.Nonce != progress.Nonce {
@@ -514,5 +541,5 @@ func (s *LifecycleStore) CloseNativeRecoveryPeopleHeld(ctx context.Context, root
 	if err := audit(); err != nil {
 		return err
 	}
-	return s.writeRecoveryDoc(ctx, recoveryProgressFile, progress)
+	return s.writeRecoveryProgress(ctx, progress)
 }
