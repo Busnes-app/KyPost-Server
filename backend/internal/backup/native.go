@@ -367,6 +367,9 @@ func fenceRestoredLinkedAccounts(dir string) error {
 		if !fsutil.SafePathComponent(u.ID) {
 			return fmt.Errorf("account %q has no usable ID", u.ID)
 		}
+		if err := state.NoteRestoredPhones(context.Background(), filepath.Join(dir, "state"), filepath.Join(dir, "state/users", u.ID), u.ID, time.Now()); err != nil {
+			return fmt.Errorf("account %s: %w", u.ID, err)
+		}
 		if err := state.FenceRestoredDevices(filepath.Join(dir, "state/users", u.ID)); err != nil {
 			return fmt.Errorf("account %s: %w", u.ID, err)
 		}
@@ -408,6 +411,11 @@ func fenceRestoredNativeAccounts(dir string) error {
 		// Extra mailboxes hold mail only; devices and CardDAV belong to the primary.
 		if !m.Primary {
 			continue
+		}
+		if slices.ContainsFunc(accounts, func(u users.User) bool { return u.ID == id }) {
+			if err := state.NoteRestoredPhones(context.Background(), filepath.Join(dir, "state"), m.Dir, id, time.Now()); err != nil {
+				return fmt.Errorf("mailbox %s: %w", id, err)
+			}
 		}
 		if err := revokeRestoredDeviceCredentials(filepath.Join(m.Dir, "state.db"), m.Source); err != nil {
 			return fmt.Errorf("mailbox %s: %w", id, err)

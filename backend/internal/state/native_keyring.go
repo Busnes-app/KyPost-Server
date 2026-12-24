@@ -61,8 +61,8 @@ type RevokedNativeDevice struct {
 	// it is all that refuses a row whose delete failed.
 	RowLive bool
 	// SignInAgain marks a device whose sign-in ended while its person kept their access
-	// (the sign-in settings changed): the app may keep its data. A device once revoked
-	// for good never becomes one.
+	// (the sign-in settings changed, or a restore removed it: RestoredPhones): the app may
+	// keep its data. A device once revoked for good never becomes one.
 	SignInAgain bool
 }
 
@@ -148,7 +148,8 @@ func (s *Store) NativeDeviceErased(ctx context.Context, secretHash string, now t
 // evictOldestRevoked deletes the oldest evictable tombstones matching where until fewer than
 // limit remain, leaving room for one insert. userID's own go before anybody else's, so one
 // person's many removals never push out another's while they still have any, and those of
-// erased accounts last, since nothing else can tell their phones. Tombstones flagged row_live are skipped, so when
+// erased accounts last, since nothing else can tell their phones. A sign-in that only ended
+// goes before a removal: without its row that phone hears a plain 401 and keeps its mail. Tombstones flagged row_live are skipped, so when
 // only those remain the limit is exceeded rather than a protective tombstone evicted.
 func evictOldestRevoked(ctx context.Context, tx *sql.Tx, userID string, limit int, where string, args ...any) error {
 	var n int
@@ -161,7 +162,7 @@ func evictOldestRevoked(ctx context.Context, tx *sql.Tx, userID string, limit in
 	rows, err := tx.QueryContext(ctx,
 		`DELETE FROM revoked_native_devices WHERE device_id IN (
 		   SELECT device_id FROM revoked_native_devices WHERE row_live = 0 AND (`+where+`)
-		   ORDER BY CASE user_id WHEN ? THEN 0 WHEN '' THEN 2 ELSE 1 END, revoked_at ASC, device_id ASC LIMIT ?) RETURNING user_id`,
+		   ORDER BY CASE user_id WHEN ? THEN 0 WHEN '' THEN 2 ELSE 1 END, sign_in_again DESC, revoked_at ASC, device_id ASC LIMIT ?) RETURNING user_id`,
 		append(args, userID, n-limit+1)...)
 	if err != nil {
 		return err

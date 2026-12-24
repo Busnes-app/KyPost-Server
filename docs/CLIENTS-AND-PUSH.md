@@ -123,7 +123,7 @@ names the reason only after the secret was checked. Act on `code`, never on the 
 | Answer | What it means | What the app does |
 | --- | --- | --- |
 | `401` `device_revoked` | The person was deactivated, removed or unlinked, the account is another person's now, the organisation was deleted, or this device was removed or signed out at KyIdentity | Erase the account's data on the device |
-| `401` `session_expired` | Only the sign-in is over: it expired, the sign-in settings changed, or KyIdentity was restored from a backup | Keep the data and ask for a sign-in |
+| `401` `session_expired` | Only the sign-in is over: it expired, the sign-in settings changed, or KyPost or KyIdentity was restored from a backup | Keep the data and ask for a sign-in |
 | `403` `org_not_active` | The person's organisation is known to be suspended or not served, or this app is turned off for them | Keep the data and the credential, say so, and try again later. No new pairing is needed |
 | `503` with `Retry-After` | Not known right now | Keep everything and try again |
 | `429` with `Retry-After` | Too many failed attempts from this address | Wait |
@@ -156,6 +156,9 @@ paired again under the same device ID: it was superseded, not removed. A pairing
 an earlier deactivation ends with a plain `401` when the person gets their access back. It keeps the device ID, the account ID, the
 hash of the device secret and the time for that, nothing else. An app that doesn't know
 `org_not_active` must treat any other `403` as an error to show, never as a removal.
+
+A phone that [a restore](RESTORE.md) removed gets `503` until the restored server is released, then
+the answer for its person: `session_expired`, `org_not_active` or `device_revoked`.
 
 When a person's data is erased, or their whole organisation's (hosted servers), a phone that
 connects only afterwards still hears `device_revoked` for at least 100 days. For that the server keeps the

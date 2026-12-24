@@ -568,6 +568,51 @@ func TestRevokedNativeDeviceQuotaTakesTheWritersOwnFirst(t *testing.T) {
 	left("quiet-2", "b-4", "b-5", "new")
 }
 
+// A restore's notes leave every removal in place: they take only the room there is, and go
+// before others' removals when a new one needs some.
+func TestRestoredPhonesNeverPushOutARemoval(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	RevokedNativeDeviceCapsForTest.Total.Store(3)
+	t.Cleanup(func() { RevokedNativeDeviceCapsForTest.Total.Store(0) })
+	now := time.Now()
+	old := now.Add(-24 * time.Hour)
+	if err := st.RecordRevokedNativeDevice(t.Context(), RevokedNativeDevice{DeviceID: "removed", UserID: "a", SecretHash: "h"}, old); err != nil {
+		t.Fatal(err)
+	}
+	notes := []RevokedNativeDevice{}
+	for _, id := range []string{"p-1", "p-2", "p-3", "p-4"} {
+		if err := st.UpsertNativeDevice(NativeDevice{DeviceID: id, UserID: "b", Platform: "android", SecretHash: "h-" + id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if notes, err = RestoredPhones(t.Context(), st.db, "b", now); err != nil || len(notes) != 4 {
+		t.Fatal(notes, err)
+	}
+	notes = append([]RevokedNativeDevice{{DeviceID: "removed", UserID: "a", SecretHash: "h", RevokedAt: 1, ExpiresAt: now.Add(time.Hour).Unix(), SignInAgain: true}}, notes...)
+	if err := st.txContext(t.Context(), func(tx *sql.Tx) error { return KeepRestoredPhones(t.Context(), tx, notes) }); err != nil {
+		t.Fatal(err)
+	}
+	left := func(want int) {
+		t.Helper()
+		if got, ok, err := st.GetRevokedNativeDevice(t.Context(), "removed", now); err != nil || !ok || got.SignInAgain || got.RevokedAt != old.Unix() {
+			t.Fatalf("the removal: %+v %v %v", got, ok, err)
+		}
+		var n int
+		if err := st.db.QueryRow(`SELECT count(*) FROM revoked_native_devices WHERE sign_in_again = 1`).Scan(&n); err != nil || n != want {
+			t.Fatalf("%d notes, want %d: %v", n, want, err)
+		}
+	}
+	left(1) // room for two: one was the removed phone's
+	if err := st.RecordRevokedNativeDevices(t.Context(), []RevokedNativeDevice{{DeviceID: "c-1", UserID: "c", SecretHash: "h"}, {DeviceID: "d-1", UserID: "d", SecretHash: "h"}}, now); err != nil {
+		t.Fatal(err)
+	}
+	left(0)
+}
+
 // When the table is full, tombstones that still name an account go first, oldest first, and
 // what an erasure kept goes last.
 func TestErasedDevicesAreEvictedLast(t *testing.T) {

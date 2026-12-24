@@ -189,7 +189,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 
 	// A crash before every step but the first leaves the hold without a marker; the repeat finishes.
 	crash := errors.New("crash")
-	for _, step := range []string{"hold", "earlier qualification", "earlier release", "epoch", "forwarding", "mailboxes", "state", "devices", "credentials", "organisations", "tokens", "qualification"} {
+	for _, step := range []string{"hold", "earlier qualification", "earlier release", "epoch", "forwarding", "mailboxes", "phones", "state", "devices", "credentials", "organisations", "tokens", "qualification"} {
 		r := database()
 		if _, err := r.Inspect(ctx); err != nil {
 			t.Fatal(step, err)
@@ -269,6 +269,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		{root, "state", `SELECT count(*) FROM scheduled_sends WHERE status='returning'`, 1},
 		{root, "state", `SELECT count(*) FROM scheduled_sends WHERE status='uncertain'`, 1},
 		{member, "state", `SELECT count(*) FROM native_devices`, 0},
+		{root, "state", `SELECT count(*) FROM revoked_native_devices WHERE sign_in_again = 1 AND row_live = 0 AND user_id = '` + b.ID + `'`, 1},
 		{mail, "mailbox", `SELECT count(*) FROM outbox_deliveries WHERE state='quarantined'`, 1},
 		{mail, "mailbox", `SELECT count(*) FROM outbox_deliveries WHERE state IN ('submitting','accepted')`, 2},
 		{mail, "mailbox", `SELECT count(*) FROM messages WHERE raw IS NOT NULL`, 0},

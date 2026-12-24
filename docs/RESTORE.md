@@ -506,10 +506,21 @@ KyPost does with each person what KyIdentity signed:
 | no record | the release waits until an update comes or you confirm; then paused |
 
 **Phones after a restore.** The phones of everybody with a mailbox on this server have to sign in or be
-paired again: the restore removes them. **No phone is told to erase its mail**, also not one that was removed after the backup, or whose
-owner has left: KyPost no longer knows about the removal. Such a phone gets nothing new, but keeps
+paired again: the restore removes them. It keeps a note of each for 100 days: the phone's ID, the hash
+of its secret, the account and the day. A note lets nobody in. It only lets the server answer that phone:
+
+| When | What the phone hears |
+| --- | --- |
+| while the restore hold stands | try again later |
+| afterwards, if its person has access | sign in again; it keeps its mail |
+| afterwards, if their access ended or they were deleted | erase the mail |
+
+**One phone somebody removed after the backup is not told to erase its mail** when its person still has
+access: KyPost no longer knows about that removal. Such a phone gets nothing new, but keeps
 what it had already stored. So tell people to remove a lost phone again, in case it was
-paired again since, and to erase it with the phone's own remote erase.
+paired again since, and to erase it with the phone's own remote erase. The same is true for a phone
+that was paired after the backup, and for one from a backup made by a version before this one that had
+no place for the note.
 
 Read the [pinned identity authority findings](NATIVE_RESTORE_AUTHORITY.md) before changing hold release: ordinary KyIdentity resync does not establish complete offboarding evidence.
 
