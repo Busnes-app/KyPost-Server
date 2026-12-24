@@ -115,6 +115,7 @@ var longRoutes = []longRoute{
 	{"/api/contact-book/", 2 * time.Minute, "encrypted contact photos"},
 	{"/api/kydrive/", 2 * time.Minute, "KyDrive upload and fetch budgets"},
 	{"/api/pgp/pickup", 2 * time.Minute, "pickup upload"},
+	{"/api/admin/native-recovery/repair", 10 * time.Minute, "ends credentials account by account; stops 30 s after the last finished step (the listener's WriteTimeout)"},
 	{"/api/admin/native-recovery/", 2 * time.Minute, "recovery evidence upload and checks (1 min)"},
 	{"/api/admin/mail-relay", time.Minute, "relay TLS and AUTH check, DKIM and deliverability DNS (30 s)"},
 	{"/api/admin/mail-domain", time.Minute, "domain proof DNS lookups (30 s)"},

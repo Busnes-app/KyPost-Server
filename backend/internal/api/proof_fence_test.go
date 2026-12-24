@@ -23,7 +23,7 @@ import (
 // rotateOnly is a revocation whose stamp was lost: only the pairing ID says that it happened.
 func rotateOnly(t *testing.T, s *Server, userID string) {
 	t.Helper()
-	if err := s.revokeUserDevices(userID, credentialsChanged); err != nil {
+	if err := s.revokeUserDevices(t.Context(), userID, credentialsChanged); err != nil {
 		t.Error(err)
 	}
 }
@@ -523,7 +523,7 @@ func TestAppFlowWithoutItsStart(t *testing.T) {
 	}
 	pk, now := testKeyringPK(t), time.Now()
 	flow, err := sealNativeFlow(srv.nativeFlowAEAD(), nativeFlowToken{Nonce: "n", CodeChallenge: challenge, KeyringPKHash: sha256Hex(pk),
-		IssuedAt: now.Unix(), ExpiresAt: now.Add(state.NativeFlowTTL).Unix()}, nativeFlowAD(srv.nativeRedirectURI(), srv.ssoStore.Load()))
+		IssuedAt: now.Unix(), ExpiresAt: now.Add(state.NativeFlowTTL).Unix()}, nativeFlowAD(srv.nativeRedirectURI("android"), srv.ssoStore.Load()))
 	if err != nil {
 		t.Fatal(err)
 	}

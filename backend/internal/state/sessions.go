@@ -3,9 +3,11 @@ package state
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strconv"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
 
@@ -107,11 +109,15 @@ func (s *Store) DeleteSession(ctx context.Context, tokenHash string) error {
 	return err
 }
 
-// RevokeUserSessions stamps userID with the next value of the global revocation sequence and
-// deletes every session of the user but keepHash, in one transaction, and returns the stamp.
+// RevokeUserSessions stamps the users with the next value of the global revocation sequence and
+// deletes every session of theirs but keepHash, in one transaction, and returns the stamp.
 // A sign-in reads RevocationSeq before checking the credential; a user stamped past it was
 // revoked since.
-func (s *Store) RevokeUserSessions(ctx context.Context, userID, keepHash string) (uint64, error) {
+func (s *Store) RevokeUserSessions(ctx context.Context, keepHash string, userIDs ...string) (uint64, error) {
+	ids, err := json.Marshal(userIDs)
+	if err != nil {
+		return 0, err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -125,14 +131,22 @@ func (s *Store) RevokeUserSessions(ctx context.Context, userID, keepHash string)
 	if _, err := tx.ExecContext(ctx, `INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, metaRevocationSeq, strconv.FormatUint(seq, 10)); err != nil {
 		return 0, err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO session_revocations (user_id, gen) VALUES (?, ?)
-ON CONFLICT (user_id) DO UPDATE SET gen = excluded.gen`, userID, seq); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO session_revocations (user_id, gen) SELECT value, CAST(? AS BIGINT) FROM `+eachID()+` WHERE true
+ON CONFLICT (user_id) DO UPDATE SET gen = excluded.gen`, int64(seq), string(ids)); err != nil {
 		return 0, err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?`, userID, keepHash); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id IN (SELECT value FROM `+eachID()+`) AND token_hash <> ?`, string(ids), keepHash); err != nil {
 		return 0, err
 	}
 	return seq, tx.Commit()
+}
+
+// eachID reads a parameter that is a JSON array of IDs as rows with a column value.
+func eachID() string {
+	if dbbackend.Postgres() {
+		return `jsonb_array_elements_text(CAST(? AS JSONB))`
+	}
+	return `json_each(?)`
 }
 
 // UserSession is one stored session row of a user: its token hash and data.

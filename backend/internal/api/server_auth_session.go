@@ -1088,40 +1088,62 @@ func (s *Server) revokeSessionsFirst(w http.ResponseWriter, userID, keepToken st
 // legitimate user, or an admin on their behalf, takes one of those recovery
 // actions, rather than staying valid for the remaining 24h sliding window.
 func (s *Server) revokeUserSessions(userID, keepToken string) error {
+	return s.revokeUsersSessions(context.Background(), []string{userID}, keepToken)
+}
+
+// revokeUsersSessions is revokeUserSessions for several accounts, in one transaction. It
+// changes nothing once ctx has ended.
+func (s *Server) revokeUsersSessions(ctx context.Context, userIDs []string, keepToken string) error {
+	if len(userIDs) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.shared != nil {
-		ctx, cancel := sharedContext()
+		ctx, cancel := context.WithTimeout(ctx, sharedTimeout)
 		defer cancel()
 		keep := ""
 		if keepToken != "" {
 			keep = sessionHash(keepToken)
 		}
-		if _, err := s.shared.RevokeUserSessions(ctx, userID, keep); err != nil {
-			s.logger.Error("sessions could not be revoked", "user_id", userID, "error", err.Error())
+		if _, err := s.shared.RevokeUserSessions(ctx, keep, userIDs...); err != nil {
+			s.logger.Error("sessions could not be revoked", "user_id", userIDs[0], "accounts", strconv.Itoa(len(userIDs)), "error", err.Error())
 			return fmt.Errorf("%w: %v", errSharedUnavailable, err)
+		}
+		for _, id := range userIDs {
+			s.mfaChallenges.DeleteByUser(id)
 		}
 		if keep != "" {
 			// A spared session's KySignOn confirmations end by their proofStamp. This is for a
 			// replica of an older version, which does not read it.
 			_ = s.shared.DropUserChallenges(ctx, "stepup:", keep)
 		}
-		s.mfaChallenges.DeleteByUser(userID)
 		return nil
 	}
 	s.sessMu.Lock()
 	defer s.sessMu.Unlock()
+	if err := ctx.Err(); err != nil { // it can end while the lock is waited for
+		return err
+	}
 	if s.revokedAt == nil {
 		s.revokedAt = map[string]uint64{}
 	}
-	s.revokedAt[userID] = s.revocations.Add(1)
+	seq := s.revocations.Add(1)
+	for _, id := range userIDs {
+		s.revokedAt[id] = seq
+	}
 	for token, sess := range s.sessions {
-		if sess.UserID == userID && token != keepToken {
+		if s.revokedAt[sess.UserID] == seq && token != keepToken {
 			delete(s.sessions, token)
 		}
 	}
 	// A pending second-factor challenge is a session not yet minted. Purged
 	// after the fence is bumped, so handleLogin's check catches any created
 	// before it and this catches any created after.
-	s.mfaChallenges.DeleteByUser(userID)
+	for _, id := range userIDs {
+		s.mfaChallenges.DeleteByUser(id)
+	}
 	return nil
 }
 
