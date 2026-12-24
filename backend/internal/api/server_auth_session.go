@@ -1874,6 +1874,18 @@ var mustChangePasswordExemptPaths = map[string]bool{
 	"/api/auth/logout":   true,
 }
 
+// writeRestoreHeld refuses somebody's sign-in while the server waits for its release. What an
+// operator has to know goes to administrators and the log only.
+func (s *Server) writeRestoreHeld(w http.ResponseWriter, u users.User) {
+	const operator = "Native account recovery is held; contact your administrator. Preserve the restore hold and storage."
+	s.logger.Warn(operator, "user_id", u.ID)
+	if u.Role == users.RoleAdmin {
+		http.Error(w, operator, http.StatusForbidden)
+		return
+	}
+	http.Error(w, "Mail is being restored. Please try again later.", http.StatusForbidden)
+}
+
 // Native account flags restored from a snapshot confer no authentication authority.
 // Either private marker triggers the hold, independently of runtime feature flags.
 func (s *Server) requireAccountRestoreReleased(u users.User) error {

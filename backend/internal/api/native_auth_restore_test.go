@@ -423,3 +423,30 @@ func TestSecondFactorUnreadableHoldMarker(t *testing.T) {
 		t.Fatalf("deactivated, push under an unreadable marker: %d, want 401", w.Code)
 	}
 }
+
+// TestRestoreHoldTellsEachTheirOwn: only an administrator reads what an operator has to do.
+func TestRestoreHoldTellsEachTheirOwn(t *testing.T) {
+	s := newNativeRuntimeServer(t)
+	directoryStatus(t, postDirectory(t, s, testSyncKey, "user.created", "everyday-create", 1, adminRuntimeUser(false)))
+	u, err := s.users.GetBySSOSubIssuer(separationIssuer, "native-runtime-one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdAuthRestore(t, s)
+	signIn := func() string {
+		w := httptest.NewRecorder()
+		if _, err := s.resolveSSOUser(w, s.ssoStore.Load(), &sso.SSOTokenClaims{Issuer: separationIssuer, Sub: "native-runtime-one", PreferredUsername: "runtime-one"}, false); err == nil || w.Code != http.StatusForbidden {
+			t.Fatal("signed in while held", w.Code, err)
+		}
+		return strings.TrimSpace(w.Body.String())
+	}
+	if got := signIn(); got != "Mail is being restored. Please try again later." {
+		t.Error(got)
+	}
+	if _, err := s.users.SetRole(u.ID, users.RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	if got := signIn(); !strings.Contains(got, "Preserve the restore hold") {
+		t.Error(got)
+	}
+}

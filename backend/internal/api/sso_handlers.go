@@ -1007,7 +1007,7 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 		case errors.Is(standing, errAccountInactive):
 			return user, standing
 		case errors.Is(standing, sso.ErrNativeRestoreHold):
-			http.Error(w, "Native account recovery is held; contact your administrator. Preserve the restore hold and storage.", http.StatusForbidden)
+			s.writeRestoreHeld(w, user)
 			return users.User{}, standing
 		case errors.Is(standing, errLinkRevoked):
 			// The account still knows this subject — that is how directory sync
