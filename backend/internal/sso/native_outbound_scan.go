@@ -18,9 +18,10 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
-// FilePolicy is what a sender may attach: the install's own established
-// domains, and whether the account is still in its no-files warm-up.
-func FilePolicy(store *NativeDomainStore) (local []string, warmup bool, err error) {
+// FilePolicy is what a sender may attach: the install's own established domains, and
+// whether org is still in its no-files warm-up (FilesWarmup). orgs is the sender's
+// tenancy.Gate. ErrPending means that nobody can tell now: send nothing, refuse nothing.
+func FilePolicy(ctx context.Context, store *NativeDomainStore, orgs any, org string) (local []string, warmup bool, err error) {
 	if store == nil {
 		return nil, false, outboundscan.ErrPending
 	}
@@ -34,10 +35,25 @@ func FilePolicy(store *NativeDomainStore) (local []string, warmup bool, err erro
 			local = append(local, domain)
 		}
 	}
-	// ponytail: KyPost has no first-payment signal yet, so every hosted account
-	// is treated as before its first payment. Replace with the paid-send ramp
-	// (warm-up until 7 days after first payment) when that feed lands.
-	return local, config.HostedBuild, nil
+	allowed := false
+	if gate, ok := orgs.(interface {
+		FilesAllowed(ctx context.Context, org string) (bool, error)
+	}); ok && org != "" {
+		if allowed, err = gate.FilesAllowed(ctx, org); err != nil {
+			return nil, true, outboundscan.ErrPending
+		}
+	}
+	return local, FilesWarmup(org, allowed), nil
+}
+
+// FilesWarmup reports whether a sender of org may send no file to anybody: until 7 days after
+// the organisation's first payment (tenancy.Org.FilesAllowed). An account without one is a
+// self-hosted server's, which has no such time; in the hosted build it never may.
+func FilesWarmup(org string, allowed bool) bool {
+	if org == "" {
+		return config.HostedBuild
+	}
+	return !allowed
 }
 
 // FilePolicySnapshotPaths lists the config-root documents needed to evaluate
@@ -49,18 +65,18 @@ var FilePolicySnapshotPaths = []string{
 	NativeDomainsFile,
 }
 
-// FilePolicyFromSnapshot evaluates FilePolicy from a pre-read consistent
+// FilePolicyFromSnapshot evaluates FilePolicy's domains from a pre-read consistent
 // snapshot of FilePolicySnapshotPaths plus whether NativeAuthorityFile exists.
 // It applies the exact same v3/tombstone format checks and domain decoding as
 // FilePolicy(store).
-func FilePolicyFromSnapshot(docs map[string][]byte, authorityPresent bool) (local []string, warmup bool, err error) {
+func FilePolicyFromSnapshot(docs map[string][]byte, authorityPresent bool) (local []string, err error) {
 	tombstone := false
 	if raw, ok := docs[legacyNativeDomainFile]; ok {
 		var doc map[string]any
 		if json.Unmarshal(raw, &doc) == nil && len(doc) == 1 && doc["migratedTo"] == NativeDomainsFile {
 			tombstone = true
 		} else {
-			return nil, false, outboundscan.ErrPending
+			return nil, outboundscan.ErrPending
 		}
 	}
 	classifyStub := func(name string, want map[string]any) int {
@@ -85,22 +101,22 @@ func FilePolicyFromSnapshot(docs map[string][]byte, authorityPresent bool) (loca
 	case !authorityPresent && l == fileAbsent && p == fileAbsent:
 		format = authorityFresh
 	case authorityPresent || l == fileStub || p == fileStub:
-		return nil, false, outboundscan.ErrPending
+		return nil, outboundscan.ErrPending
 	}
 	if format == authorityV2 {
-		return nil, false, outboundscan.ErrPending
+		return nil, outboundscan.ErrPending
 	}
 	if tombstone {
 		if _, ok := docs[NativeDomainsFile]; !ok {
-			return nil, false, outboundscan.ErrPending
+			return nil, outboundscan.ErrPending
 		}
 		if _, ok := docs[nativeProvisioningFile]; !ok {
-			return nil, false, outboundscan.ErrPending
+			return nil, outboundscan.ErrPending
 		}
 	}
 	domains, err := decodeNativeDomainSetBytes(docs[NativeDomainsFile])
 	if err != nil {
-		return nil, false, outboundscan.ErrPending
+		return nil, outboundscan.ErrPending
 	}
 	local = []string{}
 	for domain, d := range domains.Domains {
@@ -108,7 +124,7 @@ func FilePolicyFromSnapshot(docs map[string][]byte, authorityPresent bool) (loca
 			local = append(local, domain)
 		}
 	}
-	return local, config.HostedBuild, nil
+	return local, nil
 }
 
 // CheckSafety checks a whole message before scheduling or queue admission,
@@ -147,7 +163,12 @@ func (s NativeOutbound) checkSafety(ctx context.Context, mailboxID, id string, j
 	if err := s.payGate(ctx, u.OrgID, recipients, retry); err != nil {
 		return err
 	}
-	local, warmup, err := FilePolicy(s.Domains)
+	// Stored mail of an organisation that isn't served waits, as withAuthority has it: judged
+	// now, a file would be refused for good.
+	if retry && u.OrgID != "" && s.Orgs != nil && s.Orgs.Serve(ctx, u.OrgID) != nil {
+		return ErrNativeOutboundHeld
+	}
+	local, warmup, err := FilePolicy(ctx, s.Domains, s.Orgs, u.OrgID)
 	if err != nil {
 		return err
 	}

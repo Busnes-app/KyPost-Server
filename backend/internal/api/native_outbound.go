@@ -301,7 +301,7 @@ func (s *Server) handleNativeOutboxStatus(w http.ResponseWriter, r *http.Request
 }
 
 // filesRefused applies the links-only file rule to recipients the server can see.
-func (s *Server) filesRefused(recipients []string) error {
+func (s *Server) filesRefused(ctx context.Context, org string, recipients []string) error {
 	c, err := config.OutboundScanning()
 	if err != nil {
 		return outboundscan.ErrPending
@@ -309,7 +309,7 @@ func (s *Server) filesRefused(recipients []string) error {
 	if !c.Enabled {
 		return nil
 	}
-	local, warmup, err := sso.FilePolicy(s.nativeDomains)
+	local, warmup, err := sso.FilePolicy(ctx, s.nativeDomains, s.orgGate(), org)
 	if err != nil {
 		return err
 	}

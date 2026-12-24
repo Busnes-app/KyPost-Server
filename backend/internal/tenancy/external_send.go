@@ -49,6 +49,35 @@ func (o Org) ExternalAllowed(now time.Time) (allowed, ramp bool) {
 	}
 }
 
+// FilesAllowed reports whether o's members may send files: from ExternalRamp after the first
+// payment, as the terms say. No payment date, an organisation that isn't served and a cache
+// too old to tell mean no.
+func (o Org) FilesAllowed(now time.Time) bool {
+	allowed, ramp := o.ExternalAllowed(now)
+	return allowed && !ramp
+}
+
+// FilesAllowed is Org.FilesAllowed for org now. An error means that nobody can tell.
+func (g *Gate) FilesAllowed(ctx context.Context, org string) (bool, error) {
+	o, err := g.ServedOrg(ctx, org)
+	if errors.Is(err, ErrNotServed) {
+		return false, nil
+	}
+	now := time.Now
+	if g.Now != nil {
+		now = g.Now
+	}
+	return err == nil && o.FilesAllowed(now()), err
+}
+
+// SetExternal fills o.External from a row read outside LookupOrg: columns revision,
+// external_send_revision, external_send and external_send_since.
+func (o *Org) SetExternal(revision, externalRevision int64, state string, since int64) {
+	if revision == externalRevision {
+		o.External.State, o.External.Since = state, since
+	}
+}
+
 // Ceiling is the plan's outside allowance, conservatively defaulted and
 // bounded independently of the Krotri allowance and editable quotas.
 func (e ExternalSend) Ceiling(ramp bool) config.SendQuota {

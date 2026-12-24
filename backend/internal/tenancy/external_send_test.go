@@ -142,3 +142,36 @@ func TestExternalDomainExemptionsExpire(t *testing.T) {
 		t.Fatal(listed, err)
 	}
 }
+
+// Files are allowed from exactly seven days after the first payment, whichever state the feed
+// names, and never without a date, for an organisation that isn't served or from an old cache.
+func TestFilesAllowed(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	paid := func(age time.Duration, state string) Org {
+		return Org{Known: true, Status: suitedir.OrgActive, Enabled: true, PolledAt: now, External: ExternalSend{State: state, Since: now.Add(-age).Unix()}}
+	}
+	with := func(o Org, change func(*Org)) Org { change(&o); return o }
+	for name, tc := range map[string]struct {
+		org  Org
+		want bool
+	}{
+		"seven days, ramp":         {paid(ExternalRamp, "ramp"), true},
+		"seven days, plan":         {paid(ExternalRamp, "plan"), true},
+		"a second before, ramp":    {paid(ExternalRamp-time.Second, "ramp"), false},
+		"a second before, plan":    {paid(ExternalRamp-time.Second, "plan"), false},
+		"no state":                 {paid(2*ExternalRamp, ""), false},
+		"unknown state":            {paid(2*ExternalRamp, "blocked"), false},
+		"no date":                  {with(paid(0, "plan"), func(o *Org) { o.External.Since = 0 }), false},
+		"paid tomorrow":            {paid(-24*time.Hour, "plan"), false},
+		"suspended":                {with(paid(2*ExternalRamp, "plan"), func(o *Org) { o.Status = suitedir.OrgSuspended }), false},
+		"switched off":             {with(paid(2*ExternalRamp, "plan"), func(o *Org) { o.Enabled = false }), false},
+		"the cache is too old":     {with(paid(2*ExternalRamp, "plan"), func(o *Org) { o.PolledAt = now.Add(-StaleAfter - time.Second) }), false},
+		"an organisation unknown":  {Org{}, false},
+		"payment of an older feed": {with(paid(0, ""), func(o *Org) { o.External = ExternalSend{}; o.SetExternal(5, 4, "plan", 1) }), false},
+		"payment of this feed":     {with(paid(0, ""), func(o *Org) { o.External = ExternalSend{}; o.SetExternal(5, 5, "plan", 1) }), true},
+	} {
+		if got := tc.org.FilesAllowed(now); got != tc.want {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+}

@@ -1217,7 +1217,10 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		if meSnap != nil && meSnap.hasFilePolicy {
 			local, warmup, fpErr = meSnap.localDomains, meSnap.outboundWarmup, meSnap.filePolicyErr
 		} else {
-			local, warmup, fpErr = sso.FilePolicy(s.nativeDomains)
+			local, warmup, fpErr = sso.FilePolicy(r.Context(), s.nativeDomains, s.orgGate(), u.OrgID)
+		}
+		if fpErr != nil && s.multiTenant() {
+			local, warmup, fpErr = []string{}, true, nil // without a rule the page would allow files
 		}
 		if fpErr == nil {
 			me["outboundFiles"] = map[string]any{"localDomains": local, "allowed": !warmup}

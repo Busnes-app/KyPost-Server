@@ -803,7 +803,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 	}
 	// Links only: refused before the server could encrypt files out of sight.
 	if native && len(req.Attachments) > 0 {
-		if err := s.filesRefused(recipients); err != nil {
+		if err := s.filesRefused(r.Context(), ac.OrgID, recipients); err != nil {
 			writeSafetyRefusal(w, err)
 			return
 		}
