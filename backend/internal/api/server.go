@@ -133,7 +133,7 @@ type Server struct {
 	pendingDevices map[string]*pendingDevice
 	// Test seams, nil in production. handleNativeSignOn: BeforeAdmit before it
 	// takes the directory lock, AfterAdmit after the fence read, BeforeIssue
-	// before pairingMu. ssoCallbackAfterResolve: after resolveSSOUser.
+	// before the pairing lock. ssoCallbackAfterResolve: after resolveSSOUser.
 	nativeSignOnBeforeAdmit func()
 	nativeSignOnAfterAdmit  func()
 	// pushStoredHook runs after a browser push subscription is stored, before its session is
@@ -143,6 +143,9 @@ type Server struct {
 	// its "record".
 	agentTokenHook                    func(point string)
 	nativeSignOnBeforeIssue           func()
+	pairingBeforeIssue                func() // before a proof is checked again for a pairing token
+	stampAfterSubscriber              func() // in stampProof, after its first read
+	sessionBeforeCheck                func() // in mintSession, after the write
 	ssoCallbackAfterResolve           func()
 	ssoCallbackBeforeProvisionUpgrade func()
 	// nativeApproveBeforePersist runs between a device approval's subscriber check and

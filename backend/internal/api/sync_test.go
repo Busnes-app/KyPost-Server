@@ -215,6 +215,7 @@ func TestDirectoryDisableRevokesSessionsAndFencesLogin(t *testing.T) {
 	if u, _ := srv.users.Get(alice.ID); !u.Active {
 		t.Fatal("rehire did not reactivate the account")
 	}
+	afterFence() // a sign-in begun right after a revocation is asked to begin again
 	ssoSignIn(t, srv, idp, "alice", "sid-a3")
 }
 
@@ -275,6 +276,7 @@ func TestDirectoryRoleChangeEndsSessionsAndStaleTokens(t *testing.T) {
 	if rec := runSSOFlow(t, srv, idp, nil, false); rec.Code != http.StatusForbidden || sessionCookieFrom(rec) != nil {
 		t.Fatalf("login with a token issued before the role change: status = %d, want 403", rec.Code)
 	}
+	afterFence() // a sign-in begun right after a revocation is asked to begin again
 	ssoSignIn(t, srv, idp, "alice", "sid-a3")
 }
 

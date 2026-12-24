@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"sync"
 	"time"
@@ -69,7 +70,11 @@ type Challenge struct {
 	// Fence is the caller's session-revocation fence for the sign-in that
 	// created the challenge (0: none). Finishing mints the session with it,
 	// so a revocation after that sign-in read the credential still wins.
-	Fence        uint64
+	// Only a replica of an older version reads it; Proof holds more.
+	Fence uint64
+	// Proof is what the caller knew of the account before it checked the password, in the
+	// caller's own encoding. The session is refused when that has changed.
+	Proof        json.RawMessage `json:",omitempty"`
 	CreatedAt    time.Time
 	ExpiresAt    time.Time
 	TOTPAttempts int
@@ -171,11 +176,11 @@ func (s *Store) Len() int {
 // Create mints a new challenge for userID with a fresh random ID and a fresh
 // random FinishSecret.
 func (s *Store) Create(userID string) (Challenge, error) {
-	return s.CreateFenced(userID, 0)
+	return s.CreateProven(userID, 0, nil)
 }
 
-// CreateFenced is Create with the sign-in's revocation fence (see Challenge.Fence).
-func (s *Store) CreateFenced(userID string, fence uint64) (Challenge, error) {
+// CreateProven is Create with what the sign-in rests on (see Challenge.Fence and Proof).
+func (s *Store) CreateProven(userID string, fence uint64, proof json.RawMessage) (Challenge, error) {
 	idBytes := make([]byte, 24)
 	if _, err := rand.Read(idBytes); err != nil {
 		return Challenge{}, err
@@ -193,6 +198,7 @@ func (s *Store) CreateFenced(userID string, fence uint64) (Challenge, error) {
 		ID:           hex.EncodeToString(idBytes),
 		UserID:       userID,
 		Fence:        fence,
+		Proof:        proof,
 		CreatedAt:    now,
 		ExpiresAt:    now.Add(challengeTTL),
 		MatchDigits:  matchDigits,

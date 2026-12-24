@@ -293,7 +293,7 @@ func TestPhonePairedWhileAPurgeBegins(t *testing.T) {
 					return nil
 				}
 				rec := httptest.NewRecorder()
-				if _, _, ok := pairing.persistNativeDevice(rec, httptest.NewRequest(http.MethodPost, "/x", nil), store, id, dev("late"), nil); ok || rec.Code != http.StatusUnauthorized {
+				if _, _, ok := pairing.persistNativeDevice(rec, httptest.NewRequest(http.MethodPost, "/x", nil), store, id, store.SubscriberID(), dev("late"), nil); ok || rec.Code != http.StatusUnauthorized {
 					t.Errorf("late pairing: %v %d", ok, rec.Code)
 				}
 				return nil

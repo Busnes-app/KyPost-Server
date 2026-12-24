@@ -67,6 +67,10 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	if _, err := srv.users.SetPassword(ctx, b.ID, "a password from the backup", false, nil); err != nil {
 		t.Fatal(err)
 	}
+	// Ended once before the backup, and used again since.
+	if err := srv.revokeUserDevices(ctx, b.ID, credentialsChanged); err != nil {
+		t.Fatal(err)
+	}
 	mintSessionForTest(srv, b.ID)
 	seedDevice(px.orgFixture, b)
 	seedOrgAgentToken(px.orgFixture, b)
