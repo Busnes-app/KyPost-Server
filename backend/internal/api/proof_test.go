@@ -116,7 +116,7 @@ func TestApprovalWaitsForARevocation(t *testing.T) {
 	const password = "proof-testpassword-1"
 	revocations := map[string]func(s *Server, u users.User) error{
 		"only the stamp":       func(s *Server, u users.User) error { return s.revokeUserSessions(u.ID, "session-token-"+u.ID) },
-		"only the ID rotation": func(s *Server, u users.User) error { return s.revokeUserDevices(u.ID, credentialsChanged) },
+		"only the ID rotation": func(s *Server, u users.User) error { return s.revokeUserDevices(t.Context(), u.ID, credentialsChanged) },
 	}
 	for name, revoke := range revocations {
 		for _, way := range []string{"page", "password"} {
@@ -170,7 +170,7 @@ func TestDeviceWrittenDuringARevocationIsTakenBack(t *testing.T) {
 	_, waiting := webPairAndRegister(t, s, u.ID, "phone")
 	stampSessionStepUp(s, u.ID, time.Now())
 	s.nativeApproveBeforePersist = func() {
-		if err := s.revokeUserDevices(u.ID, credentialsChanged); err != nil {
+		if err := s.revokeUserDevices(t.Context(), u.ID, credentialsChanged); err != nil {
 			t.Error(err)
 		}
 	}
@@ -372,7 +372,7 @@ func TestKySignOnConfirmationEndsWithARevocation(t *testing.T) {
 	}
 	second, _ := ask(s, "")
 	s.editStepUp(second, verified)
-	if err := s.revokeUserDevices(u.ID, credentialsChanged); err != nil { // the part an older confirmation would survive
+	if err := s.revokeUserDevices(t.Context(), u.ID, credentialsChanged); err != nil { // the part an older confirmation would survive
 		t.Fatal(err)
 	}
 	third, code := ask(next, second)

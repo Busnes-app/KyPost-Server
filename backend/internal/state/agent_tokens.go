@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 )
 
@@ -159,9 +160,13 @@ func (s *Store) oneAgentToken(res sql.Result, err error) error {
 	return ErrAgentTokenNotFound
 }
 
-// DeleteUserAgentTokens revokes every token userID holds.
-func (s *Store) DeleteUserAgentTokens(ctx context.Context, userID string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM agent_tokens WHERE user_id=?`, userID)
+// DeleteUserAgentTokens revokes every token the users hold.
+func (s *Store) DeleteUserAgentTokens(ctx context.Context, userIDs ...string) error {
+	ids, err := json.Marshal(userIDs)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `DELETE FROM agent_tokens WHERE user_id IN (SELECT value FROM `+eachID()+`)`, string(ids))
 	return err
 }
 

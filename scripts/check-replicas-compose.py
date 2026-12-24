@@ -103,6 +103,9 @@ assert table, "no proxy-timeout table in docs/RUNNING.md"
 rules = {}
 for minutes, prefixes in re.findall(r"set-timeout server (\d+)m if \{ path_beg ([^}]+)\}", cfg):
     for prefix in prefixes.split():
+        # HAProxy applies every rule that matches, so the last one counts.
+        hidden = [p for p, m in rules.items() if p.startswith(prefix) and m != minutes]
+        assert not hidden, f"haproxy: the {minutes} min rule for {prefix} comes after {hidden} and replaces it"
         rules[prefix] = minutes
 # A docs route with "*" (one path segment) is a path_reg rule.
 for minutes, pattern in re.findall(r"set-timeout server (\d+)m if \{ path_reg \^([^ ]+)\$ \}", cfg):
