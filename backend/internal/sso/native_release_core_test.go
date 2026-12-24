@@ -105,7 +105,7 @@ func releaseEvidence(subjects []string) []nativeRecoverySubject {
 	var out []nativeRecoverySubject
 	for _, sub := range subjects {
 		revision := max(map[string]int64{"gone": 2}[sub], 1)
-		profile := fmt.Sprintf(`{"id":%q,"externalId":%q,"active":false,"roles":[]}`, sub, sub)
+		profile := fmt.Sprintf(`{"id":%q,"externalId":%q,"userName":"un\u200busable","active":false,"roles":[]}`, sub, sub)
 		switch sub {
 		case "two", "demoted-sub":
 			profile = fmt.Sprintf(`{"id":%q,"externalId":%q,"userName":%q,"active":true,"roles":[]}`, sub, sub, sub)

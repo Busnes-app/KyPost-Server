@@ -202,6 +202,7 @@ func (s *LifecycleStore) PlanNativeRestoreReleaseHeld(root string, settings SSOS
 		if json.Unmarshal(sub.Profile, &profile) != nil {
 			return nil, ErrNativeRecovery
 		}
+		profile.DropUnusable()
 		revision := *sub.Revision
 		p.floors[sub.ID] = NativeReleaseFloor{Revision: revision, Active: *profile.Active}
 		if *profile.Active {

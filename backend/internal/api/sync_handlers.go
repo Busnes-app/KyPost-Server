@@ -243,6 +243,7 @@ func (s *Server) receiveDirectoryEvent(w http.ResponseWriter, r *http.Request, b
 		http.Error(w, "invalid SCIM User", http.StatusBadRequest)
 		return
 	}
+	u.DropUnusable()
 	// user.erased (multi-tenant only) is a removal that also deletes the member's data
 	// (tenancy design, Delete everything): applied as user.deleted, then purged.
 	erased := s.multiTenant() && event.Type == "user.erased"
