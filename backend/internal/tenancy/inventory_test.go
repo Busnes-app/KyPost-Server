@@ -126,7 +126,7 @@ var fileClass = map[string]string{
 	"pickup": derived, "imports": derived, "contact-photos": derived,
 	// Whole-install recovery, backups and process coordination.
 	"native-restore-hold.json": platform, "native-restore-qualification.json": platform,
-	"native-restore-released.json": platform, "mfa-clear-all.done": platform, "mfa-clear-all.progress": platform,
+	"native-restore-released.json": platform, "native-recovery-run.json": platform, "native-recovery-progress.json": platform, "native-recovery-part-*.json": platform, "mfa-clear-all.done": platform, "mfa-clear-all.progress": platform,
 	"backups": platform, "mail-bulk.json": platform, "backup-operation.lock": platform,
 	"replica-volume.id": platform, "server-instance.lock": platform,
 	"recovery.pub": platform, "recovery-pin.generation": platform,

@@ -262,8 +262,8 @@ func releaseP3(t *testing.T, data string) (sso.NativeRestoreReleaseCheck, error)
 		t.Fatal(err)
 	}
 	life := sso.NewLifecycleStore(filepath.Join(data, "config"))
-	_, qualErr := life.CheckNativeRestoreQualification(filepath.Join(data, "state"))
-	st := life.NativeRestoreReleaseStatus(filepath.Join(data, "state"), t.TempDir(), sso.NewStore(filepath.Join(data, "config")).Load(), make([]byte, 32), doc.Users, time.Now().UTC())
+	_, qualErr := life.CheckNativeRestoreQualification(t.Context(), filepath.Join(data, "state"))
+	st := life.NativeRestoreReleaseStatus(t.Context(), filepath.Join(data, "state"), t.TempDir(), sso.NewStore(filepath.Join(data, "config")).Load(), make([]byte, 32), doc.Users, time.Now().UTC())
 	for _, c := range st.Preconditions {
 		if c.ID == "P3" {
 			return c, qualErr

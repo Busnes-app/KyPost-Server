@@ -1,9 +1,11 @@
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ComposeWindow } from "./ComposeWindow";
 import type { Compose } from "../hooks/useCompose";
 import { AuthContext } from "../auth";
+import type { RecipientFieldState, RecipientToken } from "../lib/recipients";
 
 afterEach(cleanup);
 
@@ -101,5 +103,42 @@ describe("ComposeWindow New meeting", () => {
     await userEvent.click(screen.getByRole("button", { name: "Turn off Encrypt" }));
     expect(turnOffComposeEncrypt).toHaveBeenCalledTimes(1);
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Save Draft" }));
+  });
+});
+
+describe("ComposeWindow recipients", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each(["To", "Cc", "Bcc"] as const)("%s adds the address typed, not a contact that contains it", async (label) => {
+    HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => new Response(JSON.stringify(
+      String(input).startsWith("/api/contacts/search") ? { contacts: [{ uid: "c", fn: "Joann", emails: [{ value: "joann@x.test" }] }] } : { people: [] }
+    ), { headers: { "Content-Type": "application/json" } }));
+    const empty: RecipientFieldState = { tokens: [], draft: "" };
+    let now: Record<string, RecipientFieldState> = {};
+    function Window() {
+      const [to, setTo] = useState(empty);
+      const [cc, setCc] = useState(empty);
+      const [bcc, setBcc] = useState(empty);
+      const set = { to: setTo, cc: setCc, bcc: setBcc };
+      now = { To: to, Cc: cc, Bcc: bcc };
+      return <ComposeWindow mailboxes={[]} compose={fake({
+        composeBillingURL: "", composeEncryptBlocked: "", composeCloseBlocked: "", composeError: "", composeHolds: [],
+        composeOpen: true, composeSending: false, composeSavingDraft: false, composeFromChoices: [], sendAsOptions: [],
+        composeTo: to, composeCc: cc, composeBcc: bcc, setComposeTo: setTo, setComposeCc: setCc, setComposeBcc: setBcc,
+        addTokenToField: (field: keyof typeof set, token: RecipientToken) => set[field]((prev) => ({ tokens: [...prev.tokens, token], draft: "" })),
+        composeSubject: "", composeAttachments: [], composeRecipientTiers: {},
+        drive: { driveStatus: { available: false }, driveOffer: [], driveUploads: [], driveOutside: null }
+      })} />;
+    }
+    const user = userEvent.setup();
+    render(<Window />);
+    const box = screen.getByRole("combobox", { name: `${label} recipients`, hidden: true });
+    await user.type(box, "ann@x.test");
+    await screen.findByRole("option", { name: /Joann/, hidden: true });
+    expect(box.getAttribute("aria-activedescendant")).toBeNull();
+    await user.tab();
+    expect(now[label].tokens).toEqual([{ email: "ann@x.test", isCustom: true }]);
+    expect(Object.entries(now).filter(([field]) => field !== label).flatMap(([, state]) => state.tokens)).toEqual([]);
   });
 });

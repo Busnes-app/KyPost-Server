@@ -709,7 +709,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 	s.sesVerifier, _ = config.SESVerifier()
 	s.androidAssetLinks, _ = config.AndroidAssetLinks()
 	s.appleAppSite, _ = config.AppleAppSiteAssociation()
-	s.ssoLifecycle.Purged = s.mailboxPurged
+	s.ssoLifecycle.Purged = s.purgedMailboxes
 	if globalStore != nil {
 		bc, err := config.LoadBackupConfig()
 		if err != nil {
@@ -852,7 +852,9 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/kymessage", s.withPlatformAdmin(s.handleAdminKyMessage))
 	mux.HandleFunc("GET /api/admin/native-recovery/status", s.withPlatformAdmin(s.handleNativeRecoveryStatus))
 	mux.HandleFunc("POST /api/admin/native-recovery/repair", s.withPlatformAdmin(withActionDigest(s.handleNativeRecoveryRepair)))
-	mux.HandleFunc("POST /api/admin/native-recovery/release", s.withPlatformAdmin(withActionDigest(s.handleNativeRecoveryRelease)))
+	mux.HandleFunc("POST /api/admin/native-recovery/release", s.withPlatformAdmin(withActionDigestLimit(maxNativeRecoveryUploadBytes, s.handleNativeRecoveryRelease)))
+	mux.HandleFunc("POST /api/admin/native-recovery/part", s.withPlatformAdmin(s.handleNativeRecoveryPart))
+	mux.HandleFunc("POST /api/admin/native-recovery/confirm", s.withPlatformAdmin(withActionDigestLimit(maxNativeRecoveryConfirmBytes, s.handleNativeRecoveryConfirm)))
 	mux.HandleFunc("POST /api/admin/native-recovery/challenge", s.withPlatformAdmin(withActionDigest(s.handleNativeRecoveryChallenge)))
 	mux.HandleFunc("POST /api/admin/native-recovery/evidence", s.withPlatformAdmin(withActionDigestLimit(maxNativeRecoveryUploadBytes, s.handleNativeRecoveryEvidence)))
 	mux.HandleFunc("GET /api/admin/mail-domain", s.withPlatformAdmin(s.handleNativeMailDomain))
