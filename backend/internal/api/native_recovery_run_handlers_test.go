@@ -574,10 +574,17 @@ func TestRecoveryRunAtScale(t *testing.T) {
 	c := newRecoveryCell(t, func(px *purgeFixture) {
 		each(people, func(i int) {
 			sub := name(i)
-			if w := postDirectory(t, px.srv, testSyncKey, "user.updated", "seed-"+sub, 1, orgUser(sub, orgA, i < mailboxes)); w.Code != 200 {
+			w := postDirectory(t, px.srv, testSyncKey, "user.updated", "seed-"+sub, 1, orgUser(sub, orgA, i < mailboxes))
+			for try := 0; w.Code == http.StatusServiceUnavailable && try < 5; try++ { // as KyIdentity
+				w = postDirectory(t, px.srv, testSyncKey, "user.updated", "seed-"+sub, 1, orgUser(sub, orgA, i < mailboxes))
+			}
+			if w.Code != 200 {
 				t.Error(sub, w.Code, w.Body)
 			}
 		})
+		if t.Failed() {
+			t.FailNow()
+		}
 		step("seed: directory", people)
 		each(mailboxes, func(i int) {
 			var err error
