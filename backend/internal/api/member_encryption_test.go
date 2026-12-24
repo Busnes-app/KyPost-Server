@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -815,6 +816,49 @@ func TestReportOnlyCounts(t *testing.T) {
 	}
 	if err := fx.srv.recipientKeysHealth(t.Context()); err != nil {
 		t.Errorf("a slow reading is reported as a fault: %v", err)
+	}
+	// Given up at any reading, it starts no other: not every one can be stopped.
+	deliveries := []mailbox.OutboundDelivery{delivery(fx.sealed(b, bUser.PGPPublicKeyV6), b)}
+	for _, last := range []string{"ledger", "settings", "account", "members"} {
+		ctx, cancel := context.WithCancel(t.Context())
+		var after []string
+		keyReadHook = func(what string) {
+			if ctx.Err() != nil {
+				after = append(after, what)
+			}
+			if what == last {
+				cancel()
+			}
+		}
+		_, _, err := fx.srv.memberEncryption(ctx, "", deliveries)
+		if keyReadHook = nil; !errors.Is(err, context.Canceled) || last == "settings" && len(after) > 0 {
+			t.Errorf("given up at %s: %v, then read %v", last, err, after)
+		}
+		cancel()
+	}
+}
+
+// Mail whose sender may no longer send it ends without a word, whatever the rule says of it.
+func TestStaleMailIsNotReturned(t *testing.T) {
+	for why, stale := range map[string]func(*ruleFixture){
+		"a new password": func(fx *ruleFixture) {
+			must1(fx.srv.users.SetPassword(fx.t.Context(), fx.a.ID, "another long pass phrase 7", false, nil))
+		},
+		"a deactivated person": func(fx *ruleFixture) { must1(fx.srv.users.Deactivate(fx.a.ID)) },
+	} {
+		t.Run(why, func(t *testing.T) {
+			fx := newRuleFixture(t)
+			b, _ := fx.equip(fx.b)
+			t.Setenv(config.InternalEncryptionEnv, "report")
+			id := fx.queue(fx.head(b, "stale")+"\r\nbody\r\n", delivery(fx.readable(b), b))
+			t.Setenv(config.InternalEncryptionEnv, "enforce")
+			stale(fx)
+			_ = fx.srv.nativeOutbound().Recover(t.Context(), fx.a.ID, id)
+			told := append(must1(fx.box.List(t.Context(), "INBOX", 0, 1)), must1(fx.box.List(t.Context(), "Drafts", 0, 1))...)
+			if got := fx.states(id); got != "quarantined" || len(told) != 0 {
+				t.Errorf("%s, told %v", got, told)
+			}
+		})
 	}
 }
 

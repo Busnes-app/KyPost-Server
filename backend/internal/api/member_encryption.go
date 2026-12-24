@@ -208,7 +208,7 @@ func (s *Server) memberEncryption(ctx context.Context, asker string, deliveries 
 			return nil
 		}
 		best, err := s.accountKey(*u, true)
-		if err != nil {
+		if err = errors.Join(err, ctx.Err()); err != nil { // it reads the devices, as the next one does
 			return err
 		}
 		v4, err := s.accountKey(*u, false)
