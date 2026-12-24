@@ -65,9 +65,9 @@ type NativeRecoveryPartRequest struct {
 // recoverySetSHA256 is the hash of the whole set, ascending by byte.
 func recoverySetSHA256(subjects []string) string {
 	h := sha256.New()
-	io.WriteString(h, "kypost-recovery-set/1\n")
+	h.Write([]byte("kypost-recovery-set/1\n"))
 	for _, id := range subjects {
-		io.WriteString(h, id+"\n")
+		h.Write([]byte(id + "\n"))
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
