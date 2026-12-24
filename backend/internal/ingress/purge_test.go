@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -136,5 +137,68 @@ func TestPurgeMailboxesInParts(t *testing.T) {
 	}
 	if n, err := s.PurgeLeft(ctx, mailboxes[:len(mailboxes)-1], func(string) bool { return false }); err != nil || n != 0 {
 		t.Errorf("%d rows left, %v", n, err)
+	}
+}
+
+// The clean-up changes tombstones only. A delivery still open while its pages go by, already
+// received or between its recipients and its data, keeps every recipient and every byte,
+// even one that also names an address of the purge.
+func TestScrubLeavesOpenDeliveriesWhole(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(filepath.Join(t.TempDir(), "receiving"), ReceivingLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, m := range []string{"gone", "kept"} {
+		if err := s.SetRoute(ctx, proofRoute(m+"@example.test", m, 1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bind := func(id string) {
+		t.Helper()
+		for _, m := range []string{"gone", "kept"} {
+			if err := s.Bind(ctx, "gw", id, "sender@outside.test", m+"@example.test"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	accept := func(id string) {
+		t.Helper()
+		if err := s.Accept(ctx, "gw", id, "sender@outside.test", strings.NewReader("Subject: "+id+"\r\n\r\nbody\r\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bind("finished")
+	accept("finished")
+	if _, err := s.Discard(ctx, "gw", "finished"); err != nil {
+		t.Fatal(err)
+	}
+	bind("received")
+	accept("received")
+	before, err := s.Get(ctx, "gw", "received")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meanwhile := false
+	if err := s.ScrubArchived(ctx, func(a string) bool {
+		if !meanwhile {
+			meanwhile = true
+			bind("receiving")
+		}
+		return a == "gone@example.test"
+	}); err != nil || !meanwhile {
+		t.Fatal(meanwhile, err)
+	}
+	accept("receiving")
+	if after, err := s.Get(ctx, "gw", "received"); err != nil || !reflect.DeepEqual(after, before) || len(after.Bindings) != 2 {
+		t.Fatalf("received before the clean-up: %+v, want %+v, %v", after, before, err)
+	}
+	if d, err := s.Get(ctx, "gw", "receiving"); err != nil || len(d.Bindings) != 2 || !strings.Contains(string(d.Raw), "body") {
+		t.Fatalf("received during the clean-up: %+v %v", d, err)
+	}
+	var left string
+	if err := s.db.QueryRow("SELECT recipients FROM archived WHERE gateway='gw' AND id='finished'").Scan(&left); err != nil || left != "kept@example.test" {
+		t.Fatalf("the finished delivery's tombstone: %q %v", left, err)
 	}
 }
