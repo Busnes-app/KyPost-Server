@@ -169,9 +169,7 @@ func TestScrubLeavesOpenDeliveriesWhole(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	bind("finished")
-	accept("finished")
-	if _, err := s.Discard(ctx, "gw", "finished"); err != nil {
+	if _, err := s.db.Exec("INSERT INTO archived(gateway,id,sender,digest,recipients,archived_at,disposition) VALUES('gw','finished','','','gone@example.test\nkept@example.test',0,'imported')"); err != nil {
 		t.Fatal(err)
 	}
 	bind("received")
