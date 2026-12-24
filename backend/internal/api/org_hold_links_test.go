@@ -73,6 +73,7 @@ var holdRulings = map[string]string{
 	"GET /auth/sso/login":                         "starts a sign-in; the callback decides",
 	"POST /api/auth/native/oidc/start":            "starts a sign-in; the exchange decides",
 	"GET /auth/android/callback":                  "a static page",
+	"GET /auth/ios/callback":                      "a static page",
 	"GET /.well-known/assetlinks.json":            "nobody's",
 	"GET /.well-known/apple-app-site-association": "nobody's",
 	"GET /api/auth/pow-challenge":                 "nobody's",
