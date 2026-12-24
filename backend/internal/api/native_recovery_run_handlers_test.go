@@ -113,6 +113,12 @@ type recoveryCell struct {
 // before adds people while the cell is still open.
 func newRecoveryCell(t *testing.T, before ...func(*purgeFixture)) *recoveryCell {
 	t.Helper()
+	if dbbackend.Postgres() { // the release reads every store in the database, so no other test's
+		dirs := filepath.Dir(t.TempDir())
+		t.Setenv("STATE_DIR", dirs)
+		t.Setenv("CONFIG_DIR", dirs)
+		dbbackend.FreshDatabaseForTest(t)
+	}
 	px := newPurgeFixture(t)
 	for _, add := range before {
 		add(px)
@@ -318,6 +324,24 @@ func TestRecoveryRunReleasesAHostedCell(t *testing.T) {
 		return c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, resync, open)})
 	}
 	c.want(c.call("release", map[string]any{}), http.StatusConflict, "not a signed statement")
+	if dbbackend.Postgres() { // a store the release can't read is named, never passed over
+		path := filepath.Join(srv.userStateDir(c.b.ID), "state.db")
+		db := openTestStateDB(t, path)
+		if _, err := db.Exec(`ALTER TABLE native_devices RENAME TO away`); err != nil {
+			t.Fatal(err)
+		}
+		_, name, err := dbbackend.SchemaName(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.want(release(true, nil), http.StatusConflict, "can't be read", name)
+		if !releaseHeld(t, srv) {
+			t.Fatal("released past a store it could not read")
+		}
+		if _, err := db.Exec(`ALTER TABLE away RENAME TO native_devices`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	c.want(release(false, nil), http.StatusConflict, "has not queued the resync")
 	// member-new isn't in the backup, and nobody but KyIdentity knows it.
 	c.kid.people["member-new"] = orgUser("member-new", orgB, true)

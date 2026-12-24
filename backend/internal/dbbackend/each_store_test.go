@@ -58,7 +58,8 @@ func TestEachStoreReadsEveryStoreOfItsKind(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("read %v, want %v", got, want)
 	}
-	if !errors.Is(err, refused) || !strings.Contains(err.Error(), "each-07.db") || !strings.Contains(err.Error(), "each-55.db") {
+	var unread *UnreadStores
+	if !errors.Is(err, refused) || !errors.As(err, &unread) || len(unread.Paths) != 2 || !strings.HasSuffix(unread.Paths[0], "each-07.db") || !strings.HasSuffix(unread.Paths[1], "each-55.db") || !strings.Contains(err.Error(), "each-55.db") {
 		t.Errorf("the error is %v", err)
 	}
 }

@@ -539,6 +539,25 @@ func TestAppsEncryptedMailIsRecognised(t *testing.T) {
 		})
 	}
 
+	// Only a stored copy is held to a control part with nothing but its version.
+	for control, want := range map[string]bool{
+		"Version: 1": true, "version: 1\r\n\r\n \t": true,
+		"Version: 1\r\nprivate draft text": false, "private: draft text\r\nVersion: 1": false, "Version: 1\r\nVersion: 1": false,
+	} {
+		raw := []byte(strings.Replace(native, "\r\n\r\nVersion: 1", "\r\n\r\n"+control, 1))
+		if EndToEndEncrypted(raw) != want {
+			t.Errorf("control part %q: encrypted %v", control, !want)
+		}
+		c, _ := fixture(t, cleanVerdict)
+		if verdict, err := Check(context.Background(), c, one("you@outside.test", raw), []string{"local.test"}, false); err != nil || verdict != "encrypted_small" {
+			t.Errorf("outgoing with control part %q: %s %v", control, verdict, err)
+		}
+	}
+	hidden := "Content-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString([]byte("Version: 1\r\nprivate draft text"))
+	if EndToEndEncrypted([]byte(strings.Replace(native, "\r\n\r\nVersion: 1", "\r\n"+hidden, 1))) {
+		t.Error("text hidden in base64 passed")
+	}
+
 	// Anything readable around the parts, also where a MIME reader would skip it.
 	const boundary = "kypost-pgp-boundary-0a1b"
 	const first, last = "--" + boundary + "\r\nContent-Type: application/pgp-encrypted", "--" + boundary + "--"
