@@ -14,8 +14,7 @@ vi.mock("./api/client", () => ({
   putJSON: async () => ({}),
   deleteJSON: async () => ({}),
   HttpError: class HttpError extends Error {
-    status = 0;
-    body: unknown = null;
+    constructor(message: string, public status = 0, public body: unknown = null) { super(message); }
   },
   toErrorMessage: (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback),
   selectMailbox: () => {},
@@ -176,5 +175,72 @@ describe("compose signing default", () => {
     await openComposer();
     expect(signChecked()).toBe(false);
     expect(screen.getByText("Unsigned")).toBeTruthy();
+  });
+});
+
+describe("sender name on browser-built mail", () => {
+  const masked = "masked.word.1234@example.com";
+  let senderName: { name: string | null; identityName: string; effective: string; address: string };
+
+  beforeEach(() => {
+    senderName = { name: null, identityName: "Gwen Ada", effective: "Gwen Ada", address: "me@example.com" };
+    const base = getJSON.getMockImplementation()!;
+    getJSON.mockImplementation(async (url: string) => {
+      if (url === "/api/mail/sender-name") return senderName;
+      if (url === "/api/mailboxes") return { mailboxes: [{ id: "u1", kind: "primary", addresses: [{ address: "me@example.com", kind: "primary" }, { address: masked, kind: "alias" }] }] };
+      return base(url);
+    });
+  });
+
+  async function sendSigned(user: ReturnType<typeof userEvent.setup>) {
+    if (!screen.queryByLabelText("To recipients")) await user.click(await screen.findByRole("button", { name: "New email" }, { timeout: 15000 }));
+    await user.type(screen.getByLabelText("To recipients"), "a@b.test{Enter}");
+    await user.type(screen.getByPlaceholderText("Subject"), "named");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+  }
+
+  const lastEnvelope = () => buildSignedDelivery.mock.calls[buildSignedDelivery.mock.calls.length - 1][0] as { from: string; fromName?: string };
+
+  it("names only the user's own address", async () => {
+    const user = await openComposer();
+    await waitFor(() => expect(getJSON).toHaveBeenCalledWith("/api/mail/sender-name"));
+    await sendSigned(user);
+    await waitFor(() => expect(sendClientEncryptedMail).toHaveBeenCalledTimes(1));
+    expect(lastEnvelope()).toMatchObject({ from: "me@example.com", fromName: "Gwen Ada" });
+  });
+
+  it("sends a masked address bare", async () => {
+    const user = await openComposer();
+    await user.selectOptions(await screen.findByLabelText("From"), masked);
+    await waitFor(() => expect(getJSON).toHaveBeenCalledWith("/api/mail/sender-name"));
+    await sendSigned(user);
+    await waitFor(() => expect(sendClientEncryptedMail).toHaveBeenCalledTimes(1));
+    expect(lastEnvelope().from).toBe(masked);
+    expect(lastEnvelope().fromName).toBeUndefined();
+  });
+
+  it("keeps the message and uses the new name when it changed meanwhile", async () => {
+    const { HttpError } = await import("./api/client");
+    sendClientEncryptedMail.mockRejectedValueOnce(new HttpError("request failed: 409", 409, { senderNameChanged: true, senderName: "Gwen B.", address: "me@example.com" }));
+    const user = await openComposer();
+    await waitFor(() => expect(getJSON).toHaveBeenCalledWith("/api/mail/sender-name"));
+    await sendSigned(user);
+    expect(await screen.findByText(/Your name is now “Gwen B\.”/)).toBeTruthy();
+    expect(screen.getByDisplayValue("named")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(sendClientEncryptedMail).toHaveBeenCalledTimes(2));
+    expect(lastEnvelope().fromName).toBe("Gwen B.");
+  });
+
+  it("sends without a name when it now belongs to another address", async () => {
+    const { HttpError } = await import("./api/client");
+    sendClientEncryptedMail.mockRejectedValueOnce(new HttpError("request failed: 409", 409, { senderNameChanged: true, senderName: "Gwen Ada", address: "new@example.com" }));
+    const user = await openComposer();
+    await waitFor(() => expect(getJSON).toHaveBeenCalledWith("/api/mail/sender-name"));
+    await sendSigned(user);
+    await screen.findByText(/Your name is now/);
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(sendClientEncryptedMail).toHaveBeenCalledTimes(2));
+    expect(lastEnvelope().fromName).toBeUndefined();
   });
 });

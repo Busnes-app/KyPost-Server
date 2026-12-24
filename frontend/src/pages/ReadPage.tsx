@@ -20,7 +20,7 @@ import { decryptMessage, verifySignedMessage } from "../lib/pgpClient";
 import { getPGPMessagePayload } from "../api/pgp";
 import { listContacts } from "../api/contacts";
 import { privateContacts } from "../lib/contactBook";
-import { listGeneration, listHeaders, listKey, listSenderName, rememberDecrypted, useListHeaders } from "./read/listHeaders";
+import { listGeneration, listHeaders, listKey, listSenderName, protectedSenderName, rememberDecrypted, useListHeaders } from "./read/listHeaders";
 import { accountAddress, isClientProtected, needsUnlock, subscribePGPSession, type PGPSessionState } from "../lib/pgpSession";
 import { PgpUnlockDialog } from "../components/PgpUnlockDialog";
 import { apiURL, downloadFile, getBytes, getJSON, mailboxHeaders, postJSON, selectedMailboxId, toErrorMessage } from "../api/client";
@@ -104,9 +104,9 @@ function bytesToBase64(bytes: Uint8Array): string {
 const NAME_SHOWN = 80;
 const SUBJECT_SHOWN = 200;
 
-/** The reader's sender: a capped, cleaned name and the full address, or the cleaned value. */
-function readerSender(sender: string): string {
-  const name = displayText(displayName(sender), NAME_SHOWN);
+/** The reader's sender: a capped, cleaned name (the protected one first, as in the list) and the full address, or the cleaned value. */
+function readerSender(sender: string, protectedFrom?: string): string {
+  const name = displayText(protectedSenderName(sender, protectedFrom) || displayName(sender), NAME_SHOWN);
   const address = displayText(firstAddressFromText(sender), 320);
   return (name && address ? `${name} <${address}>` : displayText(sender, 400)) || "-";
 }
@@ -2444,7 +2444,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                 );
               })()}
               <div className="email-reader-facts email-reader-from">
-                <p><strong>Sender</strong><span className="email-reader-sender" dir="auto">{readerSender(selected.sender || "")}</span>
+                <p><strong>Sender</strong><span className="email-reader-sender" dir="auto">{readerSender(selected.sender || "", decrypted[decryptedKey(selected.messageId)]?.protectedHeaders?.from)}</span>
                   <ChatButton className="email-reader-chat" address={firstAddressFromText(selected.sender || "")} origin={chatOrigin} /></p>
                 <time dateTime={selected.atUtc}>{formatReaderTime(selected.atUtc)}</time>
               </div>

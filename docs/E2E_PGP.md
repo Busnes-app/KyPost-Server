@@ -155,7 +155,10 @@ sealed under the passphrase; "Key won't unlock?" re-encrypts it.
 - **Subject headers are still cleartext** outside the encrypted part, as with
   any PGP/MIME mail. The real subject travels *inside* the ciphertext as a
   protected header (`buildProtectedContent` / `pgpmail.protectContent`); what a
-  passing MTA sees is the placeholder.
+  passing MTA sees is the placeholder. The sender's name travels the same way, as
+  a protected `From: "Name" <address>`, present only when the sender has a name and
+  sends from their own address. The reader shows it only when that address is the
+  outer sender's. The server never sees a name inside encrypted mail, so it can't check it.
 - **Recipient addresses are cleartext.** SMTP needs them to route, they are in
   the send request as the envelope, and the Sent-folder listing is unusable
   without them. Nothing can be done about this within PGP.

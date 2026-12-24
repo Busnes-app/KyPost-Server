@@ -5,6 +5,7 @@ import { useEffect, useEffectEvent, useRef, useState, type ChangeEvent } from "r
 import type Quill from "quill";
 import { HttpError, isSessionChanged, mailboxHeaders, postJSON, selectedMailboxId, toErrorMessage } from "../api/client";
 import { cancelScheduled, getSendDelay } from "../api/scheduled";
+import { changedSenderName, getSenderName, type SenderName } from "../api/senderName";
 import {
   checkPGPRecipients,
   createSealedPickup,
@@ -164,6 +165,8 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
   const [composeMailbox, setComposeMailbox] = useState("");
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeFrom, setComposeFrom] = useState("");
+  // The sender name and the one address it goes beside, read when compose opens; null sends every From bare.
+  const [senderName, setSenderName] = useState<SenderName | null>(null);
   // A reply whose receiving address is unknown: the user picks From, never the primary by default.
   const [composeFromRequired, setComposeFromRequired] = useState(false);
   const [sendAsOptions, setSendAsOptions] = useState<SendAsAlias[]>([]);
@@ -418,6 +421,14 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     setComposeAttachments((current) => current.filter((_, i) => i !== index));
   }
 
+  useEffect(() => {
+    if (!composeOpen) return;
+    let live = true;
+    // Any failure sends bare, never blocks compose.
+    Promise.resolve().then(getSenderName).then((view) => { if (live) setSenderName(view ?? null); }, () => {});
+    return () => { live = false; setSenderName(null); };
+  }, [composeOpen, userId]);
+
   function loadSendAsOptions() {
     const session = holdSession.current;
     listSendAsAliases()
@@ -634,6 +645,16 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     // The account address is the primary's; an extra mailbox must name its own.
     if (composeMailbox && !composeFrom) throw new Error("Choose a From address for this mailbox.");
     return composeFrom || accountAddress();
+  }
+
+  /**
+   * The name a browser-built message may carry: only beside the address the
+   * server names (the user's own primary, on the primary mailbox), never a
+   * masked, plus or shared one. Unknown means none: a bare From always goes.
+   */
+  function clientSenderName(): string | undefined {
+    if (!senderName?.address || composeMailbox || clientSenderAddress().toLowerCase() !== senderName.address.toLowerCase()) return undefined;
+    return senderName.effective || undefined;
   }
 
   /** What the window holds now, without the signature compose inserted. */
@@ -1093,7 +1114,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     if (composeAttachments.length > 0 && attached > budget) {
       throw new Error(`Attachments too large for a signed message: ${formatBytes(attached)} attached, ${formatBytes(budget)} allowed.`);
     }
-    const envelope = { from: clientSenderAddress(), to: toList, cc: ccList, subject: composeSubject, date: sendAt };
+    const envelope = { from: clientSenderAddress(), fromName: clientSenderName(), to: toList, cc: ccList, subject: composeSubject, date: sendAt };
     const delivery = await buildSignedDelivery(envelope, "text/html; charset=UTF-8", body, recipients, composeAttachments);
     const sentCopy = await buildEncryptedSentCopy(envelope, "text/html; charset=UTF-8", body, true, composeAttachments, recipients);
     const result = await sendClientEncryptedMail({
@@ -1206,6 +1227,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
 
     const envelope = {
       from: clientSenderAddress(),
+      fromName: clientSenderName(),
       // Every copy on a hosted server names all of To and Cc, and nobody in Bcc.
       to: hosted ? toList : keyedTo,
       cc: hosted ? ccList : keyedCc,
@@ -1464,6 +1486,14 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
       }
       if (needsEncryptedDraft(e)) {
         setComposeEncryptBlocked(`This message can't be ${sendAt ? "scheduled" : "held for your send delay"} encrypted until you set up a key: a copy goes back to Drafts if it isn't sent. Nothing was sent. Your message is still here.`);
+        return;
+      }
+      const current = changedSenderName(e);
+      if (current !== undefined) {
+        // Changed in another tab or on another device while this was written.
+        // Nothing went out; the draft stays, and the next Send uses the new name.
+        setSenderName((view) => (view ? { ...view, ...current } : view));
+        setComposeError(`Not sent: your sender name or address changed while you were writing. Your name is now ${current.effective ? `“${current.effective}”` : "not shown"}. Check the message and send it again.`);
         return;
       }
       // Checked BEFORE the keyless case: a changed key must never be described

@@ -87,6 +87,18 @@ describe("a message opened from search", () => {
   });
 });
 
+describe("the sender of an opened encrypted message", () => {
+  it.each([
+    ["\"Ann Lee\" <ANN@example.com>", "Ann Lee <ann@example.com>"],
+    ["\"Your Bank\" <alerts@bank.example>", "Ann <ann@example.com>"]
+  ])("is named by a protected From %s as in the list", async (from, shown) => {
+    decryptMessage.mockResolvedValue({ ...opened, protectedHeaders: { subject: "Lunch plans", from } });
+    await openFromSearch();
+    const reader = await screen.findByRole("dialog", { name: "Lunch plans" });
+    expect(within(reader).getByText("Sender").parentElement?.querySelector(".email-reader-sender")?.textContent).toBe(shown);
+  });
+});
+
 describe("an encrypted draft opened from search", () => {
   it("opens with its own text, never as an empty one with the encrypted parts as files", async () => {
     const onOpenDraft = vi.fn();
