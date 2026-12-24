@@ -85,13 +85,13 @@ func TestPlatformMarkerMoveIsAtomicAndRevisionChecked(t *testing.T) {
 		t.Fatal(err)
 	}
 	dest := filepath.Join(root, "native-restore-released.json")
-	if err := doc.MoveTo(dest); !errors.Is(err, vol.ErrStale) {
+	if err := doc.MoveTo(t.Context(), dest); !errors.Is(err, vol.ErrStale) {
 		t.Fatal("stale move", err)
 	}
 	if _, err := doc.Read(); err != nil {
 		t.Fatal(err)
 	}
-	if err := doc.MoveTo(dest); err != nil {
+	if err := doc.MoveTo(t.Context(), dest); err != nil {
 		t.Fatal(err)
 	}
 	if exists, err := vol.Exists(filepath.Join(root, source)); err != nil || exists {
