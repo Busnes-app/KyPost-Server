@@ -11,6 +11,7 @@ import (
 	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 )
 
 // EvalInput is the message data a rule's Match tree is evaluated against.
@@ -32,6 +33,33 @@ type EvalInput struct {
 	// condition, keyed by canonical MIME name. Nil means not fetched, which
 	// makes header conditions unevaluable rather than non-matching.
 	Headers map[string][]string
+	// Encrypted mail shows a placeholder subject, no body and few headers. Conditions on what
+	// is inside are unevaluable: judged by what is outside, "not" would match all such mail.
+	Encrypted bool
+	// BodyUnread makes body conditions unevaluable: Body is empty because nobody read it.
+	BodyUnread bool
+}
+
+// hidden reports whether the message can't show what c, no group, asks for.
+func (input EvalInput) hidden(c Condition) bool {
+	switch strings.ToLower(strings.TrimSpace(c.Field)) {
+	case "body":
+		return input.Encrypted || input.BodyUnread
+	case "subject":
+		return input.Encrypted
+	case "header":
+		name := textproto.CanonicalMIMEHeaderKey(strings.TrimSpace(c.Header))
+		switch {
+		case input.Headers == nil:
+			return true
+		case !input.Encrypted || pgpmail.OuterHeader(name):
+			return false
+		case name == "Subject" || name == "Content-Type":
+			return true
+		}
+		return len(input.Headers[name]) == 0 // the sealed original may have it
+	}
+	return false
 }
 
 // Outcome is the result of evaluating a set of rules against one message.
@@ -201,8 +229,8 @@ func folderInScope(scope RuleScope, folder string) bool {
 }
 
 // matchGroup evaluates one group in three-valued logic. known=false means
-// unknown: a condition could not be evaluated (bad regex, headers never
-// fetched) or ctx ended mid-walk. Unknown survives negation, so a rule fires
+// unknown: a condition could not be evaluated (bad regex, EvalInput.hidden) or
+// ctx ended mid-walk. Unknown survives negation, so a rule fires
 // only on a definite match; a plain false under "not" would become true and
 // apply a rule's actions to mail nobody examined.
 func matchGroup(ctx context.Context, g MatchGroup, input EvalInput) (matched, known bool) {
@@ -240,13 +268,12 @@ func conditionMatches(ctx context.Context, c Condition, input EvalInput) (matche
 	field := strings.ToLower(strings.TrimSpace(c.Field))
 	if c.Group != nil {
 		result, evaluable = matchGroup(ctx, *c.Group, input)
+	} else if input.hidden(c) {
+		return false, false
 	} else if field == "keyword" || field == "header" {
 		// Both are multi-valued: the condition matches if any value does.
 		values := input.Keywords
 		if field == "header" {
-			if input.Headers == nil {
-				return false, false
-			}
 			values = input.Headers[textproto.CanonicalMIMEHeaderKey(strings.TrimSpace(c.Header))]
 		}
 		result = false

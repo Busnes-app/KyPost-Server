@@ -637,6 +637,63 @@ func TestNativeLocalDeliveryHostedPaidGateAndRealOrgGate(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Bob blocks Alice for himself: his own mailbox drops her mail. Once others read it too,
+	// only the organisation's blocks count, as for mail from outside.
+	holding, err := ingress.Open(filepath.Join(root, "receiving"), ingress.ReceivingLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holding.Close()
+	own, whole := ingress.MailBlockScope{Org: orgB, Account: bob.ID}, ingress.MailBlockScope{Org: orgB}
+	arrives := func(what string, want int) {
+		t.Helper()
+		id, _ := fsutil.NewUUIDv4()
+		res, err := sender.Send(ctx, alice.ID, id, mailbox.OutboundJob{
+			From:            "alice@example.test",
+			NativeSendEpoch: alice.NativeSendEpoch,
+			PGPRevision:     alice.PGPRevision,
+			Deliveries:      []mailbox.OutboundDelivery{{Recipients: []string{"bob@example.test"}, Raw: rawLocal}},
+		})
+		if err != nil || !res.Accepted {
+			t.Fatalf("%s: res=%+v err=%v", what, res, err)
+		}
+		if n, _ := inboxCountAndBody(t, bobStore, "INBOX"); n != want {
+			t.Fatalf("%s: bob INBOX = %d, want %d", what, n, want)
+		}
+	}
+	dropped := func(what string, scope ingress.MailBlockScope, want int64) {
+		t.Helper()
+		_, days, err := holding.MailBlocks(ctx, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var total int64
+		for _, d := range days {
+			total += d.Count
+		}
+		if total != want {
+			t.Fatalf("%s: %d drops counted, want %d", what, total, want)
+		}
+	}
+	if _, err := holding.PutMailBlock(ctx, own, "address", "alice@example.test"); err != nil {
+		t.Fatal(err)
+	}
+	arrives("own mailbox, own block", 1)
+	dropped("own mailbox, own block", own, 1)
+	if err := tenancy.SetMailboxMembers(ctx, cache, bobBox.Owner.Mailbox, []string{"carol"}); err != nil {
+		t.Fatal(err)
+	}
+	arrives("shared mailbox, own block", 2)
+	dropped("shared mailbox, own block", own, 1)
+	block, err := holding.PutMailBlock(ctx, whole, "address", "alice@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	arrives("shared mailbox, organisation block", 2)
+	if err := holding.RemoveMailBlock(ctx, whole, block.ID); err != nil {
+		t.Fatal(err)
+	}
+
 	// Recipient org suspended -> retryable 451.
 	applyOrg(orgB, suitedir.OrgSuspended, "eu-central-1", 2)
 	idSusp, _ := fsutil.NewUUIDv4()
@@ -663,7 +720,7 @@ func TestNativeLocalDeliveryHostedPaidGateAndRealOrgGate(t *testing.T) {
 	if !errors.As(err, &te) || te.Code != 550 {
 		t.Fatalf("deletion_scheduled recipient org: got %v, want 550", err)
 	}
-	if n, _ := inboxCountAndBody(t, bobStore, "INBOX"); n != 1 {
+	if n, _ := inboxCountAndBody(t, bobStore, "INBOX"); n != 2 {
 		t.Fatalf("refused org mail landed in bob INBOX: count=%d", n)
 	}
 

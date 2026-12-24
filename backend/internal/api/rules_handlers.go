@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
@@ -388,15 +389,14 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 		s.logger.Error("skipping unexecutable rule in manual run", "reason", why)
 	}
 	var activeRules []rules.Rule
-	needsBody := false
+	needsBody, needsContent := false, false
 	for _, rl := range runnable {
 		if !rl.Enabled {
 			continue
 		}
 		activeRules = append(activeRules, rl)
-		if conditionsUseBody(rl.Match) {
-			needsBody = true
-		}
+		needsBody = needsBody || conditionsUse(rl.Match, "body")
+		needsContent = needsContent || conditionsUse(rl.Match, "body", "subject", "header")
 	}
 
 	overviews, err := mailClient.ListOverviews(r.Context(), mailbox, limit)
@@ -455,10 +455,7 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 		if bodies[ov.UID].Lost { // nothing to judge, and waiting would stop every later run
 			continue
 		}
-		body := ""
-		if bodies != nil {
-			body = bodies[ov.UID].Body
-		}
+		content, read := bodies[ov.UID]
 		input := rules.EvalInput{
 			UID:       ov.UID,
 			MessageID: ov.MessageID,
@@ -467,9 +464,12 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 			CC:        ov.CC,
 			BCC:       ov.BCC,
 			Subject:   ov.Subject,
-			Body:      body,
+			Body:      content.Body,
 			Keywords:  ov.Keywords,
 			Folder:    mailbox,
+			// Past the byte budget, oversized or malformed.
+			BodyUnread: !read || content.TooLarge || content.ParseError,
+			Encrypted:  sealedContent(content),
 		}
 		// A UID missing from the result was not fetched (oversized, or past
 		// the byte budget): nil Headers keeps its header conditions unevaluable
@@ -478,6 +478,21 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 			input.Headers = imapadapter.HeaderMap(lines)
 		}
 		outcome := rules.Evaluate(r.Context(), input, activeRules)
+		if len(outcome.Matched) > 0 && needsContent && !read {
+			// The list doesn't say what is encrypted. Only a match needs to know: what
+			// encryption hides makes conditions unknown, which matches nothing new.
+			got, err := mailClient.GetMessageBodies(r.Context(), mailbox, []int{ov.UID})
+			content, read = got[ov.UID]
+			if err != nil || content.Unavailable && !content.Lost {
+				result.Matched++
+				result.Failed++
+				continue
+			}
+			if !read || content.Lost || content.TooLarge || content.ParseError || sealedContent(content) {
+				input.Encrypted = true // or nobody can tell
+				outcome = rules.Evaluate(r.Context(), input, activeRules)
+			}
+		}
 		if len(outcome.Matched) == 0 {
 			continue
 		}
@@ -509,20 +524,18 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
-// conditionsUseBody reports whether g (or any nested Condition.Group)
-// contains a body-field condition, so handleRulesRun can skip the body
-// fetch entirely when no active rule needs it.
-func conditionsUseBody(g rules.MatchGroup) bool {
-	for _, c := range g.Conditions {
+// sealedContent reports a message whose subject and body are encrypted.
+func sealedContent(c imapadapter.MessageContent) bool {
+	return c.PGPEncrypted || c.PGPEncryptedPayload != ""
+}
+
+// conditionsUse reports whether g (or any nested Condition.Group) has a
+// condition on one of fields, so handleRulesRun reads only what a rule needs.
+func conditionsUse(g rules.MatchGroup, fields ...string) bool {
+	return slices.ContainsFunc(g.Conditions, func(c rules.Condition) bool {
 		if c.Group != nil {
-			if conditionsUseBody(*c.Group) {
-				return true
-			}
-			continue
+			return conditionsUse(*c.Group, fields...)
 		}
-		if strings.EqualFold(c.Field, "body") {
-			return true
-		}
-	}
-	return false
+		return slices.Contains(fields, strings.ToLower(strings.TrimSpace(c.Field)))
+	})
 }

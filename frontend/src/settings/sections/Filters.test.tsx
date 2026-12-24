@@ -17,6 +17,11 @@ vi.mock("../../api/rules", () => ({
 
 afterEach(cleanup);
 
+it("says what rules can't look into", async () => {
+  render(<Filters />);
+  expect(await screen.findByText(/can't look into encrypted mail/)).toBeTruthy();
+});
+
 it("edits the plus-address part of an address condition", async () => {
   render(<Filters />);
   expect(await screen.findByText(/to tag after \+ is "receipts"/)).toBeTruthy();
