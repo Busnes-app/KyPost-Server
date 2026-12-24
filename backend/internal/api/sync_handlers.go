@@ -243,6 +243,7 @@ func (s *Server) receiveDirectoryEvent(w http.ResponseWriter, r *http.Request, b
 		http.Error(w, "invalid SCIM User", http.StatusBadRequest)
 		return
 	}
+	u.DropUnusable()
 	// user.erased (multi-tenant only) is a removal that also deletes the member's data
 	// (tenancy design, Delete everything): applied as user.deleted, then purged.
 	erased := s.multiTenant() && event.Type == "user.erased"
@@ -383,6 +384,13 @@ func (s *Server) receiveDirectoryEvent(w http.ResponseWriter, r *http.Request, b
 // applyVerifiedSync receives only a verified, org-admitted directory event whose
 // directory subject lock is already held on r.Context().
 func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, settings sso.SSOSettings, event syncauth.Event, u sso.DirectoryUser, body []byte, revision int64, paused bool) (string, bool) {
+	// Evidence of a restore that is newer than the event holds the person's whole state, and
+	// their credentials ended with it: the sender is told it arrived, or it stays open there.
+	if covered, err := s.ssoLifecycle.CoveredByRecoveryEvidence(settings.IssuerURL, u.ID, revision); err == nil && covered {
+		s.logger.Info("directory event superseded by restore evidence", "event_id", event.ID, "revision", strconv.FormatInt(revision, 10))
+		writeJSON(w, http.StatusOK, map[string]any{"status": "superseded", "eventId": event.ID, "version": u.Meta.Version})
+		return "", false
+	}
 	status, err := s.ssoLifecycle.ApplyDirectoryUserHeld(r.Context(), settings.IssuerURL, event, u, sso.EventDigest(event.Type, body), func(ctx context.Context) (bool, error) {
 		fence, err := s.applyDirectoryUserContext(ctx, settings.IssuerURL, u, paused)
 		if err != nil || event.Type != "user.mfa_reset" {
@@ -571,6 +579,14 @@ func (s *Server) applyDirectoryUserContext(ctx context.Context, issuer string, u
 				return false, &syncRefusal{http.StatusServiceUnavailable, errors.New("directory account authority is busy; retry later")}
 			}
 			return false, &syncRefusal{http.StatusServiceUnavailable, &syncFailure{"failed to reactivate user", err}}
+		}
+		// Only the repair of a restore pauses somebody it finds deactivated: the hold keeps
+		// them out until this is written.
+		if paused {
+			if _, err := s.users.SetPaused(existing.ID, true); err != nil {
+				status, err := syncErrStatus(err, "failed to pause user")
+				return false, &syncRefusal{status, err}
+			}
 		}
 	} else if existing.Paused && !paused {
 		// Nothing was ended, so nothing is owed: the kept sign-ins work again.

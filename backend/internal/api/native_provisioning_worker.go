@@ -179,15 +179,18 @@ func (s *Server) reconcileNativeSubjectHeld(ctx context.Context, issuer, subject
 // after directory acknowledgment but before account publication. Healthy
 // acknowledged accounts do not trigger repeated DNS lookups.
 func (s *Server) StartNativeProvisioning(ctx context.Context) {
-	if !s.nativeMail {
-		return
-	}
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	full := true
 	for {
 		settings := s.ssoStore.Load()
-		if full && sso.RequireNativeRestoreReleased(s.stateDir) == nil {
+		// Nothing is allocated while a restore is held, so the repair of a large recovery run
+		// has this loop to itself, also with native mail turned off.
+		released := sso.RequireNativeRestoreReleased(s.stateDir) == nil
+		if !released {
+			s.repairRecoveryRun(ctx)
+		}
+		if full && released && s.nativeMail {
 			if err := s.ssoLifecycle.ReconcileNativeAddresses(ctx); err != nil {
 				s.logger.Error("native address reconcile pending", "error", err.Error())
 			}
@@ -198,7 +201,7 @@ func (s *Server) StartNativeProvisioning(ctx context.Context) {
 				s.logger.Info("abandoned mailbox preparation removed", "count", strconv.Itoa(n))
 			}
 		}
-		if settings.Enabled {
+		if settings.Enabled && s.nativeMail {
 			s.repairPass(ctx, settings.IssuerURL)
 		}
 		select {

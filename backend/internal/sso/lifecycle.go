@@ -72,9 +72,9 @@ type LifecycleStore struct {
 	// Tombstoned is set in multi-tenant mode only: it reports whether an address is one a
 	// purge tombstoned (K10), which every allocation refuses before reading the ledger.
 	Tombstoned func(address string) (bool, error)
-	// Purged reports whether a finished purge removed a mailbox, which restore
-	// qualification then no longer requires. api sets it; a single install answers false.
-	Purged func(mailbox string) (bool, error)
+	// Purged is the mailboxes that finished purges removed, which restore qualification
+	// then no longer requires. api sets it; a single install has none.
+	Purged func() (map[string]bool, error)
 	// OrgOnHold, set in multi mode, reports an organisation that is suspended or being
 	// deleted: no new account is created for it.
 	OrgOnHold func(ctx context.Context, org string) (bool, error)
@@ -167,6 +167,21 @@ func (f *lifecycleFile) ensureMaps() {
 // persistLifecycle writes a lifecycle the caller loaded under the directory lock.
 func (s *LifecycleStore) persistLifecycle(f lifecycleFile) error {
 	return s.authority().Update(context.Background(), func(w authorityWriter) error { return w.PutLifecycle(f) })
+}
+
+// changeLifecycle is one read, change and write of the lifecycle: whatever else changed since the
+// caller looked stays. The caller holds the directory lock.
+func (s *LifecycleStore) changeLifecycle(ctx context.Context, change func(*lifecycleFile) error) error {
+	return s.authority().Update(ctx, func(w authorityWriter) error {
+		f, err := w.Lifecycle()
+		if err == nil {
+			err = change(&f)
+		}
+		if err != nil {
+			return err
+		}
+		return w.PutLifecycle(f)
+	})
 }
 
 func logoutKey(issuer, clientID, jti string) string {

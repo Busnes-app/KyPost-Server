@@ -74,7 +74,7 @@ func TestNativeRestoreQualification(t *testing.T) {
 		return dir
 	}
 	check := func(dir string) (sso.NativeRestoreQualification, error) {
-		return sso.NewLifecycleStore(filepath.Join(dir, "config")).CheckNativeRestoreQualification(filepath.Join(dir, "state"))
+		return sso.NewLifecycleStore(filepath.Join(dir, "config")).CheckNativeRestoreQualification(t.Context(), filepath.Join(dir, "state"))
 	}
 	markerPath := func(dir string) string { return filepath.Join(dir, "state", sso.NativeRestoreQualificationFile) }
 	readJSON := func(t *testing.T, path string) map[string]any {
@@ -191,7 +191,7 @@ func TestNativeRestoreQualification(t *testing.T) {
 			return out
 		}
 		before := snapshot()
-		st := sso.NewLifecycleStore(configDir).NativeRestoreReleaseStatus(stateRoot, t.TempDir(), sso.NewStore(configDir).Load(), []byte(strings.Repeat("k", 32)), doc.Users, time.Now())
+		st := sso.NewLifecycleStore(configDir).NativeRestoreReleaseStatus(t.Context(), stateRoot, t.TempDir(), sso.NewStore(configDir).Load(), []byte(strings.Repeat("k", 32)), doc.Users, time.Now())
 		if !reflect.DeepEqual(before, snapshot()) {
 			t.Fatal("status changed restored files")
 		}
@@ -443,7 +443,7 @@ func TestNativeRestoreFencesUnpublishedLedgerMailbox(t *testing.T) {
 		t.Fatalf("unpublished mailbox not rotated: %q -> %q, %v", before, after, err)
 	}
 	life := sso.NewLifecycleStore(filepath.Join(dir, "config"))
-	q, err := life.CheckNativeRestoreQualification(filepath.Join(dir, "state"))
+	q, err := life.CheckNativeRestoreQualification(t.Context(), filepath.Join(dir, "state"))
 	if err != nil || q.Mailboxes[u.ID] != after {
 		t.Fatalf("marker %v, current %q: %v", q.Mailboxes, after, err)
 	}
