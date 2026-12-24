@@ -16,6 +16,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -60,7 +61,7 @@ func unlistAccount(t *testing.T, s *Server, userID string) {
 	}
 	onCatalog(t, `DROP TRIGGER native_devices_owner ON `+dbbackend.QuoteIdent(schema)+`.native_devices`)
 	onCatalog(t, `DELETE FROM kypost_catalog.devices WHERE schema=?`, schema)
-	onCatalog(t, `UPDATE kypost_catalog.stores SET devices_tracked=false WHERE schema=?`, schema)
+	onCatalog(t, `UPDATE kypost_catalog.stores SET path=path WHERE schema=?`, schema)
 }
 
 func expectPhone(t *testing.T, s *Server, step string, p phone, code int, reason string) {
@@ -158,7 +159,7 @@ func TestUnfinishedDeviceListSaysTryAgain(t *testing.T) {
 	}
 	expectPhone(t, b, "listed phone, another account damaged", p, 200, "")
 	expectPhone(t, b, "unknown phone, another account damaged", never, 503, "")
-	onCatalog(t, `UPDATE kypost_catalog.stores SET devices_failing=now()-interval '61 minutes' WHERE schema=?`, schema)
+	onCatalog(t, `UPDATE kypost_catalog.devices_unlisted SET until=now()-interval '1 minute' WHERE schema=?`, schema)
 	expectPhone(t, b, "unknown phone, an hour later", never, 401, "")
 	if left, err := dbbackend.TrackDevices(t.Context(), b.usersStateDir(), true); left != 1 || err != nil {
 		t.Fatal("no longer tried:", left, err)
@@ -167,6 +168,63 @@ func TestUnfinishedDeviceListSaysTryAgain(t *testing.T) {
 	onCatalog(t, `ALTER TABLE `+dbbackend.QuoteIdent(schema)+`.damaged RENAME TO native_devices`)
 	if left, err := dbbackend.TrackDevices(t.Context(), b.usersStateDir(), true); left != 0 || err != nil {
 		t.Fatal("repaired:", left, err)
+	}
+}
+
+// An unknown phone that costs no strike, because the list is unfinished, is limited by its
+// address. A listed phone at the same address is not, one that was ended still hears why, and
+// another address has its own limit.
+func TestUnlistedPhonesAreLimitedByAddress(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	a, idp, db := nativeMultiSSOServer(t)
+	alice := provisionMember(t, a, db, "alice", orgA)
+	bob := provisionMember(t, a, db, "bob", orgB)
+	if _, err := a.userStore(bob.ID); err != nil {
+		t.Fatal(err)
+	}
+	listed, ended := signedInPhone(t, a, idp, "sid-1"), signedInPhone(t, a, idp, "sid-2")
+	if err := a.recordRevokedNativeDevice(t.Context(), state.NativeDevice{DeviceID: ended.id, UserID: alice.ID, SecretHash: users.HashDeviceSecret(ended.secret)}); err != nil {
+		t.Fatal(err)
+	}
+	store, err := a.userStore(alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := store.RemoveNativeDevice(ended.id); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	unlistAccount(t, a, bob.ID)
+	b := anotherServer(t, a, db)
+	now := time.Now()
+	b.deviceUnlistedLimiter.now = func() time.Time { return now }
+	never := phone{"5e0dd0a5-0000-4000-8000-000000000001", "wrong"}
+	from := func(p phone, addr string) *http.Request {
+		r := deviceRequest(p.id, p.secret)
+		r.RemoteAddr = addr + ":1"
+		return r
+	}
+	ask := func(p phone, addr string) time.Duration {
+		_, _, _, wait := b.deviceAuthFromRequest(from(p, addr))
+		return wait
+	}
+	for range deviceUnlistedBurst {
+		b.deviceUnlistedLimiter.allow(b.limiterAddr(from(never, "203.0.113.7")))
+	}
+	if wait := ask(never, "203.0.113.7"); wait != deviceUnlistedWait {
+		t.Fatalf("over the limit: %v", wait)
+	}
+	if wait := ask(ended, "203.0.113.7"); wait != retryAfterDeviceRevoked {
+		t.Fatalf("an ended phone at the same address: %v", wait)
+	}
+	if wait := ask(never, "203.0.113.8"); wait != retryAfterKDFBusy {
+		t.Fatalf("another address: %v", wait)
+	}
+	if user, _, ok, wait := b.deviceAuthFromRequest(from(listed, "203.0.113.7")); !ok || user != alice.ID {
+		t.Fatalf("a listed phone at the same address: %q %v %v", user, ok, wait)
+	}
+	now = now.Add(time.Second)
+	if wait := ask(never, "203.0.113.7"); wait != retryAfterKDFBusy {
+		t.Fatalf("a second later: %v", wait)
 	}
 }
 
@@ -186,7 +244,7 @@ func TestPairingCodeIsRedeemedByAnyServer(t *testing.T) {
 	id := &sso.SessionIdentity{Issuer: owner.SSOIssuer, ClientID: a.ssoStore.Load().ClientID, Subject: owner.SSOSub, SessionID: "sid", IssuedAt: time.Now().UTC().Truncate(time.Second)}
 	redeem := func(account string) *httptest.ResponseRecorder {
 		t.Helper()
-		token, _, err := a.mintPairingTokenWithSSO(account, subscriber, pairingPurposeNativeDevice, time.Minute, true, id)
+		token, _, err := a.mintTestPairing(account, subscriber, true, id)
 		if err != nil {
 			t.Fatal(err)
 		}

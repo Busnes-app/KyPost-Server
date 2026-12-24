@@ -1703,7 +1703,8 @@ fingerprint, a v2 keyring, a stored password envelope framed as `keyring/1:`, an
 kypost-signin-keys/v1\n<deviceId>\n<materialGeneration>\n<fingerprint, upper case>
 ```
 
-with no newline at the end. The proof is needed because nothing was delivered to this
+with no newline at the end. `testdata/signin-keys-proof.json` is a fixed example that the server
+and the iPhone app both test. The proof is needed because nothing was delivered to this
 phone, and an enrolled phone may also use the device's PGP send routes: a stolen device
 credential alone must open neither. The record never goes back to an older generation,
 and the account is read again after the write; if its ring changed, the answer is 409.

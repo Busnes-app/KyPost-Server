@@ -67,6 +67,10 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	if _, err := srv.users.SetPassword(ctx, b.ID, "a password from the backup", false, nil); err != nil {
 		t.Fatal(err)
 	}
+	// Ended once before the backup, and used again since.
+	if err := srv.revokeUserDevices(ctx, b.ID, credentialsChanged); err != nil {
+		t.Fatal(err)
+	}
 	mintSessionForTest(srv, b.ID)
 	seedDevice(px.orgFixture, b)
 	seedOrgAgentToken(px.orgFixture, b)
@@ -250,7 +254,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	var phones, accounts int
-	err = tx.QueryRow(`SELECT (SELECT count(*) FROM kypost_catalog.devices), (SELECT count(*) FROM kypost_catalog.stores WHERE devices_tracked)`).Scan(&phones, &accounts)
+	err = tx.QueryRow(`SELECT (SELECT count(*) FROM kypost_catalog.devices), (SELECT count(*) FROM kypost_catalog.stores WHERE kind = 'state' AND path LIKE '%/users/%' AND schema NOT IN (SELECT schema FROM kypost_catalog.devices_unlisted WHERE until > now() AND NOT failed))`).Scan(&phones, &accounts)
 	if _ = tx.Rollback(); err != nil || phones != 0 || accounts != 0 {
 		t.Fatalf("after the fences %d phones and %d accounts are listed (%v)", phones, accounts, err)
 	}

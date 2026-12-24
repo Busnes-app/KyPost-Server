@@ -2,6 +2,7 @@ package api
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"net"
@@ -12,7 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+
+	"github.com/jhillyerd/enmime/v2"
 )
 
 // allowLoopbackSMTP lets account sends reach a loopback test server past
@@ -152,5 +157,70 @@ func TestDraftSaveIgnoresCalendarReply(t *testing.T) {
 	srv.serveDraftSave(rec, req, fake)
 	if rec.Code != http.StatusOK || len(fake.savedDrafts) != 1 {
 		t.Fatalf("status %d, %d drafts saved, want 200 and 1: %s", rec.Code, len(fake.savedDrafts), rec.Body.String())
+	}
+}
+
+// On a hosted server a calendar reply is an answer to the organizer and nothing
+// else: no other recipient, no files, and the server's own words around it.
+func TestHostedCalendarReplyIsOnlyAnAnswer(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	_, err := mailmsg.SaveDomainRelay(t.Context(), filepath.Join(fx.srv.configDir, "native-relay.json"), filepath.Join(config.SecretDir(), "native-relay.key"), mailmsg.DomainRelay{Domains: []string{"example.test"}, Issuer: "https://idp.example", Host: "127.0.0.1", Port: 1, Username: "u", Password: "p"})
+	check(fx, err)
+	from, _, err := fx.srv.nativeMailAssignment(t.Context(), fx.a.ID)
+	check(fx, err)
+	organizer, _, err := fx.srv.nativeMailAssignment(t.Context(), fx.other.ID)
+	check(fx, err)
+	box := fx.openMailbox(fx.a)
+	reply := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:e1@x.test\r\nDESCRIPTION:Something else\r\nX-NOTE:Something else\r\nORGANIZER;CN=Something else:mailto:" + organizer.Address + "\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:" + from.Address + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	send := func(change map[string]any) *httptest.ResponseRecorder {
+		t.Helper()
+		payload := map[string]any{"to": strings.ToUpper(organizer.Address), "from": from.Address, "subject": "Accepted: Team lunch", "body": "Something <b>else</b>", "mode": "html",
+			"calendarReply": map[string]string{"ics": reply}}
+		for k, v := range change {
+			payload[k] = v
+		}
+		body, _ := json.Marshal(payload)
+		return fx.call(fx.a, http.MethodPost, "/api/mail/send", string(body), nil)
+	}
+	for name, change := range map[string]map[string]any{
+		"someone else":     {"to": "visible@outside.test"},
+		"two recipients":   {"to": organizer.Address + ", visible@outside.test"},
+		"a cc":             {"cc": "visible@outside.test"},
+		"a bcc":            {"bcc": "visible@outside.test"},
+		"a file":           {"attachments": []map[string]string{{"name": "a.txt", "mimeType": "text/plain", "dataBase64": "YQ=="}}},
+		"for someone else": {"calendarReply": map[string]string{"ics": strings.Replace(reply, "ACCEPTED:mailto:"+from.Address, "ACCEPTED:mailto:"+organizer.Address, 1)}},
+		"for an outsider":  {"calendarReply": map[string]string{"ics": strings.Replace(reply, "ACCEPTED:mailto:"+from.Address, "ACCEPTED:mailto:visible@outside.test", 1)}},
+		"from the default": {"from": "", "calendarReply": map[string]string{"ics": strings.Replace(reply, "ACCEPTED:mailto:"+from.Address, "ACCEPTED:mailto:visible@outside.test", 1)}},
+		"without an event": {"calendarReply": map[string]string{"ics": "BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:e1\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"}},
+	} {
+		if w := send(change); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "calendar reply") {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body)
+		}
+	}
+	if queued, err := box.PendingOutbound(t.Context(), 10); err != nil || len(queued) != 0 {
+		t.Fatalf("a refused reply was queued: %v %v", queued, err)
+	}
+	// The relay isn't reachable here; the queued message is what would go out.
+	w := send(nil)
+	var queued struct{ OutboxID string }
+	if err := json.Unmarshal(w.Body.Bytes(), &queued); err != nil || queued.OutboxID == "" {
+		t.Fatalf("answer: %d %s", w.Code, w.Body)
+	}
+	key, err := cryptutil.LoadKey(filepath.Join(config.SecretDir(), "native-relay.key"))
+	check(fx, err)
+	job, _, _, err := box.ReadOutbound(t.Context(), key, queued.OutboxID)
+	check(fx, err)
+	if len(job.Deliveries) != 1 || len(job.Deliveries[0].Recipients) != 1 || !strings.EqualFold(job.Deliveries[0].Recipients[0], organizer.Address) {
+		t.Fatalf("answer goes to %+v", job.Deliveries)
+	}
+	raw := job.Deliveries[0].Raw
+	mail, err := enmime.ReadEnvelope(bytes.NewReader(raw))
+	check(fx, err)
+	calendar := mail.Root.DepthMatchFirst(func(p *enmime.Part) bool { return p.ContentType == "text/calendar" })
+	if calendar == nil || !bytes.Contains(calendar.Content, []byte("UID:e1@x.test\r\n")) || !bytes.Contains(calendar.Content, []byte("PARTSTAT=ACCEPTED")) || bytes.Contains(calendar.Content, []byte("Something")) {
+		t.Fatalf("calendar part: %+v", calendar)
+	}
+	if got := strings.TrimSpace(mail.Text); mail.GetHeader("Subject") != "Accepted: Team lunch" || got != from.Address+" has accepted this invitation." || strings.Contains(string(raw), "text/html") || !strings.Contains(string(raw), "text/calendar; method=REPLY") {
+		t.Fatalf("answer goes out as %q %q:\n%s", mail.GetHeader("Subject"), got, raw)
 	}
 }

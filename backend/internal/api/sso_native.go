@@ -7,7 +7,6 @@ import (
 	"crypto/hkdf"
 	"crypto/sha256"
 	"crypto/subtle"
-	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -109,6 +108,10 @@ type nativeFlowToken struct {
 	KeyringPKHash string `json:"k"` // SHA-256(keyring_pk), hex
 	IssuedAt      int64  `json:"i"`
 	ExpiresAt     int64  `json:"e"` // IssuedAt + state.NativeFlowTTL
+	// Revocations and Since are proofFence at the start, before the person signed in at the
+	// provider. A flow without Since, as an older version started it, doesn't open.
+	Revocations uint64 `json:"r,omitempty"`
+	Since       int64  `json:"s,omitempty"`
 }
 
 // nativeFlowAEAD is AES-256-GCM (random 96-bit nonce) under a key derived by HKDF from the
@@ -147,7 +150,7 @@ func sealNativeFlow(aead cipher.AEAD, tok nativeFlowToken, ad []byte) (string, e
 }
 
 // openNativeFlow authenticates and decodes a sealed state, refusing a tampered, foreign or
-// expired one, or one whose lifetime exceeds the flow TTL.
+// expired one, one whose lifetime exceeds the flow TTL, or one that doesn't say when it began.
 func openNativeFlow(aead cipher.AEAD, sealed string, ad []byte, now time.Time) (nativeFlowToken, bool) {
 	var tok nativeFlowToken
 	raw, err := base64.RawURLEncoding.DecodeString(sealed)
@@ -159,7 +162,7 @@ func openNativeFlow(aead cipher.AEAD, sealed string, ad []byte, now time.Time) (
 		return nativeFlowToken{}, false
 	}
 	n := now.Unix()
-	if tok.Nonce == "" || tok.CodeChallenge == "" || tok.KeyringPKHash == "" ||
+	if tok.Nonce == "" || tok.CodeChallenge == "" || tok.KeyringPKHash == "" || tok.Since == 0 ||
 		n >= tok.ExpiresAt || tok.ExpiresAt-tok.IssuedAt > int64(state.NativeFlowTTL/time.Second) ||
 		tok.IssuedAt > n+60 {
 		return nativeFlowToken{}, false
@@ -359,6 +362,11 @@ func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
 		writeUnavailable(w)
 		return
 	}
+	fence, err := s.proofFence(r.Context())
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	// Nothing is stored: the flow is sealed into the state the app carries to the exchange.
 	now := time.Now().UTC()
 	stateTok, err := sealNativeFlow(aead, nativeFlowToken{
@@ -367,6 +375,8 @@ func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
 		KeyringPKHash: sha256Hex(req.KeyringPK),
 		IssuedAt:      now.Unix(),
 		ExpiresAt:     now.Add(state.NativeFlowTTL).Unix(),
+		Revocations:   fence.Revocations,
+		Since:         fence.Since,
 	}, nativeFlowAD(redirectURI, settings))
 	if err != nil {
 		writeUnavailable(w)
@@ -438,50 +448,28 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		writeUnavailable(w)
 		return
 	}
-	revMark, err := s.revocationMark(r.Context())
+	fence, err := s.proofFence(r.Context())
 	if err != nil {
 		writeUnavailable(w)
 		return
 	}
-	// A 64-character state is a legacy flow an older replica stored (rolling deploy; consumed
-	// once, gone at its TTL). Any other state is a sealed flow: opened here, nothing stored.
-	now := time.Now().UTC()
-	sealed := len(req.State) != 64
-	var flow state.NativeFlow
-	if sealed {
-		redirectURI := s.nativeRedirectURI()
-		aead := s.nativeFlowAEAD()
-		if redirectURI == "" || aead == nil {
-			writeNativeError(w, http.StatusServiceUnavailable, "sso_unavailable")
-			return
-		}
-		tok, ok := openNativeFlow(aead, req.State, nativeFlowAD(redirectURI, settings), now)
-		if !ok {
-			writeNativeError(w, http.StatusNotFound, "flow_not_found")
-			return
-		}
-		flow = state.NativeFlow{Nonce: tok.Nonce, CodeChallenge: tok.CodeChallenge, KeyringPKHash: tok.KeyringPKHash, RedirectURI: redirectURI}
-	} else {
-		flowStore := s.nativeFlowStore()
-		if flowStore == nil {
-			writeUnavailable(w)
-			return
-		}
-		var err error
-		flow, err = flowStore.ConsumeNativeFlow(r.Context(), req.State, now)
-		if errors.Is(err, sql.ErrNoRows) {
-			writeNativeError(w, http.StatusNotFound, "flow_not_found")
-			return
-		}
-		if err != nil {
-			s.logger.Error("failed to consume native SSO flow", "error", err.Error())
-			writeUnavailable(w)
-			return
-		}
+	redirectURI := s.nativeRedirectURI()
+	aead := s.nativeFlowAEAD()
+	if redirectURI == "" || aead == nil {
+		writeNativeError(w, http.StatusServiceUnavailable, "sso_unavailable")
+		return
 	}
-	// Verify PKCE S256 and keyring_pk_hash in constant time. A legacy flow is already burned;
-	// a sealed one may be retried until it expires, which gains nothing against a 256-bit
-	// verifier at 20 exchanges a minute.
+	flow, ok := openNativeFlow(aead, req.State, nativeFlowAD(redirectURI, settings), time.Now().UTC())
+	if !ok {
+		writeNativeError(w, http.StatusNotFound, "flow_not_found") // the app starts again
+		return
+	}
+	// The lower mark: without a shared store it starts again with the process.
+	fence.Revocations = min(fence.Revocations, flow.Revocations)
+	fence.Since = min(fence.Since, flow.Since)
+	// Verify PKCE S256 and keyring_pk_hash in constant time. The flow may be
+	// retried until it expires, which gains nothing against a 256-bit verifier at 20 exchanges
+	// a minute.
 	gotChal := pkceS256(req.CodeVerifier)
 	gotPKHash := sha256Hex(req.KeyringPK)
 	if subtle.ConstantTimeCompare([]byte(gotChal), []byte(flow.CodeChallenge)) != 1 ||
@@ -489,7 +477,7 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		writeNativeError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	provider, err := sso.NewProvider(r.Context(), settings, flow.RedirectURI)
+	provider, err := sso.NewProvider(r.Context(), settings, redirectURI)
 	if err != nil {
 		s.logger.Error("native SSO discovery failed on exchange", "error", err.Error())
 		writeNativeError(w, http.StatusBadGateway, "discovery_failed")
@@ -507,17 +495,15 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 	}
 	// Single use: the replay record is written only after KyIdentity redeemed a code for this
 	// flow, so only a completed IdP sign-in can create one, and it lapses with the flow.
-	if sealed {
-		fresh, err := s.singleUse.spend("native-flow:"+req.State, state.NativeFlowTTL)
-		if err != nil {
-			s.logger.Error("native SSO replay record failed", "error", err.Error())
-			writeUnavailable(w)
-			return
-		}
-		if !fresh {
-			writeNativeError(w, http.StatusNotFound, "flow_not_found")
-			return
-		}
+	fresh, err := s.singleUse.spend("native-flow:"+req.State, state.NativeFlowTTL)
+	if err != nil {
+		s.logger.Error("native SSO replay record failed", "error", err.Error())
+		writeUnavailable(w)
+		return
+	}
+	if !fresh {
+		writeNativeError(w, http.StatusNotFound, "flow_not_found")
+		return
 	}
 	org, exportOnly, err := tokenOrg(claims)
 	if err != nil {
@@ -599,7 +585,7 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		writeNativeError(w, http.StatusForbidden, "session_revoked")
 		return
 	}
-	revoked, err := s.revokedSince(r.Context(), user.ID, revMark)
+	revoked, err := s.revokedSince(r.Context(), user.ID, fence.Revocations)
 	if err != nil {
 		writeUnavailable(w)
 		return
@@ -609,6 +595,11 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	proof, err := s.stampSince(fence, user)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	_, subscriberID, subscriberOK := s.pairingSubscriber(w, user.ID)
 	if !subscriberOK {
 		return
@@ -670,6 +661,10 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 			writeNativeError(w, http.StatusConflict, "device_limit_reached")
 			return
 		}
+		if errors.Is(err, errAccountErased) {
+			writeNativeError(w, http.StatusForbidden, "session_revoked")
+			return
+		}
 		s.logger.Error("failed to persist native SSO device", "user_id", user.ID, "error", err.Error())
 		writeUnavailable(w)
 		return
@@ -684,7 +679,7 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		OrgID:           org,
 		UserID:          claims.Sub,
 		ClientID:        settings.ClientID,
-		RedirectURI:     flow.RedirectURI,
+		RedirectURI:     redirectURI,
 		Code:            req.Code,
 		Nonce:           flow.Nonce,
 		KeyringPK:       req.KeyringPK,
@@ -697,7 +692,7 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		SSOAppAdmin:           false,
 		SSOKySignOn:           claims.KySignOn(),
 		SSOEpoch:              epoch,
-		revocations:           revMark + 1,
+		proof:                 proof,
 		NativeSetupOnly:       true,
 		NativeSetupDeviceID:   deviceID,
 		NativeSetupSecretHash: secretHash,
@@ -713,6 +708,19 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		}
 		s.logger.Error("failed to persist native setup session", "user_id", user.ID, "error", err.Error())
 		writeUnavailable(w)
+		return
+	}
+	// The same for a revocation that could not write its fence: it rotated the pairing ID or
+	// changed the account before it listed the devices.
+	stands, err := s.proofStands(r.Context(), user.ID, proof)
+	if err != nil || !stands {
+		_ = s.dropSession(r.Context(), setupToken)
+		s.removeNativeSSODevice(r.Context(), user.ID, deviceID)
+		if err != nil {
+			writeUnavailable(w)
+			return
+		}
+		writeNativeError(w, http.StatusForbidden, "session_revoked")
 		return
 	}
 	// Post-persist logout check: closes the race where a concurrent back-channel logout
@@ -752,6 +760,9 @@ func (s *Server) mintNativeSetupSession(ctx context.Context, token string, sess 
 	return s.putSession(token, sess)
 }
 
+// errAccountErased refuses a phone whose account's erasure has begun.
+var errAccountErased = errors.New("the account is being erased")
+
 func (s *Server) persistNativeSSODevice(ctx context.Context, userID string, dev state.NativeDevice, now time.Time) error {
 	s.pairingMu.Lock()
 	defer s.pairingMu.Unlock()
@@ -760,6 +771,11 @@ func (s *Server) persistNativeSSODevice(ctx context.Context, userID string, dev 
 		return err
 	}
 	defer release()
+	if begun, err := s.erasureBegun(ctx, userID); err != nil {
+		return err
+	} else if begun {
+		return errAccountErased
+	}
 	store, err := s.userStore(userID)
 	if err != nil {
 		return err
@@ -1063,7 +1079,7 @@ func (s *Server) revokeAllNativeSetupSessionsForUser(ctx context.Context, userID
 // recording a 100-day tombstone for each before removing it from native_devices, and
 // invalidates any paired setup sessions after releasing pairingMu.
 func (s *Server) revokeNativeDevicesForUser(ctx context.Context, userID string, signInAgain bool, match func(state.NativeDevice) bool) (int, error) {
-	if !s.userHasStateDB(userID) {
+	if !s.userHasState(userID) {
 		return 0, nil
 	}
 	removedIDs, err := s.revokeNativeDevicesLocked(ctx, userID, signInAgain, match)
@@ -1112,14 +1128,26 @@ func (s *Server) revokeNativeDevicesLocked(ctx context.Context, userID string, s
 	return removedIDs, err
 }
 
-func (s *Server) userHasStateDB(userID string) bool {
+// userHasState reports whether userID may have any state stored: false only when there is
+// provably none. On PostgreSQL the catalog says so for every replica: an account's store is in it
+// from its creation until its erasure. dbbackend.Held does not: on a live install it is true for
+// every account, and a purge that starts again would open a store it had already erased.
+func (s *Server) userHasState(userID string) bool {
 	path := filepath.Join(s.userStateDir(userID), "state.db")
 	if dbbackend.Postgres() {
-		held, err := dbbackend.Held(path)
-		return err != nil || held
+		if held, err := dbbackend.Exists(path); err != nil || held {
+			return true
+		}
 	}
-	_, err := os.Stat(path)
-	return err == nil
+	_, err := os.Lstat(path)
+	return !errors.Is(err, os.ErrNotExist) || s.userHasOldState(userID)
+}
+
+// userHasOldState reports whether userID has state from before SQLite that was not imported
+// yet, or that this cannot be told.
+func (s *Server) userHasOldState(userID string) bool {
+	_, err := os.Lstat(filepath.Join(s.userStateDir(userID), "state.json"))
+	return !errors.Is(err, os.ErrNotExist)
 }
 
 // revokeAllNativeSSODevices revokes every native SSO device across all accounts when SSO
@@ -1143,7 +1171,7 @@ func (s *Server) revokeAllNativeSSODevices(ctx context.Context) error {
 		}); err != nil {
 			errs = append(errs, fmt.Errorf("end the devices of %s: %w", u.ID, err))
 		}
-		if !s.userHasStateDB(u.ID) {
+		if !s.userHasState(u.ID) {
 			continue
 		}
 		if err := s.withUserStoreForRevocation(u.ID, func(store *state.Store) error {

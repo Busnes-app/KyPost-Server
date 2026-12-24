@@ -26,6 +26,8 @@ import (
 // reads the struct and fails when one is missing, rather than trusting the next
 // person to remember.
 var lockRank = map[string]int{
+	// Guards one pointer (livePhones); taken by a request that holds nothing else.
+	"livePhonesMu": -2,
 	// Held for a whole pollOrgs, which revokes members' sessions: before all the others.
 	"orgsReadRun":     -1,
 	"encPolicyMu":     0,

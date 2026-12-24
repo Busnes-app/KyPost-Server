@@ -1077,12 +1077,37 @@ func (s *Store) RotateSubscriberID() (previous string, err error) {
 			return err
 		}
 		previous = existing
+		now, err := m.now()
+		if err != nil {
+			return err
+		}
+		if err := m.set(metaSubscriberRotatedAt, strconv.FormatInt(now, 10)); err != nil {
+			return err
+		}
 		return m.set(metaSubscriberID, fresh)
 	})
 	if err != nil {
 		return "", err
 	}
 	return previous, nil
+}
+
+// Subscriber reads the subscriber ID, "" when there is none yet, and when a revocation last
+// rotated it, in Unix milliseconds by the database's clock (0: never, or before that was
+// recorded). It creates nothing.
+func (s *Store) Subscriber() (id string, rotatedAt int64, err error) {
+	err = s.metaTx(false, func(m metaRW) error {
+		var at string
+		if id, err = m.get(metaSubscriberID); err != nil { // before the time: a rotation in between shows in one of them
+			return err
+		}
+		if at, err = m.get(metaSubscriberRotatedAt); err != nil || at == "" {
+			return err
+		}
+		rotatedAt, err = strconv.ParseInt(at, 10, 64)
+		return err
+	})
+	return id, rotatedAt, err
 }
 
 // normalizeDeliveryMode coerces any stored/requested value to a known mode,

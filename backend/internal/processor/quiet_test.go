@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,7 +21,6 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/health"
-	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -214,19 +214,15 @@ func TestQuietMailboxPostgresIdleTransactionsAndWake(t *testing.T) {
 		created = append(created, u)
 	}
 
-	var logs bytes.Buffer
-	logger, err := logging.NewWithOutput(&logs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p.log = logger
 	p.tickSem = make(chan struct{}, 1)
 	p.tickSem <- struct{}{}
+	polls := new(atomic.Int32)
+	p.pollHook = func() { polls.Add(1) }
 	polled := func(tick func()) int {
 		t.Helper()
-		logs.Reset()
+		polls.Store(0)
 		tick()
-		return strings.Count(logs.String(), "user poll tick summary")
+		return int(polls.Load())
 	}
 
 	// Initial passes settle every mailbox.
@@ -396,19 +392,15 @@ func TestQuietRecheckStaggeredWithinBound(t *testing.T) {
 func quietHarness(t *testing.T, p *Poller, u users.User) (polled func(func()) int, appendTo func(string)) {
 	t.Helper()
 	ctx := context.Background()
-	var logs bytes.Buffer
-	logger, err := logging.NewWithOutput(&logs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p.log = logger
 	p.tickSem = make(chan struct{}, 1)
 	p.tickSem <- struct{}{}
+	polls := new(atomic.Int32)
+	p.pollHook = func() { polls.Add(1) }
 	polled = func(tick func()) int {
 		t.Helper()
-		logs.Reset()
+		polls.Store(0)
 		tick()
-		return strings.Count(logs.String(), "user poll tick summary")
+		return int(polls.Load())
 	}
 	appendTo = func(mailboxID string) {
 		t.Helper()

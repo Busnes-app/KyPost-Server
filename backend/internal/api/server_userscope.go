@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -345,25 +346,28 @@ func (s *Server) userStore(userID string) (*state.Store, error) {
 // (never creating missing storage); all operational, pairing and mail routes
 // continue to use userStore with full validateUserStorage.
 func (s *Server) userSubscriberID(u users.User) string {
-	if u.ID == "" {
+	store, err := s.signInStore(u)
+	if err != nil || store == nil {
 		return ""
 	}
-	if u.NativeMailboxIssuer != "" && u.NativeMailboxSource == "" {
-		return ""
+	return store.SubscriberID()
+}
+
+// signInStore opens u's state for userSubscriberID and subscriberOf, or returns nil when u has
+// none yet.
+func (s *Server) signInStore(u users.User) (*state.Store, error) {
+	if u.ID == "" || u.NativeMailboxIssuer != "" && u.NativeMailboxSource == "" {
+		return nil, nil
 	}
 	if u.NativeMailboxSource != "" && !fsutil.SafePathComponent(u.ID) {
-		return ""
+		return nil, state.ErrMailSource
 	}
-	store, err := getOrCreateUserStore(&s.userMu, s.userStores, s.userLastSeen, &s.userStoreFlight, "state", u.ID, func() (*state.Store, error) {
+	return getOrCreateUserStore(&s.userMu, s.userStores, s.userLastSeen, &s.userStoreFlight, "state", u.ID, func() (*state.Store, error) {
 		if u.NativeMailboxSource != "" {
 			return state.OpenNative(s.userStateDir(u.ID), u.NativeMailboxSource)
 		}
 		return state.New(s.userStateDir(u.ID))
 	})
-	if err != nil {
-		return ""
-	}
-	return store.SubscriberID()
 }
 
 // Only credential deletion/rotation may open held native state. Do not cache it
@@ -905,19 +909,24 @@ var (
 
 func (s *Server) usersStateDir() string { return filepath.Join(s.stateDir, "users") }
 
-// The pace of StartDeviceTracker: between two passes at least the first, and until every
-// account is listed another try after the second.
+// The pace of StartDeviceTracker: between two passes at least the first, until every account
+// is listed another try after the second, and then one look after the third. That is within
+// the hour an unknown device ID waits for an account an earlier version has made since.
 const (
 	deviceTrackGap   = 5 * time.Second
 	deviceTrackRetry = time.Minute
+	deviceTrackIdle  = 30 * time.Minute
 )
 
 // StartDeviceTracker lists the phones of accounts from before the shared list, in every
 // server that starts, and afterwards of those an earlier version made meanwhile, when a
-// request finds the list incomplete. With nothing left it sends no statement.
+// request finds the list incomplete or after deviceTrackIdle.
 func (s *Server) StartDeviceTracker(ctx context.Context) {
 	if !dbbackend.Postgres() {
 		return
+	}
+	if err := dbbackend.RenewDeviceWait(ctx, s.usersStateDir()); err != nil && ctx.Err() == nil {
+		s.logger.Error("the wait for paired devices that are not listed was not renewed", "error", err.Error())
 	}
 	var full time.Time // the last pass that also tried the accounts that failed
 	for {
@@ -932,7 +941,7 @@ func (s *Server) StartDeviceTracker(ctx context.Context) {
 		if err != nil {
 			s.logger.Error("paired devices could not be listed", "error", err.Error())
 		}
-		var retry <-chan time.Time
+		retry := time.After(deviceTrackIdle)
 		if left > 0 || err != nil {
 			retry = time.After(time.Until(full.Add(deviceTrackRetry)))
 		}
@@ -1158,12 +1167,58 @@ func (s *Server) revokeAllUserCredentialsExcept(u users.User, keepSessionToken s
 }
 
 // Recovery keeps local link-revocation flags intact; only transport/session
-// credentials are deleted after exact native ownership and the hold are checked.
-func (s *Server) revokeNativeRecoveryCredentials(u users.User) error {
-	if s.ssoLifecycle.ValidateNativeUserOwnership(s.stateDir, u) != nil || !errors.Is(sso.RequireNativeRestoreReleased(s.stateDir), sso.ErrNativeRestoreHold) {
+// credentials are deleted after exact native ownership and the hold are checked. Sessions and
+// agent tokens end for all accounts at once, the rest one account after another; step is
+// called as each part is done. A part that fails does not keep the others from being done, and
+// all errors are returned together; only the end of ctx or of the hold stops it.
+func (s *Server) revokeNativeRecoveryCredentials(ctx context.Context, all []users.User, step func()) error {
+	if !errors.Is(sso.RequireNativeRestoreReleased(s.stateDir), sso.ErrNativeRestoreHold) {
 		return sso.ErrNativeRecovery
 	}
-	return s.revokeUserCredentials(u, "", true)
+	ids := make([]string, len(all))
+	for i, u := range all {
+		ids[i] = u.ID
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	errs := []error{s.revokeSharedCredentials(ctx, ids, "")}
+	step()
+	for _, u := range all {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		if !errors.Is(sso.RequireNativeRestoreReleased(s.stateDir), sso.ErrNativeRestoreHold) {
+			errs = append(errs, sso.ErrNativeRecovery)
+			break
+		}
+		if s.ssoLifecycle.ValidateNativeUserOwnership(s.stateDir, u) != nil {
+			errs = append(errs, sso.ErrNativeRecovery)
+		} else if err := s.revokeUserCredentialsHeld(ctx, u, "", true, endingOf(u), true, nil, nil); err != nil {
+			errs = append(errs, err)
+		}
+		step()
+	}
+	return errors.Join(errs...)
+}
+
+// revokeSharedCredentials ends what one store keeps for every account: the sessions, except
+// keepSessionToken, and the AI agent tokens. Without a global store no agent token can be used
+// either: withMCPAuth refuses every one then.
+func (s *Server) revokeSharedCredentials(ctx context.Context, userIDs []string, keepSessionToken string) error {
+	if len(userIDs) == 0 {
+		return nil
+	}
+	err := s.revokeUsersSessions(ctx, userIDs, keepSessionToken)
+	if s.globalStore == nil {
+		return err
+	}
+	if tokenErr := s.globalStore.DeleteUserAgentTokens(ctx, userIDs...); tokenErr != nil {
+		s.logger.Error("failed to revoke agent tokens", "user_id", userIDs[0], "accounts", strconv.Itoa(len(userIDs)), "error", tokenErr.Error())
+		err = errors.Join(err, fmt.Errorf("revoke AI agent tokens: %w", tokenErr))
+	}
+	return err
 }
 
 func (s *Server) revokeUserCredentials(u users.User, keepSessionToken string, preserveSSOLink bool) error {
@@ -1171,13 +1226,16 @@ func (s *Server) revokeUserCredentials(u users.User, keepSessionToken string, pr
 }
 
 func (s *Server) revokeUserCredentialsContext(ctx context.Context, u users.User, keepSessionToken string, preserveSSOLink bool) error {
-	// Callers pass the account as they just wrote it: inactive after a deactivation, and for a
-	// password or second factor reset on somebody already deactivated.
-	why := credentialsChanged
+	return s.revokeUserCredentialsHeld(ctx, u, keepSessionToken, preserveSSOLink, endingOf(u), false, nil, nil)
+}
+
+// endingOf takes the account as the caller just wrote it: inactive after a deactivation, and
+// for a password or second factor reset on somebody already deactivated.
+func endingOf(u users.User) deviceEnding {
 	if !u.Active {
-		why = accessEnded
+		return accessEnded
 	}
-	return s.revokeUserCredentialsHeld(ctx, u, keepSessionToken, preserveSSOLink, why, nil, nil)
+	return credentialsChanged
 }
 
 // deviceEnding is why every device of an account ends, which decides what each is told.
@@ -1198,7 +1256,10 @@ const (
 // under the same pairing locks: guard, before anything is revoked (false
 // revokes nothing), and after, once everything was revoked without error. An
 // activation uses them so that its check, clean-up and write are one step.
-func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, keepSessionToken string, preserveSSOLink bool, why deviceEnding, guard func() (bool, error), after func() error) error {
+// recovery is the clean-up after a restore: revokeSharedCredentials was called for u already,
+// and no write is begun once ctx has ended. Everybody else's revocation, once begun, is
+// carried through whatever becomes of ctx.
+func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, keepSessionToken string, preserveSSOLink bool, why deviceEnding, recovery bool, guard func() (bool, error), after func() error) error {
 	deadline, bounded := vol.LockDeadline(ctx)
 	if bounded {
 		if err := ctx.Err(); err != nil {
@@ -1255,15 +1316,24 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 			return err
 		}
 	}
-	if err := s.revokeUserSessions(u.ID, keepSessionToken); err != nil {
+	writes := context.Background()
+	if recovery {
+		writes = ctx
+	} else if err := s.revokeSharedCredentials(writes, []string{u.ID}, keepSessionToken); err != nil {
 		errs = append(errs, err)
 	}
-	if err := s.revokeUserDevices(u.ID, why); err != nil {
+	if err := s.revokeUserDevices(writes, u.ID, why); err != nil {
 		errs = append(errs, err)
+	}
+	if err := writes.Err(); err != nil {
+		return errors.Join(append(errs, err)...)
 	}
 	s.dropPendingDevicesLocked(u.ID)
 	// Remove any legacy app-password hash retained by an upgrade.
 	if err := vol.OpenDocument(s.userCardDAVAuthPath(u.ID)).Update(func() error {
+		if err := writes.Err(); err != nil {
+			return err
+		}
 		if err := vol.RemoveFile(s.userCardDAVAuthPath(u.ID)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -1271,14 +1341,6 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 	}); err != nil {
 		s.logger.Error("failed to revoke carddav credential", "user_id", u.ID, "error", err.Error())
 		errs = append(errs, fmt.Errorf("remove CardDAV credential: %w", err))
-	}
-	// AI agent tokens. Without a global store none can be used either: withMCPAuth
-	// refuses every token then.
-	if s.globalStore != nil {
-		if err := s.globalStore.DeleteUserAgentTokens(ctx, u.ID); err != nil {
-			s.logger.Error("failed to revoke agent tokens", "user_id", u.ID, "error", err.Error())
-			errs = append(errs, fmt.Errorf("revoke AI agent tokens: %w", err))
-		}
 	}
 	// Cut off the linked SSO identity — by flag, and only for an account that
 	// has a credential of its own to fall back on.
@@ -1301,44 +1363,13 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 		s.logger.Info("kept sso link: account has no other credential",
 			"user_id", u.ID)
 	}
-	// Rotate the subscriber ID last, once the devices are gone.
-	//
-	// Everything above revokes something that EXISTS: a session, a device row, a
-	// stored credential. An outstanding native pairing token is none of those —
-	// it is a stateless HMAC over {sub, exp, nonce, purpose}, signed with the
-	// server-wide pairing secret and bound to nothing this function touches. So
-	// a token minted before an admin password reset still redeemed after one and
-	// minted a fresh device credential on an account the
-	// admin believed was secured. The single-use nonce guard does not help: the
-	// token is redeemed exactly once, just later than intended.
-	//
-	// Rotating the subscriber ID kills every outstanding token at once, because
-	// their Sub stops resolving to any account. The stale index entry has to go
-	// with it — subIndex is a lazily-rebuilt cache, so leaving the old ID mapped
-	// would keep answering for exactly the tokens this is meant to invalidate.
-	if err := s.withUserStoreForRevocation(u.ID, func(store *state.Store) error {
-		previous, err := store.RotateSubscriberID()
-		if err != nil {
-			s.logger.Error("failed to rotate subscriber id", "user_id", u.ID, "error", err.Error())
-			return fmt.Errorf("rotate subscriber id: %w", err)
-		}
-		if previous != "" {
-			s.userMu.Lock()
-			delete(s.subIndex, previous)
-			s.userMu.Unlock()
-		}
-		return nil
-	}); err != nil {
-		errs = append(errs, fmt.Errorf("revoke subscriber id: %w", err))
-	}
-
 	if err := errors.Join(errs...); err != nil || after == nil {
 		return err
 	}
 	return after()
 }
 
-// revokeUserDevices removes every browser push subscription and paired native device for userID from both
+// revokeUserDevices removes every browser push subscription, paired native device and open pairing token of userID from both
 // the per-user store and the global deviceIndex, so an admin-driven
 // deactivate / password-reset / MFA-clear cuts off device access with the same
 // action that cuts off web sessions (see revokeUserSessions). Best-effort:
@@ -1346,17 +1377,23 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 // succeeds.
 //
 // why comes from the caller, not from the account as it is now: an activation clears old
-// devices while the account is still inactive.
-func (s *Server) revokeUserDevices(userID string, why deviceEnding) error {
+// devices while the account is still inactive. No write is begun once ctx has ended.
+func (s *Server) revokeUserDevices(ctx context.Context, userID string, why deviceEnding) error {
 	return s.withUserStoreForRevocation(userID, func(store *state.Store) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// First, so that a pairing which is not serialized with this either fails its check of
+		// the ID or is among the devices below.
+		tokenErr := s.revokePairingTokens(store, userID)
 		// A failure here is reported, but the devices are ended first.
-		pushErr := store.EndNotificationSubscriptions(func(state.NotificationSubscription) bool { return true })
+		pushErr := store.EndNotificationSubscriptions(func(state.NotificationSubscription) bool { return ctx.Err() == nil })
 		if pushErr != nil {
 			pushErr = fmt.Errorf("remove browser push subscriptions: %w", pushErr)
 		}
 		devices, err := store.ListNativeDevicesStrict()
 		if err != nil {
-			return errors.Join(pushErr, err)
+			return errors.Join(tokenErr, pushErr, err)
 		}
 		var named, plain []state.NativeDevice // named are told why
 		for _, dev := range devices {
@@ -1369,15 +1406,18 @@ func (s *Server) revokeUserDevices(userID string, why deviceEnding) error {
 				plain = append(plain, dev)
 			}
 		}
-		errs := []error{pushErr}
-		if err := s.recordEndedNativeDevice(context.Background(), why == accessReturning, named...); err != nil {
+		errs := []error{tokenErr, pushErr}
+		if err := s.recordEndedNativeDevice(ctx, why == accessReturning, named...); err != nil {
 			// Their rows stay, for a retry. Somebody who lost their access is refused by
 			// the account itself meanwhile.
 			errs = append(errs, fmt.Errorf("record revoked native devices: %w", err))
 			named = nil
 		}
 		for _, dev := range append(plain, named...) {
-			if _, err := s.removeRevokedNativeDevice(context.Background(), store, dev); err != nil {
+			if err := ctx.Err(); err != nil {
+				return errors.Join(append(errs, err)...)
+			}
+			if _, err := s.removeRevokedNativeDevice(ctx, store, dev); err != nil {
 				errs = append(errs, fmt.Errorf("remove native device %q: %w", dev.DeviceID, err))
 				continue
 			}
@@ -1387,6 +1427,36 @@ func (s *Server) revokeUserDevices(userID string, why deviceEnding) error {
 		}
 		return errors.Join(errs...)
 	})
+}
+
+// revokePairingTokens rotates the subscriber ID.
+//
+// Everything else revokes something that EXISTS: a session, a device row, a
+// stored credential. An outstanding native pairing token is none of those —
+// it is a stateless HMAC over {sub, exp, nonce, purpose}, signed with the
+// server-wide pairing secret and bound to nothing the others touch. So
+// a token minted before an admin password reset still redeemed after one and
+// minted a fresh device credential on an account the
+// admin believed was secured. The single-use nonce guard does not help: the
+// token is redeemed exactly once, just later than intended.
+//
+// Rotating the subscriber ID kills every outstanding token at once, because
+// their Sub stops resolving to any account. The stale index entry has to go
+// with it — subIndex is a lazily-rebuilt cache, so leaving the old ID mapped
+// would keep answering for exactly the tokens this is meant to invalidate.
+// It also ends every proof still being checked (proofStamp.Subscriber).
+func (s *Server) revokePairingTokens(store *state.Store, userID string) error {
+	previous, err := store.RotateSubscriberID()
+	if err != nil {
+		s.logger.Error("failed to rotate subscriber id", "user_id", userID, "error", err.Error())
+		return fmt.Errorf("rotate subscriber id: %w", err)
+	}
+	if previous != "" {
+		s.userMu.Lock()
+		delete(s.subIndex, previous)
+		s.userMu.Unlock()
+	}
+	return nil
 }
 
 // rescanDeviceIndex rebuilds deviceID -> userID across every per-user store.
@@ -1429,7 +1499,11 @@ func (s *Server) rescanDeviceIndex() {
 // selected owner's normal userStore and device/mail admission still validate
 // current storage, ownership, restore state and credentials on every request.
 func (s *Server) deviceDiscoveryRows(userID string) ([]state.NativeDevice, error) {
-	if store, err := state.OpenReadOnly(s.userStateDir(userID)); err == nil {
+	// With an older state.json still beside it, the database may be empty: importing it needs
+	// the path below.
+	if store, err := state.OpenReadOnly(s.userStateDir(userID)); err == nil && s.userHasOldState(userID) {
+		_ = store.Close()
+	} else if err == nil {
 		devices, readErr := store.ListNativeDevicesStrict()
 		closeErr := store.Close()
 		if readErr == nil && closeErr == nil {

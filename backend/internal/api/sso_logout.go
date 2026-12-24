@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -450,11 +449,8 @@ func (s *Server) revokeNativeDevicesCoveredBy(ctx context.Context, event sso.Log
 	}
 
 	// If this user has never created a per-user state database, they hold no devices.
-	statePath := filepath.Join(s.userStateDir(u.ID), "state.db")
-	if !dbbackend.Postgres() {
-		if _, stErr := os.Stat(statePath); errors.Is(stErr, os.ErrNotExist) {
-			return 0, nil
-		}
+	if !s.userHasState(u.ID) {
+		return 0, nil
 	}
 	removed := 0
 	var pushErr error // reported, so the logout is delivered again, but the devices end first
