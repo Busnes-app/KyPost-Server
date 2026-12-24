@@ -1,11 +1,12 @@
 // @vitest-environment node
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { confirmContactPGPKey, createContact, listContacts, searchContacts, updateContact, deleteContact, uploadContactPhoto, type Contact } from "../api/contacts";
+import { HttpError } from "../api/client";
 import { createGroup, deleteGroup, listGroups } from "../api/groups";
 import { lock, unlockWithArmoredKey } from "./keyVault";
 import { getPGPMessagePayload, checkPGPRecipients, resolveRecipientKeys } from "../api/pgp";
 import { exportBook, importBook } from "./contactFiles";
-import { setContactSession, openPhoto, localSigners, withBook, migrateWithoutMissingPhotos } from "./contactBook";
+import { setContactSession, openPhoto, localSigners, readBookOnly, withBook, migrateWithoutMissingPhotos } from "./contactBook";
 import { wasmEngine } from "./pgpEngineWasm";
 import type { CachedKek } from "../ky-ui/keyring.js";
 
@@ -376,4 +377,45 @@ it("round-trips literal apostrophes and spreadsheet prefixes in hosted CSV", asy
   expect(text).not.toContain("\"=example\"");
   expect(await importBook(new File([csv], "contacts.csv"))).toMatchObject({ imported: notes.length });
   expect((await listContacts()).map(row => row.notes)).toEqual(notes);
+});
+
+it("reads a book for the export and writes nothing: encrypted, or from before the encryption without a key", async () => {
+  const group = { id: "g1", name: "Family" };
+  const legacy = [{ ...input, uid: "old", photoRef: "old.png", groupIDs: ["g1", "gone"], createdAt: "", updatedAt: "", rev: 1 }];
+  snapshot.legacy = legacy;
+  Object.assign(snapshot, { groups: [group] });
+  setContactSession({ scope, load: async () => null });
+  const fetched = vi.fn(async (_url: string) => new Response("photo bytes", { headers: { "Content-Type": "image/png" } }));
+  vi.stubGlobal("fetch", fetched);
+  try {
+    const plain = (await readBookOnly())!;
+    const card = await (await exportBook(plain.rows, "vcard", plain.groups, plain.photo)).text();
+    expect(card).toContain("Secret Person");
+    expect(card).toContain("CATEGORIES:Family\r\n");
+    expect(card).toContain("PHOTO:data:image/png;base64," + btoa("photo bytes"));
+    expect(fetched.mock.calls[0][0]).toContain("/api/contacts/old/photo");
+    fetched.mockImplementation(async () => new Response("", { status: 404 }));
+    expect(await plain.photo(plain.rows[0])).toBe("");
+    fetched.mockImplementation(async () => new Response("", { status: 503 }));
+    await expect(plain.photo(plain.rows[0])).rejects.toThrow();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  expect(api.putJSON).not.toHaveBeenCalled();
+  expect(api.postJSON).not.toHaveBeenCalled();
+
+  delete snapshot.legacy;
+  setContactSession({ scope, load: async () => key });
+  await createContact(input);
+  api.putJSON.mockClear();
+  const sealed = (await readBookOnly())!;
+  expect(sealed.rows).toMatchObject([input]);
+  api.getJSON.mockRejectedValueOnce(new HttpError("gone", 404, null));
+  expect(await sealed.photo({ ...sealed.rows[0], photoRef: "a".repeat(64) + ".enc" })).toBe("");
+  api.getJSON.mockRejectedValueOnce(new HttpError("down", 503, null));
+  await expect(sealed.photo({ ...sealed.rows[0], photoRef: "a".repeat(64) + ".enc" })).rejects.toThrow("down");
+  setContactSession({ scope, load: async () => null });
+  expect(await readBookOnly()).toBeNull();
+  expect(api.putJSON).not.toHaveBeenCalled();
+  expect(api.postJSON).not.toHaveBeenCalled();
 });

@@ -34,6 +34,8 @@ import { engineModule, PgpEngineLoadError } from "./pgpEngine";
 import { acceptCommittedPGPKey, loadPGPSession } from "./pgpSession";
 
 const APP = "kypost";
+/** Where an export-only sign-in lands; the server sends it there whatever was asked for. */
+export const EXPORT_PAGE = "/settings/account?tab=export";
 export const KEYRING_PREFIX = "keyring/1:";
 const PENDING = "kypost-keyring-pending";
 const RESTARTED = "kypost-keyring-restarted";
@@ -204,6 +206,21 @@ export async function bringUpHostedKeyring(scope: KeyringScope): Promise<void> {
     }
     set({ status: "retry", message: e instanceof PgpEngineLoadError ? e.message : message });
   }
+}
+
+/**
+ * An export-only session's key: the one its sign-in handed over, or one kept from before. Unlike
+ * bringUpHostedKeyring it sets nothing up and writes nothing to the server. False: no key here.
+ */
+export async function bringUpExportKey(scope: KeyringScope): Promise<boolean> {
+  setContactSession({ scope, load: () => loadCachedKek(getStore(), scopeList(scope)) });
+  if (fragment || sessionStorage.getItem(PENDING)) {
+    sessionStorage.removeItem(PENDING);
+    try {
+      await claimAndOpen(scope, `${location.origin}/api/auth/oidc/callback`);
+    } catch { /* a key from before still works */ }
+  }
+  return !!(await loadCachedKek(getStore(), scopeList(scope)).catch(() => null));
 }
 
 async function restartOnce(scope: KeyringScope, message: string): Promise<void> {

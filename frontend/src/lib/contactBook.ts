@@ -1,6 +1,6 @@
 import type { Group } from "../api/groups";
 import { openEnvelope, sealEnvelope, type CachedKek } from "../ky-ui/keyring.js";
-import { apiURL, getJSON, putJSON, postJSON } from "../api/client";
+import { apiURL, getJSON, HttpError, putJSON, postJSON } from "../api/client";
 import type { Contact, ContactInput } from "../api/contacts";
 import type { KeyringScope } from "./hostedKeyring";
 import { isUnlocked, requireUnlockedKeyMaterial } from "./keyVault";
@@ -152,17 +152,65 @@ export function migrateWithoutMissingPhotos() {
   return transact(session, (_rows, _groups, _stage, omitted) => omitted, false, true);
 }
 
+async function loadSnapshot({ scope }: Session) {
+  const snap = await getJSON<Snapshot>(path);
+  if (snap.subject !== scope.userId || snap.org !== scope.orgId || !Number.isSafeInteger(snap.revision) || snap.revision < 0)
+    throw new Error("Contact account changed. Sign in again.");
+  return snap;
+}
+
+const bookContext = ({ orgId, userId }: KeyringScope, record: CachedKek, revision: number) => ({ app: "kypost", orgId, userId,
+  purpose: "contacts/1/" + revision, keyVersion: record.key_version });
+const openBook = async (scope: KeyringScope, record: CachedKek, book: Book, revision: number) => new TextDecoder("utf-8", { fatal: true }).decode(
+  await openEnvelope(record.kek, bookContext(scope, record, revision), decode(book.envelope)));
+
+/** The address book of an export-only session. `photo` answers "" for one that can't be had. */
+export type ReadOnlyBook = { rows: Contact[]; groups: Group[]; photo: (row: Contact) => Promise<string> };
+
+/**
+ * Reads the address book and writes nothing: unlike withBook it leaves one from before the
+ * encryption as it is, which needs no key. Null: the book is encrypted and no key is here.
+ */
+export async function readBookOnly(): Promise<ReadOnlyBook | null> {
+  const active = session;
+  if (!active) throw new Error("No hosted keyring.");
+  const snap = await loadSnapshot(active);
+  let book: { rows: Contact[]; groups: Group[] } = { rows: snap.legacy ?? [], groups: snap.groups ?? [] };
+  let load = plainPhoto;
+  if (snap.book) {
+    const record = await active.load();
+    if (!record) return null;
+    book = JSON.parse(await openBook(active.scope, record, snap.book, snap.revision));
+    load = row => openPhoto(row.photoRef!);
+  }
+  const photo = async (row: Contact) => {
+    try {
+      return await load(row);
+    } catch (e) {
+      // Lost or damaged: the rest must still come out. Anything else can be tried again.
+      if (e instanceof HttpError ? e.status !== 404 : e instanceof TypeError) throw e;
+      return "";
+    }
+  };
+  const known = new Set(book.groups.map(g => g.id));
+  const rows = book.rows.map(row => ({ ...row, groupIDs: row.groupIDs?.filter(id => known.has(id)) }));
+  return { rows, groups: book.groups, photo };
+}
+
+async function plainPhoto(row: Contact) {
+  const res = await fetch(apiURL("/api/contacts/" + encodeURIComponent(row.uid) + "/photo"), { redirect: "error", cache: "no-store" });
+  if (!res.ok) throw new HttpError("Cannot read a contact photo.", res.status, null);
+  const type = res.headers.get("Content-Type") ?? "";
+  if (!photoTypes.includes(type)) throw new Error("Not a contact photo.");
+  return "data:" + type + ";base64," + encode(new Uint8Array(await res.arrayBuffer()));
+}
+
 async function applyBook<T>(active: Session, operation: BookOperation<T>, write: boolean, stage: Stage, omitMissing: boolean): Promise<T> {
   const { scope } = active;
   const record = await active.load();
   if (!record || active !== session) throw new Error("Unlock your address book first.");
-  const snap = await getJSON<Snapshot>(path);
-  if (snap.subject !== scope.userId || snap.org !== scope.orgId || !Number.isSafeInteger(snap.revision) || snap.revision < 0)
-    throw new Error("Contact account changed. Sign in again.");
-  const context = (revision: number) => ({ app: "kypost", orgId: scope.orgId, userId: scope.userId,
-    purpose: "contacts/1/" + revision, keyVersion: record.key_version });
-  const open = async (book: Book, revision: number) => new TextDecoder("utf-8", { fatal: true }).decode(
-    await openEnvelope(record.kek, context(revision), decode(book.envelope)));
+  const snap = await loadSnapshot(active);
+  const open = (book: Book, revision: number) => openBook(scope, record, book, revision);
   let rows: Contact[], groups: Group[];
   let omitted = 0;
   if (snap.book === null) {
@@ -179,7 +227,7 @@ async function applyBook<T>(active: Session, operation: BookOperation<T>, write:
     if (rows.length > 10000) throw new Error("The address book holds at most 10,000 contacts.");
     const plaintext = JSON.stringify({ rows, groups });
     const revision = snap.revision + 1;
-    const envelope = encode(await sealEnvelope(record.kek, context(revision), utf8.encode(plaintext)));
+    const envelope = encode(await sealEnvelope(record.kek, bookContext(scope, record, revision), utf8.encode(plaintext)));
     const book = { envelope, photos: rows.flatMap(row => row.photoRef ? [row.photoRef] : []), index: await indexFor(rows, record, scope) };
     if (await open(book, revision) !== plaintext || active !== session) throw new Error("Could not verify encrypted contacts.");
     const payload = { revision: snap.revision, subject: scope.userId, org: scope.orgId, book };

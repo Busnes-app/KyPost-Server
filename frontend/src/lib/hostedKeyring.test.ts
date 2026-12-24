@@ -154,6 +154,20 @@ describe("hosted keyring", () => {
     expect((await import("./pgpSession")).pgpSessionState().unlocked).toBe(true);
   });
 
+  it("opens the handed-over key for an export and sets nothing up, and keeps an older key when the handoff fails", async () => {
+    const { mod } = await handoff();
+    expect(await mod.bringUpExportKey(SCOPE)).toBe(true);
+    expect(kekRecord!.kek.extractable).toBe(false);
+    expect(calls.map((c) => c.path)).toEqual(["/api/auth/oidc/login", "/api/auth/sso/keyring-binding"]);
+    calls = [];
+    const kept = kekRecord;
+    const again = await handoff({ tamperCode: true });
+    expect(await again.mod.bringUpExportKey(SCOPE)).toBe(true);
+    expect(kekRecord).toBe(kept);
+    kekRecord = undefined;
+    expect(await again.mod.bringUpExportKey(SCOPE)).toBe(false);
+  }, 30_000);
+
   it("stops on the engine's own message, claiming and saving nothing, when the engine cannot load; a later try finishes", async () => {
     const { mod } = await handoff();
     engine.fails = true;

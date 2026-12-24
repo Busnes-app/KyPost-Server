@@ -8,6 +8,7 @@ import { wipeForSignOut } from "../lib/hostedKeyring";
 import { AppMark } from "./read/icons";
 import { APP_NAME } from "../brand";
 import { LegalFooter } from "../components/LegalFooter";
+import { ContactsExport } from "../settings/sections/ContactsExport";
 import { MailExport } from "../settings/sections/MailExport";
 
 /**
@@ -51,12 +52,13 @@ export function ExportOnlyPage({ auth }: { auth: AuthState }) {
           <SessionMovedNotice />
           <div role="status">
             <h2>Download your data</h2>
-            <p>Your organisation is not active, so nothing else in {APP_NAME} is available. If it is being deleted, download a copy of your mail now: when the deletion completes, it cannot be recovered.</p>
+            <p>Your organisation is not active, so nothing else in {APP_NAME} is available. If it is being deleted, download a copy of your mail and contacts now: when the deletion completes, it cannot be recovered.</p>
           </div>
           {/* MailExport reads the session as signed in; the server admits only the export. */}
           <AuthContext.Provider value={{ ...auth, authenticated: true }}>
             <MailExport />
           </AuthContext.Provider>
+          {auth.keyring ? <ContactsExport scope={auth.keyring} /> : null}
           <button type="button" className="button secondary" onClick={() => void signOut()}>Sign out</button>
         </div>
       </div>

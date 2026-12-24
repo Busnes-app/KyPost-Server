@@ -18,11 +18,12 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
+// withBookMember admits a hosted member's browser. An export-only session may only read.
 func (s *Server) withBookMember(next http.HandlerFunc) http.HandlerFunc {
 	return s.withAuth(func(w http.ResponseWriter, r *http.Request) {
 		ac, _ := authContextFromContext(r.Context())
 		sess, _, ok := s.sessionOf(r)
-		if !ok || !ac.SSOSession || ac.ExportOnly || sess.SSOAppAdmin || sess.SSO.Subject == "" {
+		if !ok || !ac.SSOSession || ac.ExportOnly && r.Method != http.MethodGet || sess.SSOAppAdmin || sess.SSO.Subject == "" {
 			http.Error(w, "hosted member session required", http.StatusForbidden)
 			return
 		}
