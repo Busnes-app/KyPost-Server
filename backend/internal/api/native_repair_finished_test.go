@@ -1,0 +1,97 @@
+//go:build linux
+
+package api
+
+import (
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
+)
+
+// Records of people who are gone are finished, so the "provisioning stuck" warning names only
+// somebody who waits for a mailbox: a person who never had an address, one about whom KyIdentity
+// says something again after their erasure, and one whose organisation was deleted.
+func TestRepairFinishesPeopleWhoAreGone(t *testing.T) {
+	withoutMailbox := func(sub string, active bool) map[string]any {
+		u := orgUser(sub, orgA, active)
+		u["emails"] = []map[string]any{{"value": sub + "@signin.test", "type": "work", "primary": true}}
+		return u
+	}
+	for _, c := range []struct {
+		name, sub string
+		tables    bool
+		gone      func(*testing.T, *purgeFixture)
+	}{
+		{"never had an address", "nobox", false, func(t *testing.T, px *purgeFixture) {
+			directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.updated", "off", 2, withoutMailbox("nobox", false)))
+		}},
+		{"never had an address, then erased", "nobox", false, func(t *testing.T, px *purgeFixture) {
+			directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.updated", "off", 2, withoutMailbox("nobox", false)))
+			directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.erased", "erased", 3, withoutMailbox("nobox", false)))
+		}},
+		{"erased, then named again", "member-a2", false, func(t *testing.T, px *purgeFixture) {
+			directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.erased", "erased", 2, orgUser("member-a2", orgA, false)))
+			if err := px.srv.runPurges(t.Context(), time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.updated", "again", 3, orgUser("member-a2", orgA, false)))
+		}},
+		{"the organisation was deleted", "member-b", true, func(t *testing.T, px *purgeFixture) {
+			mountServerDocuments(t, px.srv)
+			px.srv.inlineProvisionRate = newKeyedLimiter(0, 0) // the removal is left to the worker
+			directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.updated", "off", 2, orgUser("member-b", orgB, false)))
+			setOrg(t, px.db, orgB, "deleted", true, "{}")
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if c.tables {
+				dbbackend.RequirePostgres(t)
+			}
+			var err error
+			px := newPurgeFixture(t)
+			srv := px.srv
+			issuer := srv.ssoStore.Load().IssuerURL
+			if rec := postDirectory(t, srv, testSyncKey, "user.created", "new", 1, withoutMailbox("nobox", true)); rec.Code != http.StatusOK {
+				t.Fatal(rec.Code, rec.Body)
+			}
+			waiting := withoutMailbox("waiting", true)
+			directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "waiting", 1, waiting))
+			c.gone(t, px)
+			logs := &syncBuffer{}
+			if srv.logger, err = logging.NewWithOutput(logs); err != nil {
+				t.Fatal(err)
+			}
+			start, old := time.Now(), repairNow
+			defer func() { repairNow = old }()
+			for _, after := range []time.Duration{0, 20 * time.Minute} {
+				repairNow = func() time.Time { return start.Add(after) }
+				srv.repairPass(t.Context(), issuer)
+			}
+			left, err := srv.ssoLifecycle.NativeDirectoryRepairSubjects(t.Context(), issuer, srv.users)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"nobox", "waiting"}
+			if c.sub == "nobox" {
+				want = want[1:]
+			}
+			if slices.Sort(left); !slices.Equal(left, want) {
+				t.Fatalf("still unfinished: %v, want %v: %s", left, want, logs.take())
+			}
+			// Whoever waits for an address is still reported.
+			if out := logs.take(); !strings.Contains(out, "provisioning stuck") || !strings.Contains(out, fmt.Sprintf(`"deferred":"%d"`, len(want))) {
+				t.Fatalf("the warning: %s", out)
+			}
+			a, ok, err := srv.ssoLifecycle.NativeAssignment(issuer, c.sub)
+			if err != nil || !ok || a.Status != "applied" || a.DesiredActive {
+				t.Fatalf("the record: %+v %v %v", a, ok, err)
+			}
+		})
+	}
+}

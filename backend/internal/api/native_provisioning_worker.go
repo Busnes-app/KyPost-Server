@@ -59,10 +59,15 @@ func (s *Server) reconcileNativeSubject(ctx context.Context, issuer, subject str
 					return err
 				}
 				if o.Status == "deleted" {
-					if d, known, derr := s.ssoLifecycle.Directory(issuer, subject); derr == nil && known {
-						captureRepairVersion(ctx, d.Revision, d.Digest)
+					// Nobody gets a mailbox there any more. A removal is still finished, or it
+					// would count as unfinished for as long as the record is kept.
+					d, known, derr := s.ssoLifecycle.Directory(issuer, subject)
+					if derr != nil || !known || d.Resource == nil || d.Active {
+						if derr == nil && known {
+							captureRepairVersion(ctx, d.Revision, d.Digest)
+						}
+						return tenancy.ErrNotServed
 					}
-					return tenancy.ErrNotServed
 				}
 			}
 			return s.reconcileNativeSubjectHeld(ctx, issuer, subject)
