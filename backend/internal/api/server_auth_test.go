@@ -34,12 +34,12 @@ func (s *Server) testChallenge(userID string) (mfa.Challenge, error) {
 }
 
 // mintTestPairing is a pairing token for somebody who has proven who they are just now.
-func (s *Server) mintTestPairing(subscriberID string, direct bool, ssoID *sso.SessionIdentity) (string, time.Time, error) {
+func (s *Server) mintTestPairing(account, subscriberID string, direct bool, ssoID *sso.SessionIdentity) (string, time.Time, error) {
 	mark, err := s.revocationMark(context.Background())
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	return s.mintToken(pairingTokenClaims{Sub: subscriberID, Purpose: pairingPurposeNativeDevice, Direct: direct, SSO: ssoID, Revocations: mark + 1}, time.Minute)
+	return s.mintToken(pairingTokenClaims{Account: account, Sub: subscriberID, Purpose: pairingPurposeNativeDevice, Direct: direct, SSO: ssoID, Revocations: mark + 1}, time.Minute)
 }
 
 // testSessionProof is testProof for the account token is signed in as.

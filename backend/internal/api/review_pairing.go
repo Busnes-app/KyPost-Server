@@ -51,6 +51,6 @@ func (s *Server) handleReviewPairing(w http.ResponseWriter, r *http.Request) {
 	store, subscriberID, ok := s.provenPairingSubscriber(r.Context(), w, u.ID, proof, nil, func() { writeSignInChanged(w) })
 	if ok {
 		// direct: the token goes back to the client that proved the credential itself.
-		s.writePairingResponseWithSSO(w, store, subscriberID, proof, true, nil)
+		s.writePairingResponseWithSSO(w, store, u.ID, subscriberID, proof, true, nil)
 	}
 }

@@ -488,7 +488,7 @@ func TestPairingLinkAfterARevocation(t *testing.T) {
 		if id, err = store.GetOrCreateSubscriberID(); err != nil {
 			t.Fatal(err)
 		}
-		if token, _, err = s.mintTestPairing(id, true, nil); err != nil {
+		if token, _, err = s.mintTestPairing("", id, true, nil); err != nil {
 			t.Fatal(err)
 		}
 		return id, token

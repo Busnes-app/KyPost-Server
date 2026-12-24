@@ -36,6 +36,7 @@ func (l *Logger) Suite() *kylog.Logger  { return l.suite }
 var (
 	_ = kylog.DeclareString("accounts")
 	_ = kylog.DeclareString("actor")
+	_ = kylog.DeclareString("since")
 	_ = kylog.DeclareString("task_id")
 	_ = kylog.DeclareString("target")
 	_ = kylog.DeclareString("result")

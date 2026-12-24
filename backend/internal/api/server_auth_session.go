@@ -486,10 +486,9 @@ func (s *Server) verifyLogin(w http.ResponseWriter, r *http.Request, accountLock
 	// Transparently upgrade a hash written at an older, cheaper Argon2id cost.
 	// Best-effort: a failure keeps the old hash and retries next sign-in.
 	if users.NeedsRehash(u.PasswordHash) {
-		if upgraded, err := s.users.RehashPassword(r.Context(), u.ID, authSecret); err != nil {
+		// u becomes the account as written: the caller stamps it (signInVersion).
+		if err := s.users.RehashPassword(r.Context(), &u, authSecret); err != nil {
 			s.logger.Error("password hash upgrade failed", "user_id", u.ID, "error", err.Error())
-		} else {
-			u = upgraded // the caller stamps the account as it is now (signInVersion)
 		}
 	}
 	// A correct password proves whoever is at this address holds THIS

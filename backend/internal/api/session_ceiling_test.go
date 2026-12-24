@@ -300,7 +300,7 @@ func TestHostedNativeDeviceCeilingAndBackchannelLogout(t *testing.T) {
 
 	pairDirectWithSSO := func(pushTok string, ssoID *sso.SessionIdentity) (string, string) {
 		t.Helper()
-		pt, _, err := srv.mintTestPairing(subID, true, ssoID)
+		pt, _, err := srv.mintTestPairing("", subID, true, ssoID)
 		if err != nil {
 			t.Fatalf("mintTestPairing: %v", err)
 		}
@@ -413,7 +413,7 @@ func TestHostedNativeDeviceCeilingAndBackchannelLogout(t *testing.T) {
 	}
 
 	// In-flight pairing token for already-logged-out sid-dev-1 must be refused on register.
-	ptLoggedOut, _, err := srv.mintTestPairing(subID, true, sso1)
+	ptLoggedOut, _, err := srv.mintTestPairing("", subID, true, sso1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1260,7 +1260,7 @@ func TestHostedPairingRejectsMissingSSOBinding(t *testing.T) {
 	clientID := srv.ssoStore.Load().ClientID
 	registerWith := func(name string, direct bool, ssoID *sso.SessionIdentity) *httptest.ResponseRecorder {
 		t.Helper()
-		pt, _, err := srv.mintTestPairing(subID, direct, ssoID)
+		pt, _, err := srv.mintTestPairing("", subID, direct, ssoID)
 		if err != nil {
 			t.Fatalf("mintTestPairing(%s): %v", name, err)
 		}

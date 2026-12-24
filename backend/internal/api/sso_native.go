@@ -791,7 +791,9 @@ func (s *Server) persistNativeSSODevice(ctx context.Context, userID string, dev 
 	for _, id := range pruned {
 		delete(s.deviceIndex, id)
 	}
-	s.deviceIndex[dev.DeviceID] = userID
+	if !dbbackend.Postgres() {
+		s.deviceIndex[dev.DeviceID] = userID
+	}
 	s.userMu.Unlock()
 	return nil
 }

@@ -87,7 +87,7 @@ func TestDaemonHealthReportsAStuckTick(t *testing.T) {
 	t.Cleanup(func() { p.Stop(); p.Wait(); _ = store.Close() })
 	select {
 	case <-mail.entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("the tick did not reach the mailbox")
 	}
 	age := func(d time.Duration) {
@@ -100,8 +100,19 @@ func TestDaemonHealthReportsAStuckTick(t *testing.T) {
 			w.since = time.Now().Add(-d)
 		}
 	}
+	// served waits for a report begun after the last change: the first to arrive may have been
+	// under way before it, the next can't have been, since one publisher writes them in turn.
 	served := func() health.Status {
-		time.Sleep(200 * time.Millisecond)
+		for range 2 {
+			if err := store.SetDaemonHealth(""); err != nil {
+				t.Fatal(err)
+			}
+			for deadline := time.Now().Add(time.Minute); store.DaemonHealth() == ""; time.Sleep(daemonHeartbeatInterval) {
+				if time.Now().After(deadline) {
+					t.Fatal("no report from the daemon")
+				}
+			}
+		}
 		return health.MergeDaemonReport(health.Status{Healthy: true}, store.DaemonHealth(), time.Now())
 	}
 	age(tickTimeout + time.Minute)

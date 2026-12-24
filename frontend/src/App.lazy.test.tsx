@@ -76,12 +76,14 @@ describe("lazy loading", () => {
     const user = userEvent.setup();
     const { container } = renderAt("/read");
 
-    await user.click(await screen.findByRole("button", { name: "New email" }));
+    // Two chunks load here, the page's and Quill's: no limit but the test's own.
+    const arrives = { timeout: 60_000 };
+    await user.click(await screen.findByRole("button", { name: "New email" }, arrives));
 
     // .ql-editor is Quill's own doing: it exists only if the module loaded and
     // the constructor ran against the compose div.
     await vi.waitFor(() => {
       expect(container.querySelector(".ql-editor")).toBeTruthy();
-    });
-  });
+    }, arrives);
+  }, 120_000);
 });
