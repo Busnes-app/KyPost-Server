@@ -122,6 +122,7 @@ var (
 	_ = kylog.DeclareString("prefix")
 	_ = kylog.DeclareString("processed")
 	_ = kylog.DeclareString("recipient_count")
+	_ = kylog.DeclareString("recipients")
 	_ = kylog.DeclareString("recipient_index")
 	_ = kylog.DeclareString("remedy")
 	_ = kylog.DeclareString("removed")

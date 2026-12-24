@@ -227,5 +227,5 @@ func (s *Server) handlePGPRecipientsCheck(w http.ResponseWriter, r *http.Request
 		}
 		statuses = append(statuses, status)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"results": statuses})
+	writeJSON(w, http.StatusOK, map[string]any{"results": statuses, "encryptedOnly": s.encryptedOnly()})
 }

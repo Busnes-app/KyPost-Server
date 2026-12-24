@@ -42,8 +42,9 @@ var (
 // caller's AuthContext and is not a cross-user hop. Each needs a reason a reviewer can
 // check; adding one is not a way to green the scan.
 var orgAdmitExempt = map[string]string{
-	"keyOwnerOf":   "recipient keys across the whole cell, by owner decision of 23 Dec 2026: its callers use only the public key of one exact address",
-	"internalKeys": "the account keyOwnerOf found (above); only its public key is used",
+	"keyOwnerOf":       "recipient keys across the whole cell, by owner decision of 23 Dec 2026: its callers use only the public key of one exact address",
+	"internalKeys":     "the account keyOwnerOf found (above); only its public key is used",
+	"memberEncryption": "the account keyOwnerOf found (above); only the IDs of its public keys are used",
 	// Authentication: the credential names the account, which becomes the caller.
 	"currentUser":                      orgExemptAuthN + " (the session's account; it sets AuthContext.OrgID)",
 	"mayExportWhilePaused":             orgExemptAuthN + " (the caller's own live session's account, refused as paused; it answers a yes or no)",
