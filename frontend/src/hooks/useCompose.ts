@@ -70,6 +70,20 @@ async function loadQuill(): Promise<typeof Quill> {
   return quill.default;
 }
 
+/**
+ * Puts html into the editor without losing any of it. Quill drops an element it does not
+ * know from its root, with the text inside: <pre>, <div> and plain lists, so most quoted
+ * mail and drafts of other clients. Its own converter keeps that text but folds runs of
+ * spaces, so it only steps in when something would be missing.
+ */
+function fillEditor(editor: Quill, html: string) {
+  const held = () => [(editor.root.textContent ?? "").replace(/\s+/g, ""), editor.root.querySelectorAll("img").length].join("\n");
+  editor.root.innerHTML = html;
+  const given = held();
+  editor.update();
+  if (held() !== given) editor.setContents(editor.clipboard.convert({ html }));
+}
+
 export type Compose = ReturnType<typeof useCompose>;
 
 /** A sent message the server holds for the Send delay, with what reopens it if canceled. */
@@ -319,7 +333,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
 
     const editor = quillInstanceRef.current;
     if (editor && editor.root.innerHTML !== composeHtmlBody) {
-      editor.root.innerHTML = composeHtmlBody;
+      fillEditor(editor, composeHtmlBody);
     }
   }, [composeOpen, composeHtmlBody, quillCtor, quillHost]);
 
