@@ -3,11 +3,13 @@ package app
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -19,17 +21,31 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/wkdpublish"
 )
 
-// freeTCPPort asks the OS for a currently-unused TCP port by briefly binding
-// to port 0 and reading back what it was assigned. WEB_PORT can't just be set
-// to "0" for this: config.WebPort refuses anything outside 1-65535.
+var handedOutPorts sync.Map
+
+// freeTCPPort returns a port for a server that this test starts a moment later. WEB_PORT
+// can't be "0" (config.WebPort refuses anything outside 1-65535), and a port the OS picks
+// for ":0" may go to another listener or an outgoing connection before the server binds it.
+// So this one comes from below the ranges Linux (32768-60999) and macOS (49152-65535) pick
+// from. It is tried on every interface, as the server binds it, and handed out once.
 func freeTCPPort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("failed to find a free port: %v", err)
+	var last error
+	for range 1000 {
+		port := 20000 + rand.IntN(10000)
+		if _, used := handedOutPorts.LoadOrStore(port, true); used {
+			continue
+		}
+		ln, err := net.Listen("tcp", ":"+strconv.Itoa(port))
+		if err != nil {
+			last = err
+			continue
+		}
+		_ = ln.Close()
+		return port
 	}
-	defer ln.Close()
-	return ln.Addr().(*net.TCPAddr).Port
+	t.Fatalf("failed to find a free port: %v", last)
+	return 0
 }
 
 // newGracefulShutdownTestDeps builds a minimal runDeps good enough to start
