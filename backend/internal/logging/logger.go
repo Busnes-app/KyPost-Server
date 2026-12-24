@@ -4,7 +4,10 @@ import (
 	kylog "github.com/Busnes-app/ky-primitives/logging"
 	"io"
 	"log/slog"
+	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Logger adapts existing flat string fields to the suite's filtering handler.
@@ -194,3 +197,34 @@ func redactValue(key, value string) string {
 	}
 	return value
 }
+
+// anyAddress is whatever looks like a mail address inside a text, URL-escaped too.
+var anyAddress = regexp.MustCompile(`(?i)[^\s"'<>(),;:=/?&]+(?:@|%40)[^\s"'<>(),;:=/?&]+`)
+
+// WithoutAddresses is an error's text for the log. A database or storage error can quote what
+// it was reading, so this takes out everything that looks like a mail address, and each known
+// name (a username, a display name, an address) wherever it stands as a whole word.
+func WithoutAddresses(text string, known ...string) string {
+	for _, name := range known {
+		if name = strings.TrimSpace(name); name == "" {
+			continue
+		}
+		var out strings.Builder
+		done := 0
+		for _, at := range regexp.MustCompile(`(?i)`+regexp.QuoteMeta(name)).FindAllStringIndex(text, -1) {
+			before, _ := utf8.DecodeLastRuneInString(text[:at[0]])
+			after, _ := utf8.DecodeRuneInString(text[at[1]:])
+			if inWord(before) || inWord(after) {
+				continue
+			}
+			out.WriteString(text[done:at[0]] + removed)
+			done = at[1]
+		}
+		text = out.String() + text[done:]
+	}
+	return anyAddress.ReplaceAllString(text, removed)
+}
+
+const removed = "[removed]"
+
+func inWord(r rune) bool { return r != utf8.RuneError && (unicode.IsLetter(r) || unicode.IsDigit(r)) }
