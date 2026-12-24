@@ -1138,9 +1138,7 @@ func (s *Store) writeFileUnlocked(f usersFile) error {
 	return nil
 }
 
-// FirstAdmin returns the earliest-created active admin. Used by the legacy
-// single-user migration to decide which user inherits the global data, and
-// by the pre-login setup hint.
+// FirstAdmin returns the earliest-created active admin (FirstAdminFrom).
 func (s *Store) FirstAdmin() (User, error) {
 	all, err := s.List()
 	if err != nil {
@@ -1154,18 +1152,29 @@ func (s *Store) FirstAdmin() (User, error) {
 }
 
 // FirstAdminFrom returns the earliest-created active admin in all, or a
-// zero-value User if there is none.
+// zero-value User if there is none. Of two from the same second it is the first by
+// username, as in List, so the order of all does not matter.
 func FirstAdminFrom(all []User) User {
 	var best User
 	for _, u := range all {
 		if u.Role != RoleAdmin || !u.Active {
 			continue
 		}
-		if best.ID == "" || u.CreatedAt < best.CreatedAt {
+		if best.ID == "" || u.CreatedAt < best.CreatedAt || u.CreatedAt == best.CreatedAt && NormalizeUsername(u.Username) < NormalizeUsername(best.Username) {
 			best = u
 		}
 	}
 	return best
+}
+
+// LegacyHeir is the account that inherits the install's own single-user files on a start
+// (app.migrateLegacySingleUserData): the first administrator, unless they have a native
+// mailbox. A zero-value User when nobody does. A restore asks it too, so it is one rule.
+func LegacyHeir(all []User) User {
+	if u := FirstAdminFrom(all); u.NativeMailboxIssuer == "" && u.NativeMailboxSource == "" {
+		return u
+	}
+	return User{}
 }
 
 // List returns every user (including deactivated ones), sorted by username. The
