@@ -5,6 +5,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -359,5 +360,31 @@ func TestSignEverybodyOutWhileOnHold(t *testing.T) {
 	}
 	if u, err := p.srv.users.Get(p.user.ID); err != nil || u.Role != users.RoleUser {
 		t.Fatal(u.Role, err)
+	}
+}
+
+// A phone whose sign-in ended before or during a hold hears of the pause, not of the sign-in:
+// signing in would be refused too. Active again it is asked to sign in; no app erases before
+// the deletion is final.
+func TestEndedPhoneWhileItsOrgIsOnHold(t *testing.T) {
+	for name, h := range orgHolds {
+		for _, during := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, sign-in ended during it: %t", name, during), func(t *testing.T) {
+				p, org := newPausable(t)
+				hold := func() { setOrg(t, p.srv.tenancy, orgA, h.status, h.enabled, `{}`) }
+				if during {
+					hold()
+				}
+				resetTwoStep(t, p.srv, "alice", 2)
+				devicesLeft(t, p.srv, p.user.ID, 0)
+				hold()
+				expectPhone(t, p.srv, "on hold", p.phone, http.StatusForbidden, "org_not_active")
+				org("active")
+				expectPhone(t, p.srv, "active again", p.phone, http.StatusUnauthorized, "session_expired")
+				hold()
+				org("deleted")
+				expectPhone(t, p.srv, "deleted", p.phone, http.StatusUnauthorized, "device_revoked")
+			})
+		}
 	}
 }
