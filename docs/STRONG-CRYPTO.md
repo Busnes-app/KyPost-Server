@@ -24,7 +24,7 @@ administrator's request.
 | Boundary | Default | Smaller keys |
 | --- | --- | --- |
 | Master keys (`imap-config.key`, `totp-secret.key`, `pgp-private-key.key`, `pickup-store.key`, scheduled-send, domain-relay and bulk-backup keys) | 32 random bytes, generated in `SECRET_DIR` | A file that does not decode to exactly 32 bytes is refused, never overwritten (`backend/internal/cryptutil`). AES-256-GCM; HKDF-SHA256 subkeys. |
-| `PAIRING_SECRET` (HMAC-SHA256 for pickup links, device pairing, QR key exchange, native-restore evidence; HKDF-SHA256 to the AES-256-GCM key sealing native Android sign-in states) | 32 random bytes in `pairing.key` | An operator value under 32 bytes is refused and the features stay off. |
+| `PAIRING_SECRET` (HMAC-SHA256 for pickup links, device pairing, QR key exchange, native-restore evidence; HKDF-SHA256 to the AES-256-GCM key sealing native sign-in states) | 32 random bytes in `pairing.key` | An operator value under 32 bytes is refused and the features stay off. |
 | `POW_SECRET` (proof-of-work CAPTCHA HMAC-SHA256) | 32 random bytes in `pow.key` | Under 16 bytes is refused; login CAPTCHA then fails closed. |
 | Relay identity (native TLS pin rollover signatures) | Ed25519 from a 32-byte random seed in `relay-identity.key` | No other algorithm or size is accepted; devices verify Ed25519 only. |
 | KyCalendar shared secret (`KYPOST_KYCALENDAR_SECRET_FILE`) | Operator-supplied | Under 32 bytes is refused at startup. |
