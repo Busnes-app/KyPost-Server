@@ -204,8 +204,8 @@ describe("resolveHostedRecipients", () => {
   it("gives nobody on the person's own mail domain a readable copy, whatever the server says of them", async () => {
     for (const says of [{ hosted: false }, { hosted: true }, {}]) {
       postJSON.mockImplementation(async (url, { addresses }) => ({ results: addresses.map((a) => (url.endsWith("/check") ? { address: a, hasKey: false, ...says } : { ...none, address: a })) }));
-      const { results } = await resolveHostedRecipients(["Ann <Ann@Home.test>", "out@far.test", "x@not-home.test", "x@sub.home.test"], true, ["home.TEST"]);
-      expect(results.map((r) => [r.usable, r.unreachable ?? false])).toEqual([[false, true], [false, false], [false, false], [false, false]]);
+      const { results } = await resolveHostedRecipients(["Ann <Ann@Home.test>", "out@far.test", "x@not-home.test", "x@sub.home.test", "x@home.test.far.test"], true, ["home.TEST"]);
+      expect(results.map((r) => [r.usable, r.unreachable ?? false])).toEqual([[false, true], [false, false], [false, false], [false, false], [false, false]]);
     }
     // A key the person confirmed still encrypts.
     saved.set("ann@home.test", [key(4, "O4")]);

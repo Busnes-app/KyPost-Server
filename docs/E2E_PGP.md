@@ -1781,11 +1781,12 @@ hasn't named yet, Send stops once and names them.
   turns this on. A server that only counts (`KYPOST_INTERNAL_ENCRYPTION=report`) doesn't
   send it, and such an address is then treated like an outside one. The reason isn't
   known: setup not finished, a masked address and no such address look alike.
-- **Nobody on the person's own mail domains gets a readable copy,** whatever the server answers
+- **Nobody on the hosted service's mail domain (`HOSTED_MAIL_DOMAIN`, set by the Krotri build) or
+  on the person's own mail domains gets a readable copy,** whatever the server answers
   (`resolveHostedRecipients`, `ownDomains`): neither `hosted: false` nor a missing `encryptedOnly`
   changes that. Without a usable key such an address can't be sent to, also while the server
   only counts. Nothing is remembered in the browser, so it can be written to as soon as it has
-  a key. The domains are those of the account's own addresses.
+  a key. Domains match exactly. Staging's domain is covered by the account's own addresses.
 - **Unknown is not "no key":** if a lookup fails or leaves someone out, nothing is sent.
 - **Copies:** one encrypted copy for To and Cc per key type, one for each Bcc; one readable
   copy for To and Cc, one for each Bcc. All go in one `/api/mail/send-pgp` request. Each

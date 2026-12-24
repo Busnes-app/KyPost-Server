@@ -458,7 +458,8 @@ export async function resolveRecipientKeys(addresses: string[], sign = false): P
  * Contacts can only stop the send (see recipientKey). Outside addresses use a confirmed
  * saved key and nothing else, so the server looks nothing up for them.
  *
- * ownDomains are the mail domains of the person's own addresses. Whatever the server answers,
+ * ownDomains are the mail domains known without asking: the hosted service's own and those of
+ * the person's addresses. They match exactly, never a subdomain. Whatever the server answers,
  * nobody there gets a readable copy: with no key they are unreachable.
  *
  * Throws when anything can't be told. That is never "no key".
