@@ -845,6 +845,11 @@ func (s *Store) prepareSent(ctx context.Context, master []byte, id string) (*rea
 	if _, _, err := sentCopy(job, statuses); err != nil {
 		return nil, err
 	}
+	return s.prepareCopy(ctx, id, job)
+}
+
+// prepareCopy is prepareSent for a job whose copy is known to be needed.
+func (s *Store) prepareCopy(ctx context.Context, id string, job OutboundJob) (*readySent, error) {
 	held, used, created, err := s.sentHeld(ctx, id)
 	if err != nil {
 		return nil, err

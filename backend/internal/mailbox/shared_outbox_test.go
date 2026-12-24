@@ -329,3 +329,21 @@ func TestSharedOwnCopyLayouts(t *testing.T) {
 		mailbox.CheckOwnCopiesGrantMembersNothing(t, s)
 	})
 }
+
+func TestSharedReturnedMail(t *testing.T) {
+	mailbox.CheckReturnedMail(t, func(t *testing.T) (*mailbox.Store, *mailbox.Store, func()) {
+		e := sharedv2test.Setup(t)
+		if err := mailbox.PrepareShared(context.Background(), org, owner("mbxA"), limits, true); err != nil {
+			t.Fatal(err)
+		}
+		open := func() *mailbox.Store {
+			s, err := mailbox.OpenShared(context.Background(), org, owner("mbxA"), limits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			return s
+		}
+		return open(), open(), func() { t.Helper(); usageMatches(t, e, "mbxA") }
+	})
+}

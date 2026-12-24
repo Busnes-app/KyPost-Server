@@ -644,10 +644,11 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 		return NativeOutboundResult{}, mailbox.ErrOutbound
 	}
 	if s.Sealed != nil && !stored.ServerWritten() {
-		switch sealed, err := s.Sealed(ctx, stored.Deliveries[sequence]); {
-		case err != nil:
+		sealed, err := s.Sealed(ctx, stored.Deliveries[sequence])
+		noteKeys(mailboxID, id, sequence, err != nil, s.now())
+		if err != nil {
 			return NativeOutboundResult{}, errNativeOutboundKeys
-		case !sealed:
+		} else if !sealed {
 			return NativeOutboundResult{}, ErrNativeOutboundUnsealed
 		}
 	}
@@ -1051,7 +1052,7 @@ func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id str
 		}
 		result, submitErr := s.Submit(recoverCtx, mailboxID, id, status.Sequence)
 		unread := errors.Is(submitErr, errNativeOutboundKeys)
-		overdue := s.keysOverdue(ctx, mailboxID, id, status.Sequence, unread)
+		overdue := unread && s.keysOverdue(ctx, mailboxID, id, status.Sequence)
 		if errors.Is(submitErr, ErrNativeOutboundUnsealed) || overdue {
 			refused[status.Sequence] = returnedUnsealed
 			if overdue {

@@ -589,16 +589,6 @@ func (s *Store) Append(ctx context.Context, folder string, input io.Reader, draf
 	return s.append(ctx, folder, input, "", "", "", draft, nil)
 }
 
-// ReturnDraft puts a message that could not be sent back into Drafts. A second call leaves
-// the draft of the first as it is.
-func (s *Store) ReturnDraft(ctx context.Context, raw []byte) error {
-	_, err := s.append(ctx, "Drafts", bytes.NewReader(raw), "", "", "", true, &ImportMeta{})
-	if errors.Is(err, ErrDuplicate) {
-		return nil
-	}
-	return err
-}
-
 // append stores one message. An imported message (imported set) takes its
 // state from meta and is refused with ErrDuplicate (and the holding ID) while
 // the folder holds a live copy of the same bytes; the imported table keeps it

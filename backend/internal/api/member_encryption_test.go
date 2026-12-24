@@ -536,7 +536,7 @@ func (fx *ruleFixture) texts(m orgMember, folder string) []string {
 	return out
 }
 
-// states tells for each delivery whether it was tried ("tried"), or its state. The test's
+// states tells for each delivery whether it was tried and may be again ("tried"), or its state. The test's
 // members have no storage and its relay is a closed port, so a delivery that the rule lets
 // go is tried and not accepted.
 func (fx *ruleFixture) states(id string) string {
@@ -545,7 +545,7 @@ func (fx *ruleFixture) states(id string) string {
 	check(fx.orgFixture, err)
 	var out []string
 	for _, st := range statuses {
-		if st.Attempts > 0 {
+		if st.Attempts > 0 && st.State != "failed" {
 			st.State = "tried"
 		}
 		out = append(out, st.State)
@@ -588,10 +588,10 @@ func TestQueuedMailIsCheckedAgain(t *testing.T) {
 		recover(id)
 		recover(id) // a second pass, or a second worker, tells nothing twice
 	}
-	if got := fx.states(alone) + "/" + fx.states(noCopy); got != "quarantined/quarantined" {
+	if got := fx.states(alone) + "/" + fx.states(noCopy); got != "failed/failed" {
 		t.Error(got)
 	}
-	if got := fx.states(mixed); got != "quarantined quarantined tried tried" {
+	if got := fx.states(mixed); got != "failed failed tried tried" {
 		t.Errorf("mixed: %s", got)
 	}
 	if drafts := fx.texts(fx.a, "Drafts"); len(drafts) != 1 || !strings.Contains(drafts[0], "Subject: alone") {
@@ -622,7 +622,7 @@ func TestQueuedMailIsCheckedAgain(t *testing.T) {
 	t.Setenv(config.InternalEncryptionEnv, "enforce")
 	recover(stale)
 	recover(fine)
-	if got := fx.states(stale) + "/" + fx.states(fine); got != "quarantined/tried" || len(fx.texts(fx.a, "Drafts")) != 2 {
+	if got := fx.states(stale) + "/" + fx.states(fine); got != "failed/tried" || len(fx.texts(fx.a, "Drafts")) != 2 {
 		t.Errorf("a former key, the current key: %s", got)
 	}
 	// Automatic replies keep their exception.
@@ -678,11 +678,12 @@ func TestQueuedMailWaitsForUnreadableKeys(t *testing.T) {
 	if got := recover(second, 0); got != "queued tried" { // the test's org is served for less than a day
 		t.Errorf("two people: %s", got)
 	}
-	if got := recover(first, 25*time.Hour) + "/" + recover(second, 25*time.Hour); got != "queued/quarantined tried" {
+	recover(second, 23*time.Hour) // it is tried all the time
+	if got := recover(first, 25*time.Hour) + "/" + recover(second, 25*time.Hour); got != "queued/failed tried" {
 		t.Errorf("a day later: %s", got)
 	}
 	for range 2 {
-		if got := recover(first, 27*time.Hour) + "/" + recover(second, 27*time.Hour); got != "quarantined/quarantined tried" {
+		if got := recover(first, 27*time.Hour) + "/" + recover(second, 27*time.Hour); got != "failed/failed tried" {
 			t.Errorf("past the limit: %s", got)
 		}
 	}
