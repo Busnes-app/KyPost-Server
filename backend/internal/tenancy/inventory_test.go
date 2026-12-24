@@ -95,6 +95,7 @@ var tableClass = map[string]map[string]string{
 		"org_storage": platform,
 		// Creation counts per org, like org_storage.
 		"masked_creations": platform,
+		"key_lookups":      derived,
 	},
 	"volumes": {
 		"documents": derived, "doc_keys": org, "accounts": org,

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/base64"
 	"strings"
 
@@ -36,7 +37,8 @@ func buildAutocryptHeader(pubKeyArmored, fromAddr string) (string, bool) {
 // header advertising userID's own public key at envelopeFrom, degrading to
 // "" (do not advertise — never error the send) when the user has no PGP
 // public key, per-user discovery settings fail to load, advertising is
-// disabled (pgpdiscovery.Settings.AdvertiseAutocrypt), or the key/address
+// disabled (pgpdiscovery.Settings.AdvertiseAutocrypt), the address has no key
+// of its own or may have none (hasOwnKey), or the key/address
 // combination is rejected by buildAutocryptHeader.
 func (s *Server) outboundAutocryptHeader(userID, envelopeFrom string) string {
 	u, uerr := s.users.Get(userID)
@@ -45,6 +47,9 @@ func (s *Server) outboundAutocryptHeader(userID, envelopeFrom string) string {
 	}
 	settings, serr := pgpdiscovery.Load(s.userStateDir(userID))
 	if serr != nil || !settings.AdvertiseAutocrypt {
+		return ""
+	}
+	if own, err := s.hasOwnKey(context.Background(), u, envelopeFrom); err != nil || !own {
 		return ""
 	}
 	if v, ok := buildAutocryptHeader(u.PGPPublicKey, envelopeFrom); ok {
