@@ -17,10 +17,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
@@ -31,8 +34,9 @@ const (
 	EnvURLFile = "KYPOST_DATABASE_URL_FILE"
 	// EnvTestURL puts a test binary's stores on Postgres; it is ignored outside tests.
 	EnvTestURL = "KYPOST_TEST_DATABASE_URL"
-	// EnvTestSkipStaleSweep skips the startup stale-schema sweep in child test helpers
-	// whose parent process already swept and still owns the run's schemas; ignored outside tests.
+	// EnvTestSkipStaleSweep skips the startup stale-schema sweep of the databases at these URLs
+	// ("1": of any). A test binary adds each one it swept, for its child processes, which would
+	// otherwise first drop what its earlier tests left; ignored outside tests.
 	EnvTestSkipStaleSweep = "KYPOST_TEST_SKIP_STALE_SWEEP"
 )
 
@@ -183,11 +187,14 @@ func root(ctx context.Context) (*sql.DB, error) {
 	} else if _, err := catalog.ExecContext(ctx, catalogDDL); err != nil {
 		return nil, fmt.Errorf("creating the store catalog on %s: %w", where, scrub(err, s.url))
 	}
-	if testHook() && !inspecting.Load() && os.Getenv(EnvTestSkipStaleSweep) == "" && !sweptURLs[s.url] {
+	if skip := strings.Fields(os.Getenv(EnvTestSkipStaleSweep)); testHook() && !inspecting.Load() && !slices.Contains(skip, "1") && !slices.Contains(skip, s.url) && !sweptURLs[s.url] {
 		if err := dropStaleTestSchemas(ctx, catalog); err != nil {
 			return nil, err
 		}
 		sweptURLs[s.url] = true
+		if err := os.Setenv(EnvTestSkipStaleSweep, strings.Join(append(skip, s.url), " ")); err != nil {
+			return nil, err
+		}
 	}
 	ready = true
 	slog.Info("database: Postgres", "action", "connect", "target", where)
@@ -285,7 +292,31 @@ CREATE TABLE IF NOT EXISTS kypost_catalog.stores (
  path TEXT PRIMARY KEY, schema TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, ddl TEXT NOT NULL);
 ALTER TABLE kypost_catalog.stores ADD COLUMN IF NOT EXISTS stamp BIGINT NOT NULL DEFAULT 0;
 CREATE OR REPLACE FUNCTION kypost_catalog.touch_store() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
- UPDATE kypost_catalog.stores SET stamp = stamp + 1 WHERE schema = TG_TABLE_SCHEMA; RETURN NULL; END $$;` + devicesDDL
+ UPDATE kypost_catalog.stores SET stamp = stamp + 1 WHERE schema = TG_TABLE_SCHEMA; RETURN NULL; END $$;
+` + pgdialect.MarkDDL + devicesDDL
+
+func sharedPool() (*pgxpool.Pool, error) {
+	url := current().url // takes mu itself
+	mu.Lock()
+	defer mu.Unlock()
+	return sharedLocked(url)
+}
+
+// PruneCommitMarks deletes the marks of settled commits that nobody asks for any more
+// (pgdialect.Settled). Without PostgreSQL there are none.
+func PruneCommitMarks(ctx context.Context) error {
+	if !Postgres() {
+		return nil
+	}
+	if _, err := root(ctx); err != nil {
+		return err
+	}
+	pool, err := sharedPool()
+	if err != nil {
+		return err
+	}
+	return pgdialect.PruneMarks(ctx, pool)
+}
 
 // SchemaName maps a database path to its schema and catalog path. Under STATE_DIR or
 // CONFIG_DIR the catalog path is "state/<rel>" or "config/<rel>"; the install-wide

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sync/atomic"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -79,7 +80,7 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 	}
 	hash := sha256.Sum256(raw)
 	digest := hex.EncodeToString(hash[:])
-	tx, err := s.admissionTx(ctx)
+	tx, err := s.admissionTx(pgdialect.Settled(ctx)) // told "later", the sender sends it again
 	if err != nil {
 		return err
 	}
