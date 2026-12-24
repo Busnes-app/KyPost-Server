@@ -61,7 +61,7 @@ describe("App for an export-only session", () => {
         <App />
       </MemoryRouter>
     );
-    expect(await screen.findByText("This account is being deleted")).toBeTruthy();
+    expect(await screen.findByText("Download your data")).toBeTruthy();
     expect(await screen.findByRole("button", { name: "Export mail" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Sign out" })).toBeTruthy();
     expect(screen.queryByRole("navigation")).toBeNull();

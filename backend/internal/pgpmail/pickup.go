@@ -517,6 +517,25 @@ func (s *PickupStore) Kind(id string) (clientSealed bool, err error) {
 	return record.ClientSealed != "", nil
 }
 
+// Sender is the account a record was sent from, without consuming it.
+func (s *PickupStore) Sender(id string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	b, err := vol.OpenDocument(s.recordPath(id)).Read()
+	if os.IsNotExist(err) {
+		return "", ErrPickupNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	var record PickupRecord
+	if err := json.Unmarshal(b, &record); err != nil {
+		return "", err
+	}
+	return record.SenderUserID, nil
+}
+
 // Discard deletes a record whose pickup link was never delivered, freeing the
 // quota slot it would otherwise hold for the full TTL.
 //

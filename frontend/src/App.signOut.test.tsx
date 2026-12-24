@@ -4,7 +4,7 @@
 // never says signed out, and a flag cookie holding the session's mark makes a
 // reload, or another tab, finish that sign-out and nothing else.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 
@@ -553,6 +553,40 @@ describe("while the app is turned off", () => {
     expect(clearDraftSnapshot).toHaveBeenCalledWith("user-a");
     expect(screen.queryByText(/is turned off for your organisation/)).toBeNull();
     expect(flag()).toBe("");
+  });
+
+  it("offers the download only where the server says so, and starts its sign-in", async () => {
+    let start: () => Response = () => json(503, {});
+    const starts: unknown[] = [];
+    turnOff({ ...off, export: true });
+    const answer = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (url !== "/api/auth/oidc/login") return answer(url, init);
+      starts.push(JSON.parse(String(init?.body)));
+      return start();
+    }));
+    await renderApp();
+    const button = await screen.findByRole("button", { name: "Download your data" }, { timeout: 5000 });
+    expect(button.getAttribute("aria-describedby")).toBe("off-export-note");
+    expect(document.getElementById("off-export-note")?.textContent).toMatch(/sign in again/);
+    fireEvent.click(button);
+    expect(await screen.findByText("Could not open single sign-on. Try again.")).toBeTruthy();
+    start = () => json(200, { authorizeUrl: "javascript:alert(1)" });
+    fireEvent.click(button);
+    await waitFor(() => expect(starts).toHaveLength(2));
+    expect(await screen.findByText("Could not open single sign-on. Try again.")).toBeTruthy();
+    expect(assign).not.toHaveBeenCalled();
+    start = () => json(200, { authorizeUrl: "https://identity.example.test/authorize" });
+    fireEvent.click(button);
+    await waitFor(() => expect(assign).toHaveBeenCalledWith("https://identity.example.test/authorize"));
+    expect(starts).toEqual(Array(3).fill({ returnTo: "/settings/account?tab=export" }));
+  });
+
+  it("offers no download otherwise", async () => {
+    turnOff(off);
+    await renderApp();
+    expect(await screen.findByRole("button", { name: "Sign out" }, { timeout: 5000 })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Download your data" })).toBeNull();
   });
 
   it("finishes a sign-out begun before", async () => {

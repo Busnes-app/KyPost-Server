@@ -709,15 +709,16 @@ The elected poller (K8) reads `/api/suite/orgs?since=<revision>` through ky-prim
 | Status | Sign-in and sessions | Sending | Receiving | Data |
 |---|---|---|---|---|
 | `active` | Normal | Normal | Normal | Kept |
-| `suspended` | Sign-in and device sign-on refused. All of the org's sessions are revoked: R `session_revocations` is bumped for each of its users. Sessions are short-lived and members sign in again on resume, as T does. Agent tokens, paired devices and CardDAV passwords are **kept but refused** while the org is not `active`: every auth path checks the org's status (Isolation). They work again on resume with nothing to re-issue. Only the purge deletes them. | Outbox admission refuses. Queued and scheduled sends are held, not sent (open question 6). | `451` (Mail) | Kept, nothing changed |
+| `suspended` | Sign-in and device sign-on refused with `403 org_not_active`. Sessions, agent tokens and paired devices are **kept but refused** while the org is not `active`: every auth path checks the org's status on every request (Isolation; `tenancy.ErrOnHold` is `errPaused` in `accountStanding`, the same path as an app turned off). They work again on resume with nothing to re-issue; sessions still end by their own expiry. (Changed 2026-12-23: sessions used to be revoked.) One-time message links, PGP QR codes and KyPulse confirmation links of its people answer `503` and stay unused (`Server.onHold`). An export-only sign-in is admitted while KyIdentity sends `"export": true` for the org and KyPost is on for it (never for an org suspended for abuse). | Outbox admission refuses. Queued and scheduled sends are held, not sent (open question 6). | `451` (Mail) | Kept, nothing changed |
 | `deletion_scheduled` | As suspended | As suspended | `550` like unknown | Kept until `deleted` |
-| `deleted` | As suspended | As suspended | `550` like unknown | Purged |
+| `deleted`, or moved to another cell | Refused for good: all sessions are revoked (R `session_revocations` for each member), and after a deletion phones hear `device_revoked` | As suspended | `550` like unknown | Purged (`deleted`) |
 | Staff org (`KYPOST_STAFF_ORG_ID`) | Never gated by the cache (K8). KyIdentity's own refusal still applies at sign-in. | Normal | Normal (staff own no mailboxes, `sso/native_provision.go:686-689`) | Kept |
 | Not in the cache | Refused | Refused | Temporary refusal | Kept |
 | Known, but the cache is stale | Works for 24 hours after the last good poll, then refused with `503`; sessions are kept and work again once the cache is fresh | As for sign-in | Last known status | Kept |
 
 - **Speed.** Sessions are re-read on every request (`currentUser`), so a suspension takes effect on
-  the next request after the poll. That is within about 60 s, as T promises.
+  the next request after the poll. That is within about 60 s, as T promises. Every replica reads the
+  same cache row, so none depends on having seen the change itself.
 - **Staleness.** Signed-in people keep working for 24 hours while KyIdentity cannot be reached
   (owner decision 2026-12-22, the same limit in every app; it was 15 minutes, the access-token
   lifetime). The price: a suspension or removal KyIdentity records but cannot deliver takes
@@ -1792,8 +1793,8 @@ multi paths as PRs 2 to 4 do (`makeMultiTenant`, which now also caches orgs A an
   `api-sweepers` owner (`app/app.go:477`), and only when the server holds `tenancy.db`.
   - `pollOrgs` (`:75`) calls `suitedir.Orgs` with the SSO settings' suite directory
     credentials.
-  - **Session revocation.** For an org that stops being served (it was served or unknown, the
-    entry is not stale, and it is not the staff org), `revokeIfStopping` (`:112`) runs
+  - **Session revocation.** For an org that ends here for good (deleted, or another cell's now;
+    the entry is not stale, and it is not the staff org), `revokeIfEnding` runs
     `revokeUserSessions` for every `user_orgs` member before the row changes. That is R's
     per-user generation on PostgreSQL, and the in-memory sessions on SQLite. A failed
     revocation fails the poll before anything is applied, so the next poll retries it.
@@ -1841,7 +1842,7 @@ multi paths as PRs 2 to 4 do (`makeMultiTenant`, which now also caches orgs A an
     the three binding records agree, so it tells only the account's holder. The security log
     line names no org.
   - Agent tokens, devices and CardDAV passwords are kept, and they work again on resume with
-    nothing re-issued. Sessions do not come back, because they were revoked.
+    nothing re-issued. So do sessions since 2026-12-23.
   - **A stale cache keeps sessions** (owner question 3, decided 2026-12-22, ky-launch#43).
     Web, export-only and native setup sessions get `503` and are kept, like devices, CardDAV
     and MCP, until the cache is fresh. Only a definite refusal ends a session: an org known
@@ -2126,13 +2127,16 @@ tests build the multi paths as PRs 2 to 5 do (`makeMultiTenant`, now through the
   claim at sign-in.
   - **Parsing.** `tokenOrg` now returns the claim (`api/tenancy_binding.go:43`).
   - **Where the token is accepted.** In the browser sign-in only, and only while the account's
-    org is cached, fresh, enabled and `deletion_scheduled` (`orgExportable`,
+    org is cached, fresh, enabled, and `deletion_scheduled`, or `suspended` with
+    `"export": true` from KyIdentity (`orgExportable`, extended 2026-12-23;
     `api/tenancy_lifecycle.go:254`). The staff org never qualifies.
     - Device sign-on still refuses it like a token without an org (`resolveSSOUser`'s
       `admitExport`, `api/sso_handlers.go:670`).
     - A link refuses it.
     - A step-up admits it only for an export-only session (`:537`).
-    - An ordinary token for a `deletion_scheduled` org is still refused.
+    - An ordinary token for such an org is still refused.
+    - `/api/auth/me` of a kept session adds `"export": true` to its `403` under the same rule,
+      and the page then offers "Download your data", which starts this sign-in.
   - **The session** carries `ExportOnly` (`Session`, `api/server_auth_session.go:74`, omitted
     when false, so a single install's stored sessions keep their bytes). It is never an
     administrator, and it lands on `/settings/account?tab=export`.
@@ -2144,8 +2148,8 @@ tests build the multi paths as PRs 2 to 5 do (`makeMultiTenant`, now through the
     - the three OIDC step-up routes and the SSO callback, which confirm the export;
     - `/api/mailboxes` and the four export routes.
 
-    Once the org is no longer `deletion_scheduled`, or the cache goes stale, every route
-    refuses the session.
+    Once the org is active or deleted, or KyIdentity withdraws the export, every route refuses
+    the session. A stale cache answers `503` and keeps it.
   - **`GET /api/auth/me`** adds `exportOnly: true` only for such a session.
   - **The SPA** renders `pages/ExportOnlyPage` (the deletion notice, the existing `MailExport`
     and Sign out) before any route or shell, so it calls nothing the server refuses.
@@ -2473,7 +2477,8 @@ keeps its own name; none is the runtime wiring above.
 4. **Mail export while deletion is scheduled.** *Answered (2026-11-21): option (a) is approved.*
    KyIdentity issues an `export_only` claim during `deletion_scheduled`, and KyPost admits only the
    export routes under it. It needs a T change. Until that lands, there is no export in the window
-   (the former option (b)). Delete everything's path for a holder with other members depends on it (Delete
+   (the former option (b)). *Extended 2026-12-23:* also while `suspended`, when KyIdentity's
+   org list says `"export": true` (never after abuse). Delete everything's path for a holder with other members depends on it (Delete
    everything).
 5. **When a stale entitlement cache fails closed.** *Decided 2026-12-22:* 24 hours for sessions,
    devices and sending, in every app. Receiving keeps answering from the last known status, which is the

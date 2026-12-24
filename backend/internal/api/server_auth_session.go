@@ -1147,6 +1147,13 @@ func (s *Server) revokeUsersSessions(ctx context.Context, userIDs []string, keep
 	return nil
 }
 
+// mayExportWhilePaused reports whether the export-only sign-in would be let in for sess's
+// account (resolveSSOUser), which currentUser has just refused as paused.
+func (s *Server) mayExportWhilePaused(ctx context.Context, sess Session) bool {
+	u, err := s.users.Get(sess.UserID)
+	return err == nil && !u.Paused && s.orgExportable(ctx, u.OrgID) == nil
+}
+
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	var detail meDetail
 	ac, ok, err := s.currentUser(r.WithContext(withMeDetail(r.Context(), &detail)))
@@ -1156,6 +1163,9 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		if token := currentSessionToken(r); token != "" {
 			if sess, _, live := s.sessionOf(r); live {
 				answer["userId"], answer["sessionMark"] = sess.UserID, sessionMark(token)
+				if s.mayExportWhilePaused(r.Context(), sess) {
+					answer["export"] = true
+				}
 			}
 		}
 		writeJSON(w, http.StatusForbidden, answer)
@@ -1738,7 +1748,7 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 	// Only a definite refusal ends the session (accountStanding); a temporary
 	// one is 503, and the session stays.
 	temporary, standing := s.accountStanding(u, sess.SSO.Subject != "", orgErr, restoreErr)
-	// A pause (errPaused) is definite too, but it ends nothing.
+	// A pause (errPaused; an organisation on hold too) is definite, but it ends nothing.
 	over := uErr != nil || ssoStale || standing != nil && !temporary && !errors.Is(standing, errPaused)
 	// A session from before a role change or deactivation is over, deleted or not,
 	// whatever is temporarily unknown.

@@ -94,6 +94,9 @@ func (s *Server) handleMailBody(w http.ResponseWriter, r *http.Request) {
 	} else if content.PGPSignaturePayload != "" {
 		content = s.markSignedOnlyMessageContent(content)
 	}
+	if !s.stillServed(w, r) {
+		return
+	}
 	answer := map[string]any{
 		"body":           content.Body,
 		"bodyMode":       content.BodyMode,

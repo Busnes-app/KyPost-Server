@@ -100,8 +100,9 @@ describe("a sign-in that a reset has ended", () => {
   const challenge = (methods: string[]) =>
     jsonResponse(200, { mfaRequired: true, challengeId: "c1", methods, finishSecret: "s", matchDigits: "42" });
   const startsOver = async () => {
-    await waitFor(() =>
-      expect(screen.getByRole("status").textContent).toBe("Your account changed while you were signing in. Sign in again.")
+    await waitFor(
+      () => expect(screen.getByRole("status").textContent).toBe("Your account changed while you were signing in. Sign in again."),
+      { timeout: 4000 } // a loaded CI runner needs more than the default second
     );
     expect(screen.getByLabelText("Password")).toBeTruthy();
   };
