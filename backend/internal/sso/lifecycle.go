@@ -75,6 +75,9 @@ type LifecycleStore struct {
 	// Purged reports whether a finished purge removed a mailbox, which restore
 	// qualification then no longer requires. api sets it; a single install answers false.
 	Purged func(mailbox string) (bool, error)
+	// OrgOnHold, set in multi mode, reports an organisation that is suspended or being
+	// deleted: no new account is created for it.
+	OrgOnHold func(ctx context.Context, org string) (bool, error)
 }
 
 // staged is this store for offline work on stopped storage.

@@ -47,6 +47,12 @@ func (s *Server) UseTenancy(db *sql.DB, staffOrg string, cells []string) {
 			return tenancy.Tombstoned(context.Background(), db, tenancy.Tombstone(key, address))
 		}
 		s.ssoLifecycle.Purged = s.mailboxPurged
+		// The app being off is no hold: the poll that switches it on often follows the
+		// directory events that need the accounts.
+		s.ssoLifecycle.OrgOnHold = func(ctx context.Context, org string) (bool, error) {
+			o, err := tenancy.LookupOrg(ctx, db, org)
+			return org != staffOrg && o.Known && o.Status != suitedir.OrgActive, err
+		}
 	}
 }
 

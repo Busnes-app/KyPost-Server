@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/mail"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -96,9 +98,9 @@ func prepareAccountContext(ctx context.Context, root string, owner Owner, addres
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
-	// ponytail: crash-abandoned staging directories are empty-mail preparation,
-	// never live mailboxes. Add explicit bounded orphan cleanup before activation.
-	stage, err := os.MkdirTemp(root, ".native-prepare-")
+	// A crash leaves the stage behind: empty-mail preparation, never a live mailbox.
+	// sso.SweepAbandonedStages removes it.
+	stage, err := os.MkdirTemp(root, stagePrefix)
 	if err != nil {
 		return "", err
 	}
@@ -220,7 +222,7 @@ func prepareAccountTable(ctx context.Context, root, target string, doc *vol.Docu
 	if err != nil {
 		return "", err
 	}
-	stage := filepath.Join(root, ".native-prepare-"+id)
+	stage := filepath.Join(root, stagePrefix+id)
 	defer func() { _ = dbbackend.Remove(stage) }()
 	store, err := Open(filepath.Join(stage, "mailbox"), owner, limits)
 	if err != nil {
@@ -265,6 +267,80 @@ func prepareAccountTable(ctx context.Context, root, target string, doc *vol.Docu
 		return "", fmt.Errorf("%w: %v", ErrPreparation, err)
 	}
 	return source, nil
+}
+
+// stagePrefix starts the name of every preparation's private directory.
+const stagePrefix = ".native-prepare-"
+
+// Stages lists the preparation stages under parent, directories and schemas alike. One
+// exists while its preparation runs, or after a crash.
+func Stages(ctx context.Context, parent string) ([]string, error) {
+	names := map[string]bool{}
+	entries, err := os.ReadDir(parent)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), stagePrefix) {
+			names[e.Name()] = true
+		}
+	}
+	if dbbackend.Postgres() {
+		held, err := dbbackend.DirsUnder(ctx, parent, stagePrefix)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range held {
+			names[name] = true
+		}
+	}
+	out := make([]string, 0, len(names))
+	for _, name := range slices.Sorted(maps.Keys(names)) {
+		out = append(out, filepath.Join(parent, name))
+	}
+	return out, nil
+}
+
+// RemoveStage deletes one of Stages. The caller excludes running preparations.
+func RemoveStage(stage string) error {
+	if !strings.HasPrefix(filepath.Base(stage), stagePrefix) {
+		return ErrPreparation
+	}
+	return removePreparation(stage)
+}
+
+// HasPreparation reports whether any storage of account id exists, published or not.
+func HasPreparation(stateRoot, id string) bool {
+	target := filepath.Join(stateRoot, "users", id)
+	if _, err := os.Lstat(target); err == nil {
+		return true
+	}
+	return dbbackend.Postgres() && (dbbackend.Present(filepath.Join(target, "state.db")) || dbbackend.Present(filepath.Join(target, "mailbox", "mailbox.db")))
+}
+
+// DiscardPreparation deletes the storage of account id. The caller proves that no account
+// has the ID, that no source was ever acknowledged for it (so no mail reached it), and that
+// no preparation runs.
+func DiscardPreparation(ctx context.Context, stateRoot, id string) error {
+	if !fsutil.SafePathComponent(id) {
+		return ErrPreparation
+	}
+	target := filepath.Join(stateRoot, "users", id)
+	_, release, err := vol.Lock(ctx, target, vol.FenceMailbox+id, vol.Exclusive)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return removePreparation(target)
+}
+
+func removePreparation(dir string) error {
+	if dbbackend.Postgres() {
+		if err := dbbackend.Remove(dir); err != nil {
+			return err
+		}
+	}
+	return os.RemoveAll(dir)
 }
 
 // validatePreparedDatabases opens existing settled state.db and mailbox.db read-only

@@ -1529,10 +1529,12 @@ func (s *Store) CreateSSOUserIssuerContext(ctx context.Context, issuer, username
 	return s.createSSOUser(ctx, "", username, role, sub, ssoUsername, email, issuer, org, nil)
 }
 
-// PublishPreparedSSOUser is internal allocation: prepare runs while users.json
-// is locked, before an ordinary consumer can discover the account. The caller
-// holds the verified directory/domain fence and supplies a durable reserved ID.
-// It must never call a users.Store method from prepare (locks are not reentrant).
+// PublishPreparedSSOUser is internal allocation: it publishes the account of storage that
+// already exists. The caller holds the verified directory/domain fence and supplies a
+// durable reserved ID. prepare returns the storage's source after checking again what the
+// caller relied on. It runs inside the serializable account transaction (users.json locked
+// in file mode), once per attempt, so it makes point reads only: no storage work, no
+// network, no lock, and never a users.Store method (locks are not reentrant).
 func (s *Store) PublishPreparedSSOUser(ctx context.Context, id, username string, role Role, issuer, sub, ssoUsername, email, org string, prepare func() (string, error)) (User, error) {
 	if strings.TrimSpace(issuer) == "" || !fsutil.SafePathComponent(id) || sub == "" || prepare == nil {
 		return User{}, ErrNativeAccountConflict
