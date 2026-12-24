@@ -104,9 +104,18 @@ func (s *LifecycleStore) NativeRestoreReleaseStatus(stateRoot, secretDir string,
 	check("P1", journal)
 	check("P2", authority)
 
-	q, qualErr := checkRestoreQualification(s, stateRoot)
+	// P3 reads every mailbox: not each time somebody asks how far a large repair is.
+	repairing := st.Run != nil && st.Run.SecondsLeft > 0 && st.Run.RepairRequestedAt != nil && st.Run.RepairedAt == nil
+	const afterRepair = "checked again when the repair is done"
+	var q NativeRestoreQualification
+	var qualErr error
+	if !repairing {
+		q, qualErr = checkRestoreQualification(s, stateRoot)
+	}
 	var unqualified *NativeRestoreUnqualifiedError
-	if errors.As(qualErr, &unqualified) {
+	if repairing {
+		atRelease("P3", afterRepair)
+	} else if errors.As(qualErr, &unqualified) {
 		check("P3", unqualified.Reasons)
 	} else if qualErr != nil {
 		check("P3", []string{"restore qualification cannot be checked"})
@@ -124,7 +133,9 @@ func (s *LifecycleStore) NativeRestoreReleaseStatus(stateRoot, secretDir string,
 	if open {
 		challenge = &NativeRecoveryChallenge{CreatedAt: run.CreatedAt}
 	}
-	if !q.CreatedAt.IsZero() && q.Epoch != st.Epoch {
+	if repairing {
+		atRelease("P7", afterRepair)
+	} else if !q.CreatedAt.IsZero() && q.Epoch != st.Epoch {
 		check("P7", []string{"not evaluated: the qualification marker belongs to another restore epoch (P3)"})
 	} else {
 		check("P7", s.nativeRestoreTokenFenceReasons(f, q, challenge))

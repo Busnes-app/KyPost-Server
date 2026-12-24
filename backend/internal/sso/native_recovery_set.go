@@ -23,9 +23,9 @@ const (
 	nativeRecoveryV1People = 256
 	nativeRecoveryPeople   = 10_000
 	nativeRecoveryPart     = 1_000
-	// nativeRecoveryRunTime bounds the whole run, nativeRecoveryPartTime the import of one part
-	// after KyIdentity signed it.
-	nativeRecoveryRunTime  = 60 * time.Minute
+	// nativeRecoveryRunTime bounds the whole run, at least twice what 10,000 people were measured
+	// to take. nativeRecoveryPartTime bounds the import of one part after KyIdentity signed it.
+	nativeRecoveryRunTime  = 4 * time.Hour
 	nativeRecoveryPartTime = 60 * time.Minute
 
 	MaxNativeRecoveryPartBytes      = 8 << 20
