@@ -805,7 +805,9 @@ func EachStore(ctx context.Context, kind string, read func(Store, *sql.Tx) error
 		for _, s := range next {
 			all = all[1:]
 			if !there[s.Schema] { // its tables would be looked for in "public"
-				failed.add(s, errors.New("its schema is missing"))
+				if failed.add(s, errors.New("its schema is missing")); failed.enough() {
+					return nil
+				}
 				continue
 			}
 			_, err := tx.ExecContext(ctx, `SET LOCAL search_path TO `+QuoteIdent(s.Schema)+`, public`)
@@ -826,7 +828,7 @@ func EachStore(ctx context.Context, kind string, read func(Store, *sql.Tx) error
 		if err := errors.Join(chunk(), ctx.Err()); err != nil {
 			return errors.Join(append(failed.causes, err)...)
 		}
-		if len(failed.Paths) >= 20 { // enough to act on
+		if failed.enough() {
 			failed.Stopped = len(all) > 0
 			break
 		}
@@ -869,6 +871,9 @@ func (e *UnreadStores) add(s Store, err error) {
 	e.Paths = append(e.Paths, s.Path)
 	e.causes = append(e.causes, fmt.Errorf("%s: %w", s.Path, err))
 }
+
+// enough: these are enough to act on.
+func (e *UnreadStores) enough() bool { return len(e.Paths) >= 20 }
 
 func (e *UnreadStores) Error() string   { return errors.Join(e.causes...).Error() }
 func (e *UnreadStores) Unwrap() []error { return e.causes }

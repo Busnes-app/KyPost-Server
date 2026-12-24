@@ -43,6 +43,9 @@ func (s *LifecycleStore) RequestNativeRecoveryRunRepairHeld(ctx context.Context,
 		return 0, recoveryRefused("KyIdentity has no record of these people; give them the app there, or confirm that they are kept out until it says more: %v", open)
 	}
 	if progress.CompletedAt != nil {
+		if err := s.settleOpenHoldHeld(ctx, root); err != nil {
+			return 0, err
+		}
 		progress.Done, progress.CompletedAt = nil, nil
 	}
 	if progress.RequestedAt == nil {
@@ -160,7 +163,7 @@ func (s *LifecycleStore) RepairNativeRecoveryPersonHeld(ctx context.Context, roo
 	}
 	switch {
 	// An end that KyIdentity knows of wins over a confirmation, which only pauses.
-	case erased || progress.closes(start, evidence, row.Revision) && (!evidence.ends() || evidence.Revision <= row.Revision):
+	case erased || progress.closes(start, evidence, row.Revision) && (!evidence.ends() || evidence.Revision <= row.Revision) && !evidence.endsNow(row):
 		if !row.Active && known && (erased || row.EventID == recoveryClosedEventID) {
 			_, err = account(u, true)()
 			break
@@ -173,6 +176,8 @@ func (s *LifecycleStore) RepairNativeRecoveryPersonHeld(ctx context.Context, roo
 			}
 		}
 		err = s.closeDirectoryHeld(ctx, r.Issuer, u, max(row.Revision, evidence.Revision, start.Start, 1), erased, account(u, false))
+	case evidence.endsNow(row):
+		err = s.closeDirectoryHeld(ctx, r.Issuer, u, evidence.Revision, false, account(u, false))
 	case evidence.Revision > row.Revision:
 		eventType, profile := evidence.event()
 		if _, err = steps.Admit(ctx, &profile, evidence.OrgID, evidence.standing()); err != nil {

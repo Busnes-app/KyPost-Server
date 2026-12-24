@@ -543,6 +543,9 @@ func (s *LifecycleStore) CloseNativeRecoveryPeopleHeld(ctx context.Context, root
 		progress.Closed = append(progress.Closed, recoveryStart{ID: id, Start: closed[id]})
 	}
 	progress.CompletedAt = nil
+	if err := s.settleOpenHoldHeld(ctx, root); err != nil {
+		return err
+	}
 	if err := audit(); err != nil {
 		return err
 	}

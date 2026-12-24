@@ -119,9 +119,10 @@ func refusePausedEdit(w http.ResponseWriter, u users.User) bool {
 	return true
 }
 
-// refuseWhileHeld refuses an administrator's change to the access of an account that is linked
-// to KyIdentity (linked) while a restore hold stands: the repair sets it from KyIdentity's evidence, and
-// the release has checked it. It comes before anything is changed and reads the hold where it is
+// refuseWhileHeld refuses a change here to the access of an account that is linked to KyIdentity
+// (linked) while a restore hold stands: the repair sets it from KyIdentity's evidence, and the
+// release has checked it. Replacing the password and clearing the second factor count too, since
+// both revoke the link. It comes before anything is changed and reads the hold where it is
 // stored. No lock is needed only because a hold is never set while a server runs (a restore
 // works on a stopped one, fence-restored-database refuses beside another session): it can only go away,
 // and then the release is over. Setting one in a running server needs the directory lock here.
@@ -134,7 +135,7 @@ func (s *Server) refuseWhileHeld(w http.ResponseWriter, linked bool) bool {
 	case err == nil:
 		return false
 	case errors.Is(err, sso.ErrNativeRestoreHold):
-		writeJSON(w, http.StatusConflict, map[string]any{"code": "restore_held", "error": "This server was restored and isn't released yet. Until then only KyIdentity decides about the access of an account linked to it. Change the person there, or release the server first."})
+		writeJSON(w, http.StatusConflict, map[string]any{"code": "restore_held", "error": "This server was restored and isn't released yet. Until then an account linked to KyIdentity can't be changed here, because KyIdentity decides about its access. Try again after the release."})
 	default:
 		s.logger.Error("the restore hold can't be read; account unchanged", "error", logging.WithoutAddresses(err.Error()))
 		writeUnavailable(w)
@@ -224,7 +225,7 @@ func (s *Server) handleUsersResetPassword(w http.ResponseWriter, r *http.Request
 		writeUserStoreError(w, err)
 		return
 	}
-	if refusePausedEdit(w, before) {
+	if s.refuseWhileHeld(w, before.SSOSub != "") || refusePausedEdit(w, before) {
 		return
 	}
 	destroysClientKey := before.PGPProtection() == users.PGPProtectionClient
@@ -352,7 +353,7 @@ func (s *Server) handleUsersClearMFA(w http.ResponseWriter, r *http.Request) {
 		writeUserStoreError(w, err)
 		return
 	}
-	if refusePausedEdit(w, before) || !s.revokeSessionsFirst(w, id, "") {
+	if s.refuseWhileHeld(w, before.SSOSub != "") || refusePausedEdit(w, before) || !s.revokeSessionsFirst(w, id, "") {
 		return
 	}
 	u, err := s.users.DisableTOTP(id)

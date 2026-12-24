@@ -939,19 +939,30 @@ func TestRecoveryReleaseLateRename(t *testing.T) {
 func TestRecoveryReleaseAfterANewChallenge(t *testing.T) {
 	dbbackend.RequirePostgres(t)
 	fingerprint := sha256.Sum256([]byte(testSyncKey))
-	challenges := map[string]func(*recoveryCell, []users.User) error{
-		"in parts": func(c *recoveryCell, all []users.User) error {
+	challenges := map[string]func(*recoveryCell, []users.User, string) error{
+		"in parts": func(c *recoveryCell, all []users.User, _ string) error {
 			_, err := c.srv.ssoLifecycle.BeginNativeRecoverySetHeld(t.Context(), c.srv.stateDir, c.srv.ssoStore.Load(), []byte(testSyncKey), all, "paired-system", hex.EncodeToString(fingerprint[:]), true)
 			return err
 		},
-		"version 1": func(c *recoveryCell, all []users.User) error {
+		"version 1": func(c *recoveryCell, all []users.User, _ string) error {
 			_, err := c.srv.ssoLifecycle.BeginNativeRecoveryHeld(t.Context(), c.srv.stateDir, c.srv.ssoStore.Load(), []byte(testSyncKey), all, "paired-system", hex.EncodeToString(fingerprint[:]))
 			return err
+		},
+		"the repair again": func(c *recoveryCell, _ []users.User, _ string) error {
+			c.want(c.call("repair", map[string]any{}), http.StatusAccepted)
+			return nil
+		},
+		"a confirmation": func(c *recoveryCell, _ []users.User, nonce string) error {
+			c.want(c.call("confirm", map[string]any{"nonce": nonce, "people": []string{"member-a"}, "statement": c.kid.statement(nonce, true, map[string]string{"member-a": "waiting"})}), 200)
+			return nil
 		},
 	}
 	for name, challenge := range challenges {
 		for _, point := range []string{"plan", "intent", "lifecycle"} { // where the release stood still
 			for _, moved := range []bool{false, true} {
+				if moved && name != "in parts" && name != "version 1" {
+					continue
+				}
 				t.Run(fmt.Sprint(name, " after the ", point, ", directory moved ", moved), func(t *testing.T) {
 					c := newRecoveryCell(t)
 					life := c.srv.ssoLifecycle
@@ -968,7 +979,7 @@ func TestRecoveryReleaseAfterANewChallenge(t *testing.T) {
 							return nil
 						}
 						begun = true
-						if err := challenge(c, all); err != nil {
+						if err := challenge(c, all, run.Nonce); err != nil {
 							t.Fatal(err)
 						}
 						if moved {
@@ -994,7 +1005,12 @@ func TestRecoveryReleaseAfterANewChallenge(t *testing.T) {
 						t.Fatal(err)
 					}
 					_ = again("plan")
-					if err = plan.RecordIntent(t.Context()); err == nil {
+					before := authorityRows(t, c.srv)
+					err = plan.RecordIntent(t.Context())
+					if point == "plan" && (err == nil || authorityRows(t, c.srv) != before) {
+						t.Fatalf("the old release still wrote its intent (%v)", err)
+					}
+					if err == nil {
 						_ = again("intent")
 						err = plan.Commit(t.Context(), again)
 					}
@@ -1004,10 +1020,39 @@ func TestRecoveryReleaseAfterANewChallenge(t *testing.T) {
 					if d, _, err := life.Directory(c.kid.issuer, "member-b"); err != nil || moved && d.Revision != 501 {
 						t.Fatalf("the newer entry is gone: %+v %v", d, err)
 					}
+					if name == "version 1" {
+						return // no hosted cell releases with it
+					}
+					// Nothing the old release left behind is in the way of the new one.
+					if name == "in parts" {
+						run = c.begin()
+						c.want(c.call("part", c.kid.part(run.Requests[0])), 200)
+					}
+					c.repair()
+					c.want(c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, true, nil)}), 200, `"released":true`)
 				})
 			}
 		}
 	}
+}
+
+// authorityRows is everything the directory and the ledger hold, as text.
+func authorityRows(t *testing.T, srv *Server) string {
+	t.Helper()
+	db, err := dbbackend.Open(filepath.Join(srv.configDir, "native-authority.db"), dbbackend.Options{Kind: sso.AuthorityKind})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var all strings.Builder
+	for _, table := range []string{"meta", "directory", "accounts", "mailboxes", "addresses", "directory_events", "release_floors", "recovery_floors", "recovery_barriers", "lifecycle_records"} {
+		var rows string
+		if err := db.QueryRow(`SELECT COALESCE(string_agg(x::text, E'\n' ORDER BY x::text), '') FROM ` + table + ` x`).Scan(&rows); err != nil {
+			t.Fatal(table, err)
+		}
+		all.WriteString(table + "\n" + rows + "\n")
+	}
+	return all.String()
 }
 
 // TestRecoveryReleaseMeetsTheEarlierRename: the rename of a broken release commits while the next
@@ -1071,6 +1116,7 @@ func TestHeldServerLeavesAccessToKyIdentity(t *testing.T) {
 		t.Helper()
 		for _, route := range []struct{ method, path, body string }{
 			{http.MethodPut, "", `{"role":"admin"}`}, {http.MethodPost, "/deactivate", ""}, {http.MethodPost, "/reactivate", ""},
+			{http.MethodPost, "/clear-mfa", ""},
 		} {
 			w := c.staffCall(c.staff, route.method, "/api/users/"+before.ID+route.path, route.body, orgB)
 			if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"restore_held"`) {
@@ -1101,10 +1147,28 @@ func TestHeldServerLeavesAccessToKyIdentity(t *testing.T) {
 // TestRecoveryReleaseMissesALiftedPause: whoever the evidence only pauses must be paused at
 // the release. The next repair sets the pause again, also on an account that was deactivated.
 func TestRecoveryReleaseMissesALiftedPause(t *testing.T) {
+	t.Run("evidence first", func(t *testing.T) { liftedPause(t, false) })
+	t.Run("update first", func(t *testing.T) { liftedPause(t, true) })
+}
+
+// updateFirst: the ordinary update that pauses them has written their entry, with the
+// evidence's own number.
+func liftedPause(t *testing.T, updateFirst bool) {
 	c := newRecoveryCell(t)
 	c.kid.people["member-b"] = orgUser("member-b", orgB, false)
 	c.kid.people["member-b"]["ky_reason"] = "org_not_active"
-	release := c.ready()
+	run := c.begin()
+	if updateFirst {
+		c.updateWithEvidenceNumber()
+	}
+	c.want(c.call("part", c.kid.part(run.Requests[0])), 200)
+	c.repair()
+	if d, _, err := c.srv.ssoLifecycle.Directory(c.kid.issuer, "member-b"); err != nil || strings.HasPrefix(d.EventID, "native-recovery-") == updateFirst {
+		t.Fatalf("who wrote the entry: %+v %v", d, err)
+	}
+	release := func() *httptest.ResponseRecorder {
+		return c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, true, nil)})
+	}
 	id := c.user("member-b").ID
 	for name, change := range map[string]func() error{
 		"lifted":      func() error { _, err := c.srv.users.SetPaused(id, false); return err },
@@ -1120,6 +1184,32 @@ func TestRecoveryReleaseMissesALiftedPause(t *testing.T) {
 		}
 	}
 	c.want(release(), 200, `"released":true`)
+}
+
+// updateWithEvidenceNumber delivers an ordinary update of member-b with the number that the next
+// part gives them, the third in it.
+func (c *recoveryCell) updateWithEvidenceNumber() {
+	c.t.Helper()
+	before := c.kid.next
+	c.kid.next += 2
+	directoryStatus(c.t, c.kid.update(c.srv, "member-b"))
+	c.kid.next = before
+}
+
+// TestRecoveryRunEndsAtTheSameNumber: the evidence ends the access of somebody whose entry has
+// its number already and is still active. That is an end, not a pause.
+func TestRecoveryRunEndsAtTheSameNumber(t *testing.T) {
+	c := newRecoveryCell(t)
+	run := c.begin()
+	c.updateWithEvidenceNumber()
+	c.kid.people["member-b"] = orgUser("member-b", orgB, false)
+	c.kid.people["member-b"]["ky_reason"] = "access_ended"
+	c.want(c.call("part", c.kid.part(run.Requests[0])), 200)
+	c.repair()
+	if u := c.user("member-b"); u.Active || u.Paused {
+		t.Fatalf("active %v, paused %v", u.Active, u.Paused)
+	}
+	c.want(c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, true, nil)}), 200, `"released":true`)
 }
 
 // TestRecoveryReleaseTakesALongStatement: many open updates make a statement longer than most

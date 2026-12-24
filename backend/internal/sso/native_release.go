@@ -175,6 +175,28 @@ type NativeRestoreReleasePlan struct {
 	hold    restoreHold                 // read before anything else; the rename moves exactly that one
 	prior   *NativeRestoreReleaseRecord // the intent RecordIntent replaces, of whichever epoch
 	earlier *NativeRestoreReleaseRecord // prior, when it is a broken release of this run
+	run     *recoveryProgress           // of a run in parts, as the plan checked it; nil for version 1
+}
+
+// stands reports whether what the plan checked is still there: a new challenge, a confirmation,
+// a repair begun again and, for version 1, a directory event each take it away.
+func (p *NativeRestoreReleasePlan) stands(ctx context.Context, f lifecycleFile) error {
+	if p.run != nil {
+		now, ok, err := p.s.readRecoveryProgress(ctx)
+		if err != nil {
+			return err
+		}
+		if now.read = p.run.read; !ok || !reflect.DeepEqual(now, *p.run) {
+			return ErrNativeRecovery
+		}
+		return nil
+	}
+	receipt, repair := f.RecoveryReceipt, f.RecoveryRepair
+	if receipt == nil || repair == nil || repair.CompletedAt == nil || receipt.Challenge.Nonce != p.Record.Nonce || repair.Nonce != p.Record.Nonce ||
+		repair.ReceiptDigest != p.Record.ReceiptDigest || repair.AfterDigest != p.Record.AfterDigest {
+		return ErrNativeRecovery
+	}
+	return nil
 }
 
 // Interrupted reports that an earlier release of this run left its intent and nothing else that
@@ -201,6 +223,16 @@ func (s *LifecycleStore) settleHoldHeld(ctx context.Context, root string, hold r
 		}
 	}
 	return err
+}
+
+// settleOpenHoldHeld comes before a run's progress goes back: no release that has checked the
+// finished one can end the hold any more.
+func (s *LifecycleStore) settleOpenHoldHeld(ctx context.Context, root string) error {
+	hold, err := readRestoreHold(filepath.Join(root, NativeRestoreHoldFile))
+	if err != nil {
+		return err
+	}
+	return s.settleHoldHeld(ctx, root, hold)
 }
 
 // PlanNativeRestoreReleaseHeld checks P1, P2, P3, P7 and P9 with the functions
@@ -308,16 +340,23 @@ func (s *LifecycleStore) PlanNativeRestoreReleaseHeld(root string, settings SSOS
 
 // RecordIntent persists the release record before any account, ledger or
 // directory write. The caller holds the plan's fences. When the account transaction runs again
-// the attempt replaces its own.
+// the attempt replaces its own. Should the caller have lost its fences, whoever has them since
+// has given the hold a new revision or taken away what the plan checked: nothing is written then.
 func (p *NativeRestoreReleasePlan) RecordIntent(ctx context.Context) error {
 	if epoch, err := nativeRecoveryEpoch(p.root); err != nil || epoch != p.Record.Epoch {
 		return ErrNativeRecovery
+	}
+	if err := p.s.settleHoldHeld(ctx, p.root, p.hold); err != nil {
+		return err
 	}
 	record := p.Record
 	p.attempt.intent = &record
 	return p.s.changeLifecycle(ctx, func(f *lifecycleFile) error {
 		if !reflect.DeepEqual(f.RestoreRelease, p.prior) {
 			return ErrNativeRecovery
+		}
+		if err := p.stands(ctx, *f); err != nil {
+			return err
 		}
 		f.RestoreRelease = &record
 		return nil
@@ -326,8 +365,8 @@ func (p *NativeRestoreReleasePlan) RecordIntent(ctx context.Context) error {
 
 // Commit runs after the intent and account writes, under the plan's fences.
 // Its writes, each a crash point:
-//   - "lifecycle": one transaction that reads the intent, the directory and the ledger again and
-//     changes only what the release does: the evidence-inactive rows, with their
+//   - "lifecycle": one transaction that reads the intent, what the plan checked, the directory
+//     and the ledger again and changes only what the release does: the evidence-inactive rows, with their
 //     reservations and address states, the release floors and the token fences;
 //   - "rename": the hold becomes the released marker, then SyncDir.
 //
@@ -338,7 +377,7 @@ func (p *NativeRestoreReleasePlan) Commit(ctx context.Context, hit func(string) 
 	if hit == nil {
 		hit = func(string) error { return nil }
 	}
-	err := p.s.authority().Update(ctx, p.write)
+	err := p.s.authority().Update(ctx, func(w authorityWriter) error { return p.write(ctx, w) })
 	// Pending routes are retried by every later commit and the worker; import already
 	// quarantines on the ledger generation.
 	if err != nil && !errors.Is(err, ErrNativeRoutesPending) {
@@ -364,13 +403,16 @@ func (p *NativeRestoreReleasePlan) Commit(ctx context.Context, hit func(string) 
 	return nil
 }
 
-func (p *NativeRestoreReleasePlan) write(w authorityWriter) error {
+func (p *NativeRestoreReleasePlan) write(ctx context.Context, w authorityWriter) error {
 	f, err := w.Lifecycle()
 	if err != nil {
 		return err
 	}
 	if f.RestoreRelease == nil || !reflect.DeepEqual(*f.RestoreRelease, p.Record) {
 		return ErrNativeRecovery
+	}
+	if err = p.stands(ctx, f); err != nil {
+		return err
 	}
 	ledger, _, err := w.Snapshot()
 	if err != nil {

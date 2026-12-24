@@ -131,6 +131,28 @@ func TestEachStoreOnlyReads(t *testing.T) {
 	if !errors.As(err, &unread) || len(unread.Paths) != 20 || !unread.Stopped || tried != 20 {
 		t.Errorf("tried %d: %v", tried, err)
 	}
+	// Stores without their schema count too, also when one transaction finds them all.
+	maxSchemasPerConnForTest.Store(50)
+	t.Setenv(EnvMaxSchemasPerConn, "50")
+	all, err := Stores(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat, err := root(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range all {
+		if s.Kind == "reads" {
+			if _, err := cat.Exec(`DROP SCHEMA ` + QuoteIdent(s.Schema) + ` CASCADE`); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	unread = nil
+	if err := EachStore(t.Context(), "reads", func(Store, *sql.Tx) error { return nil }); !errors.As(err, &unread) || len(unread.Paths) != 20 || !unread.Stopped {
+		t.Error("without their schemas:", err)
+	}
 }
 
 func schemaOf(t *testing.T, db *sql.DB) (name string) {

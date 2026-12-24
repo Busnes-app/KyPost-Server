@@ -457,6 +457,49 @@ func TestNativeRestoreReleaseRepeatsItsOwnIntent(t *testing.T) {
 	}
 }
 
+// A release that lost its fences after its plan must not write an intent into what took its place.
+func TestNativeRestoreReleaseIntentNeedsWhatWasPlanned(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "simulates restore staging, which stays SQLite files on Postgres")
+	for name, between := range map[string]func(*testing.T, releaseFix, []users.User) error{
+		"a new challenge": func(t *testing.T, fx releaseFix, all []users.User) error {
+			fingerprint := sha256.Sum256(fx.key)
+			_, err := fx.life.BeginNativeRecoveryHeld(t.Context(), fx.root, fx.settings, fx.key, all, "paired-system", hex.EncodeToString(fingerprint[:]))
+			return err
+		},
+		"a directory event": func(t *testing.T, fx releaseFix, _ []users.User) error {
+			u, digest := releaseResourceFor(t, "two", 5, true)
+			_, err := fx.life.ApplyDirectoryUser(nativeIssuer, syncauth.Event{ID: "two-5", Type: "user.updated", At: time.Now()}, u, digest, func() (bool, error) { return false, nil })
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := releaseCoreFixture(t, true)
+			all, err := fx.accounts.List()
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempt := fx.life.BeginNativeRestoreReleaseHeld(t.Context(), fx.root)
+			plan, err := fx.life.PlanNativeRestoreReleaseHeld(fx.root, fx.settings, fx.key, all, attempt, "operator", time.Now().UTC())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := between(t, fx, all); err != nil {
+				t.Fatal(err)
+			}
+			before, err := fx.life.load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := plan.RecordIntent(t.Context()); err == nil {
+				t.Error("the intent was written")
+			}
+			if after, err := fx.life.load(); err != nil || !reflect.DeepEqual(after, before) {
+				t.Errorf("something was written: %v", err)
+			}
+		})
+	}
+}
+
 // Each crash point, then the documented recovery: before the rename the intent
 // refuses a retry; a new challenge, fresh evidence and repair release cleanly.
 func TestNativeRestoreReleaseCrashPointsAndRecovery(t *testing.T) {

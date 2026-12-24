@@ -353,11 +353,55 @@ func TestHeldServerKeepsLinks(t *testing.T) {
 	if w := gatedCall(t, f.s, f.cookie, "POST", "/api/users/"+local.ID+"/deactivate", `{"adminAuthSecret":"`+authSecretFor(f.s, "operator-test-password")+`"}`, ""); w.Code != 200 {
 		t.Error("a local account:", w.Code, w.Body)
 	}
+	stepUp := `{"adminAuthSecret":"` + authSecretFor(f.s, "operator-test-password") + `","password":"another long password"}`
+	linked, err := f.s.users.Create(t.Context(), "somebody-linked", "a long local password", users.RoleUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.users.LinkSSOIssuer("https://idp.example", linked.ID, "linked", "linked", ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range []string{"/reset-password", "/clear-mfa"} {
+		if w := gatedCall(t, f.s, f.cookie, "POST", "/api/users/"+local.ID+route, stepUp, ""); w.Code != 200 {
+			t.Error("a local account:", route, w.Code, w.Body)
+		}
+		held(gatedCall(t, f.s, f.cookie, "POST", "/api/users/"+linked.ID+route, stepUp, ""))
+	}
+	if u, err := f.s.users.Get(linked.ID); err != nil || u.SSOLinkRevokedAt != 0 || u.MustChangePassword != linked.MustChangePassword {
+		t.Error("the linked account changed:", err)
+	}
 	if err := f.s.users.LinkSSOIssuer("https://idp.example", operator, "operator", "operator", ""); err != nil {
 		t.Fatal(err)
 	}
 	held(gatedCall(t, f.s, f.cookie, "POST", "/api/settings/sso/unlink", nativeRepairBody(f.s), ""))
+	held(gatedCall(t, f.s, f.cookie, "POST", "/api/auth/password", `{}`, ""))
 	if u, err := f.s.users.Get(operator); err != nil || u.SSOSub != "operator" {
 		t.Error("the link is gone", err)
+	}
+}
+
+// TestHeldServerCreatesNoAccount: nobody unknown gets an account by signing in while the hold
+// stands or can't be read.
+func TestHeldServerCreatesNoAccount(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "simulates restore staging, which stays SQLite files on Postgres")
+	srv, idp := setupSSOTestServer(t)
+	all, err := srv.users.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold := filepath.Join(srv.stateDir, sso.NativeRestoreHoldFile)
+	if err := os.WriteFile(hold, []byte(`{"version":1,"epoch":"12345678-1234-4123-8123-123456789abc"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []int{http.StatusForbidden, http.StatusServiceUnavailable} {
+		if code == http.StatusServiceUnavailable {
+			srv.stateDir = hold // nothing can be looked up below a file
+		}
+		if w := runSSOFlow(t, srv, idp, nil, false); w.Code != code {
+			t.Errorf("want %d: %d %s", code, w.Code, w.Body)
+		}
+		if now, err := srv.users.List(); err != nil || len(now) != len(all) {
+			t.Errorf("%d: %d accounts, before %d (%v)", code, len(now), len(all), err)
+		}
 	}
 }

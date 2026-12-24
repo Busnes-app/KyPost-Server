@@ -132,11 +132,18 @@ func (p recoveryPerson) standing() string {
 // ends reports whether the evidence says that the person's access ended.
 func (p recoveryPerson) ends() bool { return !*p.Profile.Active && p.standing() == recoveryAccessEnded }
 
+// endsNow reports whether the evidence ends the access of somebody whose entry is active at the
+// evidence's own number: an end need not come with a new one.
+func (p recoveryPerson) endsNow(row DirectoryState) bool {
+	return p.ID != "" && p.ends() && row.Active && row.Revision == p.Revision
+}
+
 // paused reports whether the run keeps the person of row out without having ended their access:
 // closed, or inactive in the evidence without a reason that ends it. Their account is then paused.
+// Whether the evidence or an ordinary update of the same number wrote the entry makes no difference.
 func (p recoveryPerson) paused(row DirectoryState) bool {
 	return row.Active && (row.EventID == recoveryClosedEventID ||
-		row.EventID == recoveryEvidenceEventID && row.Revision == p.Revision && p.ID != "" && !*p.Profile.Active)
+		p.ID != "" && row.Revision == p.Revision && !*p.Profile.Active && !p.ends())
 }
 
 // event is the directory update the evidence stands for, with what KyIdentity leaves out.

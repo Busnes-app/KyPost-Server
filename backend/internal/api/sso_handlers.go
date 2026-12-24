@@ -17,6 +17,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/ssoroute"
 	"github.com/Busnes-app/kypost-server/backend/internal/brand"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -1052,6 +1053,15 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 		http.Error(w, "Access denied: your SSO identity is not linked to an existing "+brand.Name()+" account. "+
 			"Sign in locally and link it from Settings.", http.StatusForbidden)
 		return users.User{}, errors.New("not provisioned")
+	}
+	// Until a restored server is released only the recovery decides who has an account; see refuseWhileHeld.
+	if err := sso.RequireNativeRestoreReleased(s.stateDir); errors.Is(err, sso.ErrNativeRestoreHold) {
+		http.Error(w, "This server is being restored. Please try again later.", http.StatusForbidden)
+		return users.User{}, err
+	} else if err != nil {
+		s.logger.Error("the restore hold can't be read; no account created", "error", logging.WithoutAddresses(err.Error()))
+		writeTryLater(w)
+		return users.User{}, err
 	}
 	if !allowProvision {
 		return users.User{}, errSSONeedsProvision

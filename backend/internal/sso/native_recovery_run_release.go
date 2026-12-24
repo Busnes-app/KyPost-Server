@@ -60,7 +60,7 @@ func (s *LifecycleStore) runReleaseReasons(ctx context.Context, f lifecycleFile,
 			}
 			continue
 		}
-		if !ok || row.Active && !kept && (closed || row.Revision < evidence[i].Revision || evidence[i].Revision == 0 && row.Revision <= p.Start) {
+		if !ok || row.Active && !kept && (closed || row.Revision < evidence[i].Revision || evidence[i].endsNow(row) || evidence[i].Revision == 0 && row.Revision <= p.Start) {
 			authority = append(authority, "the directory entry of "+p.ID+" changed since its repair; run the repair again")
 			continue
 		}
@@ -191,7 +191,7 @@ func (s *LifecycleStore) PlanNativeRecoveryRunReleaseHeld(ctx context.Context, r
 	}
 	return &NativeRestoreReleasePlan{
 		Record: NativeRestoreReleaseRecord{Epoch: run.Epoch, Nonce: run.Nonce, ReceiptDigest: digest, AfterDigest: current.AuthorityDigest, Actor: actor, At: now},
-		s:      s, root: root, issuer: run.Issuer, floors: floors, rows: map[string]DirectoryState{}, attempt: attempt, hold: hold, prior: f.RestoreRelease, earlier: earlier,
+		s:      s, root: root, issuer: run.Issuer, floors: floors, rows: map[string]DirectoryState{}, attempt: attempt, hold: hold, prior: f.RestoreRelease, earlier: earlier, run: &progress,
 	}, nil
 }
 
