@@ -61,6 +61,11 @@ function addressOfEntry(entry: string): string {
   return candidate.includes("@") ? candidate : "";
 }
 
+/** One value per entry of the list: its bare address, or "" for an entry that has none. */
+export function entryAddresses(value: string): string[] {
+  return splitTopLevel(value).filter((entry) => entry.trim() !== "").map(addressOfEntry);
+}
+
 export function firstAddressFromText(value: string): string {
   for (const entry of splitTopLevel(value)) {
     const address = addressOfEntry(entry);

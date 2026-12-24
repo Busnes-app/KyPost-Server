@@ -5,6 +5,7 @@
 // The gopenpgp WebAssembly library runs behind lib/pgpEngine.ts and is loaded lazily: it is large and no page needs it until
 // the user actually touches PGP.
 
+import { firstAddressFromText } from "./addressText";
 import { ENCRYPTED_SUBJECT } from "../brand";
 import { type BoundSignerKey } from "../api/pgp";
 import { keySession, requireUnlockedKeyMaterial } from "./keyVault";
@@ -523,6 +524,9 @@ const MICALG_BY_HASH: Record<number, string> = {
   14: "pgp-sha3-512"
 };
 
+/** Bare addresses for a header: a name could hold a comma. One without an address stays as it is, so its copy still counts. */
+const bareList = (recipients: string[] = []) => recipients.map((r) => firstAddressFromText(r) || r).join(", ") || undefined;
+
 /**
  * Builds the Sent-folder copy: the same protected content the recipients get,
  * encrypted to the SENDER'S OWN key and wrapped as PGP/MIME.
@@ -556,7 +560,7 @@ export async function buildEncryptedSentCopy(
   const ownKey = await selfEncryptionKey();
   const armored = await (await pgpEngine()).encrypt({
     text: buildProtectedContent(contentType, body, { subject: envelope.subject, classicalRecipients: classicalRecipients.join(", ") || undefined,
-      encryptedRecipients: copies?.encrypted.join(", ") || undefined, readableRecipients: copies?.readable.join(", ") || undefined }, attachments),
+      encryptedRecipients: bareList(copies?.encrypted), readableRecipients: bareList(copies?.readable) }, attachments),
     // The private key itself: its public half is derived here, never fetched.
     encryptionKeys: [ownKey],
     signingKey: sign ? ownKey : undefined

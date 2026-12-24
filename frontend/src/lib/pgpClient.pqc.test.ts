@@ -99,12 +99,12 @@ it("keeps self-encryption v4 until fresh device readiness and refuses a stale ri
   const snapshot = { fingerprint: v4.fingerprint, publicKey: v4.armoredPublicKey, publicKeyV6: v6.armoredPublicKey, keyring: ring.metadata };
   for (const ready of [false, true]) {
     vi.mocked(getPGPBootstrap).mockResolvedValue({ ...snapshot, v6Ready: ready } as Awaited<ReturnType<typeof getPGPBootstrap>>);
-    const sent = await buildEncryptedSentCopy(envelope, "text/plain", "sent", true, [], ["classical@example.test"], { encrypted: ["bob@example.test"], readable: ["out@far.test"] });
+    const sent = await buildEncryptedSentCopy(envelope, "text/plain", "sent", true, [], ["classical@example.test"], { encrypted: ["<bob@example.test>"], readable: ['"Far, Out" <out@far.test>', "Bob <b@far.test>"] });
     expect(sent).not.toContain("out@far.test");
     expect((await packets(sent)).keys).toEqual([ready ? 6 : 3]);
     const opened = await decryptMessage(sent, [], "");
     expect(opened.protectedHeaders.classicalRecipients).toBe("classical@example.test");
-    expect(opened.protectedHeaders).toMatchObject({ encryptedRecipients: "bob@example.test", readableRecipients: "out@far.test" });
+    expect(opened.protectedHeaders).toMatchObject({ encryptedRecipients: "bob@example.test", readableRecipients: "out@far.test, b@far.test" });
     expect(opened.quantumSafe).toBe(ready);
     expect(await unlockedMaterialGeneration()).toBe(ring.metadata.materialGeneration);
     expect((await packets(await buildEncryptedDraft(envelope, "text/plain", "draft"))).seipd).toBe(ready ? 2 : 1);
