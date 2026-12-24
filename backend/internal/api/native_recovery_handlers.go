@@ -17,6 +17,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -322,7 +323,7 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 	if multi {
 		why, err := s.restoreReleaseRefusal(ctx)
 		if err != nil {
-			s.logger.Error("the release could not read the restored database; hold stays", "actor", actor.ID, "error", err.Error())
+			s.logger.Error("the release could not read the restored database; hold stays", "actor", actor.ID, "error", logging.WithoutAddresses(err.Error()))
 			why = "the organisation records can't be read; the log has the cause. Retry"
 			if unread := (*dbbackend.UnreadStores)(nil); errors.As(err, &unread) {
 				why = "restored stores can't be read, so nobody knows what is in them: " + strings.Join(unread.Paths, ", ") + ". The log has the cause; none is left out of the check"

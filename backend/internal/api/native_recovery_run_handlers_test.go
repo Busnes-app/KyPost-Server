@@ -22,6 +22,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/syncauth"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -444,6 +445,78 @@ func TestRecoveryRunRepairGoesOn(t *testing.T) {
 	<-done
 	if st := c.status(); st.RepairedAt == nil || len(st.Failed) != 0 || !mailboxesRead() {
 		t.Fatalf("%+v", st)
+	}
+}
+
+// TestRecoveryRunLogNamesNobody: a person who can't be repaired is in the log with the cause,
+// but without the names and addresses the cause quotes, and in the status without the cause.
+func TestRecoveryRunLogNamesNobody(t *testing.T) {
+	c := newRecoveryCell(t)
+	logs := &syncBuffer{}
+	logger, err := logging.NewWithOutput(logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.srv.logger = logger
+	c.kid.people["member-a"]["ky_reason"], c.kid.people["member-a"]["active"] = "access_ended", false
+	directoryStatus(t, c.kid.update(c.srv, "member-a"))
+	c.kid.people["member-a"] = orgUser("member-a", orgA, true)
+	c.kid.people["member-a"]["userName"] = "annakern"
+	run := c.begin()
+	c.want(c.call("part", c.kid.part(run.Requests[0])), 200)
+	activationCleanupHook = func() error {
+		return errors.New(`disk full while reading {"username":"u_member-a","new":"annakern","mail":["member-a@example.test","other@elsewhere.test"]}`)
+	}
+	t.Cleanup(func() { activationCleanupHook = nil })
+	c.repair()
+	line := ""
+	for l := range strings.Lines(logs.take()) {
+		if strings.Contains(l, "person not repaired") {
+			line += l
+		}
+	}
+	failed := c.status().Failed
+	if len(failed) != 1 || failed["member-a"] != "failed to reactivate user; retry later" {
+		t.Errorf("status: %v", failed)
+	}
+	if !strings.Contains(line, "failed to reactivate user: ") || !strings.Contains(line, "disk full") || !strings.Contains(line, "[removed]") {
+		t.Errorf("the log lacks the cause: %q", line)
+	}
+	for _, private := range []string{"u_member-a", "annakern", "example.test", "elsewhere"} {
+		if strings.Contains(line, private) || strings.Contains(failed["member-a"], private) {
+			t.Errorf("%q got out: %s", private, line)
+		}
+	}
+}
+
+// TestRecoveryRunErasureOlderThanTheEvidence: a user.erased that had no answer before the
+// restore comes again after the repair wrote the removal under a higher number. The data goes.
+func TestRecoveryRunErasureOlderThanTheEvidence(t *testing.T) {
+	c := newRecoveryCell(t)
+	c.kid.people["member-a2"], c.kid.gone["member-a2"] = orgUser("member-a2", orgA, false), true
+	run := c.begin()
+	c.want(c.call("part", c.kid.part(run.Requests[0])), 200)
+	c.repair()
+	d, _, err := c.srv.ssoLifecycle.Directory(c.kid.issuer, "member-a2")
+	if err != nil || d.Active || d.Revision < 100 {
+		t.Fatalf("the repair wrote %+v %v", d, err)
+	}
+	id := c.user("member-a2").ID
+	directoryStatus(t, postDirectory(t, c.srv, testSyncKey, "user.erased", "ev-erased-late", 50, orgUser("member-a2", orgA, false)))
+	if after, _, err := c.srv.ssoLifecycle.Directory(c.kid.issuer, "member-a2"); err != nil || after.Revision != d.Revision || after.Active {
+		t.Fatalf("the older number moved the directory: %+v %v", after, err)
+	}
+	if live, err := tenancy.LivePurges(t.Context(), c.db); err != nil || !slices.Contains(live, tenancy.PurgeScope{Org: orgA, Subject: "member-a2"}) {
+		t.Fatal("no purge was recorded", live, err)
+	}
+	if err := c.srv.runPurges(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.srv.users.Get(id); !errors.Is(err, users.ErrNotFound) {
+		t.Fatal("the erased person's account is still here", err)
+	}
+	if done, err := tenancy.Purged(t.Context(), c.db, orgA, "member-a2"); err != nil || !done {
+		t.Fatal("not recorded as erased", err)
 	}
 }
 

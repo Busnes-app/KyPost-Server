@@ -47,7 +47,7 @@ func (s *LifecycleStore) RequestNativeRecoveryRunRepairHeld(ctx context.Context,
 	if progress.RequestedAt == nil {
 		progress.RequestedAt = &now
 	}
-	return run.Count, s.writeRecoveryDoc(ctx, recoveryProgressFile, progress)
+	return run.Count, s.writeRecoveryProgress(ctx, progress)
 }
 
 // NativeRecoveryRepair is a run as its repair works on it, read once: the list and the evidence
@@ -65,13 +65,15 @@ func (r *NativeRecoveryRepair) Subject(i int) string { return r.run.People[i].ID
 // OrgID is the organisation the evidence names for the person at i, or "".
 func (r *NativeRecoveryRepair) OrgID(i int) string { return r.people[i].OrgID }
 
+// Profile is the evidence's profile of the person at i; without a name unless they are active.
+func (r *NativeRecoveryRepair) Profile(i int) DirectoryUser { return r.people[i].Profile }
+
 // Nonce is the run it belongs to.
 func (r *NativeRecoveryRepair) Nonce() string { return r.run.Nonce }
 
 // NativeRecoveryRepairOpen returns the requested repair that isn't finished, or nil.
 func (s *LifecycleStore) NativeRecoveryRepairOpen(ctx context.Context) (*NativeRecoveryRepair, error) {
-	var progress recoveryProgress
-	if ok, err := s.readRecoveryDoc(ctx, recoveryProgressFile, &progress); err != nil || !ok || progress.RequestedAt == nil || progress.CompletedAt != nil {
+	if progress, ok, err := s.readRecoveryProgress(ctx); err != nil || !ok || progress.RequestedAt == nil || progress.CompletedAt != nil {
 		return nil, err
 	}
 	run, progress, ok, err := s.loadRecoveryRun(ctx)
@@ -119,8 +121,7 @@ type NativeRecoveryRepairSteps struct {
 // LockDirectorySubjectContext(ctx, r.Issuer, r.Subject(i)).
 func (s *LifecycleStore) RepairNativeRecoveryPersonHeld(ctx context.Context, root string, settings SSOSettings, key []byte, r *NativeRecoveryRepair, i int, steps NativeRecoveryRepairSteps) error {
 	current := func() (recoveryProgress, error) {
-		var p recoveryProgress
-		ok, err := s.readRecoveryDoc(ctx, recoveryProgressFile, &p)
+		p, ok, err := s.readRecoveryProgress(ctx)
 		if err == nil && (!ok || p.Nonce != r.run.Nonce) {
 			err = ErrNativeRecoveryRunOver
 		}
@@ -197,18 +198,27 @@ func (s *LifecycleStore) RepairNativeRecoveryPersonHeld(ctx context.Context, roo
 		now := time.Now().UTC()
 		progress.CompletedAt, progress.Failed = &now, nil
 	}
-	return s.writeRecoveryDoc(ctx, recoveryProgressFile, progress)
+	return s.writeRecoveryProgress(ctx, progress)
 }
 
 // RecordNativeRecoveryFailuresHeld keeps for the status why people of the run could not be
-// repaired in the last pass; they are tried again. Caller holds the directory fence.
+// repaired in the last pass; they are tried again. Whoever is done by now, on another server, is
+// left out. Caller holds the directory fence.
 func (s *LifecycleStore) RecordNativeRecoveryFailuresHeld(ctx context.Context, r *NativeRecoveryRepair, failed map[string]string) error {
 	_, progress, ok, err := s.loadRecoveryRun(ctx)
-	if err != nil || !ok || progress.Nonce != r.run.Nonce || maps.Equal(progress.Failed, failed) {
+	if err != nil || !ok || progress.Nonce != r.run.Nonce {
 		return err
 	}
+	for i, p := range r.run.People {
+		if progress.done(i) {
+			delete(failed, p.ID)
+		}
+	}
+	if maps.Equal(progress.Failed, failed) {
+		return nil
+	}
 	progress.Failed = failed
-	return s.writeRecoveryDoc(ctx, recoveryProgressFile, progress)
+	return s.writeRecoveryProgress(ctx, progress)
 }
 
 func (p recoveryProgress) allDone(people int) bool {

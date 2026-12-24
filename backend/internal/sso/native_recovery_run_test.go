@@ -1,6 +1,7 @@
 package sso
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,7 +14,10 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
 )
 
 type recoveryRunFixture struct {
@@ -372,5 +376,79 @@ func TestRecoveryRunClosedPersonOpensAgain(t *testing.T) {
 		if got := fx.reasons(t, nil); got != "" {
 			t.Errorf("%s: %q", when, got)
 		}
+	}
+}
+
+// Two servers can work on one repair for a moment. What one of them reports as failed is left
+// out when the other has done it since.
+func TestRecoveryRunFailureOfSomebodyDone(t *testing.T) {
+	fx := newRecoveryRunFixture(t, 2)
+	run, _ := fx.begin(t)
+	if err := fx.importPart(t, run, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.life.RequestNativeRecoveryRunRepairHeld(fx.ctx, fx.root, fx.settings, recoverySetKey); err != nil {
+		t.Fatal(err)
+	}
+	late, err := fx.life.NativeRecoveryRepairOpen(fx.ctx)
+	if err != nil || late == nil {
+		t.Fatal("no repair is open", err)
+	}
+	fx.repair(t)
+	if err := fx.life.RecordNativeRecoveryFailuresHeld(fx.ctx, late, map[string]string{"p00001": "busy"}); err != nil {
+		t.Fatal(err)
+	}
+	if st := fx.status(t); st.RepairedAt == nil || len(st.Failed) != 0 {
+		t.Fatalf("%+v", st)
+	}
+}
+
+// A server that lost its lock without noticing must not write its old progress over a newer
+// one: that could drop a confirmation or call a repair finished that was started again.
+func TestTableRecoveryProgressKeepsTheNewerOne(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	dir, other := t.TempDir(), t.TempDir()
+	t.Setenv("STATE_DIR", dir)
+	dbbackend.FreshDatabaseForTest(t)
+	db, err := volumes.Open(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	table, err := vol.NewTable(db, "state", vol.TableOptions{MasterKey: bytes.Repeat([]byte{6}, 32), Org: func(context.Context, string) (string, error) { return "", nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{dir, other} {
+		release, err := vol.Mount(d, table)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+	}
+	frozen, live := NewLifecycleStore(dir), NewLifecycleStore(other)
+	if err := live.writeRecoveryDoc(t.Context(), recoveryProgressFile, recoveryProgress{Nonce: "n"}); err != nil {
+		t.Fatal(err)
+	}
+	old, ok, err := frozen.readRecoveryProgress(t.Context())
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	now, _, err := live.readRecoveryProgress(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now.Closed = []recoveryStart{{ID: "p", Start: 5}}
+	if err := live.writeRecoveryProgress(t.Context(), now); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now()
+	old.setDone(0, true)
+	old.CompletedAt = &at
+	if err := frozen.writeRecoveryProgress(t.Context(), old); !errors.Is(err, vol.ErrStale) {
+		t.Fatal("an old progress was written:", err)
+	}
+	if got, _, err := live.readRecoveryProgress(t.Context()); err != nil || len(got.Closed) != 1 || got.CompletedAt != nil || got.done(0) {
+		t.Fatalf("%+v %v", got, err)
 	}
 }

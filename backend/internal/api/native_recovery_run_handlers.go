@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -48,7 +49,7 @@ func (s *Server) writeRecoveryRefused(w http.ResponseWriter, err error) {
 		return
 	}
 	if !errors.Is(err, sso.ErrNativeRecovery) {
-		s.logger.Error("native recovery step failed; restore remains held", "error", err.Error())
+		s.logger.Error("native recovery step failed; restore remains held", "error", logging.WithoutAddresses(err.Error()))
 	}
 	http.Error(w, "recovery evidence refused; preserve the hold, sign in again and request fresh evidence for current authority", http.StatusConflict)
 }
@@ -169,7 +170,7 @@ const (
 func (s *Server) repairRecoveryRun(ctx context.Context) {
 	repair, err := s.ssoLifecycle.NativeRecoveryRepairOpen(ctx)
 	if err != nil {
-		s.logger.Error("native recovery run unreadable; restore remains held", "error", err.Error())
+		s.logger.Error("native recovery run unreadable; restore remains held", "error", logging.WithoutAddresses(err.Error()))
 	}
 	if err != nil || repair == nil {
 		return
@@ -184,9 +185,11 @@ func (s *Server) repairRecoveryRun(ctx context.Context) {
 		if err == nil {
 			continue
 		}
-		s.logger.Error("native recovery: person not repaired; tried again in a minute", "target", repair.Subject(i), "error", err.Error())
+		names := s.recoveryNames(repair, i)
+		reason, cause := recoveryFailure(err)
+		s.logger.Error("native recovery: person not repaired; tried again in a minute", "target", repair.Subject(i), "error", logging.WithoutAddresses(cause, names...))
 		if count++; len(failed) < maxRecoveryFailures {
-			failed[repair.Subject(i)] = recoveryFailure(err)
+			failed[repair.Subject(i)] = logging.WithoutAddresses(reason, names...)
 		}
 	}
 	err = func() error {
@@ -198,22 +201,47 @@ func (s *Server) repairRecoveryRun(ctx context.Context) {
 		return s.ssoLifecycle.RecordNativeRecoveryFailuresHeld(ctx, repair, failed)
 	}()
 	if err != nil {
-		s.logger.Error("native recovery failures not recorded", "error", err.Error())
+		s.logger.Error("native recovery failures not recorded", "error", logging.WithoutAddresses(err.Error()))
 	}
 	s.logger.Info("native recovery repair pass finished; restore remains held", "people", strconv.Itoa(len(repair.Order)), "failed", strconv.Itoa(count))
 }
 
-// recoveryFailure is what an administrator may read of err.
-func recoveryFailure(err error) string {
+// recoveryFailure is what an administrator may read of err, and its whole cause for the log.
+func recoveryFailure(err error) (reason, cause string) {
+	reason, cause = "storage or a lock was unavailable; see the server log", err.Error()
 	var refused *sso.NativeRecoveryRefusedError
 	var refusal *syncRefusal
 	switch {
 	case errors.As(err, &refused):
-		return refused.Reasons[0]
+		reason = refused.Reasons[0]
 	case errors.As(err, &refusal):
-		return refusal.Error()
+		reason, err = refusal.Error(), refusal.err
 	}
-	return "storage or a lock was unavailable; see the server log"
+	var failure *syncFailure
+	if errors.As(err, &failure) {
+		cause = failure.what + ": " + failure.cause.Error()
+	}
+	return reason, cause
+}
+
+// recoveryNames is what an error about the person at i can quote: the names and addresses in the
+// evidence, which has none for somebody inactive, and those KyPost has.
+func (s *Server) recoveryNames(repair *sso.NativeRecoveryRepair, i int) []string {
+	profiles := []sso.DirectoryUser{repair.Profile(i)}
+	if d, _, err := s.ssoLifecycle.Directory(repair.Issuer, repair.Subject(i)); err == nil && d.Resource != nil {
+		profiles = append(profiles, *d.Resource)
+	}
+	var names []string
+	if u, err := s.users.GetBySSOSubIssuer(repair.Issuer, repair.Subject(i)); err == nil {
+		names = append(names, u.Username, u.SSOUsername, u.SSOEmail)
+	}
+	for _, p := range profiles {
+		names = append(names, p.UserName)
+		for _, e := range p.Emails {
+			names = append(names, e.Value)
+		}
+	}
+	return names
 }
 
 func (s *Server) repairRecoveryPerson(ctx context.Context, repair *sso.NativeRecoveryRepair, i int) error {
