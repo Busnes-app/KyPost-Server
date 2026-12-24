@@ -702,7 +702,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 	s.sesVerifier, _ = config.SESVerifier()
 	s.androidAssetLinks, _ = config.AndroidAssetLinks()
 	s.appleAppSite, _ = config.AppleAppSiteAssociation()
-	s.ssoLifecycle.Purged = s.mailboxPurged
+	s.ssoLifecycle.Purged = s.purgedMailboxes
 	if globalStore != nil {
 		bc, err := config.LoadBackupConfig()
 		if err != nil {

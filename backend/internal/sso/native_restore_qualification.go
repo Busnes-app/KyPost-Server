@@ -9,7 +9,6 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"io"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -57,14 +56,14 @@ func (s *LifecycleStore) RecordNativeRestoreQualification(stateRoot string, crea
 		return err
 	}
 	q := NativeRestoreQualification{Version: 1, Epoch: epoch, CreatedAt: createdAt.UTC(), Mailboxes: map[string]string{}}
+	purged, err := s.purgedMailboxes()
+	if err != nil {
+		return err
+	}
 	for id, m := range all {
 		// The ledger keeps a purged primary as a tombstone; its database is gone.
-		if s.Purged != nil {
-			if gone, err := s.Purged(id); err != nil {
-				return err
-			} else if gone {
-				continue
-			}
+		if purged[id] {
+			continue
 		}
 		if q.Mailboxes[id], _, err = mailbox.InspectRestored(filepath.Join(m.Dir, "mailbox/mailbox.db")); err != nil {
 			return err
@@ -75,6 +74,22 @@ func (s *LifecycleStore) RecordNativeRestoreQualification(stateRoot string, crea
 		return err
 	}
 	return vol.OpenDocument(filepath.Join(stateRoot, NativeRestoreQualificationFile)).Replace(body)
+}
+
+func (s *LifecycleStore) purgedMailboxes() (map[string]bool, error) {
+	if s.Purged == nil {
+		return nil, nil
+	}
+	return s.Purged()
+}
+
+// NativeRestoreQualifiedAt is the marker's time, zero when it is missing or unusable.
+func NativeRestoreQualifiedAt(stateRoot string) time.Time {
+	q, err := readNativeRestoreQualification(filepath.Join(stateRoot, NativeRestoreQualificationFile))
+	if err != nil {
+		return time.Time{}
+	}
+	return q.CreatedAt
 }
 
 // CheckNativeRestoreQualification is read-only. It returns a
@@ -105,18 +120,36 @@ func (s *LifecycleStore) CheckNativeRestoreQualification(stateRoot string) (Nati
 	}
 	// A purge after the restore removed its mailboxes' storage, and the ledger keeps a
 	// primary as a disabled tombstone: only those proven purged leave both sets.
-	if s.Purged != nil {
-		for _, id := range append(slices.Collect(maps.Keys(all)), slices.Collect(maps.Keys(q.Mailboxes))...) {
-			gone, err := s.Purged(id)
-			if err != nil {
-				reasons = append(reasons, "purge records are unreadable")
-				break
-			}
-			if gone {
-				delete(all, id)
-				delete(q.Mailboxes, id)
-			}
+	purged, err := s.purgedMailboxes()
+	if err != nil {
+		reasons = append(reasons, "purge records are unreadable")
+	}
+	for id := range purged {
+		delete(all, id)
+		delete(q.Mailboxes, id)
+	}
+	// Every mailbox is read once. The install's own state.db says which backend they are on.
+	pg, pgErr := dbbackend.Held(filepath.Join(stateRoot, "state.db"))
+	read := map[string]mailbox.Restored{}
+	if pgErr == nil && pg {
+		read, _ = mailbox.InspectAllRestored(context.Background()) // one it lacks is named below
+	}
+	inspect := func(path string) (mailbox.Restored, error) {
+		live, err := filepath.Abs(path)
+		if err != nil {
+			return mailbox.Restored{}, err
 		}
+		m, ok := read[live]
+		if ok || pg {
+			if !ok {
+				err = os.ErrNotExist
+			}
+			return m, err
+		}
+		if m.Generation, m.Pending, err = mailbox.InspectRestored(path); err == nil {
+			read[live] = m
+		}
+		return m, err
 	}
 	ids := make([]string, 0, len(all))
 	for id := range all {
@@ -124,17 +157,17 @@ func (s *LifecycleStore) CheckNativeRestoreQualification(stateRoot string) (Nati
 	}
 	slices.Sort(ids)
 	for _, id := range ids {
-		generation, _, err := mailbox.InspectRestored(filepath.Join(all[id].Dir, "mailbox/mailbox.db"))
+		m, err := inspect(filepath.Join(all[id].Dir, "mailbox/mailbox.db"))
 		recorded, listed := q.Mailboxes[id]
 		switch {
 		case err != nil:
 			reasons = append(reasons, fmt.Sprintf("mailbox %s cannot be read", id))
-		case generation == "":
+		case m.Generation == "":
 			reasons = append(reasons, fmt.Sprintf("mailbox %s has no reference generation", id))
 		case !marker:
 		case !listed:
 			reasons = append(reasons, fmt.Sprintf("mailbox %s is missing from the qualification marker", id))
-		case recorded != generation:
+		case recorded != m.Generation:
 			reasons = append(reasons, fmt.Sprintf("mailbox %s reference generation changed since the restore", id))
 		}
 	}
@@ -148,9 +181,7 @@ func (s *LifecycleStore) CheckNativeRestoreQualification(stateRoot string) (Nati
 	// Every mailbox database, published or not, must hold no sendable work.
 	// Only the mailbox trees: backup scratch holds unquarantined copies. On Postgres
 	// the mailbox schemas the catalog lists under the trees, never files.
-	// The install's own state.db says which backend its mailboxes are on.
-	pg, err := dbbackend.Held(filepath.Join(stateRoot, "state.db"))
-	if err != nil {
+	if pgErr != nil {
 		reasons = append(reasons, "the mailbox databases cannot be listed")
 	} else if pg {
 		paths, err := dbbackend.StoresUnder(context.Background(), mailbox.Kind, filepath.Join(stateRoot, "users"), filepath.Join(stateRoot, nativeMailboxesDir))
@@ -159,15 +190,15 @@ func (s *LifecycleStore) CheckNativeRestoreQualification(stateRoot string) (Nati
 		}
 		for _, path := range paths {
 			rel, _ := filepath.Rel(stateRoot, path)
-			if _, pending, err := mailbox.InspectRestored(path); err != nil {
+			if m, err := inspect(path); err != nil {
 				reasons = append(reasons, fmt.Sprintf("mailbox database %s cannot be read", rel))
-			} else if pending != 0 {
-				reasons = append(reasons, fmt.Sprintf("mailbox database %s has %d queued or retryable outbound deliveries", rel, pending))
+			} else if m.Pending != 0 {
+				reasons = append(reasons, fmt.Sprintf("mailbox database %s has %d queued or retryable outbound deliveries", rel, m.Pending))
 			}
 		}
 	}
 	for _, tree := range []string{"users", nativeMailboxesDir} {
-		if pg || err != nil {
+		if pg || pgErr != nil {
 			break
 		}
 		root := filepath.Join(stateRoot, tree)
@@ -184,10 +215,10 @@ func (s *LifecycleStore) CheckNativeRestoreQualification(stateRoot string) (Nati
 			rel, _ := filepath.Rel(stateRoot, path)
 			if !entry.Type().IsRegular() {
 				reasons = append(reasons, fmt.Sprintf("mailbox database %s is not a regular file", rel))
-			} else if _, pending, err := mailbox.InspectRestored(path); err != nil {
+			} else if m, err := inspect(path); err != nil {
 				reasons = append(reasons, fmt.Sprintf("mailbox database %s cannot be read", rel))
-			} else if pending != 0 {
-				reasons = append(reasons, fmt.Sprintf("mailbox database %s has %d queued or retryable outbound deliveries", rel, pending))
+			} else if m.Pending != 0 {
+				reasons = append(reasons, fmt.Sprintf("mailbox database %s has %d queued or retryable outbound deliveries", rel, m.Pending))
 			}
 			return nil
 		})
@@ -235,6 +266,9 @@ func (s *LifecycleStore) NativeRestoreMailboxes(stateRoot string) (map[string]Na
 	return all, nil
 }
 
+// maxQualificationBytes holds 10,000 people with several mailboxes each: 84 bytes a mailbox.
+const maxQualificationBytes = 4 << 20
+
 func readNativeRestoreQualification(path string) (NativeRestoreQualification, error) {
 	var q NativeRestoreQualification
 	doc := vol.OpenDocument(path)
@@ -243,7 +277,7 @@ func readNativeRestoreQualification(path string) (NativeRestoreQualification, er
 		if err != nil {
 			return q, err
 		}
-		if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 1<<20 {
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > maxQualificationBytes {
 			return q, errQualificationMalformed
 		}
 	}
@@ -251,7 +285,7 @@ func readNativeRestoreQualification(path string) (NativeRestoreQualification, er
 	if err != nil {
 		return q, err
 	}
-	if len(body) > 1<<20 {
+	if len(body) > maxQualificationBytes {
 		return q, errQualificationMalformed
 	}
 	dec := json.NewDecoder(bytes.NewReader(body))

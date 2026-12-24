@@ -141,7 +141,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	}
 
 	life := sso.NewLifecycleStore(srv.configDir)
-	life.Purged = func(id string) (bool, error) { return tenancy.MailboxPurged(ctx, px.db, id) }
+	life.Purged = func() (map[string]bool, error) { return tenancy.PurgedMailboxes(ctx, px.db) }
 	secrets := t.TempDir()
 	if _, err := cryptutil.LoadOrCreateKey(filepath.Join(secrets, "native-relay.key")); err != nil {
 		t.Fatal(err)
