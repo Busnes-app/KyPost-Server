@@ -8,7 +8,20 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
+
+// OweEveryForTest sets Owe's pause until the returned func is called.
+func OweEveryForTest(d time.Duration) (restore func()) {
+	set := func(d time.Duration) (old time.Duration) {
+		owed.Lock()
+		defer owed.Unlock()
+		old, owed.every = owed.every, d
+		return old
+	}
+	old := set(d)
+	return func() { set(old) }
+}
 
 // CutCommitForTest points the process at its database through a relay. After arm(n), the next n
 // commits reach the server and are carried out, and the connection breaks instead of bringing
