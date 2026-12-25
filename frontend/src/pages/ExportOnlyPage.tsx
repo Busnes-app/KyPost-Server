@@ -1,5 +1,5 @@
 import { AuthContext, type AuthState } from "../auth";
-import { useEffect, useEffectEvent, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { getJSON } from "../api/client";
 import { requestSignOut } from "../app/signOut";
 import { SignOutPending, type SignOutScreen } from "../components/SignOutPending";
@@ -38,12 +38,18 @@ export function ExportOnlyPage({ auth }: { auth: AuthState }) {
   // server ends this session, and the way into the app is an ordinary sign-in, which /read starts
   // by itself. Not while a file is being made (reloadHolds: this page holds one itself), nor
   // over what the page says about a stopped one.
-  const check = useEffectEvent(async () => {
-    const free = () => !screen && !ended && reloadHolds() === 1 && document.visibilityState !== "hidden";
-    if (!free()) return;
+  const asking = useRef(false);
+  const over = useRef(false); // the server says so only once
+  const check = useEffectEvent(async (): Promise<void> => {
+    if (screen || ended || asking.current || reloadHolds() !== 1 || document.visibilityState === "hidden") return;
+    if (over.current) return window.location.replace("/read");
+    asking.current = true;
     const now = await getJSON<AuthState>("/api/auth/me").catch(() => null);
+    asking.current = false;
     if (!now || now.exportOnly) return;
-    if ((now.exportOver || now.authenticated) && free()) return window.location.replace("/read");
+    over.current = Boolean(now.exportOver || now.authenticated);
+    // Asked again, because a download, a sign-out or a hidden tab may have come meanwhile: then it goes later.
+    if (over.current) return check();
     dropExportKey();
     setEnded(true);
   });
