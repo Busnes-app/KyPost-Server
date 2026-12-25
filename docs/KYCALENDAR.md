@@ -207,6 +207,7 @@ with a fresh event ID (KyPost does not retry it; the user does).
 | 400 `bad_partstat` | 400 `bad_partstat` |
 | 409 `conflict` | 409 `conflict` (reload and answer again) |
 | 507 `quota` | 507 `quota` |
+| 403 `address_changed` | 403 `address_changed` (final: the account's address is not the one its calendar was set up for) |
 | anything else, or unreachable | 502 `kycalendar_unavailable` |
 
 The route's own refusals: 400 `bad_request`/`bad_partstat` (partstat must be
