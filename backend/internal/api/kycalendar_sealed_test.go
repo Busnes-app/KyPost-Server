@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/ky-primitives/xwing"
 
@@ -22,7 +21,6 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
-	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
 // sealedMarker is in the invitation only: it must never reach a log, an answer or a file.
@@ -259,32 +257,24 @@ func TestITIPSealedSMTPFailureReleasesClaim(t *testing.T) {
 	if rec := postSealed(t, f.srv, good); rec.Code != http.StatusServiceUnavailable || answerCode(rec) != "smtp_failed" {
 		t.Fatalf("relay down: %d %s", rec.Code, rec.Body)
 	}
-	if _, fresh, err := f.srv.globalStore.ClaimSealedSend(context.Background(), state.SealedSend{MessageID: "BBBBBBBBBBBBBBBBBBBBBB", UserID: "u", Job: "probe", ExpiresAt: 1}); err != nil || !fresh {
+	if _, fresh, err := f.srv.globalStore.ClaimSealedSend(context.Background(), state.SealedSend{MessageID: state.KyCalendarClaim(f.userID, "BBBBBBBBBBBBBBBBBBBBBB"), UserID: f.userID, Job: "probe", ExpiresAt: 1}); err != nil || !fresh {
 		t.Fatal("a send that never went out kept its message ID", fresh, err)
 	}
 }
 
-// Paid-before-external-send: an org that hasn't paid may send sealed invitations only to
-// Krotri; once it has paid, outside recipients get them.
-func TestITIPSealedNeedsPaidOrgForOutside(t *testing.T) {
+// A multi-tenant server takes only version 2 (TestCalendarSendRefuses has its rules).
+func TestITIPSealedOneIsForSelfHosted(t *testing.T) {
 	f := newSealedFixture(t)
 	db := makeMultiTenant(t, f.srv)
 	u, _ := f.srv.users.Get(f.userID)
 	bindOrg(t, f.srv, db, u, orgA)
-	if err := tenancy.ApplyOrg(context.Background(), db, suitedir.Org{ID: orgA, Status: "active", Revision: 99, Enabled: true, Quotas: json.RawMessage(`{}`), HomeRegion: testCell}, time.Now(), tenancy.ExternalSend{}); err != nil {
-		t.Fatal(err)
-	}
+	setOrg(t, db, orgA, "active", true, `{}`)
 	mail := sealedMail("CCCCCCCCCCCCCCCCCCCCCC")
 	mail.OrgID = orgA
-	if rec := postSealed(t, f.srv, f.sealedReq(t, mail, sealedICS, nil)); rec.Code != http.StatusForbidden || answerCode(rec) != "external_send_blocked" {
-		t.Fatalf("trial org outside: %d %s", rec.Code, rec.Body)
+	if rec := postSealed(t, f.srv, f.sealedReq(t, mail, sealedICS, nil)); rec.Code != http.StatusBadRequest || answerCode(rec) != "bad_body" {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
-	noDelivery(t, f.kycalFixture, "trial org")
-	setOrg(t, db, orgA, "active", true, `{}`)
-	freshGuard(f.srv)
-	if rec := postSealed(t, f.srv, f.sealedReq(t, mail, sealedICS, nil)); rec.Code != http.StatusAccepted {
-		t.Fatalf("paid org outside: %d %s", rec.Code, rec.Body)
-	}
+	noDelivery(t, f.kycalFixture, "version 1")
 }
 
 // Unsetting the sending keys stops new sealed sends, not the expiry of ones already taken.

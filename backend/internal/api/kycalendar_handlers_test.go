@@ -573,6 +573,13 @@ func TestCalendarRSVP(t *testing.T) {
 	if rec := rsvp(`{"messageId":"5","index":1,"partstat":"ACCEPTED"}`); rec.Code != http.StatusConflict || answerCode(rec) != "kycalendar_off" {
 		t.Fatalf("no_user: %d %s", rec.Code, rec.Body.String())
 	}
+	// Final: one call, and the user reads what to do instead of "try again".
+	asked := len(got)
+	status, answer = http.StatusForbidden, `{"error":"x","code":"address_changed"}`
+	if rec := rsvp(`{"messageId":"5","index":1,"partstat":"ACCEPTED"}`); rec.Code != http.StatusForbidden || answerCode(rec) != "address_changed" ||
+		!strings.Contains(rec.Body.String(), "Contact support") || len(got) != asked+1 {
+		t.Fatalf("address_changed: %d %s after %d calls", rec.Code, rec.Body.String(), len(got)-asked)
+	}
 	status, answer = http.StatusUnauthorized, `{"error":"Bad signature","code":"bad_signature"}`
 	if rec := rsvp(`{"messageId":"5","index":1,"partstat":"DECLINED"}`); rec.Code != http.StatusBadGateway {
 		t.Fatalf("kycalendar refused our signature: %d %s", rec.Code, rec.Body.String())
