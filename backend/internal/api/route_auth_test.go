@@ -171,6 +171,8 @@ var publicRoutes = map[string]string{
 	"POST /api/calendar/itip/send":           "receives signed send requests from the paired KyCalendar; the syncauth signature is the credential",
 	"POST /api/calendar/enrolled":            "receives signed enrollment notices from the paired KyCalendar; the syncauth signature is the credential",
 	"POST /api/calendar/itip/sealed":         "receives signed sealed-send requests from the paired KyCalendar; the syncauth signature is the credential",
+	"POST /api/calendar/recipients":          "receives signed questions about guests from the paired KyCalendar; the syncauth signature is the credential",
+	"POST /api/calendar/itip/states":         "receives signed questions about calendar mail from the paired KyCalendar; the syncauth signature is the credential",
 	"POST /api/calendar/booking/sealed":      "receives signed booking-mail requests from the paired KyCalendar; the syncauth signature is the credential",
 	"POST /api/calendar/tasks/state":         "receives signed flagged-mail task state from the paired KyCalendar; the syncauth signature is the credential",
 	"POST /api/suite/kypulse/alert":          "receives signed alert requests from the paired KyPulse; the syncauth signature is the credential",

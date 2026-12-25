@@ -9,7 +9,10 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/net/publicsuffix"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/calpart"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
@@ -45,8 +48,101 @@ func (r *receivingRuntime) openCalendarParts() error {
 }
 
 // calendarSlots are the searches that may run at a time in this process. A mail that finds none free
-// goes on at once without a part.
+// goes on at once without a part. While a search waits for DNS it holds none.
 var calendarSlots = make(chan struct{}, 4)
+
+// calendarSlot is one search's place among calendarSlots, for its goroutine alone.
+type calendarSlot struct{ held bool }
+
+func (s *calendarSlot) giveBack() {
+	if s.held {
+		<-calendarSlots
+		s.held = false
+	}
+}
+
+// takeAgain waits for a place until ctx ends.
+func (s *calendarSlot) takeAgain(ctx context.Context) bool {
+	select {
+	case calendarSlots <- struct{}{}:
+		s.held = true
+	case <-ctx.Done():
+	}
+	return s.held
+}
+
+// How many lookups may run at a time in this process, and how many of them for one registered
+// domain, so that a slow DNS server holds up only its own.
+const (
+	calendarLookups       = 64
+	calendarLookupsDomain = 8
+)
+
+var lookingUp = struct {
+	sync.Mutex
+	all int
+	of  map[string]int
+}{of: map[string]int{}}
+
+// startLookup takes a place for looking up name; end gives it back. nil: there is none.
+func startLookup(name string) (end func()) {
+	domain, err := publicsuffix.EffectiveTLDPlusOne(name)
+	if err != nil {
+		domain = name
+	}
+	lookingUp.Lock()
+	defer lookingUp.Unlock()
+	if lookingUp.all >= calendarLookups || lookingUp.of[domain] >= calendarLookupsDomain {
+		return nil
+	}
+	lookingUp.all++
+	lookingUp.of[domain]++
+	return func() {
+		lookingUp.Lock()
+		defer lookingUp.Unlock()
+		lookingUp.all--
+		if lookingUp.of[domain]--; lookingUp.of[domain] == 0 {
+			delete(lookingUp.of, domain)
+		}
+	}
+}
+
+type keyRecords struct {
+	name    string
+	records []string
+	err     error
+}
+
+// senderKeys looks up names, all at once, and returns when all are answered or ctx ends. complete is
+// false when one of them found no place.
+func (r *receivingRuntime) senderKeys(ctx context.Context, names []string) (found map[string]keyRecords, complete bool) {
+	found, complete = map[string]keyRecords{}, true
+	answers, asked := make(chan keyRecords, len(names)), 0
+	for _, name := range names {
+		end := startLookup(name)
+		if end == nil {
+			complete = false
+			continue
+		}
+		asked++
+		go func() {
+			defer end() // when the lookup has really ended, not when the mail goes on
+			a := keyRecords{name: name, err: errors.New("no answer")}
+			defer func() { _ = recover(); answers <- a }()
+			records, err := r.calendarTXT(ctx)(name)
+			a.records, a.err = records, err
+		}()
+	}
+	for range asked {
+		select {
+		case a := <-answers:
+			found[a.name] = a
+		case <-ctx.Done():
+			return found, false
+		}
+	}
+	return found, complete
+}
 
 // calendarParts prepares, for each mailbox of d, what the mail brings for its owner's calendar. It
 // runs before any lock is taken, and whatever goes wrong in it, the mail arrives without a part.
@@ -64,7 +160,8 @@ func (r *receivingRuntime) calendarParts(ctx context.Context, d ingress.Delivery
 	done := make(chan map[string]*ingress.CalendarPart, 1)
 	go func() {
 		// The slot is free again only when the work has really ended, not when the mail goes on.
-		defer func() { <-calendarSlots }()
+		slot := &calendarSlot{held: true}
+		defer slot.giveBack()
 		defer cancel()
 		var parts map[string]*ingress.CalendarPart
 		defer func() {
@@ -74,7 +171,7 @@ func (r *receivingRuntime) calendarParts(ctx context.Context, d ingress.Delivery
 			}
 			done <- parts
 		}()
-		parts = r.findCalendarParts(ctx, d, raw)
+		parts = r.findCalendarParts(ctx, slot, d, raw)
 	}()
 	select {
 	case parts := <-done:
@@ -92,7 +189,7 @@ func (r *receivingRuntime) calendarParts(ctx context.Context, d ingress.Delivery
 
 // findCalendarParts searches raw. What it says about an owner whose key is known is Looked, whatever
 // it finds; without that the main process looks for the invitation itself, as it always did.
-func (r *receivingRuntime) findCalendarParts(ctx context.Context, d ingress.Delivery, raw []byte) map[string]*ingress.CalendarPart {
+func (r *receivingRuntime) findCalendarParts(ctx context.Context, slot *calendarSlot, d ingress.Delivery, raw []byte) map[string]*ingress.CalendarPart {
 	object, code := calpart.Find(ctx, raw)
 	parts := map[string]*ingress.CalendarPart{}
 	keys := map[string]kycalendar.InboxKey{}
@@ -129,7 +226,24 @@ func (r *receivingRuntime) findCalendarParts(ctx context.Context, d ingress.Deli
 	var proof calpart.Proof
 	var skeleton []byte
 	if object != nil && len(keys) > 0 {
-		if from, proof = calpart.CheckSender(ctx, raw, r.calendarTXT(ctx)); proof == "" {
+		names := calpart.SenderKeys(ctx, raw)
+		slot.giveBack()
+		known, complete := r.senderKeys(ctx, names)
+		if !slot.takeAgain(ctx) {
+			logCalendarPart("", string(calpart.Busy))
+			return nil
+		}
+		from, proof = calpart.CheckSender(ctx, raw, func(name string) ([]string, error) {
+			if a, ok := known[strings.ToLower(name)]; ok {
+				return a.records, a.err
+			}
+			return nil, errors.New("not looked up")
+		})
+		if !complete && proof != calpart.Sender {
+			logCalendarPart("", string(calpart.Busy))
+			return nil // a key nobody asked for says nothing about the sender
+		}
+		if proof == "" {
 			code = calpart.NotSigned
 		} else if object.Method == "REPLY" && object.Attendee != from {
 			code = calpart.NotAMeeting
