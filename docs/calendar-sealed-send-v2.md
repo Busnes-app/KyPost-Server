@@ -147,7 +147,7 @@ Counted in KyPost, per guest, with keyed hashes (4.6):
 | One address, across all senders | 20 new in 24 hours, then `409 address_limit` with a general text |
 | One open invitation | 3 changes in 24 hours, 10 over its life. Then `invite_limit` for the day, `too_many_changes` for good |
 | Cancellation of an open invitation | Free, never refused by a limit, one for each |
-| Cancellation after the entry has ended | A count of its own: 25 in 24 hours for a person, 5 to the same address. The limits for new invitations don't change |
+| Cancellation without an open entry | A count of its own for a person: 25 in 24 hours, 5 to the same address. For the organization and for one address across all senders it counts as a new invitation, within the same limits |
 
 - **New** is a `REQUEST` with no open entry for person, event and address. **Open** ends when the
   cancellation was handed over, or when the event ends.
@@ -158,10 +158,11 @@ Counted in KyPost, per guest, with keyed hashes (4.6):
   number of open invitations answers `too_many_open`.
 - What KyPost refused, or what ended without leaving, isn't counted.
 - **Hourly limits don't apply to calendar mail,** neither the person's nor the organization's: a list
-  has up to 25 guests. New invitations and answers count towards the day's recipients. Changes and
-  cancellations of open invitations don't.
-- **A tenth of the installation's daily budget is reserved:** ordinary mail and new invitations stop
-  at 90 %; changes and cancellations go on to 100 %. Beyond that, mail waits until it expires, a
+  has up to 25 guests. New invitations, answers and cancellations without an open entry count towards
+  the day's recipients. Changes and cancellations of open invitations don't.
+- **A tenth of the installation's daily budget is reserved:** ordinary mail, new invitations
+  and cancellations without an open entry stop at 90 %; changes and cancellations of open invitations
+  go on to 100 %. Beyond that, mail waits until it expires, a
   cancellation too. The page then shows *Not sent* and offers "Try again".
 
 ### 3d. The mail
@@ -230,7 +231,8 @@ In KyPost's own code, not from what the spam filter reports.
 - Exactly one `From` with one mailbox, one `Content-Type`, at most one `MIME-Version` and one
   `Content-Transfer-Encoding`, counted as the verifier reads names.
 - Up to 10 DKIM signatures are checked, those with `d=` equal to the From domain first. More than 10
-  don't spoil a valid one among them.
+  don't spoil a valid one among them. One that fits is enough, wherever it stands, and a tag KyPost
+  doesn't know changes nothing.
 - A signature with `l=` never counts. One with an `i=` whose part before the `@` isn't empty and isn't
   From's never counts.
 
@@ -243,6 +245,11 @@ In KyPost's own code, not from what the spam filter reports.
 Without one of the three the part isn't taken, and not when DNS doesn't answer in time either.
 `provider` is a company at such a provider without a signature of its own. It says nothing about the
 person, so it never counts by itself (section 8).
+
+- **Checked once, at arrival, and kept.** Some signatures are void after 7 days. So `proof` is bound into
+  the sealed part (4.5), and neither a retry nor a restore nor the page checks the mail again.
+- **Nothing rests on To, Cc, Reply-To or In-Reply-To.** Outlook doesn't sign them. Whom a message is about
+  comes only from the calendar object, and whom it is for from the mailbox that got it.
 
 ### 4.3 Who hands it over
 
@@ -465,7 +472,8 @@ signed invitation without a question.
 
 **A change or a cancellation** touches an event that is already there only if all of this holds:
 
-1. `proof` is `sender` or `sender_partly`.
+1. `proof` is `sender`. With `sender_partly` the signature doesn't say how the mail is divided into
+   parts, so text that the organizer only passed on could pass for their own.
 2. The invitation came from the same organizer address by mail.
 3. One of its `ATTENDEE`s is the account's own address. Somebody else's mail, passed on, is still signed
    as it was.
@@ -473,7 +481,8 @@ signed invitation without a question.
    then `DTSTAMP`, capped at the arrival as above. An old cancellation that arrives again never ends a
    meeting that was set up anew since.
 
-An older one is shown as history, any other as "not confirmed" beside the event, which stays as it is. A
+An older one is shown as history, any other as "not confirmed" beside the event, which stays as it is.
+If only 1 is missing, the page offers to apply it, beside "Nobody has proven who wrote this." A
 cancellation marks the event and never deletes it. If the calendar never had the event, a cancellation
 is still shown, with its time and without a title.
 
@@ -493,6 +502,7 @@ keys in it are test keys.
 | `classes` | Each class against each finding in 3a |
 | `answers`, `inbound_answers`, `states` | Every row of 3b, 4b and 7 |
 | `skeletons` | Mail parts and the exact skeleton cut from them |
+| `mails` | Two whole mails as Outlook and Gmail build them: the calendar part is that of the skeleton named in `calendar_of`; `signatures` in their order, for a test that signs with keys of its own |
 | `invitations` | Which arrived ones are recorded (4.6) |
 | `arrived_answers` | What becomes of an arrived answer (8). `event` is the stored one; `unchanged`: the version is known, and time, repeats and place are the same since |
 | `cancellations` | Which arrived ones mark the event (8). `held` is the newest message that counted |
