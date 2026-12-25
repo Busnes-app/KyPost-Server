@@ -365,8 +365,10 @@ account, and section 7 tells the number. KyPost puts no notice of its own into t
 mail itself is there.
 
 **4c. Bounds while waiting:** 30 days; for each person 200 parts or 8 MiB; from one sender address 10;
-from one domain 100, because all guests of an event may use one provider; 16 MiB for each
-organisation and 64 MiB for the whole server. When full, the new part is dropped and counted; the mail arrives as always.
+from one domain 100, because all guests of an event may use one provider; for each organization
+16 MiB, for the whole server 256 MiB, all counted in the transaction that stores the part. So one
+organization whose parts can't be handed over never uses up the room of the others. When full, the new
+part is dropped and counted; the mail arrives as always.
 
 **4d. "Key set or replaced"** (KyCalendar → KyPost): as version 1, but at every key change, not only
 the first. It carries no key.
@@ -464,9 +466,11 @@ Event type `kycalendar.itip.states`, a fresh event ID each time.
 **An invitation** is shown as "not confirmed", blocks no time, and never replaces an event from a
 signed invitation without a question.
 
-**A cancellation** marks an event only with `proof` `sender` or `sender_partly`, and only if the
-invitation came from the same organizer address by mail. It never deletes. If the calendar never had
-the event, it is still shown, with its time and without a title.
+**A cancellation** marks an event only with `proof` `sender` or `sender_partly`, only if the
+invitation came from the same organizer address by mail, and only if one of its `ATTENDEE`s is the
+account's own address: somebody who was removed gets a cancellation too, and could pass it on, signed
+as it is. Any other is shown as "not confirmed" beside the event, which stays. It never deletes. If the
+calendar never had the event, it is still shown, with its time and without a title.
 
 **Inbox entries that came by mail end after 90 days**, filed or not.
 
@@ -485,6 +489,7 @@ keys in it are test keys.
 | `answers`, `inbound_answers`, `states` | Every row of 3b, 4b and 7 |
 | `skeletons` | Mail parts and the exact skeleton cut from them |
 | `invitations` | Which arrived ones are recorded (4.6) |
+| `cancellations` | Which arrived ones mark the event (8) |
 
 Each side's tests go through the parts it builds. Added with the step that builds them: the text of
 every mail (3d), and signed test mails for 4.2b (eleven signatures with the valid one last, `l=`, a
