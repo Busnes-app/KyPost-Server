@@ -86,6 +86,7 @@ import (
 // lock held, which is safe only because Prepare is called synchronously before
 // any goroutine can reach the others — see Prepare's doc comment.
 type Server struct {
+	localReplies   func(sso.LocalArrival) // SetLocalReplies
 	feedbackSigner mailmsg.FeedbackSigner
 	// backupDrainMu is innermost: never acquire another Server mutex while held.
 	backupDrainMu   sync.Mutex
@@ -158,6 +159,9 @@ type Server struct {
 	// revokeUserCredentials finishes on a user.mfa_reset event, before the
 	// directory authority commits the new revision.
 	afterMFAResetCleanup func()
+	// betweenLogoutSteps runs in revokeNativeDevicesCoveredBy between the devices still paired
+	// and those that had already ended.
+	betweenLogoutSteps func()
 	// beforeSyncProvisionInline runs in handleSyncWebhook after the directory
 	// write commits and sync slots / org fence are released, before post-commit
 	// inline provisioning runs (nil in production).

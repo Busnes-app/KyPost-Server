@@ -938,6 +938,9 @@ func (s *Server) linkSSOIdentity(w http.ResponseWriter, r *http.Request, userID 
 	http.Redirect(w, r, "/settings?sso=linked", http.StatusFound)
 }
 
+// restoringText answers people while a restore hold stands: it ends without their doing.
+const restoringText = "This server is being restored. Please try again later."
+
 // errSSONeedsProvision signals that resolveSSOUser found no existing account
 // and needs the exclusive directory fence before auto-provisioning one.
 var errSSONeedsProvision = errors.New("sso user requires auto-provisioning")
@@ -1018,7 +1021,7 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 		case errors.Is(standing, errAccountInactive):
 			return user, standing
 		case errors.Is(standing, sso.ErrNativeRestoreHold):
-			http.Error(w, "Native account recovery is held; contact your administrator. Preserve the restore hold and storage.", http.StatusForbidden)
+			http.Error(w, restoringText, http.StatusForbidden)
 			return users.User{}, standing
 		case errors.Is(standing, errLinkRevoked):
 			// The account still knows this subject — that is how directory sync
@@ -1050,6 +1053,16 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 		return users.User{}, err
 	}
 
+	// Until a restored server is released only the recovery decides who has an account (refuseWhileHeld).
+	// Somebody added after the backup isn't known here yet, so this comes before every other answer.
+	if err := sso.RequireNativeRestoreReleased(s.stateDir); errors.Is(err, sso.ErrNativeRestoreHold) {
+		http.Error(w, restoringText, http.StatusForbidden)
+		return users.User{}, err
+	} else if err != nil {
+		s.logger.Error("the restore hold can't be read; no account created", "error", logging.WithoutAddresses(err.Error()))
+		writeTryLater(w)
+		return users.User{}, err
+	}
 	if s.nativeMail {
 		s.logger.Info("sign-in refused", "reason", "no_mailbox", "kyidentity_id", claims.Sub)
 		writeNoMailbox(w)
@@ -1060,15 +1073,6 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 		http.Error(w, "Access denied: your SSO identity is not linked to an existing "+brand.Name()+" account. "+
 			"Sign in locally and link it from Settings.", http.StatusForbidden)
 		return users.User{}, errors.New("not provisioned")
-	}
-	// Until a restored server is released only the recovery decides who has an account; see refuseWhileHeld.
-	if err := sso.RequireNativeRestoreReleased(s.stateDir); errors.Is(err, sso.ErrNativeRestoreHold) {
-		http.Error(w, "This server is being restored. Please try again later.", http.StatusForbidden)
-		return users.User{}, err
-	} else if err != nil {
-		s.logger.Error("the restore hold can't be read; no account created", "error", logging.WithoutAddresses(err.Error()))
-		writeTryLater(w)
-		return users.User{}, err
 	}
 	if !allowProvision {
 		return users.User{}, errSSONeedsProvision

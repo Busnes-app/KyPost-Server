@@ -48,7 +48,10 @@ var testAuthSecrets sync.Map
 // derivation under the login parameters the server hands out. Cached, since
 // every derivation is a full PBKDF2 stretch.
 func testAuthSecret(srv *Server, username, password string) string {
-	salt, iterations := srv.loginParamsFor(username)
+	salt, iterations, err := srv.loginParamsFor(username)
+	if err != nil {
+		panic(err)
+	}
 	key := password + "\x00" + salt + "\x00" + strconv.Itoa(iterations)
 	if v, ok := testAuthSecrets.Load(key); ok {
 		return v.(string)
