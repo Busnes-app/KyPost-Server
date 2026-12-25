@@ -125,8 +125,12 @@ func TestObjectThresholdStartupNote(t *testing.T) {
 			continue
 		}
 		var record map[string]any
-		if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
+		first, second, _ := bytes.Cut(logs.Bytes(), []byte("\n"))
+		if err := json.Unmarshal(first, &record); err != nil {
 			t.Fatalf("%q: %v: %s", raw, err, logs.String())
+		}
+		if !bytes.Contains(second, []byte(`"object_version_days"`)) || !bytes.Contains(second, []byte(`"limit":"35"`)) || bytes.Contains(second, []byte("dropped_fields")) {
+			t.Errorf("the start doesn't say how long hidden files count as kept: %s", second)
 		}
 		for k, v := range map[string]string{"limit": "32768", "minimum": "65536", "hard_cap": "750", "action": "object_threshold", "result": "below-billing-floor"} {
 			if record[k] != v {

@@ -115,6 +115,15 @@ func TestRestoreReleaseWaitsForKyIdentity(t *testing.T) {
 		t.Fatal("receiving did not answer a temporary refusal for an unconfirmed org")
 	}
 
+	// A hold that can't be read has no epoch: nothing is asked and nothing recorded.
+	asked := idp.lastSince()
+	if err := srv.restoreReads(ctx, "", time.Now()); err == nil || idp.lastSince() != asked {
+		t.Fatal("a restore read ran without the hold's epoch", err)
+	}
+	if read, err := tenancy.RestoreRead(ctx, px.db, ""); err != nil || read {
+		t.Fatal("a read was recorded for a hold nobody could read", err)
+	}
+
 	// KyIdentity answers: org A was deleted and B's member erased after the backup.
 	idp.mu.Lock()
 	idp.erased = []erasedSubject{{Sub: "member-b", OrgID: orgB, Revision: 1}}

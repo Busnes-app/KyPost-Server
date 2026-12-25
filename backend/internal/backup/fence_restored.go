@@ -45,8 +45,8 @@ var restoredTables = map[string]struct{ fenced, kept []string }{
 			"ses_pauses", "ses_pending", "ses_suppressions", "snoozes", "sorter_corrections", "sorter_predictions", "spam_report_cancel_fences", "spam_report_intents"},
 	},
 	mailbox.Kind: {
-		fenced: []string{"outbox_deliveries", "reference_generation"},
-		kept: []string{"bodies", "body_orphans", "body_tombstones", "changes", "folders", "identity", "import_verdicts", "imported", "incoming_replacements",
+		fenced: []string{"body_orphans", "body_tombstones", "outbox_deliveries", "reference_generation"},
+		kept: []string{"bodies", "changes", "folders", "identity", "import_verdicts", "imported", "incoming_replacements",
 			"labels", "message_junk_fences", "message_junk_links", "messages", "namespace", "outbox", "outbox_feedback", "outbox_independent", "receipts", "shared_reads", "usage"},
 	},
 	ingress.Kind: {
@@ -134,8 +134,9 @@ type RestoreReport struct {
 		ScheduledReturned    int `json:"scheduledReturned"`    // goes back to Drafts
 		ScheduledInterrupted int `json:"scheduledInterrupted"` // being sent when the backup was taken
 	} `json:"sending"`
-	// MissingBodies counts, per mailbox, messages whose body the bucket no longer holds.
-	MissingBodies map[string]int `json:"missingBodies"`
+	// MissingBodies counts, per mailbox and altogether, messages whose body the bucket no longer holds.
+	MissingBodies      map[string]int `json:"missingBodies"`
+	MissingBodiesTotal int            `json:"missingBodiesTotal"`
 	// BodiesNotChecked is mailboxes whose organisation a first run has already forgotten.
 	BodiesNotChecked int `json:"bodiesNotChecked"`
 	// MissingKeys is organisations with documents and no key: mostly a finished purge. A key
@@ -372,6 +373,7 @@ func (r *RestoredDatabase) inspectStores(ctx context.Context, report *RestoreRep
 			return nil
 		case missing != 0:
 			report.MissingBodies[id] = missing
+			report.MissingBodiesTotal += missing
 		}
 		return err
 	})

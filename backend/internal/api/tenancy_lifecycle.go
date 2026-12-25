@@ -198,7 +198,7 @@ func (s *Server) StartOrgPoller(ctx context.Context) {
 		}
 		// The purge reads only the cache, so it runs whether or not this poll succeeded. Its
 		// errors can carry paths and database detail; the line names none.
-		if err := s.runPurges(ctx, time.Now()); err != nil && ctx.Err() == nil {
+		if err := s.duePurges(ctx, time.Now()); err != nil && ctx.Err() == nil {
 			s.logger.Error("an org purge did not finish; it runs again after the next poll", "error", "a purge step or its final check failed")
 		}
 		select {
@@ -357,13 +357,17 @@ func (s *Server) orgMailboxRoom(ctx context.Context, u users.User) error {
 const exportOnlyLanding = "/settings/account?tab=export"
 
 // exportOnlyRoutes are the only routes an export-only session reaches (K open question 4
-// (a)): who it is, sign-out, the step-up that confirms an export, the mailbox list and the
-// export itself. Any other answers as for a session that does not exist.
+// (a)): who it is, sign-out, the step-up that confirms an export, the mailbox list, the
+// export itself, the address book with its photos, and the claim of the key that opens it. Any
+// other answers as for a session that does not exist. None changes the member's data
+// (TestExportOnlySessionWritesNothing).
 var exportOnlyRoutes = map[string]bool{
 	"GET /api/auth/me": true, "GET /api/auth/csrf": true, "POST /api/auth/logout": true,
 	"POST /api/auth/oidc/step-up": true, "GET /api/auth/oidc/step-up/{id}": true, "DELETE /api/auth/oidc/step-up/{id}": true,
 	"GET /api/auth/oidc/callback": true, "GET /auth/sso/callback": true, // the first is ssoRedirectURI
 	"GET /api/mailboxes": true, "GET /api/export/folders": true, "POST /api/export": true, "GET /api/export/{token}": true,
+	"POST /api/auth/sso/keyring-binding": true, "GET /api/contact-book": true,
+	"GET /api/contact-book/photos/{ref}": true, "GET /api/contacts/{id}/photo": true,
 }
 
 // orgExportable is nil while org's members may hold an export-only session

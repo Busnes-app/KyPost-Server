@@ -30,8 +30,10 @@ vi.mock("./api/client", () => ({
   mailboxHeaders: () => ({})
 }));
 
-const { wipeForSignOut, forgetHostedKeyring } = vi.hoisted(() => ({ wipeForSignOut: vi.fn(async () => {}), forgetHostedKeyring: vi.fn(async () => {}) }));
-vi.mock("./lib/hostedKeyring", async (original) => ({ ...(await original<object>()), wipeForSignOut, forgetHostedKeyring }));
+const { wipeForSignOut, forgetHostedKeyring, bringUpHostedKeyring, bringUpExportKey } = vi.hoisted(() => ({
+  wipeForSignOut: vi.fn(async () => {}), forgetHostedKeyring: vi.fn(async () => {}), bringUpHostedKeyring: vi.fn(async () => {}), bringUpExportKey: vi.fn(async () => true),
+}));
+vi.mock("./lib/hostedKeyring", async (original) => ({ ...(await original<object>()), wipeForSignOut, forgetHostedKeyring, bringUpHostedKeyring, bringUpExportKey }));
 const { clearDraftSnapshot } = vi.hoisted(() => ({ clearDraftSnapshot: vi.fn() }));
 vi.mock("./app/draftAutosave", async (original) => ({ ...(await original<object>()), clearDraftSnapshot }));
 
@@ -77,6 +79,24 @@ describe("App for an export-only session", () => {
     expect([...asked].sort()).toEqual(["/api/auth/me", "/api/export/folders", "/api/mailboxes"]);
     // Its requests name its account, so its sign-out cannot end another's session.
     expect(bound).toEqual(["u1"]);
+  });
+
+  it("offers the contacts to a member, whose key it opens and never sets up", async () => {
+    const keyring = { issuer: "https://id.example.test", orgId: "o1", userId: "s1", clientId: "mail" };
+    getJSON.mockImplementation(async (url: string) => {
+      if (url === "/api/auth/me") return { authenticated: true, userId: "u1", role: "user", ssoSession: true, exportOnly: true, sessionMark: "0f".repeat(16), keyring };
+      if (url === "/api/mailboxes") return { mailboxes: [] };
+      throw new Error("unexpected request " + url);
+    });
+    render(
+      <MemoryRouter initialEntries={["/settings/account?tab=export"]}>
+        <App />
+      </MemoryRouter>
+    );
+    expect(await screen.findByRole("button", { name: "Download contacts (vCard)" })).toBeTruthy();
+    await waitFor(() => expect(bringUpExportKey).toHaveBeenCalledWith(keyring));
+    expect(bringUpHostedKeyring).not.toHaveBeenCalled();
+    expect(postJSON).not.toHaveBeenCalled();
   });
 
   it("forgets the hosted key, wipes a held sign-in seed and clears the draft snapshot on sign-out", async () => {

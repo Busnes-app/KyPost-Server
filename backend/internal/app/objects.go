@@ -58,11 +58,18 @@ func useObjectBodies(client *s3.Client, staffOrg string, cells []string, stateDi
 	if err != nil {
 		return nil, nil, err
 	}
+	days, err := config.ObjectVersionDays()
+	if err != nil {
+		return nil, nil, err
+	}
 	db, err := tenancy.Open(stateDir, false)
 	if err != nil {
 		return nil, nil, err
 	}
 	noteObjectThreshold(threshold)
+	slog.Info("erasure dates count with the days the bucket keeps a hidden file",
+		"actor", "startup", "task_id", "object-storage", "action", "object_version_days", "target", "KYPOST_S3_VERSION_DAYS", "result", "in-force", "limit", strconv.Itoa(days),
+		"remedy", "if the bucket's rule for noncurrent versions has another number, set KYPOST_S3_VERSION_DAYS to it")
 	mailbox.SetObjectThreshold(threshold)
 	mailbox.SetObjectBodies(placeBodies(client, app, db, staffOrg, cells, stateDir))
 	// The edge's keyless copies open under the same org data key, in memory, at import.
