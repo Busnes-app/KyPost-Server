@@ -48,17 +48,11 @@ BEGIN
             EXECUTE pg_catalog.format('ALTER FUNCTION %s OWNER TO kypost_sysfn', t.fn);
         ELSE
             EXECUTE pg_catalog.format('ALTER FUNCTION %s OWNER TO kypost_owner', t.fn);
+            EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %s FROM kypost_sysfn', t.fn);
         END IF;
         EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, kypost, kypost_receiving, kypost_purge', t.fn);
     END LOOP;
-    -- Only a superuser or kypost_owner may own the database, so no runtime
-    -- role inherits CREATE on it.
-    IF EXISTS (SELECT 1 FROM pg_catalog.pg_database AS d
-               WHERE d.datname = pg_catalog.current_database()
-                 AND pg_catalog.pg_get_userbyid(d.datdba) IN ('kypost', 'kypost_receiving', 'kypost_purge', 'kypost_sysfn')) THEN
-        EXECUTE pg_catalog.format('ALTER DATABASE %I OWNER TO kypost_owner', pg_catalog.current_database());
-    END IF;
-    EXECUTE pg_catalog.format('REVOKE CREATE ON DATABASE %I FROM PUBLIC, kypost, kypost_receiving, kypost_purge', pg_catalog.current_database());
+    EXECUTE pg_catalog.format('REVOKE CREATE, TEMPORARY ON DATABASE %I FROM PUBLIC, kypost, kypost_receiving, kypost_purge, kypost_sysfn', pg_catalog.current_database());
     EXECUTE pg_catalog.format('GRANT CONNECT ON DATABASE %I TO kypost, kypost_receiving, kypost_purge', pg_catalog.current_database());
 END
 $own$;
