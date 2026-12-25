@@ -211,7 +211,7 @@ func validateNativeRecoveryBatch(current, repaired []users.User, plan []users.Na
 				return ErrNativeRecovery
 			}
 			if old.Active != repair.Active {
-				want.DeactivatedAt = ""
+				want.DeactivatedAt, want.DirectoryDeleted = "", false
 				if !repair.Active {
 					want.DeactivatedAt = repaired[i].DeactivatedAt
 					if _, err := time.Parse(time.RFC3339, want.DeactivatedAt); err != nil {

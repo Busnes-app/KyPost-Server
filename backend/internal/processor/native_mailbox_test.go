@@ -18,6 +18,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -166,6 +167,28 @@ func TestNativePollerPollsEachMailbox(t *testing.T) {
 	p.tick()
 	if d := mustDecisions(t, extra, 10); len(d) != 1 || !bytes.Contains(logs.Bytes(), []byte("extra mailbox not polled")) {
 		t.Fatalf("extra mailbox polled beside incoming encryption %+v", d)
+	}
+	// Unless its owner has a usable key: then mail is sealed as it arrives anyway.
+	key, err := pgpmailtest.GenerateIdentity("Runtime", "runtime@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u, err = p.users.SetPGPIdentityClientProtected(u.ID, key.Fingerprint, key.KeyID, key.ArmoredPublicKey, `{"v":2}`, "generated", "now", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := p.mailboxTickContext(u, m.ID, time.Time{}); err != nil {
+		t.Fatal("not polled although mail is sealed as it arrives", err)
+	}
+	if p.globalStore == nil {
+		if p.globalStore, err = state.New(t.TempDir()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.globalStore.SetSetting(state.EncryptionPolicySetting, `{"key":"required","incoming":"off"}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := p.mailboxTickContext(u, m.ID, time.Time{}); !errors.Is(err, errIncomingEncryptionExtraMailbox) {
+		t.Fatal("polled although nothing is sealed", err)
 	}
 	setEncrypt(false)
 	// A creation interrupted before publication (no source) is not polled.
