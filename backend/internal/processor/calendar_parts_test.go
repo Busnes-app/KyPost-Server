@@ -536,7 +536,7 @@ func TestAnswerProlongsTheInvitation(t *testing.T) {
 	now := time.Now()
 	kind := func(id, guest, method string, at time.Time) string {
 		t.Helper()
-		row := state.CalendarSend{SealedSend: state.SealedSend{MessageID: id + guest, UserID: "u", Mailbox: "u", Job: id + guest, ExpiresAt: at.Unix() + 60}, Event: tags.Event("u", "uid-1", "me@example.test", guest)}
+		row := state.CalendarSend{SealedSend: state.SealedSend{MessageID: id + guest, UserID: "u", Mailbox: "u", Job: id + guest, ExpiresAt: at.Unix() + 60}, Event: tags.Event("o", "u", "uid-1", "me@example.test", guest)}
 		if _, err := f.p.globalStore.ClaimCalendarSend(t.Context(), &row, at); err != nil {
 			t.Fatal(err)
 		}
@@ -550,7 +550,7 @@ func TestAnswerProlongsTheInvitation(t *testing.T) {
 		kind("invitation-", guest, "REQUEST", now)
 	}
 	skeleton := "BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nORGANIZER:mailto:me@example.test\r\nUID:uid-1\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
-	f.p.prolongInvite(t.Context(), "u", kycalendar.Arrival{From: "answers@guests.test", Method: "REPLY", Skeleton: skeleton})
+	f.p.prolongInvite(t.Context(), "o", "u", kycalendar.Arrival{From: "answers@guests.test", Method: "REPLY", Skeleton: skeleton})
 	at := now.Add(89 * 24 * time.Hour)
 	if a, b := kind("end-", "answers@guests.test", "CANCEL", at), kind("end-", "silent@guests.test", "CANCEL", at); a != state.CalendarCancel || b != state.CalendarLate {
 		t.Fatal(a, b)

@@ -186,7 +186,7 @@ func (p *Poller) handOverCalendarPart(ctx context.Context, part ingress.WaitingP
 		return true, err
 	}
 	if status == http.StatusOK && a.Method == "REPLY" {
-		p.prolongInvite(ctx, part.Owner, a)
+		p.prolongInvite(ctx, uc.kycalOrg, part.Owner, a)
 	}
 	switch {
 	case result.Missed != "":
@@ -199,13 +199,13 @@ func (p *Poller) handOverCalendarPart(ctx context.Context, part ingress.WaitingP
 
 // prolongInvite keeps the invitation to a repeating event open: its guest answered. If that fails,
 // it only ends a little earlier.
-func (p *Poller) prolongInvite(ctx context.Context, owner string, a kycalendar.Arrival) {
+func (p *Poller) prolongInvite(ctx context.Context, org, owner string, a kycalendar.Arrival) {
 	tags, err := kycalendar.LoadTags()
 	if err != nil || p.globalStore == nil {
 		return
 	}
 	uid, organizer := calpart.Meeting(ctx, []byte(a.Skeleton))
-	if err := p.globalStore.ProlongCalendarInvite(ctx, tags.Event(owner, uid, organizer, a.From), time.Now().Add(kycalendar.RepeatingInviteKept)); err != nil {
+	if err := p.globalStore.ProlongCalendarInvite(ctx, tags.Event(org, owner, uid, organizer, a.From), time.Now().Add(kycalendar.RepeatingInviteKept)); err != nil {
 		p.log.Error("calendar invitation not prolonged", "error", err.Error())
 	}
 }
