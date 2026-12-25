@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { MemoryRouter } from "react-router";
 import { sealEnvelope, type CachedKek } from "../ky-ui/keyring.js";
 import { setContactSession } from "../lib/contactBook";
+import { holdReload } from "../lib/reloadHold";
 
 // The real API client, so that a request which finds the session gone does here what it does in the browser.
 const { bringUpExportKey, dropExportKey } = vi.hoisted(() => ({ bringUpExportKey: vi.fn(async () => true), dropExportKey: vi.fn() }));
@@ -95,6 +96,51 @@ describe("while the page is open", () => {
     answer(Response.json({ error: "unauthorized" }, { status: 401 }));
     expect(await screen.findByText(/^Your access has ended\. No file was saved/)).toBeTruthy();
     await focus();
+    expect(replace).not.toHaveBeenCalled();
+  });
+
+  it("asks once at a time, and goes later when the tab is hidden before the answer comes", async () => {
+    let answer = (_: Response) => {};
+    const visible = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    try {
+      const asked = vi.fn(() => new Promise<Response>(r => { answer = r; }));
+      vi.stubGlobal("fetch", asked);
+      document.dispatchEvent(new Event("visibilitychange"));
+      await focus();
+      expect(asked).toHaveBeenCalledTimes(1);
+      visible.mockReturnValue("hidden");
+      await act(async () => { answer(Response.json({ authenticated: false, exportOver: true })); await new Promise(r => setTimeout(r, 20)); });
+      expect(replace).not.toHaveBeenCalled();
+      expect(screen.queryByText(/access has ended/)).toBeNull();
+      expect(dropExportKey).not.toHaveBeenCalled();
+      visible.mockReturnValue("visible");
+      await focus();
+      expect(replace).toHaveBeenCalledExactlyOnceWith("/read");
+      expect(asked).toHaveBeenCalledTimes(1);
+    } finally { visible.mockRestore(); }
+  });
+
+  it("leaves the key to a download that starts before the answer comes, and goes only when nothing holds the page", async () => {
+    let answer = (_: Response) => {};
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(r => { answer = r; })));
+    await focus();
+    const release = holdReload();
+    try {
+      await act(async () => { answer(Response.json({ authenticated: true, userId: "u1" })); await new Promise(r => setTimeout(r, 20)); });
+      await focus();
+      expect(replace).not.toHaveBeenCalled();
+      expect(dropExportKey).not.toHaveBeenCalled();
+    } finally { release(); }
+    await focus();
+    expect(replace).toHaveBeenCalledExactlyOnceWith("/read");
+  });
+
+  it("doesn't leave over a sign-out that starts before the answer comes", async () => {
+    let answer = (_: Response) => {};
+    vi.stubGlobal("fetch", vi.fn((url: string) => new Promise<Response>(r => { if (url === "/api/auth/me") answer = r; })));
+    await focus();
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await act(async () => { answer(Response.json({ authenticated: false, exportOver: true })); await new Promise(r => setTimeout(r, 20)); });
     expect(replace).not.toHaveBeenCalled();
   });
 
