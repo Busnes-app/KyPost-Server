@@ -421,7 +421,10 @@ func Tombstones(ctx context.Context, db *sql.DB) (map[string]struct{}, error) {
 		}
 		out[hash] = struct{}{}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err // never a part of them
+	}
+	return out, nil
 }
 
 // RecordRestoreRead records that, during the restore hold epoch, a poll of every org from
