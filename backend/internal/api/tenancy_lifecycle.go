@@ -46,7 +46,7 @@ func (s *Server) UseTenancy(db *sql.DB, staffOrg string, cells []string) {
 			}
 			return tenancy.Tombstoned(context.Background(), db, tenancy.Tombstone(key, address))
 		}
-		s.ssoLifecycle.Purged = s.mailboxPurged
+		s.ssoLifecycle.Purged = s.purgedMailboxes
 	}
 }
 

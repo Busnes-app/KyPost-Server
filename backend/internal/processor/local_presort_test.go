@@ -1047,3 +1047,51 @@ func TestLocalPreSortRawHeaderAndPartBoundsTimed50Recipients(t *testing.T) {
 		}
 	})
 }
+
+// The poller and the out-of-office junk check don't judge encrypted mail by its outside either.
+func TestPollerLeavesEncryptedMailToRulesItCanJudge(t *testing.T) {
+	uc := userCtx{id: "u", headers: map[int]map[string][]string{7: {}}, rules: []rules.Rule{{Name: "no invoice", Enabled: true,
+		Match: rules.MatchGroup{Op: "anyof", Conditions: []rules.Condition{
+			{Field: "subject", Comparator: "contains", Value: "invoice", Negate: true},
+			{Field: "body", Comparator: "contains", Value: "invoice", Negate: true}}},
+		Actions: []rules.Action{{Type: "delete"}}}}}
+	msg := imapadapter.Message{ID: "7", Sender: "bob@example.com", Subject: pgpmail.OuterPlaceholderSubject}
+	if !ruledJunk(t.Context(), uc, msg, 7) {
+		t.Fatal("the rule doesn't match readable mail")
+	}
+	msg.PGPEncrypted = true
+	if ruledJunk(t.Context(), uc, msg, 7) {
+		t.Error("encrypted mail counts as junk")
+	}
+	// uc has no mailbox: a match would act on it and panic.
+	if stopped, err := (&Poller{}).applyFilterRules(t.Context(), uc, msg, 7); stopped || err != nil {
+		t.Error(stopped, err)
+	}
+}
+
+// On arrival, a "does not contain" rule doesn't take the outside of encrypted mail for its content.
+func TestEncryptedArrivalIsNotSortedByWhatItLacks(t *testing.T) {
+	p, uc, owner, _, _, _, _, _ := importSortFixture(t)
+	rs, err := p.userRulesStore(uc.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []rules.Condition{{Field: "subject"}, {Field: "body"}, {Field: "header", Header: "List-Id"}} {
+		c.Comparator, c.Value, c.Negate = "contains", "invoice", true
+		if _, err := rs.Upsert(rules.Rule{Name: "no " + c.Field, Enabled: true, Match: rules.MatchGroup{Conditions: []rules.Condition{c}},
+			Actions: []rules.Action{{Type: "delete"}, {Type: "stop"}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	encrypted := pgpEncryptedRaw("bob@example.com", "alice@example.com", pgpmail.OuterPlaceholderSubject, "", "x")
+	readable := []byte("From: bob@example.com\r\nTo: alice@example.com\r\nSubject: hello\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\n\r\nhi\r\n")
+	for raw, want := range map[string]string{string(encrypted): "", string(readable): "Trash"} {
+		if v, ok := p.SortLocalIncoming(t.Context(), owner, []byte(raw)); !ok || v.Folder != want {
+			t.Errorf("local: %v %+v, want folder %q", ok, v, want)
+		}
+		v, ok, err := p.SortHostedIncoming(t.Context(), t.Context(), owner, []byte(raw), "bob@example.com", []string{"alice@example.com"}, nil)
+		if err != nil || !ok || v.Folder != want {
+			t.Errorf("hosted: %v %+v %v, want folder %q", ok, v, err, want)
+		}
+	}
+}

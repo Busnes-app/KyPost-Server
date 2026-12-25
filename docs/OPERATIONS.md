@@ -78,8 +78,8 @@ refuses a start without it in most cases, not in all.
    it says it has fenced. A server of this version or a newer one that starts
    meanwhile waits for it to end and sends nothing; an older one does not wait.
 4. Start KyPost with `KYPOST_NATIVE_RESTORE_RELEASE=true`. Native mail is held.
-   Follow [the release](NATIVE_RESTORE_RELEASE.md) as a staff administrator:
-   challenge, evidence, repair, release. It is refused until KyIdentity has
+   Follow [the release of a hosted cell](RESTORE.md#releasing-a-hosted-cell-or-more-than-256-people)
+   as a staff administrator: challenge, resync, parts, repair, release. It is refused until KyIdentity has
    answered since the restore. Afterwards stop KyPost, remove the variable, run
    `kypost-server accept-replica-config` (it is a setting every replica must
    share) and start again.

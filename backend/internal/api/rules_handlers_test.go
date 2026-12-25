@@ -3,15 +3,19 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/rules"
 )
 
@@ -750,7 +754,7 @@ func TestRulesRun_UnfetchedHeadersAreUnknownNotAbsent(t *testing.T) {
 			{MessageID: "1", UID: 1, Sender: "a@example.com", Subject: "s1"},
 			{MessageID: "2", UID: 2, Sender: "b@example.com", Subject: "s2"},
 		},
-		nil,
+		map[int]string{1: "readable", 2: "readable"},
 	)
 	fake.headerLines = map[int][]string{1: {}} // UID 2 not fetched
 	store, err := srv.userRulesStore(userID)
@@ -789,7 +793,7 @@ func TestRulesRun_UnfetchedHeadersUnknownThroughNegatedGroup(t *testing.T) {
 			{MessageID: "1", UID: 1, Sender: "a@example.com", Subject: "s1"},
 			{MessageID: "2", UID: 2, Sender: "b@example.com", Subject: "s2"},
 		},
-		nil,
+		map[int]string{1: "readable", 2: "readable"},
 	)
 	fake.headerLines = map[int][]string{1: {}} // UID 2 not fetched
 	store, err := srv.userRulesStore(userID)
@@ -901,5 +905,99 @@ func TestRulesRun_MalformedJSONReturns400(t *testing.T) {
 	srv.routes().ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for malformed JSON, got %d, body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// A rule about the subject or text leaves encrypted mail alone, and so does one about a message
+// nobody can read; rules about the sender still work, and read no message for it.
+func TestRulesRun_EncryptedMail(t *testing.T) {
+	not := func(field string) rules.MatchGroup {
+		return rules.MatchGroup{Op: "allof", Conditions: []rules.Condition{{Field: field, Comparator: "contains", Value: "invoice", Negate: true}}}
+	}
+	for name, tc := range map[string]struct {
+		match rules.MatchGroup
+		want  []string
+		reads int
+		// how many the run says it couldn't judge
+		unjudged int
+	}{
+		"not subject": {not("subject"), []string{"delete:1:INBOX"}, 1, 6},
+		"subject":     {rules.MatchGroup{Conditions: []rules.Condition{{Field: "subject", Comparator: "contains", Value: "invoice"}}}, nil, 0, 7},
+		"not body":    {not("body"), []string{"delete:1:INBOX"}, 1, 6},
+		"not header":  {rules.MatchGroup{Conditions: []rules.Condition{{Field: "header", Header: "List-Id", Comparator: "exists", Negate: true}}}, []string{"delete:1:INBOX"}, 1, 6},
+		"not sender":  {not("from"), []string{"delete:1:INBOX", "delete:2:INBOX", "delete:3:INBOX", "delete:4:INBOX", "delete:5:INBOX", "delete:6:INBOX", "delete:7:INBOX"}, 0, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var list []imapadapter.Overview
+			lines := map[int][]string{}
+			for uid := 1; uid <= 7; uid++ {
+				list = append(list, imapadapter.Overview{MessageID: strconv.Itoa(uid), UID: uid, Sender: "a@example.com", Subject: pgpmail.OuterPlaceholderSubject})
+				lines[uid] = []string{}
+			}
+			// 1 is readable, 2 and 3 are encrypted as each mail source says so, 4 wasn't read, 5 is lost,
+			// 6 is too large and 7 malformed.
+			srv, fake, userID := setupRulesRunTest(t, list, map[int]string{1: "text", 2: "", 3: ""})
+			fake.headerLines = lines
+			fake.bodyPGPEncrypted = map[int]bool{2: true}
+			fake.bodyPGPEncryptedPayload = map[int]string{3: "-----BEGIN PGP MESSAGE-----"}
+			fake.bodyUnavailable, fake.bodyLost = map[int]bool{5: true}, map[int]bool{5: true}
+			fake.bodyTooLarge, fake.bodyParseError = map[int]bool{6: true}, map[int]bool{7: true}
+			store, err := srv.userRulesStore(userID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.Upsert(rules.Rule{Name: name, Enabled: true, Match: tc.match, Actions: []rules.Action{{Type: "delete"}}}); err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/api/rules/run", strings.NewReader(`{"mailbox":"INBOX"}`))
+			authRequest(srv, req)
+			rec := httptest.NewRecorder()
+			srv.routes().ServeHTTP(rec, req)
+			var result rulesRunResult
+			if err := json.Unmarshal(rec.Body.Bytes(), &result); rec.Code != http.StatusOK || err != nil || result.Matched != len(tc.want) || result.Failed != 0 || result.Unjudged != tc.unjudged {
+				t.Fatalf("%d %s", rec.Code, rec.Body)
+			}
+			if !slices.Equal(fake.inboxActions, tc.want) || fake.bodiesCalls != tc.reads {
+				t.Fatalf("did %v with %d reads, want %v with %d", fake.inboxActions, fake.bodiesCalls, tc.want, tc.reads)
+			}
+		})
+	}
+}
+
+// While a body can't be read, a run that needs to know what is encrypted applies nothing at all.
+func TestRulesRun_StopsWhenMailCannotBeRead(t *testing.T) {
+	srv, fake, userID := setupRulesRunTest(t, []imapadapter.Overview{
+		{MessageID: "1", UID: 1, Sender: "a@example.com", Subject: "one"}, {MessageID: "2", UID: 2, Sender: "b@example.com", Subject: "invoice"},
+		{MessageID: "3", UID: 3, Sender: "c@example.com", Subject: "three"}}, map[int]string{1: "text", 2: "text", 3: "text"})
+	store, err := srv.userRulesStore(userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Upsert(rules.Rule{Name: "r", Enabled: true, Actions: []rules.Action{{Type: "delete"}},
+		Match: rules.MatchGroup{Conditions: []rules.Condition{{Field: "subject", Comparator: "contains", Value: "invoice", Negate: true}}}}); err != nil {
+		t.Fatal(err)
+	}
+	run := func(want int) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/rules/run", strings.NewReader("{}"))
+		authRequest(srv, req)
+		rec := httptest.NewRecorder()
+		srv.routes().ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%d %s, want %d", rec.Code, rec.Body, want)
+		}
+	}
+	fake.bodyUnavailable = map[int]bool{3: true}
+	run(http.StatusBadGateway)
+	fake.bodyUnavailable, fake.bodiesErr = nil, errors.New("storage is down")
+	run(http.StatusBadGateway)
+	if len(fake.inboxActions) != 0 {
+		t.Fatalf("did %v", fake.inboxActions)
+	}
+	fake.bodiesErr = nil
+	run(http.StatusOK)
+	// "invoice" matches neither way, so nobody asked for it.
+	if !slices.Equal(fake.lastBodyUIDs, []int{1, 3}) || !slices.Equal(fake.inboxActions, []string{"delete:1:INBOX", "delete:3:INBOX"}) {
+		t.Fatalf("read %v, did %v", fake.lastBodyUIDs, fake.inboxActions)
 	}
 }

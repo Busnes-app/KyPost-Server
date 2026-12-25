@@ -27,6 +27,11 @@ type receiveLocalGate interface {
 	ReceiveLocal(ctx context.Context, issuer, subject string, bytes int64) (context.Context, func(), error)
 }
 
+// mailBlockGate is implemented by tenancy.Gate for MailBlockScopes.
+type mailBlockGate interface {
+	MailBlockOwners() func(ctx context.Context, issuer, subject, mailbox string) (org string, shared bool, err error)
+}
+
 func jobDeliveryKinds(job mailbox.OutboundJob) (hasRemote, hasLocal bool) {
 	for _, d := range job.Deliveries {
 		if d.Local {
@@ -320,27 +325,37 @@ func (s NativeOutbound) isLocalBlocked(ctx context.Context, recipient NativeAssi
 	if s.LocalBlocked != nil {
 		return s.LocalBlocked(ctx, recipient, orgID, from, raw)
 	}
-	return CheckLocalMailBlock(ctx, s.StateRoot, recipient, orgID, from, raw)
+	return s.checkLocalMailBlock(ctx, recipient, orgID, from, raw, true)
 }
 
 func (s NativeOutbound) isLocalBlockedReadOnly(ctx context.Context, recipient NativeAssignment, orgID, from string, raw []byte) (bool, error) {
 	if s.LocalBlocked != nil {
 		return s.LocalBlocked(ctx, recipient, orgID, from, raw)
 	}
-	return checkLocalMailBlock(ctx, s.StateRoot, recipient, orgID, from, raw, false)
+	return s.checkLocalMailBlock(ctx, recipient, orgID, from, raw, false)
 }
 
-// CheckLocalMailBlock checks the optional receiving ingress store for personal or
-// org sender blocks matching (from, raw). When no receiving store has been
+// checkLocalMailBlock checks the optional receiving ingress store for personal or
+// org sender blocks matching (from, raw), in the scope mail from outside has
+// (MailBlockScopes): only the org's for a shared mailbox. When no receiving store has been
 // initialized anywhere, no blocks exist; any other read error is returned so the
-// delivery retries instead of skipping blocks. Matching deliveries increment mail_block_days
-// and report blocked=true so the caller drops them silently.
-func CheckLocalMailBlock(ctx context.Context, stateRoot string, recipient NativeAssignment, orgID, from string, raw []byte) (bool, error) {
-	return checkLocalMailBlock(ctx, stateRoot, recipient, orgID, from, raw, true)
-}
-
-func checkLocalMailBlock(ctx context.Context, stateRoot string, recipient NativeAssignment, orgID, from string, raw []byte, recordDrop bool) (bool, error) {
-	dir := filepath.Join(stateRoot, "receiving")
+// delivery retries instead of skipping blocks. A match reports blocked=true, so the caller
+// drops the message silently, and with recordDrop increments mail_block_days.
+func (s NativeOutbound) checkLocalMailBlock(ctx context.Context, recipient NativeAssignment, orgID, from string, raw []byte, recordDrop bool) (bool, error) {
+	var resolve MailBlockOwnerResolver
+	if gate, ok := s.Orgs.(mailBlockGate); ok {
+		resolve = gate.MailBlockOwners()
+	}
+	if resolve == nil && orgID != "" {
+		return false, ErrNativeProvisioning
+	}
+	// Before the store is looked for: on a hosted server a recipient without an organisation is
+	// refused, as mail from outside is.
+	scopes, err := MailBlockScopes(ctx, map[string]NativeAssignment{recipient.Owner.Mailbox: recipient}, resolve)
+	if err != nil {
+		return false, err
+	}
+	dir := filepath.Join(s.StateRoot, "receiving")
 	if dbbackend.Postgres() {
 		// Replica state is ephemeral: blocks live in Postgres, so ask the catalog.
 		held, err := dbbackend.Exists(filepath.Join(dir, "ingress.db"))
@@ -363,8 +378,7 @@ func checkLocalMailBlock(ctx context.Context, stateRoot string, recipient Native
 		return false, err
 	}
 	defer holding.Close()
-	scope := ingress.MailBlockScope{Org: orgID, Account: recipient.UserID()}
-	blocked, err := holding.BlockedMailboxes(ctx, map[string]ingress.MailBlockScope{recipient.Owner.Mailbox: scope}, from, raw)
+	blocked, err := holding.BlockedMailboxes(ctx, scopes, from, raw)
 	if err != nil {
 		return false, err
 	}
@@ -372,7 +386,7 @@ func checkLocalMailBlock(ctx context.Context, stateRoot string, recipient Native
 		return false, nil
 	}
 	if recordDrop {
-		if err := holding.RecordMailBlockDrop(ctx, scope); err != nil {
+		if err := holding.RecordMailBlockDrop(ctx, scopes[recipient.Owner.Mailbox]); err != nil {
 			return false, err
 		}
 	}

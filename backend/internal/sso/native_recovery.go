@@ -22,6 +22,9 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
+// ErrNativeRecoveryLarge: version 1 can't hold everybody KyPost knows here; version 2 can.
+var ErrNativeRecoveryLarge = fmt.Errorf("%w: more than %d people need version 2", ErrNativeRecovery, nativeRecoveryV1People)
+
 const MaxNativeRecoveryEvidenceBytes = 256 << 10
 
 var ErrNativeRecovery = errors.New("native recovery evidence refused; preserve the hold and request fresh complete evidence for the current authority")
@@ -77,19 +80,29 @@ func nativeRecoveryEpoch(root string) (string, error) {
 
 // readRestoreEpoch reads a hold or released marker; both share one format.
 func readRestoreEpoch(path string) (string, error) {
-	return readRestoreEpochDocument(vol.OpenDocument(path), path)
+	hold, err := readRestoreHold(path)
+	return hold.epoch, err
 }
 
-func readRestoreEpochDocument(doc *vol.Document, path string) (string, error) {
+// restoreHold is a hold or released marker as it was read. In a database its document names the
+// revision, so only the hold somebody looked at can be written or moved.
+type restoreHold struct {
+	doc   *vol.Document
+	body  []byte
+	epoch string
+}
+
+func readRestoreHold(path string) (restoreHold, error) {
+	doc := vol.OpenDocument(path)
 	if !doc.IsTable() {
 		info, err := os.Lstat(path)
 		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 4096 {
-			return "", ErrNativeRecovery
+			return restoreHold{}, ErrNativeRecovery
 		}
 	}
 	body, err := doc.Read()
 	if len(body) > 4096 {
-		return "", ErrNativeRecovery
+		return restoreHold{}, ErrNativeRecovery
 	}
 	var hold struct {
 		Version int    `json:"version"`
@@ -97,9 +110,9 @@ func readRestoreEpochDocument(doc *vol.Document, path string) (string, error) {
 		Reason  string `json:"reason"`
 	}
 	if err != nil || json.Unmarshal(body, &hold) != nil || hold.Version != 1 || !recoveryEpochPattern.MatchString(hold.Epoch) {
-		return "", ErrNativeRecovery
+		return restoreHold{}, ErrNativeRecovery
 	}
-	return hold.Epoch, nil
+	return restoreHold{doc, body, hold.Epoch}, nil
 }
 
 // Caller holds settings -> directory -> users fences, including fresh accounts.
@@ -123,6 +136,16 @@ func (s *LifecycleStore) nativeRecoveryInputs(root string, settings SSOSettings,
 // recoveryInputs computes the challenge from one read of lifecycle and ledger,
 // so the digest depends on their decoded values, never on their storage.
 func recoveryInputs(epoch string, settings SSOSettings, key []byte, accounts []users.User, f lifecycleFile, ledger nativeAssignments) (NativeRecoveryChallenge, map[string]int64, map[string]bool, error) {
+	c, revisions, eligible, err := recoverySubjects(epoch, settings, key, accounts, f, ledger, false)
+	if err == nil && len(c.Subjects) > nativeRecoveryV1People {
+		return NativeRecoveryChallenge{}, nil, nil, ErrNativeRecoveryLarge
+	}
+	return c, revisions, eligible, err
+}
+
+// recoverySubjects lists everybody KyPost knows, for either version. large is version 2: what an
+// ended run of version 1 left behind raises a person's number there and blocks nothing.
+func recoverySubjects(epoch string, settings SSOSettings, key []byte, accounts []users.User, f lifecycleFile, ledger nativeAssignments, large bool) (NativeRecoveryChallenge, map[string]int64, map[string]bool, error) {
 	var err error
 	revisions := map[string]int64{}
 	directory := map[string]DirectoryState{}
@@ -222,7 +245,7 @@ func recoveryInputs(epoch string, settings SSOSettings, key []byte, accounts []u
 		}
 		if issuer == settings.IssuerURL {
 			// Never discard an unsafe preview barrier or a partial-publication fence.
-			if published[k] && rev >= directory[k].Revision && !f.RecoveryRepairBarriers[k].matches(nativeOwners[k], rev) {
+			if !large && published[k] && rev >= directory[k].Revision && !f.RecoveryRepairBarriers[k].matches(nativeOwners[k], rev) {
 				return NativeRecoveryChallenge{}, nil, nil, ErrNativeRecovery
 			}
 			if err = add(subject, rev); err != nil {
@@ -237,9 +260,6 @@ func recoveryInputs(epoch string, settings SSOSettings, key []byte, accounts []u
 	slices.Sort(subjects)
 	if len(subjects) == 0 {
 		return NativeRecoveryChallenge{}, nil, nil, errNativeRecoveryNoSubjects
-	}
-	if len(subjects) > 256 {
-		return NativeRecoveryChallenge{}, nil, nil, ErrNativeRecovery
 	}
 	slices.SortFunc(authority, func(a, b accountAuthority) int { return strings.Compare(a.ID, b.ID) })
 	fingerprint := sha256.Sum256(key)
@@ -268,13 +288,18 @@ func recoveryInputs(epoch string, settings SSOSettings, key []byte, accounts []u
 }
 
 // BeginNativeRecoveryHeld requires the caller's authority fences. A new challenge
-// invalidates the receipt but never weakens revision barriers or removes the hold.
+// invalidates the receipt but never weakens revision barriers or removes the hold. No release
+// that began before it can take the hold any more.
 func (s *LifecycleStore) BeginNativeRecoveryHeld(ctx context.Context, root string, settings SSOSettings, key []byte, accounts []users.User, systemID, fingerprint string) (NativeRecoveryChallenge, error) {
+	hold, err := readRestoreHold(filepath.Join(root, NativeRestoreHoldFile))
+	if err != nil {
+		return NativeRecoveryChallenge{}, err
+	}
 	c, _, _, err := s.nativeRecoveryInputs(root, settings, key, accounts)
 	if err != nil {
 		return c, err
 	}
-	if !nativeRecoveryIdentifier(systemID) || fingerprint != c.KeyFingerprint {
+	if !nativeRecoveryIdentifier(systemID) || fingerprint != c.KeyFingerprint || hold.epoch != c.Epoch {
 		return NativeRecoveryChallenge{}, ErrNativeRecovery
 	}
 	c.SystemID = systemID
@@ -284,23 +309,17 @@ func (s *LifecycleStore) BeginNativeRecoveryHeld(ctx context.Context, root strin
 	}
 	c.CreatedAt = time.Now().UTC()
 	c.ExpiresAt = c.CreatedAt.Add(15 * time.Minute)
-	f, err := s.load()
-	if err != nil {
+	if err = s.settleHoldHeld(ctx, root, hold); err != nil {
 		return NativeRecoveryChallenge{}, err
 	}
-	f.RecoveryChallenge = &c
-	f.RecoveryReceipt = nil
-	f.RecoveryRepair = nil
-	f.RestoreRelease = nil // an interrupted release needs this fresh evidence
-	if err = ctx.Err(); err != nil {
+	if err = s.endRecoveryRunHeld(ctx); err != nil {
 		return NativeRecoveryChallenge{}, err
 	}
-	epoch, err := nativeRecoveryEpoch(root)
-	if err != nil || epoch != c.Epoch {
-		return NativeRecoveryChallenge{}, ErrNativeRecovery
-	}
-	err = s.persistLifecycle(f)
-	return c, err
+	return c, s.changeLifecycle(ctx, func(f *lifecycleFile) error {
+		// An interrupted release needs this fresh evidence too.
+		f.RecoveryChallenge, f.RecoveryReceipt, f.RecoveryRepair, f.RestoreRelease = &c, nil, nil, nil
+		return nil
+	})
 }
 
 // AcceptNativeRecoveryHeld verifies exact provider bytes against the selected

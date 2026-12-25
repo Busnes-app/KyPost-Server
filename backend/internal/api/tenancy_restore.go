@@ -162,12 +162,12 @@ func (s *Server) restoreReads(ctx context.Context, epoch string, now time.Time) 
 	return tenancy.RecordRestoreRead(ctx, s.tenancy, epoch, now)
 }
 
-// mailboxPurged is LifecycleStore.Purged. A single install has no purges.
-func (s *Server) mailboxPurged(id string) (bool, error) {
+// purgedMailboxes is LifecycleStore.Purged. A single install has no purges.
+func (s *Server) purgedMailboxes() (map[string]bool, error) {
 	if s.tenancy == nil {
-		return false, nil
+		return nil, nil
 	}
-	return tenancy.MailboxPurged(context.Background(), s.tenancy, id)
+	return tenancy.PurgedMailboxes(context.Background(), s.tenancy)
 }
 
 // heldEpoch is the restore hold's epoch, "" when no hold stands. An unreadable hold is
@@ -204,11 +204,11 @@ func (s *Server) restoredLeft(ctx context.Context) (string, error) {
 	if !dbbackend.Postgres() {
 		return "", nil
 	}
-	q, _ := s.ssoLifecycle.CheckNativeRestoreQualification(s.stateDir)
-	if q.CreatedAt.IsZero() {
+	at := sso.NativeRestoreQualifiedAt(s.stateDir)
+	if at.IsZero() {
 		return "", nil
 	}
-	left, err := backup.RestoredLeft(ctx, q.CreatedAt)
+	left, err := backup.RestoredLeft(ctx, at)
 	if err != nil || len(left) == 0 {
 		return "", err
 	}
