@@ -10,13 +10,17 @@ import (
 	"net/http"
 	"net/mail"
 	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // The sender name is the name the user's mail carries beside their own
@@ -169,54 +173,161 @@ var errSenderNameAddress = errors.New("no primary address to name")
 // identityNameMax bounds what a sign-in may store; a longer claim is not a usable name anyway.
 const identityNameMax = 1024
 
-// rememberIdentityName records the identity provider's name claim from a
-// sign-in, the sender name until the user chooses one, and checks it, with
-// any name the user typed in the settings, in the background: the sign-in
-// never waits and no outcome fails it. Off hosted mail there is no check and
-// the claim is the name at once. A new or changed claim is not used until the
-// check approves it (address only meanwhile); see recheckSenderNames.
-func (s *Server) rememberIdentityName(userID, claim string) {
+// identityNameWait bounds a sign-in's write of its name, the wait for the settings lock included.
+const identityNameWait = 10 * time.Second
+
+var (
+	errNameKept      = errors.New("the sign-in name needs no write")
+	errAccountLeaves = errors.New("the account is being erased")
+)
+
+// rememberIdentityName records the identity provider's name claim from a sign-in whose token
+// was issued at issuedAt, the sender name until the user chooses one, and checks it, with any
+// name the user typed in the settings. All of it runs in the background: the sign-in never
+// waits and no outcome fails it. Off hosted mail there is no check and the claim is the name at
+// once. A new or changed claim is not used until the check approves it (address only
+// meanwhile); see recheckSenderNames.
+//
+// Call it after the directory lock is released. The settings lock comes before that one in the
+// lock order, so the two can't share a session, and a sign-in that held the first while it
+// waited for the second would close a circle with whoever holds them in order.
+func (s *Server) rememberIdentityName(userID, claim string, issuedAt int64) {
+	if s.onIdentityName != nil {
+		s.onIdentityName()
+	}
 	if clean, err := config.CleanSenderName(claim); err != nil || len(claim) > identityNameMax {
 		claim = ""
 	} else {
 		claim = clean
 	}
-	path := s.userSettingsPath(userID)
-	st, err := config.LoadUserSettings(path)
-	if err != nil {
-		s.logger.Warn("sign-in name not recorded", "user_id", userID)
-		return
-	}
-	approved := st.IdentityName
-	if !s.multiTenant() {
-		approved = claim
-	} else if st.IdentityClaim != claim {
-		approved = ""
-	}
-	if st.IdentityClaim != claim || st.IdentityName != approved {
-		if err := config.UpdateUserSettings(path, func(st *config.UserSettings) error {
-			st.IdentityClaim, st.IdentityName = claim, approved
-			return nil
-		}); err != nil {
-			s.logger.Warn("sign-in name not recorded", "user_id", userID)
-			return
-		}
-	}
-	chosen := ""
-	if st.SenderName != nil {
-		chosen = *st.SenderName
-	}
-	if !s.multiTenant() || (claim == "" && chosen == "") {
-		return
-	}
-	ctx, done, ok := s.startNameCheck(userID)
+	ctx, done, ok := s.startNameRecord()
 	if !ok {
-		return // one is running for this account, or too many are: the next sign-in asks
+		return
 	}
 	go func() {
 		defer done()
+		st, err := s.recordIdentityName(ctx, userID, claim, issuedAt)
+		if err != nil {
+			s.logger.Warn("sign-in name not recorded", "user_id", userID)
+			return
+		}
+		chosen := ""
+		if st.SenderName != nil {
+			chosen = *st.SenderName
+		}
+		claim := st.IdentityClaim // a newer sign-in's, if there is one
+		if !s.multiTenant() || (claim == "" && chosen == "") {
+			return
+		}
+		ctx, done, ok := s.startNameCheck(userID)
+		if !ok {
+			return // one is running for this account, or too many are: the next sign-in asks
+		}
+		defer done()
 		s.recheckSenderNames(ctx, userID, claim, chosen)
 	}()
+}
+
+// recordIdentityName stores claim unless a newer sign-in's is stored, and returns the settings
+// as they are then. Most sign-ins change nothing and take no lock; so the stored time is that of
+// the last change, and only a change can be out of order.
+//
+// It creates the settings of somebody who signs in for the first time, so it must not bring an
+// erased account back: accountStays is asked under the settings lock. The erasure of a person or
+// an organisation is recorded before its first step, and PurgeStorage takes the same lock before
+// it removes the account's directory. So either the record is there and nothing is written, or
+// the purge comes afterwards and removes what was.
+func (s *Server) recordIdentityName(ctx context.Context, userID, claim string, issuedAt int64) (config.UserSettings, error) {
+	path := s.userSettingsPath(userID)
+	stored, err := config.LoadUserSettings(path)
+	if err != nil {
+		return stored, err
+	}
+	change := func(st *config.UserSettings) bool {
+		approved := st.IdentityName
+		if !s.multiTenant() {
+			approved = claim
+		} else if st.IdentityClaim != claim {
+			approved = ""
+		}
+		if st.IdentityClaim == claim && st.IdentityName == approved || issuedAt < st.IdentityClaimAt {
+			return false
+		}
+		st.IdentityClaim, st.IdentityName, st.IdentityClaimAt = claim, approved, issuedAt
+		return true
+	}
+	if probe := stored; !change(&probe) {
+		return stored, nil
+	}
+	// Asked before the lock too: outside table mode the lock itself makes the directory.
+	if err := s.accountStays(ctx, userID); err != nil {
+		return stored, err
+	}
+	if s.beforeIdentityNameLock != nil {
+		s.beforeIdentityNameLock()
+	}
+	err = config.UpdateUserSettingsContext(ctx, path, func(st *config.UserSettings) error {
+		if err := s.accountStays(ctx, userID); err != nil {
+			return err
+		}
+		changed := change(st)
+		if stored = *st; !changed {
+			return errNameKept
+		}
+		return nil
+	})
+	if errors.Is(err, errNameKept) {
+		err = nil
+	}
+	if errors.Is(err, errAccountLeaves) || errors.Is(err, users.ErrNotFound) {
+		dropEmptySettingsDir(path)
+	}
+	return stored, err
+}
+
+// dropEmptySettingsDir takes back the directory that the lock of a refused first write made for an
+// account that is gone. It removes nothing beside other files, and there is none in table mode.
+func dropEmptySettingsDir(path string) {
+	if vol.OpenDocument(path).IsTable() {
+		return
+	}
+	dir := filepath.Dir(path)
+	left, err := os.ReadDir(dir)
+	if err != nil || len(left) != 1 {
+		return
+	}
+	if name, lock := strings.CutSuffix(left[0].Name(), ".lock"); !lock || name != filepath.Base(path) {
+		return
+	}
+	_ = os.Remove(filepath.Join(dir, left[0].Name()))
+	_ = os.Remove(dir)
+}
+
+// accountStays is nil while userID has an account whose erasure was not recorded. An answer
+// that can't be read is an error. A server without organisations records no erasure: there the
+// account itself is the answer, and nothing removes one.
+func (s *Server) accountStays(ctx context.Context, userID string) error {
+	if !s.multiTenant() {
+		_, err := s.users.Get(userID)
+		return err
+	}
+	begun, err := s.erasureBegun(ctx, userID)
+	if err == nil && begun {
+		err = errAccountLeaves
+	}
+	return err
+}
+
+// startNameRecord admits one background write of a sign-in name, none after Shutdown.
+func (s *Server) startNameRecord() (ctx context.Context, done func(), ok bool) {
+	s.nameCheckMu.Lock()
+	defer s.nameCheckMu.Unlock()
+	if s.nameCheckClosed {
+		return nil, nil, false
+	}
+	s.nameChecks.Add(1)
+	ctx, cancel := context.WithTimeout(context.Background(), identityNameWait)
+	return ctx, func() { cancel(); s.nameChecks.Done() }, true
 }
 
 // maxNameChecks bounds the background name checks running across the server.
@@ -247,7 +358,8 @@ func (s *Server) startNameCheck(userID string) (ctx context.Context, done func()
 }
 
 // stopNameChecks cancels the background name checks and admits no more; a
-// cancelled check stores nothing.
+// cancelled check stores nothing. A write of a sign-in name under way ends by
+// itself (identityNameWait).
 func (s *Server) stopNameChecks() {
 	s.nameCheckMu.Lock()
 	s.nameCheckClosed = true

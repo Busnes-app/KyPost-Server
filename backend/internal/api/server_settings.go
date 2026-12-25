@@ -90,7 +90,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := config.Save(s.configPath, next); err != nil {
-			http.Error(w, "failed to save config", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "failed to save config", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		s.cfgMu.Lock()
@@ -120,7 +120,7 @@ func (s *Server) handleNotificationPreferences(w http.ResponseWriter, r *http.Re
 	case http.MethodGet:
 		settings, err := config.LoadUserSettings(path)
 		if err != nil {
-			http.Error(w, "failed to read notification preferences", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "failed to read notification preferences", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		writeJSON(w, http.StatusOK, settings.Notifications)
@@ -140,7 +140,7 @@ func (s *Server) handleNotificationPreferences(w http.ResponseWriter, r *http.Re
 			settings.Notifications = prefs
 			return nil
 		}); err != nil {
-			http.Error(w, "failed to save notification preferences", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "failed to save notification preferences", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -229,7 +229,7 @@ func (s *Server) handleLabelPreferences(w http.ResponseWriter, r *http.Request) 
 			settings.Labels = prefs
 			return nil
 		}); err != nil {
-			http.Error(w, "failed to save label preferences", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "failed to save label preferences", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -252,7 +252,7 @@ func (s *Server) handleDecisions(w http.ResponseWriter, r *http.Request) {
 		store, err = s.mailboxStore(r.Context(), ac.UserID, ac.Mailbox)
 	}
 	if err != nil {
-		http.Error(w, "failed to open user state", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "failed to open user state", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	limit := 50
@@ -306,7 +306,7 @@ func (s *Server) handleTuning(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusOK, map[string]any{"content": ""})
 				return
 			}
-			http.Error(w, "failed to read tuning file", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "failed to read tuning file", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"content": string(b), "path": tuningPath})
@@ -325,7 +325,7 @@ func (s *Server) handleTuning(w http.ResponseWriter, r *http.Request) {
 		// truncates in place, so a full disk or a mid-write kill leaves a
 		// half-written prompt.
 		if err := vol.OpenDocument(tuningPath).Replace([]byte(req.Content)); err != nil {
-			http.Error(w, "failed to save tuning file", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "failed to save tuning file", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		// Tuning is now passed to the model per classify call, so no classifier
@@ -358,7 +358,7 @@ func (s *Server) handleSignatures(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		settings, err := config.LoadUserSettings(path)
 		if err != nil {
-			http.Error(w, "failed to read signatures", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "failed to read signatures", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		writeJSON(w, http.StatusOK, settings.Signatures)
@@ -382,7 +382,7 @@ func (s *Server) handleSignatures(w http.ResponseWriter, r *http.Request) {
 			settings.Signatures = prefs
 			return nil
 		}); err != nil {
-			http.Error(w, "failed to save signatures", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "failed to save signatures", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		writeJSON(w, http.StatusOK, prefs)
@@ -413,13 +413,13 @@ func (s *Server) handleMailSettings(w http.ResponseWriter, r *http.Request) {
 			st.Conversations = req.Conversations
 			return nil
 		}); err != nil {
-			http.Error(w, "failed to save settings", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "failed to save settings", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 	}
 	settings, err := config.LoadUserSettings(path)
 	if err != nil {
-		http.Error(w, "failed to read settings", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "failed to read settings", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"conversations": settings.Conversations == nil || *settings.Conversations})

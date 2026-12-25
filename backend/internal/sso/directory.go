@@ -793,7 +793,8 @@ func (s *LifecycleStore) NativeDirectoryRepairSubjects(ctx context.Context, issu
 		}
 		a, reserved := assignments.Accounts[key]
 		u, found := bySub[d.Resource.ID]
-		if lookupErr == nil && !found && !d.Active && !reserved {
+		done := reserved && a.Status == "applied" && a.Revision == d.Revision && a.Digest == d.Digest && !f.ReleaseFloors[key].refuses(d.Revision, d.Active)
+		if lookupErr == nil && !found && !d.Active && (!reserved || done) {
 			idle = append(idle, d.Resource.ID)
 			continue
 		}
@@ -803,8 +804,7 @@ func (s *LifecycleStore) NativeDirectoryRepairSubjects(ctx context.Context, issu
 			if u.NativeMailboxIssuer == "" && u.NativeMailboxSource == "" {
 				continue // Existing external/admin accounts never migrate through repair.
 			}
-			floor := f.ReleaseFloors[key]
-			if reserved && a.Status == "applied" && a.Revision == d.Revision && a.Digest == d.Digest && !floor.refuses(d.Revision, d.Active) {
+			if done {
 				continue
 			}
 		}
@@ -812,9 +812,9 @@ func (s *LifecycleStore) NativeDirectoryRepairSubjects(ctx context.Context, issu
 		// including unpublished storage and issuer conflicts. No guessed owner.
 		subjects = append(subjects, d.Resource.ID)
 	}
-	// Nothing is owed for an inactive subject that never got an account or a ledger row:
-	// reconciling it returns at once, after reads that add up over many such people. An
-	// account under another issuer keeps it (a conflict to report), and so does a failed
+	// Nothing is owed for an inactive subject without an account whose ledger row is finished
+	// or was never made: reconciling it returns at once, after reads that add up over many
+	// such people. An account under another issuer keeps it (a conflict to report), and so does a failed
 	// read. A reactivation is a new directory state, so the next pass returns it.
 	if len(idle) > 0 {
 		elsewhere, err := readLinkedSubjects(accounts, idle)

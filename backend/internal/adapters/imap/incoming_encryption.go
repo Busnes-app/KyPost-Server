@@ -128,7 +128,7 @@ func incomingFlags(flags []string) ([]string, error) {
 		case `\seen`, `\answered`, `\flagged`, `\draft`:
 			out = append(out, flag)
 		default:
-			if err := ValidateKeyword(flag); err != nil {
+			if err := validFlagKeyword(flag); err != nil {
 				return nil, errors.New("unsafe IMAP flag; original preserved")
 			}
 			out = append(out, flag)

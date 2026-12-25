@@ -7,6 +7,8 @@ import type { DeviceRow } from "../deviceJoin";
 const auth = vi.hoisted(() => ({ ssoSession: false }));
 vi.mock("../../../auth", () => ({ useAuth: () => auth }));
 vi.mock("../../../api/devices", () => ({ setDeviceApprover: vi.fn(), setPushApproval: vi.fn() }));
+const postJSON = vi.hoisted(() => vi.fn());
+vi.mock("../../../api/client", async (original) => ({ ...await original<typeof import("../../../api/client")>(), postJSON }));
 
 const status = { totpEnabled: true, recoveryCodesRemaining: 10, pushMfaEnabled: false, approverDevices: [] };
 const row: DeviceRow = {
@@ -67,5 +69,25 @@ describe("sign-in approval copy", () => {
   it("keeps the Sign-in tab link when the tab exists", () => {
     render(<Devices status={noTotp} deviceRows={[row]} onGoToSignIn={() => undefined} />);
     expect(screen.getByRole("button", { name: "Sign-in tab" })).toBeTruthy();
+  });
+});
+
+describe("Revoke every paired device", () => {
+  const name = "Revoke every paired device";
+  it("is offered while a signed-out phone can still be revoked, and says what happens", async () => {
+    postJSON.mockResolvedValue({ ok: true });
+    const refreshDevices = vi.fn(async () => undefined);
+    const { rerender } = render(<Devices status={status} endedDevices={1} refreshDevices={refreshDevices} />);
+    expect(screen.getByText(/1 phone was signed out .* kept its mail/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name }));
+    await waitFor(() => expect(refreshDevices).toHaveBeenCalled());
+    expect(postJSON).toHaveBeenCalledWith("/api/notifications/native/unpair", {});
+    rerender(<Devices status={status} endedDevices={0} />);
+    expect(screen.queryByRole("button", { name })).toBeNull();
+  });
+  it("needs no explanation when only paired phones are left", () => {
+    render(<Devices status={status} deviceRows={[row]} />);
+    expect(screen.getByRole("button", { name })).toBeTruthy();
+    expect(screen.queryByText(/signed out in the last/)).toBeNull();
   });
 });

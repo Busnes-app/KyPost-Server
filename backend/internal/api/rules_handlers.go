@@ -81,14 +81,14 @@ func ruleFromPayload(p rulePayload) rules.Rule {
 func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 	store, err := s.rulesFor(r)
 	if err != nil {
-		http.Error(w, "failed to open rules store", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "failed to open rules store", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	switch r.Method {
 	case http.MethodGet:
 		list, revision, err := store.Snapshot()
 		if err != nil {
-			http.Error(w, "failed to read rules", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "failed to read rules", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		out := make([]rulePayload, 0, len(list))
@@ -111,7 +111,7 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 		}
 		existing, err := store.List()
 		if err != nil {
-			http.Error(w, "failed to read rules", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "failed to read rules", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		if len(existing) >= maxRulesPerUser {
@@ -139,7 +139,7 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRuleByID(w http.ResponseWriter, r *http.Request) {
 	store, err := s.rulesFor(r)
 	if err != nil {
-		http.Error(w, "failed to open rules store", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "failed to open rules store", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -151,7 +151,7 @@ func (s *Server) handleRuleByID(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPut:
 		existing, ok, err := store.Get(id)
 		if err != nil {
-			http.Error(w, "failed to read rules", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "failed to read rules", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		if !ok {
@@ -217,7 +217,7 @@ func (s *Server) handleRulesReorder(w http.ResponseWriter, r *http.Request) {
 	}
 	store, err := s.rulesFor(r)
 	if err != nil {
-		http.Error(w, "failed to open rules store", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "failed to open rules store", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	var req struct {
@@ -248,13 +248,13 @@ func (s *Server) handleRulesReorder(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRuleSieve(w http.ResponseWriter, r *http.Request) {
 	store, err := s.rulesFor(r)
 	if err != nil {
-		http.Error(w, "failed to open rules store", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "failed to open rules store", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
 	existing, ok, err := store.Get(id)
 	if err != nil {
-		http.Error(w, "failed to read rules", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "failed to read rules", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	if !ok {
@@ -270,7 +270,7 @@ func (s *Server) handleRuleSieve(w http.ResponseWriter, r *http.Request) {
 		}
 		script, err := rules.CompileRule(existing)
 		if err != nil {
-			http.Error(w, "failed to compile rule", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "failed to compile rule", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"script": script})
@@ -356,7 +356,7 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 	}
 	store, err := s.rulesFor(r)
 	if err != nil {
-		http.Error(w, "failed to open rules store", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "failed to open rules store", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 
@@ -383,7 +383,7 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// This is the manual "run rules now" backfill, which moves and deletes
 		// real messages — it does not run against a list we could not re-read.
-		http.Error(w, "failed to read rules", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "failed to read rules", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	// rules.json predates ValidateRule and is a plain file in the user's state
@@ -494,6 +494,9 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 		if err := r.Context().Err(); err != nil {
 			result.Scanned = result.Applied + result.Failed
 			break
+		}
+		if _, notice := imapadapter.SentMailNotice(mailClient, ov.Keywords); notice {
+			continue // no rule sorts it on arrival either
 		}
 		in := input(ov)
 		content, read := bodies[ov.UID]

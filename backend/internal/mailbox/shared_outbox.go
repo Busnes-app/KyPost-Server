@@ -289,7 +289,7 @@ func (s *Store) fileCopyNoticeShared(ctx context.Context, tx pgx.Tx, master []by
 		return ErrOutbound
 	}
 	message, err := s.insertMessageShared(ctx, tx, newMessage{folder: "INBOX", raw: raw, stored: raw, digest: hashIncoming(raw),
-		headers: headers, subject: headers.Get("Subject"), at: at.Format(time.RFC3339)})
+		headers: headers, subject: headers.Get("Subject"), at: at.Format(time.RFC3339), labels: noticeLabels(0)})
 	if err != nil {
 		return err
 	}
@@ -371,19 +371,20 @@ func (s *Store) returnOutboundShared(ctx context.Context, master []byte, id stri
  WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = ANY($5)`, s.org(), s.mbx(), id, claim, ended); err != nil {
 			return err
 		}
-		insert := func(m newMessage) error {
+		insert := func(m newMessage) (int64, error) {
 			headers, at, err := rawMetadata(m.raw)
 			if err != nil {
-				return ErrOutbound
+				return 0, ErrOutbound
 			}
 			m.headers, m.subject, m.at = headers, headers.Get("Subject"), at.Format(time.RFC3339)
 			message, err := s.insertMessageShared(ctx, tx, m)
 			if err != nil {
-				return err
+				return 0, err
 			}
-			return s.changeShared(ctx, tx, message, m.folder, false)
+			return message, s.changeShared(ctx, tx, message, m.folder, false)
 		}
 		var pending *pendingBody
+		var draftID int64
 		kept := !others && len(job.Sent) > 0
 		if kept {
 			used, err := s.usageShared(ctx, tx)
@@ -400,14 +401,14 @@ func (s *Store) returnOutboundShared(ctx context.Context, master []byte, id stri
 			}
 			if !lost {
 				pending = draft.pending
-				if err := insert(newMessage{folder: "Drafts", raw: draft.raw, stored: draft.stored, pending: pending,
+				if draftID, err = insert(newMessage{folder: "Drafts", raw: draft.raw, stored: draft.stored, pending: pending,
 					isPGP: draft.sealed || pgpBody(draft.raw), digest: hashIncoming(job.Sent), draft: true}); err != nil {
 					return err
 				}
 			}
 		}
 		if raw := notice(job, ended, others, kept && !lost); raw != nil {
-			if err := insert(newMessage{folder: "INBOX", raw: raw, stored: raw, digest: hashIncoming(raw)}); err != nil {
+			if _, err := insert(newMessage{folder: "INBOX", raw: raw, stored: raw, digest: hashIncoming(raw), labels: noticeLabels(draftID)}); err != nil {
 				return err
 			}
 		}

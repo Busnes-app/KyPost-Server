@@ -1448,7 +1448,8 @@ Self-hosted servers have no such rule.
   it, else in Sent. Deliveries to others go on. While a recipient's key can't be read, that
   delivery waits and is tried again. A day after the message was queued it ends the same way,
   once the keys have been unreadable for an hour at least; the notice then says that the keys
-  couldn't be read, not that there are none. A worker without the check holds all mail of organisations.
+  couldn't be read, not that there are none. The server marks this notice, and the one that a
+  Sent copy is gone, so they show in the tab that opens first and aren't sorted. A worker without the check holds all mail of organisations.
 - **Scheduled mail** is checked when it is accepted and when it is due; if the rule refuses it
   by then, it goes back to Drafts.
 - **Unknown is not "no key":** a state that can't be read answers `503`, and nothing is sent.

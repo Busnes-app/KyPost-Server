@@ -72,15 +72,19 @@ export type NativeDeliveryMode = "push" | "pull";
  * `POST /api/notifications/pairing` on purpose: that endpoint mints a live
  * 90-second pairing token, so reading a setting from it would hand out a
  * credential every time the tab opened. Absent on older servers.
+ *
+ * `endedDevices` counts phones that only have to sign in again and are no longer
+ * listed; "unpair" still revokes them. Absent on older servers.
  */
 export async function listNativeDevices(): Promise<{
   devices: NativeDevice[];
+  endedDevices?: number;
   deliveryMode?: NativeDeliveryMode;
 }> {
   const result = await getJSON<{ devices: (Omit<NativeDevice, "enrollmentEnvelopeVersions" | "openpgp"> & {
     enrollmentEnvelopeVersions?: unknown;
     openpgp?: unknown;
-  })[]; deliveryMode?: NativeDeliveryMode }>("/api/notifications/native/devices");
+  })[]; endedDevices?: number; deliveryMode?: NativeDeliveryMode }>("/api/notifications/native/devices");
   return { ...result, devices: result.devices.map(device => ({
     ...device, openpgp: openpgpCapabilities(device.openpgp), enrollmentEnvelopeVersions: enrollmentVersions(device.enrollmentEnvelopeVersions),
   })) };
