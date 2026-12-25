@@ -99,7 +99,6 @@ version.
 
 ### Added
 
-- **A hosted receiving server says how it is.** `receiving serve --tls` answers `/livez` and `/readyz` on the loopback address of its own container, so an orchestrator can take a server that hangs, or has lost its spam scanner or database, out of service ([probes](docs/RECEIVING_SETUP.md#health)). A database failover of up to a minute takes none out.
 - **A hosted server can name the iPhone app allowed to receive its sign-in callback.** Set `KY_APPLE_APP_ID` to serve Apple's association file. Off by default.
 - **The server is ready for signing in on an iPhone (hosted only).** With `KY_APPLE_APP_ID` set, the native sign-in routes accept `platform: "ios"` and return to `/auth/ios/callback`. The iPhone appears as an iPhone in the device list and gets Apple notifications. Android and iPhone sign-in are switched on separately. The iPhone app itself does not use this yet.
 - **Pushes to Android phones name the pairing they are for.** The push data carries the phone's own opaque device ID, so the app can drop a push that arrives after the phone was paired with another account. When a long sender or subject would exceed what Firebase takes, the preview is shortened to fit.
