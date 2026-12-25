@@ -3,6 +3,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 // Records of people who are gone are finished, so the "provisioning stuck" warning names only
@@ -99,6 +102,40 @@ func TestRepairFinishesPeopleWhoAreGone(t *testing.T) {
 			a, ok, err := srv.ssoLifecycle.NativeAssignment(issuer, c.sub)
 			if err != nil || !ok || a.Status != "applied" || a.DesiredActive {
 				t.Fatalf("the record: %+v %v %v", a, ok, err)
+			}
+		})
+	}
+}
+
+// Finishing removals in a deleted organisation gives nobody a mailbox there: somebody new, whose
+// mailbox was still to be made, gets none, while in a living organisation the same pass makes it.
+func TestRepairMakesNoMailboxInADeletedOrganisation(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	for _, deleted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deleted=%v", deleted), func(t *testing.T) {
+			px := newPurgeFixture(t)
+			srv := px.srv
+			mountServerDocuments(t, srv)
+			srv.inlineProvisionRate = newKeyedLimiter(0, 0) // the mailbox is left to the worker
+			directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "late", 1, orgUser("late", orgB, true)))
+			issuer := srv.ssoStore.Load().IssuerURL
+			if _, err := srv.users.GetBySSOSubIssuer(issuer, "late"); !errors.Is(err, users.ErrNotFound) {
+				t.Fatalf("the account was already made: %v", err)
+			}
+			if deleted {
+				setOrg(t, px.db, orgB, "deleted", true, "{}")
+			}
+			err := srv.reconcileNativeSubject(t.Context(), issuer, "late")
+			_, lookup := srv.users.GetBySSOSubIssuer(issuer, "late")
+			_, reserved, aerr := srv.ssoLifecycle.NativeAssignment(issuer, "late")
+			if aerr != nil {
+				t.Fatal(aerr)
+			}
+			if deleted && (!errors.Is(err, tenancy.ErrNotServed) || !errors.Is(lookup, users.ErrNotFound) || reserved) {
+				t.Fatalf("deleted organisation: %v, account %v, address reserved %v", err, lookup, reserved)
+			}
+			if !deleted && (err != nil || lookup != nil || !reserved) {
+				t.Fatalf("living organisation: %v, account %v, address reserved %v", err, lookup, reserved)
 			}
 		})
 	}
