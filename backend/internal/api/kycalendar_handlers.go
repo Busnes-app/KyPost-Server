@@ -100,11 +100,14 @@ func refuse(status int, code, msg string) *itipRefusal {
 
 var errUnavailable = refuse(http.StatusServiceUnavailable, "unavailable", "storage unavailable; retry later")
 
-// calendarUser is the account a KyCalendar call is about. With the sending_off refusal the
-// account is valid too.
-func (s *Server) calendarUser(body []byte, issuer, sub string) (users.User, config.UserSettings, *itipRefusal) {
+// calendarPerson is whom a KyCalendar call is about.
+type calendarPerson struct{ Issuer, Sub string }
+
+// calendarUser is who's account, once it belongs to the organisation that body names. With the
+// sending_off refusal the account is valid too.
+func (s *Server) calendarUser(body []byte, who calendarPerson) (users.User, config.UserSettings, *itipRefusal) {
 	noUser := refuse(http.StatusNotFound, "no_user", "no active KyPost account for this subject")
-	u, err := s.users.GetBySSOSubIssuer(issuer, sub)
+	u, err := s.users.GetBySSOSubIssuer(who.Issuer, who.Sub)
 	switch {
 	case errors.Is(err, users.ErrNotFound) || errors.Is(err, users.ErrNativeAccountConflict):
 		return users.User{}, config.UserSettings{}, noUser
@@ -157,7 +160,7 @@ func (s *Server) sendITIP(ctx context.Context, eventID string, body []byte, seal
 		}
 	}
 
-	u, settings, f := s.calendarUser(body, req.Issuer, req.Sub)
+	u, settings, f := s.calendarUser(body, calendarPerson{req.Issuer, req.Sub})
 	if f != nil {
 		return f
 	}
