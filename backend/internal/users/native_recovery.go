@@ -73,7 +73,7 @@ func (s *Store) RepairNativeAccounts(ctx context.Context, issuer string, repairs
 				continue
 			}
 			if u.Active != repair.Active {
-				u.DeactivatedAt = ""
+				u.DeactivatedAt, u.DirectoryDeleted = "", false
 				if !repair.Active {
 					u.DeactivatedAt = now
 				}

@@ -186,14 +186,9 @@ func nativeSetupRequest(srv *Server, method, path, setupToken string, body any) 
 	return rec
 }
 
-// TestNativeStartAndExchangeFullFlow verifies the complete native Android keyring flow:
-// POST /start (storing only SHA-256(keyring_pk)) -> POST /exchange (minting durable SSO
-// device + narrow kyp_setup_... token, no cookies) -> POST /api/auth/sso/keyring-binding
-// (single-use 60s, 10/min limit) -> two-stage PGP client + PQC first write -> GET /api/pgp/bootstrap.
-func TestNativeStartAndExchangeFullFlow(t *testing.T) {
-	srv, idp, db := nativeMultiSSOServer(t)
-	// Wire a verified native mail domain so provisionMember assigns alice@example.test,
-	// letting stage 1 (POST /api/pgp/identity/pqc) validate the v6 certificate's UID.
+// hostMailDomain gives srv example.test as its verified mail domain, which idp lists too.
+func hostMailDomain(t *testing.T, srv *Server, idp *ssotest.IdP) {
+	t.Helper()
 	srv.EnableNativeMail()
 	if _, err := srv.nativeDomains.Configure(context.Background(), "example.test", idp.URL()); err != nil {
 		t.Fatal(err)
@@ -210,6 +205,17 @@ func TestNativeStartAndExchangeFullFlow(t *testing.T) {
 		return idp.Transport().RoundTrip(req)
 	}))
 	t.Cleanup(func() { sso.SetTransport(prevRT) })
+}
+
+// TestNativeStartAndExchangeFullFlow verifies the complete native Android keyring flow:
+// POST /start (storing only SHA-256(keyring_pk)) -> POST /exchange (minting durable SSO
+// device + narrow kyp_setup_... token, no cookies) -> POST /api/auth/sso/keyring-binding
+// (single-use 60s, 10/min limit) -> two-stage PGP client + PQC first write -> GET /api/pgp/bootstrap.
+func TestNativeStartAndExchangeFullFlow(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	// Wire a verified native mail domain so provisionMember assigns alice@example.test,
+	// letting stage 1 (POST /api/pgp/identity/pqc) validate the v6 certificate's UID.
+	hostMailDomain(t, srv, idp)
 	u := provisionMember(t, srv, db, "alice", orgA)
 	const address = "alice@example.test"
 	globalDB := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))

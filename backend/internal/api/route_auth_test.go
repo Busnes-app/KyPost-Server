@@ -128,6 +128,8 @@ var markerRequiresCall = map[string][]string{
 	// URL for pickup/QR, in the body for native device registration (mints the
 	// device) and native sign-on (mints a pairing token, precedes any session).
 	"withTokenAuth": {"validatePairingToken", "consumeQRToken", "decodeAndVerifyPairingToken", "verifyNativeSignOnToken", "verifySyncEvent",
+		// A KyPulse confirmation link: it calls decodeAndVerifyPairingToken.
+		"kypulseLink",
 		// The SES feedback endpoint: the SNS message signature (sesfeedback.Verifier).
 		"VerifySNS", "verifyForwardReporter", "ProcessDirectFeedback"},
 	// Inspects the session itself and answers differently when anonymous.
@@ -259,6 +261,7 @@ var authPrimitives = map[string][]string{
 	"deviceAuthFromRequest":       {"withDeviceAuth"},
 	"validatePairingToken":        {"withTokenAuth"},
 	"decodeAndVerifyPairingToken": {"withTokenAuth"},
+	"kypulseLink":                 {"withTokenAuth"},
 	"consumeQRToken":              {"withTokenAuth"},
 	"verifyNativeSignOnToken":     {"withTokenAuth"},
 }

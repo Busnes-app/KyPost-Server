@@ -408,12 +408,12 @@ func writeSessionError(w http.ResponseWriter, err error) {
 	writeUnavailable(w)
 }
 
-// writePaused is the answer to a paused person (users.User.Paused): the same code a phone
+// writePaused is the answer to a paused person (errPaused): the same code a phone
 // gets, with a sentence for people.
 func writePaused(w http.ResponseWriter) { writeJSON(w, http.StatusForbidden, pausedAnswer()) }
 
 func pausedAnswer() map[string]any {
-	return map[string]any{"code": "org_not_active", "error": brand.Name() + " is turned off for your organisation at the moment. Nothing was deleted; it works again once your administrator turns it back on."}
+	return map[string]any{"code": "org_not_active", "error": brand.Name() + " is turned off for your organisation at the moment. Nothing was deleted; it works again once your organisation is active and has it turned on."}
 }
 
 // writeUnavailable is the answer when the session or security state cannot be read: the

@@ -134,12 +134,14 @@ An answer in neither table is tried again until `expires` and counted as `unknow
 3. Without the mark, after 2 minutes, a repeat takes the row over under **the same job ID**, so the
    outbox never holds two.
 
-**A newer message replaces an older one.** If an earlier message about the same event to the same
-guest still waits and no attempt is running, KyPost ends it as `failed` with `superseded` in the
-transaction that stores the newer one. If an attempt is running, the newer one waits for its end. So
-a cancellation never overtakes its invitation.
+**A newer message replaces an older one** only if organization, person, `UID` and guest are
+all the same: anybody can use a `UID` they have seen. If such an earlier message still waits and no
+attempt is running, KyPost ends it as `failed` with `superseded` in the transaction that stores the
+newer one. If an attempt is running, the newer one waits for its end. So a cancellation never
+overtakes its invitation. Another person's message about the same `UID` to the same guest neither ends
+this one nor waits for it.
 KyPost takes the order in which messages arrive. So KyCalendar's server drops an older one that it hasn't
-handed over yet when the browser gives it a newer one about the same event for the same guest.
+handed over yet when the same person's browser gives it a newer one about the same event for the same guest.
 
 ### 3c. Limits
 
@@ -418,7 +420,9 @@ Used for keyed hashes only, with a separate label for each use:
    One that names another organizer is handed over but never recorded, so nobody can aim a person's
    answers at a third address. Without the record KyPost refuses the answer (`no_invitation`).
 2. The sender's address and domain, to count waiting parts (4c).
-3. In the main process: address and event for the limits in 3c, and to find an older message in 3b.
+3. In the main process: organization, person, address and event, to find an older message (3b) and for
+   the limits of a person and of an invitation (3c). The address alone, under a label of its own, for the
+   limits of an organization and of all senders.
 
 It lies in KyPost's secret store, never in the database or its backups. It opens nothing. KyPost reads it
 from `calendar-hash.key` (32 random bytes, base64, the same on every replica and in the receiving process)
