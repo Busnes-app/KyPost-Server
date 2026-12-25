@@ -19,6 +19,9 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
+// SetLocalReplies takes who answers hosted mail to people who are away. Startup-only.
+func (s *Server) SetLocalReplies(take func(sso.LocalArrival)) { s.localReplies = take }
+
 func (s *Server) nativeOutbound() sso.NativeOutbound {
 	out := sso.NativeOutbound{ConfigDir: s.configDir, StateRoot: s.stateDir, SecretDir: config.SecretDir(), Accounts: s.users, Domains: s.nativeDomains, Settings: s.ssoStore, Logger: s.logger, Orgs: s.orgGate(), SendLedger: s.globalStore, Install: s.installSendQuota(), Safety: s.globalStore, CellSigner: s.feedbackSigner}
 	if s.multiTenant() {
@@ -28,6 +31,7 @@ func (s *Server) nativeOutbound() sso.NativeOutbound {
 			return s.requireMemberEncryption(ctx, AuthContext{}, outboxPath, job.Deliveries)
 		}
 		out.Sealed = s.DeliverySealed
+		out.Arrived = s.localReplies
 	}
 	if s.globalStore != nil {
 		out.Feedback = s.globalStore
@@ -300,8 +304,32 @@ func (s *Server) handleNativeOutboxStatus(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"outboxId": id, "deliveries": statuses, "sentSaved": sentSaved})
 }
 
+// outboundFiles is the file rule for u as clients get it, from snap if that has it: files may go
+// to localDomains only, and while allowed is false to nobody. Absent where there is no rule:
+// external IMAP/SMTP accounts, and servers without outbound checks.
+func (s *Server) outboundFiles(ctx context.Context, u users.User, snap *meSnapshot) (map[string]any, bool) {
+	if scan, err := config.OutboundScanning(); err != nil || !scan.Enabled || u.NativeMailboxSource == "" {
+		return nil, false
+	}
+	var local []string
+	var warmup bool
+	var err error
+	if snap != nil && snap.hasFilePolicy {
+		local, warmup, err = snap.localDomains, snap.outboundWarmup, snap.filePolicyErr
+	} else {
+		local, warmup, err = sso.FilePolicy(ctx, s.nativeDomains, s.orgGate(), u.OrgID)
+	}
+	if err != nil && !s.multiTenant() {
+		return nil, false
+	}
+	if err != nil { // without a rule the client would allow files
+		local, warmup = []string{}, true
+	}
+	return map[string]any{"localDomains": local, "allowed": !warmup}, true
+}
+
 // filesRefused applies the links-only file rule to recipients the server can see.
-func (s *Server) filesRefused(recipients []string) error {
+func (s *Server) filesRefused(ctx context.Context, org string, recipients []string) error {
 	c, err := config.OutboundScanning()
 	if err != nil {
 		return outboundscan.ErrPending
@@ -309,7 +337,7 @@ func (s *Server) filesRefused(recipients []string) error {
 	if !c.Enabled {
 		return nil
 	}
-	local, warmup, err := sso.FilePolicy(s.nativeDomains)
+	local, warmup, err := sso.FilePolicy(ctx, s.nativeDomains, s.orgGate(), org)
 	if err != nil {
 		return err
 	}

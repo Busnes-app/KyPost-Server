@@ -116,7 +116,7 @@ func (s *Store) queueOutboundShared(ctx context.Context, master []byte, id strin
 func (s *Store) claimOutboundShared(ctx context.Context, master []byte, id string, sequence int, generation string) (OutboundDelivery, string, error) {
 	var delivery OutboundDelivery
 	var claim string
-	err := s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.txSettled(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		job, statuses, _, err := s.loadOutboundShared(ctx, tx, master, id)
 		if err != nil || sequence < 0 || sequence >= len(statuses) || job.RelayGeneration != generation || job.intent != nil {
 			return ErrOutbound
@@ -138,10 +138,15 @@ func (s *Store) claimOutboundShared(ctx context.Context, master []byte, id strin
 		delivery = job.Deliveries[sequence]
 		return nil
 	})
-	if err != nil {
-		return OutboundDelivery{}, "", err
-	}
-	return delivery, claim, nil
+	return delivery, claim, err
+}
+
+func (s *Store) releaseOutboundShared(ctx context.Context, id string, sequence int, claim string) error {
+	return s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET `+releaseSet+`, next_attempt = `+sharedNow+` + `+releasePause+`
+ WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = $4 AND claim = $5 AND state = 'submitting'`, s.org(), s.mbx(), id, sequence, claim)
+		return err
+	})
 }
 
 func (s *Store) completeOutboundShared(ctx context.Context, master []byte, id string, sequence int, claim string, submission error, feedbackID string) error {
@@ -401,9 +406,10 @@ func (s *Store) returnOutboundShared(ctx context.Context, master []byte, id stri
 				}
 			}
 		}
-		raw := notice(job, ended, others, kept && !lost)
-		if err := insert(newMessage{folder: "INBOX", raw: raw, stored: raw, digest: hashIncoming(raw)}); err != nil {
-			return err
+		if raw := notice(job, ended, others, kept && !lost); raw != nil {
+			if err := insert(newMessage{folder: "INBOX", raw: raw, stored: raw, digest: hashIncoming(raw)}); err != nil {
+				return err
+			}
 		}
 		if err := s.compactOutboundShared(ctx, tx, master, id); err != nil {
 			return err

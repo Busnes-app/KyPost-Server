@@ -77,6 +77,8 @@ func configStampOf(ctx context.Context, path string) configStamp {
 // credentials, checkpoint/processed state, tuning prompt, and notification
 // preferences are loaded per user.
 type Poller struct {
+	// memberKey is the hosted key lookup (SetMemberKeys).
+	memberKey       func(ctx context.Context, address string) (armored string, member bool, err error)
 	storedCopies    string       // SetStoredCopies
 	tickBegan       atomic.Int64 // UnixNano, tickLate
 	cfg             config.Config

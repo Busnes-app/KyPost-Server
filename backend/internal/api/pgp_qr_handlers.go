@@ -64,7 +64,7 @@ func (s *Server) handlePGPQRKey(w http.ResponseWriter, r *http.Request) {
 	u, err := s.users.Get(userID)
 	if err == nil {
 		if rerr := s.requireAccountRestoreReleased(u); errors.Is(rerr, sso.ErrNativeRestoreHold) {
-			http.Error(w, "Native account recovery is held; contact your administrator. Preserve the restore hold and storage.", http.StatusForbidden)
+			http.Error(w, restoringText, http.StatusForbidden)
 			return
 		} else if rerr != nil { // an unreadable marker: the token stays unused
 			writeTryLater(w)

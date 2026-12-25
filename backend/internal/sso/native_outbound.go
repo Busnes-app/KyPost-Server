@@ -14,6 +14,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -79,8 +80,11 @@ type NativeOutbound struct {
 	CheckEncryption func(context.Context, mailbox.OutboundJob) error
 	// Sealed asks the same rule again before each attempt at a stored delivery: the message
 	// may have waited since before the rule applied, or a key was replaced since. An error
-	// holds the delivery. Nil holds what ServerWritten doesn't except of an org-bound owner.
+	// holds the delivery. Nil holds every delivery of an org-bound owner.
 	Sealed func(context.Context, mailbox.OutboundDelivery) (bool, error)
+	// Arrived, if set, is told of each new message to somebody who is away, after it is stored
+	// and every lock is released. It must not wait.
+	Arrived func(LocalArrival)
 	// LocalBlocked optionally overrides the default receiving-store sender-block
 	// lookup for same-cell native-to-native local delivery.
 	LocalBlocked func(ctx context.Context, recipient NativeAssignment, orgID, from string, raw []byte) (bool, error)
@@ -500,13 +504,10 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 				}
 			}
 			delivery, token, err := box.ClaimOutbound(ctx, key, id, 0, job.RelayGeneration)
-			if err != nil {
-				return err
-			}
 			claim = nativeOutboundClaim{id: id, userID: u.ID, orgID: u.OrgID, token: token, from: job.From,
 				cellFeedback: useCellFeedback && (delivery.Local || relay.Mode == "direct" || delivery.InterCell),
 				system:       job.AutoReply || job.System, source: a.Source, dir: a.Dir(s.StateRoot), owner: a.Owner, limits: a.Limits, relay: relay, delivery: delivery, independent: job.Independent, deliveries: len(job.Deliveries)}
-			return nil
+			return err // with an error only giveBack uses claim
 		})
 	})
 	if err == nil && claimPrimary {
@@ -623,9 +624,29 @@ func (s NativeOutbound) Queue(ctx context.Context, mailboxID, id string, job mai
 func (s NativeOutbound) Send(ctx context.Context, mailboxID, id string, job mailbox.OutboundJob) (NativeOutboundResult, error) {
 	claim, err := s.queue(ctx, mailboxID, id, job, true)
 	if err != nil {
+		s.giveBack(claim)
 		return NativeOutboundResult{Queued: errors.Is(err, state.ErrExternalCellBudget)}, err
 	}
 	return s.deliver(ctx, claim)
+}
+
+// giveBack ends a claim after which nothing was sent: its authority then failed, as when a
+// failover breaks the connection holding the fences, or nobody could say whether it is stored.
+// The delivery waits for its next attempt, which checks the authority again, and this one
+// doesn't count; left alone it would never be sent.
+func (s NativeOutbound) giveBack(c nativeOutboundClaim) {
+	if c.token == "" {
+		return
+	}
+	path, owner, limits, source, id, sequence, token := filepath.Join(c.dir, "mailbox"), c.owner, c.limits, c.source, c.id, c.sequence, c.token
+	dbbackend.Owe(func(ctx context.Context) error { // it can be kept for long: without the mail and the relay's password
+		box, err := mailbox.OpenExisting(path, owner, limits, source)
+		if err != nil {
+			return err
+		}
+		defer box.Close()
+		return box.ReleaseOutbound(ctx, id, sequence, token)
+	})
 }
 
 // Submit rechecks current authority for a stored attempt, never a cached grant.
@@ -646,7 +667,7 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 	// Read before the fences below, since it takes its own; it counts only once they let the
 	// delivery go. A held, paused or stale job is theirs to decide.
 	var unsealed error
-	if s.Sealed != nil && !stored.ServerWritten() {
+	if s.Sealed != nil {
 		sealed, err := s.Sealed(ctx, stored.Deliveries[sequence])
 		noteKeys(mailboxID, id, sequence, err != nil, s.now())
 		if err != nil {
@@ -678,7 +699,7 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 		if !job.Independent && sequence > 0 && (len(statuses) == 0 || statuses[0].State != "accepted") {
 			return mailbox.ErrOutbound
 		}
-		if u.Paused || u.OrgID != "" && (s.Orgs == nil || s.Orgs.Serve(ctx, u.OrgID) != nil || s.Sealed == nil && !job.ServerWritten()) {
+		if u.Paused || u.OrgID != "" && (s.Orgs == nil || s.Orgs.Serve(ctx, u.OrgID) != nil || s.Sealed == nil) {
 			return ErrNativeOutboundHeld
 		}
 		if sequence < 0 || sequence >= len(job.Deliveries) {
@@ -728,15 +749,13 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 				}
 			}
 			delivery, token, err := box.ClaimOutbound(ctx, key, id, sequence, job.RelayGeneration)
-			if err != nil {
-				return err
-			}
 			claim = nativeOutboundClaim{id: id, userID: u.ID, orgID: u.OrgID, token: token, from: job.From, sequence: sequence,
 				cellFeedback: cellFeedback, system: job.AutoReply || job.System, source: a.Source, dir: a.Dir(s.StateRoot), owner: a.Owner, limits: a.Limits, relay: relay, delivery: delivery, independent: job.Independent, deliveries: len(job.Deliveries)}
-			return nil
+			return err // with an error only giveBack uses claim
 		})
 	})
 	if err != nil {
+		s.giveBack(claim)
 		return NativeOutboundResult{Queued: errors.Is(err, state.ErrExternalCellBudget)}, err
 	}
 	return s.deliver(ctx, claim)
@@ -1056,10 +1075,14 @@ func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id str
 		if (status.State != "queued" && status.State != "retryable") || status.NextAttempt > time.Now().Unix() {
 			continue
 		}
+		if job.AutoReply && job.ExpiresAt != 0 && job.ExpiresAt <= s.now().Unix() {
+			refused[status.Sequence] = returnedUnsealed // too late to be of use
+			continue
+		}
 		result, submitErr := s.Submit(recoverCtx, mailboxID, id, status.Sequence)
 		unread := errors.Is(submitErr, errNativeOutboundKeys)
 		overdue := unread && s.keysOverdue(ctx, mailboxID, id, status.Sequence)
-		if errors.Is(submitErr, ErrNativeOutboundUnsealed) || overdue {
+		if errors.Is(submitErr, ErrNativeOutboundUnsealed) || overdue || job.AutoReply && errors.Is(submitErr, ErrNativeOutboundStale) {
 			refused[status.Sequence] = returnedUnsealed
 			if overdue {
 				refused[status.Sequence] = returnedUnread
