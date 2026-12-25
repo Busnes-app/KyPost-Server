@@ -38,7 +38,25 @@ type calendarFixture struct {
 	pub      xwing.PublicKey
 	sub, iss string
 	n        int
+	shared   sharedCalendar
 }
+
+// sharedCalendar are the answers KyCalendar knows: the examples of docs/calendar-sealed-send-v2.md.
+type sharedCalendar struct {
+	Classes []struct {
+		Finding, Class string
+		Answer         *sharedAnswer
+	}
+	Answers struct{ Final, Again []sharedAnswer }
+	States  []struct{ State, Code string }
+}
+
+type sharedAnswer struct {
+	Status        int
+	Code, Outcome string
+}
+
+func (a sharedAnswer) String() string { return fmt.Sprint(a.Status, " ", a.Code+a.Outcome) }
 
 func newCalendarFixture(t *testing.T) *calendarFixture {
 	t.Helper()
@@ -54,7 +72,9 @@ func newCalendarFixture(t *testing.T) *calendarFixture {
 	on := true
 	check(fx.orgFixture, config.UpdateUserSettings(s.userSettingsPath(fx.a.ID), func(st *config.UserSettings) error { st.KyCalendar = &on; return nil }))
 	check(fx.orgFixture, tenancy.SetSendDomains(t.Context(), s.tenancy, []string{"example.test", "other-krotri.test"}, time.Now()))
-	return &calendarFixture{ruleFixture: fx, pub: priv.Public(), sub: fx.a.SSOSub, iss: fx.a.SSOIssuer}
+	out := &calendarFixture{ruleFixture: fx, pub: priv.Public(), sub: fx.a.SSOSub, iss: fx.a.SSOIssuer}
+	check(fx.orgFixture, json.Unmarshal(must1(os.ReadFile("../../../testdata/calendar-sealed-send-v2.json")), &out.shared))
+	return out
 }
 
 // signed posts body as KyCalendar does and returns the status, the outcome or code, and the answer.
@@ -87,9 +107,13 @@ func (fx *calendarFixture) event(method, from, to string, sequence int) string {
 
 // body seals ics for m as the organizer's browser does.
 func (fx *calendarFixture) body(m kycalendar.SealedMailV2, ics string) map[string]any {
+	return fx.bodyWith(m, ics, "")
+}
+
+func (fx *calendarFixture) bodyWith(m kycalendar.SealedMailV2, ics, record string) map[string]any {
 	fx.t.Helper()
 	var plain []byte
-	for _, f := range []string{ics, ""} {
+	for _, f := range []string{ics, record} {
 		plain = append(append(plain, byte(len(f)>>24), byte(len(f)>>16), byte(len(f)>>8), byte(len(f))), f...)
 	}
 	sealed := must1(xwing.Seal(fx.pub, []byte(kycalendar.SealedInfoV2), m.AAD(), plain))
@@ -109,6 +133,9 @@ func (fx *calendarFixture) mail(method, to string) kycalendar.SealedMailV2 {
 func (fx *calendarFixture) post(b map[string]any) (int, string) {
 	fx.t.Helper()
 	status, code, _ := fx.signed("/api/calendar/itip/sealed", kycalendar.EventSealed, fmt.Sprint("kycal-sealed-", b["message_id"]), b)
+	if got := (sharedAnswer{Status: status, Code: code}).String(); !slices.ContainsFunc(slices.Concat(fx.shared.Answers.Final, fx.shared.Answers.Again), func(a sharedAnswer) bool { return a.String() == got }) {
+		fx.t.Errorf("KyCalendar doesn't know the answer %s", got)
+	}
 	return status, code
 }
 
@@ -136,6 +163,9 @@ func (fx *calendarFixture) ask(ids ...string) []string {
 	for i, s := range out.States {
 		if s.MessageID != ids[i] {
 			fx.t.Fatalf("answered in another order: %s", rec.Body)
+		}
+		if !slices.Contains(fx.shared.States, struct{ State, Code string }{s.State, s.Code}) {
+			fx.t.Errorf("KyCalendar doesn't know the state %s %s", s.State, s.Code)
 		}
 		got = append(got, strings.TrimSpace(s.State+" "+s.Code))
 	}
@@ -175,6 +205,32 @@ func TestCalendarSendQueues(t *testing.T) {
 	}
 	if n := len(fx.texts(fx.a, "Sent")) + len(fx.texts(fx.a, "INBOX")); n != 0 || strings.Contains(fx.logs.take(), sealedMarker) {
 		t.Error("it left a trace", n)
+	}
+}
+
+// The organizer's page says whether it is the guest's first message about the event, whatever the
+// event's version is.
+func TestCalendarSendNamesAChange(t *testing.T) {
+	fx := newCalendarFixture(t)
+	for i, record := range []string{"", "changed"} {
+		m := fx.mail("REQUEST", fmt.Sprintf("guest%d@outside.test", i))
+		if status, got := fx.post(fx.bodyWith(m, fx.event("REQUEST", fx.from, m.Recipient, 3-3*i), record)); status != http.StatusAccepted || got != "queued" {
+			t.Fatal(status, got)
+		}
+		row := fx.row(m.MessageID)
+		fx.dueNow(row.Job)
+		job, _, _, err := fx.box.ReadOutbound(t.Context(), fx.key, row.Job)
+		check(fx.orgFixture, err)
+		if want := []string{"Subject: Invitation: ", "Subject: Changed: "}[i]; !strings.Contains(string(job.Deliveries[0].Raw), want) {
+			t.Errorf("no %q in\n%s", want, job.Deliveries[0].Raw)
+		}
+		if job.CalendarKind != state.CalendarNew {
+			t.Error("the word of the page counted:", job.CalendarKind)
+		}
+	}
+	m := fx.mail("CANCEL", outsider)
+	if status, got := fx.post(fx.bodyWith(m, fx.event("CANCEL", fx.from, outsider, 4), "changed")); status != 422 || got != "bad_seal" {
+		t.Error("a cancellation as a change:", status, got)
 	}
 }
 
@@ -234,16 +290,39 @@ func TestCalendarSendRefuses(t *testing.T) {
 			t.Errorf("%s: left a claim", name)
 		}
 	}
+	// Each class against each finding, as KyCalendar's tests have it.
+	classes := func(finding, address string) {
+		n := 0
+		for _, c := range fx.shared.Classes {
+			if c.Finding != finding || c.Answer == nil {
+				continue
+			}
+			n++
+			if status, got := fx.post(to(address, c.Class)); fmt.Sprint(status, " ", got) != c.Answer.String() {
+				t.Errorf("%s as %s: %d %s, want %s", finding, c.Class, status, got, c.Answer)
+			}
+		}
+		if n == 0 {
+			t.Errorf("no example for %s", finding)
+		}
+	}
+	classes("outside", outsider)
+	classes("krotri_key", b)
+	classes("krotri_no_key", hostedAddress(fx.orgFixture, fx.other.User, ""))
+	classes("own_domain_nobody", "nobody@example.test")
+	classes("other_krotri_server", "x@other-krotri.test")
 	// Without a list, or with an old one, nobody is outside.
 	good := bodyOf(nil)
 	check(fx.orgFixture, tenancy.SetSendDomains(t.Context(), fx.srv.tenancy, []string{"example.test"}, time.Now().Add(-tenancy.StaleAfter-time.Minute)))
 	if status, got := fx.post(good); status != 503 || got != "directory_unavailable" {
 		t.Error("old list:", status, got)
 	}
+	classes("list_stale", outsider)
 	must1(fx.srv.tenancy.Exec(`DELETE FROM send_domains`))
 	if status, got := fx.post(good); status != 503 || got != "directory_unavailable" {
 		t.Error("no list:", status, got)
 	}
+	classes("list_missing", outsider)
 	check(fx.orgFixture, tenancy.SetSendDomains(t.Context(), fx.srv.tenancy, []string{"example.test"}, time.Now()))
 	var paid string
 	check(fx.orgFixture, fx.srv.tenancy.QueryRow(`SELECT external_send FROM orgs WHERE id = ?`, fx.a.OrgID).Scan(&paid))
@@ -457,14 +536,14 @@ func TestCalendarSendLimits(t *testing.T) {
 	first := fx.lastJobs(t)[0]
 	fx.exec(filepath.Join(fx.srv.userStateDir(fx.a.ID), "mailbox", "mailbox.db"), mailbox.Kind, `UPDATE outbox_deliveries SET state='failed' WHERE job=?`, first)
 	job := send("REQUEST", "guest25@outside.test", "queued")
-	if job.CalendarKind != state.CalendarNew || !strings.Contains(string(job.Deliveries[0].Raw), "Subject: Invitation: ") {
+	if job.CalendarKind != state.CalendarNew {
 		t.Error("the first message:", job.CalendarKind)
 	}
 
 	// Once it has left, the next one is a change, and only new ones are charged.
 	fx.exec(filepath.Join(fx.srv.userStateDir(fx.a.ID), "mailbox", "mailbox.db"), mailbox.Kind, `UPDATE outbox_deliveries SET state='accepted'`)
 	before := charged()
-	if job = send("REQUEST", "guest25@outside.test", "queued"); job.CalendarKind != state.CalendarChange || strings.Contains(string(job.Deliveries[0].Raw), "Subject: Invitation: ") {
+	if job = send("REQUEST", "guest25@outside.test", "queued"); job.CalendarKind != state.CalendarChange {
 		t.Error("a change:", job.CalendarKind)
 	}
 	if job = send("CANCEL", "guest25@outside.test", "queued"); job.CalendarKind != state.CalendarCancel || charged() != before {

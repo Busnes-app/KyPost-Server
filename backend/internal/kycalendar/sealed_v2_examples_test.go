@@ -53,9 +53,11 @@ type sealedV2 struct {
 	Answers struct{ Final, Again []struct{ Code string } }
 	Objects []struct {
 		Name    string
+		Method  string
 		Lines   []string
 		Changes []struct{ Name, Find, Put, Answer string }
 	}
+	Mails       []struct{ Name, Object, Record, Answer string }
 	Invitations []struct {
 		Name, Method, Proof, From, Organizer string
 		Recorded                             bool
@@ -230,12 +232,12 @@ func TestOpenV2(t *testing.T) {
 			want = crlf(o.Lines)
 		}
 	}
-	if got, err := keys.OpenV2(m, with.Sealed, now); err != nil || string(got) != want {
-		t.Fatal(string(got), err)
+	if got, changed, err := keys.OpenV2(m, with.Sealed, now); err != nil || changed || string(got) != want {
+		t.Fatal(string(got), changed, err)
 	}
 	other := m
 	other.Class = ClassKrotri
-	if _, err := keys.OpenV2(other, with.Sealed, now); !errors.Is(err, ErrSealed) {
+	if _, _, err := keys.OpenV2(other, with.Sealed, now); !errors.Is(err, ErrSealed) {
 		t.Fatal("opens as the other class", err)
 	}
 	if _, err := keys.Open(m.SealedMail, with.Sealed, now); !errors.Is(err, ErrSealed) {
@@ -247,8 +249,26 @@ func TestOpenV2(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := keys.OpenV2(m, sealed, now); !errors.Is(err, ErrSealed) {
+		if _, _, err := keys.OpenV2(m, sealed, now); !errors.Is(err, ErrSealed) {
 			t.Error(name, err)
+		}
+	}
+	methods := map[string]string{}
+	for _, o := range ex.Objects {
+		methods[o.Name] = o.Method
+	}
+	if len(ex.Mails) == 0 {
+		t.Error("no mails")
+	}
+	for _, x := range ex.Mails { // the record says whether it is a change
+		m := m
+		m.Method = methods[x.Object]
+		sealed, err := xwing.Seal(priv.Public(), []byte(SealedInfoV2), m.AAD(), bindV2(want, x.Record))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, changed, err := keys.OpenV2(m, sealed, now); errors.Is(err, ErrSealed) != (x.Answer == "bad_seal") || changed != (err == nil && x.Record == "changed") {
+			t.Error(x.Name, changed, err)
 		}
 	}
 	for _, bad := range []func(*SealedMailV2){func(m *SealedMailV2) { m.Version = 1 }, func(m *SealedMailV2) { m.Version = 3 }, func(m *SealedMailV2) { m.Class = "" }, func(m *SealedMailV2) { m.Class = "inside" }, func(m *SealedMailV2) { m.MessageID = "x" }} {
