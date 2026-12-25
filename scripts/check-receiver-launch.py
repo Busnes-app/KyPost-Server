@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory(prefix="kypost-launch-refusal-") as directory:
     mx = {"KYPOST_RECEIVING_REMOTE": str(root / "remote.json"), "KYPOST_NATIVE_MAIL": "false", "KYPOST_NATIVE_RECEIVING": "false"}
     cases += [({**mx, "KYPOST_TENANCY": "single"}, "an MX host needs"), ({**mx, "KYPOST_TENANCY": "multi", "KYPOST_NATIVE_RECEIVER": "false"}, "an MX host needs")]
     # A hosted MX needs its pinned hash (KYPOST_MADDY_SHA256), well formed and matching;
-    # every other install refuses the variable and keeps the built-in 0.9.5 hash.
+    # every other install refuses the variable and keeps the built-in 0.9.8 (and transitional 0.9.5) hash.
     hosted = {**mx, "KYPOST_TENANCY": "multi"}
     good = hashlib.sha256(engine.read_bytes()).hexdigest()
     cases += [(hosted, "a hosted MX needs KYPOST_MADDY_SHA256")]
@@ -41,7 +41,39 @@ with tempfile.TemporaryDirectory(prefix="kypost-launch-refusal-") as directory:
         result = subprocess.run(["/bin/sh", str(launcher)], env={**environment, **overrides}, capture_output=True, text=True, timeout=5)
         assert result.returncode != 0 and reason in result.stderr, (reason, result.stdout, result.stderr)
         assert not list(config.iterdir()), "refused launcher wrote configuration"
-print("ok: partial flags, wrong hash, symlink and writable engine refuse before configuration")
+
+    # Self-hosted transition: accepts qualified (0.9.8) silently, accepts qualified_legacy (0.9.5)
+    # with an upgrade warning, and rejects any other binary. Hosted ignores qualified_legacy.
+    bin_dir = root / "selfhost-bin"
+    bin_dir.mkdir()
+    helper = bin_dir / "kypost-server"
+    helper.write_text("#!/bin/sh\necho 'rendered-selfhost'\n")
+    helper.chmod(0o555)
+    eng_new = root / "eng-098"
+    eng_new.write_text("#!/bin/sh\necho ran-098\n")
+    eng_new.chmod(0o555)
+    eng_old = root / "eng-095"
+    eng_old.write_text("#!/bin/sh\necho ran-095\n")
+    eng_old.chmod(0o555)
+    h_new = hashlib.sha256(eng_new.read_bytes()).hexdigest()
+    h_old = hashlib.sha256(eng_old.read_bytes()).hexdigest()
+    ltext = launcher.read_text()
+    old_q = [line for line in ltext.splitlines() if line.startswith("qualified=")][0]
+    old_ql = [line for line in ltext.splitlines() if line.startswith("qualified_legacy=")][0]
+    sh_copy = root / "selfhost-launcher.sh"
+    sh_copy.write_text(ltext.replace(old_q, f"qualified={h_new}", 1).replace(old_ql, f"qualified_legacy={h_old}", 1))
+    sh_env = {**environment, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    r_new = subprocess.run(["/bin/sh", str(sh_copy)], env={**sh_env, "KYPOST_RECEIVER_BINARY": str(eng_new)}, capture_output=True, text=True, timeout=5)
+    assert r_new.returncode == 0 and "ran-098" in r_new.stdout and "transitional Maddy 0.9.5" not in r_new.stderr, (r_new.stdout, r_new.stderr)
+    r_old = subprocess.run(["/bin/sh", str(sh_copy)], env={**sh_env, "KYPOST_RECEIVER_BINARY": str(eng_old)}, capture_output=True, text=True, timeout=5)
+    assert r_old.returncode == 0 and "ran-095" in r_old.stdout and "transitional Maddy 0.9.5" in r_old.stderr, (r_old.stdout, r_old.stderr)
+    r_hosted_legacy = subprocess.run(
+        ["/bin/sh", str(sh_copy)],
+        env={**sh_env, **hosted, "KYPOST_RECEIVER_BINARY": str(eng_old), "KYPOST_MADDY_SHA256": h_new},
+        capture_output=True, text=True, timeout=5,
+    )
+    assert r_hosted_legacy.returncode != 0 and "engine hash differs from KYPOST_MADDY_SHA256" in r_hosted_legacy.stderr, (r_hosted_legacy.stdout, r_hosted_legacy.stderr)
+print("ok: partial flags, wrong hash, symlink and writable engine refuse before configuration; self-hosted accepts transitional 0.9.5 with warning")
 
 # The MX loop, on a copy of the launcher whose engine hash and tick are the only changes:
 # a changed profile restarts the engine, an unchanged or failed fetch does not, a dead

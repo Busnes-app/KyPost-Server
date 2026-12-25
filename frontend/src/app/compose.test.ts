@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
+import cases from "../../../testdata/files-in-text.json";
 import {
   FILES_WARMUP,
   MAX_ATTACHMENT_BYTES,
+  filesInText,
   outboundFilesRefusal,
   mailSendErrorMessage,
   externalSendRefusal,
@@ -231,5 +233,15 @@ describe("outboundFilesRefusal", () => {
   it("names outside recipients, and refuses everyone in warm-up", () => {
     expect(outboundFilesRefusal(rule, ["ann@krotri.test", "bob@outside.test"], 1)).toMatch(/\(bob@outside.test\)/);
     expect(outboundFilesRefusal({ ...rule, allowed: false }, ["ann@krotri.test"], 1)).toBe(FILES_WARMUP);
+  });
+});
+
+describe("filesInText", () => {
+  it.each(Object.entries(cases.files))("finds: %s", (_, html) => { expect(filesInText(html)).toBe(1); });
+  it.each(Object.entries(cases.none))("leaves alone: %s", (_, html) => { expect(filesInText(html)).toBe(0); });
+  it("counts each one, and is quick with a large picture", () => {
+    const picture = `<img src="data:image/png;base64,${"A".repeat(5_000_000)}">`;
+    expect(filesInText(picture + "<p>x</p>" + picture)).toBe(2);
+    expect(filesInText("<a".repeat(500_000))).toBe(0);
   });
 });
