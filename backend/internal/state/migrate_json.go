@@ -150,9 +150,9 @@ func importStateFile(tx *sql.Tx, sf stateFile) error {
 			return err
 		}
 		if _, err := tx.Exec(
-			`INSERT INTO notifications(endpoint, auth, p256dh, user_agent, updated_at, seq)
-			 VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(endpoint) DO NOTHING`,
-			n.Endpoint, sealed, n.P256DH, n.UserAgent, n.UpdatedAt, i); err != nil {
+			`INSERT INTO notifications(endpoint, auth, p256dh, updated_at, seq)
+			 VALUES(?, ?, ?, ?, ?) ON CONFLICT(endpoint) DO NOTHING`,
+			n.Endpoint, sealed, n.P256DH, n.UpdatedAt, i); err != nil {
 			return err
 		}
 	}
@@ -162,7 +162,7 @@ func importStateFile(tx *sql.Tx, sf stateFile) error {
 		if err != nil {
 			return err
 		}
-		d.Auth = plain
+		d.Auth, d.UserAgent = plain, "" // no longer kept (purgeUserAgents)
 		if err := insertDevice(tx, dbScope, d, i); err != nil {
 			return err
 		}

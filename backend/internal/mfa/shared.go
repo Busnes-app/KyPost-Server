@@ -61,19 +61,22 @@ func (s *Store) putRow(ch Challenge) error {
 	return s.rows.PutChallenge(ctx, rowKey(ch.ID), ch.UserID, encodeRow(stored), ch.ExpiresAt.UnixMilli())
 }
 
-// loadRow reads id's live challenge and its stored bytes. A store error reads as missing:
-// the caller fails closed.
-func (s *Store) loadRow(ctx context.Context, id string) (Challenge, []byte, bool) {
+// loadRow reads id's live challenge and its stored bytes, or says that there is none
+// (ErrChallengeNotFound) or that the store did not answer (ErrUnavailable).
+func (s *Store) loadRow(ctx context.Context, id string) (Challenge, []byte, error) {
 	data, ok, err := s.rows.Challenge(ctx, rowKey(id))
-	if err != nil || !ok {
-		return Challenge{}, nil, false
+	if err != nil {
+		return Challenge{}, nil, ErrUnavailable
+	}
+	if !ok {
+		return Challenge{}, nil, ErrChallengeNotFound
 	}
 	var ch Challenge
 	if json.Unmarshal(data, &ch) != nil || time.Now().After(ch.ExpiresAt) {
-		return Challenge{}, nil, false
+		return Challenge{}, nil, ErrChallengeNotFound
 	}
 	ch.ID = id
-	return ch, data, true
+	return ch, data, nil
 }
 
 // errDropRow asks mutateRow to delete the row instead of rewriting it, then return the
@@ -89,21 +92,25 @@ func (s *Store) mutateRow(id string, change func(*Challenge) error) error {
 	ctx, cancel := rowContext()
 	defer cancel()
 	for range casTries {
-		ch, old, ok := s.loadRow(ctx, id)
-		if !ok {
-			return ErrChallengeNotFound
+		ch, old, err := s.loadRow(ctx, id)
+		if err != nil {
+			return err
 		}
-		err := change(&ch)
+		err = change(&ch)
 		var drop errDropRow
 		switch {
 		case errors.As(err, &drop):
-			if took, terr := s.rows.TakeChallenge(ctx, rowKey(id), old); terr == nil && took {
+			if took, terr := s.rows.TakeChallenge(ctx, rowKey(id), old); terr != nil {
+				return ErrUnavailable
+			} else if took {
 				return drop.err
 			}
 		case err != nil:
 			return err
 		default:
-			if swapped, serr := s.rows.SwapChallenge(ctx, rowKey(id), old, encodeRow(ch)); serr == nil && swapped {
+			if swapped, serr := s.rows.SwapChallenge(ctx, rowKey(id), old, encodeRow(ch)); serr != nil {
+				return ErrUnavailable
+			} else if swapped {
 				return nil
 			}
 		}
@@ -114,14 +121,16 @@ func (s *Store) mutateRow(id string, change func(*Challenge) error) error {
 func (s *Store) consumePushRow(id, secret string) (string, error) {
 	ctx, cancel := rowContext()
 	defer cancel()
-	ch, old, ok := s.loadRow(ctx, id)
-	if !ok {
-		return "", ErrChallengeNotFound
+	ch, old, err := s.loadRow(ctx, id)
+	if err != nil {
+		return "", err
 	}
 	if _, err := pushApproval(ch, secretDigest(secret)); err != nil {
 		return "", err
 	}
-	if took, err := s.rows.TakeChallenge(ctx, rowKey(id), old); err != nil || !took {
+	if took, err := s.rows.TakeChallenge(ctx, rowKey(id), old); err != nil {
+		return "", ErrUnavailable
+	} else if !took {
 		return "", ErrChallengeNotFound
 	}
 	return ch.UserID, nil
