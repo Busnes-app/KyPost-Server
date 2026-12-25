@@ -179,7 +179,8 @@ func (s *Server) encryptionSetupFromSettings(u users.User, canSetUp bool, settin
 // token) is checked on every request and cannot read mail around it.
 func (s *Server) refuseUntilEncryptionSetup(w http.ResponseWriter, r *http.Request, ac AuthContext) bool {
 	browser := ac.SessionCSRFToken != ""
-	if browser && !ac.KeySetupGate {
+	// An export-only session can't finish setup, and hands out only what is stored already.
+	if browser && (!ac.KeySetupGate || ac.ExportOnly) {
 		return false
 	}
 	u, err := s.users.Get(ac.UserID)

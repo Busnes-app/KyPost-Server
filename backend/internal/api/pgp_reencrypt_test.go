@@ -344,6 +344,19 @@ func TestPGPArchiveReencryptEndToEndAndSecurityProperties(t *testing.T) {
 	if rawW.Code != http.StatusOK {
 		t.Fatalf("raw fetch: got %d (%s)", rawW.Code, rawW.Body.String())
 	}
+	// On hold since the request was let in: the message stays here.
+	if _, err := s.users.SetPaused(u.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	heldR := httptest.NewRequest("GET", fmt.Sprintf("/api/mail/pgp-reencrypt/raw?folder=INBOX&messageId=%d", inboxV4ID), nil)
+	held := httptest.NewRecorder()
+	s.handlePGPReencryptRaw(held, heldR.WithContext(withAuthContext(heldR.Context(), AuthContext{UserID: u.ID})))
+	if held.Code != http.StatusForbidden || !strings.Contains(held.Body.String(), "org_not_active") {
+		t.Errorf("raw fetch once on hold: %d %s", held.Code, held.Body)
+	}
+	if _, err := s.users.SetPaused(u.ID, false); err != nil {
+		t.Fatal(err)
+	}
 	var rawResp pgpReencryptRawResponse
 	if err := json.Unmarshal(rawW.Body.Bytes(), &rawResp); err != nil {
 		t.Fatal(err)
