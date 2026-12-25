@@ -475,7 +475,7 @@ func (s *Store) supersedeOutboundShared(ctx context.Context, tx pgx.Tx, master [
 	return nil
 }
 
-func (s *Store) expireOutboundShared(ctx context.Context, master []byte, id string, now time.Time) (done bool, err error) {
+func (s *Store) expireOutboundShared(ctx context.Context, master []byte, id string, now time.Time) (end string, done bool, err error) {
 	err = s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
 		var exists bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.outbox WHERE org_id = $1 AND mailbox_id = $2 AND id = $3)`,
@@ -487,6 +487,7 @@ func (s *Store) expireOutboundShared(ctx context.Context, master []byte, id stri
 		if err != nil {
 			return err
 		}
+		end = deliveryEnd(statuses)
 		if job.intent != nil {
 			done = true
 			return nil
@@ -511,7 +512,7 @@ func (s *Store) expireOutboundShared(ctx context.Context, master []byte, id stri
 		done = err == nil && job.intent != nil
 		return err
 	})
-	return done, err
+	return end, done, err
 }
 
 // sharedPendingOutbound is pendingOutboundSQL on the shared layout.

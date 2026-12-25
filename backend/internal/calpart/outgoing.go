@@ -36,6 +36,7 @@ var (
 	formStamp    = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}Z$`)
 	formTime     = regexp.MustCompile(`^[0-9]{8}(T[0-9]{6}Z?)?$`)
 	formTimes    = regexp.MustCompile(`^[0-9]{8}(T[0-9]{6}Z?(/([0-9]{8}T[0-9]{6}Z?|P[0-9WDTHMS]+))?)?(,[0-9]{8}(T[0-9]{6}Z?(/([0-9]{8}T[0-9]{6}Z?|P[0-9WDTHMS]+))?)?)*$`)
+	formDates    = regexp.MustCompile(`^[0-9]{8}(T[0-9]{6}Z?)?(,[0-9]{8}(T[0-9]{6}Z?)?)*$`)
 	formLocal    = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}$`)
 	formDuration = regexp.MustCompile(`^P([0-9]{1,4}W|[0-9]{1,5}D(T([0-9]{1,5}H)?([0-9]{1,5}M)?([0-9]{1,5}S)?)?|T([0-9]{1,5}H)?([0-9]{1,5}M)?([0-9]{1,5}S)?)$`)
 	formRepeat   = regexp.MustCompile(`^FREQ=[A-Z]+(;[A-Z]+=[A-Z0-9,+-]+)*$`)
@@ -55,13 +56,13 @@ var (
 		"DTEND":    {0, 1, timeParams, formTime}, "DURATION": {0, 1, nil, formDuration}, "TRANSP": {0, 1, nil, formTransp},
 		"SUMMARY": {0, 1, nil, nil}, "LOCATION": {0, 1, nil, nil}, "DESCRIPTION": {0, 1, nil, nil}, "URL": {0, 1, nil, nil},
 		"CONFERENCE": {0, 1, []string{"VALUE"}, nil}, "RRULE": {0, 1, nil, formRepeat},
-		"RDATE": {0, many, timeParams, formTimes}, "EXDATE": {0, many, timeParams, formTimes}, "RECURRENCE-ID": {0, 1, timeParams, formTime}}
+		"RDATE": {0, many, timeParams, formTimes}, "EXDATE": {0, many, timeParams, formDates}, "RECURRENCE-ID": {0, 1, timeParams, formTime}}
 	outCancel = with(outRequest, map[string]rule{"STATUS": {1, 1, nil, formEnded}}, "TRANSP", "LOCATION", "DESCRIPTION", "URL", "CONFERENCE")
 	outReply  = with(outRequest, map[string]rule{"SEQUENCE": {0, 1, nil, formNumber}, "DTSTART": {0, 1, timeParams, formTime}, "COMMENT": {0, 1, nil, nil}},
 		"STATUS", "TRANSP", "LOCATION", "DESCRIPTION", "URL", "CONFERENCE", "RRULE", "RDATE", "EXDATE")
 	outZone = map[string]rule{"TZID": {1, 1, nil, formAny}}
 	outRule = map[string]rule{"DTSTART": {1, 1, nil, formLocal}, "TZOFFSETFROM": {1, 1, nil, formOffset}, "TZOFFSETTO": {1, 1, nil, formOffset},
-		"RRULE": {0, 1, nil, formRepeat}, "RDATE": {0, many, nil, formTimes}}
+		"RRULE": {0, 1, nil, formRepeat}, "RDATE": {0, many, nil, formDates}}
 )
 
 func with(base, change map[string]rule, without ...string) map[string]rule {
@@ -197,8 +198,13 @@ func (c *component) obeys(rules map[string]rule) bool {
 }
 
 // timesOK checks that the times' parameters fit their values and that each says where its clock
-// stands, and adds the zones they name. Only the date an answer is for is taken as it came.
+// stands, that an end is of the start's kind and that a length is one, and adds the zones they name.
+// Only the date an answer is for is taken as it came.
 func (c *component) timesOK(named map[string]bool, method string) bool {
+	if c.has("DURATION") && !lengthOK(c.first("DURATION").value) ||
+		c.has("DTEND") && (!c.has("DTSTART") || strings.Contains(c.first("DTEND").value, "T") != strings.Contains(c.first("DTSTART").value, "T")) {
+		return false
+	}
 	for _, p := range c.props {
 		if !slices.Contains([]string{"DTSTART", "DTEND", "RECURRENCE-ID", "RDATE", "EXDATE"}, p.name) {
 			continue
@@ -221,18 +227,32 @@ func (c *component) timesOK(named map[string]bool, method string) bool {
 			if kind != want && (want != "DATE-TIME" || p.has("VALUE")) || zone != "" && (want == "DATE" || strings.Contains(v, "Z")) {
 				return false
 			}
+			start, end, period := strings.Cut(v, "/")
 			if want != "DATE" && zone == "" && (p.name != "RECURRENCE-ID" || method != "REPLY") {
-				start, end, period := strings.Cut(v, "/")
 				if !strings.HasSuffix(start, "Z") || period && !strings.HasPrefix(end, "P") && !strings.HasSuffix(end, "Z") {
 					return false
 				}
 			}
-			if _, ok := readMoment(v[:min(len(v), strings.IndexByte(v+"/", '/'))], zone); !ok {
+			if _, ok := readMoment(start, zone); !ok {
 				return false
+			}
+			if period && strings.HasPrefix(end, "P") {
+				if !lengthOK(end) {
+					return false
+				}
+			} else if period {
+				if _, ok := readMoment(end, zone); !ok {
+					return false
+				}
 			}
 		}
 	}
 	return true
+}
+
+// lengthOK reports whether v is a length of time that isn't zero.
+func lengthOK(v string) bool {
+	return formDuration.MatchString(v) && !strings.HasSuffix(v, "T") && strings.ContainsAny(v, "123456789")
 }
 
 func (c *component) has(name string) bool {

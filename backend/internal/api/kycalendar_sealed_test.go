@@ -257,7 +257,7 @@ func TestITIPSealedSMTPFailureReleasesClaim(t *testing.T) {
 	if rec := postSealed(t, f.srv, good); rec.Code != http.StatusServiceUnavailable || answerCode(rec) != "smtp_failed" {
 		t.Fatalf("relay down: %d %s", rec.Code, rec.Body)
 	}
-	if _, fresh, err := f.srv.globalStore.ClaimSealedSend(context.Background(), state.SealedSend{MessageID: "BBBBBBBBBBBBBBBBBBBBBB", UserID: "u", Job: "probe", ExpiresAt: 1}); err != nil || !fresh {
+	if _, fresh, err := f.srv.globalStore.ClaimSealedSend(context.Background(), state.SealedSend{MessageID: state.KyCalendarClaim(f.userID, "BBBBBBBBBBBBBBBBBBBBBB"), UserID: f.userID, Job: "probe", ExpiresAt: 1}); err != nil || !fresh {
 		t.Fatal("a send that never went out kept its message ID", fresh, err)
 	}
 }

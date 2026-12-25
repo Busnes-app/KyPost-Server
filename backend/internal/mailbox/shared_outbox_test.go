@@ -150,17 +150,17 @@ func TestSharedOutboxRetryQuarantineAndExpiry(t *testing.T) {
 	if err := s.QuarantineOutbound(ctx, id, 0); err != nil {
 		t.Fatal(err)
 	}
-	if done, err := s.ExpireOutbound(ctx, master, id, time.Now()); err == nil || done {
+	if _, done, err := s.ExpireOutbound(ctx, master, id, time.Now()); err == nil || done {
 		t.Fatalf("expired early: %v, %v", done, err)
 	}
-	if done, err := s.ExpireOutbound(ctx, master, id, time.Unix(job.ExpiresAt, 0)); err != nil || !done {
+	if _, done, err := s.ExpireOutbound(ctx, master, id, time.Unix(job.ExpiresAt, 0)); err != nil || !done {
 		t.Fatalf("expiry = %v, %v", done, err)
 	}
 	_, statuses, _, err = s.ReadOutbound(ctx, master, id)
 	if err != nil || statuses[0].State != "failed" {
 		t.Fatalf("after expiry: %+v, %v", statuses, err)
 	}
-	if done, err := s.ExpireOutbound(ctx, master, "1f1de1d1-7362-461f-99c5-af09dca468d5", time.Now()); err != nil || !done {
+	if _, done, err := s.ExpireOutbound(ctx, master, "1f1de1d1-7362-461f-99c5-af09dca468d5", time.Now()); err != nil || !done {
 		t.Fatalf("expiring a missing job = %v, %v", done, err)
 	}
 	usageMatches(t, e, "mbxA")

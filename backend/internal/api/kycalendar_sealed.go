@@ -284,7 +284,7 @@ func (s *Server) sweepSealedSends(ctx context.Context, now time.Time) {
 				continue
 			}
 		} else if !done {
-			done, err = s.nativeOutbound().Expire(ctx, row.Mailbox, row.Job, now)
+			_, done, err = s.nativeOutbound().Expire(ctx, row.Mailbox, row.Job, now)
 			if err != nil {
 				s.logger.Error("kycalendar sealed job not expired yet", "correlation_id", row.Job)
 			}

@@ -1195,54 +1195,56 @@ func (s *Store) QuarantineOutbound(ctx context.Context, id string, sequence int)
 // held, quarantined or uncertain. A delivery still submitting is left to its claim until
 // submittingGrace after expiry; the submission's own deadline is the expiry. done is true
 // once the job is compacted or never existed. Jobs without ExpiresAt, or with a Sent copy,
-// are never touched.
-func (s *Store) ExpireOutbound(ctx context.Context, master []byte, id string, now time.Time) (done bool, err error) {
+// are never touched. end is how the first delivery had ended before this, read in the same
+// transaction: accepted, failed, uncertain (also a submission that never ended), or "" when it
+// never went out.
+func (s *Store) ExpireOutbound(ctx context.Context, master []byte, id string, now time.Time) (end string, done bool, err error) {
 	if !outboundID(id) {
-		return false, ErrOutbound
+		return "", false, ErrOutbound
 	}
 	if s.shared != nil {
 		return s.expireOutboundShared(ctx, master, id, now)
 	}
 	release, err := s.clearOutboundIdle()
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	defer release()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	var exists bool
 	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?)", id).Scan(&exists); err != nil || !exists {
-		return err == nil, err
+		return "", err == nil, err
 	}
 	job, statuses, _, err := s.readOutbound(ctx, tx, master, id)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	if job.intent != nil {
-		return true, nil
+		return deliveryEnd(statuses), true, nil
 	}
 	ending, wait, err := expiryEnding(job, statuses, now)
 	if err != nil || wait {
-		return false, err
+		return "", false, err
 	}
 	// A failed delivery carries a claim and an attempt (readOutbound); one never tried gets a
 	// fresh claim that no submission holds.
 	claim, err := fsutil.NewUUIDv4()
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	if _, err = tx.ExecContext(ctx, "UPDATE outbox_deliveries SET state='failed',next_attempt=0,attempts=CASE WHEN attempts=0 THEN 1 ELSE attempts END,claim=CASE WHEN claim='' THEN ? ELSE claim END WHERE job=? AND state IN ("+ending+")", claim, id); err != nil {
-		return false, err
+		return "", false, err
 	}
 	s.compactOutbound(ctx, tx, master, id)
 	if err = tx.Commit(); err != nil {
-		return false, err
+		return "", false, err
 	}
 	job, _, _, err = s.ReadOutbound(ctx, master, id)
-	return err == nil && job.intent != nil, err
+	return deliveryEnd(statuses), err == nil && job.intent != nil, err
 }
 
 // HasOutbound reports whether job id is stored, finished or not.
@@ -1288,6 +1290,20 @@ func (s *Store) supersedeOutbound(ctx context.Context, tx *sql.Tx, master []byte
 
 // ErrOutboundBusy: an older job that the new one supersedes is being sent right now.
 var ErrOutboundBusy = errors.New("an older message is being sent")
+
+// deliveryEnd is how the first of statuses ended, "" when it never went out.
+func deliveryEnd(statuses []OutboundStatus) string {
+	if len(statuses) == 0 {
+		return ""
+	}
+	switch st := statuses[0].State; st {
+	case "accepted", "failed", "uncertain":
+		return st
+	case "submitting":
+		return "uncertain"
+	}
+	return ""
+}
 
 func submitting(statuses []OutboundStatus) bool {
 	return slices.ContainsFunc(statuses, func(st OutboundStatus) bool { return st.State == "submitting" })

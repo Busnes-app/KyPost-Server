@@ -1028,12 +1028,12 @@ func (s NativeOutbound) FileSent(ctx context.Context, mailboxID, id string) erro
 	return err
 }
 
-// Expire ends and compacts an expired job (mailbox.Store.ExpireOutbound); done reports the
-// job is compacted or gone.
-func (s NativeOutbound) Expire(ctx context.Context, mailboxID, id string, now time.Time) (bool, error) {
+// Expire ends and compacts an expired job and says how it had ended (mailbox.Store.ExpireOutbound);
+// done reports the job is compacted or gone.
+func (s NativeOutbound) Expire(ctx context.Context, mailboxID, id string, now time.Time) (end string, done bool, err error) {
 	box, key, err := s.openStorage(mailboxID)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	defer box.Close()
 	return box.ExpireOutbound(ctx, key, id, now)
@@ -1143,6 +1143,9 @@ func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id str
 		result, submitErr := s.Submit(recoverCtx, mailboxID, id, status.Sequence)
 		unread := errors.Is(submitErr, errNativeOutboundKeys)
 		if job.Calendar != "" && endsDelivery(submitErr) {
+			if job.ExpiresAt <= s.now().Unix() {
+				continue // expired meanwhile: the sweeper's, as above
+			}
 			// The reason first: once the delivery has ended, nobody could tell it.
 			if err := s.SendLedger.NoteSealedSendEnd(ctx, id, CalendarEnd(job.Calendar, submitErr)); err != nil {
 				return refused, err
