@@ -462,7 +462,7 @@ afterwards ([rollback](NATIVE_RESTORE_RELEASE.md#rollback)).
 
 A run covers up to 10,000 people, in signed parts of 1,000. It has four hours from the challenge
 to the release (`run.expiresAt`; `run.secondsLeft` counts down). With 10,000 people, plan for
-about an hour and a half; 2,000 take a few minutes. Measured with 1,050 people on one test
+about two hours; 2,000 take a few minutes. Measured with 1,050 people on one test
 machine: `fence-restored-database` 22 seconds, one repair between 40 seconds and a bit over two minutes. When the time is over the run ends, the hold
 stays and nothing has been opened: start a new run.
 
@@ -505,7 +505,9 @@ Before you start, have ready:
   The resync needs an administrator's session at KyIdentity, but no confirmation.
 
 `GET /api/admin/native-recovery/status` shows at any time where the run stands
-([what it says](#reading-release-status)). "The status" below means this answer.
+([what it says](#reading-release-status)). "The status" below means this answer. It reads every
+mailbox, which takes about a minute with thousands of people: ask only every few minutes, and let
+the proxy in front of KyPost wait two minutes for it.
 
 **KyIdentity's signed answers.** Steps 3 and 6 need them. At KyIdentity, a global administrator opens
 Suite sync › ⋯ at this server's connection › **Sign for a recovery**, pastes one request, checks
