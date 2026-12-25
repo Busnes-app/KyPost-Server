@@ -171,7 +171,7 @@ UPDATE notifications SET user_agent = '' WHERE user_agent <> '';`
 const Kind = "state"
 
 func init() {
-	dbbackend.Register(dbbackend.Kind{Name: Kind, File: "state.db", DDL: pgSchema, CreateSQLite: createSQLite})
+	dbbackend.Register(dbbackend.Kind{Name: Kind, File: "state.db", DDL: pgSchema, CreateSQLite: createSQLite, AfterImport: purgeUserAgents})
 }
 
 // createSQLite creates or brings up to date the SQLite state database at path, as an
