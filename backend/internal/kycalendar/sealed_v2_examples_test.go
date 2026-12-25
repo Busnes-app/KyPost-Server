@@ -62,7 +62,13 @@ type sealedV2 struct {
 		Name, Proof, From, Account string
 		InvitedBy                  string `json:"invited_by"`
 		Attendees                  []string
-		Marks                      bool
+		Sequence                   int
+		DTStamp, Arrived           string
+		Held                       struct {
+			Sequence int
+			DTStamp  string
+		}
+		Marks bool
 	}
 	Skeletons []struct {
 		Name     string
@@ -158,7 +164,9 @@ func TestSealedV2Examples(t *testing.T) {
 
 	for _, c := range ex.Cancellations {
 		own := slices.ContainsFunc(c.Attendees, func(a string) bool { return strings.EqualFold(a, "mailto:"+c.Account) })
-		if c.Marks != (own && c.Proof != "provider" && c.From == c.InvitedBy) {
+		stamp := min(c.DTStamp, c.Arrived)
+		older := c.Sequence < c.Held.Sequence || c.Sequence == c.Held.Sequence && stamp < c.Held.DTStamp
+		if c.Marks != (own && c.Proof != "provider" && c.From == c.InvitedBy && !older) {
 			t.Errorf("%s: marks is wrong", c.Name)
 		}
 	}

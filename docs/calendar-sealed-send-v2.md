@@ -133,6 +133,8 @@ An answer in neither table is tried again until `expires` and counted as `unknow
 guest still waits and no attempt is running, KyPost ends it as `failed` with `superseded` in the
 transaction that stores the newer one. If an attempt is running, the newer one waits for its end. So
 a cancellation never overtakes its invitation.
+KyPost takes the order in which messages arrive. So KyCalendar's server drops an older one that it hasn't
+handed over yet when the browser gives it a newer one about the same event for the same guest.
 
 ### 3c. Limits
 
@@ -460,11 +462,19 @@ Event type `kycalendar.itip.states`, a fresh event ID each time.
 **An invitation** is shown as "not confirmed", blocks no time, and never replaces an event from a
 signed invitation without a question.
 
-**A cancellation** marks an event only with `proof` `sender` or `sender_partly`, only if the
-invitation came from the same organizer address by mail, and only if one of its `ATTENDEE`s is the
-account's own address: somebody who was removed gets a cancellation too, and could pass it on, signed
-as it is. Any other is shown as "not confirmed" beside the event, which stays. It never deletes. If the
-calendar never had the event, it is still shown, with its time and without a title.
+**A change or a cancellation** touches an event that is already there only if all of this holds:
+
+1. `proof` is `sender` or `sender_partly`.
+2. The invitation came from the same organizer address by mail.
+3. One of its `ATTENDEE`s is the account's own address. Somebody else's mail, passed on, is still signed
+   as it was.
+4. It isn't older than the newest message about this event that counted: `SEQUENCE` first (none is 0),
+   then `DTSTAMP`, capped at the arrival as above. An old cancellation that arrives again never ends a
+   meeting that was set up anew since.
+
+An older one is shown as history, any other as "not confirmed" beside the event, which stays as it is. A
+cancellation marks the event and never deletes it. If the calendar never had the event, a cancellation
+is still shown, with its time and without a title.
 
 **Inbox entries that came by mail end after 90 days**, filed or not.
 
@@ -483,7 +493,7 @@ keys in it are test keys.
 | `answers`, `inbound_answers`, `states` | Every row of 3b, 4b and 7 |
 | `skeletons` | Mail parts and the exact skeleton cut from them |
 | `invitations` | Which arrived ones are recorded (4.6) |
-| `cancellations` | Which arrived ones mark the event (8) |
+| `cancellations` | Which arrived ones mark the event (8). `held` is the newest message that counted |
 
 Each side's tests go through the parts it builds. Added with the step that builds them: the text of
 every mail (3d), and signed test mails for 4.2b (eleven signatures with the valid one last, `l=`, a
