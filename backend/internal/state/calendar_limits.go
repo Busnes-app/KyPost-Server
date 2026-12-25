@@ -16,7 +16,8 @@ import (
 //
 // A new invitation, and a cancellation nobody expects any more, count when they are stored, so
 // that a list of guests can't pass together. A change counts when it has left: one that a newer
-// one replaced was never seen by the guest. What ends without leaving is taken back.
+// one replaced was never seen by the guest. What ends without leaving is taken back. A cancellation
+// that goes out in place of an invitation that hasn't left takes over its count.
 
 const (
 	calendarNewPerPerson        = 25
@@ -118,14 +119,16 @@ func (s *Store) CountCalendarSend(ctx context.Context, c CalendarCount, now time
 		return errors.Join(within(calendarNewPerOrg, ErrInviteLimit, `kind IN ('new', 'late') AND org = ?`, c.Org),
 			within(calendarNewPerOrgAddress, ErrInviteLimit, `kind IN ('new', 'late') AND org = ? AND address = ?`, c.Org, c.Address))
 	}
-	counted := false
+	counted := ""
 	switch {
 	case c.Method == "REPLY":
 		kind = CalendarAnswer
 	case c.Method == "CANCEL" && open:
-		kind = CalendarCancel
+		if kind = CalendarCancel; !left {
+			counted = CalendarNew // it may be the first the guest gets
+		}
 	case c.Method == "CANCEL":
-		kind, counted = CalendarLate, true
+		kind, counted = CalendarLate, CalendarLate
 		err = errors.Join(aNew(), within(calendarLatePerPerson, ErrInviteLimit, `kind = 'late' AND user_id = ?`, c.UserID),
 			within(calendarLatePerAddress, ErrInviteLimit, `kind = 'late' AND user_id = ? AND address = ?`, c.UserID, c.Address))
 	case open && left:
@@ -134,9 +137,9 @@ func (s *Store) CountCalendarSend(ctx context.Context, c CalendarCount, now time
 			err = ErrTooManyChanges
 		}
 	case open: // it replaces the first one, which hasn't left and is counted
-		kind, counted = CalendarNew, true
+		kind, counted = CalendarNew, CalendarNew
 	default:
-		kind, counted = CalendarNew, true
+		kind, counted = CalendarNew, CalendarNew
 		for _, check := range []func() error{
 			func() error { return atOnce(calendarOpenPerPerson, `user_id = ?`, c.UserID) },
 			func() error {
@@ -155,9 +158,9 @@ func (s *Store) CountCalendarSend(ctx context.Context, c CalendarCount, now time
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", wait, err
 	}
-	if counted {
+	if counted != "" {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO calendar_invite_counts (id, kind, event, user_id, org, address, at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			c.MessageID, kind, c.Event, c.UserID, c.Org, c.Address, now.Unix()); err != nil {
+			c.MessageID, counted, c.Event, c.UserID, c.Org, c.Address, now.Unix()); err != nil {
 			return "", 0, err
 		}
 	}
@@ -205,12 +208,16 @@ func settleCalendarCount(ctx context.Context, tx *sql.Tx, messageID string, left
  (SELECT 1 FROM calendar_sealed_sends s WHERE s.user_id = ? AND s.event = ? AND s.state = '' AND s.message_id <> ?)`, event, user, event, messageID)
 	case kind == CalendarNew:
 		run(`UPDATE calendar_open_invites SET reached = 1 WHERE event = ?`, event)
+		// It keeps its count, so a cancellation that came meanwhile is free.
+		run(`DELETE FROM calendar_invite_counts WHERE id IN (SELECT message_id FROM calendar_sealed_sends WHERE user_id = ? AND event = ? AND kind = 'cancel')`, user, event)
 	case kind == CalendarChange:
 		run(`UPDATE calendar_open_invites SET changes = changes + 1 WHERE event = ?`, event)
 		run(`INSERT INTO calendar_invite_counts (id, kind, event, user_id, org, address, at)
  SELECT ?, 'change', event, user_id, org, address, CAST(? AS BIGINT) FROM calendar_open_invites WHERE event = ? ON CONFLICT (id) DO NOTHING`, messageID, now.Unix(), event)
 	case kind == CalendarCancel && handedOver:
 		run(`DELETE FROM calendar_open_invites WHERE event = ?`, event)
+	case kind == CalendarCancel:
+		run(`UPDATE calendar_open_invites SET reached = 1 WHERE event = ?`, event)
 	}
 	return err
 }

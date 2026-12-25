@@ -170,6 +170,67 @@ func TestCalendarChangesOfAnInvitation(t *testing.T) {
 	l.want(CalendarAnswer, nil)(send("REPLY"))
 }
 
+// A cancellation that goes out in place of an invitation that hasn't left takes over its count, and
+// is free as soon as the invitation turns out to have left. It is never refused.
+func TestCalendarCancelInPlaceOfAnInvitation(t *testing.T) {
+	l := newLimits(t)
+	left := func(want int) {
+		t.Helper()
+		if n, err := l.CalendarInvitesLeft(t.Context(), "u", "o", l.at); err != nil || n != want {
+			t.Fatal(n, err, "want", want)
+		}
+	}
+	both := func(event, address string) (invitation, cancellation string) {
+		t.Helper()
+		l.want(CalendarNew, nil)(l.send("u", "o", event, address, "REQUEST"))
+		invitation = l.ids[event]
+		l.want(CalendarCancel, nil)(l.send("u", "o", event, address, "CANCEL"))
+		return invitation, l.ids[event]
+	}
+	end := func(id, state, code string) {
+		t.Helper()
+		if err := l.EndCalendarSend(t.Context(), id, state, code, l.at); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	invitation, cancellation := both("neither", "a") // left
+	end(invitation, "failed", "superseded")
+	end(cancellation, "failed", "expired")
+	left(25)
+	invitation, cancellation = both("invitation", "a")
+	end(invitation, "handed_over", "")
+	left(24)
+	end(cancellation, "handed_over", "")
+	left(24)
+	invitation, cancellation = both("unknown", "a")
+	end(invitation, "failed", "superseded")
+	end(cancellation, "failed", "uncertain")
+	left(23)
+	l.want(CalendarChange, nil)(l.send("u", "o", "unknown", "a", "REQUEST")) // the guest may know of it
+	for i := range 23 {
+		invitation, cancellation = both(fmt.Sprint("e", i), fmt.Sprint("a", i))
+		end(invitation, "failed", "superseded")
+		end(cancellation, "handed_over", "")
+		left(22 - i)
+	}
+	l.want("", ErrInviteLimit)(l.send("u", "o", "over", "b", "REQUEST"))
+
+	// The same for one address across all senders, also with the limit reached in between.
+	for i := range 20 {
+		user, event := fmt.Sprint("v", i), fmt.Sprint("f", i)
+		l.want(CalendarNew, nil)(l.send(user, user, event, "c", "REQUEST"))
+		if i == 19 {
+			l.want("", ErrAddressLimit)(l.send("w", "w", "g", "c", "REQUEST"))
+		}
+		invitation = l.ids[event]
+		l.want(CalendarCancel, nil)(l.send(user, user, event, "c", "CANCEL"))
+		end(invitation, "failed", "superseded")
+		l.end(event, "handed_over", "")
+	}
+	l.want("", ErrAddressLimit)(l.send("w", "w", "g", "c", "REQUEST"))
+}
+
 func (l *limits) prolong(event string) {
 	if _, err := l.db.Exec(`UPDATE calendar_open_invites SET repeats = 1`); err != nil {
 		l.t.Fatal(err)
