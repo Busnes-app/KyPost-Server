@@ -12,6 +12,7 @@ import (
 	"time"
 
 	openpgparmor "github.com/ProtonMail/go-crypto/openpgp/armor"
+	pgperrors "github.com/ProtonMail/go-crypto/openpgp/errors"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
 	"github.com/ProtonMail/gopenpgp/v3/armor"
 	"github.com/ProtonMail/gopenpgp/v3/crypto"
@@ -26,6 +27,10 @@ import (
 // errPassphraseRequired is matched by pgpEngineWasm.ts, which shows the
 // same prompt as the openpgp.js path.
 var errPassphraseRequired = errors.New("passphrase required")
+
+// errNoMessageKey is matched by pgpEngineWasm.ts: the message is encrypted, and none of the
+// account's keys is among those it is encrypted to.
+var errNoMessageKey = errors.New("no key for this message")
 
 type userID struct{ Name, Email string }
 
@@ -369,6 +374,9 @@ func decrypt(message []byte, decryptionKeys, verificationKeys [][]byte, maxBytes
 	defer h.ClearPrivateParams()
 	res, err := h.Decrypt(message, crypto.Auto)
 	if err != nil {
+		if errors.Is(err, pgperrors.ErrKeyIncorrect) {
+			return nil, nil, errNoMessageKey
+		}
 		return nil, nil, err
 	}
 	data := res.Bytes()
