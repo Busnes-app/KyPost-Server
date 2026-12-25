@@ -3,6 +3,7 @@ package processor
 import (
 	"bytes"
 	"context"
+	"maps"
 	"net"
 	"net/mail"
 	"path/filepath"
@@ -185,7 +186,7 @@ func (p *Poller) replyToLocal(ctx context.Context, a sso.LocalArrival, domains *
 		skip("masked_recipient")
 		return
 	}
-	if _, shared, err := g.MailBlockOwner(ctx, a.Owner.Issuer, a.Owner.Subject, a.Owner.Mailbox); err != nil || shared {
+	if _, shared, err := g.MailBlockOwners()(ctx, a.Owner.Issuer, a.Owner.Subject, a.Owner.Mailbox); err != nil || shared {
 		skip("shared_mailbox")
 		return
 	}
@@ -209,8 +210,9 @@ func (p *Poller) replyToLocal(ctx context.Context, a sso.LocalArrival, domains *
 		headers: map[int]map[string][]string{0: parsed.Header}}
 	// Mail an app encrypted shows no Message-ID. The delivery's own number is as good to answer
 	// each message once, and no sender chooses it.
-	parsed.Header["Message-Id"] = []string{"<" + a.ID + "@outbox.local>"}
-	orig, reason := oooEligible(parsed.Header, p.ownAddresses(uc, a.Account))
+	header := maps.Clone(parsed.Header) // the rules see the real one
+	header["Message-Id"] = []string{"<" + a.ID + "@outbox.local>"}
+	orig, reason := oooEligible(header, p.ownAddresses(uc, a.Account))
 	o := parsed.Overview
 	msg := imapadapter.Message{ID: "local", Subject: o.Subject, Sender: o.Sender, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, PGPEncrypted: parsed.Content.PGPEncrypted}
 	if !msg.PGPEncrypted {

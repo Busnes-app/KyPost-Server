@@ -35,27 +35,28 @@ type EvalInput struct {
 	Headers map[string][]string
 	// Encrypted mail shows a placeholder subject, no body and few headers. Conditions on what
 	// is inside are unevaluable: judged by what is outside, "not" would match all such mail.
+	// The same goes for a message that could not be read.
 	Encrypted bool
-	// BodyUnread makes body conditions unevaluable: Body is empty because nobody read it.
-	BodyUnread bool
 }
 
 // hidden reports whether the message can't show what c, no group, asks for.
 func (input EvalInput) hidden(c Condition) bool {
 	switch strings.ToLower(strings.TrimSpace(c.Field)) {
-	case "body":
-		return input.Encrypted || input.BodyUnread
-	case "subject":
+	case "body", "subject":
 		return input.Encrypted
+	case "bcc":
+		return input.Encrypted && input.BCC == ""
 	case "header":
 		name := textproto.CanonicalMIMEHeaderKey(strings.TrimSpace(c.Header))
 		switch {
 		case input.Headers == nil:
 			return true
-		case !input.Encrypted || pgpmail.OuterHeader(name):
+		case !input.Encrypted:
 			return false
-		case name == "Subject" || name == "Content-Type":
-			return true
+		case name == "Subject" || name == "Mime-Version" || strings.HasPrefix(name, "Content-") || strings.HasPrefix(name, "X-Kypost-"):
+			return true // the envelope's own, not the sender's
+		case pgpmail.OuterHeader(name) && name != "Bcc":
+			return false
 		}
 		return len(input.Headers[name]) == 0 // the sealed original may have it
 	}
@@ -72,6 +73,8 @@ type Outcome struct {
 	Matched []string
 	Applied []Action
 	Stopped bool
+	// Unjudged reports a rule in scope that could be neither matched nor ruled out.
+	Unjudged bool
 }
 
 // ActionResult is the per-action outcome of ApplyOutcome, for callers that
@@ -132,7 +135,9 @@ func Evaluate(ctx context.Context, input EvalInput, activeRules []Rule) Outcome 
 		if !folderInScope(r.Scope, input.Folder) {
 			continue
 		}
-		if matched, known := matchGroup(ctx, r.Match, input); !matched || !known {
+		matched, known := matchGroup(ctx, r.Match, input)
+		outcome.Unjudged = outcome.Unjudged || !known
+		if !matched {
 			continue
 		}
 		outcome.Matched = append(outcome.Matched, r.Name)

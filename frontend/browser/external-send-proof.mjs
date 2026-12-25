@@ -24,11 +24,20 @@ try {
       const compose = page.getByRole('dialog', { name: 'New message' });
       await expect(compose).toBeVisible();
       await compose.getByRole('combobox').first().fill('outside@external.test');
-      await compose.getByRole('combobox').first().press('Enter');
+      await compose.getByRole('combobox').first().press(',');
       await compose.getByPlaceholder('Subject', { exact: true }).fill('Retained payment draft');
       await compose.locator('.ql-editor').fill('Synthetic unsent body, retained after refusal.');
-      const answer = page.waitForResponse(response => response.url().endsWith('/api/mail/send') && response.request().method() === 'POST');
+      await expect(compose.getByText('Readable copy for: outside@external.test.')).toBeVisible();
+      // Signing asks again who has a key; until that answer the note still standing says nothing.
+      const signedLookup = page.waitForResponse(response => response.url().endsWith('/api/pgp/recipients/check') && response.request().postDataJSON().sign === true);
+      await compose.getByRole('checkbox', { name: 'Sign', exact: true }).check();
+      await signedLookup;
+      await expect(compose.getByText('Readable copy for: outside@external.test.')).toBeVisible();
+      const answer = page.waitForResponse(response => response.url().endsWith('/api/mail/send-pgp') && response.request().method() === 'POST');
       await compose.getByRole('button', { name: 'Send', exact: true }).click();
+      const unlock = page.getByRole('dialog', { name: 'Unlock your PGP key' });
+      await unlock.locator('input[type=password]').fill(input.Password);
+      await unlock.getByRole('button', { name: 'Unlock', exact: true }).click();
       const response = await answer;
       expect(response.status()).toBe(403);
       const reply = await response.json();

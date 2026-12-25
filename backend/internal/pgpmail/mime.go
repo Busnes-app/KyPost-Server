@@ -91,7 +91,8 @@ func writeEnvelopeHeaders(w io.Writer, envelope textproto.MIMEHeader) {
 // for the outer subject of pickup notifications so the real subject never
 // travels in cleartext. It comes from the build's ky-ui brand profile (Ky's
 // "[Encrypted] Email Sent by KyPost", also the pre-rename subject, or the hosted
-// build's Krotri one), and nothing here compares against any, so all read the same.
+// build's Krotri one). Nothing decides by comparing against it, so all read the same; "Run
+// rules now" only counts by it.
 var OuterPlaceholderSubject = brand.EncryptedMailSubject()
 
 // protectContent wraps an inner MIME content part (a Content-Type header line
