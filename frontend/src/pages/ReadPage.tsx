@@ -26,7 +26,7 @@ import { PgpUnlockDialog } from "../components/PgpUnlockDialog";
 import { apiURL, downloadFile, getBytes, getJSON, mailboxHeaders, postJSON, selectedMailboxId, toErrorMessage } from "../api/client";
 import { usePagination } from "../hooks/usePagination";
 import { mailboxName, useMailboxes } from "../app/mailboxes";
-import { standardMailboxKind } from "../app/mailboxKind";
+import { standardMailboxKind, standardMailboxPath } from "../app/mailboxKind";
 import type { DraftComposePayload } from "../app/types";
 import { PageTabs } from "../components/PageTabs";
 import { ArchiveIcon, ArrowLeftIcon, CheckIcon, ClockIcon, FlagIcon, CloseIcon, ImageIcon, PaperclipIcon, PlusIcon, PrintIcon, RefreshIcon, SearchIcon, TrashIcon, WarningIcon } from "./read/icons";
@@ -236,6 +236,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   const [sortKey, setSortKey] = useState<SortKey>("time");
   const [sortDirection, setSortDirection] = useState<SortDirection>("desc");
   const [lastLoadedAt, setLastLoadedAt] = useState<Date | null>(null);
+  // The folder the listed mail was loaded from; null before the first load.
+  const [loadedFolder, setLoadedFolder] = useState<string | null>(null);
   // Re-renders every 30s so relative times (row times, the refresh tooltip) stay current.
   const [, setClockTick] = useState(0);
   const [swipeRows, setSwipeRows] = useState<Record<string, SwipeRowState>>({});
@@ -573,6 +575,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       );
       if (loadId !== loadIdRef.current) return;
       setLastLoadedAt(new Date());
+      setLoadedFolder(mailbox);
       cursorRef.current = data.cursor ?? cursorRef.current;
       const nextTabs = data.tabs ?? [];
       setTabs(nextTabs);
@@ -694,6 +697,15 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
 
   const openLinkedEmail = useEffectEvent(openEmailDetails);
 
+  // Opens Drafts, and there the message a notice is about. If it is gone, Drafts stays open.
+  function openReturnedDraft(messageId: string) {
+    setSearchParams({
+      mailbox: standardMailboxPath(folders, "drafts", "Drafts"),
+      ...(box ? { box } : {}),
+      message: messageId
+    });
+  }
+
   // Deep-link support: a push notification click lands here with
   // ?message=<id>&tab=<label> (see maybeSendPushNotification on the
   // backend). Find that email once its tab has loaded and open it, instead
@@ -702,6 +714,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     const targetMessageId = searchParams.get("message");
     if (!targetMessageId) return;
     const targetTab = searchParams.get("tab") || "";
+    // This folder's first load has not landed yet: keep the target until it does.
+    if (loadedFolder !== mailbox && !error) return;
 
     const candidateTabs = targetTab && byTab[targetTab] ? [targetTab] : tabs;
     let match: InboxEmail | undefined;
@@ -719,9 +733,6 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         setActiveTab(matchTab);
       }
       void openLinkedEmail(match);
-    } else if (!lastLoadedAt && !error) {
-      // The first load has not landed yet: keep the target until it does.
-      return;
     }
 
     setSearchParams(
@@ -733,7 +744,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       },
       { replace: true }
     );
-  }, [byTab, tabs, searchParams, isInboxMailbox, setSearchParams, lastLoadedAt, error]);
+  }, [byTab, tabs, searchParams, isInboxMailbox, setSearchParams, loadedFolder, mailbox, error]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -2356,6 +2367,13 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                   <strong>This message looks like it is impersonating {APP_NAME}.</strong> Treat anything it asks you to
                   open or confirm as untrusted, and check the sender before acting. {APP_NAME} will never ask you to confirm
                   a pairing request by email — never approve one you did not start yourself, on this device.
+                </p>
+              ) : null}
+              {selected.returnedDraft && onOpenDraft ? (
+                <p style={{ margin: "0 0 12px" }}>
+                  <button type="button" onClick={() => openReturnedDraft(selected.returnedDraft ?? "")}>
+                    Open the draft
+                  </button>
                 </p>
               ) : null}
               {(() => {

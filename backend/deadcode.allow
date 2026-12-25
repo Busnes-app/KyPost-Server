@@ -10,6 +10,7 @@
 # cutover makes reachable.
 
 # Lowers Argon2id cost for test suites; panics outside a test binary.
+github.com/Busnes-app/kypost-server/backend/internal/state.FenceSlotsForTest
 github.com/Busnes-app/kypost-server/backend/internal/users.SetHashParamsForTest
 github.com/Busnes-app/kypost-server/backend/internal/users.HashParams
 
@@ -46,6 +47,7 @@ github.com/Busnes-app/kypost-server/backend/internal/mailmsg.SetRelayTransportFo
 # read the catalog, drop one database, and skip by backend. They reach
 # dbbackend's unexported selection; the mutating ones panic outside a test binary.
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.CutCommitForTest
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.OweEveryForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.LockTimeoutForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.LoseCommitForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect.MarkFreshForTest
@@ -147,3 +149,4 @@ github.com/Busnes-app/kypost-server/backend/internal/api.Server.backfillThreadsS
 github.com/Busnes-app/kypost-server/backend/internal/api.Server.withSharedMailbox
 github.com/Busnes-app/kypost-server/backend/internal/api.mailboxPassShared
 github.com/Busnes-app/kypost-server/backend/internal/mailbox.ThreadBackfillDueShared
+github.com/Busnes-app/kypost-server/backend/internal/mailbox.PrepareAccount

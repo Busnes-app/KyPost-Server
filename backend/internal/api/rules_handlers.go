@@ -5,9 +5,11 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/rules"
 )
 
@@ -79,14 +81,14 @@ func ruleFromPayload(p rulePayload) rules.Rule {
 func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 	store, err := s.rulesFor(r)
 	if err != nil {
-		http.Error(w, "failed to open rules store", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "failed to open rules store", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	switch r.Method {
 	case http.MethodGet:
 		list, revision, err := store.Snapshot()
 		if err != nil {
-			http.Error(w, "failed to read rules", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "failed to read rules", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		out := make([]rulePayload, 0, len(list))
@@ -109,7 +111,7 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 		}
 		existing, err := store.List()
 		if err != nil {
-			http.Error(w, "failed to read rules", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "failed to read rules", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		if len(existing) >= maxRulesPerUser {
@@ -137,7 +139,7 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRuleByID(w http.ResponseWriter, r *http.Request) {
 	store, err := s.rulesFor(r)
 	if err != nil {
-		http.Error(w, "failed to open rules store", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "failed to open rules store", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -149,7 +151,7 @@ func (s *Server) handleRuleByID(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPut:
 		existing, ok, err := store.Get(id)
 		if err != nil {
-			http.Error(w, "failed to read rules", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "failed to read rules", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		if !ok {
@@ -215,7 +217,7 @@ func (s *Server) handleRulesReorder(w http.ResponseWriter, r *http.Request) {
 	}
 	store, err := s.rulesFor(r)
 	if err != nil {
-		http.Error(w, "failed to open rules store", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "failed to open rules store", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	var req struct {
@@ -246,13 +248,13 @@ func (s *Server) handleRulesReorder(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRuleSieve(w http.ResponseWriter, r *http.Request) {
 	store, err := s.rulesFor(r)
 	if err != nil {
-		http.Error(w, "failed to open rules store", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "failed to open rules store", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
 	existing, ok, err := store.Get(id)
 	if err != nil {
-		http.Error(w, "failed to read rules", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "failed to read rules", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	if !ok {
@@ -268,7 +270,7 @@ func (s *Server) handleRuleSieve(w http.ResponseWriter, r *http.Request) {
 		}
 		script, err := rules.CompileRule(existing)
 		if err != nil {
-			http.Error(w, "failed to compile rule", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "failed to compile rule", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"script": script})
@@ -322,6 +324,10 @@ type rulesRunResult struct {
 	Applied     int `json:"applied"`
 	Failed      int `json:"failed"`
 	ArrivalOnly int `json:"arrivalOnly,omitempty"`
+	// Unjudged counts messages a rule could not be judged on, because they are encrypted or
+	// can't be read. A message that no rule would have matched either way is not read, and is
+	// counted only when its subject shows that KyPost encrypted it.
+	Unjudged int `json:"unjudged,omitempty"`
 }
 
 // handleRulesRun is the manual "run rules now" backfill: it lists the
@@ -329,7 +335,8 @@ type rulesRunResult struct {
 // checkpoint/processed-state machinery — a deliberate re-apply regardless
 // of AI-processed status), evaluates every enabled rule against each, and
 // applies matched actions. Bodies are fetched only when at least one
-// enabled rule has a body-field condition.
+// enabled rule has a body-field condition, or for the messages where it makes
+// a difference whether they are encrypted.
 func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -349,7 +356,7 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 	}
 	store, err := s.rulesFor(r)
 	if err != nil {
-		http.Error(w, "failed to open rules store", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "failed to open rules store", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 
@@ -376,7 +383,7 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// This is the manual "run rules now" backfill, which moves and deletes
 		// real messages — it does not run against a list we could not re-read.
-		http.Error(w, "failed to read rules", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "failed to read rules", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	// rules.json predates ValidateRule and is a plain file in the user's state
@@ -394,34 +401,13 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		activeRules = append(activeRules, rl)
-		if conditionsUseBody(rl.Match) {
-			needsBody = true
-		}
+		needsBody = needsBody || conditionsUseBody(rl.Match)
 	}
 
 	overviews, err := mailClient.ListOverviews(r.Context(), mailbox, limit)
 	if err != nil {
 		http.Error(w, "failed to list messages", http.StatusBadGateway)
 		return
-	}
-
-	var bodies map[int]imapadapter.MessageContent
-	if needsBody && len(overviews) > 0 {
-		uids := make([]int, 0, len(overviews))
-		for _, ov := range overviews {
-			uids = append(uids, ov.UID)
-		}
-		bodies, err = mailClient.GetMessageBodies(r.Context(), mailbox, uids)
-		if err != nil {
-			http.Error(w, "failed to fetch message bodies", http.StatusBadGateway)
-			return
-		}
-		for _, c := range bodies {
-			if c.Unavailable && !c.Lost { // a rule must not judge a body nobody read
-				http.Error(w, "failed to fetch message bodies", http.StatusBadGateway)
-				return
-			}
-		}
 	}
 
 	var headerLines map[int][]string
@@ -439,6 +425,63 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 		headersFetched = true
 	}
 
+	input := func(ov imapadapter.Overview) rules.EvalInput {
+		in := rules.EvalInput{
+			UID:       ov.UID,
+			MessageID: ov.MessageID,
+			From:      ov.Sender,
+			To:        ov.SentTo,
+			CC:        ov.CC,
+			BCC:       ov.BCC,
+			Subject:   ov.Subject,
+			Keywords:  ov.Keywords,
+			Folder:    mailbox,
+		}
+		// A UID missing from the result was not fetched (oversized, or past
+		// the byte budget): nil Headers keeps its header conditions unevaluable
+		// instead of letting "NOT exists" match mail nobody read.
+		if lines, ok := headerLines[ov.UID]; headersFetched && ok {
+			in.Headers = imapadapter.HeaderMap(lines)
+		}
+		return in
+	}
+
+	// The list doesn't say which messages are encrypted. Each is judged as a readable and as an
+	// encrypted one, and only those where that differs are read, in one call and before
+	// anything is applied. A rule about the body needs them all.
+	// ponytail: what doesn't fit into that call's byte limit stays unjudged; read in batches
+	// if that turns out to matter.
+	var uids []int
+	for _, ov := range overviews {
+		if r.Context().Err() != nil {
+			break // the reading below fails, or the run stops at its first message
+		}
+		if !needsBody {
+			in := input(ov)
+			readable := rules.Evaluate(r.Context(), in, activeRules)
+			in.Encrypted = true
+			encrypted := rules.Evaluate(r.Context(), in, activeRules)
+			if slices.Equal(readable.Matched, encrypted.Matched) && slices.Equal(readable.Applied, encrypted.Applied) {
+				continue
+			}
+		}
+		uids = append(uids, ov.UID)
+	}
+	var bodies map[int]imapadapter.MessageContent
+	if len(uids) > 0 {
+		bodies, err = mailClient.GetMessageBodies(r.Context(), mailbox, uids)
+		if err != nil {
+			http.Error(w, "failed to fetch message bodies", http.StatusBadGateway)
+			return
+		}
+		for _, c := range bodies {
+			if c.Unavailable && !c.Lost { // a rule must not judge a body nobody read
+				http.Error(w, "failed to fetch message bodies", http.StatusBadGateway)
+				return
+			}
+		}
+	}
+
 	result := rulesRunResult{Scanned: len(overviews)}
 	for _, ov := range overviews {
 		// Stop when the caller is gone. Rule evaluation is unbounded CPU the
@@ -452,32 +495,19 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 			result.Scanned = result.Applied + result.Failed
 			break
 		}
-		if bodies[ov.UID].Lost { // nothing to judge, and waiting would stop every later run
-			continue
+		if _, notice := imapadapter.SentMailNotice(mailClient, ov.Keywords); notice {
+			continue // no rule sorts it on arrival either
 		}
-		body := ""
-		if bodies != nil {
-			body = bodies[ov.UID].Body
+		in := input(ov)
+		content, read := bodies[ov.UID]
+		in.Body = content.Body
+		// Only what was read is judged by its content. For what nobody asked to read, both
+		// answers were the same.
+		in.Encrypted = !read || content.Lost || content.TooLarge || content.ParseError || content.PGPEncrypted || content.PGPEncryptedPayload != ""
+		outcome := rules.Evaluate(r.Context(), in, activeRules)
+		if outcome.Unjudged && (slices.Contains(uids, ov.UID) || ov.Subject == pgpmail.OuterPlaceholderSubject) {
+			result.Unjudged++
 		}
-		input := rules.EvalInput{
-			UID:       ov.UID,
-			MessageID: ov.MessageID,
-			From:      ov.Sender,
-			To:        ov.SentTo,
-			CC:        ov.CC,
-			BCC:       ov.BCC,
-			Subject:   ov.Subject,
-			Body:      body,
-			Keywords:  ov.Keywords,
-			Folder:    mailbox,
-		}
-		// A UID missing from the result was not fetched (oversized, or past
-		// the byte budget): nil Headers keeps its header conditions unevaluable
-		// instead of letting "NOT exists" match mail nobody read.
-		if lines, ok := headerLines[ov.UID]; headersFetched && ok {
-			input.Headers = imapadapter.HeaderMap(lines)
-		}
-		outcome := rules.Evaluate(r.Context(), input, activeRules)
 		if len(outcome.Matched) == 0 {
 			continue
 		}
@@ -490,7 +520,7 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
-		actionResults := rules.ApplyOutcome(r.Context(), mailClient, mailbox, input, outcome)
+		actionResults := rules.ApplyOutcome(r.Context(), mailClient, mailbox, in, outcome)
 		failed, ranLocal := false, false
 		for _, ar := range actionResults {
 			ranLocal = ranLocal || ar.Action.Type != "stop" && ar.Action.Type != "redirect"
@@ -510,19 +540,13 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 }
 
 // conditionsUseBody reports whether g (or any nested Condition.Group)
-// contains a body-field condition, so handleRulesRun can skip the body
-// fetch entirely when no active rule needs it.
+// contains a body-field condition, so handleRulesRun reads every message only
+// when an active rule needs it.
 func conditionsUseBody(g rules.MatchGroup) bool {
-	for _, c := range g.Conditions {
+	return slices.ContainsFunc(g.Conditions, func(c rules.Condition) bool {
 		if c.Group != nil {
-			if conditionsUseBody(*c.Group) {
-				return true
-			}
-			continue
+			return conditionsUseBody(*c.Group)
 		}
-		if strings.EqualFold(c.Field, "body") {
-			return true
-		}
-	}
-	return false
+		return strings.EqualFold(strings.TrimSpace(c.Field), "body")
+	})
 }

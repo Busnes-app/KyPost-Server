@@ -79,7 +79,7 @@ func TestUnreachablePostgresNeverReadsLiveSQLiteFiles(t *testing.T) {
 			return err
 		},
 		"sso restore qualification": func() error {
-			_, err := sso.NewLifecycleStore(configDir).CheckNativeRestoreQualification(stateDir)
+			_, err := sso.NewLifecycleStore(configDir).CheckNativeRestoreQualification(t.Context(), stateDir)
 			return err
 		},
 		"dbbackend.OpenFile": func() error {

@@ -11,7 +11,7 @@ import { AppMark, LoginIcon } from "./read/icons";
 import { APP_NAME, profile } from "../brand";
 import { LegalFooter } from "../components/LegalFooter";
 import { KeyringError } from "../ky-ui/keyring.js";
-import { startHostedSignIn } from "../lib/hostedKeyring";
+import { startHostedSignIn, wipeForSignOut } from "../lib/hostedKeyring";
 
 // /api/auth/login's 401 body is always one of: "invalid credentials",
 // "captcha verification failed", "security check expired, please try
@@ -41,6 +41,23 @@ function loginServerMessage(err: unknown): string | undefined {
 const SIGN_IN_CHANGED = "Your account changed while you were signing in. Sign in again.";
 function signInChanged(err: unknown): boolean {
   return err instanceof HttpError && err.status === 403 && err.message.includes("sign-in changed");
+}
+
+// The second factor's 401 is about the code; any other failure is not, and the same code may
+// still be good.
+function secondFactorMessage(err: unknown, recoveryCode: boolean): string {
+  if (err instanceof HttpError && (err.status === 400 || err.status === 401)) {
+    return recoveryCode ? "Invalid recovery code." : "Invalid authentication code.";
+  }
+  if (err instanceof HttpError && err.status === 429) {
+    return "Too many failed attempts. Please wait a few minutes before trying again.";
+  }
+  return "Your code could not be checked just now. Try again shortly.";
+}
+
+// Refused for good, as opposed to a fault or "not yet" that asking again may get past.
+function refused(err: unknown): boolean {
+  return err instanceof HttpError && err.status >= 400 && err.status < 500 && ![408, 409, 429].includes(err.status);
 }
 
 type LoginPageProps = {
@@ -88,6 +105,7 @@ function SignInEntry(props: LoginPageProps) {
   const previousPath = entry && typeof entry === "object" && "returnTo" in entry && typeof entry.returnTo === "string" ? entry.returnTo : "/read";
   const returnTo = query.get("returnTo") ?? previousPath;
   const ssoError = query.has("ssoError");
+  const noMailbox = query.get("ssoError") === "no_mailbox";
   const signedOut = query.has("signedOut");
   const hosted = config.kind === "ready" && config.hosted;
 
@@ -182,6 +200,14 @@ function SignInEntry(props: LoginPageProps) {
     setBusy(false);
   }
 
+  // Nobody is signed in here, only at the identity provider: without ending that, the next
+  // sign-in would bring the same account back.
+  async function signOutOfProvider() {
+    setBusy(true);
+    await wipeForSignOut();
+    window.location.assign(`${(config.kind === "ready" ? config.issuerUrl : "").replace(/\/+$/, "")}/oauth/logout`);
+  }
+
   function usePassword() {
     setStep({ kind: "password", username: email.trim(), manualSSO: false });
   }
@@ -210,15 +236,19 @@ function SignInEntry(props: LoginPageProps) {
   if (hosted || (config.enabled && ssoError)) {
     return (
       <LoginFrame hosted={hosted}>
-        {ssoError || error ? <h2 role="alert">Single sign-on did not complete</h2> : <h2>You signed out of {APP_NAME}</h2>}
-        {hosted ? (
+        {noMailbox ? <>
+          <h2 role="alert">This account has no mailbox yet</h2>
+          <p className="ky-auth-help">Your administrator can add one. If they have just done so, wait a minute, then sign out here and sign in again.</p>
+          {config.issuerUrl ? <button type="button" className="ky-auth-submit" disabled={busy} onClick={() => void signOutOfProvider()}>Sign out</button> : null}
+        </> : ssoError || error ? <h2 role="alert">Single sign-on did not complete</h2> : <h2>You signed out of {APP_NAME}</h2>}
+        {hosted ? noMailbox && config.issuerUrl ? null : (
           <button type="button" className="ky-auth-submit" disabled={busy} onClick={() => void continueWithSSO()}>
             {ssoError || error ? "Try again" : "Continue to sign in"}
           </button>
         ) : (
           <button type="button" className="ky-auth-submit" onClick={() => {
             navigate(`/login?${new URLSearchParams({ returnTo })}`, { replace: true });
-          }}>Try again</button>
+          }}>{noMailbox ? "Back to sign-in" : "Try again"}</button>
         )}
         {error ? <p className="auth-status" role="alert">{error}</p> : null}
       </LoginFrame>
@@ -420,7 +450,7 @@ function PasswordLogin({ auth, onAuthChanged, mode = "login", initialUsername = 
         setStatus(SIGN_IN_CHANGED);
         return;
       }
-      setStatus(useRecoveryCode ? "Invalid recovery code." : "Invalid authentication code.");
+      setStatus(secondFactorMessage(err, useRecoveryCode));
     } finally {
       setBusy(false);
     }
@@ -431,7 +461,30 @@ function PasswordLogin({ auth, onAuthChanged, mode = "login", initialUsername = 
       return;
     }
     let cancelled = false;
-    const interval = setInterval(async () => {
+    let asking = false;
+    let finished: { mustChangePassword?: boolean } | undefined;
+    const startOver = (message: string) => {
+      clearInterval(interval);
+      setMfaChallengeId("");
+      setMfaMatchDigits("");
+      setMfaFinishSecret("");
+      setStatus(message);
+    };
+    // Asks until the sign-in is finished or refused for good: a fault on the way, at the
+    // approval's last step too, is asked again.
+    const ask = async () => {
+      if (finished) {
+        await onAuthChanged();
+        if (cancelled) {
+          return;
+        }
+        clearInterval(interval);
+        setMfaChallengeId("");
+        setMfaMatchDigits("");
+        setMfaFinishSecret("");
+        finishSignIn(Boolean(finished.mustChangePassword));
+        return;
+      }
       try {
         const res = await postJSON<{ status: string }>("/api/auth/mfa/push/poll", {
           challengeId: mfaChallengeId
@@ -440,49 +493,48 @@ function PasswordLogin({ auth, onAuthChanged, mode = "login", initialUsername = 
           return;
         }
         if (res.status === "approved") {
-          clearInterval(interval);
-          const fin = await postJSON<{ ok: boolean; mustChangePassword?: boolean }>(
+          finished = await postJSON<{ ok: boolean; mustChangePassword?: boolean }>(
             "/api/auth/mfa/push/finish",
             { challengeId: mfaChallengeId, finishSecret: mfaFinishSecret }
           );
-          if (cancelled) {
-            return;
+          if (!cancelled) {
+            await ask();
           }
-          await onAuthChanged();
-          if (cancelled) {
-            return;
-          }
-          setMfaChallengeId("");
-          setMfaMatchDigits("");
-          setMfaFinishSecret("");
-          finishSignIn(Boolean(fin.mustChangePassword));
         } else if (res.status === "denied" || res.status === "expired" || res.status === "locked") {
-          clearInterval(interval);
-          if (cancelled) {
-            return;
-          }
           // "locked" is a wrong number tapped on the device: push is finished
           // for this sign-in but the challenge is still good for TOTP, which is
           // why it shares this branch rather than restarting the flow. See
           // mfa.maxMatchAttempts.
-          setStatus(
+          const message =
             res.status === "denied"
               ? "Sign-in was denied on your device."
               : res.status === "locked"
                 ? "That was not the number shown here. Approval on your device is locked for this sign-in — enter a code from your authenticator app instead."
-                : "The approval request expired."
-          );
+                : "The approval request expired.";
           if (mfaMethods.includes("totp")) {
+            clearInterval(interval);
+            setStatus(message);
             setMfaMode("totp");
+          } else {
+            startOver(message);
           }
         }
       } catch (err) {
-        if (!cancelled && signInChanged(err)) {
-          setMfaChallengeId("");
-          setStatus(SIGN_IN_CHANGED);
+        if (!cancelled && !finished && refused(err)) {
+          startOver(signInChanged(err) ? SIGN_IN_CHANGED : "This sign-in could not be finished. Sign in again.");
         }
-        // Otherwise transient; keep polling until the challenge resolves or expires.
       }
+    };
+    const interval = setInterval(() => {
+      if (asking) {
+        return;
+      }
+      asking = true;
+      void ask()
+        .catch(() => {})
+        .finally(() => {
+          asking = false;
+        });
     }, 1500);
     return () => {
       cancelled = true;

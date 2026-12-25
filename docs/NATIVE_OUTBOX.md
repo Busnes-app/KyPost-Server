@@ -62,10 +62,14 @@ claim is the same atomic one, and whatever the attempt leaves queued is the
 worker's to retry).
 
 Successful HTTP send responses keep `ok:true` meaning confirmed primary SMTP
-acceptance, with existing `sentSaved`/`warning` and additive `outboxId`. Merely
-queued, refused or uncertain primary attempts return 503 with `ok:false` and an
-outbox ID; the ID may be absent from storage if initial admission failed. Inspect
-before resubmitting: a new request is a new intent, not a deduplicated retry.
+acceptance, with existing `sentSaved`/`warning` and additive `outboxId`. A message
+that is stored and that the worker tries again by itself (`queued` or `retryable`,
+after a temporary refusal) also returns 200 with `ok:true`, `queued:true` and a
+`warning` that says not to send it again; clients close compose. A refused or
+uncertain primary attempt, or one the server can't look up, returns 503 with
+`ok:false`, an outbox ID and an `error` for the sender to read; the ID is absent
+from storage if initial admission failed. A new request is a new intent, not a
+deduplicated retry.
 `GET /api/mail/outbox/{id}` uses existing session/device mail authentication and
 returns only the acting owner's delivery sequence/state/attempt/next-attempt and
 Sent filing status. It exposes no MIME, recipients, credentials or device witness;
@@ -269,6 +273,7 @@ path, so a send mixing both still needs the relay and fails closed without it.
 - The recipient side re-checks a fresh domain proof, directory, active mailbox,
   recipient org receiving status, cell membership and the org storage pool
   (`tenancy.Gate.ReceiveLocal`), the mailbox quota, incoming PGP sealing and
-  sender blocks. Refusals are bounded SMTP-equivalent codes: 4xx retries, 5xx ends.
+  sender blocks (`MailBlockScopes`, as for mail from outside: a shared mailbox has only its
+  organisation's, and on a hosted server a recipient without one is refused). Refusals are bounded SMTP-equivalent codes: 4xx retries, 5xx ends.
 - Replays are idempotent through the `native-local` receipt gateway
   (`<outbox id>:<sequence>`), checked before the pool is charged.

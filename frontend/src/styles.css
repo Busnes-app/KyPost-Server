@@ -3805,6 +3805,8 @@ pre {
   left: 50%;
   bottom: var(--ky-space-3);
   transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100vw - 32px);
   z-index: 1500;
   display: flex;
   flex-direction: column;

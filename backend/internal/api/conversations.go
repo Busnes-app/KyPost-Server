@@ -328,7 +328,7 @@ func conversationsOut(client imapadapter.Client, mailbox string, groups [][]thre
 			}
 			c.Sent = append(c.Sent, sentMember{Mailbox: m.folder, inboxEmail: inboxEmail{
 				MessageID: ref, Sender: m.ov.Sender, SentTo: m.ov.SentTo, CC: m.ov.CC,
-				Subject: m.ov.Subject, Status: m.ov.Status, AtUTC: m.ov.AtUTC, Keywords: m.ov.Keywords,
+				Subject: m.ov.Subject, Status: m.ov.Status, AtUTC: m.ov.AtUTC, Keywords: imapadapter.ShownKeywords(m.ov.Keywords),
 			}})
 		}
 		if len(c.MessageIDs) == 0 {

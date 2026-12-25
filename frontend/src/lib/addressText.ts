@@ -27,7 +27,8 @@ import { bareEntry } from "./mailAddress";
 /**
  * The entries of a comma-separated address list, trimmed, without empty ones. A comma inside
  * a quoted name splits nothing, so `"Smith, Bob" <bob@corp.com>` stays one recipient; a quote
- * that never closes is an ordinary character.
+ * that never closes is an ordinary character. For what somebody types: in a message's own
+ * header the sender chose the names, see headerEntries.
  */
 export function splitRecipients(list: string): string[] {
   const entries = [""];
@@ -39,6 +40,26 @@ export function splitRecipients(list: string): string[] {
     else entries[entries.length - 1] += char;
   }
   return (quoted ? list.split(",") : entries).map((entry) => entry.trim()).filter(Boolean);
+}
+
+/**
+ * The entries of a header value as the server writes it: `name <address>`, the name in quotes
+ * when it has a comma. A quote counts at the start of an entry only, and one that never closes
+ * keeps the rest together, so no name can hold an entry of its own.
+ */
+function headerEntries(value: string): string[] {
+  const entries = [""];
+  let quoted = false, escaped = false;
+  for (const char of value) {
+    if (char === "," && !quoted) {
+      entries.push("");
+      continue;
+    }
+    if (char === '"' && !escaped) quoted = !quoted && entries[entries.length - 1].trim() === "";
+    escaped = char === "\\" && quoted && !escaped;
+    entries[entries.length - 1] += char;
+  }
+  return entries;
 }
 
 // The addr-spec of one address entry: the last <...> group, else the bare value.
@@ -64,13 +85,11 @@ function addressOfEntry(entry: string): string {
   return candidate.includes("@") ? candidate : "";
 }
 
-/** One value per entry of the list: its bare address, or "" for an entry that has none. */
-export function entryAddresses(value: string): string[] {
-  return splitRecipients(value).map(addressOfEntry);
-}
-
+/** The address of a single sender: the last <...> when the value ends with one, whatever the name holds. */
 export function firstAddressFromText(value: string): string {
-  for (const entry of splitRecipients(value)) {
+  const last = /<[^<>]*>\s*$/.exec(value);
+  if (last) return addressOfEntry(last[0]);
+  for (const entry of headerEntries(value)) {
     const address = addressOfEntry(entry);
     if (address !== "") {
       return address;
@@ -89,7 +108,7 @@ export function plusBase(address: string): string {
 export function listAddressesFromText(value: string): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
-  for (const entry of splitRecipients(value)) {
+  for (const entry of headerEntries(value)) {
     const address = addressOfEntry(entry);
     if (address === "" || seen.has(address.toLowerCase())) {
       continue;

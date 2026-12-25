@@ -17,6 +17,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/ssoroute"
 	"github.com/Busnes-app/kypost-server/backend/internal/brand"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -768,6 +769,12 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	signedIn := "" // whose name is recorded once the directory is released (the later defer runs first)
+	defer func() {
+		if signedIn != "" {
+			s.rememberIdentityName(signedIn, claims.Name, claims.IssuedAt)
+		}
+	}()
 	held, release, err := s.ssoLifecycle.LockDirectorySharedContext(r.Context())
 	if err != nil {
 		s.ssoFailure(w, "lifecycle", err)
@@ -862,6 +869,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to initialize session", http.StatusInternalServerError)
 		return
 	}
+	signedIn = user.ID
 
 	if browser && s.multiTenant() {
 		writeSSOLoopCookie(w, "", -1)
@@ -892,6 +900,9 @@ func (s *Server) linkSSOIdentity(w http.ResponseWriter, r *http.Request, userID 
 	// account's subject is write-once (tenancy design "PR 2 as built").
 	if s.multiTenant() {
 		http.NotFound(w, r)
+		return
+	}
+	if s.refuseWhileHeld(w, true) {
 		return
 	}
 	// One subject, one account. Without this an identity already linked
@@ -926,6 +937,9 @@ func (s *Server) linkSSOIdentity(w http.ResponseWriter, r *http.Request, userID 
 	}
 	http.Redirect(w, r, "/settings?sso=linked", http.StatusFound)
 }
+
+// restoringText answers people while a restore hold stands: it ends without their doing.
+const restoringText = "This server is being restored. Please try again later."
 
 // errSSONeedsProvision signals that resolveSSOUser found no existing account
 // and needs the exclusive directory fence before auto-provisioning one.
@@ -1007,7 +1021,7 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 		case errors.Is(standing, errAccountInactive):
 			return user, standing
 		case errors.Is(standing, sso.ErrNativeRestoreHold):
-			http.Error(w, "Native account recovery is held; contact your administrator. Preserve the restore hold and storage.", http.StatusForbidden)
+			http.Error(w, restoringText, http.StatusForbidden)
 			return users.User{}, standing
 		case errors.Is(standing, errLinkRevoked):
 			// The account still knows this subject — that is how directory sync
@@ -1028,7 +1042,6 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 			http.Error(w, "Access denied: this account is not available right now. Contact support.", http.StatusForbidden)
 			return users.User{}, standing
 		}
-		s.rememberIdentityName(user.ID, claims.Name)
 		return user, nil
 	}
 	if errors.Is(err, users.ErrNativeAccountConflict) {
@@ -1040,8 +1053,19 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 		return users.User{}, err
 	}
 
+	// Until a restored server is released only the recovery decides who has an account (refuseWhileHeld).
+	// Somebody added after the backup isn't known here yet, so this comes before every other answer.
+	if err := sso.RequireNativeRestoreReleased(s.stateDir); errors.Is(err, sso.ErrNativeRestoreHold) {
+		http.Error(w, restoringText, http.StatusForbidden)
+		return users.User{}, err
+	} else if err != nil {
+		s.logger.Error("the restore hold can't be read; no account created", "error", logging.WithoutAddresses(err.Error()))
+		writeTryLater(w)
+		return users.User{}, err
+	}
 	if s.nativeMail {
-		http.Error(w, "Mailbox provisioning is pending; KyIdentity must assign a verified domain address before sign-in.", http.StatusForbidden)
+		s.logger.Info("sign-in refused", "reason", "no_mailbox", "kyidentity_id", claims.Sub)
+		writeNoMailbox(w)
 		return users.User{}, sso.ErrNativeProvisioning
 	}
 	// Multi mode writes an account only from a signed directory event, never from a token.
@@ -1071,7 +1095,6 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 		http.Error(w, "failed to auto-provision user: "+errCreate.Error(), http.StatusInternalServerError)
 		return users.User{}, errCreate
 	}
-	s.rememberIdentityName(created.ID, claims.Name)
 	return created, nil
 }
 
@@ -1112,6 +1135,10 @@ func ssoUsernameWithSuffix(username, sub string) string {
 // callback does not, and `GET /api/logs` is already admin-only.
 func (s *Server) ssoFailure(w http.ResponseWriter, stage string, err error) {
 	s.logger.Error("SSO sign-in failed", "stage", stage, "error", err.Error())
+	if isSyncLockWait(err) { // nothing is broken, somebody else is just slow
+		writeTryLater(w)
+		return
+	}
 	http.Error(w, "Single Sign-On is unavailable right now. Ask an administrator to check the server logs.",
 		http.StatusBadGateway)
 }
@@ -1144,6 +1171,9 @@ func (s *Server) handleSSOUnlink(w http.ResponseWriter, r *http.Request) {
 	u, err := s.users.Get(auth.UserID)
 	if err != nil {
 		http.Error(w, "user unavailable", http.StatusInternalServerError)
+		return
+	}
+	if s.refuseWhileHeld(w, u.SSOSub != "") {
 		return
 	}
 	if u.SSOSub != "" && !u.HasLocalCredential() {

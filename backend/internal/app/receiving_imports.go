@@ -58,6 +58,7 @@ func startLeasedImport(ctx context.Context, d runDeps) (<-chan struct{}, error) 
 		return nil, err
 	}
 	r.hostedPoller.SetOrgGate(&tenancy.Gate{DB: r.tenancy, StaffOrg: d.staffOrg, Cells: d.cells})
+	r.hostedPoller.SetMemberKeys(memberKeys(d))
 	holders := make([]string, importWorkers)
 	for i := range holders {
 		holder, err := fsutil.NewUUIDv4()

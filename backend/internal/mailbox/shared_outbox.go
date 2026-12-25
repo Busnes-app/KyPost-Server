@@ -116,7 +116,7 @@ func (s *Store) queueOutboundShared(ctx context.Context, master []byte, id strin
 func (s *Store) claimOutboundShared(ctx context.Context, master []byte, id string, sequence int, generation string) (OutboundDelivery, string, error) {
 	var delivery OutboundDelivery
 	var claim string
-	err := s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.txSettled(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		job, statuses, _, err := s.loadOutboundShared(ctx, tx, master, id)
 		if err != nil || sequence < 0 || sequence >= len(statuses) || job.RelayGeneration != generation || job.intent != nil {
 			return ErrOutbound
@@ -138,10 +138,15 @@ func (s *Store) claimOutboundShared(ctx context.Context, master []byte, id strin
 		delivery = job.Deliveries[sequence]
 		return nil
 	})
-	if err != nil {
-		return OutboundDelivery{}, "", err
-	}
-	return delivery, claim, nil
+	return delivery, claim, err
+}
+
+func (s *Store) releaseOutboundShared(ctx context.Context, id string, sequence int, claim string) error {
+	return s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET `+releaseSet+`, next_attempt = `+sharedNow+` + `+releasePause+`
+ WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = $4 AND claim = $5 AND state = 'submitting'`, s.org(), s.mbx(), id, sequence, claim)
+		return err
+	})
 }
 
 func (s *Store) completeOutboundShared(ctx context.Context, master []byte, id string, sequence int, claim string, submission error, feedbackID string) error {
@@ -284,7 +289,7 @@ func (s *Store) fileCopyNoticeShared(ctx context.Context, tx pgx.Tx, master []by
 		return ErrOutbound
 	}
 	message, err := s.insertMessageShared(ctx, tx, newMessage{folder: "INBOX", raw: raw, stored: raw, digest: hashIncoming(raw),
-		headers: headers, subject: headers.Get("Subject"), at: at.Format(time.RFC3339)})
+		headers: headers, subject: headers.Get("Subject"), at: at.Format(time.RFC3339), labels: noticeLabels(0)})
 	if err != nil {
 		return err
 	}
@@ -366,19 +371,20 @@ func (s *Store) returnOutboundShared(ctx context.Context, master []byte, id stri
  WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = ANY($5)`, s.org(), s.mbx(), id, claim, ended); err != nil {
 			return err
 		}
-		insert := func(m newMessage) error {
+		insert := func(m newMessage) (int64, error) {
 			headers, at, err := rawMetadata(m.raw)
 			if err != nil {
-				return ErrOutbound
+				return 0, ErrOutbound
 			}
 			m.headers, m.subject, m.at = headers, headers.Get("Subject"), at.Format(time.RFC3339)
 			message, err := s.insertMessageShared(ctx, tx, m)
 			if err != nil {
-				return err
+				return 0, err
 			}
-			return s.changeShared(ctx, tx, message, m.folder, false)
+			return message, s.changeShared(ctx, tx, message, m.folder, false)
 		}
 		var pending *pendingBody
+		var draftID int64
 		kept := !others && len(job.Sent) > 0
 		if kept {
 			used, err := s.usageShared(ctx, tx)
@@ -395,15 +401,16 @@ func (s *Store) returnOutboundShared(ctx context.Context, master []byte, id stri
 			}
 			if !lost {
 				pending = draft.pending
-				if err := insert(newMessage{folder: "Drafts", raw: draft.raw, stored: draft.stored, pending: pending,
+				if draftID, err = insert(newMessage{folder: "Drafts", raw: draft.raw, stored: draft.stored, pending: pending,
 					isPGP: draft.sealed || pgpBody(draft.raw), digest: hashIncoming(job.Sent), draft: true}); err != nil {
 					return err
 				}
 			}
 		}
-		raw := notice(job, ended, others, kept && !lost)
-		if err := insert(newMessage{folder: "INBOX", raw: raw, stored: raw, digest: hashIncoming(raw)}); err != nil {
-			return err
+		if raw := notice(job, ended, others, kept && !lost); raw != nil {
+			if _, err := insert(newMessage{folder: "INBOX", raw: raw, stored: raw, digest: hashIncoming(raw), labels: noticeLabels(draftID)}); err != nil {
+				return err
+			}
 		}
 		if err := s.compactOutboundShared(ctx, tx, master, id); err != nil {
 			return err

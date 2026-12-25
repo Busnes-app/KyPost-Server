@@ -176,6 +176,11 @@ func (s *Server) withMCPAuth(next http.Handler) http.Handler {
 		var standing error
 		if secretOK {
 			user, userErr = s.users.Get(tok.UserID)
+			if userErr != nil && !errors.Is(userErr, users.ErrNotFound) {
+				s.mcpLockout.cancelAttempt(strike)
+				writeUnavailable(w)
+				return
+			}
 			if userErr == nil {
 				temporary, standing = s.accountStanding(user, false, s.orgServe(ctx, user.OrgID), s.requireAccountRestoreReleased(user))
 			}
@@ -249,6 +254,10 @@ func (s *Server) withMCPAuth(next http.Handler) http.Handler {
 		if _, _, err := s.nativeMailAssignment(ctx, user.ID); err != nil {
 			if errors.Is(err, sso.ErrNativeAdministrator) {
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": "administrator identities have no mailbox; use your everyday identity"})
+				return
+			}
+			if errors.Is(err, sso.ErrNativeUnavailable) {
+				writeUnavailable(w)
 				return
 			}
 			mcpChallenge(w)
@@ -483,7 +492,7 @@ type mcpAttachment struct {
 
 func messageOf(client imapadapter.Client, folder string, ov imapadapter.Overview, encrypted bool) mcpMessage {
 	m := mcpMessage{ID: imapadapter.MessageReference(client, ov.MessageID), Folder: folder, Date: ov.AtUTC,
-		Unread: ov.Status == "unread", Labels: ov.Keywords, Encrypted: encrypted,
+		Unread: ov.Status == "unread", Labels: imapadapter.ShownKeywords(ov.Keywords), Encrypted: encrypted,
 		SenderControlled: mcpSenderControlled{From: cleanLine(ov.Sender), To: cleanLine(ov.SentTo), CC: cleanLine(ov.CC)}}
 	if !encrypted {
 		m.SenderControlled.Subject = cleanLine(ov.Subject)

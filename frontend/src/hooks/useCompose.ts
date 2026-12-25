@@ -34,6 +34,7 @@ import {
   MAX_ATTACHMENT_BYTES,
   FILES_WARMUP,
   outboundFilesRefusal,
+  filesInText,
   type OutboundFiles,
   readFileAsAttachment,
   formatBytes,
@@ -146,6 +147,8 @@ type SendResult = { warning?: string; delayed?: boolean; queued?: boolean; messa
 /** Compose state, autosave, PGP send paths and draft saving; rendered by ComposeWindow. */
 export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }: { userId?: string; mailboxes: UserMailbox[]; outboundFiles?: OutboundFiles; hosted?: boolean }) {
   const composeFilesBlocked = outboundFiles && !outboundFiles.allowed ? FILES_WARMUP : "";
+  const filesBlockedRef = useRef("");
+  filesBlockedRef.current = composeFilesBlocked;
   // Compose stays on the mailbox it was opened in, whatever happens to the selection.
   const [composeMailbox, setComposeMailbox] = useState("");
   const [composeOpen, setComposeOpen] = useState(false);
@@ -201,6 +204,8 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
   const [composeAttachments, setComposeAttachments] = useState<ComposeAttachment[]>([]);
   // Every message still held for the Send delay, each with its own bar.
   const [composeHolds, setComposeHolds] = useState<HeldSend[]>([]);
+  // What the last queued send said, shown after compose has closed.
+  const [composeQueued, setComposeQueued] = useState({ userId: "", text: "" });
   // Sign-out and another account's sign-in replace this. Whatever waited
   // across that change must not touch compose or send anything: the next user
   // never sees, stores or sends the earlier message.
@@ -314,6 +319,17 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
       quill.on("text-change", () => {
         setComposeHtmlBody(quill.root.innerHTML);
       });
+      // Before Quill's own listeners, which would put the picture into the text.
+      const refusePicture = (event: ClipboardEvent | DragEvent) => {
+        const blocked = filesBlockedRef.current;
+        const data = "clipboardData" in event ? event.clipboardData : (event as DragEvent).dataTransfer;
+        if (!blocked || !data || (data.files.length === 0 && filesInText(data.getData("text/html")) === 0)) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        setComposeError(blocked);
+      };
+      quill.root.addEventListener("paste", refusePicture, true);
+      quill.root.addEventListener("drop", refusePicture, true);
       quillInstanceRef.current = quill;
     }
 
@@ -1370,7 +1386,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     const stale = () => sendOwner.current !== owner || sendOwnerStale(owner);
     try {
       const recipients = [to, fieldText(composeCc), fieldText(composeBcc)].flatMap(splitAddressList);
-      const filesRefused = outboundFilesRefusal(outboundFiles, recipients, composeAttachments.length);
+      const filesRefused = outboundFilesRefusal(outboundFiles, recipients, composeAttachments.length + filesInText(body));
       if (filesRefused) throw new Error(filesRefused);
       if (composeEncrypt && composeEncryptBlocked) await pickUpNewKey();
       if (!driveChecked && !(await drive.driveRecipientsOk(body, recipients, sendAt))) return;
@@ -1427,8 +1443,9 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
         setComposeHolds((holds) => [...holds, held]);
         setComposeOpen(false);
       } else if (result.queued) {
-        // Held for outside capacity (message) or the safety checks (warning); cleared above, so it can't go twice.
-        setComposeNotice(result.message ?? (warning ? `Queued — ${warning}` : "Queued: outside sending capacity is unavailable. Delivery will retry automatically."));
+        // The server keeps it and sends it by itself. An open window would invite a second send.
+        setComposeQueued({ userId: userId ?? "", text: result.message ?? (warning ? `Queued — ${warning}` : "Queued: outside sending capacity is unavailable. Delivery will retry automatically.") });
+        setComposeOpen(false);
       } else if (sendAt) {
         setComposeSuccess(`Scheduled for ${sendAt.toLocaleString()}. It is listed under Scheduled until it goes out.`);
       } else if (warning) {
@@ -1515,6 +1532,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
   function resetHeldSends() {
     holdSession.current = {};
     setComposeHolds([]);
+    setComposeQueued({ userId: "", text: "" });
   }
 
   // An unsigned message to people with keys and people without: it can only go out in two.
@@ -1704,6 +1722,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     quillEditorRef: setQuillHost, attachmentInputRef,
     openComposeWindow, openDraftInCompose, bindComposeAccount, closeComposeWindow, closeComposeAnyway, trashComposeDraft, sendComposeEmail, saveComposeDraft,
     composeHolds: composeHolds.filter((h) => h.userId === userId),
+    composeQueued: composeQueued.userId === (userId ?? "") ? composeQueued.text : "", dismissComposeQueued: () => setComposeQueued({ userId: "", text: "" }),
     cancelHeldSend, dismissHeldSend: (id: string) => updateHold(id, null), resetHeldSends,
     drive
   };
