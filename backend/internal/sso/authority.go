@@ -53,6 +53,8 @@ type authorityReader interface {
 	// Mailboxes is every mailbox sorted by ID, Addresses nil: a discovery
 	// read (outbox, extra-mailbox polling), never admission.
 	Mailboxes() ([]NativeMailbox, error)
+	// Passed lists the mailboxes whose hand-over still owes something (nativeLedgerMailbox.Passed).
+	Passed() ([]string, error)
 	// Logouts is the accepted-logout records alone (the login-time check).
 	Logouts() (map[string]LogoutEvent, error)
 	// Change is the publication mark for the Cloudflare routing table: it
@@ -608,6 +610,9 @@ func (t *jsonAuthorityTx) Mailboxes() ([]NativeMailbox, error) {
 	}
 	return mailboxes, nil
 }
+
+// Passed: the JSON ledger has no hand-overs.
+func (t *jsonAuthorityTx) Passed() ([]string, error) { return nil, nil }
 
 func (t *jsonAuthorityTx) Change() (int64, error) { return 0, nil }
 

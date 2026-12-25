@@ -254,6 +254,7 @@ func (fx recoveryRunFixture) repair(t *testing.T) {
 	steps := NativeRecoveryRepairSteps{
 		Admit:   func(context.Context, *DirectoryUser, string, string) (bool, error) { return false, nil },
 		Account: func(context.Context, DirectoryUser, bool, bool) (bool, error) { return false, nil },
+		Deleted: func() error { return nil },
 		End:     func(context.Context) error { return nil },
 	}
 	for _, i := range r.Order {
@@ -500,6 +501,7 @@ func TestRecoveryRunPauseKeepsRoles(t *testing.T) {
 				return false, nil
 			},
 			Account: func(context.Context, DirectoryUser, bool, bool) (bool, error) { return false, nil },
+			Deleted: func() error { return nil },
 			End:     func(context.Context) error { return nil },
 		}
 		if err := fx.life.RepairNativeRecoveryPersonHeld(fx.ctx, fx.root, fx.settings, recoverySetKey, r, 0, steps); err != nil || !asked {

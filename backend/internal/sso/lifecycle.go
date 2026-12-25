@@ -75,6 +75,9 @@ type LifecycleStore struct {
 	// Purged is the mailboxes that finished purges removed, which restore qualification
 	// then no longer requires. api sets it; a single install has none.
 	Purged func() (map[string]bool, error)
+	// Shared passes a shared mailbox on when its owner's access ends (mailbox_handover.go).
+	// api sets it in multi-tenant mode.
+	Shared SharedMailboxes
 }
 
 // staged is this store for offline work on stopped storage.

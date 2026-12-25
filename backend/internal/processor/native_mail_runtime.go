@@ -68,7 +68,7 @@ func (p *Poller) mailClientForMailbox(userID, mailboxID string, modTime time.Tim
 	key := a.Owner.Mailbox
 	p.userMu.Lock()
 	defer p.userMu.Unlock()
-	if entry, ok := p.nativeMailClients[key]; ok && entry.source == a.Source {
+	if entry, ok := p.nativeMailClients[key]; ok && entry.source == a.Source && entry.user == userID {
 		return entry.client, a, nil
 	}
 	client, err := mailbox.OpenClient(filepath.Join(a.Dir(p.stateDir), "mailbox"), a.Owner, a.Limits, a.Address, a.Source, func(ctx context.Context, held *mailbox.Prepared) error {
@@ -87,7 +87,7 @@ func (p *Poller) mailClientForMailbox(userID, mailboxID string, modTime time.Tim
 	if p.nativeMailClients == nil {
 		p.nativeMailClients = map[string]*mailClientEntry{}
 	}
-	retainPollerResourceLimit(p.nativeMailClients, key, &mailClientEntry{client: client, source: a.Source}, nativePollerClientLimit())
+	retainPollerResourceLimit(p.nativeMailClients, key, &mailClientEntry{client: client, source: a.Source, user: userID}, nativePollerClientLimit())
 	return client, a, nil
 }
 

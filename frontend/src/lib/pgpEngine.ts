@@ -55,6 +55,14 @@ export interface PgpEngine {
   dearmor(armored: string): Promise<Uint8Array>;
 }
 
+/** The message is encrypted, but to none of the account's keys. */
+export class NoMessageKeyError extends Error {
+  constructor() {
+    super("This message is not encrypted to any of your keys.");
+    this.name = "NoMessageKeyError";
+  }
+}
+
 export class PgpEngineLoadError extends Error {
   constructor() {
     super("The encryption engine could not load. Check your connection and reload the page.");

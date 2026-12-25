@@ -22,6 +22,12 @@ const decrypted: DecryptedView = {
 };
 
 describe("encryptionState", () => {
+  it("does not call mail for people without access any more a failure", () => {
+    const state = encryptionState({ ...base, pgpEncrypted: true }, { ...decrypted, body: "", bodyFromVerifiedPart: false, noAccess: true }, true);
+    expect(encryptionLabel(state)).toBe("Encrypted for people who no longer have access to this mailbox");
+    expect(state).toBe("closed");
+  });
+
   it("marks nothing on ordinary mail", () => {
     expect(encryptionState({ ...base, body: "hello" })).toBe("none");
   });

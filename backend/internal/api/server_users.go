@@ -307,6 +307,7 @@ func (s *Server) handleUsersDeactivate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.users.ClearCredentialCleanup(u.ID, u.CredentialGeneration)
+	s.passMailboxesOn(r.Context(), u)
 	s.logger.Info("user deactivated", "user_id", u.ID)
 	writeJSON(w, http.StatusOK, u.Public())
 }
@@ -325,6 +326,10 @@ func (s *Server) handleUsersReactivate(w http.ResponseWriter, r *http.Request) {
 	if s.refuseWhileHeld(w, before.SSOSub != "") || refusePausedEdit(w, before) {
 		return
 	}
+	if before.DirectoryDeleted {
+		writeJSON(w, http.StatusConflict, map[string]any{"code": "deleted_in_directory", "error": "This person was deleted in KyIdentity, so the account can't be reactivated here. Add them again in KyIdentity."})
+		return
+	}
 	u, err := s.activateAccount(r.Context(), before)
 	if err != nil && !errors.Is(err, errCredentialsNotEnded) {
 		writeUserStoreError(w, err)
@@ -335,6 +340,7 @@ func (s *Server) handleUsersReactivate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "earlier sign-ins could not be ended, so the user stays deactivated; retry", http.StatusInternalServerError)
 		return
 	}
+	s.passMailboxesOn(r.Context(), u)
 	s.logger.Info("user reactivated", "user_id", u.ID)
 	writeJSON(w, http.StatusOK, u.Public())
 }
