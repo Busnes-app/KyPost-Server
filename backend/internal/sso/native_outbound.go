@@ -978,6 +978,11 @@ func (s NativeOutbound) Status(ctx context.Context, mailboxID, id string) ([]mai
 	defer box.Close()
 	// A filed Sent copy is sent > 0 for whole and compacted jobs alike.
 	_, statuses, sent, err := box.ReadOutbound(ctx, key, id)
+	for i := range statuses {
+		if statuses[i].State != "retryable" { // of any other it isn't an attempt to come
+			statuses[i].NextAttempt = 0
+		}
+	}
 	return statuses, sent > 0, err
 }
 func (s NativeOutbound) Pending(ctx context.Context, mailboxID string, limit int) ([]string, error) {

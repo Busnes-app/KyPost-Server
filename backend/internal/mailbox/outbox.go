@@ -58,6 +58,10 @@ type OutboundJob struct {
 	// Ended is set once the Sent copy was given up (endOwnCopy): Sent is gone, and
 	// what the account must still be told is kept until it has been.
 	Ended *endedCopy `json:",omitempty"`
+	// Told is when the account was told that nobody got this, while Sent can't be in Drafts
+	// (ReturnOutbound); Listed says that TellUnsent told it.
+	Told   int64 `json:",omitempty"`
+	Listed bool  `json:",omitempty"`
 	// intent is set only on a compacted job (see compactOutbound): the
 	// SHA-256 of its original intent. Such a job has no MIME, recipients,
 	// Sent copy or frozen authority left, and is never claimable.
@@ -278,7 +282,7 @@ func (s *Store) sealOutbound(master []byte, id string, job OutboundJob) (plain, 
 // sameOutbound reports whether a replayed QueueOutbound carries prior's exact
 // intent; a compacted prior keeps only its digest.
 func sameOutbound(prior OutboundJob, plain []byte) bool {
-	old, _ := json.Marshal(prior)
+	old, _ := json.Marshal(prior.asQueued())
 	digest := prior.intent
 	if digest == nil && prior.Ended != nil {
 		digest = prior.Ended.Intent
@@ -509,11 +513,11 @@ func (s *Store) ClaimOutbound(ctx context.Context, master []byte, id string, seq
 	if err != nil {
 		return OutboundDelivery{}, "", err
 	}
-	query := "UPDATE outbox_deliveries SET state='submitting',claim=?,attempts=attempts+1,next_attempt=0 WHERE job=? AND sequence=?"
+	query := "UPDATE outbox_deliveries SET state='submitting',claim=?,attempts=attempts+1,next_attempt=? WHERE job=? AND sequence=?"
 	if s.table {
 		query += " AND next_attempt<=unixepoch()"
 	}
-	result, err := tx.ExecContext(ctx, query, claim, id, sequence)
+	result, err := tx.ExecContext(ctx, query, claim, time.Now().Add(unconfirmedLimit).Unix(), id, sequence)
 	if err != nil {
 		return OutboundDelivery{}, "", err
 	}
@@ -605,6 +609,9 @@ func (s *Store) completeOutbound(ctx context.Context, master []byte, id string, 
 		nextAttempt = "unixepoch()+?"
 		retryAt = retryDelay
 	}
+	if outcome == "uncertain" {
+		nextAttempt = "next_attempt+?" // the time from its claim, until which it may still be confirmed
+	}
 	if _, err = tx.ExecContext(ctx, "UPDATE outbox_deliveries SET state=?,next_attempt="+nextAttempt+" WHERE job=? AND sequence=?", outcome, retryAt, id, sequence); err != nil {
 		return err
 	}
@@ -680,7 +687,7 @@ func (s *Store) outboundReceipt(master []byte, id string, job OutboundJob, statu
 	if job.Ended.reserves() == 1 {
 		receipt.Ended = job.Ended
 	}
-	plain, err := json.Marshal(job)
+	plain, err := json.Marshal(job.asQueued())
 	if err != nil {
 		return nil
 	}
@@ -867,6 +874,7 @@ type readySent struct {
 	pending     *pendingBody
 	held        int64 // what the job held for it
 	releaseKey  func()
+	cut         bool // its largest files were left out, for want of room
 }
 
 // prepareSent seals job id's Sent copy and uploads it if it belongs in object storage,
@@ -892,7 +900,7 @@ func (s *Store) prepareCopy(ctx context.Context, id string, job OutboundJob) (*r
 	if err != nil {
 		return nil, err
 	}
-	sealed, raw, releaseKey, _, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(ctx, len(job.Sent), held, used))
+	sealed, raw, releaseKey, dropped, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(ctx, len(job.Sent), held, used))
 	if err != nil {
 		return nil, ownCopyFailed(created, err)
 	}
@@ -901,7 +909,7 @@ func (s *Store) prepareCopy(ctx context.Context, id string, job OutboundJob) (*r
 		releaseKey()
 		return nil, err
 	}
-	return &readySent{plain: sha256.Sum256(job.Sent), raw: raw, stored: stored, sealed: sealed, pending: pending, held: held, releaseKey: releaseKey}, nil
+	return &readySent{plain: sha256.Sum256(job.Sent), raw: raw, stored: stored, sealed: sealed, pending: pending, held: held, releaseKey: releaseKey, cut: len(dropped) > 0}, nil
 }
 
 // OutboundQueuedAt is when job id was queued.
@@ -1297,7 +1305,9 @@ func touchOutboxStamp(ctx context.Context, tx *sql.Tx) error {
 type OutboundProbe struct {
 	Due    bool
 	Active bool
-	Schema string
+	// Unfinished is UnfinishedOutbound's hint: something may be told to the account.
+	Unfinished bool
+	Schema     string
 }
 
 // outboundProbeBatchSize bounds the PostgreSQL schemas inspected in one
@@ -1384,7 +1394,13 @@ func HasPendingOutboundMany(ctx context.Context, dirs []string) (map[string]Outb
 				b.WriteString(q)
 				b.WriteString(".outbox_deliveries d ON d.job=o.id WHERE d.state IN ('queued','retryable','submitting') OR (d.state='accepted' AND (o.sent_reserved=1 OR EXISTS (SELECT 1 FROM ")
 				b.WriteString(q)
-				b.WriteString(".outbox_feedback f WHERE f.job=d.job AND f.sequence=d.sequence))))")
+				b.WriteString(".outbox_feedback f WHERE f.job=d.job AND f.sequence=d.sequence)))), EXISTS (SELECT 1 FROM ")
+				b.WriteString(q)
+				b.WriteString(".outbox o JOIN ")
+				b.WriteString(q)
+				b.WriteString(".outbox_deliveries d ON d.job=o.id WHERE ")
+				b.WriteString(strings.ReplaceAll(unfinishedWhere, "?", strconv.FormatInt(nowUnix, 10)))
+				b.WriteString(")")
 			}
 			rows, err := tx.QueryContext(ctx, b.String())
 			if err != nil {
@@ -1393,12 +1409,12 @@ func HasPendingOutboundMany(ctx context.Context, dirs []string) (map[string]Outb
 			defer rows.Close()
 			for rows.Next() {
 				var idx int
-				var due, active bool
-				if err := rows.Scan(&idx, &due, &active); err != nil {
+				var due, active, unfinished bool
+				if err := rows.Scan(&idx, &due, &active, &unfinished); err != nil {
 					return err
 				}
 				if idx >= 0 && idx < len(entries) {
-					out[entries[idx].dir] = OutboundProbe{Due: due, Active: active, Schema: entries[idx].schema}
+					out[entries[idx].dir] = OutboundProbe{Due: due, Active: active, Unfinished: unfinished, Schema: entries[idx].schema}
 				}
 			}
 			return rows.Err()

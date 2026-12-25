@@ -127,8 +127,8 @@ func (s *Store) claimOutboundShared(ctx context.Context, master []byte, id strin
 		if claim, err = fsutil.NewUUIDv4(); err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET state = 'submitting', claim = $5, attempts = attempts + 1, next_attempt = 0
- WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = $4 AND next_attempt <= `+sharedNow, s.org(), s.mbx(), id, sequence, claim)
+		tag, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET state = 'submitting', claim = $5, attempts = attempts + 1, next_attempt = $6
+ WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = $4 AND next_attempt <= `+sharedNow, s.org(), s.mbx(), id, sequence, claim, time.Now().Add(unconfirmedLimit).Unix())
 		if err != nil {
 			return err
 		}
@@ -160,7 +160,7 @@ func (s *Store) completeOutboundShared(ctx context.Context, master []byte, id st
 		}
 		outcome, delay := outboundOutcome(submission, attempts)
 		if _, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries
- SET state = $5, next_attempt = CASE WHEN $5 = 'retryable' THEN `+sharedNow+` + $6 ELSE 0 END
+ SET state = $5, next_attempt = CASE $5 WHEN 'retryable' THEN `+sharedNow+` + $6 WHEN 'uncertain' THEN next_attempt ELSE 0 END
  WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = $4`, s.org(), s.mbx(), id, sequence, outcome, delay); err != nil {
 			return err
 		}
@@ -348,79 +348,6 @@ func (s *Store) quarantineOutboundShared(ctx context.Context, id string, sequenc
 		}
 		return err
 	})
-}
-
-// returnOutboundShared is ReturnOutbound's transaction on the shared layout.
-func (s *Store) returnOutboundShared(ctx context.Context, master []byte, id string, refused []int, draft *readySent, lost bool, notice ReturnNotice) error {
-	done := false
-	err := s.txSettled(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		job, statuses, sent, err := s.loadOutboundShared(ctx, tx, master, id)
-		if err != nil {
-			return err
-		}
-		ended, others := returned(job, statuses, sent, refused)
-		if len(ended) == 0 {
-			return nil
-		}
-		claim, err := fsutil.NewUUIDv4()
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET state = 'failed', next_attempt = 0,
- attempts = CASE WHEN attempts = 0 THEN 1 ELSE attempts END, claim = CASE WHEN claim = '' THEN $4 ELSE claim END
- WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = ANY($5)`, s.org(), s.mbx(), id, claim, ended); err != nil {
-			return err
-		}
-		insert := func(m newMessage) error {
-			headers, at, err := rawMetadata(m.raw)
-			if err != nil {
-				return ErrOutbound
-			}
-			m.headers, m.subject, m.at = headers, headers.Get("Subject"), at.Format(time.RFC3339)
-			message, err := s.insertMessageShared(ctx, tx, m)
-			if err != nil {
-				return err
-			}
-			return s.changeShared(ctx, tx, message, m.folder, false)
-		}
-		var pending *pendingBody
-		kept := !others && len(job.Sent) > 0
-		if kept {
-			used, err := s.usageShared(ctx, tx)
-			if err != nil {
-				return err
-			}
-			sealed, err := s.withoutSent(master, id, job, draft, lost, used.Bytes)
-			if err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox SET ciphertext = $4, sent_bytes = 0, sent_reserved = 0
- WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`, s.org(), s.mbx(), id, sealed); err != nil {
-				return err
-			}
-			if !lost {
-				pending = draft.pending
-				if err := insert(newMessage{folder: "Drafts", raw: draft.raw, stored: draft.stored, pending: pending,
-					isPGP: draft.sealed || pgpBody(draft.raw), digest: hashIncoming(job.Sent), draft: true}); err != nil {
-					return err
-				}
-			}
-		}
-		if raw := notice(job, ended, others, kept && !lost); raw != nil {
-			if err := insert(newMessage{folder: "INBOX", raw: raw, stored: raw, digest: hashIncoming(raw)}); err != nil {
-				return err
-			}
-		}
-		if err := s.compactOutboundShared(ctx, tx, master, id); err != nil {
-			return err
-		}
-		done = true
-		return committing(pending)
-	})
-	if err == nil && done {
-		s.notifyPoolCommit(ctx)
-	}
-	return err
 }
 
 func (s *Store) expireOutboundShared(ctx context.Context, master []byte, id string, now time.Time) (done bool, err error) {
