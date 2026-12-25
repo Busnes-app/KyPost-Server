@@ -1,32 +1,23 @@
-import { useEffect, useState } from "react";
-import { HttpError, toErrorMessage } from "../../api/client";
-import { ACCOUNT_NAME } from "../../brand";
+import { useState } from "react";
+import { HttpError, SessionExpiredError, toErrorMessage } from "../../api/client";
+import { ACCOUNT_NAME, APP_NAME } from "../../brand";
 import { KeyringError } from "../../ky-ui/keyring.js";
 import { readBookOnly } from "../../lib/contactBook";
 import { downloadBook } from "../../lib/contactFiles";
-import { bringUpExportKey, EXPORT_PAGE, startHostedSignIn, type KeyringScope } from "../../lib/hostedKeyring";
+import { dropExportKey, EXPORT_PAGE, hasPresentExportKey, signInFailure, startHostedSignIn, type KeyringScope } from "../../lib/hostedKeyring";
 
-/** Download of the member's own address book in an export-only session. Changes nothing on the server. */
-export function ContactsExport({ scope }: { scope: KeyringScope }) {
-  const [ready, setReady] = useState(false);
-  const [locked, setLocked] = useState(false);
+/** Download of the member's own address book in an export-only session. Changes nothing on the server. ready: the page looked for the key (bringUpExportKey). */
+export function ContactsExport({ scope, ready }: { scope: KeyringScope; ready: boolean }) {
+  const [locked, setLocked] = useState<"" | "no-key" | "other-key">("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
-  useEffect(() => {
-    let live = true;
-    void bringUpExportKey(scope).finally(() => { if (live) setReady(true); });
-    return () => { live = false; };
-    // One key per page load: the scope is the session's.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   async function download(format: "vcard" | "csv") {
-    setBusy(true); setError(""); setNotice(""); setLocked(false);
+    setBusy(true); setError(""); setNotice(""); setLocked("");
     try {
       const book = await readBookOnly();
-      if (!book) return setLocked(true);
+      if (!book) return setLocked("no-key");
       if (!book.rows.length) return setNotice("Your address book is empty.");
       let missing = 0;
       await downloadBook(book.rows, format, book.groups, async row => {
@@ -38,8 +29,11 @@ export function ContactsExport({ scope }: { scope: KeyringScope }) {
       setNotice(`${count} ${count === 1 ? "contact" : "contacts"} saved to your browser's downloads.`
         + (missing ? ` ${missing} ${missing === 1 ? "photo" : "photos"} could not be read and ${missing === 1 ? "is" : "are"} not in the file.` : ""));
     } catch (e: unknown) {
-      if (e instanceof KeyringError) setLocked(true);
-      else if (e instanceof HttpError && (e.status === 401 || e.status === 403)) setError("Your access has ended. No file was saved. If you can sign in again, download your contacts then.");
+      if (e instanceof KeyringError) setLocked(hasPresentExportKey() ? "other-key" : "no-key");
+      else if (e instanceof SessionExpiredError || e instanceof HttpError && (e.status === 401 || e.status === 403)) {
+        dropExportKey();
+        setError("Your access has ended. No file was saved. If you can sign in again, download your contacts then.");
+      }
       else setError(toErrorMessage(e, "Your contacts could not be downloaded. Try again."));
     } finally {
       setBusy(false);
@@ -50,8 +44,8 @@ export function ContactsExport({ scope }: { scope: KeyringScope }) {
     setError("");
     try {
       await startHostedSignIn(EXPORT_PAGE, scope.issuer);
-    } catch {
-      setError("Could not start unlocking. Allow site storage for this page, then try again.");
+    } catch (e: unknown) {
+      setError(signInFailure(e));
     }
   }
 
@@ -65,7 +59,8 @@ export function ContactsExport({ scope }: { scope: KeyringScope }) {
       <button type="button" className="button" disabled={!ready || busy} onClick={() => void download("vcard")}>Download contacts (vCard)</button>
       <button type="button" className="button secondary" disabled={!ready || busy} onClick={() => void download("csv")}>Download contacts (CSV)</button>
     </div>
-    {locked && <>
+    {locked === "other-key" && <p role="status">Your {ACCOUNT_NAME} account's present key doesn't open your address book. It was probably encrypted with an earlier key, so unlocking again won't help. A browser in which you used {APP_NAME} before may still have that key, so try this page there.</p>}
+    {locked === "no-key" && <>
       <p role="status">Your contacts are encrypted, and this browser doesn't have the key that opens them. Unlock them with your {ACCOUNT_NAME} account, then download them again.</p>
       <button type="button" className="button secondary" onClick={() => void unlock()}>Unlock with {ACCOUNT_NAME} Account</button>
     </>}

@@ -205,6 +205,20 @@ func TestExportOnlySessionWritesNothing(t *testing.T) {
 			} else if !sealed {
 				reads["GET /api/contacts/{id}/photo"] = "/api/contacts/" + bob.UID + "/photo"
 			}
+			// Lost is 404 and left out of the copy; one that can't be read now is not lost.
+			lost := strings.Repeat("b", 64) + ".enc"
+			if err := os.Mkdir(srv.userContactPhotoPath(alice.ID, strings.Repeat("c", 64)+".enc"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			answers := map[string]int{"/api/contact-book/photos/" + lost: http.StatusNotFound, "/api/contact-book/photos/" + strings.Repeat("c", 64) + ".enc": http.StatusServiceUnavailable}
+			if none {
+				answers["/api/contacts/"+bob.UID+"/photo"] = http.StatusNotFound
+			}
+			for path, want := range answers {
+				if rec := holdRequest(srv, http.MethodGet, path, cookie); rec.Code != want {
+					t.Errorf("%s: %d %s, want %d", path, rec.Code, rec.Body, want)
+				}
+			}
 			// The route list is the first barrier; the address book has its own.
 			for method, want := range map[string]int{http.MethodGet: http.StatusNoContent, http.MethodPut: http.StatusForbidden} {
 				r := httptest.NewRequest(method, "/api/contact-book", nil)
@@ -295,5 +309,41 @@ func TestOrgLogoutEndsTheExportOnlySignInsItNames(t *testing.T) {
 	}
 	if stored(other) {
 		t.Error("the export-only sign-in outlived a logout that waits for the organisation's status")
+	}
+}
+
+// A logout answered with "kept" ends nothing when it is delivered again, also once the
+// organisation is active. One that was not answered yet still ends its sign-in.
+func TestOrgLogoutThatKeptASignInEndsNothingLater(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	alice := provisionMember(t, srv, db, "alice", orgA)
+	browser, p := hostedBrowser(t, srv, idp, "alice", "sid-1", orgA), phoneOfSignIn(t, srv, alice, "sid-1")
+	other := hostedBrowser(t, srv, idp, "alice", "sid-2", orgA)
+	deliver := func(when, token string, want int) {
+		t.Helper()
+		if rec := postLogout(srv, logoutForm(token)); rec.Code != want {
+			t.Fatalf("%s: %d %s, want %d", when, rec.Code, rec.Body, want)
+		}
+	}
+	token := func(sid string) string {
+		return idp.LogoutToken(t, "alice", sid, func(c map[string]any) { c["org_id"], c["ky_reason"] = orgA, "org_not_active" })
+	}
+	kept, waiting := token("sid-1"), token("sid-2")
+	deliver("the status can't be read", kept, http.StatusServiceUnavailable)
+	deliver("the status can't be read", waiting, http.StatusServiceUnavailable)
+	setOrg(t, db, orgA, "suspended", true, `{}`)
+	deliver("suspended", kept, http.StatusOK)
+	setOrg(t, db, orgA, "active", true, `{}`)
+	suiteFeed(t, idp).set(0, listed(orgA, "active", orgRow(t, db, orgA).Revision))
+	deliver("again, active", kept, http.StatusOK)
+	if !sessionStored(srv, browser.Value) {
+		t.Error("the sign-in kept by the first answer ended")
+	}
+	if code, reason := phoneAnswer(t, srv, p); code != http.StatusOK {
+		t.Errorf("phone: %d %q", code, reason)
+	}
+	deliver("first answer, active", waiting, http.StatusOK)
+	if sessionStored(srv, other.Value) {
+		t.Error("a logout that waited for the status ended nothing")
 	}
 }

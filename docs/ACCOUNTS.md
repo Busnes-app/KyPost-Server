@@ -114,8 +114,8 @@ off for the person they belong to. A link that was used, has run out, or whose o
 or gone for good is dead instead, as any expired link. Published PGP keys (WKD) stay available, so that nobody
 falls back to unencrypted mail.
 
-While the deletion is scheduled, or KyIdentity allows it for a suspended organisation, the page offers **Download your data**: a sign-in for the mail export
-and nothing else, for an hour. It replaces the browser's sign-in, so the person signs in once more
+While the deletion is scheduled, or KyIdentity allows it for a suspended organisation, the page offers **Download your data**: a sign-in for the export of
+mail and contacts and nothing else, for an hour. The key for the address book is kept only while that page is open. It replaces the browser's sign-in, so the person signs in once more
 when the organisation is active again. Phones and agent tokens never get one. If the organisation is
 stopped once more, KyIdentity's logout ends this sign-in at once.
 

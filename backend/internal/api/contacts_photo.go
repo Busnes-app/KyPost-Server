@@ -12,6 +12,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -60,6 +61,10 @@ var contentTypeExt = map[string]string{
 // elsewhere (see withMailAuth on its route registration).
 func (s *Server) handleContactPhoto(w http.ResponseWriter, r *http.Request) {
 	store, err := s.contactsFor(r)
+	if errors.Is(err, fs.ErrNotExist) { // exportOnlyFinds
+		http.Error(w, "contact not found", http.StatusNotFound)
+		return
+	}
 	if err != nil {
 		http.Error(w, "failed to open contacts store", documentStatus(err, http.StatusInternalServerError))
 		return

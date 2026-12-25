@@ -232,6 +232,16 @@ func (s *LifecycleStore) RecordLogoutEvent(ev LogoutEvent, jti string) (bool, er
 	return fresh, err
 }
 
+// LogoutRecorded reports whether RecordLogoutEvent recorded a logout under jti.
+func (s *LifecycleStore) LogoutRecorded(issuer, clientID, jti string) (seen bool, err error) {
+	err = s.authority().View(context.Background(), func(r authorityReader) error {
+		logouts, err := r.Logouts()
+		_, seen = logouts[logoutKey(issuer, clientID, jti)]
+		return err
+	})
+	return seen, err
+}
+
 // NewLogoutEvent is the event RecordLogout records for c, which says which sessions it ends.
 func NewLogoutEvent(clientID string, c oidcverify.LogoutClaims, retainUntil time.Time) LogoutEvent {
 	return LogoutEvent{
