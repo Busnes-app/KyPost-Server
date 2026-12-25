@@ -631,6 +631,7 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	{"calendar_sealed_sends", "queued", "INTEGER NOT NULL DEFAULT 0"},
 	{"calendar_sealed_sends", "claimed_at", "INTEGER NOT NULL DEFAULT 0"},
 	{"calendar_sealed_sends", "busy_since", "INTEGER NOT NULL DEFAULT 0"},
+	{"calendar_sealed_sends", "arrival", "INTEGER NOT NULL DEFAULT 0"},
 	{"calendar_sealed_sends", "kind", "TEXT NOT NULL DEFAULT ''"},
 	{"spam_report_intents", "move_next_attempt_at", "BIGINT NOT NULL DEFAULT 0"},
 	{"spam_report_cancel_fences", "move_next_attempt_at", "BIGINT NOT NULL DEFAULT 0"},

@@ -40,10 +40,11 @@ SSO settings produced is kept, so a KyIdentity outage alone does not unpair a
 working KyCalendar. `no_peer`, refused client credentials, a bad answer or
 changed settings unpair at once. SSO off, or no pairing either way, is off.
 
-Off: `POST /api/calendar/itip/send` answers 404 `kycalendar_off` and nothing
-is forwarded. Outbound calls are HTTPS only, never follow a redirect, and
-never reach loopback, unspecified, link-local or multicast addresses; the
-host is resolved once and the checked address dialled.
+Off, and on every multi-tenant server: `POST /api/calendar/itip/send`
+answers 404 `kycalendar_off` and nothing is forwarded. Outbound calls are
+HTTPS only, never follow a redirect, and never reach loopback, unspecified,
+link-local or multicast addresses; the host is resolved once and the
+checked address dialled.
 
 `GET /api/admin/kycalendar` (administrators) reports `{source, connected,
 url, reason}`: `source` is `kyidentity`, `env` or empty; never the secret.
@@ -65,7 +66,7 @@ shared secret; headers via `Headers.Apply` / `FromRequest`.
 
 | Event type | Direction | Route |
 |---|---|---|
-| `kycalendar.itip.send` | KyCalendar → KyPost | `POST /api/calendar/itip/send` |
+| `kycalendar.itip.send` | KyCalendar → KyPost | `POST /api/calendar/itip/send` (self-hosted only) |
 | `kypost.itip.inbound` | KyPost → KyCalendar | `POST {KYPOST_KYCALENDAR_URL}/api/itip/inbound` |
 | `kypost.itip.respond` | KyPost → KyCalendar | `POST {KYPOST_KYCALENDAR_URL}/api/itip/respond` |
 | `kypost.task.flag` | KyPost → KyCalendar | `POST {KYPOST_KYCALENDAR_URL}/api/tasks/flag` |

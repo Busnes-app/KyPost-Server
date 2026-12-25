@@ -257,7 +257,7 @@ func TestITIPSealedSMTPFailureReleasesClaim(t *testing.T) {
 	if rec := postSealed(t, f.srv, good); rec.Code != http.StatusServiceUnavailable || answerCode(rec) != "smtp_failed" {
 		t.Fatalf("relay down: %d %s", rec.Code, rec.Body)
 	}
-	if _, fresh, err := f.srv.globalStore.ClaimSealedSend(context.Background(), state.SealedSend{MessageID: "BBBBBBBBBBBBBBBBBBBBBB", UserID: "u", Job: "probe", ExpiresAt: 1}); err != nil || !fresh {
+	if _, fresh, err := f.srv.globalStore.ClaimSealedSend(context.Background(), state.SealedSend{MessageID: state.KyCalendarClaim(f.userID, "BBBBBBBBBBBBBBBBBBBBBB"), UserID: f.userID, Job: "probe", ExpiresAt: 1}); err != nil || !fresh {
 		t.Fatal("a send that never went out kept its message ID", fresh, err)
 	}
 }
@@ -290,7 +290,7 @@ func TestSealedSweeperRunsWithoutKeys(t *testing.T) {
 	go func() { f.srv.StartSealedSendSweeper(running); close(done) }() // it sweeps at once
 	defer func() { cancel(); <-done }()
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		rows, err := f.srv.globalStore.ExpiredSealedSends(ctx, time.Now().Unix(), 10)
+		rows, err := f.srv.globalStore.ExpiredSealedSends(ctx, time.Now().Unix(), state.SealedSend{}, 10)
 		if err == nil && len(rows) == 0 {
 			return
 		}

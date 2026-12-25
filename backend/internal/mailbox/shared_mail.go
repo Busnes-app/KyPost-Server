@@ -310,6 +310,22 @@ type incomingShared struct {
 	labels, at           string
 }
 
+func (s *Store) replaceableObjectsShared(ctx context.Context, id int64) (out []storedBody, err error) {
+	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT object, size, sha256 FROM kypost_mail.bodies
+ WHERE org_id = $1 AND mailbox_id = $2 AND (message_id = $3 OR message_id = (SELECT replacement_id FROM kypost_mail.incoming_replacements
+  WHERE org_id = $1 AND mailbox_id = $2 AND source_id = $3))`, s.org(), s.mbx(), id)
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (b storedBody, err error) {
+			return b, row.Scan(&b.object, &b.size, &b.sum)
+		})
+		return err
+	})
+	return out, err
+}
+
 // readIncomingShared reads INBOX message id's body (refusing one over its
 // limit before its bytes leave the database) and flags in one statement,
 // locking the row when lock is set.
@@ -362,11 +378,9 @@ func (c *Client) prepareIncomingShared(ctx context.Context, uid int) (source ima
 	return source, err
 }
 
-func (c *Client) replaceIncomingShared(ctx context.Context, source imapadapter.IncomingSource, marker string, encrypted []byte, headers mail.Header) (int, error) {
+func (c *Client) replaceIncomingShared(ctx context.Context, source imapadapter.IncomingSource, marker string, encrypted []byte, headers mail.Header, stored []byte, pending *pendingBody) (int, error) {
 	s := c.store
 	var id int
-	var pending *pendingBody
-	defer func() { s.release(ctx, pending) }()
 	err := s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
 		var oldMarker, oldHash, cipherHash string
 		err := tx.QueryRow(ctx, `SELECT marker, source_hash, ciphertext_hash, replacement_id FROM kypost_mail.incoming_replacements
@@ -394,10 +408,6 @@ func (c *Client) replaceIncomingShared(ctx context.Context, source imapadapter.I
 		}
 		if used.Records >= int64(s.limits.Records) || int64(len(encrypted)-len(raw)) > s.limits.PayloadBytes-used.Bytes {
 			return ErrCapacity
-		}
-		var stored []byte
-		if stored, pending, err = s.stash(ctx, encrypted, false); err != nil {
-			return err
 		}
 		// Current flags and date, read under the row lock, not the prepare snapshot.
 		replacement, err := s.insertMessageShared(ctx, tx, newMessage{folder: "INBOX", raw: encrypted, stored: stored, pending: pending,
@@ -529,9 +539,13 @@ func (c *Client) replaceRawCASShared(ctx context.Context, folder string, uid int
 	s := c.store
 	limit := s.limits.MessageBytes
 	var delta int64
-	var pending *pendingBody
-	defer func() { s.release(ctx, pending) }()
-	err := s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+	ctx, stored, pending, kept, err := c.beforeReplacement(ctx, folder, int64(uid), expectedSHA256, newRaw, keep)
+	defer s.release(ctx, kept)
+	defer s.release(ctx, pending)
+	if err != nil {
+		return 0, err
+	}
+	err = s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
 		var b storedBody
 		var size int64
 		var object *string
@@ -579,13 +593,8 @@ func (c *Client) replaceRawCASShared(ctx context.Context, folder string, uid int
 		if err != nil {
 			return err
 		}
-		var stored []byte
-		if stored, pending, err = s.stash(ctx, newRaw, false); err != nil {
-			return err
-		}
 		// The tokens follow the new bytes too, at the version read under the
-		// row lock a rotation waits for (insertMessageShared), taken after the
-		// upload; the body's usage trigger and changeShared below take the
+		// row lock a rotation waits for (insertMessageShared); the body's usage trigger and changeShared below take the
 		// same lock, so it is never upgraded.
 		var ver int
 		if err := tx.QueryRow(ctx, `SELECT active_thread_key_ver FROM kypost_mail.mailboxes WHERE org_id = $1 AND mailbox_id = $2 FOR NO KEY UPDATE`,
@@ -608,13 +617,12 @@ func (c *Client) replaceRawCASShared(ctx context.Context, folder string, uid int
 			if err := tx.QueryRow(ctx, `SELECT digest FROM kypost_mail.messages WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`, s.org(), s.mbx(), int64(uid)).Scan(&digest); err != nil {
 				return err
 			}
-			kept, err := s.keepOriginal(ctx, oldRaw, digest, object == nil)
-			if err != nil {
+			if err := checkKept(kept, digest, expectedSHA256, object == nil); err != nil {
 				return err
 			}
-			if kept != "" {
+			if kept != nil {
 				if _, err := tx.Exec(ctx, `INSERT INTO kypost_mail.body_tombstones (org_id, mailbox_id, object, at) VALUES ($1, $2, $3, `+sharedNow+`)`,
-					s.org(), s.mbx(), kept); err != nil {
+					s.org(), s.mbx(), kept.object); err != nil {
 					return err
 				}
 			}
@@ -646,7 +654,7 @@ func (c *Client) replaceRawCASShared(ctx context.Context, folder string, uid int
 		if err := s.changeShared(ctx, tx, int64(uid), folder, false); err != nil {
 			return err
 		}
-		return committing(pending)
+		return committing(pending, kept)
 	})
 	if err != nil {
 		return 0, err

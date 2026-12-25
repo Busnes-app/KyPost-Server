@@ -38,10 +38,10 @@ func TestSealedSendRows(t *testing.T) {
 	if err := s.ForgetSealedSend(ctx, SealedSend{MessageID: "m1", UserID: "u1", Job: "j2", ExpiresAt: 100}); err != nil {
 		t.Fatal(err)
 	}
-	if rows, err := s.ExpiredSealedSends(ctx, 100, 10); err != nil || len(rows) != 1 || rows[0].SealedSend != r {
+	if rows, err := s.ExpiredSealedSends(ctx, 100, SealedSend{}, 10); err != nil || len(rows) != 1 || rows[0].SealedSend != r {
 		t.Fatal("another attempt released the claim", rows, err)
 	}
-	if rows, err := s.ExpiredSealedSends(ctx, 99, 10); err != nil || len(rows) != 0 {
+	if rows, err := s.ExpiredSealedSends(ctx, 99, SealedSend{}, 10); err != nil || len(rows) != 0 {
 		t.Fatal("listed before expiry", rows, err)
 	}
 	if n, err := s.UserRows(ctx, []string{"u1"}); err != nil || n != 1 {
@@ -173,6 +173,94 @@ func TestCalendarSendRows(t *testing.T) {
 	claim(&third, at.Add(29*24*time.Hour), SealedStored, "j3")
 }
 
+// Messages about one event keep the order they arrived in: within one second whatever their IDs are,
+// and after a takeover, which is later than the newer message. A takeover hears that it was replaced,
+// and the newer message hears when one it is about to replace was taken over.
+func TestCalendarSendOrder(t *testing.T) {
+	ctx, s, at := t.Context(), newScheduledStore(t), time.Unix(1_800_000_000, 0)
+	claim := func(id, event string, now time.Time) CalendarSend {
+		t.Helper()
+		r := CalendarSend{SealedSend: SealedSend{MessageID: id, UserID: "u1", Mailbox: "u1", Job: "job-" + id + now.String(), ExpiresAt: at.Add(time.Hour).Unix()}, Event: event}
+		if got, err := s.ClaimCalendarSend(ctx, &r, now); err != nil || got != SealedFree {
+			t.Fatal(id, got, err)
+		}
+		return r
+	}
+	older := func(r CalendarSend) (out []CalendarSend) {
+		t.Helper()
+		out, _, err := s.OlderCalendarSends(ctx, r, at.Add(time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	invitation, cancel := claim("z", "e1", at), claim("a", "e1", at)
+	if rows := older(cancel); len(rows) != 1 || rows[0].MessageID != "z" || len(older(invitation)) != 0 {
+		t.Fatal("two in one second", rows, older(invitation))
+	}
+	read := older(cancel)[0]
+	again := claim("z", "e1", at.Add(5*time.Minute))
+	if rows := older(cancel); again.Job != invitation.Job || again.Code != "" || len(rows) != 1 || len(older(again)) != 0 {
+		t.Fatal("after a takeover", again, rows, older(again))
+	}
+	if still, err := s.NoteSuperseded(ctx, read); err != nil || still {
+		t.Fatal("replaced while another attempt runs", err)
+	}
+	note := func(want bool) {
+		t.Helper()
+		if still, err := s.NoteSuperseded(ctx, older(cancel)[0]); err != nil || still != want {
+			t.Fatal(still, err)
+		}
+	}
+	note(true)
+	if r := claim("z", "e1", at.Add(10*time.Minute)); r.Code != "superseded" {
+		t.Fatal("a repeat doesn't hear that it was replaced", r)
+	}
+	code := func(want string) {
+		t.Helper()
+		if rows, err := s.CalendarSends(ctx, "u1", []string{"z"}); err != nil || rows["z"].Code != want {
+			t.Fatal(rows, err, "want", want)
+		}
+	}
+	if err := s.ClearSuperseded(ctx, again.Job); err != nil {
+		t.Fatal(err)
+	}
+	code("")
+	// A reason that is there stays, and isn't taken back with the note.
+	if err := s.NoteSealedSendEnd(ctx, again.Job, "send_safety"); err != nil {
+		t.Fatal(err)
+	}
+	note(true)
+	if err := s.ClearSuperseded(ctx, again.Job); err != nil {
+		t.Fatal(err)
+	}
+	code("send_safety")
+	if r := claim("other", "e2", at); r.Arrival != 1 {
+		t.Fatal("events count apart", r.Arrival)
+	}
+}
+
+// An attempt that took a claim over and stored nothing gives back its lease only: the row and its
+// job stay, since the attempt before it may still store that job.
+func TestCalendarSendLeave(t *testing.T) {
+	ctx, s, at := t.Context(), newScheduledStore(t), time.Unix(1_800_000_000, 0)
+	claim := func(job string, now time.Time) CalendarSend {
+		t.Helper()
+		r := CalendarSend{SealedSend: SealedSend{MessageID: "m1", UserID: "u1", Mailbox: "u1", Job: job, ExpiresAt: at.Add(time.Hour).Unix()}, Event: "e1"}
+		if got, err := s.ClaimCalendarSend(ctx, &r, now); err != nil || got != SealedFree || r.Job != "j1" || r.Arrival != 1 {
+			t.Fatal(r, got, err)
+		}
+		return r
+	}
+	first, second := claim("j1", at), claim("j2", at.Add(2*time.Minute))
+	for _, r := range []CalendarSend{first, second} { // the first one's lease is over: nothing to give back
+		if err := s.LeaveCalendarSend(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claim("j3", at.Add(2*time.Minute))
+}
+
 // The sweep read an expired claim; before it deletes it, a retry takes the claim up, under a new
 // job or its old one. It stays, so a third request can't take the message ID as new and send again.
 func TestSweepSparesAClaimTakenUpAgain(t *testing.T) {
@@ -183,7 +271,7 @@ func TestSweepSparesAClaimTakenUpAgain(t *testing.T) {
 		if _, fresh, err := s.ClaimSealedSend(ctx, r); err != nil || !fresh {
 			t.Fatal(fresh, err)
 		}
-		read, err := s.ExpiredSealedSends(ctx, 100, 10)
+		read, err := s.ExpiredSealedSends(ctx, 100, SealedSend{}, 10)
 		if err != nil || len(read) != 1 || read[0].SealedSend != r {
 			t.Fatal(i, read, err)
 		}
@@ -203,7 +291,7 @@ func TestSweepSparesAClaimTakenUpAgain(t *testing.T) {
 		if err := s.ForgetSealedSend(ctx, got); err != nil {
 			t.Fatal(err)
 		}
-		if rows, err := s.ExpiredSealedSends(ctx, 200, 10); err != nil || len(rows) != 0 {
+		if rows, err := s.ExpiredSealedSends(ctx, 200, SealedSend{}, 10); err != nil || len(rows) != 0 {
 			t.Fatal("not deleted as read", rows, err)
 		}
 	}
@@ -247,7 +335,7 @@ func TestSealedSendMoveWithTheSameValues(t *testing.T) {
 	if err := s.ForgetSealedSend(ctx, r); err != nil {
 		t.Fatal(err)
 	}
-	if rows, err := s.ExpiredSealedSends(ctx, 100, 10); err != nil || len(rows) != 0 {
+	if rows, err := s.ExpiredSealedSends(ctx, 100, SealedSend{}, 10); err != nil || len(rows) != 0 {
 		t.Fatal("not deleted as read", rows, err)
 	}
 }

@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -132,6 +133,9 @@ func (s *Server) calendarSend(ctx context.Context, eventID string, body []byte) 
 	if err != nil || !s.sealedKeys.Serves(req.Cell) || s.globalStore == nil {
 		return "", refuse(http.StatusNotFound, "sealed_off", "")
 	}
+	if !guestAddress(req.Recipient) {
+		return "", refuse(http.StatusBadRequest, "bad_body", "")
+	}
 	now := time.Now()
 	switch {
 	case time.Unix(req.Expires, 0).After(now.Add(kycalendar.SealedMaxAhead)):
@@ -197,7 +201,7 @@ func (s *Server) calendarSend(ctx context.Context, eventID string, body []byte) 
 	found, err := s.calendarClass(ctx, u.ID, req.Recipient)
 	switch {
 	case err != nil:
-		s.logger.Error("kycalendar recipient class unknown", "event_id", eventID, "error", err.Error())
+		s.logger.Error("kycalendar recipient class unknown", "event_id", eventID, "error", "directory unavailable")
 		return "", refuse(http.StatusServiceUnavailable, "directory_unavailable", "")
 	case found != classOutside && req.Class == kycalendar.ClassOutside:
 		return "", refuse(http.StatusConflict, "encryption_required", "")
@@ -242,6 +246,9 @@ func (s *Server) calendarSend(ctx context.Context, eventID string, body []byte) 
 		if stored {
 			return "duplicate", s.markCalendarQueued(settle, row)
 		}
+		if row.Code == "superseded" { // a newer message replaced it while nobody was sending it
+			return s.calendarReplaced(settle, row)
+		}
 	}
 	outcome, f := s.calendarQueue(ctx, u, row, eventID, tags.Guest(req.Recipient), object, ics, changed, req.SealedMailV2)
 	if f == nil {
@@ -254,10 +261,33 @@ func (s *Server) calendarSend(ctx context.Context, eventID string, body []byte) 
 	case stored:
 		return "queued", s.markCalendarQueued(settle, row)
 	}
-	if err := s.globalStore.ReleaseCalendarSend(settle, row); err != nil {
+	release := s.globalStore.ReleaseCalendarSend
+	if row.Job != job { // the earlier attempt may still store this job
+		release = s.globalStore.LeaveCalendarSend
+	}
+	if err := release(settle, row); err != nil {
 		s.logger.Error("kycalendar sealed claim not released", "event_id", eventID)
 	}
 	return "", f
+}
+
+// calendarReplaced ends row, which a newer message replaced before it was stored, once that one is
+// stored itself. Sent now, it would reach the guest after the newer one.
+func (s *Server) calendarReplaced(ctx context.Context, row state.CalendarSend) (string, *itipRefusal) {
+	open, err := s.globalStore.NewerCalendarSendOpen(ctx, row)
+	if err != nil {
+		return "", errUnavailable
+	}
+	if open {
+		if err := s.globalStore.LeaveCalendarSend(ctx, row); err != nil {
+			return "", errUnavailable
+		}
+		return "", retrySoon()
+	}
+	if err := s.globalStore.EndCalendarSend(ctx, row.MessageID, "failed", "superseded", time.Now()); err != nil {
+		return "", errUnavailable
+	}
+	return "duplicate", nil
 }
 
 func retrySoon() *itipRefusal {
@@ -321,20 +351,28 @@ func (s *Server) calendarQueue(ctx context.Context, u users.User, row state.Cale
 	if u.PGPKeyring != nil {
 		job.MaterialGeneration = u.PGPKeyring.MaterialGeneration
 	}
-	for i, o := range older {
-		older[i].Code = "superseded"
-		job.Supersedes = append(job.Supersedes, o.Job)
-		// Before it ends: afterwards nobody could tell why. If it doesn't, the note is never read.
-		if err := s.globalStore.NoteSealedSendEnd(ctx, o.Job, "superseded"); err != nil {
-			return "", errUnavailable
+	settle := context.WithoutCancel(ctx)
+	unnote := func() error {
+		var failed error
+		for _, o := range older {
+			failed = errors.Join(failed, s.globalStore.ClearSuperseded(settle, o.Job))
 		}
+		return failed
+	}
+	for i, o := range older {
+		job.Supersedes = append(job.Supersedes, o.Job)
+		// Before it ends: afterwards nobody could tell why.
+		if still, err := s.globalStore.NoteSuperseded(ctx, o); err != nil || !still {
+			_ = unnote()
+			return "", retrySoon()
+		}
+		older[i].Code = cmp.Or(o.Code, "superseded")
 	}
 	first, err := s.nativeOutbound().Send(ctx, row.Mailbox, row.Job, job)
-	if first.NotStored || errors.Is(err, mailbox.ErrOutboundBusy) {
-		for _, o := range older {
-			if err := s.globalStore.NoteSealedSendEnd(context.WithoutCancel(ctx), o.Job, ""); err != nil {
-				return "", errUnavailable
-			}
+	if !first.Accepted && len(older) > 0 {
+		// Where nobody can tell whether it is stored, the notes stay and a repeat settles them.
+		if stored, unknown := s.calendarStored(settle, row); unknown == nil && !stored && unnote() != nil {
+			return "", errUnavailable
 		}
 	}
 	if errors.Is(err, mailbox.ErrOutboundBusy) {
@@ -352,13 +390,13 @@ func (s *Server) calendarQueue(ctx context.Context, u users.User, row state.Cale
 			ends = append(ends, row)
 		}
 		for _, o := range ends {
-			if _, _, err := s.calendarEnd(context.WithoutCancel(ctx), o); err != nil {
+			if _, _, err := s.calendarEnd(settle, o); err != nil {
 				s.logger.Error("kycalendar send not settled yet", "correlation_id", o.Job, "error", err.Error())
 			}
 		}
 	}
 	if first.Accepted {
-		return "sent", s.markCalendarQueued(context.WithoutCancel(ctx), row)
+		return "sent", s.markCalendarQueued(settle, row)
 	}
 	return "", sendRefusal(err, 0)
 }
@@ -515,6 +553,12 @@ func (s *Server) calendarClassFits(ctx context.Context, class string, recipients
 	return true, nil
 }
 
+// guestAddress reports a bare address in small letters that mail can go to.
+func guestAddress(a string) bool {
+	_, err := asciiAddress(a)
+	return err == nil && kycalendar.BareLower(a)
+}
+
 // maxCalendarGuests is how many guests one question may name.
 const maxCalendarGuests = 25
 
@@ -528,7 +572,7 @@ func (s *Server) handleCalendarRecipients(w http.ResponseWriter, r *http.Request
 			Recipients []string `json:"recipients"`
 		}
 		if !strictJSON(body, &req) || req.Sub == "" || req.Issuer == "" || len(req.Recipients) == 0 || len(req.Recipients) > maxCalendarGuests ||
-			slices.ContainsFunc(req.Recipients, func(a string) bool { return !kycalendar.BareLower(a) }) {
+			slices.ContainsFunc(req.Recipients, func(a string) bool { return !guestAddress(a) }) {
 			return 0, nil, refuse(http.StatusBadRequest, "bad_body", "")
 		}
 		u, _, f := s.calendarUser(body, calendarPerson{req.Issuer, req.Sub})
@@ -544,6 +588,11 @@ func (s *Server) handleCalendarRecipients(w http.ResponseWriter, r *http.Request
 			return 0, nil, errUnavailable
 		} else if allowed, _ := o.ExternalAllowed(time.Now()); !allowed {
 			return 0, nil, refuse(http.StatusForbidden, "external_send_blocked", "")
+		}
+		if on, err := s.calendarSends(ctx, u.OrgID); err != nil {
+			return 0, nil, errUnavailable
+		} else if !on {
+			return 0, nil, refuse(http.StatusNotFound, "sealed_off", "")
 		}
 		classes, err := s.calendarClasses(ctx, u.ID, req.Recipients)
 		if err != nil {
@@ -648,47 +697,79 @@ func (s *Server) calendarEnd(ctx context.Context, row state.CalendarSend) (end, 
 	if err != nil || len(statuses) == 0 {
 		return "", "", err
 	}
-	switch statuses[0].State {
-	case "accepted":
-		end = "handed_over"
-	case "failed":
-		if end, code = "failed", row.Code; code == "" {
-			code = "refused_by_server"
-		}
-	case "uncertain":
-		end, code = "failed", "uncertain"
-	default:
+	if end, code = calendarEndOf(statuses[0].State, row.Code); end == "" {
 		return "", "", nil
 	}
 	return end, code, s.globalStore.EndCalendarSend(ctx, row.MessageID, end, code, time.Now())
 }
 
+// calendarEndOf is what KyCalendar hears of a delivery that ended as st, "" while it hasn't. noted
+// is the reason written down before.
+func calendarEndOf(st, noted string) (end, code string) {
+	switch st {
+	case "accepted":
+		return "handed_over", ""
+	case "failed":
+		return "failed", cmp.Or(noted, "refused_by_server")
+	case "uncertain":
+		return "failed", "uncertain"
+	}
+	return "", ""
+}
+
 // endCalendarSend ends a send whose 24 hours are over, makes the outbox let go of what it still
 // holds, and keeps the end alone.
 func (s *Server) endCalendarSend(ctx context.Context, row state.CalendarSend, now time.Time) {
-	failed := func(err error) {
-		s.logger.Error("kycalendar sealed job not expired yet", "correlation_id", row.Job, "error", err.Error())
-	}
 	end, _, err := s.calendarEnd(ctx, row)
-	if err != nil {
-		failed(err)
-		return
+	var last string
+	done := false
+	if err == nil && end == "" {
+		err = s.globalStore.NoteExpiring(ctx, row.Job)
 	}
-	done, err := s.nativeOutbound().Expire(ctx, row.Mailbox, row.Job, now)
-	if err != nil {
-		failed(err)
-		return
+	if err == nil {
+		last, done, err = s.nativeOutbound().Expire(ctx, row.Mailbox, row.Job, now)
 	}
-	if !done {
+	if err == nil && !done {
 		return // an attempt is still running
 	}
-	if end == "" {
-		err = s.globalStore.EndCalendarSend(ctx, row.MessageID, "expired", "", now)
+	if err == nil && end == "" {
+		// It may have ended since it was read above, so what counts is what the expiry found.
+		err = s.endExpired(ctx, row, last, now)
 	}
 	if err == nil {
 		err = s.globalStore.KeepCalendarEnd(ctx, row.MessageID, now)
 	}
-	if err != nil {
-		failed(err)
+	if err != nil { // its text can name an address or an account
+		s.logger.Error("kycalendar sealed job not expired yet", "correlation_id", row.Job, "error", "storage unavailable")
 	}
+}
+
+// endExpired writes the end of an expired send whose delivery had ended as last, "" when it never
+// went out.
+func (s *Server) endExpired(ctx context.Context, row state.CalendarSend, last string, now time.Time) error {
+	noted := row.Code
+	if last == "failed" { // with the reason noted just before
+		rows, err := s.globalStore.CalendarSends(ctx, row.UserID, []string{row.MessageID})
+		if err != nil {
+			return err
+		}
+		if noted = rows[row.MessageID].Code; noted == "uncertain" { // from NoteExpiring, but it is known
+			noted = ""
+		}
+	}
+	end, code := calendarEndOf(last, noted)
+	return s.globalStore.EndCalendarSend(ctx, row.MessageID, cmp.Or(end, "expired"), code, now)
+}
+
+// calendarSends reports whether orgID's people can send to guests outside: version 2 is on, with
+// sending keys for the organisation's cell.
+func (s *Server) calendarSends(ctx context.Context, orgID string) (bool, error) {
+	if _, err := kycalendar.LoadTags(); err != nil || s.globalStore == nil {
+		return false, nil
+	}
+	cell, err := tenancy.OrgCell(ctx, s.tenancy, orgID, s.staffOrg, s.cells)
+	if errors.Is(err, tenancy.ErrOrgCell) {
+		return false, nil
+	}
+	return err == nil && s.sealedKeys.Serves(cell), err
 }

@@ -41,18 +41,21 @@ func TestNativeOutboxExpiresSealedJobs(t *testing.T) {
 					must(t, s.CompleteOutbound(ctx, outboxMaster, outboxTestID, 0, claim, submission))
 				}
 			}
-			if done, err := s.ExpireOutbound(ctx, outboxMaster, outboxTestID, at.Add(-time.Second)); state != "accepted" && (done || !errors.Is(err, ErrOutbound)) {
+			if _, done, err := s.ExpireOutbound(ctx, outboxMaster, outboxTestID, at.Add(-time.Second)); state != "accepted" && (done || !errors.Is(err, ErrOutbound)) {
 				t.Fatal("expired before ExpiresAt", done, err)
 			}
-			done, err := s.ExpireOutbound(ctx, outboxMaster, outboxTestID, at)
+			end, done, err := s.ExpireOutbound(ctx, outboxMaster, outboxTestID, at)
 			must(t, err)
 			if state == "submitting" {
 				// An in-flight claim gets its grace, then is ended too.
 				if done || outboxCiphertext(t, s, outboxTestID) != whole {
 					t.Fatal("ended a submission inside its grace")
 				}
-				done, err = s.ExpireOutbound(ctx, outboxMaster, outboxTestID, at.Add(submittingGrace))
+				end, done, err = s.ExpireOutbound(ctx, outboxMaster, outboxTestID, at.Add(submittingGrace))
 				must(t, err)
+			}
+			if want := map[string]string{"uncertain": "uncertain", "submitting": "uncertain", "accepted": "accepted"}[state]; end != want {
+				t.Fatalf("it had ended as %q, want %q", end, want)
 			}
 			if !done || outboxCiphertext(t, s, outboxTestID) >= whole {
 				t.Fatal("expired job not compacted", done)
@@ -67,7 +70,7 @@ func TestNativeOutboxExpiresSealedJobs(t *testing.T) {
 			if pending, err := s.PendingOutbound(ctx, 10); err != nil || len(pending) != 0 {
 				t.Fatal("expired job still scheduled", pending, err)
 			}
-			if done, err := s.ExpireOutbound(ctx, outboxMaster, outboxTestID, at); !done || err != nil {
+			if _, done, err := s.ExpireOutbound(ctx, outboxMaster, outboxTestID, at); !done || err != nil {
 				t.Fatal("second expiry", done, err)
 			}
 		})
@@ -77,14 +80,14 @@ func TestNativeOutboxExpiresSealedJobs(t *testing.T) {
 			s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
 			must(t, s.QueueOutbound(ctx, outboxMaster, outboxTestID, job))
 			whole := outboxCiphertext(t, s, outboxTestID)
-			if done, err := s.ExpireOutbound(ctx, outboxMaster, outboxTestID, at.Add(48*time.Hour)); done || !errors.Is(err, ErrOutbound) || outboxCiphertext(t, s, outboxTestID) != whole {
+			if _, done, err := s.ExpireOutbound(ctx, outboxMaster, outboxTestID, at.Add(48*time.Hour)); done || !errors.Is(err, ErrOutbound) || outboxCiphertext(t, s, outboxTestID) != whole {
 				t.Fatal(name, "expired", done, err)
 			}
 		}
 	})
 	t.Run("absent job", func(t *testing.T) {
 		s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
-		if done, err := s.ExpireOutbound(ctx, outboxMaster, outboxTestID, at); !done || err != nil {
+		if _, done, err := s.ExpireOutbound(ctx, outboxMaster, outboxTestID, at); !done || err != nil {
 			t.Fatal("absent job", done, err)
 		}
 	})

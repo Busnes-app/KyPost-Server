@@ -51,10 +51,11 @@ func writeITIP(w http.ResponseWriter, status int, code, msg string) {
 }
 
 // handleITIPSend mails an iTIP object for KyCalendar from the user's own
-// mailbox. Signature only; every check below is a refusal KyCalendar records.
+// mailbox. Signature only; every check below is a refusal KyCalendar records. Self-hosted only:
+// a multi-tenant server takes the sealed route.
 func (s *Server) handleITIPSend(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if !s.kycal.Available() {
+	if s.multiTenant() || !s.kycal.Available() {
 		writeITIP(w, http.StatusNotFound, "kycalendar_off", "KyCalendar is not configured on this server")
 		return
 	}

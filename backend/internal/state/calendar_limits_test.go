@@ -303,3 +303,27 @@ func TestCalendarSendReleaseCounts(t *testing.T) {
 		left(calendarNewPerPerson - 1 + i)
 	}
 }
+
+// Ending a lease alone keeps what the message counted: an earlier attempt may still store it. Its
+// end, also as replaced, gives the count back.
+func TestCalendarSendLeaveKeepsCount(t *testing.T) {
+	l := newLimits(t)
+	left := func(want int) {
+		t.Helper()
+		if n, err := l.CalendarInvitesLeft(t.Context(), "u", "o", l.at); err != nil || n != want {
+			t.Fatal(n, err, "want", want)
+		}
+	}
+	l.want(CalendarNew, nil)(l.send("u", "o", "e", "a", "REQUEST"))
+	left(calendarNewPerPerson - 1)
+	rows, err := l.CalendarSends(t.Context(), "u", []string{l.ids["e"]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.LeaveCalendarSend(t.Context(), rows[l.ids["e"]]); err != nil {
+		t.Fatal(err)
+	}
+	left(calendarNewPerPerson - 1)
+	l.end("e", "failed", "superseded")
+	left(calendarNewPerPerson)
+}

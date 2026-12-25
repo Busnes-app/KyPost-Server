@@ -65,8 +65,8 @@ func newCalendarFixture(t *testing.T) *calendarFixture {
 	base, _ := url.Parse("https://cal.example.com")
 	s.SetKyCalendar(kycalendar.New(base, kycalSecret, http.DefaultTransport))
 	priv := must1(xwing.Generate())
-	raw, _ := json.Marshal(map[string]any{"format": "kypost-sending-keys/1", "cells": map[string]any{
-		"us-east-2": []map[string]any{{"version": 3, "seed": priv.Seed(), "not_after": time.Now().Add(time.Hour).Unix()}}}})
+	key := []map[string]any{{"version": 3, "seed": priv.Seed(), "not_after": time.Now().Add(time.Hour).Unix()}}
+	raw, _ := json.Marshal(map[string]any{"format": "kypost-sending-keys/1", "cells": map[string]any{"us-east-2": key, testCell: key}})
 	s.SetSealedKeys(must1(kycalendar.ParseSealedKeys(raw)))
 	check(fx.orgFixture, os.WriteFile(filepath.Join(config.SecretDir(), "calendar-hash.key"), []byte("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="), 0o600))
 	on := true
@@ -422,6 +422,85 @@ func TestCalendarSendSupersedes(t *testing.T) {
 	}
 }
 
+// An older message that comes again after a newer one is stored neither ends that one nor goes out
+// after it. While the newer one isn't known to be stored, it is asked to come again.
+func TestCalendarSendRepeatedAfterANewerOne(t *testing.T) {
+	fx := newCalendarFixture(t)
+	path := filepath.Join(fx.srv.stateDir, "state.db")
+	claimed := func(m kycalendar.SealedMailV2, change string, args ...any) {
+		fx.exec(path, state.Kind, `UPDATE calendar_sealed_sends SET `+change+` WHERE message_id = ?`, append(args, state.KyCalendarClaim(fx.a.ID, m.MessageID))...)
+	}
+	old := fx.mail("REQUEST", outsider)
+	b := fx.body(old, fx.event("REQUEST", fx.from, outsider, 0))
+	tags := must1(kycalendar.LoadTags())
+	row := state.CalendarSend{SealedSend: state.SealedSend{MessageID: state.KyCalendarClaim(fx.a.ID, old.MessageID), UserID: fx.a.ID, Mailbox: fx.a.ID, Job: newID(fx.orgFixture), ExpiresAt: old.Expires},
+		Event: tags.Event(fx.a.OrgID, fx.a.ID, "event-1", fx.from, outsider)}
+	if got, err := fx.srv.globalStore.ClaimCalendarSend(t.Context(), &row, time.Now().Add(-3*time.Minute)); err != nil || got != state.SealedFree {
+		t.Fatal(got, err)
+	}
+	cancel := fx.mail("CANCEL", outsider)
+	if status, got := fx.post(fx.body(cancel, fx.event("CANCEL", fx.from, outsider, 1))); status != 202 || got != "queued" {
+		t.Fatal(status, got)
+	}
+	fx.dueNow(fx.row(cancel.MessageID).Job)
+	claimed(cancel, "queued = 0")
+	if status, got := fx.post(b); status != 503 || got != "unavailable" {
+		t.Error("while the newer one isn't known to be stored:", status, got)
+	}
+	claimed(cancel, "queued = 1")
+	if status, got := fx.post(b); status != 200 || got != "duplicate" {
+		t.Error("after the newer one:", status, got)
+	}
+	if got := fx.ask(old.MessageID, cancel.MessageID); !slices.Equal(got, []string{"failed superseded", "waiting"}) {
+		t.Error(got)
+	}
+	if ids := must1(fx.box.PendingOutbound(t.Context(), 10)); len(ids) != 1 {
+		t.Error("waiting to go out:", ids)
+	}
+}
+
+// A repeat that took a claim over and is refused leaves it with its job ID, which the attempt before
+// it may still store. The next repeat sends under the same one.
+func TestCalendarSendRefusedAfterATakeover(t *testing.T) {
+	fx := newCalendarFixture(t)
+	m := fx.mail("REQUEST", outsider)
+	b := fx.body(m, fx.event("REQUEST", fx.from, outsider, 0))
+	tags := must1(kycalendar.LoadTags())
+	first := newID(fx.orgFixture)
+	row := state.CalendarSend{SealedSend: state.SealedSend{MessageID: state.KyCalendarClaim(fx.a.ID, m.MessageID), UserID: fx.a.ID, Mailbox: fx.a.ID, Job: first, ExpiresAt: m.Expires},
+		Event: tags.Event(fx.a.OrgID, fx.a.ID, "event-1", fx.from, outsider)}
+	if got, err := fx.srv.globalStore.ClaimCalendarSend(t.Context(), &row, time.Now().Add(-3*time.Minute)); err != nil || got != state.SealedFree {
+		t.Fatal(got, err)
+	}
+	// Another message about the event is being stored, so this one is told to come again.
+	before := row
+	before.MessageID, before.Job = state.KyCalendarClaim(fx.a.ID, fx.id()), newID(fx.orgFixture)
+	if got, err := fx.srv.globalStore.ClaimCalendarSend(t.Context(), &before, time.Now()); err != nil || got != state.SealedFree {
+		t.Fatal(got, err)
+	}
+	path := filepath.Join(fx.srv.stateDir, "state.db")
+	fx.exec(path, state.Kind, `UPDATE calendar_sealed_sends SET arrival = 0 WHERE message_id = ?`, before.MessageID)
+	if status, got := fx.post(b); status != 503 || got != "unavailable" || fx.row(m.MessageID).Job != first {
+		t.Fatal("refused:", status, got, fx.row(m.MessageID))
+	}
+	fx.exec(path, state.Kind, `DELETE FROM calendar_sealed_sends WHERE message_id = ?`, before.MessageID)
+	if status, got := fx.post(b); status != 202 || got != "queued" || fx.row(m.MessageID).Job != first {
+		t.Error("again:", status, got, fx.row(m.MessageID))
+	}
+}
+
+// The plain route is for self-hosted servers: here a message comes sealed or not at all.
+func TestCalendarPlainRouteIsSelfHosted(t *testing.T) {
+	fx := newCalendarFixture(t)
+	if status, got, _ := fx.signed("/api/calendar/itip/send", kycalendar.EventSend, newID(fx.orgFixture), map[string]any{"sub": fx.sub, "issuer": fx.iss, "from": fx.from,
+		"recipients": []string{outsider}, "method": "REQUEST", "subject": "Lunch", "text": "Lunch", "ics": fx.event("REQUEST", fx.from, outsider, 0)}); status != 404 || got != "kycalendar_off" {
+		t.Error(status, got)
+	}
+	if ids := must1(fx.box.PendingOutbound(t.Context(), 10)); len(ids) != 0 {
+		t.Error("stored", ids)
+	}
+}
+
 // Every guest knows an event's UID. Messages of two people, in one organization or in two, with the
 // same UID to the same guest neither end each other nor wait for each other.
 func TestCalendarSendSupersedesOnlyOnesOwn(t *testing.T) {
@@ -518,6 +597,10 @@ func TestCalendarSendEnds(t *testing.T) {
 	check(fx.orgFixture, err)
 	check(fx.orgFixture, fx.box.CompleteOutbound(t.Context(), fx.key, unsureJob, 0, claim, mailmsg.ErrSMTPAcceptanceUncertain))
 	waiting, waitingJob := send("d@outside.test")
+	// Broken off while it was being sent: nobody will ever say whether it went out.
+	cut, cutJob := send("e@outside.test")
+	_, _, err = fx.box.ClaimOutbound(t.Context(), fx.key, cutJob, 0, fx.generation(cutJob))
+	check(fx.orgFixture, err)
 	want := []string{"failed refused_by_server", "failed uncertain", "waiting"}
 	if got := fx.ask(refused, unsure, waiting); !slices.Equal(got, want) {
 		t.Error(got)
@@ -530,7 +613,10 @@ func TestCalendarSendEnds(t *testing.T) {
 	if got := fx.ask(refused, unsure, waiting); !slices.Equal(got, want) {
 		t.Error("after its time:", got)
 	}
-	for _, job := range []string{unsureJob, waitingJob} {
+	if got := fx.ask(cut); got[0] != "failed uncertain" {
+		t.Error("broken off, after its time:", got)
+	}
+	for _, job := range []string{unsureJob, waitingJob, cutJob} {
 		if kept, _, _, err := fx.box.ReadOutbound(t.Context(), fx.key, job); err != nil || kept.Deliveries[0].Raw != nil {
 			t.Error("the outbox still has the mail", err)
 		}
@@ -649,6 +735,56 @@ func (fx *calendarFixture) lastJobs(t *testing.T) (jobs []string) {
 	return jobs
 }
 
+// A message whose time ends just as it is tried is left to the sweeper: nothing refused it.
+func TestCalendarSendExpiresDuringATry(t *testing.T) {
+	fx := newCalendarFixture(t)
+	m := fx.mail("REQUEST", outsider)
+	m.Expires = time.Now().Add(3 * time.Second).Unix()
+	if status, got := fx.post(fx.body(m, fx.event("REQUEST", fx.from, outsider, 0))); status != 202 {
+		t.Fatal(status, got)
+	}
+	job := fx.row(m.MessageID).Job
+	fx.dueNow(job)
+	time.Sleep(time.Until(time.Unix(m.Expires, 0)) + 100*time.Millisecond)
+	sender, asked := fx.srv.nativeOutbound(), 0
+	sender.Now = func() time.Time {
+		if asked++; asked == 1 {
+			return time.Unix(m.Expires-1, 0)
+		}
+		return time.Now()
+	}
+	_ = sender.Recover(t.Context(), fx.a.ID, job)
+	if got := fx.ask(m.MessageID); got[0] != "waiting" || fx.row(m.MessageID).Code != "" || asked < 2 {
+		t.Error("after the try:", got, fx.row(m.MessageID).Code, asked)
+	}
+	fx.srv.sweepSealedSends(t.Context(), time.Now())
+	if got := fx.ask(m.MessageID); got[0] != "expired" {
+		t.Error("after the sweep:", got)
+	}
+}
+
+// Claims that can't end now, more than the sweep reads at once, don't keep a later one from ending.
+func TestSweepPassesWhatCannotEnd(t *testing.T) {
+	fx := newCalendarFixture(t)
+	now := time.Now()
+	for i := range sealedSweepPage {
+		// The outbox never answers for a job with such a name.
+		r := state.SealedSend{MessageID: fmt.Sprintf("m%03d", i), UserID: fx.a.ID, Mailbox: fx.a.ID, Job: "unreadable", ExpiresAt: now.Unix() - 1000}
+		if _, _, err := fx.srv.globalStore.ClaimSealedSend(t.Context(), r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	last := state.SealedSend{MessageID: "z", UserID: fx.a.ID, Mailbox: fx.a.ID, Job: newID(fx.orgFixture), ExpiresAt: now.Unix() - 900}
+	if _, _, err := fx.srv.globalStore.ClaimSealedSend(t.Context(), last); err != nil {
+		t.Fatal(err)
+	}
+	fx.srv.sweepSealedSends(t.Context(), now)
+	rows := must1(fx.srv.globalStore.ExpiredSealedSends(t.Context(), now.Unix(), state.SealedSend{}, 2*sealedSweepPage))
+	if len(rows) != sealedSweepPage || slices.ContainsFunc(rows, func(r state.CalendarSend) bool { return r.MessageID == "z" }) {
+		t.Error("left after the sweep:", len(rows))
+	}
+}
+
 // While the organisation is on hold nothing new goes out and nobody is looked up. What became of an
 // earlier message can still be asked.
 func TestCalendarOrganisationOnHold(t *testing.T) {
@@ -690,11 +826,30 @@ func TestCalendarRecipients(t *testing.T) {
 	if n := 0; fx.srv.tenancy.QueryRow(`SELECT count(*) FROM key_lookups`).Scan(&n) != nil || n != 3 {
 		t.Error("counted lookups:", n)
 	}
-	for name, bad := range map[string][]string{"none": {}, "capitals": {"X@outside.test"}, "a name": {"X <x@outside.test>"}, "too many": slices.Repeat([]string{outsider}, 26)} {
+	for name, bad := range map[string][]string{"none": {}, "capitals": {"X@outside.test"}, "a name": {"X <x@outside.test>"}, "no domain": {"bob@"}, "a trailing dot": {"bob@outside.test."}, "too many": slices.Repeat([]string{outsider}, 26)} {
 		if status, code, _ := ask(bad...); status != 400 || code != "bad_body" {
 			t.Error(name, status, code)
 		}
 	}
+	// Where nothing can be sent, nobody is looked up either.
+	keys := fx.srv.sealedKeys
+	fx.srv.SetSealedKeys(nil)
+	if status, code, _ := ask(outsider); status != 404 || code != "sealed_off" {
+		t.Error("without sending keys:", status, code)
+	}
+	fx.srv.SetSealedKeys(keys)
+	cells := fx.srv.cells
+	fx.srv.cells = []string{"eu-west-9"}
+	if status, code, _ := ask(outsider); status != 404 || code != "sealed_off" {
+		t.Error("without keys for the organisation's cell:", status, code)
+	}
+	fx.srv.cells = cells
+	hash := filepath.Join(config.SecretDir(), "calendar-hash.key")
+	check(fx.orgFixture, os.Rename(hash, hash+".away"))
+	if status, code, _ := ask(outsider); status != 404 || code != "sealed_off" {
+		t.Error("without the hash key:", status, code)
+	}
+	check(fx.orgFixture, os.Rename(hash+".away", hash))
 	must1(fx.srv.tenancy.Exec(`DELETE FROM send_domains`))
 	if status, code, _ := ask(outsider); status != 503 || code != "directory_unavailable" {
 		t.Error("without a list:", status, code)

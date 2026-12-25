@@ -251,18 +251,32 @@ func (s *Server) StartSealedSendSweeper(ctx context.Context) {
 
 const (
 	sealedSweepInterval = 5 * time.Minute
+	sealedSweepPage     = 500
 	kypulseClaimFor     = 24 * time.Hour
 	// A claim stays this long past its end. The servers' clocks differ a little: without it one
 	// would drop the claim while another still takes a late repeat for in time, and sends again.
 	claimKeptPast = 5 * time.Minute
 )
 
+// sweepSealedSends looks once at every send whose time is over, so none that can't end now, however
+// many there are, keeps another from ending.
 func (s *Server) sweepSealedSends(ctx context.Context, now time.Time) {
-	rows, err := s.globalStore.ExpiredSealedSends(ctx, now.Unix(), 500)
-	if err != nil {
-		s.logger.Error("kycalendar sealed sweep deferred", "error", "storage unavailable")
-		return
+	var last state.SealedSend
+	for ctx.Err() == nil {
+		rows, err := s.globalStore.ExpiredSealedSends(ctx, now.Unix(), last, sealedSweepPage)
+		if err != nil {
+			s.logger.Error("kycalendar sealed sweep deferred", "error", "storage unavailable")
+			return
+		}
+		s.sweepSealedPage(ctx, rows, now)
+		if len(rows) < sealedSweepPage {
+			return
+		}
+		last = rows[len(rows)-1].SealedSend
 	}
+}
+
+func (s *Server) sweepSealedPage(ctx context.Context, rows []state.CalendarSend, now time.Time) {
 	for _, row := range rows {
 		if row.Job != "" && (row.Event != "" || row.State != "") {
 			s.endCalendarSend(ctx, row, now)
@@ -284,8 +298,8 @@ func (s *Server) sweepSealedSends(ctx context.Context, now time.Time) {
 				continue
 			}
 		} else if !done {
-			done, err = s.nativeOutbound().Expire(ctx, row.Mailbox, row.Job, now)
-			if err != nil {
+			var err error
+			if _, done, err = s.nativeOutbound().Expire(ctx, row.Mailbox, row.Job, now); err != nil {
 				s.logger.Error("kycalendar sealed job not expired yet", "correlation_id", row.Job)
 			}
 		}
