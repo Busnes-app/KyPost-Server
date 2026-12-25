@@ -8,6 +8,7 @@ import (
 	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/calpart"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
@@ -178,6 +179,9 @@ func (p *Poller) handOverCalendarPart(ctx context.Context, part ingress.WaitingP
 	if err = errors.Join(err, p.calendarParts.FinishCalendarPart(ctx, part, result.Missed)); err != nil {
 		return true, err
 	}
+	if status == http.StatusOK && a.Method == "REPLY" {
+		p.prolongInvite(ctx, part.Owner, a)
+	}
 	switch {
 	case result.Missed != "":
 		p.logCalendarPart(part.ID, result.Missed)
@@ -185,6 +189,19 @@ func (p *Poller) handOverCalendarPart(ctx context.Context, part ingress.WaitingP
 		p.logCalendarPart(part.ID, "handed_over")
 	}
 	return true, nil
+}
+
+// prolongInvite keeps the invitation to a repeating event open: its guest answered. If that fails,
+// it only ends a little earlier.
+func (p *Poller) prolongInvite(ctx context.Context, owner string, a kycalendar.Arrival) {
+	tags, err := kycalendar.LoadTags()
+	if err != nil || p.globalStore == nil {
+		return
+	}
+	uid, organizer := calpart.Meeting([]byte(a.Skeleton))
+	if err := p.globalStore.ProlongCalendarInvite(ctx, tags.Event(owner, uid, organizer, a.From), time.Now().Add(kycalendar.RepeatingInviteKept)); err != nil {
+		p.log.Error("calendar invitation not prolonged", "error", err.Error())
+	}
 }
 
 // arrivalBody is the body of an inbound post, version 2.

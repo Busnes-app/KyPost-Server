@@ -99,10 +99,10 @@ func TestCalendarSendRows(t *testing.T) {
 	older(newer, later.Add(15*time.Minute), false)
 
 	must(s.NoteSealedSendEnd(ctx, "j1", "superseded"))
-	must(s.EndCalendarSend(ctx, "m1", "failed", "superseded"))
-	must(s.EndCalendarSend(ctx, "m1", "handed_over", "")) // the first end stands
-	must(s.NoteSealedSendEnd(ctx, "j1", "send_safety"))   // and so does its code
-	older(newer, later, false)                            // it is over
+	must(s.EndCalendarSend(ctx, "m1", "failed", "superseded", at))
+	must(s.EndCalendarSend(ctx, "m1", "handed_over", "", at)) // the first end stands
+	must(s.NoteSealedSendEnd(ctx, "j1", "send_safety"))       // and so does its code
+	older(newer, later, false)                                // it is over
 	rows, err := s.CalendarSends(ctx, "u1", []string{"m1", "m9"})
 	if r := rows["m1"]; err != nil || len(rows) != 1 || r.State != "failed" || r.Code != "superseded" || r.Event != "" || r.Job != "j1" {
 		t.Fatalf("%+v %v", rows, err)

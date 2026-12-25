@@ -492,7 +492,7 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 		job.FromGeneration = x.Generation
 		job.PGPFingerprint = u.PGPFingerprint
 		return s.withJobAuthority(ctx, u, a, x, d, relay, job, unproven, func(ctx context.Context) error {
-			if err := s.admitHostedJob(ctx, u, id, allRecipients); err != nil {
+			if err := s.admitHostedJob(ctx, u, id, job.CalendarKind, allRecipients); err != nil {
 				return err
 			}
 			claim.stored = true
@@ -503,7 +503,7 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 				return nil
 			}
 			if !job.Deliveries[0].Local {
-				if err := s.spendCellBudget(ctx, u.OrgID, id, 0, job.Deliveries[0].Recipients); err != nil {
+				if err := s.spendCellBudget(ctx, u.OrgID, id, 0, job.CalendarKind, job.Deliveries[0].Recipients); err != nil {
 					return err
 				}
 			}
@@ -547,7 +547,7 @@ func (s NativeOutbound) checkExternal(ctx context.Context, org string, recipient
 	if err != nil {
 		return nil, err
 	}
-	if len(external) > limit {
+	if len(external) > limit-config.ExternalCellReserve(limit) {
 		return nil, state.ErrExternalCellTooLarge
 	}
 	return external, nil
@@ -563,7 +563,7 @@ func (s NativeOutbound) payGate(ctx context.Context, org string, recipients []st
 
 // Every hosted retry re-admits the entire immutable message. An expired quota
 // ID is charged again in the current window; within a window it counts once.
-func (s NativeOutbound) admitHostedJob(ctx context.Context, u users.User, id string, recipients []string) error {
+func (s NativeOutbound) admitHostedJob(ctx context.Context, u users.User, id, calendar string, recipients []string) error {
 	if u.OrgID == "" {
 		return nil
 	}
@@ -577,14 +577,22 @@ func (s NativeOutbound) admitHostedJob(ctx context.Context, u users.User, id str
 	if err := s.SendLedger.EnsureExternalCellBudget(ctx, now); err != nil {
 		return &state.SendAdmissionError{Cause: err}
 	}
-	wait, err := s.Admission(ctx, "native:"+id, u, recipients, s.Install, now)
+	prefix := "native:"
+	switch calendar {
+	case "":
+	case state.CalendarChange, state.CalendarCancel:
+		prefix = state.CalendarFreeSendID
+	default:
+		prefix = state.CalendarSendID
+	}
+	wait, err := s.Admission(ctx, prefix+id, u, recipients, s.Install, now)
 	if err != nil {
 		return &state.SendAdmissionError{Cause: err, Wait: wait}
 	}
 	return nil
 }
 
-func (s NativeOutbound) spendCellBudget(ctx context.Context, org, id string, sequence int, recipients []string) error {
+func (s NativeOutbound) spendCellBudget(ctx context.Context, org, id string, sequence int, calendar string, recipients []string) error {
 	if org == "" {
 		return nil
 	}
@@ -609,9 +617,13 @@ func (s NativeOutbound) spendCellBudget(ctx context.Context, org, id string, seq
 	if err != nil {
 		return err
 	}
-	budget, err := s.SendLedger.SpendExternalCell(ctx, "delivery:"+id+":"+strconv.Itoa(sequence), len(external), limit, now)
+	reserve := config.ExternalCellReserve(limit)
+	if calendar == state.CalendarChange || calendar == state.CalendarCancel || calendar == state.CalendarLate {
+		reserve = 0
+	}
+	budget, err := s.SendLedger.SpendExternalCell(ctx, "delivery:"+id+":"+strconv.Itoa(sequence), len(external), limit, reserve, now)
 	if budget.Alert > 0 && s.Logger != nil {
-		s.Logger.Warn("outside sending cell budget alert", "task_id", "external-send-budget", "target", "cell", "result", strconv.Itoa(budget.Alert)+"_percent", "recipient_count", strconv.Itoa(budget.Used), "limit", strconv.Itoa(limit))
+		s.Logger.Warn("outside sending cell budget alert", "task_id", "external-send-budget", "target", "cell", "result", strconv.Itoa(budget.Alert)+"_percent", "recipient_count", strconv.Itoa(budget.Used), "limit", strconv.Itoa(budget.Limit))
 	}
 	return err
 }
@@ -746,11 +758,11 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 			for _, delivery := range job.Deliveries {
 				recipients = append(recipients, delivery.Recipients...)
 			}
-			if err := s.admitHostedJob(ctx, u, id, recipients); err != nil {
+			if err := s.admitHostedJob(ctx, u, id, job.CalendarKind, recipients); err != nil {
 				return err
 			}
 			if !job.Deliveries[sequence].Local {
-				if err := s.spendCellBudget(ctx, u.OrgID, id, sequence, job.Deliveries[sequence].Recipients); err != nil {
+				if err := s.spendCellBudget(ctx, u.OrgID, id, sequence, job.CalendarKind, job.Deliveries[sequence].Recipients); err != nil {
 					return err
 				}
 			}

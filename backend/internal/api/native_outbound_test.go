@@ -180,7 +180,7 @@ func TestNativeOutboundAPIProcess(t *testing.T) {
 				t.Fatalf("oversized cell delivery: %d %s", huge.Code, huge.Body)
 			}
 			t.Setenv(config.ExternalCellRecipientsPerDay.Key, "2")
-			if _, err := s.globalStore.SpendExternalCell(ctx, "old-cell-send", 2, 2, now); err != nil {
+			if _, err := s.globalStore.SpendExternalCell(ctx, "old-cell-send", 2, 2, 0, now); err != nil {
 				t.Fatal(err)
 			}
 			var forged map[string]any
@@ -250,7 +250,7 @@ func TestNativeOutboundAPIProcess(t *testing.T) {
 			if _, err := s.chargeSend(ctx, "day3-member-sends", u.ID, outside, future); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.globalStore.SpendExternalCell(ctx, "day3-cell-sends", 2, 2, future); err != nil {
+			if _, err := s.globalStore.SpendExternalCell(ctx, "day3-cell-sends", 2, 2, 0, future); err != nil {
 				t.Fatal(err)
 			}
 			for range 10 {

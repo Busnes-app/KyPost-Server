@@ -107,6 +107,17 @@ var (
 )
 
 const HostedRecipientLimit = 100
+
+// ExternalCellReserve is the tenth of ExternalCellRecipientsPerDay that only changes and
+// cancellations of calendar invitations may use, so that a full budget doesn't leave guests
+// outside Krotri with a wrong time. Without calendar sending nothing is held back.
+func ExternalCellReserve(limit int) int {
+	if strings.TrimSpace(os.Getenv("KYPOST_CALENDAR_SENDING_KEYS_FILE")) == "" {
+		return 0
+	}
+	return limit / 10
+}
+
 const SingleRecipientLimit = 500
 
 var ErrMessageRecipientLimit = errors.New("too many message recipients")

@@ -137,6 +137,9 @@ func (t *Tags) Event(sender, uid, from, guest string) string {
 	return t.tag("event", sender, uid, from, guest)
 }
 
+// Guest stands for the address of a guest, whoever invites them.
+func (t *Tags) Guest(address string) string { return t.tag("guest", address) }
+
 // Sender and Domain stand for a sender and their domain among one person's waiting parts.
 func (t *Tags) Sender(owner, address string) string { return t.tag("sender", owner, address) }
 func (t *Tags) Domain(owner, domain string) string  { return t.tag("domain", owner, domain) }

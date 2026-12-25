@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +21,16 @@ const (
 var (
 	ErrSendQuota    = errors.New("sending quota reached")
 	ErrSendTooLarge = errors.New("this message has more recipients than the daily sending quota allows")
+)
+
+// Admission IDs of calendar mail to guests outside Krotri (docs/calendar-sealed-send-v2.md 3c). A
+// guest list is many messages at once, so no hourly limit counts them, in either direction. A
+// change or cancellation of an open invitation isn't charged at all (sendadmit).
+const (
+	CalendarSendID     = "native:calendar:"
+	CalendarFreeSendID = "native:calendar-free:"
+
+	notCalendar = `id NOT LIKE 'native:calendar:%'`
 )
 
 // SendAdmissionError preserves the ordinary API refusal after native admission
@@ -114,6 +125,9 @@ func (s *Store) AdmitOrgSend(ctx context.Context, id, userID string, recipients,
 			refreshed = true
 		}
 	}
+	if strings.HasPrefix(id, CalendarSendID) {
+		messagesPerHour, org.MessagesPerHour, org.ExternalMessagesPerHour = math.MaxInt32, math.MaxInt32, math.MaxInt32
+	}
 	args := []any{id, userID, now, recipients, messagesPerHour, recipientsPerDay, sendHour, sendDay}
 	orgFrom, orgWhere, orgFromPG := "", "", ""
 	hasOrgLimit := len(org.Members) > 0 || org.MembershipSchema != ""
@@ -121,8 +135,8 @@ func (s *Store) AdmitOrgSend(ctx context.Context, id, userID string, recipients,
 		args = append(args, org.MessagesPerHour, org.RecipientsPerDay)
 		in, members := org.membersSQL("?2", len(args))
 		args = append(args, members...)
-		orgFrom = `, (SELECT coalesce(sum(at>?3-?7),0) AS n, coalesce(sum(recipients),0) AS r FROM send_ledger WHERE at>?3-?8 AND user_id IN (` + in + `)) o`
-		orgFromPG = `, (SELECT coalesce(sum((at>?3::bigint-?7::bigint)::int),0) AS n, coalesce(sum(recipients),0) AS r FROM send_ledger WHERE at>?3::bigint-?8::bigint AND user_id IN (` + in + `)) o`
+		orgFrom = `, (SELECT coalesce(sum(at>?3-?7 AND ` + notCalendar + `),0) AS n, coalesce(sum(recipients),0) AS r FROM send_ledger WHERE at>?3-?8 AND user_id IN (` + in + `)) o`
+		orgFromPG = `, (SELECT coalesce(sum((at>?3::bigint-?7::bigint AND ` + notCalendar + `)::int),0) AS n, coalesce(sum(recipients),0) AS r FROM send_ledger WHERE at>?3::bigint-?8::bigint AND user_id IN (` + in + `)) o`
 		orgWhere = ` AND o.n < ?9 AND o.r + ?4 <= ?10`
 	}
 	externalParam := "?" + strconv.Itoa(len(args)+1)
@@ -135,13 +149,13 @@ func (s *Store) AdmitOrgSend(ctx context.Context, id, userID string, recipients,
 		externalWhere = " AND q.external_n < " + hourParam + " AND q.external_r + " + externalParam + " <= " + dayParam
 	}
 	res, err := db.ExecContext(ctx, dbbackend.SQL(`INSERT INTO send_ledger(id,user_id,at,recipients,external_recipients)
-		SELECT ?1,?2,?3,?4,`+externalParam+` FROM (SELECT coalesce(sum(at>?3-?7),0) AS n, coalesce(sum(recipients),0) AS r,
-   coalesce(sum(CASE WHEN external_recipients>0 AND at>?3-?7 THEN 1 ELSE 0 END),0) AS external_n, coalesce(sum(external_recipients),0) AS external_r
+		SELECT ?1,?2,?3,?4,`+externalParam+` FROM (SELECT coalesce(sum(at>?3-?7 AND `+notCalendar+`),0) AS n, coalesce(sum(recipients),0) AS r,
+   coalesce(sum(CASE WHEN external_recipients>0 AND at>?3-?7 AND `+notCalendar+` THEN 1 ELSE 0 END),0) AS external_n, coalesce(sum(external_recipients),0) AS external_r
 			FROM send_ledger WHERE user_id=?2 AND at>?3-?8) q`+orgFrom+`
 		WHERE q.n < ?5 AND q.r + ?4 <= ?6`+orgWhere+externalWhere+` AND NOT EXISTS (SELECT 1 FROM send_ledger WHERE id=?1)`,
 		`INSERT INTO send_ledger(id,user_id,at,recipients,external_recipients)
-		SELECT ?1::text,?2::text,?3::bigint,?4::bigint,`+externalParam+`::bigint FROM (SELECT coalesce(sum((at>?3::bigint-?7::bigint)::int),0) AS n, coalesce(sum(recipients),0) AS r,
-   coalesce(sum(CASE WHEN external_recipients>0 AND at>?3::bigint-?7::bigint THEN 1 ELSE 0 END),0) AS external_n, coalesce(sum(external_recipients),0) AS external_r
+		SELECT ?1::text,?2::text,?3::bigint,?4::bigint,`+externalParam+`::bigint FROM (SELECT coalesce(sum((at>?3::bigint-?7::bigint AND `+notCalendar+`)::int),0) AS n, coalesce(sum(recipients),0) AS r,
+   coalesce(sum(CASE WHEN external_recipients>0 AND at>?3::bigint-?7::bigint AND `+notCalendar+` THEN 1 ELSE 0 END),0) AS external_n, coalesce(sum(external_recipients),0) AS external_r
 			FROM send_ledger WHERE user_id=?2 AND at>?3::bigint-?8::bigint) q`+orgFromPG+`
 		WHERE q.n < ?5 AND q.r + ?4::bigint <= ?6`+orgWhere+externalWhere+` AND NOT EXISTS (SELECT 1 FROM send_ledger WHERE id=?1)`),
 		args...)
@@ -197,7 +211,7 @@ func (s *Store) AdmitOrgSend(ctx context.Context, id, userID string, recipients,
 		}
 		if org.ExternalRecipients > 0 {
 			var outsideMessages, outsideRecipients int
-			if err := s.db.QueryRowContext(ctx, `SELECT coalesce(sum(CASE WHEN external_recipients>0 AND at>? THEN 1 ELSE 0 END),0),coalesce(sum(external_recipients),0) FROM send_ledger WHERE user_id=? AND at>?`, now-sendHour, userID, now-sendDay).Scan(&outsideMessages, &outsideRecipients); err != nil {
+			if err := s.db.QueryRowContext(ctx, `SELECT coalesce(sum(CASE WHEN external_recipients>0 AND at>? AND `+notCalendar+` THEN 1 ELSE 0 END),0),coalesce(sum(external_recipients),0) FROM send_ledger WHERE user_id=? AND at>?`, now-sendHour, userID, now-sendDay).Scan(&outsideMessages, &outsideRecipients); err != nil {
 				return 0, err
 			}
 			if outsideMessages > org.ExternalMessagesPerHour || outsideRecipients > org.ExternalRecipientsPerDay {
@@ -244,7 +258,7 @@ func (s *Store) sendQuotaWait(ctx context.Context, userID string, recipients, me
 	if external {
 		column, predicate = "external_recipients", " AND external_recipients > 0"
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT at, `+column+` FROM send_ledger WHERE user_id=? AND at>?`+predicate+` ORDER BY at`, userID, now-sendDay)
+	rows, err := s.db.QueryContext(ctx, `SELECT at, `+column+`, CASE WHEN `+notCalendar+` THEN 1 ELSE 0 END FROM send_ledger WHERE user_id=? AND at>?`+predicate+` ORDER BY at`, userID, now-sendDay)
 	if err != nil {
 		return 0, err
 	}
@@ -258,12 +272,13 @@ func (s *Store) sendQuotaWait(ctx context.Context, userID string, recipients, me
 	total, until := 0, now
 	for rows.Next() {
 		var r sent
-		if err := rows.Scan(&r.at, &r.recipients); err != nil {
+		var hourly bool
+		if err := rows.Scan(&r.at, &r.recipients, &hourly); err != nil {
 			return 0, err
 		}
 		day = append(day, r)
 		total += r.recipients
-		if r.at > now-sendHour {
+		if hourly && r.at > now-sendHour {
 			hour = append(hour, r.at)
 		}
 	}
@@ -323,7 +338,7 @@ func (s *Store) orgSendUsage(ctx context.Context, org OrgSendLimit, sender strin
 	}
 	in, members := org.membersSQL("?3", len(args))
 	args = append(args, members...)
-	err = s.db.QueryRowContext(ctx, `SELECT coalesce(sum(CASE WHEN at > ?1 THEN 1 ELSE 0 END),0), coalesce(sum(recipients),0)
+	err = s.db.QueryRowContext(ctx, `SELECT coalesce(sum(CASE WHEN at > ?1 AND `+notCalendar+` THEN 1 ELSE 0 END),0), coalesce(sum(recipients),0)
 		FROM send_ledger WHERE at > ?2 AND user_id IN (`+in+`)`, args...).Scan(&messages, &recipients)
 	return messages, recipients, err
 }

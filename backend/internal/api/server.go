@@ -1804,7 +1804,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if ac, ok := authFromContext(r); ok && s.multiTenant() && ac.Role == users.RoleAdmin && s.isStaff(ac) {
 		resp["externalSendBudget"] = map[string]any{"scope": "cell", "available": false}
 		if limit, err := config.ExternalCellRecipientsPerDay.Get(); err == nil {
-			if budget, err := s.globalStore.ExternalCellUsage(r.Context(), limit, time.Now()); err == nil {
+			if budget, err := s.globalStore.ExternalCellUsage(r.Context(), limit, config.ExternalCellReserve(limit), time.Now()); err == nil {
 				resp["externalSendBudget"] = budget
 			}
 		}

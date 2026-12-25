@@ -392,6 +392,81 @@ func TestCalendarSendEnds(t *testing.T) {
 	}
 }
 
+// The limits of section 3c as KyCalendar meets them, with the text a guest gets and what each
+// message is charged for.
+func TestCalendarSendLimits(t *testing.T) {
+	fx := newCalendarFixture(t)
+	left := func() (n struct{ Left int }) {
+		_, _, rec := fx.signed("/api/calendar/recipients", kycalendar.EventRecipients, newID(fx.orgFixture), map[string]any{"sub": fx.sub, "issuer": fx.iss, "org_id": fx.a.OrgID, "recipients": []string{outsider}})
+		check(fx.orgFixture, json.Unmarshal(rec.Body.Bytes(), &n))
+		return n
+	}
+	send := func(method, to, want string) mailbox.OutboundJob {
+		t.Helper()
+		m := fx.mail(method, to)
+		if status, got := fx.post(fx.body(m, fx.event(method, fx.from, to, fx.n))); got != want {
+			t.Fatal(method, to, status, got, "want", want)
+		}
+		row := fx.row(m.MessageID)
+		if row.Job == "" {
+			return mailbox.OutboundJob{}
+		}
+		fx.dueNow(row.Job)
+		return must1(fx.read(row.Job))
+	}
+	charged := func() int {
+		t.Helper()
+		_, n, err := fx.srv.globalStore.OrgSendUsage(t.Context(), []string{fx.a.ID}, time.Now().Unix())
+		check(fx.orgFixture, err)
+		return n
+	}
+	for i := range 25 {
+		if n := left(); n.Left != 25-i {
+			t.Fatal("left", n.Left, "after", i)
+		}
+		send("REQUEST", fmt.Sprintf("guest%d@outside.test", i), "queued")
+	}
+	if n := charged(); n != 25 {
+		t.Fatal("recipients of the day:", n)
+	}
+	send("REQUEST", "guest25@outside.test", "invite_limit")
+
+	// The first one is refused by its server, which frees its place.
+	first := fx.lastJobs(t)[0]
+	fx.exec(filepath.Join(fx.srv.userStateDir(fx.a.ID), "mailbox", "mailbox.db"), mailbox.Kind, `UPDATE outbox_deliveries SET state='failed' WHERE job=?`, first)
+	job := send("REQUEST", "guest25@outside.test", "queued")
+	if job.CalendarKind != state.CalendarNew || !strings.Contains(string(job.Deliveries[0].Raw), "Subject: Invitation: ") {
+		t.Error("the first message:", job.CalendarKind)
+	}
+
+	// Once it has left, the next one is a change, and only new ones are charged.
+	fx.exec(filepath.Join(fx.srv.userStateDir(fx.a.ID), "mailbox", "mailbox.db"), mailbox.Kind, `UPDATE outbox_deliveries SET state='accepted'`)
+	before := charged()
+	if job = send("REQUEST", "guest25@outside.test", "queued"); job.CalendarKind != state.CalendarChange || strings.Contains(string(job.Deliveries[0].Raw), "Subject: Invitation: ") {
+		t.Error("a change:", job.CalendarKind)
+	}
+	if job = send("CANCEL", "guest25@outside.test", "queued"); job.CalendarKind != state.CalendarCancel || charged() != before {
+		t.Error("a cancellation:", job.CalendarKind, charged(), before)
+	}
+	if job = send("CANCEL", "nobody@outside.test", "queued"); job.CalendarKind != state.CalendarLate || charged() != before+1 {
+		t.Error("a late cancellation:", job.CalendarKind, charged(), before)
+	}
+}
+
+func (fx *calendarFixture) read(job string) (mailbox.OutboundJob, error) {
+	j, _, _, err := fx.box.ReadOutbound(fx.t.Context(), fx.key, job)
+	return j, err
+}
+
+// lastJobs lists the waiting jobs, the oldest first.
+func (fx *calendarFixture) lastJobs(t *testing.T) (jobs []string) {
+	t.Helper()
+	for _, r := range must1(fx.srv.globalStore.WaitingCalendarSends(t.Context(), fx.a.ID, 100)) {
+		jobs = append(jobs, r.Job)
+	}
+	return jobs
+}
+
 // Whom the organizer types: told for the organisation's own people and others alike, counted as a
 // key lookup, and never "outside" while nobody can tell.
 func TestCalendarRecipients(t *testing.T) {
