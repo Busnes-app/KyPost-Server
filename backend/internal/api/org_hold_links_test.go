@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -19,6 +21,7 @@ import (
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -133,53 +136,12 @@ func TestLinksOfAnOrgOnHold(t *testing.T) {
 	for name, h := range holds {
 		t.Run(name, func(t *testing.T) {
 			p, org := newPausable(t)
-			frontendFixture(t, map[string]string{"pickup-decrypt.js": "1;\n"})
-			srv := p.srv
-			srv.pairingSecret = testSyncKey
-			if _, err := srv.users.SetPGPIdentity(p.user.ID, "F00D", "F00D", "public key", "", "generated", "now"); err != nil {
-				t.Fatal(err)
-			}
-			mint := func(sub, purpose string) string {
-				t.Helper()
-				token, _, err := srv.createPairingToken(sub, purpose, time.Hour)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return token
-			}
-			sealed, err := srv.pickupStore.Create(p.user.ID, "out@side.test", "Subject", "the message", "plain", time.Hour)
-			if err != nil {
-				t.Fatal(err)
-			}
-			blob, err := srv.pickupStore.CreateClientSealed(p.user.ID, "out@side.test", sealedBlob, time.Hour)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := config.UpdateUserSettings(srv.userSettingsPath(p.user.ID), func(st *config.UserSettings) error {
-				st.KyPulse.Recipients = []config.KyPulseRecipient{{Address: "out@side.test", Nonce: "n1"}}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-			confirm := "/kypulse/confirm?t=" + mint(kypulseTokenSubject(p.user.ID, "n1", "out@side.test"), pairingPurposeKyPulse)
-			links := []struct {
-				method, path, gives string
-				used                int // the answer to a second try; 0 for a page that uses nothing up
-			}{
-				{http.MethodGet, "/pickup/" + sealed + "?t=" + mint(sealed, pairingPurposePickupLink), "Read the message", 0},
-				{http.MethodPost, "/pickup/" + sealed + "/open?t=" + mint(sealed, pairingPurposePickupLink), "the message", http.StatusGone},
-				{http.MethodGet, "/pickup/" + blob + "?t=" + mint(blob, pairingPurposePickupLink), "pickup-decrypt.js", 0},
-				{http.MethodPost, "/pickup/" + blob + "/blob?t=" + mint(blob, pairingPurposePickupLink), "ciphertext", http.StatusGone},
-				{http.MethodGet, "/api/pgp/qr/key?t=" + mint(p.user.ID, pairingPurposePGPQRKey), "public key", http.StatusForbidden},
-				{http.MethodGet, confirm, "<button", 0},
-				{http.MethodPost, confirm, "Confirmed.", http.StatusGone},
-			}
-			told := regexp.MustCompile(`(?i)organi[sz]ation|suspend|paused|alice|` + orgA)
+			srv, links := p.srv, linksOf(t, p)
 
 			h.start(p, org)
 			for _, l := range links {
 				rec := holdRequest(srv, l.method, l.path, nil)
-				if body := rec.Body.String(); rec.Code != http.StatusServiceUnavailable || !strings.Contains(body, "at the moment. Try again later.") || strings.Contains(body, l.gives) || told.MatchString(body) {
+				if body := rec.Body.String(); rec.Code != http.StatusServiceUnavailable || !strings.Contains(body, "at the moment. Try again later.") || strings.Contains(body, l.gives) || linkTells.MatchString(body) {
 					t.Errorf("on hold, %s %s: %d %s", l.method, l.path, rec.Code, body)
 				}
 			}
@@ -188,22 +150,182 @@ func TestLinksOfAnOrgOnHold(t *testing.T) {
 				if rec := holdRequest(srv, l.method, l.path, nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), l.gives) {
 					t.Errorf("active again, %s %s: %d %s", l.method, l.path, rec.Code, rec.Body)
 				}
-				if l.used == 0 {
-					continue
+			}
+			// Used up, a link is dead, and says nothing else during a hold.
+			for _, when := range []string{"active", "on hold again"} {
+				if when != "active" {
+					h.start(p, org)
 				}
-				if rec := holdRequest(srv, l.method, l.path, nil); rec.Code != l.used {
-					t.Errorf("a second time, %s %s: %d %s, want %d", l.method, l.path, rec.Code, rec.Body, l.used)
+				for _, l := range links {
+					if l.dead == http.StatusForbidden && when != "active" {
+						continue // a used QR code can't be told from an unused one without spending it
+					}
+					if rec := holdRequest(srv, l.method, l.path, nil); rec.Code != l.dead || linkTells.MatchString(rec.Body.String()) {
+						t.Errorf("used, %s, %s %s: %d %s, want %d", when, l.method, l.path, rec.Code, rec.Body, l.dead)
+					}
 				}
 			}
 		})
 	}
 }
 
-// slowMail runs during while it answers the read named last.
+// outsideLink is a request somebody else makes with a link of p.user's. gives is in the answer
+// of a link that works, dead is the status once it is used up or refused for good.
+type outsideLink struct {
+	method, path, gives string
+	dead                int
+}
+
+// linkTells matches what no link may say to an outsider.
+var linkTells = regexp.MustCompile(`(?i)organi[sz]ation|suspend|paused|disabled|deleted|alice|` + orgA)
+
+func linksOf(t *testing.T, p *pausable) []outsideLink {
+	t.Helper()
+	frontendFixture(t, map[string]string{"pickup-decrypt.js": "1;\n"})
+	srv := p.srv
+	srv.pairingSecret = testSyncKey
+	if _, err := srv.users.SetPGPIdentity(p.user.ID, "F00D", "F00D", "public key", "", "generated", "now"); err != nil {
+		t.Fatal(err)
+	}
+	mint := func(sub, purpose string) string {
+		t.Helper()
+		token, _, err := srv.createPairingToken(sub, purpose, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+	sealed, err := srv.pickupStore.Create(p.user.ID, "out@side.test", "Subject", "the message", "plain", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, err := srv.pickupStore.CreateClientSealed(p.user.ID, "out@side.test", sealedBlob, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := config.UpdateUserSettings(srv.userSettingsPath(p.user.ID), func(st *config.UserSettings) error {
+		st.KyPulse.Recipients = []config.KyPulseRecipient{{Address: "out@side.test", Nonce: "n1"}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	confirm := "/kypulse/confirm?t=" + mint(kypulseTokenSubject(p.user.ID, "n1", "out@side.test"), pairingPurposeKyPulse)
+	return []outsideLink{
+		{http.MethodGet, "/pickup/" + sealed + "?t=" + mint(sealed, pairingPurposePickupLink), "Read the message", http.StatusGone},
+		{http.MethodPost, "/pickup/" + sealed + "/open?t=" + mint(sealed, pairingPurposePickupLink), "the message", http.StatusGone},
+		{http.MethodGet, "/pickup/" + blob + "?t=" + mint(blob, pairingPurposePickupLink), "pickup-decrypt.js", http.StatusGone},
+		{http.MethodPost, "/pickup/" + blob + "/blob?t=" + mint(blob, pairingPurposePickupLink), "ciphertext", http.StatusGone},
+		{http.MethodGet, "/api/pgp/qr/key?t=" + mint(p.user.ID, pairingPurposePGPQRKey), "public key", http.StatusForbidden},
+		{http.MethodGet, confirm, "<button", http.StatusGone},
+		{http.MethodPost, confirm, "Confirmed.", http.StatusGone},
+	}
+}
+
+// A link whose owner is refused for good is dead, not to be tried again later: it gives nothing
+// out, changes nothing and doesn't say why.
+func TestLinksOfARefusedOwnerAreDead(t *testing.T) {
+	for name, end := range map[string]func(p *pausable){
+		"organisation deleted": func(p *pausable) { setOrg(t, p.srv.tenancy, orgA, "deleted", true, `{}`) },
+		"organisation deleted, app off for the person": func(p *pausable) {
+			p.update(t, false, "org_not_active")
+			setOrg(t, p.srv.tenancy, orgA, "deleted", true, `{}`)
+		},
+		"disabled": func(p *pausable) { p.update(t, false, "") },
+		"disabled, organisation suspended": func(p *pausable) {
+			p.update(t, false, "")
+			setOrg(t, p.srv.tenancy, orgA, "suspended", true, `{}`)
+		},
+		"account missing": func(p *pausable) {
+			if n, err := p.srv.users.RemoveUsers([]string{p.user.ID}); err != nil || n != 1 {
+				t.Fatal(n, err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, _ := newPausable(t)
+			links := linksOf(t, p)
+			end(p)
+			for _, l := range links {
+				rec := holdRequest(p.srv, l.method, l.path, nil)
+				if body := rec.Body.String(); rec.Code != l.dead || strings.Contains(body, l.gives) || strings.Contains(body, "later") || linkTells.MatchString(body) {
+					t.Errorf("%s %s: %d %s, want %d", l.method, l.path, rec.Code, body, l.dead)
+				}
+			}
+			st, err := config.LoadUserSettings(p.srv.userSettingsPath(p.user.ID))
+			if err != nil || len(st.KyPulse.Recipients) != 1 || st.KyPulse.Recipients[0].Confirmed || st.KyPulse.Recipients[0].Nonce == "" {
+				t.Errorf("settings: %+v (%v), want the entry unconfirmed", st.KyPulse.Recipients, err)
+			}
+		})
+	}
+}
+
+// While the owner can't be read a link waits, and the same link works afterwards.
+func TestLinksWaitWhileTheOwnerCantBeRead(t *testing.T) {
+	p, _ := newPausable(t)
+	links := linksOf(t, p)
+	repair := hideAccounts(t, p.srv)
+	if _, err := p.srv.users.Get(p.user.ID); err == nil || errors.Is(err, users.ErrNotFound) {
+		t.Fatalf("the account can be read: %v", err)
+	}
+	for _, l := range links {
+		if rec := holdRequest(p.srv, l.method, l.path, nil); rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "at the moment. Try again later.") {
+			t.Errorf("not readable, %s %s: %d %s", l.method, l.path, rec.Code, rec.Body)
+		}
+	}
+	repair()
+	for _, l := range links {
+		if rec := holdRequest(p.srv, l.method, l.path, nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), l.gives) {
+			t.Errorf("readable again, %s %s: %d %s", l.method, l.path, rec.Code, rec.Body)
+		}
+	}
+}
+
+// A message that ran out during a hold is gone, not to be tried again later.
+func TestPickupThatRanOutDuringAHold(t *testing.T) {
+	p, org := newPausable(t)
+	p.srv.pairingSecret = testSyncKey
+	id, err := p.srv.pickupStore.Create(p.user.ID, "out@side.test", "Subject", "the message", "plain", -time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := p.srv.createPairingToken(id, pairingPurposePickupLink, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []string{"active", "suspended"} {
+		org(status)
+		for method, path := range map[string]string{http.MethodGet: "/pickup/" + id, http.MethodPost: "/pickup/" + id + "/open"} {
+			if rec := holdRequest(p.srv, method, path+"?t="+token, nil); rec.Code != http.StatusGone {
+				t.Errorf("%s, %s: %d %s, want 410", status, method, rec.Code, rec.Body)
+			}
+		}
+	}
+}
+
+// hideAccounts makes every account unreadable until the returned function is called.
+func hideAccounts(t *testing.T, srv *Server) (repair func()) {
+	t.Helper()
+	if !dbbackend.Postgres() {
+		return damage(t, filepath.Join(srv.configDir, "users.json"))
+	}
+	rename := func(from, to string) {
+		t.Helper()
+		if _, err := srv.tenancy.Exec(`ALTER TABLE ` + from + ` RENAME TO ` + to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rename("accounts", "away")
+	return func() { t.Helper(); rename("away", "accounts") }
+}
+
+// slowMail runs during while it answers the read named last ("raw 8": of message 8), and
+// counts the messages read whole after that.
 type slowMail struct {
 	*fakeMailClient
 	last   string
 	during func()
+	after  int
+	done   bool
 }
 
 func (m *slowMail) GetAttachment(ctx context.Context, box string, uid, index int) (imapadapter.AttachmentInfo, []byte, error) {
@@ -221,22 +343,36 @@ func (m *slowMail) GetMessageBodies(ctx context.Context, box string, uids []int)
 }
 
 func (m *slowMail) FetchRawMessage(ctx context.Context, box string, uid int) ([]byte, error) {
-	if m.last == "raw" {
+	if m.done {
+		m.after++
+	}
+	if m.last == "raw" || m.last == fmt.Sprint("raw ", uid) {
 		m.during()
+		m.done = true
 	}
 	return m.fakeMailClient.FetchRawMessage(ctx, box, uid)
 }
 
+func (m *slowMail) ListOverviewsBefore(_ context.Context, _ string, before, _ int) ([]imapadapter.Overview, bool, error) {
+	return []imapadapter.Overview{{MessageID: fmt.Sprint(before - 1), Sender: "bob@example.com"}}, false, nil
+}
+
 // A read let in before the hold gives nothing out once the hold is there.
 func TestHoldDuringAMailRead(t *testing.T) {
-	for _, status := range []string{"active", "suspended", "deletion_scheduled", "deleted"} {
+	for _, status := range []string{"active", "suspended", "deletion_scheduled", "deleted", "disabled"} {
 		t.Run(status, func(t *testing.T) {
 			fake := attachmentFake()
-			fake.bodies = map[int]string{7: "the body"}
+			fake.bodies = map[int]string{7: "the body", 8: "the body", 9: "the body"}
 			fake.bodySender = map[int]string{7: "Bob <bob@example.com>"}
 			fake.bodyPGPSignaturePayload = map[int]string{7: "the signature"}
-			fake.olderOverviews = []imapadapter.Overview{{MessageID: "7", Sender: "bob@example.com"}}
-			fake.rawMessages = map[int][]byte{7: []byte("From: bob@example.com\r\n\r\nthe body")}
+			raw := []byte("From: bob@example.com\r\n\r\nthe body")
+			fake.rawMessages = map[int][]byte{7: raw, 8: raw, 9: raw}
+			// Three messages of one conversation.
+			fake.headerLines = map[int][]string{}
+			for uid := 7; uid < 10; uid++ {
+				fake.headerLines[uid] = []string{fmt.Sprintf("Message-ID: <m%d@example.com>", uid), "References: <root@example.com>", "Subject: Plan"}
+				fake.searchResults = append(fake.searchResults, imapadapter.Overview{MessageID: fmt.Sprint(uid), Size: 100})
+			}
 			srv, _, db := nativeMultiSSOServer(t)
 			alice := provisionMember(t, srv, db, "alice", orgA)
 			srv.imapConfigKeyPath = t.TempDir() + "/imap-config.key"
@@ -246,7 +382,20 @@ func TestHoldDuringAMailRead(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			client := &slowMail{fakeMailClient: fake, during: func() { setOrg(t, db, orgA, status, true, `{}`) }}
+			client := &slowMail{fakeMailClient: fake, during: func() {
+				if status == "disabled" {
+					_, err := srv.users.Deactivate(alice.ID)
+					check(err)
+					return
+				}
+				setOrg(t, db, orgA, status, true, `{}`)
+			}}
+			reset := func(last string) {
+				setOrg(t, db, orgA, "active", true, `{}`)
+				_, err := srv.users.Reactivate(alice.ID)
+				check(err)
+				client.last, client.done, client.after = last, false, 0
+			}
 			as := func(path string) *http.Request {
 				r := httptest.NewRequest(http.MethodGet, path+"?mailbox=INBOX&messageId=7&index=0", nil)
 				return r.WithContext(withAuthContext(r.Context(), AuthContext{UserID: alice.ID, OrgID: orgA}))
@@ -273,12 +422,11 @@ func TestHoldDuringAMailRead(t *testing.T) {
 					}
 				}, "pdf-bytes"},
 			} {
-				setOrg(t, db, orgA, "active", true, `{}`)
-				client.last = read.last
+				reset(read.last)
 				rec := httptest.NewRecorder()
 				read.serve(rec, as(read.path))
 				got := strings.Contains(rec.Body.String(), read.gives)
-				switch want := map[string]int{"active": http.StatusOK, "deleted": http.StatusUnauthorized}[status]; {
+				switch want := map[string]int{"active": http.StatusOK, "deleted": http.StatusUnauthorized, "disabled": http.StatusUnauthorized}[status]; {
 				case want == 0 && (rec.Code != http.StatusForbidden || nativeErrorCode(rec) != "org_not_active" && !strings.Contains(rec.Body.String(), "org_not_active")):
 					t.Errorf("%s: %d %s, want 403 org_not_active", name, rec.Code, rec.Body)
 				case want != 0 && rec.Code != want:
@@ -288,19 +436,30 @@ func TestHoldDuringAMailRead(t *testing.T) {
 					t.Errorf("%s: the content went out: %v", name, got)
 				}
 			}
-			setOrg(t, db, orgA, "active", true, `{}`)
-			client.last = "body"
+			reset("body")
 			agent := mcpTools{srv, mcpCaller{user: alice, token: state.AgentToken{Scope: state.AgentScopeRead}}}
 			_, out, err := agent.readMessage(t.Context(), nil, readMessageIn{MessageID: "7"})
 			if body := out.Message.SenderControlled.Body; (err == nil) != (status == "active") || strings.Contains(body, "the body") != (status == "active") {
 				t.Errorf("an agent: %q (%v)", body, err)
+			}
+			// The whole conversation is held back, and no further message of it is read.
+			for _, last := range []string{"raw 7", "raw 8", "raw 9"} {
+				reset(last)
+				_, thread, err := agent.readThread(t.Context(), nil, readMessageIn{MessageID: "7"})
+				if status == "active" {
+					if err != nil || len(thread.Messages) != 6 { // three here, and three in Sent
+						t.Errorf("an agent's thread, %s: %+v, %d read after it (%v)", last, thread.Messages, client.after, err)
+					}
+				} else if err == nil || len(thread.Messages) != 0 || client.after != 0 {
+					t.Errorf("an agent's thread, %s: %+v, %d read after it (%v)", last, thread.Messages, client.after, err)
+				}
 			}
 		})
 	}
 }
 
 // A contacts export stops when its caller is paused (self-hosted: the app turned off in
-// KyIdentity), before it starts and in the middle, and is then cut, not a short whole file.
+// KyIdentity) or signs out, before it starts and in the middle, and is then cut, not a short whole file.
 func TestContactsExportStopsOnHold(t *testing.T) {
 	srv, idp := setupSSOTestServer(t)
 	srv.pairingSecret = testSyncKey
@@ -315,7 +474,7 @@ func TestContactsExportStopsOnHold(t *testing.T) {
 		directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.updated", fmt.Sprint("ev-export-", revision), revision, u))
 	}
 	update(true)
-	ssoSignIn(t, srv, idp, "alice", "sid-1")
+	session := ssoSignIn(t, srv, idp, "alice", "sid-1")
 	alice, err := srv.users.GetBySSOSub("alice")
 	if err != nil {
 		t.Fatal(err)
@@ -342,6 +501,7 @@ func TestContactsExportStopsOnHold(t *testing.T) {
 				cut = p != nil
 			}
 		}()
+		r.AddCookie(session)
 		srv.handleContactsExport(rec, r.WithContext(withAuthContext(r.Context(), AuthContext{UserID: alice.ID})))
 		return rec, false
 	}
@@ -356,6 +516,10 @@ func TestContactsExportStopsOnHold(t *testing.T) {
 			t.Errorf("%s, paused before: %d, cut %v", format, rec.Code, cut)
 		}
 		update(true)
+		if rec, cut := export(format, func() { _ = srv.dropSession(t.Context(), session.Value) }); !cut || rec.writes != 1 {
+			t.Errorf("%s, signed out in the middle: cut %v after %d writes", format, cut, rec.writes)
+		}
+		session = ssoSignIn(t, srv, idp, "alice", "sid-"+format)
 	}
 }
 
