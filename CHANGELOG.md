@@ -28,9 +28,8 @@ version.
 - **Encrypted mail opens from search and from older pages.** Opening a message or a draft now asks the server whether it is encrypted or signed and has files, so it is decrypted, checked and shown wherever it was found. An encrypted draft that this browser can't decrypt stays closed and says why.
 - **Shared mailboxes stay open for their members.** Members can read them on the web again. Search, folders, flags and other changes are shown only to the owner; a member's replies and new mail go from their own mailbox. Its folders are listed as in an own mailbox, without a second inbox.
 - **Replies, forwards and prints of encrypted mail carry its real subject** instead of the placeholder.
-- **Choose the name people see beside your address.** Settings → Mail → Sender name: the name from your sign-in, one of your own, or none. Encrypted mail carries it only inside the encryption. Masked, plus and shared addresses never show it. If the name changes while you write, nothing is sent until you have checked the message.
-- **The opened message names its sender like the list does.** For encrypted mail that is the name inside it, and only when it belongs to the address that sent it. Names with quotation marks are read correctly.
 - **Replies, forwards and drafts keep the whole text.** The editor no longer leaves out the quoted text of plain-text and many HTML messages, or parts of a draft another mail app wrote.
+- **The opened message names its sender like the list does.** For encrypted mail that is the name inside it, and only when it belongs to the address that sent it. Names with quotation marks are read correctly.
 
 - **Filter rules no longer judge encrypted mail by its outside.** A rule such as "subject does not contain …" matched every encrypted message, because the server sees only a placeholder subject and no text. Such conditions now match nothing on encrypted mail, on arrival and with "Run rules now", and the same holds for a message that couldn't be read. "Run rules now" says how many it couldn't judge, and changes nothing if the mail storage can't be reached. Rules about the sender, recipients and labels work as before.
 - **A personal block no longer keeps mail from a shared mailbox.** For mail between people on the same hosted server, only the organisation's blocks now count there, as they already did for mail from outside.
@@ -104,6 +103,7 @@ version.
 
 ### Added
 
+- **Choose the name people see beside your address.** Settings → Mail → Sender name: the name from your sign-in, one of your own, or none. Encrypted mail carries it only inside the encryption. Masked, plus and shared addresses never show it. If the name changes while you write, nothing is sent until you have checked the message.
 - **A hosted server can name the iPhone app allowed to receive its sign-in callback.** Set `KY_APPLE_APP_ID` to serve Apple's association file. Off by default.
 - **The server is ready for signing in on an iPhone (hosted only).** With `KY_APPLE_APP_ID` set, the native sign-in routes accept `platform: "ios"` and return to `/auth/ios/callback`. The iPhone appears as an iPhone in the device list and gets Apple notifications. Android and iPhone sign-in are switched on separately. The iPhone app itself does not use this yet.
 - **Pushes to Android phones name the pairing they are for.** The push data carries the phone's own opaque device ID, so the app can drop a push that arrives after the phone was paired with another account. When a long sender or subject would exceed what Firebase takes, the preview is shortened to fit.
