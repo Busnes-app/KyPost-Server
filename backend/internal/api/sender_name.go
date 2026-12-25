@@ -292,10 +292,14 @@ func dropEmptySettingsDir(path string) {
 		return
 	}
 	dir := filepath.Dir(path)
-	if left, err := os.ReadDir(dir); err != nil || len(left) != 1 || left[0].Name() != filepath.Base(path)+".lock" {
+	left, err := os.ReadDir(dir)
+	if err != nil || len(left) != 1 {
 		return
 	}
-	_ = os.Remove(path + ".lock")
+	if name, lock := strings.CutSuffix(left[0].Name(), ".lock"); !lock || name != filepath.Base(path) {
+		return
+	}
+	_ = os.Remove(filepath.Join(dir, left[0].Name()))
 	_ = os.Remove(dir)
 }
 
