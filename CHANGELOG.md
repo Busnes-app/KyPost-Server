@@ -25,7 +25,6 @@ version.
 
 ### Fixed
 
-- **Slow object storage no longer holds up a mailbox.** On hosted servers, encrypting an arrived message, sealing an older copy and re-encrypting mail read and wrote the message in object storage while they held the mailbox's database lock. They now do that before, and only check inside the lock that the message is still the same one.
 - **Filter rules no longer judge encrypted mail by its outside.** A rule such as "subject does not contain …" matched every encrypted message, because the server sees only a placeholder subject and no text. Such conditions now match nothing on encrypted mail, on arrival and with "Run rules now", and the same holds for a message that couldn't be read. "Run rules now" says how many it couldn't judge, and changes nothing if the mail storage can't be reached. Rules about the sender, recipients and labels work as before.
 - **A personal block no longer keeps mail from a shared mailbox.** For mail between people on the same hosted server, only the organisation's blocks now count there, as they already did for mail from outside.
 - **A restore clears old phones and app passwords for every account that signs in through KyIdentity.** On a self-hosted server it did so only for accounts with a mailbox on the server. Accounts without one now also pair their phones again and set a new password for calendar and contacts apps after a restore. Local accounts keep theirs, as documented.
