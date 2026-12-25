@@ -1,11 +1,60 @@
 package calpart
 
 import (
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
+
+// exampleSignature is how a signature of an example mail is made: the domain, the header names in
+// their order, how long it holds and a tag of its own.
+type exampleSignature struct {
+	D, Tag string
+	H      []string
+	Days   int
+}
+
+// sign gives the DKIM-Signature field for raw (simple/simple). A name that stands more often in H
+// than in the mail signs that there is no further one.
+func (x exampleSignature) sign(raw string, key ed25519.PrivateKey) string {
+	head, body, _ := strings.Cut(raw, "\r\n\r\n")
+	var fields []string
+	for line := range strings.SplitSeq(head, "\r\n") {
+		if n := len(fields); n > 0 && strings.TrimLeft(line, "\t ") != line {
+			fields[n-1] += "\r\n" + line
+		} else {
+			fields = append(fields, line)
+		}
+	}
+	signed := sha256.New()
+	for _, name := range x.H {
+		for i, f := range slices.Backward(fields) {
+			if n, _, _ := strings.Cut(f, ":"); strings.EqualFold(n, name) {
+				signed.Write([]byte(f + "\r\n"))
+				fields = slices.Delete(fields, i, i+1)
+				break
+			}
+		}
+	}
+	sum, now := sha256.Sum256([]byte(body)), time.Now().Unix()
+	sig := fmt.Sprintf("DKIM-Signature: v=1; a=ed25519-sha256; c=simple/simple; d=%s; s=test; t=%d;", x.D, now)
+	if x.Days > 0 {
+		sig += fmt.Sprintf(" x=%d;", now+int64(x.Days)*24*3600)
+	}
+	if x.Tag != "" {
+		sig += " " + x.Tag + ";"
+	}
+	sig += "\r\n h=" + strings.Join(x.H, ":\r\n ") + ";\r\n bh=" + base64.StdEncoding.EncodeToString(sum[:]) + ";\r\n b="
+	signed.Write([]byte(sig))
+	return sig + base64.StdEncoding.EncodeToString(ed25519.Sign(key, signed.Sum(nil))) + "\r\n"
+}
 
 // The mail parts of the examples shared with KyCalendar give exactly the skeleton or the code named
 // there: the recipient's browser cuts the same skeleton and compares it byte by byte.
@@ -29,9 +78,46 @@ func TestSharedExamples(t *testing.T) {
 			Proof                         Proof
 			Recorded                      bool
 		}
+		Mails []struct {
+			Name       string
+			CalendarOf string `json:"calendar_of"`
+			Signatures []exampleSignature
+			Proof      Proof
+			Lines      []string
+		} `json:"arrived_mails"`
 	}
-	if err := json.Unmarshal(raw, &examples); err != nil || len(examples.Skeletons) == 0 || len(examples.Invitations) == 0 {
-		t.Fatal(len(examples.Skeletons), len(examples.Invitations), err)
+	if err := json.Unmarshal(raw, &examples); err != nil || len(examples.Skeletons) == 0 || len(examples.Invitations) == 0 || len(examples.Mails) == 0 {
+		t.Fatal(len(examples.Skeletons), len(examples.Invitations), len(examples.Mails), err)
+	}
+	_, key, _ := ed25519.GenerateKey(nil)
+	lookup := func(string) ([]string, error) {
+		return []string{"v=DKIM1; k=ed25519; p=" + base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey))}, nil
+	}
+	for _, x := range examples.Mails {
+		t.Run(x.Name, func(t *testing.T) {
+			raw, fields := strings.Join(x.Lines, "\r\n")+"\r\n", ""
+			for _, s := range x.Signatures {
+				fields += s.sign(raw, key)
+			}
+			if !Mentions([]byte(raw)) {
+				t.Error("the first look finds no calendar part")
+			}
+			from, proof := CheckSender(t.Context(), []byte(fields+raw), lookup)
+			if proof != x.Proof {
+				t.Fatalf("proof %q, want %q", proof, x.Proof)
+			}
+			o, code := Find(t.Context(), []byte(fields+raw))
+			if o == nil || o.Attendee != from {
+				t.Fatal(o, code, from)
+			}
+			got, code := o.Skeleton(t.Context())
+			for _, s := range examples.Skeletons {
+				if s.Name == x.CalendarOf && string(got) == strings.Join(s.Skeleton, "\r\n")+"\r\n" {
+					return
+				}
+			}
+			t.Fatalf("not the skeleton of %q: %q\n%s", x.CalendarOf, code, got)
+		})
 	}
 	for _, x := range examples.Invitations {
 		t.Run(x.Name, func(t *testing.T) {
