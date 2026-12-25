@@ -60,6 +60,8 @@ github.com/Busnes-app/kypost-server/backend/internal/dbbackend.NoLimitsForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.SetURLForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.ReloadForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.FreshDatabaseForTest
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.NewDatabaseForTest
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.UseDatabaseForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.BubblePoolForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.BackupForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.ResetPoolsForTest
