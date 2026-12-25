@@ -119,12 +119,13 @@ func (h sharedMailboxes) Ready(ctx context.Context, box, to string, erased bool)
 	return vol.OpenDocument(a.Dir(h.s.stateDir)).ChangeOwner(ctx, to, true)
 }
 
-// handOverHook is a test seam: it runs before each step of HandOver, 1 to 4.
+// handOverHook is a test seam: it runs before each step of HandOver, 1 to 4, and as 5 after
+// the last one, while the ledger still says that all of it is owed.
 var handOverHook func(step int) error
 
 // HandOver keeps the former owner as a member who can go on reading, unless they are being
 // erased, gives the mailbox's documents to the new owner's account and writes the audit entry,
-// with opaque account and mailbox IDs only. A mailbox without a list lost it in a restore,
+// with opaque account and mailbox IDs only. Stopped after that, it writes the entry again. A mailbox without a list lost it in a restore,
 // since nobody knows who left after the backup: then the former owner is not put back either.
 func (h sharedMailboxes) HandOver(ctx context.Context, box, from, to string, erased bool) (err error) {
 	defer h.failed(box, &err)
@@ -168,6 +169,11 @@ func (h sharedMailboxes) HandOver(ctx context.Context, box, from, to string, era
 			}
 		}
 		if err := step(); err != nil {
+			return err
+		}
+	}
+	if handOverHook != nil {
+		if err := handOverHook(5); err != nil {
 			return err
 		}
 	}

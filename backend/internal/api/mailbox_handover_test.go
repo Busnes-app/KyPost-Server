@@ -230,12 +230,14 @@ func (hx *handoverFixture) audited() (rows []state.BackupAudit) {
 
 // passed asserts that the audit log holds one hand-over, with opaque IDs only, and that
 // nothing is left to do for it.
-func (hx *handoverFixture) passed(from, to users.User) {
+func (hx *handoverFixture) passed(from, to users.User) { hx.t.Helper(); hx.passedTimes(from, to, 1) }
+
+func (hx *handoverFixture) passedTimes(from, to users.User, entries int) {
 	hx.t.Helper()
 	check(hx.orgFixture, hx.srv.finishHandOvers(context.Background()))
 	hx.owed(false)
 	rows := hx.audited()
-	if len(rows) != 1 || rows[0].Outcome != "completed" {
+	if len(rows) != entries || rows[0].Outcome != "completed" || rows[len(rows)-1].Details != rows[0].Details {
 		hx.t.Fatalf("audit %+v", rows)
 	}
 	var h map[string]string
@@ -562,8 +564,8 @@ func TestStaffAddAMemberToAWaitingMailbox(t *testing.T) {
 	}
 }
 
-// TestAnInterruptedHandOverIsRepeated: the ledger changes last, so a hand-over that fails
-// changes no owner and deletes nothing, and the same erasure finishes it. A purge killed
+// TestAnInterruptedHandOverIsRepeated: everything is checked before the ledger changes, so a
+// hand-over that isn't ready changes no owner and deletes nothing, and the same erasure finishes it. A purge killed
 // after the hand-over never takes the mailbox along.
 func TestAnInterruptedHandOverIsRepeated(t *testing.T) {
 	hx := newHandoverFixture(t, false)
@@ -884,7 +886,7 @@ func TestTableDocumentsAHandOverStoppedAnywhereIsFinished(t *testing.T) {
 }
 
 func runStoppedHandOver(t *testing.T, tableMode bool) {
-	for step := 1; step <= 5; step++ {
+	for step := 1; step <= 6; step++ {
 		t.Run(strconv.Itoa(step), func(t *testing.T) {
 			hx, ctx := newHandoverFixture(t, tableMode), context.Background()
 			first := hx.a.User
@@ -899,24 +901,27 @@ func runStoppedHandOver(t *testing.T, tableMode bool) {
 			t.Cleanup(func() { handOverHook = nil })
 			hx.event("user.deleted", "member-a2", false)
 			hx.owned(first)
-			hx.owed(step < 5) // there are four steps
+			hx.owed(step < 6) // 5 is after the last of them, and 6 stops nothing
 			if !hx.reads(first, early) {
 				t.Fatal("the new owner can't read")
 			}
 			// Their own erasure doesn't begin before the hand-over to them is finished.
 			late := hx.join("member-a5")
-			if w := postDirectory(t, hx.srv, testSyncKey, "user.erased", "ev-early", 900, orgUser("member-a", orgA, false)); (w.Code == http.StatusOK) != (step == 5) {
+			if w := postDirectory(t, hx.srv, testSyncKey, "user.erased", "ev-early", 900, orgUser("member-a", orgA, false)); (w.Code == http.StatusOK) != (step == 6) {
 				t.Fatal("the new owner's erasure", w.Code, w.Body)
 			}
-			if live, err := tenancy.LivePurges(ctx, hx.db); err != nil || (len(live) != 0) != (step == 5) {
+			if live, err := tenancy.LivePurges(ctx, hx.db); err != nil || (len(live) != 0) != (step == 6) {
 				t.Fatal("purges", live, err)
 			}
-			if step == 5 {
+			if step == 6 {
 				return
 			}
 			handOverHook = nil
-			check(hx.orgFixture, hx.srv.finishHandOvers(ctx))
-			hx.passed(hx.other.User, first)
+			entries := 1
+			if step == 5 { // written, and then not noted: every further try writes it again
+				entries = len(hx.audited()) + 1
+			}
+			hx.passedTimes(hx.other.User, first, entries)
 			if hx.grants(hx.other.User) != 1 {
 				t.Fatal("the former owner has no way back to earlier mail")
 			}
