@@ -141,5 +141,5 @@ func (s *Server) handlePGPRecipientsResolve(w http.ResponseWriter, r *http.Reque
 			Hosted:             internal,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+	writeJSON(w, http.StatusOK, map[string]any{"results": results, "encryptedOnly": s.encryptedOnly()})
 }

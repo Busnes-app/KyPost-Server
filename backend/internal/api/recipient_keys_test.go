@@ -4,15 +4,18 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -465,5 +468,75 @@ func TestHostedLookupLimits(t *testing.T) {
 	body, _ = json.Marshal(map[string]any{"addresses": append(addresses, "one@example.test")})
 	if w := postKeys(s, fx.a.ID, "check", string(body)); w.Code != http.StatusRequestEntityTooLarge {
 		t.Error("101 addresses:", w.Code)
+	}
+}
+
+// recipientForms are the cases that the server shares with the apps.
+func recipientForms(t *testing.T) (forms struct {
+	Accepted      [][2]string
+	Refused       []string
+	Unconvertible []string
+}) {
+	t.Helper()
+	raw, err := os.ReadFile("../../../testdata/recipient-addresses.json")
+	if err == nil {
+		err = json.Unmarshal(raw, &forms)
+	}
+	if err != nil || len(forms.Accepted) == 0 || len(forms.Unconvertible) == 0 {
+		t.Fatalf("shared address cases: %v", err)
+	}
+	return forms
+}
+
+// Whatever way a recipient is written, the ledger, the send rule and the delivery see one
+// address, the apps' own.
+func TestRecipientsHaveOneForm(t *testing.T) {
+	forms := recipientForms(t)
+	for _, c := range forms.Accepted {
+		if got, err := asciiAddress(c[0]); got != c[1] {
+			t.Errorf("%q: %q %v, want %q", c[0], got, err, c[1])
+		}
+	}
+	for _, entry := range forms.Unconvertible {
+		if got, err := asciiAddress(entry); err == nil {
+			t.Errorf("%q: %q", entry, got)
+		}
+	}
+}
+
+// A member on an umlaut domain is a member however the domain is typed.
+func TestUmlautDomainIsThisServers(t *testing.T) {
+	fx := newRuleFixture(t)
+	const typed, stored = "xy@BÜCHER.test", "xy@xn--bcher-kva.test"
+	for _, address := range []string{typed, stored, "xy@bu\u0308cher.test"} {
+		err := fx.srv.internalAccounts(t.Context(), "", []string{address}, func(string, *users.User) error { return nil })
+		if err != nil {
+			t.Errorf("somewhere else, %s: %v", address, err)
+		}
+	}
+	must1(fx.srv.nativeDomains.ConfigureDomain(t.Context(), "xn--bcher-kva.test", must1(fx.srv.nativeDomains.ReadSet()).Issuer))
+	for _, address := range []string{typed, stored, "xy@bu\u0308cher.test"} {
+		seen := false
+		err := fx.srv.internalAccounts(t.Context(), "", []string{address}, func(string, *users.User) error { seen = true; return nil })
+		if err == nil && !seen { // not verified yet: can't be told; verified: seen
+			t.Errorf("%s is taken for an address elsewhere", address)
+		}
+	}
+	// One that can't be converted is nobody's, never one elsewhere.
+	bad := recipientForms(t).Unconvertible[1]
+	var refused *encryptionRequired
+	if err := fx.srv.requireMemberEncryption(t.Context(), AuthContext{}, "outbox", []mailbox.OutboundDelivery{{Recipients: []string{bad}}}); !errors.As(err, &refused) || len(refused.noKey) != 1 {
+		t.Errorf("%q: %v", bad, err)
+	}
+	// The delivery is addressed in the converted form.
+	before := fx.pending()
+	job := fx.queued(fx.call(fx.a, http.MethodPost, "/api/mail/send", `{"to":"v@bücher2.test","subject":"s","body":"b"}`, nil), before)
+	if job == nil || job.Deliveries[0].Recipients[0] != "v@xn--bcher2-3ya.test" {
+		t.Errorf("sent to %+v", job)
+	}
+	before = fx.pending()
+	job = fx.queued(fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to("v@bücher2.test", fx.readable(outsider))}}), before)
+	if job == nil || job.Deliveries[0].Recipients[0] != "v@xn--bcher2-3ya.test" {
+		t.Errorf("sent encrypted to %+v", job)
 	}
 }

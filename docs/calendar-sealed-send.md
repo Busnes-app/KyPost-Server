@@ -99,7 +99,7 @@ Checks run in this order:
 | 400 | `bad_body` | Malformed JSON, a missing field, a field outside the rules above, `method` not `REQUEST`, `CANCEL` or `REPLY`, or `expires` more than 24 hours and 5 minutes ahead. |
 | 410 | `expired` | `expires` has passed. |
 | 404 | `no_user` | As KYCALENDAR.md send. |
-| 409 | `sending_off`, `no_mailbox`, `bad_from` | As KYCALENDAR.md send: `from` must be the user's own address. |
+| 409 | `sending_off`, `no_mailbox`, `bad_from`, `encryption_required` | As KYCALENDAR.md send: `from` must be the user's own address. |
 | 422 | `bad_seal` | Unknown or retired key version, or the payload doesn't open under the bound fields. |
 | 422 | `bad_ics` | The opened object breaks the `bad_ics` rules or its `METHOD` isn't `method`. |
 | 409 | `bad_recipient` | `REQUEST`/`CANCEL`: `from` is not the `ORGANIZER`, or `recipient` is not an `ATTENDEE`. `REPLY`: `from` is not an `ATTENDEE`, or `recipient` is not the `ORGANIZER`. |
@@ -122,7 +122,7 @@ so a retry can't send twice.
 
 **KyCalendar deletes the payload** on `202`, on either `duplicate`, on `410`, and on every
 refusal about the payload or the message itself, which a retry of the same body can't change:
-`400 bad_body`, `409 bad_from`, `409 sending_off` (the user turned KyCalendar off), `422
+`400 bad_body`, `409 bad_from`, `409 encryption_required`, `409 sending_off` (the user turned KyCalendar off), `422
 bad_seal`, `422 bad_ics`, `409 bad_recipient`, `409 no_invitation`, `403
 external_send_blocked`, `422 too_many_recipients`, `422 suppressed` and `422 send_safety`. A
 code not listed in either rule is treated as retryable. At `expires` it deletes it whatever the state, including while delivery is paused (a

@@ -76,6 +76,22 @@ func TestNativeOutboundHoldsANotServedOrg(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Without the encryption check nothing of a member's is queued but what the server writes.
+	if err := sender.Queue(ctx, u.ID, id, job); !errors.Is(err, ErrNativeProvisioning) {
+		t.Fatalf("queued unchecked: %v", err)
+	}
+	refused := errors.New("refused")
+	sender.CheckEncryption = func(_ context.Context, got mailbox.OutboundJob) error {
+		if len(got.Deliveries) != 1 {
+			t.Errorf("checked %+v", got)
+		}
+		return refused
+	}
+	if err := sender.Queue(ctx, u.ID, id, job); !errors.Is(err, refused) {
+		t.Fatalf("queued a refused job: %v", err)
+	}
+	sender.CheckEncryption = func(context.Context, mailbox.OutboundJob) error { return nil }
+	sender.Sealed = func(context.Context, mailbox.OutboundDelivery) (bool, error) { return true, nil }
 	if err = sender.Queue(ctx, u.ID, id, job); err != nil {
 		t.Fatal(err)
 	}

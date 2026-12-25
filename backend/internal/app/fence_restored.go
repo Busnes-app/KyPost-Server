@@ -218,7 +218,7 @@ func openRestoredStores(ctx context.Context, r *backup.RestoredDatabase, staffOr
 	}
 	opened = append(opened, func() { _ = orgs.Close() })
 	r.Users, r.Life = accounts, sso.NewLifecycleStore(r.ConfigDir)
-	r.Life.Purged = func(id string) (bool, error) { return tenancy.MailboxPurged(ctx, orgs, id) }
+	r.Life.Purged = func() (map[string]bool, error) { return tenancy.PurgedMailboxes(ctx, orgs) }
 	return objects, closeStores, nil
 }
 
