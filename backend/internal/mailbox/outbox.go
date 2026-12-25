@@ -68,9 +68,9 @@ type OutboundJob struct {
 }
 
 // ServerWritten is the closed list of mail that may go unencrypted to a recipient with a
-// key: automatic replies alone. The owner accepted that at launch they are encrypted only
-// when they arrive, and the website says so (23 Dec 2026). Only server code sets AutoReply,
-// never a request field. Calendar mail, KyPulse alerts and System are not on the list.
+// key when it is queued: automatic replies alone, whose writer (processor) encrypts them
+// itself. Before each attempt they are asked for the key like any other mail. Only server code
+// sets AutoReply, never a request field. Calendar mail, KyPulse alerts and System are not on the list.
 func (j OutboundJob) ServerWritten() bool { return j.AutoReply }
 
 // outboundReceipt replaces a finished job's sealed intent. Receipt leads the
