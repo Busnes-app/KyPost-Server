@@ -14,7 +14,6 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
@@ -188,16 +187,11 @@ func (p *pendingBody) name(ctx context.Context, tx *sql.Tx, id int64) error {
 	return err
 }
 
-// commitBody commits a transaction that names p's object. From here the outcome may be
-// unknown even on error, so the object is the orphan sweep's to judge, never deleted here.
-func commitBody(tx *sql.Tx, p *pendingBody) error {
-	if p != nil {
-		p.committing = true
-		if bodyCommitHook != nil {
-			if err := bodyCommitHook(); err != nil {
-				return err
-			}
-		}
+// commitBody commits a transaction that names the objects of bodies. From here the outcome may be
+// unknown even on error, so an object is the orphan sweep's to judge, never deleted here.
+func commitBody(tx *sql.Tx, bodies ...*pendingBody) error {
+	if err := committing(bodies...); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -220,22 +214,70 @@ func (s *Store) body(ctx context.Context, q rowQuerier, id int64, raw []byte, li
 	if s.objects == nil || len(raw) > 0 {
 		return raw, nil
 	}
-	var object string
-	var size int64
-	var sum []byte
-	err := q.QueryRowContext(ctx, "SELECT object,size,sha256 FROM bodies WHERE message_id=?", id).Scan(&object, &size, &sum)
-	if errors.Is(err, sql.ErrNoRows) {
-		// Every stored message has bytes, so an empty raw without a bodies row is a moved
-		// body expunged or replaced since raw was read: report it gone, never empty mail.
-		return nil, ErrNotFound
-	}
+	b, err := bodyObject(ctx, q, id)
 	if err != nil {
 		return nil, err
 	}
-	if size > limit {
-		return nil, mailmsg.ErrMessageTooLarge
+	return s.resolve(ctx, b, limit)
+}
+
+// bodyObject returns which object holds message id's body.
+func bodyObject(ctx context.Context, q rowQuerier, id int64) (storedBody, error) {
+	b := storedBody{id: id}
+	err := q.QueryRowContext(ctx, "SELECT object,size,sha256 FROM bodies WHERE message_id=?", id).Scan(&b.object, &b.size, &b.sum)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Every stored message has bytes, so an empty raw without a bodies row is a moved
+		// body expunged or replaced since raw was read: report it gone, never empty mail.
+		err = ErrNotFound
 	}
-	return s.readObject(ctx, object, size, sum)
+	return b, err
+}
+
+// readBefore marks the context of a transaction whose bodies were read before it.
+type readBefore struct{}
+
+// readFirst reads the object of message id, and of its encrypted replacement if it has one,
+// for a transaction that needs their bytes: under the context it returns readObject answers
+// from memory and never asks object storage, so no transaction or lock waits on it. A row
+// that names another object by then fails the read, and the caller tries again.
+func (s *Store) readFirst(ctx context.Context, id int64) (context.Context, error) {
+	if s.objects == nil {
+		return ctx, nil
+	}
+	bodies, err := s.replaceableObjects(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	read := make(map[string][]byte, len(bodies))
+	for _, b := range bodies {
+		if b.size > StampedCopyLimit(s.limits.MessageBytes) {
+			continue // refused by its row
+		}
+		if read[b.object], err = s.readObject(ctx, b.object, b.size, b.sum); err != nil {
+			return nil, err
+		}
+	}
+	return context.WithValue(ctx, readBefore{}, read), nil
+}
+
+func (s *Store) replaceableObjects(ctx context.Context, id int64) ([]storedBody, error) {
+	if s.shared != nil {
+		return s.replaceableObjectsShared(ctx, id)
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT object,size,sha256 FROM bodies WHERE message_id=? OR message_id=(SELECT replacement_id FROM incoming_replacements WHERE source_id=?)", id, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []storedBody
+	for rows.Next() {
+		var b storedBody
+		if err := rows.Scan(&b.object, &b.size, &b.sum); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
 }
 
 // maxUnanswered is how many reads a page lets a silent bucket leave unanswered before it
@@ -250,6 +292,12 @@ type bucketSilent struct{}
 func (s *Store) readObject(ctx context.Context, object string, size int64, sum []byte) ([]byte, error) {
 	if ctx.Value(bucketSilent{}) != nil {
 		return nil, errUnavailable
+	}
+	if read, ok := ctx.Value(readBefore{}).(map[string][]byte); ok {
+		if b, ok := read[object]; ok {
+			return b, nil
+		}
+		return nil, fmt.Errorf("%w: the message changed meanwhile", errUnavailable)
 	}
 	if size >= largeBody {
 		select {
