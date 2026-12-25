@@ -52,6 +52,9 @@ export type AuthState = {
   // organisation is scheduled for deletion. The app treats it as signed out except
   // for the export page.
   exportOnly?: boolean;
+  // With authenticated false: this request ended an export-only session because the
+  // organisation is active again.
+  exportOver?: boolean;
   orgSenderBlocks?: boolean;
   // Present while outbound scanning is on: which domains are local, and whether files are allowed.
   outboundFiles?: OutboundFiles;

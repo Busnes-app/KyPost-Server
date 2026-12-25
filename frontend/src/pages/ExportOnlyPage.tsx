@@ -1,16 +1,20 @@
 import { AuthContext, type AuthState } from "../auth";
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
+import { getJSON } from "../api/client";
 import { requestSignOut } from "../app/signOut";
 import { SignOutPending, type SignOutScreen } from "../components/SignOutPending";
 import { SessionMovedNotice } from "../components/SessionMovedNotice";
 import { clearDraftSnapshot } from "../app/draftAutosave";
 import { bringUpExportKey, dropExportKey, wipeForSignOut } from "../lib/hostedKeyring";
-import { holdReload } from "../lib/reloadHold";
+import { holdReload, reloadHolds } from "../lib/reloadHold";
 import { AppMark } from "./read/icons";
 import { APP_NAME } from "../brand";
 import { LegalFooter } from "../components/LegalFooter";
 import { ContactsExport } from "../settings/sections/ContactsExport";
 import { MailExport } from "../settings/sections/MailExport";
+
+/** How often the page asks whether its session still stands. */
+const CHECK_MS = 15_000;
 
 /**
  * The whole app for an export-only session (hosted mode, while the account's organisation is
@@ -30,6 +34,30 @@ export function ExportOnlyPage({ auth }: { auth: AuthState }) {
   // A request that finds the session gone reloads the app elsewhere. Here that would take away
   // what the page says about the download it stopped.
   useEffect(() => holdReload(() => { dropExportKey(); setEnded(true); }), []);
+  // Somebody who has just paid comes back to this page: once the organisation is active, the
+  // server ends this session, and the way into the app is an ordinary sign-in, which /read starts
+  // by itself. Not while a file is being made (reloadHolds: this page holds one itself), nor
+  // over what the page says about a stopped one.
+  const check = useEffectEvent(async () => {
+    const free = () => !screen && !ended && reloadHolds() === 1 && document.visibilityState !== "hidden";
+    if (!free()) return;
+    const now = await getJSON<AuthState>("/api/auth/me").catch(() => null);
+    if (!now || now.exportOnly) return;
+    if ((now.exportOver || now.authenticated) && free()) return window.location.replace("/read");
+    dropExportKey();
+    setEnded(true);
+  });
+  useEffect(() => {
+    const ask = () => void check();
+    const timer = window.setInterval(ask, CHECK_MS);
+    document.addEventListener("visibilitychange", ask);
+    window.addEventListener("focus", ask);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", ask);
+      window.removeEventListener("focus", ask);
+    };
+  }, []);
   // Signed out only once the server confirms it (app/signOut.ts). The export
   // closes at once: in an outage the answer can take a while.
   async function signOut() {

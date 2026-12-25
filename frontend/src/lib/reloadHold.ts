@@ -18,3 +18,6 @@ export function holdReload(asked: () => void = () => {}): () => void {
     window.location.reload();
   };
 }
+
+/** How many hold the page now. */
+export const reloadHolds = () => holds.size;

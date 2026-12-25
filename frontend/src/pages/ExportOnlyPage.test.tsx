@@ -1,5 +1,5 @@
-import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { sealEnvelope, type CachedKek } from "../ky-ui/keyring.js";
 import { setContactSession } from "../lib/contactBook";
@@ -11,7 +11,7 @@ vi.mock("../lib/hostedKeyring", async original => ({ ...await original<object>()
 import { ExportOnlyPage } from "./ExportOnlyPage";
 
 const scope = { issuer: "https://id.example.test", orgId: "org", userId: "member", clientId: "mail" };
-afterEach(() => { cleanup(); setContactSession(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); dropExportKey.mockClear(); setContactSession(); vi.unstubAllGlobals(); });
 
 it.each(["the address book", "a photo"])("says that access has ended, saves no file and doesn't reload when the session is gone at %s", async at => {
   const kek = await crypto.subtle.importKey("raw", new Uint8Array(32), "HKDF", false, ["deriveBits", "deriveKey"]);
@@ -36,4 +36,73 @@ it.each(["the address book", "a photo"])("says that access has ended, saves no f
   expect(reload).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Sign in again" }));
   expect(reload).toHaveBeenCalledTimes(1);
+});
+
+describe("while the page is open", () => {
+  let me: unknown, photo: () => Promise<Response>;
+  const replace = vi.fn();
+  const focus = () => act(async () => { window.dispatchEvent(new Event("focus")); await new Promise(r => setTimeout(r, 20)); });
+  beforeEach(async () => {
+    me = { authenticated: true, exportOnly: true, userId: "u1" };
+    replace.mockClear();
+    const kek = await crypto.subtle.importKey("raw", new Uint8Array(32), "HKDF", false, ["deriveBits", "deriveKey"]);
+    const book = JSON.stringify({ rows: [{ uid: "a", fn: "Ann", photoRef: "a".repeat(64) + ".enc" }], groups: [] });
+    const envelope = await sealEnvelope(kek, { app: "kypost", orgId: "org", userId: "member", purpose: "contacts/1/1", keyVersion: 1 }, new TextEncoder().encode(book));
+    setContactSession({ scope, load: async () => ({ kek, key_version: 1 }) as CachedKek });
+    vi.stubGlobal("location", { ...window.location, replace, reload: vi.fn() });
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url === "/api/auth/me") return Response.json(me);
+      if (url === "/api/mailboxes") return Response.json({ mailboxes: [] });
+      if (url === "/api/contact-book") return Response.json({ revision: 1, subject: "member", org: "org", book: { photos: [], index: [], envelope: btoa(String.fromCharCode(...new Uint8Array(envelope))) } });
+      return photo();
+    }));
+    render(<MemoryRouter><ExportOnlyPage auth={{ authenticated: false, exportOnly: true, userId: "u1", ssoSession: true, keyring: scope }} /></MemoryRouter>);
+  });
+
+  it("goes into the app by itself once the organisation is active, also when another tab signed in", async () => {
+    await focus();
+    expect(replace).not.toHaveBeenCalled();
+    me = { authenticated: false, exportOver: true };
+    await focus();
+    expect(replace).toHaveBeenLastCalledWith("/read");
+    me = { authenticated: true, userId: "u1" };
+    await focus();
+    expect(replace).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(/access has ended/)).toBeNull();
+  });
+
+  it("asks by itself every few seconds", async () => {
+    cleanup();
+    vi.useFakeTimers();
+    try {
+      me = { authenticated: false, exportOver: true };
+      render(<MemoryRouter><ExportOnlyPage auth={{ authenticated: false, exportOnly: true, userId: "u1", ssoSession: true }} /></MemoryRouter>);
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_100); });
+      expect(replace).toHaveBeenCalledWith("/read");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("never leaves a download under way, nor what it says about one that was stopped", async () => {
+    let answer = (_: Response) => {};
+    photo = () => new Promise(r => { answer = r; });
+    const button = await screen.findByRole<HTMLButtonElement>("button", { name: "Download contacts (vCard)" });
+    await waitFor(() => expect(button.disabled).toBe(false));
+    fireEvent.click(button);
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith(expect.stringContaining("/photos/"), expect.anything()));
+    me = { authenticated: false, exportOver: true };
+    await focus();
+    expect(fetch).not.toHaveBeenCalledWith("/api/auth/me", expect.anything());
+    answer(Response.json({ error: "unauthorized" }, { status: 401 }));
+    expect(await screen.findByText(/^Your access has ended\. No file was saved/)).toBeTruthy();
+    await focus();
+    expect(replace).not.toHaveBeenCalled();
+  });
+
+  it("says that access has ended when it is over for another reason", async () => {
+    me = { authenticated: false };
+    await focus();
+    expect(screen.getByText(/this page can't read anything more/)).toBeTruthy();
+    expect(dropExportKey).toHaveBeenCalled();
+    expect(replace).not.toHaveBeenCalled();
+  });
 });

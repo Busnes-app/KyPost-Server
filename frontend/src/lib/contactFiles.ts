@@ -13,6 +13,30 @@ function param(name: string, value?: string) {
   return ";" + name + '="' + value.replaceAll("^", "^^").replaceAll('"', "^'").replace(/\r\n?|\n/g, "^n") + '"';
 }
 
+/** Folds a content line at 75 bytes (RFC 6350 3.2), never inside a character. */
+function fold(line: string) {
+  const parts: string[] = [];
+  let start = 0, room = 75;
+  if (/^[\x00-\x7f]*$/.test(line)) { // photos: megabytes of base64
+    for (; line.length - start > room; start += room, room = room === 75 ? 74 : room) parts.push(line.slice(start, start + room));
+  } else {
+    let at = 0, bytes = 0;
+    for (const c of line) {
+      const code = c.codePointAt(0)!, size = code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+      if (bytes + size > room) {
+        parts.push(line.slice(start, at));
+        start = at; bytes = 0; room = 74; // the space that begins it counts
+      }
+      bytes += size; at += c.length;
+    }
+  }
+  return [...parts, line.slice(start)].join("\r\n ");
+}
+
+/** A card must name its contact: failing a name, by what else identifies it. */
+const cardName = (c: Contact) => [c.fn, [c.prefix, c.givenName, c.middleName, c.familyName, c.suffix].filter(Boolean).join(" "),
+  c.nickname, c.org, c.emails?.[0]?.value, c.phones?.[0]?.value].find(v => v?.trim()) ?? "Unnamed contact";
+
 function splitField(value: string, separator: string) {
   const parts: string[] = [];
   let start = 0;
@@ -77,7 +101,7 @@ export async function exportBook(rows: Contact[], format: "csv" | "vcard", group
       return escapeText(name);
     });
     const picture = c.photoRef ? await photo(c) : "";
-    const lines = ["BEGIN:VCARD", "VERSION:4.0", ...field("FN", c.fn), "N:" + names,
+    const lines = ["BEGIN:VCARD", "VERSION:4.0", "FN:" + escapeText(cardName(c)), "N:" + names,
       ...(c.org || c.department ? ["ORG:" + escapeText(c.org ?? "") + ";" + escapeText(c.department ?? "")] : []),
       ...(categories.length ? ["CATEGORIES:" + categories.join(",")] : []),
       ...field("X-PHONETIC-FIRST-NAME", c.phoneticGivenName), ...field("X-PHONETIC-LAST-NAME", c.phoneticFamilyName),
@@ -94,7 +118,7 @@ export async function exportBook(rows: Contact[], format: "csv" | "vcard", group
       ...(c.addresses ?? []).map(a => "ADR" + param("TYPE", a.label) + ":;;" + [a.street, a.city, a.region, a.postalCode, a.country].map(v => escapeText(v ?? "")).join(";")),
       ...(picture ? ["PHOTO:" + picture] : []),
       ...field("KEY", c.pgpKey), ...field("KEY;X-KY-SLOT=6", c.pgpKeyV6), "END:VCARD", ""];
-    const card = new Blob([lines.join("\r\n")]);
+    const card = new Blob([lines.map(fold).join("\r\n")]);
     size += card.size;
     if (card.size > maxCardBytes || size > maxFileBytes) throw new Error("vCard export exceeds the import size limit.");
     cards.push(card);
