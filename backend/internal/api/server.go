@@ -529,6 +529,7 @@ type Server struct {
 	// beforeIdentityNameLock is a test hook between a sign-in's release of the directory and
 	// its write of the name.
 	beforeIdentityNameLock func()
+	onIdentityName         func() // test hook: a sign-in hands its name over, on its own goroutine
 	nameCheckMu            sync.Mutex
 	nameCheckRunning       map[string]context.CancelFunc
 	nameCheckClosed        bool

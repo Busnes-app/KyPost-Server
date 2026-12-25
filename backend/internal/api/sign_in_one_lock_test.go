@@ -4,14 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -152,6 +156,10 @@ func TestSettingsAndLedgerNeedOneLock(t *testing.T) {
 	}); err != nil || time.Since(start) > 5*time.Second {
 		t.Fatalf("an extra mailbox: %v after %v", err, time.Since(start))
 	}
+	start = time.Now()
+	if _, err := fx.srv.ssoLifecycle.CreateNativeMailbox(t.Context(), fx.srv.stateDir, fx.other.ID, "direct-lock@example.test"); err != nil || time.Since(start) > 5*time.Second {
+		t.Fatalf("an extra mailbox, by a caller that holds nothing: %v after %v", err, time.Since(start))
+	}
 	if err := fx.srv.withIncomingEncryptionOff(t.Context(), fx.other.ID, func(ctx context.Context) error {
 		if _, err := fx.srv.ssoLifecycle.SetNativeMailboxState(ctx, fx.srv.stateDir, id, false); err != nil {
 			return err
@@ -183,6 +191,145 @@ func TestOlderSignInKeepsTheNewerName(t *testing.T) {
 	}
 	if _, err := os.Stat(srv.userSettingsPath("nobody")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("it has settings now:", err)
+	}
+}
+
+// The same, with the newer one between the older one's first look and its lock.
+func TestOlderSignInAtTheSameTimeKeepsTheNewerName(t *testing.T) {
+	srv := newTestServer(t)
+	u, err := srv.users.Create(t.Context(), "ada", "pw-ada-testpassword", users.RoleUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.beforeIdentityNameLock = func() {
+		srv.beforeIdentityNameLock = nil
+		if _, err := srv.recordIdentityName(t.Context(), u.ID, "Ada Byron", 200); err != nil {
+			t.Error(err)
+		}
+	}
+	if st, err := srv.recordIdentityName(t.Context(), u.ID, "Ada Lovelace", 100); err != nil || st.EffectiveSenderName() != "Ada Byron" {
+		t.Fatalf("%q %v", st.EffectiveSenderName(), err)
+	}
+}
+
+// directoryIsFree fails unless the whole directory can be locked where a sign-in hands its name
+// over: writing the name needs a lock that comes before the directory's.
+func directoryIsFree(t *testing.T, srv *Server) (handed *atomic.Int32) {
+	t.Helper()
+	handed = &atomic.Int32{}
+	srv.onIdentityName = func() {
+		handed.Add(1)
+		_, release, err := srv.ssoLifecycle.LockDirectoryContext(vol.WithLockDeadline(context.Background(), time.Now().Add(time.Second)))
+		if err != nil {
+			t.Error("the sign-in still holds the directory:", err)
+			return
+		}
+		release()
+	}
+	return handed
+}
+
+func TestDeviceSignOnNeedsOneLock(t *testing.T) {
+	srv, userID, _ := namedSignInServer(t)
+	if dbbackend.Postgres() {
+		state.FenceSlotsForTest(t, 1)
+	}
+	u, err := srv.users.Get(userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handed := directoryIsFree(t, srv)
+	w, start := httptest.NewRecorder(), time.Now()
+	claims := &sso.SSOTokenClaims{Issuer: u.SSOIssuer, Sub: u.SSOSub, PreferredUsername: "user00", Name: "Ada Lovelace", IssuedAt: time.Now().Unix()}
+	if _, _, _, _, ok := srv.admitNativeSignOn(t.Context(), w, claims, srv.ssoStore.Load(), proofStamp{}); !ok || time.Since(start) > 5*time.Second {
+		t.Fatalf("%v after %v: %s", ok, time.Since(start), w.Body)
+	}
+	srv.nameChecks.Wait()
+	if st, err := config.LoadUserSettings(srv.userSettingsPath(userID)); err != nil || st.EffectiveSenderName() != "Ada Lovelace" || handed.Load() != 1 {
+		t.Fatalf("%q, handed over %d times (%v)", st.EffectiveSenderName(), handed.Load(), err)
+	}
+}
+
+// Signing in on a phone takes one lock, and shares it with other sign-ins.
+func TestPhoneSignInNeedsOneLock(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	u := provisionMember(t, srv, db, "alice", orgA)
+	if dbbackend.Postgres() {
+		mountServerDocuments(t, srv)
+		state.FenceSlotsForTest(t, 1)
+	}
+	claims := hostedClaims(true)
+	claims["name"] = "Ada Lovelace"
+	handed := directoryIsFree(t, srv)
+	signIn := func(when string) {
+		t.Helper()
+		start := time.Now()
+		out, rec := nativeStartAndExchange(t, srv, idp, claims, testKeyringPK(t), "198.51.100.10:1234")
+		if rec.Code != http.StatusOK || out.UserID != u.ID || time.Since(start) > 5*time.Second {
+			t.Fatalf("%s: %d %s after %v", when, rec.Code, rec.Body, time.Since(start))
+		}
+		srv.nameChecks.Wait()
+	}
+	signIn("alone")
+	if st, err := config.LoadUserSettings(srv.userSettingsPath(u.ID)); err != nil || st.IdentityClaim != "Ada Lovelace" || handed.Load() != 1 {
+		t.Fatalf("%q, handed over %d times (%v)", st.IdentityClaim, handed.Load(), err)
+	}
+	srv.onIdentityName = nil
+	if dbbackend.Postgres() {
+		state.FenceSlotsForTest(t, 2)
+	}
+	_, release, err := srv.ssoLifecycle.LockDirectorySharedContext(t.Context()) // another sign-in
+	if err != nil {
+		t.Fatal(err)
+	}
+	signIn("beside another one")
+	release()
+
+	// The lock is lost, or the phone hung up, before anything is stored: nothing is.
+	verifier, challenge, err := sso.GeneratePKCE()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk := testKeyringPK(t)
+	var started nativeStartResult
+	rec := nativePostJSON(srv, "/api/auth/native/oidc/start", "198.51.100.10:1234", map[string]any{"keyring_pk": pk, "code_challenge": challenge, "code_challenge_method": "S256"})
+	if err := json.Unmarshal(rec.Body.Bytes(), &started); err != nil || rec.Code != http.StatusOK {
+		t.Fatal(rec.Code, rec.Body, err)
+	}
+	idp.SetClaims(claims)
+	code, st := idp.Authorize(t, started.AuthorizeURL)
+	devices := func() int {
+		t.Helper()
+		store, err := srv.userStore(u.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all, err := store.ListNativeDevicesStrict()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(all)
+	}
+	before := devices()
+	ctx, cancel := context.WithCancel(t.Context())
+	srv.nativeExchangeBeforeDevicePersist = cancel
+	rec = nativePostJSONContext(ctx, srv, "/api/auth/native/oidc/exchange", "198.51.100.10:1234", map[string]any{"code": code, "state": st, "code_verifier": verifier, "keyring_pk": pk, "device_name": "Pixel 9"})
+	if rec.Code != http.StatusServiceUnavailable || devices() != before {
+		t.Fatalf("without its lock: %d %s, %d phones, %d before", rec.Code, rec.Body, devices(), before)
+	}
+}
+
+// A wait for a lock that ran out isn't a broken server: come back in a moment.
+func TestDocumentStatusOfALockWait(t *testing.T) {
+	for _, tc := range []struct {
+		err   error
+		want  int
+		retry bool
+	}{{vol.ErrLockWait, 503, true}, {state.ErrFenceWait, 503, true}, {vol.ErrBusy, 503, true}, {vol.ErrTooLarge, 413, false}, {errors.New("disk"), 500, false}} {
+		w := httptest.NewRecorder()
+		if got := documentStatus(w, fmt.Errorf("saving: %w", tc.err), 500); got != tc.want || (w.Header().Get("Retry-After") != "") != tc.retry {
+			t.Errorf("%v: %d %v", tc.err, got, w.Header())
+		}
 	}
 }
 
@@ -224,6 +371,9 @@ func TestSignInNameNeverOutlivesTheErasure(t *testing.T) {
 			}
 			if kept() {
 				t.Error("the erased account has settings")
+			}
+			if left, err := os.ReadDir(filepath.Dir(px.srv.userSettingsPath(px.other.ID))); tc.purge && !tables && err == nil {
+				t.Errorf("the erased account's directory is back: %v", left)
 			}
 			px.srv.beforeIdentityNameLock = nil
 			check(px.orgFixture, px.srv.runPurges(t.Context(), time.Now())) // its last step looks for what is left

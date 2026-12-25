@@ -617,14 +617,15 @@ func (s *LifecycleStore) NativeMailboxAssignment(mailboxID string) (a NativeAssi
 // to this issuer/subject, before publishing that account to ordinary state users.
 // SCIM email is only a requested primary address, never domain proof or aliases.
 func (s *LifecycleStore) ReconcileNativeMailbox(stateRoot, issuer, subject, localID, verifiedDomain string, limits mailbox.Limits) (NativeAssignment, error) {
-	return s.reconcileNativeMailbox(stateRoot, issuer, subject, localID, verifiedDomain, limits, mailbox.PrepareAccount)
+	return s.ReconcileNativeMailboxContext(context.Background(), stateRoot, issuer, subject, localID, verifiedDomain, limits)
 }
 
 func (s *LifecycleStore) ReconcileNativeMailboxContext(ctx context.Context, stateRoot, issuer, subject, localID, verifiedDomain string, limits mailbox.Limits) (NativeAssignment, error) {
-	return s.reconcileNativeMailboxContext(ctx, stateRoot, issuer, subject, localID, verifiedDomain, limits, false, func(root string, owner mailbox.Owner, address string, limits mailbox.Limits) (string, error) {
-		return mailbox.PrepareAccountContext(ctx, root, owner, address, limits)
-	})
+	return s.reconcileNativeMailboxContext(ctx, stateRoot, issuer, subject, localID, verifiedDomain, limits, false, mailbox.PrepareAccountContext)
 }
+
+// prepareStorage makes an account's storage, under the held locks of the context it is given.
+type prepareStorage func(ctx context.Context, root string, owner mailbox.Owner, address string, limits mailbox.Limits) (string, error)
 
 // DisableNativeMailboxContext records a deactivation without domain proof. It
 // refuses, changing nothing, if the subject is active again by the time the
@@ -633,12 +634,7 @@ func (s *LifecycleStore) DisableNativeMailboxContext(ctx context.Context, stateR
 	return s.reconcileNativeMailboxContext(ctx, stateRoot, issuer, subject, localID, addressDomain, limits, true, nil)
 }
 
-func (s *LifecycleStore) reconcileNativeMailbox(stateRoot, issuer, subject, localID, domain string, limits mailbox.Limits, prepare func(string, mailbox.Owner, string, mailbox.Limits) (string, error)) (NativeAssignment, error) {
-	ctx := context.Background()
-	return s.reconcileNativeMailboxContext(ctx, stateRoot, issuer, subject, localID, domain, limits, false, prepare)
-}
-
-func (s *LifecycleStore) reconcileNativeMailboxContext(ctx context.Context, stateRoot, issuer, subject, localID, domain string, limits mailbox.Limits, disableOnly bool, prepare func(string, mailbox.Owner, string, mailbox.Limits) (string, error)) (NativeAssignment, error) {
+func (s *LifecycleStore) reconcileNativeMailboxContext(ctx context.Context, stateRoot, issuer, subject, localID, domain string, limits mailbox.Limits, disableOnly bool, prepare prepareStorage) (NativeAssignment, error) {
 	var result NativeAssignment
 	if stateRoot == "" || !fsutil.SafePathComponent(localID) || !directoryIdentifier(issuer) || !directoryIdentifier(subject) || !nativeDomain(domain) || limits.MessageBytes <= 0 || limits.MessageBytes > mailmsg.MaxInboundMessageBytes || limits.PayloadBytes < limits.MessageBytes || limits.Records <= 0 {
 		return result, ErrNativeProvisioning
@@ -660,7 +656,7 @@ func (s *LifecycleStore) reconcileNativeMailboxContext(ctx context.Context, stat
 
 // domain is the freshly proven domain; "" means the requested primary is not on
 // a configured domain, which is recorded as a failure for an active subject.
-func (s *LifecycleStore) reconcileNativeMailboxLocked(ctx context.Context, root, issuer, subject, localID, domain string, limits mailbox.Limits, disableOnly, hosted, deferManifest bool, prepare func(string, mailbox.Owner, string, mailbox.Limits) (string, error)) (NativeAssignment, error) {
+func (s *LifecycleStore) reconcileNativeMailboxLocked(ctx context.Context, root, issuer, subject, localID, domain string, limits mailbox.Limits, disableOnly, hosted, deferManifest bool, prepare prepareStorage) (NativeAssignment, error) {
 	var result NativeAssignment
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -787,7 +783,7 @@ func (s *LifecycleStore) reconcileNativeMailboxLocked(ctx context.Context, root,
 				e = mailbox.ErrPreparation
 			}
 		} else if d.Active {
-			result.Source, e = prepare(root, owner, address, limits)
+			result.Source, e = prepare(ctx, root, owner, address, limits)
 		}
 		if e != nil {
 			a.Status = "failed"

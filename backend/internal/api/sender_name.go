@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/mail"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -18,6 +19,8 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // The sender name is the name the user's mail carries beside their own
@@ -189,6 +192,9 @@ var (
 // lock order, so the two can't share a session, and a sign-in that held the first while it
 // waited for the second would close a circle with whoever holds them in order.
 func (s *Server) rememberIdentityName(userID, claim string, issuedAt int64) {
+	if s.onIdentityName != nil {
+		s.onIdentityName()
+	}
 	if clean, err := config.CleanSenderName(claim); err != nil || len(claim) > identityNameMax {
 		claim = ""
 	} else {
@@ -273,7 +279,24 @@ func (s *Server) recordIdentityName(ctx context.Context, userID, claim string, i
 	if errors.Is(err, errNameKept) {
 		err = nil
 	}
+	if errors.Is(err, errAccountLeaves) || errors.Is(err, users.ErrNotFound) {
+		dropEmptySettingsDir(path)
+	}
 	return stored, err
+}
+
+// dropEmptySettingsDir takes back the directory that the lock of a refused first write made for an
+// account that is gone. It removes nothing beside other files, and there is none in table mode.
+func dropEmptySettingsDir(path string) {
+	if vol.OpenDocument(path).IsTable() {
+		return
+	}
+	dir := filepath.Dir(path)
+	if left, err := os.ReadDir(dir); err != nil || len(left) != 1 || left[0].Name() != filepath.Base(path)+".lock" {
+		return
+	}
+	_ = os.Remove(path + ".lock")
+	_ = os.Remove(dir)
 }
 
 // accountStays is nil while userID has an account whose erasure was not recorded. An answer
