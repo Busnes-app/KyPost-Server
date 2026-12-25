@@ -7,7 +7,9 @@ Native `/api/mail/send` and `/api/mail/send-pgp` safety refusals (spam, files to
 - Admin backup routes: `GET /api/admin/backup/status`; `POST` to `run`, `export-capsule`, `drill`, `pair-remote`, `pin-key`; `DELETE pairing`; `PUT schedule` under `/api/admin/backup/`. Mutations require the current account credential and CSRF protection, or, for a session signed in through KySignOn, a fresh KySignOn confirmation of that exact action. In multi-tenant mode every one of them except `status` answers 409 `capsules_off`, and `status` gives the reason as `off`.
 - Hosted platform staff: `GET /api/admin/tenancy/purge-status?org=<org_id>` reads one
   committed purge record; pass `subject=<KyIdentity subject>` for a member erasure.
-  A missing record returns 404. The response has `step` and `started_at`; it includes
+  A missing record returns 404. While an unfinished hand-over of a shared mailbox keeps a
+  person's erasure from beginning, that 404 is JSON with the code `waiting_for_hand_over` and the
+  IDs of the `mailboxes`. The response has `step` and `started_at`; it includes
   `done_at` only once the live-data purge commits, and `storage_erasure_due_at` for
   completed purges with hosted object storage. Timestamps are UTC RFC 3339. The latter
   is a [lifecycle estimate](STORAGE-AND-RECOVERY.md#hosted-object-retention), not a deletion receipt.
@@ -73,7 +75,7 @@ User management (admin only). Every non-GET route needs a step-up bound to the e
 - `PUT /api/users/{id}` (change role)
 - `POST /api/users/{id}/reset-password` (the body's `password` is the new temporary password, stored derived; the user must change it at first sign-in)
 - `POST /api/users/{id}/deactivate`
-- `POST /api/users/{id}/reactivate`
+- `POST /api/users/{id}/reactivate` — `409 deleted_in_directory` for a person who was deleted in KyIdentity; add them again there.
 - `POST /api/users/{id}/clear-mfa`
 - `PUT /api/users/{id}/key-setup` (body `{"required":true|false}`: "Require key setup", sends the user through encryption setup at their next sign-in whatever the policy; sets a flag only, audited; users list shows `keySetupRequired`)
 - `PUT /api/users/{id}/send-quota` (body `{"sendQuota":{"messagesPerHour","recipientsPerDay"}}` overrides the account's sending quota; `{"sendQuota":null}` returns it to the install-wide one; in multi-tenant mode an override can only lower the hosted 20 messages an hour and 100 recipients a day)

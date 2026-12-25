@@ -321,8 +321,7 @@ func (s NativeOutbound) withJobAuthority(ctx context.Context, u users.User, a Na
 	if job.Independent != wantIndependent || job.RelayGeneration != wantGen || job.DirectoryRevision != d.Revision {
 		return ErrNativeOutboundStale
 	}
-	// The mailbox may have passed on since the job was queued: nobody sends another's mail.
-	if job.Account != u.ID && (job.Account != "" || u.SSOSub != a.Owner.Subject) {
+	if queuedByAnother(job, u, a) {
 		return ErrNativeOutboundStale
 	}
 	if err := SenderAuthorityCurrent(u, job); err != nil {

@@ -146,46 +146,108 @@ func handovers(meta [][]any) (handoverRows, error) {
 	return r, nil
 }
 
-// passOn applies the hand-over rule to the extra mailboxes ids, in f alone: it writes nothing.
-// Each whose owner has lost it goes to the first member who has access of their own, once
+// passes is what the hand-over rule changes: the row of each mailbox before and after.
+type passes map[string][2]nativeLedgerMailbox
+
+var errMailboxChanged = errors.New("a mailbox changed while its hand-over was decided")
+
+// into puts them into f, the ledger as its transaction reads it. The directory lock keeps
+// everybody else from the rows since they were read; one that changed all the same is an error.
+func (p passes) into(f *nativeAssignments) error {
+	for id, row := range p {
+		if f.stored.Mailboxes[id] != row[0] {
+			return errMailboxChanged
+		}
+		f.stored.Mailboxes[id] = row[1]
+	}
+	return nil
+}
+
+// handedOver reports whether one of them is a hand-over of mailbox.
+func (p passes) handedOver(mailbox string) bool { return p[mailbox][0].Passed != p[mailbox][1].Passed }
+
+func allMailboxes(f nativeAssignments) []string { return slices.Collect(maps.Keys(f.stored.Mailboxes)) }
+
+// decide is passOn on the ledger and the directory as they are now, after change where it is
+// given. The caller holds a directory lock and has no transaction open: the rule asks other
+// stores, and a transaction that waits for a second one can wait for the pool's other
+// transactions, which wait for it.
+func (s *LifecycleStore) decide(ctx context.Context, erased string, pick func(nativeAssignments) []string, change func(nativeAssignments, map[string]DirectoryState)) (passes, error) {
+	if s.Shared == nil {
+		return nil, nil
+	}
+	var f nativeAssignments
+	var directory map[string]DirectoryState
+	err := s.authority().View(ctx, func(r authorityReader) (err error) {
+		f, directory, err = r.Snapshot()
+		return err
+	})
+	if err != nil || len(f.Accounts) == 0 {
+		return nil, err
+	}
+	if change != nil {
+		directory = maps.Clone(directory)
+		change(f, directory)
+	}
+	return s.passOn(ctx, f, directory, erased, pick(f))
+}
+
+// decideEvent is decide for a directory event that makes d the state of issuer's subject. It
+// reads the whole ledger only if a shared mailbox depends on them.
+func (s *LifecycleStore) decideEvent(ctx context.Context, issuer, subject string, d DirectoryState) (passes, error) {
+	ids, err := s.mailboxesOf(ctx, issuer, subject)
+	if err != nil && d.Active {
+		return nil, err // one that ends their access never waits for it
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return s.decide(ctx, "", func(nativeAssignments) []string { return ids }, func(f nativeAssignments, directory map[string]DirectoryState) {
+		key := directoryKey(issuer, subject)
+		f.demote(key, d)
+		directory[key] = d
+	})
+}
+
+// passOn applies the hand-over rule to the extra mailboxes ids of f. It writes nothing. Each whose owner has lost it goes to the first member who has access of their own, once
 // everything outside the ledger is checked, and the others whose owner has no access now are
 // kept for their members (Kept). The mailboxes of erased (an account key, "" for none) must not
 // go with them while anybody is left: a member who is only disabled takes them then, and an
 // error stops the erasure, with every mailbox where it was. Any other error leaves the mailbox
 // with its owner and as open as it was; ReconcileNativeAddresses tries again.
-func (s *LifecycleStore) passOn(ctx context.Context, f *nativeAssignments, directory map[string]DirectoryState, erased string, ids []string) (bool, error) {
+func (s *LifecycleStore) passOn(ctx context.Context, f nativeAssignments, directory map[string]DirectoryState, erased string, ids []string) (passes, error) {
 	owners := map[string]string{}
 	for _, id := range ids {
 		if m := f.stored.Mailboxes[id]; m.Kind == "extra" && m.Source != "" {
 			owners[id] = f.Accounts[m.account()].Owner.Mailbox
 		}
 	}
-	if s.Shared == nil || len(owners) == 0 {
-		return false, nil
+	if len(owners) == 0 {
+		return nil, nil
 	}
 	members, standings, unread := s.Shared.Look(ctx, owners)
 	if unread != nil {
 		if members = map[string]MailboxMembers{}; erased != "" {
-			return false, unread
+			return nil, unread
 		}
 	}
 	may := func(key string) bool { // own a mailbox at all
 		a, d := f.Accounts[key], directory[key]
-		return key != erased && a.Source != "" && (d.Resource == nil || !HasAdminRole(d.Resource.Roles) || a.LegacyMixedUse)
+		return key != erased && a.Source != "" && d.Resource != nil && (!HasAdminRole(d.Resource.Roles) || a.LegacyMixedUse)
 	}
 	// both is an account's standing here and in the directory, which can be a step ahead.
 	both := func(key, user string) Standing {
-		if d := directory[key]; !may(key) || !d.Active || d.Resource == nil {
+		if !may(key) || !directory[key].Active {
 			return min(standings[user], StandingClosed)
 		}
 		return standings[user]
 	}
-	changed := false
+	changed := passes{}
 	for _, id := range slices.Sorted(maps.Keys(owners)) {
 		m, owner := f.stored.Mailboxes[id], owners[id]
 		before, key := m, m.account()
 		if unread != nil { // the directory alone decides
-			if d := directory[key]; may(key) && d.Active && d.Resource != nil {
+			if may(key) && directory[key].Active {
 				continue
 			}
 			members[id] = MailboxMembers{Err: unread}
@@ -195,7 +257,7 @@ func (s *LifecycleStore) passOn(ctx context.Context, f *nativeAssignments, direc
 			m.Kept = ""
 		} else if err := members[id].Err; err != nil {
 			if key == erased {
-				return false, err
+				return nil, err
 			}
 			if !may(key) {
 				m.Kept = ""
@@ -224,7 +286,7 @@ func (s *LifecycleStore) passOn(ctx context.Context, f *nativeAssignments, direc
 					err = s.Shared.Ready(ctx, id, heir, key == erased)
 				}
 				if err != nil && key == erased {
-					return false, err
+					return nil, err
 				}
 				if err == nil {
 					m.HandedTo, m.Kept, m.Passed = to, "", passedFrom{owner, key == erased}
@@ -235,8 +297,7 @@ func (s *LifecycleStore) passOn(ctx context.Context, f *nativeAssignments, direc
 			}
 		}
 		if m != before {
-			f.stored.Mailboxes[id] = m
-			changed = true
+			changed[id] = [2]nativeLedgerMailbox{before, m}
 		}
 	}
 	return changed, nil
@@ -254,29 +315,29 @@ func (l nativeLedger) delivers(id string) bool {
 	return false
 }
 
-// keptMailboxes lists those kept for their members. An error can have kept one that should not
-// be, or have stopped its hand-over.
-func (f nativeAssignments) keptMailboxes() (ids []string) {
-	for id, m := range f.stored.Mailboxes {
-		if m.Kept != "" {
-			ids = append(ids, id)
-		}
-	}
-	return ids
-}
-
-// mailboxesOf lists the extra mailboxes that depend on the account key: those it owns, and
+// mailboxesOf lists the extra mailboxes that depend on subject's account: those it owns, and
 // those it may be a member of.
-func (s *LifecycleStore) mailboxesOf(ctx context.Context, f nativeAssignments, key string) ([]string, error) {
-	user := f.Accounts[key].Owner.Mailbox
-	if s.Shared == nil || user == "" {
+func (s *LifecycleStore) mailboxesOf(ctx context.Context, issuer, subject string) (ids []string, err error) {
+	if s.Shared == nil {
 		return nil, nil
 	}
-	var ids []string
-	for id, m := range f.stored.Mailboxes {
-		if m.Kind == "extra" && m.account() == key {
-			ids = append(ids, id)
+	user := ""
+	err = s.authority().View(ctx, func(r authorityReader) error {
+		a, ok, err := r.Account(issuer, subject)
+		if err != nil || !ok {
+			return err
 		}
+		user = a.Owner.Mailbox
+		f, err := r.OwnerMailboxes(user)
+		for id, m := range f.stored.Mailboxes {
+			if m.Kind == "extra" && m.account() == directoryKey(issuer, subject) {
+				ids = append(ids, id)
+			}
+		}
+		return err
+	})
+	if err != nil || user == "" {
+		return nil, err
 	}
 	member, err := s.Shared.Of(ctx, user)
 	return append(ids, member...), err
@@ -287,68 +348,107 @@ func (s *LifecycleStore) mailboxesOf(ctx context.Context, f nativeAssignments, k
 // LockDirectorySubjectContext), so no event and no change of members can cross them.
 
 // HandOverBeforeErasureHeld makes the mailboxes of subject somebody else's, wherever anybody
-// is left, with all that belongs to it. After an error the erasure must not begin.
+// is left, with all that belongs to it. After an error the erasure must not begin. What an
+// earlier hand-over from them still owes is owed for an erased person from now on, whoever
+// finishes it.
 func (s *LifecycleStore) HandOverBeforeErasureHeld(ctx context.Context, issuer, subject string) error {
-	erased := directoryKey(issuer, subject)
-	return s.handOverHeld(ctx, erased, func(f nativeAssignments) ([]string, error) {
-		return s.mailboxesOf(ctx, f, erased)
-	})
-}
-
-// PassMailboxesOfHeld is for a change of subject's account that is no directory event.
-func (s *LifecycleStore) PassMailboxesOfHeld(ctx context.Context, issuer, subject string) error {
-	return s.handOverHeld(ctx, "", func(f nativeAssignments) ([]string, error) {
-		return s.mailboxesOf(ctx, f, directoryKey(issuer, subject))
-	})
-}
-
-// PassMailboxesOnHeld is for a change of these mailboxes' members.
-func (s *LifecycleStore) PassMailboxesOnHeld(ctx context.Context, ids ...string) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	return s.handOverHeld(ctx, "", func(nativeAssignments) ([]string, error) { return ids, nil })
-}
-
-// PassAllMailboxesOnHeld is for the end of a restore: until then nobody knew the members of a
-// mailbox that staff had not confirmed.
-func (s *LifecycleStore) PassAllMailboxesOnHeld(ctx context.Context) error {
-	return s.handOverHeld(ctx, "", func(f nativeAssignments) ([]string, error) {
-		return slices.Collect(maps.Keys(f.stored.Mailboxes)), nil
-	})
-}
-
-func (s *LifecycleStore) handOverHeld(ctx context.Context, erased string, pick func(nativeAssignments) ([]string, error)) error {
 	if s.Shared == nil {
 		return nil
 	}
 	if format, err := detectAuthority(filepath.Dir(s.path)); err != nil || format == authorityFresh {
 		return err
 	}
+	erased := directoryKey(issuer, subject)
+	owed, err := s.owedHandOvers(ctx)
+	if err != nil {
+		return err
+	}
+	for _, h := range owed {
+		if h.from == erased && !h.erased {
+			if err := s.setPassed(ctx, h.mailbox, passedFrom{h.fromUser, true}); err != nil {
+				return err
+			}
+		}
+	}
 	finish := func() error {
-		return s.finishHandOvers(ctx, func(h owedHandOver) bool { return erased != "" && (h.from == erased || h.to == erased) })
+		return s.finishHandOvers(ctx, func(h owedHandOver) bool { return h.from == erased || h.to == erased })
 	}
 	if err := finish(); err != nil {
 		return err
 	}
-	err := s.authority().Update(ctx, func(w authorityWriter) error {
-		f, directory, err := w.Snapshot()
-		if err != nil || len(f.Accounts) == 0 {
-			return err
+	ids, err := s.mailboxesOf(ctx, issuer, subject)
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+	if _, err := s.pass(ctx, erased, func(nativeAssignments) []string { return ids }); err != nil {
+		return err
+	}
+	return finish()
+}
+
+// PassMailboxesOfHeld is for a change of subject's account that is no directory event.
+func (s *LifecycleStore) PassMailboxesOfHeld(ctx context.Context, issuer, subject string) error {
+	ids, err := s.mailboxesOf(ctx, issuer, subject)
+	if err != nil {
+		return err
+	}
+	return s.PassMailboxesOnHeld(ctx, ids...)
+}
+
+// PassMailboxesOnHeld is for a change of these mailboxes' members, or of the mailboxes.
+func (s *LifecycleStore) PassMailboxesOnHeld(ctx context.Context, ids ...string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return s.passHeld(ctx, func(nativeAssignments) []string { return ids })
+}
+
+// passOnNow is PassMailboxesOnHeld for a caller without the lock. After an error the worker's
+// next pass does it.
+func (s *LifecycleStore) passOnNow(ctx context.Context, id string) {
+	if s.Shared == nil {
+		return
+	}
+	if ctx, release, err := s.LockDirectoryContext(ctx); err == nil {
+		_ = s.PassMailboxesOnHeld(ctx, id)
+		release()
+	}
+}
+
+// PassAllMailboxesOnHeld is for the end of a restore: until then nobody knew the members of a
+// mailbox that staff had not confirmed.
+func (s *LifecycleStore) PassAllMailboxesOnHeld(ctx context.Context) error {
+	return s.passHeld(ctx, allMailboxes)
+}
+
+func (s *LifecycleStore) passHeld(ctx context.Context, pick func(nativeAssignments) []string) error {
+	decided, err := s.pass(ctx, "", pick)
+	if err == nil {
+		s.finishDecided(ctx, decided)
+	}
+	return err
+}
+
+// pass applies the hand-over rule to the mailboxes that pick chooses and commits it.
+func (s *LifecycleStore) pass(ctx context.Context, erased string, pick func(nativeAssignments) []string) (passes, error) {
+	decided, err := s.decide(ctx, erased, pick, nil)
+	if err != nil || len(decided) == 0 {
+		return nil, err
+	}
+	err = s.authority().Update(ctx, func(w authorityWriter) error {
+		f, _, err := w.Snapshot()
+		if err == nil {
+			err = decided.into(&f)
 		}
-		ids, err := pick(f)
 		if err != nil {
-			return err
-		}
-		if changed, err := s.passOn(ctx, &f, directory, erased, ids); err != nil || !changed {
 			return err
 		}
 		return s.writeNative(w, f, nil, true)
 	})
-	if err != nil && !errors.Is(err, ErrNativeRoutesPending) { // then it is committed; the worker writes the routes
-		return err
+	if errors.Is(err, ErrNativeRoutesPending) { // it is committed; the worker writes the routes
+		err = nil
 	}
-	return finish()
+	return decided, err
 }
 
 // owedHandOver is a hand-over the ledger has committed. from and to are account keys.
@@ -384,16 +484,35 @@ func (s *LifecycleStore) HandOversOwed(ctx context.Context) (bool, error) {
 	return len(owed) > 0, err
 }
 
-// FinishHandOversHeld does what committed hand-overs still owe outside the ledger, after a
-// crash or an error. It reports what mailbox still owes, "" for any. The caller holds
-// LockDirectoryContext.
+// WaitingHandOvers lists the mailboxes whose unfinished hand-over, from subject or to them,
+// lets no erasure of theirs begin.
+func (s *LifecycleStore) WaitingHandOvers(ctx context.Context, issuer, subject string) (mailboxes []string, err error) {
+	owed, err := s.owedHandOvers(ctx)
+	for _, h := range owed {
+		if key := directoryKey(issuer, subject); h.from == key || h.to == key {
+			mailboxes = append(mailboxes, h.mailbox)
+		}
+	}
+	return mailboxes, err
+}
+
+// FinishHandOversHeld does what committed hand-overs of mailbox, "" for any, still owe outside
+// the ledger, after a crash or an error. The caller holds LockDirectoryContext.
 func (s *LifecycleStore) FinishHandOversHeld(ctx context.Context, mailbox string) error {
 	return s.finishHandOvers(ctx, func(h owedHandOver) bool { return mailbox == "" || h.mailbox == mailbox })
 }
 
-// finishHandOvers finishes every committed hand-over, one by one. One that fails stays owed;
-// must says whether that is the caller's error.
-func (s *LifecycleStore) finishHandOvers(ctx context.Context, must func(owedHandOver) bool) error {
+// finishDecided finishes the hand-overs that were just committed. One that fails stays owed,
+// and the organisation poll tries it again.
+func (s *LifecycleStore) finishDecided(ctx context.Context, decided passes) {
+	if slices.ContainsFunc(slices.Collect(maps.Keys(decided)), decided.handedOver) {
+		_ = s.finishHandOvers(ctx, func(h owedHandOver) bool { return decided.handedOver(h.mailbox) })
+	}
+}
+
+// finishHandOvers finishes the committed hand-overs that which names, one by one. One that
+// fails stays owed.
+func (s *LifecycleStore) finishHandOvers(ctx context.Context, which func(owedHandOver) bool) error {
 	if s.Shared == nil {
 		return nil
 	}
@@ -403,33 +522,38 @@ func (s *LifecycleStore) finishHandOvers(ctx context.Context, must func(owedHand
 	}
 	var errs []error
 	for _, h := range owed {
+		if !which(h) {
+			continue
+		}
 		err := s.Shared.HandOver(ctx, h.mailbox, h.fromUser, h.toUser, h.erased)
 		if err == nil {
-			err = s.authority().Update(ctx, func(w authorityWriter) error {
-				_, m, ok, err := w.Mailbox(h.mailbox)
-				if err != nil || !ok {
-					return cmp.Or(err, ErrNativeProvisioning)
-				}
-				m.Passed = passedFrom{}
-				if err := w.SetInitialized(); err != nil {
-					return err
-				}
-				return w.PutMailbox(h.mailbox, m)
-			})
+			err = s.setPassed(ctx, h.mailbox, passedFrom{})
 		}
-		if err != nil && must(h) {
-			errs = append(errs, err)
-		}
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }
 
-// updateDirectory is a directory event's Update, with what its hand-overs owe right after it.
-// An error there is not the event's: it is committed, and the mailbox still owes.
-func (s *LifecycleStore) updateDirectory(ctx context.Context, fn func(authorityWriter) error) error {
+func (s *LifecycleStore) setPassed(ctx context.Context, mailbox string, p passedFrom) error {
+	return s.authority().Update(ctx, func(w authorityWriter) error {
+		_, m, ok, err := w.Mailbox(mailbox)
+		if err != nil || !ok {
+			return cmp.Or(err, ErrNativeProvisioning)
+		}
+		m.Passed = p
+		if err := w.SetInitialized(); err != nil {
+			return err
+		}
+		return w.PutMailbox(mailbox, m)
+	})
+}
+
+// updateDirectory is the Update of a directory event, which puts decided into the ledger, with
+// what these hand-overs owe right after it. An error there is not the event's: it is committed.
+func (s *LifecycleStore) updateDirectory(ctx context.Context, decided passes, fn func(authorityWriter) error) error {
 	err := s.authority().Update(ctx, fn)
 	if err == nil || errors.Is(err, ErrNativeRoutesPending) {
-		_ = s.finishHandOvers(ctx, func(owedHandOver) bool { return false })
+		s.finishDecided(ctx, decided)
 	}
 	return err
 }

@@ -138,19 +138,24 @@ Amendment of 2026-12-23. A shared mailbox outlives its owner.
   The current owner is one `meta` row, `handover:<mailbox ID>`. Whether it is kept for the members is
   another, `kept:<mailbox ID>`. A directory event decides both anew for the mailboxes its person
   owns or may be a member of, and a change of members for its mailbox, always with the same few
-  statements (`SharedMailboxes.Look`). The worker's pass each minute looks again at those that are
-  kept: an error can have kept one that nobody has access to.
+  statements (`SharedMailboxes.Look`). The worker's pass each minute looks again at every shared
+  mailbox: an error can have kept one that nobody has access to, or left one closed that should be
+  open. Staff who switch a mailbox on again have it looked at then. An account that the directory
+  never described owns none that is kept, and one whose owner has no account here has no members.
 - **Order.** The directory event that ends the access also passes the mailbox on, in one ledger
-  write. Before that, everything outside the ledger is only checked (`Ready`): the audit log, the
+  write. What happens is decided under the directory fence before that write's transaction opens, so
+  no transaction waits for a second one. Before that, everything outside the ledger is only checked (`Ready`): the audit log, the
   mailbox, and its documents and their new owner. If one of them fails, the mailbox stays with its
   owner, open for its members, and an erasure does not start: it looks at all mailboxes before the
   first one passes on. The same ledger write notes in `passed:<mailbox ID>` what is still owed. Then,
   under the same directory fence, the documents get their new owner, the former owner joins the
-  member list and gets read grants, and the audit entry `mailbox.hand_over` is written with the
+  member list and gets read grants (an erased one is taken off it instead), and the audit entry `mailbox.hand_over` is written with the
   opaque IDs of the mailbox and both accounts; then the note goes. Each step can be repeated. After
-  a crash or an error `finishHandOvers` finishes it after the next org poll, or any directory event
-  before that. Until then the new owner has the mailbox, but it can't pass on again, nobody can
-  change its members, and neither its new nor its former owner can be erased. An erasure passes the
+  a crash or an error `finishHandOvers` finishes it after the next org poll. Other directory events
+  don't try it, so one mailbox that is stuck slows nobody else down. Until then the new owner has the mailbox, but it can't pass on again, nobody can
+  change its members, and neither its new nor its former owner can be erased: their erasure tries
+  it first, marks it as an erased person's, and if it still can't be finished the log and
+  `purge-status` say what the erasure waits for. An erasure passes the
   mailboxes on and finishes that under the directory fence before it records what it will delete, so
   a hand-over, an erasure and a change of members cannot cross. As a second guard a purge
   deletes the documents of the mailboxes in its own list only.

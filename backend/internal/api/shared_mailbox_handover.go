@@ -23,7 +23,7 @@ import (
 var errMembersUnconfirmed = errors.New("its members are not confirmed since the restore")
 
 // sharedMailboxes is the ledger's view of a mailbox's members (sso.SharedMailboxes). Its
-// methods run under the directory fence, all but HandOver inside the ledger's transaction.
+// methods run under the directory fence and outside the ledger's transactions.
 type sharedMailboxes struct{ s *Server }
 
 func (h sharedMailboxes) Of(ctx context.Context, user string) ([]string, error) {
@@ -33,7 +33,8 @@ func (h sharedMailboxes) Of(ctx context.Context, user string) ([]string, error) 
 // Look lists the members who may own a mailbox, the oldest account first: a mail account of
 // the owner's org, not being erased. Org administrators are our own staff and have no
 // mailbox, so none is ever preferred. A recorded purge of the owner has the mailbox in its
-// list already, so nobody can take it over any more.
+// list already, so nobody can take it over any more. One whose owner has no account here
+// has no org, so nobody can be found to be a member of it.
 func (h sharedMailboxes) Look(ctx context.Context, owners map[string]string) (map[string]sso.MailboxMembers, map[string]sso.Standing, error) {
 	accounts, standings := map[string]users.User{}, map[string]sso.Standing{}
 	read := func(ids []string) error {
@@ -67,10 +68,7 @@ func (h sharedMailboxes) Look(ctx context.Context, owners map[string]string) (ma
 		case unread != nil:
 			out[box] = sso.MailboxMembers{Err: unread}
 			continue
-		case !ok:
-			out[box] = sso.MailboxMembers{Err: users.ErrNotFound}
-			continue
-		case erased(owner):
+		case !ok || erased(owner):
 			continue
 		case held && !listed:
 			out[box] = sso.MailboxMembers{Err: fmt.Errorf("mailbox %s: %w", box, errMembersUnconfirmed)}
@@ -123,10 +121,11 @@ func (h sharedMailboxes) Ready(ctx context.Context, box, to string, erased bool)
 // the last one, while the ledger still says that all of it is owed.
 var handOverHook func(step int) error
 
-// HandOver keeps the former owner as a member who can go on reading, unless they are being
-// erased, gives the mailbox's documents to the new owner's account and writes the audit entry,
-// with opaque account and mailbox IDs only. Stopped after that, it writes the entry again. A mailbox without a list lost it in a restore,
-// since nobody knows who left after the backup: then the former owner is not put back either.
+// HandOver keeps the former owner as a member who can go on reading, or takes them off the
+// list if they are being erased, gives the mailbox's documents to the new owner's account and
+// writes the audit entry, with opaque account and mailbox IDs only. Stopped after that, it
+// writes the entry again. A mailbox without a list lost it in a restore, since nobody knows who
+// left after the backup: then the former owner is not put back either.
 func (h sharedMailboxes) HandOver(ctx context.Context, box, from, to string, erased bool) (err error) {
 	defer h.failed(box, &err)
 	a, err := h.assigned(box)
@@ -142,6 +141,9 @@ func (h sharedMailboxes) HandOver(ctx context.Context, box, from, to string, era
 		func() error {
 			if !listed {
 				return nil
+			}
+			if erased { // an earlier try may have put them there
+				return tenancy.DropMember(ctx, h.s.tenancy, box, from, to)
 			}
 			return tenancy.KeepFormerOwner(ctx, h.s.tenancy, box, from)
 		},

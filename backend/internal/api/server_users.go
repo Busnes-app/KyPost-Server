@@ -326,6 +326,10 @@ func (s *Server) handleUsersReactivate(w http.ResponseWriter, r *http.Request) {
 	if s.refuseWhileHeld(w, before.SSOSub != "") || refusePausedEdit(w, before) {
 		return
 	}
+	if before.DirectoryDeleted {
+		writeJSON(w, http.StatusConflict, map[string]any{"code": "deleted_in_directory", "error": "This person was deleted in KyIdentity, so the account can't be reactivated here. Add them again in KyIdentity."})
+		return
+	}
 	u, err := s.activateAccount(r.Context(), before)
 	if err != nil && !errors.Is(err, errCredentialsNotEnded) {
 		writeUserStoreError(w, err)

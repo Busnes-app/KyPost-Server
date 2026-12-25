@@ -261,27 +261,35 @@ var ErrNativeRecoveryRunOver = errors.New("the recovery run is over")
 // closeDirectoryHeld writes u, somebody paused or inactive, at revision without an update of
 // KyIdentity saying so. A higher number opens them again. For an erased person it keeps no profile.
 func (s *LifecycleStore) closeDirectoryHeld(ctx context.Context, issuer string, u DirectoryUser, revision int64, erased bool, apply func() (bool, error)) error {
-	return s.updateDirectory(ctx, func(w authorityWriter) error {
+	prior, _, err := s.Directory(issuer, u.ID)
+	if err != nil {
+		return err
+	}
+	if prior.Revision > revision {
+		return recoveryRefused("a newer update of %s arrived in between", u.ID)
+	}
+	if _, err := apply(); err != nil {
+		return err
+	}
+	resource := u
+	if prior.Resource != nil && !erased && !*u.Active {
+		resource = *prior.Resource
+	}
+	resource.Schemas, resource.Active = []string{scimUserSchema}, u.Active
+	resource.Meta.Version = `W/"` + strconv.FormatInt(revision, 10) + `"`
+	state := DirectoryState{Resource: &resource, Active: *u.Active, Revision: revision, Digest: EventDigest("recovery.closed", []byte(u.ID)), EventID: recoveryClosedEventID}
+	decided, err := s.decideEvent(ctx, issuer, u.ID, state)
+	if err != nil {
+		return err
+	}
+	return s.updateDirectory(ctx, decided, func(w authorityWriter) error {
 		f, err := w.Lifecycle()
 		if err != nil {
 			return err
 		}
 		key := directoryKey(issuer, u.ID)
-		prior := f.Directory[key]
-		if prior.Revision > revision {
-			return recoveryRefused("a newer update of %s arrived in between", u.ID)
-		}
-		if _, err := apply(); err != nil {
-			return err
-		}
-		resource := u
-		if prior.Resource != nil && !erased && !*u.Active {
-			resource = *prior.Resource
-		}
-		resource.Schemas, resource.Active = []string{scimUserSchema}, u.Active
-		resource.Meta.Version = `W/"` + strconv.FormatInt(revision, 10) + `"`
-		state := DirectoryState{Resource: &resource, Active: *u.Active, Revision: revision, Digest: EventDigest("recovery.closed", []byte(u.ID)), EventID: recoveryClosedEventID, RevokedBefore: max(prior.RevokedBefore, time.Now().Unix())}
-		if err := s.syncNativeDirectory(ctx, w, key, state); err != nil {
+		state.RevokedBefore = max(f.Directory[key].RevokedBefore, time.Now().Unix())
+		if err := s.syncNativeDirectory(w, key, state, decided); err != nil {
 			return err
 		}
 		f.Directory[key] = state

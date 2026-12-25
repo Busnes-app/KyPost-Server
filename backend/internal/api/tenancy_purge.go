@@ -17,6 +17,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -77,8 +78,20 @@ func (s *Server) handlePurgeStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid org", http.StatusBadRequest)
 		return
 	}
-	status, err := tenancy.ReadPurgeStatus(r.Context(), s.tenancy, tenancy.PurgeScope{Org: org, Subject: query.Get("subject")})
+	subject := query.Get("subject")
+	status, err := tenancy.ReadPurgeStatus(r.Context(), s.tenancy, tenancy.PurgeScope{Org: org, Subject: subject})
 	if errors.Is(err, sql.ErrNoRows) {
+		var waits []string
+		if subject != "" && s.nativeMail {
+			if waits, err = s.ssoLifecycle.WaitingHandOvers(r.Context(), s.ssoStore.Load().IssuerURL, subject); err != nil {
+				writeUnavailable(w)
+				return
+			}
+		}
+		if len(waits) != 0 {
+			writeJSON(w, http.StatusNotFound, map[string]any{"code": "waiting_for_hand_over", "error": "This person can't be erased until a shared mailbox has completely passed to its new owner. That is tried again every minute; the log says what stops it.", "mailboxes": waits})
+			return
+		}
 		http.NotFound(w, r)
 		return
 	}
@@ -127,6 +140,8 @@ func (s *Server) beginPurgeHeld(ctx context.Context, scope tenancy.PurgeScope, n
 			if err := s.ssoLifecycle.HandOverBeforeErasureHeld(ctx, member.Issuer, member.Subject); err != nil {
 				if errors.Is(err, errMembersUnconfirmed) {
 					s.logger.Error("an erasure waits: confirm who has access to the mailbox, or that nobody has", "error", err.Error())
+				} else {
+					s.logger.Error("an erasure waits until every shared mailbox of the account has passed on completely; it is tried again", "user_id", strings.Join(snap.Users, ","), "error", logging.WithoutAddresses(err.Error()))
 				}
 				return err
 			}

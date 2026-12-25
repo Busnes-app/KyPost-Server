@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1145,5 +1147,192 @@ func TestAHandOverSendsNothingOfTheFormerOwner(t *testing.T) {
 	defer st.Close()
 	if drafts, err := st.List(ctx, "Drafts", 0, 10); err != nil || len(drafts) != 1 {
 		t.Fatal("the draft is not in the mailbox", drafts, err)
+	}
+}
+
+// TestAStoppedErasureLeavesNobodyOnTheList: an erased owner of two mailboxes is no member of the
+// one that has passed on completely, although the other is stopped and the erasure with it. That
+// includes the list and the access that an earlier hand-over, before anybody asked for the
+// erasure, had given them.
+func TestAStoppedErasureLeavesNobodyOnTheList(t *testing.T) {
+	for _, deleted := range []bool{false, true} {
+		t.Run(map[bool]string{false: "erased", true: "deleted before"}[deleted], func(t *testing.T) {
+			hx, ctx := newHandoverFixture(t, false), context.Background()
+			m, err := hx.srv.ssoLifecycle.CreateNativeMailbox(ctx, hx.srv.stateDir, hx.other.ID, "second@example.test")
+			check(hx.orgFixture, err)
+			boxes := []string{hx.box, m.ID}
+			for _, box := range boxes {
+				check(hx.orgFixture, tenancy.SetMailboxMembers(ctx, hx.db, box, []string{hx.a.ID}))
+			}
+			on := func() (out []string) {
+				for _, box := range boxes {
+					list, err := tenancy.MailboxMembers(ctx, hx.db, box)
+					check(hx.orgFixture, err)
+					if slices.Contains(list, hx.other.ID) {
+						out = append(out, box)
+					}
+				}
+				return out
+			}
+			t.Cleanup(func() { handOverHook = nil })
+			if deleted { // both stop once the former owner is on the list
+				handOverHook = func(step int) error {
+					if step == 4 {
+						return errKilled
+					}
+					return nil
+				}
+				hx.event("user.deleted", "member-a2", false)
+				if got := on(); len(got) != 2 {
+					t.Fatal("a former owner who is only deleted is a member of", got)
+				}
+			}
+			first := true
+			handOverHook = func(step int) error {
+				if step == 1 && !first { // the second mailbox
+					return errKilled
+				}
+				first = first && step != 1
+				return nil
+			}
+			erase := func() int {
+				return postDirectory(t, hx.srv, testSyncKey, "user.erased", "ev-erase", 900, orgUser("member-a2", orgA, false)).Code
+			}
+			if code := erase(); code == http.StatusOK {
+				t.Fatal("the erasure began")
+			}
+			hx.owed(true)
+			waits, err := hx.srv.ssoLifecycle.WaitingHandOvers(ctx, hx.srv.ssoStore.Load().IssuerURL, "member-a2")
+			if err != nil || len(waits) != 1 {
+				t.Fatal("still owed", waits, err)
+			}
+			if got := on(); len(got) != 0 && !slices.Equal(got, waits) || !deleted && len(got) != 0 {
+				t.Fatal("an erased owner is still a member of", got, "while only", waits, "waits")
+			}
+			// Staff see what it waits for, and only while it does.
+			status := func() (int, string) {
+				w := httptest.NewRecorder()
+				hx.srv.handlePurgeStatus(w, httptest.NewRequest(http.MethodGet, purgeStatusPath+"?subject=member-a2&org="+orgA, nil))
+				return w.Code, w.Body.String()
+			}
+			if code, body := status(); code != http.StatusNotFound || !strings.Contains(body, "waiting_for_hand_over") || !strings.Contains(body, waits[0]) || strings.Contains(body, "@") || strings.Contains(body, "member-a2") {
+				t.Fatal("the status of the erasure that waits:", code, body)
+			}
+			// Whoever finishes it knows that they are being erased.
+			handOverHook = nil
+			check(hx.orgFixture, hx.srv.finishHandOvers(ctx))
+			hx.owed(false)
+			if got := on(); len(got) != 0 {
+				t.Fatal("the poll made an erased owner a member of", got)
+			}
+			if code, body := status(); code != http.StatusNotFound || strings.Contains(body, "waiting") {
+				t.Fatal("the status once nothing is owed:", code, body)
+			}
+			if hx.grants(hx.other.User) != 0 {
+				t.Fatal("an erased owner may read")
+			}
+			if code := erase(); code != http.StatusOK {
+				t.Fatal("the repeated erasure", code)
+			}
+			if code, body := status(); code != http.StatusOK {
+				t.Fatal("the status of the erasure:", code, body)
+			}
+		})
+	}
+}
+
+// TestAHandOverNeedsNoSecondTransaction: with the smallest pool, which has three places for
+// transactions, two of them taken for good: whatever ran inside another transaction would wait
+// for a place until its time is up. Then the same work at once from many requests.
+func TestAHandOverNeedsNoSecondTransaction(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	t.Setenv(dbbackend.EnvPoolSize, "6")
+	hx, ctx := newHandoverFixture(t, true), context.Background()
+	hx.members(hx.a.ID)
+	early := hx.deliver("before")
+	var taken []*sql.Tx
+	for range 2 {
+		tx, err := hx.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		check(hx.orgFixture, err)
+		defer func() { _ = tx.Rollback() }()
+		_, err = tx.Exec(`SELECT 1`)
+		check(hx.orgFixture, err)
+		taken = append(taken, tx)
+	}
+	life := hx.srv.ssoLifecycle
+	hx.event("user.updated", "member-a2", false) // kept for its member
+	check(hx.orgFixture, life.ReconcileNativeAddresses(ctx))
+	hx.event("user.deleted", "member-a2", false) // passes on
+	hx.owned(hx.a.User)
+	hx.passed(hx.other.User, hx.a.User)
+	for _, tx := range taken {
+		check(hx.orgFixture, tx.Rollback())
+	}
+	hx.event("user.updated", "member-a2", true)
+	var wg sync.WaitGroup
+	codes := make(chan string, 24)
+	for i := range 12 {
+		wg.Go(func() {
+			active := i%2 == 0
+			w := postDirectory(t, hx.srv, testSyncKey, "user.updated", "ev-many-"+strconv.Itoa(i), 100+i, orgUser("member-a2", orgA, active))
+			if w.Code != http.StatusOK && w.Code != http.StatusUnprocessableEntity { // an older number after a newer one
+				codes <- strconv.Itoa(w.Code) + " " + w.Body.String()
+			}
+		})
+		wg.Go(func() {
+			fctx, release, err := life.LockDirectoryContext(ctx)
+			if err == nil {
+				err = life.PassMailboxesOnHeld(fctx, hx.box)
+				release()
+			}
+			if err != nil {
+				codes <- err.Error()
+			}
+		})
+	}
+	wg.Wait()
+	close(codes)
+	for code := range codes {
+		t.Error(code)
+	}
+	hx.owned(hx.a.User)
+	if !hx.reads(hx.a.User, early) {
+		t.Fatal("the new owner can't read")
+	}
+}
+
+// TestAMailboxWithoutAnOwnersAccountCloses: with no account there is no organisation, so nobody
+// is known to be a member of it, and it isn't kept open for ever.
+func TestAMailboxWithoutAnOwnersAccountCloses(t *testing.T) {
+	hx, ctx := newHandoverFixture(t, false), context.Background()
+	hx.members(hx.a.ID)
+	hx.event("user.updated", "member-a2", false)
+	hx.kept(hx.other.User, sso.MembersOpen)
+	_, err := hx.srv.users.RemoveUsers([]string{hx.other.ID})
+	check(hx.orgFixture, err)
+	check(hx.orgFixture, hx.srv.ssoLifecycle.ReconcileNativeAddresses(ctx))
+	if a, _, err := hx.srv.ssoLifecycle.NativeMailboxAssignment(hx.box); err != nil || a.Kept != "" || a.UserID() != hx.other.ID {
+		t.Fatalf("kept %q for the members of nobody's mailbox: %v", a.Kept, err)
+	}
+}
+
+// TestADeletedPersonIsNotReactivatedHere: only the directory brings them back.
+func TestADeletedPersonIsNotReactivatedHere(t *testing.T) {
+	fx, _, staff := staffFixture(t)
+	path := "/api/users/" + fx.other.ID + "/reactivate"
+	if w := postDirectory(t, fx.srv, testSyncKey, "user.deleted", "ev-off", 2, orgUser("member-a2", orgA, false)); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := fx.staffCall(staff, http.MethodPost, path, "{}", orgA); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "deleted_in_directory") {
+		t.Fatal("reactivated", w.Code, w.Body)
+	}
+	if u, err := fx.srv.users.Get(fx.other.ID); err != nil || u.Active || !u.DirectoryDeleted {
+		t.Fatalf("changed: %+v %v", u, err)
+	}
+	if w := postDirectory(t, fx.srv, testSyncKey, "user.updated", "ev-on", 3, orgUser("member-a2", orgA, true)); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body)
+	}
+	if u, err := fx.srv.users.Get(fx.other.ID); err != nil || !u.Active || u.DirectoryDeleted {
+		t.Fatalf("not back: %+v %v", u, err)
 	}
 }

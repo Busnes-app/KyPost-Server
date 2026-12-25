@@ -236,6 +236,18 @@ func (t *Table) write(ctx context.Context, path string, body []byte, rev, limit 
 	if current != 0 && own != heldOwner.String {
 		return 0, errOwner
 	}
+	// ownerFor was asked before the wait for this transaction, and the mailbox may have passed
+	// on meanwhile. A new document must not get its former owner.
+	if box, _, ok := strings.Cut(strings.TrimPrefix(path, "mailboxes/"), "/"); rev == 0 && ok && strings.HasPrefix(path, "mailboxes/") {
+		var holder string
+		err = tx.QueryRowContext(ctx, `SELECT owner FROM documents WHERE root = ? AND path = ?`, t.root, "mailboxes/"+box+"/native-mailbox.json").Scan(&holder)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+		if err == nil && holder != own {
+			return 0, ErrStale
+		}
+	}
 	if limit > 0 && current == 0 {
 		used, err := t.directoryBytes(ctx, tx, filepath.ToSlash(filepath.Dir(path)))
 		if err != nil {
