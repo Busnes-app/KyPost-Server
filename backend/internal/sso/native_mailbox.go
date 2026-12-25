@@ -40,7 +40,7 @@ func (s *LifecycleStore) CreateNativeMailbox(ctx context.Context, stateRoot, use
 	}
 	var id string
 	var pending error
-	err = s.withNativeMailboxes(ctx, stateRoot, func(f nativeAssignments, domains NativeDomainSet, directory map[string]DirectoryState) error {
+	err = s.withNativeMailboxes(ctx, stateRoot, func(ctx context.Context, f nativeAssignments, domains NativeDomainSet, directory map[string]DirectoryState) error {
 		if !domains.Domains[AddressDomain(address)].Established {
 			return ErrNativeAddressDomain
 		}
@@ -112,7 +112,7 @@ func (s *LifecycleStore) SetNativeMailboxState(ctx context.Context, stateRoot, m
 		want = "active"
 	}
 	var pending error
-	err := s.withNativeMailboxes(ctx, stateRoot, func(f nativeAssignments, _ NativeDomainSet, _ map[string]DirectoryState) error {
+	err := s.withNativeMailboxes(ctx, stateRoot, func(_ context.Context, f nativeAssignments, _ NativeDomainSet, _ map[string]DirectoryState) error {
 		m, ok := f.stored.Mailboxes[mailboxID]
 		if !ok || m.Kind != "extra" {
 			return ErrNativeAddressUnknown
@@ -135,8 +135,9 @@ func (s *LifecycleStore) SetNativeMailboxState(ctx context.Context, stateRoot, m
 }
 
 // withNativeMailboxes holds domain -> directory locks (the retirement order)
-// so the domain check and the ledger write are one decision.
-func (s *LifecycleStore) withNativeMailboxes(ctx context.Context, stateRoot string, action func(nativeAssignments, NativeDomainSet, map[string]DirectoryState) error) error {
+// so the domain check and the ledger write are one decision. action works with the context it
+// is given: it ends with a lost lock, and a further lock joins these on their session.
+func (s *LifecycleStore) withNativeMailboxes(ctx context.Context, stateRoot string, action func(context.Context, nativeAssignments, NativeDomainSet, map[string]DirectoryState) error) error {
 	if err := RequireNativeRestoreReleased(stateRoot); err != nil {
 		return err
 	}
@@ -165,7 +166,7 @@ func (s *LifecycleStore) withNativeMailboxes(ctx context.Context, stateRoot stri
 	if err != nil {
 		return err
 	}
-	return action(f, domains, directory)
+	return action(ctx, f, domains, directory)
 }
 
 // nativeMailboxListing reads the committed mailbox back; pending is a
