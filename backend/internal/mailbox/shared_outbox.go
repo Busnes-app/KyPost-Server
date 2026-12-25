@@ -85,6 +85,9 @@ func (s *Store) queueOutboundShared(ctx context.Context, master []byte, id strin
 			replay = true
 			return nil
 		}
+		if err := s.supersedeOutboundShared(ctx, tx, master, job.Supersedes); err != nil {
+			return err
+		}
 		used, err := s.usageShared(ctx, tx)
 		if err != nil {
 			return err
@@ -431,7 +434,48 @@ func (s *Store) returnOutboundShared(ctx context.Context, master []byte, id stri
 	return err
 }
 
-func (s *Store) expireOutboundShared(ctx context.Context, master []byte, id string, now time.Time) (done bool, err error) {
+func (s *Store) hasOutboundShared(ctx context.Context, id string) (exists bool, err error) {
+	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.outbox WHERE org_id = $1 AND mailbox_id = $2 AND id = $3)`,
+			s.org(), s.mbx(), id).Scan(&exists)
+	})
+	return exists, err
+}
+
+// supersedeOutboundShared is supersedeOutbound on the shared layout.
+func (s *Store) supersedeOutboundShared(ctx context.Context, tx pgx.Tx, master []byte, ids []string) error {
+	for _, id := range ids {
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.outbox WHERE org_id = $1 AND mailbox_id = $2 AND id = $3)`,
+			s.org(), s.mbx(), id).Scan(&exists); err != nil {
+			return err
+		} else if !exists {
+			continue
+		}
+		_, statuses, _, err := s.loadOutboundShared(ctx, tx, master, id)
+		if err != nil {
+			return err
+		}
+		if submitting(statuses) {
+			return ErrOutboundBusy
+		}
+		claim, err := fsutil.NewUUIDv4()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET state = 'failed', next_attempt = 0,
+ attempts = CASE WHEN attempts = 0 THEN 1 ELSE attempts END, claim = CASE WHEN claim = '' THEN $4 ELSE claim END
+ WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND state IN ('queued', 'retryable', 'quarantined')`, s.org(), s.mbx(), id, claim); err != nil {
+			return err
+		}
+		if err := s.compactOutboundShared(ctx, tx, master, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) expireOutboundShared(ctx context.Context, master []byte, id string, now time.Time) (end string, done bool, err error) {
 	err = s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
 		var exists bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.outbox WHERE org_id = $1 AND mailbox_id = $2 AND id = $3)`,
@@ -443,6 +487,7 @@ func (s *Store) expireOutboundShared(ctx context.Context, master []byte, id stri
 		if err != nil {
 			return err
 		}
+		end = deliveryEnd(statuses)
 		if job.intent != nil {
 			done = true
 			return nil
@@ -467,7 +512,7 @@ func (s *Store) expireOutboundShared(ctx context.Context, master []byte, id stri
 		done = err == nil && job.intent != nil
 		return err
 	})
-	return done, err
+	return end, done, err
 }
 
 // sharedPendingOutbound is pendingOutboundSQL on the shared layout.

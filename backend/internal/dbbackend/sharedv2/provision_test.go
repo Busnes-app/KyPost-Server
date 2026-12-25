@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
@@ -125,6 +127,249 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 	err = sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), purge)
 	if err == nil || !strings.Contains(err.Error(), "kypost_f_") {
 		t.Fatalf("provisioning over legacy schemas: %v", err)
+	}
+}
+
+// Provisioning creates the fixed tables of an empty database (setup's starts
+// empty), and runs a store's DDL again only when a release changed it.
+func TestProvisionCreatesTheFixedTables(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	if n := count(t, e.super, `SELECT count(*) FROM kypost_catalog.stores AS s JOIN pg_namespace AS n ON n.nspname = s.schema
+		WHERE n.nspname IN ('kypost_state', 'kypost_ingress', 'kypost_cloudflare', 'kypost_native_authority', 'kypost_volumes', 'kypost_tenancy')
+		  AND pg_get_userbyid(n.nspowner) = 'kypost_owner'`); n != 6 {
+		t.Fatalf("%d fixed schemas are catalogued and owned by kypost_owner, want 6", n)
+	}
+	pub := e.purgePriv.Public().(ed25519.PublicKey)
+	table := `SELECT count(*) FROM pg_class AS c WHERE c.oid = to_regclass('kypost_tenancy.send_domains')
+		AND pg_get_userbyid(c.relowner) = 'kypost_owner' AND has_table_privilege('kypost', c.oid, 'SELECT')`
+	if _, err := e.super.Exec(ctx, `DROP TABLE kypost_tenancy.send_domains`); err != nil {
+		t.Fatal(err)
+	}
+	// The recorded DDL is this build's: nothing is created, and the gap is named.
+	err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: pub}})
+	if err == nil || !strings.Contains(err.Error(), "kypost_tenancy.send_domains") {
+		t.Fatalf("provisioning with a fixed table lost: %v", err)
+	}
+	// A newer release's DDL is not run over with this one's.
+	if _, err := e.super.Exec(ctx, `UPDATE kypost_catalog.stores SET ddl = 'later' WHERE schema = 'kypost_tenancy'`); err != nil {
+		t.Fatal(err)
+	}
+	err = sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: pub}})
+	if err == nil || !strings.Contains(err.Error(), "kypost_tenancy was provisioned by a newer release") {
+		t.Fatalf("provisioning over a newer release: %v", err)
+	}
+	// An earlier release's database: its DDL knew no such table.
+	dbbackend.KnowFixedDDLForTest(t, "kypost_tenancy", "earlier")
+	if _, err := e.super.Exec(ctx, `UPDATE kypost_catalog.stores SET ddl = 'earlier' WHERE schema = 'kypost_tenancy'`); err != nil {
+		t.Fatal(err)
+	}
+	e.provision(t, pub)
+	if n := count(t, e.super, table); n != 1 {
+		t.Fatal("the later release's table is missing, or its owner or grant is wrong")
+	}
+}
+
+// A lost schema is named, never replaced with an empty one.
+func TestProvisionRefusesALostSchema(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	for _, schema := range []string{"kypost_state", "kypost_ingress", "kypost_cloudflare", "kypost_native_authority", "kypost_volumes", "kypost_tenancy"} {
+		away := schema + "_away"
+		if _, err := e.super.Exec(ctx, `ALTER SCHEMA `+schema+` RENAME TO `+away); err != nil {
+			t.Fatal(err)
+		}
+		if err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), purge); err == nil || !strings.Contains(err.Error(), schema+" is recorded but missing") {
+			t.Errorf("provisioning without %s: %v", schema, err)
+		}
+		if _, err := e.super.Exec(ctx, `ALTER SCHEMA `+away+` RENAME TO `+schema); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.provision(t, purge[0].PublicKey)
+}
+
+// Provisioning runs what is in KyPost's schemas as a superuser and gives its functions to
+// kypost_sysfn, so it refuses, and names, everything it did not put there itself.
+func TestProvisionRefusesStrangers(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	const fn = `CREATE FUNCTION kypost_state.planted() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS 'BEGIN RETURN NEW; END';`
+	for _, x := range []struct{ plant, undo, want string }{
+		{fn + `ALTER FUNCTION kypost_state.planted() OWNER TO kypost`, `DROP FUNCTION kypost_state.planted()`, "function kypost_state.planted() belongs to kypost"},
+		{`CREATE FUNCTION public.planted() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER planted BEFORE INSERT ON kypost_state.meta FOR EACH ROW EXECUTE FUNCTION public.planted()`,
+			`DROP FUNCTION public.planted() CASCADE`, "trigger planted on kypost_state.meta"},
+		{`CREATE RULE planted AS ON DELETE TO kypost_state.meta DO INSTEAD NOTHING`, `DROP RULE planted ON kypost_state.meta`, "rule planted on kypost_state.meta"},
+		{`CREATE OPERATOR kypost_state.=== (LEFTARG = text, RIGHTARG = text, FUNCTION = texteq)`, `DROP OPERATOR kypost_state.=== (text, text)`, "operator kypost_state.==="},
+		{`ALTER TABLE kypost_state.sessions OWNER TO kypost`, `ALTER TABLE kypost_state.sessions OWNER TO kypost_owner`, "table kypost_state.sessions belongs to kypost"},
+		{`ALTER SCHEMA kypost_ingress OWNER TO kypost`, `ALTER SCHEMA kypost_ingress OWNER TO kypost_owner`, "schema kypost_ingress belongs to kypost"},
+		{`CREATE TYPE kypost_mail.planted AS ENUM (); ALTER TYPE kypost_mail.planted OWNER TO kypost`, `DROP TYPE kypost_mail.planted`, "type kypost_mail.planted belongs to kypost"},
+		{`GRANT SELECT (value) ON kypost_state.meta TO pg_monitor`, `REVOKE ALL ON kypost_state.meta FROM pg_monitor`, "table kypost_state.meta is granted to pg_monitor"},
+		// Rights by which a role could still put something there, or that no REVOKE here takes away.
+		{`GRANT CREATE ON SCHEMA kypost_mail TO kypost`, `REVOKE CREATE ON SCHEMA kypost_mail FROM kypost`, "schema kypost_mail gives kypost CREATE"},
+		{`GRANT CREATE ON SCHEMA kypost_state TO PUBLIC`, `REVOKE CREATE ON SCHEMA kypost_state FROM PUBLIC`, "schema kypost_state gives PUBLIC CREATE"},
+		{`GRANT USAGE ON SCHEMA kypost_mail TO PUBLIC`, `REVOKE USAGE ON SCHEMA kypost_mail FROM PUBLIC`, "schema kypost_mail is granted to PUBLIC"},
+		{`GRANT SELECT ON kypost_state.meta TO PUBLIC`, `REVOKE SELECT ON kypost_state.meta FROM PUBLIC`, "table kypost_state.meta is granted to PUBLIC"},
+		{`GRANT TRIGGER ON kypost_mail.messages TO kypost_receiving`, `REVOKE TRIGGER ON kypost_mail.messages FROM kypost_receiving`, "table kypost_mail.messages gives kypost_receiving TRIGGER"},
+		{`GRANT SELECT ON kypost_state.meta TO kypost WITH GRANT OPTION`, `REVOKE GRANT OPTION FOR SELECT ON kypost_state.meta FROM kypost`, "table kypost_state.meta gives kypost SELECT with the right to pass it on"},
+		{`ALTER DEFAULT PRIVILEGES IN SCHEMA kypost_mail GRANT SELECT ON TABLES TO kypost_receiving`, `ALTER DEFAULT PRIVILEGES IN SCHEMA kypost_mail REVOKE SELECT ON TABLES FROM kypost_receiving`, "give kypost_receiving SELECT"},
+		{`ALTER DEFAULT PRIVILEGES FOR ROLE kypost_owner GRANT INSERT ON TABLES TO PUBLIC`, `ALTER DEFAULT PRIVILEGES FOR ROLE kypost_owner REVOKE INSERT ON TABLES FROM PUBLIC`, "default privileges of kypost_owner give PUBLIC INSERT"},
+		{`DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO kypost', current_database()); END $$`, `DO $$ BEGIN EXECUTE format('REVOKE CREATE ON DATABASE %I FROM kypost', current_database()); END $$`, "the database gives kypost CREATE"},
+		{`DO $$ BEGIN EXECUTE format('ALTER DATABASE %I OWNER TO kypost', current_database()); END $$`, `DO $$ BEGIN EXECUTE format('ALTER DATABASE %I OWNER TO kypost_owner', current_database()); END $$`, "the database belongs to kypost"},
+	} {
+		if _, err := e.super.Exec(ctx, x.plant); err != nil {
+			t.Fatal(x.want, err)
+		}
+		if err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), purge); err == nil || !strings.Contains(err.Error(), x.want) {
+			t.Errorf("provisioning with a %s: %v", x.want, err)
+		}
+		if _, err := e.super.Exec(ctx, x.undo); err != nil {
+			t.Fatal(x.want, err)
+		}
+	}
+	// What an earlier release gave a role of ours, and this one does not, is taken away: grants,
+	// row policies and rights on the database.
+	if _, err := e.super.Exec(ctx, `GRANT TRUNCATE ON kypost_mail.messages, kypost_state.meta TO kypost, kypost_sysfn;
+ GRANT USAGE ON SCHEMA kypost_cloudflare TO kypost_purge, kypost_sysfn;
+ GRANT EXECUTE ON FUNCTION kypost_rls.capability(TEXT[]) TO kypost;
+ CREATE POLICY from_before ON kypost_mail.messages TO kypost USING (true);
+ CREATE POLICY from_before ON kypost_volumes.documents TO kypost USING (true);
+ DO $$ BEGIN EXECUTE format('GRANT TEMPORARY ON DATABASE %I TO PUBLIC, kypost', current_database()); END $$`); err != nil {
+		t.Fatal(err)
+	}
+	e.provision(t, purge[0].PublicKey)
+	for what, query := range map[string]string{
+		"tables":     `SELECT count(*) FROM unnest(ARRAY['kypost_mail.messages', 'kypost_state.meta']) AS r, unnest(ARRAY['kypost', 'kypost_sysfn']) AS who WHERE has_table_privilege(who, r, 'TRUNCATE')`,
+		"schemas":    `SELECT count(*) FROM unnest(ARRAY['kypost_purge', 'kypost_sysfn']) AS who WHERE has_schema_privilege(who, 'kypost_cloudflare', 'USAGE')`,
+		"functions":  `SELECT count(*) FROM pg_proc WHERE oid = 'kypost_rls.capability(text[])'::regprocedure AND has_function_privilege('kypost', oid, 'EXECUTE')`,
+		"policies":   `SELECT count(*) FROM pg_policy WHERE polname = 'from_before'`,
+		"a database": `SELECT count(*) FROM unnest(ARRAY['kypost', 'kypost_receiving', 'kypost_purge', 'kypost_sysfn']) AS who WHERE has_database_privilege(who, current_database(), 'TEMPORARY') OR has_database_privilege(who, current_database(), 'CREATE')`,
+	} {
+		if n := count(t, e.super, query); n != 0 {
+			t.Errorf("%s: %d old grants stay", what, n)
+		}
+	}
+}
+
+// Nobody but a superuser is a member of a role of ours, directly or through others, and those
+// are members of nothing. Roles are the cluster's, so a new, empty database is refused too.
+func TestProvisionRefusesMembersOfItsRoles(t *testing.T) {
+	e := setup(t)
+	ctx := t.Context()
+	release, err := sharedv2test.LockRoles(ctx) // the memberships are everybody's
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	suffix := fmt.Sprintf("%x", time.Now().UnixNano())
+	login, between := "kt_login_"+suffix, "kt_between_"+suffix
+	defer func() {
+		if _, err := e.super.Exec(context.Background(), `DROP ROLE IF EXISTS `+login+`, `+between); err != nil {
+			t.Error(err)
+		}
+	}()
+	if _, err := e.super.Exec(ctx, `CREATE ROLE `+login+` LOGIN; CREATE ROLE `+between); err != nil {
+		t.Fatal(err)
+	}
+	empty, err := pgx.Connect(ctx, dbbackend.FreshDatabaseForTest(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer empty.Close(context.Background())
+	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	for _, x := range []struct{ grant, undo, want string }{
+		{`GRANT kypost_sysfn TO ` + login, `REVOKE kypost_sysfn FROM ` + login, "role " + login + " is a member of kypost_sysfn"},
+		{`GRANT kypost_owner TO ` + login + ` WITH INHERIT FALSE, SET TRUE`, `REVOKE kypost_owner FROM ` + login, "role " + login + " is a member of kypost_owner"},
+		{`GRANT kypost_sysfn TO ` + between + ` WITH INHERIT FALSE; GRANT ` + between + ` TO ` + login, `REVOKE kypost_sysfn FROM ` + between, "is a member of kypost_sysfn"},
+		{`GRANT kypost TO ` + login, `REVOKE kypost FROM ` + login, "role " + login + " is a member of kypost "},
+		{`GRANT kypost_owner TO kypost_receiving`, `REVOKE kypost_owner FROM kypost_receiving`, "role kypost_receiving is a member of kypost_owner"},
+		{`GRANT pg_read_all_data TO kypost`, `REVOKE pg_read_all_data FROM kypost`, "role kypost is a member of pg_read_all_data"},
+	} {
+		if _, err := e.super.Exec(ctx, x.grant); err != nil {
+			t.Fatal(x.grant, err)
+		}
+		for name, conn := range map[string]*pgx.Conn{"a provisioned": e.super, "an empty": empty} {
+			if err := sharedv2.Provision(ctx, conn, e.scopeKeys(t), purge); err == nil || !strings.Contains(err.Error(), x.want) {
+				t.Errorf("%s database after %s: %v", name, x.grant, err)
+			}
+		}
+		if _, err := e.super.Exec(ctx, x.undo); err != nil {
+			t.Fatal(x.undo, err)
+		}
+	}
+	if err := sharedv2.Provision(ctx, empty, e.scopeKeys(t), purge); err != nil {
+		t.Fatal("the empty database afterwards:", err)
+	}
+}
+
+// Today's layout is not converted: its runtime role owns the schemas.
+func TestProvisionRefusesThePerStoreLayout(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	t.Setenv("STATE_DIR", t.TempDir())
+	conn, err := pgx.Connect(t.Context(), dbbackend.FreshDatabaseForTest(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	if err := dbbackend.Check(t.Context()); err != nil { // what a server's start creates
+		t.Fatal(err)
+	}
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	err = sharedv2test.Provision(t.Context(), conn, []dbbackend.ScopeKey{{ID: 1, Secret: make([]byte, 32)}}, []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: pub}})
+	if err == nil || !strings.Contains(err.Error(), "earlier per-store layout") {
+		t.Fatalf("provisioning the per-store layout: %v", err)
+	}
+}
+
+// busyText starts what Provision says after a lock wait of three seconds.
+const busyText = "a table or one of KyPost's roles is in use"
+
+// A server's open transaction does not make provisioning wait, and every request queue
+// behind it, until it ends.
+func TestProvisionGivesUpOnABusyTable(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	busy, err := e.connect(t, "").Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = busy.Rollback(context.Background()) }()
+	if _, err := busy.Exec(ctx, `SELECT FROM kypost_volumes.documents`); err != nil {
+		t.Fatal(err)
+	}
+	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	if err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), purge); err == nil || !strings.Contains(err.Error(), busyText) {
+		t.Fatalf("provisioning beside an open transaction: %v", err)
+	}
+	if err := busy.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.provision(t, purge[0].PublicKey)
+}
+
+// The same for a role's row that another transaction keeps: the wait for it is as short.
+func TestProvisionGivesUpOnABusyRole(t *testing.T) {
+	e := setup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	release, err := sharedv2test.LockRoles(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	other, err := e.connect(t, "").Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Rollback(context.Background()) }()
+	if _, err := other.Exec(ctx, `ALTER ROLE kypost_owner NOLOGIN`); err != nil {
+		t.Fatal(err)
+	}
+	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	if err := sharedv2.Provision(ctx, e.connect(t, ""), e.scopeKeys(t), purge); err == nil || !strings.Contains(err.Error(), busyText) {
+		t.Fatalf("provisioning beside a held role: %v", err)
 	}
 }
 

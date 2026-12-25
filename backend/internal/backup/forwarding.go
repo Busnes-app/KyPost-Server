@@ -13,6 +13,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/recoveryclient"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
@@ -44,7 +45,7 @@ func snapshotMailDB(ctx context.Context, live, dest string) error {
 		return err
 	}
 	if filepath.Base(live) == "ingress.db" {
-		return fenceSnapshotForwarding(ctx, dest)
+		return fenceIngressSnapshot(ctx, dest)
 	}
 	return nil
 }
@@ -52,7 +53,7 @@ func snapshotMailDB(ctx context.Context, live, dest string) error {
 // Only call on a private SQLite snapshot, never the live receiving store.
 // DELETE journaling and secure_delete keep removed payloads out of the bytes
 // sent to the capsule or restic, including free cells and overflow pages.
-func fenceSnapshotForwarding(ctx context.Context, path string) (err error) {
+func fenceIngressSnapshot(ctx context.Context, path string) (err error) {
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -77,6 +78,22 @@ func fenceSnapshotForwarding(ctx context.Context, path string) (err error) {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := fenceSnapshotForwarding(ctx, tx); err != nil {
+		return err
+	}
+	var tables int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='calendar_keys'`).Scan(&tables); err != nil {
+		return err
+	}
+	if tables == 1 {
+		if err := ingress.ForgetCalendarKeys(ctx, tx); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func fenceSnapshotForwarding(ctx context.Context, tx *sql.Tx) error {
 	var tables int
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN
 		('forward_jobs','forward_arrivals','forward_destinations','forward_settings','forward_attempts')`).Scan(&tables); err != nil || tables == 0 {
@@ -91,10 +108,7 @@ func fenceSnapshotForwarding(ctx context.Context, path string) (err error) {
 	if tables == 1 {
 		return errors.New("incomplete redirect schema in ingress snapshot")
 	}
-	if err := fenceForwarding(ctx, tx, tables == 2); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return fenceForwarding(ctx, tx, tables == 2)
 }
 
 // fenceForwarding removes every queued forward and every confirmed target. redirects says
@@ -120,7 +134,7 @@ func fenceForwarding(ctx context.Context, tx *sql.Tx, redirects bool) error {
 }
 
 func fenceRestoredForwarding(dir string) error {
-	if err := fenceSnapshotForwarding(context.Background(), filepath.Join(dir, "state", ingressBackupPath)); err != nil {
+	if err := fenceIngressSnapshot(context.Background(), filepath.Join(dir, "state", ingressBackupPath)); err != nil {
 		return err
 	}
 	profile := filepath.Join(dir, "private", forwardProfileName)
