@@ -233,7 +233,7 @@ func (s *Store) calendarInvitationsFull(ctx context.Context, tx *sql.Tx, org str
 		s.invitationsAt, s.invitationsOf = now, map[string]int64{}
 		if s.invitations >= maxCalendarInvitationsTotal {
 			slog.Error("the server remembers as many calendar invitations as it may; new ones aren't recorded, and answers to them can't be sent",
-				"task_id", "calendar-parts", "held", s.invitations, "limit", maxCalendarInvitationsTotal)
+				"task_id", "calendar-parts")
 		}
 	}
 	if s.invitations >= maxCalendarInvitationsTotal {
