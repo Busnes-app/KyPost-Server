@@ -36,7 +36,7 @@ func (l *limits) send(user, org, event, address, method string) (string, error) 
 		l.t.Fatalf("%v with a wait of %s", err, wait)
 	}
 	if err != nil {
-		if err := l.ReleaseSealedSend(context.Background(), id, "j-"+id); err != nil {
+		if err := l.ReleaseCalendarSend(context.Background(), r); err != nil {
 			l.t.Fatal(err)
 		}
 		return "", err
@@ -274,4 +274,32 @@ func TestCalendarMailHasNoHourlyLimit(t *testing.T) {
 	send("native:2", nil)
 	send("native:3", ErrSendQuota)
 	send(CalendarSendID+"over", ErrSendQuota) // seven a day
+}
+
+// Giving back a claim gives back its count, but not the count of an attempt that took it over.
+func TestCalendarSendReleaseCounts(t *testing.T) {
+	s, at := newScheduledStore(t), time.Unix(1_800_000_000, 0)
+	slow := CalendarSend{SealedSend: SealedSend{MessageID: "m1", UserID: "u1", Mailbox: "u1", Job: "j1", ExpiresAt: at.Add(time.Hour).Unix()}, Event: "e1"}
+	repeat := slow
+	left := func(want int) {
+		t.Helper()
+		if n, err := s.CalendarInvitesLeft(t.Context(), "u1", "o1", at); err != nil || n != want {
+			t.Fatal(n, err, "want", want)
+		}
+	}
+	for i, r := range []*CalendarSend{&slow, &repeat} {
+		now := at.Add(time.Duration(i) * 2 * time.Minute)
+		if got, err := s.ClaimCalendarSend(t.Context(), r, now); err != nil || got != SealedFree {
+			t.Fatal(got, err)
+		}
+		if _, _, err := s.CountCalendarSend(t.Context(), CalendarCount{MessageID: "m1", UserID: "u1", Org: "o1", Event: "e1", Address: "a1", Method: "REQUEST", Ends: at.Add(time.Hour)}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, r := range []CalendarSend{slow, repeat} {
+		if err := s.ReleaseCalendarSend(t.Context(), r); err != nil {
+			t.Fatal(err)
+		}
+		left(calendarNewPerPerson - 1 + i)
+	}
 }

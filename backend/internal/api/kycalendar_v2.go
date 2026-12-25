@@ -220,7 +220,7 @@ func (s *Server) calendarSend(ctx context.Context, eventID string, body []byte) 
 	if err != nil {
 		return "", errUnavailable
 	}
-	row := state.CalendarSend{SealedSend: state.SealedSend{MessageID: req.MessageID, UserID: u.ID, Mailbox: mailboxID, Job: job, ExpiresAt: req.Expires},
+	row := state.CalendarSend{SealedSend: state.SealedSend{MessageID: state.KyCalendarClaim(u.ID, req.MessageID), UserID: u.ID, Mailbox: mailboxID, Job: job, ExpiresAt: req.Expires},
 		Event: tags.Event(u.OrgID, u.ID, object.UID, req.From, req.Recipient)}
 	claim, err := s.globalStore.ClaimCalendarSend(ctx, &row, now)
 	if err != nil {
@@ -254,7 +254,7 @@ func (s *Server) calendarSend(ctx context.Context, eventID string, body []byte) 
 	case stored:
 		return "queued", s.markCalendarQueued(settle, row)
 	}
-	if err := s.globalStore.ReleaseSealedSend(settle, row.MessageID, row.Job); err != nil {
+	if err := s.globalStore.ReleaseCalendarSend(settle, row); err != nil {
 		s.logger.Error("kycalendar sealed claim not released", "event_id", eventID)
 	}
 	return "", f
@@ -596,14 +596,18 @@ func (s *Server) handleCalendarStates(w http.ResponseWriter, r *http.Request) {
 		if s.globalStore == nil {
 			return 0, nil, errUnavailable
 		}
-		rows, err := s.globalStore.CalendarSends(ctx, u.ID, req.MessageIDs)
+		claims := make([]string, len(req.MessageIDs))
+		for i, id := range req.MessageIDs {
+			claims[i] = state.KyCalendarClaim(u.ID, id)
+		}
+		rows, err := s.globalStore.CalendarSends(ctx, u.ID, claims)
 		if err != nil {
 			return 0, nil, errUnavailable
 		}
 		out := []map[string]string{}
-		for _, id := range req.MessageIDs {
+		for i, id := range req.MessageIDs {
 			answer := map[string]string{"message_id": id, "state": "unknown"}
-			if row, ok := rows[id]; ok && (row.State != "" || row.Event != "") {
+			if row, ok := rows[claims[i]]; ok && (row.State != "" || row.Event != "") {
 				end, code, err := s.calendarEnd(ctx, row)
 				if err != nil {
 					return 0, nil, errUnavailable

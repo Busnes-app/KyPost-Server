@@ -78,12 +78,13 @@ func TestMemberErasurePurgesOnlyThatMember(t *testing.T) {
 	if _, err := srv.users.Get(px.other.ID); err != nil {
 		t.Fatal("the erased member's account went before the purge ran", err)
 	}
+	t.Setenv("KYPOST_S3_VERSION_DAYS", "32")
 	if err := srv.runPurges(ctx, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	assertPurgeBodyMarked(t, client, erasedKey)
-	assertPurgeBodyMarked(t, client, originalKey) // at once, not after its 30 days
-	px.assertErasureWindow(t, px.other.SSOSub)
+	assertPurgeBodyMarked(t, client, originalKey) // at once, not after BodyRetention
+	px.assertErasureWindow(t, px.other.SSOSub, 32)
 	if keys, err := objects.List(ctx, vol.BodyPrefix(vol.DefaultAppPrefix, cell, orgA)); err != nil || len(keys) != 1 || keys[0] != keepKey {
 		t.Fatal("member erasure touched another mailbox or left a body current:", keys, err)
 	}
@@ -144,7 +145,7 @@ func TestMemberErasurePurgesOnlyThatMember(t *testing.T) {
 }
 
 // keptOriginal seals a copy m stored readable, as KYPOST_SEAL_STORED_COPIES=on does, and
-// returns the object that keeps its original for 30 days.
+// returns the object that keeps its original for BodyRetention.
 func (px *purgeFixture) keptOriginal(t *testing.T, objects *vol.Object, cell string, m orgMember) string {
 	t.Helper()
 	ctx := context.Background()

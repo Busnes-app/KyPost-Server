@@ -189,7 +189,7 @@ func (s *Server) sendITIP(ctx context.Context, eventID string, body []byte, seal
 			if sealed != nil {
 				return s.sendNativeITIPJob(ctx, "kycalendar", u, mailboxID, sealed.job, sealed.mail.Expires, envelopeFrom, recipients, wire, nil)
 			}
-			return s.sendNativeITIP(ctx, "kycalendar", u, mailboxID, envelopeFrom, recipients, wire, sent)
+			return s.sendNativeITIP(ctx, "kycalendar", u, mailboxID, "", envelopeFrom, recipients, wire, sent)
 		}
 	default:
 		payload, exists, err := s.outboundMailConfig(u.ID)
@@ -365,12 +365,14 @@ func (s *Server) nativeITIPMailbox(ctx context.Context, userID string, primary s
 // when nothing went out and nothing will: the job was never queued, or every
 // delivery failed for good. Otherwise a retry of the same event would queue a
 // second copy.
-func (s *Server) sendNativeITIP(ctx context.Context, feature string, u users.User, mailboxID, from string, recipients []string, wire, sent []byte) *itipRefusal {
-	id, err := fsutil.NewUUIDv4()
-	if err != nil {
-		return errUnavailable
+func (s *Server) sendNativeITIP(ctx context.Context, feature string, u users.User, mailboxID, job, from string, recipients []string, wire, sent []byte) *itipRefusal {
+	if job == "" {
+		var err error
+		if job, err = fsutil.NewUUIDv4(); err != nil {
+			return errUnavailable
+		}
 	}
-	return s.sendNativeITIPJob(ctx, feature, u, mailboxID, id, 0, from, recipients, wire, sent)
+	return s.sendNativeITIPJob(ctx, feature, u, mailboxID, job, 0, from, recipients, wire, sent)
 }
 
 // sendNativeITIPJob is sendNativeITIP under a chosen job ID, with an expiry (0 for none)

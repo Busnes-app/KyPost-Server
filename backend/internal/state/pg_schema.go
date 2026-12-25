@@ -108,6 +108,7 @@ ALTER TABLE agent_tokens ADD COLUMN IF NOT EXISTS pairing_id TEXT NOT NULL DEFAU
 CREATE INDEX IF NOT EXISTS agent_tokens_user ON agent_tokens(user_id);
 CREATE TABLE IF NOT EXISTS ooo_messages (message_key TEXT PRIMARY KEY, at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS calendar_sealed_sends (message_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, mailbox TEXT NOT NULL, job TEXT NOT NULL, expires_at BIGINT NOT NULL);
+ALTER TABLE calendar_sealed_sends ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS calendar_sealed_sends_expiry ON calendar_sealed_sends(expires_at);
 ALTER TABLE calendar_sealed_sends ADD COLUMN IF NOT EXISTS event TEXT NOT NULL DEFAULT '';
 ALTER TABLE calendar_sealed_sends ADD COLUMN IF NOT EXISTS state TEXT NOT NULL DEFAULT '';

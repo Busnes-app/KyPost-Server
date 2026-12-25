@@ -43,6 +43,7 @@ var sendCallers = map[string]string{
 	"api.calendarStored":            "reads the outbox; sends nothing",
 	"api.calendarEnd":               "reads outbox status; sends nothing",
 	"api.endCalendarSend":           "only Expire: ends and compacts an expired job, never sends",
+	"api.claimSend":                 "reads how far an outbox job got; sends nothing",
 	"api.sweepSealedSends":          "only Expire: ends and compacts an expired sealed job, never sends",
 	"api.kypulseOutbox":             "builds the sender only; sendKyPulseMail calls it after chargeSend",
 	"api.finishMailSend":            "a sink, reached only from handleMailSend",

@@ -141,6 +141,7 @@ func (fx *calendarFixture) post(b map[string]any) (int, string) {
 
 func (fx *calendarFixture) row(id string) state.CalendarSend {
 	fx.t.Helper()
+	id = state.KyCalendarClaim(fx.a.ID, id)
 	return must1(fx.srv.globalStore.CalendarSends(fx.t.Context(), fx.a.ID, []string{id}))[id]
 }
 
@@ -411,11 +412,11 @@ func TestCalendarSendSupersedes(t *testing.T) {
 	}
 
 	// The process ended between storing the message and the mark.
-	fx.exec(filepath.Join(fx.srv.stateDir, "state.db"), state.Kind, `UPDATE calendar_sealed_sends SET queued = 0 WHERE message_id = ?`, m.MessageID)
+	fx.exec(filepath.Join(fx.srv.stateDir, "state.db"), state.Kind, `UPDATE calendar_sealed_sends SET queued = 0 WHERE message_id = ?`, state.KyCalendarClaim(fx.a.ID, m.MessageID))
 	if status, got := fx.post(b); status != 503 || got != "unavailable" {
 		t.Error("too early:", status, got)
 	}
-	fx.exec(filepath.Join(fx.srv.stateDir, "state.db"), state.Kind, `UPDATE calendar_sealed_sends SET claimed_at = claimed_at - 120 WHERE message_id = ?`, m.MessageID)
+	fx.exec(filepath.Join(fx.srv.stateDir, "state.db"), state.Kind, `UPDATE calendar_sealed_sends SET claimed_at = claimed_at - 120 WHERE message_id = ?`, state.KyCalendarClaim(fx.a.ID, m.MessageID))
 	if status, got := fx.post(b); status != 200 || got != "duplicate" || !fx.row(m.MessageID).Queued {
 		t.Error("the message is there:", status, got)
 	}
@@ -463,6 +464,18 @@ func TestCalendarSendSupersedesOnlyOnesOwn(t *testing.T) {
 				t.Errorf("%s: %s after another's cancellation", people[j].SSOSub, got)
 			}
 		}
+	}
+
+	// Nor does a message ID that somebody else has used say anything, or take anything away.
+	used := first[0]
+	as(people[1])
+	if got := fx.ask(used); got[0] != "unknown" {
+		t.Error("somebody else's message ID:", got)
+	}
+	m := fx.mail("REQUEST", "own-id@outside.test")
+	m.MessageID = used
+	if status, got := fx.post(fx.body(m, fx.event("REQUEST", fx.from, m.Recipient, 0))); status != 202 || got != "queued" {
+		t.Error("a message ID used by somebody else:", status, got)
 	}
 }
 
@@ -529,7 +542,7 @@ func TestCalendarSendEnds(t *testing.T) {
 	if got := fx.ask(waiting); got[0] != "expired" {
 		t.Error("forgotten too early:", got)
 	}
-	fx.srv.sweepSealedSends(t.Context(), over.Add(state.SealedStateKept))
+	fx.srv.sweepSealedSends(t.Context(), over.Add(state.SealedStateKept+claimKeptPast))
 	if got := fx.ask(waiting); got[0] != "unknown" {
 		t.Error("kept too long:", got)
 	}

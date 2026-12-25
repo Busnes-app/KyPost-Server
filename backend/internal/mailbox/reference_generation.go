@@ -127,7 +127,11 @@ func QuarantineRestoredOutbox(tx interface {
 
 // FenceRestored is both fences above in one transaction, on a restored PostgreSQL mailbox
 // schema that no other process uses. An empty source is a mailbox the ledger does not
-// publish: only its outgoing work is stopped.
+// publish: its references stay as they are.
+//
+// It also starts every deleted body's time again: the restored marks are as old as the backup,
+// and an object unnamed then may be named by a message nobody sees yet. So the sweep deletes
+// nothing in the first BodyRetention after a restore.
 func FenceRestored(ctx context.Context, db *sql.DB, source string) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -136,6 +140,14 @@ func FenceRestored(ctx context.Context, db *sql.DB, source string) error {
 	defer func() { _ = tx.Rollback() }()
 	if err := QuarantineRestoredOutbox(tx); err != nil {
 		return err
+	}
+	for _, q := range []string{
+		"DELETE FROM body_orphans",
+		"UPDATE body_tombstones SET at=floor(extract(epoch from statement_timestamp()))::bigint",
+	} {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return err
+		}
 	}
 	if source != "" {
 		if err := rotateRestoredReferences(tx, source, true); err != nil {
