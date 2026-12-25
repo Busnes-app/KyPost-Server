@@ -22,8 +22,8 @@ import (
 // calendarArrivalLimit is all the time a mail's calendar part may take, DNS included.
 const calendarArrivalLimit = 2 * time.Second
 
-// calendarLookupTXT reads the DNS records of signatures, a var so that tests need no DNS.
-var calendarLookupTXT = func(ctx context.Context) func(string) ([]string, error) {
+// lookupTXT reads the DNS records of signatures.
+func lookupTXT(ctx context.Context) func(string) ([]string, error) {
 	return func(name string) ([]string, error) { return net.DefaultResolver.LookupTXT(ctx, name) }
 }
 
@@ -40,7 +40,7 @@ func (r *receivingRuntime) openCalendarParts() error {
 		}
 		return nil
 	}
-	r.calendarTags = tags
+	r.calendarTags, r.calendarTXT = tags, lookupTXT
 	return nil
 }
 
@@ -117,7 +117,7 @@ func (r *receivingRuntime) findCalendarParts(ctx context.Context, d ingress.Deli
 	if len(keys) == 0 {
 		return parts
 	}
-	from, proof := calpart.CheckSender(raw, calendarLookupTXT(ctx))
+	from, proof := calpart.CheckSender(raw, r.calendarTXT(ctx))
 	if proof == "" {
 		logCalendarPart("", string(calpart.NotSigned))
 		return parts

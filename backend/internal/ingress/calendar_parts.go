@@ -46,7 +46,9 @@ const (
 	maxCalendarParts      = 200
 	maxCalendarBytes      = 8 << 20
 	// maxCalendarTotal keeps waiting parts of all people from using up the room for mail.
-	maxCalendarTotal       = 64 << 20
+	maxCalendarTotal = 64 << 20
+	// maxCalendarOrg keeps one organisation from using up the room for the others' parts.
+	maxCalendarOrg         = 16 << 20
 	maxCalendarPerSender   = 10
 	maxCalendarPerDomain   = 100
 	maxCalendarInvitations = 2000
@@ -167,13 +169,17 @@ func addCalendarPart(ctx context.Context, tx *sql.Tx, part *CalendarPart) error 
 			return err
 		}
 	}
-	var n, size, fromSender, fromDomain, total int64
+	var n, size, fromSender, fromDomain, org, total int64
 	if err := tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(SUM(size),0),COALESCE(SUM(CASE WHEN sender=? THEN 1 ELSE 0 END),0),
- COALESCE(SUM(CASE WHEN domain=? THEN 1 ELSE 0 END),0),(SELECT COALESCE(SUM(size),0) FROM calendar_parts) FROM calendar_parts WHERE owner=?`, part.Sender, part.Domain, part.Owner).
-		Scan(&n, &size, &fromSender, &fromDomain, &total); err != nil {
+ COALESCE(SUM(CASE WHEN domain=? THEN 1 ELSE 0 END),0),
+ (SELECT COALESCE(SUM(size),0) FROM calendar_parts WHERE org=?),(SELECT COALESCE(SUM(size),0) FROM calendar_parts)
+ FROM calendar_parts WHERE owner=?`, part.Sender, part.Domain, part.Org, part.Owner).
+		Scan(&n, &size, &fromSender, &fromDomain, &org, &total); err != nil {
 		return err
 	}
-	if n >= maxCalendarParts || size+int64(len(part.Sealed)) > maxCalendarBytes || fromSender >= maxCalendarPerSender || fromDomain >= maxCalendarPerDomain || total+int64(len(part.Sealed)) > maxCalendarTotal {
+	add := int64(len(part.Sealed))
+	if n >= maxCalendarParts || size+add > maxCalendarBytes || fromSender >= maxCalendarPerSender || fromDomain >= maxCalendarPerDomain ||
+		org+add > maxCalendarOrg || total+add > maxCalendarTotal {
 		return missCalendarPart(ctx, tx, part.Owner, "queue_full", now)
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO calendar_parts(id,org,owner,sender,domain,size,attempts,next_at,expires,sealed) VALUES(?,?,?,?,?,?,0,?,?,?)`,

@@ -59,11 +59,9 @@ func newArrivalFixture(t *testing.T) *arrivalFixture {
 
 func (f *arrivalFixture) dns(t *testing.T, answer func(context.Context) ([]string, error)) {
 	t.Helper()
-	previous := calendarLookupTXT
-	calendarLookupTXT = func(ctx context.Context) func(string) ([]string, error) {
+	f.r.calendarTXT = func(ctx context.Context) func(string) ([]string, error) {
 		return func(string) ([]string, error) { return answer(ctx) }
 	}
-	t.Cleanup(func() { calendarLookupTXT = previous })
 }
 
 func (f *arrivalFixture) setKey(t *testing.T) kycalendar.InboxKey {

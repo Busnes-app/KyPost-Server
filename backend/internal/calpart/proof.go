@@ -104,33 +104,40 @@ type field struct {
 // from the empty line on.
 func splitMail(raw []byte) (fields []field, body []byte, ok bool) {
 	rest := raw
+	var start int // where the last field starts in raw
+	var value strings.Builder
+	finish := func(end int) {
+		if len(fields) > 0 {
+			f := &fields[len(fields)-1]
+			f.value, f.raw = strings.TrimSpace(value.String()), raw[start:end:end]
+			value.Reset()
+		}
+	}
 	for {
 		line, after, found := bytes.Cut(rest, []byte("\n"))
 		if !found {
 			return nil, nil, false
 		}
-		text := strings.TrimSuffix(string(line), "\r")
-		whole := rest[:len(line)+1]
+		at := len(raw) - len(rest)
+		text := bytes.TrimSuffix(line, []byte("\r"))
 		rest = after
-		if text == "" {
-			break
+		if len(text) == 0 {
+			finish(at)
+			return fields, rest, true
 		}
 		if text[0] == ' ' || text[0] == '\t' {
 			if len(fields) == 0 {
 				return nil, nil, false
 			}
-			f := &fields[len(fields)-1]
-			f.value += text
-			f.raw = append(f.raw[:len(f.raw):len(f.raw)], whole...)
+			value.Write(text)
 			continue
 		}
-		name, value, _ := strings.Cut(text, ":")
-		fields = append(fields, field{name: lowerASCII(strings.TrimSpace(name)), value: strings.TrimSpace(value), raw: whole})
+		finish(at)
+		name, first, _ := bytes.Cut(text, []byte(":"))
+		start = at
+		fields = append(fields, field{name: lowerASCII(string(bytes.TrimSpace(name)))})
+		value.Write(bytes.TrimSpace(first))
 	}
-	for i := range fields {
-		fields[i].value = strings.TrimSpace(fields[i].value)
-	}
-	return fields, rest, true
 }
 
 var signingDomain = regexp.MustCompile(`(?:^|;)\s*d\s*=\s*([^;]*)`)

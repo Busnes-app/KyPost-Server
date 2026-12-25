@@ -230,8 +230,10 @@ type receivingRuntime struct {
 	hostedLookupTXT  func(context.Context, string) ([]string, error)
 	receiptSigner    *receipt.Signer
 	receiptCell      string
-	// calendarTags is set where calendar parts of arriving mail are kept (calendar_arrival.go).
+	// calendarTags is set where calendar parts of arriving mail are kept (calendar_arrival.go), and
+	// with it calendarTXT, which looks up a DNS record.
 	calendarTags *kycalendar.Tags
+	calendarTXT  func(context.Context) func(string) ([]string, error)
 }
 
 // placeBodies puts the multi runtime's large message bodies in object storage (MH11).

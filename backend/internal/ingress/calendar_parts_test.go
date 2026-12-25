@@ -283,3 +283,36 @@ func TestCalendarInvitationsAreBoundedAndForgotten(t *testing.T) {
 		t.Fatal(n, err)
 	}
 }
+
+// One organisation can't use up the room for the others' parts.
+func TestCalendarPartBoundOfAnOrganisation(t *testing.T) {
+	s := calendarStore(t)
+	add := func(org, owner, id string, size int) {
+		t.Helper()
+		p := calendarPart(owner, id, size)
+		p.Org = org
+		tx, err := s.db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := addCalendarPart(t.Context(), tx, p); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 9 {
+		add("org-a", fmt.Sprint("a", i), fmt.Sprint("p", i), maxCalendarBytes)
+	}
+	if held := calendarCount(t, s, `SELECT count(*) FROM calendar_parts`); held != maxCalendarOrg/maxCalendarBytes {
+		t.Fatalf("org-a holds %d parts", held)
+	}
+	if n := calendarCount(t, s, missedOf, "a8", "queue_full"); n != 1 {
+		t.Fatalf("%d counted", n)
+	}
+	add("org-b", "b1", "other", maxCalendarBytes)
+	if n := calendarCount(t, s, `SELECT count(*) FROM calendar_parts WHERE org='org-b'`); n != 1 {
+		t.Fatal("another organisation's part was dropped")
+	}
+}
