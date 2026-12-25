@@ -10,15 +10,17 @@ import {
   createSealedPickup,
   getPGPBootstrap,
   getPGPDiscoverySettings,
+  resolveHostedRecipients,
   resolveRecipientKeys,
   sendClientEncryptedMail,
   type DiscoverySettings,
-  type PGPRecipientTier
+  type PGPRecipientTier,
+  type ResolvedRecipientKey
 } from "../api/pgp";
 import { listSendAsAliases, type SendAsAlias } from "../api/sendas";
 import { getSignatures, type SignatureSettings } from "../api/signatures";
 import { insertSignature, signatureBlock, signatureTextFor, swapSignature, type ComposeKind } from "../app/signatures";
-import { isDuplicateInField, parseRecipientField, pickupFallbackFlag, serializeRecipientField, splitAddressList } from "../lib/recipients";
+import { cleanAddressList, isDuplicateInField, parseRecipientField, pickupFallbackFlag, serializeRecipientField, splitAddressList } from "../lib/recipients";
 import type { RecipientFieldState, RecipientToken } from "../lib/recipients";
 import { accountAddress, isClientProtected, loadPGPSession, needsUnlock, pgpCustody, subscribePGPSession } from "../lib/pgpSession";
 import { isUnlocked } from "../lib/keyVault";
@@ -26,11 +28,13 @@ import { unlockedMaterialGeneration, splitEncryptionGroups, buildEncryptedDelive
 import { sealPickup } from "../lib/pickupCrypto";
 import { mailboxName, type UserMailbox } from "../app/mailboxes";
 import { plusBase } from "../lib/addressText";
+import { mailAddress, mailDomain } from "../lib/mailAddress";
 import type { ComposeAttachment, DraftComposePayload } from "../app/types";
 import {
   MAX_ATTACHMENT_BYTES,
   FILES_WARMUP,
   outboundFilesRefusal,
+  filesInText,
   type OutboundFiles,
   readFileAsAttachment,
   formatBytes,
@@ -39,6 +43,8 @@ import {
   needsEncryptedDraft,
   externalSendRefusal,
   keyChangedRecipientsFrom409,
+  encryptionRequiredFrom409,
+  unreachableText,
   deliverSealedPickupLinks,
   combineWarnings,
   secureLinkWarning
@@ -56,7 +62,7 @@ import {
   type DraftInput
 } from "../app/draftAutosave";
 import { useComposeDrive } from "./useComposeDrive";
-import { APP_NAME } from "../brand";
+import { APP_NAME, DRIVE_NAME, HOSTED_MAIL_DOMAIN } from "../brand";
 
 // loadQuill pulls the editor and its theme CSS in one chunk. The module is
 // cached after the first call, so reopening compose costs nothing.
@@ -105,6 +111,33 @@ class SendSessionChanged extends Error {}
 /** The sign-in a send started under. */
 type SendOwner = { session: object; userId?: string };
 
+/**
+ * What each recipient of the open message gets on a hosted server. broken: their confirmed
+ * key can't be used, and the user hasn't said to go on without it. problem: it can't be told
+ * or the send would stop, and why.
+ */
+export type ComposeCopies = { encrypted: string[]; readable: string[]; broken?: string[]; unreachable?: string[]; problem?: string };
+
+/** People whose confirmed key in Contacts has expired, was revoked or is damaged. */
+export function brokenKeyText(broken: string[]): string {
+  return `The key you confirmed for ${broken.join(", ")} can't be used: it has expired, was revoked or is damaged. Ask them for their new key and update the contact, or go on without it.`;
+}
+
+/** The lists of a message, with Cc or a single person from Bcc in To when nobody else is there; null without anyone who can move. */
+function withSomeoneInTo([to, cc, bcc]: string[][]) {
+  if (to.length > 0) return { to, cc, bcc };
+  if (cc.length > 0) return { to: cc, cc: [], bcc };
+  return bcc.length === 1 ? { to: bcc, cc: [], bcc: [] } : null;
+}
+
+/** An unsigned message can't have encrypted and readable copies at once: who is left out, why, and what helps. */
+export function cannotMixText(readable: string[], masked: boolean): string {
+  const why = masked
+    ? "Mail from a masked address isn't signed, because a signature would name your key, and an unsigned message can't have encrypted and readable copies at once. To send one message, choose another From address."
+    : "This message isn't signed because Sign is off, and an unsigned message can't have encrypted and readable copies at once. To send one message, turn on Sign.";
+  return `These people can't get the same message: ${readable.join(", ")}. Send it in two messages, or take them out. ${why}`;
+}
+
 /** Send stopped for an unlock; it continues once the key is unlocked. */
 class SendNeedsUnlock extends Error {}
 
@@ -112,8 +145,10 @@ class SendNeedsUnlock extends Error {}
 type SendResult = { warning?: string; delayed?: boolean; queued?: boolean; message?: string; id?: string; sendAt?: string };
 
 /** Compose state, autosave, PGP send paths and draft saving; rendered by ComposeWindow. */
-export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: string; mailboxes: UserMailbox[]; outboundFiles?: OutboundFiles }) {
+export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }: { userId?: string; mailboxes: UserMailbox[]; outboundFiles?: OutboundFiles; hosted?: boolean }) {
   const composeFilesBlocked = outboundFiles && !outboundFiles.allowed ? FILES_WARMUP : "";
+  const filesBlockedRef = useRef("");
+  filesBlockedRef.current = composeFilesBlocked;
   // Compose stays on the mailbox it was opened in, whatever happens to the selection.
   const [composeMailbox, setComposeMailbox] = useState("");
   const [composeOpen, setComposeOpen] = useState(false);
@@ -198,7 +233,12 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     requireSendOwner(owner);
     return { ...mailboxHeaders(composeMailbox), ...(owner.userId ? { "X-KyPost-User": owner.userId } : {}) };
   }
-  const [composeEncrypt, setComposeEncrypt] = useState(false);
+  // On a hosted server mail is encrypted to everyone it can be, so Encrypt is no choice there.
+  const [encryptChoice, setComposeEncrypt] = useState(false);
+  const composeEncrypt = hosted || encryptChoice;
+  const [composeCopies, setComposeCopies] = useState<ComposeCopies | null>(null);
+  // People (lower case) whose confirmed key can't be used, and whom the user chose to write to without it.
+  const [composeWithoutKey, setComposeWithoutKey] = useState<string[]>([]);
   const [composeSign, setComposeSign] = useState(false);
   const composeSignOverridden = useRef(false);
   const [composeMissingKeyRecipients, setComposeMissingKeyRecipients] = useState<string[]>([]);
@@ -277,6 +317,17 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       quill.on("text-change", () => {
         setComposeHtmlBody(quill.root.innerHTML);
       });
+      // Before Quill's own listeners, which would put the picture into the text.
+      const refusePicture = (event: ClipboardEvent | DragEvent) => {
+        const blocked = filesBlockedRef.current;
+        const data = "clipboardData" in event ? event.clipboardData : (event as DragEvent).dataTransfer;
+        if (!blocked || !data || (data.files.length === 0 && filesInText(data.getData("text/html")) === 0)) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        setComposeError(blocked);
+      };
+      quill.root.addEventListener("paste", refusePicture, true);
+      quill.root.addEventListener("drop", refusePicture, true);
       quillInstanceRef.current = quill;
     }
 
@@ -322,6 +373,8 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     setComposeClassicalRecipients([]);
     setComposeMissingKeyRecipients([]);
     setComposeRecipientTiers({});
+    setComposeCopies(null);
+    setComposeWithoutKey([]);
     if (attachmentInputRef.current) {
       attachmentInputRef.current.value = "";
     }
@@ -385,6 +438,13 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
   // The last write was skipped: the PGP state had not loaded, or the key was locked.
   const autosaveSkipped = useRef(false);
 
+  // On a hosted server every recipient has one form, from the moment they are in a field.
+  const parseField = (raw: string) => parseRecipientField(hosted ? cleanAddressList(raw) : raw);
+  function fieldText(field: RecipientFieldState): string {
+    const text = serializeRecipientField(field);
+    return hosted ? cleanAddressList(text) : text;
+  }
+
   // The Quill editor's live HTML is read here rather than relying on
   // composeHtmlBody: the editor writes through onChange, so on a hard crash
   // the last keystrokes may not have reached React state yet — which is
@@ -395,9 +455,9 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     const run = ++autosaveRun.current;
     autosaveSkipped.current = !canStoreSnapshot();
     const fields = {
-      to: serializeRecipientField(composeTo),
-      cc: serializeRecipientField(composeCc),
-      bcc: serializeRecipientField(composeBcc),
+      to: fieldText(composeTo),
+      cc: fieldText(composeCc),
+      bcc: fieldText(composeBcc),
       subject: composeSubject,
       attachments: composeAttachments
     };
@@ -526,6 +586,12 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     ? [...boxAddresses, composeFrom]
     : boxAddresses;
 
+  // A signature names the account's key, so mail from a masked address has none.
+  // composeSign keeps the user's choice for when they pick another From.
+  const maskedAddresses = mailboxOf(composeMailbox)?.masked ?? [];
+  const composeFromMasked = maskedAddresses.includes(composeFrom) || maskedAddresses.includes(plusBase(composeFrom));
+  const signing = composeSign && !composeFromMasked;
+
   /** Pins compose to the selected mailbox, sending from its primary address. */
   function pinComposeMailbox(id = selectedMailboxId()) {
     setComposeMailbox(id);
@@ -568,9 +634,9 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
   /** What the window holds now, without the signature compose inserted. */
   function composeContent() {
     return {
-      to: serializeRecipientField(composeTo),
-      cc: serializeRecipientField(composeCc),
-      bcc: serializeRecipientField(composeBcc),
+      to: fieldText(composeTo),
+      cc: fieldText(composeCc),
+      bcc: fieldText(composeBcc),
       subject: composeSubject,
       body: withoutInsertedSignature(quillInstanceRef.current?.root.innerHTML ?? composeHtmlBody),
       attachments: composeAttachments
@@ -639,9 +705,9 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
         setComposeFrom(usable ? snapshot.from : "");
         setComposeFromRequired(!usable);
       }
-      setComposeTo(parseRecipientField(snapshot.to));
-      setComposeCc(parseRecipientField(snapshot.cc));
-      setComposeBcc(parseRecipientField(snapshot.bcc));
+      setComposeTo(parseField(snapshot.to));
+      setComposeCc(parseField(snapshot.cc));
+      setComposeBcc(parseField(snapshot.bcc));
       setComposeSubject(snapshot.subject);
       setComposeHtmlBody(snapshot.body);
       if (snapshot.encrypt) setComposeEncrypt(true);
@@ -665,9 +731,9 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     setComposeFromRequired(payload.from === null);
     if (payload.from === null) setComposeFrom("");
     else if (payload.from && (choices.includes(payload.from) || choices.includes(plusBase(payload.from)))) setComposeFrom(payload.from);
-    setComposeTo(parseRecipientField(payload.sentTo ?? ""));
-    setComposeCc(parseRecipientField(payload.cc ?? ""));
-    setComposeBcc(parseRecipientField(payload.bcc ?? ""));
+    setComposeTo(parseField(payload.sentTo ?? ""));
+    setComposeCc(parseField(payload.cc ?? ""));
+    setComposeBcc(parseField(payload.bcc ?? ""));
     setComposeSubject(payload.subject ?? "");
     setComposeHtmlBody(payload.body ?? "");
     setComposeAttachments(payload.attachments ?? []);
@@ -679,9 +745,9 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     closeRun.current += 1;
     composeSafe.current = {
       text: contentText({
-        to: serializeRecipientField(parseRecipientField(payload.sentTo ?? "")),
-        cc: serializeRecipientField(parseRecipientField(payload.cc ?? "")),
-        bcc: serializeRecipientField(parseRecipientField(payload.bcc ?? "")),
+        to: serializeRecipientField(parseField(payload.sentTo ?? "")),
+        cc: serializeRecipientField(parseField(payload.cc ?? "")),
+        bcc: serializeRecipientField(parseField(payload.bcc ?? "")),
         subject: payload.subject ?? "",
         body: payload.body ?? "",
         attachments: payload.attachments ?? []
@@ -774,6 +840,15 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     };
   }, [composeOpen]);
 
+  // Who the key lookups below ask about, one address a line. A hosted server limits new
+  // addresses a day, so there an address counts once it is complete (a chip, which leaving
+  // the field makes of it too), never while it is typed. The send asks about all of them.
+  const lookedUp = [composeTo, composeCc, composeBcc]
+    .flatMap((f) => [...f.tokens.map((t) => t.email), ...(hosted ? [] : [f.draft])])
+    .map((a) => (hosted && mailAddress(a)) || a.trim())
+    .filter(Boolean)
+    .join("\n");
+
   // Spec §6: when autoEncryptWhenKeyKnown is on, silently flip Encrypt on once
   // every current recipient already has a usable pinned key. Uses only the
   // contact-data-only recipients-check (no network discovery), never
@@ -785,10 +860,7 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     if (composeEncryptOverridden) return;
     // A save or send under way uses the choice it started with.
     if (composeSending || composeSavingDraft) return;
-    const addresses = [composeTo, composeCc, composeBcc]
-      .flatMap((f) => [...f.tokens.map((t) => t.email), f.draft])
-      .map((a) => a.trim())
-      .filter(Boolean);
+    const addresses = lookedUp ? lookedUp.split("\n") : [];
     if (addresses.length === 0) return;
     let cancelled = false;
     const timeoutId = setTimeout(() => {
@@ -809,19 +881,45 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       cancelled = true;
       clearTimeout(timeoutId);
     };
-  }, [pgpDiscoverySettings, composeEncrypt, composeEncryptOverridden, composeSending, composeSavingDraft, composeTo, composeCc, composeBcc]);
+  }, [pgpDiscoverySettings, composeEncrypt, composeEncryptOverridden, composeSending, composeSavingDraft, lookedUp]);
+
+  /** The hosted lookup, with the domains that are surely on this server: the hosted service's and those of the person's own addresses. */
+  function hostedKeys(addresses: string[], sign: boolean) {
+    const own = [accountAddress(), ...mailboxes.flatMap((m) => m.addresses)].filter(Boolean);
+    return resolveHostedRecipients(addresses, sign, [...new Set([HOSTED_MAIL_DOMAIN, ...own.map(mailDomain)].filter(Boolean))]);
+  }
+  const hostedKeysNow = useEffectEvent(hostedKeys);
+
+  function copiesOf(results: ResolvedRecipientKey[]): ComposeCopies {
+    const names = (rs: ResolvedRecipientKey[]) => rs.map((r) => r.address);
+    const asks = (r: ResolvedRecipientKey) => !r.usable && Boolean(r.brokenKey) && !composeWithoutKey.includes(r.address.toLowerCase());
+    const broken = names(results.filter(asks));
+    const unreachable = names(results.filter((r) => r.unreachable));
+    return {
+      encrypted: names(results.filter((r) => r.usable)), readable: names(results.filter((r) => !r.usable && !r.unreachable && !asks(r))),
+      ...(broken.length > 0 ? { broken } : {}), ...(unreachable.length > 0 ? { unreachable } : {})
+    };
+  }
+  const copiesNow = useEffectEvent(copiesOf);
+
+  /** The user's answer when a confirmed key can't be used: they get what someone without a key gets. */
+  function sendWithoutBrokenKeys() {
+    const broken = composeCopies?.broken ?? [];
+    setComposeWithoutKey((known) => [...known, ...broken.map((a) => a.toLowerCase())]);
+    setComposeCopies((copies) => copies && { ...copies, readable: [...copies.readable, ...broken], broken: undefined });
+    setComposeError("");
+  }
 
   useEffect(() => {
+    // What was said about other recipients is never left standing for these.
+    setComposeCopies(null);
     if (!composeEncrypt) {
       setComposeClassicalRecipients([]);
       setComposeMissingKeyRecipients([]);
       setComposeRecipientTiers({});
       return;
     }
-    const addresses = [composeTo, composeCc, composeBcc]
-      .flatMap((f) => [...f.tokens.map((t) => t.email), f.draft])
-      .map((a) => a.trim())
-      .filter(Boolean);
+    const addresses = lookedUp ? lookedUp.split("\n") : [];
     if (addresses.length === 0) {
       setComposeClassicalRecipients([]);
       setComposeMissingKeyRecipients([]);
@@ -830,7 +928,24 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     }
     let cancelled = false;
     const timeoutId = setTimeout(() => {
-      checkPGPRecipients(addresses, composeSign)
+      if (hosted) {
+        // The same answer the send uses, so what is said here is what happens.
+        hostedKeysNow(addresses, signing)
+          .then(({ results }) => {
+            if (cancelled) return;
+            setComposeCopies(copiesNow(results));
+            setComposeClassicalRecipients(results.filter((r) => r.usable && r.selectedCapability !== "pq").map((r) => r.address));
+            setComposeRecipientTiers(Object.fromEntries(results.map((r) => [r.address.toLowerCase(), r.tier])));
+          })
+          .catch((e) => {
+            if (cancelled) return;
+            setComposeCopies({ encrypted: [], readable: [], problem: toErrorMessage(e, "Could not check who can receive encrypted mail.") });
+            setComposeClassicalRecipients([]);
+            setComposeRecipientTiers({});
+          });
+        return;
+      }
+      checkPGPRecipients(addresses, signing)
         .then(({ results }) => {
           if (cancelled) return;
           const missing = results.filter((r) => !r.hasKey).map((r) => r.address);
@@ -854,7 +969,17 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       cancelled = true;
       clearTimeout(timeoutId);
     };
-  }, [composeEncrypt, composeSign, composeTo, composeCc, composeBcc]);
+  }, [hosted, composeEncrypt, signing, lookedUp]);
+
+  // Send also says something about text that is still being typed. It goes with that text.
+  const typed = [composeTo, composeCc, composeBcc].map((f) => f.draft.trim()).join("\n");
+  const keepAboutChips = useEffectEvent(() => {
+    const chips = new Set(lookedUp.split("\n").map((a) => a.toLowerCase()));
+    const of = (list?: string[]) => list?.filter((a) => chips.has(a.toLowerCase()));
+    const some = (list?: string[]) => (of(list)?.length ? of(list) : undefined);
+    setComposeCopies((c) => c && { ...c, encrypted: of(c.encrypted) ?? [], readable: of(c.readable) ?? [], broken: some(c.broken), unreachable: some(c.unreachable) });
+  });
+  useEffect(() => { if (hosted) keepAboutChips(); }, [hosted, typed]);
 
   // Derived, not stored: the wording depends on composeSendLinkForKeyless, which
   // the user can flip without triggering a fresh recipient-key check, so this
@@ -892,8 +1017,9 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       body:
         "You've received a message that was sent encrypted.\n\n" +
         "Since there's no PGP key on file for your address, you can read it once at the link below. " +
-        "The message is encrypted in your browser using a key contained in the link itself, " +
-        "so the server storing it cannot read it.\n\n" +
+        "The message is encrypted in your browser using a key contained in the link itself" +
+        // On a hosted server the mail with the link passes through that server too.
+        (hosted ? ".\n\n" : ", so the server storing it cannot read it.\n\n") +
         link +
         "\n\nThis link expires in 7 days or as soon as it's opened, whichever comes first.",
       mode: "plain",
@@ -919,13 +1045,13 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
    * account, whatever went out on the wire.
    */
   /** The whole compose state encrypted to the sender's own key, as a draft. */
-  function encryptedDraft(to: string, body: string, date?: Date): Promise<string> {
+  function encryptedDraft(to: string, body: string, date?: Date, others = { cc: fieldText(composeCc), bcc: fieldText(composeBcc) }): Promise<string> {
     return buildEncryptedDraft(
       {
         from: clientSenderAddress(),
         to: splitAddressList(to),
-        cc: splitAddressList(serializeRecipientField(composeCc)),
-        bcc: splitAddressList(serializeRecipientField(composeBcc)),
+        cc: splitAddressList(others.cc),
+        bcc: splitAddressList(others.bcc),
         subject: composeSubject,
         date
       },
@@ -950,8 +1076,8 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       throw new SendNeedsUnlock();
     }
     const toList = splitAddressList(to);
-    const ccList = splitAddressList(serializeRecipientField(composeCc));
-    const bccList = splitAddressList(serializeRecipientField(composeBcc));
+    const ccList = splitAddressList(fieldText(composeCc));
+    const bccList = splitAddressList(fieldText(composeBcc));
     const recipients = [...toList, ...ccList, ...bccList];
     if (recipients.length === 0) {
       throw new Error("Nothing to send: no recipients.");
@@ -975,12 +1101,18 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       sentCopy,
       sentCopyEncrypted: true,
       mode: "html",
+      signed: true,
       materialGeneration: await unlockedMaterialGeneration(),
       ...(await scheduleFields(to, body, sendAt, true, hold))
     }, sendHeaders(owner));
     return result;
   }
 
+  /**
+   * An encrypted copy for each recipient with a key. Without one: a secure link where that
+   * is ticked; else a hosted server's recipients get a readable signed copy in the same
+   * request, so all of it goes out or nothing, and elsewhere the send is refused.
+   */
   async function sendComposeEncryptedLocally(owner: SendOwner, to: string, body: string, sendAt?: Date, hold = false): Promise<SendResult> {
     if (needsUnlock()) {
       // Open the prompt and stop. The composed body is deliberately not
@@ -991,11 +1123,11 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       throw new SendNeedsUnlock();
     }
 
-    const ccList = splitAddressList(serializeRecipientField(composeCc));
-    const bccList = splitAddressList(serializeRecipientField(composeBcc));
+    const ccList = splitAddressList(fieldText(composeCc));
+    const bccList = splitAddressList(fieldText(composeBcc));
     const toList = splitAddressList(to);
 
-    const { results } = await resolveRecipientKeys([...toList, ...ccList, ...bccList], composeSign);
+    const { results } = await (hosted ? hostedKeys : resolveRecipientKeys)([...toList, ...ccList, ...bccList], signing);
     const keyFor = new Map(results.filter((r) => r.usable && r.publicKey).map((r) => [r.address.toLowerCase(), r.publicKey!]));
     const missing = [...toList, ...ccList, ...bccList].filter((addr) => !keyFor.has(addr.toLowerCase()));
 
@@ -1018,32 +1150,67 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       );
     }
 
+    const copies = hosted ? copiesOf(results) : undefined;
+    if (copies?.unreachable) {
+      requireSendOwner(owner);
+      setComposeCopies(copies);
+      throw new Error(`${unreachableText(copies.unreachable)} Nothing was sent.`);
+    }
+    if (copies?.broken) {
+      // A key was there and confirmed. Whether they get anything readable is the user's choice.
+      requireSendOwner(owner);
+      setComposeCopies(copies);
+      throw new Error(`${brokenKeyText(copies.broken)} Nothing was sent.`);
+    }
+    const readable = hosted && !composeSendLinkForKeyless ? missing : [];
+    const linked = readable.length > 0 ? [] : missing;
+    if (readable.length > 0) {
+      // Said before it happens: someone new in this list stops the send once.
+      const said = new Set(composeCopies?.readable.map((a) => a.toLowerCase()));
+      if (readable.some((a) => !said.has(a.toLowerCase()))) {
+        requireSendOwner(owner);
+        setComposeCopies({ encrypted: [...keyFor.keys()], readable });
+        throw new Error(`No encryption key is available for ${readable.join(", ")}, so they would get a readable copy. Nothing was sent. Press Send again to send it.`);
+      }
+      if (!signing) {
+        // Only signed or encrypted copies can share a request.
+        if (keyFor.size === 0) return sendComposePlain(owner, to, body, sendAt, hold);
+        throw new Error(`${cannotMixText(readable, composeFromMasked)} Nothing was sent.`);
+      }
+    }
+
     // Recipients with no key get a secure link instead: the message is
     // sealed here under a random key that travels in the link's fragment,
     // so the server stores ciphertext it cannot read. This is weaker than
     // PGP — whoever can read their mail has the key — so it is an explicit
     // choice, never a silent fallback.
     // A secure link is mailed when the message is sent; a frozen job cannot do that.
-    if (missing.length > 0 && sendAt) {
+    if (linked.length > 0 && sendAt) {
       throw new Error(`Scheduled mail cannot use secure links. Add a PGP key for ${missing.join(", ")} in Contacts, or send it now.`);
     }
-    if (missing.length > 0 && !composeSendLinkForKeyless) {
+    if (linked.length > 0 && !composeSendLinkForKeyless) {
       throw new Error(
         `No usable PGP key for: ${missing.join(", ")}. Add their key in Contacts, tick "send a secure link" to send those recipients a one-time encrypted link instead, or turn off encryption.`
       );
     }
     // Secure links are mailed at send time, so a send that needs them is not held.
-    const held = hold && missing.length === 0;
+    const held = hold && linked.length === 0;
     const keyed = [toList, ccList, bccList].map((list) => list.filter((a) => keyFor.has(a.toLowerCase())));
     const [keyedTo, keyedCc, keyedBcc] = keyed;
+    const delivered = (list: string[]) => list.filter((a) => keyFor.has(a.toLowerCase()) || readable.includes(a));
 
     const envelope = {
       from: clientSenderAddress(),
-      to: keyedTo,
-      cc: keyedCc,
+      // Every copy on a hosted server names all of To and Cc, and nobody in Bcc.
+      to: hosted ? toList : keyedTo,
+      cc: hosted ? ccList : keyedCc,
       subject: composeSubject,
       date: sendAt
     };
+    // The readable copies: one for To and Cc, one for each Bcc.
+    const isReadable = new Set(readable);
+    const readableGroups = [[...toList, ...ccList].filter((a) => isReadable.has(a)), ...bccList.filter((a) => isReadable.has(a)).map((a) => [a])]
+      .filter((group) => group.length > 0);
     // To/Cc share one ciphertext; each Bcc gets its own so they never appear
     // in one another's encryption headers.
     const groups = await splitEncryptionGroups([
@@ -1057,27 +1224,32 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     // A secure link seals the body only. Dropping the files without a word is
     // what this path used to do for every encrypted send; it must not survive
     // here for the keyless recipients.
-    if (missing.length > 0 && composeAttachments.length > 0) {
+    if (linked.length > 0 && composeAttachments.length > 0) {
       throw new Error(
         `Attachments cannot be sent through a secure link. Add a PGP key for ${missing.join(", ")} in Contacts, or remove the attachments.`
       );
     }
 
     let sent: SendResult = {};
-    if (groups.length > 0) {
+    if (groups.length + readableGroups.length > 0) {
       // Every group and the Sent copy carries the attachments in full, so the
       // budget shrinks with each Bcc recipient. Checked before any encryption
       // so the refusal names the limit rather than arriving as a 413.
-      const budget = encryptedAttachmentBudget(groups.length + (sendAt || held ? 2 : 1));
+      const budget = encryptedAttachmentBudget(groups.length + readableGroups.length + (sendAt || held ? 2 : 1));
       const attached = composeAttachments.reduce((sum, a) => sum + a.size, 0);
       // Only a send that carries files is measured against the budget.
       if (composeAttachments.length > 0 && attached > budget) {
         throw new Error(
           `Attachments too large for an encrypted message: ${formatBytes(attached)} attached, ${formatBytes(budget)} allowed` +
-            (keyedBcc.length > 0 ? ` with ${keyedBcc.length} Bcc recipient(s).` : ".")
+            (bccList.length > linked.length ? ` with ${bccList.length} Bcc recipient(s).` : ".") +
+            (hosted ? ` Share them with ${DRIVE_NAME} instead.` : "")
         );
       }
-      const deliveries = await buildEncryptedDeliveries(envelope, "text/html; charset=UTF-8", body, groups, composeSign, composeAttachments);
+      const deliveries = groups.length > 0 ? await buildEncryptedDeliveries(envelope, "text/html; charset=UTF-8", body, groups, signing, composeAttachments) : [];
+      if (readableGroups.length > 0) {
+        const copy = await buildSignedDelivery(envelope, "text/html; charset=UTF-8", body, readableGroups[0], composeAttachments);
+        deliveries.push(...readableGroups.map((recipients) => ({ ...copy, recipients })));
+      }
       // The Sent copy is encrypted to our own key before it leaves the browser.
       // It used to be the raw composer HTML, which handed the server the
       // cleartext of a message it had just been given only as ciphertext — and
@@ -1086,25 +1258,28 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       const classicalRecipients = groups.filter(group => group.quantumSafe !== true).flatMap(group => group.recipients);
       requireSendOwner(owner);
       setComposeClassicalRecipients(classicalRecipients);
-      const sentCopy = await buildEncryptedSentCopy(envelope, "text/html; charset=UTF-8", body, composeSign, composeAttachments, classicalRecipients);
+      const sentCopy = await buildEncryptedSentCopy(envelope, "text/html; charset=UTF-8", body, signing, composeAttachments, [...classicalRecipients, ...readable],
+        // The server carries the mail with a one-time link and its key, so that copy counts as readable.
+        hosted ? { encrypted: groups.flatMap((g) => g.recipients), readable: [...readable, ...linked] } : undefined);
       sent = await sendClientEncryptedMail({
         from: clientSenderAddress(),
         // The real subject travels inside the ciphertext as a protected
         // header, exactly as it does for the deliveries.
         subject: OUTER_PLACEHOLDER_SUBJECT,
         deliveries,
-        to: keyedTo,
-        cc: keyedCc,
-        bcc: keyedBcc,
+        to: delivered(toList),
+        cc: delivered(ccList),
+        bcc: delivered(bccList),
         sentCopy,
         sentCopyEncrypted: true,
         mode: "html",
+        signed: signing,
         materialGeneration: await unlockedMaterialGeneration(),
         ...(await scheduleFields(to, body, sendAt, true, held))
       }, sendHeaders(owner));
     }
 
-    if (groups.length === 0 && missing.length === 0) {
+    if (toList.length + ccList.length + bccList.length === 0) {
       throw new Error("Nothing to send: no recipients.");
     }
 
@@ -1117,15 +1292,51 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     //
     // The all-keyless case is the exception: nothing has been delivered, so
     // there is nothing to duplicate and a total failure is a real failure.
-    const failedLinks = await deliverSealedPickupLinks(missing, (address) =>
+    const failedLinks = await deliverSealedPickupLinks(linked, (address) =>
       sendSealedPickupLink(owner, address, body)
     );
-    if (groups.length === 0 && failedLinks.length === missing.length) {
+    if (groups.length === 0 && linked.length > 0 && failedLinks.length === linked.length) {
       throw new Error(
         `Could not send a secure link to any recipient (${failedLinks.join(", ")}). Nothing was sent.`
       );
     }
-    return { ...sent, warning: combineWarnings(sent.warning ?? "", secureLinkWarning(failedLinks, missing.length)) };
+    return { ...sent, warning: combineWarnings(sent.warning ?? "", secureLinkWarning(failedLinks, linked.length)) };
+  }
+
+  /** The server builds this one, so it can read it. On a hosted server it is for a message nobody has a key for. */
+  async function sendComposePlain(owner: SendOwner, to: string, body: string, sendAt: Date | undefined, hold: boolean): Promise<SendResult> {
+    const encrypt = composeEncrypt && !hosted;
+    // A client-custody account's drafts are encrypted, so a scheduled or
+    // held plain send carries its returnable draft encrypted too. The
+    // server never holds a secure-link send, so it needs neither.
+    const custody = pgpCustody();
+    const allowPickupFallback = pickupFallbackFlag(encrypt, composeSendLinkForKeyless);
+    const plainHold = hold && !allowPickupFallback;
+    const returnable = sendAt !== undefined || plainHold;
+    if (returnable && custody === "unknown") {
+      throw new Error(`Your PGP state could not be confirmed, so the message was not ${sendAt ? "scheduled" : "sent"}. Reload and try again.`);
+    }
+    if (returnable && custody === "client" && needsUnlock()) {
+      setComposeUnlockOpen(true);
+      throw new SendNeedsUnlock();
+    }
+    const scheduled = await scheduleFields(to, body, sendAt, false, plainHold);
+    const pgpDraft = returnable && custody === "client" ? { pgpDraft: await encryptedDraft(to, body) } : {};
+    return postJSON<SendResult>("/api/mail/send", {
+      from: composeFrom,
+      to,
+      cc: fieldText(composeCc),
+      bcc: fieldText(composeBcc),
+      subject: composeSubject,
+      body,
+      mode: "html",
+      attachments: composeAttachments.map(({ name, mimeType, dataBase64 }) => ({ name, mimeType, dataBase64 })),
+      encrypt,
+      sign: signing,
+      allowPickupFallback,
+      ...scheduled,
+      ...pgpDraft
+    }, sendHeaders(owner));
   }
 
   /**
@@ -1151,7 +1362,7 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
   async function sendComposeEmail(sendAt?: Date, driveChecked = false) {
     if (composeSending) return;
     sendAfterUnlock.current = null;
-    const to = serializeRecipientField(composeTo);
+    const to = fieldText(composeTo);
     if (!to) {
       setComposeError("TO is required.");
       return;
@@ -1172,8 +1383,8 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     sendOwner.current = owner;
     const stale = () => sendOwner.current !== owner || sendOwnerStale(owner);
     try {
-      const recipients = [to, serializeRecipientField(composeCc), serializeRecipientField(composeBcc)].flatMap(splitAddressList);
-      const filesRefused = outboundFilesRefusal(outboundFiles, recipients, composeAttachments.length);
+      const recipients = [to, fieldText(composeCc), fieldText(composeBcc)].flatMap(splitAddressList);
+      const filesRefused = outboundFilesRefusal(outboundFiles, recipients, composeAttachments.length + filesInText(body));
       if (filesRefused) throw new Error(filesRefused);
       if (composeEncrypt && composeEncryptBlocked) await pickUpNewKey();
       if (!driveChecked && !(await drive.driveRecipientsOk(body, recipients, sendAt))) return;
@@ -1188,40 +1399,22 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       // ciphertext. Falling through to /api/mail/send here would get a 409
       // (the server refuses rather than silently sending in the clear).
       let result: SendResult;
-      if ((composeEncrypt || composeSign) && isClientProtected()) {
-        result = composeEncrypt ? await sendComposeEncryptedLocally(owner, to, body, sendAt, hold) : await sendComposeSignedLocally(owner, to, body, sendAt, hold);
+      if (hosted && !isClientProtected()) {
+        throw new Error("Your mail key isn't ready, so nothing was sent. Reload and try again.");
+      } else if (composeEncrypt && isClientProtected()) {
+        const send = () => sendComposeEncryptedLocally(owner, to, body, sendAt, hold);
+        try {
+          result = await send();
+        } catch (e) {
+          // Someone set up or changed a key since the lookup. Nothing was sent, so look again, once.
+          if (!hosted || !encryptionRequiredFrom409(e)) throw e;
+          requireSendOwner(owner);
+          result = await send();
+        }
+      } else if (signing && isClientProtected()) {
+        result = await sendComposeSignedLocally(owner, to, body, sendAt, hold);
       } else {
-        // A client-custody account's drafts are encrypted, so a scheduled or
-        // held plain send carries its returnable draft encrypted too. The
-        // server never holds a secure-link send, so it needs neither.
-        const custody = pgpCustody();
-        const allowPickupFallback = pickupFallbackFlag(composeEncrypt, composeSendLinkForKeyless);
-        const plainHold = hold && !allowPickupFallback;
-        const returnable = sendAt !== undefined || plainHold;
-        if (returnable && custody === "unknown") {
-          throw new Error(`Your PGP state could not be confirmed, so the message was not ${sendAt ? "scheduled" : "sent"}. Reload and try again.`);
-        }
-        if (returnable && custody === "client" && needsUnlock()) {
-          setComposeUnlockOpen(true);
-          throw new SendNeedsUnlock();
-        }
-        const scheduled = await scheduleFields(to, body, sendAt, false, plainHold);
-        const pgpDraft = returnable && custody === "client" ? { pgpDraft: await encryptedDraft(to, body) } : {};
-        result = await postJSON<SendResult>("/api/mail/send", {
-          from: composeFrom,
-          to,
-          cc: serializeRecipientField(composeCc),
-          bcc: serializeRecipientField(composeBcc),
-          subject: composeSubject,
-          body,
-          mode: "html",
-          attachments: composeAttachments.map(({ name, mimeType, dataBase64 }) => ({ name, mimeType, dataBase64 })),
-          encrypt: composeEncrypt,
-          sign: composeSign,
-          allowPickupFallback,
-          ...scheduled,
-          ...pgpDraft
-        }, sendHeaders(owner));
+        result = await sendComposePlain(owner, to, body, sendAt, hold);
       }
       if (stale()) return;
       const warning = result.warning ?? "";
@@ -1232,7 +1425,7 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
         userId,
         mailbox: composeMailbox,
         endsAt: Math.min(pressedAt + delaySeconds * 1000, Date.parse(result.sendAt)),
-        draft: { sentTo: to, cc: serializeRecipientField(composeCc), bcc: serializeRecipientField(composeBcc), subject: composeSubject, body, attachments: composeAttachments, mailbox: composeMailbox },
+        draft: { sentTo: to, cc: fieldText(composeCc), bcc: fieldText(composeBcc), subject: composeSubject, body, attachments: composeAttachments, mailbox: composeMailbox },
         from: composeFrom,
         encrypt: composeEncrypt,
         sign: composeSign
@@ -1338,12 +1531,54 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     setComposeHolds([]);
   }
 
-  async function saveComposeDraft() {
-    if (composeSavingDraft) return;
-    const to = serializeRecipientField(composeTo);
+  // An unsigned message to people with keys and people without: it can only go out in two.
+  const composeCannotMix = hosted && !signing && !composeSendLinkForKeyless && !composeCopies?.broken
+    && composeCopies !== null && composeCopies.encrypted.length > 0 && composeCopies.readable.length > 0;
+
+  /**
+   * The open message as two: only is who one of them goes to. Null when one would have
+   * nobody in To, except that a single person can simply move there.
+   */
+  function recipientsSplit(only: string[]) {
+    const wanted = new Set(only.map((a) => a.toLowerCase()));
+    const part = (inside: boolean) => withSomeoneInTo(recipientsNow().map((list) => list.filter((a) => wanted.has(a.toLowerCase()) === inside)));
+    const [theirs, rest] = [part(true), part(false)];
+    return theirs && rest && { theirs, rest };
+  }
+  const composeSplit = composeCannotMix ? recipientsSplit(composeCopies.readable) : null;
+
+  /** To, Cc and Bcc as they are now. */
+  function recipientsNow() {
+    return [composeTo, composeCc, composeBcc].map((f) => splitAddressList(fieldText(f)));
+  }
+  const recipientsLater = useRef(recipientsNow);
+  useEffect(() => { recipientsLater.current = recipientsNow; });
+
+  /** Saves the message for the people without a key as a draft; this window keeps the others. */
+  async function splitCompose() {
+    if (!composeSplit) return;
+    const { theirs } = composeSplit;
+    const list = (addresses: string[]) => addresses.join(", ");
+    if (!(await saveComposeDraft({ to: list(theirs.to), cc: list(theirs.cc), bcc: list(theirs.bcc) }))) return;
+    // Only they leave, whatever the fields hold by now.
+    const gone = new Set([...theirs.to, ...theirs.cc, ...theirs.bcc].map((a) => a.toLowerCase()));
+    const left = recipientsLater.current().map((addresses) => addresses.filter((a) => !gone.has(a.toLowerCase())));
+    const rest = withSomeoneInTo(left) ?? { to: left[0], cc: left[1], bcc: left[2] };
+    const known = [composeTo, composeCc, composeBcc].flatMap((f) => f.tokens);
+    const field = (addresses: string[]) => ({ tokens: addresses.map((email) => known.find((t) => t.email === email) ?? { email, isCustom: true }), draft: "" });
+    setComposeTo(field(rest.to));
+    setComposeCc(field(rest.cc));
+    setComposeBcc(field(rest.bcc));
+    setComposeSuccess(`The message for ${list([...theirs.to, ...theirs.cc, ...theirs.bcc])} is in Drafts. This window keeps the message for the others. Neither has been sent.`);
+  }
+
+  /** Saves the message, or with part a copy of it for those people alone. Reports whether it did. */
+  async function saveComposeDraft(part?: { to: string; cc: string; bcc: string }): Promise<boolean> {
+    if (composeSavingDraft) return false;
+    const to = part?.to ?? fieldText(composeTo);
     if (!to) {
       setComposeError("TO is required.");
-      return;
+      return false;
     }
     // Kept in this browser before anything can refuse the save.
     if (autosavePending.current) void autosaveNow();
@@ -1357,10 +1592,10 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     const session = holdSession.current;
     const moved = () => session !== holdSession.current; // another account signed in meanwhile
     try {
-      const cc = serializeRecipientField(composeCc);
-      const bcc = serializeRecipientField(composeBcc);
+      const cc = part?.cc ?? fieldText(composeCc);
+      const bcc = part?.bcc ?? fieldText(composeBcc);
       if (composeEncrypt) await pickUpNewKey();
-      if (moved()) return;
+      if (moved()) return false;
       // Tri-state on purpose: an unloaded or failed bootstrap must not read
       // as "not client custody" and send the draft in the clear.
       const custody = pgpCustody();
@@ -1381,8 +1616,8 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
         if (composeAttachments.length > 0 && attached > budget) {
           throw new Error(`Attachments too large for an encrypted draft: ${formatBytes(attached)} attached, ${formatBytes(budget)} allowed.`);
         }
-        const pgpDraft = await encryptedDraft(to, body);
-        if (moved()) return;
+        const pgpDraft = await encryptedDraft(to, body, undefined, { cc, bcc });
+        if (moved()) return false;
         // The plaintext fields carry the placeholder and nothing else; the
         // server ignores them for an encrypted draft but must not be handed
         // the real text anyway. To is already in the wrapper's outer headers;
@@ -1399,7 +1634,7 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
         // Nothing here can encrypt it, and saving it readable is what Encrypt
         // rules out. The text stays in this window and in the autosave.
         setComposeEncryptBlocked("This draft can't be saved encrypted until you set up a key, so nothing was saved to Drafts. Your message is still here.");
-        return;
+        return false;
       } else {
         await postJSON<{ ok: boolean }>("/api/mail/draft", {
           to,
@@ -1412,7 +1647,8 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
           encrypt: composeEncrypt
         }, mailboxHeaders(composeMailbox));
       }
-      if (moved()) return;
+      if (moved()) return false;
+      if (part) return true; // the open message itself isn't stored yet
       // The work is now a real IMAP draft, so the local safety net has
       // nothing left to protect. Clear it rather than leave a stale copy to
       // resurrect over the saved one on next open.
@@ -1422,8 +1658,10 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       composeSafe.current = { text, encrypt: composeEncrypt };
       setComposeCloseBlocked("");
       setComposeSuccess("Draft saved.");
+      return true;
     } catch (e) {
       if (!moved()) setComposeError(`Draft not saved: ${toErrorMessage(e, "failed to save draft")}`);
+      return false;
     } finally {
       if (!moved()) setComposeSavingDraft(false);
     }
@@ -1435,7 +1673,9 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       cc: setComposeCc,
       bcc: setComposeBcc
     };
+    if (composeSending || composeSavingDraft) return; // the fields are locked
     const setField = setters[field];
+    if (hosted) token = { ...token, email: mailAddress(token.email) || token.email };
     setField((prev) => {
       if (isDuplicateInField(prev.tokens, token.email)) {
         if (composeNoticeTimeoutRef.current) {
@@ -1471,8 +1711,9 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     composeFrom, setComposeFrom, composeFromChoices, composeFromRequired, sendAsOptions,
     composeTo, setComposeTo, composeCc, setComposeCc, composeBcc, setComposeBcc, addTokenToField,
     composeSubject, setComposeSubject, composeAttachments, removeComposeAttachment, handleAttachmentPick, composeFilesBlocked,
-    composeEncrypt, setComposeEncrypt, setComposeEncryptOverridden, composeSign, setComposeSign, composeSignOverridden,
+    composeEncrypt, setComposeEncrypt, setComposeEncryptOverridden, composeSign: signing, composeFromMasked, setComposeSign, composeSignOverridden,
     composeSendLinkForKeyless, setComposeSendLinkForKeyless, composeRecipientTiers, composeRecipientKeyWarning, composeQuantumWarning,
+    composeHosted: hosted, composeCopies, composeCannotMix, composeCanSplit: composeSplit !== null, splitCompose, sendWithoutBrokenKeys,
     composeUnlockOpen, setComposeUnlockOpen, composeSnapshotPending, restoreComposeSnapshot, settleSendAfterUnlock,
     quillEditorRef: setQuillHost, attachmentInputRef,
     openComposeWindow, openDraftInCompose, bindComposeAccount, closeComposeWindow, closeComposeAnyway, trashComposeDraft, sendComposeEmail, saveComposeDraft,

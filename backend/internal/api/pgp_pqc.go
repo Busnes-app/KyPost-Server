@@ -3,11 +3,19 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/mail"
+	"slices"
 	"strings"
+	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/ProtonMail/gopenpgp/v3/crypto"
 )
@@ -107,15 +115,61 @@ func (s *Server) handlePGPUpgradePQC(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pgpV6Ready(u users.User) bool {
+	ready, err := s.pgpV6Readiness(u)
+	return err == nil && ready
+}
+
+// pgpV6Readiness is pgpV6Ready with an unreadable device list as an error.
+func (s *Server) pgpV6Readiness(u users.User) (bool, error) {
 	if u.PGPPublicKeyV6 == "" || u.PGPKeyring == nil || u.PGPKeyring.Version != 2 || !pgpmail.EncryptsNow(u.PGPPublicKeyV6) {
-		return false
+		return false, nil
 	}
 	store, err := s.userStore(u.ID)
 	if err != nil {
-		return false
+		return false, err
 	}
-	ready, err := store.PGPV6Ready(u.PGPKeyring.MaterialGeneration, u.PGPFingerprint, u.OrgID != "")
-	return err == nil && ready
+	return store.PGPV6Ready(u.PGPKeyring.MaterialGeneration, u.PGPFingerprint, u.OrgID != "")
+}
+
+// accountKey is the key u's mail can be encrypted to now: v6 when it may be used and u
+// is ready for it, else v4. Capability names the best one u has.
+func (s *Server) accountKey(u users.User, preferV6 bool) (resolvedKey, error) {
+	none := resolvedKey{Tier: tierNone}
+	if u.PGPProtection() != users.PGPProtectionClient {
+		return none, nil
+	}
+	for _, key := range []string{u.PGPPublicKey, u.PGPPublicKeyV6} {
+		if key != "" && pgpmail.KeyVersion(key) == 0 {
+			return none, errors.New("a stored certificate does not parse")
+		}
+	}
+	ready, err := s.pgpV6Readiness(u)
+	if err != nil {
+		return none, err
+	}
+	var v4, v6 resolvedKey
+	switch version := pgpmail.KeyVersion(u.PGPPublicKey); {
+	case ready:
+		v6 = resolvedKey{Armored: u.PGPPublicKeyV6, Fingerprint: u.PGPFingerprintV6}
+	case version == 6 && pgpmail.EncryptsNow(u.PGPPublicKey):
+		v6 = resolvedKey{Armored: u.PGPPublicKey, Fingerprint: u.PGPFingerprint}
+	}
+	if pgpmail.KeyVersion(u.PGPPublicKey) == 4 && pgpmail.EncryptsStrongly(u.PGPPublicKey) {
+		v4 = resolvedKey{Armored: u.PGPPublicKey, Fingerprint: u.PGPFingerprint}
+	}
+	use, best := v4, v6
+	if preferV6 && v6.Armored != "" {
+		use = v6
+	}
+	if best.Armored == "" {
+		best = v4
+	}
+	if use.Armored == "" {
+		return none, nil
+	}
+	use.Tier, use.Usable = tierContactVerified, true
+	use.Capability, use.SelectedCapability = armoredCapability(best.Armored), armoredCapability(use.Armored)
+	return use, nil
 }
 
 // preferV6 is false only for a signed send when the sender has no currently
@@ -137,14 +191,20 @@ func preferV6(sender users.User, sign bool) bool {
 	return false
 }
 
-// resolveRecipient is the contact/WKD ladder, then internal PQ discovery when
-// the resolver may choose v6. A broken pin is never overridden.
+// resolveRecipient is the contact/WKD ladder, then internal discovery, which
+// gives the account's v6 key when the resolver may choose v6 and its v4 key
+// otherwise. A broken pin is never overridden. A hosted cell's own addresses never get
+// here (internalKeys), so there an address is always an outside one.
 func (s *Server) resolveRecipient(ctx context.Context, sender users.User, address string, resolver *keyResolver) (resolvedKey, error) {
 	rk := resolver.resolve(ctx, address)
-	if rk.Err != nil || rk.Tier == tierKeyChanged || !resolver.preferV6 {
+	if rk.Err != nil || rk.Tier == tierKeyChanged || s.multiTenant() {
 		return rk, rk.Err
 	}
-	if rk.Usable && rk.Tier == tierContactVerified && rk.SelectedCapability == "pq" {
+	want := "v4"
+	if resolver.preferV6 {
+		want = "pq"
+	}
+	if rk.Usable && rk.Tier == tierContactVerified && rk.SelectedCapability == want {
 		return rk, nil
 	}
 	local, found, err := s.localPQRecipient(sender, address, resolver)
@@ -187,16 +247,14 @@ func (s *Server) internalPQIndexFor(sender users.User, resolver *keyResolver) (*
 		}
 		addresses, err := s.provenAddresses(u.ID)
 		if err != nil {
-			// Unknown ownership closes internal discovery, not the whole resolve.
-			s.logger.Error("internal PQ discovery could not read proven addresses", "user_id", u.ID, "error", err.Error())
+			// Nobody knows whose the other addresses are then, so every lookup in this
+			// organization fails until the operator acts. Go on: name each such account.
+			s.logger.Error("key lookups for this account's whole organization are stopped: its addresses can't be read; restore its data from a backup, or deactivate the account until then", "user_id", u.ID, "error", err.Error())
 			idx.failed = true
-			if resolver != nil {
-				resolver.internalPQ = idx
-			}
-			return idx, nil
+			s.markRecipientKeysUnread(err)
+			continue
 		}
 		seenForUser := make(map[string]bool, len(addresses))
-		pqReady := u.PGPProtection() == users.PGPProtectionClient && s.pgpV6Ready(u)
 		for _, a := range addresses {
 			norm := strings.ToLower(strings.TrimSpace(a))
 			if norm == "" || seenForUser[norm] {
@@ -209,9 +267,7 @@ func (s *Server) internalPQIndexFor(sender users.User, resolver *keyResolver) (*
 				delete(idx.owners, norm)
 				continue
 			}
-			if pqReady {
-				idx.owners[norm] = u
-			}
+			idx.owners[norm] = u // whichever key it has: accountKey chooses
 		}
 	}
 	if resolver != nil {
@@ -222,9 +278,9 @@ func (s *Server) internalPQIndexFor(sender users.User, resolver *keyResolver) (*
 
 // provenAddresses are the addresses that stand for this account to other
 // accounts: for native accounts, all active addresses across the primary
-// mailbox and active prepared extra mailboxes; otherwise, DKIM domain-proven
-// send-as aliases. The IMAP login and code-confirmed aliases are self-declared
-// and never count.
+// mailbox and active prepared extra mailboxes (hasOwnKey says which of them have
+// a key); otherwise, DKIM domain-proven send-as aliases. The IMAP login and
+// code-confirmed aliases are self-declared and never count.
 func (s *Server) provenAddresses(userID string) ([]string, error) {
 	a, native, err := s.nativeMailAssignment(context.Background(), userID)
 	if err != nil {
@@ -267,17 +323,122 @@ func (s *Server) provenAddresses(userID string) ([]string, error) {
 	return out, nil
 }
 
+// hasOwnKey reports whether address, one of u's, has u's key as its own: the one
+// answer for key lookup, WKD and Autocrypt. An error means unknown, never "no".
+func (s *Server) hasOwnKey(ctx context.Context, u users.User, address string) (bool, error) {
+	if u.NativeMailboxIssuer == "" {
+		return true, nil
+	}
+	hosted, owner, err := s.keyOwnerOf(ctx, "", address)
+	return err == nil && (!hosted || owner != nil && owner.ID == u.ID), err // not hosted: a send-as alias elsewhere
+}
+
+// keyReadHook is a test seam: called before every read of keyOwnerOf.
+var keyReadHook func(what string)
+
+func keyRead(what string) {
+	if keyReadHook != nil {
+		keyReadHook(what)
+	}
+}
+
+// keyOwnerOf is the active account whose key address has as its own, for an address in
+// this server's ledger (hosted), or nil. Nil is an answer only for this closed list: the
+// address is unknown, disabled, released, masked, refused or a shared mailbox's, or its
+// account is deactivated. (An account not set up yet is returned; it has no key.) Anything
+// else, such as a half-made mailbox or an owner without a record, is an error.
+//
+// It reads the current state on every call. An address without an account costs the same
+// reads as one with: asker's own records are read then, and not used, so the time doesn't
+// tell which of the reasons it is. An empty asker does without that.
+func (s *Server) keyOwnerOf(ctx context.Context, asker, address string) (hosted bool, owner *users.User, err error) {
+	defer func() {
+		if ctx.Err() == nil { // given up by the caller, whatever the store says then
+			s.markRecipientKeysUnread(err)
+		}
+	}()
+	if s.ssoLifecycle == nil {
+		if s.multiTenant() {
+			return false, nil, errors.New("a hosted server without its address ledger")
+		}
+		return false, nil, nil
+	}
+	keyRead("ledger")
+	x, err := s.ssoLifecycle.NativeKeyAddress(ctx, strings.ToLower(strings.TrimSpace(address)))
+	if err != nil {
+		return false, nil, err
+	}
+	held, id := x.State == sso.KeyAddressHeld, x.User
+	if !held {
+		if id = asker; id == "" {
+			return x.State != sso.KeyAddressUnknown, nil, nil
+		}
+	}
+	keyRead("settings")
+	settings, settingsErr := config.LoadUserSettingsContext(ctx, s.userSettingsPath(id))
+	if err := ctx.Err(); err != nil { // the next reading can't be stopped
+		return held, nil, err
+	}
+	keyRead("account")
+	u, userErr := s.users.Get(id)
+	var members []string
+	var membersErr error
+	if s.multiTenant() { // only a hosted server shares mailboxes
+		keyRead("members")
+		members, membersErr = tenancy.MailboxMembers(ctx, s.tenancy, x.Mailbox)
+	}
+	if !held {
+		return x.State != sso.KeyAddressUnknown, nil, nil
+	}
+	if userErr != nil {
+		userErr = fmt.Errorf("the account %s of an address in use: %w", id, userErr)
+	}
+	if err := errors.Join(settingsErr, userErr, membersErr); err != nil {
+		return true, nil, err
+	}
+	_, masked := settings.Masked(x.Address)
+	if !u.Active || masked || settings.RefusesAddress(x.Address, x.Tagged, time.Now()) || len(members) > 0 {
+		return true, nil, nil
+	}
+	return true, &u, nil
+}
+
+// keyless reports whether address is hosted here and has no key of its own, so that no
+// contact, WKD or pinned key may stand in for it. An address on a retired domain is served
+// elsewhere, whatever the ledger still keeps of it (as in internalAccounts).
+func (s *Server) keyless(ctx context.Context, address string) (bool, error) {
+	if parsed, err := mail.ParseAddress(address); err == nil {
+		address = parsed.Address
+	}
+	if s.ssoLifecycle != nil {
+		set, err := s.nativeDomains.ReadSet()
+		if err != nil {
+			s.markRecipientKeysUnread(err)
+			s.logger.Error("recipient key lookup could not read the mail domains", "error", err.Error())
+			return false, err
+		}
+		if slices.Contains(set.Retired, sso.AddressDomain(address)) {
+			return false, nil
+		}
+	}
+	hosted, owner, err := s.keyOwnerOf(ctx, "", address)
+	if err != nil {
+		s.logger.Error("recipient key lookup could not read an address's state", "error", err.Error())
+	}
+	return hosted && owner == nil, err
+}
+
 // Internal discovery uses only the sender's own organization and only proven
-// address bindings; an address two accounts prove is ambiguous and yields no
-// internal key. Existing contact pins still veto a changed certificate;
-// adding v6 never replaces the v4 pin.
+// address bindings, and finds an account with a v4 key alone too (accountKey); an
+// address two accounts prove is ambiguous and yields no internal key. Existing contact
+// pins still veto a changed certificate; adding v6 never replaces the v4 pin.
 func (s *Server) localPQRecipient(sender users.User, address string, resolver *keyResolver) (resolvedKey, bool, error) {
 	idx, err := s.internalPQIndexFor(sender, resolver)
 	if err != nil {
 		return resolvedKey{}, false, err
 	}
 	if idx.failed {
-		return resolvedKey{}, false, nil
+		return resolvedKey{}, false, errors.New("internal discovery could not read every colleague's addresses")
 	}
 	norm := strings.ToLower(strings.TrimSpace(address))
 	if idx.ambiguous[norm] {
@@ -285,24 +446,27 @@ func (s *Server) localPQRecipient(sender users.User, address string, resolver *k
 		return resolvedKey{}, false, nil
 	}
 	u, ok := idx.owners[norm]
-	if !ok {
+	if !ok || !s.orgAdmit(AuthContext{OrgID: sender.OrgID}, u) {
 		return resolvedKey{}, false, nil
+	}
+	if own, err := s.hasOwnKey(context.Background(), u, address); err != nil || !own {
+		return resolvedKey{}, false, err
 	}
 	c, found, err := findContact(resolver.store, address)
 	if err != nil {
 		return resolvedKey{}, false, err
 	}
+	key, err := s.accountKey(u, resolver.preferV6)
+	if err != nil || !key.Usable {
+		return resolvedKey{}, false, err
+	}
 	v4Pin := u.PGPFingerprint
-	if keyVersionOf(c.PGPKey) == 6 {
+	if keyVersionOf(c.PGPKey) == 6 && u.PGPFingerprintV6 != "" {
 		v4Pin = u.PGPFingerprintV6
 	}
 	if found && ((c.PGPKeyFingerprint != "" && !strings.EqualFold(c.PGPKeyFingerprint, v4Pin)) ||
 		(c.PGPKeyV6Fingerprint != "" && !strings.EqualFold(c.PGPKeyV6Fingerprint, u.PGPFingerprintV6))) {
 		return resolvedKey{Tier: tierKeyChanged}, true, nil
 	}
-	cap := armoredCapability(u.PGPPublicKeyV6)
-	if cap == "" {
-		cap = "pq"
-	}
-	return resolvedKey{Armored: u.PGPPublicKeyV6, Fingerprint: u.PGPFingerprintV6, Tier: tierContactVerified, Usable: true, Capability: cap, SelectedCapability: cap}, true, nil
+	return key, true, nil
 }

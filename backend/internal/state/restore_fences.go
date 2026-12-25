@@ -3,7 +3,9 @@ package state
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -72,6 +74,8 @@ var RestoredMeta = map[string]string{
 	"replica_config_fingerprint": "ended", "replica_volume_id": "ended", "sso_epoch": "ended", "session_revocation_seq": "ended",
 	// A pairing token names the subscriber; outside sending waits.
 	"subscriber_id": "renewed", "external_cell_restore_until": "renewed",
+	// When a revocation last renewed it. The new ID and the end of all sessions and agent tokens do the rest.
+	"subscriber_rotated_at": "kept",
 	// What the install is, and settings: later changes to them are lost (RestoreReport.NotCovered).
 	"tenancy_mode": "kept", "staff_org_id": "kept", "storage_layout": "kept", "volume_stores": "kept", "json_migrated_at": "kept", "mail_source": "kept",
 	"encryption_policy": "kept", "masked_address_domains": "kept", "rate_limit_exempt_networks": "kept", "native_delivery_mode": "kept",
@@ -79,7 +83,7 @@ var RestoredMeta = map[string]string{
 	"restore_id": "kept", "restore_mark": "kept",
 	// Progress and notices. The next pass goes on from them, or finds the same work again.
 	"ai_credits_exhausted": "kept", "ai_credits_exhausted_at": "kept", "checkpoint": "kept", "checkpoint_held_since": "kept", "daemon_health": "kept",
-	"external_cell_budget_alert": "kept", "external_cell_budget_seeded": "kept", "last_cleanup_at": "kept", "last_poll_tick": "kept", "lost_bodies": "kept",
+	"external_cell_budget_alert": "kept", "external_cell_budget_seeded": "kept", "last_cleanup_at": "kept", "last_poll_tick": "kept", "recipient_keys_unread_at": "kept", "lost_bodies": "kept",
 	"ollama_update_notified_version": "kept", "server_update_notified_version": "kept", "pull_seq": "kept", "sorter_generation": "kept",
 	// The browser push keys' scope stays with the push keys; every target is removed.
 	"push_auth_scope": "kept", "push_auth_scrub_pending": "kept", "push_auth_swept_at": "kept",
@@ -187,6 +191,41 @@ func RevokeRestoredDevices(tx *sql.Tx) error {
 	// A pairing token names the ID, so without one there is no token to refuse.
 	_, err = tx.Exec(`UPDATE meta SET value=? WHERE key=?`, subscriber, metaSubscriberID)
 	return err
+}
+
+// FenceRestoredDevices is RevokeRestoredDevices on one account's staged state: its state.db,
+// if it has one, and what the first start would still import into it.
+func FenceRestoredDevices(stateDir string) error {
+	if err := StripRestoredDevices(stateDir); err != nil {
+		return err
+	}
+	return fenceStaged(stateDir, func(tx *sql.Tx, _ tableTest) error { return RevokeRestoredDevices(tx) })
+}
+
+// StripRestoredDevices removes the same from a state.json, which migrateJSONIfPresent imports
+// into a state.db that is missing or has not had it yet; without a subscriber ID the account
+// gets a new one. The file is read into the import's own type and written from it, so the
+// import finds what it would have found, less these three. A key it does not know goes: it
+// never read one. decisions.json holds no credentials, and state.json.migrated is not in a
+// backup and never imported.
+func StripRestoredDevices(stateDir string) error {
+	path := filepath.Join(stateDir, "state.json")
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var sf stateFile
+	if err := json.Unmarshal(raw, &sf); err != nil {
+		return fmt.Errorf("parse %s: %w", path, err)
+	}
+	sf.NativeDevices, sf.Notifications, sf.SubscriberID = nil, nil, ""
+	if raw, err = json.MarshalIndent(sf, "", "  "); err != nil {
+		return err
+	}
+	return fsutil.AtomicWriteFile(path, raw, 0o600)
 }
 
 // FenceRestored runs every fence above, in one transaction, on a restored PostgreSQL state

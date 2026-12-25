@@ -3,7 +3,9 @@ package dbbackend
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"strconv"
@@ -258,6 +260,48 @@ func CheckConnections(check func(context.Context, *pgx.Conn) error) {
 	for _, p := range pools {
 		p.Reset()
 	}
+}
+
+// LimitSessions makes every connection the process opens from now on hold the timeouts its
+// pool asks for, also behind PgBouncer, which drops the ones sent at connect. Servers call it
+// once their stores are open; a command (a restore, a migration, a dump) keeps its own. It
+// borrows one connection, so a server whose connections would all be refused ends here and says
+// why, instead of failing every request.
+// Whoever calls it defers EndLimits.
+func LimitSessions(ctx context.Context) error {
+	pgdialect.LimitSessions.Store(true)
+	mu.Lock()
+	open := maps.Clone(pools)
+	mu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, pgdialect.PoolWait)
+	defer cancel()
+	for raw, p := range open {
+		c, err := p.Acquire(ctx)
+		if errors.Is(err, pgdialect.ErrLimits) {
+			return fmt.Errorf("%w; check the settings of the database role, statement_timeout in the database URL, and that the pooler lets a session set statement_timeout, lock_timeout and idle_in_transaction_session_timeout", err) // a statement's error: no URL in it
+		}
+		if err != nil {
+			return scrubbed(err, raw)
+		}
+		c.Release()
+	}
+	return nil
+}
+
+// EndLimits ends LimitSessions with the server, for the next one in a test process.
+func EndLimits() { pgdialect.LimitSessions.Store(false) }
+
+// WaitForLock lets conn's session wait for locks as long as ctx allows: the pool's own
+// timeouts are for requests and shorter than some callers' patience. A wait that runs out is
+// IsLockWait. The caller discards conn afterwards.
+func WaitForLock(ctx context.Context, conn *sql.Conn) error {
+	var lock, statement int64 // no limit
+	if d, ok := ctx.Deadline(); ok {
+		lock = max(1, time.Until(d).Milliseconds())
+		statement = lock + 1000 // the lock's own answer comes first
+	}
+	_, err := conn.ExecContext(ctx, `SELECT set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false)`, strconv.FormatInt(lock, 10), strconv.FormatInt(statement, 10))
+	return err
 }
 
 // facadeLocked is a handle on schema over the shared pool. It keeps no idle connection.

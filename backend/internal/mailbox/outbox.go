@@ -64,6 +64,12 @@ type OutboundJob struct {
 	intent []byte
 }
 
+// ServerWritten is the closed list of mail that may go unencrypted to a recipient with a
+// key when it is queued: automatic replies alone, whose writer (processor) encrypts them
+// itself. Before each attempt they are asked for the key like any other mail. Only server code
+// sets AutoReply, never a request field. Calendar mail, KyPulse alerts and System are not on the list.
+func (j OutboundJob) ServerWritten() bool { return j.AutoReply }
+
 // outboundReceipt replaces a finished job's sealed intent. Receipt leads the
 // JSON, so a sealed OutboundJob (which starts with "From") never matches
 // outboundReceiptPrefix. Sent is the filed Sent copy's messages.digest, if any.
@@ -893,6 +899,11 @@ func (s *Store) prepareSent(ctx context.Context, master []byte, id string) (*rea
 	if _, _, err := sentCopy(job, statuses); err != nil {
 		return nil, err
 	}
+	return s.prepareCopy(ctx, id, job)
+}
+
+// prepareCopy is prepareSent for a job whose copy is known to be needed.
+func (s *Store) prepareCopy(ctx context.Context, id string, job OutboundJob) (*readySent, error) {
 	held, used, created, err := s.sentHeld(ctx, id)
 	if err != nil {
 		return nil, err
@@ -907,6 +918,12 @@ func (s *Store) prepareSent(ctx context.Context, master []byte, id string) (*rea
 		return nil, err
 	}
 	return &readySent{plain: sha256.Sum256(job.Sent), raw: raw, stored: stored, sealed: sealed, pending: pending, held: held, releaseKey: releaseKey}, nil
+}
+
+// OutboundQueuedAt is when job id was queued.
+func (s *Store) OutboundQueuedAt(ctx context.Context, id string) (time.Time, error) {
+	_, _, created, err := s.sentHeld(ctx, id)
+	return time.Unix(created, 0), err
 }
 
 // sentHeld is what job id holds for its Sent copy, what the mailbox uses, and when the

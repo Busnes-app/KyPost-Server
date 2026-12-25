@@ -340,7 +340,8 @@ CREATE TABLE IF NOT EXISTS agent_tokens (
 	created_at   INTEGER NOT NULL,
 	last_used_at INTEGER NOT NULL DEFAULT 0,
 	expires_at   INTEGER NOT NULL DEFAULT 0,
-	credential_generation INTEGER NOT NULL DEFAULT 0
+	credential_generation INTEGER NOT NULL DEFAULT 0,
+	pairing_id   TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS agent_tokens_user ON agent_tokens(user_id);
 
@@ -446,7 +447,9 @@ CREATE TABLE IF NOT EXISTS revoked_native_devices (
 	revoked_at  INTEGER NOT NULL,
 	expires_at  INTEGER NOT NULL,
 	row_live    INTEGER NOT NULL DEFAULT 0,
-	sign_in_again INTEGER NOT NULL DEFAULT 0
+	sign_in_again INTEGER NOT NULL DEFAULT 0,
+	sso_sid     TEXT NOT NULL DEFAULT '',
+	sso_issued_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS revoked_native_devices_user ON revoked_native_devices(user_id);
 CREATE INDEX IF NOT EXISTS revoked_native_devices_expiry ON revoked_native_devices(expires_at);
@@ -524,6 +527,16 @@ func openSQLiteDB(path, existingSource string) (*sql.DB, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	// Asked first: an UPDATE takes the write lock even when it changes nothing.
+	var kept bool
+	err = db.QueryRow(`SELECT EXISTS(SELECT 1 FROM native_devices WHERE user_agent <> '') OR EXISTS(SELECT 1 FROM notifications WHERE user_agent <> '')`).Scan(&kept)
+	if err == nil && kept {
+		_, err = db.Exec(purgeUserAgents)
+	}
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("empty stored user agents: %w", err)
+	}
 	return db, nil
 }
 
@@ -546,6 +559,9 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	{"revoked_native_devices", "row_live", "INTEGER NOT NULL DEFAULT 0"},
 	// 1 when only the sign-in ended, not the person's access (RevokedNativeDevice.SignInAgain).
 	{"revoked_native_devices", "sign_in_again", "INTEGER NOT NULL DEFAULT 0"},
+	// "" is a device without a sign-in, or a tombstone from before this was kept.
+	{"revoked_native_devices", "sso_sid", "TEXT NOT NULL DEFAULT ''"},
+	{"revoked_native_devices", "sso_issued_at", "INTEGER NOT NULL DEFAULT 0"},
 	{"native_devices", "enrollment_public_key", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "enrollment_key_at", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "enrollment_envelope_versions", "TEXT NOT NULL DEFAULT '[]'"},
@@ -591,6 +607,8 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	{"agent_tokens", "expires_at", "INTEGER NOT NULL DEFAULT 0"},
 	// A token created before generations existed decodes as 0, as does its account.
 	{"agent_tokens", "credential_generation", "INTEGER NOT NULL DEFAULT 0"},
+	// "" is a token from before this was recorded; see AgentToken.PairingID.
+	{"agent_tokens", "pairing_id", "TEXT NOT NULL DEFAULT ''"},
 }
 
 func applyAdditiveColumns(db *sql.DB) error {
@@ -665,14 +683,15 @@ type execer interface {
 }
 
 const (
-	metaCheckpoint         = "checkpoint"
-	metaSubscriberID       = "subscriber_id"
-	metaDeliveryMode       = "native_delivery_mode"
-	metaPullSeq            = "pull_seq"
-	metaAICreditsExhausted = "ai_credits_exhausted"
-	metaAICreditsAt        = "ai_credits_exhausted_at"
-	metaOllamaNotified     = "ollama_update_notified_version"
-	metaServerNotified     = "server_update_notified_version"
+	metaCheckpoint          = "checkpoint"
+	metaSubscriberID        = "subscriber_id"
+	metaSubscriberRotatedAt = "subscriber_rotated_at"
+	metaDeliveryMode        = "native_delivery_mode"
+	metaPullSeq             = "pull_seq"
+	metaAICreditsExhausted  = "ai_credits_exhausted"
+	metaAICreditsAt         = "ai_credits_exhausted_at"
+	metaOllamaNotified      = "ollama_update_notified_version"
+	metaServerNotified      = "server_update_notified_version"
 	// Poll observability. The health check watches IMAP reachability, not the
 	// poller, so a daemon that has stopped ticking looks identical to a healthy
 	// one from /api/health — these are what tell the two apart.

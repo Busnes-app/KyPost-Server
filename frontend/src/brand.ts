@@ -14,6 +14,13 @@ export const profile = __KY_BRAND__;
 /** The hosted (Krotri) build's notice, where the server also serves the key pages' code; undefined in every other build. */
 export const CODE_NOTICE = profile !== "ky" ? `Code not verified: you're trusting ${footer.suite}'s server for this page.` : undefined;
 
+/**
+ * The mail domain of the hosted service's own addresses (owner's decision of 2 Dec 2026);
+ * empty in the self-hosted build. Staging uses another one, which the domains of a person's
+ * own addresses cover.
+ */
+export const HOSTED_MAIL_DOMAIN = __KY_BRAND__ === "krotri" ? "krotrimail.com" : "";
+
 export const APP_NAME = brand.products.kypost.name;
 export const DRIVE_NAME = brand.products.kydrive.name;
 export const CALENDAR_NAME = brand.products.kycalendar.name;

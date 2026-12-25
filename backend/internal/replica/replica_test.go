@@ -178,6 +178,31 @@ func TestNativeSignInRefusesServersWithoutTheColumn(t *testing.T) {
 	}
 }
 
+// A server from before the hosted send rule never runs beside one that enforces it. Counting is a
+// rolling update.
+func TestEnforcingRefusesServersWithoutTheRule(t *testing.T) {
+	key := fingerprintKey(t)
+	record := func(tenancy, mode string) map[string]string {
+		got, err := Fingerprint(key, env(map[string]string{"KYPOST_TENANCY": tenancy, "SERVER_BASE_URL": "https://mail.example.org", config.InternalEncryptionEnv: mode}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	older := record("multi", "") // it doesn't know the setting, set or not
+	for order, names := range map[string][]string{"after": Diff(older, record("multi", "enforce")), "before": Diff(record("multi", "enforce"), older)} {
+		if !slices.Equal(names, []string{"SERVER_BASE_URL"}) {
+			t.Errorf("enforcing, started %s an older one: %v", order, names)
+		}
+	}
+	if names := append(Diff(older, record("multi", "report")), Diff(record("multi", "report"), older)...); len(names) != 0 {
+		t.Errorf("counting is no rolling update: %v", names)
+	}
+	if names := Diff(record("", ""), record("", "enforce")); slices.Contains(names, "SERVER_BASE_URL") {
+		t.Errorf("a server for one organisation: %v", names)
+	}
+}
+
 // Through the real record: switching phone sign-in on is refused until it is accepted, and then
 // every replica with it starts and one without it does not.
 func TestSwitchingPhoneSignInOnNeedsAccept(t *testing.T) {
@@ -770,5 +795,27 @@ func TestCheckConfigRefusesAnotherBucket(t *testing.T) {
 				t.Fatalf("a start with another %s: %v", changed, err)
 			}
 		})
+	}
+}
+
+// One replica can't rewrite stored copies while the others don't: unset is off, and differs.
+func TestStoredCopiesSettingIsShared(t *testing.T) {
+	key := fingerprintKey(t)
+	const variable = "KYPOST_SEAL_STORED_COPIES"
+	of := func(v string) map[string]string {
+		t.Helper()
+		f, err := Fingerprint(key, env(map[string]string{variable: v}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	if names := Diff(of(""), of(" OFF ")); len(names) != 0 {
+		t.Fatal("unset and off differ", names)
+	}
+	for _, v := range []string{"count", "on"} {
+		if names := Diff(of(""), of(v)); !slices.Equal(names, []string{variable}) {
+			t.Fatalf("%s beside an unset replica was accepted: %v", v, names)
+		}
 	}
 }

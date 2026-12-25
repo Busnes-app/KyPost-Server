@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
+import cases from "../../../testdata/files-in-text.json";
 import {
   FILES_WARMUP,
   MAX_ATTACHMENT_BYTES,
+  filesInText,
   outboundFilesRefusal,
   mailSendErrorMessage,
   externalSendRefusal,
@@ -193,6 +195,13 @@ describe("externalSendRefusal", () => {
 });
 
 describe("mailSendErrorMessage", () => {
+  it("tells an address without a key from one whose key changed", () => {
+    const say = (more: object) => mailSendErrorMessage(new HttpError("409", 409, { code: "encryption_required", recipients: ["a@x.test", "b@x.test"], ...more }));
+    expect(say({})).toContain("The encryption key for a@x.test, b@x.test just changed");
+    expect(say({ noKey: [] })).toContain("just changed");
+    expect(say({ noKey: ["b@x.test"] })).toMatch(/^b@x\.test can't get mail from here.*Nothing was sent\.$/);
+  });
+
   it("shows the recipient correction without an HTTP status prefix", () => {
     const message = "The mail server rejected bob@example.com: the recipient domain could not be found. Check the recipient address and try again.";
     expect(mailSendErrorMessage(new HttpError("request failed: 422", 422, { code: "invalid_recipient", error: message }))).toBe(message);
@@ -224,5 +233,15 @@ describe("outboundFilesRefusal", () => {
   it("names outside recipients, and refuses everyone in warm-up", () => {
     expect(outboundFilesRefusal(rule, ["ann@krotri.test", "bob@outside.test"], 1)).toMatch(/\(bob@outside.test\)/);
     expect(outboundFilesRefusal({ ...rule, allowed: false }, ["ann@krotri.test"], 1)).toBe(FILES_WARMUP);
+  });
+});
+
+describe("filesInText", () => {
+  it.each(Object.entries(cases.files))("finds: %s", (_, html) => { expect(filesInText(html)).toBe(1); });
+  it.each(Object.entries(cases.none))("leaves alone: %s", (_, html) => { expect(filesInText(html)).toBe(0); });
+  it("counts each one, and is quick with a large picture", () => {
+    const picture = `<img src="data:image/png;base64,${"A".repeat(5_000_000)}">`;
+    expect(filesInText(picture + "<p>x</p>" + picture)).toBe(2);
+    expect(filesInText("<a".repeat(500_000))).toBe(0);
   });
 });

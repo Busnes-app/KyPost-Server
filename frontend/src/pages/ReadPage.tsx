@@ -348,7 +348,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
             attachments: result.attachments,
             attachmentsOmitted: result.attachmentsOmitted,
             subject: result.protectedHeaders.subject,
-            protection: result.protection
+            protection: result.protection,
+            protectedHeaders: result.protectedHeaders
           }
         }));
       } catch (e) {
@@ -1288,7 +1289,10 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   const runSearch = useEffectEvent(() => void performSearch());
   useEffect(() => {
     if (searchKey === lastSearchKeyRef.current) return;
-    const timer = setTimeout(() => runSearch(), 300);
+    const timer = setTimeout(() => {
+      // Enter may have searched for exactly this since the timer began.
+      if (searchKey !== lastSearchKeyRef.current) runSearch();
+    }, 300);
     return () => clearTimeout(timer);
   }, [searchKey]);
 
@@ -2368,7 +2372,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                 return (
                   <div>
                     {selected.pgpEncrypted && !decryptFailed && local?.protection ? (
-                      <MessageProtectionDetails key={selected.messageId} protection={local.protection} />
+                      <MessageProtectionDetails key={selected.messageId} protection={local.protection} headers={local.protectedHeaders} />
                     ) : null}
                     {selected.pgpEncrypted && (!local?.protection || decryptFailed) ? (
                       <span className="ky-status" data-ky-status={decryptingNow ? undefined : decryptFailed ? "danger" : "success"}>

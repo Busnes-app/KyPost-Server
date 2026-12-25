@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -165,15 +166,25 @@ func proveAlias(t *testing.T, s *Server, userID, address string) {
 }
 
 type recipientAnswer struct {
-	Address, PublicKey, Capability, SelectedCapability string
-	HasKey, Usable                                     bool
+	Address, PublicKey, Capability, SelectedCapability, Tier string
+	HasKey, Usable                                           bool
 }
 
-// askRecipient posts one address to a recipients endpoint ("check" or "resolve").
+// askRecipient posts one address to a recipients endpoint ("check" or "resolve") as the web app does.
 func askRecipient(t *testing.T, s *Server, senderID, endpoint, address string, sign bool) recipientAnswer {
 	t.Helper()
-	body, _ := json.Marshal(map[string]any{"addresses": []string{address}, "sign": sign})
-	r := httptest.NewRequest("POST", "/api/pgp/recipients/"+endpoint, bytes.NewReader(body))
+	return postRecipient(t, s, senderID, endpoint, fmt.Sprintf(`{"addresses":[%q],"sign":%t,"acceptsV6":true}`, address, sign))
+}
+
+// askRecipientFromApp sends what the Android, Apple and Linux apps send: the addresses and nothing else.
+func askRecipientFromApp(t *testing.T, s *Server, senderID, endpoint, address string) recipientAnswer {
+	t.Helper()
+	return postRecipient(t, s, senderID, endpoint, fmt.Sprintf(`{"addresses":[%q]}`, address))
+}
+
+func postRecipient(t *testing.T, s *Server, senderID, endpoint, body string) recipientAnswer {
+	t.Helper()
+	r := httptest.NewRequest("POST", "/api/pgp/recipients/"+endpoint, strings.NewReader(body))
 	authRequestAs(s, r, senderID)
 	w := httptest.NewRecorder()
 	s.routes().ServeHTTP(w, r)
@@ -270,9 +281,90 @@ func TestRecipientVersionFollowsSenderSigningCertificates(t *testing.T) {
 		if got := askRecipient(t, s, tc.sender.ID, "check", bob, tc.sign); !got.HasKey || got.SelectedCapability != wantSel {
 			t.Fatalf("%s sign=%v check bob: got %+v", tc.sender.Username, tc.sign, got)
 		}
-		if got := askRecipient(t, s, tc.sender.ID, "check", "internal@example.invalid", tc.sign); (got.Capability == "pq") != tc.pq || (got.SelectedCapability == "pq") != tc.pq {
+		if got := askRecipient(t, s, tc.sender.ID, "check", "internal@example.invalid", tc.sign); !got.HasKey || got.Capability != "pq" || got.SelectedCapability != wantSel {
 			t.Fatalf("%s sign=%v internal: %+v", tc.sender.Username, tc.sign, got)
 		}
+	}
+}
+
+// Whoever has only a v6 key has no usable key for an app that doesn't say it can encrypt
+// to v6, whether a contact, a WKD answer or a colleague's account holds it.
+func TestAppsThatDoNotAskForV6GetNoV6OnlyKey(t *testing.T) {
+	s := newTestServer(t)
+	sender := pqAccount(t, s, "sender", testV6Key(t, "sender@example.invalid", true))
+	const pinned, wkd, colleague = "pinned@example.invalid", "bob@example.net", "v6only@example.invalid"
+	k6 := testV6Key(t, pinned, true)
+	must1(must1(s.userContactsStore(sender.ID)).Upsert(contacts.Contact{FormattedName: "Pinned", Emails: []contacts.ContactValue{{Value: pinned}},
+		PGPKey: k6, PGPKeyFingerprint: fingerprintOf(t, k6)}))
+	serveWKD(t, binaryKey(t, testV6Key(t, wkd, true)))
+	info := must1(pgpmail.InspectPQCKey(testV6Key(t, colleague, true)))
+	account := must1(s.users.Create(t.Context(), "v6only", "v6only-testpassword", users.RoleUser))
+	must1(s.users.SetPGPIdentityClientProtected(account.ID, info.Fingerprint, info.KeyID, info.ArmoredPublicKey, `{"v":2}`, "imported", "now", nil))
+	proveAlias(t, s, account.ID, colleague)
+	for _, to := range []string{pinned, wkd, colleague} {
+		if got := askRecipient(t, s, sender.ID, "resolve", to, false); !got.Usable || got.SelectedCapability != "pq" {
+			t.Errorf("web, %s: %+v", to, got)
+		}
+		for _, endpoint := range []string{"resolve", "check"} {
+			if got := askRecipientFromApp(t, s, sender.ID, endpoint, to); got.Usable || got.HasKey || got.PublicKey != "" || got.Capability != "" || got.Tier != string(tierNone) {
+				t.Errorf("app, %s %s: %+v", endpoint, to, got)
+			}
+		}
+	}
+}
+
+// A colleague with a v4 key alone, or whose v6 key isn't ready yet, is found with the v4
+// key by every client.
+func TestColleagueWithOnlyV4IsFound(t *testing.T) {
+	s := newTestServer(t)
+	sender := pqAccount(t, s, "sender", testV6Key(t, "sender@example.invalid", true))
+	classic, waiting := pqAccount(t, s, "classic", ""), pqAccount(t, s, "waiting", testV6Key(t, "waiting@example.invalid", true))
+	if err := must1(s.userStore(waiting.ID)).UpsertNativeDevice(state.NativeDevice{DeviceID: "old-phone", DeviceName: "Old phone", Platform: "android"}); err != nil {
+		t.Fatal(err)
+	}
+	if s.pgpV6Ready(waiting) {
+		t.Fatal("the account is ready for v6 with an old phone")
+	}
+	for address, u := range map[string]users.User{"classic@example.invalid": classic, "waiting@example.invalid": waiting} {
+		proveAlias(t, s, u.ID, address)
+		for _, got := range []recipientAnswer{askRecipient(t, s, sender.ID, "resolve", address, false), askRecipientFromApp(t, s, sender.ID, "resolve", address)} {
+			if !got.Usable || got.PublicKey != u.PGPPublicKey || got.SelectedCapability != "v4" || got.Capability != "v4" {
+				t.Errorf("resolve %s: %+v", address, got)
+			}
+		}
+		if got := askRecipientFromApp(t, s, sender.ID, "check", address); !got.HasKey || got.SelectedCapability != "v4" {
+			t.Errorf("check %s: %+v", address, got)
+		}
+	}
+}
+
+// An app that doesn't say it can encrypt to v6 gets the v4 key, whether the v6
+// key is a contact's or a colleague's; a changed pin still gives it none.
+func TestAppsThatDoNotAskForV6GetTheV4Key(t *testing.T) {
+	s := newTestServer(t)
+	sender := pqAccount(t, s, "sender", testV6Key(t, "sender@example.invalid", true))
+	colleague := pqAccount(t, s, "colleague", testV6Key(t, "colleague@example.invalid", true))
+	const address, bob = "colleague@example.invalid", "bob@example.invalid"
+	proveAlias(t, s, colleague.ID, address)
+	k4, k6 := testV4Key(t, bob), testV6Key(t, bob, true)
+	contactsStore := must1(s.userContactsStore(sender.ID))
+	must1(contactsStore.Upsert(contacts.Contact{FormattedName: "Bob", Emails: []contacts.ContactValue{{Value: bob}},
+		PGPKey: k4, PGPKeyFingerprint: fingerprintOf(t, k4), PGPKeyV6: k6, PGPKeyV6Fingerprint: fingerprintOf(t, k6)}))
+	for to, want := range map[string][2]string{address: {colleague.PGPPublicKey, colleague.PGPPublicKeyV6}, bob: {k4, k6}} {
+		if got := askRecipientFromApp(t, s, sender.ID, "resolve", to); !got.Usable || strings.TrimSpace(got.PublicKey) != strings.TrimSpace(want[0]) || got.SelectedCapability != "v4" || got.Capability != "pq" {
+			t.Errorf("app, resolve %s: %+v", to, got)
+		}
+		if got := askRecipientFromApp(t, s, sender.ID, "check", to); !got.HasKey || got.SelectedCapability != "v4" {
+			t.Errorf("app, check %s: %+v", to, got)
+		}
+		if got := askRecipient(t, s, sender.ID, "resolve", to, false); !got.Usable || strings.TrimSpace(got.PublicKey) != strings.TrimSpace(want[1]) {
+			t.Errorf("web, resolve %s: %+v", to, got)
+		}
+	}
+	must1(contactsStore.Upsert(contacts.Contact{FormattedName: "Colleague", Emails: []contacts.ContactValue{{Value: address}},
+		PGPKeyV6: k6, PGPKeyV6Fingerprint: fingerprintOf(t, k6)}))
+	if got := askRecipientFromApp(t, s, sender.ID, "resolve", address); got.Usable || got.PublicKey != "" || got.Tier != string(tierKeyChanged) {
+		t.Errorf("app, changed pin: %+v", got)
 	}
 }
 
@@ -342,7 +434,7 @@ func TestExpiredSenderV6FallsBackToV4ForSignedSend(t *testing.T) {
 	if got := askRecipient(t, s, sender.ID, "check", address, true); !got.HasKey || got.SelectedCapability != "v4" {
 		t.Fatalf("expired sender v6 signed check did not report v4 selectedCapability: %+v", got)
 	}
-	if got := askRecipient(t, s, sender.ID, "check", internalAddr, true); got.Capability == "pq" || got.SelectedCapability == "pq" {
+	if got := askRecipient(t, s, sender.ID, "check", internalAddr, true); !got.HasKey || got.SelectedCapability != "v4" {
 		t.Fatalf("expired sender v6 signed check should not select internal PQ: %+v", got)
 	}
 	if got := askRecipient(t, s, sender.ID, "resolve", address, false); !got.Usable || strings.TrimSpace(got.PublicKey) != strings.TrimSpace(recipient.PGPPublicKeyV6) || got.SelectedCapability != "pq" {

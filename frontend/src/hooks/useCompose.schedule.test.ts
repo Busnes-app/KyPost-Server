@@ -636,7 +636,7 @@ describe("Encrypt ticked with no key to encrypt a draft to", () => {
     await act(() => vi.advanceTimersByTimeAsync(0));
     const answer = deferred<Record<string, unknown>>();
     postJSON.mockReturnValueOnce(answer.promise);
-    let saving!: Promise<void>;
+    let saving!: Promise<unknown>;
     act(() => { saving = result.current.saveComposeDraft(); });
     const { unmount } = render(createElement(ComposeWindow, { compose: result.current, mailboxes: [] }));
     const encrypt = screen.getByRole("checkbox", { name: "Encrypt", hidden: true });
@@ -696,7 +696,7 @@ describe("Encrypt ticked with no key to encrypt a draft to", () => {
     const result = openWith(true);
     const check = deferred<{ protection: string }>();
     getPGPBootstrap.mockImplementationOnce(() => check.promise);
-    let saving: Promise<void> = Promise.resolve();
+    let saving: Promise<unknown> = Promise.resolve();
     act(() => { saving = result.current.saveComposeDraft(); });
     act(() => result.current.bindComposeAccount("u2"));
     session.locked = true; // the next account's key: no unlock prompt for this save
@@ -1125,7 +1125,7 @@ describe("an answer that arrives after another account signed in", () => {
     buildEncryptedDraft.mockImplementationOnce(() => sealed.promise);
     const { result, switchTo } = signedInAs("u1");
     act(() => result.current.setComposeTo(BOB));
-    let saving: Promise<void> = Promise.resolve();
+    let saving: Promise<unknown> = Promise.resolve();
     act(() => { saving = result.current.saveComposeDraft(); });
     switchTo("u2");
     expect(result.current.composeSavingDraft).toBe(false);
@@ -1141,7 +1141,7 @@ describe("an answer that arrives after another account signed in", () => {
     postJSON.mockImplementationOnce(() => new Promise((ok, no) => { settle = outcome === "saved" ? () => ok({}) : () => no(new Error("alice's refusal")); }));
     const { result, switchTo } = signedInAs("u1");
     act(() => result.current.setComposeTo(BOB));
-    let saving: Promise<void> = Promise.resolve();
+    let saving: Promise<unknown> = Promise.resolve();
     act(() => { saving = result.current.saveComposeDraft(); });
     switchTo("u2");
     act(() => result.current.openComposeWindow());

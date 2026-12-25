@@ -38,7 +38,7 @@ func TestKeyPolicyAtEveryAPIEntry(t *testing.T) {
 				t.Errorf("WKD key: allowed=%v, got %v", k.Allowed, err)
 			}
 			served = k.Armored
-			if _, _, _, err := keyserverLookup(context.Background(), email); k.Allowed != (err == nil) {
+			if _, _, _, err := keyserverLookup(context.Background(), notHosted, email); k.Allowed != (err == nil) {
 				t.Errorf("keyserver key: allowed=%v, got %v", k.Allowed, err)
 			}
 		})

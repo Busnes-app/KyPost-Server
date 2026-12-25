@@ -26,6 +26,7 @@ import (
 
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
+	"golang.org/x/net/html"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
@@ -185,6 +186,18 @@ func cutNewline(b []byte) ([]byte, bool) {
 	return bytes.CutPrefix(bytes.TrimPrefix(b, []byte("\r")), []byte("\n"))
 }
 
+// EndToEndEncrypted reports whether raw is end-to-end encrypted mail and nothing else: its
+// packets parse, there is no readable text around the encrypted part, and the control part
+// holds its version and nothing more. That last one is asked here only: Check, for outgoing
+// mail, takes what encrypted takes.
+func EndToEndEncrypted(raw []byte) bool {
+	if encrypted(raw) == nil {
+		return false
+	}
+	control, _, err := pgpmail.PGPMIMEParts(raw)
+	return err == nil && strings.EqualFold(string(bytes.TrimSpace(control)), "Version: 1")
+}
+
 // encrypted returns the header block of end-to-end encrypted mail, or nil for any other.
 // The block is every byte the header reader took, whatever its line endings, so no
 // visible header can sit outside of what is scanned.
@@ -254,14 +267,7 @@ func (w *walker) spend(body io.Reader, limit int64) ([]byte, error) {
 // calendarFile refuses any iCalendar ATTACH: outside recipients get no files,
 // links included, so no parameter or value parsing is needed.
 func calendarFile(h textproto.MIMEHeader, data []byte) error {
-	var r io.Reader = bytes.NewReader(data)
-	switch strings.ToLower(strings.TrimSpace(h.Get("Content-Transfer-Encoding"))) {
-	case "base64":
-		r = base64.NewDecoder(base64.StdEncoding, newlineStripper{r})
-	case "quoted-printable":
-		r = quotedprintable.NewReader(r)
-	}
-	decoded, err := io.ReadAll(r)
+	decoded, err := io.ReadAll(transferDecoded(h, bytes.NewReader(data)))
 	if err != nil {
 		return ErrMetadata
 	}
@@ -274,6 +280,73 @@ func calendarFile(h textproto.MIMEHeader, data []byte) error {
 		}
 	}
 	return nil
+}
+
+func transferDecoded(h textproto.MIMEHeader, r io.Reader) io.Reader {
+	switch strings.ToLower(strings.TrimSpace(h.Get("Content-Transfer-Encoding"))) {
+	case "base64":
+		return base64.NewDecoder(base64.StdEncoding, newlineStripper{r})
+	case "quoted-printable":
+		return quotedprintable.NewReader(r)
+	}
+	return r
+}
+
+// htmlFile refuses a file inside the text: a data: address, as a pasted picture is one. Text that
+// only speaks of "data:" is none.
+func htmlFile(h textproto.MIMEHeader, charset string, body io.Reader) error {
+	// Bytes of UTF-16 and the like would hide one from the reading below.
+	if c := strings.ToLower(strings.TrimSpace(charset)); strings.HasPrefix(c, "ucs") || strings.HasPrefix(c, "utf") && c != "utf-8" && c != "utf8" {
+		return ErrFiles
+	}
+	return pageFile(transferDecoded(h, body))
+}
+
+// HTMLFile reports whether an HTML text holds a file, for a caller that is about to encrypt it.
+func HTMLFile(text string) bool { return pageFile(strings.NewReader(text)) != nil }
+
+func pageFile(text io.Reader) error {
+	page := html.NewTokenizer(text)
+	style := false
+	for {
+		switch page.Next() {
+		case html.ErrorToken:
+			if page.Err() != io.EOF {
+				return ErrMetadata
+			}
+			return nil
+		case html.StartTagToken, html.SelfClosingTagToken:
+			token := page.Token()
+			style = token.Data == "style"
+			for _, a := range token.Attr {
+				if dataAddress(a.Key, a.Val) {
+					return ErrFiles
+				}
+			}
+		case html.TextToken:
+			if style && dataAddress("style", page.Token().Data) {
+				return ErrFiles
+			}
+		case html.EndTagToken:
+			style = false
+		}
+	}
+}
+
+func dataAddress(attribute, value string) bool {
+	value = strings.ToLower(strings.Map(func(r rune) rune { // browsers skip these in an address
+		if r <= ' ' {
+			return -1
+		}
+		return r
+	}, value))
+	switch attribute {
+	case "style", "srcset", "imagesrcset", "srcdoc":
+		return strings.Contains(value, "data:")
+	case "alt", "title", "aria-label", "placeholder", "value":
+		return false // words, never an address
+	}
+	return strings.HasPrefix(value, "data:")
 }
 
 // newlineStripper drops CR and LF so base64 bodies wrapped at 76 columns decode.
@@ -347,8 +420,10 @@ func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, expectedSigProtoco
 		return ErrFiles
 	}
 	switch typ {
-	case "text/plain", "text/html":
+	case "text/plain":
 		return nil
+	case "text/html":
+		return htmlFile(h, params["charset"], body)
 	case "text/calendar":
 		data, err := w.spend(body, maxControlBytes)
 		if err != nil {

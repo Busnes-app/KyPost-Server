@@ -4,11 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
+	"net/mail"
 	"net/textproto"
+	"slices"
+	"strings"
 
 	"github.com/ProtonMail/gopenpgp/v3/crypto"
 
@@ -25,6 +30,12 @@ import (
 // content because it exists to let a receiving client opportunistically pick up
 // the sender's public key without decrypting anything.
 var envelopeHeaderOrder = []string{"From", "To", "Cc", "Bcc", "Subject", "Autocrypt", "Date", "Message-ID", "Reply-To", "In-Reply-To", "References"}
+
+// OuterHeader reports whether an encrypted message still shows header name as it was. The
+// Subject outside is a placeholder, and any other header may be inside only.
+func OuterHeader(name string) bool {
+	return !strings.EqualFold(name, "Subject") && slices.ContainsFunc(envelopeHeaderOrder, func(h string) bool { return strings.EqualFold(h, name) })
+}
 
 // splitMessage separates a raw RFC 5322 message (as produced by
 // mailmsg.Message.Build()) into its preserved envelope headers and its inner
@@ -83,7 +94,8 @@ func writeEnvelopeHeaders(w io.Writer, envelope textproto.MIMEHeader) {
 // for the outer subject of pickup notifications so the real subject never
 // travels in cleartext. It comes from the build's ky-ui brand profile (Ky's
 // "[Encrypted] Email Sent by KyPost", also the pre-rename subject, or the hosted
-// build's Krotri one), and nothing here compares against any, so all read the same.
+// build's Krotri one). Nothing decides by comparing against it, so all read the same; "Run
+// rules now" only counts by it.
 var OuterPlaceholderSubject = brand.EncryptedMailSubject()
 
 // protectContent wraps an inner MIME content part (a Content-Type header line
@@ -98,13 +110,19 @@ var OuterPlaceholderSubject = brand.EncryptedMailSubject()
 // Scope is deliberately Subject-only (LAMPS baseline). Hand-assembled rather
 // than via a mime/multipart.Writer: CreatePart injects its own header
 // separator and would corrupt the byte-verbatim nested content.
-func protectContent(content []byte, subject string, arrival bool) []byte {
+//
+// autoSubmitted is the message's own Auto-Submitted, "" for a person's: the envelope never
+// shows that a message is an automatic reply, so it says so in here.
+func protectContent(content []byte, subject, autoSubmitted string, arrival bool) []byte {
 	subject = mailmsg.FoldEncodedWords(mailmsg.SanitizeHeaderValue(subject))
 	boundary := randomBoundary()
 
 	var msg bytes.Buffer
 	if subject != "" {
 		msg.WriteString("Subject: " + subject + "\r\n")
+	}
+	if autoSubmitted != "" {
+		msg.WriteString("Auto-Submitted: " + mailmsg.SanitizeHeaderValue(autoSubmitted) + "\r\n")
 	}
 	msg.WriteString(`Content-Type: multipart/mixed; boundary="` + boundary + `"; protected-headers="v1"`)
 	if arrival {
@@ -143,6 +161,31 @@ func EncryptMIME(plaintext []byte, recipientArmoredPubKeys []string, signer *Ide
 	return encryptMIME(plaintext, recipientArmoredPubKeys, signer, false, false)
 }
 
+// EncryptLikeApps is EncryptMIME with the envelope the web app writes: its separator, and no
+// Message-ID. Both are visible, and mail that waits in the outbox may show nothing else
+// (outboundscan.SealedMail).
+func EncryptLikeApps(plaintext []byte, recipientArmoredPubKeys []string) ([]byte, error) {
+	wire, err := EncryptMIME(plaintext, recipientArmoredPubKeys, nil)
+	if err != nil {
+		return nil, err
+	}
+	message, err := mail.ReadMessage(bytes.NewReader(wire))
+	if err != nil {
+		return nil, err
+	}
+	_, params, err := mime.ParseMediaType(message.Header.Get("Content-Type"))
+	if err != nil {
+		return nil, err
+	}
+	id := make([]byte, 12)
+	_, _ = rand.Read(id) // never fails
+	if head, body, ok := bytes.Cut(wire, []byte("\r\n\r\n")); ok {
+		lines := slices.DeleteFunc(strings.Split(string(head), "\r\n"), func(line string) bool { return strings.HasPrefix(line, "Message-ID:") })
+		wire = append([]byte(strings.Join(lines, "\r\n")+"\r\n\r\n"), body...)
+	}
+	return bytes.ReplaceAll(wire, []byte(params["boundary"]), []byte("kypost-pgp-boundary-"+hex.EncodeToString(id))), nil
+}
+
 // EncryptStoredMIME preserves the complete original RFC 5322 bytes inside the
 // encrypted MIME entity, including trace headers and sender signatures. It
 // does not sign on behalf of the original sender.
@@ -171,7 +214,7 @@ func encryptMIME(plaintext []byte, recipientArmoredPubKeys []string, signer *Ide
 		envelope.Set("Subject", OuterPlaceholderSubject)
 	}
 	if realSubject != "" || arrival {
-		content = protectContent(content, realSubject, arrival)
+		content = protectContent(content, realSubject, envelope.Get("Auto-Submitted"), arrival)
 	}
 
 	recipients, err := crypto.NewKeyRing(nil)

@@ -89,3 +89,23 @@ func TestLoggerEscapesLineBreaksInValues(t *testing.T) {
 		t.Fatalf("source = %q, want %q", got, want)
 	}
 }
+
+func TestWithoutAddresses(t *testing.T) {
+	for _, c := range []struct {
+		text  string
+		known []string
+		want  string
+	}{
+		{`invalid record {"userName":"Anna Kern","email":"anna@example.org"}: anna@example.org`, []string{"", "anna kern"}, `invalid record {"userName":"[removed]","email":"[removed]"}: [removed]`},
+		{`Get "https://id.example.org/check?address=anna%40example.org&x=1": EOF`, nil, `Get "https://id.example.org/check?address=[removed]&x=1": EOF`},
+		{`"anna kern"@example.org is taken`, []string{`"anna kern"@example.org`}, `[removed] is taken`},
+		{"a database error at a, a", []string{"a"}, "[removed] database error at [removed], [removed]"},
+		{"Zoë zoë Zoëa", []string{"ZOË"}, "[removed] [removed] Zoëa"},
+		{`"alice.smith" is taken, alice`, []string{"alice", "alice.smith"}, `"[removed]" is taken, [removed]`},
+		{"connection refused (SQLSTATE 08006)", []string{"anna"}, "connection refused (SQLSTATE 08006)"},
+	} {
+		if got := WithoutAddresses(c.text, c.known...); got != c.want {
+			t.Errorf("%q without %q:\n got %s\nwant %s", c.text, c.known, got, c.want)
+		}
+	}
+}

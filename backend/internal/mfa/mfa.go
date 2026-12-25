@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"sync"
 	"time"
@@ -29,6 +30,10 @@ const challengeTTL = 5 * time.Minute
 var (
 	ErrChallengeNotFound = errors.New("mfa: challenge not found")
 	ErrTooManyAttempts   = errors.New("mfa: too many attempts")
+
+	// ErrUnavailable says that the shared store could not answer, which tells nothing about
+	// the challenge: the caller refuses for now and lets the sign-in try again.
+	ErrUnavailable = errors.New("mfa: challenges could not be read")
 
 	// ErrChallengeAlreadyUsed indicates a TOTP code was already consumed
 	// against this challenge — returned by ConsumeTOTPStep on a replay
@@ -69,7 +74,11 @@ type Challenge struct {
 	// Fence is the caller's session-revocation fence for the sign-in that
 	// created the challenge (0: none). Finishing mints the session with it,
 	// so a revocation after that sign-in read the credential still wins.
-	Fence        uint64
+	// Only a replica of an older version reads it; Proof holds more.
+	Fence uint64
+	// Proof is what the caller knew of the account before it checked the password, in the
+	// caller's own encoding. The session is refused when that has changed.
+	Proof        json.RawMessage `json:",omitempty"`
 	CreatedAt    time.Time
 	ExpiresAt    time.Time
 	TOTPAttempts int
@@ -171,11 +180,11 @@ func (s *Store) Len() int {
 // Create mints a new challenge for userID with a fresh random ID and a fresh
 // random FinishSecret.
 func (s *Store) Create(userID string) (Challenge, error) {
-	return s.CreateFenced(userID, 0)
+	return s.CreateProven(userID, 0, nil)
 }
 
-// CreateFenced is Create with the sign-in's revocation fence (see Challenge.Fence).
-func (s *Store) CreateFenced(userID string, fence uint64) (Challenge, error) {
+// CreateProven is Create with what the sign-in rests on (see Challenge.Fence and Proof).
+func (s *Store) CreateProven(userID string, fence uint64, proof json.RawMessage) (Challenge, error) {
 	idBytes := make([]byte, 24)
 	if _, err := rand.Read(idBytes); err != nil {
 		return Challenge{}, err
@@ -193,6 +202,7 @@ func (s *Store) CreateFenced(userID string, fence uint64) (Challenge, error) {
 		ID:           hex.EncodeToString(idBytes),
 		UserID:       userID,
 		Fence:        fence,
+		Proof:        proof,
 		CreatedAt:    now,
 		ExpiresAt:    now.Add(challengeTTL),
 		MatchDigits:  matchDigits,
@@ -211,26 +221,26 @@ func (s *Store) CreateFenced(userID string, fence uint64) (Challenge, error) {
 	return ch, nil
 }
 
-// Get returns the live challenge for id, lazily deleting and reporting
-// ok=false if it is missing or expired.
-func (s *Store) Get(id string) (Challenge, bool) {
+// Get returns the live challenge for id, lazily deleting it if it expired:
+// ErrChallengeNotFound if there is none, ErrUnavailable if that is not known.
+func (s *Store) Get(id string) (Challenge, error) {
 	if s.rows != nil {
 		ctx, cancel := rowContext()
 		defer cancel()
-		ch, _, ok := s.loadRow(ctx, id)
-		return ch, ok
+		ch, _, err := s.loadRow(ctx, id)
+		return ch, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ch, ok := s.m[id]
 	if !ok {
-		return Challenge{}, false
+		return Challenge{}, ErrChallengeNotFound
 	}
 	if time.Now().After(ch.ExpiresAt) {
 		delete(s.m, id)
-		return Challenge{}, false
+		return Challenge{}, ErrChallengeNotFound
 	}
-	return ch, true
+	return ch, nil
 }
 
 // RecordTOTPAttempt increments the failed-attempt counter. It returns
@@ -387,31 +397,17 @@ func isPushResolved(status string) bool {
 }
 
 // PushStatus returns the current push status for a live challenge: "pending",
-// "approved", "denied", or "locked". ok=false means missing or expired (caller
-// should treat as "expired"). It is in-memory only — cheap enough to poll
+// "approved", "denied", or "locked", or Get's error. Cheap enough to poll
 // frequently.
-func (s *Store) PushStatus(id string) (string, bool) {
-	if s.rows != nil {
-		ch, ok := s.Get(id)
-		if !ok {
-			return "", false
-		}
-		if ch.PushStatus == "" {
-			return PushPending, true
-		}
-		return ch.PushStatus, true
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ch, ok := s.m[id]
-	if !ok || time.Now().After(ch.ExpiresAt) {
-		delete(s.m, id)
-		return "", false
+func (s *Store) PushStatus(id string) (string, error) {
+	ch, err := s.Get(id)
+	if err != nil {
+		return "", err
 	}
 	if ch.PushStatus == "" {
-		return PushPending, true
+		return PushPending, nil
 	}
-	return ch.PushStatus, true
+	return ch.PushStatus, nil
 }
 
 // ConsumePushApproval atomically verifies the challenge is approved and that
@@ -444,18 +440,12 @@ func (s *Store) ConsumePushApproval(id, secret string) (string, error) {
 // ApprovedPush is ConsumePushApproval's check alone: the challenge stays, so a
 // caller that cannot finish yet (try again later) can still redeem it.
 func (s *Store) ApprovedPush(id, secret string) (string, error) {
-	if s.rows != nil {
-		ctx, cancel := rowContext()
-		defer cancel()
-		ch, _, ok := s.loadRow(ctx, id)
-		if !ok {
-			return "", ErrChallengeNotFound
-		}
-		return pushApproval(ch, secretDigest(secret))
+	ch, err := s.Get(id)
+	if err != nil {
+		return "", err
 	}
-	ch, ok := s.Get(id)
-	if !ok {
-		return "", ErrChallengeNotFound
+	if s.rows != nil {
+		secret = secretDigest(secret)
 	}
 	return pushApproval(ch, secret)
 }
