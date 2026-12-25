@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
+	"net/mail"
 	"net/textproto"
 	"slices"
 	"strings"
@@ -107,13 +110,19 @@ var OuterPlaceholderSubject = brand.EncryptedMailSubject()
 // Scope is deliberately Subject-only (LAMPS baseline). Hand-assembled rather
 // than via a mime/multipart.Writer: CreatePart injects its own header
 // separator and would corrupt the byte-verbatim nested content.
-func protectContent(content []byte, subject string, arrival bool) []byte {
+//
+// autoSubmitted is the message's own Auto-Submitted, "" for a person's: the envelope never
+// shows that a message is an automatic reply, so it says so in here.
+func protectContent(content []byte, subject, autoSubmitted string, arrival bool) []byte {
 	subject = mailmsg.FoldEncodedWords(mailmsg.SanitizeHeaderValue(subject))
 	boundary := randomBoundary()
 
 	var msg bytes.Buffer
 	if subject != "" {
 		msg.WriteString("Subject: " + subject + "\r\n")
+	}
+	if autoSubmitted != "" {
+		msg.WriteString("Auto-Submitted: " + mailmsg.SanitizeHeaderValue(autoSubmitted) + "\r\n")
 	}
 	msg.WriteString(`Content-Type: multipart/mixed; boundary="` + boundary + `"; protected-headers="v1"`)
 	if arrival {
@@ -152,6 +161,31 @@ func EncryptMIME(plaintext []byte, recipientArmoredPubKeys []string, signer *Ide
 	return encryptMIME(plaintext, recipientArmoredPubKeys, signer, false, false)
 }
 
+// EncryptLikeApps is EncryptMIME with the envelope the web app writes: its separator, and no
+// Message-ID. Both are visible, and mail that waits in the outbox may show nothing else
+// (outboundscan.SealedMail).
+func EncryptLikeApps(plaintext []byte, recipientArmoredPubKeys []string) ([]byte, error) {
+	wire, err := EncryptMIME(plaintext, recipientArmoredPubKeys, nil)
+	if err != nil {
+		return nil, err
+	}
+	message, err := mail.ReadMessage(bytes.NewReader(wire))
+	if err != nil {
+		return nil, err
+	}
+	_, params, err := mime.ParseMediaType(message.Header.Get("Content-Type"))
+	if err != nil {
+		return nil, err
+	}
+	id := make([]byte, 12)
+	_, _ = rand.Read(id) // never fails
+	if head, body, ok := bytes.Cut(wire, []byte("\r\n\r\n")); ok {
+		lines := slices.DeleteFunc(strings.Split(string(head), "\r\n"), func(line string) bool { return strings.HasPrefix(line, "Message-ID:") })
+		wire = append([]byte(strings.Join(lines, "\r\n")+"\r\n\r\n"), body...)
+	}
+	return bytes.ReplaceAll(wire, []byte(params["boundary"]), []byte("kypost-pgp-boundary-"+hex.EncodeToString(id))), nil
+}
+
 // EncryptStoredMIME preserves the complete original RFC 5322 bytes inside the
 // encrypted MIME entity, including trace headers and sender signatures. It
 // does not sign on behalf of the original sender.
@@ -180,7 +214,7 @@ func encryptMIME(plaintext []byte, recipientArmoredPubKeys []string, signer *Ide
 		envelope.Set("Subject", OuterPlaceholderSubject)
 	}
 	if realSubject != "" || arrival {
-		content = protectContent(content, realSubject, arrival)
+		content = protectContent(content, realSubject, envelope.Get("Auto-Submitted"), arrival)
 	}
 
 	recipients, err := crypto.NewKeyRing(nil)

@@ -12,7 +12,8 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 )
 
-// ReturnNotice writes the message that tells the account which deliveries of job ended.
+// ReturnNotice writes the message that tells the account which deliveries of job ended, or
+// nil if there is nothing to tell: then an unfiled Sent copy just ends too (OutboundJob.AutoReply).
 // others: someone else got the message, or still may. draft: the account's copy is in Drafts.
 type ReturnNotice func(job OutboundJob, ended []int, others, draft bool) []byte
 
@@ -29,12 +30,13 @@ func (s *Store) ReturnOutbound(ctx context.Context, master []byte, id string, re
 	}
 	var draft *readySent
 	lost := false
-	if _, others := returned(job, statuses, sent, refused); !others && len(job.Sent) > 0 {
+	if _, others := returned(job, statuses, sent, refused); !others && len(job.Sent) > 0 && !job.AutoReply {
 		draft, err = s.prepareCopy(ctx, id, job)
 		if lost = errors.Is(err, ErrOwnCopyUnsealable) || errors.Is(err, ErrSealTooLarge); err != nil && !lost {
 			return err
 		}
 	}
+	lost = lost || job.AutoReply
 	defer draft.release(ctx, s)
 	if s.shared != nil {
 		return s.returnOutboundShared(ctx, master, id, refused, draft, lost, notice)
@@ -96,9 +98,10 @@ func (s *Store) ReturnOutbound(ctx context.Context, master []byte, id string, re
 			}
 		}
 	}
-	raw := notice(job, ended, others, kept && !lost)
-	if err := insert("INBOX", raw, raw, nil, hashIncoming(raw), false); err != nil {
-		return err
+	if raw := notice(job, ended, others, kept && !lost); raw != nil {
+		if err := insert("INBOX", raw, raw, nil, hashIncoming(raw), false); err != nil {
+			return err
+		}
 	}
 	s.compactOutbound(ctx, tx, master, id)
 	if err := commitBody(tx, pending); err != nil {
