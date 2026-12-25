@@ -78,14 +78,16 @@ var (
 	errAccountInactive = errors.New("account is deactivated")
 	errLinkRevoked     = errors.New("sso link revoked")
 	errNoOrg           = errors.New("account has no organisation")
-	errPaused          = errors.New("this app is turned off for the account")
+	errPaused          = errors.New("this app is turned off or paused for the account")
 )
 
 // accountStanding is the one ruling on an account at sign-in, the second factor,
 // every session check, a paired device and an agent token. Everything known
 // against it is answered first: a deactivated account, a restore hold in place,
 // a revoked SSO link (ssoLink: the credential came through it), no org in multi
-// mode, an org confirmed not served, a pause (users.User.Paused). Only then is anything temporary answered:
+// mode, an org confirmed not served, a pause (users.User.Paused). An org only on hold
+// (tenancy.ErrOnHold: suspended, its deletion scheduled, KyPost off for it) is a pause
+// too: refused at once, with nothing ended. Only then is anything temporary answered:
 // an org cache that is out of date or unreadable, or a hold marker that cannot
 // be read (temporary, 503). orgErr is from orgServe or orgExportable,
 // restoreErr from requireAccountRestoreReleased.
@@ -99,6 +101,8 @@ func (s *Server) accountStanding(u users.User, ssoLink bool, orgErr, restoreErr 
 		return false, errLinkRevoked
 	case s.multiTenant() && u.OrgID == "":
 		return false, errNoOrg
+	case errors.Is(orgErr, tenancy.ErrOnHold):
+		return false, errPaused
 	case errors.Is(orgErr, tenancy.ErrNotServed) && !errors.Is(orgErr, tenancy.ErrStale):
 		return false, orgErr
 	case u.Paused: // after the organisation: one that was deleted is final
@@ -109,6 +113,49 @@ func (s *Server) accountStanding(u users.User, ssoLink bool, orgErr, restoreErr 
 		return true, restoreErr
 	}
 	return false, nil
+}
+
+// standingNow is accountStanding for a stored account, read now; one that is missing is refused
+// for good, one that can't be read is temporary.
+func (s *Server) standingNow(ctx context.Context, userID string) (u users.User, temporary bool, err error) {
+	if u, err = s.users.Get(userID); err != nil {
+		return u, !errors.Is(err, users.ErrNotFound), err
+	}
+	temporary, err = s.accountStanding(u, false, s.orgServe(ctx, u.OrgID), nil)
+	return u, temporary, err
+}
+
+// linkOwner rules on the account behind a link somebody else opens. The link waits, unused,
+// while the account is paused or can't be read; when it is refused for good (disabled, missing,
+// its organisation gone) the link is dead, as if it had expired.
+func (s *Server) linkOwner(ctx context.Context, userID string) (u users.User, waits, dead bool) {
+	u, temporary, err := s.standingNow(ctx, userID)
+	waits = temporary || errors.Is(err, errPaused)
+	return u, waits, err != nil && !waits
+}
+
+// callerStanding is the caller's accountStanding now, not when the request was let in.
+func (s *Server) callerStanding(r *http.Request) (temporary bool, err error) {
+	ac, _ := authFromContext(r)
+	_, temporary, err = s.standingNow(r.Context(), ac.UserID)
+	return temporary, err
+}
+
+// stillServed asks again once a slow read is done, before its content leaves: the caller may
+// have been put on hold since the request was let in. It writes the refusal.
+func (s *Server) stillServed(w http.ResponseWriter, r *http.Request) bool {
+	temporary, standing := s.callerStanding(r)
+	switch {
+	case standing == nil:
+		return true
+	case errors.Is(standing, errPaused):
+		writePaused(w)
+	case temporary:
+		writeUnavailable(w)
+	default:
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+	}
+	return false
 }
 
 // secondFactorStanding is accountStanding for the account behind a second-factor
@@ -151,7 +198,7 @@ func (s *Server) StartOrgPoller(ctx context.Context) {
 		}
 		// The purge reads only the cache, so it runs whether or not this poll succeeded. Its
 		// errors can carry paths and database detail; the line names none.
-		if err := s.runPurges(ctx, time.Now()); err != nil && ctx.Err() == nil {
+		if err := s.duePurges(ctx, time.Now()); err != nil && ctx.Err() == nil {
 			s.logger.Error("an org purge did not finish; it runs again after the next poll", "error", "a purge step or its final check failed")
 		}
 		select {
@@ -163,7 +210,7 @@ func (s *Server) StartOrgPoller(ctx context.Context) {
 }
 
 // pollOrgs applies one /api/suite/orgs answer, refusing the whole answer if any entry is
-// malformed. An org that stops being served has its
+// malformed. An org that ends here for good has its
 // members' sessions revoked before its row changes, so a failed revocation is retried by
 // the next poll. The poll stamp is written only after every org applied.
 func (s *Server) pollOrgs(ctx context.Context, now time.Time) error {
@@ -231,33 +278,30 @@ func (s *Server) applyOrg(ctx context.Context, o suitedir.Org, now time.Time, pa
 	if err != nil {
 		return err
 	}
-	// A cached org that belongs to another cell now stops like a suspension.
+	// A cached org that belongs to another cell now ends here like a deleted one.
 	if o.ID != s.staffOrg && !slices.Contains(s.cells, o.HomeRegion) {
-		stopped := o
-		stopped.Status = suitedir.OrgSuspended
 		if old.Known {
-			if err := s.revokeIfStopping(ctx, old, stopped); err != nil {
+			if err := s.revokeIfEnding(ctx, old, o, true); err != nil {
 				return err
 			}
 		}
 		return tenancy.ApplyForeignOrg(ctx, s.tenancy, o)
 	}
-	if err := s.revokeIfStopping(ctx, old, o); err != nil {
+	if err := s.revokeIfEnding(ctx, old, o, false); err != nil {
 		return err
 	}
 	return tenancy.ApplyOrg(ctx, s.tenancy, o, now, payment...)
 }
 
-// revokeIfStopping revokes every session of next's members when next stops an org that
-// was served or unknown (K "Org status": R's session_revocations per user). The staff org
-// is never gated, and a stale revision or a deleted row will not apply.
-func (s *Server) revokeIfStopping(ctx context.Context, old tenancy.Org, next suitedir.Org) error {
-	if next.ID == s.staffOrg || next.Status == suitedir.OrgActive && next.Enabled {
+// revokeIfEnding revokes every session of next's members when next ends the org here for
+// good: it is deleted, or another cell's now (moved). An org only on hold ends nothing:
+// accountStanding refuses its members on every request, from the cache row this writes. A
+// stale revision or a row already deleted changes nothing, and the staff org is never gated.
+func (s *Server) revokeIfEnding(ctx context.Context, old tenancy.Org, next suitedir.Org, moved bool) error {
+	if next.ID == s.staffOrg || !moved && next.Status != suitedir.OrgDeleted {
 		return nil
 	}
-	// A row that is not served (deleted included) already refuses its members.
-	served := old.Status == suitedir.OrgActive && old.Enabled
-	if old.Known && (next.Revision < old.Revision || !served) {
+	if old.Known && (next.Revision < old.Revision || old.Status == suitedir.OrgDeleted) {
 		return nil
 	}
 	members, err := tenancy.OrgUsers(ctx, s.tenancy, next.ID)
@@ -269,7 +313,7 @@ func (s *Server) revokeIfStopping(ctx context.Context, old tenancy.Org, next sui
 			return err
 		}
 	}
-	s.logger.Info("org stopped; member sessions revoked", "action", "org_stop", "result", "committed", "count", strconv.Itoa(len(members)))
+	s.logger.Info("org ended here; member sessions revoked", "action", "org_stop", "result", "committed", "count", strconv.Itoa(len(members)))
 	return nil
 }
 
@@ -318,13 +362,12 @@ const exportOnlyLanding = "/settings/account?tab=export"
 var exportOnlyRoutes = map[string]bool{
 	"GET /api/auth/me": true, "GET /api/auth/csrf": true, "POST /api/auth/logout": true,
 	"POST /api/auth/oidc/step-up": true, "GET /api/auth/oidc/step-up/{id}": true, "DELETE /api/auth/oidc/step-up/{id}": true,
-	"GET /auth/sso/callback": true,
-	"GET /api/mailboxes":     true, "GET /api/export/folders": true, "POST /api/export": true, "GET /api/export/{token}": true,
+	"GET /api/auth/oidc/callback": true, "GET /auth/sso/callback": true, // the first is ssoRedirectURI
+	"GET /api/mailboxes": true, "GET /api/export/folders": true, "POST /api/export": true, "GET /api/export/{token}": true,
 }
 
-// orgExportable is nil while org's members may hold an export-only session: the cache
-// knows it, fresh, as deletion_scheduled and enabled for KyPost, and tenancy.ErrStale
-// when only the freshness fails. The staff org never is.
+// orgExportable is nil while org's members may hold an export-only session
+// (tenancy.Org.ExportErr). The staff org's never may.
 func (s *Server) orgExportable(ctx context.Context, org string) error {
 	if !s.multiTenant() || org == s.staffOrg {
 		return tenancy.ErrNotServed
@@ -333,13 +376,7 @@ func (s *Server) orgExportable(ctx context.Context, org string) error {
 	if err != nil {
 		return err
 	}
-	if !o.Known || o.Status != suitedir.OrgDeletionScheduled || !o.Enabled {
-		return tenancy.ErrNotServed
-	}
-	if !o.Fresh(time.Now()) {
-		return tenancy.ErrStale
-	}
-	return nil
+	return o.ExportErr(time.Now())
 }
 
 // exportOnlySession reports whether r carries a live export-only session.

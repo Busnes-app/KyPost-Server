@@ -79,7 +79,7 @@ Native registration behavior:
 - `POST /api/notifications/native/register` validates the pairing token. A device that pairs from the QR code or web link is **pending**: it has no mail, push or App Pull access until you approve it on the page that showed the code, which lists the device model, OS, request IP and a code the device also shows. Deny removes it at once; an unanswered request expires after five minutes. Devices paired through KyIdentity sign-on or review pairing are stored at once. See [device approval](device-approval.md).
 - `GET /api/notifications/native/devices` lists the paired native devices and their reported enrollment envelope versions. Older devices default to v2; webmail refuses setup for devices that require a newer format. V3 delivery and conversion remain gated.
 - `DELETE /api/notifications/native/devices` removes one paired native device by `deviceId`.
-- `POST /api/notifications/native/unpair` revokes all paired native devices for the signed-in user.
+- `POST /api/notifications/native/unpair` revokes all paired native devices for the signed-in user, and those that had only been asked to sign in again, for example after a password change: they hear `device_revoked` from then on. The device list counts them as `endedDevices`.
 
 Firebase credential guidance:
 
@@ -145,6 +145,10 @@ organisation lost their access or it was removed, never changes back. A phone wh
 only expired hears `device_revoked` while its person has no access, and `session_expired` again
 once they have it back; if it didn't ask in between, it keeps its data. This needs a phone that
 was signed out by this version or a later one; an earlier one didn't store which sign-in it was.
+
+"Revoke every paired device" in the web app does the same for all phones of the person, on a
+self-hosted server too, where the password is changed in KyPost itself. It stays available after
+the change, for as long as an ended phone is remembered.
 
 A new password, and a reset of the two-step sign-in, end every phone and AI agent token of the
 person and their sessions, but no app erases anything for it: the phones hear `session_expired`. That

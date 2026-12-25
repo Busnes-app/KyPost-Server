@@ -47,6 +47,7 @@ var orgAdmitExempt = map[string]string{
 	"memberEncryption": "the account keyOwnerOf found (above); only the IDs of its public keys are used",
 	// Authentication: the credential names the account, which becomes the caller.
 	"currentUser":                      orgExemptAuthN + " (the session's account; it sets AuthContext.OrgID)",
+	"mayExportWhilePaused":             orgExemptAuthN + " (the caller's own live session's account, refused as paused; it answers a yes or no)",
 	"mintSession":                      orgExemptAuthN + " (the session just minted for its account)",
 	"deviceAuthOnce":                   orgExemptAuthN + " (the paired device's owner; refuses an org-less account in multi mode)",
 	"checkRevokedNativeDevice":         orgExemptAuthN + " (the removed device's owner, once its secret was verified; it admits nothing, only names the reason)",
@@ -77,6 +78,8 @@ var orgAdmitExempt = map[string]string{
 	"handleNativePairingStatus":        orgExemptAuthN + " (the pending device's own secret)",
 	"handlePGPQRKey":                   orgExemptSigned + " (the QR pairing token's subject)",
 	"handleKyPulseConfirm":             orgExemptSigned + " (the confirmation link's account)",
+	"kypulseLink":                      orgExemptSigned + " (the confirmation link's account; whether it is served and still lists the address)",
+	"pickupRefused":                    orgExemptSigned + " (the sender of the link's record; only whether they are served)",
 	// The caller's own account, reached in a way the scan does not follow.
 	"handlePGPIdentityClient": "u is the record SetPGPIdentityClientProtected returns for ac.UserID",
 	"handleImportUpload":      "g is an import grant importGrantOf admits only for ac.UserID",

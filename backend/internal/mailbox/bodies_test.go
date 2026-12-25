@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/s3"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -200,7 +201,7 @@ func TestObjectBodyCrashBeforeCommit(t *testing.T) {
 	if len(f.keys(t, testOwner)) != 1 {
 		t.Fatal("the crash should leave the uploaded object")
 	}
-	if d, err := s.SweepBodies(ctx); err != nil || d != 0 {
+	if d, err := s.SweepBodies(ctx, new(1000)); err != nil || d != 0 {
 		t.Fatalf("first sweep deleted %d: %v", d, err)
 	}
 	id, err := s.Import(ctx, testReceipt("one"), bytes.NewReader(big))
@@ -209,9 +210,9 @@ func TestObjectBodyCrashBeforeCommit(t *testing.T) {
 		t.Fatalf("redelivery lost: %v", err)
 	}
 	// The retention passes for the orphan; the named object survives every sweep.
-	_, err = s.db.Exec("UPDATE body_orphans SET seen_at=seen_at-?", int64(BodyRetention.Seconds()))
+	_, err = s.db.Exec("UPDATE body_orphans SET seen_at=seen_at-?", int64(BodyRetention.Seconds())+1)
 	must(t, err)
-	if d, err := s.SweepBodies(ctx); err != nil || d != 1 {
+	if d, err := s.SweepBodies(ctx, new(1000)); err != nil || d != 1 {
 		t.Fatalf("sweep after retention deleted %d: %v", d, err)
 	}
 	if len(f.keys(t, testOwner)) != 1 {
@@ -279,13 +280,13 @@ func TestObjectBodyExpungeLateDelete(t *testing.T) {
 	if n != 1 {
 		t.Fatal("no tombstone")
 	}
-	if d, err := s.SweepBodies(ctx); err != nil || d != 0 || len(f.keys(t, testOwner)) != 1 {
+	if d, err := s.SweepBodies(ctx, new(1000)); err != nil || d != 0 || len(f.keys(t, testOwner)) != 1 {
 		t.Fatalf("early sweep deleted %d: %v", d, err)
 	}
 	key := f.keys(t, testOwner)[0]
-	_, err = s.db.Exec("UPDATE body_tombstones SET at=at-?", int64(BodyRetention.Seconds()))
+	_, err = s.db.Exec("UPDATE body_tombstones SET at=at-?", int64(BodyRetention.Seconds())+1)
 	must(t, err)
-	if d, err := s.SweepBodies(ctx); err != nil || d != 1 || len(f.keys(t, testOwner)) != 0 {
+	if d, err := s.SweepBodies(ctx, new(1000)); err != nil || d != 1 || len(f.keys(t, testOwner)) != 0 {
 		t.Fatalf("late sweep deleted %d: %v", d, err)
 	}
 	page, err := f.c.ListObjectVersions(ctx, key, s3.VersionCursor{})
@@ -473,5 +474,103 @@ func TestObjectBodyOverwriteCannotReplace(t *testing.T) {
 	}
 	if page, err := f.c.ListObjectVersions(ctx, key, s3.VersionCursor{}); err != nil || len(page.Objects) != 2 {
 		t.Fatal("the original version is gone:", page.Objects, err)
+	}
+}
+
+// At exactly BodyRetention an object stays, and a second later it goes: a time is noted before
+// its commit, so the edge belongs to the message.
+func TestObjectBodyStaysThroughItsRetention(t *testing.T) {
+	ctx := context.Background()
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
+	const now = int64(2_000_000_000)
+	cutoff := now - int64(BodyRetention.Seconds())
+	if BodyRetention != 15*24*time.Hour {
+		t.Fatal("BodyRetention is not the recovery window of 14 days and one more")
+	}
+	for _, table := range []string{"body_tombstones", "body_orphans"} {
+		for i, at := range []int64{cutoff + 1, cutoff, cutoff - 1} {
+			object := fmt.Sprint(table, i)
+			_, err := s.db.Exec("INSERT INTO "+table+" VALUES(?,?)", object, at)
+			must(t, err)
+			if drop, err := s.judge(ctx, object, now, cutoff); err != nil || drop != (at < cutoff) {
+				t.Fatalf("%s %d seconds past the retention: drop %t, %v", table, cutoff-at, drop, err)
+			}
+		}
+	}
+}
+
+// One pass handles only so many objects and marks, and the next goes on. A mark past its time
+// whose object is gone goes too; a newer one stays.
+func TestBodySweepLimit(t *testing.T) {
+	ctx := context.Background()
+	f := objectBodiesOnHetzner(t)
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
+	for i := range 5 {
+		id, err := s.Import(ctx, testReceipt(fmt.Sprint(i)), bytes.NewReader(largeRaw(fmt.Sprint("limit-", i))))
+		must(t, err)
+		must(t, s.Delete(ctx, "INBOX", id))
+	}
+	_, err := s.db.Exec("UPDATE body_tombstones SET at=at-?", int64(BodyRetention.Seconds())+1)
+	must(t, err)
+	for _, q := range []string{"INSERT INTO body_tombstones SELECT 'gone',min(at) FROM body_tombstones", "INSERT INTO body_orphans SELECT 'gone too',min(at) FROM body_tombstones",
+		"INSERT INTO body_orphans VALUES('just seen'," + s.epoch() + ")"} {
+		_, err := s.db.Exec(q)
+		must(t, err)
+	}
+	for _, want := range []struct{ deleted, objects, left int }{{3, 2, 0}, {2, 0, 0}, {0, 0, 2}} {
+		left := 3
+		if d, err := s.SweepBodies(ctx, &left); err != nil || d != want.deleted || len(f.keys(t, testOwner)) != want.objects || left != want.left {
+			t.Fatalf("deleted %d, %d objects and %d of the limit left, want %+v (%v)", d, len(f.keys(t, testOwner)), left, want, err)
+		}
+	}
+	var marks int
+	must(t, s.db.QueryRow("SELECT (SELECT count(*) FROM body_tombstones)+(SELECT count(*) FROM body_orphans)").Scan(&marks))
+	if marks != 1 {
+		t.Fatalf("%d marks left, want the new one", marks)
+	}
+}
+
+// After a restore every deleted or unnamed object starts its time again, whatever the marks in
+// the backup say.
+func TestRestoreStartsTheRetentionAgain(t *testing.T) {
+	ctx := context.Background()
+	f := objectBodiesOnHetzner(t)
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
+	if !s.postgres {
+		t.Skip("a database restore is PostgreSQL's")
+	}
+	id, err := s.Import(ctx, testReceipt("one"), bytes.NewReader(largeRaw("deleted")))
+	must(t, err)
+	must(t, s.Delete(ctx, "INBOX", id))
+	orphan, err := vol.NewObjectID()
+	must(t, err)
+	_, err = f.o.Write(ctx, s.bodyPrefix+orphan, []byte("never named"), 0)
+	must(t, err)
+	_, err = s.SweepBodies(ctx, new(1000)) // sees the orphan
+	must(t, err)
+	long := int64(2 * BodyRetention.Seconds())
+	for _, q := range []string{"UPDATE body_tombstones SET at=at-?", "UPDATE body_orphans SET seen_at=seen_at-?"} {
+		res, err := s.db.Exec(q, long)
+		must(t, err)
+		if n, _ := res.RowsAffected(); n != 1 {
+			t.Fatalf("%s: %d rows", q, n)
+		}
+	}
+	must(t, FenceRestored(ctx, s.db, ""))
+	for _, back := range []int64{0, int64(BodyRetention.Seconds()) - 60} {
+		_, err := s.db.Exec("UPDATE body_tombstones SET at=at-?", back)
+		must(t, err)
+		_, err = s.db.Exec("UPDATE body_orphans SET seen_at=seen_at-?", back)
+		must(t, err)
+		if d, err := s.SweepBodies(ctx, new(1000)); err != nil || d != 0 || len(f.keys(t, testOwner)) != 2 {
+			t.Fatalf("the sweep %d seconds after a restore deleted %d (%v)", back, d, err)
+		}
+	}
+	for _, q := range []string{"UPDATE body_tombstones SET at=at-120", "UPDATE body_orphans SET seen_at=seen_at-120"} {
+		_, err := s.db.Exec(q)
+		must(t, err)
+	}
+	if d, err := s.SweepBodies(ctx, new(1000)); err != nil || d != 2 {
+		t.Fatalf("the sweep past the retention deleted %d (%v)", d, err)
 	}
 }

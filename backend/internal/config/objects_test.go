@@ -79,6 +79,30 @@ func TestObjectThreshold(t *testing.T) {
 	}
 }
 
+// The bucket's rule keeps a hidden version 35 days unless the setting says otherwise. A multi
+// start refuses a number it can't use, before a purge would write a wrong date down.
+func TestObjectVersionDays(t *testing.T) {
+	t.Setenv("KYPOST_TENANCY", "multi")
+	t.Setenv("KYPOST_STAFF_ORG_ID", "0b8f4d2e-6c1a-4e3b-9f7d-5a2c8e1b4d60")
+	t.Setenv("KY_CELLS", "test-1")
+	t.Setenv("KYPOST_BODY_OBJECT_THRESHOLD", "")
+	for raw, want := range map[string]int{"": 35, " 32 ": 32, "1": 1, "365": 365} {
+		t.Setenv("KYPOST_S3_VERSION_DAYS", raw)
+		if got, err := ObjectVersionDays(); err != nil || got != want {
+			t.Errorf("%q: %d, %v; want %d", raw, got, err, want)
+		}
+		if _, _, err := Tenancy(); err != nil {
+			t.Errorf("%q refused a multi start: %v", raw, err)
+		}
+	}
+	for _, raw := range []string{"0", "-1", "366", "32d", "3.5"} {
+		t.Setenv("KYPOST_S3_VERSION_DAYS", raw)
+		if _, _, err := Tenancy(); err == nil || !strings.Contains(err.Error(), "KYPOST_S3_VERSION_DAYS") {
+			t.Errorf("%q accepted: %v", raw, err)
+		}
+	}
+}
+
 // Compose passes an unset variable as empty: a single-mode start does not refuse it.
 func TestSingleAcceptsAnEmptyObjectThreshold(t *testing.T) {
 	t.Setenv("KYPOST_TENANCY", "")

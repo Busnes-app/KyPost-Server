@@ -668,7 +668,8 @@ Once a subject's repair has failed for 15 minutes, every worker pass logs
 `native mailbox provisioning stuck` with the number of such subjects
 (`deferred`) and the oldest one's wait in seconds (`unhealthy_for_seconds`),
 never who they are; the wait counts from the first failure the running
-process saw.
+process saw. People who are gone don't count: a removal is finished also when the
+person never had an address, was erased, or belonged to an organisation that was deleted.
 
 Each worker pass reads lifecycle and mailbox preparation evidence once to find
 unfinished repairs. Already-applied revision/digest pairs with an existing account

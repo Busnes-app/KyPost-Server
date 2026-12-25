@@ -94,7 +94,9 @@ type NativeOutboundResult struct {
 	Accepted, SentSaved bool
 	Queued              bool
 	Independent         bool
-	Deliveries          int
+	// NotStored: Send failed before it wrote anything, so the message is nowhere.
+	NotStored  bool
+	Deliveries int
 }
 type nativeOutboundClaim struct {
 	id, token, from, source, dir string
@@ -102,6 +104,7 @@ type nativeOutboundClaim struct {
 	sequence                     int
 	independent                  bool
 	cellFeedback, system         bool
+	stored                       bool // Send wrote the message, or may have
 	deliveries                   int
 	owner                        mailbox.Owner
 	limits                       mailbox.Limits
@@ -495,6 +498,7 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 			if err := s.admitHostedJob(ctx, u, id, allRecipients); err != nil {
 				return err
 			}
+			claim.stored = true
 			if err := box.QueueOutbound(ctx, key, id, job); err != nil {
 				return err
 			}
@@ -507,7 +511,7 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 				}
 			}
 			delivery, token, err := box.ClaimOutbound(ctx, key, id, 0, job.RelayGeneration)
-			claim = nativeOutboundClaim{id: id, userID: u.ID, orgID: u.OrgID, token: token, from: job.From,
+			claim = nativeOutboundClaim{id: id, userID: u.ID, orgID: u.OrgID, token: token, from: job.From, stored: true,
 				cellFeedback: useCellFeedback && (delivery.Local || relay.Mode == "direct" || delivery.InterCell),
 				system:       job.AutoReply || job.System, source: a.Source, dir: a.Dir(s.StateRoot), owner: a.Owner, limits: a.Limits, relay: relay, delivery: delivery, independent: job.Independent, deliveries: len(job.Deliveries)}
 			return err // with an error only giveBack uses claim
@@ -628,7 +632,7 @@ func (s NativeOutbound) Send(ctx context.Context, mailboxID, id string, job mail
 	claim, err := s.queue(ctx, mailboxID, id, job, true)
 	if err != nil {
 		s.giveBack(claim)
-		return NativeOutboundResult{Queued: errors.Is(err, state.ErrExternalCellBudget)}, err
+		return NativeOutboundResult{Queued: errors.Is(err, state.ErrExternalCellBudget), NotStored: !claim.stored}, err
 	}
 	return s.deliver(ctx, claim)
 }
@@ -1021,13 +1025,24 @@ func (s NativeOutbound) Quarantine(ctx context.Context, mailboxID, id string, se
 	return box.QuarantineOutbound(ctx, id, sequence)
 }
 
-// Recover attempts only due, definitely unsent work. A primary must be accepted
-// before follow-ons; ambiguous/crashed attempts never authorize an automatic retry.
 // tooLarge is a job larger than a lowered operator cap; retrying would hold it forever.
 func tooLarge(err error) bool {
 	return errors.Is(err, state.ErrExternalCellTooLarge) || errors.Is(err, state.ErrSendTooLarge)
 }
 
+// endsDelivery reports an error after which the worker gives an unsent delivery up.
+func endsDelivery(err error) bool {
+	return errors.Is(err, ErrNativeOutboundStale) || errors.Is(err, ErrNativeProvisioning) || errors.Is(err, state.ErrNativeSendDevice) || errors.Is(err, ErrNativeOutboundSuppressed) || errors.Is(err, ErrNativeOutboundUnsealed) || tooLarge(err) || Refused(err)
+}
+
+// WillRetry reports that the worker tries a stored delivery again by itself. cause is what the
+// caller's own attempt got.
+func WillRetry(status mailbox.OutboundStatus, cause error) bool {
+	return (status.State == "queued" || status.State == "retryable") && !endsDelivery(cause)
+}
+
+// Recover attempts only due, definitely unsent work. A primary must be accepted
+// before follow-ons; ambiguous/crashed attempts never authorize an automatic retry.
 func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error {
 	box, key, err := s.openStorage(mailboxID)
 	if err != nil {
@@ -1105,7 +1120,7 @@ func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id str
 			primaryAccepted = result.Accepted
 		}
 		if submitErr != nil {
-			if errors.Is(submitErr, ErrNativeOutboundStale) || errors.Is(submitErr, ErrNativeProvisioning) || errors.Is(submitErr, state.ErrNativeSendDevice) || errors.Is(submitErr, ErrNativeOutboundSuppressed) || tooLarge(submitErr) || Refused(submitErr) {
+			if endsDelivery(submitErr) {
 				if quarantineErr := s.Quarantine(ctx, mailboxID, id, status.Sequence); quarantineErr != nil {
 					return refused, quarantineErr
 				}

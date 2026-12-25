@@ -40,6 +40,81 @@ func lookup1(t *testing.T, g *Gate) Org {
 	return o
 }
 
+// Who is let in, by the last known state: nobody but an active org's members; only an
+// export-only session while its deletion is scheduled, or while it is suspended and
+// KyIdentity allows the export.
+func TestOrgServeAndExport(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name          string
+		o             Org
+		serve, export error
+	}{
+		{"unknown", Org{Export: true}, ErrNotServed, ErrNotServed},
+		{"active", Org{Known: true, Status: "active", Enabled: true, Export: true}, nil, ErrNotServed},
+		{"app off", Org{Known: true, Status: "active", Export: true}, ErrOnHold, ErrNotServed},
+		{"suspended", Org{Known: true, Status: "suspended", Enabled: true}, ErrOnHold, ErrNotServed},
+		{"suspended, export", Org{Known: true, Status: "suspended", Enabled: true, Export: true}, ErrOnHold, nil},
+		{"suspended, export, app off", Org{Known: true, Status: "suspended", Export: true}, ErrOnHold, ErrNotServed},
+		{"scheduled", Org{Known: true, Status: "deletion_scheduled", Enabled: true}, ErrOnHold, nil},
+		{"scheduled, app off", Org{Known: true, Status: "deletion_scheduled", Export: true}, ErrOnHold, ErrNotServed},
+		{"scheduled, export", Org{Known: true, Status: "deletion_scheduled", Enabled: true, Export: true}, ErrOnHold, nil},
+		{"deleted", Org{Known: true, Status: "deleted", Enabled: true, Export: true}, ErrNotServed, ErrNotServed},
+	} {
+		for _, stale := range []bool{false, true} {
+			o, serve, export := tc.o, tc.serve, tc.export
+			o.PolledAt = now
+			if stale { // what is known against it still holds
+				o.PolledAt = now.Add(-StaleAfter - time.Minute)
+				if serve == nil {
+					serve = ErrStale
+				}
+				if export == nil {
+					export = ErrStale
+				}
+			}
+			if got := o.ServeErr(now); got != serve {
+				t.Errorf("%s, stale %v: serve %v, want %v", tc.name, stale, got, serve)
+			}
+			if got := o.ExportErr(now); got != export {
+				t.Errorf("%s, stale %v: export %v, want %v", tc.name, stale, got, export)
+			}
+		}
+	}
+	if !errors.Is(ErrOnHold, ErrNotServed) || errors.Is(ErrOnHold, ErrStale) {
+		t.Error("ErrOnHold must be ErrNotServed and not ErrStale")
+	}
+}
+
+// The export permission belongs to the revision that brought it: taken back by the next
+// answer, and by a write of a replica that does not know it.
+func TestExportPermissionFollowsTheRevision(t *testing.T) {
+	ctx, g := context.Background(), openCache(t)
+	set := func(rev int64, export bool) {
+		t.Helper()
+		if err := ApplyOrg(ctx, g.DB, suitedir.Org{ID: orgOne, Status: "suspended", Revision: rev, Enabled: true, Export: suitedir.OptIn(export)}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if got := lookup1(t, g).Export; got != export {
+			t.Fatalf("revision %d: export %v, want %v", rev, got, export)
+		}
+	}
+	set(0, true) // the lowest revision a row can have
+	set(1, false)
+	set(2, true)
+	set(2, false) // the same revision listed again
+	set(3, true)
+	if cursor, err := OrgCursor(ctx, g.DB); err != nil || cursor != 2 {
+		t.Fatalf("cursor %d (%v), want no full replay", cursor, err)
+	}
+	if _, err := g.DB.ExecContext(ctx, `UPDATE orgs SET revision = 4 WHERE id = ?`, orgOne); err != nil {
+		t.Fatal(err)
+	}
+	if lookup1(t, g).Export {
+		t.Fatal("an older replica's write kept the permission")
+	}
+}
+
 // The revision fence, deleted as terminal, the stale bound at its edges, the staff
 // exemption and the nil gate.
 func TestOrgCache(t *testing.T) {
@@ -228,8 +303,11 @@ func TestMemberSendCacheUpgrade(t *testing.T) {
 	if got := lookup1(t, g).MemberSendCeiling(); got != (config.SendQuota{MessagesPerHour: 20, RecipientsPerDay: 100}) {
 		t.Fatalf("old cache JSON granted send capacity: %+v", got)
 	}
+	if lookup1(t, g).Export {
+		t.Fatal("a row from before the column allows the export")
+	}
 	if err := ApplyOrg(ctx, db, suitedir.Org{ID: orgOne, Status: suitedir.OrgActive, Revision: 5, Enabled: true,
-		MemberSendPerHour: 60, MemberRecipientsPerDay: 1000}, now); err != nil {
+		MemberSendPerHour: 60, MemberRecipientsPerDay: 1000, Export: true}, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := MarkPolled(ctx, db, now); err != nil {
@@ -237,6 +315,9 @@ func TestMemberSendCacheUpgrade(t *testing.T) {
 	}
 	if got := lookup1(t, g).MemberSendCeiling(); got != (config.SendQuota{MessagesPerHour: 60, RecipientsPerDay: 1000}) {
 		t.Fatalf("snapshot did not populate existing org: %+v", got)
+	}
+	if !lookup1(t, g).Export {
+		t.Fatal("the replay did not store the export permission")
 	}
 	if cursor, err := OrgCursor(ctx, db); err != nil || cursor != 9 {
 		t.Fatalf("later poll cursor = %d, %v; want incremental replay", cursor, err)
