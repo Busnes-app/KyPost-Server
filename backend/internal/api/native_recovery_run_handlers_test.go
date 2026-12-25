@@ -509,7 +509,13 @@ func TestRecoveryRunErasureOlderThanTheEvidence(t *testing.T) {
 		t.Fatalf("the repair wrote %+v %v", d, err)
 	}
 	id := c.user("member-a2").ID
-	directoryStatus(t, postDirectory(t, c.srv, testSyncKey, "user.erased", "ev-erased-late", 50, orgUser("member-a2", orgA, false)))
+	erase := func() *httptest.ResponseRecorder {
+		return postDirectory(t, c.srv, testSyncKey, "user.erased", "ev-erased-late", 50, orgUser("member-a2", orgA, false))
+	}
+	// It waits until staff have said who else has access to the person's shared mailbox.
+	c.want(erase(), http.StatusServiceUnavailable, "retry later")
+	c.want(c.staffCall(c.staff, http.MethodPost, "/api/admin/mailboxes/"+c.other.extra+"/members", `{"members":[]}`, orgA), http.StatusOK)
+	directoryStatus(t, erase())
 	if after, _, err := c.srv.ssoLifecycle.Directory(c.kid.issuer, "member-a2"); err != nil || after.Revision != d.Revision || after.Active {
 		t.Fatalf("the older number moved the directory: %+v %v", after, err)
 	}

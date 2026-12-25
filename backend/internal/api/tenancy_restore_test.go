@@ -120,6 +120,10 @@ func TestRestoreReleaseWaitsForKyIdentity(t *testing.T) {
 	idp.erased = []erasedSubject{{Sub: "member-b", OrgID: orgB, Revision: 1}}
 	idp.mu.Unlock()
 	idp.set(0, listed(orgA, suitedir.OrgDeleted, 5), listed(orgB, suitedir.OrgActive, 6))
+	// Staff confirmed that nobody but the erased member had access to their other mailbox.
+	if err := tenancy.SetMailboxMembers(ctx, px.db, px.b.extra, nil); err != nil {
+		t.Fatal(err)
+	}
 	if err := srv.restoreReads(ctx, epoch, time.Now()); err != nil {
 		t.Fatal(err)
 	}

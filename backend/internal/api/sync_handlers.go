@@ -395,6 +395,9 @@ func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, setti
 	}
 	status, err := s.ssoLifecycle.ApplyDirectoryUserHeld(r.Context(), settings.IssuerURL, event, u, sso.EventDigest(event.Type, body), func(ctx context.Context) (bool, error) {
 		fence, err := s.applyDirectoryUserContext(ctx, settings.IssuerURL, u, paused)
+		if err == nil && event.Type == "user.deleted" {
+			err = s.markDirectoryDeleted(settings.IssuerURL, u.ID)
+		}
 		if err != nil || event.Type != "user.mfa_reset" {
 			return fence, err
 		}
@@ -699,6 +702,22 @@ func (s *Server) provisionDirectoryUser(ctx context.Context, issuer string, u ss
 	}
 	if err := s.bindNewAccount(ctx, created); err != nil {
 		return fmt.Errorf("failed to bind the account's org: %w", err)
+	}
+	return nil
+}
+
+// markDirectoryDeleted records on the account that user.deleted closed it, before the ledger
+// decides about the person's shared mailboxes in the same event.
+func (s *Server) markDirectoryDeleted(issuer, subject string) error {
+	u, err := s.users.GetBySSOSubIssuer(issuer, subject)
+	if errors.Is(err, users.ErrNotFound) {
+		return nil
+	}
+	if err == nil && !u.DirectoryDeleted {
+		_, err = s.users.SetDirectoryDeleted(u.ID)
+	}
+	if err != nil {
+		return errors.New("failed to record the deletion")
 	}
 	return nil
 }

@@ -154,10 +154,16 @@ func (s *Server) restoreReads(ctx context.Context, epoch string, now time.Time) 
 	if err != nil {
 		return err
 	}
+	var waits error
 	for _, e := range erased {
-		if err := s.beginPurge(ctx, tenancy.PurgeScope{Org: e.OrgID, Subject: e.Sub}, now); err != nil {
+		if err := s.beginPurge(ctx, tenancy.PurgeScope{Org: e.OrgID, Subject: e.Sub}, now); errors.Is(err, errMembersUnconfirmed) {
+			waits = &erasedPurgeError{revision: e.Revision, err: err} // go on: name every such mailbox at once
+		} else if err != nil {
 			return &erasedPurgeError{revision: e.Revision, err: err}
 		}
+	}
+	if waits != nil {
+		return waits
 	}
 	return tenancy.RecordRestoreRead(ctx, s.tenancy, epoch, now)
 }

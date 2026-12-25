@@ -298,7 +298,9 @@ func (s *Server) setNativeMailboxState(w http.ResponseWriter, r *http.Request, a
 // Incoming encryption keeps one journal per user and covers the primary
 // mailbox only, so it and an active extra mailbox are mutually exclusive: an
 // extra mailbox's mail would otherwise stay plaintext while the user believes
-// it is encrypted. Disabling every extra mailbox lifts the rule. Both sides
+// it is encrypted. Where mail is sealed on arrival anyway, both are fine: an owner who has
+// the setting on can get a mailbox that passes to them, and cannot turn it off. Disabling
+// every extra mailbox lifts the rule. Both sides
 // decide under the owner's settings file lock, the one EncryptIncoming is
 // written under; lock order is settings, then domains, then directory. The
 // poller refuses to poll past the rule as a backstop.
@@ -307,8 +309,7 @@ var (
 	errIncomingEncryptionExtraMailbox = errors.New("incoming encryption covers only your primary mailbox, so it cannot be turned on while you have an active additional mailbox; an administrator can disable your additional mailboxes, and they must stay disabled while encryption is on")
 )
 
-// extraMailboxOwner returns the owning user ID, fixed for a mailbox's life;
-// "" for an unknown id, which is left to the ledger's 404.
+// extraMailboxOwner returns the ID of the user who owns the mailbox now; "" for an unknown id, which is left to the ledger's 404.
 func (s *Server) extraMailboxOwner(id string) (string, error) {
 	a, _, err := s.ssoLifecycle.NativeMailboxAssignment(id)
 	return a.UserID(), err
@@ -338,7 +339,7 @@ func (s *Server) refuseExtraBesideIncomingEncryption(u users.User) error {
 	if err != nil {
 		return err
 	}
-	if settings.EncryptIncoming || u.IncomingEncryptionPending {
+	if (settings.EncryptIncoming || u.IncomingEncryptionPending) && !s.sealedOnArrival(u) {
 		return errExtraMailboxIncomingEncryption
 	}
 	return nil

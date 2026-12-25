@@ -487,6 +487,10 @@ After a restore KyIdentity usually shows this server's connection as `failing`. 
 all the same: it uses evidence version 2. Version 1, for self-hosted servers with up to 256
 people, is refused by KyIdentity until the connection works again.
 
+**Hosted: confirm the members of the shared mailboxes before the release**
+([how](OPERATIONS.md#access-that-the-report-lists)). The mailbox of an owner who was deleted since
+the backup passes only to somebody on a confirmed list, before or after the repair.
+
 1. **Challenge.** `POST /api/admin/native-recovery/challenge` with `{systemId, keyFingerprint}`,
    self-hosted also `authSecret`: the ID of this server's connection at KyIdentity, and the
    [fingerprint of the pairing secret](NATIVE_RESTORE_AUTHORITY.md#protected-consumer-procedure).

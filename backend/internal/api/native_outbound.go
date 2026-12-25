@@ -287,7 +287,7 @@ func outboundJob(w http.ResponseWriter, ac AuthContext, u users.User, from strin
 		}
 		deliveries[i].Raw = raw
 	}
-	job := mailbox.OutboundJob{From: from, Deliveries: deliveries, Sent: sent, DeviceID: ac.DeviceID, DeviceWitness: ac.DeviceWitness, NativeSendEpoch: ac.NativeSendEpoch, PGPRevision: u.PGPRevision, RequiresEnrollment: enrollment, ExpiresAt: expiresAt}
+	job := mailbox.OutboundJob{From: from, Deliveries: deliveries, Sent: sent, DeviceID: ac.DeviceID, DeviceWitness: ac.DeviceWitness, NativeSendEpoch: ac.NativeSendEpoch, PGPRevision: u.PGPRevision, Account: u.ID, RequiresEnrollment: enrollment, ExpiresAt: expiresAt}
 	if generation != nil {
 		job.MaterialGeneration = *generation
 	} else if u.PGPKeyring != nil && !enrollment {

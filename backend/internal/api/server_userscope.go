@@ -592,6 +592,7 @@ type serverMailEntry struct {
 	client    imapadapter.Client
 	updatedAt string
 	native    bool
+	userID    string // native: who the client admits; an extra mailbox can pass on
 }
 
 // configuredMailboxClientContext returns a cached IMAP client for the user, rebuilt whenever

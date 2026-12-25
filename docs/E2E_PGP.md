@@ -460,7 +460,9 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   and the backlog is re-granted. Current members can list and fetch only the ciphertext
   the seal recorded for them; removal stops server access on the next request but does not
   revoke copies they already have. Earlier mail, keyless copies and sender-encrypted mail
-  left unchanged by the seal have no grant. Still to come: the client-side backlog grant
+  left unchanged by the seal have no grant. When the owner is deleted or erased, the mailbox passes
+  to a member; the former owner is a member from then on, and mail encrypted to them alone
+  stays in place, unreadable for the others. Still to come: the client-side backlog grant
   and "re-encrypt for current members", and the backlog sweep fanning out
   ([design](superpowers/specs/2026-11-29-shared-mailbox-fanout-design.md)).
 - **Too large to encrypt.** OpenPGP armor grows a message by about a third, so a

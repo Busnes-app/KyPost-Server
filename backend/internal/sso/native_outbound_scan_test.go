@@ -88,6 +88,13 @@ func TestNativeOutboundSafetyAdmissionAndRecovery(t *testing.T) {
 				}
 				return
 			}
+			// Another account's job, queued before the mailbox passed on, isn't scanned and is no
+			// strike against its new owner.
+			another := job
+			another.Account = "the former owner"
+			if err := sender.CheckSafety(ctx, u.ID, id, another); !errors.Is(err, ErrNativeOutboundStale) || scans.Load() != 0 {
+				t.Fatalf("another account's job: %v scans=%d", err, scans.Load())
+			}
 			result, err := sender.Send(ctx, u.ID, id, job)
 			switch mode {
 			case "clean":

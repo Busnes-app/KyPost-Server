@@ -17,6 +17,7 @@ import { openNewMeeting } from "../lib/meetingLink";
 import { ChatButton } from "../components/ChatButton";
 import { isFlaggedPhishing } from "../lib/phishing";
 import { decryptMessage, verifySignedMessage } from "../lib/pgpClient";
+import { NoMessageKeyError } from "../lib/pgpEngine";
 import { getPGPMessagePayload } from "../api/pgp";
 import { listContacts } from "../api/contacts";
 import { privateContacts } from "../lib/contactBook";
@@ -64,6 +65,7 @@ import {
   READING_PANE_QUERY
 } from "./read/types";
 import type { InboxDeltaResponse } from "./read/inboxDelta";
+import { NO_ACCESS } from "./read/encryption";
 import { SaveToDrive } from "./read/SaveToDrive";
 import { OfficeActions } from "./read/OfficeActions";
 import { loadDriveStatus, officeViewable, type DriveStatus } from "../api/kydrive";
@@ -363,7 +365,10 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
             signed: false,
             verified: false,
             signerFingerprint: "",
-            error: toErrorMessage(e, "could not decrypt this message"),
+            // A mailbox beside the primary can have had another owner before.
+            ...(boxName && boxName.kind !== "primary" && e instanceof NoMessageKeyError
+              ? { error: "", noAccess: true }
+              : { error: toErrorMessage(e, "could not decrypt this message") }),
             bodyFromVerifiedPart: false,
             signerConflict: false
           }
@@ -2393,11 +2398,13 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                       <MessageProtectionDetails key={selected.messageId} protection={local.protection} headers={local.protectedHeaders} />
                     ) : null}
                     {selected.pgpEncrypted && (!local?.protection || decryptFailed) ? (
-                      <span className="ky-status" data-ky-status={decryptingNow ? undefined : decryptFailed ? "danger" : "success"}>
+                      <span className="ky-status" data-ky-status={decryptingNow || local?.noAccess ? undefined : decryptFailed ? "danger" : "success"}>
                         {decryptingNow
                           ? "PGP: decrypting…"
                           : decryptFailed
                             ? "PGP: could not decrypt"
+                            : local?.noAccess
+                            ? NO_ACCESS
                             : "PGP: encrypted"}
                       </span>
                     ) : null}
@@ -2408,7 +2415,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                       nothing. A signed-only message has no such gate — its
                       content was readable all along.
                     */}
-                    {selected.pgpEncrypted && (decryptFailed || decryptingNow) ? null : (
+                    {selected.pgpEncrypted && (decryptFailed || decryptingNow || local?.noAccess) ? null : (
                       <SignatureBadge email={selected} local={local} checking={verifyingNow} />
                     )}
                     {local?.error ? (

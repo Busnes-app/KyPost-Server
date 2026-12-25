@@ -131,6 +131,9 @@ func (s *LifecycleStore) SetNativeMailboxState(ctx context.Context, stateRoot, m
 	if err != nil {
 		return NativeMailbox{}, err
 	}
+	if active { // while it was off, nobody may have known whether it is kept for its members
+		s.passOnNow(ctx, mailboxID)
+	}
 	return s.nativeMailboxListing(mailboxID, pending)
 }
 
