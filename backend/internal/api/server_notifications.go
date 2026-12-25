@@ -765,8 +765,16 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 		}
 	}
 
-	if u.Paused { // before the token is used up: it pairs once the app is on again
+	// Before the token is used up: it pairs once the app is on, or the organisation active, again.
+	switch temporary, standing := s.accountStanding(u, false, s.orgServe(r.Context(), u.OrgID), nil); {
+	case errors.Is(standing, errPaused):
 		writeNativeError(w, http.StatusForbidden, "org_not_active")
+		return
+	case temporary:
+		writeUnavailable(w)
+		return
+	case standing != nil:
+		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
 		return
 	}
 

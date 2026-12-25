@@ -84,6 +84,9 @@ func (s *Server) handleMailBody(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.stillServed(w, r) {
+		return
+	}
 	answer := map[string]any{
 		"body":     content.Body,
 		"bodyMode": content.BodyMode,

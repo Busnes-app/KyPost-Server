@@ -21,7 +21,7 @@ Auth:
 - `GET /api/auth/captcha-config`
 - `GET /api/auth/pow-challenge` (`CAPTCHA_PROVIDER=pow` only)
 - `GET /api/auth/csrf`
-- `GET /api/auth/me` (includes `hasPassword`, false for an SSO-only account, and `encryptionSetup` `{required, offered, hasKey, hasRecovery, incomingEnabled, keyPolicy, incomingPolicy}`; see [first sign-in setup](E2E_PGP.md#first-sign-in-setup); a hosted (multi-tenant) export-only session adds `exportOnly: true` and reaches only the export routes; a cookie session adds `sessionMark`, which names that sign-in without being a credential: the same for its whole life, different for every sign-in)
+- `GET /api/auth/me` (includes `hasPassword`, false for an SSO-only account, and `encryptionSetup` `{required, offered, hasKey, hasRecovery, incomingEnabled, keyPolicy, incomingPolicy}`; see [first sign-in setup](E2E_PGP.md#first-sign-in-setup); a hosted (multi-tenant) export-only session adds `exportOnly: true` and reaches only the export routes; a cookie session adds `sessionMark`, which names that sign-in without being a credential: the same for its whole life, different for every sign-in; while the organisation is not active or the app is turned off it answers `403` `org_not_active` with that session's `userId` and `sessionMark`, and `export: true` when its people may sign in to download their data)
 - `POST /api/auth/logout` (optional `X-KyPost-Session: <sessionMark>`: ends only the named session; another session answers `409 {"error","sessionChanged":true}` and ends nothing; a browser with no session gets `401` from the route, which the web client confirms with `GET /api/auth/me` before treating it as signed out)
 - `GET|POST /api/auth/password` (read a private password-change snapshot, then atomically commit credential and optional PGP rewrap; forced resets preserve the previous sealed key for recovery)
 - `POST /api/auth/step-up` (body `{authSecret, code}`: re-confirms the account credential, and a second factor when one is enrolled, before the Security page renders; it ends with a password change, a revocation of the account's sign-in, or a second factor turned on in another session; `503` when the confirmation can't be checked or kept; a session signed in through KySignOn confirms with KySignOn instead, see below)
@@ -105,7 +105,7 @@ Runtime:
 - `GET /api/setup` (reports whether the initial admin setup completed)
 - `GET /api/server/version` (the running version and whether a newer release exists)
 - `GET /api/ollama/version` (the classifier runtime's version)
-- `GET /pickup/{id}?t=<token>` (single-use mobile pickup link), plus `POST /pickup/{id}/open` and `POST /pickup/{id}/blob` for a client-sealed pickup
+- `GET /pickup/{id}?t=<token>` (single-use mobile pickup link), plus `POST /pickup/{id}/open` and `POST /pickup/{id}/blob` for a client-sealed pickup; all answer `503` and leave the link unused while its sender's organisation is not active or the app is turned off for the sender
 
 Config and data:
 
@@ -238,7 +238,7 @@ PGP:
 PGP key discovery and device enrollment:
 
 - `GET|PUT /api/pgp/incoming` — caller-only incoming-encryption preference; PUT requires fresh account confirmation and enabling requires backup acknowledgment and current `expectedRevision`. Under a Required incoming policy, disabling is `409 {"code":"incoming_encryption_required"}`, as it is for a native account with a usable key, whose mail is sealed at import (GET reports `enabled: true, atImport: true`).
-- Encryption setup: while an account owes [first sign-in setup](E2E_PGP.md#first-sign-in-setup), mailbox routes and `/mcp` answer `403 {"error":"encryption_setup_required","message":…}` to its devices and agent tokens and to browser sessions signed in while it was owed. Native clients tell the user to finish setup on the web and stop syncing until a request succeeds.
+- Encryption setup: while an account owes [first sign-in setup](E2E_PGP.md#first-sign-in-setup), mailbox routes and `/mcp` answer `403 {"error":"encryption_setup_required","message":…}` to its devices and agent tokens and to browser sessions signed in while it was owed. A session limited to the export is not held: it can't finish setup and downloads only what is stored already. Native clients tell the user to finish setup on the web and stop syncing until a request succeeds.
 - `GET|PUT /api/pgp/discovery/settings`
 - `GET /api/pgp/discovery/suppressions` and `DELETE /api/pgp/discovery/suppressions/{email}`
 - `POST /api/pgp/discovery/suppress-contact`
