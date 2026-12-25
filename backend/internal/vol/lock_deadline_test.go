@@ -67,3 +67,31 @@ func TestLockHonorsSharedDeadlineAndReleasesAfterExpiry(t *testing.T) {
 		t.Fatalf("cancelled Lock err = %v, want context.Canceled", err)
 	}
 }
+
+// A caller that sets no limit doesn't wait for ever either, and changes nothing when it gives up.
+func TestFileLockWaitIsBounded(t *testing.T) {
+	old := fileLockWait
+	fileLockWait = 100 * time.Millisecond
+	t.Cleanup(func() { fileLockWait = old })
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for name, mode := range map[string]LockMode{"exclusive": Exclusive, "gated": Gated, "shared": Shared, "existing": ExclusiveExisting} {
+		release, err := fsutil.LockFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if _, _, err := Lock(context.Background(), path, FenceSSOLifecycle, mode); !errors.Is(err, ErrLockWait) || time.Since(start) > 5*time.Second {
+			t.Errorf("%s: %v after %v", name, err, time.Since(start))
+		}
+		release()
+		ctx, release, err := Lock(context.Background(), path, FenceSSOLifecycle, mode)
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		time.Sleep(2 * fileLockWait)
+		if ctx.Err() != nil { // the limit is for the wait, not for the work
+			t.Errorf("%s: the holder's context ended: %v", name, ctx.Err())
+		}
+		release()
+	}
+}

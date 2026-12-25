@@ -555,6 +555,34 @@ func Remove(path string) error {
 	return tx.Commit()
 }
 
+// DirsUnder lists the directories directly under dir whose name starts with prefix and
+// that hold a catalogued database, pending ones included.
+func DirsUnder(ctx context.Context, dir, prefix string) ([]string, error) {
+	cat, err := root(ctx)
+	if err != nil {
+		return nil, err
+	}
+	_, rel, err := SchemaName(filepath.Join(dir, "x.db"))
+	if err != nil {
+		return nil, err
+	}
+	base := strings.TrimSuffix(rel, "x.db")
+	rows, err := cat.QueryContext(ctx, `SELECT DISTINCT split_part(substr(path, length(?)+1), '/', 1) FROM kypost_catalog.stores WHERE left(path, length(?))=? AND kind<>?`, base, base+prefix, base+prefix, purgedKind)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out = append(out, name)
+	}
+	return out, rows.Err()
+}
+
 // Begin starts a transaction on the catalog pool, under its writer lock: for work that
 // spans schemas (publishing a prepared mailbox, migration, restore).
 func Begin(ctx context.Context) (*sql.Tx, error) {

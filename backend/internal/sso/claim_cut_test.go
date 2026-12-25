@@ -54,8 +54,9 @@ func TestClaimWithoutAnAnswerIsStillSent(t *testing.T) {
 			sends = 0
 			before := cut()
 			next = commits
+			var result NativeOutboundResult
 			if how == "send" {
-				_, err = sender.Send(t.Context(), u.ID, id, job)
+				result, err = sender.Send(t.Context(), u.ID, id, job)
 			} else {
 				_, err = sender.Submit(t.Context(), u.ID, id, 0)
 			}
@@ -73,6 +74,9 @@ func TestClaimWithoutAnAnswerIsStillSent(t *testing.T) {
 			case state == "accepted" && sends == 1:
 			case state == "queued" && statuses[0].Attempts == 0 && sends == 0 && err != nil:
 				gaveBack = true
+				if result.NotStored || !WillRetry(statuses[0], err) {
+					t.Errorf("%s, %d commits: the sender hears that it isn't kept", how, commits)
+				}
 			default:
 				t.Errorf("%s, %d commits: %s and sent %d times (%v)", how, commits, state, sends, err)
 			}

@@ -386,12 +386,14 @@ func (s *Store) insertMessageShared(ctx context.Context, tx pgx.Tx, m newMessage
 
 // committing marks p's object as the orphan sweep's to judge from here on:
 // the commit's outcome may be unknown even on error (commitBody).
-func committing(p *pendingBody) error {
-	if p == nil {
-		return nil
+func committing(bodies ...*pendingBody) error {
+	named := false
+	for _, p := range bodies {
+		if p != nil {
+			p.committing, named = true, true
+		}
 	}
-	p.committing = true
-	if bodyCommitHook != nil {
+	if named && bodyCommitHook != nil {
 		return bodyCommitHook()
 	}
 	return nil

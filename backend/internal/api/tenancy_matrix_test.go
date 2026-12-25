@@ -125,9 +125,9 @@ var crossOrgNotBound = map[string]string{
 	"PUT /api/pgp/identity/envelope/{slot}":              "slot is a fixed slot name in the caller's own key envelope, not an object ID",
 	"GET /api/pgp/identity/envelope/{slot}":              "slot is a fixed slot name in the caller's own key envelope, not an object ID",
 	"DELETE /api/pgp/identity/envelope/{slot}":           "slot is a fixed slot name in the caller's own key envelope, not an object ID",
-	"GET /pickup/{id}":                                   "a signed public pickup link anyone holding it may open, by design; no session and no org (PR 5 answers a suspended owner's link as expired)",
-	"POST /pickup/{id}/open":                             "a signed public pickup link anyone holding it may open, by design; no session and no org (PR 5 answers a suspended owner's link as expired)",
-	"POST /pickup/{id}/blob":                             "a signed public pickup link anyone holding it may open, by design; no session and no org (PR 5 answers a suspended owner's link as expired)",
+	"GET /pickup/{id}":                                   "a signed public pickup link anyone holding it may open, by design; no session and no org (it waits, unused, while its owner's organisation is on hold: TestLinksOfAnOrgOnHold)",
+	"POST /pickup/{id}/open":                             "a signed public pickup link anyone holding it may open, by design; no session and no org (it waits, unused, while its owner's organisation is on hold: TestLinksOfAnOrgOnHold)",
+	"POST /pickup/{id}/blob":                             "a signed public pickup link anyone holding it may open, by design; no session and no org (it waits, unused, while its owner's organisation is on hold: TestLinksOfAnOrgOnHold)",
 }
 
 // orgMember is one fixture account.

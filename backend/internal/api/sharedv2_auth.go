@@ -124,7 +124,7 @@ func (s *Server) readAuthSnapshotShared(ctx context.Context, token string, wantM
 		var b2 pgx.Batch
 		b2.Queue(`SELECT data FROM kypost_state.sessions
  WHERE token_hash = $1 AND user_id = $2 AND expires_at > floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint`, tokenHash, userID)
-		b2.Queue(`SELECT a.id, a.username, a.issuer, a.subject, a.record, a.credential_generation, o.status, o.enabled, `+tenancy.PolledAtSQL("kypost_tenancy.")+`,
+		b2.Queue(`SELECT a.id, a.username, a.issuer, a.subject, a.record, a.credential_generation, o.status, o.enabled, o.export_revision = o.revision, `+tenancy.PolledAtSQL("kypost_tenancy.")+`,
  o.revision, o.external_send_revision, o.external_send, o.external_send_since, CAST(extract(epoch FROM clock_timestamp()) AS bigint),
  (SELECT sc.subscriber_id FROM kypost_user_state.scopes AS sc WHERE sc.org_id = $2 AND sc.scope_id = a.id)
  FROM kypost_volumes.accounts AS a
@@ -156,8 +156,9 @@ func (s *Server) readAuthSnapshotShared(ctx context.Context, token string, wantM
 		var record []byte
 		var generation int64
 		var orgEnabled, orgPolled, orgRevision, sendRevision, sendSince sql.NullInt64
+		var orgExport sql.NullBool
 		var dbNow int64
-		switch err := br2.QueryRow().Scan(&id, &name, &issuer, &subject, &record, &generation, &orgStatus, &orgEnabled, &orgPolled, &orgRevision, &sendRevision, &sendState, &sendSince, &dbNow, &subID); {
+		switch err := br2.QueryRow().Scan(&id, &name, &issuer, &subject, &record, &generation, &orgStatus, &orgEnabled, &orgExport, &orgPolled, &orgRevision, &sendRevision, &sendState, &sendSince, &dbNow, &subID); {
 		case errors.Is(err, pgx.ErrNoRows):
 			snap.userErr = users.ErrNotFound
 		case err != nil:
@@ -173,7 +174,7 @@ func (s *Server) readAuthSnapshotShared(ctx context.Context, token string, wantM
 				snap.userFound, snap.user = true, u
 			}
 			if orgStatus.Valid {
-				snap.org = tenancy.Org{Known: true, Status: orgStatus.String, Enabled: orgEnabled.Int64 == 1, PolledAt: time.Unix(orgPolled.Int64, 0)}
+				snap.org = tenancy.Org{Known: true, Status: orgStatus.String, Enabled: orgEnabled.Int64 == 1, Export: orgExport.Bool, PolledAt: time.Unix(orgPolled.Int64, 0)}
 				snap.org.SetExternal(orgRevision.Int64, sendRevision.Int64, sendState.String, sendSince.Int64)
 			}
 		}

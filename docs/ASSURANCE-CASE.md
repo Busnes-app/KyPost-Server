@@ -91,7 +91,7 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    in `/kypost/private`, separate from the data they protect.
 4a. **Hosted KyPost → object storage.** `backend/internal/vol/object.go` validates cell and
     prefix scope and never deletes a version. Removing a current object leaves a marker over
-    retained ciphertext. The bucket's [35-day lifecycle and scoped credentials](STORAGE-AND-RECOVERY.md#hosted-object-retention)
+    retained ciphertext. The bucket's [lifecycle rule and scoped credentials](STORAGE-AND-RECOVERY.md#hosted-object-retention)
     enforce retention and eventual erasure. The app cannot prove the provider applied either
     policy; the purge status records a deadline, not a deletion receipt.
 5. **KyPost → AI agents.** `/mcp` accepts only a bearer agent token and refuses any request that

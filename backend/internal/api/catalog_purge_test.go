@@ -75,7 +75,7 @@ func TestTablePurgeFinalCheckRequiresDirectoryTombstones(t *testing.T) {
 	px.purgeOrgA(t, 0)
 	px.assertPurged(t)
 	snap := tenancy.PurgeSnapshot{Users: []string{px.a.ID}, Mailboxes: []string{px.a.ID, px.a.extra}}
-	gone := func(string) (bool, error) { return true, nil }
+	gone := func(string) bool { return true }
 	left, err := s.purgeLeft(context.Background(), snap, gone)
 	if err != nil || left["schemas"] != 0 {
 		t.Fatal("completed purge lacks markers", left, err)

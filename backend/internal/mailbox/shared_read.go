@@ -116,5 +116,13 @@ func (s *Store) RawShared(ctx context.Context, member, folder string, id int64) 
 	if err != nil {
 		return nil, err
 	}
-	return s.body(ctx, tx, id, raw, copyReadLimit(s.limits.MessageBytes, copyID))
+	b := storedBody{id: id, raw: raw}
+	if s.objects != nil && len(raw) == 0 {
+		// Which object in the same snapshot as the grant; its bytes after the transaction.
+		if b, err = bodyObject(ctx, tx, id); err != nil {
+			return nil, err
+		}
+	}
+	_ = tx.Rollback()
+	return s.resolve(ctx, b, copyReadLimit(s.limits.MessageBytes, copyID))
 }

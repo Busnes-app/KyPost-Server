@@ -175,6 +175,9 @@ func (s *Server) serveSharedMailbox(w http.ResponseWriter, r *http.Request, a ss
 			writeSharedMailboxReadError(w, err)
 			return
 		}
+		if !s.stillServed(w, r) {
+			return
+		}
 		payload, err := pgpmail.ExtractPGPMIMEEncryptedPayload(raw)
 		if err != nil {
 			http.Error(w, "message not found", http.StatusNotFound)

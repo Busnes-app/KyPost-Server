@@ -59,6 +59,10 @@ func (c *Client) PrepareIncoming(ctx context.Context, uid int, _ bool) (imapadap
 	if uid <= 0 {
 		return imapadapter.IncomingSource{}, errors.New("invalid incoming UID")
 	}
+	ctx, err := c.store.readFirst(ctx, int64(uid))
+	if err != nil {
+		return imapadapter.IncomingSource{}, err
+	}
 	if c.store.shared != nil {
 		return c.prepareIncomingShared(ctx, uid)
 	}
@@ -137,8 +141,16 @@ func (c *Client) ReplaceIncoming(ctx context.Context, source imapadapter.Incomin
 	if err != nil || !parsed.Content.PGPEncrypted {
 		return 0, errors.New("incoming replacement is not readable PGP/MIME ciphertext; original preserved")
 	}
+	if ctx, err = c.store.readFirst(ctx, int64(source.UID)); err != nil {
+		return 0, err
+	}
+	stored, pending, err := c.store.stash(ctx, encrypted, false)
+	if err != nil {
+		return 0, err
+	}
+	defer c.store.release(ctx, pending)
 	if c.store.shared != nil {
-		return c.replaceIncomingShared(ctx, source, marker, encrypted, headers)
+		return c.replaceIncomingShared(ctx, source, marker, encrypted, headers, stored, pending)
 	}
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -193,11 +205,6 @@ func (c *Client) ReplaceIncoming(ctx context.Context, source imapadapter.Incomin
 	}
 	// Copy current flags/date, not the stale prepare snapshot. SQL retains labels
 	// verbatim; native metadata has no plaintext body index to copy.
-	stored, pending, err := c.store.stash(ctx, encrypted, false)
-	if err != nil {
-		return 0, err
-	}
-	defer c.store.release(ctx, pending)
 	var replacement int64
 	if err = tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft,labels,copy_id) SELECT 'INBOX',?,?,?,?,?,?,?,at_utc,seen,starred,draft,labels,copy_id FROM messages WHERE id=? RETURNING id`, stored, hashIncoming(encrypted), headers.Get("From"), headers.Get("Subject"), headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), source.UID).Scan(&replacement); err != nil {
 		return 0, err
@@ -283,6 +290,10 @@ func (c *Client) ApplyIncomingAction(ctx context.Context, source imapadapter.Inc
 		target = "Trash"
 	default:
 		return errors.New("unsupported native incoming action")
+	}
+	ctx, err := c.store.readFirst(ctx, int64(uid))
+	if err != nil {
+		return err
 	}
 	if c.store.shared != nil {
 		return c.applyIncomingActionShared(ctx, source, uid, marker, encrypted, action, target, value)
