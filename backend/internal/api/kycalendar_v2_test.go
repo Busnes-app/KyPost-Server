@@ -191,7 +191,7 @@ func TestCalendarSendQueues(t *testing.T) {
 			t.Errorf("no %q in\n%s", want, raw)
 		}
 	}
-	if strings.Contains(raw, m.MessageID) || strings.Contains(raw, "attachment") || job.Calendar != "outside" || job.ExpiresAt != m.Expires || len(job.Sent) != 0 || !row.Queued {
+	if strings.Contains(raw, m.MessageID) || strings.Contains(raw, "attachment") || job.Calendar != "outside" || job.Account == "" || job.ExpiresAt != m.Expires || len(job.Sent) != 0 || !row.Queued {
 		t.Errorf("%+v\n%s", row, raw)
 	}
 	for range 2 { // with the replay guard and without it

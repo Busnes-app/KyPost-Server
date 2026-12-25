@@ -297,7 +297,7 @@ func (s *Server) calendarQueue(ctx context.Context, u users.User, row state.Cale
 		return "", refuse(http.StatusUnprocessableEntity, "bad_ics", "")
 	}
 	job := mailbox.OutboundJob{From: m.From, Deliveries: []mailbox.OutboundDelivery{{Recipients: recipients, Raw: raw}},
-		NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision, ExpiresAt: m.Expires, Calendar: m.Class}
+		NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision, Account: u.ID, ExpiresAt: m.Expires, Calendar: m.Class}
 	if u.PGPKeyring != nil {
 		job.MaterialGeneration = u.PGPKeyring.MaterialGeneration
 	}
