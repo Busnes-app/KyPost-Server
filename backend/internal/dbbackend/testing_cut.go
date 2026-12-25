@@ -187,5 +187,10 @@ func answerRelay(t testing.TB, lose func(message []byte) *lostAnswer) {
 		}
 	})
 	u.Host = l.Addr().String()
+	// By default a connection sends a statement's text once and then only its name, which lose
+	// can't recognise.
+	q := u.Query()
+	q.Set("default_query_exec_mode", "cache_describe")
+	u.RawQuery = q.Encode()
 	SetURLForTest(t, u.String())
 }
