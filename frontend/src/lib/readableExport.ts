@@ -52,8 +52,8 @@ export function opener(keys: string[], signers: Signers, maxBytes = MAX_OPENED_B
 export type Stop =
   /** With what the mailbox or folder holds at the end, to compare with what was written. */
   | { why: "done"; inMailbox: number }
-  /** The session or its confirmation ended; what was read is saved. */
-  | { why: "confirm" }
+  /** The session, its confirmation or the right to export ended; what was read is saved. */
+  | { why: "ended" }
   | { why: "failed"; message: string }
   | { why: "cancelled" };
 
@@ -90,7 +90,8 @@ export async function runReadableExport(o: RunOptions): Promise<Stop> {
   let files: ZipFile[] = [];
   let size = 0;
   let left: KeptMessage[] = [];
-  const flush = () => {
+  // A file saved because the run stopped must not pass for the end of a complete copy.
+  const flush = (stopped = false) => {
     if (!files.length) return;
     at.files++;
     if (left.length) {
@@ -100,14 +101,14 @@ export async function runReadableExport(o: RunOptions): Promise<Stop> {
     }
     const now = new Date();
     files.sort((a, b) => a.name < b.name ? -1 : 1);
-    o.save(zip(files, now), `mail-${now.toISOString().slice(0, 10)}-${String(at.files).padStart(3, "0")}.zip`);
+    o.save(zip(files, now), `mail-${now.toISOString().slice(0, 10)}-${String(at.files).padStart(3, "0")}${stopped ? "-to-be-continued" : ""}.zip`);
     files = [];
     size = 0;
     left = [];
     o.saved({ ...at, kept: { ...at.kept } });
   };
   const stop = (s: Stop): Stop => {
-    flush();
+    flush(s.why !== "done");
     return s;
   };
 
@@ -119,7 +120,7 @@ export async function runReadableExport(o: RunOptions): Promise<Stop> {
     try {
       const query = new URLSearchParams({ after: String(at.after), limit: String(Math.min(REQUEST_BYTES, o.fileBytes)) });
       const response = await o.get(`${o.url}/messages?${query}`, o.signal);
-      if (response.status === 401 || response.status === 410) return stop({ why: "confirm" });
+      if (response.status === 401 || response.status === 403 || response.status === 410) return stop({ why: "ended" });
       if (response.status === 404) throw new HttpError("The folder or mailbox is no longer there.", 404, null);
       if (response.status === 409) {
         const { busy } = await response.json() as { busy?: "organization" | "server" };

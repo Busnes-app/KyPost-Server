@@ -118,16 +118,17 @@ it("waits its turn while somebody else exports", async () => {
 it("saves what it has when the session or the confirmation ends, when it is stopped and when the server fails", async () => {
   vi.useFakeTimers();
   const first = (after: number, then: () => Response) => after === 0 ? part([{ id: 1, raw: plain(1) }], true) : then();
-  for (const status of [401, 410]) {
+  for (const status of [401, 403, 410]) {
     const r = run(after => first(after, () => new Response(null, { status })));
-    expect(await r.result).toEqual({ why: "confirm" });
+    expect(await r.result).toEqual({ why: "ended" });
+    expect(r.files[0]!.name).toMatch(/-001-to-be-continued\.zip$/);
     expect([r.files.length, r.saved[0]!.after, r.saved[0]!.messages]).toEqual([1, 1, 1]);
   }
   const failing = run(after => first(after, () => new Response(null, { status: 503 })));
   await vi.runAllTimersAsync();
   expect(await failing.result).toMatchObject({ why: "failed" });
   expect(failing.files).toHaveLength(1);
-  for (const [status, message] of [[403, /403/], [404, /no longer there/]] as const) {
+  for (const [status, message] of [[400, /400/], [404, /no longer there/]] as const) {
     const refused = run(after => first(after, () => Response.json({ error: "no" }, { status })));
     expect(await refused.result).toEqual({ why: "failed", message: expect.stringMatching(message) });
   }

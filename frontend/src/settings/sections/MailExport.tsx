@@ -184,7 +184,7 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
       setRun({
         ...now, waiting: "", failed: result.why === "failed", inMailbox: result.why === "done" ? result.inMailbox : undefined,
         end: result.why === "done" ? "Your copy is complete."
-          : result.why === "confirm" ? "Your sign-in or its confirmation ended before the copy was complete. What was read is saved. Sign in again if you are asked to, come back here and choose Continue."
+          : result.why === "ended" ? "Your access has ended, so this copy is not complete. What was read is saved in a file marked to-be-continued. If you can sign in again, come back here and choose Continue."
           : result.why === "failed" ? `The export stopped: ${result.message}` : "Stopped. What was read is saved.",
       });
     } finally {

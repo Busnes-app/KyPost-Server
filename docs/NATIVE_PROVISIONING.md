@@ -811,21 +811,29 @@ sees no key and no plain text, and stores nothing.
   places as a download, so others get their turn between parts.
 - Only a mailbox's owner can export it. A member of a shared mailbox gets 404.
 - A message the server encrypted when it arrived or was stored comes out byte for
-  byte as it came. Any other keeps its stored headers, with the opened content
+  byte as it came, under the line below. Nobody signed that encryption, so a
+  sender can imitate it. Therefore fields that mail servers add
+  (`Authentication-Results`, `ARC-*`, `Received`, `Received-SPF`,
+  `DKIM-Signature`, `Return-Path`, `X-KyPost-*`) come from inside only when the
+  outside has none of them, as with mail the server encrypted; else the
+  outside's stay. Any other message keeps its stored headers, with the opened content
   under them, attachments and parts the sender signed included. From the headers
   inside the encryption only the content's own (`Content-*`), the subject, and
   recipients the outside doesn't name (a draft keeps them inside) are taken.
-- A signature inside the encryption is gone with it. If it was not valid, a line
-  over the message says so: `X-KyPost-Signature: wrong`, `missing` or `not
-  checked` (no confirmed key of the sender was available), each with a short
-  explanation. No line means a valid signature, one that is still in the message,
-  or that the sender didn't encrypt the message. A line with a good result is
+- A signature inside the encryption is gone with it. Over every opened message
+  without a valid one a line says so: `X-KyPost-Signature: wrong`, `missing` or
+  `not checked` (no confirmed key of the sender was available, or the signature
+  is still in the message), each with a short explanation. If the sender
+  encrypted a message that the server then encrypted again, the sender's
+  signature counts. No line means a valid signature, or that the message was not
+  opened. A line with a good result is
   never written, because any sender could write one too.
 - A message that can't be opened stays in the file as stored. The page counts
   them by reason and `messages-still-encrypted.txt` in each zip lists them. At
   the end it shows how many messages the mailbox holds, how many were written and
   how many were not opened.
-- Files are `mail-<date>-<n>.zip`, stored without compression, with one mboxrd per
+- Files are `mail-<date>-<n>.zip`, or `…-<n>-to-be-continued.zip` for the last one
+  of a run that stopped early (the messages in it are whole), stored without compression, with one mboxrd per
   folder: about 250 MB each, 64 MB on a phone. One file at a time is put
   together in memory and handed to the browser's downloads; the page writes no
   mail to site storage.

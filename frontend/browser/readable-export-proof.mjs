@@ -44,7 +44,7 @@ try {
     await dialog.getByRole('button', { name: /unlock/i }).click();
   };
   await run('Export mail').catch(async (e) => { await shot('failed'); throw e; });
-  await expect(page.getByText(/^Your sign-in or its confirmation ended/)).toBeVisible({ timeout: 200000 });
+  await expect(page.getByText(/^Your access has ended, so this copy is not complete/)).toBeVisible({ timeout: 200000 });
   await shot('ended');
   await signIn(input.NextSession, input.NextCSRF);
   await run('Continue');

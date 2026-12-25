@@ -79,6 +79,7 @@ func readableExportProof(t *testing.T, browser string, extraMB int) {
 	mail := func(subject, body string) []byte {
 		return []byte("Received: from mx.outside.test\r\nFrom: =?utf-8?q?J=C3=BCrgen?= <sender@outside.test>\r\nTo: " + a.Address + "\r\nSubject: " + subject + "\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\nMessage-ID: <" + subject + "@outside.test>\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: 8bit\r\n\r\nFrom gr\xfc\xdfe " + body + "\r\n--b\r\nContent-Type: application/pdf; name=a.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--b--\r\n")
 	}
+	const unsigned = "X-KyPost-Signature: missing; the encryption was not signed, so it does not prove the sender\r\n"
 	want := map[string][][]byte{}
 	for _, folder := range []string{"INBOX", "Work/Client"} {
 		for i := range 3 {
@@ -87,6 +88,7 @@ func readableExportProof(t *testing.T, browser string, extraMB int) {
 			switch i {
 			case 1:
 				stored = must1(pgpmail.EncryptArrivalMIME(raw, mine.ArmoredPublicKey))
+				raw = append([]byte(unsigned), raw...)
 			case 2:
 				stored = must1(pgpmail.EncryptStoredMIME(raw, stranger.ArmoredPublicKey))
 				raw = stored
@@ -98,7 +100,7 @@ func readableExportProof(t *testing.T, browser string, extraMB int) {
 	for i := range extraMB / 8 {
 		raw := mail(fmt.Sprintf("big-%d", i), strings.Repeat(strings.Repeat("x", 70)+"\r\n", 8<<20/72))
 		put("INBOX", must1(pgpmail.EncryptArrivalMIME(raw, mine.ArmoredPublicKey)))
-		want["INBOX"] = append(want["INBOX"], raw)
+		want["INBOX"] = append(want["INBOX"], append([]byte(unsigned), raw...))
 	}
 
 	token, csrf := mintSessionForTest(srv, me.ID)

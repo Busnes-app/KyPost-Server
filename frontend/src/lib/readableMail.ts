@@ -17,11 +17,18 @@ export type OpenMessage = (armored: string, sender: string) => Promise<{ bytes: 
  * signature: a line that says so could be written by anybody into mail that needs no opening.
  */
 const NOTE_HEADER = "X-KyPost-Signature";
-export const NOTES: Record<Exclude<SignatureState, "valid">, string> = {
+export const NOTES: Record<Exclude<SignatureState, "valid"> | "beside", string> = {
   wrong: "wrong; the message or its signature was changed after signing",
   unknown: "not checked; no confirmed key of the sender was available",
-  none: "missing; the sender encrypted this message but did not sign it",
+  none: "missing; the encryption was not signed, so it does not prove the sender",
+  beside: "not checked; the signature is still in this message, and a mail app can check it",
 };
+
+/**
+ * Fields a mail server adds, which people trust. Mail this server encrypted has none outside, so
+ * where the outside has some, they tell how the message came and the inside's are only a claim.
+ */
+const TRACE = /^(authentication-results|arc-.*|received|received-spf|dkim-signature|return-path|x-kypost-.*)$/;
 
 export class KeptError extends Error {
   constructor(readonly why: Kept) {
@@ -59,14 +66,21 @@ export async function readableMessage(raw: Uint8Array, open: OpenMessage | null)
   let text = binaryString(raw);
   let opened = false;
   const notes: string[] = [];
+  // What this server encrypted wasn't signed; if the sender encrypted it too, that signature counts.
+  let unsigned = "";
   const result = () => opened ? binaryBytes(notes.map(n => `${NOTE_HEADER}: ${n}\r\n`).join("") + text) : raw;
   try {
     for (let layer = 0; ; layer++) {
       const next = await openLayer(text, open, layer === 0);
-      if (next === null) return { bytes: result() };
+      if (next === null) {
+        if (unsigned) notes.push(unsigned);
+        return { bytes: result() };
+      }
+      unsigned = "";
       if (layer === MAX_LAYERS) return { bytes: raw, kept: "other" };
       text = next.text;
-      if (next.note && !notes.includes(next.note)) notes.push(next.note);
+      if (next.sealed) unsigned = next.note!;
+      else if (next.note && !notes.includes(next.note)) notes.push(next.note);
       opened = true;
     }
   } catch (e) {
@@ -77,7 +91,7 @@ export async function readableMessage(raw: Uint8Array, open: OpenMessage | null)
 }
 
 /** The message one layer further in, or null when nothing in it is encrypted. */
-async function openLayer(text: string, open: OpenMessage | null, stored: boolean): Promise<{ text: string; note?: string } | null> {
+async function openLayer(text: string, open: OpenMessage | null, stored: boolean): Promise<{ text: string; note?: string; sealed?: boolean } | null> {
   const { headers, body } = splitHeaders(text);
   const type = headers.get("content-type") ?? "";
   const kind = mediaType(type);
@@ -90,8 +104,8 @@ async function openLayer(text: string, open: OpenMessage | null, stored: boolean
     const armored = armoredBlock(body);
     if (!armored) throw new KeptError("other");
     const { inner, signature } = await mustOpen(armored.block);
-    const original = stored && signature === "none" ? sealedOriginal(headers, inner) : null;
-    return original !== null ? { text: original } : { text: withContent(text, headers, inner), note: noteFor(signature, inner) };
+    const original = stored && signature === "none" ? sealedOriginal(text, headers, inner) : null;
+    return original !== null ? { text: original, note: noteFor(signature, original), sealed: true } : { text: withContent(text, headers, inner), note: noteFor(signature, inner) };
   }
   if (/^application\/(x-)?pkcs7-mime$/.test(kind) && contentTypeParam(type, "smime-type").toLowerCase() !== "signed-data") throw new KeptError("other");
   if (kind === "" || kind === "text/plain") {
@@ -133,10 +147,10 @@ function fields(head: string): { name: string; field: string }[] {
   return head.split(/\r?\n(?![ \t])/).filter(Boolean).map(field => ({ name: field.slice(0, field.indexOf(":")).trim().toLowerCase(), field }));
 }
 
-/** What to say about a signature. One the sender put beside the content is still in the message, for any mail app to check. */
+/** What to say about a signature; nothing about a valid one. */
 function noteFor(signature: SignatureState, entity: string): string | undefined {
   if (signature === "valid") return undefined;
-  if (signature === "none" && startsEntity(entity) && mediaType(splitHeaders(entity).headers.get("content-type") ?? "") === "multipart/signed") return undefined;
+  if (signature === "none" && startsEntity(entity) && mediaType(splitHeaders(entity).headers.get("content-type") ?? "") === "multipart/signed") return NOTES.beside;
   return NOTES[signature];
 }
 
@@ -144,9 +158,10 @@ function noteFor(signature: SignatureState, entity: string): string | undefined 
  * The message as it came, from mail this server encrypted when it arrived or was stored, or null.
  * It is the better copy: trace headers and the sender's own signatures are complete. Only the
  * outermost layer can be the server's, which it doesn't sign, and only where the message names
- * the sender the outside names: anyone can put another message in one they encrypt.
+ * the sender the outside names: anyone can put another message in one they encrypt. So TRACE
+ * fields outside replace the ones inside, and a line that looks like ours never comes along.
  */
-function sealedOriginal(outerHeaders: Map<string, string>, entity: string): string | null {
+function sealedOriginal(outer: string, outerHeaders: Map<string, string>, entity: string): string | null {
   if (!startsEntity(entity)) return null;
   const { headers, body } = splitHeaders(entity);
   const type = headers.get("content-type") ?? "";
@@ -154,9 +169,17 @@ function sealedOriginal(outerHeaders: Map<string, string>, entity: string): stri
   if (parts.length === 2 && mediaType(splitHeaders(parts[0]!).headers.get("content-type") ?? "") === "text/rfc822-headers") parts.shift();
   for (const candidate of parts.length === 1 ? [entity, parts[0]!] : [entity]) {
     const inner = splitHeaders(candidate).headers;
-    if (inner.has("from") && (inner.has("date") || inner.has("received") || inner.has("message-id")) && address(inner.get("from")!) === address(outerHeaders.get("from") ?? "")) return candidate;
+    if (inner.has("from") && (inner.has("date") || inner.has("received") || inner.has("message-id")) && address(inner.get("from")!) === address(outerHeaders.get("from") ?? "")) return withTrace(outer, candidate);
   }
   return null;
+}
+
+function withTrace(outer: string, message: string): string {
+  const { head, rest } = splitAt(message);
+  const inside = fields(head);
+  const trace = fields(splitAt(outer).head).filter(f => TRACE.test(f.name) && f.name !== NOTE_HEADER.toLowerCase());
+  const kept = inside.filter(f => f.name !== NOTE_HEADER.toLowerCase() && !(trace.length && TRACE.test(f.name)));
+  return trace.length || kept.length < inside.length ? `${[...trace, ...kept].map(f => f.field).join("\r\n")}\r\n\r\n${rest}` : message;
 }
 
 /**

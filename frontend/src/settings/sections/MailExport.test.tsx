@@ -215,7 +215,7 @@ it("keeps the page from reloading until the last file is taken, and not after th
   await waitFor(() => expect(runReadableExport).toHaveBeenCalled());
   reloadPage(); // the settings page's own timer, or a request that found the session ended
   vi.useFakeTimers();
-  await act(async () => { end({ why: "confirm" }); await vi.advanceTimersByTimeAsync(29_000); });
+  await act(async () => { end({ why: "ended" }); await vi.advanceTimersByTimeAsync(29_000); });
   expect(reload).not.toHaveBeenCalled();
   await act(() => vi.advanceTimersByTimeAsync(2_000));
   expect(reload).toHaveBeenCalledTimes(1);
@@ -288,14 +288,14 @@ it("goes on after the last saved file, in the mailbox and folder of the earlier 
   storeProgress("other", "user-1", { ...earlier, mailbox: "user-1", after: 1 });
   view(sso);
   expect(await screen.findByText(/30 messages in 2 files so far/)).toBeTruthy();
-  runReadableExport.mockResolvedValueOnce({ why: "confirm" });
+  runReadableExport.mockResolvedValueOnce({ why: "ended" });
   await screen.findByRole("option", { name: "Leads" }); // the mailbox with the unfinished copy is chosen
   fireEvent.change(screen.getByRole("combobox", { name: "Mailbox" }), { target: { value: "user-1" } });
   await screen.findByRole("option", { name: "Work" });
   expect(screen.queryByRole("button", { name: "Continue" })).toBeNull(); // the other mailbox has none
   fireEvent.change(screen.getByRole("combobox", { name: "Mailbox" }), { target: { value: "mbx-1" } });
   fireEvent.click(await screen.findByRole("button", { name: "Continue" }));
-  expect(await screen.findByText(/Sign in again if you are asked to, come back here and choose Continue/)).toBeTruthy();
+  expect(await screen.findByText(/Your access has ended, so this copy is not complete.*come back here and choose Continue/)).toBeTruthy();
   expect(asked().from).toEqual(earlier);
   expect(JSON.parse(String(posts()[0]![1]!.body))).toMatchObject({ mailbox: "mbx-1", folder: "" });
   fireEvent.click(await screen.findByRole("button", { name: "Forget it" }));
