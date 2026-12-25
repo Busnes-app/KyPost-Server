@@ -284,9 +284,10 @@ var errLocale = errors.New("the Postgres database must use encoding UTF8 with th
 
 // catalogDDL is the same on every start and changes no row of stores. On a database that
 // already has the catalog it only writes the functions again, with the same text; in one from
-// before the stamp it adds that column, and in one from before the list of phones the two
-// tables of that list, which name the accounts of stores. So root may run it before the check
-// for a restored database (app/restore_mark.go), which reads this catalog. Keep it that way.
+// before the stamp it adds that column, in one from before commit_marks that empty table, and
+// in one from before the list of phones the two tables of that list, which name the accounts of
+// stores. So root may run it before the check for a restored database (app/restore_mark.go),
+// which reads this catalog. Keep it that way.
 const catalogDDL = `CREATE SCHEMA IF NOT EXISTS kypost_catalog;
 CREATE TABLE IF NOT EXISTS kypost_catalog.stores (
  path TEXT PRIMARY KEY, schema TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, ddl TEXT NOT NULL);

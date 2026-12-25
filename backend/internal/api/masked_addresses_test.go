@@ -18,6 +18,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
@@ -478,5 +479,38 @@ func TestMaskedSweepSkipsIdleAccountsButNotNewAddresses(t *testing.T) {
 	s.sweepMaskedAddresses(ctx)
 	if x, _ := s.ssoLifecycle.NativeAddress(d.Address); x.State != "reserved" {
 		t.Fatal("the new address was not swept", x)
+	}
+}
+
+// A new address can be stored although its commit brought no answer, and then it receives mail:
+// it is in the person's list. One that was refused, or never got stored, doesn't stay in use.
+func TestMaskedCreateWithoutAnAnswer(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	after, cut := dbbackend.CutAfterForTest(t)
+	s, u, call := maskedFixture(t)
+	if err := s.globalStore.SetSetting(maskedDomainsSetting, "example.test"); err != nil {
+		t.Fatal(err)
+	}
+	after("INTO addresses", 1)
+	if w := call("POST", "/api/addresses/masked", `{"domain":"example.test"}`); w.Code != 503 || cut() != 1 {
+		t.Fatalf("%d %s, %d answers lost", w.Code, w.Body, cut())
+	}
+	v := maskedView(t, call("GET", "/api/addresses", ""))
+	if len(v.Masked) != 1 || v.Masked[0].State != "active" {
+		t.Fatalf("the address is not listed: %+v", v.Masked)
+	}
+	address := v.Masked[0].Address
+	if x, err := s.ssoLifecycle.NativeAddress(address); err != nil || x.Mailbox != u.ID || x.State != "active" {
+		t.Fatal("the test's address doesn't receive mail", x, err)
+	}
+	s.sweepMaskedAddresses(t.Context())
+	if v = maskedView(t, call("GET", "/api/addresses", "")); v.Masked[0].State != "active" {
+		t.Fatalf("the sweep changed it: %+v", v.Masked)
+	}
+	if w := call("DELETE", "/api/addresses/masked/"+address, ""); w.Code != 200 {
+		t.Fatal("delete", w.Code, w.Body)
+	}
+	if x, _ := s.ssoLifecycle.NativeAddress(address); x.State != "reserved" {
+		t.Fatal("deleted, and still receives mail", x)
 	}
 }

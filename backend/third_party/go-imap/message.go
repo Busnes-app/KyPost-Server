@@ -66,6 +66,10 @@ const (
 	EEHost
 )
 
+// KyPost patch: escapeName escapes a name for a quoted string: a backslash left as it is would escape the
+// closing quote, and a reader would look for the next address inside the name.
+var escapeName = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+
 // String returns a formatted string representation of EmailAddresses
 func (e EmailAddresses) String() string {
 	emails := strings.Builder{}
@@ -76,7 +80,7 @@ func (e EmailAddresses) String() string {
 		}
 		if len(n) != 0 {
 			if strings.ContainsRune(n, ',') {
-				fmt.Fprintf(&emails, `"%s" <%s>`, AddSlashes.Replace(n), e)
+				fmt.Fprintf(&emails, `"%s" <%s>`, escapeName.Replace(n), e)
 			} else {
 				fmt.Fprintf(&emails, `%s <%s>`, n, e)
 			}

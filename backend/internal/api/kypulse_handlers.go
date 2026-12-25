@@ -24,6 +24,7 @@ import (
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -67,8 +68,7 @@ func (s *Server) handleKyPulseAlert(w http.ResponseWriter, r *http.Request) {
 	}
 	ev, err := s.kypulse.Verify(r, kypulseEventAlert, body)
 	if errors.Is(err, syncauth.ErrReplay) {
-		writeJSON(w, http.StatusOK, map[string]any{"outcome": "duplicate"})
-		return
+		err = nil // seen is not sent: the claim of the event ID decides
 	}
 	if errors.Is(err, syncauth.ErrReplayGuardFull) {
 		// The replay record could not decide: not a bad signature, retry later.
@@ -82,7 +82,7 @@ func (s *Server) handleKyPulseAlert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if f := s.sendKyPulseAlert(r.Context(), ev.ID, body); f != nil {
-		if f == errKyPulseReplayed {
+		if f == errDuplicate {
 			writeJSON(w, http.StatusOK, map[string]any{"outcome": "duplicate"})
 			return
 		}
@@ -167,35 +167,26 @@ func (s *Server) sendKyPulseAlert(ctx context.Context, eventID string, body []by
 	if out.send == nil {
 		return refuse(http.StatusConflict, "no_mailbox", "no way to send from the owner's mailbox")
 	}
-	// The per-mailbox limit lives in the shared send ledger under its own
-	// key, keyed by the event ID so KyPulse's retries count once.
 	if s.globalStore == nil {
 		return errUnavailable
 	}
-	// The replay guard is per process; this durable claim makes one event ID
-	// send once across processes and restarts. Released only on a definite
-	// non-delivery, so KyPulse's retry of that ID runs again.
-	claim := "kypulse-claim:" + u.ID + ":" + eventID
-	fresh, err := s.globalStore.ClaimSend(ctx, claim, "kypulse-claim:"+u.ID, time.Now().Unix())
-	switch {
-	case err != nil:
+	// One event ID is sent once across processes and restarts; KyPulse's retry of one that
+	// wasn't sent runs again.
+	id, err := fsutil.NewUUIDv4()
+	if err != nil {
 		return errUnavailable
-	case !fresh:
-		return errKyPulseReplayed
 	}
+	claim := state.SealedSend{MessageID: state.KyPulseClaim(u.ID, eventID), UserID: u.ID, Mailbox: out.mailbox, Job: id, ExpiresAt: time.Now().Add(kypulseClaimFor).Unix()}
+	if claim.Job, f = s.claimSend(ctx, claim); f != nil {
+		return f
+	}
+	out.job = claim.Job
 	f = s.admitKyPulseAlert(ctx, u, out, eventID, recipients, req.Subject, req.Text)
-	if f != nil && !f.keep {
-		if err := s.globalStore.ReleaseSend(context.WithoutCancel(ctx), claim); err != nil {
-			f.keep = true // the claim stands, so a retry would be a duplicate: say so
-		}
-	}
+	s.endClaim(claim, f)
 	return f
 }
 
-// errKyPulseReplayed is a durably claimed event ID: nothing is sent again.
-var errKyPulseReplayed = &itipRefusal{status: http.StatusOK, code: "duplicate"}
-
-// admitKyPulseAlert charges the per-mailbox limit and sends. Both charges are
+// admitKyPulseAlert charges the per-mailbox limit, in the shared send ledger, and sends. Both charges are
 // keyed by the event ID and its recipient set, so a retry reuses a charge only
 // for the same recipients and a changed set is charged afresh.
 func (s *Server) admitKyPulseAlert(ctx context.Context, u users.User, out kypulseOutbox, eventID string, recipients []string, subject, text string) *itipRefusal {
@@ -225,9 +216,11 @@ func kypulseText(v string, maxBytes int, newlines bool) bool {
 // addresses, the From and the sender; send is nil when there is no way to
 // send (no outgoing server, native mail off, no relay).
 type kypulseOutbox struct {
-	own  []string
-	from string
-	send func(ctx context.Context, recipients []string, wire, sent []byte) *itipRefusal
+	own     []string
+	from    string
+	mailbox string // the native mailbox that sends, "" for an IMAP account
+	job     string // the outbox job to send under, "" for a new one
+	send    func(ctx context.Context, job string, recipients []string, wire, sent []byte) *itipRefusal
 }
 
 func (s *Server) kypulseOutbox(ctx context.Context, u users.User) (kypulseOutbox, *itipRefusal) {
@@ -265,9 +258,9 @@ func (s *Server) kypulseOutbox(ctx context.Context, u users.User) (kypulseOutbox
 			return out, f
 		}
 		if f == nil {
-			out.from = a.Address
-			out.send = func(ctx context.Context, recipients []string, wire, sent []byte) *itipRefusal {
-				return s.sendNativeITIP(ctx, "kypulse", u, mailboxID, a.Address, recipients, wire, sent)
+			out.from, out.mailbox = a.Address, mailboxID
+			out.send = func(ctx context.Context, job string, recipients []string, wire, sent []byte) *itipRefusal {
+				return s.sendNativeITIP(ctx, "kypulse", u, mailboxID, job, a.Address, recipients, wire, sent)
 			}
 		}
 	default:
@@ -280,7 +273,7 @@ func (s *Server) kypulseOutbox(ctx context.Context, u users.User) (kypulseOutbox
 		smtpHost, smtpPort, addr, err := mailmsg.ResolveSMTPTarget(payload)
 		if exists && err == nil && bareAddress(accountAddr) != "" {
 			out.from = accountAddr
-			out.send = func(ctx context.Context, recipients []string, wire, sent []byte) *itipRefusal {
+			out.send = func(ctx context.Context, _ string, recipients []string, wire, sent []byte) *itipRefusal {
 				if err := mailmsg.SMTPDeliver(smtpHost, smtpPort, addr, payload.Username, payload.Password, accountAddr, recipients, wire); err != nil &&
 					!errors.Is(err, mailmsg.ErrSMTPAcceptedThenFailed) {
 					f := refuse(http.StatusServiceUnavailable, "smtp_failed", "the owner's mail server did not accept the message; retry later")
@@ -344,7 +337,7 @@ func (s *Server) sendKyPulseMail(ctx context.Context, u users.User, out kypulseO
 	if sentText != "" {
 		m.Body = strings.ReplaceAll(sentText, "\n", "\r\n")
 	}
-	return out.send(ctx, recipients, wire, m.Build())
+	return out.send(ctx, out.job, recipients, wire, m.Build())
 }
 
 // kypulseView is the settings answer. available: KyPulse is paired.

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
@@ -148,5 +149,37 @@ CREATE TRIGGER away BEFORE UPDATE ON outbox_deliveries FOR EACH ROW WHEN (OLD.st
 	}
 	if st := status(); st.State != "queued" || st.Attempts != 0 {
 		t.Fatalf("%+v", st)
+	}
+}
+
+// Nobody can say in time whether the claim itself is stored. It is, and it is given back.
+func TestUnsettledClaimIsGivenBack(t *testing.T) {
+	after, cut := dbbackend.CutAfterForTest(t)
+	defer pgdialect.SettleWaitForTest(time.Nanosecond)()
+	sender, u, job := outboundFixture(t)
+	for _, how := range []string{"send", "submit"} {
+		id, err := fsutil.NewUUIDv4()
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := cut()
+		if how == "submit" {
+			if err := sender.Queue(t.Context(), u.ID, id, job); err != nil {
+				t.Fatal(err)
+			}
+		}
+		after("SET state='submitting'", 1)
+		if how == "send" {
+			_, err = sender.Send(t.Context(), u.ID, id, job)
+		} else {
+			_, err = sender.Submit(t.Context(), u.ID, id, 0)
+		}
+		if err == nil || cut() != before+1 {
+			t.Fatalf("%s: %v, %d answers lost", how, err, cut()-before)
+		}
+		statuses, _, err := sender.Status(t.Context(), u.ID, id)
+		if err != nil || len(statuses) != 1 || statuses[0].State != "queued" || statuses[0].Attempts != 0 {
+			t.Errorf("%s: %+v %v", how, statuses, err)
+		}
 	}
 }

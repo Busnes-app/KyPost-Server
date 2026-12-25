@@ -86,8 +86,10 @@ import (
 // lock held, which is safe only because Prepare is called synchronously before
 // any goroutine can reach the others — see Prepare's doc comment.
 type Server struct {
-	localReplies   func(sso.LocalArrival) // SetLocalReplies
-	feedbackSigner mailmsg.FeedbackSigner
+	localReplies func(sso.LocalArrival) // SetLocalReplies
+	// beforeClaimMove is a test hook between claimSend's look at an earlier claim and taking it up.
+	beforeClaimMove func()
+	feedbackSigner  mailmsg.FeedbackSigner
 	// backupDrainMu is innermost: never acquire another Server mutex while held.
 	backupDrainMu   sync.Mutex
 	backupRuns      sync.WaitGroup

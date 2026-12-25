@@ -76,7 +76,14 @@ func TestForwardAttemptScopeAndBudget(t *testing.T) {
 	if err := other.FinishForwardAttempt(ctx, first, "return-0@example.test", "uncertain"); err != nil {
 		t.Fatal(err)
 	}
+	// Giving back an attempt that has ended changes nothing: it may have gone out.
+	if err := other.ReleaseForwardAttempt(ctx, "return-0@example.test"); err != nil {
+		t.Fatal(err)
+	}
 	var left int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM forward_attempts WHERE delivery=? AND outcome='uncertain'`, first.Delivery).Scan(&left); err != nil || left != 1 {
+		t.Fatalf("an ended attempt was forgotten: %d %v", left, err)
+	}
 	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM forward_jobs WHERE delivery=?`, first.Delivery).Scan(&left); err != nil || left != 0 {
 		t.Fatalf("terminal attempt retained its ciphertext: %v", err)
 	}

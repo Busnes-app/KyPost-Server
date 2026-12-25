@@ -987,6 +987,17 @@ func (s NativeOutbound) Status(ctx context.Context, mailboxID, id string) ([]mai
 	_, statuses, sent, err := box.ReadOutbound(ctx, key, id)
 	return statuses, sent > 0, err
 }
+
+// Progress is mailbox.OutboundProgress in the sending mailbox.
+func (s NativeOutbound) Progress(ctx context.Context, mailboxID, id string) (progress string, open bool, err error) {
+	box, _, err := s.openStorage(mailboxID)
+	if err != nil {
+		return "", false, err
+	}
+	defer box.Close()
+	return box.OutboundProgress(ctx, id)
+}
+
 func (s NativeOutbound) Pending(ctx context.Context, mailboxID string, limit int) ([]string, error) {
 	box, _, err := s.openStorage(mailboxID)
 	if err != nil {

@@ -121,6 +121,54 @@ func TestArrivalSealProvenance(t *testing.T) {
 	}
 }
 
+// Only the account's own copy records who got it readable, and only inside the ciphertext.
+func TestOwnCopySealNamesItsReaders(t *testing.T) {
+	identity, err := pgpmailtest.GenerateIdentity("Alice", "alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := users.User{Active: true, PGPPublicKey: identity.ArmoredPublicKey, PGPFingerprint: identity.Fingerprint, PGPPrivateKeyWrapped: `{"v":1}`}
+	const name = "X-KyPost-Readable-Recipients: "
+	open := func(ctx context.Context, headers string) string {
+		t.Helper()
+		sealed, _, err := sealTo(ctx, u, []byte("From: alice@example.com\r\n"+headers+"\r\nSent body.\r\n"), func(string) func() (*state.Store, error) { return nil }, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(sealed, []byte(name)) {
+			t.Fatal("the record is outside the ciphertext")
+		}
+		armored, err := pgpmail.ExtractPGPMIMEEncryptedPayload(sealed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opened, err := pgpmailtest.DecryptMIME(armored, identity, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		head, _, _ := strings.Cut(string(opened.Content), "\r\n\r\n")
+		_, value, _ := strings.Cut(head, name)
+		value, _, _ = strings.Cut(value, "\r\n")
+		return value
+	}
+	own, sent := mailbox.OwnCopy(context.Background()), "To: \"Smith, Bob\" <bob@example.com>\r\nCc: carol@example.com\r\nBcc: dan@example.com\r\n"
+	for headers, want := range map[string]string{
+		sent:                            "bob@example.com, carol@example.com, dan@example.com",
+		"Subject: Hello\r\n" + sent:     "bob@example.com, carol@example.com, dan@example.com",
+		"To: Bob <bob\r\nCc: c@d.e\r\n": "unknown, c@d.e",
+		"Subject: Not sent\r\n":         "",
+	} {
+		if got := open(own, headers); got != want {
+			t.Errorf("%q: recorded %q, want %q", headers, got, want)
+		}
+	}
+	for name, ctx := range map[string]context.Context{"received": context.Background(), "at arrival": mailbox.SealAtArrival(context.Background())} {
+		if got := open(ctx, sent); got != "" {
+			t.Errorf("%s: received mail records %q", name, got)
+		}
+	}
+}
+
 // Mail stored while the owner had no key is sealed in place once they have one: a
 // bounded batch a tick, resuming from the cursor, across folders, idempotent, and with
 // nothing left in plaintext in the rows or the files.

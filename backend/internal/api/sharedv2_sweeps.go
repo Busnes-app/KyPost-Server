@@ -102,10 +102,17 @@ func (s *Server) lookupUserByRouteShared(ctx context.Context, kind, key string) 
 // mailbox (sweepBodies, body_sweep.go:41), listing the mailbox's object prefix
 // (mailbox/bodies.go:278) and recording an unnamed object (judge,
 // mailbox/bodies.go:430; judgeShared, mailbox/shared_retire.go:100).
+//
+// As in sweepBodies, nothing is deleted while a restore hold stands, and a pass handles at most
+// bodySweepObjects. Mailboxes it no longer reached stay due.
 func (s *Server) sweepBodiesShared(ctx context.Context, now time.Time, after *mailbox.MailboxRef) (deleted int) {
+	if _, held := s.heldEpoch(); held {
+		return 0
+	}
+	left := bodySweepObjects
 	err := bodySweepPassShared(ctx, now, after, func(m mailbox.MailboxRef) {
 		err := s.withSharedMailbox(ctx, m, func(box *mailbox.Store) error {
-			n, err := box.SweepBodies(ctx)
+			n, err := box.SweepBodies(ctx, &left)
 			deleted += n
 			return err
 		})

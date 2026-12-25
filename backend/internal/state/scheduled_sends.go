@@ -103,12 +103,42 @@ func (s *Store) ClaimScheduledSend(ctx context.Context, now int64, claimant stri
 		query = strings.ReplaceAll(query, "claimant=?2", "claimant=?1")
 		args = []any{claimant}
 	}
-	err := s.db.QueryRowContext(ctx, query, args...).
+	// Nothing is sent yet: a claim that is stored and looks failed would stay "sending", and hold
+	// up the user's other rows, until this process ends.
+	err := s.db.QueryRowContext(pgdialect.Settled(ctx), query, args...).
 		Scan(&r.ID, &r.UserID, &r.Mailbox, &r.SendAt, &r.Reason, &r.Sealed, &r.Summary, &r.CreatedAt, &r.NextAttempt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ScheduledSend{}, false, nil
 	}
+	s.releaseScheduled(err, r.ID, claimant, ScheduledSending, ScheduledWaiting)
 	return r, err == nil, err
+}
+
+// releaseScheduled moves row id from "from" back to "to" when the commit of claimant's claim failed
+// with err and may be stored: nothing was done under it. id is "" if the claim took no row. The
+// claimant names the process, not the claim, so the claim's mark makes sure that a later one is
+// never touched.
+func (s *Store) releaseScheduled(err error, id, claimant, from, to string) {
+	var unsettled *pgdialect.Unsettled
+	if id == "" || !errors.As(err, &unsettled) {
+		return
+	}
+	dbbackend.Owe(func(ctx context.Context) error {
+		if stored, err := unsettled.Stored(ctx); err != nil || !stored {
+			return err
+		}
+		return s.txContext(ctx, func(tx *sql.Tx) error {
+			res, err := tx.ExecContext(ctx, pgdialect.ConsumeMark, unsettled.Mark)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil || n == 0 {
+				return err // given back before, and that answer was lost
+			}
+			_, err = tx.ExecContext(ctx, `UPDATE scheduled_sends SET status=? WHERE id=? AND status=? AND claimant=?`, to, id, from, claimant)
+			return err
+		})
+	})
 }
 
 // DelayScheduledSend anchors relative retry/draft delays to the committing
@@ -139,12 +169,13 @@ func (s *Store) moveScheduledSend(ctx context.Context, id, from, to, reason, nex
 // ClaimScheduledReturn takes a returning row for claimant before its draft is saved: of two
 // sweepers racing one row, one saves the draft.
 func (s *Store) ClaimScheduledReturn(ctx context.Context, id, claimant string) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE scheduled_sends SET status='drafting', claimant=? WHERE id=? AND status='returning'`, claimant, id)
-	if err != nil {
-		return false, err
+	var claimed string
+	err := s.db.QueryRowContext(pgdialect.Settled(ctx), `UPDATE scheduled_sends SET status='drafting', claimant=? WHERE id=? AND status='returning' RETURNING id`, claimant, id).Scan(&claimed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
 	}
-	n, err := res.RowsAffected()
-	return n == 1, err
+	s.releaseScheduled(err, claimed, claimant, ScheduledDrafting, ScheduledReturning)
+	return err == nil, err
 }
 
 // InterruptScheduledSends handles rows a stopped process left mid-work: a send may have

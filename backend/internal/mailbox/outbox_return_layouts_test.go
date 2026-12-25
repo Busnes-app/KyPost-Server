@@ -74,6 +74,32 @@ func CheckReturnedMail(t *testing.T, open func(t *testing.T) (a, b *Store, usage
 	const draft = "Drafts: own copy"
 	all := []int{0, 1, 2}
 
+	t.Run("how far it got", func(t *testing.T) {
+		job := returnJob("")
+		job.Deliveries = job.Deliveries[:1]
+		job.Independent = false
+		a, b, _ := start(t, job)
+		progress := func(want string, wantOpen bool) {
+			t.Helper()
+			if got, open, err := b.OutboundProgress(ctx, outboxTestID); err != nil || got != want || open != wantOpen {
+				t.Errorf("%q, open %v (%v), want %q, %v", got, open, err, want, wantOpen)
+			}
+		}
+		progress("queued", true)
+		if got, open, err := b.OutboundProgress(ctx, "99999999-9999-4999-8999-999999999999"); err != nil || got != "" || open {
+			t.Errorf("a job that isn't there: %q %v %v", got, open, err)
+		}
+		_, claim, err := a.ClaimOutbound(ctx, outboxMaster, outboxTestID, 0, outboxGeneration)
+		must(t, err)
+		progress("submitting", true)
+		// Its server stopped: nobody will try again, and nobody knows whether it went out.
+		ageSubmission(t, a)
+		progress("uncertain", false)
+		must(t, a.ReleaseOutbound(ctx, outboxTestID, 0, claim))
+		progress("queued", true)
+		must(t, a.QuarantineOutbound(ctx, outboxTestID, 0)) // as every waiting job after a restore
+		progress("uncertain", false)
+	})
 	t.Run("a crash before the end changes nothing", func(t *testing.T) {
 		a, b, state := start(t, returnJob("text"))
 		dying, kill := context.WithCancel(ctx)

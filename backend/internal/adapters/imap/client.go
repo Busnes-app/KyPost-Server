@@ -161,8 +161,7 @@ type MessageContent struct {
 	// first one.
 	//
 	// The re-render's own quoting is imperfect: a display name is
-	// double-quoted only when it contains a comma, and `"` is escaped but
-	// `\` is not. senderAddrSpec's angle-addr fallback (LastIndex "<" ... ">")
+	// double-quoted only when it contains a comma. senderAddrSpec's angle-addr fallback (LastIndex "<" ... ">")
 	// exists to catch what net/mail.ParseAddressList then rejects because of
 	// that imperfect quoting — it is load-bearing for this field, not a
 	// spare code path.

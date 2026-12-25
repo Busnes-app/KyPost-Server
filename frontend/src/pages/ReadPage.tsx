@@ -181,7 +181,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   const [spamTarget, setSpamTarget] = useState<InboxEmail | null>(null);
   const reportActor = auth.userId;
   const canCreateReport = !box || Boolean(boxName && (boxName.kind !== "shared" || boxName.canReport));
-  const inJunk = standardMailboxKind(folders.find((f) => f.path === mailbox) ?? { path: mailbox, deletable: false }) === "junk";
+  const folderKind = standardMailboxKind(folders.find((f) => f.path === mailbox) ?? { path: mailbox, deletable: false });
+  const inJunk = folderKind === "junk";
   const [selected, setSelected] = useState<InboxEmail | null>(null);
   // Locally decrypted bodies for client-protected accounts, keyed by message
   // id. The server hands over ciphertext only (see /api/mail/pgp-payload);
@@ -259,7 +260,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   // By the folder's \Drafts role, else its name: "Brouillons" is Drafts and
   // "Old drafts correspondence" is not.
   const isDraftMailbox =
-    mailbox !== "" && standardMailboxKind(folders.find((f) => f.path === mailbox) ?? { path: mailbox, deletable: false }) === "drafts";
+    mailbox !== "" && folderKind === "drafts";
   // The server's fixed snooze folder (adapters/imap/snooze.go).
   const isSnoozedMailbox = mailbox === "Snoozed";
   const [snoozeTarget, setSnoozeTarget] = useState<{ ids: string[]; fromReader: boolean } | null>(null);
@@ -2386,6 +2387,9 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                 // server. Fall back to the server's fields for legacy accounts'
                 // encrypted mail — the one case where the server still has one.
                 const local = decrypted[decryptedKey(selected.messageId)];
+                // Anybody can write these headers into a message of theirs; they count only in Sent.
+                const copies = folderKind === "sent" ? local?.protectedHeaders : undefined;
+                const explained = Boolean(local?.protection || copies?.readableRecipients);
                 const decryptFailed = Boolean(selected.pgpDecryptError || local?.error);
                 const decryptingNow = decryptingId === selected.messageId;
                 const verifyingNow = verifyingId === selected.messageId;
@@ -2394,10 +2398,10 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                 }
                 return (
                   <div>
-                    {selected.pgpEncrypted && !decryptFailed && local?.protection ? (
-                      <MessageProtectionDetails key={selected.messageId} protection={local.protection} headers={local.protectedHeaders} />
+                    {selected.pgpEncrypted && !decryptFailed && explained ? (
+                      <MessageProtectionDetails key={selected.messageId} protection={local?.protection} headers={copies} />
                     ) : null}
-                    {selected.pgpEncrypted && (!local?.protection || decryptFailed) ? (
+                    {selected.pgpEncrypted && (!explained || decryptFailed) ? (
                       <span className="ky-status" data-ky-status={decryptingNow || local?.noAccess ? undefined : decryptFailed ? "danger" : "success"}>
                         {decryptingNow
                           ? "PGP: decrypting…"

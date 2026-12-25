@@ -216,6 +216,20 @@ func matchTables(lite, pg tables) (older bool, err error) {
 	return older, nil
 }
 
+// onlyIn takes from lite the tables and columns that pg lacks. The file keeps them, empty or with
+// their default, which is what the store's next opening would give it.
+func onlyIn(lite, pg tables) {
+	for name, l := range lite {
+		p := pg[name]
+		if p == nil {
+			delete(lite, name)
+			continue
+		}
+		known := colNames(p.cols)
+		l.cols = slices.DeleteFunc(l.cols, func(c copyColumn) bool { return !slices.Contains(known, c.name) })
+	}
+}
+
 // fkOrder lists the tables so that every table comes after the tables it references.
 func fkOrder(c tables) ([]string, error) {
 	var order []string
@@ -375,17 +389,17 @@ func ExportSQLite(ctx context.Context, path, dest string) (err error) {
 	if err != nil {
 		return err
 	}
-	var kindName string
-	if err := cat.QueryRowContext(ctx, `SELECT kind FROM kypost_catalog.stores WHERE path=? AND schema=?`, rel, schema).Scan(&kindName); err != nil {
+	var kindName, ddl string
+	if err := cat.QueryRowContext(ctx, `SELECT kind, ddl FROM kypost_catalog.stores WHERE path=? AND schema=?`, rel, schema).Scan(&kindName, &ddl); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: %s", ErrNotFound, rel)
 		}
 		return err
 	}
-	return exportSchema(ctx, schema, kindName, dest)
+	return exportSchema(ctx, schema, kindName, ddl, dest)
 }
 
-func exportSchema(ctx context.Context, schema, kindName, dest string) (err error) {
+func exportSchema(ctx context.Context, schema, kindName, ddl, dest string) (err error) {
 	kind, ok := kindNamed(kindName)
 	if !ok {
 		return fmt.Errorf("no SQLite form for %s stores", kindName)
@@ -408,7 +422,7 @@ func exportSchema(ctx context.Context, schema, kindName, dest string) (err error
 	if err := kind.CreateSQLite(file); err != nil {
 		return err
 	}
-	if err := exportInto(ctx, schema, kindName, file); err != nil {
+	if err := exportInto(ctx, schema, kindName, file, ddl != ddlDigest(kind.DDL)); err != nil {
 		return err
 	}
 	if err := os.Chmod(file, 0o600); err != nil {
@@ -417,7 +431,9 @@ func exportSchema(ctx context.Context, schema, kindName, dest string) (err error
 	return os.Rename(file, dest)
 }
 
-func exportInto(ctx context.Context, schema, kindName, dest string) error {
+// exportInto fills the file at dest. behind says that no server of this version has opened the
+// store yet, so it still has an earlier schema.
+func exportInto(ctx context.Context, schema, kindName, dest string, behind bool) error {
 	lite, err := sql.Open("sqlite", sqliteURI(dest, "_pragma=foreign_keys(0)&_pragma=busy_timeout(5000)"))
 	if err != nil {
 		return err
@@ -446,6 +462,9 @@ func exportInto(ctx context.Context, schema, kindName, dest string) error {
 	lt, err := sqliteTables(ctx, lite)
 	if err != nil {
 		return err
+	}
+	if behind {
+		onlyIn(lt, pg)
 	}
 	if older, err := matchTables(lt, pg); err != nil || older {
 		return fmt.Errorf("the SQLite and Postgres %s schemas differ: %v", kindName, err)

@@ -24,6 +24,8 @@ Commands and unlinked file paths below are relative to the repository root.
   out other sessions" and an administrator's "Revoke sessions" in KyIdentity: every token
   created or renewed until then ends, and the agents need new ones. KyPost and KyIdentity
   compare times, so keep both servers' clocks in step (NTP).
+- New recovery codes, AI agent tokens and pairing codes are shown only once. If the page fails before you
+  see one, make a new one.
 - Don't change roles while an update is rolling out. A server still on the earlier
   version changes a role without marking older sign-ins as ended.
 

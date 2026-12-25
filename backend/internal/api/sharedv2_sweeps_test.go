@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -121,6 +123,15 @@ func TestBodySweepPassSharedPagesPastFailingMailboxes(t *testing.T) {
 		if got := pass(); !slices.Equal(got, want) {
 			t.Fatalf("pass %d swept %v, want %v", i+1, got, want)
 		}
+	}
+	// While a restore hold stands no mailbox is opened (this server has no lifecycle to open
+	// one with).
+	srv := &Server{stateDir: t.TempDir()}
+	if err := os.WriteFile(filepath.Join(srv.stateDir, sso.NativeRestoreHoldFile), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n := srv.sweepBodiesShared(ctx, time.Now(), new(mailbox.MailboxRef)); n != 0 {
+		t.Fatalf("the sweep deleted %d under a restore hold", n)
 	}
 	after, bodySweepPages = mailbox.MailboxRef{}, 3
 	if got := pass(); !slices.Equal(got, []string{"orgA/f1", "orgA/f2", "orgA/f3", "orgB/b1"}) || after != (mailbox.MailboxRef{}) {

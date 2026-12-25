@@ -831,6 +831,24 @@ function fireNativeCancel(dialog: HTMLElement) {
   act(() => { dialog.dispatchEvent(new Event("cancel", { cancelable: true, bubbles: true })); });
 }
 
+describe("a sender's name with an address in it", () => {
+  it("shows and answers the address the message came from", async () => {
+    vi.clearAllMocks();
+    mockEndpoints();
+    const get = getJSON.getMockImplementation();
+    const mail = { ...signedMail, sender: String.raw`"x, evil@planted.test, \" <real@x.test>`, pgpSigned: false };
+    getJSON.mockImplementation((url: string) => url.startsWith("/api/inbox") ? Promise.resolve({ tabs: ["Primary"], byTab: { Primary: [mail] } }) : get?.(url));
+    const onOpenDraft = vi.fn();
+    render(<MemoryRouter><ReadPage onOpenDraft={onOpenDraft} /></MemoryRouter>);
+    await userEvent.click(await screen.findByText("Signed Notice"));
+    const reader = await screen.findByRole("dialog", { name: "Signed Notice" });
+    expect(reader.querySelector(".email-reader-sender")?.textContent).toMatch(/<real@x\.test>$/);
+    await userEvent.click(within(reader).getByRole("button", { name: "Reply" }));
+    await waitFor(() => expect(onOpenDraft).toHaveBeenCalledTimes(1));
+    expect(onOpenDraft.mock.calls[0][0]).toMatchObject({ sentTo: "real@x.test" });
+  });
+});
+
 describe("page head", () => {
   beforeEach(() => {
     vi.clearAllMocks();

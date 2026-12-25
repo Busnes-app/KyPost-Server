@@ -16,7 +16,7 @@ import (
 // S3Vars configure the multi-mode bucket for message bodies
 // (docs/superpowers/specs/2026-11-22-multi-host-replicas-design.md, "MH11 object storage,
 // amended"), as KyDrive's KYDRIVE_S3_*.
-var S3Vars = []string{"KYPOST_S3_ENDPOINT", "KYPOST_S3_BUCKET", "KYPOST_S3_REGION", "KYPOST_S3_ACCESS_KEY", "KYPOST_S3_SECRET_KEY", "KYPOST_S3_SECRET_KEY_FILE", "KYPOST_S3_PREFIX"}
+var S3Vars = []string{"KYPOST_S3_ENDPOINT", "KYPOST_S3_BUCKET", "KYPOST_S3_REGION", "KYPOST_S3_ACCESS_KEY", "KYPOST_S3_SECRET_KEY", "KYPOST_S3_SECRET_KEY_FILE", "KYPOST_S3_PREFIX", "KYPOST_S3_VERSION_DAYS"}
 
 func s3Set() bool {
 	for _, k := range S3Vars {
@@ -81,6 +81,21 @@ func ObjectPrefix() (string, error) {
 		return "", errors.New("KYPOST_S3_PREFIX must be one key segment: lowercase letters, digits, '.', '_' or '-', no slash and no '..'")
 	}
 	return app, nil
+}
+
+// ObjectVersionDays reads KYPOST_S3_VERSION_DAYS: how long the bucket's lifecycle rule keeps a
+// hidden (noncurrent) version, 35 days unless set. KyPost can't read the rule itself. The purge
+// status counts with it, so a number below the rule's would promise an erasure too early.
+func ObjectVersionDays() (int, error) {
+	raw := strings.TrimSpace(os.Getenv("KYPOST_S3_VERSION_DAYS"))
+	if raw == "" {
+		return 35, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > 365 {
+		return 0, errors.New("KYPOST_S3_VERSION_DAYS must be a whole number of days from 1 to 365")
+	}
+	return n, nil
 }
 
 // Body object threshold bounds (KYPOST_BODY_OBJECT_THRESHOLD). The default is the spec's;

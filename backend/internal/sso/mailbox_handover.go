@@ -209,12 +209,13 @@ func (s *LifecycleStore) decideEvent(ctx context.Context, issuer, subject string
 	})
 }
 
-// passOn applies the hand-over rule to the extra mailboxes ids of f. It writes nothing. Each whose owner has lost it goes to the first member who has access of their own, once
-// everything outside the ledger is checked, and the others whose owner has no access now are
-// kept for their members (Kept). The mailboxes of erased (an account key, "" for none) must not
-// go with them while anybody is left: a member who is only disabled takes them then, and an
-// error stops the erasure, with every mailbox where it was. Any other error leaves the mailbox
-// with its owner and as open as it was; ReconcileNativeAddresses tries again.
+// passOn applies the hand-over rule to the extra mailboxes ids of f. It writes nothing. Each
+// whose owner has lost it goes to the first member who has access of their own, once everything
+// outside the ledger is checked, and the others whose owner has no access now are kept for their
+// members (Kept). The mailboxes of erased (an account key, "" for none) must not go with them
+// while anybody is left: a member who is only disabled takes them then, and an error stops the
+// erasure, with every mailbox where it was. Any other error leaves the mailbox with its owner and
+// as open as it was; ReconcileNativeAddresses tries again.
 func (s *LifecycleStore) passOn(ctx context.Context, f nativeAssignments, directory map[string]DirectoryState, erased string, ids []string) (passes, error) {
 	owners := map[string]string{}
 	for _, id := range ids {
