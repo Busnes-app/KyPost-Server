@@ -424,7 +424,11 @@ func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, setti
 			return false, err
 		}
 		// Reset transport credentials; the directory identity remains a sign-in path.
-		if err := s.revokeUserCredentialsContext(ctx, existing, "", true); err != nil {
+		why := endingOf(existing)
+		if why == credentialsChanged {
+			why = credentialsResetRemotely
+		}
+		if err := s.revokeUserCredentialsHeld(ctx, existing, "", true, why, false, nil, nil); err != nil {
 			return false, err
 		}
 		if s.afterMFAResetCleanup != nil {

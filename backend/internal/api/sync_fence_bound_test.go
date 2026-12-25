@@ -946,6 +946,7 @@ func TestSyncWebhookHeldSharedPairingLockAnswers503WithRetryAfter(t *testing.T) 
 // PostgreSQL's own lock_timeout can end the wait for the pairing lock before the event's
 // budget does. The event then still stops: it revokes nothing without the lock.
 func TestBoundedRevocationNeedsThePairingLock(t *testing.T) {
+	dbbackend.FreshDatabaseForTest(t) // its own: other tests' locks would use up the limit in the setup
 	dbbackend.LockTimeoutForTest(t, 100*time.Millisecond)
 	srv := newDirectoryTestServer(t)
 	srv.UseSharedState(srv.globalStore)

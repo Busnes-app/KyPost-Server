@@ -190,7 +190,7 @@ func (s *LifecycleStore) PlanNativeRecoveryRunReleaseHeld(ctx context.Context, r
 		return nil, &NativeRestoreRefusedError{reasons}
 	}
 	return &NativeRestoreReleasePlan{
-		Record: NativeRestoreReleaseRecord{Epoch: run.Epoch, Nonce: run.Nonce, ReceiptDigest: digest, AfterDigest: current.AuthorityDigest, Actor: actor, At: now},
+		Record: NativeRestoreReleaseRecord{Epoch: run.Epoch, Nonce: run.Nonce, ReceiptDigest: digest, AfterDigest: current.AuthorityDigest, Actor: actor, At: now, Resynced: true},
 		s:      s, root: root, issuer: run.Issuer, floors: floors, rows: map[string]DirectoryState{}, attempt: attempt, hold: hold, prior: f.RestoreRelease, earlier: earlier, run: &progress,
 	}, nil
 }

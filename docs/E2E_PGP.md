@@ -1148,7 +1148,7 @@ Self-hosted installs keep everything above unchanged.
   approved KyPost Android package (`org.kysecurity.mail` and its channel/staging variants), `namespace: "android_app"`,
   `delegate_permission/common.handle_all_urls`, and uppercase SHA-256 signing certificate fingerprints. Exchange persists
   the paired `X-Kypost-Device-Id` / `X-Kypost-Device-Secret` credential (14-day idle renewed on use / hard end 30 days after the sign-in,
-  pruning the oldest expired SSO row when at the 32-device cap while keeping newer expired rows to answer
+  recording and dropping the oldest expired SSO row when at the 20-device cap; it and newer expired rows answer
   `session_expired`) before committing the epoch- and revocation-fenced 5-minute `Authorization: Bearer kyp_setup_…`
   setup token bound to that paired device (requiring the matching live, unrevoked device on every request and
   invalidated when the device is removed, unpaired, or deregistered) and accepted only on
@@ -1160,7 +1160,7 @@ Self-hosted installs keep everything above unchanged.
   `401 session_expired`. A logout that KyIdentity sends only because the organisation stopped (`ky_reason: "org_not_active"`) leaves the
   device: it answers `403 org_not_active` until the organisation is active again, unless a second logout without the
   reason follows. If neither the organisation's status nor a pause of the person refuses it (the app is off for
-  everyone and the update is late), the device ends as `session_expired`. With `ky_reason: "sign_in_again"` (KyIdentity was restored from a backup) the device ends as
+  everyone and the update is late), the device ends as `session_expired`. With `ky_reason: "sign_in_again"` (KyIdentity was restored from a backup, or the person's two-step sign-in was reset) the device ends as
   `session_expired`. Any other reason counts as none. See
   [Why a paired device is refused](CLIENTS-AND-PUSH.md#why-a-paired-device-is-refused).
 

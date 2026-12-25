@@ -297,7 +297,8 @@ func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope) error 
 }
 
 // recordPurgedDevices stores why for every phone of id whose row is still there, before any
-// step deletes it: the last step keeps of it only what names nobody (state.PurgeUsers).
+// step deletes it: the last step keeps of it only what names nobody (state.PurgeUsers). The
+// records of phones whose sign-in had ended before start again, so that none lapses meanwhile.
 //
 // Under the lock (holdUserPairing) a pairing holds from its erasureBegun check to its write: one that passed
 // the check has written its row by now, and none is written after this.
@@ -314,7 +315,7 @@ func (s *Server) recordPurgedDevices(ctx context.Context, id string) error {
 	for i := range devices {
 		devices[i].UserID = id
 	}
-	return s.recordRevokedNativeDevice(ctx, devices...)
+	return errors.Join(s.restartEndedNativeDevices(ctx, id), s.recordRevokedNativeDevice(ctx, devices...))
 }
 
 // erasureBegun reports whether the purge of userID or of its organisation was recorded. That

@@ -488,12 +488,14 @@ func (s *Store) ReadOutbound(ctx context.Context, master []byte, id string) (Out
 // ClaimOutbound runs under current domain/directory/users/key/device/alias
 // authority. Its durable claim is the authorization boundary; release all
 // authority locks before network I/O. A submitting/crashed job is never reclaimed
-// on lease expiry. Historical backup evidence is not authority to call this.
+// on lease expiry. Historical backup evidence is not authority to call this. A claim that comes
+// back with an error may be stored: nothing was sent, so give it back (ReleaseOutbound).
 func (s *Store) ClaimOutbound(ctx context.Context, master []byte, id string, sequence int, generation string) (OutboundDelivery, string, error) {
 	if s.shared != nil {
 		return s.claimOutboundShared(ctx, master, id, sequence, generation)
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	// Nothing is sent yet: a claim that is stored and looks failed would never be sent at all.
+	tx, err := s.db.BeginTx(pgdialect.Settled(ctx), nil)
 	if err != nil {
 		return OutboundDelivery{}, "", err
 	}
@@ -527,8 +529,44 @@ func (s *Store) ClaimOutbound(ctx context.Context, master []byte, id string, seq
 			return OutboundDelivery{}, "", ErrOutbound
 		}
 	}
-	return job.Deliveries[sequence], claim, tx.Commit()
+	return job.Deliveries[sequence], claim, tx.Commit() // with an error, claim may be stored
 }
+
+// releasePause keeps a delivery that was given back from being claimed again at once.
+const releasePause = "30"
+
+// ReleaseOutbound takes back an attempt after which nothing was sent: the claim, and its count
+// among the six. nil also when the claim is no longer held, so it is safe to repeat; unlike
+// CompleteOutbound, an error always says that the database didn't answer.
+func (s *Store) ReleaseOutbound(ctx context.Context, id string, sequence int, claim string) error {
+	if !outboundID(id) || !outboundID(claim) {
+		return ErrOutbound
+	}
+	if s.shared != nil {
+		return s.releaseOutboundShared(ctx, id, sequence, claim)
+	}
+	release, err := s.clearOutboundIdle()
+	if err != nil {
+		return err
+	}
+	defer release()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, "UPDATE outbox_deliveries SET "+releaseSet+",next_attempt=unixepoch()+"+releasePause+" WHERE job=? AND sequence=? AND claim=? AND state='submitting'", id, sequence, claim); err != nil {
+		return err
+	}
+	if err := touchOutboxStamp(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// releaseSet restores the state before the claim. A delivery tried before keeps a claim: any but
+// a queued one needs it (checkOutbound), and only a submitting one is held by it.
+const releaseSet = "state=CASE WHEN attempts=1 THEN 'queued' ELSE 'retryable' END,claim=CASE WHEN attempts=1 THEN '' ELSE claim END,attempts=attempts-1"
 
 // CompleteOutbound fences late/duplicate completions by the immutable attempt
 // token. Generic failures are conservatively uncertain. Only definite 4xx can

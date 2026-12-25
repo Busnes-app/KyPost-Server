@@ -397,7 +397,7 @@ needs every provisioned key in `SECRET_DIR`. A hosted build has no `restore`
 command; use the API, and [this procedure](OPERATIONS.md#after-restoring-a-hosted-database)
 after its database was restored. Reads are not
 fenced and can mix two moments, so status is advisory; the release re-checks
-under its locks. Status shows reasons, never evidence, digests or nonces. `held:false` with `released:true` means a release completed: `resyncSubjects` lists active subjects still at their release floor, and `nextSteps` names the KyIdentity resync they need. `held:false` and `released:false` means there is nothing to release. Otherwise each
+under its locks. Status shows reasons, never evidence, digests or nonces. `held:false` with `released:true` means a release completed: `resyncSubjects` lists active subjects whose directory row is older than the evidence, and `nextSteps` names the KyIdentity resync they need. `held:false` and `released:false` means there is nothing to release. Otherwise each
 precondition of docs/NATIVE_RESTORE_RELEASE.md (#331) has `ok` and `reasons`:
 
 - `P1` stored evidence verifies and repair completed within its evidence window
