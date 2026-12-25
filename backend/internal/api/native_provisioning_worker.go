@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -174,21 +175,30 @@ func (s *Server) reconcileNativeSubjectHeld(ctx context.Context, issuer, subject
 // after directory acknowledgment but before account publication. Healthy
 // acknowledged accounts do not trigger repeated DNS lookups.
 func (s *Server) StartNativeProvisioning(ctx context.Context) {
-	if !s.nativeMail {
-		return
-	}
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
-	full := true
+	full, waiting := true, false
 	for {
 		settings := s.ssoStore.Load()
-		if full && sso.RequireNativeRestoreReleased(s.stateDir) == nil {
+		// Nothing is allocated while a restore is held: every account would fail, in every
+		// pass. Administrators get theirs with their directory event. So the repair of a large
+		// recovery run has this loop to itself, also with native mail turned off.
+		hold := sso.RequireNativeRestoreReleased(s.stateDir)
+		released := hold == nil
+		if !released {
+			if !waiting {
+				s.logger.Warn("native mailbox provisioning waits for the release of the restored server", "reason", logging.WithoutAddresses(hold.Error()))
+			}
+			s.repairRecoveryRun(ctx)
+		}
+		waiting = !released
+		if full && released && s.nativeMail {
 			if err := s.ssoLifecycle.ReconcileNativeAddresses(ctx); err != nil {
 				s.logger.Error("native address reconcile pending", "error", err.Error())
 			}
 			s.sweepMaskedAddresses(ctx)
 		}
-		if settings.Enabled {
+		if settings.Enabled && released && s.nativeMail {
 			s.repairPass(ctx, settings.IssuerURL)
 		}
 		select {

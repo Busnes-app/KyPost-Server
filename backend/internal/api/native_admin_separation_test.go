@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -124,6 +125,52 @@ func TestNativeAdministratorProvisionedDuringRestoreHold(t *testing.T) {
 	u, err := s.users.GetBySSOSubIssuer(separationIssuer, "native-runtime-one")
 	if err != nil || u.Role != users.RoleAdmin || u.NativeMailboxSource != "" {
 		t.Fatal("administrator not provisioned under hold", u, err)
+	}
+}
+
+// While a restored server is held, nobody is tried and the log says so once. The next pass
+// after the release gives everybody their mailbox.
+func TestHeldServerProvisionsNobodyQuietly(t *testing.T) {
+	s := newNativeRuntimeServer(t)
+	logs := &syncBuffer{}
+	logger, err := logging.NewWithOutput(logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.logger = logger
+	hold := filepath.Join(s.stateDir, sso.NativeRestoreHoldFile)
+	if err := os.WriteFile(hold, []byte("hold"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { s.StartNativeProvisioning(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	people := []string{"held-one", "held-two", "held-three"}
+	for _, sub := range people {
+		u := scimUser(sub, sub, true)
+		u["emails"] = []map[string]any{{"value": sub + "@example.test", "primary": true}}
+		directoryStatus(t, postDirectory(t, s, testSyncKey, "user.created", "create-"+sub, 1, u))
+	}
+	for range 4 { // each is taken by a pass of its own, so at least two have ended
+		s.provisionKick <- struct{}{}
+	}
+	if said := logs.take(); strings.Contains(said, "ERROR") || strings.Count(said, "waits for the release") != 1 {
+		t.Errorf("the log of a held server: %s", said)
+	}
+	if err := os.Remove(hold); err != nil {
+		t.Fatal(err)
+	}
+	s.kickProvisioning()
+	for _, sub := range people {
+		for end := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			if u, err := s.users.GetBySSOSubIssuer(separationIssuer, sub); err == nil && u.NativeMailboxSource != "" {
+				break
+			}
+			if time.Now().After(end) {
+				t.Fatal("no mailbox after the release: ", sub, logs.take())
+			}
+		}
 	}
 }
 

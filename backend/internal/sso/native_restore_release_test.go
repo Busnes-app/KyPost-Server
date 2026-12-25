@@ -4,6 +4,7 @@ package sso
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"io/fs"
@@ -25,7 +26,7 @@ func releaseStatus(t *testing.T, life *LifecycleStore, root string, settings SSO
 	if err != nil {
 		t.Fatal(err)
 	}
-	return life.NativeRestoreReleaseStatus(root, t.TempDir(), settings, key, all, now)
+	return life.NativeRestoreReleaseStatus(t.Context(), root, t.TempDir(), settings, key, all, now)
 }
 
 func precondition(t *testing.T, st NativeRestoreReleaseStatus, id string) NativeRestoreReleaseCheck {
@@ -76,7 +77,7 @@ func treeDigest(t *testing.T, roots ...string) map[string]string {
 }
 
 func TestNativeRestoreReleaseStatusNotHeld(t *testing.T) {
-	st := NewLifecycleStore(t.TempDir()).NativeRestoreReleaseStatus(t.TempDir(), t.TempDir(), SSOSettings{}, nil, nil, time.Now())
+	st := NewLifecycleStore(t.TempDir()).NativeRestoreReleaseStatus(t.Context(), t.TempDir(), t.TempDir(), SSOSettings{}, nil, nil, time.Now())
 	if st.Held || len(st.Preconditions) != 0 || st.ReleaseEnabled || st.Cloudflare != "" || len(st.NextSteps) != 1 {
 		t.Fatalf("%+v", st)
 	}
@@ -233,7 +234,7 @@ func TestNativeRestoreReleaseStatusZeroSubjectsAndFlag(t *testing.T) {
 	key := []byte(strings.Repeat("k", 32))
 	for value, enabled := range map[string]bool{"": false, "false": false, "true": true, "yes": false} {
 		t.Setenv("KYPOST_NATIVE_RESTORE_RELEASE", value)
-		st := NewLifecycleStore(config).NativeRestoreReleaseStatus(root, t.TempDir(), settings, key, nil, time.Now())
+		st := NewLifecycleStore(config).NativeRestoreReleaseStatus(t.Context(), root, t.TempDir(), settings, key, nil, time.Now())
 		if st.ReleaseEnabled != enabled || (value == "yes") != slices.Contains(st.NextSteps, "KYPOST_NATIVE_RESTORE_RELEASE must be true or false.") {
 			t.Fatalf("flag %q: %+v", value, st)
 		}
@@ -319,10 +320,10 @@ func TestNativeRecoveryRepairJournalTamper(t *testing.T) {
 
 func TestNativeRestoreReleaseStatusUnexpectedErrors(t *testing.T) {
 	life, root, settings, key, accounts, _ := publishedRecoveryFixture(t, false)
-	defer func(orig func(*LifecycleStore, string) (NativeRestoreQualification, error)) {
+	defer func(orig func(*LifecycleStore, context.Context, string) (NativeRestoreQualification, error)) {
 		checkRestoreQualification = orig
 	}(checkRestoreQualification)
-	checkRestoreQualification = func(*LifecycleStore, string) (NativeRestoreQualification, error) {
+	checkRestoreQualification = func(*LifecycleStore, context.Context, string) (NativeRestoreQualification, error) {
 		return NativeRestoreQualification{}, os.ErrPermission
 	}
 	if p3 := precondition(t, releaseStatus(t, life, root, settings, key, accounts, time.Now()), "P3"); p3.OK || !reflect.DeepEqual(p3.Reasons, []string{"restore qualification cannot be checked"}) {

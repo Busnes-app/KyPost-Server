@@ -398,3 +398,64 @@ func TestUncompilableRegexWithoutNegateDoesNotMatch(t *testing.T) {
 		t.Fatal("an uncompilable regex matched")
 	}
 }
+
+// Encrypted mail shows a placeholder subject, no body and few headers. A condition on what is
+// inside is neither true nor false: no rule may act on it, however "not" and groups are nested.
+func TestEvaluate_EncryptedMailIsNotJudgedByItsOutside(t *testing.T) {
+	input := EvalInput{From: "bob@example.com", To: "alice@example.com", Subject: "[Encrypted]", Keywords: []string{"Bills"}, Folder: "INBOX",
+		Headers: map[string][]string{"Subject": {"[Encrypted]"}, "Content-Type": {"multipart/encrypted"}, "X-Spam-Flag": {"YES"},
+			"Mime-Version": {"1.0"}, "Content-Transfer-Encoding": {"7bit"}, "Content-Disposition": {"inline"}, "X-Kypost-Incoming": {"x"}}}
+	yes := Condition{Field: "from", Comparator: "contains", Value: "bob"}
+	for name, c := range map[string]Condition{
+		"subject":             {Field: "Subject", Comparator: "contains", Value: "invoice"},
+		"placeholder subject": {Field: "subject", Comparator: "contains", Value: "encrypted"},
+		"subject exists":      {Field: "subject", Comparator: "exists"},
+		"subject regex":       {Field: "subject", Comparator: "regex", Value: "inv.*"},
+		"body":                {Field: " body ", Comparator: "contains", Value: "invoice"},
+		"subject header":      {Field: "header", Header: "subject", Comparator: "contains", Value: "invoice"},
+		"content type":        {Field: "header", Header: "Content-Type", Comparator: "contains", Value: "text/plain"},
+		"header kept inside":  {Field: "header", Header: "List-Id", Comparator: "exists"},
+		"our MIME version":    {Field: "header", Header: "MIME-Version", Comparator: "exists"},
+		"our encoding":        {Field: "header", Header: "Content-Transfer-Encoding", Comparator: "is", Value: "7bit"},
+		"our disposition":     {Field: "header", Header: "Content-Disposition", Comparator: "contains", Value: "inline"},
+		"our marker":          {Field: "header", Header: "X-KyPost-Incoming", Comparator: "exists"},
+		"no blind copy":       {Field: "bcc", Comparator: "exists"},
+		"no Bcc header":       {Field: "header", Header: "Bcc", Comparator: "exists"},
+	} {
+		not := c
+		not.Negate = true
+		for shape, g := range map[string]MatchGroup{
+			"plain":          {Conditions: []Condition{c}},
+			"not":            {Conditions: []Condition{not}},
+			"not in a group": {Op: "allof", Conditions: []Condition{yes, {Group: &MatchGroup{Op: "anyof", Conditions: []Condition{not}}}}},
+			"negated group":  {Conditions: []Condition{{Negate: true, Group: &MatchGroup{Op: "allof", Conditions: []Condition{yes, c}}}}},
+		} {
+			rule := []Rule{{Name: "r", Enabled: true, Match: g, Actions: []Action{{Type: "delete"}}}}
+			input.Encrypted = true
+			if got := Evaluate(context.Background(), input, rule); len(got.Matched) != 0 || !got.Unjudged {
+				t.Errorf("%s, %s: matched encrypted mail, or didn't say it can't be judged: %+v", name, shape, got)
+			}
+		}
+		input.Encrypted = false
+		either := []Rule{{Enabled: true, Match: MatchGroup{Op: "anyof", Conditions: []Condition{c, not}}}}
+		if got := Evaluate(context.Background(), input, either); len(got.Matched) != 1 || got.Unjudged {
+			t.Errorf("%s: readable mail isn't judged", name)
+		}
+	}
+	input.Encrypted, input.BCC = true, "alice@example.com"
+	for name, c := range map[string]Condition{
+		"blind copy":       {Field: "bcc", Comparator: "contains", Value: "alice"},
+		"sender":           yes,
+		"not sender":       {Field: "from", Comparator: "contains", Value: "carol", Negate: true},
+		"recipient":        {Field: "to", Comparator: "is", Value: "alice@example.com"},
+		"no copy":          {Field: "cc", Comparator: "exists", Negate: true},
+		"no copy header":   {Field: "header", Header: "cc", Comparator: "exists", Negate: true},
+		"keyword":          {Field: "keyword", Comparator: "is", Value: "bills"},
+		"header outside":   {Field: "header", Header: "X-Spam-Flag", Comparator: "is", Value: "yes"},
+		"sender or hidden": {Group: &MatchGroup{Op: "anyof", Conditions: []Condition{{Field: "body", Comparator: "contains", Value: "x"}, yes}}},
+	} {
+		if got := Evaluate(context.Background(), input, []Rule{{Name: "r", Enabled: true, Match: MatchGroup{Conditions: []Condition{c}}}}); len(got.Matched) != 1 {
+			t.Errorf("%s no longer works on encrypted mail", name)
+		}
+	}
+}

@@ -101,6 +101,7 @@ func TestWithoutAddresses(t *testing.T) {
 		{`"anna kern"@example.org is taken`, []string{`"anna kern"@example.org`}, `[removed] is taken`},
 		{"a database error at a, a", []string{"a"}, "[removed] database error at [removed], [removed]"},
 		{"Zoë zoë Zoëa", []string{"ZOË"}, "[removed] [removed] Zoëa"},
+		{`"alice.smith" is taken, alice`, []string{"alice", "alice.smith"}, `"[removed]" is taken, [removed]`},
 		{"connection refused (SQLSTATE 08006)", []string{"anna"}, "connection refused (SQLSTATE 08006)"},
 	} {
 		if got := WithoutAddresses(c.text, c.known...); got != c.want {

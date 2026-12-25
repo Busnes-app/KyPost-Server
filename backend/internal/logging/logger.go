@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -50,7 +51,11 @@ var (
 	_ = kylog.DeclareString("reason")
 	_ = kylog.DeclareString("revision")
 	_ = kylog.DeclareString("event_id")
+	_ = kylog.DeclareString("kyidentity_id")
 	_ = kylog.DeclareString("file")
+	_ = kylog.DeclareString("part")
+	_ = kylog.DeclareString("parts")
+	_ = kylog.DeclareString("people")
 	_ = kylog.DeclareString("path")
 	_ = kylog.DeclareString("model")
 	_ = kylog.DeclareString("mode")
@@ -206,6 +211,8 @@ var anyAddress = regexp.MustCompile(`(?i)[^\s"'<>(),;:=/?&]+(?:@|%40)[^\s"'<>(),
 // it was reading, so this takes out everything that looks like a mail address, and each known
 // name (a username, a display name, an address) wherever it stands as a whole word.
 func WithoutAddresses(text string, known ...string) string {
+	// The longest first: "alice" inside "alice.smith" would leave the rest of the name.
+	known = slices.SortedFunc(slices.Values(known), func(a, b string) int { return len(b) - len(a) })
 	for _, name := range known {
 		if name = strings.TrimSpace(name); name == "" {
 			continue

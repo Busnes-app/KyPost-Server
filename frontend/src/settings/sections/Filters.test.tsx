@@ -13,9 +13,21 @@ vi.mock("../../api/rules", () => ({
     match: { op: "allof", conditions: [{ field: "to", comparator: "is", value: "receipts", part: "detail" }] },
     actions: [{ type: "move", value: "Receipts" }],
   }], revision: 1 }),
+  runRulesNow: async () => ({ scanned: 9, matched: 1, applied: 1, failed: 0, unjudged: 6 }),
 }));
 
 afterEach(cleanup);
+
+it("says what rules can't look into", async () => {
+  render(<Filters />);
+  expect(await screen.findByText(/can't look into encrypted mail/)).toBeTruthy();
+});
+
+it("says how many messages a run could not judge", async () => {
+  render(<Filters />);
+  fireEvent.click(await screen.findByRole("button", { name: "Run rules now" }));
+  expect(await screen.findByText("Not judged by every rule: 6, because they are encrypted or can't be read.")).toBeTruthy();
+});
 
 it("edits the plus-address part of an address condition", async () => {
   render(<Filters />);

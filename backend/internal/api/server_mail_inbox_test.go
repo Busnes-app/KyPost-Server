@@ -41,6 +41,8 @@ type fakeMailClient struct {
 
 	bodies          map[int]string
 	bodyUnavailable map[int]bool
+	bodyTooLarge    map[int]bool
+	bodyParseError  map[int]bool
 	bodyLost        map[int]bool
 	// headerLines is what FetchHeaderFields returns; headerFields records
 	// the names it was asked for.
@@ -127,7 +129,9 @@ func (f *fakeMailClient) GetMessageBodies(_ context.Context, _ string, uids []in
 	}
 	out := map[int]imapadapter.MessageContent{}
 	for _, uid := range uids {
-		if f.bodyUnavailable[uid] {
+		if f.bodyTooLarge[uid] || f.bodyParseError[uid] {
+			out[uid] = imapadapter.MessageContent{TooLarge: f.bodyTooLarge[uid], ParseError: f.bodyParseError[uid]}
+		} else if f.bodyUnavailable[uid] {
 			out[uid] = imapadapter.MessageContent{Unavailable: true, Lost: f.bodyLost[uid]}
 		} else if b, ok := f.bodies[uid]; ok {
 			out[uid] = imapadapter.MessageContent{

@@ -48,6 +48,13 @@ func (s *Server) handleNativeRecoveryRepair(w http.ResponseWriter, r *http.Reque
 	if !decodeNativeRecoveryRequest(w, r, 8192, &credential) {
 		return
 	}
+	if large, err := s.nativeRecoveryRunDecides(r.Context()); err != nil {
+		writeUnavailable(w)
+		return
+	} else if large {
+		s.requestRecoveryRunRepair(w, r, credential)
+		return
+	}
 	ctx, step, cancel := progressContext(r.Context(), nativeRecoveryStall)
 	defer cancel()
 	r = r.WithContext(ctx)

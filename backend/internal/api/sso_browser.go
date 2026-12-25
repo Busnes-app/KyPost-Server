@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -115,7 +116,17 @@ type ssoBrowserResponse struct {
 	http.ResponseWriter
 	request  *http.Request
 	returnTo string
+	reason   string // what the page says; empty is only that it did not complete
 	failed   bool
+}
+
+// writeNoMailbox refuses the sign-in of somebody who has no mailbox here: none was assigned to
+// them, or it is still being set up. A phone reads the code, a browser gets the page that says so.
+func writeNoMailbox(w http.ResponseWriter) {
+	if b, ok := w.(*ssoBrowserResponse); ok {
+		b.reason = "no_mailbox"
+	}
+	writeJSON(w, http.StatusForbidden, map[string]any{"code": "no_mailbox", "error": "This account has no mailbox yet. Your administrator can add one. If they have just done so, wait a minute and sign in again."})
 }
 
 func (w *ssoBrowserResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -126,7 +137,7 @@ func (w *ssoBrowserResponse) WriteHeader(status int) {
 		return
 	}
 	w.failed = true
-	params := url.Values{"ssoError": {"1"}, "returnTo": {w.returnTo}}
+	params := url.Values{"ssoError": {cmp.Or(w.reason, "1")}, "returnTo": {w.returnTo}}
 	http.Redirect(w.ResponseWriter, w.request, "/login?"+params.Encode(), http.StatusSeeOther)
 }
 

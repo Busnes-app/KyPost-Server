@@ -18,6 +18,8 @@ import (
 	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
 
 // The table-by-table copy between a SQLite file and its Postgres schema, ported from
@@ -758,6 +760,123 @@ func Stores(ctx context.Context) ([]Store, error) {
 	}
 	return out, rows.Err()
 }
+
+// EachStore runs read for every live store of kind in one session, with the store's schema first
+// in the search path: opening 10,000 stores one after another takes minutes. read sees a store
+// as it is, since nothing brings its schema up to date here. A store whose read fails doesn't
+// stop the others, until 20 have failed; the error then is an UnreadStores, which names them.
+// It only reads and waits for no writer, nor does one wait for it.
+func EachStore(ctx context.Context, kind string, read func(Store, *sql.Tx) error) error {
+	all, err := Stores(ctx)
+	if err != nil {
+		return err
+	}
+	all = slices.DeleteFunc(all, func(s Store) bool { return s.Kind != kind || s.Pending() })
+	if len(all) == 0 {
+		return nil
+	}
+	cat, err := root(ctx)
+	if err != nil {
+		return err
+	}
+	// A transaction keeps a lock on every table it read: 50 stores fit in any lock table. And no
+	// more than a connection may touch before the pool closes it.
+	most := 50
+	if n, err := PoolMaxSchemasPerConn(); err == nil && n > 0 {
+		most = min(most, n)
+	}
+	var failed UnreadStores
+	chunk := func() error {
+		c, err := cat.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		tx, err := c.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		next := all[:min(len(all), most)]
+		there, err := existingSchemas(ctx, tx, next)
+		if err != nil {
+			return err
+		}
+		for _, s := range next {
+			all = all[1:]
+			if !there[s.Schema] { // its tables would be looked for in "public"
+				if failed.add(s, errors.New("its schema is missing")); failed.enough() {
+					return nil
+				}
+				continue
+			}
+			_, err := tx.ExecContext(ctx, `SET LOCAL search_path TO `+QuoteIdent(s.Schema)+`, public`)
+			if err == nil {
+				err = c.Raw(func(dc any) error { pgdialect.NoteSchema(dc, s.Schema); return nil })
+			}
+			if err == nil {
+				err = read(s, tx)
+			}
+			if err != nil {
+				failed.add(s, err)
+				return nil // the transaction may be over
+			}
+		}
+		return nil
+	}
+	for len(all) > 0 {
+		if err := errors.Join(chunk(), ctx.Err()); err != nil {
+			return errors.Join(append(failed.causes, err)...)
+		}
+		if failed.enough() {
+			failed.Stopped = len(all) > 0
+			break
+		}
+	}
+	if len(failed.Paths) == 0 {
+		return nil
+	}
+	return &failed
+}
+
+func existingSchemas(ctx context.Context, tx *sql.Tx, stores []Store) (map[string]bool, error) {
+	names := make([]string, len(stores))
+	for i, s := range stores {
+		names[i] = s.Schema
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT nspname FROM pg_namespace WHERE nspname = ANY(?)`, names)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	there := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		there[name] = true
+	}
+	return there, rows.Err()
+}
+
+// UnreadStores names by catalog path the stores EachStore could not read, up to 20.
+type UnreadStores struct {
+	Paths   []string
+	Stopped bool // there are more, and nobody looked at them
+	causes  []error
+}
+
+func (e *UnreadStores) add(s Store, err error) {
+	e.Paths = append(e.Paths, s.Path)
+	e.causes = append(e.causes, fmt.Errorf("%s: %w", s.Path, err))
+}
+
+// enough: these are enough to act on.
+func (e *UnreadStores) enough() bool { return len(e.Paths) >= 20 }
+
+func (e *UnreadStores) Error() string   { return errors.Join(e.causes...).Error() }
+func (e *UnreadStores) Unwrap() []error { return e.causes }
 
 // RowCounts counts every table of every catalogued schema in one snapshot, keyed by
 // catalog path then table: the check that a migration or restore committed what it

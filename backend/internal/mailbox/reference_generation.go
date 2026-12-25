@@ -171,6 +171,32 @@ func InspectRestored(path string) (generation string, pending int, err error) {
 		}
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
+	return inspectRestored(db, pg)
+}
+
+// Restored is what InspectRestored reads of one mailbox.
+type Restored struct {
+	Generation string
+	Pending    int
+}
+
+// InspectAllRestored is InspectRestored for every mailbox on Postgres, by its live path. One
+// that can't be read is missing, and the error names it.
+func InspectAllRestored(ctx context.Context) (map[string]Restored, error) {
+	out := map[string]Restored{}
+	err := dbbackend.EachStore(ctx, Kind, func(s dbbackend.Store, tx *sql.Tx) error {
+		generation, pending, err := inspectRestored(tx, true)
+		if err != nil {
+			return err
+		}
+		live, err := filepath.Abs(s.LivePath())
+		out[live] = Restored{generation, pending}
+		return err
+	})
+	return out, err
+}
+
+func inspectRestored(db interface{ QueryRow(string, ...any) *sql.Row }, pg bool) (generation string, pending int, err error) {
 	if generation, err = referenceGenerationOn(db, pg); err != nil {
 		return "", 0, err
 	}

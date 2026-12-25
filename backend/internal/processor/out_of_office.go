@@ -171,7 +171,7 @@ func spamFlagged(h mail.Header) bool {
 // as spam or delete it.
 func ruledJunk(ctx context.Context, uc userCtx, msg imapadapter.Message, uid int) bool {
 	out := rules.Evaluate(ctx, rules.EvalInput{UID: uid, MessageID: msg.ID, From: msg.Sender, To: msg.SentTo, CC: msg.CC, BCC: msg.BCC,
-		Subject: msg.Subject, Body: msg.Body, Keywords: msg.Keywords, Folder: "INBOX", Headers: uc.headers[uid]}, uc.rules)
+		Subject: msg.Subject, Body: msg.Body, Keywords: msg.Keywords, Folder: "INBOX", Headers: uc.headers[uid], Encrypted: msg.PGPEncrypted}, uc.rules)
 	for _, a := range out.Applied {
 		if a.Type == "spam" || a.Type == "delete" {
 			return true

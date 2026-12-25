@@ -90,6 +90,11 @@ export function RulesHelpModal({ isOpen, onClose }: RulesHelpModalProps) {
             by hand-editing its script) shows as script-only.
           </p>
 
+          <p>
+            Encrypted mail hides its <code>subject</code>, its <code>body</code> and most other headers. A condition on
+            them can't be judged, with or without NOT, so a rule that depends on it doesn't run on that message.
+          </p>
+
           <h4>Actions</h4>
           <p>Actions run in order, top to bottom, for any rule whose conditions match.</p>
           <table className="rules-help-table">

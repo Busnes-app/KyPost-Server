@@ -594,7 +594,8 @@ receiving refuses to run while the hold exists.
    (or `GET /api/admin/native-recovery/status`); its `nextSteps` lists what to do.
 4. Within about five minutes, back to back: `POST /api/admin/native-recovery/challenge`,
    export the signed evidence from KyIdentity, `POST .../evidence`,
-   `POST .../repair`, `POST .../release`. On the Maddy profile, stop the
+   `POST .../repair`, `POST .../release`. With more than 256 people, use
+   [a run in parts](../RESTORE.md#releasing-a-hosted-cell-or-more-than-256-people). On the Maddy profile, stop the
    original host's receiver first and add `"confirm": "original-host-decommissioned"`.
 5. Afterwards: run a KyIdentity resync, set `KYPOST_NATIVE_RESTORE_RELEASE=false`,
    re-enable your receiving profile and recreate the container. For Cloudflare,
