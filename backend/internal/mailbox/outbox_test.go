@@ -276,7 +276,7 @@ func TestNativeOutboxKilledSubmitterCannotReplay(t *testing.T) {
 	must(t, s.QueueOutbound(ctx, outboxMaster, outboxTestID, outboxTestJob()))
 	must(t, s.Close())
 	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestNativeOutboxClaimCrashHelper$")
-	child.Env = append(os.Environ(), "KYPOST_OUTBOX_CRASH_DIR="+dir)
+	child.Env = append(os.Environ(), dbbackend.EnvTestSkipStaleSweep+"=1", "KYPOST_OUTBOX_CRASH_DIR="+dir)
 	output, err := child.StdoutPipe()
 	must(t, err)
 	must(t, child.Start())

@@ -46,7 +46,7 @@ func (s *Server) UseTenancy(db *sql.DB, staffOrg string, cells []string) {
 			}
 			return tenancy.Tombstoned(context.Background(), db, tenancy.Tombstone(key, address))
 		}
-		s.ssoLifecycle.Purged = s.mailboxPurged
+		s.ssoLifecycle.Purged = s.purgedMailboxes
 	}
 }
 
@@ -148,10 +148,10 @@ func (s *Server) stillServed(w http.ResponseWriter, r *http.Request) bool {
 }
 
 // secondFactorStanding is accountStanding for the account behind a second-factor
-// challenge; a missing account is refused.
+// challenge; a missing account is refused, one that can't be read now is temporary.
 func (s *Server) secondFactorStanding(ctx context.Context, userID string) (u users.User, temporary bool, err error) {
 	if u, err = s.users.Get(userID); err != nil {
-		return u, false, err
+		return u, !errors.Is(err, users.ErrNotFound), err
 	}
 	temporary, err = s.accountStanding(u, false, s.orgServe(ctx, u.OrgID), s.requireAccountRestoreReleased(u))
 	return u, temporary, err
@@ -350,8 +350,8 @@ const exportOnlyLanding = "/settings/account?tab=export"
 var exportOnlyRoutes = map[string]bool{
 	"GET /api/auth/me": true, "GET /api/auth/csrf": true, "POST /api/auth/logout": true,
 	"POST /api/auth/oidc/step-up": true, "GET /api/auth/oidc/step-up/{id}": true, "DELETE /api/auth/oidc/step-up/{id}": true,
-	"GET /auth/sso/callback": true,
-	"GET /api/mailboxes":     true, "GET /api/export/folders": true, "POST /api/export": true, "GET /api/export/{token}": true,
+	"GET /api/auth/oidc/callback": true, "GET /auth/sso/callback": true, // the first is ssoRedirectURI
+	"GET /api/mailboxes": true, "GET /api/export/folders": true, "POST /api/export": true, "GET /api/export/{token}": true,
 	"POST /api/auth/sso/keyring-binding": true, "GET /api/contact-book": true,
 	"GET /api/contact-book/photos/{ref}": true, "GET /api/contacts/{id}/photo": true,
 }

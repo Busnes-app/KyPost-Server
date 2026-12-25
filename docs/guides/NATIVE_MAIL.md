@@ -26,7 +26,7 @@ mailbox per mailbox) instead of reading an external IMAP account:
 | Privacy trade-off | Cloudflare and its account administrators can read ordinary mail in transit and at rest in the bucket, and the published routing table shows them every address | Mail stays on your host, but your server's public address is exposed as your MX |
 | Spam scanning | Rspamd sidecar **required**; spam is filed to Junk (Cloudflare already accepted it) | Rspamd sidecar optional; with it, high scores are refused before acceptance |
 | Automatic sender blocks | No (manual blocks only) | Yes, with Rspamd |
-| Needs | Cloudflare account on Workers Paid, the domain's zone on Cloudflare | Linux x86_64, the pinned Maddy 0.9.5 binary, a TLS certificate |
+| Needs | Cloudflare account on Workers Paid, the domain's zone on Cloudflare | Linux x86_64, the pinned Maddy 0.9.8 binary, a TLS certificate |
 
 External IMAP accounts remain a permanent, supported option for anyone who
 wants neither; see [IMAP.md](./IMAP.md). Existing IMAP accounts are never
@@ -390,18 +390,21 @@ Details: [continuous Cloudflare profile](../RECEIVING_SETUP.md#continuous-cloudf
 ## 9. Receiving, profile B: Maddy on port 25
 
 Linux x86_64 only. KyPost does not download or distribute Maddy; you supply the
-exact upstream 0.9.5 binary and KyPost refuses any other.
+exact upstream 0.9.8 binary and KyPost refuses any other (self-hosted installs
+also still accept the previously pinned 0.9.5 binary
+`6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db` during the
+transition, logging a reminder to upgrade).
 
 1. **Get and verify the binary** (outside the checkout, as yourself):
 
    ```sh
    d=$(mktemp -d)
-   curl -fL https://github.com/foxcpp/maddy/releases/download/v0.9.5/maddy-0.9.5-x86_64-linux-musl.tar.zst -o "$d/maddy.tar.zst"
-   echo "665cb3ffc43dcad0b904bb2792f31cd1025e484b0bacaf4ece06e2bd0091d5e2  $d/maddy.tar.zst" | sha256sum -c -
+   curl -fL https://github.com/foxcpp/maddy/releases/download/v0.9.8/maddy-0.9.8-x86_64-linux-musl.tar.zst -o "$d/maddy.tar.zst"
+   echo "71774e8cf8cd205cb6887c2cfb82933aaf4ab9201da4db62c58f530df179e28c  $d/maddy.tar.zst" | sha256sum -c -
    tar --zstd -xf "$d/maddy.tar.zst" -C "$d"
-   echo "6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db  $d/maddy-0.9.5-x86_64-linux-musl/maddy" | sha256sum -c -
+   echo "c4f9fe43caac9f193679f97f8763337ea17cb02748dba0ef22d955ebb9c3a242  $d/maddy-0.9.8-x86_64-linux-musl/maddy" | sha256sum -c -
    sudo install -d -m 755 /opt/kypost-receiving
-   sudo install -m 755 "$d/maddy-0.9.5-x86_64-linux-musl/maddy" /opt/kypost-receiving/maddy
+   sudo install -m 755 "$d/maddy-0.9.8-x86_64-linux-musl/maddy" /opt/kypost-receiving/maddy-0.9.8
    ```
 
    The hash pins content; the upstream signature is not verified, and Maddy's
@@ -438,7 +441,7 @@ exact upstream 0.9.5 binary and KyPost refuses any other.
    publish host port 25 to it on a public address:
 
    ```dotenv
-   KYPOST_MADDY_BINARY=/opt/kypost-receiving/maddy
+   KYPOST_MADDY_BINARY=/opt/kypost-receiving/maddy-0.9.8
    KYPOST_RECEIVING_TLS_DIR=/absolute/path/to/tls
    KYPOST_RECEIVING_HOSTNAME=mail.example.com
    KYPOST_SMTP_BIND=<public host address>
@@ -594,7 +597,8 @@ receiving refuses to run while the hold exists.
    (or `GET /api/admin/native-recovery/status`); its `nextSteps` lists what to do.
 4. Within about five minutes, back to back: `POST /api/admin/native-recovery/challenge`,
    export the signed evidence from KyIdentity, `POST .../evidence`,
-   `POST .../repair`, `POST .../release`. On the Maddy profile, stop the
+   `POST .../repair`, `POST .../release`. With more than 256 people, use
+   [a run in parts](../RESTORE.md#releasing-a-hosted-cell-or-more-than-256-people). On the Maddy profile, stop the
    original host's receiver first and add `"confirm": "original-host-decommissioned"`.
 5. Afterwards: run a KyIdentity resync, set `KYPOST_NATIVE_RESTORE_RELEASE=false`,
    re-enable your receiving profile and recreate the container. For Cloudflare,
@@ -660,7 +664,7 @@ the container `/kypost/logs/api.err.log`, `daemon.err.log`, `receiver.log`,
 | `452 4.2.2 Mailbox full` / `452 4.3.1 Insufficient system storage` | Mailbox quota reached / drive reserve reached | Free space or raise the quota; senders retry |
 | `554 5.6.0 Message headers cannot be stored` | A header field over 64 KiB; permanent refusal | None needed; the sender's mail is malformed or hostile |
 | `451 4.3.0 Sender blocks unreadable` | Damaged sender block list | Restore it from backup; senders retry |
-| Receiver `FATAL`, container restarting | Launcher refused; see `receiver.err.log` for `native receiver refused:` followed by `engine hash differs from the qualified Maddy 0.9.5 binary`, `mount the qualified executable read-only as a regular nonsymlink file`, `only the qualified Linux x86_64 engine is supported`, or `enable all three native receiver flags after domain setup and receiving init`; or a configuration error such as `receiving certificate must currently be valid for the explicit hostname` | Fix the binary, certificate, hostname or spool; a persistent failure stops the container on purpose |
+| Receiver `FATAL`, container restarting | Launcher refused; see `receiver.err.log` for `native receiver refused:` followed by `engine hash differs from the qualified Maddy 0.9.8 binary`, `mount the qualified executable read-only as a regular nonsymlink file`, `only the qualified Linux x86_64 engine is supported`, or `enable all three native receiver flags after domain setup and receiving init`; or a configuration error such as `receiving certificate must currently be valid for the explicit hostname` | Fix the binary, certificate, hostname or spool; a persistent failure stops the container on purpose |
 | Cloudflare `status` shows `uninitialized` | No Worker credentials | `receiving cloudflare init` (section 8) |
 | Cloudflare `status` shows `fenced` | This is a restored instance, or another instance took over | Leave it, or `receiving cloudflare takeover --confirm move-receiving-here` on the host that should receive |
 | `oldestUnpickedWarning: true` | Mail has waited in R2 over an hour | Check Rspamd, domain proof, disk space, `fenced` and `error` detail |

@@ -71,7 +71,7 @@ func TestNativeReceivingCommandHelper(t *testing.T) {
 }
 
 func TestNativeReceivingMaddyRuntime(t *testing.T) {
-	for _, mode := range []string{"direct", "configured-limits", "launcher", "supervised", "supervised_partial", "rspamd"} {
+	for _, mode := range []string{"direct", "transitional-0.9.5", "configured-limits", "launcher", "supervised", "supervised_partial", "rspamd"} {
 		t.Run(mode, func(t *testing.T) { testNativeReceivingMaddyRuntime(t, mode) })
 	}
 }
@@ -98,15 +98,22 @@ func testNativeReceivingMaddyRuntime(t *testing.T, mode string) {
 		t.Skip("set RECEIVING_PROOF_IMAGE to the locally built image for Supervisor qualification")
 	}
 	binary := os.Getenv("MADDY_PROOF_BINARY")
-	if binary == "" {
-		t.Skip("set MADDY_PROOF_BINARY to pinned Maddy 0.9.5")
+	wantHash := "c4f9fe43caac9f193679f97f8763337ea17cb02748dba0ef22d955ebb9c3a242"
+	if mode == "transitional-0.9.5" {
+		binary = os.Getenv("MADDY_LEGACY_PROOF_BINARY")
+		wantHash = "6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db"
+		if binary == "" {
+			t.Skip("set MADDY_LEGACY_PROOF_BINARY to pinned Maddy 0.9.5")
+		}
+	} else if binary == "" {
+		t.Skip("set MADDY_PROOF_BINARY to pinned Maddy 0.9.8")
 	}
 	data, err := os.ReadFile(binary)
 	if err != nil {
 		t.Fatal(err)
 	}
 	hash := sha256.Sum256(data)
-	if hex.EncodeToString(hash[:]) != "6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db" {
+	if hex.EncodeToString(hash[:]) != wantHash {
 		t.Fatal("unqualified receiving binary")
 	}
 	r, created := receivingFixture(t)
@@ -345,17 +352,10 @@ with open(sys.argv[2], "w") as out:
 	}
 	// The public hop is post-quantum for a sender that offers the hybrid, and still open
 	// to a classical one (docs/superpowers/specs/2026-11-28-receiving-worker-cells-design.md).
-	// The bare binary's DefaultGODEBUG has the hybrid off; the launcher turns it on.
-	// Go 1.27.5 changed the default client (GODEBUG tlsdemote256ecc): this Go test
-	// client now sends P-384 ahead of X25519, and the pinned maddy (Go 1.26.3, hybrid
-	// off) takes it. Still a NIST classical group, stronger than X25519; the hybrid
-	// stays first wherever it is on, and the P-256-only sender below is still served.
-	want := tls.X25519MLKEM768
-	if mode == "direct" || mode == "rspamd" {
-		want = tls.CurveP384
-	}
-	if state, ok := client.TLSConnectionState(); !ok || state.CurveID != want {
-		t.Fatalf("STARTTLS negotiated %v, want %v", state.CurveID, want)
+	// Maddy 0.9.8 (Go 1.27.4) negotiates X25519MLKEM768 by default in every mode; the P-256-only
+	// sender below proves classical clients still connect.
+	if state, ok := client.TLSConnectionState(); !ok || state.CurveID != tls.X25519MLKEM768 {
+		t.Fatalf("STARTTLS negotiated %v, want %v", state.CurveID, tls.X25519MLKEM768)
 	}
 	classical, err := smtp.Dial(address)
 	if err != nil {

@@ -358,3 +358,35 @@ func TestContactsExportStopsOnHold(t *testing.T) {
 		update(true)
 	}
 }
+
+// People on hold keep their key in the lookup, as in WKD: their mail still arrives, and
+// without the key senders would write it unencrypted. Who is on hold looks up nothing.
+func TestKeysOfPeopleOnHoldAreStillFound(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	s := fx.srv
+	sender := hostedAddress(fx, fx.a.User, "")
+	equipPQKey(t, s, must1(s.users.Get(fx.a.ID)), sender, testV6Key(t, sender, true))
+	address := hostedAddress(fx, fx.b.User, "")
+	want := equipPQKey(t, s, must1(s.users.Get(fx.b.ID)), address, testV6Key(t, address, true)).PGPPublicKey
+	found := func(why string) {
+		t.Helper()
+		if got := askRecipientFromApp(t, s, fx.a.ID, "resolve", address); !got.Usable || got.PublicKey != want {
+			t.Errorf("%s: %+v", why, got)
+		}
+		if got := askRecipientFromApp(t, s, fx.a.ID, "check", address); !got.HasKey {
+			t.Errorf("%s, check: %+v", why, got)
+		}
+	}
+	for name, h := range orgHolds {
+		setOrg(t, s.tenancy, orgB, h.status, h.enabled, `{}`)
+		found(name)
+		for _, endpoint := range []string{"check", "resolve"} {
+			if rec := postKeys(s, fx.b.ID, endpoint, fmt.Sprintf(`{"addresses":[%q]}`, sender)); rec.Code != http.StatusForbidden || nativeErrorCode(rec) != "org_not_active" {
+				t.Errorf("%s, asking themselves: %d %s", name, rec.Code, rec.Body)
+			}
+		}
+	}
+	setOrg(t, s.tenancy, orgB, "active", true, `{}`)
+	must1(s.users.SetPaused(fx.b.ID, true))
+	found("app off for the person")
+}

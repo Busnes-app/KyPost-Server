@@ -29,6 +29,7 @@ import (
 
 	classifier "github.com/Busnes-app/kypost-server/backend/internal/adapters/classifier"
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/api"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
@@ -123,6 +124,7 @@ func TestHostedPresealVerdicts(t *testing.T) {
 	}
 	t.Cleanup(p.Stop)
 	p.SetOrgGate(&tenancy.Gate{DB: r.tenancy})
+	p.SetMemberKeys(api.MemberKeys(logger, r.accounts, r.state, r.tenancy, r.configDir, r.stateDir))
 	r.hostedPoller = p
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

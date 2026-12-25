@@ -1,0 +1,35 @@
+From: me@local.test
+To: you@local.test
+Cc: c@local.test
+Subject: [Encrypted] Email sent by Krotri Mail
+Date: Wed, 23 Dec 2026 10:00:00 GMT
+MIME-Version: 1.0
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary="kypost-pgp-boundary-37651486f91ef937875fcffc"
+
+This is an OpenPGP/MIME encrypted message (RFC 3156).
+--kypost-pgp-boundary-37651486f91ef937875fcffc
+Content-Type: application/pgp-encrypted
+Content-Description: PGP/MIME version identification
+
+Version: 1
+
+--kypost-pgp-boundary-37651486f91ef937875fcffc
+Content-Type: application/octet-stream; name="encrypted.asc"
+Content-Description: OpenPGP encrypted message
+Content-Disposition: inline; filename="encrypted.asc"
+
+-----BEGIN PGP MESSAGE-----
+Version: BCPG v1.87
+
+wV4DO8arm0rVc+8SAQdAan/nx/2sS0AhoalOJjJ1hudOxWVzQ8HzAkvOrL1s7lgw
+uOE33FW/tqt2704BJX4Jur9eb81Q5vNzernx+UgtTk8Rh8LG8gTHDculqfrc+nGB
+0sAyAX5VP24RdivvXr2ZwQdCS9Qn/8s+t5h86MfsKFcTp+qXRlwRY6IZ8VcMy4t6
+LfYKI8z+gaC329aU7Dgmx0BVMjrY2qg+oD4ml+8T0mo5sOg1nNPxyUA2nknI0HAX
+r5fKLqtbK9KheywWE846Nlh6j7QNeNYorZyX7KTnY0s7fDVYssOiWnNdWTi3lYe4
+e/su/a1UMIRTIiJJl960qZwLviFYvCSn4h7D3ENgE9VxwFpnWyWDVIW2VzgEtz4/
+Aa2Mpbb0secQuTt2kKN7orwEERb/x7kWuo2/x9Lg6i+HBxzPJt+vUszlmXf9atdp
+IKZ6O98=
+=1Mhk
+-----END PGP MESSAGE-----
+
+--kypost-pgp-boundary-37651486f91ef937875fcffc--

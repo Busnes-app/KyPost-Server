@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -539,6 +540,25 @@ func TestAppsEncryptedMailIsRecognised(t *testing.T) {
 		})
 	}
 
+	// Only a stored copy is held to a control part with nothing but its version.
+	for control, want := range map[string]bool{
+		"Version: 1": true, "version: 1\r\n\r\n \t": true,
+		"Version: 1\r\nprivate draft text": false, "private: draft text\r\nVersion: 1": false, "Version: 1\r\nVersion: 1": false,
+	} {
+		raw := []byte(strings.Replace(native, "\r\n\r\nVersion: 1", "\r\n\r\n"+control, 1))
+		if EndToEndEncrypted(raw) != want {
+			t.Errorf("control part %q: encrypted %v", control, !want)
+		}
+		c, _ := fixture(t, cleanVerdict)
+		if verdict, err := Check(context.Background(), c, one("you@outside.test", raw), []string{"local.test"}, false); err != nil || verdict != "encrypted_small" {
+			t.Errorf("outgoing with control part %q: %s %v", control, verdict, err)
+		}
+	}
+	hidden := "Content-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString([]byte("Version: 1\r\nprivate draft text"))
+	if EndToEndEncrypted([]byte(strings.Replace(native, "\r\n\r\nVersion: 1", "\r\n"+hidden, 1))) {
+		t.Error("text hidden in base64 passed")
+	}
+
 	// Anything readable around the parts, also where a MIME reader would skip it.
 	const boundary = "kypost-pgp-boundary-0a1b"
 	const first, last = "--" + boundary + "\r\nContent-Type: application/pgp-encrypted", "--" + boundary + "--"
@@ -766,5 +786,71 @@ func TestUnknownTransferEncodingRefused(t *testing.T) {
 	plain := []byte("From: b@local.test\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: Quoted-Printable\r\n\r\nhi=20\r\n")
 	if _, err := Check(context.Background(), c, one("a@outside.test", plain), []string{"local.test"}, false); err != nil {
 		t.Fatalf("quoted-printable body: %v", err)
+	}
+}
+
+// A pasted picture is a data: address in the text: a file like any other, for outside recipients
+// and in the first week, however the part is written.
+func TestFilesInsideTheTextAreFiles(t *testing.T) {
+	c := config.OutboundScanConfig{Enabled: true, Rspamd: "http://127.0.0.1:1/checkv2", RejectScore: 15, Timeout: time.Second}
+	page := func(headers, body string) []byte {
+		return []byte("From: b@local.test\r\nTo: a@local.test\r\nMIME-Version: 1.0\r\n" + headers + "\r\n" + body)
+	}
+	const html = "Content-Type: text/html; charset=utf-8\r\n"
+	picture := `<p>hi</p><img src="data:image/png;base64,AAAA">`
+	for name, raw := range map[string][]byte{
+		"picture":           page(html, picture),
+		"base64":            page(html+"Content-Transfer-Encoding: base64\r\n", base64.StdEncoding.EncodeToString([]byte(picture))),
+		"quoted-printable":  page(html+"Content-Transfer-Encoding: quoted-printable\r\n", `<img src=3D"da=`+"\r\n"+`ta:image/png;base64,AAAA">`),
+		"entities":          page(html, `<img src="&#100;ata:image/png,x">`),
+		"case and spaces":   page(html, `<IMG SRC=" DA`+"\t"+`TA:image/png,x">`),
+		"a link":            page(html, `<a href="data:application/pdf;base64,AAAA">x</a>`),
+		"style":             page(html, `<p style="background:url('data:image/png,x')">x</p>`),
+		"style sheet":       page(html, `<style>p{background:url(data:image/png,x)}</style>`),
+		"srcset":            page(html, `<img srcset="https://x.test/a.png, data:image/png,x 2x">`),
+		"wide characters":   page("Content-Type: text/html; charset=utf-16\r\n", "x"),
+		"in an alternative": page("Content-Type: multipart/alternative; boundary=x\r\n", "--x\r\n\r\nhi\r\n--x\r\n"+html+"\r\n"+picture+"\r\n--x--\r\n"),
+	} {
+		_, warm := Check(t.Context(), c, one("a@local.test", raw), []string{"local.test"}, true)
+		_, out := Check(t.Context(), c, one("a@outside.test", raw), []string{"local.test"}, false)
+		if warm != ErrWarmupFiles || out != ErrFiles {
+			t.Errorf("%s: %v and %v", name, warm, out)
+		}
+		if _, err := Check(t.Context(), c, one("a@local.test", raw), []string{"local.test"}, false); err != nil {
+			t.Errorf("%s between members later: %v", name, err)
+		}
+	}
+	for name, body := range map[string]string{
+		"words":        `<p>data: see below</p><!-- data:image/png -->`,
+		"a title":      `<img alt="data: sales" title="Data: 2026" src="https://x.test/a.png">`,
+		"in a query":   `<a href="https://x.test/?u=data:1">x</a>`,
+		"plain images": `<img src="https://x.test/a.png"><img src="cid:1">`,
+	} {
+		if _, err := Check(t.Context(), c, one("a@local.test", page(html, body)), []string{"local.test"}, true); err != nil || HTMLFile(body) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// The web app counts files in the text before it encrypts, without this scanner: both must give
+// the same answer (frontend/src/app/compose.ts, filesInText).
+func TestFilesInTheTextAsTheWebAppCountsThem(t *testing.T) {
+	raw, err := os.ReadFile("../../../testdata/files-in-text.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases struct{ Files, None map[string]string }
+	if err := json.Unmarshal(raw, &cases); err != nil || len(cases.Files) == 0 || len(cases.None) == 0 {
+		t.Fatal(len(cases.Files), len(cases.None), err)
+	}
+	for name, text := range cases.Files {
+		if !HTMLFile(text) {
+			t.Errorf("not found: %s", name)
+		}
+	}
+	for name, text := range cases.None {
+		if HTMLFile(text) {
+			t.Errorf("taken for a file: %s", name)
+		}
 	}
 }

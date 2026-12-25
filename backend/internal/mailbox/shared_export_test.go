@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/s3"
 	"github.com/jackc/pgx/v5"
@@ -17,11 +18,13 @@ import (
 // fixed stores and so cannot live in this package.
 
 // WatchSearchFetchesForTest records every search body fetch until the
-// returned func is called.
+// returned func is called. Until then a search has a minute, however slow the machine is.
 func WatchSearchFetchesForTest() (fetches *[][]int64, stop func()) {
 	fetches = new([][]int64)
+	limit := searchTime
+	searchTime = time.Minute
 	searchFetched = func(ids []int64) { *fetches = append(*fetches, append([]int64(nil), ids...)) }
-	return fetches, func() { searchFetched = nil }
+	return fetches, func() { searchFetched, searchTime = nil, limit }
 }
 
 const SearchBatchBytes = searchBatchBytes
@@ -124,4 +127,21 @@ func (s *Store) ReplacedDuringLossCheckForTest(ctx context.Context, replace func
 	}
 	s.bodyLost(ctx, missing[0].id, fmt.Errorf("%w: %w", errUnavailable, fs.ErrNotExist))
 	return nil
+}
+
+// DueNowForTest ends the pause before job id's next attempt.
+func DueNowForTest(t *testing.T, s *Store, id string) {
+	t.Helper()
+	var err error
+	if s.shared == nil {
+		_, err = s.db.ExecContext(t.Context(), "UPDATE outbox_deliveries SET next_attempt=0 WHERE job=?", id)
+	} else {
+		err = s.tx(t.Context(), false, true, func(ctx context.Context, tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, "UPDATE kypost_mail.outbox_deliveries SET next_attempt = 0 WHERE org_id = $1 AND mailbox_id = $2 AND job = $3", s.org(), s.mbx(), id)
+			return err
+		})
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
 }

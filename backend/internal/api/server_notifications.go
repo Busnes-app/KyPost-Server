@@ -721,17 +721,21 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 		return
 	}
 	defer release()
-	store, err := s.userStore(ownerID)
-	if errors.Is(err, users.ErrNotFound) { // removed since the token was made
+	u, err := s.users.Get(ownerID)
+	if err != nil && !errors.Is(err, users.ErrNotFound) {
+		writeUnavailable(w)
+		return
+	}
+	if err != nil || !u.Active { // removed or ended since the token was made
 		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
 		return
 	}
+	store, err := s.userStore(ownerID)
 	if err != nil {
-		http.Error(w, "failed to open user state", http.StatusInternalServerError)
+		writeUnavailable(w)
 		return
 	}
-	u, err := s.users.Get(ownerID)
-	if err != nil || !u.Active || store.SubscriberID() != subscriberID {
+	if store.SubscriberID() != subscriberID {
 		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
 		return
 	}
@@ -938,6 +942,11 @@ func (s *Server) persistNativeDevice(w http.ResponseWriter, r *http.Request, sto
 		device.ExpiresAt = nowUnix + int64(state.HostedNativeDeviceIdleTTL/time.Second)
 		device.HardExpiresAt = nowUnix + int64(state.HostedNativeDeviceHardTTL/time.Second)
 		device.ExpiresAt, device.HardExpiresAt, _ = state.HostedNativeDeviceBounds(device)
+	}
+	if err := s.freeNativeDeviceSlot(r.Context(), store, ownerID, device.DeviceID, time.Now()); err != nil {
+		s.logger.Error("no room made for a new phone", "user_id", ownerID, "error", err.Error())
+		writeUnavailable(w)
+		return "", 0, false
 	}
 	if err := upsert(device); err != nil {
 		// See the same branch on the web-push subscription handler: at the cap

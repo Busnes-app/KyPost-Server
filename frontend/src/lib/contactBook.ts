@@ -1,3 +1,4 @@
+import { mailAddress } from "./mailAddress";
 import type { Group } from "../api/groups";
 import { openEnvelope, sealEnvelope, type CachedKek } from "../ky-ui/keyring.js";
 import { apiURL, getJSON, HttpError, putJSON, postJSON } from "../api/client";
@@ -298,6 +299,19 @@ export async function prepareRow(input: ContactInput, old?: Contact) {
   return row;
 }
 
+export type SavedKey = {
+  publicKey: string;
+  fingerprint: string;
+  version: number;
+  capability: "pq" | "v6" | "v4";
+  /** A person confirmed it. */
+  confirmed: boolean;
+  /** It can encrypt now: not expired, revoked or damaged. */
+  encrypts: boolean;
+  /** What this copy revokes: fingerprints of the key itself or of its subkeys. */
+  revoked: string[];
+};
+
 async function confirmedKeys(row: Contact) {
   const keys: { publicKey: string; info: KeyInfo }[] = [];
   for (const [publicKey, pin, verified, secondary] of [
@@ -312,9 +326,49 @@ async function confirmedKeys(row: Contact) {
   return keys;
 }
 
-function capability(info: KeyInfo) {
+function capability(info: KeyInfo): SavedKey["capability"] {
   if (info.version !== 6) return "v4";
   return info.encryptionAlgorithm === 35 ? "pq" : "v6";
+}
+
+/** Versions of our own keys that can sign now; v4 alone while the ring is locked. */
+export async function signingVersionsNow(): Promise<Set<number>> {
+  if (!isUnlocked()) return new Set([4]);
+  return new Set((await parseKeyring(requireUnlockedKeyMaterial())).activeKeys
+    .filter(({ info }) => !info.expires || info.expires * 1000 > Date.now())
+    .map(({ info }) => info.version));
+}
+
+/** Every key the address book holds for each address (lower case), confirmed or not. */
+export async function savedKeys(addresses: string[]): Promise<Map<string, SavedKey[]>> {
+  const out = new Map<string, SavedKey[]>();
+  if (!privateContacts()) return out;
+  await pgpEngine(); // an engine that can't load says nothing about a key
+  return withBook(async rows => {
+    for (const address of addresses.map(a => a.trim().toLowerCase())) {
+      const keys: SavedKey[] = [];
+      for (const row of rows.filter(r => r.emails?.some(e => (mailAddress(e.value) || e.value.trim()).toLowerCase() === address))) {
+        for (const [publicKey, pin, verified, version] of [
+          [row.pgpKeyV6, row.pgpKeyV6Fingerprint, row.pgpKeyV6Verified, 6],
+          [row.pgpKey, row.pgpKeyFingerprint, row.pgpKeyVerified, 4],
+        ] as const) {
+          if (!publicKey) continue;
+          const info = await publicInfo(publicKey).catch(() => null);
+          // Damaged, or not the key that was confirmed. It still says that a key was.
+          const damaged = !info || (verified && info.fingerprint !== pin) || (version === 6 && info.version !== 6);
+          keys.push(damaged
+            ? { publicKey, fingerprint: pin ?? "", version, capability: version === 6 ? "v6" : "v4", confirmed: Boolean(verified), encrypts: false, revoked: [] }
+            : {
+              publicKey, fingerprint: info.fingerprint, version: info.version, capability: capability(info), confirmed: Boolean(verified),
+              encrypts: Boolean(info.encryptionAlgorithm) && (!info.expires || info.expires * 1000 > Date.now()),
+              revoked: info.revoked
+            });
+        }
+      }
+      if (keys.length) out.set(address, keys);
+    }
+    return out;
+  }, false);
 }
 
 // A stored certificate is authoritative for its addresses. An unconfirmed or
@@ -325,11 +379,7 @@ export async function localRecipients(addresses: string[], sending: boolean, sig
     const unknown: string[] = [];
     // Use the same active signing material as pgpClient. A locked preview
     // keeps the compatible v4 choice until the user unlocks the ring.
-    const signingVersions = sign && isUnlocked()
-      ? new Set((await parseKeyring(requireUnlockedKeyMaterial())).activeKeys
-        .filter(({ info }) => !info.expires || info.expires * 1000 > Date.now())
-        .map(({ info }) => info.version))
-      : undefined;
+    const signingVersions = sign ? await signingVersionsNow() : undefined;
     for (const address of addresses) {
       const matches = rows.filter(row => row.emails?.some(e => e.value.trim().toLowerCase() === address.trim().toLowerCase())
         && (row.pgpKey || row.pgpKeyV6 || row.discoverySuppressed));
@@ -344,7 +394,7 @@ export async function localRecipients(addresses: string[], sending: boolean, sig
       }
       const keys = matches.length === 1 ? (await confirmedKeys(row)).filter(({ info }) =>
         info.encryptionAlgorithm && (!info.expires || info.expires * 1000 > Date.now())) : [];
-      const selected = keys.find(({ info }) => !sign || (signingVersions ? signingVersions.has(info.version) : info.version === 4));
+      const selected = keys.find(({ info }) => !signingVersions || signingVersions.has(info.version));
       if (!selected) {
         if (sending && keys.length) throw new Error("Unlock a compatible signing key or turn off signing for " + address + ".");
         if (sending) throw new Error("Check and confirm the PGP key for " + address + " in Contacts before sending.");

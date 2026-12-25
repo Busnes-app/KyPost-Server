@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -548,5 +550,58 @@ func TestMultiTenantSyncRefusesOIDCClientSecret(t *testing.T) {
 	}
 	if got := directoryStatus(t, postDirectory(t, single, oidcSecret, "user.created", "ev-h19-single-oidc", 1, scimUser("h19-single", "h19_single", true))); got != "applied" {
 		t.Fatalf("single-tenant client-secret fallback: status %q, want applied", got)
+	}
+}
+
+// TestDirectoryEndsAccessWhateverTheName: KyIdentity only trims names. One this server can't
+// use refuses somebody active, but never keeps an access from ending. Nor does an address.
+func TestDirectoryEndsAccessWhateverTheName(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	srv := fx.srv
+	issuer := srv.ssoStore.Load().IssuerURL
+	n := 0
+	for what, name := range map[string]string{"too long": strings.Repeat("n", 257), "an invisible character": "an\u200bna", "a control character": "an\x00na"} {
+		for _, end := range []string{"user.updated", "user.deleted", "user.erased"} {
+			for _, known := range []bool{true, false} {
+				n++
+				sub, revision := fmt.Sprintf("name-%d", n), 0
+				send := func(eventType, name string, active bool, change map[string]any) *httptest.ResponseRecorder {
+					t.Helper()
+					revision++
+					u := orgUser(sub, orgA, active)
+					u["userName"] = name
+					if !active {
+						u["emails"] = []map[string]any{{"value": name + "@example.test", "type": "mailbox"}}
+					}
+					maps.Copy(u, change)
+					return postDirectory(t, srv, testSyncKey, eventType, fmt.Sprintf("%s-%d", sub, revision), revision, u)
+				}
+				label := fmt.Sprintf("%s, %s, known %v", what, end, known)
+				if known {
+					rec := send("user.created", "u_"+sub, true, nil)
+					finishProvisioning(t, srv, rec, sub)
+					if rec := send("user.updated", name, true, nil); rec.Code != http.StatusBadRequest {
+						t.Fatalf("%s: active: %d %s", label, rec.Code, rec.Body)
+					}
+					// The app off for the organisation: paused, and the name stays as it was.
+					directoryStatus(t, send("user.updated", name, false, map[string]any{"ky_reason": sso.LogoutOrgNotActive}))
+					u, err := srv.users.GetBySSOSub(sub)
+					if d, _, derr := srv.ssoLifecycle.Directory(issuer, sub); err != nil || derr != nil || !u.Paused || !u.Active || d.Resource.UserName != "u_"+sub || len(d.Resource.Emails) != 2 {
+						t.Fatalf("%s: paused: %+v %+v %v %v", label, u, d.Resource, err, derr)
+					}
+				}
+				if rec := send(end, name, false, nil); rec.Code != http.StatusOK {
+					t.Fatalf("%s: %d %s", label, rec.Code, rec.Body)
+				}
+				u, err := srv.users.GetBySSOSub(sub)
+				if gone := errors.Is(err, users.ErrNotFound); !gone && (err != nil || u.Active) || gone && known && end != "user.erased" {
+					t.Fatalf("%s: %+v %v", label, u, err)
+				}
+				d, stored, err := srv.ssoLifecycle.Directory(issuer, sub)
+				if err != nil || stored && (d.Active || d.Resource != nil && (d.Resource.UserName != "" || d.Resource.Emails != nil)) || !stored && end != "user.erased" {
+					t.Fatalf("%s: stored %v %+v %v", label, stored, d, err)
+				}
+			}
+		}
 	}
 }

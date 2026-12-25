@@ -269,7 +269,8 @@ func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope) error 
 }
 
 // recordPurgedDevices stores why for every phone of id whose row is still there, before any
-// step deletes it: the last step keeps of it only what names nobody (state.PurgeUsers).
+// step deletes it: the last step keeps of it only what names nobody (state.PurgeUsers). The
+// records of phones whose sign-in had ended before start again, so that none lapses meanwhile.
 //
 // Under the lock (holdUserPairing) a pairing holds from its erasureBegun check to its write: one that passed
 // the check has written its row by now, and none is written after this.
@@ -286,7 +287,7 @@ func (s *Server) recordPurgedDevices(ctx context.Context, id string) error {
 	for i := range devices {
 		devices[i].UserID = id
 	}
-	return s.recordRevokedNativeDevice(ctx, devices...)
+	return errors.Join(s.restartEndedNativeDevices(ctx, id), s.recordRevokedNativeDevice(ctx, devices...))
 }
 
 // erasureBegun reports whether the purge of userID or of its organisation was recorded. That
@@ -673,6 +674,9 @@ func (s *Server) purgeLeft(ctx context.Context, snap tenancy.PurgeSnapshot, gone
 	return left, errors.Join(errs...)
 }
 
+// errErasureNotRecorded stands in the log for a failure whose own text may name the member.
+var errErasureNotRecorded = errors.New("member erasure not recorded")
+
 // eraseMember applies a signed user.erased (multi-tenant only): one member's own Delete
 // everything (K "Delete everything"). The replay ledger is checked before taking the org
 // fence and again under both the exclusive org fence and the global directory fence
@@ -692,8 +696,7 @@ func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer stri
 		return
 	}
 	if err != nil {
-		s.logger.Error("directory event was not applied", "event_id", event.ID, "error", err.Error())
-		http.Error(w, "directory event was not applied", http.StatusInternalServerError)
+		s.writeSyncNotApplied(w, event.ID, body, err)
 		return
 	}
 	if seen {
@@ -703,12 +706,7 @@ func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer stri
 	run := func(ctx context.Context) error {
 		fctx, releaseDir, err := s.ssoLifecycle.LockDirectoryContext(ctx)
 		if err != nil {
-			if isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-				writeSyncBusy(w)
-				return nil
-			}
-			s.logger.Error("directory event was not applied", "event_id", event.ID, "error", err.Error())
-			http.Error(w, "directory event was not applied", http.StatusInternalServerError)
+			s.writeSyncNotApplied(w, event.ID, body, err)
 			return nil
 		}
 		defer releaseDir()
@@ -719,8 +717,7 @@ func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer stri
 			return nil
 		}
 		if err != nil {
-			s.logger.Error("directory event was not applied", "event_id", event.ID, "error", err.Error())
-			http.Error(w, "directory event was not applied", http.StatusInternalServerError)
+			s.writeSyncNotApplied(w, event.ID, body, err)
 			return nil
 		}
 		if seen {
@@ -729,10 +726,7 @@ func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer stri
 		}
 
 		if _, status, err := s.bindDirectoryOrg(fctx, issuer, event.ID, body, &u); err != nil {
-			if status == http.StatusServiceUnavailable {
-				w.Header().Set("Retry-After", "1")
-			}
-			http.Error(w, err.Error(), status)
+			s.writeSyncRefusal(w, event.ID, body, status, err)
 			return nil
 		}
 
@@ -762,21 +756,13 @@ func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer stri
 			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 			return nil
 		case errors.As(err, &refusal):
-			if refusal.status == http.StatusServiceUnavailable {
-				w.Header().Set("Retry-After", "1")
-			}
-			http.Error(w, refusal.Error(), refusal.status)
-			return nil
-		case !beginFailed && (isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)):
-			writeSyncBusy(w)
+			s.writeSyncRefusal(w, event.ID, body, refusal.status, refusal.err)
 			return nil
 		case beginFailed:
-			s.logger.Error("member erasure not recorded; the sender retries", "event_id", event.ID)
-			http.Error(w, "directory event was not applied", http.StatusInternalServerError)
+			s.writeSyncNotApplied(w, event.ID, body, errErasureNotRecorded)
 			return nil
 		case err != nil:
-			s.logger.Error("directory event was not applied", "event_id", event.ID, "error", err.Error())
-			http.Error(w, "directory event was not applied", http.StatusInternalServerError)
+			s.writeSyncNotApplied(w, event.ID, body, err)
 			return nil
 		}
 		if status != sso.DirectoryAlreadyApplied {
@@ -786,12 +772,10 @@ func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer stri
 		return nil
 	}
 	if err := s.withAccountOrgFence(r.Context(), org, false, run); err != nil {
-		if isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			writeSyncBusy(w)
-			return
+		if !isSyncBusy(err) {
+			err = errErasureNotRecorded
 		}
-		s.logger.Error("member erasure not recorded; the sender retries", "event_id", event.ID)
-		http.Error(w, "directory event was not applied", http.StatusInternalServerError)
+		s.writeSyncNotApplied(w, event.ID, body, err)
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/outboundscan"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/sendas"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -89,6 +90,9 @@ type clientEncryptedSendRequest struct {
 	// In-Reply-To and References to every delivery and the Sent copy.
 	ReplyToMessageID string `json:"replyToMessageId,omitempty"`
 	ReplyToMailbox   string `json:"replyToMailbox,omitempty"`
+	// Signed says whether the client signed the deliveries, which this server
+	// can't see inside ciphertext. Mail from a masked address must say false.
+	Signed *bool `json:"signed,omitempty"`
 }
 
 type clientEncryptedDelivery struct {
@@ -132,6 +136,9 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 	var all []string
 	seenRecipients := map[string]bool{}
 	for i, delivery := range req.Deliveries {
+		if !s.asciiRecipients(w, delivery.Recipients) {
+			return
+		}
 		recipients, rerr := parseDeliveryRecipients(delivery.Recipients)
 		if rerr != nil {
 			http.Error(w, fmt.Sprintf("delivery %d: %s", i, rerr), http.StatusBadRequest)
@@ -251,6 +258,11 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 		if refused {
 			return
 		}
+		masked, err := s.maskedFrom(a, from)
+		if err != nil {
+			http.Error(w, "address settings unreadable; nothing was sent", http.StatusServiceUnavailable)
+			return
+		}
 		personal, name := personalFrom(true, a, ac.UserID, from, ""), s.senderName(ac.UserID)
 		deliveries := []mailbox.OutboundDelivery{}
 		for i, delivery := range req.Deliveries {
@@ -259,14 +271,48 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 			if len(recipients) == 0 || raw == "" {
 				continue
 			}
+			if s.encryptedOnly() {
+				raw = string(outboundscan.WithoutNames([]byte(raw)))
+			}
 			if err := validateDeliveryFrom(raw, from); err != nil {
 				http.Error(w, fmt.Sprintf("delivery %d: %s", i, err), http.StatusForbidden)
+				return
+			}
+			if masked && !unsignedDelivery(raw, req.Signed) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": maskedSignedMessage, "code": "masked_sender_signed"})
 				return
 			}
 			if s.refuseDeliveryName(w, r, ac.UserID, i, raw, personal, name) {
 				return
 			}
 			deliveries = append(deliveries, mailbox.OutboundDelivery{Recipients: recipients, Raw: []byte(raw)})
+		}
+		if s.encryptedOnly() {
+			req.SentCopy, req.DraftCopy = string(outboundscan.WithoutNames([]byte(req.SentCopy))), string(outboundscan.WithoutNames([]byte(req.DraftCopy)))
+			keptSent = string(outboundscan.WithoutNames([]byte(keptSent)))
+		}
+		for _, kept := range []string{strings.TrimSpace(keptSent), strings.TrimSpace(req.DraftCopy)} {
+			if !masked || kept == "" {
+				continue
+			}
+			if !unsignedDelivery(kept, req.Signed, "Bcc") || validateDeliveryFrom(kept, from) != nil {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": maskedCopyMessage, "code": "masked_sender_signed"})
+				return
+			}
+		}
+		if err := s.requireMemberEncryption(r.Context(), ac, "send-pgp", deliveries); refuseMemberEncryption(w, err, false) {
+			return
+		}
+		storedSent, storedDraft := "", ""
+		if draft, want := sentCopyDraft(req); want {
+			storedSent = string(draft.Raw)
+		}
+		if !req.sendAt.IsZero() {
+			storedDraft = strings.TrimSpace(req.DraftCopy)
+		}
+		if !s.savedCopySealed("send-pgp", storedSent, storedDraft) {
+			writeEncryptionRequired(w, savedCopyReadableMessage, []string{}, false)
+			return
 		}
 		var sent []byte
 		warning := ""
@@ -701,6 +747,16 @@ func validateDeliveryFrom(delivery, authorizedFrom string) error {
 		return errors.New("delivery From is not an address this account may send as")
 	}
 	return nil
+}
+
+const maskedSignedMessage = "Mail from a masked address can't be signed. Turn off Sign, or update this app if it is off; nothing was sent"
+
+const maskedCopyMessage = "The copy to keep of mail from a masked address must be encrypted, unsigned and from that address. Update this app; nothing was sent"
+
+// unsignedDelivery reports whether a client-built message shows nothing but ciphertext and
+// an envelope, which may have the headers in more, and the client says it isn't signed.
+func unsignedDelivery(raw string, signed *bool, more ...string) bool {
+	return signed != nil && !*signed && outboundscan.OnlyCiphertext([]byte(raw), more...)
 }
 
 // sentCopyDraft decides what, if anything, to append to the Sent folder for a

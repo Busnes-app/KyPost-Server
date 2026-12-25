@@ -78,8 +78,8 @@ refuses a start without it in most cases, not in all.
    it says it has fenced. A server of this version or a newer one that starts
    meanwhile waits for it to end and sends nothing; an older one does not wait.
 4. Start KyPost with `KYPOST_NATIVE_RESTORE_RELEASE=true`. Native mail is held.
-   Follow [the release](NATIVE_RESTORE_RELEASE.md) as a staff administrator:
-   challenge, evidence, repair, release. It is refused until KyIdentity has
+   Follow [the release of a hosted cell](RESTORE.md#releasing-a-hosted-cell-or-more-than-256-people)
+   as a staff administrator: challenge, resync, parts, repair, release. It is refused until KyIdentity has
    answered since the restore. Afterwards stop KyPost, remove the variable, run
    `kypost-server accept-replica-config` (it is a setting every replica must
    share) and start again.
@@ -308,6 +308,17 @@ A search says how many messages' text it could not look at because it is lost.
 Stored mail that is encrypted later, once the person has a key, is stepped over in
 the same way: a lost message is logged once, the rest is encrypted, and the lost
 one is encrypted when the hourly check has found it again.
+
+### PostgreSQL failover
+
+Run a cell's PostgreSQL with a synchronous standby, and promote only that one. When a
+connection breaks during a commit, KyPost asks the database for up to ten seconds what
+became of that very transaction, and reports the message as stored if it was. For that, each such
+transaction leaves a random mark in `kypost_catalog.commit_marks`; marks are deleted after about
+a day and need no backup. A promoted
+asynchronous standby can lack commits the old primary had carried out: KyPost then reports a
+failure, as for any commit without an answer, and the message may be sent again. Promoting one is a
+[declared disaster](CELL-RECOVERY.md).
 
 ## Updating KyPost
 

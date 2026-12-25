@@ -404,14 +404,14 @@ func TestCrossCellCommandHelper(t *testing.T) {
 func TestCrossCellMaddyOutage(t *testing.T) {
 	binary := os.Getenv("MADDY_PROOF_BINARY")
 	if binary == "" {
-		t.Skip("set MADDY_PROOF_BINARY to pinned Maddy 0.9.5")
+		t.Skip("set MADDY_PROOF_BINARY to pinned Maddy 0.9.8")
 	}
 	data, err := os.ReadFile(binary)
 	if err != nil {
 		t.Fatal(err)
 	}
 	hash := sha256.Sum256(data)
-	if hex.EncodeToString(hash[:]) != "6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db" {
+	if hex.EncodeToString(hash[:]) != "c4f9fe43caac9f193679f97f8763337ea17cb02748dba0ef22d955ebb9c3a242" {
 		t.Fatal("unqualified receiving binary")
 	}
 	feedback := feedbackProvider(t)
@@ -722,8 +722,8 @@ func TestCrossCellMaddyOutage(t *testing.T) {
 		{"16MiB understated SIZE", 100},
 	} {
 		err = sendFeedbackSMTPChunks(fbSMTP, tc.size, "fbl@"+testFeedbackDomain, floodHeader, floodChunk, 200) // ~16 MiB
-		if !errors.As(err, &rejection) || rejection.Code < 500 {
-			t.Fatalf("flood (%s) was not rejected with 5xx: %v", tc.name, err)
+		if !errors.As(err, &rejection) || rejection.Code != 552 {
+			t.Fatalf("flood (%s) did not get 552: %v", tc.name, err)
 		}
 		if err := fbSMTP.Reset(); err != nil {
 			fbSMTP = dialTLS(fbListener.Addr().String())

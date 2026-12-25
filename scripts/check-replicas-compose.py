@@ -229,6 +229,7 @@ for name, svc in services.items():
 pin = re.search(r"^\s*image:\s*(rspamd/rspamd:\S+@sha256:[0-9a-f]{64})\s*$", (root / "docker-compose.rspamd.yml").read_text(), re.M).group(1)
 replica_env = services["kypost-server"]["environment"]
 assert replica_env["KYPOST_TENANCY"] == "multi" and replica_env["KYPOST_NATIVE_RECEIVING"] == "true", "replicas do not import in multi mode"
+assert replica_env["KYPOST_INTERNAL_ENCRYPTION"] == "enforce", "replicas do not enforce encryption between members"
 assert replica_env.get("KYPOST_NATIVE_RECEIVER") in (None, "false"), "a replica runs Maddy"
 for name, ip, port in [("receiving-a", hosted["KYPOST_RECEIVING_A_IP"], "2601"), ("receiving-b", hosted["KYPOST_RECEIVING_B_IP"], "2602")]:
     rx, spam = services[name], services["rspamd-" + name[-1]]
@@ -247,7 +248,7 @@ print("PASS hosted: two receiving servers on the shared volumes, each with its o
 
 mx_env = {"KYPOST_STAFF_ORG_ID": hosted["KYPOST_STAFF_ORG_ID"], "KY_CELLS": hosted["KY_CELLS"], "KYPOST_RECEIVING_HOSTNAME": "mx-a.example.test", "KYPOST_SMTP_BIND": "203.0.113.25",
           "KYPOST_MADDY_BINARY": "/opt/maddy", "KYPOST_RECEIVING_TLS_DIR": "/etc/mx-tls", "KYPOST_MX_DIR": "/etc/kypost-mx",
-          "KYPOST_MADDY_SHA256": "6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db"}
+          "KYPOST_MADDY_SHA256": "c4f9fe43caac9f193679f97f8763337ea17cb02748dba0ef22d955ebb9c3a242"}
 for missing in mx_env:
     result = compose(["docker-compose.mx.yml"], base_env | {k: v for k, v in mx_env.items() if k != missing})
     assert result.returncode != 0 and missing in result.stderr, f"MX profile rendered without {missing}: {result.stderr}"

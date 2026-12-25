@@ -2,6 +2,7 @@ package api
 
 import (
 	"github.com/Busnes-app/kypost-server/backend/internal/brand"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 
 	"bytes"
 	"context"
@@ -26,7 +27,18 @@ type readiness struct {
 	checked time.Time
 	ready   bool
 	ping    func(context.Context) error // the global store's Ping; tests count it
+
+	// Hosted: when a server last synced with KyIdentity, by this process's clock (zero: not
+	// read yet), and when that was read.
+	synced, syncRead time.Time
 }
+
+// orgSyncLate is how long no server may have synced with KyIdentity before /readyz says so.
+// The poll runs every minute; members are refused only after tenancy.StaleAfter.
+const orgSyncLate = 5 * time.Minute
+
+// orgSyncReadEvery spaces the reads of the last sync's time: every replica is probed each second.
+const orgSyncReadEvery = 30 * time.Second
 
 // StartDraining turns /readyz to 503 and refuses new backup deposits, drills and exports,
 // while every other route keeps serving, so a proxy stops routing here before the listener
@@ -42,11 +54,16 @@ func (s *Server) handleLivez(w http.ResponseWriter, _ *http.Request) {
 
 // handleReadyz says whether to route requests here: not while draining, and not when the
 // global state store does not answer a ping within readinessPingTimeout (on PostgreSQL the
-// ping also fails on a read-only standby). Status word only.
+// ping also fails on a read-only standby). A hosted server adds tenancy_sync "failing", for
+// monitoring, when no server has synced with KyIdentity for orgSyncLate; it still serves.
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if !s.draining.Load() && s.storeReady(r.Context()) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+		body := map[string]string{"status": "ready"}
+		if s.orgSyncFailing() {
+			body["tenancy_sync"] = "failing"
+		}
+		writeJSON(w, http.StatusOK, body)
 		return
 	}
 	writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unready"})
@@ -79,8 +96,49 @@ func (s *Server) storeReady(ctx context.Context) bool {
 	case <-ping.Done():
 		s.ready.ready = false
 	}
+	if s.ready.ready && s.multiTenant() && time.Since(s.ready.syncRead) >= orgSyncReadEvery {
+		s.readOrgSync(ping)
+	}
 	s.ready.checked = time.Now()
 	return s.ready.ready
+}
+
+// orgSyncFailing reports whether no server is known to have synced for orgSyncLate. Call it
+// after storeReady, which reads the time.
+func (s *Server) orgSyncFailing() bool {
+	s.ready.mu.Lock()
+	defer s.ready.mu.Unlock()
+	return s.multiTenant() && time.Since(s.ready.synced) >= orgSyncLate
+}
+
+// readOrgSync notes when a server last synced with KyIdentity, by the database's clock. What
+// cannot be read changes nothing and is read again with the next ping, so it counts as failing
+// once the last answer is orgSyncLate old.
+func (s *Server) readOrgSync(ctx context.Context) {
+	synced := make(chan time.Time, 1)
+	go func() {
+		defer close(synced)
+		at, err := tenancy.LastPoll(ctx, s.tenancy)
+		if err != nil {
+			return
+		}
+		now, err := s.globalStore.NowMillis(ctx)
+		if err != nil {
+			return
+		}
+		age := time.UnixMilli(now).Sub(at)
+		if age < -orgSyncLate { // by a clock that says nothing
+			age = orgSyncLate
+		}
+		synced <- time.Now().Add(-age) // never: centuries ago
+	}()
+	select {
+	case at, ok := <-synced:
+		if ok {
+			s.ready.synced, s.ready.syncRead = at, time.Now()
+		}
+	case <-ctx.Done():
+	}
 }
 
 // requestDeadline bounds every ordinary request. It is far below the listener's 10-minute
@@ -116,6 +174,7 @@ var longRoutes = []longRoute{
 	{"/api/kydrive/", 2 * time.Minute, "KyDrive upload and fetch budgets"},
 	{"/api/pgp/pickup", 2 * time.Minute, "pickup upload"},
 	{"/api/admin/native-recovery/repair", 10 * time.Minute, "ends credentials account by account; stops 30 s after the last finished step (the listener's WriteTimeout)"},
+	{"/api/admin/native-recovery/release", 10 * time.Minute, "reads every restored mailbox and account store before it opens anything (nativeReleaseTime)"},
 	{"/api/admin/native-recovery/", 2 * time.Minute, "recovery evidence upload and checks (1 min)"},
 	{"/api/admin/mail-relay", time.Minute, "relay TLS and AUTH check, DKIM and deliverability DNS (30 s)"},
 	{"/api/admin/mail-domain", time.Minute, "domain proof DNS lookups (30 s)"},
@@ -152,6 +211,18 @@ func withDeadline(next http.Handler, d time.Duration) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		answerWithin(next, d, func(w http.ResponseWriter) {
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "request_timeout",
+				"error": brand.Name() + " could not finish this request in time. It may still take effect; check before retrying."})
+		}).ServeHTTP(w, r)
+	})
+}
+
+// answerWithin ends next's context after d and answers with late, whether or not next has
+// returned. What next holds, it holds until it does.
+func answerWithin(next http.Handler, d time.Duration, late func(http.ResponseWriter)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), d)
 		defer cancel()
 		tw := &bufferedWriter{h: http.Header{}, rc: http.NewResponseController(w)}
@@ -183,9 +254,7 @@ func withDeadline(next http.Handler, d time.Duration) http.Handler {
 			tw.mu.Lock()
 			defer tw.mu.Unlock()
 			tw.timedOut = true
-			w.Header().Set("Cache-Control", "no-store")
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "request_timeout",
-				"error": brand.Name() + " could not finish this request in time. It may still take effect; check before retrying."})
+			late(w)
 		}
 	})
 }
