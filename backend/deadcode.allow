@@ -51,9 +51,12 @@ github.com/Busnes-app/kypost-server/backend/internal/dbbackend.OweEveryForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.LockTimeoutForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.LoseCommitForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect.MarkFreshForTest
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect.SettleWaitForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.InterruptCommitForTest
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.CutAfterForTest
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.answerRelay
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.isCommit
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.NoLimitsForTest
-github.com/Busnes-app/kypost-server/backend/internal/dbbackend.commitRelay
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.SetURLForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.ReloadForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.FreshDatabaseForTest
