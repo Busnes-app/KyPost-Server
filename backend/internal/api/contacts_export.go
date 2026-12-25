@@ -55,11 +55,11 @@ func (s *Server) handleContactsExport(w http.ResponseWriter, r *http.Request) {
 	if !s.stillServed(w, r) {
 		return
 	}
-	// Like the mail export: a caller put on hold, deactivated or removed meanwhile gets no more,
-	// and the download is cut, never a short file that looks whole.
+	// Like the mail export: a caller signed out, put on hold, deactivated or removed meanwhile
+	// gets no more, and the download is cut, never a short file that looks whole.
 	out := bufio.NewWriterSize(&exportWriter{
 		w: w, deadline: http.NewResponseController(w).SetWriteDeadline, checked: time.Now(), until: time.Now().Add(10 * time.Minute),
-		live: func() bool { _, err := s.callerStanding(r); return err == nil },
+		live: func() bool { _, live, err := s.currentUser(r); return err == nil && live },
 	}, exportChunk)
 	defer func() {
 		if out.Flush() != nil {

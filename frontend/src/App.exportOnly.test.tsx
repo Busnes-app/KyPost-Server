@@ -41,6 +41,7 @@ import { App } from "./App";
 
 afterEach(() => {
   cleanup();
+  bound.length = 0;
   getJSON.mockReset();
   postJSON.mockReset();
   postJSON.mockImplementation(async () => ({}));
@@ -51,9 +52,13 @@ afterEach(() => {
 });
 
 describe("App for an export-only session", () => {
-  it("shows only the export, and requests only what the server admits", async () => {
+  // Someone who never set up encryption can't do it here, and their mail is stored as it came: no setup, no key asked for.
+  it.each([
+    ["with", undefined],
+    ["without", { required: true, offered: false, hasKey: false, hasRecovery: false, incomingEnabled: false, keyPolicy: "required", incomingPolicy: "required" }],
+  ])("shows only the export to a person %s encryption, and requests only what the server admits", async (_, encryptionSetup) => {
     getJSON.mockImplementation(async (url: string) => {
-      if (url === "/api/auth/me") return { authenticated: true, userId: "u1", role: "user", ssoSession: true, exportOnly: true, sessionMark: "0f".repeat(16) };
+      if (url === "/api/auth/me") return { authenticated: true, userId: "u1", role: "user", ssoSession: true, exportOnly: true, sessionMark: "0f".repeat(16), encryptionSetup };
       if (url === "/api/mailboxes") return { mailboxes: [{ id: "u1", addresses: [{ address: "alice@example.test" }] }] };
       if (url === "/api/export/folders") return { folders: ["INBOX"] };
       throw new Error("unexpected request " + url);
@@ -67,6 +72,7 @@ describe("App for an export-only session", () => {
     expect(await screen.findByRole("button", { name: "Export mail" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Sign out" })).toBeTruthy();
     expect(screen.queryByRole("navigation")).toBeNull();
+    expect(screen.queryByText(/set up|unlock/i)).toBeNull();
     // The form renders before the mailbox-dependent folders effect settles.
     expect(await screen.findByRole("option", { name: "INBOX" })).toBeTruthy();
     const asked = new Set(getJSON.mock.calls.map(([u]) => u as string));
