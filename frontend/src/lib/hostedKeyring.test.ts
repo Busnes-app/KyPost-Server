@@ -154,6 +154,61 @@ describe("hosted keyring", () => {
     expect((await import("./pgpSession")).pgpSessionState().unlocked).toBe(true);
   });
 
+  it("keeps the key handed over for an export in the page's memory only, and sets nothing up", async () => {
+    const { mod } = await handoff();
+    expect(await mod.bringUpExportKey(SCOPE)).toBe(true);
+    expect(mod.hasPresentExportKey()).toBe(true);
+    expect(kekRecord).toBeUndefined();
+    expect(seeds.size).toBe(0);
+    expect(calls.map((c) => c.path)).toEqual(["/api/auth/oidc/login", "/api/auth/sso/keyring-binding"]);
+    // Dropped once access has ended, and gone with the page.
+    mod.dropExportKey();
+    expect(await mod.bringUpExportKey(SCOPE)).toBe(false);
+    expect(mod.hasPresentExportKey()).toBe(false);
+  }, 30_000);
+
+  it("drops the key of an export at a sign-out and with the page, also one still being claimed", async () => {
+    const heard = new Map<string, () => void>();
+    vi.stubGlobal("addEventListener", (type: string, listener: () => void) => heard.set(type, listener));
+    for (const drop of [(mod: typeof import("./hostedKeyring")) => mod.wipeForSignOut(), () => heard.get("pagehide")!()]) {
+      calls = [];
+      const { mod } = await handoff();
+      expect(await mod.bringUpExportKey(SCOPE)).toBe(true);
+      await drop(mod);
+      expect(mod.hasPresentExportKey()).toBe(false);
+      calls = [];
+      const { mod: next } = await handoff();
+      const claiming = next.bringUpExportKey(SCOPE);
+      await drop(next);
+      expect(await claiming).toBe(false);
+    }
+  }, 30_000);
+
+  it("leaves a key from before in this browser, whatever an export's sign-in brings", async () => {
+    const kept = { scope: [SCOPE.issuer, SCOPE.orgId, SCOPE.userId, SCOPE.clientId], keyring_version: "1", key_version: 1, cachedAt: 1,
+      kek: await crypto.subtle.importKey("raw", new Uint8Array(32), "HKDF", false, ["deriveKey", "deriveBits"]) } as CachedKek;
+    kekRecord = kept;
+    const { mod } = await handoff();
+    expect(await mod.bringUpExportKey(SCOPE)).toBe(true);
+    expect(mod.hasPresentExportKey()).toBe(true);
+    mod.dropExportKey();
+    expect(kekRecord).toBe(kept);
+    calls = [];
+    const again = await handoff({ tamperCode: true });
+    expect(await again.mod.bringUpExportKey(SCOPE)).toBe(true);
+    expect(again.mod.hasPresentExportKey()).toBe(false);
+    expect(kekRecord).toBe(kept);
+  }, 30_000);
+
+  it("says why a sign-in for the key could not start", async () => {
+    const mod = await import("./hostedKeyring");
+    const { KeyringError } = await import("../ky-ui/keyring.js");
+    const { PgpEngineLoadError } = await import("./pgpEngine");
+    for (const e of [new KeyringError("storage_unavailable"), new DOMException("no", "SecurityError")]) expect(mod.signInFailure(e)).toMatch(/Allow site storage/);
+    expect(mod.signInFailure(new PgpEngineLoadError())).toMatch(/engine could not load/);
+    for (const e of [new TypeError("Failed to fetch"), new HttpError("no", 503, null)]) expect(mod.signInFailure(e)).toMatch(/Check your connection/);
+  });
+
   it("stops on the engine's own message, claiming and saving nothing, when the engine cannot load; a later try finishes", async () => {
     const { mod } = await handoff();
     engine.fails = true;

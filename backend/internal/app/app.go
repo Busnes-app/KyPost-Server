@@ -622,7 +622,7 @@ func runDaemon(ctx context.Context, d runDeps) error {
 func runDaemonRole(owned context.Context, d runDeps, backups *sync.WaitGroup) error {
 	roleCtx, cancel := context.WithCancel(owned)
 	defer cancel()
-	receivingDone, err := startReceivingImport(roleCtx, d)
+	holding, receivingDone, err := startReceivingImport(roleCtx, d)
 	if err != nil {
 		return err
 	}
@@ -653,6 +653,9 @@ func runDaemonRole(owned context.Context, d runDeps, backups *sync.WaitGroup) er
 	}
 	if d.nativeMail {
 		poller.EnableNativeMail()
+	}
+	if holding != nil {
+		defer startCalendarHandOver(roleCtx, holding, poller)()
 	}
 	warmupDone, err := startClassifier(roleCtx, d, classifierClient, poller)
 	if err != nil {
@@ -931,7 +934,7 @@ func runAll(ctx context.Context, d runDeps) error {
 	dkimDone := startDKIMRotation(outboundCtx, d)
 	defer func() { cancelOutbound(); <-outboundDone; <-dkimDone }()
 	receivingCtx, cancelReceiving := context.WithCancel(ctx)
-	receivingDone, err := startReceivingImport(receivingCtx, d)
+	_, receivingDone, err := startReceivingImport(receivingCtx, d)
 	if err != nil {
 		cancelReceiving()
 		return err

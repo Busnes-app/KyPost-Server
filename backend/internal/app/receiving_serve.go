@@ -139,7 +139,7 @@ func runReceivingServeSocket(guard *restoreGuard) error {
 		if err := awaitRestoreRun(ctx, r.state); err != nil {
 			return err
 		}
-		if err := r.openHostedSorter(); err != nil {
+		if err := errors.Join(r.openCalendarParts(), r.openHostedSorter()); err != nil {
 			return err
 		}
 	}

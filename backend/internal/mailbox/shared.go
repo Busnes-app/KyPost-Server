@@ -252,7 +252,11 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 				at = a.imported.Received.UTC()
 			}
 		}
-		if id, err = s.insertMessageShared(ctx, tx, newMessage{folder: a.folder, raw: a.raw, stored: a.stored, pending: a.pending,
+		labels, err := json.Marshal(a.verdict.marks)
+		if err != nil {
+			return err
+		}
+		if id, err = s.insertMessageShared(ctx, tx, newMessage{folder: a.folder, labels: string(labels), raw: a.raw, stored: a.stored, pending: a.pending,
 			isPGP: a.isPGP, digest: a.digest, headers: headers, subject: subject, at: at.Format(time.RFC3339), seen: seen, starred: starred, draft: a.draft,
 			copyID: a.copy.id}); err != nil {
 			return err
@@ -439,6 +443,7 @@ func (s *Store) applyVerdictShared(ctx context.Context, tx pgx.Tx, id int64, at 
 		seen[strings.ToLower(l)] = true
 		labels = append(labels, l)
 	}
+	labels = append(labels, v.marks...)
 	sort.Strings(labels)
 	encoded, err := json.Marshal(labels)
 	if err != nil {
