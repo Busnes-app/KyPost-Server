@@ -462,6 +462,26 @@ func TestNativeExtraMailboxExcludesIncomingEncryption(t *testing.T) {
 	if err := srv.users.ReleaseIncomingEncryption(one.ID); err != nil {
 		t.Fatal(err)
 	}
+	// With a usable key mail is encrypted as it arrives, and the setting is no conflict.
+	key, err := pgpmailtest.GenerateIdentity("One", "one@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.users.SetPGPIdentityClientProtected(one.ID, key.Fingerprint, key.KeyID, key.ArmoredPublicKey, `{"v":2}`, "generated", "now", nil); err != nil {
+		t.Fatal(err)
+	}
+	setEncrypt(true)
+	var beside sso.NativeMailbox
+	if w := create("support@example.test"); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &beside) != nil {
+		t.Fatal("refused although mail is encrypted as it arrives", w.Code, w.Body)
+	}
+	if _, err := srv.ssoLifecycle.SetNativeMailboxState(ctx, srv.stateDir, beside.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	setEncrypt(false)
+	if _, err := srv.users.ClearPGPIdentity(one.ID, nil); err != nil {
+		t.Fatal(err)
+	}
 	w := create("sales@example.test")
 	var extra sso.NativeMailbox
 	if err := json.Unmarshal(w.Body.Bytes(), &extra); w.Code != 200 || err != nil {
@@ -537,10 +557,14 @@ func TestNativeExtraMailboxExcludesIncomingEncryption(t *testing.T) {
 
 // Enabling incoming encryption and creating or enabling an extra mailbox
 // race through the real handlers; at most one may win. Both decide under the
-// owner's settings lock, so neither interleaving leaves both on.
+// owner's settings lock, so neither interleaving leaves both on. That holds where the
+// installation doesn't encrypt mail as it arrives.
 func TestNativeExtraMailboxIncomingEncryptionRace(t *testing.T) {
 	ctx := context.Background()
 	srv := newNativeRuntimeServer(t)
+	if err := srv.globalStore.SetSetting(state.EncryptionPolicySetting, `{"key":"required","incoming":"off"}`); err != nil {
+		t.Fatal(err)
+	}
 	directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "race-one", 1, runtimeDirectoryUser(true)))
 	one, err := srv.users.GetBySSOSubIssuer("https://idp.example", "native-runtime-one")
 	if err != nil {

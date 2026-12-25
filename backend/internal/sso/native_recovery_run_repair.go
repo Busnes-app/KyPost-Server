@@ -116,6 +116,8 @@ type NativeRecoveryRepairSteps struct {
 	// directory held already, so a pause it does not mention stays. paused: the run itself pauses
 	// them, so a pause that was lifted since comes back.
 	Account func(ctx context.Context, u DirectoryUser, again, paused bool) (fence bool, err error)
+	// Deleted records on the account Account closed that KyIdentity deleted the person.
+	Deleted func() error
 	// End ends every credential the person had before.
 	End func(ctx context.Context) error
 }
@@ -158,14 +160,25 @@ func (s *LifecycleStore) RepairNativeRecoveryPersonHeld(ctx context.Context, roo
 			if _, err := current(); err != nil {
 				return false, err
 			}
-			return steps.Account(ctx, u, again, again && evidence.paused(row))
+			fence, err := steps.Account(ctx, u, again, again && evidence.paused(row))
+			if err == nil && evidence.Deleted && !*u.Active && evidence.Revision >= row.Revision {
+				err = steps.Deleted()
+			}
+			return fence, err
 		}
+	}
+	// again is for a row that stays: what the account's change means for shared mailboxes.
+	again := func(u DirectoryUser) error {
+		if _, err := account(u, true)(); err != nil {
+			return err
+		}
+		return s.PassMailboxesOfHeld(ctx, r.Issuer, start.ID)
 	}
 	switch {
 	// An end that KyIdentity knows of wins over a confirmation, which only pauses.
 	case erased || progress.closes(start, evidence, row.Revision) && (!evidence.ends() || evidence.Revision <= row.Revision) && !evidence.endsNow(row):
 		if !row.Active && known && (erased || row.EventID == recoveryClosedEventID) {
-			_, err = account(u, true)()
+			err = again(u)
 			break
 		}
 		// Nobody said that their access ended, so they are paused; without an account to pause
@@ -193,7 +206,7 @@ func (s *LifecycleStore) RepairNativeRecoveryPersonHeld(ctx context.Context, roo
 		return recoveryRefused("KyIdentity has no record of %s", start.ID)
 	case row.Resource != nil:
 		// The row is right already; a change made in KyPost itself may have moved the account.
-		_, err = account(*row.Resource, true)()
+		err = again(*row.Resource)
 	}
 	if err != nil {
 		return err
@@ -248,27 +261,35 @@ var ErrNativeRecoveryRunOver = errors.New("the recovery run is over")
 // closeDirectoryHeld writes u, somebody paused or inactive, at revision without an update of
 // KyIdentity saying so. A higher number opens them again. For an erased person it keeps no profile.
 func (s *LifecycleStore) closeDirectoryHeld(ctx context.Context, issuer string, u DirectoryUser, revision int64, erased bool, apply func() (bool, error)) error {
-	return s.authority().Update(ctx, func(w authorityWriter) error {
+	prior, _, err := s.Directory(issuer, u.ID)
+	if err != nil {
+		return err
+	}
+	if prior.Revision > revision {
+		return recoveryRefused("a newer update of %s arrived in between", u.ID)
+	}
+	if _, err := apply(); err != nil {
+		return err
+	}
+	resource := u
+	if prior.Resource != nil && !erased && !*u.Active {
+		resource = *prior.Resource
+	}
+	resource.Schemas, resource.Active = []string{scimUserSchema}, u.Active
+	resource.Meta.Version = `W/"` + strconv.FormatInt(revision, 10) + `"`
+	state := DirectoryState{Resource: &resource, Active: *u.Active, Revision: revision, Digest: EventDigest("recovery.closed", []byte(u.ID)), EventID: recoveryClosedEventID}
+	decided, err := s.decideEvent(ctx, issuer, u.ID, state)
+	if err != nil {
+		return err
+	}
+	return s.updateDirectory(ctx, decided, func(w authorityWriter) error {
 		f, err := w.Lifecycle()
 		if err != nil {
 			return err
 		}
 		key := directoryKey(issuer, u.ID)
-		prior := f.Directory[key]
-		if prior.Revision > revision {
-			return recoveryRefused("a newer update of %s arrived in between", u.ID)
-		}
-		if _, err := apply(); err != nil {
-			return err
-		}
-		resource := u
-		if prior.Resource != nil && !erased && !*u.Active {
-			resource = *prior.Resource
-		}
-		resource.Schemas, resource.Active = []string{scimUserSchema}, u.Active
-		resource.Meta.Version = `W/"` + strconv.FormatInt(revision, 10) + `"`
-		state := DirectoryState{Resource: &resource, Active: *u.Active, Revision: revision, Digest: EventDigest("recovery.closed", []byte(u.ID)), EventID: recoveryClosedEventID, RevokedBefore: max(prior.RevokedBefore, time.Now().Unix())}
-		if err := s.syncNativeDirectory(w, key, state); err != nil {
+		state.RevokedBefore = max(f.Directory[key].RevokedBefore, time.Now().Unix())
+		if err := s.syncNativeDirectory(w, key, state, decided); err != nil {
 			return err
 		}
 		f.Directory[key] = state

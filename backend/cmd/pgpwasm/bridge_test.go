@@ -222,8 +222,8 @@ func TestRefusals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := decrypt([]byte(msg), [][]byte{[]byte(other.priv)}, nil, 1<<20); err == nil {
-		t.Fatal("decrypted with a key the message was not encrypted to")
+	if _, _, err := decrypt([]byte(msg), [][]byte{[]byte(other.priv)}, nil, 1<<20); err != errNoMessageKey {
+		t.Fatal("a message for somebody else", err)
 	}
 	if _, _, err := decrypt([]byte(msg), [][]byte{[]byte(v6.pub)}, nil, 1<<20); err == nil {
 		t.Fatal("accepted a public key as a decryption key")

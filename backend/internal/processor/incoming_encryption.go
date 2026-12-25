@@ -72,8 +72,16 @@ func OwnCopyKey(u users.User) error {
 }
 
 func usableIncomingKey(u users.User) error {
-	if !u.Active || u.PGPProtection() != users.PGPProtectionClient || strings.TrimSpace(u.PGPPrivateKeyWrapped) == "" || u.PGPFingerprint == "" {
-		return errors.New("incoming encryption requires an active account with a client-protected PGP key; set up or recover your key in Security")
+	if !u.Active {
+		return errors.New("incoming encryption requires an active account")
+	}
+	return incomingKeyUsable(u)
+}
+
+// incomingKeyUsable is usableIncomingKey whether or not the account is active.
+func incomingKeyUsable(u users.User) error {
+	if u.PGPProtection() != users.PGPProtectionClient || strings.TrimSpace(u.PGPPrivateKeyWrapped) == "" || u.PGPFingerprint == "" {
+		return errors.New("incoming encryption requires an account with a client-protected PGP key; set up or recover your key in Security")
 	}
 	status, err := pgpmail.CheckKeyStatus(u.PGPPublicKey)
 	if err != nil || !status.Usable() {

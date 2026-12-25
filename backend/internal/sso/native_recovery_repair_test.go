@@ -494,3 +494,27 @@ func TestNativeRecoveryRepairIntentRejectsUnplannedAccountChanges(t *testing.T) 
 		})
 	}
 }
+
+// Whoever was deleted in the backup and is back according to the evidence can be repaired.
+func TestNativeRecoveryRepairBringsBackTheDeleted(t *testing.T) {
+	ctx, f := context.Background(), newAddressFixture(t, "one")
+	if _, err := f.accounts.Create(ctx, "local-admin", "long-password-for-repair", users.RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.accounts.Deactivate(f.ids["one"]); err != nil {
+		t.Fatal(err)
+	}
+	u, err := f.accounts.SetDirectoryDeleted(f.ids["one"])
+	if err != nil || !u.DirectoryDeleted {
+		t.Fatal(u.DirectoryDeleted, err)
+	}
+	plan := []users.NativeAccountRepair{{ID: u.ID, Subject: "one", Source: u.NativeMailboxSource, Active: true, Role: users.RoleUser}}
+	if err := f.accounts.RepairNativeAccounts(ctx, nativeIssuer, plan, func(current, repaired []users.User) (func(), error) {
+		return nil, validateNativeRecoveryBatch(current, repaired, plan)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if u, err = f.accounts.Get(u.ID); err != nil || !u.Active || u.DirectoryDeleted {
+		t.Fatalf("%v %v %v", u.Active, u.DirectoryDeleted, err)
+	}
+}
