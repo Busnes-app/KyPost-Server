@@ -243,10 +243,17 @@ func TestCalendarSendRefuses(t *testing.T) {
 	if status, got := fx.post(good); status != 503 || got != "directory_unavailable" {
 		t.Error("no list:", status, got)
 	}
+	check(fx.orgFixture, tenancy.SetSendDomains(t.Context(), fx.srv.tenancy, []string{"example.test"}, time.Now()))
+	var paid string
+	check(fx.orgFixture, fx.srv.tenancy.QueryRow(`SELECT external_send FROM orgs WHERE id = ?`, fx.a.OrgID).Scan(&paid))
+	must1(fx.srv.tenancy.Exec(`UPDATE orgs SET external_send = 'none' WHERE id = ?`, fx.a.OrgID))
+	if status, got := fx.post(good); status != 403 || got != "external_send_blocked" {
+		t.Error("unpaid:", status, got)
+	}
 	if ids := must1(fx.box.PendingOutbound(t.Context(), 10)); len(ids) != 0 {
 		t.Error("stored", ids)
 	}
-	check(fx.orgFixture, tenancy.SetSendDomains(t.Context(), fx.srv.tenancy, []string{"example.test"}, time.Now()))
+	must1(fx.srv.tenancy.Exec(`UPDATE orgs SET external_send = ? WHERE id = ?`, paid, fx.a.OrgID))
 	if status, got := fx.post(good); status != 202 || got != "queued" {
 		t.Error("the same body again:", status, got)
 	}
