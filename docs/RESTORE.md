@@ -488,11 +488,11 @@ Before you start, have ready:
   hosted server too.
 - **The ID of this server's connection:** at KyIdentity, `GET /api/admin/systems` lists them.
 - **The fingerprint of the pairing secret:** the SHA-256, in hexadecimal, of the secret as text.
-  Run one of these in KyPost's own environment. They print the fingerprint, not the secret:
+  Run this in KyPost's own environment. It prints the fingerprint, not the secret:
 
   ```sh
-  printf %s "$PAIRING_SECRET" | sha256sum              # PAIRING_SECRET is set
-  base64 -w0 /kypost/private/pairing.key | sha256sum   # KyPost made the key itself
+  if [ -n "$PAIRING_SECRET" ]; then printenv PAIRING_SECRET; else cat "${PAIRING_SECRET_FILE:-$SECRET_DIR/pairing.key}"; fi |
+    tr -d '[:space:]' | sha256sum
   ```
 - **Your second factor, for every confirmation:**
 
@@ -509,7 +509,9 @@ Before you start, have ready:
 
 The calls to KyIdentity are described in its `KYPOST_RECOVERY_EVIDENCE.md`.
 Send each of its signed answers unchanged as one JSON object. Decoding the answer and writing it
-again breaks its signature:
+again breaks its signature. The answers hold names and addresses: keep them on your own computer
+and delete them after the release.
+
 
 | Field | What it holds |
 | --- | --- |
