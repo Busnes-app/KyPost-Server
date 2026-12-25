@@ -1252,7 +1252,14 @@ func TestRecoveryRunEndsAtTheSameNumber(t *testing.T) {
 	if u := c.user("member-b"); u.Active || u.Paused {
 		t.Fatalf("active %v, paused %v", u.Active, u.Paused)
 	}
-	c.want(c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, true, nil)}), 200, `"released":true`)
+	// The run had its resync, and everybody's row is at the number of the evidence: nobody waits.
+	w := c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, true, nil)})
+	c.want(w, 200, `"released":true`)
+	st := c.staffCall(c.staff, http.MethodGet, "/api/admin/native-recovery/status", "", "")
+	c.want(st, 200, `"released":true`)
+	if all := w.Body.String() + st.Body.String(); strings.Contains(strings.ToLower(all), "resync") {
+		t.Error("asks for a second resync: ", all)
+	}
 }
 
 // TestRecoveryReleaseTakesALongStatement: many open updates make a statement longer than most
