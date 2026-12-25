@@ -27,6 +27,8 @@ type Copy struct {
 	Kind    string // CopyOwner or CopyOrg
 	Members []string
 	Verdict *mailbox.Verdict
+	// Calendar is what the copy brings for its owner's calendar, stored with it or not at all.
+	Calendar *CalendarPart
 }
 
 const (
@@ -199,6 +201,14 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 		}
 		if _, err := tx.ExecContext(ctx, "INSERT INTO sealed(gateway,id,mailbox,raw,kind,members,forward_verdict) VALUES(?,?,?,?,?,?,?)", gateway, id, m, c.Raw, c.Kind, string(members), string(verdictJSON)); err != nil {
 			return err
+		}
+		if c.Calendar != nil {
+			if s.orgOf == nil || c.Calendar.Owner != m {
+				return ErrConflict
+			}
+			if err := saveCalendarPart(ctx, tx, c.Calendar); err != nil {
+				return err
+			}
 		}
 	}
 	if _, err := tx.ExecContext(ctx, "UPDATE deliveries SET raw=NULL,digest=?,state='pending',scan_verdict=? WHERE gateway=? AND id=?", digest, verdict, gateway, id); err != nil {

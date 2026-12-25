@@ -26,6 +26,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/health"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
@@ -164,6 +165,9 @@ type Poller struct {
 	contactsStores    map[string]*contacts.Store
 	rate              map[string][]time.Time
 
+	// calendarParts holds the calendar parts of arriving mail (calendar_parts.go); nil when off.
+	calendarParts  *ingress.Store
+	calendarPruned time.Time
 	// orgGate gates multi-tenant outbound queueing (out-of-office replies); nil in single mode.
 	orgGate interface {
 		Serve(ctx context.Context, org string) error

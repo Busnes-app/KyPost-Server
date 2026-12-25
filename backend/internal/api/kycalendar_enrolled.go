@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -66,10 +67,28 @@ func (s *Server) handleCalendarEnrolled(w http.ResponseWriter, r *http.Request) 
 		writeITIP(w, http.StatusServiceUnavailable, "unavailable", "storage unavailable; retry later")
 		return
 	}
+	if err := s.wantCalendarKey(r.Context(), u); err != nil {
+		s.kycal.Forget(ev.ID)
+		writeITIP(w, http.StatusServiceUnavailable, "unavailable", "storage unavailable; retry later")
+		return
+	}
 	s.logger.Info("kycalendar enrollment received", "event_id", ev.ID, "user_id", u.ID)
 	if !held {
 		writeJSON(w, http.StatusOK, map[string]any{"outcome": "none"})
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"outcome": "delivering"})
+}
+
+// wantCalendarKey has the main process ask for u's calendar key again, for the parts of mail still
+// to arrive (multi mode).
+func (s *Server) wantCalendarKey(ctx context.Context, u users.User) error {
+	if s.tenancy == nil || u.OrgID == "" {
+		return nil
+	}
+	h, err := s.openHolding()
+	if err != nil || h == nil {
+		return err
+	}
+	return errors.Join(h.WantCalendarKey(ctx, u.ID, u.OrgID), h.Close())
 }

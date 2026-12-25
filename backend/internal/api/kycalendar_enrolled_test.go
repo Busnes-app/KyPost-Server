@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
 )
 
@@ -65,5 +67,34 @@ func TestCalendarEnrolledMarksHeldInvitationsDue(t *testing.T) {
 		if rec := postEnrolled(t, f.srv, tc.secret, "en-"+name, tc.body); rec.Code != tc.status || answerCode(rec) != tc.code {
 			t.Errorf("%s: %d %s", name, rec.Code, rec.Body)
 		}
+	}
+}
+
+// On a hosted server the call also asks for the account's key, for the parts of mail still to arrive.
+func TestCalendarEnrolledAsksForTheKey(t *testing.T) {
+	t.Setenv("SECRET_DIR", t.TempDir())
+	f := newKyCalFixture(t)
+	h, err := ingress.Open(filepath.Join(f.srv.stateDir, "receiving"), ingress.ReceivingLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	wanted := func() int {
+		t.Helper()
+		owners, err := h.ClaimCalendarKeys(t.Context(), time.Now(), 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(owners)
+	}
+	who := map[string]any{"sub": "sub-1", "issuer": kycalIssuer, "org_id": orgA}
+	if rec := postEnrolled(t, f.srv, kycalSecret, "en-1", who); rec.Code != http.StatusOK || wanted() != 0 {
+		t.Fatalf("single mode: %d %s", rec.Code, rec.Body)
+	}
+	db := makeMultiTenant(t, f.srv)
+	u, _ := f.srv.users.Get(f.userID)
+	bindOrg(t, f.srv, db, u, orgA)
+	if rec := postEnrolled(t, f.srv, kycalSecret, "en-2", who); rec.Code != http.StatusOK || wanted() != 1 {
+		t.Fatalf("hosted: %d %s", rec.Code, rec.Body)
 	}
 }

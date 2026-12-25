@@ -51,7 +51,9 @@ var restoredTables = map[string]struct{ fenced, kept []string }{
 	},
 	ingress.Kind: {
 		fenced: []string{"forward_arrivals", "forward_attempts", "forward_destinations", "forward_jobs", "forward_redirect_arrivals", "forward_redirect_grants", "forward_settings"},
-		kept: []string{"archived", "bindings", "copy_junk", "copy_receipts", "deliveries", "delivery_orgs", "forward_audit", "forward_confirmation_admissions",
+		// Waiting calendar parts go out again under their own ID, which KyCalendar knows; an old
+		// calendar key is refused there and asked for anew.
+		kept: []string{"archived", "bindings", "calendar_invitations", "calendar_keys", "calendar_missed", "calendar_parts", "copy_junk", "copy_receipts", "deliveries", "delivery_orgs", "forward_audit", "forward_confirmation_admissions",
 			"forward_receipts", "limits", "mail_block_days", "mail_block_rcpts", "mail_blocks", "org_block_audit", "org_block_requests", "org_block_spends", "routes", "sealed"},
 	},
 	sso.AuthorityKind: {

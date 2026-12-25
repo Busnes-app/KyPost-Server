@@ -1,7 +1,8 @@
 # KyCalendar sealed scheduling, version 2: guests outside
 
-**Status: agreed with KyCalendar on 25 Dec 2026, not built.** What runs today is version 1,
-[calendar-sealed-send.md](calendar-sealed-send.md). Version 2 replaces its sections 2 to 4 and adds
+**Status: agreed with KyCalendar on 25 Dec 2026. KyPost's half of section 4 is built and off** until a
+server has the key of 4.6 and KyCalendar answers with an `inbox_key_hash`; the rest isn't built. What
+runs today is version 1, [calendar-sealed-send.md](calendar-sealed-send.md). Version 2 replaces its sections 2 to 4 and adds
 sections 6 to 8; the numbers match. Its section 1 (sending keys), its section 5 (booking mail) and
 the pairing, signing and refusal rules of [KYCALENDAR.md](KYCALENDAR.md) stay. When version 2 is
 live, this file is folded into version 1's and removed.
@@ -185,6 +186,9 @@ check, in the step that seals the mail for each mailbox, before the mail is acce
 gets the readable bytes for this.
 
 ### 4.2 What it does, for each mailbox the mail is for
+
+Only a person's own mailbox counts, with all its aliases. Shared and extra mailboxes bring nothing to a
+calendar this way.
 
 1. **Skip** if the person has no KyCalendar or has it switched off, or if the mail goes to Junk or is
    blocked. If KyPost knows no calendar key for them, it notes only "ask for this account's key" and
@@ -373,7 +377,9 @@ Used for keyed hashes only, with a separate label for each use:
 2. The sender's address and domain, to count waiting parts (4c).
 3. In the main process: address and event for the limits in 3c, and to find an older message in 3b.
 
-It lies in KyPost's secret store, never in the database or its backups. It opens nothing.
+It lies in KyPost's secret store, never in the database or its backups. It opens nothing. KyPost reads it
+from `calendar-hash.key` (32 random bytes, base64, the same on every replica and in the receiving process)
+and never creates it. Without it this section is off.
 
 **The sending keys stay away from the receiving process.** The file named by
 `KYPOST_CALENDAR_SENDING_KEYS_FILE` is mounted into the main process alone, and the receiving process

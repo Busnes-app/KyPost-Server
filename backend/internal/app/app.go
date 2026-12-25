@@ -654,6 +654,11 @@ func runDaemonRole(owned context.Context, d runDeps, backups *sync.WaitGroup) er
 	if d.nativeMail {
 		poller.EnableNativeMail()
 	}
+	stopCalendarParts, err := startCalendarHandOver(roleCtx, d, poller)
+	if err != nil {
+		return err
+	}
+	defer stopCalendarParts()
 	warmupDone, err := startClassifier(roleCtx, d, classifierClient, poller)
 	if err != nil {
 		return err

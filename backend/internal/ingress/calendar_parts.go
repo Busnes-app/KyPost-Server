@@ -1,0 +1,340 @@
+package ingress
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
+)
+
+// The calendar parts of arriving mail (docs/calendar-sealed-send.md section 4, multi mode only).
+// The receiving process writes a sealed part in the transaction that stores the mailbox's copy; the
+// main process hands it to KyCalendar and deletes it. No table holds an address, a domain, an event
+// ID or a method in the open: senders and invitations are keyed hashes.
+const calendarPartsSchema = `
+CREATE TABLE IF NOT EXISTS calendar_keys (
+  owner TEXT PRIMARY KEY, org TEXT NOT NULL, wanted BIGINT NOT NULL, checked BIGINT NOT NULL, since BIGINT NOT NULL,
+  cell TEXT NOT NULL, account TEXT NOT NULL, version BIGINT NOT NULL, inbox_key BLOB NOT NULL, key_hash TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS calendar_keys_wanted ON calendar_keys(checked) WHERE wanted<>0;
+CREATE TABLE IF NOT EXISTS calendar_parts (
+  id TEXT PRIMARY KEY, org TEXT NOT NULL, owner TEXT NOT NULL, sender TEXT NOT NULL, domain TEXT NOT NULL,
+  size BIGINT NOT NULL, attempts BIGINT NOT NULL, next_at BIGINT NOT NULL, expires BIGINT NOT NULL, sealed BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS calendar_parts_owner ON calendar_parts(owner);
+CREATE INDEX IF NOT EXISTS calendar_parts_next ON calendar_parts(next_at);
+CREATE TABLE IF NOT EXISTS calendar_invitations (
+  owner TEXT NOT NULL, tag TEXT NOT NULL, seen BIGINT NOT NULL, PRIMARY KEY(owner,tag));
+CREATE TABLE IF NOT EXISTS calendar_missed (
+  owner TEXT NOT NULL, day BIGINT NOT NULL, code TEXT NOT NULL, n BIGINT NOT NULL, PRIMARY KEY(owner,day,code));`
+
+var pgCalendarPartsSchema = strings.ReplaceAll(calendarPartsSchema, "BLOB", "BYTEA")
+
+func migrateCalendarParts(db *sql.DB, pg bool) error {
+	return migrateForwardColumn(db, pg,
+		`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='calendar_missed'`,
+		`SELECT count(*) FROM pg_tables WHERE schemaname=current_schema() AND tablename='calendar_missed'`,
+		calendarPartsSchema, pgCalendarPartsSchema)
+}
+
+var calendarOwnerTables = [...]string{"calendar_keys", "calendar_parts", "calendar_invitations", "calendar_missed"}
+
+// Bounds while parts wait (contract 4c), and of the record of invitations (4.6).
+const (
+	CalendarPartRetention = 30 * 24 * time.Hour
+	maxCalendarParts      = 200
+	maxCalendarBytes      = 8 << 20
+	// maxCalendarTotal keeps waiting parts of all people from using up the room for mail.
+	maxCalendarTotal       = 64 << 20
+	maxCalendarPerSender   = 10
+	maxCalendarPerDomain   = 100
+	maxCalendarInvitations = 2000
+	calendarInvitationKept = 400 * 24 * time.Hour
+	// CalendarKeyEvery is how often KyCalendar is asked for one account's key at most.
+	CalendarKeyEvery = 15 * time.Minute
+)
+
+// CalendarPart is what a mailbox's copy brings for its owner's calendar.
+type CalendarPart struct {
+	ID, Org, Owner string
+	// Ask only notes that the owner's calendar key is missing; nothing else is set.
+	Ask bool
+	// Sender and Domain are keyed hashes of the sender's address and domain.
+	Sender, Domain string
+	// Invitation is the keyed hash "this person got this invitation", "" for any other mail.
+	Invitation string
+	// Sealed is everything else, under the organisation's data key.
+	Sealed []byte
+}
+
+// CalendarKey is an account's calendar key as KyCalendar answered it. Hash "" means none.
+type CalendarKey struct {
+	Owner, Org, Cell, Account string
+	Version                   uint64
+	Key                       []byte
+	Hash                      string
+	// Since is when the account first had a key: mail that arrived before it brought no part.
+	Since int64
+}
+
+// CalendarKeyOf returns owner's calendar key, or one without a Hash when none is known.
+func (s *Store) CalendarKeyOf(ctx context.Context, owner string) (CalendarKey, error) {
+	k := CalendarKey{Owner: owner}
+	var version int64
+	err := s.db.QueryRowContext(ctx, `SELECT org,cell,account,version,inbox_key,key_hash,since FROM calendar_keys WHERE owner=?`, owner).
+		Scan(&k.Org, &k.Cell, &k.Account, &version, &k.Key, &k.Hash, &k.Since)
+	if errors.Is(err, sql.ErrNoRows) {
+		return k, nil
+	}
+	k.Version = uint64(version)
+	return k, err
+}
+
+// WantCalendarKey asks the main process to fetch owner's key, at the latest CalendarKeyEvery after
+// the last time.
+func (s *Store) WantCalendarKey(ctx context.Context, owner, org string) error {
+	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), wantCalendarKey, owner, org, []byte{})
+	return err
+}
+
+// calendar_keys.wanted: 0 no, 1 ask for the key, 2 being asked. A wish that comes while KyCalendar is
+// asked stays for the next time: the answer may be older than the wish.
+const wantCalendarKey = `INSERT INTO calendar_keys(owner,org,wanted,checked,since,cell,account,version,inbox_key,key_hash)
+ VALUES(?,?,1,0,0,'','',0,?,'') ON CONFLICT(owner) DO UPDATE SET wanted=1 WHERE calendar_keys.wanted<>1`
+
+// ClaimCalendarKeys returns up to limit accounts whose key is to be asked for now, and marks them
+// asked, so that no other process asks too.
+func (s *Store) ClaimCalendarKeys(ctx context.Context, now time.Time, limit int) ([]string, error) {
+	due := now.Add(-CalendarKeyEvery).Unix()
+	owners, err := s.calendarIDs(ctx, `SELECT owner FROM calendar_keys WHERE wanted<>0 AND checked<=? ORDER BY checked LIMIT ?`, due, limit)
+	if err != nil {
+		return nil, err
+	}
+	var mine []string
+	for _, owner := range owners {
+		ok, err := s.calendarClaim(ctx, `UPDATE calendar_keys SET wanted=2,checked=? WHERE owner=? AND wanted<>0 AND checked<=?`, now.Unix(), owner, due)
+		if err != nil {
+			return mine, err
+		}
+		if ok {
+			mine = append(mine, owner)
+		}
+	}
+	return mine, nil
+}
+
+// SetCalendarKey stores what KyCalendar answered; a key without a Hash is "none for now".
+func (s *Store) SetCalendarKey(ctx context.Context, k CalendarKey, now time.Time) error {
+	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `UPDATE calendar_keys SET wanted=CASE WHEN wanted=2 THEN 0 ELSE wanted END,
+ since=CASE WHEN ?='' THEN 0 WHEN key_hash='' THEN ? ELSE since END,cell=?,account=?,version=?,inbox_key=?,key_hash=? WHERE owner=?`,
+		k.Hash, now.Unix(), k.Cell, k.Account, int64(k.Version), append([]byte{}, k.Key...), k.Hash, k.Owner)
+	return err
+}
+
+// saveCalendarPart stores part beside the mailbox's copy. Whatever fails here takes back only the
+// part: the mail is accepted as always.
+func saveCalendarPart(ctx context.Context, tx *sql.Tx, part *CalendarPart) error {
+	if part == nil {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT calendar_part`); err != nil {
+		return err
+	}
+	if err := addCalendarPart(ctx, tx, part); err != nil {
+		if _, rollbackErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT calendar_part`); rollbackErr != nil {
+			return errors.Join(err, rollbackErr)
+		}
+	}
+	_, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT calendar_part`)
+	return err
+}
+
+func addCalendarPart(ctx context.Context, tx *sql.Tx, part *CalendarPart) error {
+	if part.Ask {
+		_, err := tx.ExecContext(ctx, wantCalendarKey, part.Owner, part.Org, []byte{})
+		return err
+	}
+	now := time.Now()
+	if part.Invitation != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO calendar_invitations(owner,tag,seen) VALUES(?,?,?) ON CONFLICT(owner,tag) DO UPDATE SET seen=excluded.seen`,
+			part.Owner, part.Invitation, now.Unix()); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM calendar_invitations WHERE owner=? AND (seen<? OR tag NOT IN
+ (SELECT tag FROM calendar_invitations WHERE owner=? ORDER BY seen DESC,tag LIMIT ?))`,
+			part.Owner, now.Add(-calendarInvitationKept).Unix(), part.Owner, maxCalendarInvitations); err != nil {
+			return err
+		}
+	}
+	var n, size, fromSender, fromDomain, total int64
+	if err := tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(SUM(size),0),COALESCE(SUM(CASE WHEN sender=? THEN 1 ELSE 0 END),0),
+ COALESCE(SUM(CASE WHEN domain=? THEN 1 ELSE 0 END),0),(SELECT COALESCE(SUM(size),0) FROM calendar_parts) FROM calendar_parts WHERE owner=?`, part.Sender, part.Domain, part.Owner).
+		Scan(&n, &size, &fromSender, &fromDomain, &total); err != nil {
+		return err
+	}
+	if n >= maxCalendarParts || size+int64(len(part.Sealed)) > maxCalendarBytes || fromSender >= maxCalendarPerSender || fromDomain >= maxCalendarPerDomain || total+int64(len(part.Sealed)) > maxCalendarTotal {
+		return missCalendarPart(ctx, tx, part.Owner, "queue_full", now)
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO calendar_parts(id,org,owner,sender,domain,size,attempts,next_at,expires,sealed) VALUES(?,?,?,?,?,?,0,?,?,?)`,
+		part.ID, part.Org, part.Owner, part.Sender, part.Domain, len(part.Sealed), now.Unix(), now.Add(CalendarPartRetention).Unix(), part.Sealed)
+	return err
+}
+
+// missCalendarPart counts a part that never reached the calendar, for 30 days.
+func missCalendarPart(ctx context.Context, tx *sql.Tx, owner, code string, now time.Time) error {
+	day := now.Unix() / 86400
+	if _, err := tx.ExecContext(ctx, `DELETE FROM calendar_missed WHERE owner=? AND day<?`, owner, day-30); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO calendar_missed(owner,day,code,n) VALUES(?,?,?,1) ON CONFLICT(owner,day,code) DO UPDATE SET n=calendar_missed.n+1`, owner, day, code)
+	return err
+}
+
+// WaitingPart is a part the caller may hand over now.
+type WaitingPart struct {
+	ID, Org, Owner string
+	Attempts       int
+	Sealed         []byte
+}
+
+// CalendarPause is the pause before the next attempt: 1 minute, doubling up to 1 hour.
+func CalendarPause(attempts int) time.Duration {
+	return min(time.Minute<<min(max(attempts, 0), 10), time.Hour)
+}
+
+// ClaimCalendarPart returns the part that has been due longest, or nil, and puts off its next
+// attempt, so that no other process hands it over meanwhile and a crash only delays it.
+func (s *Store) ClaimCalendarPart(ctx context.Context, now time.Time) (*WaitingPart, error) {
+	var p WaitingPart
+	var next int64
+	err := s.db.QueryRowContext(ctx, `SELECT id,org,owner,attempts,next_at,sealed FROM calendar_parts WHERE next_at<=? ORDER BY next_at,expires,id LIMIT 1`, now.Unix()).
+		Scan(&p.ID, &p.Org, &p.Owner, &p.Attempts, &next, &p.Sealed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	mine, err := s.calendarClaim(ctx, `UPDATE calendar_parts SET attempts=attempts+1,next_at=? WHERE id=? AND next_at=? AND attempts=?`,
+		now.Add(CalendarPause(p.Attempts)).Unix(), p.ID, next, p.Attempts)
+	if err != nil || !mine {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// PruneCalendar ends the parts that waited too long, counting each, and drops old counts and
+// invitations. It returns the IDs of the ended parts.
+func (s *Store) PruneCalendar(ctx context.Context, now time.Time) ([]string, error) {
+	for _, old := range []struct {
+		sql    string
+		before int64
+	}{
+		{`DELETE FROM calendar_invitations WHERE seen<?`, now.Add(-calendarInvitationKept).Unix()},
+		{`DELETE FROM calendar_missed WHERE day<?`, now.Unix()/86400 - 30},
+	} {
+		if _, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), old.sql, old.before); err != nil {
+			return nil, err
+		}
+	}
+	ids, err := s.calendarIDs(ctx, `SELECT id FROM calendar_parts WHERE expires<=? ORDER BY expires LIMIT 1000`, now.Unix())
+	if err != nil {
+		return nil, err
+	}
+	for i, id := range ids {
+		p := WaitingPart{ID: id}
+		err := s.db.QueryRowContext(ctx, `SELECT owner FROM calendar_parts WHERE id=?`, id).Scan(&p.Owner)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err == nil {
+			err = s.FinishCalendarPart(ctx, p, "expired")
+		}
+		if err != nil {
+			return ids[:i], err
+		}
+	}
+	return ids, nil
+}
+
+// FinishCalendarPart deletes a part that KyCalendar is done with. missed is the code under which it
+// counts as not handed over, "" when it was.
+func (s *Store) FinishCalendarPart(ctx context.Context, p WaitingPart, missed string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	done, err := tx.ExecContext(ctx, `DELETE FROM calendar_parts WHERE id=?`, p.ID)
+	if err != nil {
+		return err
+	}
+	if n, err := done.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	if missed != "" {
+		if err := missCalendarPart(ctx, tx, p.Owner, missed, time.Now()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ForgetCalendar deletes everything held for the owners' calendars, once they are deleted.
+func (s *Store) ForgetCalendar(ctx context.Context, owners ...string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, owner := range owners {
+		for _, table := range calendarOwnerTables {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE owner=?", owner); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+// CalendarRows counts what is still held for the owners, for the purge's final check.
+func (s *Store) CalendarRows(ctx context.Context, owners []string) (int, error) {
+	total := 0
+	for _, owner := range owners {
+		for _, table := range calendarOwnerTables {
+			var n int
+			if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM "+table+" WHERE owner=?", owner).Scan(&n); err != nil {
+				return 0, err
+			}
+			total += n
+		}
+	}
+	return total, nil
+}
+
+func (s *Store) calendarIDs(ctx context.Context, query string, args ...any) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (s *Store) calendarClaim(ctx context.Context, update string, args ...any) (bool, error) {
+	res, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), update, args...)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}

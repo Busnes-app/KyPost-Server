@@ -18,6 +18,7 @@ import (
 	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/calpart"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
@@ -104,7 +105,7 @@ func (p *Poller) kyCalendarIdentity(u users.User, settings config.UserSettings) 
 // signature aligned to its From domain covers From. Best effort: it never
 // fails the message, and logs IDs only.
 func (p *Poller) forwardInvitation(ctx context.Context, uc userCtx, msg imapadapter.Message) {
-	if uc.kycalSub == "" || !msg.HasAttachments || msg.TooLarge || msg.ParseError || msg.PGPEncrypted {
+	if uc.kycalSub == "" || !msg.HasAttachments || msg.TooLarge || msg.ParseError || msg.PGPEncrypted || p.takenAtArrival(ctx, uc, msg) {
 		return
 	}
 	uid, err := strconv.Atoi(strings.TrimSpace(msg.ID))
@@ -271,13 +272,34 @@ func (p *Poller) forwardPlain(ctx context.Context, uc userCtx, item kycalendar.D
 // is done with it (taken, or refused for good) and, if not, whether the answer was transient
 // (409, 429, 5xx) so the queue is worth retrying at once. Any other answer waits for DeferCheckEvery.
 func (p *Poller) postSealed(ctx context.Context, uc userCtx, key kycalendar.InboxKey, item kycalendar.DeferredItem) (done, transient bool) {
-	sealed, err := kycalendar.SealInbound(key, item.From, item.EventID, item.ICS)
-	if err != nil {
-		return false, false
+	var body map[string]any
+	if p.orgGate != nil && key.Usable() {
+		// A KyCalendar that takes version 2 refuses the older body for good.
+		object, code := calpart.Parse(item.ICS, item.Method)
+		var skeleton []byte
+		if code == calpart.None {
+			skeleton, code = object.Skeleton()
+		}
+		if code != calpart.None {
+			p.logCalendarPart(item.EventID, string(code))
+			return true, false
+		}
+		// The check that let it in proves only that the domain signed From.
+		a, err := kycalendar.SealArrival(key, item.EventID, kycalendar.Arrival{From: item.From, Method: item.Method,
+			Proof: string(calpart.SenderPartly), Skeleton: string(skeleton)}, object.ICS)
+		if err != nil {
+			return false, false
+		}
+		body = arrivalBody(uc, a)
+	} else {
+		sealed, err := kycalendar.SealInbound(key, item.From, item.EventID, item.ICS)
+		if err != nil {
+			return false, false
+		}
+		body = uc.kycalBody()
+		body["from"], body["dkim_aligned"], body["method"] = item.From, true, item.Method
+		body["skeleton"], body["inbox_key_version"], body["sealed"] = string(kycalendar.Skeleton(item.ICS)), key.Version, sealed
 	}
-	body := uc.kycalBody()
-	body["from"], body["dkim_aligned"], body["method"] = item.From, true, item.Method
-	body["skeleton"], body["inbox_key_version"], body["sealed"] = string(kycalendar.Skeleton(item.ICS)), key.Version, sealed
 	ctx, cancel := context.WithTimeout(ctx, forwardTimeout)
 	defer cancel()
 	status, answer, err := p.itip.client.Post(ctx, "/api/itip/inbound", kycalendar.EventInbound, item.EventID, body)

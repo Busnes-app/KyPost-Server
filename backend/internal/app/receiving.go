@@ -25,6 +25,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/directfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
+	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/processor"
 	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
@@ -229,6 +230,8 @@ type receivingRuntime struct {
 	hostedLookupTXT  func(context.Context, string) ([]string, error)
 	receiptSigner    *receipt.Signer
 	receiptCell      string
+	// calendarTags is set where calendar parts of arriving mail are kept (calendar_arrival.go).
+	calendarTags *kycalendar.Tags
 }
 
 // placeBodies puts the multi runtime's large message bodies in object storage (MH11).
@@ -347,7 +350,7 @@ func runReceivingCommand(args []string, input io.Reader) (result error) {
 		}
 	}
 	if r.tenancy != nil && args[0] == "accept" {
-		if err := r.openHostedSorter(); err != nil {
+		if err := errors.Join(r.openCalendarParts(), r.openHostedSorter()); err != nil {
 			return &receivingCommandError{err: err, code: 1}
 		}
 	}
@@ -1140,6 +1143,7 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 	var forwards []ingress.ForwardJob
 
 	cancel()
+	calendar := r.calendarParts(ctx, d, clean, scan)
 	verdicts, err := r.hostedVerdicts(ctx, d, clean, scan)
 	if err != nil {
 		return err
@@ -1223,6 +1227,9 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 							v.AutoReplyPeriod = ""
 						}
 						c.Verdict = &v
+					}
+					if c.Verdict == nil || c.Verdict.Folder != "Junk" {
+						c.Calendar = calendar[id]
 					}
 					sealed[id] = c
 				}
