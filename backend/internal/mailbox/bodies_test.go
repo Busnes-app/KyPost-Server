@@ -481,7 +481,6 @@ func TestObjectBodyOverwriteCannotReplace(t *testing.T) {
 // its commit, so the edge belongs to the message.
 func TestObjectBodyStaysThroughItsRetention(t *testing.T) {
 	ctx := context.Background()
-	objectBodiesForTest(t)
 	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
 	const now = int64(2_000_000_000)
 	cutoff := now - int64(BodyRetention.Seconds())
@@ -504,7 +503,7 @@ func TestObjectBodyStaysThroughItsRetention(t *testing.T) {
 // whose object is gone goes too; a newer one stays.
 func TestBodySweepLimit(t *testing.T) {
 	ctx := context.Background()
-	f := objectBodiesForTest(t)
+	f := objectBodiesOnHetzner(t)
 	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
 	for i := range 5 {
 		id, err := s.Import(ctx, testReceipt(fmt.Sprint(i)), bytes.NewReader(largeRaw(fmt.Sprint("limit-", i))))
@@ -535,7 +534,7 @@ func TestBodySweepLimit(t *testing.T) {
 // the backup say.
 func TestRestoreStartsTheRetentionAgain(t *testing.T) {
 	ctx := context.Background()
-	f := objectBodiesForTest(t)
+	f := objectBodiesOnHetzner(t)
 	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
 	if !s.postgres {
 		t.Skip("a database restore is PostgreSQL's")
