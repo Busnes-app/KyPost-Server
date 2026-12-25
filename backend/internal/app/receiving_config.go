@@ -317,8 +317,8 @@ func writeReceivingConfig(ctx context.Context, executable, stateDir, address, ho
 			// exit 15) while larger omitted/understated-SIZE floods stop at 320 KiB.
 			// Concurrency and rate ceilings are partitioned out of the host budget
 			// so primary + feedback never exceed the qualified host envelope.
-			// Hosted listeners omit Maddy's ip concurrency because the receiving proxy
-			// in front already limits sessions per address.
+			// Hosted listeners omit Maddy's ip concurrency because receiving mx-proxy
+			// limits concurrent client TCP sessions per address in front of Maddy.
 			feedbackListener = fmt.Sprintf(`
 smtp "unix://%s" {
     proxy_protocol { trust 127.0.0.1 }
@@ -360,8 +360,9 @@ msgpipeline kypost_feedback_data {
 		}
 		bindCheck, bodyCheck = "", ""
 	}
-	// Hosted sessions enter through receiving mx-proxy, which already limits sessions per address;
-	// self-hosted installs have no proxy and keep Maddy's ip concurrency limit.
+	// Hosted sessions enter through receiving mx-proxy, which limits concurrent client TCP
+	// sessions per address in front of Maddy; self-hosted installs have no proxy and keep
+	// Maddy's ip concurrency limit.
 	ipConcurrencyLine := ""
 	if !hosted {
 		ipConcurrencyLine = fmt.Sprintf("\n        ip concurrency %d", ipConcurrency)

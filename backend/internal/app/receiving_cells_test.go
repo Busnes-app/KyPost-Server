@@ -722,8 +722,8 @@ func TestCrossCellMaddyOutage(t *testing.T) {
 		{"16MiB understated SIZE", 100},
 	} {
 		err = sendFeedbackSMTPChunks(fbSMTP, tc.size, "fbl@"+testFeedbackDomain, floodHeader, floodChunk, 200) // ~16 MiB
-		if !errors.As(err, &rejection) || rejection.Code < 500 {
-			t.Fatalf("flood (%s) was not rejected with 5xx: %v", tc.name, err)
+		if !errors.As(err, &rejection) || rejection.Code != 552 {
+			t.Fatalf("flood (%s) did not get 552: %v", tc.name, err)
 		}
 		if err := fbSMTP.Reset(); err != nil {
 			fbSMTP = dialTLS(fbListener.Addr().String())
