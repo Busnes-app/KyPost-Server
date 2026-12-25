@@ -82,7 +82,7 @@ func TestMemberErasurePurgesOnlyThatMember(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertPurgeBodyMarked(t, client, erasedKey)
-	assertPurgeBodyMarked(t, client, originalKey) // at once, not after its 30 days
+	assertPurgeBodyMarked(t, client, originalKey) // at once, not after BodyRetention
 	px.assertErasureWindow(t, px.other.SSOSub)
 	if keys, err := objects.List(ctx, vol.BodyPrefix(vol.DefaultAppPrefix, cell, orgA)); err != nil || len(keys) != 1 || keys[0] != keepKey {
 		t.Fatal("member erasure touched another mailbox or left a body current:", keys, err)
@@ -144,7 +144,7 @@ func TestMemberErasurePurgesOnlyThatMember(t *testing.T) {
 }
 
 // keptOriginal seals a copy m stored readable, as KYPOST_SEAL_STORED_COPIES=on does, and
-// returns the object that keeps its original for 30 days.
+// returns the object that keeps its original for BodyRetention.
 func (px *purgeFixture) keptOriginal(t *testing.T, objects *vol.Object, cell string, m orgMember) string {
 	t.Helper()
 	ctx := context.Background()

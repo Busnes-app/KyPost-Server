@@ -14,7 +14,7 @@ import (
 )
 
 // CheckStoredCopies runs an own copy's replacement on any layout: listing, grants, the kept
-// original, its place in no count or export, its end after 30 days and at an erasure. objects
+// original, its place in no count or export, its end after BodyRetention and at an erasure. objects
 // lists the mailbox's stored objects, age moves every deleted body back, used is what the mailbox counts.
 func CheckStoredCopies(t *testing.T, s *Store, objects func() int, age func(days int), grant func(id int64), used func() int64) {
 	t.Helper()
@@ -100,16 +100,16 @@ func CheckStoredCopies(t *testing.T, s *Store, objects func() int, age func(days
 	if _, err := s.SweepBodies(ctx); err != nil || objects()-before != 2 {
 		t.Fatalf("swept early: %d left (%v)", objects()-before, err)
 	}
-	age(29)
+	age(int(BodyRetention/(24*time.Hour)) - 1)
 	if _, err := s.SweepBodies(ctx); err != nil || objects()-before != 2 {
-		t.Fatalf("gone within the 30 days: %d left (%v)", objects()-before, err)
+		t.Fatalf("gone within BodyRetention: %d left (%v)", objects()-before, err)
 	}
 	age(2)
 	if _, err := s.SweepBodies(ctx); err != nil || objects() != before {
-		t.Fatalf("after 30 days: %d left (%v)", objects()-before, err)
+		t.Fatalf("after BodyRetention: %d left (%v)", objects()-before, err)
 	}
 	if _, err := s.DeletedOriginal(ctx, sent); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("original after 30 days: %v", err)
+		t.Fatalf("original after BodyRetention: %v", err)
 	}
 }
 
