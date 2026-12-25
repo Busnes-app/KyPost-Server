@@ -764,7 +764,9 @@ organisation that was erased in between may be missing.
   35 days.
 - The 35 days start anew: versions from before the loss are not in the new bucket.
 
-This procedure hasn't been rehearsed with a copied bucket yet.
+Rehearsed with a few messages, copied with `rclone copy --checksum` into a new bucket after the old one
+was gone, and with a cell of 1,050 people. Not rehearsed: a copy at another provider, a large
+bucket, and a message that stays without its file.
 
 ## Storage format migration
 
