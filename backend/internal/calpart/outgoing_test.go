@@ -13,15 +13,23 @@ type outgoingExample struct {
 	Changes                       []struct{ Name, Find, Put, Answer string }
 }
 
-func outgoingExamples(t *testing.T) map[string]outgoingExample {
+// sharedFile reads the examples KyCalendar has too.
+func sharedFile(t *testing.T, into any) {
 	t.Helper()
 	raw, err := os.ReadFile("../../../testdata/calendar-sealed-send-v2.json")
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := json.Unmarshal(raw, into); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func outgoingExamples(t *testing.T) map[string]outgoingExample {
+	t.Helper()
 	var file struct{ Objects []outgoingExample }
-	if err := json.Unmarshal(raw, &file); err != nil || len(file.Objects) != 5 {
-		t.Fatal(len(file.Objects), err)
+	if sharedFile(t, &file); len(file.Objects) != 5 {
+		t.Fatal(len(file.Objects))
 	}
 	out := map[string]outgoingExample{}
 	for _, o := range file.Objects {
@@ -41,6 +49,71 @@ func TestCheckOutgoingSharedExamples(t *testing.T) {
 			if _, code := CheckOutgoing([]byte(strings.Replace(ics, c.Find, c.Put, 1)), x.Method, x.From, x.Recipient); string(code) != c.Answer {
 				t.Errorf("%s, %s: %q, want %q", x.Name, c.Name, code, c.Answer)
 			}
+		}
+	}
+}
+
+// Every mail of the shared examples reads as written there: KyCalendar's page showed the same.
+func TestTextSharedExamples(t *testing.T) {
+	var file struct {
+		Mails []struct {
+			Name, Object, Record, Subject, Answer string
+			Changes                               []struct{ Find, Put string }
+			Text                                  []string
+		}
+	}
+	if sharedFile(t, &file); len(file.Mails) == 0 {
+		t.Fatal("no mails")
+	}
+	objects := outgoingExamples(t)
+	for _, m := range file.Mails {
+		if m.Answer != "" {
+			continue // the record is wrong, not the object
+		}
+		x := objects[m.Object]
+		ics := strings.Join(x.Lines, "\r\n") + "\r\n"
+		for _, c := range m.Changes {
+			if strings.Count(ics, c.Find) != 1 {
+				t.Errorf("%s: %q doesn't stand there once", m.Name, c.Find)
+			}
+			ics = strings.Replace(ics, c.Find, c.Put, 1)
+		}
+		o, code := CheckOutgoing([]byte(ics), x.Method, x.From, x.Recipient)
+		if code != None {
+			t.Errorf("%s: %s", m.Name, code)
+			continue
+		}
+		if subject, text := o.Text(m.Record == "changed"); subject != m.Subject || text != strings.Join(m.Text, "\r\n")+"\r\n" {
+			t.Errorf("%s:\n%s\n%s", m.Name, subject, text)
+		}
+	}
+}
+
+// Every signed mail of the shared examples proves what is written there.
+func TestCheckSenderSharedExamples(t *testing.T) {
+	var file struct {
+		Senders struct {
+			DNS   map[string]string
+			Mails []struct {
+				Name, From string
+				Proof      Proof
+				Lines      []string
+			}
+		}
+	}
+	if sharedFile(t, &file); len(file.Senders.Mails) == 0 {
+		t.Fatal("no mails")
+	}
+	lookup := func(name string) ([]string, error) {
+		if v := file.Senders.DNS[name]; v != "" {
+			return []string{v}, nil
+		}
+		return nil, nil
+	}
+	for _, m := range file.Senders.Mails {
+		from, proof := CheckSender([]byte(strings.Join(m.Lines, "\r\n")+"\r\n"), lookup)
+		if proof != m.Proof || proof != "" && from != m.From {
+			t.Errorf("%s: %q by %q, want %q", m.Name, from, proof, m.Proof)
 		}
 	}
 }

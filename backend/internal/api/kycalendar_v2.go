@@ -153,7 +153,7 @@ func (s *Server) calendarSend(ctx context.Context, eventID string, body []byte) 
 		return "", f
 	}
 
-	ics, err := s.sealedKeys.OpenV2(req.SealedMailV2, req.Sealed, now)
+	ics, changed, err := s.sealedKeys.OpenV2(req.SealedMailV2, req.Sealed, now)
 	if err != nil {
 		return "", refuse(http.StatusUnprocessableEntity, "bad_seal", "")
 	}
@@ -237,7 +237,7 @@ func (s *Server) calendarSend(ctx context.Context, eventID string, body []byte) 
 			return "duplicate", s.markCalendarQueued(settle, row)
 		}
 	}
-	outcome, f := s.calendarQueue(ctx, u, row, eventID, object, ics, req.SealedMailV2)
+	outcome, f := s.calendarQueue(ctx, u, row, eventID, object, ics, changed, req.SealedMailV2)
 	if f == nil {
 		return outcome, nil
 	}
@@ -274,7 +274,7 @@ func (s *Server) markCalendarQueued(ctx context.Context, row state.CalendarSend)
 
 // calendarQueue charges and stores the mail and makes the first attempt. A refusal says nothing
 // about whether the job is stored: the caller looks.
-func (s *Server) calendarQueue(ctx context.Context, u users.User, row state.CalendarSend, eventID string, object *calpart.Outgoing, ics []byte, m kycalendar.SealedMailV2) (string, *itipRefusal) {
+func (s *Server) calendarQueue(ctx context.Context, u users.User, row state.CalendarSend, eventID string, object *calpart.Outgoing, ics []byte, changed bool, m kycalendar.SealedMailV2) (string, *itipRefusal) {
 	now := time.Now()
 	older, wait, err := s.globalStore.OlderCalendarSends(ctx, row, now)
 	if err != nil {
@@ -288,7 +288,7 @@ func (s *Server) calendarQueue(ctx context.Context, u users.User, row state.Cale
 	if err != nil {
 		return "", sendRefusal(err, delay)
 	}
-	subject, text := object.Text(object.Sequence() == 0) // ponytail: the open invitations of section 3c will tell better
+	subject, text := object.Text(changed)
 	wire, _, _ := composeSend(mailmsg.Message{From: m.From, To: recipients, Subject: subject, Body: text, Calendar: ics, CalendarMethod: m.Method}, nil)
 	raw, err := mailmsg.NormalizeSMTPMessage(wire)
 	if err != nil {

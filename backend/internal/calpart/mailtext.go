@@ -9,7 +9,8 @@ import (
 )
 
 // The words of a calendar mail (contract 3d). KyCalendar's page shows the same text before it is
-// sent, so every change here is a change of the shared examples too.
+// sent, from a copy of this file, so it uses nothing from the rest of KyPost, and every change here is
+// a change of the shared examples too.
 
 // maxSubjectTitle bounds the event's title in a subject, in characters.
 const maxSubjectTitle = 120
@@ -25,9 +26,9 @@ var answers = map[string]answer{
 	"DECLINED":  {"Declined", " has declined your invitation."},
 }
 
-// Text is the subject and the readable text of the mail that carries o. first: this person has no
-// open invitation to the event yet; it only matters for a REQUEST.
-func (o *Outgoing) Text(first bool) (subject, text string) {
+// Text is the subject and the readable text of the mail that carries o. changed: the organizer's page
+// says this person was invited to the event before; it only matters for a REQUEST.
+func (o *Outgoing) Text(changed bool) (subject, text string) {
 	e := o.event
 	title := clean(e.first("SUMMARY").value)
 	if title == "" {
@@ -78,7 +79,7 @@ func (o *Outgoing) Text(first bool) (subject, text string) {
 	default:
 		subject = "Invitation"
 		lead, hint := " invites you to an event.", "Your calendar program can add it and send your answer. You can also reply to this mail."
-		if !first {
+		if changed {
 			subject = "Changed"
 			lead, hint = " has changed an event you are invited to.", "This replaces the earlier invitation. "+hint
 		}
@@ -200,7 +201,8 @@ const (
 )
 
 // span words a time and its end or length. The clock's numbers are taken as written: a length stays
-// a length, so nothing has to be worked out over a change of the clock.
+// a length, so nothing has to be worked out over a change of the clock. In the hour that repeats in
+// autumn an end can read earlier than its start; it is left out.
 func span(start, end property, length string) string {
 	if start.name == "" && start.value == "" {
 		return ""

@@ -195,23 +195,30 @@ func (m SealedMailV2) AAD() []byte {
 		strconv.FormatUint(m.KeyVersion, 10), strconv.FormatInt(m.Expires, 10))
 }
 
-// OpenV2 opens sealed as Open does and returns the calendar object. The payload's second field, a
-// record for a guest's own server, has no use for a guest outside and must be empty; guests in
-// other Krotri organisations, who will have one, aren't built.
-func (k *SealedKeys) OpenV2(m SealedMailV2, sealed []byte, now time.Time) ([]byte, error) {
+// recordChanged is a guest outside's record in a message that isn't their first about the event.
+const recordChanged = "changed"
+
+// OpenV2 opens sealed as Open does and returns the calendar object, and whether the guest was
+// invited to the event before, which the payload's second field, the record, says for a guest
+// outside. For guests in other Krotri organisations, who aren't built, it will hold something else.
+func (k *SealedKeys) OpenV2(m SealedMailV2, sealed []byte, now time.Time) (ics []byte, changed bool, err error) {
 	key, ok := k.key(m.SealedMail, now)
 	if !ok || len(sealed) > MaxSealed {
-		return nil, ErrSealed
+		return nil, false, ErrSealed
 	}
 	plain, err := xwing.Open(key.priv, []byte(SealedInfoV2), m.AAD(), sealed)
 	if err != nil {
-		return nil, ErrSealed
+		return nil, false, ErrSealed
 	}
 	f, ok := unbind(plain, 2)
-	if !ok || m.Class == ClassOutside && f[1] != "" {
-		return nil, ErrSealed
+	if !ok {
+		return nil, false, ErrSealed
 	}
-	return []byte(f[0]), nil
+	changed = f[1] == recordChanged && m.Method == "REQUEST"
+	if m.Class == ClassOutside && f[1] != "" && !changed {
+		return nil, false, ErrSealed
+	}
+	return []byte(f[0]), changed, nil
 }
 
 // ErrSealed is a payload that doesn't open: an unknown or retired key, or changed fields. It

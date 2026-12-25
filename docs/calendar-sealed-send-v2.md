@@ -30,7 +30,7 @@ AES-256-GCM) to KyPost's sending key from the release.
 | `aad` | `bind("2", cell, org_id, sender_account, from, recipient, class, method, message_id, key_version, expires)` |
 | Plaintext | `bind(object, record)`: exactly two fields |
 | `class` | `outside` or `krotri`: what the organizer's browser showed for this person when they pressed "Send" |
-| `record` | Empty for `outside`; anything else is `bad_seal`. Its content for `krotri` comes with guests in other Krotri organizations |
+| `record` | For `outside` empty, or exactly `changed`, which is allowed only with `REQUEST`; anything else is `bad_seal`. `changed`: this guest was sent an invitation to the event before, and no cancellation after it. It only chooses the words of the mail (3d), no limit looks at it. The content for `krotri` comes with guests in other Krotri organizations |
 | `message_id` | At least 16 random bytes from the browser, base64url without padding, never derived from content |
 | `expires` | Unix seconds, at most 24 hours ahead. KyPost allows 5 minutes of clock difference there, and none once it has passed |
 
@@ -60,6 +60,9 @@ event for this one person leaves: no other guest, no alarm, no category.
   `SENT-BY`, `DIR`, `DELEGATED-FROM`, `DELEGATED-TO` and `X-…` among them.
 - **Time zones:** exactly the `VTIMEZONE`s that a `TZID` names, each with `TZID` and its `STANDARD`
   and `DAYLIGHT` rules (`DTSTART`, `TZOFFSETFROM`, `TZOFFSETTO`, `RRULE`, `RDATE`).
+- **Every time says where its clock stands:** `DTSTART`, `DTEND`, `RECURRENCE-ID`, `RDATE` and `EXDATE`
+  are UTC with a `Z`, have a `TZID`, or are a day with `VALUE=DATE`. The one exception is
+  `RECURRENCE-ID` in a `REPLY`, which repeats what the invitation said; the mail then names no zone.
 - Two or more `ATTENDEE`s are `bad_ics`. One `ATTENDEE` or `ORGANIZER` who is somebody else is
   `409 bad_recipient`.
 
@@ -169,7 +172,10 @@ Counted in KyPost, per guest, with keyed hashes (4.6):
 From the organizer, To the one guest, a fixed text built from the object, and the object as
 `text/calendar; charset=utf-8; method=…` in a `multipart/alternative`, without an attachment. Subject
 `Invitation: …`, `Changed: …`, `Cancelled: …`, or for an answer `Accepted: …`, `Maybe: …`,
-`Declined: …`. The Message-ID is an ordinary one, made by KyPost and not from `message_id`. The
+`Declined: …`. Whether a `REQUEST` is an invitation or a change, the browser says in `record` (2). Times
+stand in the text as they are written in the object, with the name of their zone, and nothing is
+converted; only a rule's `UNTIL`, which is in UTC, is shown as the day on the event's own clock. The
+Message-ID is an ordinary one, made by KyPost and not from `message_id`. The
 page's preview and the mail share one set of examples. The outbound check reads the finished mail.
 
 When the queue ends a waiting mail, KyPost puts **no notice** into the sender's inbox; the state of
@@ -488,13 +494,19 @@ keys in it are test keys.
 | `objects` | One good object for each method, and changes to them with the answer each must get |
 | `classes` | Each class against each finding in 3a |
 | `answers`, `inbound_answers`, `states` | Every row of 3b, 4b and 7 |
+| `mails` | Object and `record`, and the exact subject and text of the mail (3d), or the answer |
+| `senders` | Signed mails with their DNS records, and the `proof` each gives (4.2b) |
 | `skeletons` | Mail parts and the exact skeleton cut from them |
 | `invitations` | Which arrived ones are recorded (4.6) |
 | `cancellations` | Which arrived ones mark the event (8) |
 
-Each side's tests go through the parts it builds. Added with the step that builds them: the text of
-every mail (3d), and signed test mails for 4.2b (eleven signatures with the valid one last, `l=`, a
-foreign `i=`, two From lines, a second Content-Type, the provider domains).
+In `mails`, `changes` are applied to the named object one after the other, each `find` standing
+exactly once by then. The mail's lines are joined with CRLF and end with one. `answer` stands in place
+of `subject` and `text` where the payload is refused.
+
+In `senders`, `dns` are the TXT records of the test keys. A mail without a `proof` proves nobody.
+
+Each side's tests go through the parts it builds.
 
 **Before the feature is switched on**, invitation, change, cancellation and the answers Yes, Maybe,
 No and a second answer are tried with real accounts at Gmail and Outlook.com. Every other program that

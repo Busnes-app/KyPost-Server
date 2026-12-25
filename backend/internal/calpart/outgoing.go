@@ -3,7 +3,6 @@ package calpart
 import (
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 )
 
@@ -85,12 +84,6 @@ type Outgoing struct {
 	dates  []*component // the changed dates of a series
 }
 
-// Sequence is the event's version; a REPLY may have none.
-func (o *Outgoing) Sequence() int {
-	n, _ := strconv.Atoi(o.event.first("SEQUENCE").value)
-	return n
-}
-
 // CheckOutgoing reads an opened object and refuses everything contract 2a doesn't name, so nothing
 // but this event for this one person can leave.
 func CheckOutgoing(ics []byte, method, from, recipient string) (*Outgoing, Code) {
@@ -128,7 +121,7 @@ func CheckOutgoing(ics []byte, method, from, recipient string) (*Outgoing, Code)
 				}
 			}
 		case "VEVENT":
-			if !c.obeys(events) || len(c.children) > 0 || c.has("DTEND") && c.has("DURATION") || !c.timesOK(named) {
+			if !c.obeys(events) || len(c.children) > 0 || c.has("DTEND") && c.has("DURATION") || !c.timesOK(named, method) {
 				return nil, BadICS
 			}
 			guest, organizer := c.first("ATTENDEE"), c.first("ORGANIZER")
@@ -199,8 +192,9 @@ func (c *component) obeys(rules map[string]rule) bool {
 	return true
 }
 
-// timesOK checks that the times' parameters fit their values, and adds the zones they name.
-func (c *component) timesOK(named map[string]bool) bool {
+// timesOK checks that the times' parameters fit their values and that each says where its clock
+// stands, and adds the zones they name. Only the date an answer is for is taken as it came.
+func (c *component) timesOK(named map[string]bool, method string) bool {
 	for _, p := range c.props {
 		if !slices.Contains([]string{"DTSTART", "DTEND", "RECURRENCE-ID", "RDATE", "EXDATE"}, p.name) {
 			continue
@@ -222,6 +216,12 @@ func (c *component) timesOK(named map[string]bool) bool {
 			}
 			if kind != want && (want != "DATE-TIME" || p.has("VALUE")) || zone != "" && (want == "DATE" || strings.Contains(v, "Z")) {
 				return false
+			}
+			if want != "DATE" && zone == "" && (p.name != "RECURRENCE-ID" || method != "REPLY") {
+				start, end, period := strings.Cut(v, "/")
+				if !strings.HasSuffix(start, "Z") || period && !strings.HasPrefix(end, "P") && !strings.HasSuffix(end, "Z") {
+					return false
+				}
 			}
 			if _, ok := readMoment(v[:min(len(v), strings.IndexByte(v+"/", '/'))], zone); !ok {
 				return false
