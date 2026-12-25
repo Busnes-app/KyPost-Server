@@ -526,6 +526,9 @@ func (s *Server) completeNativeRelease(w http.ResponseWriter, operator string, r
 		result = "already_released"
 	}
 	s.logger.Info("native restore hold released", "actor", operator, "correlation_id", record.Epoch, "result", result)
-	writeJSON(w, http.StatusOK, map[string]any{"released": true, "confirmed": true, "alreadyReleased": already, "epoch": record.Epoch, "deactivatedAccounts": len(record.Deactivated), "demotedAccounts": len(record.Demoted),
-		"nextSteps": []string{"Run a KyIdentity resync now.", "Restart the container to start receiving.", "Cloudflare receiving stays fenced until kypost-server receiving cloudflare takeover."}})
+	next := []string{"Restart the container to start receiving.", "Cloudflare receiving stays fenced until kypost-server receiving cloudflare takeover."}
+	if !record.Resynced {
+		next = append([]string{"Run a KyIdentity resync now."}, next...)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"released": true, "confirmed": true, "alreadyReleased": already, "epoch": record.Epoch, "deactivatedAccounts": len(record.Deactivated), "demotedAccounts": len(record.Demoted), "nextSteps": next})
 }
