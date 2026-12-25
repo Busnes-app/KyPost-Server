@@ -13,8 +13,13 @@ import type { DecryptedView, InboxEmail } from "./types";
  * - `failed` — decryption was attempted and did not work. The row's subject
  *   looks like ordinary mail but the body will never open, which is the one
  *   case where an unmarked row actively misleads.
+ * - `closed` — encrypted only for people who no longer have access to this
+ *   mailbox: it passed on from its owner, and mail for that owner alone stays
+ *   as it is. Expected, so not a failure.
  */
-export type EncryptionState = "none" | "encrypted" | "locked" | "failed";
+export type EncryptionState = "none" | "encrypted" | "locked" | "failed" | "closed";
+
+export const NO_ACCESS = "Encrypted for people who no longer have access to this mailbox";
 
 /**
  * Derives the column state from the message and any locally-decrypted view of
@@ -44,6 +49,9 @@ export function encryptionState(
   if (email.pgpDecryptError || local?.error) {
     return "failed";
   }
+  if (local?.noAccess) {
+    return "closed";
+  }
   if (local || email.body) {
     return "encrypted";
   }
@@ -60,6 +68,8 @@ export function encryptionLabel(state: EncryptionState, decryptError?: string): 
   switch (state) {
     case "failed":
       return `Could not decrypt: ${decryptError || "unknown error"}`;
+    case "closed":
+      return NO_ACCESS;
     case "locked":
       return "Encrypted — unlock your PGP key to read";
     case "encrypted":

@@ -16,6 +16,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/outboundscan"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 // FilePolicy is what a sender may attach: the install's own established domains, and
@@ -131,6 +132,12 @@ func FilePolicyFromSnapshot(docs map[string][]byte, authorityPresent bool) (loca
 	return local, nil
 }
 
+// queuedByAnother: a, the job's mailbox, may have passed on to u since. Nobody sends another's
+// mail. A job without an account is the founder's.
+func queuedByAnother(job mailbox.OutboundJob, u users.User, a NativeAssignment) bool {
+	return job.Account != u.ID && (job.Account != "" || u.SSOSub != a.Owner.Subject)
+}
+
 // CheckSafety checks a whole message before scheduling or queue admission,
 // after the payment gate, so unpaid outside mail never reaches the scanner.
 // Scanner network I/O precedes authority fences; queue/claim recheck authority afterward.
@@ -162,6 +169,10 @@ func (s NativeOutbound) checkSafety(ctx context.Context, mailboxID, id string, j
 	u, err := s.Accounts.Get(a.UserID())
 	if err != nil {
 		return ErrNativeProvisioning
+	}
+	// Before anything counts against them, or is said to them about somebody else's mail.
+	if queuedByAnother(job, u, a) {
+		return ErrNativeOutboundStale
 	}
 	// Pay gate first: unpaid outside mail never reaches the scanner. Authority rechecks it.
 	if err := s.payGate(ctx, u.OrgID, recipients, retry); err != nil {

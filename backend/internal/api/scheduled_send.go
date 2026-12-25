@@ -771,7 +771,14 @@ func (s *Server) saveScheduledDraft(ctx context.Context, key []byte, row state.S
 	if mailboxID == j.UserID {
 		mailboxID = ""
 	}
-	client, err := s.mailboxMailClient(j.UserID, mailboxID)
+	// A shared mailbox may have passed on since: the draft stays in the mailbox.
+	owner := j.UserID
+	if mailboxID != "" {
+		if now, err := s.extraMailboxOwner(mailboxID); err == nil && now != "" {
+			owner = now
+		}
+	}
+	client, err := s.mailboxMailClient(owner, mailboxID)
 	if err == nil {
 		err = client.SaveDraft(ctx, j.Draft)
 	}

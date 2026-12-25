@@ -53,6 +53,9 @@ type OutboundJob struct {
 	// AutoReply marks a server-built out-of-office reply, whose subject an
 	// outside sender chooses: a spam verdict refuses it but is no strike.
 	AutoReply bool `json:",omitempty"`
+	// Account is the account that queued the job. "" is a job from before a mailbox could
+	// pass on: its founder's.
+	Account string `json:",omitempty"`
 	// System marks a server-generated suite notification for Feedback-ID.
 	System bool `json:",omitempty"`
 	// Ended is set once the Sent copy was given up (endOwnCopy): Sent is gone, and
