@@ -147,9 +147,7 @@ func (s *LifecycleStore) AllocateNativeAccount(ctx context.Context, stateRoot, i
 			return users.User{}, err
 		}
 	}
-	prepared, err := s.reconcileNativeMailboxLocked(ctx, root, issuer, subject, id, proof.Domain, limits, false, org != "", true, func(root string, o mailbox.Owner, address string, l mailbox.Limits) (string, error) {
-		return mailbox.PrepareAccountStorageContext(ctx, root, o, address, l)
-	})
+	prepared, err := s.reconcileNativeMailboxLocked(ctx, root, issuer, subject, id, proof.Domain, limits, false, org != "", true, mailbox.PrepareAccountStorageContext)
 	if err != nil {
 		return users.User{}, err
 	}
@@ -172,9 +170,7 @@ func (s *LifecycleStore) AllocateNativeAccount(ctx context.Context, stateRoot, i
 	if err := allocationStep("account"); err != nil {
 		return users.User{}, err
 	}
-	_, err = s.reconcileNativeMailboxLocked(ctx, root, issuer, subject, id, proof.Domain, limits, false, org != "", false, func(root string, o mailbox.Owner, address string, l mailbox.Limits) (string, error) {
-		return mailbox.PrepareAccountContext(ctx, root, o, address, l)
-	})
+	_, err = s.reconcileNativeMailboxLocked(ctx, root, issuer, subject, id, proof.Domain, limits, false, org != "", false, mailbox.PrepareAccountContext)
 	if err != nil {
 		return users.User{}, err
 	}

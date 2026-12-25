@@ -67,7 +67,8 @@ func TestSenderNameSetting(t *testing.T) {
 	if code, v := call(http.MethodGet, ""); code != 200 || v.Name != nil || v.Effective != "" || v.Address != "" {
 		t.Fatalf("new account, no mail account: %d %+v", code, v)
 	}
-	srv.rememberIdentityName(u.ID, "Ada Lovelace")
+	srv.rememberIdentityName(u.ID, "Ada Lovelace", 1)
+	srv.nameChecks.Wait()
 	if code, v := call(http.MethodGet, ""); code != 200 || v.Name != nil || v.IdentityName != "Ada Lovelace" || v.Effective != "Ada Lovelace" {
 		t.Fatalf("sign-in name: %d %+v", code, v)
 	}
@@ -126,9 +127,14 @@ func TestSignInRecordsIdentityName(t *testing.T) {
 	s := newNativeRuntimeServer(t)
 	directoryStatus(t, postDirectory(t, s, testSyncKey, "user.created", "name-create", 1, runtimeDirectoryUser(true)))
 	w := httptest.NewRecorder()
-	u, err := s.resolveSSOUser(w, s.ssoStore.Load(), &sso.SSOTokenClaims{Issuer: "https://idp.example", Sub: "native-runtime-one", PreferredUsername: "runtime-one", Name: "Ada Lovelace"}, false)
+	claims := &sso.SSOTokenClaims{Issuer: "https://idp.example", Sub: "native-runtime-one", PreferredUsername: "runtime-one", Name: "Ada Lovelace", IssuedAt: time.Now().Unix()}
+	_, id, _, _, ok := s.admitNativeSignOn(context.Background(), w, claims, s.ssoStore.Load(), proofStamp{})
+	if !ok {
+		t.Fatal(w.Body.String())
+	}
+	u, err := s.users.Get(id)
 	if err != nil {
-		t.Fatal(err, w.Body.String())
+		t.Fatal(err)
 	}
 	s.nameChecks.Wait()
 	st, err := config.LoadUserSettings(s.userSettingsPath(u.ID))
@@ -177,7 +183,7 @@ func TestHostedSignInNameIsChecked(t *testing.T) {
 	}
 	signIn := func(claim string) {
 		t.Helper()
-		fx.srv.rememberIdentityName(fx.a.ID, claim)
+		fx.srv.rememberIdentityName(fx.a.ID, claim, time.Now().Unix())
 		fx.srv.nameChecks.Wait()
 	}
 	signIn("Ada Lovelace")
@@ -281,12 +287,17 @@ func TestSignInNameIsCheckedInTheBackground(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			fx.srv.rememberIdentityName(fx.a.ID, claim)
+			fx.srv.rememberIdentityName(fx.a.ID, claim, time.Now().Unix())
 		}()
 		select {
 		case <-done:
 		case <-time.After(2 * time.Second):
 			t.Fatal("the sign-in waited for the name check")
+		}
+		for end := time.Now().Add(5 * time.Second); settings().IdentityClaim != claim; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatal("the sign-in's name is not recorded")
+			}
 		}
 	}
 
@@ -941,7 +952,7 @@ func TestNameChecksStopAtShutdown(t *testing.T) {
 		allowTestName(w, check)
 	})
 	t.Cleanup(func() { close(gate) }) // before the fixture's own cleanup waits on it
-	fx.srv.rememberIdentityName(fx.a.ID, "Ada Lovelace")
+	fx.srv.rememberIdentityName(fx.a.ID, "Ada Lovelace", time.Now().Unix())
 	select {
 	case <-arrived:
 	case <-time.After(10 * time.Second):
@@ -1142,7 +1153,7 @@ func TestTableDocumentsLateNameCheckNeverOutlivesTheErasure(t *testing.T) {
 	}
 
 	// 2. A sign-in's name check still at the service while member-a2 is erased.
-	px.srv.rememberIdentityName(px.other.ID, "Bea")
+	px.srv.rememberIdentityName(px.other.ID, "Bea", time.Now().Unix())
 	select {
 	case <-arrived:
 	case <-time.After(10 * time.Second):

@@ -616,6 +616,9 @@ func (s *Server) renderKyPulseConfirm(w http.ResponseWriter, status int, token, 
 	_, _ = w.Write(buf.Bytes())
 }
 
+// kypulseLinkOnHold names neither the organisation nor the reason; the link stays unused.
+const kypulseLinkOnHold = "This link can't be used at the moment. Try again later."
+
 const kypulseLinkDead = "This link is invalid, has expired or was already used."
 
 // kypulseConfirmToken is the link's token, "" when links are off.
@@ -632,42 +635,66 @@ func kypulseSubject(claims pairingTokenClaims, err error) ([]string, bool) {
 	return parts, err == nil && len(parts) == 3 && parts[0] != "" && parts[1] != ""
 }
 
-// handleKyPulseConfirmPage shows the Confirm button. It changes nothing, so
-// a mail scanner fetching the link confirms nothing.
-func (s *Server) handleKyPulseConfirmPage(w http.ResponseWriter, r *http.Request) {
-	token := s.kypulseConfirmToken(r)
-	if _, ok := kypulseSubject(s.decodeAndVerifyPairingToken(token, pairingPurposeKyPulse, time.Now())); token == "" || !ok {
+// kypulseEntry is the index of the unconfirmed entry whose link has subject want, or -1.
+func kypulseEntry(st config.UserSettings, userID, want string) int {
+	return slices.IndexFunc(st.KyPulse.Recipients, func(x config.KyPulseRecipient) bool {
+		return !x.Confirmed && x.Nonce != "" && subtle.ConstantTimeCompare([]byte(kypulseTokenSubject(userID, x.Nonce, x.Address)), []byte(want)) == 1
+	})
+}
+
+// kypulseLink reads the request's link and writes the refusal of one that can't be used now:
+// dead when it is invalid, was used or its owner is refused for good, else kept for later.
+func (s *Server) kypulseLink(w http.ResponseWriter, r *http.Request) (token, userID, want string, ok bool) {
+	token = s.kypulseConfirmToken(r)
+	sub, valid := kypulseSubject(s.decodeAndVerifyPairingToken(token, pairingPurposeKyPulse, time.Now()))
+	if token == "" || !valid {
 		s.renderKyPulseConfirm(w, http.StatusForbidden, "", kypulseLinkDead)
 		return
 	}
-	s.renderKyPulseConfirm(w, http.StatusOK, token, "")
+	want = strings.Join(sub, "|")
+	u, waits, dead := s.linkOwner(r.Context(), sub[0])
+	if !dead && u.ID != "" { // u.ID, not the link's text, names the settings path
+		st, err := config.LoadUserSettings(s.userSettingsPath(u.ID))
+		waits = waits || err != nil
+		dead = err == nil && kypulseEntry(st, u.ID, want) < 0
+	}
+	switch {
+	case dead:
+		if r.Method == http.MethodPost {
+			s.logger.Info("kypulse recipient confirmed", "actor", u.ID, "result", "dead_link")
+		}
+		s.renderKyPulseConfirm(w, http.StatusGone, "", kypulseLinkDead)
+	case waits:
+		s.renderKyPulseConfirm(w, http.StatusServiceUnavailable, "", kypulseLinkOnHold)
+	default:
+		return token, u.ID, want, true
+	}
+	return
+}
+
+// handleKyPulseConfirmPage shows the Confirm button. It changes nothing, so
+// a mail scanner fetching the link confirms nothing.
+func (s *Server) handleKyPulseConfirmPage(w http.ResponseWriter, r *http.Request) {
+	if token, _, _, ok := s.kypulseLink(w, r); ok {
+		s.renderKyPulseConfirm(w, http.StatusOK, token, "")
+	}
 }
 
 // handleKyPulseConfirm confirms the address the token names, if its entry
 // still carries the token's nonce: a resend or removal kills older links,
 // and confirming clears the nonce, so a link works once.
 func (s *Server) handleKyPulseConfirm(w http.ResponseWriter, r *http.Request) {
-	token := s.kypulseConfirmToken(r)
-	sub, ok := kypulseSubject(s.decodeAndVerifyPairingToken(token, pairingPurposeKyPulse, time.Now()))
-	if token == "" || !ok {
-		s.renderKyPulseConfirm(w, http.StatusForbidden, "", kypulseLinkDead)
+	_, userID, want, ok := s.kypulseLink(w, r)
+	if !ok {
 		return
 	}
-	want := strings.Join(sub, "|")
-	u, err := s.users.Get(sub[0])
-	if err != nil {
-		s.renderKyPulseConfirm(w, http.StatusGone, "", kypulseLinkDead)
-		return
-	}
-	userID := u.ID // the stored account's ID, not the link's text, names the settings path
-	err = config.UpdateUserSettings(s.userSettingsPath(userID), func(st *config.UserSettings) error {
-		for i, x := range st.KyPulse.Recipients {
-			if !x.Confirmed && x.Nonce != "" && subtle.ConstantTimeCompare([]byte(kypulseTokenSubject(userID, x.Nonce, x.Address)), []byte(want)) == 1 {
-				st.KyPulse.Recipients[i].Confirmed, st.KyPulse.Recipients[i].Nonce = true, ""
-				return nil
-			}
+	err := config.UpdateUserSettings(s.userSettingsPath(userID), func(st *config.UserSettings) error {
+		i := kypulseEntry(*st, userID, want)
+		if i < 0 {
+			return errKyPulseMissing
 		}
-		return errKyPulseMissing
+		st.KyPulse.Recipients[i].Confirmed, st.KyPulse.Recipients[i].Nonce = true, ""
+		return nil
 	})
 	switch {
 	case errors.Is(err, errKyPulseMissing):

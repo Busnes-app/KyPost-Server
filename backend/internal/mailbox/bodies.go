@@ -14,7 +14,6 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
@@ -40,9 +39,12 @@ func SetObjectThreshold(n int) {
 	objectThreshold = n
 }
 
-// BodyRetention keeps an expunged or unnamed object, so any capsule within the capsule
-// retention restores with every body. Spec default until K open question 7 fixes it.
-const BodyRetention = 30 * 24 * time.Hour
+// BodyRetention keeps an expunged or unnamed object, so a database restored to any time in
+// the last 14 days (its recovery window) finds every body it names. The day more is the
+// margin: a time is noted before its commit, in whole seconds, and clocks can step. The bucket
+// keeps the hidden version for config.ObjectVersionDays more. kypost_mail.sys_retire_mailbox_rows
+// has the same number.
+const BodyRetention = 15 * 24 * time.Hour
 
 // BodyScope places a mailbox: the cell and org its objects live under.
 type BodyScope struct{ Cell, Org string }
@@ -185,16 +187,11 @@ func (p *pendingBody) name(ctx context.Context, tx *sql.Tx, id int64) error {
 	return err
 }
 
-// commitBody commits a transaction that names p's object. From here the outcome may be
-// unknown even on error, so the object is the orphan sweep's to judge, never deleted here.
-func commitBody(tx *sql.Tx, p *pendingBody) error {
-	if p != nil {
-		p.committing = true
-		if bodyCommitHook != nil {
-			if err := bodyCommitHook(); err != nil {
-				return err
-			}
-		}
+// commitBody commits a transaction that names the objects of bodies. From here the outcome may be
+// unknown even on error, so an object is the orphan sweep's to judge, never deleted here.
+func commitBody(tx *sql.Tx, bodies ...*pendingBody) error {
+	if err := committing(bodies...); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -217,22 +214,70 @@ func (s *Store) body(ctx context.Context, q rowQuerier, id int64, raw []byte, li
 	if s.objects == nil || len(raw) > 0 {
 		return raw, nil
 	}
-	var object string
-	var size int64
-	var sum []byte
-	err := q.QueryRowContext(ctx, "SELECT object,size,sha256 FROM bodies WHERE message_id=?", id).Scan(&object, &size, &sum)
-	if errors.Is(err, sql.ErrNoRows) {
-		// Every stored message has bytes, so an empty raw without a bodies row is a moved
-		// body expunged or replaced since raw was read: report it gone, never empty mail.
-		return nil, ErrNotFound
-	}
+	b, err := bodyObject(ctx, q, id)
 	if err != nil {
 		return nil, err
 	}
-	if size > limit {
-		return nil, mailmsg.ErrMessageTooLarge
+	return s.resolve(ctx, b, limit)
+}
+
+// bodyObject returns which object holds message id's body.
+func bodyObject(ctx context.Context, q rowQuerier, id int64) (storedBody, error) {
+	b := storedBody{id: id}
+	err := q.QueryRowContext(ctx, "SELECT object,size,sha256 FROM bodies WHERE message_id=?", id).Scan(&b.object, &b.size, &b.sum)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Every stored message has bytes, so an empty raw without a bodies row is a moved
+		// body expunged or replaced since raw was read: report it gone, never empty mail.
+		err = ErrNotFound
 	}
-	return s.readObject(ctx, object, size, sum)
+	return b, err
+}
+
+// readBefore marks the context of a transaction whose bodies were read before it.
+type readBefore struct{}
+
+// readFirst reads the object of message id, and of its encrypted replacement if it has one,
+// for a transaction that needs their bytes: under the context it returns readObject answers
+// from memory and never asks object storage, so no transaction or lock waits on it. A row
+// that names another object by then fails the read, and the caller tries again.
+func (s *Store) readFirst(ctx context.Context, id int64) (context.Context, error) {
+	if s.objects == nil {
+		return ctx, nil
+	}
+	bodies, err := s.replaceableObjects(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	read := make(map[string][]byte, len(bodies))
+	for _, b := range bodies {
+		if b.size > StampedCopyLimit(s.limits.MessageBytes) {
+			continue // refused by its row
+		}
+		if read[b.object], err = s.readObject(ctx, b.object, b.size, b.sum); err != nil {
+			return nil, err
+		}
+	}
+	return context.WithValue(ctx, readBefore{}, read), nil
+}
+
+func (s *Store) replaceableObjects(ctx context.Context, id int64) ([]storedBody, error) {
+	if s.shared != nil {
+		return s.replaceableObjectsShared(ctx, id)
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT object,size,sha256 FROM bodies WHERE message_id=? OR message_id=(SELECT replacement_id FROM incoming_replacements WHERE source_id=?)", id, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []storedBody
+	for rows.Next() {
+		var b storedBody
+		if err := rows.Scan(&b.object, &b.size, &b.sum); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
 }
 
 // maxUnanswered is how many reads a page lets a silent bucket leave unanswered before it
@@ -247,6 +292,12 @@ type bucketSilent struct{}
 func (s *Store) readObject(ctx context.Context, object string, size int64, sum []byte) ([]byte, error) {
 	if ctx.Value(bucketSilent{}) != nil {
 		return nil, errUnavailable
+	}
+	if read, ok := ctx.Value(readBefore{}).(map[string][]byte); ok {
+		if b, ok := read[object]; ok {
+			return b, nil
+		}
+		return nil, fmt.Errorf("%w: the message changed meanwhile", errUnavailable)
 	}
 	if size >= largeBody {
 		select {
@@ -393,11 +444,14 @@ func (s *Store) tombstone(ctx context.Context, tx *sql.Tx, id int64) error {
 // write whose row never committed, or a row a restore dropped). Clocks are the database's.
 // The elected api-sweepers worker runs it. On the shared layout it first
 // retires the mailbox's rows past BodyRetention (RetireExpunged).
-func (s *Store) SweepBodies(ctx context.Context) (deleted int, err error) {
+//
+// left is how many objects and marks the pass may still handle, over all its mailboxes; the
+// rest waits for the next pass. Marks past their time whose object is gone go too.
+func (s *Store) SweepBodies(ctx context.Context, left *int) (deleted int, err error) {
 	if _, _, err := s.RetireExpunged(ctx); err != nil {
 		return 0, err
 	}
-	if s.objects == nil {
+	if s.objects == nil || *left <= 0 {
 		return 0, nil
 	}
 	keys, err := s.objects.List(ctx, s.bodyPrefix)
@@ -416,17 +470,23 @@ func (s *Store) SweepBodies(ctx context.Context) (deleted int, err error) {
 		return 0, err
 	}
 	cutoff := now - int64(BodyRetention/time.Second)
+	listed := make(map[string]struct{}, len(keys))
 	for _, key := range keys {
 		object := strings.TrimPrefix(key, s.bodyPrefix)
+		listed[object] = struct{}{}
 		if _, isLive := live[object]; isLive {
 			if _, hasOrphan := orphans[object]; !hasOrphan {
 				continue
 			}
-		} else if at, isTomb := tombstones[object]; isTomb && at > cutoff {
+		} else if at, isTomb := tombstones[object]; isTomb && at >= cutoff {
 			continue
-		} else if seenAt, isOrphan := orphans[object]; isOrphan && seenAt > cutoff {
+		} else if seenAt, isOrphan := orphans[object]; isOrphan && seenAt >= cutoff {
 			continue
 		}
+		if *left <= 0 {
+			return deleted, nil
+		}
+		*left--
 		judge := s.judge
 		if s.shared != nil {
 			judge = s.judgeShared
@@ -442,22 +502,41 @@ func (s *Store) SweepBodies(ctx context.Context) (deleted int, err error) {
 			return deleted, err
 		}
 		// The tombstone and orphan marker go only once the object is gone.
-		if s.shared != nil {
-			if err := s.forgetObjectShared(ctx, object); err != nil {
-				return deleted, err
-			}
-			deleted++
-			continue
-		}
-		if _, err := s.db.ExecContext(ctx, "DELETE FROM body_tombstones WHERE object=?", object); err != nil {
-			return deleted, err
-		}
-		if _, err := s.db.ExecContext(ctx, "DELETE FROM body_orphans WHERE object=?", object); err != nil {
+		if err := s.forgetObject(ctx, object); err != nil {
 			return deleted, err
 		}
 		deleted++
 	}
+	// Past its time a mark is older than the listing, so an object it names and that was not
+	// listed is gone: a pass stopped between its two steps, or somebody deleted it.
+	for _, marks := range []map[string]int64{tombstones, orphans} {
+		for object, at := range marks {
+			if _, ok := listed[object]; ok || at >= cutoff {
+				continue
+			}
+			if *left <= 0 {
+				return deleted, nil
+			}
+			*left--
+			if err := s.forgetObject(ctx, object); err != nil {
+				return deleted, err
+			}
+		}
+	}
 	return deleted, nil
+}
+
+// forgetObject drops a removed object's tombstone and orphan marker.
+func (s *Store) forgetObject(ctx context.Context, object string) error {
+	if s.shared != nil {
+		return s.forgetObjectShared(ctx, object)
+	}
+	for _, table := range []string{"body_tombstones", "body_orphans"} {
+		if _, err := s.db.ExecContext(ctx, "DELETE FROM "+table+" WHERE object=?", object); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // loadSweepSnapshot loads the live bodies, tombstones and orphans read-only so
@@ -545,7 +624,7 @@ func (s *Store) judge(ctx context.Context, object string, now, cutoff int64) (bo
 	var at int64
 	err = tx.QueryRowContext(ctx, "SELECT at FROM body_tombstones WHERE object=?", object).Scan(&at)
 	if err == nil {
-		return at <= cutoff, tx.Commit()
+		return at < cutoff, tx.Commit()
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return false, err
@@ -560,5 +639,5 @@ func (s *Store) judge(ctx context.Context, object string, now, cutoff int64) (bo
 	if err != nil {
 		return false, err
 	}
-	return at <= cutoff, tx.Commit()
+	return at < cutoff, tx.Commit()
 }

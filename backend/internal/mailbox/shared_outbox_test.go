@@ -88,6 +88,8 @@ func TestSharedOutboxLifecycle(t *testing.T) {
 	}
 	if receipt := ciphertext(t, e, "mbxA", id); len(receipt) >= len(sealed) {
 		t.Fatal("finished job not compacted")
+	} else {
+		mailbox.NothingLeftOf(t, s, id, receipt)
 	}
 	got, statuses, gotSent, err := s.ReadOutbound(ctx, master, id)
 	if err != nil || got.From != job.From || got.Deliveries[0].Raw != nil || gotSent != sent || statuses[0].State != "accepted" {
@@ -323,6 +325,18 @@ func TestSharedOwnCopyLayouts(t *testing.T) {
 				exec(`INSERT INTO kypost_mail.shared_reads (org_id, mailbox_id, member, message_id) VALUES ($1, 'mbxA', 'm1', $2)`, org, id)
 			}, func() int64 { return stored(t, e) })
 		usageMatches(t, e, "mbxA")
+	})
+	t.Run("objects outside transactions", func(t *testing.T) {
+		mailbox.CheckObjectsOutsideTransactions(t, func() (*mailbox.Store, func() int, func(int64)) {
+			e, s := setup(t)
+			return s, func() int {
+					return int(e.Int(t, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state LIKE 'idle in transaction%'`))
+				}, func(id int64) {
+					if _, err := e.Super.Exec(context.Background(), `INSERT INTO kypost_mail.shared_reads (org_id, mailbox_id, member, message_id) VALUES ($1, 'mbxA', 'm1', $2)`, org, id); err != nil {
+						t.Fatal(err)
+					}
+				}
+		})
 	})
 	t.Run("members get no grant", func(t *testing.T) {
 		_, s := setup(t)

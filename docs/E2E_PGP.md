@@ -687,7 +687,8 @@ numbers to the log and changes nothing. `on` seals them in place.
   finishes what a stopped pass still owed. `off` leaves that until the next `count` or `on`.
 - **Key change:** if the account's key changes while a tick runs, that tick stops there; the next
   goes on with the new key, as mail that arrives then does.
-- **Way back:** the readable original is kept as a deleted body for 30 days. A small one, which
+- **Way back:** the readable original is kept as a deleted body, and can be brought back for
+  14 days; a day later it leaves storage. A small one, which
   lived in the database row, is written to object storage first; without object storage there is
   no way back, so `on` only counts. An attempt that fails after that leaves one more such copy,
   which goes the same way. It counts neither towards the quota nor in an export, and an
@@ -702,7 +703,7 @@ The log line `own copies stored readable` carries the account ID and numbers: `r
 `sealed`, `unclear`, `no_room`, `kept` (stayed readable because its original could not be found
 again, it can't be encrypted, or the sealed copy failed its check), `lost` (its body cannot be read) and `shared`.
 
-**Bringing one back** within the 30 days, as the runtime user, with the mailbox ID and the
+**Bringing one back** within the 14 days, as the runtime user, with the mailbox ID and the
 message's number:
 
 ```sh
@@ -711,7 +712,7 @@ docker compose exec --user kypost kypost-server \
 ```
 
 The file is the readable message; give it to its owner over a safe channel and delete it. The
-stored copy stays sealed. After the 30 days only the account's own key opens it.
+stored copy stays sealed. After the 14 days only the account's own key opens it.
 
 ### Copies in an outside mailbox (IMAP)
 
@@ -1450,7 +1451,8 @@ Self-hosted servers have no such rule.
   it, else in Sent. Deliveries to others go on. While a recipient's key can't be read, that
   delivery waits and is tried again. A day after the message was queued it ends the same way,
   once the keys have been unreadable for an hour at least; the notice then says that the keys
-  couldn't be read, not that there are none. A worker without the check holds all mail of organisations.
+  couldn't be read, not that there are none. The server marks this notice, and the one that a
+  Sent copy is gone, so they show in the tab that opens first and aren't sorted. A worker without the check holds all mail of organisations.
 - **Scheduled mail** is checked when it is accepted and when it is due; if the rule refuses it
   by then, it goes back to Drafts.
 - **Unknown is not "no key":** a state that can't be read answers `503`, and nothing is sent.

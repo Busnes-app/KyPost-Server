@@ -405,6 +405,25 @@ func Tombstoned(ctx context.Context, db *sql.DB, hash string) (bool, error) {
 	return n > 0, err
 }
 
+// Tombstones returns every tombstone, for a purge that checks many addresses. A million
+// take about 150 MB; a cell has as many as addresses it ever deleted.
+func Tombstones(ctx context.Context, db *sql.DB) (map[string]struct{}, error) {
+	rows, err := db.QueryContext(ctx, `SELECT hmac FROM address_tombstones`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]struct{}{}
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			return nil, err
+		}
+		out[hash] = struct{}{}
+	}
+	return out, rows.Err()
+}
+
 // RecordRestoreRead records that, during the restore hold epoch, a poll of every org from
 // revision 0 and a read of every erased subject both succeeded (K "Delete everything").
 func RecordRestoreRead(ctx context.Context, db *sql.DB, epoch string, now time.Time) error {

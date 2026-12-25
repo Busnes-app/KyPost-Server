@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -764,8 +765,16 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 		}
 	}
 
-	if u.Paused { // before the token is used up: it pairs once the app is on again
+	// Before the token is used up: it pairs once the app is on, or the organisation active, again.
+	switch temporary, standing := s.accountStanding(u, false, s.orgServe(r.Context(), u.OrgID), nil); {
+	case errors.Is(standing, errPaused):
 		writeNativeError(w, http.StatusForbidden, "org_not_active")
+		return
+	case temporary:
+		writeUnavailable(w)
+		return
+	case standing != nil:
+		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
 		return
 	}
 
@@ -1021,8 +1030,25 @@ func (s *Server) handleNotificationNativeDevices(w http.ResponseWriter, r *http.
 			return
 		}
 		redacted := make([]state.NativeDevice, len(devices))
+		paired := make(map[string]bool, len(devices))
 		for i, d := range devices {
 			redacted[i] = d.Redacted()
+			paired[d.DeviceID] = true
+		}
+		// Phones that only have to sign in again are no longer in the list, but "unpair" still
+		// reaches them. One that was paired again is counted there.
+		ended := 0
+		if ac, ok := authFromContext(r); ok && s.nativeFlowStore() != nil {
+			ids, err := s.nativeFlowStore().EndedNativeDeviceIDs(r.Context(), ac.UserID, time.Now())
+			if err != nil {
+				http.Error(w, "failed to read paired devices", http.StatusServiceUnavailable)
+				return
+			}
+			for _, id := range ids {
+				if !paired[id] {
+					ended++
+				}
+			}
 		}
 		// deliveryMode rides along so the UI can render the Relay Push / App
 		// Pull toggle without calling POST /api/notifications/pairing, which
@@ -1030,6 +1056,7 @@ func (s *Server) handleNotificationNativeDevices(w http.ResponseWriter, r *http.
 		// setting should not hand out a credential.
 		writeJSON(w, http.StatusOK, map[string]any{
 			"devices":      redacted,
+			"endedDevices": ended,
 			"deliveryMode": store.NativeDeliveryMode(),
 		})
 	case http.MethodDelete:
@@ -1172,6 +1199,14 @@ func (s *Server) handleNotificationNativeUnpair(w http.ResponseWriter, r *http.R
 		}
 	}
 	if ownerID != "" {
+		// Then those that had only been asked to sign in again, as after a password change: one
+		// of them may be the phone that was lost. Whenever they signed in, by whichever clock.
+		if ended := s.nativeFlowStore(); ended != nil {
+			if err := ended.RevokeEndedNativeDevices(r.Context(), ownerID, "", math.MaxInt64, time.Now()); err != nil {
+				s.writeRemovalNotRecorded(w, err)
+				return
+			}
+		}
 		if err := s.revokeAllNativeSetupSessionsForUser(r.Context(), ownerID); err != nil {
 			http.Error(w, "failed to revoke paired devices", http.StatusInternalServerError)
 			return
