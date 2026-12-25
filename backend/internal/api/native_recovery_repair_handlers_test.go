@@ -544,31 +544,77 @@ func TestRepairCleanupStopsBetweenAccounts(t *testing.T) {
 }
 
 // TestRepairCleanupGoesOnAfterAnError: what fails for all, or for one account, is reported and
-// keeps no other account from being cleaned up.
+// keeps no other account from being cleaned up. Only a phone whose reason can't be stored stays,
+// for the next run.
 func TestRepairCleanupGoesOnAfterAnError(t *testing.T) {
-	f := nativeRepairHTTPFixture(t, "active-admin", false)
-	closed, err := state.New(f.s.stateDir)
-	if err != nil {
-		t.Fatal(err)
+	setup := func(t *testing.T, broken string) (f nativeRepairFixture, mend func(), devices func() []state.NativeDevice) {
+		f = nativeRepairHTTPFixture(t, "active-admin", false)
+		db := openTestStateDB(t, filepath.Join(f.s.stateDir, "state.db"))
+		rename := func(from, to string) {
+			if _, err := db.Exec(`ALTER TABLE ` + from + ` RENAME TO ` + to); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rename(broken, "away")
+		return f, func() { rename("away", broken) }, func() []state.NativeDevice {
+			t.Helper()
+			store, err := state.OpenNative(f.s.userStateDir(f.native.ID), f.native.NativeMailboxSource)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			list, err := store.ListNativeDevicesStrict()
+			if err != nil || store.SubscriberID() == f.subscriber {
+				t.Fatalf("the healthy account was left alone: %v", err)
+			}
+			return list
+		}
 	}
-	_ = closed.Close()
-	open := f.s.globalStore
-	f.s.globalStore = closed // no agent token can be ended
-	defer func() { f.s.globalStore = open }()
-	steps := 0
-	err = f.s.revokeNativeRecoveryCredentials(t.Context(), []users.User{{ID: "nobody", NativeMailboxSource: "missing"}, f.native}, func() { steps++ })
-	if err == nil || !strings.Contains(err.Error(), "agent tokens") || !errors.Is(err, sso.ErrNativeRecovery) {
-		t.Fatalf("both failures belong in the error: %v", err)
-	}
-	store, serr := state.OpenNative(f.s.userStateDir(f.native.ID), f.native.NativeMailboxSource)
-	if serr != nil {
-		t.Fatal(serr)
-	}
-	defer store.Close()
-	devices, serr := store.ListNativeDevicesStrict()
-	if serr != nil || len(devices) != 0 || store.SubscriberID() == f.subscriber || steps != 3 {
-		t.Fatalf("the healthy account was left alone: %d devices, %d steps, %v; %v", len(devices), steps, serr, err)
-	}
+	t.Run("the agent tokens of all, and one account", func(t *testing.T) {
+		f, _, devices := setup(t, "agent_tokens")
+		steps := 0
+		err := f.s.revokeNativeRecoveryCredentials(t.Context(), []users.User{{ID: "nobody", NativeMailboxSource: "missing"}, f.native}, func() { steps++ })
+		if err == nil || !strings.Contains(err.Error(), "agent tokens") || !errors.Is(err, sso.ErrNativeRecovery) {
+			t.Fatalf("both failures belong in the error: %v", err)
+		}
+		if left := devices(); len(left) != 0 || steps != 3 {
+			t.Fatalf("%d devices left, %d steps; %v", len(left), steps, err)
+		}
+	})
+	t.Run("the reason of a phone", func(t *testing.T) {
+		f, mend, devices := setup(t, "revoked_native_devices")
+		signedIn := func() bool {
+			_, ok, err := f.s.lookupSession(t.Context(), f.nativeCookie.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return ok
+		}
+		if !signedIn() {
+			t.Fatal("the session was over before")
+		}
+		clean := func() error {
+			return f.s.revokeNativeRecoveryCredentials(t.Context(), []users.User{f.native}, func() {})
+		}
+		err := clean()
+		if err == nil || !strings.Contains(err.Error(), "record revoked native devices") {
+			t.Fatalf("the phone that stays isn't reported: %v", err)
+		}
+		left := devices()
+		if len(left) != 1 {
+			t.Fatalf("%d devices, want the one whose reason wasn't stored", len(left))
+		}
+		if signedIn() {
+			t.Fatal("the session goes on")
+		}
+		mend()
+		if err := clean(); err != nil || len(devices()) != 0 {
+			t.Fatalf("the second run: %d devices left, %v", len(devices()), err)
+		}
+		if told, ok, err := f.s.nativeFlowStore().GetRevokedNativeDevice(t.Context(), left[0].DeviceID, time.Now()); err != nil || !ok || !told.SignInAgain {
+			t.Fatalf("the phone isn't asked to sign in again: %+v %v %v", told, ok, err)
+		}
+	})
 }
 
 // announce is a context that says when somebody first asks whether it has ended.
