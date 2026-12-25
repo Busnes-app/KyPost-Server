@@ -9,6 +9,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -205,5 +207,35 @@ func TestFilesAfterFirstPaymentInOneReading(t *testing.T) {
 				t.Errorf("one by one %v: %d %v, want %v", s.disableAuthBatchPG, code, me["outboundFiles"], allowed)
 			}
 		}
+	}
+}
+
+// An account without an organisation gets the same rule from the one reading as from
+// sso.FilePolicy: its own domains, and no week without files.
+func TestFileRuleWithoutAnOrganisationInOneReading(t *testing.T) {
+	t.Setenv("KYPOST_OUTBOUND_SCAN", "true")
+	t.Setenv("KYPOST_OUTBOUND_RSPAMD_URL", "http://127.0.0.1:11333/checkv2")
+	w := newMCPWorld(t)
+	s := w.srv
+	docs := map[string][]byte{}
+	for _, name := range sso.FilePolicySnapshotPaths {
+		if body, err := os.ReadFile(filepath.Join(s.configDir, name)); err == nil {
+			docs[name] = body
+		}
+	}
+	authority := filepath.Join(s.configDir, sso.NativeAuthorityFile)
+	_, err := os.Stat(authority)
+	present := err == nil
+	if dbbackend.Postgres() {
+		present = must1(dbbackend.Exists(authority))
+	}
+	me := &meSnapshot{}
+	s.readFilePolicy(me, docs, present, w.user.OrgID, tenancy.Org{}, time.Now())
+	want, ok := s.outboundFiles(t.Context(), w.user, nil)
+	if !ok || want["allowed"] != true || !slices.Equal(want["localDomains"].([]string), []string{"example.test"}) {
+		t.Fatalf("sso.FilePolicy: %v %v", want, ok)
+	}
+	if got, ok := s.outboundFiles(t.Context(), w.user, me); !ok || !reflect.DeepEqual(got, want) {
+		t.Fatalf("one reading: %v %v, want %v", got, ok, want)
 	}
 }

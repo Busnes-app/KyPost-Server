@@ -181,10 +181,7 @@ func (s *Server) readAuthSnapshotShared(ctx context.Context, token string, wantM
 		if wantMe {
 			me := &meSnapshot{hasSubID: snap.userFound, subscriberID: subID.String}
 			if wantFilePolicy {
-				me.hasFilePolicy = true
-				me.localDomains, me.filePolicyErr = sso.FilePolicyFromSnapshot(fpDocs, fpAuthCount > 0)
-				allowed, err := s.orgGate().FilesAllowedAt(snap.user.OrgID, snap.org, time.Unix(dbNow, 0))
-				me.outboundWarmup, me.filePolicyErr = sso.FilesWarmup(snap.user.OrgID, allowed), errors.Join(me.filePolicyErr, err)
+				s.readFilePolicy(me, fpDocs, fpAuthCount > 0, snap.user.OrgID, snap.org, time.Unix(dbNow, 0))
 			}
 			if settingsRel != "" {
 				var body, wrapped []byte

@@ -38,6 +38,20 @@ type meSnapshot struct {
 	filePolicyErr  error
 }
 
+// readFilePolicy gives me what sso.FilePolicy answers for a member of org, from documents and the
+// organisation's row read in the same snapshot.
+func (s *Server) readFilePolicy(me *meSnapshot, docs map[string][]byte, authorityPresent bool, org string, row tenancy.Org, now time.Time) {
+	me.hasFilePolicy = true
+	me.localDomains, me.filePolicyErr = sso.FilePolicyFromSnapshot(docs, authorityPresent)
+	allowed := false
+	if org != "" { // an account without one is asked no payment, as in sso.FilePolicy
+		var err error
+		allowed, err = s.orgGate().FilesAllowedAt(org, row, now)
+		me.filePolicyErr = errors.Join(me.filePolicyErr, err)
+	}
+	me.outboundWarmup = sso.FilesWarmup(org, allowed)
+}
+
 // meDetail is an optional request-scoped carrier populated by currentUser for
 // handleMe so /api/auth/me reuses the live user, session, encryption setup,
 // subscriber ID, and outbound file policy without duplicate lookups.
@@ -355,10 +369,7 @@ func (s *Server) readAuthSnapshotPG(ctx context.Context, r *http.Request, token 
 		if wantMe {
 			me := &meSnapshot{}
 			if wantFilePolicy {
-				me.hasFilePolicy = true
-				me.localDomains, me.filePolicyErr = sso.FilePolicyFromSnapshot(fpDocs, fpAuthCount > 0)
-				allowed, err := s.orgGate().FilesAllowedAt(snap.user.OrgID, snap.org, time.Unix(dbNow, 0))
-				me.outboundWarmup, me.filePolicyErr = sso.FilesWarmup(snap.user.OrgID, allowed), errors.Join(me.filePolicyErr, err)
+				s.readFilePolicy(me, fpDocs, fpAuthCount > 0, snap.user.OrgID, snap.org, time.Unix(dbNow, 0))
 			}
 			if querySettings {
 				var body, wrapped []byte
