@@ -2422,7 +2422,8 @@ public images never ship multi mode on (owner, 2026-11-28). Paths are under `bac
   cell, with no key: the purge's lists and deletes.
 - **The body sweep.** `Server.StartBodySweeper` runs on the elected `api-sweepers` worker,
   hourly: `sweepBodies` opens every prepared native mailbox and runs `SweepBodies`, logging and
-  skipping one mailbox's failure.
+  skipping one mailbox's failure. While a restore hold stands it deletes nothing, and the
+  poller only records purges (`duePurges`).
 - **Masked relay addresses under the cell's code** (M D3, multi-host spec "Mail per region").
   In multi mode `randomMaskedAddress` draws `adjective.animal.` plus the org's cell's code
   (`tenancy.RelayCode`) plus 6 random base32 characters, so MH10's MX router

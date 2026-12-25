@@ -78,6 +78,8 @@ refuses a start without it in most cases, not in all.
    it says it has fenced. A server of this version or a newer one that starts
    meanwhile waits for it to end and sends nothing; an older one does not wait.
 4. Start KyPost with `KYPOST_NATIVE_RESTORE_RELEASE=true`. Native mail is held.
+   Until the release nothing is deleted from storage: organisations deleted and people
+   erased since the backup are only written down, and their data goes right after it.
    Follow [the release of a hosted cell](RESTORE.md#releasing-a-hosted-cell-or-more-than-256-people)
    as a staff administrator: challenge, resync, parts, repair, release. It is refused until KyIdentity has
    answered since the restore. Afterwards stop KyPost, remove the variable, run
@@ -113,7 +115,8 @@ The report (IDs, counts and public keys; no address, subject or secret):
   [candidates to confirm](#access-that-the-report-lists), not a list to add back.
 - `changesMissingSince`: everything up to this time was restored; changes after it are
   missing or may be. Empty if KyPost never set its mark in this database.
-- `missingBodies`: messages per mailbox whose content the bucket no longer holds.
+- `missingBodies`: messages per mailbox whose content the bucket no longer holds, and
+  `missingBodiesTotal`, their number altogether.
 - `dkim`: the DNS records the restored signing keys need. `receiptKeys`: the
   receipt signing keys and their restored state.
 - `notCovered`: read it every time. Above all, a single message deleted for good

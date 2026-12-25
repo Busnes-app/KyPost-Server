@@ -189,7 +189,7 @@ when live application data is gone. The [staff purge status](API.md#api-highligh
 when the 35-day lifecycle window ends, not whether the provider has physically removed the
 versions. The provider controls when it processes eligible versions. This is
 not a deadline for separate backups or replicas. Ordinary message expunge still waits
-for the existing 30-day capsule window and the body sweep before S3 marks the object;
+for the 14-day recovery window and the hourly body sweep before S3 marks the object;
 its noncurrent-version clock starts at the marker, not at expunge. Single-tenant KyPost
 keeps bodies in its database and refuses S3 configuration, even for a versioned bucket.
 

@@ -527,6 +527,49 @@ func TestRecoveryRunErasureOlderThanTheEvidence(t *testing.T) {
 	}
 }
 
+// TestPurgesWaitForTheRelease: while the hold stands, a deleted organisation and an erased person
+// are only written down. The run goes through with their accounts still there; the next pass
+// after its release deletes them.
+func TestPurgesWaitForTheRelease(t *testing.T) {
+	c := newRecoveryCell(t)
+	for sub, org := range map[string]string{"member-a2": orgA, "member-b": orgB} {
+		c.kid.people[sub], c.kid.gone[sub] = orgUser(sub, org, false), true
+	}
+	run := c.begin()
+	setOrg(t, c.db, orgB, "deleted", false, `{}`)
+	directoryStatus(t, postDirectory(t, c.srv, testSyncKey, "user.erased", "ev-erased-held", 50, orgUser("member-a2", orgA, false)))
+	ids := []string{c.user("member-a2").ID, c.user("member-b").ID}
+	pass := func() {
+		t.Helper()
+		if err := c.srv.duePurges(t.Context(), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pass()
+	c.want(c.call("part", c.kid.part(run.Requests[0])), 200)
+	c.repair()
+	pass()
+	live, err := tenancy.LivePurges(t.Context(), c.db)
+	if err != nil || len(live) != 2 || !slices.Contains(live, tenancy.PurgeScope{Org: orgB}) || !slices.Contains(live, tenancy.PurgeScope{Org: orgA, Subject: "member-a2"}) {
+		t.Fatal("written down:", live, err)
+	}
+	for _, id := range ids {
+		if _, err := c.srv.users.Get(id); err != nil {
+			t.Fatal("deleted while the hold stood:", err)
+		}
+	}
+	c.want(c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, true, nil)}), 200, `"released":true`)
+	pass()
+	for _, id := range ids {
+		if _, err := c.srv.users.Get(id); !errors.Is(err, users.ErrNotFound) {
+			t.Fatal("still here after the release:", err)
+		}
+	}
+	if live, err := tenancy.LivePurges(t.Context(), c.db); err != nil || len(live) != 0 {
+		t.Fatal("not finished:", live, err)
+	}
+}
+
 // TestRecoveryRunPausedAdministrator: the app is off for the staff, too. Evidence never says
 // which roles somebody inactive has, and a paused administrator stays one.
 func TestRecoveryRunPausedAdministrator(t *testing.T) {

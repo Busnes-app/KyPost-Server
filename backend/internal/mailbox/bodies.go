@@ -40,9 +40,10 @@ func SetObjectThreshold(n int) {
 	objectThreshold = n
 }
 
-// BodyRetention keeps an expunged or unnamed object, so any capsule within the capsule
-// retention restores with every body. Spec default until K open question 7 fixes it.
-const BodyRetention = 30 * 24 * time.Hour
+// BodyRetention keeps an expunged or unnamed object, so a database restored to any time in
+// the last 14 days (its recovery window) finds every body it names. With the 35 days the
+// bucket keeps a hidden version, a deleted body is gone after about 50 days.
+const BodyRetention = 14 * 24 * time.Hour
 
 // BodyScope places a mailbox: the cell and org its objects live under.
 type BodyScope struct{ Cell, Org string }

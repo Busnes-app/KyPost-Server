@@ -133,8 +133,9 @@ type RestoreReport struct {
 		ScheduledReturned    int `json:"scheduledReturned"`    // goes back to Drafts
 		ScheduledInterrupted int `json:"scheduledInterrupted"` // being sent when the backup was taken
 	} `json:"sending"`
-	// MissingBodies counts, per mailbox, messages whose body the bucket no longer holds.
-	MissingBodies map[string]int `json:"missingBodies"`
+	// MissingBodies counts, per mailbox and altogether, messages whose body the bucket no longer holds.
+	MissingBodies      map[string]int `json:"missingBodies"`
+	MissingBodiesTotal int            `json:"missingBodiesTotal"`
 	// BodiesNotChecked is mailboxes whose organisation a first run has already forgotten.
 	BodiesNotChecked int `json:"bodiesNotChecked"`
 	// MissingKeys is organisations with documents and no key: mostly a finished purge. A key
@@ -371,6 +372,7 @@ func (r *RestoredDatabase) inspectStores(ctx context.Context, report *RestoreRep
 			return nil
 		case missing != 0:
 			report.MissingBodies[id] = missing
+			report.MissingBodiesTotal += missing
 		}
 		return err
 	})
