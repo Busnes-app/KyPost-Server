@@ -9,6 +9,8 @@ import (
 	"io"
 	"mime/multipart"
 	"net/textproto"
+	"slices"
+	"strings"
 
 	"github.com/ProtonMail/gopenpgp/v3/crypto"
 
@@ -25,6 +27,12 @@ import (
 // content because it exists to let a receiving client opportunistically pick up
 // the sender's public key without decrypting anything.
 var envelopeHeaderOrder = []string{"From", "To", "Cc", "Bcc", "Subject", "Autocrypt", "Date", "Message-ID", "Reply-To", "In-Reply-To", "References"}
+
+// OuterHeader reports whether an encrypted message still shows header name as it was. The
+// Subject outside is a placeholder, and any other header may be inside only.
+func OuterHeader(name string) bool {
+	return !strings.EqualFold(name, "Subject") && slices.ContainsFunc(envelopeHeaderOrder, func(h string) bool { return strings.EqualFold(h, name) })
+}
 
 // splitMessage separates a raw RFC 5322 message (as produced by
 // mailmsg.Message.Build()) into its preserved envelope headers and its inner
@@ -83,7 +91,8 @@ func writeEnvelopeHeaders(w io.Writer, envelope textproto.MIMEHeader) {
 // for the outer subject of pickup notifications so the real subject never
 // travels in cleartext. It comes from the build's ky-ui brand profile (Ky's
 // "[Encrypted] Email Sent by KyPost", also the pre-rename subject, or the hosted
-// build's Krotri one), and nothing here compares against any, so all read the same.
+// build's Krotri one). Nothing decides by comparing against it, so all read the same; "Run
+// rules now" only counts by it.
 var OuterPlaceholderSubject = brand.EncryptedMailSubject()
 
 // protectContent wraps an inner MIME content part (a Content-Type header line

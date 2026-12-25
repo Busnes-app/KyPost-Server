@@ -229,6 +229,7 @@ for name, svc in services.items():
 pin = re.search(r"^\s*image:\s*(rspamd/rspamd:\S+@sha256:[0-9a-f]{64})\s*$", (root / "docker-compose.rspamd.yml").read_text(), re.M).group(1)
 replica_env = services["kypost-server"]["environment"]
 assert replica_env["KYPOST_TENANCY"] == "multi" and replica_env["KYPOST_NATIVE_RECEIVING"] == "true", "replicas do not import in multi mode"
+assert replica_env["KYPOST_INTERNAL_ENCRYPTION"] == "enforce", "replicas do not enforce encryption between members"
 assert replica_env.get("KYPOST_NATIVE_RECEIVER") in (None, "false"), "a replica runs Maddy"
 for name, ip, port in [("receiving-a", hosted["KYPOST_RECEIVING_A_IP"], "2601"), ("receiving-b", hosted["KYPOST_RECEIVING_B_IP"], "2602")]:
     rx, spam = services[name], services["rspamd-" + name[-1]]

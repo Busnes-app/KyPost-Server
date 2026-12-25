@@ -618,10 +618,16 @@ A native user may own extra mailboxes an administrator created. Old clients
 are unchanged: without the header below every route serves the primary mailbox.
 
 - `GET /api/mailboxes` (session or device credential) answers
-  `{"mailboxes":[{"id","kind":"primary"|"extra","addresses":[{"address","kind":"primary"|"alias"}]}]}`
+  `{"mailboxes":[{"id","kind":"primary"|"extra","addresses":[{"address","kind":"primary"|"alias","masked":true}]}]}`
   with the primary first and only `active` addresses. Disabled mailboxes are
   omitted; a non-native account gets an empty list. The primary's `id` is the
-  account's user ID. Each mailbox also carries `quotaBytes` and `usedBytes`
+  account's user ID. `masked` is present only on masked addresses. Mail from one,
+  or from its plus address, is never PGP-signed: turn signing off, say why, and send
+  `signed: false` on `/api/mail/send-pgp`, which refuses it otherwise with
+  `403 {"code":"masked_sender_signed"}`. It also refuses any other outer header than
+  From, To, Cc, Subject, Date, MIME-Version and Content-Type, and anything readable beside
+  the control and ciphertext parts; `sentCopy` and `draftCopy` must be such messages from the
+  same address too, and may also carry `Bcc`. Each mailbox also carries `quotaBytes` and `usedBytes`
   (absent when the server cannot read it), additive; clients may show usage
   and warn at 80% and 95%, as the web client does.
 - Mailbox-scoped routes accept `X-KyPost-Mailbox: <id>`: `/api/inbox` and

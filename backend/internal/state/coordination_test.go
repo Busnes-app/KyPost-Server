@@ -648,6 +648,7 @@ func TestCleanExpiredCoordinationOnSQLite(t *testing.T) {
 
 // The pool's own lock_timeout and statement_timeout are shorter than what some callers wait.
 func TestHoldWaitsAsLongAsItsCaller(t *testing.T) {
+	dbbackend.FreshDatabaseForTest(t) // its own: other tests hold locks in the shared one for longer
 	dbbackend.LockTimeoutForTest(t, 50*time.Millisecond)
 	a, b := twoReplicas(t)
 	ctx := context.Background()

@@ -1185,6 +1185,12 @@ func (s *Server) revokeNativeRecoveryCredentials(ctx context.Context, all []user
 	errs := []error{s.revokeSharedCredentials(ctx, ids, "")}
 	step()
 	for _, u := range all {
+		// A restore is not the person's doing: whoever keeps their access, or is only paused,
+		// signs in again on their phone, and it erases nothing.
+		why := accessReturning
+		if !u.Active {
+			why = accessEnded
+		}
 		if err := ctx.Err(); err != nil {
 			errs = append(errs, err)
 			break
@@ -1193,9 +1199,9 @@ func (s *Server) revokeNativeRecoveryCredentials(ctx context.Context, all []user
 			errs = append(errs, sso.ErrNativeRecovery)
 			break
 		}
-		if s.ssoLifecycle.ValidateNativeUserOwnership(s.stateDir, u) != nil {
+		if (u.NativeMailboxIssuer != "" || u.NativeMailboxSource != "") && s.ssoLifecycle.ValidateNativeUserOwnership(s.stateDir, u) != nil {
 			errs = append(errs, sso.ErrNativeRecovery)
-		} else if err := s.revokeUserCredentialsHeld(ctx, u, "", true, endingOf(u), true, nil, nil); err != nil {
+		} else if err := s.revokeUserCredentialsHeld(ctx, u, "", true, why, true, nil, nil); err != nil {
 			errs = append(errs, err)
 		}
 		step()
@@ -1250,7 +1256,7 @@ const (
 	// The same after a reset at KyIdentity, which sends it again when it fails.
 	credentialsResetRemotely
 	// What an earlier deactivation left behind, cleared because the person gets their access
-	// back. Their devices are told the same.
+	// back, or what a restore brought back. Their devices are told the same.
 	accessReturning
 )
 
@@ -1382,10 +1388,8 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 // devices while the account is still inactive. No write is begun once ctx has ended.
 func (s *Server) revokeUserDevices(ctx context.Context, userID string, why deviceEnding) error {
 	var earlier error
-	if ended := s.nativeFlowStore(); why == accessEnded && ended != nil {
-		if earlier = ended.RestartEndedNativeDevices(ctx, userID, time.Now()); earlier != nil {
-			earlier = fmt.Errorf("keep the record of ended native devices: %w", earlier)
-		}
+	if why == accessEnded {
+		earlier = s.restartEndedNativeDevices(ctx, userID)
 	}
 	return errors.Join(earlier, s.withUserStoreForRevocation(userID, func(store *state.Store) error {
 		if err := ctx.Err(); err != nil {
@@ -1404,8 +1408,8 @@ func (s *Server) revokeUserDevices(ctx context.Context, userID string, why devic
 			return errors.Join(tokenErr, pushErr, err)
 		}
 		// Every device is told why, and none ends before that is stored. Only on a self-hosted
-		// server, after a change made there or a restore, a device without a sign-in ends all
-		// the same. It then gets a plain 401, on which no app erases.
+		// server, after a change made there, a device without a sign-in ends all the same. It
+		// then gets a plain 401, on which no app erases.
 		var named, plain []state.NativeDevice
 		for _, dev := range devices {
 			if dev.UserID == "" {

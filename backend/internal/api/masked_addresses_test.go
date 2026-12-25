@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"net/mail"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -253,6 +256,113 @@ func TestMaskedSendLeaksNoPrimaryAddress(t *testing.T) {
 	head, _, _ := bytes.Cut(job.Deliveries[0].Raw, []byte("\r\n\r\n"))
 	if bytes.Contains(bytes.ToLower(head), []byte(a.Address)) || a.Address != "one@example.test" {
 		t.Fatalf("headers name the primary %s:\n%s", a.Address, head)
+	}
+}
+
+// Mail from a masked address is sent only when it is encrypted, the client says it is
+// unsigned and no header names a key. Other addresses are not asked.
+func TestMaskedSendIsNeverSigned(t *testing.T) {
+	s, u, call := maskedFixture(t)
+	if err := s.globalStore.SetSetting(maskedDomainsSetting, "example.test"); err != nil {
+		t.Fatal(err)
+	}
+	var m config.MaskedAddress
+	if w := call("POST", "/api/addresses/masked", `{"domain":"example.test"}`); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &m) != nil {
+		t.Fatal("masked create", w.Code, w.Body)
+	}
+	const alias = "sales@example.test"
+	if _, err := s.ssoLifecycle.AddNativeAlias(t.Context(), s.stateDir, u.ID, alias); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mailmsg.SaveDomainRelay(context.Background(), filepath.Join(s.configDir, "native-relay.json"), filepath.Join(config.SecretDir(), "native-relay.key"), mailmsg.DomainRelay{Mode: "direct", Domains: []string{"example.test"}, Issuer: "https://idp.example", Host: "mail.example.test"}); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.ReadFile("../../../testdata/pgp-mime-web.eml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ciphertext := must1(pgpmail.ExtractPGPMIMEEncryptedPayload(file))
+	head := func(from, extra string) string {
+		return "From: " + from + "\r\nTo: visible@nowhere.invalid\r\nSubject: " + pgpmail.OuterPlaceholderSubject + "\r\nDate: Wed, 23 Dec 2026 10:00:00 +0000\r\n" + extra + "MIME-Version: 1.0\r\n"
+	}
+	encrypted := func(from, extra string) string {
+		return head(from, extra) + "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=" + appBoundary + "\r\n\r\n--" + appBoundary + "\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--" + appBoundary + "\r\nContent-Type: application/octet-stream\r\n\r\n" + ciphertext + "\r\n--" + appBoundary + "--\r\n"
+	}
+	signed := func(from string) string {
+		return head(from, "") + "Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; micalg=pgp-sha512; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nxx\r\n-----END PGP SIGNATURE-----\r\n--b--\r\n"
+	}
+	end := "--" + appBoundary + "--"
+	yes, no := true, false
+	tagged := strings.Replace(m.Address, "@", "+shop@", 1)
+	for name, tt := range map[string]struct {
+		from, raw string
+		signed    *bool
+		refused   bool
+	}{
+		"unsigned":           {m.Address, encrypted(m.Address, ""), &no, false},
+		"signed inside":      {m.Address, encrypted(m.Address, ""), &yes, true},
+		"not said":           {m.Address, encrypted(m.Address, ""), nil, true},
+		"signed only":        {m.Address, signed(m.Address), &no, true},
+		"key header":         {m.Address, encrypted(m.Address, "Autocrypt: addr=x@example.test; keydata=eA==\r\n"), &no, true},
+		"another key header": {m.Address, encrypted(m.Address, "Autocrypt-Gossip: addr=x@example.test;\r\n keydata=eA==\r\nAutocrypt-Gossip: addr=y@example.test; keydata=eA==\r\n"), &no, true},
+		"a part beside it":   {m.Address, strings.Replace(encrypted(m.Address, ""), end, "--"+appBoundary+"\r\nContent-Type: text/plain\r\n\r\nhi\r\n"+end, 1), &no, true},
+		"text beside it":     {m.Address, strings.Replace(encrypted(m.Address, ""), "\r\n\r\n--"+appBoundary, "\r\n\r\nhi\r\n--"+appBoundary, 1), &no, true},
+		"alias, a part more": {alias, strings.Replace(encrypted(alias, ""), end, "--"+appBoundary+"\r\nContent-Type: text/plain\r\n\r\nhi\r\n"+end, 1), nil, false},
+		"tagged":             {tagged, encrypted(tagged, ""), &yes, true},
+		"alias, signed":      {alias, encrypted(alias, ""), &yes, false},
+		"alias, not said":    {alias, encrypted(alias, ""), nil, false},
+		"alias, signed only": {alias, signed(alias), nil, false},
+		"primary, not said":  {"", encrypted("one@example.test", ""), nil, false},
+	} {
+		body, err := json.Marshal(clientEncryptedSendRequest{From: tt.from, Signed: tt.signed, Deliveries: []clientEncryptedDelivery{{Recipients: []string{"visible@nowhere.invalid"}, Ciphertext: tt.raw}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := call("POST", "/api/mail/send-pgp", string(body))
+		refused, queued := strings.Contains(w.Body.String(), "masked_sender_signed"), strings.Contains(w.Body.String(), "outboxId")
+		if refused != tt.refused || queued == tt.refused || refused && w.Code != http.StatusForbidden {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body)
+		}
+	}
+	// The copies to keep must hide the owner as well.
+	good := encrypted(m.Address, "")
+	for name, tt := range map[string]struct {
+		copy    string
+		refused bool
+	}{
+		"as the delivery":       {good, false},
+		"with blind recipients": {encrypted(m.Address, "Bcc: b@nowhere.invalid\r\n"), false},
+		"from the owner":        {encrypted("one@example.test", ""), true},
+		"with a key":            {encrypted(m.Address, "Autocrypt: addr=one@example.test; keydata=eA==\r\n"), true},
+		"with another header":   {encrypted(m.Address, "X-Anything: one@example.test\r\n"), true},
+		"signed only":           {signed(m.Address), true},
+	} {
+		for _, draft := range []bool{false, true} {
+			req := clientEncryptedSendRequest{From: m.Address, To: []string{"visible@nowhere.invalid"}, Signed: &no, Deliveries: []clientEncryptedDelivery{{Recipients: []string{"visible@nowhere.invalid"}, Ciphertext: good}}}
+			if req.SentCopy, req.SentCopyEncrypted = tt.copy, true; draft {
+				req.SentCopy, req.DraftCopy = good, tt.copy
+			}
+			body, err := json.Marshal(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := call("POST", "/api/mail/send-pgp", string(body))
+			if refused := strings.Contains(w.Body.String(), "masked_sender_signed"); refused != tt.refused || refused != (w.Code == http.StatusForbidden) || strings.Contains(w.Body.String(), "outboxId") == refused {
+				t.Errorf("copy %s, draft %t: %d %s", name, draft, w.Code, w.Body)
+			}
+		}
+	}
+	if w := call("POST", "/api/mail/send", `{"to":"visible@nowhere.invalid","subject":"s","body":"b","sign":true,"from":"`+m.Address+`"}`); w.Code < 400 || strings.Contains(w.Body.String(), "outboxId") {
+		t.Error("the server signed for a masked address:", w.Code, w.Body)
+	}
+	var list struct{ Mailboxes []clientMailbox }
+	if w := call("GET", "/api/mailboxes", ""); json.Unmarshal(w.Body.Bytes(), &list) != nil || len(list.Mailboxes) != 1 {
+		t.Fatal("mailboxes", w.Code, w.Body)
+	}
+	for _, x := range list.Mailboxes[0].Addresses {
+		if x.Masked != (x.Address == m.Address) {
+			t.Errorf("mailboxes: %+v", x)
+		}
 	}
 }
 
