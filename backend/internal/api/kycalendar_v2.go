@@ -33,10 +33,10 @@ import (
 
 // v2Text is the text of the codes that version 1 doesn't have.
 var v2Text = map[string]string{
-	"now_outside":           "the recipient isn't on Krotri any more",
-	"encryption_required":   "the recipient is on Krotri, so this can't go to them as readable mail",
-	"krotri_no_key":         "the recipient is on Krotri and can't get this yet",
-	"directory_unavailable": "KyPost can't tell right now who is on Krotri; retry later",
+	"now_outside":           "the recipient has no mailbox on this service any more",
+	"encryption_required":   "the recipient has a mailbox on this service, so this can't go to them as readable mail",
+	"krotri_no_key":         "the recipient has a mailbox on this service and can't get this yet",
+	"directory_unavailable": "the recipient's address can't be looked up right now; retry later",
 	"key_lookup_limit":      "too many new addresses looked up today",
 	"rate_limited":          "too many requests; retry later",
 	"invite_limit":          "too many invitations today; retry later",
@@ -197,7 +197,7 @@ func (s *Server) calendarSend(ctx context.Context, eventID string, body []byte) 
 	found, err := s.calendarClass(ctx, u.ID, req.Recipient)
 	switch {
 	case err != nil:
-		s.logger.Error("kycalendar can't tell who is on Krotri", "event_id", eventID, "error", err.Error())
+		s.logger.Error("kycalendar recipient class unknown", "event_id", eventID, "error", err.Error())
 		return "", refuse(http.StatusServiceUnavailable, "directory_unavailable", "")
 	case found != classOutside && req.Class == kycalendar.ClassOutside:
 		return "", refuse(http.StatusConflict, "encryption_required", "")
