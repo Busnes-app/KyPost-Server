@@ -543,6 +543,10 @@ func TestPurgesWaitForTheRelease(t *testing.T) {
 	}
 	run := c.begin()
 	setOrg(t, c.db, orgB, "deleted", false, `{}`)
+	// Staff confirmed that nobody else had access to the erased person's other mailbox.
+	if err := tenancy.SetMailboxMembers(t.Context(), c.db, c.other.extra, nil); err != nil {
+		t.Fatal(err)
+	}
 	directoryStatus(t, postDirectory(t, c.srv, testSyncKey, "user.erased", "ev-erased-held", 50, orgUser("member-a2", orgA, false)))
 	ids := []string{c.user("member-a2").ID, c.user("member-b").ID}
 	pass := func() {
