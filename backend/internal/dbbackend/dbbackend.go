@@ -567,11 +567,12 @@ func Begin(ctx context.Context) (*sql.Tx, error) {
 }
 
 // SchemaBytes is the size of the tables, indexes and TOAST of the schema db's pool is on:
-// DiskUsageBytes on Postgres. Zero when unreadable, as a missing file is on SQLite.
-func SchemaBytes(db *sql.DB) int64 {
+// DiskUsageBytes on Postgres, without the tables named in except. Zero when unreadable, as a missing
+// file is on SQLite.
+func SchemaBytes(db *sql.DB, except ...string) int64 {
 	var n int64
 	_ = db.QueryRow(`SELECT COALESCE(sum(pg_total_relation_size(c.oid)), 0)::bigint FROM pg_class c
- WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind = 'r'`).Scan(&n)
+ WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind = 'r' AND NOT (c.relname::text = ANY(string_to_array(?, ',')))`, strings.Join(except, ",")).Scan(&n)
 	return n
 }
 

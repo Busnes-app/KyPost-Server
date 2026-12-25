@@ -1,0 +1,202 @@
+package processor
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
+	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+)
+
+// The hand-over of calendar parts that the receiving process sealed while their mail arrived
+// (docs/calendar-sealed-send.md section 4, multi mode only). The parts here are never readable.
+
+const (
+	// CalendarPartsEvery is the pause between two hand-over passes.
+	CalendarPartsEvery = 15 * time.Second
+	calendarPruneEvery = time.Hour
+	calendarKeyAsks    = 50 // keys asked for in one pass
+)
+
+// openOrg is vol.OpenOrg, a var so that tests need no organisation key.
+var openOrg = vol.OpenOrg
+
+// SetCalendarParts gives the poller the store of waiting parts. Startup-only, before Start.
+func (p *Poller) SetCalendarParts(s *ingress.Store) { p.calendarParts = s }
+
+// HandOverCalendarParts is one pass: it asks KyCalendar for the keys that are wanted and posts the
+// parts that are due. The first answer that says nothing about one account or part ends it: the
+// others would wait for the same. Only one goroutine calls it.
+func (p *Poller) HandOverCalendarParts(ctx context.Context) {
+	if p.calendarParts == nil {
+		return
+	}
+	if now := time.Now(); now.Sub(p.calendarPruned) >= calendarPruneEvery {
+		ended, err := p.calendarParts.PruneCalendar(ctx, now)
+		for _, id := range ended {
+			p.logCalendarPart(id, "expired")
+		}
+		if err != nil {
+			p.calendarPartsFailed(ctx, err)
+			return
+		}
+		p.calendarPruned = now
+	}
+	if p.itip == nil || !p.itip.client.Available() {
+		return
+	}
+	reached, err := true, error(nil)
+	for range calendarKeyAsks {
+		// One by one: what isn't asked in this pass is still due in the next.
+		var owners []string
+		if owners, err = p.calendarParts.ClaimCalendarKeys(ctx, time.Now(), 1); err != nil || len(owners) == 0 {
+			break
+		}
+		if reached, err = p.fetchCalendarKey(ctx, owners[0]); err != nil || !reached {
+			break
+		}
+	}
+	for reached && err == nil && ctx.Err() == nil {
+		var part *ingress.WaitingPart
+		if part, err = p.calendarParts.ClaimCalendarPart(ctx, time.Now()); err != nil || part == nil {
+			break
+		}
+		reached, err = p.handOverCalendarPart(ctx, *part)
+	}
+	p.calendarPartsFailed(ctx, err)
+}
+
+func (p *Poller) calendarPartsFailed(ctx context.Context, err error) {
+	if err != nil && ctx.Err() == nil {
+		p.log.Error("calendar parts not handed over; they stay and are tried again", "task_id", "calendar-parts", "error", err.Error())
+	}
+}
+
+// logCalendarPart logs a part's random ID and one code of the contract's list, never anything else.
+func (p *Poller) logCalendarPart(id, code string) {
+	p.log.Info("calendar part", "task_id", "calendar-parts", "event_id", id, "result", code)
+}
+
+type calendarAccess int
+
+const (
+	calendarWaits calendarAccess = iota // paused, disabled, unlinked, unreadable, or not served: nothing now
+	calendarGone                        // the account was deleted
+	calendarOff                         // the person switched KyCalendar off
+	calendarOn
+)
+
+// calendarAccount says whether KyPost may act for owner's calendar now, and names the account.
+func (p *Poller) calendarAccount(ctx context.Context, owner string) (userCtx, calendarAccess) {
+	u, err := p.users.Get(owner)
+	if errors.Is(err, users.ErrNotFound) {
+		return userCtx{}, calendarGone
+	}
+	if err != nil || p.orgGate == nil || p.orgGate.Serve(ctx, u.OrgID) != nil {
+		return userCtx{}, calendarWaits // also while the organisation is suspended
+	}
+	settings, err := config.LoadUserSettings(p.userSettingsPath(u.ID))
+	if err != nil {
+		return userCtx{}, calendarWaits
+	}
+	if !settings.KyCalendarOn(p.itip.client.DefaultOn()) {
+		return userCtx{}, calendarOff
+	}
+	uc := userCtx{id: u.ID, kycalOrg: u.OrgID}
+	uc.kycalSub, uc.kycalIssuer = p.kyCalendarIdentity(u, settings)
+	if !u.Active || u.Paused || uc.kycalSub == "" || uc.kycalOrg == "" {
+		return userCtx{}, calendarWaits
+	}
+	return uc, calendarOn
+}
+
+// fetchCalendarKey asks for owner's key and stores it. Without a clear answer it stays wanted.
+// reached is false when KyCalendar gave no usable answer.
+func (p *Poller) fetchCalendarKey(ctx context.Context, owner string) (reached bool, err error) {
+	uc, access := p.calendarAccount(ctx, owner)
+	switch access {
+	case calendarWaits:
+		return true, nil
+	case calendarGone:
+		return true, p.calendarParts.ForgetCalendar(ctx, owner)
+	case calendarOff:
+		return true, p.calendarParts.SetCalendarKey(ctx, ingress.CalendarKey{Owner: owner})
+	}
+	key, answer, reached := p.askInboxKey(ctx, uc)
+	if !reached || answer == inboxRetry {
+		return reached, nil
+	}
+	stored := ingress.CalendarKey{Owner: owner}
+	switch {
+	case answer == inboxKey && key.Usable():
+		stored.Cell, stored.Account, stored.Version, stored.Key, stored.Hash = key.Cell, key.Account, key.Version, key.Key, key.Hash
+	}
+	if err := p.calendarParts.SetCalendarKey(ctx, stored); err != nil {
+		return true, err
+	}
+	if _, access := p.calendarAccount(ctx, owner); access == calendarOff { // switched off while it was asked for
+		return true, p.calendarParts.SetCalendarKey(ctx, ingress.CalendarKey{Owner: owner})
+	}
+	return true, nil
+}
+
+// handOverCalendarPart posts one part. reached is false when KyCalendar gave no usable answer.
+func (p *Poller) handOverCalendarPart(ctx context.Context, part ingress.WaitingPart) (reached bool, err error) {
+	uc, access := p.calendarAccount(ctx, part.Owner)
+	switch access {
+	case calendarWaits:
+		return true, nil
+	case calendarGone:
+		return true, p.calendarParts.ForgetCalendar(ctx, part.Owner)
+	case calendarOff:
+		return true, errors.Join(p.calendarParts.SetCalendarKey(ctx, ingress.CalendarKey{Owner: part.Owner}),
+			p.calendarParts.FinishCalendarPart(ctx, part, ""))
+	}
+	var a kycalendar.Arrival
+	row, err := openOrg(ctx, p.stateDir, uc.kycalIssuer, uc.kycalSub, part.Org, kycalendar.ArrivalAAD(part.Org, part.Owner, part.ID), part.Sealed)
+	if err != nil || json.Unmarshal(row, &a) != nil {
+		// Perhaps only the key store is away: it stays until it expires and is counted then.
+		p.logCalendarPart(part.ID, "unreadable")
+		return true, nil
+	}
+	post, cancel := context.WithTimeout(ctx, forwardTimeout)
+	defer cancel()
+	status, answer, err := p.itip.client.Post(post, "/api/itip/inbound", kycalendar.EventInbound, part.ID, arrivalBody(uc, a))
+	if err != nil {
+		return false, nil
+	}
+	result := kycalendar.ArrivalAnswer(status, answer)
+	if !result.Done {
+		return kycalendar.Answered(status, answer), nil
+	}
+	if result.Refresh {
+		err = p.calendarParts.WantCalendarKey(ctx, part.Owner, part.Org)
+	}
+	if result.NoUser {
+		err = p.calendarParts.SetCalendarKey(ctx, ingress.CalendarKey{Owner: part.Owner})
+	}
+	if err = errors.Join(err, p.calendarParts.FinishCalendarPart(ctx, part, result.Missed)); err != nil {
+		return true, err
+	}
+	switch {
+	case result.Missed != "":
+		p.logCalendarPart(part.ID, result.Missed)
+	case status == http.StatusOK:
+		p.logCalendarPart(part.ID, "handed_over")
+	}
+	return true, nil
+}
+
+// arrivalBody is the body of an inbound post, version 2.
+func arrivalBody(uc userCtx, a kycalendar.Arrival) map[string]any {
+	body := uc.kycalBody()
+	body["version"], body["from"], body["method"], body["proof"], body["skeleton"] = 2, a.From, a.Method, a.Proof, a.Skeleton
+	body["inbox_key_version"], body["inbox_key_hash"], body["sealed"] = a.KeyVersion, a.KeyHash, a.Sealed
+	return body
+}

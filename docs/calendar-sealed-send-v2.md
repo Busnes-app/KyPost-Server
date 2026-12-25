@@ -1,7 +1,8 @@
 # KyCalendar sealed scheduling, version 2: guests outside
 
-**Status: agreed with KyCalendar on 25 Dec 2026, not built.** What runs today is version 1,
-[calendar-sealed-send.md](calendar-sealed-send.md). Version 2 replaces its sections 2 to 4 and adds
+**Status: agreed with KyCalendar on 25 Dec 2026. KyPost's half of section 4 is built and off** until a
+server has the key of 4.6 and KyCalendar answers with an `inbox_key_hash`; the rest isn't built. What
+runs today is version 1, [calendar-sealed-send.md](calendar-sealed-send.md). Version 2 replaces its sections 2 to 4 and adds
 sections 6 to 8; the numbers match. Its section 1 (sending keys), its section 5 (booking mail) and
 the pairing, signing and refusal rules of [KYCALENDAR.md](KYCALENDAR.md) stay. When version 2 is
 live, this file is folded into version 1's and removed.
@@ -159,6 +160,8 @@ Counted in KyPost, per guest, with keyed hashes (4.6):
 - A limit for 24 hours answers `invite_limit`, except the one for an address across all senders; the
   number of open invitations answers `too_many_open`.
 - What KyPost refused, or what ended without leaving, isn't counted.
+- A new invitation and a cancellation without an open entry count when KyPost takes them, a change when
+  it has left. So a change that a newer one replaced (3b) never counts.
 - **Hourly limits don't apply to calendar mail,** neither the person's nor the organization's: a list
   has up to 25 guests. New invitations, answers and cancellations without an open entry count towards
   the day's recipients. Changes and cancellations of open invitations don't.
@@ -191,6 +194,9 @@ gets the readable bytes for this.
 
 ### 4.2 What it does, for each mailbox the mail is for
 
+Only a person's own mailbox counts, with all its aliases. Shared and extra mailboxes bring nothing to a
+calendar this way.
+
 1. **Skip** if the person has no KyCalendar or has it switched off, or if the mail goes to Junk or is
    blocked. If KyPost knows no calendar key for them, it notes only "ask for this account's key" and
    skips.
@@ -203,12 +209,20 @@ gets the readable bytes for this.
 
 **Nothing here delays, changes or refuses the mail.** Any fault, limit or crash in steps 1 to 5 means:
 the mail arrives as always, without a part for KyCalendar. Together the steps have 2 seconds, DNS
-included.
+included. At most 4 mails are searched at a time in one process; with no place free the mail goes on at
+once (`busy`). A search is ended, not left running, when its time is over.
+
+**Looked at or not is written down with the mail.** The receiving process marks each copy it has done
+steps 1 to 6 for, taken or not, and the old way (version 1) leaves marked mail alone. Without the mark
+the old way applies. So nothing is handed over twice or forgotten while servers of two versions run
+side by side.
 
 #### 4.2a Finding the object
 
+- The mail's own header: at most 256 KiB and 1,000 fields, names in ASCII. Beyond that there is no part.
 - Walk the MIME tree directly: at most 10 levels, 100 parts, 1 MiB of decoded calendar data. Never
-  into `message/rfc822`, `message/global` or a signed or encrypted container.
+  into `message/rfc822`, `message/global` or a signed or encrypted container. A calendar part or a
+  container whose `Content-Type` can't be read, or a part that is cut off: `unreadable`.
 - Collect every part of type `text/calendar` and every `application/ics`. At least one
   `text/calendar` must have a `method=`, and it must equal the object's `METHOD`.
 - Bring each into one form, **the plain form**: decode the transfer encoding; charset `utf-8`,
@@ -223,20 +237,22 @@ included.
   `VEVENT`. `REQUEST` and `CANCEL`: 1 to 100, with one `UID` and one `ORGANIZER`. A task or anything
   else isn't taken.
 - `REPLY`: exactly one `ATTENDEE`, counted **as written**, before anything is parsed away. It must be
-  a `mailto:` and equal From. Two of them, one that isn't a `mailto:`, or another address: not taken.
+  a `mailto:` and equal From. An address has at most 254 bytes, all ASCII; anything else counts as "not
+  a `mailto:`". Two of them, one that isn't a `mailto:`, or another address: not taken.
 - What isn't taken by the rules of this section has the code `not_a_meeting`, unless another is named.
 
 #### 4.2b Checking the sender
 
 In KyPost's own code, not from what the spam filter reports.
 
-- Exactly one `From` with one mailbox, one `Content-Type`, at most one `MIME-Version` and one
-  `Content-Transfer-Encoding`, counted as the verifier reads names.
+- Exactly one `From` with one mailbox. Its display name isn't decoded, so any character set may stand
+  there; a list, a group or an empty entry is refused. One `Content-Type`, at most one `MIME-Version`
+  and one `Content-Transfer-Encoding`, counted as the verifier reads names.
 - Up to 10 DKIM signatures are checked, those with `d=` equal to the From domain first. More than 10
   don't spoil a valid one among them. One that fits is enough, wherever it stands, and a tag KyPost
   doesn't know changes nothing.
-- A signature with `l=` never counts. One with an `i=` whose part before the `@` isn't empty and isn't
-  From's never counts.
+- A signature with `l=` never counts. One with an `i=` counts only if that has exactly one `@`, the
+  domain after it equals `d=` (a subdomain doesn't), and the part before it is empty or From's.
 
 | `proof` | When |
 |---|---|
@@ -293,10 +309,13 @@ reads the full object.
    `COMMENT`, `CATEGORIES`, `CONTACT` or `DESCRIPTION` twice. From the table only `ATTENDEE`, `RDATE`
    and `EXDATE` may stand more than once in one component. Another one from the table that stands
    twice, or in a property from the table a parameter that stands twice or a value with a control
-   character other than a tab: `unreadable`. The finished skeleton is at most 64 KiB.
+   character other than a tab: `unreadable`. All parameters of such a property are judged, also those
+   that are left out, and also `METHOD`, `VERSION` and an `ATTENDEE` that isn't a `mailto:`. The finished
+   skeleton is at most 64 KiB.
 9. A `VTIMEZONE` belongs to a `TZID` parameter when its own `TZID`, with the text escapes (`\,` and the
-   like) undone, is the same. A name without a `VTIMEZONE` stays as it is. Two
-   `VTIMEZONE`s for one name that is used: `unreadable`.
+   like) undone, is the same. The parameter itself is taken as it stands, nothing in it is undone. A name
+   without a `VTIMEZONE` stays as it is. Two `VTIMEZONE`s for one name that is used, or two `TZID`s in
+   one `VTIMEZONE`: `unreadable`.
 
 ### 4.4a What stays readable, where, and for how long
 
@@ -307,7 +326,7 @@ reads the full object.
 | **Skeleton of an invitation or cancellation:** times, repeats, status, addresses of organizer and guests with their answers. **No** title, place, notes, links or names | The same | In KyPost the same. In KyCalendar's inbox at most 90 days; once filed, as long as the event |
 | The sender's address, method, `proof`, times of arrival and expiry | KyPost's database, inside the same encrypted row | As the row |
 | In the open: a random row ID, organization, account, size, next attempt, expiry, keyed hashes of the sender's address and domain | KyPost's database | As the row |
-| Keyed hash "this person got this invitation" (4.6) | KyPost's database | The newest 2,000 for each person, at most 400 days |
+| Keyed hash "this person got this invitation" (4.6) | KyPost's database | The newest 2,000 for each person, at most 400 days, 1,000,000 for the server |
 
 **The key of that row** is the organization's data key, as for mail to people without a mail key, with
 `bind("calendar-part/1", org_id, account, event_id)` bound in. The receiving and the main process can
@@ -316,7 +335,7 @@ aren't in it: they are sealed to the person.
 
 **Logs, metrics, error reports:** a random ID for each part, one code from a fixed list
 (`handed_over`, `no_key`, `not_signed`, `two_parts`, `too_large`, `unreadable`, `not_a_meeting`,
-`stale_key`, `refused`, `queue_full`, `expired`) and counts of these codes. Never an address, a
+`stale_key`, `refused`, `queue_full`, `expired`, `busy`) and counts of these codes. Never an address, a
 domain, a `UID`, a method, a time of the event, a parser's or DNS server's text, or a hash made from
 them.
 
@@ -375,7 +394,12 @@ mail itself is there.
 from one domain 100, because all guests of an event may use one provider; for each organization
 16 MiB, for the whole server 256 MiB, all counted in the transaction that stores the part. So one
 organization whose parts can't be handed over never uses up the room of the others. When full, the new
-part is dropped and counted; the mail arrives as always.
+part is dropped and counted; the mail arrives as always. These tables have their own bounds and never
+count towards the room for mail.
+
+**An outage is one wait, not many:** the first call that gets no usable answer (none in time, 401, 5xx, a
+404 without a known code, or no JSON) ends the pass. While an organization is suspended its parts wait,
+and no key is asked for.
 
 **4d. "Key set or replaced"** (KyCalendar → KyPost): as version 1, but at every key change, not only
 the first. It carries no key.
@@ -393,7 +417,9 @@ Used for keyed hashes only, with a separate label for each use:
    the limits of a person and of an invitation (3c). The address alone, under a label of its own, for the
    limits of an organization and of all senders.
 
-It lies in KyPost's secret store, never in the database or its backups. It opens nothing.
+It lies in KyPost's secret store, never in the database or its backups. It opens nothing. KyPost reads it
+from `calendar-hash.key` (32 random bytes, base64, the same on every replica and in the receiving process)
+and never creates it. Without it this section is off.
 
 **The sending keys stay away from the receiving process.** The file named by
 `KYPOST_CALENDAR_SENDING_KEYS_FILE` is mounted into the main process alone, and the receiving process
@@ -465,7 +491,8 @@ Event type `kycalendar.itip.states`, a fresh event ID each time.
 | Everything else, and always with `sender_partly` or `provider` | Offered with "Accept as current answer", beside the sender's address as it arrived and "Nobody has proven who sent this answer." |
 
 - **Order:** by `SEQUENCE`, then `DTSTAMP`. A `DTSTAMP` later than the arrival counts as the arrival,
-  so a wrong clock can't block later answers.
+  so a wrong clock can't block later answers. The arrival is the moment KyCalendar's server took
+  the delivery.
 - **What the organizer set isn't overwritten by an older mail.** "Set by you" and "Accept as current
   answer" are filed with the newest version and the present time. An answer written before that goes to
   the history. A newer one counts again, and the page says what it replaced.
