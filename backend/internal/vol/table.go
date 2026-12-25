@@ -186,9 +186,33 @@ func (t *Table) Write(ctx context.Context, path string, body []byte, rev int64) 
 	return t.write(ctx, path, body, rev, 0, nil, nil)
 }
 
+// mailboxHolder is the owner of the documents of path's mailbox, "" without one.
+func (t *Table) mailboxHolder(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, path string) (string, error) {
+	rest, ok := strings.CutPrefix(path, "mailboxes/")
+	box, _, inside := strings.Cut(rest, "/")
+	if !ok || !inside {
+		return "", nil
+	}
+	var holder sql.NullString
+	err := db.QueryRowContext(ctx, `SELECT owner FROM documents WHERE root = ? AND path = ?`, t.root, "mailboxes/"+box+"/native-mailbox.json").Scan(&holder)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return holder.String, err
+}
+
 func (t *Table) write(ctx context.Context, path string, body []byte, rev, limit int64, reserve func(string) error, guard *Document, references ...string) (int64, error) {
 	if err := checkWrite(path, body, rev); err != nil {
 		return 0, err
+	}
+	var before string
+	if rev == 0 {
+		var err error
+		if before, err = t.mailboxHolder(ctx, t.db, path); err != nil {
+			return 0, err
+		}
 	}
 	own, err := owner(path)
 	if err != nil && errors.Is(err, errNoOwner) && t.ownerFor != nil {
@@ -236,15 +260,16 @@ func (t *Table) write(ctx context.Context, path string, body []byte, rev, limit 
 	if current != 0 && own != heldOwner.String {
 		return 0, errOwner
 	}
-	// ownerFor was asked before the wait for this transaction, and the mailbox may have passed
-	// on meanwhile. A new document must not get its former owner.
-	if box, _, ok := strings.Cut(strings.TrimPrefix(path, "mailboxes/"), "/"); rev == 0 && ok && strings.HasPrefix(path, "mailboxes/") {
-		var holder string
-		err = tx.QueryRowContext(ctx, `SELECT owner FROM documents WHERE root = ? AND path = ?`, t.root, "mailboxes/"+box+"/native-mailbox.json").Scan(&holder)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	// ownerFor was asked before the wait for this transaction, and the mailbox's documents may
+	// have passed on meanwhile. A new one must not get their former owner. If they are still
+	// where they were before the question, they are only behind the answer: whoever moves them
+	// next moves this one too.
+	if rev == 0 {
+		holder, err := t.mailboxHolder(ctx, tx, path)
+		if err != nil {
 			return 0, err
 		}
-		if err == nil && holder != own {
+		if holder != own && holder != before {
 			return 0, ErrStale
 		}
 	}
