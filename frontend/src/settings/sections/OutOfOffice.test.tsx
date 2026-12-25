@@ -56,6 +56,11 @@ it("hides the outside reply unless the administrator allows it", async () => {
   render(<OutOfOffice />);
   fireEvent.change(await screen.findByLabelText("People outside your organisation"), { target: { value: "contacts" } });
   expect(screen.getByLabelText("Message for people outside your organisation")).toBeTruthy();
+  cleanup();
+  stub(view({ remoteAllowed: true, contactsAllowed: false }));
+  render(<OutOfOffice />);
+  await screen.findByLabelText("People outside your organisation");
+  expect(screen.queryByRole("option", { name: "Only my contacts" })).toBeNull();
 });
 
 it("shows the server's refusal", async () => {

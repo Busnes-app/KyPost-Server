@@ -74,8 +74,8 @@ func TestPushNumberMatchAtTheHTTPLayer(t *testing.T) {
 				t.Fatalf("matchDigits = %q, want two digits for the browser to display", resp.MatchDigits)
 			}
 
-			ch, ok := srv.mfaChallenges.Get(resp.ChallengeID)
-			if !ok {
+			ch, err := srv.mfaChallenges.Get(resp.ChallengeID)
+			if err != nil {
 				t.Fatal("challenge not found")
 			}
 			if ch.MatchDigits != resp.MatchDigits {
@@ -100,8 +100,8 @@ func TestPushNumberMatchAtTheHTTPLayer(t *testing.T) {
 
 		{"approval with the wrong number locks push and leaves TOTP", func(t *testing.T) {
 			challengeID, _ := loginChallenge(t, srv, username, password)
-			ch, ok := srv.mfaChallenges.Get(challengeID)
-			if !ok {
+			ch, err := srv.mfaChallenges.Get(challengeID)
+			if err != nil {
 				t.Fatal("challenge not found")
 			}
 			wrong := "00"
@@ -125,7 +125,7 @@ func TestPushNumberMatchAtTheHTTPLayer(t *testing.T) {
 			}
 
 			// But the challenge survives, so TOTP can still finish the sign-in.
-			if _, ok := srv.mfaChallenges.Get(challengeID); !ok {
+			if _, err := srv.mfaChallenges.Get(challengeID); err != nil {
 				t.Fatal("the challenge was destroyed; the TOTP fallback is unreachable")
 			}
 		}},

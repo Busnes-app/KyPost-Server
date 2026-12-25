@@ -11,6 +11,68 @@ export type OutboundFiles = { localDomains: string[]; allowed: boolean };
 
 export const FILES_WARMUP = "New accounts can't send files until 7 days after their first payment.";
 
+/** Attributes that are words, never an address. */
+const WORDS = new Set(["alt", "title", "aria-label", "placeholder", "value"]);
+/** Attributes that hold addresses among other text. */
+const MIXED = new Set(["style", "srcset", "imagesrcset", "srcdoc"]);
+/** Elements whose content is text, whatever it looks like. */
+const TEXT_ONLY = new Set(["style", "script", "textarea", "title", "xmp", "iframe", "noembed", "noframes"]);
+/** The named characters that can be part of "data:" or are skipped in an address. */
+const NAMED: Record<string, string> = { "&colon;": ":", "&tab;": "", "&newline;": "" };
+
+function isFile(attribute: string, value: string): boolean {
+  if (WORDS.has(attribute)) return false;
+  const address = value
+    .replace(/&#(?:x([0-9a-f]+)|([0-9]+));?/gi, (_, hex, dec) => {
+      const code = parseInt(hex ?? dec, hex ? 16 : 10);
+      return code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&(?:colon|tab|newline);/gi, (name) => NAMED[name.toLowerCase()])
+    .replace(/[\x00-\x20]/g, "")
+    .toLowerCase();
+  return MIXED.has(attribute) ? address.includes("data:") : address.startsWith("data:");
+}
+
+/**
+ * How many files are inside the text itself: data: addresses, as a pasted picture is one. It
+ * reads the text only and never builds a page from it. The server refuses the same ones where it
+ * can read the message (outboundscan.htmlFile); testdata/files-in-text.json holds both to it.
+ */
+export function filesInText(html: string): number {
+  const opening = /<!--|<([a-z][^\s/>]*)/gi;
+  const attribute = /[\s/]*([^\s/>][^\s/>=]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"'][^\s>]*)))?/y;
+  let files = 0;
+  for (let found = opening.exec(html); found; found = opening.exec(html)) {
+    if (!found[1]) {
+      const end = html.indexOf("-->", found.index + 4);
+      if (end < 0) break;
+      opening.lastIndex = end + 3;
+      continue;
+    }
+    const tag = found[1].toLowerCase();
+    let file = false;
+    let at = opening.lastIndex;
+    attribute.lastIndex = at;
+    for (let a = attribute.exec(html); a; a = attribute.exec(html)) {
+      file ||= isFile(a[1].toLowerCase(), a[2] ?? a[3] ?? a[4] ?? "");
+      at = attribute.lastIndex;
+    }
+    const close = /[\s/]*>/y;
+    close.lastIndex = at;
+    if (!close.test(html)) break; // it never ends, so nothing shows it or what follows
+    opening.lastIndex = close.lastIndex;
+    if (TEXT_ONLY.has(tag)) {
+      const ending = new RegExp(`</${tag}`, "gi");
+      ending.lastIndex = close.lastIndex;
+      const end = ending.exec(html)?.index ?? html.length;
+      file ||= tag === "style" && isFile("style", html.slice(close.lastIndex, end));
+      opening.lastIndex = end;
+    }
+    if (file) files++;
+  }
+  return files;
+}
+
 /**
  * Why these files can't go to these recipients, or "" when they can. Checked
  * before anything is encrypted: once it is, the server can't see the files.

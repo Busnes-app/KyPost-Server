@@ -2,7 +2,9 @@
 
 - Hosted peer complaint configuration belongs to the API service in `docker-compose.hosted.yml`. Mount only the dedicated complaint volume there, keep signer custody on receiving hosts, and maintain [cell complaint setup](../RECEIVING_SETUP.md#cell-complaints) with the configuration reference and private transport contract.
 
-`Dockerfile`, `docker-compose.yml`, `supervisord.conf`, `.env.example`, `README.md`, `SECURITY.md`, `CHANGELOG.md`, `LICENSE.txt`, `LOGGING.md`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md` and everything under `docs/` are owned here, not by any child.
+`Dockerfile`, `docker-compose.yml`, `supervisord.conf`, `.env.example`, `README.md`, `SECURITY.md`, `CHANGELOG.md`, `changelog.d/`, `LICENSE.txt`, `LOGGING.md`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md` and everything under `docs/` are owned here, not by any child.
+
+- **`CHANGELOG.md` and `changelog.d/`:** Pull requests never edit `CHANGELOG.md` directly. Write each PR's entry to a uniquely named file under `changelog.d/` (for example `<PR>.md` or `<branch-with-hyphens>.md`; do not push again just to rename it) — first line the section (`Before you update`, `Added`, `Changed`, `Fixed`, or `Security`), then the entry as it will stand in `CHANGELOG.md` (see `changelog.d/README.md`). At a release, fold the fragment files into `CHANGELOG.md` by section (order inside a section does not matter) and delete them.
 
 - **`brand-allow.txt`** lists the old Ky names ky-ui's `check-brand` (run by the frontend `npm test`) accepts, each with a reason. User-visible names come from the build's ky-ui brand profile (ky-ui README "Brand"): Ky (`brand.json`, KyPost) in every public build, Krotri (`brand-krotri.json`, Krotri Mail) only in our private hosted build, which builds the frontend with `KY_BRAND=krotri` and the backend with the hosted build tag (frontend `src/brand.ts`, backend `internal/brand`); the server, its operator docs, env vars, headers and backup identity stay Ky.
 

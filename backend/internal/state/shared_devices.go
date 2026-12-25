@@ -40,7 +40,7 @@ func deviceArgs(scope string, d NativeDevice) ([]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []any{d.DeviceID, d.Platform, d.PushToken, d.DeviceName, d.AppVersion, d.UserAgent,
+	return []any{d.DeviceID, d.Platform, d.PushToken, d.DeviceName, d.AppVersion, "",
 		d.RegisteredAt, d.UpdatedAt, d.UserID, boolToInt(d.MFAApprover), d.Transport, d.SecretHash,
 		d.EnrollmentPublicKey, d.EnrollmentKeyAt, boolToInt(d.EncryptionEnrolled),
 		d.P256DH, sealed, versions, d.EnrolledVersion, d.EnrolledGeneration, d.EnrolledFingerprint, openpgp,
@@ -200,7 +200,7 @@ func (s *Store) setDevicePushShared(deviceID, secretHash, transport, pushToken, 
 				return err
 			}
 		}
-		tag, err := tx.Exec(ctx, `UPDATE kypost_user_state.native_devices SET transport = $3, push_token = $4, p256dh = $5, auth = $6, updated_at = $7
+		tag, err := tx.Exec(ctx, `UPDATE kypost_user_state.native_devices SET transport = $3, push_token = $4, p256dh = $5, auth = $6, user_agent = '', updated_at = $7
  WHERE org_id = $1 AND scope_id = $2 AND device_id = $8 AND secret_hash = $9`, s.org(), s.sid(),
 			transport, strings.TrimSpace(pushToken), p256dh, sealed, time.Now().UTC().Format(time.RFC3339), deviceID, secretHash)
 		n = tag.RowsAffected()

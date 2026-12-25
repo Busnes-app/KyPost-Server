@@ -51,7 +51,7 @@ func TestHostedMXWire(t *testing.T) {
 		t.Skip("set MADDY_PROOF_BINARY to the pinned Maddy")
 	}
 	b, err := os.ReadFile(binary)
-	if err != nil || fmt.Sprintf("%x", sha256.Sum256(b)) != "6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db" {
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(b)) != "c4f9fe43caac9f193679f97f8763337ea17cb02748dba0ef22d955ebb9c3a242" {
 		t.Fatalf("cannot use unqualified Maddy: %v", err)
 	}
 	root := t.TempDir()
