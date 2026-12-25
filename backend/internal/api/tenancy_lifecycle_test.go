@@ -33,6 +33,12 @@ import (
 // setOrg writes org's cache row as a good poll would, now.
 func setOrg(t *testing.T, db *sql.DB, org, status string, enabled bool, quotas string) {
 	t.Helper()
+	setOrgExport(t, db, org, status, enabled, quotas, false)
+}
+
+// setOrgExport is setOrg with KyIdentity's word on the members' export.
+func setOrgExport(t *testing.T, db *sql.DB, org, status string, enabled bool, quotas string, export bool) {
+	t.Helper()
 	ctx := context.Background()
 	var rev int64
 	if err := db.QueryRowContext(ctx, `SELECT coalesce(MAX(revision),0)+1 FROM orgs`).Scan(&rev); err != nil {
@@ -41,7 +47,7 @@ func setOrg(t *testing.T, db *sql.DB, org, status string, enabled bool, quotas s
 	if _, err := db.ExecContext(ctx, `DELETE FROM orgs WHERE id = ?`, org); err != nil {
 		t.Fatal(err)
 	}
-	if err := tenancy.ApplyOrg(ctx, db, suitedir.Org{ID: org, Status: status, Revision: rev, Enabled: enabled, Quotas: json.RawMessage(quotas), HomeRegion: testCell}, time.Now(), tenancy.ExternalSend{State: "plan", Since: time.Now().Add(-8 * 24 * time.Hour).Unix()}); err != nil {
+	if err := tenancy.ApplyOrg(ctx, db, suitedir.Org{ID: org, Status: status, Revision: rev, Enabled: enabled, Quotas: json.RawMessage(quotas), HomeRegion: testCell, Export: suitedir.OptIn(export)}, time.Now(), tenancy.ExternalSend{State: "plan", Since: time.Now().Add(-8 * 24 * time.Hour).Unix()}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -62,6 +68,8 @@ type orgCase struct {
 	receive tenancy.Receiving
 	// retry: the cache is only stale, so credentials answer "try again later".
 	retry bool
+	// hold: refused for now, with every credential kept (errPaused).
+	hold bool
 }
 
 func orgCases() []orgCase {
@@ -72,24 +80,24 @@ func orgCases() []orgCase {
 		return func(t *testing.T, db *sql.DB) { setOrg(t, db, orgA, "active", true, `{}`); agePoll(t, db, orgA, d) }
 	}
 	return []orgCase{
-		{"active", state("active", true), true, tenancy.ReceiveAccept, false},
-		{"suspended", state("suspended", true), false, tenancy.ReceiveTemporary, false},
-		{"deletion_scheduled", state("deletion_scheduled", true), false, tenancy.ReceiveUnknown, false},
-		{"deleted", state("deleted", true), false, tenancy.ReceiveUnknown, false},
-		{"disabled for KyPost", state("active", false), false, tenancy.ReceiveTemporary, false},
+		{"active", state("active", true), true, tenancy.ReceiveAccept, false, false},
+		{"suspended", state("suspended", true), false, tenancy.ReceiveTemporary, false, true},
+		{"deletion_scheduled", state("deletion_scheduled", true), false, tenancy.ReceiveUnknown, false, true},
+		{"deleted", state("deleted", true), false, tenancy.ReceiveUnknown, false, false},
+		{"disabled for KyPost", state("active", false), false, tenancy.ReceiveTemporary, false, true},
 		{"not in the cache", func(t *testing.T, db *sql.DB) {
 			if _, err := db.Exec(`DELETE FROM orgs WHERE id = ?`, orgA); err != nil {
 				t.Fatal(err)
 			}
-		}, false, tenancy.ReceiveTemporary, false},
-		{"last good poll 23 hours ago", aged(23 * time.Hour), true, tenancy.ReceiveAccept, false},
-		{"last good poll 25 hours ago (stale)", aged(25 * time.Hour), false, tenancy.ReceiveAccept, true},
+		}, false, tenancy.ReceiveTemporary, false, false},
+		{"last good poll 23 hours ago", aged(23 * time.Hour), true, tenancy.ReceiveAccept, false, false},
+		{"last good poll 25 hours ago (stale)", aged(25 * time.Hour), false, tenancy.ReceiveAccept, true, false},
 		{"stale and suspended", func(t *testing.T, db *sql.DB) {
 			setOrg(t, db, orgA, "suspended", true, `{}`)
 			agePoll(t, db, orgA, 25*time.Hour)
-		}, false, tenancy.ReceiveTemporary, false},
+		}, false, tenancy.ReceiveTemporary, false, true},
 		// Kept credentials work again with nothing re-issued.
-		{"active again", state("active", true), true, tenancy.ReceiveAccept, false},
+		{"active again", state("active", true), true, tenancy.ReceiveAccept, false, false},
 	}
 }
 
@@ -111,15 +119,15 @@ func TestOrgStatusOnEverySurface(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/me", nil)
 			authRequestAs(fx.srv, req, fx.a.ID)
 			_, ok, err := fx.srv.currentUser(req)
-			if (err != nil) != c.retry {
-				t.Errorf("session: err %v, want come back later %v", err, c.retry)
+			if (err != nil) != (c.retry || c.hold) || errors.Is(err, errPaused) != c.hold {
+				t.Errorf("session: err %v, want come back later %v, on hold %v", err, c.retry, c.hold)
 			}
 			got["session"] = ok
-			if c.retry {
-				// Kept, not dropped: the same session works once the cache is fresh.
+			if c.retry || c.hold {
+				// Kept, not dropped: the same session works once the organisation is served.
 				setOrg(t, db, orgA, "active", true, `{}`)
 				if _, ok, err := fx.srv.currentUser(req); !ok || err != nil {
-					t.Errorf("session after a stale cache: ok %v err %v", ok, err)
+					t.Errorf("session once served again: ok %v err %v", ok, err)
 				}
 				c.set(t, db)
 			}
@@ -138,6 +146,8 @@ func TestOrgStatusOnEverySurface(t *testing.T) {
 			refused := http.StatusUnauthorized
 			if c.retry {
 				refused = http.StatusServiceUnavailable
+			} else if c.hold {
+				refused = http.StatusForbidden
 			}
 			if !c.served && mcp != refused {
 				t.Errorf("mcp %d, want %d", mcp, refused)
@@ -450,6 +460,7 @@ func TestAccountStandingRefusalsFirst(t *testing.T) {
 		{"link revoked", users.User{Active: true, OrgID: orgA, SSOSub: "sub", SSOLinkRevokedAt: 1}, nil, nil, errLinkRevoked},
 		{"no org", users.User{Active: true}, nil, nil, errNoOrg},
 		{"org not served", member, fmt.Errorf("org: %w", tenancy.ErrNotServed), nil, tenancy.ErrNotServed},
+		{"org on hold", member, fmt.Errorf("org: %w", tenancy.ErrOnHold), nil, errPaused},
 	}
 	temporaries := []struct {
 		name               string
@@ -739,8 +750,8 @@ func orgRow(t *testing.T, db *sql.DB, org string) tenancy.Org {
 	return o
 }
 
-// The poller applies KyIdentity's answer: a suspension revokes the members' sessions and
-// refuses them on the next request; a stale revision, a change after deleted, a failed
+// The poller applies KyIdentity's answer: a suspension refuses the members on the next
+// request and keeps their sessions, a deletion ends them; a stale revision, a change after deleted, a failed
 // or unauthenticated poll and a malformed or oversize answer change nothing; the cursor
 // re-lists the top revision.
 func TestOrgPoller(t *testing.T) {
@@ -761,7 +772,7 @@ func TestOrgPoller(t *testing.T) {
 		t.Fatalf("first poll: since %s, %+v %+v", idp.lastSince(), orgRow(t, db, orgA), orgRow(t, db, orgB))
 	}
 
-	// A member's live session, made once, is revoked by the suspension.
+	// A member's live session, made once, is kept by the suspension.
 	req := httptest.NewRequest(http.MethodGet, "/api/me", nil)
 	authRequestAs(srv, req, fx.a.ID)
 	token := "session-token-" + fx.a.ID
@@ -772,11 +783,11 @@ func TestOrgPoller(t *testing.T) {
 	if idp.lastSince() != "5" {
 		t.Errorf("cursor %s, want 5 (top revision minus one)", idp.lastSince())
 	}
-	if _, ok, _ := srv.lookupSession(ctx, token); ok {
-		t.Fatal("a suspended org's session survived the poll")
+	if _, ok, err := srv.currentUser(req); ok || !errors.Is(err, errPaused) {
+		t.Fatalf("suspended member: %v %v, want errPaused", ok, err)
 	}
-	if _, ok, err := srv.currentUser(req); ok || err != nil {
-		t.Fatalf("suspended member admitted: %v %v", ok, err)
+	if _, ok, _ := srv.lookupSession(ctx, token); !ok {
+		t.Fatal("the suspension ended a session")
 	}
 	if !orgRow(t, db, orgB).Served(now) {
 		t.Fatal("org B changed")
@@ -803,13 +814,13 @@ func TestOrgPoller(t *testing.T) {
 		t.Fatalf("deleted org resumed: %+v", o)
 	}
 
-	// Resume: the member signs in again; the kept session is gone.
+	// Resume: the kept session goes on.
 	idp.set(0, listed(orgA, "active", 10))
 	if err := srv.pollOrgs(ctx, now); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, _ := srv.currentUser(req); ok {
-		t.Fatal("a revoked session came back on resume")
+	if _, ok, err := srv.currentUser(req); !ok || err != nil {
+		t.Fatalf("the kept session after the resume: %v %v", ok, err)
 	}
 
 	// Failures change nothing, revoke no session and stamp no poll.
@@ -1081,6 +1092,7 @@ func TestTwoReplicasSeeOneSuspension(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = dbB.Close() })
 	b.tenancy, b.staffOrg, b.users.StaffOrg = dbB, staffOrg, staffOrg
+	a.cells, b.cells = []string{testCell}, []string{testCell} // else a poll moves the org to another cell
 	a.UseSharedState(a.globalStore)
 	b.UseSharedState(b.globalStore)
 
@@ -1095,14 +1107,25 @@ func TestTwoReplicasSeeOneSuspension(t *testing.T) {
 	if err := a.pollOrgs(context.Background(), time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := b.currentUser(req); ok || err != nil {
-		t.Fatalf("B after the suspension on A: %v %v", ok, err)
+	if _, ok, err := b.currentUser(req); ok || !errors.Is(err, errPaused) {
+		t.Fatalf("B after the suspension on A: %v %v, want errPaused", ok, err)
 	}
 	if _, err := b.chargeSend(context.Background(), "replica-send", member.ID, []string{"r@example.org"}, time.Now()); !errors.Is(err, tenancy.ErrNotServed) {
 		t.Fatalf("B sent for a suspended org: %v", err)
 	}
+	idp.set(0, listed(orgA, "active", 3))
+	if err := a.pollOrgs(context.Background(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := b.currentUser(req); !ok || err != nil {
+		t.Fatalf("B after the resume on A: %v %v", ok, err)
+	}
+	idp.set(0, listed(orgA, "deleted", 4))
+	if err := a.pollOrgs(context.Background(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	if _, ok, _ := b.lookupSession(context.Background(), "session-token-"+member.ID); ok {
-		t.Fatal("the shared session survived the suspension")
+		t.Fatal("the shared session survived the deletion")
 	}
 }
 

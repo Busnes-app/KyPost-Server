@@ -65,7 +65,9 @@ func TestServeAttachmentDownload(t *testing.T) {
 	srv := newTestServer(t)
 
 	rec := httptest.NewRecorder()
+	userID, _ := testUserWithServerKey(t, srv)
 	req := httptest.NewRequest("GET", "/api/mail/attachment?mailbox=INBOX&messageId=7&index=1", nil)
+	req = req.WithContext(withAuthContext(req.Context(), AuthContext{UserID: userID}))
 	srv.serveAttachmentDownload(rec, req, attachmentFake())
 
 	if rec.Code != 200 {

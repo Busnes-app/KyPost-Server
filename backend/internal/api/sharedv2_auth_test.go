@@ -60,6 +60,16 @@ func TestAuthSnapshotSharedReadsOnlyTheSessionsScope(t *testing.T) {
 		t.Fatalf("me = %+v", snap.me)
 	}
 
+	// KyIdentity's export permission counts only for the revision that brought it.
+	for revision, want := range map[int]bool{-2: false, 0: false, 1: true} {
+		if _, err := e.Super.Exec(ctx, `UPDATE kypost_tenancy.orgs SET export_revision = $1`, revision); err != nil {
+			t.Fatal(err)
+		}
+		if snap, err := s.readAuthSnapshotShared(ctx, "tok1", false, false); err != nil || snap.org.Export != want {
+			t.Fatalf("export revision %d: %+v, err %v", revision, snap.org, err)
+		}
+	}
+
 	// /api/auth/me's file policy rides in the first batch.
 	if snap, err := s.readAuthSnapshotShared(ctx, "tok1", true, true); err != nil || snap.me == nil || !snap.me.hasFilePolicy || snap.user.ID != "u1" {
 		t.Fatalf("with file policy: %+v, err %v", snap.me, err)

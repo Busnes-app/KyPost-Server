@@ -867,9 +867,13 @@ func (r *receivingRuntime) bindExpected(ctx context.Context, id, sender, recipie
 	if _, err := r.activeAddress(recipient); err != nil {
 		return err
 	}
-	// A paused person's mail waits at its sender like a suspended organisation's. Mail a
+	// A paused person's mail waits at its sender like a suspended organisation's, and so does
+	// a shared mailbox's while its owner has no access and every member is paused. Mail a
 	// hosted gateway accepted before (expected is set) is stored.
-	if expected == nil {
+	if expected == nil && a.Kept == sso.MembersPaused {
+		return errOrgUnavailable
+	}
+	if expected == nil && a.Kept == "" {
 		if u, err := r.accounts.Get(a.UserID()); err != nil && !errors.Is(err, users.ErrNotFound) {
 			return err
 		} else if err == nil && u.Active && u.Paused {
