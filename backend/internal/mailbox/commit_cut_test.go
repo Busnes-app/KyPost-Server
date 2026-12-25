@@ -301,3 +301,62 @@ func TestReleasedAttemptsDoNotCount(t *testing.T) {
 		})
 	}
 }
+
+// A delivery held by an attempt can't be returned to its sender; one that was given back can,
+// and giving it back again later doesn't bring it back.
+func TestReleasedDeliveryCanBeReturned(t *testing.T) {
+	layouts := []string{"per account"}
+	if dbbackend.Postgres() {
+		layouts = append(layouts, "shared")
+	}
+	for _, layout := range layouts {
+		for _, tried := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, tried before %v", layout, tried), func(t *testing.T) {
+				if layout == "shared" {
+					sharedv2test.Setup(t)
+				}
+				s := cutStore(t, layout)
+				master, id, job := mailbox.OutboxMaster, mailbox.OutboxTestID, mailbox.OutboxTestJob()
+				job.Sent = nil
+				if err := s.QueueOutbound(t.Context(), master, id, job); err != nil {
+					t.Fatal(err)
+				}
+				claim := func() string {
+					t.Helper()
+					mailbox.DueNowForTest(t, s, id)
+					_, claim, err := s.ClaimOutbound(t.Context(), master, id, 0, mailbox.OutboxGeneration)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return claim
+				}
+				if tried {
+					if err := s.CompleteOutbound(t.Context(), master, id, 0, claim(), &textproto.Error{Code: 451}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				told := 0
+				held := claim()
+				for _, want := range []string{"submitting", "failed", "failed"} {
+					err := s.ReturnOutbound(t.Context(), master, id, []int{0}, func(mailbox.OutboundJob, []int, bool, bool) []byte {
+						told++
+						return []byte("From: alice@example.test\r\nTo: alice@example.test\r\nSubject: returned\r\nDate: Tue, 22 Dec 2026 11:00:00 +0000\r\n\r\nx\r\n")
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, statuses, _, err := s.ReadOutbound(t.Context(), master, id)
+					if err != nil || statuses[0].State != want {
+						t.Fatalf("%+v %v, want %s", statuses, err, want)
+					}
+					if err := s.ReleaseOutbound(t.Context(), id, 0, held); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if told != 1 {
+					t.Errorf("told %d times", told)
+				}
+			})
+		}
+	}
+}

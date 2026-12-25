@@ -334,7 +334,7 @@ func TestSharedStateDevices(t *testing.T) {
 		t.Fatal("scope B took scope A's device ID")
 	}
 
-	// Full: an expired SSO device frees a slot, a live one does not.
+	// Full: an expired sign-in keeps its place until the caller has recorded and removed it.
 	now := time.Now().Unix()
 	for i := 2; i <= state.MaxNativeDevices; i++ {
 		d := state.NativeDevice{DeviceID: fmt.Sprint("dev", i), Platform: "ios"}
@@ -343,10 +343,13 @@ func TestSharedStateDevices(t *testing.T) {
 		}
 		must(t, a.UpsertNativeDeviceByID(d))
 	}
-	must(t, a.UpsertNativeDeviceByID(state.NativeDevice{DeviceID: "devNew", Platform: "ios"}))
-	if _, ok, _ := a.GetNativeDevice("dev2"); ok {
-		t.Fatal("the expired SSO device was not pruned for the new one")
+	if err := a.UpsertNativeDeviceByID(state.NativeDevice{DeviceID: "devNew", Platform: "ios"}); !errors.Is(err, state.ErrRegistrationLimit) {
+		t.Fatalf("beside an expired sign-in: %v", err)
 	}
+	if ok, err := a.RemoveNativeDevice("dev2"); err != nil || !ok {
+		t.Fatalf("RemoveNativeDevice = %v, %v", ok, err)
+	}
+	must(t, a.UpsertNativeDeviceByID(state.NativeDevice{DeviceID: "devNew", Platform: "ios"}))
 	if err := a.UpsertNativeDeviceByID(state.NativeDevice{DeviceID: "devOver", Platform: "ios"}); !errors.Is(err, state.ErrRegistrationLimit) {
 		t.Fatalf("device over the limit: %v", err)
 	}

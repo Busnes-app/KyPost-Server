@@ -52,6 +52,7 @@ func (s *Server) handlePGPRecipientsResolve(w http.ResponseWriter, r *http.Reque
 	var req struct {
 		Addresses []string `json:"addresses"`
 		Sign      bool     `json:"sign"`
+		AcceptsV6 bool     `json:"acceptsV6"` // apps that can't encrypt to v6 never say so
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		http.Error(w, "invalid request", http.StatusBadRequest)
@@ -60,9 +61,9 @@ func (s *Server) handlePGPRecipientsResolve(w http.ResponseWriter, r *http.Reque
 	// The sibling bound to /api/pgp/recipients/check and to the send path: this
 	// loop carries the same per-address contacts-file re-read, plus outbound WKD
 	// and keyserver lookups on top of it.
-	if len(req.Addresses) > maxRecipientsPerSend {
+	if len(req.Addresses) > s.recipientLimit() {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
-			"error": fmt.Sprintf("too many addresses (maximum %d)", maxRecipientsPerSend),
+			"error": fmt.Sprintf("too many addresses (maximum %d)", s.recipientLimit()),
 		})
 		return
 	}
@@ -91,7 +92,12 @@ func (s *Server) handlePGPRecipientsResolve(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "failed to load pgp discovery suppressions", http.StatusInternalServerError)
 		return
 	}
-	resolver := &keyResolver{preferV6: preferV6(u, req.Sign), store: contactsStore, settings: settings, discover: true, suppressed: suppressed}
+	useV6 := req.AcceptsV6 && preferV6(u, req.Sign)
+	hosted, ok := s.hostedRecipientKeys(w, r, u, addresses, useV6)
+	if !ok {
+		return
+	}
+	resolver := &keyResolver{keyless: s.keyless, v4Only: !req.AcceptsV6, preferV6: useV6, store: contactsStore, settings: settings, discover: true, suppressed: suppressed}
 
 	type result struct {
 		Address     string `json:"address"`
@@ -105,6 +111,8 @@ func (s *Server) handlePGPRecipientsResolve(w http.ResponseWriter, r *http.Reque
 		// SelectedCapability is the class of publicKey, the certificate
 		// selected for this send ("pq", "v6" or "v4").
 		SelectedCapability string `json:"selectedCapability,omitempty"`
+		// Hosted is as for check.
+		Hosted bool `json:"hosted,omitempty"`
 	}
 	seen := map[string]bool{}
 	results := make([]result, 0, len(addresses))
@@ -114,9 +122,12 @@ func (s *Server) handlePGPRecipientsResolve(w http.ResponseWriter, r *http.Reque
 			continue
 		}
 		seen[strings.ToLower(clean)] = true
-		rk, err := s.resolveRecipient(r.Context(), u, clean, resolver)
+		rk, internal := hosted[strings.ToLower(clean)]
+		if !internal {
+			rk, err = s.resolveRecipient(r.Context(), u, clean, resolver)
+		}
 		if err != nil {
-			http.Error(w, "recipient keys unavailable", http.StatusInternalServerError)
+			writeUnavailable(w)
 			return
 		}
 		results = append(results, result{
@@ -127,7 +138,8 @@ func (s *Server) handlePGPRecipientsResolve(w http.ResponseWriter, r *http.Reque
 			Usable:             rk.Usable,
 			Capability:         rk.Capability,
 			SelectedCapability: rk.SelectedCapability,
+			Hosted:             internal,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+	writeJSON(w, http.StatusOK, map[string]any{"results": results, "encryptedOnly": s.encryptedOnly()})
 }

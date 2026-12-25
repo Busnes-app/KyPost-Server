@@ -2,7 +2,9 @@ import { createContext, useContext } from "react";
 
 // One of the caller's mailboxes from GET /api/mailboxes. Addresses may be
 // empty when none is active; the label then falls back to the ID.
-export type UserMailbox = { id: string; kind: "primary" | "extra" | "shared"; shared?: boolean; canReport?: boolean; addresses: string[] };
+export type UserMailbox = { id: string; kind: "primary" | "extra" | "shared"; shared?: boolean; canReport?: boolean; addresses: string[];
+  /** The masked ones among addresses. Mail from them is never signed. */
+  masked?: string[] };
 
 export type MailboxState = { mailboxes: UserMailbox[]; selected: string };
 export const MailboxContext = createContext<MailboxState>({ mailboxes: [], selected: "" });
@@ -35,11 +37,11 @@ export function readMailboxes(value: unknown, userId: string): UserMailbox[] {
     ids.add(id);
     if (!Array.isArray(entry.addresses) || entry.addresses.length > 1000) invalid();
     const addresses = entry.addresses.map((a: unknown) => {
-      const { address, kind } = record(a);
+      const { address, kind, masked } = record(a);
       if (typeof address !== "string" || address.length > 254 || !addressPattern.test(address) ||
           (kind !== "primary" && kind !== "alias") || seen.has(address)) invalid();
       seen.add(address);
-      return { address, kind };
+      return { address, kind, masked: masked === true };
     });
     if (addresses.filter((a) => a.kind === "primary").length > 1) invalid();
     // The server lists active addresses in ledger order; the primary leads here.
@@ -47,7 +49,8 @@ export function readMailboxes(value: unknown, userId: string): UserMailbox[] {
     const shared = entry.kind === "shared";
     return { id, kind: primary ? "primary" : shared ? "shared" : "extra",
       ...(shared || entry.shared === true ? { shared: true } : {}),
-      ...(shared ? { canReport: entry.canReport === true } : {}), addresses: addresses.map((a) => a.address) };
+      ...(shared ? { canReport: entry.canReport === true } : {}), addresses: addresses.map((a) => a.address),
+      ...(addresses.some((a) => a.masked) ? { masked: addresses.filter((a) => a.masked).map((a) => a.address) } : {}) };
   });
 }
 

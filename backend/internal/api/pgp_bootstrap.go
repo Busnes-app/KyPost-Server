@@ -73,6 +73,12 @@ func (s *Server) handlePGPBootstrap(w http.ResponseWriter, r *http.Request) {
 		"createdAt":     u.PGPKeyCreatedAt,
 	}
 
+	// Beside the keys, because it is asked before a message is encrypted; the apps have no
+	// /api/auth/me.
+	if files, ok := s.outboundFiles(r.Context(), u, nil); ok {
+		resp["outboundFiles"] = files
+	}
+
 	switch protection {
 	case users.PGPProtectionClient:
 		// The wrapped envelope is self-describing (kdf, iterations, salt,

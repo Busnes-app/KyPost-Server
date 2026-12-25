@@ -286,6 +286,7 @@ type addressesView struct {
 	MaskedLimit     int64                  `json:"maskedLimit"`
 	MaskedPerDay    int64                  `json:"maskedPerDay"`
 	MaskedOrgPerDay *int64                 `json:"maskedOrgPerDay,omitempty"`
+	MembersCantMail bool                   `json:"membersCantMail,omitempty"` // people on this server can't write to a masked address yet: their apps refuse, also under report
 }
 
 // maskedCaps are a member's live masked addresses, its creations a day and, in multi mode
@@ -335,7 +336,7 @@ func (s *Server) writeAddresses(w http.ResponseWriter, r *http.Request, userID s
 		return
 	}
 	now := time.Now()
-	view := addressesView{PlusAddressing: !st.RefusePlusAddresses, MaskedDomains: domains, Masked: []config.MaskedAddress{}, MaskedLimit: caps.live, MaskedPerDay: caps.perDay, MaskedOrgPerDay: caps.orgPerDay}
+	view := addressesView{PlusAddressing: !st.RefusePlusAddresses, MaskedDomains: domains, Masked: []config.MaskedAddress{}, MaskedLimit: caps.live, MaskedPerDay: caps.perDay, MaskedOrgPerDay: caps.orgPerDay, MembersCantMail: s.multiTenant()}
 	for _, m := range st.MaskedAddresses {
 		switch x, err := s.ssoLifecycle.NativeAddress(m.Address); {
 		case m.State == "active" && m.ExpiresAt != 0 && now.Unix() >= m.ExpiresAt:

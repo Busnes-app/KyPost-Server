@@ -244,7 +244,7 @@ func TestPairingCodeIsRedeemedByAnyServer(t *testing.T) {
 	id := &sso.SessionIdentity{Issuer: owner.SSOIssuer, ClientID: a.ssoStore.Load().ClientID, Subject: owner.SSOSub, SessionID: "sid", IssuedAt: time.Now().UTC().Truncate(time.Second)}
 	redeem := func(account string) *httptest.ResponseRecorder {
 		t.Helper()
-		token, _, err := a.mintPairingTokenWithSSO(account, subscriber, pairingPurposeNativeDevice, time.Minute, true, id)
+		token, _, err := a.mintTestPairing(account, subscriber, true, id)
 		if err != nil {
 			t.Fatal(err)
 		}

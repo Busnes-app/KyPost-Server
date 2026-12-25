@@ -38,7 +38,7 @@ func TestOrgPurgeInterruptedByRoleSwitchFinishesOnNextOwner(t *testing.T) {
 			return nil
 		}
 		var n int
-		if err := px.db.QueryRow(`SELECT count(pg_terminate_backend(pid)) FROM pg_locks WHERE locktype = 'advisory'
+		if err := px.db.QueryRow(`SELECT count(pg_terminate_backend(pid)) FROM pg_locks WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND locktype = 'advisory'
  AND granted AND classid = 3 AND objsubid = 2 AND objid = hashtext(?)::oid`, schema+":role:"+role).Scan(&n); err != nil || n != 1 {
 			t.Errorf("terminate the owner's lock session: %d %v", n, err)
 		}

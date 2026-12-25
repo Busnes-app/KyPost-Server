@@ -86,6 +86,7 @@ import (
 // lock held, which is safe only because Prepare is called synchronously before
 // any goroutine can reach the others — see Prepare's doc comment.
 type Server struct {
+	localReplies   func(sso.LocalArrival) // SetLocalReplies
 	feedbackSigner mailmsg.FeedbackSigner
 	// backupDrainMu is innermost: never acquire another Server mutex while held.
 	backupDrainMu   sync.Mutex
@@ -133,7 +134,7 @@ type Server struct {
 	pendingDevices map[string]*pendingDevice
 	// Test seams, nil in production. handleNativeSignOn: BeforeAdmit before it
 	// takes the directory lock, AfterAdmit after the fence read, BeforeIssue
-	// before pairingMu. ssoCallbackAfterResolve: after resolveSSOUser.
+	// before the pairing lock. ssoCallbackAfterResolve: after resolveSSOUser.
 	nativeSignOnBeforeAdmit func()
 	nativeSignOnAfterAdmit  func()
 	// pushStoredHook runs after a browser push subscription is stored, before its session is
@@ -143,6 +144,9 @@ type Server struct {
 	// its "record".
 	agentTokenHook                    func(point string)
 	nativeSignOnBeforeIssue           func()
+	pairingBeforeIssue                func() // before a proof is checked again for a pairing token
+	stampAfterSubscriber              func() // in stampProof, after its first read
+	sessionBeforeCheck                func() // in mintSession, after the write
 	ssoCallbackAfterResolve           func()
 	ssoCallbackBeforeProvisionUpgrade func()
 	// nativeApproveBeforePersist runs between a device approval's subscriber check and
@@ -155,6 +159,9 @@ type Server struct {
 	// revokeUserCredentials finishes on a user.mfa_reset event, before the
 	// directory authority commits the new revision.
 	afterMFAResetCleanup func()
+	// betweenLogoutSteps runs in revokeNativeDevicesCoveredBy between the devices still paired
+	// and those that had already ended.
+	betweenLogoutSteps func()
 	// beforeSyncProvisionInline runs in handleSyncWebhook after the directory
 	// write commits and sync slots / org fence are released, before post-commit
 	// inline provisioning runs (nil in production).
@@ -275,6 +282,13 @@ type Server struct {
 	// through, so an unthrottled mutating route is an instance-wide stall that
 	// one session can drive. See withAuth and accountWriteBurst.
 	accountWriteLimiter *keyedLimiter
+	// keysUnreadMarked is when this process last stored the recipient key alert.
+	keysUnreadMarked atomic.Int64
+	// keyErrorLogAccount and keyErrorLog space the log lines about recipient keys that can't
+	// be read: per account, and per account and address.
+	keyErrorLogAccount, keyErrorLog *keyedLimiter
+	// encryptionReports is how many sends are being counted under report (reportMemberEncryption).
+	encryptionReports atomic.Int32
 	// peopleLimiter meters GET /api/suite/people per account (autocomplete).
 	peopleLimiter *keyedLimiter
 	// kydriveLimiter meters every /api/kydrive route per account.
@@ -655,6 +669,8 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		forwardConfirmLimiter:    newKeyedLimiter(10, 0.5),
 		sesLimiter:               newKeyedLimiter(sesRateBurst, sesRateRefillPerSec),
 		accountWriteLimiter:      newKeyedLimiter(accountWriteBurst, accountWriteRefillPerSec),
+		keyErrorLogAccount:       newKeyedLimiter(5, 5.0/60),
+		keyErrorLog:              newKeyedLimiter(1, 1.0/60),
 		peopleLimiter:            newKeyedLimiter(30, 2),
 		kydriveLimiter:           newKeyedLimiter(kydriveBurst, kydriveRefillPerSec),
 		kymessageLimiter:         newKeyedLimiter(kymessageBurst, kymessageRefillPerSec),
@@ -699,7 +715,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 	s.sesVerifier, _ = config.SESVerifier()
 	s.androidAssetLinks, _ = config.AndroidAssetLinks()
 	s.appleAppSite, _ = config.AppleAppSiteAssociation()
-	s.ssoLifecycle.Purged = s.mailboxPurged
+	s.ssoLifecycle.Purged = s.purgedMailboxes
 	if globalStore != nil {
 		bc, err := config.LoadBackupConfig()
 		if err != nil {
@@ -790,7 +806,8 @@ func (s *Server) routesAuth(mux *http.ServeMux) {
 	mux.HandleFunc("GET /auth/sso/login", withPublicRoute(s.handleSSOLogin))
 	mux.HandleFunc("POST /api/auth/native/oidc/start", withPublicRoute(s.handleNativeOIDCStart))
 	mux.HandleFunc("POST /api/auth/native/oidc/exchange", withPublicRoute(s.handleNativeOIDCExchange))
-	mux.HandleFunc("GET /auth/android/callback", withPublicRoute(s.handleNativeAndroidCallback))
+	mux.HandleFunc("GET /auth/android/callback", withPublicRoute(s.handleNativeCallback("android")))
+	mux.HandleFunc("GET /auth/ios/callback", withPublicRoute(s.handleNativeCallback("ios")))
 	mux.HandleFunc("GET /.well-known/assetlinks.json", withPublicRoute(s.handleAssetLinks))
 	mux.HandleFunc("GET /.well-known/apple-app-site-association", withPublicRoute(s.handleAppleAppSiteAssociation))
 	mux.HandleFunc("POST /api/auth/sso/keyring-binding", s.withNativeSetupAuth(s.handleKeyringBinding, s.withAuth(s.withSameOrigin(s.handleKeyringBinding))))
@@ -841,7 +858,9 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/kymessage", s.withPlatformAdmin(s.handleAdminKyMessage))
 	mux.HandleFunc("GET /api/admin/native-recovery/status", s.withPlatformAdmin(s.handleNativeRecoveryStatus))
 	mux.HandleFunc("POST /api/admin/native-recovery/repair", s.withPlatformAdmin(withActionDigest(s.handleNativeRecoveryRepair)))
-	mux.HandleFunc("POST /api/admin/native-recovery/release", s.withPlatformAdmin(withActionDigest(s.handleNativeRecoveryRelease)))
+	mux.HandleFunc("POST /api/admin/native-recovery/release", s.withPlatformAdmin(withActionDigestLimit(maxNativeRecoveryUploadBytes, s.handleNativeRecoveryRelease)))
+	mux.HandleFunc("POST /api/admin/native-recovery/part", s.withPlatformAdmin(s.handleNativeRecoveryPart))
+	mux.HandleFunc("POST /api/admin/native-recovery/confirm", s.withPlatformAdmin(withActionDigestLimit(maxNativeRecoveryConfirmBytes, s.handleNativeRecoveryConfirm)))
 	mux.HandleFunc("POST /api/admin/native-recovery/challenge", s.withPlatformAdmin(withActionDigest(s.handleNativeRecoveryChallenge)))
 	mux.HandleFunc("POST /api/admin/native-recovery/evidence", s.withPlatformAdmin(withActionDigestLimit(maxNativeRecoveryUploadBytes, s.handleNativeRecoveryEvidence)))
 	mux.HandleFunc("GET /api/admin/mail-domain", s.withPlatformAdmin(s.handleNativeMailDomain))

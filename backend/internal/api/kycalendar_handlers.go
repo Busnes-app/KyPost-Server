@@ -256,9 +256,12 @@ func (s *Server) sendITIP(ctx context.Context, eventID string, body []byte, seal
 	} else if it.Organizer != sender {
 		return refuse(http.StatusConflict, "bad_recipient", "from must be the ORGANIZER")
 	}
-	for _, rcpt := range recipients {
+	for i, rcpt := range recipients {
 		if !slices.Contains(allowed, rcpt) {
 			return refuse(http.StatusConflict, "bad_recipient", "every recipient must be named by the object")
+		}
+		if clean, err := asciiAddress(rcpt); err == nil && s.multiTenant() {
+			recipients[i] = clean // one that can't be converted is refused below as one without a key
 		}
 	}
 	if req.Method == "REPLY" {
@@ -376,6 +379,12 @@ func (s *Server) sendNativeITIPJob(ctx context.Context, feature string, u users.
 	sender := s.nativeOutbound()
 	sendCtx := mailbox.WithLocalSortBudget(ctx)
 	first, sendErr := sender.Send(sendCtx, mailboxID, id, job)
+	if errors.As(sendErr, new(*encryptionRequired)) {
+		return refuse(http.StatusConflict, "encryption_required", "a recipient is on this server, so this can't go to them as readable mail; nothing was sent")
+	}
+	if errors.Is(sendErr, errMemberKeys) { // asked before the job is stored
+		return errUnavailable
+	}
 	if first.Queued {
 		f := refuse(http.StatusAccepted, "queued", "queued until outside sending capacity is available; delivery will retry automatically")
 		f.keep = true

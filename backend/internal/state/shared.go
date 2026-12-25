@@ -91,6 +91,7 @@ func (s *Store) row(q string, args []any, dest ...any) error {
 type metaRW interface {
 	get(key string) (string, error)
 	set(key, value string) error
+	now() (ms int64, err error) // the database's clock
 }
 
 type sqlMeta struct {
@@ -102,6 +103,10 @@ type sqlMeta struct {
 
 func (m sqlMeta) get(key string) (string, error) { return metaString(m.q, key) }
 func (m sqlMeta) set(key, value string) error    { return setMeta(m.q, key, value) }
+func (m sqlMeta) now() (ms int64, err error) {
+	err = m.q.QueryRow(`SELECT ` + nowMillis()).Scan(&ms)
+	return ms, err
+}
 
 // scopeColumns are the meta keys spec §2.3 makes columns of the scope row
 // (pull_seq, a counter, is used directly); every other key is a scope_meta row.
@@ -145,6 +150,11 @@ func (m pgMeta) set(key, value string) error {
 	_, err := m.tx.Exec(m.ctx, `INSERT INTO kypost_user_state.scope_meta (org_id, scope_id, key, value) VALUES ($1, $2, $3, $4)
  ON CONFLICT (org_id, scope_id, key) DO UPDATE SET value = excluded.value`, m.s.org(), m.s.sid(), key, value)
 	return err
+}
+
+func (m pgMeta) now() (ms int64, err error) {
+	err = m.tx.QueryRow(m.ctx, `SELECT `+nowMillis()).Scan(&ms)
+	return ms, err
 }
 
 // metaTx runs fn over this store's meta: reads as single statements, writes
@@ -564,7 +574,7 @@ func (s *Store) upsertSubscriptionShared(sub NotificationSubscription) error {
  user_agent = excluded.user_agent, updated_at = excluded.updated_at, sso_issuer = excluded.sso_issuer,
  sso_client_id = excluded.sso_client_id, sso_subject = excluded.sso_subject, sso_sid = excluded.sso_sid,
  sso_issued_at = excluded.sso_issued_at, session_mark = excluded.session_mark`,
-			s.org(), s.sid(), sub.Endpoint, sealed, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq,
+			s.org(), s.sid(), sub.Endpoint, sealed, sub.P256DH, "", sub.UpdatedAt, seq,
 			sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject, sub.SSOSID, sub.SSOIssuedAt, sub.SessionMark)
 		return err
 	})

@@ -67,6 +67,9 @@ var Shared = map[string]func(string) string{
 	// record merges this key automatically (Diff skips names absent from stored and
 	// CheckConfig merges them), so no accept-replica-config step is needed at default 64.
 	"KYPOST_DATABASE_MAX_SCHEMAS_PER_CONN": number("64"),
+	// on rewrites stored mail, and whichever replica is elected does it: compared even when
+	// unset, as off, so one replica can't have it on alone. An older record merges it.
+	"KYPOST_SEAL_STORED_COPIES": storedCopies,
 }
 
 // MultiShared are shared settings only multi mode sets (KY_CELLS, the cells this deployment
@@ -79,7 +82,8 @@ var MultiShared = map[string]func(string) string{"KY_CELLS": list, "KYPOST_ORG_B
 	// install. Joining only when set leaves every existing record unchanged.
 	"KYPOST_SES_SNS_TOPIC_ARN": trim, "KYPOST_SES_CONFIGURATION_SET": trim, "KYPOST_SEND_MESSAGES_PER_HOUR": trim, "KYPOST_SEND_RECIPIENTS_PER_DAY": trim,
 	config.ExternalCellRecipientsPerDay.Key: trim, "KYPOST_DIRECT_REPORTERS": trim, tenancy.FeedbackDKIMSelectorEnv: trim,
-	config.AndroidAssetLinksEnv: trim, config.AppleAppIDEnv: trim,
+	config.InternalEncryptionEnv: trim,
+	config.AndroidAssetLinksEnv:  trim, config.AppleAppIDEnv: trim,
 	// Each replica meters SSO starts in its own memory; its default compares as unset, so
 	// the Compose default leaves every existing record unchanged.
 	"KYPOST_SSO_START_PER_MINUTE": unlessDefault(strconv.Itoa(config.DefaultSSOStartPerMinute))}
@@ -134,6 +138,13 @@ var PerHost = []string{
 func trim(v string) string { return strings.TrimSpace(v) }
 
 func lower(v string) string { return strings.ToLower(strings.TrimSpace(v)) }
+
+func storedCopies(v string) string {
+	if v = lower(v); v == "" {
+		return config.StoredCopiesOff
+	}
+	return v
+}
 
 // number compares a numeric setting as its parsed value, unset as its default.
 func number(def string) func(string) string {
@@ -209,6 +220,11 @@ func Fingerprint(totpKeyPath string, getenv func(string) string, keys map[string
 		// therefore never a rolling change either.
 		if name == "SERVER_BASE_URL" && phoneSignIn(getenv) {
 			v += " native_signin"
+		}
+		// The same for the hosted send rule while it is enforced: a replica from before it would
+		// send what the others refuse. Counting alone (report) stays a rolling update.
+		if name == "SERVER_BASE_URL" && getenv("KYPOST_TENANCY") == config.TenancyMulti && trim(getenv(config.InternalEncryptionEnv)) == config.EncryptionEnforce {
+			v += " internal_encryption"
 		}
 		out[name] = sum(name, v)
 	}
@@ -309,7 +325,7 @@ func mismatch(fields []string) error {
 	}
 	hint := ""
 	if slices.Contains(fields, "SERVER_BASE_URL") {
-		hint = " (SERVER_BASE_URL also records whether phone sign-in is on, by " + config.AndroidAssetLinksEnv + " or " + config.AppleAppIDEnv + ")"
+		hint = " (SERVER_BASE_URL also records whether phone sign-in is on, by " + config.AndroidAssetLinksEnv + " or " + config.AppleAppIDEnv + ", and whether " + config.InternalEncryptionEnv + " is " + config.EncryptionEnforce + ")"
 	}
 	return fmt.Errorf("%w: %s%s. Make them equal on every replica, or after a deliberate change stop every replica and run kypost-server accept-replica-config", ErrConfigMismatch, strings.Join(fields, ", "), hint)
 }

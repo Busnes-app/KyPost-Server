@@ -167,6 +167,19 @@ func (s *LifecycleStore) RecordNativeRecoveryRepairIntentHeld(ctx context.Contex
 	return s.persistLifecycle(f)
 }
 
+// NativeRecoveryExpiryHeld is when the accepted evidence stops counting. Caller holds the fences
+// of NativeRecoveryRepairPlanHeld.
+func (s *LifecycleStore) NativeRecoveryExpiryHeld() (time.Time, error) {
+	f, err := s.load()
+	if err != nil {
+		return time.Time{}, err
+	}
+	if f.RecoveryReceipt == nil {
+		return time.Time{}, ErrNativeRecovery
+	}
+	return minRecoveryExpiry(f.RecoveryReceipt), nil
+}
+
 func minRecoveryExpiry(r *nativeRecoveryReceipt) time.Time {
 	if r.Challenge.ExpiresAt.Before(r.ExpiresAt) {
 		return r.Challenge.ExpiresAt

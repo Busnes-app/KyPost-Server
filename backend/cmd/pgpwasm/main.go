@@ -186,7 +186,8 @@ func main() {
 			}
 			return map[string]any{"fingerprint": info.Fingerprint, "version": info.Version, "isPrivate": info.IsPrivate,
 				"locked": info.Locked, "count": info.Count, "expires": info.Expires, "publicKey": toJS(info.PublicKey), "packets": packetList(info.Packets),
-				"keyIDs": anyList(info.KeyIDs), "fingerprints": anyList(info.Fingerprints), "algorithms": algos, "encryptionAlgorithm": info.EncryptionAlgorithm}, nil
+				"keyIDs": anyList(info.KeyIDs), "fingerprints": anyList(info.Fingerprints), "algorithms": algos, "encryptionAlgorithm": info.EncryptionAlgorithm,
+				"encryptionKey": info.EncryptionKey, "revoked": anyList(info.Revoked)}, nil
 		}),
 		"encrypt": op(func(req js.Value) (map[string]any, error) {
 			data, signer := bytesOf(req.Get("data")), bytesOf(req.Get("signingKey"))

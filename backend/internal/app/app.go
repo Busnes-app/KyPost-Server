@@ -120,6 +120,9 @@ func Run(args []string) (err error) {
 		if len(args) > 1 && args[1] == "quarantine" {
 			return runReceivingQuarantine(args[2:], os.Stdout)
 		}
+		if len(args) > 1 && args[1] == "original" {
+			return runReceivingOriginal(args[2:], os.Stdout)
+		}
 		if len(args) > 1 && args[1] == "blocks" {
 			return runReceivingBlocks(args[2:], os.Stdout)
 		}
@@ -255,6 +258,10 @@ func Run(args []string) (err error) {
 	if _, err := config.SSOStartPerMinute(); err != nil {
 		return err
 	}
+	storedCopies, err := config.StoredCopies()
+	if err != nil {
+		return err
+	}
 	// The quota is native-only configuration: a bad value never stops IMAP.
 	if nativeMail {
 		quota, err := config.MailboxQuotaBytes()
@@ -329,6 +336,9 @@ func Run(args []string) (err error) {
 	var cells []string
 	var objects *vol.Object
 	if tenancyMode == config.TenancyMulti {
+		if mode, _ := config.InternalEncryption(); mode != config.EncryptionEnforce {
+			logger.Warn("member encryption is only counted, not enforced", "mode", mode)
+		}
 		cells, err = config.Cells(os.Getenv("KY_CELLS"))
 		if err != nil {
 			return err
@@ -379,6 +389,7 @@ func Run(args []string) (err error) {
 		feedbackSigner:    feedbackSigner,
 		nativeReceiving:   nativeReceiving,
 		aiSortingOffCause: aiSortingOffCause,
+		storedCopies:      storedCopies,
 		kycal:             kycal,
 		sealedKeys:        sealedKeys,
 		kydrive:           drive,
@@ -414,6 +425,10 @@ func Run(args []string) (err error) {
 	// lets tests drive shutdown without signalling the whole process.
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
+	defer dbbackend.EndLimits()
+	if err := dbbackend.LimitSessions(ctx); err != nil {
+		return err
+	}
 	ctx, ended := guard.watch(ctx, store)
 	go kycal.Run(ctx, kyIdentityDirectory(configDir), logger)
 	if *mode != "daemon" {
@@ -444,6 +459,7 @@ type runDeps struct {
 	nativeMail        bool
 	nativeReceiving   bool
 	aiSortingOffCause string // config.AISortingOff: "" while AI sorting is on
+	storedCopies      string // config.StoredCopies
 	kycal             *kycalendar.Client
 	sealedKeys        *kycalendar.SealedKeys
 	kydrive           *kydrive.Client
@@ -459,10 +475,14 @@ type runDeps struct {
 	health            *health.Service
 	wkdStore          *wkdpublish.Store
 	tenancy           *sql.DB
-	staffOrg          string
-	cells             []string
-	objects           *vol.Object // MH11 message bodies; nil in single mode
-	localSorter       *processor.Poller
+	// sealed is the hosted send rule for a delivery about to leave the outbox (api DeliverySealed).
+	sealed func(context.Context, mailbox.OutboundDelivery) (bool, error)
+	// localReplies takes mail between people on a hosted server for an out-of-office reply.
+	localReplies func(sso.LocalArrival)
+	staffOrg     string
+	cells        []string
+	objects      *vol.Object // MH11 message bodies; nil in single mode
+	localSorter  *processor.Poller
 }
 
 // defaultEmbedModelDir is where the Dockerfile installs potion-base-8M,
@@ -579,6 +599,10 @@ func runDaemon(ctx context.Context, d runDeps) error {
 	}
 	defer stopLocalSorter()
 	d.localSorter = localSorter
+	replies, stopReplies := localReplies(ctx, d, localSorter)
+	defer stopReplies() // after everything below that delivers mail, before the stores close
+	d.localReplies = replies
+	d.sealed = sendRule(d)
 	waitMail := electMailRuntime(ctx, d)
 	waitDaemon := elect(ctx, d, worker.RoleDaemon, func(owned context.Context) {
 		if err := runDaemonRole(owned, d, &backups); err != nil {
@@ -622,8 +646,10 @@ func runDaemonRole(owned context.Context, d runDeps, backups *sync.WaitGroup) er
 		poller.SetOnConfigUpdated(d.localSorter.UpdateConfig)
 	}
 	poller.SetKyCalendar(d.kycal)
+	poller.SetStoredCopies(d.storedCopies)
 	if d.tenancy != nil {
 		poller.SetOrgGate(&tenancy.Gate{DB: d.tenancy, StaffOrg: d.staffOrg, Cells: d.cells})
+		poller.SetMemberKeys(memberKeys(d))
 	}
 	if d.nativeMail {
 		poller.EnableNativeMail()
@@ -699,6 +725,7 @@ func startBackgroundSweepers(ctx context.Context, srv *api.Server, d runDeps) (w
 			srv.StartReportSweeper,
 			srv.StartSealedSendSweeper,
 			srv.StartAgentTokenSweeper,
+			srv.StartKeyLookupSweeper,
 			srv.StartCredentialCleanupSweeper,
 			srv.StartFeedbackSweeper,
 			srv.StartOrgPoller,
@@ -750,6 +777,9 @@ func runServer(ctx context.Context, d runDeps) error {
 		return err
 	}
 	defer stopLocalSorter()
+	replies, stopReplies := localReplies(ctx, d, localSorter)
+	defer stopReplies() // after everything below that delivers mail, before the stores close
+	d.localReplies = replies
 	var onConfigUpdated func(config.Config)
 	if localSorter != nil {
 		onConfigUpdated = localSorter.UpdateConfig
@@ -766,6 +796,7 @@ func runServer(ctx context.Context, d runDeps) error {
 		defer mailbox.SetPoolCheck(nil)
 		defer mailbox.SetPoolCommit(nil)
 	}
+	d.sealed = srv.DeliverySealed
 	if instance != "" {
 		srv.SetReplicaInstance(instance, d.store.InstanceLive)
 	}
@@ -807,6 +838,7 @@ func newAPIServer(d runDeps, onConfigUpdated func(config.Config)) *api.Server {
 	srv.SetKyCalendar(d.kycal)
 	srv.SetFeedbackSigner(d.feedbackSigner)
 	srv.SetSealedKeys(d.sealedKeys)
+	srv.SetLocalReplies(d.localReplies)
 	srv.SetKyDrive(d.kydrive)
 	srv.SetKyMessage(d.kymessage)
 	srv.SetKyPulse(d.kypulse)
@@ -826,6 +858,32 @@ func newAPIServer(d runDeps, onConfigUpdated func(config.Config)) *api.Server {
 		srv.UseObjects(d.objects)
 	}
 	return srv
+}
+
+// sendRule is the hosted send rule for an outbox worker that runs without, or before, the api
+// server.
+func sendRule(d runDeps) func(context.Context, mailbox.OutboundDelivery) (bool, error) {
+	if d.tenancy == nil || !d.nativeMail {
+		return nil
+	}
+	return api.SendRule(d.logger, d.users, d.store, d.tenancy, d.configDir, d.stateDir)
+}
+
+// memberKeys is the hosted key lookup for the replies a poller sends.
+func memberKeys(d runDeps) func(context.Context, string) (string, bool, error) {
+	if d.tenancy == nil {
+		return nil
+	}
+	return api.MemberKeys(d.logger, d.users, d.store, d.tenancy, d.configDir, d.stateDir)
+}
+
+// localReplies starts the out-of-office replies to mail between people on a hosted server.
+// stop ends them, once nothing delivers mail any more.
+func localReplies(ctx context.Context, d runDeps, p *processor.Poller) (take func(sso.LocalArrival), stop func()) {
+	if d.tenancy == nil || !d.nativeMail || p == nil {
+		return nil, func() {}
+	}
+	return p.LocalReplies(ctx, sso.NewNativeDomainStore(d.configDir))
 }
 
 // readinessDrainDelay is how long a PostgreSQL replica keeps serving after /readyz turns 503,
@@ -867,6 +925,7 @@ func runAll(ctx context.Context, d runDeps) error {
 		defer mailbox.SetPoolCommit(nil)
 	}
 	go monitorHealth(ctx, d.logger, d.health, healthCheckInterval, restart)
+	d.sealed = sendRule(d)
 	outboundCtx, cancelOutbound := context.WithCancel(ctx)
 	outboundDone := startNativeOutbound(outboundCtx, d)
 	dkimDone := startDKIMRotation(outboundCtx, d)
@@ -897,6 +956,11 @@ func runAll(ctx context.Context, d runDeps) error {
 	defer mailbox.InstallSorter(poller.SortIncoming)()
 	defer mailbox.InstallLocalSorter(poller.SortLocalIncoming)()
 	poller.SetConfigPath(d.configPath)
+	// ponytail: the outbox worker started above has none, so here a delivery that needed a
+	// second try gets no reply. Hosted servers run as separate processes, where it does.
+	replies, stopReplies := localReplies(ctx, d, poller)
+	defer stopReplies()
+	d.localReplies = replies
 	srv := newAPIServer(d, poller.UpdateConfig)
 	stopComplaints, err := startComplaints(d, srv)
 	if err != nil {
@@ -904,8 +968,10 @@ func runAll(ctx context.Context, d runDeps) error {
 	}
 	defer stopComplaints()
 	poller.SetKyCalendar(d.kycal)
+	poller.SetStoredCopies(d.storedCopies)
 	if d.tenancy != nil {
 		poller.SetOrgGate(&tenancy.Gate{DB: d.tenancy, StaffOrg: d.staffOrg, Cells: d.cells})
+		poller.SetMemberKeys(memberKeys(d))
 		mailbox.SetPoolCheck(srv.StoragePoolCheck)
 		mailbox.SetPoolCommit(srv.StoragePoolCommit)
 	}
@@ -1268,6 +1334,7 @@ func installLocalSorter(d runDeps) (*processor.Poller, func(), error) {
 	}
 	if d.tenancy != nil {
 		p.SetOrgGate(&tenancy.Gate{DB: d.tenancy, StaffOrg: d.staffOrg, Cells: d.cells})
+		p.SetMemberKeys(memberKeys(d))
 	}
 	p.EnableNativeMail()
 	remove := mailbox.InstallLocalSorter(p.SortLocalIncoming)

@@ -32,6 +32,8 @@ var messageRowWriters = map[string]string{
 	"fileOutboundSentShared": "FileOutboundSent on the shared PostgreSQL layout, sealed the same way",
 	"fileCopyNotice":         "the notice about a copy that was given up: recipients and date, never the message, in INBOX only",
 	"fileCopyNoticeShared":   "fileCopyNotice on the shared PostgreSQL layout",
+	"ReturnOutbound":         "a returned message's Drafts copy, sealed before (prepareCopy), and a notice with recipients and date, never the message",
+	"returnOutboundShared":   "ReturnOutbound on the shared PostgreSQL layout",
 	"ReplaceIncoming":        "stores the ciphertext the incoming-encryption job made, in INBOX only",
 	"replaceIncomingShared":  "ReplaceIncoming's PostgreSQL half",
 	"insertMessageShared":    "the PostgreSQL insert helper itself; every caller is listed here",

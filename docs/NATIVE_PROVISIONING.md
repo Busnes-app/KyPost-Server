@@ -477,11 +477,19 @@ recorded as `address_conflict`.
   simply omits it, with no fallback to an earlier route). A deleted address is
   never reissued: the ledger never deletes records, and the administrator
   release and reassign routes answer 409 for any address a user's record
-  holds. Limits: 100 not deleted per user, 20 created in any 24 hours.
+  holds. Limits: 100 not deleted per user, 20 created in any 24 hours. A masked
+  address has no key of its own to look up (`TestMaskedAddressHasNoKeyToLookUp`).
 - **Sending as a masked address**: From and the envelope sender are the masked
   address, the Message-ID domain is its domain, DKIM signs `d=` that domain
   with no `i=`, and no Reply-To, Sender or Autocrypt header names the primary
   (`TestMaskedSendLeaksNoPrimaryAddress`, `TestDKIMSignatureCarriesNoIdentity`).
+  It is never signed with the account's PGP key: the web app turns signing off for
+  it, and `/api/mail/send-pgp` takes from it only encrypted deliveries whose client
+  says `signed: false`, since the server can't look inside. Outside the ciphertext such a
+  delivery may show only `From`, `To`, `Cc`, `Subject`, `Date`, `MIME-Version`,
+  `Content-Type` and the reply headers the server adds, and exactly the two RFC 3156
+  parts with nothing before, between or after them (`outboundscan.OnlyCiphertext`,
+  `TestMaskedSendIsNeverSigned`).
   Out-of-office never answers mail whose delivery receipt names a masked
   address (even when To/Cc names a regular alias), since its reply comes from
   the account address. The web client replies from the address the receipt
