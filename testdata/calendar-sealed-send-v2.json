@@ -177,6 +177,16 @@
     {"name": "only the provider signed it", "method": "REQUEST", "proof": "provider", "from": "bob@example.net", "organizer": "mailto:bob@example.net", "recorded": false},
     {"name": "a cancellation", "method": "CANCEL", "proof": "sender", "from": "bob@example.net", "organizer": "mailto:bob@example.net", "recorded": false}
   ],
+  "cancellations": [
+    {"name": "for this person", "proof": "sender", "from": "bob@example.net", "invited_by": "bob@example.net", "attendees": ["mailto:anna@example.com"], "account": "anna@example.com", "marks": true},
+    {"name": "sender_partly", "proof": "sender_partly", "from": "bob@example.net", "invited_by": "bob@example.net", "attendees": ["mailto:anna@example.com"], "account": "anna@example.com", "marks": true},
+    {"name": "for everybody", "proof": "sender", "from": "bob@example.net", "invited_by": "bob@example.net", "attendees": ["mailto:dora@example.org", "MAILTO:Anna@Example.com"], "account": "anna@example.com", "marks": true},
+    {"name": "for another guest, passed on", "proof": "sender", "from": "bob@example.net", "invited_by": "bob@example.net", "attendees": ["mailto:dora@example.org"], "account": "anna@example.com", "marks": false},
+    {"name": "for nobody", "proof": "sender", "from": "bob@example.net", "invited_by": "bob@example.net", "attendees": [], "account": "anna@example.com", "marks": false},
+    {"name": "only the provider signed it", "proof": "provider", "from": "bob@example.net", "invited_by": "bob@example.net", "attendees": ["mailto:anna@example.com"], "account": "anna@example.com", "marks": false},
+    {"name": "not from whom the invitation came", "proof": "sender", "from": "bob@example.net", "invited_by": "cleo@example.org", "attendees": ["mailto:anna@example.com"], "account": "anna@example.com", "marks": false},
+    {"name": "the invitation is a signed one from Krotri", "proof": "sender", "from": "bob@example.net", "invited_by": "", "attendees": ["mailto:anna@example.com"], "account": "anna@example.com", "marks": false}
+  ],
   "objects": [
     {
       "name": "request",
