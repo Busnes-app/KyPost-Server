@@ -88,6 +88,8 @@ export type RunRulesResult = {
   applied: number;
   failed: number;
   arrivalOnly?: number;
+  /** Messages a rule could not be judged on: encrypted, or unreadable. */
+  unjudged?: number;
 };
 
 export function runRulesNow(mailbox: string): Promise<RunRulesResult> {

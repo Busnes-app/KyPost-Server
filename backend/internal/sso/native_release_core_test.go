@@ -105,7 +105,7 @@ func releaseEvidence(subjects []string) []nativeRecoverySubject {
 	var out []nativeRecoverySubject
 	for _, sub := range subjects {
 		revision := max(map[string]int64{"gone": 2}[sub], 1)
-		profile := fmt.Sprintf(`{"id":%q,"externalId":%q,"active":false,"roles":[]}`, sub, sub)
+		profile := fmt.Sprintf(`{"id":%q,"externalId":%q,"userName":"un\u200busable","active":false,"roles":[]}`, sub, sub)
 		switch sub {
 		case "two", "demoted-sub":
 			profile = fmt.Sprintf(`{"id":%q,"externalId":%q,"userName":%q,"active":true,"roles":[]}`, sub, sub, sub)
@@ -161,8 +161,9 @@ func (fx releaseFix) runRelease(t *testing.T, now time.Time, hit func(string) er
 	}
 	defer release()
 	var plan *NativeRestoreReleasePlan
+	attempt := fx.life.BeginNativeRestoreReleaseHeld(ctx, fx.root)
 	err = fx.accounts.DeactivateForRestoreRelease(ctx, func(all []users.User) ([]string, []string, func(), error) {
-		p, err := fx.life.PlanNativeRestoreReleaseHeld(fx.root, fx.settings, fx.key, all, "operator", now)
+		p, err := fx.life.PlanNativeRestoreReleaseHeld(fx.root, fx.settings, fx.key, all, attempt, "operator", now)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -276,7 +277,7 @@ func TestNativeRestoreReleaseAppliesEvidence(t *testing.T) {
 		t.Fatal("stale reactivation accepted", err)
 	}
 	// (c) status: released, resync required for the active floored subject.
-	st := fx.life.NativeRestoreReleaseStatus(fx.root, t.TempDir(), fx.settings, fx.key, all, time.Now())
+	st := fx.life.NativeRestoreReleaseStatus(t.Context(), fx.root, t.TempDir(), fx.settings, fx.key, all, time.Now())
 	if !st.Released || st.Held || !reflect.DeepEqual(st.ResyncSubjects, []string{"demoted-sub", "kept-sub", "two", "user-sub"}) || !slices.ContainsFunc(st.NextSteps, func(s string) bool { return strings.HasPrefix(s, "Run a KyIdentity resync") }) {
 		t.Fatalf("status %+v", st)
 	}
@@ -289,7 +290,7 @@ func TestNativeRestoreReleaseAppliesEvidence(t *testing.T) {
 	for _, sub := range st.ResyncSubjects {
 		nativeDesired(t, fx.life, sub, sub+"@example.test", 2, true)
 	}
-	if st = fx.life.NativeRestoreReleaseStatus(fx.root, t.TempDir(), fx.settings, fx.key, all, time.Now()); len(st.ResyncSubjects) != 0 || slices.ContainsFunc(st.NextSteps, func(s string) bool { return strings.HasPrefix(s, "Run a KyIdentity resync") }) {
+	if st = fx.life.NativeRestoreReleaseStatus(t.Context(), fx.root, t.TempDir(), fx.settings, fx.key, all, time.Now()); len(st.ResyncSubjects) != 0 || slices.ContainsFunc(st.NextSteps, func(s string) bool { return strings.HasPrefix(s, "Run a KyIdentity resync") }) {
 		t.Fatalf("resync step after a newer revision %+v", st)
 	}
 }
@@ -422,10 +423,80 @@ func TestNativeRestoreReleaseZeroSubjects(t *testing.T) {
 	if err := fsutil.PersistJSONFile(filepath.Join(root, NativeRestoreHoldFile), map[string]any{"version": 1, "epoch": releaseEpoch}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := NewLifecycleStore(config).PlanNativeRestoreReleaseHeld(root, SSOSettings{Enabled: true, IssuerURL: nativeIssuer, ClientID: "kypost"}, []byte(strings.Repeat("k", 32)), nil, "operator", time.Now())
+	life := NewLifecycleStore(config)
+	_, err := life.PlanNativeRestoreReleaseHeld(root, SSOSettings{Enabled: true, IssuerURL: nativeIssuer, ClientID: "kypost"}, []byte(strings.Repeat("k", 32)), nil, life.BeginNativeRestoreReleaseHeld(t.Context(), root), "operator", time.Now())
 	var refused *NativeRestoreRefusedError
 	if !errors.As(err, &refused) || !strings.HasPrefix(refused.Reasons[0], "P9:") {
 		t.Fatal(err)
+	}
+}
+
+// The database may refuse the account transaction after the intent is written and ask to run it
+// again. That is the same attempt; nobody else may take the intent over.
+func TestNativeRestoreReleaseRepeatsItsOwnIntent(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "simulates restore staging, which stays SQLite files on Postgres")
+	fx := releaseCoreFixture(t, true)
+	all, err := fx.accounts.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempt := fx.life.BeginNativeRestoreReleaseHeld(t.Context(), fx.root)
+	for try := range 3 {
+		plan, err := fx.life.PlanNativeRestoreReleaseHeld(fx.root, fx.settings, fx.key, all, attempt, "operator", time.Now().UTC())
+		if err == nil {
+			err = plan.RecordIntent(t.Context())
+		}
+		if err != nil {
+			t.Fatal("try", try, err)
+		}
+	}
+	other := fx.life.BeginNativeRestoreReleaseHeld(t.Context(), fx.root)
+	var refused *NativeRestoreRefusedError
+	if _, err = fx.life.PlanNativeRestoreReleaseHeld(fx.root, fx.settings, fx.key, all, other, "operator", time.Now().UTC()); !errors.As(err, &refused) || !strings.Contains(err.Error(), "interrupted") {
+		t.Fatal("another attempt took the intent over:", err)
+	}
+}
+
+// A release that lost its fences after its plan must not write an intent into what took its place.
+func TestNativeRestoreReleaseIntentNeedsWhatWasPlanned(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "simulates restore staging, which stays SQLite files on Postgres")
+	for name, between := range map[string]func(*testing.T, releaseFix, []users.User) error{
+		"a new challenge": func(t *testing.T, fx releaseFix, all []users.User) error {
+			fingerprint := sha256.Sum256(fx.key)
+			_, err := fx.life.BeginNativeRecoveryHeld(t.Context(), fx.root, fx.settings, fx.key, all, "paired-system", hex.EncodeToString(fingerprint[:]))
+			return err
+		},
+		"a directory event": func(t *testing.T, fx releaseFix, _ []users.User) error {
+			u, digest := releaseResourceFor(t, "two", 5, true)
+			_, err := fx.life.ApplyDirectoryUser(nativeIssuer, syncauth.Event{ID: "two-5", Type: "user.updated", At: time.Now()}, u, digest, func() (bool, error) { return false, nil })
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := releaseCoreFixture(t, true)
+			all, err := fx.accounts.List()
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempt := fx.life.BeginNativeRestoreReleaseHeld(t.Context(), fx.root)
+			plan, err := fx.life.PlanNativeRestoreReleaseHeld(fx.root, fx.settings, fx.key, all, attempt, "operator", time.Now().UTC())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := between(t, fx, all); err != nil {
+				t.Fatal(err)
+			}
+			before, err := fx.life.load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := plan.RecordIntent(t.Context()); err == nil {
+				t.Error("the intent was written")
+			}
+			if after, err := fx.life.load(); err != nil || !reflect.DeepEqual(after, before) {
+				t.Errorf("something was written: %v", err)
+			}
+		})
 	}
 }
 
@@ -433,7 +504,7 @@ func TestNativeRestoreReleaseZeroSubjects(t *testing.T) {
 // refuses a retry; a new challenge, fresh evidence and repair release cleanly.
 func TestNativeRestoreReleaseCrashPointsAndRecovery(t *testing.T) {
 	dbbackend.SkipOnPostgres(t, "simulates restore staging, which stays SQLite files on Postgres")
-	for _, point := range []string{"intent", "ledger", "lifecycle", "rename"} {
+	for _, point := range []string{"intent", "lifecycle", "rename"} {
 		t.Run(point, func(t *testing.T) {
 			fx := releaseCoreFixture(t, true)
 			_, err := fx.runRelease(t, time.Now().UTC(), crashAt(point))

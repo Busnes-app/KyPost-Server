@@ -1185,6 +1185,12 @@ func (s *Server) revokeNativeRecoveryCredentials(ctx context.Context, all []user
 	errs := []error{s.revokeSharedCredentials(ctx, ids, "")}
 	step()
 	for _, u := range all {
+		// A restore is not the person's doing: whoever keeps their access, or is only paused,
+		// signs in again on their phone, and it erases nothing.
+		why := accessReturning
+		if !u.Active {
+			why = accessEnded
+		}
 		if err := ctx.Err(); err != nil {
 			errs = append(errs, err)
 			break
@@ -1193,9 +1199,9 @@ func (s *Server) revokeNativeRecoveryCredentials(ctx context.Context, all []user
 			errs = append(errs, sso.ErrNativeRecovery)
 			break
 		}
-		if s.ssoLifecycle.ValidateNativeUserOwnership(s.stateDir, u) != nil {
+		if (u.NativeMailboxIssuer != "" || u.NativeMailboxSource != "") && s.ssoLifecycle.ValidateNativeUserOwnership(s.stateDir, u) != nil {
 			errs = append(errs, sso.ErrNativeRecovery)
-		} else if err := s.revokeUserCredentialsHeld(ctx, u, "", true, endingOf(u), true, nil, nil); err != nil {
+		} else if err := s.revokeUserCredentialsHeld(ctx, u, "", true, why, true, nil, nil); err != nil {
 			errs = append(errs, err)
 		}
 		step()
@@ -1248,7 +1254,8 @@ const (
 	// is revoked; a QR-paired one gets a plain 401, on which no app erases.
 	credentialsChanged
 	// What an earlier deactivation left behind, cleared because the person gets their access
-	// back: nothing may make their app erase now. A signed-in device signs in again.
+	// back, or what a restore brought back: nothing may make their app erase now. A signed-in
+	// device signs in again.
 	accessReturning
 )
 
