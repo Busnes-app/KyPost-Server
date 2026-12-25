@@ -510,7 +510,13 @@ func TestRecoveryRunErasureOlderThanTheEvidence(t *testing.T) {
 		t.Fatalf("the repair wrote %+v %v", d, err)
 	}
 	id := c.user("member-a2").ID
-	directoryStatus(t, postDirectory(t, c.srv, testSyncKey, "user.erased", "ev-erased-late", 50, orgUser("member-a2", orgA, false)))
+	erase := func() *httptest.ResponseRecorder {
+		return postDirectory(t, c.srv, testSyncKey, "user.erased", "ev-erased-late", 50, orgUser("member-a2", orgA, false))
+	}
+	// It waits until staff have said who else has access to the person's shared mailbox.
+	c.want(erase(), http.StatusServiceUnavailable, "retry later")
+	c.want(c.staffCall(c.staff, http.MethodPost, "/api/admin/mailboxes/"+c.other.extra+"/members", `{"members":[]}`, orgA), http.StatusOK)
+	directoryStatus(t, erase())
 	if after, _, err := c.srv.ssoLifecycle.Directory(c.kid.issuer, "member-a2"); err != nil || after.Revision != d.Revision || after.Active {
 		t.Fatalf("the older number moved the directory: %+v %v", after, err)
 	}
@@ -1210,7 +1216,14 @@ func TestRecoveryRunEndsAtTheSameNumber(t *testing.T) {
 	if u := c.user("member-b"); u.Active || u.Paused {
 		t.Fatalf("active %v, paused %v", u.Active, u.Paused)
 	}
-	c.want(c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, true, nil)}), 200, `"released":true`)
+	// The run had its resync, and everybody's row is at the number of the evidence: nobody waits.
+	w := c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, true, nil)})
+	c.want(w, 200, `"released":true`)
+	st := c.staffCall(c.staff, http.MethodGet, "/api/admin/native-recovery/status", "", "")
+	c.want(st, 200, `"released":true`)
+	if all := w.Body.String() + st.Body.String(); strings.Contains(strings.ToLower(all), "resync") {
+		t.Error("asks for a second resync: ", all)
+	}
 }
 
 // TestRecoveryReleaseTakesALongStatement: many open updates make a statement longer than most

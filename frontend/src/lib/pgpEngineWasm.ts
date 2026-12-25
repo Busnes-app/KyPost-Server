@@ -1,6 +1,6 @@
 // The gopenpgp WebAssembly engine. scripts/build-pgp-wasm.sh writes the module
 // and its toolchain's wasm_exec.js to .pgp-wasm/; Vite gives both hashed names.
-import { PgpEngineLoadError, type KeyInfo, type PgpEngine, type SignatureCheck } from "./pgpEngine";
+import { NoMessageKeyError, PgpEngineLoadError, type KeyInfo, type PgpEngine, type SignatureCheck } from "./pgpEngine";
 import { fetchPinned } from "./wasmPin";
 
 type Result = { error?: string } & Record<string, unknown>;
@@ -45,6 +45,7 @@ const bytes = (s: string) => enc.encode(s);
 
 async function call(op: string, req: Record<string, unknown>): Promise<Result> {
   const out = (await loadBridge())[op](req);
+  if (out.error === "no key for this message") throw new NoMessageKeyError();
   if (out.error) throw new Error(out.error);
   return out;
 }

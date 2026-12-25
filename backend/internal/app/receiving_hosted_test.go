@@ -14,6 +14,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -39,6 +40,59 @@ func bindExit(r *receivingRuntime, id, recipient, source string) int {
 		return 0
 	}
 	return receivingExit(err)
+}
+
+// standingMembers is every mailbox's member list: one member, with the standings of both.
+type standingMembers struct {
+	member    string
+	standings map[string]sso.Standing
+}
+
+func (f standingMembers) Of(context.Context, string) ([]string, error) { return nil, nil }
+func (f standingMembers) Look(_ context.Context, owners map[string]string) (map[string]sso.MailboxMembers, map[string]sso.Standing, error) {
+	out := map[string]sso.MailboxMembers{}
+	for box := range owners {
+		out[box] = sso.MailboxMembers{Accounts: []string{f.member}}
+	}
+	return out, f.standings, nil
+}
+func (f standingMembers) Ready(context.Context, string, string, bool) error            { return nil }
+func (f standingMembers) HandOver(context.Context, string, string, string, bool) error { return nil }
+
+// A shared mailbox whose owner is disabled goes on receiving while a member has access. It
+// answers "later" (exit 12) while all of them are paused, and as an unknown address with nobody.
+func TestHostedBindToAMailboxKeptForItsMembers(t *testing.T) {
+	r, created := importFixture(t, receivingOrgA, receivingOrgA)
+	ctx := context.Background()
+	owner, member := created[0].ID, created[1].ID
+	box, err := r.life.CreateNativeMailbox(ctx, r.stateDir, owner, "team@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.accounts.Deactivate(owner); err != nil {
+		t.Fatal(err)
+	}
+	r.life.Shared = standingMembers{member, map[string]sso.Standing{owner: sso.StandingClosed, member: sso.StandingOpen}}
+	receivingDirectory(t, r, "one", 2, false)
+	for i, tc := range []struct {
+		member sso.Standing
+		code   int
+	}{{sso.StandingOpen, 0}, {sso.StandingPaused, 12}, {sso.StandingOpen, 0}, {sso.StandingClosed, 3}} {
+		r.life.Shared = standingMembers{member, map[string]sso.Standing{owner: sso.StandingClosed, member: tc.member}}
+		held, release, err := r.life.LockDirectoryContext(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = r.life.PassMailboxesOnHeld(held, box.ID)
+		release()
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = r.bind(ctx, fmt.Sprint("kept", i), tlsSender, "team@example.test")
+		if (err == nil) != (tc.code == 0) || err != nil && receivingExit(err) != tc.code {
+			t.Fatalf("bind %d with the member's standing %d: %v, want exit %d", i, tc.member, err, tc.code)
+		}
+	}
 }
 
 // A suspended, disabled or uncached org answers 451 4.2.1 (exit 12); deletion_scheduled

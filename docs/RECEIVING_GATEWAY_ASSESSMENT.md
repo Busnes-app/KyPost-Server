@@ -17,20 +17,21 @@ Maddy includes [GPLv3 license text](https://github.com/foxcpp/maddy/blob/v0.9.5/
 
 ## Pinned executable and runnable check
 
-Source tag `v0.9.5` resolves to commit `58e8a11423e140ad37063ce8dfc446de4c1591ed` ([upstream commit](https://github.com/foxcpp/maddy/commit/58e8a11423e140ad37063ce8dfc446de4c1591ed)). The qualification uses the upstream **x86_64 Linux musl** artifact:
+Source tag `v0.9.8` resolves to commit `7dce54f161a6048c53399dc34cc1825242ef58b3` ([upstream commit](https://github.com/foxcpp/maddy/commit/7dce54f161a6048c53399dc34cc1825242ef58b3)). The qualification uses the upstream **x86_64 Linux musl** artifact:
 
-- Archive SHA-256: `665cb3ffc43dcad0b904bb2792f31cd1025e484b0bacaf4ece06e2bd0091d5e2`.
-- Extracted binary SHA-256: `6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db`.
+- Archive SHA-256: `71774e8cf8cd205cb6887c2cfb82933aaf4ab9201da4db62c58f530df179e28c`.
+- Extracted binary SHA-256: `c4f9fe43caac9f193679f97f8763337ea17cb02748dba0ef22d955ebb9c3a242`.
+- Previously qualified self-hosted transitional binary (`v0.9.5`, archive `665cb3ffc43dcad0b904bb2792f31cd1025e484b0bacaf4ece06e2bd0091d5e2`): `6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db`.
 - Hashes were measured from the downloaded release. The check refuses other binary bytes. The upstream asset signature was not independently verified here; production packaging needs provenance verification as well as a content pin.
 
 Run from the repository root on x86_64 Linux with Python 3 and `tar`/`zstd`:
 
 ```bash
 gateway_check_dir=$(mktemp -d)
-curl -fL https://github.com/foxcpp/maddy/releases/download/v0.9.5/maddy-0.9.5-x86_64-linux-musl.tar.zst -o "$gateway_check_dir/maddy.tar.zst"
-echo '665cb3ffc43dcad0b904bb2792f31cd1025e484b0bacaf4ece06e2bd0091d5e2  '"$gateway_check_dir/maddy.tar.zst" | sha256sum -c -
+curl -fL https://github.com/foxcpp/maddy/releases/download/v0.9.8/maddy-0.9.8-x86_64-linux-musl.tar.zst -o "$gateway_check_dir/maddy.tar.zst"
+echo '71774e8cf8cd205cb6887c2cfb82933aaf4ab9201da4db62c58f530df179e28c  '"$gateway_check_dir/maddy.tar.zst" | sha256sum -c -
 tar --zstd -xf "$gateway_check_dir/maddy.tar.zst" -C "$gateway_check_dir"
-python3 scripts/check-receiving-gateway.py "$gateway_check_dir/maddy-0.9.5-x86_64-linux-musl/maddy"
+python3 scripts/check-receiving-gateway.py "$gateway_check_dir/maddy-0.9.8-x86_64-linux-musl/maddy"
 rm -rf "$gateway_check_dir"
 ```
 

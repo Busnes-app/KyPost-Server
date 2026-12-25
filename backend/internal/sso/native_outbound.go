@@ -80,8 +80,11 @@ type NativeOutbound struct {
 	CheckEncryption func(context.Context, mailbox.OutboundJob) error
 	// Sealed asks the same rule again before each attempt at a stored delivery: the message
 	// may have waited since before the rule applied, or a key was replaced since. An error
-	// holds the delivery. Nil holds what ServerWritten doesn't except of an org-bound owner.
+	// holds the delivery. Nil holds every delivery of an org-bound owner.
 	Sealed func(context.Context, mailbox.OutboundDelivery) (bool, error)
+	// Arrived, if set, is told of each new message to somebody who is away, after it is stored
+	// and every lock is released. It must not wait.
+	Arrived func(LocalArrival)
 	// LocalBlocked optionally overrides the default receiving-store sender-block
 	// lookup for same-cell native-to-native local delivery.
 	LocalBlocked func(ctx context.Context, recipient NativeAssignment, orgID, from string, raw []byte) (bool, error)
@@ -316,6 +319,9 @@ func (s NativeOutbound) withJobAuthority(ctx context.Context, u users.User, a Na
 	}
 	wantIndependent := (!pureLocal && relay.Mode == "direct") || (hasLocal && len(job.Deliveries) > 1)
 	if job.Independent != wantIndependent || job.RelayGeneration != wantGen || job.DirectoryRevision != d.Revision {
+		return ErrNativeOutboundStale
+	}
+	if queuedByAnother(job, u, a) {
 		return ErrNativeOutboundStale
 	}
 	if err := SenderAuthorityCurrent(u, job); err != nil {
@@ -664,7 +670,7 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 	// Read before the fences below, since it takes its own; it counts only once they let the
 	// delivery go. A held, paused or stale job is theirs to decide.
 	var unsealed error
-	if s.Sealed != nil && !stored.ServerWritten() {
+	if s.Sealed != nil {
 		sealed, err := s.Sealed(ctx, stored.Deliveries[sequence])
 		noteKeys(mailboxID, id, sequence, err != nil, s.now())
 		if err != nil {
@@ -696,7 +702,7 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 		if !job.Independent && sequence > 0 && (len(statuses) == 0 || statuses[0].State != "accepted") {
 			return mailbox.ErrOutbound
 		}
-		if u.Paused || u.OrgID != "" && (s.Orgs == nil || s.Orgs.Serve(ctx, u.OrgID) != nil || s.Sealed == nil && !job.ServerWritten()) {
+		if u.Paused || u.OrgID != "" && (s.Orgs == nil || s.Orgs.Serve(ctx, u.OrgID) != nil || s.Sealed == nil) {
 			return ErrNativeOutboundHeld
 		}
 		if sequence < 0 || sequence >= len(job.Deliveries) {
@@ -950,7 +956,7 @@ func (s NativeOutbound) openStorage(mailboxID string) (*mailbox.Store, []byte, e
 		return nil, nil, ErrNativeProvisioning
 	}
 	u, err := s.Accounts.Get(a.UserID())
-	if err != nil || u.NativeMailboxIssuer != a.Owner.Issuer || u.SSOSub != a.Owner.Subject || u.NativeMailboxSource == "" {
+	if err != nil || u.NativeMailboxIssuer != a.Owner.Issuer || !a.extra && u.SSOSub != a.Owner.Subject || u.NativeMailboxSource == "" {
 		return nil, nil, ErrNativeProvisioning
 	}
 	if err := life.ValidateNativeUserStorage(s.StateRoot, u); err != nil {
@@ -1072,10 +1078,14 @@ func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id str
 		if (status.State != "queued" && status.State != "retryable") || status.NextAttempt > time.Now().Unix() {
 			continue
 		}
+		if job.AutoReply && job.ExpiresAt != 0 && job.ExpiresAt <= s.now().Unix() {
+			refused[status.Sequence] = returnedUnsealed // too late to be of use
+			continue
+		}
 		result, submitErr := s.Submit(recoverCtx, mailboxID, id, status.Sequence)
 		unread := errors.Is(submitErr, errNativeOutboundKeys)
 		overdue := unread && s.keysOverdue(ctx, mailboxID, id, status.Sequence)
-		if errors.Is(submitErr, ErrNativeOutboundUnsealed) || overdue {
+		if errors.Is(submitErr, ErrNativeOutboundUnsealed) || overdue || job.AutoReply && errors.Is(submitErr, ErrNativeOutboundStale) {
 			refused[status.Sequence] = returnedUnsealed
 			if overdue {
 				refused[status.Sequence] = returnedUnread

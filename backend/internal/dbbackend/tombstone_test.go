@@ -4,10 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
@@ -176,6 +179,9 @@ func TestDirectoryTombstoneRollsBackDropsAndRetries(t *testing.T) {
 	}
 }
 
+// The order of writers and a purge, and a purge cancelled while it waits, at each isolation level.
+// Whether its queued writer gets a connection that wrote before is chance;
+// TestQueuedWriterOnAUsedConnectionIsRefused covers both kinds every time.
 func TestDirectoryTombstoneOrdersWritersAndCancellation(t *testing.T) {
 	for _, level := range []sql.IsolationLevel{sql.LevelDefault, sql.LevelRepeatableRead, sql.LevelSerializable} {
 		t.Run(level.String(), func(t *testing.T) { testTombstoneWriterOrder(t, level) })
@@ -294,6 +300,110 @@ func testTombstoneWriterOrder(t *testing.T, isolation sql.IsolationLevel) {
 	}
 	if held, err := DirectoryTombstoned(ctx, dir); err != nil || !held {
 		t.Fatal("ordered purge marker missing", held, err)
+	}
+}
+
+// A writer that waited while its schema was dropped is refused, also on a connection that wrote
+// there before and so has everything about the schema cached.
+func TestQueuedWriterOnAUsedConnectionIsRefused(t *testing.T) {
+	for name, scoped := range map[string]bool{"whole store": false, "scoped": true} {
+		for _, used := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, used=%v", name, used), func(t *testing.T) {
+				FreshDatabaseForTest(t)
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				dir := t.TempDir()
+				path := filepath.Join(dir, "state.db")
+				db, err := Open(path, tombstoneTestOptions)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				schema, _, err := SchemaName(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg, err := pgxpool.ParseConfig(current().url)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.MaxConns = 2 // one transaction slot, one connection at a time
+				pool, err := pgxpool.NewWithConfig(ctx, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer pool.Close()
+				writer := sql.OpenDB(pgdialect.NewConnector(pool, false, schema))
+				defer writer.Close()
+				wctx := ctx
+				if scoped {
+					wctx = pgdialect.ScopedWrite(ctx, pgdialect.UserStateWrite.Key("u"))
+				}
+				if used {
+					if _, err := writer.ExecContext(wctx, `INSERT INTO retained VALUES(1,'before')`); err != nil {
+						t.Fatal(err)
+					}
+				}
+				holder, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer holder.Rollback()
+				key, _ := pgdialect.LockKeys(schema + ",public")
+				waitFor := func(n int) {
+					t.Helper()
+					for waiting := 0; waiting < n; time.Sleep(time.Millisecond) {
+						if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted AND classid::bigint=$1 AND objid::bigint=$2 AND objsubid=1`, int64(uint64(key)>>32), int64(uint64(key)&0xffffffff)).Scan(&waiting); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				purged, wrote := make(chan error, 1), make(chan error, 1)
+				go func() { purged <- TombstoneDir(ctx, dir) }()
+				waitFor(1)
+				go func() {
+					_, err := writer.ExecContext(wctx, `CREATE TABLE must_not_reappear(id BIGINT PRIMARY KEY)`)
+					wrote <- err
+				}()
+				waitFor(2)
+				if err := holder.Commit(); err != nil {
+					t.Fatal(err)
+				}
+				if err := <-purged; err != nil {
+					t.Fatal(err)
+				}
+				if err := <-wrote; !errors.Is(err, pgdialect.ErrSchemaGone) {
+					t.Fatalf("the queued writer was not refused: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// Even a connection whose check was missed cannot create a table outside its store.
+func TestNoTableOutsideAStoresSchema(t *testing.T) {
+	FreshDatabaseForTest(t)
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "state.db")
+	db, err := Open(path, tombstoneTestOptions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	schema, _, err := SchemaName(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`DROP SCHEMA ` + QuoteIdent(schema) + ` CASCADE`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`CREATE TABLE must_not_reappear(id BIGINT PRIMARY KEY)`); err == nil {
+		t.Fatal("a table was created outside the store's schema")
 	}
 }
 

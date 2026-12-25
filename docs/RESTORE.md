@@ -397,7 +397,7 @@ needs every provisioned key in `SECRET_DIR`. A hosted build has no `restore`
 command; use the API, and [this procedure](OPERATIONS.md#after-restoring-a-hosted-database)
 after its database was restored. Reads are not
 fenced and can mix two moments, so status is advisory; the release re-checks
-under its locks. Status shows reasons, never evidence, digests or nonces. `held:false` with `released:true` means a release completed: `resyncSubjects` lists active subjects still at their release floor, and `nextSteps` names the KyIdentity resync they need. `held:false` and `released:false` means there is nothing to release. Otherwise each
+under its locks. Status shows reasons, never evidence, digests or nonces. `held:false` with `released:true` means a release completed: `resyncSubjects` lists active subjects whose directory row is older than the evidence, and `nextSteps` names the KyIdentity resync they need. `held:false` and `released:false` means there is nothing to release. Otherwise each
 precondition of docs/NATIVE_RESTORE_RELEASE.md (#331) has `ok` and `reasons`:
 
 - `P1` stored evidence verifies and repair completed within its evidence window
@@ -487,6 +487,10 @@ After a restore KyIdentity usually shows this server's connection as `failing`. 
 all the same: it uses evidence version 2. Version 1, for self-hosted servers with up to 256
 people, is refused by KyIdentity until the connection works again.
 
+**Hosted: confirm the members of the shared mailboxes before the release**
+([how](OPERATIONS.md#access-that-the-report-lists)). The mailbox of an owner who was deleted since
+the backup passes only to somebody on a confirmed list, before or after the repair.
+
 1. **Challenge.** `POST /api/admin/native-recovery/challenge` with `{systemId, keyFingerprint}`,
    self-hosted also `authSecret`: the ID of this server's connection at KyIdentity, and the
    [fingerprint of the pairing secret](NATIVE_RESTORE_AUTHORITY.md#protected-consumer-procedure).
@@ -540,7 +544,8 @@ KyPost does with each person what KyIdentity signed:
 
 **Phones after a restore.** The phones of everybody with a mailbox on this server have to sign in or be
 paired again: the restore removes them. It keeps a note of each for 100 days: the phone's ID, the hash
-of its secret, the account and the day. A note lets nobody in. It only lets the server answer that phone:
+of its secret, the account, the KyIdentity sign-in it belonged to with the time of that, and the day.
+A note lets nobody in. It only lets the server answer that phone:
 
 | When | What the phone hears |
 | --- | --- |

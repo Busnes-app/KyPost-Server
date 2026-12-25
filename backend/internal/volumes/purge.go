@@ -46,9 +46,11 @@ func notifyOwnersPurged(owners []string) {
 	}
 }
 
-// PurgeDocuments removes only the snapshot owners' documents. Account deletion moves
-// before this operation when MH3 supplies the accounts-row guard.
-func PurgeDocuments(ctx context.Context, stateDir string, owners []string) error {
+// PurgeDocuments removes only the snapshot owners' documents. A mailbox's must be the
+// snapshot's too: one that has passed to somebody else keeps its documents whoever they name,
+// and the purge's final check finds them. Account deletion moves before this operation when
+// MH3 supplies the accounts-row guard.
+func PurgeDocuments(ctx context.Context, stateDir string, owners, mailboxes []string) error {
 	db, err := Open(stateDir, false)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -64,8 +66,13 @@ func PurgeDocuments(ctx context.Context, stateDir string, owners []string) error
 	// Rollback is cleanup on early return; after Commit it reports ErrTxDone.
 	defer func() { _ = tx.Rollback() }()
 	for _, own := range owners {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM documents WHERE owner = ?`, own); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM documents WHERE owner = ? AND NOT (path >= 'mailboxes/' AND path < 'mailboxes0')`, own); err != nil {
 			return err
+		}
+		for _, box := range mailboxes {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM documents WHERE owner = ? AND path >= ? AND path < ?`, own, "mailboxes/"+box+"/", "mailboxes/"+box+"0"); err != nil {
+				return err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {

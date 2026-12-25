@@ -64,7 +64,7 @@ func (s *Server) handlePGPQRKey(w http.ResponseWriter, r *http.Request) {
 	u, err := s.users.Get(userID)
 	if err == nil {
 		if rerr := s.requireAccountRestoreReleased(u); errors.Is(rerr, sso.ErrNativeRestoreHold) {
-			s.writeRestoreHeld(w, u)
+			http.Error(w, restoringText, http.StatusForbidden)
 			return
 		} else if rerr != nil { // an unreadable marker: the token stays unused
 			writeTryLater(w)
