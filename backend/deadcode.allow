@@ -10,6 +10,7 @@
 # cutover makes reachable.
 
 # Lowers Argon2id cost for test suites; panics outside a test binary.
+github.com/Busnes-app/kypost-server/backend/internal/state.FenceSlotsForTest
 github.com/Busnes-app/kypost-server/backend/internal/users.SetHashParamsForTest
 github.com/Busnes-app/kypost-server/backend/internal/users.HashParams
 

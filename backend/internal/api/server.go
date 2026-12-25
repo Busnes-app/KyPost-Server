@@ -521,10 +521,13 @@ type Server struct {
 
 	// nameChecks tracks sign-in name checks running in the background
 	// (rememberIdentityName, startNameCheck); Shutdown cancels and waits.
-	nameChecks       sync.WaitGroup
-	nameCheckMu      sync.Mutex
-	nameCheckRunning map[string]context.CancelFunc
-	nameCheckClosed  bool
+	nameChecks sync.WaitGroup
+	// beforeIdentityNameLock is a test hook between a sign-in's release of the directory and
+	// its write of the name.
+	beforeIdentityNameLock func()
+	nameCheckMu            sync.Mutex
+	nameCheckRunning       map[string]context.CancelFunc
+	nameCheckClosed        bool
 }
 
 func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Service, usersStore *users.Store, onConfigUpdated func(config.Config), wkdStore *wkdpublish.Store) *Server {

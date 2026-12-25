@@ -291,7 +291,9 @@ func (s *Server) recordPurgedDevices(ctx context.Context, id string) error {
 
 // erasureBegun reports whether the purge of userID or of its organisation was recorded. That
 // record is never withdrawn, and it is there before the purge's first step, on every replica.
-// The caller holds the pairing lock through its device write (recordPurgedDevices).
+// The caller holds a lock through its write that the purge takes after the record and before it
+// removes what is written: the pairing lock for a device (recordPurgedDevices), the settings
+// lock for the settings (PurgeStorage).
 func (s *Server) erasureBegun(ctx context.Context, userID string) (bool, error) {
 	if !s.multiTenant() {
 		return false, nil

@@ -575,6 +575,12 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	signedIn := ""
+	defer func() { // after the directory is released: the later defer runs first
+		if signedIn != "" {
+			s.rememberIdentityName(signedIn, claims.Name, claims.IssuedAt)
+		}
+	}()
 	// Hold the directory lock across directory fence, user resolution, logout fence, and
 	// credential minting so offboarding or logout lands wholly before or wholly after.
 	releaseDir, err := s.ssoLifecycle.LockDirectory()
@@ -795,6 +801,7 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	signedIn = user.ID
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deviceId":            deviceID,
 		"subscriberId":        subscriberID,
