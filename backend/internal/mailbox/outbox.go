@@ -811,8 +811,8 @@ func (s *Store) fileCopyNotice(ctx context.Context, tx *sql.Tx, master []byte, i
 		return ErrOutbound
 	}
 	var message int64
-	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,draft) VALUES('INBOX',?,?,?,?,?,'','',?,0,0) RETURNING id`,
-		raw, hashIncoming(raw), headers.Get("From"), headers.Get("Subject"), headers.Get("To"), at.Format(time.RFC3339)).Scan(&message); err != nil {
+	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,draft,labels) VALUES('INBOX',?,?,?,?,?,'','',?,0,0,?) RETURNING id`,
+		raw, hashIncoming(raw), headers.Get("From"), headers.Get("Subject"), headers.Get("To"), at.Format(time.RFC3339), noticeLabels(0)).Scan(&message); err != nil {
 		return err
 	}
 	if err := change(ctx, tx, message, "INBOX", false); err != nil {
