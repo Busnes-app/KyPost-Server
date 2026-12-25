@@ -430,8 +430,8 @@ func TestHostedRestoreToMailAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wire := mailmsg.Message{From: "member-b@example.test", To: []string{"friend@example.test"}, Subject: "queued", Body: "queued before the backup"}.Build()
-	job := mailbox.OutboundJob{From: "member-b@example.test", NativeSendEpoch: b.NativeSendEpoch, PGPRevision: b.PGPRevision, Deliveries: []mailbox.OutboundDelivery{{Recipients: []string{"friend@example.test"}, Raw: wire}}, Sent: wire}
+	wire := mailmsg.Message{From: "member-b@example.test", To: []string{"friend@outside.test"}, Subject: "queued", Body: "queued before the backup"}.Build()
+	job := mailbox.OutboundJob{From: "member-b@example.test", NativeSendEpoch: b.NativeSendEpoch, PGPRevision: b.PGPRevision, Deliveries: []mailbox.OutboundDelivery{{Recipients: []string{"friend@outside.test"}, Raw: wire}}, Sent: wire}
 	queued := newID(fx)
 	if err := old.nativeOutbound().Queue(ctx, b.ID, queued, job); err != nil {
 		t.Fatal(err)
@@ -662,7 +662,11 @@ func TestHostedRestoreToMailAgain(t *testing.T) {
 	if w := as(http.MethodGet, "/api/inbox?mailbox=INBOX", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "received after the restore") {
 		t.Fatal("inbox", w.Code, w.Body)
 	}
-	if w := as(http.MethodPost, "/api/mail/send", `{"to":"member-a@example.test, friend@example.test","subject":"sent after the restore","body":"again"}`); w.Code != http.StatusOK || len(sent) != 2 || !strings.Contains(sent[1], "Subject: sent after the restore") {
+	if w := as(http.MethodPost, "/api/mail/send", `{"to":"member-a@example.test","subject":"gone","body":"gone"}`); w.Code != http.StatusConflict || len(sent) != 1 {
+		t.Fatalf("send to an account that is gone: %d %s: %q", w.Code, w.Body, sent)
+	}
+	setOrg(t, srv.tenancy, orgB, suitedir.OrgActive, true, `{}`) // paid, so it may send outside
+	if w := as(http.MethodPost, "/api/mail/send", `{"to":"friend@outside.test","subject":"sent after the restore","body":"again"}`); w.Code != http.StatusOK || len(sent) != 2 || !strings.Contains(sent[1], "Subject: sent after the restore") {
 		t.Fatalf("send %d %s: %q", w.Code, w.Body, sent)
 	}
 }

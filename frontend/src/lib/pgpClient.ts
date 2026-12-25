@@ -5,6 +5,7 @@
 // The gopenpgp WebAssembly library runs behind lib/pgpEngine.ts and is loaded lazily: it is large and no page needs it until
 // the user actually touches PGP.
 
+import { firstAddressFromText } from "./addressText";
 import { ENCRYPTED_SUBJECT } from "../brand";
 import { type BoundSignerKey } from "../api/pgp";
 import { keySession, requireUnlockedKeyMaterial } from "./keyVault";
@@ -523,6 +524,9 @@ const MICALG_BY_HASH: Record<number, string> = {
   14: "pgp-sha3-512"
 };
 
+/** Bare addresses for a header: a name could hold a comma. One without an address stays as it is, so its copy still counts. */
+const bareList = (recipients: string[] = []) => recipients.map((r) => firstAddressFromText(r) || r).join(", ") || undefined;
+
 /**
  * Builds the Sent-folder copy: the same protected content the recipients get,
  * encrypted to the SENDER'S OWN key and wrapped as PGP/MIME.
@@ -540,6 +544,8 @@ const MICALG_BY_HASH: Record<number, string> = {
  *
  * Signing is optional and mirrors the send: a copy of a signed message is
  * signed. It changes nothing about who can read it.
+ *
+ * copies records inside it who got an encrypted and who a readable copy; the reader shows it.
  */
 export async function buildEncryptedSentCopy(
   envelope: MessageEnvelope,
@@ -547,12 +553,14 @@ export async function buildEncryptedSentCopy(
   body: string,
   sign: boolean,
   attachments: EncryptedAttachment[] = [],
-  classicalRecipients: string[] = []
+  classicalRecipients: string[] = [],
+  copies?: { encrypted: string[]; readable: string[] }
 ): Promise<string> {
   const stillOpen = keySession();
   const ownKey = await selfEncryptionKey();
   const armored = await (await pgpEngine()).encrypt({
-    text: buildProtectedContent(contentType, body, { subject: envelope.subject, classicalRecipients: classicalRecipients.join(", ") || undefined }, attachments),
+    text: buildProtectedContent(contentType, body, { subject: envelope.subject, classicalRecipients: classicalRecipients.join(", ") || undefined,
+      encryptedRecipients: bareList(copies?.encrypted), readableRecipients: bareList(copies?.readable) }, attachments),
     // The private key itself: its public half is derived here, never fetched.
     encryptionKeys: [ownKey],
     signingKey: sign ? ownKey : undefined
@@ -640,6 +648,8 @@ function buildProtectedContent(
   const boundary = `kypost-protected-${randomToken()}`;
   const lines = [`Content-Type: multipart/mixed; boundary="${boundary}"; protected-headers="v1"`, ""];
   if (protectedHeaders.classicalRecipients) lines.unshift(`X-KyPost-Classical-Recipients: ${sanitizeHeaderValue(protectedHeaders.classicalRecipients)}`);
+  if (protectedHeaders.encryptedRecipients) lines.unshift(`X-KyPost-Encrypted-Recipients: ${sanitizeHeaderValue(protectedHeaders.encryptedRecipients)}`);
+  if (protectedHeaders.readableRecipients) lines.unshift(`X-KyPost-Readable-Recipients: ${sanitizeHeaderValue(protectedHeaders.readableRecipients)}`);
   // Address headers are protected only when a caller asks (drafts). They sit
   // in the entity's own header block, where readProtectedHeaders finds them;
   // the legacy-display part below stays Subject-only for other clients.
