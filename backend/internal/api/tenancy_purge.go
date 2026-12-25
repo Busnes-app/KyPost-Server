@@ -602,10 +602,13 @@ func (s *Server) purgeLedger(ctx context.Context, scope tenancy.PurgeScope, snap
 // tombstoned answers whether an address has a tombstone, from one read of them all.
 func (s *Server) tombstoned(ctx context.Context, key []byte) (func(address string) bool, error) {
 	hashes, err := tenancy.Tombstones(ctx, s.tenancy)
+	if err != nil {
+		return nil, err
+	}
 	return func(address string) bool {
 		_, held := hashes[tenancy.Tombstone(key, address)]
 		return held
-	}, err
+	}, nil
 }
 
 // Step 5: the users' memberships and root-store rows (and an org's SES breaker), their

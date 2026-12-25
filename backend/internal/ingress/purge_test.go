@@ -101,6 +101,46 @@ func TestPurgeReadsTombstonesInPages(t *testing.T) {
 	}
 }
 
+// Every tombstone of a full page changes in one statement, and one that another purge changed
+// after the page was read keeps that change.
+func TestPurgeChangesAFullPage(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "receiving"), ReceivingLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	values := make([]string, archivedPage)
+	for i := range values {
+		values[i] = fmt.Sprintf("('gw','%05d','','','kept-%d@example.test\ngone@example.test\nother@example.test',0,'imported')", i, i)
+	}
+	if _, err := s.db.Exec("INSERT INTO archived(gateway,id,sender,digest,recipients,archived_at,disposition) VALUES " + strings.Join(values, ",")); err != nil {
+		t.Fatal(err)
+	}
+	const raced = archivedPage / 2
+	meanwhile := false
+	if err := s.ScrubArchived(t.Context(), func(a string) bool {
+		if !meanwhile { // the page is read, the writer lock not taken yet
+			meanwhile = true
+			if _, err := s.db.Exec("UPDATE archived SET recipients=? WHERE gateway='gw' AND id=?", fmt.Sprintf("kept-%d@example.test\ngone@example.test", raced), fmt.Sprintf("%05d", raced)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return a == "gone@example.test"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range archivedPage {
+		want := fmt.Sprintf("kept-%d@example.test\nother@example.test", i)
+		if i == raced {
+			want = fmt.Sprintf("kept-%d@example.test", i)
+		}
+		var got string
+		if err := s.db.QueryRow("SELECT recipients FROM archived WHERE gateway='gw' AND id=?", fmt.Sprintf("%05d", i)).Scan(&got); err != nil || got != want {
+			t.Fatalf("tombstone %d: %q %v, want %q", i, got, err, want)
+		}
+	}
+}
+
 // A purge of many mailboxes takes them a part at a time, but a delivery bound to several of
 // them is judged by all.
 func TestPurgeMailboxesInParts(t *testing.T) {
@@ -131,6 +171,11 @@ func TestPurgeMailboxesInParts(t *testing.T) {
 	}
 	if d, err := s.Get(ctx, "gw", "purged"); err != nil || d.Disposition != "discarded" {
 		t.Errorf("bound only to purged mailboxes: %q %v", d.Disposition, err)
+	}
+	// Archived whole by the first part, not by a later one after it had lost a binding.
+	var recipients string
+	if err := s.db.QueryRow("SELECT recipients FROM archived WHERE gateway='gw' AND id='purged'").Scan(&recipients); err != nil || !strings.Contains(recipients, first+"@") || !strings.Contains(recipients, last+"@") {
+		t.Errorf("archived recipients %q %v, want %s and %s", recipients, err, first, last)
 	}
 	if d, err := s.Get(ctx, "gw", "shared"); err != nil || d.Disposition != "" || len(d.Bindings) != 1 || d.Bindings[0].Mailbox != kept {
 		t.Errorf("shared with a mailbox that stays: %q %v %v", d.Disposition, d.Bindings, err)
