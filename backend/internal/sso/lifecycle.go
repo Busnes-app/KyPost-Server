@@ -78,6 +78,9 @@ type LifecycleStore struct {
 	// OrgOnHold, set in multi mode, reports an organisation that is suspended or being
 	// deleted: no new account is created for it.
 	OrgOnHold func(ctx context.Context, org string) (bool, error)
+	// Shared passes a shared mailbox on when its owner's access ends (mailbox_handover.go).
+	// api sets it in multi-tenant mode.
+	Shared SharedMailboxes
 }
 
 // staged is this store for offline work on stopped storage.

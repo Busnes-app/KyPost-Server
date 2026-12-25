@@ -32,7 +32,7 @@ var errOrgMailboxQuota = errors.New("this organisation has reached its mailbox q
 
 // UseTenancy enables multi-tenant enforcement on s with the open tenancy.db store,
 // the staff org ID, and the cells this replica serves (KY_CELLS). It also connects
-// the SSO lifecycle's address-tombstone and purge checks (K10).
+// the SSO lifecycle's address-tombstone and purge checks (K10) and its mailbox hand-over.
 func (s *Server) UseTenancy(db *sql.DB, staffOrg string, cells []string) {
 	s.tenancy = db
 	s.staffOrg = staffOrg
@@ -53,6 +53,7 @@ func (s *Server) UseTenancy(db *sql.DB, staffOrg string, cells []string) {
 			o, err := tenancy.LookupOrg(ctx, db, org)
 			return org != staffOrg && o.Known && o.Status != suitedir.OrgActive, err
 		}
+		s.ssoLifecycle.Shared = sharedMailboxes{s}
 	}
 }
 
@@ -117,10 +118,10 @@ func (s *Server) accountStanding(u users.User, ssoLink bool, orgErr, restoreErr 
 }
 
 // secondFactorStanding is accountStanding for the account behind a second-factor
-// challenge; a missing account is refused.
+// challenge; a missing account is refused, one that can't be read now is temporary.
 func (s *Server) secondFactorStanding(ctx context.Context, userID string) (u users.User, temporary bool, err error) {
 	if u, err = s.users.Get(userID); err != nil {
-		return u, false, err
+		return u, !errors.Is(err, users.ErrNotFound), err
 	}
 	temporary, err = s.accountStanding(u, false, s.orgServe(ctx, u.OrgID), s.requireAccountRestoreReleased(u))
 	return u, temporary, err
@@ -150,6 +151,9 @@ func (s *Server) StartOrgPoller(ctx context.Context) {
 		// can quote an org ID; the line names none.
 		if err := s.reportDueStorage(ctx, time.Now()); err != nil && ctx.Err() == nil {
 			s.logger.Error("org storage not reported; writes that add bytes are refused once the grant expires", "error", "suite directory unavailable or its answer malformed")
+		}
+		if err := s.finishHandOvers(ctx); err != nil && ctx.Err() == nil {
+			s.logger.Error("shared mailboxes' hand-overs not finished; the next poll tries again", "error", err.Error())
 		}
 		// The purge reads only the cache, so it runs whether or not this poll succeeded. Its
 		// errors can carry paths and database detail; the line names none.

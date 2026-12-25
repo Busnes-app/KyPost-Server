@@ -63,6 +63,9 @@ type User struct {
 	CreatedAt          string           `json:"createdAt"`
 	UpdatedAt          string           `json:"updatedAt"`
 	DeactivatedAt      string           `json:"deactivatedAt,omitempty"`
+	// DirectoryDeleted: the directory deleted the person's account, so the deactivation is not
+	// one they come back from. A shared mailbox they own passes to a member. Private.
+	DirectoryDeleted bool `json:"directoryDeleted,omitempty"`
 	// Paused is set while the directory has this app turned off for the person's
 	// organisation or for everyone. The person is refused everywhere, but nothing they hold
 	// ends and their addresses stay. Only the directory sets and lifts it; a deactivation
@@ -863,6 +866,9 @@ type mailboxOwnersKey struct{}
 func WithMailboxOwners(ctx context.Context, owners map[string]User) context.Context {
 	return context.WithValue(ctx, mailboxOwnersKey{}, owners)
 }
+
+// ConfigDir is the directory this account authority is in.
+func (s *Store) ConfigDir() string { return filepath.Dir(s.path) }
 
 // MailboxOwner is the owner WithMailboxOwners carried for mailboxID.
 func MailboxOwner(ctx context.Context, mailboxID string) (User, bool) {
@@ -1971,7 +1977,15 @@ func guardNotLastActiveAdmin(all []User, target User) error {
 func (s *Store) Reactivate(id string) (User, error) {
 	return s.mutate(id, func(u *User) error {
 		u.Active = true
-		u.DeactivatedAt = ""
+		u.DeactivatedAt, u.DirectoryDeleted = "", false
+		return nil
+	})
+}
+
+// SetDirectoryDeleted sets User.DirectoryDeleted on a deactivated account.
+func (s *Store) SetDirectoryDeleted(id string) (User, error) {
+	return s.mutate(id, func(u *User) error {
+		u.DirectoryDeleted = !u.Active
 		return nil
 	})
 }

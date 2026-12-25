@@ -460,7 +460,9 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   and the backlog is re-granted. Current members can list and fetch only the ciphertext
   the seal recorded for them; removal stops server access on the next request but does not
   revoke copies they already have. Earlier mail, keyless copies and sender-encrypted mail
-  left unchanged by the seal have no grant. Still to come: the client-side backlog grant
+  left unchanged by the seal have no grant. When the owner is deleted or erased, the mailbox passes
+  to a member; the former owner is a member from then on, and mail encrypted to them alone
+  stays in place, unreadable for the others. Still to come: the client-side backlog grant
   and "re-encrypt for current members", and the backlog sweep fanning out
   ([design](superpowers/specs/2026-11-29-shared-mailbox-fanout-design.md)).
 - **Too large to encrypt.** OpenPGP armor grows a message by about a third, so a
@@ -1146,7 +1148,7 @@ Self-hosted installs keep everything above unchanged.
   approved KyPost Android package (`org.kysecurity.mail` and its channel/staging variants), `namespace: "android_app"`,
   `delegate_permission/common.handle_all_urls`, and uppercase SHA-256 signing certificate fingerprints. Exchange persists
   the paired `X-Kypost-Device-Id` / `X-Kypost-Device-Secret` credential (14-day idle renewed on use / hard end 30 days after the sign-in,
-  pruning the oldest expired SSO row when at the 32-device cap while keeping newer expired rows to answer
+  recording and dropping the oldest expired SSO row when at the 20-device cap; it and newer expired rows answer
   `session_expired`) before committing the epoch- and revocation-fenced 5-minute `Authorization: Bearer kyp_setup_…`
   setup token bound to that paired device (requiring the matching live, unrevoked device on every request and
   invalidated when the device is removed, unpaired, or deregistered) and accepted only on
@@ -1158,7 +1160,7 @@ Self-hosted installs keep everything above unchanged.
   `401 session_expired`. A logout that KyIdentity sends only because the organisation stopped (`ky_reason: "org_not_active"`) leaves the
   device: it answers `403 org_not_active` until the organisation is active again, unless a second logout without the
   reason follows. If neither the organisation's status nor a pause of the person refuses it (the app is off for
-  everyone and the update is late), the device ends as `session_expired`. With `ky_reason: "sign_in_again"` (KyIdentity was restored from a backup) the device ends as
+  everyone and the update is late), the device ends as `session_expired`. With `ky_reason: "sign_in_again"` (KyIdentity was restored from a backup, or the person's two-step sign-in was reset) the device ends as
   `session_expired`. Any other reason counts as none. See
   [Why a paired device is refused](CLIENTS-AND-PUSH.md#why-a-paired-device-is-refused).
 
@@ -1434,9 +1436,11 @@ Self-hosted servers have no such rule.
   The separator between the parts is visible, so only the random ones our apps write pass.
 - **Kept copies:** Sent and Drafts copies must pass `SealedMail` too, also a draft saved by
   itself.
-- **The only exception:** automatic replies, which this server writes itself
-  (`mailbox.OutboundJob.ServerWritten`). They are encrypted when they arrive, not before. The
-  owner accepted this for launch, and the website says so. No request field makes a message one.
+- **Automatic replies**, which this server writes itself (`mailbox.OutboundJob.ServerWritten`), are
+  not checked when they are queued, but before each attempt like any other mail. Their writer
+  encrypts them to people on the same server before they are stored, or sends none
+  ([OUT_OF_OFFICE.md](OUT_OF_OFFICE.md#where-it-runs)). One that the check refuses ends without a
+  notice, since nobody wrote it. No request field makes a message an automatic reply.
 - **Calendar mail is no exception:** an invitation, change, cancellation or answer is
   readable, so it goes by mail only to people on other servers. KyCalendar gets `409 encryption_required` and nothing is sent.
 - **Mail that waits is checked again** before every attempt to deliver it (`NativeOutbound.Sealed`,

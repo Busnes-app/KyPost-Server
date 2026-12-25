@@ -79,8 +79,8 @@ func TestPushMFAReachesEncryptedUnifiedPushDevice(t *testing.T) {
 	if !methodsContain(methods, "push") {
 		t.Fatalf("methods = %v, want push offered", methods)
 	}
-	ch, ok := srv.mfaChallenges.Get(challengeID)
-	if !ok {
+	ch, err := srv.mfaChallenges.Get(challengeID)
+	if err != nil {
 		t.Fatal("challenge missing")
 	}
 	// Synchronous, so the assertion does not race the login's own goroutine.

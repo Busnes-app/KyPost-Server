@@ -322,7 +322,7 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 		refuse("a released marker exists but does not match the recorded release")
 		return
 	} else if released {
-		s.completeNativeRelease(w, actor.ID, record, true)
+		s.completeNativeRelease(ctx, w, actor.ID, record, true)
 		return
 	}
 	if held, err := vol.Exists(filepath.Join(s.stateDir, sso.NativeRestoreHoldFile)); err == nil && !held {
@@ -474,7 +474,7 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "release interrupted; the hold stays. Request a new challenge, import fresh evidence, repair and release again", "restoreHeld": true})
 		return
 	}
-	s.completeNativeRelease(w, actor.ID, plan.Record, false)
+	s.completeNativeRelease(ctx, w, actor.ID, plan.Record, false)
 }
 
 // maddyProfile detects the bundled receiver as receiving does: the supervised
@@ -508,7 +508,7 @@ func (s *Server) revokeReleasedSessions(record sso.NativeRestoreReleaseRecord) {
 // completeNativeRelease audits completion under the original release's actor
 // and time, then records it; a retry after the rename lands here too and only
 // records what is missing.
-func (s *Server) completeNativeRelease(w http.ResponseWriter, operator string, record sso.NativeRestoreReleaseRecord, already bool) {
+func (s *Server) completeNativeRelease(ctx context.Context, w http.ResponseWriter, operator string, record sso.NativeRestoreReleaseRecord, already bool) {
 	s.revokeReleasedSessions(record)
 	if record.CompletedAt == nil {
 		details := map[string]any{"deactivated": record.Deactivated, "demoted": record.Demoted, "releasedAt": record.At, "confirmedBy": operator}
@@ -521,11 +521,15 @@ func (s *Server) completeNativeRelease(w http.ResponseWriter, operator string, r
 			return
 		}
 	}
+	s.passEveryMailboxOn(ctx)
 	result := "released"
 	if already {
 		result = "already_released"
 	}
 	s.logger.Info("native restore hold released", "actor", operator, "correlation_id", record.Epoch, "result", result)
-	writeJSON(w, http.StatusOK, map[string]any{"released": true, "confirmed": true, "alreadyReleased": already, "epoch": record.Epoch, "deactivatedAccounts": len(record.Deactivated), "demotedAccounts": len(record.Demoted),
-		"nextSteps": []string{"Run a KyIdentity resync now.", "Restart the container to start receiving.", "Cloudflare receiving stays fenced until kypost-server receiving cloudflare takeover."}})
+	next := []string{"Restart the container to start receiving.", "Cloudflare receiving stays fenced until kypost-server receiving cloudflare takeover."}
+	if !record.Resynced {
+		next = append([]string{"Run a KyIdentity resync now."}, next...)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"released": true, "confirmed": true, "alreadyReleased": already, "epoch": record.Epoch, "deactivatedAccounts": len(record.Deactivated), "demotedAccounts": len(record.Demoted), "nextSteps": next})
 }
