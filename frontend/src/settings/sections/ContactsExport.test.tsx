@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { HttpError } from "../../api/client";
 import { KeyringError } from "../../ky-ui/keyring.js";
 
 const { bringUpExportKey, startHostedSignIn, readBookOnly, downloadBook } = vi.hoisted(() => ({
@@ -53,6 +54,15 @@ it("offers to unlock when no key here opens the book, and only then", async () =
     expect(startHostedSignIn).toHaveBeenLastCalledWith("/settings/account?tab=export", scope.issuer);
   }
   expect(downloadBook).not.toHaveBeenCalled();
+});
+
+it.each([401, 403])("says that access has ended when a photo is refused with %i", async status => {
+  readBookOnly.mockResolvedValue({ rows: [{ uid: "a" }], groups: [], photo: async () => { throw new HttpError("no", status, null); } });
+  downloadBook.mockImplementation(async (all: object[], _f: string, _g: unknown, photo: (r: object) => Promise<string>) => { for (const row of all) await photo(row); });
+  render(<ContactsExport scope={scope} />);
+  await press("Download contacts (vCard)");
+  expect((await screen.findByRole("alert")).textContent).toMatch(/^Your access has ended. No file was saved/);
+  expect(screen.queryByText(/saved to your browser/)).toBeNull();
 });
 
 it("says so when the book is empty", async () => {

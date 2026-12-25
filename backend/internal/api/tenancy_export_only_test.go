@@ -246,3 +246,54 @@ func TestExportOnlySessionWritesNothing(t *testing.T) {
 		})
 	}
 }
+
+// A logout because the organisation stopped ends the export-only sign-ins it names, whatever
+// this server knows of the organisation, and one whose callback is still under way. Ordinary
+// sign-ins and phones stay, and a sign-in for the export made after the stop is good.
+func TestOrgLogoutEndsTheExportOnlySignInsItNames(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	alice := provisionMember(t, srv, db, "alice", orgA)
+	browser, p := hostedBrowser(t, srv, idp, "alice", "sid-1", orgA), phoneOfSignIn(t, srv, alice, "sid-1")
+	setOrgExport(t, db, orgA, "suspended", true, `{}`, true)
+	now := time.Now().Unix()
+	signIn := func(sid string, issued int64) *http.Cookie {
+		t.Helper()
+		claims := hostedClaims(true)
+		claims["sid"], claims["export_only"], claims["iat"] = sid, true, issued
+		return sessionCookieFrom(signInRecorder(t, srv, idp, claims))
+	}
+	stored := func(c *http.Cookie) bool { t.Helper(); return c != nil && sessionStored(srv, c.Value) }
+	same, other := signIn("sid-1", now), signIn("sid-2", now)
+	if !stored(same) || !stored(other) {
+		t.Fatal("no export-only sign-in")
+	}
+	if code := backchannelLogout(t, srv, idp, "alice", "sid-1", orgA, "org_not_active"); code != http.StatusOK {
+		t.Fatalf("logout: %d", code)
+	}
+	if stored(same) || !stored(other) {
+		t.Error("not exactly the export-only sign-in named by the logout ended")
+	}
+	if signIn("sid-1", now-1) != nil {
+		t.Error("a sign-in issued before the logout came in after it")
+	}
+	if !stored(signIn("sid-1", now+30)) {
+		t.Error("a sign-in for the export made after the stop was refused")
+	}
+	if code, reason := phoneAnswer(t, srv, p); code != http.StatusForbidden || reason != "org_not_active" {
+		t.Errorf("phone: %d %q, want it kept and paused", code, reason)
+	}
+	setOrg(t, db, orgA, "active", true, `{}`)
+	if !stored(browser) {
+		t.Error("the ordinary sign-in ended")
+	}
+	if code, reason := phoneAnswer(t, srv, p); code != http.StatusOK {
+		t.Errorf("phone, active again: %d %q", code, reason)
+	}
+	// The status can't be read now: KyIdentity delivers again, but the export has ended already.
+	if code := backchannelLogout(t, srv, idp, "alice", "sid-2", orgA, "org_not_active"); code != http.StatusServiceUnavailable {
+		t.Fatalf("logout without the organisation list: %d", code)
+	}
+	if stored(other) {
+		t.Error("the export-only sign-in outlived a logout that waits for the organisation's status")
+	}
+}

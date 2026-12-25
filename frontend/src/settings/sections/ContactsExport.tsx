@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { toErrorMessage } from "../../api/client";
+import { HttpError, toErrorMessage } from "../../api/client";
 import { ACCOUNT_NAME } from "../../brand";
 import { KeyringError } from "../../ky-ui/keyring.js";
 import { readBookOnly } from "../../lib/contactBook";
@@ -39,6 +39,7 @@ export function ContactsExport({ scope }: { scope: KeyringScope }) {
         + (missing ? ` ${missing} ${missing === 1 ? "photo" : "photos"} could not be read and ${missing === 1 ? "is" : "are"} not in the file.` : ""));
     } catch (e: unknown) {
       if (e instanceof KeyringError) setLocked(true);
+      else if (e instanceof HttpError && (e.status === 401 || e.status === 403)) setError("Your access has ended. No file was saved. If you can sign in again, download your contacts then.");
       else setError(toErrorMessage(e, "Your contacts could not be downloaded. Try again."));
     } finally {
       setBusy(false);
