@@ -50,8 +50,9 @@ var restoredTables = map[string]struct{ fenced, kept []string }{
 			"labels", "message_junk_fences", "message_junk_links", "messages", "namespace", "outbox", "outbox_feedback", "outbox_independent", "receipts", "shared_reads", "usage"},
 	},
 	ingress.Kind: {
-		fenced: []string{"forward_arrivals", "forward_attempts", "forward_destinations", "forward_jobs", "forward_redirect_arrivals", "forward_redirect_grants", "forward_settings"},
-		kept: []string{"archived", "bindings", "copy_junk", "copy_receipts", "deliveries", "delivery_orgs", "forward_audit", "forward_confirmation_admissions",
+		fenced: []string{"calendar_keys", "forward_arrivals", "forward_attempts", "forward_destinations", "forward_jobs", "forward_redirect_arrivals", "forward_redirect_grants", "forward_settings"},
+		// Waiting calendar parts go out again under their own ID, which KyCalendar knows.
+		kept: []string{"archived", "bindings", "calendar_invitations", "calendar_missed", "calendar_parts", "copy_junk", "copy_receipts", "deliveries", "delivery_orgs", "forward_audit", "forward_confirmation_admissions",
 			"forward_receipts", "limits", "mail_block_days", "mail_block_rcpts", "mail_blocks", "org_block_audit", "org_block_requests", "org_block_spends", "routes", "sealed"},
 	},
 	sso.AuthorityKind: {
@@ -471,6 +472,9 @@ func (r *RestoredDatabase) Fence(ctx context.Context, alone func(context.Context
 				if err := fenceForwarding(ctx, tx, true); err != nil {
 					return err
 				}
+				if err := ingress.ForgetCalendarKeys(ctx, tx); err != nil {
+					return err
+				}
 				return tx.Commit()
 			})
 		}},
@@ -541,6 +545,7 @@ var restoredProbes = map[string][]struct {
 	},
 	ingress.Kind: {
 		{"forwarding targets", "s", `SELECT count(*) FROM forward_settings WHERE enabled<>0 AND changed < ?`},
+		{"calendar keys", "s", `SELECT count(*) FROM calendar_keys WHERE key_hash<>'' AND checked < ?`},
 	},
 	tenancy.Kind: {
 		// The fence leaves an expired pin, which admits nobody and is never deleted.

@@ -2146,7 +2146,12 @@ tests build the multi paths as PRs 2 to 5 do (`makeMultiTenant`, now through the
     `exportOnlyRoutes` is:
     - `/api/auth/me`, `/api/auth/csrf` and logout;
     - the three OIDC step-up routes and the SSO callback, which confirm the export;
-    - `/api/mailboxes` and the four export routes.
+    - `/api/mailboxes` and the four export routes;
+    - the address book: `GET /api/contact-book`, its photos, the photos of a book from before
+      the encryption, and the claim of the handed-over key (`keyring-binding`). KyIdentity
+      hands an export-only sign-in the app's key if there is one. The session never gets the
+      first-key allowance, and no route of it changes the member's data
+      (`TestExportOnlySessionWritesNothing`).
 
     Once the org is active or deleted, or KyIdentity withdraws the export, every route refuses
     the session. A stale cache answers `503` and keeps it.

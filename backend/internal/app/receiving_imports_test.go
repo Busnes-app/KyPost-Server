@@ -760,7 +760,7 @@ func TestSingleModeKeepsTheDaemonImporter(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	deps := runDeps{nativeReceiving: true, logger: testLogger(t)}
-	imported, err := startReceivingImport(ctx, deps)
+	_, imported, err := startReceivingImport(ctx, deps)
 	if err != nil {
 		t.Fatal(err)
 	}

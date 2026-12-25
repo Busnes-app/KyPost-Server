@@ -19,6 +19,8 @@ type SessionIdentity struct {
 	Subject   string
 	SessionID string
 	IssuedAt  time.Time
+	// ExportOnly is the session's own mark (api.Session.ExportOnly), set for Covers.
+	ExportOnly bool `json:"-"`
 }
 
 // LogoutEvent is one accepted back-channel logout, kept as a durable replay
@@ -33,6 +35,8 @@ type LogoutEvent struct {
 	RetainUntil int64  `json:"retainUntil"`
 	// SignInAgain keeps LogoutSignInAgain: what it covers has expired, not been revoked.
 	SignInAgain bool `json:"signInAgain,omitempty"`
+	// ExportOnly ends export-only sign-ins issued by then and nothing else (LogoutOrgNotActive).
+	ExportOnly bool `json:"exportOnly,omitempty"`
 }
 
 // Covers reports whether this logout ends the session with identity id.
@@ -44,6 +48,10 @@ type LogoutEvent struct {
 // never widened into a subject-wide logout.
 func (e LogoutEvent) Covers(id SessionIdentity) bool {
 	if id.Issuer != e.Issuer || id.ClientID != e.ClientID {
+		return false
+	}
+	// A sign-in for the export made after the stop is good, also under the same session id.
+	if e.ExportOnly && (!id.ExportOnly || id.IssuedAt.After(time.Unix(e.IssuedAt, 0))) {
 		return false
 	}
 	if e.SessionID != "" {
@@ -225,6 +233,16 @@ func (s *LifecycleStore) RecordLogoutEvent(ev LogoutEvent, jti string) (bool, er
 		return w.PutLifecycle(f)
 	})
 	return fresh, err
+}
+
+// LogoutRecorded reports whether RecordLogoutEvent recorded a logout under jti.
+func (s *LifecycleStore) LogoutRecorded(issuer, clientID, jti string) (seen bool, err error) {
+	err = s.authority().View(context.Background(), func(r authorityReader) error {
+		logouts, err := r.Logouts()
+		_, seen = logouts[logoutKey(issuer, clientID, jti)]
+		return err
+	})
+	return seen, err
 }
 
 // NewLogoutEvent is the event RecordLogout records for c, which says which sessions it ends.

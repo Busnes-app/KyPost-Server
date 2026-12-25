@@ -397,7 +397,7 @@ func runReceivingServeTLS(address string, guard *restoreGuard) error {
 		return err
 	}
 	defer stopSigner()
-	if err := r.openHostedSorter(); err != nil {
+	if err := errors.Join(r.openCalendarParts(), r.openHostedSorter()); err != nil {
 		return err
 	}
 	defer dbbackend.EndLimits()
