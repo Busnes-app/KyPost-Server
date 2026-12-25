@@ -234,8 +234,7 @@ func (o *Object) Skeleton() ([]byte, Code) {
 		out.children = append(out.children, zone)
 	}
 	var b strings.Builder
-	out.write(&b)
-	if b.Len() > MaxSkeleton {
+	if !out.write(&b) {
 		return nil, TooLarge
 	}
 	return []byte(b.String()), None
@@ -262,12 +261,15 @@ func (c *component) cut(set map[string]bool) (*component, Code) {
 			p.value = "mailto:" + address
 		}
 		kept := property{name: p.name, value: p.value}
-		for i, q := range p.params {
+		keep := keptParams(p.name)
+		names := map[string]bool{}
+		for _, q := range p.params {
 			// Also those that go: a line with a doubled one is read differently by different programs.
-			if slices.ContainsFunc(p.params[:i], func(k param) bool { return k.name == q.name }) || slices.ContainsFunc(q.values, hasControl) {
+			if names[q.name] || slices.ContainsFunc(q.values, hasControl) {
 				return nil, Unreadable
 			}
-			if slices.Contains(keptParams(p.name), q.name) {
+			names[q.name] = true
+			if slices.Contains(keep, q.name) {
 				kept.params = append(kept.params, q)
 			}
 		}
@@ -290,28 +292,37 @@ func unescape(s string) string { return textEscapes.Replace(s) }
 
 var textEscapes = strings.NewReplacer(`\\`, `\`, `\,`, `,`, `\;`, `;`, `\n`, "\n", `\N`, "\n")
 
-func (c *component) write(b *strings.Builder) {
+// write reports false, and stops, as soon as b is over MaxSkeleton.
+func (c *component) write(b *strings.Builder) bool {
 	fold(b, "BEGIN:"+c.name)
 	for _, p := range c.props {
-		line := p.name
+		var line strings.Builder
+		line.WriteString(p.name)
 		for _, q := range p.params {
-			line += ";" + q.name + "="
+			line.WriteString(";" + q.name + "=")
 			for i, v := range q.values {
 				if i > 0 {
-					line += ","
+					line.WriteByte(',')
 				}
 				if strings.ContainsAny(v, ":;,") {
 					v = `"` + v + `"`
 				}
-				line += v
+				line.WriteString(v)
 			}
 		}
-		fold(b, line+":"+p.value)
+		line.WriteString(":" + p.value)
+		if b.Len()+line.Len() > MaxSkeleton {
+			return false
+		}
+		fold(b, line.String())
 	}
 	for _, child := range c.children {
-		child.write(b)
+		if !child.write(b) {
+			return false
+		}
 	}
 	fold(b, "END:"+c.name)
+	return b.Len() <= MaxSkeleton
 }
 
 // fold writes line in pieces of at most 75 bytes, never cutting a character; the space that starts

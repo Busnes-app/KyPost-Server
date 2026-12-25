@@ -365,8 +365,8 @@ account, and section 7 tells the number. KyPost puts no notice of its own into t
 mail itself is there.
 
 **4c. Bounds while waiting:** 30 days; for each person 200 parts or 8 MiB; from one sender address 10;
-from one domain 100, because all guests of an event may use one provider; 64 MiB for the whole
-server. When full, the new part is dropped and counted; the mail arrives as always.
+from one domain 100, because all guests of an event may use one provider; 16 MiB for each
+organisation and 64 MiB for the whole server. When full, the new part is dropped and counted; the mail arrives as always.
 
 **4d. "Key set or replaced"** (KyCalendar → KyPost): as version 1, but at every key change, not only
 the first. It carries no key.
