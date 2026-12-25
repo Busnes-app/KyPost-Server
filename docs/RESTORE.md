@@ -444,7 +444,8 @@ People who left count too.
 The release deactivates non-native accounts whose subject the evidence shows
 inactive, demotes non-native administrators the evidence shows without the
 administrator role, signs both out, writes inactive subjects' directory rows
-inactive, records release floors and raises the ID-token fences. Then run a KyIdentity resync,
+inactive, records release floors and raises the ID-token fences. Then run a KyIdentity resync
+(not after a [run in parts](#releasing-a-hosted-cell-or-more-than-256-people), which began with one),
 restart the container to start receiving, and take over Cloudflare receiving
 explicitly if used. Quarantined mail stays quarantined; devices pair again.
 A `409` lists the failed preconditions and keeps the hold; one reading
@@ -461,7 +462,8 @@ afterwards ([rollback](NATIVE_RESTORE_RELEASE.md#rollback)).
 
 A run covers up to 10,000 people, in signed parts of 1,000. It has four hours from the challenge
 to the release (`run.expiresAt`; `run.secondsLeft` counts down). With 10,000 people, plan for
-about an hour and a half; 2,000 take a few minutes. When the time is over the run ends, the hold
+about an hour and a half; 2,000 take a few minutes. Measured with 1,050 people on one test
+machine: `fence-restored-database` 22 seconds, one repair between 40 seconds and a bit over two minutes. When the time is over the run ends, the hold
 stays and nothing has been opened: start a new run.
 
 **Start at a quiet hour.** While step 2 queues the resync, about 9 seconds for 10,000 people,
@@ -477,19 +479,52 @@ You need a global administrator at KyIdentity and an administrator here:
 - **Self-hosted:** an unlinked local administrator with a password session, who sends
   `authSecret`, as [above](#releasing-the-hold).
 
-The calls to KyIdentity are described in its `KYPOST_RECOVERY_EVIDENCE.md`. Each needs a
-confirmation of its own there.
-Send each of its signed answers unchanged as
-`{bodyBase64,signature,timestamp,eventType,eventId}`: the exact bytes in base64 and the four
-signature headers.
+Before you start, have ready:
+
+- **The settings of the restored server**, all of them. A hosted server also needs
+  `KYPOST_INTERNAL_ENCRYPTION` and doesn't start without it
+  ([configuration](CONFIGURATION.md)).
+- **The published DNS record of at least one mail domain.** The release checks it afresh, on a
+  hosted server too.
+- **The ID of this server's connection:** at KyIdentity, `GET /api/admin/systems` lists them.
+- **The fingerprint of the pairing secret:** the SHA-256, in hexadecimal, of the secret as text.
+  Run one of these in KyPost's own environment. They print the fingerprint, not the secret:
+
+  ```sh
+  printf %s "$PAIRING_SECRET" | sha256sum              # PAIRING_SECRET is set
+  base64 -w0 /kypost/private/pairing.key | sha256sum   # KyPost made the key itself
+  ```
+- **Your second factor, for every confirmation:**
+
+  | Where | What needs one |
+  | --- | --- |
+  | KyPost | challenge, repair, release, and `confirm` if you need it |
+  | KyIdentity | each part, and each statement for the release |
+
+  With 1,050 people, so two parts, that is three or four at KyPost and three at KyIdentity.
+  The resync needs an administrator's session at KyIdentity, but no confirmation.
+
+`GET /api/admin/native-recovery/status` shows at any time where the run stands
+([what it says](#reading-release-status)). "The status" below means this answer.
+
+The calls to KyIdentity are described in its `KYPOST_RECOVERY_EVIDENCE.md`.
+Send each of its signed answers unchanged as one JSON object. Decoding the answer and writing it
+again breaks its signature:
+
+| Field | What it holds |
+| --- | --- |
+| `bodyBase64` | the exact bytes of the answer, in standard base64 |
+| `signature` | the header `X-KySignOn-Signature` |
+| `timestamp` | the header `X-KySignOn-Timestamp` |
+| `eventType` | the header `X-KySignOn-Event-Type` |
+| `eventId` | the header `X-KySignOn-Event-ID` |
 
 After a restore KyIdentity usually shows this server's connection as `failing`. A run goes on
 all the same: it uses evidence version 2. Version 1, for self-hosted servers with up to 256
 people, is refused by KyIdentity until the connection works again.
 
 1. **Challenge.** `POST /api/admin/native-recovery/challenge` with `{systemId, keyFingerprint}`,
-   self-hosted also `authSecret`: the ID of this server's connection at KyIdentity, and the
-   [fingerprint of the pairing secret](NATIVE_RESTORE_AUTHORITY.md#protected-consumer-procedure).
+   self-hosted also `authSecret`: the ID of the connection and the fingerprint from above.
    Needs a confirmation. The answer has `run`: the `nonce`, `expiresAt`, and in `requests` one ready request for each part.
 2. **Resync.** At KyIdentity, `POST /api/admin/systems/{id}/resync` with `{"nonce":"…"}`, the nonce
    of the run. Without it the release is refused: nobody would hear of a person who joined after
@@ -510,8 +545,10 @@ people, is refused by KyIdentity until the connection works again.
    `run.failed` says why somebody could not be repaired; they are tried again every minute.
    The repair ends every session from before it, on a hosted cell yours too: a
    `401` in the middle means that your own account was just done. Sign in again; the run goes on.
-6. **Release.** When `run.repairedAt` is set, get KyIdentity's statement (`recovery-release` with the
-   nonce) and send it within 5 minutes: `POST /api/admin/native-recovery/release` with
+6. **Release.** When `run.repairedAt` is set, get KyIdentity's statement: `POST
+   /api/admin/systems/{id}/recovery-release` with `{"version":2,"nonce":"…"}`. It is valid for 5
+   minutes, and your confirmation at KyPost falls into them, so have the second factor at hand
+   first. Then send it: `POST /api/admin/native-recovery/release` with
    `{statement}`, self-hosted also `authSecret`, and on a server with the bundled receiver
    `confirm`. Needs a confirmation, also within these 5 minutes. The refusal
    says how many updates are still open and names the first 50 people. Wait and get a new
@@ -522,6 +559,18 @@ people, is refused by KyIdentity until the connection works again.
    the server is still held, send the release again. A mailbox or account store it can't
    read is named in the refusal and never left out: read the cause in the log and repair that store,
    or restore again.
+
+7. **Start normally.** The server is released, but not finished. Stop KyPost, remove
+   `KYPOST_NATIVE_RESTORE_RELEASE`, run `kypost-server accept-replica-config` once and start again
+   ([the whole order](OPERATIONS.md#after-restoring-a-hosted-database)). Receiving starts only now.
+   Self-hosted with a single container, removing the variable and restarting is enough.
+8. **Look again after some minutes.** Whoever joined after the backup gets a mailbox by itself
+   after this start: with 130 people it took seconds, with 1,050 not quite two minutes. A run in
+   parts needs no second resync, because step 2 was it.
+
+While the server is held, an administrator can't reset passwords. A hosted server has no such
+route at any time and answers `404`; a self-hosted one answers `409` for accounts linked to
+KyIdentity.
 
 KyPost does with each person what KyIdentity signed:
 
