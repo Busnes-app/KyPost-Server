@@ -78,12 +78,18 @@ func ParsePurgeKeys(b []byte) ([]PurgeKey, error) {
 // Provision applies the shared_v2 foundation to the database conn is on, in
 // one transaction, and records storage_layout = shared_v2. conn must be a
 // superuser session (creating a BYPASSRLS role and moving ownership need it).
-// It refuses PostgreSQL < 18 and a database that still holds legacy per-user
-// stores: moving those is migrate-shared-tables (PR 5). Re-running converges:
-// roles, grants, policies and functions are re-asserted, keys re-synced (keys
-// absent from the lists are deactivated). The roles are cluster-wide while its
+// It refuses PostgreSQL < 18 and a database whose KyPost schemas it did not make
+// itself (refuseStrangers), which includes every one on the per-store layout,
+// and a member of one of its roles (01_roles.sql). An empty database is enough:
+// the install-wide schemas are created here from the stores' own DDL (the
+// binary must link every store package), and a release that changes that DDL is
+// provisioned again before it runs. Re-running converges: roles, grants,
+// policies and functions are re-asserted, keys re-synced (keys absent from the
+// lists are deactivated). The roles are cluster-wide while its
 // lock holds in one database, so provisioning two databases of a cluster at
 // once can lose a race for a role's row; that rolls back whole and runs again.
+// A run waits its turn behind another one in the same database, and at most three
+// seconds for any other lock.
 func Provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, purge []PurgeKey) error {
 	if len(scope) == 0 || len(purge) == 0 {
 		return errors.New("provisioning needs at least one scope key and one purge verify key")
@@ -103,6 +109,10 @@ func Provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, 
 	var err error
 	for range provisionAttempts {
 		if err = provision(ctx, conn, scope, purge); !roleRaced(err) {
+			var pg *pgconn.PgError
+			if errors.As(err, &pg) && pg.Code == "55P03" {
+				return fmt.Errorf("a table or one of KyPost's roles is in use, perhaps because another database of this cluster is being provisioned, and nothing was changed; stop the servers, or wait for a quiet moment, and run provisioning again: %w", err)
+			}
 			return err
 		}
 	}
@@ -126,26 +136,46 @@ func provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, 
 		if _, err := tx.Exec(ctx, `SELECT pg_catalog.pg_advisory_xact_lock($1)`, provisionLock); err != nil {
 			return err
 		}
-		var legacy bool
-		if err := tx.QueryRow(ctx, `SELECT pg_catalog.to_regclass('kypost_catalog.stores') IS NOT NULL
-			AND EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname LIKE 'kypost\_f\_%')`).Scan(&legacy); err != nil {
+		// A second run in this database has waited its turn above, holding nothing. Every later
+		// wait is short: for a role's row, which another database's provisioning may hold, and
+		// for a table, where requests queue behind this transaction's own wait.
+		if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout TO '3s'`); err != nil {
 			return err
 		}
-		if legacy {
-			return errors.New("this database still holds legacy per-user kypost_f_* stores; migrate-shared-tables must move them before provisioning")
+		// Every name below resolves in pg_catalog or is written with its schema: other roles
+		// may create in public.
+		if _, err := tx.Exec(ctx, `SET LOCAL search_path TO pg_catalog`); err != nil {
+			return err
 		}
 		names, err := fs.Glob(sqlFiles, "sql/*.sql")
 		if err != nil {
 			return err
 		}
 		slices.Sort(names)
-		for _, name := range names {
+		run := func(name string) error {
 			b, err := sqlFiles.ReadFile(name)
 			if err != nil {
 				return err
 			}
 			if _, err := tx.Exec(ctx, string(b)); err != nil {
 				return fmt.Errorf("%s: %w", name, err)
+			}
+			return nil
+		}
+		// The roles first: the check below trusts kypost_owner and kypost_sysfn, which no
+		// workload role may be a member of.
+		if err := run(names[0]); err != nil {
+			return err
+		}
+		if err := refuseStrangers(ctx, tx); err != nil {
+			return err
+		}
+		if err := dbbackend.ProvisionFixed(ctx, tx); err != nil {
+			return err
+		}
+		for _, name := range names[1:] {
+			if err := run(name); err != nil {
+				return err
 			}
 		}
 		if err := syncKeys(ctx, tx, scope, purge); err != nil {
@@ -155,6 +185,90 @@ func provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, 
 			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
 		return err
 	})
+}
+
+// schemas are the ones provisioning creates and gives to kypost_owner.
+var schemas = []string{"kypost_rls", "kypost_mail", "kypost_user_state", "kypost_catalog", "kypost_state", "kypost_ingress",
+	"kypost_tenancy", "kypost_volumes", "kypost_native_authority", "kypost_cloudflare"}
+
+// strangersSQL names what is in the schemas $1 and was not put there by provisioning: anything
+// another role than kypost_owner, kypost_sysfn or a superuser owns (its owner could have
+// changed it), operators and rules, a trigger that runs a function from elsewhere, and a
+// grant to PUBLIC or to a role KyPost does not have. It also names every right by which
+// somebody else could still put something there while provisioning runs, or that the
+// REVOKEs in sql/ would not take away: CREATE on a schema or the database, TRIGGER and
+// REFERENCES on a table, a right that can be passed on or was, and default privileges, which
+// would give rights on what provisioning creates. All other rights are only taken away.
+const strangersSQL = `WITH ours AS (SELECT * FROM pg_namespace WHERE nspname = ANY ($1)),
+supers AS (SELECT oid FROM pg_roles WHERE rolsuper),
+trusted AS (SELECT oid FROM supers UNION SELECT oid FROM pg_roles WHERE rolname IN ('kypost_owner', 'kypost_sysfn')),
+known AS (SELECT oid FROM trusted UNION SELECT oid FROM pg_roles WHERE rolname IN ('kypost', 'kypost_receiving', 'kypost_purge')),
+rels AS (SELECT c.* FROM pg_class AS c JOIN ours ON ours.oid = c.relnamespace),
+fns AS (SELECT p.* FROM pg_proc AS p JOIN ours ON ours.oid = p.pronamespace),
+acls AS (
+  SELECT 'schema ' || nspname AS what, nspowner AS owner, nspacl AS acl FROM ours
+  UNION ALL SELECT 'table ' || oid::regclass::text, relowner, relacl FROM rels
+  UNION ALL SELECT 'table ' || a.attrelid::regclass::text, rels.relowner, a.attacl FROM pg_attribute AS a JOIN rels ON rels.oid = a.attrelid
+  UNION ALL SELECT 'function ' || oid::regprocedure::text, proowner, proacl FROM fns),
+grants AS (SELECT what, owner, x.grantor, x.grantee, x.privilege_type AS priv, x.is_grantable,
+    CASE WHEN x.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END AS name
+  FROM acls, aclexplode(acls.acl) AS x WHERE x.grantee <> owner AND x.grantee NOT IN (SELECT oid FROM supers))
+SELECT DISTINCT what FROM (
+  SELECT 'schema ' || nspname || ' belongs to ' || pg_get_userbyid(nspowner) AS what FROM ours WHERE nspowner NOT IN (SELECT oid FROM trusted)
+  UNION ALL SELECT 'table ' || oid::regclass::text || ' belongs to ' || pg_get_userbyid(relowner) FROM rels WHERE relowner NOT IN (SELECT oid FROM trusted)
+  UNION ALL SELECT 'function ' || oid::regprocedure::text || ' belongs to ' || pg_get_userbyid(proowner) FROM fns WHERE proowner NOT IN (SELECT oid FROM trusted)
+  UNION ALL SELECT 'type ' || t.oid::regtype::text || ' belongs to ' || pg_get_userbyid(t.typowner) FROM pg_type AS t JOIN ours ON ours.oid = t.typnamespace
+    WHERE t.typrelid = 0 AND t.typcategory <> 'A' AND t.typowner NOT IN (SELECT oid FROM trusted)
+  UNION ALL SELECT 'operator ' || o.oid::regoperator::text FROM pg_operator AS o JOIN ours ON ours.oid = o.oprnamespace
+  UNION ALL SELECT 'rule ' || r.rulename || ' on ' || rels.oid::regclass::text FROM pg_rewrite AS r JOIN rels ON rels.oid = r.ev_class WHERE rels.relkind NOT IN ('v', 'm')
+  UNION ALL SELECT 'trigger ' || g.tgname || ' on ' || rels.oid::regclass::text FROM pg_trigger AS g JOIN rels ON rels.oid = g.tgrelid
+    WHERE NOT g.tgisinternal AND g.tgfoid NOT IN (SELECT oid FROM fns)
+  UNION ALL SELECT what || ' is granted to ' || name FROM grants WHERE grantee NOT IN (SELECT oid FROM known)
+  UNION ALL SELECT what || ' gives ' || name || ' ' || priv FROM grants WHERE priv IN ('CREATE', 'TRIGGER', 'REFERENCES')
+  UNION ALL SELECT what || ' gives ' || name || ' ' || priv || ' with the right to pass it on, or by another role than its owner' FROM grants WHERE is_grantable OR grantor <> owner
+  UNION ALL SELECT 'the database belongs to ' || pg_get_userbyid(datdba) FROM pg_database WHERE datname = current_database()
+    AND datdba NOT IN (SELECT oid FROM supers UNION SELECT oid FROM pg_roles WHERE rolname = 'kypost_owner')
+  UNION ALL SELECT 'the database gives ' || CASE WHEN x.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END || ' CREATE'
+    FROM pg_database AS d, aclexplode(d.datacl) AS x WHERE d.datname = current_database() AND x.privilege_type = 'CREATE'
+    AND x.grantee <> d.datdba AND x.grantee NOT IN (SELECT oid FROM supers)
+  UNION ALL SELECT 'default privileges of ' || pg_get_userbyid(d.defaclrole) || ' give ' || CASE WHEN x.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END || ' ' || x.privilege_type
+    FROM pg_default_acl AS d, aclexplode(d.defaclacl) AS x
+    WHERE (d.defaclnamespace IN (SELECT oid FROM ours)
+        OR d.defaclnamespace = 0 AND pg_get_userbyid(d.defaclrole) IN (current_user, 'kypost_owner', 'kypost_sysfn'))
+      AND x.grantee <> d.defaclrole AND x.grantee NOT IN (SELECT oid FROM supers)
+      AND NOT (x.grantee = 0 AND d.defaclobjtype IN ('f', 'T')) -- what PostgreSQL gives PUBLIC anyway
+) AS found ORDER BY what`
+
+// refuseStrangers refuses a database whose KyPost schemas provisioning did not make itself.
+// 09_ownership.sql gives their SECURITY DEFINER functions to kypost_sysfn, which reads the
+// capability keys, and this transaction runs their code as a superuser; on the per-store
+// layout the runtime role owns these schemas and could have put anything there. Such a
+// database is not converted: the shared layout starts in a new one.
+func refuseStrangers(ctx context.Context, tx pgx.Tx) error {
+	var perStore bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname LIKE 'kypost\_f\_%')
+		OR to_regnamespace('kypost_rls') IS NULL AND EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = ANY ($1))`, schemas).Scan(&perStore); err != nil {
+		return err
+	}
+	if perStore {
+		return errors.New("this database holds KyPost's earlier per-store layout (kypost_f_* or fixed schemas a server created); it is not converted: provision a new, empty database")
+	}
+	rows, err := tx.Query(ctx, strangersSQL, schemas)
+	if err != nil {
+		return err
+	}
+	found, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	more := ""
+	if n := len(found) - 10; n > 0 {
+		found, more = found[:10], fmt.Sprintf("; and %d more", n)
+	}
+	return fmt.Errorf("KyPost's schemas in this database are not only provisioning's own: %s%s; remove that, or provision a new, empty database", strings.Join(found, "; "), more)
 }
 
 func syncKeys(ctx context.Context, tx pgx.Tx, scope []dbbackend.ScopeKey, purge []PurgeKey) error {

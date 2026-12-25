@@ -107,9 +107,9 @@ func (s NativeOutbound) returnJob(ctx context.Context, box *mailbox.Store, key [
 	told := false
 	err := box.ReturnOutbound(ctx, key, id, slices.Collect(maps.Keys(refused)), s.now(), func(job mailbox.OutboundJob, r mailbox.Returned) []byte {
 		missed, told = missedBy(job, r, refused), true
-		if job.AutoReply || job.System {
+		if job.AutoReply || job.System || job.Calendar != "" {
 			missed = nil
-			return nil // nobody wrote it, so nobody waits to hear of it
+			return nil // nobody wrote it, or KyCalendar tells them, so nobody waits to hear of it
 		}
 		return returnNotice(job, missed, r, s.now())
 	})
@@ -117,7 +117,7 @@ func (s NativeOutbound) returnJob(ctx context.Context, box *mailbox.Store, key [
 		return err
 	}
 	if told && len(missed) == 0 {
-		s.Logger.Info("queued automatic mail ended unsent", "correlation_id", id)
+		s.Logger.Info("queued automatic or calendar mail ended unsent", "correlation_id", id)
 	}
 	s.logReturned(id, missed)
 	return nil

@@ -47,7 +47,9 @@ var holdRulings = map[string]string{
 	"POST /api/auth/mfa/push/poll":            "says only whether the push was approved; finish is refused",
 	// Signed by another app of the suite: a send is refused where it is admitted.
 	"POST /api/calendar/itip/send":      "nothing is sent: sendadmit and the outbox ask the organisation",
-	"POST /api/calendar/itip/sealed":    "refused (admitSealed)",
+	"POST /api/calendar/itip/sealed":    "refused (admitSealed, calendarSend)",
+	"POST /api/calendar/recipients":     "refused",
+	"POST /api/calendar/itip/states":    "gives out only what became of the person's earlier messages, by their IDs",
 	"POST /api/calendar/booking/sealed": "refused (admitSealed)",
 	"POST /api/suite/kypulse/alert":     "refused (sendadmit)",
 	"POST /api/calendar/enrolled":       "gives nothing out: marks held invitations due, and the poller asks before it delivers",

@@ -57,6 +57,16 @@ func RequirePostgres(t testing.TB) {
 // using it must not run in parallel with other store tests of the same binary.
 func FreshDatabaseForTest(t testing.TB) string {
 	t.Helper()
+	fresh := NewDatabaseForTest(t)
+	UseDatabaseForTest(t, fresh)
+	return fresh
+}
+
+// NewDatabaseForTest creates the database of FreshDatabaseForTest and leaves this process where
+// it is: work an earlier test left behind (Owe) would create the catalog in a database that must
+// still be empty when it is provisioned. UseDatabaseForTest follows.
+func NewDatabaseForTest(t testing.TB) string {
+	t.Helper()
 	if !testing.Testing() {
 		panic("dbbackend: test hook called outside a test binary")
 	}
@@ -78,18 +88,23 @@ func FreshDatabaseForTest(t testing.TB) string {
 		t.Fatal(err)
 	}
 	u.Path = "/" + name
-	fresh := u.String()
-	SetURLForTest(t, fresh)
-	productionNames.Store(true)
 	t.Cleanup(func() {
-		productionNames.Store(false)
 		db, err := sql.Open("pgx", base)
 		if err == nil {
 			_, _ = db.Exec(`DROP DATABASE IF EXISTS ` + name + ` WITH (FORCE)`)
 			_ = db.Close()
 		}
 	})
-	return fresh
+	return u.String()
+}
+
+// UseDatabaseForTest points this process at a NewDatabaseForTest database, with production
+// schema names, until the test ends.
+func UseDatabaseForTest(t testing.TB, rawURL string) {
+	t.Helper()
+	SetURLForTest(t, rawURL)
+	productionNames.Store(true)
+	t.Cleanup(func() { productionNames.Store(false) })
 }
 
 // LockTimeoutForTest makes this process's connections wait at most lock for a lock, as the
@@ -429,4 +444,12 @@ func KindsForTest() []Kind {
 	kindsMu.Lock()
 	defer kindsMu.Unlock()
 	return slices.SortedFunc(maps.Values(kinds), func(a, b Kind) int { return strings.Compare(a.Name, b.Name) })
+}
+
+// KnowFixedDDLForTest makes digest one that an earlier release ran on schema, until the test
+// ends.
+func KnowFixedDDLForTest(t testing.TB, schema, digest string) {
+	was := fixedDDL
+	fixedDDL = schema + " " + digest + "\n" + was
+	t.Cleanup(func() { fixedDDL = was })
 }
