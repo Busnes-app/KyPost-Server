@@ -9,6 +9,8 @@ Both sides change together; this file is the one copy of the contract.
 Status: sections 1 to 4 are built (P5). Section 5, booking mail, was agreed with KyCalendar on
 9 Dec 2026 (P6), and its AAD was widened after KyPost #869's security review (agreed on MySlop
 `kycalendar-e2ee` 16185/16189). KyPost's half is built; KyCalendar's sending call comes later.
+Version 2, for guests outside, is agreed and not built:
+[calendar-sealed-send-v2.md](calendar-sealed-send-v2.md).
 
 Three flows:
 

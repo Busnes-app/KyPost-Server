@@ -1,0 +1,172 @@
+package kycalendar
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/Busnes-app/ky-primitives/xwing"
+)
+
+// sealedV2File is also KyCalendar's internal/clientitip/testdata/calendar-sealed-send-v2.json, byte for byte.
+func sealedV2File(t *testing.T) []byte {
+	t.Helper()
+	raw, err := os.ReadFile("../../../testdata/calendar-sealed-send-v2.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// sealedV2 is the part of the shared examples that this test reads.
+type sealedV2 struct {
+	Payload struct {
+		Seed           []byte
+		Info           string
+		AAD            []string
+		Object, Record string
+		Body           map[string]any
+	}
+	Inbound struct {
+		Seed       []byte
+		Info       string
+		AAD        []string
+		EventID    string         `json:"event_id"`
+		SkeletonOf string         `json:"skeleton_of"`
+		InboxKey   map[string]any `json:"inbox_key"`
+		Body       map[string]any
+	}
+	Classes []struct {
+		Finding, Class string
+		Answer         *struct{ Code string }
+	}
+	Answers struct{ Final, Again []struct{ Code string } }
+	Objects []struct {
+		Name    string
+		Lines   []string
+		Changes []struct{ Name, Find, Put, Answer string }
+	}
+	Skeletons []struct {
+		Name     string
+		Parts    []struct{ Lines []string }
+		Skeleton []string
+		Code     string
+	}
+}
+
+func crlf(lines []string) string { return strings.Join(lines, "\r\n") + "\r\n" }
+
+func bindV2(fields ...string) []byte {
+	var b []byte
+	for _, f := range fields {
+		b = append(binary.BigEndian.AppendUint32(b, uint32(len(f))), f...)
+	}
+	return b
+}
+
+// opensOnly checks that body's sealed bytes open to plain under aad, and under no other value of any field.
+func opensOnly(t *testing.T, seed []byte, info string, aad []string, body map[string]any, plain []byte) xwing.PrivateKey {
+	t.Helper()
+	key, err := xwing.FromSeed(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := base64.StdEncoding.DecodeString(body["sealed"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := xwing.Open(key, []byte(info), bindV2(aad...), sealed); err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("doesn't open to its object: %v %q", err, got)
+	}
+	for i := range aad {
+		other := slices.Clone(aad)
+		other[i] += "x"
+		if _, err := xwing.Open(key, []byte(info), bindV2(other...), sealed); err == nil {
+			t.Errorf("opens with another field %d (%s)", i, aad[i])
+		}
+	}
+	return key
+}
+
+// inBody checks that aad is the named fields, in order.
+func inBody(t *testing.T, aad []string, from map[string]any, names ...string) {
+	t.Helper()
+	for i, n := range names {
+		if n != "" && fmt.Sprint(from[n]) != aad[i] {
+			t.Errorf("bound field %d is %q, %s is %v", i, aad[i], n, from[n])
+		}
+	}
+}
+
+// The examples both servers build version 2 against are sound in themselves: what is sealed opens
+// only as bound, each change applies, and every code used is one of the closed table's.
+func TestSealedV2Examples(t *testing.T) {
+	var ex sealedV2
+	dec := json.NewDecoder(bytes.NewReader(sealedV2File(t)))
+	dec.UseNumber()
+	if err := dec.Decode(&ex); err != nil {
+		t.Fatal(err)
+	}
+	codes := map[string]bool{"": true}
+	for _, a := range slices.Concat(ex.Answers.Final, ex.Answers.Again) {
+		if a.Code != "" && codes[a.Code] {
+			t.Errorf("%s stands twice", a.Code)
+		}
+		codes[a.Code] = true
+	}
+	for _, c := range ex.Classes {
+		if c.Answer != nil && !codes[c.Answer.Code] {
+			t.Errorf("%s seen as %s: unknown code %s", c.Finding, c.Class, c.Answer.Code)
+		}
+	}
+	objects := map[string]string{}
+	for _, o := range ex.Objects {
+		objects[o.Name] = crlf(o.Lines)
+		for _, c := range o.Changes {
+			if strings.Count(objects[o.Name], c.Find) != 1 || c.Find == c.Put || !codes[c.Answer] {
+				t.Errorf("%s, %s: doesn't change one place or has an unknown code", o.Name, c.Name)
+			}
+		}
+	}
+	p := ex.Payload
+	opensOnly(t, p.Seed, p.Info, p.AAD, p.Body, bindV2(objects[p.Object], p.Record))
+	inBody(t, p.AAD, p.Body, "version", "cell", "org_id", "sender_account", "from", "recipient", "class", "method", "message_id", "key_version", "expires")
+
+	in := ex.Inbound
+	for _, s := range ex.Skeletons {
+		if (s.Code == "") != (len(s.Skeleton) > 0) {
+			t.Errorf("%s: has to have a skeleton or a code", s.Name)
+		}
+		for _, l := range s.Skeleton {
+			if len(l) > 75 {
+				t.Errorf("%s: a line of %d bytes", s.Name, len(l))
+			}
+		}
+		if s.Name != in.SkeletonOf {
+			continue
+		}
+		key := opensOnly(t, in.Seed, in.Info, in.AAD, in.Body, []byte(crlf(s.Parts[0].Lines)))
+		if in.Body["skeleton"] != crlf(s.Skeleton) {
+			t.Error("the hand-over carries another skeleton")
+		}
+		if hash := sha256.Sum256(key.Public().Bytes()); in.InboxKey["inbox_key_hash"] != hex.EncodeToString(hash[:]) ||
+			in.InboxKey["inbox_key"] != base64.StdEncoding.EncodeToString(key.Public().Bytes()) {
+			t.Error("the inbox key isn't the one sealed to")
+		}
+		inBody(t, in.AAD, in.Body, "version", "", "org_id", "", "from", "method", "", "inbox_key_version", "inbox_key_hash", "proof")
+		inBody(t, in.AAD, in.InboxKey, "", "cell", "org_id", "account", "", "", "", "inbox_key_version", "inbox_key_hash")
+		if in.AAD[6] != in.EventID {
+			t.Error("another event ID is bound")
+		}
+		return
+	}
+	t.Error("no skeleton for the hand-over")
+}

@@ -1,0 +1,1254 @@
+{
+  "format": "calendar-sealed-send/2",
+  "about": "Shared examples for KyPost's docs/calendar-sealed-send-v2.md. The same bytes in both repositories: KyPost-Server testdata/ and KyCalendar internal/clientitip/testdata/. All keys are test keys. 'lines' are joined with CRLF and end with one. A change replaces 'find', which stands exactly once in the joined text, with 'put'; an empty 'answer' means accepted. The objects are written after what each program documents or sends; none is a real person's mail.",
+  "limits": {"object_bytes": 40960, "sealed_bytes": 45056, "skeleton_bytes": 65536, "expires_ahead_seconds": 86400, "clock_seconds": 300},
+  "payload": {
+    "seed": "wZ+sSgO6G0aUyQ5njOHxSX0IjmwbxPUqoox1foU2Fx4=",
+    "info": "kycalendar/e2ee/v3/kypost-mail",
+    "aad": ["2", "us-east-2", "org_1", "usr_anna", "anna@example.com", "bob@example.net", "outside", "REQUEST", "q0ZxAAECAwQFBgcICQoLDA", "3", "1798275600"],
+    "object": "request",
+    "record": "",
+    "body": {
+      "cell": "us-east-2",
+      "class": "outside",
+      "expires": 1798275600,
+      "from": "anna@example.com",
+      "issuer": "https://id.example",
+      "key_version": 3,
+      "message_id": "q0ZxAAECAwQFBgcICQoLDA",
+      "method": "REQUEST",
+      "org_id": "org_1",
+      "recipient": "bob@example.net",
+      "sealed": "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",
+      "sender_account": "usr_anna",
+      "sub": "sub_anna",
+      "version": 2
+    }
+  },
+  "inbound": {
+    "seed": "r6az/Ta+EOHghlx53W4KB3KkAkBGK16n7R40ChiHvR4=",
+    "info": "kycalendar/e2ee/v3/kypost-inbound",
+    "aad": [
+      "2",
+      "us-east-2",
+      "org_1",
+      "usr_anna",
+      "bob@example.net",
+      "REPLY",
+      "kypost-inbound-000102030405060708090a0b0c0d0e0f",
+      "4",
+      "b7f1737b718108a33ca451e90832173a16a347d3ef04ec840ebb477ce92838ff",
+      "sender"
+    ],
+    "event_id": "kypost-inbound-000102030405060708090a0b0c0d0e0f",
+    "skeleton_of": "answer in the form Gmail writes",
+    "inbox_key": {
+      "account": "usr_anna",
+      "cell": "us-east-2",
+      "enrolled": true,
+      "inbox_key": "ZpmVu6DASgCYZEMB8jrL3ZS12BOaUzGYrIJumStEw7ynMXfJQ7xzJmHJT5xmnFwz7smcaGYT2SZ2+bgsXUoFZvw9I4t3HYqZFJU3qDGI1rkSV3MuN7TOJBeBScucxBXKZ3tlrMRWaopy1llqiLGpZowYs7ctTcYTONPG87nEZ4G6tkuPq9WnK6fLrFF/zeZAIyapD7aOp9UmuOgF59WmBpgDzfiUvYh4cKcLQaCra7ArdvkBP7twyzGgqDAU+ABhocScZcqN50Y2IydmIkJ1lKCnruE6YZEPu+N8LXl/fwhly9U5/pLMSDvCZIodDVdZoLY+gzEff5YapEswrjK5WpCxjuOBIHMT+QYNeyjE5Fk77uQM42auJPVCYccqyvNTiUGIlSlAmqAgx0gWFsNURzaQgcpMJso2n0BRr9dRE4FaB9t/dVg7+VoXFlzPpqOYGTkAdkVY/REmwJhxSgYzYHFG+vHMAre8GEepDyttkhxLZPKE2tyL2vSzIXOjGiHBKyK6YQCutiA/D5ArDHLKxUVjoACQvDMD4wVNtZmS9HSksrcGR1mtJ5aVjKN681tVbABPeBsP6cwhbAaDCrcJcoeRuKlZnbtiR6qoSRJByeB5bnF9U+QoKbdxS6tMMtvPjtqgH5DEzAvHLtm107s9FuM3xxIo2DxlCVhIFaN2sPN03UcZQfFrFknArueg2AYtlfO1d3G6IoyJR4DOfTBGdQbJGDlIKCqnuBY76mi3MGh7nCw0x3Bw2CetzHaQUsFSFVtryJyfB4sFUkqEy4imm5CZ0wMIZQKWcRdtUyBbjWvMAqiZ5mwAyeuUY/oMD/aOXge5OKVaE2C8CoaO/MdMNLNyDQWnk/Y/biicPOkLP5mQ7/hY7WLH15lJYpnOvTCQt+d5A+NPWBijWMiqyhsqZIOM9YaDBHu/QafCssqGE+ybqxBk/hSIKLSm19XBliwubKMNQmWRr1Cv3qIH4mNgdJHIH2SGDCti+KWOa9MUlVhE8+AdqDltBkIxRwkQBmIFu1LO8NkxIUOQPIMpxggVaHa7ZkGb7FpsjSmtkRYFsjgwqsQ7dlPMUKaFM/J8tApl7tJ4J7orFfINvfsutbU6GOkyR8Uk4bRuFMAkRkMETgw5YLhi05tbFeGAf1SoTgtep1d/HUAFknUAWAacEwAPHswg2Uxkg9a5B6KTJGEsd/UEEIlSN7UwXlFt5WYVcXo8SvzHPcWLlBMzPzC3EQEibxK+1CMXZPsCxQU8gNgDS+Mi9WhsrdK97acxMxyZItdXekYZDscdN9hJTqBiNTYX8lGzuyJZckdiVAsRTPg9YXWPYKxQBxMdJAtUojYxYhBEgmaZJ7R5fEKzC1Y5lMNpLSW7XacFbChPYMhwa5e1qJtHt4A4rqyBp8xql+sXSXhQ8ikeC6ixswl0YZslf/TCaxKSBjuKQGSvVhc56lO25zzM5iENvPfCddQfFgBkuxGTnrvJIXh/yqlWDCkup4RsK1sqKvyT3SAkmwtQD9BnWFyxp2YRkgMJOfSzNsqrM2A05151oLGJyqqrH39/U44Duu5yk8PyBjpdKC3HHZdyS5E+V8hQTRlG8oot6hNMezNx0Cyg3yG8kG2MpUUBpe8jfg==",
+      "inbox_key_hash": "b7f1737b718108a33ca451e90832173a16a347d3ef04ec840ebb477ce92838ff",
+      "inbox_key_version": 4,
+      "org_id": "org_1"
+    },
+    "body": {
+      "from": "bob@example.net",
+      "inbox_key_hash": "b7f1737b718108a33ca451e90832173a16a347d3ef04ec840ebb477ce92838ff",
+      "inbox_key_version": 4,
+      "issuer": "https://id.example",
+      "method": "REPLY",
+      "org_id": "org_1",
+      "proof": "sender",
+      "sealed": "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",
+      "skeleton": "BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nDTSTAMP:20261226T101500Z\r\nORGANIZER:mailto:anna@example.com\r\nSEQUENCE:0\r\nUID:lunch-1\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+      "sub": "sub_anna",
+      "version": 2
+    }
+  },
+  "classes": [
+    {"finding": "outside", "class": "outside", "answer": null},
+    {"finding": "outside", "class": "krotri", "answer": {"status": 409, "code": "now_outside"}},
+    {"finding": "krotri_key", "class": "outside", "answer": {"status": 409, "code": "encryption_required"}},
+    {"finding": "krotri_key", "class": "krotri", "answer": {"status": 409, "code": "krotri_no_key"}},
+    {"finding": "krotri_no_key", "class": "outside", "answer": {"status": 409, "code": "encryption_required"}},
+    {"finding": "krotri_no_key", "class": "krotri", "answer": {"status": 409, "code": "krotri_no_key"}},
+    {"finding": "own_domain_nobody", "class": "outside", "answer": {"status": 409, "code": "encryption_required"}},
+    {"finding": "own_domain_nobody", "class": "krotri", "answer": {"status": 409, "code": "krotri_no_key"}},
+    {"finding": "other_krotri_server", "class": "outside", "answer": {"status": 409, "code": "encryption_required"}},
+    {"finding": "other_krotri_server", "class": "krotri", "answer": {"status": 409, "code": "krotri_no_key"}},
+    {"finding": "list_missing", "class": "outside", "answer": {"status": 503, "code": "directory_unavailable"}},
+    {"finding": "list_missing", "class": "krotri", "answer": {"status": 503, "code": "directory_unavailable"}},
+    {"finding": "list_stale", "class": "outside", "answer": {"status": 503, "code": "directory_unavailable"}},
+    {"finding": "list_stale", "class": "krotri", "answer": {"status": 503, "code": "directory_unavailable"}}
+  ],
+  "answers": {
+    "final": [
+      {"status": 202, "outcome": "sent"},
+      {"status": 202, "outcome": "queued"},
+      {"status": 200, "outcome": "duplicate"},
+      {"status": 400, "code": "bad_body"},
+      {"status": 403, "code": "external_send_blocked"},
+      {"status": 409, "code": "now_outside"},
+      {"status": 409, "code": "encryption_required"},
+      {"status": 409, "code": "krotri_no_key"},
+      {"status": 409, "code": "encryption_failed"},
+      {"status": 409, "code": "bad_from"},
+      {"status": 409, "code": "bad_recipient"},
+      {"status": 409, "code": "sending_off"},
+      {"status": 409, "code": "no_invitation"},
+      {"status": 409, "code": "too_many_open"},
+      {"status": 409, "code": "too_many_changes"},
+      {"status": 409, "code": "address_limit"},
+      {"status": 410, "code": "expired"},
+      {"status": 422, "code": "bad_seal"},
+      {"status": 422, "code": "bad_ics"},
+      {"status": 422, "code": "too_many_recipients"},
+      {"status": 422, "code": "suppressed"},
+      {"status": 422, "code": "send_safety"}
+    ],
+    "again": [
+      {"status": 401, "code": "bad_signature"},
+      {"status": 403, "code": "send_paused"},
+      {"status": 404, "code": "kycalendar_off"},
+      {"status": 404, "code": "sealed_off"},
+      {"status": 404, "code": "no_user"},
+      {"status": 409, "code": "no_mailbox"},
+      {"status": 429, "code": "rate_limited"},
+      {"status": 429, "code": "invite_limit"},
+      {"status": 503, "code": "unavailable"},
+      {"status": 503, "code": "smtp_failed"},
+      {"status": 503, "code": "directory_unavailable"},
+      {"status": 500},
+      {"status": 502},
+      {"status": 504}
+    ],
+    "unknown": [{"status": 404}, {"status": 404, "code": "something_new"}, {"status": 409, "code": "something_new"}, {"status": 200, "outcome": "something_new"}]
+  },
+  "inbound_answers": [
+    {"status": 200, "outcome": "pending", "then": "done"},
+    {"status": 200, "outcome": "duplicate", "then": "done"},
+    {"status": 200, "outcome": "pending", "then": "done", "refresh_key": true, "ask_key": true},
+    {"status": 400, "code": "bad_body", "then": "done", "count": "refused"},
+    {"status": 404, "code": "no_user", "then": "done"},
+    {"status": 409, "code": "stale_key", "then": "done", "count": "stale_key", "ask_key": true},
+    {"status": 422, "code": "bad_itip", "then": "done", "count": "refused"},
+    {"status": 401, "code": "bad_signature", "then": "again"},
+    {"status": 403, "code": "org_not_active", "then": "again"},
+    {"status": 409, "code": "inbox_full", "then": "again"},
+    {"status": 429, "code": "rate_limited", "then": "again"},
+    {"status": 500, "then": "again"},
+    {"status": 503, "code": "unavailable", "then": "again"},
+    {"status": 404, "then": "again"},
+    {"status": 404, "code": "e2ee_off", "then": "again"},
+    {"status": 409, "code": "something_new", "then": "again"}
+  ],
+  "states": [
+    {"state": "waiting", "end": false},
+    {"state": "handed_over", "end": true},
+    {"state": "expired", "end": true},
+    {"state": "unknown", "end": true},
+    {"state": "failed", "code": "suppressed", "end": true},
+    {"state": "failed", "code": "now_outside", "end": true},
+    {"state": "failed", "code": "encryption_required", "end": true},
+    {"state": "failed", "code": "superseded", "end": true},
+    {"state": "failed", "code": "refused_by_server", "end": true},
+    {"state": "failed", "code": "uncertain", "end": true}
+  ],
+  "objects": [
+    {
+      "name": "request",
+      "method": "REQUEST",
+      "from": "anna@example.com",
+      "recipient": "bob@example.net",
+      "lines": [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Example//Calendar//EN",
+        "METHOD:REQUEST",
+        "BEGIN:VTIMEZONE",
+        "TZID:Europe/Berlin",
+        "BEGIN:STANDARD",
+        "DTSTART:19701025T030000",
+        "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU",
+        "TZOFFSETFROM:+0200",
+        "TZOFFSETTO:+0100",
+        "END:STANDARD",
+        "BEGIN:DAYLIGHT",
+        "DTSTART:19700329T020000",
+        "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU",
+        "TZOFFSETFROM:+0100",
+        "TZOFFSETTO:+0200",
+        "END:DAYLIGHT",
+        "END:VTIMEZONE",
+        "BEGIN:VEVENT",
+        "UID:lunch-1",
+        "SEQUENCE:0",
+        "DTSTAMP:20261225T090000Z",
+        "DTSTART;TZID=Europe/Berlin:20270112T120000",
+        "DTEND;TZID=Europe/Berlin:20270112T130000",
+        "STATUS:CONFIRMED",
+        "SUMMARY:Lunch",
+        "LOCATION:Café Süd\\, Berlin",
+        "DESCRIPTION:Bring the plans.\\nSee you there.",
+        "ORGANIZER;CN=Anna Beispiel:mailto:anna@example.com",
+        "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@example.net",
+        "END:VEVENT",
+        "END:VCALENDAR"
+      ],
+      "changes": [
+        {
+          "name": "second ATTENDEE",
+          "find": "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@example.net\r\n",
+          "put": "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@example.net\r\nATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:cleo@example.net\r\n",
+          "answer": "bad_ics"
+        },
+        {"name": "somebody else is the ATTENDEE", "find": "mailto:bob@example.net", "put": "mailto:cleo@example.net", "answer": "bad_recipient"},
+        {"name": "somebody else is the ORGANIZER", "find": "mailto:anna@example.com", "put": "mailto:eve@example.com", "answer": "bad_recipient"},
+        {"name": "no ATTENDEE", "find": "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@example.net\r\n", "put": "", "answer": "bad_ics"},
+        {"name": "the guest has answered already", "find": "PARTSTAT=NEEDS-ACTION", "put": "PARTSTAT=ACCEPTED", "answer": "bad_ics"},
+        {"name": "no RSVP", "find": ";RSVP=TRUE", "put": "", "answer": "bad_ics"},
+        {"name": "ATTENDEE with CN and CUTYPE", "find": "ATTENDEE;ROLE", "put": "ATTENDEE;CN=Bob;CUTYPE=INDIVIDUAL;ROLE", "answer": ""},
+        {"name": "DELEGATED-FROM", "find": "ATTENDEE;ROLE", "put": "ATTENDEE;DELEGATED-FROM=\"mailto:cleo@example.net\";ROLE", "answer": "bad_ics"},
+        {"name": "DELEGATED-TO", "find": "ATTENDEE;ROLE", "put": "ATTENDEE;DELEGATED-TO=\"mailto:cleo@example.net\";ROLE", "answer": "bad_ics"},
+        {"name": "X- parameter", "find": "ATTENDEE;ROLE", "put": "ATTENDEE;X-NUM-GUESTS=0;ROLE", "answer": "bad_ics"},
+        {"name": "SENT-BY", "find": "ORGANIZER;CN", "put": "ORGANIZER;SENT-BY=\"mailto:eve@example.com\";CN", "answer": "bad_ics"},
+        {"name": "DIR", "find": "ORGANIZER;CN", "put": "ORGANIZER;DIR=\"ldap://example.com/anna\";CN", "answer": "bad_ics"},
+        {"name": "ALTREP", "find": "DESCRIPTION:", "put": "DESCRIPTION;ALTREP=\"https://example.com/1\":", "answer": "bad_ics"},
+        {"name": "LANGUAGE", "find": "SUMMARY:", "put": "SUMMARY;LANGUAGE=en:", "answer": "bad_ics"},
+        {"name": "CATEGORIES", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nCATEGORIES:PRIVATE\r\n", "answer": "bad_ics"},
+        {"name": "COMMENT", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nCOMMENT:hello\r\n", "answer": "bad_ics"},
+        {"name": "CONTACT", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nCONTACT:Anna\r\n", "answer": "bad_ics"},
+        {"name": "CLASS", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nCLASS:PRIVATE\r\n", "answer": "bad_ics"},
+        {"name": "PRIORITY", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nPRIORITY:1\r\n", "answer": "bad_ics"},
+        {"name": "CREATED", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nCREATED:20261225T090000Z\r\n", "answer": "bad_ics"},
+        {"name": "LAST-MODIFIED", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nLAST-MODIFIED:20261225T090000Z\r\n", "answer": "bad_ics"},
+        {"name": "ATTACH", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nATTACH:https://example.com/a.pdf\r\n", "answer": "bad_ics"},
+        {"name": "GEO", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nGEO:52.5;13.4\r\n", "answer": "bad_ics"},
+        {"name": "RESOURCES", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nRESOURCES:BEAMER\r\n", "answer": "bad_ics"},
+        {"name": "RELATED-TO", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nRELATED-TO:other-1\r\n", "answer": "bad_ics"},
+        {"name": "REQUEST-STATUS", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nREQUEST-STATUS:2.0;Success\r\n", "answer": "bad_ics"},
+        {"name": "COMPLETED", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nCOMPLETED:20261225T090000Z\r\n", "answer": "bad_ics"},
+        {"name": "X-ALT-DESC", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nX-ALT-DESC:<b>hello</b>\r\n", "answer": "bad_ics"},
+        {"name": "two SUMMARY lines", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nSUMMARY:A second one\r\n", "answer": "bad_ics"},
+        {"name": "DTEND and DURATION", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nDURATION:PT1H\r\n", "answer": "bad_ics"},
+        {"name": "RECURRENCE-ID without its event", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nRECURRENCE-ID:20270112T110000Z\r\n", "answer": "bad_ics"},
+        {"name": "URL", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nURL:https://example.com/lunch\r\n", "answer": ""},
+        {"name": "CONFERENCE", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nCONFERENCE;VALUE=URI:https://example.com/room\r\n", "answer": ""},
+        {"name": "TRANSP", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nTRANSP:TRANSPARENT\r\n", "answer": ""},
+        {
+          "name": "an alarm",
+          "find": "SUMMARY:Lunch\r\n",
+          "put": "SUMMARY:Lunch\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\n",
+          "answer": "bad_ics"
+        },
+        {"name": "no UID", "find": "UID:lunch-1\r\n", "put": "", "answer": "bad_ics"},
+        {"name": "no SEQUENCE", "find": "SEQUENCE:0\r\n", "put": "", "answer": "bad_ics"},
+        {"name": "no DTSTAMP", "find": "DTSTAMP:20261225T090000Z\r\n", "put": "", "answer": "bad_ics"},
+        {"name": "no DTSTART", "find": "DTSTART;TZID=Europe/Berlin:20270112T120000\r\n", "put": "", "answer": "bad_ics"},
+        {"name": "no STATUS", "find": "STATUS:CONFIRMED\r\n", "put": "", "answer": "bad_ics"},
+        {"name": "no ORGANIZER", "find": "ORGANIZER;CN=Anna Beispiel:mailto:anna@example.com\r\n", "put": "", "answer": "bad_ics"},
+        {"name": "no PRODID", "find": "PRODID:-//Example//Calendar//EN\r\n", "put": "", "answer": "bad_ics"},
+        {"name": "no METHOD", "find": "METHOD:REQUEST\r\n", "put": "", "answer": "bad_ics"},
+        {"name": "no VERSION", "find": "VERSION:2.0\r\n", "put": "", "answer": "bad_ics"},
+        {"name": "STATUS:TENTATIVE", "find": "STATUS:CONFIRMED", "put": "STATUS:TENTATIVE", "answer": ""},
+        {"name": "STATUS:CANCELLED in an invitation", "find": "STATUS:CONFIRMED", "put": "STATUS:CANCELLED", "answer": "bad_ics"},
+        {"name": "another METHOD than the body says", "find": "METHOD:REQUEST", "put": "METHOD:CANCEL", "answer": "bad_ics"},
+        {"name": "CALSCALE:GREGORIAN", "find": "VERSION:2.0\r\n", "put": "VERSION:2.0\r\nCALSCALE:GREGORIAN\r\n", "answer": ""},
+        {"name": "an X- line in the calendar", "find": "VERSION:2.0\r\n", "put": "VERSION:2.0\r\nX-WR-CALNAME:Private\r\n", "answer": "bad_ics"},
+        {"name": "a TZID without its VTIMEZONE", "find": "TZID:Europe/Berlin", "put": "TZID:Europe/Paris", "answer": "bad_ics"},
+        {
+          "name": "a VTIMEZONE nobody names",
+          "find": "BEGIN:VEVENT\r\n",
+          "put": "BEGIN:VTIMEZONE\r\nTZID:Europe/Paris\r\nBEGIN:STANDARD\r\nDTSTART:19701025T030000\r\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nBEGIN:DAYLIGHT\r\nDTSTART:19700329T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\n",
+          "answer": "bad_ics"
+        },
+        {"name": "TZNAME in a time zone", "find": "BEGIN:STANDARD\r\n", "put": "BEGIN:STANDARD\r\nTZNAME:CET\r\n", "answer": "bad_ics"},
+        {
+          "name": "a task beside the event",
+          "find": "END:VEVENT\r\n",
+          "put": "END:VEVENT\r\nBEGIN:VTODO\r\nUID:t1\r\nDTSTAMP:20261225T090000Z\r\nEND:VTODO\r\n",
+          "answer": "bad_ics"
+        },
+        {"name": "text after the calendar", "find": "END:VCALENDAR\r\n", "put": "END:VCALENDAR\r\nhello\r\n", "answer": "bad_ics"}
+      ]
+    },
+    {
+      "name": "all day",
+      "method": "REQUEST",
+      "from": "anna@example.com",
+      "recipient": "bob@example.net",
+      "lines": [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Example//Calendar//EN",
+        "METHOD:REQUEST",
+        "BEGIN:VEVENT",
+        "UID:fair-1",
+        "SEQUENCE:0",
+        "DTSTAMP:20261225T090000Z",
+        "DTSTART;VALUE=DATE:20270301",
+        "DTEND;VALUE=DATE:20270303",
+        "STATUS:TENTATIVE",
+        "SUMMARY:Fair",
+        "ORGANIZER;CN=Anna Beispiel:mailto:anna@example.com",
+        "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@example.net",
+        "END:VEVENT",
+        "END:VCALENDAR"
+      ],
+      "changes": []
+    },
+    {
+      "name": "repeating, with one changed date",
+      "method": "REQUEST",
+      "from": "anna@example.com",
+      "recipient": "bob@example.net",
+      "lines": [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Example//Calendar//EN",
+        "METHOD:REQUEST",
+        "BEGIN:VTIMEZONE",
+        "TZID:Europe/Berlin",
+        "BEGIN:STANDARD",
+        "DTSTART:19701025T030000",
+        "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU",
+        "TZOFFSETFROM:+0200",
+        "TZOFFSETTO:+0100",
+        "END:STANDARD",
+        "BEGIN:DAYLIGHT",
+        "DTSTART:19700329T020000",
+        "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU",
+        "TZOFFSETFROM:+0100",
+        "TZOFFSETTO:+0200",
+        "END:DAYLIGHT",
+        "END:VTIMEZONE",
+        "BEGIN:VEVENT",
+        "UID:standup-1",
+        "SEQUENCE:1",
+        "DTSTAMP:20261225T090000Z",
+        "DTSTART;TZID=Europe/Berlin:20270111T090000",
+        "DTEND;TZID=Europe/Berlin:20270111T091500",
+        "RRULE:FREQ=WEEKLY;COUNT=10",
+        "EXDATE;TZID=Europe/Berlin:20270118T090000",
+        "STATUS:CONFIRMED",
+        "SUMMARY:Standup",
+        "ORGANIZER;CN=Anna Beispiel:mailto:anna@example.com",
+        "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@example.net",
+        "END:VEVENT",
+        "BEGIN:VEVENT",
+        "UID:standup-1",
+        "SEQUENCE:1",
+        "DTSTAMP:20261225T090000Z",
+        "RECURRENCE-ID;TZID=Europe/Berlin:20270125T090000",
+        "DTSTART;TZID=Europe/Berlin:20270125T100000",
+        "DTEND;TZID=Europe/Berlin:20270125T101500",
+        "STATUS:CONFIRMED",
+        "SUMMARY:Standup",
+        "ORGANIZER;CN=Anna Beispiel:mailto:anna@example.com",
+        "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@example.net",
+        "END:VEVENT",
+        "END:VCALENDAR"
+      ],
+      "changes": [
+        {
+          "name": "another UID in one date",
+          "find": "UID:standup-1\r\nSEQUENCE:1\r\nDTSTAMP:20261225T090000Z\r\nRECURRENCE-ID",
+          "put": "UID:standup-2\r\nSEQUENCE:1\r\nDTSTAMP:20261225T090000Z\r\nRECURRENCE-ID",
+          "answer": "bad_ics"
+        }
+      ]
+    },
+    {
+      "name": "cancel",
+      "method": "CANCEL",
+      "from": "anna@example.com",
+      "recipient": "bob@example.net",
+      "lines": [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Example//Calendar//EN",
+        "METHOD:CANCEL",
+        "BEGIN:VTIMEZONE",
+        "TZID:Europe/Berlin",
+        "BEGIN:STANDARD",
+        "DTSTART:19701025T030000",
+        "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU",
+        "TZOFFSETFROM:+0200",
+        "TZOFFSETTO:+0100",
+        "END:STANDARD",
+        "BEGIN:DAYLIGHT",
+        "DTSTART:19700329T020000",
+        "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU",
+        "TZOFFSETFROM:+0100",
+        "TZOFFSETTO:+0200",
+        "END:DAYLIGHT",
+        "END:VTIMEZONE",
+        "BEGIN:VEVENT",
+        "UID:lunch-1",
+        "SEQUENCE:2",
+        "DTSTAMP:20261226T090000Z",
+        "DTSTART;TZID=Europe/Berlin:20270112T120000",
+        "DTEND;TZID=Europe/Berlin:20270112T130000",
+        "STATUS:CANCELLED",
+        "SUMMARY:Lunch",
+        "ORGANIZER;CN=Anna Beispiel:mailto:anna@example.com",
+        "ATTENDEE:mailto:bob@example.net",
+        "END:VEVENT",
+        "END:VCALENDAR"
+      ],
+      "changes": [
+        {"name": "without a title", "find": "SUMMARY:Lunch\r\n", "put": "", "answer": ""},
+        {"name": "STATUS:CONFIRMED in a cancellation", "find": "STATUS:CANCELLED", "put": "STATUS:CONFIRMED", "answer": "bad_ics"},
+        {"name": "LOCATION", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nLOCATION:Berlin\r\n", "answer": "bad_ics"},
+        {"name": "DESCRIPTION", "find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nDESCRIPTION:Sorry\r\n", "answer": "bad_ics"},
+        {"name": "no SEQUENCE", "find": "SEQUENCE:2\r\n", "put": "", "answer": "bad_ics"},
+        {
+          "name": "second ATTENDEE",
+          "find": "ATTENDEE:mailto:bob@example.net\r\n",
+          "put": "ATTENDEE:mailto:bob@example.net\r\nATTENDEE:mailto:cleo@example.net\r\n",
+          "answer": "bad_ics"
+        },
+        {"name": "somebody else is the ATTENDEE", "find": "mailto:bob@example.net", "put": "mailto:cleo@example.net", "answer": "bad_recipient"}
+      ]
+    },
+    {
+      "name": "reply",
+      "method": "REPLY",
+      "from": "anna@example.com",
+      "recipient": "bob@example.net",
+      "lines": [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Example//Calendar//EN",
+        "METHOD:REPLY",
+        "BEGIN:VEVENT",
+        "UID:theirs-1@example.net",
+        "SEQUENCE:1",
+        "DTSTAMP:20261226T100000Z",
+        "DTSTART:20270113T090000Z",
+        "DTEND:20270113T100000Z",
+        "SUMMARY:Review",
+        "COMMENT:Ten minutes late",
+        "ORGANIZER:mailto:bob@example.net",
+        "ATTENDEE;CN=Anna Beispiel;PARTSTAT=ACCEPTED:mailto:anna@example.com",
+        "END:VEVENT",
+        "END:VCALENDAR"
+      ],
+      "changes": [
+        {"name": "TENTATIVE", "find": "PARTSTAT=ACCEPTED", "put": "PARTSTAT=TENTATIVE", "answer": ""},
+        {"name": "DECLINED", "find": "PARTSTAT=ACCEPTED", "put": "PARTSTAT=DECLINED", "answer": ""},
+        {"name": "no answer", "find": "PARTSTAT=ACCEPTED", "put": "PARTSTAT=NEEDS-ACTION", "answer": "bad_ics"},
+        {"name": "delegated", "find": "PARTSTAT=ACCEPTED", "put": "PARTSTAT=DELEGATED", "answer": "bad_ics"},
+        {"name": "an answer for one date", "find": "DTSTAMP:20261226T100000Z", "put": "RECURRENCE-ID:20270113T090000Z\r\nDTSTAMP:20261226T100000Z", "answer": ""},
+        {
+          "name": "without SEQUENCE and times",
+          "find": "SEQUENCE:1\r\nDTSTAMP:20261226T100000Z\r\nDTSTART:20270113T090000Z\r\nDTEND:20270113T100000Z\r\n",
+          "put": "DTSTAMP:20261226T100000Z\r\n",
+          "answer": ""
+        },
+        {"name": "no DTSTAMP", "find": "DTSTAMP:20261226T100000Z\r\n", "put": "", "answer": "bad_ics"},
+        {"name": "STATUS", "find": "SUMMARY:Review\r\n", "put": "SUMMARY:Review\r\nSTATUS:CONFIRMED\r\n", "answer": "bad_ics"},
+        {"name": "DESCRIPTION", "find": "SUMMARY:Review\r\n", "put": "SUMMARY:Review\r\nDESCRIPTION:hello\r\n", "answer": "bad_ics"},
+        {"name": "for somebody else", "find": "mailto:anna@example.com", "put": "mailto:eve@example.com", "answer": "bad_recipient"},
+        {"name": "to another organizer", "find": "mailto:bob@example.net", "put": "mailto:cleo@example.net", "answer": "bad_recipient"},
+        {
+          "name": "second ATTENDEE",
+          "find": "ATTENDEE;CN=Anna Beispiel;PARTSTAT=ACCEPTED:mailto:anna@example.com\r\n",
+          "put": "ATTENDEE;CN=Anna Beispiel;PARTSTAT=ACCEPTED:mailto:anna@example.com\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:cleo@example.net\r\n",
+          "answer": "bad_ics"
+        }
+      ]
+    }
+  ],
+  "skeletons": [
+    {
+      "name": "answer in the form Gmail writes",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REPLY",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "PRODID:-//Google Inc//Google Calendar 70.9054//EN",
+            "VERSION:2.0",
+            "CALSCALE:GREGORIAN",
+            "METHOD:REPLY",
+            "BEGIN:VEVENT",
+            "DTSTART:20270112T110000Z",
+            "DTEND:20270112T120000Z",
+            "DTSTAMP:20261226T101500Z",
+            "ORGANIZER;CN=Anna Beispiel:mailto:anna@example.com",
+            "UID:lunch-1",
+            "ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;CN=bob",
+            " @example.net;X-NUM-GUESTS=0:mailto:bob@example.net",
+            "CREATED:20261225T090000Z",
+            "LAST-MODIFIED:20261226T101500Z",
+            "LOCATION:Café Süd\\, Berlin",
+            "SEQUENCE:0",
+            "STATUS:CONFIRMED",
+            "SUMMARY:Lunch",
+            "TRANSP:OPAQUE",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        },
+        {
+          "type": "application/ics",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "PRODID:-//Google Inc//Google Calendar 70.9054//EN",
+            "VERSION:2.0",
+            "CALSCALE:GREGORIAN",
+            "METHOD:REPLY",
+            "BEGIN:VEVENT",
+            "DTSTART:20270112T110000Z",
+            "DTEND:20270112T120000Z",
+            "DTSTAMP:20261226T101500Z",
+            "ORGANIZER;CN=Anna Beispiel:mailto:anna@example.com",
+            "UID:lunch-1",
+            "ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;CN=bob",
+            " @example.net;X-NUM-GUESTS=0:mailto:bob@example.net",
+            "CREATED:20261225T090000Z",
+            "LAST-MODIFIED:20261226T101500Z",
+            "LOCATION:Café Süd\\, Berlin",
+            "SEQUENCE:0",
+            "STATUS:CONFIRMED",
+            "SUMMARY:Lunch",
+            "TRANSP:OPAQUE",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "skeleton": [
+        "BEGIN:VCALENDAR",
+        "METHOD:REPLY",
+        "VERSION:2.0",
+        "BEGIN:VEVENT",
+        "DTSTAMP:20261226T101500Z",
+        "ORGANIZER:mailto:anna@example.com",
+        "SEQUENCE:0",
+        "UID:lunch-1",
+        "END:VEVENT",
+        "END:VCALENDAR"
+      ]
+    },
+    {
+      "name": "answer in the form Outlook writes, with METHOD after the time zone",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REPLY",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "PRODID:Microsoft Exchange Server 2010",
+            "VERSION:2.0",
+            "BEGIN:VTIMEZONE",
+            "TZID:W. Europe Standard Time",
+            "BEGIN:STANDARD",
+            "DTSTART:16010101T030000",
+            "TZOFFSETFROM:+0200",
+            "TZOFFSETTO:+0100",
+            "RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=10",
+            "END:STANDARD",
+            "BEGIN:DAYLIGHT",
+            "DTSTART:16010101T020000",
+            "TZOFFSETFROM:+0100",
+            "TZOFFSETTO:+0200",
+            "RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=3",
+            "END:DAYLIGHT",
+            "END:VTIMEZONE",
+            "METHOD:REPLY",
+            "BEGIN:VEVENT",
+            "ATTENDEE;PARTSTAT=DECLINED;CN=Bob:MAILTO:Bob@Example.net",
+            "COMMENT;LANGUAGE=en-US:\\n",
+            "UID:lunch-1",
+            "SUMMARY;LANGUAGE=en-US:Declined: Lunch",
+            "DTSTART;TZID=W. Europe Standard Time:20270112T120000",
+            "DTEND;TZID=W. Europe Standard Time:20270112T130000",
+            "CLASS:PUBLIC",
+            "PRIORITY:5",
+            "DTSTAMP:20261226T111500Z",
+            "TRANSP:OPAQUE",
+            "STATUS:CONFIRMED",
+            "SEQUENCE:0",
+            "ORGANIZER:MAILTO:anna@example.com",
+            "X-MICROSOFT-CDO-APPT-SEQUENCE:0",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "skeleton": [
+        "BEGIN:VCALENDAR",
+        "METHOD:REPLY",
+        "VERSION:2.0",
+        "BEGIN:VEVENT",
+        "DTSTAMP:20261226T111500Z",
+        "ORGANIZER:mailto:anna@example.com",
+        "SEQUENCE:0",
+        "UID:lunch-1",
+        "END:VEVENT",
+        "END:VCALENDAR"
+      ]
+    },
+    {
+      "name": "invitation in the form Outlook writes: Windows zone names, one of them unused, a long UID, an alarm",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REQUEST",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "BEGIN:VTIMEZONE",
+            "TZID:Pacific Standard Time",
+            "BEGIN:STANDARD",
+            "DTSTART:16010101T030000",
+            "TZOFFSETFROM:+0200",
+            "TZOFFSETTO:+0100",
+            "RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=10",
+            "END:STANDARD",
+            "BEGIN:DAYLIGHT",
+            "DTSTART:16010101T020000",
+            "TZOFFSETFROM:+0100",
+            "TZOFFSETTO:+0200",
+            "RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=3",
+            "END:DAYLIGHT",
+            "END:VTIMEZONE",
+            "BEGIN:VTIMEZONE",
+            "TZID:W. Europe Standard Time",
+            "BEGIN:STANDARD",
+            "DTSTART:16010101T030000",
+            "TZOFFSETFROM:+0200",
+            "TZOFFSETTO:+0100",
+            "RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=10",
+            "END:STANDARD",
+            "BEGIN:DAYLIGHT",
+            "DTSTART:16010101T020000",
+            "TZOFFSETFROM:+0100",
+            "TZOFFSETTO:+0200",
+            "RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=3",
+            "END:DAYLIGHT",
+            "END:VTIMEZONE",
+            "METHOD:REQUEST",
+            "BEGIN:VEVENT",
+            "ORGANIZER;CN=\"Beispiel, Bob\":mailto:Bob@Example.net",
+            "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=Anna:mailto:anna@example.com",
+            "ATTENDEE;ROLE=OPT-PARTICIPANT;PARTSTAT=ACCEPTED;CN=Cleo:mailto:cleo@example.org",
+            "UID:040000008200E00074C5B7101A82E00800000000D0A2B1C3D4E5F60000000000000000010000000A1B2C3D4E5F60718",
+            "SUMMARY:Review",
+            "DTSTART;TZID=\"W. Europe Standard Time\":20270113T100000",
+            "DTEND;TZID=\"W. Europe Standard Time\":20270113T110000",
+            "DTSTAMP:20261225T120000Z",
+            "SEQUENCE:0",
+            "STATUS:CONFIRMED",
+            "TRANSP:OPAQUE",
+            "BEGIN:VALARM",
+            "ACTION:DISPLAY",
+            "TRIGGER:-PT15M",
+            "END:VALARM",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "skeleton": [
+        "BEGIN:VCALENDAR",
+        "METHOD:REQUEST",
+        "VERSION:2.0",
+        "BEGIN:VTIMEZONE",
+        "TZID:W. Europe Standard Time",
+        "BEGIN:STANDARD",
+        "DTSTART:16010101T030000",
+        "RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=10",
+        "TZOFFSETFROM:+0200",
+        "TZOFFSETTO:+0100",
+        "END:STANDARD",
+        "BEGIN:DAYLIGHT",
+        "DTSTART:16010101T020000",
+        "RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=3",
+        "TZOFFSETFROM:+0100",
+        "TZOFFSETTO:+0200",
+        "END:DAYLIGHT",
+        "END:VTIMEZONE",
+        "BEGIN:VEVENT",
+        "ATTENDEE;PARTSTAT=NEEDS-ACTION;ROLE=REQ-PARTICIPANT;RSVP=TRUE:mailto:anna@e",
+        " xample.com",
+        "ATTENDEE;PARTSTAT=ACCEPTED;ROLE=OPT-PARTICIPANT:mailto:cleo@example.org",
+        "DTEND;TZID=W. Europe Standard Time:20270113T110000",
+        "DTSTAMP:20261225T120000Z",
+        "DTSTART;TZID=W. Europe Standard Time:20270113T100000",
+        "ORGANIZER:mailto:bob@example.net",
+        "SEQUENCE:0",
+        "STATUS:CONFIRMED",
+        "TRANSP:OPAQUE",
+        "UID:040000008200E00074C5B7101A82E00800000000D0A2B1C3D4E5F600000000000000000",
+        " 10000000A1B2C3D4E5F60718",
+        "END:VEVENT",
+        "END:VCALENDAR"
+      ]
+    },
+    {
+      "name": "answer in the form Apple writes",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REPLY",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "CALSCALE:GREGORIAN",
+            "PRODID:-//Apple Inc.//iOS 26.0//EN",
+            "METHOD:REPLY",
+            "VERSION:2.0",
+            "BEGIN:VEVENT",
+            "ATTENDEE;CN=Bob;CUTYPE=INDIVIDUAL;EMAIL=bob@example.net;PARTSTAT=TENTATIVE;ROLE=REQ-PARTICIPANT:mailto:bob@example.net",
+            "CREATED:20261225T090000Z",
+            "DTEND;TZID=Europe/Berlin:20270112T130000",
+            "DTSTAMP:20261226T121500Z",
+            "DTSTART;TZID=Europe/Berlin:20270112T120000",
+            "LAST-MODIFIED:20261226T121500Z",
+            "ORGANIZER;CN=Anna Beispiel:mailto:anna@example.com",
+            "SEQUENCE:0",
+            "STATUS:CONFIRMED",
+            "SUMMARY:Lunch",
+            "TRANSP:OPAQUE",
+            "UID:lunch-1",
+            "X-APPLE-TRAVEL-ADVISORY-BEHAVIOR:AUTOMATIC",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "skeleton": [
+        "BEGIN:VCALENDAR",
+        "METHOD:REPLY",
+        "VERSION:2.0",
+        "BEGIN:VEVENT",
+        "DTSTAMP:20261226T121500Z",
+        "ORGANIZER:mailto:anna@example.com",
+        "SEQUENCE:0",
+        "UID:lunch-1",
+        "END:VEVENT",
+        "END:VCALENDAR"
+      ]
+    },
+    {
+      "name": "repeating invitation: two excluded dates in one line, one changed date",
+      "from": "anna@example.com",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REQUEST",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "PRODID:-//Example//Calendar//EN",
+            "METHOD:REQUEST",
+            "BEGIN:VTIMEZONE",
+            "TZID:Europe/Berlin",
+            "BEGIN:STANDARD",
+            "DTSTART:19701025T030000",
+            "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU",
+            "TZOFFSETFROM:+0200",
+            "TZOFFSETTO:+0100",
+            "END:STANDARD",
+            "BEGIN:DAYLIGHT",
+            "DTSTART:19700329T020000",
+            "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU",
+            "TZOFFSETFROM:+0100",
+            "TZOFFSETTO:+0200",
+            "END:DAYLIGHT",
+            "END:VTIMEZONE",
+            "BEGIN:VEVENT",
+            "UID:standup-1",
+            "SEQUENCE:1",
+            "DTSTAMP:20261225T090000Z",
+            "DTSTART;TZID=Europe/Berlin:20270111T090000",
+            "DTEND;TZID=Europe/Berlin:20270111T091500",
+            "RRULE:FREQ=WEEKLY;COUNT=10",
+            "EXDATE;TZID=Europe/Berlin:20270201T090000,20270118T090000",
+            "STATUS:CONFIRMED",
+            "SUMMARY:Standup",
+            "ORGANIZER;CN=Anna Beispiel:mailto:anna@example.com",
+            "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@example.net",
+            "END:VEVENT",
+            "BEGIN:VEVENT",
+            "UID:standup-1",
+            "SEQUENCE:1",
+            "DTSTAMP:20261225T090000Z",
+            "RECURRENCE-ID;TZID=Europe/Berlin:20270125T090000",
+            "DTSTART;TZID=Europe/Berlin:20270125T100000",
+            "DTEND;TZID=Europe/Berlin:20270125T101500",
+            "STATUS:CONFIRMED",
+            "SUMMARY:Standup",
+            "ORGANIZER;CN=Anna Beispiel:mailto:anna@example.com",
+            "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@example.net",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "skeleton": [
+        "BEGIN:VCALENDAR",
+        "METHOD:REQUEST",
+        "VERSION:2.0",
+        "BEGIN:VTIMEZONE",
+        "TZID:Europe/Berlin",
+        "BEGIN:STANDARD",
+        "DTSTART:19701025T030000",
+        "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU",
+        "TZOFFSETFROM:+0200",
+        "TZOFFSETTO:+0100",
+        "END:STANDARD",
+        "BEGIN:DAYLIGHT",
+        "DTSTART:19700329T020000",
+        "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU",
+        "TZOFFSETFROM:+0100",
+        "TZOFFSETTO:+0200",
+        "END:DAYLIGHT",
+        "END:VTIMEZONE",
+        "BEGIN:VEVENT",
+        "ATTENDEE;PARTSTAT=NEEDS-ACTION;ROLE=REQ-PARTICIPANT;RSVP=TRUE:mailto:bob@ex",
+        " ample.net",
+        "DTEND;TZID=Europe/Berlin:20270111T091500",
+        "DTSTAMP:20261225T090000Z",
+        "DTSTART;TZID=Europe/Berlin:20270111T090000",
+        "EXDATE;TZID=Europe/Berlin:20270201T090000,20270118T090000",
+        "ORGANIZER:mailto:anna@example.com",
+        "RRULE:FREQ=WEEKLY;COUNT=10",
+        "SEQUENCE:1",
+        "STATUS:CONFIRMED",
+        "UID:standup-1",
+        "END:VEVENT",
+        "BEGIN:VEVENT",
+        "ATTENDEE;PARTSTAT=NEEDS-ACTION;ROLE=REQ-PARTICIPANT;RSVP=TRUE:mailto:bob@ex",
+        " ample.net",
+        "DTEND;TZID=Europe/Berlin:20270125T101500",
+        "DTSTAMP:20261225T090000Z",
+        "DTSTART;TZID=Europe/Berlin:20270125T100000",
+        "ORGANIZER:mailto:anna@example.com",
+        "RECURRENCE-ID;TZID=Europe/Berlin:20270125T090000",
+        "SEQUENCE:1",
+        "STATUS:CONFIRMED",
+        "UID:standup-1",
+        "END:VEVENT",
+        "END:VCALENDAR"
+      ]
+    },
+    {
+      "name": "small letters, VERSION 1.0, a quoted zone name with a comma and a colon",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REQUEST",
+          "charset": "utf-8",
+          "lines": [
+            "begin:vcalendar",
+            "version:1.0",
+            "method:REQUEST",
+            "BEGIN:VTIMEZONE",
+            "TZID:(UTC+01:00) Amsterdam\\, Berlin",
+            "BEGIN:STANDARD",
+            "DTSTART:16010101T030000",
+            "TZOFFSETFROM:+0200",
+            "TZOFFSETTO:+0100",
+            "RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=10",
+            "END:STANDARD",
+            "BEGIN:DAYLIGHT",
+            "DTSTART:16010101T020000",
+            "TZOFFSETFROM:+0100",
+            "TZOFFSETTO:+0200",
+            "RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=3",
+            "END:DAYLIGHT",
+            "END:VTIMEZONE",
+            "begin:vevent",
+            "uid:quoted-1",
+            "dtstamp:20261225T120000Z",
+            "dtstart;value=date-time;tzid=\"(UTC+01:00) Amsterdam, Berlin\":20270113T100000",
+            "duration:PT1H",
+            "organizer:mailto:bob@example.net",
+            "attendee:mailto:anna@example.com",
+            "end:vevent",
+            "end:vcalendar"
+          ]
+        }
+      ],
+      "skeleton": [
+        "BEGIN:VCALENDAR",
+        "METHOD:REQUEST",
+        "VERSION:2.0",
+        "BEGIN:VTIMEZONE",
+        "TZID:(UTC+01:00) Amsterdam\\, Berlin",
+        "BEGIN:STANDARD",
+        "DTSTART:16010101T030000",
+        "RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=10",
+        "TZOFFSETFROM:+0200",
+        "TZOFFSETTO:+0100",
+        "END:STANDARD",
+        "BEGIN:DAYLIGHT",
+        "DTSTART:16010101T020000",
+        "RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=3",
+        "TZOFFSETFROM:+0100",
+        "TZOFFSETTO:+0200",
+        "END:DAYLIGHT",
+        "END:VTIMEZONE",
+        "BEGIN:VEVENT",
+        "ATTENDEE:mailto:anna@example.com",
+        "DTSTAMP:20261225T120000Z",
+        "DTSTART;TZID=\"(UTC+01:00) Amsterdam, Berlin\";VALUE=date-time:20270113T10000",
+        " 0",
+        "DURATION:PT1H",
+        "ORGANIZER:mailto:bob@example.net",
+        "UID:quoted-1",
+        "END:VEVENT",
+        "END:VCALENDAR"
+      ]
+    },
+    {
+      "name": "two equal copies with different line ends",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REPLY",
+          "charset": "utf-8",
+          "base64": "QkVHSU46VkNBTEVOREFSDQpWRVJTSU9OOjIuMA0KTUVUSE9EOlJFUExZDQpCRUdJTjpWRVZFTlQNClVJRDp0d28tMQ0KRFRTVEFNUDoyMDI2MTIyNlQxMDE1MDBaDQpPUkdBTklaRVI6bWFpbHRvOmFubmFAZXhhbXBsZS5jb20NCkFUVEVOREVFO1BBUlRTVEFUPUFDQ0VQVEVEOm1haWx0bzpib2JAZXhhbXBsZS5uZXQNCkVORDpWRVZFTlQNCkVORDpWQ0FMRU5EQVINCg=="
+        },
+        {
+          "type": "application/ics",
+          "charset": "utf-8",
+          "base64": "77u/QkVHSU46VkNBTEVOREFSClZFUlNJT046Mi4wCk1FVEhPRDpSRVBMWQpCRUdJTjpWRVZFTlQKVUlEOnR3by0xCkRUU1RBTVA6MjAyNjEyMjZUMTAxNTAwWgpPUkdBTklaRVI6bWFpbHRvOmFubmFAZXhhbXBsZS5jb20KQVRURU5ERUU7UEFSVFNUQVQ9QUNDRVBURUQ6bWFpbHRvOmJvYkBleGFtcGxlLm5ldApFTkQ6VkVWRU5UCkVORDpWQ0FMRU5EQVIKCg=="
+        }
+      ],
+      "skeleton": [
+        "BEGIN:VCALENDAR",
+        "METHOD:REPLY",
+        "VERSION:2.0",
+        "BEGIN:VEVENT",
+        "DTSTAMP:20261226T101500Z",
+        "ORGANIZER:mailto:anna@example.com",
+        "UID:two-1",
+        "END:VEVENT",
+        "END:VCALENDAR"
+      ]
+    },
+    {
+      "name": "two different copies",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REPLY",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "METHOD:REPLY",
+            "BEGIN:VEVENT",
+            "UID:two-1",
+            "DTSTAMP:20261226T101500Z",
+            "ORGANIZER:mailto:anna@example.com",
+            "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        },
+        {
+          "type": "application/ics",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "METHOD:REPLY",
+            "BEGIN:VEVENT",
+            "UID:two-2",
+            "DTSTAMP:20261226T101500Z",
+            "ORGANIZER:mailto:anna@example.com",
+            "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "code": "two_parts"
+    },
+    {
+      "name": "folded inside an umlaut",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REPLY",
+          "charset": "utf-8",
+          "base64": "QkVHSU46VkNBTEVOREFSDQpWRVJTSU9OOjIuMA0KTUVUSE9EOlJFUExZDQpCRUdJTjpWRVZFTlQNClVJRDphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhww0KILxiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiDQoJYmJiYmJiYmJiYmJiYmJiYg0KRFRTVEFNUDoyMDI2MTIyNlQxMDE1MDBaDQpPUkdBTklaRVI6bWFpbHRvOmFubmFAZXhhbXBsZS5jb20NCkFUVEVOREVFO1BBUlRTVEFUPUFDQ0VQVEVEOm1haWx0bzpib2JAZXhhbXBsZS5uZXQNCkVORDpWRVZFTlQNCkVORDpWQ0FMRU5EQVINCg=="
+        }
+      ],
+      "skeleton": [
+        "BEGIN:VCALENDAR",
+        "METHOD:REPLY",
+        "VERSION:2.0",
+        "BEGIN:VEVENT",
+        "DTSTAMP:20261226T101500Z",
+        "ORGANIZER:mailto:anna@example.com",
+        "UID:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        " übbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        " bbbbbbbb",
+        "END:VEVENT",
+        "END:VCALENDAR"
+      ]
+    },
+    {
+      "name": "bytes that are no UTF-8",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REPLY",
+          "charset": "utf-8",
+          "base64": "QkVHSU46VkNBTEVOREFSDQpWRVJTSU9OOjIuMA0KTUVUSE9EOlJFUExZDQpCRUdJTjpWRVZFTlQNClVJRDpi/HJvLTENCkRUU1RBTVA6MjAyNjEyMjZUMTAxNTAwWg0KT1JHQU5JWkVSOm1haWx0bzphbm5hQGV4YW1wbGUuY29tDQpBVFRFTkRFRTtQQVJUU1RBVD1BQ0NFUFRFRDptYWlsdG86Ym9iQGV4YW1wbGUubmV0DQpFTkQ6VkVWRU5UDQpFTkQ6VkNBTEVOREFSDQo="
+        }
+      ],
+      "code": "unreadable"
+    },
+    {
+      "name": "iso-8859-1",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REPLY",
+          "charset": "iso-8859-1",
+          "base64": "QkVHSU46VkNBTEVOREFSDQpWRVJTSU9OOjIuMA0KTUVUSE9EOlJFUExZDQpCRUdJTjpWRVZFTlQNClVJRDpi/HJvLTENCkRUU1RBTVA6MjAyNjEyMjZUMTAxNTAwWg0KT1JHQU5JWkVSOm1haWx0bzphbm5hQGV4YW1wbGUuY29tDQpBVFRFTkRFRTtQQVJUU1RBVD1BQ0NFUFRFRDptYWlsdG86Ym9iQGV4YW1wbGUubmV0DQpFTkQ6VkVWRU5UDQpFTkQ6VkNBTEVOREFSDQo="
+        }
+      ],
+      "skeleton": [
+        "BEGIN:VCALENDAR",
+        "METHOD:REPLY",
+        "VERSION:2.0",
+        "BEGIN:VEVENT",
+        "DTSTAMP:20261226T101500Z",
+        "ORGANIZER:mailto:anna@example.com",
+        "UID:büro-1",
+        "END:VEVENT",
+        "END:VCALENDAR"
+      ]
+    },
+    {
+      "name": "an unknown charset",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REPLY",
+          "charset": "koi8-r",
+          "base64": "QkVHSU46VkNBTEVOREFSDQpWRVJTSU9OOjIuMA0KTUVUSE9EOlJFUExZDQpCRUdJTjpWRVZFTlQNClVJRDpreXJpbGxpYy0xDQpEVFNUQU1QOjIwMjYxMjI2VDEwMTUwMFoNCk9SR0FOSVpFUjptYWlsdG86YW5uYUBleGFtcGxlLmNvbQ0KQVRURU5ERUU7UEFSVFNUQVQ9QUNDRVBURUQ6bWFpbHRvOmJvYkBleGFtcGxlLm5ldA0KRU5EOlZFVkVOVA0KRU5EOlZDQUxFTkRBUg0K"
+        }
+      ],
+      "code": "unreadable"
+    },
+    {
+      "name": "two UID lines",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REPLY",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "METHOD:REPLY",
+            "BEGIN:VEVENT",
+            "UID:a",
+            "UID:b",
+            "DTSTAMP:20261226T101500Z",
+            "ORGANIZER:mailto:anna@example.com",
+            "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "code": "unreadable"
+    },
+    {
+      "name": "a control character in the UID",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REPLY",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "METHOD:REPLY",
+            "BEGIN:VEVENT",
+            "UID:a\u0007b",
+            "DTSTAMP:20261226T101500Z",
+            "ORGANIZER:mailto:anna@example.com",
+            "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "code": "unreadable"
+    },
+    {
+      "name": "no method on the part",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "METHOD:REPLY",
+            "BEGIN:VEVENT",
+            "UID:a",
+            "DTSTAMP:20261226T101500Z",
+            "ORGANIZER:mailto:anna@example.com",
+            "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "code": "not_a_meeting"
+    },
+    {
+      "name": "another method on the part than in the object",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REQUEST",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "METHOD:REPLY",
+            "BEGIN:VEVENT",
+            "UID:a",
+            "DTSTAMP:20261226T101500Z",
+            "ORGANIZER:mailto:anna@example.com",
+            "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "code": "not_a_meeting"
+    },
+    {
+      "name": "an answer with two ATTENDEEs",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REPLY",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "METHOD:REPLY",
+            "BEGIN:VEVENT",
+            "UID:a",
+            "DTSTAMP:20261226T101500Z",
+            "ORGANIZER:mailto:anna@example.com",
+            "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+            "ATTENDEE;PARTSTAT=ACCEPTED:mailto:cleo@example.net",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "code": "not_a_meeting"
+    },
+    {
+      "name": "an answer whose ATTENDEE is no mailto:",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REPLY",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "METHOD:REPLY",
+            "BEGIN:VEVENT",
+            "UID:a",
+            "DTSTAMP:20261226T101500Z",
+            "ORGANIZER:mailto:anna@example.com",
+            "ATTENDEE;PARTSTAT=ACCEPTED:urn:uuid:0b0b",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "code": "not_a_meeting"
+    },
+    {
+      "name": "an answer from another address than its ATTENDEE",
+      "from": "cleo@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REPLY",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "METHOD:REPLY",
+            "BEGIN:VEVENT",
+            "UID:a",
+            "DTSTAMP:20261226T101500Z",
+            "ORGANIZER:mailto:anna@example.com",
+            "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "code": "not_a_meeting"
+    },
+    {
+      "name": "a task",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REQUEST",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "METHOD:REQUEST",
+            "BEGIN:VTODO",
+            "UID:t1",
+            "DTSTAMP:20261226T101500Z",
+            "ORGANIZER:mailto:bob@example.net",
+            "END:VTODO",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "code": "not_a_meeting"
+    }
+  ]
+}
