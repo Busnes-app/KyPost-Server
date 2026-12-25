@@ -492,7 +492,7 @@ type mcpAttachment struct {
 
 func messageOf(client imapadapter.Client, folder string, ov imapadapter.Overview, encrypted bool) mcpMessage {
 	m := mcpMessage{ID: imapadapter.MessageReference(client, ov.MessageID), Folder: folder, Date: ov.AtUTC,
-		Unread: ov.Status == "unread", Labels: ov.Keywords, Encrypted: encrypted,
+		Unread: ov.Status == "unread", Labels: imapadapter.ShownKeywords(ov.Keywords), Encrypted: encrypted,
 		SenderControlled: mcpSenderControlled{From: cleanLine(ov.Sender), To: cleanLine(ov.SentTo), CC: cleanLine(ov.CC)}}
 	if !encrypted {
 		m.SenderControlled.Subject = cleanLine(ov.Subject)

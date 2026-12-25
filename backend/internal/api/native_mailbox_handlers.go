@@ -242,8 +242,8 @@ func (s *Server) handleNativeMailboxes(w http.ResponseWriter, r *http.Request) {
 	}
 	m := sso.NativeMailbox{}
 	if err == nil {
-		err = s.withIncomingEncryptionOff(u.ID, func() (err error) {
-			m, err = s.ssoLifecycle.CreateNativeMailbox(r.Context(), s.stateDir, body.User, body.Address)
+		err = s.withIncomingEncryptionOff(r.Context(), u.ID, func(ctx context.Context) (err error) {
+			m, err = s.ssoLifecycle.CreateNativeMailbox(ctx, s.stateDir, body.User, body.Address)
 			return err
 		})
 	}
@@ -272,8 +272,8 @@ func (s *Server) setNativeMailboxState(w http.ResponseWriter, r *http.Request, a
 		return
 	}
 	if extraMailboxID.MatchString(id) {
-		set := func() (err error) {
-			m, err = s.ssoLifecycle.SetNativeMailboxState(r.Context(), s.stateDir, id, active)
+		set := func(ctx context.Context) (err error) {
+			m, err = s.ssoLifecycle.SetNativeMailboxState(ctx, s.stateDir, id, active)
 			return err
 		}
 		err = nil
@@ -284,9 +284,9 @@ func (s *Server) setNativeMailboxState(w http.ResponseWriter, r *http.Request, a
 		switch {
 		case err != nil:
 		case owner != "":
-			err = s.withIncomingEncryptionOff(owner, set)
+			err = s.withIncomingEncryptionOff(r.Context(), owner, set)
 		default:
-			err = set()
+			err = set(r.Context())
 		}
 	}
 	if m.ID == "" {
@@ -315,9 +315,10 @@ func (s *Server) extraMailboxOwner(id string) (string, error) {
 }
 
 // withIncomingEncryptionOff runs change under the owner's settings lock once
-// incoming encryption is off and no replacement is pending, both read fresh.
-func (s *Server) withIncomingEncryptionOff(userID string, change func() error) error {
-	release, err := config.LockUserSettings(s.userSettingsPath(userID))
+// incoming encryption is off and no replacement is pending, both read fresh. change takes its
+// own locks with the context it is given.
+func (s *Server) withIncomingEncryptionOff(ctx context.Context, userID string, change func(context.Context) error) error {
+	ctx, release, err := config.LockUserSettings(ctx, s.userSettingsPath(userID))
 	if err != nil {
 		return err
 	}
@@ -329,7 +330,7 @@ func (s *Server) withIncomingEncryptionOff(userID string, change func() error) e
 	if err := s.refuseExtraBesideIncomingEncryption(u); err != nil {
 		return err
 	}
-	return change()
+	return change(ctx)
 }
 
 func (s *Server) refuseExtraBesideIncomingEncryption(u users.User) error {

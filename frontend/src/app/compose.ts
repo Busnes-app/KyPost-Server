@@ -132,6 +132,11 @@ export function mailSendErrorMessage(error: unknown): string {
       return body.error;
     }
   }
+  // The server's own words about mail that didn't go out, without the status number.
+  if (error instanceof HttpError && error.status === 503 && typeof error.body === "object" && error.body !== null &&
+      "outboxId" in error.body && "error" in error.body && typeof error.body.error === "string" && error.body.error.trim()) {
+    return error.body.error;
+  }
   return toErrorMessage(error, "failed to send email");
 }
 

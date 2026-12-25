@@ -85,8 +85,12 @@ type nativeExchangeResult struct {
 }
 
 func nativePostJSON(srv *Server, path, ip string, body any) *httptest.ResponseRecorder {
+	return nativePostJSONContext(context.Background(), srv, path, ip, body)
+}
+
+func nativePostJSONContext(ctx context.Context, srv *Server, path, ip string, body any) *httptest.ResponseRecorder {
 	b, _ := json.Marshal(body)
-	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(b))
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, path, bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "Krotri/1.0 (Android 16; Pixel 9)")
 	if ip != "" {

@@ -128,14 +128,10 @@ func (s *LifecycleStore) AllocateNativeAccount(ctx context.Context, stateRoot, i
 	tableManifest := vol.OpenDocument(filepath.Join(root, "users", id, "native-mailbox.json")).IsTable()
 	prepare := func() (string, error) {
 		if tableManifest {
-			a, e := s.reconcileNativeMailboxLocked(ctx, root, issuer, subject, id, proof.Domain, limits, false, org != "", true, func(root string, o mailbox.Owner, address string, l mailbox.Limits) (string, error) {
-				return mailbox.PrepareAccountStorageContext(ctx, root, o, address, l)
-			})
+			a, e := s.reconcileNativeMailboxLocked(ctx, root, issuer, subject, id, proof.Domain, limits, false, org != "", true, mailbox.PrepareAccountStorageContext)
 			return a.Source, e
 		}
-		a, e := s.reconcileNativeMailboxLocked(ctx, root, issuer, subject, id, proof.Domain, limits, false, org != "", false, func(root string, o mailbox.Owner, address string, l mailbox.Limits) (string, error) {
-			return mailbox.PrepareAccountContext(ctx, root, o, address, l)
-		})
+		a, e := s.reconcileNativeMailboxLocked(ctx, root, issuer, subject, id, proof.Domain, limits, false, org != "", false, mailbox.PrepareAccountContext)
 		return a.Source, e
 	}
 	user, err := accounts.PublishPreparedSSOUser(ctx, id, username, role, issuer, subject, d.Resource.UserName, d.Resource.Email(), org, prepare)
@@ -146,9 +142,7 @@ func (s *LifecycleStore) AllocateNativeAccount(ctx context.Context, stateRoot, i
 		return users.User{}, err
 	}
 	if tableManifest {
-		if _, err = s.reconcileNativeMailboxLocked(ctx, root, issuer, subject, id, proof.Domain, limits, false, org != "", false, func(root string, o mailbox.Owner, address string, l mailbox.Limits) (string, error) {
-			return mailbox.PrepareAccountContext(ctx, root, o, address, l)
-		}); err != nil {
+		if _, err = s.reconcileNativeMailboxLocked(ctx, root, issuer, subject, id, proof.Domain, limits, false, org != "", false, mailbox.PrepareAccountContext); err != nil {
 			return users.User{}, err
 		}
 	}
