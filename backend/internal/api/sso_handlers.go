@@ -1045,7 +1045,8 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 	}
 
 	if s.nativeMail {
-		http.Error(w, "Mailbox provisioning is pending; KyIdentity must assign a verified domain address before sign-in.", http.StatusForbidden)
+		s.logger.Info("sign-in refused", "reason", "no_mailbox", "kyidentity_id", claims.Sub)
+		writeNoMailbox(w)
 		return users.User{}, sso.ErrNativeProvisioning
 	}
 	// Multi mode writes an account only from a signed directory event, never from a token.

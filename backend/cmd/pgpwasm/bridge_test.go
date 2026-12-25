@@ -345,3 +345,44 @@ func TestReencryptToV6(t *testing.T) {
 		t.Fatal("expected reencrypt to refuse v4 target key")
 	}
 }
+
+// A copy says itself what it revokes; expiry is not a revocation.
+func TestInspectRevoked(t *testing.T) {
+	for _, profile := range []string{"v4", "v6"} {
+		priv, _, fingerprint, err := generate(profile, []userID{{Name: "Revoked", Email: "revoked@example.test"}})
+		if err != nil {
+			t.Fatal(profile, err)
+		}
+		look := func(change func(*openpgp.Entity) error) keyInfo {
+			t.Helper()
+			key, err := crypto.NewKeyFromArmored(priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := change(key.GetEntity()); err != nil {
+				t.Fatal(err)
+			}
+			pub, err := key.GetPublicKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := inspect(pub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return info
+		}
+		good := look(func(*openpgp.Entity) error { return nil })
+		if len(good.Revoked) != 0 || good.EncryptionKey == "" || good.EncryptionKey != good.Fingerprints[1] {
+			t.Fatalf("%s: good key: %+v", profile, good)
+		}
+		whole := look(func(e *openpgp.Entity) error { return e.Revoke(packet.KeyCompromised, "", nil) })
+		if len(whole.Revoked) != 1 || whole.Revoked[0] != fingerprint || whole.EncryptionAlgorithm != 0 || whole.EncryptionKey != "" {
+			t.Fatalf("%s: revoked key: %+v", profile, whole)
+		}
+		sub := look(func(e *openpgp.Entity) error { return e.Subkeys[0].Revoke(packet.KeyCompromised, "", nil) })
+		if len(sub.Revoked) != 1 || sub.Revoked[0] != good.EncryptionKey || sub.EncryptionAlgorithm != 0 {
+			t.Fatalf("%s: revoked subkey: %+v", profile, sub)
+		}
+	}
+}

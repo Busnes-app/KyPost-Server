@@ -193,6 +193,13 @@ describe("externalSendRefusal", () => {
 });
 
 describe("mailSendErrorMessage", () => {
+  it("tells an address without a key from one whose key changed", () => {
+    const say = (more: object) => mailSendErrorMessage(new HttpError("409", 409, { code: "encryption_required", recipients: ["a@x.test", "b@x.test"], ...more }));
+    expect(say({})).toContain("The encryption key for a@x.test, b@x.test just changed");
+    expect(say({ noKey: [] })).toContain("just changed");
+    expect(say({ noKey: ["b@x.test"] })).toMatch(/^b@x\.test can't get mail from here.*Nothing was sent\.$/);
+  });
+
   it("shows the recipient correction without an HTTP status prefix", () => {
     const message = "The mail server rejected bob@example.com: the recipient domain could not be found. Check the recipient address and try again.";
     expect(mailSendErrorMessage(new HttpError("request failed: 422", 422, { code: "invalid_recipient", error: message }))).toBe(message);
