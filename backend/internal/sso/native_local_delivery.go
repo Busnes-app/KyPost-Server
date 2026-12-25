@@ -222,15 +222,15 @@ func (s NativeOutbound) storeLocal(ctx context.Context, c nativeOutboundClaim, r
 						break
 					}
 				}
-				if !foundUser || !ru.Active || ru.Role == users.RoleAdmin {
+				if !foundUser || !ru.Active && ma.Kept == "" || ru.Role == users.RoleAdmin {
 					result = &textproto.Error{Code: 550, Msg: "unknown recipient"}
 					return nil
 				}
-				if ru.Paused { // as an organisation that is not receiving now
+				if ru.Paused && ma.Kept == "" || ma.Kept == MembersPaused { // as an organisation that is not receiving now
 					result = &textproto.Error{Code: 451, Msg: "recipient mailbox unavailable"}
 					return nil
 				}
-				admitted, err := life.admitNativeMailbox(ctx, r, s.StateRoot, current.Issuer, ru, x.Mailbox, nil)
+				admitted, err := life.admitForMembers(ctx, r, s.StateRoot, current.Issuer, ru, x.Mailbox)
 				if err != nil {
 					if errors.Is(err, ErrNativeMailboxUnknown) || errors.Is(err, ErrNativeAdministrator) {
 						result = &textproto.Error{Code: 550, Msg: "unknown recipient"}

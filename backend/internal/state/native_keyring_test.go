@@ -512,6 +512,59 @@ func TestRevokedNativeDeviceQuotaTakesTheWritersOwnFirst(t *testing.T) {
 	left("quiet-2", "b-4", "b-5", "new")
 }
 
+// A restore's notes leave every removal in place, and room for later ones.
+func TestRestoredPhonesNeverPushOutARemoval(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	RevokedNativeDeviceCapsForTest.Total.Store(8)
+	t.Cleanup(func() { RevokedNativeDeviceCapsForTest.Total.Store(0) })
+	now := time.Now()
+	old := now.Add(-24 * time.Hour)
+	if err := st.RecordRevokedNativeDevice(t.Context(), RevokedNativeDevice{DeviceID: "removed", UserID: "a", SecretHash: "h"}, old); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"p-1", "p-2", "p-3", "p-4"} {
+		if err := st.UpsertNativeDevice(NativeDevice{DeviceID: id, UserID: "b", Platform: "android", SecretHash: "h-" + id, SSOSID: "sid-" + id, SSOIssuedAt: 5}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notes, err := RestoredPhones(t.Context(), st.db, "b", now)
+	if err != nil || len(notes) != 4 {
+		t.Fatal(notes, err)
+	}
+	notes = append([]RevokedNativeDevice{{DeviceID: "removed", UserID: "a", SecretHash: "h", RevokedAt: 1, ExpiresAt: now.Add(time.Hour).Unix(), SignInAgain: true}}, notes...)
+	if err := st.txContext(t.Context(), func(tx *sql.Tx) error { return KeepRestoredPhones(t.Context(), tx, notes) }); err != nil {
+		t.Fatal(err)
+	}
+	left := func(want int) {
+		t.Helper()
+		if got, ok, err := st.GetRevokedNativeDevice(t.Context(), "removed", now); err != nil || !ok || got.SignInAgain || got.RevokedAt != old.Unix() {
+			t.Fatalf("the removal: %+v %v %v", got, ok, err)
+		}
+		var n int
+		if err := st.db.QueryRow(`SELECT count(*) FROM revoked_native_devices WHERE sign_in_again = 1`).Scan(&n); err != nil || n != want {
+			t.Fatalf("%d notes, want %d: %v", n, want, err)
+		}
+	}
+	left(2) // room for three: one was the removed phone's
+	if err := st.RevokeEndedNativeDevices(t.Context(), "b", "sid-other", 0, now); err != nil {
+		t.Fatal(err)
+	}
+	left(2)
+	// The phone's sign-in is logged out only after the restore: it hears that all the same.
+	if err := st.RevokeEndedNativeDevices(t.Context(), "b", "sid-p-1", 0, now); err != nil {
+		t.Fatal(err)
+	}
+	left(1)
+	if err := st.RecordRevokedNativeDevices(t.Context(), []RevokedNativeDevice{{DeviceID: "c-1", UserID: "c", SecretHash: "h"}, {DeviceID: "d-1", UserID: "d", SecretHash: "h"}}, now); err != nil {
+		t.Fatal(err)
+	}
+	left(1)
+}
+
 // When the table is full, tombstones that still name an account go first, oldest first, and
 // what an erasure kept goes last.
 func TestErasedDevicesAreEvictedLast(t *testing.T) {

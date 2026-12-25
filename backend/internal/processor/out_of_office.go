@@ -473,7 +473,7 @@ func (p *Poller) sendOOO(ctx context.Context, uc userCtx, u users.User, from, to
 			return err
 		}
 		job := mailbox.OutboundJob{From: from, Deliveries: []mailbox.OutboundDelivery{{Recipients: []string{to}, Raw: wire}}, Sent: raw,
-			NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision, AutoReply: true, ExpiresAt: oooExpiry(uc.ooo, now).Unix()}
+			NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision, Account: u.ID, AutoReply: true, ExpiresAt: oooExpiry(uc.ooo, now).Unix()}
 		if u.PGPKeyring != nil {
 			job.MaterialGeneration = u.PGPKeyring.MaterialGeneration
 		}

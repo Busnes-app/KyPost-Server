@@ -487,6 +487,10 @@ After a restore KyIdentity usually shows this server's connection as `failing`. 
 all the same: it uses evidence version 2. Version 1, for self-hosted servers with up to 256
 people, is refused by KyIdentity until the connection works again.
 
+**Hosted: confirm the members of the shared mailboxes before the release**
+([how](OPERATIONS.md#access-that-the-report-lists)). The mailbox of an owner who was deleted since
+the backup passes only to somebody on a confirmed list, before or after the repair.
+
 1. **Challenge.** `POST /api/admin/native-recovery/challenge` with `{systemId, keyFingerprint}`,
    self-hosted also `authSecret`: the ID of this server's connection at KyIdentity, and the
    [fingerprint of the pairing secret](NATIVE_RESTORE_AUTHORITY.md#protected-consumer-procedure).
@@ -523,6 +527,12 @@ people, is refused by KyIdentity until the connection works again.
    read is named in the refusal and never left out: read the cause in the log and repair that store,
    or restore again.
 
+**Wait about half a minute before signing in through KyIdentity**, after
+`fence-restored-database`, after your own account's repair and after the release. Each of them
+refuses every sign-in from before it, with some seconds to spare for clocks that differ. Whoever is too
+quick reads "your directory access changed. Sign in again". No access is lost: signing in again a
+minute later works.
+
 KyPost does with each person what KyIdentity signed:
 
 | KyIdentity says | In KyPost |
@@ -533,10 +543,22 @@ KyPost does with each person what KyIdentity signed:
 | no record | the release waits until an update comes or you confirm; then paused |
 
 **Phones after a restore.** The phones of everybody with a mailbox on this server have to sign in or be
-paired again: the restore removes them. **No phone is told to erase its mail**, also not one that was removed after the backup, or whose
-owner has left: KyPost no longer knows about the removal. Such a phone gets nothing new, but keeps
+paired again: the restore removes them. It keeps a note of each for 100 days: the phone's ID, the hash
+of its secret, the account, the KyIdentity sign-in it belonged to with the time of that, and the day.
+A note lets nobody in. It only lets the server answer that phone:
+
+| When | What the phone hears |
+| --- | --- |
+| while the restore hold stands | try again later |
+| afterwards, if its person has access | sign in again; it keeps its mail |
+| afterwards, if their access ended or they were deleted | erase the mail |
+
+**One phone somebody removed after the backup is not told to erase its mail** when its person still has
+access: KyPost no longer knows about that removal. Such a phone gets nothing new, but keeps
 what it had already stored. So tell people to remove a lost phone again, in case it was
-paired again since, and to erase it with the phone's own remote erase.
+paired again since, and to erase it with the phone's own remote erase. The same is true for a phone
+that was paired after the backup, and for one from a backup made by a version before this one that had
+no place for the note.
 
 #### Confirming a step on a hosted cell
 

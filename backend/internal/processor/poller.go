@@ -181,6 +181,7 @@ type mailClientEntry struct {
 	client  imapadapter.Client
 	modTime time.Time
 	source  string
+	user    string // native: who the client admits; an extra mailbox can pass on
 }
 
 // userCtx bundles one user's per-tick dependencies.
@@ -1162,6 +1163,11 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	return passEnd(uc.store, res.ledgerErr, filedErr)
 }
 
+// sealedOnArrival reports whether IncomingSeal encrypts what native mail u receives.
+func (p *Poller) sealedOnArrival(u users.User) bool {
+	return (p.globalStore == nil || !p.globalStore.IncomingEncryptionOff()) && usableIncomingKey(u) == nil
+}
+
 // mailboxTickContext admits the mailbox and loads what one tick needs: its
 // state stores, the user's settings, tuning and runnable rules, and the
 // mail-source binding of its state and cache.
@@ -1200,7 +1206,9 @@ func (p *Poller) mailboxTickContext(u users.User, mailboxID string, imapConfigMo
 	// Incoming encryption has one journal per user, kept for the primary.
 	// The API refuses enabling it beside an active extra mailbox and creating
 	// or enabling one while it is on; never poll an extra mailbox past that rule.
-	if mailboxID != "" && (settings.EncryptIncoming || u.IncomingEncryptionPending) {
+	// Where mail is sealed on arrival anyway (IncomingSeal) the setting adds nothing, so
+	// whoever has it on can still get a mailbox that passes to them.
+	if mailboxID != "" && (settings.EncryptIncoming || u.IncomingEncryptionPending) && !p.sealedOnArrival(u) {
 		p.log.Error("extra mailbox not polled: incoming encryption is on for its owner", "user_id", u.ID)
 		return userCtx{}, a, errIncomingEncryptionExtraMailbox
 	}
@@ -1450,6 +1458,9 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 		}
 		uc := uc
 		uc.claim = lease
+		if _, notice := imapadapter.SentMailNotice(uc.mail, msg.Keywords); notice {
+			uc.sortsNothing()
+		}
 		if !p.mayAct(uc.id) {
 			p.log.Info("account paused or ended, deferring remaining emails", "user_id", uc.id)
 			res.deferFrom(messages[i:])
@@ -2826,6 +2837,13 @@ func (p *Poller) tagWithFallbackLabel(ctx context.Context, uc userCtx, cfg confi
 		label = disabledLabelingFallback(uc.allowlist)
 	}
 	return p.tagWithLabel(ctx, uc, msg, label, reason)
+}
+
+// sortsNothing puts KyPost's own notice about sent mail into the tab that opens first: no rule,
+// contact or classifier decides on it. The API shows it there by its mark until this label is set.
+func (uc *userCtx) sortsNothing() {
+	uc.rules, uc.autoLabelEnabled, uc.ruleSort = nil, false, false
+	uc.allowlist = uc.allowlist[:min(1, len(uc.allowlist))]
 }
 
 // existingLabel returns the first allowlisted label whose keywords msg already

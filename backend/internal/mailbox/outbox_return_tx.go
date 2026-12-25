@@ -38,20 +38,19 @@ func (r returnFile) reseal(id string, sealed []byte, freeSent bool) error {
 	return err
 }
 
-func (r returnFile) insert(folder string, raw, stored []byte, pending *pendingBody, digest string, _, draft bool) error {
+func (r returnFile) insert(folder string, raw, stored []byte, pending *pendingBody, digest string, _, draft bool, labels string) (message int64, err error) {
 	headers, at, err := rawMetadata(raw)
 	if err != nil {
-		return ErrOutbound
+		return 0, ErrOutbound
 	}
-	var message int64
-	if err := r.tx.QueryRowContext(r.ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,draft) VALUES(?,?,?,?,?,?,?,?,?,0,?) RETURNING id`,
-		folder, stored, digest, headers.Get("From"), headers.Get("Subject"), headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339), draft).Scan(&message); err != nil {
-		return err
+	if err := r.tx.QueryRowContext(r.ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,draft,labels) VALUES(?,?,?,?,?,?,?,?,?,0,?,?) RETURNING id`,
+		folder, stored, digest, headers.Get("From"), headers.Get("Subject"), headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339), draft, labels).Scan(&message); err != nil {
+		return 0, err
 	}
 	if err := pending.name(r.ctx, r.tx, message); err != nil {
-		return err
+		return 0, err
 	}
-	return change(r.ctx, r.tx, message, folder, false)
+	return message, change(r.ctx, r.tx, message, folder, false)
 }
 
 func (r returnFile) compact(id string) error {
@@ -90,17 +89,17 @@ func (r returnShared) reseal(id string, sealed []byte, freeSent bool) error {
 	return err
 }
 
-func (r returnShared) insert(folder string, raw, stored []byte, pending *pendingBody, digest string, sealed, draft bool) error {
+func (r returnShared) insert(folder string, raw, stored []byte, pending *pendingBody, digest string, sealed, draft bool, labels string) (message int64, err error) {
 	headers, at, err := rawMetadata(raw)
 	if err != nil {
-		return ErrOutbound
+		return 0, ErrOutbound
 	}
-	message, err := r.s.insertMessageShared(r.ctx, r.tx, newMessage{folder: folder, raw: raw, stored: stored, pending: pending, isPGP: sealed || pgpBody(raw),
-		digest: digest, draft: draft, headers: headers, subject: headers.Get("Subject"), at: at.Format(time.RFC3339)})
+	message, err = r.s.insertMessageShared(r.ctx, r.tx, newMessage{folder: folder, raw: raw, stored: stored, pending: pending, isPGP: sealed || pgpBody(raw),
+		digest: digest, draft: draft, headers: headers, subject: headers.Get("Subject"), at: at.Format(time.RFC3339), labels: labels})
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return r.s.changeShared(r.ctx, r.tx, message, folder, false)
+	return message, r.s.changeShared(r.ctx, r.tx, message, folder, false)
 }
 
 func (r returnShared) compact(id string) error {

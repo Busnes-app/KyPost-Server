@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 )
@@ -45,7 +47,7 @@ type returnTx interface {
 	read(id string) (OutboundJob, []OutboundStatus, int64, error)
 	fail(id string, sequences []int, claim string) error
 	reseal(id string, sealed []byte, freeSent bool) error
-	insert(folder string, raw, stored []byte, pending *pendingBody, digest string, sealed, draft bool) error
+	insert(folder string, raw, stored []byte, pending *pendingBody, digest string, sealed, draft bool, labels string) (message int64, err error)
 	compact(id string) error
 	used() (int64, error)
 }
@@ -82,7 +84,7 @@ func (s *Store) ReturnOutbound(ctx context.Context, master []byte, id string, re
 			if len(ending) == 0 {
 				return nil, errNothingToReturn
 			}
-			return nil, s.endUnsent(tx, id, ending, notice(job, r))
+			return nil, s.endUnsent(tx, id, ending, notice(job, r), 0)
 		}
 		until := now.Add(UnsentKeepFor)
 		if job.Told > 0 {
@@ -101,7 +103,7 @@ func (s *Store) ReturnOutbound(ctx context.Context, master []byte, id string, re
 			if err := tx.reseal(id, sealed, false); err != nil {
 				return nil, err
 			}
-			return nil, s.endUnsent(tx, id, ending, notice(job, r))
+			return nil, s.endUnsent(tx, id, ending, notice(job, r), 0)
 		}
 		r.Draft, r.Cut, r.Gone = draft != nil, draft != nil && draft.cut, draft == nil
 		used, err := tx.used()
@@ -116,9 +118,10 @@ func (s *Store) ReturnOutbound(ctx context.Context, master []byte, id string, re
 			return nil, err
 		}
 		var pending *pendingBody
+		var draftID int64
 		if draft != nil {
 			pending = draft.pending
-			if err := tx.insert("Drafts", draft.raw, draft.stored, pending, hashIncoming(job.Sent), draft.sealed, true); err != nil {
+			if draftID, err = tx.insert("Drafts", draft.raw, draft.stored, pending, hashIncoming(job.Sent), draft.sealed, true, "[]"); err != nil {
 				return nil, err
 			}
 		}
@@ -126,7 +129,7 @@ func (s *Store) ReturnOutbound(ctx context.Context, master []byte, id string, re
 		if !job.Listed || r.Cut || r.Gone { // else TellUnsent said that it comes to Drafts
 			raw = notice(job, r)
 		}
-		return pending, s.endUnsent(tx, id, ending, raw)
+		return pending, s.endUnsent(tx, id, ending, raw, draftID)
 	})
 }
 
@@ -175,7 +178,7 @@ func (s *Store) TellUnsent(ctx context.Context, master []byte, ids []string, now
 				}
 			}
 			if last != "" { // the last one ends with the notice
-				if err := s.endUnsent(tx, last, endsNow(results[len(results)-1].Was), nil); err != nil {
+				if err := s.endUnsent(tx, last, endsNow(results[len(results)-1].Was), nil, 0); err != nil {
 					return nil, err
 				}
 			}
@@ -186,7 +189,7 @@ func (s *Store) TellUnsent(ctx context.Context, master []byte, ids []string, now
 		if last == "" {
 			return nil, errNothingToReturn
 		}
-		return nil, s.endUnsent(tx, last, endsNow(results[len(results)-1].Was), notice(jobs, results))
+		return nil, s.endUnsent(tx, last, endsNow(results[len(results)-1].Was), notice(jobs, results), 0)
 	})
 	return more, err
 }
@@ -194,8 +197,9 @@ func (s *Store) TellUnsent(ctx context.Context, master []byte, ids []string, now
 // errNothingToReturn rolls a return back that has nothing to do.
 var errNothingToReturn = errors.New("nothing to return")
 
-// endUnsent fails ending, stores the notice, if any, and compacts the job.
-func (s *Store) endUnsent(tx returnTx, id string, ending []int, notice []byte) error {
+// endUnsent fails ending, stores the notice, if any, and compacts the job. draftID is the draft
+// the notice is about, or 0.
+func (s *Store) endUnsent(tx returnTx, id string, ending []int, notice []byte, draftID int64) error {
 	if len(ending) > 0 {
 		claim, err := fsutil.NewUUIDv4() // no submission holds it; a failed delivery carries one
 		if err != nil {
@@ -206,11 +210,20 @@ func (s *Store) endUnsent(tx returnTx, id string, ending []int, notice []byte) e
 		}
 	}
 	if notice != nil {
-		if err := tx.insert("INBOX", notice, notice, nil, hashIncoming(notice), false, false); err != nil {
+		if _, err := tx.insert("INBOX", notice, notice, nil, hashIncoming(notice), false, false, noticeLabels(draftID)); err != nil {
 			return err
 		}
 	}
 	return tx.compact(id)
+}
+
+// noticeLabels marks a notice about sent mail, so that it shows in the tab that opens first
+// (imapadapter.SentMailNotice). Only what stores such a notice may write it.
+func noticeLabels(draftID int64) string {
+	if draftID != 0 {
+		return `["` + imapadapter.ReturnedKeyword + "." + strconv.FormatInt(draftID, 10) + `"]`
+	}
+	return `["` + imapadapter.NoticeKeyword + `"]`
 }
 
 // returned lists the state of each delivery that can end now, and whether anyone else got the

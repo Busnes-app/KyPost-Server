@@ -63,9 +63,9 @@ type RevokedNativeDevice struct {
 	// it is all that refuses a row whose delete failed.
 	RowLive bool
 	// SignInAgain marks a device whose sign-in ended while its person kept their access
-	// (the sign-in settings changed, their two-step sign-in was reset): the app may keep its
-	// data. A device once revoked for good never becomes one. Paired again it has another
-	// secret, and then its earlier removal says nothing about it.
+	// (the sign-in settings changed, their two-step sign-in was reset, a restore removed it:
+	// RestoredPhones): the app may keep its data. A device once revoked for good never becomes
+	// one. Paired again it has another secret, and then its earlier removal says nothing about it.
 	SignInAgain bool
 	// SSOSID is the KyIdentity sign-in the device belonged to and SSOIssuedAt when that was,
 	// by KyIdentity's clock, so that a later logout of it still finds the device
@@ -139,6 +139,25 @@ func (s *Store) RevokeEndedNativeDevices(ctx context.Context, userID, sid string
 		 WHERE user_id = ? AND sign_in_again = 1 AND `+which,
 		now.UTC().Unix(), now.UTC().Add(RevocationTombstoneTTL).Unix(), userID, arg)
 	return err
+}
+
+// EndedNativeDeviceIDs names the devices of a person whose sign-in had only ended and that are
+// still on record: the ones RevokeEndedNativeDevices can revoke.
+func (s *Store) EndedNativeDeviceIDs(ctx context.Context, userID string, now time.Time) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT device_id FROM revoked_native_devices WHERE user_id = ? AND sign_in_again = 1 AND expires_at > ?`, userID, now.UTC().Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // RestartEndedNativeDevices gives the devices of a person whose sign-in had only ended another

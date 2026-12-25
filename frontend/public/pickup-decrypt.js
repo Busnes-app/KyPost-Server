@@ -128,6 +128,10 @@
         if (response.status === 403) {
           throw new Error("This link is invalid or has expired.");
         }
+        if (response.status === 503) {
+          // Not consumed: the link still works later.
+          throw new Error("This message can't be opened at the moment. Try again later.");
+        }
         if (!response.ok) {
           throw new Error("Could not fetch the message (" + response.status + ").");
         }

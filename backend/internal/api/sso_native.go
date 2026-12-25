@@ -577,9 +577,17 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	signedIn := ""
+	defer func() { // after the directory is released: the later defer runs first
+		if signedIn != "" {
+			s.rememberIdentityName(signedIn, claims.Name, claims.IssuedAt)
+		}
+	}()
 	// Hold the directory lock across directory fence, user resolution, logout fence, and
-	// credential minting so offboarding or logout lands wholly before or wholly after.
-	releaseDir, err := s.ssoLifecycle.LockDirectory()
+	// credential minting so offboarding or logout lands wholly before or wholly after. Shared, as
+	// in the browser callback: hosted servers alone come here, where resolveSSOUser creates no
+	// account, and the phone and its session are neither authority nor users.
+	held, releaseDir, err := s.ssoLifecycle.LockDirectorySharedContext(r.Context())
 	if err != nil {
 		s.logger.Error("native SSO lifecycle lock failed", "error", err.Error())
 		writeUnavailable(w)
@@ -695,7 +703,6 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		Platform:      platform,
 		DeviceName:    req.DeviceName,
 		AppVersion:    req.AppVersion,
-		UserAgent:     r.UserAgent(),
 		UserID:        user.ID,
 		Transport:     transport,
 		SecretHash:    secretHash,
@@ -714,7 +721,18 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 	if present && delivered {
 		dev.BookOrg = org
 	}
-	if err := s.persistNativeSSODevice(r.Context(), user.ID, dev, mintNow); err != nil {
+	lockLost := func() bool {
+		if held.Err() == nil {
+			return false
+		}
+		s.logger.Error("native SSO lifecycle lock lost", "error", context.Cause(held).Error())
+		writeUnavailable(w)
+		return true
+	}
+	if lockLost() {
+		return
+	}
+	if err := s.persistNativeSSODevice(held, user.ID, dev, mintNow); err != nil {
 		if errors.Is(err, state.ErrRegistrationLimit) {
 			writeNativeError(w, http.StatusConflict, "device_limit_reached")
 			return
@@ -758,7 +776,11 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		KeyringBindingAt:      mintNow,
 		KeyringDelivered:      present && delivered,
 	}
-	if err := s.mintNativeSetupSession(r.Context(), setupToken, setupSess); err != nil {
+	if lockLost() {
+		s.removeNativeSSODevice(r.Context(), user.ID, deviceID)
+		return
+	}
+	if err := s.mintNativeSetupSession(held, setupToken, setupSess); err != nil {
 		s.removeNativeSSODevice(r.Context(), user.ID, deviceID)
 		if errors.Is(err, state.ErrSessionFenced) {
 			writeNativeError(w, http.StatusForbidden, "session_revoked")
@@ -797,6 +819,7 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	signedIn = user.ID
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deviceId":            deviceID,
 		"subscriberId":        subscriberID,

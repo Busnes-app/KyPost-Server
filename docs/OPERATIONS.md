@@ -79,7 +79,8 @@ refuses a start without it in most cases, not in all.
    meanwhile waits for it to end and sends nothing; an older one does not wait.
 4. Start KyPost with `KYPOST_NATIVE_RESTORE_RELEASE=true`. Native mail is held.
    Until the release nothing is deleted from storage: organisations deleted and people
-   erased since the backup are only written down, and their data goes right after it.
+   erased since the backup are only written down, and their data goes right after it. The
+   content of deleted messages stays 15 days more, counted from the restore.
    Follow [the release of a hosted cell](RESTORE.md#releasing-a-hosted-cell-or-more-than-256-people)
    as a staff administrator: challenge, resync, parts, repair, release. It is refused until KyIdentity has
    answered since the restore. Afterwards stop KyPost, remove the variable, run
@@ -87,6 +88,14 @@ refuses a start without it in most cases, not in all.
    share) and start again.
 5. Go through the report's two lists of removed access, [as described below](#access-that-the-report-lists),
    and re-check what it says it does not cover.
+
+On a PostgreSQL server that other applications share, the command holds nothing of
+theirs up for long: each mailbox and each account's state has a short transaction of
+its own. Only two cover every account at once, local passwords and then sign-in
+tokens. With 10,000 accounts, each with a password, they took 2.6 and 1.1 seconds
+with PostgreSQL on the same machine. Allow several times that over a network. While
+one of them is open, PostgreSQL keeps what finished serializable transactions of
+every database on the server read, so don't run it in the others' busiest hour.
 
 Its last step, after every fence and the release's marker, lets KyPost start again
 on this database. A run that ends before that leaves every start refused.
@@ -138,6 +147,14 @@ an entry is added again, nobody has that access. For each one:
   changes shows no `receiving gateway revoke` or `retire` for it since then. KyPost logs
   these commands only in the output of the command itself. If anything is unclear, make a
   new key on the host with `receiving gateway keygen` and add that one.
+- **Confirm the shared mailboxes before the release** (step 4 above). A mailbox passes to
+  a member when its owner is deleted, and only people on the confirmed list can take it.
+  A mailbox whose owner was only deleted stays with them until the list is saved.
+  While native mail is held, the erasure of an owner waits for that list, and the log
+  names the mailbox: `its members are not confirmed since the restore`. Save the list, or
+  an empty one if nobody else has access. After the release a mailbox without a list
+  counts as one without members and is erased with its owner.
+  The mailboxes that are due to pass on do so at the release.
 - **Anything that nobody confirms stays out.** Note who confirmed what, and when.
 
 `scripts/test-pgbackrest-restore.sh` proves the whole path, from a real pgBackRest
@@ -204,7 +221,8 @@ protection: it stops one of the two, and that can be the live one. If it happene
 2. If the live cell runs, leave it running. If it refuses to start, its mark is only
    behind the copy's. It still has to be fenced: treat it as a restore and run the command.
 3. Look for messages whose content is missing or damaged. For each affected object, bring
-   back the version from before the copy started (the bucket keeps old versions for 35 days).
+   back the version from before the copy started ([how long the bucket
+   keeps old versions](#how-long-the-bucket-keeps-hidden-files)).
 
 A new database whose very first start is interrupted within its first moments is
 refused as well: it has one store and no mark. `fence-restored-database` cannot help,
@@ -220,8 +238,24 @@ a write that storage carries out late cannot put an older mark in its place. Aft
 one, KyPost deletes the lower ones. The name is random, is made with the first mark and stays
 in the database (`restore_id` in the state store's `meta`), so a restored database still finds
 its marks. The objects are outside `cells/`, so no purge, orphan check or storage report meets
-them. The deleted ones, about 24,000 versions and delete markers in 35 days, expire with the
+them. The deleted ones, about 700 versions and delete markers a day, expire with the
 bucket's other noncurrent versions. Never expire a current object under `<prefix>/restore/`.
+
+### How long the bucket keeps hidden files
+
+On a hosted server the bucket's rule for noncurrent versions decides how long a hidden file
+stays, usually 35 days. KyPost can't read that rule. `KYPOST_S3_VERSION_DAYS` tells it the
+number, and the date in the staff purge status counts with it, up to the next midnight UTC.
+The log says the number at start. To shorten the time, for example to 32 days:
+
+1. Change the bucket's rule and read it back.
+2. Only when it is in force, set `KYPOST_S3_VERSION_DAYS=32` and restart KyPost.
+
+The other way round, the status promises an erasure earlier than it happens. To lengthen the
+time, do it in reverse: the setting first, then the rule. Dates already written down stay,
+and a longer rule also holds what was hidden before it. So after lengthening, add the
+difference to every date that is still to come.
+Without the setting KyPost counts 35 days, so a server that keeps 35 needs nothing.
 
 ### Body size histogram
 

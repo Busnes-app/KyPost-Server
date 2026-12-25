@@ -229,12 +229,12 @@ func RemoveUserOrgs(ctx context.Context, db *sql.DB, ids []string) error {
 	return nil
 }
 
-// UserOrgRows counts the rows RemoveUserOrgs deletes (the final check).
+// UserOrgRows counts the rows RemoveUserOrgs deletes and the memberships (the final check).
 func UserOrgRows(ctx context.Context, db *sql.DB, ids []string) (int, error) {
 	total := 0
 	for _, id := range ids {
 		var n int
-		if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM shared_junk_moves WHERE actor=? OR owner_id=?)+(SELECT count(*) FROM mailbox_report_grants WHERE actor=?)+(SELECT count(*) FROM key_lookups WHERE user_id = ?)+(SELECT count(*) FROM user_orgs WHERE user_id = ?)`, id, id, id, id, id).Scan(&n); err != nil {
+		if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM shared_junk_moves WHERE actor=? OR owner_id=?)+(SELECT count(*) FROM mailbox_report_grants WHERE actor=?)+(SELECT count(*) FROM mailbox_members WHERE members LIKE ?)+(SELECT count(*) FROM key_lookups WHERE user_id = ?)+(SELECT count(*) FROM user_orgs WHERE user_id = ?)`, id, id, id, `%"`+id+`"%`, id, id).Scan(&n); err != nil {
 			return 0, err
 		}
 		total += n
@@ -405,6 +405,25 @@ func Tombstoned(ctx context.Context, db *sql.DB, hash string) (bool, error) {
 	return n > 0, err
 }
 
+// Tombstones returns every tombstone, for a purge that checks many addresses. A million
+// take about 150 MB; a cell has as many as addresses it ever deleted.
+func Tombstones(ctx context.Context, db *sql.DB) (map[string]struct{}, error) {
+	rows, err := db.QueryContext(ctx, `SELECT hmac FROM address_tombstones`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]struct{}{}
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			return nil, err
+		}
+		out[hash] = struct{}{}
+	}
+	return out, rows.Err()
+}
+
 // RecordRestoreRead records that, during the restore hold epoch, a poll of every org from
 // revision 0 and a read of every erased subject both succeeded (K "Delete everything").
 func RecordRestoreRead(ctx context.Context, db *sql.DB, epoch string, now time.Time) error {
@@ -478,7 +497,7 @@ var PurgeCoverage = map[string]string{
 	"state.ooo_messages": "directories", "state.ooo_senders": "directories",
 	"mailbox.identity": "directories", "mailbox.namespace": "directories", "mailbox.reference_generation": "directories",
 	"mailbox.folders": "directories", "mailbox.labels": "directories", "mailbox.messages": "directories",
-	"mailbox.shared_reads":          "directories",
+	"mailbox.shared_reads":          "shared_reads",
 	"mailbox.incoming_replacements": "directories", "mailbox.imported": "directories", "mailbox.import_verdicts": "directories", "mailbox.receipts": "directories",
 	"mailbox.usage": "directories", "mailbox.changes": "directories", "mailbox.outbox": "directories",
 	"mailbox.outbox_deliveries": "directories", "mailbox.outbox_independent": "directories", "mailbox.outbox_feedback": "directories",

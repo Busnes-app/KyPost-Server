@@ -79,7 +79,7 @@ Native registration behavior:
 - `POST /api/notifications/native/register` validates the pairing token. A device that pairs from the QR code or web link is **pending**: it has no mail, push or App Pull access until you approve it on the page that showed the code, which lists the device model, OS, request IP and a code the device also shows. Deny removes it at once; an unanswered request expires after five minutes. Devices paired through KyIdentity sign-on or review pairing are stored at once. See [device approval](device-approval.md).
 - `GET /api/notifications/native/devices` lists the paired native devices and their reported enrollment envelope versions. Older devices default to v2; webmail refuses setup for devices that require a newer format. V3 delivery and conversion remain gated.
 - `DELETE /api/notifications/native/devices` removes one paired native device by `deviceId`.
-- `POST /api/notifications/native/unpair` revokes all paired native devices for the signed-in user.
+- `POST /api/notifications/native/unpair` revokes all paired native devices for the signed-in user, and those that had only been asked to sign in again, for example after a password change: they hear `device_revoked` from then on. The device list counts them as `endedDevices`.
 
 Firebase credential guidance:
 
@@ -123,7 +123,7 @@ names the reason only after the secret was checked. Act on `code`, never on the 
 | Answer | What it means | What the app does |
 | --- | --- | --- |
 | `401` `device_revoked` | The person was deactivated, removed or unlinked, the account is another person's now, the organisation was deleted, or this device was removed or signed out at KyIdentity | Erase the account's data on the device |
-| `401` `session_expired` | Only the sign-in is over: it expired, the sign-in settings changed, the password was changed or reset, the two-step sign-in was reset, or KyIdentity was restored from a backup | Keep the data and ask for a sign-in |
+| `401` `session_expired` | Only the sign-in is over: it expired, the sign-in settings changed, the password was changed or reset, the two-step sign-in was reset, or KyPost or KyIdentity was restored from a backup | Keep the data and ask for a sign-in |
 | `403` `org_not_active` | The person's organisation is known to be suspended or not served, or this app is turned off for them | Keep the data and the credential, say so, and try again later. No new pairing is needed |
 | `503` with `Retry-After` | Not known right now | Keep everything and try again |
 | `429` with `Retry-After` | Too many failed attempts from this address | Wait |
@@ -145,6 +145,10 @@ organisation lost their access or it was removed, never changes back. A phone wh
 only expired hears `device_revoked` while its person has no access, and `session_expired` again
 once they have it back; if it didn't ask in between, it keeps its data. This needs a phone that
 was signed out by this version or a later one; an earlier one didn't store which sign-in it was.
+
+"Revoke every paired device" in the web app does the same for all phones of the person, on a
+self-hosted server too, where the password is changed in KyPost itself. It stays available after
+the change, for as long as an ended phone is remembered.
 
 A new password, and a reset of the two-step sign-in, end every phone and AI agent token of the
 person and their sessions, but no app erases anything for it: the phones hear `session_expired`. That
@@ -184,7 +188,8 @@ has nothing on record for its secret:
   person and 50,000 in all;
 - the phone was paired again under the same device ID; its earlier secret was superseded, not
   removed;
-- KyPost itself was restored from a backup, which ends all pairings; or
+- KyPost itself was restored from a backup that didn't have the pairing yet, or that a version
+  without notes about phones made; or
 - on a self-hosted server only: the password or second factor was changed there while the
   reason couldn't be stored. A phone without a KyIdentity sign-in then ends all the same.
   Everywhere else it stays paired until the reason is stored, and KyIdentity sends its message
@@ -194,6 +199,9 @@ A phone past its sign-in that gives up its place to a new one, on an account wit
 phones it can have, is remembered in the same way.
 
 An app that doesn't know `org_not_active` must treat any other `403` as an error to show, never as a removal.
+
+A phone that [a restore](RESTORE.md) removed gets `503` until the restored server is released, then
+the answer for its person: `session_expired`, `org_not_active` or `device_revoked`.
 
 When a person's data is erased, or their whole organisation's (hosted servers), a phone that
 connects only afterwards still hears `device_revoked` for at least 100 days. For that the server keeps the

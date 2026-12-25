@@ -193,6 +193,73 @@ func RevokeRestoredDevices(tx *sql.Tx) error {
 	return err
 }
 
+// RestoredPhones is what a restore keeps of userID's paired devices before it removes them: a
+// note of 100 days (RevokedNativeDevice.SignInAgain) per phone, from the start of today. It
+// admits nobody. It lets the server tell the phone, once KyIdentity has said who still has
+// access, whether to sign in again or to erase its mail. With the phone's KyIdentity sign-in, a
+// later logout of that one finds it (RevokeEndedNativeDevices).
+func RestoredPhones(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, userID string, now time.Time) ([]RevokedNativeDevice, error) {
+	rows, err := db.QueryContext(ctx, `SELECT device_id, secret_hash, sso_sid, sso_issued_at FROM native_devices WHERE secret_hash <> ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	day := now.UTC().Truncate(24 * time.Hour)
+	var out []RevokedNativeDevice
+	for rows.Next() {
+		rec := RevokedNativeDevice{UserID: userID, RevokedAt: day.Unix(), ExpiresAt: day.Add(24*time.Hour + RevocationTombstoneTTL).Unix(), SignInAgain: true}
+		if err := rows.Scan(&rec.DeviceID, &rec.SecretHash, &rec.SSOSID, &rec.SSOIssuedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// KeepRestoredPhones writes RestoredPhones' notes into the install's own store. A phone that
+// has a tombstone keeps it, and no note takes the place of one. Notes fill the table to half
+// of its limit at most, so that later removals find room: a phone past that has no note and
+// hears a plain 401.
+func KeepRestoredPhones(ctx context.Context, tx *sql.Tx, notes []RevokedNativeDevice) error {
+	var n int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM revoked_native_devices`).Scan(&n); err != nil {
+		return err
+	}
+	_, total := revokedNativeCaps()
+	for _, rec := range notes[:min(len(notes), max(total/2-n, 0))] {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO revoked_native_devices(device_id, user_id, secret_hash, revoked_at, expires_at, row_live, sign_in_again, sso_sid, sso_issued_at)
+			VALUES(?, ?, ?, ?, ?, 0, 1, ?, ?) ON CONFLICT(device_id) DO NOTHING`, rec.DeviceID, rec.UserID, rec.SecretHash, rec.RevokedAt, rec.ExpiresAt, rec.SSOSID, rec.SSOIssuedAt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// NoteRestoredPhones does both on a staged restore, for the account whose state is in
+// accountDir; installDir has the install's own. A backup from before the table had
+// sso_sid keeps no notes.
+func NoteRestoredPhones(ctx context.Context, installDir, accountDir, userID string, now time.Time) error {
+	var notes []RevokedNativeDevice
+	if err := fenceStaged(accountDir, func(tx *sql.Tx, has tableTest) error {
+		ok, err := has("native_devices")
+		if err == nil && ok {
+			notes, err = RestoredPhones(ctx, tx, userID, now)
+		}
+		return err
+	}); err != nil || len(notes) == 0 {
+		return err
+	}
+	return fenceStaged(installDir, func(tx *sql.Tx, _ tableTest) error {
+		var ok bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('revoked_native_devices') WHERE name = 'sso_sid')`).Scan(&ok); err != nil || !ok {
+			return err
+		}
+		return KeepRestoredPhones(ctx, tx, notes)
+	})
+}
+
 // FenceRestoredDevices is RevokeRestoredDevices on one account's staged state: its state.db,
 // if it has one, and what the first start would still import into it.
 func FenceRestoredDevices(stateDir string) error {

@@ -60,9 +60,42 @@ func TestAuthSnapshotSharedReadsOnlyTheSessionsScope(t *testing.T) {
 		t.Fatalf("me = %+v", snap.me)
 	}
 
+	// KyIdentity's export permission counts only for the revision that brought it.
+	for revision, want := range map[int]bool{-2: false, 0: false, 1: true} {
+		if _, err := e.Super.Exec(ctx, `UPDATE kypost_tenancy.orgs SET export_revision = $1`, revision); err != nil {
+			t.Fatal(err)
+		}
+		if snap, err := s.readAuthSnapshotShared(ctx, "tok1", false, false); err != nil || snap.org.Export != want {
+			t.Fatalf("export revision %d: %+v, err %v", revision, snap.org, err)
+		}
+	}
+
 	// /api/auth/me's file policy rides in the first batch.
 	if snap, err := s.readAuthSnapshotShared(ctx, "tok1", true, true); err != nil || snap.me == nil || !snap.me.hasFilePolicy || snap.user.ID != "u1" {
 		t.Fatalf("with file policy: %+v, err %v", snap.me, err)
+	}
+
+	// The payment date rides with the account: each organisation has its own answer.
+	for _, tc := range []struct {
+		what, token, org, staff string
+		since                   int64
+		warmup                  bool
+	}{
+		{"paid", "tok1", "orgA", "", now.Add(-8 * 24 * time.Hour).Unix(), false},
+		{"unpaid", "tok2", "orgB", "", 0, true},
+		{"the staff organisation", "tok1", "orgA", "orgA", 1, true},
+	} {
+		if _, err := e.Super.Exec(ctx, `INSERT INTO kypost_tenancy.orgs (id, status, revision, enabled, quotas_json, polled_at, external_send_revision, external_send, external_send_since)
+ VALUES ($1, 'active', 1, 1, '{}', $2, 1, 'plan', $3) ON CONFLICT (id) DO UPDATE SET external_send_revision = 1, external_send = 'plan', external_send_since = $3`, tc.org, now.Unix(), tc.since); err != nil {
+			t.Fatal(err)
+		}
+		s := &Server{configDir: s.configDir, staffOrg: tc.staff}
+		if snap, err := s.readAuthSnapshotShared(ctx, tc.token, true, true); err != nil || snap.me == nil || snap.me.outboundWarmup != tc.warmup {
+			t.Errorf("%s: %+v, err %v", tc.what, snap.me, err)
+		}
+	}
+	if _, err := e.Super.Exec(ctx, `DELETE FROM kypost_tenancy.orgs WHERE id = 'orgB'`); err != nil {
+		t.Fatal(err)
 	}
 
 	for _, token := range []string{"old1", "unknown", ""} {

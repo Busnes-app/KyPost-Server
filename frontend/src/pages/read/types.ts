@@ -23,6 +23,8 @@ export type InboxEmail = {
   bodyMode?: "html" | "plain";
   label?: string;
   keywords?: string[];
+  /** On the server's own notice that a message wasn't sent: that message's id in Drafts. */
+  returnedDraft?: string;
   status: string;
   detail?: string;
   atUtc: string;
@@ -65,6 +67,8 @@ export type DecryptedView = {
   verified: boolean;
   signerFingerprint: string;
   error: string;
+  /** Encrypted to none of this account's keys, in a mailbox that is not theirs alone. No error. */
+  noAccess?: boolean;
   /**
    * True when `body` was parsed out of bytes this browser cryptographically
    * checked — the decrypted plaintext, or the verified signed part.

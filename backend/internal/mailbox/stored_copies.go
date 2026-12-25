@@ -5,11 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"runtime"
 	"strings"
-
-	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // Sealing the own copies stored before own copies were sealed (processor.sealStoredCopies;
@@ -85,28 +82,13 @@ func (c *Client) ReplaceStoredCopy(ctx context.Context, folder string, id int64,
 	return err
 }
 
-// keepOriginal writes a body that lived in its row to object storage and names it for a
-// tombstone; one that is an object already keeps it and needs none (""). The row's digest is
-// how the original is found again, so one that doesn't name these bytes refuses.
-//
-// Every attempt writes a new object. An earlier one's may be an orphan that the sweep has just
-// decided to delete, so it is never taken up again; the sweep ends it.
-func (s *Store) keepOriginal(ctx context.Context, raw []byte, digest string, inRow bool) (string, error) {
-	sum := sha256.Sum256(raw)
-	if s.objects == nil || !strings.EqualFold(digest, hex.EncodeToString(sum[:])) {
-		return "", ErrOriginalNotKept
+// checkKept refuses a replacement whose original can't be found again: the row's digest is
+// how, so it has to name the replaced bytes, and a body in its row has to be in kept.
+func checkKept(kept *pendingBody, digest, replaced string, inRow bool) error {
+	if !strings.EqualFold(digest, strings.TrimSpace(replaced)) || inRow != (kept != nil) {
+		return ErrOriginalNotKept
 	}
-	if !inRow {
-		return "", nil
-	}
-	object, err := vol.NewObjectID()
-	if err != nil {
-		return "", err
-	}
-	if _, err := s.objects.Write(ctx, s.bodyPrefix+object, raw, 0); err != nil {
-		return "", fmt.Errorf("the original was not kept: %w", err)
-	}
-	return object, nil
+	return nil
 }
 
 // CopyGranted reports whether a member can read message id.

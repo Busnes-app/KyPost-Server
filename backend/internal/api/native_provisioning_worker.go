@@ -60,10 +60,15 @@ func (s *Server) reconcileNativeSubject(ctx context.Context, issuer, subject str
 					return err
 				}
 				if o.Status == "deleted" {
-					if d, known, derr := s.ssoLifecycle.Directory(issuer, subject); derr == nil && known {
-						captureRepairVersion(ctx, d.Revision, d.Digest)
+					// Nobody gets a mailbox there any more. A removal is still finished, or it
+					// would count as unfinished for as long as the record is kept.
+					d, known, derr := s.ssoLifecycle.Directory(issuer, subject)
+					if derr != nil || !known || d.Resource == nil || d.Active {
+						if derr == nil && known {
+							captureRepairVersion(ctx, d.Revision, d.Digest)
+						}
+						return tenancy.ErrNotServed
 					}
-					return tenancy.ErrNotServed
 				}
 			}
 			return s.reconcileNativeSubjectHeld(ctx, issuer, subject)
@@ -144,6 +149,11 @@ func (s *Server) reconcileNativeSubjectHeld(ctx context.Context, issuer, subject
 		if !reserved {
 			return nil
 		}
+		if lookupErr != nil {
+			if err := s.ssoLifecycle.DiscardUnclaimedStorage(ctx, s.stateDir, issuer, subject, s.users); err != nil {
+				return err
+			}
+		}
 		// Disabling needs no proof; the reserved address's domain may be retired.
 		domains, err := s.nativeDomains.ReadSet()
 		domain := sso.AddressDomain(a.Address)
@@ -181,7 +191,8 @@ func (s *Server) StartNativeProvisioning(ctx context.Context) {
 	for {
 		settings := s.ssoStore.Load()
 		// Nothing is allocated while a restore is held: every account would fail, in every
-		// pass. Administrators get theirs with their directory event. So the repair of a large
+		// pass. An administrator has no mailbox, only an account, and applying their directory
+		// event makes it (applyDirectoryUserContext), held or not. So the repair of a large
 		// recovery run has this loop to itself, also with native mail turned off.
 		hold := sso.RequireNativeRestoreReleased(s.stateDir)
 		released := hold == nil
@@ -197,6 +208,11 @@ func (s *Server) StartNativeProvisioning(ctx context.Context) {
 				s.logger.Error("native address reconcile pending", "error", err.Error())
 			}
 			s.sweepMaskedAddresses(ctx)
+			if n, err := s.ssoLifecycle.SweepAbandonedStages(ctx, s.stateDir); err != nil {
+				s.logger.Error("abandoned mailbox preparation not removed", "error", err.Error())
+			} else if n > 0 {
+				s.logger.Info("abandoned mailbox preparation removed", "count", strconv.Itoa(n))
+			}
 		}
 		if settings.Enabled && released && s.nativeMail {
 			s.repairPass(ctx, settings.IssuerURL)
@@ -385,7 +401,9 @@ func (s *Server) repairPass(ctx context.Context, issuer string) {
 		wg.Go(func() {
 			defer func() { <-slots }()
 			rctx, sink := withRepairVersionSink(ctx)
-			if err := s.reconcileNativeSubject(rctx, issuer, subject); err != nil {
+			if err := s.reconcileNativeSubject(rctx, issuer, subject); errors.Is(err, sso.ErrOrgOnHold) {
+				return // waits for the organisation, not for a repair: asked again next pass
+			} else if err != nil {
 				s.logger.Error("native mailbox repair pending", "error", err.Error())
 				s.repairFailingSince.LoadOrStore(repairBackoffKey(issuer, subject), now)
 				if domainErr == nil && sink.ok && shouldBackoffRepair(err) {

@@ -63,6 +63,9 @@ type User struct {
 	CreatedAt          string           `json:"createdAt"`
 	UpdatedAt          string           `json:"updatedAt"`
 	DeactivatedAt      string           `json:"deactivatedAt,omitempty"`
+	// DirectoryDeleted: the directory deleted the person's account, so the deactivation is not
+	// one they come back from. A shared mailbox they own passes to a member. Private.
+	DirectoryDeleted bool `json:"directoryDeleted,omitempty"`
 	// Paused is set while the directory has this app turned off for the person's
 	// organisation or for everyone. The person is refused everywhere, but nothing they hold
 	// ends and their addresses stay. Only the directory sets and lifts it; a deactivation
@@ -864,6 +867,9 @@ func WithMailboxOwners(ctx context.Context, owners map[string]User) context.Cont
 	return context.WithValue(ctx, mailboxOwnersKey{}, owners)
 }
 
+// ConfigDir is the directory this account authority is in.
+func (s *Store) ConfigDir() string { return filepath.Dir(s.path) }
+
 // MailboxOwner is the owner WithMailboxOwners carried for mailboxID.
 func MailboxOwner(ctx context.Context, mailboxID string) (User, bool) {
 	owners, _ := ctx.Value(mailboxOwnersKey{}).(map[string]User)
@@ -1529,10 +1535,12 @@ func (s *Store) CreateSSOUserIssuerContext(ctx context.Context, issuer, username
 	return s.createSSOUser(ctx, "", username, role, sub, ssoUsername, email, issuer, org, nil)
 }
 
-// PublishPreparedSSOUser is internal allocation: prepare runs while users.json
-// is locked, before an ordinary consumer can discover the account. The caller
-// holds the verified directory/domain fence and supplies a durable reserved ID.
-// It must never call a users.Store method from prepare (locks are not reentrant).
+// PublishPreparedSSOUser is internal allocation: it publishes the account of storage that
+// already exists. The caller holds the verified directory/domain fence and supplies a
+// durable reserved ID. prepare returns the storage's source after checking again what the
+// caller relied on. It runs inside the serializable account transaction (users.json locked
+// in file mode), once per attempt, so it makes point reads only: no storage work, no
+// network, no lock, and never a users.Store method (locks are not reentrant).
 func (s *Store) PublishPreparedSSOUser(ctx context.Context, id, username string, role Role, issuer, sub, ssoUsername, email, org string, prepare func() (string, error)) (User, error) {
 	if strings.TrimSpace(issuer) == "" || !fsutil.SafePathComponent(id) || sub == "" || prepare == nil {
 		return User{}, ErrNativeAccountConflict
@@ -1969,7 +1977,15 @@ func guardNotLastActiveAdmin(all []User, target User) error {
 func (s *Store) Reactivate(id string) (User, error) {
 	return s.mutate(id, func(u *User) error {
 		u.Active = true
-		u.DeactivatedAt = ""
+		u.DeactivatedAt, u.DirectoryDeleted = "", false
+		return nil
+	})
+}
+
+// SetDirectoryDeleted sets User.DirectoryDeleted on a deactivated account.
+func (s *Store) SetDirectoryDeleted(id string) (User, error) {
+	return s.mutate(id, func(u *User) error {
+		u.DirectoryDeleted = !u.Active
 		return nil
 	})
 }

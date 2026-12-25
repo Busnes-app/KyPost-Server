@@ -78,12 +78,13 @@ func TestMemberErasurePurgesOnlyThatMember(t *testing.T) {
 	if _, err := srv.users.Get(px.other.ID); err != nil {
 		t.Fatal("the erased member's account went before the purge ran", err)
 	}
+	t.Setenv("KYPOST_S3_VERSION_DAYS", "32")
 	if err := srv.runPurges(ctx, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	assertPurgeBodyMarked(t, client, erasedKey)
 	assertPurgeBodyMarked(t, client, originalKey) // at once, not after BodyRetention
-	px.assertErasureWindow(t, px.other.SSOSub)
+	px.assertErasureWindow(t, px.other.SSOSub, 32)
 	if keys, err := objects.List(ctx, vol.BodyPrefix(vol.DefaultAppPrefix, cell, orgA)); err != nil || len(keys) != 1 || keys[0] != keepKey {
 		t.Fatal("member erasure touched another mailbox or left a body current:", keys, err)
 	}

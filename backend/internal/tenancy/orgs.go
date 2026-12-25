@@ -34,6 +34,11 @@ var ErrNotServed = errors.New("this account's organisation is not served")
 // (503, the credential kept) rather than as a dead credential.
 var ErrStale = fmt.Errorf("%w: the entitlement cache is stale", ErrNotServed)
 
+// ErrOnHold is ErrNotServed for an org this cell knows that is not deleted: suspended, its
+// deletion only scheduled, or KyPost turned off for it, whatever the cache's age. Its
+// members are refused, and what signs them in is kept for the day it is active again.
+var ErrOnHold = fmt.Errorf("%w: the organisation is on hold", ErrNotServed)
+
 // Quotas are the quotas_json keys KyPost enforces (K "Abuse limits per org"). A missing
 // key is nil: today's default applies. The masked-address keys are M D7's: live addresses
 // and creations a day per member, and creations a day across the org.
@@ -61,6 +66,9 @@ type Org struct {
 	MemberSendPerHour      int
 	MemberRecipientsPerDay int
 	External               ExternalSend
+	// Export is KyIdentity's word that a suspended org's members may still take their data
+	// out (suitedir.Org.Export).
+	Export bool
 }
 
 // MemberSendCeiling uses the feed's top-level entitlements, not editable quotas_json.
@@ -122,11 +130,12 @@ func LookupOrg(ctx context.Context, db *sql.DB, org string) (Org, error) {
 		polled           int64
 		memberRevision   int64
 		externalRevision int64
+		exportRevision   int64
 	)
 	err := db.QueryRowContext(ctx, `SELECT o.status, o.revision, o.enabled, o.quotas_json, `+PolledAtSQL("")+`, o.home_region,
 	 o.member_send_revision, o.member_send_per_hour, o.member_recipients_per_day,
- o.external_send_revision, o.external_send, o.external_send_since, o.external_send_per_hour, o.external_recipients_per_day FROM orgs AS o WHERE o.id = ?`, org).
-		Scan(&o.Status, &o.Revision, &enabled, &quotas, &polled, &o.HomeRegion, &memberRevision, &o.MemberSendPerHour, &o.MemberRecipientsPerDay, &externalRevision, &o.External.State, &o.External.Since, &o.External.PerHour, &o.External.RecipientsPerDay)
+ o.external_send_revision, o.external_send, o.external_send_since, o.external_send_per_hour, o.external_recipients_per_day, o.export_revision FROM orgs AS o WHERE o.id = ?`, org).
+		Scan(&o.Status, &o.Revision, &enabled, &quotas, &polled, &o.HomeRegion, &memberRevision, &o.MemberSendPerHour, &o.MemberRecipientsPerDay, &externalRevision, &o.External.State, &o.External.Since, &o.External.PerHour, &o.External.RecipientsPerDay, &exportRevision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Org{}, nil
 	}
@@ -140,6 +149,7 @@ func LookupOrg(ctx context.Context, db *sql.DB, org string) (Org, error) {
 	if externalRevision != o.Revision {
 		o.External = ExternalSend{}
 	}
+	o.Export = exportRevision == o.Revision
 	return o, nil
 }
 
@@ -179,7 +189,7 @@ func parseQuotas(raw string) Quotas {
 func OrgCursor(ctx context.Context, db *sql.DB) (int64, error) {
 	var top sql.NullInt64
 	var needsSeed bool
-	if err := db.QueryRowContext(ctx, `SELECT MAX(revision), EXISTS(SELECT 1 FROM orgs WHERE member_send_revision = -1 OR external_send_revision = -1)
+	if err := db.QueryRowContext(ctx, `SELECT MAX(revision), EXISTS(SELECT 1 FROM orgs WHERE member_send_revision = -1 OR external_send_revision = -1 OR export_revision = -1)
 	 FROM (SELECT revision FROM orgs UNION ALL SELECT revision FROM foreign_orgs) AS listed`).Scan(&top, &needsSeed); err != nil {
 		return 0, err
 	}
@@ -229,22 +239,27 @@ func ApplyOrg(ctx context.Context, db *sql.DB, o suitedir.Org, now time.Time, pa
 	if o.Enabled {
 		enabled = 1
 	}
+	export := int64(exportRefused)
+	if o.Export {
+		export = o.Revision
+	}
 	quotas := string(o.Quotas)
 	if quotas == "" {
 		quotas = "{}"
 	}
 	_, err := db.ExecContext(ctx, `INSERT INTO orgs(id, status, revision, enabled, quotas_json, polled_at, home_region,
  member_send_revision, member_send_per_hour, member_recipients_per_day,
- external_send_revision, external_send, external_send_since, external_send_per_hour, external_recipients_per_day) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ external_send_revision, external_send, external_send_since, external_send_per_hour, external_recipients_per_day, export_revision) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET status = excluded.status, revision = excluded.revision, enabled = excluded.enabled,
  quotas_json = excluded.quotas_json, polled_at = excluded.polled_at, home_region = excluded.home_region,
  member_send_revision = excluded.member_send_revision, member_send_per_hour = excluded.member_send_per_hour,
  member_recipients_per_day = excluded.member_recipients_per_day,
  external_send_revision = excluded.external_send_revision, external_send = excluded.external_send,
  external_send_since = excluded.external_send_since,
- external_send_per_hour = excluded.external_send_per_hour, external_recipients_per_day = excluded.external_recipients_per_day
+ external_send_per_hour = excluded.external_send_per_hour, external_recipients_per_day = excluded.external_recipients_per_day,
+ export_revision = excluded.export_revision
 WHERE excluded.revision >= orgs.revision AND orgs.status <> 'deleted'`,
-		o.ID, o.Status, o.Revision, enabled, quotas, now.Unix(), o.HomeRegion, o.Revision, o.MemberSendPerHour, o.MemberRecipientsPerDay, o.Revision, external.State, external.Since, external.PerHour, external.RecipientsPerDay)
+		o.ID, o.Status, o.Revision, enabled, quotas, now.Unix(), o.HomeRegion, o.Revision, o.MemberSendPerHour, o.MemberRecipientsPerDay, o.Revision, external.State, external.Since, external.PerHour, external.RecipientsPerDay, export)
 	return err
 }
 
@@ -294,8 +309,9 @@ ON CONFLICT(id) DO UPDATE SET polled_at = CASE WHEN org_poll.polled_at < exclude
 	// A completed snapshot needs no replay for old rows the feed did not list.
 	if _, err := tx.ExecContext(ctx, `UPDATE orgs SET polled_at = CASE WHEN polled_at < ?2 THEN ?1 ELSE polled_at END,
 	 member_send_revision = CASE WHEN member_send_revision = -1 THEN -2 ELSE member_send_revision END,
- external_send_revision = CASE WHEN external_send_revision = -1 THEN -2 ELSE external_send_revision END
-	 WHERE polled_at < ?2 OR member_send_revision = -1 OR external_send_revision = -1`, now.Unix(), now.Add(-legacyStampEvery).Unix()); err != nil {
+ external_send_revision = CASE WHEN external_send_revision = -1 THEN -2 ELSE external_send_revision END,
+ export_revision = CASE WHEN export_revision = -1 THEN -2 ELSE export_revision END
+	 WHERE polled_at < ?2 OR member_send_revision = -1 OR external_send_revision = -1 OR export_revision = -1`, now.Unix(), now.Add(-legacyStampEvery).Unix()); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -349,8 +365,8 @@ type Gate struct {
 	Now      func() time.Time
 }
 
-// Serve is nil when org's members may sign in and send now, ErrNotServed when not, and
-// the read error when the cache cannot be read.
+// Serve is nil when org's members may sign in and send now, ServeErr's refusal when not,
+// and the read error when the cache cannot be read.
 func (g *Gate) Serve(ctx context.Context, org string) error {
 	_, err := g.ServedOrg(ctx, org)
 	return err
@@ -373,23 +389,61 @@ func (g *Gate) ServedOrg(ctx context.Context, org string) (Org, error) {
 	if g.Now != nil {
 		now = g.Now
 	}
-	if err := o.serveErr(now()); err != nil {
+	if err := o.ServeErr(now()); err != nil {
 		return Org{}, err
 	}
 	return o, nil
 }
 
-// serveErr is nil when o is served at now, ErrStale when only the cache's age
-// stops it (its last known state is active and enabled), else ErrNotServed.
-func (o Org) serveErr(now time.Time) error {
+// ServeErr is nil when o is served at now, ErrStale when only the cache's age stops it
+// (its last known state is active and enabled), ErrOnHold when it is known and not
+// deleted, else ErrNotServed.
+func (o Org) ServeErr(now time.Time) error {
 	switch {
 	case o.Served(now):
 		return nil
-	case o.Known && o.Status == suitedir.OrgActive && o.Enabled:
-		return ErrStale
-	default:
+	case !o.Known || o.Status == suitedir.OrgDeleted:
 		return ErrNotServed
+	case o.Status == suitedir.OrgActive && o.Enabled:
+		return ErrStale
 	}
+	return ErrOnHold
+}
+
+// exportRefused is orgs.export_revision when KyIdentity does not allow the export; when it
+// does, the column holds the row's revision, so an older replica's write withdraws it.
+const exportRefused = -2
+
+// ExportErr is nil while o's members may hold an export-only session at now: KyPost is on
+// for o, and its deletion is scheduled, or it is suspended and KyIdentity allows the export
+// (Export). ErrStale when only the cache's age stops it, else ErrNotServed.
+func (o Org) ExportErr(now time.Time) error {
+	allowed := o.Status == suitedir.OrgDeletionScheduled || o.Status == suitedir.OrgSuspended && o.Export
+	switch {
+	case !o.Known || !o.Enabled || !allowed:
+		return ErrNotServed
+	case !o.Fresh(now):
+		return ErrStale
+	}
+	return nil
+}
+
+const pgExportMigration = `ALTER TABLE orgs ADD COLUMN IF NOT EXISTS export_revision BIGINT NOT NULL DEFAULT -1;`
+
+func migrateSQLiteExport(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var exists bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('orgs') WHERE name='export_revision')`).Scan(&exists); err != nil || exists {
+		return err
+	}
+	if _, err := tx.Exec(`ALTER TABLE orgs ADD COLUMN export_revision INTEGER NOT NULL DEFAULT -1`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ErrOrgCell refuses a mailbox or address of an org this deployment cannot place: no org,

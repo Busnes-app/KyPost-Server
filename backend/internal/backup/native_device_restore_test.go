@@ -56,6 +56,11 @@ func TestNativeRestoreRevokesDevicesAndPairingPreservesMailAndLegacy(t *testing.
 	}
 	defer st.Close()
 	oldSubscriber := seedRestoreDevice(t, st, u.ID)
+	installStore, err := state.New(s.dirs.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer installStore.Close()
 	contactBytes := []byte(`{"contacts":[{"uid":"retained-contact","fn":"Retained contact","rev":1,"createdAt":"2026-10-03T00:00:00Z","updatedAt":"2026-10-03T00:00:00Z"}],"seq":1}`)
 	if err := os.WriteFile(filepath.Join(account, "contacts.json"), contactBytes, 0600); err != nil {
 		t.Fatal(err)
@@ -92,6 +97,11 @@ func TestNativeRestoreRevokesDevicesAndPairingPreservesMailAndLegacy(t *testing.
 	}
 	defer linkedStore.Close()
 	linkedSubscriber := seedRestoreDevice(t, linkedStore, linked.ID)
+	for id, store := range map[string]*state.Store{u.ID: st, legacy.ID: legacyStore, linked.ID: linkedStore} {
+		if err := store.UpsertNativeDevice(state.NativeDevice{DeviceID: "phone-of-" + id, UserID: id, Platform: "android", SecretHash: users.HashDeviceSecret("old-device-secret")}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	userBytes, err := json.Marshal(map[string]any{"users": []users.User{u, legacy, linked}})
 	if err != nil {
 		t.Fatal(err)
@@ -208,6 +218,18 @@ func TestNativeRestoreRevokesDevicesAndPairingPreservesMailAndLegacy(t *testing.
 		t.Fatal("legacy restore credentials changed")
 	}
 	requireRestoredDevicesGone(t, restored, linked.ID, linkedSubscriber)
+	// A note per removed phone, still the first after two passes; none for the phone that stays.
+	install, err := state.New(filepath.Join(restored, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer install.Close()
+	for _, id := range []string{u.ID, linked.ID, legacy.ID} {
+		note, ok, err := install.GetRevokedNativeDevice(ctx, "phone-of-"+id, time.Now())
+		if err != nil || ok != (id != legacy.ID) || ok && (note.UserID != id || !note.SignInAgain || note.SecretHash != users.HashDeviceSecret("old-device-secret")) {
+			t.Fatalf("the note for %s: %+v %v %v", id, note, ok, err)
+		}
+	}
 	restoredMail, err := mailbox.OpenExisting(filepath.Join(restoredAccount, "mailbox"), assignment.Owner, assignment.Limits, assignment.Source)
 	if err != nil {
 		t.Fatal(err)

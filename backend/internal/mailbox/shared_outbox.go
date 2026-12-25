@@ -289,7 +289,7 @@ func (s *Store) fileCopyNoticeShared(ctx context.Context, tx pgx.Tx, master []by
 		return ErrOutbound
 	}
 	message, err := s.insertMessageShared(ctx, tx, newMessage{folder: "INBOX", raw: raw, stored: raw, digest: hashIncoming(raw),
-		headers: headers, subject: headers.Get("Subject"), at: at.Format(time.RFC3339)})
+		headers: headers, subject: headers.Get("Subject"), at: at.Format(time.RFC3339), labels: noticeLabels(0)})
 	if err != nil {
 		return err
 	}

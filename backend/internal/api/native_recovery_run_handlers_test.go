@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -509,7 +510,13 @@ func TestRecoveryRunErasureOlderThanTheEvidence(t *testing.T) {
 		t.Fatalf("the repair wrote %+v %v", d, err)
 	}
 	id := c.user("member-a2").ID
-	directoryStatus(t, postDirectory(t, c.srv, testSyncKey, "user.erased", "ev-erased-late", 50, orgUser("member-a2", orgA, false)))
+	erase := func() *httptest.ResponseRecorder {
+		return postDirectory(t, c.srv, testSyncKey, "user.erased", "ev-erased-late", 50, orgUser("member-a2", orgA, false))
+	}
+	// It waits until staff have said who else has access to the person's shared mailbox.
+	c.want(erase(), http.StatusServiceUnavailable, "retry later")
+	c.want(c.staffCall(c.staff, http.MethodPost, "/api/admin/mailboxes/"+c.other.extra+"/members", `{"members":[]}`, orgA), http.StatusOK)
+	directoryStatus(t, erase())
 	if after, _, err := c.srv.ssoLifecycle.Directory(c.kid.issuer, "member-a2"); err != nil || after.Revision != d.Revision || after.Active {
 		t.Fatalf("the older number moved the directory: %+v %v", after, err)
 	}
@@ -537,6 +544,10 @@ func TestPurgesWaitForTheRelease(t *testing.T) {
 	}
 	run := c.begin()
 	setOrg(t, c.db, orgB, "deleted", false, `{}`)
+	// Staff confirmed that nobody else had access to the erased person's other mailbox.
+	if err := tenancy.SetMailboxMembers(t.Context(), c.db, c.other.extra, nil); err != nil {
+		t.Fatal(err)
+	}
 	directoryStatus(t, postDirectory(t, c.srv, testSyncKey, "user.erased", "ev-erased-held", 50, orgUser("member-a2", orgA, false)))
 	ids := []string{c.user("member-a2").ID, c.user("member-b").ID}
 	pass := func() {
@@ -1305,8 +1316,14 @@ func TestRecoveryRunStopsAsAWhole(t *testing.T) {
 
 // TestRecoveryRunTellsPhones: what the repair makes of each person, and what their signed-in
 // phone hears. Only a removal erases it, whether the evidence or an update says so first; the
-// rest wait or sign in again.
+// rest wait or sign in again. A phone the restore itself removed hears the same from its note,
+// and nothing but "come back later" until the hold ends.
 func TestRecoveryRunTellsPhones(t *testing.T) {
+	t.Run("kept", func(t *testing.T) { testRecoveryRunTellsPhones(t, false) })
+	t.Run("removed by the restore", func(t *testing.T) { testRecoveryRunTellsPhones(t, true) })
+}
+
+func testRecoveryRunTellsPhones(t *testing.T, removed bool) {
 	const (
 		again, wait, erase = "session_expired", "org_not_active", "device_revoked"
 		on, none           = "on", "no record" // the person has the app; KyIdentity knows nobody (the administrator confirms it)
@@ -1365,14 +1382,23 @@ func TestRecoveryRunTellsPhones(t *testing.T) {
 			}
 		}
 	})
-	hears := func(i int, when, want string) {
-		t.Helper()
+	if removed {
+		for i := range cases {
+			forgetPhonesAsRestore(t, c.srv, c.user(name(i)).ID)
+		}
+	}
+	answer := func(i int) (bool, *httptest.ResponseRecorder) {
 		r := httptest.NewRequest(http.MethodGet, "/api/inbox", nil)
 		r.Header.Set("X-Kypost-Device-Id", "phone-"+name(i))
 		r.Header.Set("X-Kypost-Device-Secret", secret)
 		_, _, ok, retry := c.srv.deviceAuthFromRequest(r)
 		rec := httptest.NewRecorder()
 		writeDeviceAuthFailure(rec, retry)
+		return ok, rec
+	}
+	hears := func(i int, when, want string) {
+		t.Helper()
+		ok, rec := answer(i)
 		if ok || !strings.Contains(rec.Body.String(), want) {
 			t.Errorf("%+v, %s: let in %v, hears %d %s, want %s", cases[i], when, ok, rec.Code, rec.Body, want)
 		}
@@ -1403,6 +1429,16 @@ func TestRecoveryRunTellsPhones(t *testing.T) {
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "an update of "+name(0)+" has not arrived") || strings.Contains(w.Body.String(), "changed since") || strings.Contains(w.Body.String(), "is not what the directory says") {
 		t.Fatal(w.Code, w.Body)
 	}
+	if removed {
+		for i := range cases {
+			if ok, rec := answer(i); ok || rec.Code != http.StatusServiceUnavailable {
+				t.Errorf("%+v, held: let in %v, hears %d %s", cases[i], ok, rec.Code, rec.Body)
+			}
+		}
+	}
+	if err := vol.RemoveFile(filepath.Join(c.srv.stateDir, sso.NativeRestoreHoldFile)); err != nil {
+		t.Fatal(err)
+	}
 	for i, tc := range cases {
 		hears(i, "after the repair", tc.heard)
 		for _, next := range tc.after {
@@ -1410,6 +1446,45 @@ func TestRecoveryRunTellsPhones(t *testing.T) {
 			directoryStatus(t, c.kid.update(c.srv, name(i)))
 			hears(i, "then "+next.says, next.heard)
 		}
+	}
+}
+
+// forgetPhonesAsRestore removes the account's phones as the restore of this kind of database does.
+func forgetPhonesAsRestore(t *testing.T, srv *Server, userID string) {
+	t.Helper()
+	account := filepath.Join(srv.stateDir, "users", userID)
+	if !dbbackend.Postgres() {
+		if err := errors.Join(state.NoteRestoredPhones(t.Context(), srv.stateDir, account, userID, time.Now()), state.FenceRestoredDevices(account)); err != nil {
+			t.Fatal(err)
+		}
+		srv.userMu.Lock()
+		clear(srv.deviceIndex)
+		srv.userMu.Unlock()
+		return
+	}
+	inTx := func(dir string, work func(*sql.Tx) error) {
+		t.Helper()
+		db, err := dbbackend.Open(filepath.Join(dir, "state.db"), dbbackend.Options{Kind: state.Kind})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		tx, err := db.BeginTx(t.Context(), nil)
+		if err == nil {
+			err = errors.Join(work(tx), tx.Commit())
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var notes []state.RevokedNativeDevice
+	inTx(account, func(tx *sql.Tx) (err error) {
+		notes, err = state.RestoredPhones(t.Context(), tx, userID, time.Now())
+		return errors.Join(err, state.RevokeRestoredDevices(tx))
+	})
+	inTx(srv.stateDir, func(tx *sql.Tx) error { return state.KeepRestoredPhones(t.Context(), tx, notes) })
+	if err := dbbackend.ForgetDevices(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 }
 

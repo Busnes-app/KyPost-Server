@@ -11,6 +11,11 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
+// bodySweepObjects is how many objects and marks one pass of the body sweep handles, over every
+// mailbox: the bucket's requests are shared with everybody's mail, and the first pass after a
+// long pause or a shorter retention can find very many. The next pass goes on.
+const bodySweepObjects = 5000
+
 // UseObjects sets the deployment's message-body store (MH11, multi only): the purge empties
 // its prefixes and StartBodySweeper runs over it.
 func (s *Server) UseObjects(o *vol.Object) { s.objects = o }
@@ -57,6 +62,7 @@ func (s *Server) sweepBodies(ctx context.Context) (deleted, lost int, complete b
 		}
 	}
 	_, held := s.heldEpoch()
+	left := bodySweepObjects
 	complete = true
 	for _, m := range all {
 		if ctx.Err() != nil {
@@ -76,7 +82,7 @@ func (s *Server) sweepBodies(ctx context.Context) (deleted, lost int, complete b
 		if err == nil {
 			var n int
 			if !held {
-				n, err = box.SweepBodies(ctx)
+				n, err = box.SweepBodies(ctx, &left)
 			}
 			deleted += n
 			if err == nil {

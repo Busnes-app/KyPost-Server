@@ -54,11 +54,25 @@ func CheckReturnedMail(t *testing.T, open func(t *testing.T) (a, b *Store, usage
 			for _, st := range statuses {
 				got = append(got, st.State)
 			}
+			var draftID int64
 			for _, folder := range []string{"Drafts", "INBOX"} {
 				messages, err := b.List(ctx, folder, 0, 10)
 				must(t, err)
 				for i := len(messages) - 1; i >= 0; i-- {
 					got = append(got, folder+": "+messages[i].Subject)
+					// The notice carries the server's mark, and says so when the message is in Drafts.
+					mark := ""
+					if folder == "INBOX" {
+						mark = "$KyPostNotice"
+						if strings.HasSuffix(messages[i].Subject, "draft true") {
+							mark = fmt.Sprintf("$KyPostReturned.%d", draftID)
+						}
+					} else {
+						draftID = messages[i].ID
+					}
+					if labels := strings.Join(messages[i].Labels, ","); labels != mark {
+						t.Errorf("%s: %s is marked %q", folder, messages[i].Subject, labels)
+					}
 				}
 			}
 			if strings.Join(got, "\n") != strings.Join(want, "\n") {
