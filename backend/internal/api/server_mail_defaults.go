@@ -49,7 +49,7 @@ func (s *Server) handleMailDefaults(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			ac, _ := authFromContext(r)
 			s.logger.Error("failed to read mail defaults", "user_id", ac.UserID, "error", err.Error())
-			http.Error(w, "failed to read mail defaults", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "failed to read mail defaults", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		writeJSON(w, http.StatusOK, d)
@@ -67,7 +67,7 @@ func (s *Server) handleMailDefaults(w http.ResponseWriter, r *http.Request) {
 		}
 		raw, _ := json.MarshalIndent(d, "", "  ")
 		if err := vol.OpenDocument(s.mailDefaultsPath()).Replace(raw); err != nil {
-			http.Error(w, "failed to save mail defaults", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "failed to save mail defaults", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		ac, _ := authFromContext(r)

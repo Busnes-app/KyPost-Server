@@ -176,6 +176,15 @@ function renderPage(tab = "mail", auth: { hasPassword?: boolean; nativeOnly?: bo
   );
 }
 
+it("offers to revoke phones that are signed out but not listed any more", async () => {
+  const originalGet = getJSON.getMockImplementation();
+  getJSON.mockImplementation((url: string) => url === "/api/notifications/native/devices"
+    ? Promise.resolve({ devices: [], endedDevices: 2 }) : originalGet?.(url));
+  renderPage("devices");
+  expect(await screen.findByRole("button", { name: "Revoke every paired device" })).toBeTruthy();
+  expect(screen.getByText(/2 phones were signed out/)).toBeTruthy();
+});
+
 it("refreshes the device key before starting a new enrollment ceremony", async () => {
   async function publicKey() {
     const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
