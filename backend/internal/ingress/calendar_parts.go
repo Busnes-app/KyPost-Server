@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -60,7 +61,9 @@ const (
 	maxCalendarInvitations = 2000
 	// maxCalendarInvitationsTotal is for all people of the server together.
 	maxCalendarInvitationsTotal = 1000000
-	calendarInvitationKept      = 400 * 24 * time.Hour
+	// maxCalendarInvitationsOrg keeps one organisation from using up the others' room.
+	maxCalendarInvitationsOrg = 100000
+	calendarInvitationKept    = 400 * 24 * time.Hour
 	// CalendarKeyEvery is how often KyCalendar is asked for one account's key at most.
 	CalendarKeyEvery = 15 * time.Minute
 )
@@ -136,11 +139,12 @@ func (s *Store) ClaimCalendarKeys(ctx context.Context, now time.Time, limit int)
 	return mine, nil
 }
 
-// SetCalendarKey stores what KyCalendar answered; a key without a Hash is "none for now".
+// SetCalendarKey stores what KyCalendar answered; a key without a Hash is "none for now". A key that
+// nobody waits for any more isn't stored: KyCalendar was switched off while it was asked for.
 func (s *Store) SetCalendarKey(ctx context.Context, k CalendarKey) error {
 	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `UPDATE calendar_keys SET wanted=CASE WHEN wanted=2 THEN 0 ELSE wanted END,
- cell=?,account=?,version=?,inbox_key=?,key_hash=? WHERE owner=?`,
-		k.Cell, k.Account, int64(k.Version), append([]byte{}, k.Key...), k.Hash, k.Owner)
+ cell=?,account=?,version=?,inbox_key=?,key_hash=? WHERE owner=? AND (wanted<>0 OR ?=0)`,
+		k.Cell, k.Account, int64(k.Version), append([]byte{}, k.Key...), k.Hash, k.Owner, len(k.Hash))
 	return err
 }
 
@@ -180,7 +184,7 @@ func (s *Store) addCalendarPart(ctx context.Context, tx *sql.Tx, part *CalendarP
 	}
 	now := time.Now()
 	if part.Invitation != "" {
-		full, err := s.calendarInvitationsFull(ctx, tx, now)
+		full, err := s.calendarInvitationsFull(ctx, tx, part.Org, now)
 		if err != nil {
 			return err
 		}
@@ -217,21 +221,36 @@ func (s *Store) addCalendarPart(ctx context.Context, tx *sql.Tx, part *CalendarP
 	return err
 }
 
-// calendarInvitationsFull reports whether the server holds as many invitations as it may. It counts
-// them once a minute and what this process adds in between.
-func (s *Store) calendarInvitationsFull(ctx context.Context, tx *sql.Tx, now time.Time) (bool, error) {
+// calendarInvitationsFull reports whether the server, or org, holds as many invitations as it may. It
+// counts them once a minute and what this process adds in between.
+func (s *Store) calendarInvitationsFull(ctx context.Context, tx *sql.Tx, org string, now time.Time) (bool, error) {
 	s.invitationsMu.Lock()
 	defer s.invitationsMu.Unlock()
 	if age := now.Sub(s.invitationsAt); age < 0 || age >= time.Minute {
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM calendar_invitations`).Scan(&s.invitations); err != nil {
 			return false, err
 		}
-		s.invitationsAt = now
+		s.invitationsAt, s.invitationsOf = now, map[string]int64{}
+		if s.invitations >= maxCalendarInvitationsTotal {
+			slog.Error("the server remembers as many calendar invitations as it may; new ones aren't recorded, and answers to them can't be sent",
+				"task_id", "calendar-parts", "held", s.invitations, "limit", maxCalendarInvitationsTotal)
+		}
 	}
 	if s.invitations >= maxCalendarInvitationsTotal {
 		return true, nil
 	}
+	held, counted := s.invitationsOf[org]
+	if !counted {
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM calendar_keys k JOIN calendar_invitations i ON i.owner=k.owner WHERE k.org=?`, org).Scan(&held); err != nil {
+			return false, err
+		}
+		s.invitationsOf[org] = held
+	}
+	if held >= maxCalendarInvitationsOrg {
+		return true, nil
+	}
 	s.invitations++
+	s.invitationsOf[org]++
 	return false, nil
 }
 

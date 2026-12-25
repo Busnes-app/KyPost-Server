@@ -85,6 +85,35 @@ func CheckSender(ctx context.Context, raw []byte, lookup func(string) ([]string,
 	return from, proof
 }
 
+// SenderKeys names the DNS records CheckSender may need for raw: the keys of those signatures that can
+// say anything about its sender. For any other name lookup may answer with an error.
+func SenderKeys(ctx context.Context, raw []byte) (names []string) {
+	fields, _, code := splitMail(ctx, raw)
+	if code != None {
+		return nil
+	}
+	from := ""
+	for _, f := range fields {
+		if f.name == "from" {
+			from = oneSender(f.value)
+		}
+	}
+	_, domain, _ := strings.Cut(from, "@")
+	if domain == "" {
+		return nil
+	}
+	for i := range keptSignatures(fields, domain) {
+		d, s := tagOf(signingDomain, fields[i].value), tagOf(signingSelector, fields[i].value)
+		if d := lowerASCII(d); d != domain && !providerOf(d, domain) {
+			continue
+		}
+		if name := lowerASCII(s + "._domainkey." + d); s != "" && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 // agentIs reports whether a signature's i= names nobody, or the sender, at exactly the domain that
 // signed: somebody below it may have a key there without speaking for it.
 func agentIs(identifier, local, domain string) bool {
@@ -248,34 +277,46 @@ func splitMail(ctx context.Context, raw []byte) (fields []field, body []byte, co
 	}
 }
 
-var signingDomain = regexp.MustCompile(`(?:^|;)\s*d\s*=\s*([^;]*)`)
+var (
+	signingDomain   = regexp.MustCompile(`(?:^|;)\s*d\s*=\s*([^;]*)`)
+	signingSelector = regexp.MustCompile(`(?:^|;)\s*s\s*=\s*([^;]*)`)
+)
 
-// limitSignatures reads the mail with at most maxSignatures DKIM signatures: those of domain first, so
-// that others in front of a valid one can't push it out.
-func limitSignatures(fields []field, body []byte, domain string) io.Reader {
+// tagOf is the value of a signature's tag without its white space.
+func tagOf(tag *regexp.Regexp, signature string) string {
+	if m := tag.FindStringSubmatch(signature); m != nil {
+		return strings.Join(strings.Fields(m[1]), "")
+	}
+	return ""
+}
+
+// keptSignatures are the indexes of the at most maxSignatures DKIM signatures that are looked at: those
+// of domain first, so that others in front of a valid one can't push it out.
+func keptSignatures(fields []field, domain string) map[int]bool {
 	var own, others []int
-	drop := map[int]bool{}
 	for i, f := range fields {
-		if f.name != "dkim-signature" {
+		if f.name != "dkim-signature" || len(f.raw) > maxSignature {
 			continue
 		}
-		drop[i] = true
-		if len(f.raw) > maxSignature {
-			continue
-		}
-		if m := signingDomain.FindStringSubmatch(f.value); m != nil && lowerASCII(strings.Join(strings.Fields(m[1]), "")) == domain {
+		if lowerASCII(tagOf(signingDomain, f.value)) == domain {
 			own = append(own, i)
 		} else {
 			others = append(others, i)
 		}
 	}
-	all := append(own, others...)
+	all, keep := append(own, others...), map[int]bool{}
 	for _, i := range all[:min(len(all), maxSignatures)] {
-		delete(drop, i)
+		keep[i] = true
 	}
+	return keep
+}
+
+// limitSignatures reads the mail with its keptSignatures alone.
+func limitSignatures(fields []field, body []byte, domain string) io.Reader {
+	keep := keptSignatures(fields, domain)
 	var kept []io.Reader
 	for i, f := range fields {
-		if !drop[i] {
+		if f.name != "dkim-signature" || keep[i] {
 			kept = append(kept, bytes.NewReader(f.raw))
 		}
 	}
