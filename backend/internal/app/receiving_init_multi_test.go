@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -304,6 +305,21 @@ func receivingStartsKeepToTheRestoreMark(t *testing.T) {
 	}
 	defer st.Close()
 	const address = "127.0.0.1:32526"
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func(old string) { receivingHealthAddress = old }(receivingHealthAddress)
+	receivingHealthAddress = free.Addr().String()
+	_ = free.Close()
+	health := func(path string) int {
+		resp, err := http.Get("http://" + receivingHealthAddress + path)
+		if err != nil {
+			return 0
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
 	forms := map[string]struct{ args, dial []string }{
 		"socket": {nil, []string{"unix", receivingSocket()}},
 		"tls":    {[]string{"--tls", address}, []string{"tcp", address}},
@@ -329,6 +345,9 @@ func receivingStartsKeepToTheRestoreMark(t *testing.T) {
 					return errors.New("listens during the run")
 				}
 			}
+			if live, ready := health("/livez"), health("/readyz"); name == "tls" && (live != 200 || ready != 503) {
+				return fmt.Errorf("waiting for a restore: /livez %d, /readyz %d", live, ready)
+			}
 			return nil
 		}); err != nil || !won {
 			t.Fatal(name, won, err)
@@ -341,6 +360,11 @@ func receivingStartsKeepToTheRestoreMark(t *testing.T) {
 			}
 			if time.Since(wait) > 20*time.Second {
 				t.Fatal(name, "does not listen after the run")
+			}
+		}
+		for wait := time.Now(); name == "tls" && health("/readyz") != 200; time.Sleep(50 * time.Millisecond) {
+			if time.Since(wait) > 10*time.Second {
+				t.Fatal("listens, but never says it is ready")
 			}
 		}
 		// It listens, so it handles the signal.
