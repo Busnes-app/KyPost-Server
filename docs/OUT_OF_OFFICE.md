@@ -46,7 +46,8 @@ be abused in these ways:
   subject. A hosted reply to mail sealed at receipt uses `Automatic reply` and
   copies no subject, body or thread headers from the original.
 - **Junk.** No reply when any of these hold:
-  - One of the user's filter rules would move the message to Junk or delete it.
+  - One of the user's filter rules would mark the message as spam, delete it, or move it to Junk
+    or Trash.
   - `X-Spam-Flag: YES`, or `X-Spam` / `X-Spam-Status` starts with `yes`. These are an
     upstream provider's verdict. A sender can forge the header, but forging it only
     suppresses a reply, so it is safe to trust.
@@ -70,7 +71,8 @@ be abused in these ways:
   Like other automatic replies this is best effort: a stop after import but
   before queueing may lose the reply, but does not undo delivery.
 - **Rate.** Each sender gets one reply per 4 days, or one per out-of-office period if the
-  period is shorter. A new period starts whenever the user turns the reply on or changes
+  period is shorter. Addresses that differ only in their `+tag` are one sender; the reply goes to
+  the address used. A new period starts whenever the user turns the reply on or changes
   its start or end. Every reply is also charged to the user's normal send quota (one
   recipient); a refused charge means no reply.
 - **Once per message.** Before sending, the reply claims the original's `Message-ID` in
@@ -138,17 +140,22 @@ reply is on and inside its period. Only then does it fetch the raw message.
 
 - **Native mailbox:** the reply is queued in the native outbox (`sso.NativeOutbound.Queue`)
   with an ID derived from the original. The outbox delivers it, retries it and files it
-  in Sent.
+  in Sent. It may wait for an hour, or until the absence ends if that is sooner; then it ends
+  unsent and without a notice (`oooExpiry`).
 - **External account:** the reply goes through the account's SMTP server, and a copy is
   appended to Sent, as the poller's existing oversize notice does.
 
 **Between people on a hosted server** the message never leaves the server, so the outbox itself
 offers it once it is stored and every lock is released (`sso.NativeOutbound.Arrived`,
-`processor.LocalReplies`). The sender doesn't wait for it.
+`processor.LocalReplies`). The sender doesn't wait for it. What waits keeps only the header of an
+encrypted message, or a readable one within the limits of sorting at delivery (64 KiB); a larger
+readable message gets no reply.
 
 - **Who gets one:** somebody in the same organisation, read when the reply is sent. The outbox has
   proved the sender's address, so no DKIM signature is asked for. People of other organisations are
   outside. Blocked senders never get this far.
+- **The absence it came in:** if the reply was switched off, or on again for another period, before
+  its turn, there is none.
 - **Loops:** nothing the server writes itself is offered (`OutboundJob.AutoReply`, `System`). The
   headers can't say so here, because encryption hides them.
 - **Once per message** counts the delivery's own number, since the apps show no `Message-ID`.
@@ -157,11 +164,15 @@ offers it once it is stored and every lock is released (`sso.NativeOutbound.Arri
 
 **On a hosted server a reply to anybody on the same server is encrypted** to the key they use now, or
 isn't sent (`api.MemberKeys`, `Poller.oooWire`): no key, a key that can't be read, and a masked or
-shared address, where a reply would show that somebody here owns it. "Only my contacts" is refused
+shared address, where a reply would show that somebody here owns it. The outbox checks the key
+again before each attempt. `Auto-Submitted` stands inside the encryption; outside, the reply looks
+like any other mail. "Only my contacts" is refused
 there, since the server can't read them; one saved earlier counts as off.
 
-Like the other automatic replies this is best effort. A stop of the server between storing the
-message and queueing the reply loses it, and at most 64 messages wait in each process. If the stop
+Like the other automatic replies this is best effort. At an ordinary stop the server first answers
+what still waits, for ten seconds at most, after its last delivery and before the stores close. A
+crash between storing the message and queueing the reply loses it, and at most 64 messages wait in
+each process. If the stop
 comes after the sender was noted as answered, they get no reply for up to four days.
 
 ## Routes

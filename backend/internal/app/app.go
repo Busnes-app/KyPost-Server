@@ -599,7 +599,9 @@ func runDaemon(ctx context.Context, d runDeps) error {
 	}
 	defer stopLocalSorter()
 	d.localSorter = localSorter
-	d.localReplies = localReplies(ctx, d, localSorter)
+	replies, stopReplies := localReplies(ctx, d, localSorter)
+	defer stopReplies() // after everything below that delivers mail, before the stores close
+	d.localReplies = replies
 	d.sealed = sendRule(d)
 	waitMail := electMailRuntime(ctx, d)
 	waitDaemon := elect(ctx, d, worker.RoleDaemon, func(owned context.Context) {
@@ -775,7 +777,9 @@ func runServer(ctx context.Context, d runDeps) error {
 		return err
 	}
 	defer stopLocalSorter()
-	d.localReplies = localReplies(ctx, d, localSorter)
+	replies, stopReplies := localReplies(ctx, d, localSorter)
+	defer stopReplies() // after everything below that delivers mail, before the stores close
+	d.localReplies = replies
 	var onConfigUpdated func(config.Config)
 	if localSorter != nil {
 		onConfigUpdated = localSorter.UpdateConfig
@@ -874,9 +878,10 @@ func memberKeys(d runDeps) func(context.Context, string) (string, bool, error) {
 }
 
 // localReplies starts the out-of-office replies to mail between people on a hosted server.
-func localReplies(ctx context.Context, d runDeps, p *processor.Poller) func(sso.LocalArrival) {
+// stop ends them, once nothing delivers mail any more.
+func localReplies(ctx context.Context, d runDeps, p *processor.Poller) (take func(sso.LocalArrival), stop func()) {
 	if d.tenancy == nil || !d.nativeMail || p == nil {
-		return nil
+		return nil, func() {}
 	}
 	return p.LocalReplies(ctx, sso.NewNativeDomainStore(d.configDir))
 }
@@ -953,7 +958,9 @@ func runAll(ctx context.Context, d runDeps) error {
 	poller.SetConfigPath(d.configPath)
 	// ponytail: the outbox worker started above has none, so here a delivery that needed a
 	// second try gets no reply. Hosted servers run as separate processes, where it does.
-	d.localReplies = localReplies(ctx, d, poller)
+	replies, stopReplies := localReplies(ctx, d, poller)
+	defer stopReplies()
+	d.localReplies = replies
 	srv := newAPIServer(d, poller.UpdateConfig)
 	stopComplaints, err := startComplaints(d, srv)
 	if err != nil {

@@ -8,6 +8,7 @@ import (
 	"net/mail"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
@@ -134,39 +135,98 @@ func (p *Poller) SetMemberKeys(lookup func(ctx context.Context, address string) 
 	p.memberKey = lookup
 }
 
-// maxLocalReplies bounds the messages kept for LocalReplies. Only those to people who are away
-// get there; past it, a reply is lost, as at a stop.
+// maxLocalReplies bounds the messages kept for LocalReplies, each with maxInlineRawBytes at
+// most. Only those to people who are away get there; past it, a reply is lost, as at a stop.
 const maxLocalReplies = 64
 
+// localReplyDrain is how long the replies that still wait may take at a stop.
+var localReplyDrain = 10 * time.Second
+
+// localArrival is what a waiting reply keeps of its message.
+type localArrival struct {
+	sso.LocalArrival        // Raw is the whole message if it is readable, else its header alone
+	sealed           bool   // an app encrypted it
+	unfit            string // why it gets no reply, "" if it may
+}
+
+// trimArrival drops what no reply looks at. The server can't read encrypted mail, so its header
+// says all there is; readable mail is parsed only within SortLocalIncoming's limits.
+func trimArrival(a sso.LocalArrival) localArrival {
+	kept := localArrival{LocalArrival: a}
+	head := a.Raw
+	if end := bytes.Index(head, []byte("\r\n\r\n")); end >= 0 {
+		head = head[:end+4]
+	}
+	h, err := mail.ReadMessage(bytes.NewReader(head[:min(len(head), maxInlineRawBytes)]))
+	switch {
+	case err != nil:
+		kept.Raw, kept.unfit = nil, "unreadable"
+	case imapadapter.SealedRoot(h.Header) && len(head) <= maxInlineHeaderBytes:
+		kept.Raw, kept.sealed = bytes.Clone(head), true
+	case !imapadapter.SealedRoot(h.Header) && len(a.Raw) <= maxInlineRawBytes:
+		kept.Raw = bytes.Clone(a.Raw)
+	default:
+		kept.Raw, kept.unfit = nil, "too_large"
+	}
+	return kept
+}
+
 // LocalReplies answers mail between people on this server while the recipient is away
-// (sso.NativeOutbound.Arrived), one message after another until ctx ends. The returned
-// function never waits, so no sender waits for a reply.
-func (p *Poller) LocalReplies(ctx context.Context, domains *sso.NativeDomainStore) func(sso.LocalArrival) {
-	waiting := make(chan sso.LocalArrival, maxLocalReplies)
+// (sso.NativeOutbound.Arrived), one message after another. take never waits, so no sender
+// waits for a reply. stop is called after the last delivery and before the stores close: it
+// answers what still waits, for localReplyDrain at most, and returns once nothing runs any more.
+// The end of ctx alone stops nothing, since deliveries go on while a server drains.
+func (p *Poller) LocalReplies(ctx context.Context, domains *sso.NativeDomainStore) (take func(sso.LocalArrival), stop func()) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	waiting := make(chan localArrival, maxLocalReplies)
+	ending, done := make(chan struct{}), make(chan struct{})
+	answer := func(a localArrival) {
+		one, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		p.replyToLocal(one, a, domains)
+	}
 	go func() {
+		defer close(done)
 		for {
 			select {
-			case <-ctx.Done():
-				return
 			case a := <-waiting:
-				one, cancel := context.WithTimeout(ctx, 30*time.Second)
-				p.replyToLocal(one, a, domains)
-				cancel()
+				answer(a)
+			case <-ending:
+				for ctx.Err() == nil {
+					select {
+					case a := <-waiting:
+						answer(a)
+					default:
+						return
+					}
+				}
+				return
 			}
 		}
 	}()
 	return func(a sso.LocalArrival) {
-		select {
-		case waiting <- a:
-		default:
-			p.log.Info("hosted out-of-office reply not queued", "user_id", a.Owner.Mailbox, "reason", "busy")
-		}
-	}
+			kept := trimArrival(a)
+			if kept.unfit == "" {
+				select {
+				case waiting <- kept:
+					return
+				default:
+					kept.unfit = "busy"
+				}
+			}
+			p.log.Info("hosted out-of-office reply not queued", "user_id", a.Owner.Mailbox, "reason", kept.unfit)
+		}, sync.OnceFunc(func() {
+			close(ending)
+			late := time.AfterFunc(localReplyDrain, cancel)
+			<-done
+			late.Stop()
+			cancel()
+		})
 }
 
 // replyToLocal answers one message that reached its owner without leaving the server. The
 // outbox has proved the sender's address, so no signature is asked for.
-func (p *Poller) replyToLocal(ctx context.Context, a sso.LocalArrival, domains *sso.NativeDomainStore) {
+func (p *Poller) replyToLocal(ctx context.Context, a localArrival, domains *sso.NativeDomainStore) {
 	skip := func(reason string) {
 		p.log.Info("hosted out-of-office reply not queued", "user_id", a.Owner.Mailbox, "reason", reason)
 	}
@@ -178,8 +238,8 @@ func (p *Poller) replyToLocal(ctx context.Context, a sso.LocalArrival, domains *
 	}
 	settings, err := config.LoadUserSettingsContext(ctx, p.userSettingsPath(u.ID))
 	now := time.Now()
-	if err != nil || !settings.OutOfOffice.ActiveAt(now) {
-		skip("off")
+	if err != nil || !settings.OutOfOffice.ActiveAt(now) || settings.OutOfOffice.Period != a.Period {
+		skip("off") // or another absence than the one it came in
 		return
 	}
 	if maskedReceipt(settings, []string{a.To}) {
@@ -195,10 +255,20 @@ func (p *Poller) replyToLocal(ctx context.Context, a sso.LocalArrival, domains *
 		skip("settings_unreadable")
 		return
 	}
-	parsed, err := imapadapter.ParseRawContent(a.Raw)
+	raw, err := mail.ReadMessage(bytes.NewReader(a.Raw))
 	if err != nil {
 		skip("unreadable")
 		return
+	}
+	o := imapadapter.OverviewFromHeaders(0, raw.Header)
+	msg := imapadapter.Message{ID: "local", Subject: o.Subject, Sender: o.Sender, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, PGPEncrypted: a.sealed}
+	if !a.sealed {
+		parsed, err := imapadapter.ParseRawContentBounded(a.Raw, maxInlineRawBytes, maxInlineHeaderBytes, maxInlineMIMEParts)
+		if err != nil {
+			skip("unreadable")
+			return
+		}
+		msg.Body, msg.BodyHTML = parsed.Text, parsed.HTML
 	}
 	store, err := p.userStore(u.ID)
 	if err != nil {
@@ -207,18 +277,13 @@ func (p *Poller) replyToLocal(ctx context.Context, a sso.LocalArrival, domains *
 	}
 	activeRules, complete := p.checkedRules(u.ID)
 	uc := userCtx{id: u.ID, mailbox: a.Owner.Mailbox, primary: store, ooo: settings.OutOfOffice, rules: activeRules,
-		headers: map[int]map[string][]string{0: parsed.Header}}
+		headers: map[int]map[string][]string{0: raw.Header}}
 	// Mail an app encrypted shows no Message-ID. The delivery's own number is as good to answer
 	// each message once, and no sender chooses it.
-	header := maps.Clone(parsed.Header) // the rules see the real one
+	header := maps.Clone(raw.Header) // the rules see the real one
 	header["Message-Id"] = []string{"<" + a.ID + "@outbox.local>"}
 	orig, reason := oooEligible(header, p.ownAddresses(uc, a.Account))
-	o := parsed.Overview
-	msg := imapadapter.Message{ID: "local", Subject: o.Subject, Sender: o.Sender, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, PGPEncrypted: parsed.Content.PGPEncrypted}
-	if !msg.PGPEncrypted {
-		msg.Body, msg.BodyHTML = parsed.Text, parsed.HTML
-	}
-	sent, dateErr := parsed.Header.Date()
+	sent, dateErr := raw.Header.Date()
 	switch {
 	case reason != "":
 	case orig.sender != strings.ToLower(a.From):

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -16,14 +17,17 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/outboundscan"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/processor"
 	"github.com/Busnes-app/kypost-server/backend/internal/rules"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 var replyRefused = regexp.MustCompile(`"reason":"([a-z_]+)"`)
@@ -66,7 +70,8 @@ func TestLocalAutomaticReplies(t *testing.T) {
 	lookup := MemberKeys(srv.logger, srv.users, srv.globalStore, srv.tenancy, srv.configDir, srv.stateDir)
 	p.SetMemberKeys(lookup)
 	arrivals := 0
-	take := p.LocalReplies(ctx, srv.nativeDomains)
+	take, stop := p.LocalReplies(ctx, srv.nativeDomains)
+	t.Cleanup(stop)
 	// Members can't write to a masked or shared address, so those come in only here.
 	var arriving func(*sso.LocalArrival)
 	srv.SetLocalReplies(func(a sso.LocalArrival) {
@@ -83,9 +88,10 @@ func TestLocalAutomaticReplies(t *testing.T) {
 		check(fx.orgFixture, config.Save(srv.configDir+"/config.yaml", cfg))
 	}
 	remote(false)
+	outside := config.RemoteOn
 	isAway := func(m orgMember, period string) {
 		check(fx.orgFixture, config.UpdateUserSettings(srv.userSettingsPath(m.ID), func(s *config.UserSettings) error {
-			s.OutOfOffice = config.OutOfOffice{Enabled: period != "", Period: period, LocalMessage: "back on Monday", Remote: config.RemoteOn, RemoteMessage: "for outsiders"}
+			s.OutOfOffice = config.OutOfOffice{Enabled: period != "", Period: period, LocalMessage: "back on Monday", Remote: outside, RemoteMessage: "for outsiders"}
 			return nil
 		}))
 	}
@@ -107,7 +113,11 @@ func TestLocalAutomaticReplies(t *testing.T) {
 		raw := strings.Replace(fx.wrap(message.To[0], armored), "Wed, 23 Dec 2026 10:00:00 +0000", time.Now().UTC().Format(time.RFC1123Z), 1)
 		raw = strings.Replace(raw, "From: "+fx.from, "From: "+from, 1)
 		job.Deliveries = []mailbox.OutboundDelivery{{Recipients: []string{to}, Raw: must1(mailmsg.NormalizeSMTPMessage([]byte(raw)))}}
-		if res, err := srv.nativeOutbound().Send(ctx, m.ID, newID(fx.orgFixture), job); err != nil || !res.Accepted {
+		out := srv.nativeOutbound()
+		out.Admission = func(context.Context, string, users.User, []string, config.SendQuota, time.Time) (time.Duration, error) {
+			return 0, nil // more than a member may send in an hour
+		}
+		if res, err := out.Send(ctx, m.ID, newID(fx.orgFixture), job); err != nil || !res.Accepted {
 			t.Fatalf("not delivered: %+v %v", res, err)
 		}
 	}
@@ -140,6 +150,16 @@ func TestLocalAutomaticReplies(t *testing.T) {
 		}
 	}
 
+	// inside is what the newest message to m says once opened.
+	inside := func(m orgMember, address string) string {
+		t.Helper()
+		list := must1(boxes[m.ID].List(ctx, "INBOX", 0, 10))
+		if len(list) == 0 || !strings.Contains(list[0].Sender, away) {
+			t.Fatalf("the inbox: %+v", list)
+		}
+		return string(must1(pgpmailtest.DecryptMIME(must1(pgpmail.ExtractPGPMIMEEncryptedPayload(must1(boxes[m.ID].Raw(ctx, "INBOX", list[0].ID)))), open[address], nil)).Content)
+	}
+
 	t.Run("a colleague gets it encrypted, once", func(t *testing.T) {
 		isAway(fx.other, "first")
 		isAway(fx.a, "also away") // two people who are away don't answer each other
@@ -152,16 +172,18 @@ func TestLocalAutomaticReplies(t *testing.T) {
 		job, _, _, err := boxes[fx.other.ID].ReadOutbound(ctx, relayKey, id)
 		check(fx.orgFixture, err)
 		wire := job.Deliveries[0].Raw
+		if !outboundscan.SealedMail(wire) {
+			t.Fatalf("the envelope isn't one an app writes:\n%s", wire)
+		}
 		message := must1(pgpmail.InspectEncryptedPackets(must1(pgpmail.ExtractPGPMIMEEncryptedPayload(wire))))
 		if !slices.Equal(job.Deliveries[0].Recipients, []string{writer}) || !job.AutoReply || strings.Contains(string(wire), "Automatic reply") || !pgpmail.OpensWithCurrentKey(message, seal[writer]) {
 			t.Fatalf("not encrypted to the colleague alone:\n%s", wire)
 		}
 		deliver(id)
-		list := must1(boxes[fx.a.ID].List(ctx, "INBOX", 0, 10))
-		if len(list) != 1 || !strings.Contains(list[0].Sender, away) {
-			t.Fatalf("the colleague's inbox: %+v", list)
+		got := inside(fx.a, writer)
+		if !strings.Contains(got, "\r\nAuto-Submitted: auto-replied\r\n") || strings.Contains(string(wire), "Auto-Submitted") {
+			t.Fatalf("only the inside says that it is automatic: %s\n%s", got, wire)
 		}
-		got := string(must1(pgpmailtest.DecryptMIME(must1(pgpmail.ExtractPGPMIMEEncryptedPayload(must1(boxes[fx.a.ID].Raw(ctx, "INBOX", list[0].ID)))), open[writer], nil)).Content)
 		if !strings.Contains(got, base64.StdEncoding.EncodeToString([]byte("back on Monday"))) || !strings.Contains(got, "Subject: Automatic reply") {
 			t.Fatalf("the reply says: %s", got)
 		}
@@ -205,6 +227,20 @@ func TestLocalAutomaticReplies(t *testing.T) {
 				check(fx.orgFixture, tenancy.SetMailboxMembers(ctx, srv.tenancy, fx.other.ID, nil))
 			}
 		}},
+		{name: "another absence than it came in", writer: fx.a, from: writer, to: away, want: "off", before: func() func() {
+			arriving = func(a *sso.LocalArrival) { a.Period = "an earlier one" }
+			return func() { arriving = nil }
+		}},
+		{name: "contacts only, saved earlier", writer: fx.b, from: foreign, to: away, want: "not_contact", before: func() func() {
+			remote(true)
+			outside = config.RemoteContacts
+			isAway(fx.other, "contacts")
+			return func() { remote(false); outside = config.RemoteOn }
+		}},
+		{name: "no key lookup", writer: fx.a, from: writer, to: away, want: "keys_unreadable", before: func() func() {
+			p.SetMemberKeys(nil)
+			return func() { p.SetMemberKeys(lookup) }
+		}},
 		{name: "keys can't be read", writer: fx.a, from: writer, to: away, want: "keys_unreadable", before: func() func() {
 			p.SetMemberKeys(func(context.Context, string) (string, bool, error) { return "", false, errors.New("away") })
 			return func() { p.SetMemberKeys(lookup) }
@@ -235,13 +271,36 @@ func TestLocalAutomaticReplies(t *testing.T) {
 		})
 	}
 
-	// What the server writes itself, and mail to somebody who is there, is never offered.
+	t.Run("another organisation, outside replies on", func(t *testing.T) {
+		remote(true)
+		defer remote(false)
+		isAway(fx.other, "outside")
+		send(fx.b, foreign, away, seal[away], nil)
+		reason, id := settled()
+		if reason != "" {
+			t.Fatal(reason)
+		}
+		deliver(id)
+		if got := inside(fx.b, foreign); !strings.Contains(got, base64.StdEncoding.EncodeToString([]byte("for outsiders"))) {
+			t.Fatalf("the reply says: %s", got)
+		}
+	})
+
+	// What the server writes itself, mail to somebody who is there, and mail from a blocked
+	// sender is never offered.
 	t.Run("nothing to answer", func(t *testing.T) {
 		before := arrivals
 		isAway(fx.other, "system")
 		send(fx.a, writer, away, seal[away], func(_ *mailmsg.Message, job *mailbox.OutboundJob) { job.System = true })
 		isAway(fx.other, "")
 		send(fx.a, writer, away, seal[away], nil)
+		isAway(fx.other, "blocked")
+		blocks := must1(ingress.Open(filepath.Join(srv.stateDir, "receiving"), ingress.ReceivingLimits))
+		scope := ingress.MailBlockScope{Org: fx.other.OrgID, Account: fx.other.ID}
+		block := must1(blocks.PutMailBlock(ctx, scope, "address", foreign))
+		send(fx.b, foreign, away, seal[away], nil)
+		check(fx.orgFixture, blocks.RemoveMailBlock(ctx, scope, block.ID))
+		check(fx.orgFixture, blocks.Close())
 		if arrivals != before {
 			t.Fatalf("%d messages were offered", arrivals-before)
 		}
@@ -273,6 +332,17 @@ func TestLocalAutomaticReplies(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A server for one organisation reads them, so there the choice stays.
+func TestOutOfOfficeForContacts(t *testing.T) {
+	s, u := newTestServerWithUser(t)
+	if rec := oooPut(t, s, u, `{"enabled":true,"localMessage":"x","remote":"contacts","remoteMessage":"y"}`); rec.Code != 200 {
+		t.Fatal(rec.Code, rec.Body)
+	}
+	if v := s.oooView(u.ID, must1(s.loadOutOfOffice(u.ID))); v.Remote != config.RemoteContacts || !v.ContactsAllowed {
+		t.Fatalf("%+v", v)
+	}
 }
 
 // A hosted server can't read contacts: "only my contacts" is refused, and one saved earlier is

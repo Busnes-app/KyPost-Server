@@ -401,9 +401,10 @@ func (s *Store) returnOutboundShared(ctx context.Context, master []byte, id stri
 				}
 			}
 		}
-		raw := notice(job, ended, others, kept && !lost)
-		if err := insert(newMessage{folder: "INBOX", raw: raw, stored: raw, digest: hashIncoming(raw)}); err != nil {
-			return err
+		if raw := notice(job, ended, others, kept && !lost); raw != nil {
+			if err := insert(newMessage{folder: "INBOX", raw: raw, stored: raw, digest: hashIncoming(raw)}); err != nil {
+				return err
+			}
 		}
 		if err := s.compactOutboundShared(ctx, tx, master, id); err != nil {
 			return err
