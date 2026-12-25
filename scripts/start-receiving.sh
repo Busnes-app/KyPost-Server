@@ -21,8 +21,10 @@ binary=${KYPOST_RECEIVER_BINARY:-/opt/kypost/receiving/maddy}
 # Hash and execute the same open file; trusted host writes to that inode remain
 # operator authority. A read-only mount is required in the container profile.
 # A hosted MX takes its engine hash from the release pins (KYPOST_MADDY_SHA256, shared MX
-# design "Image pinning"); every other install keeps the built-in Maddy 0.9.8 hash.
+# design "Image pinning"); self-hosted installs accept the qualified Maddy 0.9.8 binary and,
+# for transition across updates, the previously qualified 0.9.5 binary with a startup notice.
 qualified=c4f9fe43caac9f193679f97f8763337ea17cb02748dba0ef22d955ebb9c3a242
+qualified_legacy=6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db
 engine='the qualified Maddy 0.9.8 binary'
 if [ -n "${KYPOST_RECEIVING_REMOTE:-}" ]; then
     case "${KYPOST_MADDY_SHA256:-}" in
@@ -36,8 +38,14 @@ else
     [ -z "${KYPOST_MADDY_SHA256:-}" ] || refuse 'KYPOST_MADDY_SHA256 applies only to a hosted MX; this install runs the qualified Maddy 0.9.8'
 fi
 exec 9< "$binary"
-[ "$(sha256sum /proc/self/fd/9 | cut -d ' ' -f 1)" = "$qualified" ] \
-    || refuse "engine hash differs from $engine"
+actual=$(sha256sum /proc/self/fd/9 | cut -d ' ' -f 1)
+if [ "$actual" = "$qualified" ]; then
+    :
+elif [ -z "${KYPOST_RECEIVING_REMOTE:-}" ] && [ "$actual" = "$qualified_legacy" ]; then
+    echo 'native receiver warning: running transitional Maddy 0.9.5 binary; download and switch KYPOST_MADDY_BINARY to the qualified Maddy 0.9.8 binary' >&2
+else
+    refuse "engine hash differs from $engine"
+fi
 
 # Configuration validation enforces existing private roots and live authority.
 # Retain the previous complete configuration if preflight fails.
@@ -65,8 +73,9 @@ if [ -n "${KYPOST_RECEIVING_REMOTE:-}" ]; then
 else
     ulimit -n 256
 fi
-# The pinned binary's DefaultGODEBUG turns Go's X25519MLKEM768 hybrid off on STARTTLS (its
-# go.mod predates Go 1.24). Turn it back on; classical senders still connect.
+# The transitional Maddy 0.9.5 binary's DefaultGODEBUG turns Go's X25519MLKEM768 hybrid off on
+# STARTTLS (Maddy 0.9.8 enables it by default). Keep the override below so both binaries offer it;
+# classical senders still connect.
 # Append, so an operator GODEBUG (the strong-crypto overlay's fips140=on) still reaches the helpers.
 export GODEBUG="${GODEBUG:+$GODEBUG,}tlsmlkem=1" # pqc-tls:allow: enables the hybrid, never disables it
 [ -n "${KYPOST_RECEIVING_REMOTE:-}" ] || exec /proc/self/fd/9 --config "$CONFIG_DIR/receiving.conf" run

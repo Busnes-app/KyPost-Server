@@ -12,7 +12,9 @@ image=ghcr.io/busnes-app/kypost-maddy@sha256:79d78253e482fb46b24596b57590fefaf15
 commit=0d2e1848a6fff14bbb548555da48275c703b7295
 upstream=${1:?usage: check-maddy-fork.sh UPSTREAM_MADDY_BINARY}
 launcher=$(dirname "$0")/start-receiving.sh
+setup_script=$(dirname "$0")/setup-mail.sh
 builtin=$(sed -n 's/^qualified=\([0-9a-f]\{64\}\)$/\1/p' "$launcher")
+setup_hash=$(sed -n 's/.*== \([0-9a-f]\{64\}\) \]\].*/\1/p' "$setup_script")
 release=$(sha256sum "$upstream" | cut -d ' ' -f 1)
 work=$(mktemp -d)
 container=
@@ -27,6 +29,8 @@ docker cp -q "$container:/maddy" "$work/maddy"
 shipped=$(sha256sum "$work/maddy" | cut -d ' ' -f 1)
 [ -n "$builtin" ] && [ "$builtin" = "$release" ] \
     || { echo "launcher hash ${builtin:-missing} is not the 0.9.8 release's $release" >&2; exit 1; }
+[ -n "$setup_hash" ] && [ "$setup_hash" = "$builtin" ] \
+    || { echo "setup-mail.sh hash ${setup_hash:-missing} differs from launcher hash $builtin" >&2; exit 1; }
 [ "$shipped" = "$release" ] \
     || { echo "the admitted image ships sha256:$shipped, not the 0.9.8 release's $release; re-run the Maddy proofs against it" >&2; exit 1; }
 gh attestation verify "oci://$image" --repo Busnes-app/maddy \

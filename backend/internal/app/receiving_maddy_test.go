@@ -71,7 +71,7 @@ func TestNativeReceivingCommandHelper(t *testing.T) {
 }
 
 func TestNativeReceivingMaddyRuntime(t *testing.T) {
-	for _, mode := range []string{"direct", "configured-limits", "launcher", "supervised", "supervised_partial", "rspamd"} {
+	for _, mode := range []string{"direct", "transitional-0.9.5", "configured-limits", "launcher", "supervised", "supervised_partial", "rspamd"} {
 		t.Run(mode, func(t *testing.T) { testNativeReceivingMaddyRuntime(t, mode) })
 	}
 }
@@ -98,7 +98,14 @@ func testNativeReceivingMaddyRuntime(t *testing.T, mode string) {
 		t.Skip("set RECEIVING_PROOF_IMAGE to the locally built image for Supervisor qualification")
 	}
 	binary := os.Getenv("MADDY_PROOF_BINARY")
-	if binary == "" {
+	wantHash := "c4f9fe43caac9f193679f97f8763337ea17cb02748dba0ef22d955ebb9c3a242"
+	if mode == "transitional-0.9.5" {
+		binary = os.Getenv("MADDY_LEGACY_PROOF_BINARY")
+		wantHash = "6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db"
+		if binary == "" {
+			t.Skip("set MADDY_LEGACY_PROOF_BINARY to pinned Maddy 0.9.5")
+		}
+	} else if binary == "" {
 		t.Skip("set MADDY_PROOF_BINARY to pinned Maddy 0.9.8")
 	}
 	data, err := os.ReadFile(binary)
@@ -106,7 +113,7 @@ func testNativeReceivingMaddyRuntime(t *testing.T, mode string) {
 		t.Fatal(err)
 	}
 	hash := sha256.Sum256(data)
-	if hex.EncodeToString(hash[:]) != "c4f9fe43caac9f193679f97f8763337ea17cb02748dba0ef22d955ebb9c3a242" {
+	if hex.EncodeToString(hash[:]) != wantHash {
 		t.Fatal("unqualified receiving binary")
 	}
 	r, created := receivingFixture(t)
