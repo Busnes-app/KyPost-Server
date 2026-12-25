@@ -95,6 +95,7 @@ var tableClass = map[string]map[string]string{
 		"org_storage": platform,
 		// Creation counts per org, like org_storage.
 		"masked_creations": platform,
+		"key_lookups":      derived,
 	},
 	"volumes": {
 		"documents": derived, "doc_keys": org, "accounts": org,
@@ -118,14 +119,14 @@ var fileClass = map[string]string{
 	"imap-config.json": absent, "tuning.md": derived, "carddav-auth.json": derived, "carddav-client.json": derived,
 	"contacts.json": derived, "groups.json": derived, "rules.json": derived, "send_as_aliases.json": derived,
 	"pgp-discovery.json": derived, "pgp-discovery-suppressions.json": derived,
-	"kycalendar-invitations.json": derived, "kycalendar-flags.json": derived, "kycalendar-deferred.json": derived, "incoming-encryption.json": derived, "sealed-backlog-*.json": derived,
+	"kycalendar-invitations.json": derived, "kycalendar-flags.json": derived, "kycalendar-deferred.json": derived, "incoming-encryption.json": derived, "sealed-backlog-*.json": derived, "stored-copies-*.json": derived,
 	// Per mailbox.
 	"mailcache.json": derived, "native-mailbox.json": derived, "outbox-idle": derived,
 	// Owner-keyed records in install directories.
 	"pickup": derived, "imports": derived, "contact-photos": derived,
 	// Whole-install recovery, backups and process coordination.
 	"native-restore-hold.json": platform, "native-restore-qualification.json": platform,
-	"native-restore-released.json": platform, "mfa-clear-all.done": platform, "mfa-clear-all.progress": platform,
+	"native-restore-released.json": platform, "native-recovery-run.json": platform, "native-recovery-progress.json": platform, "native-recovery-part-*.json": platform, "mfa-clear-all.done": platform, "mfa-clear-all.progress": platform,
 	"backups": platform, "mail-bulk.json": platform, "backup-operation.lock": platform,
 	"replica-volume.id": platform, "server-instance.lock": platform,
 	"recovery.pub": platform, "recovery-pin.generation": platform,

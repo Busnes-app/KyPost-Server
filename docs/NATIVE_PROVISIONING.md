@@ -477,11 +477,19 @@ recorded as `address_conflict`.
   simply omits it, with no fallback to an earlier route). A deleted address is
   never reissued: the ledger never deletes records, and the administrator
   release and reassign routes answer 409 for any address a user's record
-  holds. Limits: 100 not deleted per user, 20 created in any 24 hours.
+  holds. Limits: 100 not deleted per user, 20 created in any 24 hours. A masked
+  address has no key of its own to look up (`TestMaskedAddressHasNoKeyToLookUp`).
 - **Sending as a masked address**: From and the envelope sender are the masked
   address, the Message-ID domain is its domain, DKIM signs `d=` that domain
   with no `i=`, and no Reply-To, Sender or Autocrypt header names the primary
   (`TestMaskedSendLeaksNoPrimaryAddress`, `TestDKIMSignatureCarriesNoIdentity`).
+  It is never signed with the account's PGP key: the web app turns signing off for
+  it, and `/api/mail/send-pgp` takes from it only encrypted deliveries whose client
+  says `signed: false`, since the server can't look inside. Outside the ciphertext such a
+  delivery may show only `From`, `To`, `Cc`, `Subject`, `Date`, `MIME-Version`,
+  `Content-Type` and the reply headers the server adds, and exactly the two RFC 3156
+  parts with nothing before, between or after them (`outboundscan.OnlyCiphertext`,
+  `TestMaskedSendIsNeverSigned`).
   Out-of-office never answers mail whose delivery receipt names a masked
   address (even when To/Cc names a regular alias), since its reply comes from
   the account address. The web client replies from the address the receipt
@@ -511,7 +519,11 @@ KyIdentity primary ([spec](NATIVE_ADDRESSING_V2.md#mailbox-storage)).
 - **Shared reads (multi mode).** Administrators can grant native accounts in the
   same org membership of an extra mailbox. Members see only messages the seal
   encrypted to them; they cannot change, send from or export the mailbox. Removal
-  stops server access on the next request. See [mailbox selection](PLATFORM_BASELINE.md#native-mailbox-selection-additive).
+  stops server access on the next request. When the owner is deleted or erased, the
+  mailbox [passes to a member](superpowers/specs/2026-11-29-shared-mailbox-fanout-design.md#when-the-owners-access-ends);
+  while the owner is only disabled it stays open for the members.
+  A release without this rule refuses a ledger with a mailbox in either state, so roll back
+  by restoring the pre-upgrade backup. See [mailbox selection](PLATFORM_BASELINE.md#native-mailbox-selection-additive).
 - **Storage.** `$STATE/mailboxes/<mailboxID>/` with `native-mailbox.json`,
   `mailbox/mailbox.db` and a mail-only `state.db` (processed, decisions,
   checkpoint, deferrals; never devices, pairing, subscribers or
@@ -521,7 +533,9 @@ KyIdentity primary ([spec](NATIVE_ADDRESSING_V2.md#mailbox-storage)).
 - **Desired-state rule.** An extra mailbox's addresses are `active` only while
   the mailbox is prepared and not administrator-disabled, besides the owner
   terms above, so subject deactivation or promotion disables every mailbox of
-  the subject and disable/re-enable bump generations through the same rule.
+  the subject and disable/re-enable bump generations through the same rule. A
+  shared mailbox kept open for its members is the exception: its addresses stay
+  `active` under the same generation.
 - **Admin API** (same gates, audit and error mapping as the address routes;
   audit names the mailbox, never an address):
   - `GET /api/admin/mailboxes[?user=<id>]` lists mailboxes with `kind` and
@@ -654,7 +668,8 @@ Once a subject's repair has failed for 15 minutes, every worker pass logs
 `native mailbox provisioning stuck` with the number of such subjects
 (`deferred`) and the oldest one's wait in seconds (`unhealthy_for_seconds`),
 never who they are; the wait counts from the first failure the running
-process saw.
+process saw. People who are gone don't count: a removal is finished also when the
+person never had an address, was erased, or belonged to an organisation that was deleted.
 
 Each worker pass reads lifecycle and mailbox preparation evidence once to find
 unfinished repairs. Already-applied revision/digest pairs with an existing account
@@ -705,7 +720,10 @@ an extra mailbox is 409 while the owner has incoming encryption on or a
 replacement pending, so is re-enabling one, enabling incoming encryption is 409
 while the user has an active, prepared extra mailbox (disabling every extra
 mailbox lifts it; an unfinished one finishes only through create), and the
-poller refuses to poll an extra mailbox whose owner has it on. Both sides decide
+poller refuses to poll an extra mailbox whose owner has it on. Where mail is
+encrypted as it arrives (the installation's policy isn't `off` and the owner has a
+usable key) the setting adds nothing: only enabling it is refused then, so a mailbox
+can pass to somebody who has it on. Both sides decide
 under the owner's settings file lock, so concurrent requests cannot leave both
 on; the lock order is settings, then domains, then directory. Native pickup creation and system/own-address SMTP
 probes remain refused or skipped pending their authority/dependency integration. A leftover IMAP

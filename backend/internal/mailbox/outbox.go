@@ -21,6 +21,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -52,6 +53,9 @@ type OutboundJob struct {
 	// AutoReply marks a server-built out-of-office reply, whose subject an
 	// outside sender chooses: a spam verdict refuses it but is no strike.
 	AutoReply bool `json:",omitempty"`
+	// Account is the account that queued the job. "" is a job from before a mailbox could
+	// pass on: its founder's.
+	Account string `json:",omitempty"`
 	// System marks a server-generated suite notification for Feedback-ID.
 	System bool `json:",omitempty"`
 	// Ended is set once the Sent copy was given up (endOwnCopy): Sent is gone, and
@@ -62,6 +66,12 @@ type OutboundJob struct {
 	// Sent copy or frozen authority left, and is never claimable.
 	intent []byte
 }
+
+// ServerWritten is the closed list of mail that may go unencrypted to a recipient with a
+// key when it is queued: automatic replies alone, whose writer (processor) encrypts them
+// itself. Before each attempt they are asked for the key like any other mail. Only server code
+// sets AutoReply, never a request field. Calendar mail, KyPulse alerts and System are not on the list.
+func (j OutboundJob) ServerWritten() bool { return j.AutoReply }
 
 // outboundReceipt replaces a finished job's sealed intent. Receipt leads the
 // JSON, so a sealed OutboundJob (which starts with "From") never matches
@@ -194,7 +204,7 @@ func (s *Store) QueueOutbound(ctx context.Context, master []byte, id string, job
 		return err
 	}
 	defer release()
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(pgdialect.Settled(ctx), nil)
 	if err != nil {
 		return err
 	}
@@ -478,12 +488,14 @@ func (s *Store) ReadOutbound(ctx context.Context, master []byte, id string) (Out
 // ClaimOutbound runs under current domain/directory/users/key/device/alias
 // authority. Its durable claim is the authorization boundary; release all
 // authority locks before network I/O. A submitting/crashed job is never reclaimed
-// on lease expiry. Historical backup evidence is not authority to call this.
+// on lease expiry. Historical backup evidence is not authority to call this. A claim that comes
+// back with an error may be stored: nothing was sent, so give it back (ReleaseOutbound).
 func (s *Store) ClaimOutbound(ctx context.Context, master []byte, id string, sequence int, generation string) (OutboundDelivery, string, error) {
 	if s.shared != nil {
 		return s.claimOutboundShared(ctx, master, id, sequence, generation)
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	// Nothing is sent yet: a claim that is stored and looks failed would never be sent at all.
+	tx, err := s.db.BeginTx(pgdialect.Settled(ctx), nil)
 	if err != nil {
 		return OutboundDelivery{}, "", err
 	}
@@ -517,8 +529,44 @@ func (s *Store) ClaimOutbound(ctx context.Context, master []byte, id string, seq
 			return OutboundDelivery{}, "", ErrOutbound
 		}
 	}
-	return job.Deliveries[sequence], claim, tx.Commit()
+	return job.Deliveries[sequence], claim, tx.Commit() // with an error, claim may be stored
 }
+
+// releasePause keeps a delivery that was given back from being claimed again at once.
+const releasePause = "30"
+
+// ReleaseOutbound takes back an attempt after which nothing was sent: the claim, and its count
+// among the six. nil also when the claim is no longer held, so it is safe to repeat; unlike
+// CompleteOutbound, an error always says that the database didn't answer.
+func (s *Store) ReleaseOutbound(ctx context.Context, id string, sequence int, claim string) error {
+	if !outboundID(id) || !outboundID(claim) {
+		return ErrOutbound
+	}
+	if s.shared != nil {
+		return s.releaseOutboundShared(ctx, id, sequence, claim)
+	}
+	release, err := s.clearOutboundIdle()
+	if err != nil {
+		return err
+	}
+	defer release()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, "UPDATE outbox_deliveries SET "+releaseSet+",next_attempt=unixepoch()+"+releasePause+" WHERE job=? AND sequence=? AND claim=? AND state='submitting'", id, sequence, claim); err != nil {
+		return err
+	}
+	if err := touchOutboxStamp(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// releaseSet restores the state before the claim. A delivery tried before keeps a claim: any but
+// a queued one needs it (checkOutbound), and only a submitting one is held by it.
+const releaseSet = "state=CASE WHEN attempts=1 THEN 'queued' ELSE 'retryable' END,claim=CASE WHEN attempts=1 THEN '' ELSE claim END,attempts=attempts-1"
 
 // CompleteOutbound fences late/duplicate completions by the immutable attempt
 // token. Generic failures are conservatively uncertain. Only definite 4xx can
@@ -766,8 +814,8 @@ func (s *Store) fileCopyNotice(ctx context.Context, tx *sql.Tx, master []byte, i
 		return ErrOutbound
 	}
 	var message int64
-	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,draft) VALUES('INBOX',?,?,?,?,?,'','',?,0,0) RETURNING id`,
-		raw, hashIncoming(raw), headers.Get("From"), headers.Get("Subject"), headers.Get("To"), at.Format(time.RFC3339)).Scan(&message); err != nil {
+	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,draft,labels) VALUES('INBOX',?,?,?,?,?,'','',?,0,0,?) RETURNING id`,
+		raw, hashIncoming(raw), headers.Get("From"), headers.Get("Subject"), headers.Get("To"), at.Format(time.RFC3339), noticeLabels(0)).Scan(&message); err != nil {
 		return err
 	}
 	if err := change(ctx, tx, message, "INBOX", false); err != nil {
@@ -838,6 +886,11 @@ func (s *Store) prepareSent(ctx context.Context, master []byte, id string) (*rea
 	if _, _, err := sentCopy(job, statuses); err != nil {
 		return nil, err
 	}
+	return s.prepareCopy(ctx, id, job)
+}
+
+// prepareCopy is prepareSent for a job whose copy is known to be needed.
+func (s *Store) prepareCopy(ctx context.Context, id string, job OutboundJob) (*readySent, error) {
 	held, used, created, err := s.sentHeld(ctx, id)
 	if err != nil {
 		return nil, err
@@ -852,6 +905,12 @@ func (s *Store) prepareSent(ctx context.Context, master []byte, id string) (*rea
 		return nil, err
 	}
 	return &readySent{plain: sha256.Sum256(job.Sent), raw: raw, stored: stored, sealed: sealed, pending: pending, held: held, releaseKey: releaseKey}, nil
+}
+
+// OutboundQueuedAt is when job id was queued.
+func (s *Store) OutboundQueuedAt(ctx context.Context, id string) (time.Time, error) {
+	_, _, created, err := s.sentHeld(ctx, id)
+	return time.Unix(created, 0), err
 }
 
 // sentHeld is what job id holds for its Sent copy, what the mailbox uses, and when the

@@ -15,6 +15,7 @@ import (
 // write deadline: such a route would send nothing, then a 503 at the deadline.
 var streamingFuncs = map[string]string{
 	"detachedBackup":       "/api/admin/backup/run",
+	"handleContactsExport": "/api/contacts/export",
 	"handleExportDownload": "/api/export/t",
 	"receiveImport":        "/api/import/t",
 }

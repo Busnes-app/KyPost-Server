@@ -54,18 +54,26 @@ func backchannelLogout(t *testing.T, srv *Server, idp *ssotest.IdP, sub, sid, or
 
 type phone struct{ id, secret string }
 
-// phoneAnswer is what a phone gets on a mail route and on a device route: both the same.
+// eraseCheckRoutes are what the apps ask before they erase an account's data, two of them each:
+// mail routes and device routes, which refuse in code of their own.
+var eraseCheckRoutes = []string{"/api/pgp/bootstrap", "/api/client/version", "/api/settings/mail", "/api/notifications/native/pull"}
+
+// phoneAnswer is what a phone gets on every one of eraseCheckRoutes: the same.
 func phoneAnswer(t *testing.T, srv *Server, p phone) (int, string) {
 	t.Helper()
-	mail := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", p.id, p.secret, nil)
-	device := nativeDeviceRequest(srv, http.MethodGet, "/api/client/version", p.id, p.secret, nil)
-	if mail.Code != device.Code || nativeErrorCode(mail) != nativeErrorCode(device) {
-		t.Fatalf("mail route %d %s, device route %d %s", mail.Code, mail.Body, device.Code, device.Body)
+	var first *httptest.ResponseRecorder
+	for _, path := range eraseCheckRoutes {
+		rec := nativeDeviceRequest(srv, http.MethodGet, path, p.id, p.secret, nil)
+		if first == nil {
+			first = rec
+		} else if rec.Code != first.Code || rec.Code != http.StatusOK && nativeErrorCode(rec) != nativeErrorCode(first) {
+			t.Fatalf("%s: %d %s, %s: %d %s", eraseCheckRoutes[0], first.Code, first.Body, path, rec.Code, rec.Body)
+		}
 	}
-	if mail.Code == http.StatusOK {
-		return mail.Code, ""
+	if first.Code == http.StatusOK {
+		return first.Code, ""
 	}
-	return mail.Code, nativeErrorCode(mail)
+	return first.Code, nativeErrorCode(first)
 }
 
 func signedInPhone(t *testing.T, srv *Server, idp *ssotest.IdP, sid string) phone {
@@ -632,11 +640,11 @@ func TestHostedPhoneEndsThirtyDaysAfterItsSignIn(t *testing.T) {
 	expired("no sign-in")
 }
 
-// plainAnswer is a refusal that says nothing: an unknown phone, a wrong secret, or a pairing
-// that ended while its person stayed. No app erases on it.
+// plainAnswer is a refusal that says nothing: an unknown phone or a wrong secret. No app
+// erases on it.
 func plainAnswer(t *testing.T, srv *Server, p phone) {
 	t.Helper()
-	for _, path := range []string{"/api/pgp/bootstrap", "/api/client/version"} {
+	for _, path := range eraseCheckRoutes {
 		rec := nativeDeviceRequest(srv, http.MethodGet, path, p.id, p.secret, nil)
 		if code := nativeErrorCode(rec); rec.Code != http.StatusUnauthorized || code == "device_revoked" || code == "session_expired" {
 			t.Fatalf("%s: %d %s, want a plain 401", path, rec.Code, rec.Body)
@@ -646,7 +654,7 @@ func plainAnswer(t *testing.T, srv *Server, p phone) {
 
 // A self-hosted phone, paired with a QR code, hears device_revoked when its account is
 // disabled or the phone is removed on the server, and only then: ending every pairing for a
-// new password or a lost second factor leaves the person, so it stays a plain 401.
+// new password or a lost second factor leaves the person, so it has to sign in again.
 func TestQRPairedPhoneIsToldWhy(t *testing.T) {
 	as := func(srv *Server, t *testing.T, actor string, handler http.HandlerFunc, method, target, body string) {
 		t.Helper()
@@ -691,6 +699,10 @@ func TestQRPairedPhoneIsToldWhy(t *testing.T) {
 		{"second factor cleared", func(t *testing.T, f fixture) {
 			as(f.srv, t, f.admin, f.srv.handleUsersClearMFA, http.MethodPost, f.user, ``)
 		}, false, false},
+		{"password changed by the person", func(t *testing.T, f fixture) {
+			as(f.srv, t, f.user, f.srv.withAuth(f.srv.handleChangePassword), http.MethodPost, "", `{"oldAuthSecret":"`+testAuthSecret(f.srv, "quinn", "quinn-password-long")+
+				`","newAuthSecret":"aa`+strings0(62)+`","newLoginSalt":"bmV3LXNhbHQtc2l4dGVlbg==","newIterations":600000}`)
+		}, false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			srv := newTestServer(t)
@@ -711,7 +723,12 @@ func TestQRPairedPhoneIsToldWhy(t *testing.T) {
 			}
 			c.end(t, f)
 			if !c.revoked {
-				plainAnswer(t, srv, f.p)
+				for range deviceMaxFailures + 2 {
+					expectPhone(t, srv, c.name, f.p, http.StatusUnauthorized, "session_expired")
+				}
+				as(srv, t, f.admin, srv.handleUsersDeactivate, http.MethodPost, f.user, ``)
+				expectPhone(t, srv, "disabled afterwards", f.p, http.StatusUnauthorized, "device_revoked")
+				expectPhone(t, srv, "disabled afterwards, first asked now", f.other, http.StatusUnauthorized, "device_revoked")
 				return
 			}
 			for range deviceMaxFailures + 2 { // never a lockout
@@ -872,7 +889,7 @@ func TestPhoneIsNotRemovedWithoutAReason(t *testing.T) {
 		rows(t, srv, u.ID, 0)
 		hears(t, srv, "recorded", p, http.StatusUnauthorized, "device_revoked")
 	})
-	t.Run("password changed", func(t *testing.T) { // needs no reason, so nothing keeps the phone in
+	t.Run("password changed", func(t *testing.T) { // nobody has to erase, so nothing keeps the phone in
 		srv := newTestServer(t)
 		user := srv.mustBootstrapUserID(t)
 		var p phone
@@ -933,7 +950,7 @@ func TestDeviceEndingComesFromItsCause(t *testing.T) {
 				}
 			}, u)
 			if !c.revoked {
-				plainAnswer(t, srv, p)
+				expectPhone(t, srv, c.name, p, http.StatusUnauthorized, "session_expired")
 			} else if code, reason := phoneAnswer(t, srv, p); code != http.StatusUnauthorized || reason != "device_revoked" {
 				t.Fatalf("%d %q, want 401 device_revoked", code, reason)
 			}

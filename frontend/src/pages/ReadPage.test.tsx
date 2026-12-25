@@ -348,6 +348,31 @@ describe("drafts folder by role", () => {
       if (!opens) expect(onOpenDraft).not.toHaveBeenCalled();
     });
   }
+
+  for (const kept of [true, false]) {
+    it(`opens the message a "not sent" notice is about, ${kept ? "from Drafts" : "or just Drafts when it is gone"}`, async () => {
+      const notice = { ...newsletter, messageId: "n", subject: "A message wasn't sent", body: "text", returnedDraft: "d" };
+      const draft = { ...newsletter, messageId: "d", subject: "Lunch", body: "text" };
+      getJSON.mockImplementation((url: string) => {
+        if (url.startsWith("/api/inbox")) {
+          const drafts = url.includes("mailbox=Brouillons");
+          return Promise.resolve({ tabs: ["Primary"], byTab: { Primary: drafts ? [{ ...draft, messageId: kept ? "d" : "other" }] : [notice] } });
+        }
+        return Promise.resolve(url.startsWith("/api/mail/attachments") ? { ok: true, attachments: [] } : {});
+      });
+      const onOpenDraft = vi.fn();
+      render(
+        <MemoryRouter>
+          <ReadPage onOpenDraft={onOpenDraft} folders={[{ path: "Brouillons", special: "drafts", deletable: true }]} />
+        </MemoryRouter>
+      );
+      await userEvent.click(await screen.findByText("A message wasn't sent"));
+      await userEvent.click(await screen.findByRole("button", { name: "Open the draft" }));
+      await screen.findByText("Lunch");
+      if (kept) await waitFor(() => expect(onOpenDraft).toHaveBeenCalledWith(expect.objectContaining({ subject: "Lunch" })));
+      else expect(onOpenDraft).not.toHaveBeenCalled();
+    });
+  }
 });
 
 describe("message list toolbar", () => {

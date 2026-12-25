@@ -1,9 +1,7 @@
 package api
 
 import (
-	"cmp"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,11 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -47,6 +48,12 @@ type nativeRecoveryOperator struct {
 
 // Confirmation happens once; later commits recheck its original witnesses.
 func (s *Server) confirmNativeRecoveryOperator(w http.ResponseWriter, r *http.Request, credential nativeRecoveryCredential) (nativeRecoveryOperator, bool) {
+	operator, ok := s.nativeRecoveryOperator(w, r)
+	return operator, ok && s.confirmActor(w, r, operator.actor.ID, credential.AuthSecret)
+}
+
+// nativeRecoveryOperator is the administrator behind the request, without a step-up.
+func (s *Server) nativeRecoveryOperator(w http.ResponseWriter, r *http.Request) (nativeRecoveryOperator, bool) {
 	var operator nativeRecoveryOperator
 	ac, ok := authFromContext(r)
 	if !ok {
@@ -73,7 +80,7 @@ func (s *Server) confirmNativeRecoveryOperator(w http.ResponseWriter, r *http.Re
 		http.Error(w, "a usable legacy recovery administrator is required; sign in again", http.StatusForbidden)
 		return operator, false
 	}
-	return operator, s.confirmActor(w, r, ac.UserID, credential.AuthSecret)
+	return operator, true
 }
 
 // operatorSessionValid reports whether live is still the session the operator proved
@@ -149,7 +156,7 @@ func (s *Server) nativeRecoveryAdmin(w http.ResponseWriter, r *http.Request, cre
 		return false
 	}
 	if err := s.withNativeRecoveryOperator(ctx, operator, action); err != nil {
-		http.Error(w, "recovery evidence refused; preserve the hold, sign in again and request fresh evidence for current authority", http.StatusConflict)
+		s.writeRecoveryRefused(w, err)
 		return false
 	}
 	return true
@@ -165,7 +172,16 @@ func (s *Server) handleNativeRecoveryStatus(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "account authority is unreadable; preserve it and repair", http.StatusServiceUnavailable)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.ssoLifecycle.NativeRestoreReleaseStatus(s.stateDir, config.SecretDir(), s.ssoStore.Load(), []byte(s.pairingSecret), all, time.Now().UTC()))
+	st := s.ssoLifecycle.NativeRestoreReleaseStatus(r.Context(), s.stateDir, config.SecretDir(), s.ssoStore.Load(), []byte(s.pairingSecret), all, time.Now().UTC())
+	s.logUnreadMailboxes(st.Unread)
+	writeJSON(w, http.StatusOK, st)
+}
+
+// logUnreadMailboxes keeps the cause of a failed P3, which the answer only names.
+func (s *Server) logUnreadMailboxes(cause error) {
+	if cause != nil {
+		s.logger.Error("mailboxes of the restored database could not be read; hold stays", "error", logging.WithoutAddresses(cause.Error()))
+	}
 }
 
 func (s *Server) handleNativeRecoveryChallenge(w http.ResponseWriter, r *http.Request) {
@@ -179,14 +195,26 @@ func (s *Server) handleNativeRecoveryChallenge(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var challenge sso.NativeRecoveryChallenge
-	if !s.nativeRecoveryAdmin(w, r, request.nativeRecoveryCredential, func(ctx context.Context, settings sso.SSOSettings, all []users.User) error {
-		var err error
-		challenge, err = s.ssoLifecycle.BeginNativeRecoveryHeld(ctx, s.stateDir, settings, []byte(s.pairingSecret), all, request.SystemID, request.KeyFingerprint)
+	var run *sso.NativeRecoveryRunRequest
+	if !s.nativeRecoveryAdmin(w, r, request.nativeRecoveryCredential, func(ctx context.Context, settings sso.SSOSettings, all []users.User) (err error) {
+		// A hosted cell always takes version 2: only its statement proves the resync that names
+		// people who are missing from the backup.
+		if !s.multiTenant() {
+			if challenge, err = s.ssoLifecycle.BeginNativeRecoveryHeld(ctx, s.stateDir, settings, []byte(s.pairingSecret), all, request.SystemID, request.KeyFingerprint); !errors.Is(err, sso.ErrNativeRecoveryLarge) {
+				return err
+			}
+		}
+		run, err = s.ssoLifecycle.BeginNativeRecoverySetHeld(ctx, s.stateDir, settings, []byte(s.pairingSecret), all, request.SystemID, request.KeyFingerprint, s.multiTenant())
 		return err
 	}) {
 		return
 	}
 	ac, _ := authFromContext(r)
+	if run != nil {
+		s.logger.Info("native recovery run started", "actor", ac.UserID, "people", strconv.Itoa(run.People), "parts", strconv.Itoa(len(run.Requests)))
+		writeJSON(w, 200, map[string]any{"run": run, "restoreHeld": true})
+		return
+	}
 	s.logger.Info("native recovery challenge recorded", "actor", ac.UserID, "correlation_id", challenge.Epoch)
 	writeJSON(w, 200, map[string]any{"challenge": challenge, "restoreHeld": true})
 }
@@ -194,21 +222,16 @@ func (s *Server) handleNativeRecoveryEvidence(w http.ResponseWriter, r *http.Req
 	w.Header().Set("Cache-Control", "no-store")
 	var request struct {
 		nativeRecoveryCredential
-		BodyBase64 string `json:"bodyBase64"`
-		Signature  string `json:"signature"`
-		Timestamp  string `json:"timestamp"`
-		EventType  string `json:"eventType"`
-		EventID    string `json:"eventId"`
+		signedRecoveryUpload
 	}
 	if !decodeNativeRecoveryRequest(w, r, maxNativeRecoveryUploadBytes, &request) {
 		return
 	}
-	body, err := base64.StdEncoding.Strict().DecodeString(request.BodyBase64)
-	if err != nil || len(body) == 0 || len(body) > sso.MaxNativeRecoveryEvidenceBytes || base64.StdEncoding.EncodeToString(body) != request.BodyBase64 {
-		http.Error(w, "invalid evidence; preserve exact provider bytes in canonical base64", http.StatusBadRequest)
+	body, headers, ok := request.decode(sso.MaxNativeRecoveryEvidenceBytes)
+	if !ok {
+		http.Error(w, invalidRecoveryUpload, http.StatusBadRequest)
 		return
 	}
-	headers := syncauth.Headers{Signature: request.Signature, Timestamp: request.Timestamp, EventType: request.EventType, EventID: request.EventID}
 	if !s.nativeRecoveryAdmin(w, r, request.nativeRecoveryCredential, func(ctx context.Context, settings sso.SSOSettings, all []users.User) error {
 		return s.ssoLifecycle.AcceptNativeRecoveryHeld(ctx, s.stateDir, settings, []byte(s.pairingSecret), all, body, headers)
 	}) {
@@ -222,6 +245,10 @@ func (s *Server) handleNativeRecoveryEvidence(w http.ResponseWriter, r *http.Req
 // nativeReleaseConfirm is the Maddy confirmation (owner decision Q3): Maddy has
 // no fence, so the operator states the original host can no longer receive.
 const nativeReleaseConfirm = "original-host-decommissioned"
+
+// nativeReleaseTime is for a cell of 10,000 people, with room: the checks read every mailbox
+// and account store once. It ends before the listener's WriteTimeout.
+const nativeReleaseTime = 9 * time.Minute
 
 // handleNativeRecoveryRelease releases a native restore hold (P1-P9 in
 // docs/NATIVE_RESTORE_RELEASE.md). Fences: domain -> settings -> directory ->
@@ -239,12 +266,22 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 	}
 	var request struct {
 		nativeRecoveryCredential
-		Confirm string `json:"confirm"`
+		Confirm   string                `json:"confirm"`
+		Statement *signedRecoveryUpload `json:"statement"` // of the open updates; for a run in parts
 	}
-	if !decodeNativeRecoveryRequest(w, r, 8192, &request) {
+	if !decodeNativeRecoveryRequest(w, r, maxNativeRecoveryUploadBytes, &request) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
+	var statement []byte
+	var headers syncauth.Headers
+	if request.Statement != nil {
+		var ok bool
+		if statement, headers, ok = request.Statement.decode(sso.MaxNativeRecoveryStatementBytes); !ok {
+			http.Error(w, invalidRecoveryUpload, http.StatusBadRequest)
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), nativeReleaseTime)
 	defer cancel()
 	r = r.WithContext(ctx)
 	// P6 (owner decision Q2): only a password session of an unlinked local
@@ -285,7 +322,7 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 		refuse("a released marker exists but does not match the recorded release")
 		return
 	} else if released {
-		s.completeNativeRelease(w, actor.ID, record, true)
+		s.completeNativeRelease(ctx, w, actor.ID, record, true)
 		return
 	}
 	if held, err := vol.Exists(filepath.Join(s.stateDir, sso.NativeRestoreHoldFile)); err == nil && !held {
@@ -293,8 +330,16 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if multi {
-		if why, err := s.restoreReleaseRefusal(ctx); err != nil || why != "" {
-			refuse(cmp.Or(why, "the org cache is unreadable; retry"))
+		why, err := s.restoreReleaseRefusal(ctx)
+		if err != nil {
+			s.logger.Error("the release could not read the restored database; hold stays", "actor", actor.ID, "error", logging.WithoutAddresses(err.Error()))
+			why = "the organisation records can't be read; the log has the cause. Retry"
+			if unread := (*dbbackend.UnreadStores)(nil); errors.As(err, &unread) {
+				why = "restored stores can't be read, so nobody knows what is in them: " + strings.Join(unread.Paths, ", ") + ". The log has the cause; none is left out of the check"
+			}
+		}
+		if why != "" {
+			refuse(why)
 			return
 		}
 	}
@@ -320,8 +365,10 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	var plan *sso.NativeRestoreReleasePlan
+	large := false // a run in parts
 	var refused *sso.NativeRestoreRefusedError
 	errAudit := errors.New("release audit unavailable")
+	audited := false
 	err = func() error {
 		ctx, release, err := vol.Lock(ctx, filepath.Join(s.configDir, sso.NativeDomainsFile), vol.FenceNativeDomains, vol.Gated)
 		if err != nil {
@@ -341,23 +388,60 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 				return err
 			}
 			defer release()
-			return s.users.DeactivateForRestoreRelease(ctx, func(all []users.User) ([]string, []string, func(), error) {
+			attempt := s.ssoLifecycle.BeginNativeRestoreReleaseHeld(ctx, s.stateDir)
+			s.logUnreadMailboxes(attempt.Unread())
+			if large, err = s.nativeRecoveryRunDecides(ctx); err != nil {
+				return err
+			}
+			prepare := func(all []users.User) ([]string, []string, func(), error) {
 				release, err := s.lockNativeRecoveryOperator(operator, settings, all)
 				if err != nil {
 					return nil, nil, nil, err
 				}
-				if plan, err = s.ssoLifecycle.PlanNativeRestoreReleaseHeld(s.stateDir, settings, []byte(s.pairingSecret), all, actor.ID, time.Now().UTC()); err != nil {
+				if large {
+					plan, err = s.ssoLifecycle.PlanNativeRecoveryRunReleaseHeld(ctx, s.stateDir, settings, []byte(s.pairingSecret), all, attempt, statement, headers, actor.ID, time.Now().UTC())
+				} else {
+					plan, err = s.ssoLifecycle.PlanNativeRestoreReleaseHeld(s.stateDir, settings, []byte(s.pairingSecret), all, attempt, actor.ID, time.Now().UTC())
+				}
+				if err != nil {
 					return nil, nil, release, err
 				}
 				rec := plan.Record
-				if err = s.backup.Audit("admin.native_restore_release", actor.ID, rec.Epoch, "started", map[string]any{"deactivate": rec.Deactivated, "demote": rec.Demoted}); err != nil {
-					return nil, nil, release, errAudit
+				if plan.Interrupted() {
+					if err = plan.SettleInterruptedHeld(ctx); err != nil {
+						return nil, nil, release, err
+					}
+				}
+				if !audited {
+					if plan.Interrupted() {
+						if err = s.backup.Audit("admin.native_restore_release", actor.ID, rec.Epoch, "withdrawn", nil); err != nil {
+							return nil, nil, release, errAudit
+						}
+					}
+					if err = s.backup.Audit("admin.native_restore_release", actor.ID, rec.Epoch, "started", map[string]any{"deactivate": rec.Deactivated, "demote": rec.Demoted}); err != nil {
+						return nil, nil, release, errAudit
+					}
+					audited = true
 				}
 				if err = plan.RecordIntent(ctx); err == nil {
 					err = s.releaseHit("intent")
 				}
 				return rec.Deactivated, rec.Demoted, release, err
-			}, func() error { return plan.Commit(ctx, s.nativeReleaseHit) })
+			}
+			commit := func() error { return plan.Commit(ctx, s.nativeReleaseHit) }
+			if !large { // the database may ask to repeat this transaction, and prepare with it
+				return s.users.DeactivateForRestoreRelease(ctx, prepare, commit)
+			}
+			return s.users.ReadForRestoreRelease(ctx, func(all []users.User) error {
+				_, _, release, err := prepare(all) // the release of a run changes no account
+				if release != nil {
+					defer release()
+				}
+				if err != nil {
+					return err
+				}
+				return commit()
+			})
 		})
 	}()
 	switch {
@@ -379,12 +463,18 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusOK, map[string]any{"released": true, "confirmed": false, "epoch": plan.Record.Epoch, "error": "the hold is released but its durability is unconfirmed; repeat the request to confirm"})
 		return
 	case err != nil:
-		s.logger.Error("native restore hold release failed after its intent; hold stays", "actor", actor.ID, "correlation_id", plan.Record.Epoch)
-		_ = s.backup.Audit("admin.native_restore_release", actor.ID, plan.Record.Epoch, "failed", nil)
+		s.logger.Error("native restore hold release interrupted; hold stays", "actor", actor.ID, "correlation_id", plan.Record.Epoch, "error", logging.WithoutAddresses(err.Error()))
+		if audited {
+			_ = s.backup.Audit("admin.native_restore_release", actor.ID, plan.Record.Epoch, "failed", nil)
+		}
+		if large {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "release interrupted. The run is kept: get a new statement from KyIdentity and send the release again"})
+			return
+		}
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "release interrupted; the hold stays. Request a new challenge, import fresh evidence, repair and release again", "restoreHeld": true})
 		return
 	}
-	s.completeNativeRelease(w, actor.ID, plan.Record, false)
+	s.completeNativeRelease(ctx, w, actor.ID, plan.Record, false)
 }
 
 // maddyProfile detects the bundled receiver as receiving does: the supervised
@@ -418,7 +508,7 @@ func (s *Server) revokeReleasedSessions(record sso.NativeRestoreReleaseRecord) {
 // completeNativeRelease audits completion under the original release's actor
 // and time, then records it; a retry after the rename lands here too and only
 // records what is missing.
-func (s *Server) completeNativeRelease(w http.ResponseWriter, operator string, record sso.NativeRestoreReleaseRecord, already bool) {
+func (s *Server) completeNativeRelease(ctx context.Context, w http.ResponseWriter, operator string, record sso.NativeRestoreReleaseRecord, already bool) {
 	s.revokeReleasedSessions(record)
 	if record.CompletedAt == nil {
 		details := map[string]any{"deactivated": record.Deactivated, "demoted": record.Demoted, "releasedAt": record.At, "confirmedBy": operator}
@@ -431,11 +521,15 @@ func (s *Server) completeNativeRelease(w http.ResponseWriter, operator string, r
 			return
 		}
 	}
+	s.passEveryMailboxOn(ctx)
 	result := "released"
 	if already {
 		result = "already_released"
 	}
 	s.logger.Info("native restore hold released", "actor", operator, "correlation_id", record.Epoch, "result", result)
-	writeJSON(w, http.StatusOK, map[string]any{"released": true, "confirmed": true, "alreadyReleased": already, "epoch": record.Epoch, "deactivatedAccounts": len(record.Deactivated), "demotedAccounts": len(record.Demoted),
-		"nextSteps": []string{"Run a KyIdentity resync now.", "Restart the container to start receiving.", "Cloudflare receiving stays fenced until kypost-server receiving cloudflare takeover."}})
+	next := []string{"Restart the container to start receiving.", "Cloudflare receiving stays fenced until kypost-server receiving cloudflare takeover."}
+	if !record.Resynced {
+		next = append([]string{"Run a KyIdentity resync now."}, next...)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"released": true, "confirmed": true, "alreadyReleased": already, "epoch": record.Epoch, "deactivatedAccounts": len(record.Deactivated), "demotedAccounts": len(record.Demoted), "nextSteps": next})
 }

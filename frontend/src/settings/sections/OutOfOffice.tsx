@@ -121,7 +121,7 @@ export function OutOfOffice() {
             <div>People outside your organisation</div>
             <select value={settings.remote} onChange={(event) => update({ remote: event.target.value as RemoteMode })}>
               <option value="off">Don't reply</option>
-              <option value="contacts">Only my contacts</option>
+              {settings.contactsAllowed === false ? null : <option value="contacts">Only my contacts</option>}
               <option value="on">Everyone</option>
             </select>
           </label>

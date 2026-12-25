@@ -29,12 +29,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/pqtls"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/directfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
@@ -362,8 +364,19 @@ func runReceivingServeTLS(address string, guard *restoreGuard) error {
 	if err != nil {
 		return err
 	}
+	scans, err := receivingRspamdEnabled()
+	if err != nil {
+		return err
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	// Before anything that may wait, such as a restore: alive, but not ready.
+	health := &receivingHealth{workers: receivingServeHandlers, scans: scans}
+	stopHealth, err := health.listen(receivingHealthAddress)
+	if err != nil {
+		return err
+	}
+	defer stopHealth()
 	releaseDocuments, err := startDocuments(ctx, config.ConfigDir(), config.StateDir(), config.SecretDir(), config.TenancyMulti)
 	if err != nil {
 		return err
@@ -387,13 +400,34 @@ func runReceivingServeTLS(address string, guard *restoreGuard) error {
 	if err := r.openHostedSorter(); err != nil {
 		return err
 	}
+	defer dbbackend.EndLimits()
+	if err := dbbackend.LimitSessions(ctx); err != nil {
+		return err
+	}
 	ln, err := net.Listen("tcp", addr.String())
 	if err != nil {
 		return err
 	}
+	defer ln.Close()
 	slog.Info("receiving server listening", "actor", "receiving-tls", "task_id", "native-receiving")
 	ctx, ended := guard.watch(ctx, r.state)
-	return ended(serveReceiving(ctx, ln, func(conn net.Conn) { r.serveTLS(conn, db, cert) }))
+	checks, stopChecks := context.WithCancel(ctx)
+	var checking sync.WaitGroup
+	defer checking.Wait() // before the database closes
+	defer stopChecks()
+	checking.Go(func() { health.keep(checks, &health.database, receivingPoolWait, r.state.Ping) })
+	if scans {
+		checking.Go(func() {
+			health.keep(checks, &health.rspamd, receivingCheckEvery, func(ctx context.Context) error { return pingReceivingRspamd(ctx, receivingRspamdPing) })
+		})
+	}
+	health.setServing(true)
+	context.AfterFunc(ctx, func() { health.setServing(false) })
+	return ended(serveReceiving(ctx, ln, func(conn net.Conn) {
+		health.enter()
+		defer health.leave()
+		r.serveTLS(conn, db, cert)
+	}))
 }
 
 // serveTLS authenticates one MX host by its pin, then answers one command under that

@@ -79,6 +79,25 @@ func directoryIdentifier(s string) bool {
 		!strings.ContainsFunc(s, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) })
 }
 
+// DropUnusable forgets the name and the addresses of somebody inactive when they are no valid
+// identifiers. KyIdentity only trims names, and PostgreSQL stores no NUL. Ending an access
+// needs just the subject and the revision, and refusing it for the rest would keep the access
+// for good; somebody active is still refused for the name.
+func (u *DirectoryUser) DropUnusable() {
+	if u.Active == nil || *u.Active {
+		return
+	}
+	if !directoryIdentifier(u.UserName) {
+		u.UserName = ""
+	}
+	for _, e := range u.Emails {
+		if !directoryIdentifier(e.Value) {
+			u.Emails = nil
+			break
+		}
+	}
+}
+
 // Revision validates the resource for an event of the given type and returns
 // its revision, the n in `W/"n"`.
 func (u DirectoryUser) Revision(eventType string) (int64, error) {
@@ -258,91 +277,12 @@ func (s *LifecycleStore) RaiseDirectoryTokenFenceHeld(ctx context.Context, issue
 	})
 }
 
-// applyDirectoryHeld runs applyDirectory's authority update while the caller
-// already holds LockDirectoryContext(ctx).
+// applyDirectoryHeld is applyDirectory while the caller already holds
+// LockDirectoryContext(ctx). apply and the hand-over rule run between two
+// transactions of the ledger, never inside one: both need other stores, and
+// user.mfa_reset durably raises RevokedBefore via RaiseDirectoryTokenFenceHeld
+// before credential cleanup starts.
 func (s *LifecycleStore) applyDirectoryHeld(ctx context.Context, issuer string, ev syncauth.Event, subject string, revision int64, digest string, active bool, resource *DirectoryUser, apply func() (bool, error)) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	if ev.Type == "user.mfa_reset" {
-		return s.applyDirectoryMFAResetHeld(ctx, issuer, ev, subject, revision, digest, active, resource, apply)
-	}
-	status := DirectoryAlreadyApplied
-	err := s.authority().Update(ctx, func(w authorityWriter) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		f, err := w.Lifecycle()
-		if err != nil {
-			return err
-		}
-		key := directoryKey(issuer, subject)
-		if floor, held := f.RecoveryFloors[key]; held && revision <= floor {
-			return ErrDirectoryConflict
-		}
-		if floor, held := f.ReleaseFloors[key]; held && floor.refuses(revision, active) {
-			return ErrDirectoryConflict
-		}
-		now := time.Now().Unix()
-		for id, e := range f.Events {
-			if e.ExpiresAt < now {
-				delete(f.Events, id)
-			}
-		}
-		if seen, ok := f.Events[ev.ID]; ok {
-			if seen.Issuer != issuer || seen.Digest != digest {
-				return ErrDirectoryConflict
-			}
-			if !seen.Pending {
-				return nil
-			}
-		}
-		prior := f.Directory[key]
-		// A release wrote this row inactive from signed evidence; the
-		// directory's own inactive event at that revision is the same state.
-		releaseEcho := prior.EventID == nativeReleaseEventID && !prior.Active && !active
-		if revision < prior.Revision || (revision == prior.Revision && digest != prior.Digest && !releaseEcho) {
-			return ErrDirectoryConflict
-		}
-		if revision > prior.Revision {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			fence, err := apply()
-			if err != nil {
-				return err
-			}
-			state := DirectoryState{Resource: resource, Revision: revision, Digest: digest, Active: active, EventID: ev.ID, RevokedBefore: prior.RevokedBefore}
-			if fence {
-				state.RevokedBefore = max(prior.RevokedBefore, now)
-			}
-			if err := s.syncNativeDirectory(w, key, state); err != nil {
-				return err
-			}
-			f.Directory[key] = state
-			if f.RecoveryRepair != nil && f.RecoveryRepair.Issuer == issuer {
-				f.RecoveryRepair = nil
-			}
-			if f.RecoveryReceipt != nil && f.RecoveryReceipt.Challenge.Issuer == issuer {
-				f.RecoveryReceipt = nil
-			}
-			if f.RecoveryChallenge != nil && f.RecoveryChallenge.Issuer == issuer {
-				f.RecoveryChallenge = nil
-			}
-			status = DirectoryApplied
-		} else if err := ctx.Err(); err != nil {
-			return err
-		}
-		f.Events[ev.ID] = directoryEvent{Issuer: issuer, Digest: digest, ExpiresAt: ev.At.Add(syncauth.DefaultWindow).Unix()}
-		return w.PutLifecycle(f)
-	})
-	return status, err
-}
-
-// applyDirectoryMFAResetHeld runs user.mfa_reset outside an open authority
-// transaction during apply() so the handler can durably raise RevokedBefore
-// via RaiseDirectoryTokenFenceHeld before credential cleanup starts.
-func (s *LifecycleStore) applyDirectoryMFAResetHeld(ctx context.Context, issuer string, ev syncauth.Event, subject string, revision int64, digest string, active bool, resource *DirectoryUser, apply func() (bool, error)) (string, error) {
 	key := directoryKey(issuer, subject)
 
 	// Phase 1: check floors, replay ledger, and revision fence before any write.
@@ -363,8 +303,7 @@ func (s *LifecycleStore) applyDirectoryMFAResetHeld(ctx context.Context, issuer 
 		if floor, held := f.ReleaseFloors[key]; held && floor.refuses(revision, active) {
 			return ErrDirectoryConflict
 		}
-		now := time.Now().Unix()
-		if seen, ok := f.Events[ev.ID]; ok && seen.ExpiresAt >= now {
+		if seen, ok := f.Events[ev.ID]; ok && seen.ExpiresAt >= time.Now().Unix() {
 			if seen.Issuer != issuer || seen.Digest != digest {
 				return ErrDirectoryConflict
 			}
@@ -374,6 +313,8 @@ func (s *LifecycleStore) applyDirectoryMFAResetHeld(ctx context.Context, issuer 
 			}
 		}
 		prior = f.Directory[key]
+		// A release wrote this row inactive from signed evidence; the
+		// directory's own inactive event at that revision is the same state.
 		releaseEcho := prior.EventID == nativeReleaseEventID && !prior.Active && !active
 		if revision < prior.Revision || (revision == prior.Revision && digest != prior.Digest && !releaseEcho) {
 			return ErrDirectoryConflict
@@ -388,23 +329,33 @@ func (s *LifecycleStore) applyDirectoryMFAResetHeld(ctx context.Context, issuer 
 		return DirectoryAlreadyApplied, nil
 	}
 
-	// Phase 2: apply local account/credential mutations while holding the
-	// exclusive directory subject lock without an open authority transaction,
-	// so user.mfa_reset can durably raise RevokedBefore before revoking credentials.
-	var fence bool
+	// Phase 2: the account, then what the new state means for shared mailboxes.
+	state := DirectoryState{Resource: resource, Revision: revision, Digest: digest, Active: active, EventID: ev.ID}
+	var decided passes
 	if needsApply {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		fence, err = apply()
+		began := time.Now().Unix()
+		fence, err := apply()
 		if err != nil {
+			return "", err
+		}
+		if fence && ev.Type == "user.mfa_reset" {
+			// Cover the current second and the verifier's 30-second future
+			// skew, measured after credential cleanup has succeeded.
+			state.RevokedBefore = time.Now().Unix() + 31
+		} else if fence {
+			state.RevokedBefore = began
+		}
+		if decided, err = s.decideEvent(ctx, issuer, subject, state); err != nil {
 			return "", err
 		}
 	}
 
 	// Phase 3: persist the updated directory state and replay event.
 	status := DirectoryAlreadyApplied
-	err = s.authority().Update(ctx, func(w authorityWriter) error {
+	err = s.updateDirectory(ctx, decided, func(w authorityWriter) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -419,22 +370,8 @@ func (s *LifecycleStore) applyDirectoryMFAResetHeld(ctx context.Context, issuer 
 			}
 		}
 		if needsApply {
-			cur := f.Directory[key]
-			state := DirectoryState{
-				Resource:      resource,
-				Revision:      revision,
-				Digest:        digest,
-				Active:        active,
-				EventID:       ev.ID,
-				RevokedBefore: max(prior.RevokedBefore, cur.RevokedBefore),
-			}
-			if fence {
-				// Cover the current second and the verifier's 30-second future
-				// skew, measured after credential cleanup has succeeded.
-				cutoff := time.Now().Unix() + 31
-				state.RevokedBefore = max(state.RevokedBefore, cutoff)
-			}
-			if err := s.syncNativeDirectory(w, key, state); err != nil {
+			state.RevokedBefore = max(state.RevokedBefore, f.Directory[key].RevokedBefore)
+			if err := s.syncNativeDirectory(w, key, state, decided); err != nil {
 				return err
 			}
 			f.Directory[key] = state
@@ -598,9 +535,10 @@ func (s *LifecycleStore) ApplyDirectoryErasureHeld(
 // syncNativeDirectory runs in the event's Update before the revision is
 // recorded: a demotion clears legacyMixedUse, and every ledger address is set
 // to its desired state with a generation bump (writeNative), its route
-// written inactive. Any load or write failure fails the event, so the sender
-// retries it and the rule converges.
-func (s *LifecycleStore) syncNativeDirectory(w authorityWriter, key string, d DirectoryState) error {
+// written inactive. In the same write a shared mailbox whose owner has lost
+// it passes to a member, or is kept for the members (decided). Any load or
+// write failure fails the event, so the sender retries it and the rule converges.
+func (s *LifecycleStore) syncNativeDirectory(w authorityWriter, key string, d DirectoryState, decided passes) error {
 	// Any load failure (a corrupt ledger) fails the event. Unmigrated storage
 	// never gets here: the runtime refuses it before the Update.
 	f, _, err := w.Snapshot()
@@ -610,11 +548,19 @@ func (s *LifecycleStore) syncNativeDirectory(w authorityWriter, key string, d Di
 	if len(f.Accounts) == 0 {
 		return nil
 	}
+	f.demote(key, d)
+	if err := decided.into(&f); err != nil {
+		return err
+	}
+	return s.writeNative(w, f, map[string]DirectoryState{key: d}, true)
+}
+
+// demote ends the account's legacyMixedUse if d says so.
+func (f nativeAssignments) demote(key string, d DirectoryState) {
 	if a := f.Accounts[key]; a.LegacyMixedUse && d.Resource != nil && directoryDemoted(*d.Resource) {
 		a.LegacyMixedUse = false
 		f.Accounts[key] = a
 	}
-	return s.writeNative(w, f, map[string]DirectoryState{key: d}, true)
 }
 
 // LockDirectory holds the lock ApplyDirectory applies under, so a caller can
@@ -774,7 +720,8 @@ func (s *LifecycleStore) NativeDirectoryRepairSubjects(ctx context.Context, issu
 		}
 		a, reserved := assignments.Accounts[key]
 		u, found := bySub[d.Resource.ID]
-		if lookupErr == nil && !found && !d.Active && !reserved {
+		done := reserved && a.Status == "applied" && a.Revision == d.Revision && a.Digest == d.Digest && !f.ReleaseFloors[key].refuses(d.Revision, d.Active)
+		if lookupErr == nil && !found && !d.Active && (!reserved || done) {
 			idle = append(idle, d.Resource.ID)
 			continue
 		}
@@ -784,8 +731,7 @@ func (s *LifecycleStore) NativeDirectoryRepairSubjects(ctx context.Context, issu
 			if u.NativeMailboxIssuer == "" && u.NativeMailboxSource == "" {
 				continue // Existing external/admin accounts never migrate through repair.
 			}
-			floor := f.ReleaseFloors[key]
-			if reserved && a.Status == "applied" && a.Revision == d.Revision && a.Digest == d.Digest && !floor.refuses(d.Revision, d.Active) {
+			if done {
 				continue
 			}
 		}
@@ -793,9 +739,9 @@ func (s *LifecycleStore) NativeDirectoryRepairSubjects(ctx context.Context, issu
 		// including unpublished storage and issuer conflicts. No guessed owner.
 		subjects = append(subjects, d.Resource.ID)
 	}
-	// Nothing is owed for an inactive subject that never got an account or a ledger row:
-	// reconciling it returns at once, after reads that add up over many such people. An
-	// account under another issuer keeps it (a conflict to report), and so does a failed
+	// Nothing is owed for an inactive subject without an account whose ledger row is finished
+	// or was never made: reconciling it returns at once, after reads that add up over many
+	// such people. An account under another issuer keeps it (a conflict to report), and so does a failed
 	// read. A reactivation is a new directory state, so the next pass returns it.
 	if len(idle) > 0 {
 		elsewhere, err := readLinkedSubjects(accounts, idle)

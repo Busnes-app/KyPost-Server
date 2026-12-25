@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, renderHook, screen } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { createElement } from "react";
 import { ComposeWindow } from "../components/ComposeWindow";
 
@@ -64,6 +64,7 @@ vi.mock("../lib/pgpClient", () => ({
   OUTER_PLACEHOLDER_SUBJECT: "[Encrypted] Email sent by Krotri Mail"
 }));
 
+import { HttpError } from "../api/client";
 import { useCompose } from "./useCompose";
 import type { OutboundFiles } from "../app/compose";
 
@@ -116,13 +117,29 @@ describe("outbound file rule", () => {
     expect(postJSON).toHaveBeenCalledTimes(1);
   });
 
-  it("treats a send queued for safety checks as done, so it can't go twice", async () => {
-    postJSON.mockResolvedValueOnce({ ok: true, queued: true, outboxId: "o1", warning: "safety checks are temporarily unavailable" });
+  it("closes compose for a queued send and says why, so it can't go twice", async () => {
+    postJSON.mockResolvedValueOnce({ ok: true, queued: true, outboxId: "o1", warning: "it can't be delivered right now." });
     const result = compose(undefined, "bob@outside.test", false);
+    expect(result.current.composeOpen).toBe(true);
     await act(() => result.current.sendComposeEmail());
-    expect(result.current.composeNotice).toMatch(/^Queued — safety checks/);
+    expect(postJSON).toHaveBeenCalledTimes(1);
+    expect(result.current.composeOpen).toBe(false);
     expect(result.current.composeError).toBe("");
     expect(result.current.composeSubject).toBe("");
+    render(createElement(ComposeWindow, { compose: result.current, mailboxes: [] }));
+    expect(screen.getByRole("status").textContent).toContain("Queued — it can't be delivered right now.");
+    act(() => screen.getByRole("button", { name: "Dismiss" }).click());
+    expect(result.current.composeQueued).toBe("");
+  });
+
+  it("keeps compose open when nobody can tell whether it went out, in the server's words", async () => {
+    postJSON.mockRejectedValueOnce(new HttpError("503 - x", 503, { ok: false, outboxId: "o1", error: "Mail can't tell whether this message went out." }));
+    const result = compose(undefined, "bob@outside.test", false);
+    await act(() => result.current.sendComposeEmail());
+    expect(result.current.composeOpen).toBe(true);
+    expect(result.current.composeSubject).toBe("files");
+    expect(result.current.composeQueued).toBe("");
+    expect(result.current.composeError).toBe("Send failed: Mail can't tell whether this message went out.");
   });
 
   it("blocks files to everyone during warm-up and says why", async () => {
@@ -134,5 +151,47 @@ describe("outbound file rule", () => {
     const attach = screen.getByRole("button", { name: "Attach", hidden: true });
     expect((attach as HTMLButtonElement).disabled).toBe(true);
     expect(attach.getAttribute("title")).toMatch(/first payment/);
+  });
+
+  for (const encrypt of [false, true]) {
+    it(`refuses a picture in the text like a file, ${encrypt ? "encrypted" : "readable"}`, async () => {
+      session.clientProtected = encrypt;
+      const { result } = renderHook(() => useCompose({ userId: "u1", mailboxes: [], outboundFiles: rule }));
+      act(() => {
+        result.current.openDraftInCompose({ sentTo: "bob@outside.test", subject: "s", body: '<p>hi<img src="data:image/png;base64,AAAA"></p>', attachments: [] });
+        result.current.setComposeEncrypt(encrypt);
+      });
+      await act(() => result.current.sendComposeEmail());
+      expect(postJSON).not.toHaveBeenCalled();
+      expect(sendClientEncryptedMail).not.toHaveBeenCalled();
+      expect(result.current.composeError).toMatch(/outside recipients \(bob@outside.test\)/);
+    });
+  }
+
+  it("doesn't take a pasted or dropped picture during warm-up, but text", async () => {
+    const { result, rerender } = renderHook(({ allowed }) => useCompose({ userId: "u1", mailboxes: [], outboundFiles: { ...rule, allowed } }), { initialProps: { allowed: false } });
+    const host = document.createElement("div");
+    document.body.append(host);
+    act(() => { result.current.openDraftInCompose({ sentTo: "ann@krotri.test", subject: "s", body: "<p>hi</p>", attachments: [] }); result.current.quillEditorRef(host); });
+    await waitFor(() => expect(host.querySelector(".ql-editor")).toBeTruthy(), { timeout: 10_000 });
+    const editor = host.querySelector(".ql-editor")!;
+    const picture = new File(["x"], "a.png", { type: "image/png" });
+    const give = (type: "paste" | "drop", files: File[], html = "") => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(event, type === "paste" ? "clipboardData" : "dataTransfer", { value: { files, getData: (t: string) => (t === "text/html" ? html : "") } });
+      const reached = vi.fn();
+      editor.addEventListener(type, reached, { once: true });
+      act(() => { editor.dispatchEvent(event); });
+      editor.removeEventListener(type, reached);
+      return reached.mock.calls.length > 0;
+    };
+    for (const [type, files, html] of [["paste", [picture], ""], ["drop", [picture], ""], ["paste", [], '<img src="data:image/png,x">']] as const) {
+      expect(give(type, [...files], html), type).toBe(false);
+      expect(result.current.composeError).toMatch(/first payment/);
+    }
+    expect(host.querySelector("img")).toBeNull();
+    rerender({ allowed: true });
+    expect(give("drop", [])).toBe(true);
+    host.remove();
   });
 });

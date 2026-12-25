@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -19,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -33,15 +35,17 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
-// Native Android keyring sign-in (Wave 3, spec §2.3 & §5; hosted multi-tenant only).
+// Native keyring sign-in on Android (Wave 3, spec §2.3 & §5) and on iPhone and iPad (KyIdentity
+// ios-keyring-signin-design, section 5); hosted multi-tenant only.
 //
 // Flow:
 //  1. POST /api/auth/native/oidc/start validates keyring_pk + S256 code_challenge, stores
 //     NOTHING, and returns {authorize_url, state}, where state is the flow sealed under a
 //     replica-shared key (nativeFlowToken: nonce, challenge, SHA-256(keyring_pk), issued-at,
 //     expiry <= 18 min; bound to the callback URI, issuer and client).
-//  2. Android signs in at KyIdentity via Custom Tabs and receives the verified https://
-//     App Link at /auth/android/callback (this server's own GET is the fail-closed fallback).
+//  2. The app signs in at KyIdentity in a browser sheet. The system hands the https:// callback
+//     (/auth/android/callback, /auth/ios/callback) only to an app this host names; this
+//     server's own GET is the fail-closed fallback.
 //  3. POST /api/auth/native/oidc/exchange opens the sealed state, verifies PKCE S256 and
 //     SHA-256(keyring_pk), exchanges the code at KyIdentity (which checks the nonce), records
 //     the state as spent (single use, only after that redemption), enforces directory/org/logout
@@ -54,6 +58,7 @@ import (
 
 const (
 	nativeCallbackPath     = "/auth/android/callback"
+	appleCallbackPath      = "/auth/ios/callback"
 	nativeSetupTokenPrefix = "kyp_setup_"
 	nativeSetupTokenTTL    = 5 * time.Minute
 
@@ -177,7 +182,19 @@ func (s *Server) nativeFlowStore() *state.Store {
 	return s.globalStore
 }
 
-func (s *Server) nativeRedirectURI() string {
+// nativePlatform reads the platform a sign-in request names; the first Android releases name none.
+func nativePlatform(v string) (string, bool) {
+	switch v {
+	case "", "android":
+		return "android", true
+	case "ios":
+		return "ios", true
+	}
+	return "", false
+}
+
+// nativeRedirectURI is the callback of a platform from nativePlatform. It never comes from the app.
+func (s *Server) nativeRedirectURI(platform string) string {
 	base := strings.TrimRight(strings.TrimSpace(s.serverBaseURL), "/")
 	if base == "" {
 		return ""
@@ -185,6 +202,9 @@ func (s *Server) nativeRedirectURI() string {
 	u, err := url.Parse(base)
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
 		return ""
+	}
+	if platform == "ios" {
+		return base + appleCallbackPath
 	}
 	return base + nativeCallbackPath
 }
@@ -255,11 +275,30 @@ func writeRetryAfterRateLimit(w http.ResponseWriter, wait time.Duration) {
 }
 
 // nativeAppLinksReady reports whether hosted multi-tenant mode has a structurally
-// valid KY_ANDROID_ASSETLINKS_JSON configured. Native OIDC routes stay disabled (404)
+// valid KY_ANDROID_ASSETLINKS_JSON configured. Android sign-in stays disabled (404)
 // until verified App Links are published so an unapproved Android app cannot claim
 // the callback redirect.
 func (s *Server) nativeAppLinksReady() bool {
 	return s.multiTenant() && config.IsValidAndroidAssetLinks(s.androidAssetLinks)
+}
+
+// appleAppReady reports the same for iPhones: KY_APPLE_APP_ID names the app that may receive
+// this host's callback.
+func (s *Server) appleAppReady() bool {
+	return s.multiTenant() && s.appleAppSite != ""
+}
+
+// nativeSignInReady is for what both platforms use after sign-in. Neither setting switches the
+// other platform's sign-in on: see nativePlatformReady.
+func (s *Server) nativeSignInReady() bool {
+	return s.nativeAppLinksReady() || s.appleAppReady()
+}
+
+func (s *Server) nativePlatformReady(platform string) bool {
+	if platform == "ios" {
+		return s.appleAppReady()
+	}
+	return s.nativeAppLinksReady()
 }
 
 func (s *Server) handleAssetLinks(w http.ResponseWriter, r *http.Request) {
@@ -274,9 +313,9 @@ func (s *Server) handleAssetLinks(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleAppleAppSiteAssociation tells iOS which app may receive this host's sign-in
-// callback. It switches nothing else on: native sign-in still needs Android's file.
+// callback.
 func (s *Server) handleAppleAppSiteAssociation(w http.ResponseWriter, r *http.Request) {
-	if !s.multiTenant() || s.appleAppSite == "" {
+	if !s.appleAppReady() {
 		http.NotFound(w, r)
 		return
 	}
@@ -286,14 +325,20 @@ func (s *Server) handleAppleAppSiteAssociation(w http.ResponseWriter, r *http.Re
 	_, _ = w.Write([]byte(s.appleAppSite))
 }
 
-// handleNativeAndroidCallback is the fail-closed fallback when Android App Link
-// verification did not intercept https://<host>/auth/android/callback. Hosted only
-// with valid Asset Links; runs purely in memory so it still clears #kh= during a DB outage.
-func (s *Server) handleNativeAndroidCallback(w http.ResponseWriter, r *http.Request) {
-	if !s.nativeAppLinksReady() {
-		http.NotFound(w, r)
-		return
+// handleNativeCallback is the fail-closed fallback when the phone did not hand the platform's
+// callback to the app. Only while that platform's sign-in is on; runs purely in memory so it
+// still clears #kh= during a DB outage.
+func (s *Server) handleNativeCallback(platform string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.nativePlatformReady(platform) {
+			http.NotFound(w, r)
+			return
+		}
+		serveNativeCallback(w)
 	}
+}
+
+func serveNativeCallback(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -306,7 +351,7 @@ func (s *Server) handleNativeAndroidCallback(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
-	if !s.nativeAppLinksReady() {
+	if !s.nativeSignInReady() {
 		http.NotFound(w, r)
 		return
 	}
@@ -322,6 +367,7 @@ func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var req struct {
+		Platform            string `json:"platform,omitempty"`
 		KeyringPK           string `json:"keyring_pk"`
 		CodeChallenge       string `json:"code_challenge"`
 		CodeChallengeMethod string `json:"code_challenge_method"`
@@ -330,7 +376,12 @@ func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
 		writeNativeError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	if keyringhandoff.ValidatePublicKey(req.KeyringPK) != nil ||
+	platform, ok := nativePlatform(req.Platform)
+	if ok && !s.nativePlatformReady(platform) {
+		http.NotFound(w, r)
+		return
+	}
+	if !ok || keyringhandoff.ValidatePublicKey(req.KeyringPK) != nil ||
 		req.CodeChallengeMethod != "S256" ||
 		!validPKCEChallenge(req.CodeChallenge) {
 		writeNativeError(w, http.StatusBadRequest, "invalid_request")
@@ -341,7 +392,7 @@ func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
 		writeNativeError(w, http.StatusServiceUnavailable, "sso_unavailable")
 		return
 	}
-	redirectURI := s.nativeRedirectURI()
+	redirectURI := s.nativeRedirectURI(platform)
 	if redirectURI == "" {
 		writeNativeError(w, http.StatusServiceUnavailable, "sso_unavailable")
 		return
@@ -397,7 +448,7 @@ func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request) {
-	if !s.nativeAppLinksReady() {
+	if !s.nativeSignInReady() {
 		http.NotFound(w, r)
 		return
 	}
@@ -413,6 +464,7 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		}
 	}
 	var req struct {
+		Platform     string `json:"platform,omitempty"`
 		Code         string `json:"code"`
 		State        string `json:"state"`
 		CodeVerifier string `json:"code_verifier"`
@@ -424,11 +476,16 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		writeNativeError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
+	platform, ok := nativePlatform(req.Platform)
+	if ok && !s.nativePlatformReady(platform) {
+		http.NotFound(w, r)
+		return
+	}
 	req.Code = strings.TrimSpace(req.Code)
 	req.State = strings.TrimSpace(req.State)
 	req.DeviceName = strings.TrimSpace(req.DeviceName)
 	req.AppVersion = strings.TrimSpace(req.AppVersion)
-	if req.Code == "" || len(req.Code) > 2048 ||
+	if !ok || req.Code == "" || len(req.Code) > 2048 ||
 		len(req.State) < 64 || len(req.State) > maxNativeStateLen ||
 		!validPKCEVerifier(req.CodeVerifier) ||
 		keyringhandoff.ValidatePublicKey(req.KeyringPK) != nil ||
@@ -453,7 +510,7 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		writeUnavailable(w)
 		return
 	}
-	redirectURI := s.nativeRedirectURI()
+	redirectURI := s.nativeRedirectURI(platform)
 	aead := s.nativeFlowAEAD()
 	if redirectURI == "" || aead == nil {
 		writeNativeError(w, http.StatusServiceUnavailable, "sso_unavailable")
@@ -520,9 +577,17 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	signedIn := ""
+	defer func() { // after the directory is released: the later defer runs first
+		if signedIn != "" {
+			s.rememberIdentityName(signedIn, claims.Name, claims.IssuedAt)
+		}
+	}()
 	// Hold the directory lock across directory fence, user resolution, logout fence, and
-	// credential minting so offboarding or logout lands wholly before or wholly after.
-	releaseDir, err := s.ssoLifecycle.LockDirectory()
+	// credential minting so offboarding or logout lands wholly before or wholly after. Shared, as
+	// in the browser callback: hosted servers alone come here, where resolveSSOUser creates no
+	// account, and the phone and its session are neither authority nor users.
+	held, releaseDir, err := s.ssoLifecycle.LockDirectorySharedContext(r.Context())
 	if err != nil {
 		s.logger.Error("native SSO lifecycle lock failed", "error", err.Error())
 		writeUnavailable(w)
@@ -632,14 +697,14 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 	// between the two writes, mintNativeSetupSession fails its atomic SSOEpoch/revocation
 	// fence check and we remove the device before returning 403 session_revoked; if one
 	// lands after mintNativeSetupSession, the device is already visible to its sweep.
+	transport, _ := normalizeNativeTransport("", platform) // only a named transport can fail
 	dev := state.NativeDevice{
 		DeviceID:      deviceID,
-		Platform:      "android",
+		Platform:      platform,
 		DeviceName:    req.DeviceName,
 		AppVersion:    req.AppVersion,
-		UserAgent:     r.UserAgent(),
 		UserID:        user.ID,
-		Transport:     "fcm",
+		Transport:     transport,
 		SecretHash:    secretHash,
 		SSOIssuer:     claims.Issuer,
 		SSOClientID:   settings.ClientID,
@@ -656,7 +721,18 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 	if present && delivered {
 		dev.BookOrg = org
 	}
-	if err := s.persistNativeSSODevice(r.Context(), user.ID, dev, mintNow); err != nil {
+	lockLost := func() bool {
+		if held.Err() == nil {
+			return false
+		}
+		s.logger.Error("native SSO lifecycle lock lost", "error", context.Cause(held).Error())
+		writeUnavailable(w)
+		return true
+	}
+	if lockLost() {
+		return
+	}
+	if err := s.persistNativeSSODevice(held, user.ID, dev, mintNow); err != nil {
 		if errors.Is(err, state.ErrRegistrationLimit) {
 			writeNativeError(w, http.StatusConflict, "device_limit_reached")
 			return
@@ -700,7 +776,11 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		KeyringBindingAt:      mintNow,
 		KeyringDelivered:      present && delivered,
 	}
-	if err := s.mintNativeSetupSession(r.Context(), setupToken, setupSess); err != nil {
+	if lockLost() {
+		s.removeNativeSSODevice(r.Context(), user.ID, deviceID)
+		return
+	}
+	if err := s.mintNativeSetupSession(held, setupToken, setupSess); err != nil {
 		s.removeNativeSSODevice(r.Context(), user.ID, deviceID)
 		if errors.Is(err, state.ErrSessionFenced) {
 			writeNativeError(w, http.StatusForbidden, "session_revoked")
@@ -739,6 +819,7 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	signedIn = user.ID
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deviceId":            deviceID,
 		"subscriberId":        subscriberID,
@@ -748,8 +829,10 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		"userId":              user.ID,
 		"orgId":               org,
 		"handoffExpected":     present,
-		"expiresAt":           time.Unix(dev.ExpiresAt, 0).UTC().Format(time.RFC3339),
-		"hardExpiresAt":       time.Unix(dev.HardExpiresAt, 0).UTC().Format(time.RFC3339),
+		// KyIdentity's own verdict, so an app whose callback lost the key can tell.
+		"keyringDelivered": present && delivered,
+		"expiresAt":        time.Unix(dev.ExpiresAt, 0).UTC().Format(time.RFC3339),
+		"hardExpiresAt":    time.Unix(dev.HardExpiresAt, 0).UTC().Format(time.RFC3339),
 	})
 }
 
@@ -780,21 +863,43 @@ func (s *Server) persistNativeSSODevice(ctx context.Context, userID string, dev 
 	if err != nil {
 		return err
 	}
-	pruned, err := store.PruneExpiredNativeSSODevicesForSlot(now)
-	if err != nil {
+	if err := s.freeNativeDeviceSlot(ctx, store, userID, dev.DeviceID, now); err != nil {
 		return err
 	}
 	if err := store.AddNativeSignInDevice(dev); err != nil {
 		return err
 	}
 	s.userMu.Lock()
-	for _, id := range pruned {
-		delete(s.deviceIndex, id)
-	}
 	if !dbbackend.Postgres() {
 		s.deviceIndex[dev.DeviceID] = userID
 	}
 	s.userMu.Unlock()
+	return nil
+}
+
+// freeNativeDeviceSlot makes room for the device newID on an account at its limit: the sign-ins
+// that expired longest ago go. Each is recorded first, so that its phone still hears that it has
+// to sign in again and a later logout of its sign-in still finds it. If that fails, none goes.
+func (s *Server) freeNativeDeviceSlot(ctx context.Context, store *state.Store, userID, newID string, now time.Time) error {
+	devices, err := store.ListNativeDevicesStrict()
+	if err != nil || slices.ContainsFunc(devices, func(dev state.NativeDevice) bool { return dev.DeviceID == newID }) {
+		return err
+	}
+	expired := state.ExpiredNativeSignInsForSlot(devices, now)
+	for i := range expired {
+		expired[i].UserID = cmp.Or(expired[i].UserID, userID)
+	}
+	if err := s.recordEndedNativeDevice(ctx, true, expired...); err != nil {
+		return err
+	}
+	for _, dev := range expired {
+		if _, err := s.removeRevokedNativeDevice(ctx, store, dev); err != nil {
+			return err
+		}
+		s.userMu.Lock()
+		delete(s.deviceIndex, dev.DeviceID)
+		s.userMu.Unlock()
+	}
 	return nil
 }
 
@@ -829,7 +934,7 @@ func (s *Server) withNativeSetupAuth(nativeHandler, cookieHandler http.HandlerFu
 			return
 		}
 		tok := strings.TrimSpace(authHeader[7:])
-		if !s.nativeAppLinksReady() || !strings.HasPrefix(tok, nativeSetupTokenPrefix) {
+		if !s.nativeSignInReady() || !strings.HasPrefix(tok, nativeSetupTokenPrefix) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -983,6 +1088,8 @@ func (s *Server) recordEndedNativeDevice(ctx context.Context, signInAgain bool, 
 			SecretHash:  dev.SecretHash,
 			RowLive:     true,
 			SignInAgain: signInAgain,
+			SSOSID:      dev.SSOSID,
+			SSOIssuedAt: dev.SSOIssuedAt,
 		})
 	}
 	if len(recs) == 0 {
@@ -993,6 +1100,19 @@ func (s *Server) recordEndedNativeDevice(ctx context.Context, signInAgain bool, 
 		return errors.New("global state store unavailable")
 	}
 	return flowStore.RecordRevokedNativeDevices(ctx, recs, time.Now().UTC())
+}
+
+// restartEndedNativeDevices keeps what phones whose sign-in had only ended are told for another
+// 100 days, because their person lost their access now (state.RestartEndedNativeDevices).
+func (s *Server) restartEndedNativeDevices(ctx context.Context, userID string) error {
+	store := s.nativeFlowStore()
+	if store == nil {
+		return errors.New("keep the record of ended native devices: global state store unavailable")
+	}
+	if err := store.RestartEndedNativeDevices(ctx, userID, time.Now()); err != nil {
+		return fmt.Errorf("keep the record of ended native devices: %w", err)
+	}
+	return nil
 }
 
 // writeRemovalNotRecorded answers a removal whose reason could not be stored: nothing was

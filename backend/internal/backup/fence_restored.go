@@ -45,8 +45,8 @@ var restoredTables = map[string]struct{ fenced, kept []string }{
 			"ses_pauses", "ses_pending", "ses_suppressions", "snoozes", "sorter_corrections", "sorter_predictions", "spam_report_cancel_fences", "spam_report_intents"},
 	},
 	mailbox.Kind: {
-		fenced: []string{"outbox_deliveries", "reference_generation"},
-		kept: []string{"bodies", "body_orphans", "body_tombstones", "changes", "folders", "identity", "import_verdicts", "imported", "incoming_replacements",
+		fenced: []string{"body_orphans", "body_tombstones", "outbox_deliveries", "reference_generation"},
+		kept: []string{"bodies", "changes", "folders", "identity", "import_verdicts", "imported", "incoming_replacements",
 			"labels", "message_junk_fences", "message_junk_links", "messages", "namespace", "outbox", "outbox_feedback", "outbox_independent", "receipts", "shared_reads", "usage"},
 	},
 	ingress.Kind: {
@@ -63,13 +63,13 @@ var restoredTables = map[string]struct{ fenced, kept []string }{
 	tenancy.Kind: {
 		fenced: []string{"foreign_orgs", "import_leases", "mailbox_members", "mailbox_report_grants", "org_poll", "org_purges", "org_storage", "orgs",
 			"receiving_gateways", "restore_reads", "send_domains"},
-		kept: []string{"address_tombstones", "masked_creations", "org_purge_members", "purged_mailboxes", "retired_bindings", "sender_blocks", "sender_evidence",
+		kept: []string{"address_tombstones", "key_lookups", "masked_creations", "org_purge_members", "purged_mailboxes", "retired_bindings", "sender_blocks", "sender_evidence",
 			"shared_junk_moves", "subject_orgs", "user_orgs"},
 	},
 	volumes.Kind: {fenced: []string{"accounts", "documents"}, kept: []string{"doc_keys"}},
 	// Cloudflare receiving is single mode only: a hosted cell has no such store.
 	"cloudflare": {kept: []string{"blocks", "ledger", "revisions", "status", "tables"}},
-	"catalog":    {fenced: []string{"devices", "devices_unlisted"}, kept: []string{"stores"}},
+	"catalog":    {fenced: []string{"devices", "devices_unlisted"}, kept: []string{"commit_marks", "stores"}},
 	"receipt":    {kept: []string{"receipt_signers", "receipt_target", "receipt_verify_keys"}},
 }
 
@@ -82,8 +82,10 @@ var restoredDocuments = map[string]bool{
 	"config.yaml": false, "contact-photos": false, "contacts.json": false, "groups.json": false, "incoming-encryption.json": false,
 	"kycalendar-deferred.json": false, "kycalendar-e2ee.json": false, "kycalendar-flags.json": false, "kycalendar-invitations.json": false,
 	"mail-defaults.json": false, "mailcache.json": false, "mfa-clear-all.done": false, "mfa-clear-all.progress": false,
+	// An open recovery run ends with the restore, which it names; its numbers count for the next.
+	"native-recovery-run.json": false, "native-recovery-progress.json": false, "native-recovery-part-*.json": false,
 	"native-domain.json": false, "native-domains.json": false, "native-mailbox.json": false, "native-provisioning.json": false, "native-relay.json": false,
-	"pgp-discovery-suppressions.json": false, "pgp-discovery.json": false, "pickup": false, "rules.json": false, "sealed-backlog-*.json": false, "send_as_aliases.json": false,
+	"pgp-discovery-suppressions.json": false, "pgp-discovery.json": false, "pickup": false, "rules.json": false, "sealed-backlog-*.json": false, "stored-copies-*.json": false, "send_as_aliases.json": false,
 	"sso-lifecycle.json": false, "sso.json": false, "tuning.md": false, "wkd-domains.json": false,
 }
 
@@ -91,9 +93,11 @@ var restoredDocuments = map[string]bool{
 var documentID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 // knownDocument reports whether the document's path is listed: by its own name or a directory
-// of records. A name with an ID is only the document's own, in one person's directory.
+// of records. A name with an ID is only the document's own, in one person's directory or, for a
+// part of a recovery run, at the top.
 func knownDocument(path string) bool {
 	parts := strings.Split(path, "/")
+	personal := len(parts) == 3 && parts[0] == "users"
 	for name := range restoredDocuments {
 		before, after, hasID := strings.Cut(name, "*")
 		if !hasID {
@@ -104,7 +108,7 @@ func knownDocument(path string) bool {
 		}
 		id, starts := strings.CutPrefix(parts[len(parts)-1], before)
 		id, ends := strings.CutSuffix(id, after)
-		if starts && ends && documentID.MatchString(id) && len(parts) == 3 && parts[0] == "users" {
+		if starts && ends && documentID.MatchString(id) && (personal && before != "native-recovery-part-" || len(parts) == 1 && before == "native-recovery-part-") {
 			return true
 		}
 	}
@@ -129,8 +133,9 @@ type RestoreReport struct {
 		ScheduledReturned    int `json:"scheduledReturned"`    // goes back to Drafts
 		ScheduledInterrupted int `json:"scheduledInterrupted"` // being sent when the backup was taken
 	} `json:"sending"`
-	// MissingBodies counts, per mailbox, messages whose body the bucket no longer holds.
-	MissingBodies map[string]int `json:"missingBodies"`
+	// MissingBodies counts, per mailbox and altogether, messages whose body the bucket no longer holds.
+	MissingBodies      map[string]int `json:"missingBodies"`
+	MissingBodiesTotal int            `json:"missingBodiesTotal"`
 	// BodiesNotChecked is mailboxes whose organisation a first run has already forgotten.
 	BodiesNotChecked int `json:"bodiesNotChecked"`
 	// MissingKeys is organisations with documents and no key: mostly a finished purge. A key
@@ -367,6 +372,7 @@ func (r *RestoredDatabase) inspectStores(ctx context.Context, report *RestoreRep
 			return nil
 		case missing != 0:
 			report.MissingBodies[id] = missing
+			report.MissingBodiesTotal += missing
 		}
 		return err
 	})
@@ -555,21 +561,11 @@ var restoredProbes = map[string][]struct {
 // RestoredLeft names what is still valid from before a restore's qualification at
 // createdAt, read from the data itself: a marker alone does not prove that the fences ran.
 func RestoredLeft(ctx context.Context, createdAt time.Time) ([]string, error) {
-	all, err := dbbackend.Stores(ctx)
-	if err != nil {
-		return nil, err
-	}
-	r := &RestoredDatabase{}
-	for _, s := range all {
-		if !s.Pending() {
-			r.stores = append(r.stores, s)
-		}
-	}
 	args := map[string][]any{"": nil, "text": {createdAt.UTC().Format(time.RFC3339)}, "s": {createdAt.Unix()}, "ms": {createdAt.UnixMilli()}}
 	left := []string{}
 	for _, kind := range slices.Sorted(maps.Keys(restoredProbes)) {
 		counts := make([]int, len(restoredProbes[kind]))
-		if err := r.each(kind, func(_ dbbackend.Store, db *sql.DB) error {
+		if err := dbbackend.EachStore(ctx, kind, func(_ dbbackend.Store, db *sql.Tx) error {
 			for i, p := range restoredProbes[kind] {
 				var n int
 				if err := db.QueryRowContext(ctx, p.query, args[p.unit]...).Scan(&n); err != nil {

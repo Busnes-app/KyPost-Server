@@ -63,6 +63,9 @@ type User struct {
 	CreatedAt          string           `json:"createdAt"`
 	UpdatedAt          string           `json:"updatedAt"`
 	DeactivatedAt      string           `json:"deactivatedAt,omitempty"`
+	// DirectoryDeleted: the directory deleted the person's account, so the deactivation is not
+	// one they come back from. A shared mailbox they own passes to a member. Private.
+	DirectoryDeleted bool `json:"directoryDeleted,omitempty"`
 	// Paused is set while the directory has this app turned off for the person's
 	// organisation or for everyone. The person is refused everywhere, but nothing they hold
 	// ends and their addresses stay. Only the directory sets and lifts it; a deactivation
@@ -864,6 +867,9 @@ func WithMailboxOwners(ctx context.Context, owners map[string]User) context.Cont
 	return context.WithValue(ctx, mailboxOwnersKey{}, owners)
 }
 
+// ConfigDir is the directory this account authority is in.
+func (s *Store) ConfigDir() string { return filepath.Dir(s.path) }
+
 // MailboxOwner is the owner WithMailboxOwners carried for mailboxID.
 func MailboxOwner(ctx context.Context, mailboxID string) (User, bool) {
 	owners, _ := ctx.Value(mailboxOwnersKey{}).(map[string]User)
@@ -1138,9 +1144,7 @@ func (s *Store) writeFileUnlocked(f usersFile) error {
 	return nil
 }
 
-// FirstAdmin returns the earliest-created active admin. Used by the legacy
-// single-user migration to decide which user inherits the global data, and
-// by the pre-login setup hint.
+// FirstAdmin returns the earliest-created active admin (FirstAdminFrom).
 func (s *Store) FirstAdmin() (User, error) {
 	all, err := s.List()
 	if err != nil {
@@ -1154,18 +1158,29 @@ func (s *Store) FirstAdmin() (User, error) {
 }
 
 // FirstAdminFrom returns the earliest-created active admin in all, or a
-// zero-value User if there is none.
+// zero-value User if there is none. Of two from the same second it is the first by
+// username, as in List, so the order of all does not matter.
 func FirstAdminFrom(all []User) User {
 	var best User
 	for _, u := range all {
 		if u.Role != RoleAdmin || !u.Active {
 			continue
 		}
-		if best.ID == "" || u.CreatedAt < best.CreatedAt {
+		if best.ID == "" || u.CreatedAt < best.CreatedAt || u.CreatedAt == best.CreatedAt && NormalizeUsername(u.Username) < NormalizeUsername(best.Username) {
 			best = u
 		}
 	}
 	return best
+}
+
+// LegacyHeir is the account that inherits the install's own single-user files on a start
+// (app.migrateLegacySingleUserData): the first administrator, unless they have a native
+// mailbox. A zero-value User when nobody does. A restore asks it too, so it is one rule.
+func LegacyHeir(all []User) User {
+	if u := FirstAdminFrom(all); u.NativeMailboxIssuer == "" && u.NativeMailboxSource == "" {
+		return u
+	}
+	return User{}
 }
 
 // List returns every user (including deactivated ones), sorted by username. The
@@ -1960,7 +1975,15 @@ func guardNotLastActiveAdmin(all []User, target User) error {
 func (s *Store) Reactivate(id string) (User, error) {
 	return s.mutate(id, func(u *User) error {
 		u.Active = true
-		u.DeactivatedAt = ""
+		u.DeactivatedAt, u.DirectoryDeleted = "", false
+		return nil
+	})
+}
+
+// SetDirectoryDeleted sets User.DirectoryDeleted on a deactivated account.
+func (s *Store) SetDirectoryDeleted(id string) (User, error) {
+	return s.mutate(id, func(u *User) error {
+		u.DirectoryDeleted = !u.Active
 		return nil
 	})
 }

@@ -421,12 +421,23 @@ func (s *Server) verifyLogin(w http.ResponseWriter, r *http.Request, accountLock
 	// whose own cost differs between a hit and a miss.
 	credentialStart := time.Now()
 	u, err := s.users.GetByUsername(username)
+	if err != nil && !errors.Is(err, users.ErrNotFound) {
+		// Nobody looked at the password: no strike, and the same answer for every name.
+		accountLockout.cancelAttempt(strike)
+		releaseIPStrike()
+		writeTryLater(w)
+		return users.User{}, false
+	}
+	var restoreErr error
+	if err == nil {
+		restoreErr = s.requireAccountRestoreReleased(u)
+	}
 	if err == nil && u.NeedsPasswordReset() {
 		s.logger.Warn("sign-in refused: legacy password hash, admin password reset required", "user_id", u.ID)
 	}
 	// A legacy account fails exactly like an unknown one, so this public
 	// endpoint is no oracle for which accounts await a reset.
-	if err != nil || !u.Active || !u.UsesDerivedAuth() || s.requireAccountRestoreReleased(u) != nil || admit != nil && !admit(u) {
+	if err != nil || !u.Active || !u.UsesDerivedAuth() || errors.Is(restoreErr, sso.ErrNativeRestoreHold) || admit != nil && !admit(u) {
 		// Do the same derivation work a real check would, so neither timing nor
 		// slot contention reveals whether the username exists (or is inactive).
 		if _, err := s.chargeLoginKDF(r.Context(), &budget, func(ctx context.Context) bool {
@@ -482,6 +493,10 @@ func (s *Server) verifyLogin(w http.ResponseWriter, r *http.Request, accountLock
 	// Refund only this attempt's strike: clearing the address's budget let one
 	// valid account reset failures spent guessing other accounts' passwords.
 	releaseIPStrike()
+	if restoreErr != nil { // said only to whoever knows the password
+		writeTryLater(w)
+		return users.User{}, false
+	}
 
 	// Transparently upgrade a hash written at an older, cheaper Argon2id cost.
 	// Best-effort: a failure keeps the old hash and retries next sign-in.
@@ -828,8 +843,12 @@ func (s *Server) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
-	ch, ok := s.mfaChallenges.Get(strings.TrimSpace(req.ChallengeID))
-	if !ok {
+	ch, err := s.mfaChallenges.Get(strings.TrimSpace(req.ChallengeID))
+	if errors.Is(err, mfa.ErrUnavailable) {
+		writeTryLater(w)
+		return
+	}
+	if err != nil {
 		http.Error(w, "invalid or expired challenge", http.StatusUnauthorized)
 		return
 	}
@@ -879,6 +898,11 @@ func (s *Server) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
 	// same still-valid code cannot both win (closes the TOCTOU window a
 	// separate Get + later RecordTOTPStep would leave open).
 	if err := s.mfaChallenges.ConsumeTOTPStep(ch.ID, step); err != nil {
+		if errors.Is(err, mfa.ErrUnavailable) {
+			s.mfaLockout.cancelAttempt(strike)
+			writeTryLater(w)
+			return
+		}
 		if errors.Is(err, mfa.ErrChallengeAlreadyUsed) {
 			http.Error(w, "challenge already used", http.StatusUnauthorized)
 			return
@@ -899,6 +923,11 @@ func (s *Server) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
 	// clearing it.
 	if _, err := s.users.SetLastUsedTOTPStep(u.ID, step); err != nil {
 		s.mfaChallenges.Delete(ch.ID)
+		if !errors.Is(err, users.ErrTOTPStepNotNewer) && !errors.Is(err, users.ErrNotFound) {
+			s.mfaLockout.cancelAttempt(strike) // the account could not be written: the code was right
+			writeTryLater(w)
+			return
+		}
 		http.Error(w, "invalid code", http.StatusUnauthorized)
 		return
 	}
@@ -923,8 +952,12 @@ func (s *Server) handleMFARecoveryCode(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
-	ch, ok := s.mfaChallenges.Get(strings.TrimSpace(req.ChallengeID))
-	if !ok {
+	ch, err := s.mfaChallenges.Get(strings.TrimSpace(req.ChallengeID))
+	if errors.Is(err, mfa.ErrUnavailable) {
+		writeTryLater(w)
+		return
+	}
+	if err != nil {
 		http.Error(w, "invalid or expired challenge", http.StatusUnauthorized)
 		return
 	}
@@ -1147,6 +1180,13 @@ func (s *Server) revokeUsersSessions(ctx context.Context, userIDs []string, keep
 	return nil
 }
 
+// mayExportWhilePaused reports whether the export-only sign-in would be let in for sess's
+// account (resolveSSOUser), which currentUser has just refused as paused.
+func (s *Server) mayExportWhilePaused(ctx context.Context, sess Session) bool {
+	u, err := s.users.Get(sess.UserID)
+	return err == nil && !u.Paused && s.orgExportable(ctx, u.OrgID) == nil
+}
+
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	var detail meDetail
 	ac, ok, err := s.currentUser(r.WithContext(withMeDetail(r.Context(), &detail)))
@@ -1156,6 +1196,9 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		if token := currentSessionToken(r); token != "" {
 			if sess, _, live := s.sessionOf(r); live {
 				answer["userId"], answer["sessionMark"] = sess.UserID, sessionMark(token)
+				if s.mayExportWhilePaused(r.Context(), sess) {
+					answer["export"] = true
+				}
 			}
 		}
 		writeJSON(w, http.StatusForbidden, answer)
@@ -1209,19 +1252,8 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	if s.orgBlockRoutesEnabled() && !ac.ExportOnly && ac.SSOSession && ac.OrgID != s.staffOrg && u.NativeMailboxSource != "" {
 		me["orgSenderBlocks"] = true
 	}
-	// Native mail only: external IMAP/SMTP accounts are outside the policy.
-	if scan, err := config.OutboundScanning(); err == nil && scan.Enabled && u.NativeMailboxSource != "" {
-		var local []string
-		var warmup bool
-		var fpErr error
-		if meSnap != nil && meSnap.hasFilePolicy {
-			local, warmup, fpErr = meSnap.localDomains, meSnap.outboundWarmup, meSnap.filePolicyErr
-		} else {
-			local, warmup, fpErr = sso.FilePolicy(s.nativeDomains)
-		}
-		if fpErr == nil {
-			me["outboundFiles"] = map[string]any{"localDomains": local, "allowed": !warmup}
-		}
+	if files, ok := s.outboundFiles(r.Context(), u, meSnap); ok {
+		me["outboundFiles"] = files
 	}
 	writeJSON(w, http.StatusOK, me)
 }
@@ -1288,6 +1320,9 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	u, err := s.users.Get(ac.UserID)
 	if err != nil {
 		http.Error(w, "user unavailable", http.StatusInternalServerError)
+		return
+	}
+	if s.refuseWhileHeld(w, u.SSOSub != "") {
 		return
 	}
 
@@ -1732,13 +1767,17 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 		}
 	}
 
+	// Only a missing account ends its sessions. One that can't be read now says nothing.
+	if uErr != nil && !errors.Is(uErr, users.ErrNotFound) {
+		return AuthContext{}, false, uErr
+	}
 	// An SSO session lives only as long as the link and the trust settings it
 	// was minted under.
 	ssoStale := sess.SSO.Subject != "" && (u.SSOSub != sess.SSO.Subject || sess.SSOEpoch != epoch)
 	// Only a definite refusal ends the session (accountStanding); a temporary
 	// one is 503, and the session stays.
 	temporary, standing := s.accountStanding(u, sess.SSO.Subject != "", orgErr, restoreErr)
-	// A pause (errPaused) is definite too, but it ends nothing.
+	// A pause (errPaused; an organisation on hold too) is definite, but it ends nothing.
 	over := uErr != nil || ssoStale || standing != nil && !temporary && !errors.Is(standing, errPaused)
 	// A session from before a role change or deactivation is over, deleted or not,
 	// whatever is temporarily unknown.

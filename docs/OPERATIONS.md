@@ -107,8 +107,11 @@ refuses a start without it in most cases, not in all.
    it says it has fenced. A server of this version or a newer one that starts
    meanwhile waits for it to end and sends nothing; an older one does not wait.
 4. Start KyPost with `KYPOST_NATIVE_RESTORE_RELEASE=true`. Native mail is held.
-   Follow [the release](NATIVE_RESTORE_RELEASE.md) as a staff administrator:
-   challenge, evidence, repair, release. It is refused until KyIdentity has
+   Until the release nothing is deleted from storage: organisations deleted and people
+   erased since the backup are only written down, and their data goes right after it. The
+   content of deleted messages stays 15 days more, counted from the restore.
+   Follow [the release of a hosted cell](RESTORE.md#releasing-a-hosted-cell-or-more-than-256-people)
+   as a staff administrator: challenge, resync, parts, repair, release. It is refused until KyIdentity has
    answered since the restore. Afterwards stop KyPost, remove the variable, run
    `kypost-server accept-replica-config` (it is a setting every replica must
    share) and start again.
@@ -142,7 +145,8 @@ The report (IDs, counts and public keys; no address, subject or secret):
   [candidates to confirm](#access-that-the-report-lists), not a list to add back.
 - `changesMissingSince`: everything up to this time was restored; changes after it are
   missing or may be. Empty if KyPost never set its mark in this database.
-- `missingBodies`: messages per mailbox whose content the bucket no longer holds.
+- `missingBodies`: messages per mailbox whose content the bucket no longer holds, and
+  `missingBodiesTotal`, their number altogether.
 - `dkim`: the DNS records the restored signing keys need. `receiptKeys`: the
   receipt signing keys and their restored state.
 - `notCovered`: read it every time. Above all, a single message deleted for good
@@ -164,6 +168,14 @@ an entry is added again, nobody has that access. For each one:
   changes shows no `receiving gateway revoke` or `retire` for it since then. KyPost logs
   these commands only in the output of the command itself. If anything is unclear, make a
   new key on the host with `receiving gateway keygen` and add that one.
+- **Confirm the shared mailboxes before the release** (step 4 above). A mailbox passes to
+  a member when its owner is deleted, and only people on the confirmed list can take it.
+  A mailbox whose owner was only deleted stays with them until the list is saved.
+  While native mail is held, the erasure of an owner waits for that list, and the log
+  names the mailbox: `its members are not confirmed since the restore`. Save the list, or
+  an empty one if nobody else has access. After the release a mailbox without a list
+  counts as one without members and is erased with its owner.
+  The mailboxes that are due to pass on do so at the release.
 - **Anything that nobody confirms stays out.** Note who confirmed what, and when.
 
 `scripts/test-pgbackrest-restore.sh` proves the whole path, from a real pgBackRest
@@ -230,7 +242,8 @@ protection: it stops one of the two, and that can be the live one. If it happene
 2. If the live cell runs, leave it running. If it refuses to start, its mark is only
    behind the copy's. It still has to be fenced: treat it as a restore and run the command.
 3. Look for messages whose content is missing or damaged. For each affected object, bring
-   back the version from before the copy started (the bucket keeps old versions for 35 days).
+   back the version from before the copy started ([how long the bucket
+   keeps old versions](#how-long-the-bucket-keeps-hidden-files)).
 
 A new database whose very first start is interrupted within its first moments is
 refused as well: it has one store and no mark. `fence-restored-database` cannot help,
@@ -246,8 +259,24 @@ a write that storage carries out late cannot put an older mark in its place. Aft
 one, KyPost deletes the lower ones. The name is random, is made with the first mark and stays
 in the database (`restore_id` in the state store's `meta`), so a restored database still finds
 its marks. The objects are outside `cells/`, so no purge, orphan check or storage report meets
-them. The deleted ones, about 24,000 versions and delete markers in 35 days, expire with the
+them. The deleted ones, about 700 versions and delete markers a day, expire with the
 bucket's other noncurrent versions. Never expire a current object under `<prefix>/restore/`.
+
+### How long the bucket keeps hidden files
+
+On a hosted server the bucket's rule for noncurrent versions decides how long a hidden file
+stays, usually 35 days. KyPost can't read that rule. `KYPOST_S3_VERSION_DAYS` tells it the
+number, and the date in the staff purge status counts with it, up to the next midnight UTC.
+The log says the number at start. To shorten the time, for example to 32 days:
+
+1. Change the bucket's rule and read it back.
+2. Only when it is in force, set `KYPOST_S3_VERSION_DAYS=32` and restart KyPost.
+
+The other way round, the status promises an erasure earlier than it happens. To lengthen the
+time, do it in reverse: the setting first, then the rule. Dates already written down stay,
+and a longer rule also holds what was hidden before it. So after lengthening, add the
+difference to every date that is still to come.
+Without the setting KyPost counts 35 days, so a server that keeps 35 needs nothing.
 
 ### Body size histogram
 
@@ -337,6 +366,17 @@ A search says how many messages' text it could not look at because it is lost.
 Stored mail that is encrypted later, once the person has a key, is stepped over in
 the same way: a lost message is logged once, the rest is encrypted, and the lost
 one is encrypted when the hourly check has found it again.
+
+### PostgreSQL failover
+
+Run a cell's PostgreSQL with a synchronous standby, and promote only that one. When a
+connection breaks during a commit, KyPost asks the database for up to ten seconds what
+became of that very transaction, and reports the message as stored if it was. For that, each such
+transaction leaves a random mark in `kypost_catalog.commit_marks`; marks are deleted after about
+a day and need no backup. A promoted
+asynchronous standby can lack commits the old primary had carried out: KyPost then reports a
+failure, as for any commit without an answer, and the message may be sent again. Promoting one is a
+[declared disaster](CELL-RECOVERY.md).
 
 ## Updating KyPost
 

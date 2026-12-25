@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,7 +18,6 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
-	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kypost-server/backend/internal/adapters/classifier"
 	"github.com/Busnes-app/kypost-server/backend/internal/backup"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
@@ -141,7 +139,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	}
 
 	life := sso.NewLifecycleStore(srv.configDir)
-	life.Purged = func(id string) (bool, error) { return tenancy.MailboxPurged(ctx, px.db, id) }
+	life.Purged = func() (map[string]bool, error) { return tenancy.PurgedMailboxes(ctx, px.db) }
 	secrets := t.TempDir()
 	if _, err := cryptutil.LoadOrCreateKey(filepath.Join(secrets, "native-relay.key")); err != nil {
 		t.Fatal(err)
@@ -206,7 +204,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		if err := sso.RequireNativeRestoreReleased(srv.stateDir); errors.Is(err, sso.ErrNativeRestoreHold) == (step == "hold") {
 			t.Fatalf("%s: hold after a crash: %v", step, err)
 		}
-		if _, err := life.CheckNativeRestoreQualification(srv.stateDir); err == nil {
+		if _, err := life.CheckNativeRestoreQualification(t.Context(), srv.stateDir); err == nil {
 			t.Fatalf("%s: qualified after a crash", step)
 		}
 	}
@@ -225,7 +223,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		}); !errors.Is(err, crash) {
 			t.Fatalf("fenced beside another process (%d): %v", seen, err)
 		}
-		if _, err := life.CheckNativeRestoreQualification(srv.stateDir); err == nil {
+		if _, err := life.CheckNativeRestoreQualification(t.Context(), srv.stateDir); err == nil {
 			t.Fatalf("qualified beside another process (%d)", seen)
 		}
 	}
@@ -237,14 +235,14 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.Accept = func(context.Context) error {
-		_, err := life.CheckNativeRestoreQualification(srv.stateDir)
+		_, err := life.CheckNativeRestoreQualification(t.Context(), srv.stateDir)
 		accepted++
 		return err
 	}
 	if err := r.Fence(ctx, alone); err != nil || accepted != 1 {
 		t.Fatal(accepted, err)
 	}
-	q, err := life.CheckNativeRestoreQualification(srv.stateDir)
+	q, err := life.CheckNativeRestoreQualification(t.Context(), srv.stateDir)
 	if err != nil {
 		t.Fatal("not qualified:", err)
 	}
@@ -432,8 +430,8 @@ func TestHostedRestoreToMailAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wire := mailmsg.Message{From: "member-b@example.test", To: []string{"friend@example.test"}, Subject: "queued", Body: "queued before the backup"}.Build()
-	job := mailbox.OutboundJob{From: "member-b@example.test", NativeSendEpoch: b.NativeSendEpoch, PGPRevision: b.PGPRevision, Deliveries: []mailbox.OutboundDelivery{{Recipients: []string{"friend@example.test"}, Raw: wire}}, Sent: wire}
+	wire := mailmsg.Message{From: "member-b@example.test", To: []string{"friend@outside.test"}, Subject: "queued", Body: "queued before the backup"}.Build()
+	job := mailbox.OutboundJob{From: "member-b@example.test", NativeSendEpoch: b.NativeSendEpoch, PGPRevision: b.PGPRevision, Deliveries: []mailbox.OutboundDelivery{{Recipients: []string{"friend@outside.test"}, Raw: wire}}, Sent: wire}
 	queued := newID(fx)
 	if err := old.nativeOutbound().Queue(ctx, b.ID, queued, job); err != nil {
 		t.Fatal(err)
@@ -570,7 +568,7 @@ func TestHostedRestoreToMailAgain(t *testing.T) {
 	if w := post("release", `{}`); w.Code != http.StatusConflict {
 		t.Fatalf("released before KyIdentity answered: %d %s", w.Code, w.Body)
 	}
-	q, err := srv.ssoLifecycle.CheckNativeRestoreQualification(srv.stateDir)
+	q, err := srv.ssoLifecycle.CheckNativeRestoreQualification(t.Context(), srv.stateDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -581,31 +579,34 @@ func TestHostedRestoreToMailAgain(t *testing.T) {
 	}
 	fingerprint := sha256.Sum256([]byte(testSyncKey))
 	w := post("challenge", `{"systemId":"paired-system","keyFingerprint":"`+hex.EncodeToString(fingerprint[:])+`"}`)
-	var answer struct{ Challenge sso.NativeRecoveryChallenge }
-	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &answer) != nil {
+	var answer struct{ Run *sso.NativeRecoveryRunRequest }
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &answer) != nil || answer.Run == nil {
 		t.Fatal("challenge", w.Code, w.Body)
 	}
-	c := answer.Challenge
-	var subjects []any
-	for _, id := range c.Subjects {
-		profile := map[string]any{"id": id, "externalId": id, "userName": "u_" + id, "active": true, "roles": []string{}}
+	run := *answer.Run
+	kid := &recoverySigner{t: t, issuer: settings.IssuerURL, next: 100, people: map[string]map[string]any{}}
+	for _, id := range run.Requests[0].Subjects {
+		u, err := srv.users.GetBySSOSub(id)
+		if err != nil {
+			t.Fatal(id, err)
+		}
 		if id == "staff-1" {
-			profile["roles"] = []string{"kypost.admin"}
-		}
-		subjects = append(subjects, map[string]any{"id": id, "revision": 2, "profile": profile})
-	}
-	now := time.Now().UTC()
-	evidence, _ := json.Marshal(map[string]any{"version": 1, "issuer": c.Issuer, "systemId": c.SystemID, "nonce": c.Nonce, "issuedAt": now, "expiresAt": now.Add(5 * time.Minute), "subjects": subjects})
-	signed, err := syncauth.Sign([]byte(testSyncKey), now, "recovery.evidence", c.Nonce, evidence)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := json.Marshal(map[string]any{"bodyBase64": base64.StdEncoding.EncodeToString(evidence), "signature": signed.Signature, "timestamp": signed.Timestamp, "eventType": signed.EventType, "eventId": signed.EventID})
-	for _, step := range [][2]string{{"evidence", string(body)}, {"repair", `{}`}, {"release", `{}`}} {
-		if w := post(step[0], step[1]); w.Code != http.StatusOK {
-			t.Fatal(step[0], w.Code, w.Body)
+			kid.people[id] = orgUser(id, u.OrgID, true, "kypost.admin")
+		} else {
+			kid.people[id] = orgUser(id, u.OrgID, true)
 		}
 	}
+	send := func(step string, code int, body any) {
+		t.Helper()
+		raw, _ := json.Marshal(body)
+		if w := post(step, string(raw)); w.Code != code {
+			t.Fatal(step, w.Code, w.Body)
+		}
+	}
+	send("part", http.StatusOK, kid.part(run.Requests[0]))
+	send("repair", http.StatusAccepted, map[string]any{})
+	srv.repairRecoveryRun(ctx)
+	send("release", http.StatusOK, map[string]any{"statement": kid.statement(run.Nonce, true, nil)})
 	if err := sso.RequireNativeRestoreReleased(srv.stateDir); err != nil {
 		t.Fatal(err)
 	}
@@ -661,7 +662,11 @@ func TestHostedRestoreToMailAgain(t *testing.T) {
 	if w := as(http.MethodGet, "/api/inbox?mailbox=INBOX", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "received after the restore") {
 		t.Fatal("inbox", w.Code, w.Body)
 	}
-	if w := as(http.MethodPost, "/api/mail/send", `{"to":"member-a@example.test, friend@example.test","subject":"sent after the restore","body":"again"}`); w.Code != http.StatusOK || len(sent) != 2 || !strings.Contains(sent[1], "Subject: sent after the restore") {
+	if w := as(http.MethodPost, "/api/mail/send", `{"to":"member-a@example.test","subject":"gone","body":"gone"}`); w.Code != http.StatusConflict || len(sent) != 1 {
+		t.Fatalf("send to an account that is gone: %d %s: %q", w.Code, w.Body, sent)
+	}
+	setOrg(t, srv.tenancy, orgB, suitedir.OrgActive, true, `{}`) // paid, so it may send outside
+	if w := as(http.MethodPost, "/api/mail/send", `{"to":"friend@outside.test","subject":"sent after the restore","body":"again"}`); w.Code != http.StatusOK || len(sent) != 2 || !strings.Contains(sent[1], "Subject: sent after the restore") {
 		t.Fatalf("send %d %s: %q", w.Code, w.Body, sent)
 	}
 }

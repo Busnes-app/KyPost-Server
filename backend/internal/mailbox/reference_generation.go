@@ -127,7 +127,11 @@ func QuarantineRestoredOutbox(tx interface {
 
 // FenceRestored is both fences above in one transaction, on a restored PostgreSQL mailbox
 // schema that no other process uses. An empty source is a mailbox the ledger does not
-// publish: only its outgoing work is stopped.
+// publish: its references stay as they are.
+//
+// It also starts every deleted body's time again: the restored marks are as old as the backup,
+// and an object unnamed then may be named by a message nobody sees yet. So the sweep deletes
+// nothing in the first BodyRetention after a restore.
 func FenceRestored(ctx context.Context, db *sql.DB, source string) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -136,6 +140,14 @@ func FenceRestored(ctx context.Context, db *sql.DB, source string) error {
 	defer func() { _ = tx.Rollback() }()
 	if err := QuarantineRestoredOutbox(tx); err != nil {
 		return err
+	}
+	for _, q := range []string{
+		"DELETE FROM body_orphans",
+		"UPDATE body_tombstones SET at=floor(extract(epoch from statement_timestamp()))::bigint",
+	} {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return err
+		}
 	}
 	if source != "" {
 		if err := rotateRestoredReferences(tx, source, true); err != nil {
@@ -171,6 +183,32 @@ func InspectRestored(path string) (generation string, pending int, err error) {
 		}
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
+	return inspectRestored(db, pg)
+}
+
+// Restored is what InspectRestored reads of one mailbox.
+type Restored struct {
+	Generation string
+	Pending    int
+}
+
+// InspectAllRestored is InspectRestored for every mailbox on Postgres, by its live path. One
+// that can't be read is missing, and the error names it.
+func InspectAllRestored(ctx context.Context) (map[string]Restored, error) {
+	out := map[string]Restored{}
+	err := dbbackend.EachStore(ctx, Kind, func(s dbbackend.Store, tx *sql.Tx) error {
+		generation, pending, err := inspectRestored(tx, true)
+		if err != nil {
+			return err
+		}
+		live, err := filepath.Abs(s.LivePath())
+		out[live] = Restored{generation, pending}
+		return err
+	})
+	return out, err
+}
+
+func inspectRestored(db interface{ QueryRow(string, ...any) *sql.Row }, pg bool) (generation string, pending int, err error) {
 	if generation, err = referenceGenerationOn(db, pg); err != nil {
 		return "", 0, err
 	}

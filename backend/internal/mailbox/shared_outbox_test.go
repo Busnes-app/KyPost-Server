@@ -88,6 +88,8 @@ func TestSharedOutboxLifecycle(t *testing.T) {
 	}
 	if receipt := ciphertext(t, e, "mbxA", id); len(receipt) >= len(sealed) {
 		t.Fatal("finished job not compacted")
+	} else {
+		mailbox.NothingLeftOf(t, s, id, receipt)
 	}
 	got, statuses, gotSent, err := s.ReadOutbound(ctx, master, id)
 	if err != nil || got.From != job.From || got.Deliveries[0].Raw != nil || gotSent != sent || statuses[0].State != "accepted" {
@@ -302,8 +304,52 @@ func TestSharedOwnCopyLayouts(t *testing.T) {
 			return len(messages)
 		})
 	})
+	t.Run("stored copies", func(t *testing.T) {
+		keys := mailbox.FakeObjectBodiesForTest(t)
+		e, s := setup(t)
+		exec := func(sql string, args ...any) {
+			t.Helper()
+			if _, err := e.Super.Exec(context.Background(), sql, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Received mail needs a seal in multi mode; this one leaves the bytes as received.
+		t.Cleanup(mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
+			return raw, nil, func() {}, nil
+		}))
+		mailbox.CheckStoredCopies(t, s, func() int { return len(keys("mbxA")) },
+			func(days int) {
+				exec(`UPDATE kypost_mail.body_tombstones SET at = at - $1 WHERE mailbox_id = 'mbxA'`, days*86400)
+			},
+			func(id int64) {
+				exec(`INSERT INTO kypost_mail.shared_reads (org_id, mailbox_id, member, message_id) VALUES ($1, 'mbxA', 'm1', $2)`, org, id)
+			}, func() int64 { return stored(t, e) })
+		usageMatches(t, e, "mbxA")
+	})
 	t.Run("members get no grant", func(t *testing.T) {
 		_, s := setup(t)
 		mailbox.CheckOwnCopiesGrantMembersNothing(t, s)
+	})
+}
+
+func TestSharedReturnedMail(t *testing.T) {
+	mailbox.CheckReturnedMail(t, func(t *testing.T) (*mailbox.Store, *mailbox.Store, func()) {
+		// This layout keeps nothing without a seal. A seal the test has installed stays.
+		t.Cleanup(mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
+			return raw, nil, func() {}, nil
+		}))
+		e := sharedv2test.Setup(t)
+		if err := mailbox.PrepareShared(context.Background(), org, owner("mbxA"), limits, true); err != nil {
+			t.Fatal(err)
+		}
+		open := func() *mailbox.Store {
+			s, err := mailbox.OpenShared(context.Background(), org, owner("mbxA"), limits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			return s
+		}
+		return open(), open(), func() { t.Helper(); usageMatches(t, e, "mbxA") }
 	})
 }
