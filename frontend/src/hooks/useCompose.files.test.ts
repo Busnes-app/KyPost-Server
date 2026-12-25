@@ -64,6 +64,7 @@ vi.mock("../lib/pgpClient", () => ({
   OUTER_PLACEHOLDER_SUBJECT: "[Encrypted] Email sent by Krotri Mail"
 }));
 
+import { HttpError } from "../api/client";
 import { useCompose } from "./useCompose";
 import type { OutboundFiles } from "../app/compose";
 
@@ -116,13 +117,29 @@ describe("outbound file rule", () => {
     expect(postJSON).toHaveBeenCalledTimes(1);
   });
 
-  it("treats a send queued for safety checks as done, so it can't go twice", async () => {
-    postJSON.mockResolvedValueOnce({ ok: true, queued: true, outboxId: "o1", warning: "safety checks are temporarily unavailable" });
+  it("closes compose for a queued send and says why, so it can't go twice", async () => {
+    postJSON.mockResolvedValueOnce({ ok: true, queued: true, outboxId: "o1", warning: "it can't be delivered right now." });
     const result = compose(undefined, "bob@outside.test", false);
+    expect(result.current.composeOpen).toBe(true);
     await act(() => result.current.sendComposeEmail());
-    expect(result.current.composeNotice).toMatch(/^Queued — safety checks/);
+    expect(postJSON).toHaveBeenCalledTimes(1);
+    expect(result.current.composeOpen).toBe(false);
     expect(result.current.composeError).toBe("");
     expect(result.current.composeSubject).toBe("");
+    render(createElement(ComposeWindow, { compose: result.current, mailboxes: [] }));
+    expect(screen.getByRole("status").textContent).toContain("Queued — it can't be delivered right now.");
+    act(() => screen.getByRole("button", { name: "Dismiss" }).click());
+    expect(result.current.composeQueued).toBe("");
+  });
+
+  it("keeps compose open when nobody can tell whether it went out, in the server's words", async () => {
+    postJSON.mockRejectedValueOnce(new HttpError("503 - x", 503, { ok: false, outboxId: "o1", error: "Mail can't tell whether this message went out." }));
+    const result = compose(undefined, "bob@outside.test", false);
+    await act(() => result.current.sendComposeEmail());
+    expect(result.current.composeOpen).toBe(true);
+    expect(result.current.composeSubject).toBe("files");
+    expect(result.current.composeQueued).toBe("");
+    expect(result.current.composeError).toBe("Send failed: Mail can't tell whether this message went out.");
   });
 
   it("blocks files to everyone during warm-up and says why", async () => {

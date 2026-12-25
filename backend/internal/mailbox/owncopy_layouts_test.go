@@ -99,8 +99,8 @@ func CheckNoticeWaitsForRoom(t *testing.T, s *Store, age func(days int)) {
 	}
 	inbox, err := s.List(ctx, "INBOX", 0, 10)
 	must(t, err)
-	if len(inbox) != 1 || inbox[0].Seen {
-		t.Fatalf("Inbox = %+v, want exactly one unread notice", inbox)
+	if len(inbox) != 1 || inbox[0].Seen || !slices.Equal(inbox[0].Labels, []string{"$KyPostNotice"}) {
+		t.Fatalf("Inbox = %+v, want exactly one unread notice with the server's mark", inbox)
 	}
 	if notice := noticeText(t, s, inbox[0].ID); !bytes.Contains([]byte(notice), []byte("visible@outside.test on Tue, 22 Dec 2026")) || bytes.Contains([]byte(notice), []byte("Secret plans")) {
 		t.Fatalf("notice: %s", notice)

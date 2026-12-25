@@ -125,8 +125,9 @@ describe("queued cell budget", () => {
     const response={scheduled:false,queued:true,message:"Queued: outside sending budget is full. Delivery will retry automatically."};
     if(encrypted)sendClientEncryptedMail.mockResolvedValueOnce(response);else postJSON.mockResolvedValueOnce(response);
     await act(()=>result.current.sendComposeEmail());
-    expect(result.current.composeNotice).toContain("Queued:");
-    expect(result.current.composeNotice).not.toContain("Sent");
+    expect(result.current.composeQueued).toContain("Queued:");
+    expect(result.current.composeQueued).not.toContain("Sent");
+    expect(result.current.composeOpen).toBe(false);
     expect(result.current.composeTo.draft).toBe("");
     expect(result.current.composeSubject).toBe("");
     expect(result.current.composeError).toBe("");

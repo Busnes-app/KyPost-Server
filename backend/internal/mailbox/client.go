@@ -765,7 +765,8 @@ func (c *Client) ListLabels(ctx context.Context) ([]string, error) {
 	if err := c.checkAccess(ctx); err != nil {
 		return nil, err
 	}
-	return c.store.labels(ctx)
+	labels, err := c.store.labels(ctx)
+	return imapadapter.ShownKeywords(labels), err
 }
 func (c *Client) ApplyLabel(ctx context.Context, id, label string) error {
 	defer runtime.KeepAlive(c)
