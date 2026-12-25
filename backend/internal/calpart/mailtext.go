@@ -78,7 +78,7 @@ func (o *Outgoing) Text(changed bool) (subject, text string) {
 		lines = append(lines, "", "Your calendar program can take it out of your calendar.")
 	default:
 		subject = "Invitation"
-		lead, hint := " invites you to an event.", "Your calendar program can add it and send your answer. You can also reply to this mail."
+		lead, hint := " invites you to an event.", "To answer, use your mail program's own button, such as Yes or Accept. You can also reply to this mail."
 		if changed {
 			subject = "Changed"
 			lead, hint = " has changed an event you are invited to.", "This replaces the earlier invitation. "+hint
