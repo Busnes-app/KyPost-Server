@@ -36,6 +36,7 @@ type sealedITIP struct {
 	job         string // outbox job ID, and this attempt's claim token
 	mailbox     string // native mailbox, "" for an IMAP send
 	claimed     bool
+	claim       state.SealedSend    // valid once claimed
 	booking     *kycalendar.Booking // booking mail (section 5); nil for an iMIP object
 }
 
@@ -103,7 +104,7 @@ func (s *Server) serveSealed(w http.ResponseWriter, r *http.Request, eventType s
 		f = s.sendITIP(r.Context(), ev.ID, body, sealed)
 	}
 	if sealed != nil && sealed.claimed {
-		s.endClaim(state.SealedSend{MessageID: sealed.mail.MessageID, Mailbox: sealed.mailbox, Job: sealed.job, ExpiresAt: sealed.mail.Expires}, f)
+		s.endClaim(sealed.claim, f)
 	}
 	if f == nil {
 		s.logger.Info("kycalendar sealed send completed", "event_id", ev.ID)
@@ -214,13 +215,13 @@ func (s *Server) admitSealed(ctx context.Context, u users.User, recipients []str
 			return errUnavailable
 		}
 	}
-	claim := state.SealedSend{MessageID: sealed.mail.MessageID, UserID: u.ID, Mailbox: sealed.mailbox, Job: sealed.job, ExpiresAt: sealed.mail.Expires}
+	claim := state.SealedSend{MessageID: state.KyCalendarClaim(u.ID, sealed.mail.MessageID), UserID: u.ID, Mailbox: sealed.mailbox, Job: sealed.job, ExpiresAt: sealed.mail.Expires}
 	job, f := s.claimSend(ctx, claim)
 	if f != nil {
 		return f
 	}
-	sealed.job = job
-	sealed.claimed = true
+	claim.Job = job
+	sealed.job, sealed.claim, sealed.claimed = job, claim, true
 	return nil
 }
 
@@ -247,6 +248,9 @@ func (s *Server) StartSealedSendSweeper(ctx context.Context) {
 const (
 	sealedSweepInterval = 5 * time.Minute
 	kypulseClaimFor     = 24 * time.Hour
+	// A claim stays this long past its end. The servers' clocks differ a little: without it one
+	// would drop the claim while another still takes a late repeat for in time, and sends again.
+	claimKeptPast = 5 * time.Minute
 )
 
 func (s *Server) sweepSealedSends(ctx context.Context, now time.Time) {
@@ -261,7 +265,11 @@ func (s *Server) sweepSealedSends(ctx context.Context, now time.Time) {
 			// The job ends by itself. Its claim stays while it may still deliver, and at least the
 			// day it was made for: KyPulse repeats an alert for about 40 seconds.
 			_, open, err := s.nativeOutbound().Progress(ctx, row.Mailbox, row.Job)
-			if done = err == nil && !open; !done {
+			if err != nil { // nothing is known, so nothing changes; the next sweep asks again
+				s.logger.Error("kypulse claim not checked", "correlation_id", row.Job, "error", "mailbox storage unavailable")
+				continue
+			}
+			if done = !open; !done {
 				if _, err := s.globalStore.MoveSealedSend(ctx, row, row.Job, now.Add(kypulseClaimFor).Unix()); err != nil {
 					s.logger.Error("kypulse claim not postponed", "correlation_id", row.Job)
 				}
@@ -273,7 +281,7 @@ func (s *Server) sweepSealedSends(ctx context.Context, now time.Time) {
 				s.logger.Error("kycalendar sealed job not expired yet", "correlation_id", row.Job)
 			}
 		}
-		if done {
+		if done && now.Unix() >= row.ExpiresAt+int64(claimKeptPast/time.Second) {
 			if err := s.globalStore.ForgetSealedSend(ctx, row); err != nil {
 				s.logger.Error("kycalendar sealed row not deleted", "correlation_id", row.Job)
 			}
@@ -317,12 +325,17 @@ func (s *Server) claimSend(ctx context.Context, claim state.SealedSend) (job str
 		return "", errUnavailable
 	case progress == "":
 		job = prior.Job
+	case progress == "submitting":
+		return "", errUnavailable // being sent right now: the next request sees how it went
 	case progress == "uncertain":
 		return "", errNotConfirmed
 	case progress != "failed":
 		return "", errDuplicate
 	default:
 		job = claim.Job // every delivery failed for good: a new attempt, under a new job
+	}
+	if s.beforeClaimMove != nil {
+		s.beforeClaimMove()
 	}
 	if moved, err := s.globalStore.MoveSealedSend(ctx, prior, job, claim.ExpiresAt); err != nil || !moved {
 		return "", errUnavailable // another request took it up, or the sweep took it; the next one sees which

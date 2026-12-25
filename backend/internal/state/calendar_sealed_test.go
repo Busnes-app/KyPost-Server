@@ -6,6 +6,21 @@ import (
 	"testing"
 )
 
+// A request whose claim another one took up meanwhile, under the same job, doesn't hold it any more.
+func TestSealedSendTakenUpIsNotFresh(t *testing.T) {
+	s := newScheduledStore(t)
+	r := SealedSend{MessageID: "m1", UserID: "u1", Mailbox: "u1", Job: "j1", ExpiresAt: 100}
+	if _, fresh, err := s.ClaimSealedSend(t.Context(), r); err != nil || !fresh {
+		t.Fatal(fresh, err)
+	}
+	if moved, err := s.MoveSealedSend(t.Context(), r, r.Job, 200); err != nil || !moved {
+		t.Fatal(moved, err)
+	}
+	if _, fresh, err := s.ClaimSealedSend(t.Context(), r); err != nil || fresh {
+		t.Fatal("two requests hold one claim", fresh, err)
+	}
+}
+
 // A message ID is claimed once; a released claim can be taken again; the org purge deletes
 // a user's rows and counts them first.
 func TestSealedSendRows(t *testing.T) {
