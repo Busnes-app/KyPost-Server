@@ -529,8 +529,11 @@ func (s *LifecycleStore) admitOpenMailboxTablePG(ctx context.Context, stateRoot,
 			return false, ErrNativeAdministrator
 		}
 		domains, err := decodeNativeDomainSetCached(domainsBody)
+		if err != nil {
+			return false, fmt.Errorf("%w: %w", ErrNativeUnavailable, err)
+		}
 		domain := AddressDomain(a.Address)
-		if _, configured := domains.Domains[domain]; err != nil || domains.Issuer != issuer || !configured {
+		if _, configured := domains.Domains[domain]; domains.Issuer != issuer || !configured {
 			return false, ErrNativeProvisioning
 		}
 		address, err := nativePrimary(*snap.dir.Resource, domain, u.OrgID != "")

@@ -18,12 +18,12 @@ func TestChallengeCreateGetDelete(t *testing.T) {
 	if ch.ID == "" || ch.UserID != "user-1" {
 		t.Fatalf("unexpected challenge: %+v", ch)
 	}
-	got, ok := s.Get(ch.ID)
-	if !ok || got.ID != ch.ID {
-		t.Fatalf("Get after Create = (%+v, %v)", got, ok)
+	got, err := s.Get(ch.ID)
+	if err != nil || got.ID != ch.ID {
+		t.Fatalf("Get after Create = (%+v, %v)", got, err)
 	}
 	s.Delete(ch.ID)
-	if _, ok := s.Get(ch.ID); ok {
+	if _, err := s.Get(ch.ID); err == nil {
 		t.Fatalf("expected challenge gone after Delete")
 	}
 }
@@ -45,13 +45,13 @@ func TestDeleteByUserRemovesOnlyThatUsersChallenges(t *testing.T) {
 
 	s.DeleteByUser("user-a")
 
-	if _, ok := s.Get(a1.ID); ok {
+	if _, err := s.Get(a1.ID); err == nil {
 		t.Fatal("expected user-a's first challenge to be gone")
 	}
-	if _, ok := s.Get(a2.ID); ok {
+	if _, err := s.Get(a2.ID); err == nil {
 		t.Fatal("expected user-a's second challenge to be gone")
 	}
-	if _, ok := s.Get(b1.ID); !ok {
+	if _, err := s.Get(b1.ID); err != nil {
 		t.Fatal("expected user-b's challenge to survive user-a's DeleteByUser")
 	}
 }
@@ -69,7 +69,7 @@ func TestChallengeExpiry(t *testing.T) {
 	s.m[ch.ID] = entry
 	s.mu.Unlock()
 
-	if _, ok := s.Get(ch.ID); ok {
+	if _, err := s.Get(ch.ID); err == nil {
 		t.Fatalf("expected expired challenge to be rejected by Get")
 	}
 	if err := s.RecordTOTPAttempt(ch.ID); !errors.Is(err, ErrChallengeNotFound) {
@@ -93,7 +93,7 @@ func TestRecordTOTPAttemptLockout(t *testing.T) {
 		t.Fatalf("attempt over cap = %v, want ErrTooManyAttempts", err)
 	}
 	// Lockout deletes the challenge.
-	if _, ok := s.Get(ch.ID); ok {
+	if _, err := s.Get(ch.ID); err == nil {
 		t.Fatalf("expected challenge deleted after lockout")
 	}
 }
@@ -108,9 +108,9 @@ func TestConsumeTOTPStep(t *testing.T) {
 	if err := s.ConsumeTOTPStep(ch.ID, 987654); err != nil {
 		t.Fatalf("first ConsumeTOTPStep = %v, want nil", err)
 	}
-	got, ok := s.Get(ch.ID)
-	if !ok || got.UsedTOTPStep != 987654 {
-		t.Fatalf("UsedTOTPStep = %d (ok=%v), want 987654", got.UsedTOTPStep, ok)
+	got, err := s.Get(ch.ID)
+	if err != nil || got.UsedTOTPStep != 987654 {
+		t.Fatalf("UsedTOTPStep = %d (err=%v), want 987654", got.UsedTOTPStep, err)
 	}
 
 	// A second consume against the same challenge — whether with the same
@@ -184,8 +184,8 @@ func TestPushChallengeLifecycle(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 
-	if status, ok := st.PushStatus(ch.ID); !ok || status != PushPending {
-		t.Fatalf("initial status = %q ok=%v, want pending", status, ok)
+	if status, err := st.PushStatus(ch.ID); err != nil || status != PushPending {
+		t.Fatalf("initial status = %q err=%v, want pending", status, err)
 	}
 
 	status, err := st.ResolvePushWithMatch(ch.ID, "dev-1", true, ch.MatchDigits)
@@ -204,7 +204,7 @@ func TestPushChallengeLifecycle(t *testing.T) {
 		t.Fatalf("ConsumePushApproval = %q err=%v, want user-1", userID, err)
 	}
 	// Consumed => gone.
-	if _, ok := st.PushStatus(ch.ID); ok {
+	if _, err := st.PushStatus(ch.ID); err == nil {
 		t.Fatalf("expected challenge deleted after consume")
 	}
 }
@@ -215,8 +215,8 @@ func TestPushConsumeRequiresApproval(t *testing.T) {
 	if _, err := st.ResolvePushWithMatch(ch.ID, "dev-1", false, ""); err != nil {
 		t.Fatalf("ResolvePushWithMatch deny: %v", err)
 	}
-	if status, ok := st.PushStatus(ch.ID); !ok || status != PushDenied {
-		t.Fatalf("status = %q ok=%v, want denied", status, ok)
+	if status, err := st.PushStatus(ch.ID); err != nil || status != PushDenied {
+		t.Fatalf("status = %q err=%v, want denied", status, err)
 	}
 	if _, err := st.ConsumePushApproval(ch.ID, ch.FinishSecret); !errors.Is(err, ErrPushNotApproved) {
 		t.Fatalf("ConsumePushApproval on denied = %v, want ErrPushNotApproved", err)
@@ -309,7 +309,7 @@ func TestSupersedeUnansweredPushKeepsAnswersAndTheNewChallenge(t *testing.T) {
 		t.Fatalf("superseded = %d, want 1 (only the unanswered challenge)", got)
 	}
 
-	if _, ok := s.Get(pending.ID); ok {
+	if _, err := s.Get(pending.ID); err == nil {
 		t.Fatal("the unanswered challenge must be gone")
 	}
 	for name, id := range map[string]string{
@@ -318,7 +318,7 @@ func TestSupersedeUnansweredPushKeepsAnswersAndTheNewChallenge(t *testing.T) {
 		"another user's": other.ID,
 		"the new":        current.ID,
 	} {
-		if _, ok := s.Get(id); !ok {
+		if _, err := s.Get(id); err != nil {
 			t.Fatalf("%s challenge must survive superseding", name)
 		}
 	}

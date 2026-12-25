@@ -20,7 +20,7 @@ import (
 func TestMaddyHoldingBoundary(t *testing.T) {
 	binary := os.Getenv("MADDY_PROOF_BINARY")
 	if binary == "" {
-		t.Skip("set MADDY_PROOF_BINARY to the pinned Maddy 0.9.5 binary")
+		t.Skip("set MADDY_PROOF_BINARY to the pinned Maddy 0.9.8 binary")
 	}
 	binary, err := filepath.Abs(binary)
 	if err != nil {
@@ -31,7 +31,7 @@ func TestMaddyHoldingBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	hash := sha256.Sum256(data)
-	if hex.EncodeToString(hash[:]) != "6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db" {
+	if hex.EncodeToString(hash[:]) != "c4f9fe43caac9f193679f97f8763337ea17cb02748dba0ef22d955ebb9c3a242" {
 		t.Fatal("unqualified receiving binary")
 	}
 	root := t.TempDir()

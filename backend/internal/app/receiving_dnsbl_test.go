@@ -817,7 +817,8 @@ func TestReceivingDNSBLLinesInCollector(t *testing.T) {
 }
 
 // The real binary's `receiving mx-proxy` writes its session lines as the suite's JSON (main
-// installs the JSON handler before any command), so the host collector counts them.
+// installs the JSON handler before any command) and enforces the profile's per-IP session cap,
+// so the host collector counts admits, peer refusals and releases.
 func TestMXProxyBinaryLogsJSON(t *testing.T) {
 	bin := buildServer(t)
 	f := multiReceivingFixture(t)
@@ -827,7 +828,36 @@ func TestMXProxyBinaryLogsJSON(t *testing.T) {
 	if err := os.Chmod(state, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// Stand-in listener on the Maddy Unix socket that consumes the PROXY line and holds each
+	// session open until closed so the per-IP limit (4 on 8gib) is exercised end to end.
+	sockLn, err := net.Listen("unix", mxSocket(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sockLn.Close() })
+	go func() {
+		for {
+			c, err := sockLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				if _, err := br.ReadString('\n'); err != nil {
+					return
+				}
+				_, _ = conn.Write([]byte("OK\n"))
+				_, _ = io.Copy(io.Discard, br)
+			}(c)
+		}
+	}()
 	t.Setenv("STATE_DIR", state)
+	t.Setenv("KYPOST_RECEIVING_PROFILE", "8gib")
+	t.Setenv("KYPOST_RECEIVING_CONCURRENCY", "24")
+	t.Setenv("KYPOST_RECEIVING_IP_CONCURRENCY", "4")
+	t.Setenv("KYPOST_RECEIVING_RATE_PER_MINUTE", "2250")
+	t.Setenv("KYPOST_RECEIVING_IP_RATE_PER_MINUTE", "225")
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(freeTCPPort(t)))
 	stderr := &lockedBuffer{}
 	cmd := exec.Command(bin, "receiving", "mx-proxy", addr)
@@ -837,21 +867,54 @@ func TestMXProxyBinaryLogsJSON(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 	deadline := time.Now().Add(10 * time.Second)
-	var conn net.Conn
-	var err error
+	dialProxy := func() (net.Conn, bool) {
+		c, err := net.DialTimeout("tcp", addr, time.Second)
+		if err != nil {
+			return nil, false
+		}
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 3)
+		if _, err := io.ReadFull(c, buf); err != nil || string(buf) != "OK\n" {
+			_ = c.Close()
+			return nil, false
+		}
+		return c, true
+	}
+	const perIP = 4
+	held := make([]net.Conn, 0, perIP)
+	t.Cleanup(func() {
+		for _, c := range held {
+			_ = c.Close()
+		}
+	})
 	for {
-		if conn, err = net.Dial("tcp", addr); err == nil {
+		if c, ok := dialProxy(); ok {
+			held = append(held, c)
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("mx-proxy did not listen: %v\n%s", err, stderr.String())
+			t.Fatalf("mx-proxy did not accept first session:\n%s", stderr.String())
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	_ = conn.Close() // no Maddy socket: the session ends at once and is released
-	for strings.Count(stderr.String(), `"action":"release"`) < 1 {
+	for len(held) < perIP {
+		c, ok := dialProxy()
+		if !ok {
+			t.Fatalf("session %d of %d refused unexpectedly:\n%s", len(held)+1, perIP, stderr.String())
+		}
+		held = append(held, c)
+	}
+	// The (perIP + 1)-th connection from the same address must be refused by the per-peer cap.
+	if extra, ok := dialProxy(); ok {
+		_ = extra.Close()
+		t.Fatalf("connection %d from one address was not refused (perIP=%d):\n%s", perIP+1, perIP, stderr.String())
+	}
+	for _, c := range held {
+		_ = c.Close()
+	}
+	for strings.Count(stderr.String(), `"action":"release"`) < perIP {
 		if time.Now().After(deadline) {
-			t.Fatalf("no release line:\n%s", stderr.String())
+			t.Fatalf("missing release lines:\n%s", stderr.String())
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -871,7 +934,13 @@ func TestMXProxyBinaryLogsJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`kypost_mx_proxy_sessions{listener="mailbox",event="admit"} 1`, `kypost_mx_proxy_sessions{listener="mailbox",event="release"} 1`, "kypost_mx_proxy_bad_lines 0"} {
+	for _, want := range []string{
+		`kypost_mx_proxy_sessions{listener="mailbox",event="admit"} 4`,
+		`kypost_mx_proxy_sessions{listener="mailbox",event="refuse"} 1`,
+		`kypost_mx_proxy_sessions{listener="mailbox",event="release"} 4`,
+		`kypost_mx_proxy_refusals{listener="mailbox",reason="peer"} 1`,
+		"kypost_mx_proxy_bad_lines 0",
+	} {
 		if !strings.Contains(string(out), want+"\n") {
 			t.Errorf("metrics lack %q:\n%s", want, out)
 		}

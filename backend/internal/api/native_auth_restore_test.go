@@ -198,7 +198,7 @@ func TestNativeAuthRestorePreservesOutstandingMFA(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(before, after) {
 		t.Fatal("held MFA spent recovery material", err)
 	}
-	if _, ok := s.mfaChallenges.Get(ch.ID); !ok {
+	if _, err := s.mfaChallenges.Get(ch.ID); err != nil {
 		t.Fatal("held MFA consumed outstanding challenge")
 	}
 }

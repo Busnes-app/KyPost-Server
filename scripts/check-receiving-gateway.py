@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Disposable Maddy 0.9.5 qualification; never starts a production receiver.
+"""Disposable Maddy 0.9.8 qualification; never starts a production receiver.
 
 Usage: python3 scripts/check-receiving-gateway.py /path/to/pinned/maddy
 Uses Python's standard library, a temporary spool and loopback high ports only.
@@ -17,7 +17,7 @@ import threading
 import time
 
 
-BINARY_SHA256 = "6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db"
+BINARY_SHA256 = "c4f9fe43caac9f193679f97f8763337ea17cb02748dba0ef22d955ebb9c3a242"
 RAW = (b"From: sender@outside.test\r\nTo: visible@example.test\r\n"
        b"Message-ID: <gateway-proof@outside.test>\r\nSubject: MIME fidelity\r\n"
        b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=proof\r\n"
@@ -79,7 +79,7 @@ def main():
     binary = pathlib.Path(sys.argv[1]).resolve()
     assert hashlib.sha256(binary.read_bytes()).hexdigest() == BINARY_SHA256, "unqualified binary"
     version = subprocess.check_output([str(binary), "version"], text=True)
-    assert "0.9.5" in version
+    assert "0.9.8" in version
     processes = []
     with tempfile.TemporaryDirectory(prefix="kypost-gateway-check-") as directory:
         root = pathlib.Path(directory)
@@ -173,7 +173,7 @@ smtp tcp://127.0.0.1:{port} {{
                 pickup.ack.set()
                 wait_for(lambda: not list(spool.glob("*.meta")), "ACK did not retire spool item")
                 assert not list(spool.glob("*.body")), "ACK left message payload behind"
-                print(json.dumps({"result": "pass", "receiver": "maddy 0.9.5", "attempts": len(pickup.deliveries),
+                print(json.dumps({"result": "pass", "receiver": "maddy 0.9.8", "attempts": len(pickup.deliveries),
                                   "checks": ["reject unknown recipient and relay", "reject oversized message", "durable envelope incl Bcc",
                                              "SIGKILL restart replay", "stable spool ID", "MIME suffix exact",
                                              "ACK retires spool"]}))

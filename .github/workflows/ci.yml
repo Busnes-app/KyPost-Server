@@ -87,18 +87,24 @@ jobs:
           receiver="$RUNNER_TEMP/receiving-engine"
           mkdir -p "$receiver"
           curl --fail --location --retry 3 \
-            https://github.com/foxcpp/maddy/releases/download/v0.9.5/maddy-0.9.5-x86_64-linux-musl.tar.zst \
+            https://github.com/foxcpp/maddy/releases/download/v0.9.8/maddy-0.9.8-x86_64-linux-musl.tar.zst \
             -o "$receiver/maddy.tar.zst"
-          printf '%s  %s\n' 665cb3ffc43dcad0b904bb2792f31cd1025e484b0bacaf4ece06e2bd0091d5e2 "$receiver/maddy.tar.zst" | sha256sum -c -
-          tar --zstd -xf "$receiver/maddy.tar.zst" -C "$receiver" ./maddy-0.9.5-x86_64-linux-musl/maddy
-          ../scripts/check-maddy-fork.sh "$receiver/maddy-0.9.5-x86_64-linux-musl/maddy"
-          MADDY_PROOF_BINARY="$receiver/maddy-0.9.5-x86_64-linux-musl/maddy" \
+          printf '%s  %s\n' 71774e8cf8cd205cb6887c2cfb82933aaf4ab9201da4db62c58f530df179e28c "$receiver/maddy.tar.zst" | sha256sum -c -
+          tar --zstd -xf "$receiver/maddy.tar.zst" -C "$receiver" ./maddy-0.9.8-x86_64-linux-musl/maddy
+          curl --fail --location --retry 3 \
+            https://github.com/foxcpp/maddy/releases/download/v0.9.5/maddy-0.9.5-x86_64-linux-musl.tar.zst \
+            -o "$receiver/maddy-0.9.5.tar.zst"
+          printf '%s  %s\n' 665cb3ffc43dcad0b904bb2792f31cd1025e484b0bacaf4ece06e2bd0091d5e2 "$receiver/maddy-0.9.5.tar.zst" | sha256sum -c -
+          tar --zstd -xf "$receiver/maddy-0.9.5.tar.zst" -C "$receiver" ./maddy-0.9.5-x86_64-linux-musl/maddy
+          ../scripts/check-maddy-fork.sh "$receiver/maddy-0.9.8-x86_64-linux-musl/maddy"
+          MADDY_PROOF_BINARY="$receiver/maddy-0.9.8-x86_64-linux-musl/maddy" \
+            MADDY_LEGACY_PROOF_BINARY="$receiver/maddy-0.9.5-x86_64-linux-musl/maddy" \
             go test -race -count=1 -timeout=5m ./internal/app \
-              -run '^(TestNativeReceivingMaddyRuntime|TestHostedMXWire)$/^(direct|configured-limits|complete|peer-share|data|session)$'
-          MADDY_PROOF_BINARY="$receiver/maddy-0.9.5-x86_64-linux-musl/maddy" \
+              -run '^(TestNativeReceivingMaddyRuntime|TestHostedMXWire)$/^(direct|transitional-0\.9\.5|configured-limits|complete|peer-share|data|session)$'
+          MADDY_PROOF_BINARY="$receiver/maddy-0.9.8-x86_64-linux-musl/maddy" \
             go test -p 2 -race -count=1 -timeout=5m ./internal/app \
               -run '^TestCrossCellMaddyOutage$'
-          MADDY_PROOF_BINARY="$receiver/maddy-0.9.5-x86_64-linux-musl/maddy" RSPAMD_PROOF=true \
+          MADDY_PROOF_BINARY="$receiver/maddy-0.9.8-x86_64-linux-musl/maddy" RSPAMD_PROOF=true \
             go test -p 2 -race -count=1 -timeout=5m ./internal/app \
               -run '^TestForwardSMTPWireFixture$'
 

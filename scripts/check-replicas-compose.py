@@ -248,7 +248,7 @@ print("PASS hosted: two receiving servers on the shared volumes, each with its o
 
 mx_env = {"KYPOST_STAFF_ORG_ID": hosted["KYPOST_STAFF_ORG_ID"], "KY_CELLS": hosted["KY_CELLS"], "KYPOST_RECEIVING_HOSTNAME": "mx-a.example.test", "KYPOST_SMTP_BIND": "203.0.113.25",
           "KYPOST_MADDY_BINARY": "/opt/maddy", "KYPOST_RECEIVING_TLS_DIR": "/etc/mx-tls", "KYPOST_MX_DIR": "/etc/kypost-mx",
-          "KYPOST_MADDY_SHA256": "6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db"}
+          "KYPOST_MADDY_SHA256": "c4f9fe43caac9f193679f97f8763337ea17cb02748dba0ef22d955ebb9c3a242"}
 for missing in mx_env:
     result = compose(["docker-compose.mx.yml"], base_env | {k: v for k, v in mx_env.items() if k != missing})
     assert result.returncode != 0 and missing in result.stderr, f"MX profile rendered without {missing}: {result.stderr}"

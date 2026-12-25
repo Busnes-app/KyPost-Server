@@ -59,7 +59,7 @@ func TestMigrationImportsEveryFieldFromJSON(t *testing.T) {
 	if got := s.NativeDeliveryMode(); got != DeliveryModePull {
 		t.Errorf("NativeDeliveryMode = %q, want pull", got)
 	}
-	if subs := mustSubscriptions(t, s); len(subs) != 1 || subs[0].Endpoint != "https://push.example/a" || subs[0].Auth != "au" {
+	if subs := mustSubscriptions(t, s); len(subs) != 1 || subs[0].Endpoint != "https://push.example/a" || subs[0].Auth != "au" || subs[0].UserAgent != "" {
 		t.Errorf("notification subscriptions = %+v", subs)
 	}
 	devices := mustNativeDevices(t, s)
@@ -68,8 +68,8 @@ func TestMigrationImportsEveryFieldFromJSON(t *testing.T) {
 	}
 	d := devices[0]
 	if d.DeviceID != "dev-1" || d.Platform != "android" || d.PushToken != "tok" || d.DeviceName != "Phone" ||
-		d.AppVersion != "1.2" || d.UserID != "u1" || !d.MFAApprover || d.Transport != "fcm" || d.SecretHash != "sha256:abc" {
-		t.Errorf("device lost fields in migration: %+v", d)
+		d.AppVersion != "1.2" || d.UserID != "u1" || !d.MFAApprover || d.Transport != "fcm" || d.SecretHash != "sha256:abc" || d.UserAgent != "" {
+		t.Errorf("device lost fields, or kept its User-Agent, in migration: %+v", d)
 	}
 	notes, cursor, err := s.PullNotificationsAfterStrict("", 0)
 	if err != nil || len(notes) != 1 || notes[0].Title != "T" || notes[0].Data["k"] != "v" {

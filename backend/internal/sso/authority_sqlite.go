@@ -229,7 +229,7 @@ func authorityErr(err error) error {
 	if err == nil || errors.Is(err, ErrNativeMigration) || errors.Is(err, ErrNativeProvisioning) {
 		return err
 	}
-	return fmt.Errorf("%w: %w", ErrNativeProvisioning, err)
+	return fmt.Errorf("%w: %w: %w", ErrNativeProvisioning, ErrNativeUnavailable, err)
 }
 
 // The runtime DSN. It never uses immutable=1 (that ignores the WAL) and the

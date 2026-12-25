@@ -97,8 +97,14 @@ test use a loopback high port; no privileged user is needed.
 set -eu
 umask 077
 printf '%s  %s\n' \
-  6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db \
+  c4f9fe43caac9f193679f97f8763337ea17cb02748dba0ef22d955ebb9c3a242 \
   "$MADDY_BINARY" | sha256sum -c -
+```
+(Self-hosted installs also still accept the transitional Maddy 0.9.5 binary
+`6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db` with a startup
+reminder to switch to 0.9.8.)
+
+```sh
 receiver_config_tmp=$(mktemp "$CONFIG_DIR/receiving-config.XXXXXX")
 if kypost-server receiving config "$RECEIVING_LISTEN" "$RECEIVING_HOSTNAME" \
     "$RECEIVING_CERT" "$RECEIVING_KEY" > "$receiver_config_tmp"; then
@@ -645,7 +651,11 @@ hosted build on the replicas; public release images refuse multi mode:
   `KYPOST_RECEIVING_HOSTNAME`, `KYPOST_SMTP_BIND` (and `KYPOST_SMTP_PORT`, default 25),
   `KYPOST_MADDY_BINARY`, `KYPOST_MADDY_SHA256`, `KYPOST_RECEIVING_TLS_DIR` and `KYPOST_MX_DIR`.
   `KYPOST_MADDY_SHA256` is the engine's pinned hash; on a hosted MX the launcher checks the
-  mounted binary against it, not against the built-in 0.9.5 hash. `KYPOST_MX_DIR` holds
+  mounted binary against it, not against the built-in 0.9.8 (or transitional 0.9.5) hash.
+  **Rollout order:** deploy the updated KyPost image before or together with Maddy 0.9.8, one
+  MX host at a time, because older KyPost images emit bare `proxy_protocol`, which Maddy 0.9.8
+  refuses at start. Roll back in reverse (Maddy 0.9.5 before or together with the older KyPost
+  image), one MX host at a time. `KYPOST_MX_DIR` holds
   `mx.key` (step 2) and `remote.json` naming `/kypost/mx/mx.key`, both `0600` and owned by uid
   1000. The host keeps Maddy's state and its profile in memory only. `start-receiving.sh`
   fetches the profile from a replica at start and every 5 minutes, and restarts Maddy only when
@@ -755,7 +765,7 @@ Declared `MAIL FROM ... SIZE` or `BDAT` transfers above 320 KiB get an immediate
 320 KiB (including omitted or understated `SIZE`) get `552 5.3.4 "Feedback report
 exceeds 256 KiB"` from `receiving feedback`; omitted or understated `SIZE` `DATA`
 floods above 320 KiB stop buffering at 320 KiB and are permanently rejected (pinned
-Maddy 0.9.5 maps `go-smtp`'s `DATA` buffer size error to `554 5.0.0` on the wire
+Maddy 0.9.8 rejects with `552 5.3.4 Maximum message size exceeded` on the wire
 while logging `SMTP error 552: Maximum message size exceeded`). Alert on Maddy
 `DATA error` entries carrying either `exit_code=15` with
 `smtp_msg="Feedback report exceeds 256 KiB"` or
@@ -801,11 +811,12 @@ With Compose, add `-f docker-compose.mx-8gib.yml` after `docker-compose.mx.yml` 
 The profile allows its global number of simultaneous TCP sessions, including before
 `MAIL`, and its per-peer number per IPv4 address or IPv6 /64 by default (shared across both
 the primary mailbox listener and the optional `--feedback` listener in one proxy
-admission gate, with Maddy's concurrency and rate limits partitioned across the
-two listeners so their sum stays within the single qualified host budget: feedback
-gets a quarter of the sessions and a tenth of the transactions, mailbox the rest — 48/6
-sessions and 5,400/540 tx/min against 16/2 and 600/60 on `16gib`, and 18/3 and 2,025/203
-against 6/1 and 225/22 on `8gib`). The
+admission gate — 8 per peer on `16gib`, 4 per peer on `8gib` across both listeners — with
+Maddy's global concurrency and rate limits partitioned across the two listeners so their sum
+stays within the single qualified host budget: feedback gets a quarter of the global sessions
+and a tenth of the transactions, mailbox the rest — 48 mailbox / 16 feedback sessions and
+5,400/540 against 600/60 tx/min on `16gib`, and 18 mailbox / 6 feedback sessions and
+2,025/203 against 225/22 tx/min on `8gib`). The
 profile's limits are exact: an explicit global or per-peer sessions or transactions per
 minute **below or above** the profile's is refused at startup and profile generation,
 because the container limit holds only that many sessions. A

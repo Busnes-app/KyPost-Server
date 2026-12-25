@@ -24,7 +24,7 @@ H=/mnt                       # HOST_DIR is bind-mounted here inside the namespac
 DOMAIN=harness.test
 KYPOST_ORIGIN=https://mail.$DOMAIN:8443
 ISSUER=https://id.$DOMAIN
-MADDY_SHA=6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db
+MADDY_SHA=c4f9fe43caac9f193679f97f8763337ea17cb02748dba0ef22d955ebb9c3a242
 
 die() { echo "native-mail-harness: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null || die "missing $1"; }
@@ -288,8 +288,8 @@ cmd_up() {
   for c in unshare nsenter dnsmasq openssl certutil jq curl node go ip; do need "$c"; done
   [ -d "${KPH_KYIDENTITY_SRC:-}" ] || die "set KPH_KYIDENTITY_SRC to a KyIdentity-server checkout"
   [ -f "${KPH_FIXTURE:-}/src/index.js" ] || die "set KPH_FIXTURE to a kypost-demo-IMAP checkout with node_modules"
-  [ -f "${KPH_MADDY:-}" ] || die "set KPH_MADDY to the pinned Maddy 0.9.5 binary (see docs/DEVELOPMENT.md)"
-  [ "$(sha256sum "$KPH_MADDY" | cut -d' ' -f1)" = "$MADDY_SHA" ] || die "KPH_MADDY is not the qualified Maddy 0.9.5 binary"
+  [ -f "${KPH_MADDY:-}" ] || die "set KPH_MADDY to the pinned Maddy 0.9.8 binary (see docs/DEVELOPMENT.md)"
+  [ "$(sha256sum "$KPH_MADDY" | cut -d' ' -f1)" = "$MADDY_SHA" ] || die "KPH_MADDY is not the qualified Maddy 0.9.8 binary"
   [ -f "$REPO/frontend/dist/index.html" ] || die "build the frontend first (cd frontend && npm ci && npm run build)"
   [ ! -e "$HOST_DIR" ] || die "$HOST_DIR exists; run down first"
   mkdir -p "$HOST_DIR"/{bin,dns,logs,run,secrets,shots}

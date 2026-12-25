@@ -37,14 +37,14 @@ import (
 func TestForwardSMTPWireFixture(t *testing.T) {
 	binary := os.Getenv("MADDY_PROOF_BINARY")
 	if binary == "" {
-		t.Skip("set MADDY_PROOF_BINARY to pinned Maddy 0.9.5")
+		t.Skip("set MADDY_PROOF_BINARY to pinned Maddy 0.9.8")
 	}
 	payload, err := os.ReadFile(binary)
 	if err != nil {
 		t.Fatal(err)
 	}
 	digest := sha256.Sum256(payload)
-	if hex.EncodeToString(digest[:]) != "6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db" {
+	if hex.EncodeToString(digest[:]) != "c4f9fe43caac9f193679f97f8763337ea17cb02748dba0ef22d955ebb9c3a242" {
 		t.Fatal("unqualified Maddy binary")
 	}
 	const destination = "final@recipient.test"

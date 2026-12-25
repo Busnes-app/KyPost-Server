@@ -334,9 +334,9 @@ func (s *Server) dispatchPushChallenge(userID, challengeID string, ctx loginCont
 	}
 }
 
-// handlePushPoll reports the live status of a push challenge. In-memory only, so
-// the browser can poll it every ~1.5s. Missing/expired challenges report
-// "expired" with a 200 so the client reads a uniform {status} shape.
+// handlePushPoll reports the live status of a push challenge; the browser polls
+// it every ~1.5s. Missing/expired challenges report "expired" with a 200 so the
+// client reads a uniform {status} shape; one that cannot be read answers 503.
 func (s *Server) handlePushPoll(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ChallengeID string `json:"challengeId"`
@@ -345,8 +345,12 @@ func (s *Server) handlePushPoll(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
-	status, ok := s.mfaChallenges.PushStatus(strings.TrimSpace(req.ChallengeID))
-	if !ok {
+	status, err := s.mfaChallenges.PushStatus(strings.TrimSpace(req.ChallengeID))
+	if errors.Is(err, mfa.ErrUnavailable) {
+		writeTryLater(w)
+		return
+	}
+	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "expired"})
 		return
 	}
@@ -370,7 +374,7 @@ func (s *Server) handlePushFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	// The stamp is fixed at creation; read it before the challenge is consumed.
 	var proof proofStamp
-	if ch, ok := s.mfaChallenges.Get(strings.TrimSpace(req.ChallengeID)); ok {
+	if ch, err := s.mfaChallenges.Get(strings.TrimSpace(req.ChallengeID)); err == nil {
 		proof = challengeProof(ch.Proof)
 	}
 	id, secret := strings.TrimSpace(req.ChallengeID), strings.TrimSpace(req.FinishSecret)
@@ -388,6 +392,10 @@ func (s *Server) handlePushFinish(w http.ResponseWriter, r *http.Request) {
 		if _, err = s.mfaChallenges.ConsumePushApproval(id, secret); err == nil {
 			err = standing
 		}
+	}
+	if errors.Is(err, mfa.ErrUnavailable) {
+		writeTryLater(w)
+		return
 	}
 	if err != nil {
 		if errors.Is(err, mfa.ErrPushNotApproved) {
@@ -452,8 +460,12 @@ func (s *Server) handlePushRespond(w http.ResponseWriter, r *http.Request) {
 
 	// Load the challenge and enforce that the device's owner is the very user
 	// the challenge belongs to. This is the core cross-user protection.
-	ch, okCh := s.mfaChallenges.Get(challengeID)
-	if !okCh {
+	ch, err := s.mfaChallenges.Get(challengeID)
+	if errors.Is(err, mfa.ErrUnavailable) {
+		writeTryLater(w)
+		return
+	}
+	if err != nil {
 		http.Error(w, "invalid or expired challenge", http.StatusUnauthorized)
 		return
 	}
@@ -486,6 +498,10 @@ func (s *Server) handlePushRespond(w http.ResponseWriter, r *http.Request) {
 	// and this endpoint is reachable by anyone holding device credentials — so
 	// a client-side comparison would be decoration.
 	status, err := s.mfaChallenges.ResolvePushWithMatch(challengeID, device.DeviceID, req.Approve, strings.TrimSpace(req.MatchDigits))
+	if errors.Is(err, mfa.ErrUnavailable) {
+		writeTryLater(w)
+		return
+	}
 	if err != nil {
 		if errors.Is(err, mfa.ErrChallengeAlreadyResolved) {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "challenge already resolved", "status": status})

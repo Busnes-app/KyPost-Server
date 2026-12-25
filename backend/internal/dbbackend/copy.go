@@ -35,6 +35,9 @@ type Kind struct {
 	File         string
 	DDL          string
 	CreateSQLite func(path string) error
+	// AfterImport, if set, is SQL that ImportSQLite runs on the verified copy before the commit:
+	// DDL has run by then, on empty tables, so what it cleans up would come back with the rows.
+	AfterImport string
 }
 
 var (
@@ -707,6 +710,11 @@ func ImportSQLite(ctx context.Context, tx *sql.Tx, rel, kindName string, src *sq
 	// Every table's content, not just its count, must match the source before the commit.
 	for _, name := range order {
 		if err := verifyTable(ctx, src, tx, name, pg[name].cols); err != nil {
+			return nil, fmt.Errorf("%s: %w", rel, err)
+		}
+	}
+	if kind.AfterImport != "" {
+		if _, err := tx.ExecContext(ctx, kind.AfterImport); err != nil {
 			return nil, fmt.Errorf("%s: %w", rel, err)
 		}
 	}

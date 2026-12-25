@@ -228,8 +228,8 @@ validate_files() {
   done
   [[ $(stat -c %a "$2/privkey.pem") == 600 && $(stat -c %u "$2/privkey.pem") == 1000 ]] \
     || { warn 'The TLS key must be mode 0600 and owned by image UID 1000; arrange that on the host.'; return 1; }
-  [[ $(sha256sum "$1" | cut -d ' ' -f 1) == 6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db ]] \
-    || { warn 'The executable hash differs from the qualified Maddy 0.9.5 binary.'; return 1; }
+  [[ $(sha256sum "$1" | cut -d ' ' -f 1) == c4f9fe43caac9f193679f97f8763337ea17cb02748dba0ef22d955ebb9c3a242 ]] \
+    || { warn 'The executable hash differs from the qualified Maddy 0.9.8 binary.'; return 1; }
 }
 
 prepare_env() {

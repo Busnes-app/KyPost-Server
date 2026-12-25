@@ -50,6 +50,7 @@ ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS expires_at BIGINT NOT NULL D
 ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS book_org TEXT NOT NULL DEFAULT '';
 ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS hard_expires_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS native_signin BIGINT NOT NULL DEFAULT 0;
+` + purgeUserAgents + pgNoUserAgents + `
 CREATE INDEX IF NOT EXISTS native_devices_push ON native_devices(push_token, platform);
 CREATE TABLE IF NOT EXISTS pull_notifications (
  seq BIGINT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
@@ -163,11 +164,21 @@ ALTER TABLE spam_report_cancel_fences ADD COLUMN IF NOT EXISTS move_next_attempt
 // later rerun of pgSchema only drops untagged keys an older replica wrote.
 const purgeAddressWindows = `DELETE FROM security_windows WHERE (key LIKE 'lockout:%' OR key LIKE 'budget:%' OR key LIKE 'meter:%') AND key NOT LIKE '%:k2:%';`
 
+// purgeUserAgents empties the raw User-Agent of phones and browsers that older versions kept.
+// Nothing writes it any more; the device's own name says which one it is.
+const purgeUserAgents = `UPDATE native_devices SET user_agent = '' WHERE user_agent <> '';
+UPDATE notifications SET user_agent = '' WHERE user_agent <> '';`
+
+// pgNoUserAgents keeps them empty while a replica of an older version still writes them.
+const pgNoUserAgents = `
+CREATE OR REPLACE TRIGGER native_devices_no_user_agent BEFORE INSERT OR UPDATE ON native_devices FOR EACH ROW WHEN (NEW.user_agent <> '') EXECUTE FUNCTION kypost_catalog.no_user_agent();
+CREATE OR REPLACE TRIGGER notifications_no_user_agent BEFORE INSERT OR UPDATE ON notifications FOR EACH ROW WHEN (NEW.user_agent <> '') EXECUTE FUNCTION kypost_catalog.no_user_agent();`
+
 // Kind is the catalog kind of a state.db.
 const Kind = "state"
 
 func init() {
-	dbbackend.Register(dbbackend.Kind{Name: Kind, File: "state.db", DDL: pgSchema, CreateSQLite: createSQLite})
+	dbbackend.Register(dbbackend.Kind{Name: Kind, File: "state.db", DDL: pgSchema, CreateSQLite: createSQLite, AfterImport: purgeUserAgents})
 }
 
 // createSQLite creates or brings up to date the SQLite state database at path, as an
