@@ -3,6 +3,7 @@ package processor
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/mail"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/rules"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -195,6 +197,69 @@ func TestOutOfOfficeReplyLocal(t *testing.T) {
 	}
 }
 
+// Somebody who writes from address after address of their own, by a tag, gets one reply.
+func TestOutOfOfficeReplyCountsAPersonOnce(t *testing.T) {
+	h := newOOOHarness(t)
+	h.member = true
+	var raw [][]byte
+	stubAlignment(t, map[string]string{"alice+1@example.com": "alice+1@example.com", "alice+2@example.com": "alice+2@example.com", "alice@example.com": "alice@example.com"})
+	for i, from := range []string{"alice+1@example.com", "alice+2@example.com", "alice@example.com"} {
+		raw = append(raw, []byte(strings.ReplaceAll(strings.Replace(oooBase, "<m1@", fmt.Sprintf("<m%d@", i), 1), "alice@example.com", from)+"\r\nhi\r\n"))
+	}
+	uc := h.ctx(t, oooOn(), raw...)
+	for _, id := range []string{"1", "2", "3"} {
+		h.p.outOfOfficeReply(t.Context(), uc, imapadapter.Message{ID: id}, "bob@x.test")
+	}
+	if len(h.sent) != 1 || h.sent[0].to[0] != "alice+1@example.com" {
+		t.Fatalf("%d replies, want one, to the address used: %+v", len(h.sent), h.sent)
+	}
+}
+
+// What waits for a reply is the header of an encrypted message, or a readable one that is small.
+func TestLocalArrivalKeepsLittle(t *testing.T) {
+	const sealed = "From: a@x.test\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=b\r\n"
+	big := strings.Repeat("x", 1<<20)
+	for name, tc := range map[string]struct {
+		raw, unfit string
+		sealed     bool
+		kept       int
+	}{
+		"encrypted":            {raw: sealed + "\r\n" + big, sealed: true, kept: len(sealed) + 2},
+		"readable":             {raw: "From: a@x.test\r\n\r\nhi\r\n", kept: 22},
+		"readable and large":   {raw: "From: a@x.test\r\n\r\n" + big, unfit: "too_large"},
+		"a large header":       {raw: sealed + "X: " + big[:maxInlineHeaderBytes] + "\r\n\r\nx", unfit: "too_large"},
+		"nothing but a header": {raw: "From: a@x.test " + big, unfit: "unreadable"},
+	} {
+		a := trimArrival(sso.LocalArrival{Raw: []byte(tc.raw)})
+		if a.unfit != tc.unfit || a.sealed != tc.sealed || len(a.Raw) != tc.kept || cap(a.Raw) > tc.kept+64 {
+			t.Errorf("%s: %q, sealed %v, %d of %d bytes kept", name, a.unfit, a.sealed, len(a.Raw), cap(a.Raw))
+		}
+	}
+}
+
+// Replies end only when they are told to: not with the server's own signal to stop, since mail
+// still arrives then. What waits is answered first, and nothing runs afterwards.
+func TestLocalRepliesEndLast(t *testing.T) {
+	h := newOOOHarness(t)
+	var log bytes.Buffer
+	logger, err := logging.NewWithOutput(&log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.p.log = logger
+	ctx, cancel := context.WithCancel(t.Context())
+	take, stop := h.p.LocalReplies(ctx, nil)
+	cancel()
+	for range 5 {
+		take(sso.LocalArrival{Raw: []byte("From: a@x.test\r\n\r\nhi\r\n")})
+	}
+	stop()
+	if n := strings.Count(log.String(), `"reason":"account"`); n != 5 {
+		t.Fatalf("%d of 5 were looked at: %s", n, log.String())
+	}
+	stop() // twice does no harm
+}
+
 func TestOutOfOfficeReplyRemote(t *testing.T) {
 	msg := []byte(oooBase + "\r\nhi\r\n")
 	for name, tc := range map[string]struct {
@@ -256,6 +321,9 @@ func TestOutOfOfficeReplyNotSent(t *testing.T) {
 		"rule marks spam": func(_ *oooHarness, uc *userCtx) {
 			uc.rules = []rules.Rule{{ID: "r", Enabled: true, Match: rules.MatchGroup{Op: "allof", Conditions: []rules.Condition{{Field: "from", Comparator: "contains", Value: "alice"}}}, Actions: []rules.Action{{Type: "spam"}}}}
 		},
+		"rule moves to Junk": func(_ *oooHarness, uc *userCtx) {
+			uc.rules = []rules.Rule{{ID: "r", Enabled: true, Match: rules.MatchGroup{Op: "allof", Conditions: []rules.Condition{{Field: "from", Comparator: "contains", Value: "alice"}}}, Actions: []rules.Action{{Type: "move", Value: "junk"}}}}
+		},
 		"quota spent": func(h *oooHarness, _ *userCtx) {
 			q := h.p.cfg.SendQuota
 			if _, err := h.p.globalStore.AdmitSend(context.Background(), "x", h.userID, q.RecipientsPerDay, q.MessagesPerHour, q.RecipientsPerDay, time.Now().Unix()); err != nil {
@@ -289,6 +357,15 @@ func TestOutOfOfficeReplyNativeQueues(t *testing.T) {
 	j := h.queued[0]
 	if j.From != "bob@x.test" || len(j.Deliveries) != 1 || j.Deliveries[0].Recipients[0] != "alice@example.com" || len(j.Sent) == 0 || !j.AutoReply {
 		t.Fatalf("job %+v", j)
+	}
+	if left := time.Until(time.Unix(j.ExpiresAt, 0)); left < maxOOOWait-time.Minute || left > maxOOOWait {
+		t.Fatalf("it may wait for %v", left)
+	}
+	now := time.Now()
+	for end, want := range map[time.Duration]time.Duration{time.Minute: time.Minute, 48 * time.Hour: maxOOOWait} {
+		if got := oooExpiry(config.OutOfOffice{End: now.Add(end).Format(time.RFC3339)}, now).Sub(now).Round(time.Minute); got != want {
+			t.Errorf("away for %v more: the reply may wait for %v, want %v", end, got, want)
+		}
 	}
 }
 
@@ -328,12 +405,11 @@ func TestOutOfOfficeLocalNeedsEstablishedDomain(t *testing.T) {
 func TestOOOMaskedAndPlusAddresses(t *testing.T) {
 	own := map[string]bool{"bob@x.test": true}
 	settings := config.UserSettings{MaskedAddresses: []config.MaskedAddress{{Address: "quiet.otter.4821@x.test", State: "active"}}}
-	nativeOwn(own, map[string]sso.NativeAddress{
-		"quiet.otter.4821@x.test": {Mailbox: "m", State: "active"},
-		"sales@x.test":            {Mailbox: "m", State: "active"},
-		"paused@x.test":           {Mailbox: "m", State: "reserved"},
-		"theirs@x.test":           {Mailbox: "other", State: "active"},
-	}, "m", settings)
+	nativeOwn(own, []sso.NativeMailbox{{Addresses: []sso.NativeAddress{
+		{Address: "quiet.otter.4821@x.test", Mailbox: "m", State: "active"},
+		{Address: "sales@x.test", Mailbox: "m", State: "active"},
+		{Address: "paused@x.test", Mailbox: "m", State: "reserved"},
+	}}, {Addresses: []sso.NativeAddress{{Address: "theirs@x.test", Mailbox: "other", State: "active"}}}}, "m", settings)
 	if len(own) != 2 || !own["sales@x.test"] {
 		t.Fatalf("own %v", own)
 	}

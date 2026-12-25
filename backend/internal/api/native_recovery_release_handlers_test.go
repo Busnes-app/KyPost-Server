@@ -208,7 +208,7 @@ func TestNativeRestoreReleaseHTTPReleases(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := gatedCall(t, f.s, f.cookie, "POST", nativeReleasePath, `{"authSecret":"`+authSecretFor(f.s, "operator-test-password")+`","confirm":"original-host-decommissioned"}`, "")
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"released":true`) || !strings.Contains(w.Body.String(), `"alreadyReleased":false`) || releaseHeld(t, f.s) {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"released":true`) || !strings.Contains(w.Body.String(), `"alreadyReleased":false`) || !strings.Contains(w.Body.String(), "Run a KyIdentity resync now.") || releaseHeld(t, f.s) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	if record, released, err := f.s.ssoLifecycle.NativeRestoreReleased(f.s.stateDir); err != nil || !released || record.CompletedAt == nil {
