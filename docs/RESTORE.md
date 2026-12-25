@@ -637,6 +637,65 @@ PAIRING_SECRET must instead be rotated in `.env`. Rotate externally issued relay
 credentials at their provider and update the matching protected configuration.
 Never regenerate native-relay.key, imap-config.key or totp-secret.key: doing so strands encrypted data.
 
+### The bucket is lost
+
+For a hosted cell whose object storage is gone or can't be trusted any more, while a copy of the
+bucket and backups of the database exist. The database and the files come back together: the files
+from the copy into a **new** bucket, the database restored to a time that fits them.
+
+**What a copy must have**
+
+- Every object under the cell's prefix (`KYPOST_S3_PREFIX`), **with exactly the same key**. A
+  message is sealed to its key, so a file under another name never opens. The prefix, the cell and
+  the IDs in the key stay; only the bucket and the endpoint may change.
+- `<prefix>/cells/` holds the messages, `<prefix>/restore/` the marks of the [start
+  check](OPERATIONS.md#the-start-check-for-a-restored-database). Copy both.
+
+**Which time to restore the database to**
+
+Not later than the **start** of the last copy that finished. A message's file is stored before the
+database names it, so everything the database knew when the copy began is in the copy. The end of
+the copy is too late: messages that arrived meanwhile may be missing. An earlier time works too,
+up to 30 days: KyPost keeps the files of deleted messages that long. Files of a person or an
+organisation that was erased in between may be missing.
+
+**Steps**
+
+1. Keep every KyPost process stopped.
+2. Create the new bucket like the old one: private, versioning on, old versions kept for 35 days
+   ([object retention](STORAGE-AND-RECOVERY.md#hosted-object-retention)), and an app key that
+   can't delete versions. KyPost checks at its start only that versioning is on. Read the other
+   settings back yourself.
+3. Copy the files into it, compare the number of objects and their sizes with the copy, and let
+   the copying tool check its checksums.
+4. Restore the database to the time above.
+5. Set the new bucket and endpoint and run `kypost-server fence-restored-database`, as after
+   [every restore of a hosted database](OPERATIONS.md#after-restoring-a-hosted-database). **The
+   start check can't replace this here:** if the mark is missing from the copy, or isn't newer
+   than the database's, KyPost would start as if nothing had happened.
+6. Read `missingBodies` in its report before you run it again with `--confirm`: messages per
+   mailbox whose file isn't in the bucket. The command doesn't refuse because of it. If nearly all
+   are missing, the prefix, the cell or the bucket is wrong. If some are, look for them in the
+   copy first. It looks only for the name; a damaged file shows when the message is opened.
+7. Run `kypost-server accept-replica-config`, because the bucket is a setting that every replica
+   must share.
+8. Start KyPost and [release the cell](#releasing-a-hosted-cell-or-more-than-256-people).
+
+**Afterwards**
+
+- A message whose file is missing counts as lost after about an hour and opens again as soon as
+  the file is back under its key. If no older message of that mailbox can be read, nothing counts
+  as lost and the mailbox takes no new mail until a file is back; the log says so every hour
+  ([lost message bodies](OPERATIONS.md#lost-message-bodies)).
+- Files that are newer than the database belong to no message. They do no harm and are deleted
+  after 30 days. Mail that arrived after the restored time can't be brought back from them.
+- Until the release, KyPost still deletes files that were already due, and the files of
+  organisations that the database lists as deleted. It only hides them; the bucket keeps them for
+  35 days.
+- The 35 days start anew: versions from before the loss are not in the new bucket.
+
+This procedure hasn't been rehearsed with a copied bucket yet.
+
 ## Storage format migration
 
 Each container start runs `kypost-server migrate-native` as the runtime user before
