@@ -142,7 +142,7 @@ func writeRuleEditError(w http.ResponseWriter, err error, reason string) {
 	case errors.Is(err, ingress.ErrForwardDestination), errors.Is(err, sso.ErrNativeProvisioning):
 		http.Error(w, "verified forwarding destination unavailable", http.StatusNotFound)
 	default:
-		http.Error(w, reason, documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, reason, documentStatus(w, err, http.StatusInternalServerError))
 	}
 }
 

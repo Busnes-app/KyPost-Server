@@ -769,6 +769,12 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	signedIn := "" // whose name is recorded once the directory is released (the later defer runs first)
+	defer func() {
+		if signedIn != "" {
+			s.rememberIdentityName(signedIn, claims.Name, claims.IssuedAt)
+		}
+	}()
 	held, release, err := s.ssoLifecycle.LockDirectorySharedContext(r.Context())
 	if err != nil {
 		s.ssoFailure(w, "lifecycle", err)
@@ -863,6 +869,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to initialize session", http.StatusInternalServerError)
 		return
 	}
+	signedIn = user.ID
 
 	if browser && s.multiTenant() {
 		writeSSOLoopCookie(w, "", -1)
@@ -1038,7 +1045,6 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 			http.Error(w, "Access denied: this account is not available right now. Contact support.", http.StatusForbidden)
 			return users.User{}, standing
 		}
-		s.rememberIdentityName(user.ID, claims.Name)
 		return user, nil
 	}
 	if errors.Is(err, users.ErrNativeAccountConflict) {
@@ -1092,7 +1098,6 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 		http.Error(w, "failed to auto-provision user: "+errCreate.Error(), http.StatusInternalServerError)
 		return users.User{}, errCreate
 	}
-	s.rememberIdentityName(created.ID, claims.Name)
 	return created, nil
 }
 
@@ -1133,6 +1138,10 @@ func ssoUsernameWithSuffix(username, sub string) string {
 // callback does not, and `GET /api/logs` is already admin-only.
 func (s *Server) ssoFailure(w http.ResponseWriter, stage string, err error) {
 	s.logger.Error("SSO sign-in failed", "stage", stage, "error", err.Error())
+	if isSyncLockWait(err) { // nothing is broken, somebody else is just slow
+		writeTryLater(w)
+		return
+	}
 	http.Error(w, "Single Sign-On is unavailable right now. Ask an administrator to check the server logs.",
 		http.StatusBadGateway)
 }

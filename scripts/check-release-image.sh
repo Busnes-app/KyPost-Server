@@ -10,6 +10,10 @@ dir=$(mktemp -d)
 cid=$(docker create "$image")
 run=kypost-release-check-$$
 trap 'docker rm -f "$cid" "$run" >/dev/null 2>&1; rm -rf "$dir"' EXIT
+# The health probes run curl inside the container (HEALTHCHECK; docs/RECEIVING_SETUP.md, "Health").
+docker run --rm --network none --entrypoint curl "$image" --version >/dev/null ||
+  { echo "::error::$image has no curl, which the health probes run" >&2; exit 1; }
+
 docker cp -q "$cid:/usr/local/bin/kypost-server" "$dir/kypost-server"
 docker cp -q "$cid:/opt/kypost/frontend" "$dir/frontend"
 

@@ -28,6 +28,8 @@ export type DevicesProps = {
    * counts) needs the same join, and a second copy here could disagree with it.
    */
   deviceRows?: DeviceRow[];
+  /** Phones that only have to sign in again: not listed, but revoked with the rest. */
+  endedDevices?: number;
   devicesError?: string;
   refreshDevices?: () => Promise<void>;
   deliveryMode?: NativeDeliveryMode;
@@ -51,6 +53,7 @@ export function Devices({
   refreshStatus = noopAsync,
   setMessage = noop,
   deviceRows = [],
+  endedDevices = 0,
   devicesError = "",
   refreshDevices = noopAsync,
   deliveryMode = "push",
@@ -345,8 +348,15 @@ export function Devices({
           </div>
         </div>
 
-        {deviceRows.length > 0 ? (
+        {deviceRows.length > 0 || endedDevices > 0 ? (
           <div className="sec-section">
+            {endedDevices > 0 ? (
+              <p className="sec-muted">
+                {endedDevices === 1 ? "1 phone was" : `${endedDevices} phones were`} signed out in the last 100
+                days, for example by a new password, and kept {endedDevices === 1 ? "its" : "their"} mail. If one is
+                lost, revoke every paired device: these phones then delete their mail too, as soon as they connect.
+              </p>
+            ) : null}
             <div className="sec-actions">
               <button
                 type="button"

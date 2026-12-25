@@ -234,7 +234,7 @@ func TestNativeProvisioningConcurrentReservationsAndRevocation(t *testing.T) {
 	nativeDesired(t, s, "three", "three@example.test", 1, true)
 	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	go func() {
-		_, e := s.reconcileNativeMailbox(root, nativeIssuer, "three", "local-three", "example.test", nativeLimits, func(root string, o mailbox.Owner, a string, l mailbox.Limits) (string, error) {
+		_, e := s.reconcileNativeMailboxContext(context.Background(), root, nativeIssuer, "three", "local-three", "example.test", nativeLimits, false, func(_ context.Context, root string, o mailbox.Owner, a string, l mailbox.Limits) (string, error) {
 			close(entered)
 			<-release
 			return mailbox.PrepareAccount(root, o, a, l)
@@ -271,7 +271,7 @@ func TestNativeProvisioningCrashHelper(t *testing.T) {
 	}
 	root, mode := os.Getenv("KYPOST_NATIVE_PROVISION_ROOT"), os.Getenv("KYPOST_NATIVE_PROVISION_MODE")
 	s := NewLifecycleStore(config)
-	_, err := s.reconcileNativeMailbox(root, nativeIssuer, "one", "local-one", "example.test", nativeLimits, func(root string, o mailbox.Owner, address string, l mailbox.Limits) (string, error) {
+	_, err := s.reconcileNativeMailboxContext(context.Background(), root, nativeIssuer, "one", "local-one", "example.test", nativeLimits, false, func(_ context.Context, root string, o mailbox.Owner, address string, l mailbox.Limits) (string, error) {
 		if mode == "after" {
 			if _, e := mailbox.PrepareAccount(root, o, address, l); e != nil {
 				return "", e

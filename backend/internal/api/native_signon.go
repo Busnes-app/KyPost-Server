@@ -68,6 +68,11 @@ func (s *Server) handleNativeSignOn(w http.ResponseWriter, r *http.Request) {
 // exclusive when auto-provisioning), runs admission and subscriber lookup, and
 // releases the fence before returning so the caller's SPKI probe runs unlocked.
 func (s *Server) admitNativeSignOn(ctx context.Context, w http.ResponseWriter, claims *sso.SSOTokenClaims, settings sso.SSOSettings, fence proofStamp) (store *state.Store, account, subscriberID string, id sso.SessionIdentity, ok bool) {
+	defer func() { // after the directory is released: the later defer runs first
+		if ok {
+			s.rememberIdentityName(account, claims.Name, claims.IssuedAt)
+		}
+	}()
 	held, release, err := s.ssoLifecycle.LockDirectorySharedContext(ctx)
 	if err != nil {
 		s.ssoFailure(w, "lifecycle", err)

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { APP_NAME } from "../../brand";
+import { APP_NAME, profile } from "../../brand";
 import { HttpError, deleteJSON, getJSON, postJSON, putJSON, toErrorMessage } from "../../api/client";
 
 export type MaskedAddress = { address: string; note: string; state: "active" | "paused" | "deleted"; createdAt: number; expiresAt?: number };
@@ -11,6 +11,11 @@ const EXPIRY = [
   { value: "7d", label: "Disposable: 7 days" },
   { value: "30d", label: "Disposable: 30 days" },
 ];
+
+// On the hosted service no customer's administrator can set a masked domain up.
+const NO_MASKED_DOMAIN = profile !== "ky"
+  ? "Masked addresses aren't available yet."
+  : "Your administrator has not set up masked addresses on this server yet.";
 
 const when = (unix: number) => new Date(unix * 1000).toLocaleString();
 
@@ -100,7 +105,7 @@ export function Addresses() {
       <h4>Masked addresses</h4>
       <p className="config-muted">A random address that forwards to your inbox, so a shop or newsletter never learns your real one. Replies and new mail you send from it go out as the masked address. Pause one to refuse its mail; delete it when it gets spam. A deleted address is never given to anyone else.</p>
       {state.membersCantMail && (state.maskedDomains.length > 0 || current.length > 0) && <p className="notice notice-warning" role="note">People who use {APP_NAME} can&apos;t write to a masked address yet. Everyone else can.</p>}
-      {state.maskedDomains.length === 0 ? <p>Your administrator has not set up masked addresses on this server yet.</p> : <>
+      {state.maskedDomains.length === 0 ? <p>{NO_MASKED_DOMAIN}</p> : <>
         <div className="config-actions">
           {state.maskedDomains.length > 1 && <label>
             <div>Domain</div>

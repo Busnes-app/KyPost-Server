@@ -130,8 +130,13 @@ const (
 	ExclusiveExisting                 // fsutil.LockExistingFileContext: never creates the directory
 )
 
+// fileLockWait bounds the wait for a file lock whose caller set no WithLockDeadline, as the
+// fences bound theirs (state.fenceWait). Longer than theirs: a slow disk is no fault, and here
+// one process does everything. A variable so tests can shorten it.
+var fileLockWait = 30 * time.Second
+
 // ErrLockWait reports that a file lock was not acquired within the caller's
-// WithLockDeadline wait budget. Table-mode callers receive state.ErrFenceWait.
+// WithLockDeadline wait budget, or without one within fileLockWait. Table-mode callers receive state.ErrFenceWait.
 var ErrLockWait = errors.New("vol: lock wait timed out")
 
 type lockDeadlineKey struct{}
@@ -166,15 +171,13 @@ func Lock(ctx context.Context, path, name string, mode LockMode) (context.Contex
 		return m.fence(ctx, name, mode == Shared)
 	}
 	deadline, hasBudget := LockDeadline(ctx)
-	if hasBudget && !time.Now().Before(deadline) {
+	if !hasBudget {
+		deadline = time.Now().Add(fileLockWait)
+	} else if !time.Now().Before(deadline) {
 		return nil, nil, fmt.Errorf("%w: %s", ErrLockWait, name)
 	}
-	waitCtx := ctx
-	if hasBudget {
-		var cancel context.CancelFunc
-		waitCtx, cancel = context.WithDeadline(ctx, deadline)
-		defer cancel()
-	}
+	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	var release func()
 	var err error
 	switch mode {
@@ -188,7 +191,7 @@ func Lock(ctx context.Context, path, name string, mode LockMode) (context.Contex
 		release, err = fsutil.LockFileContext(waitCtx, path)
 	}
 	if err != nil {
-		if hasBudget && waitCtx.Err() != nil && ctx.Err() == nil {
+		if waitCtx.Err() != nil && ctx.Err() == nil {
 			return nil, nil, fmt.Errorf("%w: %s", ErrLockWait, name)
 		}
 		return nil, nil, err
