@@ -489,11 +489,12 @@ Before you start, have ready:
 - **The ID of this server's connection:** at KyIdentity, Administration › Suite sync › ⋯ at this
   server's connection › **Sign for a recovery** shows it. Compare the server's address beside it.
 - **The fingerprint of the pairing secret:** the SHA-256, in hexadecimal, of the secret as text.
-  Run this in KyPost's own environment. It prints the fingerprint, not the secret:
+  Run this in KyPost's container, or with the same settings. It prints only the fingerprint, 64
+  characters. If it also shows an error, the file wasn't read and the number is worthless:
 
   ```sh
-  if [ -n "$PAIRING_SECRET" ]; then printenv PAIRING_SECRET; else cat "${PAIRING_SECRET_FILE:-$SECRET_DIR/pairing.key}"; fi |
-    sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | tr -d '\n' | sha256sum
+  if [ -n "$PAIRING_SECRET" ]; then printenv PAIRING_SECRET; else cat "${PAIRING_SECRET_FILE:-${SECRET_DIR:-/kypost/private}/pairing.key}"; fi |
+    sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | tr -d '\n' | sha256sum | cut -d' ' -f1
   ```
 - **Your second factor, for every confirmation:**
 
