@@ -159,7 +159,7 @@ func readableExportProof(t *testing.T, browser string, extraMB int) {
 				continue
 			}
 			if f.Name == "messages-missing.txt" {
-				if !strings.HasSuffix(name, "-to-be-continued.zip") || !strings.Contains(string(body), "INBOX\t") {
+				if !strings.HasSuffix(name, "-to-be-continued.zip") || !strings.Contains(string(body), "Work/Client\t3") {
 					t.Errorf("%s:\n%s", name, body)
 				}
 				missing++
