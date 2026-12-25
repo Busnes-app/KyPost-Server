@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
 )
@@ -96,5 +99,30 @@ func TestCalendarEnrolledAsksForTheKey(t *testing.T) {
 	bindOrg(t, f.srv, db, u, orgA)
 	if rec := postEnrolled(t, f.srv, kycalSecret, "en-2", who); rec.Code != http.StatusOK || wanted() != 1 {
 		t.Fatalf("hosted: %d %s", rec.Code, rec.Body)
+	}
+	// Switching the calendar off deletes the key at once.
+	key := ingress.CalendarKey{Owner: f.userID, Cell: "c", Account: "a", Version: 1, Key: []byte("k"), Hash: "h"}
+	if err := h.SetCalendarKey(t.Context(), key); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ body, hash string }{{`{"enabled":true}`, "h"}, {`{"enabled":false}`, ""}} {
+		req := httptest.NewRequest(http.MethodPut, "/api/settings/kycalendar", strings.NewReader(c.body))
+		authRequestAs(f.srv, req, f.userID)
+		rec := httptest.NewRecorder()
+		f.srv.routes().ServeHTTP(rec, req)
+		if k, err := h.CalendarKeyOf(t.Context(), f.userID); rec.Code != http.StatusOK || err != nil || k.Hash != c.hash {
+			t.Fatalf("%s: %d %s, key %q, %v", c.body, rec.Code, rec.Body, k.Hash, err)
+		}
+	}
+	// PostgreSQL holds the store: a replica whose folder is still missing finds it all the same.
+	if dbbackend.Postgres() {
+		if err := os.RemoveAll(filepath.Join(f.srv.stateDir, "receiving")); err != nil {
+			t.Fatal(err)
+		}
+		again, err := f.srv.openHolding()
+		if err != nil || again == nil {
+			t.Fatal("the store isn't found without its local folder", err)
+		}
+		_ = again.Close()
 	}
 }

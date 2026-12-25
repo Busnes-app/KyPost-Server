@@ -19,6 +19,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/backup"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -79,6 +80,13 @@ func TestFenceRestoredCommand(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	calendarKey := func(work func(h *ingress.Store) error) error {
+		h, err := ingress.Open(filepath.Join(stateDir, "receiving"), ingress.ReceivingLimits)
+		if err != nil {
+			return err
+		}
+		return errors.Join(work(h), h.Close())
+	}
 	held := func() (held bool, started int) {
 		t.Helper()
 		inside(func(_ *users.Store, st *state.Store, _ *sql.DB) error {
@@ -116,6 +124,17 @@ func TestFenceRestoredCommand(t *testing.T) {
 			return err
 		}
 		if err := tenancy.SetMailboxMembers(t.Context(), orgs, "mbx-empty", nil); err != nil {
+			return err
+		}
+		if err := calendarKey(func(h *ingress.Store) error {
+			if err := h.WantCalendarKey(t.Context(), "member", "org-1"); err != nil {
+				return err
+			}
+			if _, err := h.ClaimCalendarKeys(t.Context(), time.Now(), 1); err != nil {
+				return err
+			}
+			return h.SetCalendarKey(t.Context(), ingress.CalendarKey{Owner: "member", Cell: "c", Account: "a", Version: 1, Key: []byte("k"), Hash: "h"})
+		}); err != nil {
 			return err
 		}
 		return tenancy.SetMailboxMembers(t.Context(), orgs, "mbx-shared", []string{"member"})
@@ -248,6 +267,18 @@ func TestFenceRestoredCommand(t *testing.T) {
 			t.Fatalf("attempt %d: held %v, %d runs audited", attempt, held, started)
 		}
 	}
+	// A calendar key from before the restore is gone, and asked for again before anything is sealed.
+	inside(func(*users.Store, *state.Store, *sql.DB) error {
+		return calendarKey(func(h *ingress.Store) error {
+			if k, err := h.CalendarKeyOf(t.Context(), "member"); err != nil || k.Hash != "" || len(k.Key) != 0 {
+				return fmt.Errorf("calendar key after the restore: %+v %w", k, err)
+			}
+			if wanted, err := h.ClaimCalendarKeys(t.Context(), time.Now(), 1); err != nil || len(wanted) != 1 {
+				return fmt.Errorf("asked for again: %v %w", wanted, err)
+			}
+			return nil
+		})
+	})
 	if err := starts(); err != nil {
 		t.Fatal("a start on the fenced database:", err)
 	}

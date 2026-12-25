@@ -79,6 +79,17 @@ type ArrivalResult struct {
 	NoUser  bool   // the account has no calendar any more: forget its key
 }
 
+// Answered reports whether KyCalendar itself answered about this one account or part. A proxy, a
+// deploy, an outage, a wrong secret or a limit is no answer: every other request would get the same.
+func Answered(status int, body []byte) bool {
+	switch {
+	case status >= http.StatusInternalServerError, status == http.StatusTooManyRequests, status == http.StatusUnauthorized,
+		status == http.StatusNotFound && Outcome(body) != "no_user":
+		return false
+	}
+	return json.Valid(body)
+}
+
 // ArrivalAnswer reads KyCalendar's answer (contract 4b). Whatever isn't listed is tried again.
 func ArrivalAnswer(status int, body []byte) ArrivalResult {
 	code := Outcome(body)
@@ -103,10 +114,13 @@ func ArrivalAnswer(status int, body []byte) ArrivalResult {
 // key lies in the secret store only: with the database alone nobody can test an address.
 type Tags struct{ key []byte }
 
+// TagsKeyFile is the name of the key's file in the secret store.
+const TagsKeyFile = "calendar-hash.key"
+
 // LoadTags reads calendar-hash.key. It never creates it: every replica and the receiving process
 // need the same one.
 func LoadTags() (*Tags, error) {
-	key, err := cryptutil.LoadKey(config.SecretFile("KYPOST_CALENDAR_HASH_KEY_FILE", "calendar-hash.key"))
+	key, err := cryptutil.LoadKey(config.SecretFile("KYPOST_CALENDAR_HASH_KEY_FILE", TagsKeyFile))
 	if err != nil {
 		return nil, err
 	}

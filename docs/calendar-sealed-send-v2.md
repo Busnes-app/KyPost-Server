@@ -138,6 +138,8 @@ An answer in neither table is tried again until `expires` and counted as `unknow
 guest still waits and no attempt is running, KyPost ends it as `failed` with `superseded` in the
 transaction that stores the newer one. If an attempt is running, the newer one waits for its end. So
 a cancellation never overtakes its invitation.
+KyPost takes the order in which messages arrive. So KyCalendar's server drops an older one that it hasn't
+handed over yet when the browser gives it a newer one about the same event for the same guest.
 
 ### 3c. Limits
 
@@ -150,7 +152,7 @@ Counted in KyPost, per guest, with keyed hashes (4.6):
 | One address, across all senders | 20 new in 24 hours, then `409 address_limit` with a general text |
 | One open invitation | 3 changes in 24 hours, 10 over its life. Then `invite_limit` for the day, `too_many_changes` for good |
 | Cancellation of an open invitation | Free, never refused by a limit, one for each |
-| Cancellation after the entry has ended | A count of its own: 25 in 24 hours for a person, 5 to the same address. The limits for new invitations don't change |
+| Cancellation without an open entry | A count of its own for a person: 25 in 24 hours, 5 to the same address. For the organization and for one address across all senders it counts as a new invitation, within the same limits |
 
 - **New** is a `REQUEST` with no open entry for person, event and address. **Open** ends when the
   cancellation was handed over, or when the event ends.
@@ -161,10 +163,11 @@ Counted in KyPost, per guest, with keyed hashes (4.6):
   number of open invitations answers `too_many_open`.
 - What KyPost refused, or what ended without leaving, isn't counted.
 - **Hourly limits don't apply to calendar mail,** neither the person's nor the organization's: a list
-  has up to 25 guests. New invitations and answers count towards the day's recipients. Changes and
-  cancellations of open invitations don't.
-- **A tenth of the installation's daily budget is reserved:** ordinary mail and new invitations stop
-  at 90 %; changes and cancellations go on to 100 %. Beyond that, mail waits until it expires, a
+  has up to 25 guests. New invitations, answers and cancellations without an open entry count towards
+  the day's recipients. Changes and cancellations of open invitations don't.
+- **A tenth of the installation's daily budget is reserved:** ordinary mail, new invitations
+  and cancellations without an open entry stop at 90 %; changes and cancellations of open invitations
+  go on to 100 %. Beyond that, mail waits until it expires, a
   cancellation too. The page then shows *Not sent* and offers "Try again".
 
 ### 3d. The mail
@@ -209,12 +212,20 @@ calendar this way.
 
 **Nothing here delays, changes or refuses the mail.** Any fault, limit or crash in steps 1 to 5 means:
 the mail arrives as always, without a part for KyCalendar. Together the steps have 2 seconds, DNS
-included.
+included. At most 4 mails are searched at a time in one process; with no place free the mail goes on at
+once (`busy`). A search is ended, not left running, when its time is over.
+
+**Looked at or not is written down with the mail.** The receiving process marks each copy it has done
+steps 1 to 6 for, taken or not, and the old way (version 1) leaves marked mail alone. Without the mark
+the old way applies. So nothing is handed over twice or forgotten while servers of two versions run
+side by side.
 
 #### 4.2a Finding the object
 
+- The mail's own header: at most 256 KiB and 1,000 fields, names in ASCII. Beyond that there is no part.
 - Walk the MIME tree directly: at most 10 levels, 100 parts, 1 MiB of decoded calendar data. Never
-  into `message/rfc822`, `message/global` or a signed or encrypted container.
+  into `message/rfc822`, `message/global` or a signed or encrypted container. A calendar part or a
+  container whose `Content-Type` can't be read, or a part that is cut off: `unreadable`.
 - Collect every part of type `text/calendar` and every `application/ics`. At least one
   `text/calendar` must have a `method=`, and it must equal the object's `METHOD`.
 - Bring each into one form, **the plain form**: decode the transfer encoding; charset `utf-8`,
@@ -229,19 +240,22 @@ included.
   `VEVENT`. `REQUEST` and `CANCEL`: 1 to 100, with one `UID` and one `ORGANIZER`. A task or anything
   else isn't taken.
 - `REPLY`: exactly one `ATTENDEE`, counted **as written**, before anything is parsed away. It must be
-  a `mailto:` and equal From. Two of them, one that isn't a `mailto:`, or another address: not taken.
+  a `mailto:` and equal From. An address has at most 254 bytes, all ASCII; anything else counts as "not
+  a `mailto:`". Two of them, one that isn't a `mailto:`, or another address: not taken.
 - What isn't taken by the rules of this section has the code `not_a_meeting`, unless another is named.
 
 #### 4.2b Checking the sender
 
 In KyPost's own code, not from what the spam filter reports.
 
-- Exactly one `From` with one mailbox, one `Content-Type`, at most one `MIME-Version` and one
-  `Content-Transfer-Encoding`, counted as the verifier reads names.
+- Exactly one `From` with one mailbox. Its display name isn't decoded, so any character set may stand
+  there; a list, a group or an empty entry is refused. One `Content-Type`, at most one `MIME-Version`
+  and one `Content-Transfer-Encoding`, counted as the verifier reads names.
 - Up to 10 DKIM signatures are checked, those with `d=` equal to the From domain first. More than 10
-  don't spoil a valid one among them.
-- A signature with `l=` never counts. One with an `i=` whose part before the `@` isn't empty and isn't
-  From's never counts.
+  don't spoil a valid one among them. One that fits is enough, wherever it stands, and a tag KyPost
+  doesn't know changes nothing.
+- A signature with `l=` never counts. One with an `i=` counts only if that has exactly one `@`, the
+  domain after it equals `d=` (a subdomain doesn't), and the part before it is empty or From's.
 
 | `proof` | When |
 |---|---|
@@ -252,6 +266,11 @@ In KyPost's own code, not from what the spam filter reports.
 Without one of the three the part isn't taken, and not when DNS doesn't answer in time either.
 `provider` is a company at such a provider without a signature of its own. It says nothing about the
 person, so it never counts by itself (section 8).
+
+- **Checked once, at arrival, and kept.** Some signatures are void after 7 days. So `proof` is bound into
+  the sealed part (4.5), and neither a retry nor a restore nor the page checks the mail again.
+- **Nothing rests on To, Cc, Reply-To or In-Reply-To.** Outlook doesn't sign them. Whom a message is about
+  comes only from the calendar object, and whom it is for from the mailbox that got it.
 
 ### 4.3 Who hands it over
 
@@ -293,10 +312,13 @@ reads the full object.
    `COMMENT`, `CATEGORIES`, `CONTACT` or `DESCRIPTION` twice. From the table only `ATTENDEE`, `RDATE`
    and `EXDATE` may stand more than once in one component. Another one from the table that stands
    twice, or in a property from the table a parameter that stands twice or a value with a control
-   character other than a tab: `unreadable`. The finished skeleton is at most 64 KiB.
+   character other than a tab: `unreadable`. All parameters of such a property are judged, also those
+   that are left out, and also `METHOD`, `VERSION` and an `ATTENDEE` that isn't a `mailto:`. The finished
+   skeleton is at most 64 KiB.
 9. A `VTIMEZONE` belongs to a `TZID` parameter when its own `TZID`, with the text escapes (`\,` and the
-   like) undone, is the same. A name without a `VTIMEZONE` stays as it is. Two
-   `VTIMEZONE`s for one name that is used: `unreadable`.
+   like) undone, is the same. The parameter itself is taken as it stands, nothing in it is undone. A name
+   without a `VTIMEZONE` stays as it is. Two `VTIMEZONE`s for one name that is used, or two `TZID`s in
+   one `VTIMEZONE`: `unreadable`.
 
 ### 4.4a What stays readable, where, and for how long
 
@@ -307,7 +329,7 @@ reads the full object.
 | **Skeleton of an invitation or cancellation:** times, repeats, status, addresses of organizer and guests with their answers. **No** title, place, notes, links or names | The same | In KyPost the same. In KyCalendar's inbox at most 90 days; once filed, as long as the event |
 | The sender's address, method, `proof`, times of arrival and expiry | KyPost's database, inside the same encrypted row | As the row |
 | In the open: a random row ID, organization, account, size, next attempt, expiry, keyed hashes of the sender's address and domain | KyPost's database | As the row |
-| Keyed hash "this person got this invitation" (4.6) | KyPost's database | The newest 2,000 for each person, at most 400 days |
+| Keyed hash "this person got this invitation" (4.6) | KyPost's database | The newest 2,000 for each person, at most 400 days, 1,000,000 for the server |
 
 **The key of that row** is the organization's data key, as for mail to people without a mail key, with
 `bind("calendar-part/1", org_id, account, event_id)` bound in. The receiving and the main process can
@@ -316,7 +338,7 @@ aren't in it: they are sealed to the person.
 
 **Logs, metrics, error reports:** a random ID for each part, one code from a fixed list
 (`handed_over`, `no_key`, `not_signed`, `two_parts`, `too_large`, `unreadable`, `not_a_meeting`,
-`stale_key`, `refused`, `queue_full`, `expired`) and counts of these codes. Never an address, a
+`stale_key`, `refused`, `queue_full`, `expired`, `busy`) and counts of these codes. Never an address, a
 domain, a `UID`, a method, a time of the event, a parser's or DNS server's text, or a hash made from
 them.
 
@@ -375,7 +397,12 @@ mail itself is there.
 from one domain 100, because all guests of an event may use one provider; for each organization
 16 MiB, for the whole server 256 MiB, all counted in the transaction that stores the part. So one
 organization whose parts can't be handed over never uses up the room of the others. When full, the new
-part is dropped and counted; the mail arrives as always.
+part is dropped and counted; the mail arrives as always. These tables have their own bounds and never
+count towards the room for mail.
+
+**An outage is one wait, not many:** the first call that gets no usable answer (none in time, 401, 5xx, a
+404 without a known code, or no JSON) ends the pass. While an organization is suspended its parts wait,
+and no key is asked for.
 
 **4d. "Key set or replaced"** (KyCalendar → KyPost): as version 1, but at every key change, not only
 the first. It carries no key.
@@ -453,14 +480,15 @@ Event type `kycalendar.itip.states`, a fresh event ID each time.
 
 ## 8. What KyCalendar does with an arrived part
 
-**An answer.** The browser opens it and compares the skeleton. Then:
+**An answer.** The browser opens it and compares the skeleton. Then the first line that fits:
 
 | | |
 |---|---|
+| `ORGANIZER` isn't the organizer address of the stored event, in any mix of capitals, or is missing; or the event isn't the account's own | Shown as history, whatever its `proof`. Never counts and is never offered: every guest knows the `UID`, and an answer to somebody else, passed on, is still signed as it was |
 | Not on the list, or removed | Shown as history |
 | `RECURRENCE-ID` in it (until single dates are built) | "Answered for one date. Open the mail." |
 | `proof` is `sender`, version known, time, repeats and place unchanged since | Counts: "answered by e-mail" |
-| No `SEQUENCE`, or 0 while the guest has a higher version (some programs do this) | Counts only if time, repeats and place never changed since this guest's first invitation |
+| `proof` is `sender`, and no `SEQUENCE`, or 0 while the guest has a higher version (some programs do this) | Counts only if time, repeats and place never changed since this guest's first invitation |
 | Everything else, and always with `sender_partly` or `provider` | Offered with "Accept as current answer", beside the sender's address as it arrived and "Nobody has proven who sent this answer." |
 
 - **Order:** by `SEQUENCE`, then `DTSTAMP`. A `DTSTAMP` later than the arrival counts as the arrival,
@@ -473,11 +501,21 @@ Event type `kycalendar.itip.states`, a fresh event ID each time.
 **An invitation** is shown as "not confirmed", blocks no time, and never replaces an event from a
 signed invitation without a question.
 
-**A cancellation** marks an event only with `proof` `sender` or `sender_partly`, only if the
-invitation came from the same organizer address by mail, and only if one of its `ATTENDEE`s is the
-account's own address: somebody who was removed gets a cancellation too, and could pass it on, signed
-as it is. Any other is shown as "not confirmed" beside the event, which stays. It never deletes. If the
-calendar never had the event, it is still shown, with its time and without a title.
+**A change or a cancellation** touches an event that is already there only if all of this holds:
+
+1. `proof` is `sender`. With `sender_partly` the signature doesn't say how the mail is divided into
+   parts, so text that the organizer only passed on could pass for their own.
+2. The invitation came from the same organizer address by mail.
+3. One of its `ATTENDEE`s is the account's own address. Somebody else's mail, passed on, is still signed
+   as it was.
+4. It isn't older than the newest message about this event that counted: `SEQUENCE` first (none is 0),
+   then `DTSTAMP`, capped at the arrival as above. An old cancellation that arrives again never ends a
+   meeting that was set up anew since.
+
+An older one is shown as history, any other as "not confirmed" beside the event, which stays as it is.
+If only 1 is missing, the page offers to apply it, beside "Nobody has proven who wrote this." A
+cancellation marks the event and never deletes it. If the calendar never had the event, a cancellation
+is still shown, with its time and without a title.
 
 **Inbox entries that came by mail end after 90 days**, filed or not.
 
@@ -497,8 +535,10 @@ keys in it are test keys.
 | `mails` | Object and `record`, and the exact subject and text of the mail (3d), or the answer |
 | `senders` | Signed mails with their DNS records, and the `proof` each gives (4.2b) |
 | `skeletons` | Mail parts and the exact skeleton cut from them |
+| `arrived_mails` | Two whole mails as Outlook and Gmail build them: the calendar part is that of the skeleton named in `calendar_of`; `signatures` in their order, for a test that signs with keys of its own |
 | `invitations` | Which arrived ones are recorded (4.6) |
-| `cancellations` | Which arrived ones mark the event (8) |
+| `arrived_answers` | What becomes of an arrived answer (8). `event` is the stored one; `unchanged`: the version is known, and time, repeats and place are the same since |
+| `cancellations` | Which arrived ones mark the event (8). `held` is the newest message that counted |
 
 In `mails`, `changes` are applied to the named object one after the other, each `find` standing
 exactly once by then. The mail's lines are joined with CRLF and end with one. `answer` stands in place

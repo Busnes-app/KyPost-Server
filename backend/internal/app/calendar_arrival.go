@@ -44,15 +44,27 @@ func (r *receivingRuntime) openCalendarParts() error {
 	return nil
 }
 
+// calendarSlots are the searches that may run at a time in this process. A mail that finds none free
+// goes on at once without a part.
+var calendarSlots = make(chan struct{}, 4)
+
 // calendarParts prepares, for each mailbox of d, what the mail brings for its owner's calendar. It
 // runs before any lock is taken, and whatever goes wrong in it, the mail arrives without a part.
 func (r *receivingRuntime) calendarParts(ctx context.Context, d ingress.Delivery, raw []byte, scan ingress.ScanVerdict) map[string]*ingress.CalendarPart {
-	if r.tenancy == nil || r.calendarTags == nil || d.State != "staged" || scan == ingress.ScanSuspect {
+	if r.tenancy == nil || r.calendarTags == nil || d.State != "staged" || scan == ingress.ScanSuspect || !calpart.Mentions(raw) {
+		return nil
+	}
+	select {
+	case calendarSlots <- struct{}{}:
+	default:
+		logCalendarPart("", string(calpart.Busy))
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, calendarArrivalLimit)
 	done := make(chan map[string]*ingress.CalendarPart, 1)
 	go func() {
+		// The slot is free again only when the work has really ended, not when the mail goes on.
+		defer func() { <-calendarSlots }()
 		defer cancel()
 		var parts map[string]*ingress.CalendarPart
 		defer func() {
@@ -78,19 +90,15 @@ func (r *receivingRuntime) calendarParts(ctx context.Context, d ingress.Delivery
 	}
 }
 
+// findCalendarParts searches raw. What it says about an owner whose key is known is Looked, whatever
+// it finds; without that the main process looks for the invitation itself, as it always did.
 func (r *receivingRuntime) findCalendarParts(ctx context.Context, d ingress.Delivery, raw []byte) map[string]*ingress.CalendarPart {
-	object, code := calpart.Find(raw)
-	if object == nil {
-		if code != calpart.None {
-			logCalendarPart("", string(code))
-		}
-		return nil
-	}
+	object, code := calpart.Find(ctx, raw)
 	parts := map[string]*ingress.CalendarPart{}
 	keys := map[string]kycalendar.InboxKey{}
 	owners := map[string]mailbox.Owner{}
 	for _, b := range d.Bindings {
-		if _, seen := parts[b.Mailbox]; seen || keys[b.Mailbox].Hash != "" {
+		if parts[b.Mailbox] != nil || code == calpart.Busy {
 			continue
 		}
 		// Only a person's own mailbox, never a shared or an extra one.
@@ -107,66 +115,85 @@ func (r *receivingRuntime) findCalendarParts(ctx context.Context, d ingress.Deli
 			continue
 		}
 		if k.Hash == "" || k.Org != org {
-			parts[b.Mailbox] = &ingress.CalendarPart{Owner: b.Mailbox, Org: org, Ask: true}
-			logCalendarPart("", "no_key")
+			if object != nil {
+				parts[b.Mailbox] = &ingress.CalendarPart{Owner: b.Mailbox, Org: org, Ask: true}
+				logCalendarPart("", "no_key")
+			}
 			continue
 		}
+		parts[b.Mailbox] = &ingress.CalendarPart{Owner: b.Mailbox, Org: org, Looked: true}
 		keys[b.Mailbox] = kycalendar.InboxKey{Cell: k.Cell, OrgID: k.Org, Account: k.Account, Version: k.Version, Key: k.Key, Hash: k.Hash}
 		owners[b.Mailbox] = a.Owner
 	}
-	if len(keys) == 0 {
-		return parts
+	var from string
+	var proof calpart.Proof
+	var skeleton []byte
+	if object != nil && len(keys) > 0 {
+		if from, proof = calpart.CheckSender(ctx, raw, r.calendarTXT(ctx)); proof == "" {
+			code = calpart.NotSigned
+		} else if object.Method == "REPLY" && object.Attendee != from {
+			code = calpart.NotAMeeting
+		} else {
+			skeleton, code = object.Skeleton(ctx)
+		}
 	}
-	from, proof := calpart.CheckSender(raw, r.calendarTXT(ctx))
-	if proof == "" {
-		logCalendarPart("", string(calpart.NotSigned))
-		return parts
+	if ctx.Err() != nil {
+		logCalendarPart("", string(calpart.Busy))
+		return nil // cut short, it says nothing
 	}
-	if object.Method == "REPLY" && object.Attendee != from {
-		logCalendarPart("", string(calpart.NotAMeeting))
-		return parts
-	}
-	skeleton, code := object.Skeleton()
 	if code != calpart.None {
 		logCalendarPart("", string(code))
 		return parts
 	}
+	if object == nil {
+		return parts
+	}
 	for owner, key := range keys {
-		id := kycalendar.NewArrivalID()
-		a, err := kycalendar.SealArrival(key, id, kycalendar.Arrival{From: from, Method: object.Method, Proof: string(proof),
-			Skeleton: string(skeleton), At: time.Now().Unix()}, object.ICS)
+		part, err := r.sealCalendarPart(ctx, owners[owner], key, object, skeleton, from, proof)
 		if err != nil {
+			delete(parts, owner)
 			continue
-		}
-		row, err := json.Marshal(a)
-		if err != nil {
-			continue
-		}
-		sealed, err := sealOrg(ctx, r.stateDir, owners[owner].Issuer, owners[owner].Subject, key.OrgID, kycalendar.ArrivalAAD(key.OrgID, owner, id), row)
-		if err != nil {
-			continue
-		}
-		part := &ingress.CalendarPart{ID: id, Org: key.OrgID, Owner: owner, Sealed: sealed, Sender: r.calendarTags.Sender(owner, from),
-			Domain: r.calendarTags.Domain(owner, from[strings.IndexByte(from, '@')+1:])}
-		if object.Recorded(from, proof) {
-			part.Invitation = r.calendarTags.Invitation(owner, object.UID, object.Organizer)
 		}
 		parts[owner] = part
 	}
 	return parts
 }
 
-// startCalendarHandOver runs the main process's half: the parts that wait go to KyCalendar. Without
-// calendar-hash.key there are none. wait ends it and closes its store.
-func startCalendarHandOver(ctx context.Context, d runDeps, poller *processor.Poller) (wait func(), err error) {
-	if _, err := kycalendar.LoadTags(); d.tenancy == nil || !d.nativeReceiving || err != nil {
-		return func() {}, nil
-	}
-	r, err := openReceivingRuntime(ctx, false)
+func (r *receivingRuntime) sealCalendarPart(ctx context.Context, o mailbox.Owner, key kycalendar.InboxKey, object *calpart.Object, skeleton []byte, from string, proof calpart.Proof) (*ingress.CalendarPart, error) {
+	owner, id := o.Mailbox, kycalendar.NewArrivalID()
+	a, err := kycalendar.SealArrival(key, id, kycalendar.Arrival{From: from, Method: object.Method, Proof: string(proof),
+		Skeleton: string(skeleton), At: time.Now().Unix()}, object.ICS)
 	if err != nil {
 		return nil, err
 	}
-	poller.SetCalendarParts(r.holding)
+	row, err := json.Marshal(a)
+	if err != nil {
+		return nil, err
+	}
+	sealed, err := sealOrg(ctx, r.stateDir, o.Issuer, o.Subject, key.OrgID, kycalendar.ArrivalAAD(key.OrgID, owner, id), row)
+	if err != nil {
+		return nil, err
+	}
+	part := &ingress.CalendarPart{ID: id, Org: key.OrgID, Owner: owner, Looked: true, Sealed: sealed, Sender: r.calendarTags.Sender(owner, from),
+		Domain: r.calendarTags.Domain(owner, from[strings.IndexByte(from, '@')+1:])}
+	if object.Recorded(from, proof) {
+		part.Invitation = r.calendarTags.Invitation(owner, object.UID, object.Organizer)
+	}
+	return part, nil
+}
+
+// startCalendarHandOver runs the main process's half: the parts that wait in holding go to
+// KyCalendar. Without calendar-hash.key there should be none. wait ends it.
+func startCalendarHandOver(ctx context.Context, holding *ingress.Store, poller *processor.Poller) (wait func()) {
+	if _, err := kycalendar.LoadTags(); err != nil {
+		why := "unusable"
+		if errors.Is(err, fs.ErrNotExist) {
+			why = "missing"
+		}
+		slog.Warn("calendar parts of arriving mail aren't handed over: calendar-hash.key can't be read here", "task_id", "calendar-parts", "reason", why)
+		return func() {}
+	}
+	poller.SetCalendarParts(holding)
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -180,7 +207,7 @@ func startCalendarHandOver(ctx context.Context, d runDeps, poller *processor.Pol
 			}
 		}
 	}()
-	return func() { cancel(); <-done; _ = r.close() }, nil
+	return func() { cancel(); <-done }
 }
 
 // logCalendarPart logs a part's random ID and one code of a fixed list, never anything else.
