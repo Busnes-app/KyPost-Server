@@ -522,16 +522,18 @@ func TestNativeLocalDeliveryHostedPaidGateAndRealOrgGate(t *testing.T) {
 
 	admitter := sendadmit.Admitter{Store: ledger, Tenancy: cache, LocalDomains: domains.InternalSendDomains()}
 	sender := NativeOutbound{
-		ConfigDir:  cfgDir,
-		StateRoot:  root,
-		SecretDir:  secrets,
-		Accounts:   accounts,
-		Domains:    domains,
-		Settings:   NewStore(cfgDir),
-		SendLedger: ledger,
-		Orgs:       &tenancy.Gate{DB: cache, Cells: []string{"eu-central-1"}},
-		Admission:  admitter.Admit,
-		Install:    config.HostedSendQuota,
+		ConfigDir:       cfgDir,
+		StateRoot:       root,
+		SecretDir:       secrets,
+		Accounts:        accounts,
+		Domains:         domains,
+		Settings:        NewStore(cfgDir),
+		SendLedger:      ledger,
+		Orgs:            &tenancy.Gate{DB: cache, Cells: []string{"eu-central-1"}},
+		CheckEncryption: func(context.Context, mailbox.OutboundJob) error { return nil },
+		Sealed:          func(context.Context, mailbox.OutboundDelivery) (bool, error) { return true, nil },
+		Admission:       admitter.Admit,
+		Install:         config.HostedSendQuota,
 	}
 
 	signer, txt := testCellSigner(t, secrets)
@@ -637,6 +639,64 @@ func TestNativeLocalDeliveryHostedPaidGateAndRealOrgGate(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Bob blocks Alice for himself: his own mailbox drops her mail. Once others read it too,
+	// only the organisation's blocks count, as for mail from outside.
+	holding, err := ingress.Open(filepath.Join(root, "receiving"), ingress.ReceivingLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holding.Close()
+	own, whole := ingress.MailBlockScope{Org: orgB, Account: bob.ID}, ingress.MailBlockScope{Org: orgB}
+	arrives := func(what string, want int) {
+		t.Helper()
+		id, _ := fsutil.NewUUIDv4()
+		res, err := sender.Send(ctx, alice.ID, id, mailbox.OutboundJob{
+			From:            "alice@example.test",
+			NativeSendEpoch: alice.NativeSendEpoch,
+			PGPRevision:     alice.PGPRevision,
+			Deliveries:      []mailbox.OutboundDelivery{{Recipients: []string{"bob@example.test"}, Raw: rawLocal}},
+		})
+		if err != nil || !res.Accepted {
+			t.Fatalf("%s: res=%+v err=%v", what, res, err)
+		}
+		if n, _ := inboxCountAndBody(t, bobStore, "INBOX"); n != want {
+			t.Fatalf("%s: bob INBOX = %d, want %d", what, n, want)
+		}
+	}
+	dropped := func(what string, scope ingress.MailBlockScope, want int64) {
+		t.Helper()
+		_, days, err := holding.MailBlocks(ctx, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var total int64
+		for _, d := range days {
+			total += d.Count
+		}
+		if total != want {
+			t.Fatalf("%s: %d drops counted, want %d", what, total, want)
+		}
+	}
+	if _, err := holding.PutMailBlock(ctx, own, "address", "alice@example.test"); err != nil {
+		t.Fatal(err)
+	}
+	arrives("own mailbox, own block", 1)
+	dropped("own mailbox, own block", own, 1)
+	if err := tenancy.SetMailboxMembers(ctx, cache, bobBox.Owner.Mailbox, []string{"carol"}); err != nil {
+		t.Fatal(err)
+	}
+	arrives("shared mailbox, own block", 2)
+	dropped("shared mailbox, own block", own, 1)
+	block, err := holding.PutMailBlock(ctx, whole, "address", "alice@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	arrives("shared mailbox, organisation block", 2)
+	dropped("shared mailbox, organisation block", own, 1) // drops are counted for a person, and this is nobody's own
+	if err := holding.RemoveMailBlock(ctx, whole, block.ID); err != nil {
+		t.Fatal(err)
+	}
+
 	// Recipient org suspended -> retryable 451.
 	applyOrg(orgB, suitedir.OrgSuspended, "eu-central-1", 2)
 	idSusp, _ := fsutil.NewUUIDv4()
@@ -663,7 +723,7 @@ func TestNativeLocalDeliveryHostedPaidGateAndRealOrgGate(t *testing.T) {
 	if !errors.As(err, &te) || te.Code != 550 {
 		t.Fatalf("deletion_scheduled recipient org: got %v, want 550", err)
 	}
-	if n, _ := inboxCountAndBody(t, bobStore, "INBOX"); n != 1 {
+	if n, _ := inboxCountAndBody(t, bobStore, "INBOX"); n != 2 {
 		t.Fatalf("refused org mail landed in bob INBOX: count=%d", n)
 	}
 
@@ -800,4 +860,34 @@ func testCellSigner(t *testing.T, dir string) (mailmsg.FeedbackSigner, map[strin
 		t.Fatal(err)
 	}
 	return signer, map[string][]string{"platform._domainkey." + signer.Domain(): {"v=DKIM1; k=rsa; p=" + base64.StdEncoding.EncodeToString(pub)}}
+}
+
+// Which blocks count is decided by the server, not by the recipient's account: on a hosted one
+// an account without an organisation is refused, as for mail from outside, also while there are
+// no blocks at all. A server for one organisation has a gate without a database.
+func TestLocalMailBlockNeedsTheRecipientsOrganisation(t *testing.T) {
+	db, err := tenancy.Open(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	to := NativeAssignment{Owner: mailbox.Owner{Issuer: "https://id.example.test", Subject: "bob", Mailbox: "bob"}}
+	for name, tc := range map[string]struct {
+		orgs    *tenancy.Gate
+		org     string
+		refused bool
+	}{
+		"hosted, no organisation":          {&tenancy.Gate{DB: db}, "", true},
+		"one organisation":                 {&tenancy.Gate{}, "", false},
+		"no gate":                          {nil, "", false},
+		"an organisation, and no database": {&tenancy.Gate{}, "org", true},
+	} {
+		s := NativeOutbound{StateRoot: t.TempDir(), Orgs: tc.orgs}
+		for _, record := range []bool{true, false} {
+			blocked, err := s.checkLocalMailBlock(t.Context(), to, tc.org, "a@example.test", []byte("From: a@example.test\r\n\r\nx"), record)
+			if blocked || (err != nil) != tc.refused {
+				t.Errorf("%s: blocked=%v err=%v, want refused=%v", name, blocked, err, tc.refused)
+			}
+		}
+	}
 }

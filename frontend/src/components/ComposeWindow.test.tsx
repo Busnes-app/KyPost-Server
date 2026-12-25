@@ -37,6 +37,77 @@ describe("ComposeWindow New meeting", () => {
     open.mockRestore();
   });
 
+  it("says why mail from a masked address isn't signed", () => {
+    HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
+    const { rerender } = render(<ComposeWindow compose={fake({ ...compose, composeSign: false, composeFromMasked: true })} mailboxes={[]} />);
+    const sign = () => screen.getByRole("checkbox", { name: "Sign", hidden: true }) as HTMLInputElement;
+    expect(sign().disabled).toBe(true);
+    expect(document.getElementById(sign().getAttribute("aria-describedby")!)?.textContent).toContain("masked address isn't signed");
+    rerender(<ComposeWindow compose={fake({ ...compose, composeSign: false, composeFromMasked: false })} mailboxes={[]} />);
+    expect(sign().disabled).toBe(false);
+  });
+
+  it.each(["composeSending", "composeSavingDraft"])("locks the recipients and Sign during %s", (busy) => {
+    HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
+    const locked = () => [...["To", "Cc", "Bcc"].map((f) => screen.getByRole("combobox", { name: `${f} recipients`, hidden: true })), screen.getByRole("checkbox", { name: "Sign", hidden: true })]
+      .map((e) => (e as HTMLInputElement).disabled);
+    const { rerender } = render(<ComposeWindow compose={fake({ ...compose, composeSign: true, composeFromMasked: false })} mailboxes={[]} />);
+    expect(locked()).toEqual([false, false, false, false]);
+    rerender(<ComposeWindow compose={fake({ ...compose, composeSign: true, composeFromMasked: false, [busy]: true })} mailboxes={[]} />);
+    expect(locked()).toEqual([true, true, true, true]);
+    expect(screen.getAllByRole("button", { name: /^Remove /, hidden: true }).map((b) => b.getAttribute("aria-disabled"))).toEqual(["true", "true", "true"]);
+  });
+
+  it("on a hosted server says who gets which copy, and has no Encrypt switch", () => {
+    HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
+    const show = (fields: Record<string, unknown>) => {
+      cleanup();
+      render(<ComposeWindow compose={fake({ ...compose, composeEncrypt: true, composeHosted: true, composeSendLinkForKeyless: false, ...fields })} mailboxes={[]} />);
+      return document.body.textContent ?? "";
+    };
+    expect(show({ composeCopies: { encrypted: ["a@x.test"], readable: [] } })).toContain("Encrypted for: a@x.test.");
+    expect(screen.queryByRole("checkbox", { name: "Encrypt", hidden: true })).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: /One-time link/, hidden: true })).toBeNull();
+    const mixed = { composeCopies: { encrypted: ["a@x.test", "b@x.test"], readable: ["c@y.test"] } };
+    expect(show(mixed)).toContain("Encrypted for: a@x.test, b@x.test. Readable copy for: c@y.test.");
+    expect(screen.getByRole("checkbox", { name: /One-time link/, hidden: true })).toBeTruthy();
+    expect(show({ ...mixed, composeSendLinkForKeyless: true })).toContain("Encrypted for: a@x.test, b@x.test. One-time link for: c@y.test.");
+    expect(show({ composeCopies: { encrypted: [], readable: ["c@y.test"] } })).toContain("Not end-to-end encrypted. Readable copy for: c@y.test.");
+    expect(show({ composeCopies: { encrypted: [], readable: [], problem: "Try again." } })).toContain("Try again.");
+    // Each chip says the same as the note.
+    const chip = (fields: Record<string, unknown>) => {
+      show({ composeRecipientTiers: { "bob@example.net": "none" }, ...fields });
+      return document.querySelector(".compose-token-pill-badge")?.textContent ?? "";
+    };
+    const bob = ["bob@example.net"];
+    expect(chip({ composeCopies: { encrypted: bob, readable: [] } })).toContain("encrypted");
+    expect(chip({ composeCopies: { encrypted: [], readable: bob } })).toBe("readable copy");
+    expect(chip({ composeCopies: { encrypted: [], readable: bob }, composeSendLinkForKeyless: true })).toBe("one-time link");
+    expect(chip({ composeCopies: { encrypted: [], readable: [], broken: bob } })).toContain("can't be used");
+    expect(chip({ composeCopies: null })).toBe("");
+    expect(chip({ composeCopies: { encrypted: [], readable: [], unreachable: bob } })).toContain("can't be sent to");
+    expect(document.body.textContent).toContain("bob@example.net can't get mail from here");
+    expect(document.body.textContent).not.toMatch(/readable copy|one-time link/i);
+    // A message that can't go to all of them: who, why, and the way out.
+    const splitCompose = vi.fn();
+    const stuck = show({ ...mixed, composeCannotMix: true, composeCanSplit: true, splitCompose });
+    expect(stuck).toContain("These people can't get the same message: c@y.test. Send it in two messages, or take them out. This message isn't signed because Sign is off");
+    expect(stuck).not.toContain("Readable copy for");
+    screen.getByRole("button", { name: "Split into two messages", hidden: true }).click();
+    expect(splitCompose).toHaveBeenCalledTimes(1);
+    expect(show({ ...mixed, composeCannotMix: true, composeCanSplit: false, composeFromMasked: true })).toContain("choose another From address");
+    expect(screen.queryByRole("button", { name: "Split into two messages", hidden: true })).toBeNull();
+    // A confirmed key that can't be used: a question, not a readable copy.
+    const sendWithoutBrokenKeys = vi.fn();
+    const asked = show({ composeCopies: { encrypted: ["a@x.test"], readable: [], broken: ["d@y.test"] }, sendWithoutBrokenKeys });
+    expect(asked).toContain("The key you confirmed for d@y.test can't be used");
+    expect(asked).not.toContain("Readable copy for");
+    screen.getByRole("button", { name: "Send them a readable copy", hidden: true }).click();
+    expect(sendWithoutBrokenKeys).toHaveBeenCalledTimes(1);
+    show({ composeCopies: null, composeEncryptBlocked: "No key." });
+    expect(screen.queryByRole("button", { name: "Turn off Encrypt" })).toBeNull();
+  });
+
   it("announces the payment refusal and keeps billing outside the draft tab", () => {
     HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
     const blocked = fake({ ...compose, composeError: "Sending outside Krotri unlocks when your subscription starts. Nothing was sent.", composeBillingURL: "https://billing.krotri.app/billing" });

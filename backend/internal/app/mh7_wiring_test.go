@@ -93,6 +93,10 @@ func TestNewAPIServerTenancyAndOrgPoolCheck(t *testing.T) {
 		t.Fatalf("single-tenant StoragePoolCheck refused: %v", err)
 	}
 
+	if sendRule(d) != nil {
+		t.Error("a server for one organisation has a send rule")
+	}
+
 	// Multi-tenant: wire tenancy.db, staff org, and cells.
 	db, err := tenancy.Open(d.stateDir, true)
 	if err != nil {
@@ -120,6 +124,12 @@ func TestNewAPIServerTenancyAndOrgPoolCheck(t *testing.T) {
 	d.staffOrg = staffOrg
 	d.cells = []string{"cell-1"}
 	multiSrv := newAPIServer(d, nil)
+	// The outbox worker asks the hosted send rule before every delivery, in every run mode.
+	d.nativeMail = true
+	if sendRule(d) == nil {
+		t.Error("a worker without the api server has no send rule")
+	}
+	d.nativeMail = false
 
 	// No storage grant yet -> refused for orgA, allowed for staffOrg.
 	for name, check := range map[string]mailbox.PoolCheck{

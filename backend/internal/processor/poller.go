@@ -2201,6 +2201,7 @@ func (p *Poller) applyFilterRules(ctx context.Context, uc userCtx, msg imapadapt
 		Keywords:  msg.Keywords,
 		Folder:    "INBOX",
 		Headers:   uc.headers[uid],
+		Encrypted: msg.PGPEncrypted,
 	}
 	outcome := rules.Evaluate(ctx, ruleInput, uc.rules)
 	if len(outcome.Matched) == 0 {
