@@ -158,7 +158,7 @@ FROM (VALUES
 DO $fixed$
 DECLARE
     v_required CONSTANT TEXT[] := ARRAY['kypost_catalog', 'kypost_state', 'kypost_ingress', 'kypost_tenancy',
-                                        'kypost_volumes', 'kypost_native_authority'];
+                                        'kypost_volumes', 'kypost_native_authority', 'kypost_cloudflare'];
     v_missing TEXT;
     t record;
 BEGIN
@@ -166,7 +166,7 @@ BEGIN
     FROM pg_catalog.unnest(v_required) AS s
     WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace AS n WHERE n.nspname = s);
     IF v_missing IS NOT NULL THEN
-        RAISE EXCEPTION 'fixed schemas missing: %; start a multi-tenant release once before provisioning', v_missing;
+        RAISE EXCEPTION 'fixed schemas missing: %', v_missing;
     END IF;
 
     -- Every table of a fixed schema must be classified, and every classified
@@ -190,9 +190,9 @@ BEGIN
 
     FOR t IN SELECT DISTINCT i.nsp FROM kypost_fixed_inventory AS i
              WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_namespace AS n WHERE n.nspname = i.nsp) LOOP
-        EXECUTE pg_catalog.format('REVOKE ALL ON SCHEMA %I FROM PUBLIC', t.nsp);
-        EXECUTE pg_catalog.format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM PUBLIC, kypost, kypost_receiving, kypost_purge', t.nsp);
-        EXECUTE pg_catalog.format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM PUBLIC, kypost, kypost_receiving, kypost_purge', t.nsp);
+        EXECUTE pg_catalog.format('REVOKE ALL ON SCHEMA %I FROM PUBLIC, kypost, kypost_receiving, kypost_purge, kypost_sysfn', t.nsp);
+        EXECUTE pg_catalog.format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM PUBLIC, kypost, kypost_receiving, kypost_purge, kypost_sysfn', t.nsp);
+        EXECUTE pg_catalog.format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM PUBLIC, kypost, kypost_receiving, kypost_purge, kypost_sysfn', t.nsp);
         EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %I TO kypost', t.nsp);
     END LOOP;
 
@@ -217,12 +217,10 @@ BEGIN
         IF t.class IN ('rls', 'rls_once', 'rls_ro') THEN
             EXECUTE pg_catalog.format('ALTER TABLE %I.%I ENABLE ROW LEVEL SECURITY', t.nsp, t.rel);
             EXECUTE pg_catalog.format('ALTER TABLE %I.%I FORCE ROW LEVEL SECURITY', t.nsp, t.rel);
-            EXECUTE pg_catalog.format('DROP POLICY IF EXISTS tenant_iso ON %I.%I', t.nsp, t.rel);
             EXECUTE pg_catalog.format('CREATE POLICY tenant_iso ON %I.%I FOR ALL TO kypost USING (%s) WITH CHECK (%s)',
                 t.nsp, t.rel, t.pred, t.pred);
             IF t.nsp = 'kypost_ingress' THEN
                 -- The receiving workload owns ingress and keeps full access.
-                EXECUTE pg_catalog.format('DROP POLICY IF EXISTS receiving_all ON %I.%I', t.nsp, t.rel);
                 EXECUTE pg_catalog.format('CREATE POLICY receiving_all ON %I.%I FOR ALL TO kypost_receiving USING (true) WITH CHECK (true)',
                     t.nsp, t.rel);
             END IF;
@@ -238,7 +236,6 @@ $fixed$;
 -- admits only the caller's own rows for INSERT, UPDATE and DELETE. A user,
 -- mailbox or pickup path is never a platform document (vol.owner), so an
 -- ownerless row there stays invisible.
-DROP POLICY IF EXISTS platform_read ON kypost_volumes.documents;
 CREATE POLICY platform_read ON kypost_volumes.documents FOR SELECT TO kypost
     USING (owner IS NULL AND pg_catalog.lower(pg_catalog.split_part(path, '/', 1)) NOT IN ('users', 'mailboxes', 'pickup'));
 -- The table's own CHECK already refuses an empty, absolute or trailing-slash
@@ -275,9 +272,6 @@ BEGIN
     ) AS v(nsp, rel, col)
     WHERE pg_catalog.to_regclass(pg_catalog.quote_ident(v.nsp) || '.' || pg_catalog.quote_ident(v.rel)) IS NOT NULL LOOP
         v_own := pg_catalog.format('(SELECT v.scope_id FROM kypost_rls.verified_scope_cap() AS v) = %I', t.col);
-        EXECUTE pg_catalog.format('DROP POLICY IF EXISTS owner_insert ON %I.%I', t.nsp, t.rel);
-        EXECUTE pg_catalog.format('DROP POLICY IF EXISTS owner_update ON %I.%I', t.nsp, t.rel);
-        EXECUTE pg_catalog.format('DROP POLICY IF EXISTS owner_delete ON %I.%I', t.nsp, t.rel);
         EXECUTE pg_catalog.format('CREATE POLICY owner_insert ON %I.%I AS RESTRICTIVE FOR INSERT TO kypost WITH CHECK (%s)',
             t.nsp, t.rel, v_own);
         EXECUTE pg_catalog.format('CREATE POLICY owner_update ON %I.%I AS RESTRICTIVE FOR UPDATE TO kypost USING (%s) WITH CHECK (%s)',
