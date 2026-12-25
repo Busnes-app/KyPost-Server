@@ -126,7 +126,7 @@ func qualifyNativeSealed(t *testing.T, s *Server, userID, mode string) {
 	// An earlier attempt stopped between its claim and the outbox: nothing was handed over, so
 	// the retry sends, under that attempt's job.
 	const job1 = "11111111-1111-4111-8111-111111111111"
-	if _, fresh, err := s.globalStore.ClaimSealedSend(ctx, state.SealedSend{MessageID: m.MessageID, UserID: userID, Mailbox: userID, Job: job1, ExpiresAt: m.Expires}); err != nil || !fresh {
+	if _, fresh, err := s.globalStore.ClaimSealedSend(ctx, state.SealedSend{MessageID: state.KyCalendarClaim(userID, m.MessageID), UserID: userID, Mailbox: userID, Job: job1, ExpiresAt: m.Expires}); err != nil || !fresh {
 		t.Fatal(fresh, err)
 	}
 	rec := postSealed(t, s, body)

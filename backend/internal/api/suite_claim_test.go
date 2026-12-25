@@ -316,7 +316,7 @@ func TestSuiteClaimNobodyCouldSettle(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			after, cut := dbbackend.CutAfterForTest(t)
 			post, f, _ := setup(t)
-			restore := pgdialect.SettleWaitForTest(time.Nanosecond)
+			restore := pgdialect.SettleWaitForTest(150 * time.Millisecond) // long enough to ask once
 			after("INSERT INTO calendar_sealed_sends", 0)
 			rec := post()
 			restore()

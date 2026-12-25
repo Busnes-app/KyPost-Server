@@ -9,8 +9,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 // returnJob goes to three people one by one; sent is its own copy, or "".
@@ -81,16 +79,7 @@ func CheckReturnedMail(t *testing.T, open func(t *testing.T) (a, b *Store, usage
 		must(t, err)
 		progress("submitting", true)
 		// Its server stopped: nobody will try again, and nobody knows whether it went out.
-		older := fmt.Sprintf(" SET next_attempt = next_attempt - %d", int(submittingGrace/time.Second)+1)
-		if a.shared != nil {
-			must(t, a.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
-				_, err := tx.Exec(ctx, "UPDATE kypost_mail.outbox_deliveries"+older+" WHERE org_id = $1 AND mailbox_id = $2 AND job = $3", a.org(), a.mbx(), outboxTestID)
-				return err
-			}))
-		} else {
-			_, err := a.db.Exec("UPDATE outbox_deliveries" + older)
-			must(t, err)
-		}
+		ageSubmission(t, a)
 		progress("uncertain", false)
 		must(t, a.ReleaseOutbound(ctx, outboxTestID, 0, claim))
 		progress("queued", true)
