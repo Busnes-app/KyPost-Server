@@ -256,6 +256,10 @@ func (s *Server) withMCPAuth(next http.Handler) http.Handler {
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": "administrator identities have no mailbox; use your everyday identity"})
 				return
 			}
+			if errors.Is(err, sso.ErrNativeUnavailable) {
+				writeUnavailable(w)
+				return
+			}
 			mcpChallenge(w)
 			return
 		}

@@ -721,21 +721,21 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 		return
 	}
 	defer release()
-	store, err := s.userStore(ownerID)
-	if errors.Is(err, users.ErrNotFound) { // removed since the token was made
-		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
-		return
-	}
-	if err != nil {
-		http.Error(w, "failed to open user state", http.StatusInternalServerError)
-		return
-	}
 	u, err := s.users.Get(ownerID)
 	if err != nil && !errors.Is(err, users.ErrNotFound) {
 		writeUnavailable(w)
 		return
 	}
-	if err != nil || !u.Active || store.SubscriberID() != subscriberID {
+	if err != nil || !u.Active { // removed or ended since the token was made
+		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
+		return
+	}
+	store, err := s.userStore(ownerID)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	if store.SubscriberID() != subscriberID {
 		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
 		return
 	}

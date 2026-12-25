@@ -3,6 +3,7 @@ package state
 import (
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
@@ -67,24 +68,47 @@ func noUserAgents(t *testing.T, db *sql.DB) {
 // Older versions kept the raw User-Agent of phones and browsers. The update empties it and
 // leaves the rest of the row.
 func TestStoredUserAgentsAreEmptied(t *testing.T) {
-	dir := t.TempDir()
+	t.Setenv("STATE_DIR", t.TempDir())
+	dir := filepath.Join(config.StateDir(), "users", "a")
+	if dbbackend.Postgres() {
+		dbbackend.FreshDatabaseForTest(t)
+		// The schema as the version before this one made it.
+		old, err := dbbackend.Open(filepath.Join(dir, "state.db"), dbbackend.Options{Kind: Kind, Create: true, DDL: strings.Replace(pgSchema, purgeUserAgents+pgNoUserAgents, "", 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fillUserAgents(t, old)
+		defer old.Close() // a server of that version is still running
+	} else {
+		s, err := New(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fillUserAgents(t, s.db)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	s, err := New(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fillUserAgents(t, s.db)
-	if dbbackend.Postgres() { // there the update runs with the schema, once
-		if _, err := s.db.Exec(purgeUserAgents); err != nil {
-			t.Fatal(err)
-		}
-	} else {
-		if err := s.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if s, err = New(dir); err != nil {
+	defer s.Close()
+	noUserAgents(t, s.db)
+	if !dbbackend.Postgres() {
+		return
+	}
+	for _, q := range []string{`DELETE FROM native_devices`, `DELETE FROM notifications`} {
+		if _, err := s.db.Exec(q); err != nil {
 			t.Fatal(err)
 		}
 	}
-	defer s.Close()
+	fillUserAgents(t, s.db) // what that server writes meanwhile
+	noUserAgents(t, s.db)
+	for _, q := range []string{`UPDATE native_devices SET user_agent = 'Mozilla/5.0'`, `UPDATE notifications SET user_agent = 'Mozilla/5.0'`} {
+		if _, err := s.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
 	noUserAgents(t, s.db)
 }

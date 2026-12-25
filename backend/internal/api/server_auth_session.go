@@ -421,12 +421,23 @@ func (s *Server) verifyLogin(w http.ResponseWriter, r *http.Request, accountLock
 	// whose own cost differs between a hit and a miss.
 	credentialStart := time.Now()
 	u, err := s.users.GetByUsername(username)
+	if err != nil && !errors.Is(err, users.ErrNotFound) {
+		// Nobody looked at the password: no strike, and the same answer for every name.
+		accountLockout.cancelAttempt(strike)
+		releaseIPStrike()
+		writeTryLater(w)
+		return users.User{}, false
+	}
+	var restoreErr error
+	if err == nil {
+		restoreErr = s.requireAccountRestoreReleased(u)
+	}
 	if err == nil && u.NeedsPasswordReset() {
 		s.logger.Warn("sign-in refused: legacy password hash, admin password reset required", "user_id", u.ID)
 	}
 	// A legacy account fails exactly like an unknown one, so this public
 	// endpoint is no oracle for which accounts await a reset.
-	if err != nil || !u.Active || !u.UsesDerivedAuth() || s.requireAccountRestoreReleased(u) != nil || admit != nil && !admit(u) {
+	if err != nil || !u.Active || !u.UsesDerivedAuth() || errors.Is(restoreErr, sso.ErrNativeRestoreHold) || admit != nil && !admit(u) {
 		// Do the same derivation work a real check would, so neither timing nor
 		// slot contention reveals whether the username exists (or is inactive).
 		if _, err := s.chargeLoginKDF(r.Context(), &budget, func(ctx context.Context) bool {
@@ -482,6 +493,10 @@ func (s *Server) verifyLogin(w http.ResponseWriter, r *http.Request, accountLock
 	// Refund only this attempt's strike: clearing the address's budget let one
 	// valid account reset failures spent guessing other accounts' passwords.
 	releaseIPStrike()
+	if restoreErr != nil { // said only to whoever knows the password
+		writeTryLater(w)
+		return users.User{}, false
+	}
 
 	// Transparently upgrade a hash written at an older, cheaper Argon2id cost.
 	// Best-effort: a failure keeps the old hash and retries next sign-in.
@@ -828,8 +843,12 @@ func (s *Server) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
-	ch, ok := s.mfaChallenges.Get(strings.TrimSpace(req.ChallengeID))
-	if !ok {
+	ch, err := s.mfaChallenges.Get(strings.TrimSpace(req.ChallengeID))
+	if errors.Is(err, mfa.ErrUnavailable) {
+		writeTryLater(w)
+		return
+	}
+	if err != nil {
 		http.Error(w, "invalid or expired challenge", http.StatusUnauthorized)
 		return
 	}
@@ -879,6 +898,11 @@ func (s *Server) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
 	// same still-valid code cannot both win (closes the TOCTOU window a
 	// separate Get + later RecordTOTPStep would leave open).
 	if err := s.mfaChallenges.ConsumeTOTPStep(ch.ID, step); err != nil {
+		if errors.Is(err, mfa.ErrUnavailable) {
+			s.mfaLockout.cancelAttempt(strike)
+			writeTryLater(w)
+			return
+		}
 		if errors.Is(err, mfa.ErrChallengeAlreadyUsed) {
 			http.Error(w, "challenge already used", http.StatusUnauthorized)
 			return
@@ -899,6 +923,11 @@ func (s *Server) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
 	// clearing it.
 	if _, err := s.users.SetLastUsedTOTPStep(u.ID, step); err != nil {
 		s.mfaChallenges.Delete(ch.ID)
+		if !errors.Is(err, users.ErrTOTPStepNotNewer) && !errors.Is(err, users.ErrNotFound) {
+			s.mfaLockout.cancelAttempt(strike) // the account could not be written: the code was right
+			writeTryLater(w)
+			return
+		}
 		http.Error(w, "invalid code", http.StatusUnauthorized)
 		return
 	}
@@ -923,8 +952,12 @@ func (s *Server) handleMFARecoveryCode(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
-	ch, ok := s.mfaChallenges.Get(strings.TrimSpace(req.ChallengeID))
-	if !ok {
+	ch, err := s.mfaChallenges.Get(strings.TrimSpace(req.ChallengeID))
+	if errors.Is(err, mfa.ErrUnavailable) {
+		writeTryLater(w)
+		return
+	}
+	if err != nil {
 		http.Error(w, "invalid or expired challenge", http.StatusUnauthorized)
 		return
 	}
