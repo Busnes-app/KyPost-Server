@@ -836,6 +836,8 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		Subject:   claims.Sub,
 		SessionID: claims.SessionID,
 		IssuedAt:  time.Unix(claims.IssuedAt, 0),
+
+		ExportOnly: exportOnly,
 	}
 	loggedOut, err := s.ssoLifecycle.LoggedOut(identity)
 	if err != nil {
@@ -853,14 +855,15 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 
 	appAdmin := !exportOnly && s.ssoAppAdmin(claims, settings, org)
 	sess := Session{UserID: user.ID, SSO: identity, SSOAppAdmin: appAdmin, SSOKySignOn: claims.KySignOn(), SSOEpoch: epoch, proof: proof, ExportOnly: exportOnly}
-	if len(parts) >= 5 && browser && s.multiTenant() && !exportOnly && keyringhandoff.ValidatePublicKey(parts[4]) == nil && keyringReturnOK(returnTo) {
+	if len(parts) >= 5 && browser && s.multiTenant() && keyringhandoff.ValidatePublicKey(parts[4]) == nil && keyringReturnOK(returnTo) {
 		// handoff_expected and delivered come from the verified token, never the browser.
-		// Admin, staff and export-only sessions hold no suite key: never expected, never allowed.
+		// Admin and staff sessions hold no suite key: never expected, never allowed. An export-only
+		// session opens what is there with it and never writes a first key.
 		present, delivered, _ := claims.KeyringDelivery(org)
 		present = present && !appAdmin && user.Role != users.RoleAdmin && org != s.staffOrg
 		sess.KeyringBinding = &keyringhandoff.Binding{HandoffExpected: present, Issuer: claims.Issuer, OrgID: org,
 			UserID: claims.Sub, ClientID: settings.ClientID, RedirectURI: s.ssoRedirectURI(), Code: code, Nonce: nonce, KeyringPK: parts[4]}
-		sess.KeyringBindingAt, sess.KeyringDelivered = time.Now(), present && delivered
+		sess.KeyringBindingAt, sess.KeyringDelivered = time.Now(), present && delivered && !exportOnly
 	}
 	if err := s.mintSession(w, r.WithContext(held), sess); errors.Is(err, state.ErrSessionFenced) {
 		writeSignInChanged(w)
