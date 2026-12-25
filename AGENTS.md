@@ -136,7 +136,7 @@ Use this policy when context is tight. If any gate fails, stop and escalate.
 7. Failures must be explicit, human-readable, and include remediation steps.
 8. Tests required: unit + integration for new logic; regression for high-impact changes; CI must pass.
 9. Approval gates: reviewer-agent for security-sensitive work; human approval for major prod, security, config, or role changes.
-10. Change control: update docs and add a changelog fragment in `changelog.d/<PR>.md` (never edit `CHANGELOG.md` in a PR; see `changelog.d/README.md`) in the same change set; define rollback for major changes; document exceptions with owner, risk, and expiry.
+10. Change control: update docs and add a changelog fragment in `changelog.d/<name>.md` (never edit `CHANGELOG.md` in a PR; see `changelog.d/README.md`) in the same change set; define rollback for major changes; document exceptions with owner, risk, and expiry.
 
 ## Operator documentation
 
