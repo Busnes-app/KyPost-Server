@@ -159,7 +159,7 @@ func (s *LifecycleStore) ValidateNativeSnapshot(stateRoot string, accounts []use
 	}
 	for key, a := range f.Accounts {
 		native = true
-		if key != directoryKey(a.Owner.Issuer, a.Owner.Subject) || !directoryIdentifier(a.Owner.Issuer) || !directoryIdentifier(a.Owner.Subject) || !fsutil.SafePathComponent(a.Owner.Mailbox) || ids[a.Owner.Mailbox] || !filepath.IsAbs(a.StateRoot) || filepath.Clean(a.StateRoot) != a.StateRoot || root != "" && root != a.StateRoot || a.Limits.MessageBytes <= 0 || a.Limits.MessageBytes > mailmsg.MaxInboundMessageBytes || a.Limits.PayloadBytes < a.Limits.MessageBytes || a.Limits.Records <= 0 || !a.hrReservation() && (a.Revision <= 0 || a.Digest == "") {
+		if key != directoryKey(a.Owner.Issuer, a.Owner.Subject) || !directoryIdentifier(a.Owner.Issuer) || !directoryIdentifier(a.Owner.Subject) || !fsutil.SafePathComponent(a.Owner.Mailbox) || ids[a.Owner.Mailbox] || !filepath.IsAbs(a.StateRoot) || filepath.Clean(a.StateRoot) != a.StateRoot || root != "" && root != a.StateRoot || !limitsInBounds(a.Limits) || !a.hrReservation() && (a.Revision <= 0 || a.Digest == "") {
 			return true, ErrNativeProvisioning
 		}
 		if a.Status != "pending" && a.Status != "applied" && a.Status != "failed" {
@@ -214,6 +214,7 @@ func (s *LifecycleStore) ValidateNativeSnapshot(stateRoot string, accounts []use
 			return true, err
 		}
 	}
+	// The limits are the mailbox's own: it can have passed to an account with others.
 	// Extra mailboxes belong to a published native user's subject, live under
 	// $STATE/mailboxes with a mail-only state.db and match their manifest.
 	for id, m := range f.stored.Mailboxes {
@@ -223,7 +224,7 @@ func (s *LifecycleStore) ValidateNativeSnapshot(stateRoot string, accounts []use
 		a, _, ok := f.mailbox(id)
 		owner, published := byID[a.UserID()]
 		_, subject, _ := strings.Cut(m.account(), "\x00")
-		if !ok || !strings.HasPrefix(id, extraMailboxPrefix) || !fsutil.SafePathComponent(id) || ids[id] || byID[id].ID != "" || !published || owner.NativeMailboxSource == "" || owner.SSOSub != subject || a.StateRoot != root || a.Limits != f.Accounts[m.account()].Limits || a.Address == "" {
+		if !ok || !strings.HasPrefix(id, extraMailboxPrefix) || !fsutil.SafePathComponent(id) || ids[id] || byID[id].ID != "" || !published || owner.NativeMailboxSource == "" || owner.SSOSub != subject || a.StateRoot != root || !limitsInBounds(a.Limits) || a.Address == "" {
 			return true, ErrNativeProvisioning
 		}
 		ids[id] = true
@@ -408,4 +409,8 @@ func mailOnlyState(path string) error {
 		return ErrNativeProvisioning
 	}
 	return nil
+}
+
+func limitsInBounds(l mailbox.Limits) bool {
+	return l.MessageBytes > 0 && l.MessageBytes <= mailmsg.MaxInboundMessageBytes && l.PayloadBytes >= l.MessageBytes && l.Records > 0
 }

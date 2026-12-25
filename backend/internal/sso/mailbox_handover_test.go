@@ -2,11 +2,18 @@ package sso
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"net/textproto"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Busnes-app/ky-primitives/syncauth"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 )
@@ -55,7 +62,7 @@ func TestHandOverRows(t *testing.T) {
 						t.Fatalf("%s owns %v: %v", subject, got, err)
 					}
 				}
-			} else if tc.id == "BOX" && tc.value != to("one") && ok && err == nil {
+			} else if tc.id == "BOX" && ok && err == nil {
 				t.Fatalf("a damaged hand-over read as %+v", a)
 			}
 		})
@@ -91,24 +98,283 @@ func TestKeptRows(t *testing.T) {
 			if a, _, err := f.life.NativeMailboxAssignment(box.ID); tc.readable && (err != nil || a.Kept != tc.value) {
 				t.Fatalf("the kept mailbox: %+v %v", a, err)
 			}
+			if a, ok, err := f.life.NativeMailboxAssignment(f.ids["one"]); tc.id == "PRIMARY" && ok && err == nil {
+				t.Fatalf("a primary mailbox read as kept: %+v", a)
+			}
 		})
 	}
 }
 
-// fakeMembers is every mailbox's member list with the accounts' standings.
+// TestPassedRows: a passed: row names an extra mailbox and an account that no longer owns it.
+func TestPassedRows(t *testing.T) {
+	for name, tc := range map[string]struct {
+		id, value string
+		readable  bool
+	}{
+		"the founder":     {"BOX", `["one",""]`, true},
+		"who is erased":   {"BOX", `["one","erased"]`, true},
+		"the owner":       {"BOX", `["two",""]`, false},
+		"no account":      {"BOX", `["nobody",""]`, false},
+		"unknown":         {"BOX", `["one","maybe"]`, false},
+		"no mailbox":      {"mbx-none", `["one",""]`, false},
+		"a primary":       {"PRIMARY", `["one",""]`, false},
+		"another prefix:": {"BOX:x", `["one",""]`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newAddressFixture(t, "one", "two")
+			box, err := f.life.CreateNativeMailbox(context.Background(), f.root, f.ids["one"], "box@example.test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.pass(t, box.ID, "two")
+			id := strings.NewReplacer("BOX", box.ID, "PRIMARY", f.ids["one"]).Replace(tc.id)
+			value := strings.NewReplacer(`"one"`, `"`+f.ids["one"]+`"`, `"two"`, `"`+f.ids["two"]+`"`).Replace(tc.value)
+			if err := ssotest.DamageAuthority(f.config, "INSERT INTO meta(key, value) VALUES('passed:"+id+"', '"+value+"')"); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, _, err := f.life.historicalAuthority(); (err == nil) != tc.readable {
+				t.Fatal("the whole ledger", err)
+			}
+			if owed, err := f.life.owedHandOvers(context.Background()); tc.readable && (err != nil || len(owed) != 1 || owed[0].fromUser != f.ids["one"] || owed[0].toUser != f.ids["two"] || owed[0].erased != strings.Contains(value, "erased")) {
+				t.Fatalf("owed %+v %v", owed, err)
+			}
+		})
+	}
+}
+
+// pass writes a hand-over of box to subject straight into the ledger.
+func (f addressFixture) pass(t *testing.T, box, subject string) {
+	t.Helper()
+	if err := ssotest.DamageAuthority(f.config, "INSERT INTO meta(key, value) VALUES('handover:"+box+"', '"+`["`+nativeIssuer+`","`+subject+`"]`+"')"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fakeMembers has member in every mailbox's list, and the accounts' standings. The pointers,
+// where set, record what was asked and done.
 type fakeMembers struct {
 	member              string
 	standings           map[string]Standing
 	noList, noStandings error
+	notReady, stuck     error
+	looks               *[][]string
+	done                *[]string
 }
 
-func (f fakeMembers) Members(context.Context, string, string) ([]string, error) {
-	return []string{f.member}, f.noList
+func (f fakeMembers) Of(context.Context, string) ([]string, error) { return nil, nil }
+
+func (f fakeMembers) Look(_ context.Context, owners map[string]string) (map[string]MailboxMembers, map[string]Standing, error) {
+	if f.looks != nil {
+		*f.looks = append(*f.looks, slices.Sorted(maps.Keys(owners)))
+	}
+	if f.noStandings != nil {
+		return nil, nil, f.noStandings
+	}
+	out := map[string]MailboxMembers{}
+	for box := range owners {
+		out[box] = MailboxMembers{Accounts: []string{f.member}, Err: f.noList}
+	}
+	return out, f.standings, nil
 }
-func (f fakeMembers) Standings(context.Context, []string) (map[string]Standing, error) {
-	return f.standings, f.noStandings
+func (f fakeMembers) Ready(context.Context, string, string, bool) error { return f.notReady }
+func (f fakeMembers) HandOver(_ context.Context, mailbox, from, to string, erased bool) error {
+	if f.done != nil && f.stuck == nil {
+		*f.done = append(*f.done, fmt.Sprint(mailbox, " ", from, " ", to, " ", erased))
+	}
+	return f.stuck
 }
-func (f fakeMembers) HandOver(context.Context, string, string, string, bool) error { return nil }
+
+// held runs fn under the directory fence.
+func held(t *testing.T, life *LifecycleStore, fn func(context.Context) error) error {
+	t.Helper()
+	ctx, release, err := life.LockDirectoryContext(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	return fn(ctx)
+}
+
+// TestAHandOverOwesUntilItIsFinished: the ledger commits first. What an error leaves undone
+// outside it is owed, across a restart too, until somebody finishes it once; meanwhile the
+// mailbox cannot pass on again, and the new owner's erasure cannot begin.
+func TestAHandOverOwesUntilItIsFinished(t *testing.T) {
+	ctx, f := context.Background(), newAddressFixture(t, "one", "two")
+	box, err := f.life.CreateNativeMailbox(ctx, f.root, f.ids["one"], "box@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var done []string
+	broken := errors.New("broken")
+	members := fakeMembers{member: f.ids["two"], standings: map[string]Standing{f.ids["two"]: StandingOpen}, done: &done, notReady: broken}
+	owns := func(subject, kept string) {
+		t.Helper()
+		if a, _, err := f.life.NativeMailboxAssignment(box.ID); err != nil || a.UserID() != f.ids[subject] || a.Kept != kept {
+			t.Fatalf("owner %s, kept %q: %v", a.UserID(), a.Kept, err)
+		}
+	}
+	// Not ready: nothing is written, and an erasure doesn't begin.
+	f.life.Shared = members
+	nativeDesired(t, f.life, "one", "one@example.test", 2, false)
+	owns("one", MembersOpen)
+	erase := func(subject string) error {
+		return held(t, f.life, func(ctx context.Context) error { return f.life.HandOverBeforeErasureHeld(ctx, nativeIssuer, subject) })
+	}
+	if err := erase("one"); !errors.Is(err, broken) {
+		t.Fatal("an erasure went on", err)
+	}
+	owns("one", MembersOpen)
+	if owed, err := f.life.HandOversOwed(ctx); err != nil || owed {
+		t.Fatal("something is owed for a hand-over that did not happen", err)
+	}
+	// Ready, and then it fails: the worker's pass commits it, and it stays owed.
+	members.notReady, members.stuck = nil, broken
+	f.life.Shared = members
+	if err := f.life.ReconcileNativeAddresses(ctx); err != nil {
+		t.Fatal(err)
+	}
+	owns("two", "")
+	members.member, members.standings = f.ids["one"], map[string]Standing{f.ids["one"]: StandingOpen}
+	f.life.Shared = members
+	if err := erase("two"); !errors.Is(err, broken) {
+		t.Fatal("an erasure of the new owner went on", err)
+	}
+	owns("two", "")
+	if err := erase("nobody"); err != nil {
+		t.Fatal("somebody else's erasure:", err)
+	}
+	// The same after a restart, by whoever comes next.
+	f.life = NewLifecycleStore(f.config)
+	members.stuck = nil
+	f.life.Shared = members
+	for range 2 {
+		if err := f.life.ReconcileNativeAddresses(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if want := []string{fmt.Sprint(box.ID, " ", f.ids["one"], " ", f.ids["two"], " false")}; !slices.Equal(done, want) {
+		t.Fatalf("finished %q, want %q", done, want)
+	}
+	// Now it can pass on, and an erasure's hand-over is finished before it returns.
+	nativeDesired(t, f.life, "one", "one@example.test", 3, true)
+	if err := erase("two"); err != nil {
+		t.Fatal(err)
+	}
+	owns("one", "")
+	if owed, err := f.life.HandOversOwed(ctx); err != nil || owed || len(done) != 2 || !strings.HasSuffix(done[1], " true") {
+		t.Fatal("after the erasure's hand-over", owed, done, err)
+	}
+}
+
+// TestNobodyWhoseAccessHasEndedInherits: an erasure passes a mailbox to a member who is only
+// disabled, and to nobody the directory has deleted: then it goes with its owner.
+func TestNobodyWhoseAccessHasEndedInherits(t *testing.T) {
+	for standing, want := range map[Standing]string{StandingClosed: "two", StandingEnded: "one"} {
+		ctx, f := context.Background(), newAddressFixture(t, "one", "two")
+		box, err := f.life.CreateNativeMailbox(ctx, f.root, f.ids["one"], "box@example.test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.life.Shared = fakeMembers{member: f.ids["two"], standings: map[string]Standing{f.ids["one"]: StandingOpen, f.ids["two"]: standing}}
+		if err := held(t, f.life, func(ctx context.Context) error { return f.life.HandOverBeforeErasureHeld(ctx, nativeIssuer, "one") }); err != nil {
+			t.Fatal(err)
+		}
+		if a, _, err := f.life.NativeMailboxAssignment(box.ID); err != nil || a.UserID() != f.ids[want] {
+			t.Fatalf("with standing %d it is not %s's: %v", standing, want, err)
+		}
+	}
+}
+
+// TestAHandedOverMailboxKeepsItsLimits: they can differ from the new owner's, and a backup of
+// that is valid.
+func TestAHandedOverMailboxKeepsItsLimits(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "simulates restore staging, which stays SQLite files on Postgres")
+	ctx, f := context.Background(), newAddressFixture(t, "one")
+	box, err := f.life.CreateNativeMailbox(ctx, f.root, f.ids["one"], "box@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := nativeLimits
+	other.Records++
+	nativeDesired(t, f.life, "two", "two@example.test", 1, true)
+	two, err := f.life.AllocateNativeAccount(ctx, f.root, nativeIssuer, "two", f.domains, f.accounts, other, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass(t, box.ID, "two")
+	if a, _, err := f.life.NativeMailboxAssignment(box.ID); err != nil || a.UserID() != two.ID || a.Limits != nativeLimits {
+		t.Fatal(a.UserID(), a.Limits, err)
+	}
+	list, err := f.accounts.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.life.ValidateNativeSnapshot(f.root, list); err != nil {
+		t.Fatal("the backup is refused", err)
+	}
+}
+
+// TestAMailboxKeptByMistakeCloses: an error while the owner's access ended keeps the mailbox,
+// as nobody knows its members. The worker's pass, or the end of a restore, corrects it; and an
+// owner who may not own a mailbox at all never gets it kept.
+func TestAMailboxKeptByMistakeCloses(t *testing.T) {
+	ctx, f := context.Background(), newAddressFixture(t, "one", "two")
+	box, err := f.life.CreateNativeMailbox(ctx, f.root, f.ids["one"], "box@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	is := func(when, kept, state string) {
+		t.Helper()
+		a, _, err := f.life.NativeMailboxAssignment(box.ID)
+		if x := f.address(t, "box@example.test"); err != nil || a.Kept != kept || x.State != state {
+			t.Fatalf("%s: kept %q and %s: %v", when, a.Kept, x.State, err)
+		}
+	}
+	unknown := fakeMembers{noList: errors.New("not confirmed")}
+	nobody := fakeMembers{member: f.ids["two"], standings: map[string]Standing{f.ids["one"]: StandingClosed}} // two has ended
+	for i, correct := range []func() error{
+		func() error { return f.life.ReconcileNativeAddresses(ctx) },
+		func() error { return held(t, f.life, f.life.PassAllMailboxesOnHeld) },
+	} {
+		f.life.Shared = unknown
+		nativeDesired(t, f.life, "one", "one@example.test", 2*i+2, false)
+		is("unknown members", MembersOpen, "active")
+		f.life.Shared = nobody
+		if err := correct(); err != nil {
+			t.Fatal(err)
+		}
+		is("corrected", "", "disabled")
+		f.life.Shared = nil
+		nativeDesired(t, f.life, "one", "one@example.test", 2*i+3, true)
+	}
+	f.life.Shared = unknown
+	promoted := DirectoryUser{Schemas: []string{scimUserSchema}, ID: "one", ExternalID: "one", UserName: "one", Active: new(true), Roles: json.RawMessage(`["kypost.admin"]`)}
+	promoted.Meta.Version = `W/"6"`
+	if _, err := f.life.ApplyDirectoryUser(nativeIssuer, syncauth.Event{ID: "promoted", Type: "user.updated", At: time.Now()}, promoted, "promoted", func() (bool, error) { return false, nil }); err != nil {
+		t.Fatal(err)
+	}
+	is("an administrator's", "", "disabled")
+}
+
+// TestAnEventLooksAtItsOwnMailboxesOnly: those the person owns or may be a member of.
+func TestAnEventLooksAtItsOwnMailboxesOnly(t *testing.T) {
+	ctx, f := context.Background(), newAddressFixture(t, "one", "two", "three")
+	var boxes []string
+	for _, sub := range []string{"one", "two"} {
+		box, err := f.life.CreateNativeMailbox(ctx, f.root, f.ids[sub], sub+"-box@example.test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		boxes = append(boxes, box.ID)
+	}
+	var looks [][]string
+	f.life.Shared = fakeMembers{member: f.ids["three"], looks: &looks, standings: map[string]Standing{f.ids["one"]: StandingOpen}}
+	nativeDesired(t, f.life, "one", "one@example.test", 2, true)
+	nativeDesired(t, f.life, "three", "three@example.test", 2, true)
+	if len(looks) != 1 || !slices.Equal(looks[0], boxes[:1]) {
+		t.Fatal("looked at", looks, "want only", boxes[0])
+	}
+}
 
 // TestLocalDeliveryToAKeptMailbox: mail between accounts of one cell reaches a shared mailbox
 // whose owner is disabled while a member has access, waits while all are paused, and is refused
@@ -128,13 +394,7 @@ func TestLocalDeliveryToAKeptMailbox(t *testing.T) {
 		code  int
 	}{{StandingOpen, 0}, {StandingPaused, 451}, {StandingOpen, 0}, {StandingClosed, 550}} {
 		fx.life.Shared = fakeMembers{member: fx.alice.ID, standings: map[string]Standing{fx.bob.ID: StandingClosed, fx.alice.ID: tc.alice}}
-		held, release, err := fx.life.LockDirectoryContext(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = fx.life.HandOverMailboxesHeld(held, "", "")
-		release()
-		if err != nil {
+		if err := held(t, fx.life, func(ctx context.Context) error { return fx.life.PassMailboxesOnHeld(ctx, box.ID) }); err != nil {
 			t.Fatal(err)
 		}
 		err = fx.sender.deliverLocal(ctx, nativeOutboundClaim{id: "00000000-0000-4000-8000-00000000000" + string(rune('0'+i)), from: "alice@example.test",

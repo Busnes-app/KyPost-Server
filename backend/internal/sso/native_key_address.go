@@ -75,13 +75,13 @@ func (t *sqliteTx) keyAddress(address string) (KeyAddress, error) {
 	if !ok || len(row) != 9 {
 		return KeyAddress{}, ErrNativeProvisioning
 	}
-	handed, kept, err := handovers(t.meta["meta"])
+	rows, err := handovers(t.meta["meta"])
 	if err != nil {
 		return KeyAddress{}, err
 	}
 	box, _ := row[2].(string)
 	issuer, subject := row[7], row[8]
-	if key, ok := handed[box]; ok {
+	if key, ok := rows.handed[box]; ok {
 		issuer, subject, _ = strings.Cut(key, "\x00")
 	}
 	account, ok, err := t.row(keyAccountQuery, issuer, subject)
@@ -120,7 +120,7 @@ func (t *sqliteTx) keyAddress(address string) (KeyAddress, error) {
 		return hole("no account behind it")
 	case account[2] != "primary" || row[4] != "extra" && (row[4] != "primary" || account[1] != row[2]):
 		return hole("an account with another mailbox")
-	case row[5] != "active" || !d.bool(account[0]) && kept[box] == "":
+	case row[5] != "active" || !d.bool(account[0]) && rows.kept[box] == "":
 		return hole("a mailbox or account that is switched off")
 	case row[6] == "":
 		return hole("no storage yet")

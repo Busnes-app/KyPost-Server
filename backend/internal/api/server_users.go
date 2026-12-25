@@ -307,7 +307,7 @@ func (s *Server) handleUsersDeactivate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.users.ClearCredentialCleanup(u.ID, u.CredentialGeneration)
-	s.passMailboxesOn(r.Context())
+	s.passMailboxesOn(r.Context(), u)
 	s.logger.Info("user deactivated", "user_id", u.ID)
 	writeJSON(w, http.StatusOK, u.Public())
 }
@@ -336,7 +336,7 @@ func (s *Server) handleUsersReactivate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "earlier sign-ins could not be ended, so the user stays deactivated; retry", http.StatusInternalServerError)
 		return
 	}
-	s.passMailboxesOn(r.Context())
+	s.passMailboxesOn(r.Context(), u)
 	s.logger.Info("user reactivated", "user_id", u.ID)
 	writeJSON(w, http.StatusOK, u.Public())
 }

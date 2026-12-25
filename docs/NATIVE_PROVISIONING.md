@@ -719,7 +719,10 @@ an extra mailbox is 409 while the owner has incoming encryption on or a
 replacement pending, so is re-enabling one, enabling incoming encryption is 409
 while the user has an active, prepared extra mailbox (disabling every extra
 mailbox lifts it; an unfinished one finishes only through create), and the
-poller refuses to poll an extra mailbox whose owner has it on. Both sides decide
+poller refuses to poll an extra mailbox whose owner has it on. Where mail is
+encrypted as it arrives (the installation's policy isn't `off` and the owner has a
+usable key) the setting adds nothing: only enabling it is refused then, so a mailbox
+can pass to somebody who has it on. Both sides decide
 under the owner's settings file lock, so concurrent requests cannot leave both
 on; the lock order is settings, then domains, then directory. Native pickup creation and system/own-address SMTP
 probes remain refused or skipped pending their authority/dependency integration. A leftover IMAP

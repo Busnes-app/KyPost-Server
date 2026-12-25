@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
@@ -30,11 +31,7 @@ func MailboxMembers(ctx context.Context, db *sql.DB, mailbox string) ([]string, 
 	if err != nil {
 		return nil, err
 	}
-	var out []string
-	if err := json.Unmarshal([]byte(list), &out); err != nil || len(out) > MaxMailboxMembers+1 {
-		return nil, errors.New("tenancy: a shared mailbox's member list is damaged")
-	}
-	return out, nil
+	return memberList(list)
 }
 
 // MembersListed reports whether anybody ever saved a member list for mailbox, an empty one
@@ -42,6 +39,47 @@ func MailboxMembers(ctx context.Context, db *sql.DB, mailbox string) ([]string, 
 func MembersListed(ctx context.Context, db *sql.DB, mailbox string) (listed bool, err error) {
 	err = db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM mailbox_members WHERE mailbox = ?)`, mailbox).Scan(&listed)
 	return listed, err
+}
+
+// HandOverMembers reads what a hand-over asks of this store, in one statement: the member
+// lists of mailboxes, those without one missing, and who of orgs is being or was erased, each
+// as {org, subject}, with "" for a whole org.
+func HandOverMembers(ctx context.Context, db *sql.DB, mailboxes, orgs []string) (lists map[string][]string, erased map[[2]string]bool, err error) {
+	in := func(ids []string) (string, []any) {
+		args := []any{""} // no list and no org has it, and IN () is no SQL
+		for _, id := range ids {
+			args = append(args, id)
+		}
+		return strings.TrimSuffix(strings.Repeat("?,", len(args)), ","), args
+	}
+	boxes, args := in(mailboxes)
+	from, more := in(orgs)
+	rows, err := db.QueryContext(ctx, `SELECT mailbox, members, '', '' FROM mailbox_members WHERE mailbox IN (`+boxes+`)
+		UNION ALL SELECT '', '', org_id, subject FROM org_purges WHERE org_id IN (`+from+`)`, append(args, more...)...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	lists, erased = map[string][]string{}, map[[2]string]bool{}
+	for rows.Next() {
+		var box, list, org, subject string
+		if err := rows.Scan(&box, &list, &org, &subject); err != nil {
+			return nil, nil, err
+		}
+		if box == "" {
+			erased[[2]string{org, subject}] = true
+		} else if lists[box], err = memberList(list); err != nil {
+			return nil, nil, err
+		}
+	}
+	return lists, erased, rows.Err()
+}
+
+func memberList(list string) (out []string, err error) {
+	if err := json.Unmarshal([]byte(list), &out); err != nil || len(out) > MaxMailboxMembers+1 {
+		return nil, errors.New("tenancy: a shared mailbox's member list is damaged")
+	}
+	return out, nil
 }
 
 // MailBlockOwner resolves the install's org and shared-mailbox policy scope.

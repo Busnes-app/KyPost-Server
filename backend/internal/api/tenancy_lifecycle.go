@@ -146,8 +146,8 @@ func (s *Server) StartOrgPoller(ctx context.Context) {
 		if err := s.reportDueStorage(ctx, time.Now()); err != nil && ctx.Err() == nil {
 			s.logger.Error("org storage not reported; writes that add bytes are refused once the grant expires", "error", "suite directory unavailable or its answer malformed")
 		}
-		if err := s.finishHandOvers(ctx, time.Now()); err != nil && ctx.Err() == nil {
-			s.logger.Error("shared mailboxes' hand-overs not recorded; the next poll tries again", "error", err.Error())
+		if err := s.finishHandOvers(ctx); err != nil && ctx.Err() == nil {
+			s.logger.Error("shared mailboxes' hand-overs not finished; the next poll tries again", "error", err.Error())
 		}
 		// The purge reads only the cache, so it runs whether or not this poll succeeded. Its
 		// errors can carry paths and database detail; the line names none.

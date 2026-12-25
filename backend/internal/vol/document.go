@@ -248,10 +248,11 @@ func (d *Document) Write(body []byte) error {
 }
 
 // ChangeOwner hands every document under directory d to account to, of the same org: a
-// shared mailbox's when it passes to another owner. Files have no owner. Repeatable.
-func (d *Document) ChangeOwner(ctx context.Context, to string) error {
+// shared mailbox's when it passes to another owner. Files have no owner. Repeatable. With
+// check it writes nothing and says whether it could.
+func (d *Document) ChangeOwner(ctx context.Context, to string, check bool) error {
 	if t, ok := d.volume.(*Table); ok {
-		return t.changeOwner(ctx, d.path, to)
+		return t.changeOwner(ctx, d.path, to, check)
 	}
 	return nil
 }

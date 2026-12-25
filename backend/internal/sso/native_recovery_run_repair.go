@@ -167,11 +167,18 @@ func (s *LifecycleStore) RepairNativeRecoveryPersonHeld(ctx context.Context, roo
 			return fence, err
 		}
 	}
+	// again is for a row that stays: what the account's change means for shared mailboxes.
+	again := func(u DirectoryUser) error {
+		if _, err := account(u, true)(); err != nil {
+			return err
+		}
+		return s.PassMailboxesOfHeld(ctx, r.Issuer, start.ID)
+	}
 	switch {
 	// An end that KyIdentity knows of wins over a confirmation, which only pauses.
 	case erased || progress.closes(start, evidence, row.Revision) && (!evidence.ends() || evidence.Revision <= row.Revision) && !evidence.endsNow(row):
 		if !row.Active && known && (erased || row.EventID == recoveryClosedEventID) {
-			_, err = account(u, true)()
+			err = again(u)
 			break
 		}
 		// Nobody said that their access ended, so they are paused; without an account to pause
@@ -199,7 +206,7 @@ func (s *LifecycleStore) RepairNativeRecoveryPersonHeld(ctx context.Context, roo
 		return recoveryRefused("KyIdentity has no record of %s", start.ID)
 	case row.Resource != nil:
 		// The row is right already; a change made in KyPost itself may have moved the account.
-		_, err = account(*row.Resource, true)()
+		err = again(*row.Resource)
 	}
 	if err != nil {
 		return err
@@ -254,7 +261,7 @@ var ErrNativeRecoveryRunOver = errors.New("the recovery run is over")
 // closeDirectoryHeld writes u, somebody paused or inactive, at revision without an update of
 // KyIdentity saying so. A higher number opens them again. For an erased person it keeps no profile.
 func (s *LifecycleStore) closeDirectoryHeld(ctx context.Context, issuer string, u DirectoryUser, revision int64, erased bool, apply func() (bool, error)) error {
-	return s.authority().Update(ctx, func(w authorityWriter) error {
+	return s.updateDirectory(ctx, func(w authorityWriter) error {
 		f, err := w.Lifecycle()
 		if err != nil {
 			return err

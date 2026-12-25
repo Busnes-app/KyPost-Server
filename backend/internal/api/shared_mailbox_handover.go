@@ -3,15 +3,13 @@ package api
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
-	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -25,217 +23,222 @@ import (
 var errMembersUnconfirmed = errors.New("its members are not confirmed since the restore")
 
 // sharedMailboxes is the ledger's view of a mailbox's members (sso.SharedMailboxes). Its
-// methods run under the directory fence, inside the ledger's write.
+// methods run under the directory fence, all but HandOver inside the ledger's transaction.
 type sharedMailboxes struct{ s *Server }
 
-// Members lists the members who may own the mailbox, the oldest account first: a mail
-// account of the owner's org, not being erased. Org administrators are our own staff and
-// have no mailbox, so none is ever preferred. A recorded purge of the owner has the mailbox in
-// its list already, so nobody can take it over any more.
-func (h sharedMailboxes) Members(ctx context.Context, box, owner string) ([]string, error) {
-	from, err := h.s.users.Get(owner)
-	if err != nil {
-		return nil, err
-	}
-	if listed, err := tenancy.Purged(ctx, h.s.tenancy, from.OrgID, from.SSOSub); err != nil || listed {
-		return nil, err
-	}
-	if _, held := h.s.heldEpoch(); held {
-		if listed, err := tenancy.MembersListed(ctx, h.s.tenancy, box); err != nil {
-			return nil, err
-		} else if !listed {
-			return nil, fmt.Errorf("mailbox %s: %w", box, errMembersUnconfirmed)
-		}
-	}
-	ids, err := tenancy.MailboxMembers(ctx, h.s.tenancy, box)
-	if err != nil {
-		return nil, err
-	}
-	var members []users.User
-	for _, id := range ids {
-		u, err := h.s.users.Get(id)
-		if errors.Is(err, users.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if u.ID == owner || u.OrgID != from.OrgID || u.NativeMailboxSource == "" {
-			continue
-		}
-		if erased, err := tenancy.Purged(ctx, h.s.tenancy, u.OrgID, u.SSOSub); err != nil {
-			return nil, err
-		} else if !erased {
-			members = append(members, u)
-		}
-	}
-	slices.SortFunc(members, func(a, b users.User) int {
-		return cmp.Or(strings.Compare(a.CreatedAt, b.CreatedAt), strings.Compare(a.ID, b.ID))
-	})
-	out := make([]string, len(members))
-	for i, u := range members {
-		out[i] = u.ID
-	}
-	return out, nil
+func (h sharedMailboxes) Of(ctx context.Context, user string) ([]string, error) {
+	return tenancy.SharedMailboxCandidates(ctx, h.s.tenancy, user)
 }
 
-func (h sharedMailboxes) Standings(ctx context.Context, userIDs []string) (map[string]sso.Standing, error) {
-	out := make(map[string]sso.Standing, len(userIDs))
-	return out, h.s.users.WithCurrentUsersByIDs(ctx, userIDs, func(all []users.User) error {
-		for _, u := range all {
-			switch {
-			case !u.Active && u.DirectoryDeleted:
-				out[u.ID] = sso.StandingEnded
-			case !u.Active || u.SSOLinkRevoked():
-				out[u.ID] = sso.StandingClosed
-			case u.Paused:
-				out[u.ID] = sso.StandingPaused
-			default:
-				out[u.ID] = sso.StandingOpen
+// Look lists the members who may own a mailbox, the oldest account first: a mail account of
+// the owner's org, not being erased. Org administrators are our own staff and have no
+// mailbox, so none is ever preferred. A recorded purge of the owner has the mailbox in its
+// list already, so nobody can take it over any more.
+func (h sharedMailboxes) Look(ctx context.Context, owners map[string]string) (map[string]sso.MailboxMembers, map[string]sso.Standing, error) {
+	accounts, standings := map[string]users.User{}, map[string]sso.Standing{}
+	read := func(ids []string) error {
+		return h.s.users.WithCurrentUsersByIDs(ctx, ids, func(all []users.User) error {
+			for _, u := range all {
+				accounts[u.ID], standings[u.ID] = u, standing(u)
 			}
+			return nil
+		})
+	}
+	if err := read(slices.Collect(maps.Values(owners))); err != nil {
+		return nil, nil, err
+	}
+	var orgs []string
+	for _, u := range accounts {
+		orgs = append(orgs, u.OrgID)
+	}
+	lists, purged, unread := tenancy.HandOverMembers(ctx, h.s.tenancy, slices.Collect(maps.Keys(owners)), slices.Compact(slices.Sorted(slices.Values(orgs))))
+	if err := read(slices.Concat(slices.Collect(maps.Values(lists))...)); err != nil {
+		return nil, nil, err
+	}
+	_, held := h.s.heldEpoch()
+	erased := func(u users.User) bool {
+		return purged[[2]string{u.OrgID, ""}] || purged[[2]string{u.OrgID, u.SSOSub}]
+	}
+	out := make(map[string]sso.MailboxMembers, len(owners))
+	for box, ownerID := range owners {
+		owner, ok := accounts[ownerID]
+		list, listed := lists[box]
+		switch {
+		case unread != nil:
+			out[box] = sso.MailboxMembers{Err: unread}
+			continue
+		case !ok:
+			out[box] = sso.MailboxMembers{Err: users.ErrNotFound}
+			continue
+		case erased(owner):
+			continue
+		case held && !listed:
+			out[box] = sso.MailboxMembers{Err: fmt.Errorf("mailbox %s: %w", box, errMembersUnconfirmed)}
+			continue
 		}
-		return nil
-	})
+		list = slices.DeleteFunc(list, func(id string) bool {
+			u, ok := accounts[id]
+			return !ok || id == ownerID || u.OrgID != owner.OrgID || u.NativeMailboxSource == "" || erased(u)
+		})
+		slices.SortFunc(list, func(a, b string) int {
+			return cmp.Or(strings.Compare(accounts[a].CreatedAt, accounts[b].CreatedAt), strings.Compare(a, b))
+		})
+		out[box] = sso.MailboxMembers{Accounts: list}
+	}
+	return out, standings, nil
 }
 
-const handOverAudit = "mailbox.hand_over"
-
-type handOver struct {
-	ID   string `json:"id"`
-	From string `json:"from"`
-	To   string `json:"to"`
+func standing(u users.User) sso.Standing {
+	switch {
+	case !u.Active && u.DirectoryDeleted:
+		return sso.StandingEnded
+	case !u.Active || u.SSOLinkRevoked():
+		return sso.StandingClosed
+	case u.Paused:
+		return sso.StandingPaused
+	}
+	return sso.StandingOpen
 }
 
-// HandOver records that the mailbox is to pass on, keeps the former owner as a member who can
-// go on reading, unless they are being erased, and gives the mailbox's documents to the new
-// owner's account. Every step can be repeated and any failure leaves the owner as it is. The
-// ledger commits after it, so finishHandOvers records that it has happened.
-func (h sharedMailboxes) HandOver(ctx context.Context, box, from, to string, erased bool) (err error) {
-	defer func() {
-		if err != nil {
-			h.s.logger.Error("a shared mailbox was not passed on; it is tried again", "target", box, "error", err.Error())
-		}
-	}()
-	a, ok, err := h.s.ssoLifecycle.NativeMailboxAssignment(box)
-	if err != nil || !ok {
-		return cmp.Or(err, sso.ErrNativeMailboxUnknown)
+func (h sharedMailboxes) Ready(ctx context.Context, box, to string, erased bool) (err error) {
+	defer h.failed(box, &err)
+	if h.s.backup == nil {
+		return errors.New("a mailbox hand-over needs the audit log")
 	}
-	if err := h.s.startHandOver(ctx, box, from, to); err != nil {
+	a, err := h.assigned(box)
+	if err != nil {
 		return err
 	}
-	if err := tenancy.KeepFormerOwner(ctx, h.s.tenancy, box, from); err != nil {
-		return err
-	}
-	if !erased {
+	if !erased { // the former owner is granted the earlier mail
 		st, err := h.s.openAssigned(a)
 		if err != nil {
 			return err
 		}
-		defer st.Close()
-		if err := st.GrantReads(ctx, from, pgpmail.OuterPlaceholderSubject); err != nil {
+		_ = st.Close()
+	}
+	return vol.OpenDocument(a.Dir(h.s.stateDir)).ChangeOwner(ctx, to, true)
+}
+
+// handOverHook is a test seam: it runs before each step of HandOver, 1 to 4.
+var handOverHook func(step int) error
+
+// HandOver keeps the former owner as a member who can go on reading, unless they are being
+// erased, gives the mailbox's documents to the new owner's account and writes the audit entry,
+// with opaque account and mailbox IDs only. A mailbox without a list lost it in a restore,
+// since nobody knows who left after the backup: then the former owner is not put back either.
+func (h sharedMailboxes) HandOver(ctx context.Context, box, from, to string, erased bool) (err error) {
+	defer h.failed(box, &err)
+	a, err := h.assigned(box)
+	if err != nil {
+		return err
+	}
+	listed, err := tenancy.MembersListed(ctx, h.s.tenancy, box)
+	if err != nil {
+		return err
+	}
+	for i, step := range []func() error{
+		func() error { return vol.OpenDocument(a.Dir(h.s.stateDir)).ChangeOwner(ctx, to, false) },
+		func() error {
+			if !listed {
+				return nil
+			}
+			return tenancy.KeepFormerOwner(ctx, h.s.tenancy, box, from)
+		},
+		func() error {
+			if !listed || erased {
+				return nil
+			}
+			st, err := h.s.openAssigned(a)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			return st.GrantReads(ctx, from, pgpmail.OuterPlaceholderSubject)
+		},
+		func() error {
+			if h.s.backup == nil {
+				return errors.New("a mailbox hand-over needs the audit log")
+			}
+			return h.s.backup.Audit("mailbox.hand_over", "system", "mailbox:"+box, "completed", map[string]any{"from": from, "to": to})
+		},
+	} {
+		if handOverHook != nil {
+			if err := handOverHook(i + 1); err != nil {
+				return err
+			}
+		}
+		if err := step(); err != nil {
 			return err
 		}
 	}
-	return vol.OpenDocument(a.Dir(h.s.stateDir)).ChangeOwner(ctx, to)
+	h.s.logger.Info("native mailbox change", "actor", "system", "action", "hand_over", "target", box, "src", from, "dst", to, "result", "completed")
+	return nil
+}
+
+func (h sharedMailboxes) failed(box string, err *error) {
+	if *err != nil {
+		h.s.logger.Error("a shared mailbox was not passed on, or not completely; it is tried again", "target", box, "error", (*err).Error())
+	}
+}
+
+func (h sharedMailboxes) assigned(box string) (sso.NativeAssignment, error) {
+	a, ok, err := h.s.ssoLifecycle.NativeMailboxAssignment(box)
+	if err != nil || !ok {
+		return a, cmp.Or(err, sso.ErrNativeMailboxUnknown)
+	}
+	return a, nil
 }
 
 func (s *Server) openAssigned(a sso.NativeAssignment) (*mailbox.Store, error) {
 	return mailbox.OpenExisting(filepath.Join(a.Dir(s.stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
 }
 
-// startHandOver writes the audit entry for a hand-over that is about to happen, once however
-// often it is tried.
-func (s *Server) startHandOver(ctx context.Context, box, from, to string) error {
-	if s.backup == nil {
-		return errors.New("a mailbox hand-over needs the audit log")
-	}
-	open, err := s.globalStore.UnfinishedAudits(ctx, handOverAudit)
-	if err != nil {
-		return err
-	}
-	for _, row := range open {
-		var h handOver
-		if row.Target != "mailbox:"+box || json.Unmarshal([]byte(row.Details), &h) != nil {
-			continue
-		}
-		if h.From == from && h.To == to {
-			return nil
-		}
-		if h.To == from { // happened, and the mailbox passes on again already
-			if err := s.auditHandOver(box, "completed", h); err != nil {
-				return err
-			}
-		}
-	}
-	id, err := fsutil.NewUUIDv4()
-	if err != nil {
-		return err
-	}
-	return s.auditHandOver(box, "started", handOver{ID: id, From: from, To: to})
-}
-
-// auditHandOver writes opaque account and mailbox IDs only.
-func (s *Server) auditHandOver(box, outcome string, h handOver) error {
-	if err := s.backup.Audit(handOverAudit, "system", "mailbox:"+box, outcome, map[string]any{"id": h.ID, "from": h.From, "to": h.To}); err != nil {
-		return err
-	}
-	s.logger.Info("native mailbox change", "actor", "system", "action", "hand_over", "target", box, "src", h.From, "dst", h.To, "result", outcome)
-	return nil
-}
-
-// handOverRetry is how long finishHandOvers itself repeats a hand-over that did not happen;
-// after it only the next directory event does.
-const handOverRetry = 24 * time.Hour
-
-// finishHandOvers completes the audit entries of hand-overs the ledger has committed. One that
-// has started and not happened is tried again. It runs after every org poll, so a process that
-// ends in between leaves nothing behind.
-func (s *Server) finishHandOvers(ctx context.Context, now time.Time) error {
-	if s.backup == nil || !s.nativeMail {
+// finishHandOvers finishes the hand-overs that the ledger has committed. It runs after every
+// org poll, so a process that ends in between leaves nothing behind.
+func (s *Server) finishHandOvers(ctx context.Context) error {
+	if !s.nativeMail {
 		return nil
 	}
-	open, err := s.globalStore.UnfinishedAudits(ctx, handOverAudit)
+	if owed, err := s.ssoLifecycle.HandOversOwed(ctx); err != nil || !owed {
+		return err
+	}
+	ctx, release, err := s.ssoLifecycle.LockDirectoryContext(ctx)
 	if err != nil {
 		return err
 	}
-	tried := false
-	for _, row := range open {
-		var h handOver
-		if err := json.Unmarshal([]byte(row.Details), &h); err != nil {
-			return err
-		}
-		box := strings.TrimPrefix(row.Target, "mailbox:")
-		owner, err := s.extraMailboxOwner(box)
-		if at, atErr := time.Parse(time.RFC3339, row.At); err == nil && owner != h.To && !tried && atErr == nil && now.Sub(at) < handOverRetry {
-			tried = true
-			s.passMailboxesOn(ctx)
-			owner, err = s.extraMailboxOwner(box)
-		}
-		if err != nil {
-			return err
-		}
-		if owner == h.To {
-			if err := s.auditHandOver(box, "completed", h); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	defer release()
+	return s.ssoLifecycle.FinishHandOversHeld(ctx, "")
 }
 
-// passMailboxesOn applies the hand-over rule after an account was switched on or off here,
-// outside a directory event. A failure leaves the mailboxes waiting for the next one.
-func (s *Server) passMailboxesOn(ctx context.Context) {
+// passMailboxesOn applies the hand-over rule after u's account was switched on or off here,
+// outside a directory event. A failure leaves the mailboxes to the worker's next pass.
+func (s *Server) passMailboxesOn(ctx context.Context, u users.User) {
 	if !s.multiTenant() || !s.nativeMail {
 		return
 	}
 	ctx, release, err := s.ssoLifecycle.LockDirectoryContext(ctx)
 	if err == nil {
-		err = s.ssoLifecycle.HandOverMailboxesHeld(ctx, "", "")
+		err = s.ssoLifecycle.PassMailboxesOfHeld(ctx, u.NativeMailboxIssuer, u.SSOSub)
 		release()
 	}
 	if err != nil {
-		s.logger.Error("shared mailboxes were not passed on; the next directory event tries again", "error", err.Error())
+		s.logger.Error("shared mailboxes were not passed on; it is tried again", "error", err.Error())
+	}
+}
+
+// passEveryMailboxOn applies it to all of them, once a restore has ended: while it was held,
+// a mailbox whose members staff had not confirmed stayed as open as it was.
+func (s *Server) passEveryMailboxOn(ctx context.Context) {
+	if !s.multiTenant() || !s.nativeMail {
+		return
+	}
+	ctx, release, err := s.ssoLifecycle.LockDirectoryContext(ctx)
+	if err == nil {
+		err = s.ssoLifecycle.PassAllMailboxesOnHeld(ctx)
+		release()
+	}
+	if err != nil {
+		s.logger.Error("shared mailboxes were not looked at after the restore; those kept for their members are tried again", "error", err.Error())
 	}
 }
 
@@ -247,6 +250,7 @@ func (s *Server) dropFromMailboxes(ctx context.Context, ids []string) error {
 		return err
 	}
 	defer release()
+	var left []string
 	for _, id := range ids {
 		boxes, err := tenancy.SharedMailboxCandidates(ctx, s.tenancy, id)
 		if err != nil {
@@ -261,8 +265,9 @@ func (s *Server) dropFromMailboxes(ctx context.Context, ids []string) error {
 				return err
 			}
 		}
+		left = append(left, boxes...)
 	}
-	return s.ssoLifecycle.HandOverMailboxesHeld(ctx, "", "")
+	return s.ssoLifecycle.PassMailboxesOnHeld(ctx, left...)
 }
 
 // eachSharedMailbox runs fn on every additional mailbox of org that none of ids owns.

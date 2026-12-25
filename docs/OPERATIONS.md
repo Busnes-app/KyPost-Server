@@ -142,6 +142,7 @@ an entry is added again, nobody has that access. For each one:
   names the mailbox: `its members are not confirmed since the restore`. Save the list, or
   an empty one if nobody else has access. After the release a mailbox without a list
   counts as one without members and is erased with its owner.
+  The mailboxes that are due to pass on do so at the release.
 - **Anything that nobody confirms stays out.** Note who confirmed what, and when.
 
 `scripts/test-pgbackrest-restore.sh` proves the whole path, from a real pgBackRest

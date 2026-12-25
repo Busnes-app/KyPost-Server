@@ -288,7 +288,7 @@ func (s *LifecycleStore) applyDirectoryHeld(ctx context.Context, issuer string, 
 		return s.applyDirectoryMFAResetHeld(ctx, issuer, ev, subject, revision, digest, active, resource, apply)
 	}
 	status := DirectoryAlreadyApplied
-	err := s.authority().Update(ctx, func(w authorityWriter) error {
+	err := s.updateDirectory(ctx, func(w authorityWriter) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -424,7 +424,7 @@ func (s *LifecycleStore) applyDirectoryMFAResetHeld(ctx context.Context, issuer 
 
 	// Phase 3: persist the updated directory state and replay event.
 	status := DirectoryAlreadyApplied
-	err = s.authority().Update(ctx, func(w authorityWriter) error {
+	err = s.updateDirectory(ctx, func(w authorityWriter) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -637,7 +637,11 @@ func (s *LifecycleStore) syncNativeDirectory(ctx context.Context, w authorityWri
 	}
 	directory = maps.Clone(directory)
 	directory[key] = d
-	if _, err := s.passOn(ctx, &f, directory, ""); err != nil {
+	ids, err := s.mailboxesOf(ctx, f, key)
+	if err != nil && d.Active {
+		return err // one that ends their access never waits for it
+	}
+	if _, err := s.passOn(ctx, &f, directory, "", ids); err != nil {
 		return err
 	}
 	return s.writeNative(w, f, map[string]DirectoryState{key: d}, true)

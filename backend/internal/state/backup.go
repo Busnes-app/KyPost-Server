@@ -114,26 +114,6 @@ func (s *Store) RecentBackupAudit(limit int) ([]BackupAudit, error) {
 	return out, rows.Err()
 }
 
-// UnfinishedAudits returns the newest row of action for each target that is still at
-// "started".
-func (s *Store) UnfinishedAudits(ctx context.Context, action string) ([]BackupAudit, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, at, action, actor, target, outcome, details FROM backup_audit
-		WHERE id IN (SELECT max(id) FROM backup_audit WHERE action = ? GROUP BY target) AND outcome = 'started' ORDER BY id`, action)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []BackupAudit
-	for rows.Next() {
-		var r BackupAudit
-		if err := rows.Scan(&r.ID, &r.At, &r.Action, &r.Actor, &r.Target, &r.Outcome, &r.Details); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
 // SnapshotDB returns a consistent copy of the SQLite database at path,
 // including rows still in its WAL. scratchDir must be a 0700 directory the
 // caller owns and removes; the copy is written there under a fresh name and

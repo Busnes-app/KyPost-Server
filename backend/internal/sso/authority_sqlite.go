@@ -840,11 +840,14 @@ func (t *sqliteTx) Mailbox(id string) (NativeAssignment, nativeLedgerMailbox, bo
 	if d.err != nil {
 		return NativeAssignment{}, nativeLedgerMailbox{}, false, d.err
 	}
-	handed, kept, err := handovers(t.meta["meta"])
+	rows, err := handovers(t.meta["meta"])
 	if err != nil {
 		return NativeAssignment{}, nativeLedgerMailbox{}, false, err
 	}
-	m.HandedTo, m.Kept = handed[id], kept[id]
+	rows.take(id, &m)
+	if !m.passedOnValid() {
+		return NativeAssignment{}, nativeLedgerMailbox{}, false, ErrNativeProvisioning
+	}
 	issuer, subject, _ := strings.Cut(m.account(), "\x00")
 	a, ok, err := t.Account(issuer, subject)
 	if err != nil || !ok || m.Kind == "primary" && a.Owner.Mailbox != id {
@@ -993,6 +996,11 @@ func (t *sqliteTx) Check() error {
 	return err
 }
 
+func (t *sqliteTx) Passed() ([]string, error) {
+	rows, err := handovers(t.meta["meta"])
+	return slices.Sorted(maps.Keys(rows.passed)), err
+}
+
 func (t *sqliteTx) Change() (int64, error) {
 	n, err := strconv.ParseInt(t.metaValue("change"), 10, 64)
 	if err != nil || n < 0 {
@@ -1005,14 +1013,14 @@ func (t *sqliteTx) Change() (int64, error) {
 // row now: those handed to it, and those it founded and nobody took over. Every caller has
 // the few hand-overs in the meta rows it already read.
 func (t *sqliteTx) ownedMailboxes(issuer, subject string) (string, []any, error) {
-	handed, _, err := handovers(t.meta["meta"])
+	rows, err := handovers(t.meta["meta"])
 	if err != nil {
 		return "", nil, err
 	}
 	where, args := "issuer = ? AND subject = ?", []any{issuer, subject}
 	var to []any
-	for _, id := range slices.Sorted(maps.Keys(handed)) {
-		if handed[id] == directoryKey(issuer, subject) {
+	for _, id := range slices.Sorted(maps.Keys(rows.handed)) {
+		if rows.handed[id] == directoryKey(issuer, subject) {
 			to = append(to, id)
 		} else {
 			where, args = where+" AND id <> ?", append(args, id)
@@ -1078,7 +1086,7 @@ FROM mailboxes m JOIN accounts a ON a.issuer = m.issuer AND a.subject = m.subjec
 	if initialized, _ := t.Initialized(); !initialized && len(r["mailboxes"]) > 0 {
 		return nil, ErrNativeProvisioning // ledger rows behind an unset flag
 	}
-	handed, _, err := handovers(t.meta["meta"])
+	rows, err := handovers(t.meta["meta"])
 	if err != nil {
 		return nil, err
 	}
@@ -1090,7 +1098,7 @@ FROM mailboxes m JOIN accounts a ON a.issuer = m.issuer AND a.subject = m.subjec
 		if m.Kind == "extra" || m.ID == m.User {
 			m.Dir = NativeAssignment{Owner: mailbox.Owner{Mailbox: m.ID}, extra: m.Kind == "extra"}.Dir(d.str(row[5]))
 		}
-		if key, ok := handed[m.ID]; ok {
+		if key, ok := rows.handed[m.ID]; ok {
 			issuer, subject, _ := strings.Cut(key, "\x00")
 			a, ok, err := t.Account(issuer, subject)
 			if err != nil || !ok {

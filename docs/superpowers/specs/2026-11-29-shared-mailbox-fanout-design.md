@@ -126,7 +126,8 @@ Amendment of 2026-12-23. A shared mailbox outlives its owner.
   enabled or un-paused, or staff add a member. An erased owner's mailbox passes to a member who is
   only disabled and waits there. With no member at all it is erased with its owner.
 - **The former owner** stays in the list as an ordinary member, so they can go on reading if they
-  come back. That can make the list one longer than the limit.
+  come back. That can make the list one longer than the limit. After a restore that took the list
+  away they are not put back.
 - **Queued mail** names the account that queued it (`OutboundJob.Account`) and goes out only while
   that account owns the mailbox. After a hand-over the former owner's automatic answers and other
   waiting messages are dropped, and scheduled ones become drafts in the mailbox when they are due.
@@ -135,21 +136,29 @@ Amendment of 2026-12-23. A shared mailbox outlives its owner.
 - **What stays the same:** the address and its generation, the mail, routes and the storage's
   identity. All of them are bound to the founder in the ledger row, which never changes.
   The current owner is one `meta` row, `handover:<mailbox ID>`. Whether it is kept for the members is
-  another, `kept:<mailbox ID>`, which every directory event and every change of members decides anew.
+  another, `kept:<mailbox ID>`. A directory event decides both anew for the mailboxes its person
+  owns or may be a member of, and a change of members for its mailbox, always with the same few
+  statements (`SharedMailboxes.Look`). The worker's pass each minute looks again at those that are
+  kept: an error can have kept one that nobody has access to.
 - **Order.** The directory event that ends the access also passes the mailbox on, in one ledger
-  write. The audit entry `mailbox.hand_over` "started" (an ID, and the opaque IDs of the mailbox
-  and both accounts), the member list, the former owner's read grants and the owner of the
-  mailbox's documents come first. They can be repeated, and if one fails nothing passes on
-  and the mailbox stays open for its members with the owner it had. After
-  each org poll `finishHandOvers` writes "completed" under the same ID once the ledger names the
-  new owner, and for a day it repeats a hand-over that started and did not happen. A "started"
-  without "completed" is one that did not happen. An erasure passes the mailboxes
-  on and commits that under the directory fence before it records what it will delete, so a hand-over,
-  an erasure and a change of members cannot cross. If a hand-over fails, the erasure does not start.
+  write. Before that, everything outside the ledger is only checked (`Ready`): the audit log, the
+  mailbox, and its documents and their new owner. If one of them fails, the mailbox stays with its
+  owner, open for its members, and an erasure does not start: it looks at all mailboxes before the
+  first one passes on. The same ledger write notes in `passed:<mailbox ID>` what is still owed. Then,
+  under the same directory fence, the documents get their new owner, the former owner joins the
+  member list and gets read grants, and the audit entry `mailbox.hand_over` is written with the
+  opaque IDs of the mailbox and both accounts; then the note goes. Each step can be repeated. After
+  a crash or an error `finishHandOvers` finishes it after the next org poll, or any directory event
+  before that. Until then the new owner has the mailbox, but it can't pass on again, nobody can
+  change its members, and neither its new nor its former owner can be erased. An erasure passes the
+  mailboxes on and finishes that under the directory fence before it records what it will delete, so
+  a hand-over, an erasure and a change of members cannot cross. As a second guard a purge
+  deletes the documents of the mailboxes in its own list only.
   Once it is recorded, its list stands: nobody can take over or be added to a mailbox in it.
   After a restore nobody can know from the database who was a member last. While the restore hold
   stands, a mailbox without a saved member list therefore stops its owner's erasure, and the log
-  names the mailbox, until staff save a list. An empty list means nobody. A deletion that only the
+  names the mailbox, until staff save a list. An empty list means nobody. When the hold is released,
+  the rule runs once for every mailbox. A deletion that only the
   signed evidence of a recovery run reports counts like the directory event: the run's repair
   records it on the account, and the mailbox passes on in that repair or when the list is saved.
 - **What waits for the owner.** Their rules still sort arriving mail. What the poller does later for

@@ -434,9 +434,10 @@ func (t *Table) Remove(ctx context.Context, path string, rev int64) error {
 	return err
 }
 
-// changeOwner reseals the documents, as their owner is bound into each ciphertext. It keeps
-// the exclusive schema writer (no owner scope): both owners' writers wait.
-func (t *Table) changeOwner(ctx context.Context, prefix, to string) error {
+// changeOwner reseals the documents, as their owner is bound into each ciphertext, and so is
+// the org: one of another org doesn't open. The former owner's account may be gone. It keeps
+// the exclusive schema writer (no owner scope): both owners' writers wait. check only reads.
+func (t *Table) changeOwner(ctx context.Context, prefix, to string, check bool) error {
 	if err := CheckPath(prefix); err != nil {
 		return err
 	}
@@ -444,7 +445,7 @@ func (t *Table) changeOwner(ctx context.Context, prefix, to string) error {
 	if err != nil {
 		return err
 	}
-	tx, err := t.db.BeginTx(ctx, nil)
+	tx, err := t.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: check})
 	if err != nil {
 		return err
 	}
@@ -473,9 +474,6 @@ func (t *Table) changeOwner(ctx context.Context, prefix, to string) error {
 	}
 	next, now := t.expressions()
 	for _, d := range held {
-		if from, err := t.orgFor(ctx, d.owner); err != nil || from != org {
-			return errOwner
-		}
 		key, err := t.dataKey(ctx, tx, org, false)
 		if err != nil {
 			return err
@@ -483,6 +481,9 @@ func (t *Table) changeOwner(ctx context.Context, prefix, to string) error {
 		body, err := openDocument(d.body, key, t.binding(d.path, d.owner, org))
 		if err != nil {
 			return err
+		}
+		if check {
+			continue
 		}
 		if body, err = sealDocument(body, key, t.binding(d.path, to, org)); err != nil {
 			return err

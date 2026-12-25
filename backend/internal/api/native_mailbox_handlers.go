@@ -298,7 +298,9 @@ func (s *Server) setNativeMailboxState(w http.ResponseWriter, r *http.Request, a
 // Incoming encryption keeps one journal per user and covers the primary
 // mailbox only, so it and an active extra mailbox are mutually exclusive: an
 // extra mailbox's mail would otherwise stay plaintext while the user believes
-// it is encrypted. Disabling every extra mailbox lifts the rule. Both sides
+// it is encrypted. Where mail is sealed on arrival anyway, both are fine: an owner who has
+// the setting on can get a mailbox that passes to them, and cannot turn it off. Disabling
+// every extra mailbox lifts the rule. Both sides
 // decide under the owner's settings file lock, the one EncryptIncoming is
 // written under; lock order is settings, then domains, then directory. The
 // poller refuses to poll past the rule as a backstop.
@@ -336,7 +338,7 @@ func (s *Server) refuseExtraBesideIncomingEncryption(u users.User) error {
 	if err != nil {
 		return err
 	}
-	if settings.EncryptIncoming || u.IncomingEncryptionPending {
+	if (settings.EncryptIncoming || u.IncomingEncryptionPending) && !s.sealedOnArrival(u) {
 		return errExtraMailboxIncomingEncryption
 	}
 	return nil

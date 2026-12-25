@@ -115,6 +115,9 @@ type nativeLedgerMailbox struct {
 	// Kept is MembersOpen or MembersPaused while an extra mailbox is there for its members
 	// although its owner cannot use it, else "" (mailbox_handover.go).
 	Kept string `json:"kept,omitempty"`
+	// Passed is set from the commit of a hand-over until all that belongs to it is done
+	// outside the ledger (finishHandOvers).
+	Passed passedFrom `json:"-"`
 }
 
 type nativeLedgerAddress struct {
@@ -230,8 +233,8 @@ func validateNativeLedger(l nativeLedger) (nativeAssignments, int, error) {
 	// above gave every account ID its own primary mailbox).
 	for id, m := range l.Mailboxes {
 		key := directoryKey(m.Owner.Issuer, m.Owner.Subject)
-		if _, owned := l.Accounts[m.account()]; m.HandedTo != "" && (!owned || m.Kind != "extra" || m.HandedTo == key) ||
-			m.Kept != "" && (m.Kind != "extra" || m.Kept != MembersOpen && m.Kept != MembersPaused) {
+		if _, owned := l.Accounts[m.account()]; m.HandedTo != "" && !owned || !m.passedOnValid() ||
+			m.Passed.User != "" && (l.Mailboxes[m.Passed.User].Kind != "primary" || l.Accounts[m.account()].PrimaryMailbox == m.Passed.User) {
 			return nativeAssignments{}, 2, ErrNativeProvisioning
 		}
 		if a, ok := l.Accounts[key]; ok && a.PrimaryMailbox == id && m.Kind == "primary" {

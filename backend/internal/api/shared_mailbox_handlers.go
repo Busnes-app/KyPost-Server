@@ -2,6 +2,7 @@ package api
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"net/http"
 	"slices"
@@ -55,36 +56,24 @@ func (s *Server) handleMailboxMembers(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": tenancy.ErrTooManyMembers.Error(), "code": "too_many_members"})
 			return
 		}
-		for _, m := range body.Members {
-			u, err := s.users.Get(m)
-			if err != nil && !errors.Is(err, users.ErrNotFound) {
-				http.Error(w, "mailbox authority is unavailable", http.StatusServiceUnavailable)
-				return
+		var change func(context.Context) error
+		if g := body.ReportGrant; g != nil {
+			change = func(ctx context.Context) error {
+				return tenancy.SetReportGrant(ctx, s.tenancy, id, g.Actor, *g.Enabled)
 			}
-			// Another org's account answers like a missing one.
-			if err != nil || u.ID == owner.ID || u.OrgID != owner.OrgID || !s.staffOrgAdmit(r, u) || u.NativeMailboxSource == "" {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "each member must be another native account of the mailbox owner's org", "code": "invalid_member"})
-				return
+		} else {
+			change = func(ctx context.Context) error {
+				if err := tenancy.SetMailboxMembers(ctx, s.tenancy, id, body.Members); err != nil {
+					return err
+				}
+				// A mailbox whose owner has no access opens for its first member, or passes to them.
+				return s.ssoLifecycle.PassMailboxesOnHeld(ctx, id)
 			}
 		}
-		ctx, release, err := s.ssoLifecycle.LockDirectoryContext(r.Context())
-		if err == nil {
-			// The checks above were against this owner; a hand-over may have come between.
-			if now, ownerErr := s.extraMailboxOwner(id); ownerErr != nil {
-				err = ownerErr
-			} else if now != owner.ID {
-				release()
-				writeJSON(w, http.StatusConflict, map[string]any{"error": "the mailbox has passed to another owner; reload and try again", "code": "owner_changed"})
-				return
-			} else if g := body.ReportGrant; g != nil {
-				err = tenancy.SetReportGrant(ctx, s.tenancy, id, g.Actor, *g.Enabled)
-			} else {
-				// A mailbox whose owner has no access opens for its first member, or passes to them.
-				if err = tenancy.SetMailboxMembers(ctx, s.tenancy, id, body.Members); err == nil {
-					err = s.ssoLifecycle.HandOverMailboxesHeld(ctx, "", "")
-				}
-			}
-			release()
+		refused, answer, err := s.changeMailboxMembers(r, id, owner, body.Members, change)
+		if refused != 0 {
+			writeJSON(w, refused, answer)
+			return
 		}
 		if err != nil {
 			http.Error(w, "mailbox members were not saved", http.StatusServiceUnavailable)
@@ -106,6 +95,60 @@ func (s *Server) handleMailboxMembers(w http.ResponseWriter, r *http.Request) {
 	// After a hand-over the list still names the new owner.
 	members = slices.DeleteFunc(members, func(m string) bool { return m == ownerID })
 	writeJSON(w, http.StatusOK, map[string]any{"mailbox": id, "members": members})
+}
+
+// changeMailboxMembers runs change under the directory fence, which a hand-over and the start
+// of an erasure take too. Everything is asked again there: owner, read before, still owns the
+// mailbox, and neither they nor any of members is being erased. A refusal is a status and its
+// answer.
+func (s *Server) changeMailboxMembers(r *http.Request, id string, owner users.User, members []string, change func(context.Context) error) (int, map[string]any, error) {
+	ctx, release, err := s.ssoLifecycle.LockDirectoryContext(r.Context())
+	if err != nil {
+		return 0, nil, err
+	}
+	defer release()
+	if now, err := s.extraMailboxOwner(id); err != nil {
+		return 0, nil, err
+	} else if now != owner.ID {
+		return http.StatusConflict, map[string]any{"error": "the mailbox has passed to another owner; reload and try again", "code": "owner_changed"}, nil
+	}
+	if erased, err := tenancy.Purged(ctx, s.tenancy, owner.OrgID, owner.SSOSub); err != nil {
+		return 0, nil, err
+	} else if erased {
+		return http.StatusNotFound, map[string]any{"error": "mailbox not found"}, nil
+	}
+	if ok, err := s.membersValid(ctx, r, owner, members); err != nil {
+		return 0, nil, err
+	} else if !ok {
+		return http.StatusBadRequest, map[string]any{"error": "each member must be another native account of the mailbox owner's org", "code": "invalid_member"}, nil
+	}
+	// What an earlier hand-over still owes would put its former owner back into the list later.
+	if err := s.ssoLifecycle.FinishHandOversHeld(ctx, id); err != nil {
+		return 0, nil, err
+	}
+	return 0, nil, change(ctx)
+}
+
+// membersValid reports whether each of members can be one beside owner: another org's account
+// answers like a missing one, and so does one being erased. The caller holds the directory
+// fence, which an erasure takes to begin.
+func (s *Server) membersValid(ctx context.Context, r *http.Request, owner users.User, members []string) (bool, error) {
+	for _, m := range members {
+		u, err := s.users.Get(m)
+		if errors.Is(err, users.ErrNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if u.ID == owner.ID || u.OrgID != owner.OrgID || !s.staffOrgAdmit(r, u) || u.NativeMailboxSource == "" {
+			return false, nil
+		}
+		if erased, err := tenancy.Purged(ctx, s.tenancy, u.OrgID, u.SSOSub); err != nil || erased {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // sharedMailboxOwner is the owner of extra mailbox id in the staff-selected org; anything

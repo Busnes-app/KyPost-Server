@@ -120,11 +120,11 @@ func (s *Server) beginPurgeHeld(ctx context.Context, scope tenancy.PurgeScope, n
 	if err != nil {
 		return err
 	}
-	// A member's shared mailboxes pass to the others and are committed as theirs before the
+	// A member's shared mailboxes pass to the others, with all that belongs to them, before the
 	// snapshot that counts says what goes. The caller holds the directory fence through all.
 	if scope.Subject != "" {
 		for _, member := range snap.Subjects {
-			if err := s.ssoLifecycle.HandOverMailboxesHeld(ctx, member.Issuer, member.Subject); err != nil {
+			if err := s.ssoLifecycle.HandOverBeforeErasureHeld(ctx, member.Issuer, member.Subject); err != nil {
 				if errors.Is(err, errMembersUnconfirmed) {
 					s.logger.Error("an erasure waits: confirm who has access to the mailbox, or that nobody has", "error", err.Error())
 				}
@@ -446,7 +446,7 @@ func (s *Server) purgeStorage(ctx context.Context, scope tenancy.PurgeScope, sna
 			return err
 		}
 	}
-	if err := volumes.PurgeDocuments(ctx, s.stateDir, snap.Users); err != nil {
+	if err := volumes.PurgeDocuments(ctx, s.stateDir, snap.Users, snap.Mailboxes); err != nil {
 		return err
 	}
 	if s.pickupStore != nil {

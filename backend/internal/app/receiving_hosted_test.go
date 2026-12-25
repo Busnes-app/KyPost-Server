@@ -48,12 +48,15 @@ type standingMembers struct {
 	standings map[string]sso.Standing
 }
 
-func (f standingMembers) Members(context.Context, string, string) ([]string, error) {
-	return []string{f.member}, nil
+func (f standingMembers) Of(context.Context, string) ([]string, error) { return nil, nil }
+func (f standingMembers) Look(_ context.Context, owners map[string]string) (map[string]sso.MailboxMembers, map[string]sso.Standing, error) {
+	out := map[string]sso.MailboxMembers{}
+	for box := range owners {
+		out[box] = sso.MailboxMembers{Accounts: []string{f.member}}
+	}
+	return out, f.standings, nil
 }
-func (f standingMembers) Standings(context.Context, []string) (map[string]sso.Standing, error) {
-	return f.standings, nil
-}
+func (f standingMembers) Ready(context.Context, string, string, bool) error            { return nil }
 func (f standingMembers) HandOver(context.Context, string, string, string, bool) error { return nil }
 
 // A shared mailbox whose owner is disabled goes on receiving while a member has access. It
@@ -62,7 +65,8 @@ func TestHostedBindToAMailboxKeptForItsMembers(t *testing.T) {
 	r, created := importFixture(t, receivingOrgA, receivingOrgA)
 	ctx := context.Background()
 	owner, member := created[0].ID, created[1].ID
-	if _, err := r.life.CreateNativeMailbox(ctx, r.stateDir, owner, "team@example.test"); err != nil {
+	box, err := r.life.CreateNativeMailbox(ctx, r.stateDir, owner, "team@example.test")
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.accounts.Deactivate(owner); err != nil {
@@ -79,7 +83,7 @@ func TestHostedBindToAMailboxKeptForItsMembers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		err = r.life.HandOverMailboxesHeld(held, "", "")
+		err = r.life.PassMailboxesOnHeld(held, box.ID)
 		release()
 		if err != nil {
 			t.Fatal(err)

@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -27,6 +28,8 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
 )
 
 // handoverFixture is org A's additional mailbox, founded by member-a2, with the purge
@@ -189,9 +192,13 @@ func (hx *handoverFixture) holds(want users.User, open bool) {
 	if admitted := err == nil && native && a.Address == hx.address; admitted != open {
 		hx.t.Fatalf("the owner's mailbox admits %v, want %v: %+v %v", admitted, open, a, err)
 	}
-	// Whoever writes to its address gets an answer about its key: never an error.
-	if hosted, who, err := hx.srv.keyOwnerOf(context.Background(), "", hx.address); err != nil || !hosted || who != nil && who.ID != want.ID {
-		hx.t.Fatalf("the key of the mailbox's address: %v %v %v", hosted, who, err)
+	// Whoever writes to its address gets an answer about its key: the owner's while it is open
+	// and theirs alone, else nobody's, and never an error.
+	members, err := tenancy.MailboxMembers(context.Background(), hx.db, hx.box)
+	check(hx.orgFixture, err)
+	hosted, who, err := hx.srv.keyOwnerOf(context.Background(), "", hx.address)
+	if err != nil || !hosted || (who != nil) != (open && len(members) == 0) || who != nil && who.ID != want.ID {
+		hx.t.Fatalf("the key of the mailbox's address, open %v with the list %v: %v %v %v", open, members, hosted, who, err)
 	}
 }
 
@@ -221,20 +228,28 @@ func (hx *handoverFixture) audited() (rows []state.BackupAudit) {
 	return rows
 }
 
-// passed asserts that the audit log holds one hand-over, started and completed under one ID,
-// with opaque IDs only.
+// passed asserts that the audit log holds one hand-over, with opaque IDs only, and that
+// nothing is left to do for it.
 func (hx *handoverFixture) passed(from, to users.User) {
 	hx.t.Helper()
-	check(hx.orgFixture, hx.srv.finishHandOvers(context.Background(), time.Now()))
-	check(hx.orgFixture, hx.srv.finishHandOvers(context.Background(), time.Now()))
-	rows := hx.audited() // newest first
-	if len(rows) != 2 || rows[0].Outcome != "completed" || rows[1].Outcome != "started" || rows[0].Details != rows[1].Details {
+	check(hx.orgFixture, hx.srv.finishHandOvers(context.Background()))
+	hx.owed(false)
+	rows := hx.audited()
+	if len(rows) != 1 || rows[0].Outcome != "completed" {
 		hx.t.Fatalf("audit %+v", rows)
 	}
 	var h map[string]string
 	check(hx.orgFixture, json.Unmarshal([]byte(rows[0].Details), &h))
-	if rows[0].Actor != "system" || rows[0].Target != "mailbox:"+hx.box || len(h) != 3 || len(h["id"]) != 36 || h["from"] != from.ID || h["to"] != to.ID || len(from.ID) != 36 {
+	if rows[0].Actor != "system" || rows[0].Target != "mailbox:"+hx.box || len(h) != 2 || h["from"] != from.ID || h["to"] != to.ID || len(from.ID) != 36 {
 		hx.t.Fatalf("audit %+v", rows[0])
+	}
+}
+
+// owed asserts whether a committed hand-over is not finished yet.
+func (hx *handoverFixture) owed(want bool) {
+	hx.t.Helper()
+	if owed, err := hx.srv.ssoLifecycle.HandOversOwed(context.Background()); err != nil || owed != want {
+		hx.t.Fatal("owed", owed, "want", want, err)
 	}
 }
 
@@ -335,7 +350,7 @@ func TestADisabledOwnersSharedMailboxStaysOpen(t *testing.T) {
 			}
 			_, err := set(hx)
 			check(hx.orgFixture, err)
-			hx.srv.passMailboxesOn(context.Background())
+			hx.srv.passMailboxesOn(context.Background(), hx.other.User)
 		}
 	}
 	for name, set := range map[string]func(*handoverFixture, bool){
@@ -444,7 +459,7 @@ func TestASuspensionPersonByPersonChangesNoOwner(t *testing.T) {
 	for range people {
 		for _, sub := range people {
 			hx.event("user.updated", sub, false)
-			hx.srv.passMailboxesOn(context.Background())
+			check(hx.orgFixture, hx.srv.ssoLifecycle.ReconcileNativeAddresses(context.Background()))
 		}
 		hx.kept(hx.other.User, "")
 		hx.owner(hx.other.User, false)
@@ -606,7 +621,7 @@ func TestAnErasureInProgressHandsNothingOver(t *testing.T) {
 		t.Fatal("kill", err)
 	}
 	hx.members(hx.a.ID)
-	hx.srv.passMailboxesOn(context.Background())
+	hx.srv.passEveryMailboxOn(context.Background())
 	if a, _, err := hx.srv.ssoLifecycle.NativeMailboxAssignment(hx.box); err != nil || a.UserID() != hx.other.ID || a.Kept != "" || len(hx.audited()) != 0 {
 		t.Fatalf("a mailbox passed on or reopened in the middle of its erasure: %+v %v", a, err)
 	}
@@ -672,7 +687,7 @@ func TestAMemberChangeCannotCrossAHandOver(t *testing.T) {
 	check(fx, err)
 	_, err = fx.srv.users.SetDirectoryDeleted(fx.other.ID)
 	check(fx, err)
-	check(fx, life.HandOverMailboxesHeld(ctx, "", ""))
+	check(fx, life.PassMailboxesOnHeld(ctx, box))
 	release()
 	if w := <-answer; w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "owner_changed") {
 		t.Fatal("a list made for the former owner was taken", w.Code, w.Body)
@@ -735,8 +750,9 @@ func TestARestoreDoesNotEraseASharedMailbox(t *testing.T) {
 // evidence of a recovery run says so. The mailbox passes on once staff have confirmed its members,
 // before or after the repair, and the release still goes through. A disabled owner keeps it.
 func TestARestoresRepairPassesASharedMailboxOn(t *testing.T) {
-	for name, tc := range map[string]struct{ deleted, before bool }{
+	for name, tc := range map[string]struct{ deleted, before, update bool }{
 		"confirmed before the repair": {deleted: true, before: true},
+		"disabled by an update":       {deleted: true, before: true, update: true},
 		"confirmed after the repair":  {deleted: true},
 		"only disabled":               {before: true},
 	} {
@@ -759,7 +775,25 @@ func TestARestoresRepairPassesASharedMailboxOn(t *testing.T) {
 			if tc.before {
 				confirm()
 			}
-			c.want(c.call("part", c.kid.part(run.Requests[0])), http.StatusOK)
+			signed := c.kid.part(run.Requests[0])
+			c.want(c.call("part", signed), http.StatusOK)
+			if tc.update { // with the evidence's own number: the entry stays, only the account changes
+				body, err := base64.StdEncoding.DecodeString(signed["bodyBase64"].(string))
+				check(c.orgFixture, err)
+				var part struct {
+					Subjects []struct {
+						ID       string
+						Revision int
+					}
+				}
+				check(c.orgFixture, json.Unmarshal(body, &part))
+				for _, p := range part.Subjects {
+					if p.ID == "member-a2" {
+						directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.updated", "ev-disabled", p.Revision, orgUser("member-a2", orgA, false)))
+					}
+				}
+				owned("before the repair", c.other.User, sso.MembersOpen)
+			}
 			c.repair()
 			heir, kept := c.a.User, ""
 			if !tc.deleted {
@@ -838,38 +872,218 @@ func TestAnErasedOwnerLeavesNoReadGrants(t *testing.T) {
 	}
 }
 
-// TestAHandOverThatStoppedHalfwayIsRepeated: the former owner's way back to earlier mail is
-// part of the hand-over, so it fails with it, and the org poll repeats it without another
-// directory event. The audit entry says completed only once the ledger has the new owner.
-func TestAHandOverThatStoppedHalfwayIsRepeated(t *testing.T) {
-	hx, ctx := newHandoverFixture(t, false), context.Background()
-	hx.members(hx.a.ID)
-	early := hx.deliver("before")
-	a, _, err := hx.srv.ssoLifecycle.NativeMailboxAssignment(hx.box)
-	check(hx.orgFixture, err)
-	db := openMailboxDB(t, filepath.Join(a.Dir(hx.srv.stateDir), "mailbox", "mailbox.db"))
-	stop, undo := "CREATE TRIGGER stop BEFORE INSERT ON shared_reads BEGIN SELECT RAISE(ABORT, 'stopped'); END", "DROP TRIGGER stop"
-	if dbbackend.Postgres() {
-		stop, undo = "ALTER TABLE shared_reads ADD CONSTRAINT stop CHECK (message_id < 0) NOT VALID", "ALTER TABLE shared_reads DROP CONSTRAINT stop"
+// TestAHandOverStoppedAnywhereIsFinished: the ledger names the new owner first. Whichever step
+// after it fails, or the process with it, the mailbox works for them at once, the org poll does
+// the rest, and the erasure of the new owner waits for it. The mailbox, its documents and
+// its mail outlive them all.
+func TestAHandOverStoppedAnywhereIsFinished(t *testing.T) { runStoppedHandOver(t, false) }
+
+func TestTableDocumentsAHandOverStoppedAnywhereIsFinished(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	runStoppedHandOver(t, true)
+}
+
+func runStoppedHandOver(t *testing.T, tableMode bool) {
+	for step := 1; step <= 5; step++ {
+		t.Run(strconv.Itoa(step), func(t *testing.T) {
+			hx, ctx := newHandoverFixture(t, tableMode), context.Background()
+			first := hx.a.User
+			hx.members(first.ID)
+			early := hx.deliver("before")
+			handOverHook = func(at int) error {
+				if at == step {
+					return errKilled
+				}
+				return nil
+			}
+			t.Cleanup(func() { handOverHook = nil })
+			hx.event("user.deleted", "member-a2", false)
+			hx.owned(first)
+			hx.owed(step < 5) // there are four steps
+			if !hx.reads(first, early) {
+				t.Fatal("the new owner can't read")
+			}
+			// Their own erasure doesn't begin before the hand-over to them is finished.
+			late := hx.join("member-a5")
+			if w := postDirectory(t, hx.srv, testSyncKey, "user.erased", "ev-early", 900, orgUser("member-a", orgA, false)); (w.Code == http.StatusOK) != (step == 5) {
+				t.Fatal("the new owner's erasure", w.Code, w.Body)
+			}
+			if live, err := tenancy.LivePurges(ctx, hx.db); err != nil || (len(live) != 0) != (step == 5) {
+				t.Fatal("purges", live, err)
+			}
+			if step == 5 {
+				return
+			}
+			handOverHook = nil
+			check(hx.orgFixture, hx.srv.finishHandOvers(ctx))
+			hx.passed(hx.other.User, first)
+			if hx.grants(hx.other.User) != 1 {
+				t.Fatal("the former owner has no way back to earlier mail")
+			}
+			// staff add somebody, and then the new owner is erased.
+			if members, err := tenancy.MailboxMembers(ctx, hx.db, hx.box); err != nil || !slices.Contains(members, hx.other.ID) {
+				t.Fatal("the former owner is no member", members, err)
+			}
+			hx.members(first.ID, late.ID)
+			between := hx.deliver("between")
+			w := postDirectory(t, hx.srv, testSyncKey, "user.erased", "ev-early", 900, orgUser("member-a", orgA, false))
+			if w.Code != http.StatusOK {
+				t.Fatal("the repeated erasure", w.Code, w.Body)
+			}
+			check(hx.orgFixture, hx.srv.runPurges(ctx, time.Now()))
+			if live, err := tenancy.LivePurges(ctx, hx.db); err != nil || len(live) != 0 {
+				t.Fatal("the erasure did not finish", live, err)
+			}
+			hx.owned(late)
+			if !hx.reads(late, between) || !hx.reads(late, hx.deliver("after")) {
+				t.Fatal("the mailbox lost its mail with its second owner")
+			}
+		})
 	}
-	_, err = db.Exec(stop)
-	check(hx.orgFixture, err)
-	hx.event("user.deleted", "member-a2", false)
-	hx.kept(hx.other.User, sso.MembersOpen) // meanwhile it is there for the member
-	_, err = db.Exec(undo)
-	check(hx.orgFixture, err)
-	if rows := hx.audited(); len(rows) != 1 || rows[0].Outcome != "started" {
-		t.Fatalf("audit of a hand-over that has not happened: %+v", rows)
+}
+
+// owned asserts that the mailbox is want's, open, and that its documents say so once nothing is
+// owed: another account's erasure takes only its own.
+func (hx *handoverFixture) owned(want users.User) {
+	hx.t.Helper()
+	hx.holds(want, true)
+	if !users.TableMode(hx.srv.configDir) {
+		return
 	}
-	check(hx.orgFixture, hx.srv.finishHandOvers(ctx, time.Now().Add(2*handOverRetry)))
-	hx.kept(hx.other.User, sso.MembersOpen) // given up: only a directory event tries again
-	hx.passed(hx.other.User, hx.a.User)
-	if _, native, err := hx.srv.nativeMailboxAssignment(ctx, hx.a.ID, hx.box); err != nil || !native {
-		t.Fatal("the new owner is not admitted", err)
+	if owed, err := hx.srv.ssoLifecycle.HandOversOwed(context.Background()); err != nil || owed {
+		check(hx.orgFixture, err)
+		return
 	}
-	hx.event("user.updated", "member-a2", true)
-	if !hx.reads(hx.other.User, early) {
-		t.Fatal("the former owner came back and cannot read earlier mail")
+	db, err := volumes.Open(hx.srv.stateDir, false)
+	check(hx.orgFixture, err)
+	defer db.Close()
+	var all, theirs int
+	check(hx.orgFixture, db.QueryRow(`SELECT count(*), count(CASE WHEN owner = ? THEN 1 END) FROM documents WHERE path LIKE ?`, want.ID, "mailboxes/"+hx.box+"/%").Scan(&all, &theirs))
+	if all == 0 || all != theirs {
+		hx.t.Fatalf("%d of the mailbox's %d documents are its owner's", theirs, all)
+	}
+}
+
+// TestAnErasureWithOneUnconfirmedMailboxChangesNothing: every mailbox is checked before the first
+// one passes on.
+func TestAnErasureWithOneUnconfirmedMailboxChangesNothing(t *testing.T) {
+	fx, _, staff := staffFixture(t)
+	px, ctx, life := &purgeFixture{orgFixture: fx, db: fx.srv.tenancy}, context.Background(), fx.srv.ssoLifecycle
+	m, err := life.CreateNativeMailbox(ctx, fx.srv.stateDir, fx.other.ID, "second@example.test")
+	check(fx, err)
+	boxes := []string{fx.other.extra, m.ID}
+	epoch := heldAfterRestore(t, px)
+	idp := newOrgsIdP(t)
+	pointAtOrgs(t, fx.srv, idp, "suite-secret")
+	idp.set(0, listed(orgA, suitedir.OrgActive, 5), listed(orgB, suitedir.OrgActive, 6))
+	check(fx, fx.srv.restoreReads(ctx, epoch, time.Now()))
+	_, err = px.db.Exec(`DELETE FROM mailbox_members`)
+	check(fx, err)
+	confirm := func(box string) {
+		t.Helper()
+		if w := fx.staffCall(staff, "POST", "/api/admin/mailboxes/"+box+"/members", `{"members":["`+fx.a.ID+`"]}`, orgA); w.Code != http.StatusOK {
+			t.Fatal(w.Code, w.Body)
+		}
+	}
+	erase := func() error {
+		return fx.srv.beginPurge(ctx, tenancy.PurgeScope{Org: orgA, Subject: "member-a2"}, time.Now())
+	}
+	state := func() (out []string) {
+		for _, box := range boxes {
+			owner, err := fx.srv.extraMailboxOwner(box)
+			check(fx, err)
+			list, err := tenancy.MailboxMembers(ctx, px.db, box)
+			check(fx, err)
+			out = append(out, owner+" "+strings.Join(list, ","))
+		}
+		return out
+	}
+	for i, box := range boxes { // whichever is looked at first
+		confirm(box)
+		if i == 1 {
+			break
+		}
+		before := state()
+		if err := erase(); !errors.Is(err, errMembersUnconfirmed) {
+			t.Fatal("the erasure did not wait:", err)
+		}
+		if after := state(); !slices.Equal(before, after) {
+			t.Fatal("changed", before, after)
+		}
+		if owed, err := life.HandOversOwed(ctx); err != nil || owed {
+			t.Fatal("a hand-over was committed", err)
+		}
+	}
+	check(fx, erase())
+	for _, box := range boxes {
+		if owner, err := fx.srv.extraMailboxOwner(box); err != nil || owner != fx.a.ID {
+			t.Fatal("not passed on", owner, err)
+		}
+	}
+	snap, err := tenancy.PurgeMembers(ctx, px.db, tenancy.PurgeScope{Org: orgA, Subject: "member-a2"})
+	if err != nil || slices.Contains(snap.Mailboxes, boxes[0]) || slices.Contains(snap.Mailboxes, boxes[1]) {
+		t.Fatal("the purge's list", snap.Mailboxes, err)
+	}
+}
+
+// TestAPurgeSparesDocumentsOfOtherMailboxes: whoever they name, a mailbox that isn't in the
+// purge's list keeps them, and they can still be given to its owner when the account is gone.
+func TestAPurgeSparesDocumentsOfOtherMailboxes(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	hx, ctx := newHandoverFixture(t, true), context.Background()
+	manifest := vol.OpenDocument(filepath.Join(hx.srv.stateDir, "mailboxes", hx.box, "native-mailbox.json"))
+	before, err := manifest.ReadContext(ctx)
+	check(hx.orgFixture, err)
+	check(hx.orgFixture, volumes.PurgeDocuments(ctx, hx.srv.stateDir, []string{hx.other.ID}, []string{hx.other.ID}))
+	if n, err := tenancy.DocumentRows(ctx, hx.srv.stateDir, []string{hx.other.ID}); err != nil || n == 0 {
+		t.Fatal("the final check finds nothing", n, err)
+	}
+	if after, err := manifest.ReadContext(ctx); err != nil || !bytes.Equal(before, after) {
+		t.Fatal("the mailbox lost its document", err)
+	}
+	if _, err := hx.srv.users.RemoveUsers([]string{hx.other.ID}); err != nil {
+		t.Fatal(err)
+	}
+	dir := vol.OpenDocument(filepath.Join(hx.srv.stateDir, "mailboxes", hx.box))
+	check(hx.orgFixture, dir.ChangeOwner(ctx, hx.a.ID, true))
+	if n, err := tenancy.DocumentRows(ctx, hx.srv.stateDir, []string{hx.other.ID}); err != nil || n == 0 {
+		t.Fatal("the check changed something", n, err)
+	}
+	check(hx.orgFixture, dir.ChangeOwner(ctx, hx.a.ID, false))
+	if after, err := manifest.ReadContext(ctx); err != nil || !bytes.Equal(before, after) {
+		t.Fatal("the mailbox lost its document", err)
+	}
+	if err := dir.ChangeOwner(ctx, hx.b.ID, true); err == nil {
+		t.Fatal("another organisation's account can get them")
+	}
+	check(hx.orgFixture, volumes.PurgeDocuments(ctx, hx.srv.stateDir, []string{hx.a.ID}, []string{hx.box}))
+	if _, err := manifest.ReadContext(ctx); err == nil {
+		t.Fatal("a purge that has the mailbox left its document")
+	}
+}
+
+// TestMembersCannotBeAddedOnceAnErasureBegan: the answer before the lock is asked again under it.
+func TestMembersCannotBeAddedOnceAnErasureBegan(t *testing.T) {
+	fx, _, _ := staffFixture(t)
+	r := httptest.NewRequest(http.MethodPost, "/", nil)
+	r = r.WithContext(context.WithValue(r.Context(), staffOrgKey{}, orgA))
+	try := func() int {
+		status, _, err := fx.srv.changeMailboxMembers(r, fx.other.extra, fx.other.User, []string{fx.a.ID}, func(context.Context) error { return nil })
+		check(fx, err)
+		return status
+	}
+	if got := try(); got != 0 {
+		t.Fatal("refused", got)
+	}
+	for subject, want := range map[string]int{"member-a": http.StatusBadRequest, "member-a2": http.StatusNotFound} {
+		scope := tenancy.PurgeScope{Org: orgA, Subject: subject}
+		_, err := tenancy.StartPurge(context.Background(), fx.srv.tenancy, scope, tenancy.PurgeSnapshot{}, time.Now())
+		check(fx, err)
+		if got := try(); got != want {
+			t.Fatal("while", subject, "is being erased:", got)
+		}
+		_, err = fx.srv.tenancy.Exec(`DELETE FROM org_purges WHERE org_id = ? AND subject = ?`, orgA, subject)
+		check(fx, err)
 	}
 }
 
