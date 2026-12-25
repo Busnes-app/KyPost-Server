@@ -125,7 +125,7 @@ func (s *Server) readAuthSnapshotShared(ctx context.Context, token string, wantM
 		b2.Queue(`SELECT data FROM kypost_state.sessions
  WHERE token_hash = $1 AND user_id = $2 AND expires_at > floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint`, tokenHash, userID)
 		b2.Queue(`SELECT a.id, a.username, a.issuer, a.subject, a.record, a.credential_generation, o.status, o.enabled, `+tenancy.PolledAtSQL("kypost_tenancy.")+`,
- o.revision, o.external_send_revision, o.external_send, o.external_send_since,
+ o.revision, o.external_send_revision, o.external_send, o.external_send_since, CAST(extract(epoch FROM clock_timestamp()) AS bigint),
  (SELECT sc.subscriber_id FROM kypost_user_state.scopes AS sc WHERE sc.org_id = $2 AND sc.scope_id = a.id)
  FROM kypost_volumes.accounts AS a
  LEFT JOIN kypost_tenancy.orgs AS o ON o.id = (convert_from(a.record, 'UTF8')::jsonb->>'orgId')
@@ -156,7 +156,8 @@ func (s *Server) readAuthSnapshotShared(ctx context.Context, token string, wantM
 		var record []byte
 		var generation int64
 		var orgEnabled, orgPolled, orgRevision, sendRevision, sendSince sql.NullInt64
-		switch err := br2.QueryRow().Scan(&id, &name, &issuer, &subject, &record, &generation, &orgStatus, &orgEnabled, &orgPolled, &orgRevision, &sendRevision, &sendState, &sendSince, &subID); {
+		var dbNow int64
+		switch err := br2.QueryRow().Scan(&id, &name, &issuer, &subject, &record, &generation, &orgStatus, &orgEnabled, &orgPolled, &orgRevision, &sendRevision, &sendState, &sendSince, &dbNow, &subID); {
 		case errors.Is(err, pgx.ErrNoRows):
 			snap.userErr = users.ErrNotFound
 		case err != nil:
@@ -182,7 +183,8 @@ func (s *Server) readAuthSnapshotShared(ctx context.Context, token string, wantM
 			if wantFilePolicy {
 				me.hasFilePolicy = true
 				me.localDomains, me.filePolicyErr = sso.FilePolicyFromSnapshot(fpDocs, fpAuthCount > 0)
-				me.outboundWarmup = sso.FilesWarmup(snap.user.OrgID, snap.org.FilesAllowed(time.Now()))
+				allowed, err := s.orgGate().FilesAllowedAt(snap.user.OrgID, snap.org, time.Unix(dbNow, 0))
+				me.outboundWarmup, me.filePolicyErr = sso.FilesWarmup(snap.user.OrgID, allowed), errors.Join(me.filePolicyErr, err)
 			}
 			if settingsRel != "" {
 				var body, wrapped []byte

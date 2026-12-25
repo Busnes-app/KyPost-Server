@@ -1209,22 +1209,8 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	if s.orgBlockRoutesEnabled() && !ac.ExportOnly && ac.SSOSession && ac.OrgID != s.staffOrg && u.NativeMailboxSource != "" {
 		me["orgSenderBlocks"] = true
 	}
-	// Native mail only: external IMAP/SMTP accounts are outside the policy.
-	if scan, err := config.OutboundScanning(); err == nil && scan.Enabled && u.NativeMailboxSource != "" {
-		var local []string
-		var warmup bool
-		var fpErr error
-		if meSnap != nil && meSnap.hasFilePolicy {
-			local, warmup, fpErr = meSnap.localDomains, meSnap.outboundWarmup, meSnap.filePolicyErr
-		} else {
-			local, warmup, fpErr = sso.FilePolicy(r.Context(), s.nativeDomains, s.orgGate(), u.OrgID)
-		}
-		if fpErr != nil && s.multiTenant() {
-			local, warmup, fpErr = []string{}, true, nil // without a rule the page would allow files
-		}
-		if fpErr == nil {
-			me["outboundFiles"] = map[string]any{"localDomains": local, "allowed": !warmup}
-		}
+	if files, ok := s.outboundFiles(r.Context(), u, meSnap); ok {
+		me["outboundFiles"] = files
 	}
 	writeJSON(w, http.StatusOK, me)
 }

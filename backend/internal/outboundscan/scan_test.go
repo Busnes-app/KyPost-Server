@@ -787,3 +787,46 @@ func TestUnknownTransferEncodingRefused(t *testing.T) {
 		t.Fatalf("quoted-printable body: %v", err)
 	}
 }
+
+// A pasted picture is a data: address in the text: a file like any other, for outside recipients
+// and in the first week, however the part is written.
+func TestFilesInsideTheTextAreFiles(t *testing.T) {
+	c := config.OutboundScanConfig{Enabled: true, Rspamd: "http://127.0.0.1:1/checkv2", RejectScore: 15, Timeout: time.Second}
+	page := func(headers, body string) []byte {
+		return []byte("From: b@local.test\r\nTo: a@local.test\r\nMIME-Version: 1.0\r\n" + headers + "\r\n" + body)
+	}
+	const html = "Content-Type: text/html; charset=utf-8\r\n"
+	picture := `<p>hi</p><img src="data:image/png;base64,AAAA">`
+	for name, raw := range map[string][]byte{
+		"picture":           page(html, picture),
+		"base64":            page(html+"Content-Transfer-Encoding: base64\r\n", base64.StdEncoding.EncodeToString([]byte(picture))),
+		"quoted-printable":  page(html+"Content-Transfer-Encoding: quoted-printable\r\n", `<img src=3D"da=`+"\r\n"+`ta:image/png;base64,AAAA">`),
+		"entities":          page(html, `<img src="&#100;ata:image/png,x">`),
+		"case and spaces":   page(html, `<IMG SRC=" DA`+"\t"+`TA:image/png,x">`),
+		"a link":            page(html, `<a href="data:application/pdf;base64,AAAA">x</a>`),
+		"style":             page(html, `<p style="background:url('data:image/png,x')">x</p>`),
+		"style sheet":       page(html, `<style>p{background:url(data:image/png,x)}</style>`),
+		"srcset":            page(html, `<img srcset="https://x.test/a.png, data:image/png,x 2x">`),
+		"wide characters":   page("Content-Type: text/html; charset=utf-16\r\n", "x"),
+		"in an alternative": page("Content-Type: multipart/alternative; boundary=x\r\n", "--x\r\n\r\nhi\r\n--x\r\n"+html+"\r\n"+picture+"\r\n--x--\r\n"),
+	} {
+		_, warm := Check(t.Context(), c, one("a@local.test", raw), []string{"local.test"}, true)
+		_, out := Check(t.Context(), c, one("a@outside.test", raw), []string{"local.test"}, false)
+		if warm != ErrWarmupFiles || out != ErrFiles {
+			t.Errorf("%s: %v and %v", name, warm, out)
+		}
+		if _, err := Check(t.Context(), c, one("a@local.test", raw), []string{"local.test"}, false); err != nil {
+			t.Errorf("%s between members later: %v", name, err)
+		}
+	}
+	for name, body := range map[string]string{
+		"words":        `<p>data: see below</p><!-- data:image/png -->`,
+		"a title":      `<img alt="data: sales" title="Data: 2026" src="https://x.test/a.png">`,
+		"in a query":   `<a href="https://x.test/?u=data:1">x</a>`,
+		"plain images": `<img src="https://x.test/a.png"><img src="cid:1">`,
+	} {
+		if _, err := Check(t.Context(), c, one("a@local.test", page(html, body)), []string{"local.test"}, true); err != nil || HTMLFile(body) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

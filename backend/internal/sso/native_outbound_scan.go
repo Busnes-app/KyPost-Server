@@ -20,7 +20,7 @@ import (
 
 // FilePolicy is what a sender may attach: the install's own established domains, and
 // whether org is still in its no-files warm-up (FilesWarmup). orgs is the sender's
-// tenancy.Gate. ErrPending means that nobody can tell now: send nothing, refuse nothing.
+// tenancy.Gate. An error means that nobody can tell now: send nothing, refuse nothing for good.
 func FilePolicy(ctx context.Context, store *NativeDomainStore, orgs any, org string) (local []string, warmup bool, err error) {
 	if store == nil {
 		return nil, false, outboundscan.ErrPending
@@ -36,11 +36,15 @@ func FilePolicy(ctx context.Context, store *NativeDomainStore, orgs any, org str
 		}
 	}
 	allowed := false
-	if gate, ok := orgs.(interface {
-		FilesAllowed(ctx context.Context, org string) (bool, error)
-	}); ok && org != "" {
+	if org != "" {
+		gate, ok := orgs.(interface {
+			FilesAllowed(ctx context.Context, org string) (bool, error)
+		})
+		if !ok {
+			return nil, true, ErrNativeProvisioning
+		}
 		if allowed, err = gate.FilesAllowed(ctx, org); err != nil {
-			return nil, true, outboundscan.ErrPending
+			return nil, true, err
 		}
 	}
 	return local, FilesWarmup(org, allowed), nil
@@ -163,12 +167,10 @@ func (s NativeOutbound) checkSafety(ctx context.Context, mailboxID, id string, j
 	if err := s.payGate(ctx, u.OrgID, recipients, retry); err != nil {
 		return err
 	}
-	// Stored mail of an organisation that isn't served waits, as withAuthority has it: judged
-	// now, a file would be refused for good.
-	if retry && u.OrgID != "" && s.Orgs != nil && s.Orgs.Serve(ctx, u.OrgID) != nil {
-		return ErrNativeOutboundHeld
-	}
 	local, warmup, err := FilePolicy(ctx, s.Domains, s.Orgs, u.OrgID)
+	if err != nil && retry {
+		return ErrNativeOutboundHeld // stored mail waits until somebody can tell
+	}
 	if err != nil {
 		return err
 	}

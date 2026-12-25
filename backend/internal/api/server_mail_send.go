@@ -21,6 +21,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/outboundscan"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpdiscovery"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/processor"
@@ -802,7 +803,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Links only: refused before the server could encrypt files out of sight.
-	if native && len(req.Attachments) > 0 {
+	if native && (len(req.Attachments) > 0 || req.Mode != "plain" && outboundscan.HTMLFile(req.Body)) {
 		if err := s.filesRefused(r.Context(), ac.OrgID, recipients); err != nil {
 			writeSafetyRefusal(w, err)
 			return

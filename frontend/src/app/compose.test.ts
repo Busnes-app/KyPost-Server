@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   FILES_WARMUP,
   MAX_ATTACHMENT_BYTES,
+  filesInText,
   outboundFilesRefusal,
   mailSendErrorMessage,
   externalSendRefusal,
@@ -231,5 +232,18 @@ describe("outboundFilesRefusal", () => {
   it("names outside recipients, and refuses everyone in warm-up", () => {
     expect(outboundFilesRefusal(rule, ["ann@krotri.test", "bob@outside.test"], 1)).toMatch(/\(bob@outside.test\)/);
     expect(outboundFilesRefusal({ ...rule, allowed: false }, ["ann@krotri.test"], 1)).toBe(FILES_WARMUP);
+  });
+});
+
+describe("filesInText", () => {
+  it("finds pictures and other files inside the text", () => {
+    for (const html of [
+      '<img src="data:image/png;base64,AAAA">', "<IMG SRC=' DATA:image/png,x'>", '<img src="&#100;ata:image/png,x">', '<img src="da\nta:image/png,x">',
+      '<a href="data:application/pdf;base64,AAAA">x</a>', '<p style="background:url(data:image/png,x)">x</p>', "<style>p{background:url(data:image/png,x)}</style>",
+      '<img srcset="data:image/png,x 2x">'
+    ]) expect(filesInText(`<p>hi</p>${html}`), html).toBe(1);
+  });
+  it("leaves words and links alone", () => {
+    for (const html of ["<p>data: see below</p>", '<img alt="data: sales" src="https://x.test/a.png">', '<a href="https://x.test/?q=data:1">x</a>', "", "plain"]) expect(filesInText(html), html).toBe(0);
   });
 });

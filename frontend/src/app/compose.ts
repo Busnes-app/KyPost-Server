@@ -11,6 +11,25 @@ export type OutboundFiles = { localDomains: string[]; allowed: boolean };
 
 export const FILES_WARMUP = "New accounts can't send files until 7 days after their first payment.";
 
+/** Attributes that are words, never an address. */
+const WORDS = new Set(["alt", "title", "aria-label", "placeholder", "value"]);
+/** Attributes that hold addresses among other text. */
+const MIXED = new Set(["style", "srcset", "imagesrcset", "srcdoc"]);
+
+/**
+ * How many files are inside the text itself: data: addresses, as a pasted picture is one. The
+ * server refuses the same ones (outboundscan.htmlFile), where it can read the message.
+ */
+export function filesInText(html: string): number {
+  const page = new DOMParser().parseFromString(html, "text/html");
+  const isFile = (name: string, value: string) => {
+    const address = value.toLowerCase().replace(/[\x00-\x20]/g, "");
+    return MIXED.has(name) ? address.includes("data:") : !WORDS.has(name) && address.startsWith("data:");
+  };
+  return [...page.querySelectorAll("*")].filter((el) =>
+    (el.tagName === "STYLE" && isFile("style", el.textContent ?? "")) || [...el.attributes].some((a) => isFile(a.name, a.value))).length;
+}
+
 /**
  * Why these files can't go to these recipients, or "" when they can. Checked
  * before anything is encrypted: once it is, the server can't see the files.

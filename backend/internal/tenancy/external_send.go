@@ -50,24 +50,48 @@ func (o Org) ExternalAllowed(now time.Time) (allowed, ramp bool) {
 }
 
 // FilesAllowed reports whether o's members may send files: from ExternalRamp after the first
-// payment, as the terms say. No payment date, an organisation that isn't served and a cache
-// too old to tell mean no.
+// payment, as the terms say, and never without a payment date. Ask FilesAllowedAt, which knows
+// when nobody can tell.
 func (o Org) FilesAllowed(now time.Time) bool {
 	allowed, ramp := o.ExternalAllowed(now)
 	return allowed && !ramp
 }
 
-// FilesAllowed is Org.FilesAllowed for org now. An error means that nobody can tell.
+// FilesAllowed is FilesAllowedAt for org, by the database's clock: at the edge of the seven days
+// every server gives the same answer. Payment, status and clock come in one statement.
 func (g *Gate) FilesAllowed(ctx context.Context, org string) (bool, error) {
-	o, err := g.ServedOrg(ctx, org)
-	if errors.Is(err, ErrNotServed) {
+	if g == nil || g.DB == nil {
+		return false, ErrNotServed
+	}
+	var o Org
+	var enabled, polled, revision, sendRevision, since, now int64
+	var state string
+	err := g.DB.QueryRowContext(ctx, `SELECT unixepoch(), COALESCE(o.status, ''), COALESCE(o.enabled, 0), COALESCE(`+PolledAtSQL("")+`, 0),
+ COALESCE(o.revision, 0), COALESCE(o.external_send_revision, -1), COALESCE(o.external_send, ''), COALESCE(o.external_send_since, 0)
+ FROM (SELECT 1 AS one) AS always LEFT JOIN orgs AS o ON o.id = ?`, org).
+		Scan(&now, &o.Status, &enabled, &polled, &revision, &sendRevision, &state, &since)
+	if err != nil {
+		return false, err
+	}
+	o.Known, o.Enabled, o.PolledAt = o.Status != "", enabled == 1, time.Unix(polled, 0)
+	o.SetExternal(revision, sendRevision, state, since)
+	return g.FilesAllowedAt(org, o, time.Unix(now, 0))
+}
+
+// FilesAllowedAt judges o, read as org's row, at now. Only a known, served organisation is told
+// no: for one that isn't served now, or a cache too old, the error says that nobody can tell.
+// The staff organisation has no payment, so it never may.
+func (g *Gate) FilesAllowedAt(org string, o Org, now time.Time) (bool, error) {
+	switch {
+	case org == "":
+		return false, ErrNotServed
+	case org == g.StaffOrg:
 		return false, nil
 	}
-	now := time.Now
-	if g.Now != nil {
-		now = g.Now
+	if err := o.serveErr(now); err != nil {
+		return false, err
 	}
-	return err == nil && o.FilesAllowed(now()), err
+	return o.FilesAllowed(now), nil
 }
 
 // SetExternal fills o.External from a row read outside LookupOrg: columns revision,

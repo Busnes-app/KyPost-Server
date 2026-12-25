@@ -7,6 +7,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,6 +56,13 @@ func TestFilesAfterFirstPayment(t *testing.T) {
 		u := must1(s.users.Get(fx.a.ID))
 		return mailbox.OutboundJob{From: fx.from, NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision, Deliveries: []mailbox.OutboundDelivery{{Recipients: []string{to}, Raw: raw}}}
 	}
+	apps := func(what string, m orgMember, allowed bool) {
+		t.Helper()
+		var keys struct{ OutboundFiles struct{ Allowed *bool } }
+		if w := fx.call(m, "GET", "/api/pgp/bootstrap", "", nil); json.Unmarshal(w.Body.Bytes(), &keys) != nil || keys.OutboundFiles.Allowed == nil || *keys.OutboundFiles.Allowed != allowed {
+			t.Errorf("%s: the apps get %d %s", what, w.Code, w.Body)
+		}
+	}
 	page := func(what string, m orgMember, allowed bool) {
 		t.Helper()
 		var me struct{ OutboundFiles struct{ Allowed *bool } }
@@ -77,14 +87,34 @@ func TestFilesAfterFirstPayment(t *testing.T) {
 			t.Errorf("%s: a big encrypted message before storing: %v", what, err)
 		}
 		page(what, m, allowed)
+		apps(what, m, allowed)
 		// Never to outside recipients, however long ago the payment was.
 		if err := s.filesRefused(ctx, m.OrgID, []string{to, outsider}); err == nil {
 			t.Errorf("%s: a file may go outside", what)
 		}
 	}
+	// From the request to the answer, for both ways to put a file into a message.
+	t.Setenv(config.InternalEncryptionEnv, config.EncryptionReport) // enforce lets no readable mail through at all
+	post := func(what string, m orgMember, code int) {
+		t.Helper()
+		for _, body := range []string{
+			`{"to":"` + to + `","subject":"s","body":"hi","mode":"plain","attachments":[{"name":"a.pdf","mimeType":"application/pdf","dataBase64":"cGRm"}]}`,
+			`{"to":"` + to + `","subject":"s","body":"<p>hi<img src=\"data:image/png;base64,AAAA\"></p>","mode":"html"}`,
+		} {
+			w := fx.call(m, "POST", "/api/mail/send", body, nil)
+			if w.Code != code || code == 422 && !strings.Contains(w.Body.String(), "7 days after") {
+				t.Errorf("%s: POST /api/mail/send: %d %s, want %d", what, w.Code, w.Body, code)
+			}
+		}
+		if w := fx.call(m, "POST", "/api/mail/send", `{"to":"`+to+`","subject":"s","body":"<p>data: none</p>","mode":"html"}`, nil); w.Code != 200 {
+			t.Errorf("%s: a message without a file: %d %s", what, w.Code, w.Body)
+		}
+	}
 	week := time.Now().Add(-tenancy.ExternalRamp)
 	paid(orgA, suitedir.OrgActive, week)
 	paid(orgB, suitedir.OrgActive, week.Add(time.Minute))
+	post("paid seven days ago", fx.a, 200)
+	post("the other organisation, a minute short", fx.b, 422)
 	same("paid seven days ago", fx.a, true)
 	same("another member of it", fx.other, true)
 	same("the other organisation, a minute short", fx.b, false)
@@ -112,6 +142,15 @@ func TestFilesAfterFirstPayment(t *testing.T) {
 	paid(orgA, suitedir.OrgSuspended, week)
 	attempt("suspended for a while", nil, "queued")
 	paid(orgA, suitedir.OrgActive, week)
+	agePoll(t, s.tenancy, orgA, tenancy.StaleAfter+time.Minute)
+	attempt("KyIdentity is away", nil, "queued")
+	if _, err := s.nativeOutbound().Send(ctx, fx.a.ID, newID(fx.orgFixture), job(big)); err == nil || sso.Refused(err) || errors.Is(err, outboundscan.ErrPending) {
+		t.Errorf("a first send while KyIdentity is away: %v, want neither a refusal for good nor queued", err)
+	}
+	if err := s.filesRefused(ctx, orgA, []string{to}); err == nil || sso.Refused(err) {
+		t.Errorf("the send route while KyIdentity is away: %v", err)
+	}
+	paid(orgA, suitedir.OrgActive, week)
 	attempt("served again", nil, "accepted")
 
 	id = newID(fx.orgFixture)
@@ -119,11 +158,25 @@ func TestFilesAfterFirstPayment(t *testing.T) {
 	paid(orgA, suitedir.OrgActive, time.Unix(0, 0)) // the payment was taken back
 	attempt("no payment any more", outboundscan.ErrOpaqueSize, "quarantined")
 
+	// The mail domains can't be read: the page gets a strict rule, never none.
+	paid(orgA, suitedir.OrgActive, week)
+	if !dbbackend.Postgres() {
+		path := filepath.Join(s.configDir, sso.NativeDomainsFile)
+		good := must1(os.ReadFile(path))
+		check(fx.orgFixture, os.WriteFile(path, []byte("{"), 0o600))
+		page("mail domains unreadable", fx.a, false)
+		check(fx.orgFixture, os.WriteFile(path, good, 0o600))
+	}
+	page("readable again", fx.a, true)
+
 	// Nobody can tell: nothing is refused for good, nothing goes, and the page stays strict.
 	_, err := s.tenancy.ExecContext(ctx, `ALTER TABLE orgs RENAME TO orgs_away`)
 	check(fx.orgFixture, err)
-	if _, _, err := sso.FilePolicy(ctx, s.nativeDomains, s.orgGate(), orgA); !errors.Is(err, outboundscan.ErrPending) {
+	if _, _, err := sso.FilePolicy(ctx, s.nativeDomains, s.orgGate(), orgA); err == nil || sso.Refused(err) {
 		t.Errorf("unreadable: %v", err)
+	}
+	if files, ok := s.outboundFiles(ctx, must1(s.users.Get(fx.a.ID)), nil); !ok || files["allowed"] != false {
+		t.Errorf("unreadable: clients get %v %v", files, ok)
 	}
 	_, err = s.tenancy.ExecContext(ctx, `ALTER TABLE orgs_away RENAME TO orgs`)
 	check(fx.orgFixture, err)

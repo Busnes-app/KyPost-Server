@@ -279,7 +279,7 @@ func (s *Server) readAuthSnapshotPG(ctx context.Context, r *http.Request, token 
 		b2.Queue(
 			`SELECT a.id, a.username, a.issuer, a.subject, a.record, a.credential_generation, `+
 				`o.status, o.enabled, `+tenancy.PolledAtSQL(tenQ+".")+`, `+
-				`o.revision, o.external_send_revision, o.external_send, o.external_send_since `+
+				`o.revision, o.external_send_revision, o.external_send, o.external_send_since, CAST(extract(epoch FROM clock_timestamp()) AS bigint) `+
 				`FROM `+volQ+`.accounts a `+
 				`LEFT JOIN `+tenQ+`.orgs o ON o.id = (convert_from(a.record, 'UTF8')::jsonb->>'orgId') `+
 				`WHERE a.id = $1`,
@@ -314,7 +314,8 @@ func (s *Server) readAuthSnapshotPG(ctx context.Context, r *http.Request, token 
 		var orgPolled sql.NullInt64
 		var orgRevision, sendRevision, sendSince sql.NullInt64
 		var sendState sql.NullString
-		accErr := br2.QueryRow().Scan(&id, &name, &issuer, &subject, &record, &generation, &orgStatus, &orgEnabled, &orgPolled, &orgRevision, &sendRevision, &sendState, &sendSince)
+		var dbNow int64
+		accErr := br2.QueryRow().Scan(&id, &name, &issuer, &subject, &record, &generation, &orgStatus, &orgEnabled, &orgPolled, &orgRevision, &sendRevision, &sendState, &sendSince, &dbNow)
 		switch {
 		case errors.Is(accErr, pgx.ErrNoRows):
 			snap.userFound = false
@@ -356,7 +357,8 @@ func (s *Server) readAuthSnapshotPG(ctx context.Context, r *http.Request, token 
 			if wantFilePolicy {
 				me.hasFilePolicy = true
 				me.localDomains, me.filePolicyErr = sso.FilePolicyFromSnapshot(fpDocs, fpAuthCount > 0)
-				me.outboundWarmup = sso.FilesWarmup(snap.user.OrgID, snap.org.FilesAllowed(time.Now()))
+				allowed, err := s.orgGate().FilesAllowedAt(snap.user.OrgID, snap.org, time.Unix(dbNow, 0))
+				me.outboundWarmup, me.filePolicyErr = sso.FilesWarmup(snap.user.OrgID, allowed), errors.Join(me.filePolicyErr, err)
 			}
 			if querySettings {
 				var body, wrapped []byte
