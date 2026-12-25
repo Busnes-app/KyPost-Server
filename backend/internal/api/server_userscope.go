@@ -240,10 +240,14 @@ var (
 )
 
 // mailAdmissionError keeps the administrator refusal distinct (403, see
-// refuseNativeAdministrator); every other admission failure stays 401.
+// refuseNativeAdministrator) and a fault apart (503): a phone told 401 would pair again and a
+// page would reload. Every other admission failure stays 401.
 func mailAdmissionError(err error) error {
 	if errors.Is(err, sso.ErrNativeAdministrator) {
 		return err
+	}
+	if errors.Is(err, sso.ErrNativeUnavailable) {
+		return fmt.Errorf("%w: %w", errSharedUnavailable, err)
 	}
 	return errMailUnauthorized
 }

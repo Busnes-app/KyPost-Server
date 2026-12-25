@@ -112,10 +112,10 @@ func (s *Server) accountStanding(u users.User, ssoLink bool, orgErr, restoreErr 
 }
 
 // secondFactorStanding is accountStanding for the account behind a second-factor
-// challenge; a missing account is refused.
+// challenge; a missing account is refused, one that can't be read now is temporary.
 func (s *Server) secondFactorStanding(ctx context.Context, userID string) (u users.User, temporary bool, err error) {
 	if u, err = s.users.Get(userID); err != nil {
-		return u, false, err
+		return u, !errors.Is(err, users.ErrNotFound), err
 	}
 	temporary, err = s.accountStanding(u, false, s.orgServe(ctx, u.OrgID), s.requireAccountRestoreReleased(u))
 	return u, temporary, err
