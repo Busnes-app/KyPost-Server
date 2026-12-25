@@ -276,9 +276,10 @@ func TestNativeRestoreReleaseAppliesEvidence(t *testing.T) {
 	if _, err := fx.life.ApplyDirectoryUser(nativeIssuer, syncauth.Event{ID: "one-stale", Type: "user.updated", At: time.Now()}, one, digest, func() (bool, error) { return false, nil }); !errors.Is(err, ErrDirectoryConflict) {
 		t.Fatal("stale reactivation accepted", err)
 	}
-	// (c) status: released, resync required for the active floored subject.
+	// (c) status: released; "two" is active at the floor's revision already, the others have no
+	// row and wait for a resync.
 	st := fx.life.NativeRestoreReleaseStatus(t.Context(), fx.root, t.TempDir(), fx.settings, fx.key, all, time.Now())
-	if !st.Released || st.Held || !reflect.DeepEqual(st.ResyncSubjects, []string{"demoted-sub", "kept-sub", "two", "user-sub"}) || !slices.ContainsFunc(st.NextSteps, func(s string) bool { return strings.HasPrefix(s, "Run a KyIdentity resync") }) {
+	if !st.Released || st.Held || !reflect.DeepEqual(st.ResyncSubjects, []string{"demoted-sub", "kept-sub", "user-sub"}) || !slices.ContainsFunc(st.NextSteps, func(s string) bool { return strings.HasPrefix(s, "Run a KyIdentity resync") }) {
 		t.Fatalf("status %+v", st)
 	}
 	if err = fx.life.CompleteNativeRestoreRelease(fx.root); err != nil {
@@ -290,6 +291,13 @@ func TestNativeRestoreReleaseAppliesEvidence(t *testing.T) {
 	for _, sub := range st.ResyncSubjects {
 		nativeDesired(t, fx.life, sub, sub+"@example.test", 2, true)
 	}
+	// "two" has no newer number: nobody waits, but nothing shows a resync yet, which is the only
+	// way to hear of people who joined after the backup.
+	st = fx.life.NativeRestoreReleaseStatus(t.Context(), fx.root, t.TempDir(), fx.settings, fx.key, all, time.Now())
+	if len(st.ResyncSubjects) != 0 || !slices.ContainsFunc(st.NextSteps, func(s string) bool { return strings.HasPrefix(s, "Run a KyIdentity resync now: people who joined") }) {
+		t.Fatalf("status before the resync reached everybody %+v", st)
+	}
+	nativeDesired(t, fx.life, "two", "two@example.test", 2, true)
 	if st = fx.life.NativeRestoreReleaseStatus(t.Context(), fx.root, t.TempDir(), fx.settings, fx.key, all, time.Now()); len(st.ResyncSubjects) != 0 || slices.ContainsFunc(st.NextSteps, func(s string) bool { return strings.HasPrefix(s, "Run a KyIdentity resync") }) {
 		t.Fatalf("resync step after a newer revision %+v", st)
 	}

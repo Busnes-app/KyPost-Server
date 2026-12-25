@@ -32,6 +32,18 @@ type mailBlockGate interface {
 	MailBlockOwners() func(ctx context.Context, issuer, subject, mailbox string) (org string, shared bool, err error)
 }
 
+// LocalArrival is a message that a person on this server wrote to another one, who is away.
+// Mail the server writes itself never is one, whatever its headers say: encryption hides them,
+// so two people who are away would otherwise answer each other.
+type LocalArrival struct {
+	ID          string // of the delivery, in this server's outboxes
+	Owner       mailbox.Owner
+	Account, To string // the recipient's own address, and the one it was sent to
+	From        string
+	Period      string // of the absence it came in (config.OutOfOffice.Period)
+	Raw         []byte // the delivery's own: whoever keeps the arrival keeps no more than it needs
+}
+
 func jobDeliveryKinds(job mailbox.OutboundJob) (hasRemote, hasLocal bool) {
 	for _, d := range job.Deliveries {
 		if d.Local {
@@ -43,22 +55,32 @@ func jobDeliveryKinds(job mailbox.OutboundJob) (hasRemote, hasLocal bool) {
 	return hasRemote, hasLocal
 }
 
-// deliverLocal performs a same-cell native-to-native handoff directly into the
+// deliverLocal stores the message (storeLocal) and then, with every lock released, offers it
+// for an answer.
+func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim, raw []byte) error {
+	arrived, err := s.storeLocal(ctx, c, raw)
+	if err == nil && arrived != nil {
+		s.Arrived(*arrived)
+	}
+	return err
+}
+
+// storeLocal performs a same-cell native-to-native handoff directly into the
 // recipient's mailbox without external SMTP or MX reachability. All sender
 // authority locks have already been released before deliver() calls this, so
 // self-send cannot deadlock. Every refusal returns a bounded *textproto.Error
 // (4xx retryable in the outbox, 5xx definite refusal).
-func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim, raw []byte) error {
+func (s NativeOutbound) storeLocal(ctx context.Context, c nativeOutboundClaim, raw []byte) (arrived *LocalArrival, result error) {
 	if len(c.delivery.Recipients) != 1 {
-		return &textproto.Error{Code: 550, Msg: "invalid local recipient"}
+		return nil, &textproto.Error{Code: 550, Msg: "invalid local recipient"}
 	}
 	if err := RequireNativeRestoreReleased(s.StateRoot); err != nil {
-		return &textproto.Error{Code: 451, Msg: "local delivery temporarily held"}
+		return nil, &textproto.Error{Code: 451, Msg: "local delivery temporarily held"}
 	}
 	rcpt := strings.ToLower(strings.TrimSpace(c.delivery.Recipients[0]))
 	rcptDomain := AddressDomain(rcpt)
 	if rcptDomain == "" || !strings.Contains(rcpt, "@") || directfeedback.InNamespace(rcptDomain) {
-		return &textproto.Error{Code: 550, Msg: "unknown recipient"}
+		return nil, &textproto.Error{Code: 550, Msg: "unknown recipient"}
 	}
 
 	// Fresh live DNS proof of the recipient domain before acquiring any lock.
@@ -66,10 +88,10 @@ func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim,
 	if err != nil {
 		if set, rerr := s.Domains.ReadSet(); rerr == nil {
 			if d, ok := set.Domains[rcptDomain]; !ok || !d.Established {
-				return &textproto.Error{Code: 550, Msg: "recipient domain not served"}
+				return nil, &textproto.Error{Code: 550, Msg: "recipient domain not served"}
 			}
 		}
-		return &textproto.Error{Code: 451, Msg: "recipient domain verification unavailable"}
+		return nil, &textproto.Error{Code: 451, Msg: "recipient domain verification unavailable"}
 	}
 
 	deliverCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -101,21 +123,20 @@ func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim,
 	// Canonical lock order: native-domains (shared) -> settings -> sso-lifecycle (shared) -> users -> recipient mailbox.
 	deliverCtx, releaseDomains, err := vol.Lock(deliverCtx, filepath.Join(s.ConfigDir, NativeDomainsFile), vol.FenceNativeDomains, vol.Shared)
 	if err != nil {
-		return &textproto.Error{Code: 451, Msg: "domain lock unavailable"}
+		return nil, &textproto.Error{Code: 451, Msg: "domain lock unavailable"}
 	}
 	defer releaseDomains()
 	current, err := s.Domains.ReadSet()
 	if err != nil {
-		return &textproto.Error{Code: 451, Msg: "domain configuration unavailable"}
+		return nil, &textproto.Error{Code: 451, Msg: "domain configuration unavailable"}
 	}
 	if d, ok := current.Domains[rcptDomain]; !ok || !d.Established {
-		return &textproto.Error{Code: 550, Msg: "recipient domain not served"}
+		return nil, &textproto.Error{Code: 550, Msg: "recipient domain not served"}
 	}
 	if !current.CurrentProof(proof) {
-		return &textproto.Error{Code: 451, Msg: "recipient domain proof changed"}
+		return nil, &textproto.Error{Code: 451, Msg: "recipient domain proof changed"}
 	}
 
-	var result error
 	settingsErr := s.Settings.WithCurrentSettings(deliverCtx, func(ctx context.Context, settings SSOSettings) error {
 		if !settings.Enabled || settings.IssuerURL != current.Issuer {
 			result = &textproto.Error{Code: 451, Msg: "identity settings unavailable"}
@@ -201,15 +222,15 @@ func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim,
 						break
 					}
 				}
-				if !foundUser || !ru.Active || ru.Role == users.RoleAdmin {
+				if !foundUser || !ru.Active && ma.Kept == "" || ru.Role == users.RoleAdmin {
 					result = &textproto.Error{Code: 550, Msg: "unknown recipient"}
 					return nil
 				}
-				if ru.Paused { // as an organisation that is not receiving now
+				if ru.Paused && ma.Kept == "" || ma.Kept == MembersPaused { // as an organisation that is not receiving now
 					result = &textproto.Error{Code: 451, Msg: "recipient mailbox unavailable"}
 					return nil
 				}
-				admitted, err := life.admitNativeMailbox(ctx, r, s.StateRoot, current.Issuer, ru, x.Mailbox, nil)
+				admitted, err := life.admitForMembers(ctx, r, s.StateRoot, current.Issuer, ru, x.Mailbox)
 				if err != nil {
 					if errors.Is(err, ErrNativeMailboxUnknown) || errors.Is(err, ErrNativeAdministrator) {
 						result = &textproto.Error{Code: 550, Msg: "unknown recipient"}
@@ -311,14 +332,16 @@ func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim,
 				default:
 					result = &textproto.Error{Code: 451, Msg: "local delivery storage error"}
 				}
+			} else if s.Arrived != nil && !c.system && userSettings.OutOfOffice.ActiveAt(now) {
+				arrived = &LocalArrival{ID: receipt.Delivery, Owner: ra.Owner, Account: ra.Address, To: rcpt, From: c.from, Period: userSettings.OutOfOffice.Period, Raw: raw}
 			}
 			return nil
 		})
 	})
 	if settingsErr != nil {
-		return &textproto.Error{Code: 451, Msg: "local delivery authority unavailable"}
+		return nil, &textproto.Error{Code: 451, Msg: "local delivery authority unavailable"}
 	}
-	return result
+	return arrived, result
 }
 
 func (s NativeOutbound) isLocalBlocked(ctx context.Context, recipient NativeAssignment, orgID, from string, raw []byte) (bool, error) {

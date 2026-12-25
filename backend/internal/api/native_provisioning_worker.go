@@ -181,7 +181,8 @@ func (s *Server) StartNativeProvisioning(ctx context.Context) {
 	for {
 		settings := s.ssoStore.Load()
 		// Nothing is allocated while a restore is held: every account would fail, in every
-		// pass. Administrators get theirs with their directory event. So the repair of a large
+		// pass. An administrator has no mailbox, only an account, and applying their directory
+		// event makes it (applyDirectoryUserContext), held or not. So the repair of a large
 		// recovery run has this loop to itself, also with native mail turned off.
 		hold := sso.RequireNativeRestoreReleased(s.stateDir)
 		released := hold == nil
