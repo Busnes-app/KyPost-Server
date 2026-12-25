@@ -221,7 +221,7 @@ func (s *Server) calendarSend(ctx context.Context, eventID string, body []byte) 
 		return "", errUnavailable
 	}
 	row := state.CalendarSend{SealedSend: state.SealedSend{MessageID: req.MessageID, UserID: u.ID, Mailbox: mailboxID, Job: job, ExpiresAt: req.Expires},
-		Event: tags.Event(u.ID, object.UID, req.From, req.Recipient)}
+		Event: tags.Event(u.OrgID, u.ID, object.UID, req.From, req.Recipient)}
 	claim, err := s.globalStore.ClaimCalendarSend(ctx, &row, now)
 	if err != nil {
 		return "", errUnavailable
