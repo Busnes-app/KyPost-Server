@@ -163,6 +163,12 @@ func keptParams(prop string) []string {
 	return nil
 }
 
+// Recorded reports whether "this person got this invitation" is kept for a mail by from: only when
+// the organizer signed it, so nobody can aim a person's answers at a third address (contract 4.6).
+func (o *Object) Recorded(from string, proof Proof) bool {
+	return o.Method == "REQUEST" && (proof == Sender || proof == SenderPartly) && o.Organizer == from
+}
+
 // Skeleton cuts the object down to what Calendar's server may read, in the one exact form that the
 // recipient's browser builds again from the opened object and compares byte by byte.
 func (o *Object) Skeleton() ([]byte, Code) {
@@ -256,14 +262,14 @@ func (c *component) cut(set map[string]bool) (*component, Code) {
 			p.value = "mailto:" + address
 		}
 		kept := property{name: p.name, value: p.value}
-		for _, q := range p.params {
-			if !slices.Contains(keptParams(p.name), q.name) {
-				continue
-			}
-			if slices.ContainsFunc(kept.params, func(k param) bool { return k.name == q.name }) || slices.ContainsFunc(q.values, hasControl) {
+		for i, q := range p.params {
+			// Also those that go: a line with a doubled one is read differently by different programs.
+			if slices.ContainsFunc(p.params[:i], func(k param) bool { return k.name == q.name }) || slices.ContainsFunc(q.values, hasControl) {
 				return nil, Unreadable
 			}
-			kept.params = append(kept.params, q)
+			if slices.Contains(keptParams(p.name), q.name) {
+				kept.params = append(kept.params, q)
+			}
 		}
 		if hasControl(p.value) {
 			return nil, Unreadable

@@ -232,13 +232,16 @@ END:VCALENDAR
 		t.Fatalf("%q\n%s", code, got)
 	}
 	for old, want := range map[string]Code{
-		"SEQUENCE:0":                   None,
-		"SEQUENCE:0\nstatus:X":         Unreadable,
-		"SEQUENCE:0\x01":               Unreadable,
-		"SEQUENCE:0;X-A=\"\t\":0":      None,
-		"SEQUENCE:0\nRRULE:FREQ=DAILY": Unreadable,
-		"SEQUENCE:0\t":                 None,
-		"SEQUENCE:0\nVERSION:3":        None, // not a property of an event's skeleton
+		"SEQUENCE:0":                                      None,
+		"SEQUENCE:0\nstatus:X":                            Unreadable,
+		"SEQUENCE:0\x01":                                  Unreadable,
+		"SEQUENCE:0;X-A=\"\t\":0":                         None,
+		"SEQUENCE:0\nRRULE:FREQ=DAILY":                    Unreadable,
+		"SEQUENCE:0\t":                                    None,
+		"SEQUENCE:0\nVERSION:3":                           None, // not a property of an event's skeleton
+		"SEQUENCE;X-A=1;x-a=2:0":                          Unreadable,
+		"SEQUENCE;X-A=\x01:0":                             Unreadable,
+		"SEQUENCE:0\nCOMMENT;X-A=1;X-A=2:\x01\nCOMMENT:b": None, // not in the table: ignored
 	} {
 		if _, code := skeleton(t, strings.Replace(requestICS, "SEQUENCE:0", old, 1), "REQUEST"); code != want {
 			t.Errorf("%q: %q", old, code)

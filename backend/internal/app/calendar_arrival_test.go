@@ -86,7 +86,11 @@ func (f *arrivalFixture) setKey(t *testing.T) kycalendar.InboxKey {
 
 func (f *arrivalFixture) mail(t *testing.T, ics string) []byte {
 	t.Helper()
-	raw := "From: guest@guests.test\r\nTo: one@example.test\r\nSubject: answer\r\nMIME-Version: 1.0\r\nContent-Type: text/calendar; method=REPLY; charset=utf-8\r\n\r\n" + ics
+	method := "REPLY"
+	if strings.Contains(ics, "METHOD:REQUEST") {
+		method = "REQUEST"
+	}
+	raw := "From: guest@guests.test\r\nTo: one@example.test\r\nSubject: answer\r\nMIME-Version: 1.0\r\nContent-Type: text/calendar; method=" + method + "; charset=utf-8\r\n\r\n" + ics
 	var out bytes.Buffer
 	if err := dkim.Sign(&out, strings.NewReader(raw), &dkim.SignOptions{Domain: "guests.test", Selector: "s", Signer: f.sign, HeaderKeys: []string{"From", "MIME-Version", "Content-Type"}}); err != nil {
 		t.Fatal(err)
@@ -157,6 +161,32 @@ func TestCalendarPartAtArrival(t *testing.T) {
 	// Nobody knows a key for the second person: KyCalendar is asked for it.
 	if wanted, err := f.r.holding.ClaimCalendarKeys(context.Background(), time.Now(), 5); err != nil || len(wanted) != 1 || wanted[0] == f.one {
 		t.Fatal(wanted, err)
+	}
+}
+
+// Both invitations are handed over; only the one its organizer signed may be answered later.
+func TestCalendarInvitationIsRecordedForItsOrganizer(t *testing.T) {
+	f := newArrivalFixture(t)
+	f.setKey(t)
+	invitation := func(uid, organizer string) string {
+		return "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:" + uid + "\r\nDTSTAMP:20261225T120000Z\r\n" +
+			"DTSTART:20270113T100000Z\r\nORGANIZER:" + organizer + "\r\nATTENDEE:mailto:one@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	}
+	rows := func() int {
+		n, err := f.r.holding.CalendarRows(context.Background(), []string{f.one})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before := rows()
+	f.arrives(t, "third-party", f.mail(t, invitation("a", "mailto:someone@else.test")), "one@example.test")
+	if n := rows() - before; n != 1 {
+		t.Fatalf("%d rows for an invitation of somebody else, want the part alone", n)
+	}
+	f.arrives(t, "organizer", f.mail(t, invitation("b", "MAILTO:Guest@guests.test")), "one@example.test")
+	if n := rows() - before; n != 3 {
+		t.Fatalf("%d rows after the organizer's own, want two parts and the record", n)
 	}
 }
 

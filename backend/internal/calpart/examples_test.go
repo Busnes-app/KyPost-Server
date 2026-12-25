@@ -24,9 +24,27 @@ func TestSharedExamples(t *testing.T) {
 			}
 			Skeleton []string
 		}
+		Invitations []struct {
+			Name, Method, From, Organizer string
+			Proof                         Proof
+			Recorded                      bool
+		}
 	}
-	if err := json.Unmarshal(raw, &examples); err != nil || len(examples.Skeletons) == 0 {
-		t.Fatal(len(examples.Skeletons), err)
+	if err := json.Unmarshal(raw, &examples); err != nil || len(examples.Skeletons) == 0 || len(examples.Invitations) == 0 {
+		t.Fatal(len(examples.Skeletons), len(examples.Invitations), err)
+	}
+	for _, x := range examples.Invitations {
+		t.Run(x.Name, func(t *testing.T) {
+			ics := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:" + x.Method + "\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTAMP:20261225T120000Z\r\n" +
+				"DTSTART:20270113T100000Z\r\nORGANIZER:" + x.Organizer + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+			o, code := Find([]byte(mixed(part("text/calendar; method="+x.Method, "", ics))))
+			if o == nil {
+				t.Fatal(code)
+			}
+			if got := o.Recorded(x.From, x.Proof); got != x.Recorded {
+				t.Fatalf("recorded %v, want %v", got, x.Recorded)
+			}
+		})
 	}
 	for _, x := range examples.Skeletons {
 		t.Run(x.Name, func(t *testing.T) {

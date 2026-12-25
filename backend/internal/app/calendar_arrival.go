@@ -148,7 +148,7 @@ func (r *receivingRuntime) findCalendarParts(ctx context.Context, d ingress.Deli
 		}
 		part := &ingress.CalendarPart{ID: id, Org: key.OrgID, Owner: owner, Sealed: sealed, Sender: r.calendarTags.Sender(owner, from),
 			Domain: r.calendarTags.Domain(owner, from[strings.IndexByte(from, '@')+1:])}
-		if object.Method == "REQUEST" && proof != calpart.Provider {
+		if object.Recorded(from, proof) {
 			part.Invitation = r.calendarTags.Invitation(owner, object.UID, object.Organizer)
 		}
 		parts[owner] = part
