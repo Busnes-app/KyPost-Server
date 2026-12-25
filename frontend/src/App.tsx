@@ -43,6 +43,7 @@ import { bodyHtml, holdComposeLink, parseComposeLink, takeComposeLink } from "./
 import { APP_NAME, profile, TECHNOLOGY_LINE } from "./brand";
 import { LegalFooter } from "./components/LegalFooter";
 import { clearDraftSnapshot, hasDraftSnapshot } from "./app/draftAutosave";
+import { storeProgress } from "./lib/exportProgress";
 import { mailboxLabel, standardMailboxKind, standardMailboxPath, type StandardMailboxKind } from "./app/mailboxKind";
 import {
   AppMark, ArchiveIcon, ChevronIcon, ClockIcon, ContactsIcon, DraftIcon, FolderIcon, InboxIcon, LogoutIcon, PlusIcon, SendIcon, SettingsIcon, TrashIcon, WarningIcon
@@ -570,6 +571,7 @@ export function App() {
     // this browser must not read it.
     if (userId) {
       clearDraftSnapshot(userId);
+      storeProgress(userId, null);
     }
     bindSessionUser("");
     setAuth({ authenticated: false, locallySignedOut: true });

@@ -343,7 +343,9 @@ func signatures(res *crypto.VerifyResult, decryptionKeys *crypto.KeyRing) []sign
 	return out
 }
 
-func decrypt(message []byte, decryptionKeys, verificationKeys [][]byte, maxBytes int64) ([]byte, []signatureCheck, error) {
+// decrypt opens message. exact returns a text literal's bytes as they were encrypted, for a
+// copy that must keep them; otherwise its canonical CRLF becomes LF, as openpgp.js does.
+func decrypt(message []byte, decryptionKeys, verificationKeys [][]byte, maxBytes int64, exact bool) ([]byte, []signatureCheck, error) {
 	if maxBytes < 1 {
 		return nil, nil, errors.New("decrypt: invalid plaintext size limit")
 	}
@@ -378,8 +380,7 @@ func decrypt(message []byte, decryptionKeys, verificationKeys [][]byte, maxBytes
 		clear(data)
 		return nil, nil, errors.New("decrypt: plaintext exceeds size limit")
 	}
-	if res.Metadata().IsUtf8() {
-		// openpgp.js turns a text literal's canonical CRLF back into LF.
+	if !exact && res.Metadata().IsUtf8() {
 		data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
 	}
 	return data, signatures(&res.VerifyResult, keys), nil

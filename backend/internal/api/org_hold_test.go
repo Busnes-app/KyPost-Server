@@ -338,6 +338,29 @@ func TestExportOnHoldFromSignInToFile(t *testing.T) {
 			if rec := ok(call(http.MethodGet, file.URL, "", nil), nil); !strings.Contains(rec.Body.String(), "Subject: to be kept") {
 				t.Fatalf("the file: %s", rec.Body)
 			}
+			// A readable copy: the sealed key comes with the confirmation, as no other key route is open.
+			for _, sealed := range []string{"", `{"sealed":"key"}`} {
+				if sealed != "" {
+					if _, err := srv.users.SetPGPIdentityClientProtected(alice.ID, "FPR", "KID", "PUB", sealed, "generated", "2026-01-01T00:00:00Z", nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+				delete(signed, stepUpHeader)
+				export := `{"mailbox":"` + boxes.Mailboxes[0].ID + `","folder":"","format":"messages"}`
+				challenge := challengeFrom(t, call(http.MethodPost, "/api/export", export, signed))
+				atKyIdentity(call(http.MethodPost, "/api/auth/oidc/step-up", `{"challenge":"`+challenge+`"}`, signed))
+				signed[stepUpHeader] = challenge
+				var run struct {
+					URL        string
+					WrappedKey *string
+				}
+				if ok(call(http.MethodPost, "/api/export", export, signed), &run); run.WrappedKey == nil || *run.WrappedKey != sealed {
+					t.Fatalf("sealed key %v, want %q", run.WrappedKey, sealed)
+				}
+				if rec := ok(call(http.MethodGet, run.URL+"/messages?folder=INBOX", "", nil), nil); !strings.Contains(rec.Body.String(), "Subject: to be kept") || !strings.HasSuffix(rec.Body.String(), "{\"end\":true,\"more\":false}\n") {
+					t.Fatalf("the part: %s", rec.Body)
+				}
+			}
 			// Cancelling another confirmation, and signing out.
 			delete(signed, stepUpHeader)
 			challenge = challengeFrom(t, call(http.MethodPost, "/api/export", export, signed))

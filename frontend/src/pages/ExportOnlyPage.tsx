@@ -1,10 +1,11 @@
 import { AuthContext, type AuthState } from "../auth";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { requestSignOut } from "../app/signOut";
 import { SignOutPending, type SignOutScreen } from "../components/SignOutPending";
 import { SessionMovedNotice } from "../components/SessionMovedNotice";
 import { clearDraftSnapshot } from "../app/draftAutosave";
-import { wipeForSignOut } from "../lib/hostedKeyring";
+import { bringUpExportKey, wipeForSignOut } from "../lib/hostedKeyring";
+import { storeProgress } from "../lib/exportProgress";
 import { AppMark } from "./read/icons";
 import { APP_NAME } from "../brand";
 import { LegalFooter } from "../components/LegalFooter";
@@ -17,6 +18,14 @@ import { MailExport } from "../settings/sections/MailExport";
  */
 export function ExportOnlyPage({ auth }: { auth: AuthState }) {
   const [screen, setScreen] = useState<SignOutScreen | "">("");
+  const [ready, setReady] = useState(!auth.keyring);
+  useEffect(() => {
+    let live = true;
+    if (auth.keyring) void bringUpExportKey(auth.keyring).finally(() => { if (live) setReady(true); });
+    return () => { live = false; };
+    // One key per page load: the scope is the session's.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   // Signed out only once the server confirms it (app/signOut.ts). The export
   // closes at once: in an outage the answer can take a while.
   async function signOut() {
@@ -35,7 +44,10 @@ export function ExportOnlyPage({ auth }: { auth: AuthState }) {
     }
     // The hosted key, any held sign-in seed and the autosaved draft go with the
     // session, as on the main sign-out.
-    if (auth.userId) clearDraftSnapshot(auth.userId);
+    if (auth.userId) {
+      clearDraftSnapshot(auth.userId);
+      storeProgress(auth.userId, null);
+    }
     await wipeForSignOut();
     window.location.assign("/login");
   }
@@ -56,9 +68,9 @@ export function ExportOnlyPage({ auth }: { auth: AuthState }) {
           </div>
           {/* MailExport reads the session as signed in; the server admits only the export. */}
           <AuthContext.Provider value={{ ...auth, authenticated: true }}>
-            <MailExport />
+            <MailExport ready={ready} />
           </AuthContext.Provider>
-          {auth.keyring ? <ContactsExport scope={auth.keyring} /> : null}
+          {auth.keyring ? <ContactsExport scope={auth.keyring} ready={ready} /> : null}
           <button type="button" className="button secondary" onClick={() => void signOut()}>Sign out</button>
         </div>
       </div>

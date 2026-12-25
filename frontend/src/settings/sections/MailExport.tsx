@@ -1,13 +1,24 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 import { useAuth } from "../../auth";
 import { credentialFields, deriveCredential } from "../../api/auth";
-import { apiURL, getJSON, postJSON, toErrorMessage } from "../../api/client";
+import { apiURL, getJSON, getStream, postJSON, toErrorMessage } from "../../api/client";
 import { withSSOStepUp } from "../../api/stepup";
 import { ACCOUNT_NAME, APP_NAME } from "../../brand";
+import { PgpUnlockDialog } from "../../components/PgpUnlockDialog";
+import { EXPORT_PAGE, openExportRing, startHostedSignIn } from "../../lib/hostedKeyring";
+import { ringKeys } from "../../lib/pgpClient";
+import { loadPGPSession } from "../../lib/pgpSession";
+import { loadProgress, storeProgress, type Progress } from "../../lib/exportProgress";
+import { FILE_BYTES, opener, runReadableExport, STOP_AND_SAVE, WHY, type KeptMessage } from "../../lib/readableExport";
+import type { Kept } from "../../lib/readableMail";
 
 type Mailbox = { id: string; addresses: { address: string }[] };
-type Format = "mbox" | "eml-zip";
+type Format = "readable" | "mbox" | "eml-zip";
+/** A readable copy under way or ended. */
+type Run = { messages: number; total: number; files: number; waiting: "" | "organization" | "server"; kept: Progress["kept"]; end?: string; failed?: boolean };
+/** Kept messages named on the page; the text file in each zip names all of them. */
+const SHOWN = 200;
 
 // The only URL the server mints; anything else is not followed.
 const exportURL = /^\/api\/export\/[0-9a-f]{64}$/;
@@ -20,9 +31,11 @@ const refusals: Record<string, string> = {
   unavailable: "The export could not start: the mailbox or folder is no longer available. Start the export again.",
 };
 
-/** Self-service download of the user's own native mailbox. */
-export function MailExport() {
-  const ssoSession = useAuth().ssoSession === true;
+/** Self-service download of the user's own native mailbox. ready: an export-only page has looked for the member's key. */
+export function MailExport({ ready = true }: { ready?: boolean }) {
+  const auth = useAuth();
+  const ssoSession = auth.ssoSession === true;
+  const userId = auth.userId ?? "";
   const [params] = useSearchParams();
   const refusal = params.get("export") ?? "";
   const retry = params.get("retry") ?? "";
@@ -31,11 +44,29 @@ export function MailExport() {
   const [mailbox, setMailbox] = useState("");
   const [folders, setFolders] = useState<string[]>([]);
   const [folder, setFolder] = useState("");
-  const [format, setFormat] = useState<Format>("mbox");
+  const [format, setFormat] = useState<Format>("readable");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [earlier, setEarlier] = useState(() => loadProgress(userId));
+  const [run, setRun] = useState<Run | null>(null);
+  const [kept, setKept] = useState<KeptMessage[]>([]);
+  const [locked, setLocked] = useState(false);
+  // What to do once the key is unlocked, and the dialog that asks for it.
+  const [unlock, setUnlock] = useState<(() => void) | null>(null);
+  const running = useRef<AbortController | null>(null);
+  const lastFile = useRef<{ file: Blob; name: string } | null>(null);
+  const active = run !== null && run.end === undefined;
+
+  // Leaving the page ends the run, and nothing readable is saved after a sign-out.
+  useEffect(() => () => running.current?.abort(), []);
+  useEffect(() => {
+    if (!active) return;
+    const ask = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", ask);
+    return () => window.removeEventListener("beforeunload", ask);
+  }, [active]);
 
   useEffect(() => {
     let live = true;
@@ -56,7 +87,103 @@ export function MailExport() {
     return () => { live = false; };
   }, [mailbox]);
 
+  function saveFile(file: Blob, name: string) {
+    lastFile.current = { file, name };
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(file);
+    link.download = name;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+  }
+
+  /** The keys to read mail with: null when the person has none, undefined when they must do something first. */
+  async function mailKeys(): Promise<string[] | null | undefined> {
+    const { bootstrap, unlocked, error: failure } = await loadPGPSession();
+    if (!bootstrap) throw new Error(failure || "Could not read your encryption key. Try again.");
+    if (!bootstrap.hasIdentity) return null;
+    if (bootstrap.protection !== "client") throw new Error("Your encryption key isn't in this browser yet. Move it here under Settings → Security → Mail keys, or choose a copy exactly as stored.");
+    if (unlocked) return ringKeys();
+    return undefined;
+  }
+
+  async function startReadable(from: Progress | null) {
+    setBusy(true); setError(""); setNotice(""); setLocked(false);
+    try {
+      let keys = auth.exportOnly ? null : await mailKeys();
+      if (keys === undefined) {
+        setUnlock(() => () => void startReadable(from));
+        return;
+      }
+      const accountPassword = password;
+      setPassword("");
+      const credential = ssoSession ? {} : credentialFields(await deriveCredential("", accountPassword));
+      const only = from ? from.only : folder;
+      const at = from ?? { mailbox, only, folder: "", after: 0, files: 0, messages: 0, kept: {} };
+      const answer = await withSSOStepUp(headers => postJSON<{ url: string; messages: number; folders: string[]; wrappedKey?: string }>("/api/export", { mailbox: at.mailbox, folder: only, format: "messages", ...credential }, headers));
+      if (!exportURL.test(answer.url) || !Number.isSafeInteger(answer.messages) || !Array.isArray(answer.folders)) throw new Error("The server answered with an unexpected download link.");
+      if (auth.exportOnly && answer.wrappedKey) {
+        keys = auth.keyring ? await openExportRing(auth.keyring, answer.wrappedKey) : null;
+        if (!keys) return setLocked(true);
+      }
+      await read(answer.url, answer.folders, answer.messages, at, keys);
+    } catch (e: unknown) {
+      setError(toErrorMessage(e, "Export failed."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function read(url: string, folders: string[], total: number, from: Progress, keys: string[] | null) {
+    const control = running.current = new AbortController();
+    // Phones stop a page whose screen goes dark.
+    const awake = await navigator.wakeLock?.request("screen").catch(() => null);
+    setKept([]);
+    setEarlier(null);
+    lastFile.current = null;
+    let now: Run = { messages: from.messages, total, files: from.files, waiting: "", kept: from.kept };
+    setRun(now);
+    let shown = 0;
+    try {
+      const result = await runReadableExport({
+        url, folders, from, open: keys && opener(keys), fileBytes: FILE_BYTES(), get: getStream, save: saveFile, signal: control.signal,
+        saved: p => {
+          storeProgress(userId, p);
+          now = { ...now, files: p.files, kept: p.kept };
+          setRun(now);
+        },
+        progress: (messages, waiting) => {
+          now = { ...now, messages, waiting };
+          if (Date.now() - shown < 300 && !waiting) return;
+          shown = Date.now();
+          setRun(now);
+        },
+        kept: m => setKept(list => list.length < SHOWN ? [...list, m] : list),
+      });
+      if (control.signal.aborted && control.signal.reason !== STOP_AND_SAVE) return;
+      if (result.why === "done") storeProgress(userId, null);
+      else setEarlier(loadProgress(userId));
+      setRun({
+        ...now, waiting: "", failed: result.why === "failed",
+        end: result.why === "done" ? "Your copy is complete."
+          : result.why === "confirm" ? "Your sign-in or its confirmation ended before the copy was complete. What was read is saved. Sign in again if you are asked to, come back here and choose Continue."
+          : result.why === "failed" ? `The export stopped: ${result.message}` : "Stopped. What was read is saved.",
+      });
+    } finally {
+      void awake?.release().catch(() => {});
+      if (running.current === control) running.current = null;
+    }
+  }
+
+  async function signInForKey() {
+    try {
+      if (auth.keyring) await startHostedSignIn(EXPORT_PAGE, auth.keyring.issuer);
+    } catch {
+      setError("Could not start unlocking. Allow site storage for this page, then try again.");
+    }
+  }
+
   async function start() {
+    if (format === "readable") return startReadable(null);
     setBusy(true); setError(""); setNotice("");
     const accountPassword = password;
     setPassword("");
@@ -84,8 +211,23 @@ export function MailExport() {
     </p>}
     {notice && <p className="notice" role="status">{notice}</p>}
     {mailboxes.length === 0 ? <p>Export is available for mailboxes {APP_NAME} hosts. If your mail is with another provider, use that provider's export.</p> : <>
-      <p>Download a copy of your mail exactly as stored, to keep or to move to another mail app. Encrypted messages stay encrypted: you need your own key to read them. Flags and labels are not included.</p>
-      <p className="notice notice-warning">The file holds your private mail. Store it somewhere safe and delete copies you no longer need.</p>
+      <p>Download a copy of your mail, to keep or to move to another mail app. Flags and labels are not included.</p>
+      <p className="notice notice-warning">{format === "readable"
+        ? "A readable copy is not encrypted. It is saved to your browser's downloads, and anyone who opens it there can read your mail. Store it somewhere safe and delete copies you no longer need."
+        : "The file holds your private mail. Store it somewhere safe and delete copies you no longer need."}</p>
+      {run && <ReadableRun run={run} kept={kept} onStop={() => running.current?.abort(STOP_AND_SAVE)} onSaveAgain={lastFile.current ? () => saveFile(lastFile.current!.file, lastFile.current!.name) : undefined} />}
+      {locked && <>
+        <p role="status">Your mail is encrypted, and this browser doesn't have the key that opens it. Unlock it with your {ACCOUNT_NAME} account, then start the export again. A copy exactly as stored needs no key.</p>
+        <button type="button" className="button secondary" onClick={() => void signInForKey()}>Unlock with {ACCOUNT_NAME} Account</button>
+      </>}
+      {earlier && !active && mailboxes.some(m => m.id === earlier.mailbox) && <div className="config-card">
+        <p>An earlier readable copy is not complete: {count(earlier.messages, "message")} in {count(earlier.files, "file")} so far. Continue goes on after them.</p>
+        {!ssoSession && <p>Enter your account password below first.</p>}
+        <div className="actions">
+          <button type="button" className="button" disabled={busy || !ready || (!ssoSession && !password)} onClick={() => void startReadable(earlier)}>Continue</button>
+          <button type="button" className="button secondary" disabled={busy} onClick={() => { storeProgress(userId, null); setEarlier(null); }}>Forget it</button>
+        </div>
+      </div>}
       <fieldset className="config-card config-grid" disabled={busy}>
         <legend>What to export</legend>
         {mailboxes.length > 1 && <label>Mailbox
@@ -99,11 +241,46 @@ export function MailExport() {
             {folders.map(f => <option key={f} value={f}>{f}</option>)}
           </select>
         </label>
-        <label className="config-checkbox"><input type="radio" name="export-format" checked={format === "mbox"} onChange={() => setFormat("mbox")} /><span>One mbox file (Thunderbird and most mail apps)</span></label>
-        <label className="config-checkbox"><input type="radio" name="export-format" checked={format === "eml-zip"} onChange={() => setFormat("eml-zip")} /><span>A zip of .eml files, one per message</span></label>
+        <label className="config-checkbox"><input type="radio" name="export-format" checked={format === "readable"} onChange={() => setFormat("readable")} /><span>Readable copy: your browser opens encrypted messages and saves zip files with an mbox for each folder (Thunderbird and most mail apps)</span></label>
+        <label className="config-checkbox"><input type="radio" name="export-format" checked={format === "mbox"} onChange={() => setFormat("mbox")} /><span>Exactly as stored, one mbox file. Encrypted messages stay encrypted: you need your own key to read them</span></label>
+        <label className="config-checkbox"><input type="radio" name="export-format" checked={format === "eml-zip"} onChange={() => setFormat("eml-zip")} /><span>Exactly as stored, a zip of .eml files, one per message. Encrypted messages stay encrypted</span></label>
+        {format === "readable" && <p>A large mailbox comes in several files. If your browser asks whether this page may save more than one file, allow it. Keep this page open until the copy is complete.</p>}
         {ssoSession ? <p>You will confirm with {ACCOUNT_NAME}.</p> : <label>Account password<input type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} /></label>}
-        <button className="button" disabled={!mailbox || (!ssoSession && !password)} onClick={() => void start()}>Export mail</button>
+        <button className="button" disabled={!mailbox || !ready || (!ssoSession && !password)} onClick={() => void start()}>Export mail</button>
       </fieldset>
+      {unlock && <PgpUnlockDialog
+        open
+        reason="to read your encrypted messages for the export"
+        onUnlocked={() => { setUnlock(null); unlock(); }}
+        onCancel={() => setUnlock(null)}
+      />}
     </>}
+  </div>;
+}
+
+const count = (n: number, what: string) => `${n} ${what}${n === 1 ? "" : "s"}`;
+
+function ReadableRun({ run, kept, onStop, onSaveAgain }: { run: Run; kept: KeptMessage[]; onStop: () => void; onSaveAgain?: () => void }) {
+  const reasons = Object.entries(run.kept) as [Kept, number][];
+  const closed = reasons.reduce((n, [, m]) => n + m, 0);
+  return <div className="config-card">
+    <p className={run.failed ? "notice notice-error" : "notice"} role={run.failed ? "alert" : "status"}>{
+      run.end ?? (run.waiting === "organization" ? "Another member of your plan is exporting or importing. This export goes on by itself when it is its turn."
+        : run.waiting ? "Another export is running. This one goes on by itself when it is its turn." : "Reading and opening your mail…")
+    }</p>
+    <p>{count(run.messages, "message")}{run.end ? "" : ` of about ${run.total}`}, {count(run.files, "file")} saved to your browser's downloads.</p>
+    {run.end !== undefined && closed > 0 && <>
+      <p>{closed === 1 ? "1 message could not be opened. It is" : `${closed} messages could not be opened. They are`} in the files as stored:</p>
+      <ul>{reasons.map(([why, n]) => <li key={why}>{n}: {WHY[why]}</li>)}</ul>
+      {kept.length > 0 && <details>
+        <summary>Show them</summary>
+        <ul>{kept.map((m, i) => <li key={i}>{m.folder}, {m.at.toLocaleString()}, {m.sender || "unknown sender"}</li>)}</ul>
+        <p>Each zip holds the full list of its own in messages-still-encrypted.txt.</p>
+      </details>}
+    </>}
+    <div className="actions">
+      {run.end === undefined && <button type="button" className="button secondary" onClick={onStop}>Stop and save</button>}
+      {onSaveAgain && <button type="button" className="button secondary" onClick={onSaveAgain}>Save the last file again</button>}
+    </div>
   </div>;
 }

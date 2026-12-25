@@ -106,6 +106,7 @@ describe("App for an export-only session", () => {
         <App />
       </MemoryRouter>
     );
+    localStorage.setItem("kypost-mail-export:u1", "{}");
     let wiped = () => {};
     wipeForSignOut.mockImplementationOnce(() => new Promise<void>((r) => (wiped = r)));
     fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
@@ -115,6 +116,7 @@ describe("App for an export-only session", () => {
     wiped();
     await waitFor(() => expect(assign).toHaveBeenCalledWith("/login"));
     expect(clearDraftSnapshot).toHaveBeenCalledWith("u1");
+    expect(localStorage.getItem("kypost-mail-export:u1")).toBeNull(); // where a readable copy stopped
     vi.unstubAllGlobals();
   });
 

@@ -75,33 +75,40 @@ func (c *Client) ExportCount(ctx context.Context, folders []string) (int, error)
 // one message in memory at a time. A message moved or deleted mid-export is
 // skipped. Admission is rechecked on every page.
 func (c *Client) Export(ctx context.Context, folders []string, fn func(ExportMessage) error) error {
-	defer runtime.KeepAlive(c)
 	for _, folder := range folders {
-		for after := int64(0); ; {
-			if err := c.checkAccess(ctx); err != nil {
-				return err
-			}
-			page, err := c.store.exportPage(ctx, folder, after)
-			if err != nil {
-				return err
-			}
-			for _, m := range page {
-				after = m.ID
-				if m.Raw, err = c.store.Raw(ctx, folder, m.ID); errors.Is(err, ErrNotFound) {
-					continue
-				} else if err != nil {
-					return err
-				}
-				if err = fn(m); err != nil {
-					return err
-				}
-			}
-			if len(page) < exportPage {
-				break
-			}
+		if err := c.ExportAfter(ctx, folder, 0, fn); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// ExportAfter is Export for one folder, from the first message with an ID above after.
+func (c *Client) ExportAfter(ctx context.Context, folder string, after int64, fn func(ExportMessage) error) error {
+	defer runtime.KeepAlive(c)
+	for {
+		if err := c.checkAccess(ctx); err != nil {
+			return err
+		}
+		page, err := c.store.exportPage(ctx, folder, after)
+		if err != nil {
+			return err
+		}
+		for _, m := range page {
+			after = m.ID
+			if m.Raw, err = c.store.Raw(ctx, folder, m.ID); errors.Is(err, ErrNotFound) {
+				continue
+			} else if err != nil {
+				return err
+			}
+			if err = fn(m); err != nil {
+				return err
+			}
+		}
+		if len(page) < exportPage {
+			return nil
+		}
+	}
 }
 
 // exportRow is one exported message's ID, stored date and receipt envelope.
@@ -192,6 +199,20 @@ func WriteMboxrd(w io.Writer, m ExportMessage) error {
 		end = "\n\n"
 	}
 	_, err := io.WriteString(w, end)
+	return err
+}
+
+// WriteFramed writes one message for a reader that decrypts it: a JSON line with its ID,
+// sender, date and size, then exactly that many raw bytes.
+func WriteFramed(w io.Writer, m ExportMessage) error {
+	head, err := json.Marshal(map[string]any{"id": m.ID, "sender": m.Sender, "at": m.At.UTC().Format(time.RFC3339), "size": len(m.Raw)})
+	if err != nil {
+		return err
+	}
+	if _, err = w.Write(append(head, '\n')); err != nil {
+		return err
+	}
+	_, err = w.Write(m.Raw)
 	return err
 }
 

@@ -14,7 +14,7 @@ import { parseKeyring } from "./pgpKeyring";
 import { arrivalReceipt, messageProtection, parseMimeContent, type BodyMode, type MessageProtection, type MimeAttachment, type ProtectedHeaders } from "./mimeContent";
 
 /** Every ring member, armored, for the engine to try. */
-async function ringKeys(): Promise<string[]> {
+export async function ringKeys(): Promise<string[]> {
   return (await parseKeyring(requireUnlockedKeyMaterial())).keys.map((key) => key.armored);
 }
 

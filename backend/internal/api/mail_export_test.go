@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -456,6 +457,100 @@ func TestMailExport(t *testing.T) {
 		t.Fatal("re-enable", code)
 	}
 
+	// The parts of a readable copy: exact stored bytes, one confirmation for the whole run,
+	// and nothing the other route's grants or another session can take.
+	w = start(me, `"format":"messages",`)
+	var run struct {
+		URL              string
+		Messages         int
+		ExpiresInSeconds int
+		Folders          []string
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &run) != nil || run.Messages != 2 || !slices.Contains(run.Folders, "Work") || run.ExpiresInSeconds != 12*60*60 || strings.Contains(w.Body.String(), "wrappedKey") {
+		t.Fatal("messages start", w.Code, w.Body)
+	}
+	part := func(url string, c caller, query string) *httptest.ResponseRecorder {
+		return call("GET", url+"/messages?"+query, c, "", nil)
+	}
+	for range 2 { // one confirmation serves every part
+		w = part(run.URL, me, "folder=INBOX")
+		head, rest, _ := bytes.Cut(w.Body.Bytes(), []byte("\n"))
+		var m struct {
+			ID     int64
+			Sender string
+			At     time.Time
+			Size   int
+		}
+		if w.Code != 200 || json.Unmarshal(head, &m) != nil || m.Sender != "bounce@outside.test" || m.ID < 1 || m.At.Year() != 2026 || m.Size != len(primaryRaw) || string(rest) != string(primaryRaw)+"{\"end\":true,\"more\":false}\n" {
+			t.Fatalf("part: %d %q", w.Code, w.Body)
+		}
+	}
+	for _, c := range []caller{meAgain, other, meSSO} {
+		if w = part(run.URL, c, "folder=INBOX"); w.Code != http.StatusGone {
+			t.Fatal("a part crossed sessions or users", c.token, w.Code)
+		}
+	}
+	if w = call("GET", run.URL, me, "", nil); !bounced(w, "expired") {
+		t.Fatal("the download route spent a run's grant", w.Code)
+	}
+	for query, want := range map[string]int{"": 400, "folder=INBOX&after=-1": 400, "folder=INBOX&after=x": 400, "folder=INBOX&limit=0": 400, "folder=Nope": 404} {
+		if w = part(run.URL, me, query); w.Code != want {
+			t.Errorf("part %q: %d, want %d", query, w.Code, want)
+		}
+	}
+	srv.exportMu.Lock()
+	srv.exporting[one.ID] = true
+	srv.exportMu.Unlock()
+	if w = part(run.URL, me, "folder=INBOX"); w.Code != 409 || !strings.Contains(w.Body.String(), `"busy":"server"`) {
+		t.Fatal("busy part", w.Code, w.Body)
+	}
+	srv.endExport(one.ID)
+	// A grant for one folder serves that folder only, and a download's grant no part.
+	if w = part(runURL(t, start(me, `"format":"messages","folder":"Work",`)), me, "folder=INBOX"); w.Code != 404 {
+		t.Fatal("a part of another folder", w.Code, w.Body)
+	}
+	if w = part(grant(me, `"format":"mbox",`), me, "folder=INBOX"); w.Code != http.StatusGone || len(srv.exports) != 1 {
+		t.Fatal("a download's grant served a part", w.Code)
+	}
+	// A part ends at its limit, and the next goes on where it ended.
+	url = runURL(t, start(me, `"format":"messages","mailbox":"`+extra.ID+`",`))
+	seen, after := map[string]bool{}, int64(0)
+	for parts := 1; ; parts++ {
+		body := part(url, me, fmt.Sprintf("folder=INBOX&after=%d&limit=300000", after)).Body.Bytes()
+		more := false
+		for n := 0; ; n++ {
+			head, rest, _ := bytes.Cut(body, []byte("\n"))
+			var m struct {
+				ID        int64
+				Size      int
+				End, More bool
+			}
+			if err := json.Unmarshal(head, &m); err != nil {
+				t.Fatal(err)
+			}
+			if m.End {
+				if more = m.More; len(rest) != 0 || n == 0 {
+					t.Fatal("part end", n, len(rest))
+				}
+				break
+			}
+			if m.ID <= after || seen[string(rest[:m.Size])] {
+				t.Fatal("a message came twice", m.ID)
+			}
+			after, body = m.ID, rest[m.Size:]
+			seen[string(rest[:m.Size])] = true
+		}
+		if !more {
+			if parts < 3 || len(seen) != 221 || !seen[string(extraRaw)] {
+				t.Fatal("parts", parts, len(seen))
+			}
+			break
+		}
+	}
+	if len(srv.exporting) != 0 {
+		t.Fatal("a part kept its place", srv.exporting)
+	}
+
 	// mbox over HTTP/1.0 is refused at download too, keeping the grant.
 	url = grant(me, `"format":"mbox",`)
 	conn, err := net.Dial("tcp", strings.TrimPrefix(ts.URL, "http://"))
@@ -472,6 +567,16 @@ func TestMailExport(t *testing.T) {
 		t.Fatal("grant kept after the HTTP/1.0 refusal", resp.StatusCode)
 	}
 	resp.Body.Close()
+}
+
+// runURL is the path of a "messages" export's grant.
+func runURL(t *testing.T, w *httptest.ResponseRecorder) string {
+	t.Helper()
+	var got struct{ URL string }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.URL == "" {
+		t.Fatal("messages grant", w.Code, w.Body)
+	}
+	return got.URL
 }
 
 type onFirstWrite struct {

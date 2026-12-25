@@ -1,26 +1,17 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { toErrorMessage } from "../../api/client";
 import { ACCOUNT_NAME } from "../../brand";
 import { KeyringError } from "../../ky-ui/keyring.js";
 import { readBookOnly } from "../../lib/contactBook";
 import { downloadBook } from "../../lib/contactFiles";
-import { bringUpExportKey, EXPORT_PAGE, startHostedSignIn, type KeyringScope } from "../../lib/hostedKeyring";
+import { EXPORT_PAGE, startHostedSignIn, type KeyringScope } from "../../lib/hostedKeyring";
 
-/** Download of the member's own address book in an export-only session. Changes nothing on the server. */
-export function ContactsExport({ scope }: { scope: KeyringScope }) {
-  const [ready, setReady] = useState(false);
+/** Download of the member's own address book in an export-only session. Changes nothing on the server. ready: the page looked for the key (bringUpExportKey). */
+export function ContactsExport({ scope, ready }: { scope: KeyringScope; ready: boolean }) {
   const [locked, setLocked] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-
-  useEffect(() => {
-    let live = true;
-    void bringUpExportKey(scope).finally(() => { if (live) setReady(true); });
-    return () => { live = false; };
-    // One key per page load: the scope is the session's.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   async function download(format: "vcard" | "csv") {
     setBusy(true); setError(""); setNotice(""); setLocked(false);

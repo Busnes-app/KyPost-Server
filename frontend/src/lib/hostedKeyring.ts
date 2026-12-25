@@ -28,7 +28,7 @@ import {
 import { requirePGPRevision, upgradePGPToPQC, type PGPBootstrap } from "../api/pgp";
 import { withSSOStepUp } from "../api/stepup";
 import { HttpError, postJSON } from "../api/client";
-import { addPQCertificate } from "./pgpKeyring";
+import { addPQCertificate, parseKeyring } from "./pgpKeyring";
 import { generateIdentity } from "./pgpClient";
 import { engineModule, PgpEngineLoadError } from "./pgpEngine";
 import { acceptCommittedPGPKey, loadPGPSession } from "./pgpSession";
@@ -221,6 +221,18 @@ export async function bringUpExportKey(scope: KeyringScope): Promise<boolean> {
     } catch { /* a key from before still works */ }
   }
   return !!(await loadCachedKek(getStore(), scopeList(scope)).catch(() => null));
+}
+
+/** The keys an export-only session opens mail with, from the sealed copy the export gave it. Null: this browser can't open it. */
+export async function openExportRing(scope: KeyringScope, wrapped: string): Promise<string[] | null> {
+  const record = await loadCachedKek(getStore(), scopeList(scope)).catch(() => null);
+  if (!record) return null;
+  try {
+    return (await parseKeyring(await openWrapped(scope, record, wrapped))).keys.map(k => k.armored);
+  } catch (e) {
+    if (e instanceof KeyringError) return null;
+    throw e;
+  }
 }
 
 async function restartOnce(scope: KeyringScope, message: string): Promise<void> {

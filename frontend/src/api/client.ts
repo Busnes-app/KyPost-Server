@@ -334,6 +334,20 @@ export async function getBytes(path: string, headers?: Record<string, string>): 
   return new Uint8Array(await (await requestResponse(path, headers && { headers })).arrayBuffer());
 }
 
+/**
+ * A GET whose answer the caller reads itself, refusals and a 401 included: a long export keeps
+ * what it has when its session ends, where every other request reloads the page.
+ */
+export async function getStream(path: string, signal?: AbortSignal): Promise<Response> {
+  refuseMovedRequest(path);
+  const response = await fetch(path, { credentials: "include", signal, headers: sessionUser ? { "X-KyPost-User": sessionUser } : {} });
+  if (response.status === 409 && await response.clone().json().then((b: { sessionChanged?: unknown }) => b.sessionChanged === true, () => false)) {
+    markSessionMoved();
+    throw new HttpError(`request failed: 409 - ${sessionMovedText}`, 409, { error: sessionMovedText, sessionChanged: true });
+  }
+  return response;
+}
+
 // downloadFile saves a GET answer as a file. An <a href> download cannot carry
 // the mailbox header, so attachments of an extra mailbox come through here.
 // The octet-stream type keeps the same-origin blob from ever rendering.

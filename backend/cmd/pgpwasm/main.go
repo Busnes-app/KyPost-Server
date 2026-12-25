@@ -210,7 +210,7 @@ func main() {
 		"decrypt": op(func(req js.Value) (map[string]any, error) {
 			keys := bytesList(req.Get("decryptionKeys"))
 			defer zero(keys...)
-			data, sigs, err := decrypt(bytesOf(req.Get("message")), keys, bytesList(req.Get("verificationKeys")), int64(req.Get("maxBytes").Int()))
+			data, sigs, err := decrypt(bytesOf(req.Get("message")), keys, bytesList(req.Get("verificationKeys")), int64(req.Get("maxBytes").Int()), req.Get("exact").Truthy())
 			if err != nil {
 				return nil, err
 			}

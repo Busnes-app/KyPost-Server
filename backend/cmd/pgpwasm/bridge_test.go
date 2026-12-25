@@ -44,7 +44,7 @@ func TestReadVerifyRFC9980Level5(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, sigs, err := decrypt([]byte(msg), [][]byte{[]byte(priv)}, [][]byte{[]byte(pub)}, 1<<20)
+	data, sigs, err := decrypt([]byte(msg), [][]byte{[]byte(priv)}, [][]byte{[]byte(pub)}, 1<<20, false)
 	if err != nil || string(data) != "level5 read" || len(sigs) != 1 || !sigs[0].Valid {
 		t.Fatalf("level5 decrypt: %q %+v %v", data, sigs, err)
 	}
@@ -133,9 +133,20 @@ func TestV4InteropWithServerPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, _, err := decrypt([]byte(armored), [][]byte{[]byte(me.priv)}, nil, 1<<20)
+	data, _, err := decrypt([]byte(armored), [][]byte{[]byte(me.priv)}, nil, 1<<20, false)
 	if err != nil || string(data) != "server to browser" {
 		t.Fatalf("bridge could not open server-style ciphertext: %v %q", err, data)
+	}
+
+	// The reader gets LF lines; an exact copy keeps the line ends that were encrypted.
+	text, err := encrypt([]byte("a\nb\n"), [][]byte{[]byte(me.pub)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for exact, want := range map[bool]string{false: "a\nb\n", true: "a\r\nb\r\n"} {
+		if data, _, err := decrypt([]byte(text), [][]byte{[]byte(me.priv)}, nil, 1<<20, exact); err != nil || string(data) != want {
+			t.Fatalf("exact %t: %v %q", exact, err, data)
+		}
 	}
 
 	// Bridge v4 output: v3 PKESK + SEIPDv1, as the server writes today, and
@@ -222,10 +233,10 @@ func TestRefusals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := decrypt([]byte(msg), [][]byte{[]byte(other.priv)}, nil, 1<<20); err == nil {
+	if _, _, err := decrypt([]byte(msg), [][]byte{[]byte(other.priv)}, nil, 1<<20, false); err == nil {
 		t.Fatal("decrypted with a key the message was not encrypted to")
 	}
-	if _, _, err := decrypt([]byte(msg), [][]byte{[]byte(v6.pub)}, nil, 1<<20); err == nil {
+	if _, _, err := decrypt([]byte(msg), [][]byte{[]byte(v6.pub)}, nil, 1<<20, false); err == nil {
 		t.Fatal("accepted a public key as a decryption key")
 	}
 }
@@ -281,7 +292,7 @@ func TestReencryptToV6(t *testing.T) {
 	if !quantumSafeMessage([]byte(v6Unsigned)) {
 		t.Fatal("re-encrypted v6 message not reported quantumSafe")
 	}
-	gotUnsigned, _, err := decrypt([]byte(v6Unsigned), [][]byte{[]byte(bobV6.priv)}, nil, 1<<20)
+	gotUnsigned, _, err := decrypt([]byte(v6Unsigned), [][]byte{[]byte(bobV6.priv)}, nil, 1<<20, false)
 	if err != nil {
 		t.Fatalf("decrypt v6 unsigned: %v", err)
 	}
@@ -306,6 +317,7 @@ func TestReencryptToV6(t *testing.T) {
 		[][]byte{[]byte(bobV4.priv), []byte(bobV6.priv)},
 		[][]byte{[]byte(aliceV4.pub)},
 		1<<20,
+		false,
 	)
 	if err != nil {
 		t.Fatalf("decrypt v6 signed: %v", err)
@@ -332,6 +344,7 @@ func TestReencryptToV6(t *testing.T) {
 		[][]byte{[]byte(bobV4.priv), []byte(bobV6.priv)},
 		[][]byte{[]byte(aliceV4.pub)},
 		1<<20,
+		false,
 	)
 	if err != nil {
 		t.Fatalf("decrypt forwarded: %v", err)
