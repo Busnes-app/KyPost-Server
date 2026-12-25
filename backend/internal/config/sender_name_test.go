@@ -132,7 +132,7 @@ func TestUpdateExistingUserSettingsNeverRecreatesAnErasedAccount(t *testing.T) {
 	if err := UpdateExistingUserSettings(path, name); err != nil {
 		t.Fatal("a live account:", err)
 	}
-	release, err := LockUserSettings(path) // the erasure, as api.PurgeStorage takes it
+	_, release, err := LockUserSettings(t.Context(), path) // the erasure, as api.PurgeStorage takes it
 	if err != nil {
 		t.Fatal(err)
 	}

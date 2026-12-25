@@ -672,14 +672,14 @@ func (c *conn) lock(ctx context.Context, mark string) error {
 	}
 	key := strconv.FormatInt(c.lockKey, 10)
 	if scoped(ctx) {
-		add("SELECT pg_advisory_xact_lock_shared($1)", key)
+		add("SELECT pg_catalog.pg_advisory_xact_lock_shared($1)", key)
 		keys, _ := ctx.Value(writeKeysKey{}).([]WriteKey)
 		for _, key := range keys {
 			hi, lo := key.args()
-			add("SELECT pg_advisory_xact_lock($1, $2)", strconv.Itoa(int(hi)), strconv.Itoa(int(lo)))
+			add("SELECT pg_catalog.pg_advisory_xact_lock($1, $2)", strconv.Itoa(int(hi)), strconv.Itoa(int(lo)))
 		}
 	} else {
-		add("SELECT pg_advisory_xact_lock($1)", key)
+		add("SELECT pg_catalog.pg_advisory_xact_lock($1)", key)
 	}
 	if c.requiredSchema != "" {
 		namespace = statements
