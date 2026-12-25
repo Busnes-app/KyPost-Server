@@ -68,6 +68,7 @@ type mailExporter interface {
 	ExportFolders(ctx context.Context, folder string) ([]string, error)
 	ExportCount(ctx context.Context, folders []string) (int, error)
 	Export(ctx context.Context, folders []string, fn func(mailbox.ExportMessage) error) error
+	ExportLeft(ctx context.Context, folder string, after int64) (map[string]int, error)
 	ExportAfter(ctx context.Context, folder string, after int64, fn func(mailbox.ExportMessage) error) error
 }
 
@@ -312,7 +313,8 @@ var errExportPartFull = errors.New("export part is full")
 
 // handleExportMessages streams one part of a "messages" export: the messages with an ID above
 // after, in the order of their IDs, each as mailbox.WriteFramed, until there are no more or
-// limit message bytes are sent. A last line {"end":true,"more":bool} tells a whole part from
+// limit message bytes are sent. A first line {"left":{folder: count}} counts the messages from
+// here on, so a page whose access ends can name what is missing. A last line {"end":true,"more":bool} tells a whole part from
 // one that was cut off; the last part's also has messages, what the mailbox or folder holds
 // now, to compare with what was written. The page reads this itself, so refusals are JSON.
 func (s *Server) handleExportMessages(w http.ResponseWriter, r *http.Request) {
@@ -356,13 +358,24 @@ func (s *Server) handleExportMessages(w http.ResponseWriter, r *http.Request) {
 		refused.write(w)
 		return
 	}
+	left, err := ex.ExportLeft(r.Context(), g.Folder, after)
+	if err != nil {
+		http.Error(w, "mailbox is unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	first, err := json.Marshal(map[string]any{"left": left})
+	if err != nil {
+		http.Error(w, "export unavailable", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	counted := s.newExportWriter(w, r, http.NewResponseController(w).SetWriteDeadline)
 	signedIn := counted.live
 	counted.live = func() bool { return time.Now().Before(g.Expires) && signedIn() }
 	buffered := bufio.NewWriterSize(counted, exportChunk)
+	_, _ = buffered.Write(append(first, '\n')) // its error is the next write's too
 	messages, sent := 0, int64(0)
-	err := ex.ExportAfter(r.Context(), g.Folder, after, func(m mailbox.ExportMessage) error {
+	err = ex.ExportAfter(r.Context(), g.Folder, after, func(m mailbox.ExportMessage) error {
 		if sent >= limit {
 			return errExportPartFull
 		}

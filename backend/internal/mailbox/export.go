@@ -71,6 +71,33 @@ func (c *Client) ExportCount(ctx context.Context, folders []string) (int, error)
 	return total, nil
 }
 
+// ExportLeft is how many live messages with an ID above after each folder holds now; only
+// folder, unless it is "".
+func (c *Client) ExportLeft(ctx context.Context, folder string, after int64) (map[string]int, error) {
+	defer runtime.KeepAlive(c)
+	if err := c.checkAccess(ctx); err != nil {
+		return nil, err
+	}
+	if c.store.shared != nil {
+		return c.store.exportLeftShared(ctx, folder, after)
+	}
+	rows, err := c.store.db.QueryContext(ctx, "SELECT folder, count(*) FROM messages WHERE id>? AND raw IS NOT NULL AND (?='' OR folder=?) GROUP BY folder", after, folder, folder)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	left := map[string]int{}
+	for rows.Next() {
+		var name string
+		var n int
+		if err := rows.Scan(&name, &n); err != nil {
+			return nil, err
+		}
+		left[name] = n
+	}
+	return left, rows.Err()
+}
+
 // Export calls fn for every live message in folders, oldest first, holding
 // one message in memory at a time. A message moved or deleted mid-export is
 // skipped. Admission is rechecked on every page.

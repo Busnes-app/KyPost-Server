@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -103,6 +104,11 @@ func TestSharedVerdictsExportAndReencrypt(t *testing.T) {
 
 	if n, err := c.ExportCount(ctx, []string{"INBOX"}); err != nil || n != 2 {
 		t.Fatalf("ExportCount = %d, %v", n, err)
+	}
+	for folder, want := range map[string]map[string]int{"": {"INBOX": 1}, "INBOX": {"INBOX": 1}, "Work": {}} {
+		if left, err := c.ExportLeft(ctx, folder, a); err != nil || !maps.Equal(left, want) {
+			t.Fatalf("ExportLeft %q = %v, %v", folder, left, err)
+		}
 	}
 	var exported []mailbox.ExportMessage
 	if err := c.Export(ctx, []string{"INBOX"}, func(m mailbox.ExportMessage) error { exported = append(exported, m); return nil }); err != nil {

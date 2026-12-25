@@ -799,8 +799,8 @@ sees no key and no plain text, and stores nothing.
   gets `wrappedKey`, the account's sealed key as `/api/pgp/bootstrap` would give
   it, since it reaches no other key route.
 - `GET /api/export/{token}/messages?after=&limit=` sends the messages with an ID
-  above `after`, in the order of their IDs: for each a JSON line `{id, folder,
-  sender, at, size}`, then exactly `size` raw bytes. It ends with the mailbox (or
+  above `after`, in the order of their IDs. A first line `{"left":{folder: count}}`
+  counts them. Then comes for each a JSON line `{id, folder, sender, at, size}` and exactly `size` raw bytes. It ends with the mailbox (or
   the one folder the grant names), or with the message that reaches `limit`
   bytes (at most 256 MiB), and closes with the line `{"end":true,"more":bool}`; a
   part without that line was cut off. The last part's line also has `messages`,
@@ -832,11 +832,17 @@ sees no key and no plain text, and stores nothing.
   them by reason and `messages-still-encrypted.txt` in each zip lists them. At
   the end it shows how many messages the mailbox holds, how many were written and
   how many were not opened.
-- Files are `mail-<date>-<n>.zip`, or `…-<n>-to-be-continued.zip` for the last one
-  of a run that stopped early (the messages in it are whole), stored without compression, with one mboxrd per
+- Files are `mail-<date>-<n>.zip`, stored without compression, with one mboxrd per
   folder: about 250 MB each, 64 MB on a phone. One file at a time is put
   together in memory and handed to the browser's downloads; the page writes no
   mail to site storage.
+- A run that stops early saves what it read, whole messages only, and the file's
+  name says so: `…-to-be-continued.zip` when the copy can go on (the session or its
+  confirmation ran out, a lost connection, "Stop and save"), `…-incomplete.zip` when
+  nothing follows (403, the right to export ended; or the folder or mailbox is
+  gone). `messages-missing.txt` in it counts the missing messages by folder and
+  names the last one the copy has. If the run stops right after a full file, that
+  text comes in a file of its own.
 - Site storage holds how far the last saved file came (message ID and counts),
   for each person and mailbox, until the next copy, a sign-out or "Forget it". A
   sign-out in any tab also ends a run in another. After a closed tab or an ended

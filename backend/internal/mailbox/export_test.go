@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -220,5 +221,10 @@ func TestExportAfterFollowsMoves(t *testing.T) {
 	must(t, c.ExportAfter(ctx, "A", ids[1], func(m ExportMessage) error { got = append(got, m.ID); return nil }))
 	if !slices.Equal(got, []int64{ids[2], ids[last]}) {
 		t.Fatalf("one folder: %v", got)
+	}
+	for folder, want := range map[string]map[string]int{"": {"A": 1, "Z": 1}, "A": {"A": 1}, "INBOX": {}} {
+		if left, err := c.ExportLeft(ctx, folder, ids[last-2]); err != nil || !maps.Equal(left, want) {
+			t.Fatalf("left %q: %v, %v", folder, left, err)
+		}
 	}
 }

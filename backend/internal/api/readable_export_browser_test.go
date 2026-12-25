@@ -149,13 +149,20 @@ func readableExportProof(t *testing.T, browser string, extraMB int) {
 	if len(files) < 2 {
 		t.Fatalf("saved files: %q", files)
 	}
-	got, lists := map[string][][]byte{}, 0
+	got, lists, missing := map[string][][]byte{}, 0, 0
 	for _, name := range files {
 		z := must1(zip.OpenReader(name))
 		for _, f := range z.File {
 			body := must1(io.ReadAll(must1(f.Open()))) // checks the CRC
 			if f.Name == "messages-still-encrypted.txt" {
 				lists += strings.Count(string(body), "encrypted for a key that isn't yours")
+				continue
+			}
+			if f.Name == "messages-missing.txt" {
+				if !strings.HasSuffix(name, "-to-be-continued.zip") || !strings.Contains(string(body), "INBOX\t") {
+					t.Errorf("%s:\n%s", name, body)
+				}
+				missing++
 				continue
 			}
 			folder := strings.TrimSuffix(f.Name, ".mbox")
@@ -168,6 +175,9 @@ func readableExportProof(t *testing.T, browser string, extraMB int) {
 	}
 	if lists != 2 {
 		t.Errorf("%d messages listed as still encrypted, want 2", lists)
+	}
+	if missing != 1 {
+		t.Errorf("%d files name what is missing, want the one the session ended in", missing)
 	}
 	for folder, messages := range want {
 		if !slices.EqualFunc(got[folder], messages, bytes.Equal) {

@@ -278,6 +278,29 @@ func (s *Store) exportCountShared(ctx context.Context, folders []string) (n int,
 	return n, err
 }
 
+func (s *Store) exportLeftShared(ctx context.Context, folder string, after int64) (map[string]int, error) {
+	left := map[string]int{}
+	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+		clear(left)
+		rows, err := tx.Query(ctx, `SELECT folder, count(*) FROM kypost_mail.messages
+ WHERE org_id = $1 AND mailbox_id = $2 AND id > $3 AND body_state > 0 AND ($4 = '' OR folder = $4) GROUP BY folder`, s.org(), s.mbx(), after, folder)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var name string
+			var n int
+			if err := rows.Scan(&name, &n); err != nil {
+				return err
+			}
+			left[name] = n
+		}
+		return rows.Err()
+	})
+	return left, err
+}
+
 func (s *Store) exportPageShared(ctx context.Context, folder string, after int64) ([]exportRow, error) {
 	var out []exportRow
 	where, args := "", []any{s.org(), s.mbx(), after, exportPage}

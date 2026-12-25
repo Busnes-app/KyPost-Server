@@ -472,7 +472,11 @@ func TestMailExport(t *testing.T) {
 	}
 	for range 2 { // one confirmation serves every part
 		w = part(run.URL, me, "limit=1")
-		head, rest, _ := bytes.Cut(w.Body.Bytes(), []byte("\n"))
+		first, body, _ := bytes.Cut(w.Body.Bytes(), []byte("\n"))
+		if string(first) != `{"left":{"INBOX":1,"Work":1}}` {
+			t.Fatalf("what is left: %d %q", w.Code, first)
+		}
+		head, rest, _ := bytes.Cut(body, []byte("\n"))
 		var m struct {
 			ID     int64
 			Folder string
@@ -534,7 +538,7 @@ func TestMailExport(t *testing.T) {
 		serve(slow, "GET", url+"/messages", me, "", nil)
 	}()
 	// A grant for one folder serves that folder only, and a download's grant no part.
-	if w = part(runURL(t, start(me, `"format":"messages","folder":"Work",`)), me, ""); w.Code != 200 || strings.Contains(w.Body.String(), "INBOX") || !strings.HasSuffix(w.Body.String(), string(workRaw)+"{\"end\":true,\"more\":false,\"messages\":1}\n") {
+	if w = part(runURL(t, start(me, `"format":"messages","folder":"Work",`)), me, ""); w.Code != 200 || !strings.HasPrefix(w.Body.String(), "{\"left\":{\"Work\":1}}\n") || strings.Contains(w.Body.String(), "INBOX") || !strings.HasSuffix(w.Body.String(), string(workRaw)+"{\"end\":true,\"more\":false,\"messages\":1}\n") {
 		t.Fatal("a part of one folder", w.Code, w.Body)
 	}
 	if w = part(grant(me, `"format":"mbox",`), me, ""); w.Code != http.StatusGone || len(srv.exports) != 1 {
@@ -544,7 +548,11 @@ func TestMailExport(t *testing.T) {
 	url = runURL(t, start(me, `"format":"messages","mailbox":"`+extra.ID+`",`))
 	seen, after := map[string]bool{}, int64(0)
 	for parts := 1; ; parts++ {
-		body := part(url, me, fmt.Sprintf("after=%d&limit=300000", after)).Body.Bytes()
+		first, body, _ := bytes.Cut(part(url, me, fmt.Sprintf("after=%d&limit=300000", after)).Body.Bytes(), []byte("\n"))
+		var counted struct{ Left map[string]int }
+		if err := json.Unmarshal(first, &counted); err != nil || counted.Left["INBOX"]+counted.Left["Large"] != 222-len(seen) {
+			t.Fatalf("after %d messages: %v %q", len(seen), err, first)
+		}
 		more := false
 		for n := 0; ; n++ {
 			head, rest, _ := bytes.Cut(body, []byte("\n"))

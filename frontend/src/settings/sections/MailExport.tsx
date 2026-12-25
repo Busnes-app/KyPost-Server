@@ -180,11 +180,13 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
       if (control.signal.aborted && control.signal.reason !== STOP_AND_SAVE) return;
       const stored = loadProgress(userId, from.mailbox);
       if (result.why === "done" && stored) storeProgress(userId, from.mailbox, { ...stored, done: { inMailbox: result.inMailbox } });
-      else setEarlier(stored);
+      // The mark stays, should access come back, but this answer offers nothing to go on with.
+      else if (result.why !== "closed") setEarlier(stored);
       setRun({
         ...now, waiting: "", failed: result.why === "failed", inMailbox: result.why === "done" ? result.inMailbox : undefined,
         end: result.why === "done" ? "Your copy is complete."
-          : result.why === "ended" ? "Your access has ended, so this copy is not complete. What was read is saved in a file marked to-be-continued. If you can sign in again, come back here and choose Continue."
+          : result.why === "ended" ? "Your sign-in or its confirmation ran out, so this copy is not complete yet. What was read is saved in a file marked to-be-continued. Sign in again if you are asked to, come back here and choose Continue."
+          : result.why === "closed" ? "Your access has ended, so this copy is not complete and nothing can be added to it. What was read is saved in a file marked incomplete, with a list of what is missing."
           : result.why === "failed" ? `The export stopped: ${result.message}` : "Stopped. What was read is saved.",
       });
     } finally {

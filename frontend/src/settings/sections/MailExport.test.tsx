@@ -295,7 +295,7 @@ it("goes on after the last saved file, in the mailbox and folder of the earlier 
   expect(screen.queryByRole("button", { name: "Continue" })).toBeNull(); // the other mailbox has none
   fireEvent.change(screen.getByRole("combobox", { name: "Mailbox" }), { target: { value: "mbx-1" } });
   fireEvent.click(await screen.findByRole("button", { name: "Continue" }));
-  expect(await screen.findByText(/Your access has ended, so this copy is not complete.*come back here and choose Continue/)).toBeTruthy();
+  expect(await screen.findByText(/Your sign-in or its confirmation ran out.*to-be-continued.*come back here and choose Continue/)).toBeTruthy();
   expect(asked().from).toEqual(earlier);
   expect(JSON.parse(String(posts()[0]![1]!.body))).toMatchObject({ mailbox: "mbx-1", folder: "" });
   fireEvent.click(await screen.findByRole("button", { name: "Forget it" }));
@@ -306,6 +306,18 @@ it("goes on after the last saved file, in the mailbox and folder of the earlier 
   storeProgress("user-1", "mbx-1", earlier);
   await wipeForSignOut();
   expect(Object.keys(localStorage).filter(k => k.startsWith("kypost-mail-export"))).toEqual([]);
+});
+
+it("offers no Continue once the right to export ended, and keeps how far the copy came", async () => {
+  exportAnswer = readable;
+  loadPGPSession.mockResolvedValue({ bootstrap: { hasIdentity: false } });
+  const so = { mailbox: "user-1", only: "", after: 40, files: 1, messages: 30, kept: {} };
+  runReadableExport.mockImplementationOnce(async (o: RunOptions) => { o.saved(so); return { why: "closed" }; });
+  view(sso);
+  await press("Export mail");
+  expect(await screen.findByText(/Your access has ended, so this copy is not complete.*marked incomplete/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+  expect(loadProgress("user-1", "user-1")).toEqual(so);
 });
 
 it("stops without saving when another tab signs out", async () => {

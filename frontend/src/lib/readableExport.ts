@@ -52,8 +52,10 @@ export function opener(keys: string[], signers: Signers, maxBytes = MAX_OPENED_B
 export type Stop =
   /** With what the mailbox or folder holds at the end, to compare with what was written. */
   | { why: "done"; inMailbox: number }
-  /** The session, its confirmation or the right to export ended; what was read is saved. */
+  /** The session or its confirmation ran out; what was read is saved, and the copy can go on. */
   | { why: "ended" }
+  /** The right to export ended; what was read is saved, and nothing follows. */
+  | { why: "closed" }
   | { why: "failed"; message: string }
   | { why: "cancelled" };
 
@@ -78,6 +80,7 @@ export const STOP_AND_SAVE = "stop";
 
 type Head = { id: number; folder: string; sender: string; at: string; size: number; end?: undefined };
 type End = { end: true; more: boolean; messages?: number };
+type Left = { left: Record<string, number>; end?: undefined };
 
 /**
  * Takes the mailbox in parts, opens each message here and saves a zip with one mbox per folder
@@ -89,26 +92,33 @@ export async function runReadableExport(o: RunOptions): Promise<Stop> {
   const at = { ...o.from, kept: { ...o.from.kept } };
   let files: ZipFile[] = [];
   let size = 0;
-  let left: KeptMessage[] = [];
-  // A file saved because the run stopped must not pass for the end of a complete copy.
-  const flush = (stopped = false) => {
-    if (!files.length) return;
+  let encrypted: KeptMessage[] = [];
+  // By folder, what the server counted at the start of the last part, less what was read since.
+  let missing = new Map<string, number>();
+  let last: Head | null = null;
+  // A file saved because the run stopped must not pass for the end of a complete copy: its name
+  // says whether another can follow, and a text in it what is missing. Without anything new to
+  // save it holds only the text, as the files before it have ordinary names.
+  const flush = (stopped: "" | "to-be-continued" | "incomplete" = "") => {
+    if (!files.length && (!stopped || at.files === o.from.files)) return;
     at.files++;
-    if (left.length) {
-      const list = new ZipFile("messages-still-encrypted.txt");
-      list.add(new TextEncoder().encode(keptList(left)));
-      files.push(list);
-    }
     const now = new Date();
+    const text = (name: string, body: string) => {
+      const file = new ZipFile(name);
+      file.add(new TextEncoder().encode(body));
+      files.push(file);
+    };
+    if (encrypted.length) text("messages-still-encrypted.txt", keptList(encrypted));
+    if (stopped) text("messages-missing.txt", missingList(missing, last, now, stopped === "to-be-continued"));
     files.sort((a, b) => a.name < b.name ? -1 : 1);
-    o.save(zip(files, now), `mail-${now.toISOString().slice(0, 10)}-${String(at.files).padStart(3, "0")}${stopped ? "-to-be-continued" : ""}.zip`);
+    o.save(zip(files, now), `mail-${now.toISOString().slice(0, 10)}-${String(at.files).padStart(3, "0")}${stopped && `-${stopped}`}.zip`);
     files = [];
     size = 0;
-    left = [];
+    encrypted = [];
     o.saved({ ...at, kept: { ...at.kept } });
   };
-  const stop = (s: Stop): Stop => {
-    flush(s.why !== "done");
+  const stop = (s: Stop, goesOn = true): Stop => {
+    flush(s.why === "done" ? "" : goesOn ? "to-be-continued" : "incomplete");
     return s;
   };
 
@@ -120,7 +130,9 @@ export async function runReadableExport(o: RunOptions): Promise<Stop> {
     try {
       const query = new URLSearchParams({ after: String(at.after), limit: String(Math.min(REQUEST_BYTES, o.fileBytes)) });
       const response = await o.get(`${o.url}/messages?${query}`, o.signal);
-      if (response.status === 401 || response.status === 403 || response.status === 410) return stop({ why: "ended" });
+      // 410 is the hour of the confirmation: confirming again goes on.
+      if (response.status === 401 || response.status === 410) return stop({ why: "ended" });
+      if (response.status === 403) return stop({ why: "closed" }, false);
       if (response.status === 404) throw new HttpError("The folder or mailbox is no longer there.", 404, null);
       if (response.status === 409) {
         const { busy } = await response.json() as { busy?: "organization" | "server" };
@@ -130,7 +142,7 @@ export async function runReadableExport(o: RunOptions): Promise<Stop> {
         continue;
       }
       if (!response.ok || !response.body) throw new HttpError(`request failed: ${response.status}`, response.status, null);
-      const end = await readPart(response.body, async (head, raw) => {
+      const end = await readPart(response.body, left => { missing = new Map(Object.entries(left)); }, async (head, raw) => {
         const { bytes, kept } = await readableMessage(raw, o.open);
         o.signal.throwIfAborted();
         const sent = new Date(head.at);
@@ -141,10 +153,12 @@ export async function runReadableExport(o: RunOptions): Promise<Stop> {
         size += bytes.length;
         at.after = head.id;
         at.messages++;
+        last = head;
+        missing.set(head.folder, (missing.get(head.folder) ?? 0) - 1);
         if (kept) {
           at.kept[kept] = (at.kept[kept] ?? 0) + 1;
           const m = { folder: head.folder, at: sent, sender: head.sender, why: kept };
-          left.push(m);
+          encrypted.push(m);
           o.kept(m);
         }
         o.progress(at.messages, "");
@@ -158,7 +172,10 @@ export async function runReadableExport(o: RunOptions): Promise<Stop> {
       if (e instanceof HttpError && (e.body as { sessionChanged?: unknown } | null)?.sessionChanged) return { why: "failed", message: e.message };
       // A part that was cut off goes on after its last whole message.
       if (at.after > before) broken = 0;
-      if (!(e instanceof CutOff || e instanceof TypeError || e instanceof HttpError && e.status >= 500) || ++broken >= BROKEN_TRIES) return stop({ why: "failed", message: toErrorMessage(e, "The export stopped.") });
+      if (!(e instanceof CutOff || e instanceof TypeError || e instanceof HttpError && e.status >= 500) || ++broken >= BROKEN_TRIES) {
+        // A refusal (the folder or mailbox is gone) stays one; anything else can be tried again.
+        return stop({ why: "failed", message: toErrorMessage(e, "The export stopped.") }, !(e instanceof HttpError && e.status < 500));
+      }
       try {
         await wait(1000 * 2 ** broken, o.signal);
       } catch {
@@ -174,8 +191,8 @@ class CutOff extends Error {
   }
 }
 
-/** Reads one part: a JSON line and its bytes for each message, then the last line, which it resolves to. */
-async function readPart(body: ReadableStream<Uint8Array>, each: (head: Head, raw: Uint8Array) => Promise<void>): Promise<End> {
+/** Reads one part: a line with what is left by folder, a JSON line and its bytes for each message, then the last line, which it resolves to. */
+async function readPart(body: ReadableStream<Uint8Array>, counted: (left: Left["left"]) => void, each: (head: Head, raw: Uint8Array) => Promise<void>): Promise<End> {
   const reader = body.getReader();
   let chunks: Uint8Array[] = [];
   let have = 0;
@@ -204,8 +221,12 @@ async function readPart(body: ReadableStream<Uint8Array>, each: (head: Head, raw
   };
   try {
     for (;;) {
-      const head = JSON.parse(await line()) as Head | End;
+      const head = JSON.parse(await line()) as Head | End | Left;
       if (head.end) return head;
+      if ("left" in head) {
+        counted(head.left);
+        continue;
+      }
       await each(head, await take(head.size));
     }
   } finally {
@@ -240,7 +261,19 @@ export function fileName(folder: string, n: number): string {
   return `${path}${n > 1 ? `-${n}` : ""}.mbox`;
 }
 
+const minute = (at: Date) => at.toISOString().slice(0, 16).replace("T", " ");
+
+function missingList(missing: Map<string, number>, last: Head | null, now: Date, goesOn: boolean): string {
+  const rows = [...missing].filter(([, n]) => n > 0).sort(([a], [b]) => a < b ? -1 : 1).map(([folder, n]) => `${folder}\t${n}`);
+  const list = rows.length ? `These messages are missing, as the server last counted them:\r\n\r\nFolder\tMessages\r\n${rows.join("\r\n")}`
+    : "No missing message is known, but the server did not confirm the end of the mailbox.";
+  const order = last ? `A copy takes messages in the order they were stored in the mailbox, whatever their folder is. The missing ones were stored after the last one in this copy, which is in ${last.folder}, dated ${minute(new Date(last.at))} UTC, from ${last.sender || "an unknown sender"}.\r\n\r\n` : "";
+  const next = goesOn ? "To get them, sign in as the same person in the same browser, open the export page again and choose Continue."
+    : "The mailbox could not be read any further, so no other file follows this one.";
+  return `This copy is not complete. It stopped on ${minute(now)} UTC.\r\n\r\n${list}\r\n\r\n${order}${next}\r\n`;
+}
+
 function keptList(messages: KeptMessage[]): string {
-  const rows = messages.map(m => `${m.folder}\t${m.at.toISOString().slice(0, 16).replace("T", " ")}\t${m.sender || "unknown sender"}\t${WHY[m.why]}`);
+  const rows = messages.map(m => `${m.folder}\t${minute(m.at)}\t${m.sender || "unknown sender"}\t${WHY[m.why]}`);
   return `These messages are in the mbox files as they were stored, because they could not be opened.\r\n\r\nFolder\tDate (UTC)\tSender\tReason\r\n${rows.join("\r\n")}\r\n`;
 }

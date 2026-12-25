@@ -16,8 +16,8 @@ const locked = "From: a@b.test\r\nContent-Type: multipart/encrypted\r\n\r\n-----
 const stream = (parts: Uint8Array[]) => new Response(new ReadableStream({ start(c) { for (const p of parts) c.enqueue(p); c.close(); } }));
 
 /** A server's parts, sent in small pieces so no line or message arrives whole. */
-function part(messages: Stored[], more: boolean, cut = 0): Response {
-  const text = messages.map(m => `${JSON.stringify({ id: m.id, folder: m.folder ?? "INBOX", sender: "s@b.test", at: "2026-09-01T10:00:00Z", size: m.raw.length })}\n${m.raw}`).join("") + JSON.stringify(more ? { end: true, more } : { end: true, more, messages: 42 }) + "\n";
+function part(messages: Stored[], more: boolean, cut = 0, left: Record<string, number> = {}): Response {
+  const text = `${JSON.stringify({ left })}\n` + messages.map(m => `${JSON.stringify({ id: m.id, folder: m.folder ?? "INBOX", sender: "s@b.test", at: "2026-09-01T10:00:00Z", size: m.raw.length })}\n${m.raw}`).join("") + JSON.stringify(more ? { end: true, more } : { end: true, more, messages: 42 }) + "\n";
   const all = new TextEncoder().encode(text).slice(0, cut ? -cut : undefined);
   const pieces: Uint8Array[] = [];
   for (let i = 0; i < all.length; i += 37) pieces.push(all.slice(i, i + 37));
@@ -118,25 +118,44 @@ it("waits its turn while somebody else exports", async () => {
 it("saves what it has when the session or the confirmation ends, when it is stopped and when the server fails", async () => {
   vi.useFakeTimers();
   const first = (after: number, then: () => Response) => after === 0 ? part([{ id: 1, raw: plain(1) }], true) : then();
-  for (const status of [401, 403, 410]) {
-    const r = run(after => first(after, () => new Response(null, { status })));
-    expect(await r.result).toEqual({ why: "ended" });
-    expect(r.files[0]!.name).toMatch(/-001-to-be-continued\.zip$/);
+  for (const [status, why, name, next] of [
+    [401, "ended", "to-be-continued", "choose Continue"], [410, "ended", "to-be-continued", "choose Continue"], [403, "closed", "incomplete", "no other file follows"],
+  ] as const) {
+    const r = run(after => after === 0 ? part([{ id: 1, raw: plain(1) }], true, 0, { Work: 3, INBOX: 2, Done: 0 }) : new Response(null, { status }));
+    expect(await r.result).toEqual({ why });
+    expect(r.files[0]!.name.slice(16)).toBe(`001-${name}.zip`);
     expect([r.files.length, r.saved[0]!.after, r.saved[0]!.messages]).toEqual([1, 1, 1]);
+    const text = (await unzip(r.files[0]!.blob))["messages-missing.txt"]!;
+    expect(text).toContain("Folder\tMessages\r\nINBOX\t1\r\nWork\t3\r\n\r\n");
+    expect(text).toContain("in INBOX, dated 2026-09-01 10:00 UTC, from s@b.test");
+    expect(text).toContain(next);
   }
   const failing = run(after => first(after, () => new Response(null, { status: 503 })));
   await vi.runAllTimersAsync();
   expect(await failing.result).toMatchObject({ why: "failed" });
-  expect(failing.files).toHaveLength(1);
+  expect(failing.files.map(f => f.name.slice(16))).toEqual(["001-to-be-continued.zip"]);
   for (const [status, message] of [[400, /400/], [404, /no longer there/]] as const) {
     const refused = run(after => first(after, () => Response.json({ error: "no" }, { status })));
     expect(await refused.result).toEqual({ why: "failed", message: expect.stringMatching(message) });
+    expect(refused.files[0]!.name).toMatch(/-001-incomplete\.zip$/);
   }
   for (const [reason, files] of [[STOP_AND_SAVE, 1], [undefined, 0]] as const) {
     const r = run(after => first(after, () => { r.control.abort(reason); throw new Error("aborted"); }));
     expect(await r.result).toEqual({ why: "cancelled" });
     expect(r.files).toHaveLength(files); // leaving the page or signing out saves nothing more
   }
+});
+
+it("marks the end of a copy that stopped right after a full file, and adds nothing when nothing was read", async () => {
+  const r = run(after => after === 0 ? part([{ id: 1, raw: plain(1) }], true, 0, { INBOX: 3 }) : new Response(null, { status: 403 }), { fileBytes: 1 });
+  expect(await r.result).toEqual({ why: "closed" });
+  expect(r.files.map(f => f.name.slice(16))).toEqual(["001.zip", "002-incomplete.zip"]);
+  const files = await unzip(r.files[1]!.blob);
+  expect(Object.keys(files)).toEqual(["messages-missing.txt"]);
+  expect(files["messages-missing.txt"]).toContain("INBOX\t2\r\n");
+  const refused = run(() => new Response(null, { status: 401 }), { from: { ...fresh, after: 1, files: 1, messages: 1 } });
+  expect(await refused.result).toEqual({ why: "ended" });
+  expect(refused.files).toEqual([]);
 });
 
 it("saves nothing once another account holds this browser's sign-in", async () => {
