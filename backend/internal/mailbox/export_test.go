@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -171,5 +172,53 @@ func TestNativeExportPagesExactBytesToZip(t *testing.T) {
 	stop := errors.New("stop")
 	if err = c.Export(ctx, folders, func(ExportMessage) error { return stop }); !errors.Is(err, stop) {
 		t.Fatal("consumer error lost", err)
+	}
+}
+
+// Going through the whole mailbox by ID writes each message once, wherever it is moved to
+// meanwhile, and one folder is still only that folder.
+func TestExportAfterFollowsMoves(t *testing.T) {
+	ctx := context.Background()
+	c := runtimeTestClient(t, func(context.Context) error { return nil })
+	s := c.store
+	for _, folder := range []string{"A", "Z"} {
+		must(t, s.CreateFolder(ctx, folder))
+	}
+	var ids []int64
+	for i := range exportPage + 5 {
+		folder := "INBOX"
+		if i%2 == 1 {
+			folder = "Z"
+		}
+		id, err := s.Append(ctx, folder, strings.NewReader(fmt.Sprintf("Subject: %d\r\n\r\nx\r\n", i)), false)
+		must(t, err)
+		ids = append(ids, id)
+	}
+	last := len(ids) - 1
+	var got []int64
+	where := map[int64]string{}
+	must(t, c.ExportAfter(ctx, "", 0, func(m ExportMessage) error {
+		if m.ID == ids[0] { // the first page is read already, the second isn't
+			must(t, s.Move(ctx, "INBOX", ids[0], "Z"))    // done, to a later folder
+			must(t, s.Move(ctx, "Z", ids[1], "A"))        // next, to an earlier one
+			must(t, s.Move(ctx, "INBOX", ids[2], "A"))    // the one after it
+			must(t, s.Move(ctx, "INBOX", ids[last], "A")) // on the next page
+			must(t, s.Delete(ctx, "INBOX", ids[4]))
+		}
+		got = append(got, m.ID)
+		where[m.ID] = m.Folder
+		return nil
+	}))
+	want := slices.Delete(slices.Clone(ids), 4, 5)
+	if !slices.Equal(got, want) {
+		t.Fatalf("messages %v, want %v", got, want)
+	}
+	if where[ids[1]] != "A" || where[ids[2]] != "A" || where[ids[last]] != "A" || where[ids[3]] != "Z" {
+		t.Fatalf("folders %v", where)
+	}
+	got = nil
+	must(t, c.ExportAfter(ctx, "A", ids[1], func(m ExportMessage) error { got = append(got, m.ID); return nil }))
+	if !slices.Equal(got, []int64{ids[2], ids[last]}) {
+		t.Fatalf("one folder: %v", got)
 	}
 }

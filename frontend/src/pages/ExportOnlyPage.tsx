@@ -5,7 +5,6 @@ import { SignOutPending, type SignOutScreen } from "../components/SignOutPending
 import { SessionMovedNotice } from "../components/SessionMovedNotice";
 import { clearDraftSnapshot } from "../app/draftAutosave";
 import { bringUpExportKey, wipeForSignOut } from "../lib/hostedKeyring";
-import { storeProgress } from "../lib/exportProgress";
 import { AppMark } from "./read/icons";
 import { APP_NAME } from "../brand";
 import { LegalFooter } from "../components/LegalFooter";
@@ -44,10 +43,7 @@ export function ExportOnlyPage({ auth }: { auth: AuthState }) {
     }
     // The hosted key, any held sign-in seed and the autosaved draft go with the
     // session, as on the main sign-out.
-    if (auth.userId) {
-      clearDraftSnapshot(auth.userId);
-      storeProgress(auth.userId, null);
-    }
+    if (auth.userId) clearDraftSnapshot(auth.userId);
     await wipeForSignOut();
     window.location.assign("/login");
   }

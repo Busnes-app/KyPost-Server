@@ -7,6 +7,7 @@ import { withSSOStepUp } from "../../api/stepup";
 import { bindSessionUser } from "../../api/client";
 import { MailExport } from "./MailExport";
 import { loadProgress, storeProgress } from "../../lib/exportProgress";
+import { wipeForSignOut } from "../../lib/hostedKeyring";
 import { reloadPage } from "../../lib/reloadHold";
 import { STOP_AND_SAVE, type RunOptions, type Stop } from "../../lib/readableExport";
 
@@ -34,6 +35,7 @@ const fetchMock = vi.fn<typeof fetch>();
 const assign = vi.fn();
 const user: AuthState = { authenticated: true, userId: "user-1", username: "me", role: "user" };
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+const ended = () => fetchMock.mock.calls.filter(([url, init]) => init?.method === "DELETE" && url === `/api/export/${token}`).length;
 const posts = () => fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
 
 function view(auth = user, entry = "/settings/account?tab=export") {
@@ -148,7 +150,7 @@ it("names the tab's account on the download, which the browser fetches without a
 });
 
 const sso = { ...user, ssoSession: true };
-const readable = () => json({ url: `/api/export/${token}`, expiresInSeconds: 43200, messages: 5, folders: ["INBOX", "Work"], wrappedKey: "sealed" });
+const readable = () => json({ url: `/api/export/${token}`, expiresInSeconds: 3600, messages: 5, wrappedKey: "sealed" });
 const press = async (name: string | RegExp) => { await screen.findByRole("option", { name: "Work" }); fireEvent.click(await screen.findByRole("button", { name })); };
 const asked = () => runReadableExport.mock.lastCall![0] as RunOptions;
 /** A run that ends when the test says so. */
@@ -168,8 +170,9 @@ it("makes a readable copy by default, with the keys of this browser, and shows h
   await press("Export mail");
   await waitFor(() => expect(runReadableExport).toHaveBeenCalled());
   expect(JSON.parse(String(posts()[0]![1]!.body))).toEqual({ mailbox: "user-1", folder: "", format: "messages" });
-  expect(opener).toHaveBeenCalledWith(["old", "new"]);
-  expect(asked()).toMatchObject({ url: `/api/export/${token}`, folders: ["INBOX", "Work"], fileBytes: 99, from: { folder: "", after: 0, files: 0 } });
+  expect(opener).toHaveBeenCalledWith(["old", "new"], expect.any(Function));
+  expect(asked()).toMatchObject({ url: `/api/export/${token}`, fileBytes: 99, from: { after: 0, files: 0 } });
+  await screen.findByRole("button", { name: "Stop and save" });
   const leaving = new Event("beforeunload", { cancelable: true });
   window.dispatchEvent(leaving);
   expect(leaving.defaultPrevented).toBe(true);
@@ -178,12 +181,16 @@ it("makes a readable copy by default, with the keys of this browser, and shows h
   act(() => {
     asked().progress(5, "server");
     asked().kept({ folder: "Work", at: new Date(), sender: "a@b.test", why: "damaged" });
-    asked().saved({ ...asked().from, folder: "Work", after: 7, files: 1, messages: 5, kept: { damaged: 1 } });
+    asked().saved({ ...asked().from, after: 7, files: 1, messages: 5, kept: { damaged: 1 } });
   });
-  expect(loadProgress("user-1")).toMatchObject({ folder: "Work", after: 7 });
-  end({ why: "done" });
+  expect(loadProgress("user-1", "user-1")).toMatchObject({ after: 7 });
+  expect(ended()).toBe(0);
+  end({ why: "done", inMailbox: 6 });
   expect(await screen.findByText("Your copy is complete.")).toBeTruthy();
   expect(screen.getByText("5 messages, 1 file saved to your browser's downloads.")).toBeTruthy();
+  for (const line of ["In the mailbox now: 6", "Written to the files: 5", "Not opened: 1"]) expect(screen.getByText(line)).toBeTruthy();
+  expect(screen.getByText(/The numbers differ because messages were deleted or replaced/)).toBeTruthy();
+  expect(ended()).toBe(1); // the confirmation ends with the run
   expect(screen.getByText(/1 message could not be opened/)).toBeTruthy();
   expect(screen.getByText("1: damaged, or encrypted in a way this page can't read")).toBeTruthy();
   expect(screen.getByText(/a@b\.test/)).toBeTruthy();
@@ -191,10 +198,10 @@ it("makes a readable copy by default, with the keys of this browser, and shows h
   // A page that was reloaded meanwhile still says so, and offers nothing to continue.
   cleanup();
   view(sso);
-  expect(await screen.findByText(/Your last readable copy is complete: 5 messages in 1 file/)).toBeTruthy();
+  expect(await screen.findByText(/Your last readable copy is complete: 5 messages in 1 file\. The mailbox held 6 messages/)).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "OK" }));
-  expect(loadProgress("user-1")).toBeNull();
+  expect(loadProgress("user-1", "user-1")).toBeNull();
 });
 
 it("keeps the page from reloading until the last file is taken, and not after the page was left", async () => {
@@ -226,7 +233,7 @@ it("keeps the page from reloading until the last file is taken, and not after th
 it("asks to unlock the key first, takes mail as it is without one, and never starts without a needed key", async () => {
   exportAnswer = readable;
   loadPGPSession.mockResolvedValue({ bootstrap: { hasIdentity: true, protection: "client" }, unlocked: false, error: "" });
-  runReadableExport.mockResolvedValue({ why: "done" });
+  runReadableExport.mockResolvedValue({ why: "done", inMailbox: 5 });
   view(sso);
   await press("Export mail");
   const unlock = await screen.findByRole("button", { name: "Unlock key" });
@@ -254,7 +261,7 @@ it("opens mail in an export-only session with the sealed key the export hands ov
   const only = { ...sso, exportOnly: true, keyring };
   exportAnswer = readable;
   openExportRing.mockResolvedValueOnce(null).mockResolvedValue(["k"]);
-  runReadableExport.mockResolvedValue({ why: "done" });
+  runReadableExport.mockResolvedValue({ why: "done", inMailbox: 5 });
   view(only);
   await press("Export mail");
   fireEvent.click(await screen.findByRole("button", { name: /^Unlock with/ }));
@@ -266,7 +273,7 @@ it("opens mail in an export-only session with the sealed key the export hands ov
   expect(loadPGPSession).not.toHaveBeenCalled(); // a route such a session doesn't reach
   await screen.findByText("Your copy is complete.");
   // A member who never set up encryption has nothing to open.
-  exportAnswer = () => json({ url: `/api/export/${token}`, messages: 5, folders: ["INBOX"], wrappedKey: "" });
+  exportAnswer = () => json({ url: `/api/export/${token}`, messages: 5, wrappedKey: "" });
   opener.mockClear();
   await press("Export mail");
   await waitFor(() => expect(runReadableExport).toHaveBeenCalledTimes(2));
@@ -276,21 +283,56 @@ it("opens mail in an export-only session with the sealed key the export hands ov
 it("goes on after the last saved file, in the mailbox and folder of the earlier copy", async () => {
   exportAnswer = readable;
   loadPGPSession.mockResolvedValue({ bootstrap: { hasIdentity: false } });
-  const earlier = { mailbox: "mbx-1", only: "", folder: "INBOX", after: 40, files: 2, messages: 30, kept: {} };
-  storeProgress("user-1", earlier);
-  storeProgress("other", { ...earlier, after: 1 });
+  const earlier = { mailbox: "mbx-1", only: "", after: 40, files: 2, messages: 30, kept: {} };
+  storeProgress("user-1", "mbx-1", earlier);
+  storeProgress("other", "user-1", { ...earlier, mailbox: "user-1", after: 1 });
   view(sso);
   expect(await screen.findByText(/30 messages in 2 files so far/)).toBeTruthy();
   runReadableExport.mockResolvedValueOnce({ why: "confirm" });
-  await press("Continue");
+  await screen.findByRole("option", { name: "Leads" }); // the mailbox with the unfinished copy is chosen
+  fireEvent.change(screen.getByRole("combobox", { name: "Mailbox" }), { target: { value: "user-1" } });
+  await screen.findByRole("option", { name: "Work" });
+  expect(screen.queryByRole("button", { name: "Continue" })).toBeNull(); // the other mailbox has none
+  fireEvent.change(screen.getByRole("combobox", { name: "Mailbox" }), { target: { value: "mbx-1" } });
+  fireEvent.click(await screen.findByRole("button", { name: "Continue" }));
   expect(await screen.findByText(/Sign in again if you are asked to, come back here and choose Continue/)).toBeTruthy();
   expect(asked().from).toEqual(earlier);
   expect(JSON.parse(String(posts()[0]![1]!.body))).toMatchObject({ mailbox: "mbx-1", folder: "" });
   fireEvent.click(await screen.findByRole("button", { name: "Forget it" }));
   expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
-  expect(loadProgress("user-1")).toBeNull();
-  expect(loadProgress("other")).not.toBeNull();
-  storeProgress("other", null);
+  expect(loadProgress("user-1", "mbx-1")).toBeNull();
+  expect(loadProgress("other", "user-1")).not.toBeNull();
+  // Every sign-out takes every mark, and a run in another tab stops without saving.
+  storeProgress("user-1", "mbx-1", earlier);
+  await wipeForSignOut();
+  expect(Object.keys(localStorage).filter(k => k.startsWith("kypost-mail-export"))).toEqual([]);
+});
+
+it("stops without saving when another tab signs out", async () => {
+  exportAnswer = readable;
+  loadPGPSession.mockResolvedValue({ bootstrap: { hasIdentity: false } });
+  openRun();
+  view(sso);
+  await press("Export mail");
+  await waitFor(() => expect(runReadableExport).toHaveBeenCalled());
+  const heard = vi.spyOn(Storage.prototype, "setItem");
+  await wipeForSignOut();
+  const [key, newValue] = heard.mock.calls.find(([k]) => k.startsWith("kypost-mail-export"))!;
+  heard.mockRestore();
+  window.dispatchEvent(new StorageEvent("storage", { key: "kypost-theme", newValue: "x" }));
+  expect(asked().signal.aborted).toBe(false);
+  window.dispatchEvent(new StorageEvent("storage", { key, newValue })); // as the browser tells the other tabs
+  expect(asked().signal.aborted).toBe(true);
+  expect(asked().signal.reason).not.toBe(STOP_AND_SAVE);
+});
+
+it("offers only mailboxes of one's own", async () => {
+  fetchMock.mockImplementation(async url => url === "/api/mailboxes"
+    ? json({ mailboxes: [{ id: "team", kind: "shared", addresses: [{ address: "team@example.test" }] }, ...mailboxes.mailboxes] }) : json({ folders: ["INBOX", "Work"] }));
+  view(sso);
+  await screen.findByRole("option", { name: "Work" });
+  expect(screen.queryByRole("option", { name: "team@example.test" })).toBeNull();
+  expect((screen.getByRole("combobox", { name: "Mailbox" }) as HTMLSelectElement).value).toBe("user-1");
 });
 
 it("stops and saves when asked, saves a file again, and ends silently with the page", async () => {

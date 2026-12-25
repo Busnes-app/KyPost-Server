@@ -43,7 +43,6 @@ import { bodyHtml, holdComposeLink, parseComposeLink, takeComposeLink } from "./
 import { APP_NAME, profile, TECHNOLOGY_LINE } from "./brand";
 import { LegalFooter } from "./components/LegalFooter";
 import { clearDraftSnapshot, hasDraftSnapshot } from "./app/draftAutosave";
-import { storeProgress } from "./lib/exportProgress";
 import { mailboxLabel, standardMailboxKind, standardMailboxPath, type StandardMailboxKind } from "./app/mailboxKind";
 import {
   AppMark, ArchiveIcon, ChevronIcon, ClockIcon, ContactsIcon, DraftIcon, FolderIcon, InboxIcon, LogoutIcon, PlusIcon, SendIcon, SettingsIcon, TrashIcon, WarningIcon
@@ -569,10 +568,7 @@ export function App() {
     compose.trashComposeDraft();
     // Drop the autosaved compose buffer with the session: the next person at
     // this browser must not read it.
-    if (userId) {
-      clearDraftSnapshot(userId);
-      storeProgress(userId, null);
-    }
+    if (userId) clearDraftSnapshot(userId);
     bindSessionUser("");
     setAuth({ authenticated: false, locallySignedOut: true });
     // The cached hosted key, and any sign-in seed still held here (an

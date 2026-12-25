@@ -30,12 +30,12 @@ import (
 // The third format, "messages", is for a readable copy. The server can't make one, so the
 // page takes the stored messages in parts from GET /api/export/{token}/messages, opens them
 // with the person's key and writes the file itself. Its grant serves every part of the run,
-// in the one session that confirmed it.
+// until the page ends it (DELETE), the session that confirmed it ends, or exportRunTTL is over.
 
 const (
 	exportGrantTTL = 5 * time.Minute
-	// exportRunTTL is for "messages": a whole mailbox in parts. The session usually ends first.
-	exportRunTTL = 12 * time.Hour
+	// exportRunTTL is for "messages": a whole mailbox in parts. A longer run confirms again.
+	exportRunTTL = time.Hour
 	// maxExportPart ends one part once it has sent this many message bytes.
 	maxExportPart = 256 << 20
 	// maxExports bounds streaming downloads server-wide; each user has one.
@@ -203,7 +203,6 @@ func (s *Server) handleExportStart(w http.ResponseWriter, r *http.Request) {
 	ttl, answer := exportGrantTTL, map[string]any{"url": "/api/export/" + token, "messages": count}
 	if body.Format == "messages" {
 		ttl = exportRunTTL
-		answer["folders"] = folders
 		// An export-only session reads no other key route, and needs the key's sealed copy.
 		if ac.ExportOnly {
 			u, err := s.users.Get(ac.UserID)
@@ -311,17 +310,18 @@ func (s *Server) handleExportDownload(w http.ResponseWriter, r *http.Request) {
 
 var errExportPartFull = errors.New("export part is full")
 
-// handleExportMessages streams one part of a "messages" export: the messages of one folder
-// with an ID above after, oldest first, each as mailbox.WriteFramed, until the folder ends or
+// handleExportMessages streams one part of a "messages" export: the messages with an ID above
+// after, in the order of their IDs, each as mailbox.WriteFramed, until there are no more or
 // limit message bytes are sent. A last line {"end":true,"more":bool} tells a whole part from
-// one that was cut off. The page reads this itself, so refusals are JSON.
+// one that was cut off; the last part's also has messages, what the mailbox or folder holds
+// now, to compare with what was written. The page reads this itself, so refusals are JSON.
 func (s *Server) handleExportMessages(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	q := r.URL.Query()
 	after, afterErr := strconv.ParseInt(cmp.Or(q.Get("after"), "0"), 10, 64)
 	limit, limitErr := strconv.ParseInt(cmp.Or(q.Get("limit"), strconv.Itoa(maxExportPart)), 10, 64)
-	if q.Get("folder") == "" || afterErr != nil || after < 0 || limitErr != nil || limit < 1 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "name a folder, and a positive after and limit"})
+	if afterErr != nil || after < 0 || limitErr != nil || limit < 1 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "after and limit must be positive numbers"})
 		return
 	}
 	limit = min(limit, maxExportPart)
@@ -350,10 +350,7 @@ func (s *Server) handleExportMessages(w http.ResponseWriter, r *http.Request) {
 	ex, refused := s.exporter(r.Context(), g.User, g.Mailbox)
 	var folders []string
 	if refused == nil {
-		folders, refused = exportFolders(r.Context(), ex, q.Get("folder"))
-	}
-	if refused == nil && g.Folder != "" && folders[0] != g.Folder {
-		refused = &exportRefusal{http.StatusNotFound, "folder not found"}
+		folders, refused = exportFolders(r.Context(), ex, g.Folder)
 	}
 	if refused != nil {
 		refused.write(w)
@@ -361,9 +358,11 @@ func (s *Server) handleExportMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	counted := s.newExportWriter(w, r, http.NewResponseController(w).SetWriteDeadline)
+	signedIn := counted.live
+	counted.live = func() bool { return time.Now().Before(g.Expires) && signedIn() }
 	buffered := bufio.NewWriterSize(counted, exportChunk)
 	messages, sent := 0, int64(0)
-	err := ex.ExportAfter(r.Context(), folders[0], after, func(m mailbox.ExportMessage) error {
+	err := ex.ExportAfter(r.Context(), g.Folder, after, func(m mailbox.ExportMessage) error {
 		if sent >= limit {
 			return errExportPartFull
 		}
@@ -373,8 +372,16 @@ func (s *Server) handleExportMessages(w http.ResponseWriter, r *http.Request) {
 		return mailbox.WriteFramed(buffered, m)
 	})
 	more := errors.Is(err, errExportPartFull)
-	if err == nil || more {
-		if _, err = fmt.Fprintf(buffered, "{\"end\":true,\"more\":%t}\n", more); err == nil {
+	end := `{"end":true,"more":true}`
+	if err == nil {
+		var count int
+		count, err = ex.ExportCount(r.Context(), folders)
+		end = fmt.Sprintf(`{"end":true,"more":false,"messages":%d}`, count)
+	} else if more {
+		err = nil
+	}
+	if err == nil {
+		if _, err = buffered.WriteString(end + "\n"); err == nil {
 			err = buffered.Flush()
 		}
 	}
@@ -383,6 +390,36 @@ func (s *Server) handleExportMessages(w http.ResponseWriter, r *http.Request) {
 		panic(http.ErrAbortHandler) // the page sees a part without its last line
 	}
 	s.auditExport(g, "part", messages, counted.n)
+}
+
+// handleExportEnd ends an export's grant, for the page once its run is over. Only the session
+// that got the grant can; for any other there is none.
+func (s *Server) handleExportEnd(w http.ResponseWriter, r *http.Request) {
+	ac, _ := authFromContext(r)
+	_, session, ok := s.sessionOf(r)
+	token := r.PathValue("token")
+	edit := func(v *exportGrant, found bool) (rowEdit, bool) {
+		if ok && found && v.User == ac.UserID && v.Session == sessionHash(session) {
+			return rowDrop, true
+		}
+		return rowKeep, false
+	}
+	var ended bool
+	if s.shared != nil {
+		ended = editRow(s.shared, "export", token, edit)
+	} else {
+		s.exportMu.Lock()
+		v, found := s.exports[token]
+		if _, ended = edit(&v, found); ended {
+			delete(s.exports, token)
+		}
+		s.exportMu.Unlock()
+	}
+	if !ended {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "no such export"})
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // exportSessionRecheck is how often a running export confirms its session.

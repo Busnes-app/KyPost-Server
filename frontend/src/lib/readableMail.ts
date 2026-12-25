@@ -3,8 +3,25 @@ import { contentTypeParam, decodePartBytes, mediaType, splitHeaders, splitParts 
 /** Why a message is in a readable copy as it was stored. */
 export type Kept = "no-key" | "damaged" | "too-large" | "other";
 
-/** Opens one armored message. Throws KeptError for a message this key can't open; anything else ends the export. */
-export type OpenMessage = (armored: string) => Promise<Uint8Array>;
+/** What the encryption said about who signed: "unknown" is a signature no confirmed key of the sender was there for. */
+export type SignatureState = "valid" | "wrong" | "unknown" | "none";
+
+/**
+ * Opens one armored message and checks its signature for sender, a bare address. Throws KeptError
+ * for a message this key can't open; anything else ends the export.
+ */
+export type OpenMessage = (armored: string, sender: string) => Promise<{ bytes: Uint8Array; signature: SignatureState }>;
+
+/**
+ * The header line over an opened message whose sender isn't proven. There is none for a valid
+ * signature: a line that says so could be written by anybody into mail that needs no opening.
+ */
+const NOTE_HEADER = "X-KyPost-Signature";
+export const NOTES: Record<Exclude<SignatureState, "valid">, string> = {
+  wrong: "wrong; the message or its signature was changed after signing",
+  unknown: "not checked; no confirmed key of the sender was available",
+  none: "missing; the sender encrypted this message but did not sign it",
+};
 
 export class KeptError extends Error {
   constructor(readonly why: Kept) {
@@ -35,40 +52,46 @@ function binaryBytes(text: string): Uint8Array<ArrayBuffer> {
  * real subject, the attachments and every byte of a part the sender signed. One that can't be
  * opened comes back exactly as stored, and kept says why.
  *
- * What only the encryption proved is not in it: a signature inside the ciphertext covers the
- * whole decrypted text, not a part a mail app could check.
+ * A signature inside the ciphertext covers the whole decrypted text, not a part a mail app could
+ * check, so it can't be in the copy. NOTE_HEADER says when it was wrong, missing or not checked.
  */
 export async function readableMessage(raw: Uint8Array, open: OpenMessage | null): Promise<{ bytes: Uint8Array; kept?: Kept }> {
   let text = binaryString(raw);
   let opened = false;
+  const notes: string[] = [];
+  const result = () => opened ? binaryBytes(notes.map(n => `${NOTE_HEADER}: ${n}\r\n`).join("") + text) : raw;
   try {
     for (let layer = 0; ; layer++) {
-      const next = await openLayer(text, open);
-      if (next === null) return { bytes: opened ? binaryBytes(text) : raw };
+      const next = await openLayer(text, open, layer === 0);
+      if (next === null) return { bytes: result() };
       if (layer === MAX_LAYERS) return { bytes: raw, kept: "other" };
-      text = next;
+      text = next.text;
+      if (next.note && !notes.includes(next.note)) notes.push(next.note);
       opened = true;
     }
   } catch (e) {
     if (!(e instanceof KeptError)) throw e;
     // An outer layer that opened stays open: what is left is what the sender encrypted.
-    return { bytes: opened ? binaryBytes(text) : raw, kept: e.why };
+    return { bytes: result(), kept: e.why };
   }
 }
 
 /** The message one layer further in, or null when nothing in it is encrypted. */
-async function openLayer(text: string, open: OpenMessage | null): Promise<string | null> {
+async function openLayer(text: string, open: OpenMessage | null, stored: boolean): Promise<{ text: string; note?: string } | null> {
   const { headers, body } = splitHeaders(text);
   const type = headers.get("content-type") ?? "";
   const kind = mediaType(type);
   const mustOpen = async (armored: string) => {
     if (!open) throw new KeptError("no-key");
-    return binaryString(await open(armored));
+    const { bytes, signature } = await open(armored, address(headers.get("from") ?? ""));
+    return { inner: binaryString(bytes), signature };
   };
   if (kind === "multipart/encrypted") {
     const armored = armoredBlock(body);
     if (!armored) throw new KeptError("other");
-    return withContent(text, headers, await mustOpen(armored.block));
+    const { inner, signature } = await mustOpen(armored.block);
+    const original = stored && signature === "none" ? sealedOriginal(headers, inner) : null;
+    return original !== null ? { text: original } : { text: withContent(text, headers, inner), note: noteFor(signature, inner) };
   }
   if (/^application\/(x-)?pkcs7-mime$/.test(kind) && contentTypeParam(type, "smime-type").toLowerCase() !== "signed-data") throw new KeptError("other");
   if (kind === "" || kind === "text/plain") {
@@ -78,9 +101,10 @@ async function openLayer(text: string, open: OpenMessage | null): Promise<string
     const armored = armoredBlock(plain);
     // Armor in the middle of a text is a message about one, or a quote: only a text that starts with it is one.
     if (!armored || plain.slice(0, armored.at).trim()) return null;
-    const inner = await mustOpen(armored.block);
-    if (startsEntity(inner)) return withContent(text, headers, inner);
-    return replaceContent(text, `Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n${inner}${plain.slice(armored.at + armored.block.length)}`);
+    const { inner, signature } = await mustOpen(armored.block);
+    const note = noteFor(signature, inner);
+    if (startsEntity(inner)) return { text: withContent(text, headers, inner), note };
+    return { text: replaceContent(text, `Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n${inner}${plain.slice(armored.at + armored.block.length)}`), note };
   }
   // Not opened: a part in a larger message. ponytail: open these too when somebody has such mail.
   if (kind.startsWith("multipart/") && /(^|\n)-----BEGIN PGP MESSAGE-----\r?\n/.test(body)) throw new KeptError("other");
@@ -109,13 +133,22 @@ function fields(head: string): { name: string; field: string }[] {
   return head.split(/\r?\n(?![ \t])/).filter(Boolean).map(field => ({ name: field.slice(0, field.indexOf(":")).trim().toLowerCase(), field }));
 }
 
-/** The message around a decrypted MIME entity. */
-function withContent(outer: string, outerHeaders: Map<string, string>, entity: string): string {
-  if (!startsEntity(entity)) return replaceContent(outer, `Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n${entity}`);
+/** What to say about a signature. One the sender put beside the content is still in the message, for any mail app to check. */
+function noteFor(signature: SignatureState, entity: string): string | undefined {
+  if (signature === "valid") return undefined;
+  if (signature === "none" && startsEntity(entity) && mediaType(splitHeaders(entity).headers.get("content-type") ?? "") === "multipart/signed") return undefined;
+  return NOTES[signature];
+}
+
+/**
+ * The message as it came, from mail this server encrypted when it arrived or was stored, or null.
+ * It is the better copy: trace headers and the sender's own signatures are complete. Only the
+ * outermost layer can be the server's, which it doesn't sign, and only where the message names
+ * the sender the outside names: anyone can put another message in one they encrypt.
+ */
+function sealedOriginal(outerHeaders: Map<string, string>, entity: string): string | null {
+  if (!startsEntity(entity)) return null;
   const { headers, body } = splitHeaders(entity);
-  // Mail this server encrypted when it arrived holds the message as it came. It is the better
-  // copy: trace headers and the sender's own signatures are complete. Only where it names the
-  // sender the outside names: anyone can put another message in one they encrypt.
   const type = headers.get("content-type") ?? "";
   const parts = mediaType(type) === "multipart/mixed" ? splitParts(body, contentTypeParam(type, "boundary")).map(p => p.replace(/^\r?\n/, "")) : [];
   if (parts.length === 2 && mediaType(splitHeaders(parts[0]!).headers.get("content-type") ?? "") === "text/rfc822-headers") parts.shift();
@@ -123,15 +156,25 @@ function withContent(outer: string, outerHeaders: Map<string, string>, entity: s
     const inner = splitHeaders(candidate).headers;
     if (inner.has("from") && (inner.has("date") || inner.has("received") || inner.has("message-id")) && address(inner.get("from")!) === address(outerHeaders.get("from") ?? "")) return candidate;
   }
+  return null;
+}
+
+/**
+ * The message around a decrypted MIME entity. Of its header fields only the content's own come
+ * along, the real subject, and recipients the outside doesn't name (a draft keeps them inside).
+ */
+function withContent(outer: string, outerHeaders: Map<string, string>, entity: string): string {
+  if (!startsEntity(entity)) return replaceContent(outer, `Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n${entity}`);
   const { head, rest } = splitAt(entity);
   const inside = fields(head);
   const content = inside.filter(f => f.name.startsWith("content-")).map(f => f.field).join("\r\n");
-  return replaceContent(outer, `${content}\r\n\r\n${rest}`, inside.filter(f => f.name === "subject" || /^(to|cc|bcc)$/.test(f.name) && !outerHeaders.get(f.name)));
+  const first = (f: { name: string }, i: number) => inside.findIndex(o => o.name === f.name) === i;
+  return replaceContent(outer, `${content}\r\n\r\n${rest}`, inside.filter((f, i) => first(f, i) && (f.name === "subject" || /^(to|cc|bcc)$/.test(f.name) && !outerHeaders.get(f.name))));
 }
 
 /** The outer headers with other content under them, and with the given fields in place of their own. */
 function replaceContent(outer: string, content: string, instead: { name: string; field: string }[] = []): string {
-  const kept = fields(splitAt(outer).head).filter(f => !f.name.startsWith("content-") && f.name !== "mime-version" && !instead.some(i => i.name === f.name));
+  const kept = fields(splitAt(outer).head).filter(f => !f.name.startsWith("content-") && f.name !== "mime-version" && f.name !== NOTE_HEADER.toLowerCase() && !instead.some(i => i.name === f.name));
   return [...kept, ...instead].map(f => f.field).join("\r\n") + `\r\nMIME-Version: 1.0\r\n${content}`;
 }
 

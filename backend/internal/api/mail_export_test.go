@@ -17,7 +17,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -464,36 +463,39 @@ func TestMailExport(t *testing.T) {
 		URL              string
 		Messages         int
 		ExpiresInSeconds int
-		Folders          []string
 	}
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &run) != nil || run.Messages != 2 || !slices.Contains(run.Folders, "Work") || run.ExpiresInSeconds != 12*60*60 || strings.Contains(w.Body.String(), "wrappedKey") {
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &run) != nil || run.Messages != 2 || run.ExpiresInSeconds != 60*60 || strings.Contains(w.Body.String(), "wrappedKey") {
 		t.Fatal("messages start", w.Code, w.Body)
 	}
 	part := func(url string, c caller, query string) *httptest.ResponseRecorder {
 		return call("GET", url+"/messages?"+query, c, "", nil)
 	}
 	for range 2 { // one confirmation serves every part
-		w = part(run.URL, me, "folder=INBOX")
+		w = part(run.URL, me, "limit=1")
 		head, rest, _ := bytes.Cut(w.Body.Bytes(), []byte("\n"))
 		var m struct {
 			ID     int64
+			Folder string
 			Sender string
 			At     time.Time
 			Size   int
 		}
-		if w.Code != 200 || json.Unmarshal(head, &m) != nil || m.Sender != "bounce@outside.test" || m.ID < 1 || m.At.Year() != 2026 || m.Size != len(primaryRaw) || string(rest) != string(primaryRaw)+"{\"end\":true,\"more\":false}\n" {
+		if w.Code != 200 || json.Unmarshal(head, &m) != nil || m.Folder != "INBOX" || m.Sender != "bounce@outside.test" || m.ID < 1 || m.At.Year() != 2026 || m.Size != len(primaryRaw) || string(rest) != string(primaryRaw)+"{\"end\":true,\"more\":true}\n" {
 			t.Fatalf("part: %d %q", w.Code, w.Body)
 		}
 	}
 	for _, c := range []caller{meAgain, other, meSSO} {
-		if w = part(run.URL, c, "folder=INBOX"); w.Code != http.StatusGone {
+		if w = part(run.URL, c, ""); w.Code != http.StatusGone {
 			t.Fatal("a part crossed sessions or users", c.token, w.Code)
+		}
+		if w = call("DELETE", run.URL, c, "", nil); w.Code != http.StatusNotFound {
+			t.Fatal("another session ended the export", c.token, w.Code)
 		}
 	}
 	if w = call("GET", run.URL, me, "", nil); !bounced(w, "expired") {
 		t.Fatal("the download route spent a run's grant", w.Code)
 	}
-	for query, want := range map[string]int{"": 400, "folder=INBOX&after=-1": 400, "folder=INBOX&after=x": 400, "folder=INBOX&limit=0": 400, "folder=Nope": 404} {
+	for query, want := range map[string]int{"": 200, "after=-1": 400, "after=x": 400, "limit=0": 400} {
 		if w = part(run.URL, me, query); w.Code != want {
 			t.Errorf("part %q: %d, want %d", query, w.Code, want)
 		}
@@ -501,22 +503,48 @@ func TestMailExport(t *testing.T) {
 	srv.exportMu.Lock()
 	srv.exporting[one.ID] = true
 	srv.exportMu.Unlock()
-	if w = part(run.URL, me, "folder=INBOX"); w.Code != 409 || !strings.Contains(w.Body.String(), `"busy":"server"`) {
+	if w = part(run.URL, me, ""); w.Code != 409 || !strings.Contains(w.Body.String(), `"busy":"server"`) {
 		t.Fatal("busy part", w.Code, w.Body)
 	}
 	srv.endExport(one.ID)
-	// A grant for one folder serves that folder only, and a download's grant no part.
-	if w = part(runURL(t, start(me, `"format":"messages","folder":"Work",`)), me, "folder=INBOX"); w.Code != 404 {
-		t.Fatal("a part of another folder", w.Code, w.Body)
+	// It ends when the page says the run is over, and in the middle of a part when its hour is.
+	if w = call("DELETE", run.URL, me, "", nil); w.Code != http.StatusNoContent {
+		t.Fatal("end", w.Code, w.Body)
 	}
-	if w = part(grant(me, `"format":"mbox",`), me, "folder=INBOX"); w.Code != http.StatusGone || len(srv.exports) != 1 {
+	if w = part(run.URL, me, ""); w.Code != http.StatusGone {
+		t.Fatal("a part after the end", w.Code)
+	}
+	url = runURL(t, start(me, `"format":"messages",`))
+	recheck := exportSessionRecheck
+	exportSessionRecheck = 0
+	func() {
+		defer func() {
+			if exportSessionRecheck = recheck; recover() != http.ErrAbortHandler {
+				t.Error("a part outlived its confirmation")
+			}
+		}()
+		token := strings.TrimPrefix(url, "/api/export/")
+		srv.exportMu.Lock()
+		g := srv.exports[token]
+		g.Expires = time.Now().Add(100 * time.Millisecond)
+		srv.exports[token] = g
+		srv.exportMu.Unlock()
+		slow := &signOutOnWrite{ResponseRecorder: httptest.NewRecorder(), end: func() { time.Sleep(150 * time.Millisecond) }}
+		put(one.ID, one.ID, "INBOX", append([]byte("Subject: long\r\n\r\n"), make([]byte, 3*exportChunk)...))
+		serve(slow, "GET", url+"/messages", me, "", nil)
+	}()
+	// A grant for one folder serves that folder only, and a download's grant no part.
+	if w = part(runURL(t, start(me, `"format":"messages","folder":"Work",`)), me, ""); w.Code != 200 || strings.Contains(w.Body.String(), "INBOX") || !strings.HasSuffix(w.Body.String(), string(workRaw)+"{\"end\":true,\"more\":false,\"messages\":1}\n") {
+		t.Fatal("a part of one folder", w.Code, w.Body)
+	}
+	if w = part(grant(me, `"format":"mbox",`), me, ""); w.Code != http.StatusGone || len(srv.exports) != 1 {
 		t.Fatal("a download's grant served a part", w.Code)
 	}
 	// A part ends at its limit, and the next goes on where it ended.
 	url = runURL(t, start(me, `"format":"messages","mailbox":"`+extra.ID+`",`))
 	seen, after := map[string]bool{}, int64(0)
 	for parts := 1; ; parts++ {
-		body := part(url, me, fmt.Sprintf("folder=INBOX&after=%d&limit=300000", after)).Body.Bytes()
+		body := part(url, me, fmt.Sprintf("after=%d&limit=300000", after)).Body.Bytes()
 		more := false
 		for n := 0; ; n++ {
 			head, rest, _ := bytes.Cut(body, []byte("\n"))
@@ -524,12 +552,13 @@ func TestMailExport(t *testing.T) {
 				ID        int64
 				Size      int
 				End, More bool
+				Messages  int
 			}
 			if err := json.Unmarshal(head, &m); err != nil {
 				t.Fatal(err)
 			}
 			if m.End {
-				if more = m.More; len(rest) != 0 || n == 0 {
+				if more = m.More; len(rest) != 0 || n == 0 || !more && m.Messages != 222 {
 					t.Fatal("part end", n, len(rest))
 				}
 				break
@@ -541,7 +570,7 @@ func TestMailExport(t *testing.T) {
 			seen[string(rest[:m.Size])] = true
 		}
 		if !more {
-			if parts < 3 || len(seen) != 221 || !seen[string(extraRaw)] {
+			if parts < 3 || len(seen) != 222 || !seen[string(extraRaw)] {
 				t.Fatal("parts", parts, len(seen))
 			}
 			break

@@ -192,8 +192,6 @@ type crossOrgCase struct {
 	missing string
 	// body is the JSON body, with {id} replaced; header names a header that carries {id}.
 	body, header string
-	// query follows the path, for a route that refuses to be called without one.
-	query string
 	// control is the status the caller's own object gets: 0 means any status below 300,
 	// -1 only that it answers unlike a missing object, and -2 that the route confirms the
 	// caller's credential (a live step-up) before it reads the object, so no control can
@@ -207,9 +205,6 @@ func (c crossOrgCase) request(fx *orgFixture, r crossOrgRoute, id string) *httpt
 	if i := strings.Index(path, "{"); i >= 0 {
 		j := strings.Index(path[i:], "}")
 		path = path[:i] + id + path[i+j+1:]
-	}
-	if c.query != "" {
-		path += "?" + c.query
 	}
 	// A refused credential confirmation strikes the caller's step-up lockout, which keys on
 	// the session (authRequestAs's), not the address; clear that key so the next call is
@@ -410,7 +405,8 @@ var crossOrgCases = map[string]crossOrgCase{
 	"PUT /api/addresses/masked/{address}":                       {seed: seedMasked, missing: "never-issued@example.test", body: `{"note":"x"}`},
 	"DELETE /api/addresses/masked/{address}":                    {seed: seedMasked, missing: "never-issued@example.test"},
 	"GET /api/export/{token}":                                   {seed: seedExport, missing: missingUUID, control: -1},
-	"GET /api/export/{token}/messages":                          {seed: seedExportRun, missing: missingUUID, query: "folder=INBOX", control: -1},
+	"GET /api/export/{token}/messages":                          {seed: seedExportRun, missing: missingUUID, control: -1},
+	"DELETE /api/export/{token}":                                {seed: seedExportRun, missing: missingUUID},
 	"POST /api/import/{token}":                                  {seed: seedImport(false), missing: missingUUID, control: -1},
 	"POST /api/import/imap/{token}/folders":                     {seed: seedImport(true), missing: missingUUID, body: `{"password":"x"}`, control: -1},
 	"POST /api/import/imap/{token}/start":                       {seed: seedImport(true), missing: missingUUID, body: `{"password":"x"}`, control: -1},

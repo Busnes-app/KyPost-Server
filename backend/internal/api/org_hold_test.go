@@ -357,7 +357,7 @@ func TestExportOnHoldFromSignInToFile(t *testing.T) {
 				if ok(call(http.MethodPost, "/api/export", export, signed), &run); run.WrappedKey == nil || *run.WrappedKey != sealed {
 					t.Fatalf("sealed key %v, want %q", run.WrappedKey, sealed)
 				}
-				if rec := ok(call(http.MethodGet, run.URL+"/messages?folder=INBOX", "", nil), nil); !strings.Contains(rec.Body.String(), "Subject: to be kept") || !strings.HasSuffix(rec.Body.String(), "{\"end\":true,\"more\":false}\n") {
+				if rec := ok(call(http.MethodGet, run.URL+"/messages", "", nil), nil); !strings.Contains(rec.Body.String(), "Subject: to be kept") || !strings.HasSuffix(rec.Body.String(), "{\"end\":true,\"more\":false,\"messages\":1}\n") {
 					t.Fatalf("the part: %s", rec.Body)
 				}
 			}

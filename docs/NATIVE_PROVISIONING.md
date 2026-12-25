@@ -793,34 +793,46 @@ key of the person's keyring, old ones included, and writes the files. The server
 sees no key and no plain text, and stores nothing.
 
 - `POST /api/export` with `format: "messages"` answers `{url, expiresInSeconds,
-  messages, folders}`. One confirmation covers the whole run: the grant isn't
-  spent by a part, is good for 12 hours and only in the session that got it.
-  An export-only session also gets `wrappedKey`, the account's sealed key as
-  `/api/pgp/bootstrap` would give it, since it reaches no other key route.
-- `GET /api/export/{token}/messages?folder=&after=&limit=` sends the messages of
-  one folder with an ID above `after`, oldest first: for each a JSON line `{id,
-  sender, at, size}`, then exactly `size` raw bytes. It ends with the folder, or
-  with the message that reaches `limit` bytes (at most 256 MiB), and closes with
-  the line `{"end":true,"more":bool}`; a part without that line was cut off.
-  Refusals are JSON: 410 the run ended (confirm again), 409 with `busy`
-  `organization` or `server` (try again), 404 no such folder. A grant of one kind
-  never serves the other's route. A part takes the same places as a download, so
-  others get their turn between parts.
-- A message that was encrypted when it arrived comes out byte for byte as it
-  came. Any other keeps its stored headers with the real subject and the opened
-  content under them, attachments and parts the sender signed included. A
-  signature inside the encryption is gone with it. The sender always is the one
-  the stored message names.
+  messages}`. One confirmation covers one run: a part doesn't spend the grant,
+  which ends with the run (`DELETE /api/export/{token}`), with the session, or
+  after one hour, even within a part, whichever comes first. An export-only session also
+  gets `wrappedKey`, the account's sealed key as `/api/pgp/bootstrap` would give
+  it, since it reaches no other key route.
+- `GET /api/export/{token}/messages?after=&limit=` sends the messages with an ID
+  above `after`, in the order of their IDs: for each a JSON line `{id, folder,
+  sender, at, size}`, then exactly `size` raw bytes. It ends with the mailbox (or
+  the one folder the grant names), or with the message that reaches `limit`
+  bytes (at most 256 MiB), and closes with the line `{"end":true,"more":bool}`; a
+  part without that line was cut off. The last part's line also has `messages`,
+  the number the mailbox or folder holds then. A message keeps its ID when it is
+  moved, so a move neither skips nor repeats one. Refusals are JSON: 410 the run
+  ended (confirm again), 409 with `busy` `organization` or `server` (try again).
+  A grant of one kind never serves the other's route. A part takes the same
+  places as a download, so others get their turn between parts.
+- Only a mailbox's owner can export it. A member of a shared mailbox gets 404.
+- A message the server encrypted when it arrived or was stored comes out byte for
+  byte as it came. Any other keeps its stored headers, with the opened content
+  under them, attachments and parts the sender signed included. From the headers
+  inside the encryption only the content's own (`Content-*`), the subject, and
+  recipients the outside doesn't name (a draft keeps them inside) are taken.
+- A signature inside the encryption is gone with it. If it was not valid, a line
+  over the message says so: `X-KyPost-Signature: wrong`, `missing` or `not
+  checked` (no confirmed key of the sender was available), each with a short
+  explanation. No line means a valid signature, one that is still in the message,
+  or that the sender didn't encrypt the message. A line with a good result is
+  never written, because any sender could write one too.
 - A message that can't be opened stays in the file as stored. The page counts
-  them by reason and `messages-still-encrypted.txt` in each zip lists them.
+  them by reason and `messages-still-encrypted.txt` in each zip lists them. At
+  the end it shows how many messages the mailbox holds, how many were written and
+  how many were not opened.
 - Files are `mail-<date>-<n>.zip`, stored without compression, with one mboxrd per
   folder: about 250 MB each, 64 MB on a phone. One file at a time is put
   together in memory and handed to the browser's downloads; the page writes no
   mail to site storage.
-- Site storage holds how far the last saved file came (folder, message ID,
-  counts), until the next copy, sign-out or "Forget it". After a closed tab or an
-  ended session "Continue" goes on there in the same browser. Mail that arrives
-  in a folder already done is not in the copy.
+- Site storage holds how far the last saved file came (message ID and counts),
+  for each person and mailbox, until the next copy, a sign-out or "Forget it". A
+  sign-out in any tab also ends a run in another. After a closed tab or an ended
+  session "Continue" goes on there in the same browser.
 
 ### Mail import
 

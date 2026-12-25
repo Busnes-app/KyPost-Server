@@ -96,11 +96,12 @@ export const openpgpEngine: PgpEngine = {
     return { armoredSignature, hashAlgorithm: signature.packets[0].hashAlgorithm ?? -1 };
   },
 
-  async decryptBytes({ armoredMessage, decryptionKeys, maxBytes }) {
+  async decryptBytes({ armoredMessage, decryptionKeys, verificationKeys, maxBytes }) {
     const o = await pgp();
     const keys = await Promise.all(decryptionKeys.map((armoredKey) => o.readPrivateKey({ armoredKey })));
-    const { data } = await o.decrypt({ message: await o.readMessage({ armoredMessage }), decryptionKeys: keys, format: "binary", config: { ...RSA_POLICY, maxDecompressedMessageSize: maxBytes } });
-    return data as Uint8Array;
+    const verifiers = await Promise.all(verificationKeys.map((armoredKey) => o.readKey({ armoredKey })));
+    const { data, signatures } = await o.decrypt({ message: await o.readMessage({ armoredMessage }), decryptionKeys: keys, verificationKeys: verifiers.length > 0 ? verifiers : undefined, format: "binary", config: { ...RSA_POLICY, maxDecompressedMessageSize: maxBytes } });
+    return { data: data as Uint8Array, signatures: await checks(signatures ?? []) };
   },
 
   async decrypt({ armoredMessage, decryptionKeys, verificationKeys, maxBytes }) {

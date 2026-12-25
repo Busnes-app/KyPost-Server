@@ -106,10 +106,21 @@ func readableExportProof(t *testing.T, browser string, extraMB int) {
 	srv.sessions["next-session"] = Session{UserID: me.ID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), CSRFToken: "next-csrf"}
 	srv.sessMu.Unlock()
 	routes := srv.routes()
-	var end sync.Once
+	var mu sync.Mutex
+	parts := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/messages") && r.URL.Query().Get("folder") == "Work/Client" {
-			end.Do(func() { _ = srv.dropSession(ctx, token) })
+		// The first parts hold one message each, and the session ends before the fourth.
+		if strings.HasSuffix(r.URL.Path, "/messages") {
+			mu.Lock()
+			if parts++; parts < 6 {
+				q := r.URL.Query()
+				q.Set("limit", "1")
+				r.URL.RawQuery = q.Encode()
+			}
+			if parts == 4 {
+				_ = srv.dropSession(ctx, token)
+			}
+			mu.Unlock()
 		}
 		routes.ServeHTTP(w, r)
 	}))

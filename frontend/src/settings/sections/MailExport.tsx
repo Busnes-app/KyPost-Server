@@ -2,22 +2,23 @@ import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 import { useAuth } from "../../auth";
 import { credentialFields, deriveCredential } from "../../api/auth";
-import { apiURL, getJSON, getStream, postJSON, toErrorMessage } from "../../api/client";
+import { apiURL, deleteJSON, getJSON, getStream, postJSON, toErrorMessage } from "../../api/client";
 import { withSSOStepUp } from "../../api/stepup";
 import { ACCOUNT_NAME, APP_NAME } from "../../brand";
 import { PgpUnlockDialog } from "../../components/PgpUnlockDialog";
 import { EXPORT_PAGE, openExportRing, startHostedSignIn } from "../../lib/hostedKeyring";
 import { ringKeys } from "../../lib/pgpClient";
 import { loadPGPSession } from "../../lib/pgpSession";
-import { loadProgress, storeProgress, type Progress } from "../../lib/exportProgress";
+import { loadProgress, onSignOutElsewhere, storeProgress, type Progress } from "../../lib/exportProgress";
+import { exportSigners } from "../../lib/exportSigners";
 import { FILE_BYTES, opener, runReadableExport, STOP_AND_SAVE, WHY, type KeptMessage } from "../../lib/readableExport";
 import type { Kept } from "../../lib/readableMail";
 import { holdReload } from "../../lib/reloadHold";
 
-type Mailbox = { id: string; addresses: { address: string }[] };
+type Mailbox = { id: string; kind?: string; addresses: { address: string }[] };
 type Format = "readable" | "mbox" | "eml-zip";
 /** A readable copy under way or ended. */
-type Run = { messages: number; total: number; files: number; waiting: "" | "organization" | "server"; kept: Progress["kept"]; end?: string; failed?: boolean };
+type Run = { messages: number; total: number; files: number; waiting: "" | "organization" | "server"; kept: Progress["kept"]; end?: string; failed?: boolean; inMailbox?: number; folder?: string };
 /** Kept messages named on the page; the text file in each zip names all of them. */
 const SHOWN = 200;
 /** How long after its end a run keeps the page from reloading, so the browser can take the last file. */
@@ -52,7 +53,7 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [earlier, setEarlier] = useState(() => loadProgress(userId));
+  const [earlier, setEarlier] = useState<Progress | null>(null);
   const [run, setRun] = useState<Run | null>(null);
   const [kept, setKept] = useState<KeptMessage[]>([]);
   const [locked, setLocked] = useState(false);
@@ -65,6 +66,7 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
 
   // Leaving the page ends the run, and nothing readable is saved after a sign-out.
   useEffect(() => () => { running.current?.abort(); letReload.current?.(); }, []);
+  useEffect(() => onSignOutElsewhere(() => running.current?.abort()), []);
   useEffect(() => {
     if (!active) return;
     const ask = (e: BeforeUnloadEvent) => e.preventDefault();
@@ -75,21 +77,29 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
   useEffect(() => {
     let live = true;
     getJSON<{ mailboxes: Mailbox[] }>("/api/mailboxes")
-      .then(r => { if (live) { setMailboxes(r.mailboxes); setMailbox(r.mailboxes[0]?.id ?? ""); } })
+      .then(r => {
+        if (!live) return;
+        // Only its owner exports a mailbox; one shared with this person is somebody else's.
+        const mine = r.mailboxes.filter(m => m.kind !== "shared");
+        const unfinished = mine.find(m => { const p = loadProgress(userId, m.id); return p && !p.done; });
+        setMailboxes(mine);
+        setMailbox((unfinished ?? mine[0])?.id ?? "");
+      })
       .catch((e: unknown) => { if (live) { setMailboxes([]); setError(toErrorMessage(e, "Could not read your mailboxes.")); } });
     return () => { live = false; };
-  }, []);
+  }, [userId]);
 
   useEffect(() => {
     if (!mailbox) return;
     let live = true;
+    setEarlier(loadProgress(userId, mailbox));
     setFolders([]);
     setFolder("");
     getJSON<{ folders: string[] }>("/api/export/folders", { "X-KyPost-Mailbox": mailbox })
       .then(r => { if (live) setFolders(r.folders); })
       .catch((e: unknown) => { if (live) setError(toErrorMessage(e, "Could not read your folders.")); });
     return () => { live = false; };
-  }, [mailbox]);
+  }, [userId, mailbox]);
 
   function saveFile(file: Blob, name: string) {
     lastFile.current = { file, name };
@@ -122,14 +132,14 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
       setPassword("");
       const credential = ssoSession ? {} : credentialFields(await deriveCredential("", accountPassword));
       const only = from ? from.only : folder;
-      const at = from ?? { mailbox, only, folder: "", after: 0, files: 0, messages: 0, kept: {} };
-      const answer = await withSSOStepUp(headers => postJSON<{ url: string; messages: number; folders: string[]; wrappedKey?: string }>("/api/export", { mailbox: at.mailbox, folder: only, format: "messages", ...credential }, headers));
-      if (!exportURL.test(answer.url) || !Number.isSafeInteger(answer.messages) || !Array.isArray(answer.folders)) throw new Error("The server answered with an unexpected download link.");
+      const at = from ?? { mailbox, only, after: 0, files: 0, messages: 0, kept: {} };
+      const answer = await withSSOStepUp(headers => postJSON<{ url: string; messages: number; wrappedKey?: string }>("/api/export", { mailbox: at.mailbox, folder: only, format: "messages", ...credential }, headers));
+      if (!exportURL.test(answer.url) || !Number.isSafeInteger(answer.messages)) throw new Error("The server answered with an unexpected download link.");
       if (auth.exportOnly && answer.wrappedKey) {
         keys = auth.keyring ? await openExportRing(auth.keyring, answer.wrappedKey) : null;
         if (!keys) return setLocked(true);
       }
-      await read(answer.url, answer.folders, answer.messages, at, keys);
+      await read(answer.url, answer.messages, at, keys);
     } catch (e: unknown) {
       setError(toErrorMessage(e, "Export failed."));
     } finally {
@@ -137,7 +147,7 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
     }
   }
 
-  async function read(url: string, folders: string[], total: number, from: Progress, keys: string[] | null) {
+  async function read(url: string, total: number, from: Progress, keys: string[] | null) {
     const control = running.current = new AbortController();
     // The settings page reloads some minutes after its password, and any request does when the session ends.
     letReload.current?.();
@@ -147,14 +157,15 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
     setKept([]);
     setEarlier(null);
     lastFile.current = null;
-    let now: Run = { messages: from.messages, total, files: from.files, waiting: "", kept: from.kept };
+    let now: Run = { messages: from.messages, total, files: from.files, waiting: "", kept: from.kept, folder: from.only };
+    const mine = (mailboxes ?? []).flatMap(m => m.addresses.map(a => a.address));
     setRun(now);
     let shown = 0;
     try {
       const result = await runReadableExport({
-        url, folders, from, open: keys && opener(keys), fileBytes: FILE_BYTES(), get: getStream, save: saveFile, signal: control.signal,
+        url, from, open: keys && opener(keys, exportSigners(keys, mine, auth.exportOnly === true)), fileBytes: FILE_BYTES(), get: getStream, save: saveFile, signal: control.signal,
         saved: p => {
-          storeProgress(userId, p);
+          storeProgress(userId, from.mailbox, p);
           now = { ...now, files: p.files, kept: p.kept };
           setRun(now);
         },
@@ -167,17 +178,19 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
         kept: m => setKept(list => list.length < SHOWN ? [...list, m] : list),
       });
       if (control.signal.aborted && control.signal.reason !== STOP_AND_SAVE) return;
-      const stored = loadProgress(userId);
-      if (result.why === "done" && stored) storeProgress(userId, { ...stored, done: true });
+      const stored = loadProgress(userId, from.mailbox);
+      if (result.why === "done" && stored) storeProgress(userId, from.mailbox, { ...stored, done: { inMailbox: result.inMailbox } });
       else setEarlier(stored);
       setRun({
-        ...now, waiting: "", failed: result.why === "failed",
+        ...now, waiting: "", failed: result.why === "failed", inMailbox: result.why === "done" ? result.inMailbox : undefined,
         end: result.why === "done" ? "Your copy is complete."
           : result.why === "confirm" ? "Your sign-in or its confirmation ended before the copy was complete. What was read is saved. Sign in again if you are asked to, come back here and choose Continue."
           : result.why === "failed" ? `The export stopped: ${result.message}` : "Stopped. What was read is saved.",
       });
     } finally {
       window.setTimeout(release, LAST_FILE_MS);
+      // The confirmation was for this run. One that can't be ended here ends within the hour.
+      void deleteJSON(url).catch(() => {});
       void awake?.release().catch(() => {});
       if (running.current === control) running.current = null;
     }
@@ -230,15 +243,15 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
         <button type="button" className="button secondary" onClick={() => void signInForKey()}>Unlock with {ACCOUNT_NAME} Account</button>
       </>}
       {earlier?.done && !active && <div className="config-card">
-        <p>Your last readable copy is complete: {count(earlier.messages, "message")} in {count(earlier.files, "file")}.{Object.keys(earlier.kept).length > 0 && " Messages that could not be opened are listed in messages-still-encrypted.txt in each file."}</p>
-        <button type="button" className="button secondary" onClick={() => { storeProgress(userId, null); setEarlier(null); }}>OK</button>
+        <p>Your last readable copy is complete: {count(earlier.messages, "message")} in {count(earlier.files, "file")}. The {earlier.only ? "folder" : "mailbox"} held {count(earlier.done.inMailbox, "message")} when it ended.{Object.keys(earlier.kept).length > 0 && " Messages that could not be opened are listed in messages-still-encrypted.txt in each file."}</p>
+        <button type="button" className="button secondary" onClick={() => { storeProgress(userId, mailbox, null); setEarlier(null); }}>OK</button>
       </div>}
-      {earlier && !earlier.done && !active && mailboxes.some(m => m.id === earlier.mailbox) && <div className="config-card">
+      {earlier && !earlier.done && !active && <div className="config-card">
         <p>An earlier readable copy is not complete: {count(earlier.messages, "message")} in {count(earlier.files, "file")} so far. Continue goes on after them.</p>
         {!ssoSession && <p>Enter your account password below first.</p>}
         <div className="actions">
           <button type="button" className="button" disabled={busy || !ready || (!ssoSession && !password)} onClick={() => void startReadable(earlier)}>Continue</button>
-          <button type="button" className="button secondary" disabled={busy} onClick={() => { storeProgress(userId, null); setEarlier(null); }}>Forget it</button>
+          <button type="button" className="button secondary" disabled={busy} onClick={() => { storeProgress(userId, mailbox, null); setEarlier(null); }}>Forget it</button>
         </div>
       </div>}
       <fieldset className="config-card config-grid" disabled={busy}>
@@ -282,6 +295,14 @@ function ReadableRun({ run, kept, onStop, onSaveAgain }: { run: Run; kept: KeptM
         : run.waiting ? "Another export is running. This one goes on by itself when it is its turn." : "Reading and opening your mail…")
     }</p>
     <p>{count(run.messages, "message")}{run.end ? "" : ` of about ${run.total}`}, {count(run.files, "file")} saved to your browser's downloads.</p>
+    {run.inMailbox !== undefined && <>
+      <ul>
+        <li>In the {run.folder ? "folder" : "mailbox"} now: {run.inMailbox}</li>
+        <li>Written to the files: {run.messages}</li>
+        <li>Not opened: {closed}</li>
+      </ul>
+      {run.inMailbox !== run.messages && <p>The numbers differ because messages were {run.folder ? "moved to or from this folder, deleted or replaced" : "deleted or replaced"} since this copy began. Make a new copy if you need it to be exact.</p>}
+    </>}
     {run.end !== undefined && closed > 0 && <>
       <p>{closed === 1 ? "1 message could not be opened. It is" : `${closed} messages could not be opened. They are`} in the files as stored:</p>
       <ul>{reasons.map(([why, n]) => <li key={why}>{n}: {WHY[why]}</li>)}</ul>

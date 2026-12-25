@@ -83,9 +83,13 @@ func (c *Client) Export(ctx context.Context, folders []string, fn func(ExportMes
 	return nil
 }
 
-// ExportAfter is Export for one folder, from the first message with an ID above after.
+// ExportAfter is Export for one folder, or "" for the whole mailbox in the order of its IDs,
+// from the first message with an ID above after. A message keeps its ID when it is moved, so
+// going through the whole mailbox by ID neither skips nor repeats one.
 func (c *Client) ExportAfter(ctx context.Context, folder string, after int64, fn func(ExportMessage) error) error {
 	defer runtime.KeepAlive(c)
+	var missed ExportMessage
+pages:
 	for {
 		if err := c.checkAccess(ctx); err != nil {
 			return err
@@ -95,10 +99,18 @@ func (c *Client) ExportAfter(ctx context.Context, folder string, after int64, fn
 			return err
 		}
 		for _, m := range page {
+			m.Raw, err = c.store.Raw(ctx, m.Folder, m.ID)
+			gone := errors.Is(err, ErrNotFound)
+			if gone && folder == "" && (m.ID != missed.ID || m.Folder != missed.Folder) {
+				// Deleted, or moved since the page was read: look again from here.
+				missed = m
+				continue pages
+			}
 			after = m.ID
-			if m.Raw, err = c.store.Raw(ctx, folder, m.ID); errors.Is(err, ErrNotFound) {
+			if gone {
 				continue
-			} else if err != nil {
+			}
+			if err != nil {
 				return err
 			}
 			if err = fn(m); err != nil {
@@ -113,8 +125,8 @@ func (c *Client) ExportAfter(ctx context.Context, folder string, after int64, fn
 
 // exportRow is one exported message's ID, stored date and receipt envelope.
 type exportRow struct {
-	id           int64
-	at, envelope string
+	id                   int64
+	folder, at, envelope string
 }
 
 func (s *Store) exportPage(ctx context.Context, folder string, after int64) ([]ExportMessage, error) {
@@ -130,7 +142,7 @@ func (s *Store) exportPage(ctx context.Context, folder string, after int64) ([]E
 	}
 	out := []ExportMessage{}
 	for _, row := range page {
-		m := ExportMessage{ID: row.id, Folder: folder}
+		m := ExportMessage{ID: row.id, Folder: row.folder}
 		m.At, _ = time.Parse(time.RFC3339, row.at)
 		if row.envelope != "" {
 			var r Receipt
@@ -145,7 +157,11 @@ func (s *Store) exportPage(ctx context.Context, folder string, after int64) ([]E
 }
 
 func (s *Store) exportRows(ctx context.Context, folder string, after int64) ([]exportRow, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT m.id,m.at_utc,coalesce((SELECT envelope FROM receipts WHERE message_id=m.id LIMIT 1),'') FROM messages m WHERE m.folder=? AND m.raw IS NOT NULL AND m.id>? ORDER BY m.id LIMIT ?`, folder, after, exportPage)
+	where, args := "", []any{after, exportPage}
+	if folder != "" {
+		where, args = "m.folder=? AND ", append([]any{folder}, args...)
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT m.id,m.folder,m.at_utc,coalesce((SELECT envelope FROM receipts WHERE message_id=m.id LIMIT 1),'') FROM messages m WHERE `+where+`m.raw IS NOT NULL AND m.id>? ORDER BY m.id LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -153,7 +169,7 @@ func (s *Store) exportRows(ctx context.Context, folder string, after int64) ([]e
 	var out []exportRow
 	for rows.Next() {
 		var r exportRow
-		if err = rows.Scan(&r.id, &r.at, &r.envelope); err != nil {
+		if err = rows.Scan(&r.id, &r.folder, &r.at, &r.envelope); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -202,10 +218,10 @@ func WriteMboxrd(w io.Writer, m ExportMessage) error {
 	return err
 }
 
-// WriteFramed writes one message for a reader that decrypts it: a JSON line with its ID,
+// WriteFramed writes one message for a reader that decrypts it: a JSON line with its ID, folder,
 // sender, date and size, then exactly that many raw bytes.
 func WriteFramed(w io.Writer, m ExportMessage) error {
-	head, err := json.Marshal(map[string]any{"id": m.ID, "sender": m.Sender, "at": m.At.UTC().Format(time.RFC3339), "size": len(m.Raw)})
+	head, err := json.Marshal(map[string]any{"id": m.ID, "folder": m.Folder, "sender": m.Sender, "at": m.At.UTC().Format(time.RFC3339), "size": len(m.Raw)})
 	if err != nil {
 		return err
 	}

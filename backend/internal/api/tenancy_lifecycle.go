@@ -352,7 +352,7 @@ var exportOnlyRoutes = map[string]bool{
 	"POST /api/auth/oidc/step-up": true, "GET /api/auth/oidc/step-up/{id}": true, "DELETE /api/auth/oidc/step-up/{id}": true,
 	"GET /api/auth/oidc/callback": true, "GET /auth/sso/callback": true, // the first is ssoRedirectURI
 	"GET /api/mailboxes": true, "GET /api/export/folders": true, "POST /api/export": true, "GET /api/export/{token}": true,
-	"GET /api/export/{token}/messages":   true,
+	"GET /api/export/{token}/messages": true, "DELETE /api/export/{token}": true,
 	"POST /api/auth/sso/keyring-binding": true, "GET /api/contact-book": true,
 	"GET /api/contact-book/photos/{ref}": true, "GET /api/contacts/{id}/photo": true,
 }

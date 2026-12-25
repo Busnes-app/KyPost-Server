@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
@@ -92,6 +93,19 @@ func TestSharedMailboxReadsOnlySealedGrants(t *testing.T) {
 		if w := fx.call(fx.other, http.MethodPost, path, body, selectBox); w.Code != want {
 			t.Errorf("member write %s was not refused at mailbox admission: %d %s", path, w.Code, w.Body)
 		}
+	}
+	// A member reads the shared mail; only its owner takes a copy of the mailbox.
+	if w := fx.call(fx.other, http.MethodPost, "/api/export", `{"mailbox":"`+box+`","format":"messages"}`, nil); w.Code != http.StatusNotFound {
+		t.Errorf("a member may start a readable copy: %d %s", w.Code, w.Body)
+	}
+	if w := fx.call(fx.other, http.MethodGet, "/api/export/folders", "", selectBox); w.Code != http.StatusNotFound {
+		t.Errorf("a member may list the folders to export: %d %s", w.Code, w.Body)
+	}
+	if err := s.putExportGrant("member-run", exportGrant{User: fx.other.ID, Session: sessionHash("session-token-" + fx.other.ID), Mailbox: box, Format: "messages", Expires: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if w := fx.call(fx.other, http.MethodGet, "/api/export/member-run/messages", "", nil); w.Code != http.StatusNotFound {
+		t.Errorf("a member may take a part: %d %s", w.Code, w.Body)
 	}
 	set()
 	if w := fx.call(fx.other, http.MethodGet, path, "", selectBox); w.Code != http.StatusNotFound {

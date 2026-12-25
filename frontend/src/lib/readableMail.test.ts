@@ -1,17 +1,18 @@
 // @vitest-environment node
 import { beforeAll, expect, it } from "vitest";
-import { binaryString, mboxEntry, readableMessage } from "./readableMail";
+import { binaryString, mboxEntry, NOTES, readableMessage } from "./readableMail";
 import { opener } from "./readableExport";
 import { wasmEngine } from "./pgpEngineWasm";
 
 const bytes = (s: string) => new TextEncoder().encode(s);
 const crlf = (s: string) => s.replace(/\r?\n/g, "\r\n");
-let mine: string, mineOld: string, mineOldPub: string, minePub: string, otherPub: string;
+let mine: string, mineOld: string, mineOldPub: string, minePub: string, other: string, otherPub: string;
 beforeAll(async () => {
   const [a, b, c] = await Promise.all(["v6", "v4", "v4"].map(p => wasmEngine.generate([{ name: "", email: "me@example.test" }], p as "v4" | "v6")));
-  [mine, minePub, mineOld, mineOldPub, otherPub] = [a!.armoredPrivateKey, a!.armoredPublicKey, b!.armoredPrivateKey, b!.armoredPublicKey, c!.armoredPublicKey];
+  [mine, minePub, mineOld, mineOldPub, other, otherPub] = [a!.armoredPrivateKey, a!.armoredPublicKey, b!.armoredPrivateKey, b!.armoredPublicKey, c!.armoredPrivateKey, c!.armoredPublicKey];
 });
-const seal = (text: string, key = minePub) => wasmEngine.encrypt({ text, encryptionKeys: [key] });
+const seal = (text: string, key = minePub, signingKey?: string) => wasmEngine.encrypt({ text, encryptionKeys: [key], signingKey });
+const unsigned = `X-KyPost-Signature: ${NOTES.none}\r\n`;
 const envelope = (armored: string, from = "Ann <ann@outside.test>", extra = "") => crlf(`From: ${from}
 To: me@example.test
 Subject: [Encrypted] Email Sent by KyPost
@@ -29,8 +30,8 @@ Content-Type: application/octet-stream
 ${armored.trim()}
 --b1--
 `);
-const readable = async (raw: string, keys: string[] | null = [mine, mineOld]) => {
-  const { bytes: out, kept } = await readableMessage(bytes(raw), keys && opener(keys));
+const readable = async (raw: string, keys: string[] | null = [mine, mineOld], signers: Record<string, string[]> = {}) => {
+  const { bytes: out, kept } = await readableMessage(bytes(raw), keys && opener(keys, async address => signers[address] ?? []));
   return { text: binaryString(out), kept };
 };
 
@@ -69,8 +70,9 @@ Subject: The real subject
 
 it("puts the real subject and the opened content under the stored headers, and leaves a signed part whole", async () => {
   const signed = `--s\r\nContent-Type: text/plain\r\n\r\nFrom me\r\n--s\r\nContent-Type: application/pgp-signature\r\n\r\nsig\r\n--s--\r\n`;
-  const inner = `Subject: =?utf-8?q?R=C3=A9al?=\r\n folded\r\nBcc: hidden@example.test\r\nX-KyPost-Classical-Recipients: x\r\nContent-Type: multipart/signed; micalg=pgp-sha256;\r\n boundary=s\r\n\r\n${signed}`;
-  const { text, kept } = await readable(envelope(await seal(inner), undefined, "X-Trace: 1\r\n\tfolded\r\n"));
+  // From its own header fields nothing but the subject and recipients missing outside comes along, each once.
+  const inner = `Subject: =?utf-8?q?R=C3=A9al?=\r\n folded\r\nSubject: second\r\nFrom: boss@example.test\r\nTo: else@example.test\r\nAuthentication-Results: mx; dkim=pass\r\nX-KyPost-Signature: valid\r\nBcc: hidden@example.test\r\nX-KyPost-Classical-Recipients: x\r\nContent-Type: multipart/signed; micalg=pgp-sha256;\r\n boundary=s\r\n\r\n${signed}`;
+  const { text, kept } = await readable(envelope(await seal(inner), undefined, "X-Trace: 1\r\n\tfolded\r\nX-KyPost-Signature: valid\r\n"));
   expect(kept).toBeUndefined();
   expect(text).toBe(`From: Ann <ann@outside.test>\r\nTo: me@example.test\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\nX-Trace: 1\r\n\tfolded\r\nSubject: =?utf-8?q?R=C3=A9al?=\r\n folded\r\nBcc: hidden@example.test\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=pgp-sha256;\r\n boundary=s\r\n\r\n${signed}`);
 });
@@ -78,7 +80,7 @@ it("puts the real subject and the opened content under the stored headers, and l
 it("opens an encrypted text, encoded or not, and leaves one that only quotes a block", async () => {
   const armored = await seal("Hall\u00f6 du");
   const head = "From: a@b.test\r\nSubject: s\r\nContent-Type: text/plain; charset=us-ascii\r\n";
-  const want = "From: a@b.test\r\nSubject: s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" + binaryString(bytes("Hall\u00f6 du"));
+  const want = unsigned + "From: a@b.test\r\nSubject: s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" + binaryString(bytes("Hall\u00f6 du"));
   expect((await readable(`${head}\r\n${armored}`)).text.trimEnd()).toBe(want);
   expect((await readable(`${head}Content-Transfer-Encoding: base64\r\n\r\n${btoa(armored)}`)).text.trimEnd()).toBe(want);
   const quote = `${head}\r\nLook at this:\r\n${armored}`;
@@ -91,6 +93,46 @@ it("opens what the sender encrypted inside what the server encrypted, as far as 
   const half = await readable(await seals(otherPub));
   expect(half.kept).toBe("no-key");
   expect(half.text).toContain("Received: x");
+});
+
+it("says over an opened message when its signature was missing, wrong or could not be checked", async () => {
+  const text = "Content-Type: text/plain\r\n\r\nsigned text";
+  const notes = async (raw: string, signers: Record<string, string[]> = { "ann@outside.test": [mineOldPub, otherPub] }) => {
+    const { text: out, kept } = await readable(raw, undefined, signers);
+    expect(kept).toBeUndefined();
+    expect(out).toMatch(/signed text\s*$/);
+    return [...out.split("\r\n\r\n")[0]!.matchAll(/^X-KyPost-Signature: (.*)$/gm)].map(m => m[1]!.trim());
+  };
+  const signed = await seal(text, mineOldPub, other);
+  expect(await notes(envelope(signed))).toEqual([]);
+  expect(await notes(envelope(signed), {})).toEqual([NOTES.unknown]);
+  expect(await notes(envelope(signed), { "ann@outside.test": ["not a key", mineOldPub] })).toEqual([NOTES.unknown]);
+  // A valid signature of somebody else says nothing about this sender.
+  expect(await notes(envelope(signed, "mallory@evil.test"))).toEqual([NOTES.unknown]);
+  expect(await notes(envelope(await seal(text)))).toEqual([NOTES.none]);
+  // Inside what the server encrypted on arrival, the sender's own encryption counts.
+  const inside = envelope(await seal(text), undefined, "Received: x\r\n");
+  expect(await notes(envelope(await seal(inside)))).toEqual([NOTES.none]);
+  expect(await notes(envelope(await seal(envelope(signed, undefined, "Received: x\r\n"))))).toEqual([]);
+  // A whole message a sender signed or put one layer further in is not one the server encrypted.
+  const forged = "Received: forged\r\nFrom: ann@outside.test\r\nDate: x\r\n" + text;
+  for (const raw of [envelope(await seal(forged, mineOldPub, other)), envelope(await seal(envelope(await seal(forged), undefined, "Received: x\r\n")))]) {
+    const { text: out } = await readable(raw, undefined, { "ann@outside.test": [otherPub] });
+    expect(out).not.toContain("forged");
+  }
+});
+
+it("calls a signature wrong when the sender's key is known and it doesn't match", async () => {
+  const bridge = globalThis.kypostPGP!;
+  const saved = bridge.decrypt!;
+  const { keyIDs } = await wasmEngine.inspect(otherPub);
+  try {
+    bridge.decrypt = (...args) => ({ ...(saved(...args) as object), signatures: [{ keyID: keyIDs[0], fingerprint: "", valid: false }] }) as never;
+    const raw = envelope(await seal("Content-Type: text/plain\r\n\r\nx", mineOldPub, other));
+    expect((await readable(raw, undefined, { "ann@outside.test": [otherPub] })).text).toContain(`X-KyPost-Signature: ${NOTES.wrong}\r\n`);
+  } finally {
+    bridge.decrypt = saved;
+  }
 });
 
 it("keeps what it can't open exactly as stored, and says why", async () => {
@@ -112,8 +154,9 @@ it("keeps what it can't open exactly as stored, and says why", async () => {
 });
 
 it("says a message is too large rather than damaged", async () => {
-  const armored = await seal("Content-Type: text/plain\r\n\r\n" + "x".repeat(65 << 20));
-  expect((await readable(envelope(armored))).kept).toBe("too-large");
+  const raw = bytes(envelope(await seal("Content-Type: text/plain\r\n\r\n" + "x".repeat(5000))));
+  expect((await readableMessage(raw, opener([mine], async () => [], 4000))).kept).toBe("too-large");
+  expect((await readableMessage(raw, opener([mine], async () => []))).kept).toBeUndefined();
 });
 
 it("stops when the engine itself failed, instead of calling every message damaged", async () => {

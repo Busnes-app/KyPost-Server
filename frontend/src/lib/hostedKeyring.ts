@@ -1,4 +1,5 @@
 import { setContactSession } from "./contactBook";
+import { forgetProgress } from "./exportProgress";
 // Hosted mail key (App Keyring Integration design, row 7). KyIdentity hands this browser a
 // 32-byte subkey in the URL fragment; it becomes the cache key (non-extractable) that wraps the
 // OpenPGP keyring as `keyring/1` envelopes. No passphrase, no recovery file, no import.
@@ -341,7 +342,7 @@ const SIGN_OUT_WIPE = "kypost.signout-wipe";
 export const SIGN_OUT_WIPE_LIMIT_MS = 3000;
 
 /**
- * A confirmed sign-out's wipe of the cached hosted key and every sign-in
+ * A confirmed sign-out's wipe of a mail export's mark, the cached hosted key and every sign-in
  * seed (whichever tab's), waited for before the page navigates away, which
  * could cut it off, but at most SIGN_OUT_WIPE_LIMIT_MS: a stuck IndexedDB
  * must not hold the page. One that fails or is still running stays marked in
@@ -349,6 +350,7 @@ export const SIGN_OUT_WIPE_LIMIT_MS = 3000;
  * (finishSignOutWipe).
  */
 export async function wipeForSignOut(): Promise<void> {
+  forgetProgress();
   const at = String(Date.now());
   try {
     sessionStorage.setItem(SIGN_OUT_WIPE, at);

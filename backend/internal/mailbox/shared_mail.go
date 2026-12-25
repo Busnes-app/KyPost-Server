@@ -280,18 +280,22 @@ func (s *Store) exportCountShared(ctx context.Context, folders []string) (n int,
 
 func (s *Store) exportPageShared(ctx context.Context, folder string, after int64) ([]exportRow, error) {
 	var out []exportRow
+	where, args := "", []any{s.org(), s.mbx(), after, exportPage}
+	if folder != "" {
+		where, args = "m.folder = $5 AND ", append(args, folder)
+	}
 	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT m.id, m.at_utc, COALESCE((SELECT r.envelope FROM kypost_mail.receipts AS r
+		rows, err := tx.Query(ctx, `SELECT m.id, m.folder, m.at_utc, COALESCE((SELECT r.envelope FROM kypost_mail.receipts AS r
    WHERE r.org_id = $1 AND r.mailbox_id = $2 AND r.message_id = m.id LIMIT 1), '')
- FROM kypost_mail.messages AS m WHERE m.org_id = $1 AND m.mailbox_id = $2 AND m.folder = $3 AND m.body_state > 0 AND m.id > $4
- ORDER BY m.id LIMIT $5`, s.org(), s.mbx(), folder, after, exportPage)
+ FROM kypost_mail.messages AS m WHERE m.org_id = $1 AND m.mailbox_id = $2 AND `+where+`m.body_state > 0 AND m.id > $3
+ ORDER BY m.id LIMIT $4`, args...)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var r exportRow
-			if err := rows.Scan(&r.id, &r.at, &r.envelope); err != nil {
+			if err := rows.Scan(&r.id, &r.folder, &r.at, &r.envelope); err != nil {
 				return err
 			}
 			out = append(out, r)

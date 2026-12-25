@@ -1,7 +1,8 @@
 import { HttpError, toErrorMessage } from "../api/client";
 import { KeptError, mboxEntry, readableMessage, type Kept, type OpenMessage } from "./readableMail";
 import type { Progress } from "./exportProgress";
-import { pgpEngine } from "./pgpEngine";
+import type { Signers } from "./exportSigners";
+import { pgpEngine, type KeyInfo } from "./pgpEngine";
 import { zip, ZipFile } from "./zipStore";
 
 export type KeptMessage = { folder: string; at: Date; sender: string; why: Kept };
@@ -23,11 +24,22 @@ export const WHY: Record<Kept, string> = {
 };
 
 /** Opens messages with every key of the ring. A verdict about the message is a KeptError; anything else is about this page. */
-export function opener(keys: string[]): OpenMessage {
-  return async armoredMessage => {
+export function opener(keys: string[], signers: Signers, maxBytes = MAX_OPENED_BYTES): OpenMessage {
+  const infos = new Map<string, KeyInfo | null>();
+  return async (armoredMessage, sender) => {
     const engine = await pgpEngine();
+    const verificationKeys: string[] = [];
+    for (const key of await signers(sender)) {
+      // One unreadable key must not cost the message.
+      if (!infos.has(key)) infos.set(key, await engine.inspect(key).catch(() => null));
+      if (infos.get(key)) verificationKeys.push(key);
+    }
     try {
-      return await engine.decryptBytes({ armoredMessage, decryptionKeys: keys, maxBytes: MAX_OPENED_BYTES });
+      const { data: bytes, signatures } = await engine.decryptBytes({ armoredMessage, decryptionKeys: keys, verificationKeys, maxBytes });
+      const known = verificationKeys.map(k => infos.get(k)!);
+      const signature = !signatures.length ? "none" : signatures.some(s => s.valid) ? "valid"
+        : signatures.some(s => known.some(k => k.keyIDs.includes(s.keyID) || k.fingerprints.includes(s.fingerprint))) ? "wrong" : "unknown";
+      return { bytes, signature };
     } catch (e) {
       const message = e instanceof Error && e.constructor === Error ? e.message : "";
       // Without a verdict from the engine nothing is known about the message: stop, don't count it.
@@ -38,7 +50,8 @@ export function opener(keys: string[]): OpenMessage {
 }
 
 export type Stop =
-  | { why: "done" }
+  /** With what the mailbox or folder holds at the end, to compare with what was written. */
+  | { why: "done"; inMailbox: number }
   /** The session or its confirmation ended; what was read is saved. */
   | { why: "confirm" }
   | { why: "failed"; message: string }
@@ -46,7 +59,6 @@ export type Stop =
 
 export type RunOptions = {
   url: string;
-  folders: string[];
   from: Progress;
   open: OpenMessage | null;
   fileBytes: number;
@@ -64,15 +76,16 @@ export type RunOptions = {
 
 export const STOP_AND_SAVE = "stop";
 
-type Head = { id: number; sender: string; at: string; size: number; end?: undefined } | { end: true; more: boolean };
+type Head = { id: number; folder: string; sender: string; at: string; size: number; end?: undefined };
+type End = { end: true; more: boolean; messages?: number };
 
 /**
  * Takes the mailbox in parts, opens each message here and saves a zip with one mbox per folder
- * whenever fileBytes are together. Memory holds one file and one message. Whatever stops it, the
+ * whenever fileBytes are together. It goes by message number, which a move doesn't change, so
+ * nothing is skipped or taken twice. Memory holds one file and one message. Whatever stops it, the
  * complete messages read so far are saved first, so the next run goes on after them.
  */
 export async function runReadableExport(o: RunOptions): Promise<Stop> {
-  const folders = [...o.folders].sort();
   const at = { ...o.from, kept: { ...o.from.kept } };
   let files: ZipFile[] = [];
   let size = 0;
@@ -86,6 +99,7 @@ export async function runReadableExport(o: RunOptions): Promise<Stop> {
       files.push(list);
     }
     const now = new Date();
+    files.sort((a, b) => a.name < b.name ? -1 : 1);
     o.save(zip(files, now), `mail-${now.toISOString().slice(0, 10)}-${String(at.files).padStart(3, "0")}.zip`);
     files = [];
     size = 0;
@@ -99,62 +113,58 @@ export async function runReadableExport(o: RunOptions): Promise<Stop> {
 
   const cancelled = (): Stop => o.signal.reason === STOP_AND_SAVE ? stop({ why: "cancelled" }) : { why: "cancelled" };
 
-  for (const folder of folders) {
-    if (folder < at.folder) continue;
-    if (folder !== at.folder) Object.assign(at, { folder, after: 0 });
-    let broken = 0;
-    for (let more = true; more;) {
-      let response: Response;
-      const before = at.after;
+  let broken = 0;
+  for (;;) {
+    const before = at.after;
+    try {
+      const query = new URLSearchParams({ after: String(at.after), limit: String(Math.min(REQUEST_BYTES, o.fileBytes)) });
+      const response = await o.get(`${o.url}/messages?${query}`, o.signal);
+      if (response.status === 401 || response.status === 410) return stop({ why: "confirm" });
+      if (response.status === 404) throw new HttpError("The folder or mailbox is no longer there.", 404, null);
+      if (response.status === 409) {
+        const { busy } = await response.json() as { busy?: "organization" | "server" };
+        if (!busy) throw new HttpError("The export was refused. Try again later.", 409, null);
+        o.progress(at.messages, busy);
+        await wait(BUSY_WAIT_MS, o.signal);
+        continue;
+      }
+      if (!response.ok || !response.body) throw new HttpError(`request failed: ${response.status}`, response.status, null);
+      const end = await readPart(response.body, async (head, raw) => {
+        const { bytes, kept } = await readableMessage(raw, o.open);
+        o.signal.throwIfAborted();
+        const sent = new Date(head.at);
+        const name = fileName(head.folder, at.files + 1);
+        let file = files.find(f => f.name === name);
+        if (!file) files.push(file = new ZipFile(name));
+        file.add(mboxEntry(bytes, head.sender, sent));
+        size += bytes.length;
+        at.after = head.id;
+        at.messages++;
+        if (kept) {
+          at.kept[kept] = (at.kept[kept] ?? 0) + 1;
+          const m = { folder: head.folder, at: sent, sender: head.sender, why: kept };
+          left.push(m);
+          o.kept(m);
+        }
+        o.progress(at.messages, "");
+        if (size >= o.fileBytes) flush();
+      });
+      if (!end.more) return stop({ why: "done", inMailbox: end.messages ?? at.messages });
+      broken = 0;
+    } catch (e) {
+      if (o.signal.aborted) return cancelled();
+      // Another account now holds this browser's sign-in: nothing of the first one's is saved.
+      if (e instanceof HttpError && (e.body as { sessionChanged?: unknown } | null)?.sessionChanged) return { why: "failed", message: e.message };
+      // A part that was cut off goes on after its last whole message.
+      if (at.after > before) broken = 0;
+      if (!(e instanceof CutOff || e instanceof TypeError || e instanceof HttpError && e.status >= 500) || ++broken >= BROKEN_TRIES) return stop({ why: "failed", message: toErrorMessage(e, "The export stopped.") });
       try {
-        const query = new URLSearchParams({ folder, after: String(at.after), limit: String(Math.min(REQUEST_BYTES, o.fileBytes)) });
-        response = await o.get(`${o.url}/messages?${query}`, o.signal);
-        if (response.status === 401 || response.status === 410) return stop({ why: "confirm" });
-        if (response.status === 404) break; // the folder is gone since the list was made
-        if (response.status === 409) {
-          const { busy } = await response.json() as { busy?: "organization" | "server" };
-          if (!busy) throw new HttpError("The export was refused. Try again later.", 409, null);
-          o.progress(at.messages, busy);
-          await wait(BUSY_WAIT_MS, o.signal);
-          continue;
-        }
-        if (!response.ok || !response.body) throw new HttpError(`request failed: ${response.status}`, response.status, null);
-        more = await readPart(response.body, async (head, raw) => {
-          const { bytes, kept } = await readableMessage(raw, o.open);
-          o.signal.throwIfAborted();
-          const sent = new Date(head.at);
-          let file = files.find(f => f.name === fileName(folder, at.files + 1));
-          if (!file) files.push(file = new ZipFile(fileName(folder, at.files + 1)));
-          file.add(mboxEntry(bytes, head.sender, sent));
-          size += bytes.length;
-          at.after = head.id;
-          at.messages++;
-          if (kept) {
-            at.kept[kept] = (at.kept[kept] ?? 0) + 1;
-            const m = { folder, at: sent, sender: head.sender, why: kept };
-            left.push(m);
-            o.kept(m);
-          }
-          o.progress(at.messages, "");
-          if (size >= o.fileBytes) flush();
-        });
-        broken = 0;
-      } catch (e) {
-        if (o.signal.aborted) return cancelled();
-        // Another account now holds this browser's sign-in: nothing of the first one's is saved.
-        if (e instanceof HttpError && (e.body as { sessionChanged?: unknown } | null)?.sessionChanged) return { why: "failed", message: e.message };
-        // A part that was cut off goes on after its last whole message.
-        if (at.after > before) broken = 0;
-        if (!(e instanceof CutOff || e instanceof TypeError || e instanceof HttpError && e.status >= 500) || ++broken >= BROKEN_TRIES) return stop({ why: "failed", message: toErrorMessage(e, "The export stopped.") });
-        try {
-          await wait(1000 * 2 ** broken, o.signal);
-        } catch {
-          return cancelled();
-        }
+        await wait(1000 * 2 ** broken, o.signal);
+      } catch {
+        return cancelled();
       }
     }
   }
-  return stop({ why: "done" });
 }
 
 class CutOff extends Error {
@@ -163,8 +173,8 @@ class CutOff extends Error {
   }
 }
 
-/** Reads one part: a JSON line and its bytes for each message, then a last line. Resolves to whether there is more. */
-async function readPart(body: ReadableStream<Uint8Array>, each: (head: Exclude<Head, { end: true }>, raw: Uint8Array) => Promise<void>): Promise<boolean> {
+/** Reads one part: a JSON line and its bytes for each message, then the last line, which it resolves to. */
+async function readPart(body: ReadableStream<Uint8Array>, each: (head: Head, raw: Uint8Array) => Promise<void>): Promise<End> {
   const reader = body.getReader();
   let chunks: Uint8Array[] = [];
   let have = 0;
@@ -193,8 +203,8 @@ async function readPart(body: ReadableStream<Uint8Array>, each: (head: Exclude<H
   };
   try {
     for (;;) {
-      const head = JSON.parse(await line()) as Head;
-      if (head.end) return head.more;
+      const head = JSON.parse(await line()) as Head | End;
+      if (head.end) return head;
       await each(head, await take(head.size));
     }
   } finally {
