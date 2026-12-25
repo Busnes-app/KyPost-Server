@@ -254,6 +254,7 @@ func (s *Store) importVerdictsShared(ctx context.Context, id int64) ([]ImportVer
 				v.PGPEncrypted = true
 			}
 			_ = json.Unmarshal([]byte(labels), &v.Labels)
+			v.Labels = imapadapter.ShownKeywords(v.Labels)
 			out = append(out, v)
 		}
 		return rows.Err()

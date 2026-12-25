@@ -422,6 +422,9 @@ func (s *Server) purgeReceiving(ctx context.Context, scope tenancy.PurgeScope, s
 	if err == nil {
 		err = h.PurgeForwardOwners(ctx, snap.Users)
 	}
+	if err == nil {
+		err = h.ForgetCalendar(ctx, snap.Users...)
+	}
 	return errors.Join(err, h.Close())
 }
 
@@ -727,6 +730,8 @@ func (s *Server) purgeLeft(ctx context.Context, snap tenancy.PurgeSnapshot, gone
 		n, err = h.PurgeLeft(ctx, snap.Mailboxes, gone)
 		note("ingress", n, err)
 		n, err = h.ForwardOwnerRows(ctx, snap.Users)
+		note("ingress", n, err)
+		n, err = h.CalendarRows(ctx, snap.Users)
 		note("ingress", n, err)
 		for _, scope := range scopes {
 			blocks, err := mailBlockPurgeScopes(scope, snap.Users)

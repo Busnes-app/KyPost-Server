@@ -26,6 +26,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/health"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
@@ -164,6 +165,9 @@ type Poller struct {
 	contactsStores    map[string]*contacts.Store
 	rate              map[string][]time.Time
 
+	// calendarParts holds the calendar parts of arriving mail (calendar_parts.go); nil when off.
+	calendarParts  *ingress.Store
+	calendarPruned time.Time
 	// orgGate gates multi-tenant outbound queueing (out-of-office replies); nil in single mode.
 	orgGate interface {
 		Serve(ctx context.Context, org string) error
@@ -1480,6 +1484,7 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 				p.harvestAutocrypt(ctx, uc, msg, harvestSuppressed)
 			}
 			p.forwardInvitation(ctx, uc, msg)
+			msg.Keywords = imapadapter.ShownKeywords(msg.Keywords) // no rule or notification sees the store's own marks
 			if !phish && (p.orgGate == nil || !msg.PGPEncrypted) {
 				p.outOfOfficeReply(ctx, uc, msg, ownAddress)
 			}

@@ -60,6 +60,10 @@ FROM (VALUES
     ('kypost_ingress', 'forward_receipts', 'rls', 'USR(owner)'),
     ('kypost_ingress', 'forward_redirect_arrivals', 'rls', 'USR(owner)'),
     ('kypost_ingress', 'forward_redirect_grants', 'rls', 'USR(owner)'),
+    ('kypost_ingress', 'calendar_keys', 'rls', 'USR(owner)'),
+    ('kypost_ingress', 'calendar_parts', 'rls', 'USR(owner)'),
+    ('kypost_ingress', 'calendar_invitations', 'rls', 'USR(owner)'),
+    ('kypost_ingress', 'calendar_missed', 'rls', 'USR(owner)'),
 
     ('kypost_state', 'sessions', 'rls', 'USR(user_id)'),
     ('kypost_state', 'session_revocations', 'rls', 'USR(user_id)'),
