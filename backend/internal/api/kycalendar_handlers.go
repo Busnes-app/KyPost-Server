@@ -631,4 +631,6 @@ var rsvpErrors = map[string]string{
 	"bad_partstat": "KyCalendar refused that answer",
 	"conflict":     "the event changed; reload the invitation and answer again",
 	"quota":        "the calendar is full",
+	// Final: the calendar was set up for another address than the account's now.
+	"address_changed": "Your address changed after your calendar was set up. Contact support before you answer.",
 }
