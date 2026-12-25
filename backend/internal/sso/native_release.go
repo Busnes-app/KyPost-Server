@@ -112,6 +112,7 @@ type NativeRestoreReleaseRecord struct {
 	At            time.Time  `json:"at"`
 	Deactivated   []string   `json:"deactivated,omitempty"` // non-native accounts (a)
 	Demoted       []string   `json:"demoted,omitempty"`     // non-native administrators (a)
+	Resynced      bool       `json:"resynced,omitempty"`    // a run in parts: KyIdentity's statement proved its resync
 	CompletedAt   *time.Time `json:"completedAt,omitempty"`
 }
 
