@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -398,5 +400,45 @@ func TestPollerLeavesPartsTakenAtArrival(t *testing.T) {
 	extra.mailbox = "another-mailbox"
 	if forward(extra, later) != 1 {
 		t.Fatal("another mailbox's mail is lost")
+	}
+}
+
+// The invitation to a repeating event stays open for 90 days after its guest answered.
+func TestAnswerProlongsTheInvitation(t *testing.T) {
+	secrets := filepath.Join(t.TempDir(), "calendar-hash.key")
+	if err := os.WriteFile(secrets, []byte(base64.StdEncoding.EncodeToString(make([]byte, 32))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KYPOST_CALENDAR_HASH_KEY_FILE", secrets)
+	tags, err := kycalendar.LoadTags()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newPartsFixture(t)
+	if f.p.globalStore, err = state.New(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.p.globalStore.Close() })
+	now := time.Now()
+	kind := func(id, guest, method string, at time.Time) string {
+		t.Helper()
+		row := state.CalendarSend{SealedSend: state.SealedSend{MessageID: id + guest, UserID: "u", Mailbox: "u", Job: id + guest, ExpiresAt: at.Unix() + 60}, Event: tags.Event("u", "uid-1", "me@example.test", guest)}
+		if _, err := f.p.globalStore.ClaimCalendarSend(t.Context(), &row, at); err != nil {
+			t.Fatal(err)
+		}
+		kind, _, err := f.p.globalStore.CountCalendarSend(t.Context(), state.CalendarCount{MessageID: row.MessageID, UserID: "u", Event: row.Event, Method: method, Repeats: true, Ends: at.Add(24 * time.Hour)}, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return kind
+	}
+	for _, guest := range []string{"answers@guests.test", "silent@guests.test"} {
+		kind("invitation-", guest, "REQUEST", now)
+	}
+	skeleton := "BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nORGANIZER:mailto:me@example.test\r\nUID:uid-1\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	f.p.prolongInvite(t.Context(), "u", kycalendar.Arrival{From: "answers@guests.test", Method: "REPLY", Skeleton: skeleton})
+	at := now.Add(89 * 24 * time.Hour)
+	if a, b := kind("end-", "answers@guests.test", "CANCEL", at), kind("end-", "silent@guests.test", "CANCEL", at); a != state.CalendarCancel || b != state.CalendarLate {
+		t.Fatal(a, b)
 	}
 }

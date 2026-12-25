@@ -453,6 +453,26 @@ func TestCalendarSendLimits(t *testing.T) {
 	}
 }
 
+// The last tenth of the server's outside budget lets a cancellation through, not an invitation.
+func TestCalendarBudgetReserve(t *testing.T) {
+	fx := newCalendarFixture(t)
+	t.Setenv("KYPOST_CALENDAR_SENDING_KEYS_FILE", "/run/keys")
+	t.Setenv(config.ExternalCellRecipientsPerDay.Key, "10")
+	must1(fx.srv.globalStore.SpendExternalCell(t.Context(), "mail", 9, 10, 1, time.Now()))
+	for _, c := range []struct {
+		method string
+		used   int
+	}{{"REQUEST", 9}, {"CANCEL", 10}} {
+		to := strings.ToLower(c.method) + "@outside.test"
+		if status, got := fx.post(fx.body(fx.mail(c.method, to), fx.event(c.method, fx.from, to, 0))); status != 202 || got != "queued" {
+			t.Fatal(c.method, status, got)
+		}
+		if b := must1(fx.srv.globalStore.ExternalCellUsage(t.Context(), 10, 1, time.Now())); b.Used != c.used {
+			t.Error(c.method, b.Used, "want", c.used)
+		}
+	}
+}
+
 func (fx *calendarFixture) read(job string) (mailbox.OutboundJob, error) {
 	j, _, _, err := fx.box.ReadOutbound(fx.t.Context(), fx.key, job)
 	return j, err
