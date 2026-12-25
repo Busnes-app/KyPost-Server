@@ -106,8 +106,13 @@ func (px *purgeFixture) assertErasureWindow(t *testing.T, subject string, days i
 	if err := json.Unmarshal(w.Body.Bytes(), &status); w.Code != http.StatusOK || err != nil {
 		t.Fatalf("purge status: %d %s (%v)", w.Code, w.Body, err)
 	}
-	if status.DoneAt == nil || status.StorageErasureDueAt == nil || status.StorageErasureDueAt.Sub(*status.DoneAt) != time.Duration(days)*24*time.Hour || time.Since(*status.DoneAt) > time.Minute {
-		t.Fatalf("want %d days from actual purge completion, got %s", days, w.Body)
+	if status.DoneAt == nil || status.StorageErasureDueAt == nil || time.Since(*status.DoneAt) > time.Minute {
+		t.Fatalf("want a finished purge with a date, got %s", w.Body)
+	}
+	// The bucket's rule acts at the first midnight UTC after its days.
+	due, days24 := status.StorageErasureDueAt.UTC(), time.Duration(days)*24*time.Hour
+	if over := due.Sub(*status.DoneAt) - days24; over < 0 || over >= 24*time.Hour || due != due.Truncate(24*time.Hour) {
+		t.Fatalf("want the midnight UTC after %d days from the purge's end, got %s", days, w.Body)
 	}
 }
 

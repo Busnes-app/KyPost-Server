@@ -687,7 +687,8 @@ numbers to the log and changes nothing. `on` seals them in place.
   finishes what a stopped pass still owed. `off` leaves that until the next `count` or `on`.
 - **Key change:** if the account's key changes while a tick runs, that tick stops there; the next
   goes on with the new key, as mail that arrives then does.
-- **Way back:** the readable original is kept as a deleted body for 14 days. A small one, which
+- **Way back:** the readable original is kept as a deleted body, and can be brought back for
+  14 days; a day later it leaves storage. A small one, which
   lived in the database row, is written to object storage first; without object storage there is
   no way back, so `on` only counts. An attempt that fails after that leaves one more such copy,
   which goes the same way. It counts neither towards the quota nor in an export, and an

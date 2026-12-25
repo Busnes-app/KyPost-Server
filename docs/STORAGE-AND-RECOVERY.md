@@ -173,7 +173,7 @@ Only once that passes should you upgrade to a newer version, as a separate step.
 ## Hosted object retention
 
 Hosted KyPost hides objects with S3 delete markers, including startup probe objects.
-Configure the bucket to expire noncurrent versions after **35 days** and remove expired
+Configure the bucket to expire noncurrent versions, usually after **35 days**, and remove expired
 markers under the entire KyPost app prefix, including `bodies/` and `probe/`. If the rule has
 another number, set `KYPOST_S3_VERSION_DAYS` to it (1 to 365), in
 [the right order](OPERATIONS.md#how-long-the-bucket-keeps-hidden-files). The app key
@@ -191,7 +191,8 @@ when live application data is gone. The [staff purge status](API.md#api-highligh
 when that lifecycle window ends, not whether the provider has physically removed the
 versions. The provider controls when it processes eligible versions. This is
 not a deadline for separate backups or replicas. Ordinary message expunge still waits
-for the 14-day recovery window and the hourly body sweep before S3 marks the object;
+15 days, the 14-day recovery window and a day of margin, and for the hourly body sweep, at
+most 5,000 objects a pass, before S3 marks the object;
 its noncurrent-version clock starts at the marker, not at expunge. Single-tenant KyPost
 keeps bodies in its database and refuses S3 configuration, even for a versioned bucket.
 

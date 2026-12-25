@@ -45,8 +45,8 @@ var restoredTables = map[string]struct{ fenced, kept []string }{
 			"ses_pauses", "ses_pending", "ses_suppressions", "snoozes", "sorter_corrections", "sorter_predictions", "spam_report_cancel_fences", "spam_report_intents"},
 	},
 	mailbox.Kind: {
-		fenced: []string{"outbox_deliveries", "reference_generation"},
-		kept: []string{"bodies", "body_orphans", "body_tombstones", "changes", "folders", "identity", "import_verdicts", "imported", "incoming_replacements",
+		fenced: []string{"body_orphans", "body_tombstones", "outbox_deliveries", "reference_generation"},
+		kept: []string{"bodies", "changes", "folders", "identity", "import_verdicts", "imported", "incoming_replacements",
 			"labels", "message_junk_fences", "message_junk_links", "messages", "namespace", "outbox", "outbox_feedback", "outbox_independent", "receipts", "shared_reads", "usage"},
 	},
 	ingress.Kind: {

@@ -97,15 +97,15 @@ func CheckStoredCopies(t *testing.T, s *Store, objects func() int, age func(days
 	if exported != 6 {
 		t.Errorf("exported %d messages, want 6", exported)
 	}
-	if _, err := s.SweepBodies(ctx); err != nil || objects()-before != 2 {
+	if _, err := s.SweepBodies(ctx, new(1000)); err != nil || objects()-before != 2 {
 		t.Fatalf("swept early: %d left (%v)", objects()-before, err)
 	}
 	age(int(BodyRetention/(24*time.Hour)) - 1)
-	if _, err := s.SweepBodies(ctx); err != nil || objects()-before != 2 {
+	if _, err := s.SweepBodies(ctx, new(1000)); err != nil || objects()-before != 2 {
 		t.Fatalf("gone within BodyRetention: %d left (%v)", objects()-before, err)
 	}
 	age(2)
-	if _, err := s.SweepBodies(ctx); err != nil || objects() != before {
+	if _, err := s.SweepBodies(ctx, new(1000)); err != nil || objects() != before {
 		t.Fatalf("after BodyRetention: %d left (%v)", objects()-before, err)
 	}
 	if _, err := s.DeletedOriginal(ctx, sent); !errors.Is(err, ErrNotFound) {
@@ -162,7 +162,7 @@ func TestStoredCopyRetryOutlivesTheOrphanSweep(t *testing.T) {
 	if len(orphan) != 1 {
 		t.Fatalf("orphans %v, want the first attempt's", orphan)
 	}
-	if _, err := s.SweepBodies(ctx); err != nil || len(originals()) != 1 {
+	if _, err := s.SweepBodies(ctx, new(1000)); err != nil || len(originals()) != 1 {
 		t.Fatalf("first sweep: %v (%v)", originals(), err)
 	}
 	_, err = s.db.Exec("UPDATE body_orphans SET seen_at=seen_at-?", 31*86400)
@@ -174,7 +174,7 @@ func TestStoredCopyRetryOutlivesTheOrphanSweep(t *testing.T) {
 	}
 	must(t, c.ReplaceStoredCopy(ctx, "Sent", id, sum, sealed)) // between the decision and the deletion
 	must(t, f.o.Remove(ctx, s.bodyPrefix+orphan[0], 1))
-	if _, err := s.SweepBodies(ctx); err != nil {
+	if _, err := s.SweepBodies(ctx, new(1000)); err != nil {
 		t.Fatal(err)
 	}
 	if b, err := s.DeletedOriginal(ctx, id); err != nil || !bytes.Equal(b, raw) || len(originals()) != 1 {
