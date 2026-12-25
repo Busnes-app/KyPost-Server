@@ -50,7 +50,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
     composeUnlockOpen, setComposeUnlockOpen, composeSnapshotPending, restoreComposeSnapshot, settleSendAfterUnlock,
     quillEditorRef, attachmentInputRef,
     closeComposeWindow, closeComposeAnyway, trashComposeDraft, sendComposeEmail, saveComposeDraft, drive,
-    composeHolds, cancelHeldSend, dismissHeldSend
+    composeHolds, cancelHeldSend, dismissHeldSend, composeQueued, dismissComposeQueued
   } = compose;
   // On a hosted server a chip says what that person gets, not how their key was found.
   const copyLabels = composeHosted === true ? Object.fromEntries([
@@ -392,8 +392,14 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
             </footer>
           </section>
       </dialog>
-      {composeHolds.length > 0 ? (
+      {composeHolds.length > 0 || composeQueued ? (
         <div className="send-hold-stack">
+          {composeQueued ? (
+            <div className="send-hold-bar" role="status">
+              <span>{composeQueued}</span>
+              <button type="button" onClick={dismissComposeQueued}>Dismiss</button>
+            </div>
+          ) : null}
           {composeHolds.map((held) => (
             <SendHoldBar key={held.id} held={held} onCancel={() => void cancelHeldSend(held.id)} onDismiss={() => dismissHeldSend(held.id)} />
           ))}

@@ -495,6 +495,9 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 			result.Scanned = result.Applied + result.Failed
 			break
 		}
+		if _, notice := imapadapter.SentMailNotice(mailClient, ov.Keywords); notice {
+			continue // no rule sorts it on arrival either
+		}
 		in := input(ov)
 		content, read := bodies[ov.UID]
 		in.Body = content.Body

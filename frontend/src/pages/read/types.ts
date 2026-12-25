@@ -23,6 +23,8 @@ export type InboxEmail = {
   bodyMode?: "html" | "plain";
   label?: string;
   keywords?: string[];
+  /** On the server's own notice that a message wasn't sent: that message's id in Drafts. */
+  returnedDraft?: string;
   status: string;
   detail?: string;
   atUtc: string;
