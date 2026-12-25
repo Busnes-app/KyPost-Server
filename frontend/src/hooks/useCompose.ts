@@ -34,6 +34,7 @@ import {
   MAX_ATTACHMENT_BYTES,
   FILES_WARMUP,
   outboundFilesRefusal,
+  filesInText,
   type OutboundFiles,
   readFileAsAttachment,
   formatBytes,
@@ -146,6 +147,8 @@ type SendResult = { warning?: string; delayed?: boolean; queued?: boolean; messa
 /** Compose state, autosave, PGP send paths and draft saving; rendered by ComposeWindow. */
 export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }: { userId?: string; mailboxes: UserMailbox[]; outboundFiles?: OutboundFiles; hosted?: boolean }) {
   const composeFilesBlocked = outboundFiles && !outboundFiles.allowed ? FILES_WARMUP : "";
+  const filesBlockedRef = useRef("");
+  filesBlockedRef.current = composeFilesBlocked;
   // Compose stays on the mailbox it was opened in, whatever happens to the selection.
   const [composeMailbox, setComposeMailbox] = useState("");
   const [composeOpen, setComposeOpen] = useState(false);
@@ -316,6 +319,17 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
       quill.on("text-change", () => {
         setComposeHtmlBody(quill.root.innerHTML);
       });
+      // Before Quill's own listeners, which would put the picture into the text.
+      const refusePicture = (event: ClipboardEvent | DragEvent) => {
+        const blocked = filesBlockedRef.current;
+        const data = "clipboardData" in event ? event.clipboardData : (event as DragEvent).dataTransfer;
+        if (!blocked || !data || (data.files.length === 0 && filesInText(data.getData("text/html")) === 0)) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        setComposeError(blocked);
+      };
+      quill.root.addEventListener("paste", refusePicture, true);
+      quill.root.addEventListener("drop", refusePicture, true);
       quillInstanceRef.current = quill;
     }
 
@@ -1377,7 +1391,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     const stale = () => sendOwner.current !== owner || sendOwnerStale(owner);
     try {
       const recipients = [to, fieldText(composeCc), fieldText(composeBcc)].flatMap(splitAddressList);
-      const filesRefused = outboundFilesRefusal(outboundFiles, recipients, composeAttachments.length);
+      const filesRefused = outboundFilesRefusal(outboundFiles, recipients, composeAttachments.length + filesInText(body));
       if (filesRefused) throw new Error(filesRefused);
       if (composeEncrypt && composeEncryptBlocked) await pickUpNewKey();
       if (!driveChecked && !(await drive.driveRecipientsOk(body, recipients, sendAt))) return;

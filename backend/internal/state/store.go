@@ -1455,7 +1455,7 @@ func (s *Store) UpsertNotificationSubscription(sub NotificationSubscription) err
 			   sso_issuer = excluded.sso_issuer, sso_client_id = excluded.sso_client_id,
 			   sso_subject = excluded.sso_subject, sso_sid = excluded.sso_sid, sso_issued_at = excluded.sso_issued_at,
 			   session_mark = excluded.session_mark`,
-			sub.Endpoint, sealed, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq,
+			sub.Endpoint, sealed, sub.P256DH, "", sub.UpdatedAt, seq,
 			sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject, sub.SSOSID, sub.SSOIssuedAt, sub.SessionMark)
 		return err
 	})
@@ -2234,7 +2234,7 @@ func (s *Store) SetNativeDevicePush(deviceID, secretHash, transport, pushToken, 
 		}
 	}
 	res, err := s.db.Exec(
-		`UPDATE native_devices SET transport = ?, push_token = ?, p256dh = ?, auth = ?, updated_at = ? WHERE device_id = ? AND secret_hash = ?`,
+		`UPDATE native_devices SET transport = ?, push_token = ?, p256dh = ?, auth = ?, user_agent = '', updated_at = ? WHERE device_id = ? AND secret_hash = ?`,
 		transport, strings.TrimSpace(pushToken), p256dh, sealed, time.Now().UTC().Format(time.RFC3339), deviceID, secretHash)
 	if err != nil {
 		return false, err

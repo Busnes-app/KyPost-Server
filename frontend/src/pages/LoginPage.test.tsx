@@ -140,6 +140,68 @@ describe("a sign-in that a reset has ended", () => {
   });
 });
 
+// The server answers 503 while it can't read an account. That says nothing about the code or the
+// approval, so the page neither calls the code wrong nor stops asking for the approval.
+describe("a fault at the second factor", () => {
+  const challenge = (methods: string[]) =>
+    jsonResponse(200, { mfaRequired: true, challengeId: "c1", methods, finishSecret: "s", matchDigits: "42" });
+  const fault = () => jsonResponse(503, { code: "unavailable", error: "temporarily unavailable" });
+  // Each path gives its answers in turn, and its last one from then on.
+  const flaky = (methods: string[], paths: Record<string, Response[]>) => {
+    stubFetch(challenge(methods));
+    const rest = globalThis.fetch;
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (!(url in paths)) return rest(input, init);
+      calls.push(url);
+      const left = paths[url];
+      return Promise.resolve(left.length > 1 ? left.shift()! : left[0]);
+    }));
+    return calls;
+  };
+  const poll = "/api/auth/mfa/push/poll";
+  const finish = "/api/auth/mfa/push/finish";
+  const signIn = async (onAuthChanged: () => Promise<void> | void) => {
+    render(
+      <MemoryRouter initialEntries={["/login"]}>
+        <LoginPage auth={auth} onAuthChanged={onAuthChanged} />
+      </MemoryRouter>
+    );
+    await submit(userEvent.setup());
+  };
+
+  it("asks again after a fault at the approval's last step", async () => {
+    const approved = jsonResponse(200, { status: "approved" });
+    const calls = flaky(["push"], { [poll]: [fault(), approved], [finish]: [fault(), jsonResponse(200, { ok: true })] });
+    let read = 0;
+    await signIn(() => (read++ === 0 ? Promise.reject(new Error("offline")) : undefined));
+    await screen.findByText(/Tap this number/);
+    await waitFor(() => expect(read).toBe(2), { timeout: 9000 });
+    // The approval is redeemed once; only the page's own reading of the account is repeated.
+    expect(calls).toEqual([poll, poll, finish, poll, finish]);
+    await waitFor(() => expect(screen.queryByText(/Tap this number/)).toBeNull());
+  }, 12_000);
+
+  it("ends when the approval is refused for good", async () => {
+    flaky(["push"], { [poll]: [jsonResponse(200, { status: "approved" })], [finish]: [plainTextResponse(401, "invalid or expired challenge\n")] });
+    await signIn(() => {});
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("This sign-in could not be finished. Sign in again."), { timeout: 4000 });
+    expect(screen.getByLabelText("Password")).toBeTruthy();
+  });
+
+  it("does not call the code wrong", async () => {
+    flaky(["totp"], { "/api/auth/mfa/totp": [fault(), plainTextResponse(401, "invalid code\n")] });
+    await signIn(() => {});
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText("Authentication code"), "123456");
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Your code could not be checked just now. Try again shortly."));
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Invalid authentication code."));
+  });
+});
+
 describe("login failure surfaces the server's own message", () => {
   it("shows the pow expiry message instead of the generic credentials message", async () => {
     stubFetch(plainTextResponse(401, "security check expired, please try again"));
