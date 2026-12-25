@@ -2,7 +2,7 @@ import { HttpError, toErrorMessage } from "../api/client";
 import { KeptError, mboxEntry, readableMessage, type Kept, type OpenMessage } from "./readableMail";
 import type { Progress } from "./exportProgress";
 import type { Signers } from "./exportSigners";
-import { pgpEngine, type KeyInfo } from "./pgpEngine";
+import { NoMessageKeyError, pgpEngine, type KeyInfo } from "./pgpEngine";
 import { zip, ZipFile } from "./zipStore";
 
 export type KeptMessage = { folder: string; at: Date; sender: string; why: Kept };
@@ -41,10 +41,11 @@ export function opener(keys: string[], signers: Signers, maxBytes = MAX_OPENED_B
         : signatures.some(s => known.some(k => k.keyIDs.includes(s.keyID) || k.fingerprints.includes(s.fingerprint))) ? "wrong" : "unknown";
       return { bytes, signature };
     } catch (e) {
+      if (e instanceof NoMessageKeyError) throw new KeptError("no-key");
       const message = e instanceof Error && e.constructor === Error ? e.message : "";
       // Without a verdict from the engine nothing is known about the message: stop, don't count it.
       if (!message || /already exited/.test(message)) throw e;
-      throw new KeptError(/incorrect key/.test(message) ? "no-key" : /exceeds|too large/.test(message) ? "too-large" : "damaged");
+      throw new KeptError(/exceeds|too large/.test(message) ? "too-large" : "damaged");
     }
   };
 }
