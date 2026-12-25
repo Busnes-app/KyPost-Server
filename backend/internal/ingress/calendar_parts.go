@@ -46,7 +46,7 @@ const (
 	maxCalendarParts      = 200
 	maxCalendarBytes      = 8 << 20
 	// maxCalendarTotal keeps waiting parts of all people from using up the room for mail.
-	maxCalendarTotal = 64 << 20
+	maxCalendarTotal = 256 << 20
 	// maxCalendarOrg keeps one organisation from using up the room for the others' parts.
 	maxCalendarOrg         = 16 << 20
 	maxCalendarPerSender   = 10
