@@ -1489,7 +1489,7 @@
       "code": "unreadable"
     }
   ],
-  "mails": [
+  "arrived_mails": [
     {
       "name": "Outlook: one signature that leaves out To and Reply-To; the calendar part directly in multipart/alternative",
       "calendar_of": "answer in the form Outlook writes, with METHOD after the time zone",

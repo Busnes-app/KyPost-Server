@@ -84,7 +84,7 @@ type sealedV2 struct {
 		}
 		Marks bool
 	}
-	Mails []struct {
+	ArrivedMails []struct {
 		Name       string
 		CalendarOf string `json:"calendar_of"`
 		Signatures []struct {
@@ -93,7 +93,7 @@ type sealedV2 struct {
 		}
 		Proof string
 		Lines []string
-	}
+	} `json:"arrived_mails"`
 	Skeletons []struct {
 		Name     string
 		Parts    []struct{ Lines []string }
@@ -278,7 +278,7 @@ func TestSealedV2Examples(t *testing.T) {
 	if !found {
 		t.Error("no skeleton for the hand-over")
 	}
-	for _, m := range ex.Mails {
+	for _, m := range ex.ArrivedMails {
 		msg, err := mail.ReadMessage(strings.NewReader(crlf(m.Lines)))
 		if err != nil {
 			t.Fatal(err)

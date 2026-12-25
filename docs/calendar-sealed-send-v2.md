@@ -502,7 +502,7 @@ keys in it are test keys.
 | `classes` | Each class against each finding in 3a |
 | `answers`, `inbound_answers`, `states` | Every row of 3b, 4b and 7 |
 | `skeletons` | Mail parts and the exact skeleton cut from them |
-| `mails` | Two whole mails as Outlook and Gmail build them: the calendar part is that of the skeleton named in `calendar_of`; `signatures` in their order, for a test that signs with keys of its own |
+| `arrived_mails` | Two whole mails as Outlook and Gmail build them: the calendar part is that of the skeleton named in `calendar_of`; `signatures` in their order, for a test that signs with keys of its own |
 | `invitations` | Which arrived ones are recorded (4.6) |
 | `arrived_answers` | What becomes of an arrived answer (8). `event` is the stored one; `unchanged`: the version is known, and time, repeats and place are the same since |
 | `cancellations` | Which arrived ones mark the event (8). `held` is the newest message that counted |
