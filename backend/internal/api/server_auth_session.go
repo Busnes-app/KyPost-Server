@@ -1300,6 +1300,9 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "user unavailable", http.StatusInternalServerError)
 		return
 	}
+	if s.refuseWhileHeld(w, u.SSOSub != "") {
+		return
+	}
 
 	// Verify the CURRENT credential.
 	//
