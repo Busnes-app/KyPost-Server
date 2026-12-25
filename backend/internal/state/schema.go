@@ -527,6 +527,16 @@ func openSQLiteDB(path, existingSource string) (*sql.DB, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	// Asked first: an UPDATE takes the write lock even when it changes nothing.
+	var kept bool
+	err = db.QueryRow(`SELECT EXISTS(SELECT 1 FROM native_devices WHERE user_agent <> '') OR EXISTS(SELECT 1 FROM notifications WHERE user_agent <> '')`).Scan(&kept)
+	if err == nil && kept {
+		_, err = db.Exec(purgeUserAgents)
+	}
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("empty stored user agents: %w", err)
+	}
 	return db, nil
 }
 

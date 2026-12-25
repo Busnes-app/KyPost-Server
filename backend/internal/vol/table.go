@@ -236,6 +236,18 @@ func (t *Table) write(ctx context.Context, path string, body []byte, rev, limit 
 	if current != 0 && own != heldOwner.String {
 		return 0, errOwner
 	}
+	// ownerFor was asked before the wait for this transaction, and the mailbox may have passed
+	// on meanwhile. A new document must not get its former owner.
+	if box, _, ok := strings.Cut(strings.TrimPrefix(path, "mailboxes/"), "/"); rev == 0 && ok && strings.HasPrefix(path, "mailboxes/") {
+		var holder string
+		err = tx.QueryRowContext(ctx, `SELECT owner FROM documents WHERE root = ? AND path = ?`, t.root, "mailboxes/"+box+"/native-mailbox.json").Scan(&holder)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+		if err == nil && holder != own {
+			return 0, ErrStale
+		}
+	}
 	if limit > 0 && current == 0 {
 		used, err := t.directoryBytes(ctx, tx, filepath.ToSlash(filepath.Dir(path)))
 		if err != nil {
@@ -432,6 +444,67 @@ func (t *Table) Remove(ctx context.Context, path string, rev int64) error {
 		err = ErrStale
 	}
 	return err
+}
+
+// changeOwner reseals the documents, as their owner is bound into each ciphertext, and so is
+// the org: one of another org doesn't open. The former owner's account may be gone. It keeps
+// the exclusive schema writer (no owner scope): both owners' writers wait. check only reads.
+func (t *Table) changeOwner(ctx context.Context, prefix, to string, check bool) error {
+	if err := CheckPath(prefix); err != nil {
+		return err
+	}
+	org, err := t.orgFor(ctx, to)
+	if err != nil {
+		return err
+	}
+	tx, err := t.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: check})
+	if err != nil {
+		return err
+	}
+	// Rollback is cleanup on early return; after Commit it reports ErrTxDone.
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `SELECT path, owner, body FROM documents WHERE root = ? AND path > ? AND path < ? AND owner <> ? ORDER BY path`,
+		t.root, prefix+"/", prefix+"0", to)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type document struct {
+		path, owner string
+		body        []byte
+	}
+	var held []document
+	for rows.Next() {
+		var d document
+		if err := rows.Scan(&d.path, &d.owner, &d.body); err != nil {
+			return err
+		}
+		held = append(held, d)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	next, now := t.expressions()
+	for _, d := range held {
+		key, err := t.dataKey(ctx, tx, org, false)
+		if err != nil {
+			return err
+		}
+		body, err := openDocument(d.body, key, t.binding(d.path, d.owner, org))
+		if err != nil {
+			return err
+		}
+		if check {
+			continue
+		}
+		if body, err = sealDocument(body, key, t.binding(d.path, to, org)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE documents SET owner = ?, body = ?, revision = `+next+`, updated_at = `+now+` WHERE root = ? AND path = ?`, to, body, t.root, d.path); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // List matches paths strictly under prefix + "/" by range, so no LIKE wildcard in a path

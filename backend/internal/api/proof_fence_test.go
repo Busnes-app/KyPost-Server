@@ -344,8 +344,8 @@ func TestPasswordSignInDuringARevocation(t *testing.T) {
 					t.Fatalf("login: %d %s", rec.Code, rec.Body)
 				}
 				// A revocation also deletes the challenge; this one was already being finished.
-				kept, ok := s.mfaChallenges.Get(ch.ChallengeID)
-				if !ok {
+				kept, err := s.mfaChallenges.Get(ch.ChallengeID)
+				if err != nil {
 					t.Fatal("no challenge")
 				}
 				meanwhile()

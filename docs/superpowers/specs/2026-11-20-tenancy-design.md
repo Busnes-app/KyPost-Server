@@ -138,9 +138,9 @@ KyPost is in every one.
      org. Both are KyIdentity's. KyPost sees neither.
   3. Delete everything and shared data: shared content passes to the longest-standing
      admin, then an editor, then any member. A person's messages in shared rooms become
-     tombstones, and nothing other members wrote is deleted. KyPost holds no shared content
-     between members (each mailbox has one owner), so its Delete everything paths are
-     unchanged.
+     tombstones, and nothing other members wrote is deleted. In KyPost this is a shared
+     mailbox: it passes to a member before anything of the erased owner is deleted
+     ([rule](2026-11-29-shared-mailbox-fanout-design.md#when-the-owners-access-ends)).
   4. No automatic version pruning at launch. KyPost keeps no versions.
   5. Object storage is multi-tenant only, with no volume fallback: a hosted install refuses
      to start without it (MH "Object storage for message bodies", MH11). Single-tenant

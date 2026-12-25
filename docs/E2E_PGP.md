@@ -460,7 +460,9 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   and the backlog is re-granted. Current members can list and fetch only the ciphertext
   the seal recorded for them; removal stops server access on the next request but does not
   revoke copies they already have. Earlier mail, keyless copies and sender-encrypted mail
-  left unchanged by the seal have no grant. Still to come: the client-side backlog grant
+  left unchanged by the seal have no grant. When the owner is deleted or erased, the mailbox passes
+  to a member; the former owner is a member from then on, and mail encrypted to them alone
+  stays in place, unreadable for the others. Still to come: the client-side backlog grant
   and "re-encrypt for current members", and the backlog sweep fanning out
   ([design](superpowers/specs/2026-11-29-shared-mailbox-fanout-design.md)).
 - **Too large to encrypt.** OpenPGP armor grows a message by about a third, so a
@@ -1434,9 +1436,11 @@ Self-hosted servers have no such rule.
   The separator between the parts is visible, so only the random ones our apps write pass.
 - **Kept copies:** Sent and Drafts copies must pass `SealedMail` too, also a draft saved by
   itself.
-- **The only exception:** automatic replies, which this server writes itself
-  (`mailbox.OutboundJob.ServerWritten`). They are encrypted when they arrive, not before. The
-  owner accepted this for launch, and the website says so. No request field makes a message one.
+- **Automatic replies**, which this server writes itself (`mailbox.OutboundJob.ServerWritten`), are
+  not checked when they are queued, but before each attempt like any other mail. Their writer
+  encrypts them to people on the same server before they are stored, or sends none
+  ([OUT_OF_OFFICE.md](OUT_OF_OFFICE.md#where-it-runs)). One that the check refuses ends without a
+  notice, since nobody wrote it. No request field makes a message an automatic reply.
 - **Calendar mail is no exception:** an invitation, change, cancellation or answer is
   readable, so it goes by mail only to people on other servers. KyCalendar gets `409 encryption_required` and nothing is sent.
 - **Mail that waits is checked again** before every attempt to deliver it (`NativeOutbound.Sealed`,

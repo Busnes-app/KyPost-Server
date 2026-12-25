@@ -3,6 +3,7 @@ package sso
 import (
 	"context"
 	"fmt"
+	"strings"
 )
 
 // KeyAddressState is what the ledger states about an address for finding its key. These
@@ -14,7 +15,8 @@ const (
 	KeyAddressUnknown KeyAddressState = iota
 	// KeyAddressOff: disabled or reserved, so it takes no mail.
 	KeyAddressOff
-	// KeyAddressHeld: active, on a working mailbox of an active account.
+	// KeyAddressHeld: active, on a working mailbox of an active account, or on a shared one
+	// that is kept for its members without its owner (mailbox_handover.go).
 	KeyAddressHeld
 )
 
@@ -28,19 +30,23 @@ type KeyAddress struct {
 	User    string
 }
 
-// keyAddressQuery is one statement for every address, held or not, so that neither the
-// reads nor their number tell anything about it. ?1 is the address, ?2 the same without
-// its plus tag; see NativeAddressFor for the order. It returns exactly one row.
+// keyAddressQuery and keyAccountQuery are the same two statements for every address, held or
+// not, so that neither the reads nor their number tell anything about it. Each returns exactly
+// one row. ?1 is the address, ?2 the same without its plus tag; see NativeAddressFor for the
+// order. The account is the one that owns the mailbox now, not its founder.
 const keyAddressQuery = `SELECT a.address, a.state, a.mailbox,
   (SELECT h.mailbox FROM address_history h WHERE h.address = a.address ORDER BY h.generation DESC LIMIT 1),
-  m.kind, m.state, m.source, c.desired_active, c.primary_mailbox, p.kind
+  m.kind, m.state, m.source, m.issuer, m.subject
 FROM (SELECT 1) one
 LEFT JOIN addresses a ON a.address = CASE WHEN EXISTS (SELECT 1 FROM addresses WHERE address = ?1) THEN ?1 ELSE ?2 END
-LEFT JOIN mailboxes m ON m.id = a.mailbox
-LEFT JOIN accounts c ON c.issuer = m.issuer AND c.subject = m.subject
+LEFT JOIN mailboxes m ON m.id = a.mailbox`
+
+const keyAccountQuery = `SELECT c.desired_active, c.primary_mailbox, p.kind
+FROM (SELECT 1) one
+LEFT JOIN accounts c ON c.issuer = ?1 AND c.subject = ?2
 LEFT JOIN mailboxes p ON p.id = c.primary_mailbox AND p.issuer = c.issuer AND p.subject = c.subject`
 
-// NativeKeyAddress reads address (bare, lower case) in one statement, so no change to the
+// NativeKeyAddress reads address (bare, lower case) in one snapshot, so no change to the
 // ledger can fall between its parts.
 func (s *LifecycleStore) NativeKeyAddress(ctx context.Context, address string) (x KeyAddress, err error) {
 	b, err := storeAuthority{s}.backend(ctx, false)
@@ -66,7 +72,23 @@ func (t *sqliteTx) keyAddress(address string) (KeyAddress, error) {
 	if err != nil {
 		return KeyAddress{}, err
 	}
-	if !ok || len(row) != 10 {
+	if !ok || len(row) != 9 {
+		return KeyAddress{}, ErrNativeProvisioning
+	}
+	rows, err := handovers(t.meta["meta"])
+	if err != nil {
+		return KeyAddress{}, err
+	}
+	box, _ := row[2].(string)
+	issuer, subject := row[7], row[8]
+	if key, ok := rows.handed[box]; ok {
+		issuer, subject, _ = strings.Cut(key, "\x00")
+	}
+	account, ok, err := t.row(keyAccountQuery, issuer, subject)
+	if err != nil {
+		return KeyAddress{}, err
+	}
+	if !ok || len(account) != 3 {
 		return KeyAddress{}, ErrNativeProvisioning
 	}
 	if row[0] == nil {
@@ -94,15 +116,15 @@ func (t *sqliteTx) keyAddress(address string) (KeyAddress, error) {
 		return hole("another mailbox in its history")
 	case row[4] == nil:
 		return hole("no such mailbox")
-	case row[7] == nil:
+	case account[0] == nil:
 		return hole("no account behind it")
-	case row[9] != "primary" || row[4] != "extra" && (row[4] != "primary" || row[8] != row[2]):
+	case account[2] != "primary" || row[4] != "extra" && (row[4] != "primary" || account[1] != row[2]):
 		return hole("an account with another mailbox")
-	case row[5] != "active" || !d.bool(row[7]):
+	case row[5] != "active" || !d.bool(account[0]) && rows.kept[box] == "":
 		return hole("a mailbox or account that is switched off")
 	case row[6] == "":
 		return hole("no storage yet")
 	}
-	x.State, x.Mailbox, x.User = KeyAddressHeld, mailbox, d.str(row[8])
+	x.State, x.Mailbox, x.User = KeyAddressHeld, mailbox, d.str(account[1])
 	return x, d.err
 }

@@ -88,6 +88,7 @@ func nativePostJSON(srv *Server, path, ip string, body any) *httptest.ResponseRe
 	b, _ := json.Marshal(body)
 	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "Krotri/1.0 (Android 16; Pixel 9)")
 	if ip != "" {
 		req.RemoteAddr = ip
 	}
@@ -284,6 +285,9 @@ func TestNativeStartAndExchangeFullFlow(t *testing.T) {
 	dev, ok, err := uStore.GetNativeDevice(ex.DeviceID)
 	if err != nil || !ok {
 		t.Fatalf("GetNativeDeviceStrict: ok=%v err=%v", ok, err)
+	}
+	if dev.UserAgent != "" {
+		t.Fatalf("the phone's User-Agent is kept: %q", dev.UserAgent)
 	}
 	if dev.SSOIssuer != idp.URL() || dev.SSOClientID != idp.ClientID || dev.SSOSubject != "alice" || dev.SSOSID != "sid-alice-1" {
 		t.Fatalf("unexpected native device SSO fields: %+v", dev)

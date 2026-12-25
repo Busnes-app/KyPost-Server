@@ -323,6 +323,7 @@ func (s *Server) recoverySteps(issuer, subject string) sso.NativeRecoveryRepairS
 			}
 			return s.applyDirectoryUserContext(ctx, issuer, u, keep)
 		},
+		Deleted: func() error { return s.markDirectoryDeleted(issuer, subject) },
 		End: func(ctx context.Context) error {
 			u, found, err := account()
 			if err != nil || !found {
