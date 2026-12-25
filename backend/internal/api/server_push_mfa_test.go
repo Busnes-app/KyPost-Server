@@ -147,7 +147,7 @@ func methodsContain(methods []string, want string) bool {
 // live challenge — the real client reads it off the human reading the screen.
 func respondPush(srv *Server, challengeID, deviceID, deviceSecret string, approve bool) *httptest.ResponseRecorder {
 	matchDigits := ""
-	if ch, ok := srv.mfaChallenges.Get(challengeID); ok {
+	if ch, err := srv.mfaChallenges.Get(challengeID); err == nil {
 		matchDigits = ch.MatchDigits
 	}
 	return respondPushWithDigits(srv, challengeID, deviceID, deviceSecret, approve, matchDigits)
@@ -362,8 +362,8 @@ func TestSecondLoginWithinWindowPushesAgainAndSupersedesTheFirst(t *testing.T) {
 	if !methodsContain(methods, "push") {
 		t.Fatalf("methods = %v, want push offered on first login", methods)
 	}
-	if status, ok := srv.mfaChallenges.PushStatus(first); !ok || status != mfa.PushPending {
-		t.Fatalf("first challenge: status=%q ok=%v, want pending and live", status, ok)
+	if status, err := srv.mfaChallenges.PushStatus(first); err != nil || status != mfa.PushPending {
+		t.Fatalf("first challenge: status=%q err=%v, want pending and live", status, err)
 	}
 
 	// The whole point: a second attempt moments later still gets a push of its
@@ -380,11 +380,11 @@ func TestSecondLoginWithinWindowPushesAgainAndSupersedesTheFirst(t *testing.T) {
 		t.Fatalf("recorded pushes = %v, want 2 (one per attempt)", got)
 	}
 
-	if _, ok := srv.mfaChallenges.PushStatus(first); ok {
+	if _, err := srv.mfaChallenges.PushStatus(first); err == nil {
 		t.Fatal("the unanswered first challenge must be superseded once a newer one is pushed")
 	}
-	if status, ok := srv.mfaChallenges.PushStatus(second); !ok || status != mfa.PushPending {
-		t.Fatalf("second challenge: status=%q ok=%v, want pending and live", status, ok)
+	if status, err := srv.mfaChallenges.PushStatus(second); err != nil || status != mfa.PushPending {
+		t.Fatalf("second challenge: status=%q err=%v, want pending and live", status, err)
 	}
 }
 
