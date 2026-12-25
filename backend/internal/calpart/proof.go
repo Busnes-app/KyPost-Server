@@ -2,7 +2,8 @@ package calpart
 
 import (
 	"bytes"
-	"net/mail"
+	"context"
+	"io"
 	"regexp"
 	"slices"
 	"strings"
@@ -19,14 +20,21 @@ const (
 	Provider     Proof = "provider"      // only the provider of the From domain signed
 )
 
-// maxSignatures is how many DKIM signatures of one mail are checked, the From domain's first.
-const maxSignatures = 10
+const (
+	// maxSignatures is how many DKIM signatures of one mail are checked, the From domain's first.
+	maxSignatures = 10
+	// A mail beyond one of these is no mail that a calendar program writes. Checking it would cost
+	// far more than its size.
+	maxSignature  = 8 << 10  // one DKIM-Signature field
+	maxKeyRecord  = 4 << 10  // one DNS record
+	maxEmptyLines = 64 << 10 // line ends in a row, which the verifier keeps in memory
+)
 
 // CheckSender returns the mail's bare From address in small letters and who vouched for it, or ""
-// and "" when nobody did. lookup reads DNS TXT records and has to end by itself in time.
-func CheckSender(raw []byte, lookup func(string) ([]string, error)) (from string, proof Proof) {
-	fields, body, ok := splitMail(raw)
-	if !ok {
+// and "" when nobody did. lookup reads DNS TXT records and has to end with ctx.
+func CheckSender(ctx context.Context, raw []byte, lookup func(string) ([]string, error)) (from string, proof Proof) {
+	fields, body, code := splitMail(ctx, raw)
+	if code != None {
 		return "", ""
 	}
 	count := map[string]int{}
@@ -38,19 +46,21 @@ func CheckSender(raw []byte, lookup func(string) ([]string, error)) (from string
 	if count["from"] != 1 || count["content-type"] != 1 || count["mime-version"] > 1 || count["content-transfer-encoding"] > 1 {
 		return "", ""
 	}
-	list, err := mail.ParseAddressList(value["from"])
-	if err != nil || len(list) != 1 || !BareAddress(list[0].Address) {
+	if from = oneSender(value["from"]); from == "" {
 		return "", ""
 	}
-	from = lowerASCII(list[0].Address)
 	local, domain, _ := strings.Cut(from, "@")
-	found, err := dkim.VerifyWithOptions(bytes.NewReader(limitSignatures(fields, body, raw, domain)),
-		&dkim.VerifyOptions{LookupTXT: lookup, MaxVerifications: maxSignatures})
-	if err != nil {
+	records := func(name string) ([]string, error) {
+		all, err := lookup(name)
+		return slices.DeleteFunc(all, func(r string) bool { return len(r) > maxKeyRecord }), err
+	}
+	whole := &untilStopped{ctx: ctx, r: limitSignatures(fields, body, domain)}
+	found, err := dkim.VerifyWithOptions(whole, &dkim.VerifyOptions{LookupTXT: records, MaxVerifications: maxSignatures})
+	if err != nil || whole.stopped() { // a signature may fit what was read before the stop
 		return "", ""
 	}
 	for _, v := range found {
-		if v.Err != nil || !agentIs(v.Identifier, local) {
+		if v.Err != nil || !agentIs(v.Identifier, local, v.Domain) {
 			continue
 		}
 		covers := func(name string) bool {
@@ -75,10 +85,91 @@ func CheckSender(raw []byte, lookup func(string) ([]string, error)) (from string
 	return from, proof
 }
 
-// agentIs reports whether a signature's i= names nobody, or the sender.
-func agentIs(identifier, local string) bool {
-	agent, _, ok := strings.Cut(identifier, "@")
-	return ok && (agent == "" || lowerASCII(agent) == local)
+// agentIs reports whether a signature's i= names nobody, or the sender, at exactly the domain that
+// signed: somebody below it may have a key there without speaking for it.
+func agentIs(identifier, local, domain string) bool {
+	agent, at, ok := strings.Cut(lowerASCII(identifier), "@")
+	return ok && at == lowerASCII(domain) && (agent == "" || agent == local)
+}
+
+// oneSender is the one bare address of a From value, in small letters, or "". The name beside it
+// isn't decoded: it proves nothing and may be in any character set. A list, a group or an empty entry
+// is refused, not read around.
+func oneSender(value string) string {
+	var plain strings.Builder // outside of the brackets, quotes and comments
+	address, depth, quoted, closed := "", 0, false, false
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if (quoted || depth > 0) && c == '\\' {
+			i++ // and what it escapes
+			continue
+		}
+		switch {
+		case c < ' ' && c != '\t' || c == 0x7f:
+			return ""
+		case quoted:
+			quoted = c != '"'
+		case c == '(':
+			depth++
+			plain.WriteByte(' ')
+		case depth > 0:
+			if c == ')' {
+				depth--
+			}
+		case closed && c != ' ' && c != '\t':
+			return ""
+		case c == '"':
+			quoted = true
+		case c == '<':
+			end := strings.IndexByte(value[i:], '>')
+			if end < 0 {
+				return ""
+			}
+			address, closed = strings.Trim(value[i+1:i+end], " \t"), true
+			i += end
+		case strings.IndexByte(",;:>)", c) >= 0:
+			return ""
+		default:
+			plain.WriteByte(c)
+		}
+	}
+	if !closed {
+		address = strings.Trim(plain.String(), " \t")
+	}
+	if quoted || depth > 0 || !closed && strings.Contains(value, `"`) || !BareAddress(address) {
+		return ""
+	}
+	return lowerASCII(address)
+}
+
+// untilStopped reads r until ctx ends or a run of empty lines gets too long. Then it ends early,
+// without an error, on which the verifier would leave its goroutines behind. The caller has to ask
+// stopped before it believes any signature.
+type untilStopped struct {
+	ctx   context.Context
+	r     io.Reader
+	empty int
+}
+
+func (u *untilStopped) stopped() bool { return u.ctx.Err() != nil || u.empty > maxEmptyLines }
+
+func (u *untilStopped) Read(p []byte) (int, error) {
+	if u.stopped() {
+		return 0, io.EOF
+	}
+	n, err := u.r.Read(p)
+	for _, c := range p[:n] {
+		switch c {
+		case '\r', '\n':
+			u.empty++
+		case ' ', '\t':
+		default:
+			if u.empty <= maxEmptyLines {
+				u.empty = 0
+			}
+		}
+	}
+	return n, err
 }
 
 var (
@@ -100,9 +191,15 @@ type field struct {
 	raw         []byte
 }
 
+// Bounds of a mail's own header.
+const (
+	maxHeader = 256 << 10
+	maxFields = 1000
+)
+
 // splitMail splits a mail into its header fields, named as the DKIM verifier reads them, and the rest
-// from the empty line on.
-func splitMail(raw []byte) (fields []field, body []byte, ok bool) {
+// from the empty line on. Both are slices of raw.
+func splitMail(ctx context.Context, raw []byte) (fields []field, body []byte, code Code) {
 	rest := raw
 	var start int // where the last field starts in raw
 	var value strings.Builder
@@ -114,26 +211,37 @@ func splitMail(raw []byte) (fields []field, body []byte, ok bool) {
 		}
 	}
 	for {
-		line, after, found := bytes.Cut(rest, []byte("\n"))
-		if !found {
-			return nil, nil, false
-		}
 		at := len(raw) - len(rest)
-		text := bytes.TrimSuffix(line, []byte("\r"))
-		rest = after
+		n := bytes.IndexByte(rest[:min(len(rest), maxHeader+2-at)], '\n')
+		switch {
+		case ctx.Err() != nil:
+			return nil, nil, Busy
+		case n < 0 && len(raw) > maxHeader+2:
+			return nil, nil, TooLarge
+		case n < 0:
+			return nil, nil, None // it has no end
+		}
+		text := bytes.TrimSuffix(rest[:n], []byte("\r"))
+		rest = rest[n+1:]
 		if len(text) == 0 {
 			finish(at)
-			return fields, rest, true
+			return fields, rest, None
 		}
 		if text[0] == ' ' || text[0] == '\t' {
 			if len(fields) == 0 {
-				return nil, nil, false
+				return nil, nil, Unreadable
 			}
 			value.Write(text)
 			continue
 		}
 		finish(at)
+		if len(fields) == maxFields {
+			return nil, nil, TooLarge
+		}
 		name, first, _ := bytes.Cut(text, []byte(":"))
+		if bytes.ContainsFunc(name, func(r rune) bool { return r > 0x7e }) {
+			return nil, nil, Unreadable
+		}
 		start = at
 		fields = append(fields, field{name: lowerASCII(string(bytes.TrimSpace(name)))})
 		value.Write(bytes.TrimSpace(first))
@@ -142,12 +250,17 @@ func splitMail(raw []byte) (fields []field, body []byte, ok bool) {
 
 var signingDomain = regexp.MustCompile(`(?:^|;)\s*d\s*=\s*([^;]*)`)
 
-// limitSignatures is raw with at most maxSignatures DKIM signatures: those of domain first, so that
-// others in front of a valid one can't push it out.
-func limitSignatures(fields []field, body, raw []byte, domain string) []byte {
+// limitSignatures reads the mail with at most maxSignatures DKIM signatures: those of domain first, so
+// that others in front of a valid one can't push it out.
+func limitSignatures(fields []field, body []byte, domain string) io.Reader {
 	var own, others []int
+	drop := map[int]bool{}
 	for i, f := range fields {
 		if f.name != "dkim-signature" {
+			continue
+		}
+		drop[i] = true
+		if len(f.raw) > maxSignature {
 			continue
 		}
 		if m := signingDomain.FindStringSubmatch(f.value); m != nil && lowerASCII(strings.Join(strings.Fields(m[1]), "")) == domain {
@@ -157,20 +270,14 @@ func limitSignatures(fields []field, body, raw []byte, domain string) []byte {
 		}
 	}
 	all := append(own, others...)
-	if len(all) <= maxSignatures {
-		return raw
+	for _, i := range all[:min(len(all), maxSignatures)] {
+		delete(drop, i)
 	}
-	drop := map[int]bool{}
-	for _, i := range all[maxSignatures:] {
-		drop[i] = true
-	}
-	var out bytes.Buffer
+	var kept []io.Reader
 	for i, f := range fields {
 		if !drop[i] {
-			out.Write(f.raw)
+			kept = append(kept, bytes.NewReader(f.raw))
 		}
 	}
-	out.WriteString("\r\n")
-	out.Write(body)
-	return out.Bytes()
+	return io.MultiReader(append(kept, strings.NewReader("\r\n"), bytes.NewReader(body))...)
 }

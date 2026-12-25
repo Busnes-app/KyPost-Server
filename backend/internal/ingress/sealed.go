@@ -29,6 +29,8 @@ type Copy struct {
 	Verdict *mailbox.Verdict
 	// Calendar is what the copy brings for its owner's calendar, stored with it or not at all.
 	Calendar *CalendarPart
+	// CalendarLooked is what the stored copy says about CalendarPart.Looked.
+	CalendarLooked bool
 }
 
 const (
@@ -206,7 +208,7 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 			if s.orgOf == nil || c.Calendar.Owner != m {
 				return ErrConflict
 			}
-			if err := saveCalendarPart(ctx, tx, c.Calendar); err != nil {
+			if err := s.saveCalendarPart(ctx, tx, gateway, id, c.Calendar); err != nil {
 				return err
 			}
 		}
@@ -223,7 +225,7 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 }
 
 func readCopies(ctx context.Context, tx *sql.Tx, gateway, id string) (map[string]Copy, error) {
-	rows, err := tx.QueryContext(ctx, "SELECT mailbox,raw,kind,members,forward_verdict FROM sealed WHERE gateway=? AND id=?", gateway, id)
+	rows, err := tx.QueryContext(ctx, "SELECT mailbox,raw,kind,members,forward_verdict,calendar_looked FROM sealed WHERE gateway=? AND id=?", gateway, id)
 	if err != nil {
 		return nil, err
 	}
@@ -232,7 +234,8 @@ func readCopies(ctx context.Context, tx *sql.Tx, gateway, id string) (map[string
 	for rows.Next() {
 		var m, members, verdict string
 		var c Copy
-		if err := rows.Scan(&m, &c.Raw, &c.Kind, &members, &verdict); err != nil {
+		var looked int
+		if err := rows.Scan(&m, &c.Raw, &c.Kind, &members, &verdict, &looked); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(members), &c.Members); err != nil {
@@ -241,6 +244,7 @@ func readCopies(ctx context.Context, tx *sql.Tx, gateway, id string) (map[string
 		if err := json.Unmarshal([]byte(verdict), &c.Verdict); err != nil {
 			return nil, err
 		}
+		c.CalendarLooked = looked != 0
 		if copies == nil {
 			copies = map[string]Copy{}
 		}
@@ -332,6 +336,7 @@ func (d Delivery) importInto(ctx context.Context, store *mailbox.Store, r mailbo
 	// stripping any inbound receipt header. A mailbox committed before that
 	// stripping was introduced may still hold the original digest.
 	r.CopyDigest = d.Digest
+	r.CalendarLooked = d.Copies[store.Owner().Mailbox].CalendarLooked
 	raw, presealed, err := d.payload(ctx, store.Owner())
 	if err != nil {
 		return err

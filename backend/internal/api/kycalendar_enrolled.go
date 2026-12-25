@@ -9,6 +9,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -91,4 +92,16 @@ func (s *Server) wantCalendarKey(ctx context.Context, u users.User) error {
 		return err
 	}
 	return errors.Join(h.WantCalendarKey(ctx, u.ID, u.OrgID), h.Close())
+}
+
+// forgetCalendarKey deletes the key kept for userID's calendar: nothing more is sealed to it.
+func (s *Server) forgetCalendarKey(ctx context.Context, userID string) error {
+	if s.tenancy == nil {
+		return nil
+	}
+	h, err := s.openHolding()
+	if err != nil || h == nil {
+		return err
+	}
+	return errors.Join(h.SetCalendarKey(ctx, ingress.CalendarKey{Owner: userID}), h.Close())
 }

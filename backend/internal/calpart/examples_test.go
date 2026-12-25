@@ -37,7 +37,7 @@ func TestSharedExamples(t *testing.T) {
 		t.Run(x.Name, func(t *testing.T) {
 			ics := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:" + x.Method + "\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTAMP:20261225T120000Z\r\n" +
 				"DTSTART:20270113T100000Z\r\nORGANIZER:" + x.Organizer + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
-			o, code := Find([]byte(mixed(part("text/calendar; method="+x.Method, "", ics))))
+			o, code := Find(t.Context(), []byte(mixed(part("text/calendar; method="+x.Method, "", ics))))
 			if o == nil {
 				t.Fatal(code)
 			}
@@ -60,10 +60,10 @@ func TestSharedExamples(t *testing.T) {
 				}
 				parts = append(parts, part(kind, "base64", b64(body)))
 			}
-			o, code := Find([]byte(mixed(parts...)))
+			o, code := Find(t.Context(), []byte(mixed(parts...)))
 			var got []byte
 			if o != nil {
-				if got, code = o.Skeleton(); o.Method == "REPLY" && o.Attendee != x.From {
+				if got, code = o.Skeleton(t.Context()); o.Method == "REPLY" && o.Attendee != x.From {
 					code = NotAMeeting // as the receiving process compares it
 				}
 			}

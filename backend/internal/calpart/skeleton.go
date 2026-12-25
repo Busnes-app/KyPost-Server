@@ -1,6 +1,7 @@
 package calpart
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"unicode"
@@ -36,7 +37,7 @@ func (c *component) values(name string) []string {
 
 // parse reads one VCALENDAR in the form Find brings it into. It is strict: what it can't read for
 // certain, the browser might read differently.
-func parse(ics []byte) (*component, Code) {
+func parse(ctx context.Context, ics []byte) (*component, Code) {
 	// Folds go first: one may lie inside a character.
 	text := strings.NewReplacer("\r\n ", "", "\r\n\t", "").Replace(string(ics))
 	if !utf8.ValidString(text) || strings.ContainsRune(text, utf8.RuneError) {
@@ -46,6 +47,9 @@ func parse(ics []byte) (*component, Code) {
 	var open []*component
 	components := 0
 	for line := range strings.SplitSeq(text, "\r\n") {
+		if ctx.Err() != nil {
+			return nil, Busy
+		}
 		if line == "" {
 			continue
 		}
@@ -148,8 +152,9 @@ var (
 	wholeEvent = map[string]bool{"UID": false, "ORGANIZER": false, "DTSTAMP": false, "SEQUENCE": false, "RECURRENCE-ID": false,
 		"DTSTART": false, "DTEND": false, "DURATION": false, "RRULE": false, "RDATE": true, "EXDATE": true, "STATUS": false,
 		"TRANSP": false, "ATTENDEE": true}
-	zoneSet = map[string]bool{"TZID": false}
-	ruleSet = map[string]bool{"DTSTART": false, "TZOFFSETFROM": false, "TZOFFSETTO": false, "RRULE": false, "RDATE": true}
+	calendarSet = map[string]bool{"METHOD": false, "VERSION": false}
+	zoneSet     = map[string]bool{"TZID": false}
+	ruleSet     = map[string]bool{"DTSTART": false, "TZOFFSETFROM": false, "TZOFFSETTO": false, "RRULE": false, "RDATE": true}
 )
 
 // keptParams are the parameters that stay on a property; ORGANIZER keeps none.
@@ -171,23 +176,23 @@ func (o *Object) Recorded(from string, proof Proof) bool {
 
 // Skeleton cuts the object down to what Calendar's server may read, in the one exact form that the
 // recipient's browser builds again from the opened object and compares byte by byte.
-func (o *Object) Skeleton() ([]byte, Code) {
+func (o *Object) Skeleton(ctx context.Context) ([]byte, Code) {
 	set := wholeEvent
 	if o.Method == "REPLY" {
 		set = replyEvent
 	}
 	out := &component{name: "VCALENDAR", props: []property{
 		{name: "METHOD", value: o.root.values("METHOD")[0]}, {name: "VERSION", value: "2.0"}}}
-	if len(o.root.values("VERSION")) > 1 {
-		return nil, Unreadable
+	if _, code := o.root.cut(ctx, calendarSet); code != None {
+		return nil, code
 	}
-	zones := map[string]bool{} // the names in use, escapes undone
+	zones := map[string]bool{} // the names in use, as written: a parameter has no escapes
 	cuts := map[*component]*component{}
 	for _, c := range o.root.children {
 		if c.name != "VEVENT" {
 			continue
 		}
-		cut, code := c.cut(set)
+		cut, code := c.cut(ctx, set)
 		if code != None {
 			return nil, code
 		}
@@ -195,7 +200,7 @@ func (o *Object) Skeleton() ([]byte, Code) {
 		for _, p := range cut.props {
 			for _, q := range p.params {
 				if q.name == "TZID" {
-					zones[unescape(strings.Join(q.values, ","))] = true
+					zones[strings.Join(q.values, ",")] = true
 				}
 			}
 		}
@@ -210,14 +215,17 @@ func (o *Object) Skeleton() ([]byte, Code) {
 			continue
 		}
 		id := c.values("TZID")
-		if len(id) != 1 || !zones[unescape(id[0])] {
+		if len(id) > 1 {
+			return nil, Unreadable // it names two zones
+		}
+		if len(id) == 0 || !zones[unescape(id[0])] {
 			continue
 		}
 		if seen[unescape(id[0])] {
 			return nil, Unreadable
 		}
 		seen[unescape(id[0])] = true
-		zone, code := c.cut(zoneSet)
+		zone, code := c.cut(ctx, zoneSet)
 		if code != None {
 			return nil, code
 		}
@@ -225,7 +233,7 @@ func (o *Object) Skeleton() ([]byte, Code) {
 			if r.name != "STANDARD" && r.name != "DAYLIGHT" {
 				continue
 			}
-			rule, code := r.cut(ruleSet)
+			rule, code := r.cut(ctx, ruleSet)
 			if code != None {
 				return nil, code
 			}
@@ -241,10 +249,13 @@ func (o *Object) Skeleton() ([]byte, Code) {
 }
 
 // cut keeps set's properties of c, by name, and of those only the parameters of the readable set.
-func (c *component) cut(set map[string]bool) (*component, Code) {
+func (c *component) cut(ctx context.Context, set map[string]bool) (*component, Code) {
 	out := &component{name: c.name}
 	seen := map[string]bool{}
 	for _, p := range c.props {
+		if ctx.Err() != nil {
+			return nil, Busy
+		}
 		many, ok := set[p.name]
 		if !ok {
 			continue
@@ -253,12 +264,8 @@ func (c *component) cut(set map[string]bool) (*component, Code) {
 			return nil, Unreadable
 		}
 		seen[p.name] = true
-		if p.name == "ORGANIZER" || p.name == "ATTENDEE" {
-			address := mailto(p.value)
-			if address == "" {
-				continue // a guest without a mail address, such as Exchange's rooms
-			}
-			p.value = "mailto:" + address
+		if hasControl(p.value) {
+			return nil, Unreadable
 		}
 		kept := property{name: p.name, value: p.value}
 		keep := keptParams(p.name)
@@ -273,8 +280,12 @@ func (c *component) cut(set map[string]bool) (*component, Code) {
 				kept.params = append(kept.params, q)
 			}
 		}
-		if hasControl(p.value) {
-			return nil, Unreadable
+		if p.name == "ORGANIZER" || p.name == "ATTENDEE" {
+			address := mailto(p.value)
+			if address == "" {
+				continue // a guest without a mail address, such as Exchange's rooms
+			}
+			kept.value = "mailto:" + address
 		}
 		slices.SortStableFunc(kept.params, func(a, b param) int { return strings.Compare(a.name, b.name) })
 		out.props = append(out.props, kept)

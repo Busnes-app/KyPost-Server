@@ -136,6 +136,14 @@ func TestFind(t *testing.T) {
 		"utf-8 that isn't":             {mail: edit("Dinner", "D\xf6ner"), want: Unreadable},
 		"latin":                        {mail: mixed(part("text/calendar; method=REPLY; charset=iso-8859-1", "", strings.Replace(reply, "Dinner", "D\xf6ner", 1))), ok: true},
 		"folded inside a letter":       {mail: edit("Dinner", "D\xc3\r\n \xb6ner"), ok: true},
+		"cut off":                      {mail: strings.TrimSuffix(mixed(calendar), "\r\n--b1--\r\n"), want: Unreadable},
+		"a parameter twice":            {mail: mixed(part("text/calendar; method=REPLY; method=REQUEST", "", reply)), want: Unreadable},
+		"a boundary twice":             {mail: mixed(part("multipart/mixed; boundary=a; boundary=b", "", calendar)), want: Unreadable},
+		"a broken header of a part":    {mail: mixed(calendar, "no header\r\n\r\nx"), want: Unreadable},
+		"a header not in ASCII":        {mail: "X-\xc3\xb6: 1\r\n" + mixed(calendar), want: Unreadable},
+		"a guest's address too long":   {mail: edit("guest@", strings.Repeat("g", 250)+"@"), want: NotAMeeting},
+		"a guest's address with dots":  {mail: edit("guest@", "guest..x@"), want: NotAMeeting},
+		"a space before the address":   {mail: edit(":mailto:guest", ": mailto:guest"), ok: true},
 		"two types on the part":        {mail: mixed("Content-Type: text/calendar; method=REPLY\r\n" + calendar), want: Unreadable},
 		"inside a forwarded mail":      {mail: mixed("Content-Type: message/rfc822\r\n\r\n" + strings.ReplaceAll(mixed(calendar), "b1", "inner"))},
 		"inside a signed part":         {mail: mixed("Content-Type: multipart/signed; boundary=s\r\n\r\n--s\r\n" + calendar + "\r\n--s--")},
@@ -160,7 +168,7 @@ func TestFind(t *testing.T) {
 		"a mail without an empty line": {mail: "From: a@b.test\r\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			o, code := Find([]byte(c.mail))
+			o, code := Find(t.Context(), []byte(c.mail))
 			if (o != nil) != c.ok || code != c.want {
 				t.Fatalf("found %v, code %q", o != nil, code)
 			}
@@ -169,7 +177,7 @@ func TestFind(t *testing.T) {
 			}
 		})
 	}
-	o, _ := Find([]byte(mixed(calendar)))
+	o, _ := Find(t.Context(), []byte(mixed(calendar)))
 	if o.Method != "REPLY" || o.UID != "one@example.net" || o.Organizer != "host@krotri.test" || o.Attendee != "guest@example.org" || string(o.ICS) != reply {
 		t.Fatalf("%+v", o)
 	}
@@ -177,11 +185,11 @@ func TestFind(t *testing.T) {
 
 func skeleton(t *testing.T, ics, method string) (string, Code) {
 	t.Helper()
-	o, code := Find([]byte(mixed(part("text/calendar; method="+method, "", crlf(ics)))))
+	o, code := Find(t.Context(), []byte(mixed(part("text/calendar; method="+method, "", crlf(ics)))))
 	if code != None {
 		t.Fatal(code)
 	}
-	s, code := o.Skeleton()
+	s, code := o.Skeleton(t.Context())
 	return string(s), code
 }
 
@@ -241,11 +249,40 @@ END:VCALENDAR
 		"SEQUENCE:0\nVERSION:3":                           None, // not a property of an event's skeleton
 		"SEQUENCE;X-A=1;x-a=2:0":                          Unreadable,
 		"SEQUENCE;X-A=\x01:0":                             Unreadable,
+		"SEQUENCE:0\nATTENDEE;X-A=1;X-A=2:tel:1":          Unreadable, // also on one that is left out
+		"SEQUENCE:0\nATTENDEE:tel:\x01":                   Unreadable,
+		"SEQUENCE:0\nATTENDEE;CN=\x01:tel:1":              Unreadable,
 		"SEQUENCE:0\nCOMMENT;X-A=1;X-A=2:\x01\nCOMMENT:b": None, // not in the table: ignored
 	} {
 		if _, code := skeleton(t, strings.Replace(requestICS, "SEQUENCE:0", old, 1), "REQUEST"); code != want {
 			t.Errorf("%q: %q", old, code)
 		}
+	}
+	for old, put := range map[string]string{
+		"METHOD:REQUEST":                   "METHOD;X-A=1;X-A=2:REQUEST",
+		"version:2.0":                      "version;X-A=\x01:2.0",
+		"TZID:Unused":                      "TZID:Unused\nTZID:Other",
+		"X-LIC-LOCATION:Europe/Berlin":     "TZID:W. Europe Standard Time",
+		"END:VTIMEZONE\nMETHOD":            "END:VTIMEZONE\nVERSION:2.0\nMETHOD",
+		"TZID:W. Europe Standard Time\nX-": "TZID;X-A=\x02:W. Europe Standard Time\nX-",
+	} {
+		changed := strings.Replace(requestICS, old, put, 1)
+		if _, code := skeleton(t, changed, "REQUEST"); changed == requestICS || code != Unreadable {
+			t.Errorf("%q: %q", put, code)
+		}
+	}
+	// The parameter that names a zone has no escapes: with one it names another zone, or none.
+	escaped := strings.ReplaceAll(requestICS, `"W. Europe Standard Time"`, `W.\ Europe Standard Time`)
+	escaped = strings.ReplaceAll(escaped, "TZID=W. Europe", `TZID=W.\\ Europe`)
+	escaped = strings.ReplaceAll(escaped, "TZID:W. Europe", `TZID:W.\\ Europe`)
+	if got, code := skeleton(t, escaped, "REQUEST"); code != None || strings.Count(got, "BEGIN:VTIMEZONE") != 1 {
+		t.Errorf("%q\n%s", code, got)
+	}
+	escaped = strings.Replace(requestICS, `"W. Europe Standard Time"`, `W.\\ Europe Standard Time`, 1)
+	escaped = strings.ReplaceAll(escaped, "TZID=W. Europe", `TZID=W.\\ Europe`)
+	escaped = strings.Replace(escaped, "TZID:W. Europe", `TZID:W.\\ Europe`, 1)
+	if got, code := skeleton(t, escaped, "REQUEST"); code != None || strings.Contains(got, "BEGIN:VTIMEZONE") {
+		t.Errorf("%q\n%s", code, got)
 	}
 	// A zone's own name is a text with escapes, the parameter that names it isn't.
 	comma := strings.ReplaceAll(strings.ReplaceAll(requestICS, "TZID:W. Europe", `TZID:W.\, Europe`), `"W. Europe Standard Time"`, `"W., Europe Standard Time"`)
@@ -291,6 +328,9 @@ func TestCheckSender(t *testing.T) {
 		"whole":                          {sign(plain, signer{domain: "example.org", headers: all}), Sender},
 		"agent is the sender":            {sign(plain, signer{domain: "example.org", agent: "Guest@example.org", headers: all}), Sender},
 		"agent is somebody else":         {sign(plain, signer{domain: "example.org", agent: "other@example.org", headers: all}), ""},
+		"agent of a subdomain":           {sign(plain, signer{domain: "example.org", agent: "guest@mail.example.org", headers: all}), ""},
+		"nobody at a subdomain":          {sign(plain, signer{domain: "example.org", agent: "@mail.example.org", headers: all}), ""},
+		"agent with two at signs":        {sign(plain, signer{domain: "example.org", agent: "guest@x@example.org", headers: all}), ""},
 		"only From":                      {sign(plain, signer{domain: "example.org", headers: []string{"From"}}), SenderPartly},
 		"encoding not covered":           {sign(encoded, signer{domain: "example.org", headers: all}), SenderPartly},
 		"encoding covered":               {sign(encoded, signer{domain: "example.org", headers: append([]string{"Content-Transfer-Encoding"}, all...)}), Sender},
@@ -312,19 +352,77 @@ func TestCheckSender(t *testing.T) {
 		"provider first, then the owner": {sign(sign(plain, signer{domain: "example.org", headers: all}), signer{domain: "contoso.onmicrosoft.com", headers: all}), Sender},
 	} {
 		t.Run(name, func(t *testing.T) {
-			from, proof := CheckSender([]byte(c.mail), lookup)
+			from, proof := CheckSender(t.Context(), []byte(c.mail), lookup)
 			if proof != c.want || (from == "") != (c.want == "") {
 				t.Fatalf("%q by %q", from, proof)
 			}
 		})
 	}
+	huge := "DKIM-Signature: v=1; d=example.org; x=" + strings.Repeat("a", maxSignature) + "\r\n"
+	if _, proof := CheckSender(t.Context(), []byte(strings.Repeat(huge, 12)+sign(plain, signer{domain: "example.org", headers: all})), lookup); proof != Sender {
+		t.Errorf("behind twelve huge ones: %q", proof)
+	}
 	signed := sign(plain, signer{domain: "example.org", headers: all})
 	withLength := strings.Replace(signed, "v=1;", "v=1; l=10;", 1)
-	if _, proof := CheckSender([]byte(withLength), lookup); proof != "" {
+	if _, proof := CheckSender(t.Context(), []byte(withLength), lookup); proof != "" {
 		t.Error("a signature over a part of the body counted")
 	}
-	if _, proof := CheckSender([]byte(signed), func(string) ([]string, error) { return nil, errors.New("timeout") }); proof != "" {
+	if _, proof := CheckSender(t.Context(), []byte(signed), func(string) ([]string, error) { return nil, errors.New("timeout") }); proof != "" {
 		t.Error("counted without DNS")
+	}
+}
+
+// The name beside the address may be written in any way. More than one address in any form isn't
+// one sender.
+func TestOneSender(t *testing.T) {
+	for value, want := range map[string]string{
+		"guest@example.org":                                      "guest@example.org",
+		"Guest@Example.org (Guest, away)":                        "guest@example.org",
+		"<guest@example.org>":                                    "guest@example.org",
+		"=?koi8-r?B?98HT0Q==?= <guest@example.org>":              "guest@example.org",
+		"=?x-unknown?Q?a?= <guest@example.org>":                  "guest@example.org",
+		"=?utf-8?B?!!?= <guest@example.org>":                     "guest@example.org",
+		"J\xf6rg <guest@example.org>":                            "guest@example.org",
+		`"Guest, \"A\"; <x@evil.test>:" <guest@example.org>`:     "guest@example.org",
+		"Guest <guest@example.org> (a (nested \\) one))":         "guest@example.org",
+		"Guest <guest@example.org>, b@example.org":               "",
+		", guest@example.org":                                    "",
+		"guest@example.org,":                                     "",
+		"Friends: guest@example.org;":                            "",
+		"Friends:;":                                              "",
+		"Guest <guest@example.org> <b@example.org>":              "",
+		"Guest <guest@example.org> x":                            "",
+		"Guest <guest@example.org":                               "",
+		`"Guest <guest@example.org>`:                             "",
+		"(Guest <guest@example.org>":                             "",
+		`"guest"@example.org`:                                    "",
+		"gu(x)est@example.org":                                   "",
+		"guest @example.org":                                     "",
+		"guest@example.org\x00":                                  "",
+		strings.Repeat("g", 243) + "@example.org <guest@a.test>": "guest@a.test",
+		strings.Repeat("g", 243) + "@example.org":                "",
+		"": "",
+	} {
+		if got := oneSender(value); got != want {
+			t.Errorf("%q: %q", value, got)
+		}
+	}
+}
+
+func TestMentions(t *testing.T) {
+	for raw, want := range map[string]bool{
+		"Content-Type: Text/Calendar":    true,
+		"Content-Type: APPLICATION/ICS":  true,
+		`name="Invite.ICS"`:              true,
+		"text/calenda":                   false,
+		"xt/calendar and tion/ics":       false,
+		"/ics .ic / .":                   false,
+		"text/plain a.b/c text/calendar": true,
+		"":                               false,
+	} {
+		if got := Mentions([]byte(raw)); got != want {
+			t.Errorf("%q: %v", raw, got)
+		}
 	}
 }
 
@@ -332,11 +430,17 @@ func FuzzFind(f *testing.F) {
 	f.Add([]byte(mixed(part("text/calendar; method=REPLY", "", crlf(replyICS)))))
 	f.Add([]byte(mixed(part("text/calendar; method=REQUEST", "", crlf(requestICS)))))
 	f.Fuzz(func(t *testing.T, raw []byte) {
-		o, _ := Find(raw)
+		o, code := Find(t.Context(), raw)
+		if code != None && code != TooLarge && code != Unreadable && !Mentions(raw) {
+			t.Fatalf("%q for a mail that mentions no calendar", code)
+		}
 		if o == nil {
 			return
 		}
-		s, code := o.Skeleton()
+		if !Mentions(raw) {
+			t.Fatal("the cheap look misses a calendar part")
+		}
+		s, code := o.Skeleton(t.Context())
 		if code != None {
 			return
 		}
@@ -344,11 +448,11 @@ func FuzzFind(f *testing.F) {
 		if o.Method == "REPLY" {
 			return
 		}
-		again, code := meeting(s, o.Method)
+		again, code := meeting(t.Context(), s, o.Method)
 		if code != None {
 			t.Fatalf("the skeleton doesn't read: %q\n%s", code, s)
 		}
-		if twice, _ := again.Skeleton(); !bytes.Equal(twice, s) {
+		if twice, _ := again.Skeleton(t.Context()); !bytes.Equal(twice, s) {
 			t.Fatalf("not stable:\n%s\n%s", s, twice)
 		}
 	})

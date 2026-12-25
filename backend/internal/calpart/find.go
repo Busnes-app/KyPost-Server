@@ -5,11 +5,13 @@ package calpart
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"io"
 	"mime"
 	"mime/multipart"
 	"mime/quotedprintable"
+	"net/mail"
 	"net/textproto"
 	"strings"
 
@@ -26,6 +28,7 @@ const (
 	TooLarge    Code = "too_large"
 	Unreadable  Code = "unreadable"
 	NotAMeeting Code = "not_a_meeting"
+	Busy        Code = "busy" // no time or no room for the work now
 )
 
 // Bounds of the search (contract 4.2a).
@@ -39,6 +42,7 @@ const (
 	maxParamValue = 1 << 10
 	maxEvents     = 100
 	MaxSkeleton   = 64 << 10
+	maxAddress    = 254
 )
 
 // Object is the calendar object of a mail, checked for its shape but not for its sender.
@@ -51,18 +55,38 @@ type Object struct {
 	root      *component
 }
 
-// Find returns the mail's calendar object. Without one it returns nil and the reason.
-func Find(raw []byte) (*Object, Code) {
-	fields, body, ok := splitMail(raw)
-	if !ok {
-		return nil, None
+// Mentions reports whether raw may hold a calendar part at all. It is one cheap look over the bytes,
+// for the mails without one: where it says no, Find finds nothing.
+func Mentions(raw []byte) bool {
+	around := func(sep byte, before, after string) bool {
+		word := []byte(before + string(sep) + after)
+		for at := 0; ; at++ {
+			n := bytes.IndexByte(raw[at:], sep)
+			if n < 0 {
+				return false
+			}
+			at += n
+			if from := at - len(before); from >= 0 && from+len(word) <= len(raw) && bytes.EqualFold(raw[from:from+len(word)], word) {
+				return true
+			}
+		}
 	}
-	w := walker{}
+	return around('/', "text", "calendar") || around('/', "application", "ics") || around('.', "", "ics")
+}
+
+// Find returns the mail's calendar object. Without one it returns nil and the reason. It stops with
+// ctx, as everything here does.
+func Find(ctx context.Context, raw []byte) (*Object, Code) {
+	fields, body, code := splitMail(ctx, raw)
+	if code != None {
+		return nil, code
+	}
+	w := walker{ctx: ctx}
 	header := textproto.MIMEHeader{}
 	for _, f := range fields {
 		header.Add(f.name, f.value)
 	}
-	if code := w.part(header, bytes.NewReader(body), 1); code != None {
+	if code := w.part(header, stopReader{ctx, bytes.NewReader(body)}, 1); code != None {
 		return nil, code
 	}
 	if len(w.found) == 0 {
@@ -84,7 +108,20 @@ func Find(raw []byte) (*Object, Code) {
 	if method == "" {
 		return nil, NotAMeeting
 	}
-	return meeting(w.found[0].ics, method)
+	return meeting(ctx, w.found[0].ics, method)
+}
+
+// stopReader ends with an error once ctx does.
+type stopReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (s stopReader) Read(p []byte) (int, error) {
+	if err := s.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return s.r.Read(p)
 }
 
 type foundPart struct {
@@ -93,6 +130,7 @@ type foundPart struct {
 }
 
 type walker struct {
+	ctx            context.Context
 	parts, decoded int
 	found          []foundPart
 }
@@ -106,7 +144,11 @@ func (w *walker) part(h textproto.MIMEHeader, body io.Reader, depth int) Code {
 		return None // text/plain
 	}
 	media, params, err := mime.ParseMediaType(types[0])
-	if err != nil && media == "" {
+	if err != nil {
+		// What can't be read for certain may be a calendar, or hold one.
+		if kind := lowerASCII(strings.TrimSpace(types[0])); calendarType(kind) || strings.HasPrefix(kind, "multipart/") {
+			return Unreadable
+		}
 		return None
 	}
 	if len(types) > 1 || len(h.Values("Content-Transfer-Encoding")) > 1 {
@@ -122,8 +164,13 @@ func (w *walker) part(h textproto.MIMEHeader, body io.Reader, depth int) Code {
 		mr := multipart.NewReader(body, params["boundary"])
 		for {
 			p, err := mr.NextRawPart()
-			if err != nil {
-				return None // the end, or a cut mail: what was found so far counts
+			switch {
+			case err == io.EOF:
+				return None
+			case w.ctx.Err() != nil:
+				return Busy
+			case err != nil:
+				return Unreadable // broken, or cut off
 			}
 			if code := w.part(p.Header, p, depth+1); code != None {
 				return code
@@ -144,6 +191,11 @@ func (w *walker) part(h textproto.MIMEHeader, body io.Reader, depth int) Code {
 	return None
 }
 
+// calendarType reports whether a Content-Type in small letters is a calendar's, or starts like one.
+func calendarType(kind string) bool {
+	return strings.HasPrefix(kind, "text/calendar") || strings.HasPrefix(kind, "application/ics")
+}
+
 // decode brings a part into the one form in which copies are compared and sealed.
 func (w *walker) decode(encoding, charset string, body io.Reader) ([]byte, Code) {
 	switch strings.ToLower(strings.TrimSpace(encoding)) {
@@ -156,6 +208,9 @@ func (w *walker) decode(encoding, charset string, body io.Reader) ([]byte, Code)
 		return nil, Unreadable
 	}
 	raw, err := io.ReadAll(io.LimitReader(body, int64(maxDecoded-w.decoded)+1))
+	if w.ctx.Err() != nil {
+		return nil, Busy
+	}
 	if err != nil {
 		return nil, Unreadable
 	}
@@ -190,16 +245,16 @@ func (w *walker) decode(encoding, charset string, body io.Reader) ([]byte, Code)
 }
 
 // Parse reads an object that is already out of its mail, as one held for an account without a key.
-func Parse(ics []byte, method string) (*Object, Code) {
+func Parse(ctx context.Context, ics []byte, method string) (*Object, Code) {
 	if len(ics) > MaxObject {
 		return nil, TooLarge
 	}
-	return meeting(ics, method)
+	return meeting(ctx, ics, method)
 }
 
 // meeting parses ics and checks that it is one iTIP message about one meeting.
-func meeting(ics []byte, method string) (*Object, Code) {
-	root, code := parse(ics)
+func meeting(ctx context.Context, ics []byte, method string) (*Object, Code) {
+	root, code := parse(ctx, ics)
 	if code != None {
 		return nil, code
 	}
@@ -241,8 +296,10 @@ func meeting(ics []byte, method string) (*Object, Code) {
 	return o, None
 }
 
-// mailto is the bare address of a CAL-ADDRESS in small letters, "" when it isn't a plain one.
+// mailto is the bare address of a CAL-ADDRESS in small letters, "" when it isn't a plain one. It
+// takes what KyCalendar takes (its itip.ParseAddress), and of that only ASCII.
 func mailto(value string) string {
+	value = strings.TrimSpace(value)
 	if len(value) < 7 || !strings.EqualFold(value[:7], "mailto:") || !BareAddress(value[7:]) {
 		return ""
 	}
@@ -251,9 +308,12 @@ func mailto(value string) string {
 
 // BareAddress reports whether a is one address without a name, quotes, spaces or controls.
 func BareAddress(a string) bool {
-	at := strings.IndexByte(a, '@')
-	return at > 0 && at < len(a)-1 && len(a) <= 320 && strings.Count(a, "@") == 1 &&
-		!strings.ContainsFunc(a, func(r rune) bool { return r <= ' ' || r >= 0x7f || strings.ContainsRune(`<>()[],;:"\`, r) })
+	if len(a) > maxAddress || strings.Count(a, "@") != 1 ||
+		strings.ContainsFunc(a, func(r rune) bool { return r <= ' ' || r >= 0x7f || strings.ContainsRune(`<>()[],;:"\`, r) }) {
+		return false
+	}
+	parsed, err := mail.ParseAddress(a)
+	return err == nil && parsed.Address == a && parsed.Name == ""
 }
 
 func lowerASCII(s string) string {

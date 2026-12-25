@@ -400,3 +400,7 @@ func TestPollerLeavesPartsTakenAtArrival(t *testing.T) {
 		t.Fatal("another mailbox's mail is lost")
 	}
 }
+
+type nativeInvites struct{ imapadapter.Client }
+
+func (nativeInvites) MailSourceIdentity() string { return "native:test" }
