@@ -283,6 +283,8 @@ type Server struct {
 	// keyErrorLogAccount and keyErrorLog space the log lines about recipient keys that can't
 	// be read: per account, and per account and address.
 	keyErrorLogAccount, keyErrorLog *keyedLimiter
+	// encryptionReports is how many sends are being counted under report (reportMemberEncryption).
+	encryptionReports atomic.Int32
 	// peopleLimiter meters GET /api/suite/people per account (autocomplete).
 	peopleLimiter *keyedLimiter
 	// kydriveLimiter meters every /api/kydrive route per account.

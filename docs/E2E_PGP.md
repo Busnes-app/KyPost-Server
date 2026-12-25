@@ -1216,7 +1216,8 @@ Web UI (wired):
   server only ever stores ciphertext for this mode, unlike the `server`-custody
   fallback described below, which stores plaintext. The checkbox is off by
   default, so the refusal is what a client-protected sender gets unless they
-  explicitly choose the weaker path.
+  explicitly choose the weaker path. Hosted servers differ: see
+  [Compose on a hosted server](#compose-on-a-hosted-server).
 - **Password change**: rewraps the key, unwrapping before the password write
   so a failure leaves nothing half-applied.
 
@@ -1407,6 +1408,61 @@ changes no one's keys and no encryption output.
   and can be encrypted to now.
   `publicKey`/the send path still use the v4 key whenever there is one: no
   KyPost sender can encrypt to a v6 PQC key yet. P4 changes that.
+
+### Mail between members of a hosted server
+
+A hosted server accepts mail to an address of its own only encrypted to the key of that
+address. Without a usable key there is no readable copy instead: the message is refused.
+Self-hosted servers have no such rule.
+
+- **Who counts:** every address on the server's own mail domains, in any organisation, by
+  the same classification as the key lookup. Masked addresses and shared mailboxes have no
+  key yet. The sender's contacts play no part.
+- **No key:** the refusal lists these addresses in `noKey` as well. It doesn't say why
+  (setup not finished, masked, shared, switched off, no such address), because the lookup
+  doesn't either: a masked address must look like any other. A refusal tells who has a key,
+  so its addresses count towards the sender's lookup limits; past them the answer is
+  `429 key_lookup_limit` and names nobody. Addresses already looked up that day are free.
+- **Where:** `requireMemberEncryption` (`api/member_encryption.go`) runs in both send
+  routes, before the sending quota is charged or anything is stored, and in `NativeOutbound.queue`, which
+  every native message passes. There, `CheckEncryption` missing for an account in an
+  organisation refuses the message, so a new caller can't leave it out.
+- **What is checked:** the message holds nothing but ciphertext and its envelope says
+  nothing (`outboundscan.SealedMail`), and one of its session keys names a key of the
+  recipient that can be encrypted to now, v4 or v6 (`pgpmail.OpensWithCurrentKey`). The server
+  can't open the message, so it can't tell whether a named session key really works.
+  The separator between the parts is visible, so only the random ones our apps write pass.
+- **Kept copies:** Sent and Drafts copies must pass `SealedMail` too, also a draft saved by
+  itself.
+- **The only exception:** automatic replies, which this server writes itself
+  (`mailbox.OutboundJob.ServerWritten`). They are encrypted when they arrive, not before. The
+  owner accepted this for launch, and the website says so. No request field makes a message one.
+- **Calendar mail is no exception:** an invitation, change, cancellation or answer is
+  readable, so it goes by mail only to people on other servers. KyCalendar gets `409 encryption_required` and nothing is sent.
+- **Mail that waits is checked again** before every attempt to deliver it (`NativeOutbound.Sealed`,
+  `DeliverySealed`): it may have been stored while the server only counted, or a key was
+  replaced since. What the rule no longer allows isn't sent. The sender gets a notice in the
+  Inbox naming exactly who didn't get it, and where the message is: back in Drafts if nobody got
+  it, else in Sent. Deliveries to others go on. While a recipient's key can't be read, that
+  delivery waits and is tried again. A day after the message was queued it ends the same way,
+  once the keys have been unreadable for an hour at least; the notice then says that the keys
+  couldn't be read, not that there are none. A worker without the check holds all mail of organisations.
+- **Scheduled mail** is checked when it is accepted and when it is due; if the rule refuses it
+  by then, it goes back to Drafts.
+- **Unknown is not "no key":** a state that can't be read answers `503`, and nothing is sent.
+- **Switch:** `KYPOST_INTERNAL_ENCRYPTION` ([CONFIGURATION.md](CONFIGURATION.md)). Each
+  finding is one log line, `member encryption`, with the path, mode, reason and number of
+  recipients (`count`), and no address. With `report` a message that would be refused is sent,
+  exactly as it was written: also names in To and Cc stay, and don't count as a finding. Reading
+  the keys holds a send up for a second at most, for three sends at once; past either the
+  reason is `not_told`. Each message counts once, with path `outbox`; `saved_copy` comes from
+  the routes. Recipients without a key are the reason `no_key`.
+- **Clients follow the switch:** both lookup answers carry `encryptedOnly`, true while the
+  server refuses. A client then offers nothing readable for a `hosted` address.
+- **One form for each recipient:** no name, comment or quotes, and the domain in ASCII. The
+  lookup, saved keys, the rule and the delivery all use it (`asciiAddress`; the shared cases
+  for the apps are in `testdata/recipient-addresses.json`). A domain that can't be converted
+  counts as this server's without a key, never as one elsewhere.
 
 ## Mobile plan
 
@@ -1759,6 +1815,66 @@ carries `X-KyPost-Classical-Recipients` inside its protected content, so a PQ Se
 copy still names classical deliveries without exposing Bcc on the wire. The web
 reader instead shows provenance as described below. Existing archives remain as
 received until P6; outside v6 publication remains P5.
+
+### Compose on a hosted server
+
+There is no Encrypt switch (`nativeOnly` on `/api/auth/me` says the server is hosted).
+Whoever has a key gets an encrypted copy. An address of this server without one can't be
+sent to. Everyone else gets a readable, signed copy, which the server can read while
+delivering it. Compose names everyone by what they get before
+Send: "Encrypted for: anna@example.com. Readable copy for: name@example.net." If a readable copy would go to someone it
+hasn't named yet, Send stops once and names them.
+
+- **Keys** (`resolveHostedRecipients`, `recipientKey`): `check` marks addresses on the
+  server's own domains with `hosted`; only for those is the key fetched. A key saved in
+  Contacts can't replace that answer, only stop the send: when it differs, or when the
+  server has no key any more. If any saved key is confirmed, only confirmed ones count. If
+  only the v6 key is new, the confirmed v4 key stays in use: compose asks the server for its
+  v4 key too, and uses that one if it is the confirmed key. If it isn't, the send stops.
+  Fingerprints are computed from the keys, not taken from the answer.
+  The server's copy must be valid by itself: not expired, not revoked. If it is, it may stand
+  in for a confirmed key whose saved copy has expired. A revocation in a saved copy of the
+  same key always stops the send, also when the server's copy doesn't carry it.
+  Outside addresses get an encrypted copy only with a confirmed key in Contacts.
+- **A confirmed key that can't be used** (expired, revoked, damaged; `brokenKey`) is not "no
+  key" either. Compose asks: get the new key, or go on without it. Only that answer, given
+  for this message, sends a readable copy or a one-time link. Pressing Send again doesn't.
+  If the server has a new key for that person, the send stops until the contact is updated.
+- **An address of this server without a key** gets nothing, neither a readable copy nor a
+  link: compose says so, and Send keeps the message. `encryptedOnly` in the `check` answer
+  turns this on. A server that only counts (`KYPOST_INTERNAL_ENCRYPTION=report`) doesn't
+  send it, and such an address is then treated like an outside one. The reason isn't
+  known: setup not finished, a masked address and no such address look alike.
+- **Nobody on the hosted service's mail domain (`HOSTED_MAIL_DOMAIN`, set by the Krotri build) or
+  on the person's own mail domains gets a readable copy,** whatever the server answers
+  (`resolveHostedRecipients`, `ownDomains`): neither `hosted: false` nor a missing `encryptedOnly`
+  changes that. Without a usable key such an address can't be sent to, also while the server
+  only counts. Nothing is remembered in the browser, so it can be written to as soon as it has
+  a key. Domains match exactly. Staging's domain is covered by the account's own addresses.
+- **Unknown is not "no key":** if a lookup fails or leaves someone out, nothing is sent.
+- **One form for each recipient** (`mailAddress`, the same as the server's and shared as
+  `testdata/recipient-addresses.json`): the chip, the lookup, saved contacts, the own domains and the
+  deliveries all use it. What gives no clean `local@domain` can't be sent to, and compose names it.
+- **While a message is saved or sent** its recipients and Sign are locked.
+- **Copies:** one encrypted copy for To and Cc per key type, one for each Bcc; one readable
+  copy for To and Cc, one for each Bcc. All go in one `/api/mail/send-pgp` request. Each
+  shows the full To and Cc, and none names a Bcc recipient. All of them, the Sent copy and
+  a held draft count towards the size limit; past it compose points to KyDrive.
+- **Unsigned:** `send-pgp` takes no unsigned readable copy, so without a signature (always so
+  from a masked address) a message goes to people with keys or to people without, not both.
+  Compose names those without, says why it isn't signed and what helps, and offers **Split
+  into two messages**: a draft for them, while the window keeps the others. It isn't offered
+  when one of the two would have nobody in To. Nothing is sent by it.
+- **`encryption_required`:** someone got or changed a key since the lookup. Compose looks again
+  and sends once more, then keeps the message and says so.
+- **One-time links** are offered instead of the readable copy, never to someone with a key.
+  The server delivers the mail with the link and its key, so the Sent copy lists those people as
+  readable copies.
+- **Sent copy:** `X-KyPost-Encrypted-Recipients` and `X-KyPost-Readable-Recipients` inside the
+  ciphertext record who got what. The reader shows "Partly encrypted" or "Not end-to-end
+  encrypted" from them. A message sent without any signature and without any key has no such record.
+  The headers hold bare addresses. Whether a header is there decides the label, not whether its
+  entries can be shown: what isn't an address is never shown, and still counts.
 
 ### Phones that signed in natively
 

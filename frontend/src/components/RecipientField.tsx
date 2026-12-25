@@ -43,9 +43,13 @@ type RecipientFieldProps = {
   // response while encryption is enabled in compose. Omitted/empty when the
   // check hasn't run (e.g. encryption is off) — no badges render then.
   tiers?: Record<string, PGPRecipientTier>;
+  /** What each recipient gets, by lower-case address; shown instead of tiers. */
+  labels?: Record<string, string>;
+  /** While the message is saved or sent. */
+  disabled?: boolean;
 };
 
-export function RecipientField({ label, state, onDraftChange, onAddToken, onRemoveToken, tiers }: RecipientFieldProps) {
+export function RecipientField({ label, state, onDraftChange, onAddToken, onRemoveToken, tiers, labels, disabled }: RecipientFieldProps) {
   const [dismissed, setDismissed] = useState(false);
   const [fieldError, setFieldError] = useState("");
   const justHandledRef = useRef(false);
@@ -185,6 +189,7 @@ export function RecipientField({ label, state, onDraftChange, onAddToken, onRemo
   return (
     <Combobox.Root<Chosen, true>
       multiple
+      disabled={disabled}
       items={listed}
       filter={null}
       // "always" also highlights a contact that arrives after the last key; the
@@ -217,7 +222,7 @@ export function RecipientField({ label, state, onDraftChange, onAddToken, onRemo
       <div className="compose-token-field-wrap" ref={wrapRef}>
         <Combobox.Chips className="compose-token-field" ref={fieldRef}>
           {state.tokens.map((token, index) => {
-            const badge = recipientTierBadge(tiers?.[token.email.toLowerCase()]);
+            const badge = labels ? labels[token.email.toLowerCase()] : recipientTierBadge(tiers?.[token.email.toLowerCase()]);
             return (
               <Combobox.Chip key={`${token.email}-${index}`} className="compose-token-pill" render={<span />}>
                 <span className="compose-token-pill-label">{token.name ? `${token.name} <${token.email}>` : token.email}</span>
