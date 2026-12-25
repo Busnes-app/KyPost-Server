@@ -6,7 +6,7 @@ toolchain go1.27.5
 
 require (
 	github.com/BrianLeishman/go-imap v0.1.28
-	github.com/Busnes-app/ky-primitives v0.14.0
+	github.com/Busnes-app/ky-primitives v0.15.0
 	github.com/ProtonMail/go-crypto v1.5.2
 	github.com/ProtonMail/gopenpgp/v3 v3.5.2
 	github.com/SherClockHolmes/webpush-go v1.4.0
@@ -18,7 +18,7 @@ require (
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/jhillyerd/enmime/v2 v2.5.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
-	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto v0.62.0
 	golang.org/x/net v0.65.0
 	golang.org/x/oauth2 v0.38.0
 	golang.org/x/sync v0.25.0

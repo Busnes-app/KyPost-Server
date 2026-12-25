@@ -88,7 +88,7 @@ func (g *Gate) FilesAllowedAt(org string, o Org, now time.Time) (bool, error) {
 	case org == g.StaffOrg:
 		return false, nil
 	}
-	if err := o.serveErr(now); err != nil {
+	if err := o.ServeErr(now); err != nil {
 		return false, err
 	}
 	return o.FilesAllowed(now), nil
@@ -216,7 +216,7 @@ func (g *Gate) CheckExternal(ctx context.Context, org string, recipients, localD
 		return nil, empty, err
 	}
 	// A stale cache says nothing about payment: try again, never "unpaid".
-	if err := o.serveErr(now); errors.Is(err, ErrStale) {
+	if err := o.ServeErr(now); errors.Is(err, ErrStale) {
 		return nil, empty, err
 	}
 	allowed, ramp := o.ExternalAllowed(now)
