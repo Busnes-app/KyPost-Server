@@ -452,17 +452,31 @@ func (s *Server) handleNativePendingApprove(w http.ResponseWriter, r *http.Reque
 	drop := func() {
 		s.pendingEdit(id, time.Now().UTC(), func(*pendingDevice, bool) (rowEdit, bool) { return rowDrop, true })
 	}
+	// waitOn gives the claim back: after a fault the phone goes on waiting for its approval.
+	waitOn := func() {
+		s.pendingEdit(id, time.Now().UTC(), func(v *pendingDevice, found bool) (rowEdit, bool) {
+			if !found {
+				return rowKeep, false
+			}
+			v.ApprovingUntil = time.Time{}
+			return rowWrite, true
+		})
+	}
 	// Revocation rotates the subscriber id and drops pending entries under this
 	// lock; recheck anyway, as register does, so nothing minted before a
 	// revocation is written after it.
-	store, err := s.userStore(ac.UserID)
-	if err != nil {
-		drop()
-		http.Error(w, "failed to open user state", http.StatusInternalServerError)
+	u, err := s.users.Get(ac.UserID)
+	gone := errors.Is(err, users.ErrNotFound)
+	var store *state.Store
+	if err == nil {
+		store, err = s.userStore(ac.UserID)
+	}
+	if err != nil && !gone {
+		waitOn()
+		writeUnavailable(w)
 		return
 	}
-	u, err := s.users.Get(ac.UserID)
-	if err != nil || !u.Active || store.SubscriberID() != p.SubscriberID {
+	if gone || !u.Active || store.SubscriberID() != p.SubscriberID {
 		drop()
 		writeJSON(w, http.StatusGone, map[string]any{"error": "this pairing request is no longer valid; pair the device again"})
 		return
@@ -476,13 +490,7 @@ func (s *Server) handleNativePendingApprove(w http.ResponseWriter, r *http.Reque
 		applyDeviceSSOIdentity(&p.Device, p.SSO)
 		loggedOut, lerr := s.ssoLifecycle.LoggedOut(deviceSSOIdentity(p.Device))
 		if lerr != nil {
-			s.pendingEdit(id, time.Now().UTC(), func(v *pendingDevice, found bool) (rowEdit, bool) {
-				if !found {
-					return rowKeep, false
-				}
-				v.ApprovingUntil = time.Time{}
-				return rowWrite, true
-			})
+			waitOn()
 			writeUnavailable(w)
 			return
 		}
@@ -495,8 +503,14 @@ func (s *Server) handleNativePendingApprove(w http.ResponseWriter, r *http.Reque
 	if s.nativeApproveBeforePersist != nil {
 		s.nativeApproveBeforePersist()
 	}
-	registeredID, devices, ok := s.persistNativeDevice(w, r, store, ac.UserID, p.SubscriberID, p.Device, p.EncryptionEnrolled)
-	if !ok {
+	answer := &codeWriter{ResponseWriter: w}
+	registeredID, devices, ok := s.persistNativeDevice(answer, r, store, ac.UserID, p.SubscriberID, p.Device, p.EncryptionEnrolled)
+	switch {
+	case ok:
+	case answer.code >= 500:
+		waitOn() // approving again writes the same device; a denial removes one that was written
+		return
+	default:
 		drop()
 		return
 	}
@@ -517,6 +531,17 @@ func (s *Server) handleNativePendingApprove(w http.ResponseWriter, r *http.Reque
 	}
 	s.logger.Info("native device pairing approved", "user_id", ac.UserID, "device_id", registeredID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deviceId": registeredID, "devices": devices})
+}
+
+// codeWriter remembers which answer was written.
+type codeWriter struct {
+	http.ResponseWriter
+	code int
+}
+
+func (a *codeWriter) WriteHeader(code int) {
+	a.code = code
+	a.ResponseWriter.WriteHeader(code)
 }
 
 // handleNativePendingDeny deletes the signed-in user's pending device at once,

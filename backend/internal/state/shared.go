@@ -574,7 +574,7 @@ func (s *Store) upsertSubscriptionShared(sub NotificationSubscription) error {
  user_agent = excluded.user_agent, updated_at = excluded.updated_at, sso_issuer = excluded.sso_issuer,
  sso_client_id = excluded.sso_client_id, sso_subject = excluded.sso_subject, sso_sid = excluded.sso_sid,
  sso_issued_at = excluded.sso_issued_at, session_mark = excluded.session_mark`,
-			s.org(), s.sid(), sub.Endpoint, sealed, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq,
+			s.org(), s.sid(), sub.Endpoint, sealed, sub.P256DH, "", sub.UpdatedAt, seq,
 			sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject, sub.SSOSID, sub.SSOIssuedAt, sub.SessionMark)
 		return err
 	})
