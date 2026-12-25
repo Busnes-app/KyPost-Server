@@ -277,7 +277,11 @@ func (p *Poller) postSealed(ctx context.Context, uc userCtx, key kycalendar.Inbo
 		// A KyCalendar that takes version 2 refuses the older body for good.
 		object, code := calpart.Parse(item.ICS, item.Method)
 		var skeleton []byte
-		if code == calpart.None {
+		switch {
+		case code != calpart.None:
+		case item.Method == "REPLY" && !strings.EqualFold(object.Attendee, item.From):
+			code = calpart.NotAMeeting
+		default:
 			skeleton, code = object.Skeleton()
 		}
 		if code != calpart.None {
