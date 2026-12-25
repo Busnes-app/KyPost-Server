@@ -489,6 +489,31 @@ func (s *Store) ReadOutbound(ctx context.Context, master []byte, id string) (Out
 	return job, statuses, sent, tx.Commit()
 }
 
+// OutboundProgress says how far job id got: "" when it isn't in the outbox, "failed" when every
+// delivery failed for good, "uncertain" when one may have gone out or not and the outbox won't
+// try it again (quarantined, or its attempt never ended), "submitting" while an attempt runs,
+// and "queued" otherwise: accepted, or still the outbox's to finish. open says that the outbox
+// may still deliver something. Unlike ReadOutbound's, the error never stands for a job that isn't there.
+func (s *Store) OutboundProgress(ctx context.Context, id string) (progress string, open bool, err error) {
+	if s.shared != nil {
+		return s.outboundProgressShared(ctx, id)
+	}
+	err = s.db.QueryRowContext(ctx, outboundProgress("unixepoch()")+"outbox_deliveries WHERE job=?", id).Scan(&progress, &open)
+	return progress, open, err
+}
+
+// outboundProgress is the start of OutboundProgress's query, with now as the database's clock. A
+// delivery being submitted has the time of its claim in next_attempt; one from before that was
+// kept has 0, and its server is long gone.
+func outboundProgress(now string) string {
+	running := "state='submitting' AND next_attempt>" + now + "-" + strconv.Itoa(int(submittingGrace/time.Second))
+	return `SELECT CASE WHEN count(*)=0 THEN ''
+	 WHEN count(CASE WHEN state IN ('uncertain','quarantined') OR state='submitting' AND NOT (` + running + `) THEN 1 END)>0 THEN 'uncertain'
+	 WHEN count(CASE WHEN state='submitting' THEN 1 END)>0 THEN 'submitting'
+	 WHEN count(CASE WHEN state<>'failed' THEN 1 END)=0 THEN 'failed' ELSE 'queued' END,
+	 count(CASE WHEN state IN ('queued','retryable') OR ` + running + ` THEN 1 END)>0 FROM `
+}
+
 // ClaimOutbound runs under current domain/directory/users/key/device/alias
 // authority. Its durable claim is the authorization boundary; release all
 // authority locks before network I/O. A submitting/crashed job is never reclaimed
@@ -516,11 +541,11 @@ func (s *Store) ClaimOutbound(ctx context.Context, master []byte, id string, seq
 	if err != nil {
 		return OutboundDelivery{}, "", err
 	}
-	query := "UPDATE outbox_deliveries SET state='submitting',claim=?,attempts=attempts+1,next_attempt=? WHERE job=? AND sequence=?"
+	query := "UPDATE outbox_deliveries SET state='submitting',claim=?,attempts=attempts+1,next_attempt=unixepoch() WHERE job=? AND sequence=?" // see outboundProgress
 	if s.table {
 		query += " AND next_attempt<=unixepoch()"
 	}
-	result, err := tx.ExecContext(ctx, query, claim, time.Now().Add(unconfirmedLimit).Unix(), id, sequence)
+	result, err := tx.ExecContext(ctx, query, claim, id, sequence)
 	if err != nil {
 		return OutboundDelivery{}, "", err
 	}
@@ -613,7 +638,7 @@ func (s *Store) completeOutbound(ctx context.Context, master []byte, id string, 
 		retryAt = retryDelay
 	}
 	if outcome == "uncertain" {
-		nextAttempt = "next_attempt+?" // the time from its claim, until which it may still be confirmed
+		nextAttempt = "next_attempt+?" // still the time of its claim, see unconfirmedLimit
 	}
 	if _, err = tx.ExecContext(ctx, "UPDATE outbox_deliveries SET state=?,next_attempt="+nextAttempt+" WHERE job=? AND sequence=?", outcome, retryAt, id, sequence); err != nil {
 		return err
@@ -1231,7 +1256,8 @@ func expiryEnding(job OutboundJob, statuses []OutboundStatus, now time.Time) (en
 	return ending, false, nil
 }
 
-// submittingGrace is how long after expiry an in-flight submission may still finish.
+// submittingGrace is longer than any submission takes: how long after expiry one may still
+// finish, and after which one that never ended is taken for dead (outboundProgress).
 const submittingGrace = 15 * time.Minute
 
 // HasPendingOutbound is a scheduling hint for a ledger-selected mailbox directory.

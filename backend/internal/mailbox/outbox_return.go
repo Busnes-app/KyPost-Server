@@ -246,7 +246,7 @@ func returned(job OutboundJob, statuses []OutboundStatus, sent int64, refused []
 		case "quarantined":
 			was[st.Sequence] = st.State
 		case "submitting", "uncertain":
-			if st.NextAttempt > 0 && st.NextAttempt <= now.Unix() {
+			if st.NextAttempt > 0 && st.NextAttempt <= now.Add(-unconfirmedLimit).Unix() { // the time of its claim
 				was[st.Sequence] = st.State
 			} else {
 				others = true
@@ -357,11 +357,11 @@ func (s *Store) returnFile(ctx context.Context, master []byte, fn func(returnTx)
 func (s *Store) UnfinishedOutbound(ctx context.Context, now time.Time) ([]string, error) {
 	var ids []string
 	var err error
-	limit := now.Add(unconfirmedLimit).Unix()
+	claimed := now.Add(-unconfirmedLimit).Unix()
 	if s.shared != nil {
-		ids, err = s.unfinishedShared(ctx, now.Unix(), limit)
+		ids, err = s.unfinishedShared(ctx, now.Unix(), claimed)
 	} else {
-		ids, err = s.unfinishedFile(ctx, now.Unix(), limit)
+		ids, err = s.unfinishedFile(ctx, now.Unix(), claimed)
 	}
 	return slices.DeleteFunc(ids, func(id string) bool { return !ownCopyDue(s.namespace, id) }), err
 }
@@ -369,18 +369,18 @@ func (s *Store) UnfinishedOutbound(ctx context.Context, now time.Time) ([]string
 // unfinishedWhere picks them; d is the delivery, o its job.
 const unfinishedWhere = `d.state='quarantined' OR (d.state IN ('submitting','uncertain') AND d.next_attempt<=?) OR (d.state='failed' AND o.sent_reserved=1)`
 
-func (s *Store) unfinishedFile(ctx context.Context, now, limit int64) ([]string, error) {
+func (s *Store) unfinishedFile(ctx context.Context, now, claimed int64) ([]string, error) {
 	const unnoted = " FROM outbox_deliveries WHERE state IN ('submitting','uncertain') AND next_attempt=0"
 	var old bool
 	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1"+unnoted+")").Scan(&old); err != nil {
 		return nil, err
 	}
 	if old {
-		if _, err := s.db.ExecContext(ctx, "UPDATE outbox_deliveries SET next_attempt=? WHERE state IN ('submitting','uncertain') AND next_attempt=0", limit); err != nil {
+		if _, err := s.db.ExecContext(ctx, "UPDATE outbox_deliveries SET next_attempt=? WHERE state IN ('submitting','uncertain') AND next_attempt=0", now); err != nil {
 			return nil, err
 		}
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT DISTINCT o.id,o.created_at FROM outbox o JOIN outbox_deliveries d ON d.job=o.id WHERE "+unfinishedWhere+" ORDER BY o.created_at,o.id", now)
+	rows, err := s.db.QueryContext(ctx, "SELECT DISTINCT o.id,o.created_at FROM outbox o JOIN outbox_deliveries d ON d.job=o.id WHERE "+unfinishedWhere+" ORDER BY o.created_at,o.id", claimed)
 	if err != nil {
 		return nil, err
 	}

@@ -112,17 +112,17 @@ func (r returnShared) used() (int64, error) {
 }
 
 // unfinishedShared is unfinishedFile on the shared layout.
-func (s *Store) unfinishedShared(ctx context.Context, now, limit int64) (ids []string, err error) {
+func (s *Store) unfinishedShared(ctx context.Context, now, claimed int64) (ids []string, err error) {
 	err = s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET next_attempt = $3
- WHERE org_id = $1 AND mailbox_id = $2 AND state IN ('submitting', 'uncertain') AND next_attempt = 0`, s.org(), s.mbx(), limit); err != nil {
+ WHERE org_id = $1 AND mailbox_id = $2 AND state IN ('submitting', 'uncertain') AND next_attempt = 0`, s.org(), s.mbx(), now); err != nil {
 			return err
 		}
 		rows, err := tx.Query(ctx, `SELECT o.id FROM kypost_mail.outbox AS o
  WHERE o.org_id = $1 AND o.mailbox_id = $2 AND EXISTS (SELECT 1 FROM kypost_mail.outbox_deliveries AS d
   WHERE d.org_id = $1 AND d.mailbox_id = $2 AND d.job = o.id AND (d.state = 'quarantined'
    OR (d.state IN ('submitting', 'uncertain') AND d.next_attempt <= $3) OR (d.state = 'failed' AND o.sent_reserved = 1)))
- ORDER BY o.created_at, o.id`, s.org(), s.mbx(), now)
+ ORDER BY o.created_at, o.id`, s.org(), s.mbx(), claimed)
 		if err != nil {
 			return err
 		}
