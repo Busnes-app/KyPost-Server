@@ -10,7 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -92,13 +92,19 @@ func (f *arrivalFixture) setKey(t *testing.T) kycalendar.InboxKey {
 
 func (f *arrivalFixture) mail(t *testing.T, ics string) []byte {
 	t.Helper()
+	return f.signed(t, "guests.test", ics)
+}
+
+// signed is a mail from guest at domain.
+func (f *arrivalFixture) signed(t *testing.T, domain, ics string) []byte {
+	t.Helper()
 	method := "REPLY"
 	if strings.Contains(ics, "METHOD:REQUEST") {
 		method = "REQUEST"
 	}
-	raw := "From: guest@guests.test\r\nTo: one@example.test\r\nSubject: answer\r\nMIME-Version: 1.0\r\nContent-Type: text/calendar; method=" + method + "; charset=utf-8\r\n\r\n" + ics
+	raw := "From: guest@" + domain + "\r\nTo: one@example.test\r\nSubject: answer\r\nMIME-Version: 1.0\r\nContent-Type: text/calendar; method=" + method + "; charset=utf-8\r\n\r\n" + ics
 	var out bytes.Buffer
-	if err := dkim.Sign(&out, strings.NewReader(raw), &dkim.SignOptions{Domain: "guests.test", Selector: "s", Signer: f.sign, HeaderKeys: []string{"From", "MIME-Version", "Content-Type"}}); err != nil {
+	if err := dkim.Sign(&out, strings.NewReader(raw), &dkim.SignOptions{Domain: domain, Selector: "s", Signer: f.sign, HeaderKeys: []string{"From", "MIME-Version", "Content-Type"}}); err != nil {
 		t.Fatal(err)
 	}
 	return out.Bytes()
@@ -256,39 +262,95 @@ func TestCalendarLookedReachesTheMailbox(t *testing.T) {
 	}
 }
 
-// At most four searches run at a time, each until it has really ended. A mail that finds no room, and
-// an ordinary mail, arrive in their usual time.
-func TestCalendarSearchesAreBounded(t *testing.T) {
+// A DNS server that never answers holds up its own domain's lookups alone. Nobody holds a slot while
+// waiting, a mail beside them still gets its part, and each goes on after two seconds at the latest.
+func TestCalendarSlowDNSHoldsUpNobodyElse(t *testing.T) {
 	f := newArrivalFixture(t)
 	f.setKey(t)
 	release := make(chan struct{})
 	var asked atomic.Int32
-	f.dns(t, func(context.Context) ([]string, error) { asked.Add(1); <-release; return nil, errors.New("late") })
+	record := "v=DKIM1; k=ed25519; p=" + base64.StdEncoding.EncodeToString(f.sign.Public().(ed25519.PublicKey))
+	f.r.calendarTXT = func(context.Context) func(string) ([]string, error) {
+		return func(name string) ([]string, error) {
+			if strings.HasSuffix(name, ".slow.test") {
+				asked.Add(1)
+				<-release
+			}
+			return []string{record}, nil
+		}
+	}
 	d := ingress.Delivery{State: "staged", Bindings: f.bindings(t)}
-	raw := f.mail(t, arrivalReply)
+	good := f.mail(t, arrivalReply)
+	many := calendarLookupsDomain + 4
 	var all sync.WaitGroup
-	for range cap(calendarSlots) {
+	for i := range many {
+		// Another name below the same domain each time.
+		raw := f.signed(t, fmt.Sprintf("n%d.slow.test", i), strings.Replace(arrivalReply, "guests.test", fmt.Sprintf("n%d.slow.test", i), 1))
 		all.Go(func() {
+			start := time.Now()
 			if parts := f.r.calendarParts(context.Background(), d, raw, ingress.ScanClean); parts != nil {
-				t.Error("a search that wasn't finished gave something")
+				t.Error("a search that wasn't finished says something")
+			}
+			if took := time.Since(start); took > calendarArrivalLimit+time.Second {
+				t.Errorf("a mail waited %s", took)
 			}
 		})
-	}
-	all.Wait() // each mail went on after its two seconds; the searches still hang
-	if n := int(asked.Load()); n != cap(calendarSlots) || len(calendarSlots) != n {
-		t.Fatalf("%d searches, %d slots taken", n, len(calendarSlots))
+		// Each gets past its own search and waits for DNS, as long as there is a place for the lookup.
+		eventually(t, "the lookups don't start", func() bool {
+			return int(asked.Load()) == min(i+1, calendarLookupsDomain) && len(calendarSlots) == 0
+		})
 	}
 	start := time.Now()
-	if parts := f.r.calendarParts(context.Background(), d, raw, ingress.ScanClean); parts != nil || int(asked.Load()) != cap(calendarSlots) {
-		t.Fatal("a fifth search ran")
+	parts := f.r.calendarParts(context.Background(), d, good, ingress.ScanClean)
+	if p := parts[f.one]; p == nil || p.ID == "" {
+		t.Fatalf("a mail from another domain has no part: %+v", p)
 	}
-	if took := time.Since(start); took > 500*time.Millisecond {
-		t.Fatalf("the fifth mail waited %s", took)
+	if took := time.Since(start); took > calendarArrivalLimit/2 {
+		t.Fatalf("it waited %s", took)
+	}
+	all.Wait()
+	if n := int(asked.Load()); n != calendarLookupsDomain {
+		t.Fatalf("%d lookups for one domain", n)
+	}
+	// The mails have gone on, the lookups still hang and keep their places.
+	if end := startLookup("s._domainkey.new.slow.test"); end != nil {
+		t.Fatal("a place was given back before its lookup ended")
 	}
 	close(release)
-	for end := time.Now().Add(10 * time.Second); len(calendarSlots) > 0; time.Sleep(time.Millisecond) {
+	eventually(t, "places stay taken", func() bool {
+		lookingUp.Lock()
+		defer lookingUp.Unlock()
+		return lookingUp.all == 0 && len(lookingUp.of) == 0 && len(calendarSlots) == 0
+	})
+}
+
+func TestCalendarLookupsAreBounded(t *testing.T) {
+	var ends []func()
+	for i := range calendarLookups {
+		end := startLookup(fmt.Sprintf("s._domainkey.d%d.test", i))
+		if end == nil {
+			t.Fatal("no place for", i)
+		}
+		ends = append(ends, end)
+	}
+	if startLookup("s._domainkey.more.test") != nil {
+		t.Fatal("more lookups than the process may have")
+	}
+	for _, end := range ends {
+		end()
+	}
+	if end := startLookup("s._domainkey.more.test"); end == nil {
+		t.Fatal("no place after all ended")
+	} else {
+		end()
+	}
+}
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); !ok(); time.Sleep(time.Millisecond) {
 		if time.Now().After(end) {
-			t.Fatal("slots stay taken")
+			t.Fatal(what)
 		}
 	}
 }

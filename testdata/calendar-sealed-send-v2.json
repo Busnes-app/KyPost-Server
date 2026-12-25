@@ -320,7 +320,10 @@
           "put": "END:VEVENT\r\nBEGIN:VTODO\r\nUID:t1\r\nDTSTAMP:20261225T090000Z\r\nEND:VTODO\r\n",
           "answer": "bad_ics"
         },
-        {"name": "text after the calendar", "find": "END:VCALENDAR\r\n", "put": "END:VCALENDAR\r\nhello\r\n", "answer": "bad_ics"}
+        {"name": "text after the calendar", "find": "END:VCALENDAR\r\n", "put": "END:VCALENDAR\r\nhello\r\n", "answer": "bad_ics"},
+        {"name": "DTSTART without a zone", "find": "DTSTART;TZID=Europe/Berlin:20270112T120000", "put": "DTSTART:20270112T120000", "answer": "bad_ics"},
+        {"name": "DTEND without a zone", "find": "DTEND;TZID=Europe/Berlin:20270112T130000", "put": "DTEND:20270112T130000", "answer": "bad_ics"},
+        {"name": "DTEND in UTC", "find": "DTEND;TZID=Europe/Berlin:20270112T130000", "put": "DTEND:20270112T120000Z", "answer": ""}
       ]
     },
     {
@@ -406,7 +409,14 @@
           "find": "UID:standup-1\r\nSEQUENCE:1\r\nDTSTAMP:20261225T090000Z\r\nRECURRENCE-ID",
           "put": "UID:standup-2\r\nSEQUENCE:1\r\nDTSTAMP:20261225T090000Z\r\nRECURRENCE-ID",
           "answer": "bad_ics"
-        }
+        },
+        {"name": "RECURRENCE-ID without a zone", "find": "RECURRENCE-ID;TZID=Europe/Berlin:", "put": "RECURRENCE-ID:", "answer": "bad_ics"},
+        {"name": "EXDATE without a zone", "find": "EXDATE;TZID=Europe/Berlin:", "put": "EXDATE:", "answer": "bad_ics"},
+        {"name": "EXDATE, the second one without a zone", "find": "EXDATE;TZID=Europe/Berlin:20270118T090000", "put": "EXDATE:20270118T080000Z,20270201T090000", "answer": "bad_ics"},
+        {"name": "RDATE without a zone", "find": "STATUS:CONFIRMED\r\nSUMMARY:Standup\r\nORGANIZER;CN=Anna Beispiel:mailto:anna@example.com\r\nATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@example.net\r\nEND:VEVENT\r\nBEGIN:VEVENT", "put": "RDATE:20270401T090000\r\nSTATUS:CONFIRMED\r\nSUMMARY:Standup\r\nORGANIZER;CN=Anna Beispiel:mailto:anna@example.com\r\nATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@example.net\r\nEND:VEVENT\r\nBEGIN:VEVENT", "answer": "bad_ics"},
+        {"name": "RDATE with a period without a zone", "find": "EXDATE;TZID=Europe/Berlin:20270118T090000", "put": "RDATE;VALUE=PERIOD:20270401T090000/PT1H", "answer": "bad_ics"},
+        {"name": "RDATE with a period that ends without a zone", "find": "EXDATE;TZID=Europe/Berlin:20270118T090000", "put": "RDATE;VALUE=PERIOD:20270401T090000Z/20270401T100000", "answer": "bad_ics"},
+        {"name": "RDATE with a period in UTC", "find": "EXDATE;TZID=Europe/Berlin:20270118T090000", "put": "RDATE;VALUE=PERIOD:20270401T090000Z/PT1H", "answer": ""}
       ]
     },
     {
@@ -459,7 +469,9 @@
           "put": "ATTENDEE:mailto:bob@example.net\r\nATTENDEE:mailto:cleo@example.net\r\n",
           "answer": "bad_ics"
         },
-        {"name": "somebody else is the ATTENDEE", "find": "mailto:bob@example.net", "put": "mailto:cleo@example.net", "answer": "bad_recipient"}
+        {"name": "somebody else is the ATTENDEE", "find": "mailto:bob@example.net", "put": "mailto:cleo@example.net", "answer": "bad_recipient"},
+        {"name": "DTSTART without a zone", "find": "DTSTART;TZID=Europe/Berlin:20270112T120000", "put": "DTSTART:20270112T120000", "answer": "bad_ics"},
+        {"name": "DTEND without a zone", "find": "DTEND;TZID=Europe/Berlin:20270112T130000", "put": "DTEND:20270112T130000", "answer": "bad_ics"}
       ]
     },
     {
@@ -507,10 +519,1078 @@
           "find": "ATTENDEE;CN=Anna Beispiel;PARTSTAT=ACCEPTED:mailto:anna@example.com\r\n",
           "put": "ATTENDEE;CN=Anna Beispiel;PARTSTAT=ACCEPTED:mailto:anna@example.com\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:cleo@example.net\r\n",
           "answer": "bad_ics"
-        }
+        },
+        {"name": "DTSTART without a zone", "find": "DTSTART:20270113T090000Z", "put": "DTSTART:20270113T090000", "answer": "bad_ics"},
+        {"name": "DTEND without a zone", "find": "DTEND:20270113T100000Z", "put": "DTEND:20270113T100000", "answer": "bad_ics"},
+        {"name": "an answer for one date without a zone", "find": "DTSTAMP:20261226T100000Z", "put": "RECURRENCE-ID:20270113T090000\r\nDTSTAMP:20261226T100000Z", "answer": ""}
       ]
     }
   ],
+  "mails": [
+    {
+      "name": "an invitation", "object": "request", "record": "",
+      "changes": [],
+      "subject": "Invitation: Lunch",
+      "text": [
+        "Anna Beispiel (anna@example.com) invites you to an event.",
+        "",
+        "What: Lunch",
+        "When: Tuesday 12 January 2027, 12:00 to 13:00 (Europe/Berlin)",
+        "Where: Café Süd, Berlin",
+        "",
+        "To answer, use your mail program's own button, such as Yes or Accept. You can also reply to this mail.",
+        "",
+        "Description:",
+        "  Bring the plans.",
+        "  See you there."
+      ]
+    },
+    {
+      "name": "the first invitation, with a SEQUENCE of 3", "object": "request", "record": "",
+      "changes": [
+        {"find": "SEQUENCE:0", "put": "SEQUENCE:3"}
+      ],
+      "subject": "Invitation: Lunch",
+      "text": [
+        "Anna Beispiel (anna@example.com) invites you to an event.",
+        "",
+        "What: Lunch",
+        "When: Tuesday 12 January 2027, 12:00 to 13:00 (Europe/Berlin)",
+        "Where: Café Süd, Berlin",
+        "",
+        "To answer, use your mail program's own button, such as Yes or Accept. You can also reply to this mail.",
+        "",
+        "Description:",
+        "  Bring the plans.",
+        "  See you there."
+      ]
+    },
+    {
+      "name": "the same object as a change", "object": "request", "record": "changed",
+      "changes": [
+        {"find": "SEQUENCE:0", "put": "SEQUENCE:3"}
+      ],
+      "subject": "Changed: Lunch",
+      "text": [
+        "Anna Beispiel (anna@example.com) has changed an event you are invited to.",
+        "",
+        "What: Lunch",
+        "When: Tuesday 12 January 2027, 12:00 to 13:00 (Europe/Berlin)",
+        "Where: Café Süd, Berlin",
+        "",
+        "This replaces the earlier invitation. To answer, use your mail program's own button, such as Yes or Accept. You can also reply to this mail.",
+        "",
+        "Description:",
+        "  Bring the plans.",
+        "  See you there."
+      ]
+    },
+    {
+      "name": "a whole day", "object": "all day", "record": "",
+      "changes": [
+        {"find": "DTEND;VALUE=DATE:20270303", "put": "DTEND;VALUE=DATE:20270302"}
+      ],
+      "subject": "Invitation: Fair",
+      "text": [
+        "Anna Beispiel (anna@example.com) invites you to an event.",
+        "",
+        "What: Fair",
+        "When: Monday 1 March 2027 (all day)",
+        "Status: not confirmed yet",
+        "",
+        "To answer, use your mail program's own button, such as Yes or Accept. You can also reply to this mail."
+      ]
+    },
+    {
+      "name": "several days, not confirmed", "object": "all day", "record": "",
+      "changes": [],
+      "subject": "Invitation: Fair",
+      "text": [
+        "Anna Beispiel (anna@example.com) invites you to an event.",
+        "",
+        "What: Fair",
+        "When: Monday 1 March 2027 to Tuesday 2 March 2027 (all day)",
+        "Status: not confirmed yet",
+        "",
+        "To answer, use your mail program's own button, such as Yes or Accept. You can also reply to this mail."
+      ]
+    },
+    {
+      "name": "repeating, with one changed date", "object": "repeating, with one changed date", "record": "changed",
+      "changes": [],
+      "subject": "Changed: Standup",
+      "text": [
+        "Anna Beispiel (anna@example.com) has changed an event you are invited to.",
+        "",
+        "What: Standup",
+        "When: Monday 11 January 2027, 09:00 to 09:15 (Europe/Berlin)",
+        "Repeats: every week, 10 times",
+        "",
+        "Different dates:",
+        "  Not on Monday 18 January 2027, 09:00 (Europe/Berlin)",
+        "  Monday 25 January 2027, 09:00 (Europe/Berlin) is now Monday 25 January 2027, 10:00 to 10:15 (Europe/Berlin)",
+        "",
+        "This replaces the earlier invitation. To answer, use your mail program's own button, such as Yes or Accept. You can also reply to this mail."
+      ]
+    },
+    {
+      "name": "every two weeks until a day, with another title and place on one date", "object": "repeating, with one changed date", "record": "",
+      "changes": [
+        {"find": "RRULE:FREQ=WEEKLY;COUNT=10", "put": "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;UNTIL=20270401T070000Z"},
+        {"find": "DTEND;TZID=Europe/Berlin:20270125T101500\r\nSTATUS:CONFIRMED\r\nSUMMARY:Standup", "put": "DTEND;TZID=Europe/Berlin:20270125T101500\r\nSTATUS:CONFIRMED\r\nLOCATION:Room 2\r\nSUMMARY:Review"}
+      ],
+      "subject": "Invitation: Standup",
+      "text": [
+        "Anna Beispiel (anna@example.com) invites you to an event.",
+        "",
+        "What: Standup",
+        "When: Monday 11 January 2027, 09:00 to 09:15 (Europe/Berlin)",
+        "Repeats: every 2 weeks on Monday and Wednesday, until 1 April 2027",
+        "",
+        "Different dates:",
+        "  Not on Monday 18 January 2027, 09:00 (Europe/Berlin)",
+        "  Monday 25 January 2027, 09:00 (Europe/Berlin) is now Monday 25 January 2027, 10:00 to 10:15 (Europe/Berlin), What: Review, Where: Room 2",
+        "",
+        "To answer, use your mail program's own button, such as Yes or Accept. You can also reply to this mail."
+      ]
+    },
+    {
+      "name": "a rule that is not worded", "object": "repeating, with one changed date", "record": "",
+      "changes": [
+        {"find": "RRULE:FREQ=WEEKLY;COUNT=10", "put": "RRULE:FREQ=MONTHLY;BYDAY=2MO"}
+      ],
+      "subject": "Invitation: Standup",
+      "text": [
+        "Anna Beispiel (anna@example.com) invites you to an event.",
+        "",
+        "What: Standup",
+        "When: Monday 11 January 2027, 09:00 to 09:15 (Europe/Berlin)",
+        "Repeats: yes. Your calendar program shows the dates.",
+        "",
+        "Different dates:",
+        "  Not on Monday 18 January 2027, 09:00 (Europe/Berlin)",
+        "  Monday 25 January 2027, 09:00 (Europe/Berlin) is now Monday 25 January 2027, 10:00 to 10:15 (Europe/Berlin)",
+        "",
+        "To answer, use your mail program's own button, such as Yes or Accept. You can also reply to this mail."
+      ]
+    },
+    {
+      "name": "more than ten different dates", "object": "repeating, with one changed date", "record": "changed",
+      "changes": [
+        {"find": "RRULE:FREQ=WEEKLY;COUNT=10", "put": "RRULE:FREQ=DAILY"},
+        {"find": "20270118T090000", "put": "20270201T090000,20270202T090000,20270203T090000,20270204T090000,20270205T090000,20270206T090000,20270207T090000,20270208T090000,20270209T090000,20270210T090000,20270211T090000,20270212T090000"}
+      ],
+      "subject": "Changed: Standup",
+      "text": [
+        "Anna Beispiel (anna@example.com) has changed an event you are invited to.",
+        "",
+        "What: Standup",
+        "When: Monday 11 January 2027, 09:00 to 09:15 (Europe/Berlin)",
+        "Repeats: every day",
+        "",
+        "Different dates:",
+        "  Not on Monday 1 February 2027, 09:00 (Europe/Berlin)",
+        "  Not on Tuesday 2 February 2027, 09:00 (Europe/Berlin)",
+        "  Not on Wednesday 3 February 2027, 09:00 (Europe/Berlin)",
+        "  Not on Thursday 4 February 2027, 09:00 (Europe/Berlin)",
+        "  Not on Friday 5 February 2027, 09:00 (Europe/Berlin)",
+        "  Not on Saturday 6 February 2027, 09:00 (Europe/Berlin)",
+        "  Not on Sunday 7 February 2027, 09:00 (Europe/Berlin)",
+        "  Not on Monday 8 February 2027, 09:00 (Europe/Berlin)",
+        "  Not on Tuesday 9 February 2027, 09:00 (Europe/Berlin)",
+        "  Not on Wednesday 10 February 2027, 09:00 (Europe/Berlin)",
+        "  and 3 more. Your calendar program shows them.",
+        "",
+        "This replaces the earlier invitation. To answer, use your mail program's own button, such as Yes or Accept. You can also reply to this mail."
+      ]
+    },
+    {
+      "name": "extra dates", "object": "repeating, with one changed date", "record": "",
+      "changes": [
+        {"find": "EXDATE;TZID=Europe/Berlin:20270118T090000", "put": "RDATE;VALUE=PERIOD:20270401T090000Z/PT1H30M,20270402T090000Z/20270402T100000Z"}
+      ],
+      "subject": "Invitation: Standup",
+      "text": [
+        "Anna Beispiel (anna@example.com) invites you to an event.",
+        "",
+        "What: Standup",
+        "When: Monday 11 January 2027, 09:00 to 09:15 (Europe/Berlin)",
+        "Repeats: every week, 10 times",
+        "",
+        "Different dates:",
+        "  Also on Thursday 1 April 2027, 09:00 (UTC), for 1 hour and 30 minutes",
+        "  Also on Friday 2 April 2027, 09:00 to 10:00 (UTC)",
+        "  Monday 25 January 2027, 09:00 (Europe/Berlin) is now Monday 25 January 2027, 10:00 to 10:15 (Europe/Berlin)",
+        "",
+        "To answer, use your mail program's own button, such as Yes or Accept. You can also reply to this mail."
+      ]
+    },
+    {
+      "name": "over a change of the clock", "object": "request", "record": "",
+      "changes": [
+        {"find": "20270112T120000", "put": "20270328T013000"},
+        {"find": "20270112T130000", "put": "20270328T033000"}
+      ],
+      "subject": "Invitation: Lunch",
+      "text": [
+        "Anna Beispiel (anna@example.com) invites you to an event.",
+        "",
+        "What: Lunch",
+        "When: Sunday 28 March 2027, 01:30 to 03:30 (Europe/Berlin)",
+        "Where: Café Süd, Berlin",
+        "",
+        "To answer, use your mail program's own button, such as Yes or Accept. You can also reply to this mail.",
+        "",
+        "Description:",
+        "  Bring the plans.",
+        "  See you there."
+      ]
+    },
+    {
+      "name": "the hour that repeats in autumn", "object": "request", "record": "",
+      "changes": [
+        {"find": "20270112T120000", "put": "20271031T024500"},
+        {"find": "20270112T130000", "put": "20271031T021500"}
+      ],
+      "subject": "Invitation: Lunch",
+      "text": [
+        "Anna Beispiel (anna@example.com) invites you to an event.",
+        "",
+        "What: Lunch",
+        "When: Sunday 31 October 2027, 02:45 (Europe/Berlin)",
+        "Where: Café Süd, Berlin",
+        "",
+        "To answer, use your mail program's own button, such as Yes or Accept. You can also reply to this mail.",
+        "",
+        "Description:",
+        "  Bring the plans.",
+        "  See you there."
+      ]
+    },
+    {
+      "name": "over midnight", "object": "request", "record": "",
+      "changes": [
+        {"find": "20270112T120000", "put": "20270112T230000"},
+        {"find": "20270112T130000", "put": "20270113T010000"}
+      ],
+      "subject": "Invitation: Lunch",
+      "text": [
+        "Anna Beispiel (anna@example.com) invites you to an event.",
+        "",
+        "What: Lunch",
+        "When: Tuesday 12 January 2027, 23:00 to Wednesday 13 January 2027, 01:00 (Europe/Berlin)",
+        "Where: Café Süd, Berlin",
+        "",
+        "To answer, use your mail program's own button, such as Yes or Accept. You can also reply to this mail.",
+        "",
+        "Description:",
+        "  Bring the plans.",
+        "  See you there."
+      ]
+    },
+    {
+      "name": "start and end in two zones", "object": "request", "record": "",
+      "changes": [
+        {"find": "DTEND;TZID=Europe/Berlin:20270112T130000", "put": "DTEND:20270112T120000Z"}
+      ],
+      "subject": "Invitation: Lunch",
+      "text": [
+        "Anna Beispiel (anna@example.com) invites you to an event.",
+        "",
+        "What: Lunch",
+        "When: Tuesday 12 January 2027, 12:00 (Europe/Berlin) to 12:00 (UTC)",
+        "Where: Café Süd, Berlin",
+        "",
+        "To answer, use your mail program's own button, such as Yes or Accept. You can also reply to this mail.",
+        "",
+        "Description:",
+        "  Bring the plans.",
+        "  See you there."
+      ]
+    },
+    {
+      "name": "a length", "object": "request", "record": "",
+      "changes": [
+        {"find": "DTEND;TZID=Europe/Berlin:20270112T130000", "put": "DURATION:PT1H30M"}
+      ],
+      "subject": "Invitation: Lunch",
+      "text": [
+        "Anna Beispiel (anna@example.com) invites you to an event.",
+        "",
+        "What: Lunch",
+        "When: Tuesday 12 January 2027, 12:00 (Europe/Berlin), for 1 hour and 30 minutes",
+        "Where: Café Süd, Berlin",
+        "",
+        "To answer, use your mail program's own button, such as Yes or Accept. You can also reply to this mail.",
+        "",
+        "Description:",
+        "  Bring the plans.",
+        "  See you there."
+      ]
+    },
+    {
+      "name": "links", "object": "request", "record": "",
+      "changes": [
+        {"find": "SUMMARY:Lunch\r\n", "put": "SUMMARY:Lunch\r\nURL:https://example.com/lunch\r\nCONFERENCE;VALUE=URI:https://example.com/room\r\n"}
+      ],
+      "subject": "Invitation: Lunch",
+      "text": [
+        "Anna Beispiel (anna@example.com) invites you to an event.",
+        "",
+        "What: Lunch",
+        "When: Tuesday 12 January 2027, 12:00 to 13:00 (Europe/Berlin)",
+        "Where: Café Süd, Berlin",
+        "Join: https://example.com/room",
+        "Link: https://example.com/lunch",
+        "",
+        "To answer, use your mail program's own button, such as Yes or Accept. You can also reply to this mail.",
+        "",
+        "Description:",
+        "  Bring the plans.",
+        "  See you there."
+      ]
+    },
+    {
+      "name": "a long title", "object": "request", "record": "",
+      "changes": [
+        {"find": "SUMMARY:Lunch", "put": "SUMMARY:Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe"}
+      ],
+      "subject": "Invitation: Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe…",
+      "text": [
+        "Anna Beispiel (anna@example.com) invites you to an event.",
+        "",
+        "What: Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe Größe",
+        "When: Tuesday 12 January 2027, 12:00 to 13:00 (Europe/Berlin)",
+        "Where: Café Süd, Berlin",
+        "",
+        "To answer, use your mail program's own button, such as Yes or Accept. You can also reply to this mail.",
+        "",
+        "Description:",
+        "  Bring the plans.",
+        "  See you there."
+      ]
+    },
+    {
+      "name": "a title and a name with direction marks", "object": "request", "record": "",
+      "changes": [
+        {"find": "SUMMARY:Lunch", "put": "SUMMARY:Lunch \u202egro.elpmaxe\u202c now"},
+        {"find": "CN=Anna Beispiel", "put": "CN=Anna \u2066(eve@example.com)\u2069\u200f"}
+      ],
+      "subject": "Invitation: Lunch gro.elpmaxe now",
+      "text": [
+        "Anna (eve@example.com) (anna@example.com) invites you to an event.",
+        "",
+        "What: Lunch gro.elpmaxe now",
+        "When: Tuesday 12 January 2027, 12:00 to 13:00 (Europe/Berlin)",
+        "Where: Café Süd, Berlin",
+        "",
+        "To answer, use your mail program's own button, such as Yes or Accept. You can also reply to this mail.",
+        "",
+        "Description:",
+        "  Bring the plans.",
+        "  See you there."
+      ]
+    },
+    {
+      "name": "no title and no name", "object": "request", "record": "",
+      "changes": [
+        {"find": "SUMMARY:Lunch\r\n", "put": ""},
+        {"find": ";CN=Anna Beispiel", "put": ""}
+      ],
+      "subject": "Invitation: (no title)",
+      "text": [
+        "anna@example.com invites you to an event.",
+        "",
+        "What: (no title)",
+        "When: Tuesday 12 January 2027, 12:00 to 13:00 (Europe/Berlin)",
+        "Where: Café Süd, Berlin",
+        "",
+        "To answer, use your mail program's own button, such as Yes or Accept. You can also reply to this mail.",
+        "",
+        "Description:",
+        "  Bring the plans.",
+        "  See you there."
+      ]
+    },
+    {
+      "name": "a cancellation", "object": "cancel", "record": "",
+      "changes": [],
+      "subject": "Cancelled: Lunch",
+      "text": [
+        "Anna Beispiel (anna@example.com) has cancelled this event for you.",
+        "",
+        "What: Lunch",
+        "When: Tuesday 12 January 2027, 12:00 to 13:00 (Europe/Berlin)",
+        "",
+        "Your calendar program can take it out of your calendar."
+      ]
+    },
+    {
+      "name": "a cancelled series", "object": "cancel", "record": "",
+      "changes": [
+        {"find": "SUMMARY:Lunch", "put": "RRULE:FREQ=WEEKLY;COUNT=10\r\nSUMMARY:Lunch"}
+      ],
+      "subject": "Cancelled: Lunch",
+      "text": [
+        "Anna Beispiel (anna@example.com) has cancelled this event for you.",
+        "",
+        "What: Lunch",
+        "When: Tuesday 12 January 2027, 12:00 to 13:00 (Europe/Berlin)",
+        "Repeats: every week, 10 times",
+        "",
+        "Your calendar program can take it out of your calendar."
+      ]
+    },
+    {
+      "name": "yes", "object": "reply", "record": "",
+      "changes": [],
+      "subject": "Accepted: Review",
+      "text": [
+        "Anna Beispiel (anna@example.com) has accepted your invitation.",
+        "",
+        "What: Review",
+        "When: Wednesday 13 January 2027, 09:00 to 10:00 (UTC)",
+        "",
+        "Note:",
+        "  Ten minutes late"
+      ]
+    },
+    {
+      "name": "maybe", "object": "reply", "record": "",
+      "changes": [
+        {"find": "PARTSTAT=ACCEPTED", "put": "PARTSTAT=TENTATIVE"}
+      ],
+      "subject": "Maybe: Review",
+      "text": [
+        "Anna Beispiel (anna@example.com) may come: the answer to your invitation is Maybe.",
+        "",
+        "What: Review",
+        "When: Wednesday 13 January 2027, 09:00 to 10:00 (UTC)",
+        "",
+        "Note:",
+        "  Ten minutes late"
+      ]
+    },
+    {
+      "name": "no, without title and note", "object": "reply", "record": "",
+      "changes": [
+        {"find": "PARTSTAT=ACCEPTED", "put": "PARTSTAT=DECLINED"},
+        {"find": "SUMMARY:Review\r\nCOMMENT:Ten minutes late\r\n", "put": ""}
+      ],
+      "subject": "Declined: (no title)",
+      "text": [
+        "Anna Beispiel (anna@example.com) has declined your invitation.",
+        "",
+        "What: (no title)",
+        "When: Wednesday 13 January 2027, 09:00 to 10:00 (UTC)"
+      ]
+    },
+    {
+      "name": "an answer for one date", "object": "reply", "record": "",
+      "changes": [
+        {"find": "DTSTAMP:20261226T100000Z", "put": "RECURRENCE-ID:20270113T090000Z\r\nDTSTAMP:20261226T100000Z"}
+      ],
+      "subject": "Accepted: Review",
+      "text": [
+        "Anna Beispiel (anna@example.com) has accepted your invitation.",
+        "",
+        "What: Review",
+        "When: Wednesday 13 January 2027, 09:00 to 10:00 (UTC)",
+        "Only for: Wednesday 13 January 2027, 09:00 (UTC)",
+        "",
+        "Note:",
+        "  Ten minutes late"
+      ]
+    },
+    {
+      "name": "an answer for one date without a zone", "object": "reply", "record": "",
+      "changes": [
+        {"find": "DTSTAMP:20261226T100000Z", "put": "RECURRENCE-ID:20270113T090000\r\nDTSTAMP:20261226T100000Z"},
+        {"find": "DTSTART:20270113T090000Z\r\nDTEND:20270113T100000Z\r\n", "put": ""}
+      ],
+      "subject": "Accepted: Review",
+      "text": [
+        "Anna Beispiel (anna@example.com) has accepted your invitation.",
+        "",
+        "What: Review",
+        "Only for: Wednesday 13 January 2027, 09:00",
+        "",
+        "Note:",
+        "  Ten minutes late"
+      ]
+    },
+    {
+      "name": "a cancellation as a change", "object": "cancel", "record": "changed",
+      "changes": [],
+      "answer": "bad_seal"
+    },
+    {
+      "name": "an answer as a change", "object": "reply", "record": "changed",
+      "changes": [],
+      "answer": "bad_seal"
+    },
+    {
+      "name": "an unknown record", "object": "request", "record": "new",
+      "changes": [],
+      "answer": "bad_seal"
+    },
+    {
+      "name": "a record in capitals", "object": "request", "record": "Changed",
+      "changes": [],
+      "answer": "bad_seal"
+    }
+  ],
+  "senders": {
+    "dns": {
+      "test._domainkey.example-net.20230601.gappssmtp.com": "v=DKIM1; k=ed25519; p=1CGTZ3pOux+cbRqy0vcSdU+5SRvcDhMYwJG3FRDHJQo=",
+      "test._domainkey.example-org.20230601.gappssmtp.com": "v=DKIM1; k=ed25519; p=1CGTZ3pOux+cbRqy0vcSdU+5SRvcDhMYwJG3FRDHJQo=",
+      "test._domainkey.example.net": "v=DKIM1; k=ed25519; p=1CGTZ3pOux+cbRqy0vcSdU+5SRvcDhMYwJG3FRDHJQo=",
+      "test._domainkey.example.onmicrosoft.com": "v=DKIM1; k=ed25519; p=1CGTZ3pOux+cbRqy0vcSdU+5SRvcDhMYwJG3FRDHJQo=",
+      "test._domainkey.example.org": "v=DKIM1; k=ed25519; p=1CGTZ3pOux+cbRqy0vcSdU+5SRvcDhMYwJG3FRDHJQo=",
+      "test._domainkey.icloud.com": "v=DKIM1; k=ed25519; p=1CGTZ3pOux+cbRqy0vcSdU+5SRvcDhMYwJG3FRDHJQo="
+    },
+    "mails": [
+      {
+        "name": "signed by the From domain", "from": "bob@example.net", "proof": "sender",
+        "lines": [
+          "DKIM-Signature: a=ed25519-sha256; bh=Cu2yPNy89QJruPI2xVkSF7wxS8UDrFvIPpZlQT6t5uA=;",
+          " c=simple/simple; d=example.net; h=From:Subject:Content-Type:MIME-Version;",
+          " s=test; t=1798196615; v=1;",
+          " b=ACszeRZKucSlhKXntNFjB8IjLywg5ljIISTqVRPkSAv0tM9Yun5P+DTJtl/IyFOj9qvYUt20",
+          " z0JsMso9E9nTAQ==",
+          "From: Bob Beispiel <bob@example.net>",
+          "To: anna@example.com",
+          "Subject: Accepted: Review",
+          "MIME-Version: 1.0",
+          "Content-Type: text/calendar; charset=utf-8; method=REPLY",
+          "",
+          "BEGIN:VCALENDAR",
+          "VERSION:2.0",
+          "PRODID:-//Example//Calendar//EN",
+          "METHOD:REPLY",
+          "BEGIN:VEVENT",
+          "UID:review-1",
+          "SEQUENCE:0",
+          "DTSTAMP:20261226T100000Z",
+          "DTSTART:20270113T090000Z",
+          "ORGANIZER:mailto:anna@example.com",
+          "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+          "END:VEVENT",
+          "END:VCALENDAR"
+        ]
+      },
+      {
+        "name": "i= names the sender", "from": "bob@example.net", "proof": "sender",
+        "lines": [
+          "DKIM-Signature: a=ed25519-sha256; bh=Cu2yPNy89QJruPI2xVkSF7wxS8UDrFvIPpZlQT6t5uA=;",
+          " c=simple/simple; d=example.net; h=From:Subject:Content-Type:MIME-Version;",
+          " i=bob@example.net; s=test; t=1798196615; v=1;",
+          " b=QtJF0tslmfOhyLA5L7Vpe6abHDhyGry3H0Ilrq7gkU7cxyYBOPDggcNizDNMVQMOLOOv4Q1k",
+          " ch+xvhfdvDvECw==",
+          "From: Bob Beispiel <bob@example.net>",
+          "To: anna@example.com",
+          "Subject: Accepted: Review",
+          "MIME-Version: 1.0",
+          "Content-Type: text/calendar; charset=utf-8; method=REPLY",
+          "",
+          "BEGIN:VCALENDAR",
+          "VERSION:2.0",
+          "PRODID:-//Example//Calendar//EN",
+          "METHOD:REPLY",
+          "BEGIN:VEVENT",
+          "UID:review-1",
+          "SEQUENCE:0",
+          "DTSTAMP:20261226T100000Z",
+          "DTSTART:20270113T090000Z",
+          "ORGANIZER:mailto:anna@example.com",
+          "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+          "END:VEVENT",
+          "END:VCALENDAR"
+        ]
+      },
+      {
+        "name": "a foreign i=", "from": "bob@example.net", "proof": "",
+        "lines": [
+          "DKIM-Signature: a=ed25519-sha256; bh=Cu2yPNy89QJruPI2xVkSF7wxS8UDrFvIPpZlQT6t5uA=;",
+          " c=simple/simple; d=example.net; h=From:Subject:Content-Type:MIME-Version;",
+          " i=eve@example.net; s=test; t=1798196615; v=1;",
+          " b=WAn+S0CJJCn++AuPCtNftyZizdPypZEMYHG+RK76varlEGQQX9uLEFkF8qq/iwOafubn4cy9",
+          " 0ilBoXLszxsMBA==",
+          "From: Bob Beispiel <bob@example.net>",
+          "To: anna@example.com",
+          "Subject: Accepted: Review",
+          "MIME-Version: 1.0",
+          "Content-Type: text/calendar; charset=utf-8; method=REPLY",
+          "",
+          "BEGIN:VCALENDAR",
+          "VERSION:2.0",
+          "PRODID:-//Example//Calendar//EN",
+          "METHOD:REPLY",
+          "BEGIN:VEVENT",
+          "UID:review-1",
+          "SEQUENCE:0",
+          "DTSTAMP:20261226T100000Z",
+          "DTSTART:20270113T090000Z",
+          "ORGANIZER:mailto:anna@example.com",
+          "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+          "END:VEVENT",
+          "END:VCALENDAR"
+        ]
+      },
+      {
+        "name": "only From is covered", "from": "bob@example.net", "proof": "sender_partly",
+        "lines": [
+          "DKIM-Signature: a=ed25519-sha256; bh=Cu2yPNy89QJruPI2xVkSF7wxS8UDrFvIPpZlQT6t5uA=;",
+          " c=simple/simple; d=example.net; h=From; s=test; t=1798196615; v=1;",
+          " b=uBkojBnHIDhtBQGGaURUsVGPDJGYe3Kz8IuhK0rQnJbSs1jIvL9FyoLiHdgU8K+jWXm4qQTM",
+          " o2xRR9YZdnJiAg==",
+          "From: Bob Beispiel <bob@example.net>",
+          "To: anna@example.com",
+          "Subject: Accepted: Review",
+          "MIME-Version: 1.0",
+          "Content-Type: text/calendar; charset=utf-8; method=REPLY",
+          "",
+          "BEGIN:VCALENDAR",
+          "VERSION:2.0",
+          "PRODID:-//Example//Calendar//EN",
+          "METHOD:REPLY",
+          "BEGIN:VEVENT",
+          "UID:review-1",
+          "SEQUENCE:0",
+          "DTSTAMP:20261226T100000Z",
+          "DTSTART:20270113T090000Z",
+          "ORGANIZER:mailto:anna@example.com",
+          "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+          "END:VEVENT",
+          "END:VCALENDAR"
+        ]
+      },
+      {
+        "name": "the transfer encoding is not covered", "from": "bob@example.net", "proof": "sender_partly",
+        "lines": [
+          "DKIM-Signature: a=ed25519-sha256; bh=Cu2yPNy89QJruPI2xVkSF7wxS8UDrFvIPpZlQT6t5uA=;",
+          " c=simple/simple; d=example.net; h=From:Subject:Content-Type:MIME-Version;",
+          " s=test; t=1798196615; v=1;",
+          " b=ACszeRZKucSlhKXntNFjB8IjLywg5ljIISTqVRPkSAv0tM9Yun5P+DTJtl/IyFOj9qvYUt20",
+          " z0JsMso9E9nTAQ==",
+          "From: Bob Beispiel <bob@example.net>",
+          "To: anna@example.com",
+          "Subject: Accepted: Review",
+          "Content-Transfer-Encoding: 7bit",
+          "MIME-Version: 1.0",
+          "Content-Type: text/calendar; charset=utf-8; method=REPLY",
+          "",
+          "BEGIN:VCALENDAR",
+          "VERSION:2.0",
+          "PRODID:-//Example//Calendar//EN",
+          "METHOD:REPLY",
+          "BEGIN:VEVENT",
+          "UID:review-1",
+          "SEQUENCE:0",
+          "DTSTAMP:20261226T100000Z",
+          "DTSTART:20270113T090000Z",
+          "ORGANIZER:mailto:anna@example.com",
+          "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+          "END:VEVENT",
+          "END:VCALENDAR"
+        ]
+      },
+      {
+        "name": "eleven signatures with the valid one last", "from": "bob@example.net", "proof": "sender",
+        "lines": [
+          "DKIM-Signature: v=1; a=ed25519-sha256; c=simple/simple; d=example.org; s=test; h=From; bh=AAAA; b=AAAA",
+          "DKIM-Signature: v=1; a=ed25519-sha256; c=simple/simple; d=example.org; s=test; h=From; bh=AAAA; b=AAAA",
+          "DKIM-Signature: v=1; a=ed25519-sha256; c=simple/simple; d=example.org; s=test; h=From; bh=AAAA; b=AAAA",
+          "DKIM-Signature: v=1; a=ed25519-sha256; c=simple/simple; d=example.org; s=test; h=From; bh=AAAA; b=AAAA",
+          "DKIM-Signature: v=1; a=ed25519-sha256; c=simple/simple; d=example.org; s=test; h=From; bh=AAAA; b=AAAA",
+          "DKIM-Signature: v=1; a=ed25519-sha256; c=simple/simple; d=example.org; s=test; h=From; bh=AAAA; b=AAAA",
+          "DKIM-Signature: v=1; a=ed25519-sha256; c=simple/simple; d=example.org; s=test; h=From; bh=AAAA; b=AAAA",
+          "DKIM-Signature: v=1; a=ed25519-sha256; c=simple/simple; d=example.org; s=test; h=From; bh=AAAA; b=AAAA",
+          "DKIM-Signature: v=1; a=ed25519-sha256; c=simple/simple; d=example.org; s=test; h=From; bh=AAAA; b=AAAA",
+          "DKIM-Signature: v=1; a=ed25519-sha256; c=simple/simple; d=example.org; s=test; h=From; bh=AAAA; b=AAAA",
+          "DKIM-Signature: a=ed25519-sha256; bh=Cu2yPNy89QJruPI2xVkSF7wxS8UDrFvIPpZlQT6t5uA=;",
+          " c=simple/simple; d=example.net; h=From:Subject:Content-Type:MIME-Version;",
+          " s=test; t=1798196615; v=1;",
+          " b=ACszeRZKucSlhKXntNFjB8IjLywg5ljIISTqVRPkSAv0tM9Yun5P+DTJtl/IyFOj9qvYUt20",
+          " z0JsMso9E9nTAQ==",
+          "From: Bob Beispiel <bob@example.net>",
+          "To: anna@example.com",
+          "Subject: Accepted: Review",
+          "MIME-Version: 1.0",
+          "Content-Type: text/calendar; charset=utf-8; method=REPLY",
+          "",
+          "BEGIN:VCALENDAR",
+          "VERSION:2.0",
+          "PRODID:-//Example//Calendar//EN",
+          "METHOD:REPLY",
+          "BEGIN:VEVENT",
+          "UID:review-1",
+          "SEQUENCE:0",
+          "DTSTAMP:20261226T100000Z",
+          "DTSTART:20270113T090000Z",
+          "ORGANIZER:mailto:anna@example.com",
+          "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+          "END:VEVENT",
+          "END:VCALENDAR"
+        ]
+      },
+      {
+        "name": "l= over a part of the body", "from": "bob@example.net", "proof": "",
+        "lines": [
+          "DKIM-Signature: v=1; a=ed25519-sha256; c=simple/simple; d=example.net; s=test; l=282;",
+          " h=From:Content-Type:MIME-Version;",
+          " bh=Cu2yPNy89QJruPI2xVkSF7wxS8UDrFvIPpZlQT6t5uA=;",
+          " b=BKbno8FliURn/PSwPeE1nIueZvR455wXF19XGLbajOoSs8WWdu4r7tIHnIO2IdpQlbIua+w3gL75IWc//jJaDg==",
+          "From: Bob Beispiel <bob@example.net>",
+          "To: anna@example.com",
+          "Subject: Accepted: Review",
+          "MIME-Version: 1.0",
+          "Content-Type: text/calendar; charset=utf-8; method=REPLY",
+          "",
+          "BEGIN:VCALENDAR",
+          "VERSION:2.0",
+          "PRODID:-//Example//Calendar//EN",
+          "METHOD:REPLY",
+          "BEGIN:VEVENT",
+          "UID:review-1",
+          "SEQUENCE:0",
+          "DTSTAMP:20261226T100000Z",
+          "DTSTART:20270113T090000Z",
+          "ORGANIZER:mailto:anna@example.com",
+          "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+          "END:VEVENT",
+          "END:VCALENDAR",
+          "Text nobody signed."
+        ]
+      },
+      {
+        "name": "the text was changed", "from": "bob@example.net", "proof": "",
+        "lines": [
+          "DKIM-Signature: a=ed25519-sha256; bh=Cu2yPNy89QJruPI2xVkSF7wxS8UDrFvIPpZlQT6t5uA=;",
+          " c=simple/simple; d=example.net; h=From:Subject:Content-Type:MIME-Version;",
+          " s=test; t=1798196615; v=1;",
+          " b=ACszeRZKucSlhKXntNFjB8IjLywg5ljIISTqVRPkSAv0tM9Yun5P+DTJtl/IyFOj9qvYUt20",
+          " z0JsMso9E9nTAQ==",
+          "From: Bob Beispiel <bob@example.net>",
+          "To: anna@example.com",
+          "Subject: Accepted: Review",
+          "MIME-Version: 1.0",
+          "Content-Type: text/calendar; charset=utf-8; method=REPLY",
+          "",
+          "BEGIN:VCALENDAR",
+          "VERSION:2.0",
+          "PRODID:-//Example//Calendar//EN",
+          "METHOD:REPLY",
+          "BEGIN:VEVENT",
+          "UID:review-1",
+          "SEQUENCE:0",
+          "DTSTAMP:20261226T100000Z",
+          "DTSTART:20270113T090000Z",
+          "ORGANIZER:mailto:anna@example.com",
+          "ATTENDEE;PARTSTAT=DECLINED:mailto:bob@example.net",
+          "END:VEVENT",
+          "END:VCALENDAR"
+        ]
+      },
+      {
+        "name": "two From lines", "from": "bob@example.net", "proof": "",
+        "lines": [
+          "From: Eve <eve@example.org>",
+          "DKIM-Signature: a=ed25519-sha256; bh=Cu2yPNy89QJruPI2xVkSF7wxS8UDrFvIPpZlQT6t5uA=;",
+          " c=simple/simple; d=example.net; h=From:Subject:Content-Type:MIME-Version;",
+          " s=test; t=1798196615; v=1;",
+          " b=ACszeRZKucSlhKXntNFjB8IjLywg5ljIISTqVRPkSAv0tM9Yun5P+DTJtl/IyFOj9qvYUt20",
+          " z0JsMso9E9nTAQ==",
+          "From: Bob Beispiel <bob@example.net>",
+          "To: anna@example.com",
+          "Subject: Accepted: Review",
+          "MIME-Version: 1.0",
+          "Content-Type: text/calendar; charset=utf-8; method=REPLY",
+          "",
+          "BEGIN:VCALENDAR",
+          "VERSION:2.0",
+          "PRODID:-//Example//Calendar//EN",
+          "METHOD:REPLY",
+          "BEGIN:VEVENT",
+          "UID:review-1",
+          "SEQUENCE:0",
+          "DTSTAMP:20261226T100000Z",
+          "DTSTART:20270113T090000Z",
+          "ORGANIZER:mailto:anna@example.com",
+          "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+          "END:VEVENT",
+          "END:VCALENDAR"
+        ]
+      },
+      {
+        "name": "a second Content-Type", "from": "bob@example.net", "proof": "",
+        "lines": [
+          "Content-Type: text/plain",
+          "DKIM-Signature: a=ed25519-sha256; bh=Cu2yPNy89QJruPI2xVkSF7wxS8UDrFvIPpZlQT6t5uA=;",
+          " c=simple/simple; d=example.net; h=From:Subject:Content-Type:MIME-Version;",
+          " s=test; t=1798196615; v=1;",
+          " b=ACszeRZKucSlhKXntNFjB8IjLywg5ljIISTqVRPkSAv0tM9Yun5P+DTJtl/IyFOj9qvYUt20",
+          " z0JsMso9E9nTAQ==",
+          "From: Bob Beispiel <bob@example.net>",
+          "To: anna@example.com",
+          "Subject: Accepted: Review",
+          "MIME-Version: 1.0",
+          "Content-Type: text/calendar; charset=utf-8; method=REPLY",
+          "",
+          "BEGIN:VCALENDAR",
+          "VERSION:2.0",
+          "PRODID:-//Example//Calendar//EN",
+          "METHOD:REPLY",
+          "BEGIN:VEVENT",
+          "UID:review-1",
+          "SEQUENCE:0",
+          "DTSTAMP:20261226T100000Z",
+          "DTSTART:20270113T090000Z",
+          "ORGANIZER:mailto:anna@example.com",
+          "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+          "END:VEVENT",
+          "END:VCALENDAR"
+        ]
+      },
+      {
+        "name": "signed by another domain", "from": "bob@example.net", "proof": "",
+        "lines": [
+          "DKIM-Signature: a=ed25519-sha256; bh=Cu2yPNy89QJruPI2xVkSF7wxS8UDrFvIPpZlQT6t5uA=;",
+          " c=simple/simple; d=example.org; h=From:Subject:Content-Type:MIME-Version;",
+          " s=test; t=1798196615; v=1;",
+          " b=WHnMx/GbL9hEB81AxGsroSYEE9U8YAa/FU+T79ijC4QXvHX5iiM4xAtWu4IOvvBX5GbhLcYa",
+          " megl4yTo8NM+Cw==",
+          "From: Bob Beispiel <bob@example.net>",
+          "To: anna@example.com",
+          "Subject: Accepted: Review",
+          "MIME-Version: 1.0",
+          "Content-Type: text/calendar; charset=utf-8; method=REPLY",
+          "",
+          "BEGIN:VCALENDAR",
+          "VERSION:2.0",
+          "PRODID:-//Example//Calendar//EN",
+          "METHOD:REPLY",
+          "BEGIN:VEVENT",
+          "UID:review-1",
+          "SEQUENCE:0",
+          "DTSTAMP:20261226T100000Z",
+          "DTSTART:20270113T090000Z",
+          "ORGANIZER:mailto:anna@example.com",
+          "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+          "END:VEVENT",
+          "END:VCALENDAR"
+        ]
+      },
+      {
+        "name": "a key that is not in DNS", "from": "bob@example.net", "proof": "",
+        "lines": [
+          "DKIM-Signature: a=ed25519-sha256; bh=Cu2yPNy89QJruPI2xVkSF7wxS8UDrFvIPpZlQT6t5uA=;",
+          " c=simple/simple; d=example.net; h=From:Subject:Content-Type:MIME-Version;",
+          " s=gone; t=1798196615; v=1;",
+          " b=ioTEF21unJuLdd5x6a7nsY7TfHdcIuL5zJ5A8QWl9vDF1YhAIOXnHnknMmX0jg6ScgQ5pa94",
+          " flk9ldqvk1ERAQ==",
+          "From: Bob Beispiel <bob@example.net>",
+          "To: anna@example.com",
+          "Subject: Accepted: Review",
+          "MIME-Version: 1.0",
+          "Content-Type: text/calendar; charset=utf-8; method=REPLY",
+          "",
+          "BEGIN:VCALENDAR",
+          "VERSION:2.0",
+          "PRODID:-//Example//Calendar//EN",
+          "METHOD:REPLY",
+          "BEGIN:VEVENT",
+          "UID:review-1",
+          "SEQUENCE:0",
+          "DTSTAMP:20261226T100000Z",
+          "DTSTART:20270113T090000Z",
+          "ORGANIZER:mailto:anna@example.com",
+          "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+          "END:VEVENT",
+          "END:VCALENDAR"
+        ]
+      },
+      {
+        "name": "Google for this customer", "from": "bob@example.net", "proof": "provider",
+        "lines": [
+          "DKIM-Signature: a=ed25519-sha256; bh=Cu2yPNy89QJruPI2xVkSF7wxS8UDrFvIPpZlQT6t5uA=;",
+          " c=simple/simple; d=example-net.20230601.gappssmtp.com;",
+          " h=From:Subject:Content-Type:MIME-Version; s=test; t=1798196615; v=1;",
+          " b=/htNbmcXvUYahgNG082eEwJ0yOjimXfMC0k6KG2L3Dm9T5ukFjtjlPF7ONQZEeuwV4QVaL8w",
+          " KrQJNBOVogWZBA==",
+          "From: Bob Beispiel <bob@example.net>",
+          "To: anna@example.com",
+          "Subject: Accepted: Review",
+          "MIME-Version: 1.0",
+          "Content-Type: text/calendar; charset=utf-8; method=REPLY",
+          "",
+          "BEGIN:VCALENDAR",
+          "VERSION:2.0",
+          "PRODID:-//Example//Calendar//EN",
+          "METHOD:REPLY",
+          "BEGIN:VEVENT",
+          "UID:review-1",
+          "SEQUENCE:0",
+          "DTSTAMP:20261226T100000Z",
+          "DTSTART:20270113T090000Z",
+          "ORGANIZER:mailto:anna@example.com",
+          "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+          "END:VEVENT",
+          "END:VCALENDAR"
+        ]
+      },
+      {
+        "name": "Google for another customer", "from": "bob@example.net", "proof": "",
+        "lines": [
+          "DKIM-Signature: a=ed25519-sha256; bh=Cu2yPNy89QJruPI2xVkSF7wxS8UDrFvIPpZlQT6t5uA=;",
+          " c=simple/simple; d=example-org.20230601.gappssmtp.com;",
+          " h=From:Subject:Content-Type:MIME-Version; s=test; t=1798196615; v=1;",
+          " b=LagbaIpNDaFsDhX1v4mpyLNxyKOdY57tpv46w/Ag0xLDc+6OA8A7HcShIaiW4NR+8VMlbh+l",
+          " QPvFKZOnvvw9Aw==",
+          "From: Bob Beispiel <bob@example.net>",
+          "To: anna@example.com",
+          "Subject: Accepted: Review",
+          "MIME-Version: 1.0",
+          "Content-Type: text/calendar; charset=utf-8; method=REPLY",
+          "",
+          "BEGIN:VCALENDAR",
+          "VERSION:2.0",
+          "PRODID:-//Example//Calendar//EN",
+          "METHOD:REPLY",
+          "BEGIN:VEVENT",
+          "UID:review-1",
+          "SEQUENCE:0",
+          "DTSTAMP:20261226T100000Z",
+          "DTSTART:20270113T090000Z",
+          "ORGANIZER:mailto:anna@example.com",
+          "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+          "END:VEVENT",
+          "END:VCALENDAR"
+        ]
+      },
+      {
+        "name": "Microsoft", "from": "bob@example.net", "proof": "provider",
+        "lines": [
+          "DKIM-Signature: a=ed25519-sha256; bh=Cu2yPNy89QJruPI2xVkSF7wxS8UDrFvIPpZlQT6t5uA=;",
+          " c=simple/simple; d=example.onmicrosoft.com;",
+          " h=From:Subject:Content-Type:MIME-Version; s=test; t=1798196615; v=1;",
+          " b=mZeagnGqOeZqLDAi7mDtKEyebxAqww4+fGXtzsA1X8aS89LAmXbXy0DFsBwCUjXdn1ZIiBw/",
+          " TNS1LVEH1WY4Ag==",
+          "From: Bob Beispiel <bob@example.net>",
+          "To: anna@example.com",
+          "Subject: Accepted: Review",
+          "MIME-Version: 1.0",
+          "Content-Type: text/calendar; charset=utf-8; method=REPLY",
+          "",
+          "BEGIN:VCALENDAR",
+          "VERSION:2.0",
+          "PRODID:-//Example//Calendar//EN",
+          "METHOD:REPLY",
+          "BEGIN:VEVENT",
+          "UID:review-1",
+          "SEQUENCE:0",
+          "DTSTAMP:20261226T100000Z",
+          "DTSTART:20270113T090000Z",
+          "ORGANIZER:mailto:anna@example.com",
+          "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+          "END:VEVENT",
+          "END:VCALENDAR"
+        ]
+      },
+      {
+        "name": "Apple for me.com", "from": "bob@me.com", "proof": "provider",
+        "lines": [
+          "DKIM-Signature: a=ed25519-sha256; bh=wdM2fgf5zDXRQI4yhFMIDj4BYLooXBSAZs9oibpmz54=;",
+          " c=simple/simple; d=icloud.com; h=From:Subject:Content-Type:MIME-Version;",
+          " s=test; t=1798196615; v=1;",
+          " b=MbWzhgSGaoNBBmp19DJRvAgCXvKhqtGEcpkgXSUpnLfIVjdFjjH4gpWy/PHrOdbwfft6QdrW",
+          " aKK7rzF18pOWAQ==",
+          "From: Bob Beispiel <bob@me.com>",
+          "To: anna@example.com",
+          "Subject: Accepted: Review",
+          "MIME-Version: 1.0",
+          "Content-Type: text/calendar; charset=utf-8; method=REPLY",
+          "",
+          "BEGIN:VCALENDAR",
+          "VERSION:2.0",
+          "PRODID:-//Example//Calendar//EN",
+          "METHOD:REPLY",
+          "BEGIN:VEVENT",
+          "UID:review-1",
+          "SEQUENCE:0",
+          "DTSTAMP:20261226T100000Z",
+          "DTSTART:20270113T090000Z",
+          "ORGANIZER:mailto:anna@example.com",
+          "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@me.com",
+          "END:VEVENT",
+          "END:VCALENDAR"
+        ]
+      },
+      {
+        "name": "Apple for another domain", "from": "bob@example.net", "proof": "",
+        "lines": [
+          "DKIM-Signature: a=ed25519-sha256; bh=Cu2yPNy89QJruPI2xVkSF7wxS8UDrFvIPpZlQT6t5uA=;",
+          " c=simple/simple; d=icloud.com; h=From:Subject:Content-Type:MIME-Version;",
+          " s=test; t=1798196615; v=1;",
+          " b=gmJvfglJ5BLXbiLJj0D5Gg6Yecp0XSYHaL05oYIJuZgvb/71GiLx3V+jrjakzawc+3wb+RPi",
+          " WjgehLoqihITCw==",
+          "From: Bob Beispiel <bob@example.net>",
+          "To: anna@example.com",
+          "Subject: Accepted: Review",
+          "MIME-Version: 1.0",
+          "Content-Type: text/calendar; charset=utf-8; method=REPLY",
+          "",
+          "BEGIN:VCALENDAR",
+          "VERSION:2.0",
+          "PRODID:-//Example//Calendar//EN",
+          "METHOD:REPLY",
+          "BEGIN:VEVENT",
+          "UID:review-1",
+          "SEQUENCE:0",
+          "DTSTAMP:20261226T100000Z",
+          "DTSTART:20270113T090000Z",
+          "ORGANIZER:mailto:anna@example.com",
+          "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+          "END:VEVENT",
+          "END:VCALENDAR"
+        ]
+      },
+      {
+        "name": "the provider and the From domain", "from": "bob@example.net", "proof": "sender",
+        "lines": [
+          "DKIM-Signature: a=ed25519-sha256; bh=Cu2yPNy89QJruPI2xVkSF7wxS8UDrFvIPpZlQT6t5uA=;",
+          " c=simple/simple; d=example.onmicrosoft.com;",
+          " h=From:Subject:Content-Type:MIME-Version; s=test; t=1798196615; v=1;",
+          " b=mZeagnGqOeZqLDAi7mDtKEyebxAqww4+fGXtzsA1X8aS89LAmXbXy0DFsBwCUjXdn1ZIiBw/",
+          " TNS1LVEH1WY4Ag==",
+          "DKIM-Signature: a=ed25519-sha256; bh=Cu2yPNy89QJruPI2xVkSF7wxS8UDrFvIPpZlQT6t5uA=;",
+          " c=simple/simple; d=example.net; h=From:Subject:Content-Type:MIME-Version;",
+          " s=test; t=1798196615; v=1;",
+          " b=ACszeRZKucSlhKXntNFjB8IjLywg5ljIISTqVRPkSAv0tM9Yun5P+DTJtl/IyFOj9qvYUt20",
+          " z0JsMso9E9nTAQ==",
+          "From: Bob Beispiel <bob@example.net>",
+          "To: anna@example.com",
+          "Subject: Accepted: Review",
+          "MIME-Version: 1.0",
+          "Content-Type: text/calendar; charset=utf-8; method=REPLY",
+          "",
+          "BEGIN:VCALENDAR",
+          "VERSION:2.0",
+          "PRODID:-//Example//Calendar//EN",
+          "METHOD:REPLY",
+          "BEGIN:VEVENT",
+          "UID:review-1",
+          "SEQUENCE:0",
+          "DTSTAMP:20261226T100000Z",
+          "DTSTART:20270113T090000Z",
+          "ORGANIZER:mailto:anna@example.com",
+          "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net",
+          "END:VEVENT",
+          "END:VCALENDAR"
+        ]
+      }
+    ]
+  },
   "skeletons": [
     {
       "name": "answer in the form Gmail writes",

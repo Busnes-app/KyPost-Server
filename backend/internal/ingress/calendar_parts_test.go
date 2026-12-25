@@ -355,7 +355,7 @@ func TestCalendarInvitationsOfTheWholeServer(t *testing.T) {
 	if _, err := s.db.Exec(`UPDATE calendar_invitations SET seen=5`); err != nil {
 		t.Fatal(err)
 	}
-	s.invitationsAt, s.invitations = time.Now(), maxCalendarInvitationsTotal
+	s.invitationsAt, s.invitations, s.invitationsOf = time.Now(), maxCalendarInvitationsTotal, map[string]int64{}
 	invitation("two", "known")
 	invitation("three", "new")
 	if n := calendarCount(t, s, `SELECT count(*) FROM calendar_invitations WHERE tag='known' AND seen>5`); n != 1 {
@@ -371,6 +371,78 @@ func TestCalendarInvitationsOfTheWholeServer(t *testing.T) {
 	invitation("four", "new")
 	if n := calendarCount(t, s, `SELECT count(*) FROM calendar_invitations`); n != 2 || s.invitations != 2 {
 		t.Fatalf("%d recorded, %d counted", n, s.invitations)
+	}
+}
+
+// An organisation that remembers as many invitations as it may leaves the others their room.
+func TestCalendarInvitationsOfOneOrganisation(t *testing.T) {
+	s, ctx := calendarStore(t), t.Context()
+	for _, o := range [][2]string{{"a1", "org-a"}, {"a9", "org-a"}, {"b1", "org-b"}} {
+		if err := s.WantCalendarKey(ctx, o[0], o[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.Exec(`WITH RECURSIVE g(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM g WHERE n<` + fmt.Sprint(maxCalendarInvitationsOrg-1) + `)
+ INSERT INTO calendar_invitations(owner,tag,seen) SELECT 'a9','t'||n,1 FROM g`); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	record := func(owner, org, tag string) int {
+		t.Helper()
+		n++
+		tx, err := s.db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		part := calendarPart(owner, fmt.Sprint("p-", n), 10)
+		part.Org, part.Invitation = org, tag
+		if err := s.addCalendarPart(ctx, tx, part); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		return calendarCount(t, s, `SELECT count(*) FROM calendar_invitations WHERE owner=? AND tag=?`, owner, tag)
+	}
+	if record("a1", "org-a", "last") != 1 || record("a1", "org-a", "over") != 0 {
+		t.Fatal("the organisation's limit")
+	}
+	if record("b1", "org-b", "first") != 1 {
+		t.Fatal("another organisation has no room")
+	}
+	s.invitationsAt = time.Time{} // counted again
+	if record("a1", "org-a", "over") != 0 || record("b1", "org-b", "second") != 1 {
+		t.Fatal("counted again")
+	}
+}
+
+// A key that arrives after KyCalendar was switched off isn't stored.
+func TestCalendarKeyNobodyWaitsFor(t *testing.T) {
+	s, ctx := calendarStore(t), t.Context()
+	key := CalendarKey{Owner: "a1", Cell: "c", Account: "acct", Version: 4, Key: []byte("key"), Hash: "hash"}
+	if err := s.WantCalendarKey(ctx, "a1", "org-a"); err != nil {
+		t.Fatal(err)
+	}
+	if asked, err := s.ClaimCalendarKeys(ctx, time.Now(), 1); err != nil || len(asked) != 1 {
+		t.Fatal(asked, err)
+	}
+	if err := s.SetCalendarKey(ctx, CalendarKey{Owner: "a1"}); err != nil { // switched off meanwhile
+		t.Fatal(err)
+	}
+	if err := s.SetCalendarKey(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	if k, err := s.CalendarKeyOf(ctx, "a1"); err != nil || k.Hash != "" || len(k.Key) != 0 {
+		t.Fatalf("%+v %v", k, err)
+	}
+	if err := s.WantCalendarKey(ctx, "a1", "org-a"); err != nil { // and on again
+		t.Fatal(err)
+	}
+	if err := s.SetCalendarKey(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	if k, err := s.CalendarKeyOf(ctx, "a1"); err != nil || k.Hash != "hash" {
+		t.Fatalf("%+v %v", k, err)
 	}
 }
 
