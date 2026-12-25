@@ -10,7 +10,13 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,8 +24,10 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/xwing"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 )
 
 const arrivalMarker = "GUEST-COMMENT-41d7"
@@ -76,7 +84,7 @@ func (f *arrivalFixture) setKey(t *testing.T) kycalendar.InboxKey {
 	if asked, err := f.r.holding.ClaimCalendarKeys(ctx, time.Now(), 5); err != nil || len(asked) != 1 {
 		t.Fatal(asked, err)
 	}
-	if err := f.r.holding.SetCalendarKey(ctx, ingress.CalendarKey{Owner: f.one, Cell: k.Cell, Account: k.Account, Version: k.Version, Key: k.Key, Hash: k.Hash}, time.Now()); err != nil {
+	if err := f.r.holding.SetCalendarKey(ctx, ingress.CalendarKey{Owner: f.one, Cell: k.Cell, Account: k.Account, Version: k.Version, Key: k.Key, Hash: k.Hash}); err != nil {
 		t.Fatal(err)
 	}
 	return k
@@ -185,6 +193,142 @@ func TestCalendarInvitationIsRecordedForItsOrganizer(t *testing.T) {
 	f.arrives(t, "organizer", f.mail(t, invitation("b", "MAILTO:Guest@guests.test")), "one@example.test")
 	if n := rows() - before; n != 3 {
 		t.Fatalf("%d rows after the organizer's own, want two parts and the record", n)
+	}
+}
+
+// marked imports what waits and says, for each subject in the first person's inbox, whether the
+// stored mail carries the mark that it was searched.
+func (f *arrivalFixture) marked(t *testing.T) map[string]bool {
+	t.Helper()
+	pass(t, f.r, "worker")
+	a, found, err := f.r.life.NativeMailboxAssignment(f.one)
+	if err != nil || !found {
+		t.Fatal(found, err)
+	}
+	s, err := mailbox.OpenExisting(filepath.Join(a.Dir(f.r.stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	list, err := s.List(context.Background(), "INBOX", 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]bool{}
+	for _, m := range list {
+		out[m.Sender+" "+strconv.FormatInt(m.ID, 10)] = slices.Contains(m.Labels, imapadapter.CalendarKeyword)
+	}
+	return out
+}
+
+// What the search did is written with the mail and stays with it into the mailbox. Without that mark
+// the main process looks for the invitation itself.
+func TestCalendarLookedReachesTheMailbox(t *testing.T) {
+	f := newArrivalFixture(t)
+	next := func(id string, raw []byte, want bool) {
+		t.Helper()
+		before := f.marked(t)
+		f.arrives(t, id, raw, "one@example.test")
+		after := f.marked(t)
+		if len(after) != len(before)+1 {
+			t.Fatalf("%s: %d mails, before %d", id, len(after), len(before))
+		}
+		for m, marked := range after {
+			if _, old := before[m]; !old && marked != want {
+				t.Fatalf("%s: marked %v", id, marked)
+			}
+		}
+	}
+	next("no-key", f.mail(t, arrivalReply), false)
+	f.setKey(t)
+	next("taken", f.mail(t, arrivalReply), true)
+	next("of-another-day", bytes.Replace(f.mail(t, arrivalReply), []byte("To: "), []byte("Date: Mon, 01 Jan 2024 10:00:00 +0000\r\nTo: "), 1), true)
+	next("unreadable", f.mail(t, "BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\n"), true)
+	next("plain", []byte("From: guest@guests.test\r\nTo: one@example.test\r\nSubject: hello\r\n\r\nhello\r\n"), false)
+	f.dns(t, func(ctx context.Context) ([]string, error) { <-ctx.Done(); return nil, ctx.Err() })
+	next("no-time", f.mail(t, arrivalReply), false)
+	for range cap(calendarSlots) {
+		calendarSlots <- struct{}{}
+	}
+	next("no-room", f.mail(t, arrivalReply), false)
+	for range cap(calendarSlots) {
+		<-calendarSlots
+	}
+}
+
+// At most four searches run at a time, each until it has really ended. A mail that finds no room, and
+// an ordinary mail, arrive in their usual time.
+func TestCalendarSearchesAreBounded(t *testing.T) {
+	f := newArrivalFixture(t)
+	f.setKey(t)
+	release := make(chan struct{})
+	var asked atomic.Int32
+	f.dns(t, func(context.Context) ([]string, error) { asked.Add(1); <-release; return nil, errors.New("late") })
+	d := ingress.Delivery{State: "staged", Bindings: f.bindings(t)}
+	raw := f.mail(t, arrivalReply)
+	var all sync.WaitGroup
+	for range cap(calendarSlots) {
+		all.Go(func() {
+			if parts := f.r.calendarParts(context.Background(), d, raw, ingress.ScanClean); parts != nil {
+				t.Error("a search that wasn't finished gave something")
+			}
+		})
+	}
+	all.Wait() // each mail went on after its two seconds; the searches still hang
+	if n := int(asked.Load()); n != cap(calendarSlots) || len(calendarSlots) != n {
+		t.Fatalf("%d searches, %d slots taken", n, len(calendarSlots))
+	}
+	start := time.Now()
+	if parts := f.r.calendarParts(context.Background(), d, raw, ingress.ScanClean); parts != nil || int(asked.Load()) != cap(calendarSlots) {
+		t.Fatal("a fifth search ran")
+	}
+	if took := time.Since(start); took > 500*time.Millisecond {
+		t.Fatalf("the fifth mail waited %s", took)
+	}
+	close(release)
+	for end := time.Now().Add(10 * time.Second); len(calendarSlots) > 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("slots stay taken")
+		}
+	}
+}
+
+func (f *arrivalFixture) bindings(t *testing.T) []ingress.Binding {
+	t.Helper()
+	a, found, err := f.r.life.NativeMailboxAssignment(f.one)
+	if err != nil || !found {
+		t.Fatal(found, err)
+	}
+	return []ingress.Binding{{Address: "one@example.test", Issuer: a.Owner.Issuer, Subject: a.Owner.Subject, Mailbox: f.one, Generation: 1}}
+}
+
+// Mails made to cost much, five of them at once, and an ordinary one beside them: all arrive in time.
+func TestCalendarMailMadeToCostMuch(t *testing.T) {
+	f := newArrivalFixture(t)
+	f.setKey(t)
+	folds := append([]byte("X-Long: 1\r\n"+strings.Repeat(" \r\n", 500000)), f.mail(t, arrivalReply)...)
+	values := f.mail(t, strings.Replace(arrivalReply, "DTSTAMP:", "RECURRENCE-ID;TZID=x"+strings.Repeat(",x", 127000)+":20270113T100000\r\nDTSTAMP:", 1))
+	f.arrives(t, "warm-up", []byte("From: guest@guests.test\r\nTo: one@example.test\r\n\r\nhello\r\n"), "one@example.test")
+	for name, raw := range map[string][]byte{"folds": folds, "values": values} {
+		start := time.Now()
+		var all sync.WaitGroup
+		for range 5 {
+			all.Go(func() {
+				f.r.calendarParts(context.Background(), ingress.Delivery{State: "staged", Bindings: f.bindings(t)}, raw, ingress.ScanClean)
+			})
+		}
+		f.arrives(t, name+"-ordinary", []byte("From: guest@guests.test\r\nTo: one@example.test\r\n\r\nhello\r\n"), "one@example.test")
+		if took := time.Since(start); took > calendarArrivalLimit {
+			t.Fatalf("%s: an ordinary mail beside five of them took %s", name, took)
+		}
+		all.Wait()
+		if took := time.Since(start); took > calendarArrivalLimit+time.Second {
+			t.Fatalf("%s: %s", name, took)
+		}
+		f.arrives(t, name, raw, "one@example.test")
+	}
+	if p := f.part(t); p != nil {
+		t.Fatal("a part was taken")
 	}
 }
 

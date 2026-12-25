@@ -618,7 +618,7 @@ func (s NativeOutbound) spendCellBudget(ctx context.Context, org, id string, seq
 		return err
 	}
 	reserve := config.ExternalCellReserve(limit)
-	if calendar == state.CalendarChange || calendar == state.CalendarCancel || calendar == state.CalendarLate {
+	if calendar == state.CalendarChange || calendar == state.CalendarCancel {
 		reserve = 0
 	}
 	budget, err := s.SendLedger.SpendExternalCell(ctx, "delivery:"+id+":"+strconv.Itoa(sequence), len(external), limit, reserve, now)

@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -116,6 +117,10 @@ type Store struct {
 	schemaBytesVal   atomic.Int64
 	schemaBytesAt    atomic.Int64
 	schemaBytesAdded atomic.Int64
+	// How many invitations the server holds (calendar_parts.go), counted at invitationsAt.
+	invitationsMu sync.Mutex
+	invitationsAt time.Time
+	invitations   int64
 }
 
 const schema = `

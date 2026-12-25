@@ -720,6 +720,14 @@ func (s *LifecycleStore) reconcileNativeMailboxLocked(ctx context.Context, root,
 			}
 			return ErrNativeProvisioning
 		}
+		if !d.Active && a.Address == "" {
+			// Never had an address, or erased since: there is nothing to disable. An active
+			// subject still gets its address below.
+			a.Status, a.Failure = "applied", ""
+			result = a
+			f.Accounts[key] = a
+			return s.commitNative(f, nil)
+		}
 		address := a.Address
 		if hosted && d.Active {
 			hasMailbox := false

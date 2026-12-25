@@ -493,15 +493,15 @@ var receivingImportInterval = 5 * time.Second
 
 // startReceivingImport uses the daemon's cancellation/drain ownership. Missing
 // state refuses startup; accepted mail is never replaced with an empty spool.
-func startReceivingImport(ctx context.Context, d runDeps) (<-chan struct{}, error) {
+func startReceivingImport(ctx context.Context, d runDeps) (holding *ingress.Store, ended <-chan struct{}, err error) {
 	done := make(chan struct{})
 	if !d.nativeReceiving {
 		close(done)
-		return done, nil
+		return nil, done, nil
 	}
 	r, err := openReceivingRuntime(ctx, false)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// Multi mode imports on every daemon process (startLeasedImport); the elected
 	// daemon runs only the backstop Completion sweep (RX R8).
@@ -519,7 +519,7 @@ func startReceivingImport(ctx context.Context, d runDeps) (<-chan struct{}, erro
 				}
 			}
 		}()
-		return done, nil
+		return r.holding, done, nil
 	}
 	go func() {
 		defer close(done)
@@ -579,7 +579,7 @@ func startReceivingImport(ctx context.Context, d runDeps) (<-chan struct{}, erro
 			}
 		}
 	}()
-	return done, nil
+	return nil, done, nil
 }
 
 // errReceivingUninitialised refuses a start before the receiving buffer exists.

@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"time"
 
-	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/calpart"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
@@ -24,9 +23,6 @@ const (
 	CalendarPartsEvery = 15 * time.Second
 	calendarPruneEvery = time.Hour
 	calendarKeyAsks    = 50 // keys asked for in one pass
-	// calendarKeyGrace covers mail that was arriving while its account's first key was stored. A
-	// part that comes twice changes nothing in KyCalendar, one that never comes is lost.
-	calendarKeyGrace = time.Minute
 )
 
 // openOrg is vol.OpenOrg, a var so that tests need no organisation key.
@@ -36,7 +32,8 @@ var openOrg = vol.OpenOrg
 func (p *Poller) SetCalendarParts(s *ingress.Store) { p.calendarParts = s }
 
 // HandOverCalendarParts is one pass: it asks KyCalendar for the keys that are wanted and posts the
-// parts that are due. Only one goroutine calls it.
+// parts that are due. The first answer that says nothing about one account or part ends it: the
+// others would wait for the same. Only one goroutine calls it.
 func (p *Poller) HandOverCalendarParts(ctx context.Context) {
 	if p.calendarParts == nil {
 		return
@@ -55,22 +52,23 @@ func (p *Poller) HandOverCalendarParts(ctx context.Context) {
 	if p.itip == nil || !p.itip.client.Available() {
 		return
 	}
-	owners, err := p.calendarParts.ClaimCalendarKeys(ctx, time.Now(), calendarKeyAsks)
-	for _, owner := range owners {
-		if ctx.Err() != nil {
-			return
+	reached, err := true, error(nil)
+	for range calendarKeyAsks {
+		// One by one: what isn't asked in this pass is still due in the next.
+		var owners []string
+		if owners, err = p.calendarParts.ClaimCalendarKeys(ctx, time.Now(), 1); err != nil || len(owners) == 0 {
+			break
 		}
-		err = errors.Join(err, p.fetchCalendarKey(ctx, owner))
+		if reached, err = p.fetchCalendarKey(ctx, owners[0]); err != nil || !reached {
+			break
+		}
 	}
-	for err == nil && ctx.Err() == nil {
+	for reached && err == nil && ctx.Err() == nil {
 		var part *ingress.WaitingPart
 		if part, err = p.calendarParts.ClaimCalendarPart(ctx, time.Now()); err != nil || part == nil {
 			break
 		}
-		var reached bool
-		if reached, err = p.handOverCalendarPart(ctx, *part); !reached {
-			break // the others wait too: KyCalendar doesn't answer
-		}
+		reached, err = p.handOverCalendarPart(ctx, *part)
 	}
 	p.calendarPartsFailed(ctx, err)
 }
@@ -89,20 +87,20 @@ func (p *Poller) logCalendarPart(id, code string) {
 type calendarAccess int
 
 const (
-	calendarWaits calendarAccess = iota // paused, disabled, unlinked or unreadable: nothing now
+	calendarWaits calendarAccess = iota // paused, disabled, unlinked, unreadable, or not served: nothing now
 	calendarGone                        // the account was deleted
 	calendarOff                         // the person switched KyCalendar off
 	calendarOn
 )
 
 // calendarAccount says whether KyPost may act for owner's calendar now, and names the account.
-func (p *Poller) calendarAccount(owner string) (userCtx, calendarAccess) {
+func (p *Poller) calendarAccount(ctx context.Context, owner string) (userCtx, calendarAccess) {
 	u, err := p.users.Get(owner)
 	if errors.Is(err, users.ErrNotFound) {
 		return userCtx{}, calendarGone
 	}
-	if err != nil {
-		return userCtx{}, calendarWaits
+	if err != nil || p.orgGate == nil || p.orgGate.Serve(ctx, u.OrgID) != nil {
+		return userCtx{}, calendarWaits // also while the organisation is suspended
 	}
 	settings, err := config.LoadUserSettings(p.userSettingsPath(u.ID))
 	if err != nil {
@@ -120,37 +118,45 @@ func (p *Poller) calendarAccount(owner string) (userCtx, calendarAccess) {
 }
 
 // fetchCalendarKey asks for owner's key and stores it. Without a clear answer it stays wanted.
-func (p *Poller) fetchCalendarKey(ctx context.Context, owner string) error {
-	uc, access := p.calendarAccount(owner)
+// reached is false when KyCalendar gave no usable answer.
+func (p *Poller) fetchCalendarKey(ctx context.Context, owner string) (reached bool, err error) {
+	uc, access := p.calendarAccount(ctx, owner)
 	switch access {
 	case calendarWaits:
-		return nil
+		return true, nil
 	case calendarGone:
-		return p.calendarParts.ForgetCalendar(ctx, owner)
+		return true, p.calendarParts.ForgetCalendar(ctx, owner)
 	case calendarOff:
-		return p.calendarParts.SetCalendarKey(ctx, ingress.CalendarKey{Owner: owner}, time.Now())
+		return true, p.calendarParts.SetCalendarKey(ctx, ingress.CalendarKey{Owner: owner})
 	}
-	key, answer := p.askInboxKey(ctx, uc)
+	key, answer, reached := p.askInboxKey(ctx, uc)
+	if !reached || answer == inboxRetry {
+		return reached, nil
+	}
 	stored := ingress.CalendarKey{Owner: owner}
 	switch {
-	case answer == inboxRetry:
-		return nil
 	case answer == inboxKey && key.Usable():
 		stored.Cell, stored.Account, stored.Version, stored.Key, stored.Hash = key.Cell, key.Account, key.Version, key.Key, key.Hash
 	}
-	return p.calendarParts.SetCalendarKey(ctx, stored, time.Now())
+	if err := p.calendarParts.SetCalendarKey(ctx, stored); err != nil {
+		return true, err
+	}
+	if _, access := p.calendarAccount(ctx, owner); access == calendarOff { // switched off while it was asked for
+		return true, p.calendarParts.SetCalendarKey(ctx, ingress.CalendarKey{Owner: owner})
+	}
+	return true, nil
 }
 
 // handOverCalendarPart posts one part. reached is false when KyCalendar gave no usable answer.
 func (p *Poller) handOverCalendarPart(ctx context.Context, part ingress.WaitingPart) (reached bool, err error) {
-	uc, access := p.calendarAccount(part.Owner)
+	uc, access := p.calendarAccount(ctx, part.Owner)
 	switch access {
 	case calendarWaits:
 		return true, nil
 	case calendarGone:
 		return true, p.calendarParts.ForgetCalendar(ctx, part.Owner)
 	case calendarOff:
-		return true, errors.Join(p.calendarParts.SetCalendarKey(ctx, ingress.CalendarKey{Owner: part.Owner}, time.Now()),
+		return true, errors.Join(p.calendarParts.SetCalendarKey(ctx, ingress.CalendarKey{Owner: part.Owner}),
 			p.calendarParts.FinishCalendarPart(ctx, part, ""))
 	}
 	var a kycalendar.Arrival
@@ -168,13 +174,13 @@ func (p *Poller) handOverCalendarPart(ctx context.Context, part ingress.WaitingP
 	}
 	result := kycalendar.ArrivalAnswer(status, answer)
 	if !result.Done {
-		return status != http.StatusTooManyRequests && status < http.StatusInternalServerError, nil
+		return kycalendar.Answered(status, answer), nil
 	}
 	if result.Refresh {
 		err = p.calendarParts.WantCalendarKey(ctx, part.Owner, part.Org)
 	}
 	if result.NoUser {
-		err = p.calendarParts.SetCalendarKey(ctx, ingress.CalendarKey{Owner: part.Owner}, time.Now())
+		err = p.calendarParts.SetCalendarKey(ctx, ingress.CalendarKey{Owner: part.Owner})
 	}
 	if err = errors.Join(err, p.calendarParts.FinishCalendarPart(ctx, part, result.Missed)); err != nil {
 		return true, err
@@ -198,7 +204,7 @@ func (p *Poller) prolongInvite(ctx context.Context, owner string, a kycalendar.A
 	if err != nil || p.globalStore == nil {
 		return
 	}
-	uid, organizer := calpart.Meeting([]byte(a.Skeleton))
+	uid, organizer := calpart.Meeting(ctx, []byte(a.Skeleton))
 	if err := p.globalStore.ProlongCalendarInvite(ctx, tags.Event(owner, uid, organizer, a.From), time.Now().Add(kycalendar.RepeatingInviteKept)); err != nil {
 		p.log.Error("calendar invitation not prolonged", "error", err.Error())
 	}
@@ -210,18 +216,4 @@ func arrivalBody(uc userCtx, a kycalendar.Arrival) map[string]any {
 	body["version"], body["from"], body["method"], body["proof"], body["skeleton"] = 2, a.From, a.Method, a.Proof, a.Skeleton
 	body["inbox_key_version"], body["inbox_key_hash"], body["sealed"] = a.KeyVersion, a.KeyHash, a.Sealed
 	return body
-}
-
-// takenAtArrival reports whether the receiving process already dealt with msg's calendar part. It
-// does so for a person's own mailbox from the moment KyPost knows their key.
-func (p *Poller) takenAtArrival(ctx context.Context, uc userCtx, msg imapadapter.Message) bool {
-	if p.calendarParts == nil || uc.extraMailbox() {
-		return false
-	}
-	key, err := p.calendarParts.CalendarKeyOf(ctx, uc.id)
-	if err != nil || key.Hash == "" {
-		return false
-	}
-	at, err := time.Parse(time.RFC3339, msg.AtUTC)
-	return err != nil || at.After(time.Unix(key.Since, 0).Add(calendarKeyGrace))
 }

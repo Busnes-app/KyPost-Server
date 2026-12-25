@@ -1476,6 +1476,7 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 				p.harvestAutocrypt(ctx, uc, msg, harvestSuppressed)
 			}
 			p.forwardInvitation(ctx, uc, msg)
+			msg.Keywords = imapadapter.ShownKeywords(msg.Keywords) // no rule or notification sees the store's own marks
 			if !phish && (p.orgGate == nil || !msg.PGPEncrypted) {
 				p.outOfOfficeReply(ctx, uc, msg, ownAddress)
 			}

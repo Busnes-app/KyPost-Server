@@ -109,6 +109,15 @@ func (s *Store) CountCalendarSend(ctx context.Context, c CalendarCount, now time
 		}
 		return ErrTooManyOpen
 	}
+	// aNew holds what the organization and everybody together may send to somebody who has no open
+	// invitation: new ones, and cancellations.
+	aNew := func() error {
+		if err := within(calendarNewPerAddress, ErrAddressLimit, `kind IN ('new', 'late') AND address = ?`, c.Address); err != nil {
+			return err
+		}
+		return errors.Join(within(calendarNewPerOrg, ErrInviteLimit, `kind IN ('new', 'late') AND org = ?`, c.Org),
+			within(calendarNewPerOrgAddress, ErrInviteLimit, `kind IN ('new', 'late') AND org = ? AND address = ?`, c.Org, c.Address))
+	}
 	counted := false
 	switch {
 	case c.Method == "REPLY":
@@ -117,7 +126,7 @@ func (s *Store) CountCalendarSend(ctx context.Context, c CalendarCount, now time
 		kind = CalendarCancel
 	case c.Method == "CANCEL":
 		kind, counted = CalendarLate, true
-		err = errors.Join(within(calendarLatePerPerson, ErrInviteLimit, `kind = 'late' AND user_id = ?`, c.UserID),
+		err = errors.Join(aNew(), within(calendarLatePerPerson, ErrInviteLimit, `kind = 'late' AND user_id = ?`, c.UserID),
 			within(calendarLatePerAddress, ErrInviteLimit, `kind = 'late' AND user_id = ? AND address = ?`, c.UserID, c.Address))
 	case open && left:
 		kind = CalendarChange
@@ -134,13 +143,8 @@ func (s *Store) CountCalendarSend(ctx context.Context, c CalendarCount, now time
 				return atOnce(calendarOpenPerAddress, `user_id = ? AND address = ?`, c.UserID, c.Address)
 			},
 			func() error {
-				return within(calendarNewPerAddress, ErrAddressLimit, `kind = 'new' AND address = ?`, c.Address)
-			},
-			func() error {
-				return errors.Join(within(calendarNewPerPerson, ErrInviteLimit, `kind = 'new' AND user_id = ?`, c.UserID),
-					within(calendarNewPerPersonAddress, ErrInviteLimit, `kind = 'new' AND user_id = ? AND address = ?`, c.UserID, c.Address),
-					within(calendarNewPerOrg, ErrInviteLimit, `kind = 'new' AND org = ?`, c.Org),
-					within(calendarNewPerOrgAddress, ErrInviteLimit, `kind = 'new' AND org = ? AND address = ?`, c.Org, c.Address))
+				return errors.Join(aNew(), within(calendarNewPerPerson, ErrInviteLimit, `kind = 'new' AND user_id = ?`, c.UserID),
+					within(calendarNewPerPersonAddress, ErrInviteLimit, `kind = 'new' AND user_id = ? AND address = ?`, c.UserID, c.Address))
 			},
 		} {
 			if err = check(); err != nil {
@@ -223,7 +227,7 @@ func (s *Store) CalendarInvitesLeft(ctx context.Context, user, org string, now t
 	var mine, ours, open int
 	day := now.Unix() - sendDay
 	err := s.db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM calendar_invite_counts WHERE kind = 'new' AND user_id = ? AND at > ?),
- (SELECT count(*) FROM calendar_invite_counts WHERE kind = 'new' AND org = ? AND at > ?),
+ (SELECT count(*) FROM calendar_invite_counts WHERE kind IN ('new', 'late') AND org = ? AND at > ?),
  (SELECT count(*) FROM calendar_open_invites WHERE user_id = ? AND ends > ?)`, user, day, org, day, user, now.Unix()).Scan(&mine, &ours, &open)
 	return max(0, min(calendarNewPerPerson-mine, calendarNewPerOrg-ours, calendarOpenPerPerson-open)), err
 }

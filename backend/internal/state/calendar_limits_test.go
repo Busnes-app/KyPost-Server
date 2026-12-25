@@ -190,9 +190,42 @@ func TestCalendarLateCancellations(t *testing.T) {
 	}
 	l.want("", ErrInviteLimit)(l.send("u", "o", "f", "b", "CANCEL"))
 	if n, err := l.CalendarInvitesLeft(t.Context(), "u", "o", l.at); err != nil || n != 25 {
-		t.Fatal("they count as invitations", n, err)
+		t.Fatal("they count as the person's invitations", n, err)
 	}
-	l.want(CalendarNew, nil)(l.send("u", "o", "g", "a", "REQUEST"))
+	l.want(CalendarNew, nil)(l.send("u", "o", "g", "c", "REQUEST"))
+}
+
+// For the organization and for one address across all senders, a cancellation nobody expects counts
+// as an invitation does, in both directions.
+func TestCalendarLateCancellationsCountForAll(t *testing.T) {
+	for name, c := range map[string]struct {
+		n               int
+		user, org, addr func(i int) string
+		full            error
+	}{
+		"organisation":             {100, each("u"), one("o"), each("a"), ErrInviteLimit},
+		"organisation and address": {5, each("u"), one("o"), one("a"), ErrInviteLimit},
+		"address":                  {20, each("u"), each("o"), one("a"), ErrAddressLimit},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLimits(t)
+			try := func(i int, method string) (string, error) {
+				return l.send(c.user(i), c.org(i), fmt.Sprint("e", i), c.addr(i), method)
+			}
+			l.want(CalendarNew, nil)(try(0, "REQUEST"))
+			for i := range c.n - 1 {
+				l.want(CalendarLate, nil)(try(i+1, "CANCEL"))
+			}
+			l.want("", c.full)(try(c.n, "CANCEL"))
+			l.want("", c.full)(try(c.n, "REQUEST"))
+			l.want(CalendarCancel, nil)(try(0, "CANCEL")) // the open one is free
+			if n, err := l.CalendarInvitesLeft(t.Context(), "w", "o", l.at); err != nil || name == "organisation" && n != 0 {
+				t.Fatal(n, err)
+			}
+			l.at = l.at.Add(24 * time.Hour)
+			l.want(CalendarLate, nil)(try(c.n, "CANCEL"))
+		})
+	}
 }
 
 // A repeat of the same message isn't counted twice, and the account's rows go with it.

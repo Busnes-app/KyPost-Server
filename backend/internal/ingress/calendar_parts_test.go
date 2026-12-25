@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
 func calendarPart(owner, id string, size int) *CalendarPart {
@@ -51,6 +53,28 @@ func TestCalendarPartNeverRefusesTheMail(t *testing.T) {
 	if n := calendarCount(t, s, `SELECT count(*) FROM calendar_parts`); n != 1 {
 		t.Fatalf("%d parts", n)
 	}
+	looked := func(id string) bool {
+		t.Helper()
+		d, err := s.Get(t.Context(), "g", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d.Copies["a1"].CalendarLooked
+	}
+	// The mark that the mail was searched goes with the part, and stands alone where there is none.
+	taken, failing := calendarPart("a1", "p4", 10), calendarPart("a1", "p1", 10)
+	taken.Looked, failing.Looked = true, true
+	for id, part := range map[string]*CalendarPart{"taken": taken, "failing": failing, "nothing": {Owner: "a1", Looked: true}, "asked": {Owner: "a1", Org: "org-a", Ask: true}} {
+		if err := acceptPart(t, s, id, part); err != nil {
+			t.Fatal(id, err)
+		}
+	}
+	if !looked("taken") || !looked("nothing") || looked("failing") || looked("asked") || looked("one") {
+		t.Fatal("marks", looked("taken"), looked("nothing"), looked("failing"), looked("asked"), looked("one"))
+	}
+	if n := calendarCount(t, s, `SELECT count(*) FROM calendar_parts`); n != 2 {
+		t.Fatalf("%d parts", n)
+	}
 	// A refused mail leaves no part behind.
 	if err := s.Bind(t.Context(), "g", "big", "", "a1@example.test"); err != nil {
 		t.Fatal(err)
@@ -92,7 +116,7 @@ func TestCalendarPartBounds(t *testing.T) {
 			for i := range c.held {
 				p := calendarPart("a1", fmt.Sprint("p", i), c.size)
 				c.tag(i, p)
-				if err := addCalendarPart(t.Context(), tx, p); err != nil {
+				if err := s.addCalendarPart(t.Context(), tx, p); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -117,7 +141,7 @@ func TestCalendarPartBounds(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := addCalendarPart(t.Context(), tx, other); err != nil {
+			if err := s.addCalendarPart(t.Context(), tx, other); err != nil {
 				t.Fatal(err)
 			}
 			if err := tx.Commit(); err != nil {
@@ -156,36 +180,35 @@ func TestCalendarKeyIsAskedForOnceAndAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := CalendarKey{Owner: "a1", Cell: "c", Account: "acct", Version: 4, Key: []byte("key"), Hash: "hash"}
-	if err := s.SetCalendarKey(ctx, key, now); err != nil {
+	if err := s.SetCalendarKey(ctx, key); err != nil {
 		t.Fatal(err)
 	}
-	since := now.Unix()
 	now = now.Add(CalendarKeyEvery)
 	if claim(now) != 1 {
 		t.Fatal("a wish during the request was lost")
 	}
 	key.Version = 5
-	if err := s.SetCalendarKey(ctx, key, now); err != nil {
+	if err := s.SetCalendarKey(ctx, key); err != nil {
 		t.Fatal(err)
 	}
 	k, err := s.CalendarKeyOf(ctx, "a1")
-	if err != nil || k.Org != "org-a" || k.Version != 5 || string(k.Key) != "key" || k.Hash != "hash" || k.Since != since {
+	if err != nil || k.Org != "org-a" || k.Version != 5 || string(k.Key) != "key" || k.Hash != "hash" {
 		t.Fatalf("%+v %v", k, err)
 	}
 	if claim(now.Add(24*time.Hour)) != 0 {
 		t.Fatal("asked for without a wish")
 	}
-	if err := s.SetCalendarKey(ctx, CalendarKey{Owner: "a1"}, now); err != nil {
+	if err := s.SetCalendarKey(ctx, CalendarKey{Owner: "a1"}); err != nil {
 		t.Fatal(err)
 	}
-	if k, err := s.CalendarKeyOf(ctx, "a1"); err != nil || k.Hash != "" || k.Since != 0 || len(k.Key) != 0 {
+	if k, err := s.CalendarKeyOf(ctx, "a1"); err != nil || k.Hash != "" || len(k.Key) != 0 {
 		t.Fatalf("%+v %v", k, err)
 	}
 	// SetCalendarKey never brings back the row of somebody deleted meanwhile.
 	if err := s.ForgetCalendar(ctx, "a1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetCalendarKey(ctx, key, now); err != nil || calendarCount(t, s, `SELECT count(*) FROM calendar_keys`) != 0 {
+	if err := s.SetCalendarKey(ctx, key); err != nil || calendarCount(t, s, `SELECT count(*) FROM calendar_keys`) != 0 {
 		t.Fatal("a deleted person has a key again", err)
 	}
 }
@@ -295,7 +318,7 @@ func TestCalendarPartBoundOfAnOrganisation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := addCalendarPart(t.Context(), tx, p); err != nil {
+		if err := s.addCalendarPart(t.Context(), tx, p); err != nil {
 			t.Fatal(err)
 		}
 		if err := tx.Commit(); err != nil {
@@ -314,5 +337,133 @@ func TestCalendarPartBoundOfAnOrganisation(t *testing.T) {
 	add("org-b", "b1", "other", maxCalendarBytes)
 	if n := calendarCount(t, s, `SELECT count(*) FROM calendar_parts WHERE org='org-b'`); n != 1 {
 		t.Fatal("another organisation's part was dropped")
+	}
+}
+
+// A server that is full keeps what it knows and records nothing new. The part and the mail come in.
+func TestCalendarInvitationsOfTheWholeServer(t *testing.T) {
+	s := calendarStore(t)
+	invitation := func(id, tag string) {
+		t.Helper()
+		part := calendarPart("a1", "p-"+id, 10)
+		part.Invitation = tag
+		if err := acceptPart(t, s, id, part); err != nil {
+			t.Fatal(err)
+		}
+	}
+	invitation("one", "known")
+	if _, err := s.db.Exec(`UPDATE calendar_invitations SET seen=5`); err != nil {
+		t.Fatal(err)
+	}
+	s.invitationsAt, s.invitations = time.Now(), maxCalendarInvitationsTotal
+	invitation("two", "known")
+	invitation("three", "new")
+	if n := calendarCount(t, s, `SELECT count(*) FROM calendar_invitations WHERE tag='known' AND seen>5`); n != 1 {
+		t.Fatal("what is known isn't kept longer")
+	}
+	if n := calendarCount(t, s, `SELECT count(*) FROM calendar_invitations`); n != 1 {
+		t.Fatalf("%d recorded on a full server", n)
+	}
+	if n := calendarCount(t, s, `SELECT count(*) FROM calendar_parts`); n != 3 {
+		t.Fatalf("%d parts", n)
+	}
+	s.invitationsAt = time.Now().Add(-time.Minute) // counted again
+	invitation("four", "new")
+	if n := calendarCount(t, s, `SELECT count(*) FROM calendar_invitations`); n != 2 || s.invitations != 2 {
+		t.Fatalf("%d recorded, %d counted", n, s.invitations)
+	}
+}
+
+// A full calendar table never makes the server refuse mail: only the mail's own tables count.
+func TestCalendarTablesDoNotCountForMail(t *testing.T) {
+	if !dbbackend.Postgres() {
+		t.Skip("hosted only: SQLite measures the file")
+	}
+	s := calendarStore(t)
+	before := dbbackend.SchemaBytes(s.db, calendarOwnerTables[:]...)
+	if _, err := s.db.Exec(`INSERT INTO calendar_parts(id,org,owner,sender,domain,size,attempts,next_at,expires,sealed)
+ SELECT 'p'||g,'o','a','s','d',8192,0,0,0,sha256(g::text::bytea)||decode(repeat(md5(g::text),500),'hex') FROM generate_series(1,2000) g`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO calendar_invitations(owner,tag,seen) SELECT 'a','t'||g,1 FROM generate_series(1,50000) g`); err != nil {
+		t.Fatal(err)
+	}
+	if all := dbbackend.SchemaBytes(s.db); all < before+4<<20 {
+		t.Fatalf("the tables hold only %d bytes: the test proves nothing", all-before)
+	}
+	s.physicalLimit = before + 3<<20 // the calendar alone is over it
+	// Not to the byte: PostgreSQL's own clean-up moves it a little.
+	if used, err := s.physicalBytes(); err != nil || used > before+1<<20 {
+		t.Fatal(used, before, err)
+	}
+	if err := acceptPart(t, s, "mail", calendarPart("a2x", "p", 10)); err == nil {
+		t.Fatal("a part for another mailbox was stored")
+	}
+	if err := acceptPart(t, s, "mail2", nil); err != nil {
+		t.Fatalf("mail refused because of the calendar: %v", err)
+	}
+}
+
+// The clean-up goes on until nothing is due, however much that is.
+func TestCalendarCleanUpOfVeryMuch(t *testing.T) {
+	s, now := calendarStore(t), time.Now()
+	const many = calendarPortion + 3
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range many {
+		for _, insert := range []string{
+			`INSERT INTO calendar_invitations(owner,tag,seen) VALUES('a1','t'||?,1)`,
+			`INSERT INTO calendar_missed(owner,day,code,n) VALUES('a'||?,1,'expired',1)`,
+			`INSERT INTO calendar_parts(id,org,owner,sender,domain,size,attempts,next_at,expires,sealed) VALUES('p'||?,'o','a1','s','d',1,0,0,1,'x')`,
+		} {
+			if _, err := tx.Exec(insert, fmt.Sprint(i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	ended, err := s.PruneCalendar(t.Context(), now)
+	if err != nil || len(ended) != many {
+		t.Fatal(len(ended), err)
+	}
+	if left := calendarCount(t, s, `SELECT (SELECT count(*) FROM calendar_invitations)+(SELECT count(*) FROM calendar_parts)+(SELECT count(*) FROM calendar_missed WHERE day=1)`); left != 0 {
+		t.Fatalf("%d left", left)
+	}
+	if n := calendarCount(t, s, missedOf, "a1", "expired"); n != many {
+		t.Fatalf("%d counted", n)
+	}
+}
+
+// After a restore no key from before it is used: each is asked for again.
+func TestForgetCalendarKeys(t *testing.T) {
+	s, ctx := calendarStore(t), t.Context()
+	if err := s.WantCalendarKey(ctx, "a1", "org-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimCalendarKeys(ctx, time.Now(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetCalendarKey(ctx, CalendarKey{Owner: "a1", Cell: "c", Account: "acct", Version: 4, Key: []byte("key"), Hash: "hash"}); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ForgetCalendarKeys(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if k, err := s.CalendarKeyOf(ctx, "a1"); err != nil || k.Hash != "" || len(k.Key) != 0 || k.Org != "org-a" {
+		t.Fatalf("%+v %v", k, err)
+	}
+	if wanted, err := s.ClaimCalendarKeys(ctx, time.Now(), 1); err != nil || len(wanted) != 1 {
+		t.Fatal(wanted, err)
 	}
 }

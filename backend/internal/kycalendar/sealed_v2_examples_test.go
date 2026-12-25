@@ -9,6 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime"
+	"mime/multipart"
+	"mime/quotedprintable"
+	"net/mail"
 	"os"
 	"slices"
 	"strings"
@@ -62,18 +67,78 @@ type sealedV2 struct {
 		Name, Method, Proof, From, Organizer string
 		Recorded                             bool
 	}
+	ArrivedAnswers []struct {
+		Name, Proof, Organizer, Attendee, Result string
+		Event                                    struct {
+			Organizer string
+			Own       bool
+			Guests    []string
+		}
+		Unchanged bool
+	} `json:"arrived_answers"`
 	Cancellations []struct {
 		Name, Proof, From, Account string
 		InvitedBy                  string `json:"invited_by"`
 		Attendees                  []string
-		Marks                      bool
+		Sequence                   int
+		DTStamp, Arrived           string
+		Held                       struct {
+			Sequence int
+			DTStamp  string
+		}
+		Marks bool
 	}
+	ArrivedMails []struct {
+		Name       string
+		CalendarOf string `json:"calendar_of"`
+		Signatures []struct {
+			D string
+			H []string
+		}
+		Proof string
+		Lines []string
+	} `json:"arrived_mails"`
 	Skeletons []struct {
 		Name     string
 		Parts    []struct{ Lines []string }
 		Skeleton []string
 		Code     string
 	}
+}
+
+// calendarParts is what the text/calendar and application/ics parts of a mail say, in order.
+func calendarParts(t *testing.T, contentType, encoding string, body io.Reader) (out []string) {
+	t.Helper()
+	media, params, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(media, "multipart/") {
+		mr := multipart.NewReader(body, params["boundary"])
+		for {
+			p, err := mr.NextRawPart()
+			if err == io.EOF {
+				return out
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, calendarParts(t, p.Header.Get("Content-Type"), p.Header.Get("Content-Transfer-Encoding"), p)...)
+		}
+	}
+	if media != "text/calendar" && media != "application/ics" {
+		return nil
+	}
+	if encoding == "base64" {
+		body = base64.NewDecoder(base64.StdEncoding, body)
+	} else {
+		body = quotedprintable.NewReader(body)
+	}
+	raw, err := io.ReadAll(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return []string{strings.TrimRight(string(raw), "\r\n") + "\r\n"}
 }
 
 func crlf(lines []string) string { return strings.Join(lines, "\r\n") + "\r\n" }
@@ -160,9 +225,25 @@ func TestSealedV2Examples(t *testing.T) {
 		}
 	}
 
+	for _, a := range ex.ArrivedAnswers {
+		listed := slices.ContainsFunc(a.Event.Guests, func(g string) bool { return strings.EqualFold(a.Attendee, "mailto:"+g) })
+		want := "offered"
+		switch {
+		case !strings.EqualFold(a.Organizer, "mailto:"+a.Event.Organizer), !a.Event.Own, !listed:
+			want = "history"
+		case a.Proof == "sender" && a.Unchanged:
+			want = "counts"
+		}
+		if a.Result != want {
+			t.Errorf("%s: result is wrong", a.Name)
+		}
+	}
+
 	for _, c := range ex.Cancellations {
 		own := slices.ContainsFunc(c.Attendees, func(a string) bool { return strings.EqualFold(a, "mailto:"+c.Account) })
-		if c.Marks != (own && c.Proof != "provider" && c.From == c.InvitedBy) {
+		stamp := min(c.DTStamp, c.Arrived)
+		older := c.Sequence < c.Held.Sequence || c.Sequence == c.Held.Sequence && stamp < c.Held.DTStamp
+		if c.Marks != (own && c.Proof == "sender" && c.From == c.InvitedBy && !older) {
 			t.Errorf("%s: marks is wrong", c.Name)
 		}
 	}
@@ -200,6 +281,39 @@ func TestSealedV2Examples(t *testing.T) {
 	}
 	if !found {
 		t.Error("no skeleton for the hand-over")
+	}
+	for _, m := range ex.ArrivedMails {
+		msg, err := mail.ReadMessage(strings.NewReader(crlf(m.Lines)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want []string
+		for _, s := range ex.Skeletons {
+			if s.Name == m.CalendarOf {
+				for _, p := range s.Parts {
+					want = append(want, crlf(p.Lines))
+				}
+			}
+		}
+		if got := calendarParts(t, msg.Header.Get("Content-Type"), "", msg.Body); len(got) == 0 || !slices.Equal(got, want) {
+			t.Errorf("%s: carries %q", m.Name, got)
+		}
+		from, err := mail.ParseAddress(msg.Header.Get("From"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		proof := ""
+		for _, s := range m.Signatures {
+			covers := func(name string) bool {
+				return slices.ContainsFunc(s.H, func(h string) bool { return strings.EqualFold(h, name) })
+			}
+			if strings.HasSuffix(from.Address, "@"+s.D) && covers("From") && covers("Content-Type") && covers("MIME-Version") {
+				proof = "sender"
+			}
+		}
+		if m.Proof != proof {
+			t.Errorf("%s: proof is wrong", m.Name)
+		}
 	}
 }
 

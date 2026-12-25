@@ -361,7 +361,7 @@ func TestCalendarAnswerToAnotherOrganizerIsRefused(t *testing.T) {
 	dir := filepath.Join(fx.srv.stateDir, "receiving")
 	must1(ingress.Open(dir, ingress.ReceivingLimits)).Close()
 	for _, c := range []struct{ signedBy, want string }{{"third@outside.test", "409 no_invitation"}, {outsider, "202 queued"}} {
-		o, code := calpart.Parse([]byte(fx.event("REQUEST", outsider, fx.from, 0)), "REQUEST")
+		o, code := calpart.Parse(t.Context(), []byte(fx.event("REQUEST", outsider, fx.from, 0)), "REQUEST")
 		if code != calpart.None || o.Organizer != outsider {
 			t.Fatal(code)
 		}
@@ -554,22 +554,25 @@ func TestCalendarSendLimits(t *testing.T) {
 	}
 }
 
-// The last tenth of the server's outside budget lets a cancellation through, not an invitation.
+// The last tenth of the server's outside budget lets the cancellation of an open invitation through,
+// not an invitation and not a cancellation nobody expects.
 func TestCalendarBudgetReserve(t *testing.T) {
 	fx := newCalendarFixture(t)
 	t.Setenv("KYPOST_CALENDAR_SENDING_KEYS_FILE", "/run/keys")
 	t.Setenv(config.ExternalCellRecipientsPerDay.Key, "10")
-	must1(fx.srv.globalStore.SpendExternalCell(t.Context(), "mail", 9, 10, 1, time.Now()))
 	for _, c := range []struct {
-		method string
-		used   int
-	}{{"REQUEST", 9}, {"CANCEL", 10}} {
-		to := strings.ToLower(c.method) + "@outside.test"
+		method, guest string
+		used          int
+	}{{"REQUEST", "first", 1}, {"REQUEST", "second", 9}, {"CANCEL", "third", 9}, {"CANCEL", "first", 10}} {
+		to := c.guest + "@outside.test"
 		if status, got := fx.post(fx.body(fx.mail(c.method, to), fx.event(c.method, fx.from, to, 0))); status != 202 || got != "queued" {
 			t.Fatal(c.method, status, got)
 		}
 		if b := must1(fx.srv.globalStore.ExternalCellUsage(t.Context(), 10, 1, time.Now())); b.Used != c.used {
-			t.Error(c.method, b.Used, "want", c.used)
+			t.Error(c.method, c.guest, b.Used, "want", c.used)
+		}
+		if c.used == 1 { // ordinary mail takes the rest up to 90 %
+			must1(fx.srv.globalStore.SpendExternalCell(t.Context(), "mail", 8, 10, 1, time.Now()))
 		}
 	}
 }
