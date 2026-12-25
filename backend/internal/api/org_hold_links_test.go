@@ -21,10 +21,8 @@ import (
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
-	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
-	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
 )
 
 // holdRulings is every route that needs no session, with what it does while the organisation
@@ -264,7 +262,7 @@ func TestLinksOfARefusedOwnerAreDead(t *testing.T) {
 func TestLinksWaitWhileTheOwnerCantBeRead(t *testing.T) {
 	p, _ := newPausable(t)
 	links := linksOf(t, p)
-	repair := hideAccounts(t, p.srv)
+	repair := damage(t, filepath.Join(p.srv.configDir, "users.json")) // this server keeps its accounts there on PostgreSQL too
 	if _, err := p.srv.users.Get(p.user.ID); err == nil || errors.Is(err, users.ErrNotFound) {
 		t.Fatalf("the account can be read: %v", err)
 	}
@@ -301,27 +299,6 @@ func TestPickupThatRanOutDuringAHold(t *testing.T) {
 			}
 		}
 	}
-}
-
-// hideAccounts makes every account unreadable until the returned function is called.
-func hideAccounts(t *testing.T, srv *Server) (repair func()) {
-	t.Helper()
-	if !dbbackend.Postgres() {
-		return damage(t, filepath.Join(srv.configDir, "users.json"))
-	}
-	db, err := volumes.OpenAccounts(srv.stateDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	rename := func(from, to string) {
-		t.Helper()
-		if _, err := db.Exec(`ALTER TABLE ` + from + ` RENAME TO ` + to); err != nil {
-			t.Fatal(err)
-		}
-	}
-	rename("accounts", "away")
-	return func() { t.Helper(); rename("away", "accounts") }
 }
 
 // slowMail runs during while it answers the read named last ("raw 8": of message 8), and
