@@ -506,6 +506,7 @@ Before you start, have ready:
 
   With 1,050 people, so two parts, that is three or four at KyPost and four at KyIdentity, and one
   more for each shared mailbox. An older KyIdentity asks for none before the resync.
+  If KyIdentity says "Too many requests", wait a minute and a half and press Continue again.
 
 On a hosted cell, the status asks for an "active local-password administrator" under `P6` and in
 `nextSteps`. That is only for self-hosted servers; your staff administrator is right.
@@ -690,8 +691,8 @@ backup. The report of `fence-restored-database` has the old lists under `sharedM
 
    ```js
    org = { 'X-Ky-Org': 'ORG' }
-   await (await fetch('/api/admin/mailboxes', { headers: org })).json()  // the mailboxes: address and owner
-   await (await fetch('/api/users', { headers: org })).json()            // the people: ID and name
+   await (await fetch('/api/admin/mailboxes', { headers: org })).json()  // the mailboxes: addresses, and the owner as "user"
+   await (await fetch('/api/users', { headers: org })).json()            // the people: "id" and "ssoUsername"
    ```
 2. **Ask the organisation's administrator who should have access today**, by name. Don't save the
    old list unchecked: it may hold somebody whose access was taken away since the backup.
@@ -702,6 +703,9 @@ backup. The report of `fence-restored-database` has the old lists under `sharedM
    ```js
    await step('/api/admin/mailboxes/MAILBOX/members', { members: ['ID', 'ID'] }, org)
    ```
+
+   If the owner is gone, the mailbox passes on at once: the answer may then name the former owner,
+   and the look-up of step 1 shows the new one.
 
    An empty list, `members: []`, says that nobody else has access. **The mailbox of an erased
    owner is then erased too**, with its mail.
