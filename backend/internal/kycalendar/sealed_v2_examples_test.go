@@ -58,6 +58,15 @@ type sealedV2 struct {
 		Name, Method, Proof, From, Organizer string
 		Recorded                             bool
 	}
+	ArrivedAnswers []struct {
+		Name, Proof, Organizer, Attendee, Result string
+		Event                                    struct {
+			Organizer string
+			Own       bool
+			Guests    []string
+		}
+		Unchanged bool
+	} `json:"arrived_answers"`
 	Cancellations []struct {
 		Name, Proof, From, Account string
 		InvitedBy                  string `json:"invited_by"`
@@ -159,6 +168,20 @@ func TestSealedV2Examples(t *testing.T) {
 	for _, i := range ex.Invitations {
 		if i.Recorded != (i.Method == "REQUEST" && i.Proof != "provider" && strings.EqualFold(i.Organizer, "mailto:"+i.From)) {
 			t.Errorf("%s: recorded is wrong", i.Name)
+		}
+	}
+
+	for _, a := range ex.ArrivedAnswers {
+		listed := slices.ContainsFunc(a.Event.Guests, func(g string) bool { return strings.EqualFold(a.Attendee, "mailto:"+g) })
+		want := "offered"
+		switch {
+		case !strings.EqualFold(a.Organizer, "mailto:"+a.Event.Organizer), !a.Event.Own, !listed:
+			want = "history"
+		case a.Proof == "sender" && a.Unchanged:
+			want = "counts"
+		}
+		if a.Result != want {
+			t.Errorf("%s: result is wrong", a.Name)
 		}
 	}
 

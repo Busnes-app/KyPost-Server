@@ -442,14 +442,15 @@ Event type `kycalendar.itip.states`, a fresh event ID each time.
 
 ## 8. What KyCalendar does with an arrived part
 
-**An answer.** The browser opens it and compares the skeleton. Then:
+**An answer.** The browser opens it and compares the skeleton. Then the first line that fits:
 
 | | |
 |---|---|
+| `ORGANIZER` isn't the organizer address of the stored event, in any mix of capitals, or is missing; or the event isn't the account's own | Shown as history, whatever its `proof`. Never counts and is never offered: every guest knows the `UID`, and an answer to somebody else, passed on, is still signed as it was |
 | Not on the list, or removed | Shown as history |
 | `RECURRENCE-ID` in it (until single dates are built) | "Answered for one date. Open the mail." |
 | `proof` is `sender`, version known, time, repeats and place unchanged since | Counts: "answered by e-mail" |
-| No `SEQUENCE`, or 0 while the guest has a higher version (some programs do this) | Counts only if time, repeats and place never changed since this guest's first invitation |
+| `proof` is `sender`, and no `SEQUENCE`, or 0 while the guest has a higher version (some programs do this) | Counts only if time, repeats and place never changed since this guest's first invitation |
 | Everything else, and always with `sender_partly` or `provider` | Offered with "Accept as current answer", beside the sender's address as it arrived and "Nobody has proven who sent this answer." |
 
 - **Order:** by `SEQUENCE`, then `DTSTAMP`. A `DTSTAMP` later than the arrival counts as the arrival,
@@ -493,6 +494,7 @@ keys in it are test keys.
 | `answers`, `inbound_answers`, `states` | Every row of 3b, 4b and 7 |
 | `skeletons` | Mail parts and the exact skeleton cut from them |
 | `invitations` | Which arrived ones are recorded (4.6) |
+| `arrived_answers` | What becomes of an arrived answer (8). `event` is the stored one; `unchanged`: the version is known, and time, repeats and place are the same since |
 | `cancellations` | Which arrived ones mark the event (8). `held` is the newest message that counted |
 
 Each side's tests go through the parts it builds. Added with the step that builds them: the text of
