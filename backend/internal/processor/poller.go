@@ -77,6 +77,8 @@ func configStampOf(ctx context.Context, path string) configStamp {
 // credentials, checkpoint/processed state, tuning prompt, and notification
 // preferences are loaded per user.
 type Poller struct {
+	// memberKey is the hosted key lookup (SetMemberKeys).
+	memberKey       func(ctx context.Context, address string) (armored string, member bool, err error)
 	storedCopies    string       // SetStoredCopies
 	tickBegan       atomic.Int64 // UnixNano, tickLate
 	cfg             config.Config
@@ -2201,6 +2203,7 @@ func (p *Poller) applyFilterRules(ctx context.Context, uc userCtx, msg imapadapt
 		Keywords:  msg.Keywords,
 		Folder:    "INBOX",
 		Headers:   uc.headers[uid],
+		Encrypted: msg.PGPEncrypted,
 	}
 	outcome := rules.Evaluate(ctx, ruleInput, uc.rules)
 	if len(outcome.Matched) == 0 {

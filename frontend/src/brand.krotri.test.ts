@@ -7,7 +7,7 @@ import { LegalFooter } from "./components/LegalFooter";
 vi.hoisted(() => { (globalThis as Record<string, unknown>).__KY_BRAND__ = "krotri"; });
 vi.mock("./ky-ui/brand.json", async () => ({ default: (await import("./ky-ui/brand-krotri.json")).default }));
 vi.mock("./ky-ui/brand-build.json", async () => ({ default: (await import("./ky-ui/brand-build-krotri.json")).default }));
-import { APP_NAME, ENCRYPTED_SUBJECT, LEGAL_LINKS, OPERATOR_LINE } from "./brand";
+import { APP_NAME, ENCRYPTED_SUBJECT, HOSTED_MAIL_DOMAIN, LEGAL_LINKS, OPERATOR_LINE } from "./brand";
 import { LEGACY_OUTER_PLACEHOLDER_SUBJECT, OUTER_PLACEHOLDER_SUBJECT, isOuterPlaceholderSubject } from "./lib/pgpClient";
 
 describe("brand (Krotri)", () => {
@@ -18,6 +18,10 @@ describe("brand (Krotri)", () => {
     expect(isOuterPlaceholderSubject(OUTER_PLACEHOLDER_SUBJECT)).toBe(true);
     expect(isOuterPlaceholderSubject(LEGACY_OUTER_PLACEHOLDER_SUBJECT)).toBe(true);
     expect(isOuterPlaceholderSubject("[Encrypted] Email sent by someone")).toBe(false);
+  });
+
+  it("knows the hosted mail domain, which the website's isn't", () => {
+    expect(HOSTED_MAIL_DOMAIN).toBe("krotrimail.com");
   });
 
   it("keeps the build's legal links and nonbreaking operator phrases", () => {

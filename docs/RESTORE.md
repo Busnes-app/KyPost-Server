@@ -397,7 +397,7 @@ needs every provisioned key in `SECRET_DIR`. A hosted build has no `restore`
 command; use the API, and [this procedure](OPERATIONS.md#after-restoring-a-hosted-database)
 after its database was restored. Reads are not
 fenced and can mix two moments, so status is advisory; the release re-checks
-under its locks. Status shows reasons, never evidence, digests or nonces. `held:false` with `released:true` means a release completed: `resyncSubjects` lists active subjects still at their release floor, and `nextSteps` names the KyIdentity resync they need. `held:false` and `released:false` means there is nothing to release. Otherwise each
+under its locks. Status shows reasons, never evidence, digests or nonces. `held:false` with `released:true` means a release completed: `resyncSubjects` lists active subjects whose directory row is older than the evidence, and `nextSteps` names the KyIdentity resync they need. `held:false` and `released:false` means there is nothing to release. Otherwise each
 precondition of docs/NATIVE_RESTORE_RELEASE.md (#331) has `ok` and `reasons`:
 
 - `P1` stored evidence verifies and repair completed within its evidence window
@@ -411,7 +411,8 @@ precondition of docs/NATIVE_RESTORE_RELEASE.md (#331) has `ok` and `reasons`:
 - `P9` flags a hold with no native subjects; its release path comes later.
 - `checkedAtRelease:true` (`P4` floors, `P5` step-up, `P6` local-password
   administrator, `P8` fresh domain proof) can only be decided by the release
-  itself; `P8` lists each domain's last recorded proof.
+  itself; `P8` lists each domain's last recorded proof. While a repair in parts is running, `P3`
+  and `P7` say it too: they read every mailbox, and come back when the repair is done.
 
 `releaseEnabled` reports `KYPOST_NATIVE_RESTORE_RELEASE` (default off);
 `cloudflare` is `live`, `fenced` or `error` when Cloudflare receiving
@@ -424,9 +425,9 @@ Off unless `KYPOST_NATIVE_RESTORE_RELEASE=true`; while pending qualification,
 enable it only for a deliberate release. The signed evidence lives about five
 minutes, so script steps 2–5 and run them back to back.
 
-**A server with more than 256 people can't be released yet.** One export of evidence covers
-at most 256 people, those who left included, so the challenge is refused and the hold stays.
-Know this before relying on a restore of a server that large.
+**A hosted cell, and a server with more than 256 people**, uses a
+[run in parts](#releasing-a-hosted-cell-or-more-than-256-people) instead of the steps here.
+People who left count too.
 
 1. Sign in as an unlinked local administrator with a password session
    (not native, not KySignOn). Verify a mail domain's DNS record is published.
@@ -447,11 +448,119 @@ inactive, records release floors and raises the ID-token fences. Then run a KyId
 restart the container to start receiving, and take over Cloudflare receiving
 explicitly if used. Quarantined mail stays quarantined; devices pair again.
 A `409` lists the failed preconditions and keeps the hold; one reading
-"interrupted" needs a new challenge, fresh evidence and repair; a `503` wrote
+"interrupted" needs a new challenge, fresh evidence and repair (a run in
+parts only a new statement: send the release again); a `503` wrote
 nothing, so retry. `200` with `confirmed:false` means released but not yet
 confirmed durable: repeat the request. A repeated request after success answers
-`alreadyReleased:true`. Do not downgrade below this version
+`alreadyReleased:true`. Until the release only KyIdentity decides about the accounts linked to
+it: changing their role or password, clearing their second factor, deactivating, reactivating,
+linking and unlinking answer `409` (`restore_held`), and nobody new gets an account by signing in. Do not downgrade below this version
 afterwards ([rollback](NATIVE_RESTORE_RELEASE.md#rollback)).
+
+### Releasing a hosted cell, or more than 256 people
+
+A run covers up to 10,000 people, in signed parts of 1,000. It has four hours from the challenge
+to the release (`run.expiresAt`; `run.secondsLeft` counts down). With 10,000 people, plan for
+about an hour and a half; 2,000 take a few minutes. When the time is over the run ends, the hold
+stays and nothing has been opened: start a new run.
+
+**Start at a quiet hour.** While step 2 queues the resync, about 9 seconds for 10,000 people,
+sign-ins and token refreshes at KyIdentity wait, for every organisation, and fail after 5
+seconds. Never use two connections at once.
+
+You need a global administrator at KyIdentity and an administrator here:
+
+- **Hosted:** a staff administrator who signs in through KyIdentity. There are no local
+  administrators and no `authSecret`; leave that field out everywhere below. KyIdentity confirms
+  four of the steps instead ([how](#confirming-a-step-on-a-hosted-cell)). A staff administrator who has a
+  mailbox on this cell can't do it.
+- **Self-hosted:** an unlinked local administrator with a password session, who sends
+  `authSecret`, as [above](#releasing-the-hold).
+
+The calls to KyIdentity are described in its `KYPOST_RECOVERY_EVIDENCE.md`. Each needs a
+confirmation of its own there.
+Send each of its signed answers unchanged as
+`{bodyBase64,signature,timestamp,eventType,eventId}`: the exact bytes in base64 and the four
+signature headers.
+
+After a restore KyIdentity usually shows this server's connection as `failing`. A run goes on
+all the same: it uses evidence version 2. Version 1, for self-hosted servers with up to 256
+people, is refused by KyIdentity until the connection works again.
+
+1. **Challenge.** `POST /api/admin/native-recovery/challenge` with `{systemId, keyFingerprint}`,
+   self-hosted also `authSecret`: the ID of this server's connection at KyIdentity, and the
+   [fingerprint of the pairing secret](NATIVE_RESTORE_AUTHORITY.md#protected-consumer-procedure).
+   Needs a confirmation. The answer has `run`: the `nonce`, `expiresAt`, and in `requests` one ready request for each part.
+2. **Resync.** At KyIdentity, `POST /api/admin/systems/{id}/resync` with `{"nonce":"…"}`, the nonce
+   of the run. Without it the release is refused: nobody would hear of a person who joined after
+   the backup.
+3. **Parts.** Send each entry of `requests` to KyIdentity's `recovery-evidence` and its answer to
+   `POST /api/admin/native-recovery/part`, in any order. This asks for no confirmation, but for
+   the administrator's session. `run.missingParts` in the status names what is still missing.
+4. **People without a record.** `run.withoutRecord` lists people KyIdentity has no record of. A new
+   person's first update can take a minute, so look again first. Give whoever should have Mail
+   the app in KyIdentity. Confirm the others with
+   `POST /api/admin/native-recovery/confirm` and `{nonce, people}`, self-hosted also `authSecret`,
+   naming exactly the people listed. Needs a confirmation. They are paused, not ended: they can't
+   sign in, their mail waits at the sender, nothing is deleted, and the next update that gives them the app opens them again. To end
+   somebody's access for good, remove them in KyIdentity.
+5. **Repair.** `POST /api/admin/native-recovery/repair` with `{}`, self-hosted `{authSecret}`, needs a
+   confirmation, answers `202` and goes on by itself, also after a restart of KyPost.
+   `run.repaired` of `run.people` shows how far it is, and
+   `run.failed` says why somebody could not be repaired; they are tried again every minute.
+   The repair ends every session from before it, on a hosted cell yours too: a
+   `401` in the middle means that your own account was just done. Sign in again; the run goes on.
+6. **Release.** When `run.repairedAt` is set, get KyIdentity's statement (`recovery-release` with the
+   nonce) and send it within 5 minutes: `POST /api/admin/native-recovery/release` with
+   `{statement}`, self-hosted also `authSecret`, and on a server with the bundled receiver
+   `confirm`. Needs a confirmation, also within these 5 minutes. The refusal
+   says how many updates are still open and names the first 50 people. Wait and get a new
+   statement. If an update can't arrive, `confirm` with that `statement` pauses the people of this
+   run it names. Somebody who isn't in the run can't be confirmed: their update must arrive.
+   The release first reads every mailbox and account once. With 10,000 people that can take some
+   minutes, and at most nine. If your connection ends before the answer, look at the status: if
+   the server is still held, send the release again. A mailbox or account store it can't
+   read is named in the refusal and never left out: read the cause in the log and repair that store,
+   or restore again.
+
+KyPost does with each person what KyIdentity signed:
+
+| KyIdentity says | In KyPost |
+| --- | --- |
+| active | the account is open; the person signs in again |
+| inactive with `access_ended`, or deleted | the access ends |
+| inactive because the app is off, without a reason, or with a reason this version doesn't know | paused, nothing is deleted |
+| no record | the release waits until an update comes or you confirm; then paused |
+
+**Phones after a restore.** The phones of everybody with a mailbox on this server have to sign in or be
+paired again: the restore removes them. **No phone is told to erase its mail**, also not one that was removed after the backup, or whose
+owner has left: KyPost no longer knows about the removal. Such a phone gets nothing new, but keeps
+what it had already stored. So tell people to remove a lost phone again, in case it was
+paired again since, and to erase it with the phone's own remote erase.
+
+#### Confirming a step on a hosted cell
+
+Do everything from one browser, signed in to KyPost there, for example with `fetch` in its
+console; the session belongs to that browser. Every `POST` carries the header `X-CSRF-Token` with the
+`csrfToken` that `GET /api/auth/csrf` answers. Steps 1, 4, 5 and 6 need a confirmation:
+
+1. Send the request. The first answer is `403` with `"error":"sso_step_up_required"` and a `challenge`.
+2. `POST /api/auth/oidc/step-up` with `{"challenge":"…"}`, and open the `authorizeUrl` of the answer in
+   the same browser. Sign in at KyIdentity again, with your second factor: a password alone isn't
+   enough. The page then says "Identity confirmed".
+3. Within a minute, send exactly the same request again, byte for byte, with the header `X-Kypost-Step-Up` and the
+   `challenge` in it.
+
+You have 5 minutes for all three. A confirmation counts for that one request, once: to send it
+again, or with another statement, start at 1. `401` means that your session has ended: sign in, then start at 1.
+
+#### Signing in again
+
+**After `fence-restored-database` and after the release, wait about half a minute before signing in
+through KyIdentity.** Both refuse every sign-in from before them, with about 30 seconds to spare for clocks
+that differ. Whoever is too quick reads "your directory access changed. Sign in again". No access is
+lost: signing in again a minute later works. The repair of your own account only ends your session;
+sign in again right away. If it changed your role or access, a sign-in from before it is refused too.
 
 Read the [pinned identity authority findings](NATIVE_RESTORE_AUTHORITY.md) before changing hold release: ordinary KyIdentity resync does not establish complete offboarding evidence.
 

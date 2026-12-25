@@ -511,6 +511,9 @@ func TestMemberEncryptionModes(t *testing.T) {
 		if got := askRecipientsRaw(t, fx.srv, fx.a.ID, b); strings.Contains(got, `"encryptedOnly":true`) == sent {
 			t.Errorf("%q: the lookup says %s", mode, got)
 		}
+		if v := maskedView(t, fx.call(fx.a, http.MethodGet, "/api/addresses", "", nil)); !v.MembersCantMail {
+			t.Errorf("%q: the address settings don't say who can't write to a masked address", mode)
+		}
 		before = fx.pending()
 		w = fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(fx.from, fx.readable(fx.from))}})
 		if none := fx.logs.take(); (fx.queued(w, before) != nil) != sent || !strings.Contains(none, "no_key") {
@@ -629,13 +632,31 @@ func TestQueuedMailIsCheckedAgain(t *testing.T) {
 	if got := fx.states(stale) + "/" + fx.states(fine); got != "failed/tried" || len(fx.texts(fx.a, "Drafts")) != 2 {
 		t.Errorf("a former key, the current key: %s", got)
 	}
-	// Automatic replies keep their exception.
-	u, id := must1(fx.srv.users.Get(fx.a.ID)), newID(fx.orgFixture)
-	check(fx.orgFixture, fx.srv.nativeOutbound().Queue(t.Context(), fx.a.ID, id, mailbox.OutboundJob{From: fx.from, AutoReply: true, NativeSendEpoch: u.NativeSendEpoch,
-		PGPRevision: u.PGPRevision, Deliveries: []mailbox.OutboundDelivery{delivery(fx.readable(b), b)}}))
-	recover(id)
-	if fx.states(id) != "tried" {
-		t.Errorf("an automatic reply: %s", fx.states(id))
+	// An automatic reply that waited is asked for the key too, and after its time it isn't sent.
+	// It ends without a word: nobody wrote it.
+	u, before := must1(fx.srv.users.Get(fx.a.ID)), len(fx.texts(fx.a, "INBOX"))
+	for _, tc := range []struct {
+		name, raw, want string
+		after           time.Duration
+	}{
+		{"readable", fx.readable(b), "failed", 0},
+		{"to a former key", fx.sealed(b, former), "failed", 0},
+		{"to the current key", fx.sealed(b, bUser.PGPPublicKeyV6), "tried", 0},
+		{"too late", fx.sealed(b, bUser.PGPPublicKeyV6), "failed", 2 * time.Hour},
+	} {
+		id := newID(fx.orgFixture)
+		out := fx.srv.nativeOutbound()
+		job := mailbox.OutboundJob{From: fx.from, AutoReply: true, NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision, ExpiresAt: time.Now().Add(time.Hour).Unix(),
+			Sent: []byte(fx.head(b, "reply") + "\r\naway\r\n"), Deliveries: []mailbox.OutboundDelivery{delivery(tc.raw, b)}}
+		check(fx.orgFixture, out.Queue(t.Context(), fx.a.ID, id, job))
+		out.Now = func() time.Time { return time.Now().Add(tc.after) }
+		_ = out.Recover(t.Context(), fx.a.ID, id)
+		if fx.states(id) != tc.want {
+			t.Errorf("an automatic reply, %s: %s", tc.name, fx.states(id))
+		}
+	}
+	if len(fx.texts(fx.a, "INBOX")) != before || len(fx.texts(fx.a, "Drafts")) != 2 {
+		t.Error("the sender was told of an automatic reply")
 	}
 }
 

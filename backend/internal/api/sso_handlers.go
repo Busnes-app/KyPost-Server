@@ -17,6 +17,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/ssoroute"
 	"github.com/Busnes-app/kypost-server/backend/internal/brand"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -894,6 +895,9 @@ func (s *Server) linkSSOIdentity(w http.ResponseWriter, r *http.Request, userID 
 		http.NotFound(w, r)
 		return
 	}
+	if s.refuseWhileHeld(w, true) {
+		return
+	}
 	// One subject, one account. Without this an identity already linked
 	// elsewhere could be attached a second time, and GetBySSOSub would then
 	// resolve a login to whichever of the two happened to be indexed.
@@ -926,6 +930,9 @@ func (s *Server) linkSSOIdentity(w http.ResponseWriter, r *http.Request, userID 
 	}
 	http.Redirect(w, r, "/settings?sso=linked", http.StatusFound)
 }
+
+// restoringText answers people while a restore hold stands: it ends without their doing.
+const restoringText = "This server is being restored. Please try again later."
 
 // errSSONeedsProvision signals that resolveSSOUser found no existing account
 // and needs the exclusive directory fence before auto-provisioning one.
@@ -1007,7 +1014,7 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 		case errors.Is(standing, errAccountInactive):
 			return user, standing
 		case errors.Is(standing, sso.ErrNativeRestoreHold):
-			http.Error(w, "Native account recovery is held; contact your administrator. Preserve the restore hold and storage.", http.StatusForbidden)
+			http.Error(w, restoringText, http.StatusForbidden)
 			return users.User{}, standing
 		case errors.Is(standing, errLinkRevoked):
 			// The account still knows this subject — that is how directory sync
@@ -1040,8 +1047,19 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 		return users.User{}, err
 	}
 
+	// Until a restored server is released only the recovery decides who has an account (refuseWhileHeld).
+	// Somebody added after the backup isn't known here yet, so this comes before every other answer.
+	if err := sso.RequireNativeRestoreReleased(s.stateDir); errors.Is(err, sso.ErrNativeRestoreHold) {
+		http.Error(w, restoringText, http.StatusForbidden)
+		return users.User{}, err
+	} else if err != nil {
+		s.logger.Error("the restore hold can't be read; no account created", "error", logging.WithoutAddresses(err.Error()))
+		writeTryLater(w)
+		return users.User{}, err
+	}
 	if s.nativeMail {
-		http.Error(w, "Mailbox provisioning is pending; KyIdentity must assign a verified domain address before sign-in.", http.StatusForbidden)
+		s.logger.Info("sign-in refused", "reason", "no_mailbox", "kyidentity_id", claims.Sub)
+		writeNoMailbox(w)
 		return users.User{}, sso.ErrNativeProvisioning
 	}
 	// Multi mode writes an account only from a signed directory event, never from a token.
@@ -1144,6 +1162,9 @@ func (s *Server) handleSSOUnlink(w http.ResponseWriter, r *http.Request) {
 	u, err := s.users.Get(auth.UserID)
 	if err != nil {
 		http.Error(w, "user unavailable", http.StatusInternalServerError)
+		return
+	}
+	if s.refuseWhileHeld(w, u.SSOSub != "") {
 		return
 	}
 	if u.SSOSub != "" && !u.HasLocalCredential() {

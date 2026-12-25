@@ -27,6 +27,23 @@ type receiveLocalGate interface {
 	ReceiveLocal(ctx context.Context, issuer, subject string, bytes int64) (context.Context, func(), error)
 }
 
+// mailBlockGate is implemented by tenancy.Gate for MailBlockScopes.
+type mailBlockGate interface {
+	MailBlockOwners() func(ctx context.Context, issuer, subject, mailbox string) (org string, shared bool, err error)
+}
+
+// LocalArrival is a message that a person on this server wrote to another one, who is away.
+// Mail the server writes itself never is one, whatever its headers say: encryption hides them,
+// so two people who are away would otherwise answer each other.
+type LocalArrival struct {
+	ID          string // of the delivery, in this server's outboxes
+	Owner       mailbox.Owner
+	Account, To string // the recipient's own address, and the one it was sent to
+	From        string
+	Period      string // of the absence it came in (config.OutOfOffice.Period)
+	Raw         []byte // the delivery's own: whoever keeps the arrival keeps no more than it needs
+}
+
 func jobDeliveryKinds(job mailbox.OutboundJob) (hasRemote, hasLocal bool) {
 	for _, d := range job.Deliveries {
 		if d.Local {
@@ -38,22 +55,32 @@ func jobDeliveryKinds(job mailbox.OutboundJob) (hasRemote, hasLocal bool) {
 	return hasRemote, hasLocal
 }
 
-// deliverLocal performs a same-cell native-to-native handoff directly into the
+// deliverLocal stores the message (storeLocal) and then, with every lock released, offers it
+// for an answer.
+func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim, raw []byte) error {
+	arrived, err := s.storeLocal(ctx, c, raw)
+	if err == nil && arrived != nil {
+		s.Arrived(*arrived)
+	}
+	return err
+}
+
+// storeLocal performs a same-cell native-to-native handoff directly into the
 // recipient's mailbox without external SMTP or MX reachability. All sender
 // authority locks have already been released before deliver() calls this, so
 // self-send cannot deadlock. Every refusal returns a bounded *textproto.Error
 // (4xx retryable in the outbox, 5xx definite refusal).
-func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim, raw []byte) error {
+func (s NativeOutbound) storeLocal(ctx context.Context, c nativeOutboundClaim, raw []byte) (arrived *LocalArrival, result error) {
 	if len(c.delivery.Recipients) != 1 {
-		return &textproto.Error{Code: 550, Msg: "invalid local recipient"}
+		return nil, &textproto.Error{Code: 550, Msg: "invalid local recipient"}
 	}
 	if err := RequireNativeRestoreReleased(s.StateRoot); err != nil {
-		return &textproto.Error{Code: 451, Msg: "local delivery temporarily held"}
+		return nil, &textproto.Error{Code: 451, Msg: "local delivery temporarily held"}
 	}
 	rcpt := strings.ToLower(strings.TrimSpace(c.delivery.Recipients[0]))
 	rcptDomain := AddressDomain(rcpt)
 	if rcptDomain == "" || !strings.Contains(rcpt, "@") || directfeedback.InNamespace(rcptDomain) {
-		return &textproto.Error{Code: 550, Msg: "unknown recipient"}
+		return nil, &textproto.Error{Code: 550, Msg: "unknown recipient"}
 	}
 
 	// Fresh live DNS proof of the recipient domain before acquiring any lock.
@@ -61,10 +88,10 @@ func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim,
 	if err != nil {
 		if set, rerr := s.Domains.ReadSet(); rerr == nil {
 			if d, ok := set.Domains[rcptDomain]; !ok || !d.Established {
-				return &textproto.Error{Code: 550, Msg: "recipient domain not served"}
+				return nil, &textproto.Error{Code: 550, Msg: "recipient domain not served"}
 			}
 		}
-		return &textproto.Error{Code: 451, Msg: "recipient domain verification unavailable"}
+		return nil, &textproto.Error{Code: 451, Msg: "recipient domain verification unavailable"}
 	}
 
 	deliverCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -96,21 +123,20 @@ func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim,
 	// Canonical lock order: native-domains (shared) -> settings -> sso-lifecycle (shared) -> users -> recipient mailbox.
 	deliverCtx, releaseDomains, err := vol.Lock(deliverCtx, filepath.Join(s.ConfigDir, NativeDomainsFile), vol.FenceNativeDomains, vol.Shared)
 	if err != nil {
-		return &textproto.Error{Code: 451, Msg: "domain lock unavailable"}
+		return nil, &textproto.Error{Code: 451, Msg: "domain lock unavailable"}
 	}
 	defer releaseDomains()
 	current, err := s.Domains.ReadSet()
 	if err != nil {
-		return &textproto.Error{Code: 451, Msg: "domain configuration unavailable"}
+		return nil, &textproto.Error{Code: 451, Msg: "domain configuration unavailable"}
 	}
 	if d, ok := current.Domains[rcptDomain]; !ok || !d.Established {
-		return &textproto.Error{Code: 550, Msg: "recipient domain not served"}
+		return nil, &textproto.Error{Code: 550, Msg: "recipient domain not served"}
 	}
 	if !current.CurrentProof(proof) {
-		return &textproto.Error{Code: 451, Msg: "recipient domain proof changed"}
+		return nil, &textproto.Error{Code: 451, Msg: "recipient domain proof changed"}
 	}
 
-	var result error
 	settingsErr := s.Settings.WithCurrentSettings(deliverCtx, func(ctx context.Context, settings SSOSettings) error {
 		if !settings.Enabled || settings.IssuerURL != current.Issuer {
 			result = &textproto.Error{Code: 451, Msg: "identity settings unavailable"}
@@ -306,41 +332,53 @@ func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim,
 				default:
 					result = &textproto.Error{Code: 451, Msg: "local delivery storage error"}
 				}
+			} else if s.Arrived != nil && !c.system && userSettings.OutOfOffice.ActiveAt(now) {
+				arrived = &LocalArrival{ID: receipt.Delivery, Owner: ra.Owner, Account: ra.Address, To: rcpt, From: c.from, Period: userSettings.OutOfOffice.Period, Raw: raw}
 			}
 			return nil
 		})
 	})
 	if settingsErr != nil {
-		return &textproto.Error{Code: 451, Msg: "local delivery authority unavailable"}
+		return nil, &textproto.Error{Code: 451, Msg: "local delivery authority unavailable"}
 	}
-	return result
+	return arrived, result
 }
 
 func (s NativeOutbound) isLocalBlocked(ctx context.Context, recipient NativeAssignment, orgID, from string, raw []byte) (bool, error) {
 	if s.LocalBlocked != nil {
 		return s.LocalBlocked(ctx, recipient, orgID, from, raw)
 	}
-	return CheckLocalMailBlock(ctx, s.StateRoot, recipient, orgID, from, raw)
+	return s.checkLocalMailBlock(ctx, recipient, orgID, from, raw, true)
 }
 
 func (s NativeOutbound) isLocalBlockedReadOnly(ctx context.Context, recipient NativeAssignment, orgID, from string, raw []byte) (bool, error) {
 	if s.LocalBlocked != nil {
 		return s.LocalBlocked(ctx, recipient, orgID, from, raw)
 	}
-	return checkLocalMailBlock(ctx, s.StateRoot, recipient, orgID, from, raw, false)
+	return s.checkLocalMailBlock(ctx, recipient, orgID, from, raw, false)
 }
 
-// CheckLocalMailBlock checks the optional receiving ingress store for personal or
-// org sender blocks matching (from, raw). When no receiving store has been
+// checkLocalMailBlock checks the optional receiving ingress store for personal or
+// org sender blocks matching (from, raw), in the scope mail from outside has
+// (MailBlockScopes): only the org's for a shared mailbox. When no receiving store has been
 // initialized anywhere, no blocks exist; any other read error is returned so the
-// delivery retries instead of skipping blocks. Matching deliveries increment mail_block_days
-// and report blocked=true so the caller drops them silently.
-func CheckLocalMailBlock(ctx context.Context, stateRoot string, recipient NativeAssignment, orgID, from string, raw []byte) (bool, error) {
-	return checkLocalMailBlock(ctx, stateRoot, recipient, orgID, from, raw, true)
-}
-
-func checkLocalMailBlock(ctx context.Context, stateRoot string, recipient NativeAssignment, orgID, from string, raw []byte, recordDrop bool) (bool, error) {
-	dir := filepath.Join(stateRoot, "receiving")
+// delivery retries instead of skipping blocks. A match reports blocked=true, so the caller
+// drops the message silently, and with recordDrop increments mail_block_days.
+func (s NativeOutbound) checkLocalMailBlock(ctx context.Context, recipient NativeAssignment, orgID, from string, raw []byte, recordDrop bool) (bool, error) {
+	var resolve MailBlockOwnerResolver
+	if gate, ok := s.Orgs.(mailBlockGate); ok {
+		resolve = gate.MailBlockOwners()
+	}
+	if resolve == nil && orgID != "" {
+		return false, ErrNativeProvisioning
+	}
+	// Before the store is looked for: on a hosted server a recipient without an organisation is
+	// refused, as mail from outside is.
+	scopes, err := MailBlockScopes(ctx, map[string]NativeAssignment{recipient.Owner.Mailbox: recipient}, resolve)
+	if err != nil {
+		return false, err
+	}
+	dir := filepath.Join(s.StateRoot, "receiving")
 	if dbbackend.Postgres() {
 		// Replica state is ephemeral: blocks live in Postgres, so ask the catalog.
 		held, err := dbbackend.Exists(filepath.Join(dir, "ingress.db"))
@@ -363,8 +401,7 @@ func checkLocalMailBlock(ctx context.Context, stateRoot string, recipient Native
 		return false, err
 	}
 	defer holding.Close()
-	scope := ingress.MailBlockScope{Org: orgID, Account: recipient.UserID()}
-	blocked, err := holding.BlockedMailboxes(ctx, map[string]ingress.MailBlockScope{recipient.Owner.Mailbox: scope}, from, raw)
+	blocked, err := holding.BlockedMailboxes(ctx, scopes, from, raw)
 	if err != nil {
 		return false, err
 	}
@@ -372,7 +409,7 @@ func checkLocalMailBlock(ctx context.Context, stateRoot string, recipient Native
 		return false, nil
 	}
 	if recordDrop {
-		if err := holding.RecordMailBlockDrop(ctx, scope); err != nil {
+		if err := holding.RecordMailBlockDrop(ctx, scopes[recipient.Owner.Mailbox]); err != nil {
 			return false, err
 		}
 	}

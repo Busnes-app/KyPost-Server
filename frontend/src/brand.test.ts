@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { LegalFooter } from "./components/LegalFooter";
 import { describe, expect, it } from "vitest";
 import build from "./ky-ui/brand-build.json";
-import { ACCOUNT_NAME, APP_NAME, CALENDAR_NAME, CHAT_NAME, DRIVE_NAME, ENCRYPTED_SUBJECT, TECHNOLOGY_LINE, OPERATOR_LINE, LEGAL_LINKS, profile } from "./brand";
+import { ACCOUNT_NAME, APP_NAME, CALENDAR_NAME, CHAT_NAME, DRIVE_NAME, ENCRYPTED_SUBJECT, HOSTED_MAIL_DOMAIN, TECHNOLOGY_LINE, OPERATOR_LINE, LEGAL_LINKS, profile } from "./brand";
 import { OUTER_PLACEHOLDER_SUBJECT, isOuterPlaceholderSubject } from "./lib/pgpClient";
 import { THEME_CHOICES, THEME_OPTIONS } from "./theme";
 
@@ -26,6 +26,7 @@ describe("brand", () => {
 
   it("names the Ky products, writes the Ky subject and reads both profiles' subjects", () => {
     expect(profile).toBe("ky");
+    expect(HOSTED_MAIL_DOMAIN).toBe("");
     expect([APP_NAME, DRIVE_NAME, CALENDAR_NAME, CHAT_NAME, ACCOUNT_NAME]).toEqual(["KyPost", "KyDrive", "KyCalendar", "KyMessages", "KyIdentity"]);
     expect(TECHNOLOGY_LINE).toBe("Built on Ky Technologies.");
     expect(OPERATOR_LINE).toBe(build.strings.operatorLine);
