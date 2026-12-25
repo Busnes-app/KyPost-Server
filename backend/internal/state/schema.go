@@ -610,6 +610,8 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	{"spam_report_intents", "move_next_attempt_at", "BIGINT NOT NULL DEFAULT 0"},
 	{"spam_report_cancel_fences", "move_next_attempt_at", "BIGINT NOT NULL DEFAULT 0"},
 	{"send_ledger", "external_recipients", "INTEGER NOT NULL DEFAULT 0"},
+	// How often the claim was taken up again; one from before counts as never.
+	{"calendar_sealed_sends", "generation", "INTEGER NOT NULL DEFAULT 0"},
 	{"agent_tokens", "expires_at", "INTEGER NOT NULL DEFAULT 0"},
 	// A token created before generations existed decodes as 0, as does its account.
 	{"agent_tokens", "credential_generation", "INTEGER NOT NULL DEFAULT 0"},

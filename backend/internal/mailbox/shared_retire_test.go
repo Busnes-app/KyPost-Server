@@ -13,7 +13,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 )
 
-const monthAgo = `extract(epoch FROM now())::bigint - 31 * 86400`
+const pastRetention = `extract(epoch FROM now())::bigint - 15 * 86400 - 60`
 
 // seedJobs gives mbx five outbox jobs, j1 the only finished one past
 // retention: j2 is still queued, j3 is recent, j4 has accounting work left
@@ -22,8 +22,8 @@ func seedJobs(t *testing.T, e *sharedv2test.Env, mbx string) {
 	t.Helper()
 	for _, q := range []string{
 		`INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, ciphertext, sent_bytes, sent_reserved, created_at) VALUES
- ($1, $2, 'j1', '\x0102', 5, 0, ` + monthAgo + `), ($1, $2, 'j2', '\x01', 0, 0, ` + monthAgo + `),
- ($1, $2, 'j3', '\x01', 0, 0, DEFAULT), ($1, $2, 'j4', '\x01', 0, 0, ` + monthAgo + `), ($1, $2, 'j5', '\x01', 3, 1, ` + monthAgo + `)`,
+ ($1, $2, 'j1', '\x0102', 5, 0, ` + pastRetention + `), ($1, $2, 'j2', '\x01', 0, 0, ` + pastRetention + `),
+ ($1, $2, 'j3', '\x01', 0, 0, DEFAULT), ($1, $2, 'j4', '\x01', 0, 0, ` + pastRetention + `), ($1, $2, 'j5', '\x01', 3, 1, ` + pastRetention + `)`,
 		`INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state) VALUES
  ($1, $2, 'j1', 1, 'accepted'), ($1, $2, 'j1', 2, 'failed'), ($1, $2, 'j2', 1, 'accepted'), ($1, $2, 'j2', 2, 'queued'),
  ($1, $2, 'j3', 1, 'accepted'), ($1, $2, 'j4', 1, 'accepted'), ($1, $2, 'j5', 1, 'accepted')`,
@@ -72,7 +72,7 @@ func TestRetireExpungedRemovesRowsAndPersonalFields(t *testing.T) {
 		t.Fatalf("%d expunged rows keep a personal field or lack expunged_at", n)
 	}
 	for _, q := range []string{
-		`UPDATE kypost_mail.messages SET expunged_at = ` + monthAgo + ` WHERE org_id = $1 AND id = $2 AND mailbox_id IN ('mbxA', 'mbxB')`,
+		`UPDATE kypost_mail.messages SET expunged_at = ` + pastRetention + ` WHERE org_id = $1 AND id = $2 AND mailbox_id IN ('mbxA', 'mbxB')`,
 		`INSERT INTO kypost_mail.imported (org_id, mailbox_id, message_id) VALUES ($1, 'mbxA', $2)`,
 		`INSERT INTO kypost_mail.import_verdicts (org_id, mailbox_id, message_id, label, detail) VALUES ($1, 'mbxA', $2, 'l', 'd')`,
 		`INSERT INTO kypost_mail.message_junk_links (org_id, mailbox_id, message_id, intent_id, generation, canceled) VALUES ($1, 'mbxA', $2, 'i', 1, 0)`,
@@ -84,7 +84,7 @@ func TestRetireExpungedRemovesRowsAndPersonalFields(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.messages SET expunged_at = `+monthAgo+` WHERE org_id = $1 AND mailbox_id = 'mbxB'`, org); err != nil {
+	if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.messages SET expunged_at = `+pastRetention+` WHERE org_id = $1 AND mailbox_id = 'mbxB'`, org); err != nil {
 		t.Fatal(err)
 	}
 	seedJobs(t, e, "mbxA")
@@ -94,7 +94,7 @@ func TestRetireExpungedRemovesRowsAndPersonalFields(t *testing.T) {
 	if err := a.Delete(ctx, "INBOX", sent); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.messages SET expunged_at = `+monthAgo+` WHERE org_id = $1 AND mailbox_id = 'mbxA' AND id = $2;
+	if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.messages SET expunged_at = `+pastRetention+` WHERE org_id = $1 AND mailbox_id = 'mbxA' AND id = $2;
 `, org, sent); err != nil {
 		t.Fatal(err)
 	}

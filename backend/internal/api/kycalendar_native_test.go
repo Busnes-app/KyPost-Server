@@ -19,6 +19,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
 const nativeInviteICS = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:n1@example.test\r\nSUMMARY:Native planning\r\nORGANIZER:mailto:one@example.test\r\nATTENDEE:mailto:visible@outside.test\r\nATTENDEE:mailto:other@outside.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
@@ -98,7 +99,7 @@ func qualifyNativeITIP(t *testing.T, s *Server, userID, mode string) {
 
 // qualifyNativeSealed sends a sealed invitation from a native mailbox through the real outbox
 // and TLS relay: no Sent copy, and the outbox keeps no MIME once the job finished. With the
-// relay's acknowledgement lost the job stays whole, a retry is a duplicate, and at expiry the
+// relay's acknowledgement lost the job stays whole, a retry is not confirmed, and at expiry the
 // sweeper ends and compacts it.
 func qualifyNativeSealed(t *testing.T, s *Server, userID, mode string) {
 	t.Helper()
@@ -122,14 +123,25 @@ func qualifyNativeSealed(t *testing.T, s *Server, userID, mode string) {
 	m := sealedMail("NNNNNNNNNNNNNNNNNNNNNN")
 	m.From, m.Recipient = "one@example.test", "visible@outside.test"
 	body := f.sealedReq(t, m, nativeInviteICS, func(b map[string]any) { b["sub"], b["issuer"] = "native-runtime-one", "https://idp.example" })
+	// An earlier attempt stopped between its claim and the outbox: nothing was handed over, so
+	// the retry sends, under that attempt's job.
+	const job1 = "11111111-1111-4111-8111-111111111111"
+	if _, fresh, err := s.globalStore.ClaimSealedSend(ctx, state.SealedSend{MessageID: state.KyCalendarClaim(userID, m.MessageID), UserID: userID, Mailbox: userID, Job: job1, ExpiresAt: m.Expires}); err != nil || !fresh {
+		t.Fatal(fresh, err)
+	}
 	rec := postSealed(t, s, body)
 	lost := strings.HasSuffix(mode, "lost-ack")
 	if want := map[bool]int{false: http.StatusAccepted, true: http.StatusServiceUnavailable}[lost]; rec.Code != want {
 		t.Fatalf("native sealed send: %d %s", rec.Code, rec.Body)
 	}
-	freshGuard(s)
-	if again := postSealed(t, s, body); again.Code != http.StatusOK || answerCode(again) != "duplicate" {
-		t.Fatalf("native sealed retry: %d %s", again.Code, again.Body)
+	for _, guard := range []string{"kept", "fresh"} {
+		if guard == "fresh" {
+			freshGuard(s)
+		}
+		again := postSealed(t, s, body)
+		if want := map[bool]string{false: "duplicate", true: "not_confirmed"}[lost]; answerCode(again) != want || (again.Code == http.StatusOK) == lost {
+			t.Fatalf("native sealed retry, replay guard %s: %d %s", guard, again.Code, again.Body)
+		}
 	}
 	a, _, err := s.nativeMailAssignment(ctx, userID)
 	if err != nil {
@@ -144,7 +156,7 @@ func qualifyNativeSealed(t *testing.T, s *Server, userID, mode string) {
 		t.Fatal("a sealed send filed Sent", messages, err)
 	}
 	rows, err := s.globalStore.ExpiredSealedSends(ctx, m.Expires, 10)
-	if err != nil || len(rows) != 1 || rows[0].Mailbox != userID {
+	if err != nil || len(rows) != 1 || rows[0].Mailbox != userID || rows[0].Job != job1 {
 		t.Fatal("sealed send not indexed", rows, err)
 	}
 	key, err := cryptutil.LoadKey(filepath.Join(config.SecretDir(), "native-relay.key"))

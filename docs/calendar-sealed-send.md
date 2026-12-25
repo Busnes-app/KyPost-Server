@@ -96,7 +96,6 @@ Checks run in this order:
 |---|---|---|
 | 404 | `kycalendar_off` | KyPost is not paired. |
 | 401 | `bad_signature` | Wrong event type or signature. |
-| 200 | `duplicate` (as `outcome`) | Verified replay of the event ID. |
 | 404 | `sealed_off` | No sending key for `cell` on this KyPost. |
 | 400 | `bad_body` | Malformed JSON, a missing field, a field outside the rules above, `method` not `REQUEST`, `CANCEL` or `REPLY`, or `expires` more than 24 hours and 5 minutes ahead. |
 | 410 | `expired` | `expires` has passed. |
@@ -108,7 +107,8 @@ Checks run in this order:
 | 409 | `no_invitation` | `REPLY` only: no recorded invitation (KYCALENDAR.md, Provenance). |
 | 503 | `unavailable` | Multi-tenant: the org is not served now (suspended, or its status unknown). |
 | 403 | `external_send_blocked` | Multi-tenant: the org hasn't paid, so it may send only to addresses on Krotri (paid-before-external-send). |
-| 200 | `duplicate` (as `outcome`) | KyPost already took this message ID. Nothing is sent. |
+| 200 | `duplicate` (as `outcome`) | An earlier request with this message ID was handed over: the relay took it, or the outbox holds it and finishes it. Nothing is sent again. |
+| 409 | `not_confirmed` | An earlier request with this message ID may have gone out, and KyPost can't tell. It isn't sent again, and must not be shown as sent. |
 | 429 | `rate_limited` | The user's sending quota; `Retry-After` set. Charged once per message ID. |
 | 422 | `too_many_recipients`, `suppressed`, `send_safety` | As KYCALENDAR.md send. |
 | 403 | `send_paused` | As KYCALENDAR.md send: the account's sending is paused for review. Retryable (below). |
@@ -122,7 +122,7 @@ sync state and clear on their own: `401 bad_signature` (a pair-secret rotation o
 account's sync is behind) and `403 send_paused`. Nothing was claimed or sent for any of them,
 so a retry can't send twice.
 
-**KyCalendar deletes the payload** on `202`, on either `duplicate`, on `410`, and on every
+**KyCalendar deletes the payload** on `202`, on `duplicate`, on `410`, and on every
 refusal about the payload or the message itself, which a retry of the same body can't change:
 `400 bad_body`, `409 bad_from`, `409 encryption_required`, `409 sending_off` (the user turned KyCalendar off), `422
 bad_seal`, `422 bad_ics`, `409 bad_recipient`, `409 no_invitation`, `403
@@ -145,11 +145,15 @@ payload.
   an unfinished job is ended and compacted the same way, whether delivery is queued, retrying,
   held for a suspended org, quarantined or uncertain. A submission already in flight gets 15
   minutes to finish first; the outbox never starts one after `expires`.
-- The dedupe record is one row in the state store's `calendar_sealed_sends`: the message ID,
-  the outbox job and `expires`, with no content. It is written just before sending and removed
-  again only when KyPost refused before anything could go out, so a retry after an uncertain
-  answer is a `duplicate`, never a second copy. After `expires` the row goes, and KyPost answers
-  `410` from then on.
+- The dedupe record is one row in the state store's `calendar_sealed_sends`: the user and the message ID,
+  the outbox job, `expires` and how often a retry took it up again, with no content. It is written just before sending and removed
+  again only when KyPost refused before anything could go out. The row alone never answers
+  `duplicate`. For a native mailbox the outbox decides: without the job, the retry sends, under
+  the same job, so that an earlier request still running can't send a second copy; while
+  the job is being sent it answers `503 unavailable`; with a delivery that may have gone out and that the outbox won't
+  try again (uncertain, quarantined, or its server stopped while sending) it answers `not_confirmed`. From an IMAP account the row is marked once the
+  relay took the message; without the mark a retry answers `not_confirmed`. From `expires` on KyPost
+  answers `410`. The row goes five minutes later at the earliest, for a server whose clock is behind.
 - Every refusal's `error` text is a fixed sentence per code, never a parser's or relay's text.
 
 The recipient gets the same template KYCALENDAR.md describes: From the user, To the recipient,

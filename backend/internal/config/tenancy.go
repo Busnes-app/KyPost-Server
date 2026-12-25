@@ -87,6 +87,9 @@ func Tenancy() (mode, staffOrg string, err error) {
 		if _, err := ObjectThreshold(); err != nil {
 			return "", "", err
 		}
+		if _, err := ObjectVersionDays(); err != nil {
+			return "", "", err
+		}
 		return TenancyMulti, staffOrg, nil
 	default:
 		return "", "", errors.New("KYPOST_TENANCY must be single or multi")
