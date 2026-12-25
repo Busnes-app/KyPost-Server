@@ -20,6 +20,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/ky-primitives/xwing"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/calpart"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
@@ -269,6 +270,27 @@ func TestCalendarAnswerNeedsItsInvitation(t *testing.T) {
 	for to, want := range map[string]string{outsider: "queued", "other@outside.test": "no_invitation"} {
 		if _, got := fx.post(fx.body(fx.mail("REPLY", to), fx.event("REPLY", fx.from, to, 0))); got != want {
 			t.Error(to, got)
+		}
+	}
+}
+
+// A signed invitation that names somebody else as organizer reaches the calendar, but no answer goes
+// to that address. The arrival is app's TestCalendarInvitationIsRecordedForItsOrganizer.
+func TestCalendarAnswerToAnotherOrganizerIsRefused(t *testing.T) {
+	fx := newCalendarFixture(t)
+	tags := must1(kycalendar.LoadTags())
+	dir := filepath.Join(fx.srv.stateDir, "receiving")
+	must1(ingress.Open(dir, ingress.ReceivingLimits)).Close()
+	for _, c := range []struct{ signedBy, want string }{{"third@outside.test", "409 no_invitation"}, {outsider, "202 queued"}} {
+		o, code := calpart.Parse([]byte(fx.event("REQUEST", outsider, fx.from, 0)), "REQUEST")
+		if code != calpart.None || o.Organizer != outsider {
+			t.Fatal(code)
+		}
+		if o.Recorded(c.signedBy, calpart.Sender) { // as the receiving process does
+			fx.exec(filepath.Join(dir, "ingress.db"), ingress.Kind, `INSERT INTO calendar_invitations(owner,tag,seen) VALUES(?,?,?)`, fx.a.ID, tags.Invitation(fx.a.ID, o.UID, o.Organizer), time.Now().Unix())
+		}
+		if status, got := fx.post(fx.body(fx.mail("REPLY", outsider), fx.event("REPLY", fx.from, outsider, 0))); fmt.Sprint(status, " ", got) != c.want {
+			t.Error("signed by", c.signedBy, status, got, "want", c.want)
 		}
 	}
 }
