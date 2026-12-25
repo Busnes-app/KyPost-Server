@@ -3,7 +3,9 @@ package sso
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"os"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -12,6 +14,21 @@ import (
 // ErrNativeMailDisabled refuses a native account while KYPOST_NATIVE_MAIL is off.
 var ErrNativeMailDisabled = fmt.Errorf("native mailbox mode is disabled; enable KYPOST_NATIVE_MAIL explicitly: %w", ErrNativeProvisioning)
 
+// ErrNativeUnavailable says that an admission could not be decided: something it asks can't be
+// read now. It is no refusal of the account, so nobody's credential ends for it.
+var ErrNativeUnavailable = errors.New("the mailbox's authority can't be read now")
+
+// undecided marks err as ErrNativeUnavailable unless it is a refusal.
+func undecided(err error) error {
+	switch {
+	case err == nil, errors.Is(err, ErrNativeUnavailable):
+		return err
+	case errors.Is(err, ErrNativeProvisioning), errors.Is(err, ErrNativeRestoreHold), errors.Is(err, users.ErrNotFound):
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrNativeUnavailable, err)
+}
+
 // AdmitUserMailbox is the native-mail admission the api and daemon share;
 // mailboxID "" is the primary. native is true for every native account, so a
 // refused one (mode off, SSO off, authority stale) never falls back to IMAP.
@@ -19,6 +36,7 @@ var ErrNativeMailDisabled = fmt.Errorf("native mailbox mode is disabled; enable 
 // It uses only exported sso API so it can move to internal/native as is.
 // held is an open client's storage (nil without one); see mailbox.Prepared.
 func AdmitUserMailbox(ctx context.Context, nativeMode bool, settings *Store, life *LifecycleStore, accounts *users.Store, stateRoot, userID, mailboxID string, held *mailbox.Prepared) (a NativeAssignment, native bool, err error) {
+	defer func() { err = undecided(err) }()
 	u, err := accounts.Get(userID)
 	if err != nil {
 		return NativeAssignment{}, false, err
@@ -32,7 +50,10 @@ func AdmitUserMailbox(ctx context.Context, nativeMode bool, settings *Store, lif
 	if !nativeMode {
 		return NativeAssignment{}, true, ErrNativeMailDisabled
 	}
-	current := settings.Load()
+	current, err := settings.LoadStrict(ctx)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return NativeAssignment{}, true, fmt.Errorf("%w: %w", ErrNativeUnavailable, err)
+	}
 	if !current.Enabled {
 		return NativeAssignment{}, true, ErrNativeProvisioning
 	}

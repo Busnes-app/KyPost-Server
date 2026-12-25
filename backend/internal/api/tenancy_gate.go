@@ -121,6 +121,9 @@ func (s *Server) deviceOrg(userID string) (string, bool, error) {
 		return "", true, nil
 	}
 	u, err := s.users.Get(userID)
+	if err != nil && !errors.Is(err, users.ErrNotFound) {
+		return "", false, err
+	}
 	if err != nil || u.OrgID == "" {
 		return u.OrgID, false, nil
 	}

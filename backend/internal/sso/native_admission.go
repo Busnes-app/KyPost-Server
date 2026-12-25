@@ -2,6 +2,7 @@ package sso
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"time"
 
@@ -139,8 +140,11 @@ func (s *LifecycleStore) validateAdmissionSnapshot(ctx context.Context, stateRoo
 	// storeAuthority.backend already checked the native format before viewSubject;
 	// read the current domain set without decoding the same ledger header again.
 	domains, err := NewNativeDomainStore(filepath.Dir(s.path)).readSet()
+	if err != nil {
+		return NativeAssignment{}, fmt.Errorf("%w: %w", ErrNativeUnavailable, err)
+	}
 	domain := AddressDomain(a.Address)
-	if _, configured := domains.Domains[domain]; err != nil || domains.Issuer != issuer || !configured {
+	if _, configured := domains.Domains[domain]; domains.Issuer != issuer || !configured {
 		return NativeAssignment{}, ErrNativeProvisioning
 	}
 	address, err := nativePrimary(*snap.dir.Resource, domain, u.OrgID != "")

@@ -163,16 +163,20 @@ func renderHostedMX(t *testing.T) (string, error) {
 	return out.String(), err
 }
 
-// listenerLimits is the four limits of the mailbox and feedback listeners in a rendered profile.
-func listenerLimits(t *testing.T, cfg string) (mailbox, feedback [4]int) {
+// listenerLimits is the three Maddy limits of the mailbox and feedback listeners in a hosted profile
+// (the receiving proxy enforces per-address session concurrency in front of Maddy).
+func listenerLimits(t *testing.T, cfg string) (mailbox, feedback [3]int) {
 	t.Helper()
-	re := regexp.MustCompile(`all concurrency (\d+)\s+ip concurrency (\d+)\s+all rate (\d+) 1m\s+ip rate (\d+) 1m`)
+	if strings.Contains(cfg, "ip concurrency") {
+		t.Fatalf("hosted config must not render ip concurrency:\n%s", cfg)
+	}
+	re := regexp.MustCompile(`all concurrency (\d+)\s+all rate (\d+) 1m\s+ip rate (\d+) 1m`)
 	matches := re.FindAllStringSubmatch(cfg, -1)
 	if len(matches) != 2 {
 		t.Fatalf("want 2 limit blocks, got %d:\n%s", len(matches), cfg)
 	}
 	for i, m := range matches {
-		for j := range 4 {
+		for j := range 3 {
 			n, _ := strconv.Atoi(m[j+1])
 			if i == 0 {
 				mailbox[j] = n
@@ -185,12 +189,13 @@ func listenerLimits(t *testing.T, cfg string) (mailbox, feedback [4]int) {
 }
 
 func TestHostedMXProfilePartitionsStayWithinProfile(t *testing.T) {
+	maddyLimitEnvs := []config.IntEnv{config.ReceivingConcurrency, config.ReceivingRatePerMinute, config.ReceivingIPRatePerMinute}
 	for _, tc := range []struct {
 		profile           string
-		mailbox, feedback [4]int
+		mailbox, feedback [3]int
 	}{
-		{"16gib", [4]int{48, 6, 5400, 540}, [4]int{16, 2, 600, 60}},
-		{"8gib", [4]int{18, 3, 2025, 203}, [4]int{6, 1, 225, 22}},
+		{"16gib", [3]int{48, 5400, 540}, [3]int{16, 600, 60}},
+		{"8gib", [3]int{18, 2025, 203}, [3]int{6, 225, 22}},
 	} {
 		t.Setenv(mxProfileEnv, tc.profile)
 		for _, e := range mxLimitEnvs {
@@ -204,7 +209,7 @@ func TestHostedMXProfilePartitionsStayWithinProfile(t *testing.T) {
 		if mailbox != tc.mailbox || feedback != tc.feedback {
 			t.Errorf("%s: mailbox %v feedback %v; want %v and %v", tc.profile, mailbox, feedback, tc.mailbox, tc.feedback)
 		}
-		for i, e := range mxLimitEnvs {
+		for i, e := range maddyLimitEnvs {
 			if got := mailbox[i] + feedback[i]; got > hostedMX[tc.profile][e.Key] {
 				t.Errorf("%s: listeners hold %d of %s, over the profile's %d", tc.profile, got, e.Key, hostedMX[tc.profile][e.Key])
 			}

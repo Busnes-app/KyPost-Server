@@ -269,7 +269,7 @@ func writeReceivingConfig(ctx context.Context, executable, stateDir, address, ho
 		}
 		bindSource = ` "{source_ip}"`
 		endpoint = `"unix://` + mxSocket(stateDir) + `"`
-		proxy = "\n    proxy_protocol"
+		proxy = "\n    proxy_protocol { trust 127.0.0.1 }"
 	}
 	if routed {
 		spamArgs += ` "{rcpts}"`
@@ -298,16 +298,15 @@ func writeReceivingConfig(ctx context.Context, executable, stateDir, address, ho
 `, executable, bindSource, bindCodes)
 	domainsArg := strings.Join(profile.Destinations, " ")
 	destination, feedbackListener, pipeline := "    destination "+domainsArg+" { deliver_to dummy }\n", "", ""
-	mbConcurrency, mbIPConcurrency, mbRate, mbIPRate := concurrency, ipConcurrency, rate, ipRate
+	mbConcurrency, mbRate, mbIPRate := concurrency, rate, ipRate
 	if routed || profile.FeedbackDomain != "" {
 		// A destination check can replay earlier RCPTs; a delivery target sees only its own.
 		destination = "    destination " + domainsArg + " { deliver_to &kypost_bind }\n"
 		pipeline = "\nmsgpipeline kypost_bind {\n    check {\n" + bindCheck + "    }\n    deliver_to &kypost_data\n}\n" +
 			"\nmsgpipeline kypost_data {\n    check {\n" + bodyCheck + "    }\n    deliver_to dummy\n}\n"
 		if profile.FeedbackDomain != "" {
-			var fbConcurrency, fbIPConcurrency, fbRate, fbIPRate int
+			var fbConcurrency, fbRate, fbIPRate int
 			mbConcurrency, fbConcurrency = partitionLimit(concurrency, 4)
-			mbIPConcurrency, fbIPConcurrency = partitionLimit(ipConcurrency, 4)
 			mbRate, fbRate = partitionLimit(rate, 10)
 			mbIPRate, fbIPRate = partitionLimit(ipRate, 10)
 			// Isolate feedback on its own bounded SMTP listener so a single SMTP
@@ -318,9 +317,11 @@ func writeReceivingConfig(ctx context.Context, executable, stateDir, address, ho
 			// exit 15) while larger omitted/understated-SIZE floods stop at 320 KiB.
 			// Concurrency and rate ceilings are partitioned out of the host budget
 			// so primary + feedback never exceed the qualified host envelope.
+			// Hosted listeners omit Maddy's ip concurrency because receiving mx-proxy
+			// limits concurrent client TCP sessions per address in front of Maddy.
 			feedbackListener = fmt.Sprintf(`
 smtp "unix://%s" {
-    proxy_protocol
+    proxy_protocol { trust 127.0.0.1 }
     defer_sender_reject false
     max_message_size 320K
     max_header_size 32K
@@ -332,7 +333,6 @@ smtp "unix://%s" {
     max_logged_rcpt_errors 0
     limits {
         all concurrency %d
-        ip concurrency %d
         all rate %d 1m
         ip rate %d 1m
     }
@@ -342,7 +342,7 @@ smtp "unix://%s" {
     destination %s { deliver_to &kypost_feedback_bind }
     default_destination { reject }
 }
-`, mxFeedbackSocket(stateDir), fbConcurrency, fbIPConcurrency, fbRate, fbIPRate, profile.FeedbackDomain)
+`, mxFeedbackSocket(stateDir), fbConcurrency, fbRate, fbIPRate, profile.FeedbackDomain)
 			pipeline += "\nmsgpipeline kypost_feedback_bind {\n    check {\n" + bindCheck + "    }\n    deliver_to &kypost_feedback_data\n}\n"
 			pipeline += fmt.Sprintf(`
 msgpipeline kypost_feedback_data {
@@ -359,6 +359,13 @@ msgpipeline kypost_feedback_data {
 `, executable, receivingFeedbackTooLarge)
 		}
 		bindCheck, bodyCheck = "", ""
+	}
+	// Hosted sessions enter through receiving mx-proxy, which limits concurrent client TCP
+	// sessions per address in front of Maddy; self-hosted installs have no proxy and keep
+	// Maddy's ip concurrency limit.
+	ipConcurrencyLine := ""
+	if !hosted {
+		ipConcurrencyLine = fmt.Sprintf("\n        ip concurrency %d", ipConcurrency)
 	}
 	config := fmt.Sprintf(`hostname %s
 state_dir "%s"
@@ -378,8 +385,7 @@ smtp %s {%s
     shutdown_timeout 30s
     max_logged_rcpt_errors 0
     limits {
-        all concurrency %d
-        ip concurrency %d
+        all concurrency %d%s
         all rate %d 1m
         ip rate %d 1m
     }
@@ -388,7 +394,7 @@ smtp %s {%s
 %s%s    }
 %s    default_destination { reject }
 }
-%s%s`, host, stateDir, stateDir, certPath, keyPath, endpoint, proxy, mbConcurrency, mbIPConcurrency, mbRate, mbIPRate, bindCheck, bodyCheck, destination, feedbackListener, pipeline)
+%s%s`, host, stateDir, stateDir, certPath, keyPath, endpoint, proxy, mbConcurrency, ipConcurrencyLine, mbRate, mbIPRate, bindCheck, bodyCheck, destination, feedbackListener, pipeline)
 	_, err = io.WriteString(output, config)
 	return err
 }

@@ -498,15 +498,16 @@ func TestReceivingTLSExitCodesAndHostedProfile(t *testing.T) {
 		strings.Count(hosted.String(), "code 14 reject 552 5.2.2") != 2 || strings.Contains(single.String(), "code 14") {
 		t.Fatal("hosted profile lacks exit codes 12 and 13 at bind and 14 at bind and accept, or the single profile has 14")
 	}
-	// The hosted MX profile's limits (KyPost H7) replace the home server's defaults.
-	hostedLimits := "all concurrency 64\n        ip concurrency 8\n        all rate 6000 1m\n        ip rate 600 1m"
+	// The hosted MX profile's limits (KyPost H7) replace the home server's defaults;
+	// hosted omits ip concurrency in Maddy because receiving mx-proxy limits sessions per address.
+	hostedLimits := "all concurrency 64\n        all rate 6000 1m\n        ip rate 600 1m"
 	homeLimits := "all concurrency 4\n        ip concurrency 2\n        all rate 30 1m\n        ip rate 10 1m"
 	if !strings.Contains(hosted.String(), hostedLimits) || !strings.Contains(single.String(), homeLimits) {
 		t.Fatalf("hosted profile lacks the hosted MX limits, or the single profile changed:\n%s", hosted.String())
 	}
 	// Single mode is unchanged: no proxy socket and no trusted PROXY header.
 	got := strings.Replace(hosted.String(), hostedLimits, homeLimits, 1)
-	got = strings.Replace(got, `smtp "unix://`+mxSocket(config.StateDir())+`" {`+"\n    proxy_protocol", "smtp tcp://127.0.0.1:2525 {", 1)
+	got = strings.Replace(got, `smtp "unix://`+mxSocket(config.StateDir())+`" {`+"\n    proxy_protocol { trust 127.0.0.1 }", "smtp tcp://127.0.0.1:2525 {", 1)
 	got = strings.Replace(got, hostedBindCodes, "", 1)
 	got = strings.Replace(got, hostedAcceptCodes, "", 1)
 	got = strings.Replace(got, `"{address}" "{source_ip}" {`, `"{address}" {`, 1)
@@ -962,8 +963,8 @@ func TestHostedMXFeedbackPartitionOnlyWithListener(t *testing.T) {
 	if strings.Contains(plain, mxFeedbackSocket(config.StateDir())) || strings.Contains(plain, testFeedbackDomain) || strings.Contains(plain, "kypost_feedback") {
 		t.Fatalf("a host without --feedback rendered the feedback listener:\n%s", plain)
 	}
-	if !strings.Contains(plain, "all concurrency 64\n        ip concurrency 8\n        all rate 6000 1m\n        ip rate 600 1m") {
-		t.Fatalf("a host without --feedback partitioned its mailbox budget:\n%s", plain)
+	if !strings.Contains(plain, "all concurrency 64\n        all rate 6000 1m\n        ip rate 600 1m") || strings.Contains(plain, "ip concurrency") {
+		t.Fatalf("a host without --feedback partitioned its mailbox budget or rendered ip concurrency:\n%s", plain)
 	}
 	t.Setenv(mxFeedbackListenEnv, "[::]:2526")
 	split := render()

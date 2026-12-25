@@ -12,6 +12,7 @@ import (
 	"crypto/x509"
 	"encoding/asn1"
 	"encoding/pem"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -225,5 +226,75 @@ func TestNativeReceivingConfigRefusesRSACertificateBelow2048(t *testing.T) {
 	err = runReceivingConfig([]string{"127.0.0.1:2525", leaf.DNSNames[0], cert, key}, &output)
 	if err == nil || !strings.Contains(err.Error(), "at least 2048 bits") || output.Len() != 0 {
 		t.Fatalf("RSA-2047 receiving certificate: %v %s", err, output.String())
+	}
+}
+
+func TestHostedMXConfigOmitsMaddyIPConcurrencyAndUsesProxy(t *testing.T) {
+	for _, tc := range []struct {
+		profile string
+		global  int
+		perIP   int
+	}{
+		{"16gib", 64, 8},
+		{"8gib", 24, 4},
+	} {
+		t.Run(tc.profile, func(t *testing.T) {
+			t.Setenv(mxProfileEnv, tc.profile)
+			for _, e := range mxLimitEnvs {
+				t.Setenv(e.Key, "")
+			}
+			for _, withFeedback := range []bool{false, true} {
+				root := t.TempDir()
+				if err := os.Chmod(root, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				cert, key, leaf := receivingTestCertificate(t, root)
+				fb := ""
+				if withFeedback {
+					fb = testFeedbackDomain
+				}
+				load := func(context.Context) (receivingConfigReply, error) {
+					return receivingConfigReply{Destinations: []string{"example.test"}, FeedbackDomain: fb}, nil
+				}
+				var out bytes.Buffer
+				if err := writeReceivingConfig(context.Background(), "/usr/local/bin/kypost-server", root, "127.0.0.1:2525", leaf.DNSNames[0], cert, key, ` "{source_ip}" "{source_host}"`, hostedBindCodes, hostedAcceptCodes, true, load, &out); err != nil {
+					t.Fatalf("withFeedback=%v: %v", withFeedback, err)
+				}
+				cfg := out.String()
+				if strings.Contains(cfg, "ip concurrency") {
+					t.Fatalf("hosted config (withFeedback=%v) rendered ip concurrency:\n%s", withFeedback, cfg)
+				}
+				if strings.Contains(cfg, "smtp tcp://") {
+					t.Fatalf("hosted config (withFeedback=%v) bypassed Unix proxy socket:\n%s", withFeedback, cfg)
+				}
+				wantProxyCount := 1
+				if withFeedback {
+					wantProxyCount = 2
+				}
+				if got := strings.Count(cfg, "proxy_protocol { trust 127.0.0.1 }"); got != wantProxyCount {
+					t.Fatalf("proxy_protocol count = %d, want %d:\n%s", got, wantProxyCount, cfg)
+				}
+				for _, want := range []string{"all concurrency ", "all rate ", "ip rate "} {
+					if strings.Count(cfg, want) != wantProxyCount {
+						t.Fatalf("hosted config missing %q (%d listeners):\n%s", want, wantProxyCount, cfg)
+					}
+				}
+			}
+			// Receiving proxy enforces the profile's per-address session ceiling in front of Maddy.
+			global, perIP, err := mxConcurrency(true)
+			if err != nil || global != tc.global || perIP != tc.perIP {
+				t.Fatalf("mxConcurrency(%s) = %d/%d, %v; want %d/%d", tc.profile, global, perIP, err, tc.global, tc.perIP)
+			}
+			adm := newMXProxyAdmission(global, perIP, 0)
+			peer := mxPeer(netip.MustParseAddr("198.51.100.10"))
+			for i := range perIP {
+				if !adm.admit(peer, "mailbox") {
+					t.Fatalf("proxy refused slot %d of %d for peer", i+1, perIP)
+				}
+			}
+			if adm.admit(peer, "mailbox") {
+				t.Fatalf("proxy admitted session %d past per-address limit %d", perIP+1, perIP)
+			}
+		})
 	}
 }

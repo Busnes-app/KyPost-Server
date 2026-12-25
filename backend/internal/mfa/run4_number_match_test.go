@@ -99,8 +99,8 @@ func TestResolvePushWithMatchLocksOnFirstWrongDigits(t *testing.T) {
 
 	// The challenge must SURVIVE, so the browser can finish on TOTP. Locking
 	// push is a failover, not a failed sign-in.
-	got, ok := store.Get(ch.ID)
-	if !ok {
+	got, err := store.Get(ch.ID)
+	if err != nil {
 		t.Fatal("challenge disappeared after a wrong-digit approval; the TOTP fallback needs it")
 	}
 	if got.PushStatus != PushLocked {
@@ -210,7 +210,7 @@ func TestSupersedeKeepsLockedChallenges(t *testing.T) {
 	}
 
 	store.SupersedeUnansweredPush("user-1", fresh.ID)
-	if _, ok := store.Get(locked.ID); !ok {
+	if _, err := store.Get(locked.ID); err != nil {
 		t.Fatal("the locked challenge was superseded; its TOTP fallback is now unreachable")
 	}
 }

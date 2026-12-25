@@ -97,9 +97,6 @@ export function DeviceList({
                       Updated: {formatDeviceTime(row.device.updatedAt || row.device.registeredAt)}
                     </span>
                     <span className="sec-device-detail">{maskToken(row.device.pushToken || "")}</span>
-                    {row.device.userAgent?.trim() ? (
-                      <span className="sec-device-detail">UA: {row.device.userAgent.trim()}</span>
-                    ) : null}
                   </details>
                 ) : null}
                 {row.missingFromInventory ? (

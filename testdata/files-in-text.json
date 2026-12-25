@@ -1,0 +1,35 @@
+{
+  "files": {
+    "picture": "<p>hi</p><img src=\"data:image/png;base64,AAAA\">",
+    "single quotes, capitals and spaces": "<IMG SRC=' DA\tTA:image/png,x'>",
+    "no quotes": "<img src=data:image/png,x>",
+    "line break in the address": "<img src=\"da\nta:image/png,x\">",
+    "decimal entity": "<img src=\"&#100;ata:image/png,x\">",
+    "hexadecimal entities": "<img src=\"&#x64;&#X61;ta&colon;image/png,x\">",
+    "entity without its semicolon": "<img src=\"&#100ata:image/png,x\">",
+    "named blanks": "<img src=\"da&Tab;ta&NewLine;:image/png,x\">",
+    "a link": "<a href=\"data:application/pdf;base64,AAAA\">x</a>",
+    "after a sign in a title": "<a title=\"a > b\" href=\"data:text/plain,x\">x</a>",
+    "after another attribute without a blank": "<img alt=\"x\"src=\"data:image/png,x\"/>",
+    "style": "<p style=\"background:url('data:image/png,x')\">x</p>",
+    "style sheet": "<style>p{background:url(data:image/png,x)}</style>",
+    "srcset": "<img srcset=\"https://x.test/a.png, data:image/png,x 2x\">",
+    "drawing": "<svg><image xlink:href=\"data:image/png,x\"/></svg>",
+    "page in a frame": "<iframe srcdoc=\"&lt;img src=data:image/png,x&gt;\"></iframe>",
+    "after a comment": "<!-- > --><img src=\"data:image/png,x\">",
+    "after a stray equals sign": "<img =\"\" src=\"data:image/png,x\">",
+    "after a style sheet with a long capital": "<style>/* İİİİ */</style><img src=\"data:image/png,x\">"
+  },
+  "none": {
+    "nothing": "",
+    "plain text": "plain < text",
+    "words": "<p>data: see below</p>",
+    "a comment": "<p>x</p><!-- <img src=\"data:image/png,x\"> -->",
+    "alt and title": "<img alt=\"data: sales\" title=\"Data: 2026\" src=\"https://x.test/a.png\">",
+    "in a query": "<a href=\"https://x.test/?u=data:1\">x</a>",
+    "other pictures": "<img src=\"https://x.test/a.png\"><img src=\"cid:1\">",
+    "a tag written as text": "<p>&lt;img src=\"data:image/png,x\"&gt;</p>",
+    "in a text field": "<textarea><img src=\"data:image/png,x\"></textarea>",
+    "a tag that never ends": "<p>x</p><img src=\"data:image/png,x\""
+  }
+}

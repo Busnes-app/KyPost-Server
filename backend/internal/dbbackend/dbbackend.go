@@ -293,6 +293,8 @@ CREATE TABLE IF NOT EXISTS kypost_catalog.stores (
 ALTER TABLE kypost_catalog.stores ADD COLUMN IF NOT EXISTS stamp BIGINT NOT NULL DEFAULT 0;
 CREATE OR REPLACE FUNCTION kypost_catalog.touch_store() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
  UPDATE kypost_catalog.stores SET stamp = stamp + 1 WHERE schema = TG_TABLE_SCHEMA; RETURN NULL; END $$;
+CREATE OR REPLACE FUNCTION kypost_catalog.no_user_agent() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ NEW.user_agent := ''; RETURN NEW; END $$;
 ` + pgdialect.MarkDDL + devicesDDL
 
 func sharedPool() (*pgxpool.Pool, error) {

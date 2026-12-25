@@ -38,8 +38,8 @@ func TestOneTimeAuthorityIsSpentOnceAcrossReplicas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, ok := b.mfaChallenges.Get(ch.ID); !ok || got.UserID != "user-1" {
-			t.Fatalf("B cannot see A's challenge: %+v %v", got, ok)
+		if got, err := b.mfaChallenges.Get(ch.ID); err != nil || got.UserID != "user-1" {
+			t.Fatalf("B cannot see A's challenge: %+v %v", got, err)
 		}
 		if n := race(func(srv *Server) bool { return srv.mfaChallenges.ConsumeTOTPStep(ch.ID, 42) == nil }, a, b); n != 1 {
 			t.Fatalf("round %d: TOTP step consumed %d times", round, n)

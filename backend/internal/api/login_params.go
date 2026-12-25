@@ -13,6 +13,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -50,11 +51,20 @@ func (s *Server) handleLoginParams(w http.ResponseWriter, r *http.Request) {
 	// session, and making them echo their own username back invites a caller to
 	// pass someone else's.
 	if username == "" {
-		if ac, ok, _ := s.currentUser(r); ok {
+		ac, ok, err := s.currentUser(r)
+		if err != nil { // made-up parameters would make the right password look wrong
+			writeSessionError(w, err)
+			return
+		}
+		if ok {
 			username = ac.Username
 		}
 	}
-	salt, iterations := s.loginParamsFor(username)
+	salt, iterations, err := s.loginParamsFor(username)
+	if err != nil {
+		writeTryLater(w)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"salt":       salt,
 		"iterations": iterations,
@@ -62,9 +72,14 @@ func (s *Server) handleLoginParams(w http.ResponseWriter, r *http.Request) {
 }
 
 // loginParamsFor resolves the salt and iteration count for a username, without
-// disclosing whether it names a real account.
-func (s *Server) loginParamsFor(username string) (salt string, iterations int) {
-	if u, err := s.users.GetByUsername(username); err == nil && u.UsesDerivedAuth() && u.LoginSalt != "" {
+// disclosing whether it names a real account. An error means that the accounts can't be read
+// now: a synthetic salt would then make the right password a wrong one.
+func (s *Server) loginParamsFor(username string) (salt string, iterations int, err error) {
+	u, err := s.users.GetByUsername(username)
+	if err != nil && !errors.Is(err, users.ErrNotFound) {
+		return "", 0, err
+	}
+	if err == nil && u.UsesDerivedAuth() && u.LoginSalt != "" {
 		it := u.LoginIterations
 		// Clamped at BOTH ends. The floor has always been here; the ceiling
 		// matters because the client refuses to derive above
@@ -75,9 +90,9 @@ func (s *Server) loginParamsFor(username string) (salt string, iterations int) {
 		if it < users.MinLoginIterations || it > users.MaxLoginIterations {
 			it = users.LoginIterations()
 		}
-		return u.LoginSalt, it
+		return u.LoginSalt, it, nil
 	}
-	return s.syntheticLoginSalt(username), users.LoginIterations()
+	return s.syntheticLoginSalt(username), users.LoginIterations(), nil
 }
 
 // syntheticLoginSalt derives a stable, per-username salt for any username this
