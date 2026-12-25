@@ -185,7 +185,7 @@ func (s *Server) handleMailboxes(w http.ResponseWriter, r *http.Request) {
 			out = append(out, box)
 		}
 	}
-	if s.multiTenant() {
+	if s.multiTenant() && !ac.ExportOnly { // an export takes only the person's own mailboxes
 		ids, err := tenancy.SharedMailboxCandidates(r.Context(), s.tenancy, ac.UserID)
 		if err != nil {
 			writeUnavailable(w)
@@ -242,8 +242,8 @@ func (s *Server) handleNativeMailboxes(w http.ResponseWriter, r *http.Request) {
 	}
 	m := sso.NativeMailbox{}
 	if err == nil {
-		err = s.withIncomingEncryptionOff(u.ID, func() (err error) {
-			m, err = s.ssoLifecycle.CreateNativeMailbox(r.Context(), s.stateDir, body.User, body.Address)
+		err = s.withIncomingEncryptionOff(r.Context(), u.ID, func(ctx context.Context) (err error) {
+			m, err = s.ssoLifecycle.CreateNativeMailbox(ctx, s.stateDir, body.User, body.Address)
 			return err
 		})
 	}
@@ -272,8 +272,8 @@ func (s *Server) setNativeMailboxState(w http.ResponseWriter, r *http.Request, a
 		return
 	}
 	if extraMailboxID.MatchString(id) {
-		set := func() (err error) {
-			m, err = s.ssoLifecycle.SetNativeMailboxState(r.Context(), s.stateDir, id, active)
+		set := func(ctx context.Context) (err error) {
+			m, err = s.ssoLifecycle.SetNativeMailboxState(ctx, s.stateDir, id, active)
 			return err
 		}
 		err = nil
@@ -284,9 +284,9 @@ func (s *Server) setNativeMailboxState(w http.ResponseWriter, r *http.Request, a
 		switch {
 		case err != nil:
 		case owner != "":
-			err = s.withIncomingEncryptionOff(owner, set)
+			err = s.withIncomingEncryptionOff(r.Context(), owner, set)
 		default:
-			err = set()
+			err = set(r.Context())
 		}
 	}
 	if m.ID == "" {
@@ -298,7 +298,9 @@ func (s *Server) setNativeMailboxState(w http.ResponseWriter, r *http.Request, a
 // Incoming encryption keeps one journal per user and covers the primary
 // mailbox only, so it and an active extra mailbox are mutually exclusive: an
 // extra mailbox's mail would otherwise stay plaintext while the user believes
-// it is encrypted. Disabling every extra mailbox lifts the rule. Both sides
+// it is encrypted. Where mail is sealed on arrival anyway, both are fine: an owner who has
+// the setting on can get a mailbox that passes to them, and cannot turn it off. Disabling
+// every extra mailbox lifts the rule. Both sides
 // decide under the owner's settings file lock, the one EncryptIncoming is
 // written under; lock order is settings, then domains, then directory. The
 // poller refuses to poll past the rule as a backstop.
@@ -307,17 +309,17 @@ var (
 	errIncomingEncryptionExtraMailbox = errors.New("incoming encryption covers only your primary mailbox, so it cannot be turned on while you have an active additional mailbox; an administrator can disable your additional mailboxes, and they must stay disabled while encryption is on")
 )
 
-// extraMailboxOwner returns the owning user ID, fixed for a mailbox's life;
-// "" for an unknown id, which is left to the ledger's 404.
+// extraMailboxOwner returns the ID of the user who owns the mailbox now; "" for an unknown id, which is left to the ledger's 404.
 func (s *Server) extraMailboxOwner(id string) (string, error) {
 	a, _, err := s.ssoLifecycle.NativeMailboxAssignment(id)
 	return a.UserID(), err
 }
 
 // withIncomingEncryptionOff runs change under the owner's settings lock once
-// incoming encryption is off and no replacement is pending, both read fresh.
-func (s *Server) withIncomingEncryptionOff(userID string, change func() error) error {
-	release, err := config.LockUserSettings(s.userSettingsPath(userID))
+// incoming encryption is off and no replacement is pending, both read fresh. change takes its
+// own locks with the context it is given.
+func (s *Server) withIncomingEncryptionOff(ctx context.Context, userID string, change func(context.Context) error) error {
+	ctx, release, err := config.LockUserSettings(ctx, s.userSettingsPath(userID))
 	if err != nil {
 		return err
 	}
@@ -329,7 +331,7 @@ func (s *Server) withIncomingEncryptionOff(userID string, change func() error) e
 	if err := s.refuseExtraBesideIncomingEncryption(u); err != nil {
 		return err
 	}
-	return change()
+	return change(ctx)
 }
 
 func (s *Server) refuseExtraBesideIncomingEncryption(u users.User) error {
@@ -337,7 +339,7 @@ func (s *Server) refuseExtraBesideIncomingEncryption(u users.User) error {
 	if err != nil {
 		return err
 	}
-	if settings.EncryptIncoming || u.IncomingEncryptionPending {
+	if (settings.EncryptIncoming || u.IncomingEncryptionPending) && !s.sealedOnArrival(u) {
 		return errExtraMailboxIncomingEncryption
 	}
 	return nil

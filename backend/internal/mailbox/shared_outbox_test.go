@@ -88,6 +88,8 @@ func TestSharedOutboxLifecycle(t *testing.T) {
 	}
 	if receipt := ciphertext(t, e, "mbxA", id); len(receipt) >= len(sealed) {
 		t.Fatal("finished job not compacted")
+	} else {
+		mailbox.NothingLeftOf(t, s, id, receipt)
 	}
 	got, statuses, gotSent, err := s.ReadOutbound(ctx, master, id)
 	if err != nil || got.From != job.From || got.Deliveries[0].Raw != nil || gotSent != sent || statuses[0].State != "accepted" {

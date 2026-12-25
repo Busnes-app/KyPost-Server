@@ -137,7 +137,13 @@ func loopbackHost(host string) bool {
 // every erased subject, each starting the purge it calls for (a deleted org's by the purge
 // runner, an erased member's here). Only when both succeed is the hold's epoch recorded;
 // after that the ordinary incremental poll resumes, and later erasures arrive as events.
+//
+// Without an epoch (heldEpoch could not read the hold) there is nothing to record the reads
+// under: it reads nothing, and the next tick asks again.
 func (s *Server) restoreReads(ctx context.Context, epoch string, now time.Time) error {
+	if epoch == "" {
+		return errors.New("the restore hold cannot be read")
+	}
 	if read, err := tenancy.RestoreRead(ctx, s.tenancy, epoch); err != nil {
 		return err
 	} else if read {
@@ -154,10 +160,16 @@ func (s *Server) restoreReads(ctx context.Context, epoch string, now time.Time) 
 	if err != nil {
 		return err
 	}
+	var waits error
 	for _, e := range erased {
-		if err := s.beginPurge(ctx, tenancy.PurgeScope{Org: e.OrgID, Subject: e.Sub}, now); err != nil {
+		if err := s.beginPurge(ctx, tenancy.PurgeScope{Org: e.OrgID, Subject: e.Sub}, now); errors.Is(err, errMembersUnconfirmed) {
+			waits = &erasedPurgeError{revision: e.Revision, err: err} // go on: name every such mailbox at once
+		} else if err != nil {
 			return &erasedPurgeError{revision: e.Revision, err: err}
 		}
+	}
+	if waits != nil {
+		return waits
 	}
 	return tenancy.RecordRestoreRead(ctx, s.tenancy, epoch, now)
 }

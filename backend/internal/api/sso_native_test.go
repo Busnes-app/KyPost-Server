@@ -85,9 +85,14 @@ type nativeExchangeResult struct {
 }
 
 func nativePostJSON(srv *Server, path, ip string, body any) *httptest.ResponseRecorder {
+	return nativePostJSONContext(context.Background(), srv, path, ip, body)
+}
+
+func nativePostJSONContext(ctx context.Context, srv *Server, path, ip string, body any) *httptest.ResponseRecorder {
 	b, _ := json.Marshal(body)
-	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(b))
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, path, bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "Krotri/1.0 (Android 16; Pixel 9)")
 	if ip != "" {
 		req.RemoteAddr = ip
 	}
@@ -181,14 +186,9 @@ func nativeSetupRequest(srv *Server, method, path, setupToken string, body any) 
 	return rec
 }
 
-// TestNativeStartAndExchangeFullFlow verifies the complete native Android keyring flow:
-// POST /start (storing only SHA-256(keyring_pk)) -> POST /exchange (minting durable SSO
-// device + narrow kyp_setup_... token, no cookies) -> POST /api/auth/sso/keyring-binding
-// (single-use 60s, 10/min limit) -> two-stage PGP client + PQC first write -> GET /api/pgp/bootstrap.
-func TestNativeStartAndExchangeFullFlow(t *testing.T) {
-	srv, idp, db := nativeMultiSSOServer(t)
-	// Wire a verified native mail domain so provisionMember assigns alice@example.test,
-	// letting stage 1 (POST /api/pgp/identity/pqc) validate the v6 certificate's UID.
+// hostMailDomain gives srv example.test as its verified mail domain, which idp lists too.
+func hostMailDomain(t *testing.T, srv *Server, idp *ssotest.IdP) {
+	t.Helper()
 	srv.EnableNativeMail()
 	if _, err := srv.nativeDomains.Configure(context.Background(), "example.test", idp.URL()); err != nil {
 		t.Fatal(err)
@@ -205,6 +205,17 @@ func TestNativeStartAndExchangeFullFlow(t *testing.T) {
 		return idp.Transport().RoundTrip(req)
 	}))
 	t.Cleanup(func() { sso.SetTransport(prevRT) })
+}
+
+// TestNativeStartAndExchangeFullFlow verifies the complete native Android keyring flow:
+// POST /start (storing only SHA-256(keyring_pk)) -> POST /exchange (minting durable SSO
+// device + narrow kyp_setup_... token, no cookies) -> POST /api/auth/sso/keyring-binding
+// (single-use 60s, 10/min limit) -> two-stage PGP client + PQC first write -> GET /api/pgp/bootstrap.
+func TestNativeStartAndExchangeFullFlow(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	// Wire a verified native mail domain so provisionMember assigns alice@example.test,
+	// letting stage 1 (POST /api/pgp/identity/pqc) validate the v6 certificate's UID.
+	hostMailDomain(t, srv, idp)
 	u := provisionMember(t, srv, db, "alice", orgA)
 	const address = "alice@example.test"
 	globalDB := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))
@@ -284,6 +295,9 @@ func TestNativeStartAndExchangeFullFlow(t *testing.T) {
 	dev, ok, err := uStore.GetNativeDevice(ex.DeviceID)
 	if err != nil || !ok {
 		t.Fatalf("GetNativeDeviceStrict: ok=%v err=%v", ok, err)
+	}
+	if dev.UserAgent != "" {
+		t.Fatalf("the phone's User-Agent is kept: %q", dev.UserAgent)
 	}
 	if dev.SSOIssuer != idp.URL() || dev.SSOClientID != idp.ClientID || dev.SSOSubject != "alice" || dev.SSOSID != "sid-alice-1" {
 		t.Fatalf("unexpected native device SSO fields: %+v", dev)

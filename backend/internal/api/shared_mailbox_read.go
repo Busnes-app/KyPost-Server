@@ -2,6 +2,7 @@ package api
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"net/http"
 	"path/filepath"
@@ -18,7 +19,8 @@ import (
 )
 
 // sharedMailboxAssignment never changes the authenticated user or selects a normal
-// owner client. Both accounts and the mailbox must still have native authority.
+// owner client. The member and the mailbox must still have native authority, and so must the
+// owner unless the mailbox is kept for its members (sso.NativeAssignment.Kept).
 func (s *Server) sharedMailboxAssignment(r *http.Request, ac AuthContext, id string) (sso.NativeAssignment, bool) {
 	if !s.multiTenant() || !s.nativeMail || !extraMailboxID.MatchString(id) {
 		return sso.NativeAssignment{}, false
@@ -50,6 +52,16 @@ func (s *Server) sharedMailboxCandidate(r *http.Request, ac AuthContext, id stri
 	}
 	if _, native, err := s.nativeMailAssignment(r.Context(), member.ID); err != nil || !native {
 		return sso.NativeAssignment{}, false
+	}
+	if settings := s.ssoStore.Load(); a.Kept != "" {
+		if !settings.Enabled {
+			return sso.NativeAssignment{}, false
+		}
+		err := s.ssoLifecycle.WithNativeSharedAccess(r.Context(), s.stateDir, settings.IssuerURL, s.users, []string{id}, func(_ context.Context, current map[string]sso.NativeAssignment) error {
+			a = current[id]
+			return nil
+		})
+		return a, err == nil
 	}
 	a, native, err := s.nativeMailboxAssignment(r.Context(), owner.ID, id)
 	return a, native && err == nil
@@ -161,6 +173,9 @@ func (s *Server) serveSharedMailbox(w http.ResponseWriter, r *http.Request, a ss
 		}
 		if err != nil {
 			writeSharedMailboxReadError(w, err)
+			return
+		}
+		if !s.stillServed(w, r) {
 			return
 		}
 		payload, err := pgpmail.ExtractPGPMIMEEncryptedPayload(raw)

@@ -53,6 +53,9 @@ type OutboundJob struct {
 	// AutoReply marks a server-built out-of-office reply, whose subject an
 	// outside sender chooses: a spam verdict refuses it but is no strike.
 	AutoReply bool `json:",omitempty"`
+	// Account is the account that queued the job. "" is a job from before a mailbox could
+	// pass on: its founder's.
+	Account string `json:",omitempty"`
 	// System marks a server-generated suite notification for Feedback-ID.
 	System bool `json:",omitempty"`
 	// Ended is set once the Sent copy was given up (endOwnCopy): Sent is gone, and
@@ -65,9 +68,9 @@ type OutboundJob struct {
 }
 
 // ServerWritten is the closed list of mail that may go unencrypted to a recipient with a
-// key: automatic replies alone. The owner accepted that at launch they are encrypted only
-// when they arrive, and the website says so (23 Dec 2026). Only server code sets AutoReply,
-// never a request field. Calendar mail, KyPulse alerts and System are not on the list.
+// key when it is queued: automatic replies alone, whose writer (processor) encrypts them
+// itself. Before each attempt they are asked for the key like any other mail. Only server code
+// sets AutoReply, never a request field. Calendar mail, KyPulse alerts and System are not on the list.
 func (j OutboundJob) ServerWritten() bool { return j.AutoReply }
 
 // outboundReceipt replaces a finished job's sealed intent. Receipt leads the
@@ -811,8 +814,8 @@ func (s *Store) fileCopyNotice(ctx context.Context, tx *sql.Tx, master []byte, i
 		return ErrOutbound
 	}
 	var message int64
-	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,draft) VALUES('INBOX',?,?,?,?,?,'','',?,0,0) RETURNING id`,
-		raw, hashIncoming(raw), headers.Get("From"), headers.Get("Subject"), headers.Get("To"), at.Format(time.RFC3339)).Scan(&message); err != nil {
+	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,draft,labels) VALUES('INBOX',?,?,?,?,?,'','',?,0,0,?) RETURNING id`,
+		raw, hashIncoming(raw), headers.Get("From"), headers.Get("Subject"), headers.Get("To"), at.Format(time.RFC3339), noticeLabels(0)).Scan(&message); err != nil {
 		return err
 	}
 	if err := change(ctx, tx, message, "INBOX", false); err != nil {

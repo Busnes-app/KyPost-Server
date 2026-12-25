@@ -17,6 +17,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -45,8 +46,17 @@ var eraseBeforePurgeHook func(scope tenancy.PurgeScope)
 // stands in for a crash before the replay ledger is completed.
 var eraseAfterPurgeHook func() error
 
-// runPurges starts a purge for every deleted org without one, then runs every live purge.
-func (s *Server) runPurges(ctx context.Context, now time.Time) error {
+// duePurges is the poller's runPurges. While a restore hold stands it only records what is to
+// be purged: nothing leaves storage until the restored state is released.
+func (s *Server) duePurges(ctx context.Context, now time.Time) error {
+	if _, held := s.heldEpoch(); held {
+		return s.startPurges(ctx, now)
+	}
+	return s.runPurges(ctx, now)
+}
+
+// startPurges records a purge for every deleted org without one.
+func (s *Server) startPurges(ctx context.Context, now time.Time) error {
 	orgs, err := tenancy.DeletedOrgsToPurge(ctx, s.tenancy)
 	if err != nil {
 		return err
@@ -57,6 +67,12 @@ func (s *Server) runPurges(ctx context.Context, now time.Time) error {
 			errs = append(errs, err)
 		}
 	}
+	return errors.Join(errs...)
+}
+
+// runPurges starts what is due, then runs every live purge.
+func (s *Server) runPurges(ctx context.Context, now time.Time) error {
+	errs := []error{s.startPurges(ctx, now)}
 	live, err := tenancy.LivePurges(ctx, s.tenancy)
 	if err != nil {
 		return errors.Join(append(errs, err)...)
@@ -77,8 +93,20 @@ func (s *Server) handlePurgeStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid org", http.StatusBadRequest)
 		return
 	}
-	status, err := tenancy.ReadPurgeStatus(r.Context(), s.tenancy, tenancy.PurgeScope{Org: org, Subject: query.Get("subject")})
+	subject := query.Get("subject")
+	status, err := tenancy.ReadPurgeStatus(r.Context(), s.tenancy, tenancy.PurgeScope{Org: org, Subject: subject})
 	if errors.Is(err, sql.ErrNoRows) {
+		var waits []string
+		if subject != "" && s.nativeMail {
+			if waits, err = s.ssoLifecycle.WaitingHandOvers(r.Context(), s.ssoStore.Load().IssuerURL, subject); err != nil {
+				writeUnavailable(w)
+				return
+			}
+		}
+		if len(waits) != 0 {
+			writeJSON(w, http.StatusNotFound, map[string]any{"code": "waiting_for_hand_over", "error": "This person can't be erased until a shared mailbox has completely passed to its new owner. That is tried again every minute; the log says what stops it.", "mailboxes": waits})
+			return
+		}
 		http.NotFound(w, r)
 		return
 	}
@@ -94,8 +122,21 @@ func (s *Server) beginPurge(ctx context.Context, scope tenancy.PurgeScope, now t
 	if scope.Org == s.staffOrg || !config.ValidOrgID(scope.Org) {
 		return nil
 	}
-	return s.withAccountOrgFence(ctx, scope.Org, false, func(ctx context.Context) error { return s.beginPurgeHeld(ctx, scope, now) })
+	return s.withAccountOrgFence(ctx, scope.Org, false, func(ctx context.Context) error {
+		if scope.Subject != "" {
+			fctx, release, err := s.ssoLifecycle.LockDirectoryContext(ctx)
+			if err != nil {
+				return err
+			}
+			defer release()
+			ctx = fctx
+		}
+		return s.beginPurgeHeld(ctx, scope, now)
+	})
 }
+
+// beginPurgeHeld is beginPurge for a caller that holds the org's fence and, for one member,
+// the directory fence.
 func (s *Server) beginPurgeHeld(ctx context.Context, scope tenancy.PurgeScope, now time.Time) error {
 	if scope.Org == s.staffOrg || !config.ValidOrgID(scope.Org) {
 		return nil
@@ -106,6 +147,23 @@ func (s *Server) beginPurgeHeld(ctx context.Context, scope tenancy.PurgeScope, n
 	snap, err := s.purgeSnapshot(ctx, scope)
 	if err != nil {
 		return err
+	}
+	// A member's shared mailboxes pass to the others, with all that belongs to them, before the
+	// snapshot that counts says what goes. The caller holds the directory fence through all.
+	if scope.Subject != "" {
+		for _, member := range snap.Subjects {
+			if err := s.ssoLifecycle.HandOverBeforeErasureHeld(ctx, member.Issuer, member.Subject); err != nil {
+				if errors.Is(err, errMembersUnconfirmed) {
+					s.logger.Error("an erasure waits: confirm who has access to the mailbox, or that nobody has", "error", err.Error())
+				} else {
+					s.logger.Error("an erasure waits until every shared mailbox of the account has passed on completely; it is tried again", "user_id", strings.Join(snap.Users, ","), "error", logging.WithoutAddresses(err.Error()))
+				}
+				return err
+			}
+		}
+		if snap, err = s.purgeSnapshot(ctx, scope); err != nil {
+			return err
+		}
 	}
 	_, err = tenancy.StartPurge(ctx, s.tenancy, scope, snap, now)
 	return err
@@ -260,7 +318,12 @@ func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope) error 
 	}
 	var storageErasureDueAt time.Time
 	if s.objects != nil {
-		storageErasureDueAt = doneAt.Add(35 * 24 * time.Hour)
+		days, err := config.ObjectVersionDays()
+		if err != nil {
+			return err
+		}
+		// The bucket's rule counts whole days, up to the next midnight UTC.
+		storageErasureDueAt = doneAt.Add(time.Duration(days+1)*24*time.Hour - time.Second).Truncate(24 * time.Hour)
 	}
 	if err := s.backup.Audit("tenancy.purge", "system", "org:"+scope.Org, "verified", details); err != nil {
 		return err
@@ -292,7 +355,9 @@ func (s *Server) recordPurgedDevices(ctx context.Context, id string) error {
 
 // erasureBegun reports whether the purge of userID or of its organisation was recorded. That
 // record is never withdrawn, and it is there before the purge's first step, on every replica.
-// The caller holds the pairing lock through its device write (recordPurgedDevices).
+// The caller holds a lock through its write that the purge takes after the record and before it
+// removes what is written: the pairing lock for a device (recordPurgedDevices), the settings
+// lock for the settings (PurgeStorage).
 func (s *Server) erasureBegun(ctx context.Context, userID string) (bool, error) {
 	if !s.multiTenant() {
 		return false, nil
@@ -419,7 +484,7 @@ func (s *Server) purgeStorage(ctx context.Context, scope tenancy.PurgeScope, sna
 			return err
 		}
 	}
-	if err := volumes.PurgeDocuments(ctx, s.stateDir, snap.Users); err != nil {
+	if err := volumes.PurgeDocuments(ctx, s.stateDir, snap.Users, snap.Mailboxes); err != nil {
 		return err
 	}
 	if s.pickupStore != nil {
@@ -526,9 +591,17 @@ func (s *Server) purgeLedger(ctx context.Context, scope tenancy.PurgeScope, snap
 	return h.ScrubArchived(ctx, gone)
 }
 
-// Step 5: the users' root-store rows (and an org's SES breaker), their users.json
-// records, then their user_orgs rows.
+// Step 5: the users' memberships and root-store rows (and an org's SES breaker), their
+// users.json records, then their user_orgs rows.
 func (s *Server) purgeRoot(ctx context.Context, scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot) error {
+	if err := s.dropFromMailboxes(ctx, snap.Users); err != nil {
+		return err
+	}
+	if scope.Subject != "" { // an org's mailboxes are gone by now
+		if err := s.dropReads(ctx, scope.Org, snap.Users); err != nil {
+			return err
+		}
+	}
 	if err := s.globalStore.PurgeUsers(ctx, rootStateKeys(snap, scope)); err != nil {
 		return err
 	}
@@ -540,7 +613,7 @@ func (s *Server) purgeRoot(ctx context.Context, scope tenancy.PurgeScope, snap t
 
 // purgeChecks names the final check's parts; tenancy.PurgeCoverage maps every org-owned and
 // derived store of the classification to one of them.
-var purgeChecks = []string{"users.json", "user_orgs", "root-state", "directories", "schemas", "pickup", "ingress", "ledger", "documents", "doc_keys", "objects"}
+var purgeChecks = []string{"users.json", "user_orgs", "root-state", "directories", "schemas", "pickup", "ingress", "ledger", "documents", "doc_keys", "objects", "shared_reads"}
 
 // objectPrefixes selects the whole org or only the snapshot's mailboxes in each served cell.
 func (s *Server) objectPrefixes(scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot) []string {
@@ -598,6 +671,9 @@ func (s *Server) purgeLeft(ctx context.Context, snap tenancy.PurgeSnapshot, gone
 		if scope.Subject == "" {
 			n, err := volumes.KeyRows(ctx, s.stateDir, scope.Org)
 			note("doc_keys", n, err)
+		} else {
+			n, err := s.readsLeft(ctx, scope.Org, snap.Users)
+			note("shared_reads", n, err)
 		}
 		for _, prefix := range s.objectPrefixes(scope, snap) {
 			keys, err := s.objects.List(ctx, prefix)

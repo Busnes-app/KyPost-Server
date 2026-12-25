@@ -6,13 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strconv"
 	"time"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 )
 
-// ReturnNotice writes the message that tells the account which deliveries of job ended.
+// ReturnNotice writes the message that tells the account which deliveries of job ended, or
+// nil if there is nothing to tell: then an unfiled Sent copy just ends too (OutboundJob.AutoReply).
 // others: someone else got the message, or still may. draft: the account's copy is in Drafts.
 type ReturnNotice func(job OutboundJob, ended []int, others, draft bool) []byte
 
@@ -29,12 +32,13 @@ func (s *Store) ReturnOutbound(ctx context.Context, master []byte, id string, re
 	}
 	var draft *readySent
 	lost := false
-	if _, others := returned(job, statuses, sent, refused); !others && len(job.Sent) > 0 {
+	if _, others := returned(job, statuses, sent, refused); !others && len(job.Sent) > 0 && !job.AutoReply {
 		draft, err = s.prepareCopy(ctx, id, job)
 		if lost = errors.Is(err, ErrOwnCopyUnsealable) || errors.Is(err, ErrSealTooLarge); err != nil && !lost {
 			return err
 		}
 	}
+	lost = lost || job.AutoReply
 	defer draft.release(ctx, s)
 	if s.shared != nil {
 		return s.returnOutboundShared(ctx, master, id, refused, draft, lost, notice)
@@ -60,22 +64,22 @@ func (s *Store) ReturnOutbound(ctx context.Context, master []byte, id string, re
 			return err
 		}
 	}
-	insert := func(folder string, raw, stored []byte, pending *pendingBody, digest string, draft bool) error {
+	insert := func(folder string, raw, stored []byte, pending *pendingBody, digest string, draft bool, labels string) (message int64, err error) {
 		headers, at, err := rawMetadata(raw)
 		if err != nil {
-			return ErrOutbound
+			return 0, ErrOutbound
 		}
-		var message int64
-		if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,draft) VALUES(?,?,?,?,?,?,?,?,?,0,?) RETURNING id`,
-			folder, stored, digest, headers.Get("From"), headers.Get("Subject"), headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339), draft).Scan(&message); err != nil {
-			return err
+		if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,draft,labels) VALUES(?,?,?,?,?,?,?,?,?,0,?,?) RETURNING id`,
+			folder, stored, digest, headers.Get("From"), headers.Get("Subject"), headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339), draft, labels).Scan(&message); err != nil {
+			return 0, err
 		}
 		if err := pending.name(ctx, tx, message); err != nil {
-			return err
+			return 0, err
 		}
-		return change(ctx, tx, message, folder, false)
+		return message, change(ctx, tx, message, folder, false)
 	}
 	var pending *pendingBody
+	var draftID int64
 	kept := !others && len(job.Sent) > 0
 	if kept {
 		var used int64
@@ -91,14 +95,15 @@ func (s *Store) ReturnOutbound(ctx context.Context, master []byte, id string, re
 		}
 		if !lost {
 			pending = draft.pending
-			if err := insert("Drafts", draft.raw, draft.stored, pending, hashIncoming(job.Sent), true); err != nil {
+			if draftID, err = insert("Drafts", draft.raw, draft.stored, pending, hashIncoming(job.Sent), true, "[]"); err != nil {
 				return err
 			}
 		}
 	}
-	raw := notice(job, ended, others, kept && !lost)
-	if err := insert("INBOX", raw, raw, nil, hashIncoming(raw), false); err != nil {
-		return err
+	if raw := notice(job, ended, others, kept && !lost); raw != nil {
+		if _, err := insert("INBOX", raw, raw, nil, hashIncoming(raw), false, noticeLabels(draftID)); err != nil {
+			return err
+		}
 	}
 	s.compactOutbound(ctx, tx, master, id)
 	if err := commitBody(tx, pending); err != nil {
@@ -106,6 +111,15 @@ func (s *Store) ReturnOutbound(ctx context.Context, master []byte, id string, re
 	}
 	s.notifyPoolCommit(ctx)
 	return nil
+}
+
+// noticeLabels marks a notice about sent mail, so that it shows in the tab that opens first
+// (imapadapter.SentMailNotice). Only what stores such a notice may write it.
+func noticeLabels(draftID int64) string {
+	if draftID != 0 {
+		return `["` + imapadapter.ReturnedKeyword + "." + strconv.FormatInt(draftID, 10) + `"]`
+	}
+	return `["` + imapadapter.NoticeKeyword + `"]`
 }
 
 // returned lists which refused deliveries can still end, and whether anyone else got the

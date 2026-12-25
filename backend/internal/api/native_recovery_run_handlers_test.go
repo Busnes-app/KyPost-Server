@@ -509,7 +509,13 @@ func TestRecoveryRunErasureOlderThanTheEvidence(t *testing.T) {
 		t.Fatalf("the repair wrote %+v %v", d, err)
 	}
 	id := c.user("member-a2").ID
-	directoryStatus(t, postDirectory(t, c.srv, testSyncKey, "user.erased", "ev-erased-late", 50, orgUser("member-a2", orgA, false)))
+	erase := func() *httptest.ResponseRecorder {
+		return postDirectory(t, c.srv, testSyncKey, "user.erased", "ev-erased-late", 50, orgUser("member-a2", orgA, false))
+	}
+	// It waits until staff have said who else has access to the person's shared mailbox.
+	c.want(erase(), http.StatusServiceUnavailable, "retry later")
+	c.want(c.staffCall(c.staff, http.MethodPost, "/api/admin/mailboxes/"+c.other.extra+"/members", `{"members":[]}`, orgA), http.StatusOK)
+	directoryStatus(t, erase())
 	if after, _, err := c.srv.ssoLifecycle.Directory(c.kid.issuer, "member-a2"); err != nil || after.Revision != d.Revision || after.Active {
 		t.Fatalf("the older number moved the directory: %+v %v", after, err)
 	}
@@ -524,6 +530,53 @@ func TestRecoveryRunErasureOlderThanTheEvidence(t *testing.T) {
 	}
 	if done, err := tenancy.Purged(t.Context(), c.db, orgA, "member-a2"); err != nil || !done {
 		t.Fatal("not recorded as erased", err)
+	}
+}
+
+// TestPurgesWaitForTheRelease: while the hold stands, a deleted organisation and an erased person
+// are only written down. The run goes through with their accounts still there; the next pass
+// after its release deletes them.
+func TestPurgesWaitForTheRelease(t *testing.T) {
+	c := newRecoveryCell(t)
+	for sub, org := range map[string]string{"member-a2": orgA, "member-b": orgB} {
+		c.kid.people[sub], c.kid.gone[sub] = orgUser(sub, org, false), true
+	}
+	run := c.begin()
+	setOrg(t, c.db, orgB, "deleted", false, `{}`)
+	// Staff confirmed that nobody else had access to the erased person's other mailbox.
+	if err := tenancy.SetMailboxMembers(t.Context(), c.db, c.other.extra, nil); err != nil {
+		t.Fatal(err)
+	}
+	directoryStatus(t, postDirectory(t, c.srv, testSyncKey, "user.erased", "ev-erased-held", 50, orgUser("member-a2", orgA, false)))
+	ids := []string{c.user("member-a2").ID, c.user("member-b").ID}
+	pass := func() {
+		t.Helper()
+		if err := c.srv.duePurges(t.Context(), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pass()
+	c.want(c.call("part", c.kid.part(run.Requests[0])), 200)
+	c.repair()
+	pass()
+	live, err := tenancy.LivePurges(t.Context(), c.db)
+	if err != nil || len(live) != 2 || !slices.Contains(live, tenancy.PurgeScope{Org: orgB}) || !slices.Contains(live, tenancy.PurgeScope{Org: orgA, Subject: "member-a2"}) {
+		t.Fatal("written down:", live, err)
+	}
+	for _, id := range ids {
+		if _, err := c.srv.users.Get(id); err != nil {
+			t.Fatal("deleted while the hold stood:", err)
+		}
+	}
+	c.want(c.call("release", map[string]any{"statement": c.kid.statement(run.Nonce, true, nil)}), 200, `"released":true`)
+	pass()
+	for _, id := range ids {
+		if _, err := c.srv.users.Get(id); !errors.Is(err, users.ErrNotFound) {
+			t.Fatal("still here after the release:", err)
+		}
+	}
+	if live, err := tenancy.LivePurges(t.Context(), c.db); err != nil || len(live) != 0 {
+		t.Fatal("not finished:", live, err)
 	}
 }
 
