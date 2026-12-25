@@ -830,6 +830,8 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		Subject:   claims.Sub,
 		SessionID: claims.SessionID,
 		IssuedAt:  time.Unix(claims.IssuedAt, 0),
+
+		ExportOnly: exportOnly,
 	}
 	loggedOut, err := s.ssoLifecycle.LoggedOut(identity)
 	if err != nil {
