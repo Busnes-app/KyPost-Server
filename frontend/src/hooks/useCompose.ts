@@ -201,6 +201,8 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
   const [composeAttachments, setComposeAttachments] = useState<ComposeAttachment[]>([]);
   // Every message still held for the Send delay, each with its own bar.
   const [composeHolds, setComposeHolds] = useState<HeldSend[]>([]);
+  // What the last queued send said, shown after compose has closed.
+  const [composeQueued, setComposeQueued] = useState({ userId: "", text: "" });
   // Sign-out and another account's sign-in replace this. Whatever waited
   // across that change must not touch compose or send anything: the next user
   // never sees, stores or sends the earlier message.
@@ -1427,8 +1429,9 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
         setComposeHolds((holds) => [...holds, held]);
         setComposeOpen(false);
       } else if (result.queued) {
-        // Held for outside capacity (message) or the safety checks (warning); cleared above, so it can't go twice.
-        setComposeNotice(result.message ?? (warning ? `Queued — ${warning}` : "Queued: outside sending capacity is unavailable. Delivery will retry automatically."));
+        // The server keeps it and sends it by itself. An open window would invite a second send.
+        setComposeQueued({ userId: userId ?? "", text: result.message ?? (warning ? `Queued — ${warning}` : "Queued: outside sending capacity is unavailable. Delivery will retry automatically.") });
+        setComposeOpen(false);
       } else if (sendAt) {
         setComposeSuccess(`Scheduled for ${sendAt.toLocaleString()}. It is listed under Scheduled until it goes out.`);
       } else if (warning) {
@@ -1515,6 +1518,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
   function resetHeldSends() {
     holdSession.current = {};
     setComposeHolds([]);
+    setComposeQueued({ userId: "", text: "" });
   }
 
   // An unsigned message to people with keys and people without: it can only go out in two.
@@ -1704,6 +1708,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     quillEditorRef: setQuillHost, attachmentInputRef,
     openComposeWindow, openDraftInCompose, bindComposeAccount, closeComposeWindow, closeComposeAnyway, trashComposeDraft, sendComposeEmail, saveComposeDraft,
     composeHolds: composeHolds.filter((h) => h.userId === userId),
+    composeQueued: composeQueued.userId === (userId ?? "") ? composeQueued.text : "", dismissComposeQueued: () => setComposeQueued({ userId: "", text: "" }),
     cancelHeldSend, dismissHeldSend: (id: string) => updateHold(id, null), resetHeldSends,
     drive
   };

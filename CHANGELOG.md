@@ -25,6 +25,7 @@ version.
 
 ### Fixed
 
+- **Mail that waits for the recipient's mailbox no longer looks like a failed send.** When a mailbox or server can't take a message for the moment, KyPost keeps it and tries again by itself. The sender now reads that, compose closes, and the message isn't sent twice. An error remains only for mail that was refused, wasn't stored, or whose fate nobody can tell, and it says which in plain words.
 - **Filter rules no longer judge encrypted mail by its outside.** A rule such as "subject does not contain …" matched every encrypted message, because the server sees only a placeholder subject and no text. Such conditions now match nothing on encrypted mail, on arrival and with "Run rules now", and the same holds for a message that couldn't be read. "Run rules now" says how many it couldn't judge, and changes nothing if the mail storage can't be reached. Rules about the sender, recipients and labels work as before.
 - **A personal block no longer keeps mail from a shared mailbox.** For mail between people on the same hosted server, only the organisation's blocks now count there, as they already did for mail from outside.
 - **A restore clears old phones and app passwords for every account that signs in through KyIdentity.** On a self-hosted server it did so only for accounts with a mailbox on the server. Accounts without one now also pair their phones again and set a new password for calendar and contacts apps after a restore. Local accounts keep theirs, as documented.
