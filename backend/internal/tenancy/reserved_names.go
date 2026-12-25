@@ -103,7 +103,7 @@ func CheckReservedNames(ctx context.Context, db *sql.DB, cells []string, dir sui
 		// Trying again won't help: this is for staff, who find it nowhere else.
 		slog.Error("KyIdentity doesn't know this server for the cell, or the organisation there; names can't be checked",
 			"actor", "system", "task_id", "reserved-names", "action", "check_name", "target", o.HomeRegion, "result", "not_found",
-			"remediation", "register the cell for the client kypost in KyIdentity")
+			"detail", "register the cell for the client kypost in KyIdentity")
 		return "", ErrNameCheck
 	default:
 		return "", ErrNameCheck
