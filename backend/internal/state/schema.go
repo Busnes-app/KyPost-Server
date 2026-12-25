@@ -447,7 +447,9 @@ CREATE TABLE IF NOT EXISTS revoked_native_devices (
 	revoked_at  INTEGER NOT NULL,
 	expires_at  INTEGER NOT NULL,
 	row_live    INTEGER NOT NULL DEFAULT 0,
-	sign_in_again INTEGER NOT NULL DEFAULT 0
+	sign_in_again INTEGER NOT NULL DEFAULT 0,
+	sso_sid     TEXT NOT NULL DEFAULT '',
+	sso_issued_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS revoked_native_devices_user ON revoked_native_devices(user_id);
 CREATE INDEX IF NOT EXISTS revoked_native_devices_expiry ON revoked_native_devices(expires_at);
@@ -557,6 +559,9 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	{"revoked_native_devices", "row_live", "INTEGER NOT NULL DEFAULT 0"},
 	// 1 when only the sign-in ended, not the person's access (RevokedNativeDevice.SignInAgain).
 	{"revoked_native_devices", "sign_in_again", "INTEGER NOT NULL DEFAULT 0"},
+	// "" is a device without a sign-in, or a tombstone from before this was kept.
+	{"revoked_native_devices", "sso_sid", "TEXT NOT NULL DEFAULT ''"},
+	{"revoked_native_devices", "sso_issued_at", "INTEGER NOT NULL DEFAULT 0"},
 	{"native_devices", "enrollment_public_key", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "enrollment_key_at", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "enrollment_envelope_versions", "TEXT NOT NULL DEFAULT '[]'"},
