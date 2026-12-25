@@ -491,7 +491,8 @@ Event type `kycalendar.itip.states`, a fresh event ID each time.
 | Everything else, and always with `sender_partly` or `provider` | Offered with "Accept as current answer", beside the sender's address as it arrived and "Nobody has proven who sent this answer." |
 
 - **Order:** by `SEQUENCE`, then `DTSTAMP`. A `DTSTAMP` later than the arrival counts as the arrival,
-  so a wrong clock can't block later answers.
+  so a wrong clock can't block later answers. The arrival is the moment KyCalendar's server took
+  the delivery.
 - **What the organizer set isn't overwritten by an older mail.** "Set by you" and "Accept as current
   answer" are filed with the newest version and the present time. An answer written before that goes to
   the history. A newer one counts again, and the page says what it replaced.
