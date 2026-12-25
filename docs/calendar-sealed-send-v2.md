@@ -1,7 +1,8 @@
 # KyCalendar sealed scheduling, version 2: guests outside
 
-**Status: agreed with KyCalendar on 25 Dec 2026. KyPost's half of section 4 is built and off** until a
-server has the key of 4.6 and KyCalendar answers with an `inbox_key_hash`; the rest isn't built. What
+**Status: agreed with KyCalendar on 25 Dec 2026. KyPost's half is built and off, except the
+limits of 3c.** Section 4 starts when a server has the key of 4.6 and KyCalendar answers with an
+`inbox_key_hash`; sections 2, 3, 6 and 7 when it has the sending keys too and KyCalendar uses them. What
 runs today is version 1, [calendar-sealed-send.md](calendar-sealed-send.md). Version 2 replaces its sections 2 to 4 and adds
 sections 6 to 8; the numbers match. Its section 1 (sending keys), its section 5 (booking mail) and
 the pairing, signing and refusal rules of [KYCALENDAR.md](KYCALENDAR.md) stay. When version 2 is

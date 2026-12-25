@@ -1,0 +1,3 @@
+Added
+
+- **Calendar invitations to guests outside Krotri (hosted, off by default).** An end-to-end encrypted KyCalendar can have KyPost send an invitation, change, cancellation or answer to one guest outside. KyPost opens it in memory only, checks that it holds one event for that one guest, and writes the mail around it from fixed texts. A newer message replaces an older one that still waits, and KyCalendar can ask what became of each. People on Krotri never get such mail unencrypted. It needs the sending keys, `calendar-hash.key` and a KyCalendar that supports it; until then nothing changes, and self-hosted servers stay as they are ([contract](docs/calendar-sealed-send-v2.md), sections 2, 3, 6 and 7).
