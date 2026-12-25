@@ -94,6 +94,9 @@ func (s NativeOutbound) returnUnsealed(ctx context.Context, mailboxID, id string
 	missed := map[returnReason][]string{}
 	err = box.ReturnOutbound(ctx, key, id, slices.Collect(maps.Keys(refused)), func(job mailbox.OutboundJob, ended []int, others, draft bool) []byte {
 		clear(missed)
+		if job.AutoReply {
+			return nil // nobody wrote it, so nobody waits to hear of it
+		}
 		for _, sequence := range ended {
 			why, ok := refused[sequence]
 			if !ok {
@@ -105,6 +108,9 @@ func (s NativeOutbound) returnUnsealed(ctx context.Context, mailboxID, id string
 	})
 	if err != nil || s.Logger == nil {
 		return err
+	}
+	if len(missed) == 0 {
+		s.Logger.Info("queued automatic reply ended unsent", "correlation_id", id)
 	}
 	for why, recipients := range missed {
 		s.Logger.Info("queued mail returned to its sender", "correlation_id", id, "reason", map[returnReason]string{returnedUnsealed: "encryption_required", returnedUnread: "keys_unreadable"}[why], "count", strconv.Itoa(len(recipients)))

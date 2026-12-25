@@ -160,6 +160,16 @@ func CheckReturnedMail(t *testing.T, open func(t *testing.T) (a, b *Store, usage
 		must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, returnNoticeForTest))
 		state("failed", "failed", "failed", "INBOX: ended [0 1 2] others false draft false")
 	})
+	t.Run("an automatic reply ends untold", func(t *testing.T) {
+		job := returnJob("the reply")
+		job.AutoReply = true
+		a, _, state := start(t, job)
+		must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, func(OutboundJob, []int, bool, bool) []byte { return nil }))
+		state("failed", "failed", "failed")
+		if job, _, _, err := a.ReadOutbound(ctx, outboxMaster, outboxTestID); err != nil || len(job.Sent) != 0 || len(job.Deliveries[0].Raw) != 0 {
+			t.Errorf("kept %d and %d bytes, %v", len(job.Sent), len(job.Deliveries[0].Raw), err)
+		}
+	})
 	t.Run("no room anywhere", func(t *testing.T) {
 		a, _, state := start(t, returnJob(strings.Repeat("a line of the message\r\n", 400)))
 		SetPoolCheck(func(context.Context, Owner, int64) error { return ErrPoolFull })

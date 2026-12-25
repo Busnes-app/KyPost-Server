@@ -121,12 +121,39 @@ func (s *Server) DeliverySealed(ctx context.Context, d mailbox.OutboundDelivery)
 	return err == nil, err
 }
 
-// SendRule is DeliverySealed for an outbox worker in a process without an api server: the same
-// reading, with only what it needs. The account stores it opens are closed with each answer.
+// SendRule is DeliverySealed for an outbox worker in a process without an api server.
 func SendRule(logger *logging.Logger, accounts *users.Store, global *state.Store, db *sql.DB, configDir, stateDir string) func(context.Context, mailbox.OutboundDelivery) (bool, error) {
+	read := keyReader(logger, accounts, global, db, configDir, stateDir)
+	return func(ctx context.Context, d mailbox.OutboundDelivery) (sealed bool, err error) {
+		read(func(s *Server) { sealed, err = s.DeliverySealed(ctx, d) })
+		return sealed, err
+	}
+}
+
+// MemberKeys tells, for mail this server writes itself, whether address is on the cell and
+// what key it takes now. A member without a key, and a masked or shared address, has none.
+func MemberKeys(logger *logging.Logger, accounts *users.Store, global *state.Store, db *sql.DB, configDir, stateDir string) func(context.Context, string) (armored string, member bool, err error) {
+	read := keyReader(logger, accounts, global, db, configDir, stateDir)
+	return func(ctx context.Context, address string) (armored string, member bool, err error) {
+		read(func(s *Server) {
+			var keys map[string]resolvedKey
+			if keys, err = s.internalKeys(ctx, "", []string{address}, true); err != nil {
+				s.recipientKeysFailed("", err)
+			}
+			for _, rk := range keys {
+				armored, member = rk.Armored, true
+			}
+		})
+		return armored, member, err
+	}
+}
+
+// keyReader lends a server with only what reading recipients' keys needs, for a process
+// without one. The account stores it opens are closed after each use.
+func keyReader(logger *logging.Logger, accounts *users.Store, global *state.Store, db *sql.DB, configDir, stateDir string) func(use func(*Server)) {
 	domains, life := sso.NewNativeDomainStore(configDir), sso.NewLifecycleStore(configDir)
 	perAccount, perAddress := newKeyedLimiter(5, 5.0/60), newKeyedLimiter(1, 1.0/60)
-	return func(ctx context.Context, d mailbox.OutboundDelivery) (bool, error) {
+	return func(use func(*Server)) {
 		s := &Server{logger: logger, users: accounts, globalStore: global, tenancy: db, configDir: configDir, stateDir: stateDir,
 			nativeDomains: domains, ssoLifecycle: life, keyErrorLogAccount: perAccount, keyErrorLog: perAddress,
 			userStores: map[string]*state.Store{}, userLastSeen: map[string]time.Time{}}
@@ -135,7 +162,7 @@ func SendRule(logger *logging.Logger, accounts *users.Store, global *state.Store
 				_ = st.Close()
 			}
 		}()
-		return s.DeliverySealed(ctx, d)
+		use(s)
 	}
 }
 

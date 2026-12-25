@@ -27,7 +27,7 @@ type NativeRestoreReleaseCheck struct {
 type NativeRestoreReleaseStatus struct {
 	Held           bool                        `json:"held"`
 	Released       bool                        `json:"released"`
-	ResyncSubjects []string                    `json:"resyncSubjects,omitempty"` // active floors no newer revision has passed yet
+	ResyncSubjects []string                    `json:"resyncSubjects,omitempty"` // active in the evidence, but their row is behind it
 	Epoch          string                      `json:"epoch,omitempty"`
 	Preconditions  []NativeRestoreReleaseCheck `json:"preconditions"`
 	ReleaseEnabled bool                        `json:"releaseEnabled"`
@@ -194,7 +194,7 @@ func (s *LifecycleStore) NativeRestoreReleaseStatus(ctx context.Context, stateRo
 }
 
 // releasedStatus reports no hold: released or never held. After a release the
-// resync step stays until every active floor has a newer directory revision.
+// status lists who waits for a newer number, and asks for a resync while one is missing.
 func (s *LifecycleStore) releasedStatus(st NativeRestoreReleaseStatus, stateRoot string, settings SSOSettings) NativeRestoreReleaseStatus {
 	record, released, err := s.NativeRestoreReleased(stateRoot)
 	switch {
@@ -211,9 +211,16 @@ func (s *LifecycleStore) releasedStatus(st NativeRestoreReleaseStatus, stateRoot
 		st.NextSteps = append(st.NextSteps, "sso-lifecycle.json is unreadable; preserve it and repair.")
 		return st
 	}
+	// After version 1 nothing proves a resync but newer numbers, so the step stays until then.
+	resync := false
 	for k, floor := range f.ReleaseFloors {
 		issuer, subject, _ := strings.Cut(k, "\x00")
-		if floor.Active && issuer == settings.IssuerURL && f.Directory[k].Revision <= floor.Revision {
+		d := f.Directory[k]
+		if floor.Active && issuer == settings.IssuerURL && !record.Resynced && d.Revision <= floor.Revision {
+			resync = true
+		}
+		// A row at the floor's own revision is the evidence's state, unless it is inactive.
+		if floor.Active && issuer == settings.IssuerURL && (floor.refuses(d.Revision, true) || d.Revision == floor.Revision && !d.Active) {
 			st.ResyncSubjects = append(st.ResyncSubjects, subject)
 		}
 	}
@@ -223,6 +230,8 @@ func (s *LifecycleStore) releasedStatus(st NativeRestoreReleaseStatus, stateRoot
 	}
 	if len(st.ResyncSubjects) != 0 {
 		st.NextSteps = append(st.NextSteps, "Run a KyIdentity resync now: the listed subjects cannot be provisioned or reactivated until KyIdentity sends a newer revision.")
+	} else if resync {
+		st.NextSteps = append(st.NextSteps, "Run a KyIdentity resync now: people who joined after the backup are missing until then.")
 	}
 	st.NextSteps = append(st.NextSteps,
 		"Restart the container: receiving starts only on restart.",
