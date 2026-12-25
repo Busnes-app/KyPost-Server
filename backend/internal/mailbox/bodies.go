@@ -41,8 +41,8 @@ func SetObjectThreshold(n int) {
 }
 
 // BodyRetention keeps an expunged or unnamed object, so a database restored to any time in
-// the last 14 days (its recovery window) finds every body it names. With the 35 days the
-// bucket keeps a hidden version, a deleted body is gone after about 50 days.
+// the last 14 days (its recovery window) finds every body it names. The bucket keeps
+// the hidden version for config.ObjectVersionDays more.
 const BodyRetention = 14 * 24 * time.Hour
 
 // BodyScope places a mailbox: the cell and org its objects live under.

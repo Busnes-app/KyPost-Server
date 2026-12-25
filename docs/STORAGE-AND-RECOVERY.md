@@ -174,7 +174,9 @@ Only once that passes should you upgrade to a newer version, as a separate step.
 
 Hosted KyPost hides objects with S3 delete markers, including startup probe objects.
 Configure the bucket to expire noncurrent versions after **35 days** and remove expired
-markers under the entire KyPost app prefix, including `bodies/` and `probe/`. The app key
+markers under the entire KyPost app prefix, including `bodies/` and `probe/`. If the rule has
+another number, set `KYPOST_S3_VERSION_DAYS` to it (1 to 365), in
+[the right order](OPERATIONS.md#how-long-the-bucket-keeps-hidden-files). The app key
 needs current-object deletes and version listing for the probe. It must not have
 `DeleteObjectVersion` or permission to change the bucket's versioning or lifecycle. The
 startup probe checks versioning, not the lifecycle policy or permissions. Before serving a
@@ -186,7 +188,7 @@ cannot delete a version. Configure short current-object expiry scoped only to ea
 
 Org purge and member erasure hide current objects during the purge. The purge completes
 when live application data is gone. The [staff purge status](API.md#api-highlights) shows
-when the 35-day lifecycle window ends, not whether the provider has physically removed the
+when that lifecycle window ends, not whether the provider has physically removed the
 versions. The provider controls when it processes eligible versions. This is
 not a deadline for separate backups or replicas. Ordinary message expunge still waits
 for the 14-day recovery window and the hourly body sweep before S3 marks the object;

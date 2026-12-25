@@ -79,7 +79,7 @@ func TestOrgPurgeDeletesObjectBodies(t *testing.T) {
 	for _, key := range marked {
 		assertPurgeBodyMarked(t, client, key)
 	}
-	px.assertErasureWindow(t, "")
+	px.assertErasureWindow(t, "", 35)
 }
 
 func assertPurgeBodyMarked(t *testing.T, c *s3.Client, key string) {
@@ -97,7 +97,7 @@ func assertPurgeBodyMarked(t *testing.T, c *s3.Client, key string) {
 
 const purgeStatusPath = "/api/admin/tenancy/purge-status"
 
-func (px *purgeFixture) assertErasureWindow(t *testing.T, subject string) {
+func (px *purgeFixture) assertErasureWindow(t *testing.T, subject string, days int) {
 	t.Helper()
 	query := url.Values{"org": {orgA}, "subject": {subject}}
 	w := httptest.NewRecorder()
@@ -106,8 +106,8 @@ func (px *purgeFixture) assertErasureWindow(t *testing.T, subject string) {
 	if err := json.Unmarshal(w.Body.Bytes(), &status); w.Code != http.StatusOK || err != nil {
 		t.Fatalf("purge status: %d %s (%v)", w.Code, w.Body, err)
 	}
-	if status.DoneAt == nil || status.StorageErasureDueAt == nil || status.StorageErasureDueAt.Sub(*status.DoneAt) != 35*24*time.Hour || time.Since(*status.DoneAt) > time.Minute {
-		t.Fatalf("want 35 days from actual purge completion, got %s", w.Body)
+	if status.DoneAt == nil || status.StorageErasureDueAt == nil || status.StorageErasureDueAt.Sub(*status.DoneAt) != time.Duration(days)*24*time.Hour || time.Since(*status.DoneAt) > time.Minute {
+		t.Fatalf("want %d days from actual purge completion, got %s", days, w.Body)
 	}
 }
 

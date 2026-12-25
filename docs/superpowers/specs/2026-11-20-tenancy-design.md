@@ -788,9 +788,9 @@ Steps:
    **Hosted object erasure:** per ky-kubernetes `docs/HOSTED-BACKUPS.md` (§9 #5), this
    supersedes version erasure in the original MH11 design. Both org purge and member
    erasure hide current objects with delete markers; app credentials never delete versions.
-   Bucket lifecycle expires noncurrent versions after 35 days. Record the expected end of
-   that window with `done_at` in `org_purges.storage_erasure_due_at`, exposed to platform
-   staff by `GET /api/admin/tenancy/purge-status`. The audit reports verification before
+   Bucket lifecycle expires noncurrent versions after 35 days, or the
+   number in `KYPOST_S3_VERSION_DAYS`. Record the expected end of that window with `done_at`
+   in `org_purges.storage_erasure_due_at`, exposed to platform staff by `GET /api/admin/tenancy/purge-status`. The audit reports verification before
    the transaction commits, not completion. `done_at` is the live-data purge, not a receipt
    for physical erasure.
 

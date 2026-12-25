@@ -204,7 +204,8 @@ protection: it stops one of the two, and that can be the live one. If it happene
 2. If the live cell runs, leave it running. If it refuses to start, its mark is only
    behind the copy's. It still has to be fenced: treat it as a restore and run the command.
 3. Look for messages whose content is missing or damaged. For each affected object, bring
-   back the version from before the copy started (the bucket keeps old versions for 35 days).
+   back the version from before the copy started (the bucket keeps old versions for 35 days,
+   unless its [rule says otherwise](#how-long-the-bucket-keeps-hidden-files)).
 
 A new database whose very first start is interrupted within its first moments is
 refused as well: it has one store and no mark. `fence-restored-database` cannot help,
@@ -222,6 +223,20 @@ in the database (`restore_id` in the state store's `meta`), so a restored databa
 its marks. The objects are outside `cells/`, so no purge, orphan check or storage report meets
 them. The deleted ones, about 24,000 versions and delete markers in 35 days, expire with the
 bucket's other noncurrent versions. Never expire a current object under `<prefix>/restore/`.
+
+### How long the bucket keeps hidden files
+
+On a hosted server the bucket's rule for noncurrent versions decides how long a hidden file
+stays, usually 35 days. KyPost can't read that rule. `KYPOST_S3_VERSION_DAYS` tells it the
+number, and the date in the staff purge status counts with it. To shorten the time, for
+example to 32 days:
+
+1. Change the bucket's rule and read it back.
+2. Only when it is in force, set `KYPOST_S3_VERSION_DAYS=32` and restart KyPost.
+
+The other way round, the status promises an erasure earlier than it happens. To lengthen the
+time, do it in reverse: the setting first, then the rule. Dates already written down stay.
+Without the setting KyPost counts 35 days, so a server that keeps 35 needs nothing.
 
 ### Body size histogram
 

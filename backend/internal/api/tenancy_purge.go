@@ -275,7 +275,11 @@ func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope) error 
 	}
 	var storageErasureDueAt time.Time
 	if s.objects != nil {
-		storageErasureDueAt = doneAt.Add(35 * 24 * time.Hour)
+		days, err := config.ObjectVersionDays()
+		if err != nil {
+			return err
+		}
+		storageErasureDueAt = doneAt.Add(time.Duration(days) * 24 * time.Hour)
 	}
 	if err := s.backup.Audit("tenancy.purge", "system", "org:"+scope.Org, "verified", details); err != nil {
 		return err
