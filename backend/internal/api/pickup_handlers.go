@@ -18,7 +18,6 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
-	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 // pickupLinkTTL is how long a pickup link stays valid if never viewed —
@@ -45,7 +44,7 @@ func (s *Server) handlePickup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.pickupOnHold(w, r, id) {
+	if s.pickupRefused(w, r, id) {
 		return
 	}
 
@@ -82,24 +81,25 @@ func (s *Server) handlePickup(w http.ResponseWriter, r *http.Request) {
 	s.serveServerSealedLandingPage(w, id, token)
 }
 
-// pickupOnHold answers a link whose sender is on hold (onHold), before anything consumes the
-// record: the link stays unused and keeps its own end date. The reader is an outsider, so
-// neither the organisation nor the reason is named. A record that is gone is left to the caller.
-func (s *Server) pickupOnHold(w http.ResponseWriter, r *http.Request, id string) bool {
+// pickupRefused answers a link that was opened, has run out, or whose sender is refused
+// (linkOwner), before anything consumes the record: a link that waits stays unused and keeps
+// its own end date. The reader is an outsider, so neither the organisation nor the reason is
+// named.
+func (s *Server) pickupRefused(w http.ResponseWriter, r *http.Request, id string) bool {
 	sender, err := s.pickupStore.Sender(id)
-	if errors.Is(err, pgpmail.ErrPickupNotFound) {
-		return false
-	}
+	dead := errors.Is(err, pgpmail.ErrPickupNotFound) || errors.Is(err, pgpmail.ErrPickupExpired)
+	waits := err != nil && !dead
 	if err == nil {
-		var u users.User
-		u, err = s.users.Get(sender)
-		if err == nil && !s.onHold(r.Context(), u) || errors.Is(err, users.ErrNotFound) && !s.multiTenant() {
-			return false
-		}
+		_, waits, dead = s.linkOwner(r.Context(), sender)
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	http.Error(w, "This message can't be opened at the moment. Try again later.", http.StatusServiceUnavailable)
-	return true
+	switch {
+	case dead:
+		http.Error(w, "this message has already been viewed or has expired", http.StatusGone)
+	case waits:
+		w.Header().Set("Cache-Control", "no-store")
+		http.Error(w, "This message can't be opened at the moment. Try again later.", http.StatusServiceUnavailable)
+	}
+	return dead || waits
 }
 
 // handlePickupOpen consumes a server-sealed pickup record and renders it.
@@ -128,7 +128,7 @@ func (s *Server) handlePickupOpen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.pickupOnHold(w, r, id) {
+	if s.pickupRefused(w, r, id) {
 		return
 	}
 	subject, body, mode, err := s.pickupStore.View(id)

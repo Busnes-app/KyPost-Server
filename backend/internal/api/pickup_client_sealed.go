@@ -185,7 +185,7 @@ func (s *Server) handlePickupBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.pickupOnHold(w, r, id) {
+	if s.pickupRefused(w, r, id) {
 		return
 	}
 	sealed, err := s.pickupStore.ViewClientSealed(id)
