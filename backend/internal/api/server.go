@@ -413,8 +413,10 @@ type Server struct {
 	kycal   *kycalendar.Client
 	// sealedKeys are KyPost's calendar sending keys (docs/calendar-sealed-send.md); nil is off.
 	sealedKeys *kycalendar.SealedKeys
-	kydrive    *kydrive.Client
-	kymessage  *suitepair.Client
+	// calendarAsks bounds how often KyCalendar asks for one person's guests.
+	calendarAsks *keyedLimiter
+	kydrive      *kydrive.Client
+	kymessage    *suitepair.Client
 	// kymessageStatus caches colleagues' status from KyMessages for a minute.
 	kymessageStatus statusCache
 	kypulse         *suitepair.Client
@@ -671,6 +673,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		deviceSecretCache:        newDeviceSecretCache(),
 		wkdLimiter:               newKeyedLimiter(wkdRateBurst, wkdRateRefillPerSec),
 		forwardConfirmLimiter:    newKeyedLimiter(10, 0.5),
+		calendarAsks:             newKeyedLimiter(60, 60.0/3600),
 		sesLimiter:               newKeyedLimiter(sesRateBurst, sesRateRefillPerSec),
 		accountWriteLimiter:      newKeyedLimiter(accountWriteBurst, accountWriteRefillPerSec),
 		keyErrorLogAccount:       newKeyedLimiter(5, 5.0/60),
@@ -927,6 +930,8 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/calendar/itip/send", withPublicRoute(s.handleITIPSend))
 	mux.HandleFunc("POST /api/calendar/enrolled", withPublicRoute(s.handleCalendarEnrolled))
 	mux.HandleFunc("POST /api/calendar/itip/sealed", withPublicRoute(s.handleITIPSealed))
+	mux.HandleFunc("POST /api/calendar/recipients", withPublicRoute(s.handleCalendarRecipients))
+	mux.HandleFunc("POST /api/calendar/itip/states", withPublicRoute(s.handleCalendarStates))
 	mux.HandleFunc("POST /api/calendar/booking/sealed", withPublicRoute(s.handleBookingSealed))
 	mux.HandleFunc("POST /api/calendar/rsvp", s.withMailAuth(s.withMailbox(s.handleCalendarRSVP)))
 	mux.HandleFunc("POST /api/calendar/tasks/state", withPublicRoute(s.handleTaskState))

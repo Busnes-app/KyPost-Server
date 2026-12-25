@@ -7,11 +7,13 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/xwing"
 )
@@ -183,5 +185,63 @@ func TestSealedV2Examples(t *testing.T) {
 	}
 	if !found {
 		t.Error("no skeleton for the hand-over")
+	}
+}
+
+// OpenV2 opens the shared payload, and nothing with another field, a record for a guest outside, or
+// version 1's info.
+func TestOpenV2(t *testing.T) {
+	var ex sealedV2
+	if err := json.Unmarshal(sealedV2File(t), &ex); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(ex.Payload.Body)
+	var m SealedMailV2
+	var with struct{ Sealed []byte }
+	if err := errors.Join(json.Unmarshal(raw, &m), json.Unmarshal(raw, &with)); err != nil || !m.Valid() {
+		t.Fatalf("%+v %v", m, err)
+	}
+	if !bytes.Equal(m.AAD(), bindV2(ex.Payload.AAD...)) {
+		t.Fatal("binds other fields than the examples")
+	}
+	now := time.Unix(m.Expires, 0).Add(-time.Hour)
+	file, _ := json.Marshal(map[string]any{"format": "kypost-sending-keys/1", "cells": map[string]any{
+		m.Cell: []map[string]any{{"version": m.KeyVersion, "seed": ex.Payload.Seed, "not_after": now.Add(time.Hour).Unix()}}}})
+	keys, err := ParseSealedKeys(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := ""
+	for _, o := range ex.Objects {
+		if o.Name == ex.Payload.Object {
+			want = crlf(o.Lines)
+		}
+	}
+	if got, err := keys.OpenV2(m, with.Sealed, now); err != nil || string(got) != want {
+		t.Fatal(string(got), err)
+	}
+	other := m
+	other.Class = ClassKrotri
+	if _, err := keys.OpenV2(other, with.Sealed, now); !errors.Is(err, ErrSealed) {
+		t.Fatal("opens as the other class", err)
+	}
+	if _, err := keys.Open(m.SealedMail, with.Sealed, now); !errors.Is(err, ErrSealed) {
+		t.Fatal("opens as version 1", err)
+	}
+	priv, _ := xwing.FromSeed(ex.Payload.Seed)
+	for name, plain := range map[string][]byte{"a record": bindV2(want, "x"), "one field": bindV2(want), "three fields": bindV2(want, "", ""), "no fields": []byte(want)} {
+		sealed, err := xwing.Seal(priv.Public(), []byte(SealedInfoV2), m.AAD(), plain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := keys.OpenV2(m, sealed, now); !errors.Is(err, ErrSealed) {
+			t.Error(name, err)
+		}
+	}
+	for _, bad := range []func(*SealedMailV2){func(m *SealedMailV2) { m.Version = 1 }, func(m *SealedMailV2) { m.Version = 3 }, func(m *SealedMailV2) { m.Class = "" }, func(m *SealedMailV2) { m.Class = "inside" }, func(m *SealedMailV2) { m.MessageID = "x" }} {
+		b := m
+		if bad(&b); b.Valid() {
+			t.Errorf("valid: %+v", b)
+		}
 	}
 }

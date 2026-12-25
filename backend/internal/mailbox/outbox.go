@@ -55,6 +55,13 @@ type OutboundJob struct {
 	AutoReply bool `json:",omitempty"`
 	// System marks a server-generated suite notification for Feedback-ID.
 	System bool `json:",omitempty"`
+	// Calendar is set on a KyCalendar message (docs/calendar-sealed-send-v2.md 3a): who the
+	// organizer's browser took the guest for. It is checked before each delivery, and an end
+	// puts no notice into the sender's Inbox.
+	Calendar string `json:",omitempty"`
+	// Supersedes names older jobs of this mailbox that end unsent in the transaction that
+	// stores this one. Any of them being sent right now refuses it (ErrOutboundBusy).
+	Supersedes []string `json:"-"`
 	// Ended is set once the Sent copy was given up (endOwnCopy): Sent is gone, and
 	// what the account must still be told is kept until it has been.
 	Ended *endedCopy `json:",omitempty"`
@@ -100,6 +107,8 @@ type OutboundDelivery struct {
 	Local      bool `json:",omitempty"`
 	// InterCell retains the relay slot's known suite destination across retries.
 	InterCell bool `json:",omitempty"`
+	// Class is the job's Calendar, lent to the send rule with the one delivery it judges.
+	Class string `json:"-"`
 }
 type OutboundStatus struct {
 	Sequence    int    `json:"sequence"`
@@ -222,6 +231,9 @@ func (s *Store) QueueOutbound(ctx context.Context, master []byte, id string, job
 	}
 	var used, count int64
 	if err = tx.QueryRowContext(ctx, "SELECT records,payload_bytes FROM usage WHERE id=1").Scan(&count, &used); err != nil {
+		return err
+	}
+	if err := s.supersedeOutbound(ctx, tx, master, job.Supersedes); err != nil {
 		return err
 	}
 	reserved, sentBytes, err := s.outboundFits(ctx, Usage{Records: count, Bytes: used}, job, sealed)
@@ -1205,6 +1217,54 @@ func (s *Store) ExpireOutbound(ctx context.Context, master []byte, id string, no
 	return err == nil && job.intent != nil, err
 }
 
+// HasOutbound reports whether job id is stored, finished or not.
+func (s *Store) HasOutbound(ctx context.Context, id string) (exists bool, err error) {
+	if !outboundID(id) {
+		return false, ErrOutbound
+	}
+	if s.shared != nil {
+		return s.hasOutboundShared(ctx, id)
+	}
+	err = s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?)", id).Scan(&exists)
+	return exists, err
+}
+
+// supersedeOutbound ends the unsent deliveries of older jobs. A job that is gone or has ended is
+// left as it is.
+func (s *Store) supersedeOutbound(ctx context.Context, tx *sql.Tx, master []byte, ids []string) error {
+	for _, id := range ids {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?)", id).Scan(&exists); err != nil {
+			return err
+		} else if !exists {
+			continue
+		}
+		_, statuses, _, err := s.readOutbound(ctx, tx, master, id)
+		if err != nil {
+			return err
+		}
+		if submitting(statuses) {
+			return ErrOutboundBusy
+		}
+		claim, err := fsutil.NewUUIDv4() // no submission holds it; a failed delivery carries one
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE outbox_deliveries SET state='failed',next_attempt=0,attempts=CASE WHEN attempts=0 THEN 1 ELSE attempts END,claim=CASE WHEN claim='' THEN ? ELSE claim END WHERE job=? AND state IN ('queued','retryable','quarantined')", claim, id); err != nil {
+			return err
+		}
+		s.compactOutbound(ctx, tx, master, id)
+	}
+	return nil
+}
+
+// ErrOutboundBusy: an older job that the new one supersedes is being sent right now.
+var ErrOutboundBusy = errors.New("an older message is being sent")
+
+func submitting(statuses []OutboundStatus) bool {
+	return slices.ContainsFunc(statuses, func(st OutboundStatus) bool { return st.State == "submitting" })
+}
+
 // expiryEnding lists, as SQL, the delivery states an expired job's ending
 // fails; wait reports a submission still within its grace.
 func expiryEnding(job OutboundJob, statuses []OutboundStatus, now time.Time) (ending string, wait bool, err error) {
@@ -1214,7 +1274,7 @@ func expiryEnding(job OutboundJob, statuses []OutboundStatus, now time.Time) (en
 	ending = "'queued','retryable','quarantined','uncertain'"
 	if now.Unix() >= job.ExpiresAt+int64(submittingGrace/time.Second) {
 		ending += ",'submitting'"
-	} else if slices.ContainsFunc(statuses, func(st OutboundStatus) bool { return st.State == "submitting" }) {
+	} else if submitting(statuses) {
 		return "", true, nil
 	}
 	return ending, false, nil

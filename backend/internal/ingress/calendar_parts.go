@@ -338,3 +338,17 @@ func (s *Store) calendarClaim(ctx context.Context, update string, args ...any) (
 	n, err := res.RowsAffected()
 	return n == 1, err
 }
+
+// HasInvitation reports whether owner got the invitation that tag stands for.
+func (s *Store) HasInvitation(ctx context.Context, owner, tag string, now time.Time) (bool, error) {
+	var found bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM calendar_invitations WHERE owner=? AND tag=? AND seen>?)`,
+		owner, tag, now.Add(-calendarInvitationKept).Unix()).Scan(&found)
+	return found, err
+}
+
+// MissedCalendarParts counts owner's parts of the last 30 days that weren't handed over.
+func (s *Store) MissedCalendarParts(ctx context.Context, owner string) (n int, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(n),0) FROM calendar_missed WHERE owner=?`, owner).Scan(&n)
+	return n, err
+}

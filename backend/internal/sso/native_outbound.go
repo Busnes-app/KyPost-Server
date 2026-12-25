@@ -672,7 +672,9 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 	// delivery go. A held, paused or stale job is theirs to decide.
 	var unsealed error
 	if s.Sealed != nil {
-		sealed, err := s.Sealed(ctx, stored.Deliveries[sequence])
+		delivery := stored.Deliveries[sequence]
+		delivery.Class = stored.Calendar
+		sealed, err := s.Sealed(ctx, delivery)
 		noteKeys(mailboxID, id, sequence, err != nil, s.now())
 		if err != nil {
 			unsealed = errNativeOutboundKeys
@@ -974,6 +976,16 @@ func (s NativeOutbound) openStorage(mailboxID string) (*mailbox.Store, []byte, e
 	return box, key, err
 }
 
+// Stored reports whether the outbox has job id, finished or not.
+func (s NativeOutbound) Stored(ctx context.Context, mailboxID, id string) (bool, error) {
+	box, _, err := s.openStorage(mailboxID)
+	if err != nil {
+		return false, err
+	}
+	defer box.Close()
+	return box.HasOutbound(ctx, id)
+}
+
 func (s NativeOutbound) Status(ctx context.Context, mailboxID, id string) ([]mailbox.OutboundStatus, bool, error) {
 	box, key, err := s.openStorage(mailboxID)
 	if err != nil {
@@ -1030,6 +1042,23 @@ func tooLarge(err error) bool {
 // endsDelivery reports an error after which the worker gives an unsent delivery up.
 func endsDelivery(err error) bool {
 	return errors.Is(err, ErrNativeOutboundStale) || errors.Is(err, ErrNativeProvisioning) || errors.Is(err, state.ErrNativeSendDevice) || errors.Is(err, ErrNativeOutboundSuppressed) || errors.Is(err, ErrNativeOutboundUnsealed) || tooLarge(err) || Refused(err)
+}
+
+// CalendarEnd is the code KyCalendar gets for a message of class that ends because of err.
+func CalendarEnd(class string, err error) string {
+	switch {
+	case errors.Is(err, ErrNativeOutboundUnsealed) && class == "outside":
+		return "encryption_required"
+	case errors.Is(err, ErrNativeOutboundUnsealed):
+		return "now_outside"
+	case errors.Is(err, ErrNativeOutboundSuppressed):
+		return "suppressed"
+	case tooLarge(err):
+		return "too_many_recipients"
+	case Refused(err):
+		return "send_safety"
+	}
+	return "unavailable" // the sender's account, address or key changed since
 }
 
 // WillRetry reports that the worker tries a stored delivery again by itself. cause is what the
@@ -1090,13 +1119,24 @@ func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id str
 		if (status.State != "queued" && status.State != "retryable") || status.NextAttempt > time.Now().Unix() {
 			continue
 		}
+		if job.Calendar != "" && job.ExpiresAt <= s.now().Unix() {
+			continue // its sweeper ends it (api StartSealedSendSweeper)
+		}
 		if job.AutoReply && job.ExpiresAt != 0 && job.ExpiresAt <= s.now().Unix() {
 			refused[status.Sequence] = returnedUnsealed // too late to be of use
 			continue
 		}
 		result, submitErr := s.Submit(recoverCtx, mailboxID, id, status.Sequence)
 		unread := errors.Is(submitErr, errNativeOutboundKeys)
-		overdue := unread && s.keysOverdue(ctx, mailboxID, id, status.Sequence)
+		if job.Calendar != "" && endsDelivery(submitErr) {
+			// The reason first: once the delivery has ended, nobody could tell it.
+			if err := s.SendLedger.NoteSealedSendEnd(ctx, id, CalendarEnd(job.Calendar, submitErr)); err != nil {
+				return refused, err
+			}
+			refused[status.Sequence] = returnedUnsealed
+			return refused, failed
+		}
+		overdue := unread && job.Calendar == "" && s.keysOverdue(ctx, mailboxID, id, status.Sequence)
 		if errors.Is(submitErr, ErrNativeOutboundUnsealed) || overdue || job.AutoReply && errors.Is(submitErr, ErrNativeOutboundStale) {
 			refused[status.Sequence] = returnedUnsealed
 			if overdue {

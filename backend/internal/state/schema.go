@@ -348,7 +348,8 @@ CREATE INDEX IF NOT EXISTS agent_tokens_user ON agent_tokens(user_id);
 -- KyCalendar sealed sends (calendar_sealed.go): the client's random message ID, its user, the
 -- native outbox job that carries it (mailbox '' for an IMAP send, which keeps nothing) and
 -- the payload's expiry in Unix seconds. No content. Deduplicates until expires_at, then the
--- sweeper ends and compacts the job and deletes the row.
+-- sweeper ends and compacts the job and deletes the row. Version 2 has more columns
+-- (additiveColumns) and keeps the end for 30 days.
 CREATE TABLE IF NOT EXISTS calendar_sealed_sends (
 	message_id TEXT PRIMARY KEY,
 	user_id    TEXT NOT NULL,
@@ -599,6 +600,13 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	// The replica instance that claimed a sending or drafting row; "" is a SQLite process.
 	{"scheduled_sends", "claimant", "TEXT NOT NULL DEFAULT ''"},
 	{"ses_events", "complaint_principal", "TEXT"},
+	// Version 2 of KyCalendar's sealed send (CalendarSend); event '' is a row of version 1.
+	{"calendar_sealed_sends", "event", "TEXT NOT NULL DEFAULT ''"},
+	{"calendar_sealed_sends", "state", "TEXT NOT NULL DEFAULT ''"},
+	{"calendar_sealed_sends", "code", "TEXT NOT NULL DEFAULT ''"},
+	{"calendar_sealed_sends", "queued", "INTEGER NOT NULL DEFAULT 0"},
+	{"calendar_sealed_sends", "claimed_at", "INTEGER NOT NULL DEFAULT 0"},
+	{"calendar_sealed_sends", "busy_since", "INTEGER NOT NULL DEFAULT 0"},
 	{"spam_report_intents", "move_next_attempt_at", "BIGINT NOT NULL DEFAULT 0"},
 	{"spam_report_cancel_fences", "move_next_attempt_at", "BIGINT NOT NULL DEFAULT 0"},
 	{"send_ledger", "external_recipients", "INTEGER NOT NULL DEFAULT 0"},

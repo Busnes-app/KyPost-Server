@@ -11,6 +11,7 @@ type component struct {
 	name     string
 	props    []property
 	children []*component
+	loose    bool // its BEGIN or END has parameters, which no table looks at
 }
 
 type property struct {
@@ -55,7 +56,7 @@ func parse(ics []byte) (*component, Code) {
 		}
 		switch {
 		case p.name == "BEGIN":
-			c := &component{name: strings.ToUpper(p.value)}
+			c := &component{name: strings.ToUpper(p.value), loose: len(p.params) > 0}
 			if components++; components > maxComponents || len(open) == maxLevels {
 				return nil, TooLarge
 			}
@@ -75,6 +76,7 @@ func parse(ics []byte) (*component, Code) {
 			if open[len(open)-1].name != strings.ToUpper(p.value) {
 				return nil, Unreadable
 			}
+			open[len(open)-1].loose = open[len(open)-1].loose || len(p.params) > 0
 			open = open[:len(open)-1]
 		default:
 			c := open[len(open)-1]

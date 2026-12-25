@@ -1,0 +1,452 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/textproto"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/syncauth"
+	"github.com/Busnes-app/ky-primitives/xwing"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
+	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
+)
+
+// calendarFixture is a hosted server that KyCalendar may use for fx.a. Its relay is a closed port,
+// so a stored message waits for its next try.
+type calendarFixture struct {
+	*ruleFixture
+	pub      xwing.PublicKey
+	sub, iss string
+	n        int
+}
+
+func newCalendarFixture(t *testing.T) *calendarFixture {
+	t.Helper()
+	fx := newRuleFixture(t)
+	s := fx.srv
+	base, _ := url.Parse("https://cal.example.com")
+	s.SetKyCalendar(kycalendar.New(base, kycalSecret, http.DefaultTransport))
+	priv := must1(xwing.Generate())
+	raw, _ := json.Marshal(map[string]any{"format": "kypost-sending-keys/1", "cells": map[string]any{
+		"us-east-2": []map[string]any{{"version": 3, "seed": priv.Seed(), "not_after": time.Now().Add(time.Hour).Unix()}}}})
+	s.SetSealedKeys(must1(kycalendar.ParseSealedKeys(raw)))
+	check(fx.orgFixture, os.WriteFile(filepath.Join(config.SecretDir(), "calendar-hash.key"), []byte("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="), 0o600))
+	on := true
+	check(fx.orgFixture, config.UpdateUserSettings(s.userSettingsPath(fx.a.ID), func(st *config.UserSettings) error { st.KyCalendar = &on; return nil }))
+	check(fx.orgFixture, tenancy.SetSendDomains(t.Context(), s.tenancy, []string{"example.test", "other-krotri.test"}, time.Now()))
+	return &calendarFixture{ruleFixture: fx, pub: priv.Public(), sub: fx.a.SSOSub, iss: fx.a.SSOIssuer}
+}
+
+// signed posts body as KyCalendar does and returns the status, the outcome or code, and the answer.
+func (fx *calendarFixture) signed(path, event, id string, body map[string]any) (int, string, *httptest.ResponseRecorder) {
+	fx.t.Helper()
+	raw, _ := json.Marshal(body)
+	h := must1(syncauth.Sign(kycalSecret, time.Now(), event, id, raw))
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+	h.Apply(req)
+	rec := httptest.NewRecorder()
+	fx.srv.routes().ServeHTTP(rec, req)
+	return rec.Code, answerCode(rec), rec
+}
+
+func (fx *calendarFixture) id() string { fx.n++; return fmt.Sprintf("message-%016d", fx.n) }
+
+func (fx *calendarFixture) event(method, from, to string, sequence int) string {
+	guest, status := "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:"+to, "STATUS:CONFIRMED"
+	organizer := from
+	switch method {
+	case "CANCEL":
+		guest, status = "ATTENDEE:mailto:"+to, "STATUS:CANCELLED"
+	case "REPLY":
+		guest, status, organizer = "ATTENDEE;PARTSTAT=ACCEPTED:mailto:"+from, "", to
+	}
+	lines := []string{"BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//t//EN", "METHOD:" + method, "BEGIN:VEVENT", "UID:event-1", fmt.Sprint("SEQUENCE:", sequence),
+		"DTSTAMP:20261225T090000Z", "DTSTART:20270112T120000Z", "DTEND:20270112T130000Z", status, "SUMMARY:" + sealedMarker, "ORGANIZER:mailto:" + organizer, guest, "END:VEVENT", "END:VCALENDAR", ""}
+	return strings.Join(slices.DeleteFunc(lines[:len(lines)-1], func(l string) bool { return l == "" }), "\r\n") + "\r\n"
+}
+
+// body seals ics for m as the organizer's browser does.
+func (fx *calendarFixture) body(m kycalendar.SealedMailV2, ics string) map[string]any {
+	fx.t.Helper()
+	var plain []byte
+	for _, f := range []string{ics, ""} {
+		plain = append(append(plain, byte(len(f)>>24), byte(len(f)>>16), byte(len(f)>>8), byte(len(f))), f...)
+	}
+	sealed := must1(xwing.Seal(fx.pub, []byte(kycalendar.SealedInfoV2), m.AAD(), plain))
+	var b map[string]any
+	raw, _ := json.Marshal(m)
+	_ = json.Unmarshal(raw, &b)
+	b["expires"], b["key_version"] = m.Expires, m.KeyVersion
+	b["sub"], b["issuer"], b["sealed"] = fx.sub, fx.iss, sealed
+	return b
+}
+
+func (fx *calendarFixture) mail(method, to string) kycalendar.SealedMailV2 {
+	return kycalendar.SealedMailV2{Version: 2, Class: "outside", SealedMail: kycalendar.SealedMail{Cell: "us-east-2", OrgID: fx.a.OrgID, SenderAccount: "acct-1",
+		From: fx.from, Recipient: to, Method: method, MessageID: fx.id(), KeyVersion: 3, Expires: time.Now().Add(time.Hour).Unix()}}
+}
+
+func (fx *calendarFixture) post(b map[string]any) (int, string) {
+	fx.t.Helper()
+	status, code, _ := fx.signed("/api/calendar/itip/sealed", kycalendar.EventSealed, fmt.Sprint("kycal-sealed-", b["message_id"]), b)
+	return status, code
+}
+
+func (fx *calendarFixture) row(id string) state.CalendarSend {
+	fx.t.Helper()
+	return must1(fx.srv.globalStore.CalendarSends(fx.t.Context(), fx.a.ID, []string{id}))[id]
+}
+
+// states asks as KyCalendar's server does.
+func (fx *calendarFixture) ask(ids ...string) []string {
+	fx.t.Helper()
+	status, _, rec := fx.signed("/api/calendar/itip/states", kycalendar.EventStates, newID(fx.orgFixture), map[string]any{"sub": fx.sub, "issuer": fx.iss, "org_id": fx.a.OrgID, "message_ids": ids})
+	var out struct {
+		States []struct {
+			MessageID string `json:"message_id"`
+			State     string
+			Code      string
+		}
+		Missed *int
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || status != http.StatusOK || out.Missed == nil || len(out.States) != len(ids) {
+		fx.t.Fatalf("states: %d %s", status, rec.Body)
+	}
+	var got []string
+	for i, s := range out.States {
+		if s.MessageID != ids[i] {
+			fx.t.Fatalf("answered in another order: %s", rec.Body)
+		}
+		got = append(got, strings.TrimSpace(s.State+" "+s.Code))
+	}
+	return got
+}
+
+// A payload for a guest outside goes into the outbox once, as mail from the fixed text, and
+// KyCalendar hears what becomes of it. Nothing of it reaches the log or the sender's mailbox.
+func TestCalendarSendQueues(t *testing.T) {
+	fx := newCalendarFixture(t)
+	m := fx.mail("REQUEST", outsider)
+	b := fx.body(m, fx.event("REQUEST", fx.from, outsider, 0))
+	if status, got := fx.post(b); status != http.StatusAccepted || got != "queued" {
+		t.Fatal(status, got, fx.logs.take())
+	}
+	row := fx.row(m.MessageID)
+	fx.dueNow(row.Job)
+	job, _, _, err := fx.box.ReadOutbound(t.Context(), fx.key, row.Job)
+	check(fx.orgFixture, err)
+	raw := string(job.Deliveries[0].Raw)
+	for _, want := range []string{"To: " + outsider + "\r\n", "From: " + fx.from + "\r\n", "Subject: Invitation: " + sealedMarker, "multipart/alternative", "text/calendar; method=REQUEST"} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("no %q in\n%s", want, raw)
+		}
+	}
+	if strings.Contains(raw, m.MessageID) || strings.Contains(raw, "attachment") || job.Calendar != "outside" || job.ExpiresAt != m.Expires || len(job.Sent) != 0 || !row.Queued {
+		t.Errorf("%+v\n%s", row, raw)
+	}
+	for range 2 { // with the replay guard and without it
+		if status, got := fx.post(b); status != http.StatusOK || got != "duplicate" {
+			t.Fatal(status, got)
+		}
+		freshGuard(fx.srv)
+	}
+	if got := fx.ask(m.MessageID, "somebody-elses-message-id"); !slices.Equal(got, []string{"waiting", "unknown"}) {
+		t.Error(got)
+	}
+	if n := len(fx.texts(fx.a, "Sent")) + len(fx.texts(fx.a, "INBOX")); n != 0 || strings.Contains(fx.logs.take(), sealedMarker) {
+		t.Error("it left a trace", n)
+	}
+}
+
+// Every refusal, before anything is charged or stored: the same body may come again.
+func TestCalendarSendRefuses(t *testing.T) {
+	fx := newCalendarFixture(t)
+	b, _ := fx.equip(fx.b)
+	ics := fx.event("REQUEST", fx.from, outsider, 0)
+	bodyOf := func(change func(*kycalendar.SealedMailV2)) map[string]any {
+		m := fx.mail("REQUEST", outsider)
+		if change != nil {
+			change(&m)
+		}
+		return fx.body(m, ics)
+	}
+	set := func(key string, v any) map[string]any { x := bodyOf(nil); x[key] = v; return x }
+	without := func(key string) map[string]any { x := bodyOf(nil); delete(x, key); return x }
+	to := func(address, class string) map[string]any {
+		m := fx.mail("REQUEST", address)
+		m.Class = class
+		return fx.body(m, fx.event("REQUEST", fx.from, address, 0))
+	}
+	for name, tc := range map[string]struct {
+		body map[string]any
+		want string
+	}{
+		"no version":                {without("version"), "400 bad_body"},
+		"version 1":                 {set("version", 1), "400 bad_body"},
+		"version 3":                 {set("version", 3), "400 bad_body"},
+		"no class":                  {without("class"), "400 bad_body"},
+		"unknown field":             {set("note", "x"), "400 bad_body"},
+		"too far ahead":             {bodyOf(func(m *kycalendar.SealedMailV2) { m.Expires = time.Now().Add(25 * time.Hour).Unix() }), "400 bad_body"},
+		"too large":                 {set("sealed", make([]byte, kycalendar.MaxSealed+1)), "400 bad_body"},
+		"expired":                   {bodyOf(func(m *kycalendar.SealedMailV2) { m.Expires = time.Now().Unix() }), "410 expired"},
+		"another cell":              {bodyOf(func(m *kycalendar.SealedMailV2) { m.Cell = "eu-west-9" }), "404 sealed_off"},
+		"another organisation":      {bodyOf(func(m *kycalendar.SealedMailV2) { m.OrgID = fx.b.OrgID }), "404 no_user"},
+		"nobody":                    {set("sub", "nobody"), "404 no_user"},
+		"another class than sealed": {set("class", "krotri"), "422 bad_seal"},
+		"somebody else's From":      {bodyOf(func(m *kycalendar.SealedMailV2) { m.From = b }), "409 bad_from"},
+		"another guest":             {bodyOf(func(m *kycalendar.SealedMailV2) { m.Recipient = "x@outside.test" }), "409 bad_recipient"},
+		"two guests":                {fx.body(fx.mail("REQUEST", outsider), strings.Replace(ics, "END:VEVENT", "ATTENDEE:mailto:x@outside.test\r\nEND:VEVENT", 1)), "422 bad_ics"},
+		"answer without invitation": {fx.body(fx.mail("REPLY", outsider), fx.event("REPLY", fx.from, outsider, 0)), "409 no_invitation"},
+		"outside, seen as Krotri":   {to(outsider, "krotri"), "409 now_outside"},
+		"a member with a key":       {to(b, "outside"), "409 encryption_required"},
+		"a member, seen as Krotri":  {to(b, "krotri"), "409 krotri_no_key"},
+		"nobody's address here":     {to("nobody@example.test", "outside"), "409 encryption_required"},
+		"nobody's, seen as Krotri":  {to("nobody@example.test", "krotri"), "409 krotri_no_key"},
+		"another server":            {to("x@other-krotri.test", "outside"), "409 encryption_required"},
+		"another server, as Krotri": {to("x@other-krotri.test", "krotri"), "409 krotri_no_key"},
+	} {
+		status, got := fx.post(tc.body)
+		if fmt.Sprint(status, " ", got) != tc.want {
+			t.Errorf("%s: %d %s, want %s", name, status, got, tc.want)
+		}
+		id := fmt.Sprint(tc.body["message_id"])
+		if fx.row(id).Job != "" {
+			t.Errorf("%s: left a claim", name)
+		}
+	}
+	// Without a list, or with an old one, nobody is outside.
+	good := bodyOf(nil)
+	check(fx.orgFixture, tenancy.SetSendDomains(t.Context(), fx.srv.tenancy, []string{"example.test"}, time.Now().Add(-tenancy.StaleAfter-time.Minute)))
+	if status, got := fx.post(good); status != 503 || got != "directory_unavailable" {
+		t.Error("old list:", status, got)
+	}
+	must1(fx.srv.tenancy.Exec(`DELETE FROM send_domains`))
+	if status, got := fx.post(good); status != 503 || got != "directory_unavailable" {
+		t.Error("no list:", status, got)
+	}
+	if ids := must1(fx.box.PendingOutbound(t.Context(), 10)); len(ids) != 0 {
+		t.Error("stored", ids)
+	}
+	check(fx.orgFixture, tenancy.SetSendDomains(t.Context(), fx.srv.tenancy, []string{"example.test"}, time.Now()))
+	if status, got := fx.post(good); status != 202 || got != "queued" {
+		t.Error("the same body again:", status, got)
+	}
+}
+
+// An answer goes only to an organizer whose signed invitation this person got by mail.
+func TestCalendarAnswerNeedsItsInvitation(t *testing.T) {
+	fx := newCalendarFixture(t)
+	tags := must1(kycalendar.LoadTags())
+	dir := filepath.Join(fx.srv.stateDir, "receiving")
+	must1(ingress.Open(dir, ingress.ReceivingLimits)).Close()
+	fx.exec(filepath.Join(dir, "ingress.db"), ingress.Kind, `INSERT INTO calendar_invitations(owner,tag,seen) VALUES(?,?,?)`, fx.a.ID, tags.Invitation(fx.a.ID, "event-1", outsider), time.Now().Unix())
+	for to, want := range map[string]string{outsider: "queued", "other@outside.test": "no_invitation"} {
+		if _, got := fx.post(fx.body(fx.mail("REPLY", to), fx.event("REPLY", fx.from, to, 0))); got != want {
+			t.Error(to, got)
+		}
+	}
+}
+
+// A change or a cancellation ends what still waits for the same guest about the same event, and
+// nothing else. A request that comes again after a crash finds its message.
+func TestCalendarSendSupersedes(t *testing.T) {
+	fx := newCalendarFixture(t)
+	send := func(method, to string, sequence int) string {
+		t.Helper()
+		m := fx.mail(method, to)
+		if status, got := fx.post(fx.body(m, fx.event(method, fx.from, to, sequence))); status != 202 || got != "queued" {
+			t.Fatal(method, status, got)
+		}
+		fx.dueNow(fx.row(m.MessageID).Job)
+		return m.MessageID
+	}
+	first, other := send("REQUEST", outsider, 0), send("REQUEST", "other@outside.test", 0)
+	cancel := send("CANCEL", outsider, 1)
+	if got := fx.ask(first, other, cancel); !slices.Equal(got, []string{"failed superseded", "waiting", "waiting"}) {
+		t.Error(got)
+	}
+
+	// Being sent right now: the newer one comes again, and takes nothing from the older.
+	row := fx.row(other)
+	_, claim, err := fx.box.ClaimOutbound(t.Context(), fx.key, row.Job, 0, fx.generation(row.Job))
+	check(fx.orgFixture, err)
+	m := fx.mail("REQUEST", "other@outside.test")
+	b := fx.body(m, fx.event("REQUEST", fx.from, "other@outside.test", 1))
+	if status, got := fx.post(b); status != 503 || got != "unavailable" || fx.row(m.MessageID).Job != "" || fx.row(other).Code != "" {
+		t.Error("beside a running attempt:", status, got, fx.row(other))
+	}
+	check(fx.orgFixture, fx.box.CompleteOutbound(t.Context(), fx.key, row.Job, 0, claim, nil))
+	if status, got := fx.post(b); status != 202 || got != "queued" {
+		t.Error("after it:", status, got)
+	}
+	if got := fx.ask(other); got[0] != "handed_over" {
+		t.Error(got)
+	}
+
+	// The process ended between storing the message and the mark.
+	fx.exec(filepath.Join(fx.srv.stateDir, "state.db"), state.Kind, `UPDATE calendar_sealed_sends SET queued = 0 WHERE message_id = ?`, m.MessageID)
+	if status, got := fx.post(b); status != 503 || got != "unavailable" {
+		t.Error("too early:", status, got)
+	}
+	fx.exec(filepath.Join(fx.srv.stateDir, "state.db"), state.Kind, `UPDATE calendar_sealed_sends SET claimed_at = claimed_at - 120 WHERE message_id = ?`, m.MessageID)
+	if status, got := fx.post(b); status != 200 || got != "duplicate" || !fx.row(m.MessageID).Queued {
+		t.Error("the message is there:", status, got)
+	}
+}
+
+// A waiting message is checked again before it goes, and its end is told to KyCalendar alone.
+func TestCalendarSendEnds(t *testing.T) {
+	fx := newCalendarFixture(t)
+	send := func(to string) (string, string) {
+		t.Helper()
+		m := fx.mail("REQUEST", to)
+		if status, got := fx.post(fx.body(m, fx.event("REQUEST", fx.from, to, 0))); status != 202 {
+			t.Fatal(status, got)
+		}
+		job := fx.row(m.MessageID).Job
+		fx.dueNow(job)
+		return m.MessageID, job
+	}
+	recover := func(job string) { _ = fx.srv.nativeOutbound().Recover(t.Context(), fx.a.ID, job) }
+
+	// Nobody can tell: it waits, in every mode of the rule for members.
+	t.Setenv(config.InternalEncryptionEnv, "report")
+	id, job := send("a@outside.test")
+	must1(fx.srv.tenancy.Exec(`DELETE FROM send_domains`))
+	recover(job)
+	if got := fx.ask(id); got[0] != "waiting" {
+		t.Error("without a list:", got)
+	}
+	check(fx.orgFixture, tenancy.SetSendDomains(t.Context(), fx.srv.tenancy, []string{"example.test", "outside.test"}, time.Now()))
+	recover(job)
+	if got := fx.ask(id); got[0] != "failed encryption_required" {
+		t.Error("on Krotri since:", got)
+	}
+	check(fx.orgFixture, tenancy.SetSendDomains(t.Context(), fx.srv.tenancy, []string{"example.test"}, time.Now()))
+
+	refused, job := send("b@outside.test")
+	_, claim, err := fx.box.ClaimOutbound(t.Context(), fx.key, job, 0, fx.generation(job))
+	check(fx.orgFixture, err)
+	check(fx.orgFixture, fx.box.CompleteOutbound(t.Context(), fx.key, job, 0, claim, &textproto.Error{Code: 550, Msg: "no such user"}))
+	unsure, unsureJob := send("c@outside.test")
+	_, claim, err = fx.box.ClaimOutbound(t.Context(), fx.key, unsureJob, 0, fx.generation(unsureJob))
+	check(fx.orgFixture, err)
+	check(fx.orgFixture, fx.box.CompleteOutbound(t.Context(), fx.key, unsureJob, 0, claim, mailmsg.ErrSMTPAcceptanceUncertain))
+	waiting, waitingJob := send("d@outside.test")
+	want := []string{"failed refused_by_server", "failed uncertain", "waiting"}
+	if got := fx.ask(refused, unsure, waiting); !slices.Equal(got, want) {
+		t.Error(got)
+	}
+
+	// After a day the outbox keeps nothing, and the ends stay for 30 days.
+	over := time.Now().Add(2 * time.Hour)
+	fx.srv.sweepSealedSends(t.Context(), over)
+	want[2] = "expired"
+	if got := fx.ask(refused, unsure, waiting); !slices.Equal(got, want) {
+		t.Error("after its time:", got)
+	}
+	for _, job := range []string{unsureJob, waitingJob} {
+		if kept, _, _, err := fx.box.ReadOutbound(t.Context(), fx.key, job); err != nil || kept.Deliveries[0].Raw != nil {
+			t.Error("the outbox still has the mail", err)
+		}
+	}
+	if r := fx.row(waiting); r.Job != "" || r.Mailbox != "" || r.Event != "" {
+		t.Errorf("more than the end is kept: %+v", r)
+	}
+	fx.srv.sweepSealedSends(t.Context(), over.Add(state.SealedStateKept-time.Minute))
+	if got := fx.ask(waiting); got[0] != "expired" {
+		t.Error("forgotten too early:", got)
+	}
+	fx.srv.sweepSealedSends(t.Context(), over.Add(state.SealedStateKept))
+	if got := fx.ask(waiting); got[0] != "unknown" {
+		t.Error("kept too long:", got)
+	}
+	if n := len(fx.texts(fx.a, "INBOX")) + len(fx.texts(fx.a, "Drafts")); n != 0 {
+		t.Error("the sender got a notice by mail", n)
+	}
+}
+
+// Whom the organizer types: told for the organisation's own people and others alike, counted as a
+// key lookup, and never "outside" while nobody can tell.
+func TestCalendarRecipients(t *testing.T) {
+	fx := newCalendarFixture(t)
+	b, _ := fx.equip(fx.b)
+	ask := func(addresses ...string) (int, string, string) {
+		t.Helper()
+		status, code, rec := fx.signed("/api/calendar/recipients", kycalendar.EventRecipients, newID(fx.orgFixture), map[string]any{"sub": fx.sub, "issuer": fx.iss, "org_id": fx.a.OrgID, "recipients": addresses})
+		return status, code, rec.Body.String()
+	}
+	status, _, body := ask(outsider, b, "nobody@example.test", "x@other-krotri.test")
+	want := `{"left":25,"recipients":[{"address":"` + outsider + `","class":"outside"},{"address":"` + b + `","class":"krotri"},{"address":"nobody@example.test","class":"krotri_no_key"},{"address":"x@other-krotri.test","class":"krotri_no_key"}]}`
+	if status != 200 || strings.TrimSpace(body) != want {
+		t.Fatalf("%d %s\nwant %s", status, body, want)
+	}
+	if n := 0; fx.srv.tenancy.QueryRow(`SELECT count(*) FROM key_lookups`).Scan(&n) != nil || n != 3 {
+		t.Error("counted lookups:", n)
+	}
+	for name, bad := range map[string][]string{"none": {}, "capitals": {"X@outside.test"}, "a name": {"X <x@outside.test>"}, "too many": slices.Repeat([]string{outsider}, 26)} {
+		if status, code, _ := ask(bad...); status != 400 || code != "bad_body" {
+			t.Error(name, status, code)
+		}
+	}
+	must1(fx.srv.tenancy.Exec(`DELETE FROM send_domains`))
+	if status, code, _ := ask(outsider); status != 503 || code != "directory_unavailable" {
+		t.Error("without a list:", status, code)
+	}
+	fx.srv.calendarAsks = newKeyedLimiter(1, 0.001)
+	ask(outsider)
+	if status, code, _ := ask(outsider); status != 429 || code != "rate_limited" {
+		t.Error("too often:", status, code)
+	}
+	must1(fx.srv.tenancy.Exec(`UPDATE orgs SET external_send = 'none' WHERE id = ?`, fx.a.OrgID))
+	fx.srv.calendarAsks = nil
+	if status, code, _ := ask(outsider); status != 403 || code != "external_send_blocked" {
+		t.Error("unpaid:", status, code)
+	}
+}
+
+func (fx *calendarFixture) generation(job string) string {
+	fx.t.Helper()
+	j, _, _, err := fx.box.ReadOutbound(context.Background(), fx.key, job)
+	check(fx.orgFixture, err)
+	return j.RelayGeneration
+}
+
+func (fx *calendarFixture) exec(path, kind, query string, args ...any) {
+	fx.t.Helper()
+	var db *sql.DB
+	var err error
+	if dbbackend.Postgres() {
+		db, err = dbbackend.Open(path, dbbackend.Options{Kind: kind})
+	} else {
+		db, err = dbbackend.OpenSQLiteFile(path, "_pragma=busy_timeout(5000)")
+	}
+	check(fx.orgFixture, err)
+	defer db.Close()
+	must1(db.ExecContext(fx.t.Context(), query, args...))
+}
+
+// dueNow makes job wait for its next try now, as after a temporary refusal. Nobody can tell what
+// became of an attempt at the closed port.
+func (fx *calendarFixture) dueNow(job string) {
+	fx.exec(filepath.Join(fx.srv.userStateDir(fx.a.ID), "mailbox", "mailbox.db"), mailbox.Kind, `UPDATE outbox_deliveries SET state='retryable',next_attempt=0 WHERE job=?`, job)
+}

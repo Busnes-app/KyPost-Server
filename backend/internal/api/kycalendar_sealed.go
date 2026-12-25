@@ -63,6 +63,10 @@ var sealedText = map[string]string{
 }
 
 func (s *Server) handleITIPSealed(w http.ResponseWriter, r *http.Request) {
+	if s.multiTenant() {
+		s.serveCalendarSend(w, r) // version 2 only
+		return
+	}
 	s.serveSealed(w, r, kycalendar.EventSealed, s.parseSealed)
 }
 
@@ -257,7 +261,11 @@ func (s *Server) sweepSealedSends(ctx context.Context, now time.Time) {
 		return
 	}
 	for _, row := range rows {
-		done := row.Mailbox == ""
+		if row.Job != "" && (row.Event != "" || row.State != "") {
+			s.endCalendarSend(ctx, row, now)
+			continue
+		}
+		done := row.Mailbox == "" // also a kept end of version 2
 		if !done {
 			done, err = s.nativeOutbound().Expire(ctx, row.Mailbox, row.Job, now)
 			if err != nil {
