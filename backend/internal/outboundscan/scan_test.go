@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -827,6 +828,29 @@ func TestFilesInsideTheTextAreFiles(t *testing.T) {
 	} {
 		if _, err := Check(t.Context(), c, one("a@local.test", page(html, body)), []string{"local.test"}, true); err != nil || HTMLFile(body) {
 			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// The web app counts files in the text before it encrypts, without this scanner: both must give
+// the same answer (frontend/src/app/compose.ts, filesInText).
+func TestFilesInTheTextAsTheWebAppCountsThem(t *testing.T) {
+	raw, err := os.ReadFile("../../../testdata/files-in-text.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases struct{ Files, None map[string]string }
+	if err := json.Unmarshal(raw, &cases); err != nil || len(cases.Files) == 0 || len(cases.None) == 0 {
+		t.Fatal(len(cases.Files), len(cases.None), err)
+	}
+	for name, text := range cases.Files {
+		if !HTMLFile(text) {
+			t.Errorf("not found: %s", name)
+		}
+	}
+	for name, text := range cases.None {
+		if HTMLFile(text) {
+			t.Errorf("taken for a file: %s", name)
 		}
 	}
 }

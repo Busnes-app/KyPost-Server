@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import cases from "../../../testdata/files-in-text.json";
 import {
   FILES_WARMUP,
   MAX_ATTACHMENT_BYTES,
@@ -236,14 +237,11 @@ describe("outboundFilesRefusal", () => {
 });
 
 describe("filesInText", () => {
-  it("finds pictures and other files inside the text", () => {
-    for (const html of [
-      '<img src="data:image/png;base64,AAAA">', "<IMG SRC=' DATA:image/png,x'>", '<img src="&#100;ata:image/png,x">', '<img src="da\nta:image/png,x">',
-      '<a href="data:application/pdf;base64,AAAA">x</a>', '<p style="background:url(data:image/png,x)">x</p>', "<style>p{background:url(data:image/png,x)}</style>",
-      '<img srcset="data:image/png,x 2x">'
-    ]) expect(filesInText(`<p>hi</p>${html}`), html).toBe(1);
-  });
-  it("leaves words and links alone", () => {
-    for (const html of ["<p>data: see below</p>", '<img alt="data: sales" src="https://x.test/a.png">', '<a href="https://x.test/?q=data:1">x</a>', "", "plain"]) expect(filesInText(html), html).toBe(0);
+  it.each(Object.entries(cases.files))("finds: %s", (_, html) => { expect(filesInText(html)).toBe(1); });
+  it.each(Object.entries(cases.none))("leaves alone: %s", (_, html) => { expect(filesInText(html)).toBe(0); });
+  it("counts each one, and is quick with a large picture", () => {
+    const picture = `<img src="data:image/png;base64,${"A".repeat(5_000_000)}">`;
+    expect(filesInText(picture + "<p>x</p>" + picture)).toBe(2);
+    expect(filesInText("<a".repeat(500_000))).toBe(0);
   });
 });
