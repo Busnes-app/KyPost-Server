@@ -441,7 +441,7 @@ transition, logging a reminder to upgrade).
    publish host port 25 to it on a public address:
 
    ```dotenv
-   KYPOST_MADDY_BINARY=/opt/kypost-receiving/maddy
+   KYPOST_MADDY_BINARY=/opt/kypost-receiving/maddy-0.9.8
    KYPOST_RECEIVING_TLS_DIR=/absolute/path/to/tls
    KYPOST_RECEIVING_HOSTNAME=mail.example.com
    KYPOST_SMTP_BIND=<public host address>
