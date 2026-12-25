@@ -512,15 +512,14 @@ func TestRevokedNativeDeviceQuotaTakesTheWritersOwnFirst(t *testing.T) {
 	left("quiet-2", "b-4", "b-5", "new")
 }
 
-// A restore's notes leave every removal in place: they take only the room there is, and go
-// before others' removals when a new one needs some.
+// A restore's notes leave every removal in place, and room for later ones.
 func TestRestoredPhonesNeverPushOutARemoval(t *testing.T) {
 	st, err := New(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	RevokedNativeDeviceCapsForTest.Total.Store(3)
+	RevokedNativeDeviceCapsForTest.Total.Store(8)
 	t.Cleanup(func() { RevokedNativeDeviceCapsForTest.Total.Store(0) })
 	now := time.Now()
 	old := now.Add(-24 * time.Hour)
@@ -550,23 +549,20 @@ func TestRestoredPhonesNeverPushOutARemoval(t *testing.T) {
 			t.Fatalf("%d notes, want %d: %v", n, want, err)
 		}
 	}
-	left(1) // room for two: one was the removed phone's
+	left(2) // room for three: one was the removed phone's
 	if err := st.RevokeEndedNativeDevices(t.Context(), "b", "sid-other", 0, now); err != nil {
 		t.Fatal(err)
 	}
-	left(1)
+	left(2)
 	// The phone's sign-in is logged out only after the restore: it hears that all the same.
 	if err := st.RevokeEndedNativeDevices(t.Context(), "b", "sid-p-1", 0, now); err != nil {
 		t.Fatal(err)
 	}
-	left(0)
-	if _, err := st.db.Exec(`UPDATE revoked_native_devices SET sign_in_again = 1 WHERE device_id = 'p-1'`); err != nil {
-		t.Fatal(err)
-	}
+	left(1)
 	if err := st.RecordRevokedNativeDevices(t.Context(), []RevokedNativeDevice{{DeviceID: "c-1", UserID: "c", SecretHash: "h"}, {DeviceID: "d-1", UserID: "d", SecretHash: "h"}}, now); err != nil {
 		t.Fatal(err)
 	}
-	left(0)
+	left(1)
 }
 
 // When the table is full, tombstones that still name an account go first, oldest first, and

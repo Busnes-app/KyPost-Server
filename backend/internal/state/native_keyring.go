@@ -185,8 +185,7 @@ func (s *Store) NativeDeviceErased(ctx context.Context, secretHash string, now t
 // limit remain, leaving room for one insert. The oldest are those that lapse first: one whose
 // 100 days started again (RestartEndedNativeDevices) counts from then. userID's own go before anybody else's, so one
 // person's many removals never push out another's while they still have any, and those of
-// erased accounts last, since nothing else can tell their phones. A sign-in that only ended
-// goes before a removal: without its row that phone hears a plain 401 and keeps its mail. Tombstones flagged row_live are skipped, so when
+// erased accounts last, since nothing else can tell their phones. Tombstones flagged row_live are skipped, so when
 // only those remain the limit is exceeded rather than a protective tombstone evicted.
 func evictOldestRevoked(ctx context.Context, tx *sql.Tx, userID string, limit int, where string, args ...any) error {
 	var n int
@@ -199,7 +198,7 @@ func evictOldestRevoked(ctx context.Context, tx *sql.Tx, userID string, limit in
 	rows, err := tx.QueryContext(ctx,
 		`DELETE FROM revoked_native_devices WHERE device_id IN (
 		   SELECT device_id FROM revoked_native_devices WHERE row_live = 0 AND (`+where+`)
-		   ORDER BY CASE user_id WHEN ? THEN 0 WHEN '' THEN 2 ELSE 1 END, sign_in_again DESC, expires_at ASC, device_id ASC LIMIT ?) RETURNING user_id`,
+		   ORDER BY CASE user_id WHEN ? THEN 0 WHEN '' THEN 2 ELSE 1 END, expires_at ASC, device_id ASC LIMIT ?) RETURNING user_id`,
 		append(args, userID, n-limit+1)...)
 	if err != nil {
 		return err

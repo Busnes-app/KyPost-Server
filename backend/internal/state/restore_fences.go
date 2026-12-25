@@ -219,15 +219,16 @@ func RestoredPhones(ctx context.Context, db interface {
 }
 
 // KeepRestoredPhones writes RestoredPhones' notes into the install's own store. A phone that
-// has a tombstone keeps it, and no note takes the place of one: past the table's limit a
-// phone has no note and hears a plain 401.
+// has a tombstone keeps it, and no note takes the place of one. Notes fill the table to half
+// of its limit at most, so that later removals find room: a phone past that has no note and
+// hears a plain 401.
 func KeepRestoredPhones(ctx context.Context, tx *sql.Tx, notes []RevokedNativeDevice) error {
 	var n int
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM revoked_native_devices`).Scan(&n); err != nil {
 		return err
 	}
 	_, total := revokedNativeCaps()
-	for _, rec := range notes[:min(len(notes), max(total-n, 0))] {
+	for _, rec := range notes[:min(len(notes), max(total/2-n, 0))] {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO revoked_native_devices(device_id, user_id, secret_hash, revoked_at, expires_at, row_live, sign_in_again, sso_sid, sso_issued_at)
 			VALUES(?, ?, ?, ?, ?, 0, 1, ?, ?) ON CONFLICT(device_id) DO NOTHING`, rec.DeviceID, rec.UserID, rec.SecretHash, rec.RevokedAt, rec.ExpiresAt, rec.SSOSID, rec.SSOIssuedAt); err != nil {
 			return err
