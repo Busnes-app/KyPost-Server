@@ -119,7 +119,7 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 			return mailbox.Verdict{}, false, nil
 		}
 	}
-	evalInput := rules.EvalInput{MessageID: msg.ID, From: msg.Sender, To: msg.SentTo, CC: msg.CC, BCC: msg.BCC, Subject: msg.Subject, Body: msg.Body, Folder: "INBOX", Headers: header}
+	evalInput := rules.EvalInput{MessageID: msg.ID, From: msg.Sender, To: msg.SentTo, CC: msg.CC, BCC: msg.BCC, Subject: msg.Subject, Body: msg.Body, Folder: "INBOX", Headers: header, Encrypted: encrypted}
 	uc, rulesComplete, err := p.importSortContext(ctx, u.ID, forward || hosted != nil || local, local, evalInput)
 	if err != nil {
 		if errors.Is(err, errInlineRuleBudget) {

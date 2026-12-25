@@ -416,6 +416,15 @@ func OrgCell(ctx context.Context, db *sql.DB, org, staffOrg string, cells []stri
 	return "", ErrOrgCell
 }
 
+// MailBlockOwners is MailBlockOwner for same-cell delivery: nil without a tenancy database,
+// as on a server for one organisation.
+func (g *Gate) MailBlockOwners() func(ctx context.Context, issuer, subject, mailbox string) (org string, shared bool, err error) {
+	if g == nil {
+		return nil
+	}
+	return MailBlockOwner(g.DB)
+}
+
 // ReceiveLocal enforces recipient org status, cell membership and the org storage pool for
 // same-cell native-to-native delivery (without SMTP/MX). It returns ctx bound to the
 // recipient's org (dbbackend.WithOrg) for per-org database pool fairness, and maps refusals
