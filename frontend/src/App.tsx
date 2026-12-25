@@ -17,7 +17,7 @@ import { clearPGPSession, loadPGPSession } from "./lib/pgpSession";
 import { setContactSession } from "./lib/contactBook";
 import { KeyringLockedPage, KeyringRetryPage, forgetKeyring, useHostedKeyring } from "./components/HostedKeyring";
 import { dropPushSubscription, renewPushSubscription } from "./lib/browserPush";
-import { finishSignOutWipe, wipeForSignOut } from "./lib/hostedKeyring";
+import { EXPORT_PAGE, finishSignOutWipe, startHostedSignIn, wipeForSignOut } from "./lib/hostedKeyring";
 import { attachArchiveReencryptWatcher } from "./lib/pgpArchiveReencrypt";
 import { LoginPage } from "./pages/LoginPage";
 import { ReauthGate, clearReauth } from "./components/ReauthGate";
@@ -307,7 +307,12 @@ export function App() {
   async function startExport() {
     setExportError("");
     try {
-      const { authorizeUrl } = await postJSON<{ authorizeUrl: string }>("/api/auth/oidc/login", { returnTo: "/settings/account?tab=export" });
+      // With this browser's key request, so that the page can open the encrypted contacts too.
+      const { issuerUrl } = await getJSON<{ issuerUrl?: string }>("/api/auth/sso-config?browser=1");
+      return await startHostedSignIn(EXPORT_PAGE, issuerUrl ?? "");
+    } catch { /* no site storage or no engine: the mail can still be downloaded */ }
+    try {
+      const { authorizeUrl } = await postJSON<{ authorizeUrl: string }>("/api/auth/oidc/login", { returnTo: EXPORT_PAGE });
       const url = new URL(authorizeUrl);
       if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("not a web address");
       window.location.assign(url.href);

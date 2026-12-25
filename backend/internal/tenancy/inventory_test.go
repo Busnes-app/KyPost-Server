@@ -72,6 +72,7 @@ var tableClass = map[string]map[string]string{
 		"org_block_requests": derived, "org_block_audit": derived, "org_block_spends": platform,
 		"forward_destinations": derived, "forward_settings": derived, "forward_audit": derived,
 		"forward_confirmation_admissions": derived, "forward_jobs": derived, "forward_attempts": derived, "forward_arrivals": derived, "forward_receipts": derived, "forward_redirect_arrivals": derived, "forward_redirect_grants": derived,
+		"calendar_keys": derived, "calendar_parts": derived, "calendar_invitations": derived, "calendar_missed": derived,
 		"deliveries": platform, "sealed": platform, "archived": platform, "limits": platform,
 	},
 	"cloudflare": {
@@ -133,7 +134,7 @@ var fileClass = map[string]string{
 	// Keys (SECRET_DIR): one per install.
 	"intent_input.key": platform, "complaint.pem": platform, "complaint.key": platform, "documents.key": platform, "native-relay.key": platform, "imap-config.key": platform, "totp-secret.key": platform,
 	"pgp-private-key.key": platform, "pickup-store.key": platform, "pairing.key": platform, "pow.key": platform,
-	"relay-identity.key": platform, "scheduled-send.key": platform, "push_relay_key": platform,
+	"relay-identity.key": platform, "scheduled-send.key": platform, "calendar-hash.key": platform, "push_relay_key": platform,
 	"apns_relay_key": platform, "notifications-vapid-private.pem": platform, "cloudflare-receiving.json": platform,
 	"cloudflare-receiving.host.json": platform, "bulk-backup.key": platform, "bulk-backup.repo": platform,
 	"imap-import.key": platform, "receiving-tls.key": platform, "rls-scope.key": platform, TombstoneKeyFile: platform, FeedbackDKIMKeyFile: platform,

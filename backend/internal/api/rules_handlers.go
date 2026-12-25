@@ -434,7 +434,7 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 			CC:        ov.CC,
 			BCC:       ov.BCC,
 			Subject:   ov.Subject,
-			Keywords:  ov.Keywords,
+			Keywords:  imapadapter.ShownKeywords(ov.Keywords),
 			Folder:    mailbox,
 		}
 		// A UID missing from the result was not fetched (oversized, or past

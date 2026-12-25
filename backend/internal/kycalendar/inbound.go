@@ -40,6 +40,9 @@ type InboxKey struct {
 	Account string `json:"account"`
 	Version uint64 `json:"inbox_key_version"`
 	Key     []byte `json:"inbox_key"`
+	// Hash is SHA-256 of Key in small hex. Only a KyCalendar that takes parts sealed at arrival
+	// sends it (arrival.go).
+	Hash string `json:"inbox_key_hash"`
 }
 
 // SealInbound seals the object as mailed to k, bound to bind(cell, org_id, account, from,

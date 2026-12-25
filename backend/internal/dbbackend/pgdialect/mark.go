@@ -81,8 +81,8 @@ func Settled(ctx context.Context) context.Context { return context.WithValue(ctx
 func settled(ctx context.Context) bool { return ctx.Value(settledKey{}) == true }
 
 // settleWait bounds how long Settle asks: a failover or a PgBouncer restart is usually over by
-// then, and an SMTP sender still waits.
-const settleWait = 10 * time.Second
+// then, and an SMTP sender still waits. A var for tests.
+var settleWait = 10 * time.Second
 
 // Settle finds out what became of the transaction that left mark and whose COMMIT returned err:
 // nil if it was carried out, else err. After err the outcome can still be unknown, so nothing
@@ -92,14 +92,43 @@ func Settle(pool *pgxpool.Pool, err error, mark string) error {
 		return err
 	}
 	// Not the caller's context: its end may be why the commit failed.
+	stored := false
+	askErr := Ask(func(ctx context.Context) (err error) { stored, err = markStored(ctx, pool, mark); return err })
+	switch {
+	case askErr != nil:
+		return &Unsettled{Err: err, Mark: mark, pool: pool}
+	case stored:
+		return nil
+	}
+	return err
+}
+
+// Unsettled is a COMMIT's error Err after which nobody could say in time whether it was carried
+// out.
+type Unsettled struct {
+	Err  error
+	Mark string
+	pool *pgxpool.Pool
+}
+
+func (u *Unsettled) Error() string { return u.Err.Error() }
+func (u *Unsettled) Unwrap() error { return u.Err }
+
+// Stored asks again. It is no once ConsumeMark took the mark.
+func (u *Unsettled) Stored(ctx context.Context) (bool, error) { return markStored(ctx, u.pool, u.Mark) }
+
+// ConsumeMark deletes mark $1. In the transaction that undoes the marked one, it makes that
+// happen once: whoever deletes no row must change nothing.
+const ConsumeMark = `DELETE FROM kypost_catalog.commit_marks WHERE id = $1::text::uuid`
+
+// Ask repeats ask for up to settleWait until it returns nil, or an error that asking again can't
+// change.
+func Ask(ask func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), settleWait)
 	defer cancel()
 	for {
-		stored, askErr := markStored(ctx, pool, mark)
-		switch {
-		case askErr == nil && stored:
-			return nil
-		case askErr == nil || permanent(askErr):
+		err := ask(ctx)
+		if err == nil || permanent(err) {
 			return err
 		}
 		select {
@@ -168,4 +197,11 @@ func MarkFreshForTest(d time.Duration) (restore func()) {
 	old := markFresh
 	markFresh = d
 	return func() { markFresh = old }
+}
+
+// SettleWaitForTest sets settleWait until the returned func is called.
+func SettleWaitForTest(d time.Duration) (restore func()) {
+	old := settleWait
+	settleWait = d
+	return func() { settleWait = old }
 }

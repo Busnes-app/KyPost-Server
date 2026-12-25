@@ -18,6 +18,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/replica"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -297,6 +298,14 @@ func replicaSignerFiles(secretDir string, shared bool) map[string]string {
 	p := filepath.Join(secretDir, dbbackend.ScopeKeyFile)
 	if _, err := os.Stat(p); err == nil || shared {
 		keys[dbbackend.ScopeKeyFile] = p
+	}
+	// Optional, but the same wherever it is: with another one KyPost doesn't know its own hashes.
+	hash := strings.TrimSpace(os.Getenv("KYPOST_CALENDAR_HASH_KEY_FILE"))
+	if hash == "" {
+		hash = filepath.Join(secretDir, kycalendar.TagsKeyFile)
+	}
+	if _, err := os.Stat(hash); err == nil {
+		keys[kycalendar.TagsKeyFile] = hash
 	}
 	return keys
 }
