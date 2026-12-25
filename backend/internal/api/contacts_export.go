@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/csv"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+	"time"
 
 	vcard "github.com/emersion/go-vcard"
 )
@@ -50,25 +52,39 @@ func (s *Server) handleContactsExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.stillServed(w, r) {
+		return
+	}
+	// Like the mail export: a caller signed out, put on hold, deactivated or removed meanwhile
+	// gets no more, and the download is cut, never a short file that looks whole.
+	out := bufio.NewWriterSize(&exportWriter{
+		w: w, deadline: http.NewResponseController(w).SetWriteDeadline, checked: time.Now(), until: time.Now().Add(10 * time.Minute),
+		live: func() bool { _, live, err := s.currentUser(r); return err == nil && live },
+	}, exportChunk)
+	defer func() {
+		if out.Flush() != nil {
+			panic(http.ErrAbortHandler)
+		}
+	}()
+
 	switch format {
 	case "vcard":
 		w.Header().Set("Content-Type", "text/vcard")
 		w.Header().Set("Content-Disposition", `attachment; filename="contacts.vcf"`)
-		encoder := vcard.NewEncoder(w)
+		encoder := vcard.NewEncoder(out)
 		for _, contact := range list {
 			if contact.Deleted {
 				continue
 			}
 			card := s.contactToVCardForUser(ac.UserID, contact)
 			if err := encoder.Encode(card); err != nil {
-				http.Error(w, "failed to encode vcard", http.StatusInternalServerError)
-				return
+				panic(http.ErrAbortHandler)
 			}
 		}
 	case "csv":
 		w.Header().Set("Content-Type", "text/csv")
 		w.Header().Set("Content-Disposition", `attachment; filename="contacts.csv"`)
-		writer := csv.NewWriter(w)
+		writer := csv.NewWriter(out)
 		defer writer.Flush()
 
 		// Header and rows are written to the response; a write error means the
@@ -111,8 +127,7 @@ func (s *Server) handleContactsExport(w http.ResponseWriter, r *http.Request) {
 				csvSafe(c.Notes),
 				csvSafe(c.Birthday),
 			}); err != nil {
-				http.Error(w, "failed to write csv", http.StatusInternalServerError)
-				return
+				panic(http.ErrAbortHandler)
 			}
 		}
 	default:

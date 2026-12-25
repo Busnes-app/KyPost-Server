@@ -60,10 +60,15 @@ func (s *Server) reconcileNativeSubject(ctx context.Context, issuer, subject str
 					return err
 				}
 				if o.Status == "deleted" {
-					if d, known, derr := s.ssoLifecycle.Directory(issuer, subject); derr == nil && known {
-						captureRepairVersion(ctx, d.Revision, d.Digest)
+					// Nobody gets a mailbox there any more. A removal is still finished, or it
+					// would count as unfinished for as long as the record is kept.
+					d, known, derr := s.ssoLifecycle.Directory(issuer, subject)
+					if derr != nil || !known || d.Resource == nil || d.Active {
+						if derr == nil && known {
+							captureRepairVersion(ctx, d.Revision, d.Digest)
+						}
+						return tenancy.ErrNotServed
 					}
-					return tenancy.ErrNotServed
 				}
 			}
 			return s.reconcileNativeSubjectHeld(ctx, issuer, subject)
@@ -181,7 +186,8 @@ func (s *Server) StartNativeProvisioning(ctx context.Context) {
 	for {
 		settings := s.ssoStore.Load()
 		// Nothing is allocated while a restore is held: every account would fail, in every
-		// pass. Administrators get theirs with their directory event. So the repair of a large
+		// pass. An administrator has no mailbox, only an account, and applying their directory
+		// event makes it (applyDirectoryUserContext), held or not. So the repair of a large
 		// recovery run has this loop to itself, also with native mail turned off.
 		hold := sso.RequireNativeRestoreReleased(s.stateDir)
 		released := hold == nil

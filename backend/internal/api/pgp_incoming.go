@@ -154,17 +154,16 @@ func (s *Server) handlePGPIncoming(w http.ResponseWriter, r *http.Request) {
 // sealsAtImport reports whether userID's native mail is encrypted as it is stored: a
 // native account with a usable key under any policy but off (processor.IncomingSeal).
 func (s *Server) sealsAtImport(r *http.Request, userID string) (bool, error) {
-	if s.encryptionPolicy().Incoming == policyOff {
-		return false, nil
-	}
 	u, err := s.users.Get(userID)
-	if err != nil {
+	if err != nil || !s.sealedOnArrival(u) {
 		return false, err
-	}
-	status, err := pgpmail.CheckKeyStatus(u.PGPPublicKey)
-	if !u.Active || u.PGPProtection() != users.PGPProtectionClient || u.PGPPrivateKeyWrapped == "" || err != nil || !status.Usable() {
-		return false, nil
 	}
 	_, native, err := s.nativeMailAssignment(r.Context(), userID)
 	return native, err
+}
+
+// sealedOnArrival is sealsAtImport for an account known to be native.
+func (s *Server) sealedOnArrival(u users.User) bool {
+	status, err := pgpmail.CheckKeyStatus(u.PGPPublicKey)
+	return s.encryptionPolicy().Incoming != policyOff && u.Active && u.PGPProtection() == users.PGPProtectionClient && u.PGPPrivateKeyWrapped != "" && err == nil && status.Usable()
 }

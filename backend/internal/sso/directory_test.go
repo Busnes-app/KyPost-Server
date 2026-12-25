@@ -1,6 +1,7 @@
 package sso
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"github.com/Busnes-app/ky-primitives/syncauth"
@@ -112,14 +113,29 @@ func TestDirectoryDesiredResourceSurvivesRetryAndFailure(t *testing.T) {
 	db := filepath.Join(filepath.Dir(store.path), NativeAuthorityFile)
 	backup := db + ".saved"
 	if _, err := store.ApplyDirectoryUser("https://idp.example", ev, resource, "digest-two", func() (bool, error) {
-		// Replace the database under the open transaction: its commit must
-		// refuse (the os.SameFile check), so nothing is acknowledged.
-		if err := os.Rename(db, backup); err != nil {
-			return false, err
-		}
-		return false, os.WriteFile(db, mustRead(t, backup), 0600)
+		return false, os.Rename(db, backup) // gone before the ledger's write
 	}); err == nil {
 		t.Fatal("failed persistence acknowledged")
+	}
+	if err := os.Rename(backup, db); err != nil {
+		t.Fatal(err)
+	}
+	// Replace the database under an open transaction: its commit must refuse
+	// (the os.SameFile check).
+	if err := store.authority().Update(context.Background(), func(w authorityWriter) error {
+		f, err := w.Lifecycle()
+		if err != nil {
+			return err
+		}
+		if err := os.Rename(db, backup); err != nil {
+			return err
+		}
+		if err := os.WriteFile(db, mustRead(t, backup), 0600); err != nil {
+			return err
+		}
+		return w.PutLifecycle(f)
+	}); err == nil {
+		t.Fatal("a write to a replaced database acknowledged")
 	}
 	if err := os.Rename(backup, db); err != nil {
 		t.Fatal(err)
