@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -416,7 +417,11 @@ func NewRowWriterConnector(pool *pgxpool.Pool, schema string) driver.Connector {
 }
 
 func newConnector(pool *pgxpool.Pool, readOnly, rowWrites bool, schema string) driver.Connector {
-	writer, _ := LockKeys(SearchPath(schema))
+	lock := ""
+	if schema != "" {
+		lock = schema + ",public" // names the lock on every version, whatever the path is
+	}
+	writer, _ := LockKeys(lock)
 	return &connector{base: stdlib.GetPoolConnector(pool), pool: pool, txSlots: txSlotsFor(pool), readOnly: readOnly, lockKey: writer, rowWrites: rowWrites, schema: schema}
 }
 
@@ -469,16 +474,17 @@ func WithCleanReadOnlyPGX(ctx context.Context, pool *pgxpool.Pool, fn func(conte
 }
 
 // SearchPath is a store schema's search_path: the schema, then public (citext). The
-// catalog's ("") is public.
+// catalog's ("") is public. PostgreSQL creates tables in the first schema that exists, so
+// pg_catalog stands before public: with the store's schema gone, creating one fails.
 func SearchPath(schema string) string {
 	if schema == "" {
 		return ""
 	}
-	return schema + ",public"
+	return schema + ",pg_catalog,public"
 }
 
-// LockKeys returns the writer lock key and the migration lock key for a search_path: the
-// fixed keys for none, keys derived from it otherwise.
+// LockKeys returns the writer lock key and the migration lock key for a store, given as its
+// schema and ",public": the fixed keys for none, keys derived from it otherwise.
 func LockKeys(schema string) (writer, migration int64) {
 	if schema == "" {
 		return writerLockKey, writerLockKey + 1
@@ -642,46 +648,56 @@ func (c *conn) markCleanRead() {
 	}
 }
 
-// lock takes the store's locks and then leaves mark, unless it is "", in the same round trips.
+// namespaceSQL reports whether the schema $1 is there. A session answers current_schema() from its
+// cache, and waiting for an advisory lock does not refresh that: only locking a table does, so
+// the query reads one row of a catalog table. The row itself says nothing; under REPEATABLE READ
+// its snapshot is from before the wait.
+const namespaceSQL = `SELECT COALESCE(current_schema()=$1,false) FROM pg_catalog.pg_namespace WHERE nspname='pg_catalog'`
+
+// lock takes the store's locks, checks the schema and then leaves mark, unless it is "", in one
+// round trip. A refusal ends the transaction, and the mark with it.
 func (c *conn) lock(ctx context.Context, mark string) error {
-	// Resolve the effective namespace after the lock, not an MVCC catalog row.
-	const namespace = `SELECT COALESCE(current_schema()=$1,false)`
-	check := func(row pgx.Row) error {
-		var present bool
-		if err := row.Scan(&present); err != nil {
-			return err
+	pg := c.inner.Conn().PgConn()
+	// Not pgx's own batch: that prepares every statement first, and would take the table's lock
+	// before it waits.
+	var batch pgconn.Batch
+	statements, namespace := 0, -1
+	add := func(query string, args ...string) {
+		values := make([][]byte, len(args))
+		for i, a := range args {
+			values[i] = []byte(a)
 		}
-		if !present {
-			return ErrSchemaGone
-		}
-		return nil
+		batch.ExecParams(query, values, nil, nil, nil)
+		statements++
 	}
-	keys, _ := ctx.Value(writeKeysKey{}).([]WriteKey)
-	if !scoped(ctx) {
-		if _, err := c.inner.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", []driver.NamedValue{{Ordinal: 1, Value: c.lockKey}}); err != nil {
-			return err
-		}
-		if mark == "" && c.requiredSchema != "" {
-			return check(c.inner.Conn().QueryRow(ctx, namespace, c.requiredSchema))
-		} else if mark == "" {
-			return nil
-		}
-	}
-	var batch pgx.Batch
+	key := strconv.FormatInt(c.lockKey, 10)
 	if scoped(ctx) {
-		batch.Queue("SELECT pg_advisory_xact_lock_shared($1)", c.lockKey)
-	}
-	for _, key := range keys {
-		hi, lo := key.args()
-		batch.Queue("SELECT pg_advisory_xact_lock($1, $2)", hi, lo)
+		add("SELECT pg_advisory_xact_lock_shared($1)", key)
+		keys, _ := ctx.Value(writeKeysKey{}).([]WriteKey)
+		for _, key := range keys {
+			hi, lo := key.args()
+			add("SELECT pg_advisory_xact_lock($1, $2)", strconv.Itoa(int(hi)), strconv.Itoa(int(lo)))
+		}
+	} else {
+		add("SELECT pg_advisory_xact_lock($1)", key)
 	}
 	if c.requiredSchema != "" {
-		batch.Queue(namespace, c.requiredSchema).QueryRow(check)
+		namespace = statements
+		add(namespaceSQL, c.requiredSchema)
 	}
 	if mark != "" {
-		batch.Queue(leaveMark, mark)
+		add(leaveMark, mark)
 	}
-	return c.inner.Conn().SendBatch(ctx, &batch).Close()
+	results, err := pg.ExecBatch(ctx, &batch).ReadAll()
+	if err != nil {
+		return err
+	}
+	if namespace >= 0 {
+		if rows := results[namespace].Rows; len(rows) != 1 || string(rows[0][0]) != "t" {
+			return ErrSchemaGone
+		}
+	}
+	return nil
 }
 
 func (c *conn) Prepare(query string) (driver.Stmt, error) {
