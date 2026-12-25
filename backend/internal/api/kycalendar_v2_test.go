@@ -636,6 +636,29 @@ func (fx *calendarFixture) lastJobs(t *testing.T) (jobs []string) {
 	return jobs
 }
 
+// While the organisation is on hold nothing new goes out and nobody is looked up. What became of an
+// earlier message can still be asked.
+func TestCalendarOrganisationOnHold(t *testing.T) {
+	fx := newCalendarFixture(t)
+	before := fx.mail("REQUEST", outsider)
+	if status, got := fx.post(fx.body(before, fx.event("REQUEST", fx.from, outsider, 0))); status != 202 || got != "queued" {
+		t.Fatal(status, got)
+	}
+	fx.dueNow(fx.row(before.MessageID).Job)
+	setOrg(t, fx.srv.tenancy, fx.a.OrgID, "suspended", true, `{}`)
+	m := fx.mail("CANCEL", outsider)
+	if status, got := fx.post(fx.body(m, fx.event("CANCEL", fx.from, outsider, 1))); status != 503 || got != "unavailable" || fx.row(m.MessageID).Job != "" {
+		t.Error("sent:", status, got)
+	}
+	if status, got, _ := fx.signed("/api/calendar/recipients", kycalendar.EventRecipients, newID(fx.orgFixture),
+		map[string]any{"sub": fx.sub, "issuer": fx.iss, "org_id": fx.a.OrgID, "recipients": []string{outsider}}); status != 503 || got != "unavailable" {
+		t.Error("looked up:", status, got)
+	}
+	if got := fx.ask(before.MessageID); got[0] != "waiting" {
+		t.Error("asked:", got)
+	}
+}
+
 // Whom the organizer types: told for the organisation's own people and others alike, counted as a
 // key lookup, and never "outside" while nobody can tell.
 func TestCalendarRecipients(t *testing.T) {

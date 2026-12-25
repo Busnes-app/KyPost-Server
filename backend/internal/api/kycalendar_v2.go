@@ -139,7 +139,7 @@ func (s *Server) calendarSend(ctx context.Context, eventID string, body []byte) 
 	case now.Unix() >= req.Expires:
 		return "", refuse(http.StatusGone, "expired", "")
 	}
-	u, settings, f := s.calendarUser(body, req.Issuer, req.Sub)
+	u, settings, f := s.calendarUser(body, calendarPerson{req.Issuer, req.Sub})
 	if f != nil {
 		return "", f
 	}
@@ -531,7 +531,7 @@ func (s *Server) handleCalendarRecipients(w http.ResponseWriter, r *http.Request
 			slices.ContainsFunc(req.Recipients, func(a string) bool { return !kycalendar.BareLower(a) }) {
 			return 0, nil, refuse(http.StatusBadRequest, "bad_body", "")
 		}
-		u, _, f := s.calendarUser(body, req.Issuer, req.Sub)
+		u, _, f := s.calendarUser(body, calendarPerson{req.Issuer, req.Sub})
 		if f != nil {
 			return 0, nil, f
 		}
@@ -589,7 +589,7 @@ func (s *Server) handleCalendarStates(w http.ResponseWriter, r *http.Request) {
 			slices.ContainsFunc(req.MessageIDs, func(id string) bool { return !kycalendar.ValidMessageID(id) }) {
 			return 0, nil, refuse(http.StatusBadRequest, "bad_body", "")
 		}
-		u, _, f := s.calendarUser(body, req.Issuer, req.Sub)
+		u, _, f := s.calendarUser(body, calendarPerson{req.Issuer, req.Sub})
 		if f != nil && f.code != "sending_off" {
 			return 0, nil, f
 		}
