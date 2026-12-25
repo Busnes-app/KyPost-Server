@@ -60,7 +60,8 @@ func (s *LifecycleStore) v3(ctx context.Context, write bool, fn func(*sqliteTx) 
 	return err
 }
 
-// NativePurgeMailboxes lists the owners' mailboxes, primary and extra.
+// NativePurgeMailboxes lists the owners' mailboxes, primary and extra: those they own now,
+// not one that has passed to somebody else.
 func (s *LifecycleStore) NativePurgeMailboxes(ctx context.Context, owners []PurgeOwner) ([]string, error) {
 	var out []string
 	err := s.v3(ctx, false, func(t *sqliteTx) error {
@@ -74,8 +75,12 @@ func (s *LifecycleStore) NativePurgeMailboxes(ctx context.Context, owners []Purg
 func ownerMailboxes(t *sqliteTx, owners []PurgeOwner) ([]string, error) {
 	var out []string
 	for _, o := range owners {
+		owned, args, err := t.ownedMailboxes(o.Issuer, o.Subject)
+		if err != nil {
+			return nil, err
+		}
 		r := authorityRows{}
-		if err := queryRows(t.ctx, t.c, "m", "SELECT id FROM mailboxes WHERE issuer = ? AND subject = ? ORDER BY id", r, o.Issuer, o.Subject); err != nil {
+		if err := queryRows(t.ctx, t.c, "m", "SELECT id FROM mailboxes WHERE "+owned+" ORDER BY id", r, args...); err != nil {
 			return nil, err
 		}
 		for _, row := range r["m"] {
@@ -91,8 +96,8 @@ func ownerMailboxes(t *sqliteTx, owners []PurgeOwner) ([]string, error) {
 // live org_purges row), then tomb with every address the owners' mailboxes ever held
 // (current rows and history), which must record their tombstones. Then:
 //   - those addresses, their history and pending routes are deleted;
-//   - extra mailboxes are deleted (the ledger refuses an extra mailbox without its primary
-//     address); primary mailboxes stay as disabled tombstones;
+//   - extra mailboxes and their hand-over are deleted (the ledger refuses an extra mailbox
+//     without its primary address); primary mailboxes stay as disabled tombstones;
 //   - accounts stay inactive; directory rows stay as the revision fence, inactive and
 //     without their resource; primary-email rows are deleted.
 func (s *LifecycleStore) PurgeNative(ctx context.Context, owners []PurgeOwner, live func() error, tomb func([]string) error) error {
@@ -147,6 +152,9 @@ func (s *LifecycleStore) PurgeNative(ctx context.Context, owners []PurgeOwner, l
 					return err
 				}
 			}
+			if err := exec("DELETE FROM meta WHERE key IN (?, ?, ?)", handoverPrefix+id, keptPrefix+id, passedPrefix+id); err != nil {
+				return err
+			}
 		}
 		for _, o := range owners {
 			for _, q := range []string{"UPDATE accounts SET desired_active = 0 WHERE issuer = ? AND subject = ?",
@@ -199,8 +207,15 @@ func (s *LifecycleStore) NativePurgeLeft(ctx context.Context, owners []PurgeOwne
 			}
 		}
 		for _, o := range owners {
-			if err := count("SELECT (SELECT count(*) FROM accounts WHERE issuer = ? AND subject = ? AND desired_active <> 0) + (SELECT count(*) FROM directory WHERE issuer = ? AND subject = ? AND (resource IS NOT NULL OR active <> 0)) + (SELECT count(*) FROM directory_primary_emails WHERE issuer = ? AND subject = ?) + (SELECT count(*) FROM mailboxes WHERE issuer = ? AND subject = ? AND (kind = 'extra' OR state <> 'disabled'))",
-				o.Issuer, o.Subject, o.Issuer, o.Subject, o.Issuer, o.Subject, o.Issuer, o.Subject); err != nil {
+			if err := count("SELECT (SELECT count(*) FROM accounts WHERE issuer = ? AND subject = ? AND desired_active <> 0) + (SELECT count(*) FROM directory WHERE issuer = ? AND subject = ? AND (resource IS NOT NULL OR active <> 0)) + (SELECT count(*) FROM directory_primary_emails WHERE issuer = ? AND subject = ?)",
+				o.Issuer, o.Subject, o.Issuer, o.Subject, o.Issuer, o.Subject); err != nil {
+				return err
+			}
+			owned, args, err := t.ownedMailboxes(o.Issuer, o.Subject)
+			if err != nil {
+				return err
+			}
+			if err := count("SELECT count(*) FROM mailboxes WHERE "+owned+" AND (kind = 'extra' OR state <> 'disabled')", args...); err != nil {
 				return err
 			}
 		}

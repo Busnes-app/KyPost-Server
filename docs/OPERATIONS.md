@@ -135,6 +135,14 @@ an entry is added again, nobody has that access. For each one:
   changes shows no `receiving gateway revoke` or `retire` for it since then. KyPost logs
   these commands only in the output of the command itself. If anything is unclear, make a
   new key on the host with `receiving gateway keygen` and add that one.
+- **Confirm the shared mailboxes before the release** (step 4 above). A mailbox passes to
+  a member when its owner is deleted, and only people on the confirmed list can take it.
+  A mailbox whose owner was only deleted stays with them until the list is saved.
+  While native mail is held, the erasure of an owner waits for that list, and the log
+  names the mailbox: `its members are not confirmed since the restore`. Save the list, or
+  an empty one if nobody else has access. After the release a mailbox without a list
+  counts as one without members and is erased with its owner.
+  The mailboxes that are due to pass on do so at the release.
 - **Anything that nobody confirms stays out.** Note who confirmed what, and when.
 
 `scripts/test-pgbackrest-restore.sh` proves the whole path, from a real pgBackRest

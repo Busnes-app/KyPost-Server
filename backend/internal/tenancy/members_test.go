@@ -33,6 +33,21 @@ func TestMailboxMembersCap(t *testing.T) {
 	if err := SetMailboxMembers(ctx, db, "mbx-a", many[:MaxMailboxMembers]); err != nil {
 		t.Fatalf("at the cap: %v", err)
 	}
+	// A hand-over keeps the former owner beside a full list; an erased member goes from it.
+	for range 2 {
+		if err := KeepFormerOwner(ctx, db, "mbx-a", "owner"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := MailboxMembers(ctx, db, "mbx-a"); err != nil || len(got) != MaxMailboxMembers+1 || !slices.Contains(got, "owner") {
+		t.Fatalf("with the former owner: %v %v", got, err)
+	}
+	if err := DropMember(ctx, db, "mbx-a", "owner", "u1"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := MailboxMembers(ctx, db, "mbx-a"); err != nil || len(got) != MaxMailboxMembers-1 || slices.Contains(got, "owner") || slices.Contains(got, "u1") {
+		t.Fatalf("after the former owner is erased: %v %v", got, err)
+	}
 	if err := SetMailboxMembers(ctx, db, "mbx-a", []string{"u3"}); err != nil {
 		t.Fatal(err)
 	}

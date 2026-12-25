@@ -68,6 +68,7 @@ export function SecurityPage() {
   // count, approver count) is visible regardless of which tab is active, and
   // that summary would otherwise go stale the moment the Devices tab unmounts.
   const [nativeDevices, setNativeDevices] = useState<NativeDevice[]>([]);
+  const [endedDevices, setEndedDevices] = useState(0);
   const [devicesError, setDevicesError] = useState("");
   const [deliveryMode, setDeliveryMode] = useState<NativeDeliveryMode>("push");
 
@@ -140,6 +141,7 @@ export function SecurityPage() {
     try {
       const next = await listNativeDevices();
       setNativeDevices(Array.isArray(next.devices) ? next.devices : []);
+      setEndedDevices(next.endedDevices ?? 0);
       // Older servers omit it; leave the toggle showing what it already had
       // rather than silently asserting "push".
       if (next.deliveryMode) {
@@ -151,6 +153,7 @@ export function SecurityPage() {
       // paired. The error below says why it is empty, so this does not read as
       // the reassuring "nothing is paired".
       setNativeDevices([]);
+      setEndedDevices(0);
       setDevicesError(toErrorMessage(err, "Could not read your paired devices."));
     }
   }, []);
@@ -316,6 +319,7 @@ export function SecurityPage() {
             refreshStatus={refreshStatus}
             setMessage={setMessage}
             deviceRows={deviceRows}
+            endedDevices={endedDevices}
             devicesError={devicesError}
             refreshDevices={refreshDevices}
             deliveryMode={deliveryMode}

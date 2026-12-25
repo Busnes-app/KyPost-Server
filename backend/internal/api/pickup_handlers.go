@@ -44,6 +44,10 @@ func (s *Server) handlePickup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.pickupRefused(w, r, id) {
+		return
+	}
+
 	// A client-sealed record cannot be rendered here: the server has no key
 	// for it. Serve the shell page and let the browser decrypt with the key
 	// from the URL fragment. Kind() does not consume the record, so this
@@ -77,6 +81,27 @@ func (s *Server) handlePickup(w http.ResponseWriter, r *http.Request) {
 	s.serveServerSealedLandingPage(w, id, token)
 }
 
+// pickupRefused answers a link that was opened, has run out, or whose sender is refused
+// (linkOwner), before anything consumes the record: a link that waits stays unused and keeps
+// its own end date. The reader is an outsider, so neither the organisation nor the reason is
+// named.
+func (s *Server) pickupRefused(w http.ResponseWriter, r *http.Request, id string) bool {
+	sender, err := s.pickupStore.Sender(id)
+	dead := errors.Is(err, pgpmail.ErrPickupNotFound) || errors.Is(err, pgpmail.ErrPickupExpired)
+	waits := err != nil && !dead
+	if err == nil {
+		_, waits, dead = s.linkOwner(r.Context(), sender)
+	}
+	switch {
+	case dead:
+		http.Error(w, "this message has already been viewed or has expired", http.StatusGone)
+	case waits:
+		w.Header().Set("Cache-Control", "no-store")
+		http.Error(w, "This message can't be opened at the moment. Try again later.", http.StatusServiceUnavailable)
+	}
+	return dead || waits
+}
+
 // handlePickupOpen consumes a server-sealed pickup record and renders it.
 //
 // POST /pickup/{id}/open?t=<token>
@@ -103,6 +128,9 @@ func (s *Server) handlePickupOpen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.pickupRefused(w, r, id) {
+		return
+	}
 	subject, body, mode, err := s.pickupStore.View(id)
 	if err != nil {
 		http.Error(w, "this message has already been viewed or has expired", http.StatusGone)
