@@ -1,6 +1,7 @@
 package state
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -158,6 +159,56 @@ func TestUnsettledScheduledClaimsAreGivenBack(t *testing.T) {
 		}
 		if ok, err := s.DelayScheduledSend(t.Context(), "one", ScheduledSending, ScheduledReturning, "late", 0, time.Unix(200, 0)); c.claims == ScheduledSending && (err != nil || !ok) {
 			t.Fatal(ok, err)
+		}
+	}
+}
+
+// A claim whose outcome nobody could tell gives back its own row only: not one that another
+// server holds, also when this one's statement found nothing to take, and not one that has gone on.
+func TestUnsettledScheduledClaimLeavesOthersAlone(t *testing.T) {
+	arm, cut := dbbackend.CutCommitForTest(t)
+	const every = 20 * time.Millisecond
+	defer dbbackend.OweEveryForTest(every)()
+	defer pgdialect.SettleWaitForTest(time.Nanosecond)()
+	s := newScheduledStore(t)
+	row := func() (status, claimant string) {
+		t.Helper()
+		if err := s.db.QueryRow(`SELECT status, claimant FROM scheduled_sends WHERE id='one'`).Scan(&status, &claimant); err != nil {
+			t.Fatal(err)
+		}
+		return status, claimant
+	}
+	set := func(status, claimant string) {
+		t.Helper()
+		if _, err := s.db.Exec(`UPDATE scheduled_sends SET status=?, claimant=? WHERE id='one'`, status, claimant); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addScheduled(t, s, "one", "u", 100)
+	set(ScheduledDrafting, "other")
+	arm(1)
+	if ok, _ := s.ClaimScheduledReturn(t.Context(), "one", "me"); ok || cut() != 1 {
+		t.Fatalf("claimed %v, %d answers lost", ok, cut())
+	}
+	time.Sleep(5 * every)
+	if status, claimant := row(); status != ScheduledDrafting || claimant != "other" {
+		t.Fatalf("the other server's draft was taken away: %s %s", status, claimant)
+	}
+	// What a late give-back meets, each time with a mark that is there.
+	for _, now := range [][2]string{{ScheduledDrafting, "other"}, {ScheduledSending, "me"}, {ScheduledDrafting, "me"}} {
+		set(now[0], now[1])
+		arm(1)
+		_, err := s.db.ExecContext(pgdialect.Settled(t.Context()), `UPDATE scheduled_sends SET reason='' WHERE id='one'`)
+		if !errors.As(err, new(*pgdialect.Unsettled)) {
+			t.Fatal("the test's claim is settled:", err)
+		}
+		s.releaseScheduled(err, "one", "me", ScheduledDrafting, ScheduledReturning)
+		want := now
+		if now == [2]string{ScheduledDrafting, "me"} {
+			want[0] = ScheduledReturning
+		}
+		if status, claimant := row(); status != want[0] || claimant != want[1] {
+			t.Fatalf("%v: %s %s, want %v", now, status, claimant, want)
 		}
 	}
 }

@@ -115,7 +115,7 @@ func (s *Store) queueOutboundShared(ctx context.Context, master []byte, id strin
 
 func (s *Store) outboundProgressShared(ctx context.Context, id string) (progress string, open bool, err error) {
 	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
-		return tx.QueryRow(ctx, outboundProgress+"kypost_mail.outbox_deliveries WHERE org_id = $1 AND mailbox_id = $2 AND job = $3", s.org(), s.mbx(), id).Scan(&progress, &open)
+		return tx.QueryRow(ctx, outboundProgress(sharedNow)+"kypost_mail.outbox_deliveries WHERE org_id = $1 AND mailbox_id = $2 AND job = $3", s.org(), s.mbx(), id).Scan(&progress, &open)
 	})
 	return progress, open, err
 }
@@ -134,7 +134,7 @@ func (s *Store) claimOutboundShared(ctx context.Context, master []byte, id strin
 		if claim, err = fsutil.NewUUIDv4(); err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET state = 'submitting', claim = $5, attempts = attempts + 1, next_attempt = 0
+		tag, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET state = 'submitting', claim = $5, attempts = attempts + 1, next_attempt = `+sharedNow+`
  WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = $4 AND next_attempt <= `+sharedNow, s.org(), s.mbx(), id, sequence, claim)
 		if err != nil {
 			return err

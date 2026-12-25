@@ -143,14 +143,15 @@ payload.
   an unfinished job is ended and compacted the same way, whether delivery is queued, retrying,
   held for a suspended org, quarantined or uncertain. A submission already in flight gets 15
   minutes to finish first; the outbox never starts one after `expires`.
-- The dedupe record is one row in the state store's `calendar_sealed_sends`: the message ID,
+- The dedupe record is one row in the state store's `calendar_sealed_sends`: the user and the message ID,
   the outbox job, `expires` and how often a retry took it up again, with no content. It is written just before sending and removed
   again only when KyPost refused before anything could go out. The row alone never answers
   `duplicate`. For a native mailbox the outbox decides: without the job, the retry sends, under
-  the same job, so that an earlier request still running can't send a second copy; with an
-  uncertain delivery it answers `not_confirmed`. From an IMAP account the row is marked once the
-  relay took the message; without the mark a retry answers `not_confirmed`. After `expires` the row goes, and KyPost answers
-  `410` from then on.
+  the same job, so that an earlier request still running can't send a second copy; while
+  the job is being sent it answers `503 unavailable`; with a delivery that may have gone out and that the outbox won't
+  try again (uncertain, quarantined, or its server stopped while sending) it answers `not_confirmed`. From an IMAP account the row is marked once the
+  relay took the message; without the mark a retry answers `not_confirmed`. From `expires` on KyPost
+  answers `410`. The row goes five minutes later at the earliest, for a server whose clock is behind.
 - Every refusal's `error` text is a fixed sentence per code, never a parser's or relay's text.
 
 The recipient gets the same template KYCALENDAR.md describes: From the user, To the recipient,

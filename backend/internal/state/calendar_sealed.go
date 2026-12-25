@@ -11,7 +11,7 @@ import (
 )
 
 // SealedSend is the claim of one suite send: a KyCalendar sealed send (docs/calendar-sealed-send.md)
-// under the client's message ID, or a KyPulse alert under KyPulseClaim. It names the user, the
+// under KyCalendarClaim, or a KyPulse alert under KyPulseClaim. It names the user, the
 // native outbox job carrying it (Mailbox "" for an IMAP send) and the expiry, Unix seconds. Job
 // is also the claim's token; "" says that an IMAP send was handed over. Generation counts how often
 // the claim was taken up again, 0 for a new one. It holds no content.
@@ -20,7 +20,14 @@ type SealedSend struct {
 	ExpiresAt, Generation           int64
 }
 
-const kypulseClaim = "kypulse:"
+const kypulseClaim, kycalendarClaim = "kypulse:", "kycalendar:"
+
+// KyCalendarClaim is the MessageID of a sealed send's claim. It holds the user, so nobody learns
+// from another person's message ID, or uses it up. A claim from before that has the bare message
+// ID; the sweep ends it as it ends the others.
+func KyCalendarClaim(userID, messageID string) string {
+	return kycalendarClaim + userID + ":" + messageID
+}
 
 // KyPulseClaim is the MessageID of a KyPulse alert's claim.
 func KyPulseClaim(userID, eventID string) string { return kypulseClaim + userID + ":" + eventID }
@@ -50,7 +57,9 @@ ON CONFLICT (message_id) DO NOTHING RETURNING job`, r.MessageID, r.UserID, r.Mai
 		}
 		return err
 	})
-	return claim, err == nil && claim.Job == r.Job, err // the job is this attempt's own: its claim, also when the answer was lost
+	// The job is this attempt's own, so this is its claim, also when the answer was lost. With a
+	// generation another request took it up meanwhile, under the same job, and goes on with it.
+	return claim, err == nil && claim.Job == r.Job && claim.Generation == 0, err
 }
 
 // MoveSealedSend gives the claim read as r another job, "" once an IMAP send was handed over, and

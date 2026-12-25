@@ -69,16 +69,16 @@ most 64 characters, and KyPulse shows the code.
 |---|---|---|
 | 404 | `kypulse_off` | KyPost is not paired with KyPulse. |
 | 401 | `bad_signature` | Wrong event type or signature. |
-| 200 | `duplicate` (as `outcome`) | An earlier request with this event ID was handed over; nothing is sent again. |
-| 409 | `not_confirmed` | An earlier request with this event ID may have gone out; it isn't sent again. |
 | 400 | `bad_body` | Malformed JSON, an unknown or missing field, or a field outside its rule. |
 | 404 | `no_user` | No active account for `(issuer, sub)`, its SSO link is revoked, or a dedicated administrator identity. |
 | 409 | `alerts_off` | The owner has not turned on "Let KyPulse send alerts from my mailbox". |
 | 409 | `recipient_not_allowed` | A recipient is not on the owner's list. |
 | 409 | `recipient_unconfirmed` | A recipient is on the list but has not confirmed. |
 | 409 | `no_mailbox` | No way to send from the owner's mailbox (no outgoing server, native mail off). |
+| 200 | `duplicate` (as `outcome`) | An earlier request with this event ID was handed over; nothing is sent again. |
+| 409 | `not_confirmed` | An earlier request with this event ID may have gone out; it isn't sent again. |
 | 429 | `rate_limited` | Over the per-mailbox limit (default 30 alerts per hour); `Retry-After` set. |
-| 503 | `unavailable` | Storage unreadable; retry. |
+| 503 | `unavailable` | Storage unreadable, or an earlier request with this event ID is being sent right now; retry. |
 | 503 | `smtp_failed` | The owner's SMTP server did not accept; retry. |
 | 202 | `sent` (as `outcome`) | Stored for sending; a copy goes to Sent. |
 

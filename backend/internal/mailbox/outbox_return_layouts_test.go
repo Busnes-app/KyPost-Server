@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // returnJob goes to three people one by one; sent is its own copy, or "".
@@ -60,6 +62,41 @@ func CheckReturnedMail(t *testing.T, open func(t *testing.T) (a, b *Store, usage
 	const draft = "Drafts: own copy"
 	all := []int{0, 1, 2}
 
+	t.Run("how far it got", func(t *testing.T) {
+		job := returnJob("")
+		job.Deliveries = job.Deliveries[:1]
+		job.Independent = false
+		a, b, _ := start(t, job)
+		progress := func(want string, wantOpen bool) {
+			t.Helper()
+			if got, open, err := b.OutboundProgress(ctx, outboxTestID); err != nil || got != want || open != wantOpen {
+				t.Errorf("%q, open %v (%v), want %q, %v", got, open, err, want, wantOpen)
+			}
+		}
+		progress("queued", true)
+		if got, open, err := b.OutboundProgress(ctx, "99999999-9999-4999-8999-999999999999"); err != nil || got != "" || open {
+			t.Errorf("a job that isn't there: %q %v %v", got, open, err)
+		}
+		_, claim, err := a.ClaimOutbound(ctx, outboxMaster, outboxTestID, 0, outboxGeneration)
+		must(t, err)
+		progress("submitting", true)
+		// Its server stopped: nobody will try again, and nobody knows whether it went out.
+		older := fmt.Sprintf(" SET next_attempt = next_attempt - %d", int(submittingGrace/time.Second)+1)
+		if a.shared != nil {
+			must(t, a.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+				_, err := tx.Exec(ctx, "UPDATE kypost_mail.outbox_deliveries"+older+" WHERE org_id = $1 AND mailbox_id = $2 AND job = $3", a.org(), a.mbx(), outboxTestID)
+				return err
+			}))
+		} else {
+			_, err := a.db.Exec("UPDATE outbox_deliveries" + older)
+			must(t, err)
+		}
+		progress("uncertain", false)
+		must(t, a.ReleaseOutbound(ctx, outboxTestID, 0, claim))
+		progress("queued", true)
+		must(t, a.QuarantineOutbound(ctx, outboxTestID, 0)) // as every waiting job after a restore
+		progress("uncertain", false)
+	})
 	t.Run("a crash before the end changes nothing", func(t *testing.T) {
 		a, b, state := start(t, returnJob("text"))
 		dying, kill := context.WithCancel(ctx)

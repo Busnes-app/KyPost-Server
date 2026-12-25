@@ -170,10 +170,14 @@ func TestITIPSealedSends(t *testing.T) {
 	noDelivery(t, f.kycalFixture, "retry")
 	f.noSealedTrace(t)
 
-	// At expiry the row goes; KyPost answers expired from then on.
-	f.srv.sweepSealedSends(context.Background(), time.Unix(mail.Expires, 0))
-	if _, fresh, err := f.srv.globalStore.ClaimSealedSend(context.Background(), state.SealedSend{MessageID: mail.MessageID, UserID: "u", Job: "x", ExpiresAt: 1}); err != nil || !fresh {
-		t.Fatal("expired row kept", fresh, err)
+	// From its expiry on KyPost answers expired. The row stays a little longer, for a server
+	// whose clock is behind, and then goes.
+	claim := state.SealedSend{MessageID: state.KyCalendarClaim(f.userID, mail.MessageID), UserID: f.userID, Job: "x", ExpiresAt: 1}
+	for past, want := range []bool{false, true} {
+		f.srv.sweepSealedSends(context.Background(), time.Unix(mail.Expires, 0).Add(time.Duration(past)*claimKeptPast))
+		if _, fresh, err := f.srv.globalStore.ClaimSealedSend(context.Background(), claim); err != nil || fresh != want {
+			t.Fatalf("%v past its expiry: free %v, want %v (%v)", time.Duration(past)*claimKeptPast, fresh, want, err)
+		}
 	}
 }
 
@@ -287,7 +291,7 @@ func TestITIPSealedNeedsPaidOrgForOutside(t *testing.T) {
 func TestSealedSweeperRunsWithoutKeys(t *testing.T) {
 	f := newSealedFixture(t)
 	ctx := context.Background()
-	if _, fresh, err := f.srv.globalStore.ClaimSealedSend(ctx, state.SealedSend{MessageID: "Z0Zx1Yw2Vv3Uu4Tt5Ss6Rr", UserID: f.userID, Job: "j", ExpiresAt: time.Now().Add(-time.Minute).Unix()}); err != nil || !fresh {
+	if _, fresh, err := f.srv.globalStore.ClaimSealedSend(ctx, state.SealedSend{MessageID: "Z0Zx1Yw2Vv3Uu4Tt5Ss6Rr", UserID: f.userID, Job: "j", ExpiresAt: time.Now().Add(-2 * claimKeptPast).Unix()}); err != nil || !fresh {
 		t.Fatal(fresh, err)
 	}
 	f.srv.SetSealedKeys(nil)
