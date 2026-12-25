@@ -393,7 +393,7 @@ func runRestoreStatus(stdout io.Writer) error {
 		return fmt.Errorf("account authority is unreadable: %w", err)
 	}
 	key := api.ReadPairingSecret(config.SecretFile("PAIRING_SECRET_FILE", "pairing.key"))
-	st := sso.NewLifecycleStore(configDir).NativeRestoreReleaseStatus(stateDir, config.SecretDir(), sso.NewStore(configDir).Load(), []byte(key), accounts, time.Now().UTC())
+	st := sso.NewLifecycleStore(configDir).NativeRestoreReleaseStatus(context.Background(), stateDir, config.SecretDir(), sso.NewStore(configDir).Load(), []byte(key), accounts, time.Now().UTC())
 	enc := json.NewEncoder(stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(st)

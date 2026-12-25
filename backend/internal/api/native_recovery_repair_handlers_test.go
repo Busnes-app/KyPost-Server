@@ -556,7 +556,7 @@ func TestRepairCleanupGoesOnAfterAnError(t *testing.T) {
 	f.s.globalStore = closed // no agent token can be ended
 	defer func() { f.s.globalStore = open }()
 	steps := 0
-	err = f.s.revokeNativeRecoveryCredentials(t.Context(), []users.User{{ID: "nobody"}, f.native}, func() { steps++ })
+	err = f.s.revokeNativeRecoveryCredentials(t.Context(), []users.User{{ID: "nobody", NativeMailboxSource: "missing"}, f.native}, func() { steps++ })
 	if err == nil || !strings.Contains(err.Error(), "agent tokens") || !errors.Is(err, sso.ErrNativeRecovery) {
 		t.Fatalf("both failures belong in the error: %v", err)
 	}

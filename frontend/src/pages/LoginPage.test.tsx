@@ -330,10 +330,11 @@ it("signs in with the derived secret only, never the typed password", async () =
 // A hosted sign-in carries the browser's key request in a POST (lib/hostedKeyring.test.ts covers
 // the request itself); here only that the page hands it the issuer and the return path.
 const startHostedSignIn = vi.hoisted(() => vi.fn());
-vi.mock("../lib/hostedKeyring", async (original) => ({ ...(await original<object>()), startHostedSignIn }));
+const wipeForSignOut = vi.hoisted(() => vi.fn());
+vi.mock("../lib/hostedKeyring", async (original) => ({ ...(await original<object>()), startHostedSignIn, wipeForSignOut }));
 
 describe("browser SSO sign-in", () => {
-  beforeEach(() => { startHostedSignIn.mockReset().mockResolvedValue(undefined); });
+  beforeEach(() => { startHostedSignIn.mockReset().mockResolvedValue(undefined); wipeForSignOut.mockReset().mockResolvedValue(undefined); });
   function setupSSO({ hosted = false, domainRouting = true, method = "sso", manualSSO = false } = {}) {
     const replace = vi.fn();
     vi.stubGlobal("location", { ...window.location, replace });
@@ -382,6 +383,25 @@ describe("browser SSO sign-in", () => {
     await userEvent.click(action);
     await waitFor(() => expect(startHostedSignIn).toHaveBeenCalledWith("/scheduled", "https://identity.example.test"));
     expect(fetchStub.mock.calls.some(([path]) => path === "/api/auth/oidc/login")).toBe(false);
+  });
+
+  it.each([true, false])("says that the account has no mailbox and offers to sign out (hosted %s)", async (hosted) => {
+    const { replace, fetchStub } = setupSSO({ hosted });
+    const assign = vi.fn();
+    vi.stubGlobal("location", { ...window.location, replace, assign });
+    renderLoginPage("/login?ssoError=no_mailbox&returnTo=%2Fread");
+    expect((await screen.findByRole("alert")).textContent).toBe("This account has no mailbox yet");
+    expect(screen.getByText(/Your administrator can add one/)).toBeTruthy();
+    expect(screen.queryByText("Single sign-on did not complete")).toBeNull();
+    // Another try would only come back here. A self-hosted server also has passwords to go back to.
+    expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(hosted ? ["Sign out"] : ["Sign out", "Back to sign-in"]);
+    await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(assign).toHaveBeenCalledWith("https://identity.example.test/oauth/logout"));
+    expect(wipeForSignOut).toHaveBeenCalledOnce();
+    // Nothing starts a sign-in by itself: that would come straight back here.
+    expect(startHostedSignIn).not.toHaveBeenCalled();
+    expect(replace).not.toHaveBeenCalled();
+    expect(fetchStub.mock.calls.map(([path]) => path)).toEqual(["/api/auth/sso-config?browser=1"]);
   });
 
   it("continues with SSO and sends the selected email as the hint", async () => {
