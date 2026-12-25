@@ -486,7 +486,8 @@ Before you start, have ready:
   ([configuration](CONFIGURATION.md)).
 - **The published DNS record of at least one mail domain.** The release checks it afresh, on a
   hosted server too.
-- **The ID of this server's connection:** at KyIdentity, `GET /api/admin/systems` lists them.
+- **The ID of this server's connection:** at KyIdentity, Administration › Suite sync › ⋯ at this
+  server's connection › **Sign for a recovery** shows it. Compare the server's address beside it.
 - **The fingerprint of the pairing secret:** the SHA-256, in hexadecimal, of the secret as text.
   Run this in KyPost's own environment. It prints the fingerprint, not the secret:
 
@@ -504,10 +505,17 @@ Before you start, have ready:
   With 1,050 people, so two parts, that is three or four at KyPost and three at KyIdentity.
   The resync needs an administrator's session at KyIdentity, but no confirmation.
 
+On a hosted cell, the status asks for an "active local-password administrator" under `P6` and in
+`nextSteps`. That is only for self-hosted servers; your staff administrator is right.
+
 `GET /api/admin/native-recovery/status` shows at any time where the run stands
 ([what it says](#reading-release-status)). "The status" below means this answer. It reads every
 mailbox, which takes about a minute with thousands of people: ask only every few minutes, and let
 the proxy in front of KyPost wait two minutes for it.
+
+**KyPost's steps have no page.** Make the calls in the browser's console, with the
+[ready functions](#the-calls-in-the-browser) `step`, `look` and `file`; they also take care of the
+confirmations. The examples below use them.
 
 **KyIdentity's signed answers.** Steps 3 and 6 need them. At KyIdentity, a global administrator opens
 Suite sync › ⋯ at this server's connection › **Sign for a recovery**, pastes one request, checks
@@ -523,19 +531,22 @@ people, is refused by KyIdentity until the connection works again.
 1. **Challenge.** `POST /api/admin/native-recovery/challenge` with `{systemId, keyFingerprint}`,
    self-hosted also `authSecret`: the ID of the connection and the fingerprint from above.
    Needs a confirmation. The answer has `run`: the `nonce`, `expiresAt`, and in `requests` one ready request for each part.
-2. **Resync.** At KyIdentity, `POST /api/admin/systems/{id}/resync` with `{"nonce":"…"}`, the nonce
-   of the run. Without it the release is refused: nobody would hear of a person who joined after
-   the backup. The "Resync directory" button there sends no nonce, so it doesn't count. In the
-   browser console of a tab that is signed in to KyIdentity:
 
    ```js
-   const { csrfToken } = await (await fetch('/api/auth/csrf')).json();
-   (await fetch('/api/admin/systems/ID/resync', { method: 'POST', body: JSON.stringify({ nonce: 'NONCE' }),
-     headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken } })).status; // 200 when it is queued
+   run = (await step('challenge', { systemId: 'ID', keyFingerprint: 'FINGERPRINT' })).answer.run
    ```
-3. **Parts.** Get each entry of `requests` signed, one at a time, and send the answer to
+2. **Resync.** Paste the first request into KyIdentity's dialog, as in step 3, and press **Start the
+   resync of this run** before you sign. Without it the release is refused: nobody would hear of a
+   person who joined after the backup. "Resync directory" in the menu there doesn't count,
+   because it doesn't name the run. Once for each run is enough.
+3. **Parts.** Get each entry of `requests` signed, one at a time, and send the saved file as it is to
    `POST /api/admin/native-recovery/part`, in any order. This asks for no confirmation, but for
    the administrator's session. `run.missingParts` in the status names what is still missing.
+
+   ```js
+   copy(JSON.stringify(run.requests[0]))  // then [1], and so on: paste it into the dialog, sign, save as file
+   await step('part', await file())       // choose the saved file
+   ```
 4. **People without a record.** `run.withoutRecord` lists people KyIdentity has no record of. A new
    person's first update can take a minute, so look again first. Give whoever should have Mail
    the app in KyIdentity. Confirm the others with
@@ -543,12 +554,24 @@ people, is refused by KyIdentity until the connection works again.
    naming exactly the people listed. Needs a confirmation. They are paused, not ended: they can't
    sign in, their mail waits at the sender, nothing is deleted, and the next update that gives them the app opens them again. To end
    somebody's access for good, remove them in KyIdentity.
+
+   ```js
+   (await look()).run                                               // withoutRecord, missingParts, repaired …
+   await step('confirm', { nonce: run.nonce, people: ['ID', 'ID'] })  // only if somebody is listed
+   ```
 5. **Repair.** `POST /api/admin/native-recovery/repair` with `{}`, self-hosted `{authSecret}`, needs a
    confirmation, answers `202` and goes on by itself, also after a restart of KyPost.
    `run.repaired` of `run.people` shows how far it is, and
    `run.failed` says why somebody could not be repaired; they are tried again every minute.
    The repair ends every session from before it, on a hosted cell yours too: a
-   `401` in the middle means that your own account was just done. Sign in again; the run goes on.
+   `401` in the middle means that your own account was just done. Reload the page to sign in again; the run goes on.
+   Then paste the functions again and set the nonce again: it is "Recovery run" in KyIdentity's dialog, and in
+   the saved file the `eventId` up to the point.
+
+   ```js
+   await step('repair', {})
+   run = { nonce: 'NONCE' }  // after signing in again
+   ```
 6. **Release.** When `run.repairedAt` is set, get KyIdentity's statement the same way, for the
    request `{"version":2,"nonce":"…"}`. It is valid for 5 minutes, and your confirmation at KyPost
    falls into them, so have the second factor at hand first. Then send it: `POST /api/admin/native-recovery/release` with
@@ -562,6 +585,11 @@ people, is refused by KyIdentity until the connection works again.
    the server is still held, send the release again. A mailbox or account store it can't
    read is named in the refusal and never left out: read the cause in the log and repair that store,
    or restore again.
+
+   ```js
+   copy(JSON.stringify({ version: 2, nonce: run.nonce }))   // into the dialog, sign, save as file
+   await step('release', { statement: await file() })       // the file goes inside "statement"
+   ```
 7. **Start normally.** The server is released, but not finished. Stop KyPost, remove
    `KYPOST_NATIVE_RESTORE_RELEASE`, run `kypost-server accept-replica-config` once and start again
    ([the whole order](OPERATIONS.md#after-restoring-a-hosted-database)). Receiving starts only now.
@@ -598,12 +626,52 @@ console; the session belongs to that browser. Every `POST` carries the header `X
 1. Send the request. The first answer is `403` with `"error":"sso_step_up_required"` and a `challenge`.
 2. `POST /api/auth/oidc/step-up` with `{"challenge":"…"}`, and open the `authorizeUrl` of the answer in
    the same browser. Sign in at KyIdentity again, with your second factor: a password alone isn't
-   enough. The page then says "Identity confirmed".
+   enough. The page then says "Identity confirmed"; a tab that a script opened closes by itself.
 3. Within a minute, send exactly the same request again, byte for byte, with the header `X-Kypost-Step-Up` and the
    `challenge` in it.
 
 You have 5 minutes for all three. A confirmation counts for that one request, once: to send it
 again, or with another statement, start at 1. `401` means that your session has ended: sign in, then start at 1.
+
+#### The calls in the browser
+
+Open the console of a tab that is signed in to KyPost as the administrator, and paste this. It
+sends nothing by itself. Reloading the page forgets it.
+
+```js
+post = async (url, body, more = {}) => {
+  const { csrfToken } = await (await fetch('/api/auth/csrf')).json();
+  const r = await fetch(url, { method: 'POST', body, headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken, ...more } });
+  const text = await r.text();
+  try { return { status: r.status, answer: JSON.parse(text) }; } catch { return { status: r.status, answer: text }; }
+};
+step = async (name, fields) => {
+  const url = '/api/admin/native-recovery/' + name, body = JSON.stringify(fields), first = await post(url, body);
+  if (first.answer.error !== 'sso_step_up_required') return first;
+  const { challenge } = first.answer, start = await post('/api/auth/oidc/step-up', JSON.stringify({ challenge }));
+  if (!start.answer.authorizeUrl) return start;
+  if (!window.open(start.answer.authorizeUrl)) return 'The browser blocked the new tab. Allow it for this address and send the step again.';
+  alert('Confirm in the new tab. Press OK here when it has closed or says "Identity confirmed".');
+  return post(url, body, { 'X-Kypost-Step-Up': challenge });
+};
+look = async () => (await fetch('/api/admin/native-recovery/status')).json();
+file = () => new Promise((done) => {
+  const i = document.createElement('input');
+  i.type = 'file';
+  i.onchange = async () => done(JSON.parse(await i.files[0].text()));
+  i.click();
+});
+```
+
+- Each `step` answers `{status, answer}`. `200` is done, `202` goes on in the background, `409`
+  gives the reasons, `401` means sign in again.
+- `look()` answers [the status](#reading-release-status).
+- After signing in, KyPost may show "Set up email encryption". Leave it: the console works there too.
+- Self-hosted, add `authSecret` to the fields: `step('repair', { authSecret: '…' })`. The console
+  keeps what you type, so clear it afterwards.
+- For a server that uses [the steps for up to 256 people](#releasing-the-hold): sign
+  `{"nonce":"…","subjects":["…"]}` from the challenge, and send
+  `step('evidence', { ...await file(), authSecret: '…' })`.
 
 #### Signing in again
 
