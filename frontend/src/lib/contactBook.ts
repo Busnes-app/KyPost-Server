@@ -1,6 +1,6 @@
 import { mailAddress } from "./mailAddress";
 import type { Group } from "../api/groups";
-import { openEnvelope, sealEnvelope, type CachedKek } from "../ky-ui/keyring.js";
+import { KeyringError, openEnvelope, sealEnvelope, type CachedKek } from "../ky-ui/keyring.js";
 import { apiURL, getJSON, HttpError, putJSON, postJSON } from "../api/client";
 import type { Contact, ContactInput } from "../api/contacts";
 import type { KeyringScope } from "./hostedKeyring";
@@ -8,7 +8,8 @@ import { isUnlocked, requireUnlockedKeyMaterial } from "./keyVault";
 import { parseKeyring } from "./pgpKeyring";
 import { pgpEngine, type KeyInfo } from "./pgpEngine";
 
-type Session = { scope: KeyringScope; load: () => Promise<CachedKek | null> };
+/** keys: every key to try, where there may be more than the one load answers (an export-only page). */
+type Session = { scope: KeyringScope; load: () => Promise<CachedKek | null>; keys?: () => Promise<CachedKek[]> };
 let session: Session | undefined;
 export function setContactSession(next?: Session) {
   session = next;
@@ -50,8 +51,11 @@ async function indexFor(rows: Contact[], record: CachedKek, scope: KeyringScope)
 }
 
 const photoTypes = ["image/jpeg", "image/png", "image/gif", "image/webp"];
-async function photoKey(active: Session) {
-  const record = await active.load();
+/** The photo itself can't be opened, now or later. */
+class DamagedPhoto extends Error {}
+
+async function photoKey(active: Session, known?: CachedKek) {
+  const record = known ?? await active.load();
   if (!record || session !== active) throw new Error("Unlock contacts to open photos.");
   const { orgId, userId } = active.scope;
   return { key: record.kek, context: { app: "kypost", orgId, userId, purpose: "contacts/photo/1", keyVersion: record.key_version } };
@@ -74,15 +78,17 @@ async function stagePhoto(file: Blob, migrationIndex?: number) {
   if (saved.ref !== ref || active !== session) throw new Error("Contact photo was not saved.");
   return ref;
 }
-export async function openPhoto(ref: string) {
+export async function openPhoto(ref: string, known?: CachedKek) {
   const active = session;
-  if (!active || !/^[a-f0-9]{64}\.enc$/.test(ref)) throw new Error("Invalid contact photo.");
-  const { key, context } = await photoKey(active);
+  if (!active) throw new Error("Contact session changed.");
+  if (!/^[a-f0-9]{64}\.enc$/.test(ref)) throw new DamagedPhoto("Invalid contact photo.");
+  const { key, context } = await photoKey(active, known);
   const result = await getJSON<{envelope: string}>(path + "/photos/" + ref);
   const bytes = decode(result.envelope);
-  if (await photoRef(bytes) !== ref) throw new Error("Photo changed.");
+  if (await photoRef(bytes) !== ref) throw new DamagedPhoto("Photo changed.");
   const data = await openEnvelope(key, context, bytes);
-  if (session !== active || !photoTypes[data[0]]) throw new Error("Cannot open photo.");
+  if (session !== active) throw new Error("Contact session changed.");
+  if (!photoTypes[data[0]]) throw new DamagedPhoto("Cannot open photo.");
   return "data:" + photoTypes[data[0]] + ";base64," + encode(data.subarray(1));
 }
 
@@ -165,12 +171,13 @@ const bookContext = ({ orgId, userId }: KeyringScope, record: CachedKek, revisio
 const openBook = async (scope: KeyringScope, record: CachedKek, book: Book, revision: number) => new TextDecoder("utf-8", { fatal: true }).decode(
   await openEnvelope(record.kek, bookContext(scope, record, revision), decode(book.envelope)));
 
-/** The address book of an export-only session. `photo` answers "" for one that can't be had. */
+/** The address book of an export-only session. `photo` answers "" for one that is lost or damaged. */
 export type ReadOnlyBook = { rows: Contact[]; groups: Group[]; photo: (row: Contact) => Promise<string> };
 
 /**
  * Reads the address book and writes nothing: unlike withBook it leaves one from before the
- * encryption as it is, which needs no key. Null: the book is encrypted and no key is here.
+ * encryption as it is, which needs no key. Null: the book is encrypted and no key is here. A
+ * KeyringError: no key here opens it.
  */
 export async function readBookOnly(): Promise<ReadOnlyBook | null> {
   const active = session;
@@ -179,30 +186,44 @@ export async function readBookOnly(): Promise<ReadOnlyBook | null> {
   let book: { rows: Contact[]; groups: Group[] } = { rows: snap.legacy ?? [], groups: snap.groups ?? [] };
   let load = plainPhoto;
   if (snap.book) {
-    const record = await active.load();
-    if (!record) return null;
-    book = JSON.parse(await openBook(active.scope, record, snap.book, snap.revision));
-    load = row => openPhoto(row.photoRef!);
+    const keys = active.keys ? await active.keys() : [await active.load()].filter(k => k !== null);
+    if (!keys.length) return null;
+    let failure: unknown;
+    let text = "";
+    for (const record of keys) {
+      try {
+        text = await openBook(active.scope, record, snap.book, snap.revision);
+        load = row => openPhoto(row.photoRef!, record);
+        break;
+      } catch (e) {
+        failure ??= e;
+      }
+    }
+    if (!text) throw failure;
+    book = JSON.parse(text);
   }
+  if (!Array.isArray(book.rows) || !Array.isArray(book.groups) || !book.rows.every(row => row && typeof row === "object")) throw new Error("Your address book is damaged and can't be read.");
   const photo = async (row: Contact) => {
     try {
       return await load(row);
     } catch (e) {
-      // Lost or damaged: the rest must still come out. Anything else can be tried again.
-      if (e instanceof HttpError ? e.status !== 404 : e instanceof TypeError) throw e;
-      return "";
+      // Lost or damaged: the rest must still come out. Anything else, a lost sign-in above all,
+      // ends the download, or the file would look complete.
+      if (e instanceof DamagedPhoto || e instanceof HttpError && e.status === 404 || e instanceof KeyringError && e.code === "decrypt_failed") return "";
+      throw e;
     }
   };
-  const known = new Set(book.groups.map(g => g.id));
+  const groups = book.groups.filter(g => g?.name);
+  const known = new Set(groups.map(g => g.id));
   const rows = book.rows.map(row => ({ ...row, groupIDs: row.groupIDs?.filter(id => known.has(id)) }));
-  return { rows, groups: book.groups, photo };
+  return { rows, groups, photo };
 }
 
 async function plainPhoto(row: Contact) {
   const res = await fetch(apiURL("/api/contacts/" + encodeURIComponent(row.uid) + "/photo"), { redirect: "error", cache: "no-store" });
   if (!res.ok) throw new HttpError("Cannot read a contact photo.", res.status, null);
   const type = res.headers.get("Content-Type") ?? "";
-  if (!photoTypes.includes(type)) throw new Error("Not a contact photo.");
+  if (!photoTypes.includes(type)) throw new DamagedPhoto("Not a contact photo.");
   return "data:" + type + ";base64," + encode(new Uint8Array(await res.arrayBuffer()));
 }
 

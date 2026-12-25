@@ -797,7 +797,9 @@ sees no key and no plain text, and stores nothing.
   which ends with the run (`DELETE /api/export/{token}`), with the session, or
   after one hour, even within a part, whichever comes first. An export-only session also
   gets `wrappedKey`, the account's sealed key as `/api/pgp/bootstrap` would give
-  it, since it reaches no other key route.
+  it, since it reaches no other key route. The page opens it with the key KyIdentity
+  handed over at that sign-in, which stays in the page's memory and is never stored,
+  or with one the browser had before.
 - `GET /api/export/{token}/messages?after=&limit=` sends the messages with an ID
   above `after`, in the order of their IDs. A first line `{"left":{folder: count}}`
   counts them. Then comes for each a JSON line `{id, folder, sender, at, size}` and exactly `size` raw bytes. It ends with the mailbox (or

@@ -119,8 +119,8 @@ export async function openWrapped(scope: KeyringScope, kek: CachedKek, wrapped: 
   return new TextDecoder().decode(await openEnvelope(kek.kek, wrapContext(scope, kek, purpose), fromB64(wrapped.slice(KEYRING_PREFIX.length))));
 }
 
-/** Claims the binding the callback left, then opens `#kh=`. Null on 404 so the caller wipes. */
-async function claimAndOpen(scope: KeyringScope, redirectUri: string): Promise<CachedKek> {
+/** Claims the binding the callback left, then opens `#kh=`. Null on 404 so the caller wipes. keep: store the key in this browser. */
+async function claimAndOpen(scope: KeyringScope, redirectUri: string, keep = true): Promise<CachedKek> {
   // Load the engine before claiming anything: one that cannot load fails here,
   // with the binding, the fragment and the seed all still unused, instead of
   // inside the open as a decrypt failure that spends them.
@@ -136,7 +136,9 @@ async function claimAndOpen(scope: KeyringScope, redirectUri: string): Promise<C
   const frag = fragment;
   fragment = null;
   try {
-    return await consumeHandoff({ fragment: frag, binding, expected: { issuer: scope.issuer, clientId: scope.clientId, redirectUri }, adapter, store: getStore() });
+    return await consumeHandoff({ fragment: frag, binding, expected: { issuer: scope.issuer, clientId: scope.clientId, redirectUri }, adapter, persistKek: keep,
+      // Not keeping it would also delete a key this browser had before; that one stays.
+      store: keep ? getStore() : { ...getStore(), getKek: async () => undefined } });
   } finally {
     // A seed whose binding never arrived is dead either way.
     if (!binding) await wipeSeedByScan();
@@ -209,31 +211,66 @@ export async function bringUpHostedKeyring(scope: KeyringScope): Promise<void> {
   }
 }
 
+// The key an export-only sign-in handed over. Only in this page's memory: such a sign-in may be
+// on a borrowed computer, and nobody signs out of a closed tab.
+let exportKey: CachedKek | null = null;
+let exportKeyDrops = 0;
+
+/** Forgets that key: at a sign-out, once access has ended, and when the page goes away. */
+export function dropExportKey(): void {
+  exportKeyDrops++;
+  exportKey = null;
+}
+
+/** Whether this page has the account's present key, so that another sign-in would bring no other. */
+export const hasPresentExportKey = () => exportKey !== null;
+
+/** What an export-only page can open with: the key handed over, then one kept from before. */
+async function exportKeys(scope: KeyringScope): Promise<CachedKek[]> {
+  const kept = await loadCachedKek(getStore(), scopeList(scope)).catch(() => null);
+  return [exportKey, kept].filter(k => k !== null);
+}
+
 /**
  * An export-only session's key: the one its sign-in handed over, or one kept from before. Unlike
- * bringUpHostedKeyring it sets nothing up and writes nothing to the server. False: no key here.
+ * bringUpHostedKeyring it sets nothing up, stores no key and writes nothing to the server. False:
+ * no key here.
  */
 export async function bringUpExportKey(scope: KeyringScope): Promise<boolean> {
-  setContactSession({ scope, load: () => loadCachedKek(getStore(), scopeList(scope)) });
+  const drops = exportKeyDrops;
+  // A page kept for the back button keeps its memory too.
+  globalThis.addEventListener?.("pagehide", dropExportKey);
+  setContactSession({ scope, load: async () => (await exportKeys(scope))[0] ?? null, keys: () => exportKeys(scope) });
   if (fragment || sessionStorage.getItem(PENDING)) {
     sessionStorage.removeItem(PENDING);
     try {
-      await claimAndOpen(scope, `${location.origin}/api/auth/oidc/callback`);
+      const key = await claimAndOpen(scope, `${location.origin}/api/auth/oidc/callback`, false);
+      if (drops === exportKeyDrops) exportKey = key;
     } catch { /* a key from before still works */ }
   }
-  return !!(await loadCachedKek(getStore(), scopeList(scope)).catch(() => null));
+  return (await exportKeys(scope)).length > 0;
 }
 
-/** The keys an export-only session opens mail with, from the sealed copy the export gave it. Null: this browser can't open it. */
+/** Why startHostedSignIn could not start, in words the person can act on. */
+export function signInFailure(e: unknown): string {
+  if (e instanceof PgpEngineLoadError) return e.message;
+  if (e instanceof DOMException || e instanceof KeyringError && e.code === "storage_unavailable") return "Could not start unlocking. Allow site storage for this page, then try again.";
+  return "Could not start unlocking. Check your connection, then try again.";
+}
+
+/** The keys an export-only session opens mail with, from the sealed copy the export gave it. Null: no key here opens it. */
 export async function openExportRing(scope: KeyringScope, wrapped: string): Promise<string[] | null> {
-  const record = await loadCachedKek(getStore(), scopeList(scope)).catch(() => null);
-  if (!record) return null;
-  try {
-    return (await parseKeyring(await openWrapped(scope, record, wrapped))).keys.map(k => k.armored);
-  } catch (e) {
-    if (e instanceof KeyringError) return null;
-    throw e;
+  for (const record of await exportKeys(scope)) {
+    let ring: string;
+    try {
+      ring = await openWrapped(scope, record, wrapped);
+    } catch (e) {
+      if (e instanceof KeyringError) continue;
+      throw e;
+    }
+    return (await parseKeyring(ring)).keys.map(k => k.armored);
   }
+  return null;
 }
 
 async function restartOnce(scope: KeyringScope, message: string): Promise<void> {
@@ -329,6 +366,7 @@ export async function forgetHostedKeyring(): Promise<void> {
 
 async function dropHostedKeyring(): Promise<void> {
   setContactSession();
+  dropExportKey();
   fragment = null;
   sessionStorage.removeItem(PENDING);
   sessionStorage.removeItem(RESTARTED);

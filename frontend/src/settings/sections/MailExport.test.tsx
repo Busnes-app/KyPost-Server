@@ -8,7 +8,7 @@ import { bindSessionUser } from "../../api/client";
 import { MailExport } from "./MailExport";
 import { loadProgress, storeProgress } from "../../lib/exportProgress";
 import { wipeForSignOut } from "../../lib/hostedKeyring";
-import { reloadPage } from "../../lib/reloadHold";
+import { holdReload, reloadPage } from "../../lib/reloadHold";
 import { STOP_AND_SAVE, type RunOptions, type Stop } from "../../lib/readableExport";
 
 vi.mock("../../api/auth", async (original) => ({
@@ -16,13 +16,14 @@ vi.mock("../../api/auth", async (original) => ({
   deriveCredential: vi.fn(),
 }));
 vi.mock("../../api/stepup", () => ({ withSSOStepUp: vi.fn() }));
-const { runReadableExport, opener, loadPGPSession, ringKeys, openExportRing, startHostedSignIn } = vi.hoisted(() => ({
+const { runReadableExport, opener, loadPGPSession, ringKeys, openExportRing, startHostedSignIn, hasPresentExportKey, dropExportKey } = vi.hoisted(() => ({
+  hasPresentExportKey: vi.fn(() => false), dropExportKey: vi.fn(),
   runReadableExport: vi.fn(), opener: vi.fn(), loadPGPSession: vi.fn(), ringKeys: vi.fn(), openExportRing: vi.fn(), startHostedSignIn: vi.fn(),
 }));
 vi.mock("../../lib/readableExport", async (original) => ({ ...await original<object>(), runReadableExport, opener, FILE_BYTES: () => 99 }));
 vi.mock("../../lib/pgpSession", async (original) => ({ ...await original<object>(), loadPGPSession }));
 vi.mock("../../lib/pgpClient", async (original) => ({ ...await original<object>(), ringKeys }));
-vi.mock("../../lib/hostedKeyring", async (original) => ({ ...await original<object>(), openExportRing, startHostedSignIn }));
+vi.mock("../../lib/hostedKeyring", async (original) => ({ ...await original<object>(), openExportRing, startHostedSignIn, hasPresentExportKey, dropExportKey }));
 vi.mock("../../components/PgpUnlockDialog", () => ({ PgpUnlockDialog: ({ onUnlocked }: { onUnlocked: () => void }) => <button onClick={onUnlocked}>Unlock key</button> }));
 
 const token = "a".repeat(64);
@@ -278,6 +279,30 @@ it("opens mail in an export-only session with the sealed key the export hands ov
   await press("Export mail");
   await waitFor(() => expect(runReadableExport).toHaveBeenCalledTimes(2));
   expect(opener).not.toHaveBeenCalled();
+});
+
+it("says that the account's present key is another one, and drops the key once access has ended", async () => {
+  const only = { ...sso, exportOnly: true, keyring: { issuer: "https://id.example.test", orgId: "o", userId: "s", clientId: "c" } };
+  exportAnswer = readable;
+  hasPresentExportKey.mockReturnValue(true);
+  openExportRing.mockResolvedValueOnce(null).mockResolvedValue(["k"]);
+  view(only);
+  await press("Export mail");
+  expect(await screen.findByText(/present key doesn't open your mail.*unlocking again won't help/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /^Unlock with/ })).toBeNull();
+  // The parts are read past the API client, so the page has to hear it from here.
+  runReadableExport.mockImplementation(async ({ get }: { get: (path: string) => Promise<Response> }) => { await get(`/api/export/${token}/1`); return { why: "ended" }; });
+  const asked = vi.fn(), release = holdReload(asked), real = fetch;
+  dropExportKey.mockClear();
+  for (const [status, ended, dropped] of [[410, 0, 0], [401, 1, 0], [403, 1, 1]] as const) {
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => url.endsWith("/1") ? new Response("", { status }) : real(url, init)));
+    await press("Export mail");
+    await waitFor(() => expect(asked).toHaveBeenCalledTimes(ended));
+    await waitFor(() => expect(dropExportKey).toHaveBeenCalledTimes(dropped));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Stop and save" })).toBeNull());
+  }
+  vi.stubGlobal("location", { ...window.location, reload: vi.fn() });
+  release();
 });
 
 it("goes on after the last saved file, in the mailbox and folder of the earlier copy", async () => {

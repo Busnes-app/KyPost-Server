@@ -309,8 +309,12 @@ func (s *Server) bookPhoto(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		body, err := vol.OpenDocument(s.userContactPhotoPath(ac.UserID, ref)).Read()
-		if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
 			http.NotFound(w, r)
+			return
+		}
+		if err != nil { // the photo may be there: an export must not leave it out as lost
+			http.Error(w, "contact photo unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string][]byte{"envelope": body})

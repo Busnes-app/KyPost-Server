@@ -104,11 +104,11 @@ func (s *Server) handleSSOBackchannelLogout(w http.ResponseWriter, r *http.Reque
 	event := sso.NewLogoutEvent(settings.ClientID, claims, retain)
 	switch reason := sso.LogoutReason(token); {
 	case reason == sso.LogoutOrgNotActive:
+		exports := event
+		exports.ExportOnly, exports.SignInAgain = true, true
 		if s.multiTenant() {
 			// The export-only sign-ins it names end whatever the organisation's status says here.
 			// Its own record, so that it can still be applied in full.
-			exports := event
-			exports.ExportOnly, exports.SignInAgain = true, true
 			if _, _, err := s.applyLogout(r.Context(), exports, claims.JWTID+" export-only", logoutOrg); err != nil {
 				s.logger.Error("SSO logout for a stopped organisation: its export-only sign-ins could not be ended; KyIdentity sends it again", "error", err.Error())
 				writeUnavailable(w)
@@ -116,9 +116,17 @@ func (s *Server) handleSSOBackchannelLogout(w http.ResponseWriter, r *http.Reque
 			}
 		}
 		keep, err := s.orgStoppedOrPaused(r.Context(), claims, logoutOrg)
+		// Once answered with "kept", the same token ends nothing later either, when the
+		// organisation is active again. One that got no such answer still can.
+		kept := claims.JWTID + " kept"
+		if err == nil && keep {
+			_, err = s.ssoLifecycle.RecordLogoutEvent(exports, kept)
+		} else if err == nil {
+			keep, err = s.ssoLifecycle.LogoutRecorded(event.Issuer, event.ClientID, kept)
+		}
 		if err != nil {
 			// The error can quote an org ID; the line names none.
-			s.logger.Error("SSO logout for a stopped organisation or app not applied; KyIdentity sends it again", "error", "the organisation's or the person's status could not be read")
+			s.logger.Error("SSO logout for a stopped organisation or app not applied; KyIdentity sends it again", "error", "the organisation's or the person's status could not be read, or the answer not be recorded")
 			writeUnavailable(w)
 			return
 		}

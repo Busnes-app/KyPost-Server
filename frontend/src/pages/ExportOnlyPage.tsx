@@ -4,7 +4,8 @@ import { requestSignOut } from "../app/signOut";
 import { SignOutPending, type SignOutScreen } from "../components/SignOutPending";
 import { SessionMovedNotice } from "../components/SessionMovedNotice";
 import { clearDraftSnapshot } from "../app/draftAutosave";
-import { bringUpExportKey, wipeForSignOut } from "../lib/hostedKeyring";
+import { bringUpExportKey, dropExportKey, wipeForSignOut } from "../lib/hostedKeyring";
+import { holdReload } from "../lib/reloadHold";
 import { AppMark } from "./read/icons";
 import { APP_NAME } from "../brand";
 import { LegalFooter } from "../components/LegalFooter";
@@ -17,6 +18,7 @@ import { MailExport } from "../settings/sections/MailExport";
  */
 export function ExportOnlyPage({ auth }: { auth: AuthState }) {
   const [screen, setScreen] = useState<SignOutScreen | "">("");
+  const [ended, setEnded] = useState(false);
   const [ready, setReady] = useState(!auth.keyring);
   useEffect(() => {
     let live = true;
@@ -25,6 +27,9 @@ export function ExportOnlyPage({ auth }: { auth: AuthState }) {
     // One key per page load: the scope is the session's.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  // A request that finds the session gone reloads the app elsewhere. Here that would take away
+  // what the page says about the download it stopped.
+  useEffect(() => holdReload(() => { dropExportKey(); setEnded(true); }), []);
   // Signed out only once the server confirms it (app/signOut.ts). The export
   // closes at once: in an outage the answer can take a while.
   async function signOut() {
@@ -62,6 +67,10 @@ export function ExportOnlyPage({ auth }: { auth: AuthState }) {
             <h2>Download your data</h2>
             <p>Your organisation is not active, so nothing else in {APP_NAME} is available. If it is being deleted, download a copy of your mail and contacts now: when the deletion completes, it cannot be recovered.</p>
           </div>
+          {ended && <div role="alert">
+            <p className="notice notice-error">Your access has ended, so this page can't read anything more.</p>
+            <button type="button" className="button secondary" onClick={() => window.location.reload()}>Sign in again</button>
+          </div>}
           {/* MailExport reads the session as signed in; the server admits only the export. */}
           <AuthContext.Provider value={{ ...auth, authenticated: true }}>
             <MailExport ready={ready} />

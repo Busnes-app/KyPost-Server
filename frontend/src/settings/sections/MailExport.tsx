@@ -2,18 +2,18 @@ import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 import { useAuth } from "../../auth";
 import { credentialFields, deriveCredential } from "../../api/auth";
-import { apiURL, deleteJSON, getJSON, getStream, postJSON, toErrorMessage } from "../../api/client";
+import { apiURL, deleteJSON, getJSON, getStream, HttpError, postJSON, toErrorMessage } from "../../api/client";
 import { withSSOStepUp } from "../../api/stepup";
 import { ACCOUNT_NAME, APP_NAME } from "../../brand";
 import { PgpUnlockDialog } from "../../components/PgpUnlockDialog";
-import { EXPORT_PAGE, openExportRing, startHostedSignIn } from "../../lib/hostedKeyring";
+import { dropExportKey, EXPORT_PAGE, hasPresentExportKey, openExportRing, signInFailure, startHostedSignIn } from "../../lib/hostedKeyring";
 import { ringKeys } from "../../lib/pgpClient";
 import { loadPGPSession } from "../../lib/pgpSession";
 import { loadProgress, onSignOutElsewhere, storeProgress, type Progress } from "../../lib/exportProgress";
 import { exportSigners } from "../../lib/exportSigners";
 import { FILE_BYTES, opener, runReadableExport, STOP_AND_SAVE, WHY, type KeptMessage } from "../../lib/readableExport";
 import type { Kept } from "../../lib/readableMail";
-import { holdReload } from "../../lib/reloadHold";
+import { holdReload, reloadPage } from "../../lib/reloadHold";
 
 type Mailbox = { id: string; kind?: string; addresses: { address: string }[] };
 type Format = "readable" | "mbox" | "eml-zip";
@@ -56,7 +56,7 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
   const [earlier, setEarlier] = useState<Progress | null>(null);
   const [run, setRun] = useState<Run | null>(null);
   const [kept, setKept] = useState<KeptMessage[]>([]);
-  const [locked, setLocked] = useState(false);
+  const [locked, setLocked] = useState<"" | "no-key" | "other-key">("");
   // What to do once the key is unlocked, and the dialog that asks for it.
   const [unlock, setUnlock] = useState<(() => void) | null>(null);
   const running = useRef<AbortController | null>(null);
@@ -121,7 +121,7 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
   }
 
   async function startReadable(from: Progress | null) {
-    setBusy(true); setError(""); setNotice(""); setLocked(false);
+    setBusy(true); setError(""); setNotice(""); setLocked("");
     try {
       let keys = auth.exportOnly ? null : await mailKeys();
       if (keys === undefined) {
@@ -137,14 +137,23 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
       if (!exportURL.test(answer.url) || !Number.isSafeInteger(answer.messages)) throw new Error("The server answered with an unexpected download link.");
       if (auth.exportOnly && answer.wrappedKey) {
         keys = auth.keyring ? await openExportRing(auth.keyring, answer.wrappedKey) : null;
-        if (!keys) return setLocked(true);
+        if (!keys) return setLocked(hasPresentExportKey() ? "other-key" : "no-key");
       }
       await read(answer.url, answer.messages, at, keys);
     } catch (e: unknown) {
+      if (auth.exportOnly && e instanceof HttpError && (e.body as { code?: unknown } | null)?.code === "org_not_active") dropExportKey();
       setError(toErrorMessage(e, "Export failed."));
     } finally {
       setBusy(false);
     }
+  }
+
+  /** The export's answers go past the API client's 401, so an export-only page hears here that access ended. */
+  async function getPart(path: string, signal?: AbortSignal) {
+    const answer = await getStream(path, signal);
+    if (auth.exportOnly && answer.status === 401) reloadPage();
+    if (auth.exportOnly && answer.status === 403) dropExportKey();
+    return answer;
   }
 
   async function read(url: string, total: number, from: Progress, keys: string[] | null) {
@@ -163,7 +172,7 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
     let shown = 0;
     try {
       const result = await runReadableExport({
-        url, from, open: keys && opener(keys, exportSigners(keys, mine, auth.exportOnly === true)), fileBytes: FILE_BYTES(), get: getStream, save: saveFile, signal: control.signal,
+        url, from, open: keys && opener(keys, exportSigners(keys, mine, auth.exportOnly === true)), fileBytes: FILE_BYTES(), get: getPart, save: saveFile, signal: control.signal,
         saved: p => {
           storeProgress(userId, from.mailbox, p);
           now = { ...now, files: p.files, kept: p.kept };
@@ -201,8 +210,8 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
   async function signInForKey() {
     try {
       if (auth.keyring) await startHostedSignIn(EXPORT_PAGE, auth.keyring.issuer);
-    } catch {
-      setError("Could not start unlocking. Allow site storage for this page, then try again.");
+    } catch (e: unknown) {
+      setError(signInFailure(e));
     }
   }
 
@@ -240,7 +249,8 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
         ? "A readable copy is not encrypted. It is saved to your browser's downloads, and anyone who opens it there can read your mail. Store it somewhere safe and delete copies you no longer need."
         : "The file holds your private mail. Store it somewhere safe and delete copies you no longer need."}</p>
       {run && <ReadableRun run={run} kept={kept} onStop={() => running.current?.abort(STOP_AND_SAVE)} onSaveAgain={lastFile.current ? () => saveFile(lastFile.current!.file, lastFile.current!.name) : undefined} />}
-      {locked && <>
+      {locked === "other-key" && <p role="status">Your {ACCOUNT_NAME} account's present key doesn't open your mail. It was probably encrypted with an earlier key, so unlocking again won't help. A browser in which you used {APP_NAME} before may still have that key, so try this page there. A copy exactly as stored needs no key.</p>}
+      {locked === "no-key" && <>
         <p role="status">Your mail is encrypted, and this browser doesn't have the key that opens it. Unlock it with your {ACCOUNT_NAME} account, then start the export again. A copy exactly as stored needs no key.</p>
         <button type="button" className="button secondary" onClick={() => void signInForKey()}>Unlock with {ACCOUNT_NAME} Account</button>
       </>}
