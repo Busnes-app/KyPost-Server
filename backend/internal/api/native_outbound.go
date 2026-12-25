@@ -19,6 +19,9 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
+// SetLocalReplies takes who answers hosted mail to people who are away. Startup-only.
+func (s *Server) SetLocalReplies(take func(sso.LocalArrival)) { s.localReplies = take }
+
 func (s *Server) nativeOutbound() sso.NativeOutbound {
 	out := sso.NativeOutbound{ConfigDir: s.configDir, StateRoot: s.stateDir, SecretDir: config.SecretDir(), Accounts: s.users, Domains: s.nativeDomains, Settings: s.ssoStore, Logger: s.logger, Orgs: s.orgGate(), SendLedger: s.globalStore, Install: s.installSendQuota(), Safety: s.globalStore, CellSigner: s.feedbackSigner}
 	if s.multiTenant() {
@@ -28,6 +31,7 @@ func (s *Server) nativeOutbound() sso.NativeOutbound {
 			return s.requireMemberEncryption(ctx, AuthContext{}, outboxPath, job.Deliveries)
 		}
 		out.Sealed = s.DeliverySealed
+		out.Arrived = s.localReplies
 	}
 	if s.globalStore != nil {
 		out.Feedback = s.globalStore

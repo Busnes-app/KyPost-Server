@@ -1434,9 +1434,11 @@ Self-hosted servers have no such rule.
   The separator between the parts is visible, so only the random ones our apps write pass.
 - **Kept copies:** Sent and Drafts copies must pass `SealedMail` too, also a draft saved by
   itself.
-- **The only exception:** automatic replies, which this server writes itself
-  (`mailbox.OutboundJob.ServerWritten`). They are encrypted when they arrive, not before. The
-  owner accepted this for launch, and the website says so. No request field makes a message one.
+- **Automatic replies**, which this server writes itself (`mailbox.OutboundJob.ServerWritten`), are
+  not checked when they are queued, but before each attempt like any other mail. Their writer
+  encrypts them to people on the same server before they are stored, or sends none
+  ([OUT_OF_OFFICE.md](OUT_OF_OFFICE.md#where-it-runs)). One that the check refuses ends without a
+  notice, since nobody wrote it. No request field makes a message an automatic reply.
 - **Calendar mail is no exception:** an invitation, change, cancellation or answer is
   readable, so it goes by mail only to people on other servers. KyCalendar gets `409 encryption_required` and nothing is sent.
 - **Mail that waits is checked again** before every attempt to deliver it (`NativeOutbound.Sealed`,
