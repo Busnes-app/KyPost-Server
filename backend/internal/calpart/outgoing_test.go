@@ -2,7 +2,9 @@ package calpart
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -115,6 +117,18 @@ func TestCheckSenderSharedExamples(t *testing.T) {
 		from, proof := CheckSender(t.Context(), []byte(strings.Join(m.Lines, "\r\n")+"\r\n"), lookup)
 		if proof != m.Proof || proof != "" && from != m.From {
 			t.Errorf("%s: %q by %q, want %q", m.Name, from, proof, m.Proof)
+		}
+		// The keys named beforehand are enough for the same answer.
+		raw := []byte(strings.Join(m.Lines, "\r\n") + "\r\n")
+		names := SenderKeys(t.Context(), raw)
+		named := func(name string) ([]string, error) {
+			if !slices.Contains(names, strings.ToLower(name)) {
+				return nil, errors.New("not named")
+			}
+			return lookup(name)
+		}
+		if _, again := CheckSender(t.Context(), raw, named); again != proof {
+			t.Errorf("%s: %q with the keys %q alone, want %q", m.Name, again, names, proof)
 		}
 	}
 }

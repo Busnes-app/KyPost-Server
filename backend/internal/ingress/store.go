@@ -117,10 +117,12 @@ type Store struct {
 	schemaBytesVal   atomic.Int64
 	schemaBytesAt    atomic.Int64
 	schemaBytesAdded atomic.Int64
-	// How many invitations the server holds (calendar_parts.go), counted at invitationsAt.
+	// How many invitations the server and each organisation hold (calendar_parts.go), counted at
+	// invitationsAt, an organisation when it is first asked for after that.
 	invitationsMu sync.Mutex
 	invitationsAt time.Time
 	invitations   int64
+	invitationsOf map[string]int64
 }
 
 const schema = `
