@@ -93,7 +93,6 @@ var orgAdmitExempt = map[string]string{
 	"StartContactPhotoSweeper":      orgExemptWorker,
 	"StartContactsTombstoneSweeper": orgExemptWorker,
 	"sweepDeviceIndex":              orgExemptWorker,
-	"Members":                       "a shared mailbox's hand-over, no request names the account: it reads the mailbox's own stored members and keeps only those of the owner's org",
 	"eachSharedMailbox":             "a shared mailbox's hand-over, no request names the account: it skips every mailbox whose owner is not of the org it was given",
 	"purgeLeft":                     orgExemptWorker + " (the purge's final check reads only its own org's snapshot)",
 	"rescanDeviceIndex":             orgExemptWorker,
