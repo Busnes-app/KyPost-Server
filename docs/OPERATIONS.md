@@ -147,7 +147,8 @@ an entry is added again, nobody has that access. For each one:
   changes shows no `receiving gateway revoke` or `retire` for it since then. KyPost logs
   these commands only in the output of the command itself. If anything is unclear, make a
   new key on the host with `receiving gateway keygen` and add that one.
-- **Confirm the shared mailboxes before the release** (step 4 above). A mailbox passes to
+- **Confirm the shared mailboxes before the release** (step 4 above;
+  [the calls](RESTORE.md#confirming-the-members-of-a-shared-mailbox)). A mailbox passes to
   a member when its owner is deleted, and only people on the confirmed list can take it.
   A mailbox whose owner was only deleted stays with them until the list is saved.
   While native mail is held, the erasure of an owner waits for that list, and the log

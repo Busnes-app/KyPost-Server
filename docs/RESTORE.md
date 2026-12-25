@@ -501,10 +501,12 @@ Before you start, have ready:
   | Where | What needs one |
   | --- | --- |
   | KyPost | challenge, repair, release, and `confirm` if you need it |
-  | KyIdentity | each part, and each statement for the release |
+  | KyPost, hosted | the members of each shared mailbox |
+  | KyIdentity | the resync, each part, and each statement for the release |
 
-  With 1,050 people, so two parts, that is three or four at KyPost and three at KyIdentity.
-  The resync needs an administrator's session at KyIdentity, but no confirmation.
+  With 1,050 people, so two parts, that is three or four at KyPost and four at KyIdentity, and one
+  more for each shared mailbox. An older KyIdentity asks for none before the resync.
+  If KyIdentity says "Too many requests", wait a minute and a half and press Continue again.
 
 On a hosted cell, the status asks for an "active local-password administrator" under `P6` and in
 `nextSteps`. That is only for self-hosted servers; your staff administrator is right.
@@ -530,8 +532,9 @@ all the same: it uses evidence version 2. Version 1, for self-hosted servers wit
 people, is refused by KyIdentity until the connection works again.
 
 **Hosted: confirm the members of the shared mailboxes before the release**
-([how](OPERATIONS.md#access-that-the-report-lists)). The mailbox of an owner who was deleted since
-the backup passes only to somebody on a confirmed list, before or after the repair.
+([how](#confirming-the-members-of-a-shared-mailbox)). The mailbox of an owner who was deleted since
+the backup passes only to somebody on a confirmed list, before or after the repair. If the owner
+was **erased** since then, the release is refused until the list is saved.
 
 1. **Challenge.** `POST /api/admin/native-recovery/challenge` with `{systemId, keyFingerprint}`,
    self-hosted also `authSecret`: the ID of the connection and the fingerprint from above.
@@ -662,14 +665,14 @@ post = async (url, body, more = {}) => {
   const text = await r.text();
   try { return { status: r.status, answer: JSON.parse(text) }; } catch { return { status: r.status, answer: text }; }
 };
-step = async (name, fields) => {
-  const url = '/api/admin/native-recovery/' + name, body = JSON.stringify(fields), first = await post(url, body);
+step = async (name, fields, more = {}) => {
+  const url = name[0] === '/' ? name : '/api/admin/native-recovery/' + name, body = JSON.stringify(fields), first = await post(url, body, more);
   if (first.answer.error !== 'sso_step_up_required') return first;
   const { challenge } = first.answer, start = await post('/api/auth/oidc/step-up', JSON.stringify({ challenge }));
   if (!start.answer.authorizeUrl) return start;
   if (!window.open(start.answer.authorizeUrl)) return 'The browser blocked the new tab. Allow it for this address and send the step again.';
   alert('Confirm in the new tab. Press OK here when it has closed or says "Identity confirmed".');
-  return post(url, body, { 'X-Kypost-Step-Up': challenge });
+  return post(url, body, { ...more, 'X-Kypost-Step-Up': challenge });
 };
 look = async () => (await fetch('/api/admin/native-recovery/status')).json();
 file = () => new Promise((done) => {
@@ -689,6 +692,41 @@ file = () => new Promise((done) => {
 - For a server that uses [the steps for up to 256 people](#releasing-the-hold): sign
   `{"nonce":"…","subjects":["…"]}` from the challenge, and send
   `step('evidence', { ...await file(), authSecret: '…' })`.
+
+#### Confirming the members of a shared mailbox
+
+The restore takes every list of members away, because it can't know who lost access after the
+backup. The report of `fence-restored-database` has the old lists under `sharedMailboxes`: `org`,
+`mailbox` and `members`, all as IDs. There is no page for this; use the functions above.
+
+1. Look up who the IDs are, for one organisation at a time:
+
+   ```js
+   org = { 'X-Ky-Org': 'ORG' }
+   await (await fetch('/api/admin/mailboxes', { headers: org })).json()  // the mailboxes: addresses, and the owner as "user"
+   await (await fetch('/api/users', { headers: org })).json()            // the people: "id" and "ssoUsername"
+   ```
+2. **Ask the organisation's administrator who should have access today**, by name. Don't save the
+   old list unchecked: it may hold somebody whose access was taken away since the backup.
+   Whoever is on the list can read new mail of the mailbox, and the member with the oldest
+   account becomes its owner if the owner is gone.
+3. Save the list. It replaces the whole list and leaves out the owner. Needs a confirmation.
+
+   ```js
+   await step('/api/admin/mailboxes/MAILBOX/members', { members: ['ID', 'ID'] }, org)
+   ```
+
+   If the owner is gone, the mailbox passes on at once: the answer may then name the former owner,
+   and the look-up of step 1 shows the new one.
+
+   An empty list, `members: []`, says that nobody else has access. **The mailbox of an erased
+   owner is then erased too**, with its mail.
+4. Note who confirmed it, and when.
+
+**What the server says.** For an erased owner, KyPost's log says "an erasure waits: confirm who has
+access to the mailbox, or that nobody has", with the mailbox's ID. The status doesn't name it. The
+refusal of the release only says that KyIdentity has not been read in full since the restore. About
+a minute after the last list is saved, KyPost goes on by itself.
 
 #### Signing in again
 

@@ -494,6 +494,12 @@ func (s *Server) handleKyCalendarSettings(w http.ResponseWriter, r *http.Request
 			http.Error(w, "failed to save settings", http.StatusInternalServerError)
 			return
 		}
+		if !*req.Enabled {
+			if err := s.forgetCalendarKey(r.Context(), ac.UserID); err != nil {
+				// The switch is off. The daemon drops the key with the next part that arrives.
+				s.logger.Error("calendar key not deleted yet", "user_id", ac.UserID, "error", err.Error())
+			}
+		}
 	}
 	settings, err := config.LoadUserSettings(path)
 	if err != nil {

@@ -120,8 +120,11 @@ func sealTo(ctx context.Context, u users.User, raw []byte, devices func(id strin
 		}
 	}
 	encrypt := pgpmail.EncryptStoredMIME
-	if mailbox.IsArrivalSeal(ctx) {
+	switch {
+	case mailbox.IsArrivalSeal(ctx):
 		encrypt = pgpmail.EncryptArrivalMIME
+	case mailbox.IsOwnCopy(ctx):
+		encrypt = pgpmail.EncryptOwnCopyMIME
 	}
 	sealed, err := encrypt(raw, keys[0], keys[1:]...)
 	if errors.Is(err, pgpmail.ErrWeakRSAKey) && len(keys) == 1 {

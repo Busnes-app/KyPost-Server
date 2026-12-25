@@ -4,11 +4,11 @@
 // testdata/recipient-addresses.json has the cases all three share.
 
 /**
- * The address inside an entry as it is written there, or "" when quotes or comments don't
- * end. The last <...> outside quotes and comments wins, else what is left without comments.
+ * The address inside an entry as it is written there, or "" when it can't be told which one is
+ * meant: quotes, comments or a <...> that don't end, a second <...>, or text after it.
  */
 export function bareEntry(entry: string): string {
-  let out = "", angle = "", open = -1, comments = 0, quoted = false;
+  let out = "", angle: string | null = null, open = -1, comments = 0, quoted = false;
   for (let i = 0; i < entry.length; i++) {
     const c = entry[i];
     if (c === "\\" && (quoted || comments > 0)) {
@@ -19,18 +19,18 @@ export function bareEntry(entry: string): string {
       quoted = c !== '"';
     } else if (c === "(") comments++;
     else if (comments > 0) comments -= c === ")" ? 1 : 0;
+    else if (angle !== null) {
+      if (c.trim() !== "") return "";
+    } else if ((c === "<" && open >= 0) || (c === ">" && open < 0)) return "";
+    else if (c === ">") angle = out.slice(open);
     else {
       out += c;
       if (c === '"') quoted = true;
       else if (c === "<") open = out.length;
-      else if (c === ">" && open >= 0) {
-        angle = out.slice(open, -1);
-        open = -1;
-      }
     }
   }
-  if (quoted || comments > 0) return "";
-  return (angle || out).trim().replace(/^"([^"\\\s@]+)"@/, "$1@");
+  if (quoted || comments > 0 || (open >= 0 && angle === null)) return "";
+  return (angle ?? out).trim().replace(/^"([^"\\\s@]+)"@/, "$1@");
 }
 
 function asciiDomain(domain: string): string {
@@ -48,7 +48,7 @@ function asciiDomain(domain: string): string {
 export function mailAddress(entry: string): string {
   const [, local = "", typed = ""] = /^([\w!#$%&'*+/=?^`{|}~-]+(?:\.[\w!#$%&'*+/=?^`{|}~-]+)*)@([^@]+)$/.exec(bareEntry(entry)) ?? [];
   const domain = asciiDomain(typed);
-  const clean = local.length <= 64 && domain.length <= 253 && /^(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z0-9-]*[a-z][a-z0-9-]*$/.test(domain) && !domain.endsWith("-");
+  const clean = local.length <= 64 && domain.length <= 253 && /^(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+(?!-)(?=[a-z0-9-]{1,63}$)[a-z0-9-]*[a-z][a-z0-9-]*$/.test(domain) && !domain.endsWith("-");
   return clean ? `${local}@${domain}` : "";
 }
 

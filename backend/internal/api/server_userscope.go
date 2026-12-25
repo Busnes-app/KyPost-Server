@@ -427,6 +427,9 @@ func (s *Server) contactsFor(r *http.Request) (*contacts.Store, error) {
 	if !ok {
 		return nil, errors.New("no auth context on request")
 	}
+	if err := s.exportOnlyFinds(ac, "contacts.json"); err != nil {
+		return nil, err
+	}
 	return s.userContactsStore(ac.UserID)
 }
 
@@ -459,7 +462,20 @@ func (s *Server) groupsFor(r *http.Request) (*groups.Store, error) {
 	if !ok {
 		return nil, errors.New("no auth context on request")
 	}
+	if err := s.exportOnlyFinds(ac, "groups.json"); err != nil {
+		return nil, err
+	}
 	return s.userGroupsStore(ac.UserID)
+}
+
+// exportOnlyFinds is fs.ErrNotExist when an export-only session, which only reads, asks for a
+// document its user never saved: opening the store would write an empty one.
+func (s *Server) exportOnlyFinds(ac AuthContext, name string) error {
+	if !ac.ExportOnly {
+		return nil
+	}
+	_, err := vol.OpenDocument(filepath.Join(s.userStateDir(ac.UserID), name)).Read()
+	return err
 }
 
 func (s *Server) userRulesStore(userID string) (*rules.Store, error) {
