@@ -278,11 +278,14 @@ reads the full object.
    `not_a_meeting`.
 7. `BEGIN:`, `END:`, lines ended by CRLF and folded at 75 bytes, never inside a character; the next
    line starts with one space, which counts.
-8. Only `ATTENDEE`, `RDATE` and `EXDATE` may stand more than once in one component. Another property
-   from the table that stands twice, a parameter that stands twice, or a value with a control character
-   other than a tab: `unreadable`. The finished skeleton is at most 64 KiB.
+8. A property that isn't in the table is left out, however often it stands there: programs write
+   `COMMENT`, `CATEGORIES`, `CONTACT` or `DESCRIPTION` twice. From the table only `ATTENDEE`, `RDATE`
+   and `EXDATE` may stand more than once in one component. Another one from the table that stands
+   twice, or in a property from the table a parameter that stands twice or a value with a control
+   character other than a tab: `unreadable`. The finished skeleton is at most 64 KiB.
 9. A `VTIMEZONE` belongs to a `TZID` parameter when its own `TZID`, with the text escapes (`\,` and the
-   like) undone, is the same. A name without a `VTIMEZONE` stays as it is.
+   like) undone, is the same. A name without a `VTIMEZONE` stays as it is. Two
+   `VTIMEZONE`s for one name that is used: `unreadable`.
 
 ### 4.4a What stays readable, where, and for how long
 
@@ -341,7 +344,7 @@ included. The row goes with the person or the organization.
 |---|---|---|
 | 200 | `{"outcome":"pending"}`, `{"outcome":"duplicate"}` | Done. With `"refresh_key":true` it also asks 4a |
 | 400 | `bad_body` | Done, counted as `refused` |
-| 404 | `no_user` | Done |
+| 404 | `no_user` | Done. KyPost deletes the key it kept for this account; the next part for it asks 4a |
 | 409 | `stale_key` | Done; KyPost can't seal again. Asks 4a |
 | 422 | `bad_itip`: the skeleton has more than 4.4 allows, or somebody other than the organizer speaks for the meeting | Done, counted as `refused` |
 | 401, 403, 429, 5xx | | Again, with pauses from 1 minute to 1 hour, up to 30 days |
@@ -358,8 +361,8 @@ account, and section 7 tells the number. KyPost puts no notice of its own into t
 mail itself is there.
 
 **4c. Bounds while waiting:** 30 days; for each person 200 parts or 8 MiB; from one sender address 10;
-from one domain 100, because all guests of an event may use one provider. When full, the new part is
-dropped and counted.
+from one domain 100, because all guests of an event may use one provider; 64 MiB for the whole
+server. When full, the new part is dropped and counted; the mail arrives as always.
 
 **4d. "Key set or replaced"** (KyCalendar → KyPost): as version 1, but at every key change, not only
 the first. It carries no key.
@@ -368,8 +371,10 @@ the first. It carries no key.
 
 Used for keyed hashes only, with a separate label for each use:
 
-1. "This person got this invitation": account, `UID`, organizer. Written for a `REQUEST` with `proof`
-   `sender` or `sender_partly`. Without it KyPost refuses the person's answer (`no_invitation`).
+1. "This person got this invitation": account, `UID`, organizer. Written only for a `REQUEST` with
+   `proof` `sender` or `sender_partly` whose `ORGANIZER` is the From address, both in small letters.
+   One that names another organizer is handed over but never recorded, so nobody can aim a person's
+   answers at a third address. Without the record KyPost refuses the answer (`no_invitation`).
 2. The sender's address and domain, to count waiting parts (4c).
 3. In the main process: address and event for the limits in 3c, and to find an older message in 3b.
 
@@ -473,6 +478,7 @@ keys in it are test keys.
 | `classes` | Each class against each finding in 3a |
 | `answers`, `inbound_answers`, `states` | Every row of 3b, 4b and 7 |
 | `skeletons` | Mail parts and the exact skeleton cut from them |
+| `invitations` | Which arrived ones are recorded (4.6) |
 
 Each side's tests go through the parts it builds. Added with the step that builds them: the text of
 every mail (3d), and signed test mails for 4.2b (eleven signatures with the valid one last, `l=`, a

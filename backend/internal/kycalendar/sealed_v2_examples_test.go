@@ -54,6 +54,10 @@ type sealedV2 struct {
 		Lines   []string
 		Changes []struct{ Name, Find, Put, Answer string }
 	}
+	Invitations []struct {
+		Name, Method, Proof, From, Organizer string
+		Recorded                             bool
+	}
 	Skeletons []struct {
 		Name     string
 		Parts    []struct{ Lines []string }
@@ -140,10 +144,19 @@ func TestSealedV2Examples(t *testing.T) {
 	opensOnly(t, p.Seed, p.Info, p.AAD, p.Body, bindV2(objects[p.Object], p.Record))
 	inBody(t, p.AAD, p.Body, "version", "cell", "org_id", "sender_account", "from", "recipient", "class", "method", "message_id", "key_version", "expires")
 
-	in := ex.Inbound
+	for _, i := range ex.Invitations {
+		if i.Recorded != (i.Method == "REQUEST" && i.Proof != "provider" && strings.EqualFold(i.Organizer, "mailto:"+i.From)) {
+			t.Errorf("%s: recorded is wrong", i.Name)
+		}
+	}
+
+	in, found := ex.Inbound, false
 	for _, s := range ex.Skeletons {
 		if (s.Code == "") != (len(s.Skeleton) > 0) {
 			t.Errorf("%s: has to have a skeleton or a code", s.Name)
+		}
+		if s.Code != "" && !slices.Contains([]string{"two_parts", "too_large", "unreadable", "not_a_meeting"}, s.Code) {
+			t.Errorf("%s: unknown code %s", s.Name, s.Code)
 		}
 		for _, l := range s.Skeleton {
 			if len(l) > 75 {
@@ -153,6 +166,7 @@ func TestSealedV2Examples(t *testing.T) {
 		if s.Name != in.SkeletonOf {
 			continue
 		}
+		found = true
 		key := opensOnly(t, in.Seed, in.Info, in.AAD, in.Body, []byte(crlf(s.Parts[0].Lines)))
 		if in.Body["skeleton"] != crlf(s.Skeleton) {
 			t.Error("the hand-over carries another skeleton")
@@ -166,7 +180,8 @@ func TestSealedV2Examples(t *testing.T) {
 		if in.AAD[6] != in.EventID {
 			t.Error("another event ID is bound")
 		}
-		return
 	}
-	t.Error("no skeleton for the hand-over")
+	if !found {
+		t.Error("no skeleton for the hand-over")
+	}
 }
