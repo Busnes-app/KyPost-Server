@@ -11,7 +11,8 @@ import (
 )
 
 // TestANewDocumentNeverGetsTheFormerOwner: a writer that asked who owns the mailbox, and then
-// waited while the mailbox passed on, writes nothing. Its next try has the new owner.
+// waited while the mailbox passed on, writes nothing. Its next try has the new owner. While the
+// documents are only behind the ledger, the new owner writes, and the rest follows.
 func TestANewDocumentNeverGetsTheFormerOwner(t *testing.T) {
 	dbbackend.RequirePostgres(t)
 	dir := t.TempDir()
@@ -25,7 +26,7 @@ func TestANewDocumentNeverGetsTheFormerOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer accounts.Close()
-	for _, id := range []string{"former", "new"} {
+	for _, id := range []string{"former", "new", "third"} {
 		if _, err := accounts.Exec(`INSERT INTO accounts(id,username,record) VALUES(?,?,?)`, id, id, []byte(`{"id":"`+id+`","username":"`+id+`","orgId":"org"}`)); err != nil {
 			t.Fatal(err)
 		}
@@ -63,8 +64,15 @@ func TestANewDocumentNeverGetsTheFormerOwner(t *testing.T) {
 	if _, err := table.Write(ctx, cache, []byte("{}"), 0); err != nil {
 		t.Fatal(err)
 	}
+	owner = "third" // the ledger names the next owner; the documents have not followed yet
+	if _, err := table.Write(ctx, "mailboxes/box/rules.json", []byte("{}"), 0); err != nil {
+		t.Fatal("the new owner can't write before the documents follow:", err)
+	}
+	if err := vol.OpenDocument(dir+"/mailboxes/box").ChangeOwner(ctx, "third", false); err != nil {
+		t.Fatal(err)
+	}
 	var former int
-	if err := db.QueryRow(`SELECT count(*) FROM documents WHERE owner = 'former'`).Scan(&former); err != nil || former != 0 {
+	if err := db.QueryRow(`SELECT count(*) FROM documents WHERE owner <> 'third'`).Scan(&former); err != nil || former != 0 {
 		t.Fatal("documents of the former owner:", former, err)
 	}
 }

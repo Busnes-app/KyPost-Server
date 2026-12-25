@@ -1270,8 +1270,8 @@ func TestAHandOverNeedsNoSecondTransaction(t *testing.T) {
 	}
 	hx.event("user.updated", "member-a2", true)
 	var wg sync.WaitGroup
-	codes := make(chan string, 24)
-	for i := range 12 {
+	codes := make(chan string, 12)
+	for i := range 6 { // one after the other under the directory lock, whose wait has a limit
 		wg.Go(func() {
 			active := i%2 == 0
 			w := postDirectory(t, hx.srv, testSyncKey, "user.updated", "ev-many-"+strconv.Itoa(i), 100+i, orgUser("member-a2", orgA, active))

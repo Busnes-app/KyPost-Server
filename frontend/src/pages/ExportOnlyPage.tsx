@@ -12,7 +12,7 @@ import { MailExport } from "../settings/sections/MailExport";
 
 /**
  * The whole app for an export-only session (hosted mode, while the account's organisation is
- * scheduled for deletion): the server answers only the export routes, so nothing else is shown.
+ * suspended or scheduled for deletion and KyIdentity allows the export): the server answers only the export routes, so nothing else is shown.
  */
 export function ExportOnlyPage({ auth }: { auth: AuthState }) {
   const [screen, setScreen] = useState<SignOutScreen | "">("");
@@ -50,8 +50,8 @@ export function ExportOnlyPage({ auth }: { auth: AuthState }) {
         <div className="ky-auth-card">
           <SessionMovedNotice />
           <div role="status">
-            <h2>This account is being deleted</h2>
-            <p>Download a copy of your mail now. When the deletion completes, it cannot be recovered. Nothing else in {APP_NAME} is available.</p>
+            <h2>Download your data</h2>
+            <p>Your organisation is not active, so nothing else in {APP_NAME} is available. If it is being deleted, download a copy of your mail now: when the deletion completes, it cannot be recovered.</p>
           </div>
           {/* MailExport reads the session as signed in; the server admits only the export. */}
           <AuthContext.Provider value={{ ...auth, authenticated: true }}>
