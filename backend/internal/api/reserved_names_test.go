@@ -20,6 +20,8 @@ import (
 const nameDecision = "40a070fa-81ec-4ef5-bc61-0d0cfbb0dd27"
 const neutralNameError = `{"code":"name_unavailable","error":"This name isn’t available. Choose another or contact support."}` + "\n"
 
+const uncheckedNameError = `{"code":"name_unavailable","error":"We couldn’t check this name just now. Try again in a minute."}` + "\n"
+
 type suiteNameRequest struct {
 	Org    string              `json:"org_id"`
 	Region string              `json:"home_region"`
@@ -155,7 +157,7 @@ func TestHostedNativeAliasNamePolicy(t *testing.T) {
 	}
 	mu.Unlock()
 	idp.Close()
-	if w := add("unreachable@example.test"); w.Code != http.StatusServiceUnavailable || w.Body.String() != neutralNameError || read("unreachable@example.test") != "" {
+	if w := add("unreachable@example.test"); w.Code != http.StatusServiceUnavailable || w.Body.String() != uncheckedNameError || read("unreachable@example.test") != "" {
 		t.Errorf("outage admitted an alias or leaked the failure: %d %s", w.Code, w.Body)
 	}
 	if got := read("occupied@example.test"); got != "active" {
