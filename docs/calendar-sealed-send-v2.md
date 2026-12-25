@@ -162,6 +162,8 @@ Counted in KyPost, per guest, with keyed hashes (4.6):
 - A limit for 24 hours answers `invite_limit`, except the one for an address across all senders; the
   number of open invitations answers `too_many_open`.
 - What KyPost refused, or what ended without leaving, isn't counted.
+- A new invitation and a cancellation without an open entry count when KyPost takes them, a change when
+  it has left. So a change that a newer one replaced (3b) never counts.
 - **Hourly limits don't apply to calendar mail,** neither the person's nor the organization's: a list
   has up to 25 guests. New invitations, answers and cancellations without an open entry count towards
   the day's recipients. Changes and cancellations of open invitations don't.
