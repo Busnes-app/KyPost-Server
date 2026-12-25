@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
@@ -18,6 +19,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 func newNativeRuntimeServer(t *testing.T) *Server {
@@ -156,6 +158,18 @@ func TestNativeRuntimeRetriesRetainedDirectoryWithoutJIT(t *testing.T) {
 	w := httptest.NewRecorder()
 	if _, err := s.resolveSSOUser(w, s.ssoStore.Load(), &sso.SSOTokenClaims{Issuer: "https://idp.example", Sub: "native-runtime-one", PreferredUsername: "runtime-one"}, false); err == nil || w.Code != 403 {
 		t.Fatal("JIT bypassed domain proof")
+	}
+	// On a restored server somebody added after the backup isn't known yet: that ends by itself.
+	hold := vol.OpenDocument(filepath.Join(s.stateDir, sso.NativeRestoreHoldFile))
+	if err := hold.Write([]byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	w = httptest.NewRecorder()
+	if _, err := s.resolveSSOUser(w, s.ssoStore.Load(), &sso.SSOTokenClaims{Issuer: "https://idp.example", Sub: "native-runtime-one", PreferredUsername: "runtime-one"}, false); !errors.Is(err, sso.ErrNativeRestoreHold) || w.Code != 403 || !strings.Contains(w.Body.String(), restoringText) {
+		t.Fatalf("sign-in during the hold: %v, %d %s", err, w.Code, w.Body)
+	}
+	if err := hold.Remove(); err != nil {
+		t.Fatal(err)
 	}
 	s.nativeDomains.SetLookupForTest(func(context.Context, string) ([]string, error) {
 		d, err := s.nativeDomains.Read()

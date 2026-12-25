@@ -27,6 +27,8 @@ export type OutOfOfficeView = OutOfOffice & {
   active: boolean;
   /** The administrator lets replies go to outside senders. */
   remoteAllowed: boolean;
+  /** The outside reply can go to the user's contacts only; false on servers that can't read them. */
+  contactsAllowed?: boolean;
   /** KyCalendar is paired and takes this user's period. */
   calendarAvailable: boolean;
   /** After a save: "synced", or "failed" when KyCalendar did not take it. */

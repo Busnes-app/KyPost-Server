@@ -32,6 +32,9 @@ type outOfOfficeView struct {
 	config.OutOfOffice
 	Active        bool `json:"active"`
 	RemoteAllowed bool `json:"remoteAllowed"`
+	// ContactsAllowed: the remote reply can go to "contacts" only. Not on a hosted server,
+	// which can't read them.
+	ContactsAllowed bool `json:"contactsAllowed"`
 	// CalendarAvailable: KyCalendar is paired and takes this user's period.
 	CalendarAvailable bool `json:"calendarAvailable"`
 	// CalendarSync answers a save: "synced", or "failed" when KyCalendar did
@@ -46,9 +49,17 @@ func (s *Server) oooRemoteAllowed() bool {
 }
 
 func (s *Server) oooView(userID string, o config.OutOfOffice) outOfOfficeView {
-	o.Remote = o.RemoteMode()
+	o.Remote = s.oooRemote(o)
 	_, calendar := s.oooCalendarUser(userID)
-	return outOfOfficeView{OutOfOffice: o, Active: o.ActiveAt(time.Now()), RemoteAllowed: s.oooRemoteAllowed(), CalendarAvailable: calendar}
+	return outOfOfficeView{OutOfOffice: o, Active: o.ActiveAt(time.Now()), RemoteAllowed: s.oooRemoteAllowed(), ContactsAllowed: !s.multiTenant(), CalendarAvailable: calendar}
+}
+
+// oooRemote is the mode in force: "contacts" saved before a hosted server refused it is off.
+func (s *Server) oooRemote(o config.OutOfOffice) string {
+	if s.multiTenant() && o.RemoteMode() == config.RemoteContacts {
+		return config.RemoteOff
+	}
+	return o.RemoteMode()
 }
 
 // oooCalendarUser is the user KyCalendar knows, when it takes their period:
@@ -144,9 +155,13 @@ func (s *Server) saveOOO(userID string, unconfirmed bool, change func(prev confi
 	var saved config.OutOfOffice
 	err := config.UpdateUserSettings(s.userSettingsPath(userID), func(st *config.UserSettings) error {
 		prev := st.OutOfOffice
+		prev.Remote = s.oooRemote(prev)
 		next, err := change(prev)
 		if err != nil {
 			return oooInputError{err}
+		}
+		if s.multiTenant() && next.RemoteMode() == config.RemoteContacts {
+			return oooInputError{errors.New("this server can't read your contacts, so the reply can't go to them only")}
 		}
 		if next, err = config.NormalizeOutOfOffice(prev, next, s.oooRemoteAllowed()); err != nil {
 			return oooInputError{err}
