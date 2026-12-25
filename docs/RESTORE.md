@@ -493,7 +493,7 @@ Before you start, have ready:
 
   ```sh
   if [ -n "$PAIRING_SECRET" ]; then printenv PAIRING_SECRET; else cat "${PAIRING_SECRET_FILE:-$SECRET_DIR/pairing.key}"; fi |
-    tr -d '[:space:]' | sha256sum
+    sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | tr -d '\n' | sha256sum
   ```
 - **Your second factor, for every confirmation:**
 
