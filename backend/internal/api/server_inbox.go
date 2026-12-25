@@ -50,9 +50,12 @@ type inboxEmail struct {
 	// bucket() alongside Label so every code path that builds an inboxEmail
 	// gets it for free.
 	Keywords []string `json:"keywords,omitempty"`
-	Status   string   `json:"status"`
-	Detail   string   `json:"detail,omitempty"`
-	AtUTC    string   `json:"atUtc"`
+	// ReturnedDraft is set on KyPost's own notice that a message wasn't sent: the
+	// messageId that message got when it went back to Drafts.
+	ReturnedDraft string `json:"returnedDraft,omitempty"`
+	Status        string `json:"status"`
+	Detail        string `json:"detail,omitempty"`
+	AtUTC         string `json:"atUtc"`
 	// WokenAt is when a snoozed message returned to INBOX; clients sort by it
 	// in place of AtUTC so the message sits at the top. Absent when not woken.
 	WokenAt string `json:"wokenAt,omitempty"`
@@ -180,6 +183,31 @@ func firstMatchingKeyword(keywords []string, allowed []string) string {
 		}
 	}
 	return ""
+}
+
+// inboxTab is the tab a message shows in: the first of the account's keywords it carries. The
+// store's own notice about sent mail carries none before it is recorded, or after its tab was
+// renamed or removed; it then shows in the tab that opens first, not in Uncategorized.
+func inboxTab(c imapadapter.Client, keywords, allowed []string) string {
+	tab := firstMatchingKeyword(keywords, allowed)
+	if tab == "" && len(allowed) > 0 {
+		if _, notice := imapadapter.SentMailNotice(c, keywords); notice {
+			tab = allowed[0]
+		}
+	}
+	if tab == "" {
+		return inboxUncategorizedTab
+	}
+	return tab
+}
+
+// returnedDraft is the reference of the draft a notice is about, or "".
+func returnedDraft(c imapadapter.Client, keywords []string) string {
+	draft, _ := imapadapter.SentMailNotice(c, keywords)
+	if draft == "" {
+		return ""
+	}
+	return imapadapter.MessageReference(c, draft)
 }
 
 // collectAllowedKeywords flattens one ACCOUNT's label set into the keyword
@@ -526,10 +554,7 @@ func (s *Server) serveInboxBefore(w http.ResponseWriter, ctx context.Context, us
 	pins, _ := s.wokenPins(ctx, userID, mailbox)
 	known := s.knownFlags(cache, mailbox)
 	for _, ov := range overviews {
-		tab := firstMatchingKeyword(ov.Keywords, allowedKeywords)
-		if tab == "" {
-			tab = inboxUncategorizedTab
-		}
+		tab := inboxTab(mailClient, ov.Keywords, allowedKeywords)
 		if _, ok := byTab[tab]; !ok {
 			byTab[tab] = []inboxEmail{}
 			tabs = append(tabs, tab)
@@ -542,10 +567,12 @@ func (s *Server) serveInboxBefore(w http.ResponseWriter, ctx context.Context, us
 			BCC:       ov.BCC,
 			Subject:   ov.Subject,
 			Label:     tab,
-			Keywords:  ov.Keywords,
+			Keywords:  imapadapter.ShownKeywords(ov.Keywords),
 			Status:    ov.Status,
 			AtUTC:     ov.AtUTC,
 			WokenAt:   pinnedAt(pins, ov.UID),
+
+			ReturnedDraft: returnedDraft(mailClient, ov.Keywords),
 		}))
 	}
 	resp := map[string]any{"tabs": append(tabs, inboxUncategorizedTab), "byTab": byTab, "hasMore": hasMore}
@@ -587,10 +614,7 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 		if !withBodies {
 			entry.Body, entry.BodyMode = "", ""
 		}
-		tab := firstMatchingKeyword(keywords, allowedKeywords)
-		if tab == "" {
-			tab = inboxUncategorizedTab
-		}
+		tab := inboxTab(mailClient, keywords, allowedKeywords)
 		if _, ok := byTab[tab]; !ok {
 			byTab[tab] = []inboxEmail{}
 			if tab != inboxUncategorizedTab {
@@ -598,7 +622,8 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 			}
 		}
 		entry.Label = tab
-		entry.Keywords = keywords
+		entry.Keywords = imapadapter.ShownKeywords(keywords)
+		entry.ReturnedDraft = returnedDraft(mailClient, keywords)
 		byTab[tab] = append(byTab[tab], entry)
 	}
 
@@ -1512,21 +1537,18 @@ func (s *Server) handleMailSearch(w http.ResponseWriter, r *http.Request) {
 		known = s.knownFlags(cache, mailbox)
 	}
 	for _, overview := range results {
-		label := firstMatchingKeyword(overview.Keywords, allowedKeywords)
-		if label == "" {
-			label = inboxUncategorizedTab
-		}
 		out = append(out, withCachedFlags(known, overview, inboxEmail{
-			MessageID: imapadapter.MessageReference(mailClient, overview.MessageID),
-			Subject:   overview.Subject,
-			Sender:    overview.Sender,
-			SentTo:    overview.SentTo,
-			CC:        overview.CC,
-			BCC:       overview.BCC,
-			Label:     label,
-			Keywords:  overview.Keywords,
-			Status:    overview.Status,
-			AtUTC:     overview.AtUTC,
+			MessageID:     imapadapter.MessageReference(mailClient, overview.MessageID),
+			Subject:       overview.Subject,
+			Sender:        overview.Sender,
+			SentTo:        overview.SentTo,
+			CC:            overview.CC,
+			BCC:           overview.BCC,
+			Label:         inboxTab(mailClient, overview.Keywords, allowedKeywords),
+			Keywords:      imapadapter.ShownKeywords(overview.Keywords),
+			ReturnedDraft: returnedDraft(mailClient, overview.Keywords),
+			Status:        overview.Status,
+			AtUTC:         overview.AtUTC,
 		}))
 	}
 

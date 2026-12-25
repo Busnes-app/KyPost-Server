@@ -1448,6 +1448,9 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 		}
 		uc := uc
 		uc.claim = lease
+		if _, notice := imapadapter.SentMailNotice(uc.mail, msg.Keywords); notice {
+			uc.sortsNothing()
+		}
 		if !p.mayAct(uc.id) {
 			p.log.Info("account paused or ended, deferring remaining emails", "user_id", uc.id)
 			res.deferFrom(messages[i:])
@@ -2824,6 +2827,13 @@ func (p *Poller) tagWithFallbackLabel(ctx context.Context, uc userCtx, cfg confi
 		label = disabledLabelingFallback(uc.allowlist)
 	}
 	return p.tagWithLabel(ctx, uc, msg, label, reason)
+}
+
+// sortsNothing puts KyPost's own notice about sent mail into the tab that opens first: no rule,
+// contact or classifier decides on it. The API shows it there by its mark until this label is set.
+func (uc *userCtx) sortsNothing() {
+	uc.rules, uc.autoLabelEnabled, uc.ruleSort = nil, false, false
+	uc.allowlist = uc.allowlist[:min(1, len(uc.allowlist))]
 }
 
 // existingLabel returns the first allowlisted label whose keywords msg already
