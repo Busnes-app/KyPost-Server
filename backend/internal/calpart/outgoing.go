@@ -1,6 +1,7 @@
 package calpart
 
 import (
+	"context"
 	"regexp"
 	"slices"
 	"strings"
@@ -86,7 +87,7 @@ type Outgoing struct {
 
 // CheckOutgoing reads an opened object and refuses everything contract 2a doesn't name, so nothing
 // but this event for this one person can leave.
-func CheckOutgoing(ics []byte, method, from, recipient string) (*Outgoing, Code) {
+func CheckOutgoing(ctx context.Context, ics []byte, method, from, recipient string) (*Outgoing, Code) {
 	var events map[string]rule
 	switch method {
 	case "REQUEST":
@@ -99,7 +100,10 @@ func CheckOutgoing(ics []byte, method, from, recipient string) (*Outgoing, Code)
 	if events == nil || len(ics) > MaxOutgoing || !strings.HasSuffix(string(ics), "\r\n") || strings.Contains(string(ics), "\r\n\r\n") {
 		return nil, BadICS
 	}
-	root, code := parse(ics)
+	root, code := parse(ctx, ics)
+	if code == Busy {
+		return nil, Busy
+	}
 	if code != None || !root.obeys(outCalendar) || root.values("METHOD")[0] != method {
 		return nil, BadICS
 	}

@@ -157,7 +157,7 @@ func (s *Server) calendarSend(ctx context.Context, eventID string, body []byte) 
 	if err != nil {
 		return "", refuse(http.StatusUnprocessableEntity, "bad_seal", "")
 	}
-	object, code := calpart.CheckOutgoing(ics, req.Method, req.From, req.Recipient)
+	object, code := calpart.CheckOutgoing(ctx, ics, req.Method, req.From, req.Recipient)
 	if code == calpart.None && req.Method == "REPLY" && !s.oooRemoteCommentAllowed(settings.OutOfOffice) {
 		// An automatic answer to outsiders, which this person has turned off since.
 		texts := []string{settings.OutOfOffice.RemoteMessage}
@@ -165,12 +165,14 @@ func (s *Server) calendarSend(ctx context.Context, eventID string, body []byte) 
 			texts = append(texts, t.Text)
 		}
 		ics = stripRemoteOOOComment(ics, texts)
-		object, code = calpart.CheckOutgoing(ics, req.Method, req.From, req.Recipient)
+		object, code = calpart.CheckOutgoing(ctx, ics, req.Method, req.From, req.Recipient)
 	}
 	switch code {
 	case calpart.None:
 	case calpart.BadRecipient:
 		return "", refuse(http.StatusConflict, "bad_recipient", "")
+	case calpart.Busy: // the request has ended
+		return "", errUnavailable
 	default:
 		return "", refuse(http.StatusUnprocessableEntity, "bad_ics", "")
 	}

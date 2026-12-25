@@ -358,7 +358,7 @@ func TestCalendarAnswerToAnotherOrganizerIsRefused(t *testing.T) {
 	dir := filepath.Join(fx.srv.stateDir, "receiving")
 	must1(ingress.Open(dir, ingress.ReceivingLimits)).Close()
 	for _, c := range []struct{ signedBy, want string }{{"third@outside.test", "409 no_invitation"}, {outsider, "202 queued"}} {
-		o, code := calpart.Parse([]byte(fx.event("REQUEST", outsider, fx.from, 0)), "REQUEST")
+		o, code := calpart.Parse(t.Context(), []byte(fx.event("REQUEST", outsider, fx.from, 0)), "REQUEST")
 		if code != calpart.None || o.Organizer != outsider {
 			t.Fatal(code)
 		}
