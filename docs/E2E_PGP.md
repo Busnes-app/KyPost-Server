@@ -687,7 +687,8 @@ numbers to the log and changes nothing. `on` seals them in place.
   finishes what a stopped pass still owed. `off` leaves that until the next `count` or `on`.
 - **Key change:** if the account's key changes while a tick runs, that tick stops there; the next
   goes on with the new key, as mail that arrives then does.
-- **Way back:** the readable original is kept as a deleted body for 30 days. A small one, which
+- **Way back:** the readable original is kept as a deleted body, and can be brought back for
+  14 days; a day later it leaves storage. A small one, which
   lived in the database row, is written to object storage first; without object storage there is
   no way back, so `on` only counts. An attempt that fails after that leaves one more such copy,
   which goes the same way. It counts neither towards the quota nor in an export, and an
@@ -702,7 +703,7 @@ The log line `own copies stored readable` carries the account ID and numbers: `r
 `sealed`, `unclear`, `no_room`, `kept` (stayed readable because its original could not be found
 again, it can't be encrypted, or the sealed copy failed its check), `lost` (its body cannot be read) and `shared`.
 
-**Bringing one back** within the 30 days, as the runtime user, with the mailbox ID and the
+**Bringing one back** within the 14 days, as the runtime user, with the mailbox ID and the
 message's number:
 
 ```sh
@@ -711,7 +712,7 @@ docker compose exec --user kypost kypost-server \
 ```
 
 The file is the readable message; give it to its owner over a safe channel and delete it. The
-stored copy stays sealed. After the 30 days only the account's own key opens it.
+stored copy stays sealed. After the 14 days only the account's own key opens it.
 
 ### Copies in an outside mailbox (IMAP)
 
@@ -1879,7 +1880,14 @@ hasn't named yet, Send stops once and names them.
   ciphertext record who got what. The reader shows "Partly encrypted" or "Not end-to-end
   encrypted" from them. A message sent without any signature and without any key has no such record.
   The headers hold bare addresses. Whether a header is there decides the label, not whether its
-  entries can be shown: what isn't an address is never shown, and still counts.
+  entries can be shown: what isn't an address is never shown, and still counts. They count only in
+  the Sent folder, since anybody can write them into a message of theirs.
+- **A readable message sealed for storage:** the server writes `X-KyPost-Readable-Recipients` with To,
+  Cc and Bcc into its own ciphertext when it seals a Sent copy (`EncryptOwnCopyMIME`), so the reader
+  says "Not end-to-end encrypted" there too. Copies sealed before that have no record and read as
+  encrypted without saying by whom.
+- **What no app takes, though the server would:** quoted local parts, IP addresses after the `@`, and
+  zero-width joiners in a domain. The app names the entry, and nothing is sent.
 
 ### Phones that signed in natively
 
