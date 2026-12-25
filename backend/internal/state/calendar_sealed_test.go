@@ -82,6 +82,12 @@ func TestCalendarSendRows(t *testing.T) {
 	older(again, later, false)
 	older(other, later, false)
 	older(newer, at.Add(time.Hour), false, "j1") // left without a mark: its job may be there
+	// Never another person's, whatever its tag says.
+	theirs := row("m4", "j6")
+	theirs.UserID, theirs.Mailbox = "u2", "u2"
+	claim(&theirs, later, SealedFree, "j6")
+	older(theirs, at.Add(time.Hour), false)
+	older(newer, at.Add(time.Hour), false, "j1")
 
 	must := func(err error) {
 		t.Helper()

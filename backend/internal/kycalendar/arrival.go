@@ -146,9 +146,10 @@ func (t *Tags) Invitation(owner, uid, organizer string) string {
 	return t.tag("invitation", owner, uid, organizer)
 }
 
-// Event stands for one event of sender's to one guest, to find an older message about it.
-func (t *Tags) Event(sender, uid, from, guest string) string {
-	return t.tag("event", sender, uid, from, guest)
+// Event stands for one event of sender's to one guest, to find an older message about it. It names
+// the sender because a uid is no secret: every guest knows it.
+func (t *Tags) Event(org, sender, uid, from, guest string) string {
+	return t.tag("event", org, sender, uid, from, guest)
 }
 
 // Sender and Domain stand for a sender and their domain among one person's waiting parts.

@@ -75,6 +75,15 @@ func TestTagsKeepTheirUsesApart(t *testing.T) {
 		}
 		seen[tag] = true
 	}
+	event := []string{"o", "u", "uid", "from", "guest"}
+	tag := func(f []string) string { return tags.Event(f[0], f[1], f[2], f[3], f[4]) }
+	for i := range event {
+		changed := append([]string{}, event...)
+		changed[i] += "x"
+		if tag(changed) == tag(event) {
+			t.Errorf("an event's tag leaves out field %d", i)
+		}
+	}
 	again, err := LoadTags()
 	if err != nil || again.Sender("u", "x") != tags.Sender("u", "x") {
 		t.Fatal("another process makes another tag", err)

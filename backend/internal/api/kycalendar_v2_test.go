@@ -418,6 +418,51 @@ func TestCalendarSendSupersedes(t *testing.T) {
 	}
 }
 
+// Every guest knows an event's UID. Messages of two people, in one organization or in two, with the
+// same UID to the same guest neither end each other nor wait for each other.
+func TestCalendarSendSupersedesOnlyOnesOwn(t *testing.T) {
+	fx := newCalendarFixture(t)
+	mine := fx.a
+	as := func(m orgMember) {
+		on := true
+		check(fx.orgFixture, config.UpdateUserSettings(fx.srv.userSettingsPath(m.ID), func(st *config.UserSettings) error { st.KyCalendar = &on; return nil }))
+		fx.a, fx.from, fx.sub, fx.iss = m, hostedAddress(fx.orgFixture, m.User, ""), m.SSOSub, m.SSOIssuer
+	}
+	send := func(method string, sequence int) string {
+		t.Helper()
+		m := fx.mail(method, outsider)
+		if status, got := fx.post(fx.body(m, fx.event(method, fx.from, outsider, sequence))); status != 202 || got != "queued" {
+			t.Fatal(method, fx.sub, status, got)
+		}
+		fx.dueNow(fx.row(m.MessageID).Job)
+		return m.MessageID
+	}
+	people := []orgMember{mine, fx.other, fx.b}
+	var first []string
+	for _, m := range people {
+		as(m)
+		first = append(first, send("REQUEST", 0))
+	}
+	for i, m := range people {
+		as(m)
+		if got := fx.ask(first[i]); got[0] != "waiting" {
+			t.Errorf("%s: %s after the others' messages", m.SSOSub, got)
+		}
+	}
+	for i, m := range people {
+		as(m)
+		if got := fx.ask(first[i], send("CANCEL", 1)); !slices.Equal(got, []string{"failed superseded", "waiting"}) {
+			t.Errorf("%s: %s after a cancellation of one's own", m.SSOSub, got)
+		}
+		for j := i + 1; j < len(people); j++ {
+			as(people[j])
+			if got := fx.ask(first[j]); got[0] != "waiting" {
+				t.Errorf("%s: %s after another's cancellation", people[j].SSOSub, got)
+			}
+		}
+	}
+}
+
 // A waiting message is checked again before it goes, and its end is told to KyCalendar alone.
 func TestCalendarSendEnds(t *testing.T) {
 	fx := newCalendarFixture(t)
