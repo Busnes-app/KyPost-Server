@@ -85,7 +85,10 @@ function addressOfEntry(entry: string): string {
   return candidate.includes("@") ? candidate : "";
 }
 
-/** The address of a single sender: the last <...> when the value ends with one, whatever the name holds. */
+/**
+ * The address of the sender: the last <...> when the value ends with one, whatever the name holds. Of
+ * two senders this is one of them: the server lists them in no fixed order.
+ */
 export function firstAddressFromText(value: string): string {
   const last = /<[^<>]*>\s*$/.exec(value);
   if (last) return addressOfEntry(last[0]);

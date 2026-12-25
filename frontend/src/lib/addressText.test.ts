@@ -45,6 +45,17 @@ describe("firstAddressFromText", () => {
   });
 });
 
+// The server lists the senders of such a message in no fixed order (TestOverviewFromEmailSenderBindingAddress)
+// and binds none of them, so no place in the list means more than another.
+describe("a From with two senders", () => {
+  it("shows one of the two, never one from a name", () => {
+    expect(firstAddressFromText("Ann <ann@x.test>, Bob <bob@x.test>")).toBe("bob@x.test");
+    expect(firstAddressFromText("Bob <bob@x.test>, Ann <ann@x.test>")).toBe("ann@x.test");
+    expect(firstAddressFromText('bob@x.test, "S, evil@planted.test" <ann@x.test>')).toBe("ann@x.test");
+    expect(firstAddressFromText('"S, evil@planted.test" <ann@x.test>, bob@x.test')).toBe("ann@x.test");
+  });
+});
+
 describe("listAddressesFromText", () => {
   it("splits a recipient list on commas", () => {
     expect(listAddressesFromText("Bob <bob@corp.com>, carol@corp.com")).toEqual(["bob@corp.com", "carol@corp.com"]);
