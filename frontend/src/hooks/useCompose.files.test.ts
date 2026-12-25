@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, renderHook, screen } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { createElement } from "react";
 import { ComposeWindow } from "../components/ComposeWindow";
 
@@ -134,5 +134,47 @@ describe("outbound file rule", () => {
     const attach = screen.getByRole("button", { name: "Attach", hidden: true });
     expect((attach as HTMLButtonElement).disabled).toBe(true);
     expect(attach.getAttribute("title")).toMatch(/first payment/);
+  });
+
+  for (const encrypt of [false, true]) {
+    it(`refuses a picture in the text like a file, ${encrypt ? "encrypted" : "readable"}`, async () => {
+      session.clientProtected = encrypt;
+      const { result } = renderHook(() => useCompose({ userId: "u1", mailboxes: [], outboundFiles: rule }));
+      act(() => {
+        result.current.openDraftInCompose({ sentTo: "bob@outside.test", subject: "s", body: '<p>hi<img src="data:image/png;base64,AAAA"></p>', attachments: [] });
+        result.current.setComposeEncrypt(encrypt);
+      });
+      await act(() => result.current.sendComposeEmail());
+      expect(postJSON).not.toHaveBeenCalled();
+      expect(sendClientEncryptedMail).not.toHaveBeenCalled();
+      expect(result.current.composeError).toMatch(/outside recipients \(bob@outside.test\)/);
+    });
+  }
+
+  it("doesn't take a pasted or dropped picture during warm-up, but text", async () => {
+    const { result, rerender } = renderHook(({ allowed }) => useCompose({ userId: "u1", mailboxes: [], outboundFiles: { ...rule, allowed } }), { initialProps: { allowed: false } });
+    const host = document.createElement("div");
+    document.body.append(host);
+    act(() => { result.current.openDraftInCompose({ sentTo: "ann@krotri.test", subject: "s", body: "<p>hi</p>", attachments: [] }); result.current.quillEditorRef(host); });
+    await waitFor(() => expect(host.querySelector(".ql-editor")).toBeTruthy(), { timeout: 10_000 });
+    const editor = host.querySelector(".ql-editor")!;
+    const picture = new File(["x"], "a.png", { type: "image/png" });
+    const give = (type: "paste" | "drop", files: File[], html = "") => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(event, type === "paste" ? "clipboardData" : "dataTransfer", { value: { files, getData: (t: string) => (t === "text/html" ? html : "") } });
+      const reached = vi.fn();
+      editor.addEventListener(type, reached, { once: true });
+      act(() => { editor.dispatchEvent(event); });
+      editor.removeEventListener(type, reached);
+      return reached.mock.calls.length > 0;
+    };
+    for (const [type, files, html] of [["paste", [picture], ""], ["drop", [picture], ""], ["paste", [], '<img src="data:image/png,x">']] as const) {
+      expect(give(type, [...files], html), type).toBe(false);
+      expect(result.current.composeError).toMatch(/first payment/);
+    }
+    expect(host.querySelector("img")).toBeNull();
+    rerender({ allowed: true });
+    expect(give("drop", [])).toBe(true);
+    host.remove();
   });
 });
