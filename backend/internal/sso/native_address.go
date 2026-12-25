@@ -408,7 +408,9 @@ func (s *LifecycleStore) changeNativeAddress(ctx context.Context, stateRoot, add
 		return NativeAddress{}, err
 	}
 	x, exists := f.stored.Addresses[address]
-	if !exists {
+	// A purge writes its tombstones before its ledger commit: stopped in between, it leaves
+	// a reserved address that must not pass on.
+	if !exists || x.State == "reserved" {
 		if err := s.tombstoned(address); err != nil {
 			return NativeAddress{}, err
 		}
