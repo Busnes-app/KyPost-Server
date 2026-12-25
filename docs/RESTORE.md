@@ -507,19 +507,12 @@ Before you start, have ready:
 `GET /api/admin/native-recovery/status` shows at any time where the run stands
 ([what it says](#reading-release-status)). "The status" below means this answer.
 
-The calls to KyIdentity are described in its `KYPOST_RECOVERY_EVIDENCE.md`.
-Send each of its signed answers unchanged as one JSON object. Decoding the answer and writing it
-again breaks its signature. The answers hold names and addresses: keep them on your own computer
-and delete them after the release.
-
-
-| Field | What it holds |
-| --- | --- |
-| `bodyBase64` | the exact bytes of the answer, in standard base64 |
-| `signature` | the header `X-KySignOn-Signature` |
-| `timestamp` | the header `X-KySignOn-Timestamp` |
-| `eventType` | the header `X-KySignOn-Event-Type` |
-| `eventId` | the header `X-KySignOn-Event-ID` |
+**KyIdentity's signed answers.** Steps 3 and 6 need them. At KyIdentity, a global administrator opens
+Suite sync › ⋯ at this server's connection › **Sign for a recovery**, pastes one request, checks
+what is shown and confirms. The dialog gives the answer to copy or to save as a file, ready to send
+to KyPost. Send it unchanged. The answers hold names and addresses: keep them on your own computer
+and delete them after the release. The routes behind the dialog, and the form of the answer for
+your own tools, are in KyIdentity's `KYPOST_RECOVERY_EVIDENCE.md`.
 
 After a restore KyIdentity usually shows this server's connection as `failing`. A run goes on
 all the same: it uses evidence version 2. Version 1, for self-hosted servers with up to 256
@@ -530,8 +523,15 @@ people, is refused by KyIdentity until the connection works again.
    Needs a confirmation. The answer has `run`: the `nonce`, `expiresAt`, and in `requests` one ready request for each part.
 2. **Resync.** At KyIdentity, `POST /api/admin/systems/{id}/resync` with `{"nonce":"…"}`, the nonce
    of the run. Without it the release is refused: nobody would hear of a person who joined after
-   the backup.
-3. **Parts.** Send each entry of `requests` to KyIdentity's `recovery-evidence` and its answer to
+   the backup. The "Resync directory" button there sends no nonce, so it doesn't count. In the
+   browser console of a tab that is signed in to KyIdentity:
+
+   ```js
+   const { csrfToken } = await (await fetch('/api/auth/csrf')).json();
+   (await fetch('/api/admin/systems/ID/resync', { method: 'POST', body: JSON.stringify({ nonce: 'NONCE' }),
+     headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken } })).status; // 200 when it is queued
+   ```
+3. **Parts.** Get each entry of `requests` signed, one at a time, and send the answer to
    `POST /api/admin/native-recovery/part`, in any order. This asks for no confirmation, but for
    the administrator's session. `run.missingParts` in the status names what is still missing.
 4. **People without a record.** `run.withoutRecord` lists people KyIdentity has no record of. A new
@@ -547,10 +547,9 @@ people, is refused by KyIdentity until the connection works again.
    `run.failed` says why somebody could not be repaired; they are tried again every minute.
    The repair ends every session from before it, on a hosted cell yours too: a
    `401` in the middle means that your own account was just done. Sign in again; the run goes on.
-6. **Release.** When `run.repairedAt` is set, get KyIdentity's statement: `POST
-   /api/admin/systems/{id}/recovery-release` with `{"version":2,"nonce":"…"}`. It is valid for 5
-   minutes, and your confirmation at KyPost falls into them, so have the second factor at hand
-   first. Then send it: `POST /api/admin/native-recovery/release` with
+6. **Release.** When `run.repairedAt` is set, get KyIdentity's statement the same way, for the
+   request `{"version":2,"nonce":"…"}`. It is valid for 5 minutes, and your confirmation at KyPost
+   falls into them, so have the second factor at hand first. Then send it: `POST /api/admin/native-recovery/release` with
    `{statement}`, self-hosted also `authSecret`, and on a server with the bundled receiver
    `confirm`. Needs a confirmation, also within these 5 minutes. The refusal
    says how many updates are still open and names the first 50 people. Wait and get a new
@@ -561,7 +560,6 @@ people, is refused by KyIdentity until the connection works again.
    the server is still held, send the release again. A mailbox or account store it can't
    read is named in the refusal and never left out: read the cause in the log and repair that store,
    or restore again.
-
 7. **Start normally.** The server is released, but not finished. Stop KyPost, remove
    `KYPOST_NATIVE_RESTORE_RELEASE`, run `kypost-server accept-replica-config` once and start again
    ([the whole order](OPERATIONS.md#after-restoring-a-hosted-database)). Receiving starts only now.
