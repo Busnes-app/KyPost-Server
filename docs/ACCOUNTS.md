@@ -110,7 +110,8 @@ out. Only a completed deletion, or a move to another cell, ends the sign-ins for
 What the organisation's people sent to outsiders waits as well: a one-time link to a message, a
 QR code for a PGP key and a KyPulse confirmation link answer "try again later" without naming the
 organisation, stay unused, and keep their own end date. The same holds while the app is turned
-off for the person they belong to. Published PGP keys (WKD) stay available, so that nobody
+off for the person they belong to. A link that was used, has run out, or whose owner is disabled
+or gone for good is dead instead, as any expired link. Published PGP keys (WKD) stay available, so that nobody
 falls back to unencrypted mail.
 
 While the deletion is scheduled, or KyIdentity allows it for a suspended organisation, the page offers **Download your data**: a sign-in for the mail export

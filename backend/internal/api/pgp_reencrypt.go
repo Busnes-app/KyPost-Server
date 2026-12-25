@@ -291,6 +291,9 @@ func (s *Server) handlePGPReencryptRaw(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "failed to fetch message"})
 		return
 	}
+	if !s.stillServed(w, r) {
+		return
+	}
 	if int64(len(raw)) > mailmsg.MaxInboundMessageBytes {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "message exceeds maximum size"})
 		return
