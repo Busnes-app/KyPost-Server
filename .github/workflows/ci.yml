@@ -409,7 +409,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: [stores, api-1, api-2]
+        leg: [stores, api-1, api-2, api-3, api-4]
     services:
       postgres:
         image: mirror.gcr.io/library/postgres:18.7-trixie@sha256:c699303802144847d238196173655dbbecf7a96aeca1565f2b02eb671a1f0b6b
@@ -498,7 +498,7 @@ jobs:
             exit
           fi
           go test -race -list . ./internal/api/ | grep -E '^(Test|Example|Fuzz)' | LC_ALL=C sort > "$RUNNER_TEMP/all"
-          awk -v s="${LEG#api-}" -v n=2 'NR % n == s % n' "$RUNNER_TEMP/all" > "$RUNNER_TEMP/mine"
+          awk -v s="${LEG#api-}" -v n=4 'NR % n == s % n' "$RUNNER_TEMP/all" > "$RUNNER_TEMP/mine"
           echo "$(wc -l < "$RUNNER_TEMP/mine") of $(wc -l < "$RUNNER_TEMP/all") top-level tests"
           test -s "$RUNNER_TEMP/mine"
           go test -race -count=1 -timeout=30m -run "^($(paste -sd'|' "$RUNNER_TEMP/mine"))\$" ./internal/api/
