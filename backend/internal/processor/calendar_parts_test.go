@@ -42,7 +42,7 @@ func newPartsFixture(t *testing.T) *partsFixture {
 	t.Helper()
 	t.Setenv("SECRET_DIR", t.TempDir())
 	p, fake := newForwardPoller(t)
-	p.orgGate = &tenancy.Gate{}
+	p.orgGate = orgGateFunc(func() error { return nil })
 	accounts, err := users.LoadOrMigrate(t.Context(), p.configDir, "")
 	if err != nil {
 		t.Fatal(err)
@@ -259,6 +259,122 @@ func TestCalendarPartsWaitTogether(t *testing.T) {
 	}
 }
 
+// Each answer that isn't KyCalendar's own ends the pass too, as does an outage when a key is asked
+// for: neither the other keys nor the parts wait for it one by one.
+func TestCalendarPassEndsWithoutAnAnswer(t *testing.T) {
+	answers := map[string]struct {
+		status int
+		answer string
+		goesOn bool
+	}{
+		"a secret that isn't known": {http.StatusUnauthorized, `{"outcome":"bad_signature"}`, false},
+		"a 404 of something else":   {http.StatusNotFound, `{"outcome":"no_route"}`, false},
+		"a page":                    {http.StatusOK, `<html>`, false},
+		"a page for a 403":          {http.StatusForbidden, `<html>`, false},
+		"down":                      {http.StatusBadGateway, ``, false},
+		"too many":                  {http.StatusTooManyRequests, `{"outcome":"rate_limited"}`, false},
+		"this account's inbox":      {http.StatusConflict, `{"outcome":"inbox_full"}`, true},
+		"this account":              {http.StatusForbidden, `{"outcome":"account_off"}`, true},
+	}
+	for name, c := range answers {
+		t.Run("part/"+name, func(t *testing.T) {
+			f := newPartsFixture(t)
+			for range 3 {
+				f.arrive(t)
+			}
+			f.fake.status, f.fake.answer = c.status, c.answer
+			f.p.HandOverCalendarParts(t.Context())
+			if got := len(f.fake.bodies); c.goesOn && got != 3 || !c.goesOn && got != 1 {
+				t.Fatalf("%d requests", got)
+			}
+		})
+		t.Run("key/"+name, func(t *testing.T) {
+			f := newPartsFixture(t)
+			f.arrive(t)
+			for _, id := range []string{f.user.ID, "gone-1", "gone-2"} { // the two others need no answer
+				if err := f.store.WantCalendarKey(t.Context(), id, partsOrg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.fake.inboxKey = func() (int, string) { return c.status, c.answer }
+			f.p.HandOverCalendarParts(t.Context())
+			if f.fake.keyAsks > 1 || len(f.fake.bodies) == 1 != c.goesOn {
+				t.Fatalf("%d keys asked for, %d parts posted", f.fake.keyAsks, len(f.fake.bodies))
+			}
+		})
+	}
+}
+
+// Fifty people whose key is wanted cost an outage one request.
+func TestCalendarKeysWaitTogether(t *testing.T) {
+	f := newPartsFixture(t)
+	for i := range 5 {
+		id := "sub-key-" + strings.Repeat("x", i+1)
+		u, err := f.p.users.CreateSSOUserIssuer(partsIssuer, id, users.RoleUser, id, id, id+"@x.test", partsOrg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := config.UpdateUserSettings(f.p.userSettingsPath(u.ID), func(s *config.UserSettings) error { on := true; s.KyCalendar = &on; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.store.WantCalendarKey(t.Context(), u.ID, partsOrg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.arrive(t)
+	answer := f.fake.inboxKey
+	f.fake.inboxKey = func() (int, string) { return http.StatusServiceUnavailable, "" }
+	f.p.HandOverCalendarParts(t.Context())
+	if f.fake.keyAsks != 1 || len(f.fake.bodies) != 0 {
+		t.Fatalf("%d keys asked for, %d parts posted", f.fake.keyAsks, len(f.fake.bodies))
+	}
+	f.fake.inboxKey = answer
+	f.p.HandOverCalendarParts(t.Context())
+	if f.fake.keyAsks != 5 || len(f.fake.bodies) != 1 {
+		t.Fatalf("then %d keys asked for, %d parts posted: the four others are due at once", f.fake.keyAsks, len(f.fake.bodies))
+	}
+}
+
+// While an organisation is suspended nothing is asked and nothing leaves; its parts wait.
+func TestCalendarPartsWaitForASuspendedOrganisation(t *testing.T) {
+	f := newPartsFixture(t)
+	f.accept(t, &ingress.CalendarPart{Ask: true})
+	f.arrive(t)
+	f.p.orgGate = orgGateFunc(func() error { return tenancy.ErrNotServed })
+	f.p.HandOverCalendarParts(t.Context())
+	if f.fake.keyAsks != 0 || len(f.fake.bodies) != 0 || f.waiting(t) != 2 {
+		t.Fatalf("%d keys asked for, %d posted, %d rows", f.fake.keyAsks, len(f.fake.bodies), f.waiting(t))
+	}
+	f.calendar(t, false) // not even then is anything dropped
+	f.p.HandOverCalendarParts(t.Context())
+	if f.waiting(t) != 2 {
+		t.Fatalf("%d rows", f.waiting(t))
+	}
+	f.calendar(t, true)
+	f.p.orgGate = orgGateFunc(func() error { return nil })
+	part, err := f.store.ClaimCalendarPart(t.Context(), time.Now().Add(2*time.Hour))
+	if err != nil || part == nil {
+		t.Fatal("the part didn't wait", err)
+	}
+	if reached, err := f.p.handOverCalendarPart(t.Context(), *part); !reached || err != nil || len(f.fake.bodies) != 1 {
+		t.Fatal("not handed over afterwards", reached, err)
+	}
+}
+
+// Somebody switches their calendar off while its key is asked for: the answer isn't kept.
+func TestCalendarKeyIsNotKeptAfterTheSwitch(t *testing.T) {
+	f := newPartsFixture(t)
+	f.accept(t, &ingress.CalendarPart{Ask: true})
+	f.fake.inboxKey = func() (int, string) {
+		f.calendar(t, false)
+		return http.StatusOK, f.keyAnswer(f.key())
+	}
+	f.p.HandOverCalendarParts(t.Context())
+	if f.fake.keyAsks != 1 || f.stored(t).Hash != "" {
+		t.Fatalf("%d asked, key %q", f.fake.keyAsks, f.stored(t).Hash)
+	}
+}
+
 // KyPost acts for nobody who is paused, and holds nothing for somebody who is gone or doesn't want it.
 func TestCalendarPartsFollowTheAccount(t *testing.T) {
 	f := newPartsFixture(t)
@@ -278,7 +394,7 @@ func TestCalendarPartsFollowTheAccount(t *testing.T) {
 	if err := f.store.WantCalendarKey(t.Context(), f.user.ID, partsOrg); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.store.SetCalendarKey(t.Context(), ingress.CalendarKey{Owner: f.user.ID, Hash: "x"}, time.Now()); err != nil {
+	if err := f.store.SetCalendarKey(t.Context(), ingress.CalendarKey{Owner: f.user.ID, Hash: "x"}); err != nil {
 		t.Fatal(err)
 	}
 	f.p.HandOverCalendarParts(t.Context())
@@ -362,42 +478,40 @@ func TestCalendarKeyAnswers(t *testing.T) {
 	}
 }
 
-// Mail that arrived after the account's key was known is the receiving process's: the poller
-// forwards only what came before, and what came into another mailbox.
+// What the receiving process looked at carries the store's mark, and the poller leaves it alone. Any
+// other mail it forwards as before, whatever its Date header says.
 func TestPollerLeavesPartsTakenAtArrival(t *testing.T) {
 	f := newPartsFixture(t)
 	stubAlignment(t, map[string]string{"From: alice@example.com": "alice@example.com"})
 	uc := userCtx{id: f.user.ID, kycalSub: "sub-1", kycalIssuer: partsIssuer, kycalOrg: partsOrg,
 		mail: inviteMailClient{&noopMailClient{}, map[int][]byte{7: inviteMail("alice@example.com", deferICS)}}}
-	forward := func(uc userCtx, at time.Time) int {
-		t.Helper()
-		before := len(f.fake.bodies)
-		f.p.forwardInvitation(t.Context(), uc, imapadapter.Message{ID: "7", HasAttachments: true, AtUTC: at.UTC().Format(time.RFC3339)})
-		return len(f.fake.bodies) - before
-	}
-	later := time.Now().Add(time.Hour)
-	if forward(uc, later) != 1 {
-		t.Fatal("without a key the poller forwards as before")
-	}
-	// To a KyCalendar that takes version 2 it goes as such, with the weaker proof.
-	if f.openV2(t, f.fake.bodies[0], f.fake.ids[0], string(calpart.SenderPartly)) != deferICS {
-		t.Fatal("another object")
-	}
 	f.accept(t, &ingress.CalendarPart{Ask: true})
 	f.p.HandOverCalendarParts(t.Context())
 	if f.stored(t).Hash == "" {
 		t.Fatal("no key")
 	}
-	if forward(uc, later) != 0 {
-		t.Fatal("handed over twice")
+	forward := func(uc userCtx, at time.Time, keywords ...string) int {
+		t.Helper()
+		before := len(f.fake.bodies)
+		f.p.forwardInvitation(t.Context(), uc, imapadapter.Message{ID: "7", HasAttachments: true, Keywords: keywords, AtUTC: at.UTC().Format(time.RFC3339)})
+		return len(f.fake.bodies) - before
 	}
-	if forward(uc, time.Now().Add(-time.Hour)) != 1 {
-		t.Fatal("mail from before the key is lost")
+	native := uc
+	native.mail = nativeInvites{uc.mail}
+	for _, at := range []time.Time{time.Now().Add(time.Hour), time.Now().Add(-100 * time.Hour)} {
+		if forward(native, at, "Work", imapadapter.CalendarKeyword) != 0 {
+			t.Fatal("handed over twice")
+		}
+		if forward(native, at, "Work") != 1 {
+			t.Fatal("a mail that nobody looked at is lost")
+		}
 	}
-	extra := uc
-	extra.mailbox = "another-mailbox"
-	if forward(extra, later) != 1 {
-		t.Fatal("another mailbox's mail is lost")
+	// To a KyCalendar that takes version 2 it goes as such, with the weaker proof.
+	if f.openV2(t, f.fake.bodies[0], f.fake.ids[0], string(calpart.SenderPartly)) != deferICS {
+		t.Fatal("another object")
+	}
+	if forward(uc, time.Now(), imapadapter.CalendarKeyword) != 1 {
+		t.Fatal("in an outside mailbox the word means nothing")
 	}
 }
 
