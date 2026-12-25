@@ -12,6 +12,7 @@ import { loadPGPSession } from "../../lib/pgpSession";
 import { loadProgress, storeProgress, type Progress } from "../../lib/exportProgress";
 import { FILE_BYTES, opener, runReadableExport, STOP_AND_SAVE, WHY, type KeptMessage } from "../../lib/readableExport";
 import type { Kept } from "../../lib/readableMail";
+import { holdReload } from "../../lib/reloadHold";
 
 type Mailbox = { id: string; addresses: { address: string }[] };
 type Format = "readable" | "mbox" | "eml-zip";
@@ -19,6 +20,8 @@ type Format = "readable" | "mbox" | "eml-zip";
 type Run = { messages: number; total: number; files: number; waiting: "" | "organization" | "server"; kept: Progress["kept"]; end?: string; failed?: boolean };
 /** Kept messages named on the page; the text file in each zip names all of them. */
 const SHOWN = 200;
+/** How long after its end a run keeps the page from reloading, so the browser can take the last file. */
+const LAST_FILE_MS = 30_000;
 
 // The only URL the server mints; anything else is not followed.
 const exportURL = /^\/api\/export\/[0-9a-f]{64}$/;
@@ -56,11 +59,12 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
   // What to do once the key is unlocked, and the dialog that asks for it.
   const [unlock, setUnlock] = useState<(() => void) | null>(null);
   const running = useRef<AbortController | null>(null);
+  const letReload = useRef<(() => void) | null>(null);
   const lastFile = useRef<{ file: Blob; name: string } | null>(null);
   const active = run !== null && run.end === undefined;
 
   // Leaving the page ends the run, and nothing readable is saved after a sign-out.
-  useEffect(() => () => running.current?.abort(), []);
+  useEffect(() => () => { running.current?.abort(); letReload.current?.(); }, []);
   useEffect(() => {
     if (!active) return;
     const ask = (e: BeforeUnloadEvent) => e.preventDefault();
@@ -135,6 +139,9 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
 
   async function read(url: string, folders: string[], total: number, from: Progress, keys: string[] | null) {
     const control = running.current = new AbortController();
+    // The settings page reloads some minutes after its password, and any request does when the session ends.
+    letReload.current?.();
+    const release = letReload.current = holdReload();
     // Phones stop a page whose screen goes dark.
     const awake = await navigator.wakeLock?.request("screen").catch(() => null);
     setKept([]);
@@ -160,8 +167,9 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
         kept: m => setKept(list => list.length < SHOWN ? [...list, m] : list),
       });
       if (control.signal.aborted && control.signal.reason !== STOP_AND_SAVE) return;
-      if (result.why === "done") storeProgress(userId, null);
-      else setEarlier(loadProgress(userId));
+      const stored = loadProgress(userId);
+      if (result.why === "done" && stored) storeProgress(userId, { ...stored, done: true });
+      else setEarlier(stored);
       setRun({
         ...now, waiting: "", failed: result.why === "failed",
         end: result.why === "done" ? "Your copy is complete."
@@ -169,6 +177,7 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
           : result.why === "failed" ? `The export stopped: ${result.message}` : "Stopped. What was read is saved.",
       });
     } finally {
+      window.setTimeout(release, LAST_FILE_MS);
       void awake?.release().catch(() => {});
       if (running.current === control) running.current = null;
     }
@@ -220,7 +229,11 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
         <p role="status">Your mail is encrypted, and this browser doesn't have the key that opens it. Unlock it with your {ACCOUNT_NAME} account, then start the export again. A copy exactly as stored needs no key.</p>
         <button type="button" className="button secondary" onClick={() => void signInForKey()}>Unlock with {ACCOUNT_NAME} Account</button>
       </>}
-      {earlier && !active && mailboxes.some(m => m.id === earlier.mailbox) && <div className="config-card">
+      {earlier?.done && !active && <div className="config-card">
+        <p>Your last readable copy is complete: {count(earlier.messages, "message")} in {count(earlier.files, "file")}.{Object.keys(earlier.kept).length > 0 && " Messages that could not be opened are listed in messages-still-encrypted.txt in each file."}</p>
+        <button type="button" className="button secondary" onClick={() => { storeProgress(userId, null); setEarlier(null); }}>OK</button>
+      </div>}
+      {earlier && !earlier.done && !active && mailboxes.some(m => m.id === earlier.mailbox) && <div className="config-card">
         <p>An earlier readable copy is not complete: {count(earlier.messages, "message")} in {count(earlier.files, "file")} so far. Continue goes on after them.</p>
         {!ssoSession && <p>Enter your account password below first.</p>}
         <div className="actions">

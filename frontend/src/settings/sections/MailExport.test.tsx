@@ -7,6 +7,7 @@ import { withSSOStepUp } from "../../api/stepup";
 import { bindSessionUser } from "../../api/client";
 import { MailExport } from "./MailExport";
 import { loadProgress, storeProgress } from "../../lib/exportProgress";
+import { reloadPage } from "../../lib/reloadHold";
 import { STOP_AND_SAVE, type RunOptions, type Stop } from "../../lib/readableExport";
 
 vi.mock("../../api/auth", async (original) => ({
@@ -186,8 +187,40 @@ it("makes a readable copy by default, with the keys of this browser, and shows h
   expect(screen.getByText(/1 message could not be opened/)).toBeTruthy();
   expect(screen.getByText("1: damaged, or encrypted in a way this page can't read")).toBeTruthy();
   expect(screen.getByText(/a@b\.test/)).toBeTruthy();
-  expect(loadProgress("user-1")).toBeNull();
   expect(assign).not.toHaveBeenCalled();
+  // A page that was reloaded meanwhile still says so, and offers nothing to continue.
+  cleanup();
+  view(sso);
+  expect(await screen.findByText(/Your last readable copy is complete: 5 messages in 1 file/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "OK" }));
+  expect(loadProgress("user-1")).toBeNull();
+});
+
+it("keeps the page from reloading until the last file is taken, and not after the page was left", async () => {
+  const reload = vi.fn();
+  vi.stubGlobal("location", { ...window.location, assign, reload });
+  exportAnswer = readable;
+  loadPGPSession.mockResolvedValue({ bootstrap: { hasIdentity: false } });
+  const end = openRun();
+  view(sso);
+  await press("Export mail");
+  await waitFor(() => expect(runReadableExport).toHaveBeenCalled());
+  reloadPage(); // the settings page's own timer, or a request that found the session ended
+  vi.useFakeTimers();
+  await act(async () => { end({ why: "confirm" }); await vi.advanceTimersByTimeAsync(29_000); });
+  expect(reload).not.toHaveBeenCalled();
+  await act(() => vi.advanceTimersByTimeAsync(2_000));
+  expect(reload).toHaveBeenCalledTimes(1);
+  vi.useRealTimers();
+  openRun();
+  await press("Export mail");
+  await waitFor(() => expect(runReadableExport).toHaveBeenCalledTimes(2));
+  reloadPage();
+  cleanup();
+  expect(reload).toHaveBeenCalledTimes(2);
+  reloadPage();
+  expect(reload).toHaveBeenCalledTimes(3);
 });
 
 it("asks to unlock the key first, takes mail as it is without one, and never starts without a needed key", async () => {

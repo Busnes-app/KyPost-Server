@@ -113,8 +113,8 @@ organisation, stay unused, and keep their own end date. The same holds while the
 off for the person they belong to. Published PGP keys (WKD) stay available, so that nobody
 falls back to unencrypted mail.
 
-While the deletion is scheduled, or KyIdentity allows it for a suspended organisation, the page offers **Download your data**: a sign-in for the mail export
-and nothing else, for an hour. It replaces the browser's sign-in, so the person signs in once more
+While the deletion is scheduled, or KyIdentity allows it for a suspended organisation, the page offers **Download your data**: a sign-in for the export of mail
+and contacts and nothing else, for an hour. It replaces the browser's sign-in, so the person signs in once more
 when the organisation is active again. Phones and agent tokens never get one.
 
 Per-user data layout:

@@ -1,3 +1,5 @@
+import { reloadPage } from "../lib/reloadHold";
+
 export function toErrorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
 }
@@ -226,7 +228,7 @@ async function requestResponse(path: string, init?: RequestInit, capturedCsrfTok
     // callers that must not render an expiry as a normal failure can check for
     // it — without making "the page is about to reload" the only thing keeping
     // application state consistent.
-    window.location.reload();
+    reloadPage();
     throw new SessionExpiredError();
   }
   if (!response.ok) {

@@ -1,0 +1,3 @@
+Added
+
+- **Export a readable copy of your mail.** Settings → Account → Export Mail now makes a readable copy by default: the browser opens encrypted messages with your key and saves zip files with an mbox for each folder, attachments included. The server still can't read them. A large mailbox comes in several files, and a copy that was interrupted goes on where it stopped. Messages that can't be opened stay in the file as stored and are listed. The copy exactly as stored is still there. The files are not encrypted, so keep them somewhere safe. The same choice is on the page for downloading your data while the organisation is not active.

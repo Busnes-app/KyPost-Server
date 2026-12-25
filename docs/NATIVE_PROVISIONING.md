@@ -765,8 +765,9 @@ Export Mail; [mail import](#mail-import) is its mirror.
   `proxy_http_version 1.1;`; its default upstream protocol is 1.0). An EML zip
   is still served over HTTP/1.0, since a truncated zip lacks its central
   directory.
-- Formats hold the exact stored bytes, so PGP-encrypted messages stay
-  encrypted and the server decrypts nothing. Flags and labels are not exported.
+- mbox and EML zip hold the exact stored bytes, so PGP-encrypted messages stay
+  encrypted; the [readable copy](#readable-copy) is made in the browser. The
+  server decrypts nothing. Flags and labels are not exported.
   mbox is mboxrd: a `From <envelope sender> <asctime UTC>` separator
   (`MAILER-DAEMON` when no delivery receipt holds a sender, or it contains
   whitespace or control characters), one `>` added to every `^>*From ` line,
@@ -782,7 +783,44 @@ Export Mail; [mail import](#mail-import) is its mirror.
 - Each export is audited as `mail export` with actor, target (the mailbox),
   folder, format, `messages` and `bytes` as integers, a random per-grant
   `correlation_id` (never the token) and result (`authorized`, `started`,
-  `finished`, `failed`, `refused`); never subjects or addresses.
+  `finished`, `failed`, `refused`, and `part` for one part of a readable copy);
+  never subjects or addresses.
+
+#### Readable copy
+
+The page's default. The browser takes the stored messages, opens them with every
+key of the person's keyring, old ones included, and writes the files. The server
+sees no key and no plain text, and stores nothing.
+
+- `POST /api/export` with `format: "messages"` answers `{url, expiresInSeconds,
+  messages, folders}`. One confirmation covers the whole run: the grant isn't
+  spent by a part, is good for 12 hours and only in the session that got it.
+  An export-only session also gets `wrappedKey`, the account's sealed key as
+  `/api/pgp/bootstrap` would give it, since it reaches no other key route.
+- `GET /api/export/{token}/messages?folder=&after=&limit=` sends the messages of
+  one folder with an ID above `after`, oldest first: for each a JSON line `{id,
+  sender, at, size}`, then exactly `size` raw bytes. It ends with the folder, or
+  with the message that reaches `limit` bytes (at most 256 MiB), and closes with
+  the line `{"end":true,"more":bool}`; a part without that line was cut off.
+  Refusals are JSON: 410 the run ended (confirm again), 409 with `busy`
+  `organization` or `server` (try again), 404 no such folder. A grant of one kind
+  never serves the other's route. A part takes the same places as a download, so
+  others get their turn between parts.
+- A message that was encrypted when it arrived comes out byte for byte as it
+  came. Any other keeps its stored headers with the real subject and the opened
+  content under them, attachments and parts the sender signed included. A
+  signature inside the encryption is gone with it. The sender always is the one
+  the stored message names.
+- A message that can't be opened stays in the file as stored. The page counts
+  them by reason and `messages-still-encrypted.txt` in each zip lists them.
+- Files are `mail-<date>-<n>.zip`, stored without compression, with one mboxrd per
+  folder: about 250 MB each, 64 MB on a phone. One file at a time is put
+  together in memory and handed to the browser's downloads; the page writes no
+  mail to site storage.
+- Site storage holds how far the last saved file came (folder, message ID,
+  counts), until the next copy, sign-out or "Forget it". After a closed tab or an
+  ended session "Continue" goes on there in the same browser. Mail that arrives
+  in a folder already done is not in the copy.
 
 ### Mail import
 

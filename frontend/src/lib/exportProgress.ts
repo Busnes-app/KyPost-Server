@@ -12,6 +12,8 @@ export type Progress = {
   files: number;
   messages: number;
   kept: Partial<Record<Kept, number>>;
+  /** Set once the copy is complete: the page may be gone by then, and says so when it is opened again. */
+  done?: boolean;
 };
 
 const KEY = "kypost-mail-export:";
