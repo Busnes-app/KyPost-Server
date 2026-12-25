@@ -147,7 +147,7 @@ func TestTableLocksFenceAcrossHosts(t *testing.T) {
 		defer release()
 	}
 	pathA, pathB := filepath.Join(hostA, "people", "u1", "config.yaml"), filepath.Join(hostB, "people", "u1", "config.yaml")
-	release, err := config.LockUserSettings(pathA)
+	_, release, err := config.LockUserSettings(t.Context(), pathA)
 	if err != nil {
 		t.Fatal(err)
 	}

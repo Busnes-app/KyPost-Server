@@ -126,14 +126,14 @@ func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 	}
 	store, err := s.contactsFor(r)
 	if err != nil {
-		http.Error(w, "contacts unavailable", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "contacts unavailable", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	var frozen *groups.Store
 	if r.Method == http.MethodGet || native {
 		snap, err := store.Snapshot()
 		if err != nil {
-			http.Error(w, "contacts unavailable", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "contacts unavailable", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		var legacyGroups []groups.Group
@@ -144,7 +144,7 @@ func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 				legacyGroups, err = gs.List()
 			}
 			if err != nil {
-				http.Error(w, "contact groups unavailable", documentStatus(err, http.StatusInternalServerError))
+				http.Error(w, "contact groups unavailable", documentStatus(w, err, http.StatusInternalServerError))
 				return
 			}
 		}
@@ -222,7 +222,7 @@ func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		http.Error(w, "could not save contacts", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "could not save contacts", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	// Hosted mode has no plaintext group writers. Retire the frozen legacy
