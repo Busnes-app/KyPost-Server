@@ -61,6 +61,9 @@ type meDetail struct {
 	setup        encryptionSetup
 	setupErr     error
 	me           *meSnapshot
+	// exportOver: this request ended an export-only session because its organisation is
+	// active again, so an ordinary sign-in works.
+	exportOver bool
 }
 
 type meDetailKey struct{}
