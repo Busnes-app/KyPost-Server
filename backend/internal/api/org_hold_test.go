@@ -247,6 +247,10 @@ func TestExportOnHoldFromSignInToFile(t *testing.T) {
 				t.Fatal(err)
 			}
 			setOrgExport(t, db, orgA, status, true, `{}`, true)
+			// As on hosted: Alice never set up encryption, and can't in an export-only session.
+			old := defaultEncryptionPolicy
+			defaultEncryptionPolicy = shippedEncryptionPolicy
+			t.Cleanup(func() { defaultEncryptionPolicy = old })
 
 			claims := map[string]any{"sub": "alice", "preferred_username": "u_alice", "roles": []string{}, "org_id": orgA, "sid": "sid-export", "export_only": true, "amr": []string{"pwd", "otp", "mfa"}, "acr": "urn:kysignon:acr:mfa"}
 			cookies := map[string]*http.Cookie{}
