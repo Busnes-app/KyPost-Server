@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -76,6 +77,8 @@ func configStampOf(ctx context.Context, path string) configStamp {
 // credentials, checkpoint/processed state, tuning prompt, and notification
 // preferences are loaded per user.
 type Poller struct {
+	storedCopies    string       // SetStoredCopies
+	tickBegan       atomic.Int64 // UnixNano, tickLate
 	cfg             config.Config
 	cfgMu           sync.RWMutex
 	cfgPath         string
@@ -116,6 +119,8 @@ type Poller struct {
 	// legal against a concurrent Wait.
 	wg      sync.WaitGroup
 	tickSem chan struct{}
+
+	pollHook func() // for tests: called after each mailbox pass that ran
 
 	// wkdStore is the single instance-level WKD domain-claim store, shared
 	// with (the same *wkdpublish.Store instance as) the API server — see
@@ -857,6 +862,7 @@ func (p *Poller) tick() {
 		return
 	}
 
+	p.tickBegan.Store(time.Now().UnixNano())
 	endReading := p.beginPoll("", "")
 	defer endReading()
 	all, err := p.users.List()
@@ -1126,6 +1132,7 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	// key for such an alias while recipients reject it for missing the address.
 
 	// Mail stored while the owner had no usable key is sealed once they have one.
+	moreCopies := false
 	if !uc.noIncomingKey {
 		cache := uc.mailCache
 		var err error
@@ -1136,13 +1143,16 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 			p.log.Error("incoming backlog encryption paused", "user_id", u.ID, "error", err.Error())
 		} else if err := p.sealBacklog(ctx, uc, cache); err != nil {
 			p.log.Error("incoming backlog encryption paused; plaintext mail retained until it resumes", "user_id", u.ID, "error_kind", processorErrorKind(err))
+		} else if moreCopies, err = p.sealStoredCopies(ctx, uc, cache); err != nil {
+			moreCopies = true // the next tick tries again, though the mailbox is quiet
+			p.log.Error("sealing stored copies paused; what is not sealed stays as it was", "user_id", u.ID, "error_kind", processorErrorKind(err))
 		}
 	}
 
 	p.recordTick(uc, len(messages), res, checkpointHeld)
 	// Only a pass that found no mail is quiet: this one may have stopped before a body it
 	// could not read, or at the batch limit.
-	if len(messages) == 0 && res.ledgerErr == nil && res.failed == 0 && len(res.deferredIDs) == 0 && !checkpointHeld {
+	if len(messages) == 0 && res.ledgerErr == nil && res.failed == 0 && len(res.deferredIDs) == 0 && !checkpointHeld && !moreCopies {
 		p.setQuiet(key, quiet)
 	}
 	// Returned last: the work this tick did is persisted; the error only changes
@@ -1623,20 +1633,26 @@ func (p *Poller) commitCheckpoint(uc userCtx, checkpoint, next string, deferredI
 	return held
 }
 
-// recordTick logs the tick summary and persists it for the health page. Only
+// recordTick logs the summary of a tick that did something, and persists every one for the
+// health page. A line for each idle tick would push all others out of a busy server's log. Only
 // completed ticks reach here: every early return leaves the previous record so
 // its age keeps growing, which is the outage signal. A failed write is logged,
 // not returned — the tick's work is already done.
 func (p *Poller) recordTick(uc userCtx, fetched int, res tickResult, checkpointHeld bool) {
-	p.log.Info(
-		"user poll tick summary",
-		"user_id", uc.id,
-		"fetched", strconv.Itoa(fetched),
-		"processed", strconv.Itoa(res.processed),
-		"skipped_seen", strconv.Itoa(res.skippedSeen),
-		"failed", strconv.Itoa(res.failed),
-		"deferred_rate_limited", strconv.Itoa(res.rateLimited),
-	)
+	if res.processed+res.failed+res.rateLimited > 0 {
+		p.log.Info(
+			"user poll tick summary",
+			"user_id", uc.id,
+			"fetched", strconv.Itoa(fetched),
+			"processed", strconv.Itoa(res.processed),
+			"skipped_seen", strconv.Itoa(res.skippedSeen),
+			"failed", strconv.Itoa(res.failed),
+			"deferred_rate_limited", strconv.Itoa(res.rateLimited),
+		)
+	}
+	if p.pollHook != nil {
+		p.pollHook()
+	}
 	if err := uc.store.RecordPollTick(state.PollTick{
 		AtUTC:          time.Now().UTC().Format(time.RFC3339),
 		Fetched:        fetched,
@@ -2185,6 +2201,7 @@ func (p *Poller) applyFilterRules(ctx context.Context, uc userCtx, msg imapadapt
 		Keywords:  msg.Keywords,
 		Folder:    "INBOX",
 		Headers:   uc.headers[uid],
+		Encrypted: msg.PGPEncrypted,
 	}
 	outcome := rules.Evaluate(ctx, ruleInput, uc.rules)
 	if len(outcome.Matched) == 0 {

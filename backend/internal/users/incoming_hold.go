@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
 // The incoming key fence (backend/AGENTS.md, "Incoming key fence"). Every path that picks
@@ -137,8 +139,14 @@ func (s *Store) holdIncomingKeyTable(ctx context.Context, id string) (User, func
 		discard(conn)
 		free()
 	})
-	if _, err = conn.ExecContext(ctx, `SELECT pg_advisory_lock_shared(`+holdKey+`)`, s.holdName(id)); err != nil {
+	if err = dbbackend.WaitForLock(ctx, conn); err == nil {
+		_, err = conn.ExecContext(ctx, `SELECT pg_advisory_lock_shared(`+holdKey+`)`, s.holdName(id))
+	}
+	if err != nil {
 		release()
+		if dbbackend.IsLockWait(err) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			err = fmt.Errorf("%w: %w", state.ErrFenceWait, err)
+		}
 		return User{}, nil, err
 	}
 	locked = true

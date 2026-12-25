@@ -103,6 +103,9 @@ assert table, "no proxy-timeout table in docs/RUNNING.md"
 rules = {}
 for minutes, prefixes in re.findall(r"set-timeout server (\d+)m if \{ path_beg ([^}]+)\}", cfg):
     for prefix in prefixes.split():
+        # HAProxy applies every rule that matches, so the last one counts.
+        hidden = [p for p, m in rules.items() if p.startswith(prefix) and m != minutes]
+        assert not hidden, f"haproxy: the {minutes} min rule for {prefix} comes after {hidden} and replaces it"
         rules[prefix] = minutes
 # A docs route with "*" (one path segment) is a path_reg rule.
 for minutes, pattern in re.findall(r"set-timeout server (\d+)m if \{ path_reg \^([^ ]+)\$ \}", cfg):
@@ -226,6 +229,7 @@ for name, svc in services.items():
 pin = re.search(r"^\s*image:\s*(rspamd/rspamd:\S+@sha256:[0-9a-f]{64})\s*$", (root / "docker-compose.rspamd.yml").read_text(), re.M).group(1)
 replica_env = services["kypost-server"]["environment"]
 assert replica_env["KYPOST_TENANCY"] == "multi" and replica_env["KYPOST_NATIVE_RECEIVING"] == "true", "replicas do not import in multi mode"
+assert replica_env["KYPOST_INTERNAL_ENCRYPTION"] == "enforce", "replicas do not enforce encryption between members"
 assert replica_env.get("KYPOST_NATIVE_RECEIVER") in (None, "false"), "a replica runs Maddy"
 for name, ip, port in [("receiving-a", hosted["KYPOST_RECEIVING_A_IP"], "2601"), ("receiving-b", hosted["KYPOST_RECEIVING_B_IP"], "2602")]:
     rx, spam = services[name], services["rspamd-" + name[-1]]

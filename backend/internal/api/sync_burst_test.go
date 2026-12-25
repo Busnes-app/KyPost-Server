@@ -9,9 +9,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -51,7 +53,8 @@ func finishProvisioning(t *testing.T, srv *Server, rec *httptest.ResponseRecorde
 }
 
 // A burst of directory events is acknowledged without waiting for mailbox provisioning, and
-// the worker then finishes every one of them.
+// the worker then finishes every one of them. An event whose turn doesn't come within
+// syncFenceBudget is refused before anything is written, and the sender delivers it again.
 func TestDirectoryBurstIsAcknowledgedBeforeProvisioning(t *testing.T) {
 	fx, _ := newOrgFixture(t)
 	srv := fx.srv
@@ -63,8 +66,18 @@ func TestDirectoryBurstIsAcknowledgedBeforeProvisioning(t *testing.T) {
 	for i := range n {
 		wg.Go(func() {
 			sub := fmt.Sprintf("burst-%d", i)
-			rec := postDirectory(t, srv, testSyncKey, "user.created", "ev-"+sub, 1, orgUser(sub, orgA, true))
-			if status, mailbox := pendingBody(t, rec.Body.Bytes()); rec.Code != 200 || status != "applied" || mailbox != "pending" {
+			post := func() *httptest.ResponseRecorder {
+				return postDirectory(t, srv, testSyncKey, "user.created", "ev-"+sub, 1, orgUser(sub, orgA, true))
+			}
+			rec := post()
+			for rec.Code == http.StatusServiceUnavailable && rec.Header().Get("Retry-After") != "" {
+				rec = post()
+			}
+			if rec.Code != http.StatusOK {
+				t.Errorf("%s: %d %s", sub, rec.Code, rec.Body)
+				return
+			}
+			if status, mailbox := pendingBody(t, rec.Body.Bytes()); status != "applied" || mailbox != "pending" {
 				t.Errorf("%s: %d %s", sub, rec.Code, rec.Body)
 			}
 		})
@@ -209,7 +222,10 @@ func TestDirectoryRapidEventsAreAcknowledgedUnprovisioned(t *testing.T) {
 	if inline > inlineProvisionBurst {
 		t.Fatalf("%d of %d rapid events were provisioned inside their event", inline, n)
 	}
-	srv.repairPass(t.Context(), srv.ssoStore.Load().IssuerURL)
+	// On a slow disk somebody can wait out their 30 seconds for the lock; the next pass has them.
+	for range 3 {
+		srv.repairPass(t.Context(), srv.ssoStore.Load().IssuerURL)
+	}
 	for i := range n {
 		if !provisioned(t, srv, fmt.Sprintf("rapid-%d", i)) {
 			t.Fatalf("rapid-%d was not provisioned by the worker", i)
@@ -246,5 +262,121 @@ func TestInactiveArrivalIsProvisionedOnceActive(t *testing.T) {
 	srv.repairPass(t.Context(), issuer)
 	if !provisioned(t, srv, "later") {
 		t.Fatal("the worker did not provision a reactivated subject")
+	}
+}
+
+// KyIdentity delivers an event again when no answer came in time, also while the first delivery
+// is still at work, and to whichever replica answers. One of them applies it, every other hears
+// that it is applied, and nothing changes any more.
+func TestDirectoryEventDeliveredAgain(t *testing.T) {
+	for _, event := range []string{"user.created", "user.updated"} {
+		for _, elsewhere := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, another replica=%v", event, elsewhere), func(t *testing.T) {
+				if elsewhere {
+					dbbackend.RequirePostgres(t)
+				}
+				fx, _ := newOrgFixture(t)
+				srv, other := fx.srv, fx.srv
+				if elsewhere {
+					other = erasureReplica(t, srv)
+				}
+				issuer := srv.ssoStore.Load().IssuerURL
+				revision := 1
+				post := func(to *Server, sub string) *httptest.ResponseRecorder {
+					rec := postDirectory(t, to, testSyncKey, event, "ev-"+sub, revision, orgUser(sub, orgA, true))
+					for rec.Code == http.StatusServiceUnavailable && rec.Header().Get("Retry-After") != "" {
+						rec = postDirectory(t, to, testSyncKey, event, "ev-"+sub, revision, orgUser(sub, orgA, true))
+					}
+					return rec
+				}
+				answer := func(rec *httptest.ResponseRecorder) string {
+					if rec.Code != http.StatusOK {
+						return fmt.Sprintf("%d %s", rec.Code, rec.Body)
+					}
+					status, _ := pendingBody(t, rec.Body.Bytes())
+					return status
+				}
+				stored := func(sub string) string {
+					u, err := srv.users.GetBySSOSub(sub)
+					if err != nil {
+						t.Fatal(err)
+					}
+					d, known, err := srv.ssoLifecycle.Directory(issuer, sub)
+					if err != nil || !known || d.Revision != int64(revision) {
+						t.Fatalf("directory state %+v known=%v %v", d, known, err)
+					}
+					box, reserved, err := srv.ssoLifecycle.NativeAssignment(issuer, sub)
+					if err != nil || !reserved {
+						t.Fatalf("mailbox %v %v", reserved, err)
+					}
+					addresses, err := srv.ssoLifecycle.NativeAddresses()
+					if err != nil {
+						t.Fatal(err)
+					}
+					all, err := srv.users.List()
+					if err != nil {
+						t.Fatal(err)
+					}
+					raw, err := json.MarshalIndent([]any{u, d, box, addresses, len(all)}, "", " ")
+					if err != nil {
+						t.Fatal(err)
+					}
+					return string(raw)
+				}
+				subs := []string{"again-working", "again-at-once"}
+				if event == "user.updated" {
+					for _, sub := range subs {
+						rec := postDirectory(t, srv, testSyncKey, "user.created", "ev-new-"+sub, 1, orgUser(sub, orgA, true))
+						finishProvisioning(t, srv, rec, sub)
+						if got := answer(rec); got != "applied" {
+							t.Fatal(got)
+						}
+					}
+					revision = 2
+				}
+
+				// The first delivery has stored the event and is at the mailbox.
+				sub := subs[0]
+				entered, resume, first := make(chan struct{}), make(chan struct{}), make(chan *httptest.ResponseRecorder, 1)
+				var held atomic.Bool
+				srv.beforeSyncProvisionInline = func(string) {
+					if held.CompareAndSwap(false, true) {
+						close(entered)
+						<-resume
+					}
+				}
+				go func() { first <- post(srv, sub) }()
+				<-entered
+				if got := answer(post(other, sub)); got != "already_applied" {
+					t.Errorf("while the first is at work: %s", got)
+				}
+				close(resume)
+				rec := <-first
+				finishProvisioning(t, srv, rec, sub)
+				if got := answer(rec); got != "applied" {
+					t.Errorf("the first: %s", got)
+				}
+				before := stored(sub)
+				if got := answer(post(other, sub)); got != "already_applied" {
+					t.Errorf("after the first: %s", got)
+				}
+				if after := stored(sub); after != before {
+					t.Errorf("the repeat changed something:\n%s\nwas\n%s", after, before)
+				}
+
+				// All at once: one of them applies it.
+				sub = subs[1]
+				answers := make([]string, 6)
+				var wg sync.WaitGroup
+				for i := range answers {
+					wg.Go(func() { answers[i] = answer(post([]*Server{srv, other}[i%2], sub)) })
+				}
+				wg.Wait()
+				slices.Sort(answers)
+				if want := []string{"already_applied", "already_applied", "already_applied", "already_applied", "already_applied", "applied"}; !slices.Equal(answers, want) {
+					t.Errorf("at once: %q", answers)
+				}
+			})
+		}
 	}
 }

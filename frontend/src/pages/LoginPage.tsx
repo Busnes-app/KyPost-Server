@@ -11,7 +11,7 @@ import { AppMark, LoginIcon } from "./read/icons";
 import { APP_NAME, profile } from "../brand";
 import { LegalFooter } from "../components/LegalFooter";
 import { KeyringError } from "../ky-ui/keyring.js";
-import { startHostedSignIn } from "../lib/hostedKeyring";
+import { startHostedSignIn, wipeForSignOut } from "../lib/hostedKeyring";
 
 // /api/auth/login's 401 body is always one of: "invalid credentials",
 // "captcha verification failed", "security check expired, please try
@@ -34,6 +34,13 @@ function loginServerMessage(err: unknown): string | undefined {
   }
   const prefix = `request failed: ${err.status} - `;
   return err.message.startsWith(prefix) ? err.message.slice(prefix.length) : undefined;
+}
+
+// The account was reset while this sign-in was under way (writeSignInChanged): it is over, and
+// no further code or approval can finish it.
+const SIGN_IN_CHANGED = "Your account changed while you were signing in. Sign in again.";
+function signInChanged(err: unknown): boolean {
+  return err instanceof HttpError && err.status === 403 && err.message.includes("sign-in changed");
 }
 
 type LoginPageProps = {
@@ -81,6 +88,7 @@ function SignInEntry(props: LoginPageProps) {
   const previousPath = entry && typeof entry === "object" && "returnTo" in entry && typeof entry.returnTo === "string" ? entry.returnTo : "/read";
   const returnTo = query.get("returnTo") ?? previousPath;
   const ssoError = query.has("ssoError");
+  const noMailbox = query.get("ssoError") === "no_mailbox";
   const signedOut = query.has("signedOut");
   const hosted = config.kind === "ready" && config.hosted;
 
@@ -175,6 +183,14 @@ function SignInEntry(props: LoginPageProps) {
     setBusy(false);
   }
 
+  // Nobody is signed in here, only at the identity provider: without ending that, the next
+  // sign-in would bring the same account back.
+  async function signOutOfProvider() {
+    setBusy(true);
+    await wipeForSignOut();
+    window.location.assign(`${(config.kind === "ready" ? config.issuerUrl : "").replace(/\/+$/, "")}/oauth/logout`);
+  }
+
   function usePassword() {
     setStep({ kind: "password", username: email.trim(), manualSSO: false });
   }
@@ -203,15 +219,19 @@ function SignInEntry(props: LoginPageProps) {
   if (hosted || (config.enabled && ssoError)) {
     return (
       <LoginFrame hosted={hosted}>
-        {ssoError || error ? <h2 role="alert">Single sign-on did not complete</h2> : <h2>You signed out of {APP_NAME}</h2>}
-        {hosted ? (
+        {noMailbox ? <>
+          <h2 role="alert">This account has no mailbox yet</h2>
+          <p className="ky-auth-help">Your administrator can add one. If they have just done so, wait a minute, then sign out here and sign in again.</p>
+          {config.issuerUrl ? <button type="button" className="ky-auth-submit" disabled={busy} onClick={() => void signOutOfProvider()}>Sign out</button> : null}
+        </> : ssoError || error ? <h2 role="alert">Single sign-on did not complete</h2> : <h2>You signed out of {APP_NAME}</h2>}
+        {hosted ? noMailbox && config.issuerUrl ? null : (
           <button type="button" className="ky-auth-submit" disabled={busy} onClick={() => void continueWithSSO()}>
             {ssoError || error ? "Try again" : "Continue to sign in"}
           </button>
         ) : (
           <button type="button" className="ky-auth-submit" onClick={() => {
             navigate(`/login?${new URLSearchParams({ returnTo })}`, { replace: true });
-          }}>Try again</button>
+          }}>{noMailbox ? "Back to sign-in" : "Try again"}</button>
         )}
         {error ? <p className="auth-status" role="alert">{error}</p> : null}
       </LoginFrame>
@@ -378,7 +398,9 @@ function PasswordLogin({ auth, onAuthChanged, mode = "login", initialUsername = 
       setStatus(
         message.includes("429")
           ? "Too many failed attempts. Please wait a few minutes before trying again."
-          : loginServerMessage(err) ?? "Login failed. Check username and password."
+          : signInChanged(err)
+            ? SIGN_IN_CHANGED
+            : loginServerMessage(err) ?? "Login failed. Check username and password."
       );
     } finally {
       // CAPTCHA tokens are single-use: always get a fresh challenge for the
@@ -405,7 +427,12 @@ function PasswordLogin({ auth, onAuthChanged, mode = "login", initialUsername = 
       setMfaFinishSecret("");
       setMfaCode("");
       finishSignIn(Boolean(res.mustChangePassword));
-    } catch {
+    } catch (err) {
+      if (signInChanged(err)) {
+        setMfaChallengeId("");
+        setStatus(SIGN_IN_CHANGED);
+        return;
+      }
       setStatus(useRecoveryCode ? "Invalid recovery code." : "Invalid authentication code.");
     } finally {
       setBusy(false);
@@ -462,8 +489,12 @@ function PasswordLogin({ auth, onAuthChanged, mode = "login", initialUsername = 
             setMfaMode("totp");
           }
         }
-      } catch {
-        // Transient error; keep polling until the challenge resolves or expires.
+      } catch (err) {
+        if (!cancelled && signInChanged(err)) {
+          setMfaChallengeId("");
+          setStatus(SIGN_IN_CHANGED);
+        }
+        // Otherwise transient; keep polling until the challenge resolves or expires.
       }
     }, 1500);
     return () => {

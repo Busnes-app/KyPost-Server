@@ -103,6 +103,7 @@ CREATE TABLE IF NOT EXISTS agent_tokens (
  created_at BIGINT NOT NULL, last_used_at BIGINT NOT NULL DEFAULT 0);
 ALTER TABLE agent_tokens ADD COLUMN IF NOT EXISTS expires_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE agent_tokens ADD COLUMN IF NOT EXISTS credential_generation BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE agent_tokens ADD COLUMN IF NOT EXISTS pairing_id TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS agent_tokens_user ON agent_tokens(user_id);
 CREATE TABLE IF NOT EXISTS ooo_messages (message_key TEXT PRIMARY KEY, at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS calendar_sealed_sends (message_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, mailbox TEXT NOT NULL, job TEXT NOT NULL, expires_at BIGINT NOT NULL);
@@ -147,6 +148,8 @@ CREATE TABLE IF NOT EXISTS revoked_native_devices (
  revoked_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, row_live BIGINT NOT NULL DEFAULT 0);
 ALTER TABLE revoked_native_devices ADD COLUMN IF NOT EXISTS row_live BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE revoked_native_devices ADD COLUMN IF NOT EXISTS sign_in_again BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE revoked_native_devices ADD COLUMN IF NOT EXISTS sso_sid TEXT NOT NULL DEFAULT '';
+ALTER TABLE revoked_native_devices ADD COLUMN IF NOT EXISTS sso_issued_at BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS revoked_native_devices_user ON revoked_native_devices(user_id);
 CREATE INDEX IF NOT EXISTS revoked_native_devices_expiry ON revoked_native_devices(expires_at);
 ` + pgExternalCellSchema + directFeedbackSchema + reportsSchema + `

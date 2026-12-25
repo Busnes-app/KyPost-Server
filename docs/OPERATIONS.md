@@ -78,8 +78,8 @@ refuses a start without it in most cases, not in all.
    it says it has fenced. A server of this version or a newer one that starts
    meanwhile waits for it to end and sends nothing; an older one does not wait.
 4. Start KyPost with `KYPOST_NATIVE_RESTORE_RELEASE=true`. Native mail is held.
-   Follow [the release](NATIVE_RESTORE_RELEASE.md) as a staff administrator:
-   challenge, evidence, repair, release. It is refused until KyIdentity has
+   Follow [the release of a hosted cell](RESTORE.md#releasing-a-hosted-cell-or-more-than-256-people)
+   as a staff administrator: challenge, resync, parts, repair, release. It is refused until KyIdentity has
    answered since the restore. Afterwards stop KyPost, remove the variable, run
    `kypost-server accept-replica-config` (it is a setting every replica must
    share) and start again.
@@ -309,6 +309,17 @@ Stored mail that is encrypted later, once the person has a key, is stepped over 
 the same way: a lost message is logged once, the rest is encrypted, and the lost
 one is encrypted when the hourly check has found it again.
 
+### PostgreSQL failover
+
+Run a cell's PostgreSQL with a synchronous standby, and promote only that one. When a
+connection breaks during a commit, KyPost asks the database for up to ten seconds what
+became of that very transaction, and reports the message as stored if it was. For that, each such
+transaction leaves a random mark in `kypost_catalog.commit_marks`; marks are deleted after about
+a day and need no backup. A promoted
+asynchronous standby can lack commits the old primary had carried out: KyPost then reports a
+failure, as for any commit without an answer, and the message may be sent again. Promoting one is a
+[declared disaster](CELL-RECOVERY.md).
+
 ## Updating KyPost
 
 KyPost checks GitHub releases hourly. When a newer KyPost release is found, it
@@ -324,6 +335,20 @@ With PostgreSQL replicas ([Replicas on one host](RUNNING.md#replicas-on-one-host
 `docker compose pull && docker compose stop kypost-server && docker compose up -d --wait`
 instead of `update-host.sh`, which refuses replicas: mixed versions are not supported, so an
 upgrade is a short full outage.
+
+On PostgreSQL each account has its own tables. A release that changes them changes every
+account's once, one after the other, after the first start: about a minute for 300 people,
+and mail waits meanwhile. Plan for it on a large install.
+
+Each PostgreSQL server that starts also lists the paired phones of accounts that are not in the shared list
+(`kypost_catalog.devices`) yet, in the background and without stopping mail. Until that is
+done, a phone that is not listed is answered `503` (try again), or `429` if its address asks more than 20 times a second for
+long. If one account cannot be listed, for example because its
+tables are damaged or another program holds them, the others are still listed, and the log says every minute "the phones of an account are not listed for
+the other servers" with the account's ID and since when. An hour after the account was entered an unknown phone is
+refused (`401`) again, and the log line stays until the account is repaired. The line "two accounts had one device ID" names a phone that must sign in again.
+Going back to an earlier version needs no step: it keeps pairing and removing phones, and
+the next update lists what it added.
 
 Published releases are available from GitHub Container Registry. From the
 checkout, apply the current `stable` image with health-gated rollback:

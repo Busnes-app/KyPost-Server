@@ -1138,9 +1138,7 @@ func (s *Store) writeFileUnlocked(f usersFile) error {
 	return nil
 }
 
-// FirstAdmin returns the earliest-created active admin. Used by the legacy
-// single-user migration to decide which user inherits the global data, and
-// by the pre-login setup hint.
+// FirstAdmin returns the earliest-created active admin (FirstAdminFrom).
 func (s *Store) FirstAdmin() (User, error) {
 	all, err := s.List()
 	if err != nil {
@@ -1154,18 +1152,29 @@ func (s *Store) FirstAdmin() (User, error) {
 }
 
 // FirstAdminFrom returns the earliest-created active admin in all, or a
-// zero-value User if there is none.
+// zero-value User if there is none. Of two from the same second it is the first by
+// username, as in List, so the order of all does not matter.
 func FirstAdminFrom(all []User) User {
 	var best User
 	for _, u := range all {
 		if u.Role != RoleAdmin || !u.Active {
 			continue
 		}
-		if best.ID == "" || u.CreatedAt < best.CreatedAt {
+		if best.ID == "" || u.CreatedAt < best.CreatedAt || u.CreatedAt == best.CreatedAt && NormalizeUsername(u.Username) < NormalizeUsername(best.Username) {
 			best = u
 		}
 	}
 	return best
+}
+
+// LegacyHeir is the account that inherits the install's own single-user files on a start
+// (app.migrateLegacySingleUserData): the first administrator, unless they have a native
+// mailbox. A zero-value User when nobody does. A restore asks it too, so it is one rule.
+func LegacyHeir(all []User) User {
+	if u := FirstAdminFrom(all); u.NativeMailboxIssuer == "" && u.NativeMailboxSource == "" {
+		return u
+	}
+	return User{}
 }
 
 // List returns every user (including deactivated ones), sorted by username. The
@@ -2725,7 +2734,7 @@ func parseArgon2Params(segment string) (mem, t uint32, threads uint8, ok bool) {
 	return mem, t, threads, true
 }
 
-// RehashPassword re-derives id's password hash at the current cost parameters,
+// RehashPassword re-derives u's password hash at the current cost parameters,
 // given the already-verified auth secret. It verifies the candidate again inside
 // the write lock: this function's whole job is overwriting a credential, and
 // re-checking under the lock is what makes a bug at the call site fail closed
@@ -2741,13 +2750,14 @@ func parseArgon2Params(segment string) (mem, t uint32, threads uint8, ok bool) {
 // to read the hash it is about to replace.
 //
 // MustChangePassword and every other field are left untouched: this is not a
-// password change, and it must be invisible to the user.
-func (s *Store) RehashPassword(ctx context.Context, id, verifiedCredential string) error {
+// password change, and it must be invisible to the user. It leaves u as the account was
+// written, which verifiedCredential was just checked against; on an error u is unchanged.
+func (s *Store) RehashPassword(ctx context.Context, u *User, verifiedCredential string) error {
 	hash, err := HashPassword(ctx, verifiedCredential)
 	if err != nil {
 		return err
 	}
-	_, err = s.mutate(id, func(u *User) error {
+	written, err := s.mutate(u.ID, func(u *User) error {
 		ok, err := VerifyAuthSecret(ctx, *u, verifiedCredential)
 		if err != nil {
 			return err
@@ -2761,6 +2771,9 @@ func (s *Store) RehashPassword(ctx context.Context, id, verifiedCredential strin
 		u.PasswordHash = hash
 		return nil
 	})
+	if err == nil {
+		*u = written
+	}
 	return err
 }
 

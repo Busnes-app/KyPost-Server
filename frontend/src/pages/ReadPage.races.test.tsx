@@ -183,6 +183,81 @@ describe("ReadPage request ordering", () => {
     }
   });
 
+  describe("Enter while the search-as-you-type timer runs", () => {
+    const answers: Record<string, unknown> = {
+      old: { results: [{ ...msgA, subject: "Old result" }] },
+      older: { results: [{ ...msgB, subject: "Older result" }] }
+    };
+    const query = (url: string) => new URL(url, "http://x").searchParams.get("q") ?? "";
+    const searches = () => getJSON.mock.calls.map(([url]) => String(url)).filter((url) => url.startsWith("/api/mail/search")).map(query);
+    const field = () => screen.getByRole("searchbox", { name: "Search mail" });
+    const type = (value: string) => act(async () => { fireEvent.change(field(), { target: { value } }); });
+    const enter = () => act(async () => { fireEvent.keyDown(field(), { key: "Enter" }); });
+    const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+    beforeEach(async () => {
+      routes["/api/mail/search"] = async (url) => answers[query(url)];
+      renderPage();
+      await screen.findByText("Message A");
+      vi.useFakeTimers();
+    });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it("searches once for one Enter", async () => {
+      await type("old");
+      await enter();
+      await wait(1000);
+      expect(searches()).toEqual(["old"]);
+      expect(screen.getByText("Old result")).toBeTruthy();
+    });
+
+    it("does not bring back a result deleted right after Enter", async () => {
+      postJSON.mockReturnValue(deferred<unknown>().promise);
+      await type("old");
+      await enter();
+      await act(async () => { fireEvent.click(screen.getByText("Old result")); });
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Delete" })); });
+      expect(postJSON).toHaveBeenCalledWith("/api/inbox/actions", expect.objectContaining({ action: "delete", messageIds: ["1"] }));
+      await wait(1000);
+      expect(screen.queryByText("Old result")).toBeNull();
+    });
+
+    it("still searches for what is typed on after Enter", async () => {
+      await type("old");
+      await enter();
+      await type("older");
+      await wait(299);
+      expect(searches()).toEqual(["old"]);
+      await wait(1);
+      expect(searches()).toEqual(["old", "older"]);
+      expect(screen.getByText("Older result")).toBeTruthy();
+      expect(screen.queryByText("Old result")).toBeNull();
+    });
+
+    it("searches again for a second Enter, and keeps the results", async () => {
+      await type("old");
+      await enter();
+      await enter();
+      await wait(1000);
+      expect(searches()).toEqual(["old", "old"]);
+      expect(screen.getByText("Old result")).toBeTruthy();
+    });
+
+    it("shows the folder again when the field is emptied right after Enter", async () => {
+      const slow = deferred<unknown>();
+      routes["/api/mail/search"] = () => slow.promise;
+      await type("old");
+      await enter();
+      await type("");
+      await wait(300);
+      await act(async () => slow.resolve(answers.old));
+      expect(searches()).toEqual(["old"]);
+      expect(screen.queryByText("Old result")).toBeNull();
+      expect(screen.queryByText(/^Found/)).toBeNull();
+      expect(screen.getByText("Message A")).toBeTruthy();
+    });
+  });
+
   it("does not restore a failed delete into a newer search's results", async () => {
     const deleting = deferred<unknown>();
     postJSON.mockReturnValue(deleting.promise);

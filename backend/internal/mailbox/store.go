@@ -23,6 +23,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
@@ -657,7 +658,7 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 			copy: copy, raw: raw, stored: stored, pending: pending, sealed: sealed, atRest: atRest, sorted: sorted, draft: draft,
 			isPGP: isPGP, members: members, imported: imported, verdict: verdict})
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(pgdialect.Settled(ctx), nil)
 	if err != nil {
 		return 0, err
 	}

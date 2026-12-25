@@ -27,6 +27,9 @@ SELECT v.nsp, v.rel, v.class,
            'MBX(', '(SELECT v.mailbox_id FROM kypost_rls.verified_mailbox_cap() AS v) = (')
 FROM (VALUES
     ('kypost_catalog', 'stores', 'select', NULL),
+    ('kypost_catalog', 'commit_marks', 'dml', NULL),
+    ('kypost_catalog', 'devices', 'select', NULL),
+    ('kypost_catalog', 'devices_unlisted', 'select', NULL),
 
     ('kypost_volumes', 'accounts', 'rls', 'USR(id)'),
     ('kypost_volumes', 'documents', 'rls', 'USR(owner)'),
@@ -123,6 +126,7 @@ FROM (VALUES
     ('kypost_tenancy', 'send_domains', 'select', NULL),
     ('kypost_tenancy', 'org_storage', 'select', NULL),
     ('kypost_tenancy', 'masked_creations', 'select', NULL),
+    ('kypost_tenancy', 'key_lookups', 'rls', 'ORG(org_id)'),
 
     ('kypost_native_authority', 'directory', 'rls_ro', '(issuer, subject) IN (SELECT s.issuer, s.subject FROM kypost_tenancy.subject_orgs AS s)'),
     ('kypost_native_authority', 'directory_primary_emails', 'rls_ro', '(issuer, subject) IN (SELECT s.issuer, s.subject FROM kypost_tenancy.subject_orgs AS s)'),
@@ -305,6 +309,9 @@ $seqs$;
 GRANT USAGE ON SCHEMA kypost_ingress, kypost_rls TO kypost_receiving;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA kypost_ingress TO kypost_receiving;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA kypost_ingress TO kypost_receiving;
+-- The mark an accepted message's transaction leaves (pgdialect.Settled).
+GRANT USAGE ON SCHEMA kypost_catalog TO kypost_receiving;
+GRANT INSERT ON kypost_catalog.commit_marks TO kypost_receiving;
 
 -- Purge workload: only the three purge functions (granted in 09).
 GRANT USAGE ON SCHEMA kypost_tenancy, kypost_mail, kypost_user_state TO kypost_purge;

@@ -645,3 +645,28 @@ func TestCleanExpiredCoordinationOnSQLite(t *testing.T) {
 		t.Fatalf("after the sweep: %v, want only the live window", keys)
 	}
 }
+
+// The pool's own lock_timeout and statement_timeout are shorter than what some callers wait.
+func TestHoldWaitsAsLongAsItsCaller(t *testing.T) {
+	dbbackend.FreshDatabaseForTest(t) // its own: other tests hold locks in the shared one for longer
+	dbbackend.LockTimeoutForTest(t, 50*time.Millisecond)
+	a, b := twoReplicas(t)
+	ctx := context.Background()
+	release, err := a.Hold(ctx, "pairing:u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := b.Hold(short, "pairing:u1"); !errors.Is(err, ErrFenceWait) {
+		t.Errorf("a wait that ran out: %v", err)
+	}
+	if d := time.Since(start); d < 350*time.Millisecond {
+		t.Errorf("gave up after %s, the caller has 400 ms", d)
+	}
+	time.AfterFunc(600*time.Millisecond, release)
+	if err := b.Serialized(ctx, "pairing:u1", func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("a caller without a deadline: %v", err)
+	}
+}

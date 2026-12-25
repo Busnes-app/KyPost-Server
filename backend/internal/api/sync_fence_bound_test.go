@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/syncauth"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -117,8 +119,8 @@ func TestSyncWebhookHeldLockAnswers503WithRetryAfterAndNoWrite(t *testing.T) {
 			{name: "sso-subject", fence: func(issuer, subject string) string { return vol.FenceSSOSubjectName(issuer, subject) }},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				setSyncFenceBudgetForTest(t, 200*time.Millisecond)
 				fx, _ := newOrgFixture(t)
+				setSyncFenceBudgetForTest(t, 200*time.Millisecond)
 				srv := fx.srv
 				mountServerDocuments(t, srv)
 				issuer := srv.ssoStore.Load().IssuerURL
@@ -282,8 +284,13 @@ func TestSyncWebhookConcurrentOrgCreationBurstZeroUncertain(t *testing.T) {
 
 			ts := httptest.NewServer(http.HandlerFunc(srv.handleSyncWebhook))
 			defer ts.Close()
-			// Mirror KyIdentity's 5-second delivery client timeout.
-			client := &http.Client{Timeout: 5 * time.Second}
+			// KyIdentity's delivery timeout, and how long the burst may take, are a measurement for an
+			// idle machine: they count only with KT_BURST set, as in TestDirectoryBurstAckTime.
+			answerWithin, doneWithin := 5*time.Minute, 5*time.Minute
+			if os.Getenv("KT_BURST") != "" {
+				answerWithin, doneWithin = kyIdentityDeliveryTimeout, 30*time.Second
+			}
+			client := &http.Client{Timeout: answerWithin}
 
 			// Inject brief lock contention during the burst so 503 + Retry-After retry
 			// behavior is genuinely exercised rather than passing only when uncontended.
@@ -335,7 +342,7 @@ func TestSyncWebhookConcurrentOrgCreationBurstZeroUncertain(t *testing.T) {
 						return
 					}
 
-					deadline := time.Now().Add(30 * time.Second)
+					deadline := time.Now().Add(doneWithin)
 					for attempt := 1; time.Now().Before(deadline); attempt++ {
 						req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL, bytes.NewReader(body))
 						if err != nil {
@@ -380,7 +387,7 @@ func TestSyncWebhookConcurrentOrgCreationBurstZeroUncertain(t *testing.T) {
 							return
 						}
 					}
-					errCh <- fmt.Errorf("%s did not converge within 30s", eventID)
+					errCh <- fmt.Errorf("%s did not converge within %s", eventID, doneWithin)
 				})
 			}
 
@@ -466,8 +473,8 @@ func TestSyncWebhookErasedHeldLockAnswers503AndNoWrite(t *testing.T) {
 			{name: "sso-lifecycle", fence: vol.FenceSSOLifecycle},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				setSyncFenceBudgetForTest(t, 200*time.Millisecond)
 				fx, _ := newOrgFixture(t)
+				setSyncFenceBudgetForTest(t, 200*time.Millisecond)
 				srv := fx.srv
 				mountServerDocuments(t, srv)
 				issuer := srv.ssoStore.Load().IssuerURL
@@ -692,7 +699,7 @@ func TestSyncWebhookHeldPairingMutexAnswers503WithRetryAfter(t *testing.T) {
 		{name: "disabled", eventType: "user.updated", active: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSyncFenceBudgetForTest(t, 150*time.Millisecond)
+			setSyncFenceBudgetForTest(t, time.Minute) // only the refused request below gets a short one
 			srv := newDirectoryTestServer(t)
 			issuer := srv.ssoStore.Load().IssuerURL
 			sub := "sub-pairing-mu-" + tc.name
@@ -736,6 +743,7 @@ func TestSyncWebhookHeldPairingMutexAnswers503WithRetryAfter(t *testing.T) {
 				}
 			}()
 
+			setSyncFenceBudgetForTest(t, 150*time.Millisecond)
 			start := time.Now()
 			rec := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, tc.eventType, "held-pairing-mu-"+tc.name, 2, scimUser(sub, "pairingmu"+tc.name, tc.active))
 			elapsed := time.Since(start)
@@ -774,6 +782,7 @@ func TestSyncWebhookHeldPairingMutexAnswers503WithRetryAfter(t *testing.T) {
 			srv.pairingMu.Unlock()
 			released = true
 
+			setSyncFenceBudgetForTest(t, time.Minute)
 			retry := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, tc.eventType, "retry-pairing-mu-"+tc.name, 2, scimUser(sub, "pairingmu"+tc.name, tc.active))
 			if got := directoryStatus(t, retry); got != "applied" {
 				t.Fatalf("retry after pairingMu unlock = %q (code=%d body=%s), want applied", got, retry.Code, retry.Body.String())
@@ -820,7 +829,7 @@ func TestSyncWebhookHeldSharedPairingLockAnswers503WithRetryAfter(t *testing.T) 
 		{name: "disabled", eventType: "user.updated", active: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSyncFenceBudgetForTest(t, 150*time.Millisecond)
+			setSyncFenceBudgetForTest(t, time.Minute) // only the refused request below gets a short one
 			srv := newDirectoryTestServer(t)
 			srv.UseSharedState(srv.globalStore)
 			issuer := srv.ssoStore.Load().IssuerURL
@@ -873,6 +882,7 @@ func TestSyncWebhookHeldSharedPairingLockAnswers503WithRetryAfter(t *testing.T) 
 				}
 			}()
 
+			setSyncFenceBudgetForTest(t, 150*time.Millisecond)
 			start := time.Now()
 			rec := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, tc.eventType, "held-shared-pairing-"+tc.name, 2, scimUser(sub, "sharedpair"+tc.name, tc.active))
 			elapsed := time.Since(start)
@@ -907,6 +917,7 @@ func TestSyncWebhookHeldSharedPairingLockAnswers503WithRetryAfter(t *testing.T) 
 			releasePairing()
 			released = true
 
+			setSyncFenceBudgetForTest(t, time.Minute)
 			retry := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, tc.eventType, "retry-shared-pairing-"+tc.name, 2, scimUser(sub, "sharedpair"+tc.name, tc.active))
 			if got := directoryStatus(t, retry); got != "applied" {
 				t.Fatalf("retry after cross-replica pairing unlock = %q (code=%d body=%s), want applied", got, retry.Code, retry.Body.String())
@@ -929,5 +940,62 @@ func TestSyncWebhookHeldSharedPairingLockAnswers503WithRetryAfter(t *testing.T) 
 				t.Fatalf("subscriber id did not rotate after retry: before=%q after=%q err=%v", subBefore, subAfterRetry, err)
 			}
 		})
+	}
+}
+
+// PostgreSQL's own lock_timeout can end the wait for the pairing lock before the event's
+// budget does. The event then still stops: it revokes nothing without the lock.
+func TestBoundedRevocationNeedsThePairingLock(t *testing.T) {
+	dbbackend.FreshDatabaseForTest(t) // its own: other tests' locks would use up the limit in the setup
+	dbbackend.LockTimeoutForTest(t, 100*time.Millisecond)
+	srv := newDirectoryTestServer(t)
+	srv.UseSharedState(srv.globalStore)
+	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "seed", 1, scimUser("sub-lock", "lock", true))); got != "applied" {
+		t.Fatal(got)
+	}
+	u, err := srv.users.GetBySSOSubIssuer(srv.ssoStore.Load().IssuerURL, "sub-lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	if err := srv.putSharedSession(ctx, "tok", Session{UserID: u.ID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	release, err := srv.shared.Hold(ctx, "pairing:"+u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	start := time.Now()
+	if err := srv.revokeUserCredentialsContext(vol.WithLockDeadline(ctx, start.Add(500*time.Millisecond)), u, "", false); !errors.Is(err, state.ErrFenceWait) {
+		t.Errorf("without the lock: %v", err)
+	}
+	if d := time.Since(start); d < 400*time.Millisecond {
+		t.Errorf("gave up after %s, the event has 500 ms", d)
+	}
+	if _, present, err := srv.lookupSession(ctx, "tok"); err != nil || !present {
+		t.Errorf("revoked without the lock: %v %v", present, err)
+	}
+}
+
+// A replica whose database refuses the time limits is not ready.
+func TestReadyzWithRefusedLimits(t *testing.T) {
+	dbbackend.NoLimitsForTest(t)
+	srv := newDirectoryTestServer(t)
+	ready := func() int {
+		srv.ready.checked = time.Time{}
+		w := httptest.NewRecorder()
+		srv.routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		return w.Code
+	}
+	if got := ready(); got != http.StatusOK {
+		t.Fatal("before the limits are asked for:", got)
+	}
+	defer dbbackend.EndLimits()
+	if err := dbbackend.LimitSessions(t.Context()); !errors.Is(err, pgdialect.ErrLimits) {
+		t.Fatal(err)
+	}
+	if got := ready(); got != http.StatusServiceUnavailable {
+		t.Fatal("with every connection refused:", got)
 	}
 }
