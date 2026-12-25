@@ -408,7 +408,7 @@ func (s *PickupStore) consumeAttempt(id string, want wantKind) (PickupRecord, er
 		r.Mode = ""
 		return r
 	}
-	if expiresAt, perr := time.Parse(time.RFC3339, record.ExpiresAt); perr == nil && time.Now().UTC().After(expiresAt) {
+	if record.runOut() {
 		_ = savePickupDocument(doc, tombstone(record))
 		return PickupRecord{}, ErrPickupExpired
 	}
@@ -517,7 +517,8 @@ func (s *PickupStore) Kind(id string) (clientSealed bool, err error) {
 	return record.ClientSealed != "", nil
 }
 
-// Sender is the account a record was sent from, without consuming it.
+// Sender is the account a record was sent from, without consuming it. A record that was opened
+// or has run out is ErrPickupExpired.
 func (s *PickupStore) Sender(id string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -533,7 +534,15 @@ func (s *PickupStore) Sender(id string) (string, error) {
 	if err := json.Unmarshal(b, &record); err != nil {
 		return "", err
 	}
+	if record.Viewed || record.runOut() {
+		return "", ErrPickupExpired
+	}
 	return record.SenderUserID, nil
+}
+
+func (r PickupRecord) runOut() bool {
+	expiresAt, err := time.Parse(time.RFC3339, r.ExpiresAt)
+	return err == nil && time.Now().UTC().After(expiresAt)
 }
 
 // Discard deletes a record whose pickup link was never delivered, freeing the

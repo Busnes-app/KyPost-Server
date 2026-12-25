@@ -50,7 +50,7 @@ func TestPairingTokenPurposeMismatchRejected(t *testing.T) {
 func TestPickupHandlerRejectsTokenMintedForOtherPurpose(t *testing.T) {
 	srv := newTestServer(t)
 
-	id, err := srv.pickupStore.Create("user-1", "recipient@example.com", "Subject", "Body", "plain", time.Hour)
+	id, err := srv.pickupStore.Create(srv.mustBootstrapUserID(t), "recipient@example.com", "Subject", "Body", "plain", time.Hour)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}

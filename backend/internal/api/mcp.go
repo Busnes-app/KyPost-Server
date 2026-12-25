@@ -697,10 +697,17 @@ func (t mcpTools) readMessage(ctx context.Context, _ *mcp.CallToolRequest, in re
 	if err != nil {
 		return nil, messageOut{}, err
 	}
-	if u, err := t.s.users.Get(t.caller.user.ID); err != nil || t.s.onHold(ctx, u) { // since the call was let in
+	if !t.stillServed(ctx) {
 		return nil, messageOut{}, errors.New(msgMailUnavailable)
 	}
 	return nil, messageOut{Notice: untrustedNotice, Message: m}, nil
+}
+
+// stillServed asks again after a slow read: the user may have been paused or disabled since the
+// call was let in.
+func (t mcpTools) stillServed(ctx context.Context) bool {
+	_, _, err := t.s.standingNow(ctx, t.caller.user.ID)
+	return err == nil
 }
 
 // overviewOf finds uid's envelope. Neither backend reads one message's
@@ -1052,6 +1059,9 @@ func (t mcpTools) readThread(ctx context.Context, _ *mcp.CallToolRequest, in rea
 	if err != nil {
 		return nil, threadOut{}, err
 	}
+	if !t.stillServed(ctx) {
+		return nil, threadOut{}, errors.New(msgMailUnavailable)
+	}
 	// later is 0 for an ancestor, 1 for a later message.
 	later := func(m member) int {
 		if m.ancestor >= 0 {
@@ -1098,6 +1108,9 @@ func (t mcpTools) readThread(ctx context.Context, _ *mcp.CallToolRequest, in rea
 		var msg mcpMessage
 		if m.size > 0 && m.size <= maxListedWalk {
 			msg, err = readForAgent(ctx, client, m.folder, m.uid, maxAgentThreadBody)
+			if !t.stillServed(ctx) {
+				return nil, threadOut{}, errors.New(msgMailUnavailable)
+			}
 		}
 		if err != nil {
 			// One unreadable member does not hide the rest of the conversation.

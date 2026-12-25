@@ -114,20 +114,30 @@ func (s *Server) accountStanding(u users.User, ssoLink bool, orgErr, restoreErr 
 	return false, nil
 }
 
-// onHold reports whether u, whose link somebody else opens, is refused itself for now: paused,
-// or its organisation not served or not readable. The link then waits, unused.
-func (s *Server) onHold(ctx context.Context, u users.User) bool {
-	return u.Paused || s.orgServe(ctx, u.OrgID) != nil
+// standingNow is accountStanding for a stored account, read now; one that is missing is refused
+// for good, one that can't be read is temporary.
+func (s *Server) standingNow(ctx context.Context, userID string) (u users.User, temporary bool, err error) {
+	if u, err = s.users.Get(userID); err != nil {
+		return u, !errors.Is(err, users.ErrNotFound), err
+	}
+	temporary, err = s.accountStanding(u, false, s.orgServe(ctx, u.OrgID), nil)
+	return u, temporary, err
+}
+
+// linkOwner rules on the account behind a link somebody else opens. The link waits, unused,
+// while the account is paused or can't be read; when it is refused for good (disabled, missing,
+// its organisation gone) the link is dead, as if it had expired.
+func (s *Server) linkOwner(ctx context.Context, userID string) (u users.User, waits, dead bool) {
+	u, temporary, err := s.standingNow(ctx, userID)
+	waits = temporary || errors.Is(err, errPaused)
+	return u, waits, err != nil && !waits
 }
 
 // callerStanding is the caller's accountStanding now, not when the request was let in.
 func (s *Server) callerStanding(r *http.Request) (temporary bool, err error) {
 	ac, _ := authFromContext(r)
-	u, err := s.users.Get(ac.UserID)
-	if err != nil {
-		return true, err
-	}
-	return s.accountStanding(u, false, s.orgServe(r.Context(), u.OrgID), nil)
+	_, temporary, err = s.standingNow(r.Context(), ac.UserID)
+	return temporary, err
 }
 
 // stillServed asks again once a slow read is done, before its content leaves: the caller may

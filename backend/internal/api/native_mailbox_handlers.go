@@ -185,7 +185,7 @@ func (s *Server) handleMailboxes(w http.ResponseWriter, r *http.Request) {
 			out = append(out, box)
 		}
 	}
-	if s.multiTenant() {
+	if s.multiTenant() && !ac.ExportOnly { // an export takes only the person's own mailboxes
 		ids, err := tenancy.SharedMailboxCandidates(r.Context(), s.tenancy, ac.UserID)
 		if err != nil {
 			writeUnavailable(w)
