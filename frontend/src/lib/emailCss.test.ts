@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cleanStyle, setsColour } from "./emailCss";
+import { cleanSheet, cleanStyle, setsColour } from "./emailCss";
 
 /** The style a sender wrote, read by the CSS parser as the hook gets it. */
 function parsed(css: string): CSSStyleDeclaration {
@@ -149,4 +149,103 @@ describe("setsColour", () => {
       expect(setsColour(parsed(css))).toBe(false);
     }
   );
+});
+
+describe("cleanSheet", () => {
+  function sheet(css: string, bodyAttrs = "", media = "") {
+    const doc = new DOMParser().parseFromString(`<body ${bodyAttrs}>`, "text/html");
+    const style = doc.createElement("style");
+    style.textContent = css;
+    if (media) style.media = media;
+    return cleanSheet([style], "[m]", doc.body).css.trim();
+  }
+  const selectors = (selector: string, bodyAttrs = "") => sheet(`${selector}{width:1px}`, bodyAttrs).replace(/\{width:1px;\}$/, "");
+
+  it.each([
+    [".a", "[m] .a"],
+    ["#a", "[m] #a"],
+    ["*", "[m] *"],
+    ["table.a td > p", "[m] table.a td>p"],
+    [".a, .b .c", "[m] .a,[m] .b .c"],
+    [".sm\\:w-full", "[m] .sm\\:w-full"],
+    ['a[href="x"]', '[m] a[href="x"]'],
+    ['[class*="col"]', '[m] [class*="col"]'],
+    ["a:hover", "[m] a:hover"],
+    ["td:nth-child(2n+1)", "[m] td:nth-child(2n+1)"],
+    ["h1 + p", "[m] h1+p"],
+    ["body", "[m]"],
+    ["html", "[m]"],
+    ["html, body", "[m],[m]"],
+    ["html body", "[m]"],
+    [":root", "[m]"],
+    ["body.a .b", "[m].a .b"],
+    ["body > table", "[m]>table"]
+  ])("holds %s inside the message", (selector, expected) => {
+    expect(selectors(selector)).toBe(expected);
+  });
+
+  it("means the body by its own class as well", () => {
+    expect(selectors(".page", 'class="page"')).toBe("[m] .page,[m].page");
+    expect(selectors("td.page", 'class="page"')).toBe("[m] td.page");
+  });
+
+  it.each([
+    "body + div", "body ~ *", "html + *", "body ~ h2 > strong",
+    ".a::before", "::selection", ":is(.a, .b)", ":has(.a)", ":not(.a)", ":host", ":scope", "[title='<']", "[title='\\22 ']", "[title='a, b']",
+    ".a\\7b ", ".a\\,b", "a:hover-x", "& .a", ""
+  ])("drops a rule for %j", (selector) => {
+    expect(sheet(`${selector}{color:red}`)).toBe("");
+  });
+
+  it("drops the whole rule when one of its selectors is refused", () => {
+    expect(sheet(".a, .b::after{color:red}")).toBe("");
+  });
+
+  it("puts every rule through the same allowlist", () => {
+    expect(sheet(".a{position:fixed;inset:0;z-index:9;content:'x';animation:x 1s;height:100vh}")).toBe("");
+    expect(sheet(".a{position:fixed;width:1px!important}")).toBe("[m] .a{width:1px !important;}");
+    expect(sheet("@media (max-width:600px){.a{position:fixed;width:1px}}")).toBe("@media (max-width:600px){[m] .a{width:1px;}\n}".replace("max-width:6", "max-width: 6"));
+  });
+
+  it.each([
+    "@import 'https://t.example/x.css';", "@import url(https://t.example/x.css) screen;",
+    "@font-face{font-family:f;src:url(https://t.example/f)}", "@keyframes k{from{width:0}to{width:9px}}",
+    "@supports (display:grid){.a{width:1px}}", "@layer x{.a{width:1px}}", "@container (width>1px){.a{width:1px}}",
+    "@page{margin:0}", "@namespace url(https://t.example/n);", "@property --x{syntax:'*';inherits:false}",
+    "@scope (.a){p{width:1px}}", "@unknown x{.a{width:1px}}", "@media (max-width:600px){@media (min-width:1px){.a{width:1px}}}",
+    "@media (max-width:600px){@supports (display:grid){.a{width:1px}}}", "@media (max-width:600px){@font-face{font-family:f;src:url(https://t.example/f)}}"
+  ])("leaves out %s", (rule) => {
+    expect(sheet(rule)).toBe("");
+    expect(sheet(`${rule} .z{width:2px}`)).toBe("[m] .z{width:2px;}");
+  });
+
+  it("does not write out a rule nested in another", () => {
+    expect(sheet(".a{width:1px;.b{width:2px}}")).not.toContain("2px");
+  });
+
+  it.each([
+    "screen", "print", "all", "only screen and (max-width: 600px)", "(max-width: 600px)", "screen and (min-width: 30em) and (max-width: 600px)",
+    "screen and (max-device-width: 480px)", "screen, (max-width: 480px)", "(width <= 600px)"
+  ])("keeps @media %s", (media) => {
+    expect(sheet(`@media ${media}{.a{width:1px}}`)).toMatch(/^@media .*\{\[m\] \.a\{width:1px;\}\s*\}$/);
+    expect(sheet(".a{width:1px}", "", media)).toMatch(/^@media .*\{\[m\] \.a\{width:1px;\}\s*\}$/);
+  });
+
+  it.each([
+    "(prefers-color-scheme: dark)", "(max-height: 600px)", "(orientation: portrait)", "(aspect-ratio: 1/1)", "not screen",
+    "screen and (max-width: 600px) and (min-height: 1px)", "screen, (min-height: 1px)", "(max-width: calc(1px + 1vh))"
+  ])("leaves out @media %s", (media) => {
+    expect(sheet(`@media ${media}{.a{width:1px}}`)).toBe("");
+    expect(sheet(".a{width:1px}", "", media)).toBe("");
+  });
+
+  it("stops at a limit, and reads hostile text quickly", () => {
+    expect(sheet(".a{width:1px}".repeat(5_000)).split("\n").length).toBe(2_000);
+    const started = performance.now();
+    for (const css of [`${".a ".repeat(60_000)}{width:1px}`, `${".a,".repeat(60_000)}.b{width:1px}`, `.${"a-".repeat(100_000)}{width:1px}`, "@media ".repeat(40_000), `[a="${" ".repeat(200_000)}{width:1px}`]) {
+      sheet(css);
+    }
+    expect(performance.now() - started).toBeLessThan(5_000);
+    expect(sheet(`.a{width:1px}/*${"x".repeat(300_000)}*/`)).toBe("");
+  });
 });

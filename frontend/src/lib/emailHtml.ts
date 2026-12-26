@@ -1,5 +1,5 @@
 import DOMPurify from "dompurify";
-import { cleanStyle, setsColour, solidGround } from "./emailCss";
+import { cleanSheet, cleanStyle, SCOPE, setsColour, solidGround } from "./emailCss";
 
 // clean() is the ONLY place untrusted email HTML becomes live markup. Every
 // caller that turns an email body into DOM must route through one of its two
@@ -31,7 +31,9 @@ import { cleanStyle, setsColour, solidGround } from "./emailCss";
 //     picture and restyling the application are different decisions, and only
 //     the first is what the toggle asks about.
 //     The framed entry point has no app stylesheet or banner to reach, so there
-//     style attributes pass an allowlist (emailCss.ts). <style> stays out.
+//     style attributes pass an allowlist (emailCss.ts). The <style> elements go
+//     as well, and their allowed rules are written out again, held inside the
+//     message.
 //
 // blockRemoteContent adds background, svg, video, audio. Stripping <img>
 // alone does not stop remote loads: background="...", SVG <image href>,
@@ -60,8 +62,12 @@ const forbiddenTags = ["form", "input", "button", "textarea", "select", "option"
 // theme-light text, and one that sets only a foreground puts dark text on a dark
 // theme. The layout attributes DOMPurify allows (align, width, height) are
 // untouched.
-const framedForbiddenAttrs = ["class", "id", "open"];
-const forbiddenAttrs = [...framedForbiddenAttrs, "style", "color", "bgcolor"];
+//
+// The frame's document has no class of ours a sender could borrow (`.mail` is
+// matched by its place, EmailBodyFrame.tsx), so there class and id stay for the
+// sender's own rules. SCOPE is ours alone.
+const framedForbiddenAttrs = ["open", SCOPE];
+const forbiddenAttrs = [...framedForbiddenAttrs, "class", "id", "style", "color", "bgcolor"];
 
 // The URI schemes an email is allowed to link to.
 //
@@ -95,7 +101,7 @@ function isAllowedUri(href: string): boolean {
 }
 
 /** What the framed entry point found out about a message while cleaning it. */
-type Framed = { ownColours: boolean; blocked: boolean; bodyStyle: string; ground: string };
+type Framed = { scope: string; ownColours: boolean; blocked: boolean; css: string; body: string; ground: string };
 
 // blockRemoteContent defaults to TRUE. That default is the security property,
 // not a convenience: a caller that wants remote content must say so, so
@@ -129,8 +135,18 @@ function clean(html: string, blockRemoteContent: boolean, inlineImages?: InlineI
       return;
     }
     if (framed && data.tagName === "body") {
-      framed.bodyStyle = bodyStyle(node as HTMLBodyElement);
-      framed.ground = solidGround((node as HTMLBodyElement).style);
+      const body = node as HTMLBodyElement;
+      const style = bodyStyle(body);
+      // Every <style> of this same tree, before the elements themselves are dropped.
+      const sheet = cleanSheet(doc.querySelectorAll<HTMLStyleElement>("style:not([type]), style[type='' i], style[type='text/css' i]"), `[${SCOPE}="${framed.scope}"]`, body);
+      framed.css = sheet.css;
+      framed.ownColours ||= sheet.ownColours;
+      framed.ground = solidGround(body.style) || sheet.ground;
+      framed.body = (["class", "id"] as const)
+        .map((name) => [name, body.getAttribute(name)])
+        .concat([["style", style]])
+        .map(([name, value]) => (value ? ` ${name}="${escapeHtmlText(value)}"` : ""))
+        .join("");
     }
     if (framed && blockRemoteContent && data.tagName === "svg") framed.blocked = true;
     if (data.tagName !== "img") return;
@@ -344,14 +360,20 @@ export type FramedEmail = {
 /**
  * The layout-keeping entry point. The result belongs in a document of its own
  * with FRAME_SANDBOX and frameCsp (EmailBodyFrame.tsx), never in the app's: it
- * carries the sender's inline styles.
+ * carries the sender's styles.
+ *
+ * `index` tells messages sharing one document apart (printing), so the rules of
+ * one never reach another.
  */
-export function processFramedEmailHtml(html: string, showImages: boolean, inlineImages?: InlineImages): FramedEmail {
-  const framed: Framed = { ownColours: false, blocked: false, bodyStyle: "", ground: "" };
+export function processFramedEmailHtml(html: string, showImages: boolean, inlineImages?: InlineImages, index = 0): FramedEmail {
+  const framed: Framed = { scope: String(index), ownColours: false, blocked: false, css: "", body: "", ground: "" };
   const cleaned = clean(html, !showImages, inlineImages, framed);
   return {
     // Around finished, balanced markup, so nothing in it can close the wrapper.
-    html: framed.bodyStyle ? `<div style="${escapeHtmlText(framed.bodyStyle)}">${cleaned}</div>` : cleaned,
+    html:
+      framed.css || framed.body
+        ? `${framed.css && `<style>${framed.css}</style>`}<div ${SCOPE}="${framed.scope}"${framed.body}>${cleaned}</div>`
+        : cleaned,
     ownColours: framed.ownColours,
     ground: framed.ground,
     blocked: framed.blocked

@@ -25,13 +25,18 @@ describe("the two entry points", () => {
     }
   });
 
-  it("keeps class and id out of both", () => {
-    expect(framed(mail).html).not.toMatch(/class=|id=/);
+  it("keeps class and id only in the framed one", () => {
+    expect(framed(mail).html).toMatch(/class="notice".*id="x"/);
+    expect(processEmailHtml(mail, true)).not.toMatch(/class=|id=/);
+  });
+
+  it("keeps <style> out of the strict one, with its text", () => {
+    expect(processEmailHtml("<style>p{color:red}</style><p>x</p>", true)).toBe("<p>x</p>");
   });
 
   it("keeps what the strict one refuses for safety refused", () => {
     const out = framed(
-      `<style>p{color:red}</style><link rel="stylesheet" href="https://t.example/x.css"><form action="https://t.example"><input name="p"><button>Go</button></form>` +
+      `<link rel="stylesheet" href="https://t.example/x.css"><form action="https://t.example"><input name="p"><button>Go</button></form>` +
         `<p onclick="alert(1)">Hi</p><script>alert(1)</script><iframe src="https://t.example"></iframe><base href="https://t.example"><meta http-equiv="refresh" content="0;url=https://t.example">` +
         `<a href="kypost://native-pair?x=1">pair</a><a href="https://ok.example" target="top" rel="opener">ok</a>`,
       true
@@ -91,6 +96,65 @@ describe("a sender's styles", () => {
     expect(wrapper.style.color).toBe("rgb(255, 255, 255)");
     expect(framed('<body text="#ffffff">Hello</body>').ownColours).toBe(true);
     expect(framed('<body bgcolor="url(https://t.example/p)">Hello</body>').html).toBe("Hello");
+  });
+});
+
+describe("a sender's <style>", () => {
+  /** Where the reader puts it: a leading <style> on its own would parse into <head>. */
+  const placed = (html: string) => tree(`<div class="mail">${framed(html).html}</div>`);
+  const css = (html: string) => placed(html).querySelector("style")?.textContent ?? "";
+
+  it("is written out again, held inside the message", () => {
+    const out = framed('<html><head><style>.a{text-align:right}</style></head><body><p class="a">x</p></body></html>');
+    expect(out.html).toBe('<style>[data-mail="0"] .a{text-align:right;}\n</style><div data-mail="0"><p class="a">x</p></div>');
+    expect(out.ownColours).toBe(false);
+  });
+
+  it("is found in the head and in the body", () => {
+    const out = css("<head><style>.a{width:1px}</style></head><body>x<style>.b{width:2px}</style></body>");
+    expect(out).toMatch(/\.a\{width:1px[\s\S]*\.b\{width:2px/);
+  });
+
+  it("counts for colours and fills the page with the body's", () => {
+    const mail = (rule: string, body = "") => framed(`<style>${rule}</style><body ${body}><p>x</p></body>`);
+    expect(mail("p{color:#333}").ownColours).toBe(true);
+    expect(mail("p{margin:0}").ownColours).toBe(false);
+    expect(mail("body{background:#101418}").ground).toBe("rgb(16, 20, 24)");
+    expect(mail(".page{background:#101418}", 'class="page"').ground).toBe("rgb(16, 20, 24)");
+    expect(mail(".page{background:#101418}", 'class="other"').ground).toBe("");
+    expect(mail("body{background:#101418}", 'style="background:#fff"').ground).toBe("rgb(255, 255, 255)");
+    expect(mail("@media (max-width:600px){body{background:#101418}}").ground).toBe("");
+    expect(mail("p{background:#101418}").ground).toBe("");
+  });
+
+  it("tells messages in one document apart, whatever they claim", () => {
+    const out = processFramedEmailHtml('<style>.a{width:1px}</style><p class="a" data-mail="0">x</p>', false, undefined, 3).html;
+    expect(out).toContain('[data-mail="3"] .a{');
+    expect(out).not.toContain('data-mail="0"');
+  });
+
+  it("cannot end the element it is written into", () => {
+    for (const rule of [
+      ".a\\3c /style\\3e <img src=x onerror=alert(1)>{color:red}",
+      ".a{font-family:'\\3c/style\\3e\\3cimg src=x onerror=alert(1)\\3e'}",
+      "[title='\\3c/style\\3e\\3cimg src=x onerror=alert(1)\\3e']{color:red}",
+      "@media \\3c/style\\3e {a{color:red}}",
+      "</sty</style>le><img src=x onerror=alert(1)>{color:red}"
+    ]) {
+      const out = placed(`<style>${rule}</style><p>x</p>`);
+      expect(out.querySelector("[onerror]"), rule).toBeNull();
+      expect(out.querySelectorAll("style").length, rule).toBeLessThanOrEqual(1);
+    }
+  });
+
+  it("loads nothing", () => {
+    const out = framed(
+      `<style>@import "${TRACKER}";@import url(${TRACKER});@font-face{font-family:f;src:url(${TRACKER})}` +
+        `.a{background:url(${TRACKER});list-style:url(${TRACKER});color:red}@supports (display:grid){.a{background:url(${TRACKER})}}</style><p class="a">x</p>`,
+      true
+    ).html;
+    expect(out).not.toMatch(/tracker|import|font-face|url/i);
+    expect(out).toContain("color:");
   });
 });
 

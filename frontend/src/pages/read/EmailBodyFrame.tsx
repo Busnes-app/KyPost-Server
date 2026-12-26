@@ -148,17 +148,18 @@ export const MAIL_RULES = `
  * print too, since text chosen for a dark one is invisible without it.
  */
 export const PRINT_MAIL_RULES = `
-  .mail{display:flow-root;overflow-y:clip;overflow-wrap:break-word;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  body>article>.mail{display:flow-root;overflow-y:clip;overflow-wrap:break-word;-webkit-print-color-adjust:exact;print-color-adjust:exact}
 ${MAIL_RULES}`;
 
 // Typography for the frame's own document. Colours are injected; the rest is the
 // readable minimum restated, since the frame inherits nothing. A message wider
-// than the frame scrolls inside .mail, never the page around it.
+// than the frame scrolls inside .mail, never the page around it. The child
+// combinator is there because a sender may use the class name too.
 function frameStyle(ink: string, bg: string, paper: boolean): string {
   return `
   html,body{margin:0;padding:0}
   body{display:flow-root;font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;color:${ink};background:${bg};overflow-wrap:break-word}
-  .mail{overflow-x:auto${paper ? ";padding:12px" : ""}}
+  body>.mail{overflow-x:auto${paper ? ";padding:12px" : ""}}
 ${MAIL_RULES}`;
 }
 
