@@ -191,6 +191,7 @@ func openSQLiteStore(dir string, owner Owner, limits Limits, source string) (*St
 
 // OpenExisting refuses missing or differently bound databases before migrations.
 // Runtime callers supply the acknowledged source, never a guessed namespace.
+// Serving shared_v2 it opens the owner's rows; dir then names nothing.
 func OpenExisting(dir string, owner Owner, limits Limits, source string) (*Store, error) {
 	if !strings.HasPrefix(source, "native:") {
 		return nil, ErrPreparation
@@ -198,6 +199,11 @@ func OpenExisting(dir string, owner Owner, limits Limits, source string) (*Store
 	pg, err := dbbackend.Held(filepath.Join(dir, "mailbox.db"))
 	if err != nil {
 		return nil, err
+	}
+	if pg {
+		if s, shared, err := openOwnerShared(owner, limits, source); shared || err != nil {
+			return s, err
+		}
 	}
 	return placed(open(dir, owner, limits, source, pg))
 }

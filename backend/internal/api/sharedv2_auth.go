@@ -29,8 +29,7 @@ import (
 // reads the session, account, org, settings and subscriber ID under that
 // scope, then rolls back. An unknown or expired token is sessionFound false;
 // the caller applies the session's own restrictions and expiry as it does to
-// readAuthSnapshotPG's. No runtime path calls it until the cutover switches
-// the auth path on the storage layout.
+// readAuthSnapshotPG's. readAuthSnapshotPG calls it serving shared_v2.
 func (s *Server) readAuthSnapshotShared(ctx context.Context, token string, wantMe, wantFilePolicy bool) (authSnapshotPG, error) {
 	var authRel string
 	if wantMe && wantFilePolicy {

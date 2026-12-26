@@ -749,6 +749,11 @@ const (
 // imports, metadata writes or creating instance storage. SQLite may maintain
 // existing live WAL shared-memory companions, as for other advisory inspectors.
 func OpenReadOnly(baseDir string) (*Store, error) {
+	if s, shared, err := openTenant(baseDir, false); err != nil {
+		return nil, errors.New("existing instance state unavailable")
+	} else if shared {
+		return s, nil
+	}
 	path := filepath.Join(baseDir, "state.db")
 	var db *sql.DB
 	var err error

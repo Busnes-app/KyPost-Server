@@ -819,16 +819,19 @@ func (s *Server) invalidateUserMail(userID string) {
 // lookupUserBySubscriber maps a per-user subscriber ID back to its owning
 // user, for the unauthenticated native-register endpoint. The in-memory
 // index is lazily rebuilt on a miss so a subscriber ID minted after server
-// start is still found without a restart.
-func (s *Server) lookupUserBySubscriber(subscriberID string) (string, bool) {
+// start is still found without a restart. An error is "unknown", never "nobody's".
+func (s *Server) lookupUserBySubscriber(ctx context.Context, subscriberID string) (string, bool, error) {
 	subscriberID = strings.TrimSpace(subscriberID)
 	if subscriberID == "" {
-		return "", false
+		return "", false, nil
+	}
+	if userID, ok, shared, err := lookupUserByRouteShared(ctx, state.RouteSubscriber, subscriberID); shared || err != nil {
+		return userID, ok, err
 	}
 	s.userMu.Lock()
 	if userID, ok := s.subIndex[subscriberID]; ok {
 		s.userMu.Unlock()
-		return userID, true
+		return userID, true, nil
 	}
 	s.userMu.Unlock()
 
@@ -837,7 +840,7 @@ func (s *Server) lookupUserBySubscriber(subscriberID string) (string, bool) {
 	s.userMu.Lock()
 	defer s.userMu.Unlock()
 	userID, ok := s.subIndex[subscriberID]
-	return userID, ok
+	return userID, ok, nil
 }
 
 // knownUserIDs lists every account with a per-user state directory. The
@@ -891,7 +894,8 @@ func (s *Server) rescanSubscriberIndex() {
 //
 // On Postgres every server asks the database's list (dbbackend.DeviceAccount) and
 // keeps nothing in memory; errDevicesUnlisted means that the list is not complete yet,
-// so an ID it lacks may still be somebody's. On SQLite the index below is lazily
+// so an ID it lacks may still be somebody's. On the shared_v2 layout the table of phones
+// answers itself (lookupUserByRouteShared) and nothing is unlisted. On SQLite the index below is lazily
 // rebuilt on a miss, mirroring lookupUserBySubscriber.
 func (s *Server) lookupUserByDevice(ctx context.Context, deviceID string) (string, bool, error) {
 	deviceID = strings.TrimSpace(deviceID)
@@ -899,6 +903,9 @@ func (s *Server) lookupUserByDevice(ctx context.Context, deviceID string) (strin
 		return "", false, nil
 	}
 	if dbbackend.Postgres() {
+		if userID, ok, shared, err := lookupUserByRouteShared(ctx, state.RouteDevice, deviceID); shared || err != nil {
+			return userID, ok, err
+		}
 		userID, unfinished, err := dbbackend.DeviceAccount(ctx, s.usersStateDir(), deviceID)
 		if err == nil && unfinished {
 			err = errDevicesUnlisted

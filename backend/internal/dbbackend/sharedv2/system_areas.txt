@@ -100,6 +100,7 @@ kypost_native_authority.logouts SELECT, INSERT, UPDATE, DELETE
 	sso.authorityTablesV3
 	sso.lifecycleTablesV3
 kypost_native_authority.mailboxes SELECT, INSERT, UPDATE, DELETE
+	dbbackend.Tenant
 	sso.LifecycleStore.NativePurgeLeft
 	sso.LifecycleStore.PurgeNative
 	sso.accountQuery
@@ -116,6 +117,7 @@ kypost_native_authority.mailboxes SELECT, INSERT, UPDATE, DELETE
 	sso.subjectQueryPG
 kypost_native_authority.meta SELECT, INSERT, UPDATE, DELETE
 	sso.LifecycleStore.PurgeNative
+	sso.authorityExists
 	sso.authorityTablesV3
 	sso.mailOnlyState
 	sso.sqliteTx.flush
@@ -499,6 +501,7 @@ kypost_tenancy.import_leases SELECT, INSERT, UPDATE, DELETE
 [organisations] Organisation bindings and directory
 kypost_tenancy.user_orgs SELECT, INSERT, UPDATE, DELETE
 	backup.documentSnapshot
+	dbbackend.Tenant
 	tenancy.BindUser
 	tenancy.BindUserAccount
 	tenancy.ChargeKeyLookups
@@ -514,6 +517,8 @@ kypost_tenancy.key_lookups SELECT, INSERT, UPDATE, DELETE
 	tenancy.UserOrgRows
 	tenancy.memberKeyRows
 kypost_tenancy.subject_orgs SELECT, INSERT, UPDATE, DELETE
+	dbbackend.OwnerTenant
+	dbbackend.Tenant
 	tenancy.BindSubject
 	tenancy.BindUserAccount
 	tenancy.OrgSubjects
@@ -623,6 +628,7 @@ kypost_ingress.archived SELECT, INSERT, UPDATE, DELETE
 	ingress.archivedDelivery
 	ingress.foundArchived
 	ingress.readArchived
+	ingress.uninitialised
 kypost_ingress.bindings SELECT, INSERT, UPDATE, DELETE
 	ingress.Store.Complete
 	ingress.Store.HeldBytes
@@ -684,6 +690,7 @@ kypost_ingress.deliveries SELECT, INSERT, UPDATE, DELETE
 	ingress.archive
 	ingress.migrateArchive
 	ingress.readDelivery
+	ingress.uninitialised
 	sso.nativeHeldRecipients
 	sso.validateNativeReceiving
 kypost_ingress.delivery_orgs SELECT, INSERT, UPDATE, DELETE
@@ -714,6 +721,7 @@ kypost_ingress.routes SELECT, INSERT, UPDATE, DELETE
 	ingress.Store.purgeMailboxes
 	ingress.Store.setRoute
 	ingress.currentBindings
+	ingress.uninitialised
 	sso.validateNativeReceiving
 kypost_ingress.sealed SELECT, INSERT, UPDATE, DELETE
 	ingress.Store.AcceptStamped

@@ -203,10 +203,14 @@ func (s *Store) accountSnapshotByIDs(ctx context.Context, ids []string, filter b
 // or replace them before this transaction ends. Only PublishPreparedSSOUser's prepare
 // callback may call it. The other side is mailbox's guard on dropping pending storage, which
 // takes the same rows FOR UPDATE and then looks for the account. In file mode it does
-// nothing: the directory fence alone covers that.
+// nothing: the directory fence alone covers that. Nor serving shared_v2, where no role a
+// server has can delete a mailbox's parent row or change its source.
 func (s *Store) HoldPreparedStorage(stateRoot, id, source string) error {
 	if s.activeAccounts == nil {
 		return nil
+	}
+	if shared, err := dbbackend.ServesShared(s.accountsContext); err != nil || shared {
+		return err
 	}
 	stateSchema, statePath, err := dbbackend.SchemaName(filepath.Join(stateRoot, "users", id, "state.db"))
 	if err != nil {

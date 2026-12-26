@@ -259,7 +259,7 @@ func TestSharedUnsealableCopyEnds(t *testing.T) {
 func TestSharedOwnCopyLayouts(t *testing.T) {
 	setup := func(t *testing.T) (*sharedv2test.Env, *mailbox.Store) {
 		e := sharedv2test.Setup(t)
-		if err := mailbox.PrepareShared(context.Background(), org, owner("mbxA"), limits, true); err != nil {
+		if _, err := mailbox.PrepareShared(context.Background(), org, owner("mbxA"), limits, true); err != nil {
 			t.Fatal(err)
 		}
 		s, err := mailbox.OpenShared(context.Background(), org, owner("mbxA"), limits)
@@ -351,7 +351,7 @@ func TestSharedReturnedMail(t *testing.T) {
 			return raw, nil, func() {}, nil
 		}))
 		e := sharedv2test.Setup(t)
-		if err := mailbox.PrepareShared(context.Background(), org, owner("mbxA"), limits, true); err != nil {
+		if _, err := mailbox.PrepareShared(context.Background(), org, owner("mbxA"), limits, true); err != nil {
 			t.Fatal(err)
 		}
 		open := func() *mailbox.Store {

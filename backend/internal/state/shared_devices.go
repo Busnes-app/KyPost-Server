@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // run executes one statement on either layout and returns the rows it
@@ -71,6 +72,10 @@ func (s *Store) insertDeviceShared(ctx context.Context, tx pgx.Tx, scope string,
 		return err
 	}
 	_, err = tx.Exec(ctx, sharedDeviceUpsert, append(append([]any{s.org(), s.sid()}, args...), seq)...)
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) && pg.Code == "23505" && pg.ConstraintName == "native_devices_device_id_key" {
+		return ErrDeviceElsewhere
+	}
 	return err
 }
 

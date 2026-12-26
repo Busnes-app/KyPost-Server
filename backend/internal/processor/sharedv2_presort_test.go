@@ -48,7 +48,7 @@ func TestSharedPresortedMailWakesAndNotifiesOnce(t *testing.T) {
 		return raw, nil, func() {}, nil
 	}))
 	owner, limits := mailbox.Owner{Issuer: "https://id.example", Subject: "sub-u1", Mailbox: "u1"}, mailbox.NativeLimits(1<<30)
-	if err := mailbox.PrepareShared(ctx, "orgA", owner, limits, true); err != nil {
+	if _, err := mailbox.PrepareShared(ctx, "orgA", owner, limits, true); err != nil {
 		t.Fatal(err)
 	}
 	store, err := mailbox.OpenShared(ctx, "orgA", owner, limits)

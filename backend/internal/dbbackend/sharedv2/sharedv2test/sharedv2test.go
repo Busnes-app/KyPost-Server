@@ -4,6 +4,7 @@
 package sharedv2test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -20,9 +21,11 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2"
 	_ "github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	_ "github.com/Busnes-app/kypost-server/backend/internal/sso"
-	_ "github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	_ "github.com/Busnes-app/kypost-server/backend/internal/tenancy"
-	_ "github.com/Busnes-app/kypost-server/backend/internal/volumes"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
 )
 
 // Env is one provisioned database. The process points at it as the runtime
@@ -119,4 +122,49 @@ func (e *Env) Int(t testing.TB, sql string, args ...any) int64 {
 		t.Fatalf("%s: %v", sql, err)
 	}
 	return n
+}
+
+// Serve makes the process serve this database's layout until the test ends, as a release
+// after the cutover does: the stores as kypost_system, the tenants as kypost.
+func (e *Env) Serve(t testing.TB) {
+	t.Helper()
+	release, err := sharedv2.Release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbbackend.ServeSharedLayout(release)
+	t.Cleanup(func() { dbbackend.ServeSharedLayout("") })
+	dbbackend.SetURLsForTest(t, e.RoleURL("kypost_system"), e.RoleURL("kypost"))
+}
+
+// Mount keeps this environment's documents and accounts in tables, as the start of a
+// multi-tenant server does. Call it after Serve.
+func (e *Env) Mount(t testing.TB) {
+	t.Helper()
+	stateDir, configDir := os.Getenv("STATE_DIR"), os.Getenv("CONFIG_DIR")
+	db, err := volumes.Open(stateDir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	release, err := users.MountAccounts(configDir, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(release)
+	for root, dir := range map[string]string{"state": stateDir, "config": configDir} {
+		table, err := vol.NewTable(db, root, vol.TableOptions{MasterKey: bytes.Repeat([]byte{7}, 32),
+			Org: func(ctx context.Context, id string) (org string, err error) {
+				err = db.QueryRowContext(ctx, `SELECT convert_from(record, 'UTF8')::jsonb->>'orgId' FROM accounts WHERE id = ?`, id).Scan(&org)
+				return org, err
+			}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		unmount, err := vol.MountFenced(dir, table, state.VolFence(stateDir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(unmount)
+	}
 }

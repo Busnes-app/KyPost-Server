@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -57,6 +58,32 @@ func OpenShared(ctx context.Context, org, scopeID string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// openTenant opens the scope baseDir names when the process serves shared_v2;
+// shared is false on today's layout and for the install-wide store. create
+// adds the scope of an account that has none yet, on the "imap" source, as
+// New does on a new database: only an account without a mailbox can be
+// without one (mailbox.PrepareShared inserts the others').
+func openTenant(baseDir string, create bool) (s *Store, shared bool, err error) {
+	ctx := context.Background()
+	org, id, shared, err := dbbackend.Tenant(ctx, filepath.Join(baseDir, "state.db"))
+	if err != nil || !shared {
+		return nil, shared, err
+	}
+	s, err = OpenShared(ctx, org, id)
+	if create && errors.Is(err, ErrScopeNotActive) {
+		scope := dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: org, EntityID: id}
+		if err := dbbackend.ScopedTx(ctx, scope, dbbackend.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, mail_source, created_at)
+ VALUES ($1, $2, 'user', 'active', 'imap', $3) ON CONFLICT DO NOTHING`, org, id, time.Now().Unix())
+			return err
+		}); err != nil {
+			return nil, true, err
+		}
+		s, err = OpenShared(ctx, org, id) // still refused when the row is there but not active
+	}
+	return s, true, err
 }
 
 // stx runs fn in a scoped transaction on this scope. lock takes the scope's

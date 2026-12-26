@@ -33,14 +33,14 @@ var pgAdmitSlotPool struct {
 // PoolSize/4 (strictly half of pgdialect's PoolSize/2 txSlots). That leaves at
 // least PoolSize/4 txSlots always free for an exclusive fence holder (such as
 // ApplyDirectoryUser) on the same process, preventing txSlot/fence AB-BA deadlocks.
-func pgAdmitSlots() (*dbbackend.Slots, error) {
+func pgAdmitSlots(poolSize func() (int, error)) (*dbbackend.Slots, error) {
 	key := dbbackend.Describe()
 	pgAdmitSlotPool.Lock()
 	defer pgAdmitSlotPool.Unlock()
 	if s := pgAdmitSlotPool.byDSN[key]; s != nil {
 		return s, nil
 	}
-	size, err := dbbackend.PoolSize()
+	size, err := poolSize()
 	if err != nil {
 		return nil, err
 	}
@@ -245,7 +245,7 @@ func (s *LifecycleStore) admitOpenMailboxTablePG(ctx context.Context, stateRoot,
 		return NativeAssignment{}, false, nil
 	}
 
-	slots, err := pgAdmitSlots()
+	slots, err := pgAdmitSlots(dbbackend.StorePoolSize)
 	if err != nil {
 		return NativeAssignment{}, true, err
 	}

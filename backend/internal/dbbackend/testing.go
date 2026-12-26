@@ -89,6 +89,7 @@ func NewDatabaseForTest(t testing.TB) string {
 	}
 	u.Path = "/" + name
 	t.Cleanup(func() {
+		sharedLayoutSeen.Store(false) // seen in this database only
 		db, err := sql.Open("pgx", base)
 		if err == nil {
 			_, _ = db.Exec(`DROP DATABASE IF EXISTS ` + name + ` WITH (FORCE)`)
@@ -261,12 +262,31 @@ func SetURLForTest(t testing.TB, rawURL string) {
 		s := load()
 		old = &s
 	}
-	swap(&selection{url: rawURL}, "")
+	swap(&selection{url: rawURL, tenant: rawURL}, "")
 	own := rawURL // the pool this test opens goes with it, also back to SQLite
 	if opened || rawURL == old.url {
 		own = ""
 	}
 	t.Cleanup(func() { swap(old, own) })
+}
+
+// SetURLsForTest is SetURLForTest with the shared_v2 layout's two roles: the stores' handles
+// as system and scoped transactions as tenant.
+func SetURLsForTest(t testing.TB, system, tenant string) {
+	t.Helper()
+	SetURLForTest(t, system)
+	mu.Lock()
+	selected.tenant = tenant
+	mu.Unlock()
+	t.Cleanup(func() {
+		mu.Lock()
+		p := pools[tenant]
+		delete(pools, tenant)
+		mu.Unlock()
+		if p != nil {
+			p.Close()
+		}
+	})
 }
 
 // BubblePoolForTest gives a synctest bubble connections of its own. Call it
@@ -299,7 +319,7 @@ func BubblePoolForTest(t *testing.T) {
 	own := u.String()
 	mu.Lock()
 	old, oldCatalog, oldReady := selected, catalog, ready
-	selected, catalog, ready = &selection{url: own}, nil, false
+	selected, catalog, ready = &selection{url: own, tenant: own}, nil, false
 	sweptURLs[own] = true // same database: the outer URL's sweep already ran
 	mu.Unlock()
 	t.Cleanup(func() {

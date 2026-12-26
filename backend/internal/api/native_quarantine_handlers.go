@@ -38,7 +38,11 @@ func (s *Server) openHolding() (*ingress.Store, error) {
 	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
-	return ingress.OpenExisting(dir, ingress.ReceivingLimits)
+	holding, err := ingress.OpenExisting(dir, ingress.ReceivingLimits)
+	if s.tenancy != nil && errors.Is(err, os.ErrNotExist) {
+		return nil, nil // provisioned, not initialized
+	}
+	return holding, err
 }
 
 // handleCloudflareReceivingStatus reports the continuous Cloudflare profile:

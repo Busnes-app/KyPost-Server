@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
@@ -36,15 +37,34 @@ func CheckTableTransport(ctx context.Context) error {
 	if s.url == "" {
 		return fmt.Errorf("%w: table mode runs on PostgreSQL only", ErrTransport)
 	}
-	local, err := checkTransportURL(s.url)
-	if err != nil || local {
+	var remote []string
+	for _, raw := range slices.Compact([]string{s.url, s.tenant}) {
+		if local, err := checkTransportURL(raw); err != nil {
+			return err
+		} else if !local {
+			remote = append(remote, raw)
+		}
+	}
+	if remote == nil {
+		return nil
+	}
+	if _, err := root(ctx); err != nil {
 		return err
 	}
-	db, err := root(ctx)
-	if err != nil {
-		return err
+	for _, raw := range remote {
+		mu.Lock()
+		db, err := facadeLocked(raw, "", true, false)
+		mu.Unlock()
+		if err != nil {
+			return err
+		}
+		err = sessionBounds(ctx, db)
+		_ = db.Close()
+		if err != nil {
+			return scrubbed(err, raw)
+		}
 	}
-	return scrubbed(sessionBounds(ctx, db), s.url)
+	return nil
 }
 
 // checkTransportURL reports a loopback-only URL, and otherwise refuses one without

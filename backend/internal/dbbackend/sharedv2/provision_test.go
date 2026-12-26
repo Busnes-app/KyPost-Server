@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -526,11 +525,9 @@ func TestServingNeedsAProvisionedRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u, _ := url.Parse(e.url)
-	u.User = url.User("kypost")
 	open := func(definitions string, path ...string) error {
 		t.Helper()
-		dbbackend.SetURLForTest(t, u.String())
+		dbbackend.SetURLsForTest(t, e.roleURL("kypost_system"), e.roleURL("kypost"))
 		dbbackend.ServeSharedLayout(definitions)
 		file := filepath.Join(append([]string{os.Getenv("STATE_DIR")}, path...)...)
 		db, err := dbbackend.Open(file, dbbackend.Options{Kind: state.Kind, DDL: `CREATE TABLE never (id INT)`, Create: true})

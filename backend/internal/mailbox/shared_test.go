@@ -39,7 +39,7 @@ func sharedStore(t *testing.T, mbx string) *mailbox.Store {
 	t.Cleanup(mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
 		return raw, nil, func() {}, nil
 	}))
-	if err := mailbox.PrepareShared(ctx, org, owner(mbx), limits, true); err != nil {
+	if _, err := mailbox.PrepareShared(ctx, org, owner(mbx), limits, true); err != nil {
 		t.Fatalf("PrepareShared(%s): %v", mbx, err)
 	}
 	s, err := mailbox.OpenShared(ctx, org, owner(mbx), limits)
@@ -119,12 +119,12 @@ func TestSharedStoreRoundTrip(t *testing.T) {
  + (SELECT count(*) FROM kypost_user_state.scopes WHERE scope_kind = 'user' AND status = 'active')`); n != 161 {
 		t.Fatalf("prepared rows = %d, want 1 mailbox / 6 folders / 1 scope", n)
 	}
-	if err := mailbox.PrepareShared(ctx, org, owner("mbxA"), limits, true); err != nil {
+	if _, err := mailbox.PrepareShared(ctx, org, owner("mbxA"), limits, true); err != nil {
 		t.Fatalf("retrying preparation: %v", err)
 	}
 	other := owner("mbxA")
 	other.Subject = "someone-else"
-	if err := mailbox.PrepareShared(ctx, org, other, limits, true); !errors.Is(err, mailbox.ErrPreparation) {
+	if _, err := mailbox.PrepareShared(ctx, org, other, limits, true); !errors.Is(err, mailbox.ErrPreparation) {
 		t.Fatalf("preparing over another owner: %v", err)
 	}
 	if _, err := mailbox.OpenShared(ctx, org, other, limits); !errors.Is(err, mailbox.ErrPreparation) {
@@ -671,7 +671,7 @@ func TestSharedPurgeErasesStoreRows(t *testing.T) {
  + (SELECT count(*) FROM kypost_mail.mailbox_dirty) + (SELECT count(*) FROM kypost_user_state.scopes)`); n != 0 {
 		t.Fatalf("%d rows survive the purge", n)
 	}
-	if err := mailbox.PrepareShared(ctx, org, owner("mbxA"), limits, true); err == nil {
+	if _, err := mailbox.PrepareShared(ctx, org, owner("mbxA"), limits, true); err == nil {
 		t.Fatal("re-prepared a purged mailbox")
 	}
 }
@@ -695,7 +695,7 @@ func TestPrepareSharedFenceWaitIsBounded(t *testing.T) {
 	<-holding
 	start := time.Now()
 	reqCtx, busy := dbbackend.TrackBusy(ctx)
-	err := mailbox.PrepareShared(reqCtx, org, owner("mbxF"), limits, true)
+	_, err := mailbox.PrepareShared(reqCtx, org, owner("mbxF"), limits, true)
 	waited := time.Since(start)
 	close(release)
 	if herr := <-held; herr != nil {
@@ -707,7 +707,7 @@ func TestPrepareSharedFenceWaitIsBounded(t *testing.T) {
 	if waited < mailbox.PrepareFenceWait-100*time.Millisecond || waited > mailbox.PrepareFenceWait+2*time.Second {
 		t.Fatalf("waited %v for the held mailbox, want about %v", waited, mailbox.PrepareFenceWait)
 	}
-	if err := mailbox.PrepareShared(ctx, org, owner("mbxF"), limits, true); err != nil {
+	if _, err := mailbox.PrepareShared(ctx, org, owner("mbxF"), limits, true); err != nil {
 		t.Fatalf("preparing once the lock is free: %v", err)
 	}
 }

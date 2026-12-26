@@ -128,6 +128,12 @@ func (s *Server) readAuthSnapshotPG(ctx context.Context, r *http.Request, token 
 	if !s.canBatchAuthPG() {
 		return authSnapshotPG{}, false, nil
 	}
+	if shared, err := dbbackend.ServesShared(ctx); err != nil {
+		return authSnapshotPG{}, true, err
+	} else if shared {
+		snap, err := s.readAuthSnapshotShared(ctx, token, wantMe, wantFilePolicy)
+		return snap, true, err
+	}
 	sharedDir := s.shared.BaseDir()
 	if sharedDir == "" {
 		return authSnapshotPG{}, false, nil

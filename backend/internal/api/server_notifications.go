@@ -705,7 +705,11 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 	// The token names the account; one from before it did is found by this server's index.
 	ownerID, okOwner := claims.Account, claims.Account != ""
 	if !okOwner {
-		ownerID, okOwner = s.lookupUserBySubscriber(subscriberID)
+		if ownerID, okOwner, err = s.lookupUserBySubscriber(r.Context(), subscriberID); err != nil {
+			s.logger.Error("subscriber lookup failed", "error", err.Error())
+			writeUnavailable(w)
+			return
+		}
 	}
 	if !okOwner {
 		http.Error(w, "unknown subscriber", http.StatusUnauthorized)

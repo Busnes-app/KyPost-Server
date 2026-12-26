@@ -86,13 +86,22 @@ func FinishAccountContext(ctx context.Context, stateRoot string, owner Owner, ad
 		return "", err
 	}
 	published := err == nil
-	if err = dbbackend.Settle(ctx, preparedTargets(target)...); err != nil {
+	org, shared, err := ownerTenant(ctx, owner)
+	if err != nil {
 		return "", err
 	}
+	if !shared {
+		if err = dbbackend.Settle(ctx, preparedTargets(target)...); err != nil {
+			return "", err
+		}
+	}
 	var got string
-	if published {
+	switch {
+	case published:
 		got, err = preparedSource(target, owner, address, limits)
-	} else {
+	case shared:
+		got, err = preparedShared(ctx, org, owner, limits)
+	default:
 		got, err = validatePreparedDatabases(target, owner, limits)
 	}
 	if err != nil {
@@ -131,6 +140,11 @@ func prepareAccountContext(ctx context.Context, root string, owner Owner, addres
 		return "", ErrPreparation
 	}
 	target := filepath.Join(root, owner.Mailbox)
+	if org, shared, err := ownerTenant(ctx, owner); err != nil {
+		return "", err
+	} else if shared {
+		return prepareAccountShared(ctx, root, org, owner, address, limits, writeManifest)
+	}
 	if doc := vol.OpenDocument(filepath.Join(target, preparationFile)); dbbackend.Postgres() && doc.IsTable() {
 		return prepareAccountTable(ctx, root, target, doc, owner, address, limits, writeManifest)
 	}
@@ -324,6 +338,44 @@ func prepareAccountTable(ctx context.Context, root, target string, doc *vol.Docu
 	return source, nil
 }
 
+// prepareAccountShared is prepareAccountTable serving shared_v2: the
+// mailbox's rows commit in one transaction (PrepareShared), so nothing is
+// staged, and a retry after a crash finds them or creates them. Without
+// writeManifest FinishAccountContext publishes them once the account exists.
+func prepareAccountShared(ctx context.Context, root, org string, owner Owner, address string, limits Limits, writeManifest bool) (string, error) {
+	target := filepath.Join(root, owner.Mailbox)
+	doc := vol.OpenDocument(filepath.Join(target, preparationFile))
+	if !doc.IsTable() {
+		return "", fmt.Errorf("%w: the shared_v2 layout keeps volume documents in tables", ErrPreparation)
+	}
+	ctx, release, err := vol.Lock(ctx, target, vol.FenceMailbox+owner.Mailbox, vol.Exclusive)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	if _, err = doc.Read(); err == nil {
+		// Published: its rows exist or are lost, and lost mail is never replaced by an empty mailbox.
+		return preparedSource(target, owner, address, limits)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	primary := filepath.Base(root) == "users"
+	source, err := PrepareShared(ctx, org, owner, limits, primary)
+	if errors.Is(err, ErrPreparation) && !writeManifest {
+		// No account exists yet, so an earlier attempt's mailbox is unused and takes today's limits.
+		if wrote, _ := ConvergeLimitsShared(ctx, org, owner, limits); wrote {
+			source, err = PrepareShared(ctx, org, owner, limits, primary)
+		}
+	}
+	if err != nil || !writeManifest {
+		return source, err
+	}
+	if err = vol.PersistJSON(doc, preparedAccount{owner, address, limits, source}); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrPreparation, err)
+	}
+	return source, nil
+}
+
 // stagePrefix starts the name of every preparation's private directory.
 const stagePrefix = ".native-prepare-"
 
@@ -366,7 +418,8 @@ func RemoveStage(ctx context.Context, stage string) error {
 }
 
 // HasPreparation reports whether any storage of account id exists, published or not. An
-// error means unknown, never none.
+// error means unknown, never none. Serving shared_v2 there is none to discard: what an
+// attempt left behind is an empty mailbox's rows, which the next one takes over.
 func HasPreparation(stateRoot, id string) (bool, error) {
 	target := filepath.Join(stateRoot, "users", id)
 	if _, err := os.Lstat(target); err == nil {
@@ -821,6 +874,18 @@ func (p *Prepared) check(owner Owner, address string, limits Limits) (string, er
 	if pa.Owner != owner || pa.Address != address || pa.Limits != limits {
 		return "", ErrPreparation
 	}
+	if org, shared, err := ownerTenant(context.Background(), owner); err != nil {
+		return "", err
+	} else if shared {
+		source, err := preparedShared(context.Background(), org, owner, limits)
+		if err == nil && source != pa.Source {
+			err = ErrPreparation
+		}
+		if err != nil {
+			return "", err
+		}
+		return source, nil
+	}
 	statePath, mailPath := filepath.Join(dir, "state.db"), filepath.Join(dir, "mailbox", "mailbox.db")
 	if p.state == nil {
 		if p.state, p.stateFile, err = openHeld(statePath); err != nil {
@@ -1076,7 +1141,13 @@ func openReadOnly(path string) (*sql.DB, error) {
 // ReadUsage reads the usage counters of the mailbox database in dir without
 // a writer, for admission and display.
 func ReadUsage(dir string) (Usage, error) {
-	db, err := openReadOnly(filepath.Join(dir, "mailbox.db"))
+	path := filepath.Join(dir, "mailbox.db")
+	if org, id, shared, err := dbbackend.Tenant(context.Background(), path); err != nil {
+		return Usage{}, err
+	} else if shared {
+		return ReadUsageShared(context.Background(), org, id)
+	}
+	db, err := openReadOnly(path)
 	if err != nil {
 		return Usage{}, err
 	}
@@ -1231,6 +1302,18 @@ func ConvergeLimits(ctx context.Context, dir string, owner Owner, limits Limits)
 	}
 	if p.Limits == limits {
 		return false, nil
+	}
+	if org, shared, err := ownerTenant(ctx, owner); err != nil {
+		return false, err
+	} else if shared {
+		if _, err := ConvergeLimitsShared(ctx, org, owner, limits); err != nil {
+			return false, err
+		}
+		if err := convergeStep(); err != nil {
+			return false, err
+		}
+		p.Limits = limits
+		return true, vol.PersistJSON(doc, p)
 	}
 	db, err := openSQLite(filepath.Join(dir, "mailbox", "mailbox.db"), "mode=rw&_txlock=immediate&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)")
 	if err != nil {

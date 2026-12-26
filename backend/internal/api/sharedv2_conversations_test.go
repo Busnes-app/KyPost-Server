@@ -40,7 +40,7 @@ func sharedThreadClient(t *testing.T) (*mailbox.Store, *mailbox.Client) {
 	t.Cleanup(func() { mailbox.SetObjectBodies(nil) })
 	owner := mailbox.Owner{Issuer: "https://id.example", Subject: "sub-m", Mailbox: "m"}
 	limits := mailbox.NativeLimits(1 << 30)
-	if err := mailbox.PrepareShared(ctx, "orgA", owner, limits, true); err != nil {
+	if _, err := mailbox.PrepareShared(ctx, "orgA", owner, limits, true); err != nil {
 		t.Fatal(err)
 	}
 	s, err := mailbox.OpenShared(ctx, "orgA", owner, limits)

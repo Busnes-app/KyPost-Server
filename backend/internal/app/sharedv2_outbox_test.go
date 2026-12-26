@@ -19,7 +19,7 @@ func TestOutboxPassSharedDrainsOnlyDueMailboxes(t *testing.T) {
 	ctx := context.Background()
 	limits := mailbox.NativeLimits(1 << 30)
 	for _, id := range []string{"due", "feedback", "idle", "inflight", "sent"} {
-		if err := mailbox.PrepareShared(ctx, "orgA", mailbox.Owner{Issuer: "https://id.example", Subject: "s-" + id, Mailbox: id}, limits, true); err != nil {
+		if _, err := mailbox.PrepareShared(ctx, "orgA", mailbox.Owner{Issuer: "https://id.example", Subject: "s-" + id, Mailbox: id}, limits, true); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -61,7 +61,7 @@ func TestOutboxPassSharedPagesPastHeldMailboxes(t *testing.T) {
 	ctx := context.Background()
 	limits := mailbox.NativeLimits(1 << 30)
 	for _, m := range []mailbox.MailboxRef{{Org: "orgA", Mailbox: "h1"}, {Org: "orgA", Mailbox: "h2"}, {Org: "orgA", Mailbox: "h3"}, {Org: "orgB", Mailbox: "b1"}} {
-		if err := mailbox.PrepareShared(ctx, m.Org, mailbox.Owner{Issuer: "https://id.example", Subject: "s-" + m.Mailbox, Mailbox: m.Mailbox}, limits, true); err != nil {
+		if _, err := mailbox.PrepareShared(ctx, m.Org, mailbox.Owner{Issuer: "https://id.example", Subject: "s-" + m.Mailbox, Mailbox: m.Mailbox}, limits, true); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := e.Super.Exec(ctx, `INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, ciphertext, sent_bytes, sent_reserved) VALUES ($1, $2, 'j', '\x00', 0, 0)`, m.Org, m.Mailbox); err != nil {
