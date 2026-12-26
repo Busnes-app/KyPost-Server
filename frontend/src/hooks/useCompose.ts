@@ -158,6 +158,8 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
   // The From a message came with, while the mailbox list that can confirm it is not here yet.
   const awaitedFrom = useRef<string | null>(null);
   const [sendAsOptions, setSendAsOptions] = useState<SendAsAlias[]>([]);
+  /** The From of an opened message on an account without mailboxes, kept if it is a send-as alias. */
+  const [wantedAlias, setWantedAlias] = useState("");
   const [composeTo, setComposeTo] = useState<RecipientFieldState>({ tokens: [], draft: "" });
   const [composeCc, setComposeCc] = useState<RecipientFieldState>({ tokens: [], draft: "" });
   const [composeBcc, setComposeBcc] = useState<RecipientFieldState>({ tokens: [], draft: "" });
@@ -605,6 +607,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
   /** Pins compose to the selected mailbox, sending from its primary address. */
   function pinComposeMailbox(id = selectedMailboxId()) {
     setComposeMailbox(id);
+    setWantedAlias("");
     setComposeFrom(mailboxOf(id)?.addresses[0] ?? "");
   }
 
@@ -612,7 +615,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
    * Puts back the From a message already has ("" when it is unknown). One this
    * mailbox cannot send from (a masked address since paused or deleted) is
    * chosen again, never replaced by the primary. An account without mailboxes
-   * keeps its default.
+   * keeps its default, or the send-as alias the message names.
    */
   function keepFrom(id: string, wanted: string) {
     awaitedFrom.current = null;
@@ -620,6 +623,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
     const isAccount = !mailboxesKnown && !id && from !== "" && from === accountAddress().toLowerCase();
     if (isAccount || (mailboxesKnown && mailboxes.length === 0)) {
       setComposeFromRequired(false);
+      if (!isAccount) setWantedAlias(from);
       return;
     }
     const addresses = mailboxOf(id)?.addresses ?? [];
@@ -638,6 +642,16 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
   useEffect(() => {
     fillMissingFrom();
   }, [mailboxes, mailboxesKnown]);
+
+  const keepAlias = useEffectEvent(() => {
+    const alias = sendAsOptions.find((a) => a.email.toLowerCase() === wantedAlias);
+    if (!alias) return;
+    setWantedAlias("");
+    if (!composeFrom) setComposeFrom(alias.email);
+  });
+  useEffect(() => {
+    if (wantedAlias) keepAlias();
+  }, [wantedAlias, sendAsOptions]);
 
   function openComposeWindow() {
     composeSnapshotKept.current = false;
@@ -1680,7 +1694,8 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
           body,
           mode: "html",
           attachments: composeAttachments.map(({ name, mimeType, dataBase64 }) => ({ name, mimeType, dataBase64 })),
-          encrypt: composeEncrypt
+          encrypt: composeEncrypt,
+          ...(composeFrom ? { from: composeFrom } : {})
         }, mailboxHeaders(composeMailbox));
       }
       if (moved()) return false;

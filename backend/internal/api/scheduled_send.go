@@ -219,7 +219,8 @@ func writeEncryptedDraftRequired(w http.ResponseWriter, msg string) {
 // scheduledDraft is what returns to Drafts if the send cannot go out. An
 // account whose drafts are encrypted, or an encrypted send, never gets a
 // plaintext one: the browser's pgpDraft, else the self-encrypted Sent copy.
-func (s *Server) scheduledDraft(w http.ResponseWriter, req mailRequest, u users.User, encryptedCopy []byte) (imapadapter.DraftMessage, bool) {
+// from is the authorised address the client chose, which a readable draft keeps, or "".
+func (s *Server) scheduledDraft(w http.ResponseWriter, req mailRequest, u users.User, from string, encryptedCopy []byte) (imapadapter.DraftMessage, bool) {
 	if req.PGPDraft != "" {
 		raw, ok := s.encryptedDraft(w, "send", req.PGPDraft, savedCopyReadableMessage)
 		return imapadapter.DraftMessage{To: req.To, Subject: pgpmail.OuterPlaceholderSubject, Raw: raw}, ok
@@ -235,7 +236,7 @@ func (s *Server) scheduledDraft(w http.ResponseWriter, req mailRequest, u users.
 		}
 		return imapadapter.DraftMessage{To: req.To, Subject: pgpmail.OuterPlaceholderSubject, Raw: encryptedCopy}, true
 	}
-	return imapadapter.DraftMessage{To: req.To, CC: req.CC, BCC: req.BCC, Subject: req.Subject, Body: req.Body, Mode: req.Mode, Attachments: req.Attachments}, true
+	return readableDraft(req, from), true
 }
 
 // scheduleClientPGP freezes a browser-encrypted send, or holds it for the

@@ -24,7 +24,8 @@ vi.mock("../api/pgp", () => ({
   resolveRecipientKeys: async (addresses: string[]) => ({ results: addresses.map((address) => ({ address, usable: true, publicKey: "key", tier: "verified" })) }),
   sendClientEncryptedMail: (req: Record<string, unknown>) => sendClientEncryptedMail(req)
 }));
-vi.mock("../api/sendas", () => ({ listSendAsAliases: async () => [] }));
+const listSendAsAliases = vi.fn(async (): Promise<{ email: string; status: string }[]> => []);
+vi.mock("../api/sendas", () => ({ listSendAsAliases: () => listSendAsAliases() }));
 // Send delay Off: sends go straight out.
 vi.mock("../api/scheduled", () => ({ getSendDelay: async () => 0, cancelScheduled: vi.fn() }));
 
@@ -172,6 +173,30 @@ describe("the From a saved draft or forward came with", () => {
     expect(result.current.composeFromRequired).toBe(false);
     await act(() => result.current.sendComposeEmail());
     expect(postJSON).toHaveBeenCalledWith("/api/mail/send", expect.objectContaining({ from: "" }));
+  });
+
+  it.each([
+    ["a verified alias", "Shop@Example.org", "verified", "shop@example.org"],
+    ["an alias not verified", "shop@example.org", "pending", ""],
+    ["another address", "alice", "verified", ""]
+  ])("on an account without mailboxes: %s", async (_name, from, status, kept) => {
+    listSendAsAliases.mockResolvedValueOnce([{ email: "shop@example.org", status }, { email: "other@example.org", status: "verified" }]);
+    const { result } = renderCompose({ boxes: [], known: true });
+    act(() => result.current.openDraftInCompose({ ...draft, from }));
+    await waitFor(() => expect(result.current.sendAsOptions).not.toHaveLength(0));
+    expect(result.current.composeFrom).toBe(kept);
+    await act(() => result.current.closeComposeWindow());
+    act(() => result.current.openComposeWindow());
+    expect(result.current.composeFrom).toBe("");
+  });
+
+  it.each([[mailboxes, quiet, { from: quiet }], [[], "", {}]])("is saved with an ordinary draft", async (boxes, from, sent) => {
+    const { result } = renderCompose({ boxes, known: true });
+    act(() => result.current.openDraftInCompose({ ...draft, from }));
+    await act(async () => { expect(await result.current.saveComposeDraft()).toBe(true); });
+    const [url, body] = postJSON.mock.calls[0];
+    expect(url).toBe("/api/mail/draft");
+    expect((body as { from?: string }).from).toBe((sent as { from?: string }).from);
   });
 
   it("is kept for a restored message when the list arrives later", async () => {
