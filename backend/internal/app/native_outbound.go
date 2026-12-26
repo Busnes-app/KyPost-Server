@@ -223,6 +223,10 @@ const (
 	finishOutboxEvery = time.Hour
 )
 
+// finishOutboxMax is what one mailbox may take of a pass, so that a stuck one doesn't hold up
+// those after it. A large message must fit. A var for tests.
+var finishOutboxMax = 5 * time.Minute
+
 // finishOutbox ends the messages of every mailbox that no attempt will end
 // (sso.NativeOutbound.Finish).
 // ponytail: each replica looks; whoever commits first ends a message, the others find nothing.
@@ -251,7 +255,10 @@ func finishOutbox(ctx context.Context, d runDeps, sender sso.NativeOutbound, lif
 		if hint, ok := hints[dirs[id]]; ok && !hint.Unfinished {
 			continue
 		}
-		if err := sender.Finish(ctx, id); err != nil && ctx.Err() == nil && !errors.Is(err, sso.ErrNativeRestoreHold) {
+		one, cancel := context.WithTimeout(ctx, finishOutboxMax)
+		err := sender.Finish(one, id)
+		cancel()
+		if err != nil && ctx.Err() == nil && !errors.Is(err, sso.ErrNativeRestoreHold) {
 			d.logger.Error("unfinished outgoing mail waits; it is tried again within the hour", "target", id, "error", "mailbox storage unavailable")
 		}
 	}

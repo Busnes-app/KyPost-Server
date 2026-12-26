@@ -238,7 +238,10 @@ func CheckReturnedMail(t *testing.T, open func(t *testing.T) (a, b *Store, usage
 				t.Errorf("never tried again: %v %v", ids, err)
 			}
 			if name == "too large once sealed" {
-				must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, nil, now.Add(UnsentKeepFor), returnNoticeForTest))
+				for day := range unsentKeepDays {
+					state(kept...)
+					must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, nil, now.Add(time.Duration(day+1)*oneDay), returnNoticeForTest))
+				}
 				state(append(kept, "INBOX: ended [0 1 2] others false draft false gone")...)
 			} else {
 				usable = true
@@ -248,6 +251,52 @@ func CheckReturnedMail(t *testing.T, open func(t *testing.T) (a, b *Store, usage
 			if job, _, _, err := a.ReadOutbound(ctx, outboxMaster, outboxTestID); err != nil || len(job.Sent) != 0 || len(job.Deliveries[0].Raw) != 0 {
 				t.Errorf("kept %d and %d bytes, %v", len(job.Sent), len(job.Deliveries[0].Raw), err)
 			}
+			must(t, a.QueueOutbound(ctx, outboxMaster, outboxTestID, returnJob("text")))
+		})
+	}
+	for _, listed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("only counted days delete it, listed %v", listed), func(t *testing.T) {
+			t.Cleanup(InstallSeal(func(ctx context.Context, _ Owner, raw []byte) ([]byte, []string, func(), error) {
+				if IsOwnCopy(ctx) {
+					return nil, nil, nil, ErrOwnCopyUnsealable
+				}
+				return raw, nil, func() {}, nil
+			}))
+			a, b, state := start(t, returnJob("text"))
+			kept := []string{"failed", "failed", "failed", "INBOX: ended [0 1 2] others false draft false kept"}
+			if listed {
+				for sequence := range 3 {
+					must(t, a.QuarantineOutbound(ctx, outboxTestID, sequence))
+				}
+				_, err := a.TellUnsent(ctx, outboxMaster, []string{outboxTestID}, now, func(jobs []OutboundJob, r []Returned) []byte { return returnNoticeForTest(jobs[0], r[0]) })
+				must(t, err)
+				kept[3] = "INBOX: ended [0 1 2] others false draft false"
+			} else {
+				must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, now, returnNoticeForTest))
+			}
+			at := now
+			pass := func(later time.Duration, days int) {
+				t.Helper()
+				at = at.Add(later)
+				must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, nil, at, returnNoticeForTest))
+				state(kept...)
+				if job, _, _, err := b.ReadOutbound(ctx, outboxMaster, outboxTestID); err != nil || job.Days != days {
+					t.Errorf("%d days counted, want %d (%v)", job.Days, days, err)
+				}
+			}
+			pass(31*oneDay, 1) // the clock jumps, or nobody looked for a month
+			pass(time.Hour, 1)
+			pass(-31*oneDay, 1) // and back
+			pass(23*time.Hour, 1)
+			pass(time.Hour, 2)
+			pass(31*oneDay, 3)
+			pass(-40*oneDay, 3)
+			for day := 4; day < unsentKeepDays; day++ {
+				pass(oneDay, day)
+			}
+			pass(23*time.Hour, unsentKeepDays-1)
+			must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, nil, at.Add(time.Hour), returnNoticeForTest))
+			state(append(kept, "INBOX: ended [0 1 2] others false draft false gone")...)
 			must(t, a.QueueOutbound(ctx, outboxMaster, outboxTestID, returnJob("text")))
 		})
 	}

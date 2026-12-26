@@ -15,6 +15,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 // returnReason is why a queued delivery ends without being sent.
@@ -161,7 +162,8 @@ const aFew = 3
 // Finish ends mailboxID's messages that no attempt will end: those this server stopped, those
 // everybody refused, and those nobody confirmed for a day. Their sender hears of it, and a
 // message nobody is known to have goes back to Drafts. It sends nothing. After a restore it
-// waits for the release, like every sending; for a disabled account until it is enabled.
+// waits for the release, like every sending; for an account that is disabled or held until it no
+// longer is.
 func (s NativeOutbound) Finish(ctx context.Context, mailboxID string) error {
 	if err := RequireNativeRestoreReleased(s.StateRoot); err != nil {
 		return err
@@ -171,11 +173,11 @@ func (s NativeOutbound) Finish(ctx context.Context, mailboxID string) error {
 		return err
 	}
 	defer box.Close()
-	a, _, err := NewLifecycleStore(s.ConfigDir).NativeMailboxAssignment(mailboxID)
+	owner, err := NewLifecycleStore(s.ConfigDir).NativeMailboxUser(ctx, mailboxID)
 	if err != nil {
 		return err
 	}
-	if u, err := s.Accounts.Get(a.UserID()); err != nil || !u.Active {
+	if u, err := s.Accounts.Get(owner); err != nil || !u.Active || s.held(ctx, u) {
 		return err
 	}
 	ids, err := box.UnfinishedOutbound(ctx, s.now())
@@ -197,6 +199,11 @@ func (s NativeOutbound) Finish(ctx context.Context, mailboxID string) error {
 		failed = errors.Join(failed, s.returnJob(ctx, box, key, id, nil))
 	}
 	return failed
+}
+
+// held reports whether u's mail waits: the account is paused, or its organisation isn't served.
+func (s NativeOutbound) held(ctx context.Context, u users.User) bool {
+	return u.Paused || u.OrgID != "" && (s.Orgs == nil || s.Orgs.Serve(ctx, u.OrgID) != nil)
 }
 
 func (s NativeOutbound) now() time.Time {
@@ -246,7 +253,7 @@ func returnNotice(job mailbox.OutboundJob, missed map[returnReason][]string, r m
 	case r.Draft:
 		next = nobody + "It's back in Drafts: open it and send it again. Compose says so if someone can't be written to yet."
 	case !r.Kept.IsZero():
-		next = nobody + "It can't be put in Drafts yet. " + notDraft + " It's kept until " + r.Kept.Format("2 January 2006") + " and is then deleted."
+		next = nobody + "It can't be put in Drafts yet. " + notDraft + " It's kept at least until " + r.Kept.Format("2 January 2006") + " and then deleted."
 	case r.Gone:
 		next = nobody + "It couldn't be put in Drafts for thirty days, so it's deleted now."
 	}
@@ -277,7 +284,7 @@ func returnNotice(job mailbox.OutboundJob, missed map[returnReason][]string, r m
 // returnList is returnNotice for many messages at once, all of one mailbox.
 func returnList(jobs []mailbox.OutboundJob, r []mailbox.Returned, now time.Time) []byte {
 	body := strconv.Itoa(len(jobs)) + " messages you sent aren't known to have reached everyone. Some may have arrived all the same: ask before you send one again.\r\n\r\n" +
-		"Those that nobody is known to have go to Drafts within a few hours. If one can't: " + notDraft + " It's kept until " + now.Add(mailbox.UnsentKeepFor).Format("2 January 2006") + " and is then deleted.\r\n"
+		"Those that nobody is known to have go to Drafts within a few hours. If one can't: " + notDraft + " It's kept at least until " + now.Add(mailbox.UnsentKeepFor).Format("2 January 2006") + " and then deleted.\r\n"
 	short := [...]string{returnedStopped: "stopped by this server", returnedRefused: "refused", returnedUnconfirmed: "not confirmed"}
 	for i, job := range jobs {
 		body += "\r\nYour message" + sentAt(job) + ":\r\n"

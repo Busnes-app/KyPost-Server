@@ -196,13 +196,17 @@ Once an hour the recovery loop ends what no attempt will end, and tells the send
 - Draft, notice and the smaller job are one transaction. The job then holds no text and no
   recipients.
 - If the copy can't be in Drafts whole, or not encrypted although the account's mail is, the outbox
-  keeps it for 30 days and each pass tries again, at most every six hours. The notice names the last
-  day and what helps. After that day a copy without its largest files goes to Drafts if there is
+  keeps it for at least 30 days and each pass tries again, at most every six hours. The notice names
+  the earliest last day and what helps. The days are counted in the sealed job: one pass adds one at
+  most, and only 24 hours after the last, so a clock that jumps or a long stop ends nothing early.
+  After 30 counted days a copy without its largest files goes to Drafts if there is
   room for that; otherwise the message is deleted, with a last notice.
 - More than three messages in one pass share one notice, up to 50 in each.
 - A confirmation that comes after the end changes nothing: it sends nothing, and files no second copy.
-- A restored server does none of this before the hold is released, and a disabled account's
-  messages wait until it is enabled.
+- A restored server does none of this before the hold is released. While an account is disabled or
+  paused, or its organisation isn't served, its messages wait: nothing ends, nothing is told and no
+  day is counted.
+- One mailbox gets five minutes of a pass; what is left waits for the next one.
 - Automatic replies and system mail end without a word. Mail with an end of its own (`ExpiresAt`,
   KyCalendar) keeps it.
 

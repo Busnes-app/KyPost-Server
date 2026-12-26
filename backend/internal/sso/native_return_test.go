@@ -3,6 +3,7 @@ package sso
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,7 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 // folderTexts reads mailboxID's folder, newest first.
@@ -133,7 +137,7 @@ func TestFinishTellsTheSender(t *testing.T) {
 		queue(id(i), i%2 == 0)
 	}
 	now = now.Add(25 * time.Hour)
-	expect("many", 7, []string{"5 messages you sent", "recipient@example.test (stopped by this server)", "recipient@example.test (not confirmed)", "go to Drafts", "kept until"}, unconfirmed, stopped)
+	expect("many", 7, []string{"5 messages you sent", "recipient@example.test (stopped by this server)", "recipient@example.test (not confirmed)", "go to Drafts", "kept at least until"}, unconfirmed, stopped)
 	expect("many, again", 7, nil, nil, nil)
 
 	// Mail that no person wrote ends without a word.
@@ -142,5 +146,110 @@ func TestFinishTellsTheSender(t *testing.T) {
 	expect("an automatic reply", 7, nil, nil, nil)
 	if statuses, _, err := s.Status(ctx, u.ID, id(20)); err != nil || statuses[0] != (mailbox.OutboundStatus{State: "failed", Attempts: 1}) {
 		t.Errorf("%+v %v", statuses, err)
+	}
+}
+
+type servedOrgs struct{ err error }
+
+func (o *servedOrgs) Serve(context.Context, string) error { return o.err }
+
+func (o *servedOrgs) CheckExternal(context.Context, string, []string, []string, time.Time) ([]string, config.SendQuota, error) {
+	return nil, config.SendQuota{}, o.err
+}
+
+// While an account is paused or its organisation isn't served, nothing ends, nobody is told and
+// no day counts towards the end of a kept message. Afterwards all of it goes on.
+func TestFinishWaitsForAHeldAccount(t *testing.T) {
+	for _, hosted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hosted %v", hosted), func(t *testing.T) {
+			ctx := context.Background()
+			s, u, job := outboundFixture(t)
+			hold := func(held bool) {
+				t.Helper()
+				if _, err := s.Accounts.SetPaused(u.ID, held); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if hosted {
+				var err error
+				hostedDomainsFixture(t, s.ConfigDir)
+				hostedDesired(t, NewLifecycleStore(s.ConfigDir), "two", "two@example.test", "two@example.test", 1)
+				if u, err = NewLifecycleStore(s.ConfigDir).AllocateNativeAccount(ctx, s.StateRoot, nativeIssuer, "two", s.Domains, s.Accounts, nativeLimits, heldOrg); err != nil {
+					t.Fatal(err)
+				}
+				job = heldJob(u)
+				s.CheckEncryption = func(context.Context, mailbox.OutboundJob) error { return nil }
+				s.Admission = func(context.Context, string, users.User, []string, config.SendQuota, time.Time) (time.Duration, error) {
+					return 0, nil
+				}
+				ledger, err := state.New(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = ledger.Close() })
+				s.SendLedger = ledger
+				s.Sealed = func(context.Context, mailbox.OutboundDelivery) (bool, error) { return true, nil }
+				orgs := &servedOrgs{}
+				s.Orgs = orgs
+				hold = func(held bool) {
+					orgs.err = nil
+					if held {
+						orgs.err = errors.New("suspended")
+					}
+				}
+			}
+			t.Cleanup(mailbox.InstallSeal(func(ctx context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
+				if mailbox.IsOwnCopy(ctx) {
+					return nil, nil, nil, mailbox.ErrOwnCopyUnsealable
+				}
+				return raw, nil, func() {}, nil
+			}))
+			now := time.Now()
+			s.Now = func() time.Time { return now }
+			job.Sent = []byte("From: " + job.From + "\r\nTo: recipient@example.test\r\nSubject: retained\r\nDate: Tue, 22 Dec 2026 10:00:00 +0000\r\n\r\nmessage\r\n")
+			const kept, stopped = "00000001-0000-4000-8000-000000000000", "00000002-0000-4000-8000-000000000000"
+			for _, id := range []string{kept, stopped} {
+				if err := s.Queue(ctx, u.ID, id, job); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Quarantine(ctx, u.ID, id, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			box, key, err := s.openStorage(u.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer box.Close()
+			if _, err := box.TellUnsent(ctx, key, []string{kept}, now, func(jobs []mailbox.OutboundJob, r []mailbox.Returned) []byte {
+				return returnList(jobs, r, now)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			expect := func(what string, days, notices int, state string) {
+				t.Helper()
+				if err := s.Finish(ctx, u.ID); err != nil {
+					t.Fatal(what, err)
+				}
+				if got := folderTexts(t, s, u.ID, "INBOX"); len(got) != notices {
+					t.Errorf("%s: %d notices, want %d:\n%s", what, len(got), notices, strings.Join(got, "\n---\n"))
+				}
+				if j, _, _, err := box.ReadOutbound(ctx, key, kept); err != nil || j.Days != days || len(j.Sent) == 0 {
+					t.Errorf("%s: %d days counted, want %d; the copy has %d bytes (%v)", what, j.Days, days, len(j.Sent), err)
+				}
+				if _, statuses, _, err := box.ReadOutbound(ctx, key, stopped); err != nil || statuses[0].State != state {
+					t.Errorf("%s: %+v (%v), want %s", what, statuses, err, state)
+				}
+			}
+			hold(true)
+			expect("held", 0, 1, "quarantined")
+			now = now.Add(31 * 24 * time.Hour)
+			expect("a month later", 0, 1, "quarantined")
+			hold(false)
+			expect("held no longer", 1, 2, "failed")
+			if got := folderTexts(t, s, u.ID, "INBOX")[0]; !strings.Contains(got, "at least until "+now.Add(mailbox.UnsentKeepFor).Format("2 January 2006")) {
+				t.Errorf("no last day in\n%s", got)
+			}
+		})
 	}
 }

@@ -20,9 +20,15 @@ import (
 // submission itself has minutes, so only a crash or a lost answer lasts that long.
 const unconfirmedLimit = 24 * time.Hour
 
-// UnsentKeepFor is how long a message that nobody got stays in the outbox, after its account
-// was told, while it can't be kept in Drafts. It exists nowhere else.
-const UnsentKeepFor = 30 * 24 * time.Hour
+// UnsentKeepFor is how long at least a message that nobody got stays in the outbox, after its
+// account was told, while it can't be kept in Drafts. It exists nowhere else, so the days are
+// counted (countDay).
+const (
+	UnsentKeepFor = unsentKeepDays * oneDay
+
+	unsentKeepDays = 30
+	oneDay         = 24 * time.Hour
+)
 
 // Returned is what ReturnOutbound did with a message.
 type Returned struct {
@@ -32,8 +38,8 @@ type Returned struct {
 	// was kept in the outbox (OutboundJob.Told) it names all, as failed.
 	Was map[int]string
 	// Others: someone else got the message, or still may. Draft: the account's copy is in
-	// Drafts; Cut: without its largest files, for want of room. Kept: until when the outbox
-	// keeps the message, because it can't be in Drafts yet. Gone: it was kept that long.
+	// Drafts; Cut: without its largest files, for want of room. Kept: until when at least the
+	// outbox keeps the message, because it can't be in Drafts yet. Gone: it was kept that long.
 	Others, Draft, Cut, Gone bool
 	Kept                     time.Time
 }
@@ -58,7 +64,7 @@ type returnTx interface {
 // if nobody is known to have the message or still may get it, its Sent copy has moved to Drafts.
 // So nothing ends untold, nothing told is sent later, and of two workers one finds nothing left
 // to end. A copy that can't be in Drafts, whole and sealed as the account's rule says, stays in
-// the outbox for UnsentKeepFor; each later call tries again. The notice asks for no room: it is
+// the outbox for UnsentKeepFor at least; each later call tries again. The notice asks for no room: it is
 // small, and the job gives up more. Nothing left to do is no error.
 func (s *Store) ReturnOutbound(ctx context.Context, master []byte, id string, refused []int, now time.Time, notice ReturnNotice) error {
 	job, statuses, sent, err := s.ReadOutbound(ctx, master, id)
@@ -86,24 +92,23 @@ func (s *Store) ReturnOutbound(ctx context.Context, master []byte, id string, re
 			}
 			return nil, s.endUnsent(tx, id, ending, notice(job, r), 0)
 		}
-		until := now.Add(UnsentKeepFor)
-		if job.Told > 0 {
-			until = time.Unix(job.Told, 0).Add(UnsentKeepFor)
-		}
-		if whole := draft != nil && !draft.cut; !job.unwritten() && !whole && now.Before(until) {
-			s.pauseOwnCopy(id)
-			if job.Told > 0 {
-				return nil, errNothingToReturn
+		first := job.Told == 0
+		if whole := draft != nil && !draft.cut; !job.unwritten() && !whole {
+			if counted := job.countDay(now); job.Days < unsentKeepDays {
+				s.pauseOwnCopy(id)
+				if !counted {
+					return nil, errNothingToReturn
+				}
+				_, sealed, err := s.sealOutbound(master, id, job)
+				if err != nil {
+					return nil, err
+				}
+				if err := tx.reseal(id, sealed, false); err != nil || !first {
+					return nil, err
+				}
+				r.Kept = now.Add(UnsentKeepFor)
+				return nil, s.endUnsent(tx, id, ending, notice(job, r), 0)
 			}
-			job.Told, r.Kept = now.Unix(), until
-			_, sealed, err := s.sealOutbound(master, id, job)
-			if err != nil {
-				return nil, err
-			}
-			if err := tx.reseal(id, sealed, false); err != nil {
-				return nil, err
-			}
-			return nil, s.endUnsent(tx, id, ending, notice(job, r), 0)
 		}
 		r.Draft, r.Cut, r.Gone = draft != nil, draft != nil && draft.cut, draft == nil
 		used, err := tx.used()
@@ -289,9 +294,24 @@ const toldFailed = 1
 // unwritten reports mail that no person wrote: it ends without a draft and without a word.
 func (j OutboundJob) unwritten() bool { return j.AutoReply || j.System }
 
+// countDay notes a day that a told message was kept, and reports whether j changed. One call
+// counts one day at most, and only a full one after the last: neither a clock that jumps nor a
+// long time without calls ends a message whose account had no time to do something about it.
+// The first call, and one after the clock went back, only note the time.
+func (j *OutboundJob) countDay(now time.Time) bool {
+	if since := now.Unix() - j.Told; j.Told > 0 && since >= 0 {
+		if since < int64(oneDay/time.Second) {
+			return false
+		}
+		j.Days++
+	}
+	j.Told = now.Unix()
+	return true
+}
+
 // asQueued is j without what was noted on it since, for the digest of its intent.
 func (j OutboundJob) asQueued() OutboundJob {
-	j.Told, j.Listed = 0, false
+	j.Told, j.Days, j.Listed = 0, 0, false
 	return j
 }
 

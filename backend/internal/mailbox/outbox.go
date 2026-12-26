@@ -72,8 +72,10 @@ type OutboundJob struct {
 	// what the account must still be told is kept until it has been.
 	Ended *endedCopy `json:",omitempty"`
 	// Told is when the account was told that nobody got this, while Sent can't be in Drafts
-	// (ReturnOutbound); Listed says that TellUnsent told it.
+	// (ReturnOutbound), and later when the last of Days was counted (countDay). Listed says
+	// that TellUnsent told it.
 	Told   int64 `json:",omitempty"`
+	Days   int   `json:",omitempty"`
 	Listed bool  `json:",omitempty"`
 	// intent is set only on a compacted job (see compactOutbound): the
 	// SHA-256 of its original intent. Such a job has no MIME, recipients,
