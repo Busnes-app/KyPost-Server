@@ -128,6 +128,9 @@ const isRoot = ({ type, rest }: Compound) => /^(html|body)$/i.test(type) || (!ty
 function scoped(selector: Compound[], scope: string, body: Element): { text: string; onBody: boolean }[] {
   let roots = 0;
   while (roots < selector.length && isRoot(selector[roots]) && (!roots || /[ >]/.test(selector[roots].join))) roots++;
+  // Only the last root word stands for the message. A condition on one before it, as in
+  // `html.dark body`, is about a page that is not there, so the rule never applies.
+  if (selector.slice(0, Math.max(roots - 1, 0)).some(({ rest }) => rest && rest !== ":root")) return [];
   const root = roots ? selector[roots - 1].rest.replace(/^:root$/, "") : "";
   const rest = selector.slice(roots);
   const text = (compounds: Compound[]) => compounds.map(({ join, type, rest: more }) => join + type + more).join("");

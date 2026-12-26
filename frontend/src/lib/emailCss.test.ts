@@ -239,6 +239,14 @@ describe("cleanSheet", () => {
     expect(sheet(".a{width:1px}", "", media)).toBe("");
   });
 
+  it("drops a rule that asks something of a root word before the last", () => {
+    for (const selector of ["html.dark body", 'html[lang="en"] body .a', "html.dark > body", "html#x body.b"]) {
+      expect(sheet(`${selector}{color:red}`)).toBe("");
+    }
+    for (const selector of ["html body", ":root body .a", "html body.b"]) expect(sheet(`${selector}{color:red}`)).toContain("red");
+    expect(sheet("html.dark body,.a{color:red}")).toContain(".a");
+  });
+
   // Counted, not timed: a copy of the rest at every word made this quadratic.
   it("reads a long run of root words in one pass", () => {
     const copies = vi.spyOn(Array.prototype, "slice");
