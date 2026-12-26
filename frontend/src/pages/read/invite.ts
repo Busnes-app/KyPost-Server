@@ -311,7 +311,7 @@ export function rsvpAttendee(event: InviteEvent, own: string[], delivered?: stri
   const named = (from: string[]) => from.find((a) => among(event.attendees, a))
     ?? event.attendees.find((a) => isRsvpAddress(a) && among(from, plusBase(a)));
   if (!delivered) return named(usable) ?? (masked.length > 0 ? "" : usable[0] ?? "");
-  const got = usable.filter((a) => among(delivered, a));
+  const got = usable.filter((a) => among(delivered, a) || among(delivered.map(plusBase), a));
   const hidden = got.filter((a) => among(masked, a));
   const from = hidden.length > 0 ? hidden : got;
   return named(from) ?? from[0] ?? "";
