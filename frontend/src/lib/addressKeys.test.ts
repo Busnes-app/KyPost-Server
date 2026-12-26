@@ -236,15 +236,25 @@ it("calculates only so many named keys at once, and goes on from there", async (
   calculate.mockRestore();
 });
 
-it("keeps a limited list, the server's answer first", async () => {
+it("gets past any number of named records whose secret is not here", async () => {
+  const a = await make("quiet.fox@example.test");
+  api.list = [a.record, ...Array.from({ length: HIDDEN_LIMIT + 3 }, (_, i) => ({ ...a.record, secret: i.toString(16).padStart(64, "0") }))];
+  expect((await open(await mail(a.keys[4]))).body).toContain("Hello");
+});
+
+it("keeps a limited list, and no answer pushes a kept record out", async () => {
   const a = await make("quiet.fox@example.test"), b = await make("brave.lynx@example.test");
   api.list = [b.record];
   await open(await mail(b.keys[4]));
   reload();
   const print = (i: number) => i.toString(16).padStart(40, "0");
-  api.list = [a.record, ...Array.from({ length: MAX_RECORDS - 1 }, (_, i) => ({ ...a.record, address: `box.${i}@example.test`, v4: { fingerprint: print(i), subkey: print(i) } }))];
+  // Full with others, the right one is last: it opens mail now, but isn't kept.
+  api.list = [...Array.from({ length: MAX_RECORDS }, (_, i) => ({ ...a.record, address: `box.${i}@example.test`, v4: { fingerprint: print(i), subkey: print(i) } })), a.record];
   expect((await open(await mail(a.keys[4]))).body).toContain("Hello");
-  await expect(open(await mail(b.keys[4]))).rejects.toThrow(NoMessageKeyError);
+  reload();
+  api.error = new Error("offline");
+  expect((await open(await mail(b.keys[4]))).body).toContain("Hello");
+  await expect(open(await mail(a.keys[4]))).rejects.toThrow(/could not be loaded/);
 }, 60_000);
 
 it("asks for a newer app only when a newer record can be the reason", async () => {
