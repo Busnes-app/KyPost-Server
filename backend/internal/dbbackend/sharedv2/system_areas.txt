@@ -648,6 +648,7 @@ kypost_tenancy.mail_domain_labels SELECT, INSERT, UPDATE, DELETE
 	tenancy.DomainKeeper.checkProof
 	tenancy.DomainKeeper.forget
 	tenancy.DomainKeeper.labels
+	tenancy.DomainKeeper.noteFirstSend
 	tenancy.DomainKeeper.publish
 	tenancy.DomainKeeper.report
 	tenancy.DomainKeeper.stage
@@ -921,6 +922,9 @@ kypost_state.external_cell_send_ledger SELECT, INSERT, UPDATE, DELETE
 	state.pgExternalCellSchema
 	state.seedExternalCell
 	state.sqliteExternalCellSchema
+kypost_state.domain_send_ledger SELECT, INSERT, UPDATE, DELETE
+	state.Store.SpendExternalCell
+	state.chargeNewDomain
 kypost_state.ses_pending SELECT, INSERT, UPDATE, DELETE
 	state.Store.HoldSESEvent
 	state.Store.SweepSES

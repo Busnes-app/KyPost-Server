@@ -17,6 +17,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
@@ -57,13 +58,13 @@ func (fx *ruleFixture) exec(q string, args ...any) {
 }
 
 // domainReady stores what the keeper would have found of acme.example: a key in use, three
-// delegated selectors, an enforced policy, staff's release and a paid organisation.
+// delegated selectors, an enforced policy and a paid organisation.
 func (fx *ruleFixture) domainReady() {
 	fx.t.Helper()
 	const label, suffix = "l1", "dkim.mail.example"
 	now := time.Now().Unix()
 	fx.exec(`UPDATE orgs SET home_region = ?, external_send_revision = revision, external_send = 'ramp', external_send_since = ? WHERE id = ?`, testCell, now-60, orgA)
-	fx.exec(`INSERT INTO mail_domain_labels(binding_id, org_id, label, suffix, created_at, told, held, put_at, cleared_at, checked_at, proof_ok_at, proof_missed_at, report_seq, send_released_at, dmarc_at, dmarc_ok_at)
+	fx.exec(`INSERT INTO mail_domain_labels(binding_id, org_id, label, suffix, created_at, told, held, put_at, cleared_at, checked_at, proof_ok_at, proof_missed_at, report_seq, send_since, dmarc_at, dmarc_ok_at)
  VALUES(?, ?, ?, ?, ?, 1, '', ?, 0, ?, ?, 0, 1, ?, ?, ?)`, acmeBinding, orgA, label, suffix, now, now, now, now, now, now, now)
 	dir, _ := fx.srv.ssoStore.Load().SuiteDirectory()
 	for i, selector := range []string{"k1", "k2", "k3"} {
@@ -120,6 +121,16 @@ func TestSendFromOwnDomain(t *testing.T) {
 	}
 	if job := fx.queued(w, nil); job == nil || job.From != fx.from {
 		t.Errorf("queued as %+v", job)
+	}
+	// Somebody else in the domain's first week used up its day.
+	limit := state.OrgSendLimit{OrgID: orgA, NewDomain: "acme.example", ExternalRecipients: state.NewDomainRecipientsPerDay - 1, ExternalMessagesPerHour: 1, ExternalRecipientsPerDay: 1000}
+	must1(fx.srv.globalStore.AdmitOrgSend(t.Context(), "native:else", "else", limit.ExternalRecipients, 1000, 1000, limit, time.Now().Unix()))
+	if w := fx.sendOut(fx.from); fx.stored(w) || w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), "in its first 7 days") {
+		t.Errorf("over the first week's cap: %d %s", w.Code, w.Body)
+	}
+	fx.exec(`UPDATE mail_domain_labels SET send_since = ?`, time.Now().Add(-8*24*time.Hour).Unix())
+	if w := fx.sendOut(fx.from); !fx.stored(w) {
+		t.Errorf("after the first week: %d %s", w.Code, w.Body)
 	}
 	fx.exec(`UPDATE mail_domain_labels SET send_held = 1`)
 	refused("held by staff", "own domain can't send right now")
@@ -215,11 +226,11 @@ func TestCustomerDomainSendingRoutes(t *testing.T) {
 	srv := fx.srv
 	must1(srv.tenancy.Exec(`INSERT INTO mail_domains(id, org_id, domain, state, revision, proof_name, proof, lapsed_at, release_at) VALUES('b1', ?, 'acme.example', 'verified', 1, '_kcdx.acme.example', 'x', 0, 0)`, orgA))
 	must1(srv.tenancy.Exec(`INSERT INTO mail_domain_labels(binding_id, org_id, label, suffix, created_at, told, held, put_at, cleared_at, checked_at, proof_ok_at, proof_missed_at, report_seq) VALUES('b1', ?, 'l1', 'dkim.mail.example', 0, 0, '', 0, 0, 0, 0, 0, 0)`, orgA))
-	held := func() (held, released int64) {
-		if err := srv.tenancy.QueryRow(`SELECT send_held, send_released_at FROM mail_domain_labels`).Scan(&held, &released); err != nil {
+	held := func() (held, since int64) {
+		if err := srv.tenancy.QueryRow(`SELECT send_held, send_since FROM mail_domain_labels`).Scan(&held, &since); err != nil {
 			t.Fatal(err)
 		}
-		return held, released
+		return held, since
 	}
 	const base = "/api/admin/customer-domains/"
 	const hold, release = base + "b1/hold-sending", base + "b1/release-sending"
@@ -281,7 +292,7 @@ func TestCustomerDomainSendingRoutes(t *testing.T) {
 	if c := call(release, done); c != http.StatusOK {
 		t.Fatal("release:", c)
 	}
-	if h, r := held(); h != 0 || r == 0 {
+	if h, r := held(); h != 0 || r != 0 {
 		t.Error("released:", h, r)
 	}
 	rows := fx.auditSince(mark)

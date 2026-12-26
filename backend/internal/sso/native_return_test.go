@@ -255,7 +255,7 @@ func TestFinishWaitsForAHeldAccount(t *testing.T) {
 				}
 				job = heldJob(u)
 				s.CheckEncryption = func(context.Context, mailbox.OutboundJob) error { return nil }
-				s.Admission = func(context.Context, string, users.User, []string, config.SendQuota, time.Time) (time.Duration, error) {
+				s.Admission = func(context.Context, string, users.User, []string, string, config.SendQuota, time.Time) (time.Duration, error) {
 					return 0, nil
 				}
 				ledger, err := state.New(t.TempDir())

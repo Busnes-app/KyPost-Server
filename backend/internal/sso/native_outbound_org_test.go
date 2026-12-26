@@ -52,7 +52,7 @@ func TestNativeOutboundHoldsANotServedOrg(t *testing.T) {
 	defer ledger.Close()
 	sender.SendLedger = ledger
 	a := sendadmit.Admitter{Store: ledger, Tenancy: cache, LocalDomains: []string{"example.test"}}
-	sender.Admission = a.Admit
+	sender.Admission = a.AdmitFrom
 	// Scanning on: the pay gate must refuse before the scanner ever sees the mail.
 	sender.Safety = ledger
 	var scans atomic.Int32

@@ -15,8 +15,10 @@ Native `/api/mail/send` and `/api/mail/send-pgp` safety refusals (spam, files to
   404 for an unknown or removed domain, 409 while the server is held after a restore or when
   KyIdentity holds another label (`conflict`), 503 without the audit log.
   `POST …/{id}/hold-sending` stops a domain's sending, with the reason `abuse`, `new_domain`,
-  `customer_request` or `review`; `POST …/{id}/release-sending` ends that hold and the wait
-  of a new domain (`sendsFrom` in the list, 0 while it waits for staff), with `reviewed`, `restored` or `customer_request`. Both take an optional
+  `customer_request` or `review`; `POST …/{id}/release-sending` ends that hold, with
+  `reviewed`, `restored` or `customer_request`. `sendSince` in the list is when the domain could
+  first send (Unix seconds, 0 until then): its [first week](NATIVE_PROVISIONING.md#addresses-on-customers-own-domains)
+  counts from there. Both take an optional
   `case` (a support case's number: up to 40 letters, digits and hyphens), need step-up, are
   audited and give the same errors. Receiving and stored mail stay as they are.
 - Hosted platform staff: `GET /api/admin/tenancy/purge-status?org=<org_id>` reads one

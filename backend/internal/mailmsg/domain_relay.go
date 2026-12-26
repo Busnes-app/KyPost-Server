@@ -49,6 +49,9 @@ type DomainRelay struct {
 	// compareDKIM order. A profile that Signs signs with each domain's active
 	// key; any other relay profile keeps keys for a switch back.
 	DKIM []DKIMKey
+	// NewDomain is the name under which the cap on a customer's new domain counts this one
+	// message, "" where none applies. It is never stored.
+	NewDomain string
 }
 
 // Signs reports whether KyPost signs this profile's mail: always in direct

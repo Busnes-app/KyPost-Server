@@ -60,6 +60,7 @@ type CustomerGrant struct {
 	Binding, Scope string
 	Key            mailmsg.DKIMKey
 	Until          time.Time
+	NewDomain      string // the name a new domain's cap counts under, "" where none applies
 }
 
 var (

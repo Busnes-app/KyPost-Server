@@ -113,6 +113,7 @@ FROM (VALUES
     ('kypost_state', 'meta', 'dml', NULL),
     ('kypost_state', 'backup_audit', 'append', NULL),
     ('kypost_state', 'external_cell_send_ledger', 'dml', NULL),
+    ('kypost_state', 'domain_send_ledger', 'dml', NULL),
     ('kypost_state', 'ses_pending', 'dml', NULL),
     ('kypost_state', 'security_windows', 'dml', NULL),
     ('kypost_state', 'spent_challenges', 'dml', NULL),

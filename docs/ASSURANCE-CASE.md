@@ -126,14 +126,16 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    before a message is stored and again at each delivery attempt. It needs the ownership proof, all
    three key records and the published key seen within the last 5 minutes, a DMARC policy of
    `quarantine` or `reject` for all mail within the last 24 hours, a settled payment and no hold by
-   staff. It runs out with the oldest of these. A new domain waits for staff, or 7 days where
-   `KYPOST_CUSTOM_DOMAIN_AUTO_RELEASE` is on; after a
-   restore every domain waits for staff. The relay signs with that key only and refuses without
+   staff. It runs out with the oldest of these. No review comes first: in its first 7 days
+   a domain reaches at most 200 outside recipients a day, all its members together
+   (`state.NewDomainRecipientsPerDay`). That count shares the transaction of the member's own limits
+   and is kept under the registrable name alone, so another member, organization, binding or
+   subdomain doesn't bring a new one. After a restore every domain waits for staff. The relay signs with that key only and refuses without
    one, so no mail goes out unsigned, under a retired key or signed as the platform. The ledger
    key of the From address carries the domain's scope, so a later holder never sends from the first
    one's address. Mail between accounts stays encrypted or unsent, these addresses included; a
    domain not confirmed since a restore counts as "can't tell", never as outside. `TestSendGrant`,
-   `TestNewDomainWait`, `TestDomainKeeperDMARC`, `TestTakenOverLabelWaitsForStaff`,
+   `TestNewDomainFirstWeek`, `TestNewDomainCap*`, `TestAdmitFromNewDomain`, `TestDomainKeeperDMARC`, `TestTakenOverLabelWaitsForStaff`,
    `TestCustomDomain*` in `backend/internal/sso`, `TestDomainSendingAnswers`,
    `TestSendFromOwnDomain`, `TestScheduledMailWaitsForOwnDomain`, `TestMailToOwnDomainIsEncrypted`
    and `TestCustomerDomainSendingRoutes` test this.

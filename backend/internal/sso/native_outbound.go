@@ -51,7 +51,7 @@ type NativeOutbound struct {
 	Logger                          *logging.Logger
 	Accounts                        *users.Store
 	SendLedger                      *state.Store
-	Admission                       func(context.Context, string, users.User, []string, config.SendQuota, time.Time) (time.Duration, error)
+	Admission                       func(ctx context.Context, id string, u users.User, recipients []string, newDomain string, install config.SendQuota, now time.Time) (time.Duration, error)
 	Install                         config.SendQuota // install quota handed to Admission; hosted mode applies KYPOST_SEND_* caps itself
 	Now                             func() time.Time // ordinary budget clock; PostgreSQL uses its shared clock
 	Domains                         *NativeDomainStore
@@ -286,6 +286,7 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 					relayErr = mailmsg.ErrDomainRelay
 				case custom:
 					relay = relay.ForCustomer(grant.Key)
+					relay.NewDomain = grant.NewDomain
 				}
 				key, err := cryptutil.LoadKey(s.keyPath())
 				if errors.Is(err, os.ErrNotExist) && !exists {
@@ -520,7 +521,7 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 		job.FromGeneration = x.Generation
 		job.PGPFingerprint = u.PGPFingerprint
 		return s.withJobAuthority(ctx, u, a, x, d, relay, job, unproven, func(ctx context.Context) error {
-			if err := s.admitHostedJob(ctx, u, id, job.CalendarKind, allRecipients); err != nil {
+			if err := s.admitHostedJob(ctx, u, id, job.CalendarKind, allRecipients, relay.NewDomain); err != nil {
 				return err
 			}
 			claim.stored = true
@@ -591,7 +592,7 @@ func (s NativeOutbound) payGate(ctx context.Context, org string, recipients []st
 
 // Every hosted retry re-admits the entire immutable message. An expired quota
 // ID is charged again in the current window; within a window it counts once.
-func (s NativeOutbound) admitHostedJob(ctx context.Context, u users.User, id, calendar string, recipients []string) error {
+func (s NativeOutbound) admitHostedJob(ctx context.Context, u users.User, id, calendar string, recipients []string, newDomain string) error {
 	if u.OrgID == "" {
 		return nil
 	}
@@ -613,7 +614,7 @@ func (s NativeOutbound) admitHostedJob(ctx context.Context, u users.User, id, ca
 	default:
 		prefix = state.CalendarSendID
 	}
-	wait, err := s.Admission(ctx, prefix+id, u, recipients, s.Install, now)
+	wait, err := s.Admission(ctx, prefix+id, u, recipients, newDomain, s.Install, now)
 	if err != nil {
 		return &state.SendAdmissionError{Cause: err, Wait: wait}
 	}
@@ -786,7 +787,7 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 			for _, delivery := range job.Deliveries {
 				recipients = append(recipients, delivery.Recipients...)
 			}
-			if err := s.admitHostedJob(ctx, u, id, job.CalendarKind, recipients); err != nil {
+			if err := s.admitHostedJob(ctx, u, id, job.CalendarKind, recipients, relay.NewDomain); err != nil {
 				return err
 			}
 			if !job.Deliveries[sequence].Local {

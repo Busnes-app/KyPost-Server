@@ -39,7 +39,7 @@ var (
 			Domains: domains, Settings: sso.NewStore(p.configDir), Orgs: p.orgGate, Logger: p.log, SendLedger: p.globalStore, Safety: p.globalStore}
 		a := p.oooAdmitter()
 		if a.Tenancy != nil {
-			sender.Admission = a.Admit
+			sender.Admission = a.AdmitFrom
 			if g, ok := p.orgGate.(*tenancy.Gate); ok {
 				sender.Customers = DomainSending(g.DB, sender.Settings, g.Cells)
 			}
