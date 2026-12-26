@@ -299,9 +299,9 @@ export function parseInvite(bytes: Uint8Array): Invite | null {
 }
 
 /**
- * The user's address that answers: one the invite was delivered to, a masked
- * one first, preferring the one it names. The sender writes the attendee list,
- * so naming another address of the user never picks it. "" when none fits, as
+ * The user's address that answers: one the invite was delivered to, the one it
+ * names, a masked one first. The sender writes the attendee list, so naming an
+ * address it wasn't delivered to never picks that. "" when none fits, as
  * with an unreadable receipt (none delivered). Without a receipt (external IMAP) the first one known stands in,
  * unless the user has masked addresses it could give away.
  */
@@ -313,8 +313,7 @@ export function rsvpAttendee(event: InviteEvent, own: string[], delivered?: stri
   if (!delivered) return named(usable) ?? (masked.length > 0 ? "" : usable[0] ?? "");
   const got = usable.filter((a) => among(delivered, a) || among(delivered.map(plusBase), a));
   const hidden = got.filter((a) => among(masked, a));
-  const from = hidden.length > 0 ? hidden : got;
-  return named(from) ?? from[0] ?? "";
+  return named(hidden) ?? named(got) ?? hidden[0] ?? got[0] ?? "";
 }
 
 /** RFC 5545 §3.1: at most 75 octets a line, never splitting a UTF-8 sequence. */
