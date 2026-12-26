@@ -497,7 +497,7 @@ const pgpMessage = "From: a@example.org\r\nTo: b@example.org\r\nSubject: secret\
 	"--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nhQEMA needle\r\n-----END PGP MESSAGE-----\r\n--b--\r\n"
 
 // Spec §3.1 #5: OpenPGP mail is marked at append and never fetched for a
-// body search; "all" still matches its plaintext headers. The other bodies
+// search; "all" matches its sender, recipients and subject. The other bodies
 // of a page come back in batches of at most SearchBatchBytes.
 func TestSharedSearchSkipsPGPBodies(t *testing.T) {
 	e := sharedv2test.Setup(t)
@@ -529,13 +529,17 @@ func TestSharedSearchSkipsPGPBodies(t *testing.T) {
 	if len(*fetches) != 1 || len((*fetches)[0]) != 2 || slices.Contains((*fetches)[0], pgp) {
 		t.Fatalf("body search fetched %v: want the two plain bodies in one batch", *fetches)
 	}
-	*fetches = nil
-	hits, err = c.SearchMessages(ctx, "INBOX", "all", "carol@example.org", 10, 0)
-	if err != nil || len(hits) != 1 || hits[0].UID != int(pgp) {
-		t.Fatalf("all search on an OpenPGP header = %+v, %v", hits, err)
-	}
-	if len(*fetches) != 1 || !slices.Contains((*fetches)[0], pgp) {
-		t.Fatalf("all search fetched %v", *fetches)
+	for query, want := range map[string]int{"CAROL@example.org": 1, "secret": 1, "a@example.org": 3, "multipart/encrypted": 0} {
+		*fetches = nil
+		hits, err = c.SearchMessages(ctx, "INBOX", "all", query, 10, 0)
+		if err != nil || len(hits) != want || want == 1 && hits[0].UID != int(pgp) {
+			t.Fatalf("all search for %q = %+v, %v", query, hits, err)
+		}
+		for _, ids := range *fetches {
+			if slices.Contains(ids, pgp) {
+				t.Fatalf("all search for %q fetched the OpenPGP message: %v", query, *fetches)
+			}
+		}
 	}
 }
 

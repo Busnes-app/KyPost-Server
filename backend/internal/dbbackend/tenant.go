@@ -92,3 +92,57 @@ func tenantOrg(ctx context.Context, query string, args ...any) (string, error) {
 	}
 	return org, nil
 }
+
+// TenantRef pairs an organization with one of its accounts or extra mailboxes.
+type TenantRef struct{ Org, ID string }
+
+// Mailboxes lists up to limit of the cell's active mailboxes after the keyset after, on the
+// shared_v2 layout. One without storage yet has no source.
+func Mailboxes(ctx context.Context, after TenantRef, limit int) (out []TenantRef, err error) {
+	err = eachRow(ctx, func(rows *sql.Rows) error {
+		var r TenantRef
+		err := rows.Scan(&r.Org, &r.ID)
+		out = append(out, r)
+		return err
+	}, `SELECT o.org_id, m.id FROM kypost_native_authority.mailboxes AS m
+ JOIN kypost_tenancy.subject_orgs AS o ON o.issuer = m.issuer AND o.subject = m.subject
+ WHERE m.state = 'active' AND m.source <> '' AND (o.org_id, m.id) > (?, ?) ORDER BY 1, 2 LIMIT ?`, after.Org, after.ID, limit)
+	return out, err
+}
+
+// AccountRevisions is the highest revision of each account's documents and of its record, on
+// the shared_v2 layout. Both only go up, so a change of the account changes one of them;
+// two accounts' revisions say nothing about which was committed first.
+//
+// ponytail: it reads every row's revision (not the bodies), a few times 10,000 rows on a
+// full cell; an index on (owner, revision) if that shows up.
+func AccountRevisions(ctx context.Context) (map[string][2]int64, error) {
+	out := map[string][2]int64{}
+	err := eachRow(ctx, func(rows *sql.Rows) error {
+		var id string
+		var r [2]int64
+		err := rows.Scan(&id, &r[0], &r[1])
+		out[id] = r
+		return err
+	}, `SELECT a.id, COALESCE(max(d.revision), 0), a.revision FROM kypost_volumes.accounts AS a
+ LEFT JOIN kypost_volumes.documents AS d ON d.owner = a.id GROUP BY a.id`)
+	return out, err
+}
+
+func eachRow(ctx context.Context, scan func(*sql.Rows) error, query string, args ...any) error {
+	cat, err := root(ctx)
+	if err != nil {
+		return err
+	}
+	rows, err := cat.QueryContext(ctx, query, args...)
+	if err != nil {
+		return scrub(err, current().url)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := scan(rows); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
