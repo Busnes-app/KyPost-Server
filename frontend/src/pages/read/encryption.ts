@@ -17,9 +17,10 @@ import type { DecryptedView, InboxEmail } from "./types";
  *   mailbox: it passed on from its owner, and mail for that owner alone stays
  *   as it is. Expected, so not a failure.
  */
-export type EncryptionState = "none" | "encrypted" | "locked" | "failed" | "closed";
+export type EncryptionState = "none" | "encrypted" | "locked" | "failed" | "closed" | "searching";
 
 export const NO_ACCESS = "Encrypted for people who no longer have access to this mailbox";
+export const MORE_KEYS = "This message doesn't say which of your addresses it was sent to. The most likely ones did not open it.";
 
 /**
  * Derives the column state from the message and any locally-decrypted view of
@@ -52,6 +53,9 @@ export function encryptionState(
   if (local?.noAccess) {
     return "closed";
   }
+  if (local?.moreKeysFrom) {
+    return "searching";
+  }
   if (local || email.body) {
     return "encrypted";
   }
@@ -70,6 +74,8 @@ export function encryptionLabel(state: EncryptionState, decryptError?: string): 
       return `Could not decrypt: ${decryptError || "unknown error"}`;
     case "closed":
       return NO_ACCESS;
+    case "searching":
+      return MORE_KEYS;
     case "locked":
       return "Encrypted — unlock your PGP key to read";
     case "encrypted":

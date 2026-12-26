@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -135,6 +136,34 @@ func TestPQCConversionHTTPAndReadiness(t *testing.T) {
 	}
 	if w := post(); w.Code != http.StatusConflict {
 		t.Fatal("stale revision accepted", w.Code)
+	}
+	// The address secret joins later, without a certificate, and its owner reads its name back.
+	addressSecret := strings.Repeat("AB", 32)
+	body["publicKeyV6"], body["expectedRevision"] = "", current.PGPRevision
+	body["keyring"] = users.PGPKeyringState{Version: 2, MaterialGeneration: 2, AddressSecret: addressSecret,
+		PrimaryFingerprints: append(slices.Clone(current.PGPKeyring.PrimaryFingerprints), addressSecret),
+		KeyFingerprints:     append(slices.Clone(current.PGPKeyring.KeyFingerprints), addressSecret)}
+	if w := post(); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	named, _ := s.users.Get(u.ID)
+	if named.PGPKeyring.AddressSecret != addressSecret || named.PGPPublicKeyV6 != current.PGPPublicKeyV6 || named.PGPPublicKey != current.PGPPublicKey {
+		t.Fatal("the secret changed a mail key", named.PGPKeyring)
+	}
+	if s.pgpV6Ready(named) {
+		t.Fatal("a phone without the grown ring counts as ready")
+	}
+	req = httptest.NewRequest("GET", "/api/addresses/keys", nil)
+	w = httptest.NewRecorder()
+	s.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatal("address keys without a session", w.Code)
+	}
+	authRequestAs(s, req, u.ID)
+	w = httptest.NewRecorder()
+	s.routes().ServeHTTP(w, req)
+	if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || strings.TrimSpace(w.Body.String()) != `{"addressSecret":"`+addressSecret+`","records":[]}` {
+		t.Fatal(w.Code, w.Header(), w.Body.String())
 	}
 }
 

@@ -18,6 +18,7 @@ import { openNewMeeting } from "../lib/meetingLink";
 import { ChatButton } from "../components/ChatButton";
 import { isFlaggedPhishing } from "../lib/phishing";
 import { decryptMessage, verifySignedMessage } from "../lib/pgpClient";
+import { MoreAddressKeysError } from "../lib/addressKeys";
 import { NoMessageKeyError } from "../lib/pgpEngine";
 import { getPGPMessagePayload } from "../api/pgp";
 import { listContacts } from "../api/contacts";
@@ -66,7 +67,7 @@ import {
   READING_PANE_QUERY
 } from "./read/types";
 import type { InboxDeltaResponse } from "./read/inboxDelta";
-import { NO_ACCESS } from "./read/encryption";
+import { MORE_KEYS, NO_ACCESS } from "./read/encryption";
 import { SaveToDrive } from "./read/SaveToDrive";
 import { OfficeActions } from "./read/OfficeActions";
 import { loadDriveStatus, officeViewable, type DriveStatus } from "../api/kydrive";
@@ -189,6 +190,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   // id. The server hands over ciphertext only (see /api/mail/pgp-payload);
   // nothing decrypted here is ever sent back to it.
   const [decrypted, setDecrypted] = useState<Record<string, DecryptedView>>({});
+  // Set by "Try more addresses": where the next try of that one message starts.
+  const [keySearch, setKeySearch] = useState<{ key: string; from: number } | null>(null);
   const [decryptingId, setDecryptingId] = useState("");
   const [verifyingId, setVerifyingId] = useState("");
   const [pgpUnlockOpen, setPgpUnlockOpen] = useState(false);
@@ -330,7 +333,11 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         const result = await decryptMessage(
           payload.encryptedPayload,
           payload.signerKeys ?? [],
-          firstAddressFromText(message.sender || "")
+          firstAddressFromText(message.sender || ""),
+          {
+            addresses: listAddressesFromText([message.sentTo, message.cc].filter(Boolean).join(", ")),
+            from: keySearch?.key === decryptedKey(message.messageId) ? keySearch.from : 0
+          }
         );
         if (cancelled) return;
         rememberDecrypted(listKey(box, listedMailbox, message), listGen, result.protectedHeaders, result.body, result.bodyMode);
@@ -367,8 +374,9 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
             signed: false,
             verified: false,
             signerFingerprint: "",
-            // A mailbox beside the primary can have had another owner before.
-            ...(boxName && boxName.kind !== "primary" && e instanceof NoMessageKeyError
+            ...(e instanceof MoreAddressKeysError ? { error: "", moreKeysFrom: e.next }
+              // A mailbox beside the primary can have had another owner before.
+              : boxName && boxName.kind !== "primary" && e instanceof NoMessageKeyError
               ? { error: "", noAccess: true }
               : { error: toErrorMessage(e, "could not decrypt this message") }),
             bodyFromVerifiedPart: false,
@@ -386,7 +394,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     // this effect on every successful decrypt, and the guard above already
     // reads the latest value through the closure on each selection change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selected, listedMailbox, pgpUnlockOpen]);
+  }, [selected, listedMailbox, pgpUnlockOpen, keySearch]);
 
   // Verify a signed-but-not-encrypted message when it is opened.
   //
@@ -658,6 +666,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     // Belt alongside the mailbox-qualified key: nothing cached for the folder
     // we are leaving can describe a message in the one we are entering.
     setDecrypted({});
+    setKeySearch(null);
     bodyCacheRef.current.clear();
     void reloadInbox();
     // Hidden tabs skip the timer and refresh as soon as they are shown again;
@@ -2403,13 +2412,15 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                       <MessageProtectionDetails key={selected.messageId} protection={local?.protection} headers={copies} />
                     ) : null}
                     {selected.pgpEncrypted && (!explained || decryptFailed) ? (
-                      <span className="ky-status" data-ky-status={decryptingNow || local?.noAccess ? undefined : decryptFailed ? "danger" : "success"}>
+                      <span className="ky-status" data-ky-status={decryptingNow || local?.noAccess || local?.moreKeysFrom ? undefined : decryptFailed ? "danger" : "success"}>
                         {decryptingNow
                           ? "PGP: decrypting…"
                           : decryptFailed
                             ? "PGP: could not decrypt"
                             : local?.noAccess
                             ? NO_ACCESS
+                            : local?.moreKeysFrom
+                            ? MORE_KEYS
                             : "PGP: encrypted"}
                       </span>
                     ) : null}
@@ -2420,11 +2431,21 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                       nothing. A signed-only message has no such gate — its
                       content was readable all along.
                     */}
-                    {selected.pgpEncrypted && (decryptFailed || decryptingNow || local?.noAccess) ? null : (
+                    {selected.pgpEncrypted && (decryptFailed || decryptingNow || local?.noAccess || local?.moreKeysFrom) ? null : (
                       <SignatureBadge email={selected} local={local} checking={verifyingNow} />
                     )}
                     {local?.error ? (
                       <span className="contacts-muted" style={{ marginLeft: 6 }}>{local.error}</span>
+                    ) : null}
+                    {local?.moreKeysFrom && !decryptingNow ? (
+                      <button type="button" className="contacts-action" style={{ marginLeft: 6 }}
+                        onClick={() => {
+                          const key = decryptedKey(selected.messageId);
+                          setDecrypted(({ [key]: _tried, ...rest }) => rest);
+                          setKeySearch({ key, from: local.moreKeysFrom! });
+                        }}>
+                        Try more addresses
+                      </button>
                     ) : null}
                     {/*
                       The server's own reason for refusing, rendered rather than
