@@ -456,9 +456,12 @@ no body for: `changeType:"updated"` delta rows (keep your stored preview),
 **Older mail.** `GET /api/inbox?mailbox=<path>&limit=N&before=<messageId>`
 returns the next `limit` messages older than `messageId` (exactly as a list row
 gave it), newest first, as `{tabs, byTab, hasMore, nextBefore}`. Rows are
-metadata only — no `body`, `bodyMode`, `hasAttachments` or PGP flags, and an
-encrypted message shows its outer subject — like `/api/mail/search`; open a
-message through `/api/mail/body`. `hasMore` says older mail remains;
+metadata only — no `body` or `bodyMode`, and an encrypted message shows its
+outer subject — like `/api/mail/search`. `hasAttachments`, `pgpEncrypted` and
+`pgpSigned` are there only when the server already knows them: absent means "not
+known", never "no". Open a message through `/api/mail/body`, which always says
+them (since the release after 0.4.2), and decide only then whether to decrypt or
+verify it, also before an encrypted draft goes into an editor. `hasMore` says older mail remains;
 `nextBefore` (absent on an empty page) is the `before` for the next page. The
 page has no `cursor`/`delta`/`removed`, ignores `since`, and never changes the
 cursor window. A malformed or stale reference answers 400; refresh the window.
@@ -651,8 +654,11 @@ are unchanged: without the header below every route serves the primary mailbox.
   The inbox uses full pages with an optional `before` reference, not a delta
   cursor. Message payloads are OpenPGP for client-side decryption; the body
   route never returns plaintext. A message without a grant and a missing
-  message both answer 404. Sending, search, attachment fetch, changes, import
-  and export remain owner-only. Do not show owner actions for a shared mailbox.
+  message both answer 404. Sending, search, flags, conversations, snoozes,
+  attachment fetch, changes (the read mark too), import and export remain
+  owner-only and answer a member `404 {"error":"mailbox not found"}`, which is
+  also what a removed mailbox answers: do not ask for them, and do not show owner
+  actions for a shared mailbox. Replies and new mail go from the member's own.
 - Every other route (devices, pairing, notifications, contacts, PGP
   keys, settings, rule definitions, labels, import status and cancel) is per
   user and ignores the header;

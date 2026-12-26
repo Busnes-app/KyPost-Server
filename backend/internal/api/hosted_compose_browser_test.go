@@ -64,18 +64,18 @@ func (p *composeProof) equip(m orgMember) (string, *pgpmail.Identity) {
 	return address, id
 }
 
-// send lets script send as fx.a and returns the queued copy of each recipient.
-func (p *composeProof) send(script string, handler http.Handler, input map[string]string) map[string]string {
+// run lets script use the web app as m.
+func (p *composeProof) run(script string, handler http.Handler, m orgMember, input map[string]string) {
 	t, s := p.t, p.srv
 	t.Helper()
 	auth := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
-	authRequestAs(s, auth, p.a.ID)
+	authRequestAs(s, auth, m.ID)
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	s.serverBaseURL = server.URL
-	out, file := filepath.Join(t.TempDir(), "answer.json"), filepath.Join(t.TempDir(), "input.json")
+	file := filepath.Join(t.TempDir(), "input.json")
 	input["URL"], input["Session"], input["CSRF"] = server.URL, must1(auth.Cookie("kypost_session")).Value, auth.Header.Get("X-CSRF-Token")
-	input["Password"], input["Out"], input["Shots"] = proofPassword, out, os.Getenv("KYPOST_COMPOSE_SHOTS")
+	input["Password"], input["Shots"] = proofPassword, os.Getenv("KYPOST_COMPOSE_SHOTS")
 	check(p.orgFixture, os.WriteFile(file, must1(json.Marshal(input)), 0o600))
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
@@ -84,6 +84,15 @@ func (p *composeProof) send(script string, handler http.Handler, input map[strin
 		t.Fatalf("browser: %v\n%s", err, log)
 	}
 	t.Log(string(log))
+}
+
+// send lets script send as fx.a and returns the queued copy of each recipient.
+func (p *composeProof) send(script string, handler http.Handler, input map[string]string) map[string]string {
+	t := p.t
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "answer.json")
+	input["Out"] = out
+	p.run(script, handler, p.a, input)
 	var answer struct{ OutboxID string }
 	check(p.orgFixture, json.Unmarshal(must1(os.ReadFile(out)), &answer))
 	job, _, _, err := p.openMailbox(p.a).ReadOutbound(t.Context(), must1(cryptutil.LoadKey(p.keyPath)), answer.OutboxID)

@@ -892,6 +892,13 @@ func (c *Client) ListSubfolders(ctx context.Context, parent string) ([]string, e
 	if err != nil {
 		return nil, err
 	}
+	return ChildFolders(folders, parent), nil
+}
+
+// ChildFolders names the folders one level below parent, for an own and a shared mailbox alike.
+// At the top, the inbox and Archive are left out (clients show both by themselves) and the
+// inbox's own folders are listed.
+func ChildFolders(folders []string, parent string) []string {
 	out := []string{}
 	seen := map[string]bool{}
 	for _, folder := range folders {
@@ -915,7 +922,7 @@ func (c *Client) ListSubfolders(ctx context.Context, parent string) ([]string, e
 		}
 	}
 	sort.Strings(out)
-	return out, nil
+	return out
 }
 func leaf(name string) error {
 	if strings.ContainsAny(name, "/.") {

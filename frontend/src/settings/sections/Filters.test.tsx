@@ -6,7 +6,7 @@ vi.mock("../../api/client", () => ({
   getJSON: async () => ({ configured: [], imap: [] }),
   toErrorMessage: (err: unknown, fallback: string) => (err instanceof Error ? err.message : fallback),
 }));
-vi.mock("../../app/mailboxes", () => ({ mailboxName: () => "", useMailboxes: () => ({ mailboxes: [], selected: "" }) }));
+vi.mock("../../app/mailboxes", () => ({ isOwnMailbox: () => true, mailboxName: () => "", useMailboxes: () => ({ mailboxes: [], selected: "" }) }));
 vi.mock("../../api/rules", () => ({
   listRules: async () => ({ rules: [{
     id: "r1", name: "Receipts", enabled: true, order: 0, scope: {}, rev: 1, createdAt: "", updatedAt: "", guiEditable: true,

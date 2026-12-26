@@ -1,0 +1,129 @@
+// Rows from search, from below the list's window or woken from snooze may not say that a
+// message is encrypted, signed or has files. The answer to opening it does.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router";
+
+const getJSON = vi.fn();
+const postJSON = vi.fn();
+vi.mock("../api/client", () => ({
+  getJSON: (url: string) => getJSON(url),
+  getBytes: async () => new TextEncoder().encode("ciphertext part"),
+  apiURL: (url: string) => url,
+  selectedMailboxId: () => "",
+  mailboxHeaders: () => ({}),
+  postJSON: (url: string, body: unknown) => postJSON(url, body),
+  toErrorMessage: (_e: unknown, fallback: string) => fallback
+}));
+const getPGPMessagePayload = vi.fn();
+vi.mock("../api/pgp", () => ({ getPGPMessagePayload: (mailbox: string, id: string) => getPGPMessagePayload(mailbox, id) }));
+const decryptMessage = vi.fn();
+const verifySignedMessage = vi.fn();
+vi.mock("../lib/pgpClient", () => ({
+  decryptMessage: (...args: unknown[]) => decryptMessage(...args),
+  verifySignedMessage: (...args: unknown[]) => verifySignedMessage(...args)
+}));
+const session = vi.hoisted(() => ({ clientProtected: true }));
+vi.mock("../lib/pgpSession", () => ({
+  accountAddress: () => "me@example.com",
+  isClientProtected: () => session.clientProtected,
+  needsUnlock: () => false,
+  subscribePGPSession: () => () => {}
+}));
+vi.mock("../components/PgpUnlockDialog", () => ({ PgpUnlockDialog: () => null }));
+
+import { ReadPage } from "./ReadPage";
+
+const PLACEHOLDER = "[Encrypted] Email Sent by KyPost";
+const row = { messageId: "7", sender: "Ann <ann@example.com>", sentTo: "me@example.com", subject: PLACEHOLDER, status: "read", atUtc: "2026-09-14T10:00:00Z" };
+const opened = {
+  body: "<p>meet at noon</p>", bodyMode: "html", signed: false, verified: false, signerFingerprint: "", signerConflict: false,
+  attachments: [], attachmentsOmitted: 0, protectedHeaders: { subject: "Lunch plans", to: "a@example.com" }
+};
+let body: Record<string, unknown>;
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  session.clientProtected = true;
+  body = { body: "", bodyMode: "plain", pgpEncrypted: true, pgpSigned: false, hasAttachments: false };
+  getJSON.mockImplementation(async (url: string) => {
+    if (url.startsWith("/api/inbox")) return { tabs: ["Primary"], byTab: { Primary: [] } };
+    if (url.startsWith("/api/mail/search")) return { results: [row] };
+    if (url.startsWith("/api/mail/body")) return body;
+    if (url.startsWith("/api/mail/attachments")) return { ok: true, attachments: [{ index: 0, name: "plan.pdf", mimeType: "application/pdf", size: 3 }] };
+    return {};
+  });
+  postJSON.mockResolvedValue({ ok: true, failed: [] });
+  getPGPMessagePayload.mockResolvedValue({ messageId: 7, mailbox: "", encryptedPayload: "cipher", signedPartBase64: "cGFydA==", signaturePayload: "sig", signerKeys: [] });
+  decryptMessage.mockResolvedValue(opened);
+});
+afterEach(() => { cleanup(); document.querySelector("iframe.print-frame")?.remove(); });
+
+async function openFromSearch(at = "/", onOpenDraft: (p: unknown) => void = () => {}) {
+  const user = userEvent.setup();
+  render(<MemoryRouter initialEntries={[at]}><ReadPage onOpenDraft={onOpenDraft} /></MemoryRouter>);
+  await user.type(await screen.findByRole("searchbox", { name: "Search mail" }), "plans{Enter}");
+  await user.click(await screen.findByText(PLACEHOLDER));
+  return user;
+}
+
+describe("a message opened from search", () => {
+  it("is decrypted once its body says it is encrypted", async () => {
+    await openFromSearch();
+    expect(await screen.findByRole("dialog", { name: "Lunch plans" })).toBeTruthy();
+    expect(getPGPMessagePayload).toHaveBeenCalledWith("", "7");
+    await waitFor(() => expect(document.querySelector<HTMLIFrameElement>(".email-reader-body-frame")?.srcdoc ?? "").toContain("meet at noon"));
+  });
+
+  it("has its signature checked and its files listed", async () => {
+    body = { body: "text", bodyMode: "plain", pgpEncrypted: false, pgpSigned: true, hasAttachments: true };
+    verifySignedMessage.mockRejectedValue(new Error("no key"));
+    await openFromSearch();
+    expect(await screen.findByText(/plan\.pdf/)).toBeTruthy();
+    expect(verifySignedMessage).toHaveBeenCalledTimes(1);
+    expect(decryptMessage).not.toHaveBeenCalled();
+    expect(getJSON.mock.calls.filter(([url]) => String(url).startsWith("/api/mail/attachments"))).toHaveLength(1);
+  });
+});
+
+describe("an encrypted draft opened from search", () => {
+  it("opens with its own text, never as an empty one with the encrypted parts as files", async () => {
+    const onOpenDraft = vi.fn();
+    await openFromSearch("/?mailbox=Drafts", onOpenDraft);
+    await waitFor(() => expect(onOpenDraft).toHaveBeenCalledTimes(1));
+    expect(onOpenDraft.mock.calls[0][0]).toMatchObject({ subject: "Lunch plans", sentTo: "a@example.com", body: "<p>meet at noon</p>", attachments: [] });
+  });
+
+  it("stays closed while this browser has no key for it", async () => {
+    session.clientProtected = false;
+    const onOpenDraft = vi.fn();
+    await openFromSearch("/?mailbox=Drafts", onOpenDraft);
+    expect(await screen.findByText(/this encrypted draft can't be opened/)).toBeTruthy();
+    expect(onOpenDraft).not.toHaveBeenCalled();
+  });
+});
+
+describe("an opened encrypted message", () => {
+  it.each([["Reply", "Re: Lunch plans"], ["Reply All", "Re: Lunch plans"], ["Forward", "Fwd: Lunch plans"]])("%s takes the subject inside it", async (action, subject) => {
+    const onOpenDraft = vi.fn();
+    const user = await openFromSearch("/", onOpenDraft);
+    const reader = within(await screen.findByRole("dialog", { name: "Lunch plans" }));
+    await user.click(reader.getByRole("button", { name: action }));
+    await waitFor(() => expect(onOpenDraft).toHaveBeenCalledTimes(1));
+    const draft = onOpenDraft.mock.calls[0][0];
+    expect(draft.subject).toBe(subject);
+    expect(draft.body).toContain("Lunch plans");
+    expect(draft.body).not.toContain("[Encrypted]");
+  });
+
+  it("prints with the subject inside it", async () => {
+    const user = await openFromSearch();
+    const reader = within(await screen.findByRole("dialog", { name: "Lunch plans" }));
+    await user.click(reader.getByRole("button", { name: "Print", hidden: true }));
+    const page = document.querySelector("iframe.print-frame")?.getAttribute("srcdoc") ?? "";
+    expect(page).toContain("Lunch plans");
+    expect(page).toContain("meet at noon");
+    expect(page).not.toContain("[Encrypted]");
+  });
+});

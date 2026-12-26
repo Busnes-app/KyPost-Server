@@ -25,7 +25,7 @@ import { SettingsMenu } from "./components/SettingsMenu";
 import mitLicenseText from "./mit.txt?raw";
 
 import { SETTINGS_LANDING, visibleSettingsTabs } from "./app/navigation";
-import { loadMailboxSelection, MailboxContext, mailboxName, readMailboxes, saveMailboxSelection, type UserMailbox } from "./app/mailboxes";
+import { isOwnMailbox, loadMailboxSelection, MailboxContext, mailboxName, readMailboxes, saveMailboxSelection, type UserMailbox } from "./app/mailboxes";
 import { LEGACY_SETTINGS_PATHS, legacySettingsRedirect } from "./app/routes";
 import { useFolderList } from "./hooks/useFolderList";
 import { subscribeSecretHold } from "./lib/secretHold";
@@ -1077,7 +1077,7 @@ export function App() {
               <InboxIcon />
               Inbox
             </Link>
-            <button
+            {isOwnMailbox(mailboxes, selectedMailbox) ? <button
               type="button"
               className="inbox-expand-button"
               aria-expanded={inboxCreateOpen}
@@ -1089,10 +1089,10 @@ export function App() {
               }}
             >
               <PlusIcon />
-            </button>
+            </button> : null}
           </div>
           <div className="nav-group">
-            {inboxCreateOpen ? (
+            {inboxCreateOpen && isOwnMailbox(mailboxes, selectedMailbox) ? (
               <form
                 className="sidebar-folder-form"
                 onSubmit={(event) => {

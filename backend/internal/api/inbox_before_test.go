@@ -21,7 +21,7 @@ func TestServeInboxBeforePagesOlderMail(t *testing.T) {
 	for _, bad := range []string{"abc", "0", "-3", "05", "+5", "9999999999999999999999", "5 6"} {
 		fake := &fakeMailClient{}
 		rec := httptest.NewRecorder()
-		srv.serveInboxBefore(rec, context.Background(), userID, fake, "INBOX", bad, 50)
+		srv.serveInboxBefore(rec, context.Background(), userID, fake, testInboxCache(t), "INBOX", bad, 50)
 		if rec.Code != 400 || len(fake.beforeCalls) != 0 {
 			t.Fatalf("before=%q: status %d, adapter calls %v; want 400 and no call", bad, rec.Code, fake.beforeCalls)
 		}
@@ -35,7 +35,7 @@ func TestServeInboxBeforePagesOlderMail(t *testing.T) {
 		olderHasMore: true,
 	}
 	rec := httptest.NewRecorder()
-	srv.serveInboxBefore(rec, context.Background(), userID, fake, "INBOX", "42", 2)
+	srv.serveInboxBefore(rec, context.Background(), userID, fake, testInboxCache(t), "INBOX", "42", 2)
 	if rec.Code != 200 || len(fake.beforeCalls) != 1 || fake.beforeCalls[0] != 42 {
 		t.Fatalf("status %d, adapter calls %v; body=%s", rec.Code, fake.beforeCalls, rec.Body.String())
 	}
@@ -49,7 +49,7 @@ func TestServeInboxBeforePagesOlderMail(t *testing.T) {
 
 	fake = &fakeMailClient{}
 	rec = httptest.NewRecorder()
-	srv.serveInboxBefore(rec, context.Background(), userID, fake, "INBOX", "1", 2)
+	srv.serveInboxBefore(rec, context.Background(), userID, fake, testInboxCache(t), "INBOX", "1", 2)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"hasMore":false`) || strings.Contains(rec.Body.String(), "nextBefore") {
 		t.Fatalf("empty last page: %d %s", rec.Code, rec.Body.String())
 	}

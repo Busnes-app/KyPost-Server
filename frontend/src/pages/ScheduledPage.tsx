@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { selectedMailboxId, toErrorMessage } from "../api/client";
+import { isOwnMailbox, useMailboxes } from "../app/mailboxes";
 import { cancelScheduled, listScheduled, type ScheduledMessage } from "../api/scheduled";
 import { isOuterPlaceholderSubject } from "../lib/pgpClient";
 
@@ -15,9 +16,13 @@ const STATUS: Record<string, string> = {
   failed: "Failed"
 };
 
-/** The selected mailbox's scheduled mail, with Cancel for what has not started sending. */
+/**
+ * The selected mailbox's scheduled mail, with Cancel for what has not started sending.
+ * With a shared mailbox open it is the user's own: a member's mail is sent from there.
+ */
 export function ScheduledPage() {
-  const mailbox = selectedMailboxId();
+  const { mailboxes } = useMailboxes();
+  const mailbox = isOwnMailbox(mailboxes, selectedMailboxId()) ? selectedMailboxId() : "";
   const [rows, setRows] = useState<ScheduledMessage[] | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");

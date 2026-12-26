@@ -594,15 +594,20 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
   const composeFromMasked = maskedAddresses.includes(composeFrom) || maskedAddresses.includes(plusBase(composeFrom));
   const signing = composeSign && !composeFromMasked;
 
+  /** A member of a shared mailbox reads it but writes from their own. */
+  const writableMailbox = (id: string) => (mailboxOf(id)?.kind === "shared" ? "" : id);
+
   /** Pins compose to the selected mailbox, sending from its primary address. */
-  function pinComposeMailbox(id = selectedMailboxId()) {
+  function pinComposeMailbox(selected = selectedMailboxId()) {
+    const id = writableMailbox(selected);
     setComposeMailbox(id);
     setComposeFrom(mailboxOf(id)?.addresses[0] ?? "");
   }
 
   // Compose opened before the list arrived has no From yet. Only the list's arrival fills it.
   const fillMissingFrom = useEffectEvent(() => {
-    if (composeOpen && !composeFrom && !composeFromRequired) setComposeFrom(mailboxOf(composeMailbox)?.addresses[0] ?? "");
+    if (composeOpen && writableMailbox(composeMailbox) !== composeMailbox) pinComposeMailbox("");
+    else if (composeOpen && !composeFrom && !composeFromRequired) setComposeFrom(mailboxOf(composeMailbox)?.addresses[0] ?? "");
   });
   useEffect(() => {
     fillMissingFrom();
@@ -729,7 +734,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     composeSignOverridden.current = false;
     setComposeSign(isClientProtected() && isUnlocked());
     pinComposeMailbox(payload.mailbox);
-    const choices = mailboxOf(payload.mailbox ?? selectedMailboxId())?.addresses ?? [];
+    const choices = mailboxOf(writableMailbox(payload.mailbox ?? selectedMailboxId()))?.addresses ?? [];
     setComposeFromRequired(payload.from === null);
     if (payload.from === null) setComposeFrom("");
     else if (payload.from && (choices.includes(payload.from) || choices.includes(plusBase(payload.from)))) setComposeFrom(payload.from);

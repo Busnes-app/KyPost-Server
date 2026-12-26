@@ -6,7 +6,7 @@ import { withSSOStepUp } from "../../api/stepup";
 import { MailImportAccount } from "./MailImportAccount";
 import { ACCOUNT_NAME, APP_NAME } from "../../brand";
 
-type Mailbox = { id: string; addresses: { address: string }[] };
+type Mailbox = { id: string; kind?: string; addresses: { address: string }[] };
 export type ImportStatus = {
   state: "idle" | "uploading" | "running" | "finished" | "failed" | "cancelled" | "interrupted";
   folder?: string;
@@ -53,7 +53,12 @@ export function MailImport() {
   useEffect(() => {
     let live = true;
     getJSON<{ mailboxes: Mailbox[] }>("/api/mailboxes")
-      .then(r => { if (live) { setMailboxes(r.mailboxes); setMailbox(r.mailboxes[0]?.id ?? ""); } })
+      .then(r => {
+        if (!live) return;
+        const own = r.mailboxes.filter(m => m.kind !== "shared"); // only its owner may
+        setMailboxes(own);
+        setMailbox(own[0]?.id ?? "");
+      })
       .catch((e: unknown) => { if (live) { setMailboxes([]); setError(toErrorMessage(e, "Could not read your mailboxes.")); } });
     getJSON<ImportStatus>("/api/import")
       .then(s => { if (live) setStatus(s); })
