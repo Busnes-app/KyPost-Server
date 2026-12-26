@@ -62,6 +62,14 @@ body { margin: 0; background-color: #eef1f5; color: #1f2933; font-family: Sender
 @media (prefers-color-scheme: dark) { .shell { background: #000000; } }
 </style></head><body><div class="shell"><p class="title">Due this week</p><div class="col">The Long Garden</div><div class="col">Tide Tables</div><p class="phone">Shown on a narrow screen</p><p class="notice">Bring your card.</p></div></body></html>`,
   },
+  {
+    // Shares a class name with City Library, and has rules for what surrounds it in print.
+    from: 'Town Hall', subject: 'Road works',
+    html: `<html><head><style>
+body { background-color: #fff5e0; } body + *, body ~ article { color: #ff0000; }
+.title { color: #1d4f91; } h2, article, .mail { display: none; }
+</style></head><body><p class="title">Road works on Monday</p><h2>Not shown</h2></body></html>`,
+  },
   { from: 'Build Bot', subject: 'Build log', html: `<p>The log:</p><pre style="white-space:pre">${'compile module and link it to the next one, '.repeat(12)}\nsecond line</pre>` },
 ];
 

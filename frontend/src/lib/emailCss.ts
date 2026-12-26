@@ -159,6 +159,7 @@ export type Sheet = { css: string; ownColours: boolean; ground: string };
 // Enough for any newsletter; more would only be there to keep the reader busy.
 const MAX_SHEET_LENGTH = 300_000;
 const MAX_RULES = 2_000;
+const MAX_BLOCKS = 100;
 
 /**
  * The allowed part of a message's <style> elements, written out again from what
@@ -169,6 +170,7 @@ const MAX_RULES = 2_000;
  */
 export function cleanSheet(styles: Iterable<HTMLStyleElement>, scope: string, body: HTMLElement): Sheet {
   const out: Sheet = { css: "", ownColours: false, ground: "" };
+  let blocks = 0;
   let length = 0;
   let rules = 0;
   const write = (rule: CSSRule, media: boolean): string => {
@@ -185,8 +187,10 @@ export function cleanSheet(styles: Iterable<HTMLStyleElement>, scope: string, bo
   };
   for (const style of styles) {
     const text = style.textContent ?? "";
+    // Before a sheet is made: an empty one costs as much as a full one.
+    if (!text.trim()) continue;
     length += text.length;
-    if (length > MAX_SHEET_LENGTH) break;
+    if (++blocks > MAX_BLOCKS || length > MAX_SHEET_LENGTH || rules >= MAX_RULES) break;
     if (style.media && !isAllowedMedia(style.media)) continue;
     // Belongs to no document, so nothing in it is ever fetched, and it ignores @import.
     const sheet = new CSSStyleSheet();

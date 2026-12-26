@@ -266,4 +266,23 @@ describe("cleanSheet", () => {
     expect(performance.now() - started).toBeLessThan(5_000);
     expect(sheet(`.a{width:1px}/*${"x".repeat(300_000)}*/`)).toBe("");
   });
+
+  // Counted, not timed: making the sheet is what costs, whatever is in it.
+  it.each([
+    ["empty", "", 1],
+    ["blank", " \n", 1],
+    ["comment", "/**/", 100],
+    ["at-rule", "@x;", 100],
+    ["one-rule", ".b{width:2px}", 100]
+  ])("makes a bounded number of sheets for 50,000 %s blocks", (_name, css, most) => {
+    const doc = new DOMParser().parseFromString(`<style>.a{width:1px}</style>${`<style>${css}</style>`.repeat(50_000)}<style>.z{width:3px}</style><body>`, "text/html");
+    const made = vi.spyOn(CSSStyleSheet.prototype, "replaceSync");
+    const out = cleanSheet(doc.querySelectorAll("style"), "[m]", doc.body).css;
+    const count = made.mock.calls.length;
+    made.mockRestore();
+    expect(out).toContain("[m] .a{width:1px;}");
+    // Blank blocks do not use up the limit, so the design after them still counts.
+    expect(out.includes(".z{")).toBe(most === 1);
+    expect(count).toBe(most === 1 ? 2 : most);
+  });
 });
