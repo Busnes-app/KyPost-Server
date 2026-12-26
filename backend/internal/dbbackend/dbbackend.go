@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -518,8 +519,7 @@ func Exists(path string) (bool, error) {
 
 // Remove drops the schemas of every database at or under path and their catalog rows, in
 // one transaction: the Postgres side of deleting an account's directory.
-func Remove(path string) error {
-	ctx := context.Background()
+func Remove(ctx context.Context, path string) error {
 	cat, err := root(ctx)
 	if err != nil {
 		return err
@@ -624,15 +624,17 @@ func SQL(sqlite, postgres string) string {
 // the databases at the keys' paths to the values' paths in one transaction, marked
 // pending, so no open finds them; the caller then publishes the directory and Settles
 // them, or Unstages them if publication failed. A pending database left at a destination
-// by an earlier attempt is dropped first; a settled one is refused, never replaced.
-// beforeCommit runs last inside Stage's transaction.
-func Stage(ctx context.Context, moves map[string]string, beforeCommit func() error) error {
+// by an earlier attempt is dropped first, under guard as in Unstage; a settled one is
+// refused, never replaced. beforeCommit runs last inside Stage's transaction.
+func Stage(ctx context.Context, moves map[string]string, guard DropGuard, beforeCommit func() error) error {
 	tx, err := Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	for from, to := range moves {
+	// One order for everybody who locks several catalog rows.
+	for _, from := range slices.SortedFunc(maps.Keys(moves), func(a, b string) int { return strings.Compare(moves[a], moves[b]) }) {
+		to := moves[from]
 		oldSchema, oldRel, err := SchemaName(from)
 		if err != nil {
 			return err
@@ -645,10 +647,13 @@ func Stage(ctx context.Context, moves map[string]string, beforeCommit func() err
 			return err
 		}
 		var kind string
-		switch err := tx.QueryRowContext(ctx, `SELECT kind FROM kypost_catalog.stores WHERE path=?`, newRel).Scan(&kind); {
+		switch err := tx.QueryRowContext(ctx, `SELECT kind FROM kypost_catalog.stores WHERE path=? FOR UPDATE`, newRel).Scan(&kind); {
 		case err == nil && !strings.HasPrefix(kind, pendingPrefix):
 			return fmt.Errorf("%s already holds a database", newRel)
 		case err == nil:
+			if err := guard.check(ctx, tx); err != nil {
+				return err
+			}
 			if err := dropTx(ctx, tx, newSchema, newRel); err != nil {
 				return err
 			}
@@ -713,26 +718,50 @@ func Settle(ctx context.Context, paths ...string) error {
 	return tx.Commit()
 }
 
-// Unstage drops the pending databases at paths. Settled ones are left alone.
-func Unstage(ctx context.Context, paths ...string) error {
+// DropGuard decides, inside the transaction that would drop a pending database, whether it
+// may go: an error keeps it. It runs after that database's catalog row is locked FOR UPDATE,
+// so whoever claims the storage holds the row FOR KEY SHARE until its own commit: either the
+// guard sees the claim, or the claim finds the storage gone. Nil allows every drop.
+type DropGuard func(context.Context, *sql.Tx) error
+
+func (g DropGuard) check(ctx context.Context, tx *sql.Tx) error {
+	if g == nil {
+		return nil
+	}
+	return g(ctx, tx)
+}
+
+// Unstage drops the pending databases at paths, all or, if guard refuses, none. Settled ones
+// are left alone.
+func Unstage(ctx context.Context, guard DropGuard, paths ...string) error {
 	tx, err := Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	for _, p := range paths {
+	pending := map[string]string{}
+	for _, p := range slices.Sorted(slices.Values(paths)) {
 		schema, rel, err := SchemaName(p)
 		if err != nil {
 			return err
 		}
 		var kind string
-		err = tx.QueryRowContext(ctx, `SELECT kind FROM kypost_catalog.stores WHERE path=? AND schema=?`, rel, schema).Scan(&kind)
+		err = tx.QueryRowContext(ctx, `SELECT kind FROM kypost_catalog.stores WHERE path=? AND schema=? FOR UPDATE`, rel, schema).Scan(&kind)
 		if errors.Is(err, sql.ErrNoRows) || err == nil && !strings.HasPrefix(kind, pendingPrefix) {
 			continue
 		}
 		if err != nil {
 			return err
 		}
+		pending[rel] = schema
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	if err := guard.check(ctx, tx); err != nil {
+		return err
+	}
+	for rel, schema := range pending {
 		if err := dropTx(ctx, tx, schema, rel); err != nil {
 			return err
 		}

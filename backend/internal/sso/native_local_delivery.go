@@ -222,6 +222,11 @@ func (s NativeOutbound) storeLocal(ctx context.Context, c nativeOutboundClaim, r
 						break
 					}
 				}
+				if ma.DesiredActive && ma.Source == "" && ru.Role != users.RoleAdmin {
+					// The mailbox is still being made, as external receiving answers.
+					result = &textproto.Error{Code: 451, Msg: "recipient mailbox unavailable"}
+					return nil
+				}
 				if !foundUser || !ru.Active && ma.Kept == "" || ru.Role == users.RoleAdmin {
 					result = &textproto.Error{Code: 550, Msg: "unknown recipient"}
 					return nil

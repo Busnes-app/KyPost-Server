@@ -1540,7 +1540,8 @@ func (s *Store) CreateSSOUserIssuerContext(ctx context.Context, issuer, username
 // durable reserved ID. prepare returns the storage's source after checking again what the
 // caller relied on. It runs inside the serializable account transaction (users.json locked
 // in file mode), once per attempt, so it makes point reads only: no storage work, no
-// network, no lock, and never a users.Store method (locks are not reentrant).
+// network, no lock, and never a users.Store method (locks are not reentrant) but
+// HoldPreparedStorage.
 func (s *Store) PublishPreparedSSOUser(ctx context.Context, id, username string, role Role, issuer, sub, ssoUsername, email, org string, prepare func() (string, error)) (User, error) {
 	if strings.TrimSpace(issuer) == "" || !fsutil.SafePathComponent(id) || sub == "" || prepare == nil {
 		return User{}, ErrNativeAccountConflict

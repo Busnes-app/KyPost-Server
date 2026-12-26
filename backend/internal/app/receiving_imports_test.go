@@ -227,7 +227,7 @@ func purge(t *testing.T, r *receivingRuntime, members ...users.User) {
 
 func removeStorage(dir string) error {
 	if dbbackend.Postgres() {
-		if err := dbbackend.Remove(dir); err != nil {
+		if err := dbbackend.Remove(context.Background(), dir); err != nil {
 			return err
 		}
 	}

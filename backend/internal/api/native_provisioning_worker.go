@@ -163,7 +163,7 @@ func (s *Server) reconcileNativeSubjectHeld(ctx context.Context, issuer, subject
 		if err != nil || domains.Issuer != issuer || !domains.Known(domain) {
 			return sso.ErrNativeProvisioning
 		}
-		_, err = s.ssoLifecycle.DisableNativeMailboxContext(ctx, s.stateDir, issuer, subject, a.Owner.Mailbox, domain, a.Limits)
+		_, err = s.ssoLifecycle.DisableNativeMailboxContext(ctx, s.stateDir, issuer, subject, a.Owner.Mailbox, domain, a.Limits, s.users)
 		return err
 	}
 	limits := nativeMailboxLimits
