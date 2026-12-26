@@ -231,23 +231,32 @@ func (s *Server) StartNativeProvisioning(ctx context.Context) {
 
 // StartMailboxLimits brings every mailbox of the shared_v2 layout to the configured limits
 // after a start, and hourly any that took a predecessor's since. One that fails is
-// tried again after five minutes.
+// tried again after five minutes, and a database that can't be read after one.
 func (s *Server) StartMailboxLimits(ctx context.Context) {
-	if shared, err := dbbackend.ServesShared(ctx); err != nil || !shared || !s.nativeMail {
+	if !s.nativeMail {
 		return
 	}
 	for {
-		wait := time.Minute // while a restore is held
-		if sso.RequireNativeRestoreReleased(s.stateDir) == nil {
+		wait := time.Minute // also while a restore is held
+		shared, err := dbbackend.ServesShared(ctx)
+		if err == nil && !shared {
+			return
+		}
+		if err == nil {
+			err = sso.RequireNativeRestoreReleased(s.stateDir)
+		}
+		if err == nil {
+			var n int
 			wait = time.Hour
-			n, err := s.ssoLifecycle.ConvergeNativeLimits(ctx, nativeMailboxLimits)
-			if err != nil && ctx.Err() == nil {
+			if n, err = s.ssoLifecycle.ConvergeNativeLimits(ctx, nativeMailboxLimits); err != nil {
 				wait = 5 * time.Minute
-				s.logger.Error("configured mailbox limits not applied everywhere", "error", logging.WithoutAddresses(err.Error()))
 			}
 			if n > 0 {
 				s.logger.Info("configured mailbox limits applied", "count", strconv.Itoa(n))
 			}
+		}
+		if err != nil && !errors.Is(err, sso.ErrNativeRestoreHold) && ctx.Err() == nil {
+			s.logger.Error("configured mailbox limits not applied everywhere", "error", logging.WithoutAddresses(err.Error()))
 		}
 		select {
 		case <-ctx.Done():
