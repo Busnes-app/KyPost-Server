@@ -608,7 +608,8 @@ kypost_tenancy.send_domains SELECT, INSERT, UPDATE, DELETE
 	tenancy.forgetRestored
 kypost_tenancy.mail_domains SELECT, INSERT, UPDATE, DELETE
 	tenancy.ApplyMailDomains
-	tenancy.ApplyOrg
+	tenancy.MailDomainRows
+	tenancy.PurgeMailDomains
 	tenancy.forgetRestored
 kypost_tenancy.mail_domain_poll SELECT, INSERT, UPDATE, DELETE
 	backup.restoredProbes

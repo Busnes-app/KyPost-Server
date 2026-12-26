@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
 const oneCell = "eu"
@@ -169,6 +170,27 @@ func TestDeletedOrgLosesItsDomains(t *testing.T) {
 	wantDomains(t, g, "deleted", "2 verified 2")
 	applyDomains(t, g, now, acme, two)
 	wantDomains(t, g, "listed once more", "2 verified 2")
+}
+
+// A domain poll that lands between the statements of an org's deletion, here a trigger just
+// before its status is written, brings none of its bindings back.
+func TestOrgDeletedDuringADomainPoll(t *testing.T) {
+	if dbbackend.Postgres() {
+		t.Skip("SQLite trigger; the statements and their order are the same")
+	}
+	g, now := openCache(t), time.Now()
+	if err := apply(t, g, "active", 1, true, `{}`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.DB.Exec(`CREATE TRIGGER poll BEFORE UPDATE ON orgs BEGIN
+ INSERT INTO mail_domains(id, org_id, domain, state, revision, proof_name, proof, lapsed_at, release_at)
+ VALUES('` + bindID(1) + `', NEW.id, 'acme.example', 'verified', 1, '', '', 0, 0); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := apply(t, g, "deleted", 2, true, `{}`, now); err != nil {
+		t.Fatal(err)
+	}
+	wantDomains(t, g, "after the deletion")
 }
 
 func TestForgetRestoredEmptiesMailDomains(t *testing.T) {

@@ -92,7 +92,8 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    request or client field does. One malformed entry refuses the whole answer, a lower revision
    changes nothing, the database allows one holder per domain, and an organization's deletion or
    its move to another cell drops its domains here. `TestApplyMailDomains`,
-   `TestListMailDomainsRefusesTheWholeAnswer` and `TestDeletedOrgLosesItsDomains` test this.
+   `TestListMailDomainsRefusesTheWholeAnswer`, `TestDeletedOrgLosesItsDomains`,
+   `TestOrgDeletedDuringADomainPoll` and `TestPurgeMailDomains` test this.
 4. **KyPost → its volumes.** Secrets are encrypted with AES-256-GCM under master keys that live
    in `/kypost/private`, separate from the data they protect.
 4a. **Hosted KyPost → object storage.** `backend/internal/vol/object.go` validates cell and

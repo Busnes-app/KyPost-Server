@@ -121,7 +121,8 @@ func ListMailDomains(ctx context.Context, dir suitedir.Client) ([]MailDomain, er
 	return nil, errors.New("tenancy: the mail domain feed has too many pages")
 }
 
-// ApplyMailDomains writes one complete read, begun at at, in one transaction:
+// ApplyMailDomains writes one complete read, begun at at, in one transaction, which excludes
+// every other write to this store from before its first read (see ReserveMail):
 //   - A binding of an org of another cell, or of one that is deleted, is dropped.
 //   - A lower revision than the cached one is stale and changes nothing.
 //   - A pending binding the read lacks is dropped: it grants nothing.
@@ -220,6 +221,18 @@ ON CONFLICT(id) DO UPDATE SET polled_at = excluded.polled_at WHERE excluded.poll
 		return err
 	}
 	return tx.Commit()
+}
+
+// PurgeMailDomains deletes the bindings of an org whose data is erased.
+func PurgeMailDomains(ctx context.Context, db *sql.DB, org string) error {
+	_, err := db.ExecContext(ctx, `DELETE FROM mail_domains WHERE org_id = ?`, org)
+	return err
+}
+
+// MailDomainRows counts what PurgeMailDomains deletes (the purge's final check).
+func MailDomainRows(ctx context.Context, db *sql.DB, org string) (n int, err error) {
+	err = db.QueryRowContext(ctx, `SELECT count(*) FROM mail_domains WHERE org_id = ?`, org).Scan(&n)
+	return n, err
 }
 
 func scanTx(ctx context.Context, tx *sql.Tx, query string, each func(*sql.Rows) error) error {

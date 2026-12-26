@@ -235,12 +235,6 @@ func ApplyOrg(ctx context.Context, db *sql.DB, o suitedir.Org, now time.Time, pa
 	if _, err := db.ExecContext(ctx, `DELETE FROM foreign_orgs WHERE id = ?`, o.ID); err != nil {
 		return err
 	}
-	// A deleted org's domains end with it: KyIdentity stops listing them once it is erased.
-	if o.Status == "deleted" {
-		if _, err := db.ExecContext(ctx, `DELETE FROM mail_domains WHERE org_id = ?`, o.ID); err != nil {
-			return err
-		}
-	}
 	enabled := 0
 	if o.Enabled {
 		enabled = 1
@@ -266,7 +260,12 @@ ON CONFLICT(id) DO UPDATE SET status = excluded.status, revision = excluded.revi
  export_revision = excluded.export_revision
 WHERE excluded.revision >= orgs.revision AND orgs.status <> 'deleted'`,
 		o.ID, o.Status, o.Revision, enabled, quotas, now.Unix(), o.HomeRegion, o.Revision, o.MemberSendPerHour, o.MemberRecipientsPerDay, o.Revision, external.State, external.Since, external.PerHour, external.RecipientsPerDay, export)
-	return err
+	if err != nil || o.Status != "deleted" {
+		return err
+	}
+	// A deleted org's domains end with it: KyIdentity stops listing them once it is erased.
+	// Only after the status is written: a domain poll between the two would write them back.
+	return PurgeMailDomains(ctx, db, o.ID)
 }
 
 // ApplyForeignOrg records a listed org of another cell (MH9; KyIdentity tenancy spec, Cells,
