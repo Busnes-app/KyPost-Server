@@ -9,6 +9,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -346,4 +347,20 @@ func TestPlatformDocumentsAreReadOnly(t *testing.T) {
 	if got := e.Int(t, `SELECT count(*) FROM kypost_volumes.documents WHERE path = 'native-domains.json' AND owner IS NULL AND body = '\x7b7d'`); got != 1 {
 		t.Errorf("platform document changed under a capability")
 	}
+}
+
+// Work an earlier test left behind reaches the database only once it is provisioned.
+func TestSetupKeepsEarlierWorkOut(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	defer dbbackend.OweEveryForTest(time.Millisecond)()
+	var over atomic.Bool
+	defer over.Store(true)
+	dbbackend.Owe(func(ctx context.Context) error {
+		if over.Load() {
+			return nil
+		}
+		_ = dbbackend.Check(ctx)
+		return errors.New("still owed")
+	})
+	sharedv2test.Setup(t)
 }

@@ -79,7 +79,6 @@ BEGIN
         END IF;
         EXECUTE pg_catalog.format('ALTER TABLE %I.%I ENABLE ROW LEVEL SECURITY', t.nspname, t.relname);
         EXECUTE pg_catalog.format('ALTER TABLE %I.%I FORCE ROW LEVEL SECURITY', t.nspname, t.relname);
-        EXECUTE pg_catalog.format('DROP POLICY IF EXISTS tenant_iso ON %I.%I', t.nspname, t.relname);
         EXECUTE pg_catalog.format('CREATE POLICY tenant_iso ON %I.%I FOR ALL TO kypost USING (%s) WITH CHECK (%s)',
             t.nspname, t.relname, v_pred, v_pred);
         EXECUTE pg_catalog.format(
