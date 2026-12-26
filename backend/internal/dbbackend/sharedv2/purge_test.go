@@ -237,17 +237,18 @@ func TestPurgeList(t *testing.T) {
 	if o := e.memberPurge(t, "A"); o.ListCount != 3 || o.ListSHA256 != "cfb7bab388271dbc031dbeb264a53a0a63583a4359900b3bba9a03853be82be1" {
 		t.Errorf("the test vector: %d entries, %s", o.ListCount, o.ListSHA256)
 	}
-	// userC: another subject's user. userD: a user scope without an account, so of no member.
+	// userC: another subject's user. userD: a user scope without an account or a mailbox, so of
+	// no member. early: a primary mailbox and its scope whose account was never made.
 	// shared: founded by A's subject, and passed on to subjectC. given: the other way round.
 	if _, err := e.super.Exec(ctx, `
 		INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at)
-		VALUES ('orgA', 'userC', 'user', 'active', 1), ('orgA', 'userD', 'user', 'active', 1), ('orgA', 'shared', 'mailbox', 'active', 1);
+		VALUES ('orgA', 'userC', 'user', 'active', 1), ('orgA', 'userD', 'user', 'active', 1), ('orgA', 'shared', 'mailbox', 'active', 1), ('orgA', 'early', 'user', 'active', 1);
 		INSERT INTO kypost_volumes.accounts (id, username, issuer, subject, record) VALUES ('userC', 'userC', 'iss', 'subjectC', '\x00');
 		INSERT INTO kypost_tenancy.subject_orgs (issuer, subject, org_id) VALUES ('iss', 'subjectC', 'orgA');
 		INSERT INTO kypost_native_authority.meta (key, value) VALUES ('handover:shared', '["iss","subjectC"]'), ('handover:given', '["iss","subjectA"]')`); err != nil {
 		t.Fatal(err)
 	}
-	for id, founder := range map[string]string{"shared": "subjectA", "given": "subjectC", "kept": "subjectC"} {
+	for id, founder := range map[string]string{"shared": "subjectA", "given": "subjectC", "kept": "subjectC", "early": "subjectC"} {
 		if _, err := e.super.Exec(ctx, insertMailbox, "orgA", id, founder); err != nil {
 			t.Fatal(err)
 		}
@@ -255,11 +256,11 @@ func TestPurgeList(t *testing.T) {
 	if got, want := list("orgA", "iss", "subjectA"), entry("mailbox", "", "given")+tenant("A"); got != want {
 		t.Errorf("the member after two mailboxes passed on: %q, want %q", got, want)
 	}
-	if got, want := list("orgA", "iss", "subjectC"), entry("mailbox", "", "kept")+entry("mailbox", "", "shared")+entry("subject", "iss", "subjectC")+entry("user", "", "userC"); got != want {
+	if got, want := list("orgA", "iss", "subjectC"), entry("mailbox", "", "early")+entry("mailbox", "", "kept")+entry("mailbox", "", "shared")+entry("subject", "iss", "subjectC")+entry("user", "", "early")+entry("user", "", "userC"); got != want {
 		t.Errorf("the other member: %q, want %q", got, want)
 	}
-	if got, want := list("orgA", "", ""), entry("mailbox", "", "given")+entry("mailbox", "", "kept")+entry("mailbox", "", "mbxA")+entry("mailbox", "", "shared")+
-		entry("subject", "iss", "subjectA")+entry("subject", "iss", "subjectC")+entry("user", "", "userA")+entry("user", "", "userC")+entry("user", "", "userD"); got != want {
+	if got, want := list("orgA", "", ""), entry("mailbox", "", "early")+entry("mailbox", "", "given")+entry("mailbox", "", "kept")+entry("mailbox", "", "mbxA")+entry("mailbox", "", "shared")+
+		entry("subject", "iss", "subjectA")+entry("subject", "iss", "subjectC")+entry("user", "", "early")+entry("user", "", "userA")+entry("user", "", "userC")+entry("user", "", "userD"); got != want {
 		t.Errorf("the org: %q, want %q", got, want)
 	}
 	if got := list("orgB", "", ""); got != tenant("B") {

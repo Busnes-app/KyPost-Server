@@ -42,7 +42,7 @@ type purgeFixture struct {
 // what a purge finds there differs from what it finds under test names (dbbackend.Held).
 func newPurgeFixture(t *testing.T) *purgeFixture {
 	t.Helper()
-	if dbbackend.OnPostgresTest() {
+	if dbbackend.OnPostgresTest() && !sharedFixture(t) { // whose Setup made a database
 		dbbackend.FreshDatabaseForTest(t)
 		productionDirs = true
 		defer func() { productionDirs = false }()

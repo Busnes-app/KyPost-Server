@@ -278,14 +278,18 @@ BEGIN
               ON o.issuer = COALESCE(h.value::JSONB ->> 0, l.issuer) AND o.subject = COALESCE(h.value::JSONB ->> 1, l.subject)
             WHERE o.org_id = p_org_id AND (p_subject = '' OR o.issuer = p_issuer AND o.subject = p_subject)
             UNION
-            -- The account's issuer and subject are the only user -> subject relation. A user
-            -- scope without an account goes with its org, not with a member.
+            -- A user scope belongs to its account's member. Provisioning makes the primary
+            -- mailbox, which has the same ID, and the scope before the account: until then
+            -- the mailbox's founder says whose it is. A scope with neither goes with its org.
             SELECT s.scope_kind, '', s.scope_id
             FROM kypost_user_state.scopes AS s
             WHERE s.org_id = p_org_id AND s.status <> 'purged' AND (p_subject = ''
                 OR s.scope_kind = 'user' AND EXISTS (
                     SELECT 1 FROM kypost_volumes.accounts AS a
-                    WHERE a.id = s.scope_id AND a.issuer = p_issuer AND a.subject = p_subject))
+                    WHERE a.id = s.scope_id AND a.issuer = p_issuer AND a.subject = p_subject
+                    UNION ALL
+                    SELECT 1 FROM kypost_mail.mailboxes AS b
+                    WHERE b.org_id = s.org_id AND b.mailbox_id = s.scope_id AND b.issuer = p_issuer AND b.subject = p_subject))
             UNION
             -- An account without a scope: its owner never signed in, or a start was cut short
             -- between the account, its org and its scope.

@@ -97,6 +97,19 @@ func (x *sharedErasure) rows(org string) int64 {
 func TestSharedMemberErasure(t *testing.T) {
 	x := newSharedErasure(t)
 	others := x.rows(orgB)
+	// One address the member passed to a colleague, and one that came the other way.
+	p := passing(t, x.purgeFixture)
+	p.pass(t, "moved@example.test", x.other.ID, x.a.ID)
+	p.pass(t, "held@example.test", x.a.ID, x.other.ID)
+	// Provisioning cut short: a primary mailbox and its scope, whose account was never made.
+	const early = "early"
+	if _, err := x.e.Super.Exec(t.Context(), `INSERT INTO kypost_mail.mailboxes (org_id, mailbox_id, issuer, subject, status, message_bytes_limit, payload_bytes_limit, records_limit, namespace_token, ref_gen_token, created_at)
+ SELECT org_id, $2, issuer, subject, status, message_bytes_limit, payload_bytes_limit, records_limit, $2, $2, created_at FROM kypost_mail.mailboxes WHERE mailbox_id = $1`, x.other.ID, early); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.e.Super.Exec(t.Context(), `INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at) VALUES ($1, $2, 'user', 'active', 1)`, orgA, early); err != nil {
+		t.Fatal(err)
+	}
 	checkMemberErasure(t, x.purgeFixture, func(ctx context.Context) error {
 		if err := x.erase(ctx); err != nil {
 			return err
@@ -106,8 +119,16 @@ func TestSharedMemberErasure(t *testing.T) {
 	if x.rows(orgB) != others {
 		t.Error("another org's rows changed")
 	}
-	if n := x.e.Int(t, `SELECT (SELECT count(*) FROM kypost_mail.mailboxes WHERE mailbox_id IN ($1, $2)) + (SELECT count(*) FROM kypost_user_state.scopes WHERE scope_id IN ($1, $2))`, x.other.ID, x.other.extra); n != 0 {
+	if n := x.e.Int(t, `SELECT (SELECT count(*) FROM kypost_mail.mailboxes WHERE mailbox_id IN ($1, $2, $3)) + (SELECT count(*) FROM kypost_user_state.scopes WHERE scope_id IN ($1, $2, $3))`, x.other.ID, x.other.extra, early); n != 0 {
 		t.Errorf("%d rows of the member are left", n)
+	}
+	after, err := x.srv.ssoLifecycle.NativeAddresses()
+	check(x.orgFixture, err)
+	if a := after["moved@example.test"]; a.Mailbox != x.a.ID || a.State != "active" || p.tombstoned(t, "moved@example.test") {
+		t.Errorf("the colleague's address: %+v", a)
+	}
+	if a, ok := after["held@example.test"]; ok || !p.tombstoned(t, "held@example.test") {
+		t.Errorf("the member's address: %+v", a)
 	}
 }
 
@@ -133,6 +154,11 @@ func TestSharedOrgErasure(t *testing.T) {
 			return "done"
 		}
 		return status.WaitingFor
+	}
+	owner, _ := json.Marshal([]string{x.a.SSOIssuer, x.a.SSOSub})
+	for key, value := range map[string]string{"handover:": string(owner), "kept:": sso.MembersOpen, "passed:": `["` + x.other.ID + `",""]`} {
+		_, err := x.db.Exec(`INSERT INTO kypost_native_authority.meta (key, value) VALUES (?, ?)`, key+x.a.extra, value)
+		check(x.orgFixture, err)
 	}
 	others, before := x.rows(orgB), x.rows(orgA)
 	setOrg(t, x.db, orgA, "deleted", false, `{}`)
@@ -201,6 +227,9 @@ func TestSharedOrgErasure(t *testing.T) {
 		t.Fatalf("at the end: waits for %q", got)
 	}
 	x.assertPurged(t)
+	if n := x.e.Int(t, `SELECT count(*) FROM kypost_native_authority.meta WHERE key LIKE '%:' || $1`, x.a.extra); n != 0 {
+		t.Errorf("%d marks of a shared mailbox are left in the ledger", n)
+	}
 	if x.rows(orgB) != others {
 		t.Error("another org's rows changed")
 	}
