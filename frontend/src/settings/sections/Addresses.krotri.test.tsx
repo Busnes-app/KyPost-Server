@@ -4,6 +4,7 @@ import { Addresses } from "./Addresses";
 
 // The hosted (Krotri) build; Addresses.test.tsx covers the public one.
 vi.hoisted(() => { (globalThis as Record<string, unknown>).__KY_BRAND__ = "krotri"; });
+vi.mock("../../ky-ui/brand-build.json", async () => ({ default: (await import("../../ky-ui/brand-build-krotri.json")).default }));
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 it("sends nobody to an administrator who can't set masked addresses up", async () => {
