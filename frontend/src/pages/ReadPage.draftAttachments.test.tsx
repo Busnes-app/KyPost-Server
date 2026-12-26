@@ -72,6 +72,7 @@ describe("opening an ordinary draft", () => {
 
     await waitFor(() => expect(onOpenDraft).toHaveBeenCalledTimes(1));
     expect(onOpenDraft.mock.calls[0][0]).toMatchObject({
+      from: "me@example.com",
       subject: "Invoice draft",
       attachments: [{ name: "invoice.pdf", mimeType: "application/pdf", dataBase64: btoa("pdf"), size: 3 }]
     });

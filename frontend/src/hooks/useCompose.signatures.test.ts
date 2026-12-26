@@ -81,11 +81,11 @@ afterEach(() => {
 });
 
 // The real window and editor, so the body read back is what Quill serialised.
-function compose() {
+function compose(boxes: Parameters<typeof useCompose>[0]["mailboxes"] = mailboxes) {
   const result: { current: Compose } = { current: undefined as unknown as Compose };
   function Harness() {
-    result.current = useCompose({ userId: "u1", mailboxes });
-    return createElement(ComposeWindow, { compose: result.current, mailboxes });
+    result.current = useCompose({ userId: "u1", mailboxes: boxes });
+    return createElement(ComposeWindow, { compose: result.current, mailboxes: boxes });
   }
   render(createElement(Harness));
   return result;
@@ -137,6 +137,30 @@ describe("compose signatures", () => {
     await waitFor(() => expect(getSignatures).toHaveBeenCalledTimes(2));
     await act(async () => {});
     expect(body()).toBe(REPLY_SHOWN);
+  });
+
+  describe("with a masked address", () => {
+    const quiet = "quiet.otter.4821@example.com";
+    const masked = [{ ...mailboxes[0], addresses: [...mailboxes[0].addresses, quiet], masked: [quiet] }];
+
+    it.each([quiet, "quiet.otter.4821+shop@example.com", null])("adds no default signature to a reply from %s, and follows another From", async (from) => {
+      const result = compose(masked);
+      act(() => result.current.openDraftInCompose({ intent: "reply", body: REPLY, from }));
+      await waitFor(() => expect(getSignatures).toHaveBeenCalledTimes(1));
+      await act(async () => {});
+      expect(body()).toBe(REPLY_SHOWN);
+      act(() => result.current.setComposeFrom("alice@example.com"));
+      await waitFor(() => expect(body()).toContain("Alice"));
+      act(() => result.current.setComposeFrom(quiet));
+      await waitFor(() => expect(body()).not.toContain("Alice"));
+    });
+
+    it("adds the one set for it", async () => {
+      signatures.current = { ...signatures.current, byAddress: { ...signatures.current.byAddress, [quiet]: "sales" } };
+      const result = compose(masked);
+      act(() => result.current.openDraftInCompose({ intent: "reply", body: REPLY, from: quiet }));
+      await waitFor(() => expect(body()).toContain("Sales team"));
+    });
   });
 
   it("leaves replies alone when switched off", async () => {

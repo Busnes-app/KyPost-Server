@@ -79,6 +79,27 @@ describe("InviteCard", () => {
     expect(body.calendarReply.ics).toContain("ATTENDEE;PARTSTAT=DECLINED:mailto:bob@example.net\r\n");
   });
 
+  it("names the address the answer comes from, and sends none when no address fits", async () => {
+    const quiet = "quiet.otter.4821@example.net";
+    client.postJSON.mockRejectedValueOnce(refusal(409, "kycalendar_off")).mockResolvedValueOnce({ ok: true, calendarReply: true });
+    const own = { ownAddresses: ["bob@example.net", quiet], masked: [quiet] };
+    const { unmount } = render(<InviteCard {...props} {...own} deliveredTo={[quiet]} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Accept" }));
+    expect(await screen.findByText(new RegExp(`unsigned email from ${quiet}\\.`))).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+    await screen.findByText("Your answer was sent to alice@example.com.");
+    expect(client.postJSON.mock.calls[1][1]).toMatchObject({ from: quiet });
+    unmount();
+
+    client.postJSON.mockReset();
+    client.postJSON.mockRejectedValueOnce(refusal(409, "kycalendar_off"));
+    render(<InviteCard {...props} ownAddresses={["me@example.net"]} deliveredTo={["gone.fox.1234@example.net"]} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Accept" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Send answer" }));
+    expect(await screen.findByText("No address of yours can answer this invitation.")).toBeDefined();
+    expect(client.postJSON).toHaveBeenCalledTimes(1);
+  });
+
   it("offers the mail REPLY when KyCalendar has no event for the invitation", async () => {
     client.postJSON.mockRejectedValueOnce(refusal(404, "no_event")).mockResolvedValueOnce({ ok: true, calendarReply: true });
     render(<InviteCard {...props} />);

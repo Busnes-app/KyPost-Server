@@ -100,6 +100,7 @@ describe("opening an encrypted draft", () => {
     await waitFor(() => expect(onOpenDraft).toHaveBeenCalledTimes(1));
     expect(onOpenDraft.mock.calls[0][0]).toEqual({
       mailbox: "",
+      from: "me@example.com",
       sentTo: "a@example.com",
       cc: "c@example.com",
       bcc: "hidden@example.com",

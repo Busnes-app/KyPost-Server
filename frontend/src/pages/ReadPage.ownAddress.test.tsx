@@ -1,0 +1,92 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router";
+
+// A reply, a forward and an invitation answer come from the address the
+// message was delivered to, which the body's receipt names.
+
+const getJSON = vi.fn();
+const getBytes = vi.fn();
+const postJSON = vi.fn();
+vi.mock("../api/client", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../api/client")>(),
+  getJSON: (url: string) => getJSON(url),
+  getBytes: (url: string) => getBytes(url),
+  mailboxHeaders: () => ({}),
+  selectedMailboxId: () => "",
+  postJSON: (url: string, body: unknown) => postJSON(url, body)
+}));
+vi.mock("../lib/pgpSession", () => ({
+  accountAddress: () => "bob@example.com",
+  isClientProtected: () => false,
+  needsUnlock: () => false,
+  subscribePGPSession: () => () => {}
+}));
+
+import { HttpError } from "../api/client";
+import { MailboxContext } from "../app/mailboxes";
+import { ReadPage } from "./ReadPage";
+
+afterEach(cleanup);
+
+const quiet = "quiet.otter.4821@example.com";
+const mailboxes = [{ id: "u1", kind: "primary" as const, addresses: ["bob@example.com", quiet], masked: [quiet] }];
+const message = { messageId: "42", sender: "shop@example.net", sentTo: "list@example.net", subject: "Your order", status: "read", atUtc: "2026-09-14T10:00:00Z", hasAttachments: true };
+const invite = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:u1\r\nSEQUENCE:0\r\nSUMMARY:Pick-up\r\nDTSTART:20261020T100000Z\r\n" +
+  "DTEND:20261020T110000Z\r\nORGANIZER:mailto:shop@example.net\r\nATTENDEE:mailto:list@example.net\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+let deliveredTo: () => Promise<string[] | undefined>;
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  window.localStorage.clear();
+  deliveredTo = async () => [quiet];
+  getJSON.mockImplementation(async (url: string) => {
+    if (url.startsWith("/api/inbox")) return { tabs: ["Primary"], byTab: { Primary: [message] } };
+    if (url.startsWith("/api/labels")) return { configured: [], imap: [] };
+    if (url.startsWith("/api/mail/body")) return { body: "hello", bodyMode: "plain", deliveredTo: await deliveredTo() };
+    if (url.startsWith("/api/mail/attachments")) {
+      return { attachments: [{ index: 1, name: "invite.ics", mimeType: "text/calendar", size: 300, calendarMethod: "REQUEST" }] };
+    }
+    return {};
+  });
+  getBytes.mockResolvedValue(new TextEncoder().encode(invite));
+  postJSON.mockImplementation(async (url: string) => {
+    if (url === "/api/calendar/rsvp") throw new HttpError("off", 409, { code: "kycalendar_off" });
+    return { ok: true, calendarReply: true, results: [], failed: [] };
+  });
+});
+
+async function open() {
+  const onOpenDraft = vi.fn();
+  const user = userEvent.setup();
+  render(
+    <MailboxContext.Provider value={{ mailboxes, selected: "" }}>
+      <MemoryRouter><ReadPage onOpenDraft={onOpenDraft} /></MemoryRouter>
+    </MailboxContext.Provider>
+  );
+  await user.click(await screen.findByText("Your order"));
+  return { user, onOpenDraft };
+}
+
+describe("the address a message was delivered to", () => {
+  it.each([
+    ["Reply", "the receipt's", async () => [quiet], quiet],
+    ["Forward", "the receipt's", async () => [quiet], quiet],
+    ["Forward", "nobody's of this user", async () => ["gone.fox.1234@example.com"], null],
+    ["Forward", "unreadable", async () => { throw new Error("offline"); }, null]
+  ] as const)("%s uses it: %s", async (action, _name, receipt, from) => {
+    deliveredTo = receipt as typeof deliveredTo;
+    const { user, onOpenDraft } = await open();
+    await user.click(await screen.findByRole("button", { name: action, hidden: true }));
+    await waitFor(() => expect(onOpenDraft).toHaveBeenCalledTimes(1));
+    expect(onOpenDraft.mock.calls[0][0]).toMatchObject({ from });
+  });
+
+  it("answers an invitation from it", async () => {
+    const { user } = await open();
+    await user.click(await screen.findByRole("button", { name: "Accept", hidden: true }));
+    await user.click(await screen.findByRole("button", { name: "Send answer", hidden: true }));
+    await waitFor(() => expect(postJSON).toHaveBeenCalledWith("/api/mail/send", expect.objectContaining({ from: quiet })));
+  });
+});

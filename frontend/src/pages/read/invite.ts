@@ -5,6 +5,7 @@
 import { HttpError } from "../../api/client";
 import type { AttachmentInfo } from "./types";
 import { CALENDAR_NAME } from "../../brand";
+import { plusBase } from "../../lib/addressText";
 
 export const MAX_INVITE_BYTES = 256 * 1024;
 const MAX_EVENTS = 50;
@@ -297,10 +298,22 @@ export function parseInvite(bytes: Uint8Array): Invite | null {
   return stack.length === 0 && master ? { method, event: master.event } : null;
 }
 
-/** The user's address the invite names, else the first one known. */
-export function rsvpAttendee(event: InviteEvent, own: string[]): string {
+/**
+ * The user's address that answers: the one the invite names, else the one it
+ * was delivered to. The sender writes the attendee list, so an invite that
+ * reached a masked address is answered from that address only. "" when none
+ * fits. Without a receipt (external IMAP) the first one known stands in,
+ * unless the user has masked addresses it could give away.
+ */
+export function rsvpAttendee(event: InviteEvent, own: string[], delivered?: string[], masked: string[] = []): string {
   const usable = own.map((a) => a.trim()).filter(isRsvpAddress);
-  return usable.find((a) => event.attendees.some((b) => b.toLowerCase() === a.toLowerCase())) ?? usable[0] ?? "";
+  const among = (list: string[], address: string) => list.some((a) => a.toLowerCase() === address.toLowerCase());
+  const named = (from: string[]) => from.find((a) => among(event.attendees, a))
+    ?? event.attendees.find((a) => isRsvpAddress(a) && among(from, plusBase(a)));
+  if (!delivered) return named(usable) ?? (masked.length > 0 ? "" : usable[0] ?? "");
+  const got = usable.filter((a) => among(delivered, a));
+  const hidden = got.filter((a) => among(masked, a));
+  return hidden.length > 0 ? named(hidden) ?? hidden[0] : named(got) ?? named(usable) ?? got[0] ?? "";
 }
 
 /** RFC 5545 §3.1: at most 75 octets a line, never splitting a UTF-8 sequence. */

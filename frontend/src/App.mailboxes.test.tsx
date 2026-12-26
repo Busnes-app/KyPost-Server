@@ -30,6 +30,7 @@ const team = {
 type Call = { url: string; method: string; mailbox: string | null; body: string };
 let calls: Call[] = [];
 let mailboxList: unknown;
+let draftSender = "";
 let goneMailbox = "";
 let goneInboxOnly = false;
 // Returns a pending answer for a request the test wants to settle itself.
@@ -54,6 +55,7 @@ beforeEach(() => {
   goneMailbox = "";
   goneInboxOnly = false;
   hold = () => undefined;
+  draftSender = "team-test@example.com";
   mailboxList = { mailboxes: [primary, team] };
   vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit = {}) => {
     const headers = (init.headers ?? {}) as Record<string, string>;
@@ -68,7 +70,7 @@ beforeEach(() => {
     if (url.startsWith("/api/inbox?")) {
       const folder = new URLSearchParams(url.split("?")[1]).get("mailbox") ?? "";
       const subject = `${mailbox ? "Team" : "Primary"} ${folder || "inbox"}`;
-      return json(200, { tabs: ["Primary"], byTab: { Primary: [{ ...message(subject), hasAttachments: true }] }, cursor: 1 });
+      return json(200, { tabs: ["Primary"], byTab: { Primary: [{ ...message(subject), ...(folder === "Drafts" ? { sender: draftSender } : {}), hasAttachments: true }] }, cursor: 1 });
     }
     if (url.startsWith("/api/mail/attachments?")) return json(200, { ok: true, attachments: [{ index: 0, name: "plan.pdf", mimeType: "application/pdf", size: 3 }] });
     if (url.startsWith("/api/mail/attachment?")) return { ok: true, status: 200, headers: { get: () => "application/pdf" }, blob: async () => new Blob(["pdf"]), arrayBuffer: async () => new TextEncoder().encode("pdf").buffer } as unknown as Response;
@@ -264,6 +266,20 @@ describe("webmail mailbox switcher", () => {
     // Its attachments come from the mailbox it was read in, not the one now selected.
     expect(sent("/api/mail/attachments?").map((c) => c.mailbox)).toEqual([TEAM]);
     expect(sent("/api/mail/attachment?").map((c) => c.mailbox)).toEqual([TEAM]);
+  });
+
+  it("asks for a draft's From until the mailbox list can confirm it", async () => {
+    let answer: (r: Response) => void = () => {};
+    hold = (url) => url === "/api/mailboxes" ? new Promise((resolve) => { answer = resolve; }) : undefined;
+    draftSender = "Me <alias@example.com>";
+    const user = userEvent.setup();
+    renderApp();
+    await user.click(await screen.findByRole("link", { name: "Drafts" }));
+    await user.click(await screen.findByText("Primary Drafts"));
+    const from = () => screen.findByRole<HTMLSelectElement>("combobox", { name: "From" });
+    expect((await from()).selectedOptions[0].textContent).toBe("Choose an address…");
+    answer(json(200, { mailboxes: [{ ...primary, addresses: [...primary.addresses, { address: "alias@example.com", kind: "alias" }] }] }));
+    await waitFor(async () => expect((await from()).value).toBe("alias@example.com"));
   });
 
   it("ignores a folder list answered for a mailbox no longer selected", async () => {

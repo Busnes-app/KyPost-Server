@@ -82,9 +82,10 @@ export function buildForwardBody(email: InboxEmail, decrypted?: DecryptedView): 
  * envelope recipients (trusted, unlike headers, and set for Bcc): the To/Cc
  * address naming one keeps its tag, else the delivered own address; null when
  * none is the user's, so they must choose. Without a receipt (external IMAP,
- * Sent) the own To/Cc address is used, and "" keeps the account default.
+ * Sent) it is the own address that wrote the message, else the own To/Cc one,
+ * else "" for the account default, or null when some of the own are masked.
  */
-export function replyFromAddress(email: InboxEmail, own: string[], delivered?: string[]): string | null {
+export function replyFromAddress(email: InboxEmail, own: string[], delivered?: string[], masked: string[] = []): string | null {
   const mine = new Set(own.map((a) => a.toLowerCase()));
   const isMine = (a: string) => mine.has(a) || mine.has(plusBase(a));
   const headers = [...listAddressesFromText(email.sentTo ?? ""), ...listAddressesFromText(email.cc ?? "")].map((a) => a.toLowerCase());
@@ -93,7 +94,7 @@ export function replyFromAddress(email: InboxEmail, own: string[], delivered?: s
     const tagged = headers.find((a) => (got.has(a) || got.has(plusBase(a))) && isMine(a));
     return tagged ?? [...got].find((a) => mine.has(a)) ?? null;
   }
-  return headers.find(isMine) ?? "";
+  return [firstAddressFromText(email.sender ?? "").toLowerCase(), ...headers].find(isMine) ?? (masked.length > 0 ? null : "");
 }
 
 export function buildReplyAllRecipients(email: InboxEmail): { to: string; cc: string } {

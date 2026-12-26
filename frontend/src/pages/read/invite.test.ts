@@ -137,6 +137,20 @@ describe("rsvpMail", () => {
     expect(rsvpAttendee(event, ["me@example.org", "bob@example.net"])).toBe("bob@example.net");
     expect(rsvpAttendee(event, ["", "me@example.org"])).toBe("me@example.org");
   });
+
+  it("answers from the address the invite was delivered to", () => {
+    const quiet = "quiet.otter.4821@example.net";
+    const own = ["bob@example.net", "sales@example.net", quiet];
+    const other = { ...event, attendees: ["list@example.org"] };
+    expect(rsvpAttendee(other, own, ["Sales@example.net"], [quiet])).toBe("sales@example.net");
+    expect(rsvpAttendee(other, own, [quiet], [quiet])).toBe(quiet);
+    // The attendee list is the sender's to write.
+    expect(rsvpAttendee(event, own, [quiet], [quiet])).toBe(quiet);
+    expect(rsvpAttendee({ ...event, attendees: ["quiet.otter.4821+shop@example.net"] }, own, [quiet], [quiet])).toBe("quiet.otter.4821+shop@example.net");
+    // Nothing fits: no address stands in.
+    expect(rsvpAttendee(other, own, ["gone.fox.1234@example.net"])).toBe("");
+    expect(rsvpAttendee(other, own, undefined, [quiet])).toBe("");
+  });
 });
 
 describe("answer flow", () => {

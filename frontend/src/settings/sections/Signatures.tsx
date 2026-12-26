@@ -67,6 +67,7 @@ export function Signatures() {
   }
 
   const addresses = [...new Set([...mailboxes.flatMap((m) => m.addresses), ...aliases, ...Object.keys(settings.byAddress)].map((a) => a.toLowerCase()))];
+  const masked = new Set(mailboxes.flatMap((m) => m.masked ?? []));
   const update = (patch: Partial<SignatureSettings>) => setSettings({ ...settings, ...patch });
   const nameOf = (id: string) => settings.signatures.find((s) => s.id === id)?.name || "Untitled";
 
@@ -190,7 +191,7 @@ export function Signatures() {
       {addresses.length > 0 ? (
         <>
           <h4>By address</h4>
-          <p className="config-muted">Mail sent from one of these addresses can use its own signature instead of the default.</p>
+          <p className="config-muted">Mail sent from one of these addresses can use its own signature instead of the default.{masked.size > 0 ? " A masked address never uses the default." : ""}</p>
           <div className="config-grid config-grid-two">
             {addresses.map((address) => {
               const value = Object.prototype.hasOwnProperty.call(settings.byAddress, address) ? settings.byAddress[address] : FOLLOW_DEFAULT;
@@ -199,7 +200,7 @@ export function Signatures() {
                   <div className="signature-address">{address}</div>
                   <select value={value} onChange={(event) => setForAddress(address, event.target.value)}>
                     <option value={FOLLOW_DEFAULT}>
-                      {settings.defaultId ? `Default (${nameOf(settings.defaultId)})` : "Default (none)"}
+                      {masked.has(address) ? "Not set (none)" : settings.defaultId ? `Default (${nameOf(settings.defaultId)})` : "Default (none)"}
                     </option>
                     <option value="">None</option>
                     {settings.signatures.map((s) => (

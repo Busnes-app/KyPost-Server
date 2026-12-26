@@ -113,13 +113,15 @@ export function App() {
   const [stillUnavailable, setStillUnavailable] = useState(false);
   // The caller's mailboxes and the selected one ("" is the primary); see app/mailboxes.ts.
   const [mailboxes, setMailboxes] = useState<UserMailbox[]>([]);
+  // False until the list was read: an empty one then means an external account.
+  const [mailboxesKnown, setMailboxesKnown] = useState(false);
   const [selectedMailbox, setSelectedMailbox] = useState("");
   const [mailboxesVersion, setMailboxesVersion] = useState(0);
   const [mailboxNotice, setMailboxNotice] = useState("");
   const [suiteApps, setSuiteApps] = useState<SuiteApp[]>([]);
   const meetingOrigin = calendarOrigin(suiteApps);
   const elementOrigin = chatOrigin(suiteApps);
-  const compose = useCompose({ userId: auth?.userId, mailboxes, outboundFiles: auth?.outboundFiles, hosted: Boolean(auth?.nativeOnly) });
+  const compose = useCompose({ userId: auth?.userId, mailboxes, mailboxesKnown, outboundFiles: auth?.outboundFiles, hosted: Boolean(auth?.nativeOnly) });
   // The compose deep link (lib/composeLink.ts): /compose holds it, and the first
   // signed-in page opens it as a new draft.
   // A link never autosaves over the tab's earlier unsent draft (it opens with autosave off instead).
@@ -383,6 +385,7 @@ export function App() {
     const userId = auth?.authenticated ? auth.userId : undefined;
     if (!userId) {
       setMailboxes([]);
+      setMailboxesKnown(false);
       return;
     }
     let live = true;
@@ -392,6 +395,7 @@ export function App() {
         (list) => {
           if (!live) return;
           setMailboxes(list);
+          setMailboxesKnown(true);
           if (selectedMailboxId() && !list.some((m) => m.id === selectedMailboxId())) {
             fallBackToPrimary("This mailbox is no longer available. Showing your primary mailbox.");
           }
@@ -399,6 +403,7 @@ export function App() {
         () => {
           if (!live) return;
           setMailboxes([]);
+          setMailboxesKnown(false);
           if (selectedMailboxId()) {
             fallBackToPrimary("Your mailboxes could not be loaded. Showing your primary mailbox.");
           }

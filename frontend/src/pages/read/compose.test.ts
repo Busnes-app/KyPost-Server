@@ -143,6 +143,13 @@ describe("replyFromAddress", () => {
     expect(replyFromAddress(email({ sentTo: "eve+bob@example.com" }), own)).toBe("");
     expect(replyFromAddress(email({ sentTo: "" }), own)).toBe("");
   });
+  it("answers a message the user wrote from the address that wrote it", () => {
+    expect(replyFromAddress(email({ sender: "Quiet.Otter.4821@example.com", sentTo: "bob@example.com" }), own)).toBe("quiet.otter.4821@example.com");
+  });
+  it("asks instead of keeping the default when the user has masked addresses", () => {
+    expect(replyFromAddress(email({ sentTo: "list@example.org" }), own, undefined, [own[1]])).toBeNull();
+    expect(replyFromAddress(email({ sentTo: "bob@example.com" }), own, undefined, [own[1]])).toBe("bob@example.com");
+  });
   it("finds the base of a plus address", () => {
     expect(plusBase("a+b+c@x.test")).toBe("a@x.test");
     expect(plusBase("a@x+y.test")).toBe("a@x+y.test");
