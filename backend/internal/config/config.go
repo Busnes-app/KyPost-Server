@@ -14,8 +14,10 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -238,6 +240,30 @@ func CustomDomainsEnabled() (bool, error) {
 		return false, errors.New(CustomDomainsEnv + " requires KYPOST_TENANCY=multi")
 	}
 	return true, nil
+}
+
+const (
+	// DKIMSuffixEnv is the domain below which customers' DKIM records live, KyIdentity's
+	// KYIDENTITY_DKIM_SUFFIX. Every installation has its own, and it never changes: customers'
+	// DNS points there.
+	DKIMSuffixEnv = "KYPOST_DKIM_SUFFIX"
+	// DomainResolverEnv is the validating DNS resolver (host:port) for customers' domains.
+	DomainResolverEnv = "KYPOST_DOMAIN_RESOLVER"
+)
+
+var dkimSuffix = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// CustomDomainDNS reads both; each is required where customers' domains are on.
+func CustomDomainDNS() (suffix, resolver string, err error) {
+	suffix, resolver = strings.TrimSpace(os.Getenv(DKIMSuffixEnv)), strings.TrimSpace(os.Getenv(DomainResolverEnv))
+	if len(suffix) > 190 || !dkimSuffix.MatchString(suffix) { // k1.<52 characters>. goes before it
+		return "", "", errors.New(DKIMSuffixEnv + " must be a lowercase domain of at most 190 characters")
+	}
+	host, port, err := net.SplitHostPort(resolver)
+	if n, perr := strconv.ParseUint(port, 10, 16); err != nil || perr != nil || n == 0 || host == "" {
+		return "", "", errors.New(DomainResolverEnv + " must be a DNS resolver as host:port")
+	}
+	return suffix, resolver, nil
 }
 
 // CheckEnv parses every typed environment variable, so the api and daemon

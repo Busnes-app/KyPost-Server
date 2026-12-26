@@ -281,6 +281,9 @@ func (s *Service) collect(ctx context.Context) (recoveryclient.Payload, error) {
 	if err := tombstoneKeyCollected(ctx, s.dirs.State, have); err != nil {
 		return empty, err
 	}
+	if err := domainKeyCollected(ctx, s.dirs.State, have); err != nil {
+		return empty, err
+	}
 	if len(imaps) > 0 {
 		if _, err := cryptutil.LoadKey(filepath.Join(s.dirs.Secret, "imap-config.key")); err != nil {
 			return empty, fmt.Errorf("IMAP master key required by stored credentials: %w", err)
@@ -362,6 +365,22 @@ func tombstoneKeyCollected(ctx context.Context, stateDir string, have map[string
 	defer db.Close()
 	if n, err := tenancy.TombstoneCount(ctx, db); err != nil || n > 0 {
 		return errors.Join(err, fmt.Errorf("refusing to seal address tombstones without private/%s", tenancy.TombstoneKeyFile))
+	}
+	return nil
+}
+
+// domainKeyCollected refuses a capsule with customers' DKIM keys that nothing could open.
+func domainKeyCollected(ctx context.Context, stateDir string, have map[string]bool) error {
+	if !have["state/"+tenancy.File] || have["private/"+tenancy.DomainKeyFile] {
+		return nil
+	}
+	db, err := tenancy.Open(stateDir, false)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	if n, err := tenancy.SealedDomainKeys(ctx, db); err != nil || n > 0 {
+		return errors.Join(err, fmt.Errorf("refusing to seal customers' DKIM keys without private/%s", tenancy.DomainKeyFile))
 	}
 	return nil
 }

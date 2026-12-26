@@ -80,11 +80,7 @@ func at(t time.Time) time.Time { return t.UTC().Truncate(time.Second) }
 
 // newDKIMKey makes an RSA-2048 key with a selector unused on c's domain.
 func (c DomainRelay) newDKIMKey(domain, state string, now time.Time) (DKIMKey, error) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		return DKIMKey{}, err
-	}
-	der, err := x509.MarshalPKCS8PrivateKey(key)
+	der, err := newDKIMPrivate()
 	if err != nil {
 		return DKIMKey{}, err
 	}

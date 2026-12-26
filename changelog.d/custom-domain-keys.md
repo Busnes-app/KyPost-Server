@@ -1,0 +1,3 @@
+Added
+
+- **Hosted servers make and check DKIM keys for customers' own mail domains (off).** With `KYPOST_CUSTOM_DOMAINS=true` each proven domain gets its own encrypted signing key, and the server checks the domain's ownership record and DKIM records in DNS every two minutes. No DNS provider is connected yet, so nothing is published, and nothing is signed or sent. **Before turning it on:** set `KYPOST_DKIM_SUFFIX` and `KYPOST_DOMAIN_RESOLVER` and provide `domain-dkim.key` in the secret directory, or the server refuses to start. **PostgreSQL:** the upgrade adds two tables, `mail_domain_labels` and `mail_domain_keys`; an earlier version ignores them. Self-hosted servers are unchanged.

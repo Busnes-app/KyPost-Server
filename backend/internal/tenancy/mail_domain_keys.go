@@ -1,0 +1,719 @@
+package tenancy
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/base32"
+	"errors"
+	"fmt"
+	"net/http"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/dnscheck"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+)
+
+// DKIM keys of customers' domains (hosted custom domains spec, section 2). Each binding has
+// one random label for life. The customer points three CNAMEs, k1 to k3, at names below the
+// label, and only this deployment writes the TXT records there. A DomainKeeper makes the
+// first key, publishes it and checks what the public sees. Rotation is not here yet.
+
+// domainSelectors are a binding's three key slots.
+var domainSelectors = []string{"k1", "k2", "k3"}
+
+// Holds: a held label's keys sign nothing and its records are not written.
+const (
+	holdRestored = "restored" // came from a backup or from KyIdentity's feed, DNS not compared
+	holdConflict = "conflict" // KyIdentity has another label
+)
+
+// What a check of a slot found, in KyIdentity's words (mail-status version 2).
+const (
+	checkNone      = "not_checked"
+	checkOK        = "ok"
+	checkMissing   = "missing"
+	checkWrong     = "wrong"
+	checkConflict  = "conflict"
+	checkInvalid   = "invalid"
+	checkTemporary = "temporary_failure"
+	checkStandby   = "standby" // a slot without a key, with nothing published
+)
+
+const mailDomainKeySchema = `
+CREATE TABLE IF NOT EXISTS mail_domain_labels (
+ binding_id TEXT PRIMARY KEY, org_id TEXT NOT NULL CHECK(org_id <> ''),
+ label TEXT NOT NULL UNIQUE, suffix TEXT NOT NULL, created_at BIGINT NOT NULL,
+ told BIGINT NOT NULL CHECK(told IN (0,1)), held TEXT NOT NULL CHECK(held IN ('','restored','conflict')),
+ put_at BIGINT NOT NULL, cleared_at BIGINT NOT NULL,
+ checked_at BIGINT NOT NULL, proof_ok_at BIGINT NOT NULL, proof_missed_at BIGINT NOT NULL,
+ report_seq BIGINT NOT NULL CHECK(report_seq >= 0));
+CREATE INDEX IF NOT EXISTS mail_domain_labels_org ON mail_domain_labels(org_id);
+CREATE TABLE IF NOT EXISTS mail_domain_keys (
+ binding_id TEXT NOT NULL, selector TEXT NOT NULL CHECK(selector IN ('k1','k2','k3')),
+ org_id TEXT NOT NULL CHECK(org_id <> ''), generation BIGINT NOT NULL CHECK(generation >= 0),
+ state TEXT NOT NULL CHECK(state IN ('active','next','retiring','removable')), sealed TEXT NOT NULL,
+ published_at BIGINT NOT NULL, delegation TEXT NOT NULL, key_check TEXT NOT NULL, checked_at BIGINT NOT NULL,
+ ok_at BIGINT NOT NULL, seen_at BIGINT NOT NULL, cache_seconds BIGINT NOT NULL, ready_at BIGINT NOT NULL,
+ created_at BIGINT NOT NULL, activated_at BIGINT NOT NULL, keep_until BIGINT NOT NULL, idle_from BIGINT NOT NULL,
+ request_id TEXT NOT NULL,
+ PRIMARY KEY(binding_id, selector), CHECK((state = 'removable') = (sealed = '')));
+CREATE UNIQUE INDEX IF NOT EXISTS mail_domain_keys_state ON mail_domain_keys(binding_id, state) WHERE state <> 'removable';
+CREATE UNIQUE INDEX IF NOT EXISTS mail_domain_keys_generation ON mail_domain_keys(binding_id, generation) WHERE generation > 0;
+CREATE INDEX IF NOT EXISTS mail_domain_keys_org ON mail_domain_keys(org_id);
+`
+
+// DomainKeyFile wraps the DKIM keys of customers' domains, in SECRET_DIR. The operator
+// provisions it; nothing creates it, because a new one would open none of the stored keys.
+const DomainKeyFile = "domain-dkim.key"
+
+// LoadDomainKey reads DomainKeyFile where customers' domains are on, else nil.
+func LoadDomainKey(secretDir string) ([]byte, error) {
+	if on, err := config.CustomDomainsEnabled(); err != nil || !on {
+		return nil, err
+	}
+	key, err := cryptutil.LoadKey(filepath.Join(secretDir, DomainKeyFile))
+	if err != nil {
+		return nil, fmt.Errorf("%s requires a provisioned %s in SECRET_DIR: %w", config.CustomDomainsEnv, DomainKeyFile, err)
+	}
+	return key, nil
+}
+
+var dkimLabel = regexp.MustCompile(`^[a-z2-7]{52}$`)
+
+func newDKIMLabel() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b)), nil
+}
+
+// applyLabels brings the labels in line with the feed: listed are its verified and lapsed
+// bindings. KyIdentity is asked first about a label it does not know, and one it knows and
+// this store lacks was made before a restore: it is taken over, held.
+func applyLabels(ctx context.Context, tx *sql.Tx, listed []MailDomain, at time.Time) error {
+	type label struct {
+		label, held string
+		told        bool
+	}
+	have := map[string]label{}
+	if err := scanTx(ctx, tx, `SELECT binding_id, label, held, told FROM mail_domain_labels`, func(row *sql.Rows) error {
+		var id string
+		var l label
+		var told int
+		err := row.Scan(&id, &l.label, &l.held, &told)
+		l.told = told != 0
+		have[id] = l
+		return err
+	}); err != nil {
+		return err
+	}
+	for _, d := range listed {
+		l, ok := have[d.ID]
+		var err error
+		switch {
+		case !ok && d.Label != "":
+			// The records may still be there from before: put_at makes a deletion look.
+			_, err = tx.ExecContext(ctx, `INSERT INTO mail_domain_labels(binding_id, org_id, label, suffix, created_at, told, held, put_at, cleared_at, checked_at, proof_ok_at, proof_missed_at, report_seq)
+ VALUES(?, ?, ?, '', ?, 1, 'restored', ?, 0, 0, 0, 0, 0) ON CONFLICT DO NOTHING`, d.ID, d.Org, d.Label, at.Unix(), at.Unix())
+		case !ok:
+		case d.Label != "" && d.Label != l.label:
+			if l.held != holdConflict {
+				_, err = tx.ExecContext(ctx, `UPDATE mail_domain_labels SET held = 'conflict' WHERE binding_id = ?`, d.ID)
+			}
+		case l.told != (d.Label != ""):
+			// A read that began before the label was sent only makes it be sent again.
+			told := 0
+			if d.Label != "" {
+				told = 1
+			}
+			_, err = tx.ExecContext(ctx, `UPDATE mail_domain_labels SET told = ? WHERE binding_id = ?`, told, d.ID)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DKIMPublisher writes the TXT records of the one zone at the DKIM suffix, with a credential
+// that can do nothing else. Values are whole; the publisher splits them into strings. Its
+// errors hold no credential. Every call must end with its ctx.
+type DKIMPublisher interface {
+	// Get returns the TXT values the provider holds at name, none when it has no record.
+	Get(ctx context.Context, name string) ([]string, error)
+	// Put creates the one TXT record at name.
+	Put(ctx context.Context, name, value string, ttl time.Duration) error
+	// Delete removes the TXT record at name; one that is not there is no error.
+	Delete(ctx context.Context, name string) error
+}
+
+const (
+	domainCheckEvery = 2 * time.Minute // a proof and a key count for five
+	domainCheckBatch = 500
+	domainCheckers   = 8
+	dkimRecordTTL    = 5 * time.Minute
+	publishTimeout   = 30 * time.Second
+	// publishSettled is how long after a write began it can no longer reach the provider,
+	// from another replica too. A deletion counts only after it.
+	publishSettled  = 5 * time.Minute
+	unknownCache    = 24 * time.Hour
+	longestCache    = 7 * 24 * time.Hour
+	failedCacheTime = 5 * time.Minute // RFC 2308 section 7: the most a resolver keeps SERVFAIL
+)
+
+var (
+	errBindingMoved    = errors.New("the binding changed meanwhile")
+	errStillPublishing = errors.New("a DNS record may still be written; its removal is confirmed later")
+	errNoPublisher     = errors.New("no DNS publisher is configured")
+	errForeignRecord   = errors.New("the DNS name already holds another record")
+	errSuffix          = errors.New("the label was made for another " + config.DKIMSuffixEnv)
+	errLabelConflict   = errors.New("KyIdentity holds another label")
+)
+
+// DomainKeeper keeps the keys, DNS records and checks of this deployment's customer domains.
+// Every write rests on the binding as it is in the store then, so of two keepers one wins and
+// the other changes nothing.
+type DomainKeeper struct {
+	DB     *sql.DB
+	Dir    suitedir.Client
+	Wrap   []byte // DomainKeyFile
+	Suffix string
+	DNS    interface {
+		TXT(context.Context, string) dnscheck.Answer
+	}
+	Publisher DKIMPublisher // nil: keys are made and nothing is published
+	Now       func() time.Time
+}
+
+type domainLabel struct {
+	MailDomain
+	label, suffix, held, cell string
+	told                      bool
+	putAt                     int64
+}
+
+func (l domainLabel) target(selector string) string {
+	return selector + "." + l.label + "." + l.suffix
+}
+
+// servedBinding is true of a label's or key's binding while it is verified, at the revision
+// given, in an organisation that is served.
+const servedBinding = `EXISTS(SELECT 1 FROM mail_domains d JOIN orgs o ON o.id = d.org_id
+ WHERE d.id = ? AND d.revision = ? AND d.state = 'verified' AND o.status = 'active' AND o.enabled = 1 AND o.home_region = ?)`
+
+// Run makes one pass: first keys for new domains, checks of those due, and the removal of
+// the records of removed ones. Its errors name bindings, never a domain.
+func (k DomainKeeper) Run(ctx context.Context) error {
+	fresh, err := k.unlabelled(ctx)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, d := range fresh {
+		if err := k.start(ctx, d); err != nil && !errors.Is(err, errBindingMoved) {
+			errs = append(errs, bindingError(d.ID, "first DKIM key", err))
+		}
+	}
+	due, err := k.labels(ctx, `WHERE d.state = 'verified' AND o.status = 'active' AND o.enabled = 1 AND l.checked_at <= ? ORDER BY l.checked_at, l.binding_id LIMIT ?`,
+		k.Now().Add(-domainCheckEvery).Unix(), domainCheckBatch)
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	errs = append(errs, k.each(due, func(l domainLabel) error { return k.check(ctx, l) }))
+	removed, err := k.labels(ctx, `WHERE d.state = 'removed' AND l.cleared_at = 0 ORDER BY l.binding_id LIMIT ?`, domainCheckBatch)
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	return errors.Join(append(errs, k.each(removed, func(l domainLabel) error {
+		if err := k.clear(ctx, l); err != nil {
+			if errors.Is(err, errStillPublishing) {
+				return nil // the next pass confirms it
+			}
+			return bindingError(l.ID, "removal of its DNS records", err)
+		}
+		return k.forget(ctx, l)
+	}))...)
+}
+
+func bindingError(id, what string, err error) error {
+	return fmt.Errorf("customer domain binding %s: %s: %w", id, what, err)
+}
+
+func (k DomainKeeper) each(rows []domainLabel, do func(domainLabel) error) error {
+	errs := make([]error, len(rows))
+	slots := make(chan struct{}, domainCheckers)
+	var wg sync.WaitGroup
+	for i, l := range rows {
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			errs[i] = do(l)
+		})
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+func (k DomainKeeper) unlabelled(ctx context.Context) ([]domainLabel, error) {
+	return k.scan(ctx, `SELECT d.id, d.org_id, d.domain, d.revision, d.proof_name, d.proof, o.home_region, '', '', '', 0, 0
+ FROM mail_domains d JOIN orgs o ON o.id = d.org_id LEFT JOIN mail_domain_labels l ON l.binding_id = d.id
+ WHERE d.state = 'verified' AND o.status = 'active' AND o.enabled = 1 AND o.home_region <> '' AND l.binding_id IS NULL
+ ORDER BY d.id LIMIT 50`)
+}
+
+func (k DomainKeeper) labels(ctx context.Context, where string, args ...any) ([]domainLabel, error) {
+	return k.scan(ctx, `SELECT d.id, d.org_id, d.domain, d.revision, d.proof_name, d.proof, COALESCE(o.home_region, ''), l.label, l.suffix, l.held, l.told, l.put_at
+ FROM mail_domain_labels l JOIN mail_domains d ON d.id = l.binding_id LEFT JOIN orgs o ON o.id = d.org_id `+where, args...)
+}
+
+func (k DomainKeeper) scan(ctx context.Context, query string, args ...any) ([]domainLabel, error) {
+	rows, err := k.DB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domainLabel
+	for rows.Next() {
+		var l domainLabel
+		var told int
+		if err := rows.Scan(&l.ID, &l.Org, &l.Domain, &l.Revision, &l.ProofName, &l.Proof, &l.cell, &l.label, &l.suffix, &l.held, &told, &l.putAt); err != nil {
+			return nil, err
+		}
+		l.told = told != 0
+		if l.suffix == "" { // taken over from the feed, which does not name it
+			l.suffix = k.Suffix
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+func (k DomainKeeper) owner(l domainLabel, selector string, generation int64, state string) mailmsg.HostedDKIMOwner {
+	return mailmsg.HostedDKIMOwner{Issuer: k.Dir.Issuer, Cell: l.cell, Org: l.Org, Binding: l.ID, Domain: l.Domain,
+		Label: l.label, Suffix: l.suffix, Selector: selector, Generation: generation, State: state}
+}
+
+// start stores a verified domain's label, its first key in k1 and its two empty slots, all or
+// none. Nothing is told or published before that is stored.
+func (k DomainKeeper) start(ctx context.Context, l domainLabel) error {
+	label, err := newDKIMLabel()
+	if err != nil {
+		return err
+	}
+	l.label, l.suffix = label, k.Suffix
+	now := k.Now()
+	_, sealed, err := mailmsg.NewHostedDKIM(k.owner(l, domainSelectors[0], 1, mailmsg.DKIMActive), k.Wrap, now)
+	if err != nil {
+		return err
+	}
+	tx, err := k.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// SELECT ... WHERE: PostgreSQL and SQLite both take a fenced INSERT this way.
+	res, err := tx.ExecContext(ctx, `INSERT INTO mail_domain_labels(binding_id, org_id, label, suffix, created_at, told, held, put_at, cleared_at, checked_at, proof_ok_at, proof_missed_at, report_seq)
+ SELECT d.id, d.org_id, ?, ?, ?, 0, '', 0, 0, 0, 0, 0, 0 FROM mail_domains d WHERE d.id = ? AND `+servedBinding+`
+ ON CONFLICT(binding_id) DO NOTHING`, l.label, l.suffix, now.Unix(), l.ID, l.ID, l.Revision, l.cell)
+	if err := oneRow(res, err); err != nil {
+		return err
+	}
+	for i, selector := range domainSelectors {
+		generation, state, body, made := 0, mailmsg.DKIMRemovable, "", int64(0)
+		if i == 0 {
+			generation, state, body, made = 1, mailmsg.DKIMActive, sealed, now.Unix()
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO mail_domain_keys(binding_id, selector, org_id, generation, state, sealed, published_at, delegation, key_check, checked_at, ok_at, seen_at, cache_seconds, ready_at,
+ created_at, activated_at, keep_until, idle_from, request_id)
+ VALUES(?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 0, 0, 0, 0, ?, ?, 0, 0, '')`, l.ID, selector, l.Org, generation, state, body, checkNone, checkNone, made, made); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// oneRow is errBindingMoved when a fenced write changed nothing.
+func oneRow(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 1 {
+		return err
+	}
+	return errBindingMoved
+}
+
+type domainKey struct {
+	selector, state, sealed                         string
+	generation, published, okAt, seen, cache, ready int64
+}
+
+// check looks at one verified binding: its live proof, then, unless it is held, its label,
+// its records and what the public sees of them.
+func (k DomainKeeper) check(ctx context.Context, l domainLabel) error {
+	if _, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_labels SET checked_at = ? WHERE binding_id = ?`, k.Now().Unix(), l.ID); err != nil {
+		return err
+	}
+	var errs []error
+	fail := func(what string, err error) {
+		if err != nil && !errors.Is(err, errBindingMoved) {
+			errs = append(errs, bindingError(l.ID, what, err))
+		}
+	}
+	fail("ownership proof", k.checkProof(ctx, l))
+	switch {
+	case l.held == holdConflict:
+		fail("DKIM label", errLabelConflict)
+		return errors.Join(errs...)
+	case l.held != "":
+		fail("DKIM keys", errors.New("held after a restore"))
+		return errors.Join(errs...)
+	case l.suffix != k.Suffix:
+		fail("DKIM label", errSuffix)
+		return errors.Join(errs...)
+	}
+	if !l.told {
+		if err := k.tell(ctx, l); err != nil {
+			fail("DKIM label", err)
+			return errors.Join(errs...)
+		}
+	}
+	keys, err := k.keys(ctx, l)
+	if err != nil {
+		fail("DKIM keys", err)
+		return errors.Join(errs...)
+	}
+	for _, key := range keys {
+		var private mailmsg.DKIMKey
+		if key.state != mailmsg.DKIMRemovable {
+			if private, err = mailmsg.OpenHostedDKIM(key.sealed, k.owner(l, key.selector, key.generation, key.state), k.Wrap); err != nil {
+				fail("DKIM key "+key.selector, errors.Join(err, k.save(ctx, l, key, checkNone, checkInvalid, dnscheck.Answer{Result: dnscheck.Bogus})))
+				continue
+			}
+			if key.published == 0 && k.Publisher != nil {
+				err := k.publish(ctx, l, key, private)
+				fail("DKIM record "+key.selector, err)
+				if err == nil {
+					key.published = k.Now().Unix()
+				}
+			}
+		}
+		fail("DKIM check "+key.selector, k.observe(ctx, l, key, private))
+	}
+	return errors.Join(errs...)
+}
+
+// checkProof reads the TXT record that shows the organisation still holds the domain. Found:
+// the domain may send for a while. Surely gone: sending stops at once and KyIdentity is told.
+// No usable answer changes nothing, and the last proof runs out by itself.
+func (k DomainKeeper) checkProof(ctx context.Context, l domainLabel) error {
+	a := k.DNS.TXT(ctx, l.ProofName)
+	if a.Result == dnscheck.Temporary {
+		return nil
+	}
+	now := k.Now().Unix()
+	okAt, missedAt := now, int64(0)
+	if !slices.ContainsFunc(a.TXT, func(v string) bool { return strings.TrimSpace(v) == l.Proof }) {
+		okAt, missedAt = 0, now
+	}
+	res, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_labels SET proof_ok_at = ?, proof_missed_at = ? WHERE binding_id = ?
+ AND EXISTS(SELECT 1 FROM mail_domains d WHERE d.id = ? AND d.state = 'verified' AND d.proof_name = ? AND d.proof = ?)`, okAt, missedAt, l.ID, l.ID, l.ProofName, l.Proof)
+	if err := oneRow(res, err); err != nil || missedAt == 0 {
+		return err
+	}
+	feed, err := newSuiteFeed(k.Dir)
+	if err != nil {
+		return err
+	}
+	// 404: KyIdentity no longer has it verified, which the next read of the feed brings.
+	if status, _, err := feed.send(ctx, http.MethodPost, "mail domain miss", nil, "api", "suite", "v1", "org-domains", l.ID, "miss"); err != nil || status != http.StatusNoContent && status != http.StatusNotFound {
+		return errors.Join(err, errors.New("the missing proof was not reported"))
+	}
+	return nil
+}
+
+// tell gives KyIdentity the label. Nothing is published before it has it.
+func (k DomainKeeper) tell(ctx context.Context, l domainLabel) error {
+	feed, err := newSuiteFeed(k.Dir)
+	if err != nil {
+		return err
+	}
+	status, code, err := feed.send(ctx, http.MethodPut, "DKIM label", map[string]any{"binding_revision": l.Revision, "label": l.label}, "api", "suite", "v1", "org-domains", l.ID, "dkim-label")
+	switch {
+	case err != nil:
+		return err
+	case status == http.StatusNoContent:
+		res, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_labels SET told = 1 WHERE binding_id = ? AND label = ? AND held = ''`, l.ID, l.label)
+		return oneRow(res, err)
+	case status == http.StatusConflict && code == "label_conflict":
+		_, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_labels SET held = 'conflict' WHERE binding_id = ? AND label = ?`, l.ID, l.label)
+		return errors.Join(errLabelConflict, err)
+	case status == http.StatusConflict && code == "stale_binding":
+		return errBindingMoved // the next read of the feed brings the revision
+	}
+	return fmt.Errorf("KyIdentity refused the label with status %d", status)
+}
+
+func (k DomainKeeper) keys(ctx context.Context, l domainLabel) ([]domainKey, error) {
+	rows, err := k.DB.QueryContext(ctx, `SELECT selector, state, sealed, generation, published_at, ok_at, seen_at, cache_seconds, ready_at FROM mail_domain_keys WHERE binding_id = ? AND org_id = ? ORDER BY selector`, l.ID, l.Org)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domainKey
+	for rows.Next() {
+		var d domainKey
+		if err := rows.Scan(&d.selector, &d.state, &d.sealed, &d.generation, &d.published, &d.okAt, &d.seen, &d.cache, &d.ready); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) != len(domainSelectors) { // stored with the label or not at all
+		return nil, mailmsg.ErrHostedDKIM
+	}
+	return out, nil
+}
+
+// publish writes a key's record at its own target. The time is stored first, on condition
+// that the binding still stands, so a removal knows that a write may be on its way.
+func (k DomainKeeper) publish(ctx context.Context, l domainLabel, key domainKey, private mailmsg.DKIMKey) error {
+	want, err := private.PublicRecord()
+	if err != nil {
+		return err
+	}
+	target := l.target(key.selector)
+	held, err := k.published(ctx, target)
+	if err != nil {
+		return err
+	}
+	if len(held) == 0 {
+		res, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_labels SET put_at = ? WHERE binding_id = ? AND label = ? AND held = '' AND told = 1 AND cleared_at = 0
+ AND `+servedBinding+` AND EXISTS(SELECT 1 FROM mail_domain_keys WHERE binding_id = ? AND selector = ? AND sealed = ?)`,
+			k.Now().Unix(), l.ID, l.label, l.ID, l.Revision, l.cell, l.ID, key.selector, key.sealed)
+		if err := oneRow(res, err); err != nil {
+			return err
+		}
+		put, cancel := context.WithTimeout(ctx, publishTimeout)
+		err = k.Publisher.Put(put, target, want, dkimRecordTTL)
+		cancel()
+		if err != nil {
+			return err // the next pass looks at what arrived
+		}
+		if held, err = k.published(ctx, target); err != nil {
+			return err
+		}
+	}
+	if len(held) != 1 || held[0] != want {
+		return errForeignRecord
+	}
+	res, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_keys SET published_at = ? WHERE binding_id = ? AND selector = ? AND sealed = ?`, k.Now().Unix(), l.ID, key.selector, key.sealed)
+	return oneRow(res, err)
+}
+
+func (k DomainKeeper) published(ctx context.Context, target string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, publishTimeout)
+	defer cancel()
+	return k.Publisher.Get(ctx, target)
+}
+
+// observe asks the public DNS for the customer's name of one slot, once: the answer shows the
+// CNAME and what is at its end.
+func (k DomainKeeper) observe(ctx context.Context, l domainLabel, key domainKey, private mailmsg.DKIMKey) error {
+	a := k.DNS.TXT(ctx, key.selector+"._domainkey."+l.Domain)
+	delegation, record := judgeDelegation(a, l.target(key.selector)), checkNone
+	switch {
+	case delegation == checkTemporary:
+		record = checkTemporary
+	case delegation == checkOK && key.state == mailmsg.DKIMRemovable:
+		record = checkStandby
+		if a.Result == dnscheck.Found {
+			record = checkWrong
+		}
+	case delegation == checkOK:
+		record = judgeRecord(a, private)
+	}
+	return k.save(ctx, l, key, delegation, record, a)
+}
+
+func judgeDelegation(a dnscheck.Answer, target string) string {
+	switch {
+	case a.Result == dnscheck.Temporary:
+		return checkTemporary
+	case a.Result == dnscheck.Bogus:
+		return checkInvalid
+	case len(a.Aliases) == 1 && a.Aliases[0] == target: // and no further alias
+		return checkOK
+	case len(a.Aliases) == 0 && a.Result == dnscheck.Absent:
+		return checkMissing
+	}
+	return checkWrong
+}
+
+// judgeRecord accepts only the record KyPost published, byte for byte: another tag, such as
+// t=y, or a second record is refused.
+func judgeRecord(a dnscheck.Answer, private mailmsg.DKIMKey) string {
+	want, err := private.PublicRecord()
+	switch {
+	case err != nil:
+		return checkInvalid
+	case a.Result == dnscheck.Absent:
+		return checkMissing
+	case len(a.TXT) > 1:
+		return checkConflict
+	case a.TXT[0] != want:
+		return checkWrong
+	case !private.Verifies(a.TXT[0]):
+		return checkInvalid
+	}
+	return checkOK
+}
+
+// save stores what a check found. A key is ready once every cache that may hold an older
+// answer has let it go, counted from the first time it was seen right. A definitive failure
+// starts that again; a temporary one changes only what is shown.
+func (k DomainKeeper) save(ctx context.Context, l domainLabel, key domainKey, delegation, record string, a dnscheck.Answer) error {
+	now := k.Now().Unix()
+	seconds := int64(min(a.TTL, longestCache) / time.Second)
+	switch {
+	case a.Result == dnscheck.Temporary:
+	case delegation == checkOK && record == checkOK && key.published == 0: // the next pass confirms the record first
+	case delegation == checkOK && record == checkOK:
+		key.okAt = now
+		if key.seen == 0 {
+			key.seen = now
+			if key.cache == 0 { // never seen wrong, so nothing said how long that is kept
+				key.cache = int64(unknownCache / time.Second)
+			}
+		} else if now >= key.ready {
+			break
+		}
+		key.cache = max(key.cache, seconds, int64(dkimRecordTTL/time.Second))
+		key.ready = key.seen + key.cache
+	default:
+		if seconds == 0 {
+			seconds = int64(unknownCache / time.Second)
+			if a.Result == dnscheck.Bogus {
+				seconds = int64(failedCacheTime / time.Second)
+			}
+		}
+		if key.seen != 0 && now >= key.ready {
+			key.cache = 0 // only this answer is kept anywhere now
+		}
+		key.cache = max(key.cache, seconds)
+		key.okAt, key.seen, key.ready = 0, 0, 0
+	}
+	res, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_keys SET delegation = ?, key_check = ?, checked_at = ?, ok_at = ?, seen_at = ?, cache_seconds = ?, ready_at = ?
+ WHERE binding_id = ? AND selector = ? AND generation = ? AND state = ? AND sealed = ?`,
+		delegation, record, now, key.okAt, key.seen, key.cache, key.ready, l.ID, key.selector, key.generation, key.state, key.sealed)
+	return oneRow(res, err)
+}
+
+// clear removes a binding's records from DNS and returns nil only when none is left and no
+// write begun earlier can still arrive.
+func (k DomainKeeper) clear(ctx context.Context, l domainLabel) error {
+	if l.putAt == 0 {
+		return nil // no write ever began
+	}
+	if k.Publisher == nil {
+		return errNoPublisher
+	}
+	if l.suffix != k.Suffix {
+		return errSuffix
+	}
+	settled := k.Now().Unix() >= l.putAt+int64(publishSettled/time.Second)
+	for _, selector := range domainSelectors {
+		target := l.target(selector)
+		del, cancel := context.WithTimeout(ctx, publishTimeout)
+		err := k.Publisher.Delete(del, target)
+		cancel()
+		if err != nil {
+			return err
+		}
+		if left, err := k.published(ctx, target); err != nil {
+			return err
+		} else if len(left) != 0 {
+			return errors.New("the record is still there after its deletion")
+		}
+	}
+	if !settled {
+		return errStillPublishing
+	}
+	return nil
+}
+
+// forget destroys the keys of a removed binding whose records are gone. Its label stays, so
+// it is never used again.
+func (k DomainKeeper) forget(ctx context.Context, l domainLabel) error {
+	tx, err := k.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `UPDATE mail_domain_labels SET cleared_at = ? WHERE binding_id = ? AND put_at = ?
+ AND EXISTS(SELECT 1 FROM mail_domains d WHERE d.id = ? AND d.state = 'removed')`, k.Now().Unix(), l.ID, l.putAt, l.ID)
+	if err := oneRow(res, err); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM mail_domain_keys WHERE binding_id = ?`, l.ID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// PurgeOrg removes the DNS records of an organisation that is erased, then its keys and
+// labels. An error leaves both, and the purge comes back.
+func (k DomainKeeper) PurgeOrg(ctx context.Context, org string) error {
+	// Not through mail_domains: the deletion of the organisation dropped its bindings.
+	rows, err := k.scan(ctx, `SELECT binding_id, org_id, '', 0, '', '', '', label, suffix, held, told, put_at FROM mail_domain_labels WHERE org_id = ?`, org)
+	if err != nil {
+		return err
+	}
+	if err := k.each(rows, func(l domainLabel) error {
+		if err := k.clear(ctx, l); err != nil {
+			return bindingError(l.ID, "removal of its DNS records", err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	tx, err := k.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM mail_domain_keys WHERE org_id = ?`, org); err != nil {
+		return err
+	}
+	for _, l := range rows {
+		res, err := tx.ExecContext(ctx, `DELETE FROM mail_domain_labels WHERE binding_id = ? AND put_at = ?`, l.ID, l.putAt)
+		if err := oneRow(res, err); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// MailDomainKeyRows counts what PurgeOrg deletes (the purge's final check).
+func MailDomainKeyRows(ctx context.Context, db *sql.DB, org string) (n int, err error) {
+	err = db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM mail_domain_labels WHERE org_id = ?) + (SELECT count(*) FROM mail_domain_keys WHERE org_id = ?)`, org, org).Scan(&n)
+	return n, err
+}
+
+// SealedDomainKeys counts the keys that DomainKeyFile opens: a backup needs it with them.
+func SealedDomainKeys(ctx context.Context, db *sql.DB) (n int, err error) {
+	err = db.QueryRowContext(ctx, `SELECT count(*) FROM mail_domain_keys WHERE sealed <> ''`).Scan(&n)
+	return n, err
+}

@@ -78,6 +78,10 @@ func forgetRestored(ctx context.Context, db *sql.DB, pg bool) error {
 		{`DELETE FROM send_domains`, nil},
 		{`DELETE FROM mail_domains`, nil},
 		{`DELETE FROM mail_domain_poll`, nil},
+		// DNS may hold a newer key than the backup, or none: nothing signs or is written until
+		// the two are compared. The time says that a record may still be on its way.
+		{`UPDATE mail_domain_labels SET held = CASE held WHEN '' THEN 'restored' ELSE held END, told = 0, cleared_at = 0, checked_at = 0, proof_ok_at = 0, proof_missed_at = 0, put_at = ?`, []any{now.Unix()}},
+		{`UPDATE mail_domain_keys SET ok_at = 0, seen_at = 0, ready_at = 0`, nil},
 		{`DELETE FROM org_purges WHERE done_at IS NOT NULL`, nil},
 		{`DELETE FROM restore_reads`, nil},
 		{`DELETE FROM import_leases`, nil},

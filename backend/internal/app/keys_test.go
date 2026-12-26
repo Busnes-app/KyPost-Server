@@ -21,6 +21,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
 	"github.com/Busnes-app/kypost-server/backend/internal/replica"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
 )
@@ -211,5 +212,21 @@ func TestReplicaFingerprintTakesTheScopeKeyOncePresent(t *testing.T) {
 	_, err := replica.Fingerprint(totp, func(string) string { return "" }, map[string]string{dbbackend.ScopeKeyFile: shared})
 	if err == nil || !strings.Contains(err.Error(), dbbackend.ScopeKeyFile) {
 		t.Fatalf("a shared-layout replica without rls-scope.key: %v", err)
+	}
+}
+
+// Replicas with different keys for customers' DKIM keys would alarm about each other's: the key
+// joins the fingerprint with the switch, and a replica without it is refused by name.
+func TestReplicaFingerprintTakesTheDomainKey(t *testing.T) {
+	secretDir := t.TempDir()
+	if _, ok := replicaSignerFiles(secretDir, false)[tenancy.DomainKeyFile]; ok {
+		t.Fatal("required with the switch off")
+	}
+	t.Setenv("KYPOST_TENANCY", config.TenancyMulti)
+	t.Setenv("KYPOST_STAFF_ORG_ID", "6f1c2b9e-3d4a-4f5b-8c7d-0e1f2a3b4c5d")
+	t.Setenv("KY_CELLS", "test-1")
+	t.Setenv(config.CustomDomainsEnv, "true")
+	if got := replicaSignerFiles(secretDir, false)[tenancy.DomainKeyFile]; got != filepath.Join(secretDir, tenancy.DomainKeyFile) {
+		t.Fatalf("reads %q", got)
 	}
 }

@@ -561,3 +561,45 @@ func TestPurgeMailDomains(t *testing.T) {
 		t.Fatalf("left %d of the purged org and %d of the other, want 0 and 1", a, b)
 	}
 }
+
+// A purge waits for the DNS records of the org's domains: a label whose record may be out there
+// keeps it unfinished, one never published goes, and another org's stays.
+func TestPurgeMailDomainKeys(t *testing.T) {
+	px := newPurgeFixture(t)
+	setOrg(t, px.db, orgA, "deleted", false, `{}`)
+	for i, org := range []string{orgA, orgB} {
+		id := fmt.Sprint(i)
+		if _, err := px.db.Exec(`INSERT INTO mail_domain_labels(binding_id, org_id, label, suffix, created_at, told, held, put_at, cleared_at, checked_at, proof_ok_at, proof_missed_at, report_seq) VALUES(?, ?, ?, '', 1, 1, '', 1, 0, 0, 0, 0, 0)`, id, org, id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := px.db.Exec(`INSERT INTO mail_domain_keys(binding_id, selector, org_id, generation, state, sealed, published_at, delegation, key_check, checked_at, ok_at, seen_at, cache_seconds, ready_at, created_at, activated_at, keep_until, idle_from, request_id) VALUES(?, 'k1', ?, 1, 'active', 'x', 1, '', '', 0, 0, 0, 0, 0, 1, 1, 0, 0, '')`, id, org); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := func(org string) int {
+		t.Helper()
+		left, err := px.srv.purgeLeft(t.Context(), tenancy.PurgeSnapshot{}, nil, func(string) bool { return false }, tenancy.PurgeScope{Org: org})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return left["mail_domain_keys"]
+	}
+	if n := rows(orgA); n != 2 {
+		t.Fatalf("the final check counts %d, want 2", n)
+	}
+	if err := px.srv.runPurges(t.Context(), time.Now()); err == nil || rows(orgA) != 2 {
+		t.Fatalf("finished with a record in DNS: %v", err)
+	}
+	if live, err := tenancy.LivePurges(t.Context(), px.db); err != nil || len(live) != 1 {
+		t.Fatalf("the purge is not live: %v %v", live, err)
+	}
+	if _, err := px.db.Exec(`UPDATE mail_domain_labels SET put_at = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if err := px.srv.runPurges(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if a, b := rows(orgA), rows(orgB); a != 0 || b != 2 {
+		t.Fatalf("left %d of the purged org and %d of the other, want 0 and 2", a, b)
+	}
+}

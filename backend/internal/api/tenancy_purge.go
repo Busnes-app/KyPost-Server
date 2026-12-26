@@ -308,6 +308,10 @@ func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope) error 
 		if err := tenancy.PurgeMailDomains(ctx, s.tenancy, scope.Org); err != nil {
 			return err
 		}
+		// Last: it waits for DNS, and nothing else of the org may wait with it.
+		if err := s.domainKeeper().PurgeOrg(ctx, scope.Org); err != nil {
+			return err
+		}
 	}
 	gone, err := s.tombstoned(ctx, key)
 	if err != nil {
@@ -650,7 +654,7 @@ func (s *Server) purgeRoot(ctx context.Context, scope tenancy.PurgeScope, snap t
 
 // purgeChecks names the final check's parts; tenancy.PurgeCoverage maps every org-owned and
 // derived store of the classification to one of them.
-var purgeChecks = []string{"users.json", "user_orgs", "root-state", "directories", "schemas", "pickup", "ingress", "ledger", "documents", "doc_keys", "mail_domains", "objects", "shared_reads"}
+var purgeChecks = []string{"users.json", "user_orgs", "root-state", "directories", "schemas", "pickup", "ingress", "ledger", "documents", "doc_keys", "mail_domains", "mail_domain_keys", "objects", "shared_reads"}
 
 // objectPrefixes selects the whole org or only the snapshot's mailboxes in each served cell.
 func (s *Server) objectPrefixes(scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot) []string {
@@ -710,6 +714,8 @@ func (s *Server) purgeLeft(ctx context.Context, snap tenancy.PurgeSnapshot, addr
 			note("doc_keys", n, err)
 			n, err = tenancy.MailDomainRows(ctx, s.tenancy, scope.Org)
 			note("mail_domains", n, err)
+			n, err = tenancy.MailDomainKeyRows(ctx, s.tenancy, scope.Org)
+			note("mail_domain_keys", n, err)
 		} else {
 			n, err := s.readsLeft(ctx, scope.Org, snap.Users)
 			note("shared_reads", n, err)

@@ -191,3 +191,28 @@ func TestTombstonesNeedTheirKeyInTheCapsule(t *testing.T) {
 		t.Fatal("sealed tombstones without their key:", err)
 	}
 }
+
+// A capsule of customers' DKIM keys without the key that opens them could never sign again.
+func TestDomainKeysNeedTheirKeyInTheCapsule(t *testing.T) {
+	s, _ := nativeService(t)
+	seedTenancy(t, s)
+	pinTestKey(t, s)
+	db, err := tenancy.Open(s.dirs.State, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO mail_domain_keys(binding_id, selector, org_id, generation, state, sealed, published_at, delegation, key_check, checked_at, ok_at, seen_at, cache_seconds, ready_at, created_at, activated_at, keep_until, idle_from, request_id)
+ VALUES('b1', 'k1', '` + keptOrg + `', 1, 'active', 'sealed', 0, '', '', 0, 0, 0, 0, 0, 1, 1, 0, 0, '')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Run(context.Background()); err == nil || !strings.Contains(err.Error(), tenancy.DomainKeyFile) {
+		t.Fatal("sealed customers' DKIM keys without their key:", err)
+	}
+	if err := os.WriteFile(filepath.Join(s.dirs.Secret, tenancy.DomainKeyFile), []byte(strings.Repeat("A", 43)+"=\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Run(context.Background()); err != nil {
+		t.Fatal("refused with the key:", err)
+	}
+}

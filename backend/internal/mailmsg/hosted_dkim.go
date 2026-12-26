@@ -1,0 +1,101 @@
+package mailmsg
+
+import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
+)
+
+// HostedDKIMOwner is whose key a hosted customer domain's DKIM key is. It is sealed with the
+// key and compared when the key is opened, so a row moved to another organisation, binding,
+// domain or slot, or put back from an earlier generation, does not open.
+type HostedDKIMOwner struct {
+	Issuer     string `json:"issuer"`
+	Cell       string `json:"cell"`
+	Org        string `json:"org_id"`
+	Binding    string `json:"binding_id"`
+	Domain     string `json:"domain"` // A-label form
+	Label      string `json:"label"`
+	Suffix     string `json:"suffix"`
+	Selector   string `json:"selector"`
+	Generation int64  `json:"generation"`
+	State      string `json:"state"`
+}
+
+type hostedDKIMRecord struct {
+	Version int             `json:"version"`
+	Owner   HostedDKIMOwner `json:"owner"`
+	Key     DKIMKey         `json:"key"`
+}
+
+const (
+	hostedDKIMVersion = 1
+	hostedDKIMContext = "kypost/hosted-dkim/v1"
+)
+
+// ErrHostedDKIM is a hosted key that is missing, damaged or not its row's. Nothing replaces
+// it on its own: a new key would sign what no published record verifies.
+var ErrHostedDKIM = errors.New("hosted DKIM key unusable")
+
+// newDKIMPrivate makes an RSA-2048 key in PKCS #8 DER.
+func newDKIMPrivate() ([]byte, error) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, err
+	}
+	return x509.MarshalPKCS8PrivateKey(key)
+}
+
+// NewHostedDKIM makes o's key and returns it with its sealed form.
+func NewHostedDKIM(o HostedDKIMOwner, wrap []byte, now time.Time) (DKIMKey, string, error) {
+	der, err := newDKIMPrivate()
+	if err != nil {
+		return DKIMKey{}, "", err
+	}
+	k := DKIMKey{Domain: o.Domain, Selector: o.Selector, State: o.State, Private: der, CreatedAt: at(now)}
+	if o.State == DKIMActive {
+		k.ActivatedAt = k.CreatedAt
+	}
+	raw, err := json.Marshal(hostedDKIMRecord{Version: hostedDKIMVersion, Owner: o, Key: k})
+	if err != nil {
+		return DKIMKey{}, "", err
+	}
+	env, err := cryptutil.SealAssociated(raw, wrap, []byte(hostedDKIMContext))
+	if err != nil {
+		return DKIMKey{}, "", err
+	}
+	sealed, err := json.Marshal(env)
+	return k, string(sealed), err
+}
+
+// OpenHostedDKIM opens a sealed key only if it is exactly o's.
+func OpenHostedDKIM(sealed string, o HostedDKIMOwner, wrap []byte) (DKIMKey, error) {
+	env, ok := cryptutil.ParseEnvelope([]byte(sealed))
+	if !ok {
+		return DKIMKey{}, ErrHostedDKIM
+	}
+	raw, err := cryptutil.OpenAssociated(env, wrap, []byte(hostedDKIMContext))
+	if err != nil {
+		return DKIMKey{}, ErrHostedDKIM
+	}
+	var r hostedDKIMRecord
+	if json.Unmarshal(raw, &r) != nil || r.Version != hostedDKIMVersion || r.Owner != o ||
+		r.Key.Domain != o.Domain || r.Key.Selector != o.Selector || r.Key.State != o.State {
+		return DKIMKey{}, ErrHostedDKIM
+	}
+	if _, err := r.Key.signer(); err != nil {
+		return DKIMKey{}, ErrHostedDKIM
+	}
+	return r.Key, nil
+}
+
+// PublicRecord is the TXT value receivers fetch for k.
+func (k DKIMKey) PublicRecord() (string, error) { return k.publicRecord() }
+
+// Verifies reports whether a message k signs here verifies against record. Nothing is sent.
+func (k DKIMKey) Verifies(record string) bool { return dkimSelfTest(k, record) }
