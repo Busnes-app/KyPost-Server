@@ -182,8 +182,10 @@ From the organizer, To the one guest, a fixed text built from the object, and th
 `Invitation: …`, `Changed: …`, `Cancelled: …`, or for an answer `Accepted: …`, `Maybe: …`,
 `Declined: …`. Whether a `REQUEST` is an invitation or a change, the browser says in `record` (2). Times
 stand in the text as they are written in the object, with the name of their zone, and nothing is
-converted; only a rule's `UNTIL`, which is in UTC, is shown as the day on the event's own clock. The
-Message-ID is an ordinary one, made by KyPost and not from `message_id`. The
+converted; only a rule's `UNTIL`, which is in UTC, is shown as the day on the event's own clock. At most
+ten different dates are listed. When there are more, each kind (not on, also on, is now) keeps at least
+its first one, and the longest list is cut. Calendar sends the most recently cancelled and the most
+recently changed date first. The Message-ID is an ordinary one, made by KyPost and not from `message_id`. The
 page's preview and the mail share one set of examples. The outbound check reads the finished mail.
 
 When the queue ends a waiting mail, KyPost puts **no notice** into the sender's inbox; the state of
