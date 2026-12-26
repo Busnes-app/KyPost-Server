@@ -114,7 +114,7 @@ test('only a mail with its own colours is shown on white paper', async ({ page }
   await expect(text).toHaveCSS('color', 'rgb(242, 244, 247)');
   await close(page);
 
-  await open(page, 'Garden News');
+  await open(page, 'Stock Desk');
   expect(await backdrop(page)).toBe('rgb(255, 255, 255)');
 });
 
