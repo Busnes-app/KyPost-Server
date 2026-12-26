@@ -65,7 +65,7 @@ func TestNoticeAboutSentMailIsNotSorted(t *testing.T) {
 				if err := store.QueueOutbound(ctx, master, id, job); err != nil {
 					t.Fatal(err)
 				}
-				if err := store.ReturnOutbound(ctx, master, id, []int{0}, func(mailbox.OutboundJob, []int, bool, bool) []byte { return raw }); err != nil {
+				if err := store.ReturnOutbound(ctx, master, id, []int{0}, time.Now(), func(mailbox.OutboundJob, mailbox.Returned) []byte { return raw }); err != nil {
 					t.Fatal(err)
 				}
 				run := func() {

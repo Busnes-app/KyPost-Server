@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -43,7 +44,7 @@ func TestNoticeAboutSentMailShowsInTheFirstTab(t *testing.T) {
 			Deliveries: []mailbox.OutboundDelivery{{Recipients: []string{"bob@example.test"}, Raw: raw}}, Sent: sent}); err != nil {
 			t.Fatal(err)
 		}
-		if err := store.ReturnOutbound(ctx, master, id, []int{0}, func(mailbox.OutboundJob, []int, bool, bool) []byte { return raw }); err != nil {
+		if err := store.ReturnOutbound(ctx, master, id, []int{0}, time.Now(), func(mailbox.OutboundJob, mailbox.Returned) []byte { return raw }); err != nil {
 			t.Fatal(err)
 		}
 	}

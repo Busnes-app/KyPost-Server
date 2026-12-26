@@ -720,7 +720,7 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 		if !job.Independent && sequence > 0 && (len(statuses) == 0 || statuses[0].State != "accepted") {
 			return mailbox.ErrOutbound
 		}
-		if u.Paused || u.OrgID != "" && (s.Orgs == nil || s.Orgs.Serve(ctx, u.OrgID) != nil || s.Sealed == nil) {
+		if s.held(ctx, u) || u.OrgID != "" && s.Sealed == nil {
 			return ErrNativeOutboundHeld
 		}
 		if sequence < 0 || sequence >= len(job.Deliveries) {
@@ -1009,6 +1009,11 @@ func (s NativeOutbound) Status(ctx context.Context, mailboxID, id string) ([]mai
 	defer box.Close()
 	// A filed Sent copy is sent > 0 for whole and compacted jobs alike.
 	_, statuses, sent, err := box.ReadOutbound(ctx, key, id)
+	for i := range statuses {
+		if statuses[i].State != "retryable" { // of any other it isn't an attempt to come
+			statuses[i].NextAttempt = 0
+		}
+	}
 	return statuses, sent > 0, err
 }
 

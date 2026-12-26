@@ -743,7 +743,9 @@ Replaying an already-applied directory revision is insufficient to repair
 restored user access. An older database also rewinds message IDs while retaining
 its namespace: the separate wire-reference generation rejects stale client
 references without changing cryptographic bindings. Outbox recovery preserves interrupted/uncertain claims and quarantines restored
-queued/retryable deliveries; a hold release never requeues them. See [outbox qualification](NATIVE_OUTBOX.md).
+queued/retryable deliveries; a hold release never requeues them. Within about an hour after the release
+they [come back to their senders](NATIVE_OUTBOX.md#messages-that-nobody-confirms), who read that a message
+may have arrived all the same. See [outbox qualification](NATIVE_OUTBOX.md).
 
 Private staging establishes the process-crash publication boundary, not whole-tree
 power-loss durability: extraction does not fsync every restored file/directory.
