@@ -29,16 +29,10 @@ func ListOrgs(ctx context.Context, dir suitedir.Client, since int64) ([]ListedOr
 	if since < 0 {
 		return nil, since, errors.New("tenancy: negative org cursor")
 	}
-	base, err := url.Parse(strings.TrimRight(dir.Issuer, "/"))
-	if err != nil || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" ||
-		base.Scheme != "https" && (base.Scheme != "http" || !loopbackHost(base.Hostname())) {
-		return nil, since, suitedir.ErrInsecureIssuer
+	client, err := newSuiteFeed(dir)
+	if err != nil {
+		return nil, since, err
 	}
-	client := http.Client{Timeout: 10 * time.Second}
-	if dir.HTTP != nil {
-		client = *dir.HTTP
-	}
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("redirects are refused") }
 	q := url.Values{"since": {strconv.FormatInt(since, 10)}, "limit": {"500"}}
 	orgs, last := []ListedOrg{}, since
 	for page := 0; ; page++ {
@@ -48,33 +42,13 @@ func ListOrgs(ctx context.Context, dir suitedir.Client, since int64) ([]ListedOr
 			}
 			return orgs, last - 1, nil
 		}
-		u := base.JoinPath("api", "suite", "orgs")
-		u.RawQuery = q.Encode()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-		if err != nil {
-			return nil, since, err
-		}
-		req.SetBasicAuth(dir.ClientID, dir.ClientSecret)
-		req.Header.Set("Accept", "application/json")
-		resp, err := client.Do(req)
-		if err != nil {
-			var uerr *url.Error
-			if errors.As(err, &uerr) {
-				err = uerr.Err
-			}
-			return nil, since, fmt.Errorf("tenancy: org feed: %w", err)
-		}
-		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
-		_ = resp.Body.Close()
-		if resp.StatusCode == http.StatusUnauthorized {
-			return nil, since, suitedir.ErrUnauthorized
-		}
-		if readErr != nil || resp.StatusCode != http.StatusOK || len(raw) > 4<<20 {
-			return nil, since, errors.New("tenancy: org feed unavailable or oversized")
-		}
 		var body struct {
 			Orgs []ListedOrg `json:"orgs"`
 			Next string      `json:"next"`
+		}
+		raw, err := client.get(ctx, "org feed", q, "api", "suite", "orgs")
+		if err != nil {
+			return nil, since, err
 		}
 		if json.Unmarshal(raw, &body) != nil || body.Orgs == nil {
 			return nil, since, errors.New("tenancy: malformed org feed")
@@ -83,10 +57,8 @@ func ListOrgs(ctx context.Context, dir suitedir.Client, since int64) ([]ListedOr
 			if ValidOrg(o.Org) != nil || len(o.Quotas) == 0 || o.Revision < last || o.Revision <= since {
 				return nil, since, errors.New("tenancy: malformed org entry")
 			}
-			if o.HomeRegion != "" {
-				if cells, err := config.Cells(o.HomeRegion); err != nil || len(cells) != 1 || cells[0] != o.HomeRegion {
-					return nil, since, errors.New("tenancy: malformed org cell")
-				}
+			if o.HomeRegion != "" && !validCell(o.HomeRegion) {
+				return nil, since, errors.New("tenancy: malformed org cell")
 			}
 			last = o.Revision
 		}
@@ -99,4 +71,60 @@ func ListOrgs(ctx context.Context, dir suitedir.Client, since int64) ([]ListedOr
 		}
 		q = url.Values{"cursor": {body.Next}, "limit": {"500"}}
 	}
+}
+
+// suiteFeed reads a KyIdentity feed as this confidential client.
+type suiteFeed struct {
+	dir  suitedir.Client
+	base *url.URL
+	http http.Client
+}
+
+func newSuiteFeed(dir suitedir.Client) (suiteFeed, error) {
+	base, err := url.Parse(strings.TrimRight(dir.Issuer, "/"))
+	if err != nil || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" ||
+		base.Scheme != "https" && (base.Scheme != "http" || !loopbackHost(base.Hostname())) {
+		return suiteFeed{}, suitedir.ErrInsecureIssuer
+	}
+	client := http.Client{Timeout: 10 * time.Second}
+	if dir.HTTP != nil {
+		client = *dir.HTTP
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("redirects are refused") }
+	return suiteFeed{dir: dir, base: base, http: client}, nil
+}
+
+// get returns one page, at most 4 MiB. Its errors name the feed, never a URL.
+func (f suiteFeed) get(ctx context.Context, feed string, q url.Values, path ...string) ([]byte, error) {
+	u := f.base.JoinPath(path...)
+	u.RawQuery = q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.SetBasicAuth(f.dir.ClientID, f.dir.ClientSecret)
+	req.Header.Set("Accept", "application/json")
+	resp, err := f.http.Do(req)
+	if err != nil {
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			err = uerr.Err
+		}
+		return nil, fmt.Errorf("tenancy: %s: %w", feed, err)
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, suitedir.ErrUnauthorized
+	}
+	if readErr != nil || resp.StatusCode != http.StatusOK || len(raw) > 4<<20 {
+		return nil, fmt.Errorf("tenancy: %s unavailable or oversized", feed)
+	}
+	return raw, nil
+}
+
+// validCell reports whether cell is one home region slug.
+func validCell(cell string) bool {
+	cells, err := config.Cells(cell)
+	return err == nil && len(cells) == 1 && cells[0] == cell
 }

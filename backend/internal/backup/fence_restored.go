@@ -62,7 +62,7 @@ var restoredTables = map[string]struct{ fenced, kept []string }{
 			"meta", "recovery_barriers", "recovery_floors", "release_floors", "routes_pending", "sign_ons"},
 	},
 	tenancy.Kind: {
-		fenced: []string{"foreign_orgs", "import_leases", "mailbox_members", "mailbox_report_grants", "org_poll", "org_purges", "org_storage", "orgs",
+		fenced: []string{"foreign_orgs", "import_leases", "mail_domain_poll", "mail_domains", "mailbox_members", "mailbox_report_grants", "org_poll", "org_purges", "org_storage", "orgs",
 			"receiving_gateways", "restore_reads", "send_domains"},
 		kept: []string{"address_tombstones", "key_lookups", "masked_creations", "org_purge_members", "purged_mailboxes", "retired_bindings", "sender_blocks", "sender_evidence",
 			"shared_junk_moves", "subject_orgs", "user_orgs"},
@@ -594,6 +594,7 @@ var restoredProbes = map[string][]struct {
 		{"receiving gateways", "s", `SELECT count(*) FROM receiving_gateways g, (SELECT ?::bigint AS at) q
  WHERE revoked_at IS NULL AND retired_at IS NULL AND created_at < q.at AND expires_at > q.at`},
 		{"send domain lists", "s", `SELECT count(*) FROM send_domains WHERE polled_at < ?`},
+		{"customer mail domains", "s", `SELECT count(*) FROM mail_domain_poll WHERE polled_at < ?`},
 	},
 	volumes.Kind: {
 		{"stored passwords for other servers", "ms", `SELECT count(*) FROM documents WHERE (` + restoredCredentials + `) AND updated_at < ?`},

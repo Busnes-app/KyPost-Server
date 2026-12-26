@@ -162,3 +162,28 @@ func TestCells(t *testing.T) {
 		t.Fatalf("single with KY_CELLS: %v", err)
 	}
 }
+
+func TestCustomDomainsEnabled(t *testing.T) {
+	for _, c := range []struct {
+		value, mode string
+		on, ok      bool
+	}{
+		{"", "", false, true},
+		{"false", "multi", false, true},
+		{"true", "multi", true, true},
+		{"true", "", false, false}, // a self-hosted install has no such feed
+		{"yes", "multi", false, false},
+	} {
+		t.Setenv("KYPOST_TENANCY", c.mode)
+		t.Setenv("KYPOST_STAFF_ORG_ID", "")
+		t.Setenv("KY_CELLS", "")
+		if c.mode == TenancyMulti {
+			t.Setenv("KYPOST_STAFF_ORG_ID", "6f1c2b9e-3d4a-4f5b-8c7d-0e1f2a3b4c5d")
+			t.Setenv("KY_CELLS", "test-1")
+		}
+		t.Setenv(CustomDomainsEnv, c.value)
+		if on, err := CustomDomainsEnabled(); on != c.on || (err == nil) != c.ok {
+			t.Errorf("%q in mode %q: %v %v", c.value, c.mode, on, err)
+		}
+	}
+}

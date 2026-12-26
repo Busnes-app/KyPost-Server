@@ -216,6 +216,9 @@ func Run(args []string) (err error) {
 	if tmode, _, _ := config.Tenancy(); tmode == config.TenancyMulti && !nativeMail {
 		return errors.New("KYPOST_TENANCY=multi requires KYPOST_NATIVE_MAIL=true")
 	}
+	if _, err := config.CustomDomainsEnabled(); err != nil {
+		return err
+	}
 	nativeReceiving, err := config.NativeReceivingEnabled()
 	if err != nil {
 		return err
@@ -735,6 +738,7 @@ func startBackgroundSweepers(ctx context.Context, srv *api.Server, d runDeps) (w
 			srv.StartCredentialCleanupSweeper,
 			srv.StartFeedbackSweeper,
 			srv.StartOrgPoller,
+			srv.StartMailDomainPoller,
 			func(ctx context.Context) {
 				cleanCoordination(ctx, d.store, func(err error) {
 					d.logger.Error("expired shared rows not cleaned", "error", err.Error())

@@ -235,6 +235,12 @@ func ApplyOrg(ctx context.Context, db *sql.DB, o suitedir.Org, now time.Time, pa
 	if _, err := db.ExecContext(ctx, `DELETE FROM foreign_orgs WHERE id = ?`, o.ID); err != nil {
 		return err
 	}
+	// A deleted org's domains end with it: KyIdentity stops listing them once it is erased.
+	if o.Status == "deleted" {
+		if _, err := db.ExecContext(ctx, `DELETE FROM mail_domains WHERE org_id = ?`, o.ID); err != nil {
+			return err
+		}
+	}
 	enabled := 0
 	if o.Enabled {
 		enabled = 1

@@ -87,6 +87,12 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    without interrupting previously active identities. The decision is not address ownership or
    sender proof (`backend/internal/tenancy/reserved_names.go`, [contract](RESERVED_NAMES.md)).
 3b. **Hosted payment authority → outside sending.** Only the authenticated, revision-bound org feed grants external sending (`backend/internal/tenancy/org_feed.go`, `external_send.go`). Client fields and editable quotas confer none. Shared admission atomically charges the outside ramp alongside account/org quotas (`backend/internal/sendadmit`, `backend/internal/state/send_ledger.go`); native enqueue/retry rechecks the grant (`backend/internal/sso/native_outbound.go`). `TestExternalSendAdmission`, `TestExternalPaymentClock` and the browser/device `hosted-payment` cases of `TestNativeOutboundAPIActualTLSAndPGP` test malformed/stale/forged authority, exact expiry and mixed-list refusal. Receiving does not consult payment.
+3c. **KyIdentity's domain feed → customer mail domains.** Only the authenticated feed says which
+   organization a customer's domain belongs to (`backend/internal/tenancy/mail_domains.go`); no
+   request or client field does. One malformed entry refuses the whole answer, a lower revision
+   changes nothing, the database allows one holder per domain, and an organization's deletion or
+   its move to another cell drops its domains here. `TestApplyMailDomains`,
+   `TestListMailDomainsRefusesTheWholeAnswer` and `TestDeletedOrgLosesItsDomains` test this.
 4. **KyPost → its volumes.** Secrets are encrypted with AES-256-GCM under master keys that live
    in `/kypost/private`, separate from the data they protect.
 4a. **Hosted KyPost → object storage.** `backend/internal/vol/object.go` validates cell and

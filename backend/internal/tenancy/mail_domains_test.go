@@ -1,0 +1,277 @@
+package tenancy
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/suitedir"
+)
+
+const oneCell = "eu"
+
+func bindID(n int) string { return fmt.Sprintf("00000000-0000-4000-8000-%012d", n) }
+
+func binding(n int, org, domain, state string, rev int64) MailDomain {
+	d := MailDomain{ID: bindID(n), Org: org, HomeRegion: oneCell, Domain: domain, State: state, Revision: rev}
+	switch state {
+	case DomainVerified:
+		d.ProofName, d.Proof = "_kcdx."+domain, "kcdx-v1=token"
+	case DomainLapsed:
+		d.LapsedAt = 1700000000
+	case DomainReleasing:
+		d.ReleaseAt = 1700000000
+	}
+	return d
+}
+
+func applyDomains(t *testing.T, g *Gate, at time.Time, listed ...MailDomain) {
+	t.Helper()
+	if err := ApplyMailDomains(context.Background(), g.DB, []string{oneCell}, listed, at); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// domainStates is every cached binding as "<number> <state> <revision>".
+func domainStates(t *testing.T, g *Gate) []string {
+	t.Helper()
+	rows, err := g.DB.Query(`SELECT id, state, revision FROM mail_domains ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var id, state string
+		var rev int64
+		if err := rows.Scan(&id, &state, &rev); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, fmt.Sprintf("%s %s %d", strings.TrimLeft(id[24:], "0"), state, rev))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func wantDomains(t *testing.T, g *Gate, what string, want ...string) {
+	t.Helper()
+	if got := domainStates(t, g); !slices.Equal(got, want) {
+		t.Errorf("%s: %q, want %q", what, got, want)
+	}
+}
+
+func polledAt(t *testing.T, g *Gate) (at int64) {
+	t.Helper()
+	if err := g.DB.QueryRow(`SELECT polled_at FROM mail_domain_poll`).Scan(&at); err != nil {
+		t.Fatal(err)
+	}
+	return at
+}
+
+func TestApplyMailDomains(t *testing.T) {
+	now := time.Now()
+	t.Run("a binding moves through its states", func(t *testing.T) {
+		g := openCache(t)
+		for i, state := range []string{DomainPending, DomainVerified, DomainLapsed, DomainVerified, DomainReleasing, DomainRemoved} {
+			applyDomains(t, g, now, binding(1, orgOne, "acme.example", state, int64(i+1)))
+			wantDomains(t, g, state, fmt.Sprintf("1 %s %d", state, i+1))
+		}
+	})
+	t.Run("a stale revision changes nothing, and an equal one can renew the proof", func(t *testing.T) {
+		g := openCache(t)
+		applyDomains(t, g, now, binding(1, orgOne, "acme.example", DomainRemoved, 9))
+		applyDomains(t, g, now, binding(1, orgOne, "acme.example", DomainVerified, 8))
+		wantDomains(t, g, "stale", "1 removed 9")
+		// Nor does it take the domain from the binding that holds it now.
+		applyDomains(t, g, now, binding(3, orgTwo, "acme.example", DomainVerified, 5), binding(1, orgOne, "acme.example", DomainVerified, 8))
+		wantDomains(t, g, "stale holder", "1 removed 9", "3 verified 5")
+		d := binding(2, orgOne, "other.example", DomainVerified, 10)
+		applyDomains(t, g, now, d)
+		d.Proof = "kcdx-v1=renewed"
+		applyDomains(t, g, now, d)
+		var proof string
+		if err := g.DB.QueryRow(`SELECT proof FROM mail_domains WHERE id = ?`, d.ID).Scan(&proof); err != nil || proof != d.Proof {
+			t.Errorf("proof %q, %v", proof, err)
+		}
+	})
+	t.Run("a binding the read lacks stays, a pending one goes", func(t *testing.T) {
+		g := openCache(t)
+		applyDomains(t, g, now, binding(1, orgOne, "acme.example", DomainVerified, 1), binding(2, orgOne, "new.example", DomainPending, 2),
+			binding(3, orgOne, "old.example", DomainRemoved, 3))
+		applyDomains(t, g, now)
+		wantDomains(t, g, "empty answer", "1 verified 1", "3 removed 3")
+	})
+	t.Run("one holder per domain", func(t *testing.T) {
+		g := openCache(t)
+		applyDomains(t, g, now, binding(2, orgOne, "acme.example", DomainVerified, 1))
+		// The new holder sorts before the old one, so writing in ID order would hit the index.
+		applyDomains(t, g, now, binding(2, orgOne, "acme.example", DomainRemoved, 2), binding(1, orgTwo, "acme.example", DomainVerified, 3))
+		wantDomains(t, g, "handed over", "1 verified 3", "2 removed 2")
+		// The former holder's end was missed: the newer binding still wins, whichever comes first.
+		applyDomains(t, g, now, binding(3, orgOne, "acme.example", DomainVerified, 4))
+		wantDomains(t, g, "end missed", "1 removed 3", "2 removed 2", "3 verified 4")
+		var proof string
+		if err := g.DB.QueryRow(`SELECT proof_name || proof FROM mail_domains WHERE id = ?`, bindID(1)).Scan(&proof); err != nil || proof != "" {
+			t.Errorf("the loser kept its proof %q, %v", proof, err)
+		}
+		// A claim on a held domain is no holder.
+		applyDomains(t, g, now, binding(4, orgTwo, "acme.example", DomainPending, 5))
+		wantDomains(t, g, "claimed", "1 removed 3", "2 removed 2", "3 verified 4", "4 pending 5")
+	})
+	t.Run("another cell's org has none here", func(t *testing.T) {
+		g := openCache(t)
+		applyDomains(t, g, now, binding(1, orgOne, "acme.example", DomainVerified, 1), binding(2, orgTwo, "two.example", DomainVerified, 2))
+		moved := binding(1, orgOne, "acme.example", DomainVerified, 3)
+		moved.HomeRegion = "ca"
+		applyDomains(t, g, now, moved)
+		wantDomains(t, g, "moved away", "2 verified 2")
+		if err := ApplyForeignOrg(context.Background(), g.DB, suitedir.Org{ID: orgTwo, Status: "active", Revision: 5, Enabled: true, Quotas: json.RawMessage(`{}`), HomeRegion: "ca"}); err != nil {
+			t.Fatal(err)
+		}
+		applyDomains(t, g, now, binding(2, orgTwo, "two.example", DomainVerified, 2))
+		wantDomains(t, g, "known as foreign")
+	})
+	t.Run("the poll stamp only moves on", func(t *testing.T) {
+		g := openCache(t)
+		applyDomains(t, g, now)
+		applyDomains(t, g, now.Add(-time.Minute))
+		if got := polledAt(t, g); got != now.Unix() {
+			t.Errorf("polled at %d, want %d", got, now.Unix())
+		}
+	})
+}
+
+// A deleted org's domains end in the same step as the org, and an answer that was under way
+// cannot bring them back. Every other status keeps them.
+func TestDeletedOrgLosesItsDomains(t *testing.T) {
+	g, now := openCache(t), time.Now()
+	acme, two := binding(1, orgOne, "acme.example", DomainVerified, 1), binding(2, orgTwo, "two.example", DomainVerified, 2)
+	applyDomains(t, g, now, acme, two)
+	for i, status := range []string{"active", "suspended", "deletion_scheduled"} {
+		if err := apply(t, g, status, int64(i+1), true, `{}`, now); err != nil {
+			t.Fatal(err)
+		}
+		applyDomains(t, g, now, acme, two)
+		wantDomains(t, g, status, "1 verified 1", "2 verified 2")
+	}
+	if err := apply(t, g, "deleted", 9, true, `{}`, now); err != nil {
+		t.Fatal(err)
+	}
+	wantDomains(t, g, "deleted", "2 verified 2")
+	applyDomains(t, g, now, acme, two)
+	wantDomains(t, g, "listed once more", "2 verified 2")
+}
+
+func TestForgetRestoredEmptiesMailDomains(t *testing.T) {
+	g := openCache(t)
+	applyDomains(t, g, time.Now(), binding(1, orgOne, "acme.example", DomainVerified, 1))
+	if err := ForgetRestored(context.Background(), g.DB); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := g.DB.QueryRow(`SELECT (SELECT count(*) FROM mail_domains) + (SELECT count(*) FROM mail_domain_poll)`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("%d rows left, %v", n, err)
+	}
+}
+
+func feedOf(t *testing.T, answer func(q map[string]string) (int, any)) suitedir.Client {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if id, secret, ok := r.BasicAuth(); !ok || id != "kypost" || secret != "suite-secret" || r.URL.Path != "/api/suite/v1/org-domains" {
+			http.Error(w, "no", http.StatusUnauthorized)
+			return
+		}
+		q := map[string]string{}
+		for k := range r.URL.Query() {
+			q[k] = r.URL.Query().Get(k)
+		}
+		code, body := answer(q)
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(body)
+	}))
+	t.Cleanup(srv.Close)
+	return suitedir.Client{Issuer: srv.URL, ClientID: "kypost", ClientSecret: "suite-secret"}
+}
+
+func TestListMailDomainsReadsEveryPage(t *testing.T) {
+	want := []MailDomain{}
+	for i := range 5 {
+		// Two entries share a revision: the page boundary between them is by ID.
+		want = append(want, binding(i+1, orgOne, fmt.Sprintf("d%d.example", i), DomainVerified, int64(i/2+1)))
+	}
+	dir := feedOf(t, func(q map[string]string) (int, any) {
+		from := 0
+		if c := q["cursor"]; c != "" {
+			from, _ = strconv.Atoi(c)
+		} else if q["since"] != "0" {
+			t.Errorf("first page asked with %v", q)
+		}
+		page, next := want[from:], ""
+		if len(page) > 2 {
+			page, next = page[:2], strconv.Itoa(from+2)
+		}
+		return http.StatusOK, map[string]any{"domains": page, "next": next}
+	})
+	got, err := ListMailDomains(context.Background(), dir)
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("%v %v", got, err)
+	}
+}
+
+func TestListMailDomainsRefusesTheWholeAnswer(t *testing.T) {
+	good := binding(1, orgOne, "acme.example", DomainVerified, 1)
+	with := func(change func(*MailDomain)) any {
+		d := binding(2, orgOne, "b.example", DomainVerified, 2)
+		change(&d)
+		return map[string]any{"domains": []MailDomain{good, d}}
+	}
+	for name, body := range map[string]any{
+		"no list":            map[string]any{},
+		"bad id":             with(func(d *MailDomain) { d.ID = "x" }),
+		"bad org":            with(func(d *MailDomain) { d.Org = "ACME" }),
+		"no cell":            with(func(d *MailDomain) { d.HomeRegion = "" }),
+		"upper case":         with(func(d *MailDomain) { d.Domain = "B.example"; d.ProofName = "_kcdx.B.example" }),
+		"one label":          with(func(d *MailDomain) { d.Domain = "example"; d.ProofName = "_kcdx.example" }),
+		"trailing dot":       with(func(d *MailDomain) { d.Domain = "b.example."; d.ProofName = "_kcdx.b.example." }),
+		"unknown state":      with(func(d *MailDomain) { d.State = "paused"; d.ProofName, d.Proof = "", "" }),
+		"no revision":        with(func(d *MailDomain) { d.Revision = 0 }),
+		"no proof":           with(func(d *MailDomain) { d.Proof = "" }),
+		"proof elsewhere":    with(func(d *MailDomain) { d.ProofName = "_kcdx.evil.example" }),
+		"proof at the apex":  with(func(d *MailDomain) { d.ProofName = "b.example" }),
+		"proof below a host": with(func(d *MailDomain) { d.ProofName = "_kcdx.www.b.example" }),
+		"proof on removed":   with(func(d *MailDomain) { d.State = DomainRemoved }),
+		"lapsed, no date":    with(func(d *MailDomain) { *d = binding(2, orgOne, "b.example", DomainLapsed, 2); d.LapsedAt = 0 }),
+		"out of order":       map[string]any{"domains": []MailDomain{binding(2, orgOne, "b.example", DomainVerified, 2), good}},
+		"twice":              map[string]any{"domains": []MailDomain{good, good}},
+		"never ends":         map[string]any{"domains": []MailDomain{good}, "next": "1"},
+	} {
+		dir := feedOf(t, func(map[string]string) (int, any) { return http.StatusOK, body })
+		if got, err := ListMailDomains(context.Background(), dir); err == nil {
+			t.Errorf("%s: accepted %v", name, got)
+		} else if strings.Contains(err.Error(), "example") || strings.Contains(err.Error(), orgOne) {
+			t.Errorf("%s: the error names a customer: %v", name, err)
+		}
+	}
+	dir := feedOf(t, func(map[string]string) (int, any) { return http.StatusNotFound, map[string]any{} })
+	if _, err := ListMailDomains(context.Background(), dir); err == nil {
+		t.Error("a 404 counted as an answer")
+	}
+	// Every state in one good answer.
+	all := []MailDomain{}
+	for i, s := range []string{DomainPending, DomainVerified, DomainLapsed, DomainReleasing, DomainRemoved} {
+		all = append(all, binding(i+1, orgOne, s+".example", s, int64(i+1)))
+	}
+	dir = feedOf(t, func(map[string]string) (int, any) { return http.StatusOK, map[string]any{"domains": all} })
+	if got, err := ListMailDomains(context.Background(), dir); err != nil || !slices.Equal(got, all) {
+		t.Errorf("good answer: %v %v", got, err)
+	}
+}
