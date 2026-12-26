@@ -56,6 +56,7 @@ const (
 	unsignedNoKey        = "unsigned_no_key"
 	unsignedOwnDomain    = "unsigned_own_domain"
 	unsignedNoDomainList = "unsigned_no_domain_list"
+	unsignedFailed       = "unsigned_failed" // a valid key, but signing failed
 )
 
 // ownDomain says why mail from this address isn't signed, "" when it may be: only mail from a domain
@@ -352,8 +353,10 @@ func (r *receivingRuntime) sealCalendarPart(ctx context.Context, to sso.NativeAs
 		unsigned = unsignedNoKey
 	} else if unsigned == "" {
 		if a.Signed, err = r.arrivalKeys.Sign(key, id, to.Address, a); err != nil {
-			slog.Error("a calendar part couldn't be signed", "task_id", "calendar-parts", "event_id", id)
-			unsigned = unsignedNoKey
+			unsigned = unsignedFailed
+			if errors.Is(err, kycalendar.ErrNoArrivalKey) { // it ended since Has
+				unsigned = unsignedNoKey
+			}
 		}
 	}
 	row, err := json.Marshal(a)

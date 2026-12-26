@@ -15,8 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/calpart"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 )
 
@@ -125,6 +127,22 @@ func TestCalendarPartWithoutASignature(t *testing.T) {
 				t.Fatal(out.String())
 			}
 		})
+	}
+}
+
+// A signature that fails with a valid key isn't reported as a missing key.
+func TestCalendarPartWhenSigningFails(t *testing.T) {
+	f := newArrivalFixture(t)
+	key := f.setKey(t)
+	f.r.arrivalKeys = arrivalKeys(t, -time.Hour, time.Hour)
+	out := logged(t)
+	to := sso.NativeAssignment{Owner: mailbox.Owner{Mailbox: f.one}, Address: "no address"}
+	p, err := f.r.sealCalendarPart(context.Background(), to, key, &calpart.Object{Method: "REPLY", ICS: []byte(arrivalReply)}, []byte("{}"), "guest@guests.test", calpart.Sender, "")
+	if err != nil || f.opened(t, p.ID, p.Sealed).Signed != nil {
+		t.Fatal(p, err)
+	}
+	if !strings.Contains(out.String(), `"result":"unsigned_failed"`) || strings.Contains(out.String(), "no address") {
+		t.Fatal(out.String())
 	}
 }
 

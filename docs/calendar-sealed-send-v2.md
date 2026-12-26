@@ -346,9 +346,9 @@ aren't in it: they are sealed to the person.
 **Logs, metrics, error reports:** a random ID for each part, one code from a fixed list
 (`handed_over`, `no_key`, `not_signed`, `two_parts`, `too_large`, `unreadable`, `not_a_meeting`,
 `stale_key`, `refused`, `queue_full`, `expired`, `busy`, and for a part that goes without a signature
-`unsigned_no_key`, `unsigned_own_domain` or `unsigned_no_domain_list`) and counts of these codes. Never an address, a
-domain, a `UID`, a method, a time of the event, a parser's or DNS server's text, or a hash made from
-them.
+`unsigned_no_key`, `unsigned_own_domain`, `unsigned_no_domain_list` or `unsigned_failed`) and counts of
+these codes. Never an address, a domain, a `UID`, a method, a time of the event, a parser's or DNS
+server's text, or a hash made from them.
 
 ### 4.5 The bodies
 
@@ -478,6 +478,7 @@ the part:
 | `unsigned_no_key` | No key is valid for the cell at that second, also because there is no file or it can't be used. This is the one to alert on |
 | `unsigned_own_domain` | The From address is in a domain that this KyPost serves or served before |
 | `unsigned_no_domain_list` | The list of those domains can't be read, or there is none |
+| `unsigned_failed` | A key is valid, but signing failed, for example because the mailbox has no usable main address. Not expected |
 
 **The list of domains** is the set KyPost keeps for receiving. Every domain with an address here is in it,
 those of customers and of masked addresses included, and one that is taken out of service stays in it as
