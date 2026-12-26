@@ -32,7 +32,9 @@ ALTER TABLE kypost_catalog.releases ADD COLUMN IF NOT EXISTS rights TEXT[];
 -- and what lies elsewhere: whatever in it or in the cluster belongs or is granted to a role
 -- of KyPost, or is granted to everybody and wasn't when PostgreSQL or an extension made it
 -- (pg_init_privs). A function anybody made is everybody's to call by default, so only those
--- PostgreSQL or an extension restricts count. Provisioning refuses what lies elsewhere.
+-- count that PostgreSQL or an extension restricts, or that run as their owner and aren't as
+-- an extension made them. The views of information_schema have no row in pg_init_privs: those
+-- PostgreSQL made (below 16384) are left out. Provisioning refuses what lies elsewhere.
 -- Memberships are dbbackend.CheckRoleRights'. It is kept here, not in the servers, so that
 -- one of the release before compares what this provisioning wrote in the same words. The
 -- weekly partitions come and go (07_sysfn.sql #11): they count only once somebody else owns
@@ -59,11 +61,13 @@ AS $fn$
         SELECT oid, datdba, COALESCE(datacl, acldefault('d', datdba)) AS acl FROM pg_database WHERE datname = current_database()
     ), outside AS (
         SELECT 'pg_class'::regclass AS classid, c.oid AS objid, 0 AS sub, c.relacl AS acl FROM pg_class AS c
-            WHERE c.oid NOT IN (SELECT oid FROM rels) AND c.relnamespace <> 'information_schema'::regnamespace
+            WHERE c.oid NOT IN (SELECT oid FROM rels) AND NOT (c.relnamespace = 'information_schema'::regnamespace AND c.oid < 16384)
         UNION ALL SELECT 'pg_class'::regclass, a.attrelid, a.attnum, a.attacl FROM pg_attribute AS a
             WHERE a.attacl IS NOT NULL AND NOT a.attisdropped AND a.attrelid NOT IN (SELECT oid FROM rels)
-        UNION ALL SELECT 'pg_proc'::regclass, p.oid, 0, p.proacl FROM pg_proc AS p
+        UNION ALL SELECT 'pg_proc'::regclass, p.oid, 0, COALESCE(p.proacl, acldefault('f', p.proowner)) FROM pg_proc AS p
             WHERE EXISTS (SELECT 1 FROM pg_init_privs AS i WHERE i.classoid = 'pg_proc'::regclass AND i.objoid = p.oid)
+                OR p.prosecdef AND p.pronamespace NOT IN (SELECT oid FROM ours) AND NOT (p.proacl IS NULL AND EXISTS (
+                    SELECT 1 FROM pg_depend AS e WHERE e.classid = 'pg_proc'::regclass AND e.objid = p.oid AND e.deptype = 'e'))
         UNION ALL SELECT 'pg_namespace'::regclass, n.oid, 0, n.nspacl FROM pg_namespace AS n WHERE n.oid NOT IN (SELECT oid FROM ours)
         UNION ALL SELECT 'pg_parameter_acl'::regclass, oid, 0, paracl FROM pg_parameter_acl
         UNION ALL SELECT 'pg_tablespace'::regclass, oid, 0, spcacl FROM pg_tablespace

@@ -143,6 +143,8 @@ func TestServingRefusesWidenedRoles(t *testing.T) {
 	if _, err := e.super.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pg_stat_statements; CREATE SCHEMA theirs; GRANT USAGE ON SCHEMA theirs TO PUBLIC;
 		CREATE TABLE theirs.numbers (n INT); GRANT SELECT ON theirs.numbers TO `+between+`;
 		CREATE FUNCTION theirs.one() RETURNS INT LANGUAGE sql AS 'SELECT 1'; GRANT EXECUTE ON FUNCTION theirs.one() TO `+between+`;
+		CREATE FUNCTION theirs.lookup() RETURNS INT LANGUAGE sql SECURITY DEFINER AS 'SELECT 1';
+		REVOKE EXECUTE ON FUNCTION theirs.lookup() FROM PUBLIC; GRANT EXECUTE ON FUNCTION theirs.lookup() TO `+between+`;
 		DO $$ BEGIN EXECUTE format('GRANT CONNECT ON DATABASE %I TO `+between+`', current_database()); END $$`); err != nil {
 		t.Fatal(err)
 	}
@@ -211,6 +213,10 @@ func TestServingRefusesWidenedRoles(t *testing.T) {
 			"not from provisioning: elsewhere: parameter session_replication_role gives PUBLIC SET"},
 		{`CREATE VIEW public.planted AS SELECT * FROM kypost_mail.messages; GRANT SELECT ON public.planted TO PUBLIC`, `DROP VIEW public.planted`,
 			"not from provisioning: elsewhere: view public.planted gives PUBLIC SELECT"},
+		{`CREATE VIEW information_schema.planted AS SELECT * FROM kypost_mail.messages; GRANT SELECT ON information_schema.planted TO PUBLIC`, `DROP VIEW information_schema.planted`,
+			"not from provisioning: elsewhere: view information_schema.planted gives PUBLIC SELECT"},
+		{`CREATE FUNCTION public.planted() RETURNS SETOF kypost_mail.messages LANGUAGE sql SECURITY DEFINER AS 'SELECT * FROM kypost_mail.messages'`, `DROP FUNCTION public.planted()`,
+			"not from provisioning: elsewhere: function public.planted() gives PUBLIC EXECUTE"},
 	} {
 		if err := start(); err != nil {
 			t.Fatalf("before %s: %v", x.widen, err)
