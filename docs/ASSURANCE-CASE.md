@@ -98,17 +98,22 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    customer domain, and strangers asking for unknown domains cause at most one feed read in 10
    seconds per replica (`TestHostedBindCustomDomainStates`,
    `TestHostedBindUnknownCustomDomainRefreshes`, `TestHostedMaddyCustomDomains`).
-3d. **KyPost → customers' DKIM keys and DNS.** A private key is made only for a verified domain of a
-   served organization, stored encrypted under `domain-dkim.key` and bound to its owner, slot,
+3d. **KyPost → customers' DKIM keys and DNS.** A private key is made only for a verified domain of
+   a served organization, stored encrypted under `domain-dkim.key` and bound to its owner, slot,
    generation and state before anything is published (`backend/internal/mailmsg/hosted_dkim.go`,
-   `backend/internal/tenancy/mail_domain_keys.go`). A key that does not open is never replaced.
-   Every write is conditional on the binding as stored then. KyPost writes only at
-   `k1` below a random label under its own suffix and never over a record it did not make. Public
-   DNS is untrusted: only one CNAME to that name and one record equal to the published one count,
-   and only after older answers have left caches. After a restore every domain is held. Erasure
-   finishes only when the records are gone. `TestHostedDKIM`, `TestTXT`, the `TestDomainKeeper*`
-   tests, `TestForgetRestoredHoldsDomainKeys`, `TestDomainKeysNeedTheirKeyInTheCapsule` and
-   `TestPurgeMailDomainKeys` test this. Nothing signs with these keys yet.
+   `backend/internal/tenancy/mail_domain_keys.go`). A key that does not open is never replaced by
+   itself: only platform staff can reset a domain's keys, with step-up and an audit entry, and
+   that destroys all of them. Every write is conditional on the binding as stored then. KyPost
+   writes only at `k1`, `k2` and `k3` below a random label under its own suffix and never over a
+   record it did not make. Public DNS is untrusted: only one CNAME to that name and one record
+   equal to the published one count, and only after older answers have left caches. After a
+   restore every domain is held until staff reset its keys. A new key signs only after it was just
+   seen behind all three CNAMEs and its wait is over; the old one's record stays seven days and an
+   hour. Reports to KyIdentity hold public keys only. Erasure finishes only when the records are
+   gone. `TestHostedDKIM`, `TestTXT`, the `TestDomainKeeper*` tests,
+   `TestForgetRestoredHoldsDomainKeys`, `TestDomainKeysNeedTheirKeyInTheCapsule` and
+   `TestPurgeMailDomainKeys`, the `TestDomainRotation*` tests, `TestDomainKeysReset`,
+   `TestDomainReport` and `TestCustomerDomainRoutes` test this. Nothing signs with these keys yet.
 4. **KyPost → its volumes.** Secrets are encrypted with AES-256-GCM under master keys that live
    in `/kypost/private`, separate from the data they protect.
 4a. **Hosted KyPost → object storage.** `backend/internal/vol/object.go` validates cell and

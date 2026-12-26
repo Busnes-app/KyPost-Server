@@ -29,6 +29,9 @@ const (
 	DomainRemoved   = "removed"
 )
 
+// LapsedReceives is how long a domain whose proof is gone still receives.
+const LapsedReceives = 7 * 24 * time.Hour
+
 const mailDomainSchema = `
 CREATE TABLE IF NOT EXISTS mail_domains (
  id TEXT PRIMARY KEY, org_id TEXT NOT NULL CHECK(org_id <> ''), domain TEXT NOT NULL,

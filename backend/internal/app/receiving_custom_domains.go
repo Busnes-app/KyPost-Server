@@ -26,8 +26,6 @@ const (
 	// number of unknown domains, and the age up to which a copy says a domain is unknown.
 	domainRefreshEvery   = 10 * time.Second
 	domainRefreshTimeout = 5 * time.Second
-	// lapsedReceives is how long a domain whose proof is gone still receives.
-	lapsedReceives = 7 * 24 * time.Hour
 
 	customDomainCodes = `
             code 17 reject 451 4.4.0 "Domain information unavailable; try again later"
@@ -106,7 +104,7 @@ func (c *customDomains) receives(ctx context.Context, domain string) error {
 	case tenancy.DomainVerified:
 		return nil
 	case tenancy.DomainLapsed:
-		if c.now().Sub(time.Unix(d.LapsedAt, 0)) <= lapsedReceives {
+		if c.now().Sub(time.Unix(d.LapsedAt, 0)) <= tenancy.LapsedReceives {
 			return nil
 		}
 	case tenancy.DomainPending:

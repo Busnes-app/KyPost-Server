@@ -98,11 +98,17 @@ type keeperFixture struct {
 	labels map[string]string // KyIdentity's, by binding
 	misses int
 	answer func(w http.ResponseWriter) bool // true: it answered the label PUT
+
+	reports   map[string]mailStatus // the last one KyIdentity took, by binding
+	reportErr func(w http.ResponseWriter) bool
+	requests  []rotationRequest
+	outcomes  map[string]string
 }
 
 func newKeeper(t *testing.T) *keeperFixture {
 	t.Helper()
 	f := &keeperFixture{T: t, g: openCache(t), now: time.Unix(1790000000, 0), labels: map[string]string{},
+		reports: map[string]mailStatus{}, outcomes: map[string]string{},
 		zone: &fakeZone{records: map[string][]string{}, public: map[string]dnscheck.Answer{}, cname: map[string]string{}}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if id, secret, ok := r.BasicAuth(); !ok || id != "kypost" || secret != "suite-secret" {
@@ -128,6 +134,21 @@ func newKeeper(t *testing.T) *keeperFixture {
 				t.Errorf("label request %+v, %v", in, err)
 			}
 			f.labels[parts[0]] = in.Label
+			w.WriteHeader(http.StatusNoContent)
+		case len(parts) == 2 && parts[1] == "mail-status" && r.Method == http.MethodPut:
+			f.takeReport(w, r, parts[0])
+		case len(parts) == 1 && parts[0] == "rotations" && r.Method == http.MethodGet && r.URL.RawQuery == "cell="+oneCell:
+			_ = json.NewEncoder(w).Encode(map[string]any{"rotations": append([]rotationRequest{}, f.requests...)})
+		case len(parts) == 2 && parts[1] == "rotation" && r.Method == http.MethodPost:
+			var in struct {
+				ID      string `json:"request_id"`
+				Outcome string `json:"outcome"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				t.Error(err)
+			}
+			f.outcomes[in.ID] = in.Outcome
+			f.requests = slices.DeleteFunc(f.requests, func(q rotationRequest) bool { return q.ID == in.ID })
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)

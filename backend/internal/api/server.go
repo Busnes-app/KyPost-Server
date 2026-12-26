@@ -863,6 +863,8 @@ func (s *Server) routesAuth(mux *http.ServeMux) {
 func (s *Server) routesAdmin(mux *http.ServeMux) {
 	if s.multiTenant() {
 		mux.HandleFunc("GET /api/admin/tenancy/purge-status", s.withPlatformAdmin(s.handlePurgeStatus))
+		mux.HandleFunc("GET /api/admin/customer-domains", s.withPlatformAdmin(s.handleCustomerDomains))
+		mux.HandleFunc("POST /api/admin/customer-domains/{id}/reset-keys", s.withPlatformAdmin(withActionDigest(s.withAdminStepUp(s.handleCustomerDomainReset))))
 	}
 	mux.HandleFunc("GET /api/admin/backup/status", s.withPlatformAdmin(s.handleBackupStatus))
 	mux.HandleFunc("GET /api/admin/kycalendar", s.withPlatformAdmin(s.handleAdminKyCalendar))

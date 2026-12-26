@@ -5,6 +5,15 @@ Native `/api/mail/send` and `/api/mail/send-pgp` safety refusals (spam, files to
 - Public `GET /api/installer/network` returns only client IP, proxy trust and the effective security scheme for edge verification. It uses the product’s configured-origin security fallback; see [installer setup](INSTALLER_SETUP.md).
 
 - Admin backup routes: `GET /api/admin/backup/status`; `POST` to `run`, `export-capsule`, `drill`, `pair-remote`, `pin-key`; `DELETE pairing`; `PUT schedule` under `/api/admin/backup/`. Mutations require the current account credential and CSRF protection, or, for a session signed in through KySignOn, a fresh KySignOn confirmation of that exact action. In multi-tenant mode every one of them except `status` answers 409 `capsules_off`, and `status` gives the reason as `off`.
+- Hosted platform staff, customers' own mail domains (404 where they are off):
+  `GET /api/admin/customer-domains` lists at most 500 domains with their key slots and DNS checks,
+  the held ones first (`held`: `restored` or `conflict`). `POST
+  /api/admin/customer-domains/{id}/reset-keys` with `{"reason": "compromised"|"lost"|"restored"}`
+  destroys every private key of that domain, removes their DNS records and lets the server make a
+  new key; the domain sends nothing until that key is ready, up to about a day and in rare cases a
+  week. Step-up confirmed and audited with the binding ID and the reason. 400 for another reason,
+  404 for an unknown or removed domain, 409 while the server is held after a restore or when
+  KyIdentity holds another label (`conflict`), 503 without the audit log.
 - Hosted platform staff: `GET /api/admin/tenancy/purge-status?org=<org_id>` reads one
   committed purge record; pass `subject=<KyIdentity subject>` for a member erasure.
   A missing record returns 404. While an unfinished hand-over of a shared mailbox keeps a

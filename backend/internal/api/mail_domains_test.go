@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -124,7 +125,7 @@ func TestDomainKeeperWiring(t *testing.T) {
 	if err := vol.OpenDocument(hold).Write([]byte("{}")); err != nil {
 		t.Fatal(err)
 	}
-	if err := srv.keepDomains(t.Context()); err != nil || labels() != 0 || calls.Load() != 0 {
+	if err := srv.keepDomains(t.Context(), true); err != nil || labels() != 0 || calls.Load() != 0 {
 		t.Fatal("it ran during a restore hold", err)
 	}
 	if err := vol.RemoveFile(hold); err != nil {
@@ -145,5 +146,87 @@ func TestDomainKeeperWiring(t *testing.T) {
 	}
 	if strings.Contains(l, "acme") || strings.Contains(l, orgA) || strings.Contains(l, idp.URL) {
 		t.Errorf("the log names a customer or the URL: %s", l)
+	}
+}
+
+// Platform staff see customers' domains and, with step-up and an audit entry, reset their keys.
+func TestCustomerDomainRoutes(t *testing.T) {
+	fx, _, staff := staffFixture(t)
+	srv := fx.srv
+	exec := func(q string) {
+		t.Helper()
+		if _, err := srv.tenancy.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO mail_domains(id, org_id, domain, state, revision, proof_name, proof, lapsed_at, release_at) VALUES('b1', '` + orgA + `', 'acme.example', 'verified', 1, '_kcdx.acme.example', 'x', 0, 0)`)
+	exec(`INSERT INTO mail_domain_labels(binding_id, org_id, label, suffix, created_at, told, held, put_at, cleared_at, checked_at, proof_ok_at, proof_missed_at, report_seq) VALUES('b1', '` + orgA + `', 'l1', 'dkim.mail.example', 0, 0, 'restored', 0, 0, 0, 0, 0, 0)`)
+	const list, path = "/api/admin/customer-domains", "/api/admin/customer-domains/b1/reset-keys"
+	const why = `{"reason":"restored"}`
+	reset := func(path, body string) int { return fx.staffCall(staff, http.MethodPost, path, body, "").Code }
+	held := func() (v string) {
+		if err := srv.tenancy.QueryRow(`SELECT held FROM mail_domain_labels`).Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	if a, b := fx.staffCall(staff, http.MethodGet, list, "", "").Code, reset(path, why); a != http.StatusNotFound || b != http.StatusNotFound {
+		t.Fatal("feature off:", a, b)
+	}
+	srv.SetDomainKey(make([]byte, 32))
+	t.Setenv(config.DKIMSuffixEnv, "dkim.mail.example")
+	t.Setenv(config.DomainResolverEnv, "127.0.0.1:1")
+	if w := fx.staffCall(staff, http.MethodGet, list, "", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"acme.example"`) || !strings.Contains(w.Body.String(), `"restored"`) || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal(w.Code, w.Body)
+	}
+	mark := fx.lastAudit()
+	for _, m := range []orgMember{fx.a, fx.b} {
+		if a, b := fx.call(m, http.MethodGet, list, "", nil).Code, fx.call(m, http.MethodPost, path, why, nil).Code; a != http.StatusForbidden || b != http.StatusForbidden {
+			t.Fatal("a customer:", a, b)
+		}
+	}
+	if w := fx.staffCallGrant(staff, http.MethodPost, path, why, "", func(g *ssoStepUp) { g.Verified = false }); w.Code == http.StatusOK || held() != "restored" {
+		t.Fatal("no step-up:", w.Code)
+	}
+	if c := reset(path, `{"reason":"because of anna@acme.example"}`); c != http.StatusBadRequest {
+		t.Fatal("free text:", c)
+	}
+	if c := reset("/api/admin/customer-domains/b2/reset-keys", why); c != http.StatusNotFound {
+		t.Fatal("unknown:", c)
+	}
+	hold := filepath.Join(srv.stateDir, sso.NativeRestoreHoldFile)
+	if err := vol.OpenDocument(hold).Write([]byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if c := reset(path, why); c != http.StatusConflict {
+		t.Fatal("restore hold:", c)
+	}
+	if err := vol.RemoveFile(hold); err != nil {
+		t.Fatal(err)
+	}
+	if rows := fx.auditSince(mark); len(rows) != 0 || held() != "restored" {
+		t.Fatalf("a refused call changed something: %+v %s", rows, held())
+	}
+	audit := srv.backup
+	srv.backup = nil
+	if c := reset(path, why); c != http.StatusServiceUnavailable || held() != "restored" {
+		t.Fatal("no audit log:", c, held())
+	}
+	srv.backup = audit
+	if c := reset(path, why); c != http.StatusOK || held() != "" {
+		t.Fatal("not reset:", c, held())
+	}
+	rows := fx.auditSince(mark)
+	if len(rows) != 2 {
+		t.Fatalf("audit: %+v", rows)
+	}
+	for _, a := range rows {
+		if raw := fmt.Sprintf("%+v", a); a.Action != "admin.reset_domain_keys" || a.Target != "mail-domain:b1" || a.Actor != staff.ID || !strings.Contains(raw, "restored") || strings.Contains(raw, "acme") || strings.Contains(raw, orgA) {
+			t.Errorf("audit entry %s", raw)
+		}
+	}
+	exec(`UPDATE mail_domain_labels SET held = 'conflict'`)
+	if c := reset(path, why); c != http.StatusConflict || held() != "conflict" {
+		t.Fatal("conflict:", c, held())
 	}
 }

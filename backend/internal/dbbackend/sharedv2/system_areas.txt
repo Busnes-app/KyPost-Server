@@ -615,6 +615,7 @@ kypost_tenancy.send_domains SELECT, INSERT, UPDATE, DELETE
 	tenancy.forgetRestored
 kypost_tenancy.mail_domains SELECT, INSERT, UPDATE, DELETE
 	tenancy.ApplyMailDomains
+	tenancy.DomainKeeper.Reset
 	tenancy.DomainKeeper.checkProof
 	tenancy.DomainKeeper.forget
 	tenancy.DomainKeeper.labels
@@ -633,24 +634,35 @@ kypost_tenancy.mail_domain_poll SELECT, INSERT, UPDATE, DELETE
 kypost_tenancy.mail_domain_labels SELECT, INSERT, UPDATE, DELETE
 	backup.restoredProbes
 	tenancy.DomainKeeper.PurgeOrg
+	tenancy.DomainKeeper.Reset
 	tenancy.DomainKeeper.check
 	tenancy.DomainKeeper.checkProof
 	tenancy.DomainKeeper.forget
 	tenancy.DomainKeeper.labels
 	tenancy.DomainKeeper.publish
+	tenancy.DomainKeeper.report
+	tenancy.DomainKeeper.stage
 	tenancy.DomainKeeper.start
+	tenancy.DomainKeeper.switchKeys
 	tenancy.DomainKeeper.tell
 	tenancy.DomainKeeper.unlabelled
+	tenancy.DomainKeeper.withdraw
 	tenancy.MailDomainKeyRows
 	tenancy.applyLabels
 	tenancy.forgetRestored
 kypost_tenancy.mail_domain_keys SELECT, INSERT, UPDATE, DELETE
 	tenancy.DomainKeeper.PurgeOrg
+	tenancy.DomainKeeper.Reset
+	tenancy.DomainKeeper.Run
+	tenancy.DomainKeeper.advance
 	tenancy.DomainKeeper.forget
 	tenancy.DomainKeeper.keys
 	tenancy.DomainKeeper.publish
 	tenancy.DomainKeeper.save
+	tenancy.DomainKeeper.stage
 	tenancy.DomainKeeper.start
+	tenancy.DomainKeeper.switchKeys
+	tenancy.DomainKeeper.withdraw
 	tenancy.MailDomainKeyRows
 	tenancy.SealedDomainKeys
 	tenancy.forgetRestored

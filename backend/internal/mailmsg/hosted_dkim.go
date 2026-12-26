@@ -61,16 +61,34 @@ func NewHostedDKIM(o HostedDKIMOwner, wrap []byte, now time.Time) (DKIMKey, stri
 	if o.State == DKIMActive {
 		k.ActivatedAt = k.CreatedAt
 	}
+	sealed, err := sealHostedDKIM(k, o, wrap)
+	return k, sealed, err
+}
+
+func sealHostedDKIM(k DKIMKey, o HostedDKIMOwner, wrap []byte) (string, error) {
 	raw, err := json.Marshal(hostedDKIMRecord{Version: hostedDKIMVersion, Owner: o, Key: k})
 	if err != nil {
-		return DKIMKey{}, "", err
+		return "", err
 	}
 	env, err := cryptutil.SealAssociated(raw, wrap, []byte(hostedDKIMContext))
 	if err != nil {
-		return DKIMKey{}, "", err
+		return "", err
 	}
 	sealed, err := json.Marshal(env)
-	return k, string(sealed), err
+	return string(sealed), err
+}
+
+// ActivateHostedDKIM seals k, o's next key, again as the one that signs from now on.
+func ActivateHostedDKIM(k DKIMKey, o HostedDKIMOwner, wrap []byte, now time.Time) (string, error) {
+	o.State, k.State, k.ActivatedAt = DKIMActive, DKIMActive, at(now)
+	return sealHostedDKIM(k, o, wrap)
+}
+
+// RetireHostedDKIM seals k, o's active key, again as one that signs nothing more and whose
+// record stays until keep.
+func RetireHostedDKIM(k DKIMKey, o HostedDKIMOwner, wrap []byte, now, keep time.Time) (string, error) {
+	o.State, k.State, k.RetiredAt, k.KeepPublishedUntil = DKIMRetiring, DKIMRetiring, at(now), at(keep)
+	return sealHostedDKIM(k, o, wrap)
 }
 
 // OpenHostedDKIM opens a sealed key only if it is exactly o's.
