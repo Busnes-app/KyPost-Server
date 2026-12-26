@@ -247,3 +247,7 @@ func (k *SealedKeys) key(m SealedMail, now time.Time) (sealedKey, bool) {
 	key, ok := k.cells[m.Cell][m.KeyVersion]
 	return key, ok && !now.After(key.notAfter.Add(sealedKeyGrace))
 }
+
+// RepeatingInviteKept is how long the invitation to a repeating event stays open after the last
+// message about it, in either direction (contract 3c).
+const RepeatingInviteKept = 90 * 24 * time.Hour

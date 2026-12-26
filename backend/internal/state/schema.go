@@ -358,6 +358,30 @@ CREATE TABLE IF NOT EXISTS calendar_sealed_sends (
 	expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS calendar_sealed_sends_expiry ON calendar_sealed_sends(expires_at);
+-- The limits of calendar mail to guests outside Krotri (calendar_limits.go): a guest's open
+-- invitations, and what was counted in the last 24 hours. event and address are keyed hashes.
+CREATE TABLE IF NOT EXISTS calendar_open_invites (
+	event   TEXT PRIMARY KEY,
+	user_id TEXT NOT NULL,
+	org     TEXT NOT NULL,
+	address TEXT NOT NULL,
+	repeats INTEGER NOT NULL,
+	ends    INTEGER NOT NULL,
+	reached INTEGER NOT NULL,
+	changes INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS calendar_open_invites_user ON calendar_open_invites(user_id);
+CREATE INDEX IF NOT EXISTS calendar_open_invites_ends ON calendar_open_invites(ends);
+CREATE TABLE IF NOT EXISTS calendar_invite_counts (
+	id      TEXT PRIMARY KEY,
+	kind    TEXT NOT NULL,
+	event   TEXT NOT NULL,
+	user_id TEXT NOT NULL,
+	org     TEXT NOT NULL,
+	address TEXT NOT NULL,
+	at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS calendar_invite_counts_at ON calendar_invite_counts(at);
 -- Out-of-office replies: one row per original message answered (key is a
 -- hash of the mailbox and Message-ID) and per sender last answered. See
 -- out_of_office.go.
@@ -608,6 +632,7 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	{"calendar_sealed_sends", "claimed_at", "INTEGER NOT NULL DEFAULT 0"},
 	{"calendar_sealed_sends", "busy_since", "INTEGER NOT NULL DEFAULT 0"},
 	{"calendar_sealed_sends", "arrival", "INTEGER NOT NULL DEFAULT 0"},
+	{"calendar_sealed_sends", "kind", "TEXT NOT NULL DEFAULT ''"},
 	{"spam_report_intents", "move_next_attempt_at", "BIGINT NOT NULL DEFAULT 0"},
 	{"spam_report_cancel_fences", "move_next_attempt_at", "BIGINT NOT NULL DEFAULT 0"},
 	{"send_ledger", "external_recipients", "INTEGER NOT NULL DEFAULT 0"},
