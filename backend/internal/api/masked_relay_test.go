@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -100,21 +103,131 @@ func TestMaskedRelayLocalPart(t *testing.T) {
 	}
 }
 
-// Generated addresses skip KyIdentity's reserved-name check, so no pair of words may spell a
-// name it reserves inside an address (KyIdentity internal/store/reserved_match.go, the brands
-// it looks for anywhere). Its other names reserve a whole local part, which never fits here.
+// Generated addresses skip KyIdentity's reserved-name check, so their words must stay clear of
+// its built-in names: each word alone, and joined as in an address with every region code there
+// can be. The names and the comparison are a copy of KyIdentity's internal/store/reserved_match.go
+// (reservedDefaults, reservedKeys), and "adm" of its internal/store/staff_names.go. The random
+// characters are left out.
 func TestMaskedWordsAreNotReserved(t *testing.T) {
-	brands := strings.Fields("microsoft google oracle meta facebook apple visa mastercard paypal stripe fedex krotri zentri busnes kyidentity kysignon kypost kymessage kymessages kycalendar kydrive kynotes kyvault kyguard kypulse kyyard kyverify kysecurity")
-	// KyIdentity ignores the dots and reads "rn" as "m".
-	look := func(s string) string { return strings.ReplaceAll(s, "rn", "m") }
+	// As KyIdentity compares: no separators, digits read as letters, and "m" as "rn". Its
+	// other look-alikes can't occur in these addresses.
+	separators, digits := strings.NewReplacer(".", "", "-", ""), strings.NewReplacer("3", "e", "4", "a", "5", "s", "7", "t")
+	keys := func(s string) []string {
+		s = separators.Replace(s)
+		read := digits.Replace(s)
+		return []string{s, strings.ReplaceAll(s, "m", "rn"), read, strings.ReplaceAll(read, "m", "rn")}
+	}
+	whole := map[string]bool{} // reserved as a whole name only
+	var anywhere []string      // reserved as a part of a name too
+	reserve := func(name string) {
+		for _, key := range keys(name) {
+			whole[key] = true
+		}
+	}
+	roles := strings.Fields("postmaster abuse hostmaster webmaster security info sales support noc marketing usenet news uucp ftp www " +
+		"help helpdesk admin administrator root billing noreply mailer-daemon legal privacy")
+	for _, role := range append([]string{"adm"}, roles...) {
+		reserve(role)
+	}
+	for _, brand := range strings.Fields("ky ups dhl irs hmrc") {
+		reserve(brand)
+		for _, role := range roles {
+			reserve(brand + role)
+			reserve(role + brand)
+		}
+	}
+	for _, brand := range strings.Fields("microsoft google oracle meta facebook apple visa mastercard paypal stripe fedex krotri zentri busnes kyidentity kysignon kypost kymessage kymessages kycalendar kydrive kynotes kyvault kyguard kypulse kyyard kyverify kysecurity") {
+		anywhere = append(anywhere, keys(brand)[:2]...)
+	}
+	reserved := func(name string) bool {
+		for _, key := range keys(name) {
+			if whole[key] || slices.ContainsFunc(anywhere, func(brand string) bool { return strings.Contains(key, brand) }) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, name := range []string{"admin", "adm", "ky.support", "mailer-daemon", "calm.visa", "vi.5a", "rneta"} {
+		if !reserved(name) {
+			t.Fatalf("the copy of KyIdentity's rules misses %q", name)
+		}
+	}
+
+	var codes []string
+	for _, last := range tenancy.RelayAlphabet {
+		for _, code := range []string{string(last), string(tenancy.RelayExtendMarker) + string(last)} {
+			if tenancy.ValidRelayCode(code) {
+				codes = append(codes, code)
+			}
+		}
+	}
+	if len(codes) != 62 {
+		t.Fatalf("%d region codes, want 62", len(codes))
+	}
+	for _, word := range slices.Concat(maskedAdjectives, maskedAnimals) {
+		if reserved(word) {
+			t.Errorf("the word %q is reserved", word)
+		}
+	}
 	for _, adjective := range maskedAdjectives {
 		for _, animal := range maskedAnimals {
-			for _, brand := range brands {
-				if strings.Contains(look(adjective+animal), look(brand)) {
-					t.Errorf("%s.%s contains the reserved name %q", adjective, animal, brand)
+			for _, code := range append([]string{""}, codes...) {
+				if name := adjective + "." + animal + "." + code; reserved(name) {
+					t.Errorf("%q is reserved", name)
 				}
 			}
 		}
+	}
+}
+
+// The name check used to refuse an org that isn't served; maskedRelayCode does it now, also
+// when the org changes after the request was let in. Nothing is saved.
+func TestMaskedCreateNeedsAServedOrg(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	db := fx.srv.tenancy
+	for _, tc := range []struct {
+		name string
+		set  func()
+	}{
+		{"suspended", func() { setOrg(t, db, orgA, "suspended", true, `{}`) }},
+		{"deletion scheduled", func() { setOrg(t, db, orgA, "deletion_scheduled", true, `{}`) }},
+		{"deleted", func() { setOrg(t, db, orgA, "deleted", true, `{}`) }},
+		{"app off", func() { setOrg(t, db, orgA, "active", false, `{}`) }},
+		{"out of date", func() { agePoll(t, db, orgA, tenancy.StaleAfter+time.Minute) }},
+		{"missing", func() {
+			if _, err := db.Exec(`DELETE FROM orgs WHERE id=?`, orgA); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setOrg(t, db, orgA, "active", true, `{}`)
+			if code, err := fx.srv.maskedRelayCode(t.Context(), orgA); err != nil || code != testRelayCode {
+				t.Fatalf("served org: %q, %v", code, err)
+			}
+			before := must1(fx.srv.ssoLifecycle.NativeAddresses())
+			tc.set()
+			if code, err := fx.srv.maskedRelayCode(t.Context(), orgA); !errors.Is(err, tenancy.ErrNotServed) || code != "" {
+				t.Errorf("code %q, %v; want ErrNotServed", code, err)
+			}
+			// Past withAuth, as when the org changes while the request runs.
+			r := httptest.NewRequest(http.MethodPost, "/api/addresses/masked", strings.NewReader(`{"domain":"example.test"}`))
+			r = r.WithContext(context.WithValue(r.Context(), authContextKey{}, AuthContext{UserID: fx.a.ID, OrgID: orgA}))
+			w := httptest.NewRecorder()
+			fx.srv.handleMaskedCreate(w, r)
+			if w.Code != http.StatusServiceUnavailable && w.Code != http.StatusNotFound {
+				t.Errorf("handler: %d %s", w.Code, w.Body)
+			}
+			if w := fx.call(fx.a, http.MethodPost, "/api/addresses/masked", `{"domain":"example.test"}`, nil); w.Code < 400 {
+				t.Errorf("route: %d %s", w.Code, w.Body)
+			}
+			if after := must1(fx.srv.ssoLifecycle.NativeAddresses()); len(after) != len(before) {
+				t.Errorf("%d addresses in the ledger, want %d", len(after), len(before))
+			}
+			if st := must1(config.LoadUserSettings(fx.srv.userSettingsPath(fx.a.ID))); len(st.MaskedAddresses) != 0 {
+				t.Errorf("saved %d records", len(st.MaskedAddresses))
+			}
+		})
 	}
 }
 

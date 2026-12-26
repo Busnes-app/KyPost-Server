@@ -108,10 +108,14 @@ var relayCode = tenancy.RelayCode
 
 // maskedRelayCode is "" in single mode, else the relay region code of the caller's org's cell
 // (org is AuthContext.OrgID). A cell with no code refuses creation, so no hosted address
-// lacks its region.
+// lacks its region. An org that isn't served now gets none either: no name check follows
+// that would refuse it.
 func (s *Server) maskedRelayCode(ctx context.Context, org string) (string, error) {
 	if s.tenancy == nil {
 		return "", nil
+	}
+	if err := s.orgServe(ctx, org); err != nil {
+		return "", err
 	}
 	cell, err := tenancy.OrgCell(ctx, s.tenancy, org, s.staffOrg, s.cells)
 	if err != nil {
