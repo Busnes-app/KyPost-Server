@@ -3,8 +3,10 @@ package ingress
 import (
 	"context"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -47,7 +49,7 @@ func TestPurgeReadsTombstonesInPages(t *testing.T) {
 	left := func(ctx context.Context) int {
 		t.Helper()
 		slow := false
-		n, err := s.PurgeLeft(ctx, []string{"nobody"}, func(a string) bool {
+		n, err := s.PurgeLeft(ctx, []string{"nobody"}, nil, func(a string) bool {
 			if !slow { // longer than a transaction may idle, with an arrival meanwhile
 				slow = true
 				time.Sleep(time.Second)
@@ -80,13 +82,13 @@ func TestPurgeReadsTombstonesInPages(t *testing.T) {
 		}
 		return strings.HasPrefix(a, "gone-")
 	}
-	if err := s.ScrubArchived(ctx, scrub); err == nil {
+	if err := s.ScrubArchived(ctx, nil, scrub); err == nil {
 		t.Fatal("a cancelled try reported success")
 	}
 	if n := left(t.Context()); n != all/pages {
 		t.Fatalf("after a try that ended in the last page: %d recipients left, want %d", n, all/pages)
 	}
-	if err := s.ScrubArchived(t.Context(), scrub); err != nil {
+	if err := s.ScrubArchived(t.Context(), nil, scrub); err != nil {
 		t.Fatal(err)
 	}
 	if n := left(t.Context()); n != 0 {
@@ -98,6 +100,68 @@ func TestPurgeReadsTombstonesInPages(t *testing.T) {
 		if err := s.db.QueryRow("SELECT recipients FROM archived WHERE gateway='gw' AND id=?", id).Scan(&got); err != nil || got != fmt.Sprintf("kept-%d@example.test", i) {
 			t.Fatalf("tombstone %s: %q %v", id, got, err)
 		}
+	}
+}
+
+// Named addresses are looked up: PostgreSQL reads only the tombstones that name one, in any
+// case, however many addresses there are and however many tombstones one of them has.
+func TestPurgeLooksUpTombstonesByRecipient(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "receiving"), ReceivingLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var values, only []string
+	add := func(id, recipients string) {
+		values = append(values, fmt.Sprintf("('gw','%s','','','%s',0,'imported')", id, recipients))
+	}
+	for i := range 2 * purgeAddressesAtOnce {
+		only = append(only, fmt.Sprintf("gone-%d@example.test", i))
+	}
+	for i := range archivedPage + 1 {
+		add(fmt.Sprintf("many-%d", i), "beside@example.test\n"+only[0])
+		add(fmt.Sprintf("kept-%d", i), "kept@example.test")
+	}
+	add("last", "Gone-99@example.test\nbeside@example.test")
+	add("longer", "not-gone-1@example.test\ngone-1@example.test.test")
+	if _, err := s.db.Exec("INSERT INTO archived(gateway,id,sender,digest,recipients,archived_at,disposition) VALUES " + strings.Join(values, ",")); err != nil {
+		t.Fatal(err)
+	}
+	gone := func(a string) bool {
+		if s.postgres && a != "beside@example.test" && !strings.HasPrefix(strings.ToLower(a), "gone-") {
+			t.Fatalf("read a tombstone for %s", a)
+		}
+		return slices.Contains(only, strings.ToLower(a))
+	}
+	if n, err := s.PurgeLeft(t.Context(), nil, only, gone); err != nil || n != archivedPage+2 {
+		t.Fatalf("before: %d recipients left, %v, want %d", n, err, archivedPage+2)
+	}
+	if err := s.ScrubArchived(t.Context(), only, gone); err != nil {
+		t.Fatal(err)
+	}
+	// Every tombstone read once more, not looked up.
+	got := map[string]int{}
+	if _, err := s.PurgeLeft(t.Context(), nil, nil, func(a string) bool { got[a]++; return false }); err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]int{"beside@example.test": archivedPage + 2, "kept@example.test": archivedPage + 1, "not-gone-1@example.test": 1, "gone-1@example.test.test": 1}; !maps.Equal(got, want) {
+		t.Fatalf("recipients after: %v, want %v", got, want)
+	}
+	if !s.postgres {
+		return
+	}
+	// The lookup and the index name the same expression.
+	conn, err := s.db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(t.Context(), "SET enable_seqscan=off"); err != nil {
+		t.Fatal(err)
+	}
+	var plan string
+	if err := conn.QueryRowContext(t.Context(), "EXPLAIN (FORMAT JSON) SELECT gateway,id,recipients FROM archived WHERE "+namesOne, only[0]).Scan(&plan); err != nil || !strings.Contains(plan, `"archived_recipients"`) {
+		t.Fatalf("the lookup has no index: %v %s", err, plan)
 	}
 }
 
@@ -118,7 +182,7 @@ func TestPurgeChangesAFullPage(t *testing.T) {
 	}
 	const raced = archivedPage / 2
 	meanwhile := false
-	if err := s.ScrubArchived(t.Context(), func(a string) bool {
+	if err := s.ScrubArchived(t.Context(), nil, func(a string) bool {
 		if !meanwhile { // the page is read, the writer lock not taken yet
 			meanwhile = true
 			if _, err := s.db.Exec("UPDATE archived SET recipients=? WHERE gateway='gw' AND id=?", fmt.Sprintf("kept-%d@example.test\ngone@example.test", raced), fmt.Sprintf("%05d", raced)); err != nil {
@@ -180,7 +244,7 @@ func TestPurgeMailboxesInParts(t *testing.T) {
 	if d, err := s.Get(ctx, "gw", "shared"); err != nil || d.Disposition != "" || len(d.Bindings) != 1 || d.Bindings[0].Mailbox != kept {
 		t.Errorf("shared with a mailbox that stays: %q %v %v", d.Disposition, d.Bindings, err)
 	}
-	if n, err := s.PurgeLeft(ctx, mailboxes[:len(mailboxes)-1], func(string) bool { return false }); err != nil || n != 0 {
+	if n, err := s.PurgeLeft(ctx, mailboxes[:len(mailboxes)-1], nil, func(string) bool { return false }); err != nil || n != 0 {
 		t.Errorf("%d rows left, %v", n, err)
 	}
 }
@@ -224,7 +288,7 @@ func TestScrubLeavesOpenDeliveriesWhole(t *testing.T) {
 		t.Fatal(err)
 	}
 	meanwhile := false
-	if err := s.ScrubArchived(ctx, func(a string) bool {
+	if err := s.ScrubArchived(ctx, nil, func(a string) bool {
 		if !meanwhile {
 			meanwhile = true
 			bind("receiving")
