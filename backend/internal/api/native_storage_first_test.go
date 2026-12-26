@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -19,6 +20,7 @@ func TestRepairWaitsForAnOrganisationOnHold(t *testing.T) {
 	issuer := srv.ssoStore.Load().IssuerURL
 	setOrg(t, db, orgA, "suspended", true, `{}`)
 	directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "ev-held", 1, orgUser("held", orgA, true)))
+	srv.repairFailingSince.Store(repairBackoffKey(issuer, "held"), time.Now()) // failing before the hold
 	srv.repairPass(context.Background(), issuer)
 	if _, err := srv.users.GetBySSOSubIssuer(issuer, "held"); !errors.Is(err, users.ErrNotFound) {
 		t.Fatal("an account was created for an organisation on hold", err)

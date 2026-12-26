@@ -401,9 +401,8 @@ func (s *Server) repairPass(ctx context.Context, issuer string) {
 		wg.Go(func() {
 			defer func() { <-slots }()
 			rctx, sink := withRepairVersionSink(ctx)
-			if err := s.reconcileNativeSubject(rctx, issuer, subject); errors.Is(err, sso.ErrOrgOnHold) {
-				return // waits for the organisation, not for a repair: asked again next pass
-			} else if err != nil {
+			// Whoever waits for an organisation on hold isn't failing: asked again next pass.
+			if err := s.reconcileNativeSubject(rctx, issuer, subject); err != nil && !errors.Is(err, sso.ErrOrgOnHold) {
 				s.logger.Error("native mailbox repair pending", "error", err.Error())
 				s.repairFailingSince.LoadOrStore(repairBackoffKey(issuer, subject), now)
 				if domainErr == nil && sink.ok && shouldBackoffRepair(err) {

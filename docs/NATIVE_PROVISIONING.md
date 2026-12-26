@@ -329,14 +329,16 @@ removed this way. In table mode only pending schemas go, and the transaction tha
 drops them asks once more whether an account has the ID, so a server that lost the
 fence cannot drop the storage of somebody who came back. A storage lookup that
 fails stops the removal, which is tried again. A preparation cut short earlier
-leaves only a `.native-prepare-*` stage; the same worker removes up to 20 per minute in each place (`SweepAbandonedStages`).
+leaves only a `.native-prepare-*` stage; the same worker removes up to 20 per
+minute in each place (`SweepAbandonedStages`).
 Both hold the exclusive directory fence, under which every preparation runs, so
 neither can touch a running attempt.
 
 An organisation that is suspended or being deleted gets no new accounts. The
 attempt is repeated on every pass and does not count as a failed repair; it asks
 for the hold first, before DNS and the instance-wide fences. The "provisioning
-stuck" warning therefore doesn't count these people. An organisation whose app is only switched off is not on hold.
+stuck" warning therefore doesn't count these people. An organisation whose app is
+only switched off is not on hold.
 
 Private `nativeMailboxIssuer` and `nativeMailboxSource` fields bind the user
 record to prepared ownership. Retries require the same issuer/subject/local ID
