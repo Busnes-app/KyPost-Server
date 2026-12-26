@@ -16,6 +16,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 var ErrNativeProvisioning = errors.New("native provisioning refused; preserve storage and reconcile verified identity, domain and address ownership")
@@ -655,14 +656,37 @@ func (s *LifecycleStore) ReconcileNativeMailboxContext(ctx context.Context, stat
 	return s.reconcileNativeMailboxContext(ctx, stateRoot, issuer, subject, localID, verifiedDomain, limits, false, mailbox.PrepareAccountContext)
 }
 
-// prepareStorage makes an account's storage, under the held locks of the context it is given.
+// prepareStorage makes or finishes an account's storage, under the held locks of the context
+// it is given, and returns its source, "" if there is none to acknowledge.
 type prepareStorage func(ctx context.Context, root string, owner mailbox.Owner, address string, limits mailbox.Limits) (string, error)
 
 // DisableNativeMailboxContext records a deactivation without domain proof. It
 // refuses, changing nothing, if the subject is active again by the time the
-// directory fence is held: reactivation needs allocation's fresh proof.
-func (s *LifecycleStore) DisableNativeMailboxContext(ctx context.Context, stateRoot, issuer, subject, localID, addressDomain string, limits mailbox.Limits) (NativeAssignment, error) {
-	return s.reconcileNativeMailboxContext(ctx, stateRoot, issuer, subject, localID, addressDomain, limits, true, nil)
+// directory fence is held: reactivation needs allocation's fresh proof. An account whose
+// allocation stopped before its acknowledgement is finished first, so the ledger and the
+// account always name the same source.
+func (s *LifecycleStore) DisableNativeMailboxContext(ctx context.Context, stateRoot, issuer, subject, localID, addressDomain string, limits mailbox.Limits, accounts *users.Store) (NativeAssignment, error) {
+	if accounts == nil {
+		return NativeAssignment{}, ErrNativeProvisioning
+	}
+	finish := func(ctx context.Context, root string, owner mailbox.Owner, address string, limits mailbox.Limits) (string, error) {
+		u, err := accounts.Get(owner.Mailbox)
+		if errors.Is(err, users.ErrNotFound) || err == nil && u.NativeMailboxSource == "" {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		return finishAccount(u)(ctx, root, owner, address, limits)
+	}
+	return s.reconcileNativeMailboxContext(ctx, stateRoot, issuer, subject, localID, addressDomain, limits, true, finish)
+}
+
+// finishAccount completes the storage of an account that exists. It never builds any.
+func finishAccount(u users.User) prepareStorage {
+	return func(ctx context.Context, root string, owner mailbox.Owner, address string, limits mailbox.Limits) (string, error) {
+		return mailbox.FinishAccountContext(ctx, root, owner, address, limits, u.NativeMailboxSource)
+	}
 }
 
 func (s *LifecycleStore) reconcileNativeMailboxContext(ctx context.Context, stateRoot, issuer, subject, localID, domain string, limits mailbox.Limits, disableOnly bool, prepare prepareStorage) (NativeAssignment, error) {
@@ -821,7 +845,7 @@ func (s *LifecycleStore) reconcileNativeMailboxLocked(ctx context.Context, root,
 			if e == nil && result.Source != a.Source {
 				e = mailbox.ErrPreparation
 			}
-		} else if d.Active {
+		} else if d.Active || disableOnly {
 			result.Source, e = prepare(ctx, root, owner, address, limits)
 		}
 		if e != nil {

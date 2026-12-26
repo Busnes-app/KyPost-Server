@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -195,6 +196,42 @@ func (s *Store) accountSnapshotByIDs(ctx context.Context, ids []string, filter b
 		return err
 	}
 	return tx.Commit()
+}
+
+// HoldPreparedStorage makes the account being published in table mode depend on the storage
+// prepared for it: both databases must still be there with that source, and nobody can drop
+// or replace them before this transaction ends. Only PublishPreparedSSOUser's prepare
+// callback may call it. The other side is mailbox's guard on dropping pending storage, which
+// takes the same rows FOR UPDATE and then looks for the account. In file mode it does
+// nothing: the directory fence alone covers that.
+func (s *Store) HoldPreparedStorage(stateRoot, id, source string) error {
+	if s.activeAccounts == nil {
+		return nil
+	}
+	stateSchema, statePath, err := dbbackend.SchemaName(filepath.Join(stateRoot, "users", id, "state.db"))
+	if err != nil {
+		return err
+	}
+	_, mailPath, err := dbbackend.SchemaName(filepath.Join(stateRoot, "users", id, "mailbox", "mailbox.db"))
+	if err != nil {
+		return err
+	}
+	for _, path := range slices.Sorted(slices.Values([]string{mailPath, statePath})) { // the order in which a drop locks them
+		var held string
+		if err := s.activeAccounts.QueryRowContext(s.accountsContext, `SELECT path FROM kypost_catalog.stores WHERE path=? FOR KEY SHARE`, path).Scan(&held); errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: the prepared storage is gone", ErrNativeAccountConflict)
+		} else if err != nil {
+			return err
+		}
+	}
+	var stored string
+	if err := s.activeAccounts.QueryRowContext(s.accountsContext, `SELECT value FROM `+dbbackend.QuoteIdent(stateSchema)+`.meta WHERE key='mail_source'`).Scan(&stored); err != nil {
+		return err
+	}
+	if stored != source {
+		return fmt.Errorf("%w: the prepared storage was replaced", ErrNativeAccountConflict)
+	}
+	return nil
 }
 
 func serializationFailure(err error) bool {
