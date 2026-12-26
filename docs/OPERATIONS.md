@@ -120,10 +120,11 @@ refuses a start without it in most cases, not in all.
 
 On a PostgreSQL server that other applications share, the command holds nothing of
 theirs up for long: each mailbox and each account's state has a short transaction of
-its own. Only two cover every account at once, local passwords and then sign-in
-tokens. With 10,000 accounts, each with a password, they took 2.6 and 1.1 seconds
-with PostgreSQL on the same machine. Allow several times that over a network. While
-one of them is open, PostgreSQL keeps what finished serializable transactions of
+its own. Only three cover every account at once: the notes of paired phones, local
+passwords and then sign-in tokens. With PostgreSQL on the same machine, the first
+took 0.2 seconds for 25,000 phones, the most it notes. The other two took 2.6 and 1.1
+seconds for 10,000 accounts, each with a password. Allow several times that over a
+network. While one of them is open, PostgreSQL keeps what finished serializable transactions of
 every database on the server read, so don't run it in the others' busiest hour.
 
 Its last step, after every fence and the release's marker, lets KyPost start again

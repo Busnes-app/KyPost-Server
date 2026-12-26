@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -218,19 +220,52 @@ func RestoredPhones(ctx context.Context, db interface {
 	return out, rows.Err()
 }
 
-// KeepRestoredPhones writes RestoredPhones' notes into the install's own store. A phone that
-// has a tombstone keeps it, and no note takes the place of one. Notes fill the table to half
-// of its limit at most, so that later removals find room: a phone past that has no note and
-// hears a plain 401.
+// KeepRestoredPhones writes RestoredPhones' notes into the install's own store. A tombstone
+// with the phone's present secret stays; one with another secret is of an earlier pairing and
+// gives way, as in RecordRevokedNativeDevices. Notes fill the table to half of its limit at
+// most, so that later removals find room: a phone past that has no note and hears a plain
+// 401. One transaction for all, or a repeat after a crash would count its own notes.
 func KeepRestoredPhones(ctx context.Context, tx *sql.Tx, notes []RevokedNativeDevice) error {
-	var n int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM revoked_native_devices`).Scan(&n); err != nil {
+	rows, err := tx.QueryContext(ctx, `SELECT device_id, secret_hash FROM revoked_native_devices`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	held := map[string]string{}
+	for rows.Next() {
+		var id, secretHash string
+		if err := rows.Scan(&id, &secretHash); err != nil {
+			return err
+		}
+		held[id] = secretHash
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return err
 	}
 	_, total := revokedNativeCaps()
-	for _, rec := range notes[:min(len(notes), max(total/2-n, 0))] {
+	room, keep := total/2-len(held), map[string]RevokedNativeDevice{} // by device: a statement may write a row only once
+	for _, rec := range notes {
+		secretHash, replaces := held[rec.DeviceID]
+		if _, twice := keep[rec.DeviceID]; twice || (replaces && secretHash == rec.SecretHash) {
+			continue
+		}
+		if !replaces {
+			if room <= 0 {
+				continue
+			}
+			room--
+		}
+		keep[rec.DeviceID] = rec
+	}
+	for some := range slices.Chunk(slices.Collect(maps.Values(keep)), 1000) {
+		args := make([]any, 0, 7*len(some))
+		for _, rec := range some {
+			args = append(args, rec.DeviceID, rec.UserID, rec.SecretHash, rec.RevokedAt, rec.ExpiresAt, rec.SSOSID, rec.SSOIssuedAt)
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO revoked_native_devices(device_id, user_id, secret_hash, revoked_at, expires_at, row_live, sign_in_again, sso_sid, sso_issued_at)
-			VALUES(?, ?, ?, ?, ?, 0, 1, ?, ?) ON CONFLICT(device_id) DO NOTHING`, rec.DeviceID, rec.UserID, rec.SecretHash, rec.RevokedAt, rec.ExpiresAt, rec.SSOSID, rec.SSOIssuedAt); err != nil {
+			VALUES (?, ?, ?, ?, ?, 0, 1, ?, ?)`+strings.Repeat(", (?, ?, ?, ?, ?, 0, 1, ?, ?)", len(some)-1)+`
+			ON CONFLICT(device_id) DO UPDATE SET user_id = excluded.user_id, secret_hash = excluded.secret_hash, revoked_at = excluded.revoked_at, expires_at = excluded.expires_at,
+			  row_live = 0, sign_in_again = 1, sso_sid = excluded.sso_sid, sso_issued_at = excluded.sso_issued_at`, args...); err != nil {
 			return err
 		}
 	}
@@ -238,12 +273,16 @@ func KeepRestoredPhones(ctx context.Context, tx *sql.Tx, notes []RevokedNativeDe
 }
 
 // NoteRestoredPhones does both on a staged restore, for the account whose state is in
-// accountDir; installDir has the install's own. A backup from before the table had
-// sso_sid keeps no notes.
+// accountDir; installDir has the install's own. A backup from before either table had a
+// device's sign-in gives no notes.
 func NoteRestoredPhones(ctx context.Context, installDir, accountDir, userID string, now time.Time) error {
+	signIn := func(tx *sql.Tx, table string) (ok bool, err error) {
+		err = tx.QueryRowContext(ctx, `SELECT count(*) = 2 FROM pragma_table_info(?) WHERE name IN ('sso_sid', 'sso_issued_at')`, table).Scan(&ok)
+		return ok, err
+	}
 	var notes []RevokedNativeDevice
-	if err := fenceStaged(accountDir, func(tx *sql.Tx, has tableTest) error {
-		ok, err := has("native_devices")
+	if err := fenceStaged(accountDir, func(tx *sql.Tx, _ tableTest) error {
+		ok, err := signIn(tx, "native_devices")
 		if err == nil && ok {
 			notes, err = RestoredPhones(ctx, tx, userID, now)
 		}
@@ -252,8 +291,7 @@ func NoteRestoredPhones(ctx context.Context, installDir, accountDir, userID stri
 		return err
 	}
 	return fenceStaged(installDir, func(tx *sql.Tx, _ tableTest) error {
-		var ok bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('revoked_native_devices') WHERE name = 'sso_sid')`).Scan(&ok); err != nil || !ok {
+		if ok, err := signIn(tx, "revoked_native_devices"); err != nil || !ok {
 			return err
 		}
 		return KeepRestoredPhones(ctx, tx, notes)
