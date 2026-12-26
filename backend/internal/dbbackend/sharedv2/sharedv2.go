@@ -323,7 +323,8 @@ func Release() (string, error) {
 // ones stay, because their servers still run during a rollout and changes are additive. Another
 // build with this release's number is refused too: in its place its servers would find
 // themselves unprovisioned at their next start. Nor does it record as provisioned what
-// somebody else gave a role of KyPost outside its schemas: provisioning gives nothing there.
+// somebody else gave a role of KyPost, or everybody, outside its schemas: provisioning gives
+// nothing there.
 func recordRelease(ctx context.Context, tx pgx.Tx) error {
 	release, err := Release()
 	if err != nil {
@@ -349,7 +350,7 @@ func recordRelease(ctx context.Context, tx pgx.Tx) error {
 		return err
 	}
 	if elsewhere != "" {
-		return fmt.Errorf("KyPost's roles own or may use something outside its schemas: %s; take that away and try again", elsewhere)
+		return fmt.Errorf("KyPost's roles, or everybody, may use more outside its schemas than PostgreSQL gives: %s; take that away and try again", elsewhere)
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO kypost_catalog.releases (n, definitions, rights)
 		VALUES ($1, $2, ARRAY(SELECT kypost_catalog.current_rights()))

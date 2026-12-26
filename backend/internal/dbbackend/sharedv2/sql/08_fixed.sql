@@ -29,9 +29,11 @@ ALTER TABLE kypost_catalog.releases ADD COLUMN IF NOT EXISTS rights TEXT[];
 
 -- Who owns and may use what in KyPost's schemas, a line for each: owners, grants to others
 -- (columns too), row security and its policies. Then the database itself, but for CONNECT,
--- and whatever else in it or in the cluster belongs or is granted to a role of KyPost, or
--- lets everybody create something: what a role may put elsewhere, KyPost's statements could
--- meet. Memberships are dbbackend.CheckRoleRights'. It is kept here, not in the servers, so that
+-- and what lies elsewhere: whatever in it or in the cluster belongs or is granted to a role
+-- of KyPost, or is granted to everybody and wasn't when PostgreSQL or an extension made it
+-- (pg_init_privs). A function anybody made is everybody's to call by default, so only those
+-- PostgreSQL or an extension restricts count. Provisioning refuses what lies elsewhere.
+-- Memberships are dbbackend.CheckRoleRights'. It is kept here, not in the servers, so that
 -- one of the release before compares what this provisioning wrote in the same words. The
 -- weekly partitions come and go (07_sysfn.sql #11): they count only once somebody else owns
 -- or may use one.
@@ -55,6 +57,19 @@ AS $fn$
         FROM pg_proc AS p JOIN ours AS o ON o.oid = p.pronamespace
     ), db AS (
         SELECT oid, datdba, COALESCE(datacl, acldefault('d', datdba)) AS acl FROM pg_database WHERE datname = current_database()
+    ), outside AS (
+        SELECT 'pg_class'::regclass AS classid, c.oid AS objid, 0 AS sub, c.relacl AS acl FROM pg_class AS c
+            WHERE c.oid NOT IN (SELECT oid FROM rels) AND c.relnamespace <> 'information_schema'::regnamespace
+        UNION ALL SELECT 'pg_class'::regclass, a.attrelid, a.attnum, a.attacl FROM pg_attribute AS a
+            WHERE a.attacl IS NOT NULL AND NOT a.attisdropped AND a.attrelid NOT IN (SELECT oid FROM rels)
+        UNION ALL SELECT 'pg_proc'::regclass, p.oid, 0, p.proacl FROM pg_proc AS p
+            WHERE EXISTS (SELECT 1 FROM pg_init_privs AS i WHERE i.classoid = 'pg_proc'::regclass AND i.objoid = p.oid)
+        UNION ALL SELECT 'pg_namespace'::regclass, n.oid, 0, n.nspacl FROM pg_namespace AS n WHERE n.oid NOT IN (SELECT oid FROM ours)
+        UNION ALL SELECT 'pg_parameter_acl'::regclass, oid, 0, paracl FROM pg_parameter_acl
+        UNION ALL SELECT 'pg_tablespace'::regclass, oid, 0, spcacl FROM pg_tablespace
+        UNION ALL SELECT 'pg_foreign_server'::regclass, oid, 0, srvacl FROM pg_foreign_server
+        UNION ALL SELECT 'pg_foreign_data_wrapper'::regclass, oid, 0, fdwacl FROM pg_foreign_data_wrapper
+        UNION ALL SELECT 'pg_largeobject'::regclass, oid, 0, lomacl FROM pg_largeobject_metadata
     ), acls AS (
         SELECT 'schema ' || nspname AS what, nspowner AS owner, COALESCE(nspacl, acldefault('n', nspowner)) AS acl FROM ours
         UNION ALL SELECT 'the database', datdba, acl FROM db
@@ -72,9 +87,12 @@ AS $fn$
         || CASE WHEN x.is_grantable THEN ' with the right to pass it on' ELSE '' END
         FROM acls AS a, aclexplode(a.acl) AS x WHERE x.grantee <> a.owner AND x.privilege_type <> 'CONNECT'
     UNION ALL SELECT 'the database belongs to ' || pg_get_userbyid(datdba) FROM db
-    UNION ALL SELECT 'schema ' || n.nspname || ' gives PUBLIC CREATE' FROM pg_namespace AS n, aclexplode(n.nspacl) AS x
-        WHERE n.oid NOT IN (SELECT oid FROM ours) AND x.grantee = 0 AND x.privilege_type = 'CREATE'
-    UNION ALL SELECT 'elsewhere: ' || pg_describe_object(d.classid, d.objid, d.objsubid)
+    UNION ALL SELECT 'elsewhere: ' || COALESCE(pg_describe_object(o.classid, o.objid, o.sub), 'something dropped just now') || ' gives PUBLIC ' || x.privilege_type
+        FROM outside AS o, aclexplode(o.acl) AS x
+        WHERE x.grantee = 0 AND NOT (o.classid = 'pg_namespace'::regclass AND x.privilege_type = 'USAGE')
+            AND NOT EXISTS (SELECT 1 FROM pg_init_privs AS i, aclexplode(i.initprivs) AS y
+                WHERE i.classoid = o.classid AND i.objoid = o.objid AND i.objsubid = o.sub AND y.grantee = 0 AND y.privilege_type = x.privilege_type)
+    UNION ALL SELECT 'elsewhere: ' || COALESCE(pg_describe_object(d.classid, d.objid, d.objsubid), 'something dropped just now')
         || CASE d.deptype WHEN 'o' THEN ' belongs to ' ELSE ' is granted to ' END || pg_get_userbyid(d.refobjid)
         FROM pg_shdepend AS d
         WHERE d.refclassid = 'pg_authid'::regclass AND d.dbid IN (0, (SELECT oid FROM db)) AND d.deptype IN ('o', 'a')

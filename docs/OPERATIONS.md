@@ -84,8 +84,8 @@ Provisioning also records who owns and may use what in KyPost's schemas, with th
 security, and who owns the database and may create something in it (not who may connect).
 A server refuses to start, and names up to five differences, when that is no longer so: a
 grant more or less, also to a role of your own, another owner, or a changed or switched-off
-policy. Give KyPost's roles nothing outside its schemas either: server and provisioning
-refuse that. Take the change back, or run the provisioning again, with the image of
+policy. Outside KyPost's schemas, give its roles nothing, and PUBLIC nothing that PostgreSQL
+doesn't give it itself: server and provisioning refuse that. Take the change back, or run the provisioning again, with the image of
 the newest release that provisioned this database. Do the latter also if a new major version
 of PostgreSQL words the policies differently.
 

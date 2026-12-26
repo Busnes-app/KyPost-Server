@@ -139,8 +139,12 @@ func TestServingRefusesWidenedRoles(t *testing.T) {
 	if err := e.super.QueryRow(ctx, `SELECT quote_ident(pg_get_userbyid(datdba)) FROM pg_database WHERE datname = current_database()`).Scan(&super); err != nil {
 		t.Fatal(err)
 	}
-	// Who may connect is the operator's business.
-	if _, err := e.super.Exec(ctx, `DO $$ BEGIN EXECUTE format('GRANT CONNECT ON DATABASE %I TO `+between+`', current_database()); END $$`); err != nil {
+	// Who may connect is the operator's business, and so are objects of theirs that give everybody
+	// nothing, or no more than a new function does.
+	if _, err := e.super.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pg_stat_statements; CREATE SCHEMA theirs; GRANT USAGE ON SCHEMA theirs TO PUBLIC;
+		CREATE TABLE theirs.numbers (n INT); GRANT SELECT ON theirs.numbers TO `+between+`;
+		CREATE FUNCTION theirs.one() RETURNS INT LANGUAGE sql AS 'SELECT 1'; GRANT EXECUTE ON FUNCTION theirs.one() TO `+between+`;
+		DO $$ BEGIN EXECUTE format('GRANT CONNECT ON DATABASE %I TO `+between+`', current_database()); END $$`); err != nil {
 		t.Fatal(err)
 	}
 	start := func() error {
@@ -187,7 +191,7 @@ func TestServingRefusesWidenedRoles(t *testing.T) {
 		{`DO $$ BEGIN EXECUTE format('ALTER DATABASE %I OWNER TO kypost', current_database()); END $$`, `DO $$ BEGIN EXECUTE format('ALTER DATABASE %I OWNER TO ` + super + `', current_database()); END $$`,
 			"not from provisioning: the database belongs to kypost"},
 		{`GRANT CREATE ON SCHEMA public TO PUBLIC`, `REVOKE CREATE ON SCHEMA public FROM PUBLIC`,
-			"not from provisioning: schema public gives PUBLIC CREATE"},
+			"not from provisioning: elsewhere: schema public gives PUBLIC CREATE"},
 		{`GRANT CREATE ON SCHEMA public TO kypost_system`, `REVOKE CREATE ON SCHEMA public FROM kypost_system`,
 			"not from provisioning: elsewhere: schema public is granted to kypost_system"},
 		{`CREATE SCHEMA planted AUTHORIZATION kypost`, `DROP SCHEMA planted`,
@@ -198,6 +202,16 @@ func TestServingRefusesWidenedRoles(t *testing.T) {
 			"not from provisioning: elsewhere: table pg_authid is granted to kypost"},
 		{`GRANT SET ON PARAMETER session_replication_role TO kypost`, `REVOKE SET ON PARAMETER session_replication_role FROM kypost`,
 			"not from provisioning: elsewhere: parameter session_replication_role is granted to kypost"},
+		{`GRANT SELECT ON pg_catalog.pg_authid TO PUBLIC`, `REVOKE SELECT ON pg_catalog.pg_authid FROM PUBLIC`,
+			"not from provisioning: elsewhere: table pg_authid gives PUBLIC SELECT"},
+		{`GRANT SELECT (rolpassword) ON pg_catalog.pg_authid TO PUBLIC`, `REVOKE SELECT (rolpassword) ON pg_catalog.pg_authid FROM PUBLIC`,
+			"not from provisioning: elsewhere: column rolpassword of table pg_authid gives PUBLIC SELECT"},
+		{`GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_file(TEXT) TO PUBLIC`, `REVOKE EXECUTE ON FUNCTION pg_catalog.pg_read_file(TEXT) FROM PUBLIC`,
+			"not from provisioning: elsewhere: function pg_read_file(text) gives PUBLIC EXECUTE"},
+		{`GRANT SET ON PARAMETER session_replication_role TO PUBLIC`, `REVOKE SET ON PARAMETER session_replication_role FROM PUBLIC`,
+			"not from provisioning: elsewhere: parameter session_replication_role gives PUBLIC SET"},
+		{`CREATE VIEW public.planted AS SELECT * FROM kypost_mail.messages; GRANT SELECT ON public.planted TO PUBLIC`, `DROP VIEW public.planted`,
+			"not from provisioning: elsewhere: view public.planted gives PUBLIC SELECT"},
 	} {
 		if err := start(); err != nil {
 			t.Fatalf("before %s: %v", x.widen, err)
