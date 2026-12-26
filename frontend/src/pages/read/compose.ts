@@ -57,17 +57,17 @@ export function buildReplyBody(email: InboxEmail, decrypted?: DecryptedView): st
 
 /**
  * hide: the user's own addresses, for the quoted header to leave out where some of them are masked,
- * so it never says which address belongs to which.
+ * so it never says which address belongs to which. Then it shows nothing but bare addresses: whoever
+ * wrote the message chose the names in it. Without hide the header is quoted as it is.
  */
-export function buildForwardBody(email: InboxEmail, decrypted?: DecryptedView, hide: string[] = []): string {
+export function buildForwardBody(email: InboxEmail, decrypted?: DecryptedView, hide?: string[]): string {
   const time = formatTimestamp(email.atUtc);
   // Without tags on both sides: a receipt can name a tagged address, the header the same one plain.
-  const hidden = new Set(hide.map((a) => plusBase(a).toLowerCase()));
+  const hidden = new Set(hide?.map((a) => plusBase(a).toLowerCase()));
   const isHidden = (a: string) => hidden.has(plusBase(a).toLowerCase());
-  const recipients = listAddressesFromText(email.sentTo ?? "");
-  const shown = recipients.filter((a) => !isHidden(a));
-  const sentTo = shown.length < recipients.length ? shown.join(", ") : email.sentTo || "-";
-  const sender = isHidden(firstAddressFromText(email.sender ?? "")) ? "" : email.sender || "-";
+  const bare = (addresses: string[]) => addresses.filter((a) => /^[^\s@"<>]+@[^\s@"<>]+$/.test(a) && !isHidden(a)).join(", ");
+  const sentTo = hide ? bare(listAddressesFromText(email.sentTo ?? "")) : email.sentTo || "-";
+  const sender = hide ? bare([firstAddressFromText(email.sender ?? "")]) : email.sender || "-";
   const subject = email.subject || "(no subject)";
   const quoted = displayBody(email, decrypted);
   const body = quoted.body;
@@ -111,9 +111,15 @@ export function replyFromAddress(email: InboxEmail, own: string[], delivered?: s
   return to ?? (masked.length > 0 ? null : "");
 }
 
-export function buildReplyAllRecipients(email: InboxEmail): { to: string; cc: string } {
+/**
+ * The sender in To, the others in Cc, without the user's own addresses, tagged or not: From alone says
+ * who answers. For a message the user wrote, everybody else in To; the sender only if nobody else is left.
+ */
+export function buildReplyAllRecipients(email: InboxEmail, own: string[] = []): { to: string; cc: string } {
   const sender = firstAddressFromText(email.sender || "");
   const senderKey = sender.toLowerCase();
+  const mine = new Set(own.map((a) => plusBase(a).toLowerCase()));
+  const isMine = (a: string) => mine.has(plusBase(a).toLowerCase());
   const recipients = [
     ...listAddressesFromText(email.sentTo || ""),
     ...listAddressesFromText(email.cc || "")
@@ -122,12 +128,13 @@ export function buildReplyAllRecipients(email: InboxEmail): { to: string; cc: st
   const seen = new Set<string>();
   for (const recipient of recipients) {
     const key = recipient.toLowerCase();
-    if (!recipient || key === senderKey || seen.has(key)) {
+    if (!recipient || key === senderKey || seen.has(key) || isMine(recipient)) {
       continue;
     }
     seen.add(key);
     cc.push(recipient);
   }
+  if (isMine(sender) && cc.length > 0) return { to: cc.join(", "), cc: "" };
   return { to: sender, cc: cc.join(", ") };
 }
 

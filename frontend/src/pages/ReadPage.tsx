@@ -1773,14 +1773,18 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     return !delivered && sentFromUnlisted(item) ? null : replyFromAddress(item, ownAddresses(), delivered, ownMailbox?.masked, folderKind === "sent");
   }
 
-  /** The addresses a forward leaves out of the header it quotes. */
-  function hiddenInForward(item: InboxEmail, delivered: string[] = []): string[] {
+  /** Every address known as the user's own, and those only this message shows to be. */
+  function allOwn(item: InboxEmail, delivered: string[] = []): string[] {
+    const own = [...mailboxes.flatMap((m) => m.addresses), accountAddress(), ...delivered];
+    return sentFromUnlisted(item) ? [...own, firstAddressFromText(item.sender ?? "")] : own;
+  }
+
+  /** The addresses a forward leaves out of the header it quotes; undefined when it quotes it as it is. */
+  function hiddenInForward(item: InboxEmail, delivered: string[] = []): string[] | undefined {
     // Without the list any address in the header may be the user's own.
     if (!mailboxesKnown) return [item.sender, item.sentTo].flatMap((a) => listAddressesFromText(a ?? ""));
-    const unlisted = delivered.filter((a) => !isListed(a));
-    if (sentFromUnlisted(item)) unlisted.push(firstAddressFromText(item.sender ?? ""));
-    if (unlisted.length === 0 && !mailboxes.some((m) => m.masked?.length)) return [];
-    return [...mailboxes.flatMap((m) => m.addresses), accountAddress(), ...unlisted];
+    if (delivered.every(isListed) && !sentFromUnlisted(item) && !mailboxes.some((m) => m.masked?.length)) return undefined;
+    return allOwn(item, delivered);
   }
 
   async function replyToSelectedEmail() {
@@ -1833,8 +1837,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
 
   async function replyAllToSelectedEmail() {
     if (!selected || !onOpenDraft) return;
-    const recipients = buildReplyAllRecipients(selected);
-    const { from } = await replyFrom(selected);
+    const { from, delivered } = await replyFrom(selected);
+    const recipients = buildReplyAllRecipients(selected, allOwn(selected, delivered));
     openDraft({
       from,
       sentTo: recipients.to,
