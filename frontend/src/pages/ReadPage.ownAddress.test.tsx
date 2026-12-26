@@ -39,6 +39,7 @@ let deliveredTo: () => Promise<string[] | undefined>;
 
 beforeEach(() => {
   vi.clearAllMocks();
+  message.sentTo = "list@example.net";
   window.localStorage.clear();
   deliveredTo = async () => [quiet];
   getJSON.mockImplementation(async (url: string) => {
@@ -57,12 +58,12 @@ beforeEach(() => {
   });
 });
 
-async function open() {
+async function open(props: { calendarOrigin?: string } = {}) {
   const onOpenDraft = vi.fn();
   const user = userEvent.setup();
   render(
     <MailboxContext.Provider value={{ mailboxes, selected: "" }}>
-      <MemoryRouter><ReadPage onOpenDraft={onOpenDraft} /></MemoryRouter>
+      <MemoryRouter><ReadPage onOpenDraft={onOpenDraft} {...props} /></MemoryRouter>
     </MailboxContext.Provider>
   );
   await user.click(await screen.findByText("Your order"));
@@ -83,10 +84,33 @@ describe("the address a message was delivered to", () => {
     expect(onOpenDraft.mock.calls[0][0]).toMatchObject({ from });
   });
 
+  it("forwards without the user's own addresses in the quoted header", async () => {
+    message.sentTo = "Bob <bob@example.com>, list@example.net";
+    const { user, onOpenDraft } = await open();
+    await user.click(await screen.findByRole("button", { name: "Forward", hidden: true }));
+    await waitFor(() => expect(onOpenDraft).toHaveBeenCalledTimes(1));
+    const { body } = onOpenDraft.mock.calls[0][0];
+    expect(body).not.toContain("bob@example.com");
+    expect(body).toContain("<strong>To:</strong> list@example.net</p>");
+  });
+
+  it.each([
+    ["the masked one", async () => [quiet], false],
+    ["a plus tag of the masked one", async () => ["quiet.otter.4821+x@example.com"], false],
+    ["none of this user's", async () => ["gone.fox.1234@example.com"], false],
+    ["the main one", async () => ["bob@example.com"], true]
+  ] as const)("offers a meeting only for mail to an address that may show: %s", async (_name, receipt, offered) => {
+    deliveredTo = receipt as unknown as typeof deliveredTo;
+    await open({ calendarOrigin: "https://cal.example" });
+    await screen.findByText("hello");
+    expect(screen.queryByRole("button", { name: "Reply with meeting", hidden: true }) !== null).toBe(offered);
+  });
+
   it("answers an invitation from it", async () => {
     const { user } = await open();
     await user.click(await screen.findByRole("button", { name: "Accept", hidden: true }));
     await user.click(await screen.findByRole("button", { name: "Send answer", hidden: true }));
+    expect(postJSON).not.toHaveBeenCalledWith("/api/calendar/rsvp", expect.anything());
     await waitFor(() => expect(postJSON).toHaveBeenCalledWith("/api/mail/send", expect.objectContaining({ from: quiet })));
   });
 });
