@@ -153,6 +153,8 @@ type CalendarSend struct {
 	SealedSend
 	Event, State, Code string
 	Queued             bool
+	// Stuck: it was being sent for longer than sealedBusy. It is waited for and replaced no more.
+	Stuck bool
 	// ClaimedAt is the attempt's lease alone. Arrival is the row's place among those about the same
 	// event, which a takeover never changes.
 	ClaimedAt, Arrival int64
@@ -244,9 +246,8 @@ WHERE user_id = ? AND event = ? AND mailbox = ? AND state = '' AND message_id <>
 		if !o.Queued && now.Unix()-o.ClaimedAt < int64(sealedTakeover/time.Second) {
 			wait = true
 		}
-		if busy == 0 || now.Unix()-busy < int64(sealedBusy/time.Second) {
-			older = append(older, o)
-		}
+		o.Stuck = busy != 0 && now.Unix()-busy >= int64(sealedBusy/time.Second)
+		older = append(older, o)
 	}
 	return older, wait, rows.Err()
 }

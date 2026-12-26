@@ -16,8 +16,10 @@ import (
 //
 // A new invitation, and a cancellation nobody expects any more, count when they are stored, so
 // that a list of guests can't pass together. A change counts when it has left: one that a newer
-// one replaced was never seen by the guest. What ends without leaving is taken back. A cancellation
-// that goes out in place of an invitation that hasn't left takes over its count.
+// one replaced was never seen by the guest. For the day of a person and of an organization the ones
+// that still wait count too, so that they can't leave together past it. What ends without leaving is
+// taken back. A cancellation that goes out in place of an invitation that hasn't left takes over its
+// count.
 
 const (
 	calendarNewPerPerson        = 25
@@ -29,6 +31,8 @@ const (
 	calendarOpenPerAddress      = 10
 	calendarChangesPerDay       = 3
 	calendarChangesPerLife      = 10
+	calendarChangesPerPerson    = 100
+	calendarChangesPerOrg       = 200
 	calendarLatePerPerson       = 25
 	calendarLatePerAddress      = 5
 )
@@ -103,6 +107,21 @@ func (s *Store) CountCalendarSend(ctx context.Context, c CalendarCount, now time
 		}
 		return full
 	}
+	// changed holds the changes of a person or an organization: those that left, and those that may
+	// still leave. This message replaces a waiting one about the same invitation, unless that one is
+	// just being sent.
+	changed := func(n int, column, value string) error {
+		var count int
+		var oldest int64
+		if err := tx.QueryRowContext(ctx, `SELECT count(*), coalesce(min(at), 0) FROM (
+ SELECT at FROM calendar_invite_counts WHERE at > ? AND kind = 'change' AND `+column+` = ?
+ UNION ALL SELECT s.expires_at - ? FROM calendar_open_invites o JOIN calendar_sealed_sends s ON s.user_id = o.user_id AND s.event = o.event
+ WHERE o.`+column+` = ? AND s.kind = 'change' AND s.state = '' AND (s.event <> ? OR s.busy_since > 0)) c`, day, value, sendDay, value, c.Event).Scan(&count, &oldest); err != nil || count < n {
+			return err
+		}
+		wait = max(wait, time.Duration(min(max(oldest-day, 1), sendDay))*time.Second)
+		return ErrInviteLimit
+	}
 	atOnce := func(n int, where string, args ...any) error {
 		var count int
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM calendar_open_invites WHERE `+where, args...).Scan(&count); err != nil || count < n {
@@ -133,8 +152,9 @@ func (s *Store) CountCalendarSend(ctx context.Context, c CalendarCount, now time
 			within(calendarLatePerAddress, ErrInviteLimit, `kind = 'late' AND user_id = ? AND address = ?`, c.UserID, c.Address))
 	case open && left:
 		kind = CalendarChange
-		if err = within(calendarChangesPerDay, ErrInviteLimit, `kind = 'change' AND event = ?`, c.Event); changes >= calendarChangesPerLife {
-			err = ErrTooManyChanges
+		if err = errors.Join(within(calendarChangesPerDay, ErrInviteLimit, `kind = 'change' AND event = ?`, c.Event),
+			changed(calendarChangesPerPerson, "user_id", c.UserID), changed(calendarChangesPerOrg, "org", c.Org)); changes >= calendarChangesPerLife {
+			err, wait = ErrTooManyChanges, 0
 		}
 	case open: // it replaces the first one, which hasn't left and is counted
 		kind, counted = CalendarNew, CalendarNew
@@ -209,7 +229,7 @@ func settleCalendarCount(ctx context.Context, tx *sql.Tx, messageID string, left
 	case kind == CalendarNew:
 		run(`UPDATE calendar_open_invites SET reached = 1 WHERE event = ?`, event)
 		// It keeps its count, so a cancellation that came meanwhile is free.
-		run(`DELETE FROM calendar_invite_counts WHERE id IN (SELECT message_id FROM calendar_sealed_sends WHERE user_id = ? AND event = ? AND kind = 'cancel')`, user, event)
+		run(`DELETE FROM calendar_invite_counts WHERE event = ? AND id IN (SELECT message_id FROM calendar_sealed_sends WHERE user_id = ? AND event = ? AND kind = 'cancel')`, event, user, event)
 	case kind == CalendarChange:
 		run(`UPDATE calendar_open_invites SET changes = changes + 1 WHERE event = ?`, event)
 		run(`INSERT INTO calendar_invite_counts (id, kind, event, user_id, org, address, at)

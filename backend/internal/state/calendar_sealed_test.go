@@ -120,6 +120,9 @@ func TestCalendarSendRows(t *testing.T) {
 		rows, wait, err := s.OlderCalendarSends(ctx, r, now)
 		var jobs []string
 		for _, o := range rows {
+			if o.Stuck {
+				o.Job += " stuck"
+			}
 			jobs = append(jobs, o.Job)
 		}
 		if err != nil || wait != wantWait || !slices.Equal(jobs, want) {
@@ -150,7 +153,7 @@ func TestCalendarSendRows(t *testing.T) {
 	must(s.NoteCalendarBusy(ctx, []CalendarSend{first}, later))
 	must(s.NoteCalendarBusy(ctx, []CalendarSend{first}, later.Add(10*time.Minute)))
 	older(newer, later.Add(14*time.Minute), false, "j1")
-	older(newer, later.Add(15*time.Minute), false)
+	older(newer, later.Add(15*time.Minute), false, "j1 stuck")
 
 	must(s.NoteSealedSendEnd(ctx, "j1", "superseded"))
 	must(s.EndCalendarSend(ctx, "m1", "failed", "superseded", at))

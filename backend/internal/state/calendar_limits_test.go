@@ -170,6 +170,85 @@ func TestCalendarChangesOfAnInvitation(t *testing.T) {
 	l.want(CalendarAnswer, nil)(send("REPLY"))
 }
 
+// Changes have a day's limit for a person and for an organization. The ones that wait count too,
+// one that ended unsent doesn't, and cancellations always go.
+func TestCalendarChangesOfADay(t *testing.T) {
+	for name, c := range map[string]struct {
+		n    int
+		user func(int) string
+	}{
+		"person":       {calendarChangesPerPerson, one("u")},
+		"organisation": {calendarChangesPerOrg, func(i int) string { return fmt.Sprint("u", i%4) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLimits(t)
+			open := func(user, org, event string) {
+				t.Helper()
+				if _, err := l.db.Exec(`INSERT INTO calendar_open_invites (event, user_id, org, address, repeats, ends, reached, changes) VALUES (?, ?, ?, 'a', 0, ?, 1, 0)`,
+					event, user, org, l.at.Add(72*time.Hour).Unix()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			event := func(i int) string { return fmt.Sprint("e", i) }
+			try := func(i int, method string) (string, error) { return l.send(c.user(i), "o", event(i), "a", method) }
+			for i := range c.n + 1 {
+				open(c.user(i), "o", event(i))
+			}
+			start := l.at
+			for i := range c.n {
+				l.want(CalendarChange, nil)(try(i, "REQUEST"))
+				if i%2 == 0 { // the others wait
+					l.end(event(i), "handed_over", "")
+				}
+			}
+			l.want("", ErrInviteLimit)(try(c.n, "REQUEST"))
+			l.want("", ErrInviteLimit)(try(0, "REQUEST"))
+			l.want(CalendarCancel, nil)(try(0, "CANCEL"))
+			open("w", "p", "other")
+			l.want(CalendarChange, nil)(l.send("w", "p", "other", "a", "REQUEST"))
+
+			// It takes the place of the waiting one about the same invitation, if that hasn't started.
+			waiting := l.ids[event(1)]
+			l.want(CalendarChange, nil)(try(1, "REQUEST"))
+			if err := l.EndCalendarSend(t.Context(), waiting, "failed", "superseded", l.at); err != nil {
+				t.Fatal(err)
+			}
+			if err := l.NoteCalendarBusy(t.Context(), []CalendarSend{{SealedSend: SealedSend{MessageID: l.ids[event(1)]}}}, l.at); err != nil {
+				t.Fatal(err)
+			}
+			l.want("", ErrInviteLimit)(try(1, "REQUEST"))
+
+			// One that ended unsent frees its place, one that may have left doesn't.
+			l.end(event(3), "failed", "uncertain")
+			l.want("", ErrInviteLimit)(try(c.n, "REQUEST"))
+			l.end(event(5), "failed", "expired")
+			l.want(CalendarChange, nil)(try(c.n, "REQUEST"))
+			l.want("", ErrInviteLimit)(try(5, "REQUEST"))
+
+			// Those that left a day ago make room for as many again.
+			l.at = start.Add(24 * time.Hour)
+			l.want(CalendarChange, nil)(try(5, "REQUEST"))
+		})
+	}
+}
+
+// An invitation that has left gives back only what a cancellation of the same event counted.
+func TestCalendarInvitationSettlesItsOwnEvent(t *testing.T) {
+	l := newLimits(t)
+	l.want(CalendarNew, nil)(l.send("u", "o", "e", "a", "REQUEST"))
+	invitation := l.ids["e"]
+	l.want(CalendarCancel, nil)(l.send("u", "o", "e", "a", "CANCEL"))
+	if _, err := l.db.Exec(`UPDATE calendar_invite_counts SET event = 'f' WHERE id = ?`, l.ids["e"]); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.EndCalendarSend(t.Context(), invitation, "handed_over", "", l.at); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := l.CalendarInvitesLeft(t.Context(), "u", "o", l.at); err != nil || n != 23 {
+		t.Fatal(n, err)
+	}
+}
+
 // A cancellation that goes out in place of an invitation that hasn't left takes over its count, and
 // is free as soon as the invitation turns out to have left. It is never refused.
 func TestCalendarCancelInPlaceOfAnInvitation(t *testing.T) {

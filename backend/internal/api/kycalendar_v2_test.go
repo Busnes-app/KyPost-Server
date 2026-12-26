@@ -693,13 +693,20 @@ func TestCalendarSendLimits(t *testing.T) {
 	if job = send("CANCEL", "guest25@outside.test", "queued"); job.CalendarKind != state.CalendarCancel || charged() != before {
 		t.Error("a cancellation:", job.CalendarKind, charged(), before)
 	}
+	// It left after a newer one had stopped waiting for it, so the next one is late.
+	fx.exec(filepath.Join(fx.srv.userStateDir(fx.a.ID), "mailbox", "mailbox.db"), mailbox.Kind, `UPDATE outbox_deliveries SET state='accepted'`)
+	fx.exec(filepath.Join(fx.srv.stateDir, "state.db"), state.Kind, `UPDATE calendar_sealed_sends SET busy_since = 1 WHERE state = '' AND kind = 'cancel'`)
+	if job = send("CANCEL", "guest25@outside.test", "queued"); job.CalendarKind != state.CalendarLate || charged() != before+1 {
+		t.Error("a second cancellation:", job.CalendarKind, charged(), before)
+	}
+	before = charged()
 	if job = send("CANCEL", "nobody@outside.test", "queued"); job.CalendarKind != state.CalendarLate || charged() != before+1 {
 		t.Error("a late cancellation:", job.CalendarKind, charged(), before)
 	}
 }
 
 // The last tenth of the server's outside budget lets the cancellation of an open invitation through,
-// not an invitation and not a cancellation nobody expects.
+// not an invitation, not a change and not a cancellation nobody expects.
 func TestCalendarBudgetReserve(t *testing.T) {
 	fx := newCalendarFixture(t)
 	t.Setenv("KYPOST_CALENDAR_SENDING_KEYS_FILE", "/run/keys")
@@ -707,7 +714,7 @@ func TestCalendarBudgetReserve(t *testing.T) {
 	for _, c := range []struct {
 		method, guest string
 		used          int
-	}{{"REQUEST", "first", 1}, {"REQUEST", "second", 9}, {"CANCEL", "third", 9}, {"CANCEL", "first", 10}} {
+	}{{"REQUEST", "first", 1}, {"REQUEST", "second", 9}, {"REQUEST", "first", 9}, {"CANCEL", "third", 9}, {"CANCEL", "first", 10}} {
 		to := c.guest + "@outside.test"
 		if status, got := fx.post(fx.body(fx.mail(c.method, to), fx.event(c.method, fx.from, to, 0))); status != 202 || got != "queued" {
 			t.Fatal(c.method, status, got)

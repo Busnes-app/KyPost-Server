@@ -149,8 +149,8 @@ Counted in KyPost, per guest, with keyed hashes (4.6):
 
 | | |
 |---|---|
-| Person | 25 new invitations in 24 hours, 100 open; to the same address 3 new in 24 hours, 10 open |
-| Organization | 100 new in 24 hours, 5 of them to the same address |
+| Person | 25 new invitations in 24 hours, 100 open; to the same address 3 new in 24 hours, 10 open. 100 changes in 24 hours |
+| Organization | 100 new in 24 hours, 5 of them to the same address. 200 changes in 24 hours |
 | One address, across all senders | 20 new in 24 hours, then `409 address_limit` with a general text |
 | One open invitation | 3 changes in 24 hours, 10 over its life. Then `invite_limit` for the day, `too_many_changes` for good |
 | Cancellation of an open invitation | Free, never refused by a limit, one for each |
@@ -165,13 +165,14 @@ Counted in KyPost, per guest, with keyed hashes (4.6):
   number of open invitations answers `too_many_open`.
 - What KyPost refused, or what ended without leaving, isn't counted.
 - A new invitation and a cancellation without an open entry count when KyPost takes them, a change when
-  it has left. So a change that a newer one replaced (3b) never counts.
+  it has left. So a change that a newer one replaced (3b) never counts. For the 100 and 200 changes
+  of a person and an organization, the ones that still wait count too, until they end.
 - **Hourly limits don't apply to calendar mail,** neither the person's nor the organization's: a list
   has up to 25 guests. New invitations, answers and cancellations without an open entry count towards
   the day's recipients. Changes and cancellations of open invitations don't.
-- **A tenth of the installation's daily budget is reserved:** ordinary mail, new invitations
-  and cancellations without an open entry stop at 90 %; changes and cancellations of open invitations
-  go on to 100 %. Beyond that, mail waits until it expires, a
+- **A tenth of the installation's daily budget is reserved:** ordinary mail, new
+  invitations, changes and cancellations without an open entry stop at 90 %; only cancellations of
+  open invitations go on to 100 %. Beyond that, mail waits until it expires, a
   cancellation too. The page then shows *Not sent* and offers "Try again".
 
 ### 3d. The mail

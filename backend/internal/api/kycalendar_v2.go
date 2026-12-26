@@ -326,7 +326,7 @@ func (s *Server) calendarQueue(ctx context.Context, u users.User, row state.Cale
 		if err != nil {
 			return "", errUnavailable
 		}
-		if end == "" {
+		if end == "" && !o.Stuck {
 			waiting = append(waiting, o)
 		}
 	}
@@ -391,7 +391,7 @@ func (s *Server) calendarQueue(ctx context.Context, u users.User, row state.Cale
 		}
 		for _, o := range ends {
 			if _, _, err := s.calendarEnd(settle, o); err != nil {
-				s.logger.Error("kycalendar send not settled yet", "correlation_id", o.Job, "error", err.Error())
+				s.logger.Error("kycalendar send not settled yet", "correlation_id", o.Job, "error", "storage unavailable")
 			}
 		}
 	}
@@ -704,7 +704,8 @@ func (s *Server) calendarEnd(ctx context.Context, row state.CalendarSend) (end, 
 }
 
 // calendarEndOf is what KyCalendar hears of a delivery that ended as st, "" while it hasn't. noted
-// is the reason written down before.
+// is the reason written down before. A quarantined delivery still waits: only one that surely hasn't
+// left is quarantined, and a newer message or its expiry ends it.
 func calendarEndOf(st, noted string) (end, code string) {
 	switch st {
 	case "accepted":
