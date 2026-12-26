@@ -67,9 +67,15 @@ export const openpgpEngine: PgpEngine = {
       revoked: [
         ...(await key.isRevoked() ? [key.getFingerprint().toUpperCase()] : []),
         ...(await Promise.all(key.subkeys.map(async s => s.revocationSignatures.length > 0 ? [s.getFingerprint().toUpperCase()] : []))).flat()
-      ]
+      ],
+      addressSecret: false
     };
   },
+
+  // openpgp.js calculates no keys; the interop of the calculated ones is ky-primitives' to test.
+  async newAddressSecret() { throw new Error("not in openpgp.js"); },
+  async addressKey() { throw new Error("not in openpgp.js"); },
+  async messageKeys() { throw new Error("not in openpgp.js"); },
 
   async encrypt({ text, encryptionKeys, signingKey }) {
     const o = await pgp();
