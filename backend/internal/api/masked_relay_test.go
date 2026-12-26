@@ -2,14 +2,17 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -244,8 +247,71 @@ func TestMaskedCreateNeedsAServedOrg(t *testing.T) {
 			if st := must1(config.LoadUserSettings(fx.srv.userSettingsPath(fx.a.ID))); len(st.MaskedAddresses) != 0 {
 				t.Errorf("saved %d records", len(st.MaskedAddresses))
 			}
+			// Switched off after the admission, while the address is being made: no working address.
+			setOrg(t, db, orgA, "active", true, `{}`)
+			reader := rand.Reader
+			t.Cleanup(func() { rand.Reader = reader })
+			relayCode = func(cell string) (string, bool) {
+				rand.Reader = &onFirstRead{Reader: reader, do: tc.set}
+				return prev(cell)
+			}
+			r = r.Clone(r.Context())
+			r.Body = io.NopCloser(strings.NewReader(`{"domain":"example.test"}`))
+			w = httptest.NewRecorder()
+			fx.srv.handleMaskedCreate(w, r)
+			rand.Reader, relayCode = reader, prev
+			if w.Code != http.StatusServiceUnavailable && w.Code != http.StatusNotFound {
+				t.Errorf("changed after the admission: %d %s", w.Code, w.Body)
+			}
+			if err := db.QueryRow(`SELECT count(*) FROM masked_creations WHERE org_id=?`, orgA).Scan(&charged); err != nil || charged != 1 {
+				t.Errorf("%d charges, %v; want the admission's", charged, err)
+			}
+			st := must1(config.LoadUserSettings(fx.srv.userSettingsPath(fx.a.ID)))
+			if len(st.MaskedAddresses) != 1 || st.MaskedAddresses[0].State != "deleted" {
+				t.Fatalf("records %+v, want one deleted", st.MaskedAddresses)
+			}
+			if x := must1(fx.srv.ssoLifecycle.NativeAddress(st.MaskedAddresses[0].Address)); x.State != "reserved" {
+				t.Errorf("ledger state %q, want reserved", x.State)
+			}
+			if err := os.Remove(fx.srv.userSettingsPath(fx.a.ID)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`DELETE FROM masked_creations`); err != nil {
+				t.Fatal(err)
+			}
 		})
 	}
+}
+
+// The org's cap is the one in force at the admission, not one read before it.
+func TestMaskedCreateReadsTheCapAtTheAdmission(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	db := fx.srv.tenancy
+	for quotas, want := range map[string]string{
+		`{"maskedPerOrg":0}`:  "as its plan allows (0 per 24 hours)",
+		`{"maskedPerUser":0}`: "masked address limit reached (0)",
+		`{"maskedPerDay":0}`:  "too many masked addresses made today (0 per 24 hours)",
+	} {
+		setOrg(t, db, orgA, "active", true, `{}`)
+		prev := relayCode
+		relayCode = func(cell string) (string, bool) { setOrg(t, db, orgA, "active", true, quotas); return prev(cell) }
+		w := fx.call(fx.a, http.MethodPost, "/api/addresses/masked", `{"domain":"example.test"}`, nil)
+		relayCode = prev
+		if w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), want) {
+			t.Errorf("%s: %d %s", quotas, w.Code, w.Body)
+		}
+	}
+}
+
+type onFirstRead struct {
+	io.Reader
+	once sync.Once
+	do   func()
+}
+
+func (r *onFirstRead) Read(p []byte) (int, error) {
+	r.once.Do(r.do)
+	return r.Reader.Read(p)
 }
 
 // Through the route in multi mode: a member's masked address carries its org's cell's code;

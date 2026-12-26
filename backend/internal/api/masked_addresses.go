@@ -308,27 +308,24 @@ type maskedCaps struct {
 // a missing key. org is AuthContext.OrgID, so only the caller's own org's keys apply. An org
 // with no cached row (the staff org can have none) reads as no keys: the defaults.
 func (s *Server) maskedCapsFor(ctx context.Context, org string) (maskedCaps, error) {
-	caps := maskedCaps{live: maskedLimit, perDay: maskedPerDay}
 	if !s.multiTenant() {
-		return caps, nil
+		return maskedCaps{live: maskedLimit, perDay: maskedPerDay}, nil
 	}
 	o, err := tenancy.LookupOrg(ctx, s.tenancy, org)
-	if err != nil {
-		return caps, err
-	}
-	q := o.Quotas
+	return maskedCapsOf(o.Quotas), err
+}
+
+// maskedCapsOf reads the caps in one org's quotas.
+func maskedCapsOf(q tenancy.Quotas) maskedCaps {
+	orgPerDay := q.MaskedOrgPerDay()
+	caps := maskedCaps{live: maskedLimit, perDay: maskedPerDay, orgPerDay: &orgPerDay}
 	if q.MaskedPerUser != nil {
 		caps.live = *q.MaskedPerUser
 	}
 	if q.MaskedPerDay != nil {
 		caps.perDay = *q.MaskedPerDay
 	}
-	orgPerDay := int64(tenancy.DefaultMaskedPerOrg)
-	if q.MaskedPerOrg != nil {
-		orgPerDay = *q.MaskedPerOrg
-	}
-	caps.orgPerDay = &orgPerDay
-	return caps, nil
+	return caps
 }
 
 // writeAddresses answers the caller's address settings. A record the ledger
@@ -467,11 +464,6 @@ func (s *Server) handleMaskedCreate(w http.ResponseWriter, r *http.Request) {
 		s.answerMasked(w, userID, "create_masked", err)
 		return
 	}
-	caps, err := s.maskedCapsFor(r.Context(), ac.OrgID)
-	if err != nil {
-		s.answerMasked(w, userID, "create_masked", err)
-		return
-	}
 	var created config.MaskedAddress
 	err = s.withMaskedSettings(r.Context(), userID, func(ctx context.Context, st *config.UserSettings, save func() error) error {
 		now := time.Now()
@@ -484,21 +476,24 @@ func (s *Server) handleMaskedCreate(w http.ResponseWriter, r *http.Request) {
 				recent++
 			}
 		}
-		if int64(live) >= caps.live {
-			return fmt.Errorf("%w (%d); delete one you no longer use", errMaskedLimit, caps.live)
-		}
-		if int64(recent) >= caps.perDay {
-			return fmt.Errorf("%w (%d per 24 hours); try again later", errMaskedRate, caps.perDay)
+		member := func(caps maskedCaps) error {
+			if int64(live) >= caps.live {
+				return fmt.Errorf("%w (%d); delete one you no longer use", errMaskedLimit, caps.live)
+			}
+			if int64(recent) >= caps.perDay {
+				return fmt.Errorf("%w (%d per 24 hours); try again later", errMaskedRate, caps.perDay)
+			}
+			return nil
 		}
 		// The org's cap last, so a member's own refusal spends none of it. It also refuses an
 		// org switched off since maskedRelayCode.
-		if caps.orgPerDay != nil {
-			if err := s.orgGate().AdmitMaskedCreation(r.Context(), ac.OrgID, *caps.orgPerDay, now); err != nil {
-				if errors.Is(err, tenancy.ErrMaskedOrgQuota) {
-					return fmt.Errorf("%w (%d per 24 hours); try again later", err, *caps.orgPerDay)
-				}
+		if s.multiTenant() {
+			err := s.orgGate().AdmitMaskedCreation(r.Context(), ac.OrgID, now, func(q tenancy.Quotas) error { return member(maskedCapsOf(q)) })
+			if err != nil {
 				return err
 			}
+		} else if err := member(maskedCaps{live: maskedLimit, perDay: maskedPerDay}); err != nil {
+			return err
 		}
 		for range 5 {
 			address, err := randomMaskedAddress(domain, code)
@@ -521,12 +516,21 @@ func (s *Server) handleMaskedCreate(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			_, err = s.ssoLifecycle.AddNativeAlias(context.WithoutCancel(ctx), s.stateDir, mailboxID, address)
-			if err == nil || errors.Is(err, sso.ErrNativeRoutesPending) {
-				return nil
-			}
-			if !maskedRefused(err) {
-				// It may be in the ledger all the same, and then receives mail: the person must
-				// see it. The sweep settles the record if it isn't.
+			if err == nil || !maskedRefused(err) {
+				// Served after the last write too, else an org switched off since the admission
+				// would keep a working address.
+				if s.multiTenant() {
+					ctx := context.WithoutCancel(ctx)
+					if serveErr := s.orgServe(ctx, ac.OrgID); serveErr != nil {
+						st.MaskedAddresses[len(st.MaskedAddresses)-1].State = "deleted"
+						return errors.Join(serveErr, save(), s.maskedClose(ctx, address))
+					}
+				}
+				if errors.Is(err, sso.ErrNativeRoutesPending) {
+					return nil
+				}
+				// Any other error: it may be in the ledger all the same, and then receives mail,
+				// so the person must see it. The sweep settles the record if it isn't.
 				return err
 			}
 			st.MaskedAddresses = st.MaskedAddresses[:len(st.MaskedAddresses)-1]
