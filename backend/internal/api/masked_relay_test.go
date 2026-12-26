@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
@@ -101,27 +100,31 @@ func TestMaskedRelayLocalPart(t *testing.T) {
 	}
 }
 
+// Generated addresses skip KyIdentity's reserved-name check, so no pair of words may spell a
+// name it reserves inside an address (KyIdentity internal/store/reserved_match.go, the brands
+// it looks for anywhere). Its other names reserve a whole local part, which never fits here.
+func TestMaskedWordsAreNotReserved(t *testing.T) {
+	brands := strings.Fields("microsoft google oracle meta facebook apple visa mastercard paypal stripe fedex krotri zentri busnes kyidentity kysignon kypost kymessage kymessages kycalendar kydrive kynotes kyvault kyguard kypulse kyyard kyverify kysecurity")
+	// KyIdentity ignores the dots and reads "rn" as "m".
+	look := func(s string) string { return strings.ReplaceAll(s, "rn", "m") }
+	for _, adjective := range maskedAdjectives {
+		for _, animal := range maskedAnimals {
+			for _, brand := range brands {
+				if strings.Contains(look(adjective+animal), look(brand)) {
+					t.Errorf("%s.%s contains the reserved name %q", adjective, animal, brand)
+				}
+			}
+		}
+	}
+}
+
 // Through the route in multi mode: a member's masked address carries its org's cell's code;
 // an org of a cell with no code, or of a cell not served, gets no address at all.
 func TestMaskedCreateUsesTheOrgsCellCode(t *testing.T) {
 	fx, _ := newOrgFixture(t)
-	var mu sync.Mutex
-	var deniedAddress, deniedTarget, allowedTarget string
-	namePolicyFixture(t, fx.srv, func(w http.ResponseWriter, check suiteNameRequest) {
-		mu.Lock()
-		defer mu.Unlock()
-		if check.Org != orgA || len(check.Claims) != 1 || check.Claims[0].Field != "native_address" {
-			t.Error("masked claim was not checked as a native address on the caller's org")
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if deniedAddress == "" {
-			deniedAddress, deniedTarget = check.Claims[0].Value, check.Target
-			w.WriteHeader(http.StatusConflict)
-			return
-		}
-		allowedTarget = check.Target
-		allowTestName(w, check)
+	namePolicyFixture(t, fx.srv, func(w http.ResponseWriter, _ suiteNameRequest) {
+		t.Error("a generated address was sent to the reserved-name check")
+		w.WriteHeader(http.StatusBadRequest)
 	})
 	create := func() (int, string) {
 		w := fx.call(fx.a, "POST", "/api/addresses/masked", `{"domain":"example.test"}`, nil)
@@ -133,14 +136,9 @@ func TestMaskedCreateUsesTheOrgsCellCode(t *testing.T) {
 	if code != 200 || !regexp.MustCompile(`^[a-z]+\.[a-z]+\.q[a-z2-7]{6}@example\.test$`).MatchString(address) {
 		t.Fatalf("multi-mode masked address %d %q, want cell %s's code", code, address, testCell)
 	}
-	mu.Lock()
-	if deniedTarget == "" || allowedTarget == "" || deniedTarget == allowedTarget || deniedAddress == address {
-		t.Error("the rejected generation was not replaced by a new claim")
+	if got, err := fx.srv.ssoLifecycle.NativeAddress(address); err != nil || got.State != "active" {
+		t.Fatalf("created address in the ledger: %q, %v", got.State, err)
 	}
-	if rejected, err := fx.srv.ssoLifecycle.NativeAddress(deniedAddress); err != nil || rejected.Address != "" {
-		t.Errorf("a denied generated alias reached the ledger: %v", err)
-	}
-	mu.Unlock()
 	setRegion := func(region string) {
 		t.Helper()
 		if _, err := fx.srv.tenancy.Exec(`UPDATE orgs SET home_region=?`, region); err != nil {

@@ -49,6 +49,9 @@ var (
 	errMaskedNote    = errors.New("note must be at most 100 characters")
 )
 
+// The server draws every masked address from these words, so KyIdentity's reserved-name policy
+// isn't asked (docs/RESERVED_NAMES.md); TestMaskedWordsAreNotReserved keeps the words clear of it.
+//
 // Masked local parts read "<adjective>.<animal>.<4 digits>": about 40 million
 // per domain, so a guess rarely reaches a live one.
 var (
@@ -502,13 +505,6 @@ func (s *Server) handleMaskedCreate(w http.ResponseWriter, r *http.Request) {
 			} else if x.Address != "" {
 				continue
 			}
-			decision, err := s.checkNativeName(r.Context(), ac.OrgID, address)
-			if errors.Is(err, tenancy.ErrNameUnavailable) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
 			created = config.MaskedAddress{Address: address, Note: note, State: "active", CreatedAt: now.Unix()}
 			if lifetime > 0 {
 				created.ExpiresAt = now.Add(lifetime).Unix()
@@ -521,7 +517,6 @@ func (s *Server) handleMaskedCreate(w http.ResponseWriter, r *http.Request) {
 			}
 			_, err = s.ssoLifecycle.AddNativeAlias(context.WithoutCancel(ctx), s.stateDir, mailboxID, address)
 			if err == nil || errors.Is(err, sso.ErrNativeRoutesPending) {
-				s.auditNameDecision(decision, "create_masked", mailboxID)
 				return nil
 			}
 			if !maskedRefused(err) {
