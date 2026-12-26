@@ -1,5 +1,7 @@
 // The CSS a sender may keep in the framed read view and in print (emailHtml.ts
 // processFramedEmailHtml). Everywhere else a sender's CSS is dropped whole.
+// cleanStyle handles one declaration block; cleanSheet handles <style>, and
+// puts every rule's block through cleanStyle.
 //
 // An allowlist over what the browser's own CSS parser understood, written out
 // again from the parsed result. Never match on the raw attribute text: escapes,
@@ -76,4 +78,134 @@ export function setsColour(style: CSSStyleDeclaration): boolean {
   const ink = style.getPropertyValue("color");
   const paper = style.getPropertyValue("background-color");
   return (isAllowedValue(ink) && !noInk.test(ink)) || (isAllowedValue(paper) && !noPaper.test(paper));
+}
+
+/** The attribute on the element that stands in for the message's <body>. */
+export const SCOPE = "data-mail";
+
+// What one selector may be made of, read left to right from the browser's own
+// serialized text. Anything else drops the whole rule: strings with odd
+// characters, functions such as :is() and :has(), pseudo-elements.
+const name = String.raw`(?:[\w-]|[^\x00-\x7f]|\\[:./%!+])+`;
+const selectorToken = new RegExp(
+  String.raw`(?<comma>\s*,\s*)|(?<join>\s*[>+~]\s*|\s+)|(?<type>\*|[a-z][\w-]*)|(?<part>[.#]${name}|\[[\w-]+(?:[~|^$*]?="[\w \-:;#%./]*"(?: i)?)?\]|:(?:link|visited|hover|active|focus|root|first-child|last-child|only-child|first-of-type|last-of-type|nth-(?:last-)?(?:child|of-type)\([\dn+\- a-z]{1,20}\))(?![\w(-]))`,
+  "iuy"
+);
+
+type Compound = { join: string; type: string; rest: string };
+
+/** A selector list as compounds, or null when any of it is not allowed. */
+function readSelectors(text: string): Compound[][] | null {
+  const list: Compound[][] = [[{ join: "", type: "", rest: "" }]];
+  selectorToken.lastIndex = 0;
+  while (selectorToken.lastIndex < text.length) {
+    const found = selectorToken.exec(text)?.groups;
+    if (!found) return null;
+    const selector = list[list.length - 1];
+    const last = selector[selector.length - 1];
+    const empty = !last.type && !last.rest;
+    if (found.comma || found.join) {
+      if (empty) return null;
+      if (found.comma) list.push([{ join: "", type: "", rest: "" }]);
+      else selector.push({ join: found.join.trim() || " ", type: "", rest: "" });
+    } else if (found.type) {
+      if (!empty) return null;
+      last.type = found.type;
+    } else {
+      last.rest += found.part;
+    }
+  }
+  const end = list[list.length - 1];
+  return end[end.length - 1].type || end[end.length - 1].rest ? list : null;
+}
+
+const isRoot = ({ type, rest }: Compound) => /^(html|body)$/i.test(type) || (!type && rest === ":root");
+
+/**
+ * One selector, held inside the message. The element carrying `scope` plays both
+ * <html> and <body>. `onBody` says whether the last word is that element itself.
+ */
+function scoped(selector: Compound[], scope: string, body: Element): { text: string; onBody: boolean }[] {
+  let roots = 0;
+  while (roots < selector.length && isRoot(selector[roots]) && (!roots || /[ >]/.test(selector[roots].join))) roots++;
+  // Only the last root word stands for the message. A condition on one before it, as in
+  // `html.dark body`, is about a page that is not there, so the rule never applies.
+  if (selector.slice(0, Math.max(roots - 1, 0)).some(({ rest }) => rest && rest !== ":root")) return [];
+  const root = roots ? selector[roots - 1].rest.replace(/^:root$/, "") : "";
+  const rest = selector.slice(roots);
+  const text = (compounds: Compound[]) => compounds.map(({ join, type, rest: more }) => join + type + more).join("");
+  // Never a sibling of the message: in print the next one is KyPost's own heading.
+  if (roots) return rest.length && !/[ >]/.test(rest[0].join) ? [] : [{ text: scope + root + text(rest), onBody: !rest.length }];
+  const out = [{ text: `${scope} ${text(rest)}`, onBody: false }];
+  // The body can also be meant by its class or id alone.
+  const [first, second] = rest;
+  if (!first.type && (body.hasAttribute("class") || body.id) && (!second || /[ >]/.test(second.join))) {
+    out.push({ text: scope + text(rest), onBody: !second });
+  }
+  return out;
+}
+
+// Widths only. Heights and orientation follow the frame's own height, which
+// follows the content; a colour scheme would be the device's, not the paper's.
+const widthFeature = String.raw`\((?:(?:min|max)-(?:device-)?width: ?|width ?[<>]=? ?)\d{1,5}(?:\.\d{1,4})?(?:px|em|rem)\)`;
+const mediaQuery = new RegExp(`^(?:(?:only )?(?:all|screen|print)|${widthFeature})(?: and ${widthFeature})*$`, "i");
+
+function isAllowedMedia(media: string): boolean {
+  return media.split(",").every((query) => mediaQuery.test(query.trim()));
+}
+
+export type Sheet = { css: string; ownColours: boolean; ground: string };
+
+// Enough for any newsletter; more would only be there to keep the reader busy.
+const MAX_SHEET_LENGTH = 300_000;
+const MAX_RULES = 2_000;
+
+/**
+ * The allowed part of a message's <style> elements, written out again from what
+ * the browser's CSS parser understood, with every rule held under `scope`.
+ *
+ * Style rules, and @media around them. @import, @font-face and every other
+ * at-rule are left out, as is anything nested deeper. `body` is the sender's own.
+ */
+export function cleanSheet(styles: Iterable<HTMLStyleElement>, scope: string, body: HTMLElement): Sheet {
+  const out: Sheet = { css: "", ownColours: false, ground: "" };
+  let length = 0;
+  let rules = 0;
+  const write = (rule: CSSRule, media: boolean): string => {
+    if (!(rule instanceof CSSStyleRule) || ++rules > MAX_RULES) return "";
+    const block = cleanStyle(rule.style);
+    const targets = block && readSelectors(rule.selectorText)?.flatMap((selector) => scoped(selector, scope, body));
+    if (!targets || !targets.length) return "";
+    if (setsColour(rule.style)) out.ownColours = true;
+    // The page around the message takes the colour of its body, at any width.
+    if (!media && targets.some(({ text, onBody }) => onBody && matchesBody(body, text.slice(scope.length)))) {
+      out.ground = solidGround(rule.style) || out.ground;
+    }
+    return `${targets.map(({ text }) => text).join(",")}{${block}}\n`;
+  };
+  for (const style of styles) {
+    const text = style.textContent ?? "";
+    length += text.length;
+    if (length > MAX_SHEET_LENGTH) break;
+    if (style.media && !isAllowedMedia(style.media)) continue;
+    // Belongs to no document, so nothing in it is ever fetched, and it ignores @import.
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(text);
+    let css = "";
+    for (const rule of Array.from(sheet.cssRules)) {
+      if (rule instanceof CSSMediaRule) {
+        if (style.media || !isAllowedMedia(rule.media.mediaText)) continue;
+        const inner = Array.from(rule.cssRules, (one) => write(one, true)).join("");
+        if (inner) css += `@media ${rule.media.mediaText}{${inner}}\n`;
+      } else {
+        css += write(rule, Boolean(style.media));
+      }
+    }
+    out.css += style.media && css ? `@media ${style.media}{${css}}\n` : css;
+  }
+  return out;
+}
+
+function matchesBody(body: HTMLElement, rest: string): boolean {
+  return !rest || body.matches(rest);
 }

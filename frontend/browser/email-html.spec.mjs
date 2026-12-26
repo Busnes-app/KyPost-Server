@@ -118,6 +118,38 @@ test('only a mail with its own colours is shown on white paper', async ({ page }
   expect(await backdrop(page)).toBe('rgb(255, 255, 255)');
 });
 
+test('a mail laid out by its style block keeps it, and follows the width of the frame', async ({ page }) => {
+  test.skip(before);
+  await open(page, 'City Library');
+  const mail = body(page);
+  expect(await backdrop(page)).toBe('rgb(238, 241, 245)');
+  await expect(mail.locator('p.title')).toHaveCSS('color', 'rgb(122, 46, 46)');
+  // The sender's dark variant would follow the device, not the page it is on.
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await expect(mail.locator('.shell')).toHaveCSS('background-color', 'rgb(255, 255, 255)');
+  await expect(mail.locator('p.notice')).toHaveCSS('position', 'static');
+
+  // The reading pane is narrow in every project, so the wide layout needs a wider window.
+  const phone = mail.getByText('Shown on a narrow screen');
+  const columns = () => Promise.all(['The Long Garden', 'Tide Tables'].map((text) => mail.getByText(text).boundingBox()));
+  expect(await mail.locator('html').evaluate(() => innerWidth)).toBeLessThanOrEqual(600);
+  await expect(phone).toBeVisible();
+  let [one, two] = await columns();
+  expect(two.y).toBeGreaterThan(one.y + one.height - 1);
+
+  await page.setViewportSize({ width: 2200, height: 900 });
+  await expect(phone).toBeHidden();
+  expect(await mail.locator('html').evaluate(() => innerWidth)).toBeGreaterThan(600);
+  [one, two] = await columns();
+  expect(Math.abs(two.y - one.y)).toBeLessThan(2);
+  expect(two.x).toBeGreaterThan(one.x + one.width - 1);
+  await page.screenshot({ path: join(shots, `email-city-library-wide-${test.info().project.name}.png`) });
+
+  // Not even after the reader asked for pictures: this mail has none.
+  await page.waitForTimeout(500);
+  expect(hits).toEqual([]);
+});
+
 test('a wide mail scrolls inside its own card, and preformatted text wraps', async ({ page }) => {
   test.skip(before);
   await open(page, 'Stock Desk');

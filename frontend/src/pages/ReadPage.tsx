@@ -1822,7 +1822,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   function printEmails(items: InboxEmail[]) {
     if (items.length === 0) return;
     const sections = items
-      .map((item) => {
+      .map((item, index) => {
         // displayBody, so printing a client-protected account's mail prints the
         // decrypted text at its own render mode rather than the envelope's.
         const resolved = displayBody(item, decrypted[decryptedKey(item.messageId)]);
@@ -1838,7 +1838,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         // pixels of every other message in the batch — messages the user may
         // never have opened — on the strength of a choice made about one.
         const renderedBody = isHtml
-          ? processFramedEmailHtml(body, false).html
+          ? processFramedEmailHtml(body, false, undefined, index).html
           : `<pre style="white-space: pre-wrap; margin: 0;">${escapeHtml(body)}</pre>`;
         return `
           <article style="page-break-inside: avoid; border: 1px solid #bbb; border-radius: 8px; padding: 12px; margin-bottom: 14px;">

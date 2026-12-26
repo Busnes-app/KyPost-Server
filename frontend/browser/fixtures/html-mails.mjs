@@ -47,6 +47,21 @@ ${card(`<img src="${pic('item.png')}" width="48" height="48" alt="" style="float
     from: 'Stock Desk', subject: 'Stock list',
     html: `<table border="1" cellpadding="6" style="width:1000px;min-width:1000px;border-collapse:collapse"><tr>${Array.from({ length: 10 }, (_, i) => `<th style="width:100px;background:#eef2ff">Column ${i + 1}</th>`).join('')}</tr><tr>${Array.from({ length: 10 }, (_, i) => `<td>${1000 + i}</td>`).join('')}</tr></table>`,
   },
+  {
+    from: 'City Library', subject: 'Due this week',
+    html: `<html><head><style>
+@import url("${pic('import.css')}");
+@font-face { font-family: Sender; src: url("${pic('font.woff2')}"); }
+body { margin: 0; background-color: #eef1f5; color: #1f2933; font-family: Sender, Verdana, sans-serif; }
+.shell { width: 100%; max-width: 560px; margin: 0 auto; background: #ffffff url("${pic('grain.png')}"); }
+.col { display: inline-block; width: 48%; vertical-align: top; }
+.title { color: #7a2e2e; font-weight: 700; }
+.phone { display: none; }
+.notice, .email-reader-backdrop { position: fixed; top: 0; left: 0; }
+@media only screen and (max-width: 600px) { .col { display: block !important; width: 100% !important; } .phone { display: block !important; } }
+@media (prefers-color-scheme: dark) { .shell { background: #000000; } }
+</style></head><body><div class="shell"><p class="title">Due this week</p><div class="col">The Long Garden</div><div class="col">Tide Tables</div><p class="phone">Shown on a narrow screen</p><p class="notice">Bring your card.</p></div></body></html>`,
+  },
   { from: 'Build Bot', subject: 'Build log', html: `<p>The log:</p><pre style="white-space:pre">${'compile module and link it to the next one, '.repeat(12)}\nsecond line</pre>` },
 ];
 
