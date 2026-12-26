@@ -147,7 +147,11 @@ describe("rsvpMail", () => {
     // The attendee list is the sender's to write.
     expect(rsvpAttendee(event, own, [quiet], [quiet])).toBe(quiet);
     expect(rsvpAttendee({ ...event, attendees: ["quiet.otter.4821+shop@example.net"] }, own, [quiet], [quiet])).toBe("quiet.otter.4821+shop@example.net");
-    // Nothing fits: no address stands in.
+    expect(rsvpAttendee(event, own, ["sales@example.net"])).toBe("sales@example.net");
+    expect(rsvpAttendee(event, own, ["sales@example.net", "bob@example.net"])).toBe("bob@example.net");
+    // Nothing fits, or the receipt could not be read: no address stands in.
+    expect(rsvpAttendee(event, own, ["gone.fox.1234@example.net"])).toBe("");
+    expect(rsvpAttendee(event, own, [])).toBe("");
     expect(rsvpAttendee(other, own, ["gone.fox.1234@example.net"])).toBe("");
     expect(rsvpAttendee(other, own, undefined, [quiet])).toBe("");
   });
