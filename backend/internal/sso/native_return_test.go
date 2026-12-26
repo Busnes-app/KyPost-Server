@@ -35,17 +35,22 @@ func folderTexts(t *testing.T, s NativeOutbound, mailboxID, folder string) []str
 		if err != nil {
 			t.Fatal(err)
 		}
-		head, body, _ := strings.Cut(string(raw), "\r\n\r\n")
-		if strings.Contains(head, "base64") {
-			plain, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(body, "\r\n", ""))
-			if err != nil {
-				t.Fatal(err)
-			}
-			body = string(plain)
-		}
-		texts = append(texts, head+"\r\n\r\n"+body)
+		texts = append(texts, plainText(t, raw))
 	}
 	return texts
+}
+
+func plainText(t *testing.T, raw []byte) string {
+	t.Helper()
+	head, body, _ := strings.Cut(string(raw), "\r\n\r\n")
+	if strings.Contains(head, "base64") {
+		plain, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(body, "\r\n", ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body = string(plain)
+	}
+	return head + "\r\n\r\n" + body
 }
 
 // What the server stopped or nobody confirmed comes back to its sender: one by one if they
@@ -146,6 +151,29 @@ func TestFinishTellsTheSender(t *testing.T) {
 	expect("an automatic reply", 7, nil, nil, nil)
 	if statuses, _, err := s.Status(ctx, u.ID, id(20)); err != nil || statuses[0] != (mailbox.OutboundStatus{State: "failed", Attempts: 1}) {
 		t.Errorf("%+v %v", statuses, err)
+	}
+}
+
+// The first notice about a kept message says what is known: refused by all means nobody got it.
+// A later one no longer has the reasons.
+func TestReturnNoticeOfAKeptMessage(t *testing.T) {
+	now := time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC)
+	job := mailbox.OutboundJob{From: "one@example.test", Sent: []byte("Subject: x\r\n\r\nx"), Told: now.Unix()}
+	refused := map[returnReason][]string{returnedRefused: {"recipient@example.test"}}
+	for _, c := range []struct {
+		r     mailbox.Returned
+		words []string
+	}{
+		{mailbox.Returned{Kept: now.Add(mailbox.UnsentKeepFor)}, []string{"A message wasn't sent", "refused the message", "Nobody got it.", "at least until 25 January 2027"}},
+		{mailbox.Returned{Draft: true}, []string{"A message is back in Drafts", "was meant for", "Nobody is known to have it."}},
+		{mailbox.Returned{Gone: true}, []string{"may not have arrived is deleted", "was meant for", "Nobody is known to have it."}},
+	} {
+		got := plainText(t, returnNotice(job, refused, c.r, now))
+		for _, word := range c.words {
+			if !strings.Contains(got, word) {
+				t.Errorf("%q isn't in\n%s", word, got)
+			}
+		}
 	}
 }
 

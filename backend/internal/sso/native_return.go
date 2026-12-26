@@ -237,7 +237,8 @@ const notDraft = "Your mailbox has no room for it, or your encryption key can't 
 
 // returnNotice tells the sender who isn't known to have the message, and where it is now.
 func returnNotice(job mailbox.OutboundJob, missed map[returnReason][]string, r mailbox.Returned, now time.Time) []byte {
-	unsure := len(missed[returnedUnconfirmed])+len(missed[returnedStopped]) > 0 || job.Told > 0
+	later := job.Told > 0 && r.Kept.IsZero() // the reasons were in the first notice
+	unsure := len(missed[returnedUnconfirmed])+len(missed[returnedStopped]) > 0 || later
 	subject, nobody := "A message wasn't sent", "Nobody got it. "
 	if unsure {
 		subject, nobody = "A message may not have arrived", "Nobody is known to have it. "
@@ -260,7 +261,7 @@ func returnNotice(job mailbox.OutboundJob, missed map[returnReason][]string, r m
 	switch {
 	case r.Others:
 		subject = "A message didn't go to everyone"
-	case job.Told > 0 && r.Draft:
+	case later && r.Draft:
 		subject = "A message is back in Drafts"
 	case r.Gone:
 		subject = "A message that may not have arrived is deleted"
@@ -269,7 +270,7 @@ func returnNotice(job mailbox.OutboundJob, missed map[returnReason][]string, r m
 	if unsure {
 		body = "Your message" + sentAt(job) + " isn't known to have reached everyone it was meant for.\r\n\r\n"
 	}
-	if job.Told > 0 && r.Kept.IsZero() { // the reasons were in the first notice
+	if later {
 		body = "Your message" + sentAt(job) + " was meant for:\r\n\r\n" + strings.Join(missed[returnedRefused], "\r\n") + "\r\n\r\n"
 		missed = nil
 	}
