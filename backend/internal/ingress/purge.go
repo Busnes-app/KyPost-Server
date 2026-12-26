@@ -108,7 +108,7 @@ func (s *Store) ScrubArchived(ctx context.Context, only []string, gone func(addr
 		for _, r := range page {
 			keys = append(keys, r.gateway, r.id)
 		}
-		page, err = readArchived(ctx, tx, "(gateway,id) IN (VALUES (?,?)"+strings.Repeat(",(?,?)", len(page)-1)+")", keys...)
+		page, err = readArchived(ctx, tx, "", "(gateway,id) IN (VALUES (?,?)"+strings.Repeat(",(?,?)", len(page)-1)+")", keys...)
 		if err != nil {
 			return err
 		}
@@ -148,19 +148,26 @@ func (s *Store) PurgeLeft(ctx context.Context, mailboxes, only []string, gone fu
 	return total, err
 }
 
-// archivedPage is how many tombstones a purge reads in one statement, and changes in one
-// transaction.
+// archivedPage is how many tombstones a purge changes in one transaction, and reads in one
+// statement when it reads every one.
 const archivedPage = 1000
 
 type archivedRecipients struct{ gateway, id, recipients string }
 
-// purgeAddressesAtOnce is how many addresses one lookup by recipient names. Their tombstones
-// are read whole: a LIMIT could make PostgreSQL walk the primary key instead of the index.
-const purgeAddressesAtOnce = 50
+// A lookup by recipient names purgeAddressesAtOnce addresses and reads purgeFoundAtOnce of
+// their tombstones. Each further read looks them all up again, so it takes more than a page.
+const (
+	purgeAddressesAtOnce = 50
+	purgeFoundAtOnce     = 10 * archivedPage
+)
 
 // namesOne finds the tombstones that name one of the addresses, on PostgreSQL. Its left side
 // is the expression of the index archived_recipients.
 const namesOne = "string_to_array(lower(recipients),chr(10)) && string_to_array(lower(?),chr(10))"
+
+// foundArchived reads only those. MATERIALIZED, or the LIMIT of a page could make PostgreSQL
+// walk the primary key instead of the index.
+const foundArchived = "WITH archived AS MATERIALIZED (SELECT gateway,id,recipients FROM archived WHERE " + namesOne + ") "
 
 // archivedPages calls fn with the tombstones that name one of only, or with every one if
 // only is nil, a page at a time, with no transaction or statement open meanwhile. SQLite has
@@ -168,34 +175,36 @@ const namesOne = "string_to_array(lower(recipients),chr(10)) && string_to_array(
 func (s *Store) archivedPages(ctx context.Context, only []string, fn func(page []archivedRecipients) error) error {
 	if only != nil && s.postgres {
 		for some := range slices.Chunk(only, purgeAddressesAtOnce) {
-			found, err := readArchived(ctx, s.db, namesOne, strings.Join(some, "\n"))
-			if err != nil {
+			if err := s.pagesOf(ctx, foundArchived, purgeFoundAtOnce, fn, strings.Join(some, "\n")); err != nil {
 				return err
-			}
-			for page := range slices.Chunk(found, archivedPage) {
-				if err := fn(page); err != nil {
-					return err
-				}
 			}
 		}
 		return nil
 	}
+	return s.pagesOf(ctx, "", archivedPage, fn)
+}
+
+// pagesOf reads the tombstones atOnce at a time, from those the clause with (and its args)
+// leaves, and calls fn for each page of them.
+func (s *Store) pagesOf(ctx context.Context, with string, atOnce int, fn func(page []archivedRecipients) error, args ...any) error {
 	for after := (archivedRecipients{}); ; {
-		page, err := readArchived(ctx, s.db, "(gateway,id)>(?,?) ORDER BY gateway,id LIMIT "+strconv.Itoa(archivedPage), after.gateway, after.id)
-		if err != nil || len(page) == 0 {
+		read, err := readArchived(ctx, s.db, with, "(gateway,id)>(?,?) ORDER BY gateway,id LIMIT "+strconv.Itoa(atOnce), append(slices.Clip(args), after.gateway, after.id)...)
+		if err != nil || len(read) == 0 {
 			return err
 		}
-		after = page[len(page)-1] // fn may reorder the page
-		if err := fn(page); err != nil {
-			return err
+		after = read[len(read)-1] // fn may reorder a page
+		for page := range slices.Chunk(read, archivedPage) {
+			if err := fn(page); err != nil {
+				return err
+			}
 		}
 	}
 }
 
 func readArchived(ctx context.Context, db interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-}, where string, args ...any) ([]archivedRecipients, error) {
-	rows, err := db.QueryContext(ctx, "SELECT gateway,id,recipients FROM archived WHERE "+where, args...)
+}, with, where string, args ...any) ([]archivedRecipients, error) {
+	rows, err := db.QueryContext(ctx, with+"SELECT gateway,id,recipients FROM archived WHERE "+where, args...)
 	if err != nil {
 		return nil, err
 	}

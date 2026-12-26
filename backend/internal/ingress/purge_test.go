@@ -118,8 +118,10 @@ func TestPurgeLooksUpTombstonesByRecipient(t *testing.T) {
 	for i := range 2 * purgeAddressesAtOnce {
 		only = append(only, fmt.Sprintf("gone-%d@example.test", i))
 	}
-	for i := range archivedPage + 1 {
+	for i := range purgeFoundAtOnce + 1 {
 		add(fmt.Sprintf("many-%d", i), "beside@example.test\n"+only[0])
+	}
+	for i := range archivedPage + 1 {
 		add(fmt.Sprintf("kept-%d", i), "kept@example.test")
 	}
 	add("last", "Gone-99@example.test\nbeside@example.test")
@@ -133,8 +135,8 @@ func TestPurgeLooksUpTombstonesByRecipient(t *testing.T) {
 		}
 		return slices.Contains(only, strings.ToLower(a))
 	}
-	if n, err := s.PurgeLeft(t.Context(), nil, only, gone); err != nil || n != archivedPage+2 {
-		t.Fatalf("before: %d recipients left, %v, want %d", n, err, archivedPage+2)
+	if n, err := s.PurgeLeft(t.Context(), nil, only, gone); err != nil || n != purgeFoundAtOnce+2 {
+		t.Fatalf("before: %d recipients left, %v, want %d", n, err, purgeFoundAtOnce+2)
 	}
 	if err := s.ScrubArchived(t.Context(), only, gone); err != nil {
 		t.Fatal(err)
@@ -144,7 +146,7 @@ func TestPurgeLooksUpTombstonesByRecipient(t *testing.T) {
 	if _, err := s.PurgeLeft(t.Context(), nil, nil, func(a string) bool { got[a]++; return false }); err != nil {
 		t.Fatal(err)
 	}
-	if want := map[string]int{"beside@example.test": archivedPage + 2, "kept@example.test": archivedPage + 1, "not-gone-1@example.test": 1, "gone-1@example.test.test": 1}; !maps.Equal(got, want) {
+	if want := map[string]int{"beside@example.test": purgeFoundAtOnce + 2, "kept@example.test": archivedPage + 1, "not-gone-1@example.test": 1, "gone-1@example.test.test": 1}; !maps.Equal(got, want) {
 		t.Fatalf("recipients after: %v, want %v", got, want)
 	}
 	if !s.postgres {
@@ -160,7 +162,7 @@ func TestPurgeLooksUpTombstonesByRecipient(t *testing.T) {
 		t.Fatal(err)
 	}
 	var plan string
-	if err := conn.QueryRowContext(t.Context(), "EXPLAIN (FORMAT JSON) SELECT gateway,id,recipients FROM archived WHERE "+namesOne, only[0]).Scan(&plan); err != nil || !strings.Contains(plan, `"archived_recipients"`) {
+	if err := conn.QueryRowContext(t.Context(), "EXPLAIN (FORMAT JSON) "+foundArchived+"SELECT gateway FROM archived ORDER BY gateway,id LIMIT 1000", only[0]).Scan(&plan); err != nil || !strings.Contains(plan, `"archived_recipients"`) {
 		t.Fatalf("the lookup has no index: %v %s", err, plan)
 	}
 }
