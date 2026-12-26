@@ -177,15 +177,25 @@ describe("the From a saved draft or forward came with", () => {
 
   it.each([
     ["a verified alias", "Shop@Example.org", "verified", "shop@example.org"],
-    ["an alias not verified", "shop@example.org", "pending", ""],
-    ["another address", "alice", "verified", ""]
+    ["the account's own address", "Alice@Example.com", "verified", ""],
+    ["an alias not verified", "shop@example.org", "pending", null],
+    ["another address", "alice", "verified", null]
   ])("on an account without mailboxes: %s", async (_name, from, status, kept) => {
     listSendAsAliases.mockResolvedValueOnce([{ email: "shop@example.org", status }, { email: "other@example.org", status: "verified" }]);
     const { result } = renderCompose({ boxes: [], known: true });
     act(() => result.current.openDraftInCompose({ ...draft, from }));
     await waitFor(() => expect(result.current.sendAsOptions).not.toHaveLength(0));
-    expect(result.current.composeFrom).toBe(kept);
-    await act(() => result.current.closeComposeWindow());
+    expect(result.current.composeFrom).toBe(kept ?? "");
+    postJSON.mockClear();
+    await act(() => result.current.sendComposeEmail());
+    if (kept === null) {
+      expect(result.current.composeError).toMatch(/Choose the address to send from/);
+      await act(async () => { expect(await result.current.saveComposeDraft()).toBe(false); });
+      expect(postJSON).not.toHaveBeenCalled();
+      act(() => result.current.setComposeFrom("")); // the default, chosen
+      await act(() => result.current.sendComposeEmail());
+    }
+    expect(postJSON).toHaveBeenCalledWith("/api/mail/send", expect.objectContaining({ from: kept ?? "" }));
     act(() => result.current.openComposeWindow());
     expect(result.current.composeFrom).toBe("");
   });

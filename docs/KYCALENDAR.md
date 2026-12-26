@@ -211,6 +211,11 @@ with a fresh event ID (KyPost does not retry it; the user does).
 | 403 `address_changed` | 403 `address_changed` (final: the account's address is not the one its calendar was set up for) |
 | anything else, or unreachable | 502 `kycalendar_unavailable` |
 
+KyCalendar answers from the account's address, so an account with masked addresses gets
+`kycalendar_off` for an invitation that came to one of them, or whose message has no delivery
+receipt. The web client doesn't ask in the first case. Mail to a masked address isn't handed to
+KyCalendar either (Inbound).
+
 The route's own refusals: 400 `bad_request`/`bad_partstat` (partstat must be
 `ACCEPTED`, `TENTATIVE` or `DECLINED`), 404 `not_found`, 422
 `not_invitation`, 409 `kycalendar_off`. On `kycalendar_off` — KyPost not

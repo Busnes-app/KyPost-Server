@@ -38,11 +38,14 @@ function copiesNote({ encrypted, readable, problem }: ComposeCopies, linked: boo
   return parts.join(" ");
 }
 
+// Not "", which is the default address, and never an address.
+const undecided = "?";
+
 /** The compose dialog. All state lives in useCompose, which App owns so pages can open it. */
 export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { compose: Compose; mailboxes: UserMailbox[]; calendarOrigin?: string }) {
   const {
     composeOpen, composeSending, composeSavingDraft, composeError, composeEncryptBlocked, turnOffComposeEncrypt, composeBillingURL, composeCloseBlocked, composeSuccess, composeNotice, setComposeNotice, composeAutosaveFailed,
-    composeFrom, setComposeFrom, composeFromChoices, composeFromRequired, sendAsOptions,
+    composeFrom, setComposeFrom, composeFromChoices, composeFromRequired, composeAccountOnly, sendAsOptions,
     composeTo, setComposeTo, composeCc, setComposeCc, composeBcc, setComposeBcc, addTokenToField,
     composeSubject, setComposeSubject, composeAttachments, removeComposeAttachment, handleAttachmentPick, composeFilesBlocked,
     composeEncrypt, setComposeEncrypt, setComposeEncryptOverridden, composeSign, composeFromMasked, setComposeSign, composeSignOverridden,
@@ -190,7 +193,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
             <div role="status">{composeAutosaveFailed ? <p className="notice notice-warning">Autosave unavailable. Keep this window open and copy your text somewhere safe before leaving.</p> : null}</div>
 
             <div className="compose-form-grid">
-              {mailboxes.length > 1 || composeFromChoices.length > 1 || composeFromRequired ? (
+              {mailboxes.length > 1 || composeFromChoices.length > 1 || (composeFromRequired && !composeAccountOnly) ? (
                 <label className="compose-field-row">
                   <span>From</span>
                   <select
@@ -204,14 +207,15 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                     ))}
                   </select>
                 </label>
-              ) : sendAsOptions.length > 0 ? (
+              ) : sendAsOptions.length > 0 || composeFromRequired ? (
                 <label className="compose-field-row">
                   <span>From</span>
                   <select
-                    value={composeFrom}
+                    value={composeFromRequired && !composeFrom ? undecided : composeFrom}
                     onChange={(event) => setComposeFrom(event.target.value)}
                     disabled={composeSending || composeSavingDraft}
                   >
+                    {composeFromRequired && !composeFrom ? <option value={undecided} disabled>Choose an address…</option> : null}
                     <option value="">Default (your account address)</option>
                     {sendAsOptions.map((alias) => (
                       <option key={alias.id} value={alias.email}>
@@ -381,7 +385,8 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                 {/* Warm-up allows no files at all, Drive links included (owner, 4 Dec). */}
                 {drive.driveStatus.available && !composeFilesBlocked ? <DriveAttachMenu onPick={(mode) => void drive.attachFromDrive(mode)} disabled={composeSending || composeSavingDraft} /> : null}
                 <button type="button" className="compose-attach" onClick={() => setContactPickerOpen(true)} disabled={composeSending || composeSavingDraft}>Contacts</button>
-                {calendarOrigin ? (
+                {/* The invitation would go out from the account's own address. */}
+                {calendarOrigin && !composeFromMasked && !(composeFromRequired && !composeFrom) ? (
                   <button type="button" className="compose-attach" onClick={() => openNewMeeting(calendarOrigin, {
                     title: composeSubject,
                     attendees: [...composeTo.tokens, ...composeCc.tokens].map((t) => t.email)

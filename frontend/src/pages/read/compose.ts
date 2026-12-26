@@ -55,10 +55,18 @@ export function buildReplyBody(email: InboxEmail, decrypted?: DecryptedView): st
   ].join("");
 }
 
-export function buildForwardBody(email: InboxEmail, decrypted?: DecryptedView): string {
+/**
+ * hide: the user's own addresses, for the quoted header to leave out where some of them are masked,
+ * so it never says which address belongs to which.
+ */
+export function buildForwardBody(email: InboxEmail, decrypted?: DecryptedView, hide: string[] = []): string {
   const time = formatTimestamp(email.atUtc);
-  const sender = email.sender || "-";
-  const sentTo = email.sentTo || "-";
+  const hidden = new Set(hide.map((a) => a.toLowerCase()));
+  const isHidden = (a: string) => hidden.has(a.toLowerCase()) || hidden.has(plusBase(a).toLowerCase());
+  const recipients = listAddressesFromText(email.sentTo ?? "");
+  const shown = recipients.filter((a) => !isHidden(a));
+  const sentTo = shown.length < recipients.length ? shown.join(", ") : email.sentTo || "-";
+  const sender = isHidden(firstAddressFromText(email.sender ?? "")) ? "" : email.sender || "-";
   const subject = email.subject || "(no subject)";
   const quoted = displayBody(email, decrypted);
   const body = quoted.body;
@@ -68,10 +76,10 @@ export function buildForwardBody(email: InboxEmail, decrypted?: DecryptedView): 
   return [
     "<p><br /></p>",
     "<p>---------- Forwarded message ----------</p>",
-    `<p><strong>From:</strong> ${escapeHtml(sender)}</p>`,
+    sender ? `<p><strong>From:</strong> ${escapeHtml(sender)}</p>` : "",
     `<p><strong>Date:</strong> ${escapeHtml(time)}</p>`,
     `<p><strong>Subject:</strong> ${escapeHtml(subject)}</p>`,
-    `<p><strong>To:</strong> ${escapeHtml(sentTo)}</p>`,
+    sentTo ? `<p><strong>To:</strong> ${escapeHtml(sentTo)}</p>` : "",
     rendered
   ].join("");
 }
