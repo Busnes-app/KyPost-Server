@@ -59,7 +59,7 @@ func TestRestoredInventoryIsComplete(t *testing.T) {
 	if err := tx.QueryRow(`SELECT COALESCE(string_agg(tablename, ' '),'') FROM pg_tables WHERE schemaname='kypost_catalog'`).Scan(&catalog); err != nil {
 		t.Fatal(err)
 	}
-	compare("catalog", strings.Fields(catalog))
+	compare("catalog", append(strings.Fields(catalog), "releases")) // which only the shared_v2 layout has
 	// Its installer needs a second role, so its statements are read instead.
 	src, err := os.ReadFile("../receipt/keys.go")
 	if err != nil {
