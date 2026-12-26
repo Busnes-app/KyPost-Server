@@ -78,6 +78,8 @@ FROM (VALUES
     ('kypost_state', 'direct_deliveries', 'rls', 'MBX(mailbox_id)'),
     ('kypost_state', 'ses_message_aliases', 'rls', 'canonical_id IN (SELECT m.message_id FROM kypost_state.ses_messages AS m)'),
     ('kypost_state', 'calendar_sealed_sends', 'rls', 'USR(user_id)'),
+    ('kypost_state', 'calendar_open_invites', 'rls', 'USR(user_id)'),
+    ('kypost_state', 'calendar_invite_counts', 'rls', 'USR(user_id)'),
     ('kypost_state', 'import_jobs', 'rls', 'USR(user_id)'),
     ('kypost_state', 'revoked_native_devices', 'rls', 'USR(user_id)'),
     ('kypost_state', 'spam_report_intents', 'rls', 'USR(actor_account_id)'),

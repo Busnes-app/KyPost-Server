@@ -290,7 +290,7 @@ func TestSealedSweeperRunsWithoutKeys(t *testing.T) {
 	go func() { f.srv.StartSealedSendSweeper(running); close(done) }() // it sweeps at once
 	defer func() { cancel(); <-done }()
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		rows, err := f.srv.globalStore.ExpiredSealedSends(ctx, time.Now().Unix(), 10)
+		rows, err := f.srv.globalStore.ExpiredSealedSends(ctx, time.Now().Unix(), state.SealedSend{}, 10)
 		if err == nil && len(rows) == 0 {
 			return
 		}
