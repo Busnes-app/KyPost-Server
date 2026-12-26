@@ -16,6 +16,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/outboundscan"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/processor"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -157,6 +158,7 @@ func MemberKeys(logger *logging.Logger, accounts *users.Store, global *state.Sto
 // without one. The account stores it opens are closed after each use.
 func keyReader(logger *logging.Logger, accounts *users.Store, global *state.Store, db *sql.DB, configDir, stateDir string) func(use func(*Server)) {
 	domains, life := sso.NewNativeDomainStore(configDir), sso.NewLifecycleStore(configDir)
+	life.Custom = processor.LedgerDomains(db, sso.NewStore(configDir))
 	perAccount, perAddress := newKeyedLimiter(5, 5.0/60), newKeyedLimiter(1, 1.0/60)
 	return func(use func(*Server)) {
 		s := &Server{logger: logger, users: accounts, globalStore: global, tenancy: db, configDir: configDir, stateDir: stateDir,

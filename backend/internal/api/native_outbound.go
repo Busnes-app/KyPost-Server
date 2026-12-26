@@ -13,6 +13,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/outboundscan"
+	"github.com/Busnes-app/kypost-server/backend/internal/processor"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -31,6 +32,7 @@ func (s *Server) nativeOutbound() sso.NativeOutbound {
 			return s.requireMemberEncryption(ctx, AuthContext{}, outboxPath, job.Deliveries)
 		}
 		out.Sealed = s.DeliverySealed
+		out.Customers = processor.DomainSending(s.tenancy, s.ssoStore, s.cells)
 		out.Arrived = s.localReplies
 	}
 	if s.globalStore != nil {
@@ -53,6 +55,8 @@ const (
 	refusedSomeText = "Some recipients' mail servers refused this message. A notice in the Inbox will name them. Send it again only to those."
 	refusedMailText = "the receiving server refused this message. It wasn't delivered and isn't tried again."
 	notStoredText   = "Mail can't send right now. Nothing was sent, so try again later."
+	domainWaitsText = "Your organisation's own domain can't send right now. Nothing was sent. Try again later, or choose another From address."
+	domainGoneText  = "This From address's domain no longer belongs to your organisation. Nothing was sent. Choose another From address."
 )
 
 // openDeliveries counts what isn't accepted of a stored job: tried again by itself, refused for
@@ -139,6 +143,9 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 		message := unsureText
 		if first.NotStored {
 			message = notStoredText
+			if errors.Is(sendErr, sso.ErrCustomerDomainWaits) {
+				message = domainWaitsText
+			}
 		}
 		if statuses, _, err := sender.Status(r.Context(), mailboxID, id); err == nil && len(statuses) > 0 {
 			// The others wait for the primary one, and end with it.
@@ -153,6 +160,9 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 		}
 		if errors.Is(sendErr, sso.ErrNativeOutboundStale) || errors.Is(sendErr, sso.ErrNativeProvisioning) {
 			message = "native sender authority changed; reload account and domain setup before sending"
+			if first.NotStored && errors.Is(sendErr, sso.ErrCustomerDomainGone) {
+				message = domainGoneText
+			}
 		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": message, "outboxId": id, "ok": false})
 		return
@@ -334,13 +344,13 @@ func (s *Server) nativeFrom(a sso.NativeAssignment, requested string) (string, b
 	if err != nil || x.Mailbox != a.Owner.Mailbox || x.State != "active" {
 		return requested, false, err
 	}
-	// An address on an organisation's own domain, postmaster@ and abuse@ there too, only
-	// receives: nothing signs its mail yet.
+	// postmaster@ and abuse@ on an organisation's own domain, which the account holder gets
+	// without having such an address, only receive.
 	base := requested
 	if tagged {
 		base = sso.PlusBase(requested)
 	}
-	if x.Key() != base {
+	if sso.VisibleAddress(x.Key()) != base {
 		return requested, false, nil
 	}
 	settings, err := config.LoadUserSettings(s.userSettingsPath(a.UserID()))
@@ -470,6 +480,10 @@ func nativeSendErrorReason(err error) string {
 		return "domain_proof"
 	case errors.Is(err, sso.ErrNativeRestoreHold):
 		return "restore_hold"
+	case errors.Is(err, sso.ErrCustomerDomainWaits): // these two are also held and stale
+		return "customer_domain_waits"
+	case errors.Is(err, sso.ErrCustomerDomainGone):
+		return "customer_domain_gone"
 	case errors.Is(err, sso.ErrNativeOutboundStale):
 		return "stale_authority"
 	case errors.Is(err, sso.ErrNativeProvisioning):

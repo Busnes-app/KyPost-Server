@@ -40,6 +40,9 @@ var (
 		a := p.oooAdmitter()
 		if a.Tenancy != nil {
 			sender.Admission = a.Admit
+			if g, ok := p.orgGate.(*tenancy.Gate); ok {
+				sender.Customers = DomainSending(g.DB, sender.Settings, g.Cells)
+			}
 		}
 		return sender.Queue(ctx, mailboxID, id, job)
 	}

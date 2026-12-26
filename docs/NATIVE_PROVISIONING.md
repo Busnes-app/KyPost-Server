@@ -495,7 +495,18 @@ domain belongs to; the platform's own domain set above never holds one.
   make their own. Role names such as `info@` are allowed.
 - **What they are.** An extra address of a mailbox whose owner belongs to that organization, at most
   20 for each mailbox. Never a mailbox's own address: that one stays KyIdentity's, on the platform's
-  domain. They receive only; they are not offered as `From` and sending from them is refused.
+  domain.
+- **Sending from them** works once the domain may send: its proof, its three DKIM records and its
+  key were seen in public DNS within 5 minutes, its DMARC policy is `p=quarantine` or `p=reject`
+  for all mail, the organization has paid, 7 days have passed since the domain was added or staff
+  released it, and staff do not hold it. Otherwise a new message is refused and nothing is stored.
+  Mail already queued waits up to 5 days and then goes back to its sender with the reason; if the
+  domain no longer belongs to the organization, it goes back at once. A scheduled message waits a
+  while too, then returns to Drafts. A suspended or unpaid organization comes first: its mail waits
+  like any other. Calendar invitations go from the platform's address only. Turning
+  `KYPOST_CUSTOM_DOMAINS` off stops queued mail from these addresses for good.
+- **Mail to them** from accounts on the same server is encrypted or not sent, like all mail between
+  members.
 - **The ledger's key.** A domain can pass to another organization and a ledger address never can.
   So the ledger, the ingress routes and the frozen bindings hold
   `<address>.<scope>.invalid`, where the scope is the ID of the domain's binding in KyIdentity.
@@ -508,7 +519,8 @@ domain belongs to; the platform's own domain set above never holds one.
   again. Otherwise the domain starts with none.
 - **Forwarding** to an address on a customer's domain is refused, whether or not it exists.
 - **After a restore** the domains wait until KyIdentity lists them again. Their scopes come back
-  with the backup, so the addresses do too.
+  with the backup, so the addresses do too. No domain sends until staff release it, because a hold
+  set after the backup is not in it.
 - **Erasing an organization** erases them. They leave no tombstone, because nobody else can get the
   same key.
 

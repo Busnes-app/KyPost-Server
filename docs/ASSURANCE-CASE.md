@@ -119,7 +119,23 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    gone. `TestHostedDKIM`, `TestTXT`, the `TestDomainKeeper*` tests,
    `TestForgetRestoredHoldsDomainKeys`, `TestDomainKeysNeedTheirKeyInTheCapsule` and
    `TestPurgeMailDomainKeys`, the `TestDomainRotation*` tests, `TestDomainKeysReset`,
-   `TestDomainReport` and `TestCustomerDomainRoutes` test this. Nothing signs with these keys yet.
+   `TestDomainReport` and `TestCustomerDomainRoutes` test this.
+3e. **An organization's own domain → outside.** Mail leaves as a customer's domain only while the
+   sender's organization holds it. The grant (`DomainKeeper.SendGrant`,
+   `backend/internal/tenancy/mail_domain_sending.go`) is asked for by domain and organization,
+   before a message is stored and again at each delivery attempt. It needs the ownership proof, all
+   three key records and the published key seen within the last 5 minutes, a DMARC policy of
+   `quarantine` or `reject` for all mail within the last 24 hours, a settled payment and no hold by
+   staff. It runs out with the oldest of these. A new domain waits 7 days or for staff; after a
+   restore every domain waits for staff. The relay signs with that key only and refuses without
+   one, so no mail goes out unsigned, under a retired key or signed as the platform. The ledger
+   key of the From address carries the domain's scope, so a later holder never sends from the first
+   one's address. Mail between accounts stays encrypted or unsent, these addresses included; a
+   domain not confirmed since a restore counts as "can't tell", never as outside. `TestSendGrant`,
+   `TestNewDomainWait`, `TestDomainKeeperDMARC`, `TestTakenOverLabelWaitsForStaff`,
+   `TestCustomDomain*` in `backend/internal/sso`, `TestDomainSendingAnswers`,
+   `TestSendFromOwnDomain`, `TestScheduledMailWaitsForOwnDomain`, `TestMailToOwnDomainIsEncrypted`
+   and `TestCustomerDomainSendingRoutes` test this.
 4. **KyPost → its volumes.** Secrets are encrypted with AES-256-GCM under master keys that live
    in `/kypost/private`, separate from the data they protect.
 4a. **Hosted KyPost → object storage.** `backend/internal/vol/object.go` validates cell and

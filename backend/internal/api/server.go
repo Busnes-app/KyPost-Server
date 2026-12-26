@@ -865,6 +865,8 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 		mux.HandleFunc("GET /api/admin/tenancy/purge-status", s.withPlatformAdmin(s.handlePurgeStatus))
 		mux.HandleFunc("GET /api/admin/customer-domains", s.withPlatformAdmin(s.handleCustomerDomains))
 		mux.HandleFunc("POST /api/admin/customer-domains/{id}/reset-keys", s.withPlatformAdmin(withActionDigest(s.withAdminStepUp(s.handleCustomerDomainReset))))
+		mux.HandleFunc("POST /api/admin/customer-domains/{id}/hold-sending", s.withPlatformAdmin(withActionDigest(s.withAdminStepUp(s.handleCustomerDomainHold))))
+		mux.HandleFunc("POST /api/admin/customer-domains/{id}/release-sending", s.withPlatformAdmin(withActionDigest(s.withAdminStepUp(s.handleCustomerDomainRelease))))
 	}
 	mux.HandleFunc("GET /api/admin/backup/status", s.withPlatformAdmin(s.handleBackupStatus))
 	mux.HandleFunc("GET /api/admin/kycalendar", s.withPlatformAdmin(s.handleAdminKyCalendar))

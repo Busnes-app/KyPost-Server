@@ -352,6 +352,18 @@ func LiveMailDomains(ctx context.Context, db *sql.DB, domain string) ([]LiveMail
 	return out, rows.Err()
 }
 
+// MailDomainScope tells whether an organisation has domain now: the scope its addresses go by,
+// or known false when that can't be told because the binding wasn't listed again since a
+// restore. "" and true: nobody has it, so mail for it goes elsewhere.
+func MailDomainScope(ctx context.Context, db *sql.DB, domain string) (scope string, known bool, err error) {
+	err = db.QueryRowContext(ctx, `SELECT scope, state <> 'pending' FROM mail_domains WHERE domain = ? AND scope <> '' AND state IN ('verified','lapsed','pending')
+ ORDER BY CASE state WHEN 'pending' THEN 1 ELSE 0 END LIMIT 1`, domain).Scan(&scope, &known)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", true, nil
+	}
+	return scope, known, err
+}
+
 // SetHolder records the account holder ("" for none) KyIdentity listed with org's revision.
 func SetHolder(ctx context.Context, db *sql.DB, org, holder string, revision int64) error {
 	if len(holder) > 255 {

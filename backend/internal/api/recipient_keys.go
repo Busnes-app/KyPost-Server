@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/net/idna"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -45,8 +46,8 @@ func (s *Server) internalKeys(ctx context.Context, asker string, addresses []str
 }
 
 // internalAccounts is the one classification of a hosted cell's addresses. It calls visit
-// once for each address on a mail domain the cell has configured, with the account whose
-// key it may have (keyOwnerOf), or nil for none.
+// once for each address on a mail domain the cell has configured or an organisation has here,
+// with the account whose key it may have (keyOwnerOf), or nil for none.
 //
 // An error means that at least one address could not be told, which is never "no key", and
 // what visit was told is void: callers send nothing. A domain that is not verified yet is
@@ -62,6 +63,7 @@ func (s *Server) internalAccounts(ctx context.Context, asker string, addresses [
 	if len(set.Domains) == 0 {
 		return errors.New("no mail domain is configured")
 	}
+	customers := map[string]string{} // the scope of each other domain asked for, "" if nobody's here
 	done := map[string]bool{}
 	for _, address := range addresses {
 		if err := ctx.Err(); err != nil { // not every reading below stops by itself
@@ -92,6 +94,15 @@ func (s *Server) internalAccounts(ctx context.Context, asker string, addresses [
 			return &unreadableAddress{asked, fmt.Errorf("the mail domain %s is not verified yet", name)}
 		case !own && slices.Contains(set.Retired, name):
 			continue // served elsewhere now; the ledger keeps its old addresses
+		case !own:
+			scope, seen := customers[name]
+			if !seen {
+				if scope, err = s.customerDomain(ctx, name); err != nil {
+					return &unreadableAddress{asked, err}
+				}
+				customers[name] = scope
+			}
+			own = scope != ""
 		}
 		var u *users.User
 		if parseErr == nil {
@@ -126,7 +137,30 @@ func (s *Server) internalAccounts(ctx context.Context, asker string, addresses [
 		!maps.EqualFunc(after.Domains, set.Domains, func(a, b sso.NativeDomain) bool { return a.Established == b.Established })) {
 		err = errors.New("the mail domains changed during the reading")
 	}
+	for name, scope := range customers {
+		if err != nil {
+			return err
+		}
+		var now string
+		if now, err = s.customerDomain(ctx, name); err == nil && now != scope {
+			err = errors.New("a customer's mail domain changed during the reading")
+		}
+	}
 	return err
+}
+
+// customerDomain is the scope of an organisation's own mail domain, "" for a domain that no
+// organisation here has. A binding that can't be told is an error.
+func (s *Server) customerDomain(ctx context.Context, name string) (string, error) {
+	// Startup refused a bad value.
+	if on, err := config.CustomDomainsEnabled(); err != nil || !on || s.tenancy == nil {
+		return "", nil
+	}
+	scope, known, err := tenancy.MailDomainScope(ctx, s.tenancy, name)
+	if err == nil && !known {
+		err = errors.New("a customer's mail domain isn't confirmed since the restore")
+	}
+	return scope, err
 }
 
 var errNoASCIIDomain = errors.New("the domain of a recipient address has no ASCII form")

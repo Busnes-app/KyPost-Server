@@ -788,11 +788,16 @@ func TestForgetRestoredHoldsDomainKeys(t *testing.T) {
 	f.pass()
 	f.point()
 	f.pass()
+	f.exec(`UPDATE mail_domain_labels SET send_released_at = 5, dmarc_at = 5, dmarc_ok_at = 5`)
 	if err := ForgetRestored(t.Context(), f.g.DB); err != nil {
 		t.Fatal(err)
 	}
 	if f.one(`SELECT held FROM mail_domain_labels`) != holdRestored || f.num("l.put_at") == 0 || f.num("l.proof_ok_at")+f.num("k.ok_at")+f.num("k.ready_at")+f.num("k.seen_at") != 0 {
 		t.Error("not fenced")
+	}
+	// What staff decided after the backup is unknown, so they release sending again.
+	if f.num("l.send_held") != 1 || f.num("l.send_released_at")+f.num("l.dmarc_at")+f.num("l.dmarc_ok_at") != 0 {
+		t.Error("it may still send")
 	}
 	if f.one(`SELECT count(*) FROM mail_domain_keys WHERE sealed <> ''`) != "1" {
 		t.Error("the key is gone")

@@ -68,6 +68,7 @@ const (
 	reasonDevice   = "the device that scheduled it was removed or paired again"
 	reasonFrom     = "the From address is no longer one you may send as"
 	reasonSender   = "sending authority for this address changed (address, domain or relay); review it and send again"
+	reasonDomain   = "your organisation's own domain could not send at the time; it was not sent"
 	reasonMail     = "the mail account settings changed"
 	reasonFull     = "the mailbox is full"
 	reasonPoolFull = "your organisation's storage is full"
@@ -537,7 +538,7 @@ func (s *Server) runScheduled(ctx context.Context, key []byte, row state.Schedul
 	// A row held for quota keeps saying so, through to its return.
 	late := func(reason string) string {
 		switch reason {
-		case reasonQuota, reasonHeld:
+		case reasonQuota, reasonHeld, reasonDomain:
 			return reason
 		case reasonStale:
 			return reasonLateOrg
@@ -633,6 +634,8 @@ func (s *Server) dispatchScheduled(ctx context.Context, j scheduledJob, now func
 			return retry, reasonStale
 		case errors.Is(err, tenancy.ErrNotServed):
 			return retry, reasonHeld
+		case errors.Is(err, sso.ErrCustomerDomainWaits):
+			return retry, reasonDomain
 		case sso.Refused(err), errors.Is(err, state.ErrSendTooLarge), errors.Is(err, state.ErrSendPaused), errors.As(err, new(*state.SuppressedError)):
 			return state.ScheduledReturning, err.Error()
 		case errors.As(err, &unencrypted):
