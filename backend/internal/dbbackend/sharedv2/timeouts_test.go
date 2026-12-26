@@ -19,8 +19,12 @@ func TestRoleTimeoutsOrderingInPG18(t *testing.T) {
 	e := setup(t)
 	ctx := context.Background()
 	k := e.connect(t, "kypost")
+	if _, err := k.Exec(ctx, `SET log_parameter_max_length = -1`); err == nil {
+		t.Error("kypost may have its values logged")
+	}
 	for name, want := range map[string]string{
 		"idle_in_transaction_session_timeout": "15s", "statement_timeout": "30s", "transaction_timeout": "1min", // 60 s, as PostgreSQL displays it
+		"log_parameter_max_length": "0", // no address or proof in a slow statement's log line
 	} {
 		var got string
 		if err := k.QueryRow(ctx, `SELECT pg_catalog.current_setting($1)`, name).Scan(&got); err != nil || got != want {

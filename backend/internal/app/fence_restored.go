@@ -39,11 +39,12 @@ func runFenceRestored(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet(fenceRestoredCommand, flag.ContinueOnError)
 	confirm := fs.String("confirm", "", "the restored cell, as KY_CELLS names it; without it the command only reports")
 	reason := fs.String("reason", "", "why, for the audit log")
+	operator := fs.String("database-url-file", "", "on the shared_v2 layout: file holding a superuser PostgreSQL URL for the restored database")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 || (*confirm == "") != (strings.TrimSpace(*reason) == "") {
-		return errors.New("usage: kypost-server fence-restored-database [--confirm <cell> --reason <text>]")
+		return errors.New("usage: kypost-server fence-restored-database [--database-url-file FILE] [--confirm <cell> --reason <text>]")
 	}
 	mode, staffOrg, err := config.Tenancy()
 	if err != nil {
@@ -72,8 +73,22 @@ func runFenceRestored(args []string, stdout io.Writer) error {
 	dbbackend.Inspecting(true)
 	defer dbbackend.Inspecting(false)
 	ctx := context.Background()
+	if *operator != "" {
+		url, err := os.ReadFile(*operator)
+		if err != nil {
+			return fmt.Errorf("reading --database-url-file: %w", err)
+		}
+		if err := dbbackend.RunAsOperator(ctx, strings.TrimSpace(string(url))); err != nil {
+			return err
+		}
+	}
 	if err := dbbackend.Check(ctx); err != nil {
 		return err
+	}
+	if shared, err := dbbackend.ServesShared(ctx); err != nil {
+		return err
+	} else if shared && *operator == "" {
+		return errors.New("on the shared_v2 layout this command needs --database-url-file with a superuser's URL, as shared-v2 provision does")
 	}
 	alone := func(ctx context.Context) error { return dbbackend.OnlySession(ctx, session) }
 	if err := alone(ctx); err != nil {

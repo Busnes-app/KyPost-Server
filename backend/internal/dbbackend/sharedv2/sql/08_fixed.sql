@@ -433,8 +433,8 @@ $fn$;
 --   || int8_be(exp) || int2_be(kid)
 -- (dbbackend.proofInput; the 4-byte length prefix keeps it apart from a
 -- capability's 'v1' MAC input). exp, unix seconds, must lie within
--- [transaction start, transaction start + 30 s]. The comparison is constant
--- time. SECURITY INVOKER and executable only by kypost_sysfn, so only the
+-- [now, now + 30 s]: the statement's time, so an open transaction does not
+-- keep an old proof alive. The comparison is constant time. SECURITY INVOKER and executable only by kypost_sysfn, so only the
 -- resolvers reach it. Anything malformed is false.
 CREATE OR REPLACE FUNCTION kypost_rls.verify_proof(p_label TEXT, p_fields TEXT[], p_exp BIGINT, p_proof TEXT)
 RETURNS BOOLEAN
@@ -442,7 +442,7 @@ LANGUAGE plpgsql STABLE
 SET search_path = pg_catalog
 AS $fn$
 DECLARE
-    v_tx   TIMESTAMPTZ := pg_catalog.transaction_timestamp();
+    v_now  TIMESTAMPTZ := pg_catalog.statement_timestamp();
     v_kid  INTEGER;
     v_ipad BYTEA;
     v_opad BYTEA;
@@ -458,8 +458,8 @@ BEGIN
        OR p_exp < 0 OR p_exp > 999999999999 THEN
         RETURN false;
     END IF;
-    IF pg_catalog.to_timestamp(p_exp::DOUBLE PRECISION) < v_tx
-       OR pg_catalog.to_timestamp(p_exp::DOUBLE PRECISION) > v_tx + INTERVAL '30 seconds' THEN
+    IF pg_catalog.to_timestamp(p_exp::DOUBLE PRECISION) < v_now
+       OR pg_catalog.to_timestamp(p_exp::DOUBLE PRECISION) > v_now + INTERVAL '30 seconds' THEN
         RETURN false;
     END IF;
     v_kid := pg_catalog.split_part(p_proof, '.', 1)::INTEGER;
@@ -679,4 +679,30 @@ AS $fn$
       AND (d.dirty_seq, d.org_id, d.mailbox_id) > (p_after_seq, p_after_org, p_after_mailbox)
     ORDER BY d.dirty_seq, d.org_id, d.mailbox_id
     LIMIT LEAST(GREATEST(p_limit, 0), 1000)
+$fn$;
+
+-- What releasing a restored cell needs to know of every mailbox: that its
+-- message references are the ones the restore left it with, and that nothing
+-- of the backup is still waiting to be sent. Purged ones have no storage.
+CREATE OR REPLACE FUNCTION kypost_mail.sys_restored_mailboxes()
+RETURNS TABLE (mailbox_id TEXT, ref_gen_token TEXT, waiting BIGINT)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+    SELECT b.mailbox_id, b.ref_gen_token,
+           (SELECT pg_catalog.count(*) FROM kypost_mail.outbox_deliveries AS d
+            WHERE d.org_id = b.org_id AND d.mailbox_id = b.mailbox_id AND d.state IN ('queued', 'retryable'))
+    FROM kypost_mail.mailboxes AS b
+    WHERE b.status <> 'purged'
+$fn$;
+
+-- And of every account's state: how many paired devices and notification
+-- targets are from before the restore (p_before, RFC 3339 in UTC).
+CREATE OR REPLACE FUNCTION kypost_user_state.sys_restored_left(p_before TEXT)
+RETURNS TABLE (devices BIGINT, targets BIGINT)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+    SELECT (SELECT pg_catalog.count(*) FROM kypost_user_state.native_devices AS d WHERE d.registered_at < p_before),
+           (SELECT pg_catalog.count(*) FROM kypost_user_state.notifications AS n WHERE n.updated_at < p_before)
 $fn$;

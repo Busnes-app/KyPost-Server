@@ -74,7 +74,8 @@ every tenant's rows, but only in the tables that
 [system_areas.txt](../backend/internal/dbbackend/sharedv2/system_areas.txt)
 lists; mail, mailbox state and the capability keys are not among them. The list
 gets shorter with each release, and the role goes when it is empty. Give each
-role its own password; provisioning sets none.
+role its own password; provisioning sets none. PostgreSQL does not write the
+parameters of their statements to its log, also when it logs slow ones.
 
 A rerun also refuses, and names what it found, when:
 
@@ -110,6 +111,10 @@ refuses a start without it in most cases, not in all.
    known one, its application. KyPost's servers have an empty one.
 2. With the cell's own environment, keys and image version, run
    `kypost-server fence-restored-database`. It prints a report and exits non-zero.
+   On the shared-table layout add `--database-url-file <file>` here and in step 3,
+   a file holding a **superuser** URL of the restored database, as `shared-v2
+   provision` takes: the servers' roles cannot change every organisation's mail.
+   Delete the file afterwards.
    Every connection it uses is read-only for PostgreSQL, so it changes nothing, not
    even the tables of an older version. Keep the report: it lists the access the
    next step removes.

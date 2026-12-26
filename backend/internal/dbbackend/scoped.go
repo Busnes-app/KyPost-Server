@@ -254,6 +254,9 @@ func SystemTx(ctx context.Context, fn func(context.Context, pgx.Tx) error) error
 		return errors.New("dbbackend: system transactions need PostgreSQL")
 	}
 	return sharedTx(ctx, sel.tenant, "", func(*pgx.Conn) (string, error) {
+		if inspecting.Load() {
+			return "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY", nil
+		}
 		return "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE", nil
 	}, fn)
 }

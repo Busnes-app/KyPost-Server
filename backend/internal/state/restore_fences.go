@@ -85,7 +85,7 @@ var RestoredMeta = map[string]string{
 	"restore_id": "kept", "restore_mark": "kept",
 	// Progress and notices. The next pass goes on from them, or finds the same work again.
 	"ai_credits_exhausted": "kept", "ai_credits_exhausted_at": "kept", "checkpoint": "kept", "checkpoint_held_since": "kept", "daemon_health": "kept",
-	"external_cell_budget_alert": "kept", "external_cell_budget_seeded": "kept", "last_cleanup_at": "kept", "last_poll_tick": "kept", "recipient_keys_unread_at": "kept", "lost_bodies": "kept",
+	"external_cell_budget_alert": "kept", "external_cell_budget_seeded": "kept", "last_cleanup_at": "kept", "last_poll_tick": "kept", "polled_revisions": "kept", "recipient_keys_unread_at": "kept", "lost_bodies": "kept",
 	"ollama_update_notified_version": "kept", "server_update_notified_version": "kept", "pull_seq": "kept", "sorter_generation": "kept",
 	// The browser push keys' scope stays with the push keys; every target is removed.
 	"push_auth_scope": "kept", "push_auth_scrub_pending": "kept", "push_auth_swept_at": "kept",
@@ -208,16 +208,20 @@ func RestoredPhones(ctx context.Context, db interface {
 		return nil, err
 	}
 	defer rows.Close()
-	day := now.UTC().Truncate(24 * time.Hour)
 	var out []RevokedNativeDevice
 	for rows.Next() {
-		rec := RevokedNativeDevice{UserID: userID, RevokedAt: day.Unix(), ExpiresAt: day.Add(24*time.Hour + RevocationTombstoneTTL).Unix(), SignInAgain: true}
+		rec := restoredPhone(userID, now)
 		if err := rows.Scan(&rec.DeviceID, &rec.SecretHash, &rec.SSOSID, &rec.SSOIssuedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, rec)
 	}
 	return out, rows.Err()
+}
+
+func restoredPhone(userID string, now time.Time) RevokedNativeDevice {
+	day := now.UTC().Truncate(24 * time.Hour)
+	return RevokedNativeDevice{UserID: userID, RevokedAt: day.Unix(), ExpiresAt: day.Add(24*time.Hour + RevocationTombstoneTTL).Unix(), SignInAgain: true}
 }
 
 // KeepRestoredPhones writes RestoredPhones' notes into the install's own store. A tombstone

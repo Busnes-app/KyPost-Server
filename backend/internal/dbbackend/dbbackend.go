@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
@@ -62,7 +63,9 @@ var (
 type selection struct {
 	url    string // the stores' handles, the catalog and the locks; "" is SQLite
 	tenant string // ScopedTx, SystemTx and BootstrapConn; url itself on today's layout
-	err    error  // a Postgres configuration that cannot be used; never falls back to SQLite
+	// operator: url is a superuser's, for both pools (RunAsOperator).
+	operator bool
+	err      error // a Postgres configuration that cannot be used; never falls back to SQLite
 }
 
 var (
@@ -176,6 +179,55 @@ func Inspecting(on bool) {
 
 // Inspects reports whether this process may only look.
 func Inspects() bool { return inspecting.Load() }
+
+// RunAsOperator makes this process use url, a superuser's on the same database, instead of
+// both roles of the shared_v2 layout. fence-restored-database only, before anything connects:
+// its fences span every tenant and tables whose triggers forbid the change.
+func RunAsOperator(ctx context.Context, url string) error {
+	s := current()
+	if s.err != nil {
+		return s.err
+	}
+	if s.url == s.tenant {
+		return ErrRoles
+	}
+	const who = `SELECT rolsuper, session_user::text, current_database() || ' ' || pg_postmaster_start_time() FROM pg_roles WHERE rolname = session_user`
+	at := map[string]bool{}
+	for _, c := range []struct{ url, role string }{{s.url, "kypost_system"}, {s.tenant, "kypost"}, {url, ""}} {
+		cfg, err := pgdialect.Config(c.url)
+		if err != nil {
+			return pgdialect.ErrBadURL
+		}
+		conn, err := pgx.ConnectConfig(ctx, cfg)
+		if err != nil {
+			return fmt.Errorf("connecting to Postgres at %s: %w", pgdialect.Describe(c.url), scrub(err, c.url))
+		}
+		var super bool
+		var role, where string
+		err = conn.QueryRow(ctx, who).Scan(&super, &role, &where)
+		_ = conn.Close(ctx)
+		if err != nil {
+			return scrub(err, c.url)
+		}
+		if c.role != "" && role != c.role {
+			return ErrRoles
+		}
+		if c.role == "" && !super {
+			return fmt.Errorf("%s is not a superuser", role)
+		}
+		at[where] = true
+	}
+	if len(at) != 1 {
+		return errors.New("the superuser's URL is of another database than KYPOST_DATABASE_URL and KYPOST_SYSTEM_DATABASE_URL")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if catalog != nil {
+		return errors.New("dbbackend: RunAsOperator after the first connection")
+	}
+	selected = &selection{url: url, tenant: url, operator: true}
+	return nil
+}
 
 func root(ctx context.Context) (*sql.DB, error) {
 	s := current()
@@ -361,10 +413,13 @@ func checkRelease(ctx context.Context, db *sql.DB, definitions string) error {
 // roles would fail closed too, but only query by query.
 func checkRolesLocked(ctx context.Context, stores *sql.DB, s selection) error {
 	if !served {
-		if s.tenant != s.url {
+		if s.tenant != s.url || s.operator {
 			return ErrRoles
 		}
 		return nil
+	}
+	if s.operator {
+		return nil // RunAsOperator checked it
 	}
 	const who = `SELECT session_user::text, current_database() || ' ' || pg_postmaster_start_time()`
 	var system, tenant, at, tenantAt string

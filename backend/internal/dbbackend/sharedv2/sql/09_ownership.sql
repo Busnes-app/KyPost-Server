@@ -142,7 +142,9 @@ GRANT EXECUTE ON FUNCTION
     kypost_native_authority.sys_resolve_address(TEXT, TEXT),
     kypost_state.sys_resolve_relay_message(TEXT),
     kypost_mail.sys_thread_backfill_mailboxes(TEXT, TEXT, INTEGER),
-    kypost_mail.sys_unsettled_mailboxes(BIGINT, TEXT, TEXT, INTEGER)
+    kypost_mail.sys_unsettled_mailboxes(BIGINT, TEXT, TEXT, INTEGER),
+    kypost_mail.sys_restored_mailboxes(),
+    kypost_user_state.sys_restored_left(TEXT)
 TO kypost;
 -- The ingress prunes run from whichever workload drives receiving.
 GRANT EXECUTE ON FUNCTION

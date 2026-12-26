@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -28,6 +31,10 @@ func TestAQueryOnTheWrongConnectionFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stores.Close()
+	// An account has no database of its own here, so code that still asks for one is refused.
+	if db, err := dbbackend.Open(filepath.Join(os.Getenv("STATE_DIR"), "users", "userA", "state.db"), dbbackend.Options{Create: true}); err == nil || !strings.Contains(err.Error(), "no database of its own") {
+		t.Errorf("an account's own store: %v %v", db, err)
+	}
 	if err := stores.QueryRowContext(ctx, `SELECT count(*) FROM sessions`).Scan(&n); err != nil || n != 2 {
 		t.Errorf("a store's handle sees %d sessions (%v), want both tenants'", n, err)
 	}
