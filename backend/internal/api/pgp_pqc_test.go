@@ -165,6 +165,17 @@ func TestPQCConversionHTTPAndReadiness(t *testing.T) {
 	if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || strings.TrimSpace(w.Body.String()) != `{"addressSecret":"`+addressSecret+`","records":[]}` {
 		t.Fatal(w.Code, w.Header(), w.Body.String())
 	}
+	// A paired phone reads the same list with its own credentials, and still can't change addresses.
+	phone, phoneSecret := pairNativeDevice(t, s, u.ID, "address-keys")
+	for path, want := range map[string]int{"/api/addresses/keys": http.StatusOK, "/api/addresses": http.StatusUnauthorized} {
+		req = httptest.NewRequest("GET", path, nil)
+		setDeviceHeaders(req, phone, phoneSecret)
+		device := httptest.NewRecorder()
+		s.routes().ServeHTTP(device, req)
+		if device.Code != want || want == http.StatusOK && device.Body.String() != w.Body.String() {
+			t.Fatal("a paired phone", path, device.Code, device.Body.String())
+		}
+	}
 }
 
 // pqAccount is a client-protected account; a non-empty pq adds that internal
