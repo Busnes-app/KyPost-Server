@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { cleanSheet, cleanStyle, setsColour } from "./emailCss";
 
 /** The style a sender wrote, read by the CSS parser as the hook gets it. */
@@ -237,6 +237,16 @@ describe("cleanSheet", () => {
   ])("leaves out @media %s", (media) => {
     expect(sheet(`@media ${media}{.a{width:1px}}`)).toBe("");
     expect(sheet(".a{width:1px}", "", media)).toBe("");
+  });
+
+  // Counted, not timed: a copy of the rest at every word made this quadratic.
+  it("reads a long run of root words in one pass", () => {
+    const copies = vi.spyOn(Array.prototype, "slice");
+    const css = sheet(`${"html ".repeat(5_000)}.a{width:1px}`);
+    const count = copies.mock.calls.length;
+    copies.mockRestore();
+    expect(css).toContain(".a{");
+    expect(count).toBeLessThan(500);
   });
 
   it("stops at a limit, and reads hostile text quickly", () => {

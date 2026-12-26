@@ -126,15 +126,13 @@ const isRoot = ({ type, rest }: Compound) => /^(html|body)$/i.test(type) || (!ty
  * <html> and <body>. `onBody` says whether the last word is that element itself.
  */
 function scoped(selector: Compound[], scope: string, body: Element): { text: string; onBody: boolean }[] {
-  let rest = selector;
-  let root = "";
-  while (rest.length && isRoot(rest[0]) && (rest === selector || /[ >]/.test(rest[0].join))) {
-    root = rest[0].rest.replace(/^:root$/, "");
-    rest = rest.slice(1);
-  }
+  let roots = 0;
+  while (roots < selector.length && isRoot(selector[roots]) && (!roots || /[ >]/.test(selector[roots].join))) roots++;
+  const root = roots ? selector[roots - 1].rest.replace(/^:root$/, "") : "";
+  const rest = selector.slice(roots);
   const text = (compounds: Compound[]) => compounds.map(({ join, type, rest: more }) => join + type + more).join("");
   // Never a sibling of the message: in print the next one is KyPost's own heading.
-  if (rest !== selector) return rest.length && !/[ >]/.test(rest[0].join) ? [] : [{ text: scope + root + text(rest), onBody: !rest.length }];
+  if (roots) return rest.length && !/[ >]/.test(rest[0].join) ? [] : [{ text: scope + root + text(rest), onBody: !rest.length }];
   const out = [{ text: `${scope} ${text(rest)}`, onBody: false }];
   // The body can also be meant by its class or id alone.
   const [first, second] = rest;
