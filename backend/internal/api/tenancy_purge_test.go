@@ -193,7 +193,7 @@ func (px *purgeFixture) assertPurged(t *testing.T) {
 	if n, err := tenancy.ImportRows(ctx, px.db, []string{px.b.ID}); err != nil || n != 2 {
 		t.Fatalf("org B's import rows: %d %v, want 2", n, err)
 	}
-	if left, err := holding.PurgeLeft(ctx, []string{px.a.ID, px.a.extra, px.other.ID, px.other.extra}, func(a string) (bool, error) { return slices.Contains(px.aAddress, a), nil }); err != nil || left != 0 {
+	if left, err := holding.PurgeLeft(ctx, []string{px.a.ID, px.a.extra, px.other.ID, px.other.extra}, func(a string) bool { return slices.Contains(px.aAddress, a) }); err != nil || left != 0 {
 		t.Fatalf("receiving still names org A: %d %v", left, err)
 	}
 	if after := px.orgDigest(px.b); after != px.bDigest {
@@ -384,7 +384,7 @@ func TestOrgPurgeRunsAgainAfterARestore(t *testing.T) {
 // (tenancy.TestPurgeCoversEveryOrgStore) to a part the final check runs and reports.
 func TestPurgeFinalCheckCoversTheClassification(t *testing.T) {
 	px := newPurgeFixture(t)
-	left, err := px.srv.purgeLeft(context.Background(), tenancy.PurgeSnapshot{}, func(string) (bool, error) { return false, nil })
+	left, err := px.srv.purgeLeft(context.Background(), tenancy.PurgeSnapshot{}, func(string) bool { return false })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -410,7 +410,7 @@ func TestPurgeFinalCheckFindsADocument(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO documents(root, path, owner, revision, body, updated_at) VALUES('config', 'users/u-doc/rules.json', 'u-doc', 1, ?, 1)`, []byte("{}")); err != nil {
 		t.Fatal(err)
 	}
-	left, err := px.srv.purgeLeft(context.Background(), tenancy.PurgeSnapshot{Users: []string{"u-doc"}}, func(string) (bool, error) { return false, nil })
+	left, err := px.srv.purgeLeft(context.Background(), tenancy.PurgeSnapshot{Users: []string{"u-doc"}}, func(string) bool { return false })
 	if err != nil || left["documents"] != 1 {
 		t.Fatalf("final check %v, %v: want one document left", left, err)
 	}
@@ -464,7 +464,7 @@ func TestPurgeDocumentsAndOrgKeys(t *testing.T) {
 		}
 	}
 	// The final check must see the wrapped key even when no snapshot-owned document remains.
-	left, err := px.srv.purgeLeft(context.Background(), tenancy.PurgeSnapshot{}, func(string) (bool, error) { return false, nil }, tenancy.PurgeScope{Org: orgA})
+	left, err := px.srv.purgeLeft(context.Background(), tenancy.PurgeSnapshot{}, func(string) bool { return false }, tenancy.PurgeScope{Org: orgA})
 	if err != nil || left["doc_keys"] != 1 {
 		t.Fatal("final check missed org key", left, err)
 	}

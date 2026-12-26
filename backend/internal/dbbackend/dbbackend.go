@@ -173,7 +173,14 @@ func root(ctx context.Context) (*sql.DB, error) {
 	} else if err != nil {
 		return nil, fmt.Errorf("Postgres at %s: %w", where, scrub(err, s.url))
 	}
-	if err := checkServer(ctx, catalog); err != nil {
+	if err := prepareServer(func(q string, dest ...any) error { return catalog.QueryRowContext(ctx, q).Scan(dest...) },
+		func(q string) error {
+			if inspecting.Load() {
+				return nil // what is missing is reported, not created
+			}
+			_, err := catalog.ExecContext(ctx, q)
+			return err
+		}); err != nil {
 		return nil, fmt.Errorf("Postgres at %s: %w", where, scrub(err, s.url))
 	}
 	if inspecting.Load() {
@@ -184,8 +191,6 @@ func root(ctx context.Context) (*sql.DB, error) {
 		if !present {
 			return nil, fmt.Errorf("the database on %s holds no KyPost data", where)
 		}
-	} else if _, err := catalog.ExecContext(ctx, catalogDDL); err != nil {
-		return nil, fmt.Errorf("creating the store catalog on %s: %w", where, scrub(err, s.url))
 	}
 	if skip := strings.Fields(os.Getenv(EnvTestSkipStaleSweep)); testHook() && !inspecting.Load() && !slices.Contains(skip, "1") && !slices.Contains(skip, s.url) && !sweptURLs[s.url] {
 		if err := dropStaleTestSchemas(ctx, catalog); err != nil {
@@ -215,13 +220,13 @@ func scrub(err error, rawURL string) error {
 	return errors.New(msg)
 }
 
-// checkServer refuses a server or database whose text rules differ from SQLite's. NOCASE
-// and lower() fold ASCII only and compare bytes, which on Postgres needs the C locale and
-// citext; labels, addresses and routing rest on those comparisons. The version and
-// encoding are read before anything is created.
-func checkServer(ctx context.Context, db *sql.DB) error {
+// prepareServer creates the store catalog, after refusing a server or database whose text
+// rules differ from SQLite's. NOCASE and lower() fold ASCII only and compare bytes, which on
+// Postgres needs the C locale and citext; labels, addresses and routing rest on those
+// comparisons. The version and encoding are read before anything is created.
+func prepareServer(scan func(sql string, dest ...any) error, exec func(sql string) error) error {
 	var recent, utf8, lowerASCII, bytewise bool
-	if err := db.QueryRowContext(ctx, `SELECT current_setting('server_version_num')::int>=160000, current_setting('server_encoding')='UTF8', lower('É')='É', 'B'<'a'`).Scan(&recent, &utf8, &lowerASCII, &bytewise); err != nil {
+	if err := scan(`SELECT current_setting('server_version_num')::int>=160000, current_setting('server_encoding')='UTF8', lower('É')='É', 'B'<'a'`, &recent, &utf8, &lowerASCII, &bytewise); err != nil {
 		return fmt.Errorf("checking the server: %w", err)
 	}
 	if !recent {
@@ -230,17 +235,18 @@ func checkServer(ctx context.Context, db *sql.DB) error {
 	if !utf8 || !lowerASCII || !bytewise {
 		return errLocale
 	}
-	if !inspecting.Load() {
-		if _, err := db.ExecContext(ctx, `CREATE EXTENSION IF NOT EXISTS citext SCHEMA public`); err != nil {
-			return fmt.Errorf("creating the citext extension: %w", err)
-		}
+	if err := exec(`CREATE EXTENSION IF NOT EXISTS citext SCHEMA public`); err != nil {
+		return fmt.Errorf("creating the citext extension: %w", err)
 	}
 	var keepsAccents, foldsASCII bool
-	if err := db.QueryRowContext(ctx, `SELECT 'É'::public.citext<>'é'::public.citext, 'A'::public.citext='a'::public.citext`).Scan(&keepsAccents, &foldsASCII); err != nil {
+	if err := scan(`SELECT 'É'::public.citext OPERATOR(public.<>) 'é'::public.citext, 'A'::public.citext OPERATOR(public.=) 'a'::public.citext`, &keepsAccents, &foldsASCII); err != nil {
 		return fmt.Errorf("checking citext: %w", err)
 	}
 	if !keepsAccents || !foldsASCII {
 		return errLocale
+	}
+	if err := exec(catalogDDL); err != nil {
+		return fmt.Errorf("creating the store catalog: %w", err)
 	}
 	return nil
 }

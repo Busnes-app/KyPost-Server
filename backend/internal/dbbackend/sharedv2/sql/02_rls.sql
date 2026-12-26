@@ -1,9 +1,36 @@
 -- Spec §4.1 Layer 2.1 schema lock-down and Layer 2.2 capability verifiers.
-REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC, kypost, kypost_receiving, kypost_purge, kypost_sysfn;
 
 CREATE SCHEMA IF NOT EXISTS kypost_rls AUTHORIZATION kypost_owner;
 CREATE SCHEMA IF NOT EXISTS kypost_mail AUTHORIZATION kypost_owner;
 CREATE SCHEMA IF NOT EXISTS kypost_user_state AUTHORIZATION kypost_owner;
+
+-- What an earlier release granted on them goes first; the files below grant what this one
+-- needs. 08_fixed.sql does the same for the fixed schemas, 09_ownership.sql for functions.
+REVOKE ALL ON SCHEMA kypost_rls, kypost_mail, kypost_user_state
+    FROM PUBLIC, kypost, kypost_receiving, kypost_purge, kypost_sysfn;
+REVOKE ALL ON ALL TABLES IN SCHEMA kypost_rls, kypost_mail, kypost_user_state
+    FROM PUBLIC, kypost, kypost_receiving, kypost_purge, kypost_sysfn;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA kypost_rls, kypost_mail, kypost_user_state
+    FROM PUBLIC, kypost, kypost_receiving, kypost_purge, kypost_sysfn;
+-- So do its row policies, on the fixed tables too: permissive ones add up, so one
+-- that is left would open what 05_policies.sql and 08_fixed.sql close.
+DO $stale$
+DECLARE
+    t record;
+BEGIN
+    FOR t IN
+        SELECT n.nspname, c.relname, p.polname
+        FROM pg_catalog.pg_policy AS p
+        JOIN pg_catalog.pg_class AS c ON c.oid = p.polrelid
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+        WHERE n.nspname IN ('kypost_rls', 'kypost_mail', 'kypost_user_state', 'kypost_catalog', 'kypost_state',
+                            'kypost_ingress', 'kypost_tenancy', 'kypost_volumes', 'kypost_native_authority', 'kypost_cloudflare')
+    LOOP
+        EXECUTE pg_catalog.format('DROP POLICY %I ON %I.%I', t.polname, t.nspname, t.relname);
+    END LOOP;
+END
+$stale$;
 
 -- Overlapping 256-bit HMAC keys shared only with the Go ScopedTx signer.
 -- ipad/opad are the RFC 2104 padded keys, precomputed by the loader so the

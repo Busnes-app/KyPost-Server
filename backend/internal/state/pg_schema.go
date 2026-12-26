@@ -110,6 +110,15 @@ CREATE TABLE IF NOT EXISTS ooo_messages (message_key TEXT PRIMARY KEY, at BIGINT
 CREATE TABLE IF NOT EXISTS calendar_sealed_sends (message_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, mailbox TEXT NOT NULL, job TEXT NOT NULL, expires_at BIGINT NOT NULL);
 ALTER TABLE calendar_sealed_sends ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS calendar_sealed_sends_expiry ON calendar_sealed_sends(expires_at);
+ALTER TABLE calendar_sealed_sends ADD COLUMN IF NOT EXISTS event TEXT NOT NULL DEFAULT '';
+ALTER TABLE calendar_sealed_sends ADD COLUMN IF NOT EXISTS state TEXT NOT NULL DEFAULT '';
+ALTER TABLE calendar_sealed_sends ADD COLUMN IF NOT EXISTS code TEXT NOT NULL DEFAULT '';
+ALTER TABLE calendar_sealed_sends ADD COLUMN IF NOT EXISTS queued BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE calendar_sealed_sends ADD COLUMN IF NOT EXISTS claimed_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE calendar_sealed_sends ADD COLUMN IF NOT EXISTS busy_since BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE calendar_sealed_sends ADD COLUMN IF NOT EXISTS arrival BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS calendar_sealed_sends_event ON calendar_sealed_sends(user_id, event) WHERE event <> '';
+CREATE INDEX IF NOT EXISTS calendar_sealed_sends_job ON calendar_sealed_sends(job) WHERE job <> '';
 CREATE TABLE IF NOT EXISTS ooo_senders (sender TEXT PRIMARY KEY, period TEXT NOT NULL, at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS security_windows (key TEXT PRIMARY KEY, hits BIGINT NOT NULL, expires_at BIGINT NOT NULL);
 CREATE INDEX IF NOT EXISTS security_windows_expiry ON security_windows(expires_at);
