@@ -201,6 +201,11 @@ func (s *Store) compactOutboundShared(ctx context.Context, tx pgx.Tx, master []b
 		return nil
 	}
 	if sealed := s.outboundReceipt(master, id, job, statuses, sent); sealed != nil {
+		if owesRefusal(job, statuses) {
+			_, err = tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET next_attempt = $4
+ WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND state = 'failed' AND next_attempt = 0`, s.org(), s.mbx(), id, owedFailed)
+			return err
+		}
 		_, err = tx.Exec(ctx, `UPDATE kypost_mail.outbox SET ciphertext = $4 WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`,
 			s.org(), s.mbx(), id, sealed)
 	}

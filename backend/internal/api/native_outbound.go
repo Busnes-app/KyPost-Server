@@ -50,6 +50,7 @@ const (
 	queuedSomeText  = "some recipients can't get it right now. Mail keeps it for them and tries again by itself, so don't send it again."
 	unsureText      = "Mail can't tell whether this message went out. Look in Sent or ask the recipient before you send it again."
 	unsureSomeText  = "Some recipients may not have got it. Ask them before you send it again."
+	refusedSomeText = "Some recipients' mail servers refused this message. A notice in the Inbox will name them. Send it again only to those."
 	refusedMailText = "the receiving server refused this message. It wasn't delivered and isn't tried again."
 	notStoredText   = "Mail can't send right now. Nothing was sent, so try again later."
 )
@@ -161,6 +162,7 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 	}
 	unconfirmed := false
 	queued := false
+	missed := 0
 	errs := make([]error, first.Deliveries)
 	for sequence := 1; sequence < first.Deliveries; sequence++ {
 		result, err := sender.Submit(sendCtx, mailboxID, id, sequence)
@@ -171,6 +173,7 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 	if unconfirmed {
 		statuses, _, err := sender.Status(r.Context(), mailboxID, id)
 		waiting, refused, unsure := openDeliveries(statuses, errs)
+		missed = refused
 		warning = joinWarnings(warning, openText(waiting, refused, unsure, err))
 	}
 	if !first.SentSaved && len(sent) > 0 {
@@ -180,6 +183,9 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 	}
 	if !first.SentSaved && len(sent) > 0 {
 		warning = joinWarnings(warning, "email accepted but Sent filing remains pending; sending it again will not repair Sent")
+	}
+	if missed > 0 {
+		s.tellRefused(r, sender, mailboxID, id)
 	}
 	response := map[string]any{"ok": true, "sentSaved": first.SentSaved, "warning": warning, "outboxId": id}
 	if queued {
@@ -195,10 +201,23 @@ func openText(waiting, refused, unsure int, statusErr error) string {
 	if waiting > 0 {
 		text = queuedSomeText
 	}
-	if refused > 0 || unsure > 0 || statusErr != nil {
+	if unsure > 0 || statusErr != nil {
 		text = joinWarnings(text, unsureSomeText)
+	} else if refused > 0 {
+		text = joinWarnings(text, refusedSomeText)
 	}
 	return text
+}
+
+// tellRefused names in the Inbox who was refused, now rather than at the next hourly pass, which
+// does it if this fails or a recipient still waits. The answer to the request names nobody, so
+// that nobody is told twice, or not at all because the window is closed.
+func (s *Server) tellRefused(r *http.Request, sender sso.NativeOutbound, mailboxID, id string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+	defer cancel()
+	if err := sender.Finish(ctx, mailboxID); err != nil && s.logger != nil {
+		s.logger.Warn("the notice about refused recipients waits for the hourly pass", "correlation_id", id, "error", "mailbox storage unavailable")
+	}
 }
 
 // Each direct recipient is attempted independently; an earlier refusal must
@@ -246,7 +265,7 @@ func (s *Server) finishNativeDirectSend(w http.ResponseWriter, r *http.Request, 
 	response := map[string]any{"ok": accepted[0], "outboxId": id, "sentSaved": saved, "deliveryMode": "per-recipient", "deliveriesConfirmed": confirmed, "deliveriesTotal": first.Deliveries}
 	waiting, refused, unsure := openDeliveries(statuses, errs)
 	switch {
-	case confirmed == first.Deliveries:
+	case confirmed == first.Deliveries, refused == first.Deliveries:
 	case waiting == first.Deliveries:
 		warning = joinWarnings(warning, queuedAllText)
 	default:
@@ -259,7 +278,12 @@ func (s *Server) finishNativeDirectSend(w http.ResponseWriter, r *http.Request, 
 		response["error"] = unsureText
 		if refused == first.Deliveries {
 			response["error"] = refusedMailText
+		} else if refused > 0 && unsure == 0 && statusErr == nil {
+			response["error"] = refusedSomeText
 		}
+	}
+	if refused > 0 && confirmed > 0 {
+		s.tellRefused(r, sender, mailboxID, id)
 	}
 	if confirmed > 0 && !saved && hasSent {
 		warning = joinWarnings(warning, "Sent filing remains pending; do not resend to repair Sent")

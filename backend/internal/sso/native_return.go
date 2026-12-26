@@ -139,7 +139,7 @@ func missedBy(job mailbox.OutboundJob, r mailbox.Returned, refused map[int]retur
 		case ok:
 		case r.Was[sequence] == "quarantined":
 			why = returnedStopped
-		case r.Was[sequence] == "failed":
+		case r.Was[sequence] == "failed", r.Was[sequence] == "refused":
 			why = returnedRefused
 		case r.Was[sequence] == "submitting", r.Was[sequence] == "uncertain":
 			why = returnedUnconfirmed
@@ -160,7 +160,8 @@ func missedBy(job mailbox.OutboundJob, r mailbox.Returned, refused map[int]retur
 const aFew = 3
 
 // Finish ends mailboxID's messages that no attempt will end: those this server stopped, those
-// everybody refused, and those nobody confirmed for a day. Their sender hears of it, and a
+// everybody refused, those somebody has and another's server refused, and those nobody confirmed
+// for a day. Their sender hears of it, and a
 // message nobody is known to have goes back to Drafts. It sends nothing. After a restore it
 // waits for the release, like every sending; for an account that is disabled or held until it no
 // longer is.
