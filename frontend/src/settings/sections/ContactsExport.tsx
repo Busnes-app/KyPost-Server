@@ -1,10 +1,14 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { HttpError, SessionExpiredError, toErrorMessage } from "../../api/client";
 import { ACCOUNT_NAME, APP_NAME } from "../../brand";
 import { KeyringError } from "../../ky-ui/keyring.js";
 import { readBookOnly } from "../../lib/contactBook";
 import { downloadBook } from "../../lib/contactFiles";
+import { holdReload } from "../../lib/reloadHold";
 import { dropExportKey, EXPORT_PAGE, hasPresentExportKey, signInFailure, startHostedSignIn, type KeyringScope } from "../../lib/hostedKeyring";
+
+/** How long the page stays after a download, so the browser can take the file. */
+const FILE_MS = 10_000;
 
 /** Download of the member's own address book in an export-only session. Changes nothing on the server. ready: the page looked for the key (bringUpExportKey). */
 export function ContactsExport({ scope, ready }: { scope: KeyringScope; ready: boolean }) {
@@ -12,9 +16,13 @@ export function ContactsExport({ scope, ready }: { scope: KeyringScope; ready: b
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const letGo = useRef<(() => void) | null>(null);
+  useEffect(() => () => letGo.current?.(), []);
 
   async function download(format: "vcard" | "csv") {
     setBusy(true); setError(""); setNotice(""); setLocked("");
+    letGo.current?.();
+    const release = letGo.current = holdReload();
     try {
       const book = await readBookOnly();
       if (!book) return setLocked("no-key");
@@ -37,6 +45,7 @@ export function ContactsExport({ scope, ready }: { scope: KeyringScope; ready: b
       else setError(toErrorMessage(e, "Your contacts could not be downloaded. Try again."));
     } finally {
       setBusy(false);
+      window.setTimeout(release, FILE_MS);
     }
   }
 

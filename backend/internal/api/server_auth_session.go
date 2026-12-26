@@ -1209,7 +1209,11 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok {
-		writeJSON(w, http.StatusOK, map[string]any{"authenticated": false})
+		answer := map[string]any{"authenticated": false}
+		if detail.exportOver {
+			answer["exportOver"] = true
+		}
+		writeJSON(w, http.StatusOK, answer)
 		return
 	}
 	u := detail.user
@@ -1796,6 +1800,9 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 	if over || stale {
 		if derr := s.dropSession(r.Context(), cookie.Value); derr != nil {
 			return AuthContext{}, false, derr
+		}
+		if detail != nil && sess.ExportOnly && uErr == nil && u.Active {
+			detail.exportOver = s.orgServe(r.Context(), u.OrgID) == nil
 		}
 		return AuthContext{}, false, nil
 	}

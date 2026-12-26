@@ -347,3 +347,57 @@ func TestOrgLogoutThatKeptASignInEndsNothingLater(t *testing.T) {
 		t.Error("a logout that waited for the status ended nothing")
 	}
 }
+
+// Once the organisation is active, the export-only session holds nobody back: the next request
+// ends it, and the page hears that an ordinary sign-in works. Phones go on.
+func TestExportOnlySessionEndsOnceTheOrganisationIsActive(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	alice := provisionMember(t, srv, db, "alice", orgA)
+	hostedBrowser(t, srv, idp, "alice", "sid-1", orgA)
+	p := phoneOfSignIn(t, srv, alice, "sid-1")
+	export := func() *http.Cookie {
+		t.Helper()
+		setOrg(t, db, orgA, "deletion_scheduled", true, `{}`)
+		cookie := sessionCookieFrom(signInRecorder(t, srv, idp, map[string]any{"sub": "alice", "preferred_username": "u_alice", "roles": []string{}, "org_id": orgA, "export_only": true}))
+		if cookie == nil {
+			t.Fatal("no export-only session")
+		}
+		return cookie
+	}
+	me := func(cookie *http.Cookie) (got struct{ Authenticated, ExportOnly, ExportOver bool }) {
+		t.Helper()
+		rec := holdRequest(srv, http.MethodGet, "/api/auth/me", cookie)
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); rec.Code != http.StatusOK || err != nil {
+			t.Fatalf("/api/auth/me: %d %s", rec.Code, rec.Body)
+		}
+		return got
+	}
+	cookie := export()
+	if got := me(cookie); !got.ExportOnly || got.ExportOver {
+		t.Errorf("while the export is open: %+v", got)
+	}
+	setOrg(t, db, orgA, "active", true, `{}`)
+	if got := me(cookie); got.Authenticated || got.ExportOnly || !got.ExportOver {
+		t.Errorf("active again: %+v", got)
+	}
+	if sessionStored(srv, cookie.Value) {
+		t.Error("the export-only session is still there")
+	}
+	if got := me(cookie); got.Authenticated || got.ExportOver {
+		t.Errorf("asked again: %+v", got)
+	}
+	if code, reason := phoneAnswer(t, srv, p); code != http.StatusOK {
+		t.Errorf("phone: %d %q", code, reason)
+	}
+	// Any other route ends it too. An export that closes for another reason says nothing of a way in.
+	cookie = export()
+	setOrg(t, db, orgA, "active", true, `{}`)
+	if rec := holdRequest(srv, http.MethodGet, "/api/contact-book", cookie); rec.Code != http.StatusUnauthorized || sessionStored(srv, cookie.Value) {
+		t.Errorf("address book, active again: %d", rec.Code)
+	}
+	cookie = export()
+	setOrg(t, db, orgA, "suspended", true, `{}`)
+	if got := me(cookie); got.Authenticated || got.ExportOver || sessionStored(srv, cookie.Value) {
+		t.Errorf("export closed: %+v", got)
+	}
+}
