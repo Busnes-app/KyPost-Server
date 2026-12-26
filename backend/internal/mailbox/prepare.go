@@ -18,6 +18,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -363,7 +365,11 @@ func prepareAccountShared(ctx context.Context, root, org string, owner Owner, ad
 	source, err := PrepareShared(ctx, org, owner, limits, primary)
 	if errors.Is(err, ErrPreparation) && !writeManifest {
 		// No account exists yet, so an earlier attempt's mailbox is unused and takes today's limits.
-		if wrote, _ := ConvergeLimitsShared(ctx, org, owner, limits); wrote {
+		wrote, convergeErr := ConvergeLimitsShared(ctx, org, owner, limits)
+		if convergeErr != nil {
+			return "", convergeErr
+		}
+		if wrote {
 			source, err = PrepareShared(ctx, org, owner, limits, primary)
 		}
 	}
@@ -1251,6 +1257,23 @@ func ReadUsageMany(ctx context.Context, dirs []string) (map[string]Usage, error)
 	return out, firstErr
 }
 
+// convergeUnpublished is ConvergeLimits for a mailbox shared_v2 prepared whose document
+// FinishAccountContext has still to write. One without rows, or purged, has nothing to converge.
+func convergeUnpublished(ctx context.Context, owner Owner, limits Limits) (bool, error) {
+	org, shared, err := dbbackend.OwnerTenant(ctx, owner.Issuer, owner.Subject)
+	if errors.Is(err, dbbackend.ErrNotFound) || errors.Is(err, dbbackend.ErrPurged) {
+		return false, nil
+	}
+	if err != nil || !shared {
+		return false, err
+	}
+	wrote, err := ConvergeLimitsShared(ctx, org, owner, limits)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return wrote, err
+}
+
 // convergeStep lets tests stop ConvergeLimits between its two writes, as a
 // crash would.
 var convergeStep = func() error { return nil }
@@ -1260,7 +1283,8 @@ var convergeStep = func() error { return nil }
 // first, native-mailbox.json last, so a file at the target proves both are.
 // Any earlier value is replaced, so an interrupted run, or one for a quota
 // changed since, completes on the next. A directory never published (no
-// preparation file) has nothing to converge. Reports whether it wrote.
+// preparation file) has nothing to converge but the rows shared_v2 may already
+// hold for it. Reports whether it wrote.
 func ConvergeLimits(ctx context.Context, dir string, owner Owner, limits Limits) (bool, error) {
 	if !limits.valid() || !fsutil.SafePathComponent(owner.Mailbox) || filepath.Base(dir) != owner.Mailbox {
 		return false, ErrPreparation
@@ -1288,7 +1312,7 @@ func ConvergeLimits(ctx context.Context, dir string, owner Owner, limits Limits)
 	}
 	raw, err := doc.Read()
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		return convergeUnpublished(ctx, owner, limits)
 	}
 	if err != nil {
 		return false, err

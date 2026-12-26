@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -20,7 +21,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2"
 	_ "github.com/Busnes-app/kypost-server/backend/internal/ingress"
-	_ "github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	_ "github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -157,6 +158,11 @@ func (e *Env) Mount(t testing.TB) {
 			Org: func(ctx context.Context, id string) (org string, err error) {
 				err = db.QueryRowContext(ctx, `SELECT convert_from(record, 'UTF8')::jsonb->>'orgId' FROM accounts WHERE id = ?`, id).Scan(&org)
 				return org, err
+			},
+			Owner: func(_ context.Context, path string, _ []byte) (string, error) {
+				id, _, _ := strings.Cut(strings.TrimPrefix(path, "mailboxes/"), "/")
+				a, _, err := sso.NewLifecycleStore(configDir).NativeMailboxAssignment(id)
+				return a.UserID(), err
 			}})
 		if err != nil {
 			t.Fatal(err)

@@ -230,8 +230,8 @@ See [Classification flow](docs/ARCHITECTURE.md#architecture) for details.
 
 KyPost renders email HTML in a sandboxed iframe with DOMPurify sanitization. The sandbox blocks most attacks (no script execution in the frame itself), but:
 
-- **Remote images load on opt-in.** Nothing remote is loaded by default, and users can opt in per message. The frame carries a Content-Security-Policy of its own: until the opt-in nothing in it can be fetched, and afterwards only images can. Stylesheets, fonts and media never load.
-- **The sender's layout is kept, inside the frame only.** Inline styles pass an allowlist of properties applied to what the browser's CSS parser understood (`frontend/src/lib/emailCss.ts`). Positioning, animation and anything that can load a resource are refused. Quoting and drafts, which land in the app's own page, keep no sender CSS.
+- **Remote images load on opt-in.** Nothing remote is loaded by default, and users can opt in per message. The frame carries a Content-Security-Policy of its own: until the opt-in nothing in it can be fetched, and afterwards only images can. External stylesheets, fonts and media never load.
+- **The sender's layout is kept, inside the frame only.** Inline styles and `<style>` blocks pass an allowlist of properties applied to what the browser's CSS parser understood (`frontend/src/lib/emailCss.ts`). Positioning, animation and anything that can load a resource are refused. A `<style>` block keeps plain rules and width-based `@media` only, and each rule is held inside its own message, so in print it cannot reach KyPost's headings or another message. Quoting and drafts, which land in the app's own page, keep no sender CSS.
 - **Links open in new windows** (via `<base target="_blank">`). The link destination is not constrained by KyPost; it goes wherever the sender directed.
 - **Sender HTML survival.** DOMPurify removes most dangerous elements, but sanitization is a defense layer, not a boundary. Treat all email HTML as potentially hostile, and do not trust email to be what it claims.
 
