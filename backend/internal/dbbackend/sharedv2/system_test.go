@@ -159,13 +159,24 @@ func TestSystemRoleIsContained(t *testing.T) {
 	}
 }
 
-// An older release's provisioning would put older functions, policies and grants back.
-func TestProvisionRefusesANewerReleasesDatabase(t *testing.T) {
+// An older release's provisioning would put older functions, policies and grants back, and
+// another build with the same number would take the place of the one whose servers run.
+func TestProvisionRefusesAnotherReleasesDatabase(t *testing.T) {
+	for name, tc := range map[string]struct{ change, want string }{
+		"newer": {`INSERT INTO kypost_catalog.releases (n, definitions) SELECT max(n) + 1, 'newer' FROM kypost_catalog.releases`,
+			"a newer release provisioned this database"},
+		"same number": {`UPDATE kypost_catalog.releases SET definitions = 'another build'`,
+			"another build with other table definitions of the same number"},
+	} {
+		t.Run(name, func(t *testing.T) { provisionRefused(t, tc.change, tc.want) })
+	}
+}
+
+func provisionRefused(t *testing.T, change, want string) {
 	e := setup(t)
 	ctx := t.Context()
 	const all = `SELECT string_agg(r::text, ' ' ORDER BY n) FROM kypost_catalog.releases AS r`
-	if _, err := e.super.Exec(ctx, `INSERT INTO kypost_catalog.releases (n, definitions) SELECT max(n) + 1, 'newer' FROM kypost_catalog.releases;
-		DROP POLICY tenant_iso ON kypost_state.sessions`); err != nil {
+	if _, err := e.super.Exec(ctx, change+`; DROP POLICY tenant_iso ON kypost_state.sessions`); err != nil {
 		t.Fatal(err)
 	}
 	var before, after string
@@ -173,13 +184,49 @@ func TestProvisionRefusesANewerReleasesDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
-	if err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), purge); err == nil || !strings.Contains(err.Error(), "a newer release provisioned this database") {
-		t.Fatal("provisioning over a newer release:", err)
+	if err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), purge); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatal("provisioning over another release:", err)
 	}
 	if err := e.super.QueryRow(ctx, all).Scan(&after); err != nil || before != after {
 		t.Fatal(fmt.Sprintf("the refused run changed the releases: %q, before %q", after, before), err)
 	}
 	if n := count(t, e.super, `SELECT count(*) FROM pg_policy WHERE polname = 'tenant_iso' AND polrelid = 'kypost_state.sessions'::regclass`); n != 0 {
 		t.Error("the refused run put an older policy back")
+	}
+}
+
+// A right on single columns that this release doesn't give, as after a release that dropped it,
+// goes with the revocation of the table's rights.
+func TestProvisionRevokesColumnGrants(t *testing.T) {
+	e := setup(t)
+	extra := []struct{ role, table, column, right string }{
+		{"kypost_sysfn", "kypost_tenancy.org_purges", "done_at", "UPDATE"},
+		{"kypost_system", "kypost_mail.messages", "digest", "SELECT"},
+		{"kypost", "kypost_catalog.releases", "definitions", "UPDATE"},
+	}
+	has := func(i int) (ok bool) {
+		t.Helper()
+		if err := e.super.QueryRow(t.Context(), `SELECT has_column_privilege($1, $2, $3, $4)`,
+			extra[i].role, extra[i].table, extra[i].column, extra[i].right).Scan(&ok); err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	for i, g := range extra {
+		if has(i) {
+			t.Fatalf("test setup: %+v is there already", g)
+		}
+		if _, err := e.super.Exec(t.Context(), fmt.Sprintf(`GRANT %s (%s) ON %s TO %s`, g.right, g.column, g.table, g.role)); err != nil {
+			t.Fatal(err)
+		}
+		if !has(i) {
+			t.Fatalf("test setup: %+v was not given", g)
+		}
+	}
+	e.provision(t, e.purgePriv.Public().(ed25519.PublicKey))
+	for i, g := range extra {
+		if has(i) {
+			t.Errorf("%+v survived provisioning", g)
+		}
 	}
 }

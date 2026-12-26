@@ -316,24 +316,30 @@ func Release() (string, error) {
 
 // recordRelease adds this release to those the database was provisioned for, and refuses when
 // a newer one is there: this run would put older functions, policies and grants back. Earlier
-// ones stay, because their servers still run during a rollout and changes are additive.
+// ones stay, because their servers still run during a rollout and changes are additive. Another
+// build with this release's number is refused too: in its place its servers would find
+// themselves unprovisioned at their next start.
 func recordRelease(ctx context.Context, tx pgx.Tx) error {
 	release, err := Release()
 	if err != nil {
 		return err
 	}
 	var n, newest int64
+	var recorded string
 	if _, err := fmt.Sscan(releaseLine, &n); err != nil {
 		return fmt.Errorf("release.txt: %w", err)
 	}
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(max(n), 0) FROM kypost_catalog.releases`).Scan(&newest); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT r.n, r.definitions FROM kypost_catalog.releases AS r ORDER BY r.n DESC LIMIT 1`).Scan(&newest, &recorded); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
 	if newest > n {
 		return fmt.Errorf("a newer release provisioned this database (table definitions %d, this release has %d): use that release's image", newest, n)
 	}
+	if newest == n && recorded != release {
+		return fmt.Errorf("another build with other table definitions of the same number %d provisioned this database: use that build's image, or a release with a higher number", n)
+	}
 	_, err = tx.Exec(ctx, `INSERT INTO kypost_catalog.releases (n, definitions) VALUES ($1, $2)
-		ON CONFLICT (n) DO UPDATE SET definitions = EXCLUDED.definitions, at = pg_catalog.now()`, n, release)
+		ON CONFLICT (n) DO UPDATE SET at = pg_catalog.now()`, n, release)
 	return err
 }
 
