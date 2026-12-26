@@ -17,8 +17,8 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/calpart"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
-	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/processor"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
@@ -44,7 +44,73 @@ func (r *receivingRuntime) openCalendarParts() error {
 		return nil
 	}
 	r.calendarTags, r.calendarTXT = tags, lookupTXT
+	if r.arrivalKeys, err = kycalendar.LoadArrivalKeys(); err != nil {
+		// Mail must still arrive; its parts go unsigned and are counted as such.
+		slog.Error("calendar parts of arriving mail aren't signed", "task_id", "calendar-parts", "error", err.Error())
+	}
 	return nil
+}
+
+// The codes of a part that went into the queue without a signature.
+const (
+	unsignedNoKey        = "unsigned_no_key"
+	unsignedOwnDomain    = "unsigned_own_domain"
+	unsignedNoDomainList = "unsigned_no_domain_list"
+	unsignedFailed       = "unsigned_failed" // a valid key, but signing failed
+)
+
+// ownDomain says why mail from this address isn't signed, "" when it may be: only mail from a domain
+// that this KyPost neither serves nor served before. The domain set keeps a retired domain, and no
+// address, masked ones included, is given out in a domain outside it.
+func (r *receivingRuntime) ownDomain(from string) string {
+	set, err := r.domains.ReadSet()
+	switch {
+	case err != nil || len(set.Domains) == 0: // a store that was never written reads as empty
+		return unsignedNoDomainList
+	case set.Known(sso.AddressDomain(from)):
+		return unsignedOwnDomain
+	}
+	return ""
+}
+
+const arrivalKeyCheckEvery = time.Minute
+
+// startArrivalKeyCheck forgets ended keys soon after their end and warns once a day while the file
+// holds one or none is valid. wait ends it.
+func (r *receivingRuntime) startArrivalKeyCheck(ctx context.Context) (wait func()) {
+	if r.calendarTags == nil {
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var warned arrivalKeyWarnings
+		for {
+			warned.check(r.arrivalKeys, time.Now())
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(arrivalKeyCheckEvery):
+			}
+		}
+	}()
+	return func() { cancel(); <-done }
+}
+
+// arrivalKeyWarnings are the times of the last warning of each kind.
+type arrivalKeyWarnings struct{ ended, missing time.Time }
+
+func (w *arrivalKeyWarnings) check(keys *kycalendar.ArrivalKeys, now time.Time) {
+	ended, missing := keys.Check(now.Unix())
+	if ended && now.Sub(w.ended) >= 24*time.Hour {
+		w.ended = now
+		slog.Warn("the arrival key file holds a key that has ended: remove it", "task_id", "calendar-parts", "reason", "ended_key")
+	}
+	if missing && now.Sub(w.missing) >= 24*time.Hour {
+		w.missing = now
+		slog.Warn("no arrival key is valid: calendar parts of arriving mail aren't signed", "task_id", "calendar-parts", "reason", "no_valid_key")
+	}
 }
 
 // calendarSlots are the searches that may run at a time in this process. A mail that finds none free
@@ -193,7 +259,7 @@ func (r *receivingRuntime) findCalendarParts(ctx context.Context, slot *calendar
 	object, code := calpart.Find(ctx, raw)
 	parts := map[string]*ingress.CalendarPart{}
 	keys := map[string]kycalendar.InboxKey{}
-	owners := map[string]mailbox.Owner{}
+	owners := map[string]sso.NativeAssignment{}
 	for _, b := range d.Bindings {
 		if parts[b.Mailbox] != nil || code == calpart.Busy {
 			continue
@@ -220,7 +286,7 @@ func (r *receivingRuntime) findCalendarParts(ctx context.Context, slot *calendar
 		}
 		parts[b.Mailbox] = &ingress.CalendarPart{Owner: b.Mailbox, Org: org, Looked: true}
 		keys[b.Mailbox] = kycalendar.InboxKey{Cell: k.Cell, OrgID: k.Org, Account: k.Account, Version: k.Version, Key: k.Key, Hash: k.Hash}
-		owners[b.Mailbox] = a.Owner
+		owners[b.Mailbox] = a
 	}
 	var from string
 	var proof calpart.Proof
@@ -262,8 +328,9 @@ func (r *receivingRuntime) findCalendarParts(ctx context.Context, slot *calendar
 	if object == nil {
 		return parts
 	}
+	unsigned := r.ownDomain(from)
 	for owner, key := range keys {
-		part, err := r.sealCalendarPart(ctx, owners[owner], key, object, skeleton, from, proof)
+		part, err := r.sealCalendarPart(ctx, owners[owner], key, object, skeleton, from, proof, unsigned)
 		if err != nil {
 			delete(parts, owner)
 			continue
@@ -273,12 +340,24 @@ func (r *receivingRuntime) findCalendarParts(ctx context.Context, slot *calendar
 	return parts
 }
 
-func (r *receivingRuntime) sealCalendarPart(ctx context.Context, o mailbox.Owner, key kycalendar.InboxKey, object *calpart.Object, skeleton []byte, from string, proof calpart.Proof) (*ingress.CalendarPart, error) {
+// sealCalendarPart seals, signs and encrypts one part. unsigned is why it must go without a signature.
+func (r *receivingRuntime) sealCalendarPart(ctx context.Context, to sso.NativeAssignment, key kycalendar.InboxKey, object *calpart.Object, skeleton []byte, from string, proof calpart.Proof, unsigned string) (*ingress.CalendarPart, error) {
+	o := to.Owner
 	owner, id := o.Mailbox, kycalendar.NewArrivalID()
 	a, err := kycalendar.SealArrival(key, id, kycalendar.Arrival{From: from, Method: object.Method, Proof: string(proof),
 		Skeleton: string(skeleton), At: time.Now().Unix()}, object.ICS)
 	if err != nil {
 		return nil, err
+	}
+	if !r.arrivalKeys.Has(key.Cell, a.At) {
+		unsigned = unsignedNoKey
+	} else if unsigned == "" {
+		if a.Signed, err = r.arrivalKeys.Sign(key, id, to.Address, a); err != nil {
+			unsigned = unsignedFailed
+			if errors.Is(err, kycalendar.ErrNoArrivalKey) { // it ended since Has
+				unsigned = unsignedNoKey
+			}
+		}
 	}
 	row, err := json.Marshal(a)
 	if err != nil {
@@ -290,6 +369,9 @@ func (r *receivingRuntime) sealCalendarPart(ctx context.Context, o mailbox.Owner
 	}
 	part := &ingress.CalendarPart{ID: id, Org: key.OrgID, Owner: owner, Looked: true, Sealed: sealed, Sender: r.calendarTags.Sender(owner, from),
 		Domain: r.calendarTags.Domain(owner, from[strings.IndexByte(from, '@')+1:])}
+	if unsigned != "" {
+		logCalendarPart(id, unsigned)
+	}
 	if object.Recorded(from, proof) {
 		part.Invitation = r.calendarTags.Invitation(owner, object.UID, object.Organizer)
 	}

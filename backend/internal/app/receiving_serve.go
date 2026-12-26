@@ -154,6 +154,7 @@ func runReceivingServeSocket(guard *restoreGuard) error {
 	defer ln.Close()
 	slog.Info("receiving server listening", "actor", receivingGateway, "task_id", "native-receiving")
 	ctx, ended := guard.watch(ctx, r.state)
+	defer r.startArrivalKeyCheck(ctx)()
 	return ended(serveReceiving(ctx, ln, func(conn net.Conn) { r.serveConn(conn.(*net.UnixConn)) }))
 }
 

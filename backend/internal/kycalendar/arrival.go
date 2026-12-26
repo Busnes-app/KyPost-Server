@@ -34,6 +34,8 @@ type Arrival struct {
 	KeyHash    string `json:"inbox_key_hash"`
 	Sealed     []byte `json:"sealed"`
 	At         int64  `json:"at"`
+	// Signed is made once, at arrival, and goes out unchanged with every attempt. Nil: not signed.
+	Signed *ArrivalSignature `json:"signed,omitempty"`
 }
 
 // NewArrivalID is a part's event ID, kept for all attempts.

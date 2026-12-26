@@ -215,5 +215,8 @@ func arrivalBody(uc userCtx, a kycalendar.Arrival) map[string]any {
 	body := uc.kycalBody()
 	body["version"], body["from"], body["method"], body["proof"], body["skeleton"] = 2, a.From, a.Method, a.Proof, a.Skeleton
 	body["inbox_key_version"], body["inbox_key_hash"], body["sealed"] = a.KeyVersion, a.KeyHash, a.Sealed
+	if a.Signed != nil {
+		body["signed"] = a.Signed
+	}
 	return body
 }

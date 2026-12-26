@@ -421,6 +421,7 @@ func runReceivingServeTLS(address string, guard *restoreGuard) error {
 			health.keep(checks, &health.rspamd, receivingCheckEvery, func(ctx context.Context) error { return pingReceivingRspamd(ctx, receivingRspamdPing) })
 		})
 	}
+	defer r.startArrivalKeyCheck(checks)()
 	health.setServing(true)
 	context.AfterFunc(ctx, func() { health.setServing(false) })
 	return ended(serveReceiving(ctx, ln, func(conn net.Conn) {

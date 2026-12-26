@@ -234,6 +234,9 @@ func Run(args []string) (err error) {
 	if err != nil {
 		return err
 	}
+	if err := kycalendar.RefuseArrivalKeys(); err != nil {
+		return err
+	}
 	sealedKeys, err := kycalendar.LoadSealedKeys()
 	if err != nil {
 		return err
