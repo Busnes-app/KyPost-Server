@@ -89,6 +89,9 @@ type LifecycleStore struct {
 	// Shared passes a shared mailbox on when its owner's access ends (mailbox_handover.go).
 	// api sets it in multi-tenant mode.
 	Shared SharedMailboxes
+	// Custom answers for the organisations' own mail domains (custom_address.go). Set in
+	// multi mode by every process that resolves or changes addresses.
+	Custom CustomDomains
 }
 
 // staged is this store for offline work on stopped storage.

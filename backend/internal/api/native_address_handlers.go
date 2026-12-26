@@ -53,6 +53,10 @@ func (s *Server) handleNativeMailAddresses(w http.ResponseWriter, r *http.Reques
 		s.answerNativeAddress(w, r, "add_alias", "", sso.NativeAddress{}, cmp.Or(err, sso.ErrNativeAddressUnknown))
 		return
 	}
+	if !holderNames(r, body.Address) {
+		s.answerNativeAddress(w, r, "add_alias", body.Mailbox, sso.NativeAddress{}, sso.ErrNativeAddressDomain)
+		return
+	}
 	if s.multiTenant() && sso.PlusBase(body.Address) != body.Address {
 		s.answerNativeAddress(w, r, "add_alias", body.Mailbox, sso.NativeAddress{}, sso.ErrNativeAddressInvalid)
 		return
@@ -85,8 +89,8 @@ func (s *Server) handleNativeMailAddressRelease(w http.ResponseWriter, r *http.R
 	}
 	// The audit names the mailbox that held the address, never the address.
 	held := ""
-	if addresses, err := s.ssoLifecycle.NativeAddresses(); err == nil {
-		held = addresses[strings.ToLower(r.PathValue("address"))].Mailbox
+	if x, err := s.ssoLifecycle.NativeAddress(strings.ToLower(r.PathValue("address"))); err == nil {
+		held = x.Mailbox
 	}
 	x, err := s.ssoLifecycle.ReleaseNativeAlias(r.Context(), s.stateDir, r.PathValue("address"))
 	s.answerNativeAddress(w, r, "release_alias", held, x, err)
@@ -179,7 +183,7 @@ func (s *Server) answerNativeAddress(w http.ResponseWriter, r *http.Request, act
 		http.Error(w, err.Error(), http.StatusBadRequest)
 	case errors.Is(err, sso.ErrNativeAddressUnknown):
 		http.Error(w, err.Error(), http.StatusNotFound)
-	case errors.Is(err, sso.ErrNativeAddressConflict), errors.Is(err, sso.ErrNativeAddressAdministrator), errors.Is(err, sso.ErrNativeAddressDomain), errors.Is(err, sso.ErrNativeAddressDirectory), errors.Is(err, sso.ErrNativeRestoreHold):
+	case errors.Is(err, sso.ErrNativeAddressConflict), errors.Is(err, sso.ErrNativeAddressAdministrator), errors.Is(err, sso.ErrNativeAddressDomain), errors.Is(err, sso.ErrNativeAddressDirectory), errors.Is(err, sso.ErrNativeAddressLimit), errors.Is(err, sso.ErrNativeRestoreHold):
 		http.Error(w, err.Error(), http.StatusConflict)
 	default:
 		http.Error(w, "mail address change refused; storage must be readable and the receiving store consistent", http.StatusServiceUnavailable)

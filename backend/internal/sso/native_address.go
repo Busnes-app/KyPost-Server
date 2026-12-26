@@ -29,6 +29,7 @@ type NativeAddress struct {
 	Kind       string `json:"kind"`
 	State      string `json:"state"`
 	Generation int64  `json:"generation"`
+	key        string // the ledger's, when it is not Address (Key)
 }
 
 // NativeMailbox lists a mailbox and its addresses for administrators. User is
@@ -47,11 +48,15 @@ type NativeMailbox struct {
 	Dir        string `json:"-"`
 }
 
-func (x nativeLedgerAddress) public(address string) NativeAddress {
-	return NativeAddress{Address: address, Mailbox: x.Mailbox, Kind: x.Kind, State: x.State, Generation: x.Generation}
+func (x nativeLedgerAddress) public(key string) NativeAddress {
+	a := NativeAddress{Address: VisibleAddress(key), Mailbox: x.Mailbox, Kind: x.Kind, State: x.State, Generation: x.Generation}
+	if a.Address != key {
+		a.key = key
+	}
+	return a
 }
 
-// NativeAddresses reads every ledger address. Callers that act on the answer
+// NativeAddresses reads every ledger address, by its key (NativeAddress.Key). Callers that act on the answer
 // hold the directory lock.
 func (s *LifecycleStore) NativeAddresses() (map[string]NativeAddress, error) {
 	f, err := s.loadNative()
@@ -65,13 +70,24 @@ func (s *LifecycleStore) NativeAddresses() (map[string]NativeAddress, error) {
 	return addresses, nil
 }
 
-// NativeAddress reads one ledger address, the zero value when it has none.
+// NativeAddress reads one ledger address, the zero value when it has none. address is one
+// people see or a key: callers with an outsider's address use NativeAddressFor.
 // Callers that act on the answer hold the directory lock.
 func (s *LifecycleStore) NativeAddress(address string) (NativeAddress, error) {
 	return s.nativeAddress(context.Background(), address)
 }
 
-func (s *LifecycleStore) nativeAddress(ctx context.Context, address string) (a NativeAddress, err error) {
+func (s *LifecycleStore) nativeAddress(ctx context.Context, address string) (NativeAddress, error) {
+	a, err := s.ledgerAddress(ctx, address)
+	if err != nil || a.Address != "" {
+		return a, err
+	}
+	a, _, err = s.customAddress(ctx, address)
+	return a, err
+}
+
+// ledgerAddress reads one address by its key.
+func (s *LifecycleStore) ledgerAddress(ctx context.Context, address string) (a NativeAddress, err error) {
 	err = s.authority().View(ctx, func(r authorityReader) error {
 		x, ok, err := r.Address(address)
 		if ok {
@@ -86,11 +102,18 @@ func (s *LifecycleStore) nativeAddress(ctx context.Context, address string) (a N
 }
 
 // NativeAddressMailboxes lists every mailbox that has held address, oldest first;
-// none when the ledger has no such address.
+// none when the ledger has no such address. It takes a key too, as a frozen binding holds.
 func (s *LifecycleStore) NativeAddressMailboxes(address string) (held []string, err error) {
-	if address, err = nativeAddress(address, AddressDomain(address)); err != nil || !strings.Contains(address, "@") || !nativeDomain(AddressDomain(address)) {
-		return nil, ErrNativeAddressInvalid
+	if !validCustomKey(address) {
+		if address, err = CanonicalNativeAddress(address); err != nil {
+			return nil, err
+		}
 	}
+	x, err := s.NativeAddress(address)
+	if err != nil {
+		return nil, err
+	}
+	address = x.Key()
 	err = s.authority().View(context.Background(), func(r authorityReader) error {
 		x, _, err := r.Address(address)
 		for _, h := range x.History {
@@ -106,18 +129,23 @@ func (s *LifecycleStore) NativeAddressMailboxes(address string) (held []string, 
 // new addresses refused "+" keeps its owner, and an inactive one refuses
 // rather than falling to the base's owner); otherwise the part before the
 // first +. tagged reports that the tag was dropped; no record is the zero value.
+// A ledger key is nobody's address. postmaster@ and abuse@ on an organisation's own domain
+// are its account holder's unless it has an active address of that name (holderAddress).
 func (s *LifecycleStore) NativeAddressFor(address string) (NativeAddress, bool, error) {
 	return s.NativeAddressForContext(context.Background(), address)
 }
 
 // NativeAddressForContext applies NativeAddressFor's rule within the caller's deadline.
 func (s *LifecycleStore) NativeAddressForContext(ctx context.Context, address string) (x NativeAddress, tagged bool, err error) {
-	x, err = s.nativeAddress(ctx, address)
+	if VisibleAddress(address) != address {
+		return NativeAddress{}, false, nil
+	}
+	x, err = s.addressOrHolder(ctx, address)
 	base := PlusBase(address)
 	if err != nil || x.Address != "" || base == address {
 		return x, false, err
 	}
-	x, err = s.nativeAddress(ctx, base)
+	x, err = s.addressOrHolder(ctx, base)
 	return x, true, err
 }
 
@@ -273,25 +301,21 @@ func (s *LifecycleStore) AddNativeAlias(ctx context.Context, stateRoot, mailboxI
 	if strings.Contains(address, "@") && PlusBase(address) != address {
 		return NativeAddress{}, ErrNativeAddressInvalid
 	}
-	return s.changeNativeAddress(ctx, stateRoot, address, func(f nativeAssignments, domains NativeDomainSet, directory map[string]DirectoryState, x nativeLedgerAddress, exists bool) (nativeLedgerAddress, error) {
+	return s.changeNativeAddress(ctx, stateRoot, address, func(f nativeAssignments, directory map[string]DirectoryState, x nativeLedgerAddress, exists bool) (nativeLedgerAddress, error) {
 		if exists {
 			return x, ErrNativeAddressConflict
 		}
 		if err := f.stored.aliasOwner(mailboxID, address, directory); err != nil {
 			return x, err
 		}
-		x = nativeLedgerAddress{Mailbox: mailboxID, Kind: "alias", State: "disabled", Generation: 1, History: []nativeAddressHistory{{Mailbox: mailboxID, Generation: 1}}}
-		if f.stored.desiredActive(address, mailboxID, directory, domains) {
-			x.State = "active"
-		}
-		return x, nil
+		return nativeLedgerAddress{Mailbox: mailboxID, Kind: "alias", State: "disabled", Generation: 1, History: []nativeAddressHistory{{Mailbox: mailboxID, Generation: 1}}}, nil
 	})
 }
 
 // ReleaseNativeAlias reserves an alias: generation+1 and its route inactive
 // in the same action. It stays reserved until deliberately reassigned.
 func (s *LifecycleStore) ReleaseNativeAlias(ctx context.Context, stateRoot, address string) (NativeAddress, error) {
-	return s.changeNativeAddress(ctx, stateRoot, address, func(_ nativeAssignments, _ NativeDomainSet, _ map[string]DirectoryState, x nativeLedgerAddress, exists bool) (nativeLedgerAddress, error) {
+	return s.changeNativeAddress(ctx, stateRoot, address, func(_ nativeAssignments, _ map[string]DirectoryState, x nativeLedgerAddress, exists bool) (nativeLedgerAddress, error) {
 		if !exists {
 			return x, ErrNativeAddressUnknown
 		}
@@ -308,7 +332,7 @@ func (s *LifecycleStore) ReleaseNativeAlias(ctx context.Context, stateRoot, addr
 // included) at a new generation, so mail frozen against any earlier
 // generation never matches it.
 func (s *LifecycleStore) ReassignNativeAddress(ctx context.Context, stateRoot, address, mailboxID string) (NativeAddress, error) {
-	return s.changeNativeAddress(ctx, stateRoot, address, func(f nativeAssignments, domains NativeDomainSet, directory map[string]DirectoryState, x nativeLedgerAddress, exists bool) (nativeLedgerAddress, error) {
+	return s.changeNativeAddress(ctx, stateRoot, address, func(f nativeAssignments, directory map[string]DirectoryState, x nativeLedgerAddress, exists bool) (nativeLedgerAddress, error) {
 		if !exists {
 			return x, ErrNativeAddressUnknown
 		}
@@ -322,9 +346,6 @@ func (s *LifecycleStore) ReassignNativeAddress(ctx context.Context, stateRoot, a
 		x.Mailbox = mailboxID
 		x.History = append(slices.Clone(x.History), nativeAddressHistory{Mailbox: mailboxID, Generation: x.Generation})
 		x.State = "disabled"
-		if f.stored.desiredActive(address, mailboxID, directory, domains) {
-			x.State = "active"
-		}
 		return x, nil
 	})
 }
@@ -366,15 +387,16 @@ func CanonicalNativeAddress(address string) (string, error) {
 		return "", ErrNativeAddressInvalid
 	}
 	address, err := nativeAddress(address, AddressDomain(address))
-	if err != nil || !nativeDomain(AddressDomain(address)) {
+	if err != nil || !nativeDomain(AddressDomain(address)) || VisibleAddress(address) != address {
 		return "", ErrNativeAddressInvalid
 	}
 	return address, nil
 }
 
 // changeNativeAddress holds domain -> directory locks (the retirement order)
-// so the domain check and the ledger write are one decision.
-func (s *LifecycleStore) changeNativeAddress(ctx context.Context, stateRoot, address string, change func(nativeAssignments, NativeDomainSet, map[string]DirectoryState, nativeLedgerAddress, bool) (nativeLedgerAddress, error)) (NativeAddress, error) {
+// so the domain check and the ledger write are one decision. change leaves an address that
+// is not reserved disabled; whether it is active is decided here.
+func (s *LifecycleStore) changeNativeAddress(ctx context.Context, stateRoot, address string, change func(nativeAssignments, map[string]DirectoryState, nativeLedgerAddress, bool) (nativeLedgerAddress, error)) (NativeAddress, error) {
 	address, err := CanonicalNativeAddress(address)
 	if err != nil {
 		return NativeAddress{}, err
@@ -407,28 +429,47 @@ func (s *LifecycleStore) changeNativeAddress(ctx context.Context, stateRoot, add
 	if err != nil {
 		return NativeAddress{}, err
 	}
-	x, exists := f.stored.Addresses[address]
+	key, custom, live := address, CustomDomain{}, map[string]CustomDomain(nil)
+	if !domains.Known(AddressDomain(address)) {
+		if live, err = s.live(ctx, ""); err != nil {
+			return NativeAddress{}, err
+		}
+		if d, ok := live[AddressDomain(address)]; ok {
+			key, custom = customKey(address, d.Scope), d
+		}
+	}
+	x, exists := f.stored.Addresses[key]
 	// A purge writes its tombstones before its ledger commit: stopped in between, it leaves
 	// a reserved address that must not pass on.
-	if !exists || x.State == "reserved" {
+	if custom.Scope == "" && (!exists || x.State == "reserved") {
 		if err := s.tombstoned(address); err != nil {
 			return NativeAddress{}, err
 		}
 	}
-	x, err = change(f, domains, directory, x, exists)
+	x, err = change(f, directory, x, exists)
 	if err != nil {
 		return NativeAddress{}, err
 	}
 	// Release needs no domain: retired domains must still be able to shed aliases.
-	if _, configured := domains.Domains[AddressDomain(address)]; !configured && x.State != "reserved" {
-		return NativeAddress{}, ErrNativeAddressDomain
+	if x.State != "reserved" {
+		if !s.addressConfigured(key, x.State, domains, live) {
+			return NativeAddress{}, ErrNativeAddressDomain
+		}
+		if custom.Scope != "" {
+			if err := s.admitCustom(ctx, f.stored, key, x.Mailbox, custom, live); err != nil {
+				return NativeAddress{}, err
+			}
+		}
+		if f.stored.desiredActive(x.Mailbox, directory, true) {
+			x.State = "active"
+		}
 	}
-	f.stored.Addresses[address] = x
+	f.stored.Addresses[key] = x
 	if err := s.commitNative(f, nil); err != nil {
 		if errors.Is(err, ErrNativeRoutesPending) {
-			return x.public(address), err
+			return x.public(key), err
 		}
 		return NativeAddress{}, err
 	}
-	return x.public(address), nil
+	return x.public(key), nil
 }

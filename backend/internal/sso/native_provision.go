@@ -210,6 +210,9 @@ func validateNativeLedger(l nativeLedger) (nativeAssignments, int, error) {
 		_, ok := l.Mailboxes[x.Mailbox]
 		primary := x.Kind == "primary" && (x.State == "active" || x.State == "disabled") && addressOf[x.Mailbox] == ""
 		alias := x.Kind == "alias" && (x.State == "active" || x.State == "disabled" || x.State == "reserved")
+		if _, _, custom := splitCustomKey(address); custom && (!alias || !validCustomKey(address)) {
+			return nativeAssignments{}, 2, ErrNativeProvisioning // never a mailbox's own address
+		}
 		if !ok || !primary && !alias || x.Generation < 1 || !x.validHistory() || address != strings.ToLower(address) {
 			return nativeAssignments{}, 2, ErrNativeProvisioning
 		}
@@ -508,7 +511,7 @@ func deactivateRoutes(root string, inactive map[string]int64) error {
 // syncAddressStates is the level-triggered desired-state rule: active iff the
 // owner is active, has no administrator role (or is legacyMixedUse), or the
 // mailbox is kept open for its members (Kept), and the
-// domain is configured, not retired; reserved stays reserved. Every change
+// domain is configured (addressConfigured), not retired; reserved stays reserved. Every change
 // bumps the generation. It returns each non-active address's generation.
 // The v3 backend writes only the rows this changes, and only their routes
 // plus routes_pending (section 3); the evaluation itself stays in memory over
@@ -529,10 +532,14 @@ func (s *LifecycleStore) syncAddressStates(l *nativeLedger, directory map[string
 	if err != nil {
 		return nil, err
 	}
+	live, err := s.liveFor(l)
+	if err != nil {
+		return nil, err
+	}
 	for address, x := range l.Addresses {
 		if x.State != "reserved" {
 			state := "disabled"
-			if l.desiredActive(address, x.Mailbox, directory, domains) {
+			if l.desiredActive(x.Mailbox, directory, s.addressConfigured(address, x.State, domains, live)) {
 				state = "active"
 			}
 			if x.State != state {
@@ -548,11 +555,10 @@ func (s *LifecycleStore) syncAddressStates(l *nativeLedger, directory map[string
 	return inactive, nil
 }
 
-func (l nativeLedger) desiredActive(address, mailboxID string, directory map[string]DirectoryState, domains NativeDomainSet) bool {
+func (l nativeLedger) desiredActive(mailboxID string, directory map[string]DirectoryState, configured bool) bool {
 	m := l.Mailboxes[mailboxID]
 	key := m.account()
 	d := directory[key]
-	_, configured := domains.Domains[AddressDomain(address)]
 	// An extra mailbox routes only once prepared and while not disabled.
 	enabled := m.Kind != "extra" || m.State == "active" && m.Source != ""
 	if m.Kept != "" {

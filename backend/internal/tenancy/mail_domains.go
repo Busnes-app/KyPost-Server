@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/url"
 	"regexp"
 	"slices"
@@ -59,6 +60,37 @@ type MailDomain struct {
 	// Label is the DKIM label KyIdentity holds for the binding, only while it is verified or
 	// lapsed. mail_domain_labels stores it; a cached binding has none.
 	Label string `json:"dkim_label"`
+
+	// Kept here, never listed. scope is what the ledger's keys of the domain's addresses name
+	// (sso.VisibleAddress): set when the binding first holds the domain, it is its own ID or
+	// that of the binding it follows (follows). removedAt is when it was first seen removed.
+	scope     string
+	removedAt int64
+}
+
+// RelinkWithin is how long an organisation that let a domain go gets the addresses on it back
+// with a new binding.
+const RelinkWithin = 90 * 24 * time.Hour
+
+// follows is the scope of a binding that holds its domain for the first time: that of its
+// organisation's last binding of the domain, if that one ended within RelinkWithin and no
+// other organisation has held the domain since, else its own. known is every other binding.
+func (d MailDomain) follows(known []MailDomain, now time.Time) string {
+	var last MailDomain
+	for _, k := range known {
+		if k.Domain == d.Domain && k.Org == d.Org && k.ID != d.ID && k.State == DomainRemoved && k.Revision > last.Revision {
+			last = k
+		}
+	}
+	if last.ID == "" || now.Sub(time.Unix(last.removedAt, 0)) > RelinkWithin {
+		return d.ID
+	}
+	for _, k := range known {
+		if k.Domain == d.Domain && k.Org != d.Org && k.State != DomainPending && k.Revision > last.Revision {
+			return d.ID
+		}
+	}
+	return cmp.Or(last.scope, last.ID)
 }
 
 func (d MailDomain) bound() bool {
@@ -136,6 +168,7 @@ func ListMailDomains(ctx context.Context, dir suitedir.Client) ([]MailDomain, er
 //   - Any other binding the read lacks stays as it is. KyIdentity drops one only with its
 //     whole org, whose deletion ends it here, so an empty answer never ends a customer's mail.
 //   - Of two that hold one domain, the higher revision has it and the other is removed.
+//   - A binding that holds its domain for the first time gets its scope (MailDomain.follows).
 //   - The DKIM labels follow in the same transaction (applyLabels), so no label is made for a
 //     binding that already has one.
 func ApplyMailDomains(ctx context.Context, db *sql.DB, cells []string, listed []MailDomain, at time.Time) error {
@@ -154,9 +187,9 @@ func ApplyMailDomains(ctx context.Context, db *sql.DB, cells []string, listed []
 		return err
 	}
 	cached := map[string]MailDomain{}
-	if err := scanTx(ctx, tx, `SELECT id, org_id, domain, state, revision, proof_name, proof, lapsed_at, release_at FROM mail_domains`, func(row *sql.Rows) error {
+	if err := scanTx(ctx, tx, `SELECT id, org_id, domain, state, revision, proof_name, proof, lapsed_at, release_at, scope, removed_at FROM mail_domains`, func(row *sql.Rows) error {
 		var d MailDomain
-		err := row.Scan(&d.ID, &d.Org, &d.Domain, &d.State, &d.Revision, &d.ProofName, &d.Proof, &d.LapsedAt, &d.ReleaseAt)
+		err := row.Scan(&d.ID, &d.Org, &d.Domain, &d.State, &d.Revision, &d.ProofName, &d.Proof, &d.LapsedAt, &d.ReleaseAt, &d.scope, &d.removedAt)
 		cached[d.ID] = d
 		return err
 	}); err != nil {
@@ -175,9 +208,11 @@ func ApplyMailDomains(ctx context.Context, db *sql.DB, cells []string, listed []
 			labelled = append(labelled, d)
 		}
 		d.HomeRegion, d.Label = "", "" // not stored here: it is one of ours, and see applyLabels
-		if old, ok := cached[d.ID]; ok && old.Revision > d.Revision {
+		old, ok := cached[d.ID]
+		if ok && old.Revision > d.Revision {
 			d = old
 		}
+		d.scope, d.removedAt = old.scope, old.removedAt
 		next[d.ID] = d
 	}
 	for id, d := range cached {
@@ -193,10 +228,24 @@ func ApplyMailDomains(ctx context.Context, db *sql.DB, cells []string, listed []
 			holder[d.Domain] = d
 		}
 	}
-	var write []MailDomain
 	for id, d := range next {
 		if d.bound() && holder[d.Domain].ID != id {
 			d.State, d.ProofName, d.Proof = DomainRemoved, "", ""
+		}
+		if d.State != DomainRemoved {
+			d.removedAt = 0
+		} else if d.removedAt == 0 {
+			d.removedAt = at.Unix()
+		}
+		next[id] = d
+	}
+	// Other cells' bindings are not kept, but they count as another organisation's.
+	// The kept rows come first: only they have a scope and the time they were removed.
+	known := append(slices.Collect(maps.Values(next)), listed...)
+	var write []MailDomain
+	for id, d := range next {
+		if d.bound() && d.scope == "" {
+			d.scope = d.follows(known, at)
 		}
 		if d != cached[id] {
 			write = append(write, d)
@@ -220,12 +269,13 @@ func ApplyMailDomains(ctx context.Context, db *sql.DB, cells []string, listed []
 		return cmp.Compare(a.ID, b.ID)
 	})
 	for _, d := range write {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO mail_domains(id, org_id, domain, state, revision, proof_name, proof, lapsed_at, release_at)
- VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO mail_domains(id, org_id, domain, state, revision, proof_name, proof, lapsed_at, release_at, scope, removed_at)
+ VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET org_id = excluded.org_id, domain = excluded.domain, state = excluded.state, revision = excluded.revision,
- proof_name = excluded.proof_name, proof = excluded.proof, lapsed_at = excluded.lapsed_at, release_at = excluded.release_at
+ proof_name = excluded.proof_name, proof = excluded.proof, lapsed_at = excluded.lapsed_at, release_at = excluded.release_at,
+ scope = excluded.scope, removed_at = excluded.removed_at
 WHERE excluded.revision >= mail_domains.revision`,
-			d.ID, d.Org, d.Domain, d.State, d.Revision, d.ProofName, d.Proof, d.LapsedAt, d.ReleaseAt); err != nil {
+			d.ID, d.Org, d.Domain, d.State, d.Revision, d.ProofName, d.Proof, d.LapsedAt, d.ReleaseAt, d.scope, d.removedAt); err != nil {
 			return err
 		}
 	}
@@ -269,6 +319,87 @@ func LookupMailDomain(ctx context.Context, db *sql.DB, domain string) (d MailDom
 		err = nil
 	}
 	return d, polled, err
+}
+
+// LiveMailDomain is a domain whose addresses work: verified or lapsed. A lapsed one's
+// addresses stay as they are; what it receives is customDomains' decision (app).
+type LiveMailDomain struct {
+	Domain, Scope, Org string
+	// Holder is the subject of the organisation's account holder, "" when KyIdentity named none.
+	Holder string
+}
+
+// LiveMailDomains lists them, or only domain unless that is "".
+func LiveMailDomains(ctx context.Context, db *sql.DB, domain string) ([]LiveMailDomain, error) {
+	query, args := `SELECT d.domain, d.scope, d.org_id, COALESCE(CASE WHEN o.holder_revision = o.revision THEN o.holder END, '')
+ FROM mail_domains d LEFT JOIN orgs o ON o.id = d.org_id WHERE d.state IN ('verified','lapsed') AND d.scope <> ''`, []any(nil)
+	if domain != "" {
+		query, args = query+` AND d.domain = ?`, []any{domain}
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []LiveMailDomain
+	for rows.Next() {
+		var d LiveMailDomain
+		if err := rows.Scan(&d.Domain, &d.Scope, &d.Org, &d.Holder); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// SetHolder records the account holder ("" for none) KyIdentity listed with org's revision.
+func SetHolder(ctx context.Context, db *sql.DB, org, holder string, revision int64) error {
+	if len(holder) > 255 {
+		holder = ""
+	}
+	_, err := db.ExecContext(ctx, `UPDATE orgs SET holder = ?, holder_revision = ? WHERE id = ? AND revision = ?`, holder, revision, org, revision)
+	return err
+}
+
+// AccountHolder is the subject of org's account holder, "" when KyIdentity named none with
+// the revision held.
+func AccountHolder(ctx context.Context, db *sql.DB, org string) (holder string, err error) {
+	err = db.QueryRowContext(ctx, `SELECT holder FROM orgs WHERE id = ? AND holder_revision = revision`, org).Scan(&holder)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return holder, err
+}
+
+// The columns that came after their tables.
+const pgMailDomainMigration = `ALTER TABLE mail_domains
+ ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL DEFAULT '',
+ ADD COLUMN IF NOT EXISTS removed_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE orgs
+ ADD COLUMN IF NOT EXISTS holder TEXT NOT NULL DEFAULT '',
+ ADD COLUMN IF NOT EXISTS holder_revision BIGINT NOT NULL DEFAULT -1;`
+
+func migrateSQLiteMailDomains(db *sql.DB) error {
+	const installed = `SELECT EXISTS(SELECT 1 FROM pragma_table_info('orgs') WHERE name='holder_revision')`
+	var exists bool
+	if err := db.QueryRow(installed).Scan(&exists); err != nil || exists {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := tx.QueryRow(installed).Scan(&exists); err != nil || exists {
+		return err
+	}
+	if _, err := tx.Exec(`ALTER TABLE mail_domains ADD COLUMN scope TEXT NOT NULL DEFAULT '';
+		ALTER TABLE mail_domains ADD COLUMN removed_at INTEGER NOT NULL DEFAULT 0;
+		ALTER TABLE orgs ADD COLUMN holder TEXT NOT NULL DEFAULT '';
+		ALTER TABLE orgs ADD COLUMN holder_revision INTEGER NOT NULL DEFAULT -1;`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // PurgeMailDomains deletes the bindings of an org whose data is erased.

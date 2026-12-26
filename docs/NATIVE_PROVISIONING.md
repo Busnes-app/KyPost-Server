@@ -485,6 +485,33 @@ recorded as `address_conflict`.
   monotonic. Roll back by restoring the pre-upgrade backup.
 - The recovery authority digest includes every address record.
 
+## Addresses on customers' own domains
+
+Hosted only, and off unless `KYPOST_CUSTOM_DOMAINS=true`. KyIdentity proves which organization a
+domain belongs to; the platform's own domain set above never holds one.
+
+- **Who gives them out.** Only the organization's account holder, as KyIdentity names them, through
+  [`/api/domain-addresses`](API.md), and platform staff through the ordinary routes. Members do not
+  make their own. Role names such as `info@` are allowed.
+- **What they are.** An extra address of a mailbox whose owner belongs to that organization, at most
+  20 for each mailbox. Never a mailbox's own address: that one stays KyIdentity's, on the platform's
+  domain. They receive only; they are not offered as `From` and sending from them is refused.
+- **The ledger's key.** A domain can pass to another organization and a ledger address never can.
+  So the ledger, the ingress routes and the frozen bindings hold
+  `<address>.<scope>.invalid`, where the scope is the ID of the domain's binding in KyIdentity.
+  People, mail headers, receipts and API answers only see the address, and mail sent to such a key
+  is refused.
+- **When the domain goes.** Its addresses become disabled within a minute and delivered mail stays.
+  While the proof is only gone for a while (`lapsed`) they stay active, and
+  [receiving](RECEIVING_SETUP.md#customers-own-domains) ends after 7 days. If the same organization
+  proves the domain again within 90 days, and nobody else had it in between, the addresses work
+  again. Otherwise the domain starts with none.
+- **Forwarding** to an address on a customer's domain is refused, whether or not it exists.
+- **After a restore** the domains wait until KyIdentity lists them again. Their scopes come back
+  with the backup, so the addresses do too.
+- **Erasing an organization** erases them. They leave no tombstone, because nobody else can get the
+  same key.
+
 ## Plus addressing and masked addresses
 
 - **Plus addressing** (RFC 5233). A ledger address that holds a `+` (a

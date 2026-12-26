@@ -130,13 +130,14 @@ func (s *Server) staffMailboxAdmit(r *http.Request, mailboxID string) (bool, err
 	return err == nil && s.staffOrgAdmit(r, u), err
 }
 
-// staffAddressAdmit is staffMailboxAdmit for the mailbox that holds address.
+// staffAddressAdmit is staffMailboxAdmit for the mailbox that holds address. An account
+// holder's request reaches only the addresses on the organisation's own domains.
 func (s *Server) staffAddressAdmit(r *http.Request, address string) (bool, error) {
 	if !s.multiTenant() {
 		return true, nil
 	}
 	x, err := s.ssoLifecycle.NativeAddress(strings.ToLower(address))
-	if err != nil || x.Address == "" {
+	if err != nil || x.Address == "" || !holderNames(r, x.Address) {
 		return false, err
 	}
 	return s.staffMailboxAdmit(r, x.Mailbox)

@@ -89,7 +89,7 @@ func (s *LifecycleStore) QuarantinedDeliveries(ctx context.Context, holding *ing
 	for _, q := range rows {
 		d := QuarantinedDelivery{Sequence: q.Sequence, Gateway: q.Gateway, ID: q.ID, Sender: q.Sender, ReceivedAt: q.Received, Size: q.Size, Recipients: []QuarantinedRecipient{}}
 		for _, b := range q.Bindings {
-			r := QuarantinedRecipient{Address: b.Address, Mailbox: b.Mailbox, Generation: b.Generation}
+			r := QuarantinedRecipient{Address: VisibleAddress(b.Address), Mailbox: b.Mailbox, Generation: b.Generation}
 			if b.Unresolved() {
 				d.Unresolved = true
 				if c, err := f.currentOwner(b.Address); err == nil {

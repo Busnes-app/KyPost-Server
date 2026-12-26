@@ -1,0 +1,221 @@
+package sso
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+)
+
+// Addresses on an organisation's own mail domain (KyIdentity-server
+// docs/superpowers/specs/2026-12-02-hosted-custom-domains-design.md, "Addresses").
+//
+// A domain can pass from one organisation to another, and a ledger address never can. So the
+// ledger key of such an address names the scope of the domain's binding too:
+//
+//	info@example.org  ->  info@example.org.<scope>.invalid
+//
+// The key is an ordinary address for the ledger, the receiving routes and the frozen
+// bindings. Its domain is reserved (RFC 2606) and never in the platform's set, so code that
+// does not know about customer domains refuses it. People only ever see the address.
+
+// customSuffix ends every ledger key of an address on a customer's domain.
+const customSuffix = ".invalid"
+
+// customAddressLimit is how many addresses on customers' domains one mailbox holds, released
+// ones included.
+const customAddressLimit = 20
+
+// CustomDomain is one customer domain whose addresses work now.
+type CustomDomain struct {
+	Scope string // of the binding: the same one after a short absence (tenancy.ApplyMailDomains)
+	Org   string
+	// The account holder, who gets the mail for postmaster@ and abuse@, "" when unknown.
+	HolderIssuer, HolderSubject string
+}
+
+// CustomDomains is what the ledger asks about customers' domains. tenancy answers it; a
+// store for one organisation has none.
+type CustomDomains interface {
+	// Live is the customer domains whose addresses work, or only domain unless that is "".
+	Live(ctx context.Context, domain string) (map[string]CustomDomain, error)
+	// SubjectOrg is the organisation a mailbox's owner belongs to, "" when unknown.
+	SubjectOrg(ctx context.Context, issuer, subject string) (string, error)
+}
+
+// customKey is the ledger key of address on the domain bound with scope.
+func customKey(address, scope string) string { return address + "." + scope + customSuffix }
+
+// splitCustomKey reads a ledger key of an address on a customer's domain.
+func splitCustomKey(key string) (address, scope string, ok bool) {
+	rest, ok := strings.CutSuffix(key, customSuffix)
+	dot := strings.LastIndexByte(rest, '.')
+	if !ok || dot < 0 || !config.ValidOrgID(rest[dot+1:]) {
+		return key, "", false
+	}
+	return rest[:dot], rest[dot+1:], true
+}
+
+// VisibleAddress is the address people see for a ledger key, a stored route's or a frozen
+// binding's address included.
+func VisibleAddress(key string) string {
+	address, _, _ := splitCustomKey(key)
+	return address
+}
+
+// validCustomKey reports whether key is one the ledger may hold.
+func validCustomKey(key string) bool {
+	address, _, ok := splitCustomKey(key)
+	if !ok {
+		return false
+	}
+	canonical, err := CanonicalNativeAddress(address)
+	return err == nil && canonical == address
+}
+
+// Key is the address's key in the ledger, its routes and its bindings.
+func (a NativeAddress) Key() string {
+	if a.key != "" {
+		return a.key
+	}
+	return a.Address
+}
+
+// Scope is the scope of an address on an organisation's own domain (CustomDomain), else "".
+func (a NativeAddress) Scope() string {
+	_, scope, _ := splitCustomKey(a.Key())
+	return scope
+}
+
+// live is Custom.Live within a bound time; nil without customers' domains.
+func (s *LifecycleStore) live(ctx context.Context, domain string) (map[string]CustomDomain, error) {
+	if s.Custom == nil {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return s.Custom.Live(ctx, domain)
+}
+
+// liveFor is live for every domain when l holds an address on a customer's one, else nil.
+func (s *LifecycleStore) liveFor(l *nativeLedger) (map[string]CustomDomain, error) {
+	for key := range l.Addresses {
+		if _, _, custom := splitCustomKey(key); custom {
+			return s.live(context.Background(), "")
+		}
+	}
+	return nil, nil
+}
+
+// addressConfigured reports whether key's domain works now: the platform's is in its set, a
+// customer's is bound with the scope the key names. A store that was not told about
+// customers' domains cannot know, so it leaves the address as it is; the worker's pass, which
+// can, runs every minute.
+func (s *LifecycleStore) addressConfigured(key, state string, domains NativeDomainSet, live map[string]CustomDomain) bool {
+	address, scope, custom := splitCustomKey(key)
+	if !custom {
+		_, ok := domains.Domains[AddressDomain(key)]
+		return ok
+	}
+	if s.Custom == nil {
+		return state == "active"
+	}
+	d, ok := live[AddressDomain(address)]
+	return ok && d.Scope == scope
+}
+
+// customAddress reads the ledger's address for one people see on a customer's domain.
+func (s *LifecycleStore) customAddress(ctx context.Context, address string) (NativeAddress, CustomDomain, error) {
+	domain := AddressDomain(address)
+	live, err := s.live(ctx, domain)
+	d, ok := live[domain]
+	if err != nil || !ok {
+		return NativeAddress{}, CustomDomain{}, err
+	}
+	x, err := s.ledgerAddress(ctx, customKey(strings.ToLower(address), d.Scope))
+	return x, d, err
+}
+
+// OwnsCustomDomain reports whether an account belongs to the organisation that holds
+// address's domain now; false for a domain nobody holds. Receiving asks it before it routes
+// mail for a domain that is not the platform's.
+func (s *LifecycleStore) OwnsCustomDomain(ctx context.Context, address, issuer, subject string) (bool, error) {
+	domain := AddressDomain(address)
+	live, err := s.live(ctx, domain)
+	d, ok := live[domain]
+	if err != nil || !ok {
+		return false, err
+	}
+	org, err := s.Custom.SubjectOrg(ctx, issuer, subject)
+	return err == nil && org != "" && org == d.Org, err
+}
+
+// addressOrHolder is nativeAddress, and the account holder's address for postmaster@ and
+// abuse@ on an organisation's own domain.
+func (s *LifecycleStore) addressOrHolder(ctx context.Context, address string) (NativeAddress, error) {
+	x, err := s.ledgerAddress(ctx, address)
+	if err != nil || x.Address != "" {
+		return x, err
+	}
+	x, d, err := s.customAddress(ctx, address)
+	if err != nil || x.State == "active" {
+		return x, err
+	}
+	if h, err := s.holderAddress(ctx, address, d); err != nil || h.Address != "" {
+		return h, err
+	}
+	return x, nil
+}
+
+// holderAddress is the account holder's own address, which gets the mail for an
+// organisation's postmaster@ and abuse@ while it has no active address of that name
+// (RFC 5321, 4.5.1; RFC 2142).
+func (s *LifecycleStore) holderAddress(ctx context.Context, address string, d CustomDomain) (x NativeAddress, err error) {
+	local, _, _ := strings.Cut(strings.ToLower(address), "@")
+	if local != "postmaster" && local != "abuse" || d.HolderSubject == "" {
+		return NativeAddress{}, nil
+	}
+	err = s.authority().View(ctx, func(r authorityReader) error {
+		a, ok, err := r.Account(d.HolderIssuer, d.HolderSubject)
+		if err != nil || !ok || a.Address == "" {
+			return err
+		}
+		row, ok, err := r.Address(a.Address)
+		if ok {
+			x = row.public(a.Address)
+		}
+		return err
+	})
+	return x, err
+}
+
+// ErrNativeAddressLimit refuses one more address on a customer's domain for a mailbox.
+var ErrNativeAddressLimit = errors.New("this mailbox has the most addresses on your own domains it can have")
+
+// admitCustom refuses key for the mailbox it is about to route to unless the mailbox's owner
+// belongs to the organisation that holds the domain, and the mailbox has room for one more.
+func (s *LifecycleStore) admitCustom(ctx context.Context, l nativeLedger, key, mailboxID string, d CustomDomain, live map[string]CustomDomain) error {
+	m := l.Mailboxes[mailboxID]
+	org, err := s.Custom.SubjectOrg(ctx, m.Owner.Issuer, m.Owner.Subject)
+	if err != nil {
+		return err
+	}
+	if org == "" || org != d.Org {
+		return ErrNativeAddressDomain
+	}
+	held := 0
+	for other, x := range l.Addresses {
+		if x.Mailbox != mailboxID || other == key {
+			continue
+		}
+		if address, scope, custom := splitCustomKey(other); custom && live[AddressDomain(address)].Scope == scope {
+			held++
+		}
+	}
+	if held >= customAddressLimit {
+		return ErrNativeAddressLimit
+	}
+	return nil
+}

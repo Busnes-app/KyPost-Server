@@ -641,10 +641,17 @@ list:
 
 | The domain | Answer at `RCPT TO` | Exit |
 |---|---|---|
-| Proven, or its proof is gone for at most 7 days | The usual address checks. No customer address exists yet, so `550 5.1.1` | 3 |
+| Proven, or its proof is gone for at most 7 days | The usual address checks, `550 5.1.1` for an address nobody has | 0 or 3 |
 | Added, not proven yet | `451 4.7.0` | 19 |
 | Removed, being released, its proof gone for more than 7 days, or unknown | `550 5.7.1` | 18 |
 | Any customer domain while the copy is over 10 minutes old | `451 4.4.0` | 17 |
+
+An address takes mail exactly as it is, else without its `+tag`. There is no catch-all. Mail for
+`postmaster@` and `abuse@` of a customer's domain goes to the organization's account holder until
+one of its mailboxes has that address, as long as KyIdentity names a holder. Mail never crosses to
+another organization: the mailbox's owner must belong to the one that holds the domain now. Who
+gives out the addresses, and what happens to them when a domain goes:
+[addresses on customers' own domains](NATIVE_PROVISIONING.md#addresses-on-customers-own-domains).
 
 An unknown domain makes the replica read the list again, at most once in 10 seconds however many
 domains are asked for. Without a list from the last 10 seconds it answers `451 4.4.0`, because the

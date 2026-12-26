@@ -10,6 +10,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
 // DisableAISorting is startup-only, before Start launches goroutines. It
@@ -43,6 +44,9 @@ func (p *Poller) lifecycleStore() *sso.LifecycleStore {
 	defer p.userMu.Unlock()
 	if p.ssoLifecycle == nil {
 		p.ssoLifecycle = sso.NewLifecycleStore(p.configDir)
+		if g, ok := p.orgGate.(*tenancy.Gate); ok && g != nil {
+			p.ssoLifecycle.Custom = LedgerDomains(g.DB, sso.NewStore(p.configDir))
+		}
 	}
 	return p.ssoLifecycle
 }

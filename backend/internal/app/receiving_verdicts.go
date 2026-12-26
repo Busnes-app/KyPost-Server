@@ -12,6 +12,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/processor"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
@@ -56,7 +57,7 @@ func (r *receivingRuntime) hostedVerdicts(ctx context.Context, d ingress.Deliver
 	byOwner := map[mailbox.Owner][]string{}
 	for _, b := range d.Bindings {
 		o := mailbox.Owner{Issuer: b.Issuer, Subject: b.Subject, Mailbox: b.Mailbox}
-		byOwner[o] = append(byOwner[o], b.Address)
+		byOwner[o] = append(byOwner[o], sso.VisibleAddress(b.Address))
 	}
 	out := map[mailbox.Owner]mailbox.Verdict{}
 	optional, cancel := context.WithTimeout(ctx, 2*time.Second)

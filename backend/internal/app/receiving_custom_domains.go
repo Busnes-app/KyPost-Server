@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -68,16 +69,25 @@ func openCustomDomains(configDir string, db *sql.DB) (*customDomains, error) {
 	}}, nil
 }
 
+// asciiDomain is address with its domain in ASCII. Maddy hands over an xn-- domain in
+// Unicode; the feed, the copy and the ledger hold the ASCII form.
+func (r *receivingRuntime) asciiDomain(address string) (string, error) {
+	at := strings.LastIndexByte(address, '@')
+	if r.customDomains == nil || at < 0 {
+		return address, nil
+	}
+	domain, err := idna.Lookup.ToASCII(address[at+1:])
+	if err != nil {
+		return "", errDomainRefused
+	}
+	return address[:at+1] + domain, nil
+}
+
 // customDomainReceives refuses a domain that is not the platform's and may not receive now.
 // One that may, or where customer domains are off, goes on to the address checks.
 func (r *receivingRuntime) customDomainReceives(ctx context.Context, domain string) error {
 	if r.customDomains == nil {
 		return nil
-	}
-	// Maddy hands over an xn-- domain in Unicode; the feed and the copy hold the ASCII form.
-	domain, err := idna.Lookup.ToASCII(domain)
-	if err != nil {
-		return errDomainRefused
 	}
 	set, err := r.domains.ReadSet()
 	if err != nil {

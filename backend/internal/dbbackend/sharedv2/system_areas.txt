@@ -571,6 +571,7 @@ kypost_tenancy.restore_reads SELECT, INSERT, UPDATE, DELETE
 	tenancy.RestoreRead
 	tenancy.forgetRestored
 kypost_tenancy.orgs SELECT, INSERT, UPDATE, DELETE
+	tenancy.AccountHolder
 	tenancy.ApplyForeignOrg
 	tenancy.ApplyMailDomains
 	tenancy.ApplyOrg
@@ -580,9 +581,11 @@ kypost_tenancy.orgs SELECT, INSERT, UPDATE, DELETE
 	tenancy.DomainKeeper.unlabelled
 	tenancy.Gate.FilesAllowed
 	tenancy.KnownOrg
+	tenancy.LiveMailDomains
 	tenancy.LookupOrg
 	tenancy.MarkPolled
 	tenancy.OrgCursor
+	tenancy.SetHolder
 	tenancy.StartPurge
 	tenancy.StorageReportOrgs
 	tenancy.forgetRestored
@@ -621,6 +624,7 @@ kypost_tenancy.mail_domains SELECT, INSERT, UPDATE, DELETE
 	tenancy.DomainKeeper.labels
 	tenancy.DomainKeeper.start
 	tenancy.DomainKeeper.unlabelled
+	tenancy.LiveMailDomains
 	tenancy.LookupMailDomain
 	tenancy.MailDomainRows
 	tenancy.PurgeMailDomains

@@ -62,12 +62,24 @@ const (
 // ownDomain says why mail from this address isn't signed, "" when it may be: only mail from a domain
 // that this KyPost neither serves nor served before. The domain set keeps a retired domain, and no
 // address, masked ones included, is given out in a domain outside it.
-func (r *receivingRuntime) ownDomain(from string) string {
+// A customer's domain counts while its organisation holds it.
+func (r *receivingRuntime) ownDomain(ctx context.Context, from string) string {
 	set, err := r.domains.ReadSet()
 	switch {
 	case err != nil || len(set.Domains) == 0: // a store that was never written reads as empty
 		return unsignedNoDomainList
 	case set.Known(sso.AddressDomain(from)):
+		return unsignedOwnDomain
+	case r.customDomains == nil:
+		return ""
+	}
+	if from, err = r.asciiDomain(strings.ToLower(from)); err != nil {
+		return unsignedNoDomainList
+	}
+	switch live, err := tenancy.LiveMailDomains(ctx, r.customDomains.db, sso.AddressDomain(from)); {
+	case err != nil:
+		return unsignedNoDomainList
+	case len(live) > 0:
 		return unsignedOwnDomain
 	}
 	return ""
@@ -328,7 +340,7 @@ func (r *receivingRuntime) findCalendarParts(ctx context.Context, slot *calendar
 	if object == nil {
 		return parts
 	}
-	unsigned := r.ownDomain(from)
+	unsigned := r.ownDomain(ctx, from)
 	for owner, key := range keys {
 		part, err := r.sealCalendarPart(ctx, owners[owner], key, object, skeleton, from, proof, unsigned)
 		if err != nil {
