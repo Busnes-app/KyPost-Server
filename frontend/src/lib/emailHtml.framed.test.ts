@@ -248,4 +248,15 @@ describe("blocked images", () => {
     expect(out.html).not.toContain("?css");
     expect(out.blocked).toBe(false);
   });
+
+  it.each(["querySelectorAll", "createTextNode", "body", "documentElement"])("reads a mail whose elements are named %s", (name) => {
+    for (const named of [`<img name="${name}">`, `<form name="${name}"></form>`, `<form name="${name}"></form><img name="${name}">`]) {
+      const out = framed(`${named}<style>.a{color:#123456}</style><p class="a">Hi</p><a href="kypost://x">y</a><img src="${TRACKER}">`);
+      expect(out.html).toContain('[data-mail="0"] .a{color:');
+      expect(out.html).toContain(">Hi</p>");
+      expect(out.html).toContain("[Blocked link: kypost:]");
+      expect(out.html).not.toContain("tracker");
+      expect(out.blocked).toBe(true);
+    }
+  });
 });

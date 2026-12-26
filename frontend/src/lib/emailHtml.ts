@@ -100,6 +100,18 @@ function isAllowedUri(href: string): boolean {
   return allowedUriSchemes.test(href.replace(attrWhitespace, ""));
 }
 
+/**
+ * Elements of a document the sender wrote, in tree order. Ask here, never through a member
+ * of such a document (`doc.querySelectorAll`, `doc.body`): in some browsers an element's
+ * name stands in for the member. New text nodes come from the app's own document.
+ */
+export function mailElements<T extends Element = HTMLElement>(doc: Document, selector: string): NodeListOf<T> {
+  return Document.prototype.querySelectorAll.call(doc, selector) as NodeListOf<T>;
+}
+
+/** The `<body>` (or `<frameset>`) of a document the sender wrote. */
+export const mailBody = (doc: Document): HTMLElement | undefined => mailElements(doc, "body, frameset")[0];
+
 /** What the framed entry point found out about a message while cleaning it. */
 type Framed = { scope: string; ownColours: boolean; blocked: boolean; css: string; body: string; ground: string };
 
@@ -121,7 +133,6 @@ function clean(html: string, blockRemoteContent: boolean, inlineImages?: InlineI
   const purify = DOMPurify(window);
   purify.addHook("uponSanitizeElement", (node, data) => {
     if (!(node instanceof Element)) return;
-    const doc = node.ownerDocument;
     // Every element a click navigates: <a> (HTML, and SVG's, whose link may be
     // xlink:href) and image-map <area>. Sanitizing alone strips the href and
     // leaves the anchor: styled like a link, silently doing nothing when
@@ -130,7 +141,7 @@ function clean(html: string, blockRemoteContent: boolean, inlineImages?: InlineI
       const href = node.getAttribute("href") ?? node.getAttribute("xlink:href");
       if (href !== null && !isAllowedUri(href)) {
         const scheme = href.replace(attrWhitespace, "").match(leadingScheme)?.[1]?.toLowerCase();
-        node.replaceWith(doc.createTextNode(`[Blocked link: ${scheme ? `${scheme}:` : "unrecognized address"}]`));
+        node.replaceWith(document.createTextNode(`[Blocked link: ${scheme ? `${scheme}:` : "unrecognized address"}]`));
       }
       return;
     }
@@ -138,7 +149,7 @@ function clean(html: string, blockRemoteContent: boolean, inlineImages?: InlineI
       const body = node as HTMLBodyElement;
       const style = bodyStyle(body);
       // Every <style> of this same tree, before the elements themselves are dropped.
-      const sheet = cleanSheet(doc.querySelectorAll<HTMLStyleElement>("style:not([type]), style[type='' i], style[type='text/css' i]"), `[${SCOPE}="${framed.scope}"]`, body);
+      const sheet = cleanSheet(mailElements<HTMLStyleElement>(node.ownerDocument, "style:not([type]), style[type='' i], style[type='text/css' i]"), `[${SCOPE}="${framed.scope}"]`, body);
       framed.css = sheet.css;
       framed.ownColours ||= sheet.ownColours;
       framed.ground = solidGround(body.style) || sheet.ground;
@@ -165,9 +176,9 @@ function clean(html: string, blockRemoteContent: boolean, inlineImages?: InlineI
       node.setAttribute("src", dataUrl);
     } else if (blockRemoteContent && framed && node instanceof HTMLImageElement) {
       framed.blocked = true;
-      if (!standIn(node)) node.replaceWith(doc.createTextNode(""));
+      if (!standIn(node)) node.replaceWith(document.createTextNode(""));
     } else if (blockRemoteContent) {
-      node.replaceWith(doc.createTextNode("[Image Blocked]"));
+      node.replaceWith(document.createTextNode("[Image Blocked]"));
     }
   });
   if (framed) {
@@ -310,11 +321,12 @@ export function looksLikeHtml(body: string): boolean {
   if (!body.includes("<")) {
     return false;
   }
-  const doc = new DOMParser().parseFromString(body, "text/html");
-  const hasRealElement = Array.from(doc.body.querySelectorAll("*")).some(
+  const parsed = mailBody(new DOMParser().parseFromString(body, "text/html"));
+  if (!parsed) return false;
+  const hasRealElement = Array.from(parsed.querySelectorAll("*")).some(
     (el) => !(el instanceof HTMLUnknownElement)
   );
-  return hasRealElement && doc.body.textContent !== body;
+  return hasRealElement && parsed.textContent !== body;
 }
 
 /**
