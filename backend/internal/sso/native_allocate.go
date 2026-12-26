@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
@@ -25,10 +26,11 @@ import (
 // transaction: that transaction is serializable, and PostgreSQL keeps every finished
 // serializable transaction of the whole cluster while one stays open. The account row
 // follows after point checks (confirmPrepared), then the ledger acknowledges the source.
-// Until the account exists the ledger row stays pending without a source, so nothing is
-// admitted or delivered. If an attempt ends in between, the next one keeps the reserved
-// ID and takes the storage over; DiscardUnclaimedStorage removes it once the person is
-// inactive. Existing IMAP accounts are never adopted.
+// Until then the ledger row stays pending without a source, so nothing is admitted or
+// delivered, and in table mode the schemas stay pending too. If an attempt ends in between,
+// the next one keeps the reserved ID: before the account exists it may build the storage
+// anew, after that it only finishes the account's own. DiscardUnclaimedStorage removes it
+// once the person is inactive and has no account. Existing IMAP accounts are never adopted.
 // org is the account's write-once OrgID, "" in a single-tenant install.
 func (s *LifecycleStore) AllocateNativeAccount(ctx context.Context, stateRoot, issuer, subject string, domains *NativeDomainStore, accounts *users.Store, limits mailbox.Limits, org string) (users.User, error) {
 	if stateRoot == "" || domains == nil || accounts == nil {
@@ -55,6 +57,13 @@ func (s *LifecycleStore) AllocateNativeAccount(ctx context.Context, stateRoot, i
 	requested, _, err := s.Directory(issuer, subject)
 	if err != nil {
 		return users.User{}, err
+	}
+	// Before DNS and the instance-wide fences: whoever waits for a held organisation asks on
+	// every repair pass. confirmPrepared asks again.
+	if _, err := accounts.GetBySSOSubIssuer(issuer, subject); errors.Is(err, users.ErrNotFound) {
+		if err := s.orgOpen(ctx, org); err != nil {
+			return users.User{}, err
+		}
 	}
 	domain := ""
 	if requested.Resource != nil {
@@ -137,17 +146,17 @@ func (s *LifecycleStore) AllocateNativeAccount(ctx context.Context, stateRoot, i
 	switch {
 	case errors.Is(err, users.ErrNativeAccountConflict) || err == nil && existing.ID != id:
 		return users.User{}, users.ErrSSOSubTaken
-	case err == nil && existing.OrgID != org:
+	case err == nil && (existing.OrgID != org || existing.NativeMailboxSource == "" || existing.NativeMailboxIssuer != issuer):
 		return users.User{}, users.ErrNativeAccountConflict
 	case err != nil && !isNew:
 		return users.User{}, err
 	}
-	if isNew {
-		if err := s.orgOpen(ctx, org); err != nil {
-			return users.User{}, err
-		}
+	// Storage is built only while no account exists. An existing account's is finished.
+	prepare := prepareStorage(mailbox.PrepareAccountStorageContext)
+	if !isNew {
+		prepare = finishAccount(existing)
 	}
-	prepared, err := s.reconcileNativeMailboxLocked(ctx, root, issuer, subject, id, proof.Domain, limits, false, org != "", true, mailbox.PrepareAccountStorageContext)
+	prepared, err := s.reconcileNativeMailboxLocked(ctx, root, issuer, subject, id, proof.Domain, limits, false, org != "", isNew, prepare)
 	if err != nil {
 		return users.User{}, err
 	}
@@ -155,7 +164,15 @@ func (s *LifecycleStore) AllocateNativeAccount(ctx context.Context, stateRoot, i
 		return users.User{}, err
 	}
 	confirm := func() (string, error) {
-		return prepared.Source, s.confirmPrepared(ctx, root, issuer, subject, org, d, prepared, isNew)
+		if err := s.confirmPrepared(ctx, root, issuer, subject, org, d, prepared, domains, proof, isNew); err != nil {
+			return "", err
+		}
+		if isNew {
+			if err := accounts.HoldPreparedStorage(root, id, prepared.Source); err != nil {
+				return "", err
+			}
+		}
+		return prepared.Source, nil
 	}
 	user, err := accounts.PublishPreparedSSOUser(ctx, id, username, role, issuer, subject, d.Resource.UserName, d.Resource.Email(), org, confirm)
 	if errors.Is(err, users.ErrUsernameTaken) {
@@ -170,7 +187,7 @@ func (s *LifecycleStore) AllocateNativeAccount(ctx context.Context, stateRoot, i
 	if err := allocationStep("account"); err != nil {
 		return users.User{}, err
 	}
-	_, err = s.reconcileNativeMailboxLocked(ctx, root, issuer, subject, id, proof.Domain, limits, false, org != "", false, mailbox.PrepareAccountContext)
+	_, err = s.reconcileNativeMailboxLocked(ctx, root, issuer, subject, id, proof.Domain, limits, false, org != "", false, finishAccount(user))
 	if err != nil {
 		return users.User{}, err
 	}
@@ -180,6 +197,16 @@ func (s *LifecycleStore) AllocateNativeAccount(ctx context.Context, stateRoot, i
 // allocationStep lets a test act, or end the attempt, once the storage or the account is
 // committed.
 var allocationStep = func(string) error { return nil }
+
+// SetAllocationStepForTest puts step there for another package's test; restore takes it away.
+func SetAllocationStepForTest(step func(string) error) (restore func()) {
+	if !testing.Testing() {
+		panic("allocation step override outside tests")
+	}
+	prior := allocationStep
+	allocationStep = step
+	return func() { allocationStep = prior }
+}
 
 // ErrOrgOnHold defers a new account: its organisation is suspended or being deleted.
 // Nothing about the person is wrong, so the attempt is simply repeated later.
@@ -197,14 +224,21 @@ func (s *LifecycleStore) orgOpen(ctx context.Context, org string) error {
 }
 
 // confirmPrepared runs inside the account transaction and checks again everything the
-// storage step relied on: no restore hold, the same active directory revision, the release
-// floor, the reservation that keeps the address this subject's, and an organisation not on
-// hold. Point reads only: no mailbox, no network, no fence. The directory fence already
-// excludes the writers of all of these but the organisation; the checks refuse an attempt
-// that lost the fence.
-func (s *LifecycleStore) confirmPrepared(ctx context.Context, root, issuer, subject, org string, d DirectoryState, prepared NativeAssignment, isNew bool) error {
+// storage step relied on: no restore hold, the domain's proof, the same active directory
+// revision, the release floor, the reservation that keeps the address this subject's, and an
+// organisation not on hold. Point reads only: no mailbox, no network, no fence. The directory
+// fence already excludes the writers of all of these but the organisation; the checks refuse
+// an attempt that lost the fence.
+func (s *LifecycleStore) confirmPrepared(ctx context.Context, root, issuer, subject, org string, d DirectoryState, prepared NativeAssignment, domains *NativeDomainStore, proof NativeDomain, isNew bool) error {
 	if err := RequireNativeRestoreReleased(root); err != nil {
 		return err
+	}
+	set, err := domains.ReadSet()
+	if err != nil {
+		return err
+	}
+	if !set.CurrentProof(proof) {
+		return ErrNativeDomain
 	}
 	now, found, err := s.Directory(issuer, subject)
 	if err != nil {
@@ -243,7 +277,10 @@ func (s *LifecycleStore) DiscardUnclaimedStorage(ctx context.Context, stateRoot,
 			return "", err
 		}
 		a, reserved, err := s.NativeAssignment(issuer, subject)
-		if err != nil || !reserved || a.Source != "" || !mailbox.HasPreparation(stateRoot, a.Owner.Mailbox) {
+		if err != nil || !reserved || a.Source != "" {
+			return "", err
+		}
+		if found, err := mailbox.HasPreparation(stateRoot, a.Owner.Mailbox); err != nil || !found {
 			return "", err
 		}
 		if _, err = accounts.Get(a.Owner.Mailbox); !errors.Is(err, users.ErrNotFound) {
@@ -302,7 +339,7 @@ func (s *LifecycleStore) sweepStages(ctx context.Context, parent string) (remove
 		if err := ctx.Err(); err != nil {
 			return removed, err
 		}
-		if err := mailbox.RemoveStage(stage); err != nil {
+		if err := mailbox.RemoveStage(ctx, stage); err != nil {
 			return removed, err
 		}
 		removed++

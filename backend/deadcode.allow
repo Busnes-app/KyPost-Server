@@ -25,6 +25,10 @@ github.com/Busnes-app/kypost-server/backend/internal/sso.SetTransport
 # a test binary.
 github.com/Busnes-app/kypost-server/backend/internal/sso.WriteNativeV1ForTest
 
+# Ends a new mailbox's allocation between its steps for api's tests; panics
+# outside a test binary.
+github.com/Busnes-app/kypost-server/backend/internal/sso.SetAllocationStepForTest
+
 # Points the Ollama release check at an httptest server for api's tests.
 github.com/Busnes-app/kypost-server/backend/internal/ollamaupdate.SetReleasesURLForTest
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"io"
 	"net/http"
@@ -388,6 +389,15 @@ func (s *Server) withUserStoreForRevocation(userID string, action func(*state.St
 			return err
 		}
 		return action(store)
+	}
+	// Until the ledger records this account's source nothing was ever admitted to its store, and
+	// once recorded a source is never cleared: there is nothing to revoke in it.
+	a, ok, err := s.ssoLifecycle.NativeAssignment(u.NativeMailboxIssuer, u.SSOSub)
+	if err != nil {
+		return err
+	}
+	if ok && a.Source == "" && u.NativeMailboxSource != "" && a.Owner == (mailbox.Owner{Issuer: u.NativeMailboxIssuer, Subject: u.SSOSub, Mailbox: u.ID}) {
+		return nil
 	}
 	if err := s.ssoLifecycle.ValidateNativeUserOwnership(s.stateDir, u); err != nil {
 		return err

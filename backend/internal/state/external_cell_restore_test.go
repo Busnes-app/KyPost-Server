@@ -47,13 +47,13 @@ func TestExternalCellRestoreFenceOnlyHosted(t *testing.T) {
 			if until < before.Add(24*time.Hour).Unix() || until > time.Now().Add(24*time.Hour).Unix() {
 				t.Fatal("restore fence is not a day from restore", until)
 			}
-			if _, err := s.SpendExternalCell(context.Background(), "blocked", 1, 10000, before); !errors.Is(err, ErrExternalCellBudget) {
+			if _, err := s.SpendExternalCell(context.Background(), "blocked", 1, 10000, 0, before); !errors.Is(err, ErrExternalCellBudget) {
 				t.Fatal("raised cap bypassed restore hold", err)
 			}
-			if usage, err := s.ExternalCellUsage(context.Background(), 10000, before); err != nil || usage.Available || usage.HoldUntil != until {
+			if usage, err := s.ExternalCellUsage(context.Background(), 10000, 0, before); err != nil || usage.Available || usage.HoldUntil != until {
 				t.Fatal(usage, err)
 			}
-			if _, err := s.SpendExternalCell(context.Background(), "released", 1, 500, time.Unix(until, 0)); err != nil {
+			if _, err := s.SpendExternalCell(context.Background(), "released", 1, 500, 0, time.Unix(until, 0)); err != nil {
 				t.Fatal("time-derived fence did not expire", err)
 			}
 		}
@@ -73,16 +73,16 @@ func TestExternalCellRestoreFenceUsesSharedClockAndFailsClosed(t *testing.T) {
 	if dbbackend.Postgres() {
 		callerClock = now.Add(72 * time.Hour)
 	}
-	if _, err := s.SpendExternalCell(ctx, "held", 1, 500, callerClock); !errors.Is(err, ErrExternalCellBudget) {
+	if _, err := s.SpendExternalCell(ctx, "held", 1, 500, 0, callerClock); !errors.Is(err, ErrExternalCellBudget) {
 		t.Fatal("replica clock bypassed hold", err)
 	}
 	if err := setMeta(s.db, ExternalCellRestoreKey, "damaged"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.SpendExternalCell(ctx, "damaged", 1, 500, now); err == nil {
+	if _, err := s.SpendExternalCell(ctx, "damaged", 1, 500, 0, now); err == nil {
 		t.Fatal("corrupt restore fence granted sending")
 	}
-	if _, err := s.ExternalCellUsage(ctx, 500, now); err == nil {
+	if _, err := s.ExternalCellUsage(ctx, 500, 0, now); err == nil {
 		t.Fatal("corrupt restore fence claimed availability")
 	}
 }

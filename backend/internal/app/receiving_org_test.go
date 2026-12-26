@@ -388,7 +388,7 @@ func TestReceivingRefusesMailForPreparedStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	a, _, err := r.life.NativeAssignment(issuer, "three")
-	if err != nil || !mailbox.HasPreparation(r.stateDir, a.Owner.Mailbox) {
+	if err != nil || !hasPreparation(t, r.stateDir, a.Owner.Mailbox) {
 		t.Fatal("the test needs prepared storage", err)
 	}
 	err = r.bind(ctx, "early", tlsSender, "three@example.test")
@@ -402,4 +402,14 @@ func TestReceivingRefusesMailForPreparedStorage(t *testing.T) {
 	if err := r.bind(ctx, "later", tlsSender, "three@example.test"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// hasPreparation is mailbox.HasPreparation for tests in which it must be readable.
+func hasPreparation(t testing.TB, root, id string) bool {
+	t.Helper()
+	found, err := mailbox.HasPreparation(root, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return found
 }

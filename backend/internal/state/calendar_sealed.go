@@ -77,17 +77,32 @@ func (s *Store) MoveSealedSend(ctx context.Context, r SealedSend, job string, ex
 	return err == nil, err
 }
 
-// ReleaseCalendarSend undoes r's claim: it was refused before anything could go out. A claim that
-// another attempt took over meanwhile stays.
+// ReleaseCalendarSend undoes r's claim and its count: it was refused before anything could go out.
+// A claim that another attempt took over meanwhile stays, with its count.
 func (s *Store) ReleaseCalendarSend(ctx context.Context, r CalendarSend) error {
-	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `DELETE FROM calendar_sealed_sends WHERE message_id = ? AND job = ? AND claimed_at = ? AND queued = 0 AND state = ''`, r.MessageID, r.Job, r.ClaimedAt)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := settleCalendarCount(ctx, tx, r.MessageID, false, false, time.Now()); err != nil {
+		return err
+	}
+	done, err := tx.ExecContext(ctx, `DELETE FROM calendar_sealed_sends WHERE message_id = ? AND job = ? AND claimed_at = ? AND queued = 0 AND state = ''`, r.MessageID, r.Job, r.ClaimedAt)
+	if err != nil {
+		return err
+	}
+	if n, err := done.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ExpiredSealedSends lists up to limit sends whose payload expired at or before now, and the ends
-// of version 2 that were kept long enough.
-func (s *Store) ExpiredSealedSends(ctx context.Context, now int64, limit int) ([]CalendarSend, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT message_id, user_id, mailbox, job, expires_at, generation, event, state, code, queued FROM calendar_sealed_sends WHERE expires_at <= ? ORDER BY expires_at LIMIT ?`, now, limit)
+// of version 2 that were kept long enough. It goes on behind after, the last one of the list before.
+func (s *Store) ExpiredSealedSends(ctx context.Context, now int64, after SealedSend, limit int) ([]CalendarSend, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT message_id, user_id, mailbox, job, expires_at, generation, event, state, code, queued FROM calendar_sealed_sends
+WHERE expires_at <= ? AND (expires_at > ? OR expires_at = ? AND message_id > ?) ORDER BY expires_at, message_id LIMIT ?`, now, after.ExpiresAt, after.ExpiresAt, after.MessageID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -138,6 +153,8 @@ type CalendarSend struct {
 	SealedSend
 	Event, State, Code string
 	Queued             bool
+	// Stuck: it was being sent for longer than sealedBusy. It is waited for and replaced no more.
+	Stuck bool
 	// ClaimedAt is the attempt's lease alone. Arrival is the row's place among those about the same
 	// event, which a takeover never changes.
 	ClaimedAt, Arrival int64
@@ -213,7 +230,7 @@ WHERE user_id = ? AND event = ? AND mailbox = ? AND state = '' AND queued = 0 AN
 // OlderCalendarSends lists the sends about r's event to the same guest that arrived before r
 // and haven't ended. wait: one of them may be stored any moment, so r has to come again.
 func (s *Store) OlderCalendarSends(ctx context.Context, r CalendarSend, now time.Time) (older []CalendarSend, wait bool, err error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT message_id, job, queued, claimed_at, busy_since FROM calendar_sealed_sends
+	rows, err := s.db.QueryContext(ctx, `SELECT message_id, job, queued, claimed_at, busy_since, code FROM calendar_sealed_sends
 WHERE user_id = ? AND event = ? AND mailbox = ? AND state = '' AND message_id <> ? AND (arrival < ? OR arrival = ? AND message_id < ?)`,
 		r.UserID, r.Event, r.Mailbox, r.MessageID, r.Arrival, r.Arrival, r.MessageID)
 	if err != nil {
@@ -221,17 +238,16 @@ WHERE user_id = ? AND event = ? AND mailbox = ? AND state = '' AND message_id <>
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var o CalendarSend
+		o := CalendarSend{SealedSend: SealedSend{UserID: r.UserID, Mailbox: r.Mailbox}, Event: r.Event}
 		var busy int64
-		if err := rows.Scan(&o.MessageID, &o.Job, &o.Queued, &o.ClaimedAt, &busy); err != nil {
+		if err := rows.Scan(&o.MessageID, &o.Job, &o.Queued, &o.ClaimedAt, &busy, &o.Code); err != nil {
 			return nil, false, err
 		}
 		if !o.Queued && now.Unix()-o.ClaimedAt < int64(sealedTakeover/time.Second) {
 			wait = true
 		}
-		if busy == 0 || now.Unix()-busy < int64(sealedBusy/time.Second) {
-			older = append(older, o)
-		}
+		o.Stuck = busy != 0 && now.Unix()-busy >= int64(sealedBusy/time.Second)
+		older = append(older, o)
 	}
 	return older, wait, rows.Err()
 }
@@ -278,11 +294,23 @@ func (s *Store) ClearSuperseded(ctx context.Context, job string) error {
 	return err
 }
 
-// EndCalendarSend writes the end of a send. Its job stays named until the outbox has let go of it.
-func (s *Store) EndCalendarSend(ctx context.Context, messageID, end, code string) error {
-	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `UPDATE calendar_sealed_sends SET state = ?, code = ?, event = '', busy_since = 0
-WHERE message_id = ? AND state = ''`, end, code, messageID)
-	return err
+// EndCalendarSend writes the end of a send and settles what it counted. Its job stays named until
+// the outbox has let go of it.
+func (s *Store) EndCalendarSend(ctx context.Context, messageID, end, code string, now time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	handedOver := end == "handed_over"
+	if err := settleCalendarCount(ctx, tx, messageID, handedOver || code == "uncertain", handedOver, now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE calendar_sealed_sends SET state = ?, code = ?, event = '', busy_since = 0
+WHERE message_id = ? AND state = ''`, end, code, messageID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // KeepCalendarEnd forgets everything but a send's end and keeps that for SealedStateKept.

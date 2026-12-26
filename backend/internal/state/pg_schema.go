@@ -117,8 +117,14 @@ ALTER TABLE calendar_sealed_sends ADD COLUMN IF NOT EXISTS queued BIGINT NOT NUL
 ALTER TABLE calendar_sealed_sends ADD COLUMN IF NOT EXISTS claimed_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE calendar_sealed_sends ADD COLUMN IF NOT EXISTS busy_since BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE calendar_sealed_sends ADD COLUMN IF NOT EXISTS arrival BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE calendar_sealed_sends ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS calendar_sealed_sends_event ON calendar_sealed_sends(user_id, event) WHERE event <> '';
 CREATE INDEX IF NOT EXISTS calendar_sealed_sends_job ON calendar_sealed_sends(job) WHERE job <> '';
+CREATE TABLE IF NOT EXISTS calendar_open_invites (event TEXT PRIMARY KEY, user_id TEXT NOT NULL, org TEXT NOT NULL, address TEXT NOT NULL, repeats BIGINT NOT NULL, ends BIGINT NOT NULL, reached BIGINT NOT NULL, changes BIGINT NOT NULL);
+CREATE INDEX IF NOT EXISTS calendar_open_invites_user ON calendar_open_invites(user_id);
+CREATE INDEX IF NOT EXISTS calendar_open_invites_ends ON calendar_open_invites(ends);
+CREATE TABLE IF NOT EXISTS calendar_invite_counts (id TEXT PRIMARY KEY, kind TEXT NOT NULL, event TEXT NOT NULL, user_id TEXT NOT NULL, org TEXT NOT NULL, address TEXT NOT NULL, at BIGINT NOT NULL);
+CREATE INDEX IF NOT EXISTS calendar_invite_counts_at ON calendar_invite_counts(at);
 CREATE TABLE IF NOT EXISTS ooo_senders (sender TEXT PRIMARY KEY, period TEXT NOT NULL, at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS security_windows (key TEXT PRIMARY KEY, hits BIGINT NOT NULL, expires_at BIGINT NOT NULL);
 CREATE INDEX IF NOT EXISTS security_windows_expiry ON security_windows(expires_at);

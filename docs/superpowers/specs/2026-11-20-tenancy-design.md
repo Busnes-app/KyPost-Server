@@ -769,6 +769,9 @@ Steps:
    - `addresses`, `address_history`, `routes_pending`: the org's rows are deleted. First, each
      address is written as an HMAC under the tombstone key into a new `address_tombstones` table,
      which the conflict check consults first (M open question 4). No plain address remains.
+     Only addresses the purged mailboxes hold now, released ones included, are treated so. One
+     that an administrator has passed to a colleague stays the colleague's when the former
+     holder is erased; only the erased mailboxes' own `address_history` rows for it go.
    - `directory`: kept, with `resource` (the SCIM body, which holds names and emails) set to NULL,
      so the revision fence still refuses a replayed event.
    - `directory_primary_emails`: the org's rows are deleted.

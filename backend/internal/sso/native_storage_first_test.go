@@ -5,11 +5,14 @@ package sso
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -34,6 +37,7 @@ type allocator struct {
 	life         *LifecycleStore
 	domains      *NativeDomainStore
 	accounts     *users.Store
+	database     string // its URL in table mode
 }
 
 func (a allocator) allocate(sub, org string) (users.User, error) {
@@ -93,7 +97,7 @@ func inBothModes(t *testing.T, test func(*testing.T, allocator)) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		test(t, allocator{config, root, NewLifecycleStore(config), provenNativeDomain(t, config), accounts})
+		test(t, allocator{config, root, NewLifecycleStore(config), provenNativeDomain(t, config), accounts, ""})
 	})
 	t.Run("tables", func(t *testing.T) { test(t, tableAllocator(t)) })
 }
@@ -105,7 +109,7 @@ func tableAllocator(t *testing.T) allocator {
 	config, root := t.TempDir(), t.TempDir()
 	t.Setenv("CONFIG_DIR", config)
 	t.Setenv("STATE_DIR", root)
-	dbbackend.FreshDatabaseForTest(t)
+	database := dbbackend.FreshDatabaseForTest(t)
 	st, err := state.New(root)
 	if err != nil {
 		t.Fatal(err)
@@ -148,7 +152,7 @@ func tableAllocator(t *testing.T) allocator {
 		}
 		t.Cleanup(release)
 	}
-	return allocator{config, root, NewLifecycleStore(config), provenNativeDomain(t, config), accounts}
+	return allocator{config, root, NewLifecycleStore(config), provenNativeDomain(t, config), accounts, database}
 }
 
 // deactivateHeld records sub as inactive without taking the directory fence: what another
@@ -176,7 +180,7 @@ func TestStorageIsBuiltBeforeTheAccountTransaction(t *testing.T) {
 			reached = true
 			a.noAccount(t, "one")
 			r := a.assignment(t, "one")
-			if r.Status != "pending" || r.Source != "" || !mailbox.HasPreparation(a.root, r.Owner.Mailbox) {
+			if r.Status != "pending" || r.Source != "" || !hasPreparation(t, a.root, r.Owner.Mailbox) {
 				t.Errorf("before the account: %+v", r)
 			}
 			if a.accountsInTables() {
@@ -207,9 +211,24 @@ func TestStorageIsBuiltBeforeTheAccountTransaction(t *testing.T) {
 
 func (a allocator) accountsInTables() bool { return users.TableMode(a.config) }
 
+// waiting counts the pending databases of account id.
+func (a allocator) waiting(t testing.TB, id string) (n int) {
+	t.Helper()
+	stores, err := dbbackend.Stores(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range stores {
+		if strings.Contains(s.Path, "users/"+id+"/") && s.Pending() {
+			n++
+		}
+	}
+	return n
+}
+
 // A server that dies between the storage and the account, or between the account and its
-// acknowledgement, leaves work another server finishes with the same ID and storage. Until
-// then nothing is admitted.
+// acknowledgement, leaves work another server finishes with the same ID. Until then nothing
+// is admitted, and in table mode no backup sees the storage. An account keeps its storage.
 func TestAnotherServerTakesOverPreparedStorage(t *testing.T) {
 	for _, step := range []string{"storage", "account"} {
 		t.Run(step, func(t *testing.T) {
@@ -229,14 +248,27 @@ func TestAnotherServerTakesOverPreparedStorage(t *testing.T) {
 				if _, err := a.life.AdmitNativeMailbox(t.Context(), a.root, nativeIssuer, r.Owner.Mailbox, r.Owner.Mailbox, a.accounts); err == nil {
 					t.Fatal("prepared storage was admitted")
 				}
-				built, err := mailbox.PrepareAccountStorageContext(t.Context(), a.root, r.Owner, r.Address, r.Limits)
-				if err != nil {
-					t.Fatal(err)
+				want := ""
+				if step == "account" {
+					u, err := a.accounts.Get(r.Owner.Mailbox)
+					if err != nil || u.NativeMailboxSource == "" {
+						t.Fatal("no account", err)
+					}
+					want = u.NativeMailboxSource
+				}
+				if a.accountsInTables() && a.waiting(t, r.Owner.Mailbox) != 2 {
+					t.Fatal("unfinished storage is open to everybody")
 				}
 				b := a.another(t)
 				u, err := b.allocate("one", "")
-				if err != nil || u.ID != r.Owner.Mailbox || u.NativeMailboxSource != built {
-					t.Fatal("storage was not taken over", u.ID, err)
+				if err != nil || u.ID != r.Owner.Mailbox || want != "" && u.NativeMailboxSource != want {
+					t.Fatal("the work was not finished", u.ID, err)
+				}
+				if done := b.assignment(t, "one"); done.Status != "applied" || done.Source != u.NativeMailboxSource {
+					t.Fatalf("acknowledged %+v", done)
+				}
+				if a.accountsInTables() && a.waiting(t, u.ID) != 0 {
+					t.Fatal("finished storage still waits")
 				}
 				if _, err := b.life.AdmitNativeMailbox(t.Context(), b.root, nativeIssuer, u.ID, u.ID, b.accounts); err != nil {
 					t.Fatal(err)
@@ -266,7 +298,7 @@ func TestRemovalBetweenStorageAndAccountWins(t *testing.T) {
 				b := a.another(t)
 				if name == "server died" {
 					// Still wanted: a repair must not take it from the next attempt.
-					if err := b.life.DiscardUnclaimedStorage(ctx, b.root, nativeIssuer, "one", b.accounts); err != nil || !mailbox.HasPreparation(b.root, b.assignment(t, "one").Owner.Mailbox) {
+					if err := b.life.DiscardUnclaimedStorage(ctx, b.root, nativeIssuer, "one", b.accounts); err != nil || !hasPreparation(t, b.root, b.assignment(t, "one").Owner.Mailbox) {
 						t.Fatal("storage of an active person was removed", err)
 					}
 					nativeDesired(t, b.life, "one", "one@example.test", 2, false)
@@ -276,13 +308,13 @@ func TestRemovalBetweenStorageAndAccountWins(t *testing.T) {
 					t.Fatal(err)
 				}
 				id := b.assignment(t, "one").Owner.Mailbox
-				if !mailbox.HasPreparation(b.root, id) {
+				if !hasPreparation(t, b.root, id) {
 					t.Fatal("the test left no storage behind")
 				}
 				if err := b.life.DiscardUnclaimedStorage(ctx, b.root, nativeIssuer, "one", b.accounts); err != nil {
 					t.Fatal(err)
 				}
-				if mailbox.HasPreparation(b.root, id) {
+				if hasPreparation(t, b.root, id) {
 					t.Fatal("the storage outlived the person")
 				}
 				nativeDesired(t, b.life, "one", "one@example.test", 3, true)
@@ -308,12 +340,236 @@ func TestDiscardKeepsStorageWithAnAccount(t *testing.T) {
 				if err := a.life.DiscardUnclaimedStorage(t.Context(), a.root, nativeIssuer, "one", a.accounts); err != nil {
 					t.Fatal(err)
 				}
-				if !mailbox.HasPreparation(a.root, a.assignment(t, "one").Owner.Mailbox) {
+				if !hasPreparation(t, a.root, a.assignment(t, "one").Owner.Mailbox) {
 					t.Fatal("an account's storage was removed")
 				}
 			})
 		})
 	}
+}
+
+// A server that stalled after its checks may only notice later that the person is back: the
+// drop itself asks for the account, and the account transaction asks for the storage.
+func TestStalledDiscardMeetsAReturn(t *testing.T) {
+	ctx := t.Context()
+	prepare := func(t *testing.T) allocator {
+		a := tableAllocator(t)
+		nativeDesired(t, a.life, "one", "one@example.test", 1, true)
+		return a
+	}
+	usable := func(t *testing.T, a allocator, u users.User) {
+		t.Helper()
+		if _, err := a.life.AdmitNativeMailbox(ctx, a.root, nativeIssuer, u.ID, u.ID, a.accounts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("account exists", func(t *testing.T) {
+		a := prepare(t)
+		at(t, "account", func() error {
+			id := a.assignment(t, "one").Owner.Mailbox
+			if err := mailbox.DiscardPreparation(ctx, a.root, id); !errors.Is(err, mailbox.ErrPreparation) || a.waiting(t, id) != 2 {
+				t.Errorf("waiting storage of an account: %v", err)
+			}
+			return nil
+		})
+		u, err := a.allocate("one", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mailbox.DiscardPreparation(ctx, a.root, u.ID); err != nil {
+			t.Fatal(err)
+		}
+		usable(t, a, u)
+	})
+	t.Run("account commits meanwhile", func(t *testing.T) {
+		a := prepare(t)
+		at(t, "storage", died)
+		if _, err := a.allocate("one", ""); !errors.Is(err, errServerDied) {
+			t.Fatal(err)
+		}
+		r := a.assignment(t, "one")
+		source, err := mailbox.PrepareAccountStorageContext(ctx, a.root, r.Owner, r.Address, r.Limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		discarded := make(chan error, 1)
+		var once sync.Once
+		_, err = a.accounts.PublishPreparedSSOUser(ctx, r.Owner.Mailbox, "one", users.RoleUser, nativeIssuer, "one", "one", "one@example.test", "", func() (string, error) {
+			if err := a.accounts.HoldPreparedStorage(a.root, r.Owner.Mailbox, source); err != nil {
+				return "", err
+			}
+			once.Do(func() {
+				go func() { discarded <- mailbox.DiscardPreparation(ctx, a.root, r.Owner.Mailbox) }()
+				a.waitForRowLock(t, "kypost_catalog.stores")
+			})
+			return source, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := <-discarded; !errors.Is(err, mailbox.ErrPreparation) || a.waiting(t, r.Owner.Mailbox) != 2 {
+			t.Fatal("the storage of a new account was dropped", err)
+		}
+		u, err := a.allocate("one", "")
+		if err != nil || u.NativeMailboxSource != source {
+			t.Fatal(err)
+		}
+		usable(t, a, u)
+	})
+	for name, change := range map[string]func(context.Context, allocator, NativeAssignment) error{
+		"storage dropped": func(ctx context.Context, a allocator, r NativeAssignment) error {
+			return mailbox.DiscardPreparation(ctx, a.root, r.Owner.Mailbox)
+		},
+		"storage replaced": func(ctx context.Context, a allocator, r NativeAssignment) error {
+			_, err := mailbox.PrepareAccountStorageContext(ctx, a.root, r.Owner, r.Address, r.Limits)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := prepare(t)
+			at(t, "storage", func() error { return change(ctx, a, a.assignment(t, "one")) })
+			if _, err := a.allocate("one", ""); !errors.Is(err, users.ErrNativeAccountConflict) {
+				t.Fatal("an account was made for other storage", err)
+			}
+			a.noAccount(t, "one")
+			u, err := a.allocate("one", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			usable(t, a, u)
+		})
+	}
+	t.Run("lost fence", func(t *testing.T) {
+		a := prepare(t)
+		at(t, "storage", died)
+		if _, err := a.allocate("one", ""); !errors.Is(err, errServerDied) {
+			t.Fatal(err)
+		}
+		id := a.assignment(t, "one").Owner.Mailbox
+		lost, cancel := context.WithCancel(ctx)
+		guard := func(context.Context, *sql.Tx) error { cancel(); return nil }
+		if err := dbbackend.Unstage(lost, guard, filepath.Join(a.root, "users", id, "state.db"), filepath.Join(a.root, "users", id, "mailbox", "mailbox.db")); err == nil || a.waiting(t, id) != 2 {
+			t.Fatal("dropped after the fence was lost", err)
+		}
+	})
+}
+
+// waitForRowLock returns once somebody waits to lock a row of table. It asks on a connection
+// of its own: the waiting transaction may hold the pool's writer lock.
+func (a allocator) waitForRowLock(t testing.TB, table string) {
+	t.Helper()
+	db, err := sql.Open("pgx", a.database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for range 100 {
+		var n int
+		if err := db.QueryRow(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE $1`, "%"+table+"%FOR UPDATE%").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Error("nobody waited for " + table)
+}
+
+// A deactivation that arrives before the acknowledgement finishes the account's storage
+// first, so the ledger, the account and the manifest agree and the mail stays reachable.
+func TestDeactivationFinishesAnUnacknowledgedAccount(t *testing.T) {
+	inBothModes(t, func(t *testing.T, a allocator) {
+		ctx := t.Context()
+		nativeDesired(t, a.life, "one", "one@example.test", 1, true)
+		at(t, "account", died)
+		if _, err := a.allocate("one", ""); !errors.Is(err, errServerDied) {
+			t.Fatal(err)
+		}
+		b := a.another(t)
+		nativeDesired(t, b.life, "one", "one@example.test", 2, false)
+		id := b.assignment(t, "one").Owner.Mailbox
+		if _, err := b.life.DisableNativeMailboxContext(ctx, b.root, nativeIssuer, "one", id, "example.test", nativeLimits, b.accounts); err != nil {
+			t.Fatal(err)
+		}
+		u, err := b.accounts.Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := b.assignment(t, "one")
+		if r.Status != "applied" || r.DesiredActive || r.Source == "" || r.Source != u.NativeMailboxSource {
+			t.Fatalf("recorded %+v for an account with source %q", r, u.NativeMailboxSource)
+		}
+		if source, err := mailbox.ValidatePreparedAccount(b.root, r.Owner, r.Address, r.Limits); err != nil || source != r.Source {
+			t.Fatal("manifest", source, err)
+		}
+		if b.accountsInTables() {
+			return // the check below reads a restored copy: files
+		}
+		all, err := b.accounts.List()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.life.ValidateNativeSnapshot(b.root, all); err != nil {
+			t.Fatal("a backup would be refused", err)
+		}
+	})
+}
+
+// Storage that cannot be looked up is unknown, not absent: the removal stops and stays due.
+func TestDiscardStopsWhenStorageIsUnreadable(t *testing.T) {
+	inBothModes(t, func(t *testing.T, a allocator) {
+		ctx := t.Context()
+		nativeDesired(t, a.life, "one", "one@example.test", 1, true)
+		at(t, "storage", died)
+		if _, err := a.allocate("one", ""); !errors.Is(err, errServerDied) {
+			t.Fatal(err)
+		}
+		nativeDesired(t, a.life, "one", "one@example.test", 2, false)
+		id := a.assignment(t, "one").Owner.Mailbox
+		if err := a.breakStorage(t, true); err != nil {
+			t.Fatal(err)
+		}
+		found, lookup := mailbox.HasPreparation(a.root, id)
+		discard := a.life.DiscardUnclaimedStorage(ctx, a.root, nativeIssuer, "one", a.accounts)
+		if err := a.breakStorage(t, false); err != nil {
+			t.Fatal(err)
+		}
+		if found || lookup == nil || discard == nil {
+			t.Fatal("an unreadable store counted as none", found, lookup, discard)
+		}
+		if !hasPreparation(t, a.root, id) {
+			t.Fatal("the storage is gone")
+		}
+		if err := a.life.DiscardUnclaimedStorage(ctx, a.root, nativeIssuer, "one", a.accounts); err != nil || hasPreparation(t, a.root, id) {
+			t.Fatal("not removed later", err)
+		}
+	})
+}
+
+// breakStorage makes the place where storage is looked up unreadable, or repairs it.
+func (a allocator) breakStorage(t testing.TB, broken bool) error {
+	t.Helper()
+	if !a.accountsInTables() {
+		dir := filepath.Join(a.root, "users")
+		if broken {
+			return errors.Join(os.Rename(dir, dir+".away"), os.WriteFile(dir, nil, 0o600))
+		}
+		return errors.Join(os.Remove(dir), os.Rename(dir+".away", dir))
+	}
+	tx, err := dbbackend.Begin(context.Background())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	rename := `ALTER TABLE kypost_catalog.stores RENAME TO stores_away`
+	if !broken {
+		rename = `ALTER TABLE kypost_catalog.stores_away RENAME TO stores`
+	}
+	if _, err := tx.Exec(rename); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // The account transaction checks again what the storage step relied on.
@@ -340,6 +596,20 @@ func TestAccountTransactionChecksTheWorldAgain(t *testing.T) {
 				}
 			},
 			want: ErrNativeRestoreHold,
+		},
+		"domain proof replaced": {
+			change: func(t *testing.T, a allocator) {
+				d, err := a.domains.Read()
+				if err != nil {
+					t.Fatal(err)
+				}
+				d.VerifiedUntil = 1
+				if err := a.domains.persist(d); err != nil {
+					t.Fatal(err)
+				}
+			},
+			undo: func(*testing.T, allocator) {}, // the next attempt proves it again
+			want: ErrNativeDomain,
 		},
 		"organisation on hold": {
 			change: func(_ *testing.T, a allocator) {
@@ -408,6 +678,19 @@ func TestOrgOnHoldDefersOnlyNewAccounts(t *testing.T) {
 			t.Fatal("existing account", err)
 		}
 		hostedDesired(t, a.life, "two", "two@example.test", "two@example.test", 1)
+		// Its waiting people ask on every pass: no DNS and no instance-wide fence for them.
+		d, err := a.domains.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.VerifiedUntil = 1
+		if err := a.domains.persist(d); err != nil {
+			t.Fatal(err)
+		}
+		a.domains.SetLookupForTest(func(context.Context, string) ([]string, error) {
+			t.Error("asked DNS for an organisation on hold")
+			return nil, context.DeadlineExceeded
+		})
 		if _, err := a.allocate("two", org); !errors.Is(err, ErrOrgOnHold) {
 			t.Fatal(err)
 		}
@@ -530,4 +813,14 @@ func TestSweepRemovesOnlyAbandonedStages(t *testing.T) {
 			t.Fatal("the sweep touched a live mailbox", err)
 		}
 	})
+}
+
+// hasPreparation is mailbox.HasPreparation for tests in which it must be readable.
+func hasPreparation(t testing.TB, root, id string) bool {
+	t.Helper()
+	found, err := mailbox.HasPreparation(root, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return found
 }

@@ -401,7 +401,8 @@ upgrade/rollback matrix. Take a backup before upgrading — see
 With PostgreSQL replicas ([Replicas on one host](RUNNING.md#replicas-on-one-host)) use
 `docker compose pull && docker compose stop kypost-server && docker compose up -d --wait`
 instead of `update-host.sh`, which refuses replicas: mixed versions are not supported, so an
-upgrade is a short full outage.
+upgrade is a short full outage. All servers stop before the first new one starts; an older
+one beside a newer one can leave a new person's mailbox unusable.
 
 On PostgreSQL each account has its own tables. A release that changes them changes every
 account's once, one after the other, after the first start: about a minute for 300 people,

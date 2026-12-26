@@ -52,6 +52,7 @@ var tableClass = map[string]map[string]string{
 		"processed":   derived, "decisions": derived, "notifications": derived, "native_devices": derived,
 		"pull_notifications": derived, "deferrals": derived, "sorter_predictions": derived,
 		"sorter_corrections": derived, "snoozes": derived, "ooo_messages": derived, "ooo_senders": derived, "calendar_sealed_sends": derived,
+		"calendar_open_invites": derived, "calendar_invite_counts": derived,
 		// The replica tables (#677).
 		"sessions": derived, "session_revocations": derived, "auth_challenges": derived, "import_jobs": derived,
 		"security_windows": platform, "spent_challenges": platform, "replay_ids": platform, "replica_instances": platform,
