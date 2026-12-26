@@ -503,18 +503,33 @@ func CreateSchemaTx(ctx context.Context, tx *sql.Tx, schema, rel, kind, ddl stri
 // Exists reports whether the catalog holds the database for path: the Postgres answer to
 // "does the file exist".
 func Exists(path string) (bool, error) {
+	kind, err := catalogKind(path)
+	return kind != "", err
+}
+
+// Settled is Exists without a pending database, which nobody can have opened or used yet.
+func Settled(path string) (bool, error) {
+	kind, err := catalogKind(path)
+	return kind != "" && !strings.HasPrefix(kind, pendingPrefix), err
+}
+
+// catalogKind is the catalog's kind of the database for path, "" when it has none.
+func catalogKind(path string) (string, error) {
 	ctx := context.Background()
 	cat, err := root(ctx)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	schema, rel, err := SchemaName(path)
 	if err != nil {
-		return false, err
+		return "", err
 	}
-	var n int
-	err = cat.QueryRowContext(ctx, `SELECT count(*) FROM kypost_catalog.stores WHERE path=? AND schema=?`, rel, schema).Scan(&n)
-	return n > 0, err
+	var kind string
+	err = cat.QueryRowContext(ctx, `SELECT kind FROM kypost_catalog.stores WHERE path=? AND schema=?`, rel, schema).Scan(&kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return kind, err
 }
 
 // Remove drops the schemas of every database at or under path and their catalog rows, in
@@ -534,7 +549,8 @@ func Remove(ctx context.Context, path string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, `SELECT schema FROM kypost_catalog.stores WHERE left(path, length(?))=? AND kind<>?`, prefix, prefix, purgedKind)
+	// The rows first and in path order, then the schemas, as Stage and Unstage lock them.
+	rows, err := tx.QueryContext(ctx, `SELECT schema FROM kypost_catalog.stores WHERE left(path, length(?))=? AND kind<>? ORDER BY path FOR UPDATE`, prefix, prefix, purgedKind)
 	if err != nil {
 		return err
 	}

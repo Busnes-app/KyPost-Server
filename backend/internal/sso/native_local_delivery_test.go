@@ -266,6 +266,21 @@ func TestNativeLocalDeliveryWaitsForANewMailbox(t *testing.T) {
 			if err := send(); !errors.As(err, &te) || te.Code != 451 {
 				t.Fatalf("got %v, want 451", err)
 			}
+			if step == "account" { // somebody deactivated meanwhile gets no mail, now or later
+				u, err := fx.sender.Accounts.GetBySSOSubIssuer(nativeIssuer, "carol")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := fx.sender.Accounts.Deactivate(u.ID); err != nil {
+					t.Fatal(err)
+				}
+				if err := send(); !errors.As(err, &te) || te.Code != 550 {
+					t.Fatalf("deactivated: got %v, want 550", err)
+				}
+				if _, err := fx.sender.Accounts.Reactivate(u.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := allocate(); err != nil {
 				t.Fatal(err)
 			}

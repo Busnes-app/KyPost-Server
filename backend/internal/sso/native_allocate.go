@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
@@ -196,6 +197,16 @@ func (s *LifecycleStore) AllocateNativeAccount(ctx context.Context, stateRoot, i
 // allocationStep lets a test act, or end the attempt, once the storage or the account is
 // committed.
 var allocationStep = func(string) error { return nil }
+
+// SetAllocationStepForTest puts step there for another package's test; restore takes it away.
+func SetAllocationStepForTest(step func(string) error) (restore func()) {
+	if !testing.Testing() {
+		panic("allocation step override outside tests")
+	}
+	prior := allocationStep
+	allocationStep = step
+	return func() { allocationStep = prior }
+}
 
 // ErrOrgOnHold defers a new account: its organisation is suspended or being deleted.
 // Nothing about the person is wrong, so the attempt is simply repeated later.

@@ -315,8 +315,19 @@ under the directory fence:
    with the source.
 
 Until step 3 nothing is admitted: mail for the address, from outside or from a
-colleague, is refused for now and the sender tries again. An ordinary lazy state
-opener cannot win first, because the storage exists before the account does.
+colleague, is refused for now and the sender tries again (for good if the person
+was deactivated meanwhile). An ordinary lazy state opener cannot win first, because
+the storage exists before the account does.
+
+What the directory says about such a person is applied at once: the account, its
+credentials and its sign-ins change, and nothing has to be revoked in storage that
+was never open (`withUserStoreForRevocation`: the ledger row names the same owner
+and no source yet; a source is never cleared once set). An erasure and the search
+for phones pass over storage that is still pending (`dbbackend.Settled`).
+
+In table mode with more than one server, stop all of them before the first one with
+these three commits starts. An older server repairs such an account by building its
+storage anew, and the account then no longer matches it.
 
 An attempt that ends between the steps loses nothing. The next one, on any server,
 keeps the reserved ID. Before the account exists it may build the storage anew:
