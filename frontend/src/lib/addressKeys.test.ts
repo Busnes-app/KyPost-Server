@@ -5,7 +5,7 @@ import type { EngineKey } from "./pgpEngine";
 import { pgpEngine, NoMessageKeyError } from "./pgpEngine";
 import { addAddressSecret, addPQCertificate, parseKeyring } from "./pgpKeyring";
 
-const api = vi.hoisted(() => ({ list: [] as unknown[], error: null as Error | null, calls: 0, during: null as null | (() => void) }));
+const api = vi.hoisted(() => ({ list: [] as unknown[], error: null as Error | null, body: null as unknown, calls: 0, during: null as null | (() => void) }));
 vi.mock("../api/client", async (original) => ({
   ...(await original<object>()),
   getJSON: vi.fn(async (path: string) => {
@@ -13,14 +13,14 @@ vi.mock("../api/client", async (original) => ({
     api.calls++;
     api.during?.();
     if (api.error) throw api.error;
-    return { addressSecret: "", records: api.list };
+    return api.body ?? { addressSecret: "", records: api.list };
   }),
 }));
 const hosted = vi.hoisted(() => ({ session: undefined as undefined | { scope: object; load: () => Promise<unknown>; keys?: () => Promise<unknown[]> } }));
 vi.mock("./contactBook", () => ({ hostedSession: () => hosted.session }));
 vi.mock("../api/pgp", () => ({ getPGPBootstrap: vi.fn() }));
 
-import { dropAddressKeys, HIDDEN_LIMIT, MoreAddressKeysError } from "./addressKeys";
+import { dropAddressKeys, HIDDEN_LIMIT, MAX_RECORDS, MoreAddressKeysError } from "./addressKeys";
 import { lock, unlockWithArmoredKey } from "./keyVault";
 import { decryptForList, decryptMessage, generateIdentity, openSealedToSelf } from "./pgpClient";
 
@@ -48,7 +48,7 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   vi.useRealTimers();
-  Object.assign(api, { list: [], error: null, calls: 0, during: null });
+  Object.assign(api, { list: [], error: null, body: null, calls: 0, during: null });
   kept.clear();
   vi.stubGlobal("localStorage", { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v), removeItem: (k: string) => void kept.delete(k) });
   const kek = await crypto.subtle.importKey("raw", crypto.getRandomValues(new Uint8Array(32)), "HKDF", false, ["deriveBits", "deriveKey"]);
@@ -188,12 +188,76 @@ it("uses no key when the secret is missing or gives another key than the record 
   expect((await open(await hide(await mail(b.keys[4])), ["brave.lynx@example.test"])).body).toContain("Hello");
 });
 
+it("asks the server again when no kept record is right", async () => {
+  const a = await make("quiet.fox@example.test");
+  api.list = [{ ...a.record, address: "brave.lynx@example.test" }];
+  const message = await mail(a.keys[4]);
+  await expect(open(message)).rejects.toThrow(/doesn't match/);
+  reload();
+  api.list = [a.record];
+  expect((await open(message)).body).toContain("Hello");
+  expect(api.calls).toBe(2);
+  // The wrong one is still kept, and the right one now opens the message without the server.
+  reload();
+  api.error = new Error("offline");
+  expect((await open(message)).body).toContain("Hello");
+  expect(api.calls).toBe(2);
+});
+
+it("checks a record also when its key was calculated before", async () => {
+  const a = await make("quiet.fox@example.test"), b = await make("brave.lynx@example.test");
+  api.list = [a.record];
+  await open(await mail(a.keys[4]));
+  // Claims b's subkey for a's key, and a's key for a secret that is not here.
+  const v4 = a.record.v4 as object, subkey = (b.record.v4 as { subkey: string }).subkey;
+  for (const [change, why] of [[{ v4: { ...v4, subkey } }, /doesn't match/], [{ v4: { ...v4, subkey }, secret: "0".repeat(64) }, /is not among this account's keys/]] as const) {
+    dropAddressKeys();
+    api.list = [a.record];
+    await open(await mail(a.keys[4]));
+    vi.useFakeTimers({ now: Date.now() + 61_000, toFake: ["Date"] });
+    api.list = [{ ...a.record, ...change }];
+    await expect(open(await mail(b.keys[4]))).rejects.toThrow(why);
+    vi.useRealTimers();
+  }
+});
+
+it("calculates only so many named keys at once, and goes on from there", async () => {
+  const a = await make("quiet.fox@example.test");
+  // The right record is the oldest, so it comes last.
+  api.list = [a.record, ...Array.from({ length: HIDDEN_LIMIT + 3 }, (_, i) => ({ ...a.record, address: `box.${i}@example.test` }))];
+  const calculate = vi.spyOn(await pgpEngine(), "addressKey");
+  const message = await mail(a.keys[4]);
+  const stopped = await open(message).then(() => null, (e: unknown) => e);
+  expect(stopped).toBeInstanceOf(MoreAddressKeysError);
+  expect((stopped as MoreAddressKeysError).next).toBe(0);
+  expect(calculate).toHaveBeenCalledTimes(HIDDEN_LIMIT);
+  expect((await open(message)).body).toContain("Hello");
+  expect(calculate).toHaveBeenCalledTimes(HIDDEN_LIMIT + 4);
+  calculate.mockRestore();
+});
+
+it("keeps a limited list, the server's answer first", async () => {
+  const a = await make("quiet.fox@example.test"), b = await make("brave.lynx@example.test");
+  api.list = [b.record];
+  await open(await mail(b.keys[4]));
+  reload();
+  const print = (i: number) => i.toString(16).padStart(40, "0");
+  api.list = [a.record, ...Array.from({ length: MAX_RECORDS - 1 }, (_, i) => ({ ...a.record, address: `box.${i}@example.test`, v4: { fingerprint: print(i), subkey: print(i) } }))];
+  expect((await open(await mail(a.keys[4]))).body).toContain("Hello");
+  await expect(open(await mail(b.keys[4]))).rejects.toThrow(NoMessageKeyError);
+}, 60_000);
+
 it("asks for a newer app only when a newer record can be the reason", async () => {
   const a = await make("quiet.fox@example.test"), b = await make("brave.lynx@example.test");
   api.list = [a.record, { ...b.record, version: "v2" }, { version: "v1", address: "broken@example.test" }, null];
   // Never read as if it were a v1 record.
   await expect(open(await mail(b.keys[4]), ["Brave.Lynx@example.test"])).rejects.toThrow(/newer version of this app/);
-  await expect(open(await mail(b.keys[4]), ["someone@example.test"])).rejects.toThrow(NoMessageKeyError);
+  // As a blind copy it is written to someone else, but it names the key.
+  for (const version of [4, 6] as const) {
+    await expect(open(await mail(b.keys[version]), ["someone@example.test"])).rejects.toThrow(/newer version of this app/);
+  }
+  const c = await make("someone@example.test");
+  await expect(open(await mail(c.keys[4]), ["someone@example.test"])).rejects.toThrow(NoMessageKeyError);
   await expect(open(await hide(await mail(b.keys[4])))).rejects.toThrow(/newer version of this app/);
 });
 
@@ -206,6 +270,12 @@ it("says so when the list could not be loaded, and treats an older server as one
   api.error = null;
   api.list = [a.record];
   expect((await open(message)).body).toContain("Hello");
+  // Neither is an answer without a list "no such keys".
+  for (const body of [{}, { records: null }, "x"]) {
+    dropAddressKeys();
+    api.body = body;
+    await expect(open(message)).rejects.toThrow(/could not be loaded/);
+  }
   dropAddressKeys();
   api.error = new HttpError("not found", 404, null);
   await expect(open(message)).rejects.toThrow(NoMessageKeyError);

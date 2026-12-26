@@ -74,8 +74,9 @@ describe("mail that hides whose key it needs", () => {
   beforeEach(() => vi.clearAllMocks());
 
   // Also beside the primary mailbox, where "no access" would be a wrong answer too early.
-  it.each(["", team])("offers to try more addresses, and goes on where it stopped (%s)", async (selected) => {
-    await open(selected, new MoreAddressKeysError(20));
+  // 0: the first keys it names were wrong, and the next try goes on with others.
+  it.each([["", 20], [team, 20], ["", 0]] as const)("offers to try more addresses, and goes on where it stopped (%s, %i)", async (selected, next) => {
+    await open(selected, new MoreAddressKeysError(next));
     await screen.findByText(MORE_KEYS);
     expect(screen.queryByText("PGP: could not decrypt")).toBeNull();
     expect(screen.queryByText(NO_ACCESS)).toBeNull();
@@ -83,7 +84,7 @@ describe("mail that hides whose key it needs", () => {
     decryptMessage.mockResolvedValue({ body: "The text", bodyMode: "plain", signed: false, verified: false, signerFingerprint: "", attachments: [], attachmentsOmitted: 0, protectedHeaders: {} });
     await userEvent.click(screen.getByRole("button", { name: "Try more addresses" }));
     await screen.findByText("The text");
-    expect(decryptMessage.mock.lastCall?.[3]).toEqual({ addresses: ["quiet.fox@example.com", "c@example.com"], from: 20 });
+    expect(decryptMessage.mock.lastCall?.[3]).toEqual({ addresses: ["quiet.fox@example.com", "c@example.com"], from: next });
     expect(screen.queryByRole("button", { name: "Try more addresses" })).toBeNull();
   });
 });

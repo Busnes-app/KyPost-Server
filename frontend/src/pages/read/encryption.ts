@@ -20,7 +20,7 @@ import type { DecryptedView, InboxEmail } from "./types";
 export type EncryptionState = "none" | "encrypted" | "locked" | "failed" | "closed" | "searching";
 
 export const NO_ACCESS = "Encrypted for people who no longer have access to this mailbox";
-export const MORE_KEYS = "This message doesn't say which of your addresses it was sent to. The most likely ones did not open it.";
+export const MORE_KEYS = "The most likely keys of your addresses did not open this message. There are more to try.";
 
 /**
  * Derives the column state from the message and any locally-decrypted view of
@@ -53,7 +53,7 @@ export function encryptionState(
   if (local?.noAccess) {
     return "closed";
   }
-  if (local?.moreKeysFrom) {
+  if (local?.moreKeysFrom !== undefined) {
     return "searching";
   }
   if (local || email.body) {

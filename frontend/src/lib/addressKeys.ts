@@ -14,20 +14,25 @@ import type { ParsedKeyring } from "./pgpKeyring";
 type KeyPair = { fingerprint: string; subkey: string };
 /** `secret` is the fingerprint of the ring member the keys come from. A record never changes. */
 type Record1 = { version: "v1"; address: string; secret: string; v4: KeyPair; v6: KeyPair };
-/** Made by a newer version: known only by its address. Never read as if it were a v1 record. */
-type NewerRecord = { version: string; address: string; newer: true };
+/**
+ * Made by a newer version, and never read as if it were a v1 record. Its address and the subkeys,
+ * if they are where v1 has them, only serve to say that a message needs a newer app.
+ */
+type NewerRecord = { version: string; address: string; newer: true; subkeys: { 4?: string; 6?: string } };
 type AddressRecord = Record1 | NewerRecord;
 
-/** How many records one opening tries when the message doesn't say whose key it needs. */
+/** How many records one opening tries when the message doesn't say whose key it needs, and how many keys it calculates when it does. */
 export const HIDDEN_LIMIT = 20;
+/** How many records are kept. The server's answer comes before what only this browser has. */
+export const MAX_RECORDS = 10_000;
 const KEPT = "kypost.address-keys";
 const PURPOSE = "address-keys/1";
 const FRESH_MS = 60_000;
 
-/** The message hides its key, and there are more addresses to try, from `next` on. */
+/** There are more addresses to try. The next try starts from `next`, and goes on with what this one calculated. */
 export class MoreAddressKeysError extends NoMessageKeyError {
   constructor(readonly next: number) {
-    super("This message doesn't say which key it needs. The most likely ones did not fit.");
+    super("The most likely keys did not fit this message. There are more to try.");
     this.name = "MoreAddressKeysError";
   }
 }
@@ -35,7 +40,10 @@ export class MoreAddressKeysError extends NoMessageKeyError {
 let records: AddressRecord[] = [];
 let readKept = false;
 let loadedAt = 0;
-const calculated = new Map<string, string>();
+/** By secret, address and version. Null: it could not be calculated. */
+type Calculated = { fingerprint: string; subkey: string; armoredPrivateKey: string } | null;
+const calculated = new Map<string, Calculated>();
+const calculation = (record: Record1, version: 4 | 6) => JSON.stringify([record.secret, record.address, version]);
 
 function forget() {
   records = [];
@@ -61,23 +69,27 @@ function readRecord(value: unknown): AddressRecord | undefined {
   const r = value as { version?: unknown; address?: unknown; secret?: unknown; v4?: Partial<KeyPair>; v6?: Partial<KeyPair> } | null;
   if (typeof r?.version !== "string" || typeof r.address !== "string") return undefined;
   const address = r.address.trim().toLowerCase();
-  if (r.version !== "v1") return { version: r.version, address, newer: true };
-  const secret = hex(r.secret, 64), f4 = hex(r.v4?.fingerprint, 40), s4 = hex(r.v4?.subkey, 40), f6 = hex(r.v6?.fingerprint, 64), s6 = hex(r.v6?.subkey, 64);
+  if (address.length > 254 || r.version.length > 32) return undefined;
+  const s4 = hex(r.v4?.subkey, 40), s6 = hex(r.v6?.subkey, 64);
+  if (r.version !== "v1") return { version: r.version, address, newer: true, subkeys: { 4: s4, 6: s6 } };
+  const secret = hex(r.secret, 64), f4 = hex(r.v4?.fingerprint, 40), f6 = hex(r.v6?.fingerprint, 64);
   if (!secret || !f4 || !s4 || !f6 || !s6) return undefined;
   return { version: "v1", address, secret, v4: { fingerprint: f4, subkey: s4 }, v6: { fingerprint: f6, subkey: s6 } };
 }
 
-/** Adds what is new and takes nothing away. True: something was added. */
+/** Adds what is new and takes nothing away while there is room. True: something was added. */
 function merge(list: unknown): boolean {
   const known = new Set(records.map((r) => JSON.stringify(r)));
-  const before = records.length;
+  const answered = new Map<string, AddressRecord>();
   for (const value of Array.isArray(list) ? list : []) {
     const record = readRecord(value);
-    if (!record || known.has(JSON.stringify(record))) continue;
-    known.add(JSON.stringify(record));
-    records.push(record);
+    if (record) answered.set(JSON.stringify(record), record);
   }
-  return records.length > before;
+  const added = [...answered].filter(([key]) => !known.has(key)).map(([, record]) => record);
+  if (added.length === 0) return false;
+  records = records.length + added.length <= MAX_RECORDS ? [...records, ...added]
+    : [...records.filter((r) => !answered.has(JSON.stringify(r))), ...answered.values()].slice(-MAX_RECORDS);
+  return true;
 }
 
 const context = (scope: { orgId: string; userId: string }, kek: CachedKek) =>
@@ -120,7 +132,8 @@ async function refresh(stillOpen: () => void): Promise<boolean> {
   if (loadedAt && Date.now() - loadedAt < FRESH_MS) return true;
   let list: unknown;
   try {
-    list = (await getJSON<{ records?: unknown }>("/api/addresses/keys")).records;
+    list = (await getJSON<{ records?: unknown } | null>("/api/addresses/keys"))?.records;
+    if (!Array.isArray(list)) return false;
   } catch (e) {
     // A server without this route has no such keys.
     if (!(e instanceof HttpError && e.status === 404)) return false;
@@ -136,19 +149,23 @@ const names = (key: MessageKey, version: 4 | 6, fingerprint: string) =>
   key.fingerprint ? key.fingerprint === fingerprint
     : key.keyID !== "" && key.keyID === (version === 4 ? fingerprint.slice(-16) : fingerprint.slice(0, 16));
 
-/** Calculates one key, or says why it can't be used. */
+/** Calculates one key, or says why it can't be used. What it says is checked against the record every time. */
 async function calculate(ring: ParsedKeyring, record: Record1, version: 4 | 6, stillOpen: () => void): Promise<string> {
   const expected = version === 4 ? record.v4 : record.v6;
-  const known = calculated.get(expected.fingerprint);
-  if (known) return known;
   const members = ring.addressSecrets.filter((key) => key.info.fingerprint === record.secret);
   if (members.length !== 1) throw new Error(`The key for ${record.address} is not among this account's keys.`);
-  const key = await (await pgpEngine()).addressKey({ secret: members[0].armored, address: record.address, version });
-  stillOpen();
+  const id = calculation(record, version);
+  let key = calculated.get(id);
+  if (key === undefined) {
+    const engine = await pgpEngine();
+    key = await engine.addressKey({ secret: members[0].armored, address: record.address, version }).catch(() => null);
+    stillOpen();
+    calculated.set(id, key);
+  }
+  if (!key) throw new Error(`The key for ${record.address} could not be calculated.`);
   if (key.fingerprint !== expected.fingerprint || key.subkey !== expected.subkey) {
     throw new Error(`The key for ${record.address} doesn't match the one in the account's list. It was not used.`);
   }
-  calculated.set(expected.fingerprint, key.armoredPrivateKey);
   return key.armoredPrivateKey;
 }
 
@@ -186,34 +203,50 @@ export async function openWithAddressKeys<T>(ring: ParsedKeyring, armoredMessage
       throw e;
     }
   };
-  const usable = () => records.filter((r): r is Record1 => !("newer" in r));
-  const named = () => usable().flatMap((record) => ([4, 6] as const)
-    .filter((version) => wanted.some((key) => names(key, version, version === 4 ? record.v4.subkey : record.v6.subkey)))
-    .map((version) => ({ record, version })));
+  const usable = () => records.filter((r): r is Record1 => !("newer" in r)).reverse();
+  const isNamed = (version: 4 | 6, subkey?: string) => !!subkey && wanted.some((key) => names(key, version, subkey));
 
-  // Named: a kept record is enough, so old mail opens without the server.
-  let found = named();
-  let answered = true;
-  if (found.length === 0) {
-    answered = await refresh(stillOpen);
-    found = named();
-  }
-  const opened = await tryKeys(found);
+  // Named: one key at a time, so the right one ends the search. Only a wrong list has many that fail.
+  const tried = new Set<string>();
+  let left = HIDDEN_LIMIT, more = false;
+  const tryNamed = async (): Promise<{ value: T } | undefined> => {
+    for (const record of usable()) {
+      for (const version of [4, 6] as const) {
+        const { fingerprint, subkey } = version === 4 ? record.v4 : record.v6;
+        const id = calculation(record, version);
+        if (!isNamed(version, subkey) || tried.has(id + fingerprint)) continue;
+        if (!calculated.has(id) && left-- <= 0) {
+          more = true;
+          return undefined;
+        }
+        tried.add(id + fingerprint);
+        const opened = await tryKeys([{ record, version }]);
+        if (opened) return opened;
+      }
+    }
+  };
+  // A kept record is enough, so old mail opens without the server. When none is right, the server
+  // may have a better one.
+  let opened = await tryNamed();
   if (opened) return opened.value;
+  const answered = await refresh(stillOpen);
+  opened = await tryNamed();
+  if (opened) return opened.value;
+  const from = search?.from ?? 0;
+  if (more) throw search ? new MoreAddressKeysError(from) : none;
 
   const versions = ([4, 6] as const).filter((version) => wanted.some((key) => !key.keyID && !key.fingerprint && key.algorithm === (version === 4 ? 18 : 35)));
   const written = new Set((search?.addresses ?? []).map((a) => a.trim().toLowerCase()));
   if (search && versions.length > 0) {
-    const newest = usable().reverse();
+    const newest = usable();
     const order = [...newest.filter((r) => written.has(r.address)), ...newest.filter((r) => !written.has(r.address))];
-    const from = search.from ?? 0;
     const hidden = await tryKeys(order.slice(from, from + HIDDEN_LIMIT).flatMap((record) => versions.map((version) => ({ record, version }))));
     if (hidden) return hidden.value;
     if (order.length > from + HIDDEN_LIMIT) throw new MoreAddressKeysError(from + HIDDEN_LIMIT);
   }
-  if (problem) throw problem;
   if (!answered) throw new Error("The list of your private addresses could not be loaded, so this message may need a key that is not known here. Check your connection, then open it again.");
-  if (records.some((r) => "newer" in r && (written.has(r.address) || (search && versions.length > 0)))) {
+  if (problem) throw problem;
+  if (records.some((r) => "newer" in r && (written.has(r.address) || isNamed(4, r.subkeys[4]) || isNamed(6, r.subkeys[6]) || (search && versions.length > 0)))) {
     throw new Error("This message may need a key from a newer version of this app. Update the app, then open it again.");
   }
   throw none;

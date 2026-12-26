@@ -2412,14 +2412,14 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                       <MessageProtectionDetails key={selected.messageId} protection={local?.protection} headers={copies} />
                     ) : null}
                     {selected.pgpEncrypted && (!explained || decryptFailed) ? (
-                      <span className="ky-status" data-ky-status={decryptingNow || local?.noAccess || local?.moreKeysFrom ? undefined : decryptFailed ? "danger" : "success"}>
+                      <span className="ky-status" data-ky-status={decryptingNow || local?.noAccess || local?.moreKeysFrom !== undefined ? undefined : decryptFailed ? "danger" : "success"}>
                         {decryptingNow
                           ? "PGP: decrypting…"
                           : decryptFailed
                             ? "PGP: could not decrypt"
                             : local?.noAccess
                             ? NO_ACCESS
-                            : local?.moreKeysFrom
+                            : local?.moreKeysFrom !== undefined
                             ? MORE_KEYS
                             : "PGP: encrypted"}
                       </span>
@@ -2431,13 +2431,13 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                       nothing. A signed-only message has no such gate — its
                       content was readable all along.
                     */}
-                    {selected.pgpEncrypted && (decryptFailed || decryptingNow || local?.noAccess || local?.moreKeysFrom) ? null : (
+                    {selected.pgpEncrypted && (decryptFailed || decryptingNow || local?.noAccess || local?.moreKeysFrom !== undefined) ? null : (
                       <SignatureBadge email={selected} local={local} checking={verifyingNow} />
                     )}
                     {local?.error ? (
                       <span className="contacts-muted" style={{ marginLeft: 6 }}>{local.error}</span>
                     ) : null}
-                    {local?.moreKeysFrom && !decryptingNow ? (
+                    {local?.moreKeysFrom !== undefined && !decryptingNow ? (
                       <button type="button" className="contacts-action" style={{ marginLeft: 6 }}
                         onClick={() => {
                           const key = decryptedKey(selected.messageId);
