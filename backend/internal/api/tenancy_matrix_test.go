@@ -125,9 +125,9 @@ var crossOrgNotBound = map[string]string{
 	"PUT /api/pgp/identity/envelope/{slot}":              "slot is a fixed slot name in the caller's own key envelope, not an object ID",
 	"GET /api/pgp/identity/envelope/{slot}":              "slot is a fixed slot name in the caller's own key envelope, not an object ID",
 	"DELETE /api/pgp/identity/envelope/{slot}":           "slot is a fixed slot name in the caller's own key envelope, not an object ID",
-	"GET /pickup/{id}":                                   "a signed public pickup link anyone holding it may open, by design; no session and no org (PR 5 answers a suspended owner's link as expired)",
-	"POST /pickup/{id}/open":                             "a signed public pickup link anyone holding it may open, by design; no session and no org (PR 5 answers a suspended owner's link as expired)",
-	"POST /pickup/{id}/blob":                             "a signed public pickup link anyone holding it may open, by design; no session and no org (PR 5 answers a suspended owner's link as expired)",
+	"GET /pickup/{id}":                                   "a signed public pickup link anyone holding it may open, by design; no session and no org (it waits, unused, while its owner's organisation is on hold: TestLinksOfAnOrgOnHold)",
+	"POST /pickup/{id}/open":                             "a signed public pickup link anyone holding it may open, by design; no session and no org (it waits, unused, while its owner's organisation is on hold: TestLinksOfAnOrgOnHold)",
+	"POST /pickup/{id}/blob":                             "a signed public pickup link anyone holding it may open, by design; no session and no org (it waits, unused, while its owner's organisation is on hold: TestLinksOfAnOrgOnHold)",
 }
 
 // orgMember is one fixture account.
@@ -354,7 +354,7 @@ func seedMasked(fx *orgFixture, m orgMember) string {
 
 func seedStepUp(fx *orgFixture, m orgMember) string {
 	id := newID(fx)
-	if err := fx.srv.putStepUp(id, ssoStepUp{Session: sessionHash("session-token-" + m.ID), Action: "seed", Created: time.Now(), Expires: time.Now().Add(5 * time.Minute)}); err != nil {
+	if err := fx.srv.putStepUp(id, ssoStepUp{Session: sessionHash("session-token-" + m.ID), Action: "seed", Created: time.Now(), Expires: time.Now().Add(5 * time.Minute), Proof: testProof(fx.srv, m.ID)}); err != nil {
 		fx.t.Fatal(err)
 	}
 	return id

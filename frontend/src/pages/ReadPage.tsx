@@ -17,6 +17,7 @@ import { openNewMeeting } from "../lib/meetingLink";
 import { ChatButton } from "../components/ChatButton";
 import { isFlaggedPhishing } from "../lib/phishing";
 import { decryptMessage, verifySignedMessage } from "../lib/pgpClient";
+import { NoMessageKeyError } from "../lib/pgpEngine";
 import { getPGPMessagePayload } from "../api/pgp";
 import { listContacts } from "../api/contacts";
 import { privateContacts } from "../lib/contactBook";
@@ -26,7 +27,7 @@ import { PgpUnlockDialog } from "../components/PgpUnlockDialog";
 import { apiURL, downloadFile, getBytes, getJSON, mailboxHeaders, postJSON, selectedMailboxId, toErrorMessage } from "../api/client";
 import { usePagination } from "../hooks/usePagination";
 import { mailboxName, useMailboxes } from "../app/mailboxes";
-import { standardMailboxKind } from "../app/mailboxKind";
+import { standardMailboxKind, standardMailboxPath } from "../app/mailboxKind";
 import type { DraftComposePayload } from "../app/types";
 import { PageTabs } from "../components/PageTabs";
 import { ArchiveIcon, ArrowLeftIcon, CheckIcon, ClockIcon, FlagIcon, CloseIcon, ImageIcon, PaperclipIcon, PlusIcon, PrintIcon, RefreshIcon, SearchIcon, TrashIcon, WarningIcon } from "./read/icons";
@@ -64,6 +65,7 @@ import {
   READING_PANE_QUERY
 } from "./read/types";
 import type { InboxDeltaResponse } from "./read/inboxDelta";
+import { NO_ACCESS } from "./read/encryption";
 import { SaveToDrive } from "./read/SaveToDrive";
 import { OfficeActions } from "./read/OfficeActions";
 import { loadDriveStatus, officeViewable, type DriveStatus } from "../api/kydrive";
@@ -179,7 +181,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   const [spamTarget, setSpamTarget] = useState<InboxEmail | null>(null);
   const reportActor = auth.userId;
   const canCreateReport = !box || Boolean(boxName && (boxName.kind !== "shared" || boxName.canReport));
-  const inJunk = standardMailboxKind(folders.find((f) => f.path === mailbox) ?? { path: mailbox, deletable: false }) === "junk";
+  const folderKind = standardMailboxKind(folders.find((f) => f.path === mailbox) ?? { path: mailbox, deletable: false });
+  const inJunk = folderKind === "junk";
   const [selected, setSelected] = useState<InboxEmail | null>(null);
   // Locally decrypted bodies for client-protected accounts, keyed by message
   // id. The server hands over ciphertext only (see /api/mail/pgp-payload);
@@ -235,6 +238,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   const [sortKey, setSortKey] = useState<SortKey>("time");
   const [sortDirection, setSortDirection] = useState<SortDirection>("desc");
   const [lastLoadedAt, setLastLoadedAt] = useState<Date | null>(null);
+  // The folder the listed mail was loaded from; null before the first load.
+  const [loadedFolder, setLoadedFolder] = useState<string | null>(null);
   // Re-renders every 30s so relative times (row times, the refresh tooltip) stay current.
   const [, setClockTick] = useState(0);
   const [swipeRows, setSwipeRows] = useState<Record<string, SwipeRowState>>({});
@@ -255,7 +260,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   // By the folder's \Drafts role, else its name: "Brouillons" is Drafts and
   // "Old drafts correspondence" is not.
   const isDraftMailbox =
-    mailbox !== "" && standardMailboxKind(folders.find((f) => f.path === mailbox) ?? { path: mailbox, deletable: false }) === "drafts";
+    mailbox !== "" && folderKind === "drafts";
   // The server's fixed snooze folder (adapters/imap/snooze.go).
   const isSnoozedMailbox = mailbox === "Snoozed";
   const [snoozeTarget, setSnoozeTarget] = useState<{ ids: string[]; fromReader: boolean } | null>(null);
@@ -348,7 +353,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
             attachments: result.attachments,
             attachmentsOmitted: result.attachmentsOmitted,
             subject: result.protectedHeaders.subject,
-            protection: result.protection
+            protection: result.protection,
+            protectedHeaders: result.protectedHeaders
           }
         }));
       } catch (e) {
@@ -360,7 +366,10 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
             signed: false,
             verified: false,
             signerFingerprint: "",
-            error: toErrorMessage(e, "could not decrypt this message"),
+            // A mailbox beside the primary can have had another owner before.
+            ...(boxName && boxName.kind !== "primary" && e instanceof NoMessageKeyError
+              ? { error: "", noAccess: true }
+              : { error: toErrorMessage(e, "could not decrypt this message") }),
             bodyFromVerifiedPart: false,
             signerConflict: false
           }
@@ -571,6 +580,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       );
       if (loadId !== loadIdRef.current) return;
       setLastLoadedAt(new Date());
+      setLoadedFolder(mailbox);
       cursorRef.current = data.cursor ?? cursorRef.current;
       const nextTabs = data.tabs ?? [];
       setTabs(nextTabs);
@@ -692,6 +702,15 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
 
   const openLinkedEmail = useEffectEvent(openEmailDetails);
 
+  // Opens Drafts, and there the message a notice is about. If it is gone, Drafts stays open.
+  function openReturnedDraft(messageId: string) {
+    setSearchParams({
+      mailbox: standardMailboxPath(folders, "drafts", "Drafts"),
+      ...(box ? { box } : {}),
+      message: messageId
+    });
+  }
+
   // Deep-link support: a push notification click lands here with
   // ?message=<id>&tab=<label> (see maybeSendPushNotification on the
   // backend). Find that email once its tab has loaded and open it, instead
@@ -700,6 +719,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     const targetMessageId = searchParams.get("message");
     if (!targetMessageId) return;
     const targetTab = searchParams.get("tab") || "";
+    // This folder's first load has not landed yet: keep the target until it does.
+    if (loadedFolder !== mailbox && !error) return;
 
     const candidateTabs = targetTab && byTab[targetTab] ? [targetTab] : tabs;
     let match: InboxEmail | undefined;
@@ -717,9 +738,6 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         setActiveTab(matchTab);
       }
       void openLinkedEmail(match);
-    } else if (!lastLoadedAt && !error) {
-      // The first load has not landed yet: keep the target until it does.
-      return;
     }
 
     setSearchParams(
@@ -731,7 +749,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       },
       { replace: true }
     );
-  }, [byTab, tabs, searchParams, isInboxMailbox, setSearchParams, lastLoadedAt, error]);
+  }, [byTab, tabs, searchParams, isInboxMailbox, setSearchParams, loadedFolder, mailbox, error]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -1288,7 +1306,10 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   const runSearch = useEffectEvent(() => void performSearch());
   useEffect(() => {
     if (searchKey === lastSearchKeyRef.current) return;
-    const timer = setTimeout(() => runSearch(), 300);
+    const timer = setTimeout(() => {
+      // Enter may have searched for exactly this since the timer began.
+      if (searchKey !== lastSearchKeyRef.current) runSearch();
+    }, 300);
     return () => clearTimeout(timer);
   }, [searchKey]);
 
@@ -2353,12 +2374,22 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                   a pairing request by email — never approve one you did not start yourself, on this device.
                 </p>
               ) : null}
+              {selected.returnedDraft && onOpenDraft ? (
+                <p style={{ margin: "0 0 12px" }}>
+                  <button type="button" onClick={() => openReturnedDraft(selected.returnedDraft ?? "")}>
+                    Open the draft
+                  </button>
+                </p>
+              ) : null}
               {(() => {
                 // For client-protected accounts the verdict comes from the
                 // local decrypt or the local signature check, not from the
                 // server. Fall back to the server's fields for legacy accounts'
                 // encrypted mail — the one case where the server still has one.
                 const local = decrypted[decryptedKey(selected.messageId)];
+                // Anybody can write these headers into a message of theirs; they count only in Sent.
+                const copies = folderKind === "sent" ? local?.protectedHeaders : undefined;
+                const explained = Boolean(local?.protection || copies?.readableRecipients);
                 const decryptFailed = Boolean(selected.pgpDecryptError || local?.error);
                 const decryptingNow = decryptingId === selected.messageId;
                 const verifyingNow = verifyingId === selected.messageId;
@@ -2367,15 +2398,17 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                 }
                 return (
                   <div>
-                    {selected.pgpEncrypted && !decryptFailed && local?.protection ? (
-                      <MessageProtectionDetails key={selected.messageId} protection={local.protection} />
+                    {selected.pgpEncrypted && !decryptFailed && explained ? (
+                      <MessageProtectionDetails key={selected.messageId} protection={local?.protection} headers={copies} />
                     ) : null}
-                    {selected.pgpEncrypted && (!local?.protection || decryptFailed) ? (
-                      <span className="ky-status" data-ky-status={decryptingNow ? undefined : decryptFailed ? "danger" : "success"}>
+                    {selected.pgpEncrypted && (!explained || decryptFailed) ? (
+                      <span className="ky-status" data-ky-status={decryptingNow || local?.noAccess ? undefined : decryptFailed ? "danger" : "success"}>
                         {decryptingNow
                           ? "PGP: decrypting…"
                           : decryptFailed
                             ? "PGP: could not decrypt"
+                            : local?.noAccess
+                            ? NO_ACCESS
                             : "PGP: encrypted"}
                       </span>
                     ) : null}
@@ -2386,7 +2419,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                       nothing. A signed-only message has no such gate — its
                       content was readable all along.
                     */}
-                    {selected.pgpEncrypted && (decryptFailed || decryptingNow) ? null : (
+                    {selected.pgpEncrypted && (decryptFailed || decryptingNow || local?.noAccess) ? null : (
                       <SignatureBadge email={selected} local={local} checking={verifyingNow} />
                     )}
                     {local?.error ? (

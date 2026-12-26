@@ -12,6 +12,7 @@ import (
 	"time"
 
 	openpgparmor "github.com/ProtonMail/go-crypto/openpgp/armor"
+	pgperrors "github.com/ProtonMail/go-crypto/openpgp/errors"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
 	"github.com/ProtonMail/gopenpgp/v3/armor"
 	"github.com/ProtonMail/gopenpgp/v3/crypto"
@@ -27,10 +28,16 @@ import (
 // same prompt as the openpgp.js path.
 var errPassphraseRequired = errors.New("passphrase required")
 
+// errNoMessageKey is matched by pgpEngineWasm.ts: the message is encrypted, and none of the
+// account's keys is among those it is encrypted to.
+var errNoMessageKey = errors.New("no key for this message")
+
 type userID struct{ Name, Email string }
 
 type keyInfo struct {
 	EncryptionAlgorithm int      // currently selected encryption subkey, 0 when unusable
+	EncryptionKey       string   // its fingerprint, "" when unusable
+	Revoked             []string // fingerprints of the members this copy revokes
 	Fingerprint         string   // primary, upper-case hex
 	Version             int      // 4 or 6
 	IsPrivate           bool     // carries secret material
@@ -149,6 +156,16 @@ func inspect(data []byte) (keyInfo, error) {
 		Count: ring.CountEntities(), PublicKey: pub}
 	if encryption, ok := e.EncryptionKey(time.Now(), nil); ok {
 		info.EncryptionAlgorithm = int(encryption.PublicKey.PubKeyAlgo)
+		info.EncryptionKey = fmt.Sprintf("%X", encryption.PublicKey.Fingerprint)
+	}
+	if e.Revoked(time.Now()) {
+		info.Revoked = append(info.Revoked, info.Fingerprint)
+	}
+	for _, sub := range e.Subkeys {
+		binding, _ := sub.LatestValidBindingSignature(time.Now(), nil)
+		if sub.Revoked(binding, time.Now()) {
+			info.Revoked = append(info.Revoked, fmt.Sprintf("%X", sub.PublicKey.Fingerprint))
+		}
 	}
 	if key.IsPrivate() {
 		locked, err := key.IsLocked()
@@ -357,6 +374,9 @@ func decrypt(message []byte, decryptionKeys, verificationKeys [][]byte, maxBytes
 	defer h.ClearPrivateParams()
 	res, err := h.Decrypt(message, crypto.Auto)
 	if err != nil {
+		if errors.Is(err, pgperrors.ErrKeyIncorrect) {
+			return nil, nil, errNoMessageKey
+		}
 		return nil, nil, err
 	}
 	data := res.Bytes()

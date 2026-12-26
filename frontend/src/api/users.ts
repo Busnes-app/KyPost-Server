@@ -25,6 +25,8 @@ export type ManagedUser = {
   username: string;
   role: Role;
   active: boolean;
+  /** The app is turned off for this person in the directory; nothing of theirs has ended. */
+  paused?: boolean;
   mustChangePassword: boolean;
   createdAt: string;
   updatedAt: string;

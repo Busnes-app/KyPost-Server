@@ -54,6 +54,8 @@ type fakeKyCalendar struct {
 	keyAsks  int
 	// onPost, when set, chooses each inbound post's status.
 	onPost func() int
+	// answer, when set, is each inbound post's body.
+	answer string
 }
 
 func newForwardPoller(t *testing.T) (*Poller, *fakeKyCalendar) {
@@ -99,7 +101,11 @@ func newForwardPoller(t *testing.T) (*Poller, *fakeKyCalendar) {
 			status = fake.onPost()
 		}
 		w.WriteHeader(status)
-		_, _ = w.Write([]byte(`{"outcome":"applied"}`))
+		answer := fake.answer
+		if answer == "" {
+			answer = `{"outcome":"applied"}`
+		}
+		_, _ = w.Write([]byte(answer))
 	}))
 	t.Cleanup(srv.Close)
 	base, _ := url.Parse(srv.URL)

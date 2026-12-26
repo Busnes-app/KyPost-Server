@@ -101,7 +101,7 @@ func TestLogoutEndsItsPushSubscription(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := srv.revokeUserDevices(u.ID); err != nil {
+	if err := srv.revokeUserDevices(t.Context(), u.ID, credentialsChanged); err != nil {
 		t.Fatal(err)
 	}
 	subscriptionsLeft(t, srv, alice.ID)
@@ -440,7 +440,7 @@ func TestPhonesEndWhenSubscriptionsCannot(t *testing.T) {
 	if _, err := db.Exec(`ALTER TABLE notifications RENAME TO notifications_away`); err != nil {
 		t.Fatal(err)
 	}
-	if err := srv.revokeUserDevices(u.ID); err == nil {
+	if err := srv.revokeUserDevices(t.Context(), u.ID, credentialsChanged); err == nil {
 		t.Error("the failure was not reported")
 	}
 	if err := srv.withUserStoreForRevocation(u.ID, func(store *state.Store) error {

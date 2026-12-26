@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,7 +18,6 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
-	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kypost-server/backend/internal/adapters/classifier"
 	"github.com/Busnes-app/kypost-server/backend/internal/backup"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
@@ -67,8 +65,17 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	if _, err := srv.users.SetPassword(ctx, b.ID, "a password from the backup", false, nil); err != nil {
 		t.Fatal(err)
 	}
+	// Ended once before the backup, and used again since.
+	if err := srv.revokeUserDevices(ctx, b.ID, credentialsChanged); err != nil {
+		t.Fatal(err)
+	}
 	mintSessionForTest(srv, b.ID)
 	seedDevice(px.orgFixture, b)
+	if store, err := srv.userStore(b.ID); err != nil {
+		t.Fatal(err)
+	} else if err := store.UpsertNativeDevice(state.NativeDevice{DeviceID: "phone", UserID: b.ID, Platform: "android", SecretHash: users.HashDeviceSecret("secret")}); err != nil {
+		t.Fatal(err)
+	}
 	seedOrgAgentToken(px.orgFixture, b)
 	exec := func(path, kind, query string, args ...any) {
 		t.Helper()
@@ -100,6 +107,13 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	member := filepath.Join(srv.stateDir, "users", b.ID, "state.db")
 	mail := filepath.Join(srv.stateDir, "users", b.ID, "mailbox", "mailbox.db")
 	holding := filepath.Join(srv.stateDir, "receiving", "ingress.db")
+	// More phones than one statement notes, in two organisations.
+	if _, err := srv.userStore(staff.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{b.ID, staff.ID} {
+		exec(filepath.Join(srv.stateDir, "users", id, "state.db"), "state", `INSERT INTO native_devices(device_id,user_id,platform,secret_hash,registered_at,seq) SELECT CAST(? AS TEXT)||g,?,'android','sha256:'||g,'2026-01-01T00:00:00Z',1000+g FROM generate_series(1,1300) g`, id+"-", id)
+	}
 	exec(root, "state", `INSERT INTO scheduled_sends(id,user_id,mailbox,send_at,status,summary,created_at) VALUES('waiting',?,?,1,'scheduled','{}',1),('sending',?,?,1,'sending','{}',1)`, b.ID, b.ID, b.ID, b.ID)
 	exec(root, "state", `INSERT INTO sso_native_flows(state,nonce,code_challenge,keyring_pk_hash,redirect_uri,prefix_leaf,prefix_mid,prefix_agg,created_at,expires_at) VALUES('s','n','c','k','r','','','',1,99999999999999)`)
 	exec(mail, "mailbox", `INSERT INTO outbox(id,ciphertext,sent_bytes,sent_reserved) VALUES('job','x',0,0)`)
@@ -137,7 +151,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	}
 
 	life := sso.NewLifecycleStore(srv.configDir)
-	life.Purged = func(id string) (bool, error) { return tenancy.MailboxPurged(ctx, px.db, id) }
+	life.Purged = func() (map[string]bool, error) { return tenancy.PurgedMailboxes(ctx, px.db) }
 	secrets := t.TempDir()
 	if _, err := cryptutil.LoadOrCreateKey(filepath.Join(secrets, "native-relay.key")); err != nil {
 		t.Fatal(err)
@@ -185,7 +199,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 
 	// A crash before every step but the first leaves the hold without a marker; the repeat finishes.
 	crash := errors.New("crash")
-	for _, step := range []string{"hold", "earlier qualification", "earlier release", "epoch", "forwarding", "mailboxes", "state", "credentials", "organisations", "tokens", "qualification"} {
+	for _, step := range []string{"hold", "earlier qualification", "earlier release", "epoch", "forwarding", "mailboxes", "phones", "state", "devices", "credentials", "organisations", "tokens", "qualification"} {
 		r := database()
 		if _, err := r.Inspect(ctx); err != nil {
 			t.Fatal(step, err)
@@ -202,7 +216,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		if err := sso.RequireNativeRestoreReleased(srv.stateDir); errors.Is(err, sso.ErrNativeRestoreHold) == (step == "hold") {
 			t.Fatalf("%s: hold after a crash: %v", step, err)
 		}
-		if _, err := life.CheckNativeRestoreQualification(srv.stateDir); err == nil {
+		if _, err := life.CheckNativeRestoreQualification(t.Context(), srv.stateDir); err == nil {
 			t.Fatalf("%s: qualified after a crash", step)
 		}
 	}
@@ -221,7 +235,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		}); !errors.Is(err, crash) {
 			t.Fatalf("fenced beside another process (%d): %v", seen, err)
 		}
-		if _, err := life.CheckNativeRestoreQualification(srv.stateDir); err == nil {
+		if _, err := life.CheckNativeRestoreQualification(t.Context(), srv.stateDir); err == nil {
 			t.Fatalf("qualified beside another process (%d)", seen)
 		}
 	}
@@ -233,16 +247,26 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.Accept = func(context.Context) error {
-		_, err := life.CheckNativeRestoreQualification(srv.stateDir)
+		_, err := life.CheckNativeRestoreQualification(t.Context(), srv.stateDir)
 		accepted++
 		return err
 	}
 	if err := r.Fence(ctx, alone); err != nil || accepted != 1 {
 		t.Fatal(accepted, err)
 	}
-	q, err := life.CheckNativeRestoreQualification(srv.stateDir)
+	q, err := life.CheckNativeRestoreQualification(t.Context(), srv.stateDir)
 	if err != nil {
 		t.Fatal("not qualified:", err)
+	}
+	// No phone is listed, and the next start lists whatever pairs again meanwhile.
+	tx, err := dbbackend.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var phones, accounts int
+	err = tx.QueryRow(`SELECT (SELECT count(*) FROM kypost_catalog.devices), (SELECT count(*) FROM kypost_catalog.stores WHERE kind = 'state' AND path LIKE '%/users/%' AND schema NOT IN (SELECT schema FROM kypost_catalog.devices_unlisted WHERE until > now() AND NOT failed))`).Scan(&phones, &accounts)
+	if _ = tx.Rollback(); err != nil || phones != 0 || accounts != 0 {
+		t.Fatalf("after the fences %d phones and %d accounts are listed (%v)", phones, accounts, err)
 	}
 
 	for _, c := range []struct {
@@ -255,6 +279,8 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		{root, "state", `SELECT count(*) FROM scheduled_sends WHERE status='returning'`, 1},
 		{root, "state", `SELECT count(*) FROM scheduled_sends WHERE status='uncertain'`, 1},
 		{member, "state", `SELECT count(*) FROM native_devices`, 0},
+		{root, "state", `SELECT count(*) FROM revoked_native_devices WHERE sign_in_again = 1 AND row_live = 0 AND user_id = '` + b.ID + `'`, 1301},
+		{root, "state", `SELECT count(*) FROM revoked_native_devices WHERE sign_in_again = 1 AND row_live = 0 AND user_id = '` + staff.ID + `'`, 1300},
 		{mail, "mailbox", `SELECT count(*) FROM outbox_deliveries WHERE state='quarantined'`, 1},
 		{mail, "mailbox", `SELECT count(*) FROM outbox_deliveries WHERE state IN ('submitting','accepted')`, 2},
 		{mail, "mailbox", `SELECT count(*) FROM messages WHERE raw IS NOT NULL`, 0},
@@ -418,8 +444,8 @@ func TestHostedRestoreToMailAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wire := mailmsg.Message{From: "member-b@example.test", To: []string{"friend@example.test"}, Subject: "queued", Body: "queued before the backup"}.Build()
-	job := mailbox.OutboundJob{From: "member-b@example.test", NativeSendEpoch: b.NativeSendEpoch, PGPRevision: b.PGPRevision, Deliveries: []mailbox.OutboundDelivery{{Recipients: []string{"friend@example.test"}, Raw: wire}}, Sent: wire}
+	wire := mailmsg.Message{From: "member-b@example.test", To: []string{"friend@outside.test"}, Subject: "queued", Body: "queued before the backup"}.Build()
+	job := mailbox.OutboundJob{From: "member-b@example.test", NativeSendEpoch: b.NativeSendEpoch, PGPRevision: b.PGPRevision, Deliveries: []mailbox.OutboundDelivery{{Recipients: []string{"friend@outside.test"}, Raw: wire}}, Sent: wire}
 	queued := newID(fx)
 	if err := old.nativeOutbound().Queue(ctx, b.ID, queued, job); err != nil {
 		t.Fatal(err)
@@ -556,7 +582,7 @@ func TestHostedRestoreToMailAgain(t *testing.T) {
 	if w := post("release", `{}`); w.Code != http.StatusConflict {
 		t.Fatalf("released before KyIdentity answered: %d %s", w.Code, w.Body)
 	}
-	q, err := srv.ssoLifecycle.CheckNativeRestoreQualification(srv.stateDir)
+	q, err := srv.ssoLifecycle.CheckNativeRestoreQualification(t.Context(), srv.stateDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -567,31 +593,34 @@ func TestHostedRestoreToMailAgain(t *testing.T) {
 	}
 	fingerprint := sha256.Sum256([]byte(testSyncKey))
 	w := post("challenge", `{"systemId":"paired-system","keyFingerprint":"`+hex.EncodeToString(fingerprint[:])+`"}`)
-	var answer struct{ Challenge sso.NativeRecoveryChallenge }
-	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &answer) != nil {
+	var answer struct{ Run *sso.NativeRecoveryRunRequest }
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &answer) != nil || answer.Run == nil {
 		t.Fatal("challenge", w.Code, w.Body)
 	}
-	c := answer.Challenge
-	var subjects []any
-	for _, id := range c.Subjects {
-		profile := map[string]any{"id": id, "externalId": id, "userName": "u_" + id, "active": true, "roles": []string{}}
+	run := *answer.Run
+	kid := &recoverySigner{t: t, issuer: settings.IssuerURL, next: 100, people: map[string]map[string]any{}}
+	for _, id := range run.Requests[0].Subjects {
+		u, err := srv.users.GetBySSOSub(id)
+		if err != nil {
+			t.Fatal(id, err)
+		}
 		if id == "staff-1" {
-			profile["roles"] = []string{"kypost.admin"}
-		}
-		subjects = append(subjects, map[string]any{"id": id, "revision": 2, "profile": profile})
-	}
-	now := time.Now().UTC()
-	evidence, _ := json.Marshal(map[string]any{"version": 1, "issuer": c.Issuer, "systemId": c.SystemID, "nonce": c.Nonce, "issuedAt": now, "expiresAt": now.Add(5 * time.Minute), "subjects": subjects})
-	signed, err := syncauth.Sign([]byte(testSyncKey), now, "recovery.evidence", c.Nonce, evidence)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := json.Marshal(map[string]any{"bodyBase64": base64.StdEncoding.EncodeToString(evidence), "signature": signed.Signature, "timestamp": signed.Timestamp, "eventType": signed.EventType, "eventId": signed.EventID})
-	for _, step := range [][2]string{{"evidence", string(body)}, {"repair", `{}`}, {"release", `{}`}} {
-		if w := post(step[0], step[1]); w.Code != http.StatusOK {
-			t.Fatal(step[0], w.Code, w.Body)
+			kid.people[id] = orgUser(id, u.OrgID, true, "kypost.admin")
+		} else {
+			kid.people[id] = orgUser(id, u.OrgID, true)
 		}
 	}
+	send := func(step string, code int, body any) {
+		t.Helper()
+		raw, _ := json.Marshal(body)
+		if w := post(step, string(raw)); w.Code != code {
+			t.Fatal(step, w.Code, w.Body)
+		}
+	}
+	send("part", http.StatusOK, kid.part(run.Requests[0]))
+	send("repair", http.StatusAccepted, map[string]any{})
+	srv.repairRecoveryRun(ctx)
+	send("release", http.StatusOK, map[string]any{"statement": kid.statement(run.Nonce, true, nil)})
 	if err := sso.RequireNativeRestoreReleased(srv.stateDir); err != nil {
 		t.Fatal(err)
 	}
@@ -647,7 +676,11 @@ func TestHostedRestoreToMailAgain(t *testing.T) {
 	if w := as(http.MethodGet, "/api/inbox?mailbox=INBOX", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "received after the restore") {
 		t.Fatal("inbox", w.Code, w.Body)
 	}
-	if w := as(http.MethodPost, "/api/mail/send", `{"to":"member-a@example.test, friend@example.test","subject":"sent after the restore","body":"again"}`); w.Code != http.StatusOK || len(sent) != 2 || !strings.Contains(sent[1], "Subject: sent after the restore") {
+	if w := as(http.MethodPost, "/api/mail/send", `{"to":"member-a@example.test","subject":"gone","body":"gone"}`); w.Code != http.StatusConflict || len(sent) != 1 {
+		t.Fatalf("send to an account that is gone: %d %s: %q", w.Code, w.Body, sent)
+	}
+	setOrg(t, srv.tenancy, orgB, suitedir.OrgActive, true, `{}`) // paid, so it may send outside
+	if w := as(http.MethodPost, "/api/mail/send", `{"to":"friend@outside.test","subject":"sent after the restore","body":"again"}`); w.Code != http.StatusOK || len(sent) != 2 || !strings.Contains(sent[1], "Subject: sent after the restore") {
 		t.Fatalf("send %d %s: %q", w.Code, w.Body, sent)
 	}
 }

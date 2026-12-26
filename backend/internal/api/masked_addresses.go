@@ -207,16 +207,16 @@ func (s *Server) maskedGate(w http.ResponseWriter, r *http.Request) (userID, mai
 
 // withMaskedSettings runs fn under the user's settings lock (the lock
 // config.UpdateUserSettings takes; order settings → domains → directory, so
-// fn may change the ledger). save persists st. Mail flows only while both the
+// fn may change the ledger, with the context it is given). save persists st. Mail flows only while both the
 // record is live and the ledger address active, so fn closes the record before
 // the ledger and opens it after: a crash between the two leaves mail refused.
-func (s *Server) withMaskedSettings(userID string, fn func(st *config.UserSettings, save func() error) error) error {
+func (s *Server) withMaskedSettings(ctx context.Context, userID string, fn func(ctx context.Context, st *config.UserSettings, save func() error) error) error {
 	s.maskedIdle.Delete(userID)
 	path := s.userSettingsPath(userID)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	release, err := config.LockUserSettings(path)
+	ctx, release, err := config.LockUserSettings(ctx, path)
 	if err != nil {
 		return err
 	}
@@ -225,7 +225,7 @@ func (s *Server) withMaskedSettings(userID string, fn func(st *config.UserSettin
 	if err != nil {
 		return err
 	}
-	return fn(&st, func() error { return save(st) })
+	return fn(ctx, &st, func() error { return save(st) })
 }
 
 // maskedClose reserves address in the ledger unless it already is, the
@@ -286,6 +286,7 @@ type addressesView struct {
 	MaskedLimit     int64                  `json:"maskedLimit"`
 	MaskedPerDay    int64                  `json:"maskedPerDay"`
 	MaskedOrgPerDay *int64                 `json:"maskedOrgPerDay,omitempty"`
+	MembersCantMail bool                   `json:"membersCantMail,omitempty"` // people on this server can't write to a masked address yet: their apps refuse, also under report
 }
 
 // maskedCaps are a member's live masked addresses, its creations a day and, in multi mode
@@ -335,7 +336,7 @@ func (s *Server) writeAddresses(w http.ResponseWriter, r *http.Request, userID s
 		return
 	}
 	now := time.Now()
-	view := addressesView{PlusAddressing: !st.RefusePlusAddresses, MaskedDomains: domains, Masked: []config.MaskedAddress{}, MaskedLimit: caps.live, MaskedPerDay: caps.perDay, MaskedOrgPerDay: caps.orgPerDay}
+	view := addressesView{PlusAddressing: !st.RefusePlusAddresses, MaskedDomains: domains, Masked: []config.MaskedAddress{}, MaskedLimit: caps.live, MaskedPerDay: caps.perDay, MaskedOrgPerDay: caps.orgPerDay, MembersCantMail: s.multiTenant()}
 	for _, m := range st.MaskedAddresses {
 		switch x, err := s.ssoLifecycle.NativeAddress(m.Address); {
 		case m.State == "active" && m.ExpiresAt != 0 && now.Unix() >= m.ExpiresAt:
@@ -409,6 +410,18 @@ func (s *Server) answerMasked(w http.ResponseWriter, userID, action string, err 
 	return true
 }
 
+// maskedRefused reports an error after which the ledger surely lacks the new address.
+// ErrNativeProvisioning is none: the ledger also reports a failed commit with it.
+func maskedRefused(err error) bool {
+	for _, refusal := range []error{sso.ErrNativeAddressConflict, sso.ErrNativeAddressDomain, sso.ErrNativeAddressAdministrator, sso.ErrNativeAddressDirectory,
+		sso.ErrNativeAddressInvalid, sso.ErrNativeAddressUnknown, sso.ErrNativeRestoreHold} {
+		if errors.Is(err, refusal) {
+			return true
+		}
+	}
+	return false
+}
+
 // handleMaskedCreate is POST /api/addresses/masked {domain, note, expires}.
 // expires "" makes a masked address, "24h"/"7d"/"30d" a disposable one.
 func (s *Server) handleMaskedCreate(w http.ResponseWriter, r *http.Request) {
@@ -453,7 +466,7 @@ func (s *Server) handleMaskedCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var created config.MaskedAddress
-	err = s.withMaskedSettings(userID, func(st *config.UserSettings, save func() error) error {
+	err = s.withMaskedSettings(r.Context(), userID, func(ctx context.Context, st *config.UserSettings, save func() error) error {
 		now := time.Now()
 		live, recent := 0, 0
 		for _, m := range st.MaskedAddresses {
@@ -506,10 +519,15 @@ func (s *Server) handleMaskedCreate(w http.ResponseWriter, r *http.Request) {
 			if err := save(); err != nil {
 				return err
 			}
-			_, err = s.ssoLifecycle.AddNativeAlias(context.WithoutCancel(r.Context()), s.stateDir, mailboxID, address)
+			_, err = s.ssoLifecycle.AddNativeAlias(context.WithoutCancel(ctx), s.stateDir, mailboxID, address)
 			if err == nil || errors.Is(err, sso.ErrNativeRoutesPending) {
 				s.auditNameDecision(decision, "create_masked", mailboxID)
 				return nil
+			}
+			if !maskedRefused(err) {
+				// It may be in the ledger all the same, and then receives mail: the person must
+				// see it. The sweep settles the record if it isn't.
+				return err
 			}
 			st.MaskedAddresses = st.MaskedAddresses[:len(st.MaskedAddresses)-1]
 			if saveErr := save(); saveErr != nil || !errors.Is(err, sso.ErrNativeAddressConflict) {
@@ -546,7 +564,7 @@ func (s *Server) handleMaskedUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	address := strings.ToLower(r.PathValue("address"))
 	var updated config.MaskedAddress
-	err := s.withMaskedSettings(userID, func(st *config.UserSettings, save func() error) error {
+	err := s.withMaskedSettings(r.Context(), userID, func(ctx context.Context, st *config.UserSettings, save func() error) error {
 		i := slices.IndexFunc(st.MaskedAddresses, func(m config.MaskedAddress) bool { return m.Address == address })
 		if i < 0 {
 			return errMaskedUnknown
@@ -562,7 +580,7 @@ func (s *Server) handleMaskedUpdate(w http.ResponseWriter, r *http.Request) {
 			}
 			m.Note = note
 		}
-		ctx := context.WithoutCancel(r.Context())
+		ctx = context.WithoutCancel(ctx)
 		switch req.State {
 		case "active":
 			if m.ExpiresAt != 0 && time.Now().Unix() >= m.ExpiresAt {
@@ -620,7 +638,7 @@ func (s *Server) sweepMaskedAddresses(ctx context.Context) {
 		}
 		s.maskedIdle.Delete(u.ID)
 		closed := 0
-		err = s.withMaskedSettings(u.ID, func(st *config.UserSettings, save func() error) error {
+		err = s.withMaskedSettings(ctx, u.ID, func(ctx context.Context, st *config.UserSettings, save func() error) error {
 			changed := false
 			for i := range st.MaskedAddresses {
 				m := &st.MaskedAddresses[i]

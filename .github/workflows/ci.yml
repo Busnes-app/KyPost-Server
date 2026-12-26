@@ -18,6 +18,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   # The merge queue tests each PR on top of the queue before it merges.
   merge_group:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -86,18 +87,24 @@ jobs:
           receiver="$RUNNER_TEMP/receiving-engine"
           mkdir -p "$receiver"
           curl --fail --location --retry 3 \
-            https://github.com/foxcpp/maddy/releases/download/v0.9.5/maddy-0.9.5-x86_64-linux-musl.tar.zst \
+            https://github.com/foxcpp/maddy/releases/download/v0.9.8/maddy-0.9.8-x86_64-linux-musl.tar.zst \
             -o "$receiver/maddy.tar.zst"
-          printf '%s  %s\n' 665cb3ffc43dcad0b904bb2792f31cd1025e484b0bacaf4ece06e2bd0091d5e2 "$receiver/maddy.tar.zst" | sha256sum -c -
-          tar --zstd -xf "$receiver/maddy.tar.zst" -C "$receiver" ./maddy-0.9.5-x86_64-linux-musl/maddy
-          ../scripts/check-maddy-fork.sh "$receiver/maddy-0.9.5-x86_64-linux-musl/maddy"
-          MADDY_PROOF_BINARY="$receiver/maddy-0.9.5-x86_64-linux-musl/maddy" \
+          printf '%s  %s\n' 71774e8cf8cd205cb6887c2cfb82933aaf4ab9201da4db62c58f530df179e28c "$receiver/maddy.tar.zst" | sha256sum -c -
+          tar --zstd -xf "$receiver/maddy.tar.zst" -C "$receiver" ./maddy-0.9.8-x86_64-linux-musl/maddy
+          curl --fail --location --retry 3 \
+            https://github.com/foxcpp/maddy/releases/download/v0.9.5/maddy-0.9.5-x86_64-linux-musl.tar.zst \
+            -o "$receiver/maddy-0.9.5.tar.zst"
+          printf '%s  %s\n' 665cb3ffc43dcad0b904bb2792f31cd1025e484b0bacaf4ece06e2bd0091d5e2 "$receiver/maddy-0.9.5.tar.zst" | sha256sum -c -
+          tar --zstd -xf "$receiver/maddy-0.9.5.tar.zst" -C "$receiver" ./maddy-0.9.5-x86_64-linux-musl/maddy
+          ../scripts/check-maddy-fork.sh "$receiver/maddy-0.9.8-x86_64-linux-musl/maddy"
+          MADDY_PROOF_BINARY="$receiver/maddy-0.9.8-x86_64-linux-musl/maddy" \
+            MADDY_LEGACY_PROOF_BINARY="$receiver/maddy-0.9.5-x86_64-linux-musl/maddy" \
             go test -race -count=1 -timeout=5m ./internal/app \
-              -run '^(TestNativeReceivingMaddyRuntime|TestHostedMXWire)$/^(direct|configured-limits|complete|peer-share|data|session)$'
-          MADDY_PROOF_BINARY="$receiver/maddy-0.9.5-x86_64-linux-musl/maddy" \
+              -run '^(TestNativeReceivingMaddyRuntime|TestHostedMXWire)$/^(direct|transitional-0\.9\.5|configured-limits|complete|peer-share|data|session)$'
+          MADDY_PROOF_BINARY="$receiver/maddy-0.9.8-x86_64-linux-musl/maddy" \
             go test -p 2 -race -count=1 -timeout=5m ./internal/app \
               -run '^TestCrossCellMaddyOutage$'
-          MADDY_PROOF_BINARY="$receiver/maddy-0.9.5-x86_64-linux-musl/maddy" RSPAMD_PROOF=true \
+          MADDY_PROOF_BINARY="$receiver/maddy-0.9.8-x86_64-linux-musl/maddy" RSPAMD_PROOF=true \
             go test -p 2 -race -count=1 -timeout=5m ./internal/app \
               -run '^TestForwardSMTPWireFixture$'
 
@@ -197,7 +204,7 @@ jobs:
 
   # internal/api is one package of ~1,400 serial tests (TestMain sets global
   # hash parameters), so the -race default profile is split by test name:
-  # sorted, then dealt round-robin across 4 shards. Each shard is its own
+  # sorted, then dealt round-robin across 6 shards. Each shard is its own
   # process with its own TestMain, and a test added later lands in a shard
   # without editing this file.
   # Both profiles run every test: strong-key is docs/STRONG-CRYPTO.md
@@ -212,10 +219,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { profile: default, shard: 1, shards: 4, race: "-race" }
-          - { profile: default, shard: 2, shards: 4, race: "-race" }
-          - { profile: default, shard: 3, shards: 4, race: "-race" }
-          - { profile: default, shard: 4, shards: 4, race: "-race" }
+          - { profile: default, shard: 1, shards: 6, race: "-race" }
+          - { profile: default, shard: 2, shards: 6, race: "-race" }
+          - { profile: default, shard: 3, shards: 6, race: "-race" }
+          - { profile: default, shard: 4, shards: 6, race: "-race" }
+          - { profile: default, shard: 5, shards: 6, race: "-race" }
+          - { profile: default, shard: 6, shards: 6, race: "-race" }
           - { profile: strong-key, shard: 1, shards: 1, race: "" }
     env:
       GODEBUG: ${{ matrix.profile == 'strong-key' && 'fips140=on' || '' }}
@@ -402,7 +411,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: [stores, api-1, api-2]
+        leg: [stores, api-1, api-2, api-3, api-4]
     services:
       postgres:
         image: mirror.gcr.io/library/postgres:18.7-trixie@sha256:c699303802144847d238196173655dbbecf7a96aeca1565f2b02eb671a1f0b6b
@@ -491,7 +500,7 @@ jobs:
             exit
           fi
           go test -race -list . ./internal/api/ | grep -E '^(Test|Example|Fuzz)' | LC_ALL=C sort > "$RUNNER_TEMP/all"
-          awk -v s="${LEG#api-}" -v n=2 'NR % n == s % n' "$RUNNER_TEMP/all" > "$RUNNER_TEMP/mine"
+          awk -v s="${LEG#api-}" -v n=4 'NR % n == s % n' "$RUNNER_TEMP/all" > "$RUNNER_TEMP/mine"
           echo "$(wc -l < "$RUNNER_TEMP/mine") of $(wc -l < "$RUNNER_TEMP/all") top-level tests"
           test -s "$RUNNER_TEMP/mine"
           go test -race -count=1 -timeout=30m -run "^($(paste -sd'|' "$RUNNER_TEMP/mine"))\$" ./internal/api/

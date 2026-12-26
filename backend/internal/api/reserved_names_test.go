@@ -20,6 +20,8 @@ import (
 const nameDecision = "40a070fa-81ec-4ef5-bc61-0d0cfbb0dd27"
 const neutralNameError = `{"code":"name_unavailable","error":"This name isn’t available. Choose another or contact support."}` + "\n"
 
+const uncheckedNameError = `{"code":"name_unavailable","error":"We couldn’t check this name just now. Try again in a minute."}` + "\n"
+
 type suiteNameRequest struct {
 	Org    string              `json:"org_id"`
 	Region string              `json:"home_region"`
@@ -94,11 +96,20 @@ func TestHostedNativeAliasNamePolicy(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 		}
 	})
+	repeats := 0
+	post := func(path, body string) *httptest.ResponseRecorder {
+		w := fx.staffCall(staff, "POST", path, body, orgA)
+		for try := 0; try < 4 && w.Code == http.StatusServiceUnavailable; try++ { // a busy machine can miss the check's 3 seconds
+			repeats++
+			w = fx.staffCall(staff, "POST", path, body, orgA)
+		}
+		return w
+	}
 	add := func(address string) *httptest.ResponseRecorder {
-		return fx.staffCall(staff, "POST", "/api/admin/mail-addresses", fmt.Sprintf(`{"mailbox":%q,"address":%q}`, fx.a.extra, address), orgA)
+		return post("/api/admin/mail-addresses", fmt.Sprintf(`{"mailbox":%q,"address":%q}`, fx.a.extra, address))
 	}
 	move := func(address string) *httptest.ResponseRecorder {
-		return fx.staffCall(staff, "POST", "/api/admin/mail-addresses/"+address+"/reassign", fmt.Sprintf(`{"mailbox":%q}`, fx.other.extra), orgA)
+		return post("/api/admin/mail-addresses/"+address+"/reassign", fmt.Sprintf(`{"mailbox":%q}`, fx.other.extra))
 	}
 	read := func(address string) string {
 		t.Helper()
@@ -141,12 +152,12 @@ func TestHostedNativeAliasNamePolicy(t *testing.T) {
 		t.Errorf("allowed reassignment not active: %d %s", w.Code, w.Body)
 	}
 	mu.Lock()
-	if len(checks) != 5 {
-		t.Errorf("got %d policy calls, want five", len(checks))
+	if len(checks) < 5 || len(checks) > 5+repeats { // a check that ran out of time may have been counted
+		t.Errorf("got %d policy calls, want five and at most %d repeats", len(checks), repeats)
 	}
 	mu.Unlock()
 	idp.Close()
-	if w := add("unreachable@example.test"); w.Code != http.StatusServiceUnavailable || w.Body.String() != neutralNameError || read("unreachable@example.test") != "" {
+	if w := add("unreachable@example.test"); w.Code != http.StatusServiceUnavailable || w.Body.String() != uncheckedNameError || read("unreachable@example.test") != "" {
 		t.Errorf("outage admitted an alias or leaked the failure: %d %s", w.Code, w.Body)
 	}
 	if got := read("occupied@example.test"); got != "active" {

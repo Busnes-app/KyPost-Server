@@ -36,6 +36,12 @@ type ParsedContent struct {
 	MIMEWarnings bool
 }
 
+// SealedRoot reports whether headers announce an encrypted message (RFC 3156), without a look
+// at what is in it.
+func SealedRoot(headers mail.Header) bool {
+	return isPGPMIMERootContentType(headers.Get("Content-Type"))
+}
+
 // OverviewFromHeaders decodes metadata without reading a stored body BLOB.
 // Addresses use the same enmime parser as go-imap; only a single mailbox binds.
 func OverviewFromHeaders(uid int, headers mail.Header) Overview {

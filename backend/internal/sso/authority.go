@@ -34,6 +34,8 @@ type authorityStore interface {
 type authorityReader interface {
 	Initialized() (bool, error)
 	Directory(issuer, subject string) (DirectoryState, bool, error)
+	// ReleaseFloor is the subject's restore release floor, if it has one.
+	ReleaseFloor(issuer, subject string) (NativeReleaseFloor, bool, error)
 	// Account is the subject's primary mailbox: account, mailbox and primary address.
 	Account(issuer, subject string) (NativeAssignment, bool, error)
 	// Mailbox resolves a primary or extra mailbox; see nativeAssignments.mailbox.
@@ -51,6 +53,8 @@ type authorityReader interface {
 	// Mailboxes is every mailbox sorted by ID, Addresses nil: a discovery
 	// read (outbox, extra-mailbox polling), never admission.
 	Mailboxes() ([]NativeMailbox, error)
+	// Passed lists the mailboxes whose hand-over still owes something (nativeLedgerMailbox.Passed).
+	Passed() ([]string, error)
 	// Logouts is the accepted-logout records alone (the login-time check).
 	Logouts() (map[string]LogoutEvent, error)
 	// Change is the publication mark for the Cloudflare routing table: it
@@ -526,6 +530,12 @@ func (t *jsonAuthorityTx) Directory(issuer, subject string) (DirectoryState, boo
 	return d, ok, err
 }
 
+func (t *jsonAuthorityTx) ReleaseFloor(issuer, subject string) (NativeReleaseFloor, bool, error) {
+	life, err := t.Lifecycle()
+	floor, ok := life.ReleaseFloors[directoryKey(issuer, subject)]
+	return floor, ok, err
+}
+
 // readLedger is the format check and the ledger bytes it read.
 func (t *jsonAuthorityTx) readLedger() error {
 	if !t.ledgerRead {
@@ -600,6 +610,9 @@ func (t *jsonAuthorityTx) Mailboxes() ([]NativeMailbox, error) {
 	}
 	return mailboxes, nil
 }
+
+// Passed: the JSON ledger has no hand-overs.
+func (t *jsonAuthorityTx) Passed() ([]string, error) { return nil, nil }
 
 func (t *jsonAuthorityTx) Change() (int64, error) { return 0, nil }
 

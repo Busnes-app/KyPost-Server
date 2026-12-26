@@ -69,16 +69,16 @@ func (s *Store) RepairNativeAccounts(ctx context.Context, issuer string, repairs
 			if u.NativeMailboxIssuer != issuer || u.NativeMailboxSource != repair.Source || u.SSOSub != repair.Subject || s.accounts != nil && u.SSOIssuer != issuer {
 				return ErrNativeAccountConflict
 			}
-			if u.Active == repair.Active && u.Role == repair.Role {
+			if u.Active == repair.Active && u.Role == repair.Role && !u.Paused {
 				continue
 			}
 			if u.Active != repair.Active {
-				u.DeactivatedAt = ""
+				u.DeactivatedAt, u.DirectoryDeleted = "", false
 				if !repair.Active {
 					u.DeactivatedAt = now
 				}
 			}
-			u.Active, u.Role, u.UpdatedAt = repair.Active, repair.Role, now
+			u.Active, u.Role, u.Paused, u.UpdatedAt = repair.Active, repair.Role, false, now
 		}
 		// Never leave a repaired instance without an active administrator. The API
 		// separately requires a usable legacy recovery administrator while held.
@@ -172,6 +172,20 @@ func (s *Store) DeactivateForRestoreRelease(ctx context.Context, prepare func(cu
 		}
 		return nil
 	}, commit)
+}
+
+// ReadForRestoreRelease runs a release that changes no account. With accounts in a database no
+// transaction is open while release runs: it can take many seconds, and one open serializable
+// transaction can make the whole PostgreSQL server refuse the others. A file stays locked.
+func (s *Store) ReadForRestoreRelease(ctx context.Context, release func(current []User) error) error {
+	if s.accounts == nil {
+		return s.WithCurrentUsers(ctx, release)
+	}
+	var current []User
+	if err := s.WithCurrentUsers(ctx, func(all []User) error { current = all; return nil }); err != nil {
+		return err
+	}
+	return release(current)
 }
 
 // ClearRestoredCredentials removes every account's password, authenticator and recovery

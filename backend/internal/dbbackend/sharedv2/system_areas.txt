@@ -44,6 +44,7 @@ kypost_state.auth_challenges SELECT, INSERT, UPDATE, DELETE
 kypost_volumes.accounts SELECT, INSERT, UPDATE, DELETE
 	backup.RestoredDatabase.inspectDocuments
 	backup.restoredProbes
+	users.Store.LinkedSubjects
 	users.Store.writeAccounts
 	users.readAccounts
 	vol.OrgKey
@@ -53,6 +54,7 @@ kypost_native_authority.accounts SELECT, INSERT, UPDATE, DELETE
 	sso.LifecycleStore.PurgeNative
 	sso.accountQuery
 	sso.authorityTablesV3
+	sso.keyAccountQuery
 	sso.ledgerTablesV3
 	sso.sqliteTx.Mailboxes
 	sso.subjectQuery
@@ -61,6 +63,7 @@ kypost_native_authority.address_history SELECT, INSERT, UPDATE, DELETE
 	sso.LifecycleStore.NativePurgeLeft
 	sso.LifecycleStore.PurgeNative
 	sso.authorityTablesV3
+	sso.keyAddressQuery
 	sso.ledgerTablesV3
 	sso.sqliteTx.Address
 kypost_native_authority.addresses SELECT, INSERT, UPDATE, DELETE
@@ -68,6 +71,7 @@ kypost_native_authority.addresses SELECT, INSERT, UPDATE, DELETE
 	sso.LifecycleStore.PurgeNative
 	sso.accountColumns
 	sso.authorityTablesV3
+	sso.keyAddressQuery
 	sso.ledgerTablesV3
 	sso.sqliteTx.Address
 	sso.sqliteTx.Mailbox
@@ -101,6 +105,8 @@ kypost_native_authority.mailboxes SELECT, INSERT, UPDATE, DELETE
 	sso.LifecycleStore.PurgeNative
 	sso.accountQuery
 	sso.authorityTablesV3
+	sso.keyAccountQuery
+	sso.keyAddressQuery
 	sso.ledgerTablesV3
 	sso.ownerMailboxes
 	sso.sqliteAuthority.flushRoutes
@@ -127,6 +133,7 @@ kypost_native_authority.recovery_floors SELECT, INSERT, UPDATE, DELETE
 kypost_native_authority.release_floors SELECT, INSERT, UPDATE, DELETE
 	sso.authorityTablesV3
 	sso.lifecycleTablesV3
+	sso.sqliteTx.ReleaseFloor
 kypost_native_authority.routes_pending SELECT, INSERT, UPDATE, DELETE
 	sso.LifecycleStore.PurgeNative
 	sso.authorityTablesV3
@@ -172,8 +179,10 @@ kypost_volumes.documents SELECT, INSERT, UPDATE, DELETE
 	vol.Table.List
 	vol.Table.Read
 	vol.Table.Remove
+	vol.Table.changeOwner
 	vol.Table.directoryBytes
 	vol.Table.expressions
+	vol.Table.mailboxHolder
 	vol.Table.write
 	vol.VerifySnapshot
 	volumes.PurgeDocuments
@@ -202,14 +211,13 @@ kypost_state.scheduled_sends SELECT, INSERT, UPDATE, DELETE
 	state.Store.ScheduledReturns
 	state.Store.ScheduledWake
 	state.Store.moveScheduledSend
+	state.Store.releaseScheduled
 	state.fenceScheduledSends
 	state.purgeCount
 	state.purgeDeletes
 kypost_state.send_ledger SELECT, INSERT, UPDATE, DELETE
 	state.Store.AdmitOrgSend
-	state.Store.ClaimSend
 	state.Store.ExternalCellUsage
-	state.Store.ReleaseSend
 	state.Store.SendCharged
 	state.Store.orgSendUsage
 	state.Store.sendQuotaWait
@@ -264,12 +272,42 @@ kypost_state.direct_deliveries SELECT, INSERT, UPDATE, DELETE
 	state.Store.RecordDirectAttempt
 	state.directDelivery
 kypost_state.calendar_sealed_sends SELECT, INSERT, UPDATE, DELETE
+	state.Store.CalendarSends
+	state.Store.ClaimCalendarSend
 	state.Store.ClaimSealedSend
+	state.Store.ClearSuperseded
+	state.Store.CountCalendarSend
+	state.Store.EndCalendarSend
 	state.Store.ExpiredSealedSends
 	state.Store.ForgetSealedSend
-	state.Store.ReleaseSealedSend
+	state.Store.KeepCalendarEnd
+	state.Store.LeaveCalendarSend
+	state.Store.MarkCalendarQueued
+	state.Store.MoveSealedSend
+	state.Store.NewerCalendarSendOpen
+	state.Store.NoteCalendarBusy
+	state.Store.NoteExpiring
+	state.Store.NoteSealedSendEnd
+	state.Store.NoteSuperseded
+	state.Store.OlderCalendarSends
+	state.Store.ReleaseCalendarSend
+	state.Store.WaitingCalendarSends
 	state.purgeCount
 	state.purgeDeletes
+	state.settleCalendarCount
+kypost_state.calendar_open_invites SELECT, INSERT, UPDATE, DELETE
+	state.Store.CalendarInvitesLeft
+	state.Store.CountCalendarSend
+	state.Store.ProlongCalendarInvite
+	state.purgeCount
+	state.purgeDeletes
+	state.settleCalendarCount
+kypost_state.calendar_invite_counts SELECT, INSERT, UPDATE, DELETE
+	state.Store.CalendarInvitesLeft
+	state.Store.CountCalendarSend
+	state.purgeCount
+	state.purgeDeletes
+	state.settleCalendarCount
 
 [forwarding] Forwarding and blocks
 kypost_ingress.forward_arrivals SELECT, INSERT, UPDATE, DELETE
@@ -287,6 +325,7 @@ kypost_ingress.forward_attempts SELECT, INSERT, UPDATE, DELETE
 	ingress.Store.PruneForwardJobs
 	ingress.Store.ReadyForwardAttempts
 	ingress.Store.RecordForwardFeedbackOutcome
+	ingress.Store.ReleaseForwardAttempt
 	ingress.Store.forwardLocalDisposition
 	ingress.migrateForwardAttemptRetries
 kypost_ingress.forward_audit SELECT, INSERT, UPDATE, DELETE
@@ -440,11 +479,18 @@ kypost_state.import_jobs SELECT, INSERT, UPDATE, DELETE
 	state.purgeCount
 	state.purgeDeletes
 kypost_state.revoked_native_devices SELECT, INSERT, UPDATE, DELETE
+	state.KeepRestoredPhones
+	state.Store.EndedNativeDeviceIDs
 	state.Store.GetRevokedNativeDevice
+	state.Store.NativeDeviceErased
 	state.Store.PruneExpiredRevokedNativeDevices
-	state.Store.RecordRevokedNativeDevice
+	state.Store.RecordRevokedNativeDevices
 	state.Store.ReleaseRevokedNativeDevice
+	state.Store.RestartEndedNativeDevices
+	state.Store.RevokeEndedNativeDevices
+	state.Store.RowLiveRevokedNativeDevices
 	state.evictOldestRevoked
+	state.keepErasedDevices
 	state.purgeCount
 	state.purgeDeletes
 kypost_tenancy.import_leases SELECT, INSERT, UPDATE, DELETE
@@ -458,11 +504,18 @@ kypost_tenancy.user_orgs SELECT, INSERT, UPDATE, DELETE
 	dbbackend.Tenant
 	tenancy.BindUser
 	tenancy.BindUserAccount
+	tenancy.ChargeKeyLookups
 	tenancy.OrgUsers
 	tenancy.RemoveUserOrgs
 	tenancy.ReportActorOrg
 	tenancy.StorageReportOrgs
 	tenancy.UserOrgRows
+kypost_tenancy.key_lookups SELECT, INSERT, UPDATE, DELETE
+	tenancy.ChargeKeyLookups
+	tenancy.RemoveUserOrgs
+	tenancy.SweepKeyLookups
+	tenancy.UserOrgRows
+	tenancy.memberKeyRows
 kypost_tenancy.subject_orgs SELECT, INSERT, UPDATE, DELETE
 	dbbackend.OwnerTenant
 	dbbackend.Tenant
@@ -474,18 +527,24 @@ kypost_tenancy.retired_bindings SELECT, INSERT, UPDATE, DELETE
 	tenancy.RecordRetired
 	tenancy.Retired
 kypost_tenancy.mailbox_members SELECT, INSERT, UPDATE, DELETE
+	tenancy.HandOverMembers
 	tenancy.MailboxMembers
+	tenancy.MembersListed
 	tenancy.ReadRestoredLosses
-	tenancy.SetMailboxMembers
 	tenancy.SharedMailboxCandidates
+	tenancy.UserOrgRows
 	tenancy.forgetRestored
+	tenancy.setMailboxMembers
 kypost_tenancy.org_purges SELECT, INSERT (org_id, subject, step, started_at), UPDATE (step, done_at, storage_erasure_due_at)
 	tenancy.BindUserAccount
+	tenancy.DeletedOrgsToPurge
 	tenancy.ExtendPurge
 	tenancy.FinishPurge
+	tenancy.HandOverMembers
 	tenancy.LivePurges
 	tenancy.MarkPurgeStep
 	tenancy.PurgeLive
+	tenancy.PurgeStep
 	tenancy.Purged
 	tenancy.ReadPurgeStatus
 	tenancy.StartPurge
@@ -502,6 +561,7 @@ kypost_tenancy.address_tombstones SELECT, INSERT
 	tenancy.AddTombstones
 	tenancy.TombstoneCount
 	tenancy.Tombstoned
+	tenancy.Tombstones
 kypost_tenancy.restore_reads SELECT, INSERT, UPDATE, DELETE
 	tenancy.RecordRestoreRead
 	tenancy.RestoreRead
@@ -510,7 +570,8 @@ kypost_tenancy.orgs SELECT, INSERT, UPDATE, DELETE
 	tenancy.ApplyForeignOrg
 	tenancy.ApplyOrg
 	tenancy.BindUserAccount
-	tenancy.DeletedOrgs
+	tenancy.DeletedOrgsToPurge
+	tenancy.Gate.FilesAllowed
 	tenancy.KnownOrg
 	tenancy.LookupOrg
 	tenancy.MarkPolled
@@ -519,6 +580,7 @@ kypost_tenancy.orgs SELECT, INSERT, UPDATE, DELETE
 	tenancy.StorageReportOrgs
 	tenancy.forgetRestored
 kypost_tenancy.org_poll SELECT, INSERT, UPDATE, DELETE
+	tenancy.LastPoll
 	tenancy.MarkPolled
 	tenancy.forgetRestored
 kypost_tenancy.foreign_orgs SELECT, INSERT, UPDATE, DELETE
@@ -539,6 +601,7 @@ kypost_tenancy.receiving_gateways SELECT, INSERT, UPDATE, DELETE
 kypost_tenancy.send_domains SELECT, INSERT, UPDATE, DELETE
 	backup.restoredProbes
 	tenancy.ExternalRecipients
+	tenancy.SendDomains
 	tenancy.SetSendDomains
 	tenancy.forgetRestored
 kypost_tenancy.org_storage SELECT, INSERT, UPDATE, DELETE
@@ -563,7 +626,9 @@ kypost_ingress.archived SELECT, INSERT, UPDATE, DELETE
 	ingress.Store.expire
 	ingress.archive
 	ingress.archivedDelivery
-	ingress.eachArchived
+	ingress.foundArchived
+	ingress.readArchived
+	ingress.uninitialised
 kypost_ingress.bindings SELECT, INSERT, UPDATE, DELETE
 	ingress.Store.Complete
 	ingress.Store.HeldBytes
@@ -571,11 +636,11 @@ kypost_ingress.bindings SELECT, INSERT, UPDATE, DELETE
 	ingress.Store.Obligations
 	ingress.Store.PendingMailboxes
 	ingress.Store.PurgeLeft
-	ingress.Store.PurgeMailboxes
 	ingress.Store.Quarantine
 	ingress.Store.ResolveQuarantined
 	ingress.Store.SetTenancy
 	ingress.Store.bind
+	ingress.Store.purgeMailboxes
 	ingress.addForwardReceipts
 	ingress.archive
 	ingress.currentBindings
@@ -593,8 +658,8 @@ kypost_ingress.copy_receipts SELECT, INSERT, UPDATE, DELETE
 	ingress.Store.HeldBytes
 	ingress.Store.HeldBytesByMailbox
 	ingress.Store.PurgeLeft
-	ingress.Store.PurgeMailboxes
 	ingress.Store.admitPayload
+	ingress.Store.purgeMailboxes
 	ingress.readCopyReceipts
 	ingress.saveCopyReceipts
 	ingress.settleMailBlocks
@@ -625,16 +690,17 @@ kypost_ingress.deliveries SELECT, INSERT, UPDATE, DELETE
 	ingress.archive
 	ingress.migrateArchive
 	ingress.readDelivery
+	ingress.uninitialised
 	sso.nativeHeldRecipients
 	sso.validateNativeReceiving
 kypost_ingress.delivery_orgs SELECT, INSERT, UPDATE, DELETE
 	ingress.Store.Complete
 	ingress.Store.PendingMailboxes
 	ingress.Store.PurgeLeft
-	ingress.Store.PurgeMailboxes
 	ingress.Store.SetTenancy
 	ingress.Store.admitOrgPayload
 	ingress.Store.bindOrg
+	ingress.Store.purgeMailboxes
 	ingress.settleMailBlocks
 kypost_ingress.limits SELECT, INSERT, UPDATE, DELETE
 	ingress.adoptLimits
@@ -651,23 +717,49 @@ kypost_ingress.org_block_spends SELECT, INSERT, UPDATE, DELETE
 kypost_ingress.routes SELECT, INSERT, UPDATE, DELETE
 	ingress.DeactivateRoutes
 	ingress.Store.PurgeLeft
-	ingress.Store.PurgeMailboxes
 	ingress.Store.bind
+	ingress.Store.purgeMailboxes
 	ingress.Store.setRoute
 	ingress.currentBindings
+	ingress.uninitialised
 	sso.validateNativeReceiving
 kypost_ingress.sealed SELECT, INSERT, UPDATE, DELETE
 	ingress.Store.AcceptStamped
+	ingress.Store.ClaimCalendarPart
 	ingress.Store.Complete
 	ingress.Store.HeldBytes
 	ingress.Store.HeldBytesByMailbox
 	ingress.Store.ListQuarantined
 	ingress.Store.PurgeLeft
-	ingress.Store.PurgeMailboxes
+	ingress.Store.addCalendarPart
 	ingress.Store.admitOrgPayload
 	ingress.Store.admitPayload
+	ingress.Store.purgeMailboxes
+	ingress.Store.saveCalendarPart
 	ingress.readCopies
 	ingress.settleMailBlocks
+kypost_ingress.calendar_keys SELECT, INSERT, UPDATE, DELETE
+	backup.restoredProbes
+	ingress.ForgetCalendarKeys
+	ingress.Store.CalendarKeyOf
+	ingress.Store.ClaimCalendarKeys
+	ingress.Store.SetCalendarKey
+	ingress.Store.calendarInvitationsFull
+	ingress.wantCalendarKey
+kypost_ingress.calendar_parts SELECT, INSERT, UPDATE, DELETE
+	ingress.Store.ClaimCalendarPart
+	ingress.Store.FinishCalendarPart
+	ingress.Store.PruneCalendar
+	ingress.Store.addCalendarPart
+kypost_ingress.calendar_invitations SELECT, INSERT, UPDATE, DELETE
+	ingress.Store.HasInvitation
+	ingress.Store.PruneCalendar
+	ingress.Store.addCalendarPart
+	ingress.Store.calendarInvitationsFull
+kypost_ingress.calendar_missed SELECT, INSERT, UPDATE, DELETE
+	ingress.Store.MissedCalendarParts
+	ingress.Store.PruneCalendar
+	ingress.missCalendarPart
 
 [platform] Platform: no tenant's rows; ends when no other area is left
 kypost_catalog.stores SELECT
@@ -676,12 +768,13 @@ kypost_catalog.stores SELECT
 	dbbackend.CatalogUnderForTest
 	dbbackend.CreateSchemaTx
 	dbbackend.DirectoryTombstoned
-	dbbackend.Exists
+	dbbackend.DirsUnder
 	dbbackend.ExportSQLite
 	dbbackend.KindBytes
 	dbbackend.Open
 	dbbackend.ProvisionFixed
 	dbbackend.ReadOnlySchemas
+	dbbackend.RelistDevices
 	dbbackend.Remove
 	dbbackend.RemoveFileForTest
 	dbbackend.RowCounts
@@ -691,13 +784,24 @@ kypost_catalog.stores SELECT
 	dbbackend.StoreStamps
 	dbbackend.Stores
 	dbbackend.TombstoneDir
+	dbbackend.TrackDevices
 	dbbackend.Unstage
+	dbbackend.catalogKind
+	dbbackend.deviceAccountSQL
+	dbbackend.devicesDDL
 	dbbackend.dropStaleTestSchemas
 	dbbackend.dropTx
 	dbbackend.tombstoneQuery
+	dbbackend.trackDevicesTx
+	dbbackend.unlistAccounts
 	mailbox.touchOutboxStamp
 	sso.LifecycleStore.admitOpenMailboxTablePG
 	sso.buildAuthorityPostgres
+	users.Store.HoldPreparedStorage
+kypost_catalog.commit_marks SELECT, INSERT, DELETE
+	pgdialect.ConsumeMark
+	pgdialect.PruneMarks
+	pgdialect.leaveMark
 kypost_catalog.releases SELECT
 	dbbackend.checkRelease
 kypost_state.meta SELECT, INSERT, UPDATE, DELETE
@@ -768,7 +872,6 @@ kypost_state.replica_instances SELECT, INSERT, UPDATE, DELETE
 	state.Store.LiveInstances
 	state.Store.RegisterInstance
 kypost_state.sso_native_flows SELECT, INSERT, UPDATE, DELETE
-	state.Store.ConsumeNativeFlow
 	state.Store.PruneExpiredNativeFlows
 kypost_state.peer_complaint_pins SELECT, INSERT, UPDATE, DELETE
 	state.Store.ComplaintEndpoint

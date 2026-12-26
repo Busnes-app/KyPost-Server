@@ -11,6 +11,68 @@ export type OutboundFiles = { localDomains: string[]; allowed: boolean };
 
 export const FILES_WARMUP = "New accounts can't send files until 7 days after their first payment.";
 
+/** Attributes that are words, never an address. */
+const WORDS = new Set(["alt", "title", "aria-label", "placeholder", "value"]);
+/** Attributes that hold addresses among other text. */
+const MIXED = new Set(["style", "srcset", "imagesrcset", "srcdoc"]);
+/** Elements whose content is text, whatever it looks like. */
+const TEXT_ONLY = new Set(["style", "script", "textarea", "title", "xmp", "iframe", "noembed", "noframes"]);
+/** The named characters that can be part of "data:" or are skipped in an address. */
+const NAMED: Record<string, string> = { "&colon;": ":", "&tab;": "", "&newline;": "" };
+
+function isFile(attribute: string, value: string): boolean {
+  if (WORDS.has(attribute)) return false;
+  const address = value
+    .replace(/&#(?:x([0-9a-f]+)|([0-9]+));?/gi, (_, hex, dec) => {
+      const code = parseInt(hex ?? dec, hex ? 16 : 10);
+      return code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&(?:colon|tab|newline);/gi, (name) => NAMED[name.toLowerCase()])
+    .replace(/[\x00-\x20]/g, "")
+    .toLowerCase();
+  return MIXED.has(attribute) ? address.includes("data:") : address.startsWith("data:");
+}
+
+/**
+ * How many files are inside the text itself: data: addresses, as a pasted picture is one. It
+ * reads the text only and never builds a page from it. The server refuses the same ones where it
+ * can read the message (outboundscan.htmlFile); testdata/files-in-text.json holds both to it.
+ */
+export function filesInText(html: string): number {
+  const opening = /<!--|<([a-z][^\s/>]*)/gi;
+  const attribute = /[\s/]*([^\s/>][^\s/>=]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"'][^\s>]*)))?/y;
+  let files = 0;
+  for (let found = opening.exec(html); found; found = opening.exec(html)) {
+    if (!found[1]) {
+      const end = html.indexOf("-->", found.index + 4);
+      if (end < 0) break;
+      opening.lastIndex = end + 3;
+      continue;
+    }
+    const tag = found[1].toLowerCase();
+    let file = false;
+    let at = opening.lastIndex;
+    attribute.lastIndex = at;
+    for (let a = attribute.exec(html); a; a = attribute.exec(html)) {
+      file ||= isFile(a[1].toLowerCase(), a[2] ?? a[3] ?? a[4] ?? "");
+      at = attribute.lastIndex;
+    }
+    const close = /[\s/]*>/y;
+    close.lastIndex = at;
+    if (!close.test(html)) break; // it never ends, so nothing shows it or what follows
+    opening.lastIndex = close.lastIndex;
+    if (TEXT_ONLY.has(tag)) {
+      const ending = new RegExp(`</${tag}`, "gi");
+      ending.lastIndex = close.lastIndex;
+      const end = ending.exec(html)?.index ?? html.length;
+      file ||= tag === "style" && isFile("style", html.slice(close.lastIndex, end));
+      opening.lastIndex = end;
+    }
+    if (file) files++;
+  }
+  return files;
+}
+
 /**
  * Why these files can't go to these recipients, or "" when they can. Checked
  * before anything is encrypted: once it is, the server can't see the files.
@@ -43,7 +105,24 @@ export function externalSendRefusal(error: unknown): { message: string; billingU
   return { message: `${body.error}.${recipients.length ? ` Not sent to: ${recipients.join(", ")}.` : ""} Nothing was sent.`, billingURL };
 }
 
+/** The recipients a hosted server refused readable or wrongly encrypted copies for, or null for any other error. */
+export function encryptionRequiredFrom409(error: unknown): string[] | null {
+  if (!(error instanceof HttpError) || error.status !== 409) return null;
+  const body = error.body as { code?: unknown; recipients?: unknown } | undefined;
+  if (body?.code !== "encryption_required") return null;
+  return Array.isArray(body.recipients) ? body.recipients.filter((r): r is string => typeof r === "string") : [];
+}
+
+/** Why isn't known: setup not finished, a masked address, or no such address all look alike. */
+export function unreachableText(addresses: string[]): string {
+  return `${addresses.join(", ")} can't get mail from here: there is no encryption key for ${addresses.length > 1 ? "these addresses" : "this address"} yet, or no such address.`;
+}
+
 export function mailSendErrorMessage(error: unknown): string {
+  const changing = encryptionRequiredFrom409(error);
+  const noKey = changing && (error as HttpError).body as { noKey?: unknown } | null;
+  if (noKey && Array.isArray(noKey.noKey) && noKey.noKey.length > 0) return `${unreachableText(noKey.noKey.map(String))} Nothing was sent.`;
+  if (changing) return `The encryption key for ${changing.join(", ") || "a recipient"} just changed. Nothing was sent. Try sending again.`;
   const external = externalSendRefusal(error);
   if (external) return external.message;
   if (error instanceof HttpError && error.status === 422) {
@@ -52,6 +131,11 @@ export function mailSendErrorMessage(error: unknown): string {
         "error" in body && typeof body.error === "string" && body.error.trim()) {
       return body.error;
     }
+  }
+  // The server's own words about mail that didn't go out, without the status number.
+  if (error instanceof HttpError && error.status === 503 && typeof error.body === "object" && error.body !== null &&
+      "outboxId" in error.body && "error" in error.body && typeof error.body.error === "string" && error.body.error.trim()) {
+    return error.body.error;
   }
   return toErrorMessage(error, "failed to send email");
 }

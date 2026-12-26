@@ -139,16 +139,22 @@ func runReceivingServeSocket(guard *restoreGuard) error {
 		if err := awaitRestoreRun(ctx, r.state); err != nil {
 			return err
 		}
-		if err := r.openHostedSorter(); err != nil {
+		if err := errors.Join(r.openCalendarParts(), r.openHostedSorter()); err != nil {
 			return err
 		}
+	}
+	defer dbbackend.EndLimits()
+	if err := dbbackend.LimitSessions(ctx); err != nil {
+		return err
 	}
 	ln, err := listenReceiving(receivingSocket())
 	if err != nil {
 		return err
 	}
+	defer ln.Close()
 	slog.Info("receiving server listening", "actor", receivingGateway, "task_id", "native-receiving")
 	ctx, ended := guard.watch(ctx, r.state)
+	defer r.startArrivalKeyCheck(ctx)()
 	return ended(serveReceiving(ctx, ln, func(conn net.Conn) { r.serveConn(conn.(*net.UnixConn)) }))
 }
 

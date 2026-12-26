@@ -9,10 +9,10 @@ import (
 func TestNewWriteScopesDistinctAndOrdered(t *testing.T) {
 	// Existing scope numbers must never shift across rolling upgrades.
 	if SendOrg != 1 || SessionUser != 2 || SESMessage != 3 || SESAccount != 4 || IngressDelivery != 5 || ScheduledUser != 6 || MaskedOrg != 7 ||
-		VolOwner != 8 || TenancyStorageOrg != 9 || IngressRoute != 10 || MailboxWrite != 11 || UserStateWrite != 12 {
+		VolOwner != 8 || TenancyStorageOrg != 9 || IngressRoute != 10 || MailboxWrite != 11 || UserStateWrite != 12 || KeyLookupOrg != 13 {
 		t.Fatalf("existing write scope numbering shifted")
 	}
-	scopes := []WriteScope{SendOrg, SessionUser, SESMessage, SESAccount, IngressDelivery, ScheduledUser, MaskedOrg, VolOwner, TenancyStorageOrg, IngressRoute, MailboxWrite, UserStateWrite}
+	scopes := []WriteScope{SendOrg, SessionUser, SESMessage, SESAccount, IngressDelivery, ScheduledUser, MaskedOrg, VolOwner, TenancyStorageOrg, IngressRoute, MailboxWrite, UserStateWrite, KeyLookupOrg}
 	seen := map[WriteKey]WriteScope{}
 	for _, sc := range scopes {
 		k := sc.Key("same-id")

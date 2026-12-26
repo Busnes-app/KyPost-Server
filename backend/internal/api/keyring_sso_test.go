@@ -130,6 +130,10 @@ func TestKeyringSignInBindingAndAllowance(t *testing.T) {
 			t.Fatalf("flow cookie ttl %d, size %d", c.MaxAge, len(c.Value))
 		}
 	}
+	state, _, _ := strings.Cut(strings.TrimPrefix(start.Result().Header.Get("Set-Cookie"), ssoCookieName+"="), "|")
+	if _, live := srv.ssoStates.take(state, time.Now().Add(keyringFlowTTL-time.Second)); !live {
+		t.Fatal("the sign-in's record ends before its cookie")
+	}
 
 	cookie, rec := keyringSignIn(t, srv, idp, hostedClaims(true), pk)
 	if cookie == nil || rec.Code != http.StatusFound || rec.Header().Get("Location") != "/read" {

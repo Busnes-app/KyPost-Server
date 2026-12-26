@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -11,7 +13,6 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
-	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
@@ -62,19 +63,8 @@ func TestOrgUsagesSharedSumsEachOrg(t *testing.T) {
 		t.Errorf("unreadable org: sums %v, failed %v", sums, failed)
 	}
 
-	// Push routing names the subscriber's account and nothing for a miss;
-	// with no body tombstone, failed read or token backfill due, no pass opens a
+	// With no body tombstone, failed read or token backfill due, no pass opens a
 	// mailbox (srv has no lifecycle to open one with).
-	if _, err := e.Super.Exec(ctx, `UPDATE kypost_user_state.scopes SET subscriber_id = 'sub-3' WHERE scope_id = 'u3'`); err != nil {
-		t.Fatal(err)
-	}
-	for _, c := range []struct {
-		key, user string
-	}{{"sub-3", "u3"}, {"sub-unknown", ""}, {"", ""}} {
-		if user, ok := srv.lookupUserByRouteShared(ctx, state.RouteSubscriber, c.key); user != c.user || ok != (c.user != "") {
-			t.Errorf("subscriber %q: (%q, %t), want %q", c.key, user, ok, c.user)
-		}
-	}
 	var after mailbox.MailboxRef
 	if n := srv.sweepBodiesShared(ctx, time.Now(), &after); n != 0 {
 		t.Errorf("body sweep with nothing due deleted %d", n)
@@ -121,6 +111,15 @@ func TestBodySweepPassSharedPagesPastFailingMailboxes(t *testing.T) {
 		if got := pass(); !slices.Equal(got, want) {
 			t.Fatalf("pass %d swept %v, want %v", i+1, got, want)
 		}
+	}
+	// While a restore hold stands no mailbox is opened (this server has no lifecycle to open
+	// one with).
+	srv := &Server{stateDir: t.TempDir()}
+	if err := os.WriteFile(filepath.Join(srv.stateDir, sso.NativeRestoreHoldFile), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n := srv.sweepBodiesShared(ctx, time.Now(), new(mailbox.MailboxRef)); n != 0 {
+		t.Fatalf("the sweep deleted %d under a restore hold", n)
 	}
 	after, bodySweepPages = mailbox.MailboxRef{}, 3
 	if got := pass(); !slices.Equal(got, []string{"orgA/f1", "orgA/f2", "orgA/f3", "orgB/b1"}) || after != (mailbox.MailboxRef{}) {

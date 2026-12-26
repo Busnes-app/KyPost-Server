@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"strings"
+	"time"
 )
 
 // The root store's tables keyed by an account's user_id (tenancy design, Store inventory,
@@ -22,6 +23,7 @@ var (
 		`DELETE FROM import_jobs WHERE user_id = ?`, `DELETE FROM ses_messages WHERE user_id = ?`,
 		`DELETE FROM ses_events WHERE user_id = ?`, `DELETE FROM ses_suppressions WHERE user_id = ?`,
 		`DELETE FROM ses_pauses WHERE user_id = ?`, `DELETE FROM calendar_sealed_sends WHERE user_id = ?`,
+		`DELETE FROM calendar_open_invites WHERE user_id = ?`, `DELETE FROM calendar_invite_counts WHERE user_id = ?`,
 		`DELETE FROM revoked_native_devices WHERE user_id = ?`}
 	purgeCount = `SELECT (SELECT count(*) FROM junk_sender_links WHERE actor_account_id=?)
  + (SELECT count(*) FROM junk_senders WHERE actor_account_id=?)
@@ -40,11 +42,13 @@ var (
  + (SELECT count(*) FROM ses_suppressions WHERE user_id = ?)
  + (SELECT count(*) FROM ses_pauses WHERE user_id = ?)
  + (SELECT count(*) FROM calendar_sealed_sends WHERE user_id = ?)
+ + (SELECT count(*) FROM calendar_open_invites WHERE user_id = ?)
+ + (SELECT count(*) FROM calendar_invite_counts WHERE user_id = ?)
  + (SELECT count(*) FROM revoked_native_devices WHERE user_id = ?)`
 )
 
-// PurgeUsers deletes every root-store row of the accounts, in one transaction. Multi-tenant
-// only (the org purge).
+// PurgeUsers deletes every root-store row of the accounts, in one transaction, and keeps of
+// each tombstone only what names nobody (keepErasedDevices). Multi-tenant only (the org purge).
 func (s *Store) PurgeUsers(ctx context.Context, ids []string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -52,6 +56,9 @@ func (s *Store) PurgeUsers(ctx context.Context, ids []string) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	for _, id := range ids {
+		if err := keepErasedDevices(ctx, tx, id, time.Now()); err != nil {
+			return err
+		}
 		for _, q := range purgeDeletes {
 			if _, err := tx.ExecContext(ctx, q, id); err != nil {
 				return err

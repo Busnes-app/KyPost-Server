@@ -41,7 +41,7 @@ Content-Type: application/json
 | 409 `kycalendar_off` | Fall back to mail (2), with the confirmation. Also the answer when the user has no KyCalendar account. |
 | 404 `no_event` | Fall back to mail (2), with the confirmation. KyCalendar never received this invitation (not DKIM-aligned, encrypted, or older than pairing). |
 | 409 `conflict` | "The event changed since this invitation." Reload the attachment and answer again. |
-| anything else (400 `bad_request`/`bad_partstat`, 404 `not_found`, 422 `not_invitation`/`not_invited`, 502 `kycalendar_unavailable`, 507 `quota`, network error) | Show the server's `error` text, or "KyCalendar could not be reached; try again." Re-enable the buttons. Send no mail. |
+| anything else (400 `bad_request`/`bad_partstat`, 403 `address_changed`, 404 `not_found`, 422 `not_invitation`/`not_invited`, 502 `kycalendar_unavailable`, 507 `quota`, network error) | Show the server's `error` text, or "KyCalendar could not be reached; try again." Re-enable the buttons. Send no mail. |
 
 ## 2. Mail fallback, after the user confirms
 
@@ -60,6 +60,15 @@ POST /api/mail/send
 - `attendee` is the first of the user's own addresses for this mailbox that
   the invitation lists as an ATTENDEE (case-insensitive), else the primary
   address. Without one, do not send.
+- Hosted servers refuse other recipients and attachments (400), and write the
+  reply, the body and the subject's verb themselves, in the form below. From the
+  client's REPLY they take only UID (at most 1,000 bytes, returned exactly as written),
+  SEQUENCE, RECURRENCE-ID (with VALUE and TZID), ORGANIZER, ATTENDEE and PARTSTAT, and
+  from the subject the title, cut after 120 characters. ATTENDEE must be the address
+  the answer is sent from (`from`, else the mailbox's own), or the answer is 400.
+- **Limit:** the server does not compare the answer with the invitation: it can't read an
+  encrypted one. The title and the UID are therefore the client's words, not checked ones.
+  The answer is not end-to-end encrypted, so nothing else a user writes belongs in it.
 - Subject verbs are `Accepted`, `Tentative` and `Declined`. The title is the
   SUMMARY with whitespace collapsed, or `Invitation` when there is none.
 - Body verbs are `accepted`, `tentatively accepted` and `declined`.

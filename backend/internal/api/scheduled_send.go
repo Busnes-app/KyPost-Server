@@ -77,6 +77,8 @@ const (
 	reasonLost     = "the scheduled message could not be opened; nothing was sent"
 	reasonGone     = "the account was removed; nothing was sent"
 	reasonNoDraft  = "it could not be saved to Drafts for a week; nothing was sent"
+	reasonNoKey    = "An address on this server has no encryption key any more, or doesn't exist, so nothing was sent."
+	reasonEncrypt  = "A recipient can now receive encrypted mail. Open the draft and send it again."
 	reasonName     = "the name beside your address is no longer allowed; review it and send again"
 )
 
@@ -217,13 +219,10 @@ func writeEncryptedDraftRequired(w http.ResponseWriter, msg string) {
 // scheduledDraft is what returns to Drafts if the send cannot go out. An
 // account whose drafts are encrypted, or an encrypted send, never gets a
 // plaintext one: the browser's pgpDraft, else the self-encrypted Sent copy.
-func scheduledDraft(w http.ResponseWriter, req mailRequest, u users.User, encryptedCopy []byte) (imapadapter.DraftMessage, bool) {
+func (s *Server) scheduledDraft(w http.ResponseWriter, req mailRequest, u users.User, encryptedCopy []byte) (imapadapter.DraftMessage, bool) {
 	if req.PGPDraft != "" {
-		if err := validatePGPMimeDeliveryShape(req.PGPDraft); err != nil {
-			http.Error(w, "encrypted draft: "+err.Error(), http.StatusBadRequest)
-			return imapadapter.DraftMessage{}, false
-		}
-		return imapadapter.DraftMessage{To: req.To, Subject: pgpmail.OuterPlaceholderSubject, Raw: []byte(req.PGPDraft)}, true
+		raw, ok := s.encryptedDraft(w, "send", req.PGPDraft, savedCopyReadableMessage)
+		return imapadapter.DraftMessage{To: req.To, Subject: pgpmail.OuterPlaceholderSubject, Raw: raw}, ok
 	}
 	if u.PGPProtection() == users.PGPProtectionClient {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "scheduling needs an encrypted copy of the draft; reload this client", "clientSideNeeded": true})
@@ -619,6 +618,7 @@ func (s *Server) dispatchScheduled(ctx context.Context, j scheduledJob, now func
 	if j.Native {
 		// The outbox worker delivers it and files Sent; the job ID is the row's.
 		err := s.nativeOutbound().Queue(ctx, j.Mailbox, j.ID, j.Job)
+		var unencrypted *encryptionRequired
 		switch {
 		case err == nil:
 			if j.Delayed {
@@ -635,6 +635,11 @@ func (s *Server) dispatchScheduled(ctx context.Context, j scheduledJob, now func
 			return retry, reasonHeld
 		case sso.Refused(err), errors.Is(err, state.ErrSendTooLarge), errors.Is(err, state.ErrSendPaused), errors.As(err, new(*state.SuppressedError)):
 			return state.ScheduledReturning, err.Error()
+		case errors.As(err, &unencrypted):
+			if len(unencrypted.noKey) > 0 {
+				return state.ScheduledReturning, reasonNoKey
+			}
+			return state.ScheduledReturning, reasonEncrypt
 		case errors.Is(err, sso.ErrNativeOutboundStale):
 			return state.ScheduledReturning, reasonSender
 		case errors.Is(err, state.ErrNativeSendDevice):
@@ -685,6 +690,9 @@ func (s *Server) scheduledAuthority(ctx context.Context, j scheduledJob, now tim
 	}
 	if !u.Active || u.MustChangePassword || u.NativeSendEpoch != j.Job.NativeSendEpoch || (s.multiTenant() && u.OrgID == "") {
 		return reasonAccount, nil
+	}
+	if u.Paused {
+		return reasonHeld, nil
 	}
 	if sso.SenderAuthorityCurrent(u, j.Job) != nil {
 		return reasonKeys, nil
@@ -763,7 +771,14 @@ func (s *Server) saveScheduledDraft(ctx context.Context, key []byte, row state.S
 	if mailboxID == j.UserID {
 		mailboxID = ""
 	}
-	client, err := s.mailboxMailClient(j.UserID, mailboxID)
+	// A shared mailbox may have passed on since: the draft stays in the mailbox.
+	owner := j.UserID
+	if mailboxID != "" {
+		if now, err := s.extraMailboxOwner(mailboxID); err == nil && now != "" {
+			owner = now
+		}
+	}
+	client, err := s.mailboxMailClient(owner, mailboxID)
 	if err == nil {
 		err = client.SaveDraft(ctx, j.Draft)
 	}

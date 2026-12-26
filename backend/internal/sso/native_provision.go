@@ -16,6 +16,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 var ErrNativeProvisioning = errors.New("native provisioning refused; preserve storage and reconcile verified identity, domain and address ownership")
@@ -42,9 +43,12 @@ type NativeAssignment struct {
 	// the administrator role. Hashed into the recovery authority digest.
 	LegacyMixedUse bool `json:"legacyMixedUse,omitempty"`
 	// extra marks an administrator-created mailbox: Owner.Mailbox is its own
-	// ID and its storage is under $STATE/mailboxes, not $STATE/users.
+	// ID and its storage is under $STATE/mailboxes, not $STATE/users. Its Owner is
+	// its founder, whom its storage is bound to; UserID is who owns it now.
 	extra bool
 	user  string
+	// Kept is the extra mailbox's nativeLedgerMailbox.Kept.
+	Kept string `json:"-"`
 }
 
 // UserID is the owning account's ID (the primary mailbox ID).
@@ -106,6 +110,15 @@ type nativeLedgerMailbox struct {
 	StateRoot string         `json:"stateRoot"`
 	Limits    mailbox.Limits `json:"limits"`
 	Source    string         `json:"source,omitempty"`
+	// HandedTo is the key of the account that owns a handed-over extra mailbox now, ""
+	// while its founder (Owner) does. Only the v3 store records it.
+	HandedTo string `json:"handedTo,omitempty"`
+	// Kept is MembersOpen or MembersPaused while an extra mailbox is there for its members
+	// although its owner cannot use it, else "" (mailbox_handover.go).
+	Kept string `json:"kept,omitempty"`
+	// Passed is set from the commit of a hand-over until all that belongs to it is done
+	// outside the ledger (finishHandOvers).
+	Passed passedFrom `json:"-"`
 }
 
 type nativeLedgerAddress struct {
@@ -221,6 +234,10 @@ func validateNativeLedger(l nativeLedger) (nativeAssignments, int, error) {
 	// above gave every account ID its own primary mailbox).
 	for id, m := range l.Mailboxes {
 		key := directoryKey(m.Owner.Issuer, m.Owner.Subject)
+		if _, owned := l.Accounts[m.account()]; m.HandedTo != "" && !owned || !m.passedOnValid() ||
+			m.Passed.User != "" && (l.Mailboxes[m.Passed.User].Kind != "primary" || l.Accounts[m.account()].PrimaryMailbox == m.Passed.User) {
+			return nativeAssignments{}, 2, ErrNativeProvisioning
+		}
 		if a, ok := l.Accounts[key]; ok && a.PrimaryMailbox == id && m.Kind == "primary" {
 			continue
 		}
@@ -250,7 +267,7 @@ func (f nativeAssignments) mailbox(id string) (NativeAssignment, nativeLedgerMai
 // empty), whose lookup scans every address.
 func (f nativeAssignments) mailboxStorage(id string) (NativeAssignment, nativeLedgerMailbox, bool) {
 	m, ok := f.stored.Mailboxes[id]
-	a, owned := f.Accounts[directoryKey(m.Owner.Issuer, m.Owner.Subject)]
+	a, owned := f.Accounts[m.account()]
 	if !ok || !owned || m.Kind == "primary" && a.Owner.Mailbox != id || m.Kind != "primary" && m.Kind != "extra" {
 		return NativeAssignment{}, m, false
 	}
@@ -261,8 +278,9 @@ func (f nativeAssignments) mailboxStorage(id string) (NativeAssignment, nativeLe
 		return NativeAssignment{}, m, false
 	}
 	a.user = a.Owner.Mailbox
-	a.Owner.Mailbox, a.StateRoot, a.Limits, a.Source, a.extra = id, m.StateRoot, m.Limits, m.Source, true
-	a.Address = ""
+	a.Owner = mailbox.Owner{Issuer: m.Owner.Issuer, Subject: m.Owner.Subject, Mailbox: id}
+	a.StateRoot, a.Limits, a.Source, a.extra = m.StateRoot, m.Limits, m.Source, true
+	a.Kept, a.Address = m.Kept, ""
 	return a, m, true
 }
 
@@ -487,7 +505,8 @@ func deactivateRoutes(root string, inactive map[string]int64) error {
 }
 
 // syncAddressStates is the level-triggered desired-state rule: active iff the
-// owner is active, has no administrator role (or is legacyMixedUse) and the
+// owner is active, has no administrator role (or is legacyMixedUse), or the
+// mailbox is kept open for its members (Kept), and the
 // domain is configured, not retired; reserved stays reserved. Every change
 // bumps the generation. It returns each non-active address's generation.
 // The v3 backend writes only the rows this changes, and only their routes
@@ -530,11 +549,14 @@ func (s *LifecycleStore) syncAddressStates(l *nativeLedger, directory map[string
 
 func (l nativeLedger) desiredActive(address, mailboxID string, directory map[string]DirectoryState, domains NativeDomainSet) bool {
 	m := l.Mailboxes[mailboxID]
-	key := directoryKey(m.Owner.Issuer, m.Owner.Subject)
+	key := m.account()
 	d := directory[key]
 	_, configured := domains.Domains[AddressDomain(address)]
 	// An extra mailbox routes only once prepared and while not disabled.
 	enabled := m.Kind != "extra" || m.State == "active" && m.Source != ""
+	if m.Kept != "" {
+		return configured && enabled // whoever owns it (passOn)
+	}
 	return configured && enabled && d.Active && d.Resource != nil && (!HasAdminRole(d.Resource.Roles) || l.Accounts[key].LegacyMixedUse)
 }
 
@@ -612,33 +634,62 @@ func (s *LifecycleStore) NativeMailboxAssignment(mailboxID string) (a NativeAssi
 	return a, ok, err
 }
 
+// NativeMailboxUser is the account that owns the mailbox now, "" when the ledger has none.
+func (s *LifecycleStore) NativeMailboxUser(ctx context.Context, mailboxID string) (user string, err error) {
+	err = s.authority().View(ctx, func(r authorityReader) error {
+		a, _, _, err := r.Mailbox(mailboxID)
+		user = a.UserID()
+		return err
+	})
+	return user, err
+}
+
 // ReconcileNativeMailbox is the blocking internal compatibility wrapper.
 // The caller proves domain authority and that localID is the NEW account bound
 // to this issuer/subject, before publishing that account to ordinary state users.
 // SCIM email is only a requested primary address, never domain proof or aliases.
 func (s *LifecycleStore) ReconcileNativeMailbox(stateRoot, issuer, subject, localID, verifiedDomain string, limits mailbox.Limits) (NativeAssignment, error) {
-	return s.reconcileNativeMailbox(stateRoot, issuer, subject, localID, verifiedDomain, limits, mailbox.PrepareAccount)
+	return s.ReconcileNativeMailboxContext(context.Background(), stateRoot, issuer, subject, localID, verifiedDomain, limits)
 }
 
 func (s *LifecycleStore) ReconcileNativeMailboxContext(ctx context.Context, stateRoot, issuer, subject, localID, verifiedDomain string, limits mailbox.Limits) (NativeAssignment, error) {
-	return s.reconcileNativeMailboxContext(ctx, stateRoot, issuer, subject, localID, verifiedDomain, limits, false, func(root string, owner mailbox.Owner, address string, limits mailbox.Limits) (string, error) {
-		return mailbox.PrepareAccountContext(ctx, root, owner, address, limits)
-	})
+	return s.reconcileNativeMailboxContext(ctx, stateRoot, issuer, subject, localID, verifiedDomain, limits, false, mailbox.PrepareAccountContext)
 }
+
+// prepareStorage makes or finishes an account's storage, under the held locks of the context
+// it is given, and returns its source, "" if there is none to acknowledge.
+type prepareStorage func(ctx context.Context, root string, owner mailbox.Owner, address string, limits mailbox.Limits) (string, error)
 
 // DisableNativeMailboxContext records a deactivation without domain proof. It
 // refuses, changing nothing, if the subject is active again by the time the
-// directory fence is held: reactivation needs allocation's fresh proof.
-func (s *LifecycleStore) DisableNativeMailboxContext(ctx context.Context, stateRoot, issuer, subject, localID, addressDomain string, limits mailbox.Limits) (NativeAssignment, error) {
-	return s.reconcileNativeMailboxContext(ctx, stateRoot, issuer, subject, localID, addressDomain, limits, true, nil)
+// directory fence is held: reactivation needs allocation's fresh proof. An account whose
+// allocation stopped before its acknowledgement is finished first, so the ledger and the
+// account always name the same source.
+func (s *LifecycleStore) DisableNativeMailboxContext(ctx context.Context, stateRoot, issuer, subject, localID, addressDomain string, limits mailbox.Limits, accounts *users.Store) (NativeAssignment, error) {
+	if accounts == nil {
+		return NativeAssignment{}, ErrNativeProvisioning
+	}
+	finish := func(ctx context.Context, root string, owner mailbox.Owner, address string, limits mailbox.Limits) (string, error) {
+		u, err := accounts.Get(owner.Mailbox)
+		if errors.Is(err, users.ErrNotFound) || err == nil && u.NativeMailboxSource == "" {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		return finishAccount(u)(ctx, root, owner, address, limits)
+	}
+	return s.reconcileNativeMailboxContext(ctx, stateRoot, issuer, subject, localID, addressDomain, limits, true, finish)
 }
 
-func (s *LifecycleStore) reconcileNativeMailbox(stateRoot, issuer, subject, localID, domain string, limits mailbox.Limits, prepare func(string, mailbox.Owner, string, mailbox.Limits) (string, error)) (NativeAssignment, error) {
-	ctx := context.Background()
-	return s.reconcileNativeMailboxContext(ctx, stateRoot, issuer, subject, localID, domain, limits, false, prepare)
+// finishAccount completes the storage of an account that exists. It never builds any.
+func finishAccount(u users.User) prepareStorage {
+	return func(ctx context.Context, root string, owner mailbox.Owner, address string, limits mailbox.Limits) (string, error) {
+		return mailbox.FinishAccountContext(ctx, root, owner, address, limits, u.NativeMailboxSource)
+	}
 }
 
-func (s *LifecycleStore) reconcileNativeMailboxContext(ctx context.Context, stateRoot, issuer, subject, localID, domain string, limits mailbox.Limits, disableOnly bool, prepare func(string, mailbox.Owner, string, mailbox.Limits) (string, error)) (NativeAssignment, error) {
+func (s *LifecycleStore) reconcileNativeMailboxContext(ctx context.Context, stateRoot, issuer, subject, localID, domain string, limits mailbox.Limits, disableOnly bool, prepare prepareStorage) (NativeAssignment, error) {
 	var result NativeAssignment
 	if stateRoot == "" || !fsutil.SafePathComponent(localID) || !directoryIdentifier(issuer) || !directoryIdentifier(subject) || !nativeDomain(domain) || limits.MessageBytes <= 0 || limits.MessageBytes > mailmsg.MaxInboundMessageBytes || limits.PayloadBytes < limits.MessageBytes || limits.Records <= 0 {
 		return result, ErrNativeProvisioning
@@ -660,7 +711,7 @@ func (s *LifecycleStore) reconcileNativeMailboxContext(ctx context.Context, stat
 
 // domain is the freshly proven domain; "" means the requested primary is not on
 // a configured domain, which is recorded as a failure for an active subject.
-func (s *LifecycleStore) reconcileNativeMailboxLocked(ctx context.Context, root, issuer, subject, localID, domain string, limits mailbox.Limits, disableOnly, hosted, deferManifest bool, prepare func(string, mailbox.Owner, string, mailbox.Limits) (string, error)) (NativeAssignment, error) {
+func (s *LifecycleStore) reconcileNativeMailboxLocked(ctx context.Context, root, issuer, subject, localID, domain string, limits mailbox.Limits, disableOnly, hosted, deferManifest bool, prepare prepareStorage) (NativeAssignment, error) {
 	var result NativeAssignment
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -724,6 +775,14 @@ func (s *LifecycleStore) reconcileNativeMailboxLocked(ctx context.Context, root,
 			}
 			return ErrNativeProvisioning
 		}
+		if !d.Active && a.Address == "" {
+			// Never had an address, or erased since: there is nothing to disable. An active
+			// subject still gets its address below.
+			a.Status, a.Failure = "applied", ""
+			result = a
+			f.Accounts[key] = a
+			return s.commitNative(f, nil)
+		}
 		address := a.Address
 		if hosted && d.Active {
 			hasMailbox := false
@@ -786,8 +845,8 @@ func (s *LifecycleStore) reconcileNativeMailboxLocked(ctx context.Context, root,
 			if e == nil && result.Source != a.Source {
 				e = mailbox.ErrPreparation
 			}
-		} else if d.Active {
-			result.Source, e = prepare(root, owner, address, limits)
+		} else if d.Active || disableOnly {
+			result.Source, e = prepare(ctx, root, owner, address, limits)
 		}
 		if e != nil {
 			a.Status = "failed"

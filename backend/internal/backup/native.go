@@ -270,6 +270,9 @@ func QuarantineNativeRestore(dir string) (bool, error) {
 	if err := fenceRestoredForwarding(dir); err != nil {
 		return true, fmt.Errorf("cannot fence restored forwarding; keep workers stopped and preserve staging: %w", err)
 	}
+	if err := fenceRestoredLinkedAccounts(dir); err != nil {
+		return true, fmt.Errorf("cannot revoke restored devices and app passwords; keep workers stopped and preserve staging: %w", err)
+	}
 	if !native && priorErr == nil && !prior {
 		doc := vol.OpenDocument(path)
 		if err := vol.RemoveFile(path); err != nil {
@@ -327,18 +330,71 @@ func quarantineRestoredOutbox(path string) (err error) {
 	return mailbox.QuarantineRestoredOutbox(db)
 }
 
-// fenceRestoredNativeAccounts runs after historical qualification. The whole
-// restore stays held and unpublished if any mailbox mutation fails.
-func fenceRestoredNativeAccounts(dir string) error {
+// restoredAccounts is the restored account list. A missing users.json publishes nobody.
+func restoredAccounts(dir string) ([]users.User, error) {
 	var doc struct {
 		Users []users.User `json:"users"`
 	}
-	// A missing users.json publishes nobody; the ledger still drives the fences.
 	raw, err := snapshotAccountBytes(dir)
-	if err == nil {
-		err = json.Unmarshal(raw, &doc)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
 	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil {
+		return nil, err
+	}
+	err = json.Unmarshal(raw, &doc)
+	return doc.Users, err
+}
+
+// fenceRestoredLinkedAccounts removes the devices, notification targets and CardDAV app
+// password of every account that signs in through KyIdentity, with or without a native
+// mailbox: KyIdentity may have ended its access after the backup. A local account keeps
+// them (docs/RESTORE.md), and so does one whose link is revoked and that has a password of
+// its own: it signs in locally. It runs on every restore: such accounts exist without native
+// mail. The install's own state directory can hold a single-user state.json, which the first
+// start copies to an administrator who has none: it loses them with that administrator.
+func fenceRestoredLinkedAccounts(dir string) error {
+	accounts, err := restoredAccounts(dir)
+	if err != nil {
+		return err
+	}
+	heir, inherited := users.LegacyHeir(accounts), false
+	for _, u := range accounts {
+		if u.SSOSub == "" || (u.SSOLinkRevoked() && u.HasLocalCredential()) {
+			continue
+		}
+		inherited = inherited || u.ID == heir.ID
+		if !fsutil.SafePathComponent(u.ID) {
+			return fmt.Errorf("account %q has no usable ID", u.ID)
+		}
+		if err := state.NoteRestoredPhones(context.Background(), filepath.Join(dir, "state"), filepath.Join(dir, "state/users", u.ID), u.ID, time.Now()); err != nil {
+			return fmt.Errorf("account %s: %w", u.ID, err)
+		}
+		if err := state.FenceRestoredDevices(filepath.Join(dir, "state/users", u.ID)); err != nil {
+			return fmt.Errorf("account %s: %w", u.ID, err)
+		}
+		if err := removeCardDAVPassword(dir, u.ID); err != nil {
+			return err
+		}
+	}
+	if !inherited {
+		return nil
+	}
+	return state.StripRestoredDevices(filepath.Join(dir, "state"))
+}
+
+func removeCardDAVPassword(dir, userID string) error {
+	if err := vol.RemoveFile(filepath.Join(dir, "config/users", userID, "carddav-auth.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// fenceRestoredNativeAccounts runs after historical qualification. The whole
+// restore stays held and unpublished if any mailbox mutation fails.
+func fenceRestoredNativeAccounts(dir string) error {
+	accounts, err := restoredAccounts(dir) // may be empty: the ledger still drives the fences
+	if err != nil {
 		return err
 	}
 	life := sso.NewLifecycleStore(filepath.Join(dir, "config"))
@@ -356,14 +412,19 @@ func fenceRestoredNativeAccounts(dir string) error {
 		if !m.Primary {
 			continue
 		}
+		if slices.ContainsFunc(accounts, func(u users.User) bool { return u.ID == id }) {
+			if err := state.NoteRestoredPhones(context.Background(), filepath.Join(dir, "state"), m.Dir, id, time.Now()); err != nil {
+				return fmt.Errorf("mailbox %s: %w", id, err)
+			}
+		}
 		if err := revokeRestoredDeviceCredentials(filepath.Join(m.Dir, "state.db"), m.Source); err != nil {
 			return fmt.Errorf("mailbox %s: %w", id, err)
 		}
-		if err := vol.RemoveFile(filepath.Join(dir, "config/users", id, "carddav-auth.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := removeCardDAVPassword(dir, id); err != nil {
 			return err
 		}
 	}
-	return life.FenceRestoredNativeTokens(filepath.Join(dir, "state"), doc.Users)
+	return life.FenceRestoredNativeTokens(filepath.Join(dir, "state"), accounts)
 }
 
 // Revoke notification targets and outstanding stateless pairing tokens together.
@@ -399,6 +460,9 @@ func revokeRestoredDeviceCredentials(path, source string) (err error) {
 		return state.ErrMailSource
 	}
 	if err := state.RevokeRestoredDevices(tx); err != nil {
+		return err
+	}
+	if err := state.StripRestoredDevices(filepath.Dir(absolute)); err != nil {
 		return err
 	}
 	return tx.Commit()

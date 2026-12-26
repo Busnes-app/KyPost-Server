@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -72,16 +73,13 @@ func (s *Server) orgUsagesShared(ctx context.Context, h *ingress.Store, chunk []
 // the shared_v2 layout: one sys_lookup_routing_owner call instead of an
 // index rebuilt by rescanning every user store. kind is state.RouteDevice or
 // state.RouteSubscriber; the caller still verifies the device secret or the
-// pairing under the returned user's own scope.
-func (s *Server) lookupUserByRouteShared(ctx context.Context, kind, key string) (string, bool) {
-	_, scope, ok, err := state.RoutingOwnerShared(ctx, kind, key)
-	if err != nil {
-		if ctx.Err() == nil {
-			s.logger.Error("routing owner lookup failed", "error", err.Error())
-		}
-		return "", false
+// pairing under the returned user's own scope. shared is false on today's layout.
+func lookupUserByRouteShared(ctx context.Context, kind, key string) (userID string, ok, shared bool, err error) {
+	if shared, err = dbbackend.ServesShared(ctx); err != nil || !shared {
+		return "", false, shared, err
 	}
-	return scope, ok
+	_, userID, ok, err = state.RoutingOwnerShared(ctx, kind, key)
+	return userID, ok, true, err
 }
 
 // sweepBodiesShared is sweepBodies on the shared_v2 layout: it visits only
@@ -102,10 +100,17 @@ func (s *Server) lookupUserByRouteShared(ctx context.Context, kind, key string) 
 // mailbox (sweepBodies, body_sweep.go:41), listing the mailbox's object prefix
 // (mailbox/bodies.go:278) and recording an unnamed object (judge,
 // mailbox/bodies.go:430; judgeShared, mailbox/shared_retire.go:100).
+//
+// As in sweepBodies, nothing is deleted while a restore hold stands, and a pass handles at most
+// bodySweepObjects. Mailboxes it no longer reached stay due.
 func (s *Server) sweepBodiesShared(ctx context.Context, now time.Time, after *mailbox.MailboxRef) (deleted int) {
+	if _, held := s.heldEpoch(); held {
+		return 0
+	}
+	left := bodySweepObjects
 	err := bodySweepPassShared(ctx, now, after, func(m mailbox.MailboxRef) {
 		err := s.withSharedMailbox(ctx, m, func(box *mailbox.Store) error {
-			n, err := box.SweepBodies(ctx)
+			n, err := box.SweepBodies(ctx, &left)
 			deleted += n
 			return err
 		})

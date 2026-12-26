@@ -68,7 +68,7 @@ loopback only and nothing listens on a host interface:
 | dnsmasq | `127.0.0.1:53` | Answers `harness.test` A, MX and the `_kypost-mail` TXT proof. `/etc/resolv.conf` and `/etc/nsswitch.conf` are bind-mounted so Go, glibc and Chromium all ask it |
 | KyIdentity | `https://id.harness.test` (`10.77.0.2:443`) | A real server from your checkout: OIDC issuer and signed directory source. A small Node TLS front (`tls-front.mjs`) stands in for the production proxy |
 | KyPost | `https://mail.harness.test:8443` | This checkout, `KYPOST_NATIVE_MAIL=true`. Receiving is switched on only after the domain proves, as in production |
-| Maddy 0.9.5 | `mx.harness.test:25` (`10.77.0.3`) | Started by the production `scripts/start-receiving.sh`, which checks the hash and generates the config |
+| Maddy 0.9.8 | `mx.harness.test:25` (`10.77.0.3`) | Started by the production `scripts/start-receiving.sh`, which checks the hash and generates the config |
 | kypost-demo-IMAP fixture | `smtp.relay.test` (`10.77.0.4`): 465, 587, 993 | The domain relay. `fixture-smtps.mjs` adds the implicit-TLS 465 listener the relay needs, reusing the fixture's own SMTP session; relayed mail lands in persona `charlie`'s Sent Items |
 
 The `10.77.0.x` addresses are added to the namespace's `lo`, because KyIdentity

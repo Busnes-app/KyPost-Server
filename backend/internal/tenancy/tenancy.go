@@ -41,7 +41,8 @@ const (
 // leases and done-records (imports.go, RX R8). org_storage is each org's storage pool
 // grant from KyIdentity, the sequence of KyPost's usage reports, the pool and the
 // receiving grace dates of an overrun (storage.go). masked_creations is each org's
-// masked-address creations of the last 24 hours (masked.go).
+// masked-address creations of the last 24 hours (masked.go). key_lookups is each member's
+// recipient-key lookups of the last 24 hours, by keyed hash (key_lookups.go).
 // Shared volume documents live separately in volumes.db (MH2).
 const gatewaysKept = `CREATE TRIGGER IF NOT EXISTS receiving_gateways_kept BEFORE DELETE ON receiving_gateways BEGIN SELECT RAISE(ABORT, 'gateway pins are never deleted'); END;`
 
@@ -100,6 +101,9 @@ CREATE TABLE IF NOT EXISTS org_storage (org_id TEXT PRIMARY KEY, seq INTEGER NOT
  pool_bytes INTEGER NOT NULL DEFAULT 0, org_used_bytes INTEGER NOT NULL DEFAULT 0, over_since INTEGER NOT NULL DEFAULT 0, first_over INTEGER NOT NULL DEFAULT 0, grace_end INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS masked_creations (org_id TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS masked_creations_org ON masked_creations(org_id, at);
+CREATE TABLE IF NOT EXISTS key_lookups (org_id TEXT NOT NULL, user_id TEXT NOT NULL, address_mac TEXT NOT NULL, miss INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(user_id, address_mac));
+CREATE INDEX IF NOT EXISTS key_lookups_org ON key_lookups(org_id, at);
+CREATE INDEX IF NOT EXISTS key_lookups_at ON key_lookups(at);
 
 `
 
@@ -161,6 +165,9 @@ CREATE TABLE IF NOT EXISTS org_storage (org_id TEXT PRIMARY KEY, seq BIGINT NOT 
  pool_bytes BIGINT NOT NULL DEFAULT 0, org_used_bytes BIGINT NOT NULL DEFAULT 0, over_since BIGINT NOT NULL DEFAULT 0, first_over BIGINT NOT NULL DEFAULT 0, grace_end BIGINT NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS masked_creations (org_id TEXT NOT NULL, at BIGINT NOT NULL);
 CREATE INDEX IF NOT EXISTS masked_creations_org ON masked_creations(org_id, at);
+CREATE TABLE IF NOT EXISTS key_lookups (org_id TEXT NOT NULL, user_id TEXT NOT NULL, address_mac TEXT NOT NULL, miss BIGINT NOT NULL, at BIGINT NOT NULL, PRIMARY KEY(user_id, address_mac));
+CREATE INDEX IF NOT EXISTS key_lookups_org ON key_lookups(org_id, at);
+CREATE INDEX IF NOT EXISTS key_lookups_at ON key_lookups(at);
 
 `
 
@@ -184,7 +191,7 @@ const pgStorageDirtyMigration = `ALTER TABLE org_storage
  ADD COLUMN IF NOT EXISTS scanned_gen BIGINT NOT NULL DEFAULT 0,
  ADD COLUMN IF NOT EXISTS clean_gen BIGINT NOT NULL DEFAULT 0;`
 
-const pgDDL = pgSchema + sharedJunkSchema + pgStorageErasureMigration + pgMemberSendMigration + pgExternalSendMigration + pgStorageDirtyMigration
+const pgDDL = pgSchema + sharedJunkSchema + pgStorageErasureMigration + pgMemberSendMigration + pgExternalSendMigration + pgExportMigration + pgStorageDirtyMigration
 
 func init() {
 	dbbackend.Register(dbbackend.Kind{Name: Kind, File: File, DDL: pgDDL, CreateSQLite: func(path string) error {
@@ -242,6 +249,10 @@ func openSQLite(path string, create bool) (*sql.DB, error) {
 		return nil, err
 	}
 	if err := migrateSQLiteExternalSend(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := migrateSQLiteExport(db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -397,14 +408,15 @@ func Empty(accounts int, configDir, stateDir string) (bool, error) {
 			return false, nil
 		}
 	}
-	for _, path := range []string{filepath.Join(configDir, "native-authority.db"), filepath.Join(stateDir, "receiving", "ingress.db")} {
+	// The first row each of the two databases gets: provisioning creates them empty.
+	for path, table := range map[string]string{filepath.Join(configDir, "native-authority.db"): "meta", filepath.Join(stateDir, "receiving", "ingress.db"): "limits"} {
 		pg, err := dbbackend.Held(path)
 		if err != nil {
 			return false, err
 		}
 		held := false
 		if pg {
-			held, err = dbbackend.Exists(path)
+			held, err = dbbackend.Used(path, table)
 		} else if _, err = os.Lstat(path); err == nil {
 			held = true
 		} else if errors.Is(err, os.ErrNotExist) {

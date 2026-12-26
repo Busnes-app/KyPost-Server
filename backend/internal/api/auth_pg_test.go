@@ -61,10 +61,8 @@ func callMeJSON(t *testing.T, srv *Server, tok string) (int, map[string]any) {
 	rec := httptest.NewRecorder()
 	srv.handleMe(rec, req)
 	var body map[string]any
-	if rec.Code == http.StatusOK {
-		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-			t.Fatalf("decode /api/auth/me body: %v (%s)", err, rec.Body.String())
-		}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode /api/auth/me body: %v (%s)", err, rec.Body.String())
 	}
 	return rec.Code, body
 }
@@ -242,13 +240,33 @@ func TestAuthSnapshotPGParity(t *testing.T) {
 		t.Fatalf("export-only session lost to a stale org cache: %d %#v", code, body)
 	}
 
-	// 7. Suspended org drops session immediately.
-	setOrg(t, srv.tenancy, orgA, suitedir.OrgSuspended, true, `{}`)
+	// 7. A suspended org refuses its session at once and keeps it, on both paths; a deleted
+	// one, or an export KyIdentity no longer allows, ends it.
 	tokSusp := seedSharedSSOSession(t, srv, fx.a.User, false)
-	codeSusp, bodySusp := callMeJSON(t, srv, tokSusp)
-	if codeSusp != http.StatusOK || bodySusp["authenticated"] != false {
-		t.Fatalf("suspended org: %d %#v, want authenticated=false", codeSusp, bodySusp)
+	for _, unbatched := range []bool{false, true} {
+		srv.disableAuthBatchPG = unbatched
+		setOrg(t, srv.tenancy, orgA, suitedir.OrgSuspended, true, `{}`)
+		if code, body := callMeJSON(t, srv, tokSusp); code != http.StatusForbidden || body["code"] != "org_not_active" {
+			t.Fatalf("suspended org (unbatched %v): %d %#v, want 403 org_not_active", unbatched, code, body)
+		}
+		setOrg(t, srv.tenancy, orgA, suitedir.OrgActive, true, `{}`)
+		if code, body := callMeJSON(t, srv, tokSusp); code != http.StatusOK || body["authenticated"] != true {
+			t.Fatalf("resumed org (unbatched %v): %d %#v", unbatched, code, body)
+		}
+		setOrg(t, srv.tenancy, orgA, suitedir.OrgDeleted, true, `{}`)
+		if code, body := callMeJSON(t, srv, seedSharedSSOSession(t, srv, fx.a.User, false)); code != http.StatusOK || body["authenticated"] != false {
+			t.Fatalf("deleted org (unbatched %v): %d %#v", unbatched, code, body)
+		}
+		setOrg(t, srv.tenancy, orgB, suitedir.OrgSuspended, true, `{}`)
+		if code, body := callMeJSON(t, srv, seedSharedSSOSession(t, srv, fx.b.User, true)); code != http.StatusOK || body["authenticated"] != false {
+			t.Fatalf("export not allowed (unbatched %v): %d %#v", unbatched, code, body)
+		}
+		setOrgExport(t, srv.tenancy, orgB, suitedir.OrgSuspended, true, `{}`, true)
+		if code, body := callMeJSON(t, srv, seedSharedSSOSession(t, srv, fx.b.User, true)); code != http.StatusOK || body["exportOnly"] != true {
+			t.Fatalf("suspended, export allowed (unbatched %v): %d %#v", unbatched, code, body)
+		}
 	}
+	srv.disableAuthBatchPG = false
 	setOrg(t, srv.tenancy, orgA, suitedir.OrgActive, true, `{}`)
 
 	// 8. A deactivated user's session ends at once, on both paths, even while the

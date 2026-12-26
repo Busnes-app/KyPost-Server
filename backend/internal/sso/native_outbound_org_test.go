@@ -76,6 +76,22 @@ func TestNativeOutboundHoldsANotServedOrg(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Without the encryption check nothing of a member's is queued but what the server writes.
+	if err := sender.Queue(ctx, u.ID, id, job); !errors.Is(err, ErrNativeProvisioning) {
+		t.Fatalf("queued unchecked: %v", err)
+	}
+	refused := errors.New("refused")
+	sender.CheckEncryption = func(_ context.Context, got mailbox.OutboundJob) error {
+		if len(got.Deliveries) != 1 {
+			t.Errorf("checked %+v", got)
+		}
+		return refused
+	}
+	if err := sender.Queue(ctx, u.ID, id, job); !errors.Is(err, refused) {
+		t.Fatalf("queued a refused job: %v", err)
+	}
+	sender.CheckEncryption = func(context.Context, mailbox.OutboundJob) error { return nil }
+	sender.Sealed = func(context.Context, mailbox.OutboundDelivery) (bool, error) { return true, nil }
 	if err = sender.Queue(ctx, u.ID, id, job); err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +146,7 @@ func TestNativeOutboundHoldsANotServedOrg(t *testing.T) {
 	if _, err := sender.Submit(ctx, u.ID, sealedID, 0); !errors.Is(err, ErrNativeOutboundHeld) {
 		t.Fatalf("sealed job: Submit %v, want held", err)
 	}
-	if done, err := sender.Expire(ctx, u.ID, sealedID, time.Unix(sealedJob.ExpiresAt, 0)); !done || err != nil {
+	if _, done, err := sender.Expire(ctx, u.ID, sealedID, time.Unix(sealedJob.ExpiresAt, 0)); !done || err != nil {
 		t.Fatalf("held sealed job not expired: %v %v", done, err)
 	}
 	if statuses, _, err := sender.Status(ctx, u.ID, sealedID); err != nil || len(statuses) != 1 || statuses[0].State != "failed" {
@@ -147,6 +163,17 @@ func TestNativeOutboundHoldsANotServedOrg(t *testing.T) {
 	}
 	// Resumed: the job is claimed again (the closed port then refuses it).
 	apply("active", 3)
+	// Served, but the app is off for the sender: held the same way.
+	if _, err := sender.Accounts.SetPaused(u.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sender.Submit(ctx, u.ID, id, 0); !errors.Is(err, ErrNativeOutboundHeld) {
+		t.Fatalf("app off: Submit %v, want held", err)
+	}
+	queued("app off")
+	if _, err := sender.Accounts.SetPaused(u.ID, false); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := sender.Submit(ctx, u.ID, id, 0); errors.Is(err, ErrNativeOutboundHeld) {
 		t.Fatal("an active org's send is still held")
 	}

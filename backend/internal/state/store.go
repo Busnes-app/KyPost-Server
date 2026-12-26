@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
@@ -1082,12 +1083,37 @@ func (s *Store) RotateSubscriberID() (previous string, err error) {
 			return err
 		}
 		previous = existing
+		now, err := m.now()
+		if err != nil {
+			return err
+		}
+		if err := m.set(metaSubscriberRotatedAt, strconv.FormatInt(now, 10)); err != nil {
+			return err
+		}
 		return m.set(metaSubscriberID, fresh)
 	})
 	if err != nil {
 		return "", err
 	}
 	return previous, nil
+}
+
+// Subscriber reads the subscriber ID, "" when there is none yet, and when a revocation last
+// rotated it, in Unix milliseconds by the database's clock (0: never, or before that was
+// recorded). It creates nothing.
+func (s *Store) Subscriber() (id string, rotatedAt int64, err error) {
+	err = s.metaTx(false, func(m metaRW) error {
+		var at string
+		if id, err = m.get(metaSubscriberID); err != nil { // before the time: a rotation in between shows in one of them
+			return err
+		}
+		if at, err = m.get(metaSubscriberRotatedAt); err != nil || at == "" {
+			return err
+		}
+		rotatedAt, err = strconv.ParseInt(at, 10, 64)
+		return err
+	})
+	return id, rotatedAt, err
 }
 
 // normalizeDeliveryMode coerces any stored/requested value to a known mode,
@@ -1435,7 +1461,7 @@ func (s *Store) UpsertNotificationSubscription(sub NotificationSubscription) err
 			   sso_issuer = excluded.sso_issuer, sso_client_id = excluded.sso_client_id,
 			   sso_subject = excluded.sso_subject, sso_sid = excluded.sso_sid, sso_issued_at = excluded.sso_issued_at,
 			   session_mark = excluded.session_mark`,
-			sub.Endpoint, sealed, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq,
+			sub.Endpoint, sealed, sub.P256DH, "", sub.UpdatedAt, seq,
 			sub.SSOIssuer, sub.SSOClientID, sub.SSOSubject, sub.SSOSID, sub.SSOIssuedAt, sub.SessionMark)
 		return err
 	})
@@ -1512,8 +1538,15 @@ func insertDevice(e execer, scope string, d NativeDevice, seq int) error {
 		   hard_expires_at = excluded.hard_expires_at, book_org = excluded.book_org,
 		   native_signin = excluded.native_signin`,
 		append(args, seq)...)
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) && pg.Code == "23505" && pg.ConstraintName == "devices_pkey" {
+		return ErrDeviceElsewhere // kypost_catalog.note_device
+	}
 	return err
 }
+
+// ErrDeviceElsewhere refuses a device ID that another account on this database holds.
+var ErrDeviceElsewhere = errors.New("the device ID belongs to another account")
 
 // RenewNativeDeviceExpiry conditionally slides expires_at (and backfills hard_expires_at)
 // only while deviceID still holds secretHash and prevExpiresAt. hard_expires_at only ever
@@ -1811,13 +1844,6 @@ func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken
 		return err
 	}
 	if n >= MaxNativeDevices {
-		pruned, err := pruneExpiredNativeSSODevicesTx(tx, time.Now().UTC().Unix(), n-MaxNativeDevices+1)
-		if err != nil {
-			return err
-		}
-		n -= len(pruned)
-	}
-	if n >= MaxNativeDevices {
 		return ErrRegistrationLimit
 	}
 
@@ -1835,6 +1861,14 @@ func (s *Store) RemoveNativeDevice(deviceID string) (bool, error) {
 	}
 	n, err := s.run(`DELETE FROM native_devices WHERE device_id = ?`,
 		sharedRemoveDevice, deviceID)
+	return n > 0, err
+}
+
+// RemoveNativeDeviceWithSecret is RemoveNativeDevice only while deviceID still has that
+// secret: paired again since, it stays.
+func (s *Store) RemoveNativeDeviceWithSecret(deviceID, secretHash string) (removed bool, err error) {
+	n, err := s.run(`DELETE FROM native_devices WHERE device_id = ? AND secret_hash = ?`,
+		sharedRemoveDevice+` AND secret_hash = $4`, deviceID, secretHash)
 	return n > 0, err
 }
 
@@ -2206,7 +2240,7 @@ func (s *Store) SetNativeDevicePush(deviceID, secretHash, transport, pushToken, 
 		}
 	}
 	res, err := s.db.Exec(
-		`UPDATE native_devices SET transport = ?, push_token = ?, p256dh = ?, auth = ?, updated_at = ? WHERE device_id = ? AND secret_hash = ?`,
+		`UPDATE native_devices SET transport = ?, push_token = ?, p256dh = ?, auth = ?, user_agent = '', updated_at = ? WHERE device_id = ? AND secret_hash = ?`,
 		transport, strings.TrimSpace(pushToken), p256dh, sealed, time.Now().UTC().Format(time.RFC3339), deviceID, secretHash)
 	if err != nil {
 		return false, err

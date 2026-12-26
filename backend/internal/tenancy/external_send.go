@@ -49,6 +49,59 @@ func (o Org) ExternalAllowed(now time.Time) (allowed, ramp bool) {
 	}
 }
 
+// FilesAllowed reports whether o's members may send files: from ExternalRamp after the first
+// payment, as the terms say, and never without a payment date. Ask FilesAllowedAt, which knows
+// when nobody can tell.
+func (o Org) FilesAllowed(now time.Time) bool {
+	allowed, ramp := o.ExternalAllowed(now)
+	return allowed && !ramp
+}
+
+// FilesAllowed is FilesAllowedAt for org, by the database's clock: at the edge of the seven days
+// every server gives the same answer. Payment, status and clock come in one statement.
+func (g *Gate) FilesAllowed(ctx context.Context, org string) (bool, error) {
+	if g == nil || g.DB == nil {
+		return false, ErrNotServed
+	}
+	var o Org
+	var enabled, polled, revision, sendRevision, since, now int64
+	var state string
+	err := g.DB.QueryRowContext(ctx, `SELECT unixepoch(), COALESCE(o.status, ''), COALESCE(o.enabled, 0), COALESCE(`+PolledAtSQL("")+`, 0),
+ COALESCE(o.revision, 0), COALESCE(o.external_send_revision, -1), COALESCE(o.external_send, ''), COALESCE(o.external_send_since, 0)
+ FROM (SELECT 1 AS one) AS always LEFT JOIN orgs AS o ON o.id = ?`, org).
+		Scan(&now, &o.Status, &enabled, &polled, &revision, &sendRevision, &state, &since)
+	if err != nil {
+		return false, err
+	}
+	o.Known, o.Enabled, o.PolledAt = o.Status != "", enabled == 1, time.Unix(polled, 0)
+	o.SetExternal(revision, sendRevision, state, since)
+	return g.FilesAllowedAt(org, o, time.Unix(now, 0))
+}
+
+// FilesAllowedAt judges o, read as org's row, at now. Only a known, served organisation is told
+// no: for one that isn't served now, or a cache too old, the error says that nobody can tell.
+// The staff organisation has no payment, so it never may.
+func (g *Gate) FilesAllowedAt(org string, o Org, now time.Time) (bool, error) {
+	switch {
+	case org == "":
+		return false, ErrNotServed
+	case org == g.StaffOrg:
+		return false, nil
+	}
+	if err := o.ServeErr(now); err != nil {
+		return false, err
+	}
+	return o.FilesAllowed(now), nil
+}
+
+// SetExternal fills o.External from a row read outside LookupOrg: columns revision,
+// external_send_revision, external_send and external_send_since.
+func (o *Org) SetExternal(revision, externalRevision int64, state string, since int64) {
+	if revision == externalRevision {
+		o.External.State, o.External.Since = state, since
+	}
+}
+
 // Ceiling is the plan's outside allowance, conservatively defaulted and
 // bounded independently of the Krotri allowance and editable quotas.
 func (e ExternalSend) Ceiling(ramp bool) config.SendQuota {
@@ -76,6 +129,31 @@ func SetSendDomains(ctx context.Context, db *sql.DB, domains []string, now time.
 	_, err = db.ExecContext(ctx, `INSERT INTO send_domains(id, domains_json, polled_at) VALUES(1, ?, ?)
  ON CONFLICT(id) DO UPDATE SET domains_json=excluded.domains_json, polled_at=excluded.polled_at`, string(raw), now.Unix())
 	return err
+}
+
+// ErrNoSendDomains: the suite's list of mail domains is missing or too old to tell who is outside.
+var ErrNoSendDomains = errors.New("the list of mail domains is missing or too old")
+
+// SendDomains is the suite's list of mail domains, for a caller that must not take somebody on
+// Krotri for an outsider.
+func SendDomains(ctx context.Context, db *sql.DB) ([]string, error) {
+	var raw string
+	var polled, now int64
+	err := db.QueryRowContext(ctx, `SELECT domains_json, polled_at, unixepoch() FROM send_domains WHERE id=1`).Scan(&raw, &polled, &now)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNoSendDomains
+	}
+	if err != nil {
+		return nil, err
+	}
+	var domains []string
+	if err := json.Unmarshal([]byte(raw), &domains); err != nil {
+		return nil, err
+	}
+	if age := now - polled; len(domains) == 0 || age < -60 || age > int64(StaleAfter/time.Second) {
+		return nil, ErrNoSendDomains
+	}
+	return domains, nil
 }
 
 // ExternalRecipients classifies exact domains, never suffixes, display names or
@@ -138,7 +216,7 @@ func (g *Gate) CheckExternal(ctx context.Context, org string, recipients, localD
 		return nil, empty, err
 	}
 	// A stale cache says nothing about payment: try again, never "unpaid".
-	if err := o.serveErr(now); errors.Is(err, ErrStale) {
+	if err := o.ServeErr(now); errors.Is(err, ErrStale) {
 		return nil, empty, err
 	}
 	allowed, ramp := o.ExternalAllowed(now)

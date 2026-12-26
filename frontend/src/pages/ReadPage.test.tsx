@@ -348,6 +348,31 @@ describe("drafts folder by role", () => {
       if (!opens) expect(onOpenDraft).not.toHaveBeenCalled();
     });
   }
+
+  for (const kept of [true, false]) {
+    it(`opens the message a "not sent" notice is about, ${kept ? "from Drafts" : "or just Drafts when it is gone"}`, async () => {
+      const notice = { ...newsletter, messageId: "n", subject: "A message wasn't sent", body: "text", returnedDraft: "d" };
+      const draft = { ...newsletter, messageId: "d", subject: "Lunch", body: "text" };
+      getJSON.mockImplementation((url: string) => {
+        if (url.startsWith("/api/inbox")) {
+          const drafts = url.includes("mailbox=Brouillons");
+          return Promise.resolve({ tabs: ["Primary"], byTab: { Primary: drafts ? [{ ...draft, messageId: kept ? "d" : "other" }] : [notice] } });
+        }
+        return Promise.resolve(url.startsWith("/api/mail/attachments") ? { ok: true, attachments: [] } : {});
+      });
+      const onOpenDraft = vi.fn();
+      render(
+        <MemoryRouter>
+          <ReadPage onOpenDraft={onOpenDraft} folders={[{ path: "Brouillons", special: "drafts", deletable: true }]} />
+        </MemoryRouter>
+      );
+      await userEvent.click(await screen.findByText("A message wasn't sent"));
+      await userEvent.click(await screen.findByRole("button", { name: "Open the draft" }));
+      await screen.findByText("Lunch");
+      if (kept) await waitFor(() => expect(onOpenDraft).toHaveBeenCalledWith(expect.objectContaining({ subject: "Lunch" })));
+      else expect(onOpenDraft).not.toHaveBeenCalled();
+    });
+  }
 });
 
 describe("message list toolbar", () => {
@@ -805,6 +830,24 @@ describe("reader sender blocks", () => {
 function fireNativeCancel(dialog: HTMLElement) {
   act(() => { dialog.dispatchEvent(new Event("cancel", { cancelable: true, bubbles: true })); });
 }
+
+describe("a sender's name with an address in it", () => {
+  it("shows and answers the address the message came from", async () => {
+    vi.clearAllMocks();
+    mockEndpoints();
+    const get = getJSON.getMockImplementation();
+    const mail = { ...signedMail, sender: String.raw`"x, evil@planted.test, \" <real@x.test>`, pgpSigned: false };
+    getJSON.mockImplementation((url: string) => url.startsWith("/api/inbox") ? Promise.resolve({ tabs: ["Primary"], byTab: { Primary: [mail] } }) : get?.(url));
+    const onOpenDraft = vi.fn();
+    render(<MemoryRouter><ReadPage onOpenDraft={onOpenDraft} /></MemoryRouter>);
+    await userEvent.click(await screen.findByText("Signed Notice"));
+    const reader = await screen.findByRole("dialog", { name: "Signed Notice" });
+    expect(reader.querySelector(".email-reader-sender")?.textContent).toMatch(/<real@x\.test>$/);
+    await userEvent.click(within(reader).getByRole("button", { name: "Reply" }));
+    await waitFor(() => expect(onOpenDraft).toHaveBeenCalledTimes(1));
+    expect(onOpenDraft.mock.calls[0][0]).toMatchObject({ sentTo: "real@x.test" });
+  });
+});
 
 describe("page head", () => {
   beforeEach(() => {

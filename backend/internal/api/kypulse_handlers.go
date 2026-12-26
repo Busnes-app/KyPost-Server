@@ -24,6 +24,7 @@ import (
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -67,8 +68,7 @@ func (s *Server) handleKyPulseAlert(w http.ResponseWriter, r *http.Request) {
 	}
 	ev, err := s.kypulse.Verify(r, kypulseEventAlert, body)
 	if errors.Is(err, syncauth.ErrReplay) {
-		writeJSON(w, http.StatusOK, map[string]any{"outcome": "duplicate"})
-		return
+		err = nil // seen is not sent: the claim of the event ID decides
 	}
 	if errors.Is(err, syncauth.ErrReplayGuardFull) {
 		// The replay record could not decide: not a bad signature, retry later.
@@ -82,7 +82,7 @@ func (s *Server) handleKyPulseAlert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if f := s.sendKyPulseAlert(r.Context(), ev.ID, body); f != nil {
-		if f == errKyPulseReplayed {
+		if f == errDuplicate {
 			writeJSON(w, http.StatusOK, map[string]any{"outcome": "duplicate"})
 			return
 		}
@@ -133,7 +133,7 @@ func (s *Server) sendKyPulseAlert(ctx context.Context, eventID string, body []by
 	case err != nil:
 		return errUnavailable
 	// Dedicated administrator identities have no mailbox in native mode.
-	case !u.Active || u.SSOLinkRevokedAt != 0 || s.nativeMail && u.Role == users.RoleAdmin || !s.peerOrgAdmit(body, u):
+	case !u.Active || u.Paused || u.SSOLinkRevokedAt != 0 || s.nativeMail && u.Role == users.RoleAdmin || !s.peerOrgAdmit(body, u):
 		return errNoUser
 	}
 	out, f := s.kypulseOutbox(ctx, u)
@@ -167,35 +167,26 @@ func (s *Server) sendKyPulseAlert(ctx context.Context, eventID string, body []by
 	if out.send == nil {
 		return refuse(http.StatusConflict, "no_mailbox", "no way to send from the owner's mailbox")
 	}
-	// The per-mailbox limit lives in the shared send ledger under its own
-	// key, keyed by the event ID so KyPulse's retries count once.
 	if s.globalStore == nil {
 		return errUnavailable
 	}
-	// The replay guard is per process; this durable claim makes one event ID
-	// send once across processes and restarts. Released only on a definite
-	// non-delivery, so KyPulse's retry of that ID runs again.
-	claim := "kypulse-claim:" + u.ID + ":" + eventID
-	fresh, err := s.globalStore.ClaimSend(ctx, claim, "kypulse-claim:"+u.ID, time.Now().Unix())
-	switch {
-	case err != nil:
+	// One event ID is sent once across processes and restarts; KyPulse's retry of one that
+	// wasn't sent runs again.
+	id, err := fsutil.NewUUIDv4()
+	if err != nil {
 		return errUnavailable
-	case !fresh:
-		return errKyPulseReplayed
 	}
+	claim := state.SealedSend{MessageID: state.KyPulseClaim(u.ID, eventID), UserID: u.ID, Mailbox: out.mailbox, Job: id, ExpiresAt: time.Now().Add(kypulseClaimFor).Unix()}
+	if claim.Job, f = s.claimSend(ctx, claim); f != nil {
+		return f
+	}
+	out.job = claim.Job
 	f = s.admitKyPulseAlert(ctx, u, out, eventID, recipients, req.Subject, req.Text)
-	if f != nil && !f.keep {
-		if err := s.globalStore.ReleaseSend(context.WithoutCancel(ctx), claim); err != nil {
-			f.keep = true // the claim stands, so a retry would be a duplicate: say so
-		}
-	}
+	s.endClaim(claim, f)
 	return f
 }
 
-// errKyPulseReplayed is a durably claimed event ID: nothing is sent again.
-var errKyPulseReplayed = &itipRefusal{status: http.StatusOK, code: "duplicate"}
-
-// admitKyPulseAlert charges the per-mailbox limit and sends. Both charges are
+// admitKyPulseAlert charges the per-mailbox limit, in the shared send ledger, and sends. Both charges are
 // keyed by the event ID and its recipient set, so a retry reuses a charge only
 // for the same recipients and a changed set is charged afresh.
 func (s *Server) admitKyPulseAlert(ctx context.Context, u users.User, out kypulseOutbox, eventID string, recipients []string, subject, text string) *itipRefusal {
@@ -225,9 +216,11 @@ func kypulseText(v string, maxBytes int, newlines bool) bool {
 // addresses, the From and the sender; send is nil when there is no way to
 // send (no outgoing server, native mail off, no relay).
 type kypulseOutbox struct {
-	own  []string
-	from string
-	send func(ctx context.Context, recipients []string, wire, sent []byte) *itipRefusal
+	own     []string
+	from    string
+	mailbox string // the native mailbox that sends, "" for an IMAP account
+	job     string // the outbox job to send under, "" for a new one
+	send    func(ctx context.Context, job string, recipients []string, wire, sent []byte) *itipRefusal
 }
 
 func (s *Server) kypulseOutbox(ctx context.Context, u users.User) (kypulseOutbox, *itipRefusal) {
@@ -265,9 +258,9 @@ func (s *Server) kypulseOutbox(ctx context.Context, u users.User) (kypulseOutbox
 			return out, f
 		}
 		if f == nil {
-			out.from = a.Address
-			out.send = func(ctx context.Context, recipients []string, wire, sent []byte) *itipRefusal {
-				return s.sendNativeITIP(ctx, "kypulse", u, mailboxID, a.Address, recipients, wire, sent)
+			out.from, out.mailbox = a.Address, mailboxID
+			out.send = func(ctx context.Context, job string, recipients []string, wire, sent []byte) *itipRefusal {
+				return s.sendNativeITIP(ctx, "kypulse", u, mailboxID, job, a.Address, recipients, wire, sent)
 			}
 		}
 	default:
@@ -280,7 +273,7 @@ func (s *Server) kypulseOutbox(ctx context.Context, u users.User) (kypulseOutbox
 		smtpHost, smtpPort, addr, err := mailmsg.ResolveSMTPTarget(payload)
 		if exists && err == nil && bareAddress(accountAddr) != "" {
 			out.from = accountAddr
-			out.send = func(ctx context.Context, recipients []string, wire, sent []byte) *itipRefusal {
+			out.send = func(ctx context.Context, _ string, recipients []string, wire, sent []byte) *itipRefusal {
 				if err := mailmsg.SMTPDeliver(smtpHost, smtpPort, addr, payload.Username, payload.Password, accountAddr, recipients, wire); err != nil &&
 					!errors.Is(err, mailmsg.ErrSMTPAcceptedThenFailed) {
 					f := refuse(http.StatusServiceUnavailable, "smtp_failed", "the owner's mail server did not accept the message; retry later")
@@ -344,7 +337,7 @@ func (s *Server) sendKyPulseMail(ctx context.Context, u users.User, out kypulseO
 	if sentText != "" {
 		m.Body = strings.ReplaceAll(sentText, "\n", "\r\n")
 	}
-	return out.send(ctx, recipients, wire, m.Build())
+	return out.send(ctx, out.job, recipients, wire, m.Build())
 }
 
 // kypulseView is the settings answer. available: KyPulse is paired.
@@ -616,6 +609,9 @@ func (s *Server) renderKyPulseConfirm(w http.ResponseWriter, status int, token, 
 	_, _ = w.Write(buf.Bytes())
 }
 
+// kypulseLinkOnHold names neither the organisation nor the reason; the link stays unused.
+const kypulseLinkOnHold = "This link can't be used at the moment. Try again later."
+
 const kypulseLinkDead = "This link is invalid, has expired or was already used."
 
 // kypulseConfirmToken is the link's token, "" when links are off.
@@ -632,42 +628,66 @@ func kypulseSubject(claims pairingTokenClaims, err error) ([]string, bool) {
 	return parts, err == nil && len(parts) == 3 && parts[0] != "" && parts[1] != ""
 }
 
-// handleKyPulseConfirmPage shows the Confirm button. It changes nothing, so
-// a mail scanner fetching the link confirms nothing.
-func (s *Server) handleKyPulseConfirmPage(w http.ResponseWriter, r *http.Request) {
-	token := s.kypulseConfirmToken(r)
-	if _, ok := kypulseSubject(s.decodeAndVerifyPairingToken(token, pairingPurposeKyPulse, time.Now())); token == "" || !ok {
+// kypulseEntry is the index of the unconfirmed entry whose link has subject want, or -1.
+func kypulseEntry(st config.UserSettings, userID, want string) int {
+	return slices.IndexFunc(st.KyPulse.Recipients, func(x config.KyPulseRecipient) bool {
+		return !x.Confirmed && x.Nonce != "" && subtle.ConstantTimeCompare([]byte(kypulseTokenSubject(userID, x.Nonce, x.Address)), []byte(want)) == 1
+	})
+}
+
+// kypulseLink reads the request's link and writes the refusal of one that can't be used now:
+// dead when it is invalid, was used or its owner is refused for good, else kept for later.
+func (s *Server) kypulseLink(w http.ResponseWriter, r *http.Request) (token, userID, want string, ok bool) {
+	token = s.kypulseConfirmToken(r)
+	sub, valid := kypulseSubject(s.decodeAndVerifyPairingToken(token, pairingPurposeKyPulse, time.Now()))
+	if token == "" || !valid {
 		s.renderKyPulseConfirm(w, http.StatusForbidden, "", kypulseLinkDead)
 		return
 	}
-	s.renderKyPulseConfirm(w, http.StatusOK, token, "")
+	want = strings.Join(sub, "|")
+	u, waits, dead := s.linkOwner(r.Context(), sub[0])
+	if !dead && u.ID != "" { // u.ID, not the link's text, names the settings path
+		st, err := config.LoadUserSettings(s.userSettingsPath(u.ID))
+		waits = waits || err != nil
+		dead = err == nil && kypulseEntry(st, u.ID, want) < 0
+	}
+	switch {
+	case dead:
+		if r.Method == http.MethodPost {
+			s.logger.Info("kypulse recipient confirmed", "actor", u.ID, "result", "dead_link")
+		}
+		s.renderKyPulseConfirm(w, http.StatusGone, "", kypulseLinkDead)
+	case waits:
+		s.renderKyPulseConfirm(w, http.StatusServiceUnavailable, "", kypulseLinkOnHold)
+	default:
+		return token, u.ID, want, true
+	}
+	return
+}
+
+// handleKyPulseConfirmPage shows the Confirm button. It changes nothing, so
+// a mail scanner fetching the link confirms nothing.
+func (s *Server) handleKyPulseConfirmPage(w http.ResponseWriter, r *http.Request) {
+	if token, _, _, ok := s.kypulseLink(w, r); ok {
+		s.renderKyPulseConfirm(w, http.StatusOK, token, "")
+	}
 }
 
 // handleKyPulseConfirm confirms the address the token names, if its entry
 // still carries the token's nonce: a resend or removal kills older links,
 // and confirming clears the nonce, so a link works once.
 func (s *Server) handleKyPulseConfirm(w http.ResponseWriter, r *http.Request) {
-	token := s.kypulseConfirmToken(r)
-	sub, ok := kypulseSubject(s.decodeAndVerifyPairingToken(token, pairingPurposeKyPulse, time.Now()))
-	if token == "" || !ok {
-		s.renderKyPulseConfirm(w, http.StatusForbidden, "", kypulseLinkDead)
+	_, userID, want, ok := s.kypulseLink(w, r)
+	if !ok {
 		return
 	}
-	want := strings.Join(sub, "|")
-	u, err := s.users.Get(sub[0])
-	if err != nil {
-		s.renderKyPulseConfirm(w, http.StatusGone, "", kypulseLinkDead)
-		return
-	}
-	userID := u.ID // the stored account's ID, not the link's text, names the settings path
-	err = config.UpdateUserSettings(s.userSettingsPath(userID), func(st *config.UserSettings) error {
-		for i, x := range st.KyPulse.Recipients {
-			if !x.Confirmed && x.Nonce != "" && subtle.ConstantTimeCompare([]byte(kypulseTokenSubject(userID, x.Nonce, x.Address)), []byte(want)) == 1 {
-				st.KyPulse.Recipients[i].Confirmed, st.KyPulse.Recipients[i].Nonce = true, ""
-				return nil
-			}
+	err := config.UpdateUserSettings(s.userSettingsPath(userID), func(st *config.UserSettings) error {
+		i := kypulseEntry(*st, userID, want)
+		if i < 0 {
+			return errKyPulseMissing
 		}
-		return errKyPulseMissing
+		st.KyPulse.Recipients[i].Confirmed, st.KyPulse.Recipients[i].Nonce = true, ""
+		return nil
 	})
 	switch {
 	case errors.Is(err, errKyPulseMissing):

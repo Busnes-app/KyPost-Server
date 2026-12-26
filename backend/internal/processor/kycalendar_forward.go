@@ -18,6 +18,7 @@ import (
 	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/calpart"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
@@ -104,7 +105,7 @@ func (p *Poller) kyCalendarIdentity(u users.User, settings config.UserSettings) 
 // signature aligned to its From domain covers From. Best effort: it never
 // fails the message, and logs IDs only.
 func (p *Poller) forwardInvitation(ctx context.Context, uc userCtx, msg imapadapter.Message) {
-	if uc.kycalSub == "" || !msg.HasAttachments || msg.TooLarge || msg.ParseError || msg.PGPEncrypted {
+	if uc.kycalSub == "" || !msg.HasAttachments || msg.TooLarge || msg.ParseError || msg.PGPEncrypted || imapadapter.CalendarLooked(uc.mail, msg.Keywords) {
 		return
 	}
 	uid, err := strconv.Atoi(strings.TrimSpace(msg.ID))
@@ -163,44 +164,45 @@ const (
 )
 
 // askInboxKey asks KyCalendar for the account's inbox key (contract section 4a).
-func (p *Poller) askInboxKey(ctx context.Context, uc userCtx) (kycalendar.InboxKey, inboxAnswer) {
+func (p *Poller) askInboxKey(ctx context.Context, uc userCtx) (key kycalendar.InboxKey, meaning inboxAnswer, reached bool) {
 	ctx, cancel := context.WithTimeout(ctx, forwardTimeout)
 	defer cancel()
 	id, err := fsutil.NewUUIDv4()
 	if err != nil {
-		return kycalendar.InboxKey{}, inboxRetry
+		return kycalendar.InboxKey{}, inboxRetry, false
 	}
 	status, answer, err := p.itip.client.Post(ctx, "/api/kypost/inbox-key", kycalendar.EventInboxKey, "kypost-inbox-key-"+id, uc.kycalBody())
+	reached = err == nil && kycalendar.Answered(status, answer)
 	var a struct {
 		kycalendar.InboxKey
 		Enrolled *bool `json:"enrolled"`
 	}
 	switch {
 	case err != nil || status != http.StatusOK && status != http.StatusNotFound:
-		return kycalendar.InboxKey{}, inboxRetry
+		return kycalendar.InboxKey{}, inboxRetry, reached
 	case status == http.StatusNotFound && kycalendar.Outcome(answer) == "no_user":
-		return kycalendar.InboxKey{}, inboxNoUser
+		return kycalendar.InboxKey{}, inboxNoUser, reached
 	case status == http.StatusNotFound && kycalendar.Outcome(answer) == "e2ee_off":
-		return kycalendar.InboxKey{}, inboxLegacy
+		return kycalendar.InboxKey{}, inboxLegacy, reached
 	case status == http.StatusNotFound:
 		// A KyCalendar from before end-to-end encryption has no such route. Once this install
 		// has seen the route answer, a bare 404 is a proxy, a deploy or a fault: hold.
 		if p.sawE2EE() {
-			return kycalendar.InboxKey{}, inboxRetry
+			return kycalendar.InboxKey{}, inboxRetry, reached
 		}
-		return kycalendar.InboxKey{}, inboxLegacy
+		return kycalendar.InboxKey{}, inboxLegacy, reached
 	case json.Unmarshal(answer, &a) != nil || a.Enrolled == nil:
-		return kycalendar.InboxKey{}, inboxRetry
+		return kycalendar.InboxKey{}, inboxRetry, reached
 	}
 	p.markE2EE()
 	switch {
 	case !*a.Enrolled:
-		return kycalendar.InboxKey{}, inboxDefer
+		return kycalendar.InboxKey{}, inboxDefer, reached
 	case uc.kycalOrg != "" && a.OrgID != uc.kycalOrg:
 		// Multi-tenant: a key for another org is never used.
-		return kycalendar.InboxKey{}, inboxRetry
+		return kycalendar.InboxKey{}, inboxRetry, reached
 	}
-	return a.InboxKey, inboxKey
+	return a.InboxKey, inboxKey, true
 }
 
 // sawE2EE reports whether KyCalendar has ever answered the inbox-key route on this install.
@@ -238,7 +240,10 @@ func (uc userCtx) kycalBody() map[string]any {
 // to a KyCalendar without end-to-end encryption, or held when the account hasn't enrolled
 // or KyCalendar can't take it now. An end-to-end encrypted KyCalendar never gets plaintext.
 func (p *Poller) deliverInbound(ctx context.Context, uc userCtx, item kycalendar.DeferredItem) {
-	key, answer := p.askInboxKey(ctx, uc)
+	key, answer, _ := p.askInboxKey(ctx, uc)
+	if !p.mayAct(uc.id) { // paused while KyCalendar was asked: held for later
+		answer = inboxRetry
+	}
 	switch answer {
 	case inboxNoUser:
 		return
@@ -268,13 +273,41 @@ func (p *Poller) forwardPlain(ctx context.Context, uc userCtx, item kycalendar.D
 // is done with it (taken, or refused for good) and, if not, whether the answer was transient
 // (409, 429, 5xx) so the queue is worth retrying at once. Any other answer waits for DeferCheckEvery.
 func (p *Poller) postSealed(ctx context.Context, uc userCtx, key kycalendar.InboxKey, item kycalendar.DeferredItem) (done, transient bool) {
-	sealed, err := kycalendar.SealInbound(key, item.From, item.EventID, item.ICS)
-	if err != nil {
-		return false, false
+	var body map[string]any
+	if p.orgGate != nil && key.Usable() {
+		// A KyCalendar that takes version 2 refuses the older body for good.
+		object, code := calpart.Parse(ctx, item.ICS, item.Method)
+		var skeleton []byte
+		switch {
+		case code != calpart.None:
+		case item.Method == "REPLY" && !strings.EqualFold(object.Attendee, item.From):
+			code = calpart.NotAMeeting
+		default:
+			skeleton, code = object.Skeleton(ctx)
+		}
+		if code == calpart.Busy {
+			return false, false // the process ends
+		}
+		if code != calpart.None {
+			p.logCalendarPart(item.EventID, string(code))
+			return true, false
+		}
+		// The check that let it in proves only that the domain signed From.
+		a, err := kycalendar.SealArrival(key, item.EventID, kycalendar.Arrival{From: item.From, Method: item.Method,
+			Proof: string(calpart.SenderPartly), Skeleton: string(skeleton)}, object.ICS)
+		if err != nil {
+			return false, false
+		}
+		body = arrivalBody(uc, a)
+	} else {
+		sealed, err := kycalendar.SealInbound(key, item.From, item.EventID, item.ICS)
+		if err != nil {
+			return false, false
+		}
+		body = uc.kycalBody()
+		body["from"], body["dkim_aligned"], body["method"] = item.From, true, item.Method
+		body["skeleton"], body["inbox_key_version"], body["sealed"] = string(kycalendar.Skeleton(item.ICS)), key.Version, sealed
 	}
-	body := uc.kycalBody()
-	body["from"], body["dkim_aligned"], body["method"] = item.From, true, item.Method
-	body["skeleton"], body["inbox_key_version"], body["sealed"] = string(kycalendar.Skeleton(item.ICS)), key.Version, sealed
 	ctx, cancel := context.WithTimeout(ctx, forwardTimeout)
 	defer cancel()
 	status, answer, err := p.itip.client.Post(ctx, "/api/itip/inbound", kycalendar.EventInbound, item.EventID, body)
@@ -328,14 +361,23 @@ func (p *Poller) processDeferred(ctx context.Context, uc userCtx) {
 	}
 	var done []string
 	for _, item := range expired {
+		if !p.mayAct(uc.id) {
+			break // kept: they are told once they are back
+		}
 		if p.noticeDeferredFailed(ctx, uc, item) {
 			done = append(done, item.EventID)
 		}
 	}
-	if len(live) > 0 {
-		key, answer := p.askInboxKey(ctx, uc)
+	if len(live) > 0 && p.mayAct(uc.id) {
+		key, answer, _ := p.askInboxKey(ctx, uc)
 	deliver:
 		for _, item := range live {
+			if !p.mayAct(uc.id) {
+				if _, err := d.MarkDue(); err != nil {
+					p.log.Error("kycalendar held invitations not marked due", "user_id", uc.id)
+				}
+				break
+			}
 			switch {
 			case item.ICS == nil:
 				// Unreadable (the server key changed since the hold): kept, so at the
@@ -367,6 +409,8 @@ func (p *Poller) processDeferred(ctx context.Context, uc userCtx) {
 			done = append(done, item.EventID)
 		}
 	}
+	// Also after a pause began: done are only those delivered or told before it, and keeping
+	// one would repeat it.
 	if err := d.Done(done...); err != nil {
 		p.log.Error("kycalendar finished invitations not removed", "user_id", uc.id)
 	}
@@ -526,7 +570,16 @@ func (p *Poller) retryForwards(ctx context.Context, uc userCtx) {
 	})
 	p.itip.mu.Unlock()
 	p.dropForwards(dropped, "expired")
-	for _, f := range mine {
+	for i, f := range mine {
+		if !p.mayAct(uc.id) {
+			p.itip.mu.Lock()
+			for _, f := range mine[i:] {
+				p.itip.pending = append(p.itip.pending, f)
+				p.itip.bytes += f.size
+			}
+			p.itip.mu.Unlock()
+			return
+		}
 		if f.identity != identity {
 			p.dropForwards([]pendingForward{f}, "relinked")
 			continue

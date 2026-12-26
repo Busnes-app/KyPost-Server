@@ -67,7 +67,12 @@ func runSetupStatus(args []string, out io.Writer) error {
 	receiving, e := config.NativeReceivingEnabled()
 	bundled, bundledErr := config.EnvBool("KYPOST_NATIVE_RECEIVER")
 	profile := bundled || os.Getenv("KYPOST_CLOUDFLARE_RECEIVING_ORIGIN") != ""
-	spool := dbbackend.Present(filepath.Join(config.StateDir(), "receiving", "ingress.db"))
+	spoolPath := filepath.Join(config.StateDir(), "receiving", "ingress.db")
+	spool := dbbackend.Present(spoolPath)
+	if spool && dbbackend.Postgres() {
+		used, err := dbbackend.Used(spoolPath, "limits")
+		spool = err == nil && used
+	}
 	add("receiving", e == nil && bundledErr == nil && receiving && profile && spool, "initialize a new spool once and select the bundled or hosted receiving profile; runtime and external delivery still require verification")
 	bc, e := config.LoadBackupConfig()
 	add("bulk-backup", e == nil && bc.BulkRepository != "", "configure KYPOST_BULK_BACKUP_REPOSITORY before mail exceeds ordinary capsule limits")

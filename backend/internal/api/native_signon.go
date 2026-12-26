@@ -23,15 +23,26 @@ import (
 
 const nativeSignOnMaxAge = 5 * time.Minute
 
+// nativeSignOnClockSkew is how far the provider's clock may be ahead.
+const nativeSignOnClockSkew = 30 * time.Second
+
 // handleNativeSignOn turns a KyIdentity device-grant ID token, plus proof of
 // the app key the token names, into the same single-use pairing deep link the
 // password path mints. The route is withTokenAuth; verifyNativeSignOnToken is
 // the primitive the route-marker test looks for.
 func (s *Server) handleNativeSignOn(w http.ResponseWriter, r *http.Request) {
+	fence, err := s.proofFence(r.Context()) // before the token is checked, which names the account
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	claims, settings, ok := s.verifyNativeSignOnToken(w, r)
 	if !ok {
 		return
 	}
+	// The person signed in when the token was made, up to nativeSignOnMaxAge ago, by the
+	// provider's clock, which may be ahead.
+	fence.Since = min(fence.Since, time.Unix(claims.IssuedAt, 0).Add(-nativeSignOnClockSkew).UnixMilli())
 
 	if s.nativeSignOnBeforeAdmit != nil {
 		s.nativeSignOnBeforeAdmit()
@@ -43,31 +54,36 @@ func (s *Server) handleNativeSignOn(w http.ResponseWriter, r *http.Request) {
 	// disable writes only the fence, so a recheck alone would miss one recorded
 	// after it. Existing accounts take the fence shared so concurrent sign-ons
 	// do not queue behind each other; auto-provisioning upgrades to exclusive.
-	store, subscriberID, ssoID, ok := s.admitNativeSignOn(r.Context(), w, claims, settings)
+	store, account, subscriberID, ssoID, ok := s.admitNativeSignOn(r.Context(), w, claims, settings, fence)
 	if ok {
 		var bind *sso.SessionIdentity
 		if s.multiTenant() {
 			bind = &ssoID
 		}
-		s.writePairingResponseWithSSO(w, store, subscriberID, true, bind)
+		s.writePairingResponseWithSSO(w, store, account, subscriberID, fence, true, bind)
 	}
 }
 
 // admitNativeSignOn acquires the directory fence (shared for existing accounts,
 // exclusive when auto-provisioning), runs admission and subscriber lookup, and
 // releases the fence before returning so the caller's SPKI probe runs unlocked.
-func (s *Server) admitNativeSignOn(ctx context.Context, w http.ResponseWriter, claims *sso.SSOTokenClaims, settings sso.SSOSettings) (*state.Store, string, sso.SessionIdentity, bool) {
+func (s *Server) admitNativeSignOn(ctx context.Context, w http.ResponseWriter, claims *sso.SSOTokenClaims, settings sso.SSOSettings, fence proofStamp) (store *state.Store, account, subscriberID string, id sso.SessionIdentity, ok bool) {
+	defer func() { // after the directory is released: the later defer runs first
+		if ok {
+			s.rememberIdentityName(account, claims.Name, claims.IssuedAt)
+		}
+	}()
 	held, release, err := s.ssoLifecycle.LockDirectorySharedContext(ctx)
 	if err != nil {
 		s.ssoFailure(w, "lifecycle", err)
-		return nil, "", sso.SessionIdentity{}, false
+		return nil, "", "", sso.SessionIdentity{}, false
 	}
 	releaseCurrent := release
 	defer func() { releaseCurrent() }()
 
 	// Same directory and logout fences as the browser callback.
 	if !s.checkDirectorySignIn(w, settings.IssuerURL, claims.Sub, claims.IssuedAt) {
-		return nil, "", sso.SessionIdentity{}, false
+		return nil, "", "", sso.SessionIdentity{}, false
 	}
 	user, err := s.resolveSSOUserMode(w, settings, claims, false, false)
 	if errors.Is(err, errSSONeedsProvision) {
@@ -76,11 +92,11 @@ func (s *Server) admitNativeSignOn(ctx context.Context, w http.ResponseWriter, c
 		held, release, err = s.ssoLifecycle.LockDirectoryContext(ctx)
 		if err != nil {
 			s.ssoFailure(w, "lifecycle", err)
-			return nil, "", sso.SessionIdentity{}, false
+			return nil, "", "", sso.SessionIdentity{}, false
 		}
 		releaseCurrent = release
 		if !s.checkDirectorySignIn(w, settings.IssuerURL, claims.Sub, claims.IssuedAt) {
-			return nil, "", sso.SessionIdentity{}, false
+			return nil, "", "", sso.SessionIdentity{}, false
 		}
 		if s.nativeSignOnAfterAdmit != nil {
 			s.nativeSignOnAfterAdmit()
@@ -90,11 +106,11 @@ func (s *Server) admitNativeSignOn(ctx context.Context, w http.ResponseWriter, c
 		s.nativeSignOnAfterAdmit()
 	}
 	if err != nil && !errors.Is(err, errAccountInactive) {
-		return nil, "", sso.SessionIdentity{}, false // resolveSSOUser wrote the response
+		return nil, "", "", sso.SessionIdentity{}, false // resolveSSOUser wrote the response
 	}
 	if err != nil {
 		http.Error(w, "Access denied: your "+brand.Name()+" account is deactivated.", http.StatusForbidden)
-		return nil, "", sso.SessionIdentity{}, false
+		return nil, "", "", sso.SessionIdentity{}, false
 	}
 	identity := sso.SessionIdentity{
 		Issuer:    claims.Issuer,
@@ -106,33 +122,33 @@ func (s *Server) admitNativeSignOn(ctx context.Context, w http.ResponseWriter, c
 	loggedOut, err := s.ssoLifecycle.LoggedOut(identity)
 	if err != nil {
 		s.ssoFailure(w, "lifecycle", err)
-		return nil, "", sso.SessionIdentity{}, false
+		return nil, "", "", sso.SessionIdentity{}, false
 	}
 	if loggedOut {
 		http.Error(w, "Access denied: this sign-in was ended by the identity provider. Sign in again.", http.StatusForbidden)
-		return nil, "", sso.SessionIdentity{}, false
+		return nil, "", "", sso.SessionIdentity{}, false
 	}
 	if err := held.Err(); err != nil {
 		s.ssoFailure(w, "lifecycle", err)
-		return nil, "", sso.SessionIdentity{}, false
+		return nil, "", "", sso.SessionIdentity{}, false
+	}
+	proof, err := s.stampSince(fence, user) // the same for an account this sign-on created
+	if err != nil {
+		writeUnavailable(w)
+		return nil, "", "", sso.SessionIdentity{}, false
 	}
 	if s.nativeSignOnBeforeIssue != nil {
 		s.nativeSignOnBeforeIssue()
 	}
 	// Directory offboarding cannot land now; other revocation (password change,
-	// admin reset, deactivation) flags the link and rotates the subscriber id under
-	// pairingMu, so recheck and read the id under it: a revocation that lands
+	// admin reset, deactivation) flags the link and rotates the subscriber id under the
+	// user's pairing lock, so recheck and read the id under it: a revocation that lands
 	// after the unlock rotates the id this token is minted for.
-	s.pairingMu.Lock()
-	current, err := s.users.Get(user.ID)
-	if err != nil || !current.Active || current.SSOSub != claims.Sub || current.SSOLinkRevoked() {
-		s.pairingMu.Unlock()
-		http.Error(w, "Access denied: your account's sign-in changed. Sign in again.", http.StatusForbidden)
-		return nil, "", sso.SessionIdentity{}, false
-	}
-	defer s.pairingMu.Unlock()
-	store, subID, ok := s.pairingSubscriber(w, user.ID)
-	return store, subID, identity, ok
+	store, subscriberID, ok = s.provenPairingSubscriber(ctx, w, user.ID, proof, func() (bool, error) {
+		current, err := s.users.Get(user.ID)
+		return err == nil && current.Active && current.SSOSub == claims.Sub && !current.SSOLinkRevoked(), nil
+	}, func() { writeSignInChanged(w) })
+	return store, user.ID, subscriberID, identity, ok
 }
 
 // verifyNativeSignOnToken authenticates the request and returns ok=false after
@@ -189,7 +205,7 @@ func (s *Server) verifyNativeSignOnToken(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "Access denied: the identity token is too old. Sign in again.", http.StatusForbidden)
 		return nil, settings, false
 	}
-	if age < -30*time.Second {
+	if age < -nativeSignOnClockSkew {
 		http.Error(w, "Access denied: the identity token is not valid yet.", http.StatusForbidden)
 		return nil, settings, false
 	}

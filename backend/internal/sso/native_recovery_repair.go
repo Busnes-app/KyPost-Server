@@ -167,6 +167,19 @@ func (s *LifecycleStore) RecordNativeRecoveryRepairIntentHeld(ctx context.Contex
 	return s.persistLifecycle(f)
 }
 
+// NativeRecoveryExpiryHeld is when the accepted evidence stops counting. Caller holds the fences
+// of NativeRecoveryRepairPlanHeld.
+func (s *LifecycleStore) NativeRecoveryExpiryHeld() (time.Time, error) {
+	f, err := s.load()
+	if err != nil {
+		return time.Time{}, err
+	}
+	if f.RecoveryReceipt == nil {
+		return time.Time{}, ErrNativeRecovery
+	}
+	return minRecoveryExpiry(f.RecoveryReceipt), nil
+}
+
 func minRecoveryExpiry(r *nativeRecoveryReceipt) time.Time {
 	if r.Challenge.ExpiresAt.Before(r.ExpiresAt) {
 		return r.Challenge.ExpiresAt
@@ -185,18 +198,20 @@ func validateNativeRecoveryBatch(current, repaired []users.User, plan []users.Na
 	}
 	for i, old := range current {
 		want := old
-		if repair, exists := byID[old.ID]; exists && (old.Active != repair.Active || old.Role != repair.Role) {
-			if old.NativeSendEpoch == math.MaxUint64 {
-				return ErrNativeRecovery
+		if repair, exists := byID[old.ID]; exists && (old.Active != repair.Active || old.Role != repair.Role || old.Paused) {
+			if old.Active != repair.Active || old.Role != repair.Role {
+				if old.NativeSendEpoch == math.MaxUint64 {
+					return ErrNativeRecovery
+				}
+				want.NativeSendEpoch++
 			}
-			want.Active, want.Role = repair.Active, repair.Role
-			want.NativeSendEpoch++
+			want.Active, want.Role, want.Paused = repair.Active, repair.Role, false
 			want.UpdatedAt = repaired[i].UpdatedAt
 			if _, err := time.Parse(time.RFC3339, want.UpdatedAt); err != nil {
 				return ErrNativeRecovery
 			}
 			if old.Active != repair.Active {
-				want.DeactivatedAt = ""
+				want.DeactivatedAt, want.DirectoryDeleted = "", false
 				if !repair.Active {
 					want.DeactivatedAt = repaired[i].DeactivatedAt
 					if _, err := time.Parse(time.RFC3339, want.DeactivatedAt); err != nil {

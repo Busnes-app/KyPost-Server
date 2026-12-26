@@ -25,6 +25,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/directfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
+	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/processor"
 	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
@@ -229,6 +230,12 @@ type receivingRuntime struct {
 	hostedLookupTXT  func(context.Context, string) ([]string, error)
 	receiptSigner    *receipt.Signer
 	receiptCell      string
+	// calendarTags is set where calendar parts of arriving mail are kept (calendar_arrival.go), and
+	// with it calendarTXT, which looks up a DNS record.
+	calendarTags *kycalendar.Tags
+	calendarTXT  func(context.Context) func(string) ([]string, error)
+	// arrivalKeys sign those parts; nil signs none. Connections share it.
+	arrivalKeys *kycalendar.ArrivalKeys
 }
 
 // placeBodies puts the multi runtime's large message bodies in object storage (MH11).
@@ -347,7 +354,7 @@ func runReceivingCommand(args []string, input io.Reader) (result error) {
 		}
 	}
 	if r.tenancy != nil && args[0] == "accept" {
-		if err := r.openHostedSorter(); err != nil {
+		if err := errors.Join(r.openCalendarParts(), r.openHostedSorter()); err != nil {
 			return &receivingCommandError{err: err, code: 1}
 		}
 	}
@@ -488,15 +495,15 @@ var receivingImportInterval = 5 * time.Second
 
 // startReceivingImport uses the daemon's cancellation/drain ownership. Missing
 // state refuses startup; accepted mail is never replaced with an empty spool.
-func startReceivingImport(ctx context.Context, d runDeps) (<-chan struct{}, error) {
+func startReceivingImport(ctx context.Context, d runDeps) (holding *ingress.Store, ended <-chan struct{}, err error) {
 	done := make(chan struct{})
 	if !d.nativeReceiving {
 		close(done)
-		return done, nil
+		return nil, done, nil
 	}
 	r, err := openReceivingRuntime(ctx, false)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// Multi mode imports on every daemon process (startLeasedImport); the elected
 	// daemon runs only the backstop Completion sweep (RX R8).
@@ -514,7 +521,7 @@ func startReceivingImport(ctx context.Context, d runDeps) (<-chan struct{}, erro
 				}
 			}
 		}()
-		return done, nil
+		return r.holding, done, nil
 	}
 	go func() {
 		defer close(done)
@@ -574,7 +581,7 @@ func startReceivingImport(ctx context.Context, d runDeps) (<-chan struct{}, erro
 			}
 		}
 	}()
-	return done, nil
+	return nil, done, nil
 }
 
 // errReceivingUninitialised refuses a start before the receiving buffer exists.
@@ -862,6 +869,19 @@ func (r *receivingRuntime) bindExpected(ctx context.Context, id, sender, recipie
 	if _, err := r.activeAddress(recipient); err != nil {
 		return err
 	}
+	// A paused person's mail waits at its sender like a suspended organisation's, and so does
+	// a shared mailbox's while its owner has no access and every member is paused. Mail a
+	// hosted gateway accepted before (expected is set) is stored.
+	if expected == nil && a.Kept == sso.MembersPaused {
+		return errOrgUnavailable
+	}
+	if expected == nil && a.Kept == "" {
+		if u, err := r.accounts.Get(a.UserID()); err != nil && !errors.Is(err, users.ErrNotFound) {
+			return err
+		} else if err == nil && u.Active && u.Paused {
+			return errOrgUnavailable
+		}
+	}
 	// So is a refused plus tag or a paused or expired masked address: the
 	// sender learns nothing an unknown address would not tell them.
 	if refused, err := r.refusesAddress(a.UserID(), recipient, tagged); err != nil || refused {
@@ -1131,6 +1151,7 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 	var forwards []ingress.ForwardJob
 
 	cancel()
+	calendar := r.calendarParts(ctx, d, clean, scan)
 	verdicts, err := r.hostedVerdicts(ctx, d, clean, scan)
 	if err != nil {
 		return err
@@ -1214,6 +1235,9 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 							v.AutoReplyPeriod = ""
 						}
 						c.Verdict = &v
+					}
+					if c.Verdict == nil || c.Verdict.Folder != "Junk" {
+						c.Calendar = calendar[id]
 					}
 					sealed[id] = c
 				}

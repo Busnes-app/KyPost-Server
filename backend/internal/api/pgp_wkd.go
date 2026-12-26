@@ -164,7 +164,10 @@ type wkdCert struct {
 // advanced method then the direct method. It returns every certificate in the
 // first answer that has any valid one, each validated to carry email as a UID
 // and to be currently usable, best first (keyClass.rank).
-func fetchWKDKeys(ctx context.Context, email string) ([]wkdCert, error) {
+func fetchWKDKeys(ctx context.Context, keyless keylessFunc, email string) ([]wkdCert, error) {
+	if err := mayAskOutside(ctx, keyless, email); err != nil {
+		return nil, err
+	}
 	at := strings.LastIndex(email, "@")
 	if at <= 0 || at == len(email)-1 {
 		return nil, errors.New("invalid email address")

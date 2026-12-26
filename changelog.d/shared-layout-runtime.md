@@ -1,0 +1,3 @@
+Changed
+
+- **A second database role for the shared-table layout (KyPost database redesign; not used at runtime yet).** `kypost-server shared-v2 provision` now also creates `kypost_system`. It will run what still works across organisations, such as sign-in and sending queues, on a fixed list of tables, while mail and mailbox state are only reachable for one organisation at a time. A test keeps the list complete, and it gets shorter with each release. The database also records which releases it was provisioned for, so that later a server refuses one that lacks its tables, while the release before can still start during a rollout. Provisioning also refuses a database that a newer release provisioned, whatever that release changed.

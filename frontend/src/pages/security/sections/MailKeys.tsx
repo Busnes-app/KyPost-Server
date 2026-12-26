@@ -135,7 +135,7 @@ export function MailKeys({
   incomingDefaultOn = false,
   onIncomingSaved
 }: MailKeysProps = {}) {
-  const { userId, hasPassword, ssoSession } = useAuth();
+  const { userId, hasPassword, ssoSession, nativeOnly } = useAuth();
   const [askPassword, passwordPrompt] = usePasswordPrompt();
   const [archiveReencrypt, setArchiveReencrypt] = useState<ArchiveReencryptState>(getArchiveReencryptState);
   useEffect(() => subscribeArchiveReencrypt(setArchiveReencrypt), []);
@@ -1249,7 +1249,7 @@ export function MailKeys({
         {discoverySettings ? (
           <div className="sec-subsection">
             <h5>Key discovery</h5>
-            <label className="sec-check">
+            {nativeOnly ? <p className="sec-muted">Mail is always encrypted to everyone who has a key here.</p> : <label className="sec-check">
               <input
                 type="checkbox"
                 checked={discoverySettings.autoEncryptWhenKeyKnown}
@@ -1257,7 +1257,7 @@ export function MailKeys({
                 onChange={(e) => void updateDiscoverySetting({ autoEncryptWhenKeyKnown: e.target.checked })}
               />
               Encrypt automatically when I have a recipient's key
-            </label>
+            </label>}
             <label className="sec-check">
               <input
                 type="checkbox"

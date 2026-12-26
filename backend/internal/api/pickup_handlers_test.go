@@ -160,7 +160,7 @@ func openPickup(srv *Server, id, token string) *httptest.ResponseRecorder {
 func TestHandlePickupHappyPath(t *testing.T) {
 	srv := newTestServer(t)
 
-	id, err := srv.pickupStore.Create("user-1", "recipient@example.com", "Hello <there>", "body & stuff", "plain", time.Hour)
+	id, err := srv.pickupStore.Create(srv.mustBootstrapUserID(t), "recipient@example.com", "Hello <there>", "body & stuff", "plain", time.Hour)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -195,7 +195,7 @@ func TestHandlePickupRendersHTMLBodyAsReadableText(t *testing.T) {
 	srv := newTestServer(t)
 
 	html := `<p>Hello <strong>there</strong>.</p><p>Read <a href="https://example.com/x">the notes</a>.</p>`
-	id, err := srv.pickupStore.Create("user-1", "recipient@example.com", "Subject", html, "html", time.Hour)
+	id, err := srv.pickupStore.Create(srv.mustBootstrapUserID(t), "recipient@example.com", "Subject", html, "html", time.Hour)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -235,7 +235,7 @@ func TestHandlePickupRendersHTMLBodyAsReadableText(t *testing.T) {
 func TestHandlePickupEscapesPlainBody(t *testing.T) {
 	srv := newTestServer(t)
 
-	id, err := srv.pickupStore.Create("user-1", "recipient@example.com", "Subject", "use <b> for bold", "plain", time.Hour)
+	id, err := srv.pickupStore.Create(srv.mustBootstrapUserID(t), "recipient@example.com", "Subject", "use <b> for bold", "plain", time.Hour)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -257,7 +257,7 @@ func TestHandlePickupEscapesPlainBody(t *testing.T) {
 func TestHandlePickupInvalidTokenNeverConsumesRecord(t *testing.T) {
 	srv := newTestServer(t)
 
-	id, err := srv.pickupStore.Create("user-1", "recipient@example.com", "Subject", "Body", "plain", time.Hour)
+	id, err := srv.pickupStore.Create(srv.mustBootstrapUserID(t), "recipient@example.com", "Subject", "Body", "plain", time.Hour)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -290,7 +290,7 @@ func TestHandlePickupInvalidTokenNeverConsumesRecord(t *testing.T) {
 func TestHandlePickupSecondViewIsGone(t *testing.T) {
 	srv := newTestServer(t)
 
-	id, err := srv.pickupStore.Create("user-1", "recipient@example.com", "Subject", "Body", "plain", time.Hour)
+	id, err := srv.pickupStore.Create(srv.mustBootstrapUserID(t), "recipient@example.com", "Subject", "Body", "plain", time.Hour)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -326,7 +326,7 @@ func TestHandlePickupRefusesWhenPairingSecretUnset(t *testing.T) {
 	srv := newTestServer(t)
 	srv.pairingSecret = ""
 
-	id, err := srv.pickupStore.Create("user-1", "recipient@example.com", "Subject", "Body", "plain", time.Hour)
+	id, err := srv.pickupStore.Create(srv.mustBootstrapUserID(t), "recipient@example.com", "Subject", "Body", "plain", time.Hour)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}

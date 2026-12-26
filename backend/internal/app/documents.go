@@ -229,8 +229,7 @@ func documentTableOptionsWithRelease(configDir, mode string, master []byte, acco
 				if !found {
 					return "", os.ErrNotExist
 				}
-				u, err := accounts.GetBySSOSubIssuer(a.Owner.Issuer, a.Owner.Subject)
-				return u.ID, err
+				return a.UserID(), nil
 			}
 			return "", vol.ErrPath
 		},

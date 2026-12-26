@@ -362,7 +362,14 @@ exactly one `VEVENT`; line endings are normalised to CRLF. The server does
 not check UID/SEQUENCE/ATTENDEE — copy them from the invite. A refusal is 400
 with the reason; `encrypt` or `sign` with `calendarReply` is 400 (an
 organizer's calendar cannot read a PGP-wrapped reply). Address it to the
-invite's ORGANIZER; drafts ignore the field. A successful send that carried
+invite's ORGANIZER; drafts ignore the field. On a hosted server the reply is only
+an answer: 400 unless the ORGANIZER is the one recipient, there are no attachments
+and there is one ATTENDEE, the address it is sent from, with PARTSTAT `ACCEPTED`, `TENTATIVE` or `DECLINED`. The
+server writes the reply, the body and the subject's verb itself as in
+[NATIVE-RSVP.md](NATIVE-RSVP.md). It takes over the UID (at most 1,000
+bytes, exactly as written), SEQUENCE, RECURRENCE-ID with its VALUE and TZID (no RANGE), the ORGANIZER and
+the ATTENDEE, sets DTSTAMP to its own time, drops every other property and parameter,
+and keeps only the event's title (up to 120 characters) from the subject. A successful send that carried
 the part answers `"calendarReply": true` beside `ok`/`sentSaved`/`warning`.
 A server without RSVP support ignores the field and sends a plain email with
 no `calendarReply` in the response: treat a 200 without it as "RSVP not
@@ -611,10 +618,16 @@ A native user may own extra mailboxes an administrator created. Old clients
 are unchanged: without the header below every route serves the primary mailbox.
 
 - `GET /api/mailboxes` (session or device credential) answers
-  `{"mailboxes":[{"id","kind":"primary"|"extra","addresses":[{"address","kind":"primary"|"alias"}]}]}`
+  `{"mailboxes":[{"id","kind":"primary"|"extra","addresses":[{"address","kind":"primary"|"alias","masked":true}]}]}`
   with the primary first and only `active` addresses. Disabled mailboxes are
   omitted; a non-native account gets an empty list. The primary's `id` is the
-  account's user ID. Each mailbox also carries `quotaBytes` and `usedBytes`
+  account's user ID. `masked` is present only on masked addresses. Mail from one,
+  or from its plus address, is never PGP-signed: turn signing off, say why, and send
+  `signed: false` on `/api/mail/send-pgp`, which refuses it otherwise with
+  `403 {"code":"masked_sender_signed"}`. It also refuses any other outer header than
+  From, To, Cc, Subject, Date, MIME-Version and Content-Type, and anything readable beside
+  the control and ciphertext parts; `sentCopy` and `draftCopy` must be such messages from the
+  same address too, and may also carry `Bcc`. Each mailbox also carries `quotaBytes` and `usedBytes`
   (absent when the server cannot read it), additive; clients may show usage
   and warn at 80% and 95%, as the web client does.
 - Mailbox-scoped routes accept `X-KyPost-Mailbox: <id>`: `/api/inbox` and

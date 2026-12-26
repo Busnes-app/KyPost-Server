@@ -360,6 +360,7 @@ export function Filters() {
     <>
       <header className="security-header">
         <p>Automatically tag, move, or act on incoming mail — rules run on every new message and can also be run on demand against existing mail.</p>
+        <p>Rules about the subject or text can't look into encrypted mail, so they leave it alone; rules about the sender, recipients or labels still work.</p>
         <button type="button" className="contacts-action" onClick={() => setHelpOpen(true)}>
           How to write rules
         </button>
@@ -643,6 +644,7 @@ export function Filters() {
                 <li>Applied: {runResult.applied}</li>
                 <li>Failed: {runResult.failed}</li>
                 {!!runResult.arrivalOnly && <li>Redirect skipped for {runResult.arrivalOnly} messages: redirects run only on new arrivals.</li>}
+                {!!runResult.unjudged && <li>Not judged by every rule: {runResult.unjudged}, because they are encrypted or can't be read.</li>}
               </ul>
             ) : null}
           </div>

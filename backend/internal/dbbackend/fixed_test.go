@@ -41,6 +41,9 @@ func TestFixedDDLUpgrades(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close(context.Background())
+	if _, err := conn.Exec(t.Context(), dbbackend.CatalogDDLForTest); err != nil {
+		t.Fatal(err)
+	}
 	for schema, text := range ddl {
 		want := schemaShape(t, conn, text)
 		if len(want) == 0 {

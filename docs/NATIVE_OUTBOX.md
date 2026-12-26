@@ -62,10 +62,16 @@ claim is the same atomic one, and whatever the attempt leaves queued is the
 worker's to retry).
 
 Successful HTTP send responses keep `ok:true` meaning confirmed primary SMTP
-acceptance, with existing `sentSaved`/`warning` and additive `outboxId`. Merely
-queued, refused or uncertain primary attempts return 503 with `ok:false` and an
-outbox ID; the ID may be absent from storage if initial admission failed. Inspect
-before resubmitting: a new request is a new intent, not a deduplicated retry.
+acceptance, with existing `sentSaved`/`warning` and additive `outboxId`. A message
+that is stored and that the worker tries again by itself (`queued` or `retryable`,
+after a temporary refusal) also returns 200 with `ok:true`, `queued:true` and a
+`warning` that says not to send it again; clients close compose. A refused or
+uncertain primary attempt, or one the server can't look up, returns 503 with
+`ok:false`, an outbox ID and an `error` for the sender to read; the ID is absent
+from storage if initial admission failed. A new request is a new intent, not a
+deduplicated retry. If some recipients' servers refused the message for good and
+another accepted it, the answer names nobody. A notice in the Inbox does, usually
+stored before the answer ([below](#messages-that-nobody-confirms)).
 `GET /api/mail/outbox/{id}` uses existing session/device mail authentication and
 returns only the acting owner's delivery sequence/state/attempt/next-attempt and
 Sent filing status. It exposes no MIME, recipients, credentials or device witness;
@@ -117,7 +123,8 @@ receipt under the same key holding only `From`, relay generation, delivery
 count, the intent digest and the Sent copy's digest, so exact replay, status,
 Sent retry and snapshot validation still work and no MIME or recipients remain.
 `queued`, `submitting`, `retryable`, `uncertain` and `quarantined` jobs, and
-jobs whose Sent copy or direct-feedback accounting is unfinished, stay whole. Jobs finished before compaction
+jobs whose Sent copy or direct-feedback accounting is unfinished, or whose sender still has to
+hear who was refused, stay whole. Jobs finished before compaction
 existed are not rewritten. No mail is evicted; representative capacity remains an operating gate.
 
 Wire MIME, envelope addresses and Sent intent are encrypted together using
@@ -163,12 +170,54 @@ fenced by its claim token) is what keeps two replicas from submitting one recipi
 Scheduled sends record their claimant replica instead (`scheduled_sends.claimant`): only a
 row whose replica is no longer live is marked uncertain.
 
-A killed submitter remains `submitting`; no lease expiry reclaims it. Bounded,
-oldest-first work discovery excludes both `submitting` and `uncertain`. These
-require provider evidence or a deliberate retry decision before future tooling
-can act. Unclaimed work can become `quarantined` after authority/config changes;
-in-flight mail cannot be recalled. There is no automatic uncertain retry or
-current operator reconciliation API.
+A killed submitter remains `submitting`; no lease expiry reclaims it, and there is no automatic
+retry of it or of an `uncertain` delivery. Unclaimed work can become `quarantined` after
+authority/config changes; in-flight mail cannot be recalled. All three end, see
+[messages that nobody confirms](#messages-that-nobody-confirms). On a hosted server a delivery whose recipient takes mail
+only encrypted to another key by now ends as `failed`. The same transaction tells the sender in
+the Inbox and, if nobody got the message, moves their copy back to Drafts
+([contract](E2E_PGP.md#mail-between-members-of-a-hosted-server)).
+
+### Messages that nobody confirms
+
+Once an hour the recovery loop ends what no attempt will end, and tells the sender in their Inbox
+(`sso.NativeOutbound.Finish`, `mailbox.Store.ReturnOutbound`):
+
+| Delivery | Ends |
+|---|---|
+| `quarantined`: this server stopped it | at the next hourly pass |
+| `failed` for every recipient, so nobody got the message | at the next hourly pass |
+| `failed` although somebody has the message | with the send request, otherwise at the next hourly pass; not before the other deliveries have ended |
+| `submitting` or `uncertain`: nobody confirmed it | 24 hours after the attempt |
+
+- A claim notes that time in the delivery's `next_attempt`. A claim from before this rule gets 24
+  hours from the first pass that sees it.
+- If nobody is known to have the message, the sender's copy moves from the outbox to Drafts. If
+  somebody has it or still may get it, the copy goes to Sent as usual and the notice names only the
+  others. Without a copy (calendar mail) there is only the notice.
+- A refusal that somebody's acceptance would hide is marked in the delivery's `next_attempt`
+  (`owedFailed`) by the transaction that would otherwise have shortened the job. Naming the people,
+  taking the mark away and shortening the job are one transaction too, so the sender hears it once.
+  An older version neither finds nor touches a marked job; the next pass of this one tells it. A job
+  that was shortened before has no recipients left to name.
+- The notice says that an unconfirmed message may have arrived. So does the one about a stopped
+  message, for a server restored from a backup.
+- Draft, notice and the smaller job are one transaction. The job then holds no text and no
+  recipients.
+- If the copy can't be in Drafts whole, or not encrypted although the account's mail is, the outbox
+  keeps it for at least 30 days and each pass tries again, at most every six hours. The notice names
+  the earliest last day and what helps. The days are counted in the sealed job: one pass adds one at
+  most, and only 24 hours after the last, so a clock that jumps or a long stop ends nothing early.
+  After 30 counted days a copy without its largest files goes to Drafts if there is
+  room for that; otherwise the message is deleted, with a last notice.
+- More than three messages in one pass share one notice, up to 50 in each.
+- A confirmation that comes after the end changes nothing: it sends nothing, and files no second copy.
+- A restored server does none of this before the hold is released. While an account is disabled or
+  paused, or its organisation isn't served, its messages wait: nothing ends, nothing is told and no
+  day is counted.
+- One mailbox gets five minutes of a pass; what is left waits for the next one.
+- Automatic replies and system mail end without a word. Mail with an end of its own (`ExpiresAt`,
+  KyCalendar) keeps it.
 
 Sent filing needs accepted delivery evidence and consumes its reserved capacity
 in one transaction with the exact message and immutable filing receipt. Retry
@@ -201,7 +250,7 @@ must never enable replay. After historical validation and persistence of the
 whole-stack hold, offline restore changes queued/retryable deliveries to
 `quarantined` and clears their retry timers before publishing recovered data.
 Frozen ciphertext, claims, attempts, accepted/Sent and submitting/uncertain
-states remain intact. This prevents old queue entries from becoming sendable
+states remain intact. After the release they [come back to their senders](#messages-that-nobody-confirms). This prevents old queue entries from becoming sendable
 if live authority is restored later; no automatic unquarantine exists.
 A failed per-mailbox update leaves private staging unpublished and held;
 repeating restore quarantine is safe. Native restores retain the whole-stack hold;
@@ -266,6 +315,7 @@ path, so a send mixing both still needs the relay and fails closed without it.
 - The recipient side re-checks a fresh domain proof, directory, active mailbox,
   recipient org receiving status, cell membership and the org storage pool
   (`tenancy.Gate.ReceiveLocal`), the mailbox quota, incoming PGP sealing and
-  sender blocks. Refusals are bounded SMTP-equivalent codes: 4xx retries, 5xx ends.
+  sender blocks (`MailBlockScopes`, as for mail from outside: a shared mailbox has only its
+  organisation's, and on a hosted server a recipient without one is refused). Refusals are bounded SMTP-equivalent codes: 4xx retries, 5xx ends.
 - Replays are idempotent through the `native-local` receipt gateway
   (`<outbox id>:<sequence>`), checked before the pool is charged.

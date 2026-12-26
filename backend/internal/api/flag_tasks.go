@@ -245,7 +245,7 @@ func (s *Server) taskState(ctx context.Context, body []byte) (string, *itipRefus
 		return "", refuse(http.StatusNotFound, "no_user", "no active KyPost account for this subject")
 	case err != nil:
 		return "", errUnavailable
-	case !u.Active || u.SSOLinkRevokedAt != 0 || s.nativeMail && u.Role == users.RoleAdmin || !s.peerOrgAdmit(body, u):
+	case !u.Active || u.Paused || u.SSOLinkRevokedAt != 0 || s.nativeMail && u.Role == users.RoleAdmin || !s.peerOrgAdmit(body, u):
 		return "", refuse(http.StatusNotFound, "no_user", "no active KyPost account for this subject")
 	}
 	settings, err := config.LoadUserSettings(s.userSettingsPath(u.ID))

@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -36,6 +35,20 @@ type meSnapshot struct {
 	localDomains   []string
 	outboundWarmup bool
 	filePolicyErr  error
+}
+
+// readFilePolicy gives me what sso.FilePolicy answers for a member of org, from documents and the
+// organisation's row read in the same snapshot.
+func (s *Server) readFilePolicy(me *meSnapshot, docs map[string][]byte, authorityPresent bool, org string, row tenancy.Org, now time.Time) {
+	me.hasFilePolicy = true
+	me.localDomains, me.filePolicyErr = sso.FilePolicyFromSnapshot(docs, authorityPresent)
+	allowed := false
+	if org != "" { // an account without one is asked no payment, as in sso.FilePolicy
+		var err error
+		allowed, err = s.orgGate().FilesAllowedAt(org, row, now)
+		me.filePolicyErr = errors.Join(me.filePolicyErr, err)
+	}
+	me.outboundWarmup = sso.FilesWarmup(org, allowed)
 }
 
 // meDetail is an optional request-scoped carrier populated by currentUser for
@@ -284,7 +297,8 @@ func (s *Server) readAuthSnapshotPG(ctx context.Context, r *http.Request, token 
 		var b2 pgx.Batch
 		b2.Queue(
 			`SELECT a.id, a.username, a.issuer, a.subject, a.record, a.credential_generation, `+
-				`o.status, o.enabled, `+tenancy.PolledAtSQL(tenQ+".")+` `+
+				`o.status, o.enabled, o.export_revision = o.revision, `+tenancy.PolledAtSQL(tenQ+".")+`, `+
+				`o.revision, o.external_send_revision, o.external_send, o.external_send_since, CAST(extract(epoch FROM clock_timestamp()) AS bigint) `+
 				`FROM `+volQ+`.accounts a `+
 				`LEFT JOIN `+tenQ+`.orgs o ON o.id = (convert_from(a.record, 'UTF8')::jsonb->>'orgId') `+
 				`WHERE a.id = $1`,
@@ -316,8 +330,12 @@ func (s *Server) readAuthSnapshotPG(ctx context.Context, r *http.Request, token 
 		var generation int64
 		var orgStatus sql.NullString
 		var orgEnabled sql.NullInt64
+		var orgExport sql.NullBool
 		var orgPolled sql.NullInt64
-		accErr := br2.QueryRow().Scan(&id, &name, &issuer, &subject, &record, &generation, &orgStatus, &orgEnabled, &orgPolled)
+		var orgRevision, sendRevision, sendSince sql.NullInt64
+		var sendState sql.NullString
+		var dbNow int64
+		accErr := br2.QueryRow().Scan(&id, &name, &issuer, &subject, &record, &generation, &orgStatus, &orgEnabled, &orgExport, &orgPolled, &orgRevision, &sendRevision, &sendState, &sendSince, &dbNow)
 		switch {
 		case errors.Is(accErr, pgx.ErrNoRows):
 			snap.userFound = false
@@ -348,16 +366,17 @@ func (s *Server) readAuthSnapshotPG(ctx context.Context, r *http.Request, token 
 					Known:    true,
 					Status:   orgStatus.String,
 					Enabled:  orgEnabled.Int64 == 1,
+					Export:   orgExport.Bool,
 					PolledAt: time.Unix(orgPolled.Int64, 0),
 				}
+				snap.org.SetExternal(orgRevision.Int64, sendRevision.Int64, sendState.String, sendSince.Int64)
 			}
 		}
 
 		if wantMe {
 			me := &meSnapshot{}
 			if wantFilePolicy {
-				me.hasFilePolicy = true
-				me.localDomains, me.outboundWarmup, me.filePolicyErr = sso.FilePolicyFromSnapshot(fpDocs, fpAuthCount > 0)
+				s.readFilePolicy(me, fpDocs, fpAuthCount > 0, snap.user.OrgID, snap.org, time.Unix(dbNow, 0))
 			}
 			if querySettings {
 				var body, wrapped []byte
@@ -454,30 +473,13 @@ func (s *Server) evalOrgStatusPG(orgID string, o tenancy.Org, exportOnly bool, n
 	if !s.multiTenant() {
 		return nil
 	}
-	if exportOnly {
-		if orgID == s.staffOrg {
-			return tenancy.ErrNotServed
-		}
-		if !o.Known || o.Status != suitedir.OrgDeletionScheduled || !o.Enabled {
-			return tenancy.ErrNotServed
-		}
-		if !o.Fresh(now) {
-			return tenancy.ErrStale
-		}
-		return nil
-	}
-	if orgID == "" {
-		return tenancy.ErrNotServed
-	}
-	if orgID == s.staffOrg {
-		return nil
-	}
 	switch {
-	case o.Served(now):
+	case orgID == s.staffOrg && !exportOnly:
 		return nil
-	case o.Known && o.Status == suitedir.OrgActive && o.Enabled:
-		return tenancy.ErrStale
-	default:
+	case orgID == s.staffOrg || orgID == "":
 		return tenancy.ErrNotServed
+	case exportOnly:
+		return o.ExportErr(now)
 	}
+	return o.ServeErr(now)
 }

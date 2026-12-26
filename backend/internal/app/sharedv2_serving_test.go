@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -26,6 +27,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	"github.com/Busnes-app/kypost-server/backend/internal/health"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -67,6 +69,9 @@ func TestServedSharedLayoutRunsACell(t *testing.T) {
 	st, err := state.New(stateDir)
 	ck(err)
 	defer st.Close()
+	// The first start finds a provisioned database empty.
+	empty := func() (bool, error) { return tenancy.Empty(0, cfgDir, stateDir) }
+	ck(tenancy.Check(ctx, st, stateDir, config.TenancyMulti, "00000000-0000-4000-8000-00000000000a", empty))
 	td, err := tenancy.Open(stateDir, true)
 	ck(err)
 	defer td.Close()
@@ -124,6 +129,21 @@ func TestServedSharedLayoutRunsACell(t *testing.T) {
 		_, err = life.ApplyDirectoryUser(idp.URL, ev, res, sso.EventDigest(ev.Type, raw), func() (bool, error) { return false, nil })
 		ck(err)
 		ck(tenancy.BindSubject(ctx, td, idp.URL, sub, org))
+		// The first attempts end once the storage and once the account is committed; the next goes on.
+		for _, step := range []string{"storage", "account"} {
+			cut := errors.New("ended after the " + step)
+			restore := sso.SetAllocationStepForTest(func(s string) error {
+				if s == step {
+					return cut
+				}
+				return nil
+			})
+			_, err := life.AllocateNativeAccount(ctx, stateDir, idp.URL, sub, domains, accounts, limits, org)
+			restore()
+			if !errors.Is(err, cut) {
+				t.Fatalf("%s: %v", step, err)
+			}
+		}
 		u, err := life.AllocateNativeAccount(ctx, stateDir, idp.URL, sub, domains, accounts, limits, org)
 		ck(err)
 		ck(tenancy.BindUserAccount(ctx, td, stateDir, u.ID, org, "staff"))
@@ -201,8 +221,89 @@ func TestServedSharedLayoutRunsACell(t *testing.T) {
 	}
 	select {
 	case <-reported:
-	case <-time.After(60 * time.Second):
-		t.Error("the poller never reported")
+	case <-time.After(20 * time.Second):
+		t.Fatalf("the poller never reported:\n%s", logs.String())
+	}
+	// Until `receiving init` its buffer reads as missing, and the storage above was reported.
+	receiving := filepath.Join(stateDir, "receiving")
+	if _, err := ingress.OpenExisting(receiving, ingress.ReceivingLimits); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("receiving before its initialization: %v", err)
+	}
+	holding, err := ingress.Open(receiving, ingress.ReceivingLimits)
+	ck(err)
+	ck(holding.Close())
+	holding, err = ingress.OpenExisting(receiving, ingress.ReceivingLimits)
+	ck(err)
+	ck(holding.Close())
+	if ok, err := empty(); err != nil || ok {
+		t.Errorf("an install with accounts and a buffer reads as empty: %v %v", ok, err)
+	}
+	// A phone is known by its ID alone, belongs to one account of the cell, and shows its own mail.
+	pull := func(i int, secret string) (int, string) {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+strconv.Itoa(port)+"/api/inbox", nil)
+		req.Header.Set("X-Kypost-Device-Id", fmt.Sprintf("phone-u%d", i))
+		req.Header.Set("X-Kypost-Device-Secret", secret)
+		res, err := http.DefaultClient.Do(req)
+		ck(err)
+		defer res.Body.Close()
+		body, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(body)
+	}
+	for i, u := range members {
+		own, err := state.New(filepath.Join(stateDir, "users", u.ID))
+		ck(err)
+		sub := fmt.Sprintf("u%d", i)
+		now := time.Now()
+		phone := state.NativeDevice{DeviceID: "phone-" + sub, UserID: u.ID, Platform: "android", PushToken: "push-" + sub, SecretHash: users.HashDeviceSecret("secret-" + sub),
+			SSOIssuer: idp.URL, SSOClientID: "kypost", SSOSubject: sub, SSOIssuedAt: now.Unix(), ExpiresAt: now.Add(time.Hour).Unix(), HardExpiresAt: now.Add(time.Hour).Unix()}
+		ck(own.UpsertNativeDeviceByID(phone))
+		if i > 0 {
+			phone.DeviceID = "phone-u0"
+			if err := own.UpsertNativeDeviceByID(phone); !errors.Is(err, state.ErrDeviceElsewhere) {
+				t.Errorf("%s took u0's phone: %v", sub, err)
+			}
+		}
+		ck(own.Close())
+		if status, body := pull(i, "secret-"+sub); status != http.StatusOK || !strings.Contains(body, "for "+sub) || strings.Count(body, "for u") != strings.Count(body, "for "+sub) {
+			t.Errorf("%s's phone: %d %s", sub, status, body)
+		}
+		if status, _ := pull(i, "another secret"); status != http.StatusUnauthorized {
+			t.Errorf("%s's phone with another secret: %d", sub, status)
+		}
+	}
+	// A removed person's sign-in ends and their mailbox is closed; a colleague's stays.
+	gone := []byte(`{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"id":"u0","externalId":"u0","userName":"u0","active":false,"org_id":"1a2b3c4d-0000-4000-8000-000000000001","emails":[{"value":"u0@signin.test","type":"work","primary":true},{"value":"u0@example.test","type":"mailbox","primary":false}],"meta":{"version":"W/\"2\""}}`)
+	h, err := syncauth.Sign([]byte(api.ReadPairingSecret(config.SecretFile("PAIRING_SECRET_FILE", "pairing.key"))), time.Now(), "user.deleted", "removed-u0", gone)
+	ck(err)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:"+strconv.Itoa(port)+"/api/sync/webhook", strings.NewReader(string(gone)))
+	h.Apply(req)
+	res, err := http.DefaultClient.Do(req)
+	ck(err)
+	answer, _ := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Errorf("removing u0: %d %s", res.StatusCode, answer)
+	}
+	if status, body := get("token-u0", "/api/inbox"); status != http.StatusUnauthorized {
+		t.Errorf("a removed person's inbox: %d %s", status, body)
+	}
+	if status, _ := get("token-u1", "/api/inbox"); status != http.StatusOK {
+		t.Errorf("a colleague's inbox: %d", status)
+	}
+	if status, body := pull(0, "secret-u0"); status == http.StatusOK || !strings.Contains(body, "device_revoked") {
+		t.Errorf("a removed person's phone: %d %s", status, body)
+	}
+	if status, body := pull(1, "secret-u1"); status != http.StatusOK {
+		t.Errorf("a colleague's phone: %d %s", status, body)
+	}
+	var phones int
+	ck(e.Super.QueryRow(ctx, `SELECT count(*) FROM kypost_user_state.native_devices WHERE device_id = 'phone-u0'`).Scan(&phones))
+	if phones != 0 {
+		t.Error("a removed person's phone is still paired")
+	}
+	if _, err := life.AdmitNativeMailbox(ctx, stateDir, idp.URL, members[0].ID, members[0].ID, accounts); err == nil {
+		t.Error("a removed person's mailbox is still admitted")
 	}
 	time.Sleep(10 * time.Second)
 	for line := range strings.Lines(logs.String()) {

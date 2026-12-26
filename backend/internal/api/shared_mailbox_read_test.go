@@ -62,6 +62,13 @@ func TestSharedMailboxReadsOnlySealedGrants(t *testing.T) {
 	if listed.Code != 200 || !strings.Contains(listed.Body.String(), box) || !strings.Contains(listed.Body.String(), `"kind":"shared"`) {
 		t.Fatalf("shared mailbox not listed: %d %s", listed.Code, listed.Body)
 	}
+	// An export takes only the person's own mailboxes.
+	r := httptest.NewRequest(http.MethodGet, "/api/mailboxes", nil)
+	exporting := httptest.NewRecorder()
+	s.handleMailboxes(exporting, r.WithContext(withAuthContext(r.Context(), AuthContext{UserID: fx.other.ID, OrgID: orgA, ExportOnly: true})))
+	if exporting.Code != 200 || strings.Contains(exporting.Body.String(), box) || !strings.Contains(exporting.Body.String(), `"kind":"primary"`) {
+		t.Errorf("mailboxes for an export: %d %s", exporting.Code, exporting.Body)
+	}
 	inbox := fx.call(fx.other, http.MethodGet, "/api/inbox", "", selectBox)
 	if inbox.Code != 200 || !strings.Contains(inbox.Body.String(), shared) || strings.Contains(inbox.Body.String(), old+`"`) || strings.Contains(inbox.Body.String(), beforeKey+`"`) || strings.Contains(inbox.Body.String(), "secret text") {
 		t.Fatalf("wrong messages in shared inbox: %d %s", inbox.Code, inbox.Body)
@@ -83,6 +90,19 @@ func TestSharedMailboxReadsOnlySealedGrants(t *testing.T) {
 	if _, err := pgpmailtest.DecryptMIME(payload.EncryptedPayload, key, nil); err != nil {
 		t.Fatalf("member cannot decrypt the granted message: %v", err)
 	}
+	// On hold since the request was let in: nothing of the message goes out.
+	setOrg(t, s.tenancy, orgA, "suspended", true, `{}`)
+	for _, pattern := range []string{"GET /api/mail/pgp-payload", "GET /api/mail/body"} {
+		r := httptest.NewRequest(http.MethodGet, strings.TrimPrefix(pattern, "GET ")+"?messageId="+url.QueryEscape(shared), nil)
+		r.Pattern = pattern
+		ac := AuthContext{UserID: fx.other.ID, OrgID: orgA}
+		w := httptest.NewRecorder()
+		s.serveSharedMailbox(w, r.WithContext(withAuthContext(r.Context(), ac)), a, ac)
+		if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "org_not_active") {
+			t.Errorf("%s once on hold: %d %s", pattern, w.Code, w.Body)
+		}
+	}
+	setOrg(t, s.tenancy, orgA, "active", true, `{}`)
 	for _, path := range []string{"/api/inbox/actions", "/api/inbox/folders", "/api/mail/send", "/api/import", "/api/export"} {
 		body := `{"mailbox":"` + box + `","format":"mbox"}`
 		want := http.StatusNotFound

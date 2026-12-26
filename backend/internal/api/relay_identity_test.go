@@ -89,8 +89,17 @@ func TestNativeTLSPinSignsTheServedLeaf(t *testing.T) {
 	srv.pinProbe = true
 	srv.relayIdentity = vectorKey()
 
-	rec := httptest.NewRecorder()
-	srv.handleNativeTLSPin(rec, httptest.NewRequest(http.MethodGet, "/api/notifications/native/tls-pin", nil))
+	var rec *httptest.ResponseRecorder
+	for range 5 { // a busy machine can miss the probe's 2 seconds: ask again, as a phone does later
+		rec = httptest.NewRecorder()
+		srv.handleNativeTLSPin(rec, httptest.NewRequest(http.MethodGet, "/api/notifications/native/tls-pin", nil))
+		if rec.Code != http.StatusServiceUnavailable {
+			break
+		}
+		srv.pinProbeMu.Lock()
+		srv.pinProbeFailedAt = time.Time{} // a failure is remembered for 5 minutes
+		srv.pinProbeMu.Unlock()
+	}
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
 	}

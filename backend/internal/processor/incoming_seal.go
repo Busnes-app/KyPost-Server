@@ -16,6 +16,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -44,6 +45,16 @@ func IncomingPublicKey(u users.User, devices func() (*state.Store, error)) (stri
 // RSA). Its mail is kept as received until the backlog sweep seals it.
 var errNoIncomingKey = errors.New("no usable key to encrypt incoming mail to")
 
+// errSealFailed: a usable key was there, and this message could not be encrypted to it.
+var errSealFailed = errors.New("incoming encryption failed; mail not stored, check the PGP key")
+
+// sealError is errSealFailed with its cause, which its text leaves out: it can quote the
+// message.
+type sealError struct{ cause error }
+
+func (e sealError) Error() string   { return errSealFailed.Error() }
+func (e sealError) Unwrap() []error { return []error{errSealFailed, e.cause} }
+
 // sealTo returns raw encrypted to u's incoming key and every member's, or nil when raw is
 // already PGP-encrypted and stays as it is. With no usable key among them it is
 // errNoIncomingKey. One OpenPGP message cannot mix key versions: when the preferred keys
@@ -62,8 +73,11 @@ func sealTo(ctx context.Context, u users.User, raw []byte, devices func(id strin
 			return nil, nil, errNoIncomingKey
 		}
 	}
+	// A shared mailbox gets mail for its members while its owner is disabled. It is sealed to
+	// the owner too: they find it when they are back, and it never rests unencrypted because
+	// no member has a key yet.
 	recipients := members
-	if usableIncomingKey(u) == nil && (len(members) == 0 || pgpmail.EncryptsStrongly(u.PGPPublicKey)) {
+	if incomingKeyUsable(u) == nil && (len(members) == 0 || pgpmail.EncryptsStrongly(u.PGPPublicKey)) {
 		recipients = append([]users.User{u}, members...)
 	}
 	if len(recipients) == 0 {
@@ -106,15 +120,18 @@ func sealTo(ctx context.Context, u users.User, raw []byte, devices func(id strin
 		}
 	}
 	encrypt := pgpmail.EncryptStoredMIME
-	if mailbox.IsArrivalSeal(ctx) {
+	switch {
+	case mailbox.IsArrivalSeal(ctx):
 		encrypt = pgpmail.EncryptArrivalMIME
+	case mailbox.IsOwnCopy(ctx):
+		encrypt = pgpmail.EncryptOwnCopyMIME
 	}
 	sealed, err := encrypt(raw, keys[0], keys[1:]...)
 	if errors.Is(err, pgpmail.ErrWeakRSAKey) && len(keys) == 1 {
 		return nil, nil, errNoIncomingKey
 	}
 	if err != nil {
-		return nil, nil, errors.New("incoming encryption failed; mail not stored, check the PGP key")
+		return nil, nil, sealError{err}
 	}
 	return sealed, granted, nil
 }
@@ -126,6 +143,7 @@ func sealTo(ctx context.Context, u users.User, raw []byte, devices func(id strin
 // members lists a shared mailbox's members besides its owner (multi mode; nil otherwise):
 // the mail is encrypted to every member with a usable key as well (shared-mailbox fan-out).
 func IncomingSeal(accounts *users.Store, stateDir string, global *state.Store, members func(ctx context.Context, mailbox string) ([]string, error)) mailbox.Seal {
+	life := sso.NewLifecycleStore(accounts.ConfigDir())
 	return func(ctx context.Context, owner mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
 		// The policy is about received mail; an own copy is sealed regardless.
 		if global != nil && global.IncomingEncryptionOff() && !mailbox.IsOwnCopy(ctx) {
@@ -134,9 +152,9 @@ func IncomingSeal(accounts *users.Store, stateDir string, global *state.Store, m
 		// Inside the users fence the owner comes from its snapshot: calling the Store
 		// there deadlocks. An unreadable owner refuses: the mail stays in the buffer.
 		u, ok := users.MailboxOwner(ctx, owner.Mailbox)
-		if !ok || u.SSOSub != owner.Subject {
+		if !ok || u.ID == owner.Mailbox && u.SSOSub != owner.Subject {
 			var err error
-			if u, err = accounts.GetBySSOSubIssuer(owner.Issuer, owner.Subject); err != nil {
+			if u, err = mailboxOwner(ctx, accounts, life, owner); err != nil {
 				return nil, nil, nil, fmt.Errorf("incoming encryption cannot read the mailbox owner: %w", err)
 			}
 		}
@@ -184,6 +202,22 @@ func IncomingSeal(accounts *users.Store, stateDir string, global *state.Store, m
 		}
 		return sealed, granted, release, nil
 	}
+}
+
+// mailboxOwner is the account that owns the mailbox now. owner names its founder, whom its
+// storage stays bound to: of an extra mailbox that has passed on, somebody else.
+func mailboxOwner(ctx context.Context, accounts *users.Store, life *sso.LifecycleStore, owner mailbox.Owner) (users.User, error) {
+	if u, err := accounts.GetBySSOSubIssuer(owner.Issuer, owner.Subject); err == nil && u.ID == owner.Mailbox {
+		return u, nil
+	}
+	id, err := life.NativeMailboxUser(ctx, owner.Mailbox)
+	if err != nil {
+		return users.User{}, err
+	}
+	if id == "" { // no ledger mailbox: an unpublished or test one
+		return accounts.GetBySSOSubIssuer(owner.Issuer, owner.Subject)
+	}
+	return accounts.Get(id)
 }
 
 // memberKeys reads the shared mailbox's members as they are under each one's own incoming

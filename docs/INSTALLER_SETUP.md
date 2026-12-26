@@ -176,7 +176,7 @@ pairing-secret witness, and `recovery.codeFile` instead of the corresponding inl
 values. References must be absolute runtime-owned private regular files without final
 symlinks, at most 4096 bytes. One final newline is removed. Inline and file values
 cannot both be present. Native protected inline/stdin bundles remain supported.
-Generated `pairing.key` bytes are not the effective base64 pairing witness: register
+The generated `pairing.key` holds the effective pairing secret as base64 text; don't encode it again. Register
 the retained effective secret through the existing product contract.
 
 Docker execution must use `--user kypost`, including capabilities and checks. This

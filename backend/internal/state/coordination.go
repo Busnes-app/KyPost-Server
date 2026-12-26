@@ -28,6 +28,12 @@ func nowMillis() string {
 	return dbbackend.SQL("CAST(unixepoch('subsec') * 1000 AS INTEGER)", "CAST(EXTRACT(EPOCH FROM statement_timestamp()) * 1000 AS BIGINT)")
 }
 
+// NowMillis is the time by the database's clock, which every replica shares.
+func (s *Store) NowMillis(ctx context.Context) (ms int64, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT `+nowMillis()).Scan(&ms)
+	return ms, err
+}
+
 var errInvalidKey = errors.New("state: invalid coordination key")
 
 // TakeAttempt counts one hit in key's window and reports whether it is within limit, with the
@@ -343,7 +349,8 @@ func (s *Store) Serialized(ctx context.Context, name string, work func(context.C
 	return work(ctx)
 }
 
-// Hold takes name as Serialized does, waiting while ctx allows, and returns its release. The
+// Hold takes name as Serialized does, waiting while ctx allows, and returns its release. A
+// wait that runs out is ErrFenceWait. The
 // lock is a session advisory lock on a connection of its own, discarded on release.
 // SQLite: a no-op.
 func (s *Store) Hold(ctx context.Context, name string) (release func(), err error) {
@@ -354,8 +361,14 @@ func (s *Store) Hold(ctx context.Context, name string) (release func(), err erro
 	if err != nil {
 		return nil, err
 	}
-	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock(`+advisoryKey(spaceLock)+`)`, name); err != nil {
+	if err = dbbackend.WaitForLock(ctx, conn); err == nil {
+		_, err = conn.ExecContext(ctx, `SELECT pg_advisory_lock(`+advisoryKey(spaceLock)+`)`, name)
+	}
+	if err != nil {
 		discard(conn)
+		if dbbackend.IsLockWait(err) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			err = fmt.Errorf("%w: %w", ErrFenceWait, err)
+		}
 		return nil, err
 	}
 	return func() { s.unlockAndDiscard(conn, spaceLock, name) }, nil
