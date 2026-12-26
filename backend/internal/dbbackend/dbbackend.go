@@ -51,6 +51,8 @@ var (
 	ErrURLFile = errors.New("a database URL's file (KYPOST_DATABASE_URL_FILE, KYPOST_SYSTEM_DATABASE_URL_FILE) cannot be read or is empty")
 	// ErrRoles refuses connections that are not the layout's.
 	ErrRoles = errors.New("the shared_v2 layout needs KYPOST_DATABASE_URL as the role kypost and KYPOST_SYSTEM_DATABASE_URL as kypost_system, both on the same database; today's layout has no second URL")
+	// ErrRoleRights refuses roles that could get around the separation of organizations.
+	ErrRoleRights = errors.New("KyPost's database roles have other rights than shared-v2 provision gives them")
 	// ErrNotFound is a missing database on Postgres; it is an os.ErrNotExist, as a
 	// missing file is.
 	ErrNotFound = fmt.Errorf("database not found in the Postgres catalog: %w", os.ErrNotExist)
@@ -257,7 +259,7 @@ func root(ctx context.Context) (*sql.DB, error) {
 	if err == nil {
 		err = checkRolesLocked(ctx, catalog, s)
 	}
-	if errors.Is(err, ErrSharedLayout) || errors.Is(err, ErrNotProvisioned) || errors.Is(err, ErrRoles) {
+	if errors.Is(err, ErrSharedLayout) || errors.Is(err, ErrNotProvisioned) || errors.Is(err, ErrRoles) || errors.Is(err, ErrRoleRights) {
 		return nil, fmt.Errorf("Postgres at %s: %w", where, err)
 	} else if err != nil {
 		return nil, fmt.Errorf("Postgres at %s: %w", where, scrub(err, s.url))
@@ -435,7 +437,42 @@ func checkRolesLocked(ctx context.Context, stores *sql.DB, s selection) error {
 	if system != "kypost_system" || tenant != "kypost" || at != tenantAt {
 		return fmt.Errorf("%w (the stores connect as %s, the tenants as %s, the same database: %t)", ErrRoles, system, tenant, at == tenantAt)
 	}
+	if err := CheckRoleRights(ctx, p); err != nil && !errors.Is(err, ErrRoleRights) {
+		return scrub(err, s.tenant)
+	} else if err != nil {
+		return err
+	}
 	return nil
+}
+
+// roleRightsSQL names the first of KyPost's roles whose attributes are not those of
+// sharedv2/sql/01_roles.sql, or the first membership of or in one, direct or through other
+// roles, inherited or by SET ROLE: they are members of nothing (not of each other, nor of
+// pg_read_all_data), and nobody but a superuser is a member of one. A member of kypost_sysfn
+// reads the capability keys. Roles are the cluster's, so a new database can meet old ones.
+const roleRightsSQL = `WITH ours AS (SELECT * FROM pg_catalog.pg_roles
+ WHERE rolname IN ('kypost_owner', 'kypost_sysfn', 'kypost', 'kypost_system', 'kypost_receiving', 'kypost_purge'))
+SELECT pg_catalog.format('role %s is a superuser, bypasses row security or may create roles or databases or replicate', o.rolname)
+ FROM ours AS o WHERE o.rolsuper OR o.rolcreatedb OR o.rolcreaterole OR o.rolreplication OR o.rolbypassrls <> (o.rolname = 'kypost_sysfn')
+UNION ALL
+SELECT pg_catalog.format('role %s is a member of %s (perhaps through another role)', m.rolname, x.rolname)
+ FROM pg_catalog.pg_roles AS m JOIN pg_catalog.pg_roles AS x ON x.oid <> m.oid
+ WHERE NOT m.rolsuper AND x.rolname <> 'pg_database_owner' AND (m.oid IN (SELECT oid FROM ours) OR x.oid IN (SELECT oid FROM ours))
+ AND pg_catalog.pg_has_role(m.oid, x.oid, 'MEMBER')
+ORDER BY 1 LIMIT 1`
+
+// CheckRoleRights is run by provisioning, after it set the roles' attributes, and by every
+// start on the shared_v2 layout: PostgreSQL's row security is only as good as its roles.
+func CheckRoleRights(ctx context.Context, db interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}) error {
+	var problem string
+	if err := db.QueryRow(ctx, roleRightsSQL).Scan(&problem); errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: %s; take that away and try again", ErrRoleRights, problem)
 }
 
 func servesShared() bool {

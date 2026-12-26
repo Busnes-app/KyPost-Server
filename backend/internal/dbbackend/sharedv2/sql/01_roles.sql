@@ -24,25 +24,6 @@ BEGIN
         END IF;
         EXECUTE pg_catalog.format('ALTER ROLE %I %s', r.name, r.attrs);
     END LOOP;
-
-    -- Membership, direct or through other roles, inherited or by SET ROLE: these
-    -- roles are members of nothing (not of each other, nor of pg_read_all_data),
-    -- and nobody but a superuser is a member of one. A member of kypost_sysfn
-    -- reads the capability keys. Roles are cluster-wide, so a new, empty database
-    -- can meet old memberships.
-    FOR r IN
-        SELECT m.rolname AS member, x.rolname AS target
-        FROM pg_catalog.pg_roles AS m
-        JOIN pg_catalog.pg_roles AS x ON x.oid <> m.oid
-        WHERE NOT m.rolsuper AND x.rolname <> 'pg_database_owner'
-          AND (m.rolname IN ('kypost_owner', 'kypost_sysfn', 'kypost', 'kypost_system', 'kypost_receiving', 'kypost_purge')
-               OR x.rolname IN ('kypost_owner', 'kypost_sysfn', 'kypost', 'kypost_system', 'kypost_receiving', 'kypost_purge'))
-          AND pg_catalog.pg_has_role(m.oid, x.oid, 'MEMBER')
-        ORDER BY 1, 2
-    LOOP
-        RAISE EXCEPTION 'role % is a member of % (perhaps through another role); revoke that before provisioning', r.member, r.target
-            USING ERRCODE = '42501';
-    END LOOP;
 END
 $roles$;
 

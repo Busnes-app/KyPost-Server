@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
@@ -43,6 +44,13 @@ func TestOpenersFollowTheServedLayout(t *testing.T) {
 	if err != nil || source == "" {
 		t.Fatalf("storage: %q, %v", source, err)
 	}
+	// Limits that cannot be written now are the database's failure, not a mailbox of somebody else.
+	exec(`CREATE FUNCTION public.kt_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'kt_refuse'; END $$`)
+	exec(`CREATE TRIGGER kt_refuse BEFORE UPDATE ON kypost_mail.mailboxes FOR EACH ROW EXECUTE FUNCTION public.kt_refuse()`)
+	if _, err := mailbox.PrepareAccountStorageContext(ctx, root, o, address, limits); err == nil || errors.Is(err, mailbox.ErrPreparation) || !strings.Contains(err.Error(), "kt_refuse") {
+		t.Fatalf("limits that cannot be written: %v", err)
+	}
+	exec(`DROP FUNCTION public.kt_refuse() CASCADE`)
 	// The next attempt, under other limits, takes over what that one left.
 	if again, err := mailbox.PrepareAccountStorageContext(ctx, root, o, address, limits); err != nil || again != source {
 		t.Fatalf("storage again: %q, %v; want %q", again, err, source)

@@ -134,6 +134,15 @@ func (e *Env) Serve(t testing.TB) {
 	dbbackend.ServeSharedLayout(release)
 	t.Cleanup(func() { dbbackend.ServeSharedLayout("") })
 	dbbackend.SetURLsForTest(t, e.RoleURL("kypost_system"), e.RoleURL("kypost"))
+	// The start's check of the roles, not beside a test that changes them.
+	unlock, err := LockRoles(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if err := dbbackend.Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // Mount keeps this environment's documents and accounts in tables, as the start of a
