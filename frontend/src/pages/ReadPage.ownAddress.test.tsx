@@ -160,6 +160,16 @@ describe("the address a message was delivered to", () => {
     expect(body).toContain("<strong>To:</strong> bob@example.com, list@example.net</p>");
   });
 
+  // Without a receipt only the Sent folder proves an own sender: anybody can write one.
+  it.each([["/?mailbox=Sent", quiet], ["/", null]] as const)("takes an own sender only in Sent: %s", async (path, own) => {
+    deliveredTo = async () => undefined;
+    message.sender = quiet;
+    const { user, onOpenDraft } = await open({ path });
+    await user.click(await screen.findByRole("button", { name: "Reply", hidden: true }));
+    await waitFor(() => expect(onOpenDraft).toHaveBeenCalledTimes(1));
+    expect(onOpenDraft.mock.calls[0][0].from).toBe(own);
+  });
+
   it("asks for the From and quotes no address header while the mailbox list is not known", async () => {
     deliveredTo = async () => undefined; // no receipt, as with external IMAP
     message.sentTo = "Bob <bob@example.com>, list@example.net";

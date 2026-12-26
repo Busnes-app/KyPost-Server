@@ -91,10 +91,12 @@ export function buildForwardBody(email: InboxEmail, decrypted?: DecryptedView, h
  * envelope recipients (trusted, unlike headers, and set for Bcc): the To/Cc
  * address naming one keeps its tag, else the delivered own address; null when
  * none is the user's, so they must choose. Without a receipt (external IMAP,
- * Sent) it is the own address that wrote the message, else the own To/Cc one,
- * else "" for the account default, or null when some of the own are masked.
+ * Sent) it is the own To/Cc address, else "" for the account default, or null
+ * when some of the own are masked. In Sent the address that wrote the message
+ * comes first. Anywhere else a sender can be forged, so an own one that To and
+ * Cc don't confirm leaves the choice to the user.
  */
-export function replyFromAddress(email: InboxEmail, own: string[], delivered?: string[], masked: string[] = []): string | null {
+export function replyFromAddress(email: InboxEmail, own: string[], delivered?: string[], masked: string[] = [], inSent = false): string | null {
   const mine = new Set(own.map((a) => a.toLowerCase()));
   const isMine = (a: string) => mine.has(a) || mine.has(plusBase(a));
   const headers = [...listAddressesFromText(email.sentTo ?? ""), ...listAddressesFromText(email.cc ?? "")].map((a) => a.toLowerCase());
@@ -103,7 +105,10 @@ export function replyFromAddress(email: InboxEmail, own: string[], delivered?: s
     const tagged = headers.find((a) => (got.has(a) || got.has(plusBase(a))) && isMine(a));
     return tagged ?? [...got].find((a) => mine.has(a)) ?? null;
   }
-  return [firstAddressFromText(email.sender ?? "").toLowerCase(), ...headers].find(isMine) ?? (masked.length > 0 ? null : "");
+  const sender = firstAddressFromText(email.sender ?? "").toLowerCase();
+  const to = headers.find(isMine);
+  if (isMine(sender)) return inSent || sender === to ? sender : null;
+  return to ?? (masked.length > 0 ? null : "");
 }
 
 export function buildReplyAllRecipients(email: InboxEmail): { to: string; cc: string } {

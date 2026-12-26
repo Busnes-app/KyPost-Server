@@ -169,7 +169,14 @@ describe("replyFromAddress", () => {
     expect(replyFromAddress(email({ sentTo: "" }), own)).toBe("");
   });
   it("answers a message the user wrote from the address that wrote it", () => {
-    expect(replyFromAddress(email({ sender: "Quiet.Otter.4821@example.com", sentTo: "bob@example.com" }), own)).toBe("quiet.otter.4821@example.com");
+    expect(replyFromAddress(email({ sender: "Quiet.Otter.4821@example.com", sentTo: "bob@example.com" }), own, undefined, [], true)).toBe("quiet.otter.4821@example.com");
+  });
+  it("trusts an own sender only in Sent, or when To names it too", () => {
+    const forged = { sender: "Bob <bob@example.com>" };
+    expect(replyFromAddress(email({ ...forged, sentTo: "list@example.org" }), own, undefined, [own[1]])).toBeNull();
+    expect(replyFromAddress(email({ ...forged, sentTo: "list@example.org" }), own)).toBeNull();
+    expect(replyFromAddress(email({ ...forged, sentTo: own[1] }), own, undefined, [own[1]])).toBeNull();
+    expect(replyFromAddress(email({ ...forged, sentTo: "Bob@example.com" }), own, undefined, [own[1]])).toBe("bob@example.com");
   });
   it("asks instead of keeping the default when the user has masked addresses", () => {
     expect(replyFromAddress(email({ sentTo: "list@example.org" }), own, undefined, [own[1]])).toBeNull();

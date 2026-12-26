@@ -149,6 +149,10 @@ describe("rsvpMail", () => {
     expect(rsvpAttendee({ ...event, attendees: ["quiet.otter.4821+shop@example.net"] }, own, [quiet], [quiet])).toBe("quiet.otter.4821+shop@example.net");
     expect(rsvpAttendee(event, own, ["sales@example.net"])).toBe("sales@example.net");
     expect(rsvpAttendee(event, own, ["sales@example.net", "bob@example.net"])).toBe("bob@example.net");
+    // Delivered to both: the one it names, the masked one when it names both or neither.
+    expect(rsvpAttendee(event, own, ["bob@example.net", quiet], [quiet])).toBe("bob@example.net");
+    expect(rsvpAttendee({ ...event, attendees: ["bob@example.net", quiet] }, own, ["bob@example.net", quiet], [quiet])).toBe(quiet);
+    expect(rsvpAttendee(other, own, ["bob@example.net", quiet], [quiet])).toBe(quiet);
     // Delivered with a tag: the address itself answers, or the tagged one the invite names.
     expect(rsvpAttendee(other, own, ["Sales+shop@example.net"], [quiet])).toBe("sales@example.net");
     expect(rsvpAttendee(event, own, ["quiet.otter.4821+shop@example.net"], [quiet])).toBe(quiet);
