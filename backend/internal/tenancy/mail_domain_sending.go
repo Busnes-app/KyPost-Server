@@ -17,7 +17,7 @@ import (
 // evidence that nothing renews runs out and sending stops by itself.
 
 const (
-	// newDomainWait is how long a domain that was just bound sends nothing. Staff can end it.
+	// newDomainWait is when AutoRelease lets a domain that was just bound send without staff.
 	// ponytail: the same for every domain. With a registration date (RDAP) an old domain could
 	// send at once; that needs a lookup at servers KyPost does not know.
 	newDomainWait  = 7 * 24 * time.Hour
@@ -103,8 +103,8 @@ func (k DomainKeeper) SendGrant(ctx context.Context, domain, org string, cells [
 		return waits("another cell's organisation")
 	case l.sendHeld:
 		return waits("held by staff")
-	case l.releasedAt == 0 && now.Unix() < l.sendsFrom():
-		return waits("bound a short time ago")
+	case k.sendsFrom(l) == 0 || now.Unix() < k.sendsFrom(l):
+		return waits("not reviewed yet")
 	case l.dmarcOK == 0 || now.Unix()-l.dmarcOK >= int64(dmarcCounts/time.Second):
 		return waits("no enforced DMARC policy")
 	}
@@ -140,8 +140,16 @@ func (k DomainKeeper) SendGrant(ctx context.Context, domain, org string, cells [
 	return SendGrant{Binding: l.ID, Scope: l.scope, Key: private, Until: time.Unix(until, 0)}, nil
 }
 
-// sendsFrom is when a new domain's wait ends.
-func (l domainLabel) sendsFrom() int64 { return l.createdAt + int64(newDomainWait/time.Second) }
+// sendsFrom is when a new domain's wait ends or staff ended it, 0 while it waits for staff.
+func (k DomainKeeper) sendsFrom(l domainLabel) int64 {
+	switch {
+	case l.releasedAt != 0:
+		return l.releasedAt
+	case k.AutoRelease:
+		return l.createdAt + int64(newDomainWait/time.Second)
+	}
+	return 0
+}
 
 // checkDMARC looks at the domain's DMARC policy now and then. A domain that lets everybody
 // forge its mail sends nothing; no usable answer changes nothing.

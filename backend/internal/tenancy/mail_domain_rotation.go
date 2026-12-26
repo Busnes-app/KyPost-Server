@@ -241,7 +241,7 @@ type CustomerDomain struct {
 	Told      bool           `json:"labelTold"`
 	CheckedAt int64          `json:"checkedAt"`
 	SendHeld  bool           `json:"sendHeld"`
-	SendsFrom int64          `json:"sendsFrom"` // the end of a new domain's wait, or its release
+	SendsFrom int64          `json:"sendsFrom"` // the end of a new domain's wait, or its release; 0 while it waits for staff
 	DMARCOkAt int64          `json:"dmarcOkAt"`
 	Slots     []CustomerSlot `json:"slots"`
 }
@@ -267,10 +267,7 @@ func (k DomainKeeper) CustomerDomains(ctx context.Context) ([]CustomerDomain, er
 	out := make([]CustomerDomain, 0, len(rows))
 	for _, l := range rows {
 		c := CustomerDomain{ID: l.ID, Org: l.Org, Domain: l.Domain, State: l.State, Held: l.held, Told: l.told, CheckedAt: l.checkedAt,
-			SendHeld: l.sendHeld, SendsFrom: l.sendsFrom(), DMARCOkAt: l.dmarcOK, Slots: []CustomerSlot{}}
-		if l.releasedAt != 0 {
-			c.SendsFrom = l.releasedAt
-		}
+			SendHeld: l.sendHeld, SendsFrom: k.sendsFrom(l), DMARCOkAt: l.dmarcOK, Slots: []CustomerSlot{}}
 		keys, err := k.keys(ctx, l)
 		if err != nil && !errors.Is(err, errKeysLost) {
 			return nil, err
