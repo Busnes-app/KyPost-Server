@@ -16,7 +16,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 )
 
-// Customer mail domains (docs/superpowers/specs/2026-12-02-hosted-custom-domains-design.md).
+// Customer mail domains (KyIdentity-server docs/superpowers/specs/2026-12-02-hosted-custom-domains-design.md).
 // KyIdentity decides which org a domain belongs to; mail_domains is this deployment's copy
 // of its bindings, for the orgs of its own cells. One elected poller writes it.
 
