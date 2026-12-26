@@ -804,6 +804,9 @@ organisation that was erased in between may be missing.
    mailbox whose file isn't in the bucket. The command doesn't refuse because of it. If nearly all
    are missing, the prefix, the cell or the bucket is wrong. If some are, look for them in the
    copy first. It looks only for the name; a damaged file shows when the message is opened.
+   If `restoreSeen` is `false`, the mark is one of the files missing from the copy, or it isn't
+   newer than the database's. Check that this is the restored database, then add
+   `--without-restore-mark`.
 7. Run `kypost-server accept-replica-config`, because the bucket is a setting that every replica
    must share.
 8. Start KyPost and [release the cell](#releasing-a-hosted-cell-or-more-than-256-people).

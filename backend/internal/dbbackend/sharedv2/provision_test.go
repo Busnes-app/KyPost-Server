@@ -217,6 +217,10 @@ func TestProvisionRefusesStrangers(t *testing.T) {
 		{`ALTER DEFAULT PRIVILEGES FOR ROLE kypost_owner GRANT INSERT ON TABLES TO PUBLIC`, `ALTER DEFAULT PRIVILEGES FOR ROLE kypost_owner REVOKE INSERT ON TABLES FROM PUBLIC`, "default privileges of kypost_owner give PUBLIC INSERT"},
 		{`DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO kypost', current_database()); END $$`, `DO $$ BEGIN EXECUTE format('REVOKE CREATE ON DATABASE %I FROM kypost', current_database()); END $$`, "the database gives kypost CREATE"},
 		{`DO $$ BEGIN EXECUTE format('ALTER DATABASE %I OWNER TO kypost', current_database()); END $$`, `DO $$ BEGIN EXECUTE format('ALTER DATABASE %I OWNER TO kypost_owner', current_database()); END $$`, "the database belongs to kypost"},
+		{`CREATE SCHEMA planted AUTHORIZATION kypost`, `DROP SCHEMA planted`, "elsewhere: schema planted belongs to kypost"},
+		{`GRANT SELECT ON pg_catalog.pg_authid TO kypost_system`, `REVOKE SELECT ON pg_catalog.pg_authid FROM kypost_system`, "elsewhere: table pg_authid is granted to kypost_system"},
+		{`GRANT SELECT ON pg_catalog.pg_authid TO PUBLIC`, `REVOKE SELECT ON pg_catalog.pg_authid FROM PUBLIC`, "elsewhere: table pg_authid gives PUBLIC SELECT"},
+		{`CREATE SCHEMA planted; GRANT CREATE ON SCHEMA planted TO PUBLIC`, `DROP SCHEMA planted`, "elsewhere: schema planted gives PUBLIC CREATE"},
 	} {
 		if _, err := e.super.Exec(ctx, x.plant); err != nil {
 			t.Fatal(x.want, err)
@@ -233,6 +237,7 @@ func TestProvisionRefusesStrangers(t *testing.T) {
 	if _, err := e.super.Exec(ctx, `GRANT TRUNCATE ON kypost_mail.messages, kypost_state.meta TO kypost, kypost_sysfn;
  GRANT USAGE ON SCHEMA kypost_cloudflare TO kypost_purge, kypost_sysfn;
  GRANT EXECUTE ON FUNCTION kypost_rls.capability(TEXT[]) TO kypost;
+ GRANT CREATE ON SCHEMA public TO PUBLIC, kypost;
  CREATE POLICY from_before ON kypost_mail.messages TO kypost USING (true);
  CREATE POLICY from_before ON kypost_volumes.documents TO kypost USING (true);
  DO $$ BEGIN EXECUTE format('GRANT TEMPORARY ON DATABASE %I TO PUBLIC, kypost', current_database()); END $$`); err != nil {
@@ -241,7 +246,7 @@ func TestProvisionRefusesStrangers(t *testing.T) {
 	e.provision(t)
 	for what, query := range map[string]string{
 		"tables":     `SELECT count(*) FROM unnest(ARRAY['kypost_mail.messages', 'kypost_state.meta']) AS r, unnest(ARRAY['kypost', 'kypost_sysfn']) AS who WHERE has_table_privilege(who, r, 'TRUNCATE')`,
-		"schemas":    `SELECT count(*) FROM unnest(ARRAY['kypost_purge', 'kypost_sysfn']) AS who WHERE has_schema_privilege(who, 'kypost_cloudflare', 'USAGE')`,
+		"schemas":    `SELECT count(*) FROM unnest(ARRAY['kypost_purge', 'kypost_sysfn']) AS who WHERE has_schema_privilege(who, 'kypost_cloudflare', 'USAGE') OR has_schema_privilege(who, 'public', 'CREATE')`,
 		"functions":  `SELECT count(*) FROM pg_proc WHERE oid = 'kypost_rls.capability(text[])'::regprocedure AND has_function_privilege('kypost', oid, 'EXECUTE')`,
 		"policies":   `SELECT count(*) FROM pg_policy WHERE polname = 'from_before'`,
 		"a database": `SELECT count(*) FROM unnest(ARRAY['kypost', 'kypost_system', 'kypost_receiving', 'kypost_purge', 'kypost_sysfn']) AS who WHERE has_database_privilege(who, current_database(), 'TEMPORARY') OR has_database_privilege(who, current_database(), 'CREATE')`,

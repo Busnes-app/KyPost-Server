@@ -120,11 +120,30 @@ func TestServingRefusesWidenedRoles(t *testing.T) {
 	defer release()
 	between := fmt.Sprintf("kt_between_%x", time.Now().UnixNano())
 	defer func() {
-		if _, err := e.super.Exec(context.Background(), `DROP ROLE IF EXISTS `+between); err != nil {
+		if _, err := e.super.Exec(context.Background(), `DROP OWNED BY `+between+`; DROP ROLE IF EXISTS `+between); err != nil {
 			t.Error(err)
 		}
 	}()
 	if _, err := e.super.Exec(ctx, `CREATE ROLE `+between); err != nil {
+		t.Fatal(err)
+	}
+	// The weekly partitions that a running server adds and drops are no difference.
+	const week = "kypost_user_state.decisions_w1"
+	if _, err := e.super.Exec(ctx, `SELECT kypost_user_state.sys_rotate_decision_partitions();
+		CREATE TABLE `+week+` PARTITION OF kypost_user_state.decisions FOR VALUES FROM (604800) TO (1209600);
+		ALTER TABLE `+week+` OWNER TO kypost_owner`); err != nil {
+		t.Fatal(err)
+	}
+	var super string
+	if err := e.super.QueryRow(ctx, `SELECT quote_ident(pg_get_userbyid(datdba)) FROM pg_database WHERE datname = current_database()`).Scan(&super); err != nil {
+		t.Fatal(err)
+	}
+	// Who may connect is the operator's business, and so are objects of theirs that give everybody
+	// nothing, or no more than a new function does.
+	if _, err := e.super.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pg_stat_statements; CREATE SCHEMA theirs; GRANT USAGE ON SCHEMA theirs TO PUBLIC;
+		CREATE TABLE theirs.numbers (n INT); GRANT SELECT ON theirs.numbers TO `+between+`;
+		CREATE FUNCTION theirs.one() RETURNS INT LANGUAGE sql AS 'SELECT 1'; GRANT EXECUTE ON FUNCTION theirs.one() TO `+between+`;
+		DO $$ BEGIN EXECUTE format('GRANT CONNECT ON DATABASE %I TO `+between+`', current_database()); END $$`); err != nil {
 		t.Fatal(err)
 	}
 	start := func() error {
@@ -140,6 +159,58 @@ func TestServingRefusesWidenedRoles(t *testing.T) {
 		{`GRANT pg_read_all_data TO kypost_system`, `REVOKE pg_read_all_data FROM kypost_system`, "role kypost_system is a member of pg_read_all_data"},
 		{`GRANT kypost_sysfn TO ` + between + `; GRANT ` + between + ` TO kypost WITH INHERIT FALSE`,
 			`REVOKE kypost_sysfn FROM ` + between + `; REVOKE ` + between + ` FROM kypost`, "is a member of "},
+		{`GRANT USAGE ON SCHEMA kypost_rls TO kypost_system`, `REVOKE USAGE ON SCHEMA kypost_rls FROM kypost_system`,
+			"not from provisioning: schema kypost_rls gives kypost_system USAGE"},
+		{`GRANT SELECT ON kypost_rls.scope_keys TO kypost`, `REVOKE SELECT ON kypost_rls.scope_keys FROM kypost`,
+			"not from provisioning: table kypost_rls.scope_keys gives kypost SELECT"},
+		{`GRANT SELECT (secret) ON kypost_rls.scope_keys TO PUBLIC`, `REVOKE SELECT (secret) ON kypost_rls.scope_keys FROM PUBLIC`,
+			"not from provisioning: table kypost_rls.scope_keys column secret gives PUBLIC SELECT"},
+		{`GRANT EXECUTE ON FUNCTION kypost_rls.capability(TEXT[]) TO kypost`, `REVOKE EXECUTE ON FUNCTION kypost_rls.capability(TEXT[]) FROM kypost`,
+			"not from provisioning: function kypost_rls.capability(p_kinds text[]) gives kypost EXECUTE"},
+		{`GRANT SELECT ON kypost_state.sessions TO ` + between, `REVOKE SELECT ON kypost_state.sessions FROM ` + between,
+			"not from provisioning: table kypost_state.sessions gives " + between + " SELECT"},
+		{`REVOKE SELECT ON kypost_state.sessions FROM kypost`, `GRANT SELECT ON kypost_state.sessions TO kypost`,
+			"missing: table kypost_state.sessions gives kypost SELECT"},
+		{`ALTER TABLE kypost_rls.purge_nonces OWNER TO kypost`, `ALTER TABLE kypost_rls.purge_nonces OWNER TO kypost_owner`,
+			"not from provisioning: table kypost_rls.purge_nonces belongs to kypost;"},
+		{`ALTER TABLE kypost_mail.messages NO FORCE ROW LEVEL SECURITY`, `ALTER TABLE kypost_mail.messages FORCE ROW LEVEL SECURITY`,
+			"not from provisioning: table kypost_mail.messages belongs to kypost_owner, row security;"},
+		{`ALTER TABLE kypost_state.sessions DISABLE ROW LEVEL SECURITY`, `ALTER TABLE kypost_state.sessions ENABLE ROW LEVEL SECURITY`,
+			"missing: table kypost_state.sessions belongs to kypost_owner, row security"},
+		{`CREATE POLICY more ON kypost_state.sessions TO kypost USING (true)`, `DROP POLICY more ON kypost_state.sessions`,
+			"not from provisioning: policy more on table kypost_state.sessions"},
+		{`GRANT SELECT ON ` + week + ` TO kypost`, `REVOKE SELECT ON ` + week + ` FROM kypost`,
+			"not from provisioning: table " + week + " gives kypost SELECT"},
+		{`ALTER TABLE ` + week + ` OWNER TO kypost`, `ALTER TABLE ` + week + ` OWNER TO kypost_owner`,
+			"not from provisioning: table " + week + " belongs to kypost"},
+		{`DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO kypost', current_database()); END $$`, `DO $$ BEGIN EXECUTE format('REVOKE CREATE ON DATABASE %I FROM kypost', current_database()); END $$`,
+			"not from provisioning: the database gives kypost CREATE"},
+		{`DO $$ BEGIN EXECUTE format('GRANT TEMPORARY ON DATABASE %I TO PUBLIC', current_database()); END $$`, `DO $$ BEGIN EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC', current_database()); END $$`,
+			"not from provisioning: the database gives PUBLIC TEMPORARY"},
+		{`DO $$ BEGIN EXECUTE format('ALTER DATABASE %I OWNER TO kypost', current_database()); END $$`, `DO $$ BEGIN EXECUTE format('ALTER DATABASE %I OWNER TO ` + super + `', current_database()); END $$`,
+			"not from provisioning: the database belongs to kypost"},
+		{`GRANT CREATE ON SCHEMA public TO PUBLIC`, `REVOKE CREATE ON SCHEMA public FROM PUBLIC`,
+			"not from provisioning: elsewhere: schema public gives PUBLIC CREATE"},
+		{`GRANT CREATE ON SCHEMA public TO kypost_system`, `REVOKE CREATE ON SCHEMA public FROM kypost_system`,
+			"not from provisioning: elsewhere: schema public is granted to kypost_system"},
+		{`CREATE SCHEMA planted AUTHORIZATION kypost`, `DROP SCHEMA planted`,
+			"not from provisioning: elsewhere: schema planted belongs to kypost"},
+		{`CREATE TYPE kypost_mail.planted AS ENUM (); ALTER TYPE kypost_mail.planted OWNER TO kypost`, `DROP TYPE kypost_mail.planted`,
+			"not from provisioning: elsewhere: type kypost_mail.planted belongs to kypost"},
+		{`GRANT SELECT ON pg_catalog.pg_authid TO kypost`, `REVOKE SELECT ON pg_catalog.pg_authid FROM kypost`,
+			"not from provisioning: elsewhere: table pg_authid is granted to kypost"},
+		{`GRANT SET ON PARAMETER session_replication_role TO kypost`, `REVOKE SET ON PARAMETER session_replication_role FROM kypost`,
+			"not from provisioning: elsewhere: parameter session_replication_role is granted to kypost"},
+		{`GRANT SELECT ON pg_catalog.pg_authid TO PUBLIC`, `REVOKE SELECT ON pg_catalog.pg_authid FROM PUBLIC`,
+			"not from provisioning: elsewhere: table pg_authid gives PUBLIC SELECT"},
+		{`GRANT SELECT (rolpassword) ON pg_catalog.pg_authid TO PUBLIC`, `REVOKE SELECT (rolpassword) ON pg_catalog.pg_authid FROM PUBLIC`,
+			"not from provisioning: elsewhere: column rolpassword of table pg_authid gives PUBLIC SELECT"},
+		{`GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_file(TEXT) TO PUBLIC`, `REVOKE EXECUTE ON FUNCTION pg_catalog.pg_read_file(TEXT) FROM PUBLIC`,
+			"not from provisioning: elsewhere: function pg_read_file(text) gives PUBLIC EXECUTE"},
+		{`GRANT SET ON PARAMETER session_replication_role TO PUBLIC`, `REVOKE SET ON PARAMETER session_replication_role FROM PUBLIC`,
+			"not from provisioning: elsewhere: parameter session_replication_role gives PUBLIC SET"},
+		{`CREATE VIEW public.planted AS SELECT * FROM kypost_mail.messages; GRANT SELECT ON public.planted TO PUBLIC`, `DROP VIEW public.planted`,
+			"not from provisioning: elsewhere: view public.planted gives PUBLIC SELECT"},
 	} {
 		if err := start(); err != nil {
 			t.Fatalf("before %s: %v", x.widen, err)
@@ -156,6 +227,23 @@ func TestServingRefusesWidenedRoles(t *testing.T) {
 	}
 	if err := start(); err != nil {
 		t.Fatal("put back:", err)
+	}
+	release() // the roles are as before, and provisioning takes this lock itself
+	// Provisioning takes away what it did not give, and a changed policy is back.
+	if _, err := e.super.Exec(ctx, `GRANT UPDATE ON kypost_state.sessions TO kypost_system WITH GRANT OPTION;
+		ALTER POLICY tenant_iso ON kypost_mail.messages USING (true)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := start(); !errors.Is(err, dbbackend.ErrRoleRights) || !strings.Contains(err.Error(), "policy tenant_iso on table kypost_mail.messages") ||
+		!strings.Contains(err.Error(), "to pass it on") {
+		t.Error("a changed policy and a right that can be passed on:", err)
+	}
+	if _, err := e.super.Exec(ctx, `REVOKE GRANT OPTION FOR UPDATE ON kypost_state.sessions FROM kypost_system`); err != nil {
+		t.Fatal(err)
+	}
+	e.provision(t)
+	if err := start(); err != nil {
+		t.Fatal("provisioned again:", err)
 	}
 }
 

@@ -811,6 +811,7 @@ kypost_catalog.commit_marks SELECT, INSERT, DELETE
 	pgdialect.leaveMark
 kypost_catalog.releases SELECT
 	dbbackend.checkRelease
+	dbbackend.checkRights
 kypost_state.meta SELECT, INSERT, UPDATE, DELETE
 	app.documentTableMode
 	backup.RefusePinWithoutKey

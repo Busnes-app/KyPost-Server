@@ -437,12 +437,35 @@ func checkRolesLocked(ctx context.Context, stores *sql.DB, s selection) error {
 	if system != "kypost_system" || tenant != "kypost" || at != tenantAt {
 		return fmt.Errorf("%w (the stores connect as %s, the tenants as %s, the same database: %t)", ErrRoles, system, tenant, at == tenantAt)
 	}
-	if err := CheckRoleRights(ctx, p); err != nil && !errors.Is(err, ErrRoleRights) {
+	err = CheckRoleRights(ctx, p)
+	if err == nil {
+		err = checkRights(ctx, p)
+	}
+	if err != nil && !errors.Is(err, ErrRoleRights) {
 		return scrub(err, s.tenant)
-	} else if err != nil {
+	}
+	return err
+}
+
+// checkRights refuses a database whose owners, grants or row security are not those the last
+// provisioning recorded (sharedv2/sql/08_fixed.sql, current_rights). One more grant to the
+// runtime role can open the capability keys, or every organization's rows.
+func checkRights(ctx context.Context, p *pgxpool.Pool) error {
+	rows, err := p.Query(ctx, `WITH given AS (
+  SELECT unnest(r.rights) AS line FROM kypost_catalog.releases AS r WHERE r.n = (SELECT max(n) FROM kypost_catalog.releases)),
+ found AS (SELECT line FROM kypost_catalog.current_rights() AS line)
+SELECT x.what FROM (
+  SELECT 'not from provisioning: ' || line AS what FROM (SELECT line FROM found EXCEPT SELECT line FROM given) AS more
+  UNION ALL SELECT 'missing: ' || line FROM (SELECT line FROM given EXCEPT SELECT line FROM found) AS less
+) AS x ORDER BY x.what DESC LIMIT 5`)
+	if err != nil {
 		return err
 	}
-	return nil
+	differences, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(differences) == 0 {
+		return err
+	}
+	return fmt.Errorf("%w: %s; put that right, or run `kypost-server shared-v2 provision` of the newest release that provisioned this database again", ErrRoleRights, strings.Join(differences, "; "))
 }
 
 // roleRightsSQL names the first of KyPost's roles whose attributes are not those of

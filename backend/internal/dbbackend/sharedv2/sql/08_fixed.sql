@@ -23,6 +23,90 @@ CREATE TABLE IF NOT EXISTS kypost_catalog.releases (
     definitions TEXT NOT NULL,
     at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now()
 );
+-- What current_rights() gave at the end of that provisioning. Every start compares the row
+-- with the highest number (dbbackend.checkRights).
+ALTER TABLE kypost_catalog.releases ADD COLUMN IF NOT EXISTS rights TEXT[];
+
+-- Who owns and may use what in KyPost's schemas, a line for each: owners, grants to others
+-- (columns too), row security and its policies. Then the database itself, but for CONNECT,
+-- and what lies elsewhere: whatever in it or in the cluster belongs or is granted to a role
+-- of KyPost, or is granted to everybody and wasn't when PostgreSQL or an extension made it
+-- (pg_init_privs). A function anybody made is everybody's to call by default, so only those
+-- PostgreSQL or an extension restricts count. Provisioning refuses what lies elsewhere.
+-- Memberships are dbbackend.CheckRoleRights'. It is kept here, not in the servers, so that
+-- one of the release before compares what this provisioning wrote in the same words. The
+-- weekly partitions come and go (07_sysfn.sql #11): they count only once somebody else owns
+-- or may use one.
+CREATE OR REPLACE FUNCTION kypost_catalog.current_rights() RETURNS SETOF TEXT
+LANGUAGE sql STABLE
+SET search_path = pg_catalog
+AS $fn$
+    WITH ours AS (
+        SELECT n.oid, n.nspname, n.nspowner, n.nspacl FROM pg_namespace AS n
+        WHERE n.nspname IN ('kypost_rls', 'kypost_mail', 'kypost_user_state', 'kypost_catalog', 'kypost_state',
+            'kypost_ingress', 'kypost_tenancy', 'kypost_volumes', 'kypost_native_authority', 'kypost_cloudflare')
+    ), rels AS (
+        SELECT c.oid, CASE c.relkind WHEN 'S' THEN 'sequence ' ELSE 'table ' END || o.nspname || '.' || c.relname AS what,
+               c.relkind, c.relowner, c.relacl, c.relrowsecurity, c.relforcerowsecurity,
+               o.nspname = 'kypost_user_state' AND c.relname ~ '^decisions_w[0-9]{1,12}$' AS weekly
+        FROM pg_class AS c JOIN ours AS o ON o.oid = c.relnamespace
+        WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+    ), fns AS (
+        SELECT 'function ' || o.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')' AS what,
+               p.proowner, p.proacl, p.prosecdef
+        FROM pg_proc AS p JOIN ours AS o ON o.oid = p.pronamespace
+    ), db AS (
+        SELECT oid, datdba, COALESCE(datacl, acldefault('d', datdba)) AS acl FROM pg_database WHERE datname = current_database()
+    ), outside AS (
+        SELECT 'pg_class'::regclass AS classid, c.oid AS objid, 0 AS sub, c.relacl AS acl FROM pg_class AS c
+            WHERE c.oid NOT IN (SELECT oid FROM rels) AND c.relnamespace <> 'information_schema'::regnamespace
+        UNION ALL SELECT 'pg_class'::regclass, a.attrelid, a.attnum, a.attacl FROM pg_attribute AS a
+            WHERE a.attacl IS NOT NULL AND NOT a.attisdropped AND a.attrelid NOT IN (SELECT oid FROM rels)
+        UNION ALL SELECT 'pg_proc'::regclass, p.oid, 0, p.proacl FROM pg_proc AS p
+            WHERE EXISTS (SELECT 1 FROM pg_init_privs AS i WHERE i.classoid = 'pg_proc'::regclass AND i.objoid = p.oid)
+        UNION ALL SELECT 'pg_namespace'::regclass, n.oid, 0, n.nspacl FROM pg_namespace AS n WHERE n.oid NOT IN (SELECT oid FROM ours)
+        UNION ALL SELECT 'pg_parameter_acl'::regclass, oid, 0, paracl FROM pg_parameter_acl
+        UNION ALL SELECT 'pg_tablespace'::regclass, oid, 0, spcacl FROM pg_tablespace
+        UNION ALL SELECT 'pg_foreign_server'::regclass, oid, 0, srvacl FROM pg_foreign_server
+        UNION ALL SELECT 'pg_foreign_data_wrapper'::regclass, oid, 0, fdwacl FROM pg_foreign_data_wrapper
+        UNION ALL SELECT 'pg_largeobject'::regclass, oid, 0, lomacl FROM pg_largeobject_metadata
+    ), acls AS (
+        SELECT 'schema ' || nspname AS what, nspowner AS owner, COALESCE(nspacl, acldefault('n', nspowner)) AS acl FROM ours
+        UNION ALL SELECT 'the database', datdba, acl FROM db
+        UNION ALL SELECT what, relowner, COALESCE(relacl, acldefault(CASE relkind WHEN 'S' THEN 's' ELSE 'r' END::"char", relowner)) FROM rels
+        UNION ALL SELECT r.what || ' column ' || a.attname, r.relowner, a.attacl
+            FROM pg_attribute AS a JOIN rels AS r ON r.oid = a.attrelid WHERE a.attacl IS NOT NULL AND NOT a.attisdropped
+        UNION ALL SELECT what, proowner, COALESCE(proacl, acldefault('f', proowner)) FROM fns
+    )
+    SELECT 'schema ' || nspname || ' belongs to ' || pg_get_userbyid(nspowner) FROM ours
+    UNION ALL SELECT what || ' belongs to ' || pg_get_userbyid(relowner)
+        || CASE WHEN relrowsecurity THEN ', row security' ELSE '' END || CASE WHEN relforcerowsecurity THEN ', forced' ELSE '' END
+        FROM rels WHERE NOT (weekly AND pg_get_userbyid(relowner) = 'kypost_owner')
+    UNION ALL SELECT what || ' belongs to ' || pg_get_userbyid(proowner) || CASE WHEN prosecdef THEN ', runs as its owner' ELSE '' END FROM fns
+    UNION ALL SELECT a.what || ' gives ' || CASE x.grantee WHEN 0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END || ' ' || x.privilege_type
+        || CASE WHEN x.is_grantable THEN ' with the right to pass it on' ELSE '' END
+        FROM acls AS a, aclexplode(a.acl) AS x WHERE x.grantee <> a.owner AND x.privilege_type <> 'CONNECT'
+    UNION ALL SELECT 'the database belongs to ' || pg_get_userbyid(datdba) FROM db
+    UNION ALL SELECT 'elsewhere: ' || COALESCE(pg_describe_object(o.classid, o.objid, o.sub), 'something dropped just now') || ' gives PUBLIC ' || x.privilege_type
+        FROM outside AS o, aclexplode(o.acl) AS x
+        WHERE x.grantee = 0 AND NOT (o.classid = 'pg_namespace'::regclass AND x.privilege_type = 'USAGE')
+            AND NOT EXISTS (SELECT 1 FROM pg_init_privs AS i, aclexplode(i.initprivs) AS y
+                WHERE i.classoid = o.classid AND i.objoid = o.objid AND i.objsubid = o.sub AND y.grantee = 0 AND y.privilege_type = x.privilege_type)
+    UNION ALL SELECT 'elsewhere: ' || COALESCE(pg_describe_object(d.classid, d.objid, d.objsubid), 'something dropped just now')
+        || CASE d.deptype WHEN 'o' THEN ' belongs to ' ELSE ' is granted to ' END || pg_get_userbyid(d.refobjid)
+        FROM pg_shdepend AS d
+        WHERE d.refclassid = 'pg_authid'::regclass AND d.dbid IN (0, (SELECT oid FROM db)) AND d.deptype IN ('o', 'a')
+            AND d.refobjid IN (SELECT r.oid FROM pg_roles AS r
+                WHERE r.rolname IN ('kypost_owner', 'kypost_sysfn', 'kypost', 'kypost_system', 'kypost_receiving', 'kypost_purge'))
+            AND d.classid NOT IN ('pg_database'::regclass, 'pg_auth_members'::regclass)
+            AND NOT (d.classid = 'pg_namespace'::regclass AND d.objid IN (SELECT oid FROM ours))
+            AND NOT (d.classid = 'pg_class'::regclass AND d.objid IN (SELECT oid FROM rels))
+            AND NOT (d.classid = 'pg_proc'::regclass AND d.objid IN (SELECT p.oid FROM pg_proc AS p JOIN ours AS o ON o.oid = p.pronamespace))
+    UNION ALL SELECT 'policy ' || p.polname || ' on ' || r.what || CASE WHEN p.polpermissive THEN '' ELSE ', restrictive' END
+        || ', for ' || p.polcmd::text || ' to ' || (SELECT string_agg(CASE m WHEN 0 THEN 'PUBLIC' ELSE pg_get_userbyid(m) END, ', ' ORDER BY m) FROM unnest(p.polroles) AS m)
+        || ': ' || md5(concat_ws(' check ', pg_get_expr(p.polqual, p.polrelid), pg_get_expr(p.polwithcheck, p.polrelid)))
+        FROM pg_policy AS p JOIN rels AS r ON r.oid = p.polrelid
+$fn$;
 
 CREATE TEMPORARY TABLE kypost_fixed_inventory (
     nsp TEXT NOT NULL, rel TEXT NOT NULL, class TEXT NOT NULL, pred TEXT,

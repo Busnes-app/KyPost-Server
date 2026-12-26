@@ -82,6 +82,14 @@ role its own password; provisioning sets none. PostgreSQL does not write the
 parameters of their statements to its log, also when it logs slow ones.
 Don't widen these roles: a server refuses to start, and names the role, when one is a
 superuser, bypasses row security or is a member of another role.
+Provisioning also records who owns and may use what in KyPost's schemas, with their row
+security, and who owns the database and may create something in it (not who may connect).
+A server refuses to start, and names up to five differences, when that is no longer so: a
+grant more or less, also to a role of your own, another owner, or a changed or switched-off
+policy. Outside KyPost's schemas, give its roles nothing, and PUBLIC nothing that PostgreSQL
+doesn't give it itself: server and provisioning refuse that. Take the change back, or run the provisioning again, with the image of
+the newest release that provisioned this database. Do the latter also if a new major version
+of PostgreSQL words the policies differently.
 
 A rerun also refuses, and names what it found, when:
 
@@ -156,11 +164,15 @@ an erasure order that the original has used could work in the copy once more.
    Delete the file afterwards.
    Every connection it uses is read-only for PostgreSQL, so it changes nothing, not
    even the tables of an older version. Keep the report: it lists the access the
-   next step removes.
+   next step removes. `restoreSeen` says whether the bucket's restore mark shows that this
+   database was restored. If it is `false`, check that the URL is not the live database's.
 3. Run it again with `--confirm <cell> --reason <text>`, the cell as `KY_CELLS`
    names it. The reason and the report go to the audit log before the first
    change. If it stops, keep everything stopped and repeat the same command until
-   it says it has fenced. A server of this version or a newer one that starts
+   it says it has fenced. While `restoreSeen` is `false` it changes nothing, so that it can't
+   fence the live database by mistake. If you are sure that this is the restored one, add
+   `--without-restore-mark`: after a backup that was only minutes old, with a new bucket that
+   has no marks, or to run it again after it finished. A server of this version or a newer one that starts
    meanwhile waits for it to end and sends nothing; an older one does not wait.
 4. Start KyPost with `KYPOST_NATIVE_RESTORE_RELEASE=true`. Native mail is held.
    Until the release nothing is deleted from storage: organisations deleted and people
@@ -187,7 +199,7 @@ Its last step, after every fence and the release's marker, lets KyPost start aga
 on this database. A run that ends before that leaves every start refused.
 
 It refuses, changing nothing, when another session is connected, when `--confirm`
-names another cell, and when the database holds a table, document or setting this
+names another cell, when nothing shows that the database was restored, and when the database holds a table, document or setting this
 version does not know or a key that does not open (`refusals`): use the version that ran
 before the restore, or a newer one. It also stops, changing nothing, when the
 tables are too old for this version to read: then use the version that ran before

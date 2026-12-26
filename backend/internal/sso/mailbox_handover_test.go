@@ -177,7 +177,7 @@ func (f fakeMembers) Look(_ context.Context, owners map[string]string) (map[stri
 	}
 	return out, f.standings, nil
 }
-func (f fakeMembers) Ready(context.Context, string, string, bool) error { return f.notReady }
+func (f fakeMembers) Ready(context.Context, string, string, string, bool) error { return f.notReady }
 func (f fakeMembers) HandOver(_ context.Context, mailbox, from, to string, erased bool) error {
 	if f.tried != nil {
 		*f.tried++
