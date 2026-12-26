@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -741,6 +742,12 @@ func (s *LifecycleStore) reconcileNativeMailboxLocked(ctx context.Context, root,
 		key := directoryKey(issuer, subject)
 		a, exists := f.Accounts[key]
 		owner := mailbox.Owner{Issuer: issuer, Subject: subject, Mailbox: localID}
+		if shared, e := dbbackend.ServesShared(ctx); e != nil {
+			return e
+		} else if shared && exists {
+			// Read before this fence, or configured since: ConvergeNativeLimits applies those.
+			limits = a.Limits
+		}
 		if exists && (a.Owner != owner || a.StateRoot != root || a.Limits != limits || a.Revision > d.Revision || (a.Revision == d.Revision && a.Digest != d.Digest)) {
 			return ErrNativeProvisioning
 		}

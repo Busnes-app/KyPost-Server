@@ -36,6 +36,15 @@ func DueSnoozesShared(ctx context.Context, now time.Time, after ScopeRef, limit 
 	return out, err
 }
 
+// sealedPushAuthShared says whether any account of the shared layout holds a
+// sealed Web Push secret (kypost_user_state.sys_sealed_push_auth).
+func sealedPushAuthShared(ctx context.Context) (sealed bool, err error) {
+	err = dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT kypost_user_state.sys_sealed_push_auth()`).Scan(&sealed)
+	})
+	return sealed, err
+}
+
 // Routing keys for RoutingOwnerShared.
 const (
 	RouteDevice     = "device"     // a native device's ID (its secret is checked after)

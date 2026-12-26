@@ -69,8 +69,13 @@ func TestOrgUsagesSharedSumsEachOrg(t *testing.T) {
 	if n := srv.sweepBodiesShared(ctx, time.Now(), &after); n != 0 {
 		t.Errorf("body sweep with nothing due deleted %d", n)
 	}
-	if n := srv.lostBodiesShared(ctx, &after); n != 0 {
-		t.Errorf("%d lost bodies with no failed read", n)
+	if n, complete := srv.lostBodiesShared(ctx, &after); n != 0 || !complete {
+		t.Errorf("%d lost bodies with no failed read, complete %t", n, complete)
+	}
+	// A pass that started after the first mailbox never lowers the published number.
+	after = mailbox.MailboxRef{Org: "orgA", Mailbox: "u1"}
+	if _, complete := srv.lostBodiesShared(ctx, &after); complete || after != (mailbox.MailboxRef{}) {
+		t.Errorf("a pass from a cursor: complete %t, cursor %+v", complete, after)
 	}
 	if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.mailboxes SET thread_ver_done = active_thread_key_ver`); err != nil {
 		t.Fatal(err)

@@ -105,6 +105,8 @@ var PerHost = []string{
 	// Only where a replica places new bodies: every body resolves through its bodies row, so
 	// replicas that differ store differently but read alike (CONFIGURATION.md asks for one value).
 	"KYPOST_BODY_OBJECT_THRESHOLD",
+	// How many mailboxes one poller works on at once; follows the pool size below.
+	"KYPOST_WAKE_WORKERS",
 	// Only the date a purge writes down. Not compared, so a rolling update can lower it.
 	"KYPOST_S3_VERSION_DAYS",
 	// Process-local database pool tuning (API, daemon, and receiving size pools independently;
