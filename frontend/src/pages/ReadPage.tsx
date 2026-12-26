@@ -1770,7 +1770,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   }
 
   function ownAddressOf(item: InboxEmail, delivered?: string[]): string | null {
-    return !delivered && sentFromUnlisted(item) ? null : replyFromAddress(item, ownAddresses(), delivered, ownMailbox?.masked);
+    return !delivered && sentFromUnlisted(item) ? null : replyFromAddress(item, ownAddresses(), delivered, ownMailbox?.masked, folderKind === "sent");
   }
 
   /** The addresses a forward leaves out of the header it quotes. */
