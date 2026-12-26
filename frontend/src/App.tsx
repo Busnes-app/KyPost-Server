@@ -993,7 +993,7 @@ export function App() {
 
   return (
     <AuthContext.Provider value={auth}>
-    <MailboxContext.Provider value={{ mailboxes, selected: selectedMailbox }}>
+    <MailboxContext.Provider value={{ mailboxes, selected: selectedMailbox, known: mailboxesKnown }}>
     <div className="ky-app">
       <header className="ky-sidebar">
         <div className="ky-mobile-head">
