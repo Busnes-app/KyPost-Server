@@ -549,20 +549,109 @@ func TestRestoredPhonesNeverPushOutARemoval(t *testing.T) {
 			t.Fatalf("%d notes, want %d: %v", n, want, err)
 		}
 	}
-	left(2) // room for three: one was the removed phone's
+	left(3) // the fourth has no room
 	if err := st.RevokeEndedNativeDevices(t.Context(), "b", "sid-other", 0, now); err != nil {
 		t.Fatal(err)
 	}
-	left(2)
+	left(3)
 	// The phone's sign-in is logged out only after the restore: it hears that all the same.
 	if err := st.RevokeEndedNativeDevices(t.Context(), "b", "sid-p-1", 0, now); err != nil {
 		t.Fatal(err)
 	}
-	left(1)
+	left(2)
 	if err := st.RecordRevokedNativeDevices(t.Context(), []RevokedNativeDevice{{DeviceID: "c-1", UserID: "c", SecretHash: "h"}, {DeviceID: "d-1", UserID: "d", SecretHash: "h"}}, now); err != nil {
 		t.Fatal(err)
 	}
-	left(1)
+	left(2)
+}
+
+// A phone paired again since its earlier tombstone is known by its present secret after a
+// restore, also when the notes have no room left; a removal of this very pairing stays one.
+func TestRestoredPhoneIsKnownByItsPresentSecret(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	RevokedNativeDeviceCapsForTest.Total.Store(6)
+	t.Cleanup(func() { RevokedNativeDeviceCapsForTest.Total.Store(0) })
+	now := time.Now()
+	if err := st.RecordRevokedNativeDevices(t.Context(), []RevokedNativeDevice{
+		{DeviceID: "noted", UserID: "a", SecretHash: "before", SignInAgain: true, SSOSID: "sid-before"},
+		{DeviceID: "removed", UserID: "a", SecretHash: "before", RowLive: true},
+		{DeviceID: "same", UserID: "a", SecretHash: "present"},
+	}, now.Add(-24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"noted", "removed", "same", "no-room"} {
+		if err := st.UpsertNativeDevice(NativeDevice{DeviceID: id, UserID: "b", Platform: "android", SecretHash: "present", SSOSID: "sid"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 { // a restore may be repeated
+		notes, err := RestoredPhones(t.Context(), st.db, "b", now)
+		if err != nil || len(notes) != 4 {
+			t.Fatal(notes, err)
+		}
+		notes = append(notes, notes...) // one statement may not write a row twice
+		if err := st.txContext(t.Context(), func(tx *sql.Tx) error { return KeepRestoredPhones(t.Context(), tx, notes) }); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"noted", "removed"} {
+			if got, ok, err := st.GetRevokedNativeDevice(t.Context(), id, now); err != nil || !ok || got.SecretHash != "present" || got.UserID != "b" || !got.SignInAgain {
+				t.Errorf("%s: %+v %v %v", id, got, ok, err)
+			}
+		}
+		if got, ok, err := st.GetRevokedNativeDevice(t.Context(), "same", now); err != nil || !ok || got.SignInAgain || got.UserID != "a" {
+			t.Errorf("a removal was softened: %+v %v %v", got, ok, err)
+		}
+		if got, ok, err := st.GetRevokedNativeDevice(t.Context(), "no-room", now); err != nil || ok {
+			t.Errorf("a note past the limit: %+v %v", got, err)
+		}
+	}
+	if live, err := st.RowLiveRevokedNativeDevices(t.Context()); err != nil || len(live) != 0 {
+		t.Errorf("rows still held: %+v %v", live, err)
+	}
+}
+
+// At the cap a device that only has to sign in again makes room before one revoked for good on
+// the same day, though its record lapses later.
+func TestEndedDevicesAreEvictedBeforeRevokedOnes(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	RevokedNativeDeviceCapsForTest.Total.Store(4)
+	t.Cleanup(func() { RevokedNativeDeviceCapsForTest.Total.Store(0) })
+	now := time.Unix(1_700_000_000, 0)
+	later := now.UTC().Truncate(24 * time.Hour).Add(24*time.Hour + RevocationTombstoneTTL).Unix() // as RestoredPhones
+	if err := st.RecordRevokedNativeDevices(t.Context(), []RevokedNativeDevice{
+		{DeviceID: "removed-1", UserID: "a", SecretHash: "h"}, {DeviceID: "removed-2", UserID: "b", SecretHash: "h"},
+		{DeviceID: "ended-1", UserID: "a", SecretHash: "h", SignInAgain: true, ExpiresAt: later}, {DeviceID: "ended-2", UserID: "b", SecretHash: "h", SignInAgain: true, ExpiresAt: later},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		id   string
+		left []string
+	}{{"new-1", []string{"removed-1", "removed-2", "ended-2", "new-1"}}, {"new-2", []string{"removed-1", "removed-2", "new-1", "new-2"}}} {
+		// Each by a person without a record of their own.
+		if err := st.RecordRevokedNativeDevice(t.Context(), RevokedNativeDevice{DeviceID: step.id, UserID: step.id, SecretHash: "h"}, now); err != nil {
+			t.Fatal(err)
+		}
+		var left []string
+		for _, id := range []string{"removed-1", "removed-2", "ended-1", "ended-2", "new-1", "new-2"} {
+			if _, ok, err := st.GetRevokedNativeDevice(t.Context(), id, now); err != nil {
+				t.Fatal(err)
+			} else if ok {
+				left = append(left, id)
+			}
+		}
+		if !slices.Equal(left, step.left) {
+			t.Fatalf("after %s: %q, want %q", step.id, left, step.left)
+		}
+	}
 }
 
 // When the table is full, tombstones that still name an account go first, oldest first, and
