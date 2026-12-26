@@ -270,6 +270,27 @@ export function readMailAddresses(value: unknown): NativeMailbox[] {
     return box;
   });
 }
+// The account holder's view: the organisation's own mail domains, its mailboxes and their addresses there.
+export type DomainMailbox = { mailbox: string; name: string; address: string; addresses: MailAddress[] };
+export type DomainAddresses = { domains: string[]; mailboxes: DomainMailbox[] };
+export function readDomainAddresses(value: unknown): DomainAddresses {
+  const data = object(value), domains = texts(data.domains);
+  if (!Array.isArray(data.mailboxes) || data.mailboxes.length > 10000) throw new Error("Invalid mailbox list.");
+  const seen = new Set<string>();
+  const mailboxes = data.mailboxes.map((item: unknown) => {
+    const entry = object(item), mailbox = text(entry.mailbox);
+    if (!mailbox || !Array.isArray(entry.addresses) || entry.addresses.length > 1000) throw new Error("Invalid mailbox list.");
+    const addresses = entry.addresses.map(readAddress);
+    for (const a of addresses) {
+      if (a.mailbox !== mailbox || a.kind !== "alias" || !domains.includes(a.address.slice(a.address.indexOf("@") + 1)) || seen.has(a.address)) {
+        throw new Error("Inconsistent mailbox list; reload before making changes.");
+      }
+      seen.add(a.address);
+    }
+    return { mailbox, name: text(entry.name), address: text(entry.address), addresses };
+  });
+  return { domains, mailboxes };
+}
 // A warning means the change is committed but its receiving route is still pending.
 function warningOf(value: unknown): string {
   const { warning } = object(value);

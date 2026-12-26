@@ -490,8 +490,9 @@ recorded as `address_conflict`.
 Hosted only, and off unless `KYPOST_CUSTOM_DOMAINS=true`. KyIdentity proves which organization a
 domain belongs to; the platform's own domain set above never holds one.
 
-- **Who gives them out.** Only the organization's account holder, as KyIdentity names them, through
-  [`/api/domain-addresses`](API.md), and platform staff through the ordinary routes. Members do not
+- **Who gives them out.** Only the organization's account holder, as KyIdentity names them, under
+  Settings → Mail → Own domain addresses ([`/api/domain-addresses`](API.md)), and platform staff
+  through the ordinary routes. Nobody else sees that tab. Members do not
   make their own. Role names such as `info@` are allowed.
 - **What they are.** An extra address of a mailbox whose owner belongs to that organization, at most
   20 for each mailbox. Never a mailbox's own address: that one stays KyIdentity's, on the platform's
