@@ -149,6 +149,10 @@ describe("rsvpMail", () => {
     expect(rsvpAttendee({ ...event, attendees: ["quiet.otter.4821+shop@example.net"] }, own, [quiet], [quiet])).toBe("quiet.otter.4821+shop@example.net");
     expect(rsvpAttendee(event, own, ["sales@example.net"])).toBe("sales@example.net");
     expect(rsvpAttendee(event, own, ["sales@example.net", "bob@example.net"])).toBe("bob@example.net");
+    // Delivered with a tag: the address itself answers, or the tagged one the invite names.
+    expect(rsvpAttendee(other, own, ["Sales+shop@example.net"], [quiet])).toBe("sales@example.net");
+    expect(rsvpAttendee(event, own, ["quiet.otter.4821+shop@example.net"], [quiet])).toBe(quiet);
+    expect(rsvpAttendee({ ...event, attendees: ["quiet.otter.4821+shop@example.net"] }, own, ["quiet.otter.4821+shop@example.net"], [quiet])).toBe("quiet.otter.4821+shop@example.net");
     // Nothing fits, or the receipt could not be read: no address stands in.
     expect(rsvpAttendee(event, own, ["gone.fox.1234@example.net"])).toBe("");
     expect(rsvpAttendee(event, own, [])).toBe("");
