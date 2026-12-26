@@ -3,16 +3,19 @@ package sharedv2_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 )
 
 // A query on the wrong connection is refused by the database or finds nothing; no code
@@ -102,6 +105,57 @@ func TestServingNeedsBothRolesOnOneDatabase(t *testing.T) {
 				t.Errorf("%v, want %v", err, x.want)
 			}
 		})
+	}
+}
+
+// A role widened after provisioning stops the next start; put back, it starts again.
+func TestServingRefusesWidenedRoles(t *testing.T) {
+	e := setup(t)
+	serve(t)
+	ctx := t.Context()
+	release, err := sharedv2test.LockRoles(ctx) // the roles are everybody's
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	between := fmt.Sprintf("kt_between_%x", time.Now().UnixNano())
+	defer func() {
+		if _, err := e.super.Exec(context.Background(), `DROP ROLE IF EXISTS `+between); err != nil {
+			t.Error(err)
+		}
+	}()
+	if _, err := e.super.Exec(ctx, `CREATE ROLE `+between); err != nil {
+		t.Fatal(err)
+	}
+	start := func() error {
+		dbbackend.SetURLsForTest(t, e.roleURL("kypost_system"), e.roleURL("kypost"))
+		return dbbackend.Check(ctx)
+	}
+	for _, x := range []struct{ widen, undo, want string }{
+		{`ALTER ROLE kypost SUPERUSER`, `ALTER ROLE kypost NOSUPERUSER`, "role kypost is a superuser"},
+		{`ALTER ROLE kypost_system SUPERUSER`, `ALTER ROLE kypost_system NOSUPERUSER`, "role kypost_system is a superuser"},
+		{`ALTER ROLE kypost BYPASSRLS`, `ALTER ROLE kypost NOBYPASSRLS`, "role kypost is a superuser, bypasses"},
+		{`ALTER ROLE kypost_system BYPASSRLS`, `ALTER ROLE kypost_system NOBYPASSRLS`, "role kypost_system is a superuser, bypasses"},
+		{`GRANT kypost_owner TO kypost`, `REVOKE kypost_owner FROM kypost`, "role kypost is a member of kypost_owner"},
+		{`GRANT pg_read_all_data TO kypost_system`, `REVOKE pg_read_all_data FROM kypost_system`, "role kypost_system is a member of pg_read_all_data"},
+		{`GRANT kypost_sysfn TO ` + between + `; GRANT ` + between + ` TO kypost WITH INHERIT FALSE`,
+			`REVOKE kypost_sysfn FROM ` + between + `; REVOKE ` + between + ` FROM kypost`, "is a member of "},
+	} {
+		if err := start(); err != nil {
+			t.Fatalf("before %s: %v", x.widen, err)
+		}
+		if _, err := e.super.Exec(ctx, x.widen); err != nil {
+			t.Fatal(x.widen, err)
+		}
+		if err := start(); !errors.Is(err, dbbackend.ErrRoleRights) || !strings.Contains(err.Error(), x.want) {
+			t.Errorf("after %s: %v", x.widen, err)
+		}
+		if _, err := e.super.Exec(context.Background(), x.undo); err != nil {
+			t.Fatal(x.undo, err)
+		}
+	}
+	if err := start(); err != nil {
+		t.Fatal("put back:", err)
 	}
 }
 

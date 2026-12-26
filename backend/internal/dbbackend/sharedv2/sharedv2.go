@@ -94,7 +94,7 @@ func ParsePurgeKeys(b []byte) ([]PurgeKey, error) {
 // superuser session (creating a BYPASSRLS role and moving ownership need it).
 // It refuses PostgreSQL < 18 and a database whose KyPost schemas it did not make
 // itself (refuseStrangers), which includes every one on the per-store layout,
-// and a member of one of its roles (01_roles.sql). An empty database is enough:
+// and a member of one of its roles (dbbackend.CheckRoleRights). An empty database is enough:
 // the install-wide schemas are created here from the stores' own DDL (the
 // binary must link every store package), and a release that changes that DDL is
 // provisioned again before it runs. Re-running converges: roles, grants,
@@ -178,6 +178,9 @@ func provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, 
 		// The roles first: the check below trusts kypost_owner and kypost_sysfn, which no
 		// workload role may be a member of.
 		if err := run(names[0]); err != nil {
+			return err
+		}
+		if err := dbbackend.CheckRoleRights(ctx, tx); err != nil {
 			return err
 		}
 		if err := refuseStrangers(ctx, tx); err != nil {

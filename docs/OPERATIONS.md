@@ -76,6 +76,8 @@ lists; mail, mailbox state and the capability keys are not among them. The list
 gets shorter with each release, and the role goes when it is empty. Give each
 role its own password; provisioning sets none. PostgreSQL does not write the
 parameters of their statements to its log, also when it logs slow ones.
+Don't widen these roles: a server refuses to start, and names the role, when one is a
+superuser, bypasses row security or is a member of another role.
 
 A rerun also refuses, and names what it found, when:
 
