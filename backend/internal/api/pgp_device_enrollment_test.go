@@ -431,7 +431,7 @@ func TestRevocationInvalidatesAnAlreadyMintedPairingToken(t *testing.T) {
 	}
 	// Warm the index the way a real lookup would, so the test proves the stale
 	// entry is evicted rather than that it was never cached.
-	if _, ok := srv.lookupUserBySubscriber(t.Context(), subscriberID); !ok {
+	if _, ok, err := srv.lookupUserBySubscriber(t.Context(), subscriberID); !ok || err != nil {
 		t.Fatal("subscriber index did not resolve before revocation")
 	}
 
@@ -474,7 +474,7 @@ func TestNativeRegisterRejectsStaleSubscriberIndex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetOrCreateSubscriberID: %v", err)
 	}
-	if _, ok := srv.lookupUserBySubscriber(t.Context(), subscriberID); !ok {
+	if _, ok, err := srv.lookupUserBySubscriber(t.Context(), subscriberID); !ok || err != nil {
 		t.Fatal("subscriber index did not resolve before rotation")
 	}
 	token, _, err := srv.mintTestPairing("", subscriberID, true, nil)
