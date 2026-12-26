@@ -4,6 +4,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ComposeWindow } from "./ComposeWindow";
 import type { Compose } from "../hooks/useCompose";
+import { MailboxContext } from "../app/mailboxes";
 import { AuthContext } from "../auth";
 import type { RecipientFieldState, RecipientToken } from "../lib/recipients";
 
@@ -35,6 +36,16 @@ describe("ComposeWindow New meeting", () => {
     await userEvent.click(screen.getByRole("button", { name: "New meeting", hidden: true }));
     expect(open).toHaveBeenCalledWith("https://cal.example/new?title=Budget&attendees=bob%40example.net%2Ccarol%40example.org", "_blank", "noopener,noreferrer");
     open.mockRestore();
+  });
+
+  it("is absent while the mailbox list is not known", () => {
+    HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
+    render(
+      <MailboxContext.Provider value={{ mailboxes: [], selected: "", known: false }}>
+        <ComposeWindow compose={compose} mailboxes={[]} calendarOrigin="https://cal.example" />
+      </MailboxContext.Provider>
+    );
+    expect(screen.queryByRole("button", { name: "New meeting", hidden: true })).toBeNull();
   });
 
   it.each([

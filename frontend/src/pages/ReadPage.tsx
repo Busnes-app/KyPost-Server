@@ -137,7 +137,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   const [searchParams, setSearchParams] = useSearchParams();
   // App remounts this page on a switch, so the mailbox read here is fixed for its life.
   const [box] = useState(selectedMailboxId);
-  const { mailboxes } = useMailboxes();
+  const { mailboxes, known: mailboxesKnown = true } = useMailboxes();
   const boxName = mailboxes.length > 1 ? mailboxes.find((m) => (box ? m.id === box : m.kind === "primary")) : undefined;
   // A folder URL names its mailbox (box=, absent for the primary); one from another
   // mailbox, as Back can replay after a switch, falls back to that mailbox's Inbox.
@@ -1752,10 +1752,10 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   const ownAddresses = () => ownMailbox?.addresses ?? [];
 
   // The receipt's recipients come with the body; a failed fetch leaves From
-  // for the user to choose rather than the primary.
+  // for the user to choose rather than the primary. So does a missing mailbox list.
   async function replyFrom(item: InboxEmail): Promise<string | null> {
     const delivered = await fetchMessageBody(item).then((b) => b.deliveredTo, () => null);
-    return delivered === null ? null : replyFromAddress(item, ownAddresses(), delivered, ownMailbox?.masked);
+    return delivered === null || !mailboxesKnown ? null : replyFromAddress(item, ownAddresses(), delivered, ownMailbox?.masked);
   }
 
   async function replyToSelectedEmail() {
@@ -1774,7 +1774,9 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   async function forwardSelectedEmail() {
     if (!selected || !onOpenDraft) return;
     const from = await replyFrom(selected);
-    const hide = mailboxes.some((m) => m.masked?.length) ? [...mailboxes.flatMap((m) => m.addresses), accountAddress()] : [];
+    // Without the list any address in the header may be the user's own.
+    const hide = !mailboxesKnown ? [selected.sender, selected.sentTo].flatMap((a) => listAddressesFromText(a ?? ""))
+      : mailboxes.some((m) => m.masked?.length) ? [...mailboxes.flatMap((m) => m.addresses), accountAddress()] : [];
     openDraft({
       from,
       sentTo: "",
@@ -1788,6 +1790,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   // A meeting goes out from the calendar account's address: not offered for mail to a masked one, or
   // when nobody can tell which address it came to.
   function mayMeet(item: InboxEmail): boolean {
+    if (!mailboxesKnown) return false;
     const masked = (ownMailbox?.masked ?? []).map((a) => a.toLowerCase());
     if (masked.length === 0) return true;
     if (item.body === undefined) return false; // the receipt comes with it
@@ -2587,8 +2590,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
               ) : null}
               {(() => {
                 const invitePart = decrypted[decryptedKey(selected.messageId)]?.bodyFromVerifiedPart ? undefined : inviteAttachment(attachments);
-                // The body brings the receipt that says which address may answer.
-                if (!invitePart || selected.body === undefined) return null;
+                // The body brings the receipt that says which address may answer, the list which are masked.
+                if (!invitePart || selected.body === undefined || !mailboxesKnown) return null;
                 // The primary's own address list may be empty on an IMAP account; the bootstrap knows it.
                 const own = ownAddresses();
                 return (
