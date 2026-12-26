@@ -297,3 +297,30 @@ func TestListMailDomainsRefusesTheWholeAnswer(t *testing.T) {
 		t.Errorf("good answer: %v %v", got, err)
 	}
 }
+
+// The binding that holds a domain answers for it, whatever others say, and the copy's age
+// comes with every answer.
+func TestLookupMailDomain(t *testing.T) {
+	g := openCache(t)
+	ctx := context.Background()
+	want := func(domain, id, state string, at int64) {
+		t.Helper()
+		d, polled, err := LookupMailDomain(ctx, g.DB, domain)
+		if err != nil || d.ID != id || d.State != state || polled.IsZero() != (at == 0) || at != 0 && polled.Unix() != at {
+			t.Errorf("%s: %+v %v %v, want %s %s %d", domain, d, polled, err, id, state, at)
+		}
+	}
+	want("acme.example", "", "", 0)
+	now := time.Now()
+	for i, state := range []string{DomainVerified, DomainLapsed, DomainReleasing} {
+		held := binding(1, orgOne, fmt.Sprintf("held%d.example", i), state, 5)
+		held.ID = bindID(10 + i)
+		applyDomains(t, g, now, held, binding(20+i, orgTwo, held.Domain, DomainPending, 9), binding(30+i, orgTwo, held.Domain, DomainRemoved, 9))
+		want(held.Domain, held.ID, state, now.Unix())
+	}
+	applyDomains(t, g, now, binding(1, orgOne, "acme.example", DomainPending, 1), binding(2, orgTwo, "acme.example", DomainRemoved, 2))
+	want("acme.example", bindID(1), DomainPending, now.Unix())
+	applyDomains(t, g, now, binding(2, orgTwo, "acme.example", DomainRemoved, 2))
+	want("acme.example", bindID(2), DomainRemoved, now.Unix())
+	want("www.acme.example", "", "", now.Unix())
+}

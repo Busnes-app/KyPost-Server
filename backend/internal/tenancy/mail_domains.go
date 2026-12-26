@@ -223,6 +223,38 @@ ON CONFLICT(id) DO UPDATE SET polled_at = excluded.polled_at WHERE excluded.poll
 	return tx.Commit()
 }
 
+// PollMailDomains applies one full read of the feed, stamped with the time it began.
+func PollMailDomains(ctx context.Context, db *sql.DB, dir suitedir.Client, cells []string, now time.Time) error {
+	listed, err := ListMailDomains(ctx, dir)
+	if err != nil {
+		return err
+	}
+	return ApplyMailDomains(ctx, db, cells, listed, now)
+}
+
+// LookupMailDomain is the binding that decides what domain answers, and when the copy it comes
+// from was read (the zero time: never). The binding that holds the domain decides, else a
+// pending one, else a removed one. An unknown domain is the zero MailDomain.
+// ponytail: a scan of the table for each unknown domain. Index domain when a cell holds tens
+// of thousands of bindings.
+func LookupMailDomain(ctx context.Context, db *sql.DB, domain string) (d MailDomain, polled time.Time, err error) {
+	// The time is read first: a refresh in between makes the copy newer than it says.
+	var at int64
+	switch err := db.QueryRowContext(ctx, `SELECT polled_at FROM mail_domain_poll WHERE id = 1`).Scan(&at); {
+	case err == nil:
+		polled = time.Unix(at, 0)
+	case !errors.Is(err, sql.ErrNoRows):
+		return MailDomain{}, time.Time{}, err
+	}
+	err = db.QueryRowContext(ctx, `SELECT id, org_id, domain, state, revision, proof_name, proof, lapsed_at, release_at FROM mail_domains
+ WHERE domain = ? ORDER BY CASE state WHEN 'pending' THEN 1 WHEN 'removed' THEN 2 ELSE 0 END, revision DESC LIMIT 1`, domain).
+		Scan(&d.ID, &d.Org, &d.Domain, &d.State, &d.Revision, &d.ProofName, &d.Proof, &d.LapsedAt, &d.ReleaseAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return d, polled, err
+}
+
 // PurgeMailDomains deletes the bindings of an org whose data is erased.
 func PurgeMailDomains(ctx context.Context, db *sql.DB, org string) error {
 	_, err := db.ExecContext(ctx, `DELETE FROM mail_domains WHERE org_id = ?`, org)

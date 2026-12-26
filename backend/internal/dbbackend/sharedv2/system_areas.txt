@@ -612,12 +612,14 @@ kypost_tenancy.send_domains SELECT, INSERT, UPDATE, DELETE
 	tenancy.forgetRestored
 kypost_tenancy.mail_domains SELECT, INSERT, UPDATE, DELETE
 	tenancy.ApplyMailDomains
+	tenancy.LookupMailDomain
 	tenancy.MailDomainRows
 	tenancy.PurgeMailDomains
 	tenancy.forgetRestored
 kypost_tenancy.mail_domain_poll SELECT, INSERT, UPDATE, DELETE
 	backup.restoredProbes
 	tenancy.ApplyMailDomains
+	tenancy.LookupMailDomain
 	tenancy.forgetRestored
 kypost_tenancy.org_storage SELECT, INSERT, UPDATE, DELETE
 	tenancy.MarkOverrun
