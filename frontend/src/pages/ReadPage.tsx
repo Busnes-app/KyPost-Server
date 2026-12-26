@@ -1753,14 +1753,39 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
 
   // The receipt's recipients come with the body; a failed fetch leaves From
   // for the user to choose rather than the primary. So does a missing mailbox list.
-  async function replyFrom(item: InboxEmail): Promise<string | null> {
+  async function replyFrom(item: InboxEmail): Promise<{ from: string | null; delivered?: string[] }> {
     const delivered = await fetchMessageBody(item).then((b) => b.deliveredTo, () => null);
-    return delivered === null || !mailboxesKnown ? null : replyFromAddress(item, ownAddresses(), delivered, ownMailbox?.masked);
+    if (delivered === null || !mailboxesKnown) return { from: null };
+    return { from: ownAddressOf(item, delivered), delivered };
+  }
+
+  // Masked addresses since paused or deleted are not listed any more. Mail in Sent was still written
+  // from one of the user's own addresses, and a receipt still names one.
+  const sentFromUnlisted = (item: InboxEmail) => folderKind === "sent" && mailboxes.length > 0
+    && !isListed(firstAddressFromText(item.sender ?? ""));
+
+  function isListed(address: string): boolean {
+    const own = [...mailboxes.flatMap((m) => m.addresses), accountAddress()].map((a) => a.toLowerCase());
+    return own.includes(address.toLowerCase()) || own.includes(plusBase(address).toLowerCase());
+  }
+
+  function ownAddressOf(item: InboxEmail, delivered?: string[]): string | null {
+    return !delivered && sentFromUnlisted(item) ? null : replyFromAddress(item, ownAddresses(), delivered, ownMailbox?.masked);
+  }
+
+  /** The addresses a forward leaves out of the header it quotes. */
+  function hiddenInForward(item: InboxEmail, delivered: string[] = []): string[] {
+    // Without the list any address in the header may be the user's own.
+    if (!mailboxesKnown) return [item.sender, item.sentTo].flatMap((a) => listAddressesFromText(a ?? ""));
+    const unlisted = delivered.filter((a) => !isListed(a));
+    if (sentFromUnlisted(item)) unlisted.push(firstAddressFromText(item.sender ?? ""));
+    if (unlisted.length === 0 && !mailboxes.some((m) => m.masked?.length)) return [];
+    return [...mailboxes.flatMap((m) => m.addresses), accountAddress(), ...unlisted];
   }
 
   async function replyToSelectedEmail() {
     if (!selected || !onOpenDraft) return;
-    const from = await replyFrom(selected);
+    const { from } = await replyFrom(selected);
     openDraft({
       from,
       sentTo: firstAddressFromText(selected.sender || ""),
@@ -1773,28 +1798,24 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
 
   async function forwardSelectedEmail() {
     if (!selected || !onOpenDraft) return;
-    const from = await replyFrom(selected);
-    // Without the list any address in the header may be the user's own.
-    const hide = !mailboxesKnown ? [selected.sender, selected.sentTo].flatMap((a) => listAddressesFromText(a ?? ""))
-      : mailboxes.some((m) => m.masked?.length) ? [...mailboxes.flatMap((m) => m.addresses), accountAddress()] : [];
+    const { from, delivered } = await replyFrom(selected);
     openDraft({
       from,
       sentTo: "",
       subject: ensureSubjectPrefix(selected.subject, "Fwd:"),
       intent: "forward",
-      body: buildForwardBody(selected, decrypted[decryptedKey(selected.messageId)], hide)
+      body: buildForwardBody(selected, decrypted[decryptedKey(selected.messageId)], hiddenInForward(selected, delivered))
     });
     setSelected(null);
   }
 
-  // A meeting goes out from the calendar account's address: not offered for mail to a masked one, or
-  // when nobody can tell which address it came to.
+  // A meeting goes out from the calendar account's address: not offered for mail to a masked one (also
+  // one no longer listed), or when nobody can tell which address it came to.
   function mayMeet(item: InboxEmail): boolean {
     if (!mailboxesKnown) return false;
-    const masked = (ownMailbox?.masked ?? []).map((a) => a.toLowerCase());
-    if (masked.length === 0) return true;
     if (item.body === undefined) return false; // the receipt comes with it
-    const from = replyFromAddress(item, ownAddresses(), item.deliveredTo, masked);
+    const masked = (ownMailbox?.masked ?? []).map((a) => a.toLowerCase());
+    const from = ownAddressOf(item, item.deliveredTo);
     return from !== null && !masked.includes(from) && !masked.includes(plusBase(from));
   }
 
@@ -1813,7 +1834,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   async function replyAllToSelectedEmail() {
     if (!selected || !onOpenDraft) return;
     const recipients = buildReplyAllRecipients(selected);
-    const from = await replyFrom(selected);
+    const { from } = await replyFrom(selected);
     openDraft({
       from,
       sentTo: recipients.to,
