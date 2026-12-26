@@ -174,6 +174,13 @@ func TestCustomerDomainRoutes(t *testing.T) {
 		t.Fatal("feature off:", a, b)
 	}
 	srv.SetDomainKey(make([]byte, 32))
+	for value, want := range map[string]string{"": `"sendsFrom":0,`, "true": `"sendsFrom":604800,`} {
+		t.Setenv(config.DomainAutoReleaseEnv, value)
+		if got := fx.staffCall(staff, http.MethodGet, list, "", "").Body.String(); !strings.Contains(got, want) {
+			t.Errorf("setting %q: %s", value, got)
+		}
+	}
+	t.Setenv(config.DomainAutoReleaseEnv, "")
 	t.Setenv(config.DKIMSuffixEnv, "dkim.mail.example")
 	t.Setenv(config.DomainResolverEnv, "127.0.0.1:1")
 	if w := fx.staffCall(staff, http.MethodGet, list, "", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"acme.example"`) || !strings.Contains(w.Body.String(), `"restored"`) || w.Header().Get("Cache-Control") != "no-store" {

@@ -143,11 +143,20 @@ func TestSendGrant(t *testing.T) {
 	}
 }
 
-// A new domain sends after seven days without staff, and a hold outlasts them.
+// A new domain waits for staff, or for seven days where the setting is on; a hold outlasts them.
 func TestNewDomainWait(t *testing.T) {
 	f := newKeeper(t)
 	f.mayAllButWait()
 	bound := f.now
+	sendsFrom := func(want int64) {
+		t.Helper()
+		if list, err := f.k.CustomerDomains(t.Context()); err != nil || len(list) != 1 || list[0].SendsFrom != want {
+			t.Errorf("staff see %+v, %v, want sendsFrom %d", list, err, want)
+		}
+	}
+	sendsFrom(0)
+	f.k.AutoRelease = true
+	sendsFrom(f.num("l.created_at") + int64(newDomainWait/time.Second))
 	f.jump(newDomainWait - 3*time.Hour)
 	f.exec(`UPDATE orgs SET polled_at = ?`, f.now.Unix())
 	if _, err := f.grant(); !errors.Is(err, ErrDomainWaits) {
@@ -159,6 +168,11 @@ func TestNewDomainWait(t *testing.T) {
 	if _, err := f.grant(); err != nil {
 		t.Fatal(err)
 	}
+	f.k.AutoRelease = false
+	if _, err := f.grant(); !errors.Is(err, ErrDomainWaits) {
+		t.Error("released by itself with the setting off:", err)
+	}
+	f.k.AutoRelease = true
 	if err := f.k.HoldSending(t.Context(), bindID(1), true); err != nil {
 		t.Fatal(err)
 	}

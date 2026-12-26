@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
@@ -54,6 +55,27 @@ func TestDomainSendingAnswers(t *testing.T) {
 	if _, err := d.SendGrant(t.Context(), "acme.example", orgB); !errors.Is(err, sso.ErrCustomerDomainGone) {
 		t.Error("somebody else's:", err)
 	}
+	// A new domain waits for staff, and only the setting ends that by time.
+	for _, q := range []string{
+		`UPDATE mail_domains SET state = 'verified', lapsed_at = 0`,
+		`INSERT INTO mail_domain_labels(binding_id, org_id, label, suffix, created_at, told, held, put_at, cleared_at, checked_at, proof_ok_at, proof_missed_at, report_seq)
+ VALUES('` + scope + `', '` + orgA + `', 'l1', 'dkim.mail.example', 1, 0, '', 0, 0, 0, 0, 0, 0)`,
+		`INSERT INTO orgs(id, status, revision, enabled, quotas_json, polled_at, home_region) VALUES('` + orgA + `', 'active', 1, 1, '{}', 1, 'cell-a')
+ ON CONFLICT(id) DO UPDATE SET home_region = 'cell-a'`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for value, why := range map[string]string{"": "not reviewed", "false": "not reviewed", "true": "DMARC"} {
+		t.Setenv(config.DomainAutoReleaseEnv, value)
+		if _, err := d.SendGrant(t.Context(), "acme.example", orgA); !errors.Is(err, sso.ErrCustomerDomainWaits) || !strings.Contains(err.Error(), why) {
+			t.Errorf("setting %q: %v", value, err)
+		}
+	}
+	t.Setenv(config.DomainAutoReleaseEnv, "yes")
+	fault("a bad setting")
+	t.Setenv(config.DomainAutoReleaseEnv, "")
 	_ = db.Close()
 	fault("the store can't be read")
 }

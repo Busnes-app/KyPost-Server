@@ -68,8 +68,12 @@ func (d domainSending) SendGrant(ctx context.Context, domain, org string) (sso.C
 	if err != nil {
 		return sso.CustomerGrant{}, err
 	}
+	auto, err := config.EnvBool(config.DomainAutoReleaseEnv)
+	if err != nil {
+		return sso.CustomerGrant{}, err
+	}
 	dir, _ := d.settings.Load().SuiteDirectory()
-	g, err := tenancy.DomainKeeper{DB: d.db, Dir: dir, Wrap: key, Suffix: suffix, Now: time.Now}.SendGrant(ctx, domain, org, d.cells)
+	g, err := tenancy.DomainKeeper{DB: d.db, Dir: dir, Wrap: key, Suffix: suffix, Now: time.Now, AutoRelease: auto}.SendGrant(ctx, domain, org, d.cells)
 	out := sso.CustomerGrant{Binding: g.Binding, Scope: g.Scope, Key: g.Key, Until: g.Until}
 	switch {
 	case errors.Is(err, tenancy.ErrDomainWaits):

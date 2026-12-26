@@ -498,8 +498,8 @@ domain belongs to; the platform's own domain set above never holds one.
   domain.
 - **Sending from them** works once the domain may send: its proof, its three DKIM records and its
   key were seen in public DNS within 5 minutes, its DMARC policy is `p=quarantine` or `p=reject`
-  for all mail, the organization has paid, 7 days have passed since the domain was added or staff
-  released it, and staff do not hold it. Otherwise a new message is refused and nothing is stored.
+  for all mail, the organization has paid, platform staff released the domain, and they do not hold
+  it. With `KYPOST_CUSTOM_DOMAIN_AUTO_RELEASE=true` a new domain is released by itself after 7 days. Otherwise a new message is refused and nothing is stored.
   Mail already queued waits up to 5 days and then goes back to its sender with the reason; if the
   domain no longer belongs to the organization, it goes back at once. A scheduled message waits a
   while too, then returns to Drafts. A suspended or unpaid organization comes first: its mail waits

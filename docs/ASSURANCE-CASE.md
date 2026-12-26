@@ -126,7 +126,8 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    before a message is stored and again at each delivery attempt. It needs the ownership proof, all
    three key records and the published key seen within the last 5 minutes, a DMARC policy of
    `quarantine` or `reject` for all mail within the last 24 hours, a settled payment and no hold by
-   staff. It runs out with the oldest of these. A new domain waits 7 days or for staff; after a
+   staff. It runs out with the oldest of these. A new domain waits for staff, or 7 days where
+   `KYPOST_CUSTOM_DOMAIN_AUTO_RELEASE` is on; after a
    restore every domain waits for staff. The relay signs with that key only and refuses without
    one, so no mail goes out unsigned, under a retired key or signed as the platform. The ledger
    key of the From address carries the domain's scope, so a later holder never sends from the first

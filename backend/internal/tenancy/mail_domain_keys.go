@@ -197,6 +197,8 @@ type DomainKeeper struct {
 	}
 	Publisher DKIMPublisher // nil: keys are made and nothing is published
 	Now       func() time.Time
+	// AutoRelease: a new domain may send after newDomainWait. Otherwise only staff release it.
+	AutoRelease bool
 }
 
 type domainLabel struct {
