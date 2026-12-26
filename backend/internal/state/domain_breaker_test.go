@@ -65,11 +65,15 @@ func TestDomainBreaker(t *testing.T) {
 		t.Fatal(err)
 	}
 	from(t, s, "a5", "u1", "org-a", "b1", 100, sesNow+11)
-	bounces(t, s, "u1", "a5", SESHard, 1, sesNow+11)
+	bounces(t, s, "u1", "a5", SESHard, 2, sesNow+11)
 	if err := refusal("org-a", "b1", 12); err != nil {
 		t.Error("the lift kept the old bounces:", err)
 	}
-	// The lift is the domain's alone: the organisation's count goes on.
+	// The lift is the domain's alone: other domains' counts and the organisation's go on.
+	var others int
+	if err := s.db.QueryRow(`SELECT count(*) FROM domain_messages WHERE binding IN ('b2','b9') AND counted=1`).Scan(&others); err != nil || others != 2 {
+		t.Errorf("%d messages of other domains count, want 2 (%v)", others, err)
+	}
 	if scope, _, err := s.evaluateSES(ctx, "nobody", "org-a", false, sesNow+13); err != nil || scope != "" {
 		t.Fatal(scope, err)
 	}
