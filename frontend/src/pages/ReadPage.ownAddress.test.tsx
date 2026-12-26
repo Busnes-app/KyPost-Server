@@ -25,7 +25,7 @@ vi.mock("../lib/pgpSession", () => ({
 }));
 
 import { HttpError } from "../api/client";
-import { MailboxContext } from "../app/mailboxes";
+import { MailboxContext, type UserMailbox } from "../app/mailboxes";
 import { ReadPage } from "./ReadPage";
 
 afterEach(cleanup);
@@ -40,6 +40,7 @@ let deliveredTo: () => Promise<string[] | undefined>;
 beforeEach(() => {
   vi.clearAllMocks();
   message.sentTo = "list@example.net";
+  message.sender = "shop@example.net";
   window.localStorage.clear();
   deliveredTo = async () => [quiet];
   getJSON.mockImplementation(async (url: string) => {
@@ -58,12 +59,12 @@ beforeEach(() => {
   });
 });
 
-async function open({ known, ...props }: { calendarOrigin?: string; known?: boolean } = {}) {
+async function open({ known, own = mailboxes, path = "/", ...props }: { calendarOrigin?: string; known?: boolean; own?: UserMailbox[]; path?: string } = {}) {
   const onOpenDraft = vi.fn();
   const user = userEvent.setup();
   const page = (listed: boolean) => (
-    <MailboxContext.Provider value={{ mailboxes: listed ? mailboxes : [], selected: "", known: listed }}>
-      <MemoryRouter><ReadPage onOpenDraft={onOpenDraft} {...props} /></MemoryRouter>
+    <MailboxContext.Provider value={{ mailboxes: listed ? own : [], selected: "", known: listed }}>
+      <MemoryRouter initialEntries={[path]}><ReadPage onOpenDraft={onOpenDraft} {...props} /></MemoryRouter>
     </MailboxContext.Provider>
   );
   const { rerender } = render(page(known !== false));
@@ -117,6 +118,46 @@ describe("the address a message was delivered to", () => {
     listArrives();
     await screen.findByRole("button", { name: "Reply with meeting", hidden: true });
     await screen.findByRole("button", { name: "Accept", hidden: true });
+  });
+
+  // A masked address since deleted is in no list: only the receipt, or the Sent folder, says it was the user's.
+  const gone = "gone.fox.1234@example.com";
+  const onlyMain = [{ id: "u1", kind: "primary" as const, addresses: ["bob@example.com"] }];
+  it.each([
+    ["received", "shop@example.net", `${gone}, list@example.net`, async () => [gone], "/"],
+    ["received at a plus tag", "shop@example.net", "gone.fox.1234+x@example.com, list@example.net", async () => ["gone.fox.1234+x@example.com"], "/"],
+    ["sent", gone, "list@example.net", async (): Promise<undefined> => undefined, "/?mailbox=Sent"]
+  ] as const)("keeps an address no longer listed to itself: %s", async (_name, sender, sentTo, receipt, path) => {
+    deliveredTo = receipt as unknown as typeof deliveredTo;
+    message.sender = sender;
+    message.sentTo = sentTo;
+    const { user, onOpenDraft } = await open({ own: onlyMain, path, calendarOrigin: "https://cal.example" });
+    await screen.findByText("hello");
+    expect(screen.queryByRole("button", { name: "Reply with meeting", hidden: true })).toBeNull();
+    await user.click(await screen.findByRole("button", { name: "Forward", hidden: true }));
+    await waitFor(() => expect(onOpenDraft).toHaveBeenCalledTimes(1));
+    const { from, body } = onOpenDraft.mock.calls[0][0];
+    expect(from).toBeNull();
+    expect(body).not.toContain("gone.fox");
+    expect(body).toContain("<strong>To:</strong> list@example.net</p>");
+  });
+
+  it.each([
+    ["received", "shop@example.net", async () => ["bob@example.com"], "/", "bob@example.com"],
+    ["received without a receipt", "shop@example.net", async (): Promise<undefined> => undefined, "/", "bob@example.com"],
+    ["sent", "bob@example.com", async (): Promise<undefined> => undefined, "/?mailbox=Sent", "bob@example.com"]
+  ] as const)("changes nothing for mail of a listed address without masked ones: %s", async (_name, sender, receipt, path, own) => {
+    deliveredTo = receipt as unknown as typeof deliveredTo;
+    message.sender = sender;
+    message.sentTo = "bob@example.com, list@example.net";
+    const { user, onOpenDraft } = await open({ own: onlyMain, path, calendarOrigin: "https://cal.example" });
+    await screen.findByRole("button", { name: "Reply with meeting", hidden: true });
+    await user.click(await screen.findByRole("button", { name: "Forward", hidden: true }));
+    await waitFor(() => expect(onOpenDraft).toHaveBeenCalledTimes(1));
+    const { from, body } = onOpenDraft.mock.calls[0][0];
+    expect(from).toBe(own);
+    expect(body).toContain(`<strong>From:</strong> ${sender}</p>`);
+    expect(body).toContain("<strong>To:</strong> bob@example.com, list@example.net</p>");
   });
 
   it("asks for the From and quotes no address header while the mailbox list is not known", async () => {
