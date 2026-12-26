@@ -193,6 +193,9 @@ func TestForwardInvitationSkipsMaskedDelivery(t *testing.T) {
 	if forward("quiet.otter.4821@x.test") != 0 || forward("bob@x.test", "quiet.otter.4821+x@x.test") != 0 {
 		t.Fatal("mail to a masked address handed over")
 	}
+	if forward() != 0 {
+		t.Fatal("mail without a receipt handed over")
+	}
 	if forward("bob@x.test") != 1 {
 		t.Fatal("mail to the main address held back")
 	}

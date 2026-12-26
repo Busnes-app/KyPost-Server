@@ -213,7 +213,7 @@ with a fresh event ID (KyPost does not retry it; the user does).
 
 KyCalendar answers from the account's address, so an account with masked addresses gets
 `kycalendar_off` for an invitation that came to one of them, or whose message has no delivery
-receipt. The web client doesn't ask in the first case. Mail to a masked address isn't handed to
+receipt. The web client doesn't ask in the first case. Mail of either kind isn't handed to
 KyCalendar either (Inbound).
 
 The route's own refusals: 400 `bad_request`/`bad_partstat` (partstat must be
