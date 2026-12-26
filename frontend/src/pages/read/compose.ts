@@ -61,8 +61,9 @@ export function buildReplyBody(email: InboxEmail, decrypted?: DecryptedView): st
  */
 export function buildForwardBody(email: InboxEmail, decrypted?: DecryptedView, hide: string[] = []): string {
   const time = formatTimestamp(email.atUtc);
-  const hidden = new Set(hide.map((a) => a.toLowerCase()));
-  const isHidden = (a: string) => hidden.has(a.toLowerCase()) || hidden.has(plusBase(a).toLowerCase());
+  // Without tags on both sides: a receipt can name a tagged address, the header the same one plain.
+  const hidden = new Set(hide.map((a) => plusBase(a).toLowerCase()));
+  const isHidden = (a: string) => hidden.has(plusBase(a).toLowerCase());
   const recipients = listAddressesFromText(email.sentTo ?? "");
   const shown = recipients.filter((a) => !isHidden(a));
   const sentTo = shown.length < recipients.length ? shown.join(", ") : email.sentTo || "-";
