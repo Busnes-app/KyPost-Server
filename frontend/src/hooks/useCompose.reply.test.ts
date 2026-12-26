@@ -200,6 +200,28 @@ describe("the From a saved draft or forward came with", () => {
     expect(result.current.composeFrom).toBe("");
   });
 
+  it.each([
+    ["on an account without mailboxes", true],
+    ["while the list is not known", false]
+  ])("is still asked for after autosave and restore: %s", async (_name, known) => {
+    listSendAsAliases.mockResolvedValue([{ email: "shop@example.org", status: "pending" }]);
+    const { result, rerender } = renderCompose({ boxes: [], known });
+    act(() => result.current.openDraftInCompose({ ...draft, subject: "Re: shop", from: "shop@example.org" }));
+    await waitFor(async () => expect(await loadDraftSnapshot("u1")).toMatchObject({ subject: "Re: shop" }), { timeout: 3000 });
+    await act(() => result.current.closeComposeWindow());
+    rerender({ boxes: [], known: true });
+    act(() => result.current.openComposeWindow());
+    await waitFor(() => expect(result.current.composeSubject).toBe("Re: shop"));
+    expect(result.current.composeFromRequired).toBe(true);
+    await act(() => result.current.sendComposeEmail());
+    expect(result.current.composeError).toMatch(/Choose the address to send from/);
+    expect(postJSON).not.toHaveBeenCalled();
+    act(() => result.current.setComposeFrom("")); // the default, chosen
+    await act(() => result.current.sendComposeEmail());
+    expect(postJSON).toHaveBeenCalledWith("/api/mail/send", expect.objectContaining({ from: "" }));
+    listSendAsAliases.mockResolvedValue([]);
+  });
+
   it.each([[mailboxes, quiet, { from: quiet }], [[], "", {}]])("is saved with an ordinary draft", async (boxes, from, sent) => {
     const { result } = renderCompose({ boxes, known: true });
     act(() => result.current.openDraftInCompose({ ...draft, from }));

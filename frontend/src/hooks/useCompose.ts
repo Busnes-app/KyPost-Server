@@ -479,7 +479,8 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
       ...fields,
       body: blank ? "" : body,
       mailbox: composeMailbox,
-      from: composeFrom,
+      // One still to be chosen is asked for again after a restore, not lost to the default.
+      from: composeFrom || wantedAlias || awaitedFrom.current || "",
       encrypt: composeEncrypt
     });
     if (run !== autosaveRun.current) return "skipped";
