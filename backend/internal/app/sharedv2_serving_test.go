@@ -482,7 +482,6 @@ func fenceSharedCell(t *testing.T, e *sharedv2test.Env, members []users.User) {
 	ck(err)
 	id, _, err := st.RestoreMark(ctx)
 	ck(errors.Join(err, st.Close()))
-	ck(objects.SetRestoreMark(ctx, id, mark+60))
 
 	starts := func() error {
 		_, err := checkRestored(ctx)
@@ -505,10 +504,23 @@ func fenceSharedCell(t *testing.T, e *sharedv2test.Env, members []users.User) {
 		ck(again)
 		return string(out), err
 	}
+	confirmed := []string{"--confirm", "test-1", "--reason", "restore drill"}
+	refused := func(when string) {
+		t.Helper()
+		rows, generation := waiting(), generations()
+		out, err := run(e.SuperURL, confirmed...)
+		if err == nil || !strings.Contains(out, "--without-restore-mark") || !strings.Contains(out, `"restoreSeen": false`) {
+			t.Fatalf("%s: %v\n%s", when, err, out)
+		}
+		if waiting() != rows || generations() != generation {
+			t.Fatalf("%s: the refused run changed something", when)
+		}
+	}
+	refused("on a live database")
+	ck(objects.SetRestoreMark(ctx, id, mark+60)) // now the database is behind the bucket
 	if err := starts(); !errors.As(err, new(restoredError)) {
 		t.Fatal("a start on the restored database:", err)
 	}
-	confirmed := []string{"--confirm", "test-1", "--reason", "restore drill"}
 	for _, c := range []struct {
 		url  string
 		args []string
@@ -549,9 +561,13 @@ func fenceSharedCell(t *testing.T, e *sharedv2test.Env, members []users.User) {
 	ck(err)
 	boxes := len(members) + 1 // and the one two of them share, whose members the first run takes off its list
 	for attempt := 1; attempt <= 2; attempt++ {
+		if attempt == 2 {
+			refused("on a fenced database")
+			confirmed = append(confirmed, "--without-restore-mark")
+		}
 		out, err := run(e.SuperURL, confirmed...)
 		var report backup.RestoreReport
-		if err != nil || json.NewDecoder(strings.NewReader(out[strings.Index(out, "{\n"):])).Decode(&report) != nil || len(report.Refusals) != 0 ||
+		if err != nil || json.NewDecoder(strings.NewReader(out[strings.Index(out, "{\n"):])).Decode(&report) != nil || len(report.Refusals) != 0 || report.RestoreSeen != (attempt == 1) ||
 			report.Mailboxes != boxes || report.Sending.Stopped != boxes || len(report.SharedMailboxes) != 2-attempt {
 			t.Fatalf("attempt %d: %v\n%s", attempt, err, out)
 		}

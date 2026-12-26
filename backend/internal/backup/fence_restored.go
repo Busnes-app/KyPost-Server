@@ -141,7 +141,10 @@ type RestoreReport struct {
 	// ChangesMissingSince is the last restore mark in the database (state.RaiseRestoreMark):
 	// everything up to it was restored, later changes are missing or may be. Nil without a mark.
 	ChangesMissingSince *time.Time `json:"changesMissingSince"`
-	BeforeAddingAgain   string     `json:"beforeAddingAgain"`
+	// RestoreSeen: the bucket's restore mark shows that the database was restored and not
+	// fenced since. The command sets it.
+	RestoreSeen       bool   `json:"restoreSeen"`
+	BeforeAddingAgain string `json:"beforeAddingAgain"`
 	tenancy.RestoredLosses
 	Sending struct {
 		Stopped              int `json:"stopped"`              // queued mail, now or already in quarantine

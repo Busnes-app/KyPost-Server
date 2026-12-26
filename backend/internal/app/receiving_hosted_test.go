@@ -56,7 +56,7 @@ func (f standingMembers) Look(_ context.Context, owners map[string]string) (map[
 	}
 	return out, f.standings, nil
 }
-func (f standingMembers) Ready(context.Context, string, string, bool) error            { return nil }
+func (f standingMembers) Ready(context.Context, string, string, string, bool) error    { return nil }
 func (f standingMembers) HandOver(context.Context, string, string, string, bool) error { return nil }
 
 // A shared mailbox whose owner is disabled goes on receiving while a member has access. It

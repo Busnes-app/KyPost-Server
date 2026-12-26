@@ -179,7 +179,8 @@ CREATE TABLE IF NOT EXISTS kypost_user_state.pull_notifications (
     FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
 );
 -- The message an entry is about, by its opaque reference: sys_forget_messages (#24) finds
--- the entries of every reader of a mailbox by it. Empty for one about no message.
+-- the entries of every reader of a mailbox by it. Empty for one about no message. No release
+-- before the one that added it served this layout, so there are no older rows to fill in.
 ALTER TABLE kypost_user_state.pull_notifications ADD COLUMN IF NOT EXISTS message_ref TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS pull_notifications_message ON kypost_user_state.pull_notifications (org_id, message_ref) WHERE message_ref <> '';
 CREATE TABLE IF NOT EXISTS kypost_user_state.deferrals (

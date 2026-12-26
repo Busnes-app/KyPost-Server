@@ -200,6 +200,7 @@ func provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, 
 		if err := grantSystem(ctx, tx); err != nil {
 			return err
 		}
+		// After every change of a right: it records them.
 		if err := recordRelease(ctx, tx); err != nil {
 			return err
 		}
@@ -341,8 +342,9 @@ func recordRelease(ctx context.Context, tx pgx.Tx) error {
 	if newest == n && recorded != release {
 		return fmt.Errorf("another build with other table definitions of the same number %d provisioned this database: use that build's image, or a release with a higher number", n)
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO kypost_catalog.releases (n, definitions) VALUES ($1, $2)
-		ON CONFLICT (n) DO UPDATE SET at = pg_catalog.now()`, n, release)
+	_, err = tx.Exec(ctx, `INSERT INTO kypost_catalog.releases (n, definitions, rights)
+		VALUES ($1, $2, ARRAY(SELECT kypost_catalog.current_rights()))
+		ON CONFLICT (n) DO UPDATE SET at = pg_catalog.now(), rights = EXCLUDED.rights`, n, release)
 	return err
 }
 

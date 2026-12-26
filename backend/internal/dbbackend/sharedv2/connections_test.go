@@ -2,6 +2,7 @@ package sharedv2_test
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"net/url"
@@ -127,6 +128,13 @@ func TestServingRefusesWidenedRoles(t *testing.T) {
 	if _, err := e.super.Exec(ctx, `CREATE ROLE `+between); err != nil {
 		t.Fatal(err)
 	}
+	// The weekly partitions that a running server adds and drops are no difference.
+	const week = "kypost_user_state.decisions_w1"
+	if _, err := e.super.Exec(ctx, `SELECT kypost_user_state.sys_rotate_decision_partitions();
+		CREATE TABLE `+week+` PARTITION OF kypost_user_state.decisions FOR VALUES FROM (604800) TO (1209600);
+		ALTER TABLE `+week+` OWNER TO kypost_owner`); err != nil {
+		t.Fatal(err)
+	}
 	start := func() error {
 		dbbackend.SetURLsForTest(t, e.roleURL("kypost_system"), e.roleURL("kypost"))
 		return dbbackend.Check(ctx)
@@ -140,6 +148,30 @@ func TestServingRefusesWidenedRoles(t *testing.T) {
 		{`GRANT pg_read_all_data TO kypost_system`, `REVOKE pg_read_all_data FROM kypost_system`, "role kypost_system is a member of pg_read_all_data"},
 		{`GRANT kypost_sysfn TO ` + between + `; GRANT ` + between + ` TO kypost WITH INHERIT FALSE`,
 			`REVOKE kypost_sysfn FROM ` + between + `; REVOKE ` + between + ` FROM kypost`, "is a member of "},
+		{`GRANT USAGE ON SCHEMA kypost_rls TO kypost_system`, `REVOKE USAGE ON SCHEMA kypost_rls FROM kypost_system`,
+			"not from provisioning: schema kypost_rls gives kypost_system USAGE"},
+		{`GRANT SELECT ON kypost_rls.scope_keys TO kypost`, `REVOKE SELECT ON kypost_rls.scope_keys FROM kypost`,
+			"not from provisioning: table kypost_rls.scope_keys gives kypost SELECT"},
+		{`GRANT SELECT (secret) ON kypost_rls.scope_keys TO PUBLIC`, `REVOKE SELECT (secret) ON kypost_rls.scope_keys FROM PUBLIC`,
+			"not from provisioning: table kypost_rls.scope_keys column secret gives PUBLIC SELECT"},
+		{`GRANT EXECUTE ON FUNCTION kypost_rls.capability(TEXT[]) TO kypost`, `REVOKE EXECUTE ON FUNCTION kypost_rls.capability(TEXT[]) FROM kypost`,
+			"not from provisioning: function kypost_rls.capability(p_kinds text[]) gives kypost EXECUTE"},
+		{`GRANT SELECT ON kypost_state.sessions TO ` + between, `REVOKE SELECT ON kypost_state.sessions FROM ` + between,
+			"not from provisioning: table kypost_state.sessions gives " + between + " SELECT"},
+		{`REVOKE SELECT ON kypost_state.sessions FROM kypost`, `GRANT SELECT ON kypost_state.sessions TO kypost`,
+			"missing: table kypost_state.sessions gives kypost SELECT"},
+		{`ALTER TABLE kypost_rls.purge_nonces OWNER TO kypost`, `ALTER TABLE kypost_rls.purge_nonces OWNER TO kypost_owner`,
+			"not from provisioning: table kypost_rls.purge_nonces belongs to kypost;"},
+		{`ALTER TABLE kypost_mail.messages NO FORCE ROW LEVEL SECURITY`, `ALTER TABLE kypost_mail.messages FORCE ROW LEVEL SECURITY`,
+			"not from provisioning: table kypost_mail.messages belongs to kypost_owner, row security;"},
+		{`ALTER TABLE kypost_state.sessions DISABLE ROW LEVEL SECURITY`, `ALTER TABLE kypost_state.sessions ENABLE ROW LEVEL SECURITY`,
+			"missing: table kypost_state.sessions belongs to kypost_owner, row security"},
+		{`CREATE POLICY more ON kypost_state.sessions TO kypost USING (true)`, `DROP POLICY more ON kypost_state.sessions`,
+			"not from provisioning: policy more on table kypost_state.sessions"},
+		{`GRANT SELECT ON ` + week + ` TO kypost`, `REVOKE SELECT ON ` + week + ` FROM kypost`,
+			"not from provisioning: table " + week + " gives kypost SELECT"},
+		{`ALTER TABLE ` + week + ` OWNER TO kypost`, `ALTER TABLE ` + week + ` OWNER TO kypost_owner`,
+			"not from provisioning: table " + week + " belongs to kypost"},
 	} {
 		if err := start(); err != nil {
 			t.Fatalf("before %s: %v", x.widen, err)
@@ -156,6 +188,23 @@ func TestServingRefusesWidenedRoles(t *testing.T) {
 	}
 	if err := start(); err != nil {
 		t.Fatal("put back:", err)
+	}
+	release() // the roles are as before, and provisioning takes this lock itself
+	// Provisioning takes away what it did not give, and a changed policy is back.
+	if _, err := e.super.Exec(ctx, `GRANT UPDATE ON kypost_state.sessions TO kypost_system WITH GRANT OPTION;
+		ALTER POLICY tenant_iso ON kypost_mail.messages USING (true)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := start(); !errors.Is(err, dbbackend.ErrRoleRights) || !strings.Contains(err.Error(), "policy tenant_iso on table kypost_mail.messages") ||
+		!strings.Contains(err.Error(), "to pass it on") {
+		t.Error("a changed policy and a right that can be passed on:", err)
+	}
+	if _, err := e.super.Exec(ctx, `REVOKE GRANT OPTION FOR UPDATE ON kypost_state.sessions FROM kypost_system`); err != nil {
+		t.Fatal(err)
+	}
+	e.provision(t, e.purgePriv.Public().(ed25519.PublicKey))
+	if err := start(); err != nil {
+		t.Fatal("provisioned again:", err)
 	}
 }
 

@@ -23,6 +23,53 @@ CREATE TABLE IF NOT EXISTS kypost_catalog.releases (
     definitions TEXT NOT NULL,
     at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now()
 );
+-- What current_rights() gave at the end of that provisioning. Every start compares the row
+-- with the highest number (dbbackend.checkRights).
+ALTER TABLE kypost_catalog.releases ADD COLUMN IF NOT EXISTS rights TEXT[];
+
+-- Who owns and may use what in KyPost's schemas, a line for each: owners, grants to others
+-- (columns too), row security and its policies. It is kept here, not in the servers, so that
+-- one of the release before compares what this provisioning wrote in the same words. The
+-- weekly partitions come and go (07_sysfn.sql #11): they count only once somebody else owns
+-- or may use one.
+CREATE OR REPLACE FUNCTION kypost_catalog.current_rights() RETURNS SETOF TEXT
+LANGUAGE sql STABLE
+SET search_path = pg_catalog
+AS $fn$
+    WITH ours AS (
+        SELECT n.oid, n.nspname, n.nspowner, n.nspacl FROM pg_namespace AS n
+        WHERE n.nspname IN ('kypost_rls', 'kypost_mail', 'kypost_user_state', 'kypost_catalog', 'kypost_state',
+            'kypost_ingress', 'kypost_tenancy', 'kypost_volumes', 'kypost_native_authority', 'kypost_cloudflare')
+    ), rels AS (
+        SELECT c.oid, CASE c.relkind WHEN 'S' THEN 'sequence ' ELSE 'table ' END || o.nspname || '.' || c.relname AS what,
+               c.relkind, c.relowner, c.relacl, c.relrowsecurity, c.relforcerowsecurity,
+               o.nspname = 'kypost_user_state' AND c.relname ~ '^decisions_w[0-9]{1,12}$' AS weekly
+        FROM pg_class AS c JOIN ours AS o ON o.oid = c.relnamespace
+        WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+    ), fns AS (
+        SELECT 'function ' || o.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')' AS what,
+               p.proowner, p.proacl, p.prosecdef
+        FROM pg_proc AS p JOIN ours AS o ON o.oid = p.pronamespace
+    ), acls AS (
+        SELECT 'schema ' || nspname AS what, nspowner AS owner, COALESCE(nspacl, acldefault('n', nspowner)) AS acl FROM ours
+        UNION ALL SELECT what, relowner, COALESCE(relacl, acldefault(CASE relkind WHEN 'S' THEN 's' ELSE 'r' END::"char", relowner)) FROM rels
+        UNION ALL SELECT r.what || ' column ' || a.attname, r.relowner, a.attacl
+            FROM pg_attribute AS a JOIN rels AS r ON r.oid = a.attrelid WHERE a.attacl IS NOT NULL AND NOT a.attisdropped
+        UNION ALL SELECT what, proowner, COALESCE(proacl, acldefault('f', proowner)) FROM fns
+    )
+    SELECT 'schema ' || nspname || ' belongs to ' || pg_get_userbyid(nspowner) FROM ours
+    UNION ALL SELECT what || ' belongs to ' || pg_get_userbyid(relowner)
+        || CASE WHEN relrowsecurity THEN ', row security' ELSE '' END || CASE WHEN relforcerowsecurity THEN ', forced' ELSE '' END
+        FROM rels WHERE NOT (weekly AND pg_get_userbyid(relowner) = 'kypost_owner')
+    UNION ALL SELECT what || ' belongs to ' || pg_get_userbyid(proowner) || CASE WHEN prosecdef THEN ', runs as its owner' ELSE '' END FROM fns
+    UNION ALL SELECT a.what || ' gives ' || CASE x.grantee WHEN 0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END || ' ' || x.privilege_type
+        || CASE WHEN x.is_grantable THEN ' with the right to pass it on' ELSE '' END
+        FROM acls AS a, aclexplode(a.acl) AS x WHERE x.grantee <> a.owner
+    UNION ALL SELECT 'policy ' || p.polname || ' on ' || r.what || CASE WHEN p.polpermissive THEN '' ELSE ', restrictive' END
+        || ', for ' || p.polcmd::text || ' to ' || (SELECT string_agg(CASE m WHEN 0 THEN 'PUBLIC' ELSE pg_get_userbyid(m) END, ', ' ORDER BY m) FROM unnest(p.polroles) AS m)
+        || ': ' || md5(concat_ws(' check ', pg_get_expr(p.polqual, p.polrelid), pg_get_expr(p.polwithcheck, p.polrelid)))
+        FROM pg_policy AS p JOIN rels AS r ON r.oid = p.polrelid
+$fn$;
 
 CREATE TEMPORARY TABLE kypost_fixed_inventory (
     nsp TEXT NOT NULL, rel TEXT NOT NULL, class TEXT NOT NULL, pred TEXT,
