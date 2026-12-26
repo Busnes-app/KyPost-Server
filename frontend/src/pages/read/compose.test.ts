@@ -144,6 +144,11 @@ describe("buildForwardBody and the user's own addresses", () => {
     expect(out.toLowerCase()).not.toContain("bob");
     expect(header({ sentTo: "quiet.otter.4821@example.com" }, hide)).not.toContain("To:</strong>");
   });
+  it("leaves out an address the receipt names with a tag, whatever tag the header has", () => {
+    const out = header({ sentTo: "red.fox.1177@example.com, red.fox.1177+b@example.com, ann@example.net" }, ["red.fox.1177+shop@example.com"]);
+    expect(out).toContain("<strong>To:</strong> ann@example.net</p>");
+    expect(out).not.toContain("red.fox");
+  });
   it("leaves out From when the user wrote the message", () => {
     expect(header({ sender: "Bob <bob@example.com>" }, hide)).not.toContain("From:</strong>");
   });
