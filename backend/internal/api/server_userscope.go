@@ -819,23 +819,19 @@ func (s *Server) invalidateUserMail(userID string) {
 // lookupUserBySubscriber maps a per-user subscriber ID back to its owning
 // user, for the unauthenticated native-register endpoint. The in-memory
 // index is lazily rebuilt on a miss so a subscriber ID minted after server
-// start is still found without a restart.
-func (s *Server) lookupUserBySubscriber(ctx context.Context, subscriberID string) (string, bool) {
+// start is still found without a restart. An error is "unknown", never "nobody's".
+func (s *Server) lookupUserBySubscriber(ctx context.Context, subscriberID string) (string, bool, error) {
 	subscriberID = strings.TrimSpace(subscriberID)
 	if subscriberID == "" {
-		return "", false
+		return "", false, nil
 	}
-	userID, ok, shared, err := lookupUserByRouteShared(ctx, state.RouteSubscriber, subscriberID)
-	if err != nil && ctx.Err() == nil {
-		s.logger.Error("subscriber lookup failed", "error", err.Error())
-	}
-	if shared || err != nil {
-		return userID, ok
+	if userID, ok, shared, err := lookupUserByRouteShared(ctx, state.RouteSubscriber, subscriberID); shared || err != nil {
+		return userID, ok, err
 	}
 	s.userMu.Lock()
 	if userID, ok := s.subIndex[subscriberID]; ok {
 		s.userMu.Unlock()
-		return userID, true
+		return userID, true, nil
 	}
 	s.userMu.Unlock()
 
@@ -843,8 +839,8 @@ func (s *Server) lookupUserBySubscriber(ctx context.Context, subscriberID string
 
 	s.userMu.Lock()
 	defer s.userMu.Unlock()
-	userID, ok = s.subIndex[subscriberID]
-	return userID, ok
+	userID, ok := s.subIndex[subscriberID]
+	return userID, ok, nil
 }
 
 // knownUserIDs lists every account with a per-user state directory. The

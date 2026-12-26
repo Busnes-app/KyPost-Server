@@ -3,11 +3,16 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -147,5 +152,33 @@ func TestAuthSnapshotSharedReadsOnlyTheSessionsScope(t *testing.T) {
 	}
 	if snap, used, err := s.readAuthSnapshotPG(ctx, nil, "unknown", true, false); err != nil || !used || snap.sessionFound {
 		t.Fatalf("an unknown token: used %t, found %t, %v", used, snap.sessionFound, err)
+	}
+
+	// A subscriber nobody has is refused; one that could not be looked up is asked to come back.
+	if s.logger, err = logging.NewWithOutput(io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	s.pairingSecret = "pairing-secret-for-this-test"
+	register := func() int {
+		token, _, err := s.mintTestPairing("", "subscriber-nobody", true, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		s.handleNotificationNativeRegister(rec, httptest.NewRequest(http.MethodPost, "/api/notifications/native/register",
+			strings.NewReader(`{"subscriberId":"subscriber-nobody","pairingToken":"`+token+`","deviceToken":"device-token","platform":"android"}`)))
+		return rec.Code
+	}
+	if user, ok, err := s.lookupUserBySubscriber(ctx, "subscriber-u1"); user != "u1" || !ok || err != nil {
+		t.Fatalf("subscriber of u1: %q, %t, %v", user, ok, err)
+	}
+	if code := register(); code != http.StatusUnauthorized {
+		t.Fatalf("an unknown subscriber: status %d, want 401", code)
+	}
+	if _, err := e.Super.Exec(ctx, `ALTER FUNCTION kypost_user_state.sys_lookup_routing_owner RENAME TO gone`); err != nil {
+		t.Fatal(err)
+	}
+	if code := register(); code != http.StatusServiceUnavailable {
+		t.Fatalf("a failed lookup: status %d, want 503", code)
 	}
 }
