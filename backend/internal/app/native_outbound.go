@@ -242,6 +242,7 @@ func finishOutbox(ctx context.Context, d runDeps, sender sso.NativeOutbound, lif
 		dirs[m.ID] = filepath.Join(m.Dir, "mailbox")
 		paths = append(paths, dirs[m.ID])
 	}
+	// A mailbox without a hint, as every SQLite file, is looked at.
 	hints, _ := mailbox.HasPendingOutboundMany(ctx, paths)
 	for _, id := range outboxMailboxes(all, mailboxes) {
 		if ctx.Err() != nil {
