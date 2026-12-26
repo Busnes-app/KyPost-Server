@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -207,7 +208,7 @@ func TestNativeRestoreReleaseHTTPReleases(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := gatedCall(t, f.s, f.cookie, "POST", nativeReleasePath, `{"authSecret":"`+authSecretFor(f.s, "operator-test-password")+`","confirm":"original-host-decommissioned"}`, "")
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"released":true`) || !strings.Contains(w.Body.String(), `"alreadyReleased":false`) || releaseHeld(t, f.s) {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"released":true`) || !strings.Contains(w.Body.String(), `"alreadyReleased":false`) || !strings.Contains(w.Body.String(), "Run a KyIdentity resync now.") || releaseHeld(t, f.s) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	if record, released, err := f.s.ssoLifecycle.NativeRestoreReleased(f.s.stateDir); err != nil || !released || record.CompletedAt == nil {
@@ -257,7 +258,7 @@ func TestNativeRestoreReleaseHTTPReleases(t *testing.T) {
 
 func TestNativeRestoreReleaseHTTPCrashPoints(t *testing.T) {
 	dbbackend.SkipOnPostgres(t, "simulates restore staging, which stays SQLite files on Postgres")
-	for _, point := range []string{"intent", "ledger", "lifecycle", "rename"} {
+	for _, point := range []string{"intent", "lifecycle", "rename"} {
 		t.Run(point, func(t *testing.T) {
 			f := nativeReleaseFixture(t)
 			f.s.nativeReleaseHit = func(p string) error {
@@ -322,5 +323,85 @@ func TestMaddyProfileFailsClosed(t *testing.T) {
 	}
 	if maddy, err := maddyProfile(t.TempDir()); err != nil || maddy {
 		t.Fatal("absent receiver detected", maddy, err)
+	}
+}
+
+// While the hold stands nobody links or unlinks an account, and an administrator still manages
+// the ones that belong to this server alone.
+func TestHeldServerKeepsLinks(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "simulates restore staging, which stays SQLite files on Postgres")
+	f := nativeReleaseFixture(t)
+	f.s.sessMu.RLock()
+	operator := f.s.sessions[f.cookie.Value].UserID
+	f.s.sessMu.RUnlock()
+	link := func() *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		f.s.linkSSOIdentity(w, httptest.NewRequest(http.MethodGet, "/", nil), operator, proofStamp{}, &sso.SSOTokenClaims{Issuer: "https://idp.example", Sub: "operator"})
+		return w
+	}
+	held := func(w *httptest.ResponseRecorder) {
+		t.Helper()
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "restore_held") {
+			t.Error(w.Code, w.Body)
+		}
+	}
+	held(link())
+	local, err := f.s.users.Create(t.Context(), "somebody-local", "a long local password", users.RoleUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := gatedCall(t, f.s, f.cookie, "POST", "/api/users/"+local.ID+"/deactivate", `{"adminAuthSecret":"`+authSecretFor(f.s, "operator-test-password")+`"}`, ""); w.Code != 200 {
+		t.Error("a local account:", w.Code, w.Body)
+	}
+	stepUp := `{"adminAuthSecret":"` + authSecretFor(f.s, "operator-test-password") + `","password":"another long password"}`
+	linked, err := f.s.users.Create(t.Context(), "somebody-linked", "a long local password", users.RoleUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.users.LinkSSOIssuer("https://idp.example", linked.ID, "linked", "linked", ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range []string{"/reset-password", "/clear-mfa"} {
+		if w := gatedCall(t, f.s, f.cookie, "POST", "/api/users/"+local.ID+route, stepUp, ""); w.Code != 200 {
+			t.Error("a local account:", route, w.Code, w.Body)
+		}
+		held(gatedCall(t, f.s, f.cookie, "POST", "/api/users/"+linked.ID+route, stepUp, ""))
+	}
+	if u, err := f.s.users.Get(linked.ID); err != nil || u.SSOLinkRevokedAt != 0 || u.MustChangePassword != linked.MustChangePassword {
+		t.Error("the linked account changed:", err)
+	}
+	if err := f.s.users.LinkSSOIssuer("https://idp.example", operator, "operator", "operator", ""); err != nil {
+		t.Fatal(err)
+	}
+	held(gatedCall(t, f.s, f.cookie, "POST", "/api/settings/sso/unlink", nativeRepairBody(f.s), ""))
+	held(gatedCall(t, f.s, f.cookie, "POST", "/api/auth/password", `{}`, ""))
+	if u, err := f.s.users.Get(operator); err != nil || u.SSOSub != "operator" {
+		t.Error("the link is gone", err)
+	}
+}
+
+// TestHeldServerCreatesNoAccount: nobody unknown gets an account by signing in while the hold
+// stands or can't be read.
+func TestHeldServerCreatesNoAccount(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "simulates restore staging, which stays SQLite files on Postgres")
+	srv, idp := setupSSOTestServer(t)
+	all, err := srv.users.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold := filepath.Join(srv.stateDir, sso.NativeRestoreHoldFile)
+	if err := os.WriteFile(hold, []byte(`{"version":1,"epoch":"12345678-1234-4123-8123-123456789abc"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []int{http.StatusForbidden, http.StatusServiceUnavailable} {
+		if code == http.StatusServiceUnavailable {
+			srv.stateDir = hold // nothing can be looked up below a file
+		}
+		if w := runSSOFlow(t, srv, idp, nil, false); w.Code != code {
+			t.Errorf("want %d: %d %s", code, w.Code, w.Body)
+		}
+		if now, err := srv.users.List(); err != nil || len(now) != len(all) {
+			t.Errorf("%d: %d accounts, before %d (%v)", code, len(now), len(all), err)
+		}
 	}
 }

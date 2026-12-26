@@ -30,8 +30,10 @@ vi.mock("./api/client", () => ({
   mailboxHeaders: () => ({})
 }));
 
-const { wipeForSignOut, forgetHostedKeyring } = vi.hoisted(() => ({ wipeForSignOut: vi.fn(async () => {}), forgetHostedKeyring: vi.fn(async () => {}) }));
-vi.mock("./lib/hostedKeyring", async (original) => ({ ...(await original<object>()), wipeForSignOut, forgetHostedKeyring }));
+const { wipeForSignOut, forgetHostedKeyring, bringUpHostedKeyring, bringUpExportKey } = vi.hoisted(() => ({
+  wipeForSignOut: vi.fn(async () => {}), forgetHostedKeyring: vi.fn(async () => {}), bringUpHostedKeyring: vi.fn(async () => {}), bringUpExportKey: vi.fn(async () => true),
+}));
+vi.mock("./lib/hostedKeyring", async (original) => ({ ...(await original<object>()), wipeForSignOut, forgetHostedKeyring, bringUpHostedKeyring, bringUpExportKey }));
 const { clearDraftSnapshot } = vi.hoisted(() => ({ clearDraftSnapshot: vi.fn() }));
 vi.mock("./app/draftAutosave", async (original) => ({ ...(await original<object>()), clearDraftSnapshot }));
 
@@ -39,6 +41,7 @@ import { App } from "./App";
 
 afterEach(() => {
   cleanup();
+  bound.length = 0;
   getJSON.mockReset();
   postJSON.mockReset();
   postJSON.mockImplementation(async () => ({}));
@@ -49,9 +52,13 @@ afterEach(() => {
 });
 
 describe("App for an export-only session", () => {
-  it("shows only the export, and requests only what the server admits", async () => {
+  // Someone who never set up encryption can't do it here, and their mail is stored as it came: no setup, no key asked for.
+  it.each([
+    ["with", undefined],
+    ["without", { required: true, offered: false, hasKey: false, hasRecovery: false, incomingEnabled: false, keyPolicy: "required", incomingPolicy: "required" }],
+  ])("shows only the export to a person %s encryption, and requests only what the server admits", async (_, encryptionSetup) => {
     getJSON.mockImplementation(async (url: string) => {
-      if (url === "/api/auth/me") return { authenticated: true, userId: "u1", role: "user", ssoSession: true, exportOnly: true, sessionMark: "0f".repeat(16) };
+      if (url === "/api/auth/me") return { authenticated: true, userId: "u1", role: "user", ssoSession: true, exportOnly: true, sessionMark: "0f".repeat(16), encryptionSetup };
       if (url === "/api/mailboxes") return { mailboxes: [{ id: "u1", addresses: [{ address: "alice@example.test" }] }] };
       if (url === "/api/export/folders") return { folders: ["INBOX"] };
       throw new Error("unexpected request " + url);
@@ -61,16 +68,35 @@ describe("App for an export-only session", () => {
         <App />
       </MemoryRouter>
     );
-    expect(await screen.findByText("This account is being deleted")).toBeTruthy();
+    expect(await screen.findByText("Download your data")).toBeTruthy();
     expect(await screen.findByRole("button", { name: "Export mail" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Sign out" })).toBeTruthy();
     expect(screen.queryByRole("navigation")).toBeNull();
+    expect(screen.queryByText(/set up|unlock/i)).toBeNull();
     // The form renders before the mailbox-dependent folders effect settles.
     expect(await screen.findByRole("option", { name: "INBOX" })).toBeTruthy();
     const asked = new Set(getJSON.mock.calls.map(([u]) => u as string));
     expect([...asked].sort()).toEqual(["/api/auth/me", "/api/export/folders", "/api/mailboxes"]);
     // Its requests name its account, so its sign-out cannot end another's session.
     expect(bound).toEqual(["u1"]);
+  });
+
+  it("offers the contacts to a member, whose key it opens and never sets up", async () => {
+    const keyring = { issuer: "https://id.example.test", orgId: "o1", userId: "s1", clientId: "mail" };
+    getJSON.mockImplementation(async (url: string) => {
+      if (url === "/api/auth/me") return { authenticated: true, userId: "u1", role: "user", ssoSession: true, exportOnly: true, sessionMark: "0f".repeat(16), keyring };
+      if (url === "/api/mailboxes") return { mailboxes: [] };
+      throw new Error("unexpected request " + url);
+    });
+    render(
+      <MemoryRouter initialEntries={["/settings/account?tab=export"]}>
+        <App />
+      </MemoryRouter>
+    );
+    expect(await screen.findByRole("button", { name: "Download contacts (vCard)" })).toBeTruthy();
+    await waitFor(() => expect(bringUpExportKey).toHaveBeenCalledWith(keyring));
+    expect(bringUpHostedKeyring).not.toHaveBeenCalled();
+    expect(postJSON).not.toHaveBeenCalled();
   });
 
   it("forgets the hosted key, wipes a held sign-in seed and clears the draft snapshot on sign-out", async () => {

@@ -12,6 +12,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -60,8 +61,12 @@ var contentTypeExt = map[string]string{
 // elsewhere (see withMailAuth on its route registration).
 func (s *Server) handleContactPhoto(w http.ResponseWriter, r *http.Request) {
 	store, err := s.contactsFor(r)
+	if errors.Is(err, fs.ErrNotExist) { // exportOnlyFinds
+		http.Error(w, "contact not found", http.StatusNotFound)
+		return
+	}
 	if err != nil {
-		http.Error(w, "failed to open contacts store", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "failed to open contacts store", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	ac, ok := authFromContext(r)
@@ -72,7 +77,7 @@ func (s *Server) handleContactPhoto(w http.ResponseWriter, r *http.Request) {
 	uid := strings.TrimSpace(r.PathValue("id"))
 	c, found, err := store.Get(uid)
 	if err != nil {
-		http.Error(w, "failed to read contacts", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "failed to read contacts", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	if !found || c.Deleted {
@@ -90,7 +95,7 @@ func (s *Server) handleContactPhoto(w http.ResponseWriter, r *http.Request) {
 		// ordinary write so no contact update can change it, and this handler
 		// is one of the two legitimate writers.
 		if _, _, err := store.SetPhotoRef(c.UID, ""); err != nil {
-			http.Error(w, "failed to update contact", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "failed to update contact", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -126,7 +131,7 @@ func (s *Server) handleContactPhotoUpload(w http.ResponseWriter, r *http.Request
 
 	updated, ok, err := store.SetPhotoRef(c.UID, ref)
 	if err != nil {
-		http.Error(w, "failed to update contact", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "failed to update contact", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	if !ok {
@@ -335,13 +340,13 @@ func (s *Server) handleContactPhotoGet(w http.ResponseWriter, r *http.Request, u
 			if errors.Is(err, os.ErrNotExist) {
 				http.Error(w, "no photo", http.StatusNotFound)
 			} else {
-				http.Error(w, "failed to read photo", documentStatus(err, http.StatusInternalServerError))
+				http.Error(w, "failed to read photo", documentStatus(w, err, http.StatusInternalServerError))
 			}
 			return
 		}
 		rev, _, err := doc.Version()
 		if err != nil {
-			http.Error(w, "failed to read photo", documentStatus(err, http.StatusInternalServerError))
+			http.Error(w, "failed to read photo", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		if !s.multiTenant() {
@@ -356,7 +361,7 @@ func (s *Server) handleContactPhotoGet(w http.ResponseWriter, r *http.Request, u
 			http.Error(w, "no photo", http.StatusNotFound)
 			return
 		}
-		http.Error(w, "failed to read photo", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "failed to read photo", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	// The URL is not content-addressed — only the on-disk filename is — so a

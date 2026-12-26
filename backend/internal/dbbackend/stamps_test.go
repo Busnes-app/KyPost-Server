@@ -72,7 +72,7 @@ CREATE OR REPLACE TRIGGER items_stamp AFTER INSERT OR UPDATE OR DELETE ON items 
 	}
 
 	// Removing store B drops it from both StoreStamp and StoreStamps.
-	if err := Remove(filepath.Join(rootDir, "users", "b")); err != nil {
+	if err := Remove(t.Context(), filepath.Join(rootDir, "users", "b")); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := StoreStamp(ctx, pathB, "mailbox"); !errors.Is(err, ErrNotFound) {

@@ -19,7 +19,7 @@ func pickupMuxWithOpen(srv *Server) *http.ServeMux {
 
 func seedServerSealedPickup(t *testing.T, srv *Server, subject, body, mode string) (id, token string) {
 	t.Helper()
-	id, err := srv.pickupStore.Create("user-1", "recipient@example.com", subject, body, mode, time.Hour)
+	id, err := srv.pickupStore.Create(srv.mustBootstrapUserID(t), "recipient@example.com", subject, body, mode, time.Hour)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}

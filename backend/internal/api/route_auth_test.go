@@ -128,6 +128,8 @@ var markerRequiresCall = map[string][]string{
 	// URL for pickup/QR, in the body for native device registration (mints the
 	// device) and native sign-on (mints a pairing token, precedes any session).
 	"withTokenAuth": {"validatePairingToken", "consumeQRToken", "decodeAndVerifyPairingToken", "verifyNativeSignOnToken", "verifySyncEvent",
+		// A KyPulse confirmation link: it calls decodeAndVerifyPairingToken.
+		"kypulseLink",
 		// The SES feedback endpoint: the SNS message signature (sesfeedback.Verifier).
 		"VerifySNS", "verifyForwardReporter", "ProcessDirectFeedback"},
 	// Inspects the session itself and answers differently when anonymous.
@@ -160,14 +162,17 @@ var publicRoutes = map[string]string{
 	"POST /api/auth/oidc/backchannel-logout": "receives a signed logout token from the identity provider; the token is the credential",
 	"GET /auth/sso/login":                    "alias for OIDC authorization flow initialization",
 	"GET /api/auth/oidc/callback":            "redeems OIDC authorization code for a session",
-	"POST /api/auth/native/oidc/start":       "starts hosted native Android OIDC + keyring_pk authorization flow before any credential exists; per-prefix rate limited and quota-bounded",
-	"POST /api/auth/native/oidc/exchange":    "exchanges hosted native Android OIDC authorization code + PKCE verifier for a paired device credential and narrow setup token",
+	"POST /api/auth/native/oidc/start":       "starts hosted native Android or iPhone OIDC + keyring_pk authorization flow before any credential exists; per-prefix rate limited and quota-bounded",
+	"POST /api/auth/native/oidc/exchange":    "exchanges hosted native Android or iPhone OIDC authorization code + PKCE verifier for a paired device credential and narrow setup token",
 	"GET /auth/android/callback":             "fail-closed hosted fallback page when Android App Link verification did not intercept the redirect; clears #kh= and sets no session",
+	"GET /auth/ios/callback":                 "the same fallback page for iPhones, when iOS did not hand the callback to the app",
 	"GET /.well-known/assetlinks.json":       "publishes operator-configured Android Digital Asset Links JSON for App Link verification in hosted multi-tenant mode; 404 otherwise",
 	"GET /auth/sso/callback":                 "alias for OIDC authorization code callback",
 	"POST /api/calendar/itip/send":           "receives signed send requests from the paired KyCalendar; the syncauth signature is the credential",
 	"POST /api/calendar/enrolled":            "receives signed enrollment notices from the paired KyCalendar; the syncauth signature is the credential",
 	"POST /api/calendar/itip/sealed":         "receives signed sealed-send requests from the paired KyCalendar; the syncauth signature is the credential",
+	"POST /api/calendar/recipients":          "receives signed questions about guests from the paired KyCalendar; the syncauth signature is the credential",
+	"POST /api/calendar/itip/states":         "receives signed questions about calendar mail from the paired KyCalendar; the syncauth signature is the credential",
 	"POST /api/calendar/booking/sealed":      "receives signed booking-mail requests from the paired KyCalendar; the syncauth signature is the credential",
 	"POST /api/calendar/tasks/state":         "receives signed flagged-mail task state from the paired KyCalendar; the syncauth signature is the credential",
 	"POST /api/suite/kypulse/alert":          "receives signed alert requests from the paired KyPulse; the syncauth signature is the credential",
@@ -256,6 +261,7 @@ var authPrimitives = map[string][]string{
 	"deviceAuthFromRequest":       {"withDeviceAuth"},
 	"validatePairingToken":        {"withTokenAuth"},
 	"decodeAndVerifyPairingToken": {"withTokenAuth"},
+	"kypulseLink":                 {"withTokenAuth"},
 	"consumeQRToken":              {"withTokenAuth"},
 	"verifyNativeSignOnToken":     {"withTokenAuth"},
 }

@@ -113,3 +113,14 @@ func TestMemberSendQuota(t *testing.T) {
 		})
 	}
 }
+
+func TestExternalCellReserve(t *testing.T) {
+	t.Setenv("KYPOST_CALENDAR_SENDING_KEYS_FILE", "")
+	if n := ExternalCellReserve(500); n != 0 {
+		t.Fatal(n)
+	}
+	t.Setenv("KYPOST_CALENDAR_SENDING_KEYS_FILE", "/run/keys")
+	if a, b := ExternalCellReserve(500), ExternalCellReserve(5); a != 50 || b != 0 {
+		t.Fatal(a, b)
+	}
+}

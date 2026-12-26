@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -75,18 +76,18 @@ func TestForeignDeviceIDIsAConflict(t *testing.T) {
 	}
 
 	// Test 1: attacker trying to reserve victim's device should fail (conflict).
-	if _, ok := srv.reserveDeviceID(attacker.ID, victimDeviceID); ok {
+	if _, err := srv.reserveDeviceID(t.Context(), attacker.ID, victimDeviceID); err == nil {
 		t.Fatal("attacker should fail to reserve a device id owned by the victim")
 	}
 	// Test 2: victim re-registering their own device should succeed (no conflict).
-	victimRes, ok := srv.reserveDeviceID(victimID, victimDeviceID)
-	if !ok {
+	victimRes, err := srv.reserveDeviceID(t.Context(), victimID, victimDeviceID)
+	if err != nil {
 		t.Fatal("the victim should succeed to reserve their own device id")
 	}
 	victimRes.Release()
 	// Test 3: attacker trying to reserve an unused device should succeed.
-	attackerRes, ok := srv.reserveDeviceID(attacker.ID, "brand-new-device-id")
-	if !ok {
+	attackerRes, err := srv.reserveDeviceID(t.Context(), attacker.ID, "brand-new-device-id")
+	if err != nil {
 		t.Fatal("an unused device id should be reserved successfully")
 	}
 	attackerRes.Release()
@@ -100,6 +101,7 @@ func TestForeignDeviceIDIsAConflict(t *testing.T) {
 // succeeds and only then finds no device. One transient SQLite error during
 // re-pairing used to brick that phone until the process restarted.
 func TestFailedRegistrationReleasesItsDeviceIDReservation(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "the in-memory device index")
 	srv := newTestServer(t)
 	all, err := srv.users.List()
 	if err != nil || len(all) == 0 {
@@ -107,8 +109,8 @@ func TestFailedRegistrationReleasesItsDeviceIDReservation(t *testing.T) {
 	}
 	ownerID := all[0].ID
 
-	res, ok := srv.reserveDeviceID(ownerID, "device-that-never-persists")
-	if !ok {
+	res, err := srv.reserveDeviceID(t.Context(), ownerID, "device-that-never-persists")
+	if err != nil {
 		t.Fatal("reserve should succeed for an unused id")
 	}
 	res.Release() // the handler's deferred release, on a path that never committed
@@ -125,13 +127,14 @@ func TestFailedRegistrationReleasesItsDeviceIDReservation(t *testing.T) {
 	}
 
 	// And the id is registerable again, by anyone.
-	if _, ok := srv.reserveDeviceID(ownerID, "device-that-never-persists"); !ok {
+	if _, err := srv.reserveDeviceID(t.Context(), ownerID, "device-that-never-persists"); err != nil {
 		t.Fatal("the id should be reservable again after a released reservation")
 	}
 }
 
 // Commit must win over the handler's deferred Release, which runs after it.
 func TestCommitSurvivesTheDeferredRelease(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "the in-memory device index")
 	srv := newTestServer(t)
 	all, err := srv.users.List()
 	if err != nil || len(all) == 0 {
@@ -139,8 +142,8 @@ func TestCommitSurvivesTheDeferredRelease(t *testing.T) {
 	}
 	ownerID := all[0].ID
 
-	res, ok := srv.reserveDeviceID(ownerID, "committed-device")
-	if !ok {
+	res, err := srv.reserveDeviceID(t.Context(), ownerID, "committed-device")
+	if err != nil {
 		t.Fatal("reserve should succeed")
 	}
 	res.Commit("committed-device")
@@ -157,6 +160,7 @@ func TestCommitSurvivesTheDeferredRelease(t *testing.T) {
 // A merged registration (upsert folded it into an existing row) must release the
 // id the request asked for while indexing the one it actually landed under.
 func TestCommitReleasesTheRequestedIDWhenTheUpsertMerged(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "the in-memory device index")
 	srv := newTestServer(t)
 	all, err := srv.users.List()
 	if err != nil || len(all) == 0 {
@@ -164,8 +168,8 @@ func TestCommitReleasesTheRequestedIDWhenTheUpsertMerged(t *testing.T) {
 	}
 	ownerID := all[0].ID
 
-	res, ok := srv.reserveDeviceID(ownerID, "requested-id")
-	if !ok {
+	res, err := srv.reserveDeviceID(t.Context(), ownerID, "requested-id")
+	if err != nil {
 		t.Fatal("reserve should succeed")
 	}
 	res.Commit("actual-id-from-the-merge")
@@ -187,6 +191,7 @@ func TestCommitReleasesTheRequestedIDWhenTheUpsertMerged(t *testing.T) {
 // there is not inert: it makes an id unregisterable and turns every attempt
 // against it into a lockout strike.
 func TestSweepDeviceIndexDropsResidueButKeepsLiveAndInFlight(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "the in-memory device index")
 	srv := newTestServer(t)
 	all, err := srv.users.List()
 	if err != nil || len(all) == 0 {
@@ -203,8 +208,8 @@ func TestSweepDeviceIndexDropsResidueButKeepsLiveAndInFlight(t *testing.T) {
 
 	// In flight: reserved, not yet persisted. The sweep decides by looking at
 	// disk, so without the exemption this is exactly what it would delete.
-	inFlight, ok := srv.reserveDeviceID(ownerID, "in-flight-device")
-	if !ok {
+	inFlight, err := srv.reserveDeviceID(t.Context(), ownerID, "in-flight-device")
+	if err != nil {
 		t.Fatal("reserve should succeed")
 	}
 	defer inFlight.Release()

@@ -2,6 +2,7 @@ package sso
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"time"
 
@@ -151,8 +152,11 @@ func (s *LifecycleStore) validateAdmissionSnapshot(ctx context.Context, stateRoo
 	// storeAuthority.backend already checked the native format before viewSubject;
 	// read the current domain set without decoding the same ledger header again.
 	domains, err := NewNativeDomainStore(filepath.Dir(s.path)).readSet()
+	if err != nil {
+		return NativeAssignment{}, fmt.Errorf("%w: %w", ErrNativeUnavailable, err)
+	}
 	domain := AddressDomain(a.Address)
-	if _, configured := domains.Domains[domain]; err != nil || domains.Issuer != issuer || !configured {
+	if _, configured := domains.Domains[domain]; domains.Issuer != issuer || !configured {
 		return NativeAssignment{}, ErrNativeProvisioning
 	}
 	address, err := nativePrimary(*snap.dir.Resource, domain, u.OrgID != "")
@@ -163,7 +167,7 @@ func (s *LifecycleStore) validateAdmissionSnapshot(ctx context.Context, stateRoo
 		return a, ctx.Err()
 	}
 	m, record, ok := snap.extra, snap.extraRec, snap.extraOK
-	if !ok || record.State != "active" || m.Owner.Issuer != issuer || m.Owner.Subject != u.SSOSub || m.Source == "" || m.StateRoot != a.StateRoot {
+	if !ok || record.State != "active" || m.Owner.Issuer != issuer || m.UserID() != u.ID || m.Source == "" || m.StateRoot != a.StateRoot {
 		return NativeAssignment{}, ErrNativeMailboxUnknown
 	}
 	source, err := held.ValidatePreparedMailbox(filepath.Join(m.StateRoot, nativeMailboxesDir), m.Owner, m.Address, m.Limits)
@@ -179,7 +183,8 @@ func (s *LifecycleStore) validateAdmissionSnapshot(ctx context.Context, stateRoo
 // WithNativeMailAccess holds coherent directory and user authority through a
 // local receive/import commit. The action must not re-enter either authority
 // store or perform network I/O. Partial mailbox commits recover via receipts.
-// mailboxIDs name primary or extra mailboxes; each owner is admitted.
+// mailboxIDs name primary or extra mailboxes; each owner is admitted, or a mailbox that is
+// kept for its members without them (admitForMembers).
 func (s *LifecycleStore) WithNativeMailAccess(ctx context.Context, stateRoot, issuer string, accounts *users.Store, mailboxIDs []string, action func(context.Context, map[string]NativeAssignment) error) error {
 	return s.withNativeMailAccess(ctx, s.LockDirectoryContext, stateRoot, issuer, accounts, mailboxIDs, action)
 }
@@ -241,7 +246,7 @@ func (s *LifecycleStore) withNativeMailAccessHeld(ctx context.Context, stateRoot
 				if !ok || !found {
 					return ErrNativeProvisioning
 				}
-				a, err := s.admitNativeMailbox(ctx, r, stateRoot, issuer, u, id, nil)
+				a, err := s.admitForMembers(ctx, r, stateRoot, issuer, u, id)
 				if err != nil {
 					return err
 				}
@@ -268,4 +273,33 @@ func (s *LifecycleStore) admitNativeMailbox(ctx context.Context, r authorityRead
 		return NativeAssignment{}, err
 	}
 	return s.validateAdmissionSnapshot(ctx, stateRoot, issuer, u, mailboxID, held, snap)
+}
+
+// admitForMembers is admitNativeMailbox for what a shared mailbox does for its members, who
+// read it and get its mail: one that is kept for them (Kept) is admitted without its owner's
+// access. Never use it for what the owner does, which includes sending from the mailbox.
+func (s *LifecycleStore) admitForMembers(ctx context.Context, r authorityReader, stateRoot, issuer string, u users.User, mailboxID string) (NativeAssignment, error) {
+	m, record, ok, err := r.Mailbox(mailboxID)
+	if err != nil || !ok || record.Kept == "" {
+		return s.admitNativeMailbox(ctx, r, stateRoot, issuer, u, mailboxID, nil)
+	}
+	root, err := nativeUserRoot(stateRoot, u)
+	if err != nil {
+		return NativeAssignment{}, err
+	}
+	if issuer == "" || record.State != "active" || m.Owner.Issuer != issuer || m.UserID() != u.ID || m.Source == "" || m.StateRoot != root {
+		return NativeAssignment{}, ErrNativeMailboxUnknown
+	}
+	if err := RequireNativeRestoreReleased(stateRoot); err != nil {
+		return NativeAssignment{}, err
+	}
+	var held *mailbox.Prepared
+	source, err := held.ValidatePreparedMailbox(filepath.Join(m.StateRoot, nativeMailboxesDir), m.Owner, m.Address, m.Limits)
+	if err != nil {
+		return NativeAssignment{}, err
+	}
+	if source != m.Source {
+		return NativeAssignment{}, ErrNativeProvisioning
+	}
+	return m, ctx.Err()
 }

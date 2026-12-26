@@ -19,6 +19,8 @@ type SessionIdentity struct {
 	Subject   string
 	SessionID string
 	IssuedAt  time.Time
+	// ExportOnly is the session's own mark (api.Session.ExportOnly), set for Covers.
+	ExportOnly bool `json:"-"`
 }
 
 // LogoutEvent is one accepted back-channel logout, kept as a durable replay
@@ -33,6 +35,8 @@ type LogoutEvent struct {
 	RetainUntil int64  `json:"retainUntil"`
 	// SignInAgain keeps LogoutSignInAgain: what it covers has expired, not been revoked.
 	SignInAgain bool `json:"signInAgain,omitempty"`
+	// ExportOnly ends export-only sign-ins issued by then and nothing else (LogoutOrgNotActive).
+	ExportOnly bool `json:"exportOnly,omitempty"`
 }
 
 // Covers reports whether this logout ends the session with identity id.
@@ -44,6 +48,10 @@ type LogoutEvent struct {
 // never widened into a subject-wide logout.
 func (e LogoutEvent) Covers(id SessionIdentity) bool {
 	if id.Issuer != e.Issuer || id.ClientID != e.ClientID {
+		return false
+	}
+	// A sign-in for the export made after the stop is good, also under the same session id.
+	if e.ExportOnly && (!id.ExportOnly || id.IssuedAt.After(time.Unix(e.IssuedAt, 0))) {
 		return false
 	}
 	if e.SessionID != "" {
@@ -72,9 +80,15 @@ type LifecycleStore struct {
 	// Tombstoned is set in multi-tenant mode only: it reports whether an address is one a
 	// purge tombstoned (K10), which every allocation refuses before reading the ledger.
 	Tombstoned func(address string) (bool, error)
-	// Purged reports whether a finished purge removed a mailbox, which restore
-	// qualification then no longer requires. api sets it; a single install answers false.
-	Purged func(mailbox string) (bool, error)
+	// Purged is the mailboxes that finished purges removed, which restore qualification
+	// then no longer requires. api sets it; a single install has none.
+	Purged func() (map[string]bool, error)
+	// OrgOnHold, set in multi mode, reports an organisation that is suspended or being
+	// deleted: no new account is created for it.
+	OrgOnHold func(ctx context.Context, org string) (bool, error)
+	// Shared passes a shared mailbox on when its owner's access ends (mailbox_handover.go).
+	// api sets it in multi-tenant mode.
+	Shared SharedMailboxes
 }
 
 // staged is this store for offline work on stopped storage.
@@ -166,6 +180,21 @@ func (s *LifecycleStore) persistLifecycle(f lifecycleFile) error {
 	return s.authority().Update(context.Background(), func(w authorityWriter) error { return w.PutLifecycle(f) })
 }
 
+// changeLifecycle is one read, change and write of the lifecycle: whatever else changed since the
+// caller looked stays. The caller holds the directory lock.
+func (s *LifecycleStore) changeLifecycle(ctx context.Context, change func(*lifecycleFile) error) error {
+	return s.authority().Update(ctx, func(w authorityWriter) error {
+		f, err := w.Lifecycle()
+		if err == nil {
+			err = change(&f)
+		}
+		if err != nil {
+			return err
+		}
+		return w.PutLifecycle(f)
+	})
+}
+
 func logoutKey(issuer, clientID, jti string) string {
 	return issuer + "\x00" + clientID + "\x00" + jti
 }
@@ -207,6 +236,16 @@ func (s *LifecycleStore) RecordLogoutEvent(ev LogoutEvent, jti string) (bool, er
 		return w.PutLifecycle(f)
 	})
 	return fresh, err
+}
+
+// LogoutRecorded reports whether RecordLogoutEvent recorded a logout under jti.
+func (s *LifecycleStore) LogoutRecorded(issuer, clientID, jti string) (seen bool, err error) {
+	err = s.authority().View(context.Background(), func(r authorityReader) error {
+		logouts, err := r.Logouts()
+		_, seen = logouts[logoutKey(issuer, clientID, jti)]
+		return err
+	})
+	return seen, err
 }
 
 // NewLogoutEvent is the event RecordLogout records for c, which says which sessions it ends.

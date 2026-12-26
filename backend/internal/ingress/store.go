@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/mail"
@@ -17,6 +18,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -116,6 +118,12 @@ type Store struct {
 	schemaBytesVal   atomic.Int64
 	schemaBytesAt    atomic.Int64
 	schemaBytesAdded atomic.Int64
+	// How many invitations the server and each organisation hold (calendar_parts.go), counted at
+	// invitationsAt, an organisation when it is first asked for after that.
+	invitationsMu sync.Mutex
+	invitationsAt time.Time
+	invitations   int64
+	invitationsOf map[string]int64
 }
 
 const schema = `
@@ -240,6 +248,19 @@ func OpenExisting(dir string, limits Limits) (*Store, error) {
 	return openStore(dir, limits, true, pg)
 }
 
+// uninitialised is the error for a schema without limits: os.ErrNotExist when it holds
+// nothing else either, as provisioning or an interrupted initialization leaves it.
+func uninitialised(db *sql.DB) error {
+	var used bool
+	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM deliveries) OR EXISTS(SELECT 1 FROM archived) OR EXISTS(SELECT 1 FROM routes)").Scan(&used); err != nil {
+		return err
+	}
+	if used {
+		return errors.New("receiving storage has no limits; preserve it and reconcile")
+	}
+	return fmt.Errorf("receiving storage holds nothing yet: %w", os.ErrNotExist)
+}
+
 func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 	if limits.MessageBytes <= 0 || limits.MessageBytes > 64<<20 || limits.PayloadBytes < limits.MessageBytes || limits.Records <= 0 || limits.PayloadBytes > math.MaxInt64/4 || int64(limits.Records) > (math.MaxInt64-4*limits.PayloadBytes)/(32<<10) {
 		return nil, errors.New("invalid ingress limits")
@@ -286,6 +307,9 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 	if existing {
 		var persisted Limits
 		err := db.QueryRow("SELECT message_bytes,payload_bytes,records FROM limits WHERE id=1").Scan(&persisted.MessageBytes, &persisted.PayloadBytes, &persisted.Records)
+		if pg && errors.Is(err, sql.ErrNoRows) {
+			err = uninitialised(db)
+		}
 		if err == nil && !persisted.raisableTo(limits) {
 			err = errLimits
 		}
@@ -325,7 +349,7 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 			err = migrateForwardArrivals(db, pg)
 		}
 		if err == nil {
-			err = errors.Join(migrateForwardFallback(db, pg), migrateForwardAttemptRecipient(db, pg), migrateForwardOutcomes(db, pg), migrateForwardRedirects(db, pg), migrateForwardFeedbackOutcome(db, pg))
+			err = errors.Join(migrateForwardFallback(db, pg), migrateForwardAttemptRecipient(db, pg), migrateForwardOutcomes(db, pg), migrateForwardRedirects(db, pg), migrateForwardFeedbackOutcome(db, pg), migrateCalendarParts(db, pg))
 		}
 		if err == nil {
 			err = migrateArchive(context.Background(), db, pg)
@@ -371,7 +395,7 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 		err = migrateForwardArrivals(db, pg)
 	}
 	if err == nil {
-		err = errors.Join(migrateForwardFallback(db, pg), migrateForwardAttemptRecipient(db, pg), migrateForwardOutcomes(db, pg), migrateForwardRedirects(db, pg), migrateForwardFeedbackOutcome(db, pg))
+		err = errors.Join(migrateForwardFallback(db, pg), migrateForwardAttemptRecipient(db, pg), migrateForwardOutcomes(db, pg), migrateForwardRedirects(db, pg), migrateForwardFeedbackOutcome(db, pg), migrateCalendarParts(db, pg))
 	}
 	if err == nil {
 		err = fsutil.SyncDir(dir)

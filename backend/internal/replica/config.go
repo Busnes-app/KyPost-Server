@@ -44,7 +44,7 @@ var Shared = map[string]func(string) string{
 	"SANDBOX_PRIVATE_HOSTS": list, "ALLOW_INSECURE_SMTP": lower, "ALLOW_INSECURE_HTTP": lower,
 	"KYPOST_NATIVE_MAIL": lower, "KYPOST_NATIVE_RECEIVING": lower, "KYPOST_MAILBOX_QUOTA_BYTES": trim,
 	"KYPOST_RECEIVING_RSPAMD": lower, "KYPOST_CLOUDFLARE_RECEIVING_ORIGIN": trim, "KYPOST_NATIVE_RESTORE_RELEASE": lower,
-	"KYPOST_KYCALENDAR_URL": trim, "KYPOST_KYCALENDAR_SECRET_FILE": trim, "KYPOST_KYCALENDAR_ALLOW_PRIVATE": lower, "KYPOST_CALENDAR_SENDING_KEYS_FILE": trim,
+	"KYPOST_KYCALENDAR_URL": trim, "KYPOST_KYCALENDAR_SECRET_FILE": trim, "KYPOST_KYCALENDAR_ALLOW_PRIVATE": lower, "KYPOST_CALENDAR_SENDING_KEYS_FILE": trim, "KYPOST_CALENDAR_HASH_KEY_FILE": trim,
 	"KYPOST_KYDRIVE_URL": trim, "KYPOST_KYDRIVE_SECRET_FILE": trim, "KYPOST_KYDRIVE_ALLOW_PRIVATE": lower,
 	"KYPOST_KYMESSAGE_URL": trim, "KYPOST_KYMESSAGE_SECRET_FILE": trim, "KYPOST_KYMESSAGE_ALLOW_PRIVATE": lower,
 	"PUSH_RELAY_URL": trim, "PUSH_RELAY_KEY": trim, "PUSH_RELAY_KEY_FILE": trim, "KYPOST_FCM_SERVICE_ACCOUNT_FILE": trim,
@@ -67,6 +67,9 @@ var Shared = map[string]func(string) string{
 	// record merges this key automatically (Diff skips names absent from stored and
 	// CheckConfig merges them), so no accept-replica-config step is needed at default 64.
 	"KYPOST_DATABASE_MAX_SCHEMAS_PER_CONN": number("64"),
+	// on rewrites stored mail, and whichever replica is elected does it: compared even when
+	// unset, as off, so one replica can't have it on alone. An older record merges it.
+	"KYPOST_SEAL_STORED_COPIES": storedCopies,
 }
 
 // MultiShared are shared settings only multi mode sets (KY_CELLS, the cells this deployment
@@ -79,7 +82,8 @@ var MultiShared = map[string]func(string) string{"KY_CELLS": list, "KYPOST_ORG_B
 	// install. Joining only when set leaves every existing record unchanged.
 	"KYPOST_SES_SNS_TOPIC_ARN": trim, "KYPOST_SES_CONFIGURATION_SET": trim, "KYPOST_SEND_MESSAGES_PER_HOUR": trim, "KYPOST_SEND_RECIPIENTS_PER_DAY": trim,
 	config.ExternalCellRecipientsPerDay.Key: trim, "KYPOST_DIRECT_REPORTERS": trim, tenancy.FeedbackDKIMSelectorEnv: trim,
-	config.AndroidAssetLinksEnv: trim, config.AppleAppIDEnv: trim,
+	config.InternalEncryptionEnv: trim,
+	config.AndroidAssetLinksEnv:  trim, config.AppleAppIDEnv: trim,
 	// Each replica meters SSO starts in its own memory; its default compares as unset, so
 	// the Compose default leaves every existing record unchanged.
 	"KYPOST_SSO_START_PER_MINUTE": unlessDefault(strconv.Itoa(config.DefaultSSOStartPerMinute))}
@@ -96,11 +100,15 @@ var PerHost = []string{
 	"CLASSIFY_PACE_MS", "EMBED_MODEL_DIR", "EMBED_MIN_CONFIDENCE",
 	"KYPOST_RECEIVING_CONCURRENCY", "KYPOST_RECEIVING_IP_CONCURRENCY", "KYPOST_RECEIVING_RATE_PER_MINUTE",
 	"KYPOST_RECEIVING_IP_RATE_PER_MINUTE", "KYPOST_BACKUP_SCRATCH_DIR", "KYPOST_RESTIC_BINARY",
+	// The receiving process alone has it; a replica refuses to start with it.
+	"KYPOST_CALENDAR_ARRIVAL_KEYS_FILE",
 	// Only where a replica places new bodies: every body resolves through its bodies row, so
 	// replicas that differ store differently but read alike (CONFIGURATION.md asks for one value).
 	"KYPOST_BODY_OBJECT_THRESHOLD",
 	// How many mailboxes one poller works on at once; follows the pool size below.
 	"KYPOST_WAKE_WORKERS",
+	// Only the date a purge writes down. Not compared, so a rolling update can lower it.
+	"KYPOST_S3_VERSION_DAYS",
 	// Process-local database pool tuning (API, daemon, and receiving size pools independently;
 	// KYPOST_DATABASE_MAX_CONN_LIFETIME cannot be disabled — startup enforces 10s..24h).
 	"KYPOST_DATABASE_URL", "KYPOST_RECEIPT_SIGNER_DATABASE_URL", "KYPOST_DATABASE_URL_FILE", "KYPOST_SYSTEM_DATABASE_URL", "KYPOST_SYSTEM_DATABASE_URL_FILE", "KYPOST_SYSTEM_DATABASE_POOL_SIZE", "KYPOST_DATABASE_POOL_SIZE", "KYPOST_DATABASE_MIN_CONNS", "KYPOST_DATABASE_MAX_CONN_LIFETIME", "PGSSLMODE", "BOOTSTRAP_ADMIN_USER", "BOOTSTRAP_ADMIN_PASS",
@@ -136,6 +144,13 @@ var PerHost = []string{
 func trim(v string) string { return strings.TrimSpace(v) }
 
 func lower(v string) string { return strings.ToLower(strings.TrimSpace(v)) }
+
+func storedCopies(v string) string {
+	if v = lower(v); v == "" {
+		return config.StoredCopiesOff
+	}
+	return v
+}
 
 // number compares a numeric setting as its parsed value, unset as its default.
 func number(def string) func(string) string {
@@ -211,6 +226,11 @@ func Fingerprint(totpKeyPath string, getenv func(string) string, keys map[string
 		// therefore never a rolling change either.
 		if name == "SERVER_BASE_URL" && phoneSignIn(getenv) {
 			v += " native_signin"
+		}
+		// The same for the hosted send rule while it is enforced: a replica from before it would
+		// send what the others refuse. Counting alone (report) stays a rolling update.
+		if name == "SERVER_BASE_URL" && getenv("KYPOST_TENANCY") == config.TenancyMulti && trim(getenv(config.InternalEncryptionEnv)) == config.EncryptionEnforce {
+			v += " internal_encryption"
 		}
 		out[name] = sum(name, v)
 	}
@@ -311,7 +331,7 @@ func mismatch(fields []string) error {
 	}
 	hint := ""
 	if slices.Contains(fields, "SERVER_BASE_URL") {
-		hint = " (SERVER_BASE_URL also records whether phone sign-in is on, by " + config.AndroidAssetLinksEnv + " or " + config.AppleAppIDEnv + ")"
+		hint = " (SERVER_BASE_URL also records whether phone sign-in is on, by " + config.AndroidAssetLinksEnv + " or " + config.AppleAppIDEnv + ", and whether " + config.InternalEncryptionEnv + " is " + config.EncryptionEnforce + ")"
 	}
 	return fmt.Errorf("%w: %s%s. Make them equal on every replica, or after a deliberate change stop every replica and run kypost-server accept-replica-config", ErrConfigMismatch, strings.Join(fields, ", "), hint)
 }

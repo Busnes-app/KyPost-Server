@@ -119,13 +119,25 @@ refuses a start without it in most cases, not in all.
    it says it has fenced. A server of this version or a newer one that starts
    meanwhile waits for it to end and sends nothing; an older one does not wait.
 4. Start KyPost with `KYPOST_NATIVE_RESTORE_RELEASE=true`. Native mail is held.
-   Follow [the release](NATIVE_RESTORE_RELEASE.md) as a staff administrator:
-   challenge, evidence, repair, release. It is refused until KyIdentity has
+   Until the release nothing is deleted from storage: organisations deleted and people
+   erased since the backup are only written down, and their data goes right after it. The
+   content of deleted messages stays 15 days more, counted from the restore.
+   Follow [the release of a hosted cell](RESTORE.md#releasing-a-hosted-cell-or-more-than-256-people)
+   as a staff administrator: challenge, resync, parts, repair, release. It is refused until KyIdentity has
    answered since the restore. Afterwards stop KyPost, remove the variable, run
    `kypost-server accept-replica-config` (it is a setting every replica must
    share) and start again.
 5. Go through the report's two lists of removed access, [as described below](#access-that-the-report-lists),
    and re-check what it says it does not cover.
+
+On a PostgreSQL server that other applications share, the command holds nothing of
+theirs up for long: each mailbox and each account's state has a short transaction of
+its own. Only three cover every account at once: the notes of paired phones, local
+passwords and then sign-in tokens. With PostgreSQL on the same machine, the first
+took 0.2 seconds for 25,000 phones, the most it notes. The other two took 2.6 and 1.1
+seconds for 10,000 accounts, each with a password. Allow several times that over a
+network. While one of them is open, PostgreSQL keeps what finished serializable transactions of
+every database on the server read, so don't run it in the others' busiest hour.
 
 Its last step, after every fence and the release's marker, lets KyPost start again
 on this database. A run that ends before that leaves every start refused.
@@ -154,7 +166,8 @@ The report (IDs, counts and public keys; no address, subject or secret):
   [candidates to confirm](#access-that-the-report-lists), not a list to add back.
 - `changesMissingSince`: everything up to this time was restored; changes after it are
   missing or may be. Empty if KyPost never set its mark in this database.
-- `missingBodies`: messages per mailbox whose content the bucket no longer holds.
+- `missingBodies`: messages per mailbox whose content the bucket no longer holds, and
+  `missingBodiesTotal`, their number altogether.
 - `dkim`: the DNS records the restored signing keys need. `receiptKeys`: the
   receipt signing keys and their restored state.
 - `notCovered`: read it every time. Above all, a single message deleted for good
@@ -176,6 +189,15 @@ an entry is added again, nobody has that access. For each one:
   changes shows no `receiving gateway revoke` or `retire` for it since then. KyPost logs
   these commands only in the output of the command itself. If anything is unclear, make a
   new key on the host with `receiving gateway keygen` and add that one.
+- **Confirm the shared mailboxes before the release** (step 4 above;
+  [the calls](RESTORE.md#confirming-the-members-of-a-shared-mailbox)). A mailbox passes to
+  a member when its owner is deleted, and only people on the confirmed list can take it.
+  A mailbox whose owner was only deleted stays with them until the list is saved.
+  While native mail is held, the erasure of an owner waits for that list, and the log
+  names the mailbox: `its members are not confirmed since the restore`. Save the list, or
+  an empty one if nobody else has access. After the release a mailbox without a list
+  counts as one without members and is erased with its owner.
+  The mailboxes that are due to pass on do so at the release.
 - **Anything that nobody confirms stays out.** Note who confirmed what, and when.
 
 `scripts/test-pgbackrest-restore.sh` proves the whole path, from a real pgBackRest
@@ -242,7 +264,8 @@ protection: it stops one of the two, and that can be the live one. If it happene
 2. If the live cell runs, leave it running. If it refuses to start, its mark is only
    behind the copy's. It still has to be fenced: treat it as a restore and run the command.
 3. Look for messages whose content is missing or damaged. For each affected object, bring
-   back the version from before the copy started (the bucket keeps old versions for 35 days).
+   back the version from before the copy started ([how long the bucket
+   keeps old versions](#how-long-the-bucket-keeps-hidden-files)).
 
 A new database whose very first start is interrupted within its first moments is
 refused as well: it has one store and no mark. `fence-restored-database` cannot help,
@@ -258,8 +281,24 @@ a write that storage carries out late cannot put an older mark in its place. Aft
 one, KyPost deletes the lower ones. The name is random, is made with the first mark and stays
 in the database (`restore_id` in the state store's `meta`), so a restored database still finds
 its marks. The objects are outside `cells/`, so no purge, orphan check or storage report meets
-them. The deleted ones, about 24,000 versions and delete markers in 35 days, expire with the
+them. The deleted ones, about 700 versions and delete markers a day, expire with the
 bucket's other noncurrent versions. Never expire a current object under `<prefix>/restore/`.
+
+### How long the bucket keeps hidden files
+
+On a hosted server the bucket's rule for noncurrent versions decides how long a hidden file
+stays, usually 35 days. KyPost can't read that rule. `KYPOST_S3_VERSION_DAYS` tells it the
+number, and the date in the staff purge status counts with it, up to the next midnight UTC.
+The log says the number at start. To shorten the time, for example to 32 days:
+
+1. Change the bucket's rule and read it back.
+2. Only when it is in force, set `KYPOST_S3_VERSION_DAYS=32` and restart KyPost.
+
+The other way round, the status promises an erasure earlier than it happens. To lengthen the
+time, do it in reverse: the setting first, then the rule. Dates already written down stay,
+and a longer rule also holds what was hidden before it. So after lengthening, add the
+difference to every date that is still to come.
+Without the setting KyPost counts 35 days, so a server that keeps 35 needs nothing.
 
 ### Body size histogram
 
@@ -350,6 +389,17 @@ Stored mail that is encrypted later, once the person has a key, is stepped over 
 the same way: a lost message is logged once, the rest is encrypted, and the lost
 one is encrypted when the hourly check has found it again.
 
+### PostgreSQL failover
+
+Run a cell's PostgreSQL with a synchronous standby, and promote only that one. When a
+connection breaks during a commit, KyPost asks the database for up to ten seconds what
+became of that very transaction, and reports the message as stored if it was. For that, each such
+transaction leaves a random mark in `kypost_catalog.commit_marks`; marks are deleted after about
+a day and need no backup. A promoted
+asynchronous standby can lack commits the old primary had carried out: KyPost then reports a
+failure, as for any commit without an answer, and the message may be sent again. Promoting one is a
+[declared disaster](CELL-RECOVERY.md).
+
 ## Updating KyPost
 
 KyPost checks GitHub releases hourly. When a newer KyPost release is found, it
@@ -364,7 +414,22 @@ upgrade/rollback matrix. Take a backup before upgrading — see
 With PostgreSQL replicas ([Replicas on one host](RUNNING.md#replicas-on-one-host)) use
 `docker compose pull && docker compose stop kypost-server && docker compose up -d --wait`
 instead of `update-host.sh`, which refuses replicas: mixed versions are not supported, so an
-upgrade is a short full outage.
+upgrade is a short full outage. All servers stop before the first new one starts; an older
+one beside a newer one can leave a new person's mailbox unusable.
+
+On PostgreSQL each account has its own tables. A release that changes them changes every
+account's once, one after the other, after the first start: about a minute for 300 people,
+and mail waits meanwhile. Plan for it on a large install.
+
+Each PostgreSQL server that starts also lists the paired phones of accounts that are not in the shared list
+(`kypost_catalog.devices`) yet, in the background and without stopping mail. Until that is
+done, a phone that is not listed is answered `503` (try again), or `429` if its address asks more than 20 times a second for
+long. If one account cannot be listed, for example because its
+tables are damaged or another program holds them, the others are still listed, and the log says every minute "the phones of an account are not listed for
+the other servers" with the account's ID and since when. An hour after the account was entered an unknown phone is
+refused (`401`) again, and the log line stays until the account is repaired. The line "two accounts had one device ID" names a phone that must sign in again.
+Going back to an earlier version needs no step: it keeps pairing and removing phones, and
+the next update lists what it added.
 
 Published releases are available from GitHub Container Registry. From the
 checkout, apply the current `stable` image with health-gated rollback:

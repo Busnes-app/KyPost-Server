@@ -21,6 +21,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -52,16 +53,41 @@ type OutboundJob struct {
 	// AutoReply marks a server-built out-of-office reply, whose subject an
 	// outside sender chooses: a spam verdict refuses it but is no strike.
 	AutoReply bool `json:",omitempty"`
+	// Account is the account that queued the job. "" is a job from before a mailbox could
+	// pass on: its founder's.
+	Account string `json:",omitempty"`
 	// System marks a server-generated suite notification for Feedback-ID.
 	System bool `json:",omitempty"`
+	// Calendar is set on a KyCalendar message (docs/calendar-sealed-send-v2.md 3a): who the
+	// organizer's browser took the guest for. It is checked before each delivery, and an end
+	// puts no notice into the sender's Inbox.
+	Calendar string `json:",omitempty"`
+	// CalendarKind is what such a message is to its guest (state.CalendarNew and the others). It
+	// decides what the message is charged for.
+	CalendarKind string `json:",omitempty"`
+	// Supersedes names older jobs of this mailbox that end unsent in the transaction that
+	// stores this one. Any of them being sent right now refuses it (ErrOutboundBusy).
+	Supersedes []string `json:"-"`
 	// Ended is set once the Sent copy was given up (endOwnCopy): Sent is gone, and
 	// what the account must still be told is kept until it has been.
 	Ended *endedCopy `json:",omitempty"`
+	// Told is when the account was told that nobody got this, while Sent can't be in Drafts
+	// (ReturnOutbound), and later when the last of Days was counted (countDay). Listed says
+	// that TellUnsent told it.
+	Told   int64 `json:",omitempty"`
+	Days   int   `json:",omitempty"`
+	Listed bool  `json:",omitempty"`
 	// intent is set only on a compacted job (see compactOutbound): the
 	// SHA-256 of its original intent. Such a job has no MIME, recipients,
 	// Sent copy or frozen authority left, and is never claimable.
 	intent []byte
 }
+
+// ServerWritten is the closed list of mail that may go unencrypted to a recipient with a
+// key when it is queued: automatic replies alone, whose writer (processor) encrypts them
+// itself. Before each attempt they are asked for the key like any other mail. Only server code
+// sets AutoReply, never a request field. Calendar mail, KyPulse alerts and System are not on the list.
+func (j OutboundJob) ServerWritten() bool { return j.AutoReply }
 
 // outboundReceipt replaces a finished job's sealed intent. Receipt leads the
 // JSON, so a sealed OutboundJob (which starts with "From") never matches
@@ -93,6 +119,8 @@ type OutboundDelivery struct {
 	Local      bool `json:",omitempty"`
 	// InterCell retains the relay slot's known suite destination across retries.
 	InterCell bool `json:",omitempty"`
+	// Class is the job's Calendar, lent to the send rule with the one delivery it judges.
+	Class string `json:"-"`
 }
 type OutboundStatus struct {
 	Sequence    int    `json:"sequence"`
@@ -194,7 +222,7 @@ func (s *Store) QueueOutbound(ctx context.Context, master []byte, id string, job
 		return err
 	}
 	defer release()
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(pgdialect.Settled(ctx), nil)
 	if err != nil {
 		return err
 	}
@@ -215,6 +243,9 @@ func (s *Store) QueueOutbound(ctx context.Context, master []byte, id string, job
 	}
 	var used, count int64
 	if err = tx.QueryRowContext(ctx, "SELECT records,payload_bytes FROM usage WHERE id=1").Scan(&count, &used); err != nil {
+		return err
+	}
+	if err := s.supersedeOutbound(ctx, tx, master, job.Supersedes); err != nil {
 		return err
 	}
 	reserved, sentBytes, err := s.outboundFits(ctx, Usage{Records: count, Bytes: used}, job, sealed)
@@ -271,7 +302,7 @@ func (s *Store) sealOutbound(master []byte, id string, job OutboundJob) (plain, 
 // sameOutbound reports whether a replayed QueueOutbound carries prior's exact
 // intent; a compacted prior keeps only its digest.
 func sameOutbound(prior OutboundJob, plain []byte) bool {
-	old, _ := json.Marshal(prior)
+	old, _ := json.Marshal(prior.asQueued())
 	digest := prior.intent
 	if digest == nil && prior.Ended != nil {
 		digest = prior.Ended.Intent
@@ -475,15 +506,42 @@ func (s *Store) ReadOutbound(ctx context.Context, master []byte, id string) (Out
 	return job, statuses, sent, tx.Commit()
 }
 
+// OutboundProgress says how far job id got: "" when it isn't in the outbox, "failed" when every
+// delivery failed for good, "uncertain" when one may have gone out or not and the outbox won't
+// try it again (quarantined, or its attempt never ended), "submitting" while an attempt runs,
+// and "queued" otherwise: accepted, or still the outbox's to finish. open says that the outbox
+// may still deliver something. Unlike ReadOutbound's, the error never stands for a job that isn't there.
+func (s *Store) OutboundProgress(ctx context.Context, id string) (progress string, open bool, err error) {
+	if s.shared != nil {
+		return s.outboundProgressShared(ctx, id)
+	}
+	err = s.db.QueryRowContext(ctx, outboundProgress("unixepoch()")+"outbox_deliveries WHERE job=?", id).Scan(&progress, &open)
+	return progress, open, err
+}
+
+// outboundProgress is the start of OutboundProgress's query, with now as the database's clock. A
+// delivery being submitted has the time of its claim in next_attempt; one from before that was
+// kept has 0, and its server is long gone.
+func outboundProgress(now string) string {
+	running := "state='submitting' AND next_attempt>" + now + "-" + strconv.Itoa(int(submittingGrace/time.Second))
+	return `SELECT CASE WHEN count(*)=0 THEN ''
+	 WHEN count(CASE WHEN state IN ('uncertain','quarantined') OR state='submitting' AND NOT (` + running + `) THEN 1 END)>0 THEN 'uncertain'
+	 WHEN count(CASE WHEN state='submitting' THEN 1 END)>0 THEN 'submitting'
+	 WHEN count(CASE WHEN state<>'failed' THEN 1 END)=0 THEN 'failed' ELSE 'queued' END,
+	 count(CASE WHEN state IN ('queued','retryable') OR ` + running + ` THEN 1 END)>0 FROM `
+}
+
 // ClaimOutbound runs under current domain/directory/users/key/device/alias
 // authority. Its durable claim is the authorization boundary; release all
 // authority locks before network I/O. A submitting/crashed job is never reclaimed
-// on lease expiry. Historical backup evidence is not authority to call this.
+// on lease expiry. Historical backup evidence is not authority to call this. A claim that comes
+// back with an error may be stored: nothing was sent, so give it back (ReleaseOutbound).
 func (s *Store) ClaimOutbound(ctx context.Context, master []byte, id string, sequence int, generation string) (OutboundDelivery, string, error) {
 	if s.shared != nil {
 		return s.claimOutboundShared(ctx, master, id, sequence, generation)
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	// Nothing is sent yet: a claim that is stored and looks failed would never be sent at all.
+	tx, err := s.db.BeginTx(pgdialect.Settled(ctx), nil)
 	if err != nil {
 		return OutboundDelivery{}, "", err
 	}
@@ -500,7 +558,7 @@ func (s *Store) ClaimOutbound(ctx context.Context, master []byte, id string, seq
 	if err != nil {
 		return OutboundDelivery{}, "", err
 	}
-	query := "UPDATE outbox_deliveries SET state='submitting',claim=?,attempts=attempts+1,next_attempt=0 WHERE job=? AND sequence=?"
+	query := "UPDATE outbox_deliveries SET state='submitting',claim=?,attempts=attempts+1,next_attempt=unixepoch() WHERE job=? AND sequence=?" // see outboundProgress
 	if s.table {
 		query += " AND next_attempt<=unixepoch()"
 	}
@@ -517,8 +575,44 @@ func (s *Store) ClaimOutbound(ctx context.Context, master []byte, id string, seq
 			return OutboundDelivery{}, "", ErrOutbound
 		}
 	}
-	return job.Deliveries[sequence], claim, tx.Commit()
+	return job.Deliveries[sequence], claim, tx.Commit() // with an error, claim may be stored
 }
+
+// releasePause keeps a delivery that was given back from being claimed again at once.
+const releasePause = "30"
+
+// ReleaseOutbound takes back an attempt after which nothing was sent: the claim, and its count
+// among the six. nil also when the claim is no longer held, so it is safe to repeat; unlike
+// CompleteOutbound, an error always says that the database didn't answer.
+func (s *Store) ReleaseOutbound(ctx context.Context, id string, sequence int, claim string) error {
+	if !outboundID(id) || !outboundID(claim) {
+		return ErrOutbound
+	}
+	if s.shared != nil {
+		return s.releaseOutboundShared(ctx, id, sequence, claim)
+	}
+	release, err := s.clearOutboundIdle()
+	if err != nil {
+		return err
+	}
+	defer release()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, "UPDATE outbox_deliveries SET "+releaseSet+",next_attempt=unixepoch()+"+releasePause+" WHERE job=? AND sequence=? AND claim=? AND state='submitting'", id, sequence, claim); err != nil {
+		return err
+	}
+	if err := touchOutboxStamp(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// releaseSet restores the state before the claim. A delivery tried before keeps a claim: any but
+// a queued one needs it (checkOutbound), and only a submitting one is held by it.
+const releaseSet = "state=CASE WHEN attempts=1 THEN 'queued' ELSE 'retryable' END,claim=CASE WHEN attempts=1 THEN '' ELSE claim END,attempts=attempts-1"
 
 // CompleteOutbound fences late/duplicate completions by the immutable attempt
 // token. Generic failures are conservatively uncertain. Only definite 4xx can
@@ -559,6 +653,9 @@ func (s *Store) completeOutbound(ctx context.Context, master []byte, id string, 
 	if s.table && outcome == "retryable" {
 		nextAttempt = "unixepoch()+?"
 		retryAt = retryDelay
+	}
+	if outcome == "uncertain" {
+		nextAttempt = "next_attempt+?" // still the time of its claim, see unconfirmedLimit
 	}
 	if _, err = tx.ExecContext(ctx, "UPDATE outbox_deliveries SET state=?,next_attempt="+nextAttempt+" WHERE job=? AND sequence=?", outcome, retryAt, id, sequence); err != nil {
 		return err
@@ -601,8 +698,9 @@ func outboundOutcome(submission error, attempts int) (string, int64) {
 // queued, submitting, retryable, uncertain and quarantined jobs stay whole for
 // delivery or reconciliation. The receipt keeps the intent digest, so exact
 // replay still succeeds and a different intent is still refused, and the Sent
-// digest that readOutbound checks. Any failure keeps the job whole: it never
-// blocks the outcome or Sent filing it follows.
+// digest that readOutbound checks. A job whose account must still hear who was
+// refused stays whole until then, marked for UnfinishedOutbound (owesRefusal).
+// Any failure keeps the job whole: it never blocks the outcome or Sent filing it follows.
 func (s *Store) compactOutbound(ctx context.Context, tx *sql.Tx, master []byte, id string) {
 	var pending bool
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM outbox_feedback WHERE job=?)", id).Scan(&pending); err != nil || pending {
@@ -613,6 +711,10 @@ func (s *Store) compactOutbound(ctx context.Context, tx *sql.Tx, master []byte, 
 		return
 	}
 	if sealed := s.outboundReceipt(master, id, job, statuses, sent); sealed != nil {
+		if owesRefusal(job, statuses) {
+			_, _ = tx.ExecContext(ctx, "UPDATE outbox_deliveries SET next_attempt=? WHERE job=? AND state='failed' AND next_attempt=0", owedFailed, id)
+			return
+		}
 		_, _ = tx.ExecContext(ctx, "UPDATE outbox SET ciphertext=? WHERE id=?", sealed, id)
 	}
 }
@@ -635,7 +737,7 @@ func (s *Store) outboundReceipt(master []byte, id string, job OutboundJob, statu
 	if job.Ended.reserves() == 1 {
 		receipt.Ended = job.Ended
 	}
-	plain, err := json.Marshal(job)
+	plain, err := json.Marshal(job.asQueued())
 	if err != nil {
 		return nil
 	}
@@ -766,8 +868,8 @@ func (s *Store) fileCopyNotice(ctx context.Context, tx *sql.Tx, master []byte, i
 		return ErrOutbound
 	}
 	var message int64
-	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,draft) VALUES('INBOX',?,?,?,?,?,'','',?,0,0) RETURNING id`,
-		raw, hashIncoming(raw), headers.Get("From"), headers.Get("Subject"), headers.Get("To"), at.Format(time.RFC3339)).Scan(&message); err != nil {
+	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,draft,labels) VALUES('INBOX',?,?,?,?,?,'','',?,0,0,?) RETURNING id`,
+		raw, hashIncoming(raw), headers.Get("From"), headers.Get("Subject"), headers.Get("To"), at.Format(time.RFC3339), noticeLabels(0)).Scan(&message); err != nil {
 		return err
 	}
 	if err := change(ctx, tx, message, "INBOX", false); err != nil {
@@ -822,6 +924,7 @@ type readySent struct {
 	pending     *pendingBody
 	held        int64 // what the job held for it
 	releaseKey  func()
+	cut         bool // its largest files were left out, for want of room
 }
 
 // prepareSent seals job id's Sent copy and uploads it if it belongs in object storage,
@@ -838,11 +941,16 @@ func (s *Store) prepareSent(ctx context.Context, master []byte, id string) (*rea
 	if _, _, err := sentCopy(job, statuses); err != nil {
 		return nil, err
 	}
+	return s.prepareCopy(ctx, id, job)
+}
+
+// prepareCopy is prepareSent for a job whose copy is known to be needed.
+func (s *Store) prepareCopy(ctx context.Context, id string, job OutboundJob) (*readySent, error) {
 	held, used, created, err := s.sentHeld(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	sealed, raw, releaseKey, _, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(ctx, len(job.Sent), held, used))
+	sealed, raw, releaseKey, dropped, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(ctx, len(job.Sent), held, used))
 	if err != nil {
 		return nil, ownCopyFailed(created, err)
 	}
@@ -851,7 +959,13 @@ func (s *Store) prepareSent(ctx context.Context, master []byte, id string) (*rea
 		releaseKey()
 		return nil, err
 	}
-	return &readySent{plain: sha256.Sum256(job.Sent), raw: raw, stored: stored, sealed: sealed, pending: pending, held: held, releaseKey: releaseKey}, nil
+	return &readySent{plain: sha256.Sum256(job.Sent), raw: raw, stored: stored, sealed: sealed, pending: pending, held: held, releaseKey: releaseKey, cut: len(dropped) > 0}, nil
+}
+
+// OutboundQueuedAt is when job id was queued.
+func (s *Store) OutboundQueuedAt(ctx context.Context, id string) (time.Time, error) {
+	_, _, created, err := s.sentHeld(ctx, id)
+	return time.Unix(created, 0), err
 }
 
 // sentHeld is what job id holds for its Sent copy, what the mailbox uses, and when the
@@ -1099,54 +1213,118 @@ func (s *Store) QuarantineOutbound(ctx context.Context, id string, sequence int)
 // held, quarantined or uncertain. A delivery still submitting is left to its claim until
 // submittingGrace after expiry; the submission's own deadline is the expiry. done is true
 // once the job is compacted or never existed. Jobs without ExpiresAt, or with a Sent copy,
-// are never touched.
-func (s *Store) ExpireOutbound(ctx context.Context, master []byte, id string, now time.Time) (done bool, err error) {
+// are never touched. end is how the first delivery had ended before this, read in the same
+// transaction: accepted, failed, uncertain (also a submission that never ended), or "" when it
+// never went out.
+func (s *Store) ExpireOutbound(ctx context.Context, master []byte, id string, now time.Time) (end string, done bool, err error) {
 	if !outboundID(id) {
-		return false, ErrOutbound
+		return "", false, ErrOutbound
 	}
 	if s.shared != nil {
 		return s.expireOutboundShared(ctx, master, id, now)
 	}
 	release, err := s.clearOutboundIdle()
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	defer release()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	var exists bool
 	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?)", id).Scan(&exists); err != nil || !exists {
-		return err == nil, err
+		return "", err == nil, err
 	}
 	job, statuses, _, err := s.readOutbound(ctx, tx, master, id)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	if job.intent != nil {
-		return true, nil
+		return deliveryEnd(statuses), true, nil
 	}
 	ending, wait, err := expiryEnding(job, statuses, now)
 	if err != nil || wait {
-		return false, err
+		return "", false, err
 	}
 	// A failed delivery carries a claim and an attempt (readOutbound); one never tried gets a
 	// fresh claim that no submission holds.
 	claim, err := fsutil.NewUUIDv4()
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	if _, err = tx.ExecContext(ctx, "UPDATE outbox_deliveries SET state='failed',next_attempt=0,attempts=CASE WHEN attempts=0 THEN 1 ELSE attempts END,claim=CASE WHEN claim='' THEN ? ELSE claim END WHERE job=? AND state IN ("+ending+")", claim, id); err != nil {
-		return false, err
+		return "", false, err
 	}
 	s.compactOutbound(ctx, tx, master, id)
 	if err = tx.Commit(); err != nil {
-		return false, err
+		return "", false, err
 	}
 	job, _, _, err = s.ReadOutbound(ctx, master, id)
-	return err == nil && job.intent != nil, err
+	return deliveryEnd(statuses), err == nil && job.intent != nil, err
+}
+
+// HasOutbound reports whether job id is stored, finished or not.
+func (s *Store) HasOutbound(ctx context.Context, id string) (exists bool, err error) {
+	if !outboundID(id) {
+		return false, ErrOutbound
+	}
+	if s.shared != nil {
+		return s.hasOutboundShared(ctx, id)
+	}
+	err = s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?)", id).Scan(&exists)
+	return exists, err
+}
+
+// supersedeOutbound ends the unsent deliveries of older jobs. A job that is gone or has ended is
+// left as it is.
+func (s *Store) supersedeOutbound(ctx context.Context, tx *sql.Tx, master []byte, ids []string) error {
+	for _, id := range ids {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?)", id).Scan(&exists); err != nil {
+			return err
+		} else if !exists {
+			continue
+		}
+		_, statuses, _, err := s.readOutbound(ctx, tx, master, id)
+		if err != nil {
+			return err
+		}
+		if submitting(statuses) {
+			return ErrOutboundBusy
+		}
+		claim, err := fsutil.NewUUIDv4() // no submission holds it; a failed delivery carries one
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE outbox_deliveries SET state='failed',next_attempt=0,attempts=CASE WHEN attempts=0 THEN 1 ELSE attempts END,claim=CASE WHEN claim='' THEN ? ELSE claim END WHERE job=? AND state IN ('queued','retryable','quarantined')", claim, id); err != nil {
+			return err
+		}
+		s.compactOutbound(ctx, tx, master, id)
+	}
+	return nil
+}
+
+// ErrOutboundBusy: an older job that the new one supersedes is being sent right now.
+var ErrOutboundBusy = errors.New("an older message is being sent")
+
+// deliveryEnd is how the first of statuses ended, "" when it never went out.
+func deliveryEnd(statuses []OutboundStatus) string {
+	if len(statuses) == 0 {
+		return ""
+	}
+	switch st := statuses[0].State; st {
+	case "accepted", "failed", "uncertain":
+		return st
+	case "submitting":
+		return "uncertain"
+	}
+	return ""
+}
+
+func submitting(statuses []OutboundStatus) bool {
+	return slices.ContainsFunc(statuses, func(st OutboundStatus) bool { return st.State == "submitting" })
 }
 
 // expiryEnding lists, as SQL, the delivery states an expired job's ending
@@ -1158,13 +1336,14 @@ func expiryEnding(job OutboundJob, statuses []OutboundStatus, now time.Time) (en
 	ending = "'queued','retryable','quarantined','uncertain'"
 	if now.Unix() >= job.ExpiresAt+int64(submittingGrace/time.Second) {
 		ending += ",'submitting'"
-	} else if slices.ContainsFunc(statuses, func(st OutboundStatus) bool { return st.State == "submitting" }) {
+	} else if submitting(statuses) {
 		return "", true, nil
 	}
 	return ending, false, nil
 }
 
-// submittingGrace is how long after expiry an in-flight submission may still finish.
+// submittingGrace is longer than any submission takes: how long after expiry one may still
+// finish, and after which one that never ended is taken for dead (outboundProgress).
 const submittingGrace = 15 * time.Minute
 
 // HasPendingOutbound is a scheduling hint for a ledger-selected mailbox directory.
@@ -1241,7 +1420,9 @@ func touchOutboxStamp(ctx context.Context, tx *sql.Tx) error {
 type OutboundProbe struct {
 	Due    bool
 	Active bool
-	Schema string
+	// Unfinished is UnfinishedOutbound's hint: something may be told to the account.
+	Unfinished bool
+	Schema     string
 }
 
 // outboundProbeBatchSize bounds the PostgreSQL schemas inspected in one
@@ -1328,7 +1509,13 @@ func HasPendingOutboundMany(ctx context.Context, dirs []string) (map[string]Outb
 				b.WriteString(q)
 				b.WriteString(".outbox_deliveries d ON d.job=o.id WHERE d.state IN ('queued','retryable','submitting') OR (d.state='accepted' AND (o.sent_reserved=1 OR EXISTS (SELECT 1 FROM ")
 				b.WriteString(q)
-				b.WriteString(".outbox_feedback f WHERE f.job=d.job AND f.sequence=d.sequence))))")
+				b.WriteString(".outbox_feedback f WHERE f.job=d.job AND f.sequence=d.sequence)))), EXISTS (SELECT 1 FROM ")
+				b.WriteString(q)
+				b.WriteString(".outbox o JOIN ")
+				b.WriteString(q)
+				b.WriteString(".outbox_deliveries d ON d.job=o.id WHERE ")
+				b.WriteString(strings.ReplaceAll(unfinishedWhere, "?", strconv.FormatInt(nowUnix, 10)))
+				b.WriteString(")")
 			}
 			rows, err := tx.QueryContext(ctx, b.String())
 			if err != nil {
@@ -1337,12 +1524,12 @@ func HasPendingOutboundMany(ctx context.Context, dirs []string) (map[string]Outb
 			defer rows.Close()
 			for rows.Next() {
 				var idx int
-				var due, active bool
-				if err := rows.Scan(&idx, &due, &active); err != nil {
+				var due, active, unfinished bool
+				if err := rows.Scan(&idx, &due, &active, &unfinished); err != nil {
 					return err
 				}
 				if idx >= 0 && idx < len(entries) {
-					out[entries[idx].dir] = OutboundProbe{Due: due, Active: active, Schema: entries[idx].schema}
+					out[entries[idx].dir] = OutboundProbe{Due: due, Active: active, Unfinished: unfinished, Schema: entries[idx].schema}
 				}
 			}
 			return rows.Err()

@@ -63,6 +63,14 @@ type User struct {
 	CreatedAt          string           `json:"createdAt"`
 	UpdatedAt          string           `json:"updatedAt"`
 	DeactivatedAt      string           `json:"deactivatedAt,omitempty"`
+	// DirectoryDeleted: the directory deleted the person's account, so the deactivation is not
+	// one they come back from. A shared mailbox they own passes to a member. Private.
+	DirectoryDeleted bool `json:"directoryDeleted,omitempty"`
+	// Paused is set while the directory has this app turned off for the person's
+	// organisation or for everyone. The person is refused everywhere, but nothing they hold
+	// ends and their addresses stay. Only the directory sets and lifts it; a deactivation
+	// replaces it.
+	Paused bool `json:"paused,omitempty"`
 	// CredentialGeneration rises with every real role change and every
 	// deactivation, in the same account write. A browser session or AI agent
 	// token is valid only under the generation it was issued with, so one from
@@ -356,6 +364,7 @@ type Public struct {
 	Username           string `json:"username"`
 	Role               Role   `json:"role"`
 	Active             bool   `json:"active"`
+	Paused             bool   `json:"paused,omitempty"`
 	MustChangePassword bool   `json:"mustChangePassword"`
 	CreatedAt          string `json:"createdAt"`
 	UpdatedAt          string `json:"updatedAt"`
@@ -391,6 +400,7 @@ func (u User) Public() Public {
 		Username:           u.Username,
 		Role:               u.Role,
 		Active:             u.Active,
+		Paused:             u.Paused,
 		MustChangePassword: u.MustChangePassword,
 		CreatedAt:          u.CreatedAt,
 		UpdatedAt:          u.UpdatedAt,
@@ -857,6 +867,9 @@ func WithMailboxOwners(ctx context.Context, owners map[string]User) context.Cont
 	return context.WithValue(ctx, mailboxOwnersKey{}, owners)
 }
 
+// ConfigDir is the directory this account authority is in.
+func (s *Store) ConfigDir() string { return filepath.Dir(s.path) }
+
 // MailboxOwner is the owner WithMailboxOwners carried for mailboxID.
 func MailboxOwner(ctx context.Context, mailboxID string) (User, bool) {
 	owners, _ := ctx.Value(mailboxOwnersKey{}).(map[string]User)
@@ -1131,9 +1144,7 @@ func (s *Store) writeFileUnlocked(f usersFile) error {
 	return nil
 }
 
-// FirstAdmin returns the earliest-created active admin. Used by the legacy
-// single-user migration to decide which user inherits the global data, and
-// by the pre-login setup hint.
+// FirstAdmin returns the earliest-created active admin (FirstAdminFrom).
 func (s *Store) FirstAdmin() (User, error) {
 	all, err := s.List()
 	if err != nil {
@@ -1147,18 +1158,29 @@ func (s *Store) FirstAdmin() (User, error) {
 }
 
 // FirstAdminFrom returns the earliest-created active admin in all, or a
-// zero-value User if there is none.
+// zero-value User if there is none. Of two from the same second it is the first by
+// username, as in List, so the order of all does not matter.
 func FirstAdminFrom(all []User) User {
 	var best User
 	for _, u := range all {
 		if u.Role != RoleAdmin || !u.Active {
 			continue
 		}
-		if best.ID == "" || u.CreatedAt < best.CreatedAt {
+		if best.ID == "" || u.CreatedAt < best.CreatedAt || u.CreatedAt == best.CreatedAt && NormalizeUsername(u.Username) < NormalizeUsername(best.Username) {
 			best = u
 		}
 	}
 	return best
+}
+
+// LegacyHeir is the account that inherits the install's own single-user files on a start
+// (app.migrateLegacySingleUserData): the first administrator, unless they have a native
+// mailbox. A zero-value User when nobody does. A restore asks it too, so it is one rule.
+func LegacyHeir(all []User) User {
+	if u := FirstAdminFrom(all); u.NativeMailboxIssuer == "" && u.NativeMailboxSource == "" {
+		return u
+	}
+	return User{}
 }
 
 // List returns every user (including deactivated ones), sorted by username. The
@@ -1513,10 +1535,13 @@ func (s *Store) CreateSSOUserIssuerContext(ctx context.Context, issuer, username
 	return s.createSSOUser(ctx, "", username, role, sub, ssoUsername, email, issuer, org, nil)
 }
 
-// PublishPreparedSSOUser is internal allocation: prepare runs while users.json
-// is locked, before an ordinary consumer can discover the account. The caller
-// holds the verified directory/domain fence and supplies a durable reserved ID.
-// It must never call a users.Store method from prepare (locks are not reentrant).
+// PublishPreparedSSOUser is internal allocation: it publishes the account of storage that
+// already exists. The caller holds the verified directory/domain fence and supplies a
+// durable reserved ID. prepare returns the storage's source after checking again what the
+// caller relied on. It runs inside the serializable account transaction (users.json locked
+// in file mode), once per attempt, so it makes point reads only: no storage work, no
+// network, no lock, and never a users.Store method (locks are not reentrant) but
+// HoldPreparedStorage.
 func (s *Store) PublishPreparedSSOUser(ctx context.Context, id, username string, role Role, issuer, sub, ssoUsername, email, org string, prepare func() (string, error)) (User, error) {
 	if strings.TrimSpace(issuer) == "" || !fsutil.SafePathComponent(id) || sub == "" || prepare == nil {
 		return User{}, ErrNativeAccountConflict
@@ -1918,8 +1943,17 @@ func (s *Store) Deactivate(id string) (User, error) {
 		if u.Active {
 			u.RaiseCredentialGeneration()
 		}
-		u.Active = false
+		u.Active, u.Paused = false, false
 		u.DeactivatedAt = time.Now().UTC().Format(time.RFC3339)
+		return nil
+	})
+}
+
+// SetPaused sets or lifts User.Paused. A deactivated account stays as it is: a pause never
+// brings back somebody who lost their access.
+func (s *Store) SetPaused(id string, paused bool) (User, error) {
+	return s.mutate(id, func(u *User) error {
+		u.Paused = paused && u.Active
 		return nil
 	})
 }
@@ -1944,7 +1978,15 @@ func guardNotLastActiveAdmin(all []User, target User) error {
 func (s *Store) Reactivate(id string) (User, error) {
 	return s.mutate(id, func(u *User) error {
 		u.Active = true
-		u.DeactivatedAt = ""
+		u.DeactivatedAt, u.DirectoryDeleted = "", false
+		return nil
+	})
+}
+
+// SetDirectoryDeleted sets User.DirectoryDeleted on a deactivated account.
+func (s *Store) SetDirectoryDeleted(id string) (User, error) {
+	return s.mutate(id, func(u *User) error {
+		u.DirectoryDeleted = !u.Active
 		return nil
 	})
 }
@@ -2709,7 +2751,7 @@ func parseArgon2Params(segment string) (mem, t uint32, threads uint8, ok bool) {
 	return mem, t, threads, true
 }
 
-// RehashPassword re-derives id's password hash at the current cost parameters,
+// RehashPassword re-derives u's password hash at the current cost parameters,
 // given the already-verified auth secret. It verifies the candidate again inside
 // the write lock: this function's whole job is overwriting a credential, and
 // re-checking under the lock is what makes a bug at the call site fail closed
@@ -2725,13 +2767,14 @@ func parseArgon2Params(segment string) (mem, t uint32, threads uint8, ok bool) {
 // to read the hash it is about to replace.
 //
 // MustChangePassword and every other field are left untouched: this is not a
-// password change, and it must be invisible to the user.
-func (s *Store) RehashPassword(ctx context.Context, id, verifiedCredential string) error {
+// password change, and it must be invisible to the user. It leaves u as the account was
+// written, which verifiedCredential was just checked against; on an error u is unchanged.
+func (s *Store) RehashPassword(ctx context.Context, u *User, verifiedCredential string) error {
 	hash, err := HashPassword(ctx, verifiedCredential)
 	if err != nil {
 		return err
 	}
-	_, err = s.mutate(id, func(u *User) error {
+	written, err := s.mutate(u.ID, func(u *User) error {
 		ok, err := VerifyAuthSecret(ctx, *u, verifiedCredential)
 		if err != nil {
 			return err
@@ -2745,6 +2788,9 @@ func (s *Store) RehashPassword(ctx context.Context, id, verifiedCredential strin
 		u.PasswordHash = hash
 		return nil
 	})
+	if err == nil {
+		*u = written
+	}
 	return err
 }
 

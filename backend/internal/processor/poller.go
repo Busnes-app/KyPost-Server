@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/health"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
@@ -77,6 +79,10 @@ func configStampOf(ctx context.Context, path string) configStamp {
 // credentials, checkpoint/processed state, tuning prompt, and notification
 // preferences are loaded per user.
 type Poller struct {
+	// memberKey is the hosted key lookup (SetMemberKeys).
+	memberKey       func(ctx context.Context, address string) (armored string, member bool, err error)
+	storedCopies    string       // SetStoredCopies
+	tickBegan       atomic.Int64 // UnixNano, tickLate
 	cfg             config.Config
 	cfgMu           sync.RWMutex
 	cfgPath         string
@@ -117,6 +123,8 @@ type Poller struct {
 	// legal against a concurrent Wait.
 	wg      sync.WaitGroup
 	tickSem chan struct{}
+
+	pollHook func() // for tests: called after each mailbox pass that ran
 
 	// wkdStore is the single instance-level WKD domain-claim store, shared
 	// with (the same *wkdpublish.Store instance as) the API server — see
@@ -164,6 +172,9 @@ type Poller struct {
 	contactsStores    map[string]*contacts.Store
 	rate              map[string][]time.Time
 
+	// calendarParts holds the calendar parts of arriving mail (calendar_parts.go); nil when off.
+	calendarParts  *ingress.Store
+	calendarPruned time.Time
 	// orgGate gates multi-tenant outbound queueing (out-of-office replies); nil in single mode.
 	orgGate interface {
 		Serve(ctx context.Context, org string) error
@@ -181,6 +192,7 @@ type mailClientEntry struct {
 	client  imapadapter.Client
 	modTime time.Time
 	source  string
+	user    string // native: who the client admits; an extra mailbox can pass on
 }
 
 // userCtx bundles one user's per-tick dependencies.
@@ -889,6 +901,7 @@ func (p *Poller) tick() {
 		return
 	}
 
+	p.tickBegan.Store(time.Now().UnixNano())
 	endReading := p.beginPoll("", "")
 	defer endReading()
 	all, err := p.users.List()
@@ -936,7 +949,9 @@ func (p *Poller) tick() {
 	endReading()
 
 	for _, u := range all {
-		if !u.Active {
+		// A paused person's mail waits as it is: the checkpoint stays, so their rules and
+		// sorting run on all of it once they are back.
+		if !u.Active || u.Paused {
 			continue
 		}
 		modTime := time.Time{}
@@ -1105,6 +1120,9 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 func (p *Poller) passMailbox(u users.User, mailboxID string, imapConfigModTime time.Time) (passResult, error) {
 	key := quietKey(u.ID, mailboxID)
 	p.setQuiet(key, quietMailbox{})
+	if !p.mayAct(u.ID) { // the tick's list can be minutes old by now
+		return passFailed, nil // passShared decides on the next one
+	}
 	uc, a, err := p.mailboxTickContext(u, mailboxID, imapConfigModTime)
 	if err != nil {
 		return passFailed, err
@@ -1154,6 +1172,10 @@ func (p *Poller) passMailbox(u users.User, mailboxID string, imapConfigModTime t
 	mailCache := p.warmMailCache(u.ID, a, messages)
 	headersNeeded, headersErr := p.loadBatchHeaders(ctx, &uc, messages)
 	res := p.processBatch(ctx, uc, messages, mailCache, headersNeeded, headersErr)
+	if !p.mayAct(u.ID) {
+		p.commitCheckpoint(uc, checkpoint, nextCheckpoint, res.deferredIDs)
+		return passFailed, res.ledgerErr
+	}
 	left := passClean
 	wait := func(waiting bool) {
 		if waiting {
@@ -1182,6 +1204,7 @@ func (p *Poller) passMailbox(u users.User, mailboxID string, imapConfigModTime t
 	// key for such an alias while recipients reject it for missing the address.
 
 	// Mail stored while the owner had no usable key is sealed once they have one.
+	moreCopies := false
 	if !uc.noIncomingKey {
 		cache := uc.mailCache
 		var err error
@@ -1196,6 +1219,12 @@ func (p *Poller) passMailbox(u users.User, mailboxID string, imapConfigModTime t
 			left = passFailed
 		} else {
 			left = max(left, backlog)
+			if moreCopies, err = p.sealStoredCopies(ctx, uc, cache); err != nil {
+				moreCopies = true // the next tick tries again, though the mailbox is quiet
+				left = passFailed
+				p.log.Error("sealing stored copies paused; what is not sealed stays as it was", "user_id", u.ID, "error_kind", processorErrorKind(err))
+			}
+			wait(moreCopies) // a batch at a time, as on a tick
 		}
 	}
 
@@ -1206,12 +1235,17 @@ func (p *Poller) passMailbox(u users.User, mailboxID string, imapConfigModTime t
 		left = passFailed
 	} else if len(messages) > 0 {
 		left = max(left, passMore)
-	} else if res.ledgerErr == nil {
+	} else if res.ledgerErr == nil && !moreCopies {
 		p.setQuiet(key, quiet)
 	}
 	// Returned last: the work this tick did is persisted; the error only changes
 	// the tick's reported outcome (see tick's usersFailed accounting).
 	return left, passEnd(uc.store, res.ledgerErr, filedErr)
+}
+
+// sealedOnArrival reports whether IncomingSeal encrypts what native mail u receives.
+func (p *Poller) sealedOnArrival(u users.User) bool {
+	return (p.globalStore == nil || !p.globalStore.IncomingEncryptionOff()) && usableIncomingKey(u) == nil
 }
 
 // mailboxTickContext admits the mailbox and loads what one tick needs: its
@@ -1252,7 +1286,9 @@ func (p *Poller) mailboxTickContext(u users.User, mailboxID string, imapConfigMo
 	// Incoming encryption has one journal per user, kept for the primary.
 	// The API refuses enabling it beside an active extra mailbox and creating
 	// or enabling one while it is on; never poll an extra mailbox past that rule.
-	if mailboxID != "" && (settings.EncryptIncoming || u.IncomingEncryptionPending) {
+	// Where mail is sealed on arrival anyway (IncomingSeal) the setting adds nothing, so
+	// whoever has it on can still get a mailbox that passes to them.
+	if mailboxID != "" && (settings.EncryptIncoming || u.IncomingEncryptionPending) && !p.sealedOnArrival(u) {
 		p.log.Error("extra mailbox not polled: incoming encryption is on for its owner", "user_id", u.ID)
 		return userCtx{}, a, errIncomingEncryptionExtraMailbox
 	}
@@ -1462,7 +1498,7 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 	// valid answer — see flagAppImpersonation.
 	ownAddress := p.accountAddress(uc.id)
 
-	if uc.kycalSub != "" {
+	if uc.kycalSub != "" && p.mayAct(uc.id) {
 		p.retryForwards(ctx, uc)
 	}
 	var res tickResult
@@ -1502,6 +1538,14 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 		}
 		uc := uc
 		uc.claim = lease
+		if _, notice := imapadapter.SentMailNotice(uc.mail, msg.Keywords); notice {
+			uc.sortsNothing()
+		}
+		if !p.mayAct(uc.id) {
+			p.log.Info("account paused or ended, deferring remaining emails", "user_id", uc.id)
+			res.deferFrom(messages[i:])
+			break
+		}
 		// Anti-phishing runs ahead of everything below: a security verdict must
 		// not be rationed by the rate limit, nor skipped by a rule that moves,
 		// deletes or stops, or by a classifier failure. Flagging first also means
@@ -1516,6 +1560,7 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 				p.harvestAutocrypt(ctx, uc, msg, harvestSuppressed)
 			}
 			p.forwardInvitation(ctx, uc, msg)
+			msg.Keywords = imapadapter.ShownKeywords(msg.Keywords) // no rule or notification sees the store's own marks
 			if !phish && (p.orgGate == nil || !msg.PGPEncrypted) {
 				p.outOfOfficeReply(ctx, uc, msg, ownAddress)
 			}
@@ -1585,6 +1630,10 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 			res.deferFrom(messages[i:])
 			break
 		}
+		if !p.mayAct(uc.id) { // again: forwarding and replying above can take a while
+			res.deferFrom(messages[i:])
+			break
+		}
 		messageCtx, messageCancel := context.WithTimeout(ctx, perMessageTimeout)
 		err = p.handleMessage(messageCtx, uc, msg)
 		messageCancel()
@@ -1592,7 +1641,7 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 		case errors.Is(err, errIncomingRateLimited):
 			res.rateLimited++
 			res.deferredIDs = append(res.deferredIDs, msg.ID)
-		case errors.Is(err, state.ErrLeaseLost):
+		case errors.Is(err, state.ErrLeaseLost), errors.Is(err, errMayNotAct):
 			res.deferredIDs = append(res.deferredIDs, msg.ID)
 		case err != nil:
 			res.failed++
@@ -1678,20 +1727,26 @@ func (p *Poller) commitCheckpoint(uc userCtx, checkpoint, next string, deferredI
 	return held
 }
 
-// recordTick logs the tick summary and persists it for the health page. Only
+// recordTick logs the summary of a tick that did something, and persists every one for the
+// health page. A line for each idle tick would push all others out of a busy server's log. Only
 // completed ticks reach here: every early return leaves the previous record so
 // its age keeps growing, which is the outage signal. A failed write is logged,
 // not returned — the tick's work is already done.
 func (p *Poller) recordTick(uc userCtx, fetched int, res tickResult, checkpointHeld bool) {
-	p.log.Info(
-		"user poll tick summary",
-		"user_id", uc.id,
-		"fetched", strconv.Itoa(fetched),
-		"processed", strconv.Itoa(res.processed),
-		"skipped_seen", strconv.Itoa(res.skippedSeen),
-		"failed", strconv.Itoa(res.failed),
-		"deferred_rate_limited", strconv.Itoa(res.rateLimited),
-	)
+	if res.processed+res.failed+res.rateLimited > 0 {
+		p.log.Info(
+			"user poll tick summary",
+			"user_id", uc.id,
+			"fetched", strconv.Itoa(fetched),
+			"processed", strconv.Itoa(res.processed),
+			"skipped_seen", strconv.Itoa(res.skippedSeen),
+			"failed", strconv.Itoa(res.failed),
+			"deferred_rate_limited", strconv.Itoa(res.rateLimited),
+		)
+	}
+	if p.pollHook != nil {
+		p.pollHook()
+	}
 	if err := uc.store.RecordPollTick(state.PollTick{
 		AtUTC:          time.Now().UTC().Format(time.RFC3339),
 		Fetched:        fetched,
@@ -2168,6 +2223,9 @@ func (p *Poller) handleMessage(ctx context.Context, uc userCtx, msg imapadapter.
 		if err != nil {
 			return err
 		}
+		if !p.mayAct(uc.id) { // the model can take minutes
+			return errMayNotAct
+		}
 		// No sender, subject, or user-defined label names. This logger writes
 		// to the instance-wide stderr log that GET /api/logs serves to ANY
 		// admin. Sender, subject, and label are recorded in the user's own
@@ -2237,6 +2295,7 @@ func (p *Poller) applyFilterRules(ctx context.Context, uc userCtx, msg imapadapt
 		Keywords:  msg.Keywords,
 		Folder:    "INBOX",
 		Headers:   uc.headers[uid],
+		Encrypted: msg.PGPEncrypted,
 	}
 	outcome := rules.Evaluate(ctx, ruleInput, uc.rules)
 	if len(outcome.Matched) == 0 {
@@ -2294,6 +2353,25 @@ func (p *Poller) maybeSendPushNotification(uc userCtx, msg imapadapter.Message, 
 	p.webPushTo(uc, msg, selectedLabel, messageKeywords, pushTo{})
 }
 
+// errMayNotAct leaves a message for a later tick, uncounted: its owner may not be served now.
+var errMayNotAct = errors.New("the account is paused or ended")
+
+// mayAct reports whether background work may still act for userID: not once they are paused
+// (users.User.Paused) or their access ended, nor while that cannot be read. Asked right
+// before each step that works on their mail or sends something, since one tick can take
+// minutes. Storing mail that was accepted earlier never asks.
+func (p *Poller) mayAct(userID string) bool {
+	if p.users == nil {
+		return true
+	}
+	u, err := p.users.Get(userID)
+	if err != nil {
+		p.log.Error("cannot check an account before acting for it", "user_id", userID, "error", err.Error())
+		return false
+	}
+	return u.Active && !u.Paused
+}
+
 // errNotifyLater leaves a notification open: its recipient is refused now, but not for good.
 var errNotifyLater = errors.New("the recipient may not be notified now")
 
@@ -2312,8 +2390,14 @@ func (p *Poller) mayNotify(uc userCtx) (bool, error) {
 		p.log.Error("cannot check a notification's recipient", "user_id", uc.id, "error", err.Error())
 		return false, err
 	}
-	if !u.Active || p.orgGate == nil {
-		return u.Active, nil
+	if !u.Active {
+		return false, nil
+	}
+	if u.Paused {
+		return false, errNotifyLater
+	}
+	if p.orgGate == nil {
+		return true, nil
 	}
 	switch err = p.orgGate.Serve(p.lifetimeCtx(), u.OrgID); {
 	case err == nil:
@@ -2834,6 +2918,13 @@ func (p *Poller) tagWithFallbackLabel(ctx context.Context, uc userCtx, cfg confi
 		label = disabledLabelingFallback(uc.allowlist)
 	}
 	return p.tagWithLabel(ctx, uc, msg, label, reason)
+}
+
+// sortsNothing puts KyPost's own notice about sent mail into the tab that opens first: no rule,
+// contact or classifier decides on it. The API shows it there by its mark until this label is set.
+func (uc *userCtx) sortsNothing() {
+	uc.rules, uc.autoLabelEnabled, uc.ruleSort = nil, false, false
+	uc.allowlist = uc.allowlist[:min(1, len(uc.allowlist))]
 }
 
 // existingLabel returns the first allowlisted label whose keywords msg already

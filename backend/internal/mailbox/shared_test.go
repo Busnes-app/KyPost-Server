@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -712,6 +713,42 @@ func TestPrepareSharedFenceWaitIsBounded(t *testing.T) {
 	}
 	if _, err := mailbox.PrepareShared(ctx, org, owner("mbxF"), limits, true); err != nil {
 		t.Fatalf("preparing once the lock is free: %v", err)
+	}
+}
+
+// The mark that a mail was searched for its calendar part is stored on shared_v2 too, sorted at
+// arrival or not, and stays out of the labels to choose from.
+func TestSharedCalendarLooked(t *testing.T) {
+	sharedv2test.Setup(t)
+	ctx := context.Background()
+	mbx := "mbxCalendarLooked"
+	s := sharedStore(t, mbx)
+	verdict := mailbox.Verdict{Label: "Primary", Labels: []string{"Primary"}, Hosted: true}
+	for delivery, c := range map[string]struct {
+		ctx    context.Context
+		looked bool
+		want   string
+	}{
+		"plain":  {ctx, true, imapadapter.CalendarKeyword},
+		"none":   {ctx, false, ""},
+		"sorted": {mailbox.WithVerdicts(ctx, map[mailbox.Owner]mailbox.Verdict{owner(mbx): verdict}), true, imapadapter.CalendarKeyword + ",Primary"},
+	} {
+		id, err := s.Import(c.ctx, mailbox.Receipt{Gateway: mailbox.LocalDeliveryGateway, Delivery: delivery, Sender: "a@example.org", CopyDigest: strings.Repeat("a", 64),
+			Recipients: []mailbox.Recipient{{Address: "b@example.org", Generation: 1}}, CalendarLooked: c.looked}, bytes.NewReader(msg(delivery, "body")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, err := s.List(ctx, "INBOX", 0, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := slices.IndexFunc(list, func(m mailbox.Message) bool { return m.ID == id })
+		if at < 0 || strings.Join(list[at].Labels, ",") != c.want {
+			t.Fatalf("%s: %+v", delivery, list)
+		}
+	}
+	if labels, err := s.LabelsForTest(ctx); err != nil || strings.Join(labels, ",") != "Primary" {
+		t.Fatal(labels, err)
 	}
 }
 

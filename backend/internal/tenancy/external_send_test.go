@@ -142,3 +142,90 @@ func TestExternalDomainExemptionsExpire(t *testing.T) {
 		t.Fatal(listed, err)
 	}
 }
+
+// Files are allowed from exactly seven days after the first payment, whichever state the feed
+// names, and never without a date, for an organisation that isn't served or from an old cache.
+func TestFilesAllowed(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	paid := func(age time.Duration, state string) Org {
+		return Org{Known: true, Status: suitedir.OrgActive, Enabled: true, PolledAt: now, External: ExternalSend{State: state, Since: now.Add(-age).Unix()}}
+	}
+	with := func(o Org, change func(*Org)) Org { change(&o); return o }
+	for name, tc := range map[string]struct {
+		org  Org
+		want bool
+	}{
+		"seven days, ramp":         {paid(ExternalRamp, "ramp"), true},
+		"seven days, plan":         {paid(ExternalRamp, "plan"), true},
+		"a second before, ramp":    {paid(ExternalRamp-time.Second, "ramp"), false},
+		"a second before, plan":    {paid(ExternalRamp-time.Second, "plan"), false},
+		"no state":                 {paid(2*ExternalRamp, ""), false},
+		"unknown state":            {paid(2*ExternalRamp, "blocked"), false},
+		"no date":                  {with(paid(0, "plan"), func(o *Org) { o.External.Since = 0 }), false},
+		"paid tomorrow":            {paid(-24*time.Hour, "plan"), false},
+		"suspended":                {with(paid(2*ExternalRamp, "plan"), func(o *Org) { o.Status = suitedir.OrgSuspended }), false},
+		"switched off":             {with(paid(2*ExternalRamp, "plan"), func(o *Org) { o.Enabled = false }), false},
+		"the cache is too old":     {with(paid(2*ExternalRamp, "plan"), func(o *Org) { o.PolledAt = now.Add(-StaleAfter - time.Second) }), false},
+		"an organisation unknown":  {Org{}, false},
+		"payment of an older feed": {with(paid(0, ""), func(o *Org) { o.External = ExternalSend{}; o.SetExternal(5, 4, "plan", 1) }), false},
+		"payment of this feed":     {with(paid(0, ""), func(o *Org) { o.External = ExternalSend{}; o.SetExternal(5, 5, "plan", 1) }), true},
+	} {
+		if got := tc.org.FilesAllowed(now); got != tc.want {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+}
+
+// Only a known, served organisation is told no. Otherwise nobody can tell, which is an error, and
+// no server's own clock moves the seven days.
+func TestGateFilesAllowed(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const org, staff = "11111111-1111-4111-8111-111111111111", "99999999-9999-4999-8999-999999999999"
+	var now int64
+	if err := db.QueryRowContext(ctx, `SELECT unixepoch()`).Scan(&now); err != nil {
+		t.Fatal(err)
+	}
+	rev := int64(0)
+	apply := func(status string, enabled bool, polled time.Time, since int64) {
+		t.Helper()
+		rev++
+		if err := ApplyOrg(ctx, db, suitedir.Org{ID: org, Status: status, Enabled: enabled, Revision: rev, HomeRegion: "a-1", Quotas: []byte(`{}`)}, polled, ExternalSend{State: "plan", Since: since}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ask := func(what, org string, want bool, wantErr error) {
+		t.Helper()
+		for _, skew := range []time.Duration{-time.Hour, 0, time.Hour} {
+			g := &Gate{DB: db, StaffOrg: staff, Now: func() time.Time { return time.Now().Add(skew) }}
+			if got, err := g.FilesAllowed(ctx, org); got != want || !errors.Is(err, wantErr) {
+				t.Errorf("%s, this server's clock off by %s: %v %v, want %v %v", what, skew, got, err, want, wantErr)
+			}
+		}
+	}
+	fresh, week := time.Unix(now, 0), now-int64(ExternalRamp/time.Second)
+	ask("never heard of", org, false, ErrNotServed)
+	apply(suitedir.OrgActive, true, fresh, week)
+	ask("seven days", org, true, nil)
+	apply(suitedir.OrgActive, true, fresh, week+600)
+	ask("ten minutes short", org, false, nil)
+	apply(suitedir.OrgActive, true, fresh, 0)
+	ask("no payment", org, false, nil)
+	apply(suitedir.OrgSuspended, true, fresh, week)
+	ask("suspended", org, false, ErrNotServed)
+	apply(suitedir.OrgActive, false, fresh, week)
+	ask("switched off", org, false, ErrNotServed)
+	ask("the staff organisation", staff, false, nil)
+	ask("no organisation", "", false, ErrNotServed)
+	if _, err := (*Gate)(nil).FilesAllowed(ctx, org); !errors.Is(err, ErrNotServed) {
+		t.Error(err)
+	}
+	old := Org{Known: true, Status: suitedir.OrgActive, Enabled: true, PolledAt: fresh.Add(-StaleAfter - time.Second), External: ExternalSend{State: "plan", Since: week}}
+	if _, err := (&Gate{DB: db}).FilesAllowedAt(org, old, fresh); !errors.Is(err, ErrStale) {
+		t.Errorf("a cache too old: %v", err)
+	}
+}

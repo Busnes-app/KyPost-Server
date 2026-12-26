@@ -86,6 +86,7 @@ services:
       KY_CELLS: ${KY_CELLS:?Set KY_CELLS, the KyIdentity home regions this deployment serves}
       KYPOST_NATIVE_MAIL: "true"
       KYPOST_NATIVE_RECEIVING: "true"
+      KYPOST_INTERNAL_ENCRYPTION: enforce
 
   receiving-a:
     <<: *receiving

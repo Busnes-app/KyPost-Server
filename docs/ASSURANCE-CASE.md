@@ -91,15 +91,15 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    in `/kypost/private`, separate from the data they protect.
 4a. **Hosted KyPost → object storage.** `backend/internal/vol/object.go` validates cell and
     prefix scope and never deletes a version. Removing a current object leaves a marker over
-    retained ciphertext. The bucket's [35-day lifecycle and scoped credentials](STORAGE-AND-RECOVERY.md#hosted-object-retention)
+    retained ciphertext. The bucket's [lifecycle rule and scoped credentials](STORAGE-AND-RECOVERY.md#hosted-object-retention)
     enforce retention and eventual erasure. The app cannot prove the provider applied either
     policy; the purge status records a deadline, not a deletion receipt.
 5. **KyPost → AI agents.** `/mcp` accepts only a bearer agent token and refuses any request that
    carries an `Origin` header.
 6. **KyPulse → KyPost.** `POST /api/suite/kypulse/alert` takes no session: a `syncauth`
    signature under the secret KyIdentity's suite directory hands both apps, with a replay guard
-   (`backend/internal/suitepair`) and a durable per-event claim in the shared send ledger, so a
-   replay across pods or restarts sends nothing (`backend/internal/state/send_ledger.go`). It can only send a fixed plain-text template from a member's
+   (`backend/internal/suitepair`) and a durable per-event claim, so a
+   replay across pods or restarts sends nothing twice (`backend/internal/state/calendar_sealed.go`). It can only send a fixed plain-text template from a member's
    own outbox, after the member turned it on, to their own addresses or extra ones that
    confirmed through a signed link (`GET` renders only, the `POST` confirms; the owner's Sent
    copy withholds the link), at most 30 an hour

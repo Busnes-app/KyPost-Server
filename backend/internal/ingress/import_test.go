@@ -171,7 +171,7 @@ func TestMailboxImporterCrashHelper(t *testing.T) {
 			if err := os.WriteFile(ready, []byte("first committed"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			select {}
+			time.Sleep(time.Hour) // not select{}: with nothing left to run, Go ends that as a deadlock
 		}
 		return mailbox.Open(filepath.Join(root, owner.Mailbox), owner, mailboxLimits)
 	})

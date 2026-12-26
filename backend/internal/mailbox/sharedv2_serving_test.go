@@ -37,9 +37,15 @@ func TestOpenersFollowTheServedLayout(t *testing.T) {
 		t.Fatalf("an owner no organization is bound to: %v", err)
 	}
 	exec(`INSERT INTO kypost_tenancy.subject_orgs (issuer, subject, org_id) VALUES ($1, 'sub-u1', 'orgA'), ($1, 'sub-u3', 'orgB')`, o.Issuer)
-	source, err := mailbox.PrepareAccountStorageContext(ctx, root, o, address, limits)
+	earlier := limits
+	earlier.PayloadBytes += 1 << 20
+	source, err := mailbox.PrepareAccountStorageContext(ctx, root, o, address, earlier)
 	if err != nil || source == "" {
 		t.Fatalf("storage: %q, %v", source, err)
+	}
+	// The next attempt, under other limits, takes over what that one left.
+	if again, err := mailbox.PrepareAccountStorageContext(ctx, root, o, address, limits); err != nil || again != source {
+		t.Fatalf("storage again: %q, %v; want %q", again, err, source)
 	}
 	if _, err := mailbox.ValidatePreparedAccount(root, o, address, limits); err == nil {
 		t.Fatal("prepared without its published document")
@@ -47,7 +53,15 @@ func TestOpenersFollowTheServedLayout(t *testing.T) {
 	exec(`INSERT INTO kypost_volumes.accounts (id, username, record) VALUES
  ('u1', 'u1', '{"id":"u1","orgId":"orgA"}'), ('u2', 'u2', '{"id":"u2","orgId":"orgA"}'), ('u3', 'u3', '{"id":"u3","orgId":"orgB"}')`)
 	exec(`INSERT INTO kypost_tenancy.user_orgs (user_id, org_id) VALUES ('u1', 'orgA'), ('u2', 'orgA'), ('u3', 'orgB')`)
-	for range 2 { // the second finds the first's
+	if _, err := mailbox.FinishAccountContext(ctx, root, o, address, limits, source+"0"); !errors.Is(err, mailbox.ErrPreparation) {
+		t.Fatalf("finishing an account of another source: %v", err)
+	}
+	for range 2 { // the second finds it published
+		if got, err := mailbox.FinishAccountContext(ctx, root, o, address, limits, source); err != nil || got != source {
+			t.Fatalf("finishing: %q, %v; want %q", got, err, source)
+		}
+	}
+	for range 2 {
 		if again, err := mailbox.PrepareAccountContext(ctx, root, o, address, limits); err != nil || again != source {
 			t.Fatalf("publishing: %q, %v; want %q", again, err, source)
 		}

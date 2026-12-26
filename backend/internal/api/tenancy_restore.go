@@ -137,7 +137,13 @@ func loopbackHost(host string) bool {
 // every erased subject, each starting the purge it calls for (a deleted org's by the purge
 // runner, an erased member's here). Only when both succeed is the hold's epoch recorded;
 // after that the ordinary incremental poll resumes, and later erasures arrive as events.
+//
+// Without an epoch (heldEpoch could not read the hold) there is nothing to record the reads
+// under: it reads nothing, and the next tick asks again.
 func (s *Server) restoreReads(ctx context.Context, epoch string, now time.Time) error {
+	if epoch == "" {
+		return errors.New("the restore hold cannot be read")
+	}
 	if read, err := tenancy.RestoreRead(ctx, s.tenancy, epoch); err != nil {
 		return err
 	} else if read {
@@ -154,20 +160,26 @@ func (s *Server) restoreReads(ctx context.Context, epoch string, now time.Time) 
 	if err != nil {
 		return err
 	}
+	var waits error
 	for _, e := range erased {
-		if err := s.beginPurge(ctx, tenancy.PurgeScope{Org: e.OrgID, Subject: e.Sub}, now); err != nil {
+		if err := s.beginPurge(ctx, tenancy.PurgeScope{Org: e.OrgID, Subject: e.Sub}, now); errors.Is(err, errMembersUnconfirmed) {
+			waits = &erasedPurgeError{revision: e.Revision, err: err} // go on: name every such mailbox at once
+		} else if err != nil {
 			return &erasedPurgeError{revision: e.Revision, err: err}
 		}
+	}
+	if waits != nil {
+		return waits
 	}
 	return tenancy.RecordRestoreRead(ctx, s.tenancy, epoch, now)
 }
 
-// mailboxPurged is LifecycleStore.Purged. A single install has no purges.
-func (s *Server) mailboxPurged(id string) (bool, error) {
+// purgedMailboxes is LifecycleStore.Purged. A single install has no purges.
+func (s *Server) purgedMailboxes() (map[string]bool, error) {
 	if s.tenancy == nil {
-		return false, nil
+		return nil, nil
 	}
-	return tenancy.MailboxPurged(context.Background(), s.tenancy, id)
+	return tenancy.PurgedMailboxes(context.Background(), s.tenancy)
 }
 
 // heldEpoch is the restore hold's epoch, "" when no hold stands. An unreadable hold is
@@ -204,11 +216,11 @@ func (s *Server) restoredLeft(ctx context.Context) (string, error) {
 	if !dbbackend.Postgres() {
 		return "", nil
 	}
-	q, _ := s.ssoLifecycle.CheckNativeRestoreQualification(s.stateDir)
-	if q.CreatedAt.IsZero() {
+	at := sso.NativeRestoreQualifiedAt(s.stateDir)
+	if at.IsZero() {
 		return "", nil
 	}
-	left, err := backup.RestoredLeft(ctx, q.CreatedAt)
+	left, err := backup.RestoredLeft(ctx, at)
 	if err != nil || len(left) == 0 {
 		return "", err
 	}

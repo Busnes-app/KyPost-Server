@@ -176,6 +176,11 @@ func (s *Server) withMCPAuth(next http.Handler) http.Handler {
 		var standing error
 		if secretOK {
 			user, userErr = s.users.Get(tok.UserID)
+			if userErr != nil && !errors.Is(userErr, users.ErrNotFound) {
+				s.mcpLockout.cancelAttempt(strike)
+				writeUnavailable(w)
+				return
+			}
 			if userErr == nil {
 				temporary, standing = s.accountStanding(user, false, s.orgServe(ctx, user.OrgID), s.requireAccountRestoreReleased(user))
 			}
@@ -184,7 +189,17 @@ func (s *Server) withMCPAuth(next http.Handler) http.Handler {
 		// never says which.
 		now := time.Now()
 		// A token from before a role change or deactivation is over, deleted or not.
-		ok := secretOK && userErr == nil && state.IsAgentScope(tok.Scope) && tok.CredentialGeneration == user.CredentialGeneration && (standing == nil || temporary)
+		ok := secretOK && userErr == nil && state.IsAgentScope(tok.Scope) && tok.CredentialGeneration == user.CredentialGeneration && (standing == nil || temporary || errors.Is(standing, errPaused))
+		if ok {
+			ended, err := s.agentTokenEnded(tok)
+			if err != nil {
+				s.mcpLockout.cancelAttempt(strike)
+				w.Header().Set("Retry-After", "5")
+				http.Error(w, "agent tokens are unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			ok = !ended
+		}
 		if ok && s.multiTenant() {
 			if tok.ExpiresAt == 0 {
 				if err := s.globalStore.BackfillAgentTokenExpiry(ctx, now.Unix(), int64(agentTokenMaxLifetime/time.Second), tok.UserID, tok.ID); err != nil {
@@ -231,14 +246,18 @@ func (s *Server) withMCPAuth(next http.Handler) http.Handler {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "administrator accounts cannot use AI agents; use your everyday identity"})
 			return
 		}
-		if temporary { // last, so it hides no refusal above
-			writeUnavailable(w)
+		if standing != nil { // last, so it hides no refusal above
+			writeSessionError(w, standing)
 			return
 		}
 		// The same mail admission withMailAuth applies.
 		if _, _, err := s.nativeMailAssignment(ctx, user.ID); err != nil {
 			if errors.Is(err, sso.ErrNativeAdministrator) {
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": "administrator identities have no mailbox; use your everyday identity"})
+				return
+			}
+			if errors.Is(err, sso.ErrNativeUnavailable) {
+				writeUnavailable(w)
 				return
 			}
 			mcpChallenge(w)
@@ -473,7 +492,7 @@ type mcpAttachment struct {
 
 func messageOf(client imapadapter.Client, folder string, ov imapadapter.Overview, encrypted bool) mcpMessage {
 	m := mcpMessage{ID: imapadapter.MessageReference(client, ov.MessageID), Folder: folder, Date: ov.AtUTC,
-		Unread: ov.Status == "unread", Labels: ov.Keywords, Encrypted: encrypted,
+		Unread: ov.Status == "unread", Labels: imapadapter.ShownKeywords(ov.Keywords), Encrypted: encrypted,
 		SenderControlled: mcpSenderControlled{From: cleanLine(ov.Sender), To: cleanLine(ov.SentTo), CC: cleanLine(ov.CC)}}
 	if !encrypted {
 		m.SenderControlled.Subject = cleanLine(ov.Subject)
@@ -678,7 +697,17 @@ func (t mcpTools) readMessage(ctx context.Context, _ *mcp.CallToolRequest, in re
 	if err != nil {
 		return nil, messageOut{}, err
 	}
+	if !t.stillServed(ctx) {
+		return nil, messageOut{}, errors.New(msgMailUnavailable)
+	}
 	return nil, messageOut{Notice: untrustedNotice, Message: m}, nil
+}
+
+// stillServed asks again after a slow read: the user may have been paused or disabled since the
+// call was let in.
+func (t mcpTools) stillServed(ctx context.Context) bool {
+	_, _, err := t.s.standingNow(ctx, t.caller.user.ID)
+	return err == nil
 }
 
 // overviewOf finds uid's envelope. Neither backend reads one message's
@@ -1030,6 +1059,9 @@ func (t mcpTools) readThread(ctx context.Context, _ *mcp.CallToolRequest, in rea
 	if err != nil {
 		return nil, threadOut{}, err
 	}
+	if !t.stillServed(ctx) {
+		return nil, threadOut{}, errors.New(msgMailUnavailable)
+	}
 	// later is 0 for an ancestor, 1 for a later message.
 	later := func(m member) int {
 		if m.ancestor >= 0 {
@@ -1076,6 +1108,9 @@ func (t mcpTools) readThread(ctx context.Context, _ *mcp.CallToolRequest, in rea
 		var msg mcpMessage
 		if m.size > 0 && m.size <= maxListedWalk {
 			msg, err = readForAgent(ctx, client, m.folder, m.uid, maxAgentThreadBody)
+			if !t.stillServed(ctx) {
+				return nil, threadOut{}, errors.New(msgMailUnavailable)
+			}
 		}
 		if err != nil {
 			// One unreadable member does not hide the rest of the conversation.

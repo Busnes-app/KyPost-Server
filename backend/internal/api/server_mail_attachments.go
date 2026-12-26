@@ -107,6 +107,10 @@ func (s *Server) serveAttachmentDownload(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
+	if !s.stillServed(w, r) {
+		return
+	}
+
 	// The media type is sender-controlled, and Content-Disposition: attachment
 	// governs NAVIGATION only — browsers honour a JavaScript type on a
 	// subresource fetch, so <script src=...> against this endpoint executed on

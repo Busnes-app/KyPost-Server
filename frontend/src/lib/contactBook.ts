@@ -1,13 +1,15 @@
+import { mailAddress } from "./mailAddress";
 import type { Group } from "../api/groups";
-import { openEnvelope, sealEnvelope, type CachedKek } from "../ky-ui/keyring.js";
-import { apiURL, getJSON, putJSON, postJSON } from "../api/client";
+import { KeyringError, openEnvelope, sealEnvelope, type CachedKek } from "../ky-ui/keyring.js";
+import { apiURL, getJSON, HttpError, putJSON, postJSON } from "../api/client";
 import type { Contact, ContactInput } from "../api/contacts";
 import type { KeyringScope } from "./hostedKeyring";
 import { isUnlocked, requireUnlockedKeyMaterial } from "./keyVault";
 import { parseKeyring } from "./pgpKeyring";
 import { pgpEngine, type KeyInfo } from "./pgpEngine";
 
-type Session = { scope: KeyringScope; load: () => Promise<CachedKek | null> };
+/** keys: every key to try, where there may be more than the one load answers (an export-only page). */
+type Session = { scope: KeyringScope; load: () => Promise<CachedKek | null>; keys?: () => Promise<CachedKek[]> };
 let session: Session | undefined;
 export function setContactSession(next?: Session) {
   session = next;
@@ -49,8 +51,11 @@ async function indexFor(rows: Contact[], record: CachedKek, scope: KeyringScope)
 }
 
 const photoTypes = ["image/jpeg", "image/png", "image/gif", "image/webp"];
-async function photoKey(active: Session) {
-  const record = await active.load();
+/** The photo itself can't be opened, now or later. */
+class DamagedPhoto extends Error {}
+
+async function photoKey(active: Session, known?: CachedKek) {
+  const record = known ?? await active.load();
   if (!record || session !== active) throw new Error("Unlock contacts to open photos.");
   const { orgId, userId } = active.scope;
   return { key: record.kek, context: { app: "kypost", orgId, userId, purpose: "contacts/photo/1", keyVersion: record.key_version } };
@@ -73,15 +78,17 @@ async function stagePhoto(file: Blob, migrationIndex?: number) {
   if (saved.ref !== ref || active !== session) throw new Error("Contact photo was not saved.");
   return ref;
 }
-export async function openPhoto(ref: string) {
+export async function openPhoto(ref: string, known?: CachedKek) {
   const active = session;
-  if (!active || !/^[a-f0-9]{64}\.enc$/.test(ref)) throw new Error("Invalid contact photo.");
-  const { key, context } = await photoKey(active);
+  if (!active) throw new Error("Contact session changed.");
+  if (!/^[a-f0-9]{64}\.enc$/.test(ref)) throw new DamagedPhoto("Invalid contact photo.");
+  const { key, context } = await photoKey(active, known);
   const result = await getJSON<{envelope: string}>(path + "/photos/" + ref);
   const bytes = decode(result.envelope);
-  if (await photoRef(bytes) !== ref) throw new Error("Photo changed.");
+  if (await photoRef(bytes) !== ref) throw new DamagedPhoto("Photo changed.");
   const data = await openEnvelope(key, context, bytes);
-  if (session !== active || !photoTypes[data[0]]) throw new Error("Cannot open photo.");
+  if (session !== active) throw new Error("Contact session changed.");
+  if (!photoTypes[data[0]]) throw new DamagedPhoto("Cannot open photo.");
   return "data:" + photoTypes[data[0]] + ";base64," + encode(data.subarray(1));
 }
 
@@ -152,17 +159,80 @@ export function migrateWithoutMissingPhotos() {
   return transact(session, (_rows, _groups, _stage, omitted) => omitted, false, true);
 }
 
+async function loadSnapshot({ scope }: Session) {
+  const snap = await getJSON<Snapshot>(path);
+  if (snap.subject !== scope.userId || snap.org !== scope.orgId || !Number.isSafeInteger(snap.revision) || snap.revision < 0)
+    throw new Error("Contact account changed. Sign in again.");
+  return snap;
+}
+
+const bookContext = ({ orgId, userId }: KeyringScope, record: CachedKek, revision: number) => ({ app: "kypost", orgId, userId,
+  purpose: "contacts/1/" + revision, keyVersion: record.key_version });
+const openBook = async (scope: KeyringScope, record: CachedKek, book: Book, revision: number) => new TextDecoder("utf-8", { fatal: true }).decode(
+  await openEnvelope(record.kek, bookContext(scope, record, revision), decode(book.envelope)));
+
+/** The address book of an export-only session. `photo` answers "" for one that is lost or damaged. */
+export type ReadOnlyBook = { rows: Contact[]; groups: Group[]; photo: (row: Contact) => Promise<string> };
+
+/**
+ * Reads the address book and writes nothing: unlike withBook it leaves one from before the
+ * encryption as it is, which needs no key. Null: the book is encrypted and no key is here. A
+ * KeyringError: no key here opens it.
+ */
+export async function readBookOnly(): Promise<ReadOnlyBook | null> {
+  const active = session;
+  if (!active) throw new Error("No hosted keyring.");
+  const snap = await loadSnapshot(active);
+  let book: { rows: Contact[]; groups: Group[] } = { rows: snap.legacy ?? [], groups: snap.groups ?? [] };
+  let load = plainPhoto;
+  if (snap.book) {
+    const keys = active.keys ? await active.keys() : [await active.load()].filter(k => k !== null);
+    if (!keys.length) return null;
+    let failure: unknown;
+    let text = "";
+    for (const record of keys) {
+      try {
+        text = await openBook(active.scope, record, snap.book, snap.revision);
+        load = row => openPhoto(row.photoRef!, record);
+        break;
+      } catch (e) {
+        failure ??= e;
+      }
+    }
+    if (!text) throw failure;
+    book = JSON.parse(text);
+  }
+  if (!Array.isArray(book.rows) || !Array.isArray(book.groups) || !book.rows.every(row => row && typeof row === "object")) throw new Error("Your address book is damaged and can't be read.");
+  const photo = async (row: Contact) => {
+    try {
+      return await load(row);
+    } catch (e) {
+      // Lost or damaged: the rest must still come out. Anything else, a lost sign-in above all,
+      // ends the download, or the file would look complete.
+      if (e instanceof DamagedPhoto || e instanceof HttpError && e.status === 404 || e instanceof KeyringError && e.code === "decrypt_failed") return "";
+      throw e;
+    }
+  };
+  const groups = book.groups.filter(g => g?.name);
+  const known = new Set(groups.map(g => g.id));
+  const rows = book.rows.map(row => ({ ...row, groupIDs: row.groupIDs?.filter(id => known.has(id)) }));
+  return { rows, groups, photo };
+}
+
+async function plainPhoto(row: Contact) {
+  const res = await fetch(apiURL("/api/contacts/" + encodeURIComponent(row.uid) + "/photo"), { redirect: "error", cache: "no-store" });
+  if (!res.ok) throw new HttpError("Cannot read a contact photo.", res.status, null);
+  const type = res.headers.get("Content-Type") ?? "";
+  if (!photoTypes.includes(type)) throw new DamagedPhoto("Not a contact photo.");
+  return "data:" + type + ";base64," + encode(new Uint8Array(await res.arrayBuffer()));
+}
+
 async function applyBook<T>(active: Session, operation: BookOperation<T>, write: boolean, stage: Stage, omitMissing: boolean): Promise<T> {
   const { scope } = active;
   const record = await active.load();
   if (!record || active !== session) throw new Error("Unlock your address book first.");
-  const snap = await getJSON<Snapshot>(path);
-  if (snap.subject !== scope.userId || snap.org !== scope.orgId || !Number.isSafeInteger(snap.revision) || snap.revision < 0)
-    throw new Error("Contact account changed. Sign in again.");
-  const context = (revision: number) => ({ app: "kypost", orgId: scope.orgId, userId: scope.userId,
-    purpose: "contacts/1/" + revision, keyVersion: record.key_version });
-  const open = async (book: Book, revision: number) => new TextDecoder("utf-8", { fatal: true }).decode(
-    await openEnvelope(record.kek, context(revision), decode(book.envelope)));
+  const snap = await loadSnapshot(active);
+  const open = (book: Book, revision: number) => openBook(scope, record, book, revision);
   let rows: Contact[], groups: Group[];
   let omitted = 0;
   if (snap.book === null) {
@@ -179,7 +249,7 @@ async function applyBook<T>(active: Session, operation: BookOperation<T>, write:
     if (rows.length > 10000) throw new Error("The address book holds at most 10,000 contacts.");
     const plaintext = JSON.stringify({ rows, groups });
     const revision = snap.revision + 1;
-    const envelope = encode(await sealEnvelope(record.kek, context(revision), utf8.encode(plaintext)));
+    const envelope = encode(await sealEnvelope(record.kek, bookContext(scope, record, revision), utf8.encode(plaintext)));
     const book = { envelope, photos: rows.flatMap(row => row.photoRef ? [row.photoRef] : []), index: await indexFor(rows, record, scope) };
     if (await open(book, revision) !== plaintext || active !== session) throw new Error("Could not verify encrypted contacts.");
     const payload = { revision: snap.revision, subject: scope.userId, org: scope.orgId, book };
@@ -250,6 +320,19 @@ export async function prepareRow(input: ContactInput, old?: Contact) {
   return row;
 }
 
+export type SavedKey = {
+  publicKey: string;
+  fingerprint: string;
+  version: number;
+  capability: "pq" | "v6" | "v4";
+  /** A person confirmed it. */
+  confirmed: boolean;
+  /** It can encrypt now: not expired, revoked or damaged. */
+  encrypts: boolean;
+  /** What this copy revokes: fingerprints of the key itself or of its subkeys. */
+  revoked: string[];
+};
+
 async function confirmedKeys(row: Contact) {
   const keys: { publicKey: string; info: KeyInfo }[] = [];
   for (const [publicKey, pin, verified, secondary] of [
@@ -264,9 +347,49 @@ async function confirmedKeys(row: Contact) {
   return keys;
 }
 
-function capability(info: KeyInfo) {
+function capability(info: KeyInfo): SavedKey["capability"] {
   if (info.version !== 6) return "v4";
   return info.encryptionAlgorithm === 35 ? "pq" : "v6";
+}
+
+/** Versions of our own keys that can sign now; v4 alone while the ring is locked. */
+export async function signingVersionsNow(): Promise<Set<number>> {
+  if (!isUnlocked()) return new Set([4]);
+  return new Set((await parseKeyring(requireUnlockedKeyMaterial())).activeKeys
+    .filter(({ info }) => !info.expires || info.expires * 1000 > Date.now())
+    .map(({ info }) => info.version));
+}
+
+/** Every key the address book holds for each address (lower case), confirmed or not. */
+export async function savedKeys(addresses: string[]): Promise<Map<string, SavedKey[]>> {
+  const out = new Map<string, SavedKey[]>();
+  if (!privateContacts()) return out;
+  await pgpEngine(); // an engine that can't load says nothing about a key
+  return withBook(async rows => {
+    for (const address of addresses.map(a => a.trim().toLowerCase())) {
+      const keys: SavedKey[] = [];
+      for (const row of rows.filter(r => r.emails?.some(e => (mailAddress(e.value) || e.value.trim()).toLowerCase() === address))) {
+        for (const [publicKey, pin, verified, version] of [
+          [row.pgpKeyV6, row.pgpKeyV6Fingerprint, row.pgpKeyV6Verified, 6],
+          [row.pgpKey, row.pgpKeyFingerprint, row.pgpKeyVerified, 4],
+        ] as const) {
+          if (!publicKey) continue;
+          const info = await publicInfo(publicKey).catch(() => null);
+          // Damaged, or not the key that was confirmed. It still says that a key was.
+          const damaged = !info || (verified && info.fingerprint !== pin) || (version === 6 && info.version !== 6);
+          keys.push(damaged
+            ? { publicKey, fingerprint: pin ?? "", version, capability: version === 6 ? "v6" : "v4", confirmed: Boolean(verified), encrypts: false, revoked: [] }
+            : {
+              publicKey, fingerprint: info.fingerprint, version: info.version, capability: capability(info), confirmed: Boolean(verified),
+              encrypts: Boolean(info.encryptionAlgorithm) && (!info.expires || info.expires * 1000 > Date.now()),
+              revoked: info.revoked
+            });
+        }
+      }
+      if (keys.length) out.set(address, keys);
+    }
+    return out;
+  }, false);
 }
 
 // A stored certificate is authoritative for its addresses. An unconfirmed or
@@ -277,11 +400,7 @@ export async function localRecipients(addresses: string[], sending: boolean, sig
     const unknown: string[] = [];
     // Use the same active signing material as pgpClient. A locked preview
     // keeps the compatible v4 choice until the user unlocks the ring.
-    const signingVersions = sign && isUnlocked()
-      ? new Set((await parseKeyring(requireUnlockedKeyMaterial())).activeKeys
-        .filter(({ info }) => !info.expires || info.expires * 1000 > Date.now())
-        .map(({ info }) => info.version))
-      : undefined;
+    const signingVersions = sign ? await signingVersionsNow() : undefined;
     for (const address of addresses) {
       const matches = rows.filter(row => row.emails?.some(e => e.value.trim().toLowerCase() === address.trim().toLowerCase())
         && (row.pgpKey || row.pgpKeyV6 || row.discoverySuppressed));
@@ -296,7 +415,7 @@ export async function localRecipients(addresses: string[], sending: boolean, sig
       }
       const keys = matches.length === 1 ? (await confirmedKeys(row)).filter(({ info }) =>
         info.encryptionAlgorithm && (!info.expires || info.expires * 1000 > Date.now())) : [];
-      const selected = keys.find(({ info }) => !sign || (signingVersions ? signingVersions.has(info.version) : info.version === 4));
+      const selected = keys.find(({ info }) => !signingVersions || signingVersions.has(info.version));
       if (!selected) {
         if (sending && keys.length) throw new Error("Unlock a compatible signing key or turn off signing for " + address + ".");
         if (sending) throw new Error("Check and confirm the PGP key for " + address + " in Contacts before sending.");

@@ -52,6 +52,7 @@ var tableClass = map[string]map[string]string{
 		"processed":   derived, "decisions": derived, "notifications": derived, "native_devices": derived,
 		"pull_notifications": derived, "deferrals": derived, "sorter_predictions": derived,
 		"sorter_corrections": derived, "snoozes": derived, "ooo_messages": derived, "ooo_senders": derived, "calendar_sealed_sends": derived,
+		"calendar_open_invites": derived, "calendar_invite_counts": derived,
 		// The replica tables (#677).
 		"sessions": derived, "session_revocations": derived, "auth_challenges": derived, "import_jobs": derived,
 		"security_windows": platform, "spent_challenges": platform, "replay_ids": platform, "replica_instances": platform,
@@ -72,6 +73,7 @@ var tableClass = map[string]map[string]string{
 		"org_block_requests": derived, "org_block_audit": derived, "org_block_spends": platform,
 		"forward_destinations": derived, "forward_settings": derived, "forward_audit": derived,
 		"forward_confirmation_admissions": derived, "forward_jobs": derived, "forward_attempts": derived, "forward_arrivals": derived, "forward_receipts": derived, "forward_redirect_arrivals": derived, "forward_redirect_grants": derived,
+		"calendar_keys": derived, "calendar_parts": derived, "calendar_invitations": derived, "calendar_missed": derived,
 		"deliveries": platform, "sealed": platform, "archived": platform, "limits": platform,
 	},
 	"cloudflare": {
@@ -95,6 +97,7 @@ var tableClass = map[string]map[string]string{
 		"org_storage": platform,
 		// Creation counts per org, like org_storage.
 		"masked_creations": platform,
+		"key_lookups":      derived,
 	},
 	"volumes": {
 		"documents": derived, "doc_keys": org, "accounts": org,
@@ -118,21 +121,21 @@ var fileClass = map[string]string{
 	"imap-config.json": absent, "tuning.md": derived, "carddav-auth.json": derived, "carddav-client.json": derived,
 	"contacts.json": derived, "groups.json": derived, "rules.json": derived, "send_as_aliases.json": derived,
 	"pgp-discovery.json": derived, "pgp-discovery-suppressions.json": derived,
-	"kycalendar-invitations.json": derived, "kycalendar-flags.json": derived, "kycalendar-deferred.json": derived, "incoming-encryption.json": derived, "sealed-backlog-*.json": derived,
+	"kycalendar-invitations.json": derived, "kycalendar-flags.json": derived, "kycalendar-deferred.json": derived, "incoming-encryption.json": derived, "sealed-backlog-*.json": derived, "stored-copies-*.json": derived,
 	// Per mailbox.
 	"mailcache.json": derived, "native-mailbox.json": derived, "outbox-idle": derived,
 	// Owner-keyed records in install directories.
 	"pickup": derived, "imports": derived, "contact-photos": derived,
 	// Whole-install recovery, backups and process coordination.
 	"native-restore-hold.json": platform, "native-restore-qualification.json": platform,
-	"native-restore-released.json": platform, "mfa-clear-all.done": platform, "mfa-clear-all.progress": platform,
+	"native-restore-released.json": platform, "native-recovery-run.json": platform, "native-recovery-progress.json": platform, "native-recovery-part-*.json": platform, "mfa-clear-all.done": platform, "mfa-clear-all.progress": platform,
 	"backups": platform, "mail-bulk.json": platform, "backup-operation.lock": platform,
 	"replica-volume.id": platform, "server-instance.lock": platform,
 	"recovery.pub": platform, "recovery-pin.generation": platform,
 	// Keys (SECRET_DIR): one per install.
 	"intent_input.key": platform, "complaint.pem": platform, "complaint.key": platform, "documents.key": platform, "native-relay.key": platform, "imap-config.key": platform, "totp-secret.key": platform,
 	"pgp-private-key.key": platform, "pickup-store.key": platform, "pairing.key": platform, "pow.key": platform,
-	"relay-identity.key": platform, "scheduled-send.key": platform, "push_relay_key": platform,
+	"relay-identity.key": platform, "scheduled-send.key": platform, "calendar-hash.key": platform, "push_relay_key": platform,
 	"apns_relay_key": platform, "notifications-vapid-private.pem": platform, "cloudflare-receiving.json": platform,
 	"cloudflare-receiving.host.json": platform, "bulk-backup.key": platform, "bulk-backup.repo": platform,
 	"imap-import.key": platform, "receiving-tls.key": platform, "rls-scope.key": platform, TombstoneKeyFile: platform, FeedbackDKIMKeyFile: platform,

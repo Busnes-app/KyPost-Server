@@ -82,7 +82,7 @@ func (p *Poller) passShared(_ context.Context, m mailbox.MailboxRef) (res passRe
 	if err != nil {
 		return passSkipped, err
 	}
-	if !u.Active || u.NativeMailboxSource == "" {
+	if !u.Active || u.Paused || u.NativeMailboxSource == "" {
 		return passSkipped, nil
 	}
 	if extra != "" {
@@ -126,7 +126,7 @@ func (p *Poller) tickShared(ctx context.Context, w *sharedWake, all []users.User
 	owner := map[mailbox.MailboxRef]string{}
 	var highest [2]int64
 	for _, u := range all {
-		if !u.Active || u.NativeMailboxSource == "" {
+		if !u.Active || u.Paused || u.NativeMailboxSource == "" {
 			continue
 		}
 		now := revisions[u.ID]

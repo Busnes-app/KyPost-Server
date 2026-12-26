@@ -53,6 +53,21 @@ afterEach(() => {
 });
 
 describe("App when KyPost is unavailable", () => {
+  it("says that the app is turned off, not that the person is signed out", async () => {
+    const off = new HttpError(403);
+    off.body = { code: "org_not_active" };
+    getJSON.mockImplementation(async (url: string) => {
+      if (url === "/api/auth/me") throw off;
+      return {};
+    });
+    renderApp();
+    expect(await screen.findByText("Krotri Mail is turned off for your organisation")).toBeTruthy();
+    expect(screen.getByText(/Nothing was deleted, and you have not been signed out/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /sign in/i })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Still turned off.")).toBeTruthy();
+  });
+
   for (const [name, failure] of [
     ["a 503", new HttpError(503)],
     ["a 429", new HttpError(429)],

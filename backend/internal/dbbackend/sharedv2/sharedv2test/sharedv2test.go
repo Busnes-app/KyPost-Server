@@ -48,7 +48,7 @@ func Setup(t testing.TB) *Env {
 	t.Setenv("CONFIG_DIR", filepath.Join(dir, "config"))
 	t.Setenv("SECRET_DIR", secret)
 	t.Setenv("KYPOST_TENANCY", "multi")
-	e := &Env{SuperURL: dbbackend.FreshDatabaseForTest(t)}
+	e := &Env{SuperURL: dbbackend.NewDatabaseForTest(t)}
 	key := make([]byte, 32)
 	_, _ = rand.Read(key)
 	for _, d := range []string{"secret", "state", "config"} {
@@ -74,7 +74,7 @@ func Setup(t testing.TB) *Env {
 	if err := Provision(context.Background(), e.Super, keys, []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: pub}}); err != nil {
 		t.Fatalf("provision: %v", err)
 	}
-	dbbackend.SetURLForTest(t, e.RoleURL("kypost"))
+	dbbackend.UseDatabaseForTest(t, e.RoleURL("kypost"))
 	return e
 }
 

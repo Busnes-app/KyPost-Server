@@ -128,3 +128,56 @@ test('Cc: arrows stop at both ends, Enter chooses; a pasted list lands as pasted
   await expect(ccChips).toHaveCount(0);
   await expect(compose.locator('.compose-token-field').first().locator('.compose-token-pill')).toHaveCount(0);
 });
+
+for (const [label, index] of [['To', 0], ['Cc', 1], ['Bcc', 2]]) {
+  test(`${label}: a complete address wins over a contact that contains it, unless an arrow key or a click picks that contact`, async ({ page }) => {
+    const compose = await openCompose(page);
+    const box = compose.getByRole('combobox', { name: `${label} recipients`, exact: true });
+    const added = compose.locator('.compose-token-field').nth(index).locator('.compose-token-pill-label');
+    const alan = compose.getByRole('option', { name: /Alan Ames/ });
+    const nothingHighlighted = async () => {
+      await expect(alan).toBeVisible();
+      await expect(compose.locator('[role=option][data-highlighted]')).toHaveCount(0);
+      expect(await box.getAttribute('aria-activedescendant')).toBeNull();
+    };
+
+    await box.pressSequentially('lan@example.test');
+    await nothingHighlighted();
+    // A pointer resting on the list picks nobody.
+    await alan.hover();
+    await nothingHighlighted();
+    await page.keyboard.press('Enter');
+    await expect(added).toHaveText(['lan@example.test']);
+    await expect(box).toBeFocused();
+
+    // The same with the answer for the whole address still on its way.
+    await box.pressSequentially('an');
+    await expect(alan).toBeVisible();
+    await page.route('**/api/contacts/search*', async (route) => { await new Promise((r) => setTimeout(r, 1500)); await route.continue(); });
+    await box.pressSequentially('@example.test');
+    await page.keyboard.press('Tab');
+    await expect(added).toHaveText(['lan@example.test', 'an@example.test']);
+    await page.unroute('**/api/contacts/search*', { behavior: 'ignoreErrors' });
+
+    // Its own contact, in any case.
+    await box.pressSequentially('ALICE@example.test');
+    await expect(box).toHaveAttribute('aria-activedescendant', await compose.getByRole('option', { name: /Alice Able/ }).getAttribute('id'));
+    await page.keyboard.press('Tab');
+    await expect(added).toHaveText(['lan@example.test', 'an@example.test', 'Alice Able <alice@example.test>']);
+
+    // The arrow key, then leaving the field by a click.
+    await box.pressSequentially('n@example.test');
+    await nothingHighlighted();
+    await page.keyboard.press('ArrowDown');
+    await expect(alan).toHaveAttribute('data-highlighted', '');
+    await expect(box).toHaveAttribute('aria-activedescendant', await alan.getAttribute('id'));
+    await compose.locator('.ql-editor').click();
+    await expect(added.last()).toHaveText('Alan Ames <alan@example.test>');
+    await compose.getByRole('button', { name: 'Remove alan@example.test' }).click();
+
+    // A click.
+    await box.pressSequentially('an@example.test');
+    await alan.click();
+    await expect(added.last()).toHaveText('Alan Ames <alan@example.test>');
+  });
+}

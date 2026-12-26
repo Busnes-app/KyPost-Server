@@ -456,7 +456,7 @@ BEGIN
 END
 $fn$;
 
--- #10: retires one mailbox's finished rows past BodyRetention (30 days), the
+-- #10: retires one mailbox's finished rows past BodyRetention (15 days), the
 -- mailbox being the one the caller's verified mailbox capability names:
 --  - outbox jobs whose every delivery is accepted or failed, with no Sent
 --    copy still reserved and no accounting work left, created before then;
@@ -481,7 +481,7 @@ AS $fn$
 DECLARE
     v_org    TEXT;
     v_mbx    TEXT;
-    v_cutoff BIGINT := pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT - 2592000;
+    v_cutoff BIGINT := pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT - 1296000;
     v_jobs   TEXT[];
     v_ids    BIGINT[];
 BEGIN

@@ -12,6 +12,11 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
+// bodySweepObjects is how many objects and marks one pass of the body sweep handles, over every
+// mailbox: the bucket's requests are shared with everybody's mail, and the first pass after a
+// long pause or a shorter retention can find very many. The next pass goes on.
+const bodySweepObjects = 5000
+
 // UseObjects sets the deployment's message-body store (MH11, multi only): the purge empties
 // its prefixes and StartBodySweeper runs over it.
 func (s *Server) UseObjects(o *vol.Object) { s.objects = o }
@@ -50,7 +55,8 @@ func (s *Server) StartBodySweeper(ctx context.Context) {
 // sweepBodies is one pass over every native mailbox. One mailbox's failure is logged and
 // skipped, so it cannot stop the others' cleanup. Purged mailboxes have already had their
 // storage and object prefixes removed by runPurges and are skipped without error. complete
-// is false when a mailbox was not checked, so lost may be too low.
+// is false when a mailbox was not checked, so lost may be too low. While a restore hold stands
+// nothing is deleted, and no unnamed object is recorded: its retention starts after the release.
 func (s *Server) sweepBodies(ctx context.Context) (deleted, lost int, complete bool) {
 	all, err := s.ssoLifecycle.NativeMailboxesWithoutAddresses()
 	if err != nil {
@@ -65,6 +71,8 @@ func (s *Server) sweepBodies(ctx context.Context) (deleted, lost int, complete b
 			return 0, 0, false
 		}
 	}
+	_, held := s.heldEpoch()
+	left := bodySweepObjects
 	complete = true
 	for _, m := range all {
 		if ctx.Err() != nil {
@@ -83,7 +91,9 @@ func (s *Server) sweepBodies(ctx context.Context) (deleted, lost int, complete b
 		}
 		if err == nil {
 			var n int
-			n, err = box.SweepBodies(ctx)
+			if !held {
+				n, err = box.SweepBodies(ctx, &left)
+			}
 			deleted += n
 			if err == nil {
 				var waiting int

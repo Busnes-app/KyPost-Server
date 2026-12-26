@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 )
 
 const releaseIssuer = "https://idp.example"
@@ -128,6 +129,77 @@ func TestReleaseFloorPredicate(t *testing.T) {
 		err := s.CheckNativeReleaseFloor(releaseIssuer, "subject", DirectoryState{Revision: c.rev, Active: c.active})
 		if errors.Is(err, ErrNativeReleaseFloor) != c.refuse || err != nil && !c.refuse {
 			t.Errorf("%+v: %v", c, err)
+		}
+	}
+}
+
+// The point read answers as the whole-lifecycle read did: in the JSON files, in the
+// authority database (SQLite or PostgreSQL) and inside a write that already put a record.
+func TestReleaseFloorPointRead(t *testing.T) {
+	for name, s := range map[string]*LifecycleStore{
+		"json":     NewLifecycleStore(t.TempDir()).staged(),
+		"database": NewLifecycleStore(t.TempDir()),
+	} {
+		t.Run(name, func(t *testing.T) {
+			active := DirectoryState{Revision: 5, Active: true}
+			check := func(subject string, want error) {
+				t.Helper()
+				if err := s.CheckNativeReleaseFloor(releaseIssuer, subject, active); !errors.Is(err, want) || want == nil && err != nil {
+					t.Fatalf("%s: %v, want %v", subject, err, want)
+				}
+			}
+			check("subject", nil) // nothing recorded yet
+			if err := s.RecordNativeReleaseFloors(releaseIssuer, map[string]NativeReleaseFloor{"subject": {Revision: 5}, "other": {Revision: 5, Active: true}}); err != nil {
+				t.Fatal(err)
+			}
+			check("subject", ErrNativeReleaseFloor)
+			check("other", nil)
+			check("absent", nil)
+			if err := s.CheckNativeReleaseFloor("https://other.example", "subject", active); err != nil {
+				t.Fatal("another issuer's floor applied:", err)
+			}
+			if err := s.update(func(w authorityWriter) error {
+				f, err := w.Lifecycle()
+				if err != nil {
+					return err
+				}
+				f.ReleaseFloors[directoryKey(releaseIssuer, "subject")] = NativeReleaseFloor{Revision: 9}
+				if err := w.PutLifecycle(f); err != nil {
+					return err
+				}
+				if floor, ok, err := w.ReleaseFloor(releaseIssuer, "subject"); err != nil || !ok || floor.Revision != 9 {
+					t.Errorf("floor put in this write read back as %+v %v %v", floor, ok, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// An unreadable floor or store is an error, never "no floor".
+func TestReleaseFloorDamageRefuses(t *testing.T) {
+	for _, c := range []struct {
+		damage string
+		want   error
+	}{
+		{"UPDATE release_floors SET value = 'damaged'", ErrNativeProvisioning},
+		{"UPDATE meta SET value = '2' WHERE key = 'format'", ErrNativeMigration},
+	} {
+		dir := t.TempDir()
+		s := NewLifecycleStore(dir)
+		if err := s.RecordNativeReleaseFloors(releaseIssuer, map[string]NativeReleaseFloor{"subject": {Revision: 5}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ssotest.DamageAuthority(dir, c.damage); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.load(); !errors.Is(err, c.want) {
+			t.Fatalf("%s: the whole read answered %v, want %v", c.damage, err, c.want)
+		}
+		if err := s.CheckNativeReleaseFloor(releaseIssuer, "subject", DirectoryState{Revision: 5, Active: true}); !errors.Is(err, c.want) {
+			t.Fatalf("%s: %v, want %v", c.damage, err, c.want)
 		}
 	}
 }

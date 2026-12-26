@@ -46,7 +46,9 @@ const pgExternalCellSchema = externalCellDDL + `
  ON CONFLICT(id) DO NOTHING;
  INSERT INTO meta(key,value) SELECT 'external_cell_budget_seeded','1' WHERE EXISTS(SELECT 1 FROM send_ledger) ON CONFLICT(key) DO NOTHING;`
 
-func externalBudget(used, limit int) ExternalCellBudget {
+// externalBudget words used against what ordinary mail may use: limit without reserve.
+func externalBudget(used, limit, reserve int) ExternalCellBudget {
+	limit -= reserve
 	b := ExternalCellBudget{Scope: "cell", Used: used, Limit: limit, Remaining: max(limit-used, 0), Available: true}
 	if used >= limit {
 		b.Threshold = 100
@@ -105,9 +107,10 @@ func (s *Store) EnsureExternalCellBudget(ctx context.Context, ordinary time.Time
 
 // SpendExternalCell runs under the existing global writer gate, across orgs
 // and replicas. Charge before a durable transport claim; retries retain the
-// same immutable delivery ID. A hold changes no outbox attempt or deadline.
-func (s *Store) SpendExternalCell(ctx context.Context, id string, recipients, limit int, ordinary time.Time) (ExternalCellBudget, error) {
-	if s == nil || id == "" || recipients < 0 || limit <= 0 {
+// same immutable delivery ID. A hold changes no outbox attempt or deadline. reserve is the part of
+// limit this message must leave alone.
+func (s *Store) SpendExternalCell(ctx context.Context, id string, recipients, limit, reserve int, ordinary time.Time) (ExternalCellBudget, error) {
+	if s == nil || id == "" || recipients < 0 || limit <= 0 || reserve < 0 || reserve >= limit {
 		return ExternalCellBudget{}, errors.New("outside sending budget unavailable")
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -148,14 +151,14 @@ func (s *Store) SpendExternalCell(ctx context.Context, id string, recipients, li
 		return ExternalCellBudget{}, errors.New("outside sending budget delivery changed")
 	}
 	usedBefore := used
-	refused := used > limit || !charged && recipients > limit-used
+	refused := used > limit || !charged && recipients > limit-reserve-used
 	if !charged && !refused && recipients > 0 {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO external_cell_send_ledger(id,at,recipients) VALUES(?,?,?)`, id, now, recipients); err != nil {
 			return ExternalCellBudget{}, err
 		}
 		used += recipients
 	}
-	b := externalBudget(used, limit)
+	b := externalBudget(used, limit, reserve)
 	previous, err := metaString(tx, "external_cell_budget_alert")
 	if err != nil {
 		return ExternalCellBudget{}, err
@@ -170,7 +173,7 @@ func (s *Store) SpendExternalCell(ctx context.Context, id string, recipients, li
 	if before != 0 && before != 80 && before != 100 {
 		return ExternalCellBudget{}, errors.New("outside sending budget alert state damaged")
 	}
-	before = min(before, externalBudget(usedBefore, limit).Threshold)
+	before = min(before, externalBudget(usedBefore, limit, reserve).Threshold)
 	if b.Threshold > before {
 		b.Alert = b.Threshold
 	}
@@ -186,8 +189,8 @@ func (s *Store) SpendExternalCell(ctx context.Context, id string, recipients, li
 	return b, nil
 }
 
-func (s *Store) ExternalCellUsage(ctx context.Context, limit int, ordinary time.Time) (ExternalCellBudget, error) {
-	if s == nil || limit <= 0 {
+func (s *Store) ExternalCellUsage(ctx context.Context, limit, reserve int, ordinary time.Time) (ExternalCellBudget, error) {
+	if s == nil || limit <= 0 || reserve < 0 || reserve >= limit {
 		return ExternalCellBudget{}, errors.New("outside sending budget unavailable")
 	}
 	now, err := s.SendNow(ctx, ordinary)
@@ -211,7 +214,7 @@ func (s *Store) ExternalCellUsage(ctx context.Context, limit int, ordinary time.
 			return ExternalCellBudget{}, err
 		}
 		if !rows {
-			return externalBudget(0, limit), nil
+			return externalBudget(0, limit, reserve), nil
 		}
 	}
 	if seeded != "1" {
@@ -221,5 +224,5 @@ func (s *Store) ExternalCellUsage(ctx context.Context, limit int, ordinary time.
 	if err := s.db.QueryRowContext(ctx, `SELECT coalesce(sum(recipients),0) FROM external_cell_send_ledger WHERE at>?`, now.Unix()-sendDay).Scan(&used); err != nil {
 		return ExternalCellBudget{}, err
 	}
-	return externalBudget(used, limit), nil
+	return externalBudget(used, limit, reserve), nil
 }

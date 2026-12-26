@@ -69,7 +69,7 @@ const (
 	passWaiting                   // work that waits for a time or for somebody: again after a backoff, or as soon as new mail comes
 	passMore                      // it handed over mail, and may have stopped before a body it could not read: again at once
 	passFailed                    // a message failed, was deferred, or holds the checkpoint: again after a backoff
-	passSkipped                   // the mailbox may not be passed now (disabled): left as it is
+	passSkipped                   // the mailbox may not be passed now (disabled or paused): left as it is; a change of the account owes a pass
 )
 
 type wakeItem struct {

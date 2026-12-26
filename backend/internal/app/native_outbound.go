@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"sync"
 	"time"
@@ -64,6 +65,8 @@ func startNativeOutbound(ctx context.Context, d runDeps) <-chan struct{} {
 			a := sendadmit.Admitter{Store: d.store, Tenancy: d.tenancy, StaffOrg: d.staffOrg, LocalDomains: sender.Domains.InternalSendDomains()}
 			return a.Admit(ctx, id, u, recipients, install, now)
 		}
+		sender.Sealed = d.sealed
+		sender.Arrived = d.localReplies
 	}
 	return startNativeOutboundRuntime(ctx, d, sender)
 }
@@ -71,8 +74,24 @@ func startNativeOutbound(ctx context.Context, d runDeps) <-chan struct{} {
 func startNativeOutboundRuntime(ctx context.Context, d runDeps, sender sso.NativeOutbound) <-chan struct{} {
 	done := make(chan struct{})
 	life := sso.NewLifecycleStore(sender.ConfigDir)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		wait := time.NewTimer(finishOutboxFirst)
+		defer wait.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-wait.C:
+				finishOutbox(ctx, d, sender, life)
+				wait.Reset(finishOutboxEvery)
+			}
+		}
+	}()
 	go func() {
 		defer close(done)
+		defer func() { <-finished }()
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		quiet := map[string]outboxQuietEntry{}
@@ -210,6 +229,55 @@ func startNativeOutboundRuntime(ctx context.Context, d runDeps, sender sso.Nativ
 		}
 	}()
 	return done
+}
+
+// finishOutbox runs hourly: often enough that a message the server stopped comes back the same
+// hour, and seldom enough to look at every mailbox. A person who saw their message refused has
+// had time to send it again from the open window.
+const (
+	finishOutboxFirst = 10 * time.Minute
+	finishOutboxEvery = time.Hour
+)
+
+// finishOutboxMax is what one mailbox may take of a pass, so that a stuck one doesn't hold up
+// those after it. A large message must fit. A var for tests.
+var finishOutboxMax = 5 * time.Minute
+
+// finishOutbox ends the messages of every mailbox that no attempt will end
+// (sso.NativeOutbound.Finish).
+// ponytail: each replica looks; whoever commits first ends a message, the others find nothing.
+func finishOutbox(ctx context.Context, d runDeps, sender sso.NativeOutbound, life *sso.LifecycleStore) {
+	all, err := d.users.List()
+	var mailboxes []sso.NativeMailbox
+	if err == nil {
+		mailboxes, err = life.NativeMailboxesWithoutAddresses()
+	}
+	if err != nil {
+		d.logger.Error("unfinished outgoing mail waits", "error", "account storage unavailable")
+		return
+	}
+	dirs := map[string]string{}
+	var paths []string
+	for _, m := range mailboxes {
+		dirs[m.ID] = filepath.Join(m.Dir, "mailbox")
+		paths = append(paths, dirs[m.ID])
+	}
+	// A mailbox without a hint, as every SQLite file, is looked at.
+	hints, _ := mailbox.HasPendingOutboundMany(ctx, paths)
+	for _, id := range outboxMailboxes(all, mailboxes) {
+		if ctx.Err() != nil {
+			return
+		}
+		if hint, ok := hints[dirs[id]]; ok && !hint.Unfinished {
+			continue
+		}
+		one, cancel := context.WithTimeout(ctx, finishOutboxMax)
+		err := sender.Finish(one, id)
+		cancel()
+		if err != nil && ctx.Err() == nil && !errors.Is(err, sso.ErrNativeRestoreHold) {
+			d.logger.Error("unfinished outgoing mail waits; it is tried again within the hour", "target", id, "error", "mailbox storage unavailable")
+		}
+	}
 }
 
 // drainOutbox recovers up to 50 of mailboxID's pending outbox jobs.

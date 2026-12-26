@@ -169,7 +169,7 @@ func nativeMailboxes(f nativeAssignments, keep func(user string) bool) []NativeM
 	mailboxes := []NativeMailbox{}
 	for _, id := range slices.Sorted(maps.Keys(f.stored.Mailboxes)) {
 		m := f.stored.Mailboxes[id]
-		box := NativeMailbox{ID: id, User: f.stored.Accounts[directoryKey(m.Owner.Issuer, m.Owner.Subject)].PrimaryMailbox, Kind: m.Kind, State: m.State, Prepared: m.Source != "", Addresses: append([]NativeAddress{}, addresses[id]...), QuotaBytes: m.Limits.PayloadBytes}
+		box := NativeMailbox{ID: id, User: f.stored.Accounts[m.account()].PrimaryMailbox, Kind: m.Kind, State: m.State, Prepared: m.Source != "", Addresses: append([]NativeAddress{}, addresses[id]...), QuotaBytes: m.Limits.PayloadBytes}
 		if !keep(box.User) {
 			continue
 		}
@@ -183,7 +183,8 @@ func nativeMailboxes(f nativeAssignments, keep func(user string) bool) []NativeM
 
 // ReconcileNativeAddresses is the worker's level-triggered pass. It first
 // validates the whole store, then commits only when an address state diverged
-// from the rule (for example after a retired domain is re-added), so a
+// from the rule (for example after a retired domain is re-added), or the
+// hand-over rule changes a mailbox, which an error kept from it before, so a
 // healthy ledger is not rewritten; it always retries routes_pending.
 func (s *LifecycleStore) ReconcileNativeAddresses(ctx context.Context) error {
 	// The pass runs every minute and almost always changes nothing: decide that under the
@@ -196,7 +197,11 @@ func (s *LifecycleStore) ReconcileNativeAddresses(ctx context.Context) error {
 		return err
 	}
 	defer release()
-	return s.authority().Update(ctx, func(w authorityWriter) error {
+	decided, err := s.decide(ctx, "", allMailboxes, nil)
+	if err != nil {
+		return err
+	}
+	return s.updateDirectory(ctx, decided, func(w authorityWriter) error {
 		// Whole-store validation (owner decision Q5): a failure refuses this
 		// pass's writes only; the worker logs it.
 		if err := w.Check(); err != nil {
@@ -206,13 +211,16 @@ func (s *LifecycleStore) ReconcileNativeAddresses(ctx context.Context) error {
 		if err != nil || len(f.Accounts) == 0 {
 			return err
 		}
+		if err := decided.into(&f); err != nil {
+			return err
+		}
 		l := f.ledger(directory)
 		before := maps.Clone(l.Addresses)
 		inactive, err := s.syncAddressStates(&l, directory)
 		if err != nil {
 			return err
 		}
-		if maps.EqualFunc(before, l.Addresses, func(a, b nativeLedgerAddress) bool { return a.State == b.State && a.Generation == b.Generation }) {
+		if len(decided) == 0 && maps.EqualFunc(before, l.Addresses, func(a, b nativeLedgerAddress) bool { return a.State == b.State && a.Generation == b.Generation }) {
 			return w.MarkRoutesPending(inactive)
 		}
 		return s.writeNative(w, f, nil, true)
@@ -228,12 +236,13 @@ func (s *LifecycleStore) addressesSettled(ctx context.Context) (bool, error) {
 	}
 	defer release()
 	settled := false
+	var f nativeAssignments
+	var directory map[string]DirectoryState
 	err = s.authority().View(ctx, func(r authorityReader) error {
 		if err := r.Check(); err != nil {
 			return err
 		}
-		f, directory, err := r.Snapshot()
-		if err != nil {
+		if f, directory, err = r.Snapshot(); err != nil {
 			return err
 		}
 		if len(f.Accounts) == 0 {
@@ -249,7 +258,11 @@ func (s *LifecycleStore) addressesSettled(ctx context.Context) (bool, error) {
 		settled = len(inactive) == 0 && maps.EqualFunc(before, l.Addresses, func(a, b nativeLedgerAddress) bool { return a.State == b.State && a.Generation == b.Generation })
 		return nil
 	})
-	return settled, err
+	if err != nil || !settled || s.Shared == nil {
+		return settled, err
+	}
+	decided, err := s.passOn(ctx, f, directory, "", allMailboxes(f))
+	return err == nil && len(decided) == 0, err
 }
 
 // AddNativeAlias gives an everyday identity's mailbox a new address. Records
@@ -324,7 +337,7 @@ func (l nativeLedger) aliasOwner(mailboxID, address string, directory map[string
 	if !ok {
 		return ErrNativeAddressUnknown
 	}
-	key := directoryKey(m.Owner.Issuer, m.Owner.Subject)
+	key := m.account()
 	return everydayOwner(l.Accounts[key], directory[key], address, directory)
 }
 
@@ -395,7 +408,9 @@ func (s *LifecycleStore) changeNativeAddress(ctx context.Context, stateRoot, add
 		return NativeAddress{}, err
 	}
 	x, exists := f.stored.Addresses[address]
-	if !exists {
+	// A purge writes its tombstones before its ledger commit: stopped in between, it leaves
+	// a reserved address that must not pass on.
+	if !exists || x.State == "reserved" {
 		if err := s.tombstoned(address); err != nil {
 			return NativeAddress{}, err
 		}

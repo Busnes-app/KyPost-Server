@@ -1,0 +1,3 @@
+Changed
+
+- **Background work follows the shared-table layout (KyPost database redesign; not used at runtime yet).** On that layout the poller works on a mailbox seconds after a change in it instead of visiting every mailbox each round, and also after a change of the account's settings or keys. Sending, message cleanup, the check for lost messages, storage usage, device routing and the conversation index find their work with a query each; a full cleanup visit of every mailbox runs once a day. A search over all fields finds an end-to-end encrypted message by its sender, recipients and subject only, without reading it. `KYPOST_WAKE_WORKERS` sets how many mailboxes the poller works on at once. No release switches the layout on yet, and today's layout is unchanged.

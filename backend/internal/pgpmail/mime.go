@@ -4,11 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
+	"net/mail"
 	"net/textproto"
+	"slices"
+	"strings"
 
 	"github.com/ProtonMail/gopenpgp/v3/crypto"
 
@@ -25,6 +30,12 @@ import (
 // content because it exists to let a receiving client opportunistically pick up
 // the sender's public key without decrypting anything.
 var envelopeHeaderOrder = []string{"From", "To", "Cc", "Bcc", "Subject", "Autocrypt", "Date", "Message-ID", "Reply-To", "In-Reply-To", "References"}
+
+// OuterHeader reports whether an encrypted message still shows header name as it was. The
+// Subject outside is a placeholder, and any other header may be inside only.
+func OuterHeader(name string) bool {
+	return !strings.EqualFold(name, "Subject") && slices.ContainsFunc(envelopeHeaderOrder, func(h string) bool { return strings.EqualFold(h, name) })
+}
 
 // splitMessage separates a raw RFC 5322 message (as produced by
 // mailmsg.Message.Build()) into its preserved envelope headers and its inner
@@ -83,7 +94,8 @@ func writeEnvelopeHeaders(w io.Writer, envelope textproto.MIMEHeader) {
 // for the outer subject of pickup notifications so the real subject never
 // travels in cleartext. It comes from the build's ky-ui brand profile (Ky's
 // "[Encrypted] Email Sent by KyPost", also the pre-rename subject, or the hosted
-// build's Krotri one), and nothing here compares against any, so all read the same.
+// build's Krotri one). Nothing decides by comparing against it, so all read the same; "Run
+// rules now" only counts by it.
 var OuterPlaceholderSubject = brand.EncryptedMailSubject()
 
 // protectContent wraps an inner MIME content part (a Content-Type header line
@@ -98,13 +110,23 @@ var OuterPlaceholderSubject = brand.EncryptedMailSubject()
 // Scope is deliberately Subject-only (LAMPS baseline). Hand-assembled rather
 // than via a mime/multipart.Writer: CreatePart injects its own header
 // separator and would corrupt the byte-verbatim nested content.
-func protectContent(content []byte, subject string, arrival bool) []byte {
+//
+// autoSubmitted is the message's own Auto-Submitted, "" for a person's: the envelope never
+// shows that a message is an automatic reply, so it says so in here. readable names who got
+// the message readable; see EncryptOwnCopyMIME.
+func protectContent(content []byte, subject, autoSubmitted string, arrival bool, readable string) []byte {
 	subject = mailmsg.FoldEncodedWords(mailmsg.SanitizeHeaderValue(subject))
 	boundary := randomBoundary()
 
 	var msg bytes.Buffer
+	if readable != "" {
+		msg.WriteString("X-KyPost-Readable-Recipients: " + mailmsg.SanitizeHeaderValue(readable) + "\r\n")
+	}
 	if subject != "" {
 		msg.WriteString("Subject: " + subject + "\r\n")
+	}
+	if autoSubmitted != "" {
+		msg.WriteString("Auto-Submitted: " + mailmsg.SanitizeHeaderValue(autoSubmitted) + "\r\n")
 	}
 	msg.WriteString(`Content-Type: multipart/mixed; boundary="` + boundary + `"; protected-headers="v1"`)
 	if arrival {
@@ -140,22 +162,76 @@ func protectContent(content []byte, subject string, arrival bool) []byte {
 // non-nil signer signs the content before encryption, so the recipient
 // verifies it while decrypting.
 func EncryptMIME(plaintext []byte, recipientArmoredPubKeys []string, signer *Identity) ([]byte, error) {
-	return encryptMIME(plaintext, recipientArmoredPubKeys, signer, false, false)
+	return encryptMIME(plaintext, recipientArmoredPubKeys, signer, false, false, false)
+}
+
+// EncryptLikeApps is EncryptMIME with the envelope the web app writes: its separator, and no
+// Message-ID. Both are visible, and mail that waits in the outbox may show nothing else
+// (outboundscan.SealedMail).
+func EncryptLikeApps(plaintext []byte, recipientArmoredPubKeys []string) ([]byte, error) {
+	wire, err := EncryptMIME(plaintext, recipientArmoredPubKeys, nil)
+	if err != nil {
+		return nil, err
+	}
+	message, err := mail.ReadMessage(bytes.NewReader(wire))
+	if err != nil {
+		return nil, err
+	}
+	_, params, err := mime.ParseMediaType(message.Header.Get("Content-Type"))
+	if err != nil {
+		return nil, err
+	}
+	id := make([]byte, 12)
+	_, _ = rand.Read(id) // never fails
+	if head, body, ok := bytes.Cut(wire, []byte("\r\n\r\n")); ok {
+		lines := slices.DeleteFunc(strings.Split(string(head), "\r\n"), func(line string) bool { return strings.HasPrefix(line, "Message-ID:") })
+		wire = append([]byte(strings.Join(lines, "\r\n")+"\r\n\r\n"), body...)
+	}
+	return bytes.ReplaceAll(wire, []byte(params["boundary"]), []byte("kypost-pgp-boundary-"+hex.EncodeToString(id))), nil
 }
 
 // EncryptStoredMIME preserves the complete original RFC 5322 bytes inside the
 // encrypted MIME entity, including trace headers and sender signatures. It
 // does not sign on behalf of the original sender.
 func EncryptStoredMIME(plaintext []byte, publicKey string, more ...string) ([]byte, error) {
-	return encryptMIME(plaintext, append([]string{publicKey}, more...), nil, true, false)
+	return encryptMIME(plaintext, append([]string{publicKey}, more...), nil, true, false, false)
 }
 
 // EncryptArrivalMIME adds a protection label only inside the new edge ciphertext.
 func EncryptArrivalMIME(plaintext []byte, publicKey string, more ...string) ([]byte, error) {
-	return encryptMIME(plaintext, append([]string{publicKey}, more...), nil, true, true)
+	return encryptMIME(plaintext, append([]string{publicKey}, more...), nil, true, true, false)
 }
 
-func encryptMIME(plaintext []byte, recipientArmoredPubKeys []string, signer *Identity, preserveOriginal, arrival bool) ([]byte, error) {
+// EncryptOwnCopyMIME is EncryptStoredMIME for the account's own copy of a message it sent
+// readable: inside the ciphertext, X-KyPost-Readable-Recipients names To, Cc and Bcc, as
+// webmail does for its own Sent copies. The reader's "encrypted" is about how the message
+// went out, not about how this copy is stored.
+func EncryptOwnCopyMIME(plaintext []byte, publicKey string, more ...string) ([]byte, error) {
+	return encryptMIME(plaintext, append([]string{publicKey}, more...), nil, true, false, true)
+}
+
+// recipientList is every address in To, Cc and Bcc. A line that can't be parsed leaves an
+// entry that is no address: readers then say that someone can't be shown.
+func recipientList(envelope textproto.MIMEHeader) string {
+	var all []string
+	for _, name := range []string{"To", "Cc", "Bcc"} {
+		for _, line := range envelope.Values(name) {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			list, err := mail.ParseAddressList(line)
+			if err != nil {
+				all = append(all, "unknown")
+			}
+			for _, a := range list {
+				all = append(all, a.Address)
+			}
+		}
+	}
+	return strings.Join(all, ", ")
+}
+
+func encryptMIME(plaintext []byte, recipientArmoredPubKeys []string, signer *Identity, preserveOriginal, arrival, readable bool) ([]byte, error) {
 	if len(recipientArmoredPubKeys) == 0 {
 		return nil, errors.New("pgpmail: at least one recipient key required")
 	}
@@ -170,8 +246,12 @@ func encryptMIME(plaintext []byte, recipientArmoredPubKeys []string, signer *Ide
 	if realSubject != "" {
 		envelope.Set("Subject", OuterPlaceholderSubject)
 	}
-	if realSubject != "" || arrival {
-		content = protectContent(content, realSubject, arrival)
+	recipientsRead := ""
+	if readable {
+		recipientsRead = recipientList(envelope)
+	}
+	if realSubject != "" || arrival || recipientsRead != "" {
+		content = protectContent(content, realSubject, envelope.Get("Auto-Submitted"), arrival, recipientsRead)
 	}
 
 	recipients, err := crypto.NewKeyRing(nil)

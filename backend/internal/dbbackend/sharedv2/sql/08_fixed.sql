@@ -38,6 +38,9 @@ SELECT v.nsp, v.rel, v.class,
 FROM (VALUES
     ('kypost_catalog', 'stores', 'select', NULL),
     ('kypost_catalog', 'releases', 'select', NULL),
+    ('kypost_catalog', 'commit_marks', 'dml', NULL),
+    ('kypost_catalog', 'devices', 'select', NULL),
+    ('kypost_catalog', 'devices_unlisted', 'select', NULL),
 
     ('kypost_volumes', 'accounts', 'rls', 'USR(id)'),
     ('kypost_volumes', 'documents', 'rls', 'USR(owner)'),
@@ -68,6 +71,10 @@ FROM (VALUES
     ('kypost_ingress', 'forward_receipts', 'rls', 'USR(owner)'),
     ('kypost_ingress', 'forward_redirect_arrivals', 'rls', 'USR(owner)'),
     ('kypost_ingress', 'forward_redirect_grants', 'rls', 'USR(owner)'),
+    ('kypost_ingress', 'calendar_keys', 'rls', 'USR(owner)'),
+    ('kypost_ingress', 'calendar_parts', 'rls', 'USR(owner)'),
+    ('kypost_ingress', 'calendar_invitations', 'rls', 'USR(owner)'),
+    ('kypost_ingress', 'calendar_missed', 'rls', 'USR(owner)'),
 
     ('kypost_state', 'sessions', 'rls', 'USR(user_id)'),
     ('kypost_state', 'session_revocations', 'rls', 'USR(user_id)'),
@@ -82,6 +89,8 @@ FROM (VALUES
     ('kypost_state', 'direct_deliveries', 'rls', 'MBX(mailbox_id)'),
     ('kypost_state', 'ses_message_aliases', 'rls', 'canonical_id IN (SELECT m.message_id FROM kypost_state.ses_messages AS m)'),
     ('kypost_state', 'calendar_sealed_sends', 'rls', 'USR(user_id)'),
+    ('kypost_state', 'calendar_open_invites', 'rls', 'USR(user_id)'),
+    ('kypost_state', 'calendar_invite_counts', 'rls', 'USR(user_id)'),
     ('kypost_state', 'import_jobs', 'rls', 'USR(user_id)'),
     ('kypost_state', 'revoked_native_devices', 'rls', 'USR(user_id)'),
     ('kypost_state', 'spam_report_intents', 'rls', 'USR(actor_account_id)'),
@@ -134,6 +143,7 @@ FROM (VALUES
     ('kypost_tenancy', 'send_domains', 'select', NULL),
     ('kypost_tenancy', 'org_storage', 'select', NULL),
     ('kypost_tenancy', 'masked_creations', 'select', NULL),
+    ('kypost_tenancy', 'key_lookups', 'rls', 'ORG(org_id)'),
 
     ('kypost_native_authority', 'directory', 'rls_ro', '(issuer, subject) IN (SELECT s.issuer, s.subject FROM kypost_tenancy.subject_orgs AS s)'),
     ('kypost_native_authority', 'directory_primary_emails', 'rls_ro', '(issuer, subject) IN (SELECT s.issuer, s.subject FROM kypost_tenancy.subject_orgs AS s)'),
@@ -310,6 +320,9 @@ $seqs$;
 GRANT USAGE ON SCHEMA kypost_ingress, kypost_rls TO kypost_receiving;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA kypost_ingress TO kypost_receiving;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA kypost_ingress TO kypost_receiving;
+-- The mark an accepted message's transaction leaves (pgdialect.Settled).
+GRANT USAGE ON SCHEMA kypost_catalog TO kypost_receiving;
+GRANT INSERT ON kypost_catalog.commit_marks TO kypost_receiving;
 
 -- Purge workload: only the three purge functions (granted in 09).
 GRANT USAGE ON SCHEMA kypost_tenancy, kypost_mail, kypost_user_state TO kypost_purge;

@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS delivery_orgs (gateway TEXT NOT NULL, id TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS bindings (gateway TEXT NOT NULL, id TEXT NOT NULL, address TEXT NOT NULL, issuer TEXT NOT NULL, subject TEXT NOT NULL, mailbox TEXT NOT NULL, generation BIGINT NOT NULL, PRIMARY KEY(gateway,id,address), FOREIGN KEY(gateway,id) REFERENCES deliveries(gateway,id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS archived (gateway TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, digest TEXT NOT NULL, recipients TEXT NOT NULL, archived_at BIGINT NOT NULL, disposition TEXT NOT NULL CHECK(disposition IN ('imported','released','discarded','partially_released')), PRIMARY KEY(gateway,id));
 CREATE INDEX IF NOT EXISTS archived_at ON archived(archived_at);
+CREATE INDEX IF NOT EXISTS archived_recipients ON archived USING gin (string_to_array(lower(recipients),chr(10)));
 CREATE INDEX IF NOT EXISTS imported ON deliveries(gateway,id) WHERE state='imported';
 CREATE INDEX IF NOT EXISTS deliveries_pending_rowid ON deliveries(rowid) WHERE state='pending';
 CREATE INDEX IF NOT EXISTS bindings_mailbox ON bindings(mailbox,gateway,id);
@@ -25,7 +26,7 @@ CREATE TABLE IF NOT EXISTS sealed (gateway TEXT NOT NULL, id TEXT NOT NULL, mail
 ALTER TABLE sealed ADD COLUMN IF NOT EXISTS members TEXT NOT NULL DEFAULT 'null';
 `
 
-const pgIngressDDL = pgSchema + copyReceiptSchema + mailBlocksSchema + orgMailBlocksSchema + pgScanMigration + pgForwardQueueSchema + forwardConsentSchema + forwardAttemptSchema + forwardArrivalSchema + pgForwardFallbackVerdict + pgForwardAttemptRecipient + forwardOutcomeSchema + forwardRedirectSchema + pgForwardFeedbackOutcomeColumn
+var pgIngressDDL = pgSchema + copyReceiptSchema + mailBlocksSchema + orgMailBlocksSchema + pgScanMigration + pgForwardQueueSchema + forwardConsentSchema + forwardAttemptSchema + forwardArrivalSchema + pgForwardFallbackVerdict + pgForwardAttemptRecipient + forwardOutcomeSchema + forwardRedirectSchema + pgForwardFeedbackOutcomeColumn + pgCalendarPartsSchema
 
 // Kind is the catalog kind of an ingress.db.
 const Kind = "ingress"

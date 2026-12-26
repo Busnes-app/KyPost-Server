@@ -14,6 +14,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Tests run their stores on Postgres when KYPOST_TEST_DATABASE_URL is set: a store at a
@@ -54,6 +57,16 @@ func RequirePostgres(t testing.TB) {
 // using it must not run in parallel with other store tests of the same binary.
 func FreshDatabaseForTest(t testing.TB) string {
 	t.Helper()
+	fresh := NewDatabaseForTest(t)
+	UseDatabaseForTest(t, fresh)
+	return fresh
+}
+
+// NewDatabaseForTest creates the database of FreshDatabaseForTest and leaves this process where
+// it is: work an earlier test left behind (Owe) would create the catalog in a database that must
+// still be empty when it is provisioned. UseDatabaseForTest follows.
+func NewDatabaseForTest(t testing.TB) string {
+	t.Helper()
 	if !testing.Testing() {
 		panic("dbbackend: test hook called outside a test binary")
 	}
@@ -75,11 +88,7 @@ func FreshDatabaseForTest(t testing.TB) string {
 		t.Fatal(err)
 	}
 	u.Path = "/" + name
-	fresh := u.String()
-	SetURLForTest(t, fresh)
-	productionNames.Store(true)
 	t.Cleanup(func() {
-		productionNames.Store(false)
 		sharedLayoutSeen.Store(false) // seen in this database only
 		db, err := sql.Open("pgx", base)
 		if err == nil {
@@ -87,7 +96,65 @@ func FreshDatabaseForTest(t testing.TB) string {
 			_ = db.Close()
 		}
 	})
-	return fresh
+	return u.String()
+}
+
+// UseDatabaseForTest points this process at a NewDatabaseForTest database, with production
+// schema names, until the test ends.
+func UseDatabaseForTest(t testing.TB, rawURL string) {
+	t.Helper()
+	SetURLForTest(t, rawURL)
+	productionNames.Store(true)
+	t.Cleanup(func() { productionNames.Store(false) })
+}
+
+// LockTimeoutForTest makes this process's connections wait at most lock for a lock, as the
+// pool's own limit does on a larger scale.
+func LockTimeoutForTest(t testing.TB, lock time.Duration) {
+	t.Helper()
+	RequirePostgres(t)
+	u, err := url.Parse(current().url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	q.Set("lock_timeout", lock.String())
+	u.RawQuery = q.Encode()
+	SetURLForTest(t, u.String())
+}
+
+// NoLimitsForTest gives the test a database of its own that works but refuses LimitSessions:
+// its role can't read the settings.
+func NoLimitsForTest(t testing.TB) {
+	t.Helper()
+	RequirePostgres(t)
+	base, name := current().url, ""
+	run := func(raw string, statements ...string) {
+		t.Helper()
+		db, err := sql.Open("pgx", raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		for _, q := range statements {
+			if _, err := db.Exec(q); err != nil {
+				t.Error(q, err)
+			}
+		}
+	}
+	t.Cleanup(func() { // after the database is gone
+		if name != "" {
+			run(base, `DROP ROLE IF EXISTS `+name)
+		}
+	})
+	u, err := url.Parse(FreshDatabaseForTest(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	name = strings.TrimPrefix(u.Path, "/")
+	run(u.String(), `CREATE ROLE `+name+` LOGIN PASSWORD 'test'`, `ALTER DATABASE `+name+` OWNER TO `+name, `REVOKE ALL ON pg_catalog.pg_settings FROM PUBLIC`)
+	u.User = url.UserPassword(name, "test")
+	SetURLForTest(t, u.String())
 }
 
 // EnvTestPgBackRest names a program that BackupForTest runs with "backup" and then "restore":
@@ -156,42 +223,51 @@ func ResetPoolsForTest() {
 }
 
 // SetURLForTest points the process at rawURL ("" for SQLite) until the test ends.
+//
+// A switch to a Postgres database closes the pools of every other one, both ways: a process
+// has one database, and CheckConnections counts on that. A pool that stayed would open
+// connections by itself (EnvMinConns), and the check would take the other database for this
+// one, restored. A store opened there is of no use afterwards; open it again.
+//
+// A switch to SQLite closes none: no check runs there, and a store opened before it goes on.
 func SetURLForTest(t testing.TB, rawURL string) {
 	t.Helper()
 	if !testing.Testing() {
 		panic("dbbackend: test hook called outside a test binary")
 	}
-	swap := func(s *selection) {
+	swap := func(s *selection, own string) {
 		mu.Lock()
-		defer mu.Unlock()
 		if catalog != nil {
 			_ = catalog.Close()
 		}
+		var left []*pgxpool.Pool
+		for u, p := range pools {
+			if s.url != "" && u != s.url || u == own {
+				left = append(left, p)
+				delete(pools, u)
+				keyHoldSlots.Delete(p)
+			}
+		}
 		catalog, ready, served, selected = nil, false, false, s
+		mu.Unlock()
+		for _, p := range left {
+			p.Close()
+		}
 	}
 	mu.Lock()
 	old := selected
+	_, opened := pools[rawURL]
 	mu.Unlock()
 	if old == nil {
 		s := load()
 		old = &s
 	}
-	swap(&selection{url: rawURL, tenant: rawURL})
-	t.Cleanup(func() {
-		swap(old)
-		if rawURL == old.url {
-			return
-		}
-		// The test's own shared pool goes with it.
-		mu.Lock()
-		p := pools[rawURL]
-		keyHoldSlots.Delete(pools[rawURL])
-		delete(pools, rawURL)
-		mu.Unlock()
-		if p != nil {
-			p.Close()
-		}
-	})
+	swap(&selection{url: rawURL, tenant: rawURL}, "")
+	own := rawURL // the pool this test opens goes with it, also back to SQLite
+	if opened || rawURL == old.url {
+		own = ""
+	}
+	t.Cleanup(func() { swap(old, own) })
 }
 
 // SetURLsForTest is SetURLForTest with the shared_v2 layout's two roles: the stores' handles

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -195,6 +196,46 @@ func (s *Store) accountSnapshotByIDs(ctx context.Context, ids []string, filter b
 		return err
 	}
 	return tx.Commit()
+}
+
+// HoldPreparedStorage makes the account being published in table mode depend on the storage
+// prepared for it: both databases must still be there with that source, and nobody can drop
+// or replace them before this transaction ends. Only PublishPreparedSSOUser's prepare
+// callback may call it. The other side is mailbox's guard on dropping pending storage, which
+// takes the same rows FOR UPDATE and then looks for the account. In file mode it does
+// nothing: the directory fence alone covers that. Nor serving shared_v2, where no role a
+// server has can delete a mailbox's parent row or change its source.
+func (s *Store) HoldPreparedStorage(stateRoot, id, source string) error {
+	if s.activeAccounts == nil {
+		return nil
+	}
+	if shared, err := dbbackend.ServesShared(s.accountsContext); err != nil || shared {
+		return err
+	}
+	stateSchema, statePath, err := dbbackend.SchemaName(filepath.Join(stateRoot, "users", id, "state.db"))
+	if err != nil {
+		return err
+	}
+	_, mailPath, err := dbbackend.SchemaName(filepath.Join(stateRoot, "users", id, "mailbox", "mailbox.db"))
+	if err != nil {
+		return err
+	}
+	for _, path := range slices.Sorted(slices.Values([]string{mailPath, statePath})) { // the order in which a drop locks them
+		var held string
+		if err := s.activeAccounts.QueryRowContext(s.accountsContext, `SELECT path FROM kypost_catalog.stores WHERE path=? FOR KEY SHARE`, path).Scan(&held); errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: the prepared storage is gone", ErrNativeAccountConflict)
+		} else if err != nil {
+			return err
+		}
+	}
+	var stored string
+	if err := s.activeAccounts.QueryRowContext(s.accountsContext, `SELECT value FROM `+dbbackend.QuoteIdent(stateSchema)+`.meta WHERE key='mail_source'`).Scan(&stored); err != nil {
+		return err
+	}
+	if stored != source {
+		return fmt.Errorf("%w: the prepared storage was replaced", ErrNativeAccountConflict)
+	}
+	return nil
 }
 
 func serializationFailure(err error) bool {
@@ -434,4 +475,36 @@ func (s *Store) ListBySSOIssuer(issuer string) ([]User, error) {
 		return nil, err
 	}
 	return slices.DeleteFunc(all, func(u User) bool { return u.SSOIssuer != issuer }), nil
+}
+
+// LinkedSubjects reports which of subjects an account is linked to under any issuer, or
+// none. In table mode it reads the subject column alone, never an account record.
+func (s *Store) LinkedSubjects(subjects []string) (map[string]bool, error) {
+	linked := map[string]bool{}
+	if len(subjects) == 0 {
+		return linked, nil
+	}
+	if s.accounts != nil {
+		rows, err := s.accounts.QueryContext(context.Background(), `SELECT DISTINCT subject FROM accounts WHERE subject = ANY(?)`, subjects)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var subject string
+			if err := rows.Scan(&subject); err != nil {
+				return nil, err
+			}
+			linked[subject] = true
+		}
+		return linked, rows.Err()
+	}
+	err := s.withCachedUsers(func(all []User) {
+		for _, u := range all {
+			if slices.Contains(subjects, u.SSOSub) {
+				linked[u.SSOSub] = true
+			}
+		}
+	})
+	return linked, err
 }

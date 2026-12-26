@@ -40,10 +40,11 @@ SSO settings produced is kept, so a KyIdentity outage alone does not unpair a
 working KyCalendar. `no_peer`, refused client credentials, a bad answer or
 changed settings unpair at once. SSO off, or no pairing either way, is off.
 
-Off: `POST /api/calendar/itip/send` answers 404 `kycalendar_off` and nothing
-is forwarded. Outbound calls are HTTPS only, never follow a redirect, and
-never reach loopback, unspecified, link-local or multicast addresses; the
-host is resolved once and the checked address dialled.
+Off, and on every multi-tenant server: `POST /api/calendar/itip/send`
+answers 404 `kycalendar_off` and nothing is forwarded. Outbound calls are
+HTTPS only, never follow a redirect, and never reach loopback, unspecified,
+link-local or multicast addresses; the host is resolved once and the
+checked address dialled.
 
 `GET /api/admin/kycalendar` (administrators) reports `{source, connected,
 url, reason}`: `source` is `kyidentity`, `env` or empty; never the secret.
@@ -65,7 +66,7 @@ shared secret; headers via `Headers.Apply` / `FromRequest`.
 
 | Event type | Direction | Route |
 |---|---|---|
-| `kycalendar.itip.send` | KyCalendar → KyPost | `POST /api/calendar/itip/send` |
+| `kycalendar.itip.send` | KyCalendar → KyPost | `POST /api/calendar/itip/send` (self-hosted only) |
 | `kypost.itip.inbound` | KyPost → KyCalendar | `POST {KYPOST_KYCALENDAR_URL}/api/itip/inbound` |
 | `kypost.itip.respond` | KyPost → KyCalendar | `POST {KYPOST_KYCALENDAR_URL}/api/itip/respond` |
 | `kypost.task.flag` | KyPost → KyCalendar | `POST {KYPOST_KYCALENDAR_URL}/api/tasks/flag` |
@@ -104,6 +105,7 @@ Checks run in this order. Every refusal is `{"error","code"}`; codes are
 | 404 | `no_user` | No active account for `(issuer, sub)`, or its SSO link is revoked, or (native mail on) a dedicated administrator identity. |
 | 409 | `sending_off` | The user has not turned KyCalendar on. |
 | 409 | `no_mailbox` | No outgoing mail server configured. Native mailbox: native mail off, no domain relay, or the relay does not send for `from`'s domain. |
+| 409 | `encryption_required` | Hosted: a recipient is on the same server, so the message can't go to them as readable mail. Nothing was sent to anyone. Final: don't retry; reach members through KyCalendar itself. Only with `KYPOST_INTERNAL_ENCRYPTION=enforce`; with `report` the message is sent. |
 | 409 | `bad_from` | `from` is neither the account address nor a verified send-as alias. Native mailbox: `from` is not an active address of one of the user's own mailboxes. |
 | 422 | `bad_ics` | Not exactly one VCALENDAR whose single METHOD equals `method`, with VEVENTs sharing one UID and one mailto: ORGANIZER; over 1 MiB; a parameter value over 1 KiB; control characters. |
 | 409 | `bad_recipient` | REQUEST/CANCEL: `from` is not the ORGANIZER, or a recipient is not an ATTENDEE. REPLY: `from` is not an ATTENDEE, or a recipient is not the ORGANIZER. Case-insensitive. |
@@ -206,6 +208,7 @@ with a fresh event ID (KyPost does not retry it; the user does).
 | 400 `bad_partstat` | 400 `bad_partstat` |
 | 409 `conflict` | 409 `conflict` (reload and answer again) |
 | 507 `quota` | 507 `quota` |
+| 403 `address_changed` | 403 `address_changed` (final: the account's address is not the one its calendar was set up for) |
 | anything else, or unreachable | 502 `kycalendar_unavailable` |
 
 The route's own refusals: 400 `bad_request`/`bad_partstat` (partstat must be

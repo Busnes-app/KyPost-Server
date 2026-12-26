@@ -191,9 +191,12 @@ type TxOptions struct {
 	// lock included) with lock_timeout; a wait past it fails with SQLSTATE
 	// 55P03, which IsLockWait reports.
 	LockWait time.Duration
+	// Settle leaves a mark in the same round trip, so that a COMMIT which brings no answer
+	// is not taken for a failed one (pgdialect.Settled).
+	Settle bool
 }
 
-// IsLockWait reports a lock wait that ran past TxOptions.LockWait.
+// IsLockWait reports a lock wait that ran past TxOptions.LockWait or WaitForLock.
 func IsLockWait(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "55P03"
@@ -222,11 +225,19 @@ func ScopedTx(ctx context.Context, s Scope, o TxOptions, fn func(context.Context
 	if sel.tenant == "" {
 		return errors.New("dbbackend: scoped transactions need PostgreSQL")
 	}
-	return sharedTx(ctx, sel.tenant, func(c *pgx.Conn) (string, error) {
+	var mark string
+	if o.Settle && !o.ReadOnly {
+		mark = pgdialect.NewMark()
+	}
+	return sharedTx(ctx, sel.tenant, mark, func(c *pgx.Conn) (string, error) {
 		// Signed only once a connection is held, so time spent waiting for the
 		// pool (up to pgdialect.PoolWait) never eats into the capability's TTL.
 		exp := time.Now().Add(CapabilityTTL).Unix()
-		return beginScoped(c, s, o, exp, key.sign(s, exp))
+		begin, err := beginScoped(c, s, o, exp, key.sign(s, exp))
+		if err != nil || mark == "" {
+			return begin, err
+		}
+		return begin + "; " + pgdialect.MarkSQL(mark), nil
 	}, fn)
 }
 
@@ -242,12 +253,12 @@ func SystemTx(ctx context.Context, fn func(context.Context, pgx.Tx) error) error
 	if sel.tenant == "" {
 		return errors.New("dbbackend: system transactions need PostgreSQL")
 	}
-	return sharedTx(ctx, sel.tenant, func(*pgx.Conn) (string, error) {
+	return sharedTx(ctx, sel.tenant, "", func(*pgx.Conn) (string, error) {
 		return "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE", nil
 	}, fn)
 }
 
-func sharedTx(ctx context.Context, url string, begin func(*pgx.Conn) (string, error), fn func(context.Context, pgx.Tx) error) error {
+func sharedTx(ctx context.Context, url, mark string, begin func(*pgx.Conn) (string, error), fn func(context.Context, pgx.Tx) error) error {
 	mu.Lock()
 	pool, err := sharedLocked(url)
 	mu.Unlock()
@@ -255,7 +266,8 @@ func sharedTx(ctx context.Context, url string, begin func(*pgx.Conn) (string, er
 		return err
 	}
 	// clean=false: the borrow always gets the full session reset on release.
-	return pgdialect.WithCleanReadOnlyPGX(ctx, pool, func(ctx context.Context, c *pgx.Conn) (bool, error) {
+	committing := false
+	err = pgdialect.WithCleanReadOnlyPGX(ctx, pool, func(ctx context.Context, c *pgx.Conn) (bool, error) {
 		begin, err := begin(c)
 		if err != nil {
 			return false, err
@@ -270,12 +282,19 @@ func sharedTx(ctx context.Context, url string, begin func(*pgx.Conn) (string, er
 			}
 			return false, scrub(err, url)
 		}
+		began := time.Now()
 		if err := fn(ctx, tx); err != nil {
 			_ = tx.Rollback(context.WithoutCancel(ctx))
 			return false, err
 		}
-		return false, tx.Commit(ctx)
+		mark, err = pgdialect.CommitMarked(ctx, tx, mark, began)
+		committing = true
+		return false, err
 	})
+	if !committing {
+		return err
+	}
+	return pgdialect.Settle(pool, err, mark)
 }
 
 // ErrRescope refuses any Rescope other than the one transition it allows.
