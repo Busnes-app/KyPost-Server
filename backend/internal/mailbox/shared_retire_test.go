@@ -100,6 +100,10 @@ func TestRetireExpungedRemovesRowsAndPersonalFields(t *testing.T) {
 	}
 	// Written while the message was being deleted, so its delete did not see it.
 	decide(t, e, "mbxA", old)
+	notify(t, e, "mbxB", "mbxA", old, kept) // mbxB's owner reads mbxA too
+	// A phone's queue ends by age as well.
+	notify(t, e, "mbxA", "mbxA", live, expired)
+	notify(t, e, "mbxA", "mbxA", live, kept)
 	seedJobs(t, e, "mbxA")
 	seedJobs(t, e, "mbxB")
 	// A finished job's Sent copy that is expunged but still named stays too.
@@ -191,6 +195,9 @@ func TestRetireExpungedRemovesRowsAndPersonalFields(t *testing.T) {
 	if n := named(t, e, "mbxA", old); n != 0 {
 		t.Errorf("%d decisions still name who or what the retired message was", n)
 	}
+	if a, b := queued(t, e, "mbxA"), queued(t, e, "mbxB"); a != "x" || b != "-" {
+		t.Errorf("phone notifications left: %q and %q, want the recent one and a blank one", a, b)
+	}
 	if got := strings.Join(jobsOf(t, e, "mbxA"), ","); got != "j2,j3,j4,j5" {
 		t.Errorf("jobs left = %s, want j2,j3,j4,j5", got)
 	}
@@ -237,6 +244,28 @@ func decide(t *testing.T, e *sharedv2test.Env, mbx string, id int64) {
 	}
 }
 
+// notify queues one phone notification about message id of mbx for scope, as the store does.
+func notify(t *testing.T, e *sharedv2test.Env, scope, mbx string, id int64, created string) {
+	t.Helper()
+	if _, err := e.Super.Exec(context.Background(), `INSERT INTO kypost_user_state.pull_notifications
+ (org_id, scope_id, seq, title, body, data, created_at, message_ref)
+ SELECT $1, $2, (SELECT count(*) + 1 FROM kypost_user_state.pull_notifications WHERE scope_id = $2), 'a@example.org', 'hello', '{"sender":"a@example.org"}',
+ to_char(to_timestamp(`+created+`) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), 'n1:' || ref_gen_token || ':' || $4::bigint
+ FROM kypost_mail.mailboxes WHERE org_id = $1 AND mailbox_id = $3`, org, scope, mbx, id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// queued is scope's queue in order: "x" an entry that names somebody, "-" a blank one.
+func queued(t *testing.T, e *sharedv2test.Env, scope string) (q string) {
+	t.Helper()
+	if err := e.Super.QueryRow(context.Background(), `SELECT COALESCE(string_agg(CASE WHEN title || body || data = '' THEN '-' ELSE 'x' END, '' ORDER BY seq), '')
+ FROM kypost_user_state.pull_notifications WHERE scope_id = $1`, scope).Scan(&q); err != nil {
+		t.Fatal(err)
+	}
+	return q
+}
+
 // named counts mbx's decisions about message id that still say who or what it was.
 func named(t *testing.T, e *sharedv2test.Env, mbx string, id int64) int64 {
 	t.Helper()
@@ -245,7 +274,7 @@ func named(t *testing.T, e *sharedv2test.Env, mbx string, id int64) int64 {
 }
 
 // A message deleted for good takes its sender, recipients and subject out of the sorting
-// history and the delivery receipt at once, also when it was encrypted on arrival. Sorting
+// history, the delivery receipt and every reader's waiting phone notifications at once, also when it was encrypted on arrival. Sorting
 // and duplicate protection go on without them.
 func TestSharedDeleteForgetsWhoAndWhat(t *testing.T) {
 	e := sharedv2test.Setup(t)
@@ -269,10 +298,17 @@ func TestSharedDeleteForgetsWhoAndWhat(t *testing.T) {
 	}
 	decide(t, e, "mbxB", other)
 	decide(t, e, "mbxB", plain) // the same number in another mailbox
+	for _, id := range []int64{live, plain, source, sealed} {
+		notify(t, e, "mbxA", "mbxA", id, kept)
+		notify(t, e, "mbxB", "mbxA", id, kept) // who reads mbxA too
+	}
+	notify(t, e, "mbxB", "mbxB", plain, kept)
 	if err := a.Move(ctx, "INBOX", plain, "Trash"); err != nil {
 		t.Fatal(err)
 	}
-	if named(t, e, "mbxA", plain) != 1 {
+	// The function believes the mailbox, not its caller, about what was deleted.
+	asRuntime(t, "mbxA", `SELECT kypost_mail.sys_forget_messages($1)`, []int64{live, plain})
+	if named(t, e, "mbxA", plain) != 1 || queued(t, e, "mbxA") != "xxxx" {
 		t.Fatal("a move to the trash changed the history")
 	}
 	for folder, id := range map[string]int64{"Trash": plain, "INBOX": sealed} {
@@ -291,6 +327,9 @@ func TestSharedDeleteForgetsWhoAndWhat(t *testing.T) {
 	}
 	if named(t, e, "mbxA", live) != 1 || named(t, e, "mbxB", other) != 1 || named(t, e, "mbxB", plain) != 1 {
 		t.Error("a decision about another message was blanked")
+	}
+	if a, b := queued(t, e, "mbxA"), queued(t, e, "mbxB"); a != "x---" || b != "x---x" {
+		t.Errorf("phone notifications %q and %q, want only the deleted ones blank, each at its place", a, b)
 	}
 	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.receipts WHERE mailbox_id = 'mbxA' AND envelope <> ''`); n != 1 {
 		t.Errorf("%d receipts keep an envelope, want the live message's", n)
@@ -335,6 +374,9 @@ func TestRetireExpungedNeedsMailboxCapability(t *testing.T) {
 	defer conn.Close(ctx)
 	if _, err := conn.Exec(ctx, `SELECT * FROM kypost_mail.sys_retire_mailbox_rows(10)`); err == nil || !strings.Contains(err.Error(), "42501") {
 		t.Fatalf("retire without a capability: %v", err)
+	}
+	if _, err := conn.Exec(ctx, `SELECT kypost_mail.sys_forget_messages('{1}')`); err == nil || !strings.Contains(err.Error(), "42501") {
+		t.Fatalf("forget without a capability: %v", err)
 	}
 	err = dbbackend.ScopedTx(ctx, dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: org, EntityID: "mbxA"}, dbbackend.TxOptions{},
 		func(ctx context.Context, tx pgx.Tx) error {

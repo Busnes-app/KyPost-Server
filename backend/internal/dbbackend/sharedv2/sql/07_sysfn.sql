@@ -498,6 +498,45 @@ BEGIN
 END
 $fn$;
 
+-- #24: blanks what still names who and what the given expunged messages of the
+-- caller's mailbox (its verified mailbox capability) were, outside the mailbox
+-- itself: the sorting decisions of its scope, and the queued phone
+-- notifications of everybody in the organization who reads it. IDs, label,
+-- status, time and a notification's place in its queue stay. A message is also
+-- found by the ID it had before its incoming encryption; one that isn't
+-- expunged is left alone.
+CREATE OR REPLACE FUNCTION kypost_mail.sys_forget_messages(p_ids BIGINT[])
+RETURNS VOID
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_org  TEXT;
+    v_mbx  TEXT;
+    v_ids  TEXT[];
+    v_refs TEXT[];
+BEGIN
+    SELECT c.org_id, c.mailbox_id INTO v_org, v_mbx FROM kypost_rls.verified_mailbox_cap() AS c;
+    IF v_org IS NULL OR v_mbx IS NULL THEN
+        RAISE EXCEPTION 'no verified mailbox capability' USING ERRCODE = '42501';
+    END IF;
+    SELECT pg_catalog.array_agg(x.id::TEXT), pg_catalog.array_agg('n1:' || b.ref_gen_token || ':' || x.id::TEXT) INTO v_ids, v_refs
+    FROM (SELECT m.id FROM kypost_mail.messages AS m
+          WHERE m.org_id = v_org AND m.mailbox_id = v_mbx AND m.id = ANY (p_ids) AND m.body_state = 0
+          UNION
+          SELECT r.source_id FROM kypost_mail.incoming_replacements AS r
+          JOIN kypost_mail.messages AS m ON m.org_id = r.org_id AND m.mailbox_id = r.mailbox_id AND m.id = r.replacement_id
+          WHERE r.org_id = v_org AND r.mailbox_id = v_mbx AND r.replacement_id = ANY (p_ids) AND m.body_state = 0) AS x
+    CROSS JOIN kypost_mail.mailboxes AS b
+    WHERE b.org_id = v_org AND b.mailbox_id = v_mbx;
+    UPDATE kypost_user_state.decisions SET sender = '', sent_to = '', subject = '', detail = ''
+        WHERE org_id = v_org AND scope_id = v_mbx AND message_id = ANY (v_ids)
+          AND (sender <> '' OR sent_to <> '' OR subject <> '' OR detail <> '');
+    UPDATE kypost_user_state.pull_notifications SET title = '', body = '', data = ''
+        WHERE org_id = v_org AND message_ref = ANY (v_refs) AND message_ref <> '' AND data <> '';
+END
+$fn$;
+
 -- #10: retires one mailbox's finished rows past BodyRetention (15 days), the
 -- mailbox being the one the caller's verified mailbox capability names:
 --  - outbox jobs whose every delivery is accepted or failed, with no Sent
@@ -510,8 +549,10 @@ $fn$;
 --    receiving may present that delivery for as long as any bound mailbox's
 --    obligation is open, and a late retry must be answered as delivered,
 --    never stored. Its change events keep revision, ID and removed but lose
---    the folder name. Sorting decisions that still name who and what (written
---    while the message was being deleted) are blanked, as its delete does.
+--    the folder name. What still names it elsewhere (written while it was being
+--    deleted) is blanked, as its delete does (#24);
+--  - phone notifications queued for this scope before then, whatever the queue's
+--    length. The queue's counter stays, so a phone's place in it stays right.
 -- At most p_limit of each per call; the usage and mailbox_dirty triggers
 -- fire as for any delete. No row locks: neither state can be left once
 -- reached, and a Sent copy named concurrently fails the delete on its FK
@@ -557,6 +598,7 @@ BEGIN
         ORDER BY m.expunged_at, m.id
         LIMIT GREATEST(p_limit, 0)
     ) AS d;
+    PERFORM kypost_mail.sys_forget_messages(v_ids);
     DELETE FROM kypost_mail.shared_reads WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
     DELETE FROM kypost_mail.imported WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
     DELETE FROM kypost_mail.import_verdicts WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
@@ -568,10 +610,9 @@ BEGIN
     UPDATE kypost_mail.receipts SET envelope = '', digest = '', message_id = 0
         WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
     UPDATE kypost_mail.changes SET folder = '' WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
-    UPDATE kypost_user_state.decisions SET sender = '', sent_to = '', subject = '', detail = ''
-        WHERE org_id = v_org AND scope_id = v_mbx AND message_id = ANY (v_ids::TEXT[])
-          AND (sender <> '' OR sent_to <> '' OR subject <> '' OR detail <> '');
     DELETE FROM kypost_mail.messages WHERE org_id = v_org AND mailbox_id = v_mbx AND id = ANY (v_ids);
+    DELETE FROM kypost_user_state.pull_notifications WHERE org_id = v_org AND scope_id = v_mbx
+        AND created_at < pg_catalog.to_char(pg_catalog.to_timestamp(v_cutoff::DOUBLE PRECISION) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"');
     RETURN QUERY SELECT pg_catalog.cardinality(v_ids)::BIGINT, pg_catalog.cardinality(v_jobs)::BIGINT;
 END
 $fn$;

@@ -447,13 +447,14 @@ func fenceSharedCell(t *testing.T, e *sharedv2test.Env, members []users.User) {
 			t.Fatal(err)
 		}
 	}
-	// What the backup brings back: a paired device, a browser's target and mail that waits.
+	// What the backup brings back: a paired device, its queue, a browser's target and mail that waits.
 	for _, q := range []string{
 		`INSERT INTO kypost_user_state.native_devices (org_id, scope_id, device_id, registered_at, seq, secret_hash, sso_sid, sso_issued_at)
  SELECT org_id, scope_id, 'd' || scope_id, '2026-01-01T00:00:00Z', 1, 'h' || scope_id, 'sid', 7 FROM kypost_user_state.scopes`,
 		`INSERT INTO kypost_mail.body_orphans (org_id, mailbox_id, object, seen_at) SELECT org_id, mailbox_id, 'orphan' || mailbox_id, 1 FROM kypost_mail.mailboxes`,
 		`INSERT INTO kypost_mail.body_tombstones (org_id, mailbox_id, object, at) SELECT org_id, mailbox_id, 'tombstone' || mailbox_id, 1 FROM kypost_mail.mailboxes`,
 		`INSERT INTO kypost_user_state.notifications (org_id, scope_id, endpoint, updated_at, seq) SELECT org_id, scope_id, 'e', '2026-01-01T00:00:00Z', 1 FROM kypost_user_state.scopes`,
+		`INSERT INTO kypost_user_state.pull_notifications (org_id, scope_id, seq, title, body, data, created_at) SELECT org_id, scope_id, 999, 't', '', '{}', '2026-01-01T00:00:00Z' FROM kypost_user_state.scopes`,
 		`INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, ciphertext, sent_bytes, sent_reserved) SELECT org_id, mailbox_id, 'o', '', 0, 0 FROM kypost_mail.mailboxes`,
 		`INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state) SELECT org_id, mailbox_id, 'o', 0, 'queued' FROM kypost_mail.mailboxes`,
 	} {
@@ -461,7 +462,7 @@ func fenceSharedCell(t *testing.T, e *sharedv2test.Env, members []users.User) {
 		ck(err)
 	}
 	waiting := func() int64 {
-		return e.Int(t, `SELECT (SELECT count(*) FROM kypost_user_state.native_devices) + (SELECT count(*) FROM kypost_user_state.notifications) + (SELECT count(*) FROM kypost_mail.outbox_deliveries WHERE state = 'queued')`)
+		return e.Int(t, `SELECT (SELECT count(*) FROM kypost_user_state.native_devices) + (SELECT count(*) FROM kypost_user_state.notifications) + (SELECT count(*) FROM kypost_user_state.pull_notifications) + (SELECT count(*) FROM kypost_mail.outbox_deliveries WHERE state = 'queued')`)
 	}
 	before := waiting()
 	if before < 3*int64(len(members)) {

@@ -977,26 +977,10 @@ func (s *Store) relocateShared(ctx context.Context, folder string, id int64, tar
 		if target != "" {
 			return s.changeShared(ctx, tx, id, target, false)
 		}
-		return s.forgetDecisionsShared(ctx, tx, id)
+		// Its sorting history and the notifications waiting for phones name it too.
+		_, err = tx.Exec(ctx, `SELECT kypost_mail.sys_forget_messages($1)`, []int64{id})
+		return err
 	})
-}
-
-// forgetDecisionsShared blanks who and what the sorting history names of deleted message id,
-// also under the ID it had before its incoming encryption. ID, label, status and time stay.
-// It is its transaction's last step: Rescope gives the mailbox's capability up.
-func (s *Store) forgetDecisionsShared(ctx context.Context, tx pgx.Tx, id int64) error {
-	var ids []string
-	if err := tx.QueryRow(ctx, `SELECT array_agg(x.id::text) FROM (SELECT $3::bigint AS id UNION ALL
- SELECT source_id FROM kypost_mail.incoming_replacements WHERE org_id = $1 AND mailbox_id = $2 AND replacement_id = $3) AS x`,
-		s.org(), s.mbx(), id).Scan(&ids); err != nil {
-		return err
-	}
-	if err := dbbackend.Rescope(ctx, tx, dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: s.org(), EntityID: s.mbx()}); err != nil {
-		return err
-	}
-	_, err := tx.Exec(ctx, `UPDATE kypost_user_state.decisions SET sender = '', sent_to = '', subject = '', detail = ''
- WHERE org_id = $1 AND scope_id = $2 AND message_id = ANY ($3)`, s.org(), s.mbx(), ids)
-	return err
 }
 
 // sharedExpungeRow tombstones a message row: only its digest stays (an

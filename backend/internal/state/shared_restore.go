@@ -11,12 +11,13 @@ import (
 
 // FenceRestoredShared is RevokeRestoredDevices for every account and mailbox on the shared_v2
 // layout, in one transaction, as the superuser of fence-restored-database
-// (dbbackend.RunAsOperator). A new-mail notification still open is of mail from before.
+// (dbbackend.RunAsOperator). A new-mail notification still open or queued for a phone is of
+// mail from before, under a reference that no longer opens it (nor lets sys_forget_messages find it).
 func FenceRestoredShared(ctx context.Context) error {
 	return dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		for _, q := range []string{
 			`DELETE FROM kypost_user_state.native_devices`, `DELETE FROM kypost_user_state.notifications`,
-			`DELETE FROM kypost_user_state.pending_notifications`,
+			`DELETE FROM kypost_user_state.pending_notifications`, `DELETE FROM kypost_user_state.pull_notifications`,
 			`UPDATE kypost_user_state.scopes SET subscriber_id = gen_random_uuid()::text WHERE subscriber_id <> ''`,
 		} {
 			if _, err := tx.Exec(ctx, q); err != nil {
