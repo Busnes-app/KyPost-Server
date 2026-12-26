@@ -344,13 +344,14 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 		return passFailed, err
 	}
 	refs = append(back, refs...)
-	// What is left for a later pass: more messages at once, or lost ones that may come back.
+	// What is left for a later pass. Lost messages are not: a mailbox may keep them for good,
+	// and one whose body is back makes its mailbox due again (mailbox.LostBodies).
 	before := cur
 	left := func() passResult {
 		switch {
 		case cur.After > before.After || len(cur.Lost) < len(before.Lost):
 			return passMore
-		case len(cur.Lost) > 0 || len(refs) > 0:
+		case len(refs) > 0:
 			return passWaiting
 		}
 		return passClean
