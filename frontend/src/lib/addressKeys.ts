@@ -25,6 +25,8 @@ type AddressRecord = Record1 | NewerRecord;
 export const HIDDEN_LIMIT = 20;
 /** How many records are kept. A kept one never makes room: what comes after them lasts until the ring closes. */
 export const MAX_RECORDS = 10_000;
+/** An answer with more records than can be held is refused as a whole, so none is left out unsaid. */
+export const MAX_ANSWER = 2 * MAX_RECORDS;
 const KEPT = "kypost.address-keys";
 const PURPOSE = "address-keys/1";
 const FRESH_MS = 60_000;
@@ -42,8 +44,8 @@ let records: AddressRecord[] = [];
 let unkept: AddressRecord[] = [];
 let readKept = false;
 let loadedAt = 0;
-/** By secret, address and version. Null: it could not be calculated. */
-type Calculated = { fingerprint: string; subkey: string; armoredPrivateKey: string } | null;
+/** By secret, address and version. Null: it could not be calculated. No private key: it didn't match the list. */
+type Calculated = { fingerprint: string; subkey: string; armoredPrivateKey?: string } | null;
 const calculated = new Map<string, Calculated>();
 const calculation = (record: Record1, version: 4 | 6) => JSON.stringify([record.secret, record.address, version]);
 
@@ -136,7 +138,7 @@ async function refresh(stillOpen: () => void): Promise<boolean> {
   let list: unknown;
   try {
     list = (await getJSON<{ records?: unknown } | null>("/api/addresses/keys"))?.records;
-    if (!Array.isArray(list)) return false;
+    if (!Array.isArray(list) || list.length > MAX_ANSWER) return false;
   } catch (e) {
     // A server without this route has no such keys.
     if (!(e instanceof HttpError && e.status === 404)) return false;
@@ -161,15 +163,17 @@ async function calculate(ring: ParsedKeyring, record: Record1, version: 4 | 6, s
   const members = membersFor(ring, record);
   if (members.length !== 1) throw new Error(`The key for ${record.address} is not among this account's keys.`);
   const id = calculation(record, version);
+  const matches = (key: Calculated) => key?.fingerprint === expected.fingerprint && key.subkey === expected.subkey;
   let key = calculated.get(id);
-  if (key === undefined) {
+  if (key === undefined || (key && !key.armoredPrivateKey && matches(key))) {
     const engine = await pgpEngine();
     key = await engine.addressKey({ secret: members[0].armored, address: record.address, version }).catch(() => null);
     stillOpen();
-    calculated.set(id, key);
+    // Of a key that isn't used only the fingerprints stay.
+    calculated.set(id, key && !matches(key) ? { fingerprint: key.fingerprint, subkey: key.subkey } : key);
   }
   if (!key) throw new Error(`The key for ${record.address} could not be calculated.`);
-  if (key.fingerprint !== expected.fingerprint || key.subkey !== expected.subkey) {
+  if (!key.armoredPrivateKey || !matches(key)) {
     throw new Error(`The key for ${record.address} doesn't match the one in the account's list. It was not used.`);
   }
   return key.armoredPrivateKey;

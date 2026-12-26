@@ -20,7 +20,7 @@ const hosted = vi.hoisted(() => ({ session: undefined as undefined | { scope: ob
 vi.mock("./contactBook", () => ({ hostedSession: () => hosted.session }));
 vi.mock("../api/pgp", () => ({ getPGPBootstrap: vi.fn() }));
 
-import { dropAddressKeys, HIDDEN_LIMIT, MAX_RECORDS, MoreAddressKeysError } from "./addressKeys";
+import { dropAddressKeys, HIDDEN_LIMIT, MAX_ANSWER, MAX_RECORDS, MoreAddressKeysError } from "./addressKeys";
 import { lock, unlockWithArmoredKey } from "./keyVault";
 import { decryptForList, decryptMessage, generateIdentity, openSealedToSelf } from "./pgpClient";
 
@@ -256,6 +256,33 @@ it("keeps a limited list, and no answer pushes a kept record out", async () => {
   expect((await open(await mail(b.keys[4]))).body).toContain("Hello");
   await expect(open(await mail(a.keys[4]))).rejects.toThrow(/could not be loaded/);
 }, 60_000);
+
+it("refuses an answer with more records than it can hold, and leaves none out unsaid", async () => {
+  const a = await make("quiet.fox@example.test");
+  const message = await mail(a.keys[4]);
+  const others = (length: number) => Array.from({ length }, (_, i) => ({ ...a.record, address: `box.${i}@example.test` }));
+  api.list = [...others(MAX_RECORDS), a.record, ...others(MAX_RECORDS)];
+  await expect(open(message)).rejects.toThrow(/could not be loaded/);
+  expect(kept.size).toBe(0);
+  api.list = [...others(MAX_RECORDS), a.record, ...others(MAX_ANSWER - MAX_RECORDS - 1)];
+  expect((await open(message)).body).toContain("Hello");
+}, 60_000);
+
+it("keeps no key that doesn't match the list, and still uses it for a record it does match", async () => {
+  const a = await make("quiet.fox@example.test");
+  const message = await mail(a.keys[4]);
+  const { subkey } = a.record.v4 as { subkey: string };
+  const calculate = vi.spyOn(await pgpEngine(), "addressKey");
+  api.list = [{ ...a.record, v4: { fingerprint: "0".repeat(40), subkey } }];
+  await expect(open(message)).rejects.toThrow(/doesn't match/);
+  await expect(open(message)).rejects.toThrow(/doesn't match/);
+  expect(calculate).toHaveBeenCalledTimes(1);
+  api.list = [a.record];
+  vi.setSystemTime(Date.now() + 61_000);
+  expect((await open(message)).body).toContain("Hello");
+  expect(calculate).toHaveBeenCalledTimes(2);
+  calculate.mockRestore();
+});
 
 it("asks for a newer app only when a newer record can be the reason", async () => {
   const a = await make("quiet.fox@example.test"), b = await make("brave.lynx@example.test");
