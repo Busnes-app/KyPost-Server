@@ -65,8 +65,8 @@ func (s *Store) unfinishedShared(ctx context.Context, now, claimed int64) (ids [
 		rows, err := tx.Query(ctx, `SELECT o.id FROM kypost_mail.outbox AS o
  WHERE o.org_id = $1 AND o.mailbox_id = $2 AND EXISTS (SELECT 1 FROM kypost_mail.outbox_deliveries AS d
   WHERE d.org_id = $1 AND d.mailbox_id = $2 AND d.job = o.id AND (d.state = 'quarantined'
-   OR (d.state IN ('submitting', 'uncertain') AND d.next_attempt <= $3) OR (d.state = 'failed' AND o.sent_reserved = 1)))
- ORDER BY o.created_at, o.id`, s.org(), s.mbx(), claimed)
+   OR (d.state IN ('submitting', 'uncertain') AND d.next_attempt <= $3) OR (d.state = 'failed' AND (o.sent_reserved = 1 OR d.next_attempt = $4))))
+ ORDER BY o.created_at, o.id`, s.org(), s.mbx(), claimed, owedFailed)
 		if err != nil {
 			return err
 		}

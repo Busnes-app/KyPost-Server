@@ -34,7 +34,8 @@ const (
 type Returned struct {
 	// Was holds the state each unsent delivery had: queued or retryable (the caller's refusal,
 	// or its first delivery ended), quarantined, submitting or uncertain (nobody confirmed it),
-	// or failed (refused before, and told now because nobody got the message). Of a message that
+	// failed (refused before, and told now because nobody got the message) or refused (the same,
+	// and somebody else has it). Of a message that
 	// was kept in the outbox (OutboundJob.Told) it names all, as failed.
 	Was map[int]string
 	// Others: someone else got the message, or still may. Draft: the account's copy is in
@@ -233,14 +234,16 @@ func noticeLabels(draftID int64) string {
 
 // returned lists the state of each delivery that can end now, and whether anyone else got the
 // message or still may. The rest of a message that isn't sent one by one waits for its first
-// delivery and ends with it. A job with an expiry
-// of its own is left to ExpireOutbound.
+// delivery and ends with it. Whoever was refused while somebody has the message is named once
+// nothing waits any more, so that one notice names them all. A job with an expiry of its own is
+// left to ExpireOutbound.
 func returned(job OutboundJob, statuses []OutboundStatus, sent int64, refused []int, now time.Time) (was map[int]string, others bool) {
 	was, others = map[int]string{}, sent > 0
 	if job.intent != nil || job.ExpiresAt != 0 && !job.AutoReply && len(refused) == 0 {
 		return was, true
 	}
 	failed, told := map[int]string{}, map[int]bool{}
+	waits := false
 	for _, st := range statuses {
 		switch st.State {
 		case "accepted":
@@ -254,17 +257,25 @@ func returned(job OutboundJob, statuses []OutboundStatus, sent int64, refused []
 			if st.NextAttempt > 0 && st.NextAttempt <= now.Add(-unconfirmedLimit).Unix() { // the time of its claim
 				was[st.Sequence] = st.State
 			} else {
-				others = true
+				waits = true
 			}
 		default:
 			first := was[0] != "" || failed[0] != ""
 			if slices.Contains(refused, st.Sequence) || !job.Independent && st.Sequence > 0 && first {
 				was[st.Sequence] = st.State
 			} else {
-				others = true
+				waits = true
 			}
 		}
 	}
+	if !waits && owesRefusal(job, statuses) {
+		for sequence := range failed {
+			if !told[sequence] {
+				was[sequence] = "refused"
+			}
+		}
+	}
+	others = others || waits
 	if !others && len(job.Sent) > 0 { // told now that nobody got it
 		for sequence, state := range failed {
 			if !told[sequence] {
@@ -288,8 +299,23 @@ func endsNow(was map[int]string) []int {
 }
 
 // toldFailed is the next_attempt of a failed delivery whose recipients the account was told of,
-// so that they aren't named again when the rest ends. Nothing else reads it for a failed one.
-const toldFailed = 1
+// so that they aren't named again when the rest ends; owedFailed is that of one it must still
+// hear of, though the job is finished. Nothing else reads it for a failed one.
+const (
+	toldFailed = 1
+	owedFailed = 2
+)
+
+// owesRefusal reports whether the person who wrote job must still hear that a recipient's server
+// refused it although somebody has it. Automatic and calendar mail owes nobody a word.
+func owesRefusal(job OutboundJob, statuses []OutboundStatus) bool {
+	var accepted, untold bool
+	for _, st := range statuses {
+		accepted = accepted || st.State == "accepted"
+		untold = untold || st.State == "failed" && st.NextAttempt != toldFailed
+	}
+	return accepted && untold && !job.unwritten() && job.Calendar == "" && job.ExpiresAt == 0
+}
 
 // unwritten reports mail that no person wrote: it ends without a draft and without a word.
 func (j OutboundJob) unwritten() bool { return j.AutoReply || j.System }
@@ -372,7 +398,8 @@ func (s *Store) returnFile(ctx context.Context, master []byte, fn func(returnTx)
 
 // UnfinishedOutbound lists, oldest first, the jobs ReturnOutbound may have something to do for
 // though no attempt is due: a stopped delivery, one nobody confirmed for unconfirmedLimit, or a
-// message everybody refused. A delivery claimed by a version that didn't note the time gets
+// message everybody refused, or that somebody has while the refusal of another isn't told. A
+// delivery claimed by a version that didn't note the time gets
 // the full limit from now. A message that waits for its next try at Drafts is left out.
 func (s *Store) UnfinishedOutbound(ctx context.Context, now time.Time) ([]string, error) {
 	var ids []string
@@ -387,7 +414,7 @@ func (s *Store) UnfinishedOutbound(ctx context.Context, now time.Time) ([]string
 }
 
 // unfinishedWhere picks them; d is the delivery, o its job.
-const unfinishedWhere = `d.state='quarantined' OR (d.state IN ('submitting','uncertain') AND d.next_attempt<=?) OR (d.state='failed' AND o.sent_reserved=1)`
+const unfinishedWhere = `d.state='quarantined' OR (d.state IN ('submitting','uncertain') AND d.next_attempt<=?) OR (d.state='failed' AND (o.sent_reserved=1 OR d.next_attempt=2))` // owedFailed
 
 func (s *Store) unfinishedFile(ctx context.Context, now, claimed int64) ([]string, error) {
 	const unnoted = " FROM outbox_deliveries WHERE state IN ('submitting','uncertain') AND next_attempt=0"

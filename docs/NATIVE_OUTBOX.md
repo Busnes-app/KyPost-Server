@@ -69,7 +69,9 @@ after a temporary refusal) also returns 200 with `ok:true`, `queued:true` and a
 uncertain primary attempt, or one the server can't look up, returns 503 with
 `ok:false`, an outbox ID and an `error` for the sender to read; the ID is absent
 from storage if initial admission failed. A new request is a new intent, not a
-deduplicated retry.
+deduplicated retry. If some recipients' servers refused the message for good and
+another accepted it, the answer names nobody. A notice in the Inbox does, usually
+stored before the answer ([below](#messages-that-nobody-confirms)).
 `GET /api/mail/outbox/{id}` uses existing session/device mail authentication and
 returns only the acting owner's delivery sequence/state/attempt/next-attempt and
 Sent filing status. It exposes no MIME, recipients, credentials or device witness;
@@ -121,7 +123,8 @@ receipt under the same key holding only `From`, relay generation, delivery
 count, the intent digest and the Sent copy's digest, so exact replay, status,
 Sent retry and snapshot validation still work and no MIME or recipients remain.
 `queued`, `submitting`, `retryable`, `uncertain` and `quarantined` jobs, and
-jobs whose Sent copy or direct-feedback accounting is unfinished, stay whole. Jobs finished before compaction
+jobs whose Sent copy or direct-feedback accounting is unfinished, or whose sender still has to
+hear who was refused, stay whole. Jobs finished before compaction
 existed are not rewritten. No mail is evicted; representative capacity remains an operating gate.
 
 Wire MIME, envelope addresses and Sent intent are encrypted together using
@@ -184,6 +187,7 @@ Once an hour the recovery loop ends what no attempt will end, and tells the send
 |---|---|
 | `quarantined`: this server stopped it | at the next hourly pass |
 | `failed` for every recipient, so nobody got the message | at the next hourly pass |
+| `failed` although somebody has the message | with the send request, otherwise at the next hourly pass; not before the other deliveries have ended |
 | `submitting` or `uncertain`: nobody confirmed it | 24 hours after the attempt |
 
 - A claim notes that time in the delivery's `next_attempt`. A claim from before this rule gets 24
@@ -191,6 +195,11 @@ Once an hour the recovery loop ends what no attempt will end, and tells the send
 - If nobody is known to have the message, the sender's copy moves from the outbox to Drafts. If
   somebody has it or still may get it, the copy goes to Sent as usual and the notice names only the
   others. Without a copy (calendar mail) there is only the notice.
+- A refusal that somebody's acceptance would hide is marked in the delivery's `next_attempt`
+  (`owedFailed`) by the transaction that would otherwise have shortened the job. Naming the people,
+  taking the mark away and shortening the job are one transaction too, so the sender hears it once.
+  An older version neither finds nor touches a marked job; the next pass of this one tells it. A job
+  that was shortened before has no recipients left to name.
 - The notice says that an unconfirmed message may have arrived. So does the one about a stopped
   message, for a server restored from a backup.
 - Draft, notice and the smaller job are one transaction. The job then holds no text and no

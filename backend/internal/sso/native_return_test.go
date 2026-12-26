@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/textproto"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -151,6 +153,52 @@ func TestFinishTellsTheSender(t *testing.T) {
 	expect("an automatic reply", 7, nil, nil, nil)
 	if statuses, _, err := s.Status(ctx, u.ID, id(20)); err != nil || statuses[0] != (mailbox.OutboundStatus{State: "failed", Attempts: 1}) {
 		t.Errorf("%+v %v", statuses, err)
+	}
+}
+
+// If somebody has the message, the notice names only those whose servers refused it.
+func TestFinishNamesWhoWasRefused(t *testing.T) {
+	ctx := context.Background()
+	s, u, job := outboundFixture(t)
+	relay, err := mailmsg.SaveDomainRelay(ctx, filepath.Join(s.ConfigDir, "native-relay.json"), s.keyPath(), mailmsg.DomainRelay{Mode: "direct", Domains: []string{"example.test"}, Issuer: nativeIssuer, Host: "mail.example.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := job.Deliveries[0].Raw
+	job.Independent, job.RelayGeneration, job.Deliveries = true, relay.Generation, nil
+	for _, to := range []string{"has@outside.test", "refused@outside.test"} {
+		job.Deliveries = append(job.Deliveries, mailbox.OutboundDelivery{Recipients: []string{to}, Raw: raw})
+	}
+	const id = "00000001-0000-4000-8000-000000000000"
+	if err := s.Queue(ctx, u.ID, id, job); err != nil {
+		t.Fatal(err)
+	}
+	box, key, err := s.openStorage(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer box.Close()
+	stored, _, _, err := box.ReadOutbound(ctx, key, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for sequence, answer := range []error{nil, &textproto.Error{Code: 550, Msg: "no"}} {
+		_, claim, err := box.ClaimOutbound(ctx, key, id, sequence, stored.RelayGeneration)
+		if err == nil {
+			err = box.CompleteOutbound(ctx, key, id, sequence, claim, answer)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := s.Finish(ctx, u.ID); err != nil {
+			t.Fatal(err)
+		}
+		got := folderTexts(t, s, u.ID, "INBOX")
+		if len(got) != 1 || !strings.Contains(got[0], "A message didn't go to everyone") || !strings.Contains(got[0], "servers of these people refused the message:\r\n\r\nrefused@outside.test\r\n") || strings.Contains(got[0], "has@outside.test") {
+			t.Fatalf("%d notices: %q", len(got), got)
+		}
 	}
 }
 

@@ -340,12 +340,83 @@ func CheckReturnedMail(t *testing.T, open func(t *testing.T) (a, b *Store, usage
 			must(t, err)
 			must(t, b.CompleteOutbound(ctx, outboxMaster, outboxTestID, sequence, claim, answer))
 		}
+		finish(t, a, now) // the refusal waits for the other, so that one notice names both
+		state("accepted", "uncertain", "failed")
 		finish(t, a, now.Add(unconfirmedLimit+time.Hour))
-		state("accepted", "failed", "failed", "INBOX: ended [1] others true draft false")
+		state("accepted", "failed", "failed", "INBOX: ended [1 2] others true draft false")
 		if _, err := b.FileOutboundSent(ctx, outboxMaster, outboxTestID); err != nil {
 			t.Errorf("the Sent copy: %v", err)
 		}
 	})
+	answer := func(t *testing.T, s *Store, answers ...error) {
+		t.Helper()
+		for sequence, answer := range answers {
+			_, claim, err := s.ClaimOutbound(ctx, outboxMaster, outboxTestID, sequence, outboxGeneration)
+			must(t, err)
+			must(t, s.CompleteOutbound(ctx, outboxMaster, outboxTestID, sequence, claim, answer))
+		}
+	}
+	// settled reports whether the job has given up its text and recipients and is left alone.
+	settled := func(t *testing.T, s *Store) bool {
+		t.Helper()
+		job, _, _, err := s.ReadOutbound(ctx, outboxMaster, outboxTestID)
+		must(t, err)
+		ids, err := s.UnfinishedOutbound(ctx, now)
+		must(t, err)
+		if whole := job.intent == nil; whole != (len(ids) == 1) {
+			t.Errorf("whole %v, but the next pass finds %v", whole, ids)
+		}
+		return job.intent != nil
+	}
+	for name, sent := range map[string]string{"one refused, somebody has it": "text", "the same without a copy": ""} {
+		t.Run(name, func(t *testing.T) {
+			a, b, state := start(t, returnJob(sent))
+			answer(t, b, nil, refusal, nil)
+			if sent != "" {
+				_, err := b.FileOutboundSent(ctx, outboxMaster, outboxTestID)
+				must(t, err)
+			}
+			state("accepted", "failed", "accepted")
+			if settled(t, a) {
+				t.Fatal("its recipients are gone, and nobody was told")
+			}
+			dying, kill := context.WithCancel(ctx)
+			if err := a.ReturnOutbound(dying, outboxMaster, outboxTestID, nil, now, func(job OutboundJob, r Returned) []byte {
+				kill()
+				return returnNoticeForTest(job, r)
+			}); err == nil || settled(t, b) {
+				t.Fatal("a killed worker:", err)
+			}
+			state("accepted", "failed", "accepted")
+			must(t, during(t, a, nil, func() error {
+				return b.ReturnOutbound(ctx, outboxMaster, outboxTestID, nil, now, returnNoticeForTest)
+			}))
+			finish(t, b, now)
+			state("accepted", "failed", "accepted", "INBOX: ended [1] others true draft false")
+			if !settled(t, a) {
+				t.Error("told, and still whole")
+			}
+			must(t, a.QueueOutbound(ctx, outboxMaster, outboxTestID, returnJob(sent)))
+		})
+	}
+	for name, change := range map[string]func(*OutboundJob){
+		"an automatic reply": func(j *OutboundJob) { j.AutoReply = true },
+		"system mail":        func(j *OutboundJob) { j.System = true },
+		"calendar mail":      func(j *OutboundJob) { j.Calendar = "someone" },
+		"mail with an end":   func(j *OutboundJob) { j.ExpiresAt = now.Add(time.Hour).Unix() },
+	} {
+		t.Run("one refused of "+name, func(t *testing.T) {
+			job := returnJob("")
+			change(&job)
+			a, b, state := start(t, job)
+			answer(t, b, nil, refusal, nil)
+			if !settled(t, a) {
+				t.Error("it stays whole")
+			}
+			finish(t, a, now)
+			state("accepted", "failed", "accepted")
+		})
+	}
 	t.Run("stopped, and refused by the first of a whole message", func(t *testing.T) {
 		job := returnJob("text")
 		job.Independent = false
@@ -420,6 +491,35 @@ func TestReturnedMail(t *testing.T) {
 			}
 		}
 	})
+}
+
+// An older version drops the recipients of a refusal as soon as the job is finished. Nobody can be
+// named then, and the job stays as it is.
+func TestRefusalDroppedByAnOlderVersion(t *testing.T) {
+	ctx, now := context.Background(), time.Now()
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
+	must(t, s.QueueOutbound(ctx, outboxMaster, outboxTestID, returnJob("")))
+	for sequence, answer := range []error{&textproto.Error{Code: 550, Msg: "no"}, nil, nil} {
+		_, claim, err := s.ClaimOutbound(ctx, outboxMaster, outboxTestID, sequence, outboxGeneration)
+		must(t, err)
+		must(t, s.CompleteOutbound(ctx, outboxMaster, outboxTestID, sequence, claim, answer))
+		if sequence == 0 { // so that the job is made smaller as before
+			_, err := s.db.Exec("UPDATE outbox_deliveries SET next_attempt=? WHERE state='failed'", toldFailed)
+			must(t, err)
+		}
+	}
+	_, err := s.db.Exec("UPDATE outbox_deliveries SET next_attempt=0")
+	must(t, err)
+	if job, _, _, err := s.ReadOutbound(ctx, outboxMaster, outboxTestID); err != nil || job.intent == nil {
+		t.Fatal("still whole", err)
+	}
+	if ids, err := s.UnfinishedOutbound(ctx, now); err != nil || len(ids) != 0 {
+		t.Error("found:", ids, err)
+	}
+	must(t, s.ReturnOutbound(ctx, outboxMaster, outboxTestID, nil, now, func(OutboundJob, Returned) []byte {
+		t.Error("told without a name")
+		return nil
+	}))
 }
 
 // A delivery claimed before the time was noted gets the full limit from its first look.

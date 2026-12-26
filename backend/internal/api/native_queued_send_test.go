@@ -92,7 +92,7 @@ func TestSendToAMailboxThatWaits(t *testing.T) {
 	code, a = send("three@example.test", "two@example.test")
 	check("the second of two waits", code, a, 200, true, queuedSomeText, "accepted,retryable")
 	code, a = send("two@example.test", "refused@outside.test")
-	check("one waits, one is refused", code, a, 200, true, unsureSomeText, "retryable,failed")
+	check("one waits, one is refused", code, a, 200, true, queuedSomeText+" "+refusedSomeText, "retryable,failed")
 	code, a = send("refused@outside.test", "busy@outside.test")
 	check("the first is refused, one waits", code, a, 200, true, queuedSomeText, "failed,retryable")
 	must1(s.users.SetPaused(people["three"].ID, true))
@@ -114,6 +114,38 @@ func TestSendToAMailboxThatWaits(t *testing.T) {
 	check("nobody can tell", code, a, 503, false, unsureText, "uncertain")
 	code, a = send("lost@outside.test", "fine@outside.test")
 	check("nobody can tell about the first", code, a, 503, false, unsureText, "uncertain,accepted")
+
+	// Somebody has it, and another's server refused it: the Inbox says who, at once and only once.
+	notices := func() int {
+		t.Helper()
+		id := people["one"].ID
+		assignment, _, err := s.nativeMailAssignment(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		box := must1(mailbox.OpenExisting(filepath.Join(s.userStateDir(id), "mailbox"), assignment.Owner, assignment.Limits, assignment.Source))
+		defer box.Close()
+		return len(must1(box.List(context.Background(), "INBOX", 0, 100)))
+	}
+	before := notices()
+	code, a = send("fine@outside.test", "refused@outside.test")
+	check("the second is refused", code, a, 200, false, refusedSomeText, "accepted,failed")
+	if got := notices() - before; got != 1 {
+		t.Errorf("%d notices", got)
+	}
+	code, a = send("refused@outside.test", "fine@outside.test")
+	check("the first is refused", code, a, 503, false, refusedSomeText, "failed,accepted")
+	if got := notices() - before; got != 2 || strings.Contains(a.Warning+a.Error, unsureText) {
+		t.Errorf("%d notices, %+v", got, a)
+	}
+	if err := s.nativeOutbound().Finish(context.Background(), people["one"].ID); err != nil {
+		t.Error(err)
+	}
+	// All were refused: the hourly pass has given those back above, and none a second time.
+	after := notices()
+	if err := s.nativeOutbound().Finish(context.Background(), people["one"].ID); err != nil || notices() != after || after-before != 2 {
+		t.Error("told again:", after-before, err)
+	}
 
 	// Nothing was written, and the server knows it.
 	s.nativeDomains.SetLookupForTest(func(context.Context, string) ([]string, error) { return nil, errors.New("no DNS") })

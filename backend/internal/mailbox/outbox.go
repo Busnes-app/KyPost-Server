@@ -698,8 +698,9 @@ func outboundOutcome(submission error, attempts int) (string, int64) {
 // queued, submitting, retryable, uncertain and quarantined jobs stay whole for
 // delivery or reconciliation. The receipt keeps the intent digest, so exact
 // replay still succeeds and a different intent is still refused, and the Sent
-// digest that readOutbound checks. Any failure keeps the job whole: it never
-// blocks the outcome or Sent filing it follows.
+// digest that readOutbound checks. A job whose account must still hear who was
+// refused stays whole until then, marked for UnfinishedOutbound (owesRefusal).
+// Any failure keeps the job whole: it never blocks the outcome or Sent filing it follows.
 func (s *Store) compactOutbound(ctx context.Context, tx *sql.Tx, master []byte, id string) {
 	var pending bool
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM outbox_feedback WHERE job=?)", id).Scan(&pending); err != nil || pending {
@@ -710,6 +711,10 @@ func (s *Store) compactOutbound(ctx context.Context, tx *sql.Tx, master []byte, 
 		return
 	}
 	if sealed := s.outboundReceipt(master, id, job, statuses, sent); sealed != nil {
+		if owesRefusal(job, statuses) {
+			_, _ = tx.ExecContext(ctx, "UPDATE outbox_deliveries SET next_attempt=? WHERE job=? AND state='failed' AND next_attempt=0", owedFailed, id)
+			return
+		}
 		_, _ = tx.ExecContext(ctx, "UPDATE outbox SET ciphertext=? WHERE id=?", sealed, id)
 	}
 }
