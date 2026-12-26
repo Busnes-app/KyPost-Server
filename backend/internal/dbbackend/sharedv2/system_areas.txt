@@ -237,6 +237,7 @@ kypost_state.ses_messages SELECT, INSERT, UPDATE, DELETE
 	state.Store.RecordRelayDirectMessage
 	state.Store.RecordSESMessage
 	state.Store.SweepSES
+	state.Store.domainScopes
 	state.Store.evaluateScope
 	state.applyComplaint
 	state.directDelivery
@@ -262,14 +263,22 @@ kypost_state.ses_suppressions SELECT, INSERT, UPDATE, DELETE
 	state.purgeDeletes
 	state.recordPrincipalEvent
 kypost_state.ses_pauses SELECT, INSERT, UPDATE, DELETE
+	state.Store.DomainRefusal
 	state.Store.LiftSendPause
+	state.Store.PurgeUsers
 	state.Store.RecordSpamStrike
 	state.Store.SendPauses
 	state.Store.SendRefusal
+	state.Store.UserRows
 	state.Store.evaluateScope
 	state.Store.pauseSES
 	state.purgeCount
 	state.purgeDeletes
+kypost_state.domain_messages SELECT, INSERT, UPDATE, DELETE
+	state.Store.BindDomainMessage
+	state.Store.LiftSendPause
+	state.Store.domainScopes
+	state.domainScope
 kypost_state.direct_deliveries SELECT, INSERT, UPDATE, DELETE
 	state.Store.AcceptDirectDelivery
 	state.Store.RecordDirectAttempt

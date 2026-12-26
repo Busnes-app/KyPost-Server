@@ -188,7 +188,8 @@ migration:
 | `ses_messages` | message ID | account, org, time, recipient count, a `counted` flag per breaker | 30 days |
 | `ses_events` | SES message ID + kind + recipient | account, message ID, kind (`hard`, `soft`, `complaint`), lowercased recipient (counts distinct complainants), time | 30 days |
 | `ses_suppressions` | account + lowercased address | reason (`bounce`, `complaint`), time | bounce: 365 days; complaint: until staff remove it |
-| `ses_pauses` | account, `org:<id>` or `cell` | paused at, lifted at, reason | kept; an org's row goes with the org purge |
+| `domain_messages` | message ID | the binding of the customer domain it was sent from, its own `counted` flag | with its `ses_messages` row |
+| `ses_pauses` | account, `org:<id>`, `domain:<org>:<binding>` or `cell` | paused at, lifted at, reason | kept; the rows of an org and its domains go with the org purge |
 | `ses_pending` | SES message ID + kind + recipient | SES message ID, kind, address (no account yet) | 1 hour |
 
 - **Idempotence.** An event row is inserted with `ON CONFLICT DO NOTHING`. Its suppression is
@@ -244,6 +245,7 @@ migration:
   |---|---|---|---|---|---|
   | Account | the account's messages | 50 | > 2% | > 0.1% | the account |
   | Org | every member's messages | 50 | > 2% | > 0.1% | every member |
+  | Customer domain | every message sent from it | 50 | > 2% | > 0.1% | that domain, not its members' other addresses |
   | Cell | every message in the cell | 1,000 | > 4% | > 0.3% | every account in the cell |
 
   The cell breaker sits below SES's own review levels (5% bounces, 0.1% complaints measured by
@@ -251,9 +253,11 @@ migration:
   0.5% pause, after the account and org breakers have had their turn. Accounts and orgs are
   read at every admission; the cell's total, a scan of the window, at most once a minute per
   process and after every new hard bounce or complaint. A breaker's pause is a row in
-  `ses_pauses` keyed `org:<org id>` or `cell`. The org purge deletes the org's row.
+  `ses_pauses` keyed `org:<org id>`, `domain:<org id>:<binding id>` or `cell`. The org purge
+  deletes the rows of the org and its domains. A binding is one holding of a domain, so the
+  next holder starts at zero.
 - **Lifts restart one breaker.** Each message carries a `counted` flag per breaker
-  (`counted`, `org_counted`, `cell_counted`). A lift clears its own flag on the messages so
+  (`counted`, `org_counted`, `cell_counted`, and `counted` in `domain_messages`). A lift clears its own flag on the messages so
   far, in the lift's transaction, so its rates restart from what follows. Lifting an org or the
   cell leaves account rates alone, and the reverse.
 - **Pausing** writes `ses_pauses` with the rates in its reason, logs a warning naming the
@@ -271,9 +275,10 @@ migration:
   step-up and the action digest, and is audited like the send-quota route next to it. The
   lift sets `lifted_at`, so the rates restart from zero after review. A lift on an account that
   is not paused is `404`. `POST /api/admin/send-pauses/lift` lifts an org breaker
-  (`{"scope":"org","orgId"}`) or the cell's (`{"scope":"cell"}`), for platform staff, with
+  (`{"scope":"org","orgId"}`), a customer domain's
+  (`{"scope":"domain","orgId","domainId"}`) or the cell's (`{"scope":"cell"}`), for platform staff, with
   step-up and the action digest, audited the same way. The pause list names each row's
-  `scope`: `account`, `org` or `cell`.
+  `scope`: `account`, `org`, `domain` or `cell`.
 
 ## Hosted send limits
 

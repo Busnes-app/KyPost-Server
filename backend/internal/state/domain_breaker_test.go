@@ -130,7 +130,7 @@ func TestPurgeCoversDomainBreakers(t *testing.T) {
 	s, ctx := newScheduledStore(t), context.Background()
 	for _, x := range [][3]string{{"m1", "org-a", "b1"}, {"m2", "org-a", "b2"}, {"m3", "org-b", "b3"}} {
 		from(t, s, x[0], "u-"+x[0], x[1], x[2], 50, sesNow)
-		bounces(t, s, "u-"+x[0], x[0], SESHard, 1, sesNow)
+		bounces(t, s, "u-"+x[0], x[0], SESHard, 2, sesNow)
 		if err := s.DomainRefusal(ctx, x[1], x[2], time.Unix(sesNow, 0)); !errors.Is(err, ErrSendPaused) {
 			t.Fatal(x, err)
 		}

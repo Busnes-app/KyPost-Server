@@ -505,6 +505,12 @@ domain belongs to; the platform's own domain set above never holds one.
   while too, then returns to Drafts. A suspended or unpaid organization comes first: its mail waits
   like any other. Calendar invitations go from the platform's address only. Turning
   `KYPOST_CUSTOM_DOMAINS` off stops queued mail from these addresses for good.
+- **Bounces and complaints** are counted for each domain too, with the limits of an organization:
+  more than 2% hard bounces, or 0.1% complaints from at least two people, over at least 50
+  recipients in 30 days. Above them the domain stops sending, like a hold by staff, until platform
+  staff lift the pause with [`/api/admin/send-pauses/lift`](API.md). Receiving goes on. The same
+  mail also counts for the account and the organization, which have their own pauses. A new holder
+  of the domain starts at zero.
 - **Mail to them** from accounts on the same server is encrypted or not sent, like all mail between
   members.
 - **The ledger's key.** A domain can pass to another organization and a ledger address never can.

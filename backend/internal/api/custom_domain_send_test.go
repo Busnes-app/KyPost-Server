@@ -129,7 +129,9 @@ func TestSendFromOwnDomain(t *testing.T) {
 	fx.exec(`UPDATE mail_domain_labels SET send_held = 0`)
 	// Its breaker open: the domain alone stops, the same person's platform address doesn't.
 	now := time.Now().Unix()
-	check(fx.orgFixture, fx.srv.globalStore.RecordSESMessage(t.Context(), "m", fx.a.ID, orgA, 100, now))
+	// Another member's mail did it, and the organisation as a whole is far below its limit.
+	check(fx.orgFixture, fx.srv.globalStore.RecordSESMessage(t.Context(), "m", "a colleague", orgA, 100, now))
+	check(fx.orgFixture, fx.srv.globalStore.RecordSESMessage(t.Context(), "platform", "a colleague", orgA, 10000, now))
 	check(fx.orgFixture, fx.srv.globalStore.BindDomainMessage(t.Context(), "m", acmeBinding))
 	for _, x := range []string{"x@example.org", "y@example.org"} {
 		must1(fx.srv.globalStore.RecordSESEvent(t.Context(), "c:"+x, "a colleague", "m", state.SESComplaint, x, now))
@@ -147,9 +149,11 @@ func TestSendFromOwnDomain(t *testing.T) {
 	if g, err := grant(unread); err == nil || errors.Is(err, sso.ErrCustomerDomainWaits) || errors.Is(err, sso.ErrCustomerDomainGone) || g.Key.Private != nil {
 		t.Errorf("unreadable breakers: a key %v, %v", g.Key.Private != nil, err)
 	}
-	if w := fx.sendOut(""); !fx.stored(w) {
+	fx.from = hostedAddress(fx.orgFixture, fx.a.User, "")
+	if w := fx.sendOut(fx.from); !fx.stored(w) {
 		t.Errorf("from the platform's address: %d %s", w.Code, w.Body)
 	}
+	fx.from = "info@acme.example"
 	check(fx.orgFixture, fx.srv.globalStore.LiftSendPause(t.Context(), state.DomainPauseKey(orgA, acmeBinding), "staff", now))
 	if w := fx.sendOut(fx.from); !fx.stored(w) {
 		t.Errorf("after the lift: %d %s", w.Code, w.Body)
