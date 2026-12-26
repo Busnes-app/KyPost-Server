@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/mail"
 	"strings"
 
@@ -718,7 +719,7 @@ func ConvergeLimitsShared(ctx context.Context, org string, owner Owner, limits L
  FROM kypost_mail.mailboxes WHERE org_id = $1 AND mailbox_id = $2 FOR UPDATE`, s.org(), s.mbx()).Scan(
 			&got.Issuer, &got.Subject, &got.Mailbox, &status, &old.MessageBytes, &old.PayloadBytes, &old.Records)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrPreparation
+			return fmt.Errorf("%w: %w", ErrPreparation, err)
 		}
 		if err != nil {
 			return err

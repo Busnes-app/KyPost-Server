@@ -473,7 +473,9 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   cannot seal for this reason, and that message stays as received.
 - **What encrypted users lose for new mail.** Server-side body search, content
   previews, body caching and KyCalendar invitation forwarding, because the server
-  cannot read the body. Rules and sorting still run, at import (below).
+  cannot read the body. On the shared-table storage layout (not served by any release
+  yet) an "all" search matches encrypted mail by sender, recipients and subject only,
+  from its row, and no longer by its other plaintext headers. Rules and sorting still run, at import (below).
 - **Rules and sorting at import.** Mail that the seal will encrypt is sorted before
   the seal, in memory, on the plaintext (owner decision). Sorting runs the
   owner's rules (body rules too), the contact and embedding presort, and the

@@ -341,7 +341,16 @@ func (s *Server) reportStorageOrgs(ctx context.Context, orgs []tenancy.StorageRe
 				photos := s.photoBytesOf(chunk)
 				var usages map[string]mailbox.Usage
 				var heldByMailbox map[string]int64
-				if round == 0 && batchMailboxUsage() {
+				var shared map[string]int64
+				onShared, err := dbbackend.ServesShared(ctx)
+				if err != nil {
+					return err
+				}
+				if onShared {
+					if shared, _, err = s.orgUsagesShared(ctx, h, chunk, photos, mailboxesOf); err != nil {
+						return err
+					}
+				} else if round == 0 && batchMailboxUsage() {
 					var heldBefore map[string]int64
 					if h != nil {
 						var err error
@@ -375,6 +384,14 @@ func (s *Server) reportStorageOrgs(ctx context.Context, orgs []tenancy.StorageRe
 					storageScanHook("after_mailbox")
 				}
 				for _, org := range chunk {
+					if onShared {
+						if n, ok := shared[org.ID]; ok {
+							pending, sums = append(pending, org), append(sums, n)
+						} else {
+							failed = append(failed, org)
+						}
+						continue
+					}
 					n, err := s.orgUsage(org.UserIDs, photos, usages, heldByMailbox, heldLive, mailboxesOf)
 					if err != nil {
 						failed = append(failed, org)

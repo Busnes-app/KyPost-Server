@@ -33,14 +33,12 @@ import (
 // the lister backs off; it is never read as "nothing to do". At the end of the
 // set the lister waits wakeTick before the next walk. A separate
 // safety-net pass visits every mailbox (all) with one worker, paced so a full
-// pass takes safetyNetPass, and never settles. No runtime path runs it until
-// the cutover (PR 5), which injects workers, process (the mailbox pass) and all
-// (the cell's mailboxes).
+// pass takes safetyNetPass, and never settles. owe asks for a pass that no
+// change of the mailbox asks for (its account changed); it is repeated until
+// one is clean. sharedPoll (sharedv2_poll.go) runs it on the daemon.
 type sharedWake struct {
-	// process runs one pass over a mailbox; clean is false when it left
-	// work for later (a deferred or failed message, a held checkpoint) or
-	// fetched any mail: it may have stopped before an unreadable body.
-	process func(ctx context.Context, m mailbox.MailboxRef) (clean bool, err error)
+	// process runs one pass over a mailbox.
+	process func(ctx context.Context, m mailbox.MailboxRef) (passResult, error)
 	// all lists the cell's mailboxes after the keyset after, ordered.
 	all func(ctx context.Context, after mailbox.MailboxRef, limit int) ([]mailbox.MailboxRef, error)
 	log *slog.Logger
@@ -58,7 +56,21 @@ type sharedWake struct {
 	mu       sync.Mutex
 	inflight map[mailbox.MailboxRef]bool
 	backoff  map[mailbox.MailboxRef]wakeBackoff
+	owed     map[mailbox.MailboxRef]int // how often it was asked for, so an ask during a pass stays
+	passes   int                        // since the last counts, and how many of them failed
+	failed   int
 }
+
+// passResult is what a pass that returned no error left behind, the worst last.
+type passResult int
+
+const (
+	passClean   passResult = iota // nothing: settled
+	passWaiting                   // work that waits for a time or for somebody: again after a backoff, or as soon as new mail comes
+	passMore                      // it handed over mail, and may have stopped before a body it could not read: again at once
+	passFailed                    // a message failed, was deferred, or holds the checkpoint: again after a backoff
+	passSkipped                   // the mailbox may not be passed now (disabled or paused): left as it is; a change of the account owes a pass
+)
 
 type wakeItem struct {
 	m   mailbox.MailboxRef
@@ -68,6 +80,8 @@ type wakeItem struct {
 type wakeBackoff struct {
 	failures int
 	until    time.Time
+	seq      int64 // a pass that only waits: anything newer than seq does not wait for until
+	waiting  bool
 }
 
 const (
@@ -75,9 +89,9 @@ const (
 	wakeRestart      = 10 * time.Second        // the walk starts again from the oldest row at least this often
 	wakePage         = 1000                    // sys_unsettled_mailboxes' own cap
 	wakeListMax      = time.Minute
-	wakeMailboxMax   = 5 * time.Minute
-	safetyNetPass    = 5 * time.Hour // spec: a full pass within 6 h
-	safetyNetCell    = 25000         // the first pass's pace assumes a full cell
+	wakeMailboxMax   = 90 * time.Second // today's tick, so a mailbox that keeps failing gets its new mail no later
+	safetyNetPass    = 5 * time.Hour    // spec: a full pass within 6 h
+	safetyNetCell    = 25000            // the first pass's pace assumes a full cell
 	safetyNetPaceMin = 100 * time.Millisecond
 	safetyNetPaceMax = time.Minute
 )
@@ -106,11 +120,11 @@ func wakeWorkerCount() (int, error) {
 	return n, nil
 }
 
-func newSharedWake(log *slog.Logger, workers int, process func(context.Context, mailbox.MailboxRef) (bool, error),
+func newSharedWake(log *slog.Logger, workers int, process func(context.Context, mailbox.MailboxRef) (passResult, error),
 	all func(context.Context, mailbox.MailboxRef, int) ([]mailbox.MailboxRef, error)) *sharedWake {
 	return &sharedWake{process: process, all: all, log: log, workers: workers, restart: wakeRestart,
 		unsettled: mailbox.UnsettledMailboxesShared, snoozes: state.DueSnoozesShared, settle: mailbox.SettleDirtyShared,
-		work: make(chan wakeItem), inflight: map[mailbox.MailboxRef]bool{}, backoff: map[mailbox.MailboxRef]wakeBackoff{}}
+		work: make(chan wakeItem), inflight: map[mailbox.MailboxRef]bool{}, backoff: map[mailbox.MailboxRef]wakeBackoff{}, owed: map[mailbox.MailboxRef]int{}}
 }
 
 // backoffFor is wakeTick doubled per failure, up to limit.
@@ -194,7 +208,7 @@ func (w *sharedWake) list(ctx context.Context) {
 }
 
 // page lists one page of unsettled mailboxes after cursor (and, at the start
-// of a walk, every due snooze) and returns what may be handed out now, the
+// of a walk, every due snooze and owed pass) and returns what may be handed out now, the
 // organisations taken in turn. full is the page's last row when the page was
 // full (more may follow), else nil. Every listing must succeed.
 func (w *sharedWake) page(ctx context.Context, cursor mailbox.DirtyMailbox) (items []wakeItem, full *mailbox.DirtyMailbox, err error) {
@@ -233,6 +247,11 @@ func (w *sharedWake) page(ctx context.Context, cursor mailbox.DirtyMailbox) (ite
 			}
 			scope = due[len(due)-1]
 		}
+		w.mu.Lock()
+		for m := range w.owed {
+			add(m, 0)
+		}
+		w.mu.Unlock()
 	}
 	// The organisations in turn: each one's first, then each one's second...
 	byOrg := map[string][]mailbox.MailboxRef{}
@@ -262,7 +281,8 @@ func (w *sharedWake) handOut(ctx context.Context, items []wakeItem, restartAt ti
 			return false
 		}
 		w.mu.Lock()
-		busy := w.inflight[it.m] || time.Now().Before(w.backoff[it.m].until)
+		b := w.backoff[it.m]
+		busy := w.inflight[it.m] || time.Now().Before(b.until) && (!b.waiting || it.seq <= b.seq)
 		if !busy {
 			w.inflight[it.m] = true
 		}
@@ -282,16 +302,53 @@ func (w *sharedWake) handOut(ctx context.Context, items []wakeItem, restartAt ti
 	return true
 }
 
+// owe asks for a pass over m though nothing in it changed.
+func (w *sharedWake) owe(m mailbox.MailboxRef) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.owed[m]++
+}
+
+// hurry forgets every backoff.
+func (w *sharedWake) hurry() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	clear(w.backoff)
+}
+
+// counts returns the passes since its last call, how many of them ended in an error, and how
+// many owed ones are open.
+func (w *sharedWake) counts() (passes, failed, owed int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	passes, failed, w.passes, w.failed = w.passes, w.failed, 0, 0
+	return passes, failed, len(w.owed)
+}
+
 // visit passes over it.m and settles it at it.seq when the pass was clean.
 func (w *sharedWake) visit(ctx context.Context, it wakeItem) {
-	clean, err := w.process(ctx, it.m)
-	if err == nil && clean && it.seq > 0 {
+	w.mu.Lock()
+	asked := w.owed[it.m]
+	w.mu.Unlock()
+	res, err := w.process(ctx, it.m)
+	if err == nil && res == passClean && it.seq > 0 {
 		err = w.settle(ctx, mailbox.DirtyMailbox{MailboxRef: it.m, Seq: it.seq})
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	delete(w.inflight, it.m)
-	if err == nil && clean {
+	w.passes++
+	if err != nil {
+		w.failed++
+	}
+	if err == nil && (res == passClean || res == passSkipped) {
+		if w.owed[it.m] == asked {
+			delete(w.owed, it.m)
+		}
+	} else if it.seq == 0 && w.owed[it.m] == 0 {
+		w.owed[it.m] = 1 // no unsettled row brings it back
+	}
+	if err == nil && (res == passClean || res == passMore) {
 		delete(w.backoff, it.m)
 		return
 	}
@@ -299,6 +356,7 @@ func (w *sharedWake) visit(ctx context.Context, it wakeItem) {
 	// again (purged); it is a few words each, bounded by the cell.
 	b := w.backoff[it.m]
 	b.failures++
+	b.waiting, b.seq = err == nil && res == passWaiting, it.seq
 	wait := backoffFor(b.failures, wakeMailboxMax)
 	b.until = time.Now().Add(wait)
 	w.backoff[it.m] = b
@@ -311,7 +369,8 @@ func (w *sharedWake) visit(ctx context.Context, it wakeItem) {
 // safetyNet visits every mailbox, one at a time, paced by safetyNetPace for
 // the count the previous pass listed (busy ones included, so a pass that
 // found every mailbox in flight does not stop the next). It skips a mailbox
-// in flight and settles nothing: it only catches what the wake loop missed.
+// in flight and settles nothing: it only catches what the wake loop missed,
+// and what it leaves open is owed.
 func (w *sharedWake) safetyNet(ctx context.Context) {
 	listed := safetyNetCell
 	for {
@@ -344,12 +403,7 @@ func (w *sharedWake) safetyNet(ctx context.Context) {
 				if busy {
 					continue
 				}
-				if _, err := w.process(ctx, m); err != nil && ctx.Err() == nil {
-					w.log.Error("safety-net mailbox pass failed", "target", m.Mailbox, "error", err.Error())
-				}
-				w.mu.Lock()
-				delete(w.inflight, m)
-				w.mu.Unlock()
+				w.visit(ctx, wakeItem{m: m})
 			}
 			if len(page) < wakePage {
 				break

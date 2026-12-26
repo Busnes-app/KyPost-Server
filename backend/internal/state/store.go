@@ -2334,6 +2334,22 @@ func (s *Store) SetDaemonHealth(report string) error {
 	return s.metaSet(metaDaemonHealth, report)
 }
 
+// SetPolledRevisions records the highest account document and record revisions the poller has
+// acted on (processor.tickShared).
+func (s *Store) SetPolledRevisions(r [2]int64) error {
+	return s.metaSet(metaPolledRevisions, fmt.Sprintf("%d %d", r[0], r[1]))
+}
+
+// PolledRevisions is what SetPolledRevisions recorded, zeros before the first time.
+func (s *Store) PolledRevisions() (r [2]int64, err error) {
+	raw, err := s.metaGet(metaPolledRevisions)
+	if err != nil || raw == "" {
+		return r, err
+	}
+	_, err = fmt.Sscan(raw, &r[0], &r[1])
+	return r, err
+}
+
 // DaemonHealth returns the last report the daemon wrote, or "" if it never has.
 //
 // A read failure is reported as "" rather than an error: the caller's answer to

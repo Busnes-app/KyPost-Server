@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,8 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/api"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
@@ -281,4 +284,45 @@ func TestSetupStatusLatestBackupFailureOverridesHistory(t *testing.T) {
 		}
 	}
 	check(false)
+}
+
+// A receiving database that cannot be read is not reported as one still to be created.
+func TestSetupStatusSaysWhenReceivingCannotBeRead(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	setupTestRoots(t)
+	dir := filepath.Join(config.StateDir(), "receiving")
+	holding, err := ingress.Open(dir, ingress.ReceivingLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = holding.Close()
+	db, err := dbbackend.Open(filepath.Join(dir, "ingress.db"), dbbackend.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	message := func() string {
+		t.Helper()
+		var out bytes.Buffer
+		var status setupStatus
+		if err := errors.Join(runSetupStatus(nil, &out), json.Unmarshal(out.Bytes(), &status)); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range status.Checks {
+			if c.ID == "receiving" && !c.Configured {
+				return c.Message
+			}
+		}
+		t.Fatal("no receiving check, or configured without a profile")
+		return ""
+	}
+	if m := message(); !strings.HasPrefix(m, "initialize a new spool") {
+		t.Fatalf("readable: %q", m)
+	}
+	if _, err := db.Exec(`ALTER TABLE limits RENAME TO limits_away`); err != nil {
+		t.Fatal(err)
+	}
+	if m := message(); !strings.HasPrefix(m, "the receiving database could not be read") {
+		t.Fatalf("unreadable: %q", m)
+	}
 }

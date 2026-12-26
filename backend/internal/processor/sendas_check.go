@@ -94,17 +94,19 @@ func (p *Poller) logSendAsDecision(decision, action, target string) {
 // leave the affected record pending for the next tick — they are not
 // escalated to the caller, matching this file's general policy of never
 // letting one user's IMAP trouble abort a poll tick.
-func (p *Poller) checkPendingSendAsAliases(ctx context.Context, userID string, mail imapadapter.Client) {
+//
+// waiting reports that a record is still pending, or could not be read.
+func (p *Poller) checkPendingSendAsAliases(ctx context.Context, userID string, mail imapadapter.Client) (waiting bool) {
 	store, err := p.userSendAsStore(userID)
 	if err != nil {
 		p.log.Error("failed to open send-as store", "user_id", userID, "error", err.Error())
-		return
+		return true
 	}
 
 	aliases, err := store.List()
 	if err != nil {
 		p.log.Error("failed to read send-as aliases", "user_id", userID, "error", err.Error())
-		return
+		return true
 	}
 	for _, alias := range aliases {
 		// A code-confirmed alias is checked too, until its window closes: the
@@ -126,6 +128,7 @@ func (p *Poller) checkPendingSendAsAliases(ctx context.Context, userID string, m
 			continue
 		}
 
+		waiting = waiting || !codeOnly
 		matches, err := mail.SearchMessages(ctx, "INBOX", "subject", alias.VerificationCode, 10, 0)
 		if err != nil {
 			p.log.Error("send-as verification search failed",
@@ -178,6 +181,7 @@ func (p *Poller) checkPendingSendAsAliases(ctx context.Context, userID string, m
 	if err := store.SweepTerminal(24 * time.Hour); err != nil {
 		p.log.Error("send-as terminal sweep failed", "user_id", userID, "error", err.Error())
 	}
+	return waiting
 }
 
 // domainOf returns the portion of email after '@', lowercased, or "" if

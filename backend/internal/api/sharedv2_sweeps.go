@@ -16,7 +16,7 @@ import (
 // The api's background sweeps on the shared_v2 layout (KyPost database
 // redesign PR 3c, spec §3.1 row 9). Each finds its work with one discovery
 // call instead of opening every mailbox or user store, then does the work
-// as the legacy sweep does. No runtime path calls them until the cutover.
+// as the legacy sweep does.
 
 // orgUsagesShared is the storage report's per-org usage for chunk: photos and
 // held bytes as orgUsage counts them, and stored mail from one
@@ -82,24 +82,29 @@ func lookupUserByRouteShared(ctx context.Context, kind, key string) (userID stri
 	return userID, ok, true, err
 }
 
-// sweepBodiesShared is sweepBodies on the shared_v2 layout: it visits only
-// the mailboxes with an object-body tombstone past retention
-// (sys_due_body_tombstones), each under its own capability, paging from the
-// caller's cursor *after (bodySweepPassShared).
-//
-// ponytail: the shared SweepBodies also retires expunged rows past
-// retention, and a mailbox whose bodies were all inline has no tombstone to
-// be found by; such retention needs its own discovery (a sys function over
-// an expunged_at index), which the cutover adds before enabling this sweep.
-// Orphaned objects are not found either. A mailbox whose only leftover is an
-// object whose row never committed has no tombstone, so it is never visited,
-// and the object is never marked or deleted. Two kinds need discovery. A
-// mailbox already in body_orphans can be found by a sys function over that
-// table. A first sighting has no row at all, so it needs a listing of the
-// object store. Today the legacy sweep makes it by visiting every prepared
-// mailbox (sweepBodies, body_sweep.go:41), listing the mailbox's object prefix
-// (mailbox/bodies.go:278) and recording an unnamed object (judge,
-// mailbox/bodies.go:430; judgeShared, mailbox/shared_retire.go:100).
+// bodySweepFull is how often the shared_v2 body sweep visits every mailbox (sweepBodies). The
+// hourly passes in between find their mailboxes with one query each, so only what no query
+// can find waits for it: an object whose row never committed, which takes a listing of the
+// mailbox's objects, and expunged rows past retention in a mailbox without stored objects.
+const bodySweepFull = 24 * time.Hour
+
+// sharedBodyPass is what one hourly pass hands to the next: the cursors, and the last
+// complete visit of every mailbox.
+type sharedBodyPass struct {
+	full                       time.Time
+	tombstones, reads, threads mailbox.MailboxRef
+}
+
+// sweepDueBodiesShared is an hourly pass of sweepBodies on the shared_v2 layout.
+func (s *Server) sweepDueBodiesShared(ctx context.Context, now time.Time, p *sharedBodyPass) (deleted, lost int, complete bool) {
+	deleted = s.sweepBodiesShared(ctx, now, &p.tombstones)
+	lost, complete = s.lostBodiesShared(ctx, &p.reads)
+	return deleted, lost, complete
+}
+
+// sweepBodiesShared visits only the mailboxes with an object-body tombstone past retention
+// (sys_due_body_tombstones), each under its own capability, paging from the caller's cursor
+// *after (bodySweepPassShared).
 //
 // As in sweepBodies, nothing is deleted while a restore hold stands, and a pass handles at most
 // bodySweepObjects. Mailboxes it no longer reached stay due.
@@ -125,10 +130,12 @@ func (s *Server) sweepBodiesShared(ctx context.Context, now time.Time, after *ma
 }
 
 // lostBodiesShared is the lost-body half of sweepBodies on the shared_v2 layout: it reads
-// again only in mailboxes with a counted failed read (sys_missing_bodies).
+// again only in mailboxes with a counted failed read (sys_missing_bodies). complete is false
+// when a mailbox was not checked, or when the pass did not cover all of them from the first.
 //
-// ponytail: past 1,000 such mailboxes the number is one pass's share, not the total.
-func (s *Server) lostBodiesShared(ctx context.Context, after *mailbox.MailboxRef) (lost int) {
+// ponytail: past 1,000 such mailboxes the number is one pass's share, and never complete.
+func (s *Server) lostBodiesShared(ctx context.Context, after *mailbox.MailboxRef) (lost int, complete bool) {
+	complete = *after == mailbox.MailboxRef{}
 	err := mailboxPassShared(ctx, after, mailbox.MissingBodiesShared, func(m mailbox.MailboxRef) {
 		err := s.withSharedMailbox(ctx, m, func(box *mailbox.Store) error {
 			n, waiting, err := box.LostBodies(ctx)
@@ -137,13 +144,14 @@ func (s *Server) lostBodiesShared(ctx context.Context, after *mailbox.MailboxRef
 			return err
 		})
 		if err != nil {
+			complete = false
 			s.logger.Error("lost message body check failed for a mailbox", "target", m.Mailbox, "error", err.Error())
 		}
 	})
 	if err != nil && ctx.Err() == nil {
 		s.logger.Error("lost message body check could not list mailboxes", "error", err.Error())
 	}
-	return lost
+	return lost, complete && err == nil && *after == mailbox.MailboxRef{}
 }
 
 // withSharedMailbox opens m under its own capability and runs fn on it; a

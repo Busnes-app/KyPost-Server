@@ -796,3 +796,29 @@ func TestSharedPendingNotifications(t *testing.T) {
 		t.Fatal("a nil notification left a row")
 	}
 }
+
+// Creating a week's partition beside a writer that holds its scope's row, as every decision
+// write does, waits for it instead of deadlocking with it.
+func TestDecisionRotationWaitsForAWriter(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := t.Context()
+	ck := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := e.Super.Exec(ctx, `INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at) VALUES ('orgA', 'u1', 'user', 'active', 0)`)
+	ck(err)
+	tx, err := e.Super.Begin(ctx)
+	ck(err)
+	_, err = tx.Exec(ctx, `UPDATE kypost_user_state.scopes SET next_decision_id = next_decision_id + 1 WHERE scope_id = 'u1'`)
+	ck(err)
+	rotated := make(chan error, 1)
+	go func() { _, err := state.ExpireSharedDecisions(ctx, time.Now()); rotated <- err }()
+	time.Sleep(300 * time.Millisecond)
+	_, err = tx.Exec(ctx, `INSERT INTO kypost_user_state.decisions (org_id, scope_id, id, at_unix) VALUES ('orgA', 'u1', 1, $1)`, time.Now().Unix())
+	ck(err)
+	ck(tx.Commit(ctx))
+	ck(<-rotated)
+}

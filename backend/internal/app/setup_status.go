@@ -68,12 +68,15 @@ func runSetupStatus(args []string, out io.Writer) error {
 	bundled, bundledErr := config.EnvBool("KYPOST_NATIVE_RECEIVER")
 	profile := bundled || os.Getenv("KYPOST_CLOUDFLARE_RECEIVING_ORIGIN") != ""
 	spoolPath := filepath.Join(config.StateDir(), "receiving", "ingress.db")
-	spool := dbbackend.Present(spoolPath)
-	if spool && dbbackend.Postgres() {
-		used, err := dbbackend.Used(spoolPath, "limits")
-		spool = err == nil && used
+	spool, spoolErr := dbbackend.Present(spoolPath), error(nil)
+	if dbbackend.Postgres() {
+		spool, spoolErr = dbbackend.Used(spoolPath, "limits")
 	}
-	add("receiving", e == nil && bundledErr == nil && receiving && profile && spool, "initialize a new spool once and select the bundled or hosted receiving profile; runtime and external delivery still require verification")
+	hint := "initialize a new spool once and select the bundled or hosted receiving profile; runtime and external delivery still require verification"
+	if spoolErr != nil {
+		hint = "the receiving database could not be read, so this is unknown; check the database and run setup-status again before initializing anything"
+	}
+	add("receiving", e == nil && bundledErr == nil && receiving && profile && spool, hint)
 	bc, e := config.LoadBackupConfig()
 	add("bulk-backup", e == nil && bc.BulkRepository != "", "configure KYPOST_BULK_BACKUP_REPOSITORY before mail exceeds ordinary capsule limits")
 	if !dbbackend.Present(filepath.Join(config.StateDir(), "state.db")) {

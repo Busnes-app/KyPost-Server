@@ -288,21 +288,21 @@ type backlogCursor struct {
 // in ID order, resuming from a cursor bound to the mailbox's source. Idempotent: mail
 // already encrypted is skipped, and each replacement is compare-and-swap on the bytes.
 // A message whose body is lost is stepped over and remembered; any other failure stops it.
-func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache) error {
+func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache) (passResult, error) {
 	mail, ok := uc.mail.(backlogSealer)
 	if !ok || uc.mailbox == "" || (p.globalStore != nil && p.globalStore.IncomingEncryptionOff()) {
-		return nil
+		return passClean, nil
 	}
 	// The key is read under this sweep's own hold, kept through every commit below: the
 	// key cannot be deleted or replaced while mail is being encrypted to it, however many
 	// of the owner's mailboxes are swept at once.
 	u, release, err := p.users.HoldIncomingKey(ctx, uc.id)
 	if err != nil {
-		return err
+		return passFailed, err
 	}
 	defer release()
 	if usableIncomingKey(u) != nil || u.IncomingEncryptionPending {
-		return nil // no key, or a replacement job holds it: next tick
+		return passClean, nil // no key, or a replacement job holds it: next tick
 	}
 	doc := vol.OpenDocument(filepath.Join(p.userStateDir(uc.id), "sealed-backlog-"+uc.mailbox+".json"))
 	var cur backlogCursor
@@ -322,30 +322,42 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 	if cur.Pending != 0 {
 		committed, err := replaced(ctx, mail, cur.Pending)
 		if err != nil {
-			return err
+			return passFailed, err
 		}
 		if committed {
 			if err := p.dropPlaintextResidue(uc, cache, cur.Pending); err != nil {
-				return err
+				return passFailed, err
 			}
 		}
 		cur.Pending = 0
 		if err := saveBacklog(doc, cur); err != nil {
-			return err
+			return passFailed, err
 		}
 	}
 	// One batch for both: half for those that are back, so neither keeps the other waiting.
 	back, err := returned(ctx, mail, cur.Lost, backlogBatch/2)
 	if err != nil {
-		return err
+		return passFailed, err
 	}
 	refs, err := mail.MessagesAfter(ctx, cur.After, backlogBatch-len(back))
 	if err != nil {
-		return err
+		return passFailed, err
 	}
 	refs = append(back, refs...)
+	// What is left for a later pass. Lost messages are not: a mailbox may keep them for good,
+	// and one whose body is back makes its mailbox due again (mailbox.LostBodies).
+	before := cur
+	left := func() passResult {
+		switch {
+		case cur.After > before.After || len(cur.Lost) < len(before.Lost):
+			return passMore
+		case len(refs) > 0:
+			return passWaiting
+		}
+		return passClean
+	}
 	if len(refs) == 0 {
-		return nil
+		return left(), nil
 	}
 	devices := func(string) func() (*state.Store, error) {
 		return func() (*state.Store, error) { return uc.primary, nil }
@@ -367,26 +379,26 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 			continue
 		}
 		if err != nil {
-			return err
+			return passFailed, err
 		}
 		sealed, _, err := sealTo(ctx, u, raw, devices, nil)
 		if errors.Is(err, errNoIncomingKey) {
 			break // resume when there is a usable key
 		}
 		if err != nil {
-			return err
+			return passFailed, err
 		}
 		if sealed != nil {
 			if !cleared {
 				if err := cache.OmitBodies(); err != nil {
-					return err
+					return passFailed, err
 				}
 				cleared = true
 			}
 			// Owed before the replacement can commit, so a crash after it still cleans up.
 			cur.Pending = ref.ID
 			if err := saveBacklog(doc, cur); err != nil {
-				return err
+				return passFailed, err
 			}
 			sum := sha256.Sum256(raw)
 			_, err = mail.ReplaceRawMessageCAS(ctx, ref.Folder, int(ref.ID), hex.EncodeToString(sum[:]), sealed)
@@ -395,12 +407,12 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 				// Never silent: the one case that stays plaintext, logged per message.
 				p.log.Error("stored message too large to encrypt within the mailbox limit; it stays as received", "user_id", uc.id, "message_id", fmt.Sprint(ref.ID))
 			case errors.Is(err, imapadapter.ErrCASMismatch), errors.Is(err, imapadapter.ErrMessageNotFound):
-				return saveBacklog(doc, cur) // changed under us: retry it next tick
+				return passWaiting, saveBacklog(doc, cur) // changed under us: retry it next tick
 			case err != nil:
-				return err
+				return passFailed, err
 			default:
 				if err := p.dropPlaintextResidue(uc, cache, ref.ID); err != nil {
-					return err
+					return passFailed, err
 				}
 			}
 			cur.Pending = 0
@@ -411,7 +423,7 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 	if cleared {
 		mail.Scrub(ctx)
 	}
-	return saveBacklog(doc, cur)
+	return left(), saveBacklog(doc, cur)
 }
 
 // returned lists up to limit messages of lost whose body no longer counts as lost. A

@@ -736,6 +736,8 @@ const (
 	// cannot see the daemon process's in-memory health.Service. See
 	// health/daemon.go.
 	metaDaemonHealth = "daemon_health"
+	// The accounts' document and record revisions the poller has passed (shared_v2 layout).
+	metaPolledRevisions = "polled_revisions"
 	// How many message bodies the last hourly check found lost (api/body_sweep.go).
 	metaLostBodies = "lost_bodies"
 	// Bumped in the same transaction as every change to sorter_corrections, so

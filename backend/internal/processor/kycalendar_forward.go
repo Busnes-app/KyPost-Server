@@ -351,13 +351,13 @@ func (p *Poller) hold(ctx context.Context, uc userCtx, item kycalendar.DeferredI
 
 // processDeferred fails expired held invitations visibly and, when due, delivers the rest
 // (contract section 4c). Runs on the user's primary mailbox tick. An item leaves the queue
-// only once it is delivered or its recipient was told; anything else stays for a later tick.
-func (p *Poller) processDeferred(ctx context.Context, uc userCtx) {
+// only once it is delivered or its recipient was told; anything else stays for a later tick (waiting).
+func (p *Poller) processDeferred(ctx context.Context, uc userCtx) (waiting bool) {
 	d := p.deferred(uc)
 	expired, live, err := d.Pending(time.Now())
 	if err != nil {
 		p.log.Error("kycalendar held invitations unreadable", "user_id", uc.id)
-		return
+		return true
 	}
 	var done []string
 	for _, item := range expired {
@@ -414,6 +414,7 @@ func (p *Poller) processDeferred(ctx context.Context, uc userCtx) {
 	if err := d.Done(done...); err != nil {
 		p.log.Error("kycalendar finished invitations not removed", "user_id", uc.id)
 	}
+	return len(done) < len(expired)+len(live)
 }
 
 // noticeDeferredFailed tells the recipient, in their own inbox, that an invitation never

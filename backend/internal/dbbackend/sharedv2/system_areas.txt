@@ -44,6 +44,7 @@ kypost_state.auth_challenges SELECT, INSERT, UPDATE, DELETE
 kypost_volumes.accounts SELECT, INSERT, UPDATE, DELETE
 	backup.RestoredDatabase.inspectDocuments
 	backup.restoredProbes
+	dbbackend.AccountRevisions
 	users.Store.LinkedSubjects
 	users.Store.writeAccounts
 	users.readAccounts
@@ -100,6 +101,7 @@ kypost_native_authority.logouts SELECT, INSERT, UPDATE, DELETE
 	sso.authorityTablesV3
 	sso.lifecycleTablesV3
 kypost_native_authority.mailboxes SELECT, INSERT, UPDATE, DELETE
+	dbbackend.Mailboxes
 	dbbackend.Tenant
 	sso.LifecycleStore.NativePurgeLeft
 	sso.LifecycleStore.PurgeNative
@@ -170,6 +172,7 @@ kypost_volumes.documents SELECT, INSERT, UPDATE, DELETE
 	backup.documentSecrets
 	backup.documentSnapshot
 	backup.restoredProbes
+	dbbackend.AccountRevisions
 	tenancy.DocumentRows
 	vol.DirectoryBytesMany
 	vol.Document.MoveTo
@@ -517,6 +520,7 @@ kypost_tenancy.key_lookups SELECT, INSERT, UPDATE, DELETE
 	tenancy.UserOrgRows
 	tenancy.memberKeyRows
 kypost_tenancy.subject_orgs SELECT, INSERT, UPDATE, DELETE
+	dbbackend.Mailboxes
 	dbbackend.OwnerTenant
 	dbbackend.Tenant
 	tenancy.BindSubject

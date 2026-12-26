@@ -103,19 +103,6 @@ AS $fn$
     LIMIT GREATEST(p_limit, 0)
 $fn$;
 
--- #3
-CREATE OR REPLACE FUNCTION kypost_mail.sys_dirty_mailboxes(p_since_seq BIGINT, p_limit INTEGER)
-RETURNS TABLE (org_id TEXT, mailbox_id TEXT, dirty_seq BIGINT)
-LANGUAGE sql STABLE SECURITY DEFINER
-SET search_path = pg_catalog
-AS $fn$
-    SELECT d.org_id, d.mailbox_id, d.dirty_seq
-    FROM kypost_mail.mailbox_dirty AS d
-    WHERE d.dirty_seq > p_since_seq
-    ORDER BY d.dirty_seq
-    LIMIT GREATEST(p_limit, 0)
-$fn$;
-
 -- #4: the distinct mailboxes with a tombstone written before p_before, as
 -- a keyset page on (org, mailbox) after (p_after_org, p_after_mailbox), so
 -- mailboxes whose sweep keeps failing (their tombstones stay due) never
@@ -147,6 +134,48 @@ AS $fn$
     GROUP BY b.org_id, b.mailbox_id
     ORDER BY 1, 2
     LIMIT GREATEST(p_limit, 0)
+$fn$;
+
+-- #4c: the distinct mailboxes with a message that no attempt will end
+-- (Store.UnfinishedOutbound, whose conditions these are; 2 is owedFailed),
+-- paged as #4. p_claimed is the time before which a claim counts as unconfirmed.
+CREATE OR REPLACE FUNCTION kypost_mail.sys_unfinished_outbox_mailboxes(p_claimed BIGINT, p_after_org TEXT, p_after_mailbox TEXT, p_limit INTEGER)
+RETURNS TABLE (org_id TEXT, mailbox_id TEXT)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+    SELECT w.org_id, w.mailbox_id
+    FROM (
+        SELECT d.org_id, d.mailbox_id
+        FROM kypost_mail.outbox_deliveries AS d
+        WHERE d.state = 'submitting' AND d.next_attempt <= p_claimed
+        UNION ALL
+        SELECT d.org_id, d.mailbox_id
+        FROM kypost_mail.outbox_deliveries AS d
+        WHERE (d.state IN ('uncertain', 'quarantined') OR (d.state = 'failed' AND d.next_attempt = 2))
+          AND (d.state <> 'uncertain' OR d.next_attempt <= p_claimed)
+        UNION ALL
+        SELECT o.org_id, o.mailbox_id
+        FROM kypost_mail.outbox AS o
+        WHERE o.sent_reserved = 1
+          AND EXISTS (SELECT 1 FROM kypost_mail.outbox_deliveries AS d
+                      WHERE d.org_id = o.org_id AND d.mailbox_id = o.mailbox_id AND d.job = o.id AND d.state = 'failed')
+    ) AS w
+    WHERE (w.org_id, w.mailbox_id) > (p_after_org, p_after_mailbox)
+    GROUP BY w.org_id, w.mailbox_id
+    ORDER BY 1, 2
+    LIMIT GREATEST(p_limit, 0)
+$fn$;
+
+-- #5b: whether any account holds a sealed Web Push secret, which the start
+-- asks when it cannot read the key they are sealed with.
+CREATE OR REPLACE FUNCTION kypost_user_state.sys_sealed_push_auth()
+RETURNS BOOLEAN
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+    SELECT EXISTS (SELECT 1 FROM kypost_user_state.native_devices AS d WHERE d.auth LIKE 'kpps1:%')
+        OR EXISTS (SELECT 1 FROM kypost_user_state.notifications AS n WHERE n.auth LIKE 'kpps1:%')
 $fn$;
 
 -- #5: the distinct scopes with a snooze due at p_now, as a keyset page on
@@ -572,6 +601,12 @@ DECLARE
 BEGIN
     created := 0;
     dropped := 0;
+    -- A new partition locks scopes for its foreign key after decisions; a writer locks scopes
+    -- first. So take it first here too, or each waits for the other.
+    IF EXISTS (SELECT 1 FROM pg_catalog.generate_series(v_first, v_now / c_week + 4) AS w
+               WHERE pg_catalog.to_regclass('kypost_user_state.decisions_w' || w) IS NULL) THEN
+        LOCK TABLE kypost_user_state.scopes IN SHARE ROW EXCLUSIVE MODE;
+    END IF;
     FOR r IN
         SELECT c.relname, pg_catalog.substring(c.relname, '^decisions_w([0-9]{1,12})$')::BIGINT AS w
         FROM pg_catalog.pg_inherits AS i

@@ -52,6 +52,30 @@ func TestOutboxPassSharedDrainsOnlyDueMailboxes(t *testing.T) {
 	}
 }
 
+// The hourly pass visits the mailboxes with a stopped message, page after page, and no other.
+func TestFinishOutboxSharedVisitsOnlyUnfinished(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := context.Background()
+	for id, state := range map[string]string{"a": "quarantined", "b": "queued", "c": "quarantined", "d": "accepted", "e": "quarantined"} {
+		if _, err := mailbox.PrepareShared(ctx, "orgA", mailbox.Owner{Issuer: "https://id.example", Subject: "s-" + id, Mailbox: id}, mailbox.NativeLimits(1<<30), true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Super.Exec(ctx, `INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, ciphertext, sent_bytes, sent_reserved) VALUES ('orgA', $1, 'j', '\x00', 0, 0)`, id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Super.Exec(ctx, `INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state) VALUES ('orgA', $1, 'j', 0, $2)`, id, state); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page := outboxSharedPage
+	t.Cleanup(func() { outboxSharedPage = page })
+	outboxSharedPage = 2
+	var visited []string
+	if err := finishOutboxShared(ctx, time.Now(), func(id string) { visited = append(visited, id) }); err != nil || !slices.Equal(visited, []string{"a", "c", "e"}) {
+		t.Errorf("visited %v, %v", visited, err)
+	}
+}
+
 // Mailboxes that stay due (held by their org's sending policy, so draining
 // changes nothing) never hide later ones, in another org: discovery pages on
 // (org, mailbox), a pass stopped by its page budget carries its cursor to

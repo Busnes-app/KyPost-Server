@@ -96,45 +96,12 @@ github.com/Busnes-app/kypost-server/backend/internal/receipt.Verify
 github.com/Busnes-app/kypost-server/backend/internal/receipt.VerifyLocal
 
 # What nothing calls until the cutover: the switch that serves the shared_v2 layout
-# (dbbackend refuses it until then) and its background work. The stores, admission and the
-# auth snapshot are reachable: they follow the served layout. The cutover deletes this section.
+# (dbbackend refuses it until then), and what the ingress, sending and feedback areas call
+# once they move to a tenant's scope. The cutover deletes the first.
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.ServeSharedLayout
-github.com/Busnes-app/kypost-server/backend/internal/state.ExpireSharedDecisions
-# PR 3c: the shared_v2 sweeps (O(1) discovery, ingress prunes, the dispatch
-# resolvers and their caller twins), same section and lifetime as above.
-github.com/Busnes-app/kypost-server/backend/internal/api.Server.orgUsagesShared
-github.com/Busnes-app/kypost-server/backend/internal/api.Server.sweepBodiesShared
-github.com/Busnes-app/kypost-server/backend/internal/api.Server.lostBodiesShared
-github.com/Busnes-app/kypost-server/backend/internal/api.bodySweepPassShared
-github.com/Busnes-app/kypost-server/backend/internal/app.outboxPassShared
 github.com/Busnes-app/kypost-server/backend/internal/ingress.PruneForwardJobsShared
 github.com/Busnes-app/kypost-server/backend/internal/ingress.PruneMailBlocksShared
 github.com/Busnes-app/kypost-server/backend/internal/ingress.pruneShared
-github.com/Busnes-app/kypost-server/backend/internal/mailbox.DirtyMailboxesShared
-github.com/Busnes-app/kypost-server/backend/internal/mailbox.DueBodyTombstonesShared
-github.com/Busnes-app/kypost-server/backend/internal/mailbox.MissingBodiesShared
-github.com/Busnes-app/kypost-server/backend/internal/mailbox.OrgUsageShared
-github.com/Busnes-app/kypost-server/backend/internal/mailbox.PendingOutboxShared
-github.com/Busnes-app/kypost-server/backend/internal/mailbox.SettleDirtyShared
-github.com/Busnes-app/kypost-server/backend/internal/mailbox.UnsettledMailboxesShared
-github.com/Busnes-app/kypost-server/backend/internal/processor.backoffFor
-github.com/Busnes-app/kypost-server/backend/internal/processor.newSharedWake
-github.com/Busnes-app/kypost-server/backend/internal/processor.safetyNetPace
-github.com/Busnes-app/kypost-server/backend/internal/processor.sharedWake.handOut
-github.com/Busnes-app/kypost-server/backend/internal/processor.sharedWake.list
-github.com/Busnes-app/kypost-server/backend/internal/processor.sharedWake.page
-github.com/Busnes-app/kypost-server/backend/internal/processor.sharedWake.run
-github.com/Busnes-app/kypost-server/backend/internal/processor.sharedWake.safetyNet
-github.com/Busnes-app/kypost-server/backend/internal/processor.sharedWake.visit
-github.com/Busnes-app/kypost-server/backend/internal/processor.sleepCtx
-github.com/Busnes-app/kypost-server/backend/internal/processor.wakeWorkerCount
 github.com/Busnes-app/kypost-server/backend/internal/sso.NativeAddressOwnerShared
-github.com/Busnes-app/kypost-server/backend/internal/state.DueSnoozesShared
 github.com/Busnes-app/kypost-server/backend/internal/state.SESMessageAccountShared
-# PR 4b: the threading-token backfill pass (#19 discovery and its caller),
-# same lifetime as above. Rotation and the per-mailbox backfill hang off it.
-github.com/Busnes-app/kypost-server/backend/internal/api.Server.backfillThreadsShared
-github.com/Busnes-app/kypost-server/backend/internal/api.Server.withSharedMailbox
-github.com/Busnes-app/kypost-server/backend/internal/api.mailboxPassShared
-github.com/Busnes-app/kypost-server/backend/internal/mailbox.ThreadBackfillDueShared
 github.com/Busnes-app/kypost-server/backend/internal/mailbox.PrepareAccount

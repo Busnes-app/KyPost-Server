@@ -10,6 +10,13 @@ import (
 // store, so an in-package test could not import sharedv2test.
 var AdmitOpenMailboxSharedForTest = (*LifecycleStore).admitOpenMailboxShared
 
+// SetLimitsStepForTest puts step between the two writes of a mailbox's new limits.
+func SetLimitsStepForTest(step func() error) (restore func()) {
+	prior := nativeLimitsStep
+	nativeLimitsStep = step
+	return func() { nativeLimitsStep = prior }
+}
+
 // DirectoryKeyForTest is directoryKey, the authority tables' key for one subject.
 var DirectoryKeyForTest = directoryKey
 

@@ -17,6 +17,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 // wakeFake is the database and the mailbox pass the wake loop sees.
@@ -25,7 +26,7 @@ type wakeFake struct {
 	unsettled []mailbox.DirtyMailbox // what the next listings return
 	listErr   int                    // how many listings fail next
 	snoozed   []state.ScopeRef
-	clean     map[string]bool // per mailbox; absent means clean
+	result    map[string]passResult // per mailbox; absent means clean
 	all       []mailbox.MailboxRef
 	visits    []string // "mailbox@seconds" for each pass
 	settled   []mailbox.DirtyMailbox
@@ -34,12 +35,11 @@ type wakeFake struct {
 
 func (f *wakeFake) wake(t *testing.T) (*sharedWake, *bytes.Buffer) {
 	var logs bytes.Buffer
-	w := newSharedWake(slog.New(slog.NewTextHandler(&logs, nil)), 4, func(_ context.Context, m mailbox.MailboxRef) (bool, error) {
+	w := newSharedWake(slog.New(slog.NewTextHandler(&logs, nil)), 4, func(_ context.Context, m mailbox.MailboxRef) (passResult, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.visits = append(f.visits, m.Mailbox+"@"+time.Since(f.start).String())
-		clean, ok := f.clean[m.Mailbox]
-		return clean || !ok, nil
+		return f.result[m.Mailbox], nil
 	}, func(_ context.Context, after mailbox.MailboxRef, limit int) ([]mailbox.MailboxRef, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -111,7 +111,7 @@ func ref(m string) mailbox.MailboxRef { return mailbox.MailboxRef{Org: "o", Mail
 // growing backoff, never twice at once.
 func TestSharedWakeSettlesOnlyCleanPasses(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		f := &wakeFake{start: time.Now(), clean: map[string]bool{"b": false},
+		f := &wakeFake{start: time.Now(), result: map[string]passResult{"b": passFailed},
 			unsettled: []mailbox.DirtyMailbox{{MailboxRef: ref("a"), Seq: 7}, {MailboxRef: ref("b"), Seq: 9}}}
 		w, _ := f.wake(t)
 		runWake(w, 11*time.Second)
@@ -124,6 +124,121 @@ func TestSharedWakeSettlesOnlyCleanPasses(t *testing.T) {
 			t.Fatalf("visits %v, want %v", visits, want)
 		}
 	})
+}
+
+// A pass that only waits backs off like a failed one, but newer mail does not wait for it. A
+// pass that handed over mail comes again at once. Neither settles.
+func TestSharedWakeWaitingAndMore(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &wakeFake{start: time.Now(), result: map[string]passResult{"w": passWaiting, "m": passMore},
+			unsettled: []mailbox.DirtyMailbox{{MailboxRef: ref("w"), Seq: 4}, {MailboxRef: ref("m"), Seq: 5}}}
+		w, _ := f.wake(t)
+		go func() {
+			time.Sleep(6 * time.Second) // w waits until 15s now
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.unsettled[0].Seq = 9
+			f.result["m"] = passClean
+		}()
+		runWake(w, 9*time.Second)
+		visits, settled := f.snapshot()
+		if want := []string{"w@0s", "w@5s", "w@7.5s", "m@0s", "m@2.5s", "m@5s", "m@7.5s"}; !slices.Equal(sortVisits(visits), sortVisits(want)) {
+			t.Fatalf("visits %v, want %v", visits, want)
+		}
+		if !slices.Equal(settled, []mailbox.DirtyMailbox{{MailboxRef: ref("m"), Seq: 5}}) {
+			t.Fatalf("settled %v", settled)
+		}
+	})
+}
+
+// An owed pass is made though nothing changed, and stays owed until one is clean. hurry ends
+// the backoff.
+func TestSharedWakeOwedPass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &wakeFake{start: time.Now(), result: map[string]passResult{"b": passFailed}}
+		w, _ := f.wake(t)
+		w.owe(ref("a"))
+		w.owe(ref("b"))
+		go func() {
+			time.Sleep(6 * time.Second) // b failed at 0s and 5s, next due at 15s
+			if passes, failed, owed := w.counts(); passes != 3 || failed != 0 || owed != 1 {
+				t.Errorf("%d passes, %d errors, %d owed", passes, failed, owed)
+			}
+			f.mu.Lock()
+			f.result["b"] = passClean
+			f.mu.Unlock()
+			w.hurry()
+		}()
+		runWake(w, 20*time.Second)
+		visits, settled := f.snapshot()
+		if want := []string{"a@0s", "b@0s", "b@5s", "b@7.5s"}; !slices.Equal(sortVisits(visits), sortVisits(want)) || len(settled) != 0 {
+			t.Fatalf("visits %v, want %v; settled %v", visits, want, settled)
+		}
+		if _, _, owed := w.counts(); owed != 0 {
+			t.Fatalf("%d still owed", owed)
+		}
+	})
+}
+
+// The tick owes a pass to the accounts whose documents or record changed: after a restart to
+// those changed since the last tick with nothing owed, plus a margin. It does not vouch for a
+// mailbox that stays unsettled.
+func TestSharedTickOwesChangedAccounts(t *testing.T) {
+	p, _ := newTickTestPoller(t, nil)
+	p.cfg.Scan.IntervalSeconds = 60
+	global, err := state.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = global.Close() })
+	p.globalStore = global
+	native := func(id string) users.User {
+		return users.User{ID: id, OrgID: "o", Active: true, NativeMailboxSource: "ledger"}
+	}
+	off := native("off")
+	off.Active = false
+	all := []users.User{native("a"), native("b"), native("c"), off}
+	extras := map[string][]string{"c": {"cx"}}
+	revisions := map[string][2]int64{"a": {10, 3}, "b": {4500, 3}, "c": {5200, 3}, "off": {9000, 3}}
+	f := &wakeFake{unsettled: []mailbox.DirtyMailbox{{MailboxRef: ref("cx"), Seq: 1}}}
+	w, _ := f.wake(t)
+	tick := func(owed int, wantOwed, wantMissed []string) {
+		t.Helper()
+		clear(w.owed)
+		missed, cut, err := p.tickShared(t.Context(), w, all, extras, owed, revisions)
+		if err != nil || cut {
+			t.Fatal(cut, err)
+		}
+		var got, gone []string
+		for m := range w.owed {
+			got = append(got, m.Mailbox)
+		}
+		for id := range missed {
+			gone = append(gone, id)
+		}
+		if slices.Sort(got); !slices.Equal(got, wantOwed) || !slices.Equal(gone, wantMissed) {
+			t.Fatalf("owed %v, want %v; missed %v, want %v", got, wantOwed, gone, wantMissed)
+		}
+	}
+	saved := func(want [2]int64) {
+		t.Helper()
+		if got, err := global.PolledRevisions(); err != nil || got != want {
+			t.Fatalf("saved %v, want %v: %v", got, want, err)
+		}
+	}
+	if err := global.SetPolledRevisions([2]int64{5000, 2000}); err != nil {
+		t.Fatal(err)
+	}
+	tick(0, []string{"b", "c", "cx"}, []string{"c"}) // after a restart; nobody knows how long cx has waited
+	tick(3, nil, []string{"c"})
+	saved([2]int64{5000, 2000}) // passes are still owed
+	revisions = map[string][2]int64{"a": {10, 7}, "b": {4500, 3}, "c": {5200, 3}}
+	f.unsettled = []mailbox.DirtyMailbox{{MailboxRef: ref("b"), Seq: 2}}
+	tick(0, []string{"a"}, nil) // b came just now
+	saved([2]int64{5200, 3})
+	p.shared.since[ref("b")] = time.Now().Add(-4 * time.Minute)
+	tick(0, nil, []string{"b"})
+	saved([2]int64{5200, 7})
 }
 
 func sortVisits(v []string) []string {
@@ -243,7 +358,7 @@ func TestSharedWakeHandsOutAsWorkersFree(t *testing.T) {
 		}
 		w, _ := f.wake(t)
 		process := w.process
-		w.process = func(ctx context.Context, m mailbox.MailboxRef) (bool, error) {
+		w.process = func(ctx context.Context, m mailbox.MailboxRef) (passResult, error) {
 			time.Sleep(50 * time.Millisecond)
 			return process(ctx, m)
 		}
@@ -265,7 +380,7 @@ func TestSharedWakeSharesBetweenOrganisations(t *testing.T) {
 		f.unsettled = append(f.unsettled, mailbox.DirtyMailbox{MailboxRef: mailbox.MailboxRef{Org: "small", Mailbox: "s"}, Seq: 901})
 		w, _ := f.wake(t)
 		process := w.process
-		w.process = func(ctx context.Context, m mailbox.MailboxRef) (bool, error) {
+		w.process = func(ctx context.Context, m mailbox.MailboxRef) (passResult, error) {
 			time.Sleep(50 * time.Millisecond)
 			return process(ctx, m)
 		}
@@ -311,7 +426,7 @@ func wakeBacklog(t *testing.T, n, workers int, pass, drain time.Duration) {
 	w.workers = workers
 	process := w.process
 	failed := map[string]bool{}
-	w.process = func(ctx context.Context, m mailbox.MailboxRef) (bool, error) {
+	w.process = func(ctx context.Context, m mailbox.MailboxRef) (passResult, error) {
 		time.Sleep(pass)
 		// Every 101st old row (so not all in one organisation) fails its first
 		// pass: it backs off while the walk moves on, and only a restart of the
@@ -322,7 +437,7 @@ func wakeBacklog(t *testing.T, n, workers int, pass, drain time.Duration) {
 			failed[m.Mailbox] = true
 			f.mu.Unlock()
 			if first {
-				return false, nil
+				return passFailed, nil
 			}
 		}
 		return process(ctx, m)

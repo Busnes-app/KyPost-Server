@@ -56,7 +56,6 @@ CREATE TABLE IF NOT EXISTS kypost_mail.mailbox_dirty (
     PRIMARY KEY (org_id, mailbox_id),
     FOREIGN KEY (org_id, mailbox_id) REFERENCES kypost_mail.mailboxes (org_id, mailbox_id) ON DELETE RESTRICT
 );
-CREATE INDEX IF NOT EXISTS mailbox_dirty_seq ON kypost_mail.mailbox_dirty (dirty_seq);
 -- Part B (spec §3.2): the poller settles a mailbox at the dirty_seq it read
 -- before a clean pass; a mailbox is due while dirty_seq > settled_seq, so a
 -- late commit or a write during the pass is never skipped, and no global
@@ -272,6 +271,10 @@ CREATE TABLE IF NOT EXISTS kypost_mail.outbox_deliveries (
 CREATE INDEX IF NOT EXISTS outbox_deliveries_pending
     ON kypost_mail.outbox_deliveries (next_attempt, org_id, mailbox_id)
     WHERE state IN ('queued', 'retryable', 'submitting');
+-- What sys_unfinished_outbox_mailboxes looks for beside the submitting ones above.
+CREATE INDEX IF NOT EXISTS outbox_deliveries_unfinished
+    ON kypost_mail.outbox_deliveries (org_id, mailbox_id)
+    WHERE state IN ('uncertain', 'quarantined') OR (state = 'failed' AND next_attempt = 2);
 CREATE TABLE IF NOT EXISTS kypost_mail.outbox_feedback (
     org_id     TEXT   NOT NULL,
     mailbox_id TEXT   NOT NULL,

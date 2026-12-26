@@ -25,6 +25,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/health"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
@@ -147,6 +148,12 @@ type Poller struct {
 	// quiet holds native mailboxes the tick may pass over (quiet.go).
 	quietMu sync.Mutex
 	quiet   map[string]quietMailbox
+
+	// The shared_v2 layout's wake loop, and what the tick remembers there (sharedv2_poll.go);
+	// shared is the running tick's, under tickSem.
+	wakeMu sync.Mutex
+	wake   *sharedWake
+	shared sharedPoll
 
 	// pollWork is what the running tick is doing now (beginPoll), so a tick
 	// that hangs is reported (pollStuck).
@@ -293,6 +300,11 @@ func New(cfg config.Config, log *logging.Logger, globalStore *state.Store, users
 		sendAsStores:         map[string]*sendas.Store{},
 		contactsStores:       map[string]*contacts.Store{},
 		rate:                 map[string][]time.Time{},
+	}
+	if dbbackend.Postgres() { // refused at start, not at the first mail
+		if _, err := wakeWorkerCount(); err != nil {
+			return nil, err
+		}
 	}
 	p.tickSem = make(chan struct{}, 1)
 	p.tickSem <- struct{}{}
@@ -494,6 +506,9 @@ func (p *Poller) Run() {
 	}
 
 	p.log.Info("poller started", "interval", interval.String())
+	if _, err := p.wakeLoop(); err != nil {
+		p.log.Error("mail wake loop not started; the next poll tick tries again", "error", err.Error())
+	}
 	p.logDuplicateProvenAliases()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -660,6 +675,13 @@ func (p *Poller) cleanupAllUsers() {
 		runtime.KeepAlive(store)
 	}
 	p.cleanupExtraMailboxes()
+	if w, err := p.wakeLoop(); err != nil {
+		p.log.Error("sorting decisions not cleaned", "error", err.Error())
+	} else if w != nil {
+		if _, err := state.ExpireSharedDecisions(p.lifetimeCtx(), time.Now()); err != nil && p.lifetimeCtx().Err() == nil {
+			p.log.Error("sorting decisions not cleaned", "error", err.Error())
+		}
+	}
 }
 
 // cleanupExtraMailboxes trims the state of every admitted extra mailbox.
@@ -740,12 +762,22 @@ func (p *Poller) Wait() {
 
 func (p *Poller) TriggerNow() {
 	p.forgetQuiet()
+	if w, _ := p.wakeLoop(); w != nil {
+		w.hurry()
+	}
 	p.tick()
 }
 
 // TriggerUnreadSweep resets every active user's checkpoint so the next tick
 // reconsiders all unread mail, then runs a tick.
+//
+// Not on the shared_v2 layout: a message that waits for the classifier leaves its mailbox
+// unsettled there, so it is passed again anyway, and only it.
 func (p *Poller) TriggerUnreadSweep() {
+	if w, err := p.wakeLoop(); w != nil || err != nil {
+		p.TriggerNow()
+		return
+	}
 	all, err := p.users.List()
 	if err != nil {
 		p.log.Error("failed to list users for unread sweep", "error", err.Error())
@@ -886,10 +918,28 @@ func (p *Poller) tick() {
 	usersFailed := 0
 	quiet := 0
 	extras := p.activeExtraMailboxes()
-	pgStamps := p.loadQuietStamps(p.lifetimeCtx())
 	// The users this tick does not vouch for: a mailbox it did not poll, or one
 	// that failed. Guarded by resMu.
 	missed := map[string]bool{}
+	missedCut := false
+	wake, err := p.wakeLoop()
+	if err == nil && wake != nil {
+		var owed int
+		usersPolled, usersFailed, owed = wake.counts()
+		var revisions map[string][2]int64
+		if revisions, err = dbbackend.AccountRevisions(p.lifetimeCtx()); err == nil {
+			missed, missedCut, err = p.tickShared(p.lifetimeCtx(), wake, all, extras, owed, revisions)
+		}
+	}
+	if err != nil {
+		p.log.Error("failed to read what the mail wake loop left", "error", err.Error())
+		p.health.MarkUnhealthy("mail storage unreadable")
+		return
+	}
+	var pgStamps map[string]int64
+	if wake == nil {
+		pgStamps = p.loadQuietStamps(p.lifetimeCtx())
+	}
 	failed := func(userID string) {
 		resMu.Lock()
 		defer resMu.Unlock()
@@ -915,6 +965,8 @@ func (p *Poller) tick() {
 				continue
 			}
 			modTime = fi.ModTime()
+		} else if wake != nil {
+			continue // the wake loop's
 		}
 		for _, mailboxID := range append([]string{""}, extras[u.ID]...) {
 			key := quietKey(u.ID, mailboxID)
@@ -961,7 +1013,7 @@ func (p *Poller) tick() {
 	// always cut and every status page shows its stored record; list only accounts that
 	// ever had one if an install gets there.
 	cut, more := cutMissed(missed)
-	p.health.SetPollCycle(time.Now(), cut, more)
+	p.health.SetPollCycle(time.Now(), cut, more || missedCut)
 
 	// Fault isolation: one broken mailbox must not restart the container.
 	// Only flip global health when every polled mailbox failed.
@@ -1060,14 +1112,20 @@ func mailCacheEntriesFromMessages(messages []imapadapter.Message) []mailcache.En
 // user's settings, rules and labels. Incoming encryption keeps one journal per
 // user, so it runs on the primary mailbox only.
 func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime time.Time) error {
+	_, err := p.passMailbox(u, mailboxID, imapConfigModTime)
+	return err
+}
+
+// passMailbox is tickMailbox and what it left behind, for the shared_v2 wake loop.
+func (p *Poller) passMailbox(u users.User, mailboxID string, imapConfigModTime time.Time) (passResult, error) {
 	key := quietKey(u.ID, mailboxID)
 	p.setQuiet(key, quietMailbox{})
 	if !p.mayAct(u.ID) { // the tick's list can be minutes old by now
-		return nil
+		return passFailed, nil // passShared decides on the next one
 	}
 	uc, a, err := p.mailboxTickContext(u, mailboxID, imapConfigModTime)
 	if err != nil {
-		return err
+		return passFailed, err
 	}
 
 	// Cache eviction may make these the last references. Retain the whole
@@ -1084,7 +1142,7 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	if mailboxID == "" {
 		if err := p.resumeIncomingEncryption(ctx, uc); err != nil {
 			p.log.Error("incoming encryption paused; original or verified encrypted copy retained", "user_id", u.ID, "error_kind", processorErrorKind(err))
-			return err
+			return passFailed, err
 		}
 	}
 
@@ -1096,12 +1154,12 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	// unsettled and is retried; it is never read as "none" (shared layout
 	// only: today's layout keeps none).
 	if err := p.resumePendingNotifications(ctx, uc); err != nil {
-		return err
+		return passFailed, err
 	}
 
 	// Before the fetch: mail landing after it changes the stamp.
 	var quiet quietMailbox
-	if a.Owner.Mailbox != "" {
+	if a.Owner.Mailbox != "" && !uc.store.Shared() {
 		db := filepath.Join(a.Dir(p.stateDir), "mailbox", "mailbox.db")
 		if q, ok := stampQuiet(ctx, db); ok {
 			quiet = q
@@ -1109,25 +1167,32 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	}
 	checkpoint, messages, nextCheckpoint, err := p.fetchUnread(ctx, uc)
 	if err != nil {
-		return err
+		return passFailed, err
 	}
 	mailCache := p.warmMailCache(u.ID, a, messages)
 	headersNeeded, headersErr := p.loadBatchHeaders(ctx, &uc, messages)
 	res := p.processBatch(ctx, uc, messages, mailCache, headersNeeded, headersErr)
 	if !p.mayAct(u.ID) {
 		p.commitCheckpoint(uc, checkpoint, nextCheckpoint, res.deferredIDs)
-		return res.ledgerErr
+		return passFailed, res.ledgerErr
 	}
+	left := passClean
+	wait := func(waiting bool) {
+		if waiting {
+			left = max(left, passWaiting)
+		}
+	}
+	wait(uc.incomingPending)
 	if mailboxID == "" && uc.kycalSub != "" {
-		p.processDeferred(ctx, uc)
+		wait(p.processDeferred(ctx, uc))
 	}
 	if mailboxID == "" {
-		p.deliverSettingNotices(ctx, uc)
+		wait(p.deliverSettingNotices(ctx, uc))
 	}
 	filedErr := p.recordFiledVerdicts(ctx, uc)
 	checkpointHeld := p.commitCheckpoint(uc, checkpoint, nextCheckpoint, res.deferredIDs)
 
-	p.checkPendingSendAsAliases(ctx, u.ID, uc.mail)
+	wait(p.checkPendingSendAsAliases(ctx, u.ID, uc.mail))
 	// After the check above, so it sees the freshest verdict for the account's
 	// own address and doesn't probe an address just proven. Native accounts
 	// never use IMAP own-address probes (ensureOwnAddressProven returns early).
@@ -1148,23 +1213,34 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 		}
 		if err != nil {
 			p.log.Error("incoming backlog encryption paused", "user_id", u.ID, "error", err.Error())
-		} else if err := p.sealBacklog(ctx, uc, cache); err != nil {
+			left = passFailed
+		} else if backlog, err := p.sealBacklog(ctx, uc, cache); err != nil {
 			p.log.Error("incoming backlog encryption paused; plaintext mail retained until it resumes", "user_id", u.ID, "error_kind", processorErrorKind(err))
-		} else if moreCopies, err = p.sealStoredCopies(ctx, uc, cache); err != nil {
-			moreCopies = true // the next tick tries again, though the mailbox is quiet
-			p.log.Error("sealing stored copies paused; what is not sealed stays as it was", "user_id", u.ID, "error_kind", processorErrorKind(err))
+			left = passFailed
+		} else {
+			left = max(left, backlog)
+			if moreCopies, err = p.sealStoredCopies(ctx, uc, cache); err != nil {
+				moreCopies = true // the next tick tries again, though the mailbox is quiet
+				left = passFailed
+				p.log.Error("sealing stored copies paused; what is not sealed stays as it was", "user_id", u.ID, "error_kind", processorErrorKind(err))
+			}
+			wait(moreCopies) // a batch at a time, as on a tick
 		}
 	}
 
 	p.recordTick(uc, len(messages), res, checkpointHeld)
 	// Only a pass that found no mail is quiet: this one may have stopped before a body it
 	// could not read, or at the batch limit.
-	if len(messages) == 0 && res.ledgerErr == nil && res.failed == 0 && len(res.deferredIDs) == 0 && !checkpointHeld && !moreCopies {
+	if res.failed > 0 || len(res.deferredIDs) > 0 || checkpointHeld {
+		left = passFailed
+	} else if len(messages) > 0 {
+		left = max(left, passMore)
+	} else if res.ledgerErr == nil && !moreCopies {
 		p.setQuiet(key, quiet)
 	}
 	// Returned last: the work this tick did is persisted; the error only changes
 	// the tick's reported outcome (see tick's usersFailed accounting).
-	return passEnd(uc.store, res.ledgerErr, filedErr)
+	return left, passEnd(uc.store, res.ledgerErr, filedErr)
 }
 
 // sealedOnArrival reports whether IncomingSeal encrypts what native mail u receives.

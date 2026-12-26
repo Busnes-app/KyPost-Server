@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -28,12 +29,21 @@ func (s *Server) StartBodySweeper(ctx context.Context) {
 	}
 	ticker := time.NewTicker(time.Hour)
 	defer ticker.Stop()
+	var due sharedBodyPass
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			deleted, lost, complete := s.sweepBodies(ctx)
+		case now := <-ticker.C:
+			deleted, lost, complete := 0, 0, false
+			if shared, err := dbbackend.ServesShared(ctx); err != nil {
+				s.logger.Error("message body sweep could not read the storage layout", "error", err.Error())
+			} else if shared && now.Sub(due.full) < bodySweepFull {
+				deleted, lost, complete = s.sweepDueBodiesShared(ctx, now, &due)
+				s.backfillThreadsShared(ctx, &due.threads)
+			} else if deleted, lost, complete = s.sweepBodies(ctx); complete {
+				due.full = now
+			}
 			if deleted > 0 {
 				s.logger.Info("deleted message bodies past their retention", "removed", strconv.Itoa(deleted))
 			}
