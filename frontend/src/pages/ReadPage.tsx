@@ -2,8 +2,9 @@ import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, use
 import { SpamDialog, useCanWithdrawOwnIntent } from "./read/SpamDialog";
 import { OutOfOfficeBar } from "../components/OutOfOfficeBar";
 import { Link, useSearchParams } from "react-router";
-import { escapeHtmlText, processEmailHtml, resolveBodyMode } from "../lib/emailHtml";
-import { EmailBodyFrame, FRAME_SANDBOX } from "./read/EmailBodyFrame";
+import { escapeHtmlText, processEmailHtml, processFramedEmailHtml, resolveBodyMode } from "../lib/emailHtml";
+import { FRAME_SANDBOX, frameCsp, PRINT_MAIL_RULES } from "./read/EmailBodyFrame";
+import { MailBody } from "./read/MailBody";
 import { DecryptedAttachments, inlineImageMap } from "./read/DecryptedAttachments";
 import { EncryptionCell } from "./read/EncryptionCell";
 import { MessageProtectionDetails } from "./read/MessageProtectionDetails";
@@ -1828,8 +1829,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         const body = resolved.body || "No message body available.";
         const isHtml = resolved.mode === "html" && Boolean(resolved.body);
         // Sender-controlled HTML must pass through the sanitizer here just like
-        // every other render path (see sanitizeEmailHtml's invariant); the
-        // sandboxed print frame is a second boundary, not a substitute.
+        // every other render path (see emailHtml.ts); the sandboxed print
+        // frame and its CSP are further boundaries, not a substitute.
         //
         // Remote content is blocked unconditionally rather than following the
         // reader's per-message "Show Images" opt-in: printing acts on a whole
@@ -1837,14 +1838,14 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         // pixels of every other message in the batch — messages the user may
         // never have opened — on the strength of a choice made about one.
         const renderedBody = isHtml
-          ? processEmailHtml(body, false)
+          ? processFramedEmailHtml(body, false).html
           : `<pre style="white-space: pre-wrap; margin: 0;">${escapeHtml(body)}</pre>`;
         return `
           <article style="page-break-inside: avoid; border: 1px solid #bbb; border-radius: 8px; padding: 12px; margin-bottom: 14px;">
             <h2 style="margin: 0 0 8px; font-size: 18px;">${escapeHtml(item.subject || "(no subject)")}</h2>
             <p style="margin: 0 0 6px;"><strong>Sender:</strong> ${escapeHtml(item.sender || "-")}</p>
             <p style="margin: 0 0 10px;"><strong>Time:</strong> ${escapeHtml(formatTimestamp(item.atUtc))}</p>
-            <div>${renderedBody}</div>
+            <div class="mail">${renderedBody}</div>
           </article>
         `;
       })
@@ -1858,7 +1859,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     frame.setAttribute("aria-hidden", "true");
     frame.setAttribute("sandbox", `${FRAME_SANDBOX} allow-modals`);
     frame.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0";
-    frame.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Inbox Print</title><style>body { font-family: Arial, sans-serif; color: #111; margin: 24px; }</style></head><body>${sections}</body></html>`;
+    frame.srcdoc = `<!doctype html><html><head>${frameCsp(false)}<meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Inbox Print</title><style>body { font-family: Arial, sans-serif; color: #111; background: #fff; margin: 24px; } ${PRINT_MAIL_RULES}</style></head><body>${sections}</body></html>`;
     frame.addEventListener(
       "load",
       () => {
@@ -2349,7 +2350,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                 message is trying to take over the user's device.
 
                 Advisory only, and no confirm-modal friction, because the
-                dangerous capability is already gone -- processEmailHtml has
+                dangerous capability is already gone -- the sanitizer has
                 replaced every non-allowlisted link with a visible
                 "[Blocked link:]" marker before this renders. Friction here
                 would protect nothing and train the user to click through
@@ -2622,10 +2623,16 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
 
                   if (mode === "html" && body) {
                     return (
-                      <EmailBodyFrame
+                      <MailBody
                         key="html"
-                        className="email-reader-body-frame"
-                        html={processEmailHtml(body, showImages, inlineImages)}
+                        body={body}
+                        showImages={showImages}
+                        inlineImages={inlineImages}
+                        onShowImages={() => {
+                          setShowImagesFor(selected.messageId);
+                          // The bar goes away with its button, so the focus needs a place to be.
+                          readerTitleRef.current?.focus({ preventScroll: true });
+                        }}
                       />
                     );
                   } else {
@@ -2645,9 +2652,6 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                   </button>
                 ) : null}
                 <div className="email-reader-foot">
-                  {!showRawEmail && (
-                    <p>Remote images are not loaded by default.</p>
-                  )}
                   <button type="button" className="link-button" onClick={() => setShowRawEmail(!showRawEmail)}>
                     {showRawEmail ? "Hide raw email" : "View raw email"}
                   </button>

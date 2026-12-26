@@ -1,7 +1,7 @@
 import { describe, expect, it, beforeEach, afterEach } from "vitest";
 import { render, cleanup } from "@testing-library/react";
 import { EmailBodyFrame } from "./EmailBodyFrame";
-import { processEmailHtml, resolveBodyMode } from "../../lib/emailHtml";
+import { processEmailHtml, processFramedEmailHtml, resolveBodyMode } from "../../lib/emailHtml";
 import { escapeHtml } from "./compose";
 import { THEME_CATALOG } from "../../ky-ui/themes";
 import { applyTheme, type ThemeName } from "../../theme";
@@ -18,11 +18,12 @@ const THEME_OPTIONS = THEME_CATALOG.map((theme) => theme.name);
 // EmailBodyFrame injects --ink-strong over --bg into the frame's document, and
 // the plain-text block uses the same pair from the stylesheet — so legibility is
 // a property of the theme and of what the sanitizer lets a sender override, not
-// of the message.
+// of the message. A message that brings its own colours is the exception: it gets
+// white paper and dark ink, the page its sender designed it for.
 //
 // The two render paths are genuinely different code and fail differently:
 //
-//   HTML   -> processEmailHtml -> EmailBodyFrame (an iframe with no stylesheet,
+//   HTML   -> processFramedEmailHtml -> EmailBodyFrame (an iframe with no stylesheet,
 //             so colour has to be handed to it explicitly; getting that wrong is
 //             what rendered every HTML email black-on-near-black)
 //   plain  -> <pre class="email-reader-body-block"> in the app's own DOM, which
@@ -129,15 +130,14 @@ describe("plain-text bodies are legible in every theme", () => {
 
   it.each(THEME_OPTIONS)("%s: secondary text on the reading surface meets AA", (theme) => {
     // --ink is the dimmer of the two inks and is what surrounding reader chrome
-    // (headers, timestamps, the "remote images are not loaded" note) uses. It
+    // (headers, timestamps, the "images are not shown" bar) uses. It
     // sits on the same two grounds, so it needs the same floor — a theme can
     // pass on --ink-strong alone and still leave half the reading pane
     // unreadable, which is exactly how the DEFAULT theme shipped at 4.03:1
     // while its primary ink scored 15.55:1.
     //
-    // Secondary text is also the SMALLEST text in the pane (0.75rem at 0.7
-    // opacity for the remote-images note), so if either ink were to be held to a
-    // looser bar it would not be this one.
+    // Secondary text is also the SMALLEST text in the pane, so if either ink were
+    // to be held to a looser bar it would not be this one.
     applyTheme(theme);
     for (const ground of ["--bg", "--panel"] as const) {
       const ratio = contrastRatio(cssVar("--ink"), cssVar(ground));
@@ -217,6 +217,12 @@ describe("HTML bodies are legible in every theme", () => {
     ).toBeLessThan(relativeLuminance(bg));
   });
 
+  it.each(THEME_OPTIONS)("%s: a message with its own colours gets the same white paper", (theme) => {
+    applyTheme(theme);
+    render(<EmailBodyFrame html="<p>hi</p>" paper />);
+    expect(frameColours()).toEqual({ ink: "#111111", bg: "#ffffff" });
+  });
+
   it("falls back to a legible pair when no theme has been applied", () => {
     // Server render, a stripped document, or getComputedStyle returning nothing:
     // the fallback is what a reader actually gets, so it has to clear the same
@@ -243,7 +249,9 @@ describe("HTML bodies are legible in every theme", () => {
 describe("a sender cannot pick colours for a theme they cannot see", () => {
   // The reader's background is chosen by the reader. A sender who hard-codes a
   // foreground is guessing, and half the time the guess is the background — so
-  // the sanitizer strips colour and lets the theme supply both halves.
+  // where a sender's markup lands on the reader's own background (a quote in the
+  // compose editor, a draft) the sanitizer strips colour and lets the theme supply
+  // both halves. The read view keeps the colours and changes the background.
   //
   // These are readability tests, not safety tests: none of the attributes below
   // can execute anything. They are here because "the message renders as a blank
@@ -279,6 +287,18 @@ describe("a sender cannot pick colours for a theme they cannot see", () => {
     const out = processEmailHtml('<div align="center" width="600">Newsletter</div>', false);
     expect(out).toContain('align="center"');
     expect(out).toContain("Newsletter");
+  });
+
+  it("asks for white paper as soon as a framed message sets either half", () => {
+    for (const html of [
+      '<font color="#000000">x</font>',
+      '<table bgcolor="#ffffff"><tr><td>x</td></tr></table>',
+      '<p style="color:#000">x</p>',
+      '<p style="background:#fff">x</p>'
+    ]) {
+      expect(processFramedEmailHtml(html, false).ownColours, html).toBe(true);
+    }
+    expect(processFramedEmailHtml('<p style="font-size:20px">x</p>', false).ownColours).toBe(false);
   });
 
   it("leaves the message's text intact when it strips its colours", () => {
