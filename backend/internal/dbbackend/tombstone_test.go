@@ -487,3 +487,77 @@ func TestPendingDatabasesGoOnlyWithTheGuardsConsent(t *testing.T) {
 		t.Fatal("nothing to drop, nothing to ask", err)
 	}
 }
+
+// Deleting a directory locks the catalog rows, in path order, before any schema. That is the
+// order of Stage and Unstage, so two that meet wait for each other and never deadlock.
+func TestDirectoryRemovalLocksRowsBeforeSchemas(t *testing.T) {
+	for name, remove := range map[string]func(context.Context, string) error{"remove": Remove, "tombstone": TombstoneDir} {
+		t.Run(name, func(t *testing.T) {
+			FreshDatabaseForTest(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			dir := t.TempDir()
+			var schemas []string
+			rels := map[string]string{}
+			// The later path first, so the table's own order isn't the order of the paths.
+			for _, name := range []string{"b", "a"} {
+				path := filepath.Join(dir, name, "state.db")
+				db, err := Open(path, tombstoneTestOptions)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = db.Close()
+				schema, rel, err := SchemaName(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				schemas, rels[name] = append(schemas, schema), rel
+			}
+			// A plain connection: a transaction on the catalog's pool would queue before the rows.
+			raw, err := sql.Open("pgx", current().url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			tx, err := raw.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback() }()
+			var pid int
+			if err := tx.QueryRowContext(ctx, `SELECT pg_backend_pid() FROM kypost_catalog.stores WHERE path=$1 FOR UPDATE`, rels["b"]).Scan(&pid); err != nil {
+				t.Fatal(err)
+			}
+			removed := make(chan error, 1)
+			go func() { removed <- remove(ctx, dir) }()
+			for waiting := 0; waiting == 0; time.Sleep(time.Millisecond) {
+				if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM pg_locks WHERE NOT granted AND $1=ANY(pg_blocking_pids(pid))`, pid).Scan(&waiting); err != nil {
+					t.Fatal("the removal never waited for the row", err)
+				}
+			}
+			var free int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT 1 FROM kypost_catalog.stores WHERE path=$1 FOR UPDATE SKIP LOCKED) r`, rels["a"]).Scan(&free); err != nil || free != 0 {
+				t.Fatal("the row of the earlier path is not locked first", free, err)
+			}
+			if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout='2s'`); err != nil {
+				t.Fatal(err)
+			}
+			for _, schema := range schemas {
+				if _, err := tx.ExecContext(ctx, `DROP SCHEMA `+QuoteIdent(schema)+` CASCADE`); err != nil {
+					t.Fatal("the removal holds a schema before it has the rows", err)
+				}
+			}
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-removed; err != nil {
+				t.Fatal(err)
+			}
+			for name := range rels {
+				if found, err := Exists(filepath.Join(dir, name, "state.db")); err != nil || found {
+					t.Fatal("still there", name, err)
+				}
+			}
+		})
+	}
+}
