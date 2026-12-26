@@ -686,4 +686,26 @@ func TestPGPKeyringAddressSecret(t *testing.T) {
 	if u.PGPKeyring.AddressSecret != secret || u.PGPKeyring.MaterialGeneration != 2 || u.PGPFingerprintV6 != pqInfo.Fingerprint {
 		t.Fatal(u.PGPKeyring)
 	}
+
+	// A server that predates the name writes the account back without it. The member is still in
+	// the ring, so the same one is named again: no growth, and phones keep their envelopes. The
+	// revision moves on the name alone, or another tab could go on from the unnamed snapshot.
+	again := named(with(add, secret), secret)
+	u, err = s.mutate(id, func(u *User) error { u.PGPKeyring.AddressSecret = ""; return nil })
+	if err != nil || u.PGPKeyring.AddressSecret != "" {
+		t.Fatal(u.PGPKeyring, err)
+	}
+	stale := u.PGPRevision
+	again.ExpectedRevision = stale
+	u, err = s.CommitPGPKeyring(ctx, id, again)
+	if err != nil || u.PGPKeyring.AddressSecret != secret || u.PGPKeyring.MaterialGeneration != 2 {
+		t.Fatal(u.PGPKeyring, err)
+	}
+	unnamed, lost := u, *u.PGPKeyring
+	lost.AddressSecret = ""
+	unnamed.PGPKeyring = &lost
+	if pgpState(unnamed) == pgpState(u) {
+		t.Fatal("the name alone does not move the revision")
+	}
+	refused(s, id, "a write from before the name", again)
 }
