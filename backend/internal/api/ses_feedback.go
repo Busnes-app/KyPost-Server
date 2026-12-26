@@ -280,24 +280,28 @@ func (s *Server) handleSendPauseLift(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleBreakerLift is platform staff lifting an org breaker
-// ({"scope":"org","orgId":…}) or the cell's ({"scope":"cell"}): step-up
-// confirmed and audited, like an account lift.
+// ({"scope":"org","orgId":…}), a customer domain's ({"scope":"domain","orgId":…,
+// "domainId":…}) or the cell's ({"scope":"cell"}): step-up confirmed and audited,
+// like an account lift.
 func (s *Server) handleBreakerLift(w http.ResponseWriter, r *http.Request) {
 	if s.feedbackOff(w) {
 		return
 	}
 	var body struct {
-		Scope string `json:"scope"`
-		OrgID string `json:"orgId"`
+		Scope    string `json:"scope"`
+		OrgID    string `json:"orgId"`
+		DomainID string `json:"domainId"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil { // bounded by withActionDigest
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
 	switch {
-	case body.Scope == "cell" && body.OrgID == "":
+	case body.Scope == "cell" && body.OrgID == "" && body.DomainID == "":
 		s.liftSendPause(w, r, state.CellPauseKey)
-	case body.Scope == "org" && body.OrgID != "":
+	case body.Scope == "domain" && body.OrgID != "" && body.DomainID != "":
+		s.liftSendPause(w, r, state.DomainPauseKey(body.OrgID, body.DomainID))
+	case body.Scope == "org" && body.OrgID != "" && body.DomainID == "":
 		s.liftSendPause(w, r, state.OrgPauseKey(body.OrgID))
 	default:
 		http.Error(w, "invalid request", http.StatusBadRequest)

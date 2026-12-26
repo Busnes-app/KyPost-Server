@@ -5,6 +5,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -16,7 +17,9 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/processor"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
@@ -124,6 +127,33 @@ func TestSendFromOwnDomain(t *testing.T) {
 	fx.exec(`UPDATE mail_domain_labels SET send_held = 1`)
 	refused("held by staff", "own domain can't send right now")
 	fx.exec(`UPDATE mail_domain_labels SET send_held = 0`)
+	// Its breaker open: the domain alone stops, the same person's platform address doesn't.
+	now := time.Now().Unix()
+	check(fx.orgFixture, fx.srv.globalStore.RecordSESMessage(t.Context(), "m", fx.a.ID, orgA, 100, now))
+	check(fx.orgFixture, fx.srv.globalStore.BindDomainMessage(t.Context(), "m", acmeBinding))
+	for _, x := range []string{"x@example.org", "y@example.org"} {
+		must1(fx.srv.globalStore.RecordSESEvent(t.Context(), "c:"+x, "a colleague", "m", state.SESComplaint, x, now))
+	}
+	refused("too many complaints", "own domain can't send right now")
+	grant := func(breakers *state.Store) (sso.CustomerGrant, error) {
+		return processor.DomainSending(fx.srv.tenancy, fx.srv.ssoStore, breakers, fx.srv.cells).SendGrant(t.Context(), "acme.example", orgA)
+	}
+	if g, err := grant(fx.srv.globalStore); !errors.Is(err, sso.ErrCustomerDomainWaits) || g.Scope == "" || g.Key.Private != nil {
+		t.Errorf("paused: scope %q, a key %v, %v", g.Scope, g.Key.Private != nil, err)
+	}
+	// A breaker that can't be read is a fault, not a closed one.
+	unread := must1(state.New(t.TempDir()))
+	_ = unread.Close()
+	if g, err := grant(unread); err == nil || errors.Is(err, sso.ErrCustomerDomainWaits) || errors.Is(err, sso.ErrCustomerDomainGone) || g.Key.Private != nil {
+		t.Errorf("unreadable breakers: a key %v, %v", g.Key.Private != nil, err)
+	}
+	if w := fx.sendOut(""); !fx.stored(w) {
+		t.Errorf("from the platform's address: %d %s", w.Code, w.Body)
+	}
+	check(fx.orgFixture, fx.srv.globalStore.LiftSendPause(t.Context(), state.DomainPauseKey(orgA, acmeBinding), "staff", now))
+	if w := fx.sendOut(fx.from); !fx.stored(w) {
+		t.Errorf("after the lift: %d %s", w.Code, w.Body)
+	}
 	if w := fx.sendPGP(clientEncryptedSendRequest{From: "other@acme.example", Deliveries: []clientEncryptedDelivery{to(outsider, fx.readable(outsider))}}); fx.stored(w) || w.Code != http.StatusForbidden {
 		t.Errorf("an address nobody holds: %d %s", w.Code, w.Body)
 	}

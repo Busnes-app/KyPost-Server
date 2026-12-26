@@ -308,7 +308,7 @@ CREATE INDEX IF NOT EXISTS ses_pending_message ON ses_pending(message_id);
 CREATE INDEX IF NOT EXISTS ses_pending_at ON ses_pending(at);
 CREATE INDEX IF NOT EXISTS ses_suppressions_at ON ses_suppressions(at);
 CREATE TABLE IF NOT EXISTS ses_pauses (
-	user_id   TEXT PRIMARY KEY, -- an account, org:<id> or cell
+	user_id   TEXT PRIMARY KEY, -- an account, org:<id>, domain:<org>:<binding> or cell
 	paused    INTEGER NOT NULL,
 	at        INTEGER NOT NULL,
 	lifted_at INTEGER NOT NULL,
@@ -478,7 +478,7 @@ CREATE TABLE IF NOT EXISTS revoked_native_devices (
 );
 CREATE INDEX IF NOT EXISTS revoked_native_devices_user ON revoked_native_devices(user_id);
 CREATE INDEX IF NOT EXISTS revoked_native_devices_expiry ON revoked_native_devices(expires_at);
-` + sqliteExternalCellSchema + directFeedbackSchema + reportsSchema
+` + sqliteExternalCellSchema + directFeedbackSchema + domainMessagesSchema + reportsSchema
 
 func openDB(path, existingSource string) (*sql.DB, error) {
 	pg := dbbackend.Postgres()

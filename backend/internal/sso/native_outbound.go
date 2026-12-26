@@ -71,6 +71,7 @@ type NativeOutbound struct {
 		SendRefusal(ctx context.Context, userID, orgID string, recipients []string, now int64) error
 		RecordDirectAttempt(ctx context.Context, delivery state.DirectDelivery, now int64) error
 		AcceptDirectDelivery(ctx context.Context, id string) error
+		BindDomainMessage(ctx context.Context, messageID, binding string) error
 	}
 	// SESConfigSet, with Feedback, is the cell's SES configuration set, which
 	// the relay path stamps on every message (mailmsg.StampSESConfigSet).
@@ -285,7 +286,7 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 					relay = mailmsg.DomainRelay{}
 					relayErr = mailmsg.ErrDomainRelay
 				case custom:
-					relay = relay.ForCustomer(grant.Key)
+					relay = relay.ForCustomer(grant.Key, grant.Binding)
 				}
 				key, err := cryptutil.LoadKey(s.keyPath())
 				if errors.Is(err, os.ErrNotExist) && !exists {
@@ -925,7 +926,11 @@ func (s NativeOutbound) recordDirectAttempt(ctx context.Context, c nativeOutboun
 	id := mailmsg.DirectDeliveryID(key, c.source, c.id, c.sequence)
 	registration, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	return id, s.Feedback.RecordDirectAttempt(registration, state.DirectDelivery{ID: id, UserID: c.userID, OrgID: c.orgID, Mailbox: c.owner.Mailbox, Job: c.id, Sequence: c.sequence, Recipient: c.delivery.Recipients[0]}, time.Now().Unix())
+	err = s.Feedback.RecordDirectAttempt(registration, state.DirectDelivery{ID: id, UserID: c.userID, OrgID: c.orgID, Mailbox: c.owner.Mailbox, Job: c.id, Sequence: c.sequence, Recipient: c.delivery.Recipients[0]}, time.Now().Unix())
+	if err == nil && c.relay.Customer != "" {
+		err = s.Feedback.BindDomainMessage(registration, state.DirectMessageID(id), c.relay.Customer)
+	}
+	return id, err
 }
 
 func (s NativeOutbound) reconcileOutboundFeedback(ctx context.Context, box *mailbox.Store, key []byte, id string) error {
@@ -977,7 +982,11 @@ func (s NativeOutbound) recordSESMessage(ctx context.Context, c nativeOutboundCl
 	var err error
 	for _, wait := range sesRecordRetries {
 		time.Sleep(wait)
-		if err = s.Feedback.RecordSESMessage(ctx, messageID, c.userID, c.orgID, len(c.delivery.Recipients), time.Now().Unix()); err == nil {
+		err = s.Feedback.RecordSESMessage(ctx, messageID, c.userID, c.orgID, len(c.delivery.Recipients), time.Now().Unix())
+		if err == nil && c.relay.Customer != "" {
+			err = s.Feedback.BindDomainMessage(ctx, messageID, c.relay.Customer)
+		}
+		if err == nil {
 			return
 		}
 	}

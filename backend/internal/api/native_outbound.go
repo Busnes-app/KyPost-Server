@@ -32,7 +32,7 @@ func (s *Server) nativeOutbound() sso.NativeOutbound {
 			return s.requireMemberEncryption(ctx, AuthContext{}, outboxPath, job.Deliveries)
 		}
 		out.Sealed = s.DeliverySealed
-		out.Customers = processor.DomainSending(s.tenancy, s.ssoStore, s.cells)
+		out.Customers = processor.DomainSending(s.tenancy, s.ssoStore, s.globalStore, s.cells)
 		out.Arrived = s.localReplies
 	}
 	if s.globalStore != nil {

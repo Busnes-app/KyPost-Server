@@ -49,6 +49,8 @@ type DomainRelay struct {
 	// compareDKIM order. A profile that Signs signs with each domain's active
 	// key; any other relay profile keeps keys for a switch back.
 	DKIM []DKIMKey
+	// Customer is the binding of the one customer domain a ForCustomer profile sends for.
+	Customer string
 }
 
 // Signs reports whether KyPost signs this profile's mail: always in direct
@@ -66,7 +68,8 @@ func (c DomainRelay) Historical(domain string) bool {
 // ForCustomer is the profile for one message from an organisation's own domain: this server's
 // transport with that domain and its active key alone, always signed. It can't send as, or sign
 // with the key of, any other domain. It is never stored.
-func (c DomainRelay) ForCustomer(k DKIMKey) DomainRelay {
+func (c DomainRelay) ForCustomer(k DKIMKey, binding string) DomainRelay {
+	c.Customer = binding
 	c.Domains, c.RetiredDomains, c.DKIM = []string{k.Domain}, nil, []DKIMKey{k}
 	c.SignRelay = c.Mode != "direct" // direct mode always signs
 	return c

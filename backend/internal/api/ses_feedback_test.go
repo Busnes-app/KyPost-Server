@@ -392,7 +392,8 @@ func TestSESBreakerLift(t *testing.T) {
 	if code := call(map[string]any{"scope": "org", "orgId": "org-a"}); code != http.StatusForbidden {
 		t.Fatalf("lift without step-up: %d", code)
 	}
-	for _, bad := range []map[string]any{{"scope": "org"}, {"scope": "cell", "orgId": "org-a"}, {"scope": "account"}} {
+	for _, bad := range []map[string]any{{"scope": "org"}, {"scope": "cell", "orgId": "org-a"}, {"scope": "account"},
+		{"scope": "cell", "domainId": "b1"}, {"scope": "org", "orgId": "org-a", "domainId": "b1"}, {"scope": "domain", "orgId": "org-a"}, {"scope": "domain", "domainId": "b1"}} {
 		bad["adminAuthSecret"] = secret
 		if code := call(bad); code != http.StatusBadRequest {
 			t.Fatalf("%v: %d", bad, code)
@@ -403,6 +404,27 @@ func TestSESBreakerLift(t *testing.T) {
 	}
 	if code := call(map[string]any{"scope": "cell", "adminAuthSecret": secret}); code != http.StatusNotFound {
 		t.Fatalf("cell lift when not paused: %d", code)
+	}
+	_ = srv.globalStore.RecordSESMessage(ctx, "domain-msg", "someone", "org-a", 100, now)
+	if err := srv.globalStore.BindDomainMessage(ctx, "domain-msg", "b1"); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		_, _ = srv.globalStore.RecordSESEvent(ctx, "d"+strconv.Itoa(i), "someone", "domain-msg", state.SESHard, "r"+strconv.Itoa(i)+"@example.org", now)
+	}
+	if err := srv.globalStore.DomainRefusal(ctx, "org-a", "b1", time.Now()); !errors.Is(err, state.ErrSendPaused) {
+		t.Fatalf("domain not paused: %v", err)
+	}
+	for _, c := range []struct {
+		org  string
+		want int
+	}{{"org-b", http.StatusNotFound}, {"org-a", http.StatusOK}, {"org-a", http.StatusNotFound}} {
+		if code := call(map[string]any{"scope": "domain", "orgId": c.org, "domainId": "b1", "adminAuthSecret": secret}); code != c.want {
+			t.Fatalf("domain lift for %s: %d, want %d", c.org, code, c.want)
+		}
+	}
+	if err := srv.globalStore.DomainRefusal(ctx, "org-a", "b1", time.Now()); err != nil {
+		t.Fatalf("after the lift: %v", err)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
@@ -46,16 +47,17 @@ func (l ledgerDomains) SubjectOrg(ctx context.Context, issuer, subject string) (
 
 // DomainSending tells the outbox whether an organisation may send from its own domain now, and
 // lends it the key. nil where customers' domains are off: the outbox then refuses each.
-func DomainSending(db *sql.DB, settings *sso.Store, cells []string) sso.CustomerSending {
-	if on, err := config.CustomDomainsEnabled(); err != nil || !on || db == nil {
+func DomainSending(db *sql.DB, settings *sso.Store, breakers *state.Store, cells []string) sso.CustomerSending {
+	if on, err := config.CustomDomainsEnabled(); err != nil || !on || db == nil || breakers == nil {
 		return nil
 	}
-	return domainSending{db: db, settings: settings, cells: cells}
+	return domainSending{db: db, settings: settings, breakers: breakers, cells: cells}
 }
 
 type domainSending struct {
 	db       *sql.DB
 	settings *sso.Store
+	breakers *state.Store
 	cells    []string
 }
 
@@ -70,6 +72,14 @@ func (d domainSending) SendGrant(ctx context.Context, domain, org string) (sso.C
 	}
 	dir, _ := d.settings.Load().SuiteDirectory()
 	g, err := tenancy.DomainKeeper{DB: d.db, Dir: dir, Wrap: key, Suffix: suffix, Now: time.Now}.SendGrant(ctx, domain, org, d.cells)
+	if err == nil {
+		// Too many bounces or complaints: like a hold by staff, until they lift it.
+		if err = d.breakers.DomainRefusal(ctx, org, g.Binding, time.Now()); errors.Is(err, state.ErrSendPaused) {
+			g, err = tenancy.SendGrant{Scope: g.Scope}, tenancy.ErrDomainWaits
+		} else if err != nil {
+			return sso.CustomerGrant{}, err
+		}
+	}
 	out := sso.CustomerGrant{Binding: g.Binding, Scope: g.Scope, Key: g.Key, Until: g.Until}
 	switch {
 	case errors.Is(err, tenancy.ErrDomainWaits):
