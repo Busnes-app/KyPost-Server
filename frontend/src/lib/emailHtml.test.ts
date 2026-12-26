@@ -568,4 +568,12 @@ describe("audit R2-1 payloads with images off", () => {
     const out = sanitizeEmailHtml('<img src="cid:a@b">', true, new Map([["a@b", "data:image/png;base64,AAAA"]]));
     expect(parse(out).querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,AAAA");
   });
+
+  it.each(["querySelectorAll", "createTextNode", "body"])("reads a mail whose elements are named %s", (name) => {
+    for (const named of [`<img name="${name}">`, `<form name="${name}"></form><img name="${name}">`]) {
+      const mail = `${named}<p>Hi</p><a href="kypost://x">y</a>`;
+      expect(sanitizeEmailHtml(mail)).toBe("[Image Blocked]<p>Hi</p>[Blocked link: kypost:]");
+      expect(resolveBodyMode(mail)).toBe("html");
+    }
+  });
 });
