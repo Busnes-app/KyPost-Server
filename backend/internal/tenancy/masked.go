@@ -15,7 +15,7 @@ import (
 const DefaultMaskedPerOrg = 100
 
 // ErrMaskedOrgQuota refuses a masked address past its org's creations a day.
-var ErrMaskedOrgQuota = errors.New("your organisation has made as many masked addresses today as its plan allows")
+var ErrMaskedOrgQuota = errors.New("your organisation has made as many of these addresses today as its plan allows")
 
 // AdmitMaskedCreation records one masked-address creation for org unless org already
 // made limit in the 24 hours before now. The check and the insert are one statement, under

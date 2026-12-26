@@ -2,6 +2,7 @@ import { FormEvent, useEffect, useState } from "react";
 import { HttpError, getJSON, putJSON, toErrorMessage } from "../../api/client";
 import { readMailDomains } from "../../api/nativeMail";
 import { confirmedAdmin } from "../../api/users";
+import { MASKED } from "../../brand";
 import { useAuth } from "../../auth";
 
 const ROUTE = "/api/admin/masked-domains";
@@ -31,7 +32,7 @@ export function MaskedDomains() {
       })
       .catch((err) => {
         if (err instanceof HttpError && err.status === 404) setUnavailable(true);
-        else setError(toErrorMessage(err, "Could not load the masked address domains."));
+        else setError(toErrorMessage(err, `Could not load the ${MASKED.one} domains.`));
       });
   }, []);
 
@@ -45,9 +46,9 @@ export function MaskedDomains() {
     try {
       const saved = readDomains(await confirmedAdmin({ ssoSession, accountPassword }, { domains: chosen }, (b, h) => putJSON<unknown>(ROUTE, b, h)));
       setChosen(saved);
-      setMessage(saved.length ? "Saved. Users can make masked addresses on these domains." : "Saved. Masked addresses are off; existing ones keep working until their owners delete them.");
+      setMessage(saved.length ? `Saved. Users can make ${MASKED.many} on these domains.` : `Saved. ${MASKED.kind} addresses are off; existing ones keep working until their owners delete them.`);
     } catch (err) {
-      setError(toErrorMessage(err, "Could not save the masked address domains."));
+      setError(toErrorMessage(err, `Could not save the ${MASKED.one} domains.`));
     } finally {
       setSaving(false);
     }
@@ -57,9 +58,9 @@ export function MaskedDomains() {
   return (
     <form onSubmit={save} className="config-section">
       <div className="section-head">
-        <h3>Masked addresses</h3>
+        <h3>{MASKED.heading}</h3>
         <p className="muted">
-          Users can make their own random masked and disposable addresses on the domains you tick, up to 100 each and 20 a
+          Users can make their own random {MASKED.many} and disposable ones on the domains you tick, up to 100 each and 20 a
           day. Their mail counts toward the owner's sending limits. Deleted addresses stay reserved and are never reissued.
           Nothing is ticked by default, which keeps the feature off.
         </p>
@@ -87,7 +88,7 @@ export function MaskedDomains() {
       </div>
       <div className="actions" style={{ marginTop: "1rem" }}>
         <button type="submit" className="button" disabled={saving || !configured || (!ssoSession && !password)}>
-          {saving ? "Saving…" : "Save masked domains"}
+          {saving ? "Saving…" : `Save ${MASKED.kind.toLowerCase()} domains`}
         </button>
       </div>
     </form>

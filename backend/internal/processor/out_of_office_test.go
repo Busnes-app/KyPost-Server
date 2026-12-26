@@ -435,7 +435,12 @@ func TestOutOfOfficeSkipsMaskedDelivery(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	for delivered, want := range map[string]int{"quiet.otter.4821@x.test": 0, "bob@x.test": 1} {
+	// The answered one comes last: a message is answered once, which would hide a wrong reply after it.
+	for _, tc := range []struct {
+		delivered string
+		want      int
+	}{{"quiet.otter.4821@x.test", 0}, {"Quiet.Otter.4821+shop@x.test", 0}, {"bob@x.test", 1}} {
+		delivered, want := tc.delivered, tc.want
 		h.queued = nil
 		uc := h.ctx(t, oooOn(), []byte(oooBase+"\r\nhi\r\n"))
 		uc.mailbox = h.userID

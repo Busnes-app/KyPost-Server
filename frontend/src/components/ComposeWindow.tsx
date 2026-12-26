@@ -15,7 +15,7 @@ import { CloseIcon } from "../pages/read/icons";
 import type { UserMailbox } from "../app/mailboxes";
 import { openNewMeeting } from "../lib/meetingLink";
 import { ComposeDrive, DriveAttachMenu } from "./ComposeDrive";
-import { APP_NAME, DRIVE_NAME } from "../brand";
+import { APP_NAME, DRIVE_NAME, MASKED } from "../brand";
 
 /** Said when Close was pressed and the text could not be stored. */
 const CLOSE_BLOCKED: Record<CloseBlocked, string> = {
@@ -330,7 +330,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                   Sign
                 </label>
                 {!composeSign ? <span className="ky-status">Unsigned</span> : null}
-                {composeFromMasked === true ? <span id="compose-sign-masked" className="compose-files-blocked">Mail from a masked address isn't signed: a signature would name your key.</span> : null}
+                {composeFromMasked === true ? <span id="compose-sign-masked" className="compose-files-blocked">Mail from a {MASKED.one} isn't signed: a signature would name your key.</span> : null}
                 {composeHosted === true ? (composeSendLinkForKeyless || (composeCopies?.readable.length ?? 0) > 0) && (
                   <label
                     style={{ display: "flex", alignItems: "center", gap: 4, fontSize: "0.85rem" }}

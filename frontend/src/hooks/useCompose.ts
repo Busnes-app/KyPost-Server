@@ -62,7 +62,7 @@ import {
   type DraftInput
 } from "../app/draftAutosave";
 import { useComposeDrive } from "./useComposeDrive";
-import { APP_NAME, DRIVE_NAME, HOSTED_MAIL_DOMAIN } from "../brand";
+import { APP_NAME, DRIVE_NAME, HOSTED_MAIL_DOMAIN, MASKED } from "../brand";
 
 // loadQuill pulls the editor and its theme CSS in one chunk. The module is
 // cached after the first call, so reopening compose costs nothing.
@@ -133,7 +133,7 @@ function withSomeoneInTo([to, cc, bcc]: string[][]) {
 /** An unsigned message can't have encrypted and readable copies at once: who is left out, why, and what helps. */
 export function cannotMixText(readable: string[], masked: boolean): string {
   const why = masked
-    ? "Mail from a masked address isn't signed, because a signature would name your key, and an unsigned message can't have encrypted and readable copies at once. To send one message, choose another From address."
+    ? `Mail from a ${MASKED.one} isn't signed, because a signature would name your key, and an unsigned message can't have encrypted and readable copies at once. To send one message, choose another From address.`
     : "This message isn't signed because Sign is off, and an unsigned message can't have encrypted and readable copies at once. To send one message, turn on Sign.";
   return `These people can't get the same message: ${readable.join(", ")}. Send it in two messages, or take them out. ${why}`;
 }
