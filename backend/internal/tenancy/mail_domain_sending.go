@@ -71,10 +71,12 @@ type SendGrant struct {
 
 // SendGrant answers for exactly this organisation's binding of domain, at a server that serves
 // cells. Its errors are ErrDomainWaits, ErrDomainGone or a store that can't be read, and name
-// neither the domain nor the organisation.
+// neither the domain nor the organisation. With ErrDomainWaits the grant holds the Scope alone,
+// "" when the domain never had one.
 func (k DomainKeeper) SendGrant(ctx context.Context, domain, org string, cells []string) (SendGrant, error) {
+	scope := ""
 	waits := func(why string) (SendGrant, error) {
-		return SendGrant{}, fmt.Errorf("%w: %s", ErrDomainWaits, why)
+		return SendGrant{Scope: scope}, fmt.Errorf("%w: %s", ErrDomainWaits, why)
 	}
 	if domain == "" || org == "" {
 		return SendGrant{}, ErrDomainGone
@@ -85,16 +87,17 @@ func (k DomainKeeper) SendGrant(ctx context.Context, domain, org string, cells [
 	}
 	if len(rows) != 1 {
 		// Lapsed, not listed again since a restore, or its first key is still to be made.
-		var kept bool
-		if err := k.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM mail_domains WHERE domain = ? AND org_id = ? AND state IN ('verified','lapsed','pending'))`, domain, org).Scan(&kept); err != nil {
-			return SendGrant{}, err
-		}
-		if !kept {
+		err := k.DB.QueryRowContext(ctx, `SELECT scope FROM mail_domains WHERE domain = ? AND org_id = ? AND state IN ('verified','lapsed','pending')
+ ORDER BY scope DESC LIMIT 1`, domain, org).Scan(&scope)
+		if errors.Is(err, sql.ErrNoRows) {
 			return SendGrant{}, ErrDomainGone
+		} else if err != nil {
+			return SendGrant{}, err
 		}
 		return waits("not verified now")
 	}
 	l, now := rows[0], k.Now()
+	scope = l.scope
 	switch {
 	case !slices.Contains(cells, l.cell):
 		return waits("another cell's organisation")

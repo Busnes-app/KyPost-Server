@@ -47,8 +47,19 @@ LEFT JOIN accounts c ON c.issuer = ?1 AND c.subject = ?2
 LEFT JOIN mailboxes p ON p.id = c.primary_mailbox AND p.issuer = c.issuer AND p.subject = c.subject`
 
 // NativeKeyAddress reads address (bare, lower case) in one snapshot, so no change to the
-// ledger can fall between its parts.
+// ledger can fall between its parts. On an organisation's own domain it is that domain's.
 func (s *LifecycleStore) NativeKeyAddress(ctx context.Context, address string) (x KeyAddress, err error) {
+	// The one more read is of the domain, not of the address.
+	domain := AddressDomain(address)
+	live, err := s.live(ctx, domain)
+	if err != nil {
+		return KeyAddress{}, err
+	}
+	d, custom := live[domain]
+	key := func(address string) string { return address }
+	if custom {
+		key = func(address string) string { return customKey(address, d.Scope) }
+	}
 	b, err := storeAuthority{s}.backend(ctx, false)
 	if err != nil {
 		return KeyAddress{}, err
@@ -58,17 +69,39 @@ func (s *LifecycleStore) NativeKeyAddress(ctx context.Context, address string) (
 		return KeyAddress{}, nil // a fresh install: no ledger yet
 	}
 	_, err = db.run(ctx, false, nil, func(t *sqliteTx) error {
-		x, err = t.keyAddress(address)
+		x, err = t.keyAddress(key(address), key(PlusBase(address)))
 		return err
 	})
+	// An address the ledger holds with its tag never falls to the one without (NativeAddressFor).
+	if base := PlusBase(address); err == nil && custom && x.State != KeyAddressHeld && (x.Address == "" || x.Address == key(base)) {
+		tagged := base != address
+		x, err = s.holderKeyAddress(ctx, db, base, d, tagged, x)
+	}
 	if err != nil {
 		return KeyAddress{}, err
 	}
+	x.Address = VisibleAddress(x.Address)
 	return x, nil
 }
 
-func (t *sqliteTx) keyAddress(address string) (KeyAddress, error) {
-	row, ok, err := t.row(keyAddressQuery, address, PlusBase(address))
+// holderKeyAddress is the account holder's address where that gets the mail for address
+// (NativeAddressFor), else x.
+func (s *LifecycleStore) holderKeyAddress(ctx context.Context, db sqliteAuthority, address string, d CustomDomain, tagged bool, x KeyAddress) (KeyAddress, error) {
+	h, err := s.holderAddress(ctx, address, d)
+	if err != nil || h.Address == "" {
+		return x, err
+	}
+	_, err = db.run(ctx, false, nil, func(t *sqliteTx) error {
+		x, err = t.keyAddress(h.Key(), h.Key())
+		x.Tagged = tagged && x.Address != ""
+		return err
+	})
+	return x, err
+}
+
+// keyAddress reads the ledger keys of an address and of the same without its plus tag.
+func (t *sqliteTx) keyAddress(address, base string) (KeyAddress, error) {
+	row, ok, err := t.row(keyAddressQuery, address, base)
 	if err != nil {
 		return KeyAddress{}, err
 	}

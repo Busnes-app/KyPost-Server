@@ -35,8 +35,8 @@ func (f *keeperFixture) grant() (SendGrant, error) {
 func TestSendGrant(t *testing.T) {
 	f := newKeeper(t)
 	f.mayAllButWait()
-	if _, err := f.grant(); !errors.Is(err, ErrDomainWaits) {
-		t.Fatal("a new domain sends at once:", err)
+	if g, err := f.grant(); !errors.Is(err, ErrDomainWaits) || g.Scope == "" {
+		t.Fatalf("a new domain sends at once, or its scope %q isn't told: %v", g.Scope, err)
 	}
 	if err := f.k.HoldSending(t.Context(), bindID(1), false); err != nil {
 		t.Fatal(err)
