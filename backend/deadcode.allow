@@ -98,6 +98,7 @@ github.com/Busnes-app/kypost-server/backend/internal/receipt.VerifyLocal
 # runtime path opens the shared layout until the cutover PR wires it
 # (dbbackend refuses shared_v2 until then). The cutover deletes this section.
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.Rescope
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.ServeSharedLayout
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.FailingDB
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.failingConnector.Connect
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.failingConnector.Driver

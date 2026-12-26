@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -44,7 +46,7 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 	}
 	for name, want := range map[string]attrs{
 		"kypost_owner": {}, "kypost_sysfn": {bypass: true},
-		"kypost": {login: true}, "kypost_receiving": {login: true}, "kypost_purge": {login: true},
+		"kypost": {login: true}, "kypost_system": {login: true}, "kypost_receiving": {login: true}, "kypost_purge": {login: true},
 	} {
 		if got[name] != want {
 			t.Errorf("role %s = %+v, want %+v", name, got[name], want)
@@ -245,7 +247,7 @@ func TestProvisionRefusesStrangers(t *testing.T) {
 		"schemas":    `SELECT count(*) FROM unnest(ARRAY['kypost_purge', 'kypost_sysfn']) AS who WHERE has_schema_privilege(who, 'kypost_cloudflare', 'USAGE')`,
 		"functions":  `SELECT count(*) FROM pg_proc WHERE oid = 'kypost_rls.capability(text[])'::regprocedure AND has_function_privilege('kypost', oid, 'EXECUTE')`,
 		"policies":   `SELECT count(*) FROM pg_policy WHERE polname = 'from_before'`,
-		"a database": `SELECT count(*) FROM unnest(ARRAY['kypost', 'kypost_receiving', 'kypost_purge', 'kypost_sysfn']) AS who WHERE has_database_privilege(who, current_database(), 'TEMPORARY') OR has_database_privilege(who, current_database(), 'CREATE')`,
+		"a database": `SELECT count(*) FROM unnest(ARRAY['kypost', 'kypost_system', 'kypost_receiving', 'kypost_purge', 'kypost_sysfn']) AS who WHERE has_database_privilege(who, current_database(), 'TEMPORARY') OR has_database_privilege(who, current_database(), 'CREATE')`,
 	} {
 		if n := count(t, e.super, query); n != 0 {
 			t.Errorf("%s: %d old grants stay", what, n)
@@ -285,6 +287,7 @@ func TestProvisionRefusesMembersOfItsRoles(t *testing.T) {
 		{`GRANT kypost_sysfn TO ` + between + ` WITH INHERIT FALSE; GRANT ` + between + ` TO ` + login, `REVOKE kypost_sysfn FROM ` + between, "is a member of kypost_sysfn"},
 		{`GRANT kypost TO ` + login, `REVOKE kypost FROM ` + login, "role " + login + " is a member of kypost "},
 		{`GRANT kypost_owner TO kypost_receiving`, `REVOKE kypost_owner FROM kypost_receiving`, "role kypost_receiving is a member of kypost_owner"},
+		{`GRANT kypost_system TO kypost`, `REVOKE kypost_system FROM kypost`, "role kypost is a member of kypost_system"},
 		{`GRANT pg_read_all_data TO kypost`, `REVOKE pg_read_all_data FROM kypost`, "role kypost is a member of pg_read_all_data"},
 	} {
 		if _, err := e.super.Exec(ctx, x.grant); err != nil {
@@ -511,5 +514,66 @@ func TestProvisionRequiresUniqueLookupKeys(t *testing.T) {
 	err := sharedv2test.Provision(context.Background(), e.super, e.scopeKeys(t), []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}})
 	if err == nil || !strings.Contains(err.Error(), "kypost_volumes.accounts needs a unique key on (username)") {
 		t.Fatalf("provisioning without a unique username: %v", err)
+	}
+}
+
+// A server opens a shared_v2 database only when it was provisioned with the server's own
+// table definitions, creates and changes nothing in it, and has no per-account databases.
+func TestServingNeedsAProvisionedRelease(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	release, err := sharedv2.Release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, _ := url.Parse(e.url)
+	u.User = url.User("kypost")
+	open := func(definitions string, path ...string) error {
+		t.Helper()
+		dbbackend.SetURLForTest(t, u.String())
+		dbbackend.ServeSharedLayout(definitions)
+		file := filepath.Join(append([]string{os.Getenv("STATE_DIR")}, path...)...)
+		db, err := dbbackend.Open(file, dbbackend.Options{Kind: state.Kind, DDL: `CREATE TABLE never (id INT)`, Create: true})
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		_, err = db.ExecContext(ctx, `INSERT INTO meta (key, value) VALUES ('probe', '1') ON CONFLICT (key) DO NOTHING`)
+		return err
+	}
+	t.Cleanup(func() { dbbackend.ServeSharedLayout("") })
+	stores := `SELECT pg_catalog.string_agg(s::text, ' ' ORDER BY s.path) FROM kypost_catalog.stores AS s`
+	var before, after string
+	if err := e.super.QueryRow(ctx, stores).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if err := open(release, "state.db"); err != nil {
+		t.Fatalf("opening a fixed store as the runtime role: %v", err)
+	}
+	if err := e.super.QueryRow(ctx, stores).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, e.super, `SELECT count(*) FROM pg_class WHERE relname = 'never'`); n != 0 || before != after {
+		t.Fatalf("opening a fixed store changed the database: %d tables created, catalogue %q, before %q", n, after, before)
+	}
+	if err := open(release, "users", "u1", "state.db"); err == nil || !strings.Contains(err.Error(), "shared_v2 layout") {
+		t.Fatalf("opening an account's own database: %v", err)
+	}
+	if err := open("other"); !errors.Is(err, dbbackend.ErrNotProvisioned) {
+		t.Fatalf("a release the database was not provisioned for: %v", err)
+	}
+	if err := open(""); !errors.Is(err, dbbackend.ErrSharedLayout) {
+		t.Fatalf("a build that does not serve the layout: %v", err)
+	}
+
+	// A rollout: the release before stays in the list.
+	if _, err := e.super.Exec(ctx, `UPDATE kypost_catalog.releases SET n = n - 1, definitions = 'before'`); err != nil {
+		t.Fatal(err)
+	}
+	e.provision(t, e.purgePriv.Public().(ed25519.PublicKey))
+	for _, r := range []string{"before", release} {
+		if err := open(r, "state.db"); err != nil {
+			t.Fatalf("release %q during a rollout: %v", r, err)
+		}
 	}
 }

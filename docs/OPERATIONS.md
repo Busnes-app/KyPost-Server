@@ -50,7 +50,7 @@ creates every table, in one transaction. A database a server of today's layout
 has used is refused, not converted. The database must belong to a superuser or
 to `kypost_owner`.
 
-KyPost's five roles belong to the whole PostgreSQL cluster, not to one database.
+KyPost's six roles belong to the whole PostgreSQL cluster, not to one database.
 So also for a new, empty database, provisioning refuses when one of them is a
 member of another role, or when anybody but a superuser is a member of one,
 directly or through other roles. It names both roles: `REVOKE` the membership
@@ -64,6 +64,18 @@ another database of the cluster is being provisioned and keeps one of KyPost's
 roles, it waits about three seconds for it, then gives up, changes nothing and
 says so. A second run in the same database waits until the first one is done.
 
+The database keeps a list of the releases it was provisioned for
+(`kypost_catalog.releases`), so servers of the release before still start during a
+rollout.
+
+Provisioning creates two login roles for the servers. `kypost` reads and writes
+only what a signed capability allows, one tenant at a time. `kypost_system` sees
+every tenant's rows, but only in the tables that
+[system_areas.txt](../backend/internal/dbbackend/sharedv2/system_areas.txt)
+lists; mail, mailbox state and the capability keys are not among them. The list
+gets shorter with each release, and the role goes when it is empty. Give each
+role its own password; provisioning sets none.
+
 A rerun also refuses, and names what it found, when:
 
 - something in KyPost's schemas belongs to another role, or is granted to
@@ -74,7 +86,7 @@ A rerun also refuses, and names what it found, when:
   passed on or was made by another role than the owner, or default privileges
   for KyPost's schemas or roles;
 - a schema is gone: restore the database from a backup;
-- a newer release provisioned the tables: use that release's image.
+- a newer release provisioned the database: use that release's image.
 
 `kypost-server shared-v2 check`, run with the runtime role's
 `KYPOST_DATABASE_URL`, fails unless that role is contained (no superuser, no

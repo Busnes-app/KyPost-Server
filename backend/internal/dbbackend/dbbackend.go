@@ -59,6 +59,8 @@ var (
 	selected  *selection
 	catalog   *sql.DB             // the pool with no search_path: catalog reads and writes
 	ready     bool                // catalog and citext exist
+	served    bool                // the database is on the shared_v2 layout: no open creates or changes anything
+	release   string              // the shared_v2 table definitions this process serves ("": none)
 	sweptURLs = map[string]bool{} // test URLs whose stale kt_* schemas were swept by this process
 )
 
@@ -169,10 +171,19 @@ func root(ctx context.Context) (*sql.DB, error) {
 	if err := catalog.PingContext(ctx); err != nil {
 		return nil, fmt.Errorf("connecting to Postgres at %s: %w", where, scrub(err, s.url))
 	}
-	if err := checkLayout(ctx, catalog); errors.Is(err, ErrSharedLayout) {
+	err := checkLayout(ctx, catalog)
+	if served = errors.Is(err, ErrSharedLayout) && release != ""; served {
+		err = checkRelease(ctx, catalog, release)
+	}
+	if errors.Is(err, ErrSharedLayout) || errors.Is(err, ErrNotProvisioned) {
 		return nil, fmt.Errorf("Postgres at %s: %w", where, err)
 	} else if err != nil {
 		return nil, fmt.Errorf("Postgres at %s: %w", where, scrub(err, s.url))
+	}
+	if served {
+		ready = true
+		slog.Info("database: Postgres", "action", "connect", "target", where)
+		return catalog, nil
 	}
 	if err := prepareServer(func(q string, dest ...any) error { return catalog.QueryRowContext(ctx, q).Scan(dest...) },
 		func(q string) error {
@@ -285,6 +296,40 @@ func checkLayout(ctx context.Context, db *sql.DB) error {
 	default:
 		return fmt.Errorf("unknown storage layout %q", layout)
 	}
+}
+
+// ErrNotProvisioned refuses a shared_v2 database that lacks this release's table definitions.
+var ErrNotProvisioned = errors.New("this database was not provisioned for this release; run this release's `kypost-server shared-v2 provision` on it first")
+
+// ServeSharedLayout lets this process's stores open a database on the shared_v2 layout that
+// was provisioned with these table definitions (sharedv2.Release), now or by a release since:
+// a rollout provisions first, while pods of the release before still start. "" ends it.
+func ServeSharedLayout(definitions string) {
+	mu.Lock()
+	defer mu.Unlock()
+	release, ready = definitions, false
+}
+
+func checkRelease(ctx context.Context, db *sql.DB, definitions string) error {
+	var known bool
+	if err := db.QueryRowContext(ctx, `SELECT to_regclass('kypost_catalog.releases') IS NOT NULL`).Scan(&known); err != nil {
+		return err
+	}
+	if known {
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_catalog.releases WHERE definitions = ?)`, definitions).Scan(&known); err != nil {
+			return fmt.Errorf("reading the provisioned releases: %w", err)
+		}
+	}
+	if !known {
+		return ErrNotProvisioned
+	}
+	return nil
+}
+
+func servesShared() bool {
+	mu.Lock()
+	defer mu.Unlock()
+	return served
 }
 
 var errLocale = errors.New("the Postgres database must use encoding UTF8 with the C locale (LC_COLLATE and LC_CTYPE C), so names compare exactly as on SQLite; create it with CREATE DATABASE kypost ENCODING 'UTF8' LOCALE 'C' TEMPLATE template0")
@@ -404,6 +449,12 @@ func Open(path string, o Options) (*sql.DB, error) {
 	}
 	if err := refusePurged(cat.QueryRowContext(ctx, tombstoneQuery, directoryAncestors(rel))); err != nil {
 		return nil, err
+	}
+	if servesShared() {
+		if _, ok := rootSchemas[rel]; !ok {
+			return nil, fmt.Errorf("%s has no database of its own on the shared_v2 layout", rel)
+		}
+		o.DDL, o.Create = "", false // provisioning's work; the runtime role may not
 	}
 	digest := ddlDigest(o.DDL)
 	var kind, stored, held string

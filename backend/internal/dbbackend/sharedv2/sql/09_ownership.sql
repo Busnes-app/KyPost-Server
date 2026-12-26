@@ -50,10 +50,10 @@ BEGIN
             EXECUTE pg_catalog.format('ALTER FUNCTION %s OWNER TO kypost_owner', t.fn);
             EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %s FROM kypost_sysfn', t.fn);
         END IF;
-        EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, kypost, kypost_receiving, kypost_purge', t.fn);
+        EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, kypost, kypost_system, kypost_receiving, kypost_purge', t.fn);
     END LOOP;
-    EXECUTE pg_catalog.format('REVOKE CREATE, TEMPORARY ON DATABASE %I FROM PUBLIC, kypost, kypost_receiving, kypost_purge, kypost_sysfn', pg_catalog.current_database());
-    EXECUTE pg_catalog.format('GRANT CONNECT ON DATABASE %I TO kypost, kypost_receiving, kypost_purge', pg_catalog.current_database());
+    EXECUTE pg_catalog.format('REVOKE CREATE, TEMPORARY ON DATABASE %I FROM PUBLIC, kypost, kypost_system, kypost_receiving, kypost_purge, kypost_sysfn', pg_catalog.current_database());
+    EXECUTE pg_catalog.format('GRANT CONNECT ON DATABASE %I TO kypost, kypost_system, kypost_receiving, kypost_purge', pg_catalog.current_database());
 END
 $own$;
 

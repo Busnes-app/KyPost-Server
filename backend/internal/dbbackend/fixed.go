@@ -19,6 +19,32 @@ import (
 //go:embed fixed_ddl.txt
 var fixedDDL string
 
+// fixedKinds is the store kind of every install-wide database, by catalog path.
+func fixedKinds() (map[string]Kind, error) {
+	fixed := map[string]Kind{}
+	for rel := range rootSchemas {
+		k, ok := KindOf(path.Base(rel))
+		if !ok {
+			return nil, fmt.Errorf("no store kind is registered for %s", rel)
+		}
+		fixed[rel] = k
+	}
+	return fixed, nil
+}
+
+// FixedDefinitions is the DDL of every install-wide database, in a fixed order.
+func FixedDefinitions() (string, error) {
+	fixed, err := fixedKinds()
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	for _, rel := range slices.Sorted(maps.Keys(fixed)) {
+		fmt.Fprintf(&b, "%s %s\n", rel, ddlDigest(fixed[rel].DDL))
+	}
+	return b.String(), nil
+}
+
 // ProvisionFixed creates the store catalog and the install-wide schemas (rootSchemas) in tx,
 // or runs a changed store DDL again. On the shared_v2 layout the runtime role may not
 // create or alter tables, so this is the only place that does, as the superuser
@@ -34,11 +60,12 @@ func ProvisionFixed(ctx context.Context, tx pgx.Tx) error {
 	if err := prepareServer(func(sql string, dest ...any) error { return tx.QueryRow(ctx, sql).Scan(dest...) }, exec); err != nil {
 		return err
 	}
-	for _, rel := range slices.Sorted(maps.Keys(rootSchemas)) {
-		k, ok := KindOf(path.Base(rel))
-		if !ok {
-			return fmt.Errorf("no store kind is registered for %s", rel)
-		}
+	fixed, err := fixedKinds()
+	if err != nil {
+		return err
+	}
+	for _, rel := range slices.Sorted(maps.Keys(fixed)) {
+		k := fixed[rel]
 		schema, digest := rootSchemas[rel], ddlDigest(k.DDL)
 		var kind, stored string
 		var exists bool

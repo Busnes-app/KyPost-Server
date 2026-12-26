@@ -14,6 +14,16 @@
 -- Predicates bind rows to the verified capability: ORG(c) to its org, USR(c) to
 -- a scope capability's user, MBX(c) to a mailbox capability's mailbox; the rest
 -- inherit another table's binding through a subquery that is itself under RLS.
+
+-- The releases this database was provisioned with, by their number (sharedv2.Release,
+-- release.txt): a server opens it only when its own is here. Changes are additive, so an
+-- older one still works; a release that breaks older ones must delete their rows here.
+CREATE TABLE IF NOT EXISTS kypost_catalog.releases (
+    n BIGINT PRIMARY KEY,
+    definitions TEXT NOT NULL,
+    at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now()
+);
+
 CREATE TEMPORARY TABLE kypost_fixed_inventory (
     nsp TEXT NOT NULL, rel TEXT NOT NULL, class TEXT NOT NULL, pred TEXT,
     PRIMARY KEY (nsp, rel)
@@ -27,6 +37,7 @@ SELECT v.nsp, v.rel, v.class,
            'MBX(', '(SELECT v.mailbox_id FROM kypost_rls.verified_mailbox_cap() AS v) = (')
 FROM (VALUES
     ('kypost_catalog', 'stores', 'select', NULL),
+    ('kypost_catalog', 'releases', 'select', NULL),
     ('kypost_catalog', 'commit_marks', 'dml', NULL),
     ('kypost_catalog', 'devices', 'select', NULL),
     ('kypost_catalog', 'devices_unlisted', 'select', NULL),
@@ -192,9 +203,9 @@ BEGIN
 
     FOR t IN SELECT DISTINCT i.nsp FROM kypost_fixed_inventory AS i
              WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_namespace AS n WHERE n.nspname = i.nsp) LOOP
-        EXECUTE pg_catalog.format('REVOKE ALL ON SCHEMA %I FROM PUBLIC, kypost, kypost_receiving, kypost_purge, kypost_sysfn', t.nsp);
-        EXECUTE pg_catalog.format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM PUBLIC, kypost, kypost_receiving, kypost_purge, kypost_sysfn', t.nsp);
-        EXECUTE pg_catalog.format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM PUBLIC, kypost, kypost_receiving, kypost_purge, kypost_sysfn', t.nsp);
+        EXECUTE pg_catalog.format('REVOKE ALL ON SCHEMA %I FROM PUBLIC, kypost, kypost_system, kypost_receiving, kypost_purge, kypost_sysfn', t.nsp);
+        EXECUTE pg_catalog.format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM PUBLIC, kypost, kypost_system, kypost_receiving, kypost_purge, kypost_sysfn', t.nsp);
+        EXECUTE pg_catalog.format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM PUBLIC, kypost, kypost_system, kypost_receiving, kypost_purge, kypost_sysfn', t.nsp);
         EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %I TO kypost', t.nsp);
     END LOOP;
 

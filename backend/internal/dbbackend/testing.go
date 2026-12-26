@@ -247,7 +247,7 @@ func SetURLForTest(t testing.TB, rawURL string) {
 				keyHoldSlots.Delete(p)
 			}
 		}
-		catalog, ready, selected = nil, false, s
+		catalog, ready, served, selected = nil, false, false, s
 		mu.Unlock()
 		for _, p := range left {
 			p.Close()
@@ -334,7 +334,7 @@ func ReloadForTest(t testing.TB) {
 		if catalog != nil {
 			_ = catalog.Close()
 		}
-		catalog, ready, selected = nil, false, s
+		catalog, ready, served, selected = nil, false, false, s
 	}
 	reset(nil)
 	t.Cleanup(func() { reset(old) })

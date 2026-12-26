@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"embed"
 	"encoding/hex"
 	"errors"
@@ -30,6 +31,19 @@ import (
 
 //go:embed sql/*.sql
 var sqlFiles embed.FS
+
+// systemAreas lists what still runs as kypost_system: per area its install-wide tables with
+// the role's privileges, and the code that uses each. Provisioning grants exactly this, and
+// TestSystemAreasAreComplete fails when code uses one of the tables without being listed.
+//
+//go:embed system_areas.txt
+var systemAreas string
+
+// releaseLine is "<number> <Release()>". A change of either's inputs needs the next number
+// (TestReleaseIsNumbered), so that provisioning can tell a newer release's database.
+//
+//go:embed release.txt
+var releaseLine string
 
 // provisionLock serializes provisioners of one database.
 const provisionLock int64 = 0x4b79_5332_5072_6f76 // "KyS2Prov"
@@ -147,11 +161,10 @@ func provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, 
 		if _, err := tx.Exec(ctx, `SET LOCAL search_path TO pg_catalog`); err != nil {
 			return err
 		}
-		names, err := fs.Glob(sqlFiles, "sql/*.sql")
+		names, err := sqlNames()
 		if err != nil {
 			return err
 		}
-		slices.Sort(names)
 		run := func(name string) error {
 			b, err := sqlFiles.ReadFile(name)
 			if err != nil {
@@ -181,6 +194,12 @@ func provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, 
 		if err := syncKeys(ctx, tx, scope, purge); err != nil {
 			return err
 		}
+		if err := grantSystem(ctx, tx); err != nil {
+			return err
+		}
+		if err := recordRelease(ctx, tx); err != nil {
+			return err
+		}
 		_, err = tx.Exec(ctx, `INSERT INTO kypost_state.meta (key, value) VALUES ('storage_layout', 'shared_v2')
 			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
 		return err
@@ -202,7 +221,7 @@ var schemas = []string{"kypost_rls", "kypost_mail", "kypost_user_state", "kypost
 const strangersSQL = `WITH ours AS (SELECT * FROM pg_namespace WHERE nspname = ANY ($1)),
 supers AS (SELECT oid FROM pg_roles WHERE rolsuper),
 trusted AS (SELECT oid FROM supers UNION SELECT oid FROM pg_roles WHERE rolname IN ('kypost_owner', 'kypost_sysfn')),
-known AS (SELECT oid FROM trusted UNION SELECT oid FROM pg_roles WHERE rolname IN ('kypost', 'kypost_receiving', 'kypost_purge')),
+known AS (SELECT oid FROM trusted UNION SELECT oid FROM pg_roles WHERE rolname IN ('kypost', 'kypost_system', 'kypost_receiving', 'kypost_purge')),
 rels AS (SELECT c.* FROM pg_class AS c JOIN ours ON ours.oid = c.relnamespace),
 fns AS (SELECT p.* FROM pg_proc AS p JOIN ours ON ours.oid = p.pronamespace),
 acls AS (
@@ -269,6 +288,107 @@ func refuseStrangers(ctx context.Context, tx pgx.Tx) error {
 		found, more = found[:10], fmt.Sprintf("; and %d more", n)
 	}
 	return fmt.Errorf("KyPost's schemas in this database are not only provisioning's own: %s%s; remove that, or provision a new, empty database", strings.Join(found, "; "), more)
+}
+
+// Release identifies this build's table definitions: the fixed stores' DDL and the SQL files.
+// A release's servers open only a database provisioned with it (dbbackend.ServeSharedLayout).
+func Release() (string, error) {
+	fixed, err := dbbackend.FixedDefinitions()
+	if err != nil {
+		return "", err
+	}
+	names, err := sqlNames()
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	_, _ = io.WriteString(h, fixed)
+	_, _ = io.WriteString(h, systemAreas)
+	for _, name := range names {
+		b, err := sqlFiles.ReadFile(name)
+		if err != nil {
+			return "", err
+		}
+		_, _ = fmt.Fprintf(h, "%s %x\n", name, sha256.Sum256(b))
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// recordRelease adds this release to those the database was provisioned for, and refuses when
+// a newer one is there: this run would put older functions, policies and grants back. Earlier
+// ones stay, because their servers still run during a rollout and changes are additive.
+func recordRelease(ctx context.Context, tx pgx.Tx) error {
+	release, err := Release()
+	if err != nil {
+		return err
+	}
+	var n, newest int64
+	if _, err := fmt.Sscan(releaseLine, &n); err != nil {
+		return fmt.Errorf("release.txt: %w", err)
+	}
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(max(n), 0) FROM kypost_catalog.releases`).Scan(&newest); err != nil {
+		return err
+	}
+	if newest > n {
+		return fmt.Errorf("a newer release provisioned this database (table definitions %d, this release has %d): use that release's image", newest, n)
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO kypost_catalog.releases (n, definitions) VALUES ($1, $2)
+		ON CONFLICT (n) DO UPDATE SET definitions = EXCLUDED.definitions, at = pg_catalog.now()`, n, release)
+	return err
+}
+
+// systemTables reads systemAreas: each install-wide table kypost_system may use, and the
+// privileges, as GRANT writes them.
+func systemTables() (map[string]string, error) {
+	tables := map[string]string{}
+	for line := range strings.Lines(systemAreas) {
+		line = strings.TrimRight(line, "\n")
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "[") || strings.HasPrefix(line, "\t") {
+			continue
+		}
+		table, privileges, ok := strings.Cut(line, " ")
+		if _, twice := tables[table]; !ok || twice {
+			return nil, fmt.Errorf("system_areas.txt: %q has no privileges, or is there twice", line)
+		}
+		tables[table] = privileges
+	}
+	return tables, nil
+}
+
+// grantSystem gives kypost_system what system_areas.txt lists, after sql/ took everything
+// away. It sees every tenant's rows there, as today's runtime role does; it has no function
+// and nothing in kypost_mail, kypost_user_state or kypost_rls.
+func grantSystem(ctx context.Context, tx pgx.Tx) error {
+	tables, err := systemTables()
+	if err != nil {
+		return err
+	}
+	for table, privileges := range tables {
+		schema, _, _ := strings.Cut(table, ".")
+		if _, err := tx.Exec(ctx, `GRANT USAGE ON SCHEMA `+schema+` TO kypost_system; GRANT `+privileges+` ON `+table+` TO kypost_system`); err != nil {
+			return fmt.Errorf("system_areas.txt: %s: %w", table, err)
+		}
+		// Its row policy, and the sequence behind an identity column, which code reads by name.
+		var then string
+		if err := tx.QueryRow(ctx, `SELECT pg_catalog.concat_ws('; ',
+			CASE WHEN c.relrowsecurity THEN 'CREATE POLICY system_all ON ' || c.oid::pg_catalog.regclass || ' FOR ALL TO kypost_system USING (true) WITH CHECK (true)' END,
+			(SELECT pg_catalog.string_agg('GRANT USAGE ON SEQUENCE ' || s.oid::pg_catalog.regclass || ' TO kypost_system', '; ')
+			 FROM pg_catalog.pg_depend AS d JOIN pg_catalog.pg_class AS s ON s.oid = d.objid AND s.relkind = 'S'
+			 WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.refobjid = c.oid AND d.deptype IN ('a', 'i')))
+			FROM pg_catalog.pg_class AS c WHERE c.oid = $1::text::pg_catalog.regclass`, table).Scan(&then); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, then); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sqlNames() ([]string, error) {
+	names, err := fs.Glob(sqlFiles, "sql/*.sql")
+	slices.Sort(names)
+	return names, err
 }
 
 func syncKeys(ctx context.Context, tx pgx.Tx, scope []dbbackend.ScopeKey, purge []PurgeKey) error {
