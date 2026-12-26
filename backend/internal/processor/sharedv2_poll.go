@@ -15,19 +15,14 @@ import (
 // The poller on the shared_v2 layout. The wake loop (sharedWake) passes a native mailbox
 // within seconds of a change in it. The poll tick keeps what a mailbox change does not show:
 // it owes a pass to every account whose documents or record changed (a settings notice, a new
-// key, a send-as address), and reports the poll cycle. A mailbox at an IMAP provider is
-// still polled by the tick.
+// key, a send-as address), after a start to every account, and reports the poll cycle. A
+// mailbox at an IMAP provider is still polled by the tick.
 
 // sharedPoll is what the tick remembers on that layout.
 type sharedPoll struct {
 	revisions map[string][2]int64              // dbbackend.AccountRevisions at the last tick; nil before the first
-	highest   [2]int64                         // of them
 	since     map[mailbox.MailboxRef]time.Time // when a tick first saw this mailbox unsettled; nil before the first
 }
-
-// revisionLag is how far below the saved revisions a restarted poller looks again: a
-// revision is drawn before its transaction commits, so a lower one can appear later.
-const revisionLag = 1000
 
 // unsettledPages bounds one tick's list of unsettled mailboxes, in pages of wakePage.
 const unsettledPages = 20
@@ -108,33 +103,19 @@ func (p *Poller) extraMailboxActive(userID, id string) (bool, error) {
 	return false, err
 }
 
-// tickShared owes the accounts that changed a pass and returns the users the poll cycle does
-// not vouch for: a mailbox that stayed unsettled for longer than a few ticks, or at this
-// process's first tick for any time, since it knows no better. cut is set when there may be
-// more. owed is how many passes were still owed before, revisions dbbackend.AccountRevisions.
-func (p *Poller) tickShared(ctx context.Context, w *sharedWake, all []users.User, extras map[string][]string, owed int, revisions map[string][2]int64) (missed map[string]bool, cut bool, err error) {
-	saved, err := p.globalStore.PolledRevisions()
-	if err != nil {
-		return nil, false, err
-	}
-	// Saved only once nothing is owed, so a restart looks again at what was still open.
-	if h := p.shared.highest; owed == 0 && h != saved && p.shared.revisions != nil {
-		if err := p.globalStore.SetPolledRevisions(h); err != nil {
-			return nil, false, err
-		}
-	}
+// tickShared owes a pass to the accounts whose revisions (dbbackend.AccountRevisions) are not
+// the last tick's: at this process's first tick to every account, since nothing stored says
+// which changes an earlier process has seen (revisions of two accounts can commit in any
+// order). It returns the users the poll cycle does not vouch for: a mailbox that stayed
+// unsettled for longer than a few ticks, or at the first tick for any time, since it knows no
+// better. cut is set when there may be more.
+func (p *Poller) tickShared(ctx context.Context, w *sharedWake, all []users.User, extras map[string][]string, revisions map[string][2]int64) (missed map[string]bool, cut bool, err error) {
 	owner := map[mailbox.MailboxRef]string{}
-	var highest [2]int64
 	for _, u := range all {
 		if !u.Active || u.Paused || u.NativeMailboxSource == "" {
 			continue
 		}
-		now := revisions[u.ID]
-		changed := now != p.shared.revisions[u.ID]
-		if p.shared.revisions == nil {
-			changed = now[0] > saved[0]-revisionLag || now[1] > saved[1]-revisionLag
-		}
-		highest = [2]int64{max(highest[0], now[0]), max(highest[1], now[1])}
+		changed := p.shared.revisions == nil || revisions[u.ID] != p.shared.revisions[u.ID]
 		for _, id := range append([]string{u.ID}, extras[u.ID]...) {
 			m := mailbox.MailboxRef{Org: u.OrgID, Mailbox: id}
 			owner[m] = u.ID
@@ -143,7 +124,7 @@ func (p *Poller) tickShared(ctx context.Context, w *sharedWake, all []users.User
 			}
 		}
 	}
-	p.shared.revisions, p.shared.highest = revisions, highest
+	p.shared.revisions = revisions
 
 	now, first := time.Now(), p.shared.since == nil
 	long := 3 * time.Duration(p.currentConfig().Scan.IntervalSeconds) * time.Second
