@@ -107,10 +107,10 @@ func (o *Outgoing) Text(changed bool) (subject, text string) {
 	return subject + ": " + title, strings.Join(lines, "\r\n") + "\r\n"
 }
 
-// changedDates names the dates that aren't like the rest of the series.
+// changedDates names the dates that aren't like the rest of the series. Calendar puts the newest of each kind
+// first (EXDATE, and the changed dates), so what this mail is about is among those named.
 func (o *Outgoing) changedDates() []string {
-	var out []string
-	each := func(name, label string) {
+	each := func(name, label string) (out []string) {
 		for _, p := range o.event.props {
 			if p.name != name {
 				continue
@@ -129,9 +129,9 @@ func (o *Outgoing) changedDates() []string {
 				out = append(out, "  "+label+span(one, property{}, ""))
 			}
 		}
+		return out
 	}
-	each("EXDATE", "Not on ")
-	each("RDATE", "Also on ")
+	kinds := [][]string{each("EXDATE", "Not on "), each("RDATE", "Also on "), nil}
 	for _, d := range o.dates {
 		line := "  " + span(d.first("RECURRENCE-ID"), property{}, "") + " is now " + d.when()
 		for _, x := range []struct{ name, label string }{{"SUMMARY", "What"}, {"LOCATION", "Where"}} {
@@ -139,10 +139,21 @@ func (o *Outgoing) changedDates() []string {
 				line += ", " + x.label + ": " + v
 			}
 		}
-		out = append(out, line)
+		kinds[2] = append(kinds[2], line)
 	}
-	if n := len(out) - maxListedDates; n > 0 {
-		out = append(out[:maxListedDates], "  and "+strconv.Itoa(n)+" more. Your calendar program shows them.")
+	more := len(slices.Concat(kinds...)) - maxListedDates
+	for range more { // from the longest, so every kind keeps its first
+		i := 0
+		for j := range kinds {
+			if len(kinds[j]) > len(kinds[i]) {
+				i = j
+			}
+		}
+		kinds[i] = kinds[i][:len(kinds[i])-1]
+	}
+	out := slices.Concat(kinds...)
+	if more > 0 {
+		out = append(out, "  and "+strconv.Itoa(more)+" more. Your calendar program shows them.")
 	}
 	return out
 }

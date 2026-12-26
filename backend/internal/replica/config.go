@@ -100,6 +100,8 @@ var PerHost = []string{
 	"CLASSIFY_PACE_MS", "EMBED_MODEL_DIR", "EMBED_MIN_CONFIDENCE",
 	"KYPOST_RECEIVING_CONCURRENCY", "KYPOST_RECEIVING_IP_CONCURRENCY", "KYPOST_RECEIVING_RATE_PER_MINUTE",
 	"KYPOST_RECEIVING_IP_RATE_PER_MINUTE", "KYPOST_BACKUP_SCRATCH_DIR", "KYPOST_RESTIC_BINARY",
+	// The receiving process alone has it; a replica refuses to start with it.
+	"KYPOST_CALENDAR_ARRIVAL_KEYS_FILE",
 	// Only where a replica places new bodies: every body resolves through its bodies row, so
 	// replicas that differ store differently but read alike (CONFIGURATION.md asks for one value).
 	"KYPOST_BODY_OBJECT_THRESHOLD",
