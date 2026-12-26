@@ -924,11 +924,10 @@ func (p *Poller) tick() {
 	missedCut := false
 	wake, err := p.wakeLoop()
 	if err == nil && wake != nil {
-		var owed int
-		usersPolled, usersFailed, owed = wake.counts()
+		usersPolled, usersFailed = wake.counts()
 		var revisions map[string][2]int64
 		if revisions, err = dbbackend.AccountRevisions(p.lifetimeCtx()); err == nil {
-			missed, missedCut, err = p.tickShared(p.lifetimeCtx(), wake, all, extras, owed, revisions)
+			missed, missedCut, err = p.tickShared(p.lifetimeCtx(), wake, all, extras, revisions)
 		}
 	}
 	if err != nil {

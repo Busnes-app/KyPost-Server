@@ -161,8 +161,8 @@ func TestSharedWakeOwedPass(t *testing.T) {
 		w.owe(ref("b"))
 		go func() {
 			time.Sleep(6 * time.Second) // b failed at 0s and 5s, next due at 15s
-			if passes, failed, owed := w.counts(); passes != 3 || failed != 0 || owed != 1 {
-				t.Errorf("%d passes, %d errors, %d owed", passes, failed, owed)
+			if passes, failed := w.counts(); passes != 3 || failed != 0 {
+				t.Errorf("%d passes, %d errors", passes, failed)
 			}
 			f.mu.Lock()
 			f.result["b"] = passClean
@@ -174,38 +174,31 @@ func TestSharedWakeOwedPass(t *testing.T) {
 		if want := []string{"a@0s", "b@0s", "b@5s", "b@7.5s"}; !slices.Equal(sortVisits(visits), sortVisits(want)) || len(settled) != 0 {
 			t.Fatalf("visits %v, want %v; settled %v", visits, want, settled)
 		}
-		if _, _, owed := w.counts(); owed != 0 {
-			t.Fatalf("%d still owed", owed)
+		if len(w.owed) != 0 {
+			t.Fatalf("%v still owed", w.owed)
 		}
 	})
 }
 
-// The tick owes a pass to the accounts whose documents or record changed: after a restart to
-// those changed since the last tick with nothing owed, plus a margin. It does not vouch for a
-// mailbox that stays unsettled.
+// The tick owes a pass to every account after a start, and then to those whose documents or
+// record changed. It does not vouch for a mailbox that stays unsettled.
 func TestSharedTickOwesChangedAccounts(t *testing.T) {
 	p, _ := newTickTestPoller(t, nil)
 	p.cfg.Scan.IntervalSeconds = 60
-	global, err := state.New(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = global.Close() })
-	p.globalStore = global
 	native := func(id string) users.User {
 		return users.User{ID: id, OrgID: "o", Active: true, NativeMailboxSource: "ledger"}
 	}
-	off := native("off")
-	off.Active = false
-	all := []users.User{native("a"), native("b"), native("c"), off}
+	off, paused := native("off"), native("paused")
+	off.Active, paused.Paused = false, true
+	all := []users.User{native("a"), native("b"), native("c"), off, paused}
 	extras := map[string][]string{"c": {"cx"}}
-	revisions := map[string][2]int64{"a": {10, 3}, "b": {4500, 3}, "c": {5200, 3}, "off": {9000, 3}}
 	f := &wakeFake{unsettled: []mailbox.DirtyMailbox{{MailboxRef: ref("cx"), Seq: 1}}}
 	w, _ := f.wake(t)
-	tick := func(owed int, wantOwed, wantMissed []string) {
+	tick := func(a [2]int64, wantOwed, wantMissed []string) {
 		t.Helper()
 		clear(w.owed)
-		missed, cut, err := p.tickShared(t.Context(), w, all, extras, owed, revisions)
+		missed, cut, err := p.tickShared(t.Context(), w, all, extras,
+			map[string][2]int64{"a": a, "b": {4500, 3}, "c": {5200, 3}, "off": {9000, 3}, "paused": {9001, 3}})
 		if err != nil || cut {
 			t.Fatal(cut, err)
 		}
@@ -220,25 +213,22 @@ func TestSharedTickOwesChangedAccounts(t *testing.T) {
 			t.Fatalf("owed %v, want %v; missed %v, want %v", got, wantOwed, gone, wantMissed)
 		}
 	}
-	saved := func(want [2]int64) {
-		t.Helper()
-		if got, err := global.PolledRevisions(); err != nil || got != want {
-			t.Fatalf("saved %v, want %v: %v", got, want, err)
-		}
-	}
-	if err := global.SetPolledRevisions([2]int64{5000, 2000}); err != nil {
-		t.Fatal(err)
-	}
-	tick(0, []string{"b", "c", "cx"}, []string{"c"}) // after a restart; nobody knows how long cx has waited
-	tick(3, nil, []string{"c"})
-	saved([2]int64{5000, 2000}) // passes are still owed
-	revisions = map[string][2]int64{"a": {10, 7}, "b": {4500, 3}, "c": {5200, 3}}
+	everyone := []string{"a", "b", "c", "cx"}
+	tick([2]int64{10, 3}, everyone, []string{"c"}) // nobody knows how long cx has waited
+	tick([2]int64{10, 3}, nil, []string{"c"})
 	f.unsettled = []mailbox.DirtyMailbox{{MailboxRef: ref("b"), Seq: 2}}
-	tick(0, []string{"a"}, nil) // b came just now
-	saved([2]int64{5200, 3})
+	tick([2]int64{10, 7}, []string{"a"}, nil) // b came just now
 	p.shared.since[ref("b")] = time.Now().Add(-4 * time.Minute)
-	tick(0, nil, []string{"b"})
-	saved([2]int64{5200, 7})
+	tick([2]int64{10, 7}, nil, []string{"b"})
+
+	// a's change drew revision 11, thousands below what others committed meanwhile, and only
+	// commits around a restart: before the new process's first tick, or after it.
+	f.unsettled = nil
+	p.shared = sharedPoll{}
+	tick([2]int64{11, 7}, everyone, nil)
+	p.shared = sharedPoll{}
+	tick([2]int64{11, 7}, everyone, nil)
+	tick([2]int64{12, 7}, []string{"a"}, nil)
 }
 
 func sortVisits(v []string) []string {
