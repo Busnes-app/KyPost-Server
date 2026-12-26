@@ -478,7 +478,7 @@ CREATE TABLE IF NOT EXISTS revoked_native_devices (
 );
 CREATE INDEX IF NOT EXISTS revoked_native_devices_user ON revoked_native_devices(user_id);
 CREATE INDEX IF NOT EXISTS revoked_native_devices_expiry ON revoked_native_devices(expires_at);
-` + sqliteExternalCellSchema + directFeedbackSchema + domainMessagesSchema + reportsSchema
+` + sqliteExternalCellSchema + newDomainSchema + directFeedbackSchema + domainMessagesSchema + reportsSchema
 
 func openDB(path, existingSource string) (*sql.DB, error) {
 	pg := dbbackend.Postgres()

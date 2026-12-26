@@ -197,8 +197,6 @@ type DomainKeeper struct {
 	}
 	Publisher DKIMPublisher // nil: keys are made and nothing is published
 	Now       func() time.Time
-	// AutoRelease: a new domain may send after newDomainWait. Otherwise only staff release it.
-	AutoRelease bool
 }
 
 type domainLabel struct {
@@ -207,7 +205,7 @@ type domainLabel struct {
 	told, sendHeld            bool
 	putAt, proofOK, checkedAt int64
 
-	createdAt, releasedAt, dmarcAt, dmarcOK int64
+	createdAt, sendSince, dmarcAt, dmarcOK int64
 }
 
 func (l domainLabel) target(selector string) string {
@@ -293,7 +291,7 @@ func (k DomainKeeper) unlabelled(ctx context.Context) ([]domainLabel, error) {
 
 func (k DomainKeeper) labels(ctx context.Context, where string, args ...any) ([]domainLabel, error) {
 	return k.scan(ctx, `SELECT d.id, d.org_id, d.domain, d.revision, d.state, d.lapsed_at, d.proof_name, d.proof, COALESCE(o.home_region, ''), l.label, l.suffix, l.held, l.told, l.put_at, l.proof_ok_at, l.checked_at,
- d.scope, l.created_at, l.send_held, l.send_released_at, l.dmarc_at, l.dmarc_ok_at
+ d.scope, l.created_at, l.send_held, l.send_since, l.dmarc_at, l.dmarc_ok_at
  FROM mail_domain_labels l JOIN mail_domains d ON d.id = l.binding_id LEFT JOIN orgs o ON o.id = d.org_id `+where, args...)
 }
 
@@ -308,7 +306,7 @@ func (k DomainKeeper) scan(ctx context.Context, query string, args ...any) ([]do
 		var l domainLabel
 		var told, held int
 		if err := rows.Scan(&l.ID, &l.Org, &l.Domain, &l.Revision, &l.State, &l.LapsedAt, &l.ProofName, &l.Proof, &l.cell, &l.label, &l.suffix, &l.held, &told, &l.putAt, &l.proofOK, &l.checkedAt,
-			&l.scope, &l.createdAt, &held, &l.releasedAt, &l.dmarcAt, &l.dmarcOK); err != nil {
+			&l.scope, &l.createdAt, &held, &l.sendSince, &l.dmarcAt, &l.dmarcOK); err != nil {
 			return nil, err
 		}
 		l.told, l.sendHeld = told != 0, held != 0
@@ -424,6 +422,9 @@ func (k DomainKeeper) check(ctx context.Context, l domainLabel) error {
 		fallthrough
 	case l.told:
 		k.tend(ctx, l, opened, fail)
+		if l.State == DomainVerified {
+			fail("first week", k.noteFirstSend(ctx, l))
+		}
 	}
 	if l.told || l.held != "" {
 		fail("mail status", k.report(ctx, l.ID, opened))
@@ -741,7 +742,7 @@ func (k DomainKeeper) forget(ctx context.Context, l domainLabel) error {
 // labels. An error leaves both, and the purge comes back.
 func (k DomainKeeper) PurgeOrg(ctx context.Context, org string) error {
 	// Not through mail_domains: the deletion of the organisation dropped its bindings.
-	rows, err := k.scan(ctx, `SELECT binding_id, org_id, '', 0, '', 0, '', '', '', label, suffix, held, told, put_at, proof_ok_at, checked_at, '', created_at, send_held, send_released_at, dmarc_at, dmarc_ok_at FROM mail_domain_labels WHERE org_id = ?`, org)
+	rows, err := k.scan(ctx, `SELECT binding_id, org_id, '', 0, '', 0, '', '', '', label, suffix, held, told, put_at, proof_ok_at, checked_at, '', created_at, send_held, send_since, dmarc_at, dmarc_ok_at FROM mail_domain_labels WHERE org_id = ?`, org)
 	if err != nil {
 		return err
 	}

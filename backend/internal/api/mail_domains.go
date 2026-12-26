@@ -93,9 +93,8 @@ func (s *Server) keepDomains(ctx context.Context, requests bool) error {
 func (s *Server) domainKeeper() tenancy.DomainKeeper {
 	dir, _ := s.ssoStore.Load().SuiteDirectory()
 	suffix, resolver, _ := config.CustomDomainDNS() // startup refused a bad value
-	auto, _ := config.EnvBool(config.DomainAutoReleaseEnv)
 	k := tenancy.DomainKeeper{DB: s.tenancy, Dir: dir, Wrap: s.domainKey, Suffix: suffix,
-		DNS: dnscheck.Resolver{Addr: resolver}, Publisher: s.dkimPublisher, Now: time.Now, AutoRelease: auto}
+		DNS: dnscheck.Resolver{Addr: resolver}, Publisher: s.dkimPublisher, Now: time.Now}
 	if sso.RequireNativeRestoreReleased(s.stateDir) != nil {
 		k.Publisher = nil
 	}

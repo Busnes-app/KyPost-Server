@@ -67,6 +67,9 @@ type OrgSendLimit struct {
 	// apply only when outside recipients are present; zero then refuses sending.
 	ExternalRecipients                                int
 	ExternalMessagesPerHour, ExternalRecipientsPerDay int
+	// NewDomain is the customer's new domain the message comes from: its outside recipients
+	// also count against NewDomainRecipientsPerDay, in the same transaction. "" has no cap.
+	NewDomain string
 }
 
 // AdmitSend charges one message with recipients to userID unless that takes
@@ -90,7 +93,10 @@ func (s *Store) AdmitOrgSend(ctx context.Context, id, userID string, recipients,
 	} = s.db
 	var tx *sql.Tx
 	nativeRetry := org.OrgID != "" && strings.HasPrefix(id, "native:")
-	if org.OrgID != "" && (dbbackend.Postgres() || nativeRetry) {
+	if org.NewDomain != "" && org.OrgID == "" {
+		return 0, errors.New("a new domain's mail needs its organisation")
+	}
+	if org.OrgID != "" && (dbbackend.Postgres() || nativeRetry || org.NewDomain != "") {
 		var err error
 		write := ctx
 		if dbbackend.Postgres() {
@@ -168,6 +174,20 @@ func (s *Store) AdmitOrgSend(ctx context.Context, id, userID string, recipients,
 	}
 	if refreshed && n != 1 {
 		return time.Hour, ErrSendQuota
+	}
+	if org.NewDomain != "" && org.ExternalRecipients > 0 {
+		// Only a message its member may send counts for the domain; a full domain undoes both.
+		charged := n == 1
+		if !charged {
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM send_ledger WHERE id=? AND user_id=?)`, id, userID).Scan(&charged); err != nil {
+				return 0, err
+			}
+		}
+		if charged {
+			if wait, err := chargeNewDomain(ctx, tx, id, org.NewDomain, org.ExternalRecipients, now); err != nil {
+				return wait, err
+			}
+		}
 	}
 	if tx != nil {
 		if err := tx.Commit(); err != nil {

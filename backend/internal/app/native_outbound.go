@@ -63,9 +63,9 @@ func startNativeOutbound(ctx context.Context, d runDeps) <-chan struct{} {
 		sender.SESConfigSet = v.ConfigSet()
 	}
 	if d.tenancy != nil {
-		sender.Admission = func(ctx context.Context, id string, u users.User, recipients []string, install config.SendQuota, now time.Time) (time.Duration, error) {
+		sender.Admission = func(ctx context.Context, id string, u users.User, recipients []string, newDomain string, install config.SendQuota, now time.Time) (time.Duration, error) {
 			a := sendadmit.Admitter{Store: d.store, Tenancy: d.tenancy, StaffOrg: d.staffOrg, LocalDomains: sender.Domains.InternalSendDomains()}
-			return a.Admit(ctx, id, u, recipients, install, now)
+			return a.AdmitFrom(ctx, id, u, recipients, newDomain, install, now)
 		}
 		sender.Sealed = d.sealed
 		sender.Arrived = d.localReplies

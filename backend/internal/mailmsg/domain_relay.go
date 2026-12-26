@@ -51,6 +51,9 @@ type DomainRelay struct {
 	DKIM []DKIMKey
 	// Customer is the binding of the one customer domain a ForCustomer profile sends for.
 	Customer string
+	// NewDomain is the name under which the cap on a customer's new domain counts this one
+	// message, "" where none applies. It is never stored.
+	NewDomain string
 }
 
 // Signs reports whether KyPost signs this profile's mail: always in direct

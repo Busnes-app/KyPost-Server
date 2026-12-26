@@ -20,8 +20,8 @@ func (f *keeperFixture) paid() {
 	f.exec(`UPDATE orgs SET external_send_revision = revision, external_send = 'ramp', external_send_since = ? WHERE id = ?`, f.now.Unix()-1, orgOne)
 }
 
-// sends brings binding 1 to a state in which it may send, except for the new domain's wait.
-func (f *keeperFixture) mayAllButWait() {
+// maySend brings binding 1 to a state in which it may send.
+func (f *keeperFixture) maySend() {
 	f.Helper()
 	f.policy("v=DMARC1; p=reject")
 	f.signs()
@@ -34,13 +34,7 @@ func (f *keeperFixture) grant() (SendGrant, error) {
 
 func TestSendGrant(t *testing.T) {
 	f := newKeeper(t)
-	f.mayAllButWait()
-	if g, err := f.grant(); !errors.Is(err, ErrDomainWaits) || g.Scope == "" {
-		t.Fatalf("a new domain sends at once, or its scope %q isn't told: %v", g.Scope, err)
-	}
-	if err := f.k.HoldSending(t.Context(), bindID(1), false); err != nil {
-		t.Fatal(err)
-	}
+	f.maySend()
 	g, err := f.grant()
 	if err != nil {
 		t.Fatal(err)
@@ -104,10 +98,7 @@ func TestSendGrant(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newKeeper(t)
-			f.mayAllButWait()
-			if err := f.k.HoldSending(t.Context(), bindID(1), false); err != nil {
-				t.Fatal(err)
-			}
+			f.maySend()
 			if _, err := f.grant(); err != nil {
 				t.Fatal("not ready before:", err)
 			}
@@ -143,36 +134,60 @@ func TestSendGrant(t *testing.T) {
 	}
 }
 
-// A new domain waits for staff, or for seven days where the setting is on; a hold outlasts them.
-func TestNewDomainWait(t *testing.T) {
+// A domain sends as soon as it is ready. Its first week starts then, once, and nothing staff
+// do, nor a lapse, moves it.
+func TestNewDomainFirstWeek(t *testing.T) {
 	f := newKeeper(t)
-	f.mayAllButWait()
-	bound := f.now
-	sendsFrom := func(want int64) {
+	f.signs()
+	f.policy("v=DMARC1; p=reject")
+	f.pass()
+	since := func(want int64) {
 		t.Helper()
-		if list, err := f.k.CustomerDomains(t.Context()); err != nil || len(list) != 1 || list[0].SendsFrom != want {
-			t.Errorf("staff see %+v, %v, want sendsFrom %d", list, err, want)
+		if list, err := f.k.CustomerDomains(t.Context()); err != nil || len(list) != 1 || list[0].SendSince != want {
+			t.Errorf("staff see %+v, %v, want sendSince %d", list, err, want)
 		}
 	}
-	sendsFrom(0)
-	f.k.AutoRelease = true
-	sendsFrom(f.num("l.created_at") + int64(newDomainWait/time.Second))
-	f.jump(newDomainWait - 3*time.Hour)
-	f.exec(`UPDATE orgs SET polled_at = ?`, f.now.Unix())
-	if _, err := f.grant(); !errors.Is(err, ErrDomainWaits) {
-		t.Fatal(err)
+	capped := func(what, want string) {
+		t.Helper()
+		if g, err := f.grant(); err != nil || g.NewDomain != want {
+			t.Errorf("%s: counts under %q, %v, want %q", what, g.NewDomain, err, want)
+		}
 	}
-	f.now = bound
-	f.jump(newDomainWait)
-	f.exec(`UPDATE orgs SET external_send = 'plan', external_send_since = ?`, bound.Unix()-1)
-	if _, err := f.grant(); err != nil {
-		t.Fatal(err)
+	since(0)
+	f.maySend()
+	capped("before the week is stored", "acme.example")
+	f.pass()
+	start := f.num("l.send_since")
+	if start != f.now.Unix() {
+		t.Fatalf("the week starts at %d, not at %d", start, f.now.Unix())
 	}
-	f.k.AutoRelease = false
-	if _, err := f.grant(); !errors.Is(err, ErrDomainWaits) {
-		t.Error("released by itself with the setting off:", err)
+	since(start)
+	for _, hold := range []bool{true, false} {
+		if err := f.k.HoldSending(t.Context(), bindID(1), hold); err != nil {
+			t.Fatal(err)
+		}
 	}
-	f.k.AutoRelease = true
+	f.jump(time.Hour)
+	f.domain(DomainLapsed, 2)
+	f.pass()
+	f.domain(DomainVerified, 3)
+	f.pass()
+	since(start)
+	// Only the clock of the grant moves; the evidence is renewed for it.
+	at := func(when int64) {
+		t.Helper()
+		f.now = time.Unix(when, 0)
+		f.exec(`UPDATE orgs SET polled_at = ?`, when)
+		f.exec(`UPDATE mail_domain_labels SET proof_ok_at = ?, dmarc_ok_at = ?`, when, when)
+		f.exec(`UPDATE mail_domain_keys SET checked_at = ?`, when)
+		f.exec(`UPDATE mail_domain_keys SET ok_at = ? WHERE state = 'active'`, when)
+		f.exec(`UPDATE orgs SET external_send = 'plan'`)
+	}
+	at(start + int64(newDomainWeek/time.Second) - 1)
+	capped("the week's last second", "acme.example")
+	at(start + int64(newDomainWeek/time.Second))
+	capped("after the week", "")
+
 	if err := f.k.HoldSending(t.Context(), bindID(1), true); err != nil {
 		t.Fatal(err)
 	}
@@ -183,9 +198,20 @@ func TestNewDomainWait(t *testing.T) {
 	if err := f.k.HoldSending(t.Context(), bindID(2), true); !errors.Is(err, ErrDomainBinding) {
 		t.Error("an unknown binding:", err)
 	}
-	f.domain(DomainRemoved, 3)
+	f.domain(DomainRemoved, 4)
 	if err := f.k.HoldSending(t.Context(), bindID(1), false); !errors.Is(err, ErrDomainBinding) {
 		t.Error("a removed binding:", err)
+	}
+}
+
+// A subdomain brings no count of its own, but customers of one public suffix don't share one.
+func TestRegistrable(t *testing.T) {
+	for domain, want := range map[string]string{
+		"acme.example": "acme.example", "mail.acme.example": "acme.example", "a.b.acme.co.uk": "acme.co.uk", "acme.github.io": "acme.github.io", "co.uk": "co.uk",
+	} {
+		if got := registrable(domain); got != want {
+			t.Errorf("%s counts under %s, want %s", domain, got, want)
+		}
 	}
 }
 

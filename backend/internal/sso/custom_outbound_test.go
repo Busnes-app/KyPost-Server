@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -63,7 +64,7 @@ func customOutboundFixture(t *testing.T) *customOutbound {
 		t.Fatal(err)
 	}
 	s.CheckEncryption = func(context.Context, mailbox.OutboundJob) error { return nil }
-	s.Admission = func(context.Context, string, users.User, []string, config.SendQuota, time.Time) (time.Duration, error) {
+	s.Admission = func(context.Context, string, users.User, []string, string, config.SendQuota, time.Time) (time.Duration, error) {
 		return 0, nil
 	}
 	if s.SendLedger, err = state.New(t.TempDir()); err != nil {
@@ -266,6 +267,44 @@ func TestCustomDomainWaitsKeepsStaleChecks(t *testing.T) {
 	f.fake.err = ErrCustomerDomainWaits
 	if err := f.Recover(ctx, f.u.ID, customID); !errors.Is(err, ErrNativeOutboundStale) || f.state(t) != "quarantined" {
 		t.Errorf("%v, %s", err, f.state(t))
+	}
+}
+
+// A new domain's cap is asked before a message is stored and at every attempt. Mail over it
+// waits like for any other quota, and the platform's addresses never count there.
+func TestCustomDomainFirstWeekCap(t *testing.T) {
+	ctx := t.Context()
+	f := customOutboundFixture(t)
+	f.fake.grant.NewDomain = "acme.example"
+	var asked []string
+	var refuse error
+	f.Admission = func(_ context.Context, _ string, _ users.User, _ []string, newDomain string, _ config.SendQuota, _ time.Time) (time.Duration, error) {
+		asked = append(asked, newDomain)
+		return time.Hour, refuse
+	}
+	if err := f.Queue(ctx, f.u.ID, customID, f.job("info@acme.example")); err != nil {
+		t.Fatal(err)
+	}
+	refuse = state.ErrNewDomainQuota
+	if err := f.Recover(ctx, f.u.ID, customID); err != nil && !errors.Is(err, state.ErrSendQuota) {
+		t.Fatal(err)
+	}
+	if got := f.state(t); got != "queued" {
+		t.Errorf("over the cap: %s", got)
+	}
+	const other = "00000002-0000-4000-8000-000000000000"
+	if err := f.Queue(ctx, f.u.ID, other, f.job("info@acme.example")); !errors.Is(err, state.ErrNewDomainQuota) {
+		t.Error("taken over the cap:", err)
+	}
+	if ok, err := f.Stored(ctx, f.u.ID, other); err != nil || ok {
+		t.Error("stored over the cap", err)
+	}
+	refuse = nil
+	if err := f.Queue(ctx, f.u.ID, other, f.job("two@example.test")); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"acme.example", "acme.example", "acme.example", ""}; !slices.Equal(asked, want) {
+		t.Errorf("counted under %q, want %q", asked, want)
 	}
 }
 

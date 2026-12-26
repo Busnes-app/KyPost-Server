@@ -41,6 +41,12 @@ type Admitter struct {
 // account's quota (config.MemberSendQuota) and its org's ceiling in one
 // statement. It fails closed. A quota refusal says how long to wait.
 func (a Admitter) Admit(ctx context.Context, id string, u users.User, recipients []string, install config.SendQuota, now time.Time) (time.Duration, error) {
+	return a.AdmitFrom(ctx, id, u, recipients, "", install, now)
+}
+
+// AdmitFrom is Admit for a message that also counts against the cap of a customer's new
+// domain (state.NewDomainRecipientsPerDay). newDomain is "" where none applies.
+func (a Admitter) AdmitFrom(ctx context.Context, id string, u users.User, recipients []string, newDomain string, install config.SendQuota, now time.Time) (time.Duration, error) {
 	if a.Store == nil {
 		return 0, ErrUnavailable
 	}
@@ -69,7 +75,7 @@ func (a Admitter) Admit(ctx context.Context, id string, u users.User, recipients
 				return 0, err
 			}
 		}
-		org.OrgID = u.OrgID
+		org.OrgID, org.NewDomain = u.OrgID, newDomain
 		external, outside, err := gate.CheckExternal(ctx, u.OrgID, recipients, a.LocalDomains, now)
 		if err != nil {
 			return 0, err
@@ -78,7 +84,7 @@ func (a Admitter) Admit(ctx context.Context, id string, u users.User, recipients
 		org.ExternalMessagesPerHour, org.ExternalRecipientsPerDay = outside.MessagesPerHour, outside.RecipientsPerDay
 	}
 	q := config.MemberSendQuota(install, u.SendQuota, hosted)
-	if a.CheckOnly || strings.HasPrefix(id, state.CalendarFreeSendID) {
+	if a.CheckOnly || newDomain == "" && strings.HasPrefix(id, state.CalendarFreeSendID) {
 		return 0, nil
 	}
 	return a.Store.AdmitOrgSend(ctx, id, u.ID, len(recipients), q.MessagesPerHour, q.RecipientsPerDay, org, now.Unix())

@@ -29,6 +29,8 @@ const (
 	MailboxWrite
 	UserStateWrite
 	KeyLookupOrg
+	// After SendOrg: a send locks its organisation, then the new domain it comes from.
+	NewDomainSends
 )
 
 // WriteKey uses PostgreSQL's two-int key space, disjoint from LockKeys.

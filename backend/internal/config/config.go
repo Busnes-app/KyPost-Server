@@ -249,9 +249,6 @@ const (
 	DKIMSuffixEnv = "KYPOST_DKIM_SUFFIX"
 	// DomainResolverEnv is the validating DNS resolver (host:port) for customers' domains.
 	DomainResolverEnv = "KYPOST_DOMAIN_RESOLVER"
-	// DomainAutoReleaseEnv lets a customer's new domain send 7 days after it was added. Off, it
-	// sends only after platform staff released it.
-	DomainAutoReleaseEnv = "KYPOST_CUSTOM_DOMAIN_AUTO_RELEASE"
 )
 
 var dkimSuffix = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -278,7 +275,7 @@ func CheckEnv() error {
 			bad = append(bad, err.Error())
 		}
 	}
-	for _, key := range []string{"ALLOW_INSECURE_SMTP", "MFA_CLEAR_ALL", "KYPOST_NATIVE_RECEIVER", "KYPOST_DISABLE_AI_SORTING", "KYPOST_KYCALENDAR_ALLOW_PRIVATE", DomainAutoReleaseEnv} {
+	for _, key := range []string{"ALLOW_INSECURE_SMTP", "MFA_CLEAR_ALL", "KYPOST_NATIVE_RECEIVER", "KYPOST_DISABLE_AI_SORTING", "KYPOST_KYCALENDAR_ALLOW_PRIVATE"} {
 		if _, err := EnvBool(key); err != nil {
 			bad = append(bad, err.Error())
 		}

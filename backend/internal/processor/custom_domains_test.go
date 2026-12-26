@@ -61,7 +61,7 @@ func TestDomainSendingAnswers(t *testing.T) {
 	if _, err := d.SendGrant(t.Context(), "acme.example", orgB); !errors.Is(err, sso.ErrCustomerDomainGone) {
 		t.Error("somebody else's:", err)
 	}
-	// A new domain waits for staff, and only the setting ends that by time.
+	// What the domain waits for is told without its name.
 	for _, q := range []string{
 		`UPDATE mail_domains SET state = 'verified', lapsed_at = 0`,
 		`INSERT INTO mail_domain_labels(binding_id, org_id, label, suffix, created_at, told, held, put_at, cleared_at, checked_at, proof_ok_at, proof_missed_at, report_seq)
@@ -73,15 +73,9 @@ func TestDomainSendingAnswers(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for value, why := range map[string]string{"": "not reviewed", "false": "not reviewed", "true": "DMARC"} {
-		t.Setenv(config.DomainAutoReleaseEnv, value)
-		if _, err := d.SendGrant(t.Context(), "acme.example", orgA); !errors.Is(err, sso.ErrCustomerDomainWaits) || !strings.Contains(err.Error(), why) {
-			t.Errorf("setting %q: %v", value, err)
-		}
+	if _, err := d.SendGrant(t.Context(), "acme.example", orgA); !errors.Is(err, sso.ErrCustomerDomainWaits) || !strings.Contains(err.Error(), "DMARC") {
+		t.Error("not ready:", err)
 	}
-	t.Setenv(config.DomainAutoReleaseEnv, "yes")
-	fault("a bad setting")
-	t.Setenv(config.DomainAutoReleaseEnv, "")
 	_ = db.Close()
 	fault("the store can't be read")
 }
