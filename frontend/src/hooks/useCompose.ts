@@ -611,19 +611,30 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
     setComposeFrom(mailboxOf(id)?.addresses[0] ?? "");
   }
 
+  // Sends from its default (From "") or a send-as alias.
+  const accountOnly = mailboxesKnown && mailboxes.length === 0;
+
+  /** The user's own choice of From. */
+  function chooseFrom(address: string) {
+    setWantedAlias("");
+    if (address === "") setComposeFromRequired(false); // the default is an answer too
+    setComposeFrom(address);
+  }
+
   /**
    * Puts back the From a message already has ("" when it is unknown). One this
    * mailbox cannot send from (a masked address since paused or deleted) is
-   * chosen again, never replaced by the primary. An account without mailboxes
-   * keeps its default, or the send-as alias the message names.
+   * chosen again, never replaced by the primary. So is one an account without
+   * mailboxes has no verified send-as alias for: the default is another address.
    */
   function keepFrom(id: string, wanted: string) {
     awaitedFrom.current = null;
     const from = wanted.trim().toLowerCase();
     const isAccount = !mailboxesKnown && !id && from !== "" && from === accountAddress().toLowerCase();
-    if (isAccount || (mailboxesKnown && mailboxes.length === 0)) {
-      setComposeFromRequired(false);
-      if (!isAccount) setWantedAlias(from);
+    if (isAccount || accountOnly) {
+      const other = !isAccount && from !== "" && from !== accountAddress().toLowerCase();
+      setComposeFromRequired(other);
+      setWantedAlias(other ? from : "");
       return;
     }
     const addresses = mailboxOf(id)?.addresses ?? [];
@@ -1548,7 +1559,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
         return;
       }
       openDraftInCompose(held.draft);
-      setComposeFrom(held.from);
+      chooseFrom(held.from);
       setComposeEncryptOverridden(true);
       setComposeEncrypt(held.encrypt);
       composeSignOverridden.current = true;
@@ -1759,7 +1770,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
 
   return {
     composeOpen, composeSending, composeSavingDraft, composeError, composeEncryptBlocked: composeEncrypt ? composeEncryptBlocked : "", turnOffComposeEncrypt, composeBillingURL, composeCloseBlocked, composeSuccess, composeNotice, setComposeNotice, composeAutosaveFailed,
-    composeFrom, setComposeFrom, composeFromChoices, composeFromRequired, sendAsOptions,
+    composeFrom, setComposeFrom: chooseFrom, composeFromChoices, composeFromRequired, composeAccountOnly: accountOnly, sendAsOptions,
     composeTo, setComposeTo, composeCc, setComposeCc, composeBcc, setComposeBcc, addTokenToField,
     composeSubject, setComposeSubject, composeAttachments, removeComposeAttachment, handleAttachmentPick, composeFilesBlocked,
     composeEncrypt, setComposeEncrypt, setComposeEncryptOverridden, composeSign: signing, composeFromMasked, setComposeSign, composeSignOverridden,
