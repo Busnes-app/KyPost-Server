@@ -51,6 +51,17 @@ func TestSendGrant(t *testing.T) {
 	if left := g.Until.Sub(f.now); left <= 0 || left > checkCounts {
 		t.Error("it counts for", left)
 	}
+	// The first piece of evidence to run out ends it, whichever that is.
+	until := func(what string, want time.Duration) {
+		t.Helper()
+		if g, err := f.grant(); err != nil || g.Until.Sub(f.now).Round(time.Second) != want {
+			t.Errorf("%s: it counts until %v, want %v from now (%v)", what, g.Until, want, err)
+		}
+	}
+	f.exec(`UPDATE mail_domain_keys SET checked_at = ? WHERE selector = 'k3'`, f.now.Unix()-200)
+	until("an unused CNAME", checkCounts-200*time.Second)
+	f.exec(`UPDATE mail_domain_labels SET dmarc_ok_at = ?`, f.now.Add(time.Minute-dmarcCounts).Unix())
+	until("DMARC", time.Minute)
 
 	for name, tc := range map[string]struct {
 		set  func(f *keeperFixture)

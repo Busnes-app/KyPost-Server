@@ -157,6 +157,15 @@ func TestCustomDomainAuthority(t *testing.T) {
 	if _, relay, _, _, err := f.authority(t, "two@example.test"); err != nil || !relay.Sends("example.test") || len(f.fake.asked) != 0 {
 		t.Errorf("a platform address: %v, asked %v", err, f.fake.asked)
 	}
+	if _, err := f.Domains.ConfigureDomain(t.Context(), "old.test", nativeIssuer); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Domains.RetireDomain(t.Context(), "old.test", f.StateRoot, f.keyPath()); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Queue(t.Context(), f.u.ID, customID, f.job("two@old.test")); !errors.Is(err, ErrNativeOutboundStale) || len(f.fake.asked) != 0 {
+		t.Errorf("a retired platform domain: %v, asked %v", err, f.fake.asked)
+	}
 	// A name the ledger doesn't hold isn't an address, and neither is one of another binding.
 	if x, _, _, _, err := f.authority(t, "boss@acme.example"); err != nil || x.Address != "" {
 		t.Errorf("an unknown name: %+v %v", x, err)
@@ -169,6 +178,13 @@ func TestCustomDomainAuthority(t *testing.T) {
 		t.Errorf("the address of an earlier binding was queued: %v", err)
 	}
 	f.fake.grant.Scope = scopeA
+
+	// A hosted cell holds everything until its relay profile signs, a customer's mail too.
+	t.Setenv("KYPOST_TENANCY", config.TenancyMulti)
+	if _, _, _, _, err := f.authority(t, "info@acme.example"); !errors.Is(err, mailmsg.ErrDomainRelay) {
+		t.Errorf("with an unsigned relay profile: %v", err)
+	}
+	t.Setenv("KYPOST_TENANCY", "")
 
 	f.fake.org = orgB
 	if _, _, _, _, err := f.authority(t, "info@acme.example"); !errors.Is(err, ErrCustomerDomainGone) {
@@ -196,6 +212,10 @@ func TestCustomDomainWaits(t *testing.T) {
 	f := customOutboundFixture(t)
 	if err := f.Queue(ctx, f.u.ID, customID, f.job("info@acme.example")); err != nil {
 		t.Fatal(err)
+	}
+	// A message whose age can't be told is never given up for its age.
+	if got := f.queuedFor(ctx, f.u.ID, "00000009-0000-4000-8000-000000000000", f.clock); got != 0 {
+		t.Errorf("an unknown message had waited %v", got)
 	}
 	f.fake.err = ErrCustomerDomainWaits
 	const other = "00000002-0000-4000-8000-000000000000"
@@ -299,6 +319,17 @@ func TestNativeKeyAddressCustom(t *testing.T) {
 		"abuse+x@acme.example":    {State: KeyAddressHeld, Address: "two@example.test", Tagged: true, Mailbox: two, User: two},
 		"nobody@acme.example":     {},
 		"info@other.example":      {},
+	})
+	// An address somebody holds comes before the account holder, until it is given up.
+	f.add(t, "one", "postmaster@acme.example")
+	expect(map[string]KeyAddress{
+		"postmaster@acme.example": {State: KeyAddressHeld, Address: "postmaster@acme.example", Mailbox: one, User: one},
+	})
+	if _, err := f.life.ReleaseNativeAlias(t.Context(), f.root, "postmaster@acme.example"); err != nil {
+		t.Fatal(err)
+	}
+	expect(map[string]KeyAddress{
+		"postmaster@acme.example": {State: KeyAddressHeld, Address: "two@example.test", Mailbox: two, User: two},
 	})
 	// The next owner of the domain never gets a key of the last one's people.
 	d.bind("acme.example", scopeB, orgB, "")
