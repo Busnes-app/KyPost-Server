@@ -389,6 +389,31 @@ func checkDMARC(q dnsQuery, domain string) DNSCheck {
 	return ch
 }
 
+// DMARCEnforced reports whether receivers are told to refuse or set apart all mail forged as
+// domain. txt returns none for a name without a record; its error means no usable answer, and
+// is returned as such.
+func DMARCEnforced(ctx context.Context, domain string, txt func(ctx context.Context, name string) ([]string, error)) (bool, error) {
+	switch checkDMARC(dnsQuery{ctx: ctx, r: txtOnly(txt)}, domain).Status {
+	case "pass":
+		return true, nil
+	case "unknown":
+		return false, errors.New("DMARC policy not known now")
+	}
+	return false, nil
+}
+
+type txtOnly func(ctx context.Context, name string) ([]string, error)
+
+func (f txtOnly) LookupTXT(ctx context.Context, name string) ([]string, error) {
+	return f(ctx, strings.TrimSuffix(name, "."))
+}
+func (txtOnly) LookupIP(context.Context, string, string) ([]net.IP, error) {
+	return nil, errors.ErrUnsupported
+}
+func (txtOnly) LookupAddr(context.Context, string) ([]string, error) {
+	return nil, errors.ErrUnsupported
+}
+
 func checkPTR(q dnsQuery, host string, addrs []net.IP, addrErr error) DNSCheck {
 	ch := DNSCheck{Check: "ptr", Name: host}
 	switch {

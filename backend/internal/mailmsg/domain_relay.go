@@ -63,6 +63,15 @@ func (c DomainRelay) Historical(domain string) bool {
 	return c.Sends(domain) || slices.Contains(c.RetiredDomains, domain)
 }
 
+// ForCustomer is the profile for one message from an organisation's own domain: this server's
+// transport with that domain and its active key alone, always signed. It can't send as, or sign
+// with the key of, any other domain. It is never stored.
+func (c DomainRelay) ForCustomer(k DKIMKey) DomainRelay {
+	c.Domains, c.RetiredDomains, c.DKIM = []string{k.Domain}, nil, []DKIMKey{k}
+	c.SignRelay = c.Mode != "direct" // direct mode always signs
+	return c
+}
+
 func (c DomainRelay) Equal(o DomainRelay) bool {
 	return c.Mode == o.Mode && c.Generation == o.Generation && slices.Equal(c.Domains, o.Domains) && slices.Equal(c.RetiredDomains, o.RetiredDomains) && c.Issuer == o.Issuer && c.Host == o.Host && c.SourceIP == o.SourceIP && c.FeedbackDomain == o.FeedbackDomain && c.Port == o.Port && c.Username == o.Username && c.Password == o.Password && c.SignRelay == o.SignRelay && slices.EqualFunc(c.DKIM, o.DKIM, DKIMKey.equal)
 }
