@@ -365,7 +365,11 @@ func prepareAccountShared(ctx context.Context, root, org string, owner Owner, ad
 	source, err := PrepareShared(ctx, org, owner, limits, primary)
 	if errors.Is(err, ErrPreparation) && !writeManifest {
 		// No account exists yet, so an earlier attempt's mailbox is unused and takes today's limits.
-		if wrote, _ := ConvergeLimitsShared(ctx, org, owner, limits); wrote {
+		wrote, convergeErr := ConvergeLimitsShared(ctx, org, owner, limits)
+		if convergeErr != nil {
+			return "", convergeErr
+		}
+		if wrote {
 			source, err = PrepareShared(ctx, org, owner, limits, primary)
 		}
 	}
