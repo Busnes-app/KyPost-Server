@@ -97,6 +97,30 @@ describe("the address a message was delivered to", () => {
   });
 
   it.each([
+    ["shop@example.net", "/", "shop@example.net", "list@example.net"],
+    ["bob@example.com", "/?mailbox=Sent", "list@example.net", ""],
+    // An own address no longer listed: Sent shows it.
+    ["gone.fox.1234@example.com", "/?mailbox=Sent", "list@example.net", ""]
+  ])("replies to all without the user's own addresses: from %s in %s", async (sender, path, to, cc) => {
+    message.sender = sender;
+    message.sentTo = `Bob <bob@example.com>, ${quiet}, old.owl.5566@example.com, list@example.net`;
+    deliveredTo = async () => ["old.owl.5566@example.com"];
+    const { user, onOpenDraft } = await open({ path });
+    await user.click(await screen.findByRole("button", { name: "Reply All", hidden: true }));
+    await waitFor(() => expect(onOpenDraft).toHaveBeenCalledTimes(1));
+    expect(onOpenDraft.mock.calls[0][0]).toMatchObject({ sentTo: to, cc });
+  });
+
+  it("forwards without names while masked addresses exist", async () => {
+    message.sender = '"bob@example.com" <shop@example.net>';
+    const { user, onOpenDraft } = await open();
+    await user.click(await screen.findByRole("button", { name: "Forward", hidden: true }));
+    await waitFor(() => expect(onOpenDraft).toHaveBeenCalledTimes(1));
+    expect(onOpenDraft.mock.calls[0][0].body).toContain("<strong>From:</strong> shop@example.net</p>");
+    expect(onOpenDraft.mock.calls[0][0].body).not.toContain("bob@example.com");
+  });
+
+  it.each([
     ["the masked one", async () => [quiet], false],
     ["a plus tag of the masked one", async () => ["quiet.otter.4821+x@example.com"], false],
     ["none of this user's", async () => ["gone.fox.1234@example.com"], false],
