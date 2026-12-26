@@ -254,11 +254,21 @@ func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope) error 
 	if err != nil {
 		return err
 	}
+	// The ledger names the addresses only until step 4 has run. After an earlier pass, which
+	// may have got that far, addresses stays nil: every receiving tombstone is read.
+	step, err := tenancy.PurgeStep(ctx, s.tenancy, scope)
+	if err != nil {
+		return err
+	}
+	var addresses []string
+	if step == 0 {
+		addresses = []string{}
+	}
 	steps := []func() error{
 		func() error { return s.purgeBlock(ctx, snap) },
 		func() error { return s.purgeReceiving(ctx, scope, snap) },
 		func() error { return s.purgeStorage(ctx, scope, snap) },
-		func() error { return s.purgeLedger(ctx, scope, snap, key) },
+		func() (err error) { addresses, err = s.purgeLedger(ctx, scope, snap, key, addresses); return err },
 		func() error { return s.purgeRoot(ctx, scope, snap) },
 	}
 	for i, step := range steps {
@@ -300,7 +310,7 @@ func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope) error 
 	if err != nil {
 		return err
 	}
-	left, err := s.purgeLeft(ctx, snap, gone, scope)
+	left, err := s.purgeLeft(ctx, snap, addresses, gone, scope)
 	if err != nil {
 		return err
 	}
@@ -571,12 +581,16 @@ func PurgeStorage(ctx context.Context, configDir, stateDir string, userIDs, mail
 }
 
 // Step 4: tombstone every address, then scrub the ledger under the named trigger
-// exception, then drop the tombstoned addresses from the receiving tombstones.
-func (s *Server) purgeLedger(ctx context.Context, scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot, key []byte) error {
+// exception, then drop the tombstoned addresses from the receiving tombstones. It looks for
+// those it adds to only, or reads every receiving tombstone if only is nil.
+func (s *Server) purgeLedger(ctx context.Context, scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot, key []byte, only []string) ([]string, error) {
 	if len(snap.Subjects) > 0 {
 		err := s.ssoLifecycle.PurgeNative(ctx, purgeOwners(snap.Subjects),
 			func() error { return tenancy.PurgeLive(ctx, s.tenancy, scope) },
 			func(addresses []string) error {
+				if only != nil { // added, not set: a repeated transaction may find none left
+					only = append(only, addresses...)
+				}
 				hashes := make([]string, len(addresses))
 				for i, a := range addresses {
 					hashes[i] = tenancy.Tombstone(key, a)
@@ -584,19 +598,19 @@ func (s *Server) purgeLedger(ctx context.Context, scope tenancy.PurgeScope, snap
 				return tenancy.AddTombstones(ctx, s.tenancy, hashes)
 			})
 		if err != nil && !errors.Is(err, sso.ErrNoNativeLedger) {
-			return err
+			return nil, err
 		}
 	}
 	h, err := s.openHolding()
 	if err != nil || h == nil {
-		return err
+		return only, err
 	}
 	defer h.Close()
 	gone, err := s.tombstoned(ctx, key)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return h.ScrubArchived(ctx, gone)
+	return only, h.ScrubArchived(ctx, only, gone)
 }
 
 // tombstoned answers whether an address has a tombstone, from one read of them all.
@@ -666,7 +680,7 @@ func rootStateKeys(snap tenancy.PurgeSnapshot, scopes ...tenancy.PurgeScope) []s
 }
 
 // purgeLeft is the final check: what of the snapshot each part still finds.
-func (s *Server) purgeLeft(ctx context.Context, snap tenancy.PurgeSnapshot, gone func(string) bool, scopes ...tenancy.PurgeScope) (map[string]int, error) {
+func (s *Server) purgeLeft(ctx context.Context, snap tenancy.PurgeSnapshot, addresses []string, gone func(string) bool, scopes ...tenancy.PurgeScope) (map[string]int, error) {
 	left := map[string]int{}
 	for _, check := range purgeChecks {
 		left[check] = 0
@@ -744,7 +758,7 @@ func (s *Server) purgeLeft(ctx context.Context, snap tenancy.PurgeSnapshot, gone
 	if h, err := s.openHolding(); err != nil {
 		note("ingress", 0, err)
 	} else if h != nil {
-		n, err = h.PurgeLeft(ctx, snap.Mailboxes, gone)
+		n, err = h.PurgeLeft(ctx, snap.Mailboxes, addresses, gone)
 		note("ingress", n, err)
 		n, err = h.ForwardOwnerRows(ctx, snap.Users)
 		note("ingress", n, err)

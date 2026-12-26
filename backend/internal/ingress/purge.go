@@ -87,14 +87,13 @@ func (s *Store) purgeMailboxes(ctx context.Context, mailboxes []string, purged m
 }
 
 // ScrubArchived removes every recipient gone reports from the tombstones' recipient lists
-// (purge step 4, after the addresses are tombstoned). The tombstone itself stays. Each page
-// commits on its own, and only one with something to remove takes the writer lock: arrivals
-// go on, and a repeat finds the finished pages clean.
-// ponytail: reads every tombstone per purge; an index by recipient is the upgrade if
-// purges get slow.
-func (s *Store) ScrubArchived(ctx context.Context, gone func(address string) bool) error {
+// (purge step 4, after the addresses are tombstoned). The tombstone itself stays. only names
+// the addresses to look for; nil reads every tombstone. Each page commits on its own, and
+// only one with something to remove takes the writer lock: arrivals go on, and a repeat
+// finds the finished pages clean.
+func (s *Store) ScrubArchived(ctx context.Context, only []string, gone func(address string) bool) error {
 	dirty := func(r archivedRecipients) bool { return keep(r.recipients, gone) != r.recipients }
-	return s.archivedPages(ctx, func(after archivedRecipients, page []archivedRecipients) error {
+	return s.archivedPages(ctx, only, func(page []archivedRecipients) error {
 		if !slices.ContainsFunc(page, dirty) {
 			return nil
 		}
@@ -104,26 +103,34 @@ func (s *Store) ScrubArchived(ctx context.Context, gone func(address string) boo
 		}
 		defer func() { _ = tx.Rollback() }()
 		// Again under the writer lock: another purge may have changed the same rows.
-		last := page[len(page)-1]
-		page, err = readArchived(ctx, tx, "(gateway,id)>(?,?) AND (gateway,id)<=(?,?)", after.gateway, after.id, last.gateway, last.id)
+		page = slices.DeleteFunc(page, func(r archivedRecipients) bool { return !dirty(r) })
+		keys := make([]any, 0, 2*len(page))
+		for _, r := range page {
+			keys = append(keys, r.gateway, r.id)
+		}
+		page, err = readArchived(ctx, tx, "", "(gateway,id) IN (VALUES (?,?)"+strings.Repeat(",(?,?)", len(page)-1)+")", keys...)
 		if err != nil {
 			return err
 		}
-		for changed := range slices.Chunk(slices.DeleteFunc(page, func(r archivedRecipients) bool { return !dirty(r) }), archivedPage) {
-			args := make([]any, 0, 3*len(changed))
-			for _, r := range changed {
-				args = append(args, r.gateway, r.id, keep(r.recipients, gone))
-			}
-			if _, err := tx.ExecContext(ctx, "UPDATE archived SET recipients=v.column3 FROM (VALUES (?,?,?)"+strings.Repeat(",(?,?,?)", len(changed)-1)+") AS v WHERE archived.gateway=v.column1 AND archived.id=v.column2", args...); err != nil {
-				return err
-			}
+		page = slices.DeleteFunc(page, func(r archivedRecipients) bool { return !dirty(r) })
+		if len(page) == 0 {
+			return nil
+		}
+		args := make([]any, 0, 3*len(page))
+		for _, r := range page {
+			args = append(args, r.gateway, r.id, keep(r.recipients, gone))
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE archived SET recipients=v.column3 FROM (VALUES (?,?,?)"+strings.Repeat(",(?,?,?)", len(page)-1)+") AS v WHERE archived.gateway=v.column1 AND archived.id=v.column2", args...); err != nil {
+			return err
 		}
 		return tx.Commit()
 	})
 }
 
-// PurgeLeft counts the mailboxes' routes, bindings, sealed copies, receipt bindings and delivery orgs, and archived recipients gone reports.
-func (s *Store) PurgeLeft(ctx context.Context, mailboxes []string, gone func(address string) bool) (int, error) {
+// PurgeLeft counts the mailboxes' routes, bindings, sealed copies, receipt bindings and
+// delivery orgs, and archived recipients gone reports, looked for as in ScrubArchived. With
+// only, a tombstone may count more than once.
+func (s *Store) PurgeLeft(ctx context.Context, mailboxes, only []string, gone func(address string) bool) (int, error) {
 	total := 0
 	for _, m := range mailboxes {
 		var n int
@@ -132,7 +139,7 @@ func (s *Store) PurgeLeft(ctx context.Context, mailboxes []string, gone func(add
 		}
 		total += n
 	}
-	err := s.archivedPages(ctx, func(_ archivedRecipients, page []archivedRecipients) error {
+	err := s.archivedPages(ctx, only, func(page []archivedRecipients) error {
 		for _, r := range page {
 			total += len(splitRecipients(r.recipients)) - len(splitRecipients(keep(r.recipients, gone)))
 		}
@@ -141,31 +148,63 @@ func (s *Store) PurgeLeft(ctx context.Context, mailboxes []string, gone func(add
 	return total, err
 }
 
-// archivedPage is how many tombstones a purge reads in one statement, and changes in one
-// transaction.
+// archivedPage is how many tombstones a purge changes in one transaction, and reads in one
+// statement when it reads every one.
 const archivedPage = 1000
 
 type archivedRecipients struct{ gateway, id, recipients string }
 
-// archivedPages calls fn with every tombstone, a page at a time and after which row it
-// begins, with no transaction or statement open meanwhile.
-func (s *Store) archivedPages(ctx context.Context, fn func(after archivedRecipients, page []archivedRecipients) error) error {
+// A lookup by recipient names purgeAddressesAtOnce addresses and reads purgeFoundAtOnce of
+// their tombstones. Each further read looks them all up again, so it takes more than a page.
+const (
+	purgeAddressesAtOnce = 50
+	purgeFoundAtOnce     = 10 * archivedPage
+)
+
+// namesOne finds the tombstones that name one of the addresses, on PostgreSQL. Its left side
+// is the expression of the index archived_recipients.
+const namesOne = "string_to_array(lower(recipients),chr(10)) && string_to_array(lower(?),chr(10))"
+
+// foundArchived reads only those. MATERIALIZED, or the LIMIT of a page could make PostgreSQL
+// walk the primary key instead of the index.
+const foundArchived = "WITH archived AS MATERIALIZED (SELECT gateway,id,recipients FROM archived WHERE " + namesOne + ") "
+
+// archivedPages calls fn with the tombstones that name one of only, or with every one if
+// only is nil, a page at a time, with no transaction or statement open meanwhile. SQLite has
+// no index by recipient and always reads every one.
+func (s *Store) archivedPages(ctx context.Context, only []string, fn func(page []archivedRecipients) error) error {
+	if only != nil && s.postgres {
+		for some := range slices.Chunk(only, purgeAddressesAtOnce) {
+			if err := s.pagesOf(ctx, foundArchived, purgeFoundAtOnce, fn, strings.Join(some, "\n")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return s.pagesOf(ctx, "", archivedPage, fn)
+}
+
+// pagesOf reads the tombstones atOnce at a time, from those the clause with (and its args)
+// leaves, and calls fn for each page of them.
+func (s *Store) pagesOf(ctx context.Context, with string, atOnce int, fn func(page []archivedRecipients) error, args ...any) error {
 	for after := (archivedRecipients{}); ; {
-		page, err := readArchived(ctx, s.db, "(gateway,id)>(?,?) ORDER BY gateway,id LIMIT "+strconv.Itoa(archivedPage), after.gateway, after.id)
-		if err != nil || len(page) == 0 {
+		read, err := readArchived(ctx, s.db, with, "(gateway,id)>(?,?) ORDER BY gateway,id LIMIT "+strconv.Itoa(atOnce), append(slices.Clip(args), after.gateway, after.id)...)
+		if err != nil || len(read) == 0 {
 			return err
 		}
-		if err := fn(after, page); err != nil {
-			return err
+		after = read[len(read)-1] // fn may reorder a page
+		for page := range slices.Chunk(read, archivedPage) {
+			if err := fn(page); err != nil {
+				return err
+			}
 		}
-		after = page[len(page)-1]
 	}
 }
 
 func readArchived(ctx context.Context, db interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-}, where string, args ...any) ([]archivedRecipients, error) {
-	rows, err := db.QueryContext(ctx, "SELECT gateway,id,recipients FROM archived WHERE "+where, args...)
+}, with, where string, args ...any) ([]archivedRecipients, error) {
+	rows, err := db.QueryContext(ctx, with+"SELECT gateway,id,recipients FROM archived WHERE "+where, args...)
 	if err != nil {
 		return nil, err
 	}
