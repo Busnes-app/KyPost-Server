@@ -58,16 +58,17 @@ beforeEach(() => {
   });
 });
 
-async function open(props: { calendarOrigin?: string } = {}) {
+async function open({ known, ...props }: { calendarOrigin?: string; known?: boolean } = {}) {
   const onOpenDraft = vi.fn();
   const user = userEvent.setup();
-  render(
-    <MailboxContext.Provider value={{ mailboxes, selected: "" }}>
+  const page = (listed: boolean) => (
+    <MailboxContext.Provider value={{ mailboxes: listed ? mailboxes : [], selected: "", known: listed }}>
       <MemoryRouter><ReadPage onOpenDraft={onOpenDraft} {...props} /></MemoryRouter>
     </MailboxContext.Provider>
   );
+  const { rerender } = render(page(known !== false));
   await user.click(await screen.findByText("Your order"));
-  return { user, onOpenDraft };
+  return { user, onOpenDraft, listArrives: () => rerender(page(true)) };
 }
 
 describe("the address a message was delivered to", () => {
@@ -104,6 +105,30 @@ describe("the address a message was delivered to", () => {
     await open({ calendarOrigin: "https://cal.example" });
     await screen.findByText("hello");
     expect(screen.queryByRole("button", { name: "Reply with meeting", hidden: true }) !== null).toBe(offered);
+  });
+
+  it("offers no meeting and no invitation answer until the mailbox list is known", async () => {
+    deliveredTo = async () => ["bob@example.com"];
+    const { listArrives } = await open({ calendarOrigin: "https://cal.example", known: false });
+    await screen.findByText("hello");
+    await screen.findAllByText(/invite\.ics/);
+    expect(screen.queryByRole("button", { name: "Reply with meeting", hidden: true })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Accept", hidden: true })).toBeNull();
+    listArrives();
+    await screen.findByRole("button", { name: "Reply with meeting", hidden: true });
+    await screen.findByRole("button", { name: "Accept", hidden: true });
+  });
+
+  it("asks for the From and quotes no address header while the mailbox list is not known", async () => {
+    deliveredTo = async () => undefined; // no receipt, as with external IMAP
+    message.sentTo = "Bob <bob@example.com>, list@example.net";
+    const { user, onOpenDraft } = await open({ known: false });
+    await user.click(await screen.findByRole("button", { name: "Forward", hidden: true }));
+    await waitFor(() => expect(onOpenDraft).toHaveBeenCalledTimes(1));
+    const { from, body } = onOpenDraft.mock.calls[0][0];
+    expect(from).toBeNull();
+    expect(body).toContain("Forwarded message");
+    expect(body).not.toMatch(/bob@example.com|From:|To:/);
   });
 
   it("answers an invitation from it", async () => {
