@@ -1,21 +1,35 @@
 import { AuthContext, type AuthState } from "../auth";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { requestSignOut } from "../app/signOut";
 import { SignOutPending, type SignOutScreen } from "../components/SignOutPending";
 import { SessionMovedNotice } from "../components/SessionMovedNotice";
 import { clearDraftSnapshot } from "../app/draftAutosave";
-import { wipeForSignOut } from "../lib/hostedKeyring";
+import { bringUpExportKey, dropExportKey, wipeForSignOut } from "../lib/hostedKeyring";
+import { holdReload } from "../lib/reloadHold";
 import { AppMark } from "./read/icons";
 import { APP_NAME } from "../brand";
 import { LegalFooter } from "../components/LegalFooter";
+import { ContactsExport } from "../settings/sections/ContactsExport";
 import { MailExport } from "../settings/sections/MailExport";
 
 /**
  * The whole app for an export-only session (hosted mode, while the account's organisation is
- * scheduled for deletion): the server answers only the export routes, so nothing else is shown.
+ * suspended or scheduled for deletion and KyIdentity allows the export): the server answers only the export routes, so nothing else is shown.
  */
 export function ExportOnlyPage({ auth }: { auth: AuthState }) {
   const [screen, setScreen] = useState<SignOutScreen | "">("");
+  const [ended, setEnded] = useState(false);
+  const [ready, setReady] = useState(!auth.keyring);
+  useEffect(() => {
+    let live = true;
+    if (auth.keyring) void bringUpExportKey(auth.keyring).finally(() => { if (live) setReady(true); });
+    return () => { live = false; };
+    // One key per page load: the scope is the session's.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  // A request that finds the session gone reloads the app elsewhere. Here that would take away
+  // what the page says about the download it stopped.
+  useEffect(() => holdReload(() => { dropExportKey(); setEnded(true); }), []);
   // Signed out only once the server confirms it (app/signOut.ts). The export
   // closes at once: in an outage the answer can take a while.
   async function signOut() {
@@ -50,13 +64,18 @@ export function ExportOnlyPage({ auth }: { auth: AuthState }) {
         <div className="ky-auth-card">
           <SessionMovedNotice />
           <div role="status">
-            <h2>This account is being deleted</h2>
-            <p>Download a copy of your mail now. When the deletion completes, it cannot be recovered. Nothing else in {APP_NAME} is available.</p>
+            <h2>Download your data</h2>
+            <p>Your organisation is not active, so nothing else in {APP_NAME} is available. If it is being deleted, download a copy of your mail and contacts now: when the deletion completes, it cannot be recovered.</p>
           </div>
+          {ended && <div role="alert">
+            <p className="notice notice-error">Your access has ended, so this page can't read anything more.</p>
+            <button type="button" className="button secondary" onClick={() => window.location.reload()}>Sign in again</button>
+          </div>}
           {/* MailExport reads the session as signed in; the server admits only the export. */}
           <AuthContext.Provider value={{ ...auth, authenticated: true }}>
             <MailExport />
           </AuthContext.Provider>
+          {auth.keyring ? <ContactsExport scope={auth.keyring} ready={ready} /> : null}
           <button type="button" className="button secondary" onClick={() => void signOut()}>Sign out</button>
         </div>
       </div>

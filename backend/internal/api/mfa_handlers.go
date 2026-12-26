@@ -203,7 +203,8 @@ func (s *Server) handleMFAConfirm(w http.ResponseWriter, r *http.Request) {
 	// u.TOTPSecretEnc is the secret the code above was validated against. Passing
 	// it back makes the commit conditional on nothing having re-staged the
 	// enrolment in the meantime — see EnableTOTP.
-	if _, err := s.users.EnableTOTP(u.ID, u.TOTPSecretEnc, time.Now().UTC().Format(time.RFC3339), hashes); err != nil {
+	enabled, err := s.users.EnableTOTP(u.ID, u.TOTPSecretEnc, time.Now().UTC().Format(time.RFC3339), hashes)
+	if err != nil {
 		if errors.Is(err, users.ErrTOTPEnrollmentRestarted) {
 			http.Error(w, "two-factor enrolment was restarted; start setup again", http.StatusConflict)
 			return
@@ -211,6 +212,9 @@ func (s *Server) handleMFAConfirm(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to enable two-factor auth", http.StatusInternalServerError)
 		return
 	}
+	before := enabled
+	before.TOTPEnabled = false
+	s.carryStepUp(r, before, enabled) // this request proved the password and a code
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "recoveryCodes": codes})
 }
 

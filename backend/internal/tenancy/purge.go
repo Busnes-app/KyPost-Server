@@ -153,6 +153,15 @@ func Purged(ctx context.Context, db *sql.DB, org, subject string) (bool, error) 
 	return n > 0, err
 }
 
+// PurgeStep reads the last finished step of a live purge: 0 while no pass got past the first.
+func PurgeStep(ctx context.Context, db *sql.DB, scope PurgeScope) (step int, err error) {
+	err = db.QueryRowContext(ctx, `SELECT step FROM org_purges WHERE org_id = ? AND subject = ? AND done_at IS NULL`, scope.Org, scope.Subject).Scan(&step)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrNoLivePurge
+	}
+	return step, err
+}
+
 // MarkPurgeStep records the last finished step; a resumed purge still runs every step.
 func MarkPurgeStep(ctx context.Context, db *sql.DB, scope PurgeScope, step int) error {
 	_, err := db.ExecContext(ctx, `UPDATE org_purges SET step = ? WHERE org_id = ? AND subject = ? AND done_at IS NULL`, step, scope.Org, scope.Subject)
@@ -185,9 +194,11 @@ func FinishPurge(ctx context.Context, db *sql.DB, scope PurgeScope, now, storage
 	return tx.Commit()
 }
 
-// DeletedOrgs lists the cached orgs whose status is deleted.
-func DeletedOrgs(ctx context.Context, db *sql.DB) ([]string, error) {
-	return queryColumn(ctx, db, `SELECT id FROM orgs WHERE status = ? ORDER BY id`, suitedir.OrgDeleted)
+// DeletedOrgsToPurge lists the cached deleted orgs without a purge row of their own, live
+// or done. A purge row of one member does not count, and ForgetRestored deletes the done
+// rows, so a restored install purges every deleted org again.
+func DeletedOrgsToPurge(ctx context.Context, db *sql.DB) ([]string, error) {
+	return queryColumn(ctx, db, `SELECT id FROM orgs WHERE status = ? AND NOT EXISTS (SELECT 1 FROM org_purges p WHERE p.org_id = orgs.id AND p.subject = '') ORDER BY id`, suitedir.OrgDeleted)
 }
 
 // OrgSubjects lists org's recorded subjects; a non-empty subject limits it to that one.
@@ -208,13 +219,16 @@ func OrgSubjects(ctx context.Context, db *sql.DB, org, subject string) ([]Subjec
 	return out, rows.Err()
 }
 
-// RemoveUserOrgs deletes the accounts' user_orgs rows (purge step 5).
+// RemoveUserOrgs deletes the accounts' user_orgs and key_lookups rows (purge step 5).
 func RemoveUserOrgs(ctx context.Context, db *sql.DB, ids []string) error {
 	for _, id := range ids {
 		if err := purgeReportGrants(ctx, db, "", id); err != nil {
 			return err
 		}
 		if _, err := db.ExecContext(ctx, `DELETE FROM shared_junk_moves WHERE actor=? OR owner_id=?`, id, id); err != nil {
+			return err
+		}
+		if _, err := db.ExecContext(ctx, `DELETE FROM key_lookups WHERE user_id = ?`, id); err != nil {
 			return err
 		}
 		if _, err := db.ExecContext(ctx, `DELETE FROM user_orgs WHERE user_id = ?`, id); err != nil {
@@ -224,12 +238,12 @@ func RemoveUserOrgs(ctx context.Context, db *sql.DB, ids []string) error {
 	return nil
 }
 
-// UserOrgRows counts the accounts' user_orgs rows (the final check).
+// UserOrgRows counts the rows RemoveUserOrgs deletes and the memberships (the final check).
 func UserOrgRows(ctx context.Context, db *sql.DB, ids []string) (int, error) {
 	total := 0
 	for _, id := range ids {
 		var n int
-		if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM shared_junk_moves WHERE actor=? OR owner_id=?)+(SELECT count(*) FROM mailbox_report_grants WHERE actor=?)+(SELECT count(*) FROM user_orgs WHERE user_id = ?)`, id, id, id, id).Scan(&n); err != nil {
+		if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM shared_junk_moves WHERE actor=? OR owner_id=?)+(SELECT count(*) FROM mailbox_report_grants WHERE actor=?)+(SELECT count(*) FROM mailbox_members WHERE members LIKE ?)+(SELECT count(*) FROM key_lookups WHERE user_id = ?)+(SELECT count(*) FROM user_orgs WHERE user_id = ?)`, id, id, id, `%"`+id+`"%`, id, id).Scan(&n); err != nil {
 			return 0, err
 		}
 		total += n
@@ -400,6 +414,28 @@ func Tombstoned(ctx context.Context, db *sql.DB, hash string) (bool, error) {
 	return n > 0, err
 }
 
+// Tombstones returns every tombstone, for a purge that checks many addresses. A million
+// take about 150 MB; a cell has as many as addresses it ever deleted.
+func Tombstones(ctx context.Context, db *sql.DB) (map[string]struct{}, error) {
+	rows, err := db.QueryContext(ctx, `SELECT hmac FROM address_tombstones`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]struct{}{}
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			return nil, err
+		}
+		out[hash] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err // never a part of them
+	}
+	return out, nil
+}
+
 // RecordRestoreRead records that, during the restore hold epoch, a poll of every org from
 // revision 0 and a read of every erased subject both succeeded (K "Delete everything").
 func RecordRestoreRead(ctx context.Context, db *sql.DB, epoch string, now time.Time) error {
@@ -462,18 +498,20 @@ var PurgeCoverage = map[string]string{
 	"ingress.org_block_requests": "ingress", "ingress.org_block_audit": "ingress",
 	"ingress.forward_destinations": "ingress", "ingress.forward_settings": "ingress", "ingress.forward_confirmation_admissions": "ingress",
 	"ingress.forward_audit": "ingress", "ingress.forward_jobs": "ingress", "ingress.forward_attempts": "ingress", "ingress.forward_arrivals": "ingress", "ingress.forward_receipts": "ingress", "ingress.forward_redirect_arrivals": "ingress", "ingress.forward_redirect_grants": "ingress",
+	"ingress.calendar_keys": "ingress", "ingress.calendar_parts": "ingress", "ingress.calendar_invitations": "ingress", "ingress.calendar_missed": "ingress",
 	"state.agent_tokens": "root-state", "state.scheduled_sends": "root-state", "state.send_ledger": "root-state",
 	"state.sessions": "root-state", "state.session_revocations": "root-state", "state.auth_challenges": "root-state",
 	"state.import_jobs": "root-state", "state.ses_messages": "root-state", "state.ses_events": "root-state",
 	"state.ses_suppressions": "root-state", "state.ses_pauses": "root-state", "state.direct_deliveries": "root-state", "state.ses_message_aliases": "root-state",
-	"state.calendar_sealed_sends": "root-state", "state.revoked_native_devices": "root-state",
-	"state.processed": "directories", "state.decisions": "directories", "state.notifications": "directories",
+	"state.calendar_sealed_sends": "root-state", "state.calendar_open_invites": "root-state", "state.calendar_invite_counts": "root-state",
+	"state.revoked_native_devices": "root-state",
+	"state.processed":              "directories", "state.decisions": "directories", "state.notifications": "directories",
 	"state.native_devices": "directories", "state.pull_notifications": "directories", "state.deferrals": "directories",
 	"state.sorter_predictions": "directories", "state.sorter_corrections": "directories", "state.snoozes": "directories",
 	"state.ooo_messages": "directories", "state.ooo_senders": "directories",
 	"mailbox.identity": "directories", "mailbox.namespace": "directories", "mailbox.reference_generation": "directories",
 	"mailbox.folders": "directories", "mailbox.labels": "directories", "mailbox.messages": "directories",
-	"mailbox.shared_reads":          "directories",
+	"mailbox.shared_reads":          "shared_reads",
 	"mailbox.incoming_replacements": "directories", "mailbox.imported": "directories", "mailbox.import_verdicts": "directories", "mailbox.receipts": "directories",
 	"mailbox.usage": "directories", "mailbox.changes": "directories", "mailbox.outbox": "directories",
 	"mailbox.outbox_deliveries": "directories", "mailbox.outbox_independent": "directories", "mailbox.outbox_feedback": "directories",
@@ -483,13 +521,13 @@ var PurgeCoverage = map[string]string{
 	"native-authority.directory": "ledger", "native-authority.directory_primary_emails": "ledger",
 	"native-authority.accounts": "ledger", "native-authority.mailboxes": "ledger", "native-authority.addresses": "ledger",
 	"native-authority.address_history": "ledger", "native-authority.routes_pending": "ledger",
-	"tenancy.user_orgs": "user_orgs", "tenancy.subject_orgs": "kept",
+	"tenancy.user_orgs": "user_orgs", "tenancy.key_lookups": "user_orgs", "tenancy.subject_orgs": "kept",
 	"users.json": "users.json", "quota-": "directories", "tuning.md": "directories",
 	"carddav-auth.json": "directories", "carddav-client.json": "directories", "contacts.json": "directories",
 	"groups.json": "directories", "rules.json": "directories", "send_as_aliases.json": "directories",
 	"pgp-discovery.json": "directories", "pgp-discovery-suppressions.json": "directories",
 	"kycalendar-invitations.json": "directories", "kycalendar-flags.json": "directories", "kycalendar-deferred.json": "directories",
-	"incoming-encryption.json": "directories", "sealed-backlog-*.json": "directories", "mailcache.json": "directories", "native-mailbox.json": "directories",
+	"incoming-encryption.json": "directories", "sealed-backlog-*.json": "directories", "stored-copies-*.json": "directories", "mailcache.json": "directories", "native-mailbox.json": "directories",
 	"outbox-idle": "directories", "mailbox.db": "directories", "pickup": "pickup",
 	// An upload lives only while its job runs; the purge cancels the job, whose own exit
 	// removes the file, and deletes the import_jobs row.
@@ -520,7 +558,8 @@ func addPurgeMembers(ctx context.Context, tx *sql.Tx, scope PurgeScope, snap Pur
 }
 
 // ExtendPurge durably adds late members before repeating their purge steps.
-// It refuses a completed scope, so a lost fence cannot silently amend history.
+// It refuses a completed scope, so a lost fence cannot silently amend history. The recorded
+// step stays, so PurgeStep is 0 only while no pass got past the first.
 func ExtendPurge(ctx context.Context, db *sql.DB, scope PurgeScope, snap PurgeSnapshot) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -535,9 +574,6 @@ func ExtendPurge(ctx context.Context, db *sql.DB, scope PurgeScope, snap PurgeSn
 		return ErrNoLivePurge
 	}
 	if err = addPurgeMembers(ctx, tx, scope, snap); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE org_purges SET step=0 WHERE org_id=? AND subject=?`, scope.Org, scope.Subject); err != nil {
 		return err
 	}
 	return tx.Commit()

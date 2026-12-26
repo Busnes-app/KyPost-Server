@@ -27,4 +27,7 @@ func FixedDDLForTest() (ddl map[string]string, known map[string][]string) {
 	return ddl, known
 }
 
+// CatalogDDLForTest is what provisioning runs before any store's DDL.
+const CatalogDDLForTest = catalogDDL
+
 var DDLDigestForTest = ddlDigest

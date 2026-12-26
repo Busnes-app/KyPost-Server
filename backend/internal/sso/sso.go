@@ -527,7 +527,8 @@ const (
 	// The organisation is no longer active: suspended, deletion scheduled, or the app turned
 	// off for all of it.
 	LogoutOrgNotActive = "org_not_active"
-	// Every sign-in ended, as after KyIdentity was restored from a backup.
+	// Only the sign-in ended: KyIdentity was restored from a backup, or the person's two-step
+	// sign-in was reset.
 	LogoutSignInAgain = "sign_in_again"
 )
 

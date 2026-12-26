@@ -67,11 +67,16 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 	if hosted == nil && !local && p.globalStore != nil && p.globalStore.IncomingEncryptionOff() {
 		return mailbox.Verdict{}, false, nil
 	}
-	u, err := p.users.GetBySSOSubIssuer(owner.Issuer, owner.Subject)
+	u, err := mailboxOwner(ctx, p.users, p.lifecycleStore(), owner)
 	if err != nil {
 		return mailbox.Verdict{}, false, err
 	}
 	if hosted == nil && !local && usableIncomingKey(u) != nil {
+		return mailbox.Verdict{}, false, nil
+	}
+	// Mail a paused person's mailbox keeps readable is the poller's to sort once they are
+	// back. What is sealed now can't be read then, so it is sorted here as always.
+	if u.Paused && usableIncomingKey(u) != nil {
 		return mailbox.Verdict{}, false, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -114,7 +119,7 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 			return mailbox.Verdict{}, false, nil
 		}
 	}
-	evalInput := rules.EvalInput{MessageID: msg.ID, From: msg.Sender, To: msg.SentTo, CC: msg.CC, BCC: msg.BCC, Subject: msg.Subject, Body: msg.Body, Folder: "INBOX", Headers: header}
+	evalInput := rules.EvalInput{MessageID: msg.ID, From: msg.Sender, To: msg.SentTo, CC: msg.CC, BCC: msg.BCC, Subject: msg.Subject, Body: msg.Body, Folder: "INBOX", Headers: header, Encrypted: encrypted}
 	uc, rulesComplete, err := p.importSortContext(ctx, u.ID, forward || hosted != nil || local, local, evalInput)
 	if err != nil {
 		if errors.Is(err, errInlineRuleBudget) {

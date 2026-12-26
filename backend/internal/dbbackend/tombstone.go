@@ -66,7 +66,8 @@ func TombstoneDir(ctx context.Context, path string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, `SELECT schema FROM kypost_catalog.stores WHERE left(path,length(?))=? AND kind<>? ORDER BY path`, prefix, prefix, purgedKind)
+	// The rows first and in path order, then the schemas, as Stage and Unstage lock them.
+	rows, err := tx.QueryContext(ctx, `SELECT schema FROM kypost_catalog.stores WHERE left(path,length(?))=? AND kind<>? ORDER BY path FOR UPDATE`, prefix, prefix, purgedKind)
 	if err != nil {
 		return err
 	}
@@ -85,7 +86,7 @@ func TombstoneDir(ctx context.Context, path string) error {
 	}
 	rows.Close()
 	for _, schema := range schemas {
-		// Keep the existing writer key (search_path includes public for citext).
+		// Keep the existing writer key (pgdialect.LockKeys).
 		// A writer already holding it finishes before deletion; a stale waiter
 		// acquires it only after deletion and refuses the missing namespace.
 		writer, _ := pgdialect.LockKeys(schema + ",public")

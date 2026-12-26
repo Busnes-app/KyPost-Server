@@ -124,6 +124,9 @@ var (
 	sealedMessageID = regexp.MustCompile(`^[A-Za-z0-9_-]{22,64}$`)
 )
 
+// ValidMessageID reports whether id has the form of a browser's message ID.
+func ValidMessageID(id string) bool { return sealedMessageID.MatchString(id) }
+
 // Valid checks the field rules, not the time.
 func (m SealedMail) Valid() bool {
 	return sealedToken.MatchString(m.SenderAccount) && m.routeOK()
@@ -132,11 +135,12 @@ func (m SealedMail) Valid() bool {
 // routeOK is Valid without the sender account, which booking mail doesn't carry.
 func (m SealedMail) routeOK() bool {
 	return sealedToken.MatchString(m.Cell) && sealedToken.MatchString(m.OrgID) &&
-		bareLower(m.From) && bareLower(m.Recipient) && (m.Method == "REQUEST" || m.Method == "CANCEL" || m.Method == "REPLY") &&
+		BareLower(m.From) && BareLower(m.Recipient) && (m.Method == "REQUEST" || m.Method == "CANCEL" || m.Method == "REPLY") &&
 		sealedMessageID.MatchString(m.MessageID) && m.KeyVersion > 0 && m.Expires > 0
 }
 
-func bareLower(a string) bool {
+// BareLower reports whether a is one bare address in small letters.
+func BareLower(a string) bool {
 	return a != "" && len(a) <= 320 && a == strings.ToLower(a) && strings.Count(a, "@") == 1 &&
 		!strings.ContainsFunc(a, func(r rune) bool { return r <= ' ' || r == 0x7f || strings.ContainsRune(`<>()[],;:"\`, r) })
 }
@@ -151,6 +155,70 @@ func (m SealedMail) AAD() []byte {
 		b = append(b, f...)
 	}
 	return b
+}
+
+// Version 2 (docs/calendar-sealed-send-v2.md section 2): one message to one guest outside Krotri.
+
+// The event types of version 2's questions (sections 6 and 7).
+const (
+	EventRecipients = "kycalendar.recipients"
+	EventStates     = "kycalendar.itip.states"
+)
+
+// SealedInfoV2 is the HPKE info of a version 2 payload.
+const SealedInfoV2 = "kycalendar/e2ee/v3/kypost-mail"
+
+// MaxSealed bounds a version 2 payload before base64.
+const MaxSealed = 45056
+
+// Who the organizer's browser took the guest for (section 3a).
+const (
+	ClassOutside = "outside"
+	ClassKrotri  = "krotri"
+)
+
+// SealedMailV2 is a version 2 request's bound fields.
+type SealedMailV2 struct {
+	SealedMail
+	Version int    `json:"version"`
+	Class   string `json:"class"`
+}
+
+// Valid checks the field rules, not the time.
+func (m SealedMailV2) Valid() bool {
+	return m.Version == 2 && (m.Class == ClassOutside || m.Class == ClassKrotri) && m.SealedMail.Valid()
+}
+
+// AAD binds every field but the payload.
+func (m SealedMailV2) AAD() []byte {
+	return bind("2", m.Cell, m.OrgID, m.SenderAccount, m.From, m.Recipient, m.Class, m.Method, m.MessageID,
+		strconv.FormatUint(m.KeyVersion, 10), strconv.FormatInt(m.Expires, 10))
+}
+
+// recordChanged is a guest outside's record in a message that isn't their first about the event.
+const recordChanged = "changed"
+
+// OpenV2 opens sealed as Open does and returns the calendar object, and whether the guest was
+// invited to the event before, which the payload's second field, the record, says for a guest
+// outside. For guests in other Krotri organisations, who aren't built, it will hold something else.
+func (k *SealedKeys) OpenV2(m SealedMailV2, sealed []byte, now time.Time) (ics []byte, changed bool, err error) {
+	key, ok := k.key(m.SealedMail, now)
+	if !ok || len(sealed) > MaxSealed {
+		return nil, false, ErrSealed
+	}
+	plain, err := xwing.Open(key.priv, []byte(SealedInfoV2), m.AAD(), sealed)
+	if err != nil {
+		return nil, false, ErrSealed
+	}
+	f, ok := unbind(plain, 2)
+	if !ok {
+		return nil, false, ErrSealed
+	}
+	changed = f[1] == recordChanged && m.Method == "REQUEST"
+	if m.Class == ClassOutside && f[1] != "" && !changed {
+		return nil, false, ErrSealed
+	}
+	return []byte(f[0]), changed, nil
 }
 
 // ErrSealed is a payload that doesn't open: an unknown or retired key, or changed fields. It
@@ -179,3 +247,7 @@ func (k *SealedKeys) key(m SealedMail, now time.Time) (sealedKey, bool) {
 	key, ok := k.cells[m.Cell][m.KeyVersion]
 	return key, ok && !now.After(key.notAfter.Add(sealedKeyGrace))
 }
+
+// RepeatingInviteKept is how long the invitation to a repeating event stays open after the last
+// message about it, in either direction (contract 3c).
+const RepeatingInviteKept = 90 * 24 * time.Hour

@@ -1,4 +1,4 @@
-import type { MessageProtection, MimeAttachment } from "../../lib/mimeContent";
+import type { MessageProtection, MimeAttachment, ProtectedHeaders } from "../../lib/mimeContent";
 import type { DraftComposePayload, InboxFolder } from "../../app/types";
 
 // Shared shapes for the read view: the message record the inbox API returns,
@@ -23,6 +23,8 @@ export type InboxEmail = {
   bodyMode?: "html" | "plain";
   label?: string;
   keywords?: string[];
+  /** On the server's own notice that a message wasn't sent: that message's id in Drafts. */
+  returnedDraft?: string;
   status: string;
   detail?: string;
   atUtc: string;
@@ -51,6 +53,7 @@ export type InboxEmail = {
 export type DecryptedView = {
   receipt?: string;
   protection?: MessageProtection;
+  protectedHeaders?: ProtectedHeaders;
   body: string;
   /**
    * Which MIME part `body` came from, read by pgpClient off the decrypted
@@ -64,6 +67,8 @@ export type DecryptedView = {
   verified: boolean;
   signerFingerprint: string;
   error: string;
+  /** Encrypted to none of this account's keys, in a mailbox that is not theirs alone. No error. */
+  noAccess?: boolean;
   /**
    * True when `body` was parsed out of bytes this browser cryptographically
    * checked — the decrypted plaintext, or the verified signed part.

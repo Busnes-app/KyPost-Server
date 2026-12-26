@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 )
 
@@ -39,6 +40,10 @@ type AgentToken struct {
 	// CredentialGeneration is the account's users.User.CredentialGeneration
 	// when the token was created; a token from another generation is refused.
 	CredentialGeneration uint64
+	// PairingID is the account's subscriber ID when the token was created or last renewed. What
+	// ends the account's tokens rotates that ID, so a token it could not delete is refused all
+	// the same. "" is a token from before this was recorded.
+	PairingID string
 }
 
 // LastActive is when t was last used, or created if never used.
@@ -49,11 +54,11 @@ func (t AgentToken) LastActive() int64 {
 	return t.CreatedAt
 }
 
-const agentTokenColumns = `id,user_id,label,hash,scope,created_at,last_used_at,expires_at,credential_generation`
+const agentTokenColumns = `id,user_id,label,hash,scope,created_at,last_used_at,expires_at,credential_generation,pairing_id`
 
 func scanAgentToken(row interface{ Scan(...any) error }) (AgentToken, error) {
 	var t AgentToken
-	err := row.Scan(&t.ID, &t.UserID, &t.Label, &t.Hash, &t.Scope, &t.CreatedAt, &t.LastUsedAt, &t.ExpiresAt, &t.CredentialGeneration)
+	err := row.Scan(&t.ID, &t.UserID, &t.Label, &t.Hash, &t.Scope, &t.CreatedAt, &t.LastUsedAt, &t.ExpiresAt, &t.CredentialGeneration, &t.PairingID)
 	return t, err
 }
 
@@ -64,8 +69,8 @@ func (s *Store) CreateAgentToken(ctx context.Context, t AgentToken, max int) err
 		return errors.New("unknown agent token scope")
 	}
 	res, err := s.db.ExecContext(ctx, `INSERT INTO agent_tokens(`+agentTokenColumns+`)
-		SELECT ?,?,?,?,?,?,0,?,? WHERE (SELECT count(*) FROM agent_tokens WHERE user_id=?) < ?`,
-		t.ID, t.UserID, t.Label, t.Hash, t.Scope, t.CreatedAt, t.ExpiresAt, t.CredentialGeneration, t.UserID, max)
+		SELECT ?,?,?,?,?,?,0,?,?,? WHERE (SELECT count(*) FROM agent_tokens WHERE user_id=?) < ?`,
+		t.ID, t.UserID, t.Label, t.Hash, t.Scope, t.CreatedAt, t.ExpiresAt, t.CredentialGeneration, t.PairingID, t.UserID, max)
 	if err != nil {
 		return err
 	}
@@ -118,10 +123,10 @@ func (s *Store) DeleteStaleAgentTokens(ctx context.Context, userID string, gener
 }
 
 // RenewAgentToken rotates userID's token id to a fresh secret hash and lifetime.
-func (s *Store) RenewAgentToken(ctx context.Context, userID, id, hash string, createdAt, expiresAt int64, generation uint64) error {
+func (s *Store) RenewAgentToken(ctx context.Context, userID, id, hash string, createdAt, expiresAt int64, generation uint64, pairingID string) error {
 	return s.oneAgentToken(s.db.ExecContext(ctx,
-		`UPDATE agent_tokens SET hash=?, created_at=?, last_used_at=0, expires_at=?, credential_generation=? WHERE id=? AND user_id=?`,
-		hash, createdAt, expiresAt, generation, id, userID))
+		`UPDATE agent_tokens SET hash=?, created_at=?, last_used_at=0, expires_at=?, credential_generation=?, pairing_id=? WHERE id=? AND user_id=?`,
+		hash, createdAt, expiresAt, generation, pairingID, id, userID))
 }
 
 // BackfillAgentTokenExpiry populates expires_at on legacy rows (expires_at = 0):
@@ -155,9 +160,13 @@ func (s *Store) oneAgentToken(res sql.Result, err error) error {
 	return ErrAgentTokenNotFound
 }
 
-// DeleteUserAgentTokens revokes every token userID holds.
-func (s *Store) DeleteUserAgentTokens(ctx context.Context, userID string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM agent_tokens WHERE user_id=?`, userID)
+// DeleteUserAgentTokens revokes every token the users hold.
+func (s *Store) DeleteUserAgentTokens(ctx context.Context, userIDs ...string) error {
+	ids, err := json.Marshal(userIDs)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `DELETE FROM agent_tokens WHERE user_id IN (SELECT value FROM `+eachID()+`)`, string(ids))
 	return err
 }
 

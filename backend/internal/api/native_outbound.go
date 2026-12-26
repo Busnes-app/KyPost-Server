@@ -19,11 +19,19 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
+// SetLocalReplies takes who answers hosted mail to people who are away. Startup-only.
+func (s *Server) SetLocalReplies(take func(sso.LocalArrival)) { s.localReplies = take }
+
 func (s *Server) nativeOutbound() sso.NativeOutbound {
 	out := sso.NativeOutbound{ConfigDir: s.configDir, StateRoot: s.stateDir, SecretDir: config.SecretDir(), Accounts: s.users, Domains: s.nativeDomains, Settings: s.ssoStore, Logger: s.logger, Orgs: s.orgGate(), SendLedger: s.globalStore, Install: s.installSendQuota(), Safety: s.globalStore, CellSigner: s.feedbackSigner}
 	if s.multiTenant() {
 		a := s.sendAdmitter()
 		out.Admission = a.Admit
+		out.CheckEncryption = func(ctx context.Context, job mailbox.OutboundJob) error {
+			return s.requireMemberEncryption(ctx, AuthContext{}, outboxPath, job.Deliveries)
+		}
+		out.Sealed = s.DeliverySealed
+		out.Arrived = s.localReplies
 	}
 	if s.globalStore != nil {
 		out.Feedback = s.globalStore
@@ -34,8 +42,38 @@ func (s *Server) nativeOutbound() sso.NativeOutbound {
 	return out
 }
 
-// The existing OK response still means confirmed primary SMTP acceptance. A
-// durable queue entry alone cannot tell older clients that mail was sent.
+// What the sender reads about mail that isn't delivered yet. Mail that is stored and tried
+// again by itself is a success (ok and queued), so that the composer clears it and nobody
+// sends it twice. An error is for mail that won't be, or where nobody can tell.
+const (
+	queuedAllText   = "it can't be delivered right now. Mail keeps it and tries again by itself, so don't send it again."
+	queuedSomeText  = "some recipients can't get it right now. Mail keeps it for them and tries again by itself, so don't send it again."
+	unsureText      = "Mail can't tell whether this message went out. Look in Sent or ask the recipient before you send it again."
+	unsureSomeText  = "Some recipients may not have got it. Ask them before you send it again."
+	refusedSomeText = "Some recipients' mail servers refused this message. A notice in the Inbox will name them. Send it again only to those."
+	refusedMailText = "the receiving server refused this message. It wasn't delivered and isn't tried again."
+	notStoredText   = "Mail can't send right now. Nothing was sent, so try again later."
+)
+
+// openDeliveries counts what isn't accepted of a stored job: tried again by itself, refused for
+// good, or neither. errs holds what this request's own attempts got.
+func openDeliveries(statuses []mailbox.OutboundStatus, errs []error) (waiting, refused, unsure int) {
+	for i, status := range statuses {
+		switch {
+		case status.State == "accepted":
+		case i < len(errs) && sso.WillRetry(status, errs[i]):
+			waiting++
+		case status.State == "failed":
+			refused++
+		default:
+			unsure++
+		}
+	}
+	return waiting, refused, unsure
+}
+
+// OK means confirmed primary SMTP acceptance, or with queued that the message is stored and
+// goes out by itself.
 func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac AuthContext, u users.User, from string, deliveries []mailbox.OutboundDelivery, sent []byte, enrollment bool, generation *uint64, expiresAt int64, warning string) {
 	job, ok := outboundJob(w, ac, u, from, deliveries, sent, enrollment, generation, expiresAt)
 	if !ok {
@@ -55,6 +93,9 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 		writeSafetyRefusal(w, sendErr)
 		return
 	}
+	if refuseMemberEncryption(w, sendErr, !enrollment) {
+		return
+	}
 	if errors.Is(sendErr, outboundscan.ErrPending) {
 		// Durably queued: a success, so the composer clears it and never sends it twice.
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "queued": true, "outboxId": id,
@@ -66,7 +107,7 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 		return
 	}
 	if first.Independent {
-		s.finishNativeDirectSend(w, r, sendCtx, sender, mailboxID, id, first, len(sent) > 0, warning)
+		s.finishNativeDirectSend(w, r, sendCtx, sender, mailboxID, id, first, sendErr, len(sent) > 0, warning)
 		return
 	}
 	if !first.Accepted {
@@ -95,7 +136,21 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 		if s.logger != nil && sendErr != nil {
 			s.logger.Error("native outbound submission not confirmed", "correlation_id", id, "reason", nativeSendErrorReason(sendErr))
 		}
-		message := "native submission was not confirmed; inspect this outbox job before resubmitting to avoid duplicates"
+		message := unsureText
+		if first.NotStored {
+			message = notStoredText
+		}
+		if statuses, _, err := sender.Status(r.Context(), mailboxID, id); err == nil && len(statuses) > 0 {
+			// The others wait for the primary one, and end with it.
+			waiting, refused, _ := openDeliveries(statuses[:1], []error{sendErr})
+			if waiting > 0 {
+				writeJSON(w, http.StatusOK, withCalendarReplyAck(r, map[string]any{"ok": true, "queued": true, "outboxId": id, "warning": joinWarnings(warning, queuedAllText)}))
+				return
+			}
+			if refused > 0 {
+				message = refusedMailText
+			}
+		}
 		if errors.Is(sendErr, sso.ErrNativeOutboundStale) || errors.Is(sendErr, sso.ErrNativeProvisioning) {
 			message = "native sender authority changed; reload account and domain setup before sending"
 		}
@@ -105,17 +160,21 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 	if sendErr != nil {
 		warning = joinWarnings(warning, "relay accepted the primary message but completion failed; do not resubmit it")
 	}
-	unconfirmed := 0
+	unconfirmed := false
 	queued := false
+	missed := 0
+	errs := make([]error, first.Deliveries)
 	for sequence := 1; sequence < first.Deliveries; sequence++ {
 		result, err := sender.Submit(sendCtx, mailboxID, id, sequence)
 		queued = queued || result.Queued
-		if !result.Accepted || err != nil {
-			unconfirmed++
-		}
+		errs[sequence] = err
+		unconfirmed = unconfirmed || !result.Accepted || err != nil
 	}
-	if unconfirmed > 0 {
-		warning = joinWarnings(warning, "some follow-on deliveries are pending or unconfirmed; inspect the outbox before resubmitting")
+	if unconfirmed {
+		statuses, _, err := sender.Status(r.Context(), mailboxID, id)
+		waiting, refused, unsure := openDeliveries(statuses, errs)
+		missed = refused
+		warning = joinWarnings(warning, openText(waiting, refused, unsure, err))
 	}
 	if !first.SentSaved && len(sent) > 0 {
 		finish, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
@@ -125,6 +184,9 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 	if !first.SentSaved && len(sent) > 0 {
 		warning = joinWarnings(warning, "email accepted but Sent filing remains pending; sending it again will not repair Sent")
 	}
+	if missed > 0 {
+		s.tellRefused(r, sender, mailboxID, id)
+	}
 	response := map[string]any{"ok": true, "sentSaved": first.SentSaved, "warning": warning, "outboxId": id}
 	if queued {
 		response["queued"] = true
@@ -133,33 +195,60 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 	writeJSON(w, http.StatusOK, withCalendarReplyAck(r, response))
 }
 
+// openText names what became of the recipients who don't have the message.
+func openText(waiting, refused, unsure int, statusErr error) string {
+	text := ""
+	if waiting > 0 {
+		text = queuedSomeText
+	}
+	if unsure > 0 || statusErr != nil {
+		text = joinWarnings(text, unsureSomeText)
+	} else if refused > 0 {
+		text = joinWarnings(text, refusedSomeText)
+	}
+	return text
+}
+
+// tellRefused names in the Inbox who was refused, now rather than at the next hourly pass, which
+// does it if this fails or a recipient still waits. The answer to the request names nobody, so
+// that nobody is told twice, or not at all because the window is closed.
+func (s *Server) tellRefused(r *http.Request, sender sso.NativeOutbound, mailboxID, id string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+	defer cancel()
+	if err := sender.Finish(ctx, mailboxID); err != nil && s.logger != nil {
+		s.logger.Warn("the notice about refused recipients waits for the hourly pass", "correlation_id", id, "error", "mailbox storage unavailable")
+	}
+}
+
 // Each direct recipient is attempted independently; an earlier refusal must
 // never suppress unrelated recipients or authorize retry of an accepted one.
-func (s *Server) finishNativeDirectSend(w http.ResponseWriter, r *http.Request, sendCtx context.Context, sender sso.NativeOutbound, mailboxID, id string, first sso.NativeOutboundResult, hasSent bool, warning string) {
+func (s *Server) finishNativeDirectSend(w http.ResponseWriter, r *http.Request, sendCtx context.Context, sender sso.NativeOutbound, mailboxID, id string, first sso.NativeOutboundResult, sendErr error, hasSent bool, warning string) {
 	accepted := make([]bool, first.Deliveries)
 	accepted[0] = first.Accepted
+	errs := make([]error, first.Deliveries)
+	errs[0] = sendErr
 	saved := first.SentSaved
 	queued := false
 	for sequence := 1; sequence < first.Deliveries; sequence++ {
 		if sendCtx.Err() != nil {
 			break
 		}
-		result, _ := sender.Submit(sendCtx, mailboxID, id, sequence)
+		result, err := sender.Submit(sendCtx, mailboxID, id, sequence)
+		errs[sequence] = err
 		accepted[sequence] = result.Accepted
 		queued = queued || result.Queued
 		saved = saved || result.SentSaved
 	}
 	// A background worker may have won a follow-on claim. Its durable receipt
 	// still counts even when this caller could not acquire that same claim.
-	if statuses, filed, err := sender.Status(r.Context(), mailboxID, id); err == nil {
+	statuses, filed, statusErr := sender.Status(r.Context(), mailboxID, id)
+	if statusErr == nil {
 		saved = saved || filed
 		for _, status := range statuses {
 			if status.State == "accepted" && status.Sequence < len(accepted) {
 				accepted[status.Sequence] = true
 			}
 		}
-	} else {
-		warning = joinWarnings(warning, "outbox status unavailable; retain the outbox ID and inspect it before resubmitting")
 	}
 	confirmed := 0
 	for _, yes := range accepted {
@@ -174,12 +263,27 @@ func (s *Server) finishNativeDirectSend(w http.ResponseWriter, r *http.Request, 
 	}
 	status := http.StatusOK
 	response := map[string]any{"ok": accepted[0], "outboxId": id, "sentSaved": saved, "deliveryMode": "per-recipient", "deliveriesConfirmed": confirmed, "deliveriesTotal": first.Deliveries}
-	if confirmed != first.Deliveries {
-		warning = joinWarnings(warning, "some recipients are failed, pending or uncertain; inspect each outbox delivery before resubmitting to avoid duplicates")
+	waiting, refused, unsure := openDeliveries(statuses, errs)
+	switch {
+	case confirmed == first.Deliveries, refused == first.Deliveries:
+	case waiting == first.Deliveries:
+		warning = joinWarnings(warning, queuedAllText)
+	default:
+		warning = joinWarnings(warning, openText(waiting, refused, unsure, statusErr))
 	}
-	if !accepted[0] {
+	if waiting > 0 {
+		response["ok"], response["queued"] = true, true
+	} else if !accepted[0] {
 		status = http.StatusServiceUnavailable
-		response["error"] = "primary recipient submission was not confirmed; other recipients may already have accepted; inspect the outbox before resubmitting"
+		response["error"] = unsureText
+		if refused == first.Deliveries {
+			response["error"] = refusedMailText
+		} else if refused > 0 && unsure == 0 && statusErr == nil {
+			response["error"] = refusedSomeText
+		}
+	}
+	if refused > 0 && confirmed > 0 {
+		s.tellRefused(r, sender, mailboxID, id)
 	}
 	if confirmed > 0 && !saved && hasSent {
 		warning = joinWarnings(warning, "Sent filing remains pending; do not resend to repair Sent")
@@ -207,7 +311,7 @@ func outboundJob(w http.ResponseWriter, ac AuthContext, u users.User, from strin
 		}
 		deliveries[i].Raw = raw
 	}
-	job := mailbox.OutboundJob{From: from, Deliveries: deliveries, Sent: sent, DeviceID: ac.DeviceID, DeviceWitness: ac.DeviceWitness, NativeSendEpoch: ac.NativeSendEpoch, PGPRevision: u.PGPRevision, RequiresEnrollment: enrollment, ExpiresAt: expiresAt}
+	job := mailbox.OutboundJob{From: from, Deliveries: deliveries, Sent: sent, DeviceID: ac.DeviceID, DeviceWitness: ac.DeviceWitness, NativeSendEpoch: ac.NativeSendEpoch, PGPRevision: u.PGPRevision, Account: u.ID, RequiresEnrollment: enrollment, ExpiresAt: expiresAt}
 	if generation != nil {
 		job.MaterialGeneration = *generation
 	} else if u.PGPKeyring != nil && !enrollment {
@@ -235,6 +339,23 @@ func (s *Server) nativeFrom(a sso.NativeAssignment, requested string) (string, b
 		return requested, false, err
 	}
 	return requested, !settings.RefusesAddress(x.Address, tagged, time.Now()), nil
+}
+
+// maskedFrom reports whether from, which nativeFrom allowed for a, is a masked address.
+func (s *Server) maskedFrom(a sso.NativeAssignment, from string) (bool, error) {
+	if from == a.Address {
+		return false, nil
+	}
+	x, _, err := s.ssoLifecycle.NativeAddressFor(from)
+	if err != nil {
+		return false, err
+	}
+	settings, err := config.LoadUserSettings(s.userSettingsPath(a.UserID()))
+	if err != nil {
+		return false, err
+	}
+	_, masked := settings.Masked(x.Address)
+	return masked, nil
 }
 
 // refuseNativeFrom answers an unusable From; it reports whether it wrote.
@@ -276,8 +397,32 @@ func (s *Server) handleNativeOutboxStatus(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"outboxId": id, "deliveries": statuses, "sentSaved": sentSaved})
 }
 
+// outboundFiles is the file rule for u as clients get it, from snap if that has it: files may go
+// to localDomains only, and while allowed is false to nobody. Absent where there is no rule:
+// external IMAP/SMTP accounts, and servers without outbound checks.
+func (s *Server) outboundFiles(ctx context.Context, u users.User, snap *meSnapshot) (map[string]any, bool) {
+	if scan, err := config.OutboundScanning(); err != nil || !scan.Enabled || u.NativeMailboxSource == "" {
+		return nil, false
+	}
+	var local []string
+	var warmup bool
+	var err error
+	if snap != nil && snap.hasFilePolicy {
+		local, warmup, err = snap.localDomains, snap.outboundWarmup, snap.filePolicyErr
+	} else {
+		local, warmup, err = sso.FilePolicy(ctx, s.nativeDomains, s.orgGate(), u.OrgID)
+	}
+	if err != nil && !s.multiTenant() {
+		return nil, false
+	}
+	if err != nil { // without a rule the client would allow files
+		local, warmup = []string{}, true
+	}
+	return map[string]any{"localDomains": local, "allowed": !warmup}, true
+}
+
 // filesRefused applies the links-only file rule to recipients the server can see.
-func (s *Server) filesRefused(recipients []string) error {
+func (s *Server) filesRefused(ctx context.Context, org string, recipients []string) error {
 	c, err := config.OutboundScanning()
 	if err != nil {
 		return outboundscan.ErrPending
@@ -285,7 +430,7 @@ func (s *Server) filesRefused(recipients []string) error {
 	if !c.Enabled {
 		return nil
 	}
-	local, warmup, err := sso.FilePolicy(s.nativeDomains)
+	local, warmup, err := sso.FilePolicy(ctx, s.nativeDomains, s.orgGate(), org)
 	if err != nil {
 		return err
 	}

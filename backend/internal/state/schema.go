@@ -340,14 +340,16 @@ CREATE TABLE IF NOT EXISTS agent_tokens (
 	created_at   INTEGER NOT NULL,
 	last_used_at INTEGER NOT NULL DEFAULT 0,
 	expires_at   INTEGER NOT NULL DEFAULT 0,
-	credential_generation INTEGER NOT NULL DEFAULT 0
+	credential_generation INTEGER NOT NULL DEFAULT 0,
+	pairing_id   TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS agent_tokens_user ON agent_tokens(user_id);
 
 -- KyCalendar sealed sends (calendar_sealed.go): the client's random message ID, its user, the
 -- native outbox job that carries it (mailbox '' for an IMAP send, which keeps nothing) and
 -- the payload's expiry in Unix seconds. No content. Deduplicates until expires_at, then the
--- sweeper ends and compacts the job and deletes the row.
+-- sweeper ends and compacts the job and deletes the row. Version 2 has more columns
+-- (additiveColumns) and keeps the end for 30 days.
 CREATE TABLE IF NOT EXISTS calendar_sealed_sends (
 	message_id TEXT PRIMARY KEY,
 	user_id    TEXT NOT NULL,
@@ -356,6 +358,30 @@ CREATE TABLE IF NOT EXISTS calendar_sealed_sends (
 	expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS calendar_sealed_sends_expiry ON calendar_sealed_sends(expires_at);
+-- The limits of calendar mail to guests outside Krotri (calendar_limits.go): a guest's open
+-- invitations, and what was counted in the last 24 hours. event and address are keyed hashes.
+CREATE TABLE IF NOT EXISTS calendar_open_invites (
+	event   TEXT PRIMARY KEY,
+	user_id TEXT NOT NULL,
+	org     TEXT NOT NULL,
+	address TEXT NOT NULL,
+	repeats INTEGER NOT NULL,
+	ends    INTEGER NOT NULL,
+	reached INTEGER NOT NULL,
+	changes INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS calendar_open_invites_user ON calendar_open_invites(user_id);
+CREATE INDEX IF NOT EXISTS calendar_open_invites_ends ON calendar_open_invites(ends);
+CREATE TABLE IF NOT EXISTS calendar_invite_counts (
+	id      TEXT PRIMARY KEY,
+	kind    TEXT NOT NULL,
+	event   TEXT NOT NULL,
+	user_id TEXT NOT NULL,
+	org     TEXT NOT NULL,
+	address TEXT NOT NULL,
+	at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS calendar_invite_counts_at ON calendar_invite_counts(at);
 -- Out-of-office replies: one row per original message answered (key is a
 -- hash of the mailbox and Message-ID) and per sender last answered. See
 -- out_of_office.go.
@@ -437,7 +463,7 @@ CREATE TRIGGER IF NOT EXISTS sso_native_flows_no_prefix_update BEFORE UPDATE ON 
 WHEN NEW.prefix_leaf <> '' OR NEW.prefix_mid <> '' OR NEW.prefix_agg <> ''
 BEGIN SELECT RAISE(ABORT, 'sso_native_flows stores no address prefix'); END;
 CREATE INDEX IF NOT EXISTS sso_native_flows_expiry ON sso_native_flows(expires_at);
--- 100-day revocation tombstones for revoked native SSO devices (root state.db), keeping
+-- 100-day revocation tombstones for removed native devices (root state.db), keeping
 -- per-user native_devices live-only while allowing verified secret checks to return device_revoked.
 CREATE TABLE IF NOT EXISTS revoked_native_devices (
 	device_id   TEXT PRIMARY KEY,
@@ -446,7 +472,9 @@ CREATE TABLE IF NOT EXISTS revoked_native_devices (
 	revoked_at  INTEGER NOT NULL,
 	expires_at  INTEGER NOT NULL,
 	row_live    INTEGER NOT NULL DEFAULT 0,
-	sign_in_again INTEGER NOT NULL DEFAULT 0
+	sign_in_again INTEGER NOT NULL DEFAULT 0,
+	sso_sid     TEXT NOT NULL DEFAULT '',
+	sso_issued_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS revoked_native_devices_user ON revoked_native_devices(user_id);
 CREATE INDEX IF NOT EXISTS revoked_native_devices_expiry ON revoked_native_devices(expires_at);
@@ -524,6 +552,16 @@ func openSQLiteDB(path, existingSource string) (*sql.DB, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	// Asked first: an UPDATE takes the write lock even when it changes nothing.
+	var kept bool
+	err = db.QueryRow(`SELECT EXISTS(SELECT 1 FROM native_devices WHERE user_agent <> '') OR EXISTS(SELECT 1 FROM notifications WHERE user_agent <> '')`).Scan(&kept)
+	if err == nil && kept {
+		_, err = db.Exec(purgeUserAgents)
+	}
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("empty stored user agents: %w", err)
+	}
 	return db, nil
 }
 
@@ -546,6 +584,9 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	{"revoked_native_devices", "row_live", "INTEGER NOT NULL DEFAULT 0"},
 	// 1 when only the sign-in ended, not the person's access (RevokedNativeDevice.SignInAgain).
 	{"revoked_native_devices", "sign_in_again", "INTEGER NOT NULL DEFAULT 0"},
+	// "" is a device without a sign-in, or a tombstone from before this was kept.
+	{"revoked_native_devices", "sso_sid", "TEXT NOT NULL DEFAULT ''"},
+	{"revoked_native_devices", "sso_issued_at", "INTEGER NOT NULL DEFAULT 0"},
 	{"native_devices", "enrollment_public_key", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "enrollment_key_at", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "enrollment_envelope_versions", "TEXT NOT NULL DEFAULT '[]'"},
@@ -583,12 +624,25 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	// The replica instance that claimed a sending or drafting row; "" is a SQLite process.
 	{"scheduled_sends", "claimant", "TEXT NOT NULL DEFAULT ''"},
 	{"ses_events", "complaint_principal", "TEXT"},
+	// Version 2 of KyCalendar's sealed send (CalendarSend); event '' is a row of version 1.
+	{"calendar_sealed_sends", "event", "TEXT NOT NULL DEFAULT ''"},
+	{"calendar_sealed_sends", "state", "TEXT NOT NULL DEFAULT ''"},
+	{"calendar_sealed_sends", "code", "TEXT NOT NULL DEFAULT ''"},
+	{"calendar_sealed_sends", "queued", "INTEGER NOT NULL DEFAULT 0"},
+	{"calendar_sealed_sends", "claimed_at", "INTEGER NOT NULL DEFAULT 0"},
+	{"calendar_sealed_sends", "busy_since", "INTEGER NOT NULL DEFAULT 0"},
+	{"calendar_sealed_sends", "arrival", "INTEGER NOT NULL DEFAULT 0"},
+	{"calendar_sealed_sends", "kind", "TEXT NOT NULL DEFAULT ''"},
 	{"spam_report_intents", "move_next_attempt_at", "BIGINT NOT NULL DEFAULT 0"},
 	{"spam_report_cancel_fences", "move_next_attempt_at", "BIGINT NOT NULL DEFAULT 0"},
 	{"send_ledger", "external_recipients", "INTEGER NOT NULL DEFAULT 0"},
+	// How often the claim was taken up again; one from before counts as never.
+	{"calendar_sealed_sends", "generation", "INTEGER NOT NULL DEFAULT 0"},
 	{"agent_tokens", "expires_at", "INTEGER NOT NULL DEFAULT 0"},
 	// A token created before generations existed decodes as 0, as does its account.
 	{"agent_tokens", "credential_generation", "INTEGER NOT NULL DEFAULT 0"},
+	// "" is a token from before this was recorded; see AgentToken.PairingID.
+	{"agent_tokens", "pairing_id", "TEXT NOT NULL DEFAULT ''"},
 }
 
 func applyAdditiveColumns(db *sql.DB) error {
@@ -663,14 +717,15 @@ type execer interface {
 }
 
 const (
-	metaCheckpoint         = "checkpoint"
-	metaSubscriberID       = "subscriber_id"
-	metaDeliveryMode       = "native_delivery_mode"
-	metaPullSeq            = "pull_seq"
-	metaAICreditsExhausted = "ai_credits_exhausted"
-	metaAICreditsAt        = "ai_credits_exhausted_at"
-	metaOllamaNotified     = "ollama_update_notified_version"
-	metaServerNotified     = "server_update_notified_version"
+	metaCheckpoint          = "checkpoint"
+	metaSubscriberID        = "subscriber_id"
+	metaSubscriberRotatedAt = "subscriber_rotated_at"
+	metaDeliveryMode        = "native_delivery_mode"
+	metaPullSeq             = "pull_seq"
+	metaAICreditsExhausted  = "ai_credits_exhausted"
+	metaAICreditsAt         = "ai_credits_exhausted_at"
+	metaOllamaNotified      = "ollama_update_notified_version"
+	metaServerNotified      = "server_update_notified_version"
 	// Poll observability. The health check watches IMAP reachability, not the
 	// poller, so a daemon that has stopped ticking looks identical to a healthy
 	// one from /api/health — these are what tell the two apart.

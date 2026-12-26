@@ -61,15 +61,21 @@ func (s *Server) handlePGPQRKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	userID := claims.Sub
-	u, err := s.users.Get(userID)
-	if err == nil {
-		if rerr := s.requireAccountRestoreReleased(u); errors.Is(rerr, sso.ErrNativeRestoreHold) {
-			http.Error(w, "Native account recovery is held; contact your administrator. Preserve the restore hold and storage.", http.StatusForbidden)
-			return
-		} else if rerr != nil { // an unreadable marker: the token stays unused
-			writeTryLater(w)
-			return
-		}
+	u, waits, dead := s.linkOwner(r.Context(), userID)
+	if dead {
+		http.Error(w, "invalid or expired token", http.StatusForbidden)
+		return
+	}
+	if waits { // the token stays unused
+		http.Error(w, "This code can't be used at the moment. Try again later.", http.StatusServiceUnavailable)
+		return
+	}
+	if err := s.requireAccountRestoreReleased(u); errors.Is(err, sso.ErrNativeRestoreHold) {
+		http.Error(w, restoringText, http.StatusForbidden)
+		return
+	} else if err != nil { // an unreadable marker: the token stays unused here too
+		writeTryLater(w)
+		return
 	}
 	// Single use. A two-minute window is not a substitute for it: the token
 	// travels in a URL and in a QR code on a screen, so anyone who photographs
@@ -85,7 +91,7 @@ func (s *Server) handlePGPQRKey(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "this qr code has already been used; generate a new one", http.StatusForbidden)
 		return
 	}
-	if err != nil || u.PGPFingerprint == "" {
+	if u.PGPFingerprint == "" {
 		http.Error(w, "no pgp identity configured", http.StatusNotFound)
 		return
 	}

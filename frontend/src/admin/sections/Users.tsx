@@ -353,8 +353,8 @@ export function Users() {
                           <span className={`users-badge users-badge-${user.role}`}>{user.role}</span>
                         </td>
                         <td>
-                          <span className="ky-status" data-ky-status={user.active ? "success" : undefined}>
-                            {user.active ? "Active" : "Deactivated"}
+                          <span className="ky-status" data-ky-status={user.active && !user.paused ? "success" : undefined}>
+                            {user.paused ? "App turned off" : user.active ? "Active" : "Deactivated"}
                           </span>
                         </td>
                         <td className="users-col-actions">

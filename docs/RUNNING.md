@@ -137,7 +137,8 @@ so the database owner needs no superuser) and its catalog.
 Each SQLite file becomes its own schema: `state.db` is `kypost_state`, the receiving
 databases `kypost_ingress` and `kypost_cloudflare`, `native-authority.db`
 `kypost_native_authority`, and each account's or mailbox's `state.db` and `mailbox.db` a
-`kypost_f_<hash>` schema. `kypost_catalog.stores` maps each file's path to its schema.
+`kypost_f_<hash>` schema. `kypost_catalog.stores` maps each file's path to its schema. `kypost_catalog.commit_marks` holds
+short-lived marks of recent writes ([failover](OPERATIONS.md#postgresql-failover)).
 The directories stay: JSON settings, keys and contacts are still files in `CONFIG_DIR`,
 `SECRET_DIR` and `STATE_DIR`, so mount those volumes as before.
 
@@ -316,6 +317,7 @@ else is per container.
 | MFA challenges, step-ups, SSO states, pairing nonces, pending device approvals, export grants | PostgreSQL, each spent once across replicas |
 | Login, DAV, MCP, MFA, device, password-change, IMAP-login and review-pairing lockouts, the login budget, office budgets | PostgreSQL windows on database time: the limits are the same in total, never N times |
 | Proof-of-work spent set, KyCalendar and suite replay guards | PostgreSQL |
+| Which account a paired phone belongs to | PostgreSQL (`kypost_catalog.devices`): a phone signed in, paired or removed on one replica is so on every other at the next request |
 | Per-account meters (people, KyDrive, KyMessages, MCP calls, WKD, account writes, push polls, TLS pin, MFA push), cooldowns, office exempt count | Per replica: with N replicas each allows up to N times its limit (O4) |
 | Mail-import links, IMAP grants and job status | PostgreSQL: a link or grant is spent once on any replica (an IMAP password sealed under `SECRET_DIR/imap-import.key`); status and cancel reach the replica running the job, which reads as interrupted if that replica stops. The job itself runs where its upload or start landed |
 | `config.yaml`, office networks | Re-read by every replica within 5 seconds of a change |
@@ -380,6 +382,9 @@ settings that differ.
 
 **Upgrades** stop every replica, because mixed versions are not supported:
 `docker compose pull && docker compose stop kypost-server && docker compose up -d --wait`.
+Never replace replicas one by one, on any orchestrator: from the release that builds a
+mailbox's storage before its account on, an older server running beside a newer one can
+leave a new person's mailbox unusable for good.
 That is a full outage: the command took 14 to 21 seconds in eight runs for two replicas on
 the test host with the image already pulled (stop, then start and ready; the outage users see
 is shorter), and longer while a backup drains (up to 16 minutes). `./scripts/update-host.sh`
@@ -538,6 +543,10 @@ drills and exports, keeps serving for 5 seconds, then gives ordinary requests 20
 running backups up to 16 minutes. A daemon gives up its role first, so another takes over
 while it drains. The Docker healthcheck still uses `/api/health`.
 
+On a hosted server the 200 also carries `"tenancy_sync":"failing"` when no server has synced
+with KyIdentity for 5 minutes, or ever. Mail still works then, so keep routing to it, but raise
+an alert: after 24 hours without a sync everybody is refused. The server log has an error line for each failed try.
+
 **Connection budget.** Each KyPost process (the api, the daemon, and the receiving
 processes when enabled) holds up to `KYPOST_DATABASE_POOL_SIZE` server connections
 (default 16, from 4 to 1000; native-mail server/daemon startup requires at least 6). At start
@@ -557,6 +566,19 @@ PgBouncer pool would; the API answers such a request 503 with `Retry-After`. In 
 mode one org's requests hold at most half of the transaction and fence slots, so a busy org
 leaves the rest to the others, and every statement has a 60 s `statement_timeout` unless the
 URL sets its own.
+
+A running server also sets its `statement_timeout`, `lock_timeout` (5 s) and
+`idle_in_transaction_session_timeout` (30 s) on each connection itself, because PgBouncer drops
+what is sent at connect (`ignore_startup_parameters`). It only shortens: a shorter limit on the
+database role stays. A connection that does not take them, or was opened before, is not used. Waits that
+may take longer have their own limit, such as a start during a restore step. When the database or its
+pooler refuses them altogether, the server ends at start with `the database or its pooler does
+not take the session's time limits`, PostgreSQL's reason and what to check; if that begins while
+it runs, requests fail at once and `/readyz` answers 503. Operator commands (a
+restore, a migration, a dump) keep the limits they had. This needs session pooling, as KyPost
+does anyway: under transaction pooling a setting stays on whichever server connection it
+reached, for other clients too. Behind PgBouncer, write a limit in the URL like
+`statement_timeout=90s`: in another notation (`90000`, `2min`) it is only sent at connect and lost.
 
 Size the database side as `replicas × processes per replica × KYPOST_DATABASE_POOL_SIZE` for
 KyPost, plus every other app's pool, plus a reserve, and keep the total under
@@ -602,6 +624,8 @@ Every request answers within 14 seconds: past it KyPost answers `503` with `{"co
 | `/api/contacts/*/photo` | 2 min | 3 min |
 | `/api/kydrive/` | 2 min | 3 min |
 | `/api/pgp/pickup` | 2 min | 3 min |
+| `/api/admin/native-recovery/repair` | 10 min | 11 min |
+| `/api/admin/native-recovery/release` | 10 min | 11 min |
 | `/api/admin/native-recovery/` | 2 min | 3 min |
 | `/api/admin/mail-relay` | 1 min | 2 min |
 | `/api/admin/mail-domain` | 1 min | 2 min |

@@ -371,7 +371,7 @@ func TestTenancySignInBindsTheTokenOrg(t *testing.T) {
 		"malformed org_id":     {claims("alice", "org-a"), http.StatusBadGateway},
 		"non-canonical org_id": {claims("alice", strings.ToUpper(orgA)), http.StatusBadGateway},
 		"numeric org_id":       {claims("alice", 1), http.StatusBadGateway},
-		// Export-only tokens sign in only while the org is deletion_scheduled (PR 6b).
+		// Export-only tokens sign in only while the org is on hold and may export.
 		"export-only token":  {claims("alice", orgA, "export_only", true), http.StatusForbidden},
 		"string export_only": {claims("alice", orgA, "export_only", "false"), http.StatusForbidden},
 		"another org":        {claims("alice", orgB), http.StatusForbidden},
@@ -554,7 +554,7 @@ func TestTenancyRefusesSSOLinkAndUnlink(t *testing.T) {
 		}
 	}
 	rec := httptest.NewRecorder()
-	srv.linkSSOIdentity(rec, httptest.NewRequest(http.MethodGet, "/", nil), member.ID, &sso.SSOTokenClaims{Issuer: member.SSOIssuer, Sub: "other"})
+	srv.linkSSOIdentity(rec, httptest.NewRequest(http.MethodGet, "/", nil), member.ID, proofStamp{}, &sso.SSOTokenClaims{Issuer: member.SSOIssuer, Sub: "other"})
 	if u, _ := srv.users.Get(member.ID); rec.Code != http.StatusNotFound || u.SSOSub != "alice" {
 		t.Fatalf("link: status %d, subject %q", rec.Code, u.SSOSub)
 	}

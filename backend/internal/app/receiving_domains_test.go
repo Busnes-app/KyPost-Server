@@ -189,7 +189,7 @@ func TestNativeReceivingResumesAfterDomainReadd(t *testing.T) {
 		t.Fatal(err)
 	}
 	directory(2, false)
-	if _, err = r.life.DisableNativeMailboxContext(ctx, r.stateDir, issuer, "three", three.ID, "second.test", limits); err != nil {
+	if _, err = r.life.DisableNativeMailboxContext(ctx, r.stateDir, issuer, "three", three.ID, "second.test", limits, r.accounts); err != nil {
 		t.Fatal(err)
 	}
 	if err = r.domains.RetireDomain(ctx, "second.test", r.stateDir, filepath.Join(t.TempDir(), "absent.key")); err != nil {

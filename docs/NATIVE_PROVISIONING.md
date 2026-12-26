@@ -294,10 +294,62 @@ are refused.
 
 Reuse an existing durable reservation's local ID or reserve a new UUID. Resolve
 username collisions under the users lock with a stable `native-<localID>` name.
-Prepare the mailbox, prebound state and manifest and durably acknowledge the
-source before exposing the user in `users.json`. An ordinary lazy state opener
-therefore cannot win first and create IMAP state. Existing linked IMAP accounts
-are refused before preparation; no migration or adoption is attempted.
+Existing linked IMAP accounts are refused before anything is reserved; no
+migration or adoption is attempted. A new account then takes three commits, all
+under the directory fence:
+
+1. **Storage.** The mailbox and prebound state are built. The ledger row stays
+   `pending` and names no source. In table mode the two schemas stay pending in
+   the catalog too, so nothing opens them and no backup takes them.
+2. **Account.** The transaction that adds the account first checks again, with
+   point reads only, that no restore hold stands, that the domain's proof is still
+   current, that the directory still has the same active revision above the release
+   floor, that the ledger still reserves the address for this person, that the
+   organisation is not on hold, and that the storage is still the one step 1 built
+   (table mode; it holds the catalog rows until it commits). This
+   transaction is serializable, and PostgreSQL keeps finished serializable
+   transactions of every database in the cluster while one stays open, so no
+   storage work may run inside it.
+3. **Acknowledgement.** The storage is opened for use, compared with the source the
+   account names, the manifest is written and the ledger row becomes `applied`
+   with the source.
+
+Until step 3 nothing is admitted: mail for the address, from outside or from a
+colleague, is refused for now and the sender tries again (for good if the person
+was deactivated meanwhile). An ordinary lazy state opener cannot win first, because
+the storage exists before the account does.
+
+What the directory says about such a person is applied at once: the account, its
+credentials and its sign-ins change, and nothing has to be revoked in storage that
+was never open (`withUserStoreForRevocation`: the ledger row names the same owner
+and no source yet; a source is never cleared once set). An erasure and the search
+for phones pass over storage that is still pending (`dbbackend.Settled`).
+
+In table mode with more than one server, stop all of them before the first one with
+these three commits starts. An older server repairs such an account by building its
+storage anew, and the account then no longer matches it.
+
+An attempt that ends between the steps loses nothing. The next one, on any server,
+keeps the reserved ID. Before the account exists it may build the storage anew:
+nobody has used it. Once the account exists storage is never built again, only
+finished, and a deactivation finishes it too before it is recorded. If the person
+was deactivated or deleted first, no account is created and the next repair pass
+removes the storage (`DiscardUnclaimedStorage`); the reservation stays, so a return
+prepares it again. Storage with an account, or with an acknowledged source, is never
+removed this way. In table mode only pending schemas go, and the transaction that
+drops them asks once more whether an account has the ID, so a server that lost the
+fence cannot drop the storage of somebody who came back. A storage lookup that
+fails stops the removal, which is tried again. A preparation cut short earlier
+leaves only a `.native-prepare-*` stage; the same worker removes up to 20 per
+minute in each place (`SweepAbandonedStages`).
+Both hold the exclusive directory fence, under which every preparation runs, so
+neither can touch a running attempt.
+
+An organisation that is suspended or being deleted gets no new accounts. The
+attempt is repeated on every pass and does not count as a failed repair; it asks
+for the hold first, before DNS and the instance-wide fences. The "provisioning
+stuck" warning therefore doesn't count these people. An organisation whose app is
+only switched off is not on hold.
 
 Private `nativeMailboxIssuer` and `nativeMailboxSource` fields bind the user
 record to prepared ownership. Retries require the same issuer/subject/local ID
@@ -477,11 +529,19 @@ recorded as `address_conflict`.
   simply omits it, with no fallback to an earlier route). A deleted address is
   never reissued: the ledger never deletes records, and the administrator
   release and reassign routes answer 409 for any address a user's record
-  holds. Limits: 100 not deleted per user, 20 created in any 24 hours.
+  holds. Limits: 100 not deleted per user, 20 created in any 24 hours. A masked
+  address has no key of its own to look up (`TestMaskedAddressHasNoKeyToLookUp`).
 - **Sending as a masked address**: From and the envelope sender are the masked
   address, the Message-ID domain is its domain, DKIM signs `d=` that domain
   with no `i=`, and no Reply-To, Sender or Autocrypt header names the primary
   (`TestMaskedSendLeaksNoPrimaryAddress`, `TestDKIMSignatureCarriesNoIdentity`).
+  It is never signed with the account's PGP key: the web app turns signing off for
+  it, and `/api/mail/send-pgp` takes from it only encrypted deliveries whose client
+  says `signed: false`, since the server can't look inside. Outside the ciphertext such a
+  delivery may show only `From`, `To`, `Cc`, `Subject`, `Date`, `MIME-Version`,
+  `Content-Type` and the reply headers the server adds, and exactly the two RFC 3156
+  parts with nothing before, between or after them (`outboundscan.OnlyCiphertext`,
+  `TestMaskedSendIsNeverSigned`).
   Out-of-office never answers mail whose delivery receipt names a masked
   address (even when To/Cc names a regular alias), since its reply comes from
   the account address. The web client replies from the address the receipt
@@ -511,7 +571,11 @@ KyIdentity primary ([spec](NATIVE_ADDRESSING_V2.md#mailbox-storage)).
 - **Shared reads (multi mode).** Administrators can grant native accounts in the
   same org membership of an extra mailbox. Members see only messages the seal
   encrypted to them; they cannot change, send from or export the mailbox. Removal
-  stops server access on the next request. See [mailbox selection](PLATFORM_BASELINE.md#native-mailbox-selection-additive).
+  stops server access on the next request. When the owner is deleted or erased, the
+  mailbox [passes to a member](superpowers/specs/2026-11-29-shared-mailbox-fanout-design.md#when-the-owners-access-ends);
+  while the owner is only disabled it stays open for the members.
+  A release without this rule refuses a ledger with a mailbox in either state, so roll back
+  by restoring the pre-upgrade backup. See [mailbox selection](PLATFORM_BASELINE.md#native-mailbox-selection-additive).
 - **Storage.** `$STATE/mailboxes/<mailboxID>/` with `native-mailbox.json`,
   `mailbox/mailbox.db` and a mail-only `state.db` (processed, decisions,
   checkpoint, deferrals; never devices, pairing, subscribers or
@@ -521,7 +585,9 @@ KyIdentity primary ([spec](NATIVE_ADDRESSING_V2.md#mailbox-storage)).
 - **Desired-state rule.** An extra mailbox's addresses are `active` only while
   the mailbox is prepared and not administrator-disabled, besides the owner
   terms above, so subject deactivation or promotion disables every mailbox of
-  the subject and disable/re-enable bump generations through the same rule.
+  the subject and disable/re-enable bump generations through the same rule. A
+  shared mailbox kept open for its members is the exception: its addresses stay
+  `active` under the same generation.
 - **Admin API** (same gates, audit and error mapping as the address routes;
   audit names the mailbox, never an address):
   - `GET /api/admin/mailboxes[?user=<id>]` lists mailboxes with `kind` and
@@ -654,7 +720,8 @@ Once a subject's repair has failed for 15 minutes, every worker pass logs
 `native mailbox provisioning stuck` with the number of such subjects
 (`deferred`) and the oldest one's wait in seconds (`unhealthy_for_seconds`),
 never who they are; the wait counts from the first failure the running
-process saw.
+process saw. People who are gone don't count: a removal is finished also when the
+person never had an address, was erased, or belonged to an organisation that was deleted.
 
 Each worker pass reads lifecycle and mailbox preparation evidence once to find
 unfinished repairs. Already-applied revision/digest pairs with an existing account
@@ -705,7 +772,10 @@ an extra mailbox is 409 while the owner has incoming encryption on or a
 replacement pending, so is re-enabling one, enabling incoming encryption is 409
 while the user has an active, prepared extra mailbox (disabling every extra
 mailbox lifts it; an unfinished one finishes only through create), and the
-poller refuses to poll an extra mailbox whose owner has it on. Both sides decide
+poller refuses to poll an extra mailbox whose owner has it on. Where mail is
+encrypted as it arrives (the installation's policy isn't `off` and the owner has a
+usable key) the setting adds nothing: only enabling it is refused then, so a mailbox
+can pass to somebody who has it on. Both sides decide
 under the owner's settings file lock, so concurrent requests cannot leave both
 on; the lock order is settings, then domains, then directory. Native pickup creation and system/own-address SMTP
 probes remain refused or skipped pending their authority/dependency integration. A leftover IMAP
@@ -1520,11 +1590,13 @@ issuer/profile immutability, expiry/rotation, transient DNS failures, cancellati
 legacy refusal, stable reservations, username collision, retained raw mail,
 publication ordering and native login/directory/relink ownership. Existing
 preparation/reconciliation SIGKILL checks remain. Process crashes are not
-hardware power-loss evidence. A real allocator kill between acknowledgement and
-user publication remains a runtime activation gate.
+hardware power-loss evidence. `go test -race ./internal/sso -run
+'TestStorageIsBuilt|TestAnotherServer|TestRemovalBetween|TestDiscard|TestStalledDiscard|TestDeactivationFinishes|TestAccountTransactionChecks|TestOrgOnHold|TestTwoServersCreate|TestSweepRemoves'`
+ends, takes over and undoes an allocation between its commits, on files and, with
+`KYPOST_TEST_DATABASE_URL`, on PostgreSQL tables.
 
 Next qualify whole-stack backup/restore and allocator publication crashes, then
-qualify the opt-in runtime and its periodic repair at representative scale. Qualify storage waits, orphan cleanup, scale,
+qualify the opt-in runtime and its periodic repair at representative scale. Qualify storage waits, scale,
 representative receiver revocation/import load and runtime shutdown behavior
 before public transport activation; the local receiving/selector checks above
 are implemented. Durable scoped client deltas and relay readiness remain

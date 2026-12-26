@@ -89,9 +89,8 @@ type Session struct {
 	// generation answers "unavailable" instead of ending the session; it never lets
 	// the session act.
 	MovingUntil time.Time `json:",omitzero"`
-	// revocations is Server.revocations+1 as read before a password sign-in
-	// checked the credential; zero skips the check.
-	revocations uint64
+	// proof is the sign-in this session is minted for (mintSession). It is not kept.
+	proof proofStamp
 	// SSOLinkGrantedAt is when this session last proved its credential and
 	// second factor at handleSSOLinkStart. It authorizes exactly one SSO link
 	// and is cleared when that link is written, so it cannot be replayed.
@@ -101,7 +100,11 @@ type Session struct {
 	// attacker-writable: whoever holds the session controls their own cookie
 	// jar. A fact recorded on the session cannot be written by the caller at
 	// all, so there is nothing to forge and no token to leak.
-	SSOLinkGrantedAt time.Time
+	// Its JSON name is new with SSOLinkProof: an older replica, which would not check the
+	// proof, sees no grant.
+	SSOLinkGrantedAt time.Time `json:"SSOLinkAt,omitzero"`
+	// SSOLinkProof is the sign-in the grant was given for; see proofStands.
+	SSOLinkProof proofStamp `json:",omitzero"`
 	// SSOLinkState is the state token of the ONE flow SSOLinkGrantedAt
 	// authorizes. Without it the grant authorizes any link-mode callback that
 	// arrives in the window, and the state cookie is unsigned and
@@ -113,7 +116,11 @@ type Session struct {
 	SSOLinkState string
 	// SteppedUpAt is when this session last passed POST /api/auth/step-up.
 	// Only stepUpFresh reads it, for KyDrive guest links and device pairing.
-	SteppedUpAt time.Time
+	// Its JSON name is new with StepUpProof: an older replica, which would not check the
+	// proof, sees no step-up, and one it writes itself is not seen here.
+	SteppedUpAt time.Time `json:"StepUpAt,omitzero"`
+	// StepUpProof is the sign-in the step-up was made for; see proofStands.
+	StepUpProof proofStamp `json:",omitzero"`
 	// SSO names the provider login this session was minted from, so a
 	// back-channel logout token can find it. Zero for a password login.
 	SSO sso.SessionIdentity
@@ -414,12 +421,23 @@ func (s *Server) verifyLogin(w http.ResponseWriter, r *http.Request, accountLock
 	// whose own cost differs between a hit and a miss.
 	credentialStart := time.Now()
 	u, err := s.users.GetByUsername(username)
+	if err != nil && !errors.Is(err, users.ErrNotFound) {
+		// Nobody looked at the password: no strike, and the same answer for every name.
+		accountLockout.cancelAttempt(strike)
+		releaseIPStrike()
+		writeTryLater(w)
+		return users.User{}, false
+	}
+	var restoreErr error
+	if err == nil {
+		restoreErr = s.requireAccountRestoreReleased(u)
+	}
 	if err == nil && u.NeedsPasswordReset() {
 		s.logger.Warn("sign-in refused: legacy password hash, admin password reset required", "user_id", u.ID)
 	}
 	// A legacy account fails exactly like an unknown one, so this public
 	// endpoint is no oracle for which accounts await a reset.
-	if err != nil || !u.Active || !u.UsesDerivedAuth() || s.requireAccountRestoreReleased(u) != nil || admit != nil && !admit(u) {
+	if err != nil || !u.Active || !u.UsesDerivedAuth() || errors.Is(restoreErr, sso.ErrNativeRestoreHold) || admit != nil && !admit(u) {
 		// Do the same derivation work a real check would, so neither timing nor
 		// slot contention reveals whether the username exists (or is inactive).
 		if _, err := s.chargeLoginKDF(r.Context(), &budget, func(ctx context.Context) bool {
@@ -475,11 +493,16 @@ func (s *Server) verifyLogin(w http.ResponseWriter, r *http.Request, accountLock
 	// Refund only this attempt's strike: clearing the address's budget let one
 	// valid account reset failures spent guessing other accounts' passwords.
 	releaseIPStrike()
+	if restoreErr != nil { // said only to whoever knows the password
+		writeTryLater(w)
+		return users.User{}, false
+	}
 
 	// Transparently upgrade a hash written at an older, cheaper Argon2id cost.
 	// Best-effort: a failure keeps the old hash and retries next sign-in.
 	if users.NeedsRehash(u.PasswordHash) {
-		if err := s.users.RehashPassword(r.Context(), u.ID, authSecret); err != nil {
+		// u becomes the account as written: the caller stamps it (signInVersion).
+		if err := s.users.RehashPassword(r.Context(), &u, authSecret); err != nil {
 			s.logger.Error("password hash upgrade failed", "user_id", u.ID, "error", err.Error())
 		}
 	}
@@ -511,13 +534,25 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
-	revocations, err := s.revocationMark(r.Context()) // before verifyLogin reads the credential
+	mark, err := s.revocationMark(r.Context()) // before verifyLogin reads the credential
 	if err != nil {
 		writeUnavailable(w)
 		return
 	}
 	u, ok := s.verifyLogin(w, r, s.loginLockout, req.Username, req.AuthSecret, req.CaptchaToken, nil)
 	if !ok {
+		return
+	}
+	// Without proofFence's time: the password was right for u as verifyLogin read it, so a reset
+	// before that read asked for the new one, and a reset after it shows in proof. The time
+	// would only turn away somebody who signs in right after a reset.
+	proof, err := s.stampSince(proofStamp{Revocations: mark}, u)
+	if err != nil {
+		writeTryLater(w)
+		return
+	}
+	if u.Paused { // only somebody with the right password is told
+		writePaused(w)
 		return
 	}
 
@@ -537,7 +572,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		ch, err := s.mfaChallenges.CreateFenced(u.ID, revocations+1)
+		kept, err := json.Marshal(proof)
+		if err != nil {
+			http.Error(w, "session creation failed", http.StatusInternalServerError)
+			return
+		}
+		ch, err := s.mfaChallenges.CreateProven(u.ID, mark+1, kept)
 		if err != nil {
 			http.Error(w, "session creation failed", http.StatusInternalServerError)
 			return
@@ -545,7 +585,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		// The same fence mintSession applies to a password-only sign-in: a
 		// revocation since the credential was read drops this challenge, and
 		// one after this check purges it (revokeUserSessions).
-		revoked, err := s.revokedSince(r.Context(), u.ID, revocations)
+		revoked, err := s.revokedSince(r.Context(), u.ID, mark)
 		if err != nil {
 			s.mfaChallenges.Delete(ch.ID)
 			writeUnavailable(w)
@@ -613,8 +653,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.mintSession(w, r, Session{UserID: u.ID, revocations: revocations + 1}); err != nil {
-		http.Error(w, "session creation failed", http.StatusInternalServerError)
+	if err := s.mintSession(w, r, Session{UserID: u.ID, proof: proof}); err != nil {
+		writeSessionNotMade(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mustChangePassword": u.MustChangePassword})
@@ -638,10 +678,10 @@ func (s *Server) handleCaptchaConfig(w http.ResponseWriter, r *http.Request) {
 // no CORS headers, so a cross-origin page can trigger this GET but never read
 // the token; possession of the session cookie remains the only way to obtain it.
 func (s *Server) handleCSRFToken(w http.ResponseWriter, r *http.Request) {
-	if _, ok, err := s.currentUser(r); err != nil {
-		writeUnavailable(w)
+	if _, ok, err := s.currentUser(r); err != nil && !errors.Is(err, errPaused) { // paused: for signing out (withAuth)
+		writeSessionError(w, err)
 		return
-	} else if !ok {
+	} else if err == nil && !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
@@ -667,8 +707,8 @@ func (s *Server) handleCSRFToken(w http.ResponseWriter, r *http.Request) {
 }
 
 // mintSession mints a session token for sess, records it, and sets the
-// kypost_session and csrf_token cookies. A nonzero sess.revocations is the
-// sign-in's revocation fence: a revocation since then refuses the session.
+// kypost_session and csrf_token cookies. sess.proof is the sign-in, stamped before it was
+// checked: when that no longer stands, the answer is state.ErrSessionFenced and no session.
 // The SSO callback also records the provider login the session came from.
 func (s *Server) mintSession(w http.ResponseWriter, r *http.Request, sess Session) error {
 	u, err := s.users.Get(sess.UserID)
@@ -710,6 +750,18 @@ func (s *Server) mintSession(w http.ResponseWriter, r *http.Request, sess Sessio
 	} else if err := s.putSession(token, sess); err != nil {
 		return err
 	}
+	if s.sessionBeforeCheck != nil {
+		s.sessionBeforeCheck()
+	}
+	// Once more, now that a revocation finds the session: one that lost its mark shows in the
+	// account or in the pairing ID. Nobody has the token yet.
+	if stands, err := s.proofStands(r.Context(), u.ID, sess.proof); err != nil || !stands {
+		_ = s.dropSession(r.Context(), token)
+		if err == nil {
+			err = fmt.Errorf("%w: the account's sign-in changed meanwhile", state.ErrSessionFenced)
+		}
+		return err
+	}
 	secure := isRequestSecure(r)
 	sessCookie := &http.Cookie{Name: "kypost_session", Value: token, Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode}
 	// Deliberately NOT HttpOnly: the frontend must be able to read this and
@@ -728,6 +780,22 @@ func (s *Server) mintSession(w http.ResponseWriter, r *http.Request, sess Sessio
 	return nil
 }
 
+// challengeProof reads the stamp a second-factor challenge was made with. One that an older
+// version made has none, and the person signs in again.
+func challengeProof(kept json.RawMessage) (proof proofStamp) {
+	_ = json.Unmarshal(kept, &proof) // the zero stamp never stands
+	return proof
+}
+
+// writeSessionNotMade answers a sign-in that was proven and still got no session.
+func writeSessionNotMade(w http.ResponseWriter, err error) {
+	if errors.Is(err, state.ErrSessionFenced) {
+		writeSignInChanged(w)
+		return
+	}
+	http.Error(w, "session creation failed", http.StatusInternalServerError)
+}
+
 // putSession records a minted session in memory, refusing it if the sign-in's fences moved:
 // under sessMu, which endSSOSessions and revokeUserSessions hold while moving them.
 func (s *Server) putSession(token string, sess Session) error {
@@ -736,7 +804,7 @@ func (s *Server) putSession(token string, sess Session) error {
 	if sess.SSO.Subject != "" && sess.SSOEpoch != s.ssoEpoch.Load() {
 		return fmt.Errorf("%w: SSO settings changed during sign-in", state.ErrSessionFenced)
 	}
-	if sess.revocations != 0 && s.revokedAt[sess.UserID] >= sess.revocations {
+	if sess.proof != (proofStamp{}) && s.revokedAt[sess.UserID] > sess.proof.Revocations {
 		return fmt.Errorf("%w: account credentials were revoked during sign-in", state.ErrSessionFenced)
 	}
 	s.sessions[token] = sess
@@ -751,8 +819,8 @@ func (s *Server) putSharedSession(ctx context.Context, token string, sess Sessio
 		return err
 	}
 	fence := state.SessionFence{Revocations: math.MaxUint64, CheckSSO: sess.SSO.Subject != "", SSOEpoch: sess.SSOEpoch}
-	if sess.revocations != 0 {
-		fence.Revocations = sess.revocations - 1
+	if sess.proof != (proofStamp{}) {
+		fence.Revocations = sess.proof.Revocations
 	}
 	ctx, cancel := context.WithTimeout(ctx, sharedTimeout)
 	defer cancel()
@@ -775,8 +843,12 @@ func (s *Server) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
-	ch, ok := s.mfaChallenges.Get(strings.TrimSpace(req.ChallengeID))
-	if !ok {
+	ch, err := s.mfaChallenges.Get(strings.TrimSpace(req.ChallengeID))
+	if errors.Is(err, mfa.ErrUnavailable) {
+		writeTryLater(w)
+		return
+	}
+	if err != nil {
 		http.Error(w, "invalid or expired challenge", http.StatusUnauthorized)
 		return
 	}
@@ -826,6 +898,11 @@ func (s *Server) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
 	// same still-valid code cannot both win (closes the TOCTOU window a
 	// separate Get + later RecordTOTPStep would leave open).
 	if err := s.mfaChallenges.ConsumeTOTPStep(ch.ID, step); err != nil {
+		if errors.Is(err, mfa.ErrUnavailable) {
+			s.mfaLockout.cancelAttempt(strike)
+			writeTryLater(w)
+			return
+		}
 		if errors.Is(err, mfa.ErrChallengeAlreadyUsed) {
 			http.Error(w, "challenge already used", http.StatusUnauthorized)
 			return
@@ -846,14 +923,19 @@ func (s *Server) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
 	// clearing it.
 	if _, err := s.users.SetLastUsedTOTPStep(u.ID, step); err != nil {
 		s.mfaChallenges.Delete(ch.ID)
+		if !errors.Is(err, users.ErrTOTPStepNotNewer) && !errors.Is(err, users.ErrNotFound) {
+			s.mfaLockout.cancelAttempt(strike) // the account could not be written: the code was right
+			writeTryLater(w)
+			return
+		}
 		http.Error(w, "invalid code", http.StatusUnauthorized)
 		return
 	}
 	s.mfaLockout.recordSuccess(ch.UserID)
 
 	s.mfaChallenges.Delete(ch.ID)
-	if err := s.mintSession(w, r, Session{UserID: u.ID, revocations: ch.Fence}); err != nil {
-		http.Error(w, "session creation failed", http.StatusInternalServerError)
+	if err := s.mintSession(w, r, Session{UserID: u.ID, proof: challengeProof(ch.Proof)}); err != nil {
+		writeSessionNotMade(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mustChangePassword": u.MustChangePassword})
@@ -870,8 +952,12 @@ func (s *Server) handleMFARecoveryCode(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
-	ch, ok := s.mfaChallenges.Get(strings.TrimSpace(req.ChallengeID))
-	if !ok {
+	ch, err := s.mfaChallenges.Get(strings.TrimSpace(req.ChallengeID))
+	if errors.Is(err, mfa.ErrUnavailable) {
+		writeTryLater(w)
+		return
+	}
+	if err != nil {
 		http.Error(w, "invalid or expired challenge", http.StatusUnauthorized)
 		return
 	}
@@ -910,8 +996,8 @@ func (s *Server) handleMFARecoveryCode(w http.ResponseWriter, r *http.Request) {
 	s.mfaLockout.recordSuccess(ch.UserID)
 
 	s.mfaChallenges.Delete(ch.ID)
-	if err := s.mintSession(w, r, Session{UserID: u.ID, revocations: ch.Fence}); err != nil {
-		http.Error(w, "session creation failed", http.StatusInternalServerError)
+	if err := s.mintSession(w, r, Session{UserID: u.ID, proof: challengeProof(ch.Proof)}); err != nil {
+		writeSessionNotMade(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mustChangePassword": u.MustChangePassword})
@@ -1035,43 +1121,91 @@ func (s *Server) revokeSessionsFirst(w http.ResponseWriter, userID, keepToken st
 // legitimate user, or an admin on their behalf, takes one of those recovery
 // actions, rather than staying valid for the remaining 24h sliding window.
 func (s *Server) revokeUserSessions(userID, keepToken string) error {
+	return s.revokeUsersSessions(context.Background(), []string{userID}, keepToken)
+}
+
+// revokeUsersSessions is revokeUserSessions for several accounts, in one transaction. It
+// changes nothing once ctx has ended.
+func (s *Server) revokeUsersSessions(ctx context.Context, userIDs []string, keepToken string) error {
+	if len(userIDs) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.shared != nil {
-		ctx, cancel := sharedContext()
+		ctx, cancel := context.WithTimeout(ctx, sharedTimeout)
 		defer cancel()
 		keep := ""
 		if keepToken != "" {
 			keep = sessionHash(keepToken)
 		}
-		if _, err := s.shared.RevokeUserSessions(ctx, userID, keep); err != nil {
-			s.logger.Error("sessions could not be revoked", "user_id", userID, "error", err.Error())
+		if _, err := s.shared.RevokeUserSessions(ctx, keep, userIDs...); err != nil {
+			s.logger.Error("sessions could not be revoked", "user_id", userIDs[0], "accounts", strconv.Itoa(len(userIDs)), "error", err.Error())
 			return fmt.Errorf("%w: %v", errSharedUnavailable, err)
 		}
-		s.mfaChallenges.DeleteByUser(userID)
+		for _, id := range userIDs {
+			s.mfaChallenges.DeleteByUser(id)
+		}
+		if keep != "" {
+			// A spared session's KySignOn confirmations end by their proofStamp. This is for a
+			// replica of an older version, which does not read it.
+			_ = s.shared.DropUserChallenges(ctx, "stepup:", keep)
+		}
 		return nil
 	}
 	s.sessMu.Lock()
 	defer s.sessMu.Unlock()
+	if err := ctx.Err(); err != nil { // it can end while the lock is waited for
+		return err
+	}
 	if s.revokedAt == nil {
 		s.revokedAt = map[string]uint64{}
 	}
-	s.revokedAt[userID] = s.revocations.Add(1)
+	seq := s.revocations.Add(1)
+	for _, id := range userIDs {
+		s.revokedAt[id] = seq
+	}
 	for token, sess := range s.sessions {
-		if sess.UserID == userID && token != keepToken {
+		if s.revokedAt[sess.UserID] == seq && token != keepToken {
 			delete(s.sessions, token)
 		}
 	}
 	// A pending second-factor challenge is a session not yet minted. Purged
 	// after the fence is bumped, so handleLogin's check catches any created
 	// before it and this catches any created after.
-	s.mfaChallenges.DeleteByUser(userID)
+	for _, id := range userIDs {
+		s.mfaChallenges.DeleteByUser(id)
+	}
 	return nil
+}
+
+// mayExportWhilePaused reports whether the export-only sign-in would be let in for sess's
+// account (resolveSSOUser), which currentUser has just refused as paused.
+func (s *Server) mayExportWhilePaused(ctx context.Context, sess Session) bool {
+	u, err := s.users.Get(sess.UserID)
+	return err == nil && !u.Paused && s.orgExportable(ctx, u.OrgID) == nil
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	var detail meDetail
 	ac, ok, err := s.currentUser(r.WithContext(withMeDetail(r.Context(), &detail)))
+	if errors.Is(err, errPaused) {
+		// The page names the session when it signs out (postSignOut).
+		answer := pausedAnswer()
+		if token := currentSessionToken(r); token != "" {
+			if sess, _, live := s.sessionOf(r); live {
+				answer["userId"], answer["sessionMark"] = sess.UserID, sessionMark(token)
+				if s.mayExportWhilePaused(r.Context(), sess) {
+					answer["export"] = true
+				}
+			}
+		}
+		writeJSON(w, http.StatusForbidden, answer)
+		return
+	}
 	if err != nil {
-		writeUnavailable(w)
+		writeSessionError(w, err)
 		return
 	}
 	if !ok {
@@ -1109,8 +1243,8 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		me["sessionMark"] = sessionMark(token)
 	}
 	// A hosted member's mail key is held by the browser from the suite keyring (keyring_sso.go);
-	// the scope names the cached key it may use. Admin, staff and export-only sessions have none.
-	if s.multiTenant() && ac.SSOSession && !ac.ExportOnly {
+	// the scope names the cached key it may use. Admin and staff sessions have none.
+	if s.multiTenant() && ac.SSOSession {
 		if !sess.SSOAppAdmin && sess.SSO.Subject != "" {
 			me["keyring"] = map[string]string{"issuer": sess.SSO.Issuer, "orgId": u.OrgID, "userId": sess.SSO.Subject, "clientId": sess.SSO.ClientID}
 		}
@@ -1118,19 +1252,8 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	if s.orgBlockRoutesEnabled() && !ac.ExportOnly && ac.SSOSession && ac.OrgID != s.staffOrg && u.NativeMailboxSource != "" {
 		me["orgSenderBlocks"] = true
 	}
-	// Native mail only: external IMAP/SMTP accounts are outside the policy.
-	if scan, err := config.OutboundScanning(); err == nil && scan.Enabled && u.NativeMailboxSource != "" {
-		var local []string
-		var warmup bool
-		var fpErr error
-		if meSnap != nil && meSnap.hasFilePolicy {
-			local, warmup, fpErr = meSnap.localDomains, meSnap.outboundWarmup, meSnap.filePolicyErr
-		} else {
-			local, warmup, fpErr = sso.FilePolicy(s.nativeDomains)
-		}
-		if fpErr == nil {
-			me["outboundFiles"] = map[string]any{"localDomains": local, "allowed": !warmup}
-		}
+	if files, ok := s.outboundFiles(r.Context(), u, meSnap); ok {
+		me["outboundFiles"] = files
 	}
 	writeJSON(w, http.StatusOK, me)
 }
@@ -1197,6 +1320,9 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	u, err := s.users.Get(ac.UserID)
 	if err != nil {
 		http.Error(w, "user unavailable", http.StatusInternalServerError)
+		return
+	}
+	if s.refuseWhileHeld(w, u.SSOSub != "") {
 		return
 	}
 
@@ -1338,8 +1464,15 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ac, ok, err := s.currentUser(r)
+		// A paused person reaches nothing but the way out: signing out must work on a shared
+		// computer whatever else is refused.
+		if errors.Is(err, errPaused) && r.URL.Path == "/api/auth/logout" {
+			if sess, _, live := s.sessionOf(r); live {
+				ac, ok, err = AuthContext{UserID: sess.UserID, SessionCSRFToken: sess.CSRFToken}, true, nil
+			}
+		}
 		if err != nil {
-			writeUnavailable(w)
+			writeSessionError(w, err)
 			return
 		}
 		if !ok {
@@ -1634,13 +1767,18 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 		}
 	}
 
+	// Only a missing account ends its sessions. One that can't be read now says nothing.
+	if uErr != nil && !errors.Is(uErr, users.ErrNotFound) {
+		return AuthContext{}, false, uErr
+	}
 	// An SSO session lives only as long as the link and the trust settings it
 	// was minted under.
 	ssoStale := sess.SSO.Subject != "" && (u.SSOSub != sess.SSO.Subject || sess.SSOEpoch != epoch)
 	// Only a definite refusal ends the session (accountStanding); a temporary
 	// one is 503, and the session stays.
 	temporary, standing := s.accountStanding(u, sess.SSO.Subject != "", orgErr, restoreErr)
-	over := uErr != nil || ssoStale || standing != nil && !temporary
+	// A pause (errPaused; an organisation on hold too) is definite, but it ends nothing.
+	over := uErr != nil || ssoStale || standing != nil && !temporary && !errors.Is(standing, errPaused)
 	// A session from before a role change or deactivation is over, deleted or not,
 	// whatever is temporarily unknown.
 	stale := uErr == nil && sess.CredentialGeneration != u.CredentialGeneration

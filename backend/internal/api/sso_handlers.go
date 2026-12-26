@@ -17,7 +17,9 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/ssoroute"
 	"github.com/Busnes-app/kypost-server/backend/internal/brand"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -391,6 +393,11 @@ func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	fence, err := s.proofFence(r.Context()) // before the person signs in at the provider
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	slot, err := s.ssoStates.reserve(s.limiterAddr(r), time.Now())
 	if err != nil {
 		code, retry := http.StatusTooManyRequests, "60"
@@ -406,7 +413,16 @@ func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 		s.ssoStates.release(slot) // no state issued: the slot goes back
 		return                    // startSSOFlow wrote the response
 	}
-	s.ssoStates.commit(slot, state, time.Now())
+	ttl := issuedSSOStateTTL
+	if keyringPK != "" {
+		ttl = keyringFlowTTL // as the cookie
+	}
+	if err := s.ssoStates.commit(slot, state, issuedStateOf(fence), time.Now(), ttl); err != nil {
+		s.logger.Error("a sign-in could not be started: its state was not recorded", "error", err.Error())
+		http.SetCookie(w, &http.Cookie{Name: ssoCookieName, Path: "/", HttpOnly: true, Secure: isRequestSecure(r), MaxAge: -1})
+		writeTryLater(w)
+		return
+	}
 	if loopMarker != "" {
 		writeSSOLoopCookie(w, loopMarker, int(ssoroute.LoopWindow/time.Second))
 	}
@@ -474,6 +490,11 @@ func (s *Server) handleSSOLinkStart(w http.ResponseWriter, r *http.Request) {
 			http.StatusConflict)
 		return
 	}
+	proof, err := s.stampProof(r.Context(), ac.UserID)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	// Credential first, then the second factor, each on its own counter and the
 	// success recorded only once both hold — handleAuthStepUp explains why
 	// clearing between the two would leave the second factor unthrottled.
@@ -493,7 +514,7 @@ func (s *Server) handleSSOLinkStart(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return // startSSOFlow wrote the response
 	}
-	if !s.grantSSOLink(r, state) {
+	if !s.grantSSOLink(r, state, proof) {
 		http.Error(w, "failed to authorize the link", http.StatusInternalServerError)
 		return
 	}
@@ -592,6 +613,11 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		writeUnavailable(w)
 		return
 	}
+	fence, err := s.proofFence(r.Context()) // lowered below to the one from the start
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	settings := s.ssoStore.Load()
 	if !settings.Enabled || settings.IssuerURL == "" {
 		http.Error(w, "Single Sign-On is not configured or disabled", http.StatusServiceUnavailable)
@@ -619,23 +645,24 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	expectedState, codeVerifier, nonce, mode := parts[0], parts[1], parts[2], parts[3]
 
-	state := r.URL.Query().Get("state")
+	flowState := r.URL.Query().Get("state")
 	code := r.URL.Query().Get("code")
-	if state == "" || code == "" {
+	if flowState == "" || code == "" {
 		http.Error(w, "missing state or authorization code", http.StatusBadRequest)
 		return
 	}
-	if !hmac.Equal([]byte(state), []byte(expectedState)) {
+	if !hmac.Equal([]byte(flowState), []byte(expectedState)) {
 		http.Error(w, "invalid or mismatched SSO state parameter", http.StatusBadRequest)
 		return
 	}
 
 	// Link mode targets the session making this request, and nothing else.
 	linkUserID := ""
+	var linkProof proofStamp
 	if rest, isLink := strings.CutPrefix(mode, ssoModeLink+":"); isLink {
 		auth, ok, err := s.currentUser(r)
 		if err != nil {
-			writeUnavailable(w)
+			writeSessionError(w, err)
 			return
 		}
 		if !ok {
@@ -652,7 +679,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		// records it on the session only after the credential and the second
 		// factor, the caller cannot write it, and consuming it here means one
 		// step-up authorizes exactly one link.
-		if !s.consumeSSOLinkGrant(r, expectedState) {
+		if linkProof, ok = s.consumeSSOLinkGrant(r, expectedState); !ok {
 			// Metered, unlike the checks above it. Those refuse a malformed
 			// request; this one refuses a well-formed attempt to spend somebody
 			// else's step-up, and answering it for free is an oracle for when
@@ -670,8 +697,20 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	// outbound call: the checks above cost nothing, and charging junk for them
 	// would be a way to deny a NAT its own sign-ins. A state the login route
 	// issued was paid for there.
-	if !s.ssoStates.take(state, time.Now()) && s.ssoRateLimited(w, r) {
+	issued, paid := s.ssoStates.take(flowState, time.Now())
+	if !paid && s.ssoRateLimited(w, r) {
 		return
+	}
+	// A link and a step-up have their own record of how they began; a sign-in has this one, and
+	// without it nobody can say whether a revocation came in between.
+	if linkUserID == "" && !strings.HasPrefix(mode, ssoModeStepUp+":") {
+		started, ok := issued.proofFence()
+		if !paid || !ok {
+			http.Error(w, "this sign-in has expired; sign in again", http.StatusForbidden)
+			return
+		}
+		// The lower mark: without a shared store it starts again with the process.
+		fence.Revocations, fence.Since = min(fence.Revocations, started.Revocations), min(fence.Since, started.Since)
 	}
 
 	provider, _, err := s.ssoProvider(r, settings)
@@ -726,10 +765,16 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		if !s.checkDirectorySignIn(w, settings.IssuerURL, claims.Sub, claims.IssuedAt) {
 			return
 		}
-		s.linkSSOIdentity(w, r.WithContext(held), linkUserID, claims)
+		s.linkSSOIdentity(w, r.WithContext(held), linkUserID, linkProof, claims)
 		return
 	}
 
+	signedIn := "" // whose name is recorded once the directory is released (the later defer runs first)
+	defer func() {
+		if signedIn != "" {
+			s.rememberIdentityName(signedIn, claims.Name, claims.IssuedAt)
+		}
+	}()
 	held, release, err := s.ssoLifecycle.LockDirectorySharedContext(r.Context())
 	if err != nil {
 		s.ssoFailure(w, "lifecycle", err)
@@ -777,6 +822,11 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Access denied: your "+brand.Name()+" account is deactivated.", http.StatusForbidden)
 		return
 	}
+	proof, err := s.stampSince(fence, user)
+	if err != nil {
+		writeTryLater(w)
+		return
+	}
 
 	// The provider may have ended this login while the browser was on its way
 	// back; a logout token that already arrived fences the session it names.
@@ -786,6 +836,8 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		Subject:   claims.Sub,
 		SessionID: claims.SessionID,
 		IssuedAt:  time.Unix(claims.IssuedAt, 0),
+
+		ExportOnly: exportOnly,
 	}
 	loggedOut, err := s.ssoLifecycle.LoggedOut(identity)
 	if err != nil {
@@ -802,20 +854,25 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	appAdmin := !exportOnly && s.ssoAppAdmin(claims, settings, org)
-	sess := Session{UserID: user.ID, SSO: identity, SSOAppAdmin: appAdmin, SSOKySignOn: claims.KySignOn(), SSOEpoch: epoch, ExportOnly: exportOnly}
-	if len(parts) >= 5 && browser && s.multiTenant() && !exportOnly && keyringhandoff.ValidatePublicKey(parts[4]) == nil && keyringReturnOK(returnTo) {
+	sess := Session{UserID: user.ID, SSO: identity, SSOAppAdmin: appAdmin, SSOKySignOn: claims.KySignOn(), SSOEpoch: epoch, proof: proof, ExportOnly: exportOnly}
+	if len(parts) >= 5 && browser && s.multiTenant() && keyringhandoff.ValidatePublicKey(parts[4]) == nil && keyringReturnOK(returnTo) {
 		// handoff_expected and delivered come from the verified token, never the browser.
-		// Admin, staff and export-only sessions hold no suite key: never expected, never allowed.
+		// Admin and staff sessions hold no suite key: never expected, never allowed. An export-only
+		// session opens what is there with it and never writes a first key.
 		present, delivered, _ := claims.KeyringDelivery(org)
 		present = present && !appAdmin && user.Role != users.RoleAdmin && org != s.staffOrg
 		sess.KeyringBinding = &keyringhandoff.Binding{HandoffExpected: present, Issuer: claims.Issuer, OrgID: org,
 			UserID: claims.Sub, ClientID: settings.ClientID, RedirectURI: s.ssoRedirectURI(), Code: code, Nonce: nonce, KeyringPK: parts[4]}
-		sess.KeyringBindingAt, sess.KeyringDelivered = time.Now(), present && delivered
+		sess.KeyringBindingAt, sess.KeyringDelivered = time.Now(), present && delivered && !exportOnly
 	}
-	if err := s.mintSession(w, r.WithContext(held), sess); err != nil {
+	if err := s.mintSession(w, r.WithContext(held), sess); errors.Is(err, state.ErrSessionFenced) {
+		writeSignInChanged(w)
+		return
+	} else if err != nil {
 		http.Error(w, "failed to initialize session", http.StatusInternalServerError)
 		return
 	}
+	signedIn = user.ID
 
 	if browser && s.multiTenant() {
 		writeSSOLoopCookie(w, "", -1)
@@ -839,12 +896,16 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 // credential and the second factor — a session alone does not authorize this
 // write. revokeAllUserCredentials revokes the link too, so a victim's password
 // change ends a link that should never have been made; LinkSSO clears that
-// revocation, because this step-up is exactly the proof it was waiting for.
-func (s *Server) linkSSOIdentity(w http.ResponseWriter, r *http.Request, userID string, claims *sso.SSOTokenClaims) {
+// revocation, because this step-up is exactly the proof it was waiting for. So the link is
+// written under the user's pairing lock, and only while proof, read before that step-up, stands.
+func (s *Server) linkSSOIdentity(w http.ResponseWriter, r *http.Request, userID string, proof proofStamp, claims *sso.SSOTokenClaims) {
 	// K6 turns SSO link and unlink off in multi mode; refused here because an org-bound
 	// account's subject is write-once (tenancy design "PR 2 as built").
 	if s.multiTenant() {
 		http.NotFound(w, r)
+		return
+	}
+	if s.refuseWhileHeld(w, true) {
 		return
 	}
 	// One subject, one account. Without this an identity already linked
@@ -858,12 +919,30 @@ func (s *Server) linkSSOIdentity(w http.ResponseWriter, r *http.Request, userID 
 		return
 	}
 
+	release, err := s.holdUserPairing(r.Context(), userID)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	defer release()
+	stands, err := s.proofStands(r.Context(), userID, proof)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	if !stands {
+		http.Error(w, "Confirm it's you again: your account's sign-in changed. Start the link from the Security page.", http.StatusForbidden)
+		return
+	}
 	if err := s.users.LinkSSOIssuer(claims.Issuer, userID, claims.Sub, claims.PreferredUsername, claims.Email); err != nil {
 		http.Error(w, "failed to link account: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 	http.Redirect(w, r, "/settings?sso=linked", http.StatusFound)
 }
+
+// restoringText answers people while a restore hold stands: it ends without their doing.
+const restoringText = "This server is being restored. Please try again later."
 
 // errSSONeedsProvision signals that resolveSSOUser found no existing account
 // and needs the exclusive directory fence before auto-provisioning one.
@@ -900,7 +979,7 @@ func (s *Server) checkDirectorySignIn(w http.ResponseWriter, issuer, sub string,
 // an authenticated session on that account — see linkSSOIdentity.
 //
 // admitExport admits an export_only token (the browser sign-in); device sign-on refuses it
-// like a token without an org. Such a token needs the account's org in deletion_scheduled.
+// like a token without an org. Such a token needs orgExportable.
 // When allowProvision is false, a subject that would be auto-provisioned returns
 // errSSONeedsProvision without writing a response so the caller can upgrade to
 // the exclusive directory fence first. A deactivated account returns the user
@@ -945,7 +1024,7 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 		case errors.Is(standing, errAccountInactive):
 			return user, standing
 		case errors.Is(standing, sso.ErrNativeRestoreHold):
-			http.Error(w, "Native account recovery is held; contact your administrator. Preserve the restore hold and storage.", http.StatusForbidden)
+			http.Error(w, restoringText, http.StatusForbidden)
 			return users.User{}, standing
 		case errors.Is(standing, errLinkRevoked):
 			// The account still knows this subject — that is how directory sync
@@ -958,12 +1037,17 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 			}
 			http.Error(w, "Access denied: this SSO link was revoked. "+remediation, http.StatusForbidden)
 			return users.User{}, standing
+		case errors.Is(standing, errPaused):
+			if orgErr != nil {
+				s.orgRefused("sign_in_org_status", user.ID)
+			}
+			writePaused(w)
+			return users.User{}, standing
 		case standing != nil:
 			s.orgRefused("sign_in_org_status", user.ID)
 			http.Error(w, "Access denied: this account is not available right now. Contact support.", http.StatusForbidden)
 			return users.User{}, standing
 		}
-		s.rememberIdentityName(user.ID, claims.Name)
 		return user, nil
 	}
 	if errors.Is(err, users.ErrNativeAccountConflict) {
@@ -975,8 +1059,19 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 		return users.User{}, err
 	}
 
+	// Until a restored server is released only the recovery decides who has an account (refuseWhileHeld).
+	// Somebody added after the backup isn't known here yet, so this comes before every other answer.
+	if err := sso.RequireNativeRestoreReleased(s.stateDir); errors.Is(err, sso.ErrNativeRestoreHold) {
+		http.Error(w, restoringText, http.StatusForbidden)
+		return users.User{}, err
+	} else if err != nil {
+		s.logger.Error("the restore hold can't be read; no account created", "error", logging.WithoutAddresses(err.Error()))
+		writeTryLater(w)
+		return users.User{}, err
+	}
 	if s.nativeMail {
-		http.Error(w, "Mailbox provisioning is pending; KyIdentity must assign a verified domain address before sign-in.", http.StatusForbidden)
+		s.logger.Info("sign-in refused", "reason", "no_mailbox", "kyidentity_id", claims.Sub)
+		writeNoMailbox(w)
 		return users.User{}, sso.ErrNativeProvisioning
 	}
 	// Multi mode writes an account only from a signed directory event, never from a token.
@@ -1006,7 +1101,6 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 		http.Error(w, "failed to auto-provision user: "+errCreate.Error(), http.StatusInternalServerError)
 		return users.User{}, errCreate
 	}
-	s.rememberIdentityName(created.ID, claims.Name)
 	return created, nil
 }
 
@@ -1047,6 +1141,10 @@ func ssoUsernameWithSuffix(username, sub string) string {
 // callback does not, and `GET /api/logs` is already admin-only.
 func (s *Server) ssoFailure(w http.ResponseWriter, stage string, err error) {
 	s.logger.Error("SSO sign-in failed", "stage", stage, "error", err.Error())
+	if isSyncLockWait(err) { // nothing is broken, somebody else is just slow
+		writeTryLater(w)
+		return
+	}
 	http.Error(w, "Single Sign-On is unavailable right now. Ask an administrator to check the server logs.",
 		http.StatusBadGateway)
 }
@@ -1061,7 +1159,7 @@ func (s *Server) handleSSOUnlink(w http.ResponseWriter, r *http.Request) {
 	}
 	auth, ok, err := s.currentUser(r)
 	if err != nil {
-		writeUnavailable(w)
+		writeSessionError(w, err)
 		return
 	}
 	if !ok {
@@ -1081,6 +1179,9 @@ func (s *Server) handleSSOUnlink(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "user unavailable", http.StatusInternalServerError)
 		return
 	}
+	if s.refuseWhileHeld(w, u.SSOSub != "") {
+		return
+	}
 	if u.SSOSub != "" && !u.HasLocalCredential() {
 		http.Error(w, "set an account password before unlinking your SSO identity; it is currently the only way you can sign in",
 			http.StatusConflict)
@@ -1097,15 +1198,15 @@ func (s *Server) handleSSOUnlink(w http.ResponseWriter, r *http.Request) {
 
 // grantSSOLink records on the caller's own session that they have just proved
 // their credential and second factor, authorizing one link — the one started by
-// the flow that minted state. See Session.SSOLinkState.
-func (s *Server) grantSSOLink(r *http.Request, state string) bool {
+// the flow that minted state. proof was read before they did. See Session.SSOLinkState.
+func (s *Server) grantSSOLink(r *http.Request, state string, proof proofStamp) bool {
 	c, err := r.Cookie("kypost_session")
 	if err != nil || c.Value == "" {
 		return false
 	}
 	ok, err := s.changeSession(r.Context(), c.Value, func(sess *Session) bool {
 		sess.SSOLinkGrantedAt = time.Now()
-		sess.SSOLinkState = state
+		sess.SSOLinkState, sess.SSOLinkProof = state, proof
 		return true
 	})
 	return ok && err == nil
@@ -1113,11 +1214,12 @@ func (s *Server) grantSSOLink(r *http.Request, state string) bool {
 
 // consumeSSOLinkGrant reports whether this session may write a link for the
 // flow identified by state, clearing the grant either way so neither a second
-// callback nor a wrong guess can reuse it.
-func (s *Server) consumeSSOLinkGrant(r *http.Request, state string) bool {
+// callback nor a wrong guess can reuse it. Whether the grant's proof still stands is asked
+// when the link is written (linkSSOIdentity).
+func (s *Server) consumeSSOLinkGrant(r *http.Request, state string) (proofStamp, bool) {
 	c, err := r.Cookie("kypost_session")
 	if err != nil || c.Value == "" {
-		return false
+		return proofStamp{}, false
 	}
 	// Cleared before the verdict, not after it: a grant that a wrong state just
 	// failed against is a grant someone else is trying to spend, and leaving it
@@ -1126,21 +1228,22 @@ func (s *Server) consumeSSOLinkGrant(r *http.Request, state string) bool {
 	// The clear is a compare-and-swap on PostgreSQL, so two replicas never both spend it.
 	var granted time.Time
 	var want string
+	var proof proofStamp
 	cleared, err := s.changeSession(r.Context(), c.Value, func(sess *Session) bool {
 		if sess.SSOLinkGrantedAt.IsZero() {
 			return false
 		}
-		granted, want = sess.SSOLinkGrantedAt, sess.SSOLinkState
+		granted, want, proof = sess.SSOLinkGrantedAt, sess.SSOLinkState, sess.SSOLinkProof
 		sess.SSOLinkGrantedAt = time.Time{}
-		sess.SSOLinkState = ""
+		sess.SSOLinkState, sess.SSOLinkProof = "", proofStamp{}
 		return true
 	})
 	if err != nil || !cleared {
-		return false
+		return proofStamp{}, false
 	}
 
 	if want == "" || !hmac.Equal([]byte(want), []byte(state)) {
-		return false
+		return proofStamp{}, false
 	}
-	return time.Since(granted) < ssoLinkGrantTTL
+	return proof, time.Since(granted) < ssoLinkGrantTTL
 }

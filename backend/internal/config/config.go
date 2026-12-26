@@ -107,6 +107,17 @@ var (
 )
 
 const HostedRecipientLimit = 100
+
+// ExternalCellReserve is the tenth of ExternalCellRecipientsPerDay that only
+// cancellations of open calendar invitations may use, so that a full budget doesn't leave guests
+// outside Krotri waiting for an event that is off. Without calendar sending nothing is held back.
+func ExternalCellReserve(limit int) int {
+	if strings.TrimSpace(os.Getenv("KYPOST_CALENDAR_SENDING_KEYS_FILE")) == "" {
+		return 0
+	}
+	return limit / 10
+}
+
 const SingleRecipientLimit = 500
 
 var ErrMessageRecipientLimit = errors.New("too many message recipients")
@@ -255,6 +266,9 @@ func CheckEnv() error {
 		} else if !native {
 			bad = append(bad, "KYPOST_TENANCY=multi requires KYPOST_NATIVE_MAIL=true")
 		}
+		if _, err := InternalEncryption(); err != nil {
+			bad = append(bad, err.Error())
+		}
 	}
 	if len(bad) > 0 {
 		// One line: the logger escapes newlines.
@@ -331,16 +345,18 @@ type UserSettings struct {
 	// SenderName is the user's own choice of the name their mail carries
 	// beside their primary address: nil follows IdentityName, "" is address
 	// only. IdentityClaim is KyIdentity's name claim from their latest
-	// sign-in; IdentityName is that claim once approved ("" while pending or
+	// sign-in, whose token was issued at IdentityClaimAt when the claim last
+	// changed; IdentityName is that claim once approved ("" while pending or
 	// refused). RefusedNames are the names a later reserved-name check refused
 	// (RecordNameCheck): a chosen one is not used until chosen again, and
 	// scheduled or held mail carrying one is not sent. Read them through
 	// EffectiveSenderName and NameRefused; served only by
 	// /api/mail/sender-name. Personal data: never logged.
-	SenderName    *string  `yaml:"senderName,omitempty" json:"-"`
-	IdentityClaim string   `yaml:"identityClaim,omitempty" json:"-"`
-	IdentityName  string   `yaml:"identityName,omitempty" json:"-"`
-	RefusedNames  []string `yaml:"refusedNames,omitempty" json:"-"`
+	SenderName      *string  `yaml:"senderName,omitempty" json:"-"`
+	IdentityClaim   string   `yaml:"identityClaim,omitempty" json:"-"`
+	IdentityName    string   `yaml:"identityName,omitempty" json:"-"`
+	IdentityClaimAt int64    `yaml:"identityClaimAt,omitempty" json:"-"`
+	RefusedNames    []string `yaml:"refusedNames,omitempty" json:"-"`
 	// MaskedAddresses are the user's own masked and disposable addresses,
 	// never removed: a deleted one stays here and reserved in the ledger.
 	MaskedAddresses []MaskedAddress `yaml:"maskedAddresses,omitempty" json:"-"`
@@ -701,10 +717,11 @@ func LoadUserSettingsForSave(path string) (UserSettings, func(UserSettings) erro
 }
 
 // LockUserSettings holds the user's settings lock (vol.Lock), the one UpdateUserSettings
-// takes: before the domain fence. path is UserSettingsPath's.
-func LockUserSettings(path string) (func(), error) {
-	_, release, err := vol.Lock(context.Background(), path, UserSettingsFence(path), vol.Exclusive)
-	return release, err
+// takes: before the domain fence. path is UserSettingsPath's. What takes that fence or the
+// directory's under it must use the returned context: a second session could wait for ever
+// longer while everybody who holds a first one does the same.
+func LockUserSettings(ctx context.Context, path string) (context.Context, func(), error) {
+	return vol.Lock(ctx, path, UserSettingsFence(path), vol.Exclusive)
 }
 
 func SaveUserSettings(path string, s UserSettings) error {
@@ -741,11 +758,18 @@ func SaveUserSettings(path string, s UserSettings) error {
 // opt-out, then overwrote the only copy of the document that would have shown
 // what they were.
 func UpdateUserSettings(path string, mutate func(*UserSettings) error) error {
+	return UpdateUserSettingsContext(context.Background(), path, mutate)
+}
+
+// UpdateUserSettingsContext is UpdateUserSettings whose wait for the lock ends with ctx. mutate
+// runs under that lock. The settings lock comes before the domain and directory locks
+// (state.fenceOrder), so never call either while holding one of those.
+func UpdateUserSettingsContext(ctx context.Context, path string, mutate func(*UserSettings) error) error {
 	doc := vol.OpenDocument(path)
 	if err := doc.Mkdir(0o755); err != nil {
 		return fmt.Errorf("mkdir user settings dir: %w", err)
 	}
-	return updateUserSettings(doc, path, vol.Exclusive, mutate)
+	return updateUserSettings(ctx, doc, path, vol.Exclusive, mutate)
 }
 
 // UpdateExistingUserSettings is UpdateUserSettings for a writer that must not
@@ -755,7 +779,7 @@ func UpdateUserSettings(path string, mutate func(*UserSettings) error) error {
 // holds the same settings lock while it removes the directory, so the
 // existence check and the write here are one step against it.
 func UpdateExistingUserSettings(path string, mutate func(*UserSettings) error) error {
-	return updateUserSettings(vol.OpenDocument(path), path, vol.ExclusiveExisting, mutate)
+	return updateUserSettings(context.Background(), vol.OpenDocument(path), path, vol.ExclusiveExisting, mutate)
 }
 
 // UserSettingsFence names the lock LockUserSettings takes for path.
@@ -763,9 +787,9 @@ func UserSettingsFence(path string) string {
 	return vol.FenceSettings + filepath.Base(filepath.Dir(path))
 }
 
-func updateUserSettings(doc *vol.Document, path string, mode vol.LockMode, mutate func(*UserSettings) error) error {
+func updateUserSettings(ctx context.Context, doc *vol.Document, path string, mode vol.LockMode, mutate func(*UserSettings) error) error {
 	return vol.Retry(func() error {
-		_, release, err := vol.Lock(context.Background(), path, UserSettingsFence(path), mode)
+		_, release, err := vol.Lock(ctx, path, UserSettingsFence(path), mode)
 		if err != nil {
 			return err
 		}

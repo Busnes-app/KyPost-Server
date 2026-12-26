@@ -684,11 +684,12 @@ func cmpOr(p *string, def string) string {
 
 // stepUp marks ann's test session as having stepped up at t.
 func (f *driveFixture) stepUp(at time.Time) {
+	proof := testProof(f.srv, f.ann.ID)
 	f.srv.sessMu.Lock()
 	defer f.srv.sessMu.Unlock()
 	tok := "session-token-" + f.ann.ID
 	sess := f.srv.sessions[tok]
-	sess.SteppedUpAt = at
+	sess.SteppedUpAt, sess.StepUpProof = at, proof
 	f.srv.sessions[tok] = sess
 }
 
@@ -714,6 +715,14 @@ func TestKyDriveGuestLinks(t *testing.T) {
 	if code, out := guest(7); code != 403 || out["code"] != "step_up_required" {
 		t.Fatalf("lapsed step-up: %d %v", code, out)
 	}
+	// Not knowing whether one still counts is not a reason to confirm again.
+	rotateOnly(t, f.srv, f.ann.ID)
+	f.stepUp(time.Now())
+	setMetaRow(t, f.srv, f.ann.ID, "subscriber_rotated_at", "unreadable")
+	if code, out := guest(7); code != 503 {
+		t.Fatalf("unreadable step-up: %d %v", code, out)
+	}
+	setMetaRow(t, f.srv, f.ann.ID, "subscriber_rotated_at", "0")
 	if len(f.drive.audiences) != 0 {
 		t.Fatalf("KyDrive was asked without a step-up: %v", f.drive.audiences)
 	}

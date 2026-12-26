@@ -70,7 +70,8 @@ export type PairingPanelProps = {
 export function PairingPanel({ onDevicesMayHaveChanged, onStatus }: PairingPanelProps) {
   const { ssoSession = false } = useAuth();
   const [password, setPassword] = useState("");
-  // The page's step-up is tried first; a refusal means it went stale.
+  // The page's step-up is tried first; a refusal means it went stale. A confirmation can lapse
+  // too, when the sign-in changes while it is checked: it is asked for again.
   const [needConfirm, setNeedConfirm] = useState(false);
   const [approvePassword, setApprovePassword] = useState("");
   const [needApproveConfirm, setNeedApproveConfirm] = useState(false);
@@ -113,7 +114,7 @@ export function PairingPanel({ onDevicesMayHaveChanged, onStatus }: PairingPanel
       const ttlSeconds = minted.pairingTtlSeconds ?? DEFAULT_PAIRING_TTL_SECONDS;
       if (minted.pairingToken) setPollUntilMs(Date.now() + ttlSeconds * 1000 + PENDING_WINDOW_MS);
     } catch (error: unknown) {
-      if (!confirm && isStaleStepUp(error)) {
+      if (isStaleStepUp(error)) {
         setNeedConfirm(true);
         onStatus("Your confirmation has expired. Confirm it is you to show a pairing code.");
       } else {
@@ -203,7 +204,7 @@ export function PairingPanel({ onDevicesMayHaveChanged, onStatus }: PairingPanel
       onStatus(decision === "approve" ? `${name} is paired.` : `${name} was denied and removed.`);
       if (decision === "approve") applyPairingStatus(null);
     } catch (error: unknown) {
-      if (decision === "approve" && !confirm && isStaleStepUp(error)) {
+      if (decision === "approve" && isStaleStepUp(error)) {
         setNeedApproveConfirm(true);
         setNeedConfirm(true);
         onStatus("Your confirmation has expired. Confirm it is you to approve the device.");

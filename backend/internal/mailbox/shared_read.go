@@ -6,6 +6,38 @@ import (
 	"errors"
 )
 
+var errNoHandOver = errors.New("mailbox: the shared layout does not hand mailboxes over yet")
+
+// GrantReads lets member, until now the mailbox's owner, go on reading the encrypted mail in
+// it, which has the outer subject sealed: the seal grants only the members besides the owner,
+// and members read nothing in plaintext. Drafts and Sent copies stay the owner's.
+func (s *Store) GrantReads(ctx context.Context, member, sealed string) error {
+	if s.shared != nil {
+		return errNoHandOver
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO shared_reads(member,message_id) SELECT ?,id FROM messages
+		WHERE raw IS NOT NULL AND subject=? AND folder NOT IN ('Drafts','Sent') ON CONFLICT DO NOTHING`, member, sealed)
+	return err
+}
+
+// DropReads takes member's grants away; their share in the mailbox has ended for good.
+func (s *Store) DropReads(ctx context.Context, member string) error {
+	if s.shared != nil {
+		return errNoHandOver
+	}
+	_, err := s.db.ExecContext(ctx, "DELETE FROM shared_reads WHERE member=?", member)
+	return err
+}
+
+// ReadGrants counts member's grants (a purge's final check).
+func (s *Store) ReadGrants(ctx context.Context, member string) (n int, err error) {
+	if s.shared != nil {
+		return 0, errNoHandOver
+	}
+	err = s.db.QueryRowContext(ctx, "SELECT count(*) FROM shared_reads WHERE member=?", member).Scan(&n)
+	return n, err
+}
+
 // ListShared lists only live messages with a grant from the incoming seal.
 func (s *Store) ListShared(ctx context.Context, member, folder string, before int64, limit int) ([]Message, error) {
 	folder, err := normalizeFolder(folder)
@@ -84,5 +116,13 @@ func (s *Store) RawShared(ctx context.Context, member, folder string, id int64) 
 	if err != nil {
 		return nil, err
 	}
-	return s.body(ctx, tx, id, raw, copyReadLimit(s.limits.MessageBytes, copyID))
+	b := storedBody{id: id, raw: raw}
+	if s.objects != nil && len(raw) == 0 {
+		// Which object in the same snapshot as the grant; its bytes after the transaction.
+		if b, err = bodyObject(ctx, tx, id); err != nil {
+			return nil, err
+		}
+	}
+	_ = tx.Rollback()
+	return s.resolve(ctx, b, copyReadLimit(s.limits.MessageBytes, copyID))
 }

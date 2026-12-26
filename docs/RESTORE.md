@@ -74,7 +74,7 @@ This resolver also sees IMAP, SMTP and WKD lookups. Verify container DNS with
   KyRecovery token under a distinct derivation label. Never replace this key.
 - Install-wide and per-user state.db snapshots including committed WAL rows,
   address books and other persistent state. Native-device secrets are in the
-  per-user databases. Capsules retain historical device/subscription evidence, but native restore revokes those registrations before publication. Pending encrypted pickup messages are included.
+  per-user databases. Capsules retain historical device/subscription evidence, but restore revokes those of every native mailbox and of every account that signs in through KyIdentity before publication; a local account keeps them. Pending encrypted pickup messages are included.
 - Scheduled mail (install-wide state.db, sealed under `SECRET_DIR/scheduled-send.key`;
   without that key it cannot be opened). Restore returns every waiting message to
   Drafts with the reason "restored from a backup" and marks interrupted ones
@@ -344,7 +344,13 @@ Do not prune while a restore reads the repository.
    browser push registrations and rotates the subscriber ID. Old device secrets,
    push-MFA approvers, enrollment acknowledgements and outstanding pairing tokens
    do not regain authority. Mail, pull-notification history and opaque wrapped
-   keys remain retained. After the account/device fence, remove each native CardDAV app-password hash; failure leaves staging held and unpublished. Legacy IMAP registrations and CardDAV credentials are unchanged.
+   keys remain retained. After the account/device fence, remove each native CardDAV app-password hash; failure leaves staging held and unpublished. The same goes for
+   every account that signs in through KyIdentity and has no native mailbox, on every
+   install: its devices, browser subscriptions, pairing tokens and CardDAV app password
+   are removed, also from a `state.json` that a server from before `state.db` left. The
+   install's own `state.json` loses them only if the administrator who would inherit it signs
+   in through KyIdentity. Those of a local account are unchanged. An account whose KyIdentity link was revoked, for example by
+   a change of identity provider, counts as local if it has a password of its own.
    After historical ownership and credential cleanup, restore atomically raises each published native subject’s existing directory ID-token cutoff to at least the current server time plus 31 seconds. This includes the accepted 30-second future clock skew; higher cutoffs and legacy directory entries remain unchanged. Earlier browser/device tokens are refused before grants. Wait for the cutoff interval to pass and obtain a new provider token after future recovery qualification. This does not prove fresh primary authentication or revoke local passwords/MFA recovery material. Missing authority or persistence failure keeps staging held and unpublished.
    Restore also rotates a separate mailbox reference generation, in every
    primary and extra mailbox, preserving the immutable encryption namespace. Native HTTP/notification references include
@@ -391,7 +397,7 @@ needs every provisioned key in `SECRET_DIR`. A hosted build has no `restore`
 command; use the API, and [this procedure](OPERATIONS.md#after-restoring-a-hosted-database)
 after its database was restored. Reads are not
 fenced and can mix two moments, so status is advisory; the release re-checks
-under its locks. Status shows reasons, never evidence, digests or nonces. `held:false` with `released:true` means a release completed: `resyncSubjects` lists active subjects still at their release floor, and `nextSteps` names the KyIdentity resync they need. `held:false` and `released:false` means there is nothing to release. Otherwise each
+under its locks. Status shows reasons, never evidence, digests or nonces. `held:false` with `released:true` means a release completed: `resyncSubjects` lists active subjects whose directory row is older than the evidence, and `nextSteps` names the KyIdentity resync they need. `held:false` and `released:false` means there is nothing to release. Otherwise each
 precondition of docs/NATIVE_RESTORE_RELEASE.md (#331) has `ok` and `reasons`:
 
 - `P1` stored evidence verifies and repair completed within its evidence window
@@ -405,7 +411,8 @@ precondition of docs/NATIVE_RESTORE_RELEASE.md (#331) has `ok` and `reasons`:
 - `P9` flags a hold with no native subjects; its release path comes later.
 - `checkedAtRelease:true` (`P4` floors, `P5` step-up, `P6` local-password
   administrator, `P8` fresh domain proof) can only be decided by the release
-  itself; `P8` lists each domain's last recorded proof.
+  itself; `P8` lists each domain's last recorded proof. While a repair in parts is running, `P3`
+  and `P7` say it too: they read every mailbox, and come back when the repair is done.
 
 `releaseEnabled` reports `KYPOST_NATIVE_RESTORE_RELEASE` (default off);
 `cloudflare` is `live`, `fenced` or `error` when Cloudflare receiving
@@ -416,7 +423,11 @@ the hold.
 
 Off unless `KYPOST_NATIVE_RESTORE_RELEASE=true`; while pending qualification,
 enable it only for a deliberate release. The signed evidence lives about five
-minutes, so script steps 2–5 and run them back to back:
+minutes, so script steps 2–5 and run them back to back.
+
+**A hosted cell, and a server with more than 256 people**, uses a
+[run in parts](#releasing-a-hosted-cell-or-more-than-256-people) instead of the steps here.
+People who left count too.
 
 1. Sign in as an unlinked local administrator with a password session
    (not native, not KySignOn). Verify a mail domain's DNS record is published.
@@ -433,15 +444,297 @@ minutes, so script steps 2–5 and run them back to back:
 The release deactivates non-native accounts whose subject the evidence shows
 inactive, demotes non-native administrators the evidence shows without the
 administrator role, signs both out, writes inactive subjects' directory rows
-inactive, records release floors and raises the ID-token fences. Then run a KyIdentity resync,
+inactive, records release floors and raises the ID-token fences. Then run a KyIdentity resync
+(not after a [run in parts](#releasing-a-hosted-cell-or-more-than-256-people), which began with one),
 restart the container to start receiving, and take over Cloudflare receiving
 explicitly if used. Quarantined mail stays quarantined; devices pair again.
 A `409` lists the failed preconditions and keeps the hold; one reading
-"interrupted" needs a new challenge, fresh evidence and repair; a `503` wrote
+"interrupted" needs a new challenge, fresh evidence and repair (a run in
+parts only a new statement: send the release again); a `503` wrote
 nothing, so retry. `200` with `confirmed:false` means released but not yet
 confirmed durable: repeat the request. A repeated request after success answers
-`alreadyReleased:true`. Do not downgrade below this version
+`alreadyReleased:true`. Until the release only KyIdentity decides about the accounts linked to
+it: changing their role or password, clearing their second factor, deactivating, reactivating,
+linking and unlinking answer `409` (`restore_held`), and nobody new gets an account by signing in. Do not downgrade below this version
 afterwards ([rollback](NATIVE_RESTORE_RELEASE.md#rollback)).
+
+### Releasing a hosted cell, or more than 256 people
+
+A run covers up to 10,000 people, in signed parts of 1,000. It has four hours from the challenge
+to the release (`run.expiresAt`; `run.secondsLeft` counts down). With 10,000 people, plan for
+about two hours; 2,000 take a few minutes. Measured with 1,050 people on one test
+machine: `fence-restored-database` 22 seconds, one repair between 40 seconds and a bit over two minutes. When the time is over the run ends, the hold
+stays and nothing has been opened: start a new run.
+
+**Start at a quiet hour.** While step 2 queues the resync, about 9 seconds for 10,000 people,
+sign-ins and token refreshes at KyIdentity wait, for every organisation, and fail after 5
+seconds. Never use two connections at once.
+
+You need a global administrator at KyIdentity and an administrator here:
+
+- **Hosted:** a staff administrator who signs in through KyIdentity. There are no local
+  administrators and no `authSecret`; leave that field out everywhere below. KyIdentity confirms
+  four of the steps instead ([how](#confirming-a-step-on-a-hosted-cell)). A staff administrator who has a
+  mailbox on this cell can't do it.
+- **Self-hosted:** an unlinked local administrator with a password session, who sends
+  `authSecret`, as [above](#releasing-the-hold).
+
+Before you start, have ready:
+
+- **The settings of the restored server**, all of them. A hosted server also needs
+  `KYPOST_INTERNAL_ENCRYPTION` and doesn't start without it
+  ([configuration](CONFIGURATION.md)).
+- **The published DNS record of at least one mail domain.** The release checks it afresh, on a
+  hosted server too.
+- **The ID of this server's connection:** at KyIdentity, Administration › Suite sync › ⋯ at this
+  server's connection › **Sign for a recovery** shows it. Compare the server's address beside it.
+- **The fingerprint of the pairing secret:** the SHA-256, in hexadecimal, of the secret as text.
+  Run this in KyPost's container, or with the same settings. It prints only the fingerprint, 64
+  characters. If it also shows an error, the file wasn't read and the number is worthless:
+
+  ```sh
+  if [ -n "$PAIRING_SECRET" ]; then printenv PAIRING_SECRET; else cat "${PAIRING_SECRET_FILE:-${SECRET_DIR:-/kypost/private}/pairing.key}"; fi |
+    sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | tr -d '\n' | sha256sum | cut -d' ' -f1
+  ```
+- **Your second factor, for every confirmation:**
+
+  | Where | What needs one |
+  | --- | --- |
+  | KyPost | challenge, repair, release, and `confirm` if you need it |
+  | KyPost, hosted | the members of each shared mailbox |
+  | KyIdentity | the resync, each part, and each statement for the release |
+
+  With 1,050 people, so two parts, that is three or four at KyPost and four at KyIdentity, and one
+  more for each shared mailbox. An older KyIdentity asks for none before the resync.
+  If KyIdentity says "Too many requests", wait a minute and a half and press Continue again.
+
+On a hosted cell, the status asks for an "active local-password administrator" under `P6` and in
+`nextSteps`. That is only for self-hosted servers; your staff administrator is right.
+
+`GET /api/admin/native-recovery/status` shows at any time where the run stands
+([what it says](#reading-release-status)). "The status" below means this answer. It reads every
+mailbox, which takes about a minute with thousands of people: ask only every few minutes, and let
+the proxy in front of KyPost wait two minutes for it.
+
+**KyPost's steps have no page.** Make the calls in the browser's console, with the
+[ready functions](#the-calls-in-the-browser) `step`, `look` and `file`; they also take care of the
+confirmations. The examples below use them.
+
+**KyIdentity's signed answers.** Steps 3 and 6 need them. At KyIdentity, a global administrator opens
+Suite sync › ⋯ at this server's connection › **Sign for a recovery**, pastes one request, checks
+what is shown and confirms. The dialog gives the answer to copy or to save as a file, ready to send
+to KyPost. Send it unchanged. The answers hold names and addresses: keep them on your own computer
+and delete them after the release. The routes behind the dialog, and the form of the answer for
+your own tools, are in KyIdentity's `KYPOST_RECOVERY_EVIDENCE.md`.
+
+After a restore KyIdentity usually shows this server's connection as `failing`. A run goes on
+all the same: it uses evidence version 2. Version 1, for self-hosted servers with up to 256
+people, is refused by KyIdentity until the connection works again.
+
+**Hosted: confirm the members of the shared mailboxes before the release**
+([how](#confirming-the-members-of-a-shared-mailbox)). The mailbox of an owner who was deleted since
+the backup passes only to somebody on a confirmed list, before or after the repair. If the owner
+was **erased** since then, the release is refused until the list is saved.
+
+1. **Challenge.** `POST /api/admin/native-recovery/challenge` with `{systemId, keyFingerprint}`,
+   self-hosted also `authSecret`: the ID of the connection and the fingerprint from above.
+   Needs a confirmation. The answer has `run`: the `nonce`, `expiresAt`, and in `requests` one ready request for each part.
+
+   ```js
+   run = (await step('challenge', { systemId: 'ID', keyFingerprint: 'FINGERPRINT' })).answer.run
+   ```
+2. **Resync.** Paste the first request into KyIdentity's dialog, as in step 3, and press **Start the
+   resync of this run** before you sign. Without it the release is refused: nobody would hear of a
+   person who joined after the backup. "Resync directory" in the menu there doesn't count,
+   because it doesn't name the run. Once for each run is enough.
+3. **Parts.** Get each entry of `requests` signed, one at a time, and send the saved file as it is to
+   `POST /api/admin/native-recovery/part`, in any order. This asks for no confirmation, but for
+   the administrator's session. `run.missingParts` in the status names what is still missing.
+
+   ```js
+   copy(JSON.stringify(run.requests[0]))  // then [1], and so on: paste it into the dialog, sign, save as file
+   await step('part', await file())       // choose the saved file
+   ```
+4. **People without a record.** `run.withoutRecord` lists people KyIdentity has no record of. A new
+   person's first update can take a minute, so look again first. Give whoever should have Mail
+   the app in KyIdentity. Confirm the others with
+   `POST /api/admin/native-recovery/confirm` and `{nonce, people}`, self-hosted also `authSecret`,
+   naming exactly the people listed. Needs a confirmation. They are paused, not ended: they can't
+   sign in, their mail waits at the sender, nothing is deleted, and the next update that gives them the app opens them again. To end
+   somebody's access for good, remove them in KyIdentity.
+
+   ```js
+   (await look()).run                                               // withoutRecord, missingParts, repaired …
+   await step('confirm', { nonce: run.nonce, people: ['ID', 'ID'] })  // only if somebody is listed
+   ```
+5. **Repair.** `POST /api/admin/native-recovery/repair` with `{}`, self-hosted `{authSecret}`, needs a
+   confirmation, answers `202` and goes on by itself, also after a restart of KyPost.
+   `run.repaired` of `run.people` shows how far it is, and
+   `run.failed` says why somebody could not be repaired; they are tried again every minute.
+   The repair ends every session from before it, on a hosted cell yours too: a
+   `401` in the middle means that your own account was just done. Reload the page to sign in again; the run goes on.
+   Then paste the functions again and set the nonce again: it is "Recovery run" in KyIdentity's dialog, and in
+   the saved file the `eventId` up to the point.
+
+   ```js
+   await step('repair', {})
+   run = { nonce: 'NONCE' }  // after signing in again
+   ```
+6. **Release.** When `run.repairedAt` is set, get KyIdentity's statement the same way, for the
+   request `{"version":2,"nonce":"…"}`. It is valid for 5 minutes, and your confirmation at KyPost
+   falls into them, so have the second factor at hand first. Then send it: `POST /api/admin/native-recovery/release` with
+   `{statement}`, self-hosted also `authSecret`, and on a server with the bundled receiver
+   `confirm`. Needs a confirmation, also within these 5 minutes. The refusal
+   says how many updates are still open and names the first 50 people. Wait and get a new
+   statement. If an update can't arrive, `confirm` with that `statement` pauses the people of this
+   run it names. Somebody who isn't in the run can't be confirmed: their update must arrive.
+   The release first reads every mailbox and account once. With 10,000 people that can take some
+   minutes, and at most nine. If your connection ends before the answer, look at the status: if
+   the server is still held, send the release again. A mailbox or account store it can't
+   read is named in the refusal and never left out: read the cause in the log and repair that store,
+   or restore again.
+
+   ```js
+   copy(JSON.stringify({ version: 2, nonce: run.nonce }))   // into the dialog, sign, save as file
+   await step('release', { statement: await file() })       // the file goes inside "statement"
+   ```
+7. **Start normally.** The server is released, but not finished. Stop KyPost, remove
+   `KYPOST_NATIVE_RESTORE_RELEASE`, run `kypost-server accept-replica-config` once and start again
+   ([the whole order](OPERATIONS.md#after-restoring-a-hosted-database)). Receiving starts only now.
+   Self-hosted with a single container, removing the variable and restarting is enough.
+8. **Look again after some minutes.** Whoever joined after the backup gets a mailbox by itself
+   after this start: with 130 people it took seconds, with 1,050 not quite two minutes. A run in
+   parts needs no second resync, because step 2 was it.
+
+While the server is held, an administrator can't reset passwords. A hosted server has no such
+route at any time and answers `404`; a self-hosted one answers `409` for accounts linked to
+KyIdentity.
+
+KyPost does with each person what KyIdentity signed:
+
+| KyIdentity says | In KyPost |
+| --- | --- |
+| active | the account is open; the person signs in again |
+| inactive with `access_ended`, or deleted | the access ends |
+| inactive because the app is off, without a reason, or with a reason this version doesn't know | paused, nothing is deleted |
+| no record | the release waits until an update comes or you confirm; then paused |
+
+**Phones after a restore.** The phones of everybody with a mailbox on this server have to sign in or be
+paired again: the restore removes them. It keeps a note of each for 100 days: the phone's ID, the hash
+of its secret, the account, the KyIdentity sign-in it belonged to with the time of that, and the day.
+A note lets nobody in. It only lets the server answer that phone:
+
+| When | What the phone hears |
+| --- | --- |
+| while the restore hold stands | try again later |
+| afterwards, if its person has access | sign in again; it keeps its mail |
+| afterwards, if their access ended or they were deleted | erase the mail |
+
+**One phone somebody removed after the backup is not told to erase its mail** when its person still has
+access: KyPost no longer knows about that removal. Such a phone gets nothing new, but keeps
+what it had already stored. So tell people to remove a lost phone again, in case it was
+paired again since, and to erase it with the phone's own remote erase. The same is true for a phone
+that was paired after the backup, and for one from a backup made by a version before this one that had
+no place for the note.
+
+#### Confirming a step on a hosted cell
+
+Do everything from one browser, signed in to KyPost there, for example with `fetch` in its
+console; the session belongs to that browser. Every `POST` carries the header `X-CSRF-Token` with the
+`csrfToken` that `GET /api/auth/csrf` answers. Steps 1, 4, 5 and 6 need a confirmation:
+
+1. Send the request. The first answer is `403` with `"error":"sso_step_up_required"` and a `challenge`.
+2. `POST /api/auth/oidc/step-up` with `{"challenge":"…"}`, and open the `authorizeUrl` of the answer in
+   the same browser. Sign in at KyIdentity again, with your second factor: a password alone isn't
+   enough. The page then says "Identity confirmed"; a tab that a script opened closes by itself.
+3. Within a minute, send exactly the same request again, byte for byte, with the header `X-Kypost-Step-Up` and the
+   `challenge` in it.
+
+You have 5 minutes for all three. A confirmation counts for that one request, once: to send it
+again, or with another statement, start at 1. `401` means that your session has ended: sign in, then start at 1.
+
+#### The calls in the browser
+
+Open the console of a tab that is signed in to KyPost as the administrator, and paste this. It
+sends nothing by itself. Reloading the page forgets it.
+
+```js
+post = async (url, body, more = {}) => {
+  const { csrfToken } = await (await fetch('/api/auth/csrf')).json();
+  const r = await fetch(url, { method: 'POST', body, headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken, ...more } });
+  const text = await r.text();
+  try { return { status: r.status, answer: JSON.parse(text) }; } catch { return { status: r.status, answer: text }; }
+};
+step = async (name, fields, more = {}) => {
+  const url = name[0] === '/' ? name : '/api/admin/native-recovery/' + name, body = JSON.stringify(fields), first = await post(url, body, more);
+  if (first.answer.error !== 'sso_step_up_required') return first;
+  const { challenge } = first.answer, start = await post('/api/auth/oidc/step-up', JSON.stringify({ challenge }));
+  if (!start.answer.authorizeUrl) return start;
+  if (!window.open(start.answer.authorizeUrl)) return 'The browser blocked the new tab. Allow it for this address and send the step again.';
+  alert('Confirm in the new tab. Press OK here when it has closed or says "Identity confirmed".');
+  return post(url, body, { ...more, 'X-Kypost-Step-Up': challenge });
+};
+look = async () => (await fetch('/api/admin/native-recovery/status')).json();
+file = () => new Promise((done) => {
+  const i = document.createElement('input');
+  i.type = 'file';
+  i.onchange = async () => done(JSON.parse(await i.files[0].text()));
+  i.click();
+});
+```
+
+- Each `step` answers `{status, answer}`. `200` is done, `202` goes on in the background, `409`
+  gives the reasons, `401` means sign in again.
+- `look()` answers [the status](#reading-release-status).
+- After signing in, KyPost may show "Set up email encryption". Leave it: the console works there too.
+- Self-hosted, add `authSecret` to the fields: `step('repair', { authSecret: '…' })`. The console
+  keeps what you type, so clear it afterwards.
+- For a server that uses [the steps for up to 256 people](#releasing-the-hold): sign
+  `{"nonce":"…","subjects":["…"]}` from the challenge, and send
+  `step('evidence', { ...await file(), authSecret: '…' })`.
+
+#### Confirming the members of a shared mailbox
+
+The restore takes every list of members away, because it can't know who lost access after the
+backup. The report of `fence-restored-database` has the old lists under `sharedMailboxes`: `org`,
+`mailbox` and `members`, all as IDs. There is no page for this; use the functions above.
+
+1. Look up who the IDs are, for one organisation at a time:
+
+   ```js
+   org = { 'X-Ky-Org': 'ORG' }
+   await (await fetch('/api/admin/mailboxes', { headers: org })).json()  // the mailboxes: addresses, and the owner as "user"
+   await (await fetch('/api/users', { headers: org })).json()            // the people: "id" and "ssoUsername"
+   ```
+2. **Ask the organisation's administrator who should have access today**, by name. Don't save the
+   old list unchecked: it may hold somebody whose access was taken away since the backup.
+   Whoever is on the list can read new mail of the mailbox, and the member with the oldest
+   account becomes its owner if the owner is gone.
+3. Save the list. It replaces the whole list and leaves out the owner. Needs a confirmation.
+
+   ```js
+   await step('/api/admin/mailboxes/MAILBOX/members', { members: ['ID', 'ID'] }, org)
+   ```
+
+   If the owner is gone, the mailbox passes on at once: the answer may then name the former owner,
+   and the look-up of step 1 shows the new one.
+
+   An empty list, `members: []`, says that nobody else has access. **The mailbox of an erased
+   owner is then erased too**, with its mail.
+4. Note who confirmed it, and when.
+
+**What the server says.** For an erased owner, KyPost's log says "an erasure waits: confirm who has
+access to the mailbox, or that nobody has", with the mailbox's ID. The status doesn't name it. The
+refusal of the release only says that KyIdentity has not been read in full since the restore. About
+a minute after the last list is saved, KyPost goes on by itself.
+
+#### Signing in again
+
+**After `fence-restored-database` and after the release, wait about half a minute before signing in
+through KyIdentity.** Both refuse every sign-in from before them, with about 30 seconds to spare for clocks
+that differ. Whoever is too quick reads "your directory access changed. Sign in again". No access is
+lost: signing in again a minute later works. The repair of your own account only ends your session;
+sign in again right away. If it changed your role or access, a sign-in from before it is refused too.
 
 Read the [pinned identity authority findings](NATIVE_RESTORE_AUTHORITY.md) before changing hold release: ordinary KyIdentity resync does not establish complete offboarding evidence.
 
@@ -450,7 +743,9 @@ Replaying an already-applied directory revision is insufficient to repair
 restored user access. An older database also rewinds message IDs while retaining
 its namespace: the separate wire-reference generation rejects stale client
 references without changing cryptographic bindings. Outbox recovery preserves interrupted/uncertain claims and quarantines restored
-queued/retryable deliveries; a hold release never requeues them. See [outbox qualification](NATIVE_OUTBOX.md).
+queued/retryable deliveries; a hold release never requeues them. Within about an hour after the release
+they [come back to their senders](NATIVE_OUTBOX.md#messages-that-nobody-confirms), who read that a message
+may have arrived all the same. See [outbox qualification](NATIVE_OUTBOX.md).
 
 Private staging establishes the process-crash publication boundary, not whole-tree
 power-loss durability: extraction does not fsync every restored file/directory.
@@ -459,13 +754,76 @@ stages for inspection; deleting directories by prefix can erase mailbox data.
 Rollback keeps services stopped and retains the original volumes and failed
 staging; use a compatible binary, not an older writer that discards ownership.
 
-Native restore always revokes its historical device pairings. If compromise prompted
-recovery, also revoke affected legacy-account devices through Security, revoke old KyRecovery tokens at KyRecovery and pair again to the
+Restore always revokes the device pairings and CardDAV app passwords of native mailboxes
+and of accounts that sign in through KyIdentity: those people pair their phones and set up
+calendar and contacts apps again. If compromise prompted
+recovery, also revoke affected local-account devices through Security, revoke old KyRecovery tokens at KyRecovery and pair again to the
 same key. For a file-backed pairing secret, stop services and remove
 `/kypost/private/pairing.key` to generate a replacement on the next start; an explicit
 PAIRING_SECRET must instead be rotated in `.env`. Rotate externally issued relay
 credentials at their provider and update the matching protected configuration.
 Never regenerate native-relay.key, imap-config.key or totp-secret.key: doing so strands encrypted data.
+
+### The bucket is lost
+
+For a hosted cell whose object storage is gone or can't be trusted any more, while a copy of the
+bucket and backups of the database exist. The database and the files come back together: the files
+from the copy into a **new** bucket, the database restored to a time that fits them.
+
+**What a copy must have**
+
+- Every object under the cell's prefix (`KYPOST_S3_PREFIX`), **with exactly the same key**. A
+  message is sealed to its key, so a file under another name never opens. The prefix, the cell and
+  the IDs in the key stay; only the bucket and the endpoint may change.
+- `<prefix>/cells/` holds the messages, `<prefix>/restore/` the marks of the [start
+  check](OPERATIONS.md#the-start-check-for-a-restored-database). Copy both.
+
+**Which time to restore the database to**
+
+Not later than the **start** of the last copy that finished. A message's file is stored before the
+database names it, so everything the database knew when the copy began is in the copy. The end of
+the copy is too late: messages that arrived meanwhile may be missing. An earlier time works too,
+up to 30 days: KyPost keeps the files of deleted messages that long. Files of a person or an
+organisation that was erased in between may be missing.
+
+**Steps**
+
+1. Keep every KyPost process stopped.
+2. Create the new bucket like the old one: private, versioning on, old versions kept for 35 days
+   ([object retention](STORAGE-AND-RECOVERY.md#hosted-object-retention)), and an app key that
+   can't delete versions. KyPost checks at its start only that versioning is on. Read the other
+   settings back yourself.
+3. Copy the files into it, compare the number of objects and their sizes with the copy, and let
+   the copying tool check its checksums.
+4. Restore the database to the time above.
+5. Set the new bucket and endpoint and run `kypost-server fence-restored-database`, as after
+   [every restore of a hosted database](OPERATIONS.md#after-restoring-a-hosted-database). **The
+   start check can't replace this here:** if the mark is missing from the copy, or isn't newer
+   than the database's, KyPost would start as if nothing had happened.
+6. Read `missingBodies` in its report before you run it again with `--confirm`: messages per
+   mailbox whose file isn't in the bucket. The command doesn't refuse because of it. If nearly all
+   are missing, the prefix, the cell or the bucket is wrong. If some are, look for them in the
+   copy first. It looks only for the name; a damaged file shows when the message is opened.
+7. Run `kypost-server accept-replica-config`, because the bucket is a setting that every replica
+   must share.
+8. Start KyPost and [release the cell](#releasing-a-hosted-cell-or-more-than-256-people).
+
+**Afterwards**
+
+- A message whose file is missing counts as lost after about an hour and opens again as soon as
+  the file is back under its key. If no older message of that mailbox can be read, nothing counts
+  as lost and the mailbox takes no new mail until a file is back; the log says so every hour
+  ([lost message bodies](OPERATIONS.md#lost-message-bodies)).
+- Files that are newer than the database belong to no message. They do no harm and are deleted
+  after 30 days. Mail that arrived after the restored time can't be brought back from them.
+- Until the release, KyPost still deletes files that were already due, and the files of
+  organisations that the database lists as deleted. It only hides them; the bucket keeps them for
+  35 days.
+- The 35 days start anew: versions from before the loss are not in the new bucket.
+
+Rehearsed with a few messages, copied with `rclone copy --checksum` into a new bucket after the old one
+was gone, and with a cell of 1,050 people. Not rehearsed: a copy at another provider, a large
+bucket, and a message that stays without its file.
 
 ## Storage format migration
 

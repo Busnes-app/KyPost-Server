@@ -1,6 +1,7 @@
 package sso
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"slices"
@@ -26,19 +27,21 @@ type NativeRestoreReleaseCheck struct {
 type NativeRestoreReleaseStatus struct {
 	Held           bool                        `json:"held"`
 	Released       bool                        `json:"released"`
-	ResyncSubjects []string                    `json:"resyncSubjects,omitempty"` // active floors no newer revision has passed yet
+	ResyncSubjects []string                    `json:"resyncSubjects,omitempty"` // active in the evidence, but their row is behind it
 	Epoch          string                      `json:"epoch,omitempty"`
 	Preconditions  []NativeRestoreReleaseCheck `json:"preconditions"`
 	ReleaseEnabled bool                        `json:"releaseEnabled"`
 	Cloudflare     string                      `json:"cloudflare,omitempty"` // live, fenced or error; omitted when not configured
 	NextSteps      []string                    `json:"nextSteps"`
+	Run            *NativeRecoveryRunStatus    `json:"run,omitempty"` // the open run of version 2
+	Unread         error                       `json:"-"`             // why mailboxes could not be read, for the log
 }
 
 // NativeRestoreReleaseStatus changes no state and takes no locks; SQLite may
 // create -shm/-wal companions beside mailbox databases. Lock-free reads can
 // mix two moments, so status is advisory: the release re-checks the same
 // functions under its fences. It never runs DNS.
-func (s *LifecycleStore) NativeRestoreReleaseStatus(stateRoot, secretDir string, settings SSOSettings, key []byte, accounts []users.User, now time.Time) NativeRestoreReleaseStatus {
+func (s *LifecycleStore) NativeRestoreReleaseStatus(ctx context.Context, stateRoot, secretDir string, settings SSOSettings, key []byte, accounts []users.User, now time.Time) NativeRestoreReleaseStatus {
 	st := NativeRestoreReleaseStatus{Preconditions: []NativeRestoreReleaseCheck{}, NextSteps: []string{}}
 	enabled, flagErr := config.NativeRestoreReleaseEnabled()
 	st.ReleaseEnabled = enabled
@@ -62,9 +65,33 @@ func (s *LifecycleStore) NativeRestoreReleaseStatus(stateRoot, secretDir string,
 	}
 
 	f, loadErr := s.load()
-	current, revisions, _, inputErr := s.nativeRecoveryInputs(stateRoot, settings, key, accounts)
 	var journal, authority []string
+	var current NativeRecoveryChallenge
+	var revisions map[string]int64
+	var inputErr error
+	run, progress, open, runErr := s.loadRecoveryRun(ctx)
+	if open {
+		current, inputErr = s.runInputs(run.recoveryRun, settings, key, accounts, f)
+	} else {
+		current, revisions, _, inputErr = s.nativeRecoveryInputs(stateRoot, settings, key, accounts)
+	}
 	switch {
+	case runErr != nil:
+		journal, authority = []string{"the recovery run is unreadable"}, []string{"the recovery run is unreadable"}
+	case open && loadErr == nil && inputErr == nil:
+		var err error
+		if st.Run, err = s.NativeRecoveryRun(ctx); err == nil {
+			err = s.recoveryRunReasons(stateRoot, settings, key, run.recoveryRun, now)
+		}
+		if err == nil {
+			journal, authority, _, err = s.runReleaseReasons(ctx, f, run, progress, current.Subjects, accounts, nil)
+		}
+		var refused *NativeRecoveryRefusedError
+		if errors.As(err, &refused) {
+			journal, authority = refused.Reasons, []string{"no repair to compare with current authority"}
+		} else if err != nil {
+			journal, authority = []string{"the recovery run is unreadable"}, []string{"the recovery run is unreadable"}
+		}
 	case loadErr != nil:
 		journal, authority = []string{"sso-lifecycle.json is unreadable"}, []string{"sso-lifecycle.json is unreadable"}
 	case errors.Is(inputErr, errNativeRecoveryNoSubjects):
@@ -81,9 +108,19 @@ func (s *LifecycleStore) NativeRestoreReleaseStatus(stateRoot, secretDir string,
 	check("P1", journal)
 	check("P2", authority)
 
-	q, qualErr := checkRestoreQualification(s, stateRoot)
+	// P3 reads every mailbox: not each time somebody asks how far a large repair is.
+	repairing := st.Run != nil && st.Run.SecondsLeft > 0 && st.Run.RepairRequestedAt != nil && st.Run.RepairedAt == nil
+	const afterRepair = "checked again when the repair is done"
+	var q NativeRestoreQualification
+	var qualErr error
+	if !repairing {
+		q, qualErr = checkRestoreQualification(s, ctx, stateRoot)
+		st.Unread = qualificationCause(qualErr)
+	}
 	var unqualified *NativeRestoreUnqualifiedError
-	if errors.As(qualErr, &unqualified) {
+	if repairing {
+		atRelease("P3", afterRepair)
+	} else if errors.As(qualErr, &unqualified) {
 		check("P3", unqualified.Reasons)
 	} else if qualErr != nil {
 		check("P3", []string{"restore qualification cannot be checked"})
@@ -98,7 +135,12 @@ func (s *LifecycleStore) NativeRestoreReleaseStatus(stateRoot, secretDir string,
 	if f.RecoveryReceipt != nil {
 		challenge = &f.RecoveryReceipt.Challenge
 	}
-	if !q.CreatedAt.IsZero() && q.Epoch != st.Epoch {
+	if open {
+		challenge = &NativeRecoveryChallenge{CreatedAt: run.CreatedAt}
+	}
+	if repairing {
+		atRelease("P7", afterRepair)
+	} else if !q.CreatedAt.IsZero() && q.Epoch != st.Epoch {
 		check("P7", []string{"not evaluated: the qualification marker belongs to another restore epoch (P3)"})
 	} else {
 		check("P7", s.nativeRestoreTokenFenceReasons(f, q, challenge))
@@ -126,8 +168,10 @@ func (s *LifecycleStore) NativeRestoreReleaseStatus(stateRoot, secretDir string,
 	}
 	if errors.Is(inputErr, errNativeRecoveryNoSubjects) {
 		st.NextSteps = append(st.NextSteps, "This hold has no native subjects; wait for the zero-subject release path.")
+	} else if st.Run != nil && st.Run.SecondsLeft > 0 {
+		st.NextSteps = append(st.NextSteps, st.Run.nextStep())
 	} else if failed("P1") || failed("P2") || failed("P7") || failed("P9") {
-		st.NextSteps = append(st.NextSteps, "Request a new recovery challenge, import fresh KyIdentity evidence and run repair within the evidence window (POST /api/admin/native-recovery/challenge, /evidence, /repair).")
+		st.NextSteps = append(st.NextSteps, "Request a new recovery challenge, import fresh KyIdentity evidence and run repair within the evidence window (POST /api/admin/native-recovery/challenge, /evidence or, when the challenge came in parts, /part, then /repair).")
 	}
 	if failed("P8") {
 		st.NextSteps = append(st.NextSteps, "Configure a mail domain; release needs fresh DNS proof for at least one.")
@@ -150,7 +194,7 @@ func (s *LifecycleStore) NativeRestoreReleaseStatus(stateRoot, secretDir string,
 }
 
 // releasedStatus reports no hold: released or never held. After a release the
-// resync step stays until every active floor has a newer directory revision.
+// status lists who waits for a newer number, and asks for a resync while one is missing.
 func (s *LifecycleStore) releasedStatus(st NativeRestoreReleaseStatus, stateRoot string, settings SSOSettings) NativeRestoreReleaseStatus {
 	record, released, err := s.NativeRestoreReleased(stateRoot)
 	switch {
@@ -167,9 +211,16 @@ func (s *LifecycleStore) releasedStatus(st NativeRestoreReleaseStatus, stateRoot
 		st.NextSteps = append(st.NextSteps, "sso-lifecycle.json is unreadable; preserve it and repair.")
 		return st
 	}
+	// After version 1 nothing proves a resync but newer numbers, so the step stays until then.
+	resync := false
 	for k, floor := range f.ReleaseFloors {
 		issuer, subject, _ := strings.Cut(k, "\x00")
-		if floor.Active && issuer == settings.IssuerURL && f.Directory[k].Revision <= floor.Revision {
+		d := f.Directory[k]
+		if floor.Active && issuer == settings.IssuerURL && !record.Resynced && d.Revision <= floor.Revision {
+			resync = true
+		}
+		// A row at the floor's own revision is the evidence's state, unless it is inactive.
+		if floor.Active && issuer == settings.IssuerURL && (floor.refuses(d.Revision, true) || d.Revision == floor.Revision && !d.Active) {
 			st.ResyncSubjects = append(st.ResyncSubjects, subject)
 		}
 	}
@@ -179,6 +230,8 @@ func (s *LifecycleStore) releasedStatus(st NativeRestoreReleaseStatus, stateRoot
 	}
 	if len(st.ResyncSubjects) != 0 {
 		st.NextSteps = append(st.NextSteps, "Run a KyIdentity resync now: the listed subjects cannot be provisioned or reactivated until KyIdentity sends a newer revision.")
+	} else if resync {
+		st.NextSteps = append(st.NextSteps, "Run a KyIdentity resync now: people who joined after the backup are missing until then.")
 	}
 	st.NextSteps = append(st.NextSteps,
 		"Restart the container: receiving starts only on restart.",

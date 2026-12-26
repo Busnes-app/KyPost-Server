@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"regexp"
 	"sync"
@@ -18,11 +19,12 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
+// withBookMember admits a hosted member's browser. An export-only session may only read.
 func (s *Server) withBookMember(next http.HandlerFunc) http.HandlerFunc {
 	return s.withAuth(func(w http.ResponseWriter, r *http.Request) {
 		ac, _ := authContextFromContext(r.Context())
 		sess, _, ok := s.sessionOf(r)
-		if !ok || !ac.SSOSession || ac.ExportOnly || sess.SSOAppAdmin || sess.SSO.Subject == "" {
+		if !ok || !ac.SSOSession || ac.ExportOnly && r.Method != http.MethodGet || sess.SSOAppAdmin || sess.SSO.Subject == "" {
 			http.Error(w, "hosted member session required", http.StatusForbidden)
 			return
 		}
@@ -45,7 +47,7 @@ func (s *Server) withNativeBookMember(next http.HandlerFunc) http.HandlerFunc {
 			writeUnavailable(w)
 			return
 		}
-		if !user.Active || user.Role == users.RoleAdmin || user.OrgID != ac.OrgID || user.SSOSub != ac.bookSubject {
+		if !user.Active || user.Paused || user.Role == users.RoleAdmin || user.OrgID != ac.OrgID || user.SSOSub != ac.bookSubject {
 			writeNativeError(w, http.StatusForbidden, "native_book_required")
 			return
 		}
@@ -53,7 +55,7 @@ func (s *Server) withNativeBookMember(next http.HandlerFunc) http.HandlerFunc {
 	})
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if !s.nativeAppLinksReady() {
+		if !s.nativeSignInReady() {
 			http.NotFound(w, r)
 			return
 		}
@@ -125,15 +127,19 @@ func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 		defer release()
 	}
 	store, err := s.contactsFor(r)
-	if err != nil {
-		http.Error(w, "contacts unavailable", documentStatus(err, http.StatusInternalServerError))
+	empty := errors.Is(err, fs.ErrNotExist) // exportOnlyFinds
+	if err != nil && !empty {
+		http.Error(w, "contacts unavailable", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	var frozen *groups.Store
 	if r.Method == http.MethodGet || native {
-		snap, err := store.Snapshot()
-		if err != nil {
-			http.Error(w, "contacts unavailable", documentStatus(err, http.StatusInternalServerError))
+		var snap contacts.Snapshot
+		if !empty {
+			snap, err = store.Snapshot()
+		}
+		if err != nil && !empty {
+			http.Error(w, "contacts unavailable", documentStatus(w, err, http.StatusInternalServerError))
 			return
 		}
 		var legacyGroups []groups.Group
@@ -143,8 +149,8 @@ func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 				frozen = gs
 				legacyGroups, err = gs.List()
 			}
-			if err != nil {
-				http.Error(w, "contact groups unavailable", documentStatus(err, http.StatusInternalServerError))
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				http.Error(w, "contact groups unavailable", documentStatus(w, err, http.StatusInternalServerError))
 				return
 			}
 		}
@@ -222,7 +228,7 @@ func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		http.Error(w, "could not save contacts", documentStatus(err, http.StatusInternalServerError))
+		http.Error(w, "could not save contacts", documentStatus(w, err, http.StatusInternalServerError))
 		return
 	}
 	// Hosted mode has no plaintext group writers. Retire the frozen legacy
@@ -303,8 +309,12 @@ func (s *Server) bookPhoto(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		body, err := vol.OpenDocument(s.userContactPhotoPath(ac.UserID, ref)).Read()
-		if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
 			http.NotFound(w, r)
+			return
+		}
+		if err != nil { // the photo may be there: an export must not leave it out as lost
+			http.Error(w, "contact photo unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string][]byte{"envelope": body})

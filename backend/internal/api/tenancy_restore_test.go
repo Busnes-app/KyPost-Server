@@ -115,11 +115,24 @@ func TestRestoreReleaseWaitsForKyIdentity(t *testing.T) {
 		t.Fatal("receiving did not answer a temporary refusal for an unconfirmed org")
 	}
 
+	// A hold that can't be read has no epoch: nothing is asked and nothing recorded.
+	asked := idp.lastSince()
+	if err := srv.restoreReads(ctx, "", time.Now()); err == nil || idp.lastSince() != asked {
+		t.Fatal("a restore read ran without the hold's epoch", err)
+	}
+	if read, err := tenancy.RestoreRead(ctx, px.db, ""); err != nil || read {
+		t.Fatal("a read was recorded for a hold nobody could read", err)
+	}
+
 	// KyIdentity answers: org A was deleted and B's member erased after the backup.
 	idp.mu.Lock()
 	idp.erased = []erasedSubject{{Sub: "member-b", OrgID: orgB, Revision: 1}}
 	idp.mu.Unlock()
 	idp.set(0, listed(orgA, suitedir.OrgDeleted, 5), listed(orgB, suitedir.OrgActive, 6))
+	// Staff confirmed that nobody but the erased member had access to their other mailbox.
+	if err := tenancy.SetMailboxMembers(ctx, px.db, px.b.extra, nil); err != nil {
+		t.Fatal(err)
+	}
 	if err := srv.restoreReads(ctx, epoch, time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +165,7 @@ func TestRestoreReleaseWaitsForKyIdentity(t *testing.T) {
 	}
 	if staged {
 		// The purged mailboxes leave the restore qualification; every other one keeps it.
-		q, err := srv.ssoLifecycle.CheckNativeRestoreQualification(srv.stateDir)
+		q, err := srv.ssoLifecycle.CheckNativeRestoreQualification(t.Context(), srv.stateDir)
 		if err != nil {
 			t.Fatal("the purges after the restore broke its qualification:", err)
 		}
@@ -176,7 +189,7 @@ func TestRestoreReleaseWaitsForKyIdentity(t *testing.T) {
 		if err := mailbox.RotateRestoredMessageReferences(filepath.Join(survivors[0].Dir, "mailbox", "mailbox.db"), survivors[0].Source); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := srv.ssoLifecycle.CheckNativeRestoreQualification(srv.stateDir); err == nil || !strings.Contains(err.Error(), "reference generation changed") {
+		if _, err := srv.ssoLifecycle.CheckNativeRestoreQualification(t.Context(), srv.stateDir); err == nil || !strings.Contains(err.Error(), "reference generation changed") {
 			t.Fatal("a surviving mailbox passed with a changed generation:", err)
 		}
 	}
@@ -282,7 +295,7 @@ func TestRestoreHoldInDocumentsIsSeenByRelease(t *testing.T) {
 	if w := fx.staffCall(staff, http.MethodPost, "/api/admin/native-recovery/release", `{}`, ""); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "KyIdentity has not been read in full since this restore") {
 		t.Errorf("release: %d %s, want the KyIdentity gate", w.Code, w.Body)
 	}
-	if st := fx.srv.ssoLifecycle.NativeRestoreReleaseStatus(fx.srv.stateDir, t.TempDir(), fx.srv.ssoStore.Load(), nil, nil, time.Now()); !st.Held || st.Epoch != epoch {
+	if st := fx.srv.ssoLifecycle.NativeRestoreReleaseStatus(t.Context(), fx.srv.stateDir, t.TempDir(), fx.srv.ssoStore.Load(), nil, nil, time.Now()); !st.Held || st.Epoch != epoch {
 		t.Errorf("status: held %v epoch %q, want held %q", st.Held, st.Epoch, epoch)
 	}
 }

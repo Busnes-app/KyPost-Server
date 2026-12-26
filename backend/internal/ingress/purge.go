@@ -5,17 +5,35 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 )
 
 // The org purge's receiving steps (tenancy design, "Purge (`deleted`)" step 2). Multi-tenant
 // only.
 
-// PurgeMailboxes deletes the mailboxes' routes and bindings in one transaction. A
-// delivery bound only to these mailboxes is archived as discarded, so its bytes go and an
-// exact replay is still recognised (ScrubArchived later drops its recipients); a delivery
-// shared with another mailbox loses only these bindings.
+// PurgeMailboxes deletes the mailboxes' routes and bindings, purgeMailboxesAtOnce to a
+// transaction, so arrivals go on in between. A delivery bound only to these mailboxes is
+// archived as discarded, so its bytes go and an exact replay is still recognised
+// (ScrubArchived later drops its recipients); a delivery shared with another mailbox loses
+// only these bindings.
 func (s *Store) PurgeMailboxes(ctx context.Context, mailboxes []string) error {
+	purged := make(map[string]bool, len(mailboxes))
+	for _, m := range mailboxes {
+		purged[m] = true
+	}
+	for some := range slices.Chunk(mailboxes, purgeMailboxesAtOnce) {
+		if err := s.purgeMailboxes(ctx, some, purged); err != nil {
+			return err
+		}
+	}
+	s.scrub(ctx)
+	return nil
+}
+
+const purgeMailboxesAtOnce = 100
+
+func (s *Store) purgeMailboxes(ctx context.Context, mailboxes []string, purged map[string]bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -42,7 +60,7 @@ func (s *Store) PurgeMailboxes(ctx context.Context, mailboxes []string) error {
 		}
 	}
 	for k, owners := range bound {
-		if !slices.ContainsFunc(owners, func(m string) bool { return !slices.Contains(mailboxes, m) }) {
+		if !slices.ContainsFunc(owners, func(m string) bool { return !purged[m] }) {
 			if err := archive(ctx, tx, s.postgres, "INSERT", "discarded", "gateway=? AND id=?", k.gateway, k.id); err != nil {
 				return err
 			}
@@ -65,81 +83,141 @@ func (s *Store) PurgeMailboxes(ctx context.Context, mailboxes []string) error {
 			return err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	s.scrub(ctx)
-	return nil
-}
-
-// ScrubArchived removes every recipient gone reports from the tombstones' recipient lists
-// (purge step 4, after the addresses are tombstoned). The tombstone itself stays.
-// ponytail: scans every tombstone per purge; an index by recipient is the upgrade if
-// purges get slow.
-func (s *Store) ScrubArchived(ctx context.Context, gone func(address string) (bool, error)) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	type row struct{ gateway, id, recipients string }
-	var changed []row
-	if err := eachArchived(ctx, tx, func(gateway, id, recipients string) error {
-		kept, err := keep(recipients, gone)
-		if err == nil && kept != recipients {
-			changed = append(changed, row{gateway, id, kept})
-		}
-		return err
-	}); err != nil {
-		return err
-	}
-	for _, r := range changed {
-		if _, err := tx.ExecContext(ctx, "UPDATE archived SET recipients=? WHERE gateway=? AND id=?", r.recipients, r.gateway, r.id); err != nil {
-			return err
-		}
-	}
 	return tx.Commit()
 }
 
-// PurgeLeft counts the mailboxes' routes, bindings, sealed copies, receipt bindings and delivery orgs, and archived recipients gone reports.
-func (s *Store) PurgeLeft(ctx context.Context, mailboxes []string, gone func(address string) (bool, error)) (int, error) {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = tx.Rollback() }()
+// ScrubArchived removes every recipient gone reports from the tombstones' recipient lists
+// (purge step 4, after the addresses are tombstoned). The tombstone itself stays. only names
+// the addresses to look for; nil reads every tombstone. Each page commits on its own, and
+// only one with something to remove takes the writer lock: arrivals go on, and a repeat
+// finds the finished pages clean.
+func (s *Store) ScrubArchived(ctx context.Context, only []string, gone func(address string) bool) error {
+	dirty := func(r archivedRecipients) bool { return keep(r.recipients, gone) != r.recipients }
+	return s.archivedPages(ctx, only, func(page []archivedRecipients) error {
+		if !slices.ContainsFunc(page, dirty) {
+			return nil
+		}
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		// Again under the writer lock: another purge may have changed the same rows.
+		page = slices.DeleteFunc(page, func(r archivedRecipients) bool { return !dirty(r) })
+		keys := make([]any, 0, 2*len(page))
+		for _, r := range page {
+			keys = append(keys, r.gateway, r.id)
+		}
+		page, err = readArchived(ctx, tx, "", "(gateway,id) IN (VALUES (?,?)"+strings.Repeat(",(?,?)", len(page)-1)+")", keys...)
+		if err != nil {
+			return err
+		}
+		page = slices.DeleteFunc(page, func(r archivedRecipients) bool { return !dirty(r) })
+		if len(page) == 0 {
+			return nil
+		}
+		args := make([]any, 0, 3*len(page))
+		for _, r := range page {
+			args = append(args, r.gateway, r.id, keep(r.recipients, gone))
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE archived SET recipients=v.column3 FROM (VALUES (?,?,?)"+strings.Repeat(",(?,?,?)", len(page)-1)+") AS v WHERE archived.gateway=v.column1 AND archived.id=v.column2", args...); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
+// PurgeLeft counts the mailboxes' routes, bindings, sealed copies, receipt bindings and
+// delivery orgs, and archived recipients gone reports, looked for as in ScrubArchived. With
+// only, a tombstone may count more than once.
+func (s *Store) PurgeLeft(ctx context.Context, mailboxes, only []string, gone func(address string) bool) (int, error) {
 	total := 0
 	for _, m := range mailboxes {
 		var n int
-		if err := tx.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM bindings WHERE mailbox=?) + (SELECT count(*) FROM routes WHERE mailbox=?) + (SELECT count(*) FROM delivery_orgs WHERE mailbox=?) + (SELECT count(*) FROM sealed WHERE mailbox=?) + (SELECT count(*) FROM copy_receipts WHERE mailbox=?)", m, m, m, m, m).Scan(&n); err != nil {
+		if err := s.db.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM bindings WHERE mailbox=?) + (SELECT count(*) FROM routes WHERE mailbox=?) + (SELECT count(*) FROM delivery_orgs WHERE mailbox=?) + (SELECT count(*) FROM sealed WHERE mailbox=?) + (SELECT count(*) FROM copy_receipts WHERE mailbox=?)", m, m, m, m, m).Scan(&n); err != nil {
 			return 0, err
 		}
 		total += n
 	}
-	err = eachArchived(ctx, tx, func(_, _, recipients string) error {
-		kept, err := keep(recipients, gone)
-		total += len(splitRecipients(recipients)) - len(splitRecipients(kept))
-		return err
+	err := s.archivedPages(ctx, only, func(page []archivedRecipients) error {
+		for _, r := range page {
+			total += len(splitRecipients(r.recipients)) - len(splitRecipients(keep(r.recipients, gone)))
+		}
+		return nil
 	})
 	return total, err
 }
 
-func eachArchived(ctx context.Context, tx *sql.Tx, fn func(gateway, id, recipients string) error) error {
-	rows, err := tx.QueryContext(ctx, "SELECT gateway,id,recipients FROM archived")
+// archivedPage is how many tombstones a purge changes in one transaction, and reads in one
+// statement when it reads every one.
+const archivedPage = 1000
+
+type archivedRecipients struct{ gateway, id, recipients string }
+
+// A lookup by recipient names purgeAddressesAtOnce addresses and reads purgeFoundAtOnce of
+// their tombstones. Each further read looks them all up again, so it takes more than a page.
+const (
+	purgeAddressesAtOnce = 50
+	purgeFoundAtOnce     = 10 * archivedPage
+)
+
+// namesOne finds the tombstones that name one of the addresses, on PostgreSQL. Its left side
+// is the expression of the index archived_recipients.
+const namesOne = "string_to_array(lower(recipients),chr(10)) && string_to_array(lower(?),chr(10))"
+
+// foundArchived reads only those. MATERIALIZED, or the LIMIT of a page could make PostgreSQL
+// walk the primary key instead of the index.
+const foundArchived = "WITH archived AS MATERIALIZED (SELECT gateway,id,recipients FROM archived WHERE " + namesOne + ") "
+
+// archivedPages calls fn with the tombstones that name one of only, or with every one if
+// only is nil, a page at a time, with no transaction or statement open meanwhile. SQLite has
+// no index by recipient and always reads every one.
+func (s *Store) archivedPages(ctx context.Context, only []string, fn func(page []archivedRecipients) error) error {
+	if only != nil && s.postgres {
+		for some := range slices.Chunk(only, purgeAddressesAtOnce) {
+			if err := s.pagesOf(ctx, foundArchived, purgeFoundAtOnce, fn, strings.Join(some, "\n")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return s.pagesOf(ctx, "", archivedPage, fn)
+}
+
+// pagesOf reads the tombstones atOnce at a time, from those the clause with (and its args)
+// leaves, and calls fn for each page of them.
+func (s *Store) pagesOf(ctx context.Context, with string, atOnce int, fn func(page []archivedRecipients) error, args ...any) error {
+	for after := (archivedRecipients{}); ; {
+		read, err := readArchived(ctx, s.db, with, "(gateway,id)>(?,?) ORDER BY gateway,id LIMIT "+strconv.Itoa(atOnce), append(slices.Clip(args), after.gateway, after.id)...)
+		if err != nil || len(read) == 0 {
+			return err
+		}
+		after = read[len(read)-1] // fn may reorder a page
+		for page := range slices.Chunk(read, archivedPage) {
+			if err := fn(page); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func readArchived(ctx context.Context, db interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}, with, where string, args ...any) ([]archivedRecipients, error) {
+	rows, err := db.QueryContext(ctx, with+"SELECT gateway,id,recipients FROM archived WHERE "+where, args...)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
+	page := make([]archivedRecipients, 0, archivedPage)
 	for rows.Next() {
-		var gateway, id, recipients string
-		if err := rows.Scan(&gateway, &id, &recipients); err != nil {
-			return err
+		var r archivedRecipients
+		if err := rows.Scan(&r.gateway, &r.id, &r.recipients); err != nil {
+			return nil, err
 		}
-		if err := fn(gateway, id, recipients); err != nil {
-			return err
-		}
+		page = append(page, r)
 	}
-	return rows.Err()
+	return page, rows.Err()
 }
 
 func splitRecipients(s string) []string {
@@ -149,15 +227,6 @@ func splitRecipients(s string) []string {
 	return strings.Split(s, "\n")
 }
 
-func keep(recipients string, gone func(string) (bool, error)) (string, error) {
-	list := splitRecipients(recipients)
-	var err error
-	list = slices.DeleteFunc(list, func(a string) bool {
-		g, e := gone(a)
-		if e != nil {
-			err = e
-		}
-		return g
-	})
-	return strings.Join(list, "\n"), err
+func keep(recipients string, gone func(string) bool) string {
+	return strings.Join(slices.DeleteFunc(splitRecipients(recipients), gone), "\n")
 }

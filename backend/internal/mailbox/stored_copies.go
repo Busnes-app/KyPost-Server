@@ -1,0 +1,153 @@
+package mailbox
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"runtime"
+	"strings"
+)
+
+// Sealing the own copies stored before own copies were sealed (processor.sealStoredCopies;
+// E2E_PGP.md, "Copies stored before").
+
+// StoredCopy is a stored message that was not received: what the account wrote itself.
+type StoredCopy struct {
+	Ref
+	// Origin is the folder it was first stored in, wherever it is now; empty when the change
+	// log doesn't say. Only Sent and Drafts make it an own copy: notices KyPost puts into the
+	// Inbox have no receipt either.
+	Origin   string
+	Imported bool
+}
+
+// Own reports whether the copy is certainly the account's own.
+func (c StoredCopy) Own() bool { return ownCopyFolder(c.Origin) }
+
+// StoredCopiesAfter lists up to limit live messages without a receipt and with an ID above
+// after, in ID order, across every folder. A move keeps the ID.
+func (c *Client) StoredCopiesAfter(ctx context.Context, after int64, limit int) (out []StoredCopy, err error) {
+	defer runtime.KeepAlive(c)
+	if err := c.checkAccess(ctx); err != nil {
+		return nil, err
+	}
+	s := c.store
+	if s.shared != nil {
+		return s.storedCopiesAfterShared(ctx, after, limit)
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT folder,id,coalesce((SELECT folder FROM changes WHERE message_id=m.id ORDER BY revision LIMIT 1),''),
+ EXISTS(SELECT 1 FROM imported WHERE message_id=m.id) FROM messages m
+ WHERE raw IS NOT NULL AND id>? AND NOT EXISTS(SELECT 1 FROM receipts WHERE message_id=m.id) ORDER BY id LIMIT ?`, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r StoredCopy
+		if err := rows.Scan(&r.Folder, &r.ID, &r.Origin, &r.Imported); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// KeepsDeletedBodies reports whether a replaced body stays for BodyRetention: only object
+// storage does that.
+func (c *Client) KeepsDeletedBodies() bool { return c.store.objects != nil }
+
+// ErrOriginalNotKept refuses a replacement whose original could not be found again
+// afterwards: there is no object storage, or the row's digest names other bytes.
+var ErrOriginalNotKept = errors.New("the original could not be found again after a replacement")
+
+// ErrSealedSize refuses a sealed copy much larger than encrypting makes it.
+var ErrSealedSize = errors.New("the sealed copy has no plausible size")
+
+// SealStoredCopy seals raw as sealOwnCopy would a new own copy, but never leaves anything
+// out. release ends the key hold; call it only after the commit. It is never nil.
+func (c *Client) SealStoredCopy(ctx context.Context, raw []byte) (sealed bool, out []byte, release func(), err error) {
+	sealed, out, _, release, err = SealFor(OwnCopy(ctx), c.store.owner, raw)
+	if err == nil && sealed && int64(len(out)) > sealGrowth(len(raw)) {
+		release()
+		return false, nil, func() {}, ErrSealedSize
+	}
+	return sealed, out, release, err
+}
+
+// ReplaceStoredCopy is ReplaceRawMessageCAS for an own copy, with the original kept as a
+// deleted body for BodyRetention (DeletedOriginal reads it).
+func (c *Client) ReplaceStoredCopy(ctx context.Context, folder string, id int64, expectedSHA256 string, sealed []byte) error {
+	_, err := c.replaceRawCAS(ctx, folder, int(id), expectedSHA256, sealed, true)
+	return err
+}
+
+// checkKept refuses a replacement whose original can't be found again: the row's digest is
+// how, so it has to name the replaced bytes, and a body in its row has to be in kept.
+func checkKept(kept *pendingBody, digest, replaced string, inRow bool) error {
+	if !strings.EqualFold(digest, strings.TrimSpace(replaced)) || inRow != (kept != nil) {
+		return ErrOriginalNotKept
+	}
+	return nil
+}
+
+// CopyGranted reports whether a member can read message id.
+func (c *Client) CopyGranted(ctx context.Context, id int64) (granted bool, err error) {
+	defer runtime.KeepAlive(c)
+	if err := c.checkAccess(ctx); err != nil {
+		return false, err
+	}
+	s := c.store
+	if s.shared != nil {
+		return s.copyGrantedShared(ctx, id)
+	}
+	err = s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM shared_reads WHERE message_id=?)", id).Scan(&granted)
+	return granted, err
+}
+
+// DeletedOriginal returns the bytes message id was first stored with, from the deleted bodies
+// kept for BodyRetention; ErrNotFound once they are gone. An operator's undo.
+func (s *Store) DeletedOriginal(ctx context.Context, id int64) ([]byte, error) {
+	if s.objects == nil {
+		return nil, ErrNotFound
+	}
+	var digest string
+	var objects []string
+	var err error
+	if s.shared != nil {
+		digest, objects, err = s.tombstonedObjectsShared(ctx, id)
+	} else {
+		digest, objects, err = s.tombstonedObjects(ctx, id)
+	}
+	if err != nil {
+		return nil, err
+	}
+	// ponytail: reads the mailbox's deleted bodies one by one; an index if anybody needs this
+	// for more than a message at a time.
+	for _, object := range objects {
+		raw, _, err := s.objects.Read(ctx, s.bodyPrefix+object)
+		if err != nil {
+			continue // swept meanwhile, or damaged: not the one, or not to be had
+		}
+		if sum := sha256.Sum256(raw); strings.EqualFold(hex.EncodeToString(sum[:]), digest) {
+			return raw, nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+func (s *Store) tombstonedObjects(ctx context.Context, id int64) (digest string, objects []string, err error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT m.digest,t.object FROM messages m JOIN body_tombstones t ON 1=1 WHERE m.id=? AND m.raw IS NOT NULL ORDER BY t.at DESC`, id)
+	if err != nil {
+		return "", nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var object string
+		if err := rows.Scan(&digest, &object); err != nil {
+			return "", nil, err
+		}
+		objects = append(objects, object)
+	}
+	return digest, objects, rows.Err()
+}

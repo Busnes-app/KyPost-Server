@@ -48,8 +48,16 @@ const atomSpecials = `(){ %*"\]`
 // non-empty, printable ASCII only, and free of atom-specials. Non-ASCII is
 // refused rather than encoded — an atom is ASCII by definition, and a server
 // that accepted a UTF-8 keyword would hand it back in a form this client
-// could not match.
+// could not match. It refuses the server's own marks too (notice.go).
 func ValidateKeyword(label string) error {
+	if reservedKeyword(strings.TrimSpace(label)) {
+		return fmt.Errorf("%w: %q is reserved", ErrUnsafeKeyword, label)
+	}
+	return validFlagKeyword(label)
+}
+
+// validFlagKeyword is ValidateKeyword for a flag a message already carries.
+func validFlagKeyword(label string) error {
 	label = strings.TrimSpace(label)
 	if label == "" {
 		return fmt.Errorf("%w: keyword is required", ErrUnsafeKeyword)

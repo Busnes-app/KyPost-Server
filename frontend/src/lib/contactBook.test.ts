@@ -1,13 +1,15 @@
 // @vitest-environment node
+import * as openpgp from "openpgp";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { confirmContactPGPKey, createContact, listContacts, searchContacts, updateContact, deleteContact, uploadContactPhoto, type Contact } from "../api/contacts";
+import { HttpError, SessionExpiredError } from "../api/client";
 import { createGroup, deleteGroup, listGroups } from "../api/groups";
 import { lock, unlockWithArmoredKey } from "./keyVault";
 import { getPGPMessagePayload, checkPGPRecipients, resolveRecipientKeys } from "../api/pgp";
 import { exportBook, importBook } from "./contactFiles";
-import { setContactSession, openPhoto, localSigners, withBook, migrateWithoutMissingPhotos } from "./contactBook";
+import { savedKeys, setContactSession, openPhoto, localSigners, readBookOnly, withBook, migrateWithoutMissingPhotos } from "./contactBook";
 import { wasmEngine } from "./pgpEngineWasm";
-import type { CachedKek } from "../ky-ui/keyring.js";
+import { sealEnvelope, type CachedKek } from "../ky-ui/keyring.js";
 
 const api = vi.hoisted(() => ({ getJSON: vi.fn(), putJSON: vi.fn(), postJSON: vi.fn() }));
 vi.mock("../api/client", async original => ({ ...await original<object>(), ...api }));
@@ -35,6 +37,17 @@ beforeEach(async () => {
   });
 });
 afterEach(() => setContactSession());
+
+it("reads a book with a nameless group, and refuses one that is no list of contacts", async () => {
+  snapshot.legacy = [{ uid: "a", fn: "Ann", groupIDs: ["g1", "g2"] }] as Contact[];
+  (snapshot as { groups?: unknown }).groups = [{ id: "g1", name: "" }, { id: "g2", name: "Friends" }];
+  const book = (await readBookOnly())!;
+  expect(await (await exportBook(book.rows, "vcard", book.groups, book.photo)).text()).toContain("CATEGORIES:Friends\r\n");
+  for (const damaged of [{ rows: {}, groups: [] }, { rows: [null], groups: [] }, { rows: [], groups: "x" }]) {
+    Object.assign(snapshot, { legacy: damaged.rows, groups: damaged.groups });
+    await expect(readBookOnly()).rejects.toThrow("damaged");
+  }
+});
 
 it("sends no readable fields, looks up locally and keeps tags stable across edits only within the same account", async () => {
   const row = await createContact(input);
@@ -261,6 +274,49 @@ it("selects confirmed v6 or v4 according to signing material, including a v6-onl
   }
 });
 
+it("still reports a confirmed key that is damaged or not the confirmed one, as unusable", async () => {
+  const email = "person@example.test";
+  const { armoredPublicKey } = await wasmEngine.generate([{ name: input.fn, email }], "v4");
+  snapshot.legacy = [{ ...input, uid: "one", createdAt: "", updatedAt: "", rev: 1, pgpKey: armoredPublicKey }];
+  const [row] = await listContacts();
+  const pin = row.pgpKeyFingerprint!;
+  const saved = async () => (await savedKeys([email])).get(email);
+  expect(await saved()).toMatchObject([{ fingerprint: pin, confirmed: false, encrypts: true }]);
+  await confirmContactPGPKey(row.uid, pin, { ssoSession: true, accountPassword: "" });
+  expect(await saved()).toMatchObject([{ fingerprint: pin, confirmed: true, encrypts: true }]);
+  // Stored contacts are checked when written, so the damage is made here.
+  const inspect = vi.spyOn(wasmEngine, "inspect").mockRejectedValue(new Error("damaged"));
+  expect(await saved()).toMatchObject([{ fingerprint: pin, confirmed: true, encrypts: false }]);
+  inspect.mockRestore();
+  await withBook(rows => { rows[0].pgpKeyFingerprint = "0000"; });
+  expect(await saved()).toMatchObject([{ confirmed: true, encrypts: false }]);
+});
+
+it("tells a saved key that was revoked from one that expired", async () => {
+  const email = "person@example.test";
+  const saved = async (pgpKey: string) => {
+    setContactSession({ scope, load: async () => key });
+    snapshot = { revision: 0, book: null, org: scope.orgId, subject: scope.userId,
+      legacy: [{ ...input, uid: "one", createdAt: "", updatedAt: "", rev: 1, pgpKey }] };
+    return (await savedKeys([email])).get(email);
+  };
+  const userIDs = [{ name: input.fn, email }];
+  const { privateKey, publicKey } = await openpgp.generateKey({ userIDs, format: "object" });
+  const fingerprint = publicKey.getFingerprint().toUpperCase();
+  expect(await saved(publicKey.armor())).toMatchObject([{ fingerprint, encrypts: true, revoked: [] }]);
+  const whole = await openpgp.revokeKey({ key: privateKey, format: "object" });
+  expect(await saved(whole.publicKey.armor())).toMatchObject([{ fingerprint, encrypts: false, revoked: [fingerprint] }]);
+  // Found however the contact's address is written.
+  for (const value of ["person@example.test (Person)", '"Person"@EXAMPLE.test']) {
+    setContactSession({ scope, load: async () => key });
+    snapshot = { revision: 0, book: null, org: scope.orgId, subject: scope.userId,
+      legacy: [{ ...input, emails: [{ value }], uid: "one", createdAt: "", updatedAt: "", rev: 1, pgpKey: publicKey.armor() }] };
+    expect((await savedKeys([email])).get(email)).toMatchObject([{ fingerprint }]);
+  }
+  const old = await openpgp.generateKey({ userIDs, format: "object", date: new Date(Date.now() - 86_400_000), keyExpirationTime: 60 });
+  expect(await saved(old.publicKey.armor())).toMatchObject([{ encrypts: false, revoked: [] }]);
+});
+
 it.each([
   ["PHOTO;ENCODING=b;TYPE=JPEG:", "jpeg"],
   ['PHOTO;TYPE="PNG";encoding=BASE64:', "png"],
@@ -307,7 +363,7 @@ it("reimports an exported book larger than 10 MiB across chunk boundaries", asyn
   expect(file.size).toBeGreaterThan(10 * 1024 * 1024);
   expect(await importBook(file)).toMatchObject({ imported: rows.length, skipped: 0 });
   expect((await listContacts())[rows.length - 1].notes).toBe(notes);
-});
+}, 120_000); // 11 MiB written, read and encrypted: seconds, or minutes on a busy machine
 
 it("keeps a split end marker and a final card without a newline", async () => {
   const first = "BEGIN:VCARD\r\nFN:First\r\nNOTE:";
@@ -376,4 +432,64 @@ it("round-trips literal apostrophes and spreadsheet prefixes in hosted CSV", asy
   expect(text).not.toContain("\"=example\"");
   expect(await importBook(new File([csv], "contacts.csv"))).toMatchObject({ imported: notes.length });
   expect((await listContacts()).map(row => row.notes)).toEqual(notes);
+});
+
+it("reads a book for the export and writes nothing: encrypted, or from before the encryption without a key", async () => {
+  const group = { id: "g1", name: "Family" };
+  const legacy = [{ ...input, uid: "old", photoRef: "old.png", groupIDs: ["g1", "gone"], createdAt: "", updatedAt: "", rev: 1 }];
+  snapshot.legacy = legacy;
+  Object.assign(snapshot, { groups: [group] });
+  setContactSession({ scope, load: async () => null });
+  const fetched = vi.fn(async (_url: string) => new Response("photo bytes", { headers: { "Content-Type": "image/png" } }));
+  vi.stubGlobal("fetch", fetched);
+  try {
+    const plain = (await readBookOnly())!;
+    const card = await (await exportBook(plain.rows, "vcard", plain.groups, plain.photo)).text();
+    expect(card).toContain("Secret Person");
+    expect(card).toContain("CATEGORIES:Family\r\n");
+    expect(card).toContain("PHOTO:data:image/png;base64," + btoa("photo bytes"));
+    expect(fetched.mock.calls[0][0]).toContain("/api/contacts/old/photo");
+    fetched.mockImplementation(async () => new Response("", { status: 404 }));
+    expect(await plain.photo(plain.rows[0])).toBe("");
+    fetched.mockImplementation(async () => new Response("", { status: 503 }));
+    await expect(plain.photo(plain.rows[0])).rejects.toThrow();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  expect(api.putJSON).not.toHaveBeenCalled();
+  expect(api.postJSON).not.toHaveBeenCalled();
+
+  delete snapshot.legacy;
+  setContactSession({ scope, load: async () => key });
+  await createContact(input);
+  api.putJSON.mockClear();
+  const sealed = (await readBookOnly())!;
+  expect(sealed.rows).toMatchObject([input]);
+  api.getJSON.mockRejectedValueOnce(new HttpError("gone", 404, null));
+  expect(await sealed.photo({ ...sealed.rows[0], photoRef: "a".repeat(64) + ".enc" })).toBe("");
+  api.getJSON.mockRejectedValueOnce(new HttpError("down", 503, null));
+  await expect(sealed.photo({ ...sealed.rows[0], photoRef: "a".repeat(64) + ".enc" })).rejects.toThrow("down");
+  for (const [refused, answer] of [[new HttpError("no", 401, null), "no"], [new SessionExpiredError(), "session expired"], [new TypeError("Failed to fetch"), "Failed to fetch"], [new Error("odd"), "odd"]] as const) {
+    api.getJSON.mockRejectedValueOnce(refused);
+    await expect(sealed.photo({ ...sealed.rows[0], photoRef: "a".repeat(64) + ".enc" })).rejects.toThrow(answer);
+  }
+  // A photo that was changed, one under another key and one with a name no photo has.
+  const other = await crypto.subtle.importKey("raw", new Uint8Array(32), "HKDF", false, ["deriveBits", "deriveKey"]);
+  const foreign = new Uint8Array(await sealEnvelope(other, { app: "kypost", orgId: scope.orgId, userId: scope.userId, purpose: "contacts/photo/1", keyVersion: 1 }, new Uint8Array(9)));
+  const ref = Buffer.from(await crypto.subtle.digest("SHA-256", foreign)).toString("hex") + ".enc";
+  for (const photoRef of ["a".repeat(64) + ".enc", ref, "../x"]) {
+    api.getJSON.mockResolvedValueOnce({ envelope: Buffer.from(foreign).toString("base64") });
+    expect(await sealed.photo({ ...sealed.rows[0], photoRef })).toBe("");
+    api.getJSON.mockReset().mockImplementation(async () => structuredClone(snapshot));
+  }
+  // Of several keys the one that opens it; none of them is a KeyringError, not "no key here".
+  const wrong = { ...key, kek: other };
+  setContactSession({ scope, load: async () => wrong, keys: async () => [wrong, key] });
+  expect((await readBookOnly())!.rows).toMatchObject([input]);
+  setContactSession({ scope, load: async () => wrong, keys: async () => [wrong] });
+  await expect(readBookOnly()).rejects.toMatchObject({ code: "decrypt_failed" });
+  setContactSession({ scope, load: async () => null });
+  expect(await readBookOnly()).toBeNull();
+  expect(api.putJSON).not.toHaveBeenCalled();
+  expect(api.postJSON).not.toHaveBeenCalled();
 });

@@ -71,7 +71,7 @@ func TestSweepBodiesSkipsLiveObjectsAndSweepsExpired(t *testing.T) {
 	}
 
 	// First sweep: deletes the 1 expired tombstone, sightings the 1 orphan, keeps 8 live + 1 fresh tombstone.
-	deleted, err := s.SweepBodies(ctx)
+	deleted, err := s.SweepBodies(ctx, new(1000))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestSweepBodiesSkipsLiveObjectsAndSweepsExpired(t *testing.T) {
 	}
 
 	// Second sweep: nothing is due; all live objects, fresh tombstone, and fresh orphan stay untouched.
-	deleted, err = s.SweepBodies(ctx)
+	deleted, err = s.SweepBodies(ctx, new(1000))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestSweepBodiesSkipsLiveObjectsAndSweepsExpired(t *testing.T) {
 	if _, err := s.db.Exec(`UPDATE body_orphans SET seen_at=? WHERE object=?`, oldAt, orphanID); err != nil {
 		t.Fatal(err)
 	}
-	deleted, err = s.SweepBodies(ctx)
+	deleted, err = s.SweepBodies(ctx, new(1000))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +210,7 @@ func BenchmarkSweepBodiesLiveObjects(b *testing.B) {
 	}
 	b.ResetTimer()
 	for b.Loop() {
-		if _, err := s.SweepBodies(ctx); err != nil {
+		if _, err := s.SweepBodies(ctx, new(1000)); err != nil {
 			b.Fatal(err)
 		}
 	}

@@ -236,6 +236,10 @@ func TestNativeRecoveryRepairIntentPrecedesAccountsAndRetainsHold(t *testing.T) 
 		}
 		t.Run(name, func(t *testing.T) {
 			life, root, settings, key, accounts, u := publishedRecoveryFixture(t, false)
+			// Restored while the app was off for them: the repair's evidence decides.
+			if _, err := accounts.SetPaused(u.ID, true); err != nil {
+				t.Fatal(err)
+			}
 			before, _ := accounts.List()
 			oldDirectory, _, _ := life.Directory(settings.IssuerURL, u.SSOSub)
 			err := applyPublishedRecoveryBatch(t, life, root, settings, key, accounts, stopAfterIntent)
@@ -250,6 +254,9 @@ func TestNativeRecoveryRepairIntentPrecedesAccountsAndRetainsHold(t *testing.T) 
 			after, _ := accounts.List()
 			if stopAfterIntent && !reflect.DeepEqual(before, after) {
 				t.Fatal("accounts changed despite interruption")
+			}
+			if now, _ := accounts.Get(u.ID); now.Paused != stopAfterIntent {
+				t.Fatalf("paused %v after the repair", now.Paused)
 			}
 			if err = applyPublishedRecoveryBatch(t, life, root, settings, key, accounts, false); err == nil {
 				t.Fatal("existing repair journal silently reapplied")
@@ -485,5 +492,29 @@ func TestNativeRecoveryRepairIntentRejectsUnplannedAccountChanges(t *testing.T) 
 				t.Fatal("invalid batch changed durable data")
 			}
 		})
+	}
+}
+
+// Whoever was deleted in the backup and is back according to the evidence can be repaired.
+func TestNativeRecoveryRepairBringsBackTheDeleted(t *testing.T) {
+	ctx, f := context.Background(), newAddressFixture(t, "one")
+	if _, err := f.accounts.Create(ctx, "local-admin", "long-password-for-repair", users.RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.accounts.Deactivate(f.ids["one"]); err != nil {
+		t.Fatal(err)
+	}
+	u, err := f.accounts.SetDirectoryDeleted(f.ids["one"])
+	if err != nil || !u.DirectoryDeleted {
+		t.Fatal(u.DirectoryDeleted, err)
+	}
+	plan := []users.NativeAccountRepair{{ID: u.ID, Subject: "one", Source: u.NativeMailboxSource, Active: true, Role: users.RoleUser}}
+	if err := f.accounts.RepairNativeAccounts(ctx, nativeIssuer, plan, func(current, repaired []users.User) (func(), error) {
+		return nil, validateNativeRecoveryBatch(current, repaired, plan)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if u, err = f.accounts.Get(u.ID); err != nil || !u.Active || u.DirectoryDeleted {
+		t.Fatalf("%v %v %v", u.Active, u.DirectoryDeleted, err)
 	}
 }

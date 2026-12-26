@@ -13,6 +13,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -113,7 +114,7 @@ func TestNativeRecoveryPublishedNativeRevocation(t *testing.T) {
 					t.Fatal(e)
 				}
 				failed := postDirectory(t, s, testSyncKey, "user.updated", "native-loss", 3, lossResource)
-				if failed.Code != 500 {
+				if failed.Code != http.StatusServiceUnavailable {
 					t.Fatal("missing state did not refuse revocation", failed.Code)
 				}
 				if _, e = os.Stat(path); !os.IsNotExist(e) {

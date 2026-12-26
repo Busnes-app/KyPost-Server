@@ -97,8 +97,14 @@ test use a loopback high port; no privileged user is needed.
 set -eu
 umask 077
 printf '%s  %s\n' \
-  6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db \
+  c4f9fe43caac9f193679f97f8763337ea17cb02748dba0ef22d955ebb9c3a242 \
   "$MADDY_BINARY" | sha256sum -c -
+```
+(Self-hosted installs also still accept the transitional Maddy 0.9.5 binary
+`6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db` with a startup
+reminder to switch to 0.9.8.)
+
+```sh
 receiver_config_tmp=$(mktemp "$CONFIG_DIR/receiving-config.XXXXXX")
 if kypost-server receiving config "$RECEIVING_LISTEN" "$RECEIVING_HOSTNAME" \
     "$RECEIVING_CERT" "$RECEIVING_KEY" > "$receiver_config_tmp"; then
@@ -608,7 +614,8 @@ report, within about a minute. An org KyIdentity has reported no pool for gets e
 The staff org is exempt, and the org status answers below come first.
 
 Org status at `RCPT`, from the replicas' org cache whatever its age: a suspended or disabled org,
-or one not in the cache, gets `451 4.2.1` (exit 12), so senders retry. `deletion_scheduled` and
+or one not in the cache, gets `451 4.2.1` (exit 12), so senders retry. So does an active address
+whose owner has the app [turned off in KyIdentity](ACCOUNTS.md#when-the-app-is-turned-off-in-kyidentity). `deletion_scheduled` and
 `deleted` get the unknown-address `550 5.1.1` (exit 3), and that mail is lost. The staff org
 always receives.
 
@@ -644,7 +651,11 @@ hosted build on the replicas; public release images refuse multi mode:
   `KYPOST_RECEIVING_HOSTNAME`, `KYPOST_SMTP_BIND` (and `KYPOST_SMTP_PORT`, default 25),
   `KYPOST_MADDY_BINARY`, `KYPOST_MADDY_SHA256`, `KYPOST_RECEIVING_TLS_DIR` and `KYPOST_MX_DIR`.
   `KYPOST_MADDY_SHA256` is the engine's pinned hash; on a hosted MX the launcher checks the
-  mounted binary against it, not against the built-in 0.9.5 hash. `KYPOST_MX_DIR` holds
+  mounted binary against it, not against the built-in 0.9.8 (or transitional 0.9.5) hash.
+  **Rollout order:** deploy the updated KyPost image before or together with Maddy 0.9.8, one
+  MX host at a time, because older KyPost images emit bare `proxy_protocol`, which Maddy 0.9.8
+  refuses at start. Roll back in reverse (Maddy 0.9.5 before or together with the older KyPost
+  image), one MX host at a time. `KYPOST_MX_DIR` holds
   `mx.key` (step 2) and `remote.json` naming `/kypost/mx/mx.key`, both `0600` and owned by uid
   1000. The host keeps Maddy's state and its profile in memory only. `start-receiving.sh`
   fetches the profile from a replica at start and every 5 minutes, and restarts Maddy only when
@@ -683,6 +694,32 @@ hosted build on the replicas; public release images refuse multi mode:
   `kypost_mx_proxy_sessions_in_use` (at the window's last line), and `kypost_mx_proxy_bad_lines`
   (proxy-shaped lines that were malformed and skipped). The counts are best-effort: any
   process in the container could write a line of the same shape.
+
+### Health
+
+`receiving serve --tls` answers two questions over plain HTTP on `127.0.0.1:2601`, inside its own
+container or pod only, with one word and no detail:
+
+- **`/livez`** is 200 while the process works, also while it waits for a restore. It never asks the
+  database or Rspamd. It is 503 only when every worker has been busy for 2 minutes and none has
+  finished (a command ends after 30 seconds at most). The log then says so once.
+- **`/readyz`** is 200 while the server takes connections, the database has answered within the last
+  minute and, with `KYPOST_RECEIVING_RSPAMD=true`, its own Rspamd within the last 6 seconds. The
+  minute is twice the 30 seconds that Patroni lets a dead leader's lease run by default, so a
+  failover does not take every server out at once: mail in that time gets a temporary refusal and
+  the sender tries again. With a longer lease, probes tolerate less than one failover.
+
+An orchestrator's HTTP probe goes to the pod's address and can't reach this, so run `curl`, which is
+part of both published images for this (`scripts/check-release-image.sh`), in the container:
+
+```yaml
+startupProbe:   { exec: { command: [curl, -fsS, -m, "2", -o, /dev/null, "http://127.0.0.1:2601/livez"] },  periodSeconds: 2,  failureThreshold: 90, timeoutSeconds: 3 }
+livenessProbe:  { exec: { command: [curl, -fsS, -m, "2", -o, /dev/null, "http://127.0.0.1:2601/livez"] },  periodSeconds: 10, failureThreshold: 6,  timeoutSeconds: 3 }
+readinessProbe: { exec: { command: [curl, -fsS, -m, "2", -o, /dev/null, "http://127.0.0.1:2601/readyz"] }, periodSeconds: 5,  failureThreshold: 2,  timeoutSeconds: 3 }
+```
+
+Start with `/livez`: a server that waits for a restore is alive but not ready. Update the image
+before you add the probes, and take the probes out before you go back to an older image.
 
 ### Receiving receipts
 
@@ -754,7 +791,7 @@ Declared `MAIL FROM ... SIZE` or `BDAT` transfers above 320 KiB get an immediate
 320 KiB (including omitted or understated `SIZE`) get `552 5.3.4 "Feedback report
 exceeds 256 KiB"` from `receiving feedback`; omitted or understated `SIZE` `DATA`
 floods above 320 KiB stop buffering at 320 KiB and are permanently rejected (pinned
-Maddy 0.9.5 maps `go-smtp`'s `DATA` buffer size error to `554 5.0.0` on the wire
+Maddy 0.9.8 rejects with `552 5.3.4 Maximum message size exceeded` on the wire
 while logging `SMTP error 552: Maximum message size exceeded`). Alert on Maddy
 `DATA error` entries carrying either `exit_code=15` with
 `smtp_msg="Feedback report exceeds 256 KiB"` or
@@ -800,11 +837,12 @@ With Compose, add `-f docker-compose.mx-8gib.yml` after `docker-compose.mx.yml` 
 The profile allows its global number of simultaneous TCP sessions, including before
 `MAIL`, and its per-peer number per IPv4 address or IPv6 /64 by default (shared across both
 the primary mailbox listener and the optional `--feedback` listener in one proxy
-admission gate, with Maddy's concurrency and rate limits partitioned across the
-two listeners so their sum stays within the single qualified host budget: feedback
-gets a quarter of the sessions and a tenth of the transactions, mailbox the rest — 48/6
-sessions and 5,400/540 tx/min against 16/2 and 600/60 on `16gib`, and 18/3 and 2,025/203
-against 6/1 and 225/22 on `8gib`). The
+admission gate — 8 per peer on `16gib`, 4 per peer on `8gib` across both listeners — with
+Maddy's global concurrency and rate limits partitioned across the two listeners so their sum
+stays within the single qualified host budget: feedback gets a quarter of the global sessions
+and a tenth of the transactions, mailbox the rest — 48 mailbox / 16 feedback sessions and
+5,400/540 against 600/60 tx/min on `16gib`, and 18 mailbox / 6 feedback sessions and
+2,025/203 against 225/22 tx/min on `8gib`). The
 profile's limits are exact: an explicit global or per-peer sessions or transactions per
 minute **below or above** the profile's is refused at startup and profile generation,
 because the container limit holds only that many sessions. A

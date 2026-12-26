@@ -68,7 +68,7 @@ func (s *Store) readOutboundShared(ctx context.Context, master []byte, id string
 
 func (s *Store) queueOutboundShared(ctx context.Context, master []byte, id string, job OutboundJob, plain, sealed []byte) error {
 	replay := false
-	err := s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.txSettled(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		var exists bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.outbox WHERE org_id = $1 AND mailbox_id = $2 AND id = $3)`,
 			s.org(), s.mbx(), id).Scan(&exists); err != nil {
@@ -84,6 +84,9 @@ func (s *Store) queueOutboundShared(ctx context.Context, master []byte, id strin
 			}
 			replay = true
 			return nil
+		}
+		if err := s.supersedeOutboundShared(ctx, tx, master, job.Supersedes); err != nil {
+			return err
 		}
 		used, err := s.usageShared(ctx, tx)
 		if err != nil {
@@ -113,10 +116,17 @@ func (s *Store) queueOutboundShared(ctx context.Context, master []byte, id strin
 	return err
 }
 
+func (s *Store) outboundProgressShared(ctx context.Context, id string) (progress string, open bool, err error) {
+	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(ctx, outboundProgress(sharedNow)+"kypost_mail.outbox_deliveries WHERE org_id = $1 AND mailbox_id = $2 AND job = $3", s.org(), s.mbx(), id).Scan(&progress, &open)
+	})
+	return progress, open, err
+}
+
 func (s *Store) claimOutboundShared(ctx context.Context, master []byte, id string, sequence int, generation string) (OutboundDelivery, string, error) {
 	var delivery OutboundDelivery
 	var claim string
-	err := s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.txSettled(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		job, statuses, _, err := s.loadOutboundShared(ctx, tx, master, id)
 		if err != nil || sequence < 0 || sequence >= len(statuses) || job.RelayGeneration != generation || job.intent != nil {
 			return ErrOutbound
@@ -127,7 +137,7 @@ func (s *Store) claimOutboundShared(ctx context.Context, master []byte, id strin
 		if claim, err = fsutil.NewUUIDv4(); err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET state = 'submitting', claim = $5, attempts = attempts + 1, next_attempt = 0
+		tag, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET state = 'submitting', claim = $5, attempts = attempts + 1, next_attempt = `+sharedNow+`
  WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = $4 AND next_attempt <= `+sharedNow, s.org(), s.mbx(), id, sequence, claim)
 		if err != nil {
 			return err
@@ -138,10 +148,15 @@ func (s *Store) claimOutboundShared(ctx context.Context, master []byte, id strin
 		delivery = job.Deliveries[sequence]
 		return nil
 	})
-	if err != nil {
-		return OutboundDelivery{}, "", err
-	}
-	return delivery, claim, nil
+	return delivery, claim, err
+}
+
+func (s *Store) releaseOutboundShared(ctx context.Context, id string, sequence int, claim string) error {
+	return s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET `+releaseSet+`, next_attempt = `+sharedNow+` + `+releasePause+`
+ WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = $4 AND claim = $5 AND state = 'submitting'`, s.org(), s.mbx(), id, sequence, claim)
+		return err
+	})
 }
 
 func (s *Store) completeOutboundShared(ctx context.Context, master []byte, id string, sequence int, claim string, submission error, feedbackID string) error {
@@ -155,7 +170,7 @@ func (s *Store) completeOutboundShared(ctx context.Context, master []byte, id st
 		}
 		outcome, delay := outboundOutcome(submission, attempts)
 		if _, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries
- SET state = $5, next_attempt = CASE WHEN $5 = 'retryable' THEN `+sharedNow+` + $6 ELSE 0 END
+ SET state = $5, next_attempt = CASE $5 WHEN 'retryable' THEN `+sharedNow+` + $6 WHEN 'uncertain' THEN next_attempt ELSE 0 END
  WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = $4`, s.org(), s.mbx(), id, sequence, outcome, delay); err != nil {
 			return err
 		}
@@ -186,6 +201,11 @@ func (s *Store) compactOutboundShared(ctx context.Context, tx pgx.Tx, master []b
 		return nil
 	}
 	if sealed := s.outboundReceipt(master, id, job, statuses, sent); sealed != nil {
+		if owesRefusal(job, statuses) {
+			_, err = tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET next_attempt = $4
+ WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND state = 'failed' AND next_attempt = 0`, s.org(), s.mbx(), id, owedFailed)
+			return err
+		}
 		_, err = tx.Exec(ctx, `UPDATE kypost_mail.outbox SET ciphertext = $4 WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`,
 			s.org(), s.mbx(), id, sealed)
 	}
@@ -284,7 +304,7 @@ func (s *Store) fileCopyNoticeShared(ctx context.Context, tx pgx.Tx, master []by
 		return ErrOutbound
 	}
 	message, err := s.insertMessageShared(ctx, tx, newMessage{folder: "INBOX", raw: raw, stored: raw, digest: hashIncoming(raw),
-		headers: headers, subject: headers.Get("Subject"), at: at.Format(time.RFC3339)})
+		headers: headers, subject: headers.Get("Subject"), at: at.Format(time.RFC3339), labels: noticeLabels(0)})
 	if err != nil {
 		return err
 	}
@@ -345,7 +365,48 @@ func (s *Store) quarantineOutboundShared(ctx context.Context, id string, sequenc
 	})
 }
 
-func (s *Store) expireOutboundShared(ctx context.Context, master []byte, id string, now time.Time) (done bool, err error) {
+func (s *Store) hasOutboundShared(ctx context.Context, id string) (exists bool, err error) {
+	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.outbox WHERE org_id = $1 AND mailbox_id = $2 AND id = $3)`,
+			s.org(), s.mbx(), id).Scan(&exists)
+	})
+	return exists, err
+}
+
+// supersedeOutboundShared is supersedeOutbound on the shared layout.
+func (s *Store) supersedeOutboundShared(ctx context.Context, tx pgx.Tx, master []byte, ids []string) error {
+	for _, id := range ids {
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.outbox WHERE org_id = $1 AND mailbox_id = $2 AND id = $3)`,
+			s.org(), s.mbx(), id).Scan(&exists); err != nil {
+			return err
+		} else if !exists {
+			continue
+		}
+		_, statuses, _, err := s.loadOutboundShared(ctx, tx, master, id)
+		if err != nil {
+			return err
+		}
+		if submitting(statuses) {
+			return ErrOutboundBusy
+		}
+		claim, err := fsutil.NewUUIDv4()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET state = 'failed', next_attempt = 0,
+ attempts = CASE WHEN attempts = 0 THEN 1 ELSE attempts END, claim = CASE WHEN claim = '' THEN $4 ELSE claim END
+ WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND state IN ('queued', 'retryable', 'quarantined')`, s.org(), s.mbx(), id, claim); err != nil {
+			return err
+		}
+		if err := s.compactOutboundShared(ctx, tx, master, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) expireOutboundShared(ctx context.Context, master []byte, id string, now time.Time) (end string, done bool, err error) {
 	err = s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
 		var exists bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.outbox WHERE org_id = $1 AND mailbox_id = $2 AND id = $3)`,
@@ -357,6 +418,7 @@ func (s *Store) expireOutboundShared(ctx context.Context, master []byte, id stri
 		if err != nil {
 			return err
 		}
+		end = deliveryEnd(statuses)
 		if job.intent != nil {
 			done = true
 			return nil
@@ -381,7 +443,7 @@ func (s *Store) expireOutboundShared(ctx context.Context, master []byte, id stri
 		done = err == nil && job.intent != nil
 		return err
 	})
-	return done, err
+	return end, done, err
 }
 
 // sharedPendingOutbound is pendingOutboundSQL on the shared layout.

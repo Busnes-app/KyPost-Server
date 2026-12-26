@@ -109,7 +109,7 @@ func (j OutboundJob) NoticeOwed() bool { return j.Ended.reserves() == 1 }
 
 // endedJob is job sealed again without its Sent copy, the notice owed.
 func (s *Store) endedJob(master []byte, id string, job OutboundJob, noRoom bool) ([]byte, error) {
-	queued, err := json.Marshal(job)
+	queued, err := json.Marshal(job.asQueued())
 	if err != nil {
 		return nil, err
 	}

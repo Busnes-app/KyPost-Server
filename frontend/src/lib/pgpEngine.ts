@@ -27,6 +27,10 @@ export type KeyInfo = {
   fingerprints: string[];
   algorithms: number[];
   encryptionAlgorithm: number;
+  /** Fingerprint of the key a message would be encrypted to now; "" when there is none. */
+  encryptionKey: string;
+  /** Fingerprints of the members this copy revokes: the primary alone stands for the whole key. */
+  revoked: string[];
 };
 
 /** One signature found in a message. keyID or fingerprint may be "" when the packet omits it. */
@@ -49,6 +53,14 @@ export interface PgpEngine {
   verifyDetached(opts: { data: Uint8Array; armoredSignature: string; verificationKeys: string[] }): Promise<SignatureCheck[]>;
   armor(data: Uint8Array, type: "PGP MESSAGE" | "PGP SIGNATURE" | "PGP PUBLIC KEY BLOCK"): Promise<string>;
   dearmor(armored: string): Promise<Uint8Array>;
+}
+
+/** The message is encrypted, but to none of the account's keys. */
+export class NoMessageKeyError extends Error {
+  constructor() {
+    super("This message is not encrypted to any of your keys.");
+    this.name = "NoMessageKeyError";
+  }
 }
 
 export class PgpEngineLoadError extends Error {

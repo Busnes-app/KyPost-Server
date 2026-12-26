@@ -8,6 +8,7 @@
 package api
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -18,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -399,6 +401,11 @@ func (s *Server) handleNotificationPairing(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
+	proof, err := s.stampProof(r.Context(), ac.UserID)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	// The token mints a device credential that outlives the session, so a
 	// session alone may not ask for one. PageStepUp leans on the Security
 	// page's own step-up (credential and second factor) instead; a stale one
@@ -413,8 +420,13 @@ func (s *Server) handleNotificationPairing(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if cred.PageStepUp {
-		if !s.stepUpFresh(r, securityPageStepUpWindow) {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "step_up_required"})
+		fresh, err := s.stepUpFresh(r, securityPageStepUpWindow)
+		if err != nil {
+			writeUnavailable(w)
+			return
+		}
+		if !fresh {
+			writeStepUpRequired(w)
 			return
 		}
 	} else if !s.confirmActor(w, r, ac.UserID, cred.AuthSecret) {
@@ -430,26 +442,52 @@ func (s *Server) handleNotificationPairing(w http.ResponseWriter, r *http.Reques
 		id := sess.SSO
 		ssoID = &id
 	}
-	s.writeNotificationPairingWithSSO(w, ac.UserID, false, ssoID)
+	store, subscriberID, ok := s.provenPairingSubscriber(r.Context(), w, ac.UserID, proof,
+		func() (bool, error) { return s.sessionStands(r, ac.UserID, cred.PageStepUp) },
+		func() { s.refuseLapsedProof(w, r) })
+	if ok {
+		s.writePairingResponseWithSSO(w, store, ac.UserID, subscriberID, proof, false, ssoID)
+	}
 }
 
-// writeNotificationPairing mints a native pairing token for userID. direct is
-// true only when the token goes back in the response to the client that proved
-// the credential itself; see pairingTokenClaims.Direct.
-func (s *Server) writeNotificationPairing(w http.ResponseWriter, userID string, direct bool) {
-	s.writeNotificationPairingWithSSO(w, userID, direct, nil)
-}
-
-func (s *Server) writeNotificationPairingWithSSO(w http.ResponseWriter, userID string, direct bool, ssoID *sso.SessionIdentity) {
+// provenPairingSubscriber is pairingSubscriber for a caller whose proof was checked after
+// proof (stampProof) was read. It holds the user's pairing lock, as a revocation does on every
+// replica, and calls refuse once the proof no longer stands or still, when set, says that what
+// the caller checked beside it is over. The ID handed out is the one proof was read with.
+func (s *Server) provenPairingSubscriber(ctx context.Context, w http.ResponseWriter, userID string, proof proofStamp, still func() (bool, error), refuse func()) (*state.Store, string, bool) {
+	if s.pairingBeforeIssue != nil {
+		s.pairingBeforeIssue()
+	}
+	release, err := s.holdUserPairing(ctx, userID)
+	if err != nil {
+		writeUnavailable(w)
+		return nil, "", false
+	}
+	defer release()
+	// Before the check, which refuses an ID that a revocation rotated; the account's first one is
+	// created here, by somebody who has proven who they are.
 	store, subscriberID, ok := s.pairingSubscriber(w, userID)
 	if !ok {
-		return
+		return nil, "", false
 	}
-	s.writePairingResponseWithSSO(w, store, subscriberID, direct, ssoID)
+	stands, err := s.proofStands(ctx, userID, proof)
+	if err == nil && stands && still != nil {
+		stands, err = still()
+	}
+	if err != nil {
+		writeSessionError(w, err)
+		return nil, "", false
+	}
+	if !stands {
+		refuse()
+		return nil, "", false
+	}
+	return store, subscriberID, true
 }
 
 // pairingSubscriber returns the subscriber id a pairing token is minted for.
-// A token is only as live as this id: revocation rotates it under pairingMu.
+// A token is only as live as this id: revocation rotates it under the user's pairing lock.
+// To give out a token, call provenPairingSubscriber.
 func (s *Server) pairingSubscriber(w http.ResponseWriter, userID string) (*state.Store, string, bool) {
 	store, err := s.userStore(userID)
 	if err != nil {
@@ -483,7 +521,7 @@ func (s *Server) hostedSSOIdentityValidForUser(id *sso.SessionIdentity, u users.
 	return true
 }
 
-func (s *Server) writePairingResponseWithSSO(w http.ResponseWriter, store *state.Store, subscriberID string, direct bool, ssoID *sso.SessionIdentity) {
+func (s *Server) writePairingResponseWithSSO(w http.ResponseWriter, store *state.Store, account, subscriberID string, proof proofStamp, direct bool, ssoID *sso.SessionIdentity) {
 	if s.multiTenant() && !completeSSOIdentity(ssoID) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
@@ -532,7 +570,7 @@ func (s *Server) writePairingResponseWithSSO(w http.ResponseWriter, store *state
 		resp["configurationError"] = configurationError
 	}
 	if configured {
-		token, expiresAt, err := s.mintPairingTokenWithSSO(subscriberID, pairingPurposeNativeDevice, time.Duration(pairingTTLSeconds)*time.Second, direct, ssoID)
+		token, expiresAt, err := s.mintToken(pairingTokenClaims{Account: account, Sub: subscriberID, Purpose: pairingPurposeNativeDevice, Direct: direct, SSO: ssoID, Revocations: proof.Revocations + 1}, nativePairingTokenTTL)
 		if err != nil {
 			s.logger.Error("failed to create pairing token", "subscriber_id", subscriberID, "error", err.Error())
 			http.Error(w, "failed to prepare mobile pairing", http.StatusInternalServerError)
@@ -664,7 +702,11 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 	// Resolved BEFORE the nonce is consumed so that the re-pair check below can
 	// refuse without burning the token: a legitimate device that omits its
 	// secret would otherwise have to send the user back to the QR screen.
-	ownerID, okOwner := s.lookupUserBySubscriber(subscriberID)
+	// The token names the account; one from before it did is found by this server's index.
+	ownerID, okOwner := claims.Account, claims.Account != ""
+	if !okOwner {
+		ownerID, okOwner = s.lookupUserBySubscriber(subscriberID)
+	}
 	if !okOwner {
 		http.Error(w, "unknown subscriber", http.StatusUnauthorized)
 		return
@@ -680,13 +722,30 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 		return
 	}
 	defer release()
-	store, err := s.userStore(ownerID)
-	if err != nil {
-		http.Error(w, "failed to open user state", http.StatusInternalServerError)
+	u, err := s.users.Get(ownerID)
+	if err != nil && !errors.Is(err, users.ErrNotFound) {
+		writeUnavailable(w)
 		return
 	}
-	u, err := s.users.Get(ownerID)
-	if err != nil || !u.Active || store.SubscriberID() != subscriberID {
+	if err != nil || !u.Active { // removed or ended since the token was made
+		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
+		return
+	}
+	store, err := s.userStore(ownerID)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	if store.SubscriberID() != subscriberID {
+		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
+		return
+	}
+	revoked, err := s.revokedSince(r.Context(), ownerID, claims.Revocations-1)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	if claims.Revocations == 0 || revoked { // 0: from an older version, at most nativePairingTokenTTL ago
 		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
 		return
 	}
@@ -704,6 +763,19 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 			http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
 			return
 		}
+	}
+
+	// Before the token is used up: it pairs once the app is on, or the organisation active, again.
+	switch temporary, standing := s.accountStanding(u, false, s.orgServe(r.Context(), u.OrgID), nil); {
+	case errors.Is(standing, errPaused):
+		writeNativeError(w, http.StatusForbidden, "org_not_active")
+		return
+	case temporary:
+		writeUnavailable(w)
+		return
+	case standing != nil:
+		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
+		return
 	}
 
 	// Multi mode retains a supplied ID only for a device in this owner's
@@ -798,7 +870,12 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 			device.DeviceID = id
 		}
 		if !s.multiTenant() {
-			if owner, found := s.lookupUserByDevice(device.DeviceID); found && owner != ownerID {
+			owner, found, err := s.lookupUserByDevice(r.Context(), device.DeviceID)
+			if err != nil {
+				writeUnavailable(w)
+				return
+			}
+			if found && owner != ownerID {
 				http.Error(w, "device id already registered", http.StatusConflict)
 				return
 			}
@@ -811,7 +888,7 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 		return
 	}
 
-	registeredDeviceID, devices, ok := s.persistNativeDevice(w, r, store, ownerID, device, req.EncryptionEnrolled)
+	registeredDeviceID, devices, ok := s.persistNativeDevice(w, r, store, ownerID, subscriberID, device, req.EncryptionEnrolled)
 	if !ok {
 		return
 	}
@@ -830,20 +907,32 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 
 // persistNativeDevice writes device to ownerID's account and returns the id it
 // was stored under and the account's device count. Used by direct registration
-// and by approval of a pending device. On ok=false it has written the response.
+// and by approval of a pending device. subscriberID is the pairing ID the caller checked:
+// a device written after it rotated is taken back. On ok=false it has written the response.
 // Caller holds pairingMu.
-func (s *Server) persistNativeDevice(w http.ResponseWriter, r *http.Request, store *state.Store, ownerID string, device state.NativeDevice, encryptionEnrolled *bool) (string, int, bool) {
+func (s *Server) persistNativeDevice(w http.ResponseWriter, r *http.Request, store *state.Store, ownerID, subscriberID string, device state.NativeDevice, encryptionEnrolled *bool) (string, int, bool) {
+	switch begun, err := s.erasureBegun(r.Context(), ownerID); {
+	case err != nil:
+		writeUnavailable(w)
+		return "", 0, false
+	case begun:
+		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
+		return "", 0, false
+	}
 	// Reserve the ID in this process until persistence commits. Multi mode's
 	// server IDs do not depend on this hint for cross-replica uniqueness.
-	reservation, reserved := s.reserveDeviceID(ownerID, device.DeviceID)
-	if !reserved {
-		if s.multiTenant() {
+	refused := func(err error) (string, int, bool) {
+		if s.multiTenant() || !errors.Is(err, errDeviceTaken) && !errors.Is(err, state.ErrDeviceElsewhere) {
 			writeUnavailable(w)
 			return "", 0, false
 		}
 		// Single mode keeps client-chosen IDs for existing clients.
 		http.Error(w, "device id already registered", http.StatusConflict)
 		return "", 0, false
+	}
+	reservation, err := s.reserveDeviceID(r.Context(), ownerID, device.DeviceID)
+	if err != nil {
+		return refused(err)
 	}
 	defer reservation.Release()
 
@@ -855,6 +944,11 @@ func (s *Server) persistNativeDevice(w http.ResponseWriter, r *http.Request, sto
 		device.HardExpiresAt = nowUnix + int64(state.HostedNativeDeviceHardTTL/time.Second)
 		device.ExpiresAt, device.HardExpiresAt, _ = state.HostedNativeDeviceBounds(device)
 	}
+	if err := s.freeNativeDeviceSlot(r.Context(), store, ownerID, device.DeviceID, time.Now()); err != nil {
+		s.logger.Error("no room made for a new phone", "user_id", ownerID, "error", err.Error())
+		writeUnavailable(w)
+		return "", 0, false
+	}
 	if err := upsert(device); err != nil {
 		// See the same branch on the web-push subscription handler: at the cap
 		// the request is refused, not failed. Re-pairing a device that is
@@ -864,6 +958,9 @@ func (s *Server) persistNativeDevice(w http.ResponseWriter, r *http.Request, sto
 				"error": fmt.Sprintf("this account already has the maximum of %d paired devices; unpair one first", state.MaxNativeDevices),
 			})
 			return "", 0, false
+		}
+		if errors.Is(err, state.ErrDeviceElsewhere) {
+			return refused(err)
 		}
 		http.Error(w, "failed to persist native device", http.StatusInternalServerError)
 		return "", 0, false
@@ -893,6 +990,19 @@ func (s *Server) persistNativeDevice(w http.ResponseWriter, r *http.Request, sto
 	// deferred Release above becomes a no-op.
 	reservation.Commit(registeredDeviceID)
 
+	// A revocation that could not wait for the pairing lock rotates the ID before it lists the
+	// devices: it saw this one, or this sees the new ID.
+	if store.SubscriberID() != subscriberID {
+		if _, err := store.RemoveNativeDevice(registeredDeviceID); err != nil {
+			s.logger.Error("device of a revoked pairing not removed", "user_id", ownerID, "device_id", registeredDeviceID, "error", err.Error())
+		}
+		s.userMu.Lock()
+		delete(s.deviceIndex, registeredDeviceID)
+		s.userMu.Unlock()
+		writeJSON(w, http.StatusGone, map[string]any{"error": "this pairing request is no longer valid; pair the device again"})
+		return "", 0, false
+	}
+
 	// Written against registeredDeviceID rather than the requested id, because
 	// the upsert may have merged this registration into an existing row.
 	if encryptionEnrolled != nil {
@@ -920,8 +1030,25 @@ func (s *Server) handleNotificationNativeDevices(w http.ResponseWriter, r *http.
 			return
 		}
 		redacted := make([]state.NativeDevice, len(devices))
+		paired := make(map[string]bool, len(devices))
 		for i, d := range devices {
 			redacted[i] = d.Redacted()
+			paired[d.DeviceID] = true
+		}
+		// Phones that only have to sign in again are no longer in the list, but "unpair" still
+		// reaches them. One that was paired again is counted there.
+		ended := 0
+		if ac, ok := authFromContext(r); ok && s.nativeFlowStore() != nil {
+			ids, err := s.nativeFlowStore().EndedNativeDeviceIDs(r.Context(), ac.UserID, time.Now())
+			if err != nil {
+				http.Error(w, "failed to read paired devices", http.StatusServiceUnavailable)
+				return
+			}
+			for _, id := range ids {
+				if !paired[id] {
+					ended++
+				}
+			}
 		}
 		// deliveryMode rides along so the UI can render the Relay Push / App
 		// Pull toggle without calling POST /api/notifications/pairing, which
@@ -929,6 +1056,7 @@ func (s *Server) handleNotificationNativeDevices(w http.ResponseWriter, r *http.
 		// setting should not hand out a credential.
 		writeJSON(w, http.StatusOK, map[string]any{
 			"devices":      redacted,
+			"endedDevices": ended,
 			"deliveryMode": store.NativeDeliveryMode(),
 		})
 	case http.MethodDelete:
@@ -956,12 +1084,12 @@ func (s *Server) handleNotificationNativeDevices(w http.ResponseWriter, r *http.
 		if foundDev && ownerID == "" && existingDev.UserID != "" {
 			ownerID = existingDev.UserID
 		}
-		if foundDev && existingDev.SSOIssuer != "" {
+		if foundDev {
 			if existingDev.UserID == "" {
 				existingDev.UserID = ownerID
 			}
 			if err := s.recordRevokedNativeDevice(r.Context(), existingDev); err != nil {
-				http.Error(w, "failed to remove native device", http.StatusInternalServerError)
+				s.writeRemovalNotRecorded(w, err)
 				return
 			}
 		}
@@ -1041,22 +1169,22 @@ func (s *Server) handleNotificationNativeUnpair(w http.ResponseWriter, r *http.R
 	if ac, ok := authFromContext(r); ok {
 		ownerID = ac.UserID
 	}
+	for i := range devices {
+		if ownerID == "" && devices[i].UserID != "" {
+			ownerID = devices[i].UserID
+		}
+		if devices[i].UserID == "" {
+			devices[i].UserID = ownerID
+		}
+	}
+	if err := s.recordRevokedNativeDevice(r.Context(), devices...); err != nil {
+		s.writeRemovalNotRecorded(w, err)
+		return
+	}
 	removed := 0
 	for _, device := range devices {
 		if strings.TrimSpace(device.DeviceID) == "" {
 			continue
-		}
-		if ownerID == "" && device.UserID != "" {
-			ownerID = device.UserID
-		}
-		if device.SSOIssuer != "" {
-			if device.UserID == "" {
-				device.UserID = ownerID
-			}
-			if err := s.recordRevokedNativeDevice(r.Context(), device); err != nil {
-				http.Error(w, "failed to revoke paired devices", http.StatusInternalServerError)
-				return
-			}
 		}
 		ok, err := s.removeRevokedNativeDevice(r.Context(), store, device)
 		if err != nil {
@@ -1071,6 +1199,14 @@ func (s *Server) handleNotificationNativeUnpair(w http.ResponseWriter, r *http.R
 		}
 	}
 	if ownerID != "" {
+		// Then those that had only been asked to sign in again, as after a password change: one
+		// of them may be the phone that was lost. Whenever they signed in, by whichever clock.
+		if ended := s.nativeFlowStore(); ended != nil {
+			if err := ended.RevokeEndedNativeDevices(r.Context(), ownerID, "", math.MaxInt64, time.Now()); err != nil {
+				s.writeRemovalNotRecorded(w, err)
+				return
+			}
+		}
 		if err := s.revokeAllNativeSetupSessionsForUser(r.Context(), ownerID); err != nil {
 			http.Error(w, "failed to revoke paired devices", http.StatusInternalServerError)
 			return
@@ -1105,14 +1241,12 @@ func (s *Server) handleNotificationNativeDeregister(w http.ResponseWriter, r *ht
 		http.Error(w, "failed to open user state", http.StatusInternalServerError)
 		return
 	}
-	if device.SSOIssuer != "" {
-		if device.UserID == "" {
-			device.UserID = userID
-		}
-		if err := s.recordRevokedNativeDevice(r.Context(), device); err != nil {
-			http.Error(w, "failed to remove device", http.StatusInternalServerError)
-			return
-		}
+	if device.UserID == "" {
+		device.UserID = userID
+	}
+	if err := s.recordRevokedNativeDevice(r.Context(), device); err != nil {
+		s.writeRemovalNotRecorded(w, err)
+		return
 	}
 	if _, err := s.removeRevokedNativeDevice(r.Context(), store, device); err != nil {
 		http.Error(w, "failed to remove device", http.StatusInternalServerError)
@@ -1286,20 +1420,23 @@ type pairingTokenClaims struct {
 	// pairing), never rendered as a QR code or link. Only such a token
 	// registers a device without approval. Signed, so it cannot be added.
 	Direct bool `json:"direct,omitempty"`
+	// Account is whose token it is, so that any server can redeem it. It only finds the
+	// account: Sub must still be the account's present subscriber ID.
+	Account string `json:"acct,omitempty"`
 	// SSO binds a hosted multi-tenant pairing token to the SSO session that
 	// minted it so back-channel logout revokes devices paired from it.
 	SSO *sso.SessionIdentity `json:"sso,omitempty"`
+	// Revocations is revocationMark+1 as read before the proof this native-device token was
+	// minted for: a revocation that could not rotate the pairing ID (Sub) ends the token too.
+	Revocations uint64 `json:"r,omitempty"`
 }
 
 func (s *Server) createPairingToken(subscriberID, purpose string, ttl time.Duration) (string, time.Time, error) {
-	return s.mintPairingToken(subscriberID, purpose, ttl, false)
+	return s.mintToken(pairingTokenClaims{Sub: subscriberID, Purpose: purpose}, ttl)
 }
 
-func (s *Server) mintPairingToken(subscriberID, purpose string, ttl time.Duration, direct bool) (string, time.Time, error) {
-	return s.mintPairingTokenWithSSO(subscriberID, purpose, ttl, direct, nil)
-}
-
-func (s *Server) mintPairingTokenWithSSO(subscriberID, purpose string, ttl time.Duration, direct bool, ssoID *sso.SessionIdentity) (string, time.Time, error) {
+// mintToken signs claims for ttl from now, under a new nonce.
+func (s *Server) mintToken(claims pairingTokenClaims, ttl time.Duration) (string, time.Time, error) {
 	if ttl <= 0 {
 		ttl = 90 * time.Second
 	}
@@ -1309,14 +1446,7 @@ func (s *Server) mintPairingTokenWithSSO(subscriberID, purpose string, ttl time.
 	}
 
 	expiresAt := time.Now().UTC().Add(ttl)
-	claims := pairingTokenClaims{
-		Sub:     strings.TrimSpace(subscriberID),
-		Exp:     expiresAt.Unix(),
-		Nonce:   hex.EncodeToString(nonceBytes),
-		Purpose: purpose,
-		Direct:  direct,
-		SSO:     ssoID,
-	}
+	claims.Sub, claims.Exp, claims.Nonce = strings.TrimSpace(claims.Sub), expiresAt.Unix(), hex.EncodeToString(nonceBytes)
 	payload, err := json.Marshal(claims)
 	if err != nil {
 		return "", time.Time{}, err

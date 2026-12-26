@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
@@ -327,6 +328,13 @@ func (r *receivingRuntime) dispatchForwards(ctx context.Context) error {
 	return nil
 }
 
+// errForwardPaused leaves a forward's job as it is: its owner is paused.
+var errForwardPaused = errors.New("the forward's owner is paused")
+
+// forwardBeginHook runs under the locks of a forward's start, after the pause was ruled out
+// (tests).
+var forwardBeginHook func()
+
 func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.ForwardScope) error {
 	p := r.forwarding
 	d, err := r.holding.Get(ctx, k.Gateway, k.Delivery)
@@ -348,6 +356,7 @@ func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.Forwar
 	attemptCtx, stop := context.WithTimeout(ctx, 30*time.Second)
 	defer stop()
 	var raw []byte
+	begun := false
 	defer func() { clear(raw) }()
 	unlock, err := fsutil.LockFileContext(attemptCtx, config.UserSettingsPath(r.configDir, k.Owner))
 	if err != nil {
@@ -355,6 +364,19 @@ func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.Forwar
 	}
 	err = r.withForwardRules(attemptCtx, k.Owner, nil, func(policy, rulesHash string) error {
 		return r.life.WithNativeForwardingAccess(attemptCtx, r.stateDir, r.configDir, sso.NewStore(r.configDir), r.domains, r.accounts, k.Owner, to, func(ctx context.Context, stamp string) error {
+			// Every pause holds the directory lock this runs under, so an attempt began before
+			// it or doesn't begin. The job waits, no attempt used, until they are back or it
+			// expires.
+			u, ok := users.MailboxOwner(ctx, k.Mailbox)
+			if !ok {
+				return sso.ErrNativeProvisioning
+			}
+			if u.Paused {
+				return errForwardPaused
+			}
+			if forwardBeginHook != nil {
+				forwardBeginHook()
+			}
 			a, found, err := r.life.NativeMailboxAssignment(k.Mailbox)
 			if err != nil {
 				return err
@@ -386,10 +408,20 @@ func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.Forwar
 				k.RulesHash = rulesHash
 			}
 			raw, err = r.holding.BeginForwardAttempt(ctx, k, stamp, from, payloadKey[:])
+			begun = !errors.Is(err, ingress.ErrForwardAttempt) && !errors.Is(err, ingress.ErrCapacity)
 			return err
 		})
 	})
 	unlock()
+	if errors.Is(err, errForwardPaused) {
+		return nil
+	}
+	if err != nil && begun {
+		// The attempt is stored, or may be, and then its answer or the authority around it was
+		// lost. Nothing was sent: it waits for its next attempt, which checks the authority again.
+		dbbackend.Owe(func(ctx context.Context) error { return r.holding.ReleaseForwardAttempt(ctx, from) })
+		return err
+	}
 	var suppressed *state.SuppressedError
 	if errors.Is(err, ingress.ErrForwardAttempt) || errors.Is(err, ingress.ErrCapacity) || errors.Is(err, sso.ErrNativeProvisioning) || errors.Is(err, ingress.ErrForwardDestination) || errors.Is(err, state.ErrSendPaused) || errors.As(err, &suppressed) {
 		return r.holding.CancelForwardJob(ctx, k)

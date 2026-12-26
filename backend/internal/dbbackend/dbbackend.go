@@ -14,13 +14,17 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
@@ -31,8 +35,9 @@ const (
 	EnvURLFile = "KYPOST_DATABASE_URL_FILE"
 	// EnvTestURL puts a test binary's stores on Postgres; it is ignored outside tests.
 	EnvTestURL = "KYPOST_TEST_DATABASE_URL"
-	// EnvTestSkipStaleSweep skips the startup stale-schema sweep in child test helpers
-	// whose parent process already swept and still owns the run's schemas; ignored outside tests.
+	// EnvTestSkipStaleSweep skips the startup stale-schema sweep of the databases at these URLs
+	// ("1": of any). A test binary adds each one it swept, for its child processes, which would
+	// otherwise first drop what its earlier tests left; ignored outside tests.
 	EnvTestSkipStaleSweep = "KYPOST_TEST_SKIP_STALE_SWEEP"
 )
 
@@ -199,11 +204,14 @@ func root(ctx context.Context) (*sql.DB, error) {
 			return nil, fmt.Errorf("the database on %s holds no KyPost data", where)
 		}
 	}
-	if testHook() && !inspecting.Load() && os.Getenv(EnvTestSkipStaleSweep) == "" && !sweptURLs[s.url] {
+	if skip := strings.Fields(os.Getenv(EnvTestSkipStaleSweep)); testHook() && !inspecting.Load() && !slices.Contains(skip, "1") && !slices.Contains(skip, s.url) && !sweptURLs[s.url] {
 		if err := dropStaleTestSchemas(ctx, catalog); err != nil {
 			return nil, err
 		}
 		sweptURLs[s.url] = true
+		if err := os.Setenv(EnvTestSkipStaleSweep, strings.Join(append(skip, s.url), " ")); err != nil {
+			return nil, err
+		}
 	}
 	ready = true
 	slog.Info("database: Postgres", "action", "connect", "target", where)
@@ -326,16 +334,44 @@ func servesShared() bool {
 
 var errLocale = errors.New("the Postgres database must use encoding UTF8 with the C locale (LC_COLLATE and LC_CTYPE C), so names compare exactly as on SQLite; create it with CREATE DATABASE kypost ENCODING 'UTF8' LOCALE 'C' TEMPLATE template0")
 
-// catalogDDL is the same on every start and touches no row. On a database that already has
-// the catalog it only writes the function again, with the same text; in one from before the
-// stamp column it adds that column. So root may run it before the check for a restored
-// database (app/restore_mark.go), which reads this catalog. Keep it that way.
+// catalogDDL is the same on every start and changes no row of stores. On a database that
+// already has the catalog it only writes the functions again, with the same text; in one from
+// before the stamp it adds that column, in one from before commit_marks that empty table, and
+// in one from before the list of phones the two tables of that list, which name the accounts of
+// stores. So root may run it before the check for a restored database (app/restore_mark.go),
+// which reads this catalog. Keep it that way.
 const catalogDDL = `CREATE SCHEMA IF NOT EXISTS kypost_catalog;
 CREATE TABLE IF NOT EXISTS kypost_catalog.stores (
  path TEXT PRIMARY KEY, schema TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, ddl TEXT NOT NULL);
 ALTER TABLE kypost_catalog.stores ADD COLUMN IF NOT EXISTS stamp BIGINT NOT NULL DEFAULT 0;
 CREATE OR REPLACE FUNCTION kypost_catalog.touch_store() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
- UPDATE kypost_catalog.stores SET stamp = stamp + 1 WHERE schema = TG_TABLE_SCHEMA; RETURN NULL; END $$`
+ UPDATE kypost_catalog.stores SET stamp = stamp + 1 WHERE schema = TG_TABLE_SCHEMA; RETURN NULL; END $$;
+CREATE OR REPLACE FUNCTION kypost_catalog.no_user_agent() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ NEW.user_agent := ''; RETURN NEW; END $$;
+` + pgdialect.MarkDDL + devicesDDL
+
+func sharedPool() (*pgxpool.Pool, error) {
+	url := current().url // takes mu itself
+	mu.Lock()
+	defer mu.Unlock()
+	return sharedLocked(url)
+}
+
+// PruneCommitMarks deletes the marks of settled commits that nobody asks for any more
+// (pgdialect.Settled). Without PostgreSQL there are none.
+func PruneCommitMarks(ctx context.Context) error {
+	if !Postgres() {
+		return nil
+	}
+	if _, err := root(ctx); err != nil {
+		return err
+	}
+	pool, err := sharedPool()
+	if err != nil {
+		return err
+	}
+	return pgdialect.PruneMarks(ctx, pool)
+}
 
 // SchemaName maps a database path to its schema and catalog path. Under STATE_DIR or
 // CONFIG_DIR the catalog path is "state/<rel>" or "config/<rel>"; the install-wide
@@ -508,32 +544,48 @@ func CreateSchemaTx(ctx context.Context, tx *sql.Tx, schema, rel, kind, ddl stri
 			return fmt.Errorf("creating the %s schema: %w", kind, err)
 		}
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO kypost_catalog.stores(path, schema, kind, ddl) VALUES(?,?,?,?)
- ON CONFLICT(path) DO UPDATE SET ddl=excluded.ddl`, rel, schema, kind, ddlDigest(ddl))
-	return err
+	if _, err = tx.ExecContext(ctx, `INSERT INTO kypost_catalog.stores(path, schema, kind, ddl) VALUES(?,?,?,?)
+ ON CONFLICT(path) DO UPDATE SET ddl=excluded.ddl`, rel, schema, kind, ddlDigest(ddl)); err != nil || kind != "state" || ddl == "" {
+		return err
+	}
+	return trackDevicesTx(ctx, tx, schema, rel)
 }
 
 // Exists reports whether the catalog holds the database for path: the Postgres answer to
 // "does the file exist".
 func Exists(path string) (bool, error) {
+	kind, err := catalogKind(path)
+	return kind != "", err
+}
+
+// Settled is Exists without a pending database, which nobody can have opened or used yet.
+func Settled(path string) (bool, error) {
+	kind, err := catalogKind(path)
+	return kind != "" && !strings.HasPrefix(kind, pendingPrefix), err
+}
+
+// catalogKind is the catalog's kind of the database for path, "" when it has none.
+func catalogKind(path string) (string, error) {
 	ctx := context.Background()
 	cat, err := root(ctx)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	schema, rel, err := SchemaName(path)
 	if err != nil {
-		return false, err
+		return "", err
 	}
-	var n int
-	err = cat.QueryRowContext(ctx, `SELECT count(*) FROM kypost_catalog.stores WHERE path=? AND schema=?`, rel, schema).Scan(&n)
-	return n > 0, err
+	var kind string
+	err = cat.QueryRowContext(ctx, `SELECT kind FROM kypost_catalog.stores WHERE path=? AND schema=?`, rel, schema).Scan(&kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return kind, err
 }
 
 // Remove drops the schemas of every database at or under path and their catalog rows, in
 // one transaction: the Postgres side of deleting an account's directory.
-func Remove(path string) error {
-	ctx := context.Background()
+func Remove(ctx context.Context, path string) error {
 	cat, err := root(ctx)
 	if err != nil {
 		return err
@@ -548,7 +600,8 @@ func Remove(path string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, `SELECT schema FROM kypost_catalog.stores WHERE left(path, length(?))=? AND kind<>?`, prefix, prefix, purgedKind)
+	// The rows first and in path order, then the schemas, as Stage and Unstage lock them.
+	rows, err := tx.QueryContext(ctx, `SELECT schema FROM kypost_catalog.stores WHERE left(path, length(?))=? AND kind<>? ORDER BY path FOR UPDATE`, prefix, prefix, purgedKind)
 	if err != nil {
 		return err
 	}
@@ -576,6 +629,34 @@ func Remove(path string) error {
 	return tx.Commit()
 }
 
+// DirsUnder lists the directories directly under dir whose name starts with prefix and
+// that hold a catalogued database, pending ones included.
+func DirsUnder(ctx context.Context, dir, prefix string) ([]string, error) {
+	cat, err := root(ctx)
+	if err != nil {
+		return nil, err
+	}
+	_, rel, err := SchemaName(filepath.Join(dir, "x.db"))
+	if err != nil {
+		return nil, err
+	}
+	base := strings.TrimSuffix(rel, "x.db")
+	rows, err := cat.QueryContext(ctx, `SELECT DISTINCT split_part(substr(path, length(?)+1), '/', 1) FROM kypost_catalog.stores WHERE left(path, length(?))=? AND kind<>?`, base, base+prefix, base+prefix, purgedKind)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out = append(out, name)
+	}
+	return out, rows.Err()
+}
+
 // Begin starts a transaction on the catalog pool, under its writer lock: for work that
 // spans schemas (publishing a prepared mailbox, migration, restore).
 func Begin(ctx context.Context) (*sql.Tx, error) {
@@ -587,11 +668,12 @@ func Begin(ctx context.Context) (*sql.Tx, error) {
 }
 
 // SchemaBytes is the size of the tables, indexes and TOAST of the schema db's pool is on:
-// DiskUsageBytes on Postgres. Zero when unreadable, as a missing file is on SQLite.
-func SchemaBytes(db *sql.DB) int64 {
+// DiskUsageBytes on Postgres, without the tables named in except. Zero when unreadable, as a missing
+// file is on SQLite.
+func SchemaBytes(db *sql.DB, except ...string) int64 {
 	var n int64
 	_ = db.QueryRow(`SELECT COALESCE(sum(pg_total_relation_size(c.oid)), 0)::bigint FROM pg_class c
- WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind = 'r'`).Scan(&n)
+ WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind = 'r' AND NOT (c.relname::text = ANY(string_to_array(?, ',')))`, strings.Join(except, ",")).Scan(&n)
 	return n
 }
 
@@ -609,15 +691,17 @@ func SQL(sqlite, postgres string) string {
 // the databases at the keys' paths to the values' paths in one transaction, marked
 // pending, so no open finds them; the caller then publishes the directory and Settles
 // them, or Unstages them if publication failed. A pending database left at a destination
-// by an earlier attempt is dropped first; a settled one is refused, never replaced.
-// beforeCommit runs last inside Stage's transaction.
-func Stage(ctx context.Context, moves map[string]string, beforeCommit func() error) error {
+// by an earlier attempt is dropped first, under guard as in Unstage; a settled one is
+// refused, never replaced. beforeCommit runs last inside Stage's transaction.
+func Stage(ctx context.Context, moves map[string]string, guard DropGuard, beforeCommit func() error) error {
 	tx, err := Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	for from, to := range moves {
+	// One order for everybody who locks several catalog rows.
+	for _, from := range slices.SortedFunc(maps.Keys(moves), func(a, b string) int { return strings.Compare(moves[a], moves[b]) }) {
+		to := moves[from]
 		oldSchema, oldRel, err := SchemaName(from)
 		if err != nil {
 			return err
@@ -630,10 +714,13 @@ func Stage(ctx context.Context, moves map[string]string, beforeCommit func() err
 			return err
 		}
 		var kind string
-		switch err := tx.QueryRowContext(ctx, `SELECT kind FROM kypost_catalog.stores WHERE path=?`, newRel).Scan(&kind); {
+		switch err := tx.QueryRowContext(ctx, `SELECT kind FROM kypost_catalog.stores WHERE path=? FOR UPDATE`, newRel).Scan(&kind); {
 		case err == nil && !strings.HasPrefix(kind, pendingPrefix):
 			return fmt.Errorf("%s already holds a database", newRel)
 		case err == nil:
+			if err := guard.check(ctx, tx); err != nil {
+				return err
+			}
 			if err := dropTx(ctx, tx, newSchema, newRel); err != nil {
 				return err
 			}
@@ -652,6 +739,18 @@ func Stage(ctx context.Context, moves map[string]string, beforeCommit func() err
 		}
 		if testHook() {
 			if _, err := tx.ExecContext(ctx, `COMMENT ON SCHEMA `+QuoteIdent(newSchema)+` IS 'path:`+strings.ReplaceAll(newRel, "'", "''")+`'`); err != nil {
+				return err
+			}
+		}
+		// The account has its place only now, so the list of its phones starts here.
+		if err := tx.QueryRowContext(ctx, `SELECT kind FROM kypost_catalog.stores WHERE path=?`, newRel).Scan(&kind); err != nil {
+			return err
+		}
+		if kind == pendingPrefix+"state" {
+			if _, err := tx.ExecContext(ctx, `SET LOCAL search_path TO `+QuoteIdent(newSchema)+`, public`); err != nil {
+				return err
+			}
+			if err := trackDevicesTx(ctx, tx, newSchema, newRel); err != nil {
 				return err
 			}
 		}
@@ -686,26 +785,50 @@ func Settle(ctx context.Context, paths ...string) error {
 	return tx.Commit()
 }
 
-// Unstage drops the pending databases at paths. Settled ones are left alone.
-func Unstage(ctx context.Context, paths ...string) error {
+// DropGuard decides, inside the transaction that would drop a pending database, whether it
+// may go: an error keeps it. It runs after that database's catalog row is locked FOR UPDATE,
+// so whoever claims the storage holds the row FOR KEY SHARE until its own commit: either the
+// guard sees the claim, or the claim finds the storage gone. Nil allows every drop.
+type DropGuard func(context.Context, *sql.Tx) error
+
+func (g DropGuard) check(ctx context.Context, tx *sql.Tx) error {
+	if g == nil {
+		return nil
+	}
+	return g(ctx, tx)
+}
+
+// Unstage drops the pending databases at paths, all or, if guard refuses, none. Settled ones
+// are left alone.
+func Unstage(ctx context.Context, guard DropGuard, paths ...string) error {
 	tx, err := Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	for _, p := range paths {
+	pending := map[string]string{}
+	for _, p := range slices.Sorted(slices.Values(paths)) {
 		schema, rel, err := SchemaName(p)
 		if err != nil {
 			return err
 		}
 		var kind string
-		err = tx.QueryRowContext(ctx, `SELECT kind FROM kypost_catalog.stores WHERE path=? AND schema=?`, rel, schema).Scan(&kind)
+		err = tx.QueryRowContext(ctx, `SELECT kind FROM kypost_catalog.stores WHERE path=? AND schema=? FOR UPDATE`, rel, schema).Scan(&kind)
 		if errors.Is(err, sql.ErrNoRows) || err == nil && !strings.HasPrefix(kind, pendingPrefix) {
 			continue
 		}
 		if err != nil {
 			return err
 		}
+		pending[rel] = schema
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	if err := guard.check(ctx, tx); err != nil {
+		return err
+	}
+	for rel, schema := range pending {
 		if err := dropTx(ctx, tx, schema, rel); err != nil {
 			return err
 		}

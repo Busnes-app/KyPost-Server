@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -116,6 +117,12 @@ type Store struct {
 	schemaBytesVal   atomic.Int64
 	schemaBytesAt    atomic.Int64
 	schemaBytesAdded atomic.Int64
+	// How many invitations the server and each organisation hold (calendar_parts.go), counted at
+	// invitationsAt, an organisation when it is first asked for after that.
+	invitationsMu sync.Mutex
+	invitationsAt time.Time
+	invitations   int64
+	invitationsOf map[string]int64
 }
 
 const schema = `
@@ -325,7 +332,7 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 			err = migrateForwardArrivals(db, pg)
 		}
 		if err == nil {
-			err = errors.Join(migrateForwardFallback(db, pg), migrateForwardAttemptRecipient(db, pg), migrateForwardOutcomes(db, pg), migrateForwardRedirects(db, pg), migrateForwardFeedbackOutcome(db, pg))
+			err = errors.Join(migrateForwardFallback(db, pg), migrateForwardAttemptRecipient(db, pg), migrateForwardOutcomes(db, pg), migrateForwardRedirects(db, pg), migrateForwardFeedbackOutcome(db, pg), migrateCalendarParts(db, pg))
 		}
 		if err == nil {
 			err = migrateArchive(context.Background(), db, pg)
@@ -371,7 +378,7 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 		err = migrateForwardArrivals(db, pg)
 	}
 	if err == nil {
-		err = errors.Join(migrateForwardFallback(db, pg), migrateForwardAttemptRecipient(db, pg), migrateForwardOutcomes(db, pg), migrateForwardRedirects(db, pg), migrateForwardFeedbackOutcome(db, pg))
+		err = errors.Join(migrateForwardFallback(db, pg), migrateForwardAttemptRecipient(db, pg), migrateForwardOutcomes(db, pg), migrateForwardRedirects(db, pg), migrateForwardFeedbackOutcome(db, pg), migrateCalendarParts(db, pg))
 	}
 	if err == nil {
 		err = fsutil.SyncDir(dir)

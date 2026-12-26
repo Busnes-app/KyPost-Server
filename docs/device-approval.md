@@ -166,7 +166,9 @@ them the same way. All of them need a signed-in session: the `kypost_session` co
 Approving persists a device credential that outlives the session, so it also requires a
 fresh step-up (matching `POST /api/notifications/pairing`): a Security-page step-up within
 5 minutes (`POST /api/auth/step-up`), or an explicit account credential (`authSecret`) /
-action-bound KySignOn confirmation (`X-Kypost-Step-Up`). Listing and denying need only the
+action-bound KySignOn confirmation (`X-Kypost-Step-Up`). A confirmation given before a
+password change or a revocation of the account's sign-in no longer counts: the answer is
+`403 {"error":"step_up_required"}` and the device keeps waiting. Listing and denying need only the
 signed-in session (and CSRF token for deny).
 
 ### List

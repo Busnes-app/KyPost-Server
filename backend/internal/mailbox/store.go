@@ -22,7 +22,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
@@ -96,6 +98,9 @@ type Receipt struct {
 	// Folder is INBOX when empty, or Junk. It is not part of the receipt
 	// identity: an exact replay returns the original wherever it was filed.
 	Folder string `json:"-"`
+	// CalendarLooked says that the receiving process searched the mail for its calendar part. The
+	// stored message keeps that as a mark (imapadapter.CalendarLooked).
+	CalendarLooked bool `json:"-"`
 }
 type Message struct {
 	ID                                          int64
@@ -532,7 +537,7 @@ func (s *Store) Import(ctx context.Context, receipt Receipt, input io.Reader) (i
 		if len(receipt.CopyDigest) != 64 {
 			return 0, ErrConflict
 		}
-		ctx = context.WithValue(ctx, deliveryCopyKey{}, deliveryCopy{receipt.CopyID, receipt.CopyDigest})
+		ctx = context.WithValue(ctx, deliveryCopyKey{}, deliveryCopy{receipt.CopyID, receipt.CopyDigest, receipt.CalendarLooked})
 	}
 	return s.append(ctx, folder, input, receipt.Gateway, receipt.Delivery, envelope, false, nil)
 }
@@ -549,7 +554,18 @@ func (s *Store) ImportSealed(ctx context.Context, receipt Receipt, sealed []byte
 
 type presealedKey struct{}
 type deliveryCopyKey struct{}
-type deliveryCopy struct{ id, digest string }
+type deliveryCopy struct {
+	id, digest     string
+	calendarLooked bool
+}
+
+// marks are the labels only the store itself sets (imapadapter.ShownKeywords hides them).
+func (c deliveryCopy) marks() []string {
+	if c.calendarLooked {
+		return []string{imapadapter.CalendarKeyword}
+	}
+	return []string{}
+}
 
 // StampedCopyLimit bounds stored encoding overhead for an admitted message.
 // The receiving limit still applies to the original MIME. Quotas charge the
@@ -639,6 +655,7 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	// keyless, or pre-encrypted), and same-cell local deliveries; other plaintext
 	// deliveries stay the poller's.
 	verdict, sorted := verdictFor(ctx, s.owner)
+	verdict.marks = copy.marks()
 	// A keyless owner's mail in multi mode: body to object storage whatever its size and
 	// the subject sealed, both under the org data key, so no row holds it in plaintext.
 	atRest := !sealed && s.objects != nil && (gateway != "" || imported != nil)
@@ -657,7 +674,7 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 			copy: copy, raw: raw, stored: stored, pending: pending, sealed: sealed, atRest: atRest, sorted: sorted, draft: draft,
 			isPGP: isPGP, members: members, imported: imported, verdict: verdict})
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(pgdialect.Settled(ctx), nil)
 	if err != nil {
 		return 0, err
 	}
@@ -723,8 +740,12 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 			at = imported.Received.UTC()
 		}
 	}
+	labels, err := json.Marshal(verdict.marks)
+	if err != nil {
+		return 0, err
+	}
 	var id int64
-	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft,copy_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`, folder, stored, digest, headers.Get("From"), subject, headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339), seen, starred, draft, copy.id).Scan(&id); err != nil {
+	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft,labels,copy_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`, folder, stored, digest, headers.Get("From"), subject, headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339), seen, starred, draft, string(labels), copy.id).Scan(&id); err != nil {
 		return 0, err
 	}
 	if sealed {

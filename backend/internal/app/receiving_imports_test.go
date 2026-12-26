@@ -227,7 +227,7 @@ func purge(t *testing.T, r *receivingRuntime, members ...users.User) {
 
 func removeStorage(dir string) error {
 	if dbbackend.Postgres() {
-		if err := dbbackend.Remove(dir); err != nil {
+		if err := dbbackend.Remove(context.Background(), dir); err != nil {
 			return err
 		}
 	}
@@ -404,6 +404,22 @@ func TestLeasedImportSuspendedOrgImports(t *testing.T) {
 	}
 	if held, err := r.holding.HeldBytes(context.Background(), assignment(t, r, created[0]).Owner.Mailbox); err != nil || held != 0 {
 		t.Fatalf("held bytes %d %v", held, err)
+	}
+}
+
+// The app turned off between accepting a message and storing it: the message is stored.
+func TestLeasedImportAppOffImports(t *testing.T) {
+	r, created := importFixture(t, receivingOrgA, receivingOrgB)
+	deliver(t, r, "accepted-before", "one@example.test")
+	if _, err := r.accounts.SetPaused(created[0].ID, true); err != nil {
+		t.Fatal(err)
+	}
+	pass(t, r, "w")
+	if s := stateOf(t, r, receivingGateway, "accepted-before"); s != "archived" {
+		t.Fatalf("accepted mail is %s", s)
+	}
+	if got := inbox(t, r, created[0]); !slices.Equal(got, []string{"accepted-before"}) {
+		t.Fatalf("inbox: %v", got)
 	}
 }
 
@@ -744,7 +760,7 @@ func TestSingleModeKeepsTheDaemonImporter(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	deps := runDeps{nativeReceiving: true, logger: testLogger(t)}
-	imported, err := startReceivingImport(ctx, deps)
+	_, imported, err := startReceivingImport(ctx, deps)
 	if err != nil {
 		t.Fatal(err)
 	}

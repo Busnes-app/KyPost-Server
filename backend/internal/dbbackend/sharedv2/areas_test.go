@@ -5,6 +5,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"maps"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -19,7 +20,13 @@ var storeSchemas = map[string]string{"state": "kypost_state", "ingress": "kypost
 // elsewhere resolves the names two stores share, for a package that opens others' stores.
 var elsewhere = map[string]string{"meta": "kypost_state.meta", "accounts": "kypost_volumes.accounts"}
 
+// perStore are the tables only today's layout uses, beside the 'clone' ones of 08_fixed.sql:
+// they find a phone by its account's own schema, which the shared layout doesn't have.
+var perStore = map[string]bool{"kypost_catalog.devices": true, "kypost_catalog.devices_unlisted": true}
+
 var (
+	fixedTable = regexp.MustCompile(`\('(kypost_\w+)', '(\w+)', '(\w+)', `)
+
 	sqlVerb  = regexp.MustCompile(`\b(SELECT|INSERT|UPDATE|DELETE|FROM|JOIN)\b`)
 	sqlTable = regexp.MustCompile(`(?i)(\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:ONLY\s+)?|,\s*)(?:"?(\w+)"?\.)?"?(\w+)"?`)
 )
@@ -27,6 +34,7 @@ var (
 // TestSystemAreasAreComplete fails when code uses an install-wide table of system_areas.txt
 // and is not listed under it, or is listed and no longer does. New code belongs on the
 // tenant-scoped role (dbbackend.ScopedTx), not here; an area's entries go when it has moved.
+// It also fails for a table in use that no area has: the server would be refused there.
 //
 // ponytail: it reads the table names in string literals. The shared layout's own files
 // (shared*.go) are left out: they run under a tenant's scope. A name put together at run time
@@ -45,9 +53,22 @@ func TestSystemAreasAreComplete(t *testing.T) {
 			table, _, _ = strings.Cut(line, " ")
 		}
 	}
+	b, err := sqlFiles.ReadFile("sql/08_fixed.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := maps.Clone(perStore)
+	for _, m := range fixedTable.FindAllStringSubmatch(string(b), -1) {
+		if m[3] == "clone" {
+			old[m[1]+"."+m[2]] = true
+		}
+	}
 	used := scanFixed(t)
 	for use := range used {
 		table, code, _ := strings.Cut(use, " ")
+		if granted[table] == "" && !old[table] {
+			t.Errorf("%s uses %s, which has no area in system_areas.txt: a store's own connection is refused there", code, table)
+		}
 		if granted[table] != "" && !listed[use] {
 			t.Errorf("%s uses %s, which system_areas.txt does not list: a tenant's rows are for code under its scope (dbbackend.ScopedTx); list only what the platform needs, or a change inside an area that has not moved", code, table)
 		}
@@ -71,7 +92,7 @@ func scanFixed(t *testing.T) map[string]bool {
 		t.Fatal(err)
 	}
 	byName, tables := map[string][]string{}, map[string]bool{}
-	for _, m := range regexp.MustCompile(`\('(kypost_\w+)', '(\w+)', '\w+', `).FindAllStringSubmatch(string(b), -1) {
+	for _, m := range fixedTable.FindAllStringSubmatch(string(b), -1) {
 		tables[m[1]+"."+m[2]] = true
 		byName[m[2]] = append(byName[m[2]], m[1]+"."+m[2])
 	}
