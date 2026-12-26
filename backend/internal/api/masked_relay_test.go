@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -220,6 +221,22 @@ func TestMaskedCreateNeedsAServedOrg(t *testing.T) {
 			}
 			if w := fx.call(fx.a, http.MethodPost, "/api/addresses/masked", `{"domain":"example.test"}`, nil); w.Code < 400 {
 				t.Errorf("route: %d %s", w.Code, w.Body)
+			}
+			// Switched off after the first check: refused at the write, with no charge.
+			setOrg(t, db, orgA, "active", true, `{}`)
+			prev, asked := relayCode, false
+			relayCode = func(cell string) (string, bool) { asked = true; tc.set(); return prev(cell) }
+			t.Cleanup(func() { relayCode = prev })
+			r = r.Clone(r.Context())
+			r.Body = io.NopCloser(strings.NewReader(`{"domain":"example.test"}`))
+			w = httptest.NewRecorder()
+			fx.srv.handleMaskedCreate(w, r)
+			if !asked || w.Code != http.StatusServiceUnavailable && w.Code != http.StatusNotFound {
+				t.Errorf("changed in between: asked %v, %d %s", asked, w.Code, w.Body)
+			}
+			var charged int
+			if err := db.QueryRow(`SELECT count(*) FROM masked_creations WHERE org_id=?`, orgA).Scan(&charged); err != nil || charged != 0 {
+				t.Errorf("%d charges, %v", charged, err)
 			}
 			if after := must1(fx.srv.ssoLifecycle.NativeAddresses()); len(after) != len(before) {
 				t.Errorf("%d addresses in the ledger, want %d", len(after), len(before))

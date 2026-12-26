@@ -490,9 +490,10 @@ func (s *Server) handleMaskedCreate(w http.ResponseWriter, r *http.Request) {
 		if int64(recent) >= caps.perDay {
 			return fmt.Errorf("%w (%d per 24 hours); try again later", errMaskedRate, caps.perDay)
 		}
-		// The org's cap last, so a member's own refusal spends none of it.
+		// The org's cap last, so a member's own refusal spends none of it. It also refuses an
+		// org switched off since maskedRelayCode.
 		if caps.orgPerDay != nil {
-			if err := tenancy.AdmitMaskedCreation(r.Context(), s.tenancy, ac.OrgID, *caps.orgPerDay, now); err != nil {
+			if err := s.orgGate().AdmitMaskedCreation(r.Context(), ac.OrgID, *caps.orgPerDay, now); err != nil {
 				if errors.Is(err, tenancy.ErrMaskedOrgQuota) {
 					return fmt.Errorf("%w (%d per 24 hours); try again later", err, *caps.orgPerDay)
 				}
