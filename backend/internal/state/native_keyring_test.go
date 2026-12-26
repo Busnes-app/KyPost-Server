@@ -614,8 +614,8 @@ func TestRestoredPhoneIsKnownByItsPresentSecret(t *testing.T) {
 	}
 }
 
-// At the cap a device that only has to sign in again makes room before one revoked for good,
-// though its record lapses later.
+// At the cap a device that only has to sign in again makes room before one revoked for good on
+// the same day, though its record lapses later.
 func TestEndedDevicesAreEvictedBeforeRevokedOnes(t *testing.T) {
 	st, err := New(t.TempDir())
 	if err != nil {
@@ -624,8 +624,8 @@ func TestEndedDevicesAreEvictedBeforeRevokedOnes(t *testing.T) {
 	defer st.Close()
 	RevokedNativeDeviceCapsForTest.Total.Store(4)
 	t.Cleanup(func() { RevokedNativeDeviceCapsForTest.Total.Store(0) })
-	now := time.Now()
-	later := now.Add(24*time.Hour + RevocationTombstoneTTL).Unix()
+	now := time.Unix(1_700_000_000, 0)
+	later := now.UTC().Truncate(24 * time.Hour).Add(24*time.Hour + RevocationTombstoneTTL).Unix() // as RestoredPhones
 	if err := st.RecordRevokedNativeDevices(t.Context(), []RevokedNativeDevice{
 		{DeviceID: "removed-1", UserID: "a", SecretHash: "h"}, {DeviceID: "removed-2", UserID: "b", SecretHash: "h"},
 		{DeviceID: "ended-1", UserID: "a", SecretHash: "h", SignInAgain: true, ExpiresAt: later}, {DeviceID: "ended-2", UserID: "b", SecretHash: "h", SignInAgain: true, ExpiresAt: later},
