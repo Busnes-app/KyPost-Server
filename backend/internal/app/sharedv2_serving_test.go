@@ -307,6 +307,17 @@ func TestServedSharedLayoutRunsACell(t *testing.T) {
 			t.Errorf("%s's phone with another secret: %d", sub, status)
 		}
 	}
+	// The mailboxes were made at a smaller quota: the running service raises them to its own.
+	want := mailbox.NativeLimits(mailbox.DefaultQuotaBytes)
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		behind := e.Int(t, `SELECT (SELECT count(*) FROM kypost_mail.mailboxes WHERE payload_bytes_limit <> $1) + (SELECT count(*) FROM kypost_native_authority.mailboxes WHERE payload_bytes <> $1)`, want.PayloadBytes)
+		if behind == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d mailbox records are still at the former quota", behind)
+		}
+	}
 	// A removed person's sign-in ends and their mailbox is closed; a colleague's stays.
 	gone := []byte(`{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"id":"u0","externalId":"u0","userName":"u0","active":false,"org_id":"1a2b3c4d-0000-4000-8000-000000000001","emails":[{"value":"u0@signin.test","type":"work","primary":true},{"value":"u0@example.test","type":"mailbox","primary":false}],"meta":{"version":"W/\"2\""}}`)
 	h, err := syncauth.Sign([]byte(api.ReadPairingSecret(config.SecretFile("PAIRING_SECRET_FILE", "pairing.key"))), time.Now(), "user.deleted", "removed-u0", gone)

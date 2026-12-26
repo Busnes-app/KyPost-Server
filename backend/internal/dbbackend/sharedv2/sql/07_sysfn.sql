@@ -136,6 +136,48 @@ AS $fn$
     LIMIT GREATEST(p_limit, 0)
 $fn$;
 
+-- #4c: the distinct mailboxes with a message that no attempt will end
+-- (Store.UnfinishedOutbound, whose conditions these are; 2 is owedFailed),
+-- paged as #4. p_claimed is the time before which a claim counts as unconfirmed.
+CREATE OR REPLACE FUNCTION kypost_mail.sys_unfinished_outbox_mailboxes(p_claimed BIGINT, p_after_org TEXT, p_after_mailbox TEXT, p_limit INTEGER)
+RETURNS TABLE (org_id TEXT, mailbox_id TEXT)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+    SELECT w.org_id, w.mailbox_id
+    FROM (
+        SELECT d.org_id, d.mailbox_id
+        FROM kypost_mail.outbox_deliveries AS d
+        WHERE d.state = 'submitting' AND d.next_attempt <= p_claimed
+        UNION ALL
+        SELECT d.org_id, d.mailbox_id
+        FROM kypost_mail.outbox_deliveries AS d
+        WHERE (d.state IN ('uncertain', 'quarantined') OR (d.state = 'failed' AND d.next_attempt = 2))
+          AND (d.state <> 'uncertain' OR d.next_attempt <= p_claimed)
+        UNION ALL
+        SELECT o.org_id, o.mailbox_id
+        FROM kypost_mail.outbox AS o
+        WHERE o.sent_reserved = 1
+          AND EXISTS (SELECT 1 FROM kypost_mail.outbox_deliveries AS d
+                      WHERE d.org_id = o.org_id AND d.mailbox_id = o.mailbox_id AND d.job = o.id AND d.state = 'failed')
+    ) AS w
+    WHERE (w.org_id, w.mailbox_id) > (p_after_org, p_after_mailbox)
+    GROUP BY w.org_id, w.mailbox_id
+    ORDER BY 1, 2
+    LIMIT GREATEST(p_limit, 0)
+$fn$;
+
+-- #5b: whether any account holds a sealed Web Push secret, which the start
+-- asks when it cannot read the key they are sealed with.
+CREATE OR REPLACE FUNCTION kypost_user_state.sys_sealed_push_auth()
+RETURNS BOOLEAN
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+    SELECT EXISTS (SELECT 1 FROM kypost_user_state.native_devices AS d WHERE d.auth LIKE 'kpps1:%')
+        OR EXISTS (SELECT 1 FROM kypost_user_state.notifications AS n WHERE n.auth LIKE 'kpps1:%')
+$fn$;
+
 -- #5: the distinct scopes with a snooze due at p_now, as a keyset page on
 -- (org, scope) after (p_after_org, p_after_scope), so a caller reads every
 -- page however many scopes fall due at once.

@@ -130,6 +130,8 @@ GRANT EXECUTE ON FUNCTION
     kypost_mail.sys_pending_outbox_mailboxes(BIGINT, TEXT, TEXT, INTEGER),
     kypost_mail.sys_due_body_tombstones(BIGINT, TEXT, TEXT, INTEGER),
     kypost_mail.sys_missing_bodies(TEXT, TEXT, INTEGER),
+    kypost_mail.sys_unfinished_outbox_mailboxes(BIGINT, TEXT, TEXT, INTEGER),
+    kypost_user_state.sys_sealed_push_auth(),
     kypost_mail.sys_retire_mailbox_rows(INTEGER),
     kypost_user_state.sys_due_snoozes(BIGINT, TEXT, TEXT, INTEGER),
     kypost_user_state.sys_lookup_routing_owner(TEXT, TEXT),

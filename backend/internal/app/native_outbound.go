@@ -247,6 +247,24 @@ var finishOutboxMax = 5 * time.Minute
 // (sso.NativeOutbound.Finish).
 // ponytail: each replica looks; whoever commits first ends a message, the others find nothing.
 func finishOutbox(ctx context.Context, d runDeps, sender sso.NativeOutbound, life *sso.LifecycleStore) {
+	finish := func(id string) {
+		one, cancel := context.WithTimeout(ctx, finishOutboxMax)
+		err := sender.Finish(one, id)
+		cancel()
+		if err != nil && ctx.Err() == nil && !errors.Is(err, sso.ErrNativeRestoreHold) {
+			d.logger.Error("unfinished outgoing mail waits; it is tried again within the hour", "target", id, "error", "mailbox storage unavailable")
+		}
+	}
+	shared, err := dbbackend.ServesShared(ctx)
+	if err == nil && shared {
+		err = finishOutboxShared(ctx, time.Now(), finish)
+	}
+	if err != nil || shared {
+		if err != nil && ctx.Err() == nil {
+			d.logger.Error("unfinished outgoing mail waits", "error", "mailbox storage unavailable")
+		}
+		return
+	}
 	all, err := d.users.List()
 	var mailboxes []sso.NativeMailbox
 	if err == nil {
@@ -271,12 +289,29 @@ func finishOutbox(ctx context.Context, d runDeps, sender sso.NativeOutbound, lif
 		if hint, ok := hints[dirs[id]]; ok && !hint.Unfinished {
 			continue
 		}
-		one, cancel := context.WithTimeout(ctx, finishOutboxMax)
-		err := sender.Finish(one, id)
-		cancel()
-		if err != nil && ctx.Err() == nil && !errors.Is(err, sso.ErrNativeRestoreHold) {
-			d.logger.Error("unfinished outgoing mail waits; it is tried again within the hour", "target", id, "error", "mailbox storage unavailable")
+		finish(id)
+	}
+}
+
+// finishOutboxShared calls finish for every mailbox of the shared_v2 layout that has such a
+// message at now, so that a pass opens no other.
+func finishOutboxShared(ctx context.Context, now time.Time, finish func(mailboxID string)) error {
+	var after mailbox.MailboxRef
+	for {
+		page, err := mailbox.UnfinishedOutboxShared(ctx, now, after, outboxSharedPage)
+		if err != nil {
+			return err
 		}
+		for _, m := range page {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			finish(m.Mailbox)
+		}
+		if len(page) < outboxSharedPage {
+			return nil
+		}
+		after = page[len(page)-1]
 	}
 }
 

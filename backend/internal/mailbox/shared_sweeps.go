@@ -148,6 +148,22 @@ func MissingBodiesShared(ctx context.Context, after MailboxRef, limit int) ([]Ma
 	return out, err
 }
 
+// UnfinishedOutboxShared lists up to limit mailboxes whose UnfinishedOutbound has something at
+// now (sys_unfinished_outbox_mailboxes), paged as DueBodyTombstonesShared.
+func UnfinishedOutboxShared(ctx context.Context, now time.Time, after MailboxRef, limit int) (out []MailboxRef, err error) {
+	err = dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT org_id, mailbox_id FROM kypost_mail.sys_unfinished_outbox_mailboxes($1, $2, $3, $4)`, now.Add(-unconfirmedLimit).Unix(), after.Org, after.Mailbox, limit)
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (m MailboxRef, err error) {
+			return m, row.Scan(&m.Org, &m.Mailbox)
+		})
+		return err
+	})
+	return out, err
+}
+
 // lossRowShared is lossRow on the shared layout.
 func (s *Store) lossRowShared(ctx context.Context, id int64) (lossRow, error) {
 	var r lossRow

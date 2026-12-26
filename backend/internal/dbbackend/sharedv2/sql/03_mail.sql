@@ -271,6 +271,10 @@ CREATE TABLE IF NOT EXISTS kypost_mail.outbox_deliveries (
 CREATE INDEX IF NOT EXISTS outbox_deliveries_pending
     ON kypost_mail.outbox_deliveries (next_attempt, org_id, mailbox_id)
     WHERE state IN ('queued', 'retryable', 'submitting');
+-- What sys_unfinished_outbox_mailboxes looks for beside the submitting ones above.
+CREATE INDEX IF NOT EXISTS outbox_deliveries_unfinished
+    ON kypost_mail.outbox_deliveries (org_id, mailbox_id)
+    WHERE state IN ('uncertain', 'quarantined') OR (state = 'failed' AND next_attempt = 2);
 CREATE TABLE IF NOT EXISTS kypost_mail.outbox_feedback (
     org_id     TEXT   NOT NULL,
     mailbox_id TEXT   NOT NULL,

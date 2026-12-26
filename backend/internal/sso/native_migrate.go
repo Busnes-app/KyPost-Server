@@ -1,6 +1,7 @@
 package sso
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -208,6 +209,80 @@ func MigrateNativeLimits(ctx context.Context, configDir string, limits mailbox.L
 		return changed, fmt.Errorf("%w: %w", ErrNativeMailboxLimits, errors.Join(failed...))
 	}
 	return changed, nil
+}
+
+// ConvergeNativeLimits is MigrateNativeLimits for the shared_v2 layout, where the running
+// service does it: one mailbox after another under its own hold of the directory fence, which
+// admission and directory events wait for. The ledger is written last, so a mailbox it lists
+// at limits is done and an interrupted pass goes on with the rest. On today's layout it does
+// nothing. It returns how many mailboxes it changed.
+func (s *LifecycleStore) ConvergeNativeLimits(ctx context.Context, limits mailbox.Limits) (changed int, err error) {
+	if shared, err := dbbackend.ServesShared(ctx); err != nil || !shared {
+		return 0, err
+	}
+	var differ []string
+	err = s.authority().View(ctx, func(r authorityReader) error {
+		f, _, err := r.Snapshot()
+		for id, m := range f.stored.Mailboxes {
+			if m.Limits != limits {
+				differ = append(differ, id)
+			}
+		}
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	var failed []error
+	for _, id := range differ {
+		if err := ctx.Err(); err != nil {
+			return changed, err
+		}
+		if err := s.convergeNativeLimits(ctx, id, limits); err != nil {
+			failed = append(failed, fmt.Errorf("mailbox %s: %w", id, err))
+			continue
+		}
+		changed++
+	}
+	return changed, errors.Join(failed...)
+}
+
+func (s *LifecycleStore) convergeNativeLimits(ctx context.Context, id string, limits mailbox.Limits) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	ctx, release, err := s.LockDirectoryContext(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	var a NativeAssignment
+	err = s.authority().View(ctx, func(r authorityReader) (err error) {
+		var ok bool
+		if a, _, ok, err = r.Mailbox(id); err == nil && !ok {
+			err = ErrNativeProvisioning
+		}
+		return err
+	})
+	if err != nil || a.Limits == limits {
+		return err
+	}
+	if _, err := mailbox.ConvergeLimits(ctx, a.Dir(a.StateRoot), a.Owner, limits); err != nil {
+		return err
+	}
+	if err := nativeLimitsStep(); err != nil {
+		return err
+	}
+	return s.authority().Update(ctx, func(w authorityWriter) error {
+		_, m, ok, err := w.Mailbox(id)
+		if err != nil || !ok {
+			return cmp.Or(err, ErrNativeProvisioning)
+		}
+		m.Limits = limits
+		if err := w.SetInitialized(); err != nil {
+			return err
+		}
+		return w.PutMailbox(id, m)
+	})
 }
 
 func anyExists(dir string, names []string) bool {

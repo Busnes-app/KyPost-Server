@@ -2,6 +2,7 @@ package mailbox_test
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -95,5 +96,63 @@ func TestSharedSweepDiscovery(t *testing.T) {
 	}
 	if due, err := mailbox.DueBodyTombstonesShared(ctx, time.Now(), due[0], 10); err != nil || len(due) != 0 {
 		t.Fatalf("due tombstones after the last: %+v, %v", due, err)
+	}
+}
+
+// The install-wide list of mailboxes with a message that no attempt will end says for every
+// state what the mailbox itself says, and pages on (org, mailbox).
+func TestSharedUnfinishedDiscovery(t *testing.T) {
+	sharedv2test.Setup(t)
+	ctx, now := context.Background(), time.Now()
+	old, fresh := now.Add(-48*time.Hour).Unix(), now.Unix()
+	var want []mailbox.MailboxRef
+	stores := map[string]*mailbox.Store{}
+	for _, c := range []struct {
+		id, state      string
+		next, reserved int64
+		unfinished     bool
+	}{
+		{"m-accepted-reserved", "accepted", 0, 1, false},
+		{"m-failed", "failed", 0, 0, false},
+		{"m-failed-owed", "failed", 2, 0, true},
+		{"m-failed-reserved", "failed", 0, 1, true},
+		{"m-quarantined", "quarantined", fresh, 0, true},
+		{"m-queued", "queued", old, 1, false},
+		{"m-submitting-fresh", "submitting", fresh, 0, false},
+		{"m-submitting-old", "submitting", old, 0, true},
+		{"m-uncertain-fresh", "uncertain", fresh, 1, false},
+		{"m-uncertain-old", "uncertain", old, 0, true},
+	} {
+		stores[c.id] = sharedStore(t, c.id)
+		asRuntime(t, c.id, `INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, ciphertext, sent_bytes, sent_reserved) VALUES ($1, $2, 'j', '\x00', $3, $3)`, org, c.id, c.reserved)
+		asRuntime(t, c.id, `INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state, next_attempt) VALUES ($1, $2, 'j', 0, $3, $4)`, org, c.id, c.state, c.next)
+		if c.unfinished {
+			want = append(want, mailbox.MailboxRef{Org: org, Mailbox: c.id})
+		}
+	}
+	var got []mailbox.MailboxRef
+	for after := (mailbox.MailboxRef{}); ; after = got[len(got)-1] {
+		page, err := mailbox.UnfinishedOutboxShared(ctx, now, after, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got = append(got, page...); len(page) < 2 {
+			break
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("unfinished: %v, want %v", got, want)
+	}
+	for id, s := range stores {
+		ids, err := s.UnfinishedOutbound(ctx, now)
+		if err != nil || (len(ids) == 1) != slices.Contains(want, mailbox.MailboxRef{Org: org, Mailbox: id}) {
+			t.Errorf("%s itself: %v %v", id, ids, err)
+		}
+	}
+	// A claim whose time wasn't noted is found, so that the visit notes it.
+	asRuntime(t, "m-uncertain-fresh", `UPDATE kypost_mail.outbox_deliveries SET next_attempt = 0 WHERE org_id = $1 AND mailbox_id = 'm-uncertain-fresh'`, org)
+	last := mailbox.MailboxRef{Org: org, Mailbox: "m-submitting-old"}
+	if page, err := mailbox.UnfinishedOutboxShared(ctx, now, last, 1); err != nil || len(page) != 1 || page[0].Mailbox != "m-uncertain-fresh" {
+		t.Errorf("a claim without its time: %v %v", page, err)
 	}
 }

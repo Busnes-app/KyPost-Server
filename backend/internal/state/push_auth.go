@@ -162,7 +162,10 @@ func openPushAuth(scope, table, rowID, stored string) (string, error) {
 
 func hasSealedPushAuthDB(db *sql.DB) (bool, error) {
 	if shared, err := dbbackend.ServesShared(context.Background()); err != nil || shared {
-		return false, err // as sealStoredPushAuthDB; the replica fingerprint is what needs this key
+		if err != nil {
+			return false, err
+		}
+		return sealedPushAuthShared(context.Background()) // every account's at once
 	}
 	for _, table := range []string{"notifications", "native_devices"} {
 		var one int

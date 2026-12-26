@@ -17,7 +17,8 @@ import (
 )
 
 // nativeMailboxLimits are new mailboxes' limits; existing ones carry theirs in
-// the ledger, which migrate-native keeps equal to these. No automatic eviction.
+// the ledger, which migrate-native, or StartMailboxLimits on the shared_v2 layout,
+// brings to these. No automatic eviction.
 var nativeMailboxLimits = mailbox.NativeLimits(mailbox.DefaultQuotaBytes)
 
 // SetMailboxQuota applies the deployment's quota to new mailboxes and to the
@@ -224,6 +225,34 @@ func (s *Server) StartNativeProvisioning(ctx context.Context) {
 			full = true
 		case <-s.provisionKick:
 			full = false
+		}
+	}
+}
+
+// StartMailboxLimits brings every mailbox of the shared_v2 layout to the configured limits
+// after a start, and hourly any that took a predecessor's since. One that fails is
+// tried again after five minutes.
+func (s *Server) StartMailboxLimits(ctx context.Context) {
+	if shared, err := dbbackend.ServesShared(ctx); err != nil || !shared || !s.nativeMail {
+		return
+	}
+	for {
+		wait := time.Minute // while a restore is held
+		if sso.RequireNativeRestoreReleased(s.stateDir) == nil {
+			wait = time.Hour
+			n, err := s.ssoLifecycle.ConvergeNativeLimits(ctx, nativeMailboxLimits)
+			if err != nil && ctx.Err() == nil {
+				wait = 5 * time.Minute
+				s.logger.Error("configured mailbox limits not applied everywhere", "error", logging.WithoutAddresses(err.Error()))
+			}
+			if n > 0 {
+				s.logger.Info("configured mailbox limits applied", "count", strconv.Itoa(n))
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
 		}
 	}
 }
