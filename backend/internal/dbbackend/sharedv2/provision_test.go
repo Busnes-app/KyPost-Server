@@ -219,6 +219,8 @@ func TestProvisionRefusesStrangers(t *testing.T) {
 		{`ALTER DEFAULT PRIVILEGES FOR ROLE kypost_owner GRANT INSERT ON TABLES TO PUBLIC`, `ALTER DEFAULT PRIVILEGES FOR ROLE kypost_owner REVOKE INSERT ON TABLES FROM PUBLIC`, "default privileges of kypost_owner give PUBLIC INSERT"},
 		{`DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO kypost', current_database()); END $$`, `DO $$ BEGIN EXECUTE format('REVOKE CREATE ON DATABASE %I FROM kypost', current_database()); END $$`, "the database gives kypost CREATE"},
 		{`DO $$ BEGIN EXECUTE format('ALTER DATABASE %I OWNER TO kypost', current_database()); END $$`, `DO $$ BEGIN EXECUTE format('ALTER DATABASE %I OWNER TO kypost_owner', current_database()); END $$`, "the database belongs to kypost"},
+		{`CREATE SCHEMA planted AUTHORIZATION kypost`, `DROP SCHEMA planted`, "elsewhere: schema planted belongs to kypost"},
+		{`GRANT SELECT ON pg_catalog.pg_authid TO kypost_system`, `REVOKE SELECT ON pg_catalog.pg_authid FROM kypost_system`, "elsewhere: table pg_authid is granted to kypost_system"},
 	} {
 		if _, err := e.super.Exec(ctx, x.plant); err != nil {
 			t.Fatal(x.want, err)

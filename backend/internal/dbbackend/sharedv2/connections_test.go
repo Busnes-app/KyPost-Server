@@ -121,7 +121,7 @@ func TestServingRefusesWidenedRoles(t *testing.T) {
 	defer release()
 	between := fmt.Sprintf("kt_between_%x", time.Now().UnixNano())
 	defer func() {
-		if _, err := e.super.Exec(context.Background(), `DROP ROLE IF EXISTS `+between); err != nil {
+		if _, err := e.super.Exec(context.Background(), `DROP OWNED BY `+between+`; DROP ROLE IF EXISTS `+between); err != nil {
 			t.Error(err)
 		}
 	}()
@@ -133,6 +133,14 @@ func TestServingRefusesWidenedRoles(t *testing.T) {
 	if _, err := e.super.Exec(ctx, `SELECT kypost_user_state.sys_rotate_decision_partitions();
 		CREATE TABLE `+week+` PARTITION OF kypost_user_state.decisions FOR VALUES FROM (604800) TO (1209600);
 		ALTER TABLE `+week+` OWNER TO kypost_owner`); err != nil {
+		t.Fatal(err)
+	}
+	var super string
+	if err := e.super.QueryRow(ctx, `SELECT quote_ident(pg_get_userbyid(datdba)) FROM pg_database WHERE datname = current_database()`).Scan(&super); err != nil {
+		t.Fatal(err)
+	}
+	// Who may connect is the operator's business.
+	if _, err := e.super.Exec(ctx, `DO $$ BEGIN EXECUTE format('GRANT CONNECT ON DATABASE %I TO `+between+`', current_database()); END $$`); err != nil {
 		t.Fatal(err)
 	}
 	start := func() error {
@@ -172,6 +180,24 @@ func TestServingRefusesWidenedRoles(t *testing.T) {
 			"not from provisioning: table " + week + " gives kypost SELECT"},
 		{`ALTER TABLE ` + week + ` OWNER TO kypost`, `ALTER TABLE ` + week + ` OWNER TO kypost_owner`,
 			"not from provisioning: table " + week + " belongs to kypost"},
+		{`DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO kypost', current_database()); END $$`, `DO $$ BEGIN EXECUTE format('REVOKE CREATE ON DATABASE %I FROM kypost', current_database()); END $$`,
+			"not from provisioning: the database gives kypost CREATE"},
+		{`DO $$ BEGIN EXECUTE format('GRANT TEMPORARY ON DATABASE %I TO PUBLIC', current_database()); END $$`, `DO $$ BEGIN EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC', current_database()); END $$`,
+			"not from provisioning: the database gives PUBLIC TEMPORARY"},
+		{`DO $$ BEGIN EXECUTE format('ALTER DATABASE %I OWNER TO kypost', current_database()); END $$`, `DO $$ BEGIN EXECUTE format('ALTER DATABASE %I OWNER TO ` + super + `', current_database()); END $$`,
+			"not from provisioning: the database belongs to kypost"},
+		{`GRANT CREATE ON SCHEMA public TO PUBLIC`, `REVOKE CREATE ON SCHEMA public FROM PUBLIC`,
+			"not from provisioning: schema public gives PUBLIC CREATE"},
+		{`GRANT CREATE ON SCHEMA public TO kypost_system`, `REVOKE CREATE ON SCHEMA public FROM kypost_system`,
+			"not from provisioning: elsewhere: schema public is granted to kypost_system"},
+		{`CREATE SCHEMA planted AUTHORIZATION kypost`, `DROP SCHEMA planted`,
+			"not from provisioning: elsewhere: schema planted belongs to kypost"},
+		{`CREATE TYPE kypost_mail.planted AS ENUM (); ALTER TYPE kypost_mail.planted OWNER TO kypost`, `DROP TYPE kypost_mail.planted`,
+			"not from provisioning: elsewhere: type kypost_mail.planted belongs to kypost"},
+		{`GRANT SELECT ON pg_catalog.pg_authid TO kypost`, `REVOKE SELECT ON pg_catalog.pg_authid FROM kypost`,
+			"not from provisioning: elsewhere: table pg_authid is granted to kypost"},
+		{`GRANT SET ON PARAMETER session_replication_role TO kypost`, `REVOKE SET ON PARAMETER session_replication_role FROM kypost`,
+			"not from provisioning: elsewhere: parameter session_replication_role is granted to kypost"},
 	} {
 		if err := start(); err != nil {
 			t.Fatalf("before %s: %v", x.widen, err)

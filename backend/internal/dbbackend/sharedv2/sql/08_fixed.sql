@@ -28,7 +28,10 @@ CREATE TABLE IF NOT EXISTS kypost_catalog.releases (
 ALTER TABLE kypost_catalog.releases ADD COLUMN IF NOT EXISTS rights TEXT[];
 
 -- Who owns and may use what in KyPost's schemas, a line for each: owners, grants to others
--- (columns too), row security and its policies. It is kept here, not in the servers, so that
+-- (columns too), row security and its policies. Then the database itself, but for CONNECT,
+-- and whatever else in it or in the cluster belongs or is granted to a role of KyPost, or
+-- lets everybody create something: what a role may put elsewhere, KyPost's statements could
+-- meet. Memberships are dbbackend.CheckRoleRights'. It is kept here, not in the servers, so that
 -- one of the release before compares what this provisioning wrote in the same words. The
 -- weekly partitions come and go (07_sysfn.sql #11): they count only once somebody else owns
 -- or may use one.
@@ -50,8 +53,11 @@ AS $fn$
         SELECT 'function ' || o.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')' AS what,
                p.proowner, p.proacl, p.prosecdef
         FROM pg_proc AS p JOIN ours AS o ON o.oid = p.pronamespace
+    ), db AS (
+        SELECT oid, datdba, COALESCE(datacl, acldefault('d', datdba)) AS acl FROM pg_database WHERE datname = current_database()
     ), acls AS (
         SELECT 'schema ' || nspname AS what, nspowner AS owner, COALESCE(nspacl, acldefault('n', nspowner)) AS acl FROM ours
+        UNION ALL SELECT 'the database', datdba, acl FROM db
         UNION ALL SELECT what, relowner, COALESCE(relacl, acldefault(CASE relkind WHEN 'S' THEN 's' ELSE 'r' END::"char", relowner)) FROM rels
         UNION ALL SELECT r.what || ' column ' || a.attname, r.relowner, a.attacl
             FROM pg_attribute AS a JOIN rels AS r ON r.oid = a.attrelid WHERE a.attacl IS NOT NULL AND NOT a.attisdropped
@@ -64,7 +70,20 @@ AS $fn$
     UNION ALL SELECT what || ' belongs to ' || pg_get_userbyid(proowner) || CASE WHEN prosecdef THEN ', runs as its owner' ELSE '' END FROM fns
     UNION ALL SELECT a.what || ' gives ' || CASE x.grantee WHEN 0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END || ' ' || x.privilege_type
         || CASE WHEN x.is_grantable THEN ' with the right to pass it on' ELSE '' END
-        FROM acls AS a, aclexplode(a.acl) AS x WHERE x.grantee <> a.owner
+        FROM acls AS a, aclexplode(a.acl) AS x WHERE x.grantee <> a.owner AND x.privilege_type <> 'CONNECT'
+    UNION ALL SELECT 'the database belongs to ' || pg_get_userbyid(datdba) FROM db
+    UNION ALL SELECT 'schema ' || n.nspname || ' gives PUBLIC CREATE' FROM pg_namespace AS n, aclexplode(n.nspacl) AS x
+        WHERE n.oid NOT IN (SELECT oid FROM ours) AND x.grantee = 0 AND x.privilege_type = 'CREATE'
+    UNION ALL SELECT 'elsewhere: ' || pg_describe_object(d.classid, d.objid, d.objsubid)
+        || CASE d.deptype WHEN 'o' THEN ' belongs to ' ELSE ' is granted to ' END || pg_get_userbyid(d.refobjid)
+        FROM pg_shdepend AS d
+        WHERE d.refclassid = 'pg_authid'::regclass AND d.dbid IN (0, (SELECT oid FROM db)) AND d.deptype IN ('o', 'a')
+            AND d.refobjid IN (SELECT r.oid FROM pg_roles AS r
+                WHERE r.rolname IN ('kypost_owner', 'kypost_sysfn', 'kypost', 'kypost_system', 'kypost_receiving', 'kypost_purge'))
+            AND d.classid NOT IN ('pg_database'::regclass, 'pg_auth_members'::regclass)
+            AND NOT (d.classid = 'pg_namespace'::regclass AND d.objid IN (SELECT oid FROM ours))
+            AND NOT (d.classid = 'pg_class'::regclass AND d.objid IN (SELECT oid FROM rels))
+            AND NOT (d.classid = 'pg_proc'::regclass AND d.objid IN (SELECT p.oid FROM pg_proc AS p JOIN ours AS o ON o.oid = p.pronamespace))
     UNION ALL SELECT 'policy ' || p.polname || ' on ' || r.what || CASE WHEN p.polpermissive THEN '' ELSE ', restrictive' END
         || ', for ' || p.polcmd::text || ' to ' || (SELECT string_agg(CASE m WHEN 0 THEN 'PUBLIC' ELSE pg_get_userbyid(m) END, ', ' ORDER BY m) FROM unnest(p.polroles) AS m)
         || ': ' || md5(concat_ws(' check ', pg_get_expr(p.polqual, p.polrelid), pg_get_expr(p.polwithcheck, p.polrelid)))
