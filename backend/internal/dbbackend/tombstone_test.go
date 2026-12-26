@@ -56,7 +56,7 @@ func TestDirectoryTombstoneBlocksAllCreationPaths(t *testing.T) {
 	if held, err := DirectoryTombstoned(ctx, gone); err != nil || !held {
 		t.Fatal("marker missing", held, err)
 	}
-	if err = Remove(gone); err != nil {
+	if err = Remove(ctx, gone); err != nil {
 		t.Fatal(err)
 	}
 	if held, err := DirectoryTombstoned(ctx, gone); err != nil || !held {
@@ -110,13 +110,13 @@ func TestDirectoryTombstoneRefusesPendingPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	callback := false
-	if err = Stage(ctx, map[string]string{from: target}, func() error { callback = true; return nil }); !errors.Is(err, ErrPurged) || callback {
+	if err = Stage(ctx, map[string]string{from: target}, nil, func() error { callback = true; return nil }); !errors.Is(err, ErrPurged) || callback {
 		t.Fatal("publication crossed tombstone", callback, err)
 	}
 	if err = Settle(ctx, target); !errors.Is(err, ErrPurged) {
 		t.Fatal("settle accepted tombstone", err)
 	}
-	if err = Unstage(ctx, target); err != nil {
+	if err = Unstage(ctx, nil, target); err != nil {
 		t.Fatal(err)
 	}
 	if exists, err := Exists(from); err != nil || !exists {
@@ -416,7 +416,7 @@ func TestOrdinaryRemovalStillAllowsRecreation(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.Close()
-	if err = Remove(dir); err != nil {
+	if err = Remove(t.Context(), dir); err != nil {
 		t.Fatal(err)
 	}
 	if held, err := DirectoryTombstoned(context.Background(), dir); err != nil || held {
@@ -427,4 +427,63 @@ func TestOrdinaryRemovalStillAllowsRecreation(t *testing.T) {
 		t.Fatal("ordinary recreation refused", err)
 	}
 	db.Close()
+}
+
+// Dropping pending databases is all or nothing: a guard that refuses, or a settled database
+// among them, loses nothing it should not.
+func TestPendingDatabasesGoOnlyWithTheGuardsConsent(t *testing.T) {
+	FreshDatabaseForTest(t)
+	ctx, root := t.Context(), t.TempDir()
+	create := func(name string) string {
+		t.Helper()
+		path := filepath.Join(root, name, "state.db")
+		db, err := Open(path, tombstoneTestOptions)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = db.Close()
+		return path
+	}
+	nothing := func() error { return nil }
+	a, b, settled := filepath.Join(root, "a", "state.db"), filepath.Join(root, "b", "state.db"), create("settled")
+	if err := Stage(ctx, map[string]string{create("s1"): a, create("s2"): b}, nil, nothing); err != nil {
+		t.Fatal(err)
+	}
+	there := func(want int, paths ...string) {
+		t.Helper()
+		n := 0
+		for _, p := range paths {
+			found, err := Exists(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if found {
+				n++
+			}
+		}
+		if n != want {
+			t.Fatalf("%d of %v exist, want %d", n, paths, want)
+		}
+	}
+	refused := errors.New("claimed")
+	refuse := func(context.Context, *sql.Tx) error { return refused }
+	if err := Unstage(ctx, refuse, a, b, settled); !errors.Is(err, refused) {
+		t.Fatal(err)
+	}
+	again := create("s3")
+	if err := Stage(ctx, map[string]string{again: a}, refuse, nothing); !errors.Is(err, refused) {
+		t.Fatal(err)
+	}
+	there(4, a, b, settled, again)
+	if err := Stage(ctx, map[string]string{again: a}, nil, nothing); err != nil {
+		t.Fatal(err)
+	}
+	if err := Unstage(ctx, nil, a, b, settled); err != nil {
+		t.Fatal(err)
+	}
+	there(0, a, b)
+	there(1, settled)
+	if err := Unstage(ctx, refuse, a, settled); err != nil {
+		t.Fatal("nothing to drop, nothing to ask", err)
+	}
 }

@@ -19,7 +19,8 @@ import (
 
 // Records of people who are gone are finished, so the "provisioning stuck" warning names only
 // somebody who waits for a mailbox: a person who never had an address, one about whom KyIdentity
-// says something again after their erasure, and one whose organisation was deleted.
+// says something again after their erasure, and one whose organisation was deleted. Whoever has no
+// mailbox yet in an organisation on hold waits for the organisation and isn't named either.
 func TestRepairFinishesPeopleWhoAreGone(t *testing.T) {
 	withoutMailbox := func(sub string, active bool) map[string]any {
 		u := orgUser(sub, orgA, active)
@@ -29,23 +30,24 @@ func TestRepairFinishesPeopleWhoAreGone(t *testing.T) {
 	for _, c := range []struct {
 		name, sub string
 		tables    bool
+		held      bool // the organisation of those who wait
 		gone      func(*testing.T, *purgeFixture)
 	}{
-		{"never had an address", "nobox", false, func(t *testing.T, px *purgeFixture) {
+		{"never had an address", "nobox", false, false, func(t *testing.T, px *purgeFixture) {
 			directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.updated", "off", 2, withoutMailbox("nobox", false)))
 		}},
-		{"never had an address, then erased", "nobox", false, func(t *testing.T, px *purgeFixture) {
+		{"never had an address, then erased", "nobox", false, false, func(t *testing.T, px *purgeFixture) {
 			directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.updated", "off", 2, withoutMailbox("nobox", false)))
 			directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.erased", "erased", 3, withoutMailbox("nobox", false)))
 		}},
-		{"erased, then named again", "member-a2", false, func(t *testing.T, px *purgeFixture) {
+		{"erased, then named again", "member-a2", false, false, func(t *testing.T, px *purgeFixture) {
 			directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.erased", "erased", 2, orgUser("member-a2", orgA, false)))
 			if err := px.srv.runPurges(t.Context(), time.Now()); err != nil {
 				t.Fatal(err)
 			}
 			directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.updated", "again", 3, orgUser("member-a2", orgA, false)))
 		}},
-		{"erased, named again, and the organisation deleted", "member-a2", false, func(t *testing.T, px *purgeFixture) {
+		{"erased, named again, and the organisation deleted", "member-a2", false, true, func(t *testing.T, px *purgeFixture) {
 			directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.erased", "erased", 2, orgUser("member-a2", orgA, false)))
 			if err := px.srv.runPurges(t.Context(), time.Now()); err != nil {
 				t.Fatal(err)
@@ -53,7 +55,7 @@ func TestRepairFinishesPeopleWhoAreGone(t *testing.T) {
 			directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.updated", "again", 3, orgUser("member-a2", orgA, false)))
 			setOrg(t, px.db, orgA, "deleted", true, "{}")
 		}},
-		{"the organisation was deleted", "member-b", true, func(t *testing.T, px *purgeFixture) {
+		{"the organisation was deleted", "member-b", true, false, func(t *testing.T, px *purgeFixture) {
 			mountServerDocuments(t, px.srv)
 			px.srv.inlineProvisionRate = newKeyedLimiter(0, 0) // the removal is left to the worker
 			directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.updated", "off", 2, orgUser("member-b", orgB, false)))
@@ -95,8 +97,12 @@ func TestRepairFinishesPeopleWhoAreGone(t *testing.T) {
 			if slices.Sort(left); !slices.Equal(left, want) {
 				t.Fatalf("still unfinished: %v, want %v: %s", left, want, logs.take())
 			}
-			// Whoever waits for an address is still reported.
-			if out := logs.take(); !strings.Contains(out, "provisioning stuck") || !strings.Contains(out, fmt.Sprintf(`"deferred":"%d"`, len(want))) {
+			// Whoever waits for an address is still reported, unless their organisation is on hold.
+			if out := logs.take(); c.held {
+				if strings.Contains(out, "provisioning stuck") {
+					t.Fatalf("a warning about an organisation on hold: %s", out)
+				}
+			} else if !strings.Contains(out, "provisioning stuck") || !strings.Contains(out, fmt.Sprintf(`"deferred":"%d"`, len(want))) {
 				t.Fatalf("the warning: %s", out)
 			}
 			a, ok, err := srv.ssoLifecycle.NativeAssignment(issuer, c.sub)

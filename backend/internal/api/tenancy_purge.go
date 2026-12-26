@@ -552,7 +552,7 @@ func PurgeStorage(ctx context.Context, configDir, stateDir string, userIDs, mail
 				if err := dbbackend.TombstoneDir(ctx, dir); err != nil {
 					return err
 				}
-			} else if err := dbbackend.Remove(dir); err != nil {
+			} else if err := dbbackend.Remove(ctx, dir); err != nil {
 				return err
 			}
 		}

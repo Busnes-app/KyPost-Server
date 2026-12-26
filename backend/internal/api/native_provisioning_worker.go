@@ -149,6 +149,11 @@ func (s *Server) reconcileNativeSubjectHeld(ctx context.Context, issuer, subject
 		if !reserved {
 			return nil
 		}
+		if lookupErr != nil {
+			if err := s.ssoLifecycle.DiscardUnclaimedStorage(ctx, s.stateDir, issuer, subject, s.users); err != nil {
+				return err
+			}
+		}
 		// Disabling needs no proof; the reserved address's domain may be retired.
 		domains, err := s.nativeDomains.ReadSet()
 		domain := sso.AddressDomain(a.Address)
@@ -158,7 +163,7 @@ func (s *Server) reconcileNativeSubjectHeld(ctx context.Context, issuer, subject
 		if err != nil || domains.Issuer != issuer || !domains.Known(domain) {
 			return sso.ErrNativeProvisioning
 		}
-		_, err = s.ssoLifecycle.DisableNativeMailboxContext(ctx, s.stateDir, issuer, subject, a.Owner.Mailbox, domain, a.Limits)
+		_, err = s.ssoLifecycle.DisableNativeMailboxContext(ctx, s.stateDir, issuer, subject, a.Owner.Mailbox, domain, a.Limits, s.users)
 		return err
 	}
 	limits := nativeMailboxLimits
@@ -203,6 +208,11 @@ func (s *Server) StartNativeProvisioning(ctx context.Context) {
 				s.logger.Error("native address reconcile pending", "error", err.Error())
 			}
 			s.sweepMaskedAddresses(ctx)
+			if n, err := s.ssoLifecycle.SweepAbandonedStages(ctx, s.stateDir); err != nil {
+				s.logger.Error("abandoned mailbox preparation not removed", "error", err.Error())
+			} else if n > 0 {
+				s.logger.Info("abandoned mailbox preparation removed", "count", strconv.Itoa(n))
+			}
 		}
 		if settings.Enabled && released && s.nativeMail {
 			s.repairPass(ctx, settings.IssuerURL)
@@ -391,7 +401,8 @@ func (s *Server) repairPass(ctx context.Context, issuer string) {
 		wg.Go(func() {
 			defer func() { <-slots }()
 			rctx, sink := withRepairVersionSink(ctx)
-			if err := s.reconcileNativeSubject(rctx, issuer, subject); err != nil {
+			// Whoever waits for an organisation on hold isn't failing: asked again next pass.
+			if err := s.reconcileNativeSubject(rctx, issuer, subject); err != nil && !errors.Is(err, sso.ErrOrgOnHold) {
 				s.logger.Error("native mailbox repair pending", "error", err.Error())
 				s.repairFailingSince.LoadOrStore(repairBackoffKey(issuer, subject), now)
 				if domainErr == nil && sink.ok && shouldBackoffRepair(err) {
