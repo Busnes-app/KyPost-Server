@@ -78,10 +78,13 @@ func (s *Server) writeSendRefusal(w http.ResponseWriter, userID string, wait tim
 	switch {
 	case errors.Is(err, state.ErrSendQuota):
 		s.logger.Warn("sending quota reached", "user_id", userID)
-		seconds := int(wait.Seconds())
+		seconds, reason := int(wait.Seconds()), "sending quota reached"
+		if errors.Is(err, state.ErrNewDomainQuota) {
+			reason = err.Error()
+		}
 		w.Header().Set("Retry-After", strconv.Itoa(seconds))
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{
-			"error":             fmt.Sprintf("sending quota reached; try again in about %d minutes", (seconds+59)/60),
+			"error":             fmt.Sprintf("%s; try again in about %d minutes", reason, (seconds+59)/60),
 			"retryAfterSeconds": seconds,
 		})
 	case errors.As(err, &external):

@@ -85,7 +85,7 @@ func forgetRestored(ctx context.Context, db *sql.DB, pg bool) error {
 		// the two are compared. The time says that a record may still be on its way. Staff may
 		// have stopped a domain's sending since the backup, so they release each one.
 		{`UPDATE mail_domain_labels SET held = CASE held WHEN '' THEN 'restored' ELSE held END, told = 0, cleared_at = 0, checked_at = 0, proof_ok_at = 0, proof_missed_at = 0, put_at = ?,
- send_held = 1, send_released_at = 0, dmarc_at = 0, dmarc_ok_at = 0`, []any{now.Unix()}},
+ send_held = 1, dmarc_at = 0, dmarc_ok_at = 0`, []any{now.Unix()}},
 		{`UPDATE mail_domain_keys SET ok_at = 0, seen_at = 0, ready_at = 0`, nil},
 		{`DELETE FROM org_purges WHERE done_at IS NOT NULL`, nil},
 		{`DELETE FROM restore_reads`, nil},

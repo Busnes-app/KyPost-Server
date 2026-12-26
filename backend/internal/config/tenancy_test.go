@@ -214,10 +214,3 @@ func TestCustomDomainDNS(t *testing.T) {
 		}
 	}
 }
-
-func TestDomainAutoReleaseIsABool(t *testing.T) {
-	t.Setenv(DomainAutoReleaseEnv, "yes")
-	if err := CheckEnv(); err == nil || !strings.Contains(err.Error(), DomainAutoReleaseEnv) {
-		t.Error(err)
-	}
-}

@@ -499,13 +499,18 @@ domain belongs to; the platform's own domain set above never holds one.
   domain.
 - **Sending from them** works once the domain may send: its proof, its three DKIM records and its
   key were seen in public DNS within 5 minutes, its DMARC policy is `p=quarantine` or `p=reject`
-  for all mail, the organization has paid, platform staff released the domain, and they do not hold
-  it. With `KYPOST_CUSTOM_DOMAIN_AUTO_RELEASE=true` a new domain is released by itself after 7 days. Otherwise a new message is refused and nothing is stored.
+  for all mail, the organization has paid, and platform staff do not hold
+  it. Otherwise a new message is refused and nothing is stored.
   Mail already queued waits up to 5 days and then goes back to its sender with the reason; if the
   domain no longer belongs to the organization, it goes back at once. A scheduled message waits a
   while too, then returns to Drafts. A suspended or unpaid organization comes first: its mail waits
   like any other. Calendar invitations go from the platform's address only. Turning
   `KYPOST_CUSTOM_DOMAINS` off stops queued mail from these addresses for good.
+- **The first week.** In the 7 days after a domain could first send, it reaches at most 200 outside
+  recipients a day, all its members together, beside each member's own limits. Mail over that waits
+  like mail over any other limit. The count belongs to the registered domain: a subdomain, removing
+  and adding the domain again, or moving it to another organization doesn't start a new one, and a
+  binding made anew has its own first week. A hold by staff doesn't make the week longer.
 - **Bounces and complaints** are counted for each domain too, with the limits of an organization:
   more than 2% hard bounces, or 0.1% complaints from at least two people, over at least 50
   recipients in 30 days. Above them the domain stops sending, like a hold by staff, until platform

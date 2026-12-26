@@ -169,7 +169,7 @@ ALTER TABLE revoked_native_devices ADD COLUMN IF NOT EXISTS sso_sid TEXT NOT NUL
 ALTER TABLE revoked_native_devices ADD COLUMN IF NOT EXISTS sso_issued_at BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS revoked_native_devices_user ON revoked_native_devices(user_id);
 CREATE INDEX IF NOT EXISTS revoked_native_devices_expiry ON revoked_native_devices(expires_at);
-` + pgExternalCellSchema + directFeedbackSchema + domainMessagesSchema + reportsSchema + `
+` + pgExternalCellSchema + newDomainSchema + directFeedbackSchema + domainMessagesSchema + reportsSchema + `
 ALTER TABLE spam_report_intents ADD COLUMN IF NOT EXISTS move_next_attempt_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE spam_report_cancel_fences ADD COLUMN IF NOT EXISTS move_next_attempt_at BIGINT NOT NULL DEFAULT 0;
 `

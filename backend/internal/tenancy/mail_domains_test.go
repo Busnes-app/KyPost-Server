@@ -377,7 +377,7 @@ func TestMailDomainMigration(t *testing.T) {
 	}
 	if _, err := g.DB.Exec(`ALTER TABLE mail_domains DROP COLUMN scope; ALTER TABLE mail_domains DROP COLUMN removed_at;
 		ALTER TABLE orgs DROP COLUMN holder; ALTER TABLE orgs DROP COLUMN holder_revision;
-		ALTER TABLE mail_domain_labels DROP COLUMN send_held; ALTER TABLE mail_domain_labels DROP COLUMN send_released_at;
+		ALTER TABLE mail_domain_labels DROP COLUMN send_held; ALTER TABLE mail_domain_labels DROP COLUMN send_since;
 		ALTER TABLE mail_domain_labels DROP COLUMN dmarc_at; ALTER TABLE mail_domain_labels DROP COLUMN dmarc_ok_at`); err != nil {
 		t.Fatal(err)
 	}
@@ -389,7 +389,7 @@ func TestMailDomainMigration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := g.DB.Exec(`UPDATE mail_domain_labels SET send_held = 0, send_released_at = 0, dmarc_at = 0, dmarc_ok_at = 0`); err != nil {
+	if _, err := g.DB.Exec(`UPDATE mail_domain_labels SET send_held = 0, send_since = 0, dmarc_at = 0, dmarc_ok_at = 0`); err != nil {
 		t.Error(err)
 	}
 	applyDomains(t, g, time.Now(), binding(1, orgOne, "acme.example", DomainVerified, 1))

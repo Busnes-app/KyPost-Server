@@ -114,7 +114,7 @@ func TestLocalAutomaticReplies(t *testing.T) {
 		raw = strings.Replace(raw, "From: "+fx.from, "From: "+from, 1)
 		job.Deliveries = []mailbox.OutboundDelivery{{Recipients: []string{to}, Raw: must1(mailmsg.NormalizeSMTPMessage([]byte(raw)))}}
 		out := srv.nativeOutbound()
-		out.Admission = func(context.Context, string, users.User, []string, config.SendQuota, time.Time) (time.Duration, error) {
+		out.Admission = func(context.Context, string, users.User, []string, string, config.SendQuota, time.Time) (time.Duration, error) {
 			return 0, nil // more than a member may send in an hour
 		}
 		if res, err := out.Send(ctx, m.ID, newID(fx.orgFixture), job); err != nil || !res.Accepted {
