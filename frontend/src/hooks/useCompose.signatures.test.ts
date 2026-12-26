@@ -62,6 +62,7 @@ const getSignatures = vi.fn(async () => signatures.current);
 vi.mock("../api/signatures", () => ({ getSignatures: () => getSignatures() }));
 
 import { useCompose, type Compose } from "./useCompose";
+import { postJSON } from "../api/client";
 
 const mailboxes = [{ id: "u1", kind: "primary" as const, addresses: ["alice@example.com", "sales@example.com"] }];
 const MAIN = "<p><br></p><p>Alice &lt;CEO&gt;</p>";
@@ -71,7 +72,7 @@ const REPLY = "<p><br /></p><p>On Monday, Bob wrote:</p><blockquote>hi</blockquo
 const REPLY_SHOWN = "<p><br></p><p>On Monday, Bob wrote:</p><blockquote>hi</blockquote>";
 
 beforeEach(() => {
-  signatures.current = { ...signatures.current, onReply: true, onForward: false };
+  signatures.current = { ...signatures.current, byAddress: { "sales@example.com": "sales" }, onReply: true, onForward: false };
 });
 
 afterEach(() => {
@@ -160,6 +161,61 @@ describe("compose signatures", () => {
       const result = compose(masked);
       act(() => result.current.openDraftInCompose({ intent: "reply", body: REPLY, from: quiet }));
       await waitFor(() => expect(body()).toContain("Sales team"));
+    });
+
+    const question = () => document.querySelector("[role=alert] button") as HTMLButtonElement | null;
+
+    it("has an edited signature checked before it sends or saves, also after a restore", async () => {
+      const result = compose(masked);
+      act(() => result.current.openComposeWindow());
+      await waitFor(() => expect(body()).toContain("Alice"));
+      await setBody("<p>Hi</p><p>Alice, VP Sales</p>");
+      act(() => result.current.addTokenToField("to", { email: "bob@example.net", isCustom: true }));
+      expect(question()).toBeNull();
+      act(() => result.current.setComposeFrom(quiet));
+      expect(question()).not.toBeNull();
+      await act(() => result.current.sendComposeEmail());
+      expect(result.current.composeError).toContain("Check your text");
+      act(() => result.current.setComposeFrom(quiet));
+      expect(question()).not.toBeNull();
+      expect(await act(() => result.current.saveComposeDraft())).toBe(false);
+      expect(postJSON).not.toHaveBeenCalled();
+      expect(result.current.composeError).toContain("Check your text");
+
+      await act(() => result.current.closeComposeWindow());
+      act(() => result.current.openComposeWindow());
+      await act(() => result.current.restoreComposeSnapshot());
+      await waitFor(() => expect(body()).toContain("VP Sales"));
+      expect(result.current.composeFrom).toBe(quiet);
+      act(() => question()!.click());
+      expect(question()).toBeNull();
+      await act(() => result.current.saveComposeDraft());
+      expect(postJSON).toHaveBeenCalled();
+    });
+
+    it("has the text of a saved draft checked, but not for another address of the account", async () => {
+      const result = compose(masked);
+      act(() => result.current.openDraftInCompose({ body: "<p>Hi</p><p>Alice</p>" }));
+      act(() => result.current.setComposeFrom("sales@example.com"));
+      expect(question()).toBeNull();
+      act(() => result.current.setComposeFrom(quiet));
+      expect(question()).not.toBeNull();
+      act(() => result.current.setComposeFrom("sales@example.com"));
+      expect(question()).toBeNull();
+    });
+
+    it("asks nothing when the signature could be taken out, or a draft came from that address", async () => {
+      const result = compose(masked);
+      act(() => result.current.openComposeWindow());
+      await waitFor(() => expect(body()).toContain("Alice"));
+      act(() => result.current.setComposeFrom(quiet));
+      await waitFor(() => expect(body()).not.toContain("Alice"));
+      expect(question()).toBeNull();
+
+      await act(() => result.current.closeComposeWindow());
+      act(() => result.current.openDraftInCompose({ body: "<p>Hi</p>", from: quiet }));
+      expect(result.current.composeFrom).toBe(quiet);
+      expect(question()).toBeNull();
     });
   });
 

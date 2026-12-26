@@ -49,7 +49,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
     composeFrom, setComposeFrom, composeFromChoices, composeFromRequired, composeAccountOnly, sendAsOptions,
     composeTo, setComposeTo, composeCc, setComposeCc, composeBcc, setComposeBcc, addTokenToField,
     composeSubject, setComposeSubject, composeAttachments, removeComposeAttachment, handleAttachmentPick, composeFilesBlocked,
-    composeEncrypt, setComposeEncrypt, setComposeEncryptOverridden, composeSign, composeFromMasked, setComposeSign, composeSignOverridden,
+    composeEncrypt, setComposeEncrypt, setComposeEncryptOverridden, composeSign, composeFromMasked, composeCheckText, textChecked, setComposeSign, composeSignOverridden,
     composeSendLinkForKeyless, setComposeSendLinkForKeyless, composeRecipientTiers, composeRecipientKeyWarning, composeQuantumWarning, composeHosted, composeCopies, composeCannotMix, composeCanSplit, splitCompose, sendWithoutBrokenKeys,
     composeUnlockOpen, setComposeUnlockOpen, composeSnapshotPending, restoreComposeSnapshot, settleSendAfterUnlock,
     quillEditorRef, attachmentInputRef,
@@ -191,6 +191,12 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
             />
             {composeSuccess ? <p className="notice notice-success" style={{ margin: 0 }}>{composeSuccess}</p> : null}
             {composeNotice ? <p className="notice notice-warning">{composeNotice}</p> : null}
+            {composeCheckText === true ? (
+              <div className="notice notice-warning" role="alert">
+                <p style={{ margin: 0 }}>This message now comes from a {MASKED.one}. Take out anything that names you, such as a signature.</p>
+                <button type="button" onClick={textChecked}>I've checked the text</button>
+              </div>
+            ) : null}
             <div role="status">{composeAutosaveFailed ? <p className="notice notice-warning">Autosave unavailable. Keep this window open and copy your text somewhere safe before leaving.</p> : null}</div>
 
             <div className="compose-form-grid">
