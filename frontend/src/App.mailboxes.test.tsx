@@ -282,6 +282,27 @@ describe("webmail mailbox switcher", () => {
     await waitFor(async () => expect((await from()).value).toBe("alias@example.com"));
   });
 
+  it("reads the mailbox list again after a failure, so a waiting draft gets its From", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let failures = 1;
+      hold = (url) => url === "/api/mailboxes" && failures-- > 0 ? Promise.resolve(json(503, { error: "busy" })) : undefined;
+      draftSender = "alias@example.com";
+      mailboxList = { mailboxes: [{ ...primary, addresses: [...primary.addresses, { address: "alias@example.com", kind: "alias" }] }] };
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      renderApp();
+      await user.click(await screen.findByRole("link", { name: "Drafts" }));
+      await user.click(await screen.findByText("Primary Drafts"));
+      const from = () => screen.findByRole<HTMLSelectElement>("combobox", { name: "From" });
+      expect((await from()).value).toBe("");
+      await vi.advanceTimersByTimeAsync(10_000);
+      await waitFor(async () => expect((await from()).value).toBe("alias@example.com"));
+      expect(sent("/api/mailboxes")).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("ignores a folder list answered for a mailbox no longer selected", async () => {
     let fail: (r: Response) => void = () => {};
     hold = (url, mailbox) => url === "/api/inbox/folders" && mailbox === null ? new Promise((resolve) => { fail = resolve; }) : undefined;

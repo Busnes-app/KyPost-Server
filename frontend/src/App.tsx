@@ -94,6 +94,8 @@ function accountDisplayName(auth: AuthState, mailboxes: UserMailbox[]): string {
   return username;
 }
 
+const MAILBOXES_RETRY_MS = 10_000;
+
 export function App() {
   const location = useLocation();
   const navigate = useNavigate();
@@ -389,6 +391,7 @@ export function App() {
       return;
     }
     let live = true;
+    let retry = 0;
     getJSON<unknown>("/api/mailboxes")
       .then((data) => readMailboxes(data, userId))
       .then(
@@ -407,10 +410,13 @@ export function App() {
           if (selectedMailboxId()) {
             fallBackToPrimary("Your mailboxes could not be loaded. Showing your primary mailbox.");
           }
+          // A message waiting for its From has no address to offer until the list is here.
+          retry = window.setTimeout(() => setMailboxesVersion((v) => v + 1), MAILBOXES_RETRY_MS);
         }
       );
     return () => {
       live = false;
+      window.clearTimeout(retry);
     };
   }, [auth?.authenticated, auth?.userId, mailboxesVersion]);
 

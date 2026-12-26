@@ -1387,7 +1387,9 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
   /** Whether From is still to be chosen, saying so. */
   function fromMissing(): boolean {
     if (!composeFromRequired || composeFrom) return false;
-    setComposeError(`Choose the address to send from: ${APP_NAME} could not tell which of your addresses this message belongs to.`);
+    setComposeError(mailboxesKnown
+      ? `Choose the address to send from: ${APP_NAME} could not tell which of your addresses this message belongs to.`
+      : "Your addresses are not loaded yet. Try again in a moment.");
     return true;
   }
 

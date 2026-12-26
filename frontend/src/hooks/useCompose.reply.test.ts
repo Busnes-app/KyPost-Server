@@ -156,6 +156,7 @@ describe("the From a saved draft or forward came with", () => {
     act(() => result.current.openDraftInCompose({ ...draft, from }));
     if (from !== "alice@example.com") {
       await act(() => result.current.sendComposeEmail());
+      expect(result.current.composeError).toMatch(/addresses are not loaded yet/);
       expect(postJSON).not.toHaveBeenCalled();
     }
     rerender({ boxes: mailboxes, known: true });
