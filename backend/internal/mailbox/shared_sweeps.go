@@ -222,10 +222,17 @@ func (s *Store) missingBodiesShared(ctx context.Context) (out []missingBody, err
 	return out, err
 }
 
+// clearLossShared also makes the mailbox due: the poller has yet to encrypt a message it
+// stepped over while the body was lost. That takes the mailbox lock (tx).
 func (s *Store) clearLossShared(ctx context.Context, b missingBody) error {
-	return s.tx(ctx, false, false, func(ctx context.Context, tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE kypost_mail.bodies SET missing_since = 0, missing_tries = 0
+	return s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE kypost_mail.bodies SET missing_since = 0, missing_tries = 0
  WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3 AND object = $4 AND size = $5 AND sha256 = $6`, s.org(), s.mbx(), b.id, b.object, b.size, b.sum)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE kypost_mail.mailbox_dirty SET dirty_seq = GREATEST(dirty_seq + 1, nextval('kypost_mail.mailbox_dirty_seq'))
+ WHERE org_id = $1 AND mailbox_id = $2`, s.org(), s.mbx())
 		return err
 	})
 }
