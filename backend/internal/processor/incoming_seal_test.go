@@ -803,12 +803,21 @@ func TestSealBacklogStepsOverALostBody(t *testing.T) {
 			t.Fatalf("%s: %v, sealed %v, want %v", what, err, sealed(), want)
 		}
 	}
+	// What the wake loop hears: a message that stays lost, or is deleted then, leaves nothing.
+	settled := func(what string) {
+		t.Helper()
+		if res, err := p.sealBacklog(ctx, uc, cache); err != nil || res != passClean {
+			t.Fatalf("%s: result %d, %v, want a settled mailbox", what, res, err)
+		}
+	}
 	step("an outage", true, true, false, false, false)
 	mail.failed[refs[1].ID] = fmt.Errorf("%w: gone", imapadapter.ErrBodyLost)
 	step("a lost body", false, true, false, true, true)
 	step("still lost", false, true, false, true, true)
+	settled("still lost")
 	delete(mail.failed, refs[1].ID)
 	step("back", false, true, true, true, true)
+	settled("back")
 
 	var cur backlogCursor
 	path := filepath.Join(p.userStateDir(uc.id), "sealed-backlog-"+uc.mailbox+".json")
@@ -826,6 +835,15 @@ func TestSealBacklogStepsOverALostBody(t *testing.T) {
 	}
 	mail.failed[refs[2].ID] = imapadapter.ErrBodyLost
 	step("a lost body with cleanup owed", false, true, true, true, true)
+
+	cur.Pending, cur.Lost = 0, []int64{refs[3].ID + 1} // an ID no message has: deleted
+	if body, err = json.Marshal(cur); err == nil {
+		err = os.WriteFile(path, body, 0o600)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	settled("lost, then deleted")
 }
 
 // failingReplace refuses every replacement before it commits (a quota the encrypted copy
