@@ -225,7 +225,7 @@ func (p *Poller) outOfOfficeReply(ctx context.Context, uc userCtx, msg imapadapt
 			skip("settings_unreadable")
 			return
 		}
-		if maskedReceipt(settings, msg.DeliveredTo) {
+		if MaskedReceipt(settings, msg.DeliveredTo) {
 			skip("masked_recipient")
 			return
 		}
