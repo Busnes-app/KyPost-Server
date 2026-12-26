@@ -163,7 +163,7 @@ func TestMemberErasureKeepsAPassedAddress(t *testing.T) {
 				t.Fatalf("mail for the kept address: %+v", d.Bindings)
 			}
 			// The colleague's own delivery record still names the address.
-			if n, err := holding.PurgeLeft(ctx, nil, func(a string) (bool, error) { return a == "moved@example.test", nil }); err != nil || n != 1 {
+			if n, err := holding.PurgeLeft(ctx, nil, func(a string) bool { return a == "moved@example.test" }); err != nil || n != 1 {
 				t.Fatalf("records naming the kept address: %d %v, want 1", n, err)
 			}
 			// It can pass on again, and the organisation's own purge still takes everything.
