@@ -153,6 +153,15 @@ func Purged(ctx context.Context, db *sql.DB, org, subject string) (bool, error) 
 	return n > 0, err
 }
 
+// PurgeStep reads the last finished step of a live purge: 0 while no pass got past the first.
+func PurgeStep(ctx context.Context, db *sql.DB, scope PurgeScope) (step int, err error) {
+	err = db.QueryRowContext(ctx, `SELECT step FROM org_purges WHERE org_id = ? AND subject = ? AND done_at IS NULL`, scope.Org, scope.Subject).Scan(&step)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrNoLivePurge
+	}
+	return step, err
+}
+
 // MarkPurgeStep records the last finished step; a resumed purge still runs every step.
 func MarkPurgeStep(ctx context.Context, db *sql.DB, scope PurgeScope, step int) error {
 	_, err := db.ExecContext(ctx, `UPDATE org_purges SET step = ? WHERE org_id = ? AND subject = ? AND done_at IS NULL`, step, scope.Org, scope.Subject)
@@ -549,7 +558,8 @@ func addPurgeMembers(ctx context.Context, tx *sql.Tx, scope PurgeScope, snap Pur
 }
 
 // ExtendPurge durably adds late members before repeating their purge steps.
-// It refuses a completed scope, so a lost fence cannot silently amend history.
+// It refuses a completed scope, so a lost fence cannot silently amend history. The recorded
+// step stays, so PurgeStep is 0 only while no pass got past the first.
 func ExtendPurge(ctx context.Context, db *sql.DB, scope PurgeScope, snap PurgeSnapshot) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -564,9 +574,6 @@ func ExtendPurge(ctx context.Context, db *sql.DB, scope PurgeScope, snap PurgeSn
 		return ErrNoLivePurge
 	}
 	if err = addPurgeMembers(ctx, tx, scope, snap); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE org_purges SET step=0 WHERE org_id=? AND subject=?`, scope.Org, scope.Subject); err != nil {
 		return err
 	}
 	return tx.Commit()

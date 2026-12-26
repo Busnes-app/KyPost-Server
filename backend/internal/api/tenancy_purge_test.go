@@ -193,7 +193,7 @@ func (px *purgeFixture) assertPurged(t *testing.T) {
 	if n, err := tenancy.ImportRows(ctx, px.db, []string{px.b.ID}); err != nil || n != 2 {
 		t.Fatalf("org B's import rows: %d %v, want 2", n, err)
 	}
-	if left, err := holding.PurgeLeft(ctx, []string{px.a.ID, px.a.extra, px.other.ID, px.other.extra}, func(a string) bool { return slices.Contains(px.aAddress, a) }); err != nil || left != 0 {
+	if left, err := holding.PurgeLeft(ctx, []string{px.a.ID, px.a.extra, px.other.ID, px.other.extra}, nil, func(a string) bool { return slices.Contains(px.aAddress, a) }); err != nil || left != 0 {
 		t.Fatalf("receiving still names org A: %d %v", left, err)
 	}
 	if after := px.orgDigest(px.b); after != px.bDigest {
@@ -249,6 +249,56 @@ func TestOrgPurgeResumesFromEveryStep(t *testing.T) {
 			px.purgeOrgA(t, kill)
 			px.assertPurged(t)
 			px.phonesHear(t, "purged", phones, http.StatusUnauthorized, "device_revoked")
+		})
+	}
+}
+
+// TestOrgPurgeResumesAfterTheLedgerAlone stops the purge when the ledger no longer names the
+// addresses and the receiving tombstones still do: the next pass finds them all the same,
+// also after late members were added.
+func TestOrgPurgeResumesAfterTheLedgerAlone(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprint("late=", late), func(t *testing.T) {
+			px := newPurgeFixture(t)
+			ctx, scope := t.Context(), tenancy.PurgeScope{Org: orgA}
+			setOrg(t, px.db, orgA, "deleted", false, `{}`)
+			purgeStepHook = func(step int) error {
+				if step != 4 {
+					return nil
+				}
+				snap, err := tenancy.PurgeMembers(ctx, px.db, scope)
+				check(px.orgFixture, err)
+				key, err := tenancy.TombstoneKey(ctx, px.db, config.SecretDir())
+				check(px.orgFixture, err)
+				check(px.orgFixture, px.srv.ssoLifecycle.PurgeNative(ctx, purgeOwners(snap.Subjects), func() error { return nil }, func(addresses []string) error {
+					hashes := make([]string, len(addresses))
+					for i, a := range addresses {
+						hashes[i] = tenancy.Tombstone(key, a)
+					}
+					return tenancy.AddTombstones(ctx, px.db, hashes)
+				}))
+				if late {
+					check(px.orgFixture, tenancy.ExtendPurge(ctx, px.db, scope, snap))
+				}
+				return errKilled
+			}
+			defer func() { purgeStepHook = nil }()
+			if err := px.srv.runPurges(ctx, time.Now()); !errors.Is(err, errKilled) {
+				t.Fatal(err)
+			}
+			purgeStepHook = nil
+			holding, err := px.srv.openHolding()
+			check(px.orgFixture, err)
+			names := func(a string) bool { return slices.Contains(px.aAddress, a) }
+			n, err := holding.PurgeLeft(ctx, nil, nil, names)
+			check(px.orgFixture, errors.Join(err, holding.Close()))
+			if n == 0 {
+				t.Fatal("no receiving tombstone names the organisation any more")
+			}
+			if err := px.srv.runPurges(ctx, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			px.assertPurged(t)
 		})
 	}
 }
@@ -384,7 +434,7 @@ func TestOrgPurgeRunsAgainAfterARestore(t *testing.T) {
 // (tenancy.TestPurgeCoversEveryOrgStore) to a part the final check runs and reports.
 func TestPurgeFinalCheckCoversTheClassification(t *testing.T) {
 	px := newPurgeFixture(t)
-	left, err := px.srv.purgeLeft(context.Background(), tenancy.PurgeSnapshot{}, func(string) bool { return false })
+	left, err := px.srv.purgeLeft(context.Background(), tenancy.PurgeSnapshot{}, nil, func(string) bool { return false })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -410,7 +460,7 @@ func TestPurgeFinalCheckFindsADocument(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO documents(root, path, owner, revision, body, updated_at) VALUES('config', 'users/u-doc/rules.json', 'u-doc', 1, ?, 1)`, []byte("{}")); err != nil {
 		t.Fatal(err)
 	}
-	left, err := px.srv.purgeLeft(context.Background(), tenancy.PurgeSnapshot{Users: []string{"u-doc"}}, func(string) bool { return false })
+	left, err := px.srv.purgeLeft(context.Background(), tenancy.PurgeSnapshot{Users: []string{"u-doc"}}, nil, func(string) bool { return false })
 	if err != nil || left["documents"] != 1 {
 		t.Fatalf("final check %v, %v: want one document left", left, err)
 	}
@@ -464,7 +514,7 @@ func TestPurgeDocumentsAndOrgKeys(t *testing.T) {
 		}
 	}
 	// The final check must see the wrapped key even when no snapshot-owned document remains.
-	left, err := px.srv.purgeLeft(context.Background(), tenancy.PurgeSnapshot{}, func(string) bool { return false }, tenancy.PurgeScope{Org: orgA})
+	left, err := px.srv.purgeLeft(context.Background(), tenancy.PurgeSnapshot{}, nil, func(string) bool { return false }, tenancy.PurgeScope{Org: orgA})
 	if err != nil || left["doc_keys"] != 1 {
 		t.Fatal("final check missed org key", left, err)
 	}

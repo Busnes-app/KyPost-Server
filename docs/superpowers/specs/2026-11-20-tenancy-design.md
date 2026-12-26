@@ -1988,7 +1988,9 @@ tests build the multi paths as PRs 2 to 5 do (`makeMultiTenant`, now through the
      - Every ID is checked as a safe path component first.
   4. The ledger, under the named trigger exception (below). Then `ingress.ScrubArchived`
      (`ingress/purge.go:65`) drops every tombstoned address from the receiving tombstones'
-     recipient lists.
+     recipient lists. On PostgreSQL it finds them by an index on the recipients. A purge that
+     goes on after an interruption reads every receiving tombstone, since the ledger may no longer
+     name the addresses.
   5. The users' root-store rows (`state.PurgeUsers`: `agent_tokens`, `scheduled_sends`,
      `send_ledger`, `sessions`, `session_revocations`, `auth_challenges`, `import_jobs`). Then
      their `users.json` records (`users.Store.RemoveUsers`), then their `user_orgs` rows.

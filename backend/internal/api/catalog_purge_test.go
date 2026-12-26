@@ -76,7 +76,7 @@ func TestTablePurgeFinalCheckRequiresDirectoryTombstones(t *testing.T) {
 	px.assertPurged(t)
 	snap := tenancy.PurgeSnapshot{Users: []string{px.a.ID}, Mailboxes: []string{px.a.ID, px.a.extra}}
 	gone := func(string) bool { return true }
-	left, err := s.purgeLeft(context.Background(), snap, gone)
+	left, err := s.purgeLeft(context.Background(), snap, nil, gone)
 	if err != nil || left["schemas"] != 0 {
 		t.Fatal("completed purge lacks markers", left, err)
 	}
@@ -96,7 +96,7 @@ func TestTablePurgeFinalCheckRequiresDirectoryTombstones(t *testing.T) {
 	if err = tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	left, err = s.purgeLeft(context.Background(), snap, gone)
+	left, err = s.purgeLeft(context.Background(), snap, nil, gone)
 	if err != nil || left["schemas"] != 1 {
 		t.Fatal("final check ignored missing marker", left, err)
 	}
