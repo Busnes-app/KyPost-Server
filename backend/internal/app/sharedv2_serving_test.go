@@ -37,6 +37,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -141,9 +142,9 @@ func runSharedCell(t *testing.T, e *sharedv2test.Env) (members []users.User) {
 	})()
 	epoch, err := st.SSOEpoch(ctx)
 	ck(err)
-	deliver := func(u users.User, subject string) {
+	deliverTo := func(u users.User, id, subject string) {
 		t.Helper()
-		a, err := life.AdmitNativeMailbox(ctx, stateDir, idp.URL, u.ID, u.ID, accounts)
+		a, err := life.AdmitNativeMailbox(ctx, stateDir, idp.URL, u.ID, id, accounts)
 		ck(err)
 		box, err := mailbox.OpenExisting(filepath.Join(a.Dir(stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
 		ck(err)
@@ -152,6 +153,7 @@ func runSharedCell(t *testing.T, e *sharedv2test.Env) (members []users.User) {
 		ck(err)
 		_ = box.Close()
 	}
+	deliver := func(u users.User, subject string) { t.Helper(); deliverTo(u, u.ID, subject) }
 	for i, org := range []string{"1a2b3c4d-0000-4000-8000-000000000001", "1a2b3c4d-0000-4000-8000-000000000001", "1a2b3c4d-0000-4000-8000-000000000002"} {
 		ck(tenancy.ApplyOrg(ctx, td, suitedir.Org{ID: org, Status: suitedir.OrgActive, Revision: 1, Enabled: true, Quotas: json.RawMessage(`{}`), HomeRegion: "test-1"}, time.Now()))
 		sub := fmt.Sprintf("u%d", i)
@@ -340,7 +342,12 @@ func runSharedCell(t *testing.T, e *sharedv2test.Env) (members []users.User) {
 			t.Fatalf("%d mailbox records are still at the former quota", behind)
 		}
 	}
-	// A removed person's sign-in ends and their mailbox is closed; a colleague's stays.
+	// A removed person's sign-in ends and their mailbox is closed; a colleague's stays. The
+	// mailbox the two share passes to the colleague, with its documents and the mail in it.
+	team, err := life.CreateNativeMailbox(ctx, stateDir, members[0].ID, "team@example.test")
+	ck(err)
+	ck(tenancy.SetMailboxMembers(ctx, td, team.ID, []string{members[1].ID}))
+	deliverTo(members[0], team.ID, pgpmail.OuterPlaceholderSubject)
 	gone := []byte(`{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"id":"u0","externalId":"u0","userName":"u0","active":false,"org_id":"1a2b3c4d-0000-4000-8000-000000000001","emails":[{"value":"u0@signin.test","type":"work","primary":true},{"value":"u0@example.test","type":"mailbox","primary":false}],"meta":{"version":"W/\"2\""}}`)
 	h, err := syncauth.Sign([]byte(api.ReadPairingSecret(config.SecretFile("PAIRING_SECRET_FILE", "pairing.key"))), time.Now(), "user.deleted", "removed-u0", gone)
 	ck(err)
@@ -373,6 +380,25 @@ func runSharedCell(t *testing.T, e *sharedv2test.Env) (members []users.User) {
 	if _, err := life.AdmitNativeMailbox(ctx, stateDir, idp.URL, members[0].ID, members[0].ID, accounts); err == nil {
 		t.Error("a removed person's mailbox is still admitted")
 	}
+	within("the hand-over", func() bool {
+		owed, err := life.HandOversOwed(ctx)
+		ck(err)
+		return !owed
+	})
+	a, err := life.AdmitNativeMailbox(ctx, stateDir, idp.URL, members[1].ID, team.ID, accounts)
+	if err != nil || a.Address != "team@example.test" || a.Owner.Subject != "u0" {
+		t.Fatalf("u1 does not own the team mailbox: %+v %v", a, err)
+	}
+	if status, body := get("token-u1", "/api/mailboxes"); status != http.StatusOK || !strings.Contains(body, team.ID) || strings.Contains(body, `"kind":"shared"`) {
+		t.Errorf("u1's mailboxes: %d %s", status, body)
+	}
+	if n := e.Int(t, `SELECT count(*) FILTER (WHERE owner = $1) * 1000 + count(*) FILTER (WHERE owner IS DISTINCT FROM $1) FROM kypost_volumes.documents WHERE path LIKE 'mailboxes/' || $2 || '/%'`, members[1].ID, team.ID); n < 1000 || n%1000 != 0 {
+		t.Errorf("the team mailbox's documents: %d", n)
+	}
+	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.shared_reads WHERE mailbox_id = $1 AND member = $2`, team.ID, members[0].ID); n != 1 {
+		t.Errorf("the former owner is granted %d messages", n)
+	}
+	deliverTo(members[1], team.ID, "for the team")
 	time.Sleep(10 * time.Second)
 	for line := range strings.Lines(logs.String()) {
 		for _, bad := range []string{"42501", "permission denied", "shared_v2 layout", "database of its own", "scope is not active"} {
@@ -500,11 +526,12 @@ func fenceSharedCell(t *testing.T, e *sharedv2test.Env, members []users.User) {
 			t.Fatalf("a run refused with %q changed something", c.want)
 		}
 	}
+	boxes := len(members) + 1 // and the one two of them share, whose members the first run takes off its list
 	for attempt := 1; attempt <= 2; attempt++ {
 		out, err := run(e.SuperURL, confirmed...)
 		var report backup.RestoreReport
 		if err != nil || json.NewDecoder(strings.NewReader(out[strings.Index(out, "{\n"):])).Decode(&report) != nil || len(report.Refusals) != 0 ||
-			report.Mailboxes != len(members) || report.Sending.Stopped != len(members) {
+			report.Mailboxes != boxes || report.Sending.Stopped != boxes || len(report.SharedMailboxes) != 2-attempt {
 			t.Fatalf("attempt %d: %v\n%s", attempt, err, out)
 		}
 		if n := waiting(); n != 0 || generations() == generation {
@@ -532,7 +559,7 @@ func fenceSharedCell(t *testing.T, e *sharedv2test.Env, members []users.User) {
 	}
 	life := sso.NewLifecycleStore(configDir)
 	q, err := life.CheckNativeRestoreQualification(ctx, stateDir)
-	if err != nil || len(q.Mailboxes) != len(members) {
+	if err != nil || len(q.Mailboxes) != boxes {
 		t.Fatalf("the qualification: %v %+v", err, q)
 	}
 	left := func() string {

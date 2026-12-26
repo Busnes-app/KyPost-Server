@@ -178,6 +178,30 @@ func (s *Store) sharedFoldersShared(ctx context.Context, member string) (out []s
 	return out, err
 }
 
+func (s *Store) grantReadsShared(ctx context.Context, member, sealed string) error {
+	return s.tx(ctx, false, false, func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO kypost_mail.shared_reads (org_id, mailbox_id, member, message_id)
+ SELECT org_id, mailbox_id, $3, id FROM kypost_mail.messages
+ WHERE org_id = $1 AND mailbox_id = $2 AND body_state > 0 AND subject = $4 AND folder NOT IN ('Drafts', 'Sent') ON CONFLICT DO NOTHING`,
+			s.org(), s.mbx(), member, sealed)
+		return err
+	})
+}
+
+func (s *Store) dropReadsShared(ctx context.Context, member string) error {
+	return s.tx(ctx, false, false, func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `DELETE FROM kypost_mail.shared_reads WHERE org_id = $1 AND mailbox_id = $2 AND member = $3`, s.org(), s.mbx(), member)
+		return err
+	})
+}
+
+func (s *Store) readGrantsShared(ctx context.Context, member string) (n int, err error) {
+	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT count(*) FROM kypost_mail.shared_reads WHERE org_id = $1 AND mailbox_id = $2 AND member = $3`, s.org(), s.mbx(), member).Scan(&n)
+	})
+	return n, err
+}
+
 // rawSharedShared reads the grant, row and body reference in one statement,
 // so a concurrent replacement never lends the old bytes' grant to new ones.
 func (s *Store) rawSharedShared(ctx context.Context, member, folder string, id int64) ([]byte, error) {
