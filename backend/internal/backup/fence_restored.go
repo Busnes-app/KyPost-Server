@@ -37,7 +37,7 @@ var restoredTables = map[string]struct{ fenced, kept []string }{
 	state.Kind: {
 		fenced: []string{"agent_tokens", "auth_challenges", "import_jobs", "meta", "native_devices", "notifications", "replay_ids", "replica_instances",
 			"scheduled_sends", "security_windows", "session_revocations", "sessions", "spent_challenges", "sso_native_flows"},
-		// Refusals (revoked devices), sending pauses and limits, address suppressions and the
+		// Refusals (revoked devices, which also get a note per phone: notePhones), sending pauses and limits, address suppressions and the
 		// mail helpers. Changes to them after the backup are lost (RestoreReport.NotCovered).
 		kept: []string{"actor_daily_report_meters", "backup_audit", "calendar_invite_counts", "calendar_open_invites", "calendar_sealed_sends", "decisions", "deferrals", "direct_deliveries",
 			"external_cell_send_ledger", "junk_sender_links", "junk_senders", "krotri_dest_circuits", "krotri_inflight_leases", "ooo_messages", "ooo_senders",
@@ -483,6 +483,8 @@ func (r *RestoredDatabase) Fence(ctx context.Context, alone func(context.Context
 				return mailbox.FenceRestored(ctx, db, sources[s.LivePath()])
 			})
 		}},
+		// Before the step that removes them: a repeated run finds what is left of either.
+		{"phones", func() error { return r.notePhones(ctx) }},
 		{"state", func() error {
 			return r.each(state.Kind, func(s dbbackend.Store, db *sql.DB) error {
 				return state.FenceRestored(ctx, db, s.LivePath() == filepath.Join(r.StateDir, "state.db"))
@@ -524,6 +526,46 @@ func (r *RestoredDatabase) Fence(ctx context.Context, alone func(context.Context
 		}
 	}
 	return nil
+}
+
+// notePhones keeps a note of every phone the next step removes (state.RestoredPhones). A store
+// that belongs to no account has none.
+func (r *RestoredDatabase) notePhones(ctx context.Context) error {
+	all, err := r.Users.List()
+	if err != nil {
+		return err
+	}
+	owners := map[string]string{}
+	for _, u := range all {
+		owners[filepath.Join(r.StateDir, "users", u.ID, "state.db")] = u.ID
+	}
+	var notes []state.RevokedNativeDevice
+	now := time.Now()
+	if err := r.each(state.Kind, func(s dbbackend.Store, db *sql.DB) error {
+		id, ok := owners[s.LivePath()]
+		if !ok {
+			return nil
+		}
+		phones, err := state.RestoredPhones(ctx, db, id, now)
+		notes = append(notes, phones...)
+		return err
+	}); err != nil {
+		return err
+	}
+	return r.each(state.Kind, func(s dbbackend.Store, db *sql.DB) error {
+		if s.LivePath() != filepath.Join(r.StateDir, "state.db") {
+			return nil
+		}
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := state.KeepRestoredPhones(ctx, tx, notes); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
 }
 
 // restoredProbes count, per store kind, rows a fence should have removed, by the

@@ -247,7 +247,7 @@ var verifyDeviceSecret = users.VerifyDeviceSecret
 
 // checkRevokedNativeDevice consults the 100-day revocation tombstones in root state.db
 // and emits retryAfterDeviceRevoked (or retryAfterSessionExpired, when only the sign-in
-// ended and the person still has their access) ONLY after constant-time secret verification succeeds
+// ended and the person still has their access, which it can't tell under a restore hold: 503) ONLY after constant-time secret verification succeeds
 // (preventing device-ID enumeration). A database fault returns retryAfterKDFBusy (503).
 func (s *Server) checkRevokedNativeDevice(ctx context.Context, deviceID, deviceSecret string, strike lockoutReservation) time.Duration {
 	flowStore := s.nativeFlowStore()
@@ -273,6 +273,10 @@ func (s *Server) checkRevokedNativeDevice(ctx context.Context, deviceID, deviceS
 	s.deviceLockout.cancelAttempt(strike)
 	if !tomb.SignInAgain {
 		return retryAfterDeviceRevoked
+	}
+	// While a restore hold stands nobody has said yet who still has access.
+	if err := sso.RequireNativeRestoreReleased(s.stateDir); err != nil {
+		return retryAfterKDFBusy
 	}
 	// Somebody who lost their access since is gone, whatever ended the sign-in first.
 	u, err := s.users.Get(tomb.UserID)

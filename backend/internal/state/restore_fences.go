@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -191,6 +193,109 @@ func RevokeRestoredDevices(tx *sql.Tx) error {
 	// A pairing token names the ID, so without one there is no token to refuse.
 	_, err = tx.Exec(`UPDATE meta SET value=? WHERE key=?`, subscriber, metaSubscriberID)
 	return err
+}
+
+// RestoredPhones is what a restore keeps of userID's paired devices before it removes them: a
+// note of 100 days (RevokedNativeDevice.SignInAgain) per phone, from the start of today. It
+// admits nobody. It lets the server tell the phone, once KyIdentity has said who still has
+// access, whether to sign in again or to erase its mail. With the phone's KyIdentity sign-in, a
+// later logout of that one finds it (RevokeEndedNativeDevices).
+func RestoredPhones(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, userID string, now time.Time) ([]RevokedNativeDevice, error) {
+	rows, err := db.QueryContext(ctx, `SELECT device_id, secret_hash, sso_sid, sso_issued_at FROM native_devices WHERE secret_hash <> ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	day := now.UTC().Truncate(24 * time.Hour)
+	var out []RevokedNativeDevice
+	for rows.Next() {
+		rec := RevokedNativeDevice{UserID: userID, RevokedAt: day.Unix(), ExpiresAt: day.Add(24*time.Hour + RevocationTombstoneTTL).Unix(), SignInAgain: true}
+		if err := rows.Scan(&rec.DeviceID, &rec.SecretHash, &rec.SSOSID, &rec.SSOIssuedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// KeepRestoredPhones writes RestoredPhones' notes into the install's own store. A tombstone
+// with the phone's present secret stays; one with another secret is of an earlier pairing and
+// gives way, as in RecordRevokedNativeDevices. Notes fill the table to half of its limit at
+// most, so that later removals find room: a phone past that has no note and hears a plain
+// 401. One transaction for all, or a repeat after a crash would count its own notes.
+func KeepRestoredPhones(ctx context.Context, tx *sql.Tx, notes []RevokedNativeDevice) error {
+	rows, err := tx.QueryContext(ctx, `SELECT device_id, secret_hash FROM revoked_native_devices`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	held := map[string]string{}
+	for rows.Next() {
+		var id, secretHash string
+		if err := rows.Scan(&id, &secretHash); err != nil {
+			return err
+		}
+		held[id] = secretHash
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	_, total := revokedNativeCaps()
+	room, keep := total/2-len(held), map[string]RevokedNativeDevice{} // by device: a statement may write a row only once
+	for _, rec := range notes {
+		secretHash, replaces := held[rec.DeviceID]
+		if _, twice := keep[rec.DeviceID]; twice || (replaces && secretHash == rec.SecretHash) {
+			continue
+		}
+		if !replaces {
+			if room <= 0 {
+				continue
+			}
+			room--
+		}
+		keep[rec.DeviceID] = rec
+	}
+	for some := range slices.Chunk(slices.Collect(maps.Values(keep)), 1000) {
+		args := make([]any, 0, 7*len(some))
+		for _, rec := range some {
+			args = append(args, rec.DeviceID, rec.UserID, rec.SecretHash, rec.RevokedAt, rec.ExpiresAt, rec.SSOSID, rec.SSOIssuedAt)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO revoked_native_devices(device_id, user_id, secret_hash, revoked_at, expires_at, row_live, sign_in_again, sso_sid, sso_issued_at)
+			VALUES (?, ?, ?, ?, ?, 0, 1, ?, ?)`+strings.Repeat(", (?, ?, ?, ?, ?, 0, 1, ?, ?)", len(some)-1)+`
+			ON CONFLICT(device_id) DO UPDATE SET user_id = excluded.user_id, secret_hash = excluded.secret_hash, revoked_at = excluded.revoked_at, expires_at = excluded.expires_at,
+			  row_live = 0, sign_in_again = 1, sso_sid = excluded.sso_sid, sso_issued_at = excluded.sso_issued_at`, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// NoteRestoredPhones does both on a staged restore, for the account whose state is in
+// accountDir; installDir has the install's own. A backup from before either table had a
+// device's sign-in gives no notes.
+func NoteRestoredPhones(ctx context.Context, installDir, accountDir, userID string, now time.Time) error {
+	signIn := func(tx *sql.Tx, table string) (ok bool, err error) {
+		err = tx.QueryRowContext(ctx, `SELECT count(*) = 2 FROM pragma_table_info(?) WHERE name IN ('sso_sid', 'sso_issued_at')`, table).Scan(&ok)
+		return ok, err
+	}
+	var notes []RevokedNativeDevice
+	if err := fenceStaged(accountDir, func(tx *sql.Tx, _ tableTest) error {
+		ok, err := signIn(tx, "native_devices")
+		if err == nil && ok {
+			notes, err = RestoredPhones(ctx, tx, userID, now)
+		}
+		return err
+	}); err != nil || len(notes) == 0 {
+		return err
+	}
+	return fenceStaged(installDir, func(tx *sql.Tx, _ tableTest) error {
+		if ok, err := signIn(tx, "revoked_native_devices"); err != nil || !ok {
+			return err
+		}
+		return KeepRestoredPhones(ctx, tx, notes)
+	})
 }
 
 // FenceRestoredDevices is RevokeRestoredDevices on one account's staged state: its state.db,

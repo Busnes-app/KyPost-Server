@@ -71,6 +71,11 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	}
 	mintSessionForTest(srv, b.ID)
 	seedDevice(px.orgFixture, b)
+	if store, err := srv.userStore(b.ID); err != nil {
+		t.Fatal(err)
+	} else if err := store.UpsertNativeDevice(state.NativeDevice{DeviceID: "phone", UserID: b.ID, Platform: "android", SecretHash: users.HashDeviceSecret("secret")}); err != nil {
+		t.Fatal(err)
+	}
 	seedOrgAgentToken(px.orgFixture, b)
 	exec := func(path, kind, query string, args ...any) {
 		t.Helper()
@@ -102,6 +107,13 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	member := filepath.Join(srv.stateDir, "users", b.ID, "state.db")
 	mail := filepath.Join(srv.stateDir, "users", b.ID, "mailbox", "mailbox.db")
 	holding := filepath.Join(srv.stateDir, "receiving", "ingress.db")
+	// More phones than one statement notes, in two organisations.
+	if _, err := srv.userStore(staff.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{b.ID, staff.ID} {
+		exec(filepath.Join(srv.stateDir, "users", id, "state.db"), "state", `INSERT INTO native_devices(device_id,user_id,platform,secret_hash,registered_at,seq) SELECT CAST(? AS TEXT)||g,?,'android','sha256:'||g,'2026-01-01T00:00:00Z',1000+g FROM generate_series(1,1300) g`, id+"-", id)
+	}
 	exec(root, "state", `INSERT INTO scheduled_sends(id,user_id,mailbox,send_at,status,summary,created_at) VALUES('waiting',?,?,1,'scheduled','{}',1),('sending',?,?,1,'sending','{}',1)`, b.ID, b.ID, b.ID, b.ID)
 	exec(root, "state", `INSERT INTO sso_native_flows(state,nonce,code_challenge,keyring_pk_hash,redirect_uri,prefix_leaf,prefix_mid,prefix_agg,created_at,expires_at) VALUES('s','n','c','k','r','','','',1,99999999999999)`)
 	exec(mail, "mailbox", `INSERT INTO outbox(id,ciphertext,sent_bytes,sent_reserved) VALUES('job','x',0,0)`)
@@ -187,7 +199,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 
 	// A crash before every step but the first leaves the hold without a marker; the repeat finishes.
 	crash := errors.New("crash")
-	for _, step := range []string{"hold", "earlier qualification", "earlier release", "epoch", "forwarding", "mailboxes", "state", "devices", "credentials", "organisations", "tokens", "qualification"} {
+	for _, step := range []string{"hold", "earlier qualification", "earlier release", "epoch", "forwarding", "mailboxes", "phones", "state", "devices", "credentials", "organisations", "tokens", "qualification"} {
 		r := database()
 		if _, err := r.Inspect(ctx); err != nil {
 			t.Fatal(step, err)
@@ -267,6 +279,8 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		{root, "state", `SELECT count(*) FROM scheduled_sends WHERE status='returning'`, 1},
 		{root, "state", `SELECT count(*) FROM scheduled_sends WHERE status='uncertain'`, 1},
 		{member, "state", `SELECT count(*) FROM native_devices`, 0},
+		{root, "state", `SELECT count(*) FROM revoked_native_devices WHERE sign_in_again = 1 AND row_live = 0 AND user_id = '` + b.ID + `'`, 1301},
+		{root, "state", `SELECT count(*) FROM revoked_native_devices WHERE sign_in_again = 1 AND row_live = 0 AND user_id = '` + staff.ID + `'`, 1300},
 		{mail, "mailbox", `SELECT count(*) FROM outbox_deliveries WHERE state='quarantined'`, 1},
 		{mail, "mailbox", `SELECT count(*) FROM outbox_deliveries WHERE state IN ('submitting','accepted')`, 2},
 		{mail, "mailbox", `SELECT count(*) FROM messages WHERE raw IS NOT NULL`, 0},
