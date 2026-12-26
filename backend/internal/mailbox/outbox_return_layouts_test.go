@@ -5,7 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"net/textproto"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,8 +28,15 @@ func returnJob(sent string) OutboundJob {
 	return job
 }
 
-func returnNoticeForTest(job OutboundJob, ended []int, others, draft bool) []byte {
-	return fmt.Appendf(nil, "From: alice@example.test\r\nTo: alice@example.test\r\nSubject: ended %v others %v draft %v\r\nDate: Tue, 22 Dec 2026 11:00:00 +0000\r\n\r\nx\r\n", ended, others, draft)
+func returnNoticeForTest(job OutboundJob, r Returned) []byte {
+	what := fmt.Sprintf("ended %v others %v draft %v", slices.Sorted(maps.Keys(r.Was)), r.Others, r.Draft)
+	if !r.Kept.IsZero() {
+		what += " kept"
+	}
+	if r.Gone {
+		what += " gone"
+	}
+	return fmt.Appendf(nil, "From: alice@example.test\r\nTo: alice@example.test\r\nSubject: %s\r\nDate: Tue, 22 Dec 2026 11:00:00 +0000\r\n\r\nx\r\n", what)
 }
 
 // CheckReturnedMail: what ends is told in the same step, whatever crashes or runs beside it.
@@ -73,6 +83,7 @@ func CheckReturnedMail(t *testing.T, open func(t *testing.T) (a, b *Store, usage
 	}
 	const draft = "Drafts: own copy"
 	all := []int{0, 1, 2}
+	now := time.Now()
 
 	t.Run("how far it got", func(t *testing.T) {
 		job := returnJob("")
@@ -103,9 +114,9 @@ func CheckReturnedMail(t *testing.T, open func(t *testing.T) (a, b *Store, usage
 	t.Run("a crash before the end changes nothing", func(t *testing.T) {
 		a, b, state := start(t, returnJob("text"))
 		dying, kill := context.WithCancel(ctx)
-		err := a.ReturnOutbound(dying, outboxMaster, outboxTestID, all, func(job OutboundJob, ended []int, others, draft bool) []byte {
+		err := a.ReturnOutbound(dying, outboxMaster, outboxTestID, all, now, func(job OutboundJob, r Returned) []byte {
 			kill() // everything is written but the notice; nothing is committed
-			return returnNoticeForTest(job, ended, others, draft)
+			return returnNoticeForTest(job, r)
 		})
 		if err == nil {
 			t.Fatal("a killed worker reports success")
@@ -114,9 +125,9 @@ func CheckReturnedMail(t *testing.T, open func(t *testing.T) (a, b *Store, usage
 		if pending, err := b.PendingOutbound(ctx, 10); err != nil || len(pending) != 1 {
 			t.Fatalf("the next pass doesn't find it: %v %v", pending, err)
 		}
-		must(t, b.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, returnNoticeForTest))
+		must(t, b.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, now, returnNoticeForTest))
 		state("failed", "failed", "failed", draft, "INBOX: ended [0 1 2] others false draft true")
-		must(t, b.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, returnNoticeForTest)) // nothing is left to end
+		must(t, b.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, now, returnNoticeForTest)) // nothing is left to end
 		state("failed", "failed", "failed", draft, "INBOX: ended [0 1 2] others false draft true")
 		// The job gave up its content, and the same message is still recognised.
 		job, _, _, err := a.ReadOutbound(ctx, outboxMaster, outboxTestID)
@@ -130,7 +141,7 @@ func CheckReturnedMail(t *testing.T, open func(t *testing.T) (a, b *Store, usage
 	during := func(t *testing.T, a *Store, refused []int, act func() error) error {
 		t.Helper()
 		second := make(chan error, 1)
-		must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, refused, func(job OutboundJob, ended []int, others, draft bool) []byte {
+		must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, refused, now, func(job OutboundJob, r Returned) []byte {
 			go func() { second <- act() }()
 			select {
 			case err := <-second:
@@ -138,7 +149,7 @@ func CheckReturnedMail(t *testing.T, open func(t *testing.T) (a, b *Store, usage
 				second <- err
 			case <-time.After(200 * time.Millisecond):
 			}
-			return returnNoticeForTest(job, ended, others, draft)
+			return returnNoticeForTest(job, r)
 		}))
 		return <-second
 	}
@@ -155,9 +166,9 @@ func CheckReturnedMail(t *testing.T, open func(t *testing.T) (a, b *Store, usage
 	t.Run("two workers tell each person once", func(t *testing.T) {
 		a, b, state := start(t, returnJob("text"))
 		must(t, during(t, a, []int{0}, func() error {
-			err := b.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, returnNoticeForTest)
+			err := b.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, now, returnNoticeForTest)
 			if errors.Is(err, ErrOutbound) { // it had prepared for another state: the next pass
-				err = b.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, returnNoticeForTest)
+				err = b.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, now, returnNoticeForTest)
 			}
 			return err
 		}))
@@ -167,7 +178,7 @@ func CheckReturnedMail(t *testing.T, open func(t *testing.T) (a, b *Store, usage
 		a, b, state := start(t, returnJob("text"))
 		_, claim, err := b.ClaimOutbound(ctx, outboxMaster, outboxTestID, 1, outboxGeneration)
 		must(t, err)
-		must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, returnNoticeForTest))
+		must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, now, returnNoticeForTest))
 		state("failed", "submitting", "failed", "INBOX: ended [0 2] others true draft false")
 		must(t, b.CompleteOutbound(ctx, outboxMaster, outboxTestID, 1, claim, nil))
 		if _, err := b.FileOutboundSent(ctx, outboxMaster, outboxTestID); err != nil {
@@ -178,19 +189,19 @@ func CheckReturnedMail(t *testing.T, open func(t *testing.T) (a, b *Store, usage
 		job := returnJob("text")
 		job.Independent = false
 		a, _, state := start(t, job)
-		must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, []int{0}, returnNoticeForTest))
+		must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, []int{0}, now, returnNoticeForTest))
 		state("failed", "failed", "failed", draft, "INBOX: ended [0 1 2] others false draft true")
 	})
 	t.Run("without a copy", func(t *testing.T) {
 		a, _, state := start(t, returnJob(""))
-		must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, returnNoticeForTest))
+		must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, now, returnNoticeForTest))
 		state("failed", "failed", "failed", "INBOX: ended [0 1 2] others false draft false")
 	})
 	t.Run("an automatic reply ends untold", func(t *testing.T) {
 		job := returnJob("the reply")
 		job.AutoReply = true
 		a, _, state := start(t, job)
-		must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, func(OutboundJob, []int, bool, bool) []byte { return nil }))
+		must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, now, func(OutboundJob, Returned) []byte { return nil }))
 		state("failed", "failed", "failed")
 		if job, _, _, err := a.ReadOutbound(ctx, outboxMaster, outboxTestID); err != nil || len(job.Sent) != 0 || len(job.Deliveries[0].Raw) != 0 {
 			t.Errorf("kept %d and %d bytes, %v", len(job.Sent), len(job.Deliveries[0].Raw), err)
@@ -200,28 +211,191 @@ func CheckReturnedMail(t *testing.T, open func(t *testing.T) (a, b *Store, usage
 		a, _, state := start(t, returnJob(strings.Repeat("a line of the message\r\n", 400)))
 		SetPoolCheck(func(context.Context, Owner, int64) error { return ErrPoolFull })
 		t.Cleanup(func() { SetPoolCheck(nil) })
-		must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, returnNoticeForTest))
+		must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, now, returnNoticeForTest))
 		state("failed", "failed", "failed", draft, "INBOX: ended [0 1 2] others false draft true")
 	})
 	for name, refusal := range map[string]error{"the own key can't be used": ErrOwnCopyUnsealable, "too large once sealed": ErrSealTooLarge} {
 		t.Run(name, func(t *testing.T) {
+			usable := false
 			t.Cleanup(InstallSeal(func(ctx context.Context, _ Owner, raw []byte) ([]byte, []string, func(), error) {
-				if IsOwnCopy(ctx) {
+				if IsOwnCopy(ctx) && !usable {
 					return nil, nil, nil, refusal
 				}
 				return raw, nil, func() {}, nil
 			}))
 			a, _, state := start(t, returnJob("text"))
-			must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, returnNoticeForTest))
-			state("failed", "failed", "failed", "INBOX: ended [0 1 2] others false draft false")
+			must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, now, returnNoticeForTest))
+			kept := []string{"failed", "failed", "failed", "INBOX: ended [0 1 2] others false draft false kept"}
+			state(kept...)
+			must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, nil, now.Add(UnsentKeepFor-time.Hour), returnNoticeForTest))
+			state(kept...) // told once
+			must(t, a.QueueOutbound(ctx, outboxMaster, outboxTestID, returnJob("text")))
+			if ids, err := a.UnfinishedOutbound(ctx, now); err != nil || len(ids) != 0 {
+				t.Errorf("tried again at once: %v %v", ids, err)
+			}
+			ownCopyRetries.Delete(a.namespace + "/" + outboxTestID)
+			if ids, err := a.UnfinishedOutbound(ctx, now); err != nil || len(ids) != 1 {
+				t.Errorf("never tried again: %v %v", ids, err)
+			}
+			if name == "too large once sealed" {
+				for day := range unsentKeepDays {
+					state(kept...)
+					must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, nil, now.Add(time.Duration(day+1)*oneDay), returnNoticeForTest))
+				}
+				state(append(kept, "INBOX: ended [0 1 2] others false draft false gone")...)
+			} else {
+				usable = true
+				must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, nil, now.Add(time.Hour), returnNoticeForTest))
+				state(append([]string{"failed", "failed", "failed", draft}, "INBOX: ended [0 1 2] others false draft false kept", "INBOX: ended [0 1 2] others false draft true")...)
+			}
+			if job, _, _, err := a.ReadOutbound(ctx, outboxMaster, outboxTestID); err != nil || len(job.Sent) != 0 || len(job.Deliveries[0].Raw) != 0 {
+				t.Errorf("kept %d and %d bytes, %v", len(job.Sent), len(job.Deliveries[0].Raw), err)
+			}
+			must(t, a.QueueOutbound(ctx, outboxMaster, outboxTestID, returnJob("text")))
 		})
 	}
+	for _, listed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("only counted days delete it, listed %v", listed), func(t *testing.T) {
+			t.Cleanup(InstallSeal(func(ctx context.Context, _ Owner, raw []byte) ([]byte, []string, func(), error) {
+				if IsOwnCopy(ctx) {
+					return nil, nil, nil, ErrOwnCopyUnsealable
+				}
+				return raw, nil, func() {}, nil
+			}))
+			a, b, state := start(t, returnJob("text"))
+			kept := []string{"failed", "failed", "failed", "INBOX: ended [0 1 2] others false draft false kept"}
+			if listed {
+				for sequence := range 3 {
+					must(t, a.QuarantineOutbound(ctx, outboxTestID, sequence))
+				}
+				_, err := a.TellUnsent(ctx, outboxMaster, []string{outboxTestID}, now, func(jobs []OutboundJob, r []Returned) []byte { return returnNoticeForTest(jobs[0], r[0]) })
+				must(t, err)
+				kept[3] = "INBOX: ended [0 1 2] others false draft false"
+			} else {
+				must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, now, returnNoticeForTest))
+			}
+			at := now
+			pass := func(later time.Duration, days int) {
+				t.Helper()
+				at = at.Add(later)
+				must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, nil, at, returnNoticeForTest))
+				state(kept...)
+				if job, _, _, err := b.ReadOutbound(ctx, outboxMaster, outboxTestID); err != nil || job.Days != days {
+					t.Errorf("%d days counted, want %d (%v)", job.Days, days, err)
+				}
+			}
+			pass(31*oneDay, 1) // the clock jumps, or nobody looked for a month
+			pass(time.Hour, 1)
+			pass(-31*oneDay, 1) // and back
+			pass(23*time.Hour, 1)
+			pass(time.Hour, 2)
+			pass(31*oneDay, 3)
+			pass(-40*oneDay, 3)
+			for day := 4; day < unsentKeepDays; day++ {
+				pass(oneDay, day)
+			}
+			pass(23*time.Hour, unsentKeepDays-1)
+			must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, nil, at.Add(time.Hour), returnNoticeForTest))
+			state(append(kept, "INBOX: ended [0 1 2] others false draft false gone")...)
+			must(t, a.QueueOutbound(ctx, outboxMaster, outboxTestID, returnJob("text")))
+		})
+	}
+	finish := func(t *testing.T, s *Store, now time.Time) {
+		t.Helper()
+		ids, err := s.UnfinishedOutbound(ctx, now)
+		must(t, err)
+		for _, id := range ids {
+			must(t, s.ReturnOutbound(ctx, outboxMaster, id, nil, now, returnNoticeForTest))
+		}
+	}
+	refusal := &textproto.Error{Code: 550, Msg: "no"}
+	t.Run("nobody confirmed it for a day", func(t *testing.T) {
+		a, b, state := start(t, returnJob("text"))
+		var claims []string
+		for sequence := range 3 {
+			_, claim, err := b.ClaimOutbound(ctx, outboxMaster, outboxTestID, sequence, outboxGeneration)
+			must(t, err)
+			claims = append(claims, claim)
+		}
+		must(t, b.CompleteOutbound(ctx, outboxMaster, outboxTestID, 0, claims[0], errors.New("the line went dead")))
+		must(t, b.CompleteOutbound(ctx, outboxMaster, outboxTestID, 1, claims[1], refusal))
+		finish(t, a, now.Add(unconfirmedLimit-time.Hour))
+		state("uncertain", "failed", "submitting")
+		late := now.Add(unconfirmedLimit + time.Hour)
+		finish(t, a, late)
+		ended := []string{"failed", "failed", "failed", draft, "INBOX: ended [0 1 2] others false draft true"}
+		state(ended...)
+		// The answer that comes after all changes nothing.
+		if err := b.CompleteOutbound(ctx, outboxMaster, outboxTestID, 2, claims[2], nil); !errors.Is(err, ErrOutbound) {
+			t.Errorf("a late confirmation: %v", err)
+		}
+		must(t, b.ReleaseOutbound(ctx, outboxTestID, 2, claims[2]))
+		finish(t, a, late)
+		state(ended...)
+	})
+	t.Run("somebody has it", func(t *testing.T) {
+		a, b, state := start(t, returnJob("text"))
+		for sequence, answer := range []error{nil, errors.New("the line went dead"), refusal} {
+			_, claim, err := b.ClaimOutbound(ctx, outboxMaster, outboxTestID, sequence, outboxGeneration)
+			must(t, err)
+			must(t, b.CompleteOutbound(ctx, outboxMaster, outboxTestID, sequence, claim, answer))
+		}
+		finish(t, a, now.Add(unconfirmedLimit+time.Hour))
+		state("accepted", "failed", "failed", "INBOX: ended [1] others true draft false")
+		if _, err := b.FileOutboundSent(ctx, outboxMaster, outboxTestID); err != nil {
+			t.Errorf("the Sent copy: %v", err)
+		}
+	})
+	t.Run("stopped, and refused by the first of a whole message", func(t *testing.T) {
+		job := returnJob("text")
+		job.Independent = false
+		a, b, state := start(t, job)
+		_, claim, err := b.ClaimOutbound(ctx, outboxMaster, outboxTestID, 0, outboxGeneration)
+		must(t, err)
+		must(t, b.CompleteOutbound(ctx, outboxMaster, outboxTestID, 0, claim, refusal))
+		must(t, b.QuarantineOutbound(ctx, outboxTestID, 1))
+		finish(t, a, now)
+		state("failed", "failed", "failed", draft, "INBOX: ended [0 1 2] others false draft true")
+	})
+	t.Run("many share a notice", func(t *testing.T) {
+		a, b, state := start(t, returnJob("text"))
+		ids := []string{outboxTestID}
+		for i := range 3 {
+			ids = append(ids, fmt.Sprintf("%08d-0000-4000-8000-000000000000", i))
+			job := returnJob("text")
+			if i == 2 {
+				job.Sent = nil
+			}
+			must(t, a.QueueOutbound(ctx, outboxMaster, ids[i+1], job))
+		}
+		for _, id := range ids {
+			for sequence := range 3 {
+				must(t, b.QuarantineOutbound(ctx, id, sequence))
+			}
+		}
+		listed := 0
+		list := func(jobs []OutboundJob, r []Returned) []byte {
+			listed += len(jobs)
+			return returnNoticeForTest(jobs[0], r[0])
+		}
+		more, err := a.TellUnsent(ctx, outboxMaster, ids, now, list)
+		if err != nil || more || listed != 4 {
+			t.Errorf("told %d, more %v, %v", listed, more, err)
+		}
+		// A stop here loses nothing: they are told and still whole.
+		state("failed", "failed", "failed", "INBOX: ended [0 1 2] others false draft false")
+		if more, err := b.TellUnsent(ctx, outboxMaster, ids, now, list); err != nil || more || listed != 4 {
+			t.Errorf("told again: %d, %v, %v", listed, more, err)
+		}
+		finish(t, b, now)
+		state("failed", "failed", "failed", draft, draft, draft, "INBOX: ended [0 1 2] others false draft false")
+	})
 	t.Run("the draft is sealed", func(t *testing.T) {
 		t.Cleanup(InstallSeal(func(ctx context.Context, _ Owner, raw []byte) ([]byte, []string, func(), error) {
 			return append([]byte("Subject: sealed\r\n\r\n"), bytes.Repeat([]byte("z"), len(raw))...), nil, func() {}, nil
 		}))
 		a, b, state := start(t, returnJob("readable text"))
-		must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, returnNoticeForTest))
+		must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, now, returnNoticeForTest))
 		state("failed", "failed", "failed", "Drafts: sealed", "INBOX: ended [0 1 2] others false draft true")
 		drafts, err := b.List(ctx, "Drafts", 0, 1)
 		must(t, err)
@@ -246,4 +420,22 @@ func TestReturnedMail(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A delivery claimed before the time was noted gets the full limit from its first look.
+func TestUnfinishedOldClaim(t *testing.T) {
+	ctx, now := context.Background(), time.Now()
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
+	must(t, s.QueueOutbound(ctx, outboxMaster, outboxTestID, returnJob("text")))
+	if _, err := s.db.Exec("UPDATE outbox_deliveries SET state='uncertain',attempts=1,claim=?", outboxGeneration); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		at   time.Duration
+		want int
+	}{{0, 0}, {unconfirmedLimit - time.Hour, 0}, {unconfirmedLimit + time.Hour, 1}} {
+		if ids, err := s.UnfinishedOutbound(ctx, now.Add(step.at)); err != nil || len(ids) != step.want {
+			t.Errorf("after %v: %v %v", step.at, ids, err)
+		}
+	}
 }
