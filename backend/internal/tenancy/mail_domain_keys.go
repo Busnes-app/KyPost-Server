@@ -123,9 +123,10 @@ func applyLabels(ctx context.Context, tx *sql.Tx, listed []MailDomain, at time.T
 		var err error
 		switch {
 		case !ok && d.Label != "":
-			// The records may still be there from before: put_at makes a deletion look.
-			_, err = tx.ExecContext(ctx, `INSERT INTO mail_domain_labels(binding_id, org_id, label, suffix, created_at, told, held, put_at, cleared_at, checked_at, proof_ok_at, proof_missed_at, report_seq)
- VALUES(?, ?, ?, '', ?, 1, 'restored', ?, 0, 0, 0, 0, 0) ON CONFLICT DO NOTHING`, d.ID, d.Org, d.Label, at.Unix(), at.Unix())
+			// The records may still be there from before: put_at makes a deletion look. Nobody
+			// knows here whether staff had stopped its sending, so staff release it.
+			_, err = tx.ExecContext(ctx, `INSERT INTO mail_domain_labels(binding_id, org_id, label, suffix, created_at, told, held, put_at, cleared_at, checked_at, proof_ok_at, proof_missed_at, report_seq, send_held)
+ VALUES(?, ?, ?, '', ?, 1, 'restored', ?, 0, 0, 0, 0, 0, 1) ON CONFLICT DO NOTHING`, d.ID, d.Org, d.Label, at.Unix(), at.Unix())
 		case !ok:
 		case d.Label != "" && d.Label != l.label:
 			if l.held != holdConflict {
@@ -201,8 +202,10 @@ type DomainKeeper struct {
 type domainLabel struct {
 	MailDomain
 	label, suffix, held, cell string
-	told                      bool
+	told, sendHeld            bool
 	putAt, proofOK, checkedAt int64
+
+	createdAt, releasedAt, dmarcAt, dmarcOK int64
 }
 
 func (l domainLabel) target(selector string) string {
@@ -280,14 +283,15 @@ func (k DomainKeeper) each(rows []domainLabel, do func(domainLabel) error) error
 }
 
 func (k DomainKeeper) unlabelled(ctx context.Context) ([]domainLabel, error) {
-	return k.scan(ctx, `SELECT d.id, d.org_id, d.domain, d.revision, d.state, d.lapsed_at, d.proof_name, d.proof, o.home_region, '', '', '', 0, 0, 0, 0
+	return k.scan(ctx, `SELECT d.id, d.org_id, d.domain, d.revision, d.state, d.lapsed_at, d.proof_name, d.proof, o.home_region, '', '', '', 0, 0, 0, 0, d.scope, 0, 0, 0, 0, 0
  FROM mail_domains d JOIN orgs o ON o.id = d.org_id LEFT JOIN mail_domain_labels l ON l.binding_id = d.id
  WHERE d.state = 'verified' AND o.status = 'active' AND o.enabled = 1 AND o.home_region <> '' AND l.binding_id IS NULL
  ORDER BY d.id LIMIT 50`)
 }
 
 func (k DomainKeeper) labels(ctx context.Context, where string, args ...any) ([]domainLabel, error) {
-	return k.scan(ctx, `SELECT d.id, d.org_id, d.domain, d.revision, d.state, d.lapsed_at, d.proof_name, d.proof, COALESCE(o.home_region, ''), l.label, l.suffix, l.held, l.told, l.put_at, l.proof_ok_at, l.checked_at
+	return k.scan(ctx, `SELECT d.id, d.org_id, d.domain, d.revision, d.state, d.lapsed_at, d.proof_name, d.proof, COALESCE(o.home_region, ''), l.label, l.suffix, l.held, l.told, l.put_at, l.proof_ok_at, l.checked_at,
+ d.scope, l.created_at, l.send_held, l.send_released_at, l.dmarc_at, l.dmarc_ok_at
  FROM mail_domain_labels l JOIN mail_domains d ON d.id = l.binding_id LEFT JOIN orgs o ON o.id = d.org_id `+where, args...)
 }
 
@@ -300,11 +304,12 @@ func (k DomainKeeper) scan(ctx context.Context, query string, args ...any) ([]do
 	var out []domainLabel
 	for rows.Next() {
 		var l domainLabel
-		var told int
-		if err := rows.Scan(&l.ID, &l.Org, &l.Domain, &l.Revision, &l.State, &l.LapsedAt, &l.ProofName, &l.Proof, &l.cell, &l.label, &l.suffix, &l.held, &told, &l.putAt, &l.proofOK, &l.checkedAt); err != nil {
+		var told, held int
+		if err := rows.Scan(&l.ID, &l.Org, &l.Domain, &l.Revision, &l.State, &l.LapsedAt, &l.ProofName, &l.Proof, &l.cell, &l.label, &l.suffix, &l.held, &told, &l.putAt, &l.proofOK, &l.checkedAt,
+			&l.scope, &l.createdAt, &held, &l.releasedAt, &l.dmarcAt, &l.dmarcOK); err != nil {
 			return nil, err
 		}
-		l.told = told != 0
+		l.told, l.sendHeld = told != 0, held != 0
 		if l.suffix == "" { // taken over from the feed, which does not name it
 			l.suffix = k.Suffix
 		}
@@ -396,6 +401,7 @@ func (k DomainKeeper) check(ctx context.Context, l domainLabel) error {
 	}
 	if l.State == DomainVerified {
 		fail("ownership proof", k.checkProof(ctx, l))
+		fail("DMARC policy", k.checkDMARC(ctx, l))
 	}
 	opened := map[int64]mailmsg.DKIMKey{}
 	switch {
@@ -733,7 +739,7 @@ func (k DomainKeeper) forget(ctx context.Context, l domainLabel) error {
 // labels. An error leaves both, and the purge comes back.
 func (k DomainKeeper) PurgeOrg(ctx context.Context, org string) error {
 	// Not through mail_domains: the deletion of the organisation dropped its bindings.
-	rows, err := k.scan(ctx, `SELECT binding_id, org_id, '', 0, '', 0, '', '', '', label, suffix, held, told, put_at, proof_ok_at, checked_at FROM mail_domain_labels WHERE org_id = ?`, org)
+	rows, err := k.scan(ctx, `SELECT binding_id, org_id, '', 0, '', 0, '', '', '', label, suffix, held, told, put_at, proof_ok_at, checked_at, '', created_at, send_held, send_released_at, dmarc_at, dmarc_ok_at FROM mail_domain_labels WHERE org_id = ?`, org)
 	if err != nil {
 		return err
 	}

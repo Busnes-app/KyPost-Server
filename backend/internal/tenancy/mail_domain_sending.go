@@ -1,0 +1,187 @@
+package tenancy
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dnscheck"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+)
+
+// Whether a customer's domain may send (hosted custom domains spec, section 3). The keeper's
+// checks leave their evidence in the store; a send reads only that and asks no DNS server, so
+// evidence that nothing renews runs out and sending stops by itself.
+
+const (
+	// newDomainWait is how long a domain that was just bound sends nothing. Staff can end it.
+	// ponytail: the same for every domain. With a registration date (RDAP) an old domain could
+	// send at once; that needs a lookup at servers KyPost does not know.
+	newDomainWait  = 7 * 24 * time.Hour
+	dmarcCounts    = 24 * time.Hour
+	dmarcEvery     = time.Hour
+	dmarcEveryOpen = 5 * time.Minute // while no good policy was seen
+)
+
+const pgMailDomainSendingMigration = `ALTER TABLE mail_domain_labels
+ ADD COLUMN IF NOT EXISTS send_held BIGINT NOT NULL DEFAULT 0,
+ ADD COLUMN IF NOT EXISTS send_released_at BIGINT NOT NULL DEFAULT 0,
+ ADD COLUMN IF NOT EXISTS dmarc_at BIGINT NOT NULL DEFAULT 0,
+ ADD COLUMN IF NOT EXISTS dmarc_ok_at BIGINT NOT NULL DEFAULT 0;`
+
+func migrateSQLiteMailDomainSending(db *sql.DB) error {
+	const installed = `SELECT EXISTS(SELECT 1 FROM pragma_table_info('mail_domain_labels') WHERE name='send_held')`
+	var exists bool
+	if err := db.QueryRow(installed).Scan(&exists); err != nil || exists {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := tx.QueryRow(installed).Scan(&exists); err != nil || exists {
+		return err
+	}
+	if _, err := tx.Exec(`ALTER TABLE mail_domain_labels ADD COLUMN send_held INTEGER NOT NULL DEFAULT 0;
+		ALTER TABLE mail_domain_labels ADD COLUMN send_released_at INTEGER NOT NULL DEFAULT 0;
+		ALTER TABLE mail_domain_labels ADD COLUMN dmarc_at INTEGER NOT NULL DEFAULT 0;
+		ALTER TABLE mail_domain_labels ADD COLUMN dmarc_ok_at INTEGER NOT NULL DEFAULT 0;`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+var (
+	// ErrDomainWaits: the domain is the organisation's and can't send now. Queued mail waits.
+	ErrDomainWaits = errors.New("the customer domain can't send now")
+	// ErrDomainGone: the domain is not the organisation's any more. Queued mail goes back.
+	ErrDomainGone = errors.New("the customer domain is not this organisation's")
+)
+
+// SendGrant is the authority to send one message as an organisation's own domain.
+type SendGrant struct {
+	Binding, Scope string
+	Key            mailmsg.DKIMKey
+	Until          time.Time // when the first piece of evidence runs out
+}
+
+// SendGrant answers for exactly this organisation's binding of domain, at a server that serves
+// cells. Its errors are ErrDomainWaits, ErrDomainGone or a store that can't be read, and name
+// neither the domain nor the organisation.
+func (k DomainKeeper) SendGrant(ctx context.Context, domain, org string, cells []string) (SendGrant, error) {
+	waits := func(why string) (SendGrant, error) {
+		return SendGrant{}, fmt.Errorf("%w: %s", ErrDomainWaits, why)
+	}
+	if domain == "" || org == "" {
+		return SendGrant{}, ErrDomainGone
+	}
+	rows, err := k.labels(ctx, `WHERE d.domain = ? AND d.org_id = ? AND d.state = 'verified' AND d.scope <> ''`, domain, org)
+	if err != nil {
+		return SendGrant{}, err
+	}
+	if len(rows) != 1 {
+		// Lapsed, not listed again since a restore, or its first key is still to be made.
+		var kept bool
+		if err := k.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM mail_domains WHERE domain = ? AND org_id = ? AND state IN ('verified','lapsed','pending'))`, domain, org).Scan(&kept); err != nil {
+			return SendGrant{}, err
+		}
+		if !kept {
+			return SendGrant{}, ErrDomainGone
+		}
+		return waits("not verified now")
+	}
+	l, now := rows[0], k.Now()
+	switch {
+	case !slices.Contains(cells, l.cell):
+		return waits("another cell's organisation")
+	case l.sendHeld:
+		return waits("held by staff")
+	case l.releasedAt == 0 && now.Unix() < l.sendsFrom():
+		return waits("bound a short time ago")
+	case l.dmarcOK == 0 || now.Unix()-l.dmarcOK >= int64(dmarcCounts/time.Second):
+		return waits("no enforced DMARC policy")
+	}
+	o, err := LookupOrg(ctx, k.DB, org)
+	if err != nil {
+		return SendGrant{}, err
+	}
+	if allowed, _ := o.ExternalAllowed(now); !allowed {
+		return waits("no settled payment")
+	}
+	keys, err := k.keys(ctx, l)
+	if errors.Is(err, errKeysLost) {
+		return waits("no usable key")
+	} else if err != nil {
+		return SendGrant{}, err
+	}
+	active := slot(keys, mailmsg.DKIMActive)
+	if active == nil || l.suffix != k.Suffix {
+		return waits("no usable key")
+	}
+	private, err := mailmsg.OpenHostedDKIM(active.sealed, k.owner(l, active.selector, active.generation, active.state), k.Wrap)
+	if err != nil {
+		return waits("no usable key")
+	}
+	if s := k.signing(l, keys, map[int64]mailmsg.DKIMKey{active.generation: private}); s != "ready" {
+		return waits("signing is " + s)
+	}
+	seen := min(l.proofOK, active.okAt)
+	for _, d := range keys {
+		seen = min(seen, d.checked)
+	}
+	until := min(seen+int64(checkCounts/time.Second), l.dmarcOK+int64(dmarcCounts/time.Second))
+	return SendGrant{Binding: l.ID, Scope: l.scope, Key: private, Until: time.Unix(until, 0)}, nil
+}
+
+// sendsFrom is when a new domain's wait ends.
+func (l domainLabel) sendsFrom() int64 { return l.createdAt + int64(newDomainWait/time.Second) }
+
+// checkDMARC looks at the domain's DMARC policy now and then. A domain that lets everybody
+// forge its mail sends nothing; no usable answer changes nothing.
+func (k DomainKeeper) checkDMARC(ctx context.Context, l domainLabel) error {
+	now, every := k.Now().Unix(), dmarcEvery
+	if l.dmarcOK == 0 {
+		every = dmarcEveryOpen
+	}
+	if now-l.dmarcAt < int64(every/time.Second) {
+		return nil
+	}
+	enforced, err := mailmsg.DMARCEnforced(ctx, l.Domain, func(ctx context.Context, name string) ([]string, error) {
+		switch a := k.DNS.TXT(ctx, name); a.Result {
+		case dnscheck.Found:
+			return a.TXT, nil
+		case dnscheck.Absent:
+			return nil, nil
+		}
+		return nil, errors.New("no usable answer")
+	})
+	okAt := int64(0)
+	if err != nil {
+		okAt = l.dmarcOK
+	} else if enforced {
+		okAt = now
+	}
+	res, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_labels SET dmarc_at = ?, dmarc_ok_at = ? WHERE binding_id = ? AND dmarc_at = ?`, now, okAt, l.ID, l.dmarcAt)
+	return oneRow(res, err)
+}
+
+// HoldSending stops a binding's sending until staff release it, or ends a hold and a new
+// domain's wait. Receiving and stored mail stay as they are.
+func (k DomainKeeper) HoldSending(ctx context.Context, id string, hold bool) error {
+	held, released := 1, int64(0)
+	if !hold {
+		held, released = 0, k.Now().Unix()
+	}
+	res, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_labels SET send_held = ?, send_released_at = ? WHERE binding_id = ?
+ AND EXISTS(SELECT 1 FROM mail_domains d WHERE d.id = ? AND d.state <> 'removed')`, held, released, id, id)
+	if err := oneRow(res, err); errors.Is(err, errBindingMoved) {
+		return ErrDomainBinding
+	} else if err != nil {
+		return err
+	}
+	return nil
+}

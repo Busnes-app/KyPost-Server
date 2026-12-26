@@ -350,13 +350,21 @@ func TestMailDomainMigration(t *testing.T) {
 		t.Fatalf("cursor %d before the upgrade, %v", at, err)
 	}
 	if _, err := g.DB.Exec(`ALTER TABLE mail_domains DROP COLUMN scope; ALTER TABLE mail_domains DROP COLUMN removed_at;
-		ALTER TABLE orgs DROP COLUMN holder; ALTER TABLE orgs DROP COLUMN holder_revision`); err != nil {
+		ALTER TABLE orgs DROP COLUMN holder; ALTER TABLE orgs DROP COLUMN holder_revision;
+		ALTER TABLE mail_domain_labels DROP COLUMN send_held; ALTER TABLE mail_domain_labels DROP COLUMN send_released_at;
+		ALTER TABLE mail_domain_labels DROP COLUMN dmarc_at; ALTER TABLE mail_domain_labels DROP COLUMN dmarc_ok_at`); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
 		if err := migrateSQLiteMailDomains(g.DB); err != nil {
 			t.Fatal(err)
 		}
+		if err := migrateSQLiteMailDomainSending(g.DB); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := g.DB.Exec(`UPDATE mail_domain_labels SET send_held = 0, send_released_at = 0, dmarc_at = 0, dmarc_ok_at = 0`); err != nil {
+		t.Error(err)
 	}
 	applyDomains(t, g, time.Now(), binding(1, orgOne, "acme.example", DomainVerified, 1))
 	wantScope(t, g, "migrated", "acme.example", bindID(1))
