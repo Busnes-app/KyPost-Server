@@ -23,6 +23,7 @@ var (
 		`DELETE FROM import_jobs WHERE user_id = ?`, `DELETE FROM ses_messages WHERE user_id = ?`,
 		`DELETE FROM ses_events WHERE user_id = ?`, `DELETE FROM ses_suppressions WHERE user_id = ?`,
 		`DELETE FROM ses_pauses WHERE user_id = ?`, `DELETE FROM calendar_sealed_sends WHERE user_id = ?`,
+		`DELETE FROM calendar_open_invites WHERE user_id = ?`, `DELETE FROM calendar_invite_counts WHERE user_id = ?`,
 		`DELETE FROM revoked_native_devices WHERE user_id = ?`}
 	purgeCount = `SELECT (SELECT count(*) FROM junk_sender_links WHERE actor_account_id=?)
  + (SELECT count(*) FROM junk_senders WHERE actor_account_id=?)
@@ -41,6 +42,8 @@ var (
  + (SELECT count(*) FROM ses_suppressions WHERE user_id = ?)
  + (SELECT count(*) FROM ses_pauses WHERE user_id = ?)
  + (SELECT count(*) FROM calendar_sealed_sends WHERE user_id = ?)
+ + (SELECT count(*) FROM calendar_open_invites WHERE user_id = ?)
+ + (SELECT count(*) FROM calendar_invite_counts WHERE user_id = ?)
  + (SELECT count(*) FROM revoked_native_devices WHERE user_id = ?)`
 )
 

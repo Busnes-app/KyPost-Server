@@ -299,34 +299,57 @@ migration or adoption is attempted. A new account then takes three commits, all
 under the directory fence:
 
 1. **Storage.** The mailbox and prebound state are built. The ledger row stays
-   `pending` and names no source.
+   `pending` and names no source. In table mode the two schemas stay pending in
+   the catalog too, so nothing opens them and no backup takes them.
 2. **Account.** The transaction that adds the account first checks again, with
-   point reads only, that no restore hold stands, that the directory still has the
-   same active revision above the release floor, that the ledger still reserves
-   the address for this person, and that the organisation is not on hold. This
+   point reads only, that no restore hold stands, that the domain's proof is still
+   current, that the directory still has the same active revision above the release
+   floor, that the ledger still reserves the address for this person, that the
+   organisation is not on hold, and that the storage is still the one step 1 built
+   (table mode; it holds the catalog rows until it commits). This
    transaction is serializable, and PostgreSQL keeps finished serializable
    transactions of every database in the cluster while one stays open, so no
    storage work may run inside it.
-3. **Acknowledgement.** The manifest is written and the ledger row becomes
-   `applied` with the source.
+3. **Acknowledgement.** The storage is opened for use, compared with the source the
+   account names, the manifest is written and the ledger row becomes `applied`
+   with the source.
 
-Until step 3 nothing is admitted: mail for the address is refused for now and the
-sending server tries again. An ordinary lazy state opener cannot win first,
-because the storage exists before the account does.
+Until step 3 nothing is admitted: mail for the address, from outside or from a
+colleague, is refused for now and the sender tries again (for good if the person
+was deactivated meanwhile). An ordinary lazy state opener cannot win first, because
+the storage exists before the account does.
+
+What the directory says about such a person is applied at once: the account, its
+credentials and its sign-ins change, and nothing has to be revoked in storage that
+was never open (`withUserStoreForRevocation`: the ledger row names the same owner
+and no source yet; a source is never cleared once set). An erasure and the search
+for phones pass over storage that is still pending (`dbbackend.Settled`).
+
+In table mode with more than one server, stop all of them before the first one with
+these three commits starts. An older server repairs such an account by building its
+storage anew, and the account then no longer matches it.
 
 An attempt that ends between the steps loses nothing. The next one, on any server,
-keeps the reserved ID and takes the storage over. If the person was deactivated or
-deleted first, no account is created and the next repair pass removes the storage
-(`DiscardUnclaimedStorage`); the reservation stays, so a return prepares it again.
-Storage with an account, or with an acknowledged source, is never removed this
-way. A preparation cut short earlier leaves only a `.native-prepare-*` stage; the
-same worker removes up to 20 per minute in each place (`SweepAbandonedStages`).
+keeps the reserved ID. Before the account exists it may build the storage anew:
+nobody has used it. Once the account exists storage is never built again, only
+finished, and a deactivation finishes it too before it is recorded. If the person
+was deactivated or deleted first, no account is created and the next repair pass
+removes the storage (`DiscardUnclaimedStorage`); the reservation stays, so a return
+prepares it again. Storage with an account, or with an acknowledged source, is never
+removed this way. In table mode only pending schemas go, and the transaction that
+drops them asks once more whether an account has the ID, so a server that lost the
+fence cannot drop the storage of somebody who came back. A storage lookup that
+fails stops the removal, which is tried again. A preparation cut short earlier
+leaves only a `.native-prepare-*` stage; the same worker removes up to 20 per
+minute in each place (`SweepAbandonedStages`).
 Both hold the exclusive directory fence, under which every preparation runs, so
 neither can touch a running attempt.
 
 An organisation that is suspended or being deleted gets no new accounts. The
-attempt is repeated on every pass and does not count as a failed repair. An
-organisation whose app is only switched off is not on hold.
+attempt is repeated on every pass and does not count as a failed repair; it asks
+for the hold first, before DNS and the instance-wide fences. The "provisioning
+stuck" warning therefore doesn't count these people. An organisation whose app is
+only switched off is not on hold.
 
 Private `nativeMailboxIssuer` and `nativeMailboxSource` fields bind the user
 record to prepared ownership. Retries require the same issuer/subject/local ID
@@ -1568,7 +1591,7 @@ legacy refusal, stable reservations, username collision, retained raw mail,
 publication ordering and native login/directory/relink ownership. Existing
 preparation/reconciliation SIGKILL checks remain. Process crashes are not
 hardware power-loss evidence. `go test -race ./internal/sso -run
-'TestStorageIsBuilt|TestAnotherServer|TestRemovalBetween|TestDiscardKeeps|TestAccountTransactionChecks|TestOrgOnHold|TestTwoServersCreate|TestSweepRemoves'`
+'TestStorageIsBuilt|TestAnotherServer|TestRemovalBetween|TestDiscard|TestStalledDiscard|TestDeactivationFinishes|TestAccountTransactionChecks|TestOrgOnHold|TestTwoServersCreate|TestSweepRemoves'`
 ends, takes over and undoes an allocation between its commits, on files and, with
 `KYPOST_TEST_DATABASE_URL`, on PostgreSQL tables.
 

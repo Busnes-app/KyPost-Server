@@ -38,10 +38,10 @@ func TestSealedSendRows(t *testing.T) {
 	if err := s.ForgetSealedSend(ctx, SealedSend{MessageID: "m1", UserID: "u1", Job: "j2", ExpiresAt: 100}); err != nil {
 		t.Fatal(err)
 	}
-	if rows, err := s.ExpiredSealedSends(ctx, 100, 10); err != nil || len(rows) != 1 || rows[0].SealedSend != r {
+	if rows, err := s.ExpiredSealedSends(ctx, 100, SealedSend{}, 10); err != nil || len(rows) != 1 || rows[0].SealedSend != r {
 		t.Fatal("another attempt released the claim", rows, err)
 	}
-	if rows, err := s.ExpiredSealedSends(ctx, 99, 10); err != nil || len(rows) != 0 {
+	if rows, err := s.ExpiredSealedSends(ctx, 99, SealedSend{}, 10); err != nil || len(rows) != 0 {
 		t.Fatal("listed before expiry", rows, err)
 	}
 	if n, err := s.UserRows(ctx, []string{"u1"}); err != nil || n != 1 {
@@ -120,6 +120,9 @@ func TestCalendarSendRows(t *testing.T) {
 		rows, wait, err := s.OlderCalendarSends(ctx, r, now)
 		var jobs []string
 		for _, o := range rows {
+			if o.Stuck {
+				o.Job += " stuck"
+			}
 			jobs = append(jobs, o.Job)
 		}
 		if err != nil || wait != wantWait || !slices.Equal(jobs, want) {
@@ -150,13 +153,13 @@ func TestCalendarSendRows(t *testing.T) {
 	must(s.NoteCalendarBusy(ctx, []CalendarSend{first}, later))
 	must(s.NoteCalendarBusy(ctx, []CalendarSend{first}, later.Add(10*time.Minute)))
 	older(newer, later.Add(14*time.Minute), false, "j1")
-	older(newer, later.Add(15*time.Minute), false)
+	older(newer, later.Add(15*time.Minute), false, "j1 stuck")
 
 	must(s.NoteSealedSendEnd(ctx, "j1", "superseded"))
-	must(s.EndCalendarSend(ctx, "m1", "failed", "superseded"))
-	must(s.EndCalendarSend(ctx, "m1", "handed_over", "")) // the first end stands
-	must(s.NoteSealedSendEnd(ctx, "j1", "send_safety"))   // and so does its code
-	older(newer, later, false)                            // it is over
+	must(s.EndCalendarSend(ctx, "m1", "failed", "superseded", at))
+	must(s.EndCalendarSend(ctx, "m1", "handed_over", "", at)) // the first end stands
+	must(s.NoteSealedSendEnd(ctx, "j1", "send_safety"))       // and so does its code
+	older(newer, later, false)                                // it is over
 	rows, err := s.CalendarSends(ctx, "u1", []string{"m1", "m9"})
 	if r := rows["m1"]; err != nil || len(rows) != 1 || r.State != "failed" || r.Code != "superseded" || r.Event != "" || r.Job != "j1" {
 		t.Fatalf("%+v %v", rows, err)
@@ -271,7 +274,7 @@ func TestSweepSparesAClaimTakenUpAgain(t *testing.T) {
 		if _, fresh, err := s.ClaimSealedSend(ctx, r); err != nil || !fresh {
 			t.Fatal(fresh, err)
 		}
-		read, err := s.ExpiredSealedSends(ctx, 100, 10)
+		read, err := s.ExpiredSealedSends(ctx, 100, SealedSend{}, 10)
 		if err != nil || len(read) != 1 || read[0].SealedSend != r {
 			t.Fatal(i, read, err)
 		}
@@ -291,7 +294,7 @@ func TestSweepSparesAClaimTakenUpAgain(t *testing.T) {
 		if err := s.ForgetSealedSend(ctx, got); err != nil {
 			t.Fatal(err)
 		}
-		if rows, err := s.ExpiredSealedSends(ctx, 200, 10); err != nil || len(rows) != 0 {
+		if rows, err := s.ExpiredSealedSends(ctx, 200, SealedSend{}, 10); err != nil || len(rows) != 0 {
 			t.Fatal("not deleted as read", rows, err)
 		}
 	}
@@ -335,7 +338,7 @@ func TestSealedSendMoveWithTheSameValues(t *testing.T) {
 	if err := s.ForgetSealedSend(ctx, r); err != nil {
 		t.Fatal(err)
 	}
-	if rows, err := s.ExpiredSealedSends(ctx, 100, 10); err != nil || len(rows) != 0 {
+	if rows, err := s.ExpiredSealedSends(ctx, 100, SealedSend{}, 10); err != nil || len(rows) != 0 {
 		t.Fatal("not deleted as read", rows, err)
 	}
 }

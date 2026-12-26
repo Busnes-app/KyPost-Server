@@ -93,9 +93,11 @@ func ownerMailboxes(t *sqliteTx, owners []PurgeOwner) ([]string, error) {
 
 // PurgeNative scrubs the owners from the ledger under the named trigger exception (K open
 // question 9). Inside one write transaction it first calls live, which must return nil (a
-// live org_purges row), then tomb with every address the owners' mailboxes ever held
-// (current rows and history), which must record their tombstones. Then:
+// live org_purges row), then tomb with every address the owners' mailboxes hold now, a
+// released one included, which must record their tombstones. Then:
 //   - those addresses, their history and pending routes are deleted;
+//   - an address that has passed to another mailbox stays that mailbox's, unchanged: only
+//     the owners' own history rows for it are deleted;
 //   - extra mailboxes and their hand-over are deleted (the ledger refuses an extra mailbox
 //     without its primary address); primary mailboxes stay as disabled tombstones;
 //   - accounts stay inactive; directory rows stay as the revision fence, inactive and
@@ -113,7 +115,7 @@ func (s *LifecycleStore) PurgeNative(ctx context.Context, owners []PurgeOwner, l
 		seen := map[string]bool{}
 		for _, id := range mailboxes {
 			r := authorityRows{}
-			if err := queryRows(ctx, t.c, "a", "SELECT address FROM addresses WHERE mailbox = ? UNION SELECT address FROM address_history WHERE mailbox = ?", r, id, id); err != nil {
+			if err := queryRows(ctx, t.c, "a", "SELECT address FROM addresses WHERE mailbox = ?", r, id); err != nil {
 				return err
 			}
 			for _, row := range r["a"] {
@@ -147,7 +149,7 @@ func (s *LifecycleStore) PurgeNative(ctx context.Context, owners []PurgeOwner, l
 			}
 		}
 		for _, id := range mailboxes {
-			for _, q := range []string{"DELETE FROM mailboxes WHERE id = ? AND kind = 'extra'", "UPDATE mailboxes SET state = 'disabled' WHERE id = ?"} {
+			for _, q := range []string{"DELETE FROM address_history WHERE mailbox = ?", "DELETE FROM mailboxes WHERE id = ? AND kind = 'extra'", "UPDATE mailboxes SET state = 'disabled' WHERE id = ?"} {
 				if err := exec(q, id); err != nil {
 					return err
 				}

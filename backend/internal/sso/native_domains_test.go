@@ -318,14 +318,14 @@ func TestNativeDisableOnlyRefusesReactivation(t *testing.T) {
 	}
 	nativeDesired(t, life, "one", "one@example.test", 2, false)
 	nativeDesired(t, life, "one", "one@example.test", 3, true)
-	if _, err = life.DisableNativeMailboxContext(ctx, root, nativeIssuer, "one", u.ID, "example.test", nativeLimits); !errors.Is(err, ErrNativeProvisioning) {
+	if _, err = life.DisableNativeMailboxContext(ctx, root, nativeIssuer, "one", u.ID, "example.test", nativeLimits, accounts); !errors.Is(err, ErrNativeProvisioning) {
 		t.Fatal("disable-only path reactivated", err)
 	}
 	if a, _, _ := life.NativeAssignment(nativeIssuer, "one"); a.Revision != 1 || !a.DesiredActive {
 		t.Fatal("refused disable changed the ledger", a)
 	}
 	nativeDesired(t, life, "one", "one@example.test", 4, false)
-	if a, err := life.DisableNativeMailboxContext(ctx, root, nativeIssuer, "one", u.ID, "example.test", nativeLimits); err != nil || a.DesiredActive || a.Revision != 4 {
+	if a, err := life.DisableNativeMailboxContext(ctx, root, nativeIssuer, "one", u.ID, "example.test", nativeLimits, accounts); err != nil || a.DesiredActive || a.Revision != 4 {
 		t.Fatal("disable", a, err)
 	}
 }
@@ -438,7 +438,7 @@ func TestNativeRetiredDomainResumesForItsOwnerAfterReadd(t *testing.T) {
 		t.Fatal(err)
 	}
 	nativeDesired(t, life, "two", "two@second.test", 2, false)
-	if _, err = life.DisableNativeMailboxContext(ctx, sender.StateRoot, nativeIssuer, "two", two.ID, "second.test", nativeLimits); err != nil {
+	if _, err = life.DisableNativeMailboxContext(ctx, sender.StateRoot, nativeIssuer, "two", two.ID, "second.test", nativeLimits, sender.Accounts); err != nil {
 		t.Fatal(err)
 	}
 	if err = sender.Domains.RetireDomain(ctx, "second.test", sender.StateRoot, sender.keyPath()); err != nil {

@@ -2567,6 +2567,377 @@
         }
       ],
       "code": "unreadable"
+    },
+    {
+      "name": "a zone name with an escaped backslash belongs to the parameter with one backslash",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REQUEST",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "METHOD:REQUEST",
+            "BEGIN:VTIMEZONE",
+            "TZID:Zone\\\\one",
+            "BEGIN:STANDARD",
+            "DTSTART:19700101T000000",
+            "TZOFFSETFROM:+0100",
+            "TZOFFSETTO:+0100",
+            "END:STANDARD",
+            "END:VTIMEZONE",
+            "BEGIN:VEVENT",
+            "UID:lunch-1",
+            "DTSTAMP:20261226T101500Z",
+            "SEQUENCE:0",
+            "DTSTART;TZID=Zone\\one:20270112T120000",
+            "ORGANIZER:mailto:bob@example.net",
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:anna@example.com",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "skeleton": [
+        "BEGIN:VCALENDAR",
+        "METHOD:REQUEST",
+        "VERSION:2.0",
+        "BEGIN:VTIMEZONE",
+        "TZID:Zone\\\\one",
+        "BEGIN:STANDARD",
+        "DTSTART:19700101T000000",
+        "TZOFFSETFROM:+0100",
+        "TZOFFSETTO:+0100",
+        "END:STANDARD",
+        "END:VTIMEZONE",
+        "BEGIN:VEVENT",
+        "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:anna@example.com",
+        "DTSTAMP:20261226T101500Z",
+        "DTSTART;TZID=Zone\\one:20270112T120000",
+        "ORGANIZER:mailto:bob@example.net",
+        "SEQUENCE:0",
+        "UID:lunch-1",
+        "END:VEVENT",
+        "END:VCALENDAR"
+      ]
+    },
+    {
+      "name": "nothing in a TZID parameter is unescaped, so this one names no zone",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REQUEST",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "METHOD:REQUEST",
+            "BEGIN:VTIMEZONE",
+            "TZID:Zone\\, one",
+            "BEGIN:STANDARD",
+            "DTSTART:19700101T000000",
+            "TZOFFSETFROM:+0100",
+            "TZOFFSETTO:+0100",
+            "END:STANDARD",
+            "END:VTIMEZONE",
+            "BEGIN:VEVENT",
+            "UID:lunch-1",
+            "DTSTAMP:20261226T101500Z",
+            "SEQUENCE:0",
+            "DTSTART;TZID=\"Zone\\, one\":20270112T120000",
+            "ORGANIZER:mailto:bob@example.net",
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:anna@example.com",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "skeleton": [
+        "BEGIN:VCALENDAR",
+        "METHOD:REQUEST",
+        "VERSION:2.0",
+        "BEGIN:VEVENT",
+        "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:anna@example.com",
+        "DTSTAMP:20261226T101500Z",
+        "DTSTART;TZID=\"Zone\\, one\":20270112T120000",
+        "ORGANIZER:mailto:bob@example.net",
+        "SEQUENCE:0",
+        "UID:lunch-1",
+        "END:VEVENT",
+        "END:VCALENDAR"
+      ]
+    },
+    {
+      "name": "two TZIDs in the time zone of the event",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REQUEST",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "METHOD:REQUEST",
+            "BEGIN:VTIMEZONE",
+            "TZID:Zone one",
+            "TZID:Zone two",
+            "BEGIN:STANDARD",
+            "DTSTART:19700101T000000",
+            "TZOFFSETFROM:+0100",
+            "TZOFFSETTO:+0100",
+            "END:STANDARD",
+            "END:VTIMEZONE",
+            "BEGIN:VEVENT",
+            "UID:lunch-1",
+            "DTSTAMP:20261226T101500Z",
+            "SEQUENCE:0",
+            "DTSTART;TZID=Zone one:20270112T120000",
+            "ORGANIZER:mailto:bob@example.net",
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:anna@example.com",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "code": "unreadable"
+    },
+    {
+      "name": "two TZIDs in a time zone that nothing uses",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REQUEST",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "METHOD:REQUEST",
+            "BEGIN:VTIMEZONE",
+            "TZID:Zone one",
+            "TZID:Zone one",
+            "BEGIN:STANDARD",
+            "DTSTART:19700101T000000",
+            "TZOFFSETFROM:+0100",
+            "TZOFFSETTO:+0100",
+            "END:STANDARD",
+            "END:VTIMEZONE",
+            "BEGIN:VEVENT",
+            "UID:lunch-1",
+            "DTSTAMP:20261226T101500Z",
+            "SEQUENCE:0",
+            "DTSTART:20270112T110000Z",
+            "ORGANIZER:mailto:bob@example.net",
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:anna@example.com",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "code": "unreadable"
+    },
+    {
+      "name": "a parameter that is left out stands twice on an ATTENDEE",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REQUEST",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "METHOD:REQUEST",
+            "BEGIN:VEVENT",
+            "UID:lunch-1",
+            "DTSTAMP:20261226T101500Z",
+            "SEQUENCE:0",
+            "DTSTART:20270112T110000Z",
+            "ORGANIZER:mailto:bob@example.net",
+            "ATTENDEE;CN=Anna;CN=Anne:mailto:anna@example.com",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "code": "unreadable"
+    },
+    {
+      "name": "a parameter stands twice on METHOD",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REQUEST",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "METHOD;X-A=1;X-A=2:REQUEST",
+            "BEGIN:VEVENT",
+            "UID:lunch-1",
+            "DTSTAMP:20261226T101500Z",
+            "SEQUENCE:0",
+            "DTSTART:20270112T110000Z",
+            "ORGANIZER:mailto:bob@example.net",
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:anna@example.com",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "code": "unreadable"
+    },
+    {
+      "name": "a parameter stands twice on an ATTENDEE that is no mailto:",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REQUEST",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "METHOD:REQUEST",
+            "BEGIN:VEVENT",
+            "UID:lunch-1",
+            "DTSTAMP:20261226T101500Z",
+            "SEQUENCE:0",
+            "DTSTART:20270112T110000Z",
+            "ORGANIZER:mailto:bob@example.net",
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:anna@example.com",
+            "ATTENDEE;CN=Room;CN=Hall:urn:uuid:0b6b8d1e-0000-4000-8000-000000000001",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "code": "unreadable"
+    },
+    {
+      "name": "an address of 254 bytes counts, one of 255 is left out",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REQUEST",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "METHOD:REQUEST",
+            "BEGIN:VEVENT",
+            "UID:lunch-1",
+            "DTSTAMP:20261226T101500Z",
+            "SEQUENCE:0",
+            "DTSTART:20270112T110000Z",
+            "ORGANIZER:mailto:bob@example.net",
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:anna@example.com",
+            "ATTENDEE:mailto:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com",
+            "ATTENDEE:mailto:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "skeleton": [
+        "BEGIN:VCALENDAR",
+        "METHOD:REQUEST",
+        "VERSION:2.0",
+        "BEGIN:VEVENT",
+        "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:anna@example.com",
+        "ATTENDEE:mailto:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com",
+        "DTSTAMP:20261226T101500Z",
+        "DTSTART:20270112T110000Z",
+        "ORGANIZER:mailto:bob@example.net",
+        "SEQUENCE:0",
+        "UID:lunch-1",
+        "END:VEVENT",
+        "END:VCALENDAR"
+      ]
+    },
+    {
+      "name": "an ATTENDEE with an umlaut in the address is left out",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REQUEST",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "METHOD:REQUEST",
+            "BEGIN:VEVENT",
+            "UID:lunch-1",
+            "DTSTAMP:20261226T101500Z",
+            "SEQUENCE:0",
+            "DTSTART:20270112T110000Z",
+            "ORGANIZER:mailto:bob@example.net",
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:anna@example.com",
+            "ATTENDEE:mailto:jürgen@example.com",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "skeleton": [
+        "BEGIN:VCALENDAR",
+        "METHOD:REQUEST",
+        "VERSION:2.0",
+        "BEGIN:VEVENT",
+        "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:anna@example.com",
+        "DTSTAMP:20261226T101500Z",
+        "DTSTART:20270112T110000Z",
+        "ORGANIZER:mailto:bob@example.net",
+        "SEQUENCE:0",
+        "UID:lunch-1",
+        "END:VEVENT",
+        "END:VCALENDAR"
+      ]
+    },
+    {
+      "name": "an ORGANIZER with an address of 255 bytes",
+      "from": "bob@example.net",
+      "parts": [
+        {
+          "type": "text/calendar",
+          "method": "REQUEST",
+          "charset": "utf-8",
+          "lines": [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "METHOD:REQUEST",
+            "BEGIN:VEVENT",
+            "UID:lunch-1",
+            "DTSTAMP:20261226T101500Z",
+            "SEQUENCE:0",
+            "DTSTART:20270112T110000Z",
+            "ORGANIZER:mailto:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com",
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:anna@example.com",
+            "END:VEVENT",
+            "END:VCALENDAR"
+          ]
+        }
+      ],
+      "code": "not_a_meeting"
     }
   ],
   "arrived_mails": [

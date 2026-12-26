@@ -62,6 +62,9 @@ type OutboundJob struct {
 	// organizer's browser took the guest for. It is checked before each delivery, and an end
 	// puts no notice into the sender's Inbox.
 	Calendar string `json:",omitempty"`
+	// CalendarKind is what such a message is to its guest (state.CalendarNew and the others). It
+	// decides what the message is charged for.
+	CalendarKind string `json:",omitempty"`
 	// Supersedes names older jobs of this mailbox that end unsent in the transaction that
 	// stores this one. Any of them being sent right now refuses it (ErrOutboundBusy).
 	Supersedes []string `json:"-"`

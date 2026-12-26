@@ -382,6 +382,9 @@ settings that differ.
 
 **Upgrades** stop every replica, because mixed versions are not supported:
 `docker compose pull && docker compose stop kypost-server && docker compose up -d --wait`.
+Never replace replicas one by one, on any orchestrator: from the release that builds a
+mailbox's storage before its account on, an older server running beside a newer one can
+leave a new person's mailbox unusable for good.
 That is a full outage: the command took 14 to 21 seconds in eight runs for two replicas on
 the test host with the image already pulled (stop, then start and ready; the outage users see
 is shorter), and longer while a backup drains (up to 16 minutes). `./scripts/update-host.sh`

@@ -120,7 +120,7 @@ func TestKyPulseClaimLastsAsLongAsItsJob(t *testing.T) {
 		t.Helper()
 		s.sweepSealedSends(ctx, now)
 		now = now.Add(kypulseClaimFor + claimKeptPast)
-		if rows, err := s.globalStore.ExpiredSealedSends(ctx, now.Unix(), 10); err != nil || (len(rows) == 1) != want {
+		if rows, err := s.globalStore.ExpiredSealedSends(ctx, now.Unix(), state.SealedSend{}, 10); err != nil || (len(rows) == 1) != want {
 			t.Fatalf("claims %+v (%v), want one: %v", rows, err, want)
 		}
 	}
@@ -173,7 +173,7 @@ func TestKyPulseClaimLastsAsLongAsItsJob(t *testing.T) {
 		t.Fatalf("claimed for another mailbox: %+v", f)
 	}
 	// Nothing is known while the mailbox can't be read: the claim stays as it is.
-	before, err := s.globalStore.ExpiredSealedSends(ctx, now.Unix(), 10)
+	before, err := s.globalStore.ExpiredSealedSends(ctx, now.Unix(), state.SealedSend{}, 10)
 	if err != nil || len(before) != 1 {
 		t.Fatal(before, err)
 	}
@@ -196,7 +196,7 @@ func TestKyPulseClaimLastsAsLongAsItsJob(t *testing.T) {
 	rename("state", "away")
 	s.sweepSealedSends(ctx, now)
 	rename("away", "state")
-	if after, err := s.globalStore.ExpiredSealedSends(ctx, now.Unix(), 10); err != nil || !slices.Equal(after, before) {
+	if after, err := s.globalStore.ExpiredSealedSends(ctx, now.Unix(), state.SealedSend{}, 10); err != nil || !slices.Equal(after, before) {
 		t.Fatalf("an unreadable mailbox changed the claim: %+v, %+v (%v)", before, after, err)
 	}
 	if err := box.CompleteOutbound(ctx, key, job, 0, claim, nil); err != nil {

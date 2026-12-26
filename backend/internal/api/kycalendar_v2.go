@@ -40,6 +40,10 @@ var v2Text = map[string]string{
 	"directory_unavailable": "the recipient's address can't be looked up right now; retry later",
 	"key_lookup_limit":      "too many new addresses looked up today",
 	"rate_limited":          "too many requests; retry later",
+	"invite_limit":          "too many invitations today; retry later",
+	"too_many_open":         "too many open invitations",
+	"too_many_changes":      "this invitation was changed too often",
+	"address_limit":         "this address can't be invited now",
 }
 
 // serveCalendar verifies a signed KyCalendar call and answers what handle returns. An event ID that
@@ -246,7 +250,7 @@ func (s *Server) calendarSend(ctx context.Context, eventID string, body []byte) 
 			return s.calendarReplaced(settle, row)
 		}
 	}
-	outcome, f := s.calendarQueue(ctx, u, row, eventID, object, ics, changed, req.SealedMailV2)
+	outcome, f := s.calendarQueue(ctx, u, row, eventID, tags.Guest(req.Recipient), object, ics, changed, req.SealedMailV2)
 	if f == nil {
 		return outcome, nil
 	}
@@ -280,7 +284,7 @@ func (s *Server) calendarReplaced(ctx context.Context, row state.CalendarSend) (
 		}
 		return "", retrySoon()
 	}
-	if err := s.globalStore.EndCalendarSend(ctx, row.MessageID, "failed", "superseded"); err != nil {
+	if err := s.globalStore.EndCalendarSend(ctx, row.MessageID, "failed", "superseded", time.Now()); err != nil {
 		return "", errUnavailable
 	}
 	return "duplicate", nil
@@ -306,7 +310,7 @@ func (s *Server) markCalendarQueued(ctx context.Context, row state.CalendarSend)
 
 // calendarQueue charges and stores the mail and makes the first attempt. A refusal says nothing
 // about whether the job is stored: the caller looks.
-func (s *Server) calendarQueue(ctx context.Context, u users.User, row state.CalendarSend, eventID string, object *calpart.Outgoing, ics []byte, changed bool, m kycalendar.SealedMailV2) (string, *itipRefusal) {
+func (s *Server) calendarQueue(ctx context.Context, u users.User, row state.CalendarSend, eventID, guest string, object *calpart.Outgoing, ics []byte, changed bool, m kycalendar.SealedMailV2) (string, *itipRefusal) {
 	now := time.Now()
 	older, wait, err := s.globalStore.OlderCalendarSends(ctx, row, now)
 	if err != nil {
@@ -314,6 +318,22 @@ func (s *Server) calendarQueue(ctx context.Context, u users.User, row state.Cale
 	}
 	if wait {
 		return "", retrySoon()
+	}
+	// How the older ones ended counts for the limits, and one that ended needs no replacing.
+	waiting := older[:0]
+	for _, o := range older {
+		end, _, err := s.calendarEnd(ctx, o)
+		if err != nil {
+			return "", errUnavailable
+		}
+		if end == "" && !o.Stuck {
+			waiting = append(waiting, o)
+		}
+	}
+	older = waiting
+	kind, f := s.countCalendar(ctx, u, row, guest, object, now)
+	if f != nil {
+		return "", f
 	}
 	recipients := []string{m.Recipient}
 	delay, err := s.chargeSend(ctx, "kycalendar:"+u.ID+":"+eventID, u.ID, recipients, now, true)
@@ -327,7 +347,7 @@ func (s *Server) calendarQueue(ctx context.Context, u users.User, row state.Cale
 		return "", refuse(http.StatusUnprocessableEntity, "bad_ics", "")
 	}
 	job := mailbox.OutboundJob{From: m.From, Deliveries: []mailbox.OutboundDelivery{{Recipients: recipients, Raw: raw}},
-		NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision, Account: u.ID, ExpiresAt: m.Expires, Calendar: m.Class}
+		NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision, Account: u.ID, ExpiresAt: m.Expires, Calendar: m.Class, CalendarKind: kind}
 	if u.PGPKeyring != nil {
 		job.MaterialGeneration = u.PGPKeyring.MaterialGeneration
 	}
@@ -339,13 +359,14 @@ func (s *Server) calendarQueue(ctx context.Context, u users.User, row state.Cale
 		}
 		return failed
 	}
-	for _, o := range older {
+	for i, o := range older {
 		job.Supersedes = append(job.Supersedes, o.Job)
 		// Before it ends: afterwards nobody could tell why.
 		if still, err := s.globalStore.NoteSuperseded(ctx, o); err != nil || !still {
 			_ = unnote()
 			return "", retrySoon()
 		}
+		older[i].Code = cmp.Or(o.Code, "superseded")
 	}
 	first, err := s.nativeOutbound().Send(ctx, row.Mailbox, row.Job, job)
 	if !first.Accepted && len(older) > 0 {
@@ -360,10 +381,90 @@ func (s *Server) calendarQueue(ctx context.Context, u users.User, row state.Cale
 		}
 		return "", retrySoon()
 	}
+	if !first.NotStored {
+		// The end of those it replaced, and its own if it is known, free what they counted. If it
+		// isn't written down now, the next look at them does it.
+		ends := older
+		if first.Accepted {
+			row.Queued = true
+			ends = append(ends, row)
+		}
+		for _, o := range ends {
+			if _, _, err := s.calendarEnd(settle, o); err != nil {
+				s.logger.Error("kycalendar send not settled yet", "correlation_id", o.Job, "error", "storage unavailable")
+			}
+		}
+	}
 	if first.Accepted {
 		return "sent", s.markCalendarQueued(settle, row)
 	}
 	return "", sendRefusal(err, 0)
+}
+
+// maxCalendarSettled bounds how many waiting messages one refused invitation looks at.
+const maxCalendarSettled = 100
+
+// countCalendar applies the limits of section 3c. Before it refuses, it looks how the person's
+// waiting messages ended: what never left isn't counted.
+func (s *Server) countCalendar(ctx context.Context, u users.User, row state.CalendarSend, guest string, object *calpart.Outgoing, now time.Time) (string, *itipRefusal) {
+	ends, repeats := object.Ends()
+	if repeats {
+		ends = now.Add(kycalendar.RepeatingInviteKept)
+	} else {
+		ends = later(now.Add(24*time.Hour), earlier(ends, now.Add(400*24*time.Hour)))
+	}
+	count := state.CalendarCount{MessageID: row.MessageID, UserID: u.ID, Org: u.OrgID, Event: row.Event, Address: guest, Method: object.Method, Repeats: repeats, Ends: ends}
+	kind, wait, err := s.globalStore.CountCalendarSend(ctx, count, now)
+	if calendarLimit(err) != nil {
+		rows, listErr := s.globalStore.WaitingCalendarSends(ctx, u.ID, maxCalendarSettled)
+		if listErr != nil {
+			return "", errUnavailable
+		}
+		for _, r := range rows {
+			if _, _, err := s.calendarEnd(ctx, r); err != nil {
+				return "", errUnavailable
+			}
+		}
+		kind, wait, err = s.globalStore.CountCalendarSend(ctx, count, now)
+	}
+	if f := calendarLimit(err); f != nil {
+		if f.status == http.StatusTooManyRequests {
+			f.retryAfter = max(1, int(wait.Seconds()))
+		}
+		return "", f
+	}
+	if err != nil {
+		return "", errUnavailable
+	}
+	return kind, nil
+}
+
+func calendarLimit(err error) *itipRefusal {
+	switch {
+	case errors.Is(err, state.ErrInviteLimit):
+		return refuse(http.StatusTooManyRequests, "invite_limit", "")
+	case errors.Is(err, state.ErrTooManyOpen):
+		return refuse(http.StatusConflict, "too_many_open", "")
+	case errors.Is(err, state.ErrTooManyChanges):
+		return refuse(http.StatusConflict, "too_many_changes", "")
+	case errors.Is(err, state.ErrAddressLimit):
+		return refuse(http.StatusConflict, "address_limit", "")
+	}
+	return nil
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+func earlier(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
 }
 
 // sendRefusal is the answer for a message the outbox didn't take.
@@ -516,7 +617,11 @@ func (s *Server) handleCalendarRecipients(w http.ResponseWriter, r *http.Request
 		for _, address := range req.Recipients {
 			out = append(out, map[string]string{"address": address, "class": classes[address]})
 		}
-		return http.StatusOK, map[string]any{"recipients": out, "left": maxCalendarGuests} /* until 3c counts */, nil
+		left, err := s.globalStore.CalendarInvitesLeft(ctx, u.ID, u.OrgID, time.Now())
+		if err != nil {
+			return 0, nil, errUnavailable
+		}
+		return http.StatusOK, map[string]any{"recipients": out, "left": left}, nil
 	})
 }
 
@@ -595,11 +700,12 @@ func (s *Server) calendarEnd(ctx context.Context, row state.CalendarSend) (end, 
 	if end, code = calendarEndOf(statuses[0].State, row.Code); end == "" {
 		return "", "", nil
 	}
-	return end, code, s.globalStore.EndCalendarSend(ctx, row.MessageID, end, code)
+	return end, code, s.globalStore.EndCalendarSend(ctx, row.MessageID, end, code, time.Now())
 }
 
 // calendarEndOf is what KyCalendar hears of a delivery that ended as st, "" while it hasn't. noted
-// is the reason written down before.
+// is the reason written down before. A quarantined delivery still waits: only one that surely hasn't
+// left is quarantined, and a newer message or its expiry ends it.
 func calendarEndOf(st, noted string) (end, code string) {
 	switch st {
 	case "accepted":
@@ -629,7 +735,7 @@ func (s *Server) endCalendarSend(ctx context.Context, row state.CalendarSend, no
 	}
 	if err == nil && end == "" {
 		// It may have ended since it was read above, so what counts is what the expiry found.
-		err = s.endExpired(ctx, row, last)
+		err = s.endExpired(ctx, row, last, now)
 	}
 	if err == nil {
 		err = s.globalStore.KeepCalendarEnd(ctx, row.MessageID, now)
@@ -641,7 +747,7 @@ func (s *Server) endCalendarSend(ctx context.Context, row state.CalendarSend, no
 
 // endExpired writes the end of an expired send whose delivery had ended as last, "" when it never
 // went out.
-func (s *Server) endExpired(ctx context.Context, row state.CalendarSend, last string) error {
+func (s *Server) endExpired(ctx context.Context, row state.CalendarSend, last string, now time.Time) error {
 	noted := row.Code
 	if last == "failed" { // with the reason noted just before
 		rows, err := s.globalStore.CalendarSends(ctx, row.UserID, []string{row.MessageID})
@@ -653,7 +759,7 @@ func (s *Server) endExpired(ctx context.Context, row state.CalendarSend, last st
 		}
 	}
 	end, code := calendarEndOf(last, noted)
-	return s.globalStore.EndCalendarSend(ctx, row.MessageID, cmp.Or(end, "expired"), code)
+	return s.globalStore.EndCalendarSend(ctx, row.MessageID, cmp.Or(end, "expired"), code, now)
 }
 
 // calendarSends reports whether orgID's people can send to guests outside: version 2 is on, with

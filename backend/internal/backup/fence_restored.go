@@ -39,7 +39,7 @@ var restoredTables = map[string]struct{ fenced, kept []string }{
 			"scheduled_sends", "security_windows", "session_revocations", "sessions", "spent_challenges", "sso_native_flows"},
 		// Refusals (revoked devices, which also get a note per phone: notePhones), sending pauses and limits, address suppressions and the
 		// mail helpers. Changes to them after the backup are lost (RestoreReport.NotCovered).
-		kept: []string{"actor_daily_report_meters", "backup_audit", "calendar_sealed_sends", "decisions", "deferrals", "direct_deliveries",
+		kept: []string{"actor_daily_report_meters", "backup_audit", "calendar_invite_counts", "calendar_open_invites", "calendar_sealed_sends", "decisions", "deferrals", "direct_deliveries",
 			"external_cell_send_ledger", "junk_sender_links", "junk_senders", "krotri_dest_circuits", "krotri_inflight_leases", "ooo_messages", "ooo_senders",
 			"peer_complaint_pins", "processed", "pull_notifications", "revoked_native_devices", "send_ledger", "ses_events", "ses_message_aliases", "ses_messages",
 			"ses_pauses", "ses_pending", "ses_suppressions", "snoozes", "sorter_corrections", "sorter_predictions", "spam_report_cancel_fences", "spam_report_intents"},
