@@ -39,14 +39,15 @@
 //
 // srcdoc rather than src: the content never becomes a URL, so nothing can
 // fetch, cache, or link to it. A srcdoc document also inherits the parent's
-// CSP, so the app-wide policy still applies inside the frame.
+// CSP, so the app-wide policy still applies inside the frame, and frameCsp
+// below narrows it further.
 export const FRAME_SANDBOX = "allow-same-origin allow-popups allow-popups-to-escape-sandbox";
 import { useEffect, useRef, useState } from "react";
 
 // Every link opens in a new top-level context. The frame has no
 // allow-top-navigation, so this is the only way a link can work at all, and
-// processEmailHtml has already stamped rel="noopener noreferrer" on the ones
-// it kept.
+// the sanitizer has already stamped rel="noopener noreferrer" on the ones it
+// kept.
 //
 // The referrer <meta> is here rather than on the <iframe> element: the
 // element's referrerpolicy attribute governs the fetch of `src`, and a srcdoc
@@ -54,6 +55,21 @@ import { useEffect, useRef, useState } from "react";
 // it is what stops an unblocked tracking pixel reporting the app's URL back to
 // the sender.
 const FRAME_HEAD = `<meta name="referrer" content="no-referrer"><base target="_blank">`;
+
+/**
+ * The frame's own Content-Security-Policy, as the <meta> that must come FIRST in
+ * its <head>: a policy does not cover what was requested before it was read.
+ *
+ * Independent of the sanitizer on purpose. Until the reader asks for this
+ * message's images nothing in the frame can be fetched at all, whatever the
+ * cleaning missed. It narrows the app's policy (security_headers.go), which the
+ * frame inherits; two policies both apply. data: is what the message itself
+ * carried, and the boxes standing in for blocked images.
+ */
+export function frameCsp(remoteImages: boolean): string {
+  const images = remoteImages ? "data: https: http:" : "data:";
+  return `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src ${images}; base-uri 'none'; form-action 'none'">`;
+}
 
 // The two colours the frame cannot work out for itself.
 //
@@ -70,8 +86,9 @@ const FRAME_HEAD = `<meta name="referrer" content="no-referrer"><base target="_b
 // a sink either way.
 const CSS_COLOR = /^(#[0-9a-f]{3,8}|rgba?\([\d\s.,%/]+\)|hsla?\([\d\s.,%/deg]+\)|[a-z]+)$/i;
 
-// Dark ink on a light ground: legible on its own, and the pair to use whenever
-// the theme cannot supply one.
+// Dark ink on a light ground: legible on its own. The paper for a message that
+// brings its own colours, which its sender chose for a white page, and the pair
+// to use whenever the theme cannot supply one.
 const FALLBACK_INK = "#111111";
 const FALLBACK_BG = "#ffffff";
 
@@ -97,7 +114,12 @@ function themeColor(name: string): string {
  * Contrast is a property of two colours, so neither may be chosen alone. Either
  * the theme supplies both or neither is used.
  */
-function framePalette(): { ink: string; bg: string } {
+function framePalette(paper: boolean, ground: string): { ink: string; bg: string } {
+  if (paper) {
+    // A sender's page colour comes with the sender's text colour: both are on the
+    // wrapper around the message, so nothing is written in our ink on it.
+    return { ink: FALLBACK_INK, bg: CSS_COLOR.test(ground) ? ground : FALLBACK_BG };
+  }
   const ink = themeColor("--ink-strong");
   const bg = themeColor("--bg");
   if (!ink || !bg) {
@@ -106,28 +128,50 @@ function framePalette(): { ink: string; bg: string } {
   return { ink, bg };
 }
 
-// Typography for the frame's own document. Colours are injected; the rest is the
-// readable minimum restated, since the frame inherits nothing.
-function frameStyle(ink: string, bg: string): string {
-  return `
-  html,body{margin:0;padding:0}
-  body{font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;color:${ink};background:${bg};overflow-wrap:anywhere}
-  img,video,table{max-width:100%}
-  table{border-collapse:collapse}
+/**
+ * Rules for a sender's markup in a document of its own, shared with printing.
+ *
+ * break-word, not anywhere: anywhere lets a table squeeze a column down to one
+ * letter. A <pre> wraps even where the sender says otherwise.
+ */
+export const MAIL_RULES = `
+  img,table{max-width:100%}
+  @media (max-width:600px){img{height:auto}}
+  pre{white-space:pre-wrap!important}
   blockquote{margin:0 0 0 .8rem;padding-left:.8rem;border-left:3px solid rgba(128,128,128,.4)}
   a{color:inherit;text-decoration:underline}
 `;
+
+/**
+ * The same for printing, where several messages and KyPost's own headings share
+ * one document: what a message draws stays in its own band of the page. Grounds
+ * print too, since text chosen for a dark one is invisible without it.
+ */
+export const PRINT_MAIL_RULES = `
+  .mail{display:flow-root;overflow-y:clip;overflow-wrap:break-word;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+${MAIL_RULES}`;
+
+// Typography for the frame's own document. Colours are injected; the rest is the
+// readable minimum restated, since the frame inherits nothing. A message wider
+// than the frame scrolls inside .mail, never the page around it.
+function frameStyle(ink: string, bg: string, paper: boolean): string {
+  return `
+  html,body{margin:0;padding:0}
+  body{display:flow-root;font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;color:${ink};background:${bg};overflow-wrap:break-word}
+  .mail{overflow-x:auto${paper ? ";padding:12px" : ""}}
+${MAIL_RULES}`;
 }
 
 /**
  * Hard ceiling on the frame's height, in CSS pixels.
  *
  * The measured height feeds back into the frame's own containing block, so a
- * percentage-sized element inside grows the frame, which grows the element. The
- * sanitizer strips style/class/id, but DOMPurify allows the presentational
- * `height` attribute, so `<table height="150%">` is a render loop a sender can
- * post. The cap and the quantization in `measure` between them make that
- * converge instead of running away.
+ * percentage-sized element inside grows the frame, which grows the element.
+ * DOMPurify allows the presentational `height` attribute, so
+ * `<table height="150%">` is a render loop a sender can post. (emailCss.ts
+ * refuses the CSS units that follow the frame's height, vh and its relatives.)
+ * The cap and the quantization in `measure` between them make that converge
+ * instead of running away.
  */
 const MAX_FRAME_HEIGHT = 20000;
 
@@ -135,17 +179,23 @@ const MAX_FRAME_HEIGHT = 20000;
 const HEIGHT_EPSILON = 2;
 
 type Props = {
-  /** Already sanitized by processEmailHtml. This component adds isolation, not sanitization. */
+  /** Already sanitized by processFramedEmailHtml. This component adds isolation, not sanitization. */
   html: string;
+  /** Show on white paper instead of the reader's theme: the message brings its own colours. */
+  paper?: boolean;
+  /** The message's own page colour, in place of white around it. Only with paper. */
+  ground?: string;
+  /** The reader asked for this message's remote images. */
+  remoteImages?: boolean;
   className?: string;
   title?: string;
 };
 
-export function EmailBodyFrame({ html, className, title = "Message body" }: Props) {
+export function EmailBodyFrame({ html, paper = false, ground = "", remoteImages = false, className, title = "Message body" }: Props) {
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   const [height, setHeight] = useState(120);
 
-  const { ink, bg } = framePalette();
+  const { ink, bg } = framePalette(paper, ground);
 
   // The frame runs no script of its own, so it cannot post its height out.
   // The parent measures it instead, which is what allow-same-origin buys and
@@ -201,7 +251,7 @@ export function EmailBodyFrame({ html, className, title = "Message body" }: Prop
       frame.removeEventListener("load", onLoad);
       observer?.disconnect();
     };
-  }, [html, ink, bg]);
+  }, [html, ink, bg, remoteImages]);
 
   return (
     <iframe
@@ -209,7 +259,7 @@ export function EmailBodyFrame({ html, className, title = "Message body" }: Prop
       className={className}
       title={title}
       sandbox={FRAME_SANDBOX}
-      srcDoc={`<!doctype html><html><head>${FRAME_HEAD}<style>${frameStyle(ink, bg)}</style></head><body>${html}</body></html>`}
+      srcDoc={`<!doctype html><html><head>${frameCsp(remoteImages)}${FRAME_HEAD}<style>${frameStyle(ink, bg, paper)}</style></head><body><div class="mail">${html}</div></body></html>`}
       style={{ width: "100%", height: "auto", minHeight: height, flex: "1 1 auto", border: 0, display: "block" }}
     />
   );

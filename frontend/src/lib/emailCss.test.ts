@@ -1,0 +1,152 @@
+import { describe, expect, it } from "vitest";
+import { cleanStyle, setsColour } from "./emailCss";
+
+/** The style a sender wrote, read by the CSS parser as the hook gets it. */
+function parsed(css: string): CSSStyleDeclaration {
+  const el = document.createElement("p");
+  el.setAttribute("style", css);
+  return el.style;
+}
+const clean = (css: string) => cleanStyle(parsed(css));
+
+describe("cleanStyle", () => {
+  it.each([
+    ["color:#6b7280", "color:rgb(107, 114, 128)"],
+    ["background:#f4f4f5", "background-color:rgb(244, 244, 245)"],
+    ["text-align:right", "text-align:right"],
+    ["border-spacing:0", "border-spacing:0"],
+    ["display:none", "display:none"],
+    ["max-width:440px", "max-width:440px"],
+    ["margin:0 auto", "margin-left:auto"],
+    ["padding:24px", "padding-top:24px"],
+    ["border:1px solid #eee", "border-top-style:solid"],
+    ["border-radius:12px", "border-top-left-radius:12px"],
+    ["font-size:14px;font-weight:600", "font-weight:600"],
+    ["width:calc(100% - 20px)", "width:calc(100% - 20px)"]
+  ])("keeps the layout in %s", (css, kept) => {
+    expect(clean(css)).toContain(kept);
+  });
+
+  it("keeps the sender's priority", () => {
+    expect(clean("display:none !important")).toBe("display:none !important;");
+  });
+
+  it.each([
+    "position:fixed;inset:0",
+    "position:absolute;top:0;left:0",
+    "z-index:2147483647",
+    "transform:scale(100)",
+    "translate:0 -100px",
+    "animation:x 1s infinite",
+    "transition:all 1s",
+    "filter:invert(1)",
+    "backdrop-filter:blur(9px)",
+    "content:'Verified'",
+    "cursor:none",
+    "pointer-events:none",
+    "clip-path:inset(0)",
+    "mask-image:linear-gradient(#000,#fff)",
+    "background-image:linear-gradient(#000,#fff)",
+    "unicode-bidi:bidi-override",
+    "--x:url(https://t.example/p)",
+    "behavior:url(#x)",
+    "-moz-binding:url(https://t.example/x.xml#a)",
+    "zoom:9",
+    "appearance:button"
+  ])("drops %s", (css) => {
+    expect(clean(css)).toBe("");
+  });
+
+  // Every property that is allowed at all, so a new entry in the allowlist is
+  // covered without anybody remembering this test.
+  const everyProperty = [
+    "color", "font", "font-family", "font-size", "font-weight", "line-height", "letter-spacing", "word-spacing",
+    "text-align", "text-indent", "text-transform", "text-decoration", "text-decoration-color", "vertical-align",
+    "direction", "white-space", "word-break", "overflow-wrap", "hyphens", "list-style", "list-style-type",
+    "background", "background-color", "opacity", "visibility", "display", "box-sizing", "overflow", "float", "clear",
+    "width", "min-width", "max-width", "height", "min-height", "max-height", "margin", "margin-top", "padding",
+    "padding-left", "border", "border-top", "border-top-width", "border-left-color", "border-image", "border-radius",
+    "border-collapse", "border-spacing", "table-layout", "caption-side", "empty-cells", "flex", "flex-direction",
+    "flex-basis", "justify-content", "align-items", "gap", "row-gap"
+  ];
+  const loads = [
+    "url(https://t.example/p)",
+    "url('//t.example/p')",
+    "URL(https://t.example/p)",
+    "u\\72l(https://t.example/p)",
+    "\\75\\72\\6c(https://t.example/p)",
+    "url/**/(https://t.example/p)",
+    "image-set('https://t.example/p' 1x)",
+    "-webkit-image-set(url(https://t.example/p) 1x)",
+    "image(https://t.example/p)",
+    "cross-fade(url(https://t.example/p),red)",
+    "src('https://t.example/p')",
+    "element(#t.example)",
+    "var(--x,url(https://t.example/p))",
+    "calc(1px + var(--x,url(https://t.example/p)))",
+    "max(1px,attr(data-x type(<url>),url(https://t.example/p)))",
+    "env(t.example)",
+    "paint(t.example)",
+    "expression(alert('t.example'))"
+  ];
+  it.each(everyProperty)("lets nothing load through %s", (property) => {
+    for (const value of loads) {
+      const out = clean(`${property}:${value}`);
+      expect(out, `${property}:${value}`).not.toMatch(/url|t\.example|image|var\(|attr|env\(|\\/i);
+      const beside = clean(`${property}:red ${value}`);
+      expect(beside, `${property}:red ${value}`).not.toMatch(/url|t\.example|image|var\(|attr|env\(|\\/i);
+    }
+  });
+
+  it("refuses a function it does not know, at any depth", () => {
+    for (const css of [
+      "width:max(1px,var(--w))",
+      "width:calc(1px + env(safe-area-inset-top))",
+      "color:light-dark(red,blue)",
+      "color:color-mix(in srgb, red, var(--x))",
+      "width:attr(data-w px)"
+    ]) {
+      expect(clean(css), css).toBe("");
+    }
+  });
+
+  it.each([
+    "color:red;}body{display:none",
+    "color:red</style><script>alert(1)</script>",
+    'color:red"onmouseover="alert(1)',
+    "color:red;/*;position:fixed;*/position:fixed",
+    "color:red;po\\73ition:fixed",
+    "color:red;pos/**/ition:fixed",
+    "color:red;@import 'https://t.example/x.css'",
+    "color:red;position:fixed;;;:::{{{"
+  ])("writes out only what the parser understood in %s", (css) => {
+    expect(clean(css)).toMatch(/^(color:(red|rgb\(255, 0, 0\));)?$/);
+  });
+
+  it("refuses a font name that could end the attribute, the rule or the style", () => {
+    for (const name of ["a\\22 b", "a;b", "a}b", "a</style>b", "a\\5c b", "a/*b"]) {
+      expect(clean(`font-family:'${name}',serif`), name).not.toMatch(/[;{}<\\](?!$)|\/\*/);
+    }
+    expect(clean("font-family:'Helvetica Neue',Arial")).toContain("Helvetica Neue");
+  });
+
+  it("refuses units that follow the height of the frame they would size", () => {
+    for (const unit of ["vh", "svh", "lvh", "dvh", "vmin", "vmax", "vb", "vi", "cqh"]) {
+      expect(clean(`height:150${unit}`), unit).toBe("");
+      expect(clean(`min-height:calc(1px + 100${unit})`), unit).toBe("");
+    }
+    expect(clean("width:50vw")).toBe("width:50vw;");
+  });
+});
+
+describe("setsColour", () => {
+  it.each(["color:#111", "background:#fff", "background-color:rgb(0,0,0)", "color:white"])("sees %s", (css) => {
+    expect(setsColour(parsed(css))).toBe(true);
+  });
+  it.each(["", "color:inherit", "color:currentcolor", "background:none", "background:transparent", "background-color:inherit", "margin:0", "border:1px solid #ccc", "color:var(--x)"])(
+    "does not count %j",
+    (css) => {
+      expect(setsColour(parsed(css))).toBe(false);
+    }
+  );
+});

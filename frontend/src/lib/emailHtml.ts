@@ -1,16 +1,23 @@
 import DOMPurify from "dompurify";
+import { cleanStyle, setsColour, solidGround } from "./emailCss";
 
-// sanitizeEmailHtml is the ONLY place untrusted email HTML becomes live
-// markup. Every caller that turns an email body into DOM — the read view, and
-// reply/forward quoting into the compose editor — must route through it as the
-// LAST transformation step, so nothing added earlier survives untouched.
+// clean() is the ONLY place untrusted email HTML becomes live markup. Every
+// caller that turns an email body into DOM must route through one of its two
+// entry points as the LAST transformation step, so nothing added earlier
+// survives untouched:
+//
+//   processEmailHtml        strict, and the default. For markup that reaches the
+//                           app's own document: reply and forward quoting, and
+//                           drafts. No sender CSS, no sender colours.
+//   processFramedEmailHtml  keeps the sender's layout. ONLY for a document of
+//                           its own that has EmailBodyFrame's sandbox and CSP:
+//                           the read view and printing.
 //
 // Separate module so it can be tested directly; see emailHtml.test.ts.
 //
 // Two groups, forbidden for different reasons:
 //
-// forbiddenTags/forbiddenAttrs — unconditional, regardless of the remote
-// content toggle.
+// forbiddenTags/forbiddenAttrs — regardless of the remote content toggle.
 //   - form/input/button/textarea/select/option: DOMPurify allows these by
 //     default. A sender-controlled form inside the authenticated app is a
 //     credential-phishing surface that looks like part of the client. The
@@ -23,6 +30,8 @@ import DOMPurify from "dompurify";
 //     script. These must NOT be coupled to blockRemoteContent: loading a
 //     picture and restyling the application are different decisions, and only
 //     the first is what the toggle asks about.
+//     The framed entry point has no app stylesheet or banner to reach, so there
+//     style attributes pass an allowlist (emailCss.ts). <style> stays out.
 //
 // blockRemoteContent adds background, svg, video, audio. Stripping <img>
 // alone does not stop remote loads: background="...", SVG <image href>,
@@ -39,23 +48,20 @@ const forbiddenTags = ["form", "input", "button", "textarea", "select", "option"
 // script and no remote content. `open` goes too: those rules are guarded by
 // :not([open]), and DOMPurify allows the attribute by default.
 //
-// color/bgcolor are the presentational spelling of the same thing, and they are
-// stripped for readability rather than for safety. A message is rendered on the
-// reader's theme background (EmailBodyFrame injects --bg and --ink-strong; the
-// plain-text block uses the same pair), and a sender cannot see which theme that
-// is. `<font color="#000000">` is black on #1a1a1e under Dark Matter — the exact
-// black-on-near-black failure the frame's own colour injection exists to fix,
-// arriving from the sender instead of from a system colour keyword.
+// color/bgcolor are the presentational spelling of the same thing, and the
+// strict entry point strips them for readability rather than for safety: a quote
+// lands in the compose editor, on the reader's theme background, and a sender
+// cannot see which theme that is. `<font color="#000000">` is black on #1a1a1e
+// under Dark Matter. The framed entry point keeps them and reports ownColours
+// instead, and EmailBodyFrame then shows the message on white paper.
 //
-// STRIP BOTH OR NEITHER. Half of this pair is worse than all of it: a message
-// that sets only a background keeps a dark panel under theme-light text, and one
-// that sets only a foreground puts dark text on a dark theme. Since `style` is
-// already stripped — which is how the overwhelming majority of HTML mail carries
-// colour — leaving these two was an inconsistency, not a design: the same
-// message lost its CSS colours and kept its attribute ones. Mail now renders in
-// the reader's palette, always legible, and the layout attributes DOMPurify
-// allows (align, width, height) are untouched.
-const forbiddenAttrs = ["style", "class", "id", "open", "color", "bgcolor"];
+// STRIP BOTH OR NEITHER, and together with `style`. Half of this pair is worse
+// than all of it: a message that sets only a background keeps a dark panel under
+// theme-light text, and one that sets only a foreground puts dark text on a dark
+// theme. The layout attributes DOMPurify allows (align, width, height) are
+// untouched.
+const framedForbiddenAttrs = ["class", "id", "open"];
+const forbiddenAttrs = [...framedForbiddenAttrs, "style", "color", "bgcolor"];
 
 // The URI schemes an email is allowed to link to.
 //
@@ -88,18 +94,23 @@ function isAllowedUri(href: string): boolean {
   return allowedUriSchemes.test(href.replace(attrWhitespace, ""));
 }
 
+/** What the framed entry point found out about a message while cleaning it. */
+type Framed = { ownColours: boolean; blocked: boolean; bodyStyle: string; ground: string };
+
 // blockRemoteContent defaults to TRUE. That default is the security property,
 // not a convenience: a caller that wants remote content must say so, so
 // forgetting the argument fails closed (a missing image) rather than open (a
-// fired tracking pixel). Five call sites turn email HTML into DOM and only one
-// of them is the read view that owns the toggle.
-//
-// Links and images are handled by hooks on DOMPurify's own tree, never by a
-// separate parse. A pass over another parse misses whatever the two parsers
+// fired tracking pixel).
+export function sanitizeEmailHtml(html: string, blockRemoteContent = true, inlineImages?: InlineImages): string {
+  return clean(html, blockRemoteContent, inlineImages);
+}
+
+// Links, images and styles are handled by hooks on DOMPurify's own tree, never
+// by a separate parse. A pass over another parse misses whatever the two parsers
 // disagree on: <math><mtext><table><mglyph><style><img src=https://tracker>
 // is raw text to DOMParser and a real <img> after DOMPurify's parse, so a
 // pre-pass found no image to block and the tracker loaded (audit F-2-04).
-export function sanitizeEmailHtml(html: string, blockRemoteContent = true, inlineImages?: InlineImages): string {
+function clean(html: string, blockRemoteContent: boolean, inlineImages?: InlineImages, framed?: Framed): string {
   // A fresh instance per call: hooks on the shared one would reach every other caller.
   const purify = DOMPurify(window);
   purify.addHook("uponSanitizeElement", (node, data) => {
@@ -117,6 +128,11 @@ export function sanitizeEmailHtml(html: string, blockRemoteContent = true, inlin
       }
       return;
     }
+    if (framed && data.tagName === "body") {
+      framed.bodyStyle = bodyStyle(node as HTMLBodyElement);
+      framed.ground = solidGround((node as HTMLBodyElement).style);
+    }
+    if (framed && blockRemoteContent && data.tagName === "svg") framed.blocked = true;
     if (data.tagName !== "img") return;
     // A cid: reference the message itself carried is not remote content: the
     // bytes came out of the ciphertext with the body, so it renders under the
@@ -131,10 +147,26 @@ export function sanitizeEmailHtml(html: string, blockRemoteContent = true, inlin
     const dataUrl = /^cid:/i.test(src) ? inlineImages?.get(ref.replace(/^<|>$/g, "")) : undefined;
     if (dataUrl) {
       node.setAttribute("src", dataUrl);
+    } else if (blockRemoteContent && framed && node instanceof HTMLImageElement) {
+      framed.blocked = true;
+      if (!standIn(node)) node.replaceWith(doc.createTextNode(""));
     } else if (blockRemoteContent) {
       node.replaceWith(doc.createTextNode("[Image Blocked]"));
     }
   });
+  if (framed) {
+    purify.addHook("uponSanitizeAttribute", (node, data) => {
+      if (data.attrName === "style") {
+        const style = (node as HTMLElement).style;
+        data.attrValue = style ? cleanStyle(style) : "";
+        data.keepAttr = data.attrValue !== "";
+        if (style && setsColour(style)) framed.ownColours = true;
+      } else if (data.attrName === "color" || data.attrName === "bgcolor" || data.attrName === "background") {
+        framed.ownColours = true;
+        if (data.attrName === "background" && blockRemoteContent) framed.blocked = true;
+      }
+    });
+  }
   // target and rel are overwritten on every surviving link, never taken from the
   // sender: a sender's rel="opener" or named target would hand the opened page a
   // window.opener, which COOP no longer severs while KyDrive is paired
@@ -146,6 +178,9 @@ export function sanitizeEmailHtml(html: string, blockRemoteContent = true, inlin
       node.setAttribute("rel", "noopener noreferrer");
     }
   });
+  const attrs = framed ? framedForbiddenAttrs : forbiddenAttrs;
+  // The frame's CSP has no media source, so a player there could never play.
+  const tags = framed ? [...forbiddenTags, "video", "audio"] : forbiddenTags;
   return purify.sanitize(
     html,
     blockRemoteContent
@@ -156,11 +191,69 @@ export function sanitizeEmailHtml(html: string, blockRemoteContent = true, inlin
           // image survives, and a srcset candidate wins over src, so without
           // this an attached image is a remote fetch under the block.
           // Attribute-level so a <picture><source> sibling is covered too.
-          FORBID_ATTR: [...forbiddenAttrs, "background", "srcset", "sizes"],
-          FORBID_TAGS: [...forbiddenTags, "svg", "video", "audio"]
+          FORBID_ATTR: [...attrs, "background", "srcset", "sizes"],
+          FORBID_TAGS: [...tags, "svg", "video", "audio"]
         }
-      : { ALLOWED_URI_REGEXP: allowedUriSchemes, FORBID_ATTR: forbiddenAttrs, FORBID_TAGS: forbiddenTags }
+      : { ALLOWED_URI_REGEXP: allowedUriSchemes, FORBID_ATTR: attrs, FORBID_TAGS: tags }
   );
+}
+
+// DOMPurify returns what is inside <body>, so the ground and type a message puts
+// on <body> itself would be lost, and with a dark ground its light text with it.
+function bodyStyle(body: HTMLBodyElement): string {
+  const { style } = body;
+  if (!style.backgroundColor) style.backgroundColor = body.getAttribute("bgcolor") ?? "";
+  if (!style.color) style.color = body.getAttribute("text") ?? "";
+  return cleanStyle(style);
+}
+
+/** A length in CSS pixels from a style value or a width/height attribute. */
+function pixels(value: string | null): number | undefined {
+  const match = /^\s*(\d+(?:\.\d+)?)(?:px)?\s*$/.exec(value ?? "");
+  return match ? Number(match[1]) : undefined;
+}
+
+const MAX_STAND_IN = { width: 1200, height: 800 };
+
+/**
+ * Turns a blocked image into a neutral box of the size the message declared.
+ *
+ * It stays an <img>, with a generated data: picture, so the sender's width,
+ * height and style lay it out exactly as they would the real one. Answers false
+ * for an image nobody was meant to see: hidden, or the size of a tracking pixel.
+ */
+function standIn(img: HTMLImageElement): boolean {
+  const { style } = img;
+  if (img.hidden || style.display === "none" || style.visibility === "hidden") return false;
+  const width = pixels(style.width) ?? pixels(img.getAttribute("width"));
+  const height = pixels(style.height) ?? pixels(img.getAttribute("height"));
+  const thin = [width, height].filter((n) => n !== undefined && n <= 3).length;
+  if (thin === 2 || (thin === 1 && (width === undefined || height === undefined))) return false;
+  if (width !== undefined && width > MAX_STAND_IN.width) {
+    img.setAttribute("width", String(MAX_STAND_IN.width));
+    style.width = "";
+  }
+  if (height !== undefined && height > MAX_STAND_IN.height) {
+    img.setAttribute("height", String(MAX_STAND_IN.height));
+    style.height = "";
+  }
+  // Without the characters XML cannot hold and the half pairs a cut can leave.
+  const alt = (img.getAttribute("alt") ?? "").slice(0, 200).replace(/[\p{Cc}\p{Cs}\p{Cn}]/gu, " ").trim();
+  // With one side or none declared the box is a line high, and wide enough for its text.
+  const fluid = /%/.test(style.width || (img.getAttribute("width") ?? ""));
+  const w = Math.min(width ?? (fluid ? 600 : alt ? Math.min(alt.length * 8 + 16, 300) : height ?? 24), MAX_STAND_IN.width);
+  const h = Math.min(height ?? (fluid || w > 100 ? 48 : 24), MAX_STAND_IN.height);
+  // The picture shrinks with its box on a phone, so a wide one starts with larger text.
+  const type = Math.round(Math.max(13, Math.min(20, w / 30, h * 0.6)));
+  // A one-sided sliver is a spacer: it keeps its room and shows nothing.
+  const picture = thin
+    ? ""
+    : `<rect width="100%" height="100%" fill="#dcdcdc"/><text x="8" y="50%" dy=".35em" font-family="sans-serif" font-size="${type}" fill="#4a4a4a">${escapeHtmlText(alt)}</text>`;
+  img.setAttribute(
+    "src",
+    `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}">${picture}</svg>`)}`
+  );
+  return true;
 }
 
 // looksLikeHtml is the last-resort check for a body whose MIME type is
@@ -233,8 +326,36 @@ export function resolveBodyMode(body: string, mode?: string): "html" | "plain" {
  */
 export type InlineImages = ReadonlyMap<string, string>;
 
+/** The strict entry point, for markup that reaches the app's own document. */
 export function processEmailHtml(html: string, showImages: boolean, inlineImages?: InlineImages): string {
   return sanitizeEmailHtml(html, !showImages, inlineImages);
+}
+
+export type FramedEmail = {
+  html: string;
+  /** The message picks colours of its own, so it is shown on white paper. */
+  ownColours: boolean;
+  /** The solid colour of its <body>, to fill the page around it; "" for none. */
+  ground: string;
+  /** Something was left out that "Show images" would load. */
+  blocked: boolean;
+};
+
+/**
+ * The layout-keeping entry point. The result belongs in a document of its own
+ * with FRAME_SANDBOX and frameCsp (EmailBodyFrame.tsx), never in the app's: it
+ * carries the sender's inline styles.
+ */
+export function processFramedEmailHtml(html: string, showImages: boolean, inlineImages?: InlineImages): FramedEmail {
+  const framed: Framed = { ownColours: false, blocked: false, bodyStyle: "", ground: "" };
+  const cleaned = clean(html, !showImages, inlineImages, framed);
+  return {
+    // Around finished, balanced markup, so nothing in it can close the wrapper.
+    html: framed.bodyStyle ? `<div style="${escapeHtmlText(framed.bodyStyle)}">${cleaned}</div>` : cleaned,
+    ownColours: framed.ownColours,
+    ground: framed.ground,
+    blocked: framed.blocked
+  };
 }
 
 /**

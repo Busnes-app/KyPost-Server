@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:tls';
 import { ADMIN, PORT, PROTECTION_IMAP_PORT } from './setup.mjs';
+import { HTML_MAILS, wire as htmlWire } from './fixtures/html-mails.mjs';
 
 const bin = fileURLToPath(new URL('../.browser/server', import.meta.url));
 const dir = await mkdtemp(join(tmpdir(), 'kypost-browser-'));
@@ -49,6 +50,7 @@ if (process.env.KYPOST_BROWSER_IMAP_REPO) {
       addMessage(mailbox, 'INBOX', older(wires.arrival));
       addMessage(mailbox, 'INBOX', older(wires.legacy));
     }
+    for (const mail of HTML_MAILS) addMessage(mailbox, 'INBOX', htmlWire(mail));
     for (const wire of Object.values(wires)) addMessage(mailbox, 'INBOX', wire);
     const imap = createServer(tls, (socket) => {
       socket.on('error', () => {});
