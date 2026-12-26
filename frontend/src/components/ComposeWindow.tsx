@@ -381,7 +381,8 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                 {/* Warm-up allows no files at all, Drive links included (owner, 4 Dec). */}
                 {drive.driveStatus.available && !composeFilesBlocked ? <DriveAttachMenu onPick={(mode) => void drive.attachFromDrive(mode)} disabled={composeSending || composeSavingDraft} /> : null}
                 <button type="button" className="compose-attach" onClick={() => setContactPickerOpen(true)} disabled={composeSending || composeSavingDraft}>Contacts</button>
-                {calendarOrigin ? (
+                {/* The invitation would go out from the account's own address. */}
+                {calendarOrigin && !composeFromMasked && !(composeFromRequired && !composeFrom) ? (
                   <button type="button" className="compose-attach" onClick={() => openNewMeeting(calendarOrigin, {
                     title: composeSubject,
                     attendees: [...composeTo.tokens, ...composeCc.tokens].map((t) => t.email)

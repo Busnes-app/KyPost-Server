@@ -13,7 +13,7 @@ import { OtpCard } from "./read/OtpCard";
 import { InviteCard } from "./read/InviteCard";
 import { inviteAttachment } from "./read/invite";
 import { displayBody } from "./read/body";
-import { firstAddressFromText, listAddressesFromText } from "../lib/addressText";
+import { firstAddressFromText, listAddressesFromText, plusBase } from "../lib/addressText";
 import { openNewMeeting } from "../lib/meetingLink";
 import { ChatButton } from "../components/ChatButton";
 import { isFlaggedPhishing } from "../lib/phishing";
@@ -1774,14 +1774,25 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   async function forwardSelectedEmail() {
     if (!selected || !onOpenDraft) return;
     const from = await replyFrom(selected);
+    const hide = mailboxes.some((m) => m.masked?.length) ? [...mailboxes.flatMap((m) => m.addresses), accountAddress()] : [];
     openDraft({
       from,
       sentTo: "",
       subject: ensureSubjectPrefix(selected.subject, "Fwd:"),
       intent: "forward",
-      body: buildForwardBody(selected, decrypted[decryptedKey(selected.messageId)])
+      body: buildForwardBody(selected, decrypted[decryptedKey(selected.messageId)], hide)
     });
     setSelected(null);
+  }
+
+  // A meeting goes out from the calendar account's address: not offered for mail to a masked one, or
+  // when nobody can tell which address it came to.
+  function mayMeet(item: InboxEmail): boolean {
+    const masked = (ownMailbox?.masked ?? []).map((a) => a.toLowerCase());
+    if (masked.length === 0) return true;
+    if (item.body === undefined) return false; // the receipt comes with it
+    const from = replyFromAddress(item, ownAddresses(), item.deliveredTo, masked);
+    return from !== null && !masked.includes(from) && !masked.includes(plusBase(from));
   }
 
   // Title from the subject; attendees From, To and Cc minus the user's own addresses.
@@ -1792,7 +1803,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     const { to, cc } = buildReplyAllRecipients(selected);
     openNewMeeting(calendarOrigin, {
       title: decrypted[decryptedKey(selected.messageId)]?.subject ?? selected.subject ?? "",
-      attendees: [to, ...listAddressesFromText(cc)].filter((a) => a && !own.has(a.toLowerCase()))
+      attendees: [to, ...listAddressesFromText(cc)].filter((a) => a && !own.has(a.toLowerCase()) && !own.has(plusBase(a).toLowerCase()))
     });
   }
 
@@ -2303,7 +2314,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                 <button type="button" onClick={() => void replyToSelectedEmail()} disabled={actionLoading}>Reply</button>
                 <button type="button" onClick={() => void replyAllToSelectedEmail()} disabled={actionLoading}>Reply All</button>
                 <button type="button" onClick={() => void forwardSelectedEmail()} disabled={actionLoading}>Forward</button>
-                {calendarOrigin ? <button type="button" onClick={replyWithMeeting}>Reply with meeting</button> : null}
+                {calendarOrigin && mayMeet(selected) ? <button type="button" onClick={replyWithMeeting}>Reply with meeting</button> : null}
               </div>
               <button type="button" className="btn-danger email-reader-delete" onClick={() => applyInboxAction("delete", [selected.messageId], { closeModal: true })} disabled={actionLoading}>
                 <TrashIcon />

@@ -135,6 +135,26 @@ describe("quoting a locally decrypted message", () => {
   });
 });
 
+describe("buildForwardBody and the user's own addresses", () => {
+  const hide = ["bob@example.com", "quiet.otter.4821@example.com"];
+  const header = (fields: Partial<InboxEmail>, own?: string[]) => buildForwardBody(email({ body: "x", ...fields }), undefined, own);
+  it("leaves them out of To, tagged or not, and drops the line when nobody is left", () => {
+    const out = header({ sentTo: "Bob <BOB@example.com>, bob+x@example.com, Ann <ann@example.net>" }, hide);
+    expect(out).toContain("<strong>To:</strong> ann@example.net</p>");
+    expect(out.toLowerCase()).not.toContain("bob");
+    expect(header({ sentTo: "quiet.otter.4821@example.com" }, hide)).not.toContain("To:</strong>");
+  });
+  it("leaves out From when the user wrote the message", () => {
+    expect(header({ sender: "Bob <bob@example.com>" }, hide)).not.toContain("From:</strong>");
+  });
+  it("keeps everybody else, and all of it where nothing is masked", () => {
+    expect(header({ sender: "Ann <ann@example.net>", sentTo: "List <l@example.net>" }, hide)).toContain("<strong>To:</strong> List &lt;l@example.net&gt;</p>");
+    const plain = header({ sender: "Bob <bob@example.com>", sentTo: "bob@example.com" });
+    expect(plain).toContain("From:</strong> Bob &lt;bob@example.com&gt;");
+    expect(plain).toContain("To:</strong> bob@example.com");
+  });
+});
+
 describe("replyFromAddress", () => {
   const own = ["bob@example.com", "quiet.otter.4821@example.com"];
   it("answers from the own address the message went to, tag included", () => {

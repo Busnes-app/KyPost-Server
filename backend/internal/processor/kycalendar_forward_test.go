@@ -172,6 +172,38 @@ func TestForwardInvitation(t *testing.T) {
 	}
 }
 
+// What the receipt says came to a masked address stays out of the calendar, tagged or not, and so
+// does mail nobody can check.
+func TestForwardInvitationSkipsMaskedDelivery(t *testing.T) {
+	stubAlignment(t, map[string]string{"From: alice@example.com": "alice@example.com"})
+	p, fake := newForwardPoller(t)
+	path := config.UserSettingsPath(p.configDir, "u1")
+	if err := config.UpdateUserSettings(path, func(s *config.UserSettings) error {
+		s.MaskedAddresses = []config.MaskedAddress{{Address: "quiet.otter.4821@x.test", State: "active"}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	uc := userCtx{id: "u1", kycalSub: "sub-1", kycalIssuer: "iss", mail: inviteMailClient{&noopMailClient{}, map[int][]byte{7: inviteMail("alice@example.com", forwardICS)}}}
+	forward := func(to ...string) int {
+		fake.bodies = nil
+		p.forwardInvitation(t.Context(), uc, imapadapter.Message{ID: "7", HasAttachments: true, DeliveredTo: to})
+		return len(fake.bodies)
+	}
+	if forward("quiet.otter.4821@x.test") != 0 || forward("bob@x.test", "quiet.otter.4821+x@x.test") != 0 {
+		t.Fatal("mail to a masked address handed over")
+	}
+	if forward("bob@x.test") != 1 {
+		t.Fatal("mail to the main address held back")
+	}
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if forward("bob@x.test") != 0 {
+		t.Fatal("handed over with unreadable settings")
+	}
+}
+
 // A multi-tenant account's org_id rides on the forward (KyCalendar tenancy D10); a
 // single-tenant account has none, so its body is unchanged.
 func TestForwardInvitationCarriesTheOrg(t *testing.T) {
