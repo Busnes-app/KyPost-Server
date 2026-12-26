@@ -510,7 +510,8 @@ $fn$;
 --    receiving may present that delivery for as long as any bound mailbox's
 --    obligation is open, and a late retry must be answered as delivered,
 --    never stored. Its change events keep revision, ID and removed but lose
---    the folder name.
+--    the folder name. Sorting decisions that still name who and what (written
+--    while the message was being deleted) are blanked, as its delete does.
 -- At most p_limit of each per call; the usage and mailbox_dirty triggers
 -- fire as for any delete. No row locks: neither state can be left once
 -- reached, and a Sent copy named concurrently fails the delete on its FK
@@ -567,6 +568,9 @@ BEGIN
     UPDATE kypost_mail.receipts SET envelope = '', digest = '', message_id = 0
         WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
     UPDATE kypost_mail.changes SET folder = '' WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
+    UPDATE kypost_user_state.decisions SET sender = '', sent_to = '', subject = '', detail = ''
+        WHERE org_id = v_org AND scope_id = v_mbx AND message_id = ANY (v_ids::TEXT[])
+          AND (sender <> '' OR sent_to <> '' OR subject <> '' OR detail <> '');
     DELETE FROM kypost_mail.messages WHERE org_id = v_org AND mailbox_id = v_mbx AND id = ANY (v_ids);
     RETURN QUERY SELECT pg_catalog.cardinality(v_ids)::BIGINT, pg_catalog.cardinality(v_jobs)::BIGINT;
 END

@@ -265,17 +265,19 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 			// A retired message (sys_retire_mailbox_rows) leaves its receipt
 			// as the bare delivery key (envelope and digest empty, message 0):
 			// a replay of that delivery is answered as delivered, ID 0, and
-			// nothing is stored. Callers ignore Import's ID.
-			err := tx.QueryRow(ctx, `SELECT r.envelope, r.digest, r.message_id, COALESCE(m.copy_id, '') FROM kypost_mail.receipts AS r
+			// nothing is stored. Callers ignore Import's ID. A deleted one kept
+			// its digest but not the envelope (expungeShared).
+			var deleted bool
+			err := tx.QueryRow(ctx, `SELECT r.envelope, r.digest, r.message_id, COALESCE(m.copy_id, ''), COALESCE(m.body_state = 0, FALSE) FROM kypost_mail.receipts AS r
  LEFT JOIN kypost_mail.messages AS m ON m.org_id = r.org_id AND m.mailbox_id = r.mailbox_id AND m.id = r.message_id AND m.mailbox_id = $2
  WHERE r.org_id = $1 AND r.mailbox_id = $2 AND r.gateway = $3 AND r.delivery = $4`,
-				s.org(), s.mbx(), a.gateway, a.delivery).Scan(&oldEnvelope, &oldDigest, &id, &oldCopyID)
+				s.org(), s.mbx(), a.gateway, a.delivery).Scan(&oldEnvelope, &oldDigest, &id, &oldCopyID, &deleted)
 			if err == nil && oldDigest == "" {
 				return nil
 			}
 			if err == nil {
 				legacyMatch := oldCopyID == "" && a.copy.id == "" && a.copy.digest != "" && oldDigest == a.copy.digest
-				if oldEnvelope != a.envelope || oldDigest != a.digest && !legacyMatch || oldCopyID != "" && a.copy.id != "" && oldCopyID != a.copy.id {
+				if !deleted && oldEnvelope != a.envelope || oldDigest != a.digest && !legacyMatch || oldCopyID != "" && a.copy.id != "" && oldCopyID != a.copy.id {
 					return ErrConflict
 				}
 				return nil
@@ -975,12 +977,31 @@ func (s *Store) relocateShared(ctx context.Context, folder string, id int64, tar
 		if target != "" {
 			return s.changeShared(ctx, tx, id, target, false)
 		}
-		return nil
+		return s.forgetDecisionsShared(ctx, tx, id)
 	})
 }
 
+// forgetDecisionsShared blanks who and what the sorting history names of deleted message id,
+// also under the ID it had before its incoming encryption. ID, label, status and time stay.
+// It is its transaction's last step: Rescope gives the mailbox's capability up.
+func (s *Store) forgetDecisionsShared(ctx context.Context, tx pgx.Tx, id int64) error {
+	var ids []string
+	if err := tx.QueryRow(ctx, `SELECT array_agg(x.id::text) FROM (SELECT $3::bigint AS id UNION ALL
+ SELECT source_id FROM kypost_mail.incoming_replacements WHERE org_id = $1 AND mailbox_id = $2 AND replacement_id = $3) AS x`,
+		s.org(), s.mbx(), id).Scan(&ids); err != nil {
+		return err
+	}
+	if err := dbbackend.Rescope(ctx, tx, dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: s.org(), EntityID: s.mbx()}); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `UPDATE kypost_user_state.decisions SET sender = '', sent_to = '', subject = '', detail = ''
+ WHERE org_id = $1 AND scope_id = $2 AND message_id = ANY ($3)`, s.org(), s.mbx(), ids)
+	return err
+}
+
 // sharedExpungeRow tombstones a message row: only its digest stays (an
-// outbox receipt checks its filed Sent copy against it), and expunged_at
+// outbox receipt checks its filed Sent copy against it, a repeated delivery
+// its bytes), and expunged_at
 // starts BodyRetention before sys_retire_mailbox_rows removes the row.
 const sharedExpungeRow = `UPDATE kypost_mail.messages SET body_state = 0, size_bytes = 0, is_pgp = FALSE, sender = '',
  subject = '', sent_to = '', cc = '', bcc = '', at_utc = '', labels = '[]', thread_own = NULL, thread_refs = NULL,
@@ -990,6 +1011,7 @@ const sharedExpungeRow = `UPDATE kypost_mail.messages SET body_state = 0, size_b
 func (s *Store) expungeShared(ctx context.Context, tx pgx.Tx, id int64) error {
 	for _, q := range []string{
 		`DELETE FROM kypost_mail.shared_reads WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3`,
+		`UPDATE kypost_mail.receipts SET envelope = '' WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3`,
 		sharedExpungeRow,
 	} {
 		if _, err := tx.Exec(ctx, q, s.org(), s.mbx(), id); err != nil {

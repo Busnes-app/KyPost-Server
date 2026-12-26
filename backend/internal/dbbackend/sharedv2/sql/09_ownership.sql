@@ -93,9 +93,11 @@ GRANT UPDATE (records, payload_bytes) ON kypost_mail.mailboxes TO kypost_sysfn;
 GRANT INSERT, UPDATE ON kypost_mail.mailbox_dirty TO kypost_sysfn;
 GRANT USAGE ON SEQUENCE kypost_mail.mailbox_dirty_seq TO kypost_sysfn;
 -- sys_retire_mailbox_rows keeps a retired message's receipt as its bare
--- delivery key and its change events without the folder.
+-- delivery key, its change events without the folder and its sorting history
+-- without who and what.
 GRANT UPDATE (envelope, digest, message_id) ON kypost_mail.receipts TO kypost_sysfn;
 GRANT UPDATE (folder) ON kypost_mail.changes TO kypost_sysfn;
+GRANT UPDATE (sender, sent_to, subject, detail) ON kypost_user_state.decisions TO kypost_sysfn;
 -- sys_expire_decisions sweeps the default partition by inserted_at.
 GRANT SELECT, DELETE ON kypost_user_state.decisions_default TO kypost_sysfn;
 -- The bootstrap resolvers (#13, #14) read only the columns that map a key to
