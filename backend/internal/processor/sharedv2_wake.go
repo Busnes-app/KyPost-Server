@@ -316,13 +316,12 @@ func (w *sharedWake) hurry() {
 	clear(w.backoff)
 }
 
-// counts returns the passes since its last call, how many of them ended in an error, and how
-// many owed ones are open.
-func (w *sharedWake) counts() (passes, failed, owed int) {
+// counts returns the passes since its last call and how many of them ended in an error.
+func (w *sharedWake) counts() (passes, failed int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	passes, failed, w.passes, w.failed = w.passes, w.failed, 0, 0
-	return passes, failed, len(w.owed)
+	return passes, failed
 }
 
 // visit passes over it.m and settles it at it.seq when the pass was clean.
