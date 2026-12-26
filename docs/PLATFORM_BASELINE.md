@@ -509,7 +509,7 @@ received message is a one-tap account takeover attempt
 The server scans inbound mail for this and flags it. **A client rendering HTML
 mail must not silently follow or auto-activate `kypost://` links from message
 bodies** — including the uppercased `KYPOST://` form, which some parsers miss
-(`frontend/src/lib/emailHtml.ts:65`).
+(`frontend/src/lib/emailHtml.ts:79`).
 
 ---
 
