@@ -63,6 +63,20 @@ describe("buildReplyAllRecipients", () => {
   });
 });
 
+describe("buildReplyAllRecipients and the user's own addresses", () => {
+  const own = ["bob@example.com", "quiet.otter.4821@example.com"];
+  const all = (fields: Partial<InboxEmail>) => buildReplyAllRecipients(email(fields), own);
+  it("leaves them out, tagged or not", () => {
+    expect(all({ sentTo: "Quiet.Otter.4821+x@example.com, Bob <BOB@example.com>", cc: "bob+shop@example.com, carol@example.com" }))
+      .toEqual({ to: "alice@example.com", cc: "carol@example.com" });
+  });
+  it("answers everybody else of a message the user wrote", () => {
+    expect(all({ sender: "bob@example.com", sentTo: "carol@example.com", cc: "dan@example.com, bob+x@example.com" }))
+      .toEqual({ to: "carol@example.com, dan@example.com", cc: "" });
+    expect(all({ sender: "bob@example.com", sentTo: "bob@example.com" })).toEqual({ to: "bob@example.com", cc: "" });
+  });
+});
+
 describe("ensureSubjectPrefix", () => {
   it("adds the prefix once and does not stack it", () => {
     expect(ensureSubjectPrefix("Hello", "Re:")).toBe("Re: Hello");
@@ -152,8 +166,21 @@ describe("buildForwardBody and the user's own addresses", () => {
   it("leaves out From when the user wrote the message", () => {
     expect(header({ sender: "Bob <bob@example.com>" }, hide)).not.toContain("From:</strong>");
   });
+  it("shows no name of anybody, which may hold one of them", () => {
+    const out = header({ sender: '"Bob bob@example.com" <ann@example.net>', sentTo: '"for bob@example.com" <l@example.net>, carl@example.net (bob@example.com)' }, hide);
+    expect(out).toContain("<strong>From:</strong> ann@example.net</p>");
+    expect(out).toContain("<strong>To:</strong> l@example.net, carl@example.net</p>");
+    expect(out).not.toContain("bob");
+  });
+  it("drops what is no plain address, and the line with it", () => {
+    const out = header({ sender: "Bob bob@example.com ann@example.net", sentTo: "to bob@example.com, ann@example.net" }, []);
+    expect(out).not.toContain("From:</strong>");
+    expect(out).toContain("<strong>To:</strong> ann@example.net</p>");
+    expect(out).not.toContain("bob");
+  });
   it("keeps everybody else, and all of it where nothing is masked", () => {
-    expect(header({ sender: "Ann <ann@example.net>", sentTo: "List <l@example.net>" }, hide)).toContain("<strong>To:</strong> List &lt;l@example.net&gt;</p>");
+    expect(header({ sender: "Ann <ann@example.net>", sentTo: "List <l@example.net>" }, hide)).toContain("<strong>To:</strong> l@example.net</p>");
+    expect(header({ sentTo: "List <l@example.net>" })).toContain("<strong>To:</strong> List &lt;l@example.net&gt;</p>");
     const plain = header({ sender: "Bob <bob@example.com>", sentTo: "bob@example.com" });
     expect(plain).toContain("From:</strong> Bob &lt;bob@example.com&gt;");
     expect(plain).toContain("To:</strong> bob@example.com");
