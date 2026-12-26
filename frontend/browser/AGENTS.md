@@ -45,6 +45,8 @@ Its `prepare()` polls (each up to 180 s) until every fixture message is listed a
 
 To run just the real mail-reader regression and capture both lock states: `KYPOST_BROWSER_IMAP_REPO=~/git/kypost-demo-IMAP npm run test:browser -- message-protection.spec.mjs` (same port lock as above).
 
+`email-html.spec.mjs` needs the same fixture. Its invented HTML mails live in `fixtures/html-mails.mjs` and are served by the same IMAP account; `mailbox.mjs` holds what both mail specs share (account, key, waiting for the list). It listens on port 5393 as the "sender's" picture server and counts every request. `SHOTS_DIR=…` receives one picture per mail and project.
+
 `pgp-wasm.spec.mjs` also opens the shared Go X-Wing v6 enrollment vector, seals/opens through the production WASM bridge and refuses changed binding under the app-shell CSP.
 
 - `pqc-upgrade.spec.mjs` creates a disposable ordinary user through the real admin API, saves loopback mail configuration, generates v4 and completes the recovery-first P4 UI upgrade. It requires v4 retention, both v2 active certificates and browser-only readiness, and captures matching before/after light 1280px views with recovery secrets masked. It also checks the compose warning for a classical-only contact. It never tests production credentials or contacts a production relay.

@@ -862,8 +862,20 @@ body {
   color: var(--ink);
 }
 
-.email-reader-foot p {
-  margin: 0;
+/* Above an HTML body whose images were left out. Outside the frame, so the
+   message cannot draw over it. */
+.email-images-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ky-space-1) var(--ky-space-3);
+  margin-bottom: var(--ky-space-2);
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--ink);
 }
 
 .email-reader-content {
@@ -5510,6 +5522,7 @@ html:root:not([data-theme]):not([data-ky-theme]) {
 @media (max-width: 600px) {
   .suite-action-menu[popover] { inset: auto 16px 16px; margin: 0; width: auto; }
   .email-reader-window { padding: 16px; }
+  .email-images-bar button { min-height: 40px; }
   .inbox-bulk-bar { gap: 4px 8px; padding-block: var(--ky-space-1); }
   .inbox-selected-count { flex-basis: 100%; }
   .inbox-bulk-bar > * { flex-shrink: 0; }

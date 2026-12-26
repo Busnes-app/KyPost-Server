@@ -230,7 +230,8 @@ See [Classification flow](docs/ARCHITECTURE.md#architecture) for details.
 
 KyPost renders email HTML in a sandboxed iframe with DOMPurify sanitization. The sandbox blocks most attacks (no script execution in the frame itself), but:
 
-- **Remote content loads on opt-in.** Images, stylesheets, and other remote resources are not loaded by default. Users can opt in per message.
+- **Remote images load on opt-in.** Nothing remote is loaded by default, and users can opt in per message. The frame carries a Content-Security-Policy of its own: until the opt-in nothing in it can be fetched, and afterwards only images can. Stylesheets, fonts and media never load.
+- **The sender's layout is kept, inside the frame only.** Inline styles pass an allowlist of properties applied to what the browser's CSS parser understood (`frontend/src/lib/emailCss.ts`). Positioning, animation and anything that can load a resource are refused. Quoting and drafts, which land in the app's own page, keep no sender CSS.
 - **Links open in new windows** (via `<base target="_blank">`). The link destination is not constrained by KyPost; it goes wherever the sender directed.
 - **Sender HTML survival.** DOMPurify removes most dangerous elements, but sanitization is a defense layer, not a boundary. Treat all email HTML as potentially hostile, and do not trust email to be what it claims.
 
@@ -478,7 +479,7 @@ KyPost applies multiple defense layers to protect against common web attacks.
 CSP is configured per CAPTCHA provider to block script injection and limit the capabilities an attacker can use if HTML sanitization fails. Directives:
 
 - **script-src:** `'self'` plus provider-specific origins only (e.g., `challenges.cloudflare.com` for Turnstile, `cdn.jsdelivr.net` for Friendly Captcha). **Never `'unsafe-inline'` or `'unsafe-eval'`.**
-- **style-src:** `'self'` and `'unsafe-inline'` (for the Quill editor's inline styles). No third-party origin.
+- **style-src:** `'self'` and `'unsafe-inline'` (for the Quill editor's inline styles, and those a message keeps in its frame). No third-party origin.
 - **font-src:** `'self'` and `data:`. The webfonts are served from this origin out of the app bundle, not from Google Fonts — an install with no CAPTCHA configured, or on the self-hosted `pow` provider, makes no cross-origin request at all.
 - **img-src/media-src:** Allows remote content (shown after user opt-in per message) and data URIs.
 - **object-src:** `'none'` (blocks Flash, PDF plugins, etc.).
@@ -497,7 +498,7 @@ CSP is configured per CAPTCHA provider to block script injection and limit the c
 
 ### Email HTML Sanitization
 
-Email HTML is sanitized with DOMPurify before rendering in a sandboxed iframe. The sandbox blocks script execution in the frame itself, but **DOMPurify is a defense layer, not a boundary.** Treat all email HTML as potentially hostile.
+Email HTML is sanitized with DOMPurify before rendering in a sandboxed iframe. The sandbox blocks script execution in the frame itself, and the frame's own Content-Security-Policy blocks every load until the user asks for images, but **DOMPurify is a defense layer, not a boundary.** Treat all email HTML as potentially hostile.
 
 ### CAPTCHA & Rate Limiting
 

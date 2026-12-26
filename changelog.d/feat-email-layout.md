@@ -1,0 +1,3 @@
+Changed
+
+- **HTML mail keeps its layout.** The web reader and printing now show a message's columns, alignment, sizes, borders and colours instead of one left-aligned text. A message with colours of its own is shown on white paper in every theme; one without keeps yours. Text a sender hides, such as the preview line, stays hidden. Blocked images leave a neutral box of their size, and a bar above the message says "Images are not shown, to prevent tracking." with a "Show images" button. Nothing remote loads before that, which the message's own frame now enforces as well. Quoted replies, forwards and drafts keep no sender styles, as before.

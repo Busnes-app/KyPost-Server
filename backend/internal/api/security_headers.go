@@ -29,7 +29,9 @@ import (
 //     disclosed its IP and User-Agent to Google before login. Do not put them
 //     back — TestCSPNamesNoThirdPartyFontOrigin fails if you do.
 //   - style-src 'unsafe-inline': the Quill compose editor's inline style
-//     attributes. Sanitized email HTML carries none — see emailHtml.ts.
+//     attributes, and the allowlisted ones a message keeps inside its own
+//     sandboxed frame (emailCss.ts). That frame adds a narrower policy of its
+//     own, EmailBodyFrame.tsx frameCsp.
 //   - img-src/media-src https: http: data:: remote email content, shown only
 //     after the user opts in per message
 //   - driveOrigin (connect): the paired KyDrive, which compose uploads to

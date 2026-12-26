@@ -1,7 +1,7 @@
 // Building reply/forward bodies and reply-all recipient lists from a message.
 //
-// Quoting routes through processEmailHtml with images off, the read view's own
-// pipeline (link blocking, img -> "[Image Blocked]", remote-content-blocking
+// Quoting routes through processEmailHtml with images off, the strict
+// entry point (no sender CSS or colours, link blocking, img -> "[Image Blocked]", remote-content-blocking
 // sanitize), so quoting a message whose images the user chose not to unblock
 // does not fire its tracking pixels the moment they press Reply.
 
