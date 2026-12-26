@@ -211,7 +211,7 @@ calendar this way.
 2. **Find** the object (4.2a).
 3. **Check** the sender (4.2b).
 4. **Cut the skeleton** (4.4).
-5. **Seal** the object to the person's calendar key (4.5).
+5. **Seal** the object to the person's calendar key (4.5) and **sign** the sealed part (4.7).
 6. **Store** the sealed part in the same database transaction as the mailbox's copy of the mail. Both
    are there or neither is.
 
@@ -332,7 +332,7 @@ reads the full object.
 | The whole object | Memory of the receiving process | Until the SMTP transaction ends |
 | **Skeleton of an answer.** Not the answer itself, `ATTENDEE`, comment or time of the event | KyPost's database, inside the encrypted row. Then KyCalendar's inbox, readable for its server | In KyPost until handed over: normally seconds, at most 30 days. In KyCalendar until the browser has filed it, at most 90 days |
 | **Skeleton of an invitation or cancellation:** times, repeats, status, addresses of organizer and guests with their answers. **No** title, place, notes, links or names | The same | In KyPost the same. In KyCalendar's inbox at most 90 days; once filed, as long as the event |
-| The sender's address, method, `proof`, times of arrival and expiry | KyPost's database, inside the same encrypted row | As the row |
+| The sender's address, method, `proof`, times of arrival and expiry, and the signature with the main address of the mailbox (4.7) | KyPost's database, inside the same encrypted row | As the row |
 | In the open: a random row ID, organization, account, size, next attempt, expiry, keyed hashes of the sender's address and domain | KyPost's database | As the row |
 | Keyed hash "this person got this invitation" (4.6) | KyPost's database | The newest 2,000 for each person, at most 400 days, 1,000,000 for the server |
 
@@ -343,7 +343,8 @@ aren't in it: they are sealed to the person.
 
 **Logs, metrics, error reports:** a random ID for each part, one code from a fixed list
 (`handed_over`, `no_key`, `not_signed`, `two_parts`, `too_large`, `unreadable`, `not_a_meeting`,
-`stale_key`, `refused`, `queue_full`, `expired`, `busy`) and counts of these codes. Never an address, a
+`stale_key`, `refused`, `queue_full`, `expired`, `busy`, and for a part that goes without a signature
+`unsigned_no_key`, `unsigned_own_domain` or `unsigned_no_domain_list`) and counts of these codes. Never an address, a
 domain, a `UID`, a method, a time of the event, a parser's or DNS server's text, or a hash made from
 them.
 
@@ -367,7 +368,8 @@ included. The row goes with the person or the organization.
 ```json
 {"version":2,"sub":"…","issuer":"…","org_id":"…","from":"alice@example.com",
  "method":"REPLY","proof":"sender","skeleton":"BEGIN:VCALENDAR…",
- "inbox_key_version":4,"inbox_key_hash":"<64 hex>","sealed":"<base64>"}
+ "inbox_key_version":4,"inbox_key_hash":"<64 hex>","sealed":"<base64>",
+ "signed":{"key_version":1,"mailbox":"bob@example.org","arrived_at":1798280105,"signature":"<base64>"}}
 ```
 
 - `info`: `kycalendar/e2ee/v3/kypost-inbound`. `aad`:
@@ -375,6 +377,9 @@ included. The row goes with the person or the organization.
   Plaintext: the object in the plain form.
 - `event_id`: `kypost-inbound-` and 128 random bits, made at arrival and kept for all attempts.
 - `proof` replaces `dkim_aligned`. Unknown fields and other values are refused.
+- `signed` is the signature of 4.7, about 4.6 KB. It is optional: a part without a signature has no such
+  field. One with a part missing, an unknown field inside or a signature of the wrong length is
+  `400 bad_body`.
 - The browser cuts its own skeleton from the opened object and compares. A difference is shown as
   "changed on the way" and never applied.
 
@@ -432,7 +437,51 @@ and never creates it. Without it this section is off.
 **The sending keys stay away from the receiving process.** The file named by
 `KYPOST_CALENDAR_SENDING_KEYS_FILE` is mounted into the main process alone, and the receiving process
 refuses to start when that variable is set. It gets neither the pair secret nor a private calendar
-key.
+key. The keys of 4.7 are the other way round: the receiving process alone has them.
+
+### 4.7 The signature made at arrival
+
+The receiving process signs each sealed part once, right after sealing it, with a key that does nothing
+else: ML-DSA-65 and Ed25519 together (`ky-primitives/hybridsig`), one set for each cell. The browser
+checks it with a public key that is part of its own build (section 8).
+
+- **Label:** `kycalendar/e2ee/v3/kypost-arrival`. **Message:** `bind("1", signing key version, cell, org_id,
+  account, mailbox, from, method, event_id, proof, arrived_at, inbox_key_version, inbox_key_hash,
+  sealed_hash)`. Numbers are decimal digits without leading zeros.
+- `mailbox`: the main address of the mailbox the copy is for, in small letters. `arrived_at`: Unix seconds
+  of the receiving process. `sealed_hash`: SHA-256 of the sealed bytes, 64 small hex letters.
+- The signature lies in the encrypted row beside the sealed part and goes out unchanged with every
+  attempt. The main process never signs.
+
+**The keys** come from the file named by `KYPOST_CALENDAR_ARRIVAL_KEYS_FILE`, mounted into the receiving
+process alone. The main process refuses to start when that variable is set.
+
+```json
+{"format":"kypost-arrival-keys/1","cells":{"us-east-2":[
+ {"version":1,"mldsa_seed":"<base64>","ed25519_seed":"<base64>","not_before":1796083200,"not_after":1827619200}]}}
+```
+
+- A key is valid from `not_before` up to, but not at, `not_after`. If several are, the one with the lowest
+  version signs.
+- A key that has ended never signs. The process forgets it within a minute of its end and warns once a
+  day while the file still holds it, and also once a day while no key is valid. The file is read at the
+  start.
+
+**A part goes without a signature**, and the mail and the part arrive as always, for one of these reasons.
+Each has its own code in the line `calendar part`, with the part's ID, beside the code of what became of
+the part:
+
+| Code | When |
+|---|---|
+| `unsigned_no_key` | No key is valid for the cell at that second, also because there is no file or it can't be used. This is the one to alert on |
+| `unsigned_own_domain` | The From address is in a domain that this KyPost serves or served before |
+| `unsigned_no_domain_list` | The list of those domains can't be read, or there is none |
+
+**The list of domains** is the set KyPost keeps for receiving. Every domain with an address here is in it,
+those of customers and of masked addresses included, and one that is taken out of service stays in it as
+retired.
+
+**Order:** KyCalendar must know the field `signed` before KyPost gets a key file.
 
 ## 6. `POST /api/calendar/recipients` (KyCalendar → KyPost)
 
@@ -487,6 +536,11 @@ Event type `kycalendar.itip.states`, a fresh event ID each time.
 
 ## 8. What KyCalendar does with an arrived part
 
+**`proof` counts only together with a valid signature (4.7).** The browser checks that a key of this cell
+with this version is in its build, that the arrival lies in the key's time and the key ended less than
+120 days ago, and that `mailbox` is the account's own address. If anything is missing or wrong, the part
+is treated as if its `proof` were `provider`.
+
 **An answer.** The browser opens it and compares the skeleton. Then the first line that fits:
 
 | | |
@@ -496,11 +550,12 @@ Event type `kycalendar.itip.states`, a fresh event ID each time.
 | `RECURRENCE-ID` in it (until single dates are built) | "Answered for one date. Open the mail." |
 | `proof` is `sender`, version known, time, repeats and place unchanged since | Counts: "answered by e-mail" |
 | `proof` is `sender`, and no `SEQUENCE`, or 0 while the guest has a higher version (some programs do this) | Counts only if time, repeats and place never changed since this guest's first invitation |
+| It names a start (`DTSTART`) that isn't the start of the event, or of the date it is for. The instant is compared, for an all-day event the date | Offered: "answered about another time" |
 | Everything else, and always with `sender_partly` or `provider` | Offered with "Accept as current answer", beside the sender's address as it arrived and "Nobody has proven who sent this answer." |
 
 - **Order:** by `SEQUENCE`, then `DTSTAMP`. A `DTSTAMP` later than the arrival counts as the arrival,
-  so a wrong clock can't block later answers. The arrival is the moment KyCalendar's server took
-  the delivery.
+  so a wrong clock can't block later answers. The arrival is the signed `arrived_at`;
+  without a valid signature it is the moment KyCalendar's server took the delivery.
 - **What the organizer set isn't overwritten by an older mail.** "Set by you" and "Accept as current
   answer" are filed with the newest version and the present time. An answer written before that goes to
   the history. A newer one counts again, and the page says what it replaced.
@@ -509,7 +564,7 @@ Event type `kycalendar.itip.states`, a fresh event ID each time.
 **An invitation** is shown as "not confirmed", blocks no time, and never replaces an event from a
 signed invitation without a question.
 
-**A change or a cancellation** touches an event that is already there only if all of this holds:
+**A change or a cancellation** counts for an event that is already there only if all of this holds:
 
 1. `proof` is `sender`. With `sender_partly` the signature doesn't say how the mail is divided into
    parts, so text that the organizer only passed on could pass for their own.
@@ -520,10 +575,13 @@ signed invitation without a question.
    then `DTSTAMP`, capped at the arrival as above. An old cancellation that arrives again never ends a
    meeting that was set up anew since.
 
+- **A change** that meets all four is offered, not applied: the person takes it over with a click.
+- **A cancellation** that meets all four marks the event, or only its date, without a question. The page
+  says "cancelled by e-mail" and by whom. Nothing is deleted, and one click undoes it.
+
 An older one is shown as history, any other as "not confirmed" beside the event, which stays as it is.
-If only 1 is missing, the page offers to apply it, beside "Nobody has proven who wrote this." A
-cancellation marks the event and never deletes it. If the calendar never had the event, a cancellation
-is still shown, with its time and without a title.
+If only 1 is missing, the page offers to apply it, beside "Nobody has proven who wrote this." If
+the calendar never had the event, a cancellation is still shown, with its time and without a title.
 
 **Inbox entries that came by mail end after 90 days**, filed or not.
 
@@ -546,6 +604,7 @@ keys in it are test keys.
 | `arrived_mails` | Two whole mails as Outlook and Gmail build them: the calendar part is that of the skeleton named in `calendar_of`; `signatures` in their order, for a test that signs with keys of its own |
 | `invitations` | Which arrived ones are recorded (4.6) |
 | `arrived_answers` | What becomes of an arrived answer (8). `event` is the stored one; `unchanged`: the version is known, and time, repeats and place are the same since |
+| `arrivals` | Test keys, which key signs at a given second, the exact signed message, what a browser makes of an arrival, and malformed forms of `signed` (4.5, 4.7) |
 | `cancellations` | Which arrived ones mark the event (8). `held` is the newest message that counted |
 
 In `mails`, `changes` are applied to the named object one after the other, each `find` standing

@@ -127,13 +127,16 @@ func (f *partsFixture) accept(t *testing.T, part *ingress.CalendarPart) {
 }
 
 // arrive stores a sealed part, as the receiving process does, and returns its ID.
-func (f *partsFixture) arrive(t *testing.T) string {
+func (f *partsFixture) arrive(t *testing.T) string { t.Helper(); return f.arriveSigned(t, nil) }
+
+func (f *partsFixture) arriveSigned(t *testing.T, signed *kycalendar.ArrivalSignature) string {
 	t.Helper()
 	id := kycalendar.NewArrivalID()
 	a, err := kycalendar.SealArrival(f.key(), id, kycalendar.Arrival{From: "alice@example.com", Method: "REQUEST", Proof: "sender", Skeleton: "BEGIN:VCALENDAR\r\n"}, []byte(deferICS))
 	if err != nil {
 		t.Fatal(err)
 	}
+	a.Signed = signed
 	row, _ := json.Marshal(a)
 	sealed := append(append([]byte(partsIssuer+"sub-1"+partsOrg), kycalendar.ArrivalAAD(partsOrg, f.user.ID, id)...), row...)
 	f.accept(t, &ingress.CalendarPart{ID: id, Sender: "s", Domain: "d", Sealed: sealed})
@@ -186,6 +189,33 @@ func TestCalendarPartIsHandedOver(t *testing.T) {
 	f.p.HandOverCalendarParts(t.Context())
 	if len(f.fake.bodies) != 1 {
 		t.Fatal("handed over twice")
+	}
+}
+
+// The signature made at arrival goes out as it is, with every attempt.
+func TestCalendarPartKeepsItsSignature(t *testing.T) {
+	f := newPartsFixture(t)
+	f.arriveSigned(t, &kycalendar.ArrivalSignature{KeyVersion: 7, Mailbox: "bob@x.test", ArrivedAt: 1798280105, Signature: []byte("signature")})
+	f.fake.status = http.StatusServiceUnavailable
+	f.p.HandOverCalendarParts(t.Context())
+	part, err := f.store.ClaimCalendarPart(t.Context(), time.Now().Add(2*time.Hour))
+	if err != nil || part == nil {
+		t.Fatal(part, err)
+	}
+	f.fake.status = http.StatusOK
+	if reached, err := f.p.handOverCalendarPart(t.Context(), *part); err != nil || !reached {
+		t.Fatal(reached, err)
+	}
+	if len(f.fake.bodies) != 2 {
+		t.Fatalf("posted %d", len(f.fake.bodies))
+	}
+	first, _ := json.Marshal(f.fake.bodies[0])
+	second, _ := json.Marshal(f.fake.bodies[1])
+	if !bytes.Equal(first, second) || len(f.fake.bodies[0]) != 12 {
+		t.Fatalf("%s\n%s", first, second)
+	}
+	if signed, _ := json.Marshal(f.fake.bodies[0]["signed"]); string(signed) != `{"arrived_at":1798280105,"key_version":7,"mailbox":"bob@x.test","signature":"c2lnbmF0dXJl"}` {
+		t.Fatalf("%s", signed)
 	}
 }
 

@@ -234,6 +234,8 @@ type receivingRuntime struct {
 	// with it calendarTXT, which looks up a DNS record.
 	calendarTags *kycalendar.Tags
 	calendarTXT  func(context.Context) func(string) ([]string, error)
+	// arrivalKeys sign those parts; nil signs none. Connections share it.
+	arrivalKeys *kycalendar.ArrivalKeys
 }
 
 // placeBodies puts the multi runtime's large message bodies in object storage (MH11).
