@@ -4,7 +4,7 @@
 //
 // The server keeps the list of keys in use. It only grows, and this browser keeps what it has
 // read: an answer that is empty, shorter or missing never makes old mail unreadable.
-import { getJSONWithin, HttpError } from "../api/client";
+import { getJSONWithin, HttpError, isSessionChanged, refusedStatus } from "../api/client";
 import { openEnvelope, sealEnvelope, type CachedKek } from "../ky-ui/keyring.js";
 import { hostedSession } from "./contactBook";
 import { keySession, onVaultChange } from "./keyVault";
@@ -38,6 +38,20 @@ export class MoreAddressKeysError extends NoMessageKeyError {
   constructor(readonly next: number) {
     super("The most likely keys did not fit this message. There are more to try.");
     this.name = "MoreAddressKeysError";
+  }
+}
+
+/** Without the server's list nobody knows whether a message can be opened. It says nothing about the message. */
+export class AddressListError extends Error {
+  /** reason: why there is no list, where the request said so. */
+  constructor(readonly reason?: unknown) {
+    super("The list of your private addresses could not be loaded, so this message may need a key that is not known here. Check your connection, then open it again.");
+    this.name = "AddressListError";
+  }
+
+  /** Access ended, or another account holds this browser's sign-in. Not: the server can't be reached. */
+  get refused(): boolean {
+    return refusedStatus(this.reason) !== undefined || isSessionChanged(this.reason);
   }
 }
 
@@ -134,21 +148,21 @@ async function keep(stillOpen: () => void): Promise<void> {
   } catch { /* no storage, or signed out meanwhile: the list is read from the server again */ }
 }
 
-/** Asks the server for the list. False: it did not answer. */
-async function refresh(stillOpen: () => void): Promise<boolean> {
-  if (loadedAt && Date.now() - loadedAt < FRESH_MS) return true;
+/** Asks the server for the list. The error, not thrown: it did not answer with one. */
+async function refresh(stillOpen: () => void): Promise<AddressListError | undefined> {
+  if (loadedAt && Date.now() - loadedAt < FRESH_MS) return undefined;
   let list: unknown;
   try {
     list = (await getJSONWithin<{ records?: unknown } | null>("/api/addresses/keys", MAX_ANSWER_BYTES))?.records;
-    if (!Array.isArray(list) || list.length > MAX_ANSWER) return false;
+    if (!Array.isArray(list) || list.length > MAX_ANSWER) return new AddressListError();
   } catch (e) {
     // A server without this route has no such keys.
-    if (!(e instanceof HttpError && e.status === 404)) return false;
+    if (!(e instanceof HttpError && e.status === 404)) return new AddressListError(e);
   }
   stillOpen();
   loadedAt = Date.now();
   if (merge(list)) await keep(stillOpen);
-  return true;
+  return undefined;
 }
 
 /** Answers whether the message names a key: by its whole fingerprint, or by the key ID taken from it. Reads the recipients once. */
@@ -248,7 +262,9 @@ export async function openWithAddressKeys<T>(ring: ParsedKeyring, armoredMessage
   // may have a better one.
   let opened = await tryNamed();
   if (opened) return opened.value;
-  const answered = await refresh(stillOpen);
+  const failure = await refresh(stillOpen);
+  // Known keys open mail without the server, but not after it said that access has ended.
+  if (failure?.refused) throw failure;
   opened = await tryNamed();
   if (opened) return opened.value;
   const from = search?.from ?? 0;
@@ -263,7 +279,7 @@ export async function openWithAddressKeys<T>(ring: ParsedKeyring, armoredMessage
     if (hidden) return hidden.value;
     if (order.length > from + HIDDEN_LIMIT) throw new MoreAddressKeysError(from + HIDDEN_LIMIT);
   }
-  if (!answered) throw new Error("The list of your private addresses could not be loaded, so this message may need a key that is not known here. Check your connection, then open it again.");
+  if (failure) throw failure;
   if (problem) throw problem;
   if ([...records, ...unkept].some((r) => "newer" in r && (written.has(r.address) || isNamed(4, r.subkeys[4]) || isNamed(6, r.subkeys[6]) || (search && versions.length > 0)))) {
     throw new Error("This message may need a key from a newer version of this app. Update the app, then open it again.");

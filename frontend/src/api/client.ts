@@ -153,6 +153,17 @@ export function isSessionChanged(e: unknown): boolean {
   return e instanceof HttpError && e.status === 409 && typeof e.body === "object" && e.body !== null && (e.body as { sessionChanged?: unknown }).sessionChanged === true;
 }
 
+/** Whether a request was refused because the session (401) or the right to what it asks for (403) ended. */
+export function refusedStatus(e: unknown): 401 | 403 | undefined {
+  if (e instanceof SessionExpiredError) return 401;
+  return e instanceof HttpError && (e.status === 401 || e.status === 403) ? e.status : undefined;
+}
+
+/** Whether the answer says that access ended. A 403 alone can have other reasons, such as a wrong password. */
+export function isAccessOver(e: unknown): boolean {
+  return e instanceof SessionExpiredError || e instanceof HttpError && (e.body as { code?: unknown } | null)?.code === "org_not_active";
+}
+
 // A moved tab requests nothing but /api/auth/me: no write, poll or read of the
 // other account's mail leaves it, and every caller gets the server's refusal.
 function refuseMovedRequest(path: string) {
@@ -352,6 +363,20 @@ export async function postBlob(path: string, body: unknown, headers: Record<stri
 /** A GET answer's bytes, held in memory. headers may pin the mailbox (mailboxHeaders). */
 export async function getBytes(path: string, headers?: Record<string, string>): Promise<Uint8Array> {
   return new Uint8Array(await (await requestResponse(path, headers && { headers })).arrayBuffer());
+}
+
+/**
+ * A GET whose answer the caller reads itself, refusals and a 401 included: a long export keeps
+ * what it has when its session ends, where every other request reloads the page.
+ */
+export async function getStream(path: string, signal?: AbortSignal): Promise<Response> {
+  refuseMovedRequest(path);
+  const response = await fetch(path, { credentials: "include", signal, headers: sessionUser ? { "X-KyPost-User": sessionUser } : {} });
+  if (response.status === 409 && await response.clone().json().then((b: { sessionChanged?: unknown }) => b.sessionChanged === true, () => false)) {
+    markSessionMoved();
+    throw new HttpError(`request failed: 409 - ${sessionMovedText}`, 409, { error: sessionMovedText, sessionChanged: true });
+  }
+  return response;
 }
 
 // downloadFile saves a GET answer as a file. An <a href> download cannot carry

@@ -51,7 +51,7 @@ func TestAddressKeysOpenTheirMail(t *testing.T) {
 		if k := keys[0]; k.Fingerprint != "" && k.Fingerprint != subkey || k.KeyID != "" && !strings.HasPrefix(subkey, k.KeyID) && !strings.HasSuffix(subkey, k.KeyID) || k.KeyID == k.Fingerprint {
 			t.Fatalf("v%d: message names %+v, subkey %s", version, k, subkey)
 		}
-		if got, _, err := decrypt([]byte(msg), [][]byte{[]byte(priv)}, nil, 1<<20); err != nil || string(got) != "hello" {
+		if got, _, err := decrypt([]byte(msg), [][]byte{[]byte(priv)}, nil, 1<<20, false); err != nil || string(got) != "hello" {
 			t.Fatalf("v%d: %q %v", version, got, err)
 		}
 	}

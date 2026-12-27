@@ -154,6 +154,23 @@ it("gives the same person their text back, and asks for the unlock again", async
   expect(session.needsUnlock()).toBe(false);
 }, 20000);
 
+it("locks the key when another tab signs out, on every page", async () => {
+  const { session } = await start(); // not the export page: the key outlives it
+  await act(() => session.unlockPGPSession("user-a-password"));
+  const { keySession } = await import("./lib/keyVault");
+  const heard = vi.spyOn(Storage.prototype, "setItem");
+  (await import("./lib/exportProgress")).forgetProgress();
+  const [key, newValue] = heard.mock.lastCall!;
+  heard.mockRestore();
+  const tell = (k: string) => act(() => void window.dispatchEvent(new StorageEvent("storage", { key: k, newValue }))); // as the browser tells the other tabs
+  tell("kypost-theme");
+  expect(session.needsUnlock()).toBe(false);
+  const stillOpen = keySession();
+  tell(key);
+  expect(session.needsUnlock()).toBe(true);
+  expect(stillOpen).toThrow();
+}, 20000);
+
 it("keeps the key through an outage, which says nothing about the session", async () => {
   const { session } = await start();
   await act(() => session.unlockPGPSession("user-a-password"));

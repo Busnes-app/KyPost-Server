@@ -10,7 +10,7 @@ import {
   type SignatureSettings
 } from "../../api/signatures";
 import { useMailboxes } from "../../app/mailboxes";
-import { ACCOUNT_NAME, APP_NAME } from "../../brand";
+import { ACCOUNT_NAME, APP_NAME, MASKED } from "../../brand";
 import { useAuth } from "../../auth";
 
 // getRandomValues rather than randomUUID: the latter exists only in secure
@@ -191,7 +191,7 @@ export function Signatures() {
       {addresses.length > 0 ? (
         <>
           <h4>By address</h4>
-          <p className="config-muted">Mail sent from one of these addresses can use its own signature instead of the default.{masked.size > 0 ? " A masked address never uses the default." : ""}</p>
+          <p className="config-muted">Mail sent from one of these addresses can use its own signature instead of the default.{masked.size > 0 ? ` A ${MASKED.one} never uses the default.` : ""}</p>
           <div className="config-grid config-grid-two">
             {addresses.map((address) => {
               const value = Object.prototype.hasOwnProperty.call(settings.byAddress, address) ? settings.byAddress[address] : FOLLOW_DEFAULT;

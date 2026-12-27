@@ -1,5 +1,6 @@
 import { dropAddressKeys } from "./addressKeys";
-import { setContactSession } from "./contactBook";
+import { hostedSession, setContactSession } from "./contactBook";
+import { forgetProgress } from "./exportProgress";
 // Hosted mail key (App Keyring Integration design, row 7). KyIdentity hands this browser a
 // 32-byte subkey in the URL fragment; it becomes the cache key (non-extractable) that wraps the
 // OpenPGP keyring as `keyring/1` envelopes. No passphrase, no recovery file, no import.
@@ -29,7 +30,8 @@ import {
 import { requirePGPRevision, upgradePGPToPQC, type PGPBootstrap } from "../api/pgp";
 import { withSSOStepUp } from "../api/stepup";
 import { HttpError, postJSON } from "../api/client";
-import { addAddressSecret, addPQCertificate } from "./pgpKeyring";
+import { lock } from "./keyVault";
+import { addAddressSecret, addPQCertificate, parseKeyring, type ParsedKeyring } from "./pgpKeyring";
 import { generateIdentity } from "./pgpClient";
 import { engineModule, PgpEngineLoadError } from "./pgpEngine";
 import { acceptCommittedPGPKey, loadPGPSession } from "./pgpSession";
@@ -220,6 +222,9 @@ let exportKeyDrops = 0;
 export function dropExportKey(): void {
   exportKeyDrops++;
   exportKey = null;
+  // Nothing is unlocked on that page, but the keys of private addresses were calculated in it,
+  // and maybe one still is: this ends that and forgets them.
+  if (hostedSession()?.keys) lock();
 }
 
 /** Whether this page has the account's present key, so that another sign-in would bring no other. */
@@ -256,6 +261,21 @@ export function signInFailure(e: unknown): string {
   if (e instanceof PgpEngineLoadError) return e.message;
   if (e instanceof DOMException || e instanceof KeyringError && e.code === "storage_unavailable") return "Could not start unlocking. Allow site storage for this page, then try again.";
   return "Could not start unlocking. Check your connection, then try again.";
+}
+
+/** The ring an export-only session opens mail with, from the sealed copy the export gave it. Null: no key here opens it. */
+export async function openExportRing(scope: KeyringScope, wrapped: string): Promise<ParsedKeyring | null> {
+  for (const record of await exportKeys(scope)) {
+    let ring: string;
+    try {
+      ring = await openWrapped(scope, record, wrapped);
+    } catch (e) {
+      if (e instanceof KeyringError) continue;
+      throw e;
+    }
+    return parseKeyring(ring);
+  }
+  return null;
 }
 
 async function restartOnce(scope: KeyringScope, message: string): Promise<void> {
@@ -376,9 +396,9 @@ export async function forgetHostedKeyring(): Promise<void> {
 }
 
 async function dropHostedKeyring(): Promise<void> {
+  dropExportKey();
   setContactSession();
   dropAddressKeys();
-  dropExportKey();
   fragment = null;
   sessionStorage.removeItem(PENDING);
   sessionStorage.removeItem(RESTARTED);
@@ -392,7 +412,7 @@ const SIGN_OUT_WIPE = "kypost.signout-wipe";
 export const SIGN_OUT_WIPE_LIMIT_MS = 3000;
 
 /**
- * A confirmed sign-out's wipe of the cached hosted key and every sign-in
+ * A confirmed sign-out's wipe of a mail export's mark, the cached hosted key and every sign-in
  * seed (whichever tab's), waited for before the page navigates away, which
  * could cut it off, but at most SIGN_OUT_WIPE_LIMIT_MS: a stuck IndexedDB
  * must not hold the page. One that fails or is still running stays marked in
@@ -400,6 +420,7 @@ export const SIGN_OUT_WIPE_LIMIT_MS = 3000;
  * (finishSignOutWipe).
  */
 export async function wipeForSignOut(): Promise<void> {
+  forgetProgress();
   const at = String(Date.now());
   try {
     sessionStorage.setItem(SIGN_OUT_WIPE, at);

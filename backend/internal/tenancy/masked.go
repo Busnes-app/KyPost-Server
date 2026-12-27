@@ -23,7 +23,7 @@ func (q Quotas) MaskedOrgPerDay() int64 {
 }
 
 // ErrMaskedOrgQuota refuses a masked address past its org's creations a day.
-var ErrMaskedOrgQuota = errors.New("your organisation has made as many masked addresses today as its plan allows")
+var ErrMaskedOrgQuota = errors.New("your organisation has made as many of these addresses today as its plan allows")
 
 // AdmitMaskedCreation records one masked-address creation for org unless org isn't served now
 // (ServeErr), member refuses the org's quotas as they are now, or the org already made its
