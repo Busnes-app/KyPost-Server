@@ -34,7 +34,7 @@ func ownDomains(t *testing.T, fx *orgFixture) {
 			State: tenancy.DomainVerified, Revision: 1, ProofName: "_kcdx." + o.domain, Proof: "kcdx-v1=token"})
 		setHolder(t, srv, o.org, o.holder)
 	}
-	if err := tenancy.ApplyMailDomains(t.Context(), srv.tenancy, []string{testCell}, listed, time.Now()); err != nil {
+	if err := tenancy.ApplyMailDomains(t.Context(), srv.tenancy, sso.HoldDomains(srv.configDir), []string{testCell}, listed, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	srv.ssoLifecycle.Custom = processor.LedgerDomains(srv.tenancy, srv.ssoStore)
@@ -50,7 +50,7 @@ func setHolder(t *testing.T, srv *Server, org, subject string) {
 	if err := srv.tenancy.QueryRow(`SELECT revision FROM orgs WHERE id = $1`, org).Scan(&revision); err != nil {
 		t.Fatal(err)
 	}
-	if err := tenancy.SetHolder(t.Context(), srv.tenancy, org, subject, revision); err != nil {
+	if err := tenancy.SetHolder(t.Context(), srv.tenancy, sso.HoldDomains(srv.configDir), org, subject, revision); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -524,20 +524,27 @@ domain belongs to; the platform's own domain set above never holds one.
   So the ledger, the ingress routes and the frozen bindings hold
   `<address>.<scope>.invalid`, where the scope is the ID of the domain's binding in KyIdentity.
   People, mail headers, receipts and API answers only see the address, and mail sent to such a key
-  is refused.
+  is refused. Mail for `postmaster@` and `abuse@` that goes to the account holder is bound to
+  `<the holder's own address>.<scope>.holder.invalid`: it stays theirs only while the domain is
+  their organization's and nobody else is its account holder. The ledger holds no such key.
 - **When the domain goes.** Its addresses become disabled within a minute and delivered mail stays.
   While the proof is only gone for a while (`lapsed`) they stay active, and
   [receiving](RECEIVING_SETUP.md#customers-own-domains) ends after 7 days. If the same organization
   proves the domain again within 90 days, and nobody else had it in between, the addresses work
   again. Otherwise the domain starts with none. Who holds the domain is checked again when a message
   ends and when it is imported, so mail for the former organization never reaches the new one, nor
-  the other way round.
+  the other way round. A domain or an account holder changes only under the native-domains fence,
+  which receiving shares until the message is written, and changes to addresses hold too.
+- **When the setting is turned off,** mail already accepted for these domains waits until it is on
+  again.
 - **Forwarding** to an address on a customer's domain is refused, whether or not it exists.
 - **After a restore** the domains wait until KyIdentity lists them again. Their scopes come back
   with the backup, so the addresses do too. No domain sends until staff release it, because a hold
   set after the backup is not in it.
-- **Erasing a member** leaves a tombstone for each of their addresses here, also for one that a
-  colleague has now. The colleague keeps it, and another colleague can still get one that is free.
+- **Erasing a member** leaves a tombstone for each address they have here, released ones included.
+  One that a colleague has now stays the colleague's, without a tombstone, and another colleague can
+  still get one that is free. The record of an ended delivery holds a hash in place of such an
+  address, so it names nobody and still recognizes the same delivery when it comes again.
 - **Erasing an organization** erases them all.
 
 ## Plus addressing and masked addresses

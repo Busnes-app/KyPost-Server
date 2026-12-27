@@ -46,7 +46,7 @@ func customDomainsAt(t *testing.T, r *receivingRuntime, now *time.Time, feed fun
 		if err != nil {
 			return err
 		}
-		return tenancy.ApplyMailDomains(ctx, r.tenancy, []string{"test-1"}, listed, at)
+		return tenancy.ApplyMailDomains(ctx, r.tenancy, sso.HoldDomains(r.configDir), []string{"test-1"}, listed, at)
 	}}
 	return &refreshes
 }
@@ -70,7 +70,7 @@ func TestHostedBindCustomDomainStates(t *testing.T) {
 	}
 	down := errors.New("away")
 	refreshes := customDomainsAt(t, r, &now, func() ([]tenancy.MailDomain, error) { return listed, down })
-	if err := tenancy.ApplyMailDomains(t.Context(), r.tenancy, []string{"test-1"}, listed, now); err != nil {
+	if err := tenancy.ApplyMailDomains(t.Context(), r.tenancy, sso.HoldDomains(r.configDir), []string{"test-1"}, listed, now); err != nil {
 		t.Fatal(err)
 	}
 	answers := func(when string, want map[string]int) {
