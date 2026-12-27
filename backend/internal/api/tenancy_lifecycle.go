@@ -271,7 +271,7 @@ func (s *Server) applyListedOrgs(ctx context.Context, orgs []tenancy.ListedOrg, 
 			if err := s.applyOrg(ctx, o.Org, now, o.ExternalSend); err != nil {
 				return err
 			}
-			return tenancy.SetHolder(ctx, s.tenancy, o.ID, o.AccountHolder, o.Revision)
+			return tenancy.SetHolder(ctx, s.tenancy, sso.HoldDomains(s.configDir), o.ID, o.AccountHolder, o.Revision)
 		}
 		var err error
 		if s.orgBlockRoutesEnabled() {

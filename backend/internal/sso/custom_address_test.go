@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 )
@@ -124,8 +125,8 @@ func TestCustomAddressResolves(t *testing.T) {
 			t.Errorf("%s: %s, want %s", address, got, want)
 		}
 	}
-	if x, _, _ := f.life.NativeAddressFor("abuse@acme.example"); x.Address != "two@example.test" || x.Scope() != "" {
-		t.Errorf("abuse@ is %+v, not the holder's own address", x)
+	if x, _, _ := f.life.NativeAddressFor("abuse@acme.example"); x.Address != "two@example.test" || x.Key() != "two@example.test."+scopeA+".holder.invalid" {
+		t.Errorf("abuse@ is %+v, not the holder's own address for that domain", x)
 	}
 	// An address of that name wins over the holder.
 	f.add(t, "one", "abuse@acme.example")
@@ -289,7 +290,76 @@ func TestCustomKeyStands(t *testing.T) {
 		t.Error("the domains could not be read and nobody was told")
 	}
 	f.life.Custom = nil
-	stands("a store without customers' domains", key, true)
+	if ok, err := f.life.CustomKeyStands(t.Context(), key, nativeIssuer, "one"); ok || !errors.Is(err, ErrCustomDomainsOff) {
+		t.Errorf("a store without customers' domains: %t %v", ok, err)
+	}
+	stands("the platform's in such a store", "one@example.test", true)
+}
+
+// Mail for postmaster@ and abuse@ is the account holder's only for as long as the same domain is
+// their organisation's and they are its holder.
+func TestHolderKeyStands(t *testing.T) {
+	f, d := customFixture(t)
+	x, _, err := f.life.NativeAddressFor("postmaster@acme.example")
+	if err != nil || HolderScope(x.Key()) != scopeA {
+		t.Fatalf("%+v %v", x, err)
+	}
+	key := x.Key()
+	stands := func(what string, want bool) {
+		t.Helper()
+		if got, err := f.life.CustomKeyStands(t.Context(), key, nativeIssuer, "two"); err != nil || got != want {
+			t.Errorf("%s: %t %v", what, got, err)
+		}
+	}
+	stands("bound", true)
+	// The key finds the holder's own row, and what comes of it keeps the key.
+	if y, err := f.life.NativeAddress(key); err != nil || y != x || y.Mailbox != f.ids["two"] {
+		t.Errorf("%+v %v", y, err)
+	}
+	if a, found, err := f.life.NativeAssignmentForAddress(nativeIssuer, key); err != nil || !found || a.Owner.Mailbox != f.ids["two"] {
+		t.Errorf("assignment %+v %t %v", a, found, err)
+	}
+	if held, err := f.life.NativeAddressMailboxes(key); err != nil || !slices.Equal(held, []string{f.ids["two"]}) {
+		t.Errorf("held by %v %v", held, err)
+	}
+	d.bind("acme.example", scopeA, orgA, "")
+	stands("the holder is not known now", true)
+	d.bind("acme.example", scopeA, orgA, "one")
+	stands("a colleague is the holder", false)
+	d.bind("acme.example", scopeB, orgB, "rival")
+	stands("another organisation's", false)
+	d.bind("acme.example", scopeB, orgA, "two")
+	stands("bound afresh", false)
+	d.bind("acme.example", scopeA, orgA, "two")
+	d.orgs["two"] = orgB
+	stands("the holder moved", false)
+	d.orgs["two"] = orgA
+	delete(d.live, "acme.example")
+	stands("nobody's", false)
+	d.err = errors.New("down")
+	if _, err := f.life.CustomKeyStands(t.Context(), key, nativeIssuer, "two"); err == nil {
+		t.Error("the domains could not be read and nobody was told")
+	}
+	f.life.Custom = nil
+	if ok, err := f.life.CustomKeyStands(t.Context(), key, nativeIssuer, "two"); ok || !errors.Is(err, ErrCustomDomainsOff) {
+		t.Errorf("a store without customers' domains: %t %v", ok, err)
+	}
+}
+
+// Nobody changes an address while a domain or its account holder passes on.
+func TestHoldDomainsStopsAddressChanges(t *testing.T) {
+	f, _ := customFixture(t)
+	held, release, err := HoldDomains(f.config)(t.Context())
+	if err != nil || held.Err() != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(f.holder(t.Context(), "info@acme.example"), 300*time.Millisecond)
+	defer cancel()
+	if _, err := f.life.AddNativeAlias(ctx, f.root, f.ids["one"], "info@acme.example"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("changed meanwhile: %v", err)
+	}
+	release()
+	f.add(t, "one", "info@acme.example")
 }
 
 // The coordinator's rule: an address on a customer's domain is never a mailbox's own one.
@@ -396,9 +466,8 @@ func TestCustomAddressFollowsItsDomain(t *testing.T) {
 func TestCustomAddressPurge(t *testing.T) {
 	f, _ := customFixture(t)
 	key := f.add(t, "one", "info@acme.example").Key()
-	// Addresses the member once had: old deliveries name the first one, and it is a colleague's
-	// now. The platform's own keeps its rule: it stays without a tombstone.
-	passed := f.add(t, "one", "sales@acme.example").Key()
+	// Addresses the member once had are a colleague's now and get no tombstone.
+	f.add(t, "one", "sales@acme.example")
 	f.add(t, "one", "alias@example.test")
 	for _, address := range []string{"sales@acme.example", "alias@example.test"} {
 		ctx := f.holder(t.Context(), address)
@@ -418,7 +487,7 @@ func TestCustomAddressPurge(t *testing.T) {
 		t.Fatal(err)
 	}
 	slices.Sort(tombs)
-	if !slices.Equal(tombs, []string{key, "one@example.test", passed}) {
+	if !slices.Equal(tombs, []string{key, "one@example.test"}) {
 		t.Error("tombstones", tombs)
 	}
 	if x := f.address(t, key); x.Address != "" {
@@ -472,6 +541,15 @@ func TestSplitCustomKey(t *testing.T) {
 		"Info@acme.example." + scopeA + ".invalid", good + "."} {
 		if validCustomKey(s) {
 			t.Errorf("%q passes for a key", s)
+		}
+	}
+	holder := "one@example.test." + scopeA + ".holder.invalid"
+	if validCustomKey(holder) || VisibleAddress(holder) != "one@example.test" || HolderScope(holder) != scopeA || LedgerKey(holder) != "one@example.test" {
+		t.Error("holder's key:", validCustomKey(holder), VisibleAddress(holder), HolderScope(holder), LedgerKey(holder))
+	}
+	for _, s := range []string{good, "one@example.test", "one@example.test.holder.invalid", "one@example.test.not-a-uuid.holder.invalid"} {
+		if HolderScope(s) != "" || LedgerKey(s) != s {
+			t.Errorf("%q passes for a holder's key", s)
 		}
 	}
 }

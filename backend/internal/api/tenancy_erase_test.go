@@ -83,9 +83,15 @@ func checkMemberErasure(t *testing.T, px *purgeFixture, purge func(context.Conte
 		check(px.orgFixture, err)
 		return n
 	}
-	if n := archived(); n != 1 {
+	// The tombstone knows its recipient again without naming the address, so the purge has
+	// nothing to look for in it and leaves a colleague's alone.
+	if n := archived(); n != 0 {
 		t.Fatalf("the ended delivery names the address %d times", n)
 	}
+	replay := func() error {
+		return holding.Bind(ctx, purgeGateway, "own-domain", "sender@outside.test", ownKey)
+	}
+	check(px.orgFixture, replay())
 	aDigest := px.orgDigest(px.a)
 	cell := objecttest.Cell()
 	objects, client := objecttest.NewFake(t, true, cell)
@@ -126,9 +132,7 @@ func checkMemberErasure(t *testing.T, px *purgeFixture, purge func(context.Conte
 			t.Fatalf("erased %s reissued: %v", a, err)
 		}
 	}
-	if n := archived(); n != 0 {
-		t.Fatal("an ended delivery still names the erased member's address on the organisation's domain")
-	}
+	check(px.orgFixture, replay())
 	for i, member := range []orgMember{px.other, px.a} {
 		blocks, days, err := holding.MailBlocks(ctx, blockScope(member))
 		if err != nil || len(blocks) != i || len(days) != 30 || days[29].Count != int64(i) {

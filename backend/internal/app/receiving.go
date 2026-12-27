@@ -747,20 +747,28 @@ func (r *receivingRuntime) verifyDomains(ctx context.Context, addresses []string
 	proofs := []sso.NativeDomain{}
 	seen := map[string]bool{}
 	for _, address := range addresses {
-		domain := sso.AddressDomain(address)
+		visible := sso.VisibleAddress(address)
+		if visible != address {
+			if r.customDomains == nil { // bound before they were turned off: nothing knows whose the domain is
+				return nil, errDomainCopyOld
+			}
+			custom, err := r.customDomains.keyDomain(ctx, address)
+			if err != nil {
+				return nil, err
+			}
+			if err := r.customDomainReceives(ctx, custom); err != nil {
+				return nil, err
+			}
+			if sso.HolderScope(address) == "" {
+				continue
+			}
+			// The account holder's own address is on a platform domain, proven as ever.
+		}
+		domain := sso.AddressDomain(visible)
 		if seen[domain] {
 			continue
 		}
 		seen[domain] = true
-		if custom := sso.VisibleAddress(address); custom != address {
-			if r.customDomains == nil { // bound before they were turned off: nothing knows whose the domain is
-				return nil, errDomainCopyOld
-			}
-			if err := r.customDomainReceives(ctx, sso.AddressDomain(custom)); err != nil {
-				return nil, err
-			}
-			continue
-		}
 		if _, configured := domains.Domains[domain]; !configured || directfeedback.InNamespace(domain) {
 			return nil, ingress.ErrRoute
 		}
@@ -793,7 +801,8 @@ func (r *receivingRuntime) withAuthority(ctx context.Context, shared bool, ids, 
 	}
 	for _, address := range addresses {
 		// An address on an organisation's own domain is active only while its binding stands.
-		if sso.VisibleAddress(address) == address && !domains.Domains[sso.AddressDomain(address)].Established {
+		visible := sso.VisibleAddress(address)
+		if (visible == address || sso.HolderScope(address) != "") && !domains.Domains[sso.AddressDomain(visible)].Established {
 			return sso.ErrNativeDomain
 		}
 	}
@@ -1216,8 +1225,8 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 		return err
 	}
 	return r.frozenAuthority(ctx, true, d, proofs, func(ctx context.Context, current map[string]sso.NativeAssignment) error {
-		// Under the fence once more: postmaster@ on a customer's domain is bound to its account
-		// holder's own address, which does not show that the domain has another holder now.
+		// Under the fence once more: the organisation can have made postmaster@ an address of
+		// its own since.
 		if r.customDomains != nil && recipients != "" {
 			if err := r.checkAcceptedRecipients(ctx, d, recipients); err != nil {
 				return err

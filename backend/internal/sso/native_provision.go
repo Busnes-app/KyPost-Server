@@ -617,7 +617,7 @@ func (s *LifecycleStore) NativeAssignment(issuer, subject string) (a NativeAssig
 // the directory fence before binding mail.
 func (s *LifecycleStore) NativeAssignmentForAddress(issuer, address string) (a NativeAssignment, found bool, err error) {
 	err = s.authority().View(context.Background(), func(r authorityReader) error {
-		x, ok, err := r.Address(address)
+		x, ok, err := r.Address(LedgerKey(address))
 		if err != nil || !ok {
 			return err
 		}

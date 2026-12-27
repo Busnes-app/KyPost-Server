@@ -3,6 +3,7 @@ package tenancy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -35,7 +36,7 @@ func binding(n int, org, domain, state string, rev int64) MailDomain {
 
 func applyDomains(t *testing.T, g *Gate, at time.Time, listed ...MailDomain) {
 	t.Helper()
-	if err := ApplyMailDomains(context.Background(), g.DB, []string{oneCell}, listed, at); err != nil {
+	if err := ApplyMailDomains(context.Background(), g.DB, noFence, []string{oneCell}, listed, at); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -419,7 +420,7 @@ func TestAccountHolder(t *testing.T) {
 	}
 	set := func(sub string, rev int64) {
 		t.Helper()
-		if err := SetHolder(ctx, g.DB, orgOne, sub, rev); err != nil {
+		if err := SetHolder(ctx, g.DB, noFence, orgOne, sub, rev); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -605,5 +606,66 @@ func TestLookupMailDomain(t *testing.T) {
 	var plan string
 	if err := g.DB.QueryRow(`EXPLAIN QUERY PLAN SELECT id FROM mail_domains WHERE domain = 'x.example'`).Scan(&id, &parent, &unused, &plan); err != nil || !strings.Contains(plan, "mail_domains_domain") {
 		t.Errorf("plan %q %v", plan, err)
+	}
+}
+
+// noFence lets everything pass.
+func noFence(ctx context.Context) (context.Context, func(), error) { return ctx, func() {}, nil }
+
+// A binding or a holder changes only under the fence, an unchanged one is written without it, and
+// what was decided before the fence is decided again under it.
+func TestDomainFence(t *testing.T) {
+	g, now, ctx := openCache(t), time.Now(), t.Context()
+	taken, held, during := 0, false, func() {}
+	hold := func(ctx context.Context) (context.Context, func(), error) {
+		taken++
+		held = true
+		during()
+		return ctx, func() { held = false }, nil
+	}
+	busy := errors.New("busy")
+	away := func(context.Context) (context.Context, func(), error) { return nil, nil, busy }
+	list := func(hold DomainFence, listed ...MailDomain) error {
+		return ApplyMailDomains(ctx, g.DB, hold, []string{oneCell}, listed, now)
+	}
+	want := func(what string, err error, n int) {
+		t.Helper()
+		if err != nil || taken != n || held {
+			t.Errorf("%s: %v, fence taken %d times, want %d, held %t", what, err, taken, n, held)
+		}
+	}
+	verified := binding(1, orgOne, "acme.example", DomainVerified, 1)
+	pending := binding(2, orgOne, "new.example", DomainPending, 2)
+	if err := list(away, verified); !errors.Is(err, busy) {
+		t.Error("written without the fence", err)
+	}
+	wantDomains(t, g, "no fence")
+	want("new", list(hold, verified, pending), 1)
+	want("unchanged", list(hold, verified, pending), 1)
+	want("a pending one goes", list(hold, verified), 2)
+	during = func() { applyDomains(t, g, now, binding(1, orgOne, "acme.example", DomainRemoved, 9)) }
+	want("changed meanwhile", list(hold, binding(1, orgOne, "acme.example", DomainLapsed, 8)), 3)
+	wantDomains(t, g, "changed meanwhile", "1 removed 9")
+
+	during = func() {}
+	if err := apply(t, g, "active", 5, true, `{}`, now); err != nil {
+		t.Fatal(err)
+	}
+	holder := func(hold DomainFence, sub string, rev int64) error {
+		return SetHolder(ctx, g.DB, hold, orgOne, sub, rev)
+	}
+	if err := holder(away, "sub-1", 5); !errors.Is(err, busy) {
+		t.Error("a holder without the fence", err)
+	}
+	want("first holder", holder(hold, "sub-1", 5), 4)
+	want("the same", holder(hold, "sub-1", 5), 4)
+	want("an older answer", holder(hold, "sub-2", 4), 4)
+	if err := apply(t, g, "active", 6, true, `{}`, now); err != nil {
+		t.Fatal(err)
+	}
+	want("the same in a newer revision", holder(hold, "sub-1", 6), 4)
+	want("another", holder(hold, "sub-2", 6), 5)
+	if got, err := AccountHolder(ctx, g.DB, orgOne); err != nil || got != "sub-2" {
+		t.Errorf("holder %q %v", got, err)
 	}
 }

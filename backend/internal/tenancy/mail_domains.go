@@ -171,6 +171,10 @@ func ListMailDomains(ctx context.Context, dir suitedir.Client) ([]MailDomain, er
 // future has no known age.
 const MailDomainClockSkew = 5 * time.Second
 
+// DomainFence is sso.HoldDomains: nobody decides on a customer's domain or an account holder
+// while it is held.
+type DomainFence func(context.Context) (context.Context, func(), error)
+
 // ApplyMailDomains writes one complete read, begun at at, in one transaction, which excludes
 // every other write to this store from before its first read (see ReserveMail):
 //   - A binding of an org of another cell, or of one that is deleted, is dropped.
@@ -184,7 +188,9 @@ const MailDomainClockSkew = 5 * time.Second
 //     binding that already has one.
 //   - A read that began before the one the copy comes from changes nothing: it lacks what was
 //     added since. A copy stamped in the future is a wrong clock's and is replaced.
-func ApplyMailDomains(ctx context.Context, db *sql.DB, cells []string, listed []MailDomain, at time.Time) error {
+//   - hold's fence is held for a read that changes a binding, not for the others, so mail does
+//     not wait for every poll. nil says that the caller holds it.
+func ApplyMailDomains(ctx context.Context, db *sql.DB, hold DomainFence, cells []string, listed []MailDomain, at time.Time) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -271,6 +277,16 @@ func ApplyMailDomains(ctx context.Context, db *sql.DB, cells []string, listed []
 			write = append(write, d)
 		}
 	}
+	if hold != nil && (len(write) > 0 || len(next) < len(cached)) {
+		// Taken with no transaction open, then read again: its other holders write to this store.
+		_ = tx.Rollback()
+		held, release, err := hold(ctx)
+		if err != nil {
+			return err
+		}
+		defer release()
+		return ApplyMailDomains(held, db, nil, cells, listed, at)
+	}
 	for id := range cached {
 		if _, ok := next[id]; !ok {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM mail_domains WHERE id = ?`, id); err != nil {
@@ -310,12 +326,12 @@ ON CONFLICT(id) DO UPDATE SET polled_at = excluded.polled_at`, at.Unix()); err !
 }
 
 // PollMailDomains applies one full read of the feed, stamped with the time it began.
-func PollMailDomains(ctx context.Context, db *sql.DB, dir suitedir.Client, cells []string, now time.Time) error {
+func PollMailDomains(ctx context.Context, db *sql.DB, hold DomainFence, dir suitedir.Client, cells []string, now time.Time) error {
 	listed, err := ListMailDomains(ctx, dir)
 	if err != nil {
 		return err
 	}
-	return ApplyMailDomains(ctx, db, cells, listed, now)
+	return ApplyMailDomains(ctx, db, hold, cells, listed, now)
 }
 
 // LookupMailDomain is the binding that decides what domain answers, and when the copy it comes
@@ -375,10 +391,25 @@ func LiveMailDomains(ctx context.Context, db *sql.DB, domain string) (live, dorm
 	return live, dormant, rows.Err()
 }
 
-// SetHolder records the account holder ("" for none) KyIdentity listed with org's revision.
-func SetHolder(ctx context.Context, db *sql.DB, org, holder string, revision int64) error {
+// SetHolder records the account holder ("" for none) KyIdentity listed with org's revision, another
+// one than before under hold's fence: no change the former one began is committed after it.
+func SetHolder(ctx context.Context, db *sql.DB, hold DomainFence, org, holder string, revision int64) error {
 	if len(holder) > 255 {
 		holder = ""
+	}
+	var former string
+	if err := db.QueryRowContext(ctx, `SELECT holder FROM orgs WHERE id = ? AND revision = ?`, org, revision).Scan(&former); errors.Is(err, sql.ErrNoRows) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if former != holder {
+		held, release, err := hold(ctx)
+		if err != nil {
+			return err
+		}
+		defer release()
+		ctx = held
 	}
 	_, err := db.ExecContext(ctx, `UPDATE orgs SET holder = ?, holder_revision = ? WHERE id = ? AND revision = ?`, holder, revision, org, revision)
 	return err
