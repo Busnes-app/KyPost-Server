@@ -374,22 +374,25 @@ func tombstoneKeyCollected(ctx context.Context, stateDir string, have map[string
 // domainKeyCollected refuses a capsule with customers' DKIM keys that its own key file does
 // not open. It reads the collected copies: the live rows may have changed since.
 func domainKeyCollected(ctx context.Context, files []recoveryclient.File, scratch string) error {
+	var stored, keyFile []byte
+	for _, f := range files {
+		switch f.Path {
+		case "state/" + tenancy.File:
+			stored = f.Data
+		case "private/" + tenancy.DomainKeyFile:
+			keyFile = f.Data // stays in memory: beside the database it would open the keys
+		}
+	}
+	if stored == nil {
+		return nil
+	}
 	dir, err := os.MkdirTemp(scratch, "domain-keys-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(dir)
-	found := false
-	for _, f := range files {
-		if f.Path == "state/"+tenancy.File || f.Path == "private/"+tenancy.DomainKeyFile {
-			found = found || f.Path == "state/"+tenancy.File
-			if err := os.WriteFile(filepath.Join(dir, filepath.Base(f.Path)), f.Data, 0600); err != nil {
-				return err
-			}
-		}
-	}
-	if !found {
-		return nil
+	if err := os.WriteFile(filepath.Join(dir, tenancy.File), stored, 0600); err != nil {
+		return err
 	}
 	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: filepath.Join(dir, tenancy.File)}).String()+"?mode=ro")
 	if err != nil {
@@ -400,7 +403,7 @@ func domainKeyCollected(ctx context.Context, files []recoveryclient.File, scratc
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='mail_domain_keys'`).Scan(&tables); err != nil || tables == 0 {
 		return err
 	}
-	key, keyErr := cryptutil.LoadKey(filepath.Join(dir, tenancy.DomainKeyFile))
+	key, keyErr := cryptutil.DecodeKey(keyFile)
 	if ok, err := tenancy.DomainKeysOpen(ctx, db, key); err != nil || ok {
 		return err
 	}
