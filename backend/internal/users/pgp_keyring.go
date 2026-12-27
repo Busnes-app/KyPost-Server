@@ -26,6 +26,9 @@ type PGPKeyringState struct {
 	MaterialGeneration  uint64   `json:"materialGeneration"`
 	PrimaryFingerprints []string `json:"primaryFingerprints"`
 	KeyFingerprints     []string `json:"keyFingerprints"`
+	// AddressSecret names the member whose secret the keys of new hidden addresses are
+	// calculated from (ky-primitives addresskey). It is no key for mail, and once named it stays.
+	AddressSecret string `json:"addressSecret,omitempty"`
 }
 
 type PGPKeyringCredential struct {
@@ -41,6 +44,7 @@ type PGPKeyringUpdate struct {
 	KeyFingerprints     []string
 	PublicKeyV6         string
 	PublicKey           string
+	AddressSecret       string // names it, "" leaves it as it is
 	PasswordEnvelope    string
 	RecoveryEnvelope    string
 	Source              string
@@ -131,6 +135,11 @@ func (s *Store) CommitPGPKeyring(ctx context.Context, id string, update PGPKeyri
 			return User{}, ErrInvalidPGPKeyring
 		}
 	}
+	addressSecret := strings.ToUpper(update.AddressSecret)
+	if addressSecret != "" && (len(addressSecret) != 64 || !slices.Contains(primaries, addressSecret) || addressSecret == active ||
+		slices.Contains(pqInfo.KeyFingerprints, addressSecret)) {
+		return User{}, ErrInvalidPGPKeyring
+	}
 	var credential PGPKeyringCredential
 	var hash string
 	if update.Credential != nil {
@@ -208,6 +217,23 @@ func (s *Store) CommitPGPKeyring(ctx context.Context, id string, update PGPKeyri
 			// Serialization iterates UID maps; retain the exact stored packets.
 			publicKey = u.PGPPublicKey
 		}
+		namedBefore := ""
+		if !conversion {
+			namedBefore = u.PGPKeyring.AddressSecret
+		}
+		if addressSecret == "" {
+			addressSecret = namedBefore
+		} else if (namedBefore != "" && namedBefore != addressSecret) || strings.EqualFold(addressSecret, u.PGPFingerprintV6) {
+			return ErrInvalidPGPKeyring
+		} else if update.PublicKeyV6 == "" {
+			// Without a new certificate this only names the secret of a complete ring: nothing else
+			// may join the ring with it, and nothing changes in one that has the member already.
+			added := len(inventory) - len(oldInventory)
+			if u.PGPPublicKeyV6 == "" || namedBefore != "" || changedActive || added > 1 ||
+				(added == 1) == slices.Contains(oldPrimaries, addressSecret) {
+				return ErrInvalidPGPKeyring
+			}
+		}
 		grew := len(inventory) != len(oldInventory) || len(primaries) != len(oldPrimaries)
 		if !conversion && grew {
 			if generation == MaxPGPRevision {
@@ -227,7 +253,7 @@ func (s *Store) CommitPGPKeyring(ctx context.Context, id string, update PGPKeyri
 			u.PGPPublicKeyV6, u.PGPFingerprintV6 = pqInfo.ArmoredPublicKey, pqInfo.Fingerprint
 			u.PGPKeyCreatedAtV6 = time.Now().UTC().Format(time.RFC3339)
 		}
-		u.PGPKeyring = &PGPKeyringState{Version: version, MaterialGeneration: generation, PrimaryFingerprints: primaries, KeyFingerprints: inventory}
+		u.PGPKeyring = &PGPKeyringState{Version: version, MaterialGeneration: generation, PrimaryFingerprints: primaries, KeyFingerprints: inventory, AddressSecret: addressSecret}
 		u.PGPFingerprint, u.PGPKeyID, u.PGPPublicKey = info.Fingerprint, info.KeyID, publicKey
 		u.PGPPrivateKeyWrapped, u.PGPPrivateKeyEnc, u.PGPKeyProtection = update.PasswordEnvelope, "", PGPProtectionClient
 		now := time.Now().UTC().Format(time.RFC3339)

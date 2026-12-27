@@ -18,7 +18,7 @@ type pgpRevisionState struct {
 	keyringVersion                                                                    int
 	materialGeneration                                                                uint64
 	publicKeyV6, fingerprintV6, createdAtV6                                           string
-	keyInventory, primaryInventory                                                    string
+	keyInventory, primaryInventory, addressSecret                                     string
 	fingerprint, keyID, publicKey, privateKey, wrapped, protection, source, createdAt string
 	passwordHash, authDerivation, loginSalt                                           string
 	loginIterations                                                                   int
@@ -39,6 +39,7 @@ func pgpState(u User) pgpRevisionState {
 		state.materialGeneration = u.PGPKeyring.MaterialGeneration
 		state.keyInventory = strings.Join(u.PGPKeyring.KeyFingerprints, ",")
 		state.primaryInventory = strings.Join(u.PGPKeyring.PrimaryFingerprints, ",")
+		state.addressSecret = u.PGPKeyring.AddressSecret
 	}
 	for _, envelope := range u.PGPWrappedEnvelopes {
 		if envelope.Slot == EnvelopeSlotRecovery {
