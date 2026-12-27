@@ -119,7 +119,8 @@ falls back to unencrypted mail.
 While the deletion is scheduled, or KyIdentity allows it for a suspended organisation, the page offers **Download your data**: a sign-in for the export of
 mail and contacts and nothing else, for an hour. The key for the address book is kept only while that page is open. It replaces the browser's sign-in, so the person signs in once more
 when the organisation is active again. Phones and agent tokens never get one. If the organisation is
-stopped once more, KyIdentity's logout ends this sign-in at once.
+stopped once more, KyIdentity's logout ends this sign-in at once. Once the organisation is active again this sign-in ends too, and an open
+download page goes into the app by itself within about a minute, unless it is still making a file.
 
 Per-user data layout:
 
