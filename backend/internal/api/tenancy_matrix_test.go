@@ -403,6 +403,7 @@ var crossOrgCases = map[string]crossOrgCase{
 	"DELETE /api/auth/oidc/step-up/{id}":                        {seed: seedStepUp, missing: missingUUID},
 	"GET /api/mail/flags/{ref}":                                 {seed: seedFlag, missing: missingUUID},
 	"PUT /api/addresses/masked/{address}":                       {seed: seedMasked, missing: "never-issued@example.test", body: `{"note":"x"}`},
+	"PUT /api/addresses/masked/{address}/key":                   {seed: seedMasked, missing: "never-issued@example.test", body: `{}`, control: -1},
 	"DELETE /api/addresses/masked/{address}":                    {seed: seedMasked, missing: "never-issued@example.test"},
 	"GET /api/export/{token}":                                   {seed: seedExport, missing: missingUUID, control: -1},
 	"GET /api/export/{token}/messages":                          {seed: seedExportRun, missing: missingUUID, control: -1},

@@ -1,3 +1,4 @@
+import { dropAddressKeyChecks } from "./addressKeyPublisher";
 import { dropAddressKeys } from "./addressKeys";
 import { hostedSession, setContactSession } from "./contactBook";
 import { forgetProgress } from "./exportProgress";
@@ -399,6 +400,7 @@ async function dropHostedKeyring(): Promise<void> {
   dropExportKey();
   setContactSession();
   dropAddressKeys();
+  dropAddressKeyChecks();
   fragment = null;
   sessionStorage.removeItem(PENDING);
   sessionStorage.removeItem(RESTARTED);

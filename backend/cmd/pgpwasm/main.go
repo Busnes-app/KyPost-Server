@@ -200,11 +200,11 @@ func main() {
 		"addressKey": op(func(req js.Value) (map[string]any, error) {
 			member := bytesOf(req.Get("secret"))
 			defer zero(member)
-			priv, fp, subkey, err := addressKey(member, req.Get("address").String(), req.Get("version").Int())
+			priv, fp, subkey, certificate, err := addressKey(member, req.Get("address").String(), req.Get("version").Int())
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"privateKey": priv, "fingerprint": fp, "subkey": subkey}, nil
+			return map[string]any{"privateKey": priv, "fingerprint": fp, "subkey": subkey, "certificate": toJS(certificate)}, nil
 		}),
 		"messageKeys": op(func(req js.Value) (map[string]any, error) {
 			list, err := messageKeys(bytesOf(req.Get("message")))

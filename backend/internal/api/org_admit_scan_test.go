@@ -46,9 +46,8 @@ var (
 // caller's AuthContext and is not a cross-user hop. Each needs a reason a reviewer can
 // check; adding one is not a way to green the scan.
 var orgAdmitExempt = map[string]string{
-	"keyOwnerOf":       "recipient keys across the whole cell, by owner decision of 23 Dec 2026: its callers use only the public key of one exact address",
-	"internalKeys":     "the account keyOwnerOf found (above); only its public key is used",
-	"memberEncryption": "the account keyOwnerOf found (above); only the IDs of its public keys are used",
+	"keyHolderOf":  "recipient keys across the whole cell, by owner decision of 23 Dec 2026: its callers use only the public key of one exact address",
+	"recipientKey": "the account keyHolderOf found (above); only its public key, or its masked address's, is used",
 	// Authentication: the credential names the account, which becomes the caller.
 	"currentUser":                      orgExemptAuthN + " (the session's account; it sets AuthContext.OrgID)",
 	"mayExportWhilePaused":             orgExemptAuthN + " (the caller's own live session's account, refused as paused; it answers a yes or no)",
@@ -100,6 +99,7 @@ var orgAdmitExempt = map[string]string{
 	"StartContactPhotoSweeper":      orgExemptWorker,
 	"StartContactsTombstoneSweeper": orgExemptWorker,
 	"sweepDeviceIndex":              orgExemptWorker,
+	"sweepMaskedAddresses":          orgExemptWorker + "; it deletes only records whose key the account deleted",
 	"eachSharedMailbox":             "a shared mailbox's hand-over, no request names the account: it skips every mailbox whose owner is not of the org it was given",
 	"purgeLeft":                     orgExemptWorker + " (the purge's final check reads only its own org's snapshot)",
 	"rescanDeviceIndex":             orgExemptWorker,

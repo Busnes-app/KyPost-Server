@@ -953,6 +953,7 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/addresses/plus", s.withAuth(s.handleAddresses))
 	mux.HandleFunc("POST /api/addresses/masked", s.withAuth(s.handleMaskedCreate))
 	mux.HandleFunc("PUT /api/addresses/masked/{address}", s.withAuth(s.handleMaskedUpdate))
+	mux.HandleFunc("PUT /api/addresses/masked/{address}/key", s.withAuth(s.handleAddressKeyPublish))
 	mux.HandleFunc("DELETE /api/addresses/masked/{address}", s.withAuth(s.handleMaskedUpdate))
 	mux.HandleFunc("GET /api/admin/masked-domains", s.withPlatformAdmin(s.handleMaskedDomains))
 	mux.HandleFunc("PUT /api/admin/masked-domains", s.withPlatformAdmin(withActionDigest(s.withAdminStepUp(s.handleMaskedDomains))))
