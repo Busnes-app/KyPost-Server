@@ -24,11 +24,12 @@ vi.mock("../lib/pgpClient", () => ({
   decryptMessage: (...args: unknown[]) => decryptMessage(...args),
   verifySignedMessage: (...args: unknown[]) => verifySignedMessage(...args)
 }));
-const session = vi.hoisted(() => ({ clientProtected: true }));
+const session = vi.hoisted(() => ({ clientProtected: true, custody: "client" as "client" | "other" | "unknown" }));
 vi.mock("../lib/pgpSession", () => ({
   accountAddress: () => "me@example.com",
   isClientProtected: () => session.clientProtected,
   needsUnlock: () => false,
+  pgpCustody: () => session.custody,
   subscribePGPSession: () => () => {}
 }));
 vi.mock("../components/PgpUnlockDialog", () => ({ PgpUnlockDialog: () => null }));
@@ -46,6 +47,7 @@ let body: Record<string, unknown>;
 beforeEach(() => {
   vi.clearAllMocks();
   session.clientProtected = true;
+  session.custody = "client";
   body = { body: "", bodyMode: "plain", pgpEncrypted: true, pgpSigned: false, hasAttachments: false };
   getJSON.mockImplementation(async (url: string) => {
     if (url.startsWith("/api/inbox")) return { tabs: ["Primary"], byTab: { Primary: [] } };
@@ -116,6 +118,23 @@ describe("an encrypted draft opened from search", () => {
   });
 });
 
+describe("a draft whose row wrongly says it is encrypted", () => {
+  it("opens with its own text", async () => {
+    body = { body: "<p>plain draft</p>", bodyMode: "html", pgpEncrypted: false, pgpSigned: false, hasAttachments: false };
+    const other = getJSON.getMockImplementation()!;
+    getJSON.mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/mail/search")) return { results: [{ ...row, pgpEncrypted: true }] };
+      if (url.startsWith("/api/mail/attachments")) return { ok: true, attachments: [] };
+      return other(url);
+    });
+    const onOpenDraft = vi.fn();
+    await openFromSearch("/?mailbox=Drafts", onOpenDraft);
+    await waitFor(() => expect(onOpenDraft).toHaveBeenCalledTimes(1));
+    expect(onOpenDraft.mock.calls[0][0].body).toContain("plain draft");
+    expect(decryptMessage).not.toHaveBeenCalled();
+  });
+});
+
 describe("an opened encrypted message", () => {
   it.each([["Reply", "Re: Lunch plans"], ["Reply All", "Re: Lunch plans"], ["Forward", "Fwd: Lunch plans"]])("%s takes the subject inside it", async (action, subject) => {
     const onOpenDraft = vi.fn();
@@ -137,5 +156,52 @@ describe("an opened encrypted message", () => {
     expect(page).toContain("Lunch plans");
     expect(page).toContain("meet at noon");
     expect(page).not.toContain("[Encrypted]");
+  });
+
+  const off = async (...names: string[]) => {
+    const reader = within(await screen.findByRole("dialog", { name: PLACEHOLDER }));
+    return names.map((name) => reader.getByRole<HTMLButtonElement>("button", { name, hidden: true }).disabled);
+  };
+
+  it("can be answered but neither printed nor forwarded when it did not open", async () => {
+    decryptMessage.mockRejectedValue(new Error("no key"));
+    await openFromSearch();
+    await waitFor(async () => expect(await off("Reply", "Reply All")).toEqual([false, false]));
+    expect(decryptMessage).toHaveBeenCalled();
+    expect(await off("Print", "Forward")).toEqual([true, true]);
+  });
+
+  it("waits with all of them until its text is there", async () => {
+    let answer: (b: unknown) => void = () => {};
+    let open: (r: unknown) => void = () => {};
+    const other = getJSON.getMockImplementation()!;
+    getJSON.mockImplementation((url: string) => url.startsWith("/api/mail/body") ? new Promise((done) => { answer = done; }) : other(url));
+    decryptMessage.mockReturnValue(new Promise((done) => { open = done; }));
+    await openFromSearch();
+    expect(await off("Print", "Forward", "Reply", "Reply All")).toEqual([true, true, true, true]);
+    answer(body);
+    await waitFor(() => expect(decryptMessage).toHaveBeenCalled());
+    expect(await off("Print", "Forward", "Reply", "Reply All")).toEqual([true, true, true, true]);
+    open(opened);
+    const reader = within(await screen.findByRole("dialog", { name: "Lunch plans" }));
+    for (const name of ["Print", "Forward", "Reply"]) {
+      expect(reader.getByRole<HTMLButtonElement>("button", { name, hidden: true }).disabled).toBe(false);
+    }
+  });
+
+  it("is not printed or forwarded without its body, as any message", async () => {
+    const other = getJSON.getMockImplementation()!;
+    getJSON.mockImplementation((url: string) => url.startsWith("/api/mail/body") ? Promise.reject(new Error("offline")) : other(url));
+    await openFromSearch();
+    expect(await screen.findByText(/This message couldn't be loaded/)).toBeTruthy();
+    expect(await off("Print", "Forward", "Reply")).toEqual([true, true, false]);
+  });
+
+  it.each([["other", false], ["unknown", true]] as const)("with no text at all, key custody %s: Print is off: %s", async (custody, closed) => {
+    session.clientProtected = false;
+    session.custody = custody;
+    await openFromSearch();
+    await waitFor(async () => expect(await off("Reply")).toEqual([false]));
+    expect(await off("Print", "Forward")).toEqual([closed, closed]);
   });
 });
