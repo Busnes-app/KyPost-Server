@@ -62,7 +62,7 @@ var restoredTables = map[string]struct{ fenced, kept []string }{
 			"meta", "recovery_barriers", "recovery_floors", "release_floors", "routes_pending", "sign_ons"},
 	},
 	tenancy.Kind: {
-		fenced: []string{"foreign_orgs", "import_leases", "mail_domain_labels", "mail_domain_poll", "mail_domains", "mailbox_members", "mailbox_report_grants", "org_poll", "org_purges", "org_storage", "orgs",
+		fenced: []string{"foreign_orgs", "import_leases", "mail_domain_holds", "mail_domain_labels", "mail_domain_poll", "mail_domains", "mailbox_members", "mailbox_report_grants", "org_poll", "org_purges", "org_storage", "orgs",
 			"receiving_gateways", "restore_reads", "send_domains"},
 		kept: []string{"address_tombstones", "key_lookups", "mail_domain_keys", "masked_creations", "org_purge_members", "purged_mailboxes", "retired_bindings", "sender_blocks", "sender_evidence",
 			"shared_junk_moves", "subject_orgs", "user_orgs"},

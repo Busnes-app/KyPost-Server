@@ -539,6 +539,9 @@ domain belongs to; the platform's own domain set above never holds one.
 - **After a restore** the domains wait until KyIdentity lists them again. Their scopes come back
   with the backup, so the addresses do too. No domain sends until staff release it, because a hold
   set after the backup is not in it.
+- **A hold by staff** belongs to the domain, not to an organization. KyPost keeps the held domain's
+  name, and nothing else about it, until staff release it, also when the organization that had the
+  domain is erased.
 - **Erasing a member** leaves a tombstone for each address they have here, released ones included.
   One that a colleague has now stays the colleague's, without a tombstone, and another colleague can
   still get one that is free. The record of an ended delivery holds a hash in place of such an

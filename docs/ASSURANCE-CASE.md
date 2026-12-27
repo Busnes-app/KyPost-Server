@@ -147,8 +147,9 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    200 outside recipients a day, all its members together (`state.NewDomainRecipientsPerDay`). That
    count shares the transaction of the member's own limits and is kept under the registrable name
    alone, so another member, organization, binding or subdomain doesn't bring a new one. A retry
-   that another limit refuses doesn't renew its place there. A hold by staff goes over to the
-   domain's next binding, in any organization. After a restore every domain waits for staff. The
+   that another limit refuses doesn't renew its place there. A hold by staff is
+   stored under the domain's name alone, so neither a new binding, in any organization, nor the
+   deletion of an organization ends it. After a restore every domain waits for staff. The
    relay signs with that key only and refuses without one, so no mail goes out unsigned, under a
    retired key or with the platform's signature in place of the domain's. Mail a cell delivers
    directly also carries the cell's own signature, for complaint reports ([direct

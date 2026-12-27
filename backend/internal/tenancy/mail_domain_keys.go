@@ -127,8 +127,11 @@ func applyLabels(ctx context.Context, tx *sql.Tx, listed []MailDomain, at time.T
 		case !ok && d.Label != "":
 			// The records may still be there from before: put_at makes a deletion look. Nobody
 			// knows here whether staff had stopped its sending, so staff release it.
-			_, err = tx.ExecContext(ctx, `INSERT INTO mail_domain_labels(binding_id, org_id, label, suffix, created_at, told, held, put_at, cleared_at, checked_at, proof_ok_at, proof_missed_at, report_seq, send_held)
- VALUES(?, ?, ?, '', ?, 1, 'restored', ?, 0, 0, 0, 0, 0, 1) ON CONFLICT DO NOTHING`, d.ID, d.Org, d.Label, at.Unix(), at.Unix())
+			if _, err = tx.ExecContext(ctx, `INSERT INTO mail_domain_holds(domain) VALUES(?) ON CONFLICT(domain) DO NOTHING`, d.Domain); err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, `INSERT INTO mail_domain_labels(binding_id, org_id, label, suffix, created_at, told, held, put_at, cleared_at, checked_at, proof_ok_at, proof_missed_at, report_seq)
+ VALUES(?, ?, ?, '', ?, 1, 'restored', ?, 0, 0, 0, 0, 0) ON CONFLICT DO NOTHING`, d.ID, d.Org, d.Label, at.Unix(), at.Unix())
 		case !ok:
 		case d.Label != "" && d.Label != l.label:
 			if l.held != holdConflict {
@@ -336,7 +339,7 @@ func (k DomainKeeper) unlabelled(ctx context.Context) ([]domainLabel, error) {
 
 func (k DomainKeeper) labels(ctx context.Context, where string, args ...any) ([]domainLabel, error) {
 	return k.scan(ctx, `SELECT d.id, d.org_id, d.domain, d.revision, d.state, d.lapsed_at, d.proof_name, d.proof, COALESCE(o.home_region, ''), l.label, l.suffix, l.held, l.told, l.put_at, l.proof_ok_at, l.checked_at,
- d.scope, l.created_at, l.send_held, l.send_since, l.dmarc_at, l.dmarc_ok_at
+ d.scope, l.created_at, CASE WHEN EXISTS(SELECT 1 FROM mail_domain_holds h WHERE h.domain = d.domain) THEN 1 ELSE 0 END, l.send_since, l.dmarc_at, l.dmarc_ok_at
  FROM mail_domain_labels l JOIN mail_domains d ON d.id = l.binding_id LEFT JOIN orgs o ON o.id = d.org_id `+where, args...)
 }
 
@@ -386,13 +389,9 @@ func (k DomainKeeper) start(ctx context.Context, l domainLabel) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	// SELECT ... WHERE: PostgreSQL and SQLite both take a fenced INSERT this way. A hold by staff
-	// is the domain's: the binding before this one passes it on, whichever organization had it.
-	// Only the last one with a label counts, so a hold that was released does not come back.
-	res, err := tx.ExecContext(ctx, `INSERT INTO mail_domain_labels(binding_id, org_id, label, suffix, created_at, told, held, put_at, cleared_at, checked_at, proof_ok_at, proof_missed_at, report_seq, send_held)
- SELECT d.id, d.org_id, ?, ?, ?, 0, '', 0, 0, 0, 0, 0, 0,
-  COALESCE((SELECT b.send_held FROM mail_domain_labels b JOIN mail_domains p ON p.id = b.binding_id
-   WHERE p.domain = d.domain AND p.id <> d.id ORDER BY p.revision DESC, p.id DESC LIMIT 1), 0)
+	// SELECT ... WHERE: PostgreSQL and SQLite both take a fenced INSERT this way.
+	res, err := tx.ExecContext(ctx, `INSERT INTO mail_domain_labels(binding_id, org_id, label, suffix, created_at, told, held, put_at, cleared_at, checked_at, proof_ok_at, proof_missed_at, report_seq)
+ SELECT d.id, d.org_id, ?, ?, ?, 0, '', 0, 0, 0, 0, 0, 0
  FROM mail_domains d WHERE d.id = ? AND `+servedBinding+`
  ON CONFLICT(binding_id) DO NOTHING`, l.label, l.suffix, now.Unix(), l.ID, l.ID, l.Revision, l.cell)
 	if err := oneRow(res, err); err != nil {
@@ -842,7 +841,7 @@ func (k DomainKeeper) forget(ctx context.Context, l domainLabel) error {
 // labels. An error leaves both, and the purge comes back.
 func (k DomainKeeper) PurgeOrg(ctx context.Context, org string) error {
 	// Not through mail_domains: the deletion of the organisation dropped its bindings.
-	rows, err := k.scan(ctx, `SELECT binding_id, org_id, '', 0, '', 0, '', '', '', label, suffix, held, told, put_at, proof_ok_at, checked_at, '', created_at, send_held, send_since, dmarc_at, dmarc_ok_at FROM mail_domain_labels WHERE org_id = ?`, org)
+	rows, err := k.scan(ctx, `SELECT binding_id, org_id, '', 0, '', 0, '', '', '', label, suffix, held, told, put_at, proof_ok_at, checked_at, '', created_at, 0, send_since, dmarc_at, dmarc_ok_at FROM mail_domain_labels WHERE org_id = ?`, org)
 	if err != nil {
 		return err
 	}

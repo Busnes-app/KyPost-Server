@@ -94,7 +94,7 @@ var tableClass = map[string]map[string]string{
 		// A copy of KyIdentity's bindings; the names are public in DNS.
 		"mail_domains": derived, "mail_domain_poll": platform,
 		// The binding's label, and its DKIM keys sealed under DomainKeyFile.
-		"mail_domain_labels": derived, "mail_domain_keys": derived,
+		"mail_domain_labels": derived, "mail_domain_keys": derived, "mail_domain_holds": platform,
 		"org_purges": platform, "org_purge_members": platform, "address_tombstones": platform, "restore_reads": platform, "purged_mailboxes": platform,
 		"import_leases": derived, "retired_bindings": derived, "mailbox_members": derived,
 		// Byte counts per org, like the orgs cache.
