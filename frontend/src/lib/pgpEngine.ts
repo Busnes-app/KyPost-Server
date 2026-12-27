@@ -31,7 +31,12 @@ export type KeyInfo = {
   encryptionKey: string;
   /** Fingerprints of the members this copy revokes: the primary alone stands for the whole key. */
   revoked: string[];
+  /** It carries the secret that hidden addresses' keys are calculated from (lib/addressKeys.ts), and is no key for mail. */
+  addressSecret: boolean;
 };
+
+/** One key a message is encrypted to, from its unencrypted envelope. Both names are "" for a recipient the sender hid. */
+export type MessageKey = { keyID: string; fingerprint: string; algorithm: number };
 
 /** One signature found in a message. keyID or fingerprint may be "" when the packet omits it. */
 export type SignatureCheck = { keyID: string; fingerprint: string; valid: boolean };
@@ -42,6 +47,11 @@ export interface PgpEngine {
   /** Returns the key unlocked. */
   importPrivate(armoredKey: string, passphrase: string): Promise<EngineKey>;
   inspect(armoredKey: string): Promise<KeyInfo>;
+  /** A ring member with a fresh secret for address keys. */
+  newAddressSecret(): Promise<{ armoredPrivateKey: string; fingerprint: string }>;
+  /** The key of one address, calculated from that member; always the same for the same three inputs. */
+  addressKey(opts: { secret: string; address: string; version: 4 | 6 }): Promise<{ armoredPrivateKey: string; fingerprint: string; subkey: string }>;
+  messageKeys(armoredMessage: string): Promise<MessageKey[]>;
   /** One delivery group: every recipient key must be the same version. */
   encrypt(opts: { text: string; encryptionKeys: string[]; signingKey?: string }): Promise<string>;
   signDetached(data: Uint8Array, signingKey: string): Promise<{ armoredSignature: string; hashAlgorithm: number }>;
@@ -57,8 +67,8 @@ export interface PgpEngine {
 
 /** The message is encrypted, but to none of the account's keys. */
 export class NoMessageKeyError extends Error {
-  constructor() {
-    super("This message is not encrypted to any of your keys.");
+  constructor(message = "This message is not encrypted to any of your keys.") {
+    super(message);
     this.name = "NoMessageKeyError";
   }
 }

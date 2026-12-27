@@ -118,6 +118,63 @@ test('only a mail with its own colours is shown on white paper', async ({ page }
   expect(await backdrop(page)).toBe('rgb(255, 255, 255)');
 });
 
+test('a mail laid out by its style block keeps it, and follows the width of the frame', async ({ page }) => {
+  test.skip(before);
+  await open(page, 'City Library');
+  const mail = body(page);
+  expect(await backdrop(page)).toBe('rgb(238, 241, 245)');
+  await expect(mail.locator('p.title')).toHaveCSS('color', 'rgb(122, 46, 46)');
+  // The sender's dark variant would follow the device, not the page it is on.
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await expect(mail.locator('.shell')).toHaveCSS('background-color', 'rgb(255, 255, 255)');
+  await expect(mail.locator('p.notice')).toHaveCSS('position', 'static');
+
+  // The reading pane is narrow in every project, so the wide layout needs a wider window.
+  const phone = mail.getByText('Shown on a narrow screen');
+  const columns = () => Promise.all(['The Long Garden', 'Tide Tables'].map((text) => mail.getByText(text).boundingBox()));
+  expect(await mail.locator('html').evaluate(() => innerWidth)).toBeLessThanOrEqual(600);
+  await expect(phone).toBeVisible();
+  let [one, two] = await columns();
+  expect(two.y).toBeGreaterThan(one.y + one.height - 1);
+
+  await page.setViewportSize({ width: 2200, height: 900 });
+  await expect(phone).toBeHidden();
+  expect(await mail.locator('html').evaluate(() => innerWidth)).toBeGreaterThan(600);
+  [one, two] = await columns();
+  expect(Math.abs(two.y - one.y)).toBeLessThan(2);
+  expect(two.x).toBeGreaterThan(one.x + one.width - 1);
+  await page.screenshot({ path: join(shots, `email-city-library-wide-${test.info().project.name}.png`) });
+
+  // Not even after the reader asked for pictures: this mail has none.
+  await page.waitForTimeout(500);
+  expect(hits).toEqual([]);
+});
+
+test('mails printed together keep their styles apart', async ({ page }) => {
+  test.skip(before);
+  // The frame is taken away once printing is over; this keeps it to look at.
+  await page.evaluate(() => { HTMLIFrameElement.prototype.remove = () => {}; });
+  for (const from of ['City Library', 'Town Hall', 'Robin']) {
+    await page.locator('.inbox-row').filter({ has: page.getByText(from, { exact: true }) }).locator('.inbox-checkbox').check();
+  }
+  await page.getByRole('button', { name: 'Print', exact: true }).first().click();
+  const paper = page.frameLocator('iframe.print-frame');
+  await expect(paper.locator('article')).toHaveCount(3);
+  await expect(paper.locator('p.title', { hasText: 'Due this week' })).toHaveCSS('color', 'rgb(122, 46, 46)');
+  await expect(paper.locator('p.title', { hasText: 'Road works' })).toHaveCSS('color', 'rgb(29, 79, 145)');
+  await expect(paper.getByText('Shall we have lunch on')).toHaveCSS('color', 'rgb(17, 17, 17)');
+  // A rule reaches its own mail, and neither the others nor KyPost's headings around them.
+  await expect(paper.getByText('Not shown')).toHaveCSS('display', 'none');
+  for (const part of ['article', 'article > h2', 'article > .mail']) {
+    for (const found of await paper.locator(part).all()) {
+      await expect(found).not.toHaveCSS('display', 'none');
+      await expect(found).toHaveCSS('color', 'rgb(17, 17, 17)');
+      await expect(found).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+    }
+  }
+  expect(hits).toEqual([]);
+});
+
 test('a wide mail scrolls inside its own card, and preformatted text wraps', async ({ page }) => {
   test.skip(before);
   await open(page, 'Stock Desk');
