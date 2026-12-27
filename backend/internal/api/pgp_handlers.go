@@ -106,7 +106,7 @@ func (s *Server) handlePGPIdentity(w http.ResponseWriter, r *http.Request) {
 		if !s.requirePGPStepUp(w, r, ac.UserID, req.AuthSecret) {
 			return
 		}
-		u, err := s.users.ClearPGPIdentity(ac.UserID, req.ExpectedRevision)
+		u, err := s.clearPGPIdentity(r.Context(), ac.UserID, req.ExpectedRevision)
 		if err != nil {
 			writeUserStoreError(w, err)
 			return

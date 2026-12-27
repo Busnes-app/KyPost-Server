@@ -3,6 +3,7 @@ import { getJSON, toErrorMessage } from "../api/client";
 import { reauthenticate, reauthenticateWithSSO } from "../api/auth";
 import { useAuth } from "../auth";
 import { ACCOUNT_NAME } from "../brand";
+import { reloadPage } from "../lib/reloadHold";
 
 /**
  * Holds back a screen until the person at the keyboard re-proves the account
@@ -83,7 +84,7 @@ export function ReauthGate({ what, children }: Props) {
   useEffect(() => {
     if (!confirmed) return;
     const remaining = Math.max(0, confirmedAt + CONFIRMATION_WINDOW_MS - Date.now());
-    const timer = window.setTimeout(() => window.location.reload(), remaining);
+    const timer = window.setTimeout(reloadPage, remaining);
     return () => window.clearTimeout(timer);
   }, [confirmed]);
 

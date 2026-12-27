@@ -369,6 +369,15 @@ func seedExport(fx *orgFixture, m orgMember) string {
 	return id
 }
 
+func seedExportRun(fx *orgFixture, m orgMember) string {
+	id := newID(fx)
+	g := exportGrant{User: m.ID, Session: sessionHash("session-token-" + m.ID), Mailbox: m.ID, Format: "messages", Correlation: id, Expires: time.Now().Add(5 * time.Minute)}
+	if err := fx.srv.putExportGrant(id, g); err != nil {
+		fx.t.Fatal(err)
+	}
+	return id
+}
+
 func seedImport(imap bool) func(*orgFixture, orgMember) string {
 	return func(fx *orgFixture, m orgMember) string {
 		id := newID(fx)
@@ -394,8 +403,11 @@ var crossOrgCases = map[string]crossOrgCase{
 	"DELETE /api/auth/oidc/step-up/{id}":                        {seed: seedStepUp, missing: missingUUID},
 	"GET /api/mail/flags/{ref}":                                 {seed: seedFlag, missing: missingUUID},
 	"PUT /api/addresses/masked/{address}":                       {seed: seedMasked, missing: "never-issued@example.test", body: `{"note":"x"}`},
+	"PUT /api/addresses/masked/{address}/key":                   {seed: seedMasked, missing: "never-issued@example.test", body: `{}`, control: -1},
 	"DELETE /api/addresses/masked/{address}":                    {seed: seedMasked, missing: "never-issued@example.test"},
 	"GET /api/export/{token}":                                   {seed: seedExport, missing: missingUUID, control: -1},
+	"GET /api/export/{token}/messages":                          {seed: seedExportRun, missing: missingUUID, control: -1},
+	"DELETE /api/export/{token}":                                {seed: seedExportRun, missing: missingUUID},
 	"POST /api/import/{token}":                                  {seed: seedImport(false), missing: missingUUID, control: -1},
 	"POST /api/import/imap/{token}/folders":                     {seed: seedImport(true), missing: missingUUID, body: `{"password":"x"}`, control: -1},
 	"POST /api/import/imap/{token}/start":                       {seed: seedImport(true), missing: missingUUID, body: `{"password":"x"}`, control: -1},

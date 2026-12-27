@@ -38,7 +38,9 @@ be abused in these ways:
   - None of the user's own addresses is in To or Cc. A plus address of an own
     address (`you+tag@`) counts as that address; a masked address never counts,
     because the reply comes from the account address and would reveal it.
-  - Native mail whose delivery receipt names a masked address, whatever To/Cc say.
+  - Native mail whose delivery receipt names a masked address, with a plus tag or without, whatever To/Cc say.
+  - Native mail without a delivery receipt, such as an import, when the account has masked addresses: nobody can
+    tell whether it came to one.
   - There is no single From address, or no well-formed `Message-ID`.
 
   Every reply carries `Auto-Submitted: auto-replied`. The single-tenant reply

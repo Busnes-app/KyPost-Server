@@ -21,6 +21,11 @@ export const CODE_NOTICE = profile !== "ky" ? `Code not verified: you're trustin
  */
 export const HOSTED_MAIL_DOMAIN = __KY_BRAND__ === "krotri" ? "krotrimail.com" : "";
 
+/** What the hosted service calls masked addresses; the self-hosted build keeps the plain name. */
+export const MASKED = profile !== "ky"
+  ? { heading: `${footer.suite} Private Address`, one: "private address", many: "private addresses", kind: "Private" }
+  : { heading: "Masked addresses", one: "masked address", many: "masked addresses", kind: "Masked" };
+
 export const APP_NAME = brand.products.kypost.name;
 export const DRIVE_NAME = brand.products.kydrive.name;
 export const CALENDAR_NAME = brand.products.kycalendar.name;

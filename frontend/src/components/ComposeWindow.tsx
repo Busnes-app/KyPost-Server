@@ -15,7 +15,7 @@ import { CloseIcon } from "../pages/read/icons";
 import { useMailboxes, type UserMailbox } from "../app/mailboxes";
 import { openNewMeeting } from "../lib/meetingLink";
 import { ComposeDrive, DriveAttachMenu } from "./ComposeDrive";
-import { APP_NAME, DRIVE_NAME } from "../brand";
+import { APP_NAME, DRIVE_NAME, MASKED } from "../brand";
 
 /** Said when Close was pressed and the text could not be stored. */
 const CLOSE_BLOCKED: Record<CloseBlocked, string> = {
@@ -49,7 +49,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
     composeFrom, setComposeFrom, composeFromChoices, composeFromRequired, composeAccountOnly, sendAsOptions,
     composeTo, setComposeTo, composeCc, setComposeCc, composeBcc, setComposeBcc, addTokenToField,
     composeSubject, setComposeSubject, composeAttachments, removeComposeAttachment, handleAttachmentPick, composeFilesBlocked,
-    composeEncrypt, setComposeEncrypt, setComposeEncryptOverridden, composeSign, composeFromMasked, setComposeSign, composeSignOverridden,
+    composeEncrypt, setComposeEncrypt, setComposeEncryptOverridden, composeSign, composeFromMasked, composeCheckText, textChecked, setComposeSign, composeSignOverridden,
     composeSendLinkForKeyless, setComposeSendLinkForKeyless, composeRecipientTiers, composeRecipientKeyWarning, composeQuantumWarning, composeHosted, composeCopies, composeCannotMix, composeCanSplit, splitCompose, sendWithoutBrokenKeys,
     composeUnlockOpen, setComposeUnlockOpen, composeSnapshotPending, restoreComposeSnapshot, settleSendAfterUnlock,
     quillEditorRef, attachmentInputRef,
@@ -191,6 +191,12 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
             />
             {composeSuccess ? <p className="notice notice-success" style={{ margin: 0 }}>{composeSuccess}</p> : null}
             {composeNotice ? <p className="notice notice-warning">{composeNotice}</p> : null}
+            {composeCheckText === true ? (
+              <div className="notice notice-warning" role="alert">
+                <p style={{ margin: 0 }}>This message comes from a {MASKED.one}. Take out anything that names you, such as a signature.</p>
+                <button type="button" onClick={textChecked}>I've checked the text</button>
+              </div>
+            ) : null}
             <div role="status">{composeAutosaveFailed ? <p className="notice notice-warning">Autosave unavailable. Keep this window open and copy your text somewhere safe before leaving.</p> : null}</div>
 
             <div className="compose-form-grid">
@@ -335,7 +341,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                   Sign
                 </label>
                 {!composeSign ? <span className="ky-status">Unsigned</span> : null}
-                {composeFromMasked === true ? <span id="compose-sign-masked" className="compose-files-blocked">Mail from a masked address isn't signed: a signature would name your key.</span> : null}
+                {composeFromMasked === true ? <span id="compose-sign-masked" className="compose-files-blocked">Mail from a {MASKED.one} isn't signed: a signature would name your key.</span> : null}
                 {composeHosted === true ? (composeSendLinkForKeyless || (composeCopies?.readable.length ?? 0) > 0) && (
                   <label
                     style={{ display: "flex", alignItems: "center", gap: 4, fontSize: "0.85rem" }}

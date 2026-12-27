@@ -82,6 +82,10 @@ type User struct {
 	// CredentialGeneration and cleared once the older sessions and agent tokens
 	// are deleted; the API sweeper retries it until then, restarts included.
 	CredentialCleanupPending bool `json:"credentialCleanupPending,omitempty"`
+	// AddressKeysOwed is set in the write that deletes a key naming an address
+	// secret, and cleared once the records of the account's address keys are
+	// deleted too. Private; never in Public().
+	AddressKeysOwed bool `json:"addressKeysOwed,omitempty"`
 	// SendQuota overrides the install-wide quota for this account; nil uses it.
 	SendQuota *config.SendQuota `json:"sendQuota,omitempty"`
 	// KeySetupRequired is an administrator's "Require key setup": the account
@@ -2324,9 +2328,13 @@ func (s *Store) DeletePGPWrappedEnvelope(id, slot string, expectedRevision *uint
 	})
 }
 
-// ClearPGPIdentity removes a user's PGP identity entirely.
+// ClearPGPIdentity removes a user's PGP identity entirely. The records of the
+// address keys calculated from it are the caller's to delete (AddressKeysOwed).
 func (s *Store) ClearPGPIdentity(id string, expectedRevision *uint64) (User, error) {
 	return s.mutatePGP(id, expectedRevision, func(u *User) error {
+		if u.PGPKeyring != nil && u.PGPKeyring.AddressSecret != "" {
+			u.AddressKeysOwed = true
+		}
 		u.PGPKeyring = nil
 		u.PGPFingerprint = ""
 		u.PGPKeyID = ""
@@ -2342,6 +2350,15 @@ func (s *Store) ClearPGPIdentity(id string, expectedRevision *uint64) (User, err
 		u.PGPWrappedEnvelopes = nil
 		return nil
 	})
+}
+
+// ClearAddressKeysOwed records that the account's address keys are deleted.
+func (s *Store) ClearAddressKeysOwed(id string) error {
+	_, err := s.mutate(id, func(u *User) error {
+		u.AddressKeysOwed = false
+		return nil
+	})
+	return err
 }
 
 // ReplaceRecoveryCodes overwrites the stored recovery-code hashes (used when a

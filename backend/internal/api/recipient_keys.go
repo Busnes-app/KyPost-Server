@@ -15,10 +15,13 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/ProtonMail/go-crypto/openpgp"
+	"github.com/ProtonMail/go-crypto/openpgp/armor"
 	"golang.org/x/net/idna"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -30,11 +33,8 @@ import (
 // WKD key replaces it.
 func (s *Server) internalKeys(ctx context.Context, asker string, addresses []string, preferV6 bool) (map[string]resolvedKey, error) {
 	out := map[string]resolvedKey{}
-	err := s.internalAccounts(ctx, asker, addresses, func(address string, u *users.User) error {
-		rk, err := resolvedKey{Tier: tierNone}, error(nil)
-		if u != nil {
-			rk, err = s.accountKey(*u, preferV6)
-		}
+	err := s.internalAccounts(ctx, asker, addresses, func(address string, u *users.User, masked string) error {
+		rk, err := s.recipientKey(ctx, asker, u, masked, preferV6)
 		out[address] = rk
 		return err
 	})
@@ -44,9 +44,75 @@ func (s *Server) internalKeys(ctx context.Context, asker string, addresses []str
 	return out, nil
 }
 
+// recipientKey is the key of an address as keyHolderOf found it: accountKey, or for a masked
+// address the key of its own that its owner's webmail published, which nothing ties to the
+// account. A masked address without one has tierNone.
+//
+// Like the reads before it, it costs an address without a key as much as a masked one: the
+// asker's own list is read then, and not used. Whether the owner's devices are ready for v6
+// isn't asked for a masked address: the answer would tell something about the account.
+func (s *Server) recipientKey(ctx context.Context, asker string, u *users.User, masked string, preferV6 bool) (resolvedKey, error) {
+	none := resolvedKey{Tier: tierNone}
+	if u != nil && masked == "" {
+		if rk, err := s.accountKey(*u, preferV6); err != nil || rk.Usable {
+			return rk, err
+		}
+	}
+	id, address := asker, "none"
+	if masked != "" {
+		id, address = u.ID, masked
+	}
+	if id == "" {
+		return none, nil
+	}
+	keyRead("store")
+	store, err := s.userStore(id)
+	var k state.AddressKey
+	found := false
+	if err == nil {
+		k, found, err = store.PublishedAddressKey(ctx, address)
+	}
+	if err := ctx.Err(); err != nil {
+		return none, err
+	}
+	switch {
+	case masked == "":
+		return none, nil // the asker's own, read for the time only
+	case err != nil:
+		return none, err
+	case !found, u.PGPProtection() != users.PGPProtectionClient, u.PGPKeyring == nil, k.Secret != u.PGPKeyring.AddressSecret:
+		return none, nil // none yet, or calculated from a secret the account no longer has or uses
+	}
+	certificate, fingerprint, selected := k.V4Certificate, k.V4, "v4"
+	if preferV6 {
+		certificate, fingerprint, selected = k.V6Certificate, k.V6, "pq"
+	}
+	armored, err := armorCertificate(certificate)
+	if err != nil {
+		return none, err
+	}
+	return resolvedKey{Armored: armored, Fingerprint: fingerprint, Tier: tierContactVerified, Usable: true, Capability: "pq", SelectedCapability: selected, masked: true}, nil
+}
+
+// armorCertificate writes the bytes as they are, so that the owner can compare them.
+func armorCertificate(certificate []byte) (string, error) {
+	var b strings.Builder
+	w, err := armor.Encode(&b, openpgp.PublicKeyType, nil)
+	if err != nil {
+		return "", err
+	}
+	if _, err := w.Write(certificate); err != nil {
+		return "", err
+	}
+	if err := w.Close(); err != nil { // writes the end of the text
+		return "", err
+	}
+	return b.String(), nil
+}
+
 // internalAccounts is the one classification of a hosted cell's addresses. It calls visit
 // once for each address on a mail domain the cell has configured, with the account whose
-// key it may have (keyOwnerOf), or nil for none.
+// key it may have, or nil for none, and for a masked address that address (keyHolderOf).
 //
 // An error means that at least one address could not be told, which is never "no key", and
 // what visit was told is void: callers send nothing. A domain that is not verified yet is
@@ -54,7 +120,7 @@ func (s *Server) internalKeys(ctx context.Context, asker string, addresses []str
 // are read again at the end, so they and the ledger make one reading. No refusal of the
 // ledger is read as an answer either, since it reports failed reads as refusals too
 // (sso.ErrNativeProvisioning).
-func (s *Server) internalAccounts(ctx context.Context, asker string, addresses []string, visit func(address string, u *users.User) error) error {
+func (s *Server) internalAccounts(ctx context.Context, asker string, addresses []string, visit func(address string, u *users.User, masked string) error) error {
 	set, err := s.nativeDomains.ReadSet()
 	if err != nil {
 		return err
@@ -77,7 +143,7 @@ func (s *Server) internalAccounts(ctx context.Context, asker string, addresses [
 		address = asked
 		clean, parseErr := asciiAddress(asked)
 		if errors.Is(parseErr, errNoASCIIDomain) {
-			if err := visit(asked, nil); err != nil { // nobody can tell whose it is: no key, never outside
+			if err := visit(asked, nil, ""); err != nil { // nobody can tell whose it is: no key, never outside
 				return &unreadableAddress{asked, err}
 			}
 			continue
@@ -94,19 +160,20 @@ func (s *Server) internalAccounts(ctx context.Context, asker string, addresses [
 			continue // served elsewhere now; the ledger keeps its old addresses
 		}
 		var u *users.User
+		masked := ""
 		if parseErr == nil {
 			reader := asker
 			if !own {
 				reader = "" // only whether the ledger has it
 			}
-			hosted, owner, err := s.keyOwnerOf(ctx, reader, address)
+			hosted, owner, base, err := s.keyHolderOf(ctx, reader, address)
 			if err == nil && hosted && !own {
 				err = fmt.Errorf("the ledger has an address on %s, which is no mail domain of this server", name)
 			}
 			if err != nil {
 				return &unreadableAddress{asked, err}
 			}
-			u = owner
+			u, masked = owner, base
 		}
 		if !own {
 			continue
@@ -114,7 +181,7 @@ func (s *Server) internalAccounts(ctx context.Context, asker string, addresses [
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := visit(asked, u); err != nil {
+		if err := visit(asked, u, masked); err != nil {
 			return &unreadableAddress{asked, err}
 		}
 	}

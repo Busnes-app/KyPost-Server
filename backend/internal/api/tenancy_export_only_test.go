@@ -123,7 +123,7 @@ func filesOf(t *testing.T, srv *Server) map[string][32]byte {
 // that opens it, and no allowance to write a first one.
 func TestExportOnlySessionWritesNothing(t *testing.T) {
 	// What isn't a read changes the session or prepares the download, not the data.
-	others := []string{"DELETE /api/auth/oidc/step-up/{id}", "POST /api/auth/logout", "POST /api/auth/oidc/step-up", "POST /api/auth/sso/keyring-binding", "POST /api/export"}
+	others := []string{"DELETE /api/auth/oidc/step-up/{id}", "DELETE /api/export/{token}", "POST /api/auth/logout", "POST /api/auth/oidc/step-up", "POST /api/auth/sso/keyring-binding", "POST /api/export"}
 	var got []string
 	for route := range exportOnlyRoutes {
 		if !strings.HasPrefix(route, "GET ") {
@@ -195,6 +195,7 @@ func TestExportOnlySessionWritesNothing(t *testing.T) {
 				t.Fatal("an export-only session may write a first key")
 			}
 			reads := map[string]string{
+				"GET /api/addresses/keys":            "/api/addresses/keys",
 				"GET /api/contact-book":              "/api/contact-book",
 				"GET /api/contact-book/photos/{ref}": "/api/contact-book/photos/" + photo,
 			}

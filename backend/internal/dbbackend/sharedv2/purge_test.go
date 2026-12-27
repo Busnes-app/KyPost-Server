@@ -450,6 +450,8 @@ func TestRuntimeDeleteDeniedOnParentTables(t *testing.T) {
 		`SELECT count(*) FROM kypost_user_state.processed WHERE org_id = 'orgB'`:                               1,
 		`SELECT count(*) FROM kypost_user_state.pending_notifications WHERE org_id = 'orgA'`:                   0,
 		`SELECT count(*) FROM kypost_user_state.pending_notifications WHERE org_id = 'orgB'`:                   1,
+		`SELECT count(*) FROM kypost_user_state.address_keys WHERE org_id = 'orgA'`:                            0,
+		`SELECT count(*) FROM kypost_user_state.address_keys WHERE org_id = 'orgB'`:                            1,
 		`SELECT count(*) FROM kypost_tenancy.org_purges WHERE org_id = 'orgA' AND auth_order_hash IS NOT NULL`: 1,
 	} {
 		if n := count(t, e.super, sql); n != want {
