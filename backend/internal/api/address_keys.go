@@ -192,14 +192,14 @@ func (s *Server) handleAddressKeyPublish(w http.ResponseWriter, r *http.Request)
 		if k, err = addressKeyOf(address, req.Version, req.Secret, req.Certificates); err != nil {
 			return err
 		}
-		u, err := s.users.Get(userID)
+		u, err := s.users.Get(ac.UserID)
 		if err != nil {
 			return err
 		}
 		if u.PGPProtection() != users.PGPProtectionClient || u.PGPKeyring == nil || u.PGPKeyring.AddressSecret != k.Secret {
 			return errAddressKeySecret
 		}
-		store, err := s.userStore(userID)
+		store, err := s.userStore(ac.UserID)
 		if err != nil {
 			return err
 		}

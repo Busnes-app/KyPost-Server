@@ -336,7 +336,7 @@ func (s *Server) writeAddresses(w http.ResponseWriter, r *http.Request, userID s
 	domains, domainErr := s.maskedDomains()
 	ac, _ := authFromContext(r)
 	caps, capsErr := s.maskedCapsFor(r.Context(), ac.OrgID)
-	store, storeErr := s.userStore(userID)
+	store, storeErr := s.userStore(ac.UserID)
 	if err != nil || domainErr != nil || capsErr != nil || storeErr != nil {
 		http.Error(w, "address settings unreadable", http.StatusServiceUnavailable)
 		return
