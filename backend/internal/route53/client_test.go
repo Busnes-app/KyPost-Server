@@ -89,7 +89,7 @@ func (f *fakeAWS) list(w http.ResponseWriter, name, kind string) {
 	if kind == "" { // from the start of the zone
 		from = ""
 	}
-	left := 0
+	left, next := 0, ""
 	all := append([]recordSet{{Name: f.apex + ".", Type: "NS", TTL: 9, Records: []record{{"ns."}}}, {Name: f.apex + ".", Type: "SOA", TTL: 9, Records: []record{{"soa"}}}}, f.sets...)
 	slices.SortFunc(all, func(a, b recordSet) int { return strings.Compare(key(a), key(b)) })
 	fmt.Fprintf(w, `<?xml version="1.0"?><ListResourceRecordSetsResponse xmlns=%q><ResourceRecordSets>`, xmlns)
@@ -103,9 +103,11 @@ func (f *fakeAWS) list(w http.ResponseWriter, name, kind string) {
 				recordSet
 			}{recordSet: s})
 			_, _ = w.Write(raw)
+		} else if left == 2 {
+			next = "<NextRecordName>" + s.Name + "</NextRecordName><NextRecordType>" + s.Type + "</NextRecordType>"
 		}
 	}
-	fmt.Fprintf(w, `</ResourceRecordSets><IsTruncated>%v</IsTruncated><MaxItems>1</MaxItems></ListResourceRecordSetsResponse>`, left > 1)
+	fmt.Fprintf(w, `</ResourceRecordSets><IsTruncated>%v</IsTruncated>%s<MaxItems>1</MaxItems></ListResourceRecordSetsResponse>`, left > 1, next)
 }
 
 func (f *fakeAWS) change(w http.ResponseWriter, body []byte) {
@@ -232,7 +234,7 @@ func TestAnotherRecordSetIsNotIt(t *testing.T) {
 		t.Error("the SOA record of another zone counts")
 	}
 	f.answer = func(w http.ResponseWriter, _ *http.Request) bool {
-		fmt.Fprint(w, `<ListResourceRecordSetsResponse><IsTruncated>false</IsTruncated><MaxItems>1</MaxItems></ListResourceRecordSetsResponse>`)
+		fmt.Fprint(w, `<ListResourceRecordSetsResponse><ResourceRecordSets/><IsTruncated>false</IsTruncated><MaxItems>1</MaxItems></ListResourceRecordSetsResponse>`)
 		return true
 	}
 	if _, err := c.Get(t.Context(), testName); err == nil {
@@ -243,6 +245,28 @@ func TestAnotherRecordSetIsNotIt(t *testing.T) {
 	if got, err := c.Get(t.Context(), testName); err != nil || got != nil {
 		t.Error("another type counts:", got, err)
 	}
+	list("k1."+strings.Repeat("b", 52)+"."+testSuffix, "A")
+	if got, err := c.Get(t.Context(), testName); err != nil || got != nil {
+		t.Error("a later name counts:", got, err)
+	}
+	// Route 53 answers from the name and type asked for on. A record set before them is no
+	// answer to the question, so it doesn't say "no record".
+	for name, kind := range map[string]string{
+		testName:            "NS",
+		"k0" + testName[2:]: "TXT",
+		testName[3:]:        "TXT",
+		"k1." + strings.Repeat("2", 52) + "." + testSuffix: "TXT",
+		testSuffix: "SOA",
+		"z.a.test": "TXT",
+	} {
+		list(name, kind)
+		if got, err := c.Get(t.Context(), testName); err == nil {
+			t.Errorf("%s %s says there is no record: %v", name, kind, got)
+		}
+		if c.Delete(t.Context(), testName, every) == nil {
+			t.Errorf("%s %s says it is deleted", name, kind)
+		}
+	}
 }
 
 // "No record" lets a purge destroy keys, so only a whole answer says it.
@@ -250,13 +274,21 @@ func TestOddAnswersAreErrors(t *testing.T) {
 	c, f := newFake(t)
 	c.zoneOK = true
 	const set = `<ResourceRecordSet><Name>z.test.</Name><Type>TXT</Type></ResourceRecordSet>`
+	const more = `<IsTruncated>true</IsTruncated><MaxItems>1</MaxItems>`
+	const next = `<NextRecordName>zz.test.</NextRecordName><NextRecordType>A</NextRecordType>`
 	odd := map[string]string{
 		"nothing in it":         ``,
-		"no MaxItems":           `<IsTruncated>false</IsTruncated>`,
-		"another MaxItems":      `<IsTruncated>false</IsTruncated><MaxItems>2</MaxItems>`,
-		"no IsTruncated":        `<MaxItems>1</MaxItems>`,
-		"another IsTruncated":   `<IsTruncated>no</IsTruncated><MaxItems>1</MaxItems>`,
-		"more, but none here":   `<IsTruncated>true</IsTruncated><MaxItems>1</MaxItems>`,
+		"no list":               `<IsTruncated>false</IsTruncated><MaxItems>1</MaxItems>`,
+		"no MaxItems":           `<ResourceRecordSets/><IsTruncated>false</IsTruncated>`,
+		"another MaxItems":      `<ResourceRecordSets/><IsTruncated>false</IsTruncated><MaxItems>2</MaxItems>`,
+		"no IsTruncated":        `<ResourceRecordSets/><MaxItems>1</MaxItems>`,
+		"another IsTruncated":   `<ResourceRecordSets/><IsTruncated>no</IsTruncated><MaxItems>1</MaxItems>`,
+		"more, but none here":   `<ResourceRecordSets/>` + next + more,
+		"more, but not what":    `<ResourceRecordSets>` + set + `</ResourceRecordSets>` + more,
+		"more, without a type":  `<ResourceRecordSets>` + set + `</ResourceRecordSets><NextRecordName>zz.test.</NextRecordName>` + more,
+		"more, without a name":  `<ResourceRecordSets>` + set + `</ResourceRecordSets><NextRecordType>A</NextRecordType>` + more,
+		"an end with a next":    `<ResourceRecordSets/><NextRecordName>zz.test.</NextRecordName><IsTruncated>false</IsTruncated><MaxItems>1</MaxItems>`,
+		"an end with a type":    `<ResourceRecordSets/><NextRecordType>A</NextRecordType><IsTruncated>false</IsTruncated><MaxItems>1</MaxItems>`,
 		"two of at most one":    `<ResourceRecordSets>` + set + set + `</ResourceRecordSets><IsTruncated>false</IsTruncated><MaxItems>1</MaxItems>`,
 		"a record without name": `<ResourceRecordSets><ResourceRecordSet><Type>TXT</Type></ResourceRecordSet></ResourceRecordSets><IsTruncated>false</IsTruncated><MaxItems>1</MaxItems>`,
 		"a record without type": `<ResourceRecordSets><ResourceRecordSet><Name>z.test.</Name></ResourceRecordSet></ResourceRecordSets><IsTruncated>false</IsTruncated><MaxItems>1</MaxItems>`,
@@ -272,9 +304,15 @@ func TestOddAnswersAreErrors(t *testing.T) {
 			t.Errorf("%s: counts as deleted", what)
 		}
 	}
-	body = `<ListResourceRecordSetsResponse><IsTruncated>false</IsTruncated><MaxItems>1</MaxItems></ListResourceRecordSetsResponse>`
+	for _, list := range []string{`<ResourceRecordSets/>`, `<ResourceRecordSets></ResourceRecordSets>`, "<ResourceRecordSets>\n</ResourceRecordSets>"} {
+		body = `<ListResourceRecordSetsResponse>` + list + `<IsTruncated>false</IsTruncated><MaxItems>1</MaxItems></ListResourceRecordSetsResponse>`
+		if got, err := c.Get(t.Context(), testName); err != nil || got != nil {
+			t.Error("the end of the zone:", got, err)
+		}
+	}
+	body = `<ListResourceRecordSetsResponse><ResourceRecordSets>` + set + `</ResourceRecordSets>` + next + more + `</ListResourceRecordSetsResponse>`
 	if got, err := c.Get(t.Context(), testName); err != nil || got != nil {
-		t.Error("the end of the zone:", got, err)
+		t.Error("a later record with more to come:", got, err)
 	}
 	for _, inner := range []string{``, `<ChangeInfo><Id>/change/C1</Id></ChangeInfo>`, `<ChangeInfo><Status>PENDING</Status></ChangeInfo>`, `<ChangeInfo><Id>/change/C1</Id><Status>FAILED</Status></ChangeInfo>`} {
 		body = `<ChangeResourceRecordSetsResponse>` + inner + `</ChangeResourceRecordSetsResponse>`
@@ -400,7 +438,7 @@ func TestErrorsHoldNoSecretAndNoDetail(t *testing.T) {
 	answers(func(w http.ResponseWriter) { fmt.Fprint(w, "<html></html>") })
 	check("another document", "no readable answer")
 	answers(func(w http.ResponseWriter) {
-		fmt.Fprint(w, `<ListResourceRecordSetsResponse><IsTruncated>false</IsTruncated><MaxItems>1</MaxItems></ListResourceRecordSetsResponse>`+strings.Repeat(" ", maxAnswer))
+		fmt.Fprint(w, `<ListResourceRecordSetsResponse><ResourceRecordSets/><IsTruncated>false</IsTruncated><MaxItems>1</MaxItems></ListResourceRecordSetsResponse>`+strings.Repeat(" ", maxAnswer))
 	})
 	check("too long", "no readable answer")
 	c.endpoint = "https://127.0.0.1:1"

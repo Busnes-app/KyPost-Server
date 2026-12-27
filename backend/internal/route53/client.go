@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -83,28 +84,46 @@ type recordSet struct {
 	Records []record `xml:"ResourceRecords>ResourceRecord"`
 }
 
-// listAnswer is asked for one record set. The three fields besides Sets are in every answer.
+// listAnswer is asked for one record set. Every answer has List, Truncated and Max, and one
+// with more to come names the next record set.
 type listAnswer struct {
-	XMLName   xml.Name    `xml:"ListResourceRecordSetsResponse"`
-	Sets      []recordSet `xml:"ResourceRecordSets>ResourceRecordSet"`
-	Truncated string      `xml:"IsTruncated"`
-	Max       string      `xml:"MaxItems"`
+	XMLName xml.Name `xml:"ListResourceRecordSetsResponse"`
+	List    *struct {
+		Sets []recordSet `xml:"ResourceRecordSet"`
+	} `xml:"ResourceRecordSets"`
+	Truncated string `xml:"IsTruncated"`
+	NextName  string `xml:"NextRecordName"`
+	NextType  string `xml:"NextRecordType"`
+	Max       string `xml:"MaxItems"`
 }
 
 // set is the one record set of the answer, nil at the end of the zone. An answer that is not
 // whole is an error, as "no record" lets a caller destroy keys.
 func (a listAnswer) set() (*recordSet, error) {
-	more := a.Truncated == "true"
-	if a.Max != "1" || !more && a.Truncated != "false" || len(a.Sets) > 1 || len(a.Sets) == 0 && more {
+	switch {
+	case a.List == nil || a.Max != "1" || len(a.List.Sets) > 1:
 		return nil, errUnreadable
-	}
-	if len(a.Sets) == 0 {
+	case a.Truncated == "true" && (len(a.List.Sets) == 0 || a.NextName == "" || a.NextType == ""):
+		return nil, errUnreadable
+	case a.Truncated != "true" && (a.Truncated != "false" || a.NextName != "" || a.NextType != ""):
+		return nil, errUnreadable
+	case len(a.List.Sets) == 0:
 		return nil, nil
-	}
-	if a.Sets[0].Name == "" || a.Sets[0].Type == "" {
+	case a.List.Sets[0].Type == "":
 		return nil, errUnreadable
 	}
-	return &a.Sets[0], nil
+	return &a.List.Sets[0], nil
+}
+
+// order compares two record sets as a zone's list does: by name, its last label first, then
+// by type.
+func order(name, kind, name2, kind2 string) int {
+	reversed := func(n string) []string {
+		l := strings.Split(strings.TrimSuffix(n, "."), ".")
+		slices.Reverse(l)
+		return l
+	}
+	return cmp.Or(slices.Compare(reversed(name), reversed(name2)), strings.Compare(kind, kind2))
 }
 
 type changeRequest struct {
@@ -183,8 +202,14 @@ func (c *Client) first(ctx context.Context, name, kind string) (*recordSet, erro
 		return nil, err
 	}
 	set, err := list.set()
-	if err != nil || set == nil || set.Name != name+"." || set.Type != kind {
+	if err != nil || set == nil {
 		return nil, err
+	}
+	switch at := order(set.Name, set.Type, name, kind); {
+	case at < 0: // not the answer to this question, so it doesn't say that the record is absent
+		return nil, errUnreadable
+	case at > 0:
+		return nil, nil
 	}
 	return set, nil
 }

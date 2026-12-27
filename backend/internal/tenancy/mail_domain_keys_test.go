@@ -956,7 +956,7 @@ func TestDomainKeeperSharesItsTime(t *testing.T) {
 	all[0].State, all[0].Revision, all[0].Label = DomainRemoved, 2, f.labels[all[0].ID]
 	applyDomains(t, f.g, f.now, all[0])
 	f.k.DNS, f.k.step = slowDNS{f.zone, 50 * time.Millisecond}, 100*time.Millisecond
-	if err := f.run(); err != nil {
+	if err := f.run(); !errors.Is(err, errStepOver) || strings.Contains(err.Error(), "deadline") {
 		t.Fatal(err)
 	}
 	due := func() string {
@@ -979,7 +979,7 @@ func TestDomainKeeperSharesItsTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.k.step = time.Nanosecond
-	if err := f.run(); err != nil || len(f.zone.records) != n-1 {
+	if err := f.run(); !errors.Is(err, errStepOver) || len(f.zone.records) != n-1 {
 		t.Error("removed after the time was over:", err, len(f.zone.records))
 	}
 	// An erasure is all or nothing, whatever time it takes.
@@ -987,6 +987,103 @@ func TestDomainKeeperSharesItsTime(t *testing.T) {
 	if err := f.k.PurgeOrg(t.Context(), orgOne); err != nil || len(f.zone.records) != 0 {
 		t.Error("purged with records left:", err, len(f.zone.records))
 	}
+}
+
+// The deadline of a step also ends what has begun, however slow the provider is, and what it
+// cuts off is no failed check. Passes that are cut off still get everything done.
+func TestDomainKeeperEndsWhatItBegan(t *testing.T) {
+	f := newKeeper(t)
+	const n = 8
+	all := []MailDomain{}
+	for i := range n {
+		d := binding(i+1, orgOne, fmt.Sprintf("d%d.example", i), DomainVerified, 1)
+		f.zone.public[d.ProofName] = dnscheck.Answer{Result: dnscheck.Found, TXT: []string{d.Proof}, TTL: time.Minute}
+		all = append(all, d)
+	}
+	applyDomains(t, f.g, f.now, all...)
+	slow := &slowPublisher{f.k.Publisher, 40 * time.Millisecond, make(chan struct{}, 1)}
+	f.k.Publisher, f.k.step = slow, 200*time.Millisecond
+	passes := func(what string, done func() bool) {
+		t.Helper()
+		for range 60 {
+			start := time.Now()
+			err := f.run()
+			if took := time.Since(start); took > 10*time.Second {
+				t.Fatal(what, "took", took)
+			}
+			if done() {
+				return
+			}
+			if !errors.Is(err, errStepOver) || strings.Contains(err.Error(), "deadline") {
+				t.Fatal(what, err)
+			}
+			f.now = f.now.Add(domainCheckEvery)
+		}
+		t.Fatal(what, "never done")
+	}
+	passes("publishing", func() bool {
+		return f.one(`SELECT count(*) FROM mail_domain_keys WHERE published_at > 0`) == fmt.Sprint(n)
+	})
+	f.now = f.now.Add(publishSettled)
+	for i := range all {
+		all[i].State, all[i].Revision, all[i].Label = DomainRemoved, 2, f.labels[all[i].ID]
+	}
+	applyDomains(t, f.g, f.now, all...)
+	f.k.step = 500 * time.Millisecond
+	passes("removal", func() bool { return f.one(`SELECT count(*) FROM mail_domain_labels WHERE cleared_at = 0`) == "0" })
+	if len(f.zone.records) != 0 {
+		t.Error("records left:", len(f.zone.records))
+	}
+	// A provider that never answers holds one step, not the pass.
+	applyDomains(t, f.g, f.now, binding(n+1, orgOne, "last.example", DomainVerified, 3))
+	slow.wait = time.Hour
+	start := time.Now()
+	if err := f.run(); !errors.Is(err, errStepOver) || time.Since(start) > 10*time.Second {
+		t.Error(err, "after", time.Since(start))
+	}
+}
+
+// slowPublisher takes one call at a time, as Route 53's client does.
+type slowPublisher struct {
+	DKIMPublisher
+	wait time.Duration
+	turn chan struct{}
+}
+
+func (p *slowPublisher) slow(ctx context.Context) error {
+	select {
+	case p.turn <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-p.turn }()
+	select {
+	case <-time.After(p.wait):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (p *slowPublisher) Get(ctx context.Context, name string) ([]string, error) {
+	if err := p.slow(ctx); err != nil {
+		return nil, err
+	}
+	return p.DKIMPublisher.Get(ctx, name)
+}
+
+func (p *slowPublisher) Put(ctx context.Context, name, value string, ttl time.Duration) error {
+	if err := p.slow(ctx); err != nil {
+		return err
+	}
+	return p.DKIMPublisher.Put(ctx, name, value, ttl)
+}
+
+func (p *slowPublisher) Delete(ctx context.Context, name string, ours func(string) bool) error {
+	if err := p.slow(ctx); err != nil {
+		return err
+	}
+	return p.DKIMPublisher.Delete(ctx, name, ours)
 }
 
 type slowDNS struct {
