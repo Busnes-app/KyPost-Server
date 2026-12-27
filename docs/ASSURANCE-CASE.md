@@ -90,10 +90,15 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
 3c. **KyIdentity's domain feed → customer mail domains.** Only the authenticated feed says which
    organization a customer's domain belongs to (`backend/internal/tenancy/mail_domains.go`); no
    request or client field does. One malformed entry refuses the whole answer, a lower revision
-   changes nothing, the database allows one holder per domain, and an organization's deletion or
+   or a read that began before the last one applied changes nothing, the database allows one holder per domain, and an organization's deletion or
    its move to another cell drops its domains here. `TestApplyMailDomains`,
    `TestListMailDomainsRefusesTheWholeAnswer`, `TestDeletedOrgLosesItsDomains`,
-   `TestOrgDeletedDuringADomainPoll` and `TestPurgeMailDomains` test this.
+   `TestOrgDeletedDuringADomainPoll` and `TestPurgeMailDomains` test this. At `RCPT TO`
+   (`backend/internal/app/receiving_custom_domains.go`) a copy over 10 minutes old, or stamped by a
+   clock that runs ahead, answers for no customer domain, a final refusal needs a copy from the last
+   10 seconds even if two replicas' clocks differ by 5, and strangers asking for domains cause at most one feed read in 10 seconds per
+   replica (`TestHostedBindCustomDomainStates`,
+   `TestHostedBindUnknownCustomDomainRefreshes`, `TestHostedMaddyCustomDomains`).
 4. **KyPost → its volumes.** Secrets are encrypted with AES-256-GCM under master keys that live
    in `/kypost/private`, separate from the data they protect.
 4a. **Hosted KyPost → object storage.** `backend/internal/vol/object.go` validates cell and

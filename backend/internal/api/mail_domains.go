@@ -38,9 +38,5 @@ func (s *Server) pollMailDomains(ctx context.Context, now time.Time) error {
 	if !ok {
 		return errNoSuiteDirectory
 	}
-	listed, err := tenancy.ListMailDomains(ctx, dir)
-	if err != nil {
-		return err
-	}
-	return tenancy.ApplyMailDomains(ctx, s.tenancy, s.cells, listed, now)
+	return tenancy.PollMailDomains(ctx, s.tenancy, dir, s.cells, now)
 }

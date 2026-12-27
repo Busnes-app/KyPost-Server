@@ -103,7 +103,7 @@ jobs:
               -run '^(TestNativeReceivingMaddyRuntime|TestHostedMXWire)$/^(direct|transitional-0\.9\.5|configured-limits|complete|peer-share|data|session)$'
           MADDY_PROOF_BINARY="$receiver/maddy-0.9.8-x86_64-linux-musl/maddy" \
             go test -p 2 -race -count=1 -timeout=5m ./internal/app \
-              -run '^TestCrossCellMaddyOutage$'
+              -run '^(TestCrossCellMaddyOutage|TestHostedMaddyCustomDomains)$'
           MADDY_PROOF_BINARY="$receiver/maddy-0.9.8-x86_64-linux-musl/maddy" RSPAMD_PROOF=true \
             go test -p 2 -race -count=1 -timeout=5m ./internal/app \
               -run '^TestForwardSMTPWireFixture$'

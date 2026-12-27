@@ -633,6 +633,36 @@ privacy rule allows only for a rolling 30 days. A window never slides, `probeTTL
 window below 30 days, and the elected sweeper deletes expired rows every 10 minutes on PostgreSQL
 and SQLite alike, so no stored source lasts 30 days (`TestHostedBindProbeRowsExpireWithin30Days`).
 
+### Customers' own domains
+
+Off unless the replicas set `KYPOST_CUSTOM_DOMAINS=true` ([configuration](CONFIGURATION.md)). The
+replicas then answer for every domain that is not the platform's, from their copy of KyIdentity's
+list:
+
+| The domain | Answer at `RCPT TO` | Exit |
+|---|---|---|
+| Proven, or its proof is gone for at most 7 days | The usual address checks. No customer address exists yet, so `550 5.1.1` | 3 |
+| Added, not proven yet | `451 4.7.0` | 19 |
+| Removed, being released, its proof gone for more than 7 days, or unknown | `550 5.7.1` | 18 |
+| Any customer domain while the copy is over 10 minutes old, or stamped more than 5 seconds in the future | `451 4.4.0` | 17 |
+
+`550 5.7.1` needs a list from the last 5 seconds, because the domain may have been added or proven
+since. With an older one the replica reads the list again, at most once in 10 seconds however many
+domains are asked for. In between, or if that fails, it answers `451 4.4.0`. Keep the replicas'
+clocks within 5 seconds of each other.
+
+Turn it on in this order:
+1. Update every MX host. An older helper refuses the replicas' new `config` answer, and cannot
+   build a profile.
+2. Set the variable on every replica of the cell and restart them.
+3. Run `receiving config` again on each MX host and restart Maddy. The profile then hands unknown
+   domains to the cell instead of refusing them, and still refuses the feedback domain on the
+   mailbox listener.
+
+To turn it off, unset the variable, restart the replicas and generate the profiles again. The host's
+own cell answers for all customer domains, so with several cells its list covers only its own
+organizations. Launch uses one cell.
+
 ### Compose profile
 
 Two files, both checked by `scripts/check-replicas-compose.py`. Use a qualified

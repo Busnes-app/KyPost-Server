@@ -236,6 +236,9 @@ type receivingRuntime struct {
 	calendarTXT  func(context.Context) func(string) ([]string, error)
 	// arrivalKeys sign those parts; nil signs none. Connections share it.
 	arrivalKeys *kycalendar.ArrivalKeys
+	// customDomains is set where customers' own mail domains are on (receiving_custom_domains.go);
+	// connections share it.
+	customDomains *customDomains
 }
 
 // placeBodies puts the multi runtime's large message bodies in object storage (MH11).
@@ -706,6 +709,10 @@ func openReceivingRuntime(ctx context.Context, initialize bool) (*receivingRunti
 			return nil, err
 		}
 		r.senders = ingress.TableSenders(r.tenancy)
+		if r.customDomains, err = openCustomDomains(r.configDir, r.tenancy); err != nil {
+			_ = r.close()
+			return nil, err
+		}
 	}
 	if st, err := state.OpenReadOnly(r.stateDir); err == nil {
 		r.policy = st
@@ -841,6 +848,9 @@ func (r *receivingRuntime) bindExpected(ctx context.Context, id, sender, recipie
 	// + decides, and mail binds to that address, so routes, bindings and
 	// import never see the tag. The domain is the same either way.
 	recipient = strings.ToLower(recipient)
+	if err := r.customDomainReceives(ctx, sso.AddressDomain(recipient)); err != nil {
+		return err
+	}
 	proofs, err := r.verifyDomains(ctx, []string{recipient})
 	if err != nil {
 		return err

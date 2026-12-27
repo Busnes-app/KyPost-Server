@@ -159,12 +159,37 @@ func TestApplyMailDomains(t *testing.T) {
 		applyDomains(t, g, now)
 		wantDomains(t, g, "after the next domain poll", "1 verified 1")
 	})
+	// A slow poll that began before a refresh and ends after it lacks what the refresh found.
+	t.Run("an older read changes nothing", func(t *testing.T) {
+		g := openCache(t)
+		added := binding(1, orgOne, "acme.example", DomainPending, 1)
+		applyDomains(t, g, now, added)
+		applyDomains(t, g, now.Add(-time.Second), binding(2, orgOne, "old.example", DomainVerified, 2))
+		wantDomains(t, g, "older read", "1 pending 1")
+		// A newer one does, also over the stamp of a clock that ran ahead.
+		applyDomains(t, g, now)
+		wantDomains(t, g, "newer read")
+		applyDomains(t, g, now.Add(time.Hour), added)
+		applyDomains(t, g, now)
+		wantDomains(t, g, "after a clock ran ahead")
+	})
 	t.Run("the poll stamp only moves on", func(t *testing.T) {
 		g := openCache(t)
 		applyDomains(t, g, now)
 		applyDomains(t, g, now.Add(-time.Minute))
 		if got := polledAt(t, g); got != now.Unix() {
 			t.Errorf("polled at %d, want %d", got, now.Unix())
+		}
+		// One from a clock that ran ahead is replaced, a small difference is not.
+		applyDomains(t, g, now.Add(MailDomainClockSkew))
+		applyDomains(t, g, now)
+		if got, want := polledAt(t, g), now.Add(MailDomainClockSkew).Unix(); got != want {
+			t.Errorf("polled at %d, want %d", got, want)
+		}
+		applyDomains(t, g, now.Add(time.Hour))
+		applyDomains(t, g, now)
+		if got := polledAt(t, g); got != now.Unix() {
+			t.Errorf("polled at %d after a clock ran ahead, want %d", got, now.Unix())
 		}
 	})
 }
@@ -346,5 +371,42 @@ func TestListMailDomainsRefusesTheWholeAnswer(t *testing.T) {
 	dir = feedOf(t, func(map[string]string) (int, any) { return http.StatusOK, map[string]any{"domains": all} })
 	if got, err := ListMailDomains(context.Background(), dir); err != nil || !slices.Equal(got, all) {
 		t.Errorf("good answer: %v %v", got, err)
+	}
+}
+
+// The binding that holds a domain answers for it, whatever others say, and the copy's age
+// comes with every answer.
+func TestLookupMailDomain(t *testing.T) {
+	g := openCache(t)
+	ctx := context.Background()
+	want := func(domain, id, state string, at int64) {
+		t.Helper()
+		d, polled, err := LookupMailDomain(ctx, g.DB, domain)
+		if err != nil || d.ID != id || d.State != state || polled.IsZero() != (at == 0) || at != 0 && polled.Unix() != at {
+			t.Errorf("%s: %+v %v %v, want %s %s %d", domain, d, polled, err, id, state, at)
+		}
+	}
+	want("acme.example", "", "", 0)
+	now := time.Now()
+	for i, state := range []string{DomainVerified, DomainLapsed, DomainReleasing} {
+		held := binding(1, orgOne, fmt.Sprintf("held%d.example", i), state, 5)
+		held.ID = bindID(10 + i)
+		applyDomains(t, g, now, held, binding(20+i, orgTwo, held.Domain, DomainPending, 9), binding(30+i, orgTwo, held.Domain, DomainRemoved, 9))
+		want(held.Domain, held.ID, state, now.Unix())
+	}
+	applyDomains(t, g, now, binding(1, orgOne, "acme.example", DomainPending, 1), binding(2, orgTwo, "acme.example", DomainRemoved, 2))
+	want("acme.example", bindID(1), DomainPending, now.Unix())
+	applyDomains(t, g, now, binding(2, orgTwo, "acme.example", DomainRemoved, 2))
+	want("acme.example", bindID(2), DomainRemoved, now.Unix())
+	want("www.acme.example", "", "", now.Unix())
+
+	// Strangers choose the domains asked for: an unknown one must not read the whole table.
+	if dbbackend.Postgres() {
+		return
+	}
+	var id, parent, unused int
+	var plan string
+	if err := g.DB.QueryRow(`EXPLAIN QUERY PLAN SELECT id FROM mail_domains WHERE domain = 'x.example'`).Scan(&id, &parent, &unused, &plan); err != nil || !strings.Contains(plan, "mail_domains_domain") {
+		t.Errorf("plan %q %v", plan, err)
 	}
 }
