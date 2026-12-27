@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/health"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
@@ -24,8 +26,24 @@ import (
 // productionDirs makes newTestServer's directories STATE_DIR and CONFIG_DIR (newPurgeFixture).
 var productionDirs bool
 
-// mountDirs, if set, runs once the directories of productionDirs exist, before anything reads them.
-var mountDirs func(testing.TB)
+// sharedFixture is a test on the shared_v2 layout (sharedv2test.Env.Serve and Mount), whose
+// directories the database already knows.
+func sharedFixture(t *testing.T) bool {
+	t.Helper()
+	shared, err := dbbackend.ServesShared(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return shared
+}
+
+func fixtureDir(t *testing.T, env string) string {
+	t.Helper()
+	if sharedFixture(t) {
+		return os.Getenv(env)
+	}
+	return t.TempDir()
+}
 
 func newTestServer(t *testing.T) *Server {
 	t.Helper()
@@ -40,26 +58,25 @@ func newTestServer(t *testing.T) *Server {
 	// TestLoginRequiresProofOfWorkByDefault, which build servers without this.
 	t.Setenv("CAPTCHA_PROVIDER", "none")
 
-	stateDir := t.TempDir()
+	stateDir := fixtureDir(t, "STATE_DIR")
 
 	logger, err := logging.New()
 	if err != nil {
 		t.Fatalf("logging.New: %v", err)
 	}
-	configDir := t.TempDir()
+	configDir := fixtureDir(t, "CONFIG_DIR")
 	if productionDirs {
 		t.Setenv("STATE_DIR", stateDir)
 		t.Setenv("CONFIG_DIR", configDir)
-	}
-	if mountDirs != nil {
-		mountDirs(t)
 	}
 	// Every key NewServer resolves through config.SecretFile lands here rather
 	// than in the process default /kypost/private, which this binary cannot
 	// write: the pairing secret and the PoW key silently degraded, and the
 	// recovery-code digest key refuses to start without one. configDir, not a
 	// fourth temp dir, so this agrees with the totpSecretKeyPath override below.
-	t.Setenv("SECRET_DIR", configDir)
+	if !sharedFixture(t) {
+		t.Setenv("SECRET_DIR", configDir)
+	}
 	usersStore, err := users.LoadOrMigrate(context.Background(), configDir, filepath.Join(configDir, "admin.env"))
 	if err != nil {
 		t.Fatalf("users.LoadOrMigrate: %v", err)

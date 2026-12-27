@@ -10,8 +10,6 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -22,7 +20,6 @@ import (
 	"github.com/ProtonMail/gopenpgp/v3/armor"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
-	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
@@ -37,15 +34,7 @@ func newSharedRuleFixture(t *testing.T) (*sharedv2test.Env, *ruleFixture) {
 	t.Helper()
 	e := sharedv2test.Setup(t)
 	e.Serve(t)
-	key := must1(os.ReadFile(filepath.Join(config.SecretDir(), dbbackend.ScopeKeyFile)))
-	productionDirs, mountDirs = true, func(t testing.TB) {
-		e.Mount(t)
-		// newTestServer keeps its secrets here.
-		if err := os.WriteFile(filepath.Join(os.Getenv("CONFIG_DIR"), dbbackend.ScopeKeyFile), key, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	defer func() { productionDirs, mountDirs = false, nil }()
+	e.Mount(t)
 	return e, newRuleFixture(t)
 }
 

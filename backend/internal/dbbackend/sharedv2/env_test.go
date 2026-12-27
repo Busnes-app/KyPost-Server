@@ -2,7 +2,6 @@ package sharedv2_test
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -21,7 +20,6 @@ import (
 
 	_ "github.com/Busnes-app/kypost-server/backend/internal/cfreceiving"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
-	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	_ "github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	_ "github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -36,7 +34,6 @@ type env struct {
 	url       string // superuser
 	super     *pgx.Conn
 	secret    []byte // scope key 1
-	purgePriv ed25519.PrivateKey
 	secretDir string
 }
 
@@ -60,9 +57,7 @@ func setup(t *testing.T) *env {
 	if err := os.WriteFile(filepath.Join(e.secretDir, dbbackend.ScopeKeyFile), []byte(keyLine), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	e.purgePriv = priv
-	e.provision(t, pub)
+	e.provision(t)
 	e.seed(t)
 	return e
 }
@@ -79,10 +74,10 @@ func (e *env) scopeKeys(t *testing.T) []dbbackend.ScopeKey {
 	return keys
 }
 
-func (e *env) provision(t *testing.T, pub ed25519.PublicKey) {
+func (e *env) provision(t *testing.T) {
 	t.Helper()
 	ctx := context.Background()
-	err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: pub}})
+	err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), sharedv2test.PurgeKeys())
 	if err != nil {
 		t.Fatalf("provision: %v", err)
 	}

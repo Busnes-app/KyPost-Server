@@ -1,60 +1,62 @@
 package sharedv2_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
-type member struct {
-	Kind   string `json:"kind"`
-	Issuer string `json:"issuer"`
-	ID     string `json:"id"`
+// entry is one line of an erasure's list.
+func entry(kind, issuer, id string) string { return kind + "\t" + issuer + "\t" + id + "\n" }
+
+// tenant is seeded tenant x's list: its mailbox, subject and user.
+func tenant(x string) string {
+	return entry("mailbox", "", "mbx"+x) + entry("subject", "iss", "subject"+x) + entry("user", "", "user"+x)
 }
 
-type order struct {
-	V        string   `json:"v"`
-	Cell     string   `json:"cell"`
-	OrgID    string   `json:"org_id"`
-	Subject  string   `json:"subject"`
-	Members  []member `json:"members"`
-	Nonce    string   `json:"nonce"`
-	IssuedAt int64    `json:"issued_at"`
+// memberPurge is the correct order erasing seeded tenant x's subject.
+func (e *env) memberPurge(t *testing.T, x string) sharedv2test.PurgeOrder {
+	return sharedv2test.NewPurgeOrder(t, e.super, "org"+x, "iss", "subject"+x)
 }
 
-func newOrder(org, subject string, members ...member) order {
-	o := order{V: "kypost-purge-order/1", Cell: "testcell", OrgID: org, Subject: subject, Members: members, IssuedAt: time.Now().Unix()}
-	var n [12]byte
-	_, _ = rand.Read(n[:])
-	o.Nonce = hex.EncodeToString(n[:])
-	return o
-}
+const authorizeSQL = `SELECT kypost_tenancy.sys_authorize_purge($1, $2, $3, $4)`
 
-// tenant returns seeded tenant x's complete members: its subject, mailbox and user.
-func tenant(x string) []member {
-	return []member{{"subject", "iss", "subject" + x}, {"mailbox", "", "mbx" + x}, {"user", "", "user" + x}}
-}
-
-// memberPurge is the complete, correct order erasing seeded tenant x's subject.
-func memberPurge(x string, extra ...member) order {
-	return newOrder("org"+x, "subject"+x, append(tenant(x), extra...)...)
-}
-
-func (o order) bytes() []byte { b, _ := json.Marshal(o); return b }
-
-func authorize(c *pgx.Conn, key int16, body, sig []byte) error {
-	_, err := c.Exec(context.Background(), `SELECT kypost_tenancy.sys_authorize_purge($1, $2, $3)`, body, key, sig)
+func authorizeSigned(c interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}, key int16, order, ed, slh []byte) error {
+	_, err := c.Exec(context.Background(), authorizeSQL, order, key, ed, slh)
 	return err
+}
+
+func authorize(c *pgx.Conn, o sharedv2test.PurgeOrder) error {
+	ed, slh := sharedv2test.Authority().Sign(o.Bytes())
+	return authorizeSigned(c, 1, o.Bytes(), ed, slh)
+}
+
+func flip(b []byte, at int) []byte {
+	b = slices.Clone(b)
+	b[at] ^= 1
+	return b
 }
 
 func TestRuntimeCannotForgePurgeAuthorization(t *testing.T) {
@@ -62,29 +64,56 @@ func TestRuntimeCannotForgePurgeAuthorization(t *testing.T) {
 	ctx := context.Background()
 	p := e.connect(t, "kypost_purge")
 	k := e.connect(t, "kypost")
-	_, other, _ := ed25519.GenerateKey(rand.Reader)
+	system := e.connect(t, "kypost_system")
+	us, other := sharedv2test.Authority(), sharedv2test.NewPurgeAuthority()
+	// Key 2 is another authority's. Key 3 mixes the halves of both, key 4 has only the first.
+	mixed := other.Key(3)
+	mixed.Ed25519 = us.Key(1).Ed25519
+	if err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), append(sharedv2test.PurgeKeys(), other.Key(2), mixed)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.super.Exec(ctx, `INSERT INTO kypost_rls.purge_verify_keys (key_id, cell, public_key, active, expires_at)
+		SELECT 4, cell, public_key, true, 0 FROM kypost_rls.purge_verify_keys WHERE key_id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	// Key 5 is ours for another cell. Provisioning refuses such a key.
+	if _, err := e.super.Exec(ctx, `INSERT INTO kypost_rls.purge_verify_keys (key_id, cell, public_key, slhdsa_public_key, active, expires_at)
+		SELECT 5, 'othercell', public_key, slhdsa_public_key, true, 0 FROM kypost_rls.purge_verify_keys WHERE key_id = 1`); err != nil {
+		t.Fatal(err)
+	}
 
-	good := memberPurge("A").bytes()
-	stale := memberPurge("A")
-	stale.IssuedAt -= 600
-	wrongCell := memberPurge("A")
-	wrongCell.Cell = "othercell"
-	tampered := append([]byte(nil), good...)
-	tampered[len(tampered)-2] ^= 1
+	good := e.memberPurge(t, "A")
+	msg := good.Bytes()
+	ed, slh := us.Sign(msg)
+	oed, oslh := other.Sign(msg)
 	for name, try := range map[string]func() error{
-		"signed by another key":  func() error { return authorize(p, 1, good, ed25519.Sign(other, good)) },
-		"unsigned":               func() error { return authorize(p, 1, good, make([]byte, 64)) },
-		"unknown key id":         func() error { return authorize(p, 7, good, ed25519.Sign(e.purgePriv, good)) },
-		"tampered after signing": func() error { return authorize(p, 1, tampered, ed25519.Sign(e.purgePriv, good)) },
-		"stale":                  func() error { b := stale.bytes(); return authorize(p, 1, b, ed25519.Sign(e.purgePriv, b)) },
-		"another cell":           func() error { b := wrongCell.bytes(); return authorize(p, 1, b, ed25519.Sign(e.purgePriv, b)) },
-		"runtime role calls it":  func() error { return authorize(k, 1, good, ed25519.Sign(e.purgePriv, good)) },
-		"runtime inserts a purge": func() error {
+		"signed by another authority":   func() error { return authorizeSigned(p, 1, msg, oed, oslh) },
+		"only the first half is ours":   func() error { return authorizeSigned(p, 1, msg, ed, oslh) },
+		"only the second half is ours":  func() error { return authorizeSigned(p, 1, msg, oed, slh) },
+		"no first half":                 func() error { return authorizeSigned(p, 1, msg, make([]byte, 64), slh) },
+		"no second half":                func() error { return authorizeSigned(p, 1, msg, ed, make([]byte, 16224)) },
+		"the second half is null":       func() error { return authorizeSigned(p, 1, msg, ed, nil) },
+		"another authority's key":       func() error { return authorizeSigned(p, 2, msg, ed, slh) },
+		"a key of two authorities":      func() error { return authorizeSigned(p, 3, msg, ed, slh) },
+		"a key without its second half": func() error { return authorizeSigned(p, 4, msg, ed, slh) },
+		"an unknown key":                func() error { return authorizeSigned(p, 7, msg, ed, slh) },
+		"a first half one byte short":   func() error { return authorizeSigned(p, 1, msg, ed[:63], slh) },
+		"a first half one byte long":    func() error { return authorizeSigned(p, 1, msg, append(slices.Clone(ed), 0), slh) },
+		"a second half one byte short":  func() error { return authorizeSigned(p, 1, msg, ed, slh[:16223]) },
+		"a second half one byte long":   func() error { return authorizeSigned(p, 1, msg, ed, append(slices.Clone(slh), 0)) },
+		"a byte added":                  func() error { return authorizeSigned(p, 1, append(slices.Clone(msg), ' '), ed, slh) },
+		"the runtime role calls it":     func() error { return authorizeSigned(k, 1, msg, ed, slh) },
+		"the system role calls it":      func() error { return authorizeSigned(system, 1, msg, ed, slh) },
+		"the runtime role inserts a purge": func() error {
 			_, err := k.Exec(ctx, `INSERT INTO kypost_tenancy.org_purges VALUES ('orgA', 'subjectA', 0, 0)`)
 			return err
 		},
-		"runtime purges directly": func() error {
+		"the runtime role purges": func() error {
 			_, err := k.Exec(ctx, `SELECT kypost_mail.sys_purge_mailbox('orgA', 'mbxA')`)
+			return err
+		},
+		"the runtime role lists": func() error {
+			_, err := k.Exec(ctx, `SELECT kypost_tenancy.sys_purge_list('orgA', '', '')`)
 			return err
 		},
 	} {
@@ -92,81 +121,284 @@ func TestRuntimeCannotForgePurgeAuthorization(t *testing.T) {
 			t.Errorf("%s: %v, want SQLSTATE 42501", name, err)
 		}
 	}
-	// No order, or only a legacy (unsigned) org_purges row, authorizes nothing.
+	// One bit changed anywhere in the signed bytes: in the first line, and in every field.
+	for at := range msg {
+		if at > 24 && at%7 != 0 {
+			continue
+		}
+		if err := authorizeSigned(p, 1, flip(msg, at), ed, slh); sqlState(err) != "42501" {
+			t.Errorf("byte %d changed: %v", at, err)
+		}
+	}
+	// No order, or only an unsigned org_purges row, authorizes nothing.
 	if _, err := p.Exec(ctx, `SELECT kypost_mail.sys_purge_mailbox('orgA', 'mbxA')`); err == nil || !strings.Contains(err.Error(), "no authorized purge") {
 		t.Errorf("purge without an order: %v", err)
 	}
 	if _, err := e.super.Exec(ctx, `INSERT INTO kypost_tenancy.org_purges (org_id, subject, step, started_at) VALUES ('orgB', 'subjectB', 0, 0);
-		INSERT INTO kypost_tenancy.org_purge_members VALUES ('orgB', 'subjectB', 'mailbox', 'iss', 'mbxB')`); err != nil {
+		INSERT INTO kypost_tenancy.org_purge_members VALUES ('orgB', 'subjectB', 'mailbox', '', 'mbxB')`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := p.Exec(ctx, `SELECT kypost_mail.sys_purge_mailbox('orgB', 'mbxB')`); err == nil || !strings.Contains(err.Error(), "no authorized purge") {
-		t.Errorf("purge under a legacy unsigned row: %v", err)
+		t.Errorf("purge under an unsigned row: %v", err)
 	}
 	if n := count(t, e.super, `SELECT count(*) FROM kypost_mail.mailboxes`); n != 2 {
 		t.Fatalf("refused attempts removed mailboxes: %d left", n)
 	}
 
-	// Validly signed but wrong orders: every member must be bound to the
-	// order's org and subject by rows already in the database, and the order
-	// may omit nothing the purged scope owns.
-	// userC: another subject's user in org A. userD (org A) and userE (org B):
-	// user scopes with no account row, so bound to no subject (council r2).
-	if _, err := e.super.Exec(ctx, `INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at)
-		VALUES ('orgA', 'userC', 'user', 'active', 1), ('orgA', 'userD', 'user', 'active', 1), ('orgB', 'userE', 'user', 'active', 1);
-		INSERT INTO kypost_volumes.accounts (id, username, issuer, subject, record) VALUES ('userC', 'userC', 'iss', 'subjectC', '\x00')`); err != nil {
-		t.Fatal(err)
+	// Correctly signed, but each with one thing wrong.
+	wrong := func(change func(*sharedv2test.PurgeOrder)) []byte {
+		o := good
+		o.Nonce = rand.Text()
+		change(&o)
+		return o.Bytes()
 	}
-	signed := func(o order) error { b := o.bytes(); return authorize(p, 1, b, ed25519.Sign(e.purgePriv, b)) }
-	without := func(drop string) []member {
-		var m []member
-		for _, x := range tenant("A") {
-			if x.Kind != drop {
-				m = append(m, x)
-			}
+	text := func(old, new string) []byte {
+		b := strings.Replace(string(wrong(func(*sharedv2test.PurgeOrder) {})), old, new, 1)
+		if !strings.Contains(b, new) {
+			t.Fatal("no such text in the order:", old)
 		}
-		return m
+		return []byte(b)
 	}
-	for name, o := range map[string]order{
-		"another org's id":                    newOrder("orgB", "subjectA", tenant("A")...),
-		"a subject the members do not share":  newOrder("orgA", "subjectB", append(without("subject"), member{"subject", "iss", "subjectB"})...),
-		"a foreign mailbox":                   memberPurge("A", member{"mailbox", "", "mbxB"}),
-		"a foreign user":                      memberPurge("A", member{"user", "", "userB"}),
-		"another subject's user in the org":   memberPurge("A", member{"user", "", "userC"}),
-		"an unbound user scope in the org":    memberPurge("A", member{"user", "", "userD"}),
-		"a foreign subject":                   memberPurge("A", member{"subject", "iss", "subjectB"}),
-		"an unknown member kind":              memberPurge("A", member{"device", "", "dev-userA"}),
-		"a mailbox member with an issuer":     newOrder("orgA", "subjectA", member{"subject", "iss", "subjectA"}, member{"mailbox", "iss", "mbxA"}, member{"user", "", "userA"}),
-		"the purged subject missing":          newOrder("orgA", "subjectA", without("subject")...),
-		"an owned mailbox missing":            newOrder("orgA", "subjectA", without("mailbox")...),
-		"an owned user missing":               newOrder("orgA", "subjectA", without("user")...),
-		"an org purge missing the org's user": newOrder("orgB", "", member{"subject", "iss", "subjectB"}, member{"mailbox", "", "mbxB"}),
-	} {
+	list := func(lines ...string) []byte {
+		return wrong(func(o *sharedv2test.PurgeOrder) { *o = o.Covering(strings.Join(lines, "")) })
+	}
+	cases := []struct {
+		name, why string
+		order     []byte
+	}{
+		{"another cell with its key", "fields", wrong(func(o *sharedv2test.PurgeOrder) { o.Cell = "othercell" })},
+		{"kind of a whole org", "fields", wrong(func(o *sharedv2test.PurgeOrder) { o.Kind = "org" })},
+		{"an unknown kind", "fields", wrong(func(o *sharedv2test.PurgeOrder) { o.Kind = "cell" })},
+		{"a member without issuer", "fields", wrong(func(o *sharedv2test.PurgeOrder) { o.Issuer = "" })},
+		{"a member without subject", "fields", wrong(func(o *sharedv2test.PurgeOrder) { o.Subject = "" })},
+		{"no org", "fields", wrong(func(o *sharedv2test.PurgeOrder) { o.OrgID = "" })},
+		{"another cell", "fields", wrong(func(o *sharedv2test.PurgeOrder) { o.Cell = "othercell" })},
+		{"another database", "fields", wrong(func(o *sharedv2test.PurgeOrder) { o.Database = strings.Repeat("0", 32) })},
+		{"a short nonce", "fields", wrong(func(o *sharedv2test.PurgeOrder) { o.Nonce = "short" })},
+		{"a negative count", "fields", wrong(func(o *sharedv2test.PurgeOrder) { o.ListCount = -1 })},
+		{"one field more", "fields", text(`{"kind"`, `{"more":"","kind"`)},
+		{"a field twice", "fields", text(`{"kind"`, `{"kind":"member","kind"`)},
+		{"a field missing", "fields", text(`"kind":"member",`, ``)},
+		{"a number as text", "fields", text(`"list_count":3`, `"list_count":"3"`)},
+		{"no object", "fields", append([]byte("kypost-purge-order/2\n"), "[]"...)},
+		{"no JSON", "not JSON", append([]byte("kypost-purge-order/2\n"), "{"...)},
+		{"another version", "malformed", append([]byte("kypost-purge-order/1\n"), msg[21:]...)},
+		{"another purpose", "malformed", append([]byte("kypost-other-order/2\n"), msg[21:]...)},
+		{"over five minutes old", "stale", wrong(func(o *sharedv2test.PurgeOrder) { o.IssuedAt -= 302 })},
+		{"from the future", "stale", wrong(func(o *sharedv2test.PurgeOrder) { o.IssuedAt += 3600 })},
+		{"another count", "another list", wrong(func(o *sharedv2test.PurgeOrder) { o.ListCount++ })},
+		{"another org", "no such member", wrong(func(o *sharedv2test.PurgeOrder) { o.OrgID = "orgB" })},
+		{"another issuer", "no such member", wrong(func(o *sharedv2test.PurgeOrder) { o.Issuer = "iss2" })},
+		{"another subject of another org", "no such member", wrong(func(o *sharedv2test.PurgeOrder) { o.Subject = "subjectB" })},
+		{"an owned mailbox missing", "another list", list(entry("subject", "iss", "subjectA"), entry("user", "", "userA"))},
+		{"an owned user missing", "another list", list(entry("mailbox", "", "mbxA"), entry("subject", "iss", "subjectA"))},
+		{"a foreign mailbox", "another list", list(entry("mailbox", "", "mbxA"), entry("mailbox", "", "mbxB"), entry("subject", "iss", "subjectA"), entry("user", "", "userA"))},
+		{"an entry twice", "another list", list(entry("mailbox", "", "mbxA"), entry("mailbox", "", "mbxA"), entry("subject", "iss", "subjectA"), entry("user", "", "userA"))},
+		{"another sequence", "another list", list(entry("user", "", "userA"), entry("subject", "iss", "subjectA"), entry("mailbox", "", "mbxA"))},
+	}
+	type signature struct{ ed, slh []byte }
+	signatures := make([]signature, len(cases))
+	var wg sync.WaitGroup
+	for i, c := range cases {
+		wg.Go(func() { signatures[i].ed, signatures[i].slh = us.Sign(c.order) })
+	}
+	wg.Wait()
+	for i, c := range cases {
 		// Each case in its own rolled-back transaction, so one wrongly
 		// accepted order cannot mask another as "already recorded".
 		tx, err := p.Begin(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		b := o.bytes()
-		_, err = tx.Exec(ctx, `SELECT kypost_tenancy.sys_authorize_purge($1, $2, $3)`, b, int16(1), ed25519.Sign(e.purgePriv, b))
-		_ = tx.Rollback(ctx)
-		if sqlState(err) != "42501" || !strings.Contains(err.Error(), "purge order refused") {
-			t.Errorf("%s: %v, want a 42501 purge order refusal", name, err)
+		key := int16(1)
+		if i == 0 {
+			key = 5
 		}
-	}
-	// A complete whole-org purge (subject "") is accepted; it stays
-	// org-scoped, so it includes the org's unbound user scope.
-	if err := signed(newOrder("orgB", "", append(tenant("B"), member{"user", "", "userE"})...)); err != nil {
-		t.Errorf("a complete org purge: %v", err)
+		err = authorizeSigned(tx, key, c.order, signatures[i].ed, signatures[i].slh)
+		_ = tx.Rollback(ctx)
+		if err == nil || !strings.Contains(err.Error(), c.why) {
+			t.Errorf("%s: %v, want a refusal with %q", c.name, err, c.why)
+		}
 	}
 
 	// The genuine order works once; its replay is refused.
-	if err := authorize(p, 1, good, ed25519.Sign(e.purgePriv, good)); err != nil {
+	if err := authorizeSigned(p, 1, msg, ed, slh); err != nil {
 		t.Fatalf("a signed order: %v", err)
 	}
-	if err := authorize(p, 1, good, ed25519.Sign(e.purgePriv, good)); sqlState(err) != "42501" {
+	if err := authorizeSigned(p, 1, msg, ed, slh); sqlState(err) != "42501" || !strings.Contains(err.Error(), "replayed") {
 		t.Errorf("replayed order: %v", err)
+	}
+}
+
+// What an erasure covers, line for line: KyIdentity hashes these bytes too.
+func TestPurgeList(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	p := e.connect(t, "kypost_purge")
+	list := func(org, issuer, subject string) string {
+		t.Helper()
+		var b []byte
+		if err := p.QueryRow(ctx, `SELECT kypost_tenancy.sys_purge_list($1, $2, $3)`, org, issuer, subject).Scan(&b); err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	if got := list("orgA", "iss", "subjectA"); got != tenant("A") {
+		t.Errorf("a member: %q", got)
+	}
+	if o := e.memberPurge(t, "A"); o.ListCount != 3 || o.ListSHA256 != "cfb7bab388271dbc031dbeb264a53a0a63583a4359900b3bba9a03853be82be1" {
+		t.Errorf("the test vector: %d entries, %s", o.ListCount, o.ListSHA256)
+	}
+	// userC: another subject's user. userD: a user scope without an account or a mailbox, so of
+	// no member. early: a primary mailbox and its scope whose account was never made.
+	// shared: founded by A's subject, and passed on to subjectC. given: the other way round.
+	// returned: passed on, and back with its founder. All three go with their org only.
+	if _, err := e.super.Exec(ctx, `
+		INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at)
+		VALUES ('orgA', 'userC', 'user', 'active', 1), ('orgA', 'userD', 'user', 'active', 1), ('orgA', 'shared', 'mailbox', 'active', 1), ('orgA', 'early', 'user', 'active', 1);
+		INSERT INTO kypost_volumes.accounts (id, username, issuer, subject, record) VALUES ('userC', 'userC', 'iss', 'subjectC', '\x00');
+		INSERT INTO kypost_tenancy.subject_orgs (issuer, subject, org_id) VALUES ('iss', 'subjectC', 'orgA');
+		INSERT INTO kypost_native_authority.meta (key, value) VALUES ('handover:shared', '["iss","subjectC"]'), ('handover:given', '["iss","subjectA"]'), ('handover:returned', '["iss","subjectA"]')`); err != nil {
+		t.Fatal(err)
+	}
+	for id, founder := range map[string]string{"shared": "subjectA", "returned": "subjectA", "given": "subjectC", "kept": "subjectC", "early": "subjectC", "crossed": "subjectA"} {
+		if _, err := e.super.Exec(ctx, insertMailbox, "orgA", id, founder); err != nil {
+			t.Fatal(err)
+		}
+		if id != "early" {
+			e.extra(t, id, founder)
+		}
+	}
+	// Only a shared mailbox passes on: such a row for a primary one changes nothing. And one to
+	// another org's subject moves no mailbox there, with stored mail (crossed) or without (crossing).
+	e.extra(t, "crossing", "subjectA")
+	if _, err := e.super.Exec(ctx, `INSERT INTO kypost_native_authority.meta (key, value) VALUES ('handover:mbxA', '["iss","subjectC"]'), ('handover:crossed', '["iss","subjectB"]'), ('handover:crossing', '["iss","subjectB"]')`); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := list("orgA", "iss", "subjectA"), tenant("A"); got != want {
+		t.Errorf("the member after two mailboxes passed on: %q, want %q", got, want)
+	}
+	if got, want := list("orgA", "iss", "subjectC"), entry("mailbox", "", "early")+entry("mailbox", "", "kept")+entry("subject", "iss", "subjectC")+entry("user", "", "early")+entry("user", "", "userC"); got != want {
+		t.Errorf("the other member: %q, want %q", got, want)
+	}
+	if got, want := list("orgA", "", ""), entry("mailbox", "", "crossed")+entry("mailbox", "", "crossing")+entry("mailbox", "", "early")+entry("mailbox", "", "given")+entry("mailbox", "", "kept")+entry("mailbox", "", "mbxA")+entry("mailbox", "", "returned")+entry("mailbox", "", "shared")+
+		entry("subject", "iss", "subjectA")+entry("subject", "iss", "subjectC")+entry("user", "", "early")+entry("user", "", "userA")+entry("user", "", "userC")+entry("user", "", "userD"); got != want {
+		t.Errorf("the org: %q, want %q", got, want)
+	}
+	if got := list("orgB", "", ""); got != tenant("B") {
+		t.Errorf("the other org: %q", got)
+	}
+	if got := list("orgNew", "", ""); got != "" {
+		t.Errorf("an org without anything: %q", got)
+	}
+	if err := authorize(p, sharedv2test.NewPurgeOrder(t, e.super, "orgA", "", "")); err != nil {
+		t.Errorf("a complete org purge: %v", err)
+	}
+	// Provisioning cut short: mailboxes only the ledger has, one of them passed on, an account
+	// no org names yet, and an org's user that has no account. An account of another org is not
+	// taken along by its subject.
+	e.extra(t, "ledger", "subjectB")
+	e.extra(t, "ledgerGiven", "subjectV")
+	if _, err := e.super.Exec(ctx, `
+		INSERT INTO kypost_native_authority.meta (key, value) VALUES ('handover:ledgerGiven', '["iss","subjectB"]');
+		INSERT INTO kypost_volumes.accounts (id, username, issuer, subject, record) VALUES ('unbound', 'unbound', 'iss', 'subjectU', '\x00'), ('elsewhere', 'elsewhere', 'iss', 'subjectV', '\x00');
+		INSERT INTO kypost_tenancy.subject_orgs (issuer, subject, org_id) VALUES ('iss', 'subjectU', 'orgB'), ('iss', 'subjectV', 'orgB');
+		INSERT INTO kypost_tenancy.user_orgs (user_id, org_id) VALUES ('elsewhere', 'orgC'), ('noaccount', 'orgB')`); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := list("orgB", "iss", "subjectU"), entry("subject", "iss", "subjectU")+entry("user", "", "unbound"); got != want {
+		t.Errorf("a member whose account no org names: %q, want %q", got, want)
+	}
+	subject := entry("subject", "iss", "subjectB")
+	if got, want := list("orgB", "iss", "subjectB"), entry("mailbox", "", "ledger")+entry("mailbox", "", "mbxB")+subject+entry("user", "", "userB"); got != want {
+		t.Errorf("a member with ledger mailboxes: %q, want %q", got, want)
+	}
+	if got, want := list("orgB", "", ""), entry("mailbox", "", "ledger")+entry("mailbox", "", "ledgerGiven")+entry("mailbox", "", "mbxB")+subject+entry("subject", "iss", "subjectU")+entry("subject", "iss", "subjectV")+
+		entry("user", "", "noaccount")+entry("user", "", "unbound")+entry("user", "", "userB"); got != want {
+		t.Errorf("a half-provisioned org: %q, want %q", got, want)
+	}
+	// orgC's list would take along an account whose person is orgB's.
+	if _, err := p.Exec(ctx, `SELECT kypost_tenancy.sys_purge_list('orgC', '', '')`); sqlState(err) != "42501" {
+		t.Errorf("a list with another org's account: %v", err)
+	}
+	if _, err := e.super.Exec(ctx, insertMailbox, "orgB", "two\nlines", "subjectB"); err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range [][3]string{{"orgB", "", ""}, {"orgB", "iss", ""}, {"orgB", "", "subjectB"}, {"", "", ""}, {"orgB", "iss", "subjectA"}} {
+		if _, err := p.Exec(ctx, `SELECT kypost_tenancy.sys_purge_list($1, $2, $3)`, scope[0], scope[1], scope[2]); err == nil {
+			t.Errorf("a list for %q", scope)
+		}
+	}
+}
+
+// extra makes a shared mailbox in the address ledger.
+func (e *env) extra(t *testing.T, id, founder string) {
+	t.Helper()
+	// Without the account that a founder needs: its primary mailbox would be in the lists too.
+	if _, err := e.super.Exec(t.Context(), fmt.Sprintf(`BEGIN; SET LOCAL session_replication_role = replica;
+		INSERT INTO kypost_native_authority.mailboxes (id, issuer, subject, kind, state, state_root, message_bytes, payload_bytes, records, source)
+		VALUES ('%s', 'iss', '%s', 'extra', 'active', '', 1, 1, 1, ''); COMMIT`, id, founder)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The ledger's part believes neither its caller about the tombstones nor the entries about
+// whose mailbox it is.
+func TestLedgerErasureChecksForItself(t *testing.T) {
+	e := setup(t)
+	ctx := t.Context()
+	p := e.connect(t, "kypost_purge")
+	if _, err := e.super.Exec(ctx, `
+		INSERT INTO kypost_native_authority.addresses (address, mailbox, kind, state, generation) VALUES
+			('one@example.test', 'mbxA', 'primary', 'active', 1), ('two@example.test', 'mbxA', 'alias', 'active', 1), ('b@example.test', 'mbxB', 'primary', 'active', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := authorize(p, e.memberPurge(t, "A")); err != nil {
+		t.Fatal(err)
+	}
+	key := bytes.Repeat([]byte{7}, 32)
+	ipad, opad := dbbackend.ScopeKey{Secret: key}.Pads()
+	refused := func(when, state string, ipad, opad []byte) {
+		t.Helper()
+		if _, err := p.Exec(ctx, `SELECT kypost_native_authority.sys_purge_ledger('orgA', 'subjectA', $1, $2)`, ipad, opad); sqlState(err) != state {
+			t.Errorf("%s: %v, want SQLSTATE %s", when, err, state)
+		}
+		if n := count(t, e.super, `SELECT count(*) FROM kypost_native_authority.addresses`); n != 3 {
+			t.Fatalf("%s: %d addresses left", when, n)
+		}
+	}
+	refused("no tombstone", "55000", ipad, opad)
+	add := func(address string) {
+		t.Helper()
+		if _, err := e.super.Exec(ctx, `INSERT INTO kypost_tenancy.address_tombstones (hmac) VALUES ($1)`, tenancy.Tombstone(key, address)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("one@example.test")
+	refused("one of two", "55000", ipad, opad)
+	add("two@example.test")
+	refused("another key", "55000", opad, ipad)
+	refused("no key", "55000", nil, nil)
+	refused("half a key", "55000", ipad[:32], opad)
+	// An entry for another org's mailbox, however it got there.
+	entries := func(sql string) {
+		t.Helper()
+		if _, err := e.super.Exec(ctx, `BEGIN; SET LOCAL session_replication_role = replica; `+sql+`; COMMIT`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries(`INSERT INTO kypost_tenancy.org_purge_members (org_id, subject, kind, issuer, id) VALUES ('orgA', 'subjectA', 'mailbox', '', 'mbxB')`)
+	add("b@example.test")
+	refused("another org's mailbox", "42501", ipad, opad)
+	entries(`DELETE FROM kypost_tenancy.org_purge_members WHERE id = 'mbxB'`)
+	entries(`UPDATE kypost_tenancy.user_orgs SET org_id = 'orgB' WHERE user_id = 'userA'`)
+	refused("another org's account", "42501", ipad, opad)
+	entries(`UPDATE kypost_tenancy.user_orgs SET org_id = 'orgA' WHERE user_id = 'userA'`)
+	if _, err := p.Exec(ctx, `SELECT kypost_native_authority.sys_purge_ledger('orgA', 'subjectA', $1, $2)`, ipad, opad); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, e.super, `SELECT count(*) FROM kypost_native_authority.addresses`); n != 1 {
+		t.Errorf("%d addresses left, want the other org's", n)
 	}
 }
 
@@ -199,8 +431,7 @@ func TestRuntimeDeleteDeniedOnParentTables(t *testing.T) {
 	// The authorized path: a signed order, then kypost_purge erases A only,
 	// leaving a tombstone for A's S3 body.
 	p := e.connect(t, "kypost_purge")
-	o := memberPurge("A").bytes()
-	if err := authorize(p, 1, o, ed25519.Sign(e.purgePriv, o)); err != nil {
+	if err := authorize(p, e.memberPurge(t, "A")); err != nil {
 		t.Fatal(err)
 	}
 	var rows int64
@@ -245,6 +476,58 @@ func TestRuntimeDeleteDeniedOnParentTables(t *testing.T) {
 	}
 	if _, err := e.super.Exec(ctx, `UPDATE kypost_tenancy.org_purges SET state = 'admission_blocked' WHERE org_id = 'orgA'`); sqlState(err) != "42501" {
 		t.Errorf("purge state moved backwards: %v", err)
+	}
+}
+
+// KyIdentity's own test vector (internal/purgeorder/testdata/order.json there, the same bytes):
+// a signed member order and the list it covers. It is older than five minutes, so the database
+// refuses it as stale, which it says only of an order whose signatures and fields are right.
+//
+//go:embed testdata/purge_order.json
+var identityOrder []byte
+
+func TestKyIdentityOrder(t *testing.T) {
+	var v struct {
+		Public, List string
+		Fields       sharedv2test.PurgeOrder
+		Signed       struct {
+			Order   []byte `json:"order"`
+			KeyID   int16  `json:"key_id"`
+			Ed25519 []byte `json:"ed25519"`
+			SLHDSA  []byte `json:"slhdsa"`
+		}
+	}
+	if err := json.Unmarshal(identityOrder, &v); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(v.Fields.Bytes(), v.Signed.Order) || v.Fields.Covering(v.List) != v.Fields || v.List != tenant("A") {
+		t.Errorf("another format: %q", v.Signed.Order)
+	}
+	pinned, err := sharedv2.ParsePurgeKeys([]byte(v.Public))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := setup(t)
+	if _, err := e.super.Exec(t.Context(), `INSERT INTO kypost_rls.purge_verify_keys (key_id, cell, public_key, slhdsa_public_key, active, expires_at) VALUES ($1, $2, $3, $4, true, 0)`,
+		pinned[0].ID, pinned[0].Cell, []byte(pinned[0].Ed25519), pinned[0].SLHDSA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.super.Exec(t.Context(), `UPDATE kypost_rls.database_id SET id = $1, cell = $2`, v.Fields.Database, v.Fields.Cell); err != nil {
+		t.Fatal(err)
+	}
+	p, o := e.connect(t, "kypost_purge"), v.Signed
+	for _, c := range []struct {
+		want string
+		err  error
+	}{
+		{"stale", authorizeSigned(p, o.KeyID, o.Order, o.Ed25519, o.SLHDSA)},
+		{"signature", authorizeSigned(p, o.KeyID, flip(o.Order, 40), o.Ed25519, o.SLHDSA)},
+		{"signature", authorizeSigned(p, o.KeyID, o.Order, o.Ed25519, flip(o.SLHDSA, 9000))},
+		{"malformed", authorizeSigned(p, o.KeyID, o.Order, o.Ed25519, o.SLHDSA[1:])},
+	} {
+		if c.err == nil || !strings.Contains(c.err.Error(), "refused: "+c.want) {
+			t.Errorf("want %q: %v", c.want, c.err)
+		}
 	}
 }
 
@@ -357,11 +640,11 @@ func TestPurgeMemberKindMustMatchTheResource(t *testing.T) {
 		       ('orgB', 'userB', 'iss', 'subjectB', 'active', 1, 1, 1, 'ns', 'rg', 1),
 		       ('orgB', 'userQ', 'iss', 'subjectB', 'active', 1, 1, 1, 'ns', 'rg', 1);
 		INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at) VALUES ('orgB', 'userQ', 'user', 'purged', 1);
-		INSERT INTO kypost_tenancy.org_purges (org_id, subject, step, started_at, state, auth_order_hash)
-		VALUES ('orgA', 'subjectA', 0, 0, 'admission_blocked', '\x01'), ('orgB', 'subjectB', 0, 0, 'admission_blocked', '\x02');
+		INSERT INTO kypost_tenancy.org_purges (org_id, subject, step, started_at) VALUES ('orgA', 'subjectA', 0, 0), ('orgB', 'subjectB', 0, 0);
 		INSERT INTO kypost_tenancy.org_purge_members (org_id, subject, kind, issuer, id) VALUES
 		       ('orgA', 'subjectA', 'user', '', 'userA'), ('orgA', 'subjectA', 'user', '', 'userA2'),
-		       ('orgB', 'subjectB', 'mailbox', '', 'userB'), ('orgB', 'subjectB', 'mailbox', '', 'userQ')`); err != nil {
+		       ('orgB', 'subjectB', 'mailbox', '', 'userB'), ('orgB', 'subjectB', 'mailbox', '', 'userQ');
+		UPDATE kypost_tenancy.org_purges SET auth_order_hash = '\x01'`); err != nil {
 		t.Fatal(err)
 	}
 	p := e.connect(t, "kypost_purge")
@@ -426,26 +709,24 @@ func TestSignedOrderAdoptsLegacyPurgeRow(t *testing.T) {
 	if err := purge("orgA", "mbxA"); sqlState(err) != "42501" {
 		t.Fatalf("purge under the unsigned legacy row: %v", err)
 	}
-	a := memberPurge("A").bytes()
-	if err := authorize(p, 1, a, ed25519.Sign(e.purgePriv, a)); err != nil {
+	a, again := e.memberPurge(t, "A"), e.memberPurge(t, "A")
+	if err := authorize(p, a); err != nil {
 		t.Fatalf("adopting the legacy row: %v", err)
 	}
-	sum := sha256.Sum256(a)
+	sum := sha256.Sum256(a.Bytes())
 	if n := count(t, e.super, `SELECT count(*) FROM kypost_tenancy.org_purges
 		WHERE org_id = 'orgA' AND subject = 'subjectA' AND auth_order_hash = $1 AND started_at = 42 AND step = 3`, sum[:]); n != 1 {
 		t.Fatal("the adopted row does not carry the order's hash with its legacy started_at and step")
 	}
 	// Adopted once: a second signed order for the scope is refused.
-	again := memberPurge("A").bytes()
-	if err := authorize(p, 1, again, ed25519.Sign(e.purgePriv, again)); !refusedAsRecorded(err) {
+	if err := authorize(p, again); !refusedAsRecorded(err) {
 		t.Errorf("a second order for an adopted scope: %v", err)
 	}
 	if err := purge("orgA", "mbxA"); err != nil {
 		t.Fatalf("purge under the adopted row: %v", err)
 	}
 	// A legacy snapshot naming a member the order lacks (mbxX) is not adopted.
-	b := memberPurge("B").bytes()
-	if err := authorize(p, 1, b, ed25519.Sign(e.purgePriv, b)); !refusedAsRecorded(err) {
+	if err := authorize(p, e.memberPurge(t, "B")); !refusedAsRecorded(err) {
 		t.Errorf("adopting a legacy row with an unsigned extra member: %v", err)
 	}
 	if n := count(t, e.super, `SELECT count(*) FROM kypost_tenancy.org_purges WHERE org_id = 'orgB' AND auth_order_hash IS NULL`); n != 1 {
@@ -453,8 +734,238 @@ func TestSignedOrderAdoptsLegacyPurgeRow(t *testing.T) {
 	}
 }
 
+// Nothing unsigned joins or leaves a signed purge, and its state says only what is true.
+func TestSignedPurgeIsFixedAndAdvances(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	p, system := e.connect(t, "kypost_purge"), e.connect(t, "kypost_system")
+	const add = `INSERT INTO kypost_tenancy.org_purge_members (org_id, subject, kind, issuer, id) VALUES ('orgA', 'subjectA', 'mailbox', '', $1)`
+	exec := func(c *pgx.Conn, sql string, args ...any) error {
+		_, err := c.Exec(ctx, sql, args...)
+		return err
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	advance := func(state string) error {
+		return exec(p, `SELECT kypost_tenancy.sys_advance_purge('orgA', 'subjectA', $1)`, state)
+	}
+	if err := exec(system, add, "mbxA"); sqlState(err) != "42501" {
+		t.Errorf("an entry without its purge: %v", err)
+	}
+	first, err := e.super.Begin(ctx)
+	must(err)
+	_, err = first.Exec(ctx, `INSERT INTO kypost_tenancy.org_purges (org_id, subject, step, started_at) VALUES ('orgA', 'subjectA', 0, 1)`)
+	must(err)
+	if err := exec(system, add, "mbxA"); sqlState(err) != "42501" {
+		t.Errorf("an entry whose purge is not committed: %v", err)
+	}
+	must(first.Commit(ctx))
+	must(exec(system, add, "mbxA"))
+	if err := advance("db_rows_removed"); sqlState(err) != "42501" {
+		t.Errorf("an unsigned purge advances: %v", err)
+	}
+
+	// An entry added while the order is judged: the order waits for it, and then counts it.
+	late, err := system.Begin(ctx)
+	must(err)
+	_, err = late.Exec(ctx, add, "mbxX")
+	must(err)
+	order := e.memberPurge(t, "A")
+	done := make(chan error, 1)
+	go func() { done <- authorize(p, order) }()
+	for wait := time.Now().Add(20 * time.Second); count(t, e.super, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND usename = 'kypost_purge' AND wait_event_type = 'Lock'`) == 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(wait) {
+			t.Fatal("the order did not wait for the late entry")
+		}
+	}
+	must(late.Commit(ctx))
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "other entries") {
+		t.Fatalf("an order beside a late entry: %v", err)
+	}
+	must(exec(system, `DELETE FROM kypost_tenancy.org_purge_members WHERE id = 'mbxX'`))
+	must(authorize(p, e.memberPurge(t, "A")))
+	for _, sql := range []string{
+		`INSERT INTO kypost_tenancy.org_purge_members (org_id, subject, kind, issuer, id) VALUES ('orgA', 'subjectA', 'mailbox', '', 'mbxB')`,
+		`DELETE FROM kypost_tenancy.org_purge_members WHERE org_id = 'orgA'`,
+		`UPDATE kypost_tenancy.org_purge_members SET id = 'mbxB' WHERE org_id = 'orgA'`,
+	} {
+		if err := exec(e.super, sql); sqlState(err) != "42501" {
+			t.Errorf("%s: %v", sql, err)
+		}
+	}
+
+	left := func(err error) bool { return err != nil && strings.Contains(err.Error(), "rows left") }
+	if err := advance("s3_objects_deleted"); sqlState(err) != "42501" {
+		t.Errorf("a state left out: %v", err)
+	}
+	if err := advance("db_rows_removed"); !left(err) {
+		t.Errorf("with every row there: %v", err)
+	}
+	must(exec(p, `SELECT kypost_mail.sys_purge_mailbox('orgA', 'mbxA')`))
+	if err := advance("db_rows_removed"); !left(err) {
+		t.Errorf("with the user's rows there: %v", err)
+	}
+	must(exec(p, `SELECT kypost_user_state.sys_purge_scope('orgA', 'userA')`))
+	must(exec(e.super, `INSERT INTO kypost_mail.body_orphans (org_id, mailbox_id, object, seen_at) VALUES ('orgA', 'mbxA', 'o', 1), ('orgA', 'other', 'o2', 1)`))
+	names := func() int {
+		return count(t, e.super, `SELECT (SELECT count(*) FROM kypost_mail.body_tombstones WHERE org_id = 'orgA') + (SELECT count(*) FROM kypost_mail.body_orphans WHERE org_id = 'orgA')`)
+	}
+	must(advance("db_rows_removed"))
+	must(advance("db_rows_removed"))
+	if n := names(); n != 3 {
+		t.Errorf("%d object names before the bucket is empty, want 3", n)
+	}
+	if err := advance("s3_objects_deleted"); sqlState(err) != "55000" {
+		t.Errorf("before the runner has finished: %v", err)
+	}
+	must(exec(system, `UPDATE kypost_tenancy.org_purges SET done_at = 1`))
+	must(advance("s3_objects_deleted"))
+	if n := names(); n != 1 {
+		t.Errorf("%d object names after, want the other mailbox's", n)
+	}
+	if err := advance("backups_expired"); sqlState(err) != "55000" {
+		t.Errorf("backups expired without a date: %v", err)
+	}
+	must(exec(system, `UPDATE kypost_tenancy.org_purges SET storage_erasure_due_at = $1`, time.Now().Add(time.Hour).Unix()))
+	if err := advance("backups_expired"); sqlState(err) != "55000" {
+		t.Errorf("backups expired before their date: %v", err)
+	}
+	must(exec(system, `UPDATE kypost_tenancy.org_purges SET storage_erasure_due_at = 1`))
+	must(advance("backups_expired"))
+	must(advance("db_rows_removed")) // behind it: no error, and no way back
+	if n := count(t, e.super, `SELECT count(*) FROM kypost_tenancy.org_purges WHERE state = 'backups_expired'`); n != 1 {
+		t.Error("the last state is not recorded")
+	}
+	if err := exec(system, `SELECT kypost_tenancy.sys_advance_purge('orgA', 'subjectA', 'backups_expired')`); sqlState(err) != "42501" {
+		t.Errorf("kypost_system moves the state: %v", err)
+	}
+}
+
 const insertMailbox = `INSERT INTO kypost_mail.mailboxes (org_id, mailbox_id, issuer, subject, status, message_bytes_limit, payload_bytes_limit, records_limit, namespace_token, ref_gen_token, created_at)
 	VALUES ($1, $2, 'iss', $3, 'active', 1, 1, 1, 'ns', 'rg', 1)`
+
+// A member's erasure takes the shared mailboxes that the member founded and that never passed
+// on, and no row that kypost_system writes adds another one.
+func TestSignedErasureKeepsItsMailboxes(t *testing.T) {
+	e := setup(t)
+	ctx := t.Context()
+	p, system := e.connect(t, "kypost_purge"), e.connect(t, "kypost_system")
+	must := func(_ pgconn.CommandTag, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const (
+		give  = `INSERT INTO kypost_native_authority.meta (key, value) VALUES ('handover:' || $1, jsonb_build_array('iss', $2::TEXT)::TEXT)`
+		pass  = `UPDATE kypost_native_authority.meta SET value = jsonb_build_array('iss', $2::TEXT)::TEXT WHERE key = 'handover:' || $1`
+		take  = `DELETE FROM kypost_native_authority.meta WHERE key = 'handover:' || $1`
+		erase = `SELECT kypost_mail.sys_purge_mailbox($1, $2)`
+	)
+	must(e.super.Exec(ctx, `INSERT INTO kypost_tenancy.subject_orgs (issuer, subject, org_id) VALUES ('iss', 'subjectC', 'orgA')`))
+	for id, founder := range map[string]string{"shared": "subjectA", "racing": "subjectA", "given": "subjectC", "late": "subjectC", "open": "subjectC", "forB": "subjectB"} {
+		org := "orgA"
+		if id == "forB" {
+			org = "orgB"
+		}
+		must(e.super.Exec(ctx, insertMailbox, org, id, founder))
+		e.extra(t, id, founder)
+	}
+	must(system.Exec(ctx, give, "given", "subjectA"))
+	must(system.Exec(ctx, give, "forB", "subjectB"))
+
+	// A hand-over that began first: the order waits for it, and then its list is out of date.
+	racing, err := system.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	must(racing.Exec(ctx, give, "racing", "subjectC"))
+	order := e.memberPurge(t, "A")
+	done := make(chan error, 1)
+	go func() { done <- authorize(p, order) }()
+	for wait := time.Now().Add(20 * time.Second); count(t, e.super, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND usename = 'kypost_purge' AND wait_event_type = 'Lock'`) == 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(wait) {
+			t.Fatal("the order did not wait for the hand-over")
+		}
+	}
+	if err := racing.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "another list") {
+		t.Fatalf("an order beside a hand-over: %v", err)
+	}
+	// Neither does a hand-over to that member, new or changed, put a mailbox on the list.
+	order = e.memberPurge(t, "A")
+	must(system.Exec(ctx, give, "late", "subjectA"))
+	must(system.Exec(ctx, pass, "racing", "subjectA"))
+	if err := authorize(p, order); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range []struct {
+		sql  string
+		args []any
+	}{
+		{give, []any{"shared", "subjectC"}},
+		{take, []any{"given"}},
+		{take, []any{"forB"}}, // of no erasure
+		{`UPDATE kypost_native_authority.meta SET key = 'other' WHERE key = 'handover:' || $1`, []any{"racing"}},
+		{`UPDATE kypost_native_authority.meta SET key = 'handover:shared' WHERE key = 'handover:' || $1`, []any{"racing"}},
+	} {
+		if _, err := system.Exec(ctx, c.sql, c.args...); sqlState(err) != "42501" {
+			t.Errorf("%s %q: %v", c.sql, c.args, err)
+		}
+	}
+	// A snapshot older than the order would not see it.
+	old, err := system.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Exec(ctx, give, "open", "subjectB"); sqlState(err) != "42501" {
+		t.Errorf("a hand-over at REPEATABLE READ: %v", err)
+	}
+	_ = old.Rollback(ctx)
+	for _, id := range []string{"racing", "given", "late"} { // they change hands as before
+		must(system.Exec(ctx, pass, id, "subjectC"))
+		must(system.Exec(ctx, pass, id, "subjectA"))
+	}
+
+	// Were a signed one to pass on all the same, its mail stays.
+	around := func(sql string, args ...any) {
+		t.Helper()
+		tx, err := e.super.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		must(tx.Exec(ctx, `SET LOCAL session_replication_role = replica`))
+		must(tx.Exec(ctx, sql, args...))
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	around(give, "shared", "subjectC")
+	for _, id := range []string{"shared", "given", "late", "racing"} {
+		if _, err := p.Exec(ctx, erase, "orgA", id); sqlState(err) != "42501" {
+			t.Errorf("the mail of %s, which passed on: %v", id, err)
+		}
+	}
+	around(take, "shared")
+	for _, id := range []string{"shared", "mbxA"} {
+		must(p.Exec(ctx, erase, "orgA", id))
+	}
+	around(`DELETE FROM kypost_native_authority.mailboxes WHERE id = $1`, "shared")
+	must(p.Exec(ctx, erase, "orgA", "shared")) // again, after the ledger's part
+
+	// An org's erasure takes its mailboxes whoever has them.
+	if err := authorize(p, sharedv2test.NewPurgeOrder(t, e.super, "orgB", "", "")); err != nil {
+		t.Fatal(err)
+	}
+	must(p.Exec(ctx, erase, "orgB", "forB"))
+}
 
 // Erasure is final: once a purge is recorded, no runtime capability may
 // re-insert the parent row it covers, and an insert racing an authorization
@@ -464,8 +975,6 @@ func TestPurgedParentCannotBeReadmitted(t *testing.T) {
 	ctx := context.Background()
 	p := e.connect(t, "kypost_purge")
 	k := e.connect(t, "kypost")
-	signed := func(o order) (body, sig []byte) { body = o.bytes(); return body, ed25519.Sign(e.purgePriv, body) }
-	auth := func(o order) error { body, sig := signed(o); return authorize(p, 1, body, sig) }
 	refused := func(err error, why string) bool {
 		return sqlState(err) == "42501" && strings.Contains(err.Error(), why)
 	}
@@ -480,7 +989,7 @@ func TestPurgedParentCannotBeReadmitted(t *testing.T) {
 	}
 
 	// A member purge runs to completion; the erased mailbox and scope stay out.
-	if err := auth(memberPurge("A")); err != nil {
+	if err := authorize(p, e.memberPurge(t, "A")); err != nil {
 		t.Fatal(err)
 	}
 	for _, q := range []string{`SELECT kypost_mail.sys_purge_mailbox('orgA', 'mbxA')`, `SELECT kypost_user_state.sys_purge_scope('orgA', 'userA')`} {
@@ -526,7 +1035,8 @@ func TestPurgedParentCannotBeReadmitted(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	go func() { done <- auth(memberPurge("B")) }()
+	early := e.memberPurge(t, "B")
+	go func() { done <- authorize(p, early) }()
 	select {
 	case err := <-done:
 		t.Fatalf("authorization did not wait for the racing insert: %v", err)
@@ -535,20 +1045,20 @@ func TestPurgedParentCannotBeReadmitted(t *testing.T) {
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; !refused(err, "omits") {
+	if err := <-done; !refused(err, "another list") {
 		t.Errorf("authorization racing an insert it omits: %v", err)
 	}
 
 	// Authorization first: a whole-org purge of B; the insert waits for it,
 	// then sees it and is refused.
-	members := append(tenant("B"), member{"mailbox", "", "mbxLate"})
+	whole := sharedv2test.NewPurgeOrder(t, e.super, "orgB", "", "").Bytes()
+	ed, slh := sharedv2test.Authority().Sign(whole)
 	ptx, err := p.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = ptx.Rollback(ctx) }()
-	body, sig := signed(newOrder("orgB", "", members...))
-	if _, err := ptx.Exec(ctx, `SELECT kypost_tenancy.sys_authorize_purge($1, $2, $3)`, body, int16(1), sig); err != nil {
+	if err := authorizeSigned(ptx, 1, whole, ed, slh); err != nil {
 		t.Fatal(err)
 	}
 	tx = e.capTx(t, k, "mailbox", "orgB", "mbxLater", soon(), "")

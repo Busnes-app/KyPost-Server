@@ -506,7 +506,7 @@ func (s *syncBuffer) take() string {
 
 func newOrgFixture(t *testing.T) (*orgFixture, *syncBuffer) {
 	t.Helper()
-	t.Setenv("SECRET_DIR", t.TempDir())
+	t.Setenv("SECRET_DIR", fixtureDir(t, "SECRET_DIR"))
 	srv := newNativeRuntimeServer(t)
 	makeMultiTenant(t, srv)
 	logs := &syncBuffer{}
