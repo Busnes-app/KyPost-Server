@@ -166,6 +166,17 @@ func TestApplyMailDomains(t *testing.T) {
 		if got := polledAt(t, g); got != now.Unix() {
 			t.Errorf("polled at %d, want %d", got, now.Unix())
 		}
+		// One from a clock that ran ahead is replaced, a small difference is not.
+		applyDomains(t, g, now.Add(MailDomainClockSkew))
+		applyDomains(t, g, now)
+		if got, want := polledAt(t, g), now.Add(MailDomainClockSkew).Unix(); got != want {
+			t.Errorf("polled at %d, want %d", got, want)
+		}
+		applyDomains(t, g, now.Add(time.Hour))
+		applyDomains(t, g, now)
+		if got := polledAt(t, g); got != now.Unix() {
+			t.Errorf("polled at %d after a clock ran ahead, want %d", got, now.Unix())
+		}
 	})
 }
 

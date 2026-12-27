@@ -644,7 +644,7 @@ list:
 | Proven, or its proof is gone for at most 7 days | The usual address checks, `550 5.1.1` for an address nobody has | 0 or 3 |
 | Added, not proven yet | `451 4.7.0` | 19 |
 | Removed, being released, its proof gone for more than 7 days, or unknown | `550 5.7.1` | 18 |
-| Any customer domain while the copy is over 10 minutes old | `451 4.4.0` | 17 |
+| Any customer domain while the copy is over 10 minutes old, or stamped more than 10 seconds in the future | `451 4.4.0` | 17 |
 
 An address takes mail exactly as it is, else without its `+tag`. There is no catch-all. Mail for
 `postmaster@` and `abuse@` of a customer's domain goes to the organization's account holder until
@@ -653,9 +653,9 @@ another organization: the mailbox's owner must belong to the one that holds the 
 gives out the addresses, and what happens to them when a domain goes:
 [addresses on customers' own domains](NATIVE_PROVISIONING.md#addresses-on-customers-own-domains).
 
-An unknown domain makes the replica read the list again, at most once in 10 seconds however many
-domains are asked for. Without a list from the last 10 seconds it answers `451 4.4.0`, because the
-domain may be new.
+`550 5.7.1` needs a list from the last 10 seconds, because the domain may have been added or proven
+since. With an older one the replica reads the list again, at most once in 10 seconds however many
+domains are asked for, and answers `451 4.4.0` if that fails.
 
 Turn it on in this order:
 1. Update every MX host. An older helper refuses the replicas' new `config` answer, and cannot
