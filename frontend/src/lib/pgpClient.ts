@@ -14,15 +14,18 @@ import { NoMessageKeyError, pgpEngine, type KeyInfo, type PgpEngine, type Signat
 import { parseKeyring } from "./pgpKeyring";
 import { arrivalReceipt, messageProtection, parseMimeContent, type BodyMode, type MessageProtection, type MimeAttachment, type ProtectedHeaders } from "./mimeContent";
 
+/** The unlocked ring. */
+export const openRing = () => parseKeyring(requireUnlockedKeyMaterial());
+
 /** Every ring member, armored, for the engine to try. */
-export async function ringKeys(): Promise<string[]> {
-  return (await parseKeyring(requireUnlockedKeyMaterial())).keys.map((key) => key.armored);
+async function ringKeys(): Promise<string[]> {
+  return (await openRing()).keys.map((key) => key.armored);
 }
 
 /** Opens a message with the ring's own keys, then with the keys of the account's hidden addresses. */
 async function openMessage(armoredMessage: string, verificationKeys: string[], search?: AddressSearch) {
   const engine = await pgpEngine();
-  const ring = await parseKeyring(requireUnlockedKeyMaterial());
+  const ring = await openRing();
   const open = (decryptionKeys: string[]) => engine.decrypt({ armoredMessage, decryptionKeys, verificationKeys, maxBytes: MAX_DECRYPTED_BYTES });
   try {
     return await open(ring.keys.map((key) => key.armored));

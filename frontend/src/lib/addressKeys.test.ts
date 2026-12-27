@@ -22,7 +22,10 @@ vi.mock("../api/pgp", () => ({ getPGPBootstrap: vi.fn() }));
 
 import { dropAddressKeys, HIDDEN_LIMIT, MAX_ANSWER, MAX_RECORDS, MoreAddressKeysError } from "./addressKeys";
 import { lock, unlockWithArmoredKey } from "./keyVault";
-import { decryptForList, decryptMessage, generateIdentity, openSealedToSelf } from "./pgpClient";
+import { decryptForList, decryptMessage, generateIdentity, openRing, openSealedToSelf } from "./pgpClient";
+import type { Progress } from "./exportProgress";
+import { opener, runReadableExport } from "./readableExport";
+import { readableMessage, type OpenMessage } from "./readableMail";
 
 let raw: string, second: string;
 let secret: { armored: string; fingerprint: string }, other: { armored: string; fingerprint: string };
@@ -357,3 +360,59 @@ it("gives an existing ring its secret once, and changes nothing else in it", asy
   expect(named.plaintext).toBe(after.plaintext);
   expect(named.metadata.addressSecret).toBe(addressSecret);
 });
+
+const stored = (armored: string, to = "quiet.fox@example.test") => new TextEncoder().encode(`From: a@outside.test\r\nTo: <${to}>\r\nContent-Type: text/plain\r\n\r\n${armored}`);
+const noSigners = async () => [];
+
+it("opens such mail in a readable copy, a hidden one too, however many addresses there are", async () => {
+  const wrong = (address: string, record: Record<string, unknown>) => ({ ...record, address });
+  const a = await make("quiet.fox@example.test"), b = await make("brave.lynx@example.test");
+  // The right record is the oldest of more than one try takes.
+  api.list = [a.record, ...Array.from({ length: HIDDEN_LIMIT }, (_, i) => wrong(`other${i}@example.test`, b.record))];
+  const copy = async (raw: Uint8Array) => {
+    const { bytes, kept } = await readableMessage(raw, opener(await openRing(), noSigners));
+    return [new TextDecoder().decode(bytes).split("\r\n").pop(), kept];
+  };
+  for (const version of [4, 6] as const) expect(await copy(stored(await mail(a.keys[version], `version ${version}`)))).toEqual([`version ${version}`, undefined]);
+  expect(await copy(stored(await hide(await mail(a.keys[6], "hidden")), "somebody@example.test"))).toEqual(["hidden", undefined]);
+  // The recipient's own address is tried first.
+  const asked = vi.fn<OpenMessage>(async () => ({ bytes: new Uint8Array(), signature: "none" }));
+  await readableMessage(stored(await mail(a.keys[4])), asked);
+  expect(asked).toHaveBeenCalledWith(expect.any(String), "a@outside.test", ["quiet.fox@example.test"]);
+  // Mail for somebody else, and mail for an address whose key this page can't work out.
+  const stranger = await generateIdentity("Else", "else@example.test");
+  expect((await copy(stored(await mail(stranger.armoredPublicKey))))[1]).toBe("no-key");
+  dropAddressKeys();
+  api.list = [wrong("brave.lynx@example.test", a.record)];
+  expect((await copy(stored(await mail(a.keys[4]))))[1]).toBe("address-key");
+}, 60_000);
+
+it("counts no message of a readable copy while the list can't be loaded, and asks for its part again", async () => {
+  const a = await make("quiet.fox@example.test");
+  api.list = [a.record];
+  api.error = new HttpError("down", 503, null);
+  const raw = stored(await mail(a.keys[4]));
+  const line = (value: unknown) => new TextEncoder().encode(`${JSON.stringify(value)}\n`);
+  const from: Progress = { mailbox: "m", only: "", after: 0, files: 0, messages: 0, kept: {} };
+  const run = async (answer: (part: number) => Response | undefined) => {
+    vi.useFakeTimers();
+    let part = 0;
+    const saved: Progress[] = [];
+    const result = runReadableExport({
+      url: "/api/export/t", from, open: opener(await openRing(), noSigners), fileBytes: 1 << 20, signal: new AbortController().signal,
+      get: async () => answer(++part) ?? new Response(new Blob([line({ left: { INBOX: 1 } }), line({ id: 1, folder: "INBOX", sender: "", at: "2026-09-01T10:00:00Z", size: raw.length }), raw, line({ end: true, more: false, messages: 1 })])),
+      save: () => {}, saved: (p) => saved.push(p), progress: () => {}, kept: () => {},
+    });
+    let over = false;
+    void result.finally(() => { over = true; });
+    while (!over) await vi.advanceTimersByTimeAsync(1000);
+    return { result: await result, part, saved };
+  };
+  const offline = await run(() => undefined);
+  expect(offline.result).toEqual({ why: "failed", message: expect.stringMatching(/list of your private addresses could not be loaded/) });
+  expect(offline.saved).toEqual([]);
+  // Access ended meanwhile: the part says so.
+  expect((await run((part) => part > 1 ? new Response(null, { status: 401 }) : undefined)).result).toEqual({ why: "ended" });
+  const back = await run((part) => { if (part > 1) api.error = null; return undefined; });
+  expect([back.result, back.part, back.saved[0]!.kept]).toEqual([{ why: "done", inMailbox: 1 }, 2, {}]);
+}, 60_000);

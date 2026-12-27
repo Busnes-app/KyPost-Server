@@ -1,16 +1,18 @@
+import { listAddressesFromText } from "./addressText";
 import { contentTypeParam, decodePartBytes, mediaType, splitHeaders, splitParts } from "./mimeContent";
 
 /** Why a message is in a readable copy as it was stored. */
-export type Kept = "no-key" | "damaged" | "too-large" | "other";
+export type Kept = "no-key" | "address-key" | "damaged" | "too-large" | "other";
 
 /** What the encryption said about who signed: "unknown" is a signature no confirmed key of the sender was there for. */
 export type SignatureState = "valid" | "wrong" | "unknown" | "none";
 
 /**
- * Opens one armored message and checks its signature for sender, a bare address. Throws KeptError
+ * Opens one armored message and checks its signature for sender, a bare address. recipients, also
+ * bare, are whom it came to: one may be a private address with a key of its own. Throws KeptError
  * for a message this key can't open; anything else ends the export.
  */
-export type OpenMessage = (armored: string, sender: string) => Promise<{ bytes: Uint8Array; signature: SignatureState }>;
+export type OpenMessage = (armored: string, sender: string, recipients: string[]) => Promise<{ bytes: Uint8Array; signature: SignatureState }>;
 
 /**
  * The header line over an opened message whose sender isn't proven. There is none for a valid
@@ -95,9 +97,10 @@ async function openLayer(text: string, open: OpenMessage | null, stored: boolean
   const { headers, body } = splitHeaders(text);
   const type = headers.get("content-type") ?? "";
   const kind = mediaType(type);
+  const recipients = listAddressesFromText(["to", "cc", "delivered-to", "x-original-to"].map(name => headers.get(name)).filter(Boolean).join(", "));
   const mustOpen = async (armored: string) => {
     if (!open) throw new KeptError("no-key");
-    const { bytes, signature } = await open(armored, address(headers.get("from") ?? ""));
+    const { bytes, signature } = await open(armored, address(headers.get("from") ?? ""), recipients);
     return { inner: binaryString(bytes), signature };
   };
   if (kind === "multipart/encrypted") {

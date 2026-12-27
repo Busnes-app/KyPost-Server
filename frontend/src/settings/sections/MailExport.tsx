@@ -7,7 +7,8 @@ import { withSSOStepUp } from "../../api/stepup";
 import { ACCOUNT_NAME, APP_NAME } from "../../brand";
 import { PgpUnlockDialog } from "../../components/PgpUnlockDialog";
 import { dropExportKey, EXPORT_PAGE, hasPresentExportKey, openExportRing, signInFailure, startHostedSignIn } from "../../lib/hostedKeyring";
-import { ringKeys } from "../../lib/pgpClient";
+import { openRing } from "../../lib/pgpClient";
+import type { ParsedKeyring } from "../../lib/pgpKeyring";
 import { loadPGPSession } from "../../lib/pgpSession";
 import { loadProgress, onSignOutElsewhere, storeProgress, type Progress } from "../../lib/exportProgress";
 import { exportSigners } from "../../lib/exportSigners";
@@ -110,21 +111,21 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
     window.setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
   }
 
-  /** The keys to read mail with: null when the person has none, undefined when they must do something first. */
-  async function mailKeys(): Promise<string[] | null | undefined> {
+  /** The ring to read mail with: null when the person has none, undefined when they must do something first. */
+  async function mailRing(): Promise<ParsedKeyring | null | undefined> {
     const { bootstrap, unlocked, error: failure } = await loadPGPSession();
     if (!bootstrap) throw new Error(failure || "Could not read your encryption key. Try again.");
     if (!bootstrap.hasIdentity) return null;
     if (bootstrap.protection !== "client") throw new Error("Your encryption key isn't in this browser yet. Move it here under Settings → Security → Mail keys, or choose a copy exactly as stored.");
-    if (unlocked) return ringKeys();
+    if (unlocked) return openRing();
     return undefined;
   }
 
   async function startReadable(from: Progress | null) {
     setBusy(true); setError(""); setNotice(""); setLocked("");
     try {
-      let keys = auth.exportOnly ? null : await mailKeys();
-      if (keys === undefined) {
+      let ring = auth.exportOnly ? null : await mailRing();
+      if (ring === undefined) {
         setUnlock(() => () => void startReadable(from));
         return;
       }
@@ -136,10 +137,10 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
       const answer = await withSSOStepUp(headers => postJSON<{ url: string; messages: number; wrappedKey?: string }>("/api/export", { mailbox: at.mailbox, folder: only, format: "messages", ...credential }, headers));
       if (!exportURL.test(answer.url) || !Number.isSafeInteger(answer.messages)) throw new Error("The server answered with an unexpected download link.");
       if (auth.exportOnly && answer.wrappedKey) {
-        keys = auth.keyring ? await openExportRing(auth.keyring, answer.wrappedKey) : null;
-        if (!keys) return setLocked(hasPresentExportKey() ? "other-key" : "no-key");
+        ring = auth.keyring ? await openExportRing(auth.keyring, answer.wrappedKey) : null;
+        if (!ring) return setLocked(hasPresentExportKey() ? "other-key" : "no-key");
       }
-      await read(answer.url, answer.messages, at, keys);
+      await read(answer.url, answer.messages, at, ring);
     } catch (e: unknown) {
       if (auth.exportOnly && e instanceof HttpError && (e.body as { code?: unknown } | null)?.code === "org_not_active") dropExportKey();
       setError(toErrorMessage(e, "Export failed."));
@@ -156,7 +157,7 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
     return answer;
   }
 
-  async function read(url: string, total: number, from: Progress, keys: string[] | null) {
+  async function read(url: string, total: number, from: Progress, ring: ParsedKeyring | null) {
     const control = running.current = new AbortController();
     // The settings page reloads some minutes after its password, and any request does when the session ends.
     letReload.current?.();
@@ -172,7 +173,7 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
     let shown = 0;
     try {
       const result = await runReadableExport({
-        url, from, open: keys && opener(keys, exportSigners(keys, mine, auth.exportOnly === true)), fileBytes: FILE_BYTES(), get: getPart, save: saveFile, signal: control.signal,
+        url, from, open: ring && opener(ring, exportSigners(ring.keys.map(k => k.armored), mine, auth.exportOnly === true)), fileBytes: FILE_BYTES(), get: getPart, save: saveFile, signal: control.signal,
         saved: p => {
           storeProgress(userId, from.mailbox, p);
           now = { ...now, files: p.files, kept: p.kept };

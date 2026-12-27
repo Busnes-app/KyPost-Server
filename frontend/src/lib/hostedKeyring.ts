@@ -1,5 +1,5 @@
 import { dropAddressKeys } from "./addressKeys";
-import { setContactSession } from "./contactBook";
+import { hostedSession, setContactSession } from "./contactBook";
 import { forgetProgress } from "./exportProgress";
 // Hosted mail key (App Keyring Integration design, row 7). KyIdentity hands this browser a
 // 32-byte subkey in the URL fragment; it becomes the cache key (non-extractable) that wraps the
@@ -30,7 +30,8 @@ import {
 import { requirePGPRevision, upgradePGPToPQC, type PGPBootstrap } from "../api/pgp";
 import { withSSOStepUp } from "../api/stepup";
 import { HttpError, postJSON } from "../api/client";
-import { addAddressSecret, addPQCertificate, parseKeyring } from "./pgpKeyring";
+import { lock } from "./keyVault";
+import { addAddressSecret, addPQCertificate, parseKeyring, type ParsedKeyring } from "./pgpKeyring";
 import { generateIdentity } from "./pgpClient";
 import { engineModule, PgpEngineLoadError } from "./pgpEngine";
 import { acceptCommittedPGPKey, loadPGPSession } from "./pgpSession";
@@ -221,6 +222,9 @@ let exportKeyDrops = 0;
 export function dropExportKey(): void {
   exportKeyDrops++;
   exportKey = null;
+  // Nothing is unlocked on that page, but the keys of private addresses were calculated in it,
+  // and maybe one still is: this ends that and forgets them.
+  if (hostedSession()?.keys) lock();
 }
 
 /** Whether this page has the account's present key, so that another sign-in would bring no other. */
@@ -259,8 +263,8 @@ export function signInFailure(e: unknown): string {
   return "Could not start unlocking. Check your connection, then try again.";
 }
 
-/** The keys an export-only session opens mail with, from the sealed copy the export gave it. Null: no key here opens it. */
-export async function openExportRing(scope: KeyringScope, wrapped: string): Promise<string[] | null> {
+/** The ring an export-only session opens mail with, from the sealed copy the export gave it. Null: no key here opens it. */
+export async function openExportRing(scope: KeyringScope, wrapped: string): Promise<ParsedKeyring | null> {
   for (const record of await exportKeys(scope)) {
     let ring: string;
     try {
@@ -269,7 +273,7 @@ export async function openExportRing(scope: KeyringScope, wrapped: string): Prom
       if (e instanceof KeyringError) continue;
       throw e;
     }
-    return (await parseKeyring(ring)).keys.map(k => k.armored);
+    return parseKeyring(ring);
   }
   return null;
 }
@@ -392,9 +396,9 @@ export async function forgetHostedKeyring(): Promise<void> {
 }
 
 async function dropHostedKeyring(): Promise<void> {
+  dropExportKey();
   setContactSession();
   dropAddressKeys();
-  dropExportKey();
   fragment = null;
   sessionStorage.removeItem(PENDING);
   sessionStorage.removeItem(RESTARTED);

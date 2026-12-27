@@ -195,6 +195,7 @@ func TestExportOnlySessionWritesNothing(t *testing.T) {
 				t.Fatal("an export-only session may write a first key")
 			}
 			reads := map[string]string{
+				"GET /api/addresses/keys":            "/api/addresses/keys",
 				"GET /api/contact-book":              "/api/contact-book",
 				"GET /api/contact-book/photos/{ref}": "/api/contact-book/photos/" + photo,
 			}

@@ -39,6 +39,14 @@ export class MoreAddressKeysError extends NoMessageKeyError {
   }
 }
 
+/** Without the server's list nobody knows whether a message can be opened. It says nothing about the message. */
+export class AddressListError extends Error {
+  constructor() {
+    super("The list of your private addresses could not be loaded, so this message may need a key that is not known here. Check your connection, then open it again.");
+    this.name = "AddressListError";
+  }
+}
+
 let records: AddressRecord[] = [];
 /** Newer than those, and more than are kept. */
 let unkept: AddressRecord[] = [];
@@ -255,7 +263,7 @@ export async function openWithAddressKeys<T>(ring: ParsedKeyring, armoredMessage
     if (hidden) return hidden.value;
     if (order.length > from + HIDDEN_LIMIT) throw new MoreAddressKeysError(from + HIDDEN_LIMIT);
   }
-  if (!answered) throw new Error("The list of your private addresses could not be loaded, so this message may need a key that is not known here. Check your connection, then open it again.");
+  if (!answered) throw new AddressListError();
   if (problem) throw problem;
   if ([...records, ...unkept].some((r) => "newer" in r && (written.has(r.address) || isNamed(4, r.subkeys[4]) || isNamed(6, r.subkeys[6]) || (search && versions.length > 0)))) {
     throw new Error("This message may need a key from a newer version of this app. Update the app, then open it again.");

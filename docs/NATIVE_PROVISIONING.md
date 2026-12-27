@@ -854,8 +854,12 @@ Export Mail; [mail import](#mail-import) is its mirror.
 #### Readable copy
 
 The page's default. The browser takes the stored messages, opens them with every
-key of the person's keyring, old ones included, and writes the files. The server
-sees no key and no plain text, and stores nothing.
+key of the person's keyring, old ones included, then with the keys of their private
+addresses, and writes the files. The server
+sees no key and no plain text, and stores nothing. The keys of private addresses are
+calculated in the page from the list of `GET /api/addresses/keys`, which an export-only
+session may read too. While that list can't be loaded, a message that may need it isn't
+counted as closed: the page asks again, then stops where a later run can go on.
 
 - `POST /api/export` with `format: "messages"` answers `{url, expiresInSeconds,
   messages}`. One confirmation covers one run: a part doesn't spend the grant,

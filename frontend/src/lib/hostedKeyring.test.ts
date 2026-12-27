@@ -261,7 +261,8 @@ describe("hosted keyring", () => {
     const later = (await handoff()).mod;
     expect(await later.bringUpExportKey(SCOPE)).toBe(true);
     const ring = await later.openExportRing(SCOPE, wrapped);
-    expect(ring).toHaveLength(2);
+    expect(ring!.keys).toHaveLength(2);
+    expect(ring!.addressSecrets).toHaveLength(1);
     kekRecord = undefined;
     expect(await later.openExportRing(SCOPE, wrapped)).toBeNull();
     // On a borrowed computer only the key in memory does, until it is dropped.
@@ -269,7 +270,10 @@ describe("hosted keyring", () => {
     const borrowed = (await handoff({ subkey })).mod;
     expect(await borrowed.bringUpExportKey(SCOPE)).toBe(true);
     expect(await borrowed.openExportRing(SCOPE, wrapped)).toEqual(ring);
+    // A key of a private address that is being calculated right then isn't given out either.
+    const stillOpen = (await import("./keyVault")).keySession();
     borrowed.dropExportKey();
+    expect(stillOpen).toThrow();
     expect(await borrowed.openExportRing(SCOPE, wrapped)).toBeNull();
     expect(kekRecord).toBeUndefined();
   }, 60_000);

@@ -16,16 +16,17 @@ vi.mock("../../api/auth", async (original) => ({
   deriveCredential: vi.fn(),
 }));
 vi.mock("../../api/stepup", () => ({ withSSOStepUp: vi.fn() }));
-const { runReadableExport, opener, loadPGPSession, ringKeys, openExportRing, startHostedSignIn, hasPresentExportKey, dropExportKey } = vi.hoisted(() => ({
+const { runReadableExport, opener, loadPGPSession, openRing, openExportRing, startHostedSignIn, hasPresentExportKey, dropExportKey } = vi.hoisted(() => ({
   hasPresentExportKey: vi.fn(() => false), dropExportKey: vi.fn(),
-  runReadableExport: vi.fn(), opener: vi.fn(), loadPGPSession: vi.fn(), ringKeys: vi.fn(), openExportRing: vi.fn(), startHostedSignIn: vi.fn(),
+  runReadableExport: vi.fn(), opener: vi.fn(), loadPGPSession: vi.fn(), openRing: vi.fn(), openExportRing: vi.fn(), startHostedSignIn: vi.fn(),
 }));
 vi.mock("../../lib/readableExport", async (original) => ({ ...await original<object>(), runReadableExport, opener, FILE_BYTES: () => 99 }));
 vi.mock("../../lib/pgpSession", async (original) => ({ ...await original<object>(), loadPGPSession }));
-vi.mock("../../lib/pgpClient", async (original) => ({ ...await original<object>(), ringKeys }));
+vi.mock("../../lib/pgpClient", async (original) => ({ ...await original<object>(), openRing }));
 vi.mock("../../lib/hostedKeyring", async (original) => ({ ...await original<object>(), openExportRing, startHostedSignIn, hasPresentExportKey, dropExportKey }));
 vi.mock("../../components/PgpUnlockDialog", () => ({ PgpUnlockDialog: ({ onUnlocked }: { onUnlocked: () => void }) => <button onClick={onUnlocked}>Unlock key</button> }));
 
+const ringOf = (...keys: string[]) => ({ keys: keys.map(armored => ({ armored })) });
 const token = "a".repeat(64);
 const mailboxes = { mailboxes: [
   { id: "user-1", kind: "primary", addresses: [{ address: "me@example.test", kind: "primary" }] },
@@ -164,14 +165,14 @@ function openRun() {
 it("makes a readable copy by default, with the keys of this browser, and shows how it goes", async () => {
   exportAnswer = readable;
   loadPGPSession.mockResolvedValue({ bootstrap: { hasIdentity: true, protection: "client" }, unlocked: true, error: "" });
-  ringKeys.mockResolvedValue(["old", "new"]);
+  openRing.mockResolvedValue(ringOf("old", "new"));
   const end = openRun();
   view(sso);
   expect(await screen.findByText(/A readable copy is not encrypted.*downloads/)).toBeTruthy();
   await press("Export mail");
   await waitFor(() => expect(runReadableExport).toHaveBeenCalled());
   expect(JSON.parse(String(posts()[0]![1]!.body))).toEqual({ mailbox: "user-1", folder: "", format: "messages" });
-  expect(opener).toHaveBeenCalledWith(["old", "new"], expect.any(Function));
+  expect(opener).toHaveBeenCalledWith(ringOf("old", "new"), expect.any(Function));
   expect(asked()).toMatchObject({ url: `/api/export/${token}`, fileBytes: 99, from: { after: 0, files: 0 } });
   await screen.findByRole("button", { name: "Stop and save" });
   const leaving = new Event("beforeunload", { cancelable: true });
@@ -240,7 +241,7 @@ it("asks to unlock the key first, takes mail as it is without one, and never sta
   const unlock = await screen.findByRole("button", { name: "Unlock key" });
   expect(posts()).toHaveLength(0);
   loadPGPSession.mockResolvedValue({ bootstrap: { hasIdentity: true, protection: "client" }, unlocked: true, error: "" });
-  ringKeys.mockResolvedValue(["k"]);
+  openRing.mockResolvedValue(ringOf("k"));
   fireEvent.click(unlock);
   await waitFor(() => expect(runReadableExport).toHaveBeenCalledTimes(1));
   await screen.findByText("Your copy is complete.");
@@ -261,7 +262,7 @@ it("opens mail in an export-only session with the sealed key the export hands ov
   const keyring = { issuer: "https://id.example.test", orgId: "o", userId: "s", clientId: "c" };
   const only = { ...sso, exportOnly: true, keyring };
   exportAnswer = readable;
-  openExportRing.mockResolvedValueOnce(null).mockResolvedValue(["k"]);
+  openExportRing.mockResolvedValueOnce(null).mockResolvedValue(ringOf("k"));
   runReadableExport.mockResolvedValue({ why: "done", inMailbox: 5 });
   view(only);
   await press("Export mail");
@@ -285,7 +286,7 @@ it("says that the account's present key is another one, and drops the key once a
   const only = { ...sso, exportOnly: true, keyring: { issuer: "https://id.example.test", orgId: "o", userId: "s", clientId: "c" } };
   exportAnswer = readable;
   hasPresentExportKey.mockReturnValue(true);
-  openExportRing.mockResolvedValueOnce(null).mockResolvedValue(["k"]);
+  openExportRing.mockResolvedValueOnce(null).mockResolvedValue(ringOf("k"));
   view(only);
   await press("Export mail");
   expect(await screen.findByText(/present key doesn't open your mail.*unlocking again won't help/)).toBeTruthy();

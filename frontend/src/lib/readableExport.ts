@@ -1,8 +1,11 @@
 import { HttpError, toErrorMessage } from "../api/client";
+import { AddressListError, MoreAddressKeysError, openWithAddressKeys } from "./addressKeys";
 import { KeptError, mboxEntry, readableMessage, type Kept, type OpenMessage } from "./readableMail";
 import type { Progress } from "./exportProgress";
 import type { Signers } from "./exportSigners";
+import { VaultLockedError } from "./keyVault";
 import { NoMessageKeyError, pgpEngine, type KeyInfo } from "./pgpEngine";
+import type { ParsedKeyring } from "./pgpKeyring";
 import { zip, ZipFile } from "./zipStore";
 
 export type KeptMessage = { folder: string; at: Date; sender: string; why: Kept };
@@ -18,15 +21,19 @@ const BROKEN_TRIES = 5;
 
 export const WHY: Record<Kept, string> = {
   "no-key": "encrypted for a key that isn't yours or that you no longer have",
+  "address-key": "encrypted for one of your private addresses, with a key this page could not work out",
   damaged: "damaged, or encrypted in a way this page can't read",
   "too-large": "too large to open in a browser",
   other: "encrypted in another way, such as S/MIME, or only in one part",
 };
 
-/** Opens messages with every key of the ring. A verdict about the message is a KeptError; anything else is about this page. */
-export function opener(keys: string[], signers: Signers, maxBytes = MAX_OPENED_BYTES): OpenMessage {
+/**
+ * Opens messages with every key of the ring, then with the keys of the account's private
+ * addresses. A verdict about the message is a KeptError; anything else is about this page.
+ */
+export function opener(ring: ParsedKeyring, signers: Signers, maxBytes = MAX_OPENED_BYTES): OpenMessage {
   const infos = new Map<string, KeyInfo | null>();
-  return async (armoredMessage, sender) => {
+  return async (armoredMessage, sender, addresses) => {
     const engine = await pgpEngine();
     const verificationKeys: string[] = [];
     for (const key of await signers(sender)) {
@@ -34,20 +41,46 @@ export function opener(keys: string[], signers: Signers, maxBytes = MAX_OPENED_B
       if (!infos.has(key)) infos.set(key, await engine.inspect(key).catch(() => null));
       if (infos.get(key)) verificationKeys.push(key);
     }
-    try {
-      const { data: bytes, signatures } = await engine.decryptBytes({ armoredMessage, decryptionKeys: keys, verificationKeys, maxBytes });
+    const open = async (decryptionKeys: string[]) => {
+      const { data: bytes, signatures } = await engine.decryptBytes({ armoredMessage, decryptionKeys, verificationKeys, maxBytes }).catch(e => { throw verdict(e); });
       const known = verificationKeys.map(k => infos.get(k)!);
       const signature = !signatures.length ? "none" : signatures.some(s => s.valid) ? "valid"
         : signatures.some(s => known.some(k => k.keyIDs.includes(s.keyID) || k.fingerprints.includes(s.fingerprint))) ? "wrong" : "unknown";
-      return { bytes, signature };
+      return { bytes, signature } as const;
+    };
+    try {
+      return await open(ring.keys.map(k => k.armored));
     } catch (e) {
-      if (e instanceof NoMessageKeyError) throw new KeptError("no-key");
-      const message = e instanceof Error && e.constructor === Error ? e.message : "";
-      // Without a verdict from the engine nothing is known about the message: stop, don't count it.
-      if (!message || /already exited/.test(message)) throw e;
-      throw new KeptError(/exceeds|too large/.test(message) ? "too-large" : "damaged");
+      if (!(e instanceof NoMessageKeyError)) throw e;
+    }
+    // ponytail: a message that hides its recipients tries every address of the account, 20 at a
+    // time. Remember the ones that fitted if somebody has thousands.
+    for (let from = 0; ;) {
+      try {
+        return await openWithAddressKeys(ring, armoredMessage, open, { addresses, from });
+      } catch (e) {
+        if (e instanceof MoreAddressKeysError) {
+          from = e.next;
+          continue;
+        }
+        if (e instanceof NoMessageKeyError) throw new KeptError("no-key");
+        // Neither says anything about the message. Asking for it again also tells whether access has ended.
+        if (e instanceof AddressListError) throw new CutOff("The list of your private addresses could not be loaded. Check your connection, then continue.");
+        if (e instanceof VaultLockedError) throw new CutOff("Your encryption key was locked. Unlock it, then continue.");
+        if (!(e instanceof Error) || e.constructor !== Error) throw e;
+        // It also says that a key could not be calculated when the engine is gone, and then this fails.
+        await engine.inspect(ring.activeKey.armored);
+        throw new KeptError("address-key");
+      }
     }
   };
+}
+
+/** What a failed opening says about the message, for a KeptError. Without a verdict from the engine nothing is known: stop, don't count it. */
+function verdict(e: unknown): unknown {
+  const message = e instanceof Error && e.constructor === Error ? e.message : "";
+  if (!message || /already exited/.test(message)) return e;
+  return new KeptError(/exceeds|too large/.test(message) ? "too-large" : "damaged");
 }
 
 export type Stop =
@@ -187,8 +220,8 @@ export async function runReadableExport(o: RunOptions): Promise<Stop> {
 }
 
 class CutOff extends Error {
-  constructor() {
-    super("The connection was interrupted. Check it, then continue.");
+  constructor(message = "The connection was interrupted. Check it, then continue.") {
+    super(message);
   }
 }
 

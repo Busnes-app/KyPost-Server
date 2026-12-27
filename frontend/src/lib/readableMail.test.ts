@@ -2,6 +2,7 @@
 import { beforeAll, expect, it } from "vitest";
 import { binaryString, mboxEntry, NOTES, readableMessage } from "./readableMail";
 import { opener } from "./readableExport";
+import type { ParsedKeyring } from "./pgpKeyring";
 import { wasmEngine } from "./pgpEngineWasm";
 
 const bytes = (s: string) => new TextEncoder().encode(s);
@@ -11,6 +12,7 @@ beforeAll(async () => {
   const [a, b, c] = await Promise.all(["v6", "v4", "v4"].map(p => wasmEngine.generate([{ name: "", email: "me@example.test" }], p as "v4" | "v6")));
   [mine, minePub, mineOld, mineOldPub, other, otherPub] = [a!.armoredPrivateKey, a!.armoredPublicKey, b!.armoredPrivateKey, b!.armoredPublicKey, c!.armoredPrivateKey, c!.armoredPublicKey];
 });
+const ringOf = (keys: string[]) => ({ keys: keys.map(armored => ({ armored })), addressSecrets: [] }) as unknown as ParsedKeyring;
 const seal = (text: string, key = minePub, signingKey?: string) => wasmEngine.encrypt({ text, encryptionKeys: [key], signingKey });
 const unsigned = `X-KyPost-Signature: ${NOTES.none}\r\n`;
 const envelope = (armored: string, from = "Ann <ann@outside.test>", extra = "") => crlf(`From: ${from}
@@ -31,7 +33,7 @@ ${armored.trim()}
 --b1--
 `);
 const readable = async (raw: string, keys: string[] | null = [mine, mineOld], signers: Record<string, string[]> = {}) => {
-  const { bytes: out, kept } = await readableMessage(bytes(raw), keys && opener(keys, async address => signers[address] ?? []));
+  const { bytes: out, kept } = await readableMessage(bytes(raw), keys && opener(ringOf(keys), async address => signers[address] ?? []));
   return { text: binaryString(out), kept };
 };
 
@@ -168,8 +170,8 @@ it("keeps what it can't open exactly as stored, and says why", async () => {
 
 it("says a message is too large rather than damaged", async () => {
   const raw = bytes(envelope(await seal("Content-Type: text/plain\r\n\r\n" + "x".repeat(5000))));
-  expect((await readableMessage(raw, opener([mine], async () => [], 4000))).kept).toBe("too-large");
-  expect((await readableMessage(raw, opener([mine], async () => []))).kept).toBeUndefined();
+  expect((await readableMessage(raw, opener(ringOf([mine]), async () => [], 4000))).kept).toBe("too-large");
+  expect((await readableMessage(raw, opener(ringOf([mine]), async () => []))).kept).toBeUndefined();
 });
 
 it("stops when the engine itself failed, instead of calling every message damaged", async () => {
