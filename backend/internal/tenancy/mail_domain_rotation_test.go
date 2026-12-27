@@ -1,6 +1,7 @@
 package tenancy
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -422,6 +423,60 @@ func TestDomainRotationTwoAtOnce(t *testing.T) {
 }
 
 // The stage writes nothing once the binding changed.
+// A replica that stood still inside withdraw deletes the record of the slot's new key.
+func TestDomainRotationRecordComesBack(t *testing.T) {
+	f := newKeeper(t)
+	f.signs()
+	f.now = f.now.Add(rotateAfter)
+	f.pass()
+	f.pass()
+	record := f.zone.records[f.target("k2")]
+	if f.states() != "active:1 next:2 removable:0" || len(record) != 1 {
+		t.Fatal(f.states(), record)
+	}
+	if err := f.k.remove(t.Context(), f.target("k2")); err != nil {
+		t.Fatal(err)
+	}
+	f.pass() // sees that it is gone
+	f.pass()
+	if got := f.zone.records[f.target("k2")]; !slices.Equal(got, record) {
+		t.Fatalf("%q, want %q", got, record)
+	}
+	f.jump(absentCache)
+	if f.states() != "retiring:1 active:2 removable:0" {
+		t.Error(f.states())
+	}
+}
+
+// A reset waits for a write that is under way, such as an erasure, before it reads.
+func TestDomainKeysResetWaitsForErasure(t *testing.T) {
+	f := newKeeper(t)
+	f.signs()
+	tx, err := f.g.DB.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	done := make(chan error, 1)
+	go func() { done <- f.k.Reset(context.Background(), bindID(1)) }()
+	select {
+	case err := <-done:
+		t.Fatal("the reset did not wait", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	for _, q := range []string{`DELETE FROM mail_domains`, `DELETE FROM mail_domain_keys`, `DELETE FROM mail_domain_labels`} {
+		if _, err := tx.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, ErrDomainBinding) || f.one(`SELECT CAST(count(*) AS TEXT) FROM mail_domain_keys`) != "0" {
+		t.Error("rows after the erasure", err)
+	}
+}
+
 func TestDomainRotationStageFence(t *testing.T) {
 	for what, end := range map[string]func(*keeperFixture){
 		"revision": func(f *keeperFixture) { f.domain(DomainVerified, 9) },
@@ -775,6 +830,20 @@ func TestDomainRotationRequests(t *testing.T) {
 			}
 		})
 	}
+	t.Run("a malformed one", func(t *testing.T) {
+		f := newKeeper(t)
+		f.signs()
+		good := rotationRequest{ID: "r1", Domain: bindID(1), Org: orgOne, Revision: 1}
+		for _, bad := range []rotationRequest{{ID: "", Domain: bindID(1), Org: orgOne, Revision: 1}, {ID: strings.Repeat("r", 129), Domain: bindID(1), Org: orgOne, Revision: 1},
+			{ID: "", Domain: "secret@acme.example", Org: orgOne, Revision: 1}, {ID: "r2", Domain: "secret@acme.example", Org: orgOne, Revision: 1}, {ID: "r2", Domain: bindID(1), Org: "secret@acme.example", Revision: 1}} {
+			f.requests = []rotationRequest{bad, good}
+			f.outcomes = map[string]string{}
+			err := f.k.Rotations(t.Context(), []string{oneCell})
+			if err == nil || strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), bindID(1)) || len(f.outcomes) != 1 || f.outcomes["r1"] != "started" {
+				t.Errorf("%+v: %v %v", bad, err, f.outcomes)
+			}
+		}
+	})
 	t.Run("another org's", func(t *testing.T) {
 		f := newKeeper(t)
 		f.signs()

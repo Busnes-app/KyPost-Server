@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 )
 
@@ -304,6 +305,10 @@ func (k DomainKeeper) Rotations(ctx context.Context, cells []string) error {
 			continue
 		}
 		for _, r := range body.Rotations {
+			if r.ID == "" || len(r.ID) > 128 || !config.ValidOrgID(r.Domain) || !config.ValidOrgID(r.Org) {
+				errs = append(errs, errors.New("tenancy: malformed key rotation request")) // its words stay out of the log
+				continue
+			}
 			if err := k.rotate(ctx, feed, r); err != nil && !errors.Is(err, errBindingMoved) {
 				errs = append(errs, bindingError(r.Domain, "requested key rotation", err))
 			}
@@ -314,9 +319,6 @@ func (k DomainKeeper) Rotations(ctx context.Context, cells []string) error {
 
 // rotate answers one request, or leaves it open when the answer may be another one later.
 func (k DomainKeeper) rotate(ctx context.Context, feed suiteFeed, r rotationRequest) error {
-	if r.ID == "" || len(r.ID) > 128 {
-		return errors.New("malformed request")
-	}
 	rows, err := k.labels(ctx, `WHERE d.id = ? AND d.org_id = ? AND d.revision = ? AND d.state = 'verified' AND o.status = 'active' AND o.enabled = 1`, r.Domain, r.Org, r.Revision)
 	if err != nil || len(rows) == 0 { // KyIdentity ended it, or the feed brings the binding soon
 		return err
