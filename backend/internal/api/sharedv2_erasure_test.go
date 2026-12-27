@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -208,11 +209,22 @@ func TestSharedOrgErasure(t *testing.T) {
 		t.Fatalf("three reasons, each audited once: %q", x.audited)
 	}
 
-	// A crash after the rows: the next pass goes on, and needs no second order.
+	// The order is recorded, but its audit entry failed: nothing goes before there is one.
 	x.refuse, x.change = false, nil
+	audit := x.daemon.Audit
+	x.daemon.Audit = func(string, string, string, string, map[string]any) error { return errors.New("no audit") }
+	if err := x.erase(ctx); err == nil || !strings.Contains(err.Error(), "no audit") || x.rows(orgA) != before {
+		t.Fatalf("without an audit entry: %v, %d rows of %d", err, x.rows(orgA), before)
+	}
+	x.daemon.Audit = audit
+
+	// A crash after the rows: the next pass goes on, and needs no second order.
 	x.srv.objects = nil
 	if err := x.erase(ctx); err == nil {
 		t.Fatal("erased without the bucket")
+	}
+	if len(x.audited) != 4 || !strings.HasPrefix(x.audited[3], "tenancy.purge_order org:"+orgA+" verified map[order:") {
+		t.Fatalf("the order is not in the audit: %q", x.audited)
 	}
 	x.srv.objects, x.refuse = objects, true
 	if err := x.srv.runPurges(ctx, time.Now()); err != nil {
@@ -222,6 +234,16 @@ func TestSharedOrgErasure(t *testing.T) {
 		t.Fatalf("halfway: waits for %q, %d rows", got, x.rows(orgA))
 	}
 	check(x.orgFixture, x.erase(ctx))
+	// An object that a write brought after the daemon's last look goes too.
+	late, err := vol.NewObjectID()
+	check(x.orgFixture, err)
+	_, err = objects.Write(ctx, objects.BodyPrefix("testcell", orgA, x.a.ID)+late, []byte("sealed"), 0)
+	check(x.orgFixture, err)
+	audited := len(x.audited)
+	check(x.orgFixture, x.daemon.pass(ctx, time.Now()))
+	if keys, err := objects.List(ctx, objects.BodyPrefix("testcell", orgA, x.a.ID)); err != nil || len(keys) != 0 || len(x.audited) != audited {
+		t.Errorf("a late object: %v %v, audited %q", keys, err, x.audited[audited:])
+	}
 	check(x.orgFixture, x.srv.runPurges(ctx, time.Now()))
 	if got := waitingFor(); got != "done" {
 		t.Fatalf("at the end: waits for %q", got)

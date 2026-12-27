@@ -66,10 +66,12 @@ CREATE TABLE IF NOT EXISTS kypost_rls.purge_nonces (
 -- This database's own random name. A purge order names it, so an order for one
 -- database works in no other: provisioning makes it once, and
 -- fence-restored-database replaces it, because a restored copy has forgotten
--- the numbers spent after its backup.
+-- the numbers spent after its backup. cell is the one whose keys the first
+-- provisioning pinned: a database takes orders for no other cell, ever.
 CREATE TABLE IF NOT EXISTS kypost_rls.database_id (
     one BOOLEAN PRIMARY KEY DEFAULT true CHECK (one),
-    id  TEXT    NOT NULL CHECK (id ~ '^[0-9a-f]{32}$')
+    id  TEXT    NOT NULL CHECK (id ~ '^[0-9a-f]{32}$'),
+    cell TEXT   CHECK (cell <> '')
 );
 INSERT INTO kypost_rls.database_id (id)
 VALUES (pg_catalog.replace(pg_catalog.gen_random_uuid()::TEXT, '-', '')) ON CONFLICT DO NOTHING;

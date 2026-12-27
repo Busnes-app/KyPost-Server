@@ -48,6 +48,7 @@ type Eraser struct {
 	Logger  *logging.Logger
 
 	refused map[tenancy.PurgeScope]refusedErasure
+	noted   map[tenancy.PurgeScope]bool // whose recorded order this process has audited
 }
 
 // refusedErasure is the last failure to get an order for a scope.
@@ -63,15 +64,22 @@ const (
 	refusalInterval = time.Hour
 )
 
-// Run erases what is due until ctx ends. It returns at once on today's layout.
+// Run erases what is due until ctx ends. It returns on today's layout.
 func (e *Eraser) Run(ctx context.Context) {
-	if shared, err := dbbackend.ServesShared(ctx); err != nil || !shared || e.DB == nil {
+	if e.DB == nil {
 		return
 	}
 	t := time.NewTicker(erasureInterval)
 	defer t.Stop()
 	for {
-		if err := e.pass(ctx, time.Now()); err != nil && ctx.Err() == nil {
+		shared, err := dbbackend.ServesShared(ctx)
+		if err == nil && !shared {
+			return
+		}
+		if err == nil {
+			err = e.pass(ctx, time.Now())
+		}
+		if err != nil && ctx.Err() == nil {
 			// The error can name an org or a mailbox; the audit entry has the org.
 			e.Logger.Error("an erasure did not finish; it is tried again in a minute", "error", erasureReason(err))
 		}
@@ -107,11 +115,12 @@ func (e *Eraser) pass(ctx context.Context, now time.Time) error {
 	return errors.Join(errs...)
 }
 
-// erase does the daemon's part of one purge.
+// erase does the daemon's part of one purge. It looks at the bucket again at every pass until
+// the runner has finished: a write that was under way can bring an object after the last look.
 func (e *Eraser) erase(ctx context.Context, conn *pgx.Conn, scope tenancy.PurgeScope, now time.Time) error {
 	at, err := tenancy.ReadSharedPurge(ctx, e.DB, scope)
-	if err != nil || at.Step < 2 || at.State == tenancy.ObjectsDeleted {
-		return err // the runner has not ended access and receiving yet, or it is its turn again
+	if err != nil || at.Step < 2 {
+		return err // the runner has not ended access and receiving yet
 	}
 	if at.Order == nil {
 		if now.Before(e.refused[scope].until) {
@@ -127,6 +136,16 @@ func (e *Eraser) erase(ctx context.Context, conn *pgx.Conn, scope tenancy.PurgeS
 	}
 	var rows int64
 	if at.State == tenancy.AdmissionBlocked {
+		// Before the first row goes, also when the process that recorded the order stopped there.
+		if !e.noted[scope] {
+			if err := e.Audit("tenancy.purge_order", "system", "org:"+scope.Org, "verified", map[string]any{"order": hex.EncodeToString(at.Order)}); err != nil {
+				return err
+			}
+			if e.noted == nil {
+				e.noted = map[tenancy.PurgeScope]bool{}
+			}
+			e.noted[scope] = true
+		}
 		if rows, err = eraseRows(ctx, conn, scope, snap); err != nil {
 			return err
 		}
@@ -152,6 +171,9 @@ func (e *Eraser) erase(ctx context.Context, conn *pgx.Conn, scope tenancy.PurgeS
 		} else if len(left) > 0 {
 			return errPurgeLeft
 		}
+	}
+	if at.State == tenancy.ObjectsDeleted {
+		return nil
 	}
 	if err := e.Audit("tenancy.purge_storage", "system", "org:"+scope.Org, "verified", purgeDetails(scope, snap, at.Order, map[string]any{"rows": rows})); err != nil {
 		return err
@@ -209,8 +231,9 @@ func (e *Eraser) eraseLedger(ctx context.Context, conn *pgx.Conn, scope tenancy.
 	err = e.Ledger.PurgeNative(ctx, purgeOwners(snap.Subjects),
 		func() error { return tenancy.PurgeLive(ctx, e.DB, scope) },
 		func(addresses []string) error { return tombstoneAddresses(ctx, e.DB, key, addresses) },
-		func(addresses []string) error {
-			return conn.QueryRow(ctx, `SELECT kypost_native_authority.sys_purge_ledger($1, $2, $3)`, scope.Org, scope.Subject, addresses).Scan(&rows)
+		func() error {
+			ipad, opad := dbbackend.ScopeKey{Secret: key}.Pads()
+			return conn.QueryRow(ctx, `SELECT kypost_native_authority.sys_purge_ledger($1, $2, $3, $4)`, scope.Org, scope.Subject, ipad, opad).Scan(&rows)
 		})
 	if errors.Is(err, sso.ErrNoNativeLedger) {
 		err = nil
@@ -263,31 +286,29 @@ func erasureReason(err error) string {
 }
 
 // authorize gets an order for scope and has the database check and record it. It returns the
-// order's hash.
+// order's hash, and audits each new reason for a failure; erase audits the order.
 func (e *Eraser) authorize(ctx context.Context, conn *pgx.Conn, scope tenancy.PurgeScope, now time.Time) ([]byte, error) {
 	hash, err := e.requestAndAuthorize(ctx, conn, scope)
-	outcome, details := "verified", map[string]any{"order": hex.EncodeToString(hash)}
+	if err == nil {
+		delete(e.refused, scope)
+		return hash, nil
+	}
 	var refused *orderRefused
 	if errors.As(err, &refused) && refused.status == http.StatusServiceUnavailable {
 		return nil, err // it was busy and refused nothing; the next pass asks again
 	}
-	if err != nil {
-		last, this := e.refused[scope], refusedErasure{reason: erasureReason(err)}
-		if refused != nil && refused.status == http.StatusConflict {
-			this.until = now.Add(refusalInterval)
-		}
-		if e.refused == nil {
-			e.refused = map[tenancy.PurgeScope]refusedErasure{}
-		}
-		e.refused[scope] = this
-		if last.reason == this.reason {
-			return nil, err
-		}
-		outcome, details = "failed", map[string]any{"reason": this.reason}
-	} else {
-		delete(e.refused, scope)
+	last, this := e.refused[scope], refusedErasure{reason: erasureReason(err)}
+	if refused != nil && refused.status == http.StatusConflict {
+		this.until = now.Add(refusalInterval)
 	}
-	return hash, errors.Join(err, e.Audit("tenancy.purge_order", "system", "org:"+scope.Org, outcome, details))
+	if e.refused == nil {
+		e.refused = map[tenancy.PurgeScope]refusedErasure{}
+	}
+	e.refused[scope] = this
+	if last.reason == this.reason {
+		return nil, err
+	}
+	return nil, errors.Join(err, e.Audit("tenancy.purge_order", "system", "org:"+scope.Org, "failed", map[string]any{"reason": this.reason}))
 }
 
 func (e *Eraser) requestAndAuthorize(ctx context.Context, conn *pgx.Conn, scope tenancy.PurgeScope) (hash []byte, err error) {

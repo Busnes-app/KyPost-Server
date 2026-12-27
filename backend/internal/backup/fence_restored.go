@@ -484,6 +484,12 @@ func (r *RestoredDatabase) Fence(ctx context.Context, alone func(context.Context
 	if err := alone(ctx); err != nil {
 		return err
 	}
+	// Before every step: a daemon that can already erase takes no order signed before the restore.
+	if r.shared {
+		if err := dbbackend.ReplaceDatabaseID(ctx); err != nil {
+			return err
+		}
+	}
 	published, err := r.Life.NativeRestoreMailboxes(r.StateDir)
 	if err != nil {
 		return err
@@ -544,11 +550,6 @@ func (r *RestoredDatabase) Fence(ctx context.Context, alone func(context.Context
 			return r.Users.ClearRestoredCredentials(ctx)
 		}},
 		{"organisations", func() error {
-			if r.shared {
-				if err := dbbackend.ReplaceDatabaseID(ctx); err != nil {
-					return err
-				}
-			}
 			return r.each(tenancy.Kind, func(_ dbbackend.Store, db *sql.DB) error { return tenancy.ForgetRestored(ctx, db) })
 		}},
 		// createdAt precedes the token fence, whose cutoff is then later by construction (P7).

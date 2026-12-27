@@ -105,7 +105,7 @@ func ownerMailboxes(t *sqliteTx, owners []PurgeOwner) ([]string, error) {
 //
 // On the shared_v2 layout only a signed purge may delete ledger rows, so there erase does all
 // of that (sys_purge_ledger, over its own connection); elsewhere it is nil.
-func (s *LifecycleStore) PurgeNative(ctx context.Context, owners []PurgeOwner, live func() error, tomb, erase func([]string) error) error {
+func (s *LifecycleStore) PurgeNative(ctx context.Context, owners []PurgeOwner, live func() error, tomb func([]string) error, erase func() error) error {
 	return s.v3(ctx, true, func(t *sqliteTx) error {
 		if err := live(); err != nil {
 			return err
@@ -136,7 +136,7 @@ func (s *LifecycleStore) PurgeNative(ctx context.Context, owners []PurgeOwner, l
 			return err
 		}
 		if erase != nil {
-			if err := erase(addresses); err != nil {
+			if err := erase(); err != nil {
 				return err
 			}
 			return t.bumpChange()

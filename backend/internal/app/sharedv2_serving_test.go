@@ -565,6 +565,14 @@ func fenceSharedCell(t *testing.T, e *sharedv2test.Env, members []users.User) {
 	}
 	e.Super, err = pgx.Connect(ctx, e.SuperURL)
 	ck(err)
+	// The copy has its own name before anything else changes, so also when the run stops halfway.
+	_, err = e.Super.Exec(ctx, `ALTER TABLE kypost_mail.mailboxes ADD CONSTRAINT stop CHECK (ref_gen_token = '') NOT VALID`)
+	ck(err)
+	if out, err := run(e.SuperURL, confirmed...); err == nil || !strings.Contains(out, "fence mailboxes") || databaseID() == name {
+		t.Fatalf("a run that stops halfway: %v\n%s", err, out)
+	}
+	_, err = e.Super.Exec(ctx, `ALTER TABLE kypost_mail.mailboxes DROP CONSTRAINT stop`)
+	ck(err)
 	boxes := len(members) + 1 // and the one two of them share, whose members the first run takes off its list
 	for attempt := 1; attempt <= 2; attempt++ {
 		if attempt == 2 {

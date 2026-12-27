@@ -45,7 +45,8 @@ existing database is never converted. Provisioning needs:
 - `--purge-verify-keys`: lines of
   `<key id> <cell> <hex Ed25519 public key> <hex SLH-DSA-SHA2-192s public key>`:
   the two halves with which KyIdentity signs erasures for this cell (see
-  "Erasing mail" below).
+  "Erasing mail" below). Every line names the same cell. The database keeps the
+  one it was first given, and provisioning refuses another.
 
 Start with a new, empty database (encoding `UTF8`, locale `C`): provisioning
 creates every table, in one transaction. A database a server of today's layout
@@ -118,11 +119,13 @@ daemon, and only with an order that KyIdentity signed for exactly that erasure:
   erase mail. Give its URL to the daemon alone, with
   `KYPOST_PURGE_DATABASE_URL_FILE`; a web server that finds it refuses to start.
   Without it nothing is erased, and the daemon's log says so every minute.
+  On a restored copy, give it only after
+  [`fence-restored-database`](#after-restoring-a-hosted-database) has finished.
 - Every minute the daemon looks for erasures that wait. The database lists what
   belongs to the organisation or the member, the daemon asks KyIdentity
   (`POST /api/suite/purge-orders`, with KyPost's own client credentials), and
   KyIdentity signs only what it has recorded as erased itself. The database
-  checks both signatures, that the order is for this database, is not older than
+  checks both signatures, that the order is for this database and cell, is not older than
   five minutes and was not used before, and that it covers exactly its own list.
 - The [purge status](API.md#api-highlights) says what an erasure waits for. The
   audit log has the order's SHA-256 hash and counts, and each reason for which
@@ -147,7 +150,7 @@ and every device, session and permission removed since the backup is valid again
 Run `kypost-server fence-restored-database` after **every** such restore, before
 any KyPost process starts. The [start check](#the-start-check-for-a-restored-database)
 refuses a start without it in most cases, not in all.
-On the shared-table layout it also gives the copy a name of its own, without which
+On the shared-table layout it first gives the copy a name of its own, without which
 an erasure order that the original has used could work in the copy once more.
 
 1. Keep every KyPost process stopped (servers, workers, MX hosts), and keep

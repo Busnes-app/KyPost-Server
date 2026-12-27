@@ -55,10 +55,14 @@ DECLARE
     v_hash BYTEA;
 BEGIN
     -- Locked before it is judged: a racing sys_authorize_purge has either
-    -- committed its hash here or counts this change.
+    -- committed its hash here or counts this change. An entry whose purge isn't
+    -- there, or isn't committed yet, can't be judged.
     SELECT p.auth_order_hash INTO v_hash FROM kypost_tenancy.org_purges AS p
     WHERE p.org_id = v_row.org_id AND p.subject = v_row.subject
     FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'an entry needs its purge' USING ERRCODE = '42501';
+    END IF;
     IF TG_OP = 'UPDATE' OR v_hash IS NOT NULL THEN
         RAISE EXCEPTION 'the entries of a signed purge are fixed' USING ERRCODE = '42501';
     END IF;
@@ -263,20 +267,23 @@ BEGIN
         FROM (
             -- A mailbox belongs to its founder until it passes on, which one ledger row records
             -- (handover:<mailbox ID>, a JSON array of issuer and subject). A shared mailbox with
-            -- another owner stays when its founder goes.
+            -- another owner stays when its founder goes. Only a shared mailbox passes on, and
+            -- only within its org: a hand-over says which member has it, never which org.
             SELECT 'mailbox' AS kind, '' AS issuer, b.mailbox_id AS id
             FROM kypost_mail.mailboxes AS b
-            LEFT JOIN kypost_native_authority.meta AS h ON h.key = 'handover:' || b.mailbox_id
+            LEFT JOIN kypost_native_authority.mailboxes AS l ON l.id = b.mailbox_id
+            LEFT JOIN kypost_native_authority.meta AS h ON l.kind = 'extra' AND h.key = 'handover:' || b.mailbox_id
             WHERE b.org_id = p_org_id AND b.status <> 'purged' AND (p_subject = ''
                 OR COALESCE(h.value::JSONB ->> 0, b.issuer) = p_issuer AND COALESCE(h.value::JSONB ->> 1, b.subject) = p_subject)
             UNION
-            -- One that the ledger has and that no mail was ever stored for.
+            -- One that the ledger has and that no mail was ever stored for: its founder's org is its own.
             SELECT 'mailbox', '', l.id
             FROM kypost_native_authority.mailboxes AS l
-            LEFT JOIN kypost_native_authority.meta AS h ON h.key = 'handover:' || l.id
-            JOIN kypost_tenancy.subject_orgs AS o
-              ON o.issuer = COALESCE(h.value::JSONB ->> 0, l.issuer) AND o.subject = COALESCE(h.value::JSONB ->> 1, l.subject)
-            WHERE o.org_id = p_org_id AND (p_subject = '' OR o.issuer = p_issuer AND o.subject = p_subject)
+            JOIN kypost_tenancy.subject_orgs AS f ON f.issuer = l.issuer AND f.subject = l.subject
+            LEFT JOIN kypost_native_authority.meta AS h ON l.kind = 'extra' AND h.key = 'handover:' || l.id
+            WHERE f.org_id = p_org_id AND (p_subject = ''
+                OR COALESCE(h.value::JSONB ->> 0, l.issuer) = p_issuer AND COALESCE(h.value::JSONB ->> 1, l.subject) = p_subject)
+              AND NOT EXISTS (SELECT 1 FROM kypost_mail.mailboxes AS b WHERE b.mailbox_id = l.id AND b.org_id <> p_org_id)
             UNION
             -- A user scope belongs to its account's member. Provisioning makes the primary
             -- mailbox, which has the same ID, and the scope before the account: until then
@@ -385,7 +392,7 @@ BEGIN
             'cell string', 'database string', 'issued_at number', 'issuer string', 'kind string', 'list_count number',
             'list_sha256 string', 'nonce string', 'org_id string', 'subject string']
        OR v_order ->> 'cell' <> v_cell
-       OR v_order ->> 'database' IS DISTINCT FROM (SELECT d.id FROM kypost_rls.database_id AS d)
+       OR NOT EXISTS (SELECT 1 FROM kypost_rls.database_id AS d WHERE d.id = v_order ->> 'database' AND d.cell = v_order ->> 'cell')
        OR v_org = ''
        OR (CASE v_order ->> 'kind' WHEN 'org' THEN v_iss <> '' OR v_subj <> ''
                                    WHEN 'member' THEN v_iss = '' OR v_subj = ''
@@ -557,13 +564,15 @@ END
 $fn$;
 
 -- #9a: erases what the ledger has on a signed purge's mailboxes and people: the
--- addresses, their history and routes, extra mailboxes and hand-overs. The caller
--- names the addresses it has tombstoned; one that is missing there would be free
--- for somebody else, so nothing is erased then. An address that has passed to
+-- addresses, their history and routes, extra mailboxes and hand-overs. Every address
+-- needs its tombstone first, or it would be free for somebody else: the caller gives
+-- the padded tombstone key (RFC 2104), and nothing is erased while the HMAC of one
+-- address is not in address_tombstones. Nor is anything while a mailbox was founded by
+-- another org's subject, whatever the entries say. An address that has passed to
 -- another mailbox stays that mailbox's, and only the history here goes. A primary
 -- mailbox stays as a disabled marker, and a person's rows as the revision fence,
 -- without personal data.
-CREATE OR REPLACE FUNCTION kypost_native_authority.sys_purge_ledger(p_org_id TEXT, p_subject TEXT, p_tombstoned TEXT[])
+CREATE OR REPLACE FUNCTION kypost_native_authority.sys_purge_ledger(p_org_id TEXT, p_subject TEXT, p_ipad BYTEA, p_opad BYTEA)
 RETURNS BIGINT
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog
@@ -582,9 +591,17 @@ BEGIN
     END IF;
     SELECT pg_catalog.array_agg(m.id) INTO v_mailboxes FROM kypost_tenancy.org_purge_members AS m
     WHERE m.org_id = p_org_id AND m.subject = p_subject AND m.kind = 'mailbox';
+    IF EXISTS (SELECT 1 FROM kypost_native_authority.mailboxes AS l
+               LEFT JOIN kypost_tenancy.subject_orgs AS f ON f.issuer = l.issuer AND f.subject = l.subject
+               WHERE l.id = ANY (v_mailboxes) AND f.org_id IS DISTINCT FROM p_org_id) THEN
+        RAISE EXCEPTION 'a mailbox of this purge is not this org''s' USING ERRCODE = '42501';
+    END IF;
     SELECT COALESCE(pg_catalog.array_agg(a.address), '{}') INTO v_addresses
     FROM kypost_native_authority.addresses AS a WHERE a.mailbox = ANY (v_mailboxes);
-    IF NOT v_addresses <@ COALESCE(p_tombstoned, '{}') THEN
+    IF pg_catalog.length(p_ipad) IS DISTINCT FROM 64 OR pg_catalog.length(p_opad) IS DISTINCT FROM 64 OR EXISTS (
+        SELECT 1 FROM pg_catalog.unnest(v_addresses) AS a(address)
+        WHERE NOT EXISTS (SELECT 1 FROM kypost_tenancy.address_tombstones AS t
+            WHERE t.hmac = pg_catalog.encode(pg_catalog.sha256(p_opad || pg_catalog.sha256(p_ipad || pg_catalog.convert_to(a.address, 'UTF8'))), 'hex'))) THEN
         RAISE EXCEPTION 'an address of this purge has no tombstone' USING ERRCODE = '55000';
     END IF;
     DELETE FROM kypost_native_authority.address_history WHERE address = ANY (v_addresses) OR mailbox = ANY (v_mailboxes);

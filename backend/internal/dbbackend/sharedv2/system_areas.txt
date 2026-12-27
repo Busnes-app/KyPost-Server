@@ -503,7 +503,7 @@ kypost_tenancy.import_leases SELECT, INSERT, UPDATE, DELETE
 	tenancy.forgetRestored
 
 [organisations] Organisation bindings and directory
-kypost_tenancy.user_orgs SELECT, INSERT, UPDATE, DELETE
+kypost_tenancy.user_orgs SELECT, INSERT, DELETE
 	backup.documentSnapshot
 	dbbackend.Tenant
 	tenancy.BindUser
@@ -520,7 +520,7 @@ kypost_tenancy.key_lookups SELECT, INSERT, UPDATE, DELETE
 	tenancy.SweepKeyLookups
 	tenancy.UserOrgRows
 	tenancy.memberKeyRows
-kypost_tenancy.subject_orgs SELECT, INSERT, UPDATE, DELETE
+kypost_tenancy.subject_orgs SELECT, INSERT
 	dbbackend.Mailboxes
 	dbbackend.OwnerTenant
 	dbbackend.Tenant

@@ -71,6 +71,8 @@ GRANT UPDATE (state, auth_order_hash) ON kypost_tenancy.org_purges TO kypost_sys
 -- sys_purge_list lists what an erasure covers from these rows.
 GRANT USAGE ON SCHEMA kypost_volumes TO kypost_sysfn;
 GRANT SELECT ON kypost_tenancy.subject_orgs TO kypost_sysfn;
+-- sys_purge_ledger looks up the tombstone of every address itself.
+GRANT SELECT ON kypost_tenancy.address_tombstones TO kypost_sysfn;
 GRANT SELECT (id, issuer, subject) ON kypost_volumes.accounts TO kypost_sysfn;
 GRANT SELECT (org_id, mailbox_id, id, body_state, expunged_at), DELETE ON kypost_mail.messages TO kypost_sysfn;
 GRANT SELECT (org_id, mailbox_id, message_id), DELETE ON kypost_mail.message_bodies TO kypost_sysfn;
@@ -169,7 +171,7 @@ GRANT EXECUTE ON FUNCTION
     kypost_tenancy.sys_authorize_purge(BYTEA, SMALLINT, BYTEA, BYTEA),
     kypost_mail.sys_purge_mailbox(TEXT, TEXT),
     kypost_user_state.sys_purge_scope(TEXT, TEXT),
-    kypost_native_authority.sys_purge_ledger(TEXT, TEXT, TEXT[]),
+    kypost_native_authority.sys_purge_ledger(TEXT, TEXT, BYTEA, BYTEA),
     kypost_tenancy.sys_advance_purge(TEXT, TEXT, TEXT)
 TO kypost_purge;
 -- An erasure's request names the database it is for.

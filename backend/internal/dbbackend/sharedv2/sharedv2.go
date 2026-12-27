@@ -82,6 +82,9 @@ func ParsePurgeKeys(b []byte) ([]PurgeKey, error) {
 		if err != nil || len(slh) != 48 {
 			return nil, fmt.Errorf("purge verify keys line %d: the SLH-DSA-SHA2-192s key must be 48 bytes of hex", line)
 		}
+		if len(keys) > 0 && keys[0].Cell != f[1] {
+			return nil, fmt.Errorf("purge verify keys line %d: every key must be of one cell, this database's", line)
+		}
 		seen[int16(id)] = true
 		keys = append(keys, PurgeKey{ID: int16(id), Cell: f[1], Ed25519: pub, SLHDSA: slh})
 	}
@@ -434,6 +437,13 @@ func syncKeys(ctx context.Context, tx pgx.Tx, scope []dbbackend.ScopeKey, purge 
 	}
 	ids = ids[:0]
 	for _, k := range purge {
+		var cell string
+		if err := tx.QueryRow(ctx, `UPDATE kypost_rls.database_id SET cell = COALESCE(cell, $1) RETURNING cell`, k.Cell).Scan(&cell); err != nil {
+			return err
+		}
+		if cell != k.Cell {
+			return fmt.Errorf("purge verify key %d is of the cell %q, but this database belongs to the cell %q", k.ID, k.Cell, cell)
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO kypost_rls.purge_verify_keys (key_id, cell, public_key, slhdsa_public_key, active, expires_at)
 			VALUES ($1, $2, $3, $4, true, 0)
 			ON CONFLICT (key_id) DO UPDATE SET cell = EXCLUDED.cell, public_key = EXCLUDED.public_key,
