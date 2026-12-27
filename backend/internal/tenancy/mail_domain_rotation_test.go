@@ -341,7 +341,7 @@ func TestDomainRotationSwitchWaits(t *testing.T) {
 				}
 			}
 			before := f.states()
-			f.k.Now = func() time.Time { // the first look at the clock follows the read of the keys
+			f.k.now = func() time.Time { // the first look at the clock follows the read of the keys
 				if query != "" {
 					f.exec(query)
 					query = ""

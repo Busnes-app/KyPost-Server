@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -83,7 +82,7 @@ func (d domainSending) SendGrant(ctx context.Context, domain, org string) (sso.C
 		return sso.CustomerGrant{}, err
 	}
 	dir, _ := d.settings.Load().SuiteDirectory()
-	g, err := tenancy.DomainKeeper{DB: d.db, Dir: dir, Wrap: key, Suffix: suffix, Now: time.Now}.SendGrant(ctx, domain, org, d.cells)
+	g, err := tenancy.DomainKeeper{DB: d.db, Dir: dir, Wrap: key, Suffix: suffix}.SendGrant(ctx, domain, org, d.cells)
 	if err == nil {
 		// Too many bounces or complaints: like a hold by staff, until they lift it.
 		if err = d.breakers.DomainRefusal(ctx, domain, time.Now()); errors.Is(err, state.ErrSendPaused) {

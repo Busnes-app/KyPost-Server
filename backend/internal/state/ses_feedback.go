@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
@@ -144,6 +145,12 @@ func (s *Store) SweepSES(ctx context.Context, now int64) error {
 	if now-last < sesSweepEvery || !s.sesSwept.CompareAndSwap(last, now) {
 		return nil
 	}
+	// Sends are counted by the store's clock, so only that one says when a count is over.
+	counted, err := s.SendNow(ctx, time.Unix(now, 0))
+	if err != nil {
+		s.sesSwept.Store(last)
+		return err
+	}
 	for _, d := range []struct {
 		q     string
 		until int64
@@ -152,8 +159,7 @@ func (s *Store) SweepSES(ctx context.Context, now int64) error {
 		{`DELETE FROM ses_events WHERE at<=?`, now - sesWindow},
 		{`DELETE FROM ses_suppressions WHERE at<=? AND reason<>'complaint'`, now - sesBounceRetention},
 		{`DELETE FROM ses_pending WHERE at<=?`, now - sesPendingHold},
-		// An hour more than the day it counts: now is this replica's clock.
-		{`DELETE FROM domain_send_ledger WHERE at<=?`, now - sendDay - sendHour},
+		{`DELETE FROM domain_send_ledger WHERE at<=?`, counted.Unix() - sendDay},
 	} {
 		if _, err := s.db.ExecContext(ctx, d.q, d.until); err != nil {
 			s.sesSwept.Store(last) // retry on the next pass
