@@ -195,9 +195,7 @@ func TestSendFromOwnDomain(t *testing.T) {
 		t.Errorf("calendar mail from there: %+v", f)
 	}
 	t.Setenv(config.CustomDomainsEnv, "false")
-	if w := fx.sendOut(fx.from); fx.stored(w) || w.Code < 400 {
-		t.Errorf("customers' domains are off: %d %s", w.Code, w.Body)
-	}
+	refused("customers' domains are off", "own domain can't send right now")
 }
 
 // A scheduled message waits for the domain, and goes back to Drafts with that reason.

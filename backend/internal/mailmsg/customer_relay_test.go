@@ -28,7 +28,7 @@ func TestForCustomerSignsOnlyThatDomain(t *testing.T) {
 			t.Fatal(err)
 		}
 		base.DKIM = []DKIMKey{platform}
-		c := base.ForCustomer(key, "b1")
+		c := base.ForCustomer(key)
 		if err := c.Validate(); err != nil || !c.Signs() || !c.Sends("customer.test") || c.Sends("platform.test") {
 			t.Fatalf("mode %q: validate %v, signs %v, domains %v", mode, err, c.Signs(), c.Domains)
 		}
@@ -44,7 +44,7 @@ func TestForCustomerSignsOnlyThatDomain(t *testing.T) {
 		}
 		next := key
 		next.State, next.ActivatedAt = DKIMNext, time.Time{}
-		if c := base.ForCustomer(next, "b1"); c.Validate() == nil {
+		if c := base.ForCustomer(next); c.Validate() == nil {
 			if _, err := c.dkimSign("customer.test", []byte(msg)); err == nil {
 				t.Fatalf("mode %q: a key that is not active signed", mode)
 			}

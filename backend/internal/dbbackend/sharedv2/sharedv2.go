@@ -116,7 +116,7 @@ func Provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, 
 	return provisionWith(ctx, conn, scope, purge, nil)
 }
 
-// hooks are FirstSetup's own steps in the transaction: before anything else, once the database
+// hooks are FirstSetup's and LaterRelease's own steps in the transaction: before anything else, once the database
 // is known to be KyPost's or empty, and as the last thing.
 type hooks struct{ begin, ours, end func(pgx.Tx) error }
 

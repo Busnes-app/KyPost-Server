@@ -65,8 +65,8 @@ type CustomerSending interface {
 type CustomerGrant struct {
 	Binding, Scope string
 	Key            mailmsg.DKIMKey
-	Until          time.Time
-	NewDomain      string // the name a new domain's cap counts under, "" where none applies
+	Until          time.Time // no delivery begins after it; one that began may take tenancy's sendTime
+	NewDomain      string    // the name a new domain's cap counts under, "" where none applies
 }
 
 var (

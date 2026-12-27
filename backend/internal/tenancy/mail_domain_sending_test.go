@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dnscheck"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 )
@@ -45,7 +46,7 @@ func TestSendGrant(t *testing.T) {
 	if g.Binding != bindID(1) || g.Scope == "" || g.Key.Domain != "acme.example" || g.Key.State != mailmsg.DKIMActive || g.Key.Selector != "k1" {
 		t.Errorf("grant %s %s %s %s", g.Binding, g.Scope, g.Key.Domain, g.Key.Selector)
 	}
-	if left := g.Until.Sub(f.now); left <= 0 || left > checkCounts {
+	if left := g.Until.Sub(f.now); left <= 0 || left > checkCounts-sendTime {
 		t.Error("it counts for", left)
 	}
 	// The first piece of evidence to run out ends it, whichever that is.
@@ -55,9 +56,9 @@ func TestSendGrant(t *testing.T) {
 			t.Errorf("%s: it counts until %v, want %v from now (%v)", what, g.Until, want, err)
 		}
 	}
-	f.exec(`UPDATE mail_domain_keys SET checked_at = ? WHERE selector = 'k3'`, f.now.Unix()-200)
-	until("an unused CNAME", checkCounts-200*time.Second)
-	f.exec(`UPDATE mail_domain_labels SET dmarc_ok_at = ?`, f.now.Add(time.Minute-dmarcCounts).Unix())
+	f.exec(`UPDATE mail_domain_keys SET checked_at = ? WHERE selector = 'k3'`, f.now.Unix()-120)
+	until("an unused CNAME", checkCounts-120*time.Second-sendTime)
+	f.exec(`UPDATE mail_domain_labels SET dmarc_ok_at = ?`, f.now.Add(time.Minute+sendTime-dmarcCounts).Unix())
 	until("DMARC", time.Minute)
 
 	for name, tc := range map[string]struct {
@@ -90,6 +91,9 @@ func TestSendGrant(t *testing.T) {
 		}},
 		"one CNAME old": {set: func(f *keeperFixture) {
 			f.exec(`UPDATE mail_domain_keys SET checked_at = checked_at - 400 WHERE selector = 'k3'`)
+		}},
+		"no time left to send": {set: func(f *keeperFixture) {
+			f.exec(`UPDATE mail_domain_keys SET checked_at = ? WHERE selector = 'k3'`, f.now.Add(sendTime-checkCounts).Unix())
 		}},
 		"cache wait":        {set: func(f *keeperFixture) { f.exec(`UPDATE mail_domain_keys SET ready_at = ?`, f.now.Unix()+1) }},
 		"key does not open": {set: func(f *keeperFixture) { f.k.Wrap = make([]byte, 32) }},
@@ -161,8 +165,12 @@ func TestNewDomainFirstWeek(t *testing.T) {
 	capped("before the week is stored", "acme.example")
 	f.pass()
 	start := f.num("l.send_since")
-	if start != f.now.Unix() {
-		t.Fatalf("the week starts at %d, not at %d", start, f.now.Unix())
+	started := f.now // PostgreSQL's own clock counts the week, for all replicas
+	if dbbackend.Postgres() {
+		started = time.Now()
+	}
+	if d := started.Unix() - start; d < 0 || d > 60 || !dbbackend.Postgres() && d != 0 {
+		t.Fatalf("the week starts at %d, not at %d", start, started.Unix())
 	}
 	since(start)
 	for _, hold := range []bool{true, false} {
@@ -186,9 +194,22 @@ func TestNewDomainFirstWeek(t *testing.T) {
 		f.exec(`UPDATE mail_domain_keys SET ok_at = ? WHERE state = 'active'`, when)
 		f.exec(`UPDATE orgs SET external_send = 'plan'`)
 	}
-	at(start + int64(newDomainWeek/time.Second) - 1)
-	capped("the week's last second", "acme.example")
-	at(start + int64(newDomainWeek/time.Second))
+	const week = int64(newDomainWeek / time.Second)
+	if dbbackend.Postgres() {
+		at(start + week)
+		capped("a replica whose clock is ahead", "acme.example")
+		left := func(seconds int64) {
+			f.exec(`UPDATE mail_domain_labels SET send_since = CAST(extract(epoch FROM clock_timestamp()) AS bigint) - ?`, week-seconds)
+		}
+		left(30)
+		capped("the week's last seconds", "acme.example")
+		left(0)
+		at(start)
+	} else {
+		at(start + week - 1)
+		capped("the week's last second", "acme.example")
+		at(start + week)
+	}
 	capped("after the week", "")
 
 	if err := f.k.HoldSending(t.Context(), bindID(1), true); err != nil {

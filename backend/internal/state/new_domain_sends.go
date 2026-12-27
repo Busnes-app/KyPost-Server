@@ -18,7 +18,7 @@ const NewDomainRecipientsPerDay = 200
 var ErrNewDomainQuota = fmt.Errorf("%w: a new domain sends to at most %d outside recipients a day in its first 7 days", ErrSendQuota, NewDomainRecipientsPerDay)
 
 // The rows name the domain alone, neither organisation nor account, so a domain that is removed,
-// added again or moved keeps its count. They live one day (SpendExternalCell removes them).
+// added again or moved keeps its count. They live one day (SpendExternalCell and SweepSES remove them).
 const newDomainSchema = `
 CREATE TABLE IF NOT EXISTS domain_send_ledger(domain TEXT NOT NULL, id TEXT NOT NULL, at BIGINT NOT NULL, recipients BIGINT NOT NULL, PRIMARY KEY(domain, id));
 CREATE INDEX IF NOT EXISTS domain_send_domain ON domain_send_ledger(domain, at);

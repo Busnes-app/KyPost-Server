@@ -944,6 +944,7 @@ kypost_state.external_cell_send_ledger SELECT, INSERT, UPDATE, DELETE
 	state.sqliteExternalCellSchema
 kypost_state.domain_send_ledger SELECT, INSERT, UPDATE, DELETE
 	state.Store.SpendExternalCell
+	state.Store.SweepSES
 	state.chargeNewDomain
 kypost_state.ses_pending SELECT, INSERT, UPDATE, DELETE
 	state.Store.HoldSESEvent

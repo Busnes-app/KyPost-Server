@@ -226,6 +226,7 @@ func TestReplicaFingerprintTakesTheDomainKey(t *testing.T) {
 	t.Setenv("KYPOST_STAFF_ORG_ID", "6f1c2b9e-3d4a-4f5b-8c7d-0e1f2a3b4c5d")
 	t.Setenv("KY_CELLS", "test-1")
 	t.Setenv(config.CustomDomainsEnv, "true")
+	t.Setenv(config.InternalEncryptionEnv, config.EncryptionEnforce)
 	if got := replicaSignerFiles(secretDir, false)[tenancy.DomainKeyFile]; got != filepath.Join(secretDir, tenancy.DomainKeyFile) {
 		t.Fatalf("reads %q", got)
 	}

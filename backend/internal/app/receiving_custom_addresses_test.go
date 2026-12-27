@@ -33,6 +33,7 @@ func customAddresses(t *testing.T) (r *receivingRuntime, created []users.User, a
 	t.Setenv("KYPOST_STAFF_ORG_ID", tlsStaffOrg)
 	t.Setenv("KY_CELLS", "test-1")
 	t.Setenv(config.CustomDomainsEnv, "true")
+	t.Setenv(config.InternalEncryptionEnv, config.EncryptionEnforce)
 	now := time.Now().Truncate(time.Second)
 	listed := []tenancy.MailDomain{}
 	revision := 0

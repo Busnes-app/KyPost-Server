@@ -1229,6 +1229,7 @@ func TestLoadDomainKey(t *testing.T) {
 	t.Setenv("KYPOST_STAFF_ORG_ID", staffA)
 	t.Setenv("KY_CELLS", oneCell)
 	t.Setenv(config.CustomDomainsEnv, "true")
+	t.Setenv(config.InternalEncryptionEnv, config.EncryptionEnforce)
 	if _, err := LoadDomainKey(dir); err == nil || !strings.Contains(err.Error(), DomainKeyFile) {
 		t.Error("no key file:", err)
 	}

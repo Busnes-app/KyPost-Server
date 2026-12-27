@@ -71,6 +71,7 @@ func TestMailDomainPoller(t *testing.T) {
 	t.Setenv("KYPOST_STAFF_ORG_ID", staffOrg)
 	t.Setenv("KY_CELLS", testCell)
 	t.Setenv(config.CustomDomainsEnv, "true")
+	t.Setenv(config.InternalEncryptionEnv, config.EncryptionEnforce)
 	run(func() bool { return rows() == 1 })
 
 	down.Store(1)

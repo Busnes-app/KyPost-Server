@@ -505,8 +505,8 @@ domain belongs to; the platform's own domain set above never holds one.
   Mail already queued waits up to 5 days and then goes back to its sender with the reason; if the
   domain no longer belongs to the organization, it goes back at once. A scheduled message waits a
   while too, then returns to Drafts. A suspended or unpaid organization comes first: its mail waits
-  like any other. Calendar invitations go from the platform's address only. Turning
-  `KYPOST_CUSTOM_DOMAINS` off stops queued mail from these addresses for good.
+  like any other. Calendar invitations go from the platform's address only. While
+  `KYPOST_CUSTOM_DOMAINS` is off, queued mail from these addresses waits the same 5 days.
 - **The first week.** In the 7 days after a domain could first send, it reaches at most 200 outside
   recipients a day, all its members together, beside each member's own limits. Mail over that waits
   like mail over any other limit. The count belongs to the registered domain: a subdomain, removing

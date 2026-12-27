@@ -28,6 +28,7 @@ func ownDomains(t *testing.T, fx *orgFixture) {
 	t.Setenv("KYPOST_STAFF_ORG_ID", staffOrg)
 	t.Setenv("KY_CELLS", testCell)
 	t.Setenv(config.CustomDomainsEnv, "true")
+	t.Setenv(config.InternalEncryptionEnv, config.EncryptionEnforce)
 	srv, listed := fx.srv, []tenancy.MailDomain{}
 	for i, o := range []struct{ org, domain, holder string }{{orgA, "acme.example", fx.a.SSOSub}, {orgB, "beta.example", fx.b.SSOSub}} {
 		listed = append(listed, tenancy.MailDomain{ID: "00000000-0000-4000-8000-00000000000" + strconv.Itoa(i+1), Org: o.org, HomeRegion: testCell, Domain: o.domain,
