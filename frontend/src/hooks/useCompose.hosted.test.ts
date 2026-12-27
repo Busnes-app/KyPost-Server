@@ -40,6 +40,11 @@ vi.mock("../api/pgp", () => ({
 }));
 vi.mock("../brand", async (original) => ({ ...await original<object>(), HOSTED_MAIL_DOMAIN: "service.test" }));
 vi.mock("../api/sendas", () => ({ listSendAsAliases: async () => [] }));
+let senderName = "";
+vi.mock("../api/senderName", () => ({
+  getSenderName: async () => ({ name: senderName, identityName: "", effective: senderName, address: "alice@example.com" }),
+  changedSenderName: () => undefined
+}));
 vi.mock("../api/signatures", () => ({ getSignatures: async () => { throw new Error("none"); } }));
 vi.mock("../api/scheduled", () => ({ getSendDelay: async () => 0, cancelScheduled: vi.fn() }));
 vi.mock("../lib/pickupCrypto", () => ({ sealPickup: async () => ({ sealed: "sealed", fragmentKey: "fragment" }) }));
@@ -55,9 +60,9 @@ vi.mock("../lib/pgpSession", () => ({
 }));
 vi.mock("../lib/keyVault", () => ({ isUnlocked: () => true, keySession: () => () => {} }));
 
-type Envelope = { to: string[]; cc?: string[]; subject: string };
+type Envelope = { fromName?: string; to: string[]; cc?: string[]; subject: string };
 type Group = { recipients: string[]; publicKeys: string[] };
-const shown = (kind: string, e: Envelope, more = "") => `${kind} To:${e.to} Cc:${e.cc ?? ""}${more}`;
+const shown = (kind: string, e: Envelope, more = "") => `${kind}${e.fromName ? ` Name:${e.fromName}` : ""} To:${e.to} Cc:${e.cc ?? ""}${more}`;
 const budget = vi.fn((_copies: number) => 1 << 20);
 const buildEncryptedSentCopy = vi.fn(async (..._args: unknown[]) => "sent-ciphertext");
 vi.mock("../lib/pgpClient", () => ({
@@ -87,6 +92,7 @@ afterEach(() => {
   broken.clear();
   unreachable.clear();
   session.clientProtected = true;
+  senderName = "";
   window.sessionStorage.clear();
 });
 
@@ -119,6 +125,26 @@ describe("hosted compose", () => {
     await act(() => result.current.sendComposeEmail());
     expect(sent().deliveries).toEqual([{ recipients: ["bob@example.com"], ciphertext: "sealed To:bob@example.com Cc: keys:key of bob@example.com signed:true" }]);
     expect(postJSON).not.toHaveBeenCalled();
+  });
+
+  it("gives every copy from the person's own address their name", async () => {
+    senderName = "Alice Ames";
+    keyless.add("out@far.test");
+    const result = await compose({ to: ["bob@example.com", "out@far.test"] });
+    await act(() => result.current.sendComposeEmail());
+    expect(sent().deliveries.map((d) => d.ciphertext)).toEqual([
+      "sealed Name:Alice Ames To:bob@example.com,out@far.test Cc: keys:key of bob@example.com signed:true",
+      "readable Name:Alice Ames To:bob@example.com,out@far.test Cc:"
+    ]);
+    expect(buildEncryptedSentCopy.mock.calls[0][0]).toMatchObject({ fromName: "Alice Ames" });
+  });
+
+  it("gives no copy from a masked address a name, not even inside", async () => {
+    senderName = "Alice Ames";
+    const result = await compose({ to: ["bob@example.com"], from: masked });
+    await act(() => result.current.sendComposeEmail());
+    expect(sent().deliveries.map((d) => d.ciphertext)).toEqual(["sealed To:bob@example.com Cc: keys:key of bob@example.com signed:false"]);
+    expect((buildEncryptedSentCopy.mock.calls[0][0] as Envelope).fromName).toBeUndefined();
   });
 
   it("leaves a server for one organisation as it was", async () => {

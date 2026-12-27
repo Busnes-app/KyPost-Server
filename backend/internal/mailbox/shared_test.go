@@ -3,7 +3,6 @@ package mailbox_test
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -651,9 +650,8 @@ func TestSharedPurgeErasesStoreRows(t *testing.T) {
 	if err := s.Update(ctx, "INBOX", id, true, false, []string{"Work"}); err != nil {
 		t.Fatal(err)
 	}
-	order, _ := json.Marshal(map[string]any{"v": "kypost-purge-order/1", "cell": "testcell", "org_id": org, "subject": "",
-		"members": []map[string]string{{"kind": "mailbox", "issuer": "", "id": "mbxA"}, {"kind": "user", "issuer": "", "id": "mbxA"}},
-		"nonce":   "nonce-0123456789abcdef", "issued_at": time.Now().Unix()})
+	order := sharedv2test.NewPurgeOrder(t, e.Super, org, "", "").Bytes()
+	ed, slh := sharedv2test.Authority().Sign(order)
 	p, err := pgx.Connect(ctx, e.RoleURL("kypost_purge"))
 	if err != nil {
 		t.Fatal(err)
@@ -663,7 +661,7 @@ func TestSharedPurgeErasesStoreRows(t *testing.T) {
 		sql  string
 		args []any
 	}{
-		{`SELECT kypost_tenancy.sys_authorize_purge($1, $2, $3)`, []any{order, int16(1), ed25519.Sign(e.Purge, order)}},
+		{`SELECT kypost_tenancy.sys_authorize_purge($1, $2, $3, $4)`, []any{order, int16(1), ed, slh}},
 		{`SELECT kypost_mail.sys_purge_mailbox($1, $2)`, []any{org, "mbxA"}},
 		{`SELECT kypost_user_state.sys_purge_scope($1, $2)`, []any{org, "mbxA"}},
 	} {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { HttpError, SessionExpiredError, bindSessionUser, deleteJSON, getJSON, mailboxHeaders, onMailboxGone, postFormData, postJSON, postSignOut, putJSON, selectMailbox, uploadWithProgress } from "./client";
+import { HttpError, SessionExpiredError, bindSessionUser, deleteJSON, getJSON, getJSONWithin, mailboxHeaders, onMailboxGone, postFormData, postJSON, postSignOut, putJSON, selectMailbox, uploadWithProgress } from "./client";
 
 function fakeJSONResponse(status: number, body: unknown) {
   return {
@@ -330,5 +330,47 @@ describe("postSignOut", () => {
     await postSignOut("ab12");
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(["/api/auth/logout"]);
     expect(((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].headers as Record<string, string>)["X-CSRF-Token"]).toBe("tok-123");
+  });
+});
+
+describe("getJSONWithin", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const bytes = new TextEncoder().encode(JSON.stringify({ name: "Zoë" }));
+  /** One byte at a time, so the two bytes of the ë arrive apart. */
+  const answer = () => new Response(new ReadableStream({
+    start(controller) {
+      bytes.forEach((byte) => controller.enqueue(Uint8Array.of(byte)));
+      controller.close();
+    }
+  }));
+
+  it("answers what fits exactly", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(answer()));
+    expect(await getJSONWithin("/api/list", bytes.length)).toEqual({ name: "Zoë" });
+  });
+
+  it("stops reading an answer that never ends", async () => {
+    let sent = 0;
+    const cancel = vi.fn();
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(new ReadableStream({
+      pull(controller) { sent++; controller.enqueue(new Uint8Array(10)); },
+      cancel
+    }))));
+    await expect(getJSONWithin("/api/list", 95)).rejects.toThrow(/too long/);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(sent).toBeLessThan(15);
+  });
+
+  it("refuses one byte too many", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(answer()));
+    await expect(getJSONWithin("/api/list", bytes.length - 1)).rejects.toThrow(/too long/);
+  });
+
+  it("throws an HttpError for a refusal, as getJSON does", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(fakeJSONResponse(404, { error: "no" })));
+    await expect(getJSONWithin("/api/list", 100)).rejects.toBeInstanceOf(HttpError);
   });
 });

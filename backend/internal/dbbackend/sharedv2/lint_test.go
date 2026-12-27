@@ -59,12 +59,12 @@ func TestNoSharedSchemaLiteralsOutsideSharedV2(t *testing.T) {
 }
 
 func TestParsePurgeKeys(t *testing.T) {
-	pub := strings.Repeat("ab", 32)
-	keys, err := sharedv2.ParsePurgeKeys([]byte("# authority\n1 cell-a " + pub + "\n\n2 cell-b " + pub + "\n"))
-	if err != nil || len(keys) != 2 || keys[1].ID != 2 || keys[1].Cell != "cell-b" || len(keys[0].PublicKey) != 32 {
+	pub := strings.Repeat("ab", 32) + " " + strings.Repeat("cd", 48)
+	keys, err := sharedv2.ParsePurgeKeys([]byte("# authority\n1 cell-a " + pub + "\n\n2 cell-a " + pub + "\n"))
+	if err != nil || len(keys) != 2 || keys[1].ID != 2 || keys[1].Cell != "cell-a" || len(keys[0].Ed25519) != 32 || len(keys[0].SLHDSA) != 48 {
 		t.Fatalf("ParsePurgeKeys: %+v, %v", keys, err)
 	}
-	for _, bad := range []string{"", "1 cell", "0 cell " + pub, "1 c " + pub + "\n1 c " + pub, "1 cell abcd", "1 cell " + pub + " extra"} {
+	for _, bad := range []string{"", "1 cell", "0 cell " + pub, "1 c " + pub + "\n1 c " + pub, "1 cell abcd", "1 cell " + pub[:64], "1 cell " + pub[:len(pub)-2], "1 cell " + pub + " extra", "1 cell-a " + pub + "\n2 cell-b " + pub} {
 		if _, err := sharedv2.ParsePurgeKeys([]byte(bad)); err == nil {
 			t.Errorf("ParsePurgeKeys accepted %q", bad)
 		}

@@ -64,6 +64,14 @@ func forgetRestored(ctx context.Context, db *sql.DB, pg bool) error {
 		unlock, lock = `ALTER TABLE receiving_gateways DISABLE TRIGGER receiving_gateways_final`, `ALTER TABLE receiving_gateways ENABLE TRIGGER receiving_gateways_final`
 	}
 	now := time.Now()
+	// The shared_v2 layout keeps them: its purges are signed and permanent, and what one erased
+	// is erased in this same database.
+	finished := `DELETE FROM org_purges WHERE done_at IS NOT NULL`
+	if shared, err := dbbackend.ServesShared(ctx); err != nil {
+		return err
+	} else if shared {
+		finished += ` AND auth_order_hash IS NULL`
+	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -87,7 +95,7 @@ func forgetRestored(ctx context.Context, db *sql.DB, pg bool) error {
 		{`UPDATE mail_domain_labels SET held = CASE held WHEN '' THEN 'restored' ELSE held END, told = 0, cleared_at = 0, checked_at = 0, proof_ok_at = 0, proof_missed_at = 0, put_at = ?,
  send_held = 1, dmarc_at = 0, dmarc_ok_at = 0`, []any{now.Unix()}},
 		{`UPDATE mail_domain_keys SET ok_at = 0, seen_at = 0, ready_at = 0`, nil},
-		{`DELETE FROM org_purges WHERE done_at IS NOT NULL`, nil},
+		{finished, nil},
 		{`DELETE FROM restore_reads`, nil},
 		{`DELETE FROM import_leases`, nil},
 		{`DELETE FROM mailbox_members`, nil},

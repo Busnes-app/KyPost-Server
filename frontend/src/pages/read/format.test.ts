@@ -32,6 +32,8 @@ describe("displayName", () => {
 
   it("reads ordinary names", () => {
     expect(displayName('  "Ops, Dana"  <dana@example.net> ')).toBe("Ops, Dana");
+    expect(displayName('"Dana \\"Dee\\" Ops \\\\ Co" <dana@example.net>')).toBe('Dana "Dee" Ops \\ Co');
+    expect(displayName('"Dana "Dee" Ops" <dana@example.net>')).toBe("");
     expect(displayName("Alice <a@x> <b@y>")).toBe("");
     expect(displayName("a@x")).toBe("");
   });
@@ -41,6 +43,7 @@ describe("displayName", () => {
       `x${" ".repeat(1 << 20)}<a@b.c> junk`,
       `"${" ".repeat(1 << 20)}<a@b.c>`,
       `${"<".repeat(1 << 19)}${"a@b.c>".repeat(1 << 16)}`,
+      `"${"\\".repeat(4000)}<a@b.c>`,
       `=?${"a".repeat(1 << 20)}`,
       `${"=?u?B?".repeat(1 << 17)}`
     ];

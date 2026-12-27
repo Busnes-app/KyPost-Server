@@ -174,19 +174,23 @@ export function listSnippet(body: string, mode?: string): string {
   return Array.from(text.replace(/\p{Cc}/gu, " ").split(/\s+/).filter(Boolean).join(" ")).slice(0, SNIPPET_RUNES).join("");
 }
 
+/** The name in a protected From, only when its address is the outer sender's: over another one it would let a sender pose as someone else. */
+export function protectedSenderName(fullOuter: string, fullFrom: string | undefined): string {
+  // Sender-written headers are capped before any parsing: no real name is this long.
+  const from = fullFrom?.slice(0, NAME_HEADER_MAX);
+  const address = firstAddressFromText(fullOuter.slice(0, NAME_HEADER_MAX)).toLowerCase();
+  return from && address && firstAddressFromText(from).toLowerCase() === address ? displayName(from) : "";
+}
+
 /**
- * The name a row shows for its sender, best first: a protected From name whose
- * address is the outer sender's (a name over another address would let a
- * sender pose as someone else), the outer display name, the user's own
- * contact name for that address, then the address.
+ * The name a row shows for its sender, best first: a protected From name
+ * (protectedSenderName), the outer display name, the user's own contact name
+ * for that address, then the address.
  */
 export function listSenderName(fullOuter: string, fullFrom: string | undefined, contactName: (address: string) => string | undefined): string {
-  // Sender-written headers are capped before any parsing: no real name is this long.
   const outer = fullOuter.slice(0, NAME_HEADER_MAX);
-  const protectedFrom = fullFrom?.slice(0, NAME_HEADER_MAX);
   const address = firstAddressFromText(outer).toLowerCase();
-  const inner = protectedFrom && address && firstAddressFromText(protectedFrom).toLowerCase() === address ? displayName(protectedFrom) : "";
-  return inner || displayName(outer) || (address && contactName(address)) || senderName(outer);
+  return protectedSenderName(fullOuter, fullFrom) || displayName(outer) || (address && contactName(address)) || senderName(outer);
 }
 
 /** The vault generation: a decrypt started under an older one must not fill the cache. */
