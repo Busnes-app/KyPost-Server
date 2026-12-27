@@ -84,7 +84,8 @@ GRANT SELECT, DELETE ON
     kypost_user_state.notifications, kypost_user_state.native_devices, kypost_user_state.pull_notifications,
     kypost_user_state.pending_notifications,
     kypost_user_state.deferrals, kypost_user_state.sorter_predictions, kypost_user_state.sorter_corrections,
-    kypost_user_state.snoozes, kypost_user_state.ooo_messages, kypost_user_state.ooo_senders
+    kypost_user_state.snoozes, kypost_user_state.ooo_messages, kypost_user_state.ooo_senders,
+    kypost_user_state.address_keys
 TO kypost_sysfn;
 GRANT SELECT, INSERT ON kypost_mail.body_tombstones TO kypost_sysfn;
 GRANT UPDATE (status, purged_at) ON kypost_mail.mailboxes, kypost_user_state.scopes TO kypost_sysfn;

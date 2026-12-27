@@ -6,7 +6,7 @@ toolchain go1.27.5
 
 require (
 	github.com/BrianLeishman/go-imap v0.1.28
-	github.com/Busnes-app/ky-primitives v0.16.1-0.20261226221541-c568857d285c
+	github.com/Busnes-app/ky-primitives v0.16.1-0.20261227041713-af924fde8657
 	github.com/ProtonMail/go-crypto v1.5.2
 	github.com/ProtonMail/gopenpgp/v3 v3.5.2
 	github.com/SherClockHolmes/webpush-go v1.4.0

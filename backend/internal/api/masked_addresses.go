@@ -293,7 +293,8 @@ type addressesView struct {
 	MaskedLimit     int64                  `json:"maskedLimit"`
 	MaskedPerDay    int64                  `json:"maskedPerDay"`
 	MaskedOrgPerDay *int64                 `json:"maskedOrgPerDay,omitempty"`
-	MembersCantMail bool                   `json:"membersCantMail,omitempty"` // people on this server can't write to a masked address yet: their apps refuse, also under report
+	AddressKeys     bool                   `json:"addressKeys,omitempty"`     // masked addresses can have keys of their own here (handleAddressKeyPublish)
+	MembersCantMail bool                   `json:"membersCantMail,omitempty"` // people on this server can't write to any masked address: their apps refuse, also under report
 }
 
 // maskedCaps are a member's live masked addresses, its creations a day and, in multi mode
@@ -335,12 +336,13 @@ func (s *Server) writeAddresses(w http.ResponseWriter, r *http.Request, userID s
 	domains, domainErr := s.maskedDomains()
 	ac, _ := authFromContext(r)
 	caps, capsErr := s.maskedCapsFor(r.Context(), ac.OrgID)
-	if err != nil || domainErr != nil || capsErr != nil {
+	store, storeErr := s.userStore(userID)
+	if err != nil || domainErr != nil || capsErr != nil || storeErr != nil {
 		http.Error(w, "address settings unreadable", http.StatusServiceUnavailable)
 		return
 	}
 	now := time.Now()
-	view := addressesView{PlusAddressing: !st.RefusePlusAddresses, MaskedDomains: domains, Masked: []config.MaskedAddress{}, MaskedLimit: caps.live, MaskedPerDay: caps.perDay, MaskedOrgPerDay: caps.orgPerDay, MembersCantMail: s.multiTenant()}
+	view := addressesView{PlusAddressing: !st.RefusePlusAddresses, MaskedDomains: domains, Masked: []config.MaskedAddress{}, MaskedLimit: caps.live, MaskedPerDay: caps.perDay, MaskedOrgPerDay: caps.orgPerDay, AddressKeys: store.Shared(), MembersCantMail: s.multiTenant() && !store.Shared()}
 	for _, m := range st.MaskedAddresses {
 		switch x, err := s.ssoLifecycle.NativeAddress(m.Address); {
 		case m.State == "active" && m.ExpiresAt != 0 && now.Unix() >= m.ExpiresAt:
@@ -398,13 +400,17 @@ func (s *Server) answerMasked(w http.ResponseWriter, userID, action string, err 
 		return true
 	}
 	switch {
-	case errors.Is(err, errMaskedNote):
+	case errors.Is(err, errMaskedNote), errors.Is(err, errAddressKeyForm), errors.Is(err, errAddressKeyVersion):
 		http.Error(w, err.Error(), http.StatusBadRequest)
 	case errors.Is(err, errMaskedUnknown):
 		http.Error(w, err.Error(), http.StatusNotFound)
 	case errors.Is(err, errMaskedLimit), errors.Is(err, errMaskedRate), errors.Is(err, tenancy.ErrMaskedOrgQuota):
 		http.Error(w, err.Error(), http.StatusTooManyRequests)
-	case errors.Is(err, errMaskedDeleted), errors.Is(err, errMaskedExpired), errors.Is(err, sso.ErrNativeAddressConflict), errors.Is(err, sso.ErrNativeRestoreHold), errors.Is(err, sso.ErrNativeAddressDomain):
+	case errors.Is(err, state.ErrAddressKeyRate), errors.Is(err, state.ErrAddressKeyLimit):
+		http.Error(w, "too many new address keys; try again tomorrow", http.StatusTooManyRequests)
+	case errors.Is(err, state.ErrNoAddressKeys), errors.Is(err, state.ErrAddressKeyConflict):
+		http.Error(w, "this server can't keep that address key", http.StatusConflict)
+	case errors.Is(err, errAddressKeySecret), errors.Is(err, errAddressKeyPaused), errors.Is(err, errMaskedDeleted), errors.Is(err, errMaskedExpired), errors.Is(err, sso.ErrNativeAddressConflict), errors.Is(err, sso.ErrNativeRestoreHold), errors.Is(err, sso.ErrNativeAddressDomain):
 		http.Error(w, err.Error(), http.StatusConflict)
 	case errors.Is(err, sso.ErrNativeAddressAdministrator):
 		http.Error(w, "administrator accounts own no masked addresses; use your everyday account", http.StatusConflict)

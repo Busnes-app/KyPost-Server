@@ -24,6 +24,9 @@ import (
 // productionDirs makes newTestServer's directories STATE_DIR and CONFIG_DIR (newPurgeFixture).
 var productionDirs bool
 
+// mountDirs, if set, runs once the directories of productionDirs exist, before anything reads them.
+var mountDirs func(testing.TB)
+
 func newTestServer(t *testing.T) *Server {
 	t.Helper()
 
@@ -47,6 +50,9 @@ func newTestServer(t *testing.T) *Server {
 	if productionDirs {
 		t.Setenv("STATE_DIR", stateDir)
 		t.Setenv("CONFIG_DIR", configDir)
+	}
+	if mountDirs != nil {
+		mountDirs(t)
 	}
 	// Every key NewServer resolves through config.SecretFile lands here rather
 	// than in the process default /kypost/private, which this binary cannot

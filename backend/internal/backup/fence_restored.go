@@ -80,7 +80,8 @@ var restoredTables = map[string]struct{ fenced, kept []string }{
 	},
 	"kypost_user_state": {
 		fenced: []string{"native_devices", "notifications", "pending_notifications", "scopes"},
-		kept: []string{"decisions", "deferrals", "ooo_messages", "ooo_senders", "processed", "pull_notifications", "scope_meta", "snoozes",
+		// An older published address key is replaced by its owner's webmail at the next unlock.
+		kept: []string{"address_keys", "decisions", "deferrals", "ooo_messages", "ooo_senders", "processed", "pull_notifications", "scope_meta", "snoozes",
 			"sorter_corrections", "sorter_predictions"},
 	},
 	"kypost_rls": {kept: []string{"purge_nonces", "purge_verify_keys", "scope_keys"}},

@@ -364,7 +364,8 @@ const exportOnlyLanding = "/settings/account?tab=export"
 
 // exportOnlyRoutes are the only routes an export-only session reaches (K open question 4
 // (a)): who it is, sign-out, the step-up that confirms an export, the mailbox list, the
-// export itself, the address book with its photos, and the claim of the key that opens it. Any
+// export itself, the address book with its photos, the claim of the key that opens it, and the list of
+// hidden address keys, without which their mail can't be opened. Any
 // other answers as for a session that does not exist. None changes the member's data
 // (TestExportOnlySessionWritesNothing).
 var exportOnlyRoutes = map[string]bool{
@@ -372,7 +373,7 @@ var exportOnlyRoutes = map[string]bool{
 	"POST /api/auth/oidc/step-up": true, "GET /api/auth/oidc/step-up/{id}": true, "DELETE /api/auth/oidc/step-up/{id}": true,
 	"GET /api/auth/oidc/callback": true, "GET /auth/sso/callback": true, // the first is ssoRedirectURI
 	"GET /api/mailboxes": true, "GET /api/export/folders": true, "POST /api/export": true, "GET /api/export/{token}": true,
-	"POST /api/auth/sso/keyring-binding": true, "GET /api/contact-book": true,
+	"POST /api/auth/sso/keyring-binding": true, "GET /api/addresses/keys": true, "GET /api/contact-book": true,
 	"GET /api/contact-book/photos/{ref}": true, "GET /api/contacts/{id}/photo": true,
 }
 

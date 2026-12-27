@@ -841,7 +841,7 @@ func TestReportOnlyCounts(t *testing.T) {
 	}
 	// Given up at any reading, it starts no other: not every one can be stopped.
 	deliveries := []mailbox.OutboundDelivery{delivery(fx.sealed(b, bUser.PGPPublicKeyV6), b)}
-	for _, last := range []string{"ledger", "settings", "account", "members"} {
+	for _, last := range []string{"ledger", "settings", "account", "members", "store"} {
 		ctx, cancel := context.WithCancel(t.Context())
 		var after []string
 		keyReadHook = func(what string) {
@@ -853,7 +853,7 @@ func TestReportOnlyCounts(t *testing.T) {
 			}
 		}
 		_, _, err := fx.srv.memberEncryption(ctx, "", deliveries)
-		if keyReadHook = nil; !errors.Is(err, context.Canceled) || last == "settings" && len(after) > 0 {
+		if keyReadHook = nil; !errors.Is(err, context.Canceled) || (last == "settings" || last == "store") && len(after) > 0 {
 			t.Errorf("given up at %s: %v, then read %v", last, err, after)
 		}
 		cancel()

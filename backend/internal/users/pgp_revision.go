@@ -54,7 +54,21 @@ func pgpState(u User) pgpRevisionState {
 // supply the revision from the snapshot used to prepare their ciphertext. Zero
 // is a real expectation for records predating revisions, not "skip the guard".
 func (s *Store) mutatePGP(id string, expected *uint64, fn func(*User) error) (User, error) {
-	guard := func(_ []User, u User) error {
+	return s.mutateGuarded(id, pgpRevisionGuard(expected), fn)
+}
+
+// CheckPGPRevision is the check every change of the account's PGP state makes with its write,
+// for a caller that has something else to do before it.
+func (s *Store) CheckPGPRevision(id string, expected *uint64) error {
+	u, err := s.Get(id)
+	if err != nil {
+		return err
+	}
+	return pgpRevisionGuard(expected)(nil, u)
+}
+
+func pgpRevisionGuard(expected *uint64) func([]User, User) error {
+	return func(_ []User, u User) error {
 		if u.PGPKeyring != nil && ((u.PGPKeyring.Version != 1 && u.PGPKeyring.Version != 2) || expected == nil) {
 			return ErrPGPKeyringUpgradeRequired
 		}
@@ -68,5 +82,4 @@ func (s *Store) mutatePGP(id string, expected *uint64, fn func(*User) error) (Us
 		}
 		return nil
 	}
-	return s.mutateGuarded(id, guard, fn)
 }
