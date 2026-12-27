@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"sync"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
 var ownerPurgeHooks struct {
@@ -48,8 +50,9 @@ func notifyOwnersPurged(owners []string) {
 
 // PurgeDocuments removes only the snapshot owners' documents. A mailbox's must be the
 // snapshot's too: one that has passed to somebody else keeps its documents whoever they name,
-// and the purge's final check finds them. Account deletion moves before this operation when
-// MH3 supplies the accounts-row guard.
+// and the purge's final check finds them. On the shared_v2 layout a signed list says which
+// mailboxes go, so theirs go whoever they name, also an owner erased earlier. Account deletion
+// moves before this operation when MH3 supplies the accounts-row guard.
 func PurgeDocuments(ctx context.Context, stateDir string, owners, mailboxes []string) error {
 	db, err := Open(stateDir, false)
 	if errors.Is(err, os.ErrNotExist) {
@@ -59,6 +62,10 @@ func PurgeDocuments(ctx context.Context, stateDir string, owners, mailboxes []st
 		return err
 	}
 	defer db.Close()
+	shared, err := dbbackend.ServesShared(ctx)
+	if err != nil {
+		return err
+	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -71,6 +78,13 @@ func PurgeDocuments(ctx context.Context, stateDir string, owners, mailboxes []st
 		}
 		for _, box := range mailboxes {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM documents WHERE owner = ? AND path >= ? AND path < ?`, own, "mailboxes/"+box+"/", "mailboxes/"+box+"0"); err != nil {
+				return err
+			}
+		}
+	}
+	if shared {
+		for _, box := range mailboxes {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM documents WHERE path >= ? AND path < ?`, "mailboxes/"+box+"/", "mailboxes/"+box+"0"); err != nil {
 				return err
 			}
 		}

@@ -48,14 +48,15 @@ var releaseLine string
 // provisionLock serializes provisioners of one database.
 const provisionLock int64 = 0x4b79_5332_5072_6f76 // "KyS2Prov"
 
-// PurgeKey is one pinned Ed25519 public key of the purge authority.
+// PurgeKey is one pinned key pair of the purge authority. An order needs both signatures.
 type PurgeKey struct {
-	ID        int16
-	Cell      string
-	PublicKey ed25519.PublicKey
+	ID      int16
+	Cell    string
+	Ed25519 ed25519.PublicKey
+	SLHDSA  []byte // SLH-DSA-SHA2-192s, 48 bytes
 }
 
-// ParsePurgeKeys reads "<key id> <cell> <hex public key>" lines.
+// ParsePurgeKeys reads "<key id> <cell> <hex Ed25519 key> <hex SLH-DSA key>" lines.
 func ParsePurgeKeys(b []byte) ([]PurgeKey, error) {
 	var keys []PurgeKey
 	seen := map[int16]bool{}
@@ -66,8 +67,8 @@ func ParsePurgeKeys(b []byte) ([]PurgeKey, error) {
 			continue
 		}
 		f := strings.Fields(text)
-		if len(f) != 3 {
-			return nil, fmt.Errorf("purge verify keys line %d: want \"<key id> <cell> <hex public key>\"", line)
+		if len(f) != 4 {
+			return nil, fmt.Errorf("purge verify keys line %d: want \"<key id> <cell> <hex Ed25519 key> <hex SLH-DSA-SHA2-192s key>\"", line)
 		}
 		id, err := strconv.ParseInt(f[0], 10, 16)
 		if err != nil || id < 1 || seen[int16(id)] {
@@ -75,10 +76,17 @@ func ParsePurgeKeys(b []byte) ([]PurgeKey, error) {
 		}
 		pub, err := hex.DecodeString(f[2])
 		if err != nil || len(pub) != ed25519.PublicKeySize {
-			return nil, fmt.Errorf("purge verify keys line %d: public key must be 32 bytes of hex", line)
+			return nil, fmt.Errorf("purge verify keys line %d: the Ed25519 key must be 32 bytes of hex", line)
+		}
+		slh, err := hex.DecodeString(f[3])
+		if err != nil || len(slh) != 48 {
+			return nil, fmt.Errorf("purge verify keys line %d: the SLH-DSA-SHA2-192s key must be 48 bytes of hex", line)
+		}
+		if len(keys) > 0 && keys[0].Cell != f[1] {
+			return nil, fmt.Errorf("purge verify keys line %d: every key must be of one cell, this database's", line)
 		}
 		seen[int16(id)] = true
-		keys = append(keys, PurgeKey{ID: int16(id), Cell: f[1], PublicKey: pub})
+		keys = append(keys, PurgeKey{ID: int16(id), Cell: f[1], Ed25519: pub, SLHDSA: slh})
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err
@@ -429,10 +437,18 @@ func syncKeys(ctx context.Context, tx pgx.Tx, scope []dbbackend.ScopeKey, purge 
 	}
 	ids = ids[:0]
 	for _, k := range purge {
-		if _, err := tx.Exec(ctx, `INSERT INTO kypost_rls.purge_verify_keys (key_id, cell, public_key, active, expires_at)
-			VALUES ($1, $2, $3, true, 0)
-			ON CONFLICT (key_id) DO UPDATE SET cell = EXCLUDED.cell, public_key = EXCLUDED.public_key, active = true, expires_at = 0`,
-			k.ID, k.Cell, []byte(k.PublicKey)); err != nil {
+		var cell string
+		if err := tx.QueryRow(ctx, `UPDATE kypost_rls.database_id SET cell = COALESCE(cell, $1) RETURNING cell`, k.Cell).Scan(&cell); err != nil {
+			return err
+		}
+		if cell != k.Cell {
+			return fmt.Errorf("purge verify key %d is of the cell %q, but this database belongs to the cell %q", k.ID, k.Cell, cell)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO kypost_rls.purge_verify_keys (key_id, cell, public_key, slhdsa_public_key, active, expires_at)
+			VALUES ($1, $2, $3, $4, true, 0)
+			ON CONFLICT (key_id) DO UPDATE SET cell = EXCLUDED.cell, public_key = EXCLUDED.public_key,
+			    slhdsa_public_key = EXCLUDED.slhdsa_public_key, active = true, expires_at = 0`,
+			k.ID, k.Cell, []byte(k.Ed25519), k.SLHDSA); err != nil {
 			return err
 		}
 		ids = append(ids, k.ID)
