@@ -225,6 +225,8 @@ FROM (VALUES
     ('kypost_tenancy', 'sender_blocks', 'select', NULL),
     ('kypost_tenancy', 'sender_evidence', 'select', NULL),
     ('kypost_tenancy', 'send_domains', 'select', NULL),
+    ('kypost_tenancy', 'mail_domains', 'rls_ro', 'ORG(org_id)'),
+    ('kypost_tenancy', 'mail_domain_poll', 'select', NULL),
     ('kypost_tenancy', 'org_storage', 'select', NULL),
     ('kypost_tenancy', 'masked_creations', 'select', NULL),
     ('kypost_tenancy', 'key_lookups', 'rls', 'ORG(org_id)'),
