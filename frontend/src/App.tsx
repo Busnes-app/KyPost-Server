@@ -8,16 +8,18 @@ import { AppRail, loadSuiteApps, type SuiteApp } from "./components/AppRail";
 import { calendarOrigin } from "./lib/meetingLink";
 import { chatOrigin } from "./api/kymessage";
 import { ComposeWindow } from "./components/ComposeWindow";
+import { AddressKeyNotice } from "./components/AddressKeyNotice";
 import { SessionMovedNotice } from "./components/SessionMovedNotice";
 import { SignOutPending, type SignOutScreen } from "./components/SignOutPending";
 import { clearSignOutFlag, requestSignOut, setSignOutFlag, signOutFlags } from "./app/signOut";
 import { useCompose } from "./hooks/useCompose";
 import { useDialogOpen } from "./hooks/useDialogOpen";
-import { clearPGPSession, loadPGPSession } from "./lib/pgpSession";
+import { clearPGPSession, loadPGPSession, lockPGPSession } from "./lib/pgpSession";
+import { onSignOutElsewhere } from "./lib/exportProgress";
 import { setContactSession } from "./lib/contactBook";
 import { KeyringLockedPage, KeyringRetryPage, forgetKeyring, useHostedKeyring } from "./components/HostedKeyring";
 import { dropPushSubscription, renewPushSubscription } from "./lib/browserPush";
-import { EXPORT_PAGE, finishSignOutWipe, startHostedSignIn, wipeForSignOut } from "./lib/hostedKeyring";
+import { dropExportKey, EXPORT_PAGE, finishSignOutWipe, startHostedSignIn, wipeForSignOut } from "./lib/hostedKeyring";
 import { attachArchiveReencryptWatcher } from "./lib/pgpArchiveReencrypt";
 import { LoginPage } from "./pages/LoginPage";
 import { ReauthGate, clearReauth } from "./components/ReauthGate";
@@ -579,9 +581,7 @@ export function App() {
     compose.trashComposeDraft();
     // Drop the autosaved compose buffer with the session: the next person at
     // this browser must not read it.
-    if (userId) {
-      clearDraftSnapshot(userId);
-    }
+    if (userId) clearDraftSnapshot(userId);
     bindSessionUser("");
     setAuth({ authenticated: false, locallySignedOut: true });
     // The cached hosted key, and any sign-in seed still held here (an
@@ -603,6 +603,13 @@ export function App() {
     chooseMailbox("");
     setSignOutState(screen);
   }
+
+  // A sign-out in another tab wipes what the tabs share, but not the keys in this tab's memory.
+  // Here and not on a page: the unlocked key outlives every page.
+  useEffect(() => onSignOutElsewhere(() => {
+    dropExportKey();
+    lockPGPSession();
+  }), []);
 
   // When the tab is shown or focused again: a signed-out page must not stay up
   // over a live session (another tab may have signed in meanwhile), so it asks
@@ -1270,6 +1277,7 @@ export function App() {
             quiet: the chunks are same-origin and small, and a spinner that
             flashes for 30 ms is worse than nothing. */}
         <SessionMovedNotice />
+        <AddressKeyNotice />
         {mailboxNotice && onReadPage ? (
           <p className="notice notice-warning" role="alert">
             {mailboxNotice}{" "}

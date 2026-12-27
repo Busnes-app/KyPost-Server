@@ -28,19 +28,23 @@ func TestAddressKeysOpenTheirMail(t *testing.T) {
 		t.Fatalf("member: %+v %v", info, err)
 	}
 	for _, version := range []int{4, 6} {
-		priv, fp, subkey, err := addressKey([]byte(member), "Quiet@Example.test", version)
+		priv, fp, subkey, certificate, err := addressKey([]byte(member), "Quiet@Example.test", version)
 		if err != nil {
 			t.Fatal(err)
 		}
-		again, fpAgain, _, err := addressKey([]byte(member), "quiet@example.test", version)
-		if err != nil || again != priv || fpAgain != fp {
+		again, fpAgain, _, certificateAgain, err := addressKey([]byte(member), "quiet@example.test", version)
+		if err != nil || again != priv || fpAgain != fp || !bytes.Equal(certificateAgain, certificate) {
 			t.Fatalf("v%d: not the same key for the same address: %v", version, err)
 		}
 		info, err := inspect([]byte(priv))
 		if err != nil || info.AddressSecret || info.Version != version || info.Fingerprint != fp || info.EncryptionKey != subkey {
 			t.Fatalf("v%d: %+v %v", version, info, err)
 		}
-		msg, err := encrypt([]byte("hello"), [][]byte{[]byte(priv)}, nil)
+		public, err := inspect(certificate)
+		if err != nil || public.IsPrivate || public.Fingerprint != fp || public.EncryptionKey != subkey {
+			t.Fatalf("v%d certificate: %+v %v", version, public, err)
+		}
+		msg, err := encrypt([]byte("hello"), [][]byte{certificate}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -51,7 +55,7 @@ func TestAddressKeysOpenTheirMail(t *testing.T) {
 		if k := keys[0]; k.Fingerprint != "" && k.Fingerprint != subkey || k.KeyID != "" && !strings.HasPrefix(subkey, k.KeyID) && !strings.HasSuffix(subkey, k.KeyID) || k.KeyID == k.Fingerprint {
 			t.Fatalf("v%d: message names %+v, subkey %s", version, k, subkey)
 		}
-		if got, _, err := decrypt([]byte(msg), [][]byte{[]byte(priv)}, nil, 1<<20); err != nil || string(got) != "hello" {
+		if got, _, err := decrypt([]byte(msg), [][]byte{[]byte(priv)}, nil, 1<<20, false); err != nil || string(got) != "hello" {
 			t.Fatalf("v%d: %q %v", version, got, err)
 		}
 	}
@@ -149,7 +153,7 @@ func TestAddressKeyRefusesOtherKeys(t *testing.T) {
 		"no address":      {member, "nobody", 6},
 		"version 5":       {member, "a@example.test", 5},
 	} {
-		if _, _, _, err := addressKey([]byte(c.key), c.address, c.version); err == nil {
+		if _, _, _, _, err := addressKey([]byte(c.key), c.address, c.version); err == nil {
 			t.Errorf("%s: gave a key", name)
 		}
 	}

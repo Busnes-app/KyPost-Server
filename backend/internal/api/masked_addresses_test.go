@@ -173,7 +173,7 @@ func TestMaskedAddressLifecycle(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if w = call("POST", "/api/addresses/masked", `{"domain":"example.test"}`); w.Code != 429 || w.Body.String() != "too many masked addresses made today (20 per 24 hours); try again later\n" {
+	if w = call("POST", "/api/addresses/masked", `{"domain":"example.test"}`); w.Code != 429 || w.Body.String() != "too many of these addresses made today (20 per 24 hours); try again later\n" {
 		t.Fatal("creation rate not limited", w.Code, w.Body)
 	}
 	// Single mode keeps today's limits and has no org cap.

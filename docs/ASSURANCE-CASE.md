@@ -110,15 +110,19 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    generation and state before anything is published (`backend/internal/mailmsg/hosted_dkim.go`,
    `backend/internal/tenancy/mail_domain_keys.go`). A key that does not open is never replaced by
    itself: only platform staff can reset a domain's keys, with step-up and an audit entry, and
-   that destroys all of them. Every write is conditional on the binding as stored then. KyPost
+   that destroys all of them. A backup whose own copy of `domain-dkim.key` does not open its own
+   copy of the keys is refused. Every write is conditional on the binding as stored then. KyPost
    writes only at `k1`, `k2` and `k3` below a random label under its own suffix and never over a
    record it did not make. Public DNS is untrusted: only one CNAME to that name and one record
-   equal to the published one count, and only after older answers have left caches. After a
+   equal to the published one count, and only after older answers have left caches, by the
+   longest time they can stay there and not by what is left of it at our resolver. A check that
+   ends after the binding moved stores nothing. After a
    restore every domain is held until staff reset its keys. A new key signs only after it was just
    seen behind all three CNAMEs and its wait is over; the old one's record stays seven days and an
    hour. Reports to KyIdentity hold public keys only. Erasure finishes only when the records are
-   gone. `TestHostedDKIM`, `TestTXT`, the `TestDomainKeeper*` tests,
-   `TestForgetRestoredHoldsDomainKeys`, `TestDomainKeysNeedTheirKeyInTheCapsule` and
+   gone; without a DNS publisher, only when public DNS shows none. `TestHostedDKIM`, `TestTXT`, the `TestDomainKeeper*` tests,
+   `TestForgetRestoredHoldsDomainKeys`, `TestPurgeRestoredWithoutPublisher`,
+   `TestDomainKeysNeedTheirKeyInTheCapsule`,
    `TestPurgeMailDomainKeys`, the `TestDomainRotation*` tests, `TestDomainKeysReset`,
    `TestDomainReport` and `TestCustomerDomainRoutes` test this. Nothing signs with these keys yet.
 4. **KyPost → its volumes.** Secrets are encrypted with AES-256-GCM under master keys that live

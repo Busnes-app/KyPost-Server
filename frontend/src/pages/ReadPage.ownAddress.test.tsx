@@ -185,6 +185,19 @@ describe("the address a message was delivered to", () => {
     expect(body).toContain("<strong>To:</strong> bob@example.com, list@example.net</p>");
   });
 
+  // The user's own mail to their masked address: the answer must not say who that is.
+  it.each(["Reply", "Reply All", "Forward"])("never quotes another own address in an answer from it: %s", async (name) => {
+    message.sender = "Bob <bob@example.com>";
+    message.sentTo = "list@example.net";
+    const { user, onOpenDraft } = await open();
+    await user.click(await screen.findByRole("button", { name, hidden: true }));
+    await waitFor(() => expect(onOpenDraft).toHaveBeenCalledTimes(1));
+    const { from, body } = onOpenDraft.mock.calls[0][0];
+    expect(from).toBe(quiet);
+    expect(body).toContain("hello");
+    expect(body.toLowerCase()).not.toContain("bob");
+  });
+
   // Without a receipt only the Sent folder proves an own sender: anybody can write one.
   it.each([["/?mailbox=Sent", quiet], ["/", null]] as const)("takes an own sender only in Sent: %s", async (path, own) => {
     deliveredTo = async () => undefined;

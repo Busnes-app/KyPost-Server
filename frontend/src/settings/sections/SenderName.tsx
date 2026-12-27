@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { toErrorMessage } from "../../api/client";
 import { getSenderName, MAX_SENDER_NAME, putSenderName, type SenderName as SenderNameView } from "../../api/senderName";
-import { ACCOUNT_NAME } from "../../brand";
+import { ACCOUNT_NAME, MASKED } from "../../brand";
 import { useAuth } from "../../auth";
 
 type Choice = "identity" | "custom" | "none";
@@ -67,7 +67,7 @@ export function SenderName() {
     <div className="config-card sender-name-settings">
       <h3>Sender name</h3>
       <p className="config-muted">
-        The name people see beside {view.address ? <strong>{view.address}</strong> : "your own address"} when you write to them. Masked,
+        The name people see beside {view.address ? <strong>{view.address}</strong> : "your own address"} when you write to them. {MASKED.kind},
         plus and shared addresses never show it. Encrypted mail carries it only inside the encryption.
       </p>
       {view.nameRefused ? <p className="notice notice-warning" role="note">“{view.name}” can't be used as a sender name, so your mail shows only your address. Choose another one.</p> : null}

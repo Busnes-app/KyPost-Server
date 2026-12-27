@@ -48,7 +48,7 @@ func ParseEnvelope(raw []byte) (EncryptedPayload, bool) {
 // not persisted.
 func LoadOrCreateKey(path string) ([]byte, error) {
 	if b, err := os.ReadFile(path); err == nil {
-		return decodeKey(b)
+		return DecodeKey(b)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
@@ -131,10 +131,11 @@ func LoadKey(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return decodeKey(b)
+	return DecodeKey(b)
 }
 
-func decodeKey(raw []byte) ([]byte, error) {
+// DecodeKey reads the content of a master key file.
+func DecodeKey(raw []byte) ([]byte, error) {
 	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
 	if err != nil {
 		return nil, err

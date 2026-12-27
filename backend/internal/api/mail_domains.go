@@ -90,9 +90,9 @@ func (s *Server) keepDomains(ctx context.Context, requests bool) error {
 // domainKeeper also serves the purge, which has to work where customers' domains are off.
 func (s *Server) domainKeeper() tenancy.DomainKeeper {
 	dir, _ := s.ssoStore.Load().SuiteDirectory()
-	suffix, resolver, _ := config.CustomDomainDNS() // startup refused a bad value
+	suffix, resolver, err := config.CustomDomainDNS() // startup refused a bad value where they are on
 	k := tenancy.DomainKeeper{DB: s.tenancy, Dir: dir, Wrap: s.domainKey, Suffix: suffix,
-		DNS: dnscheck.Resolver{Addr: resolver}, Publisher: s.dkimPublisher, Now: time.Now}
+		DNS: dnscheck.Resolver{Addr: resolver}, Publisher: s.dkimPublisher, Now: time.Now, Settings: err}
 	if sso.RequireNativeRestoreReleased(s.stateDir) != nil {
 		k.Publisher = nil
 	}
