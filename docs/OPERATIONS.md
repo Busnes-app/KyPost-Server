@@ -79,7 +79,8 @@ every tenant's rows, but only in the tables that
 [system_areas.txt](../backend/internal/dbbackend/sharedv2/system_areas.txt)
 lists; mail, mailbox state and the capability keys are not among them. The list
 gets shorter with each release, and the role goes when it is empty. Give each
-role its own password; provisioning sets none. PostgreSQL does not write the
+role its own password; provisioning sets them only for a [first set-up](#the-first-set-up-of-a-cell).
+PostgreSQL does not write the
 parameters of their statements to its log, also when it logs slow ones.
 Don't widen these roles: a server refuses to start, and names the role, when one is a
 superuser, bypasses row security or is a member of another role.
@@ -108,6 +109,70 @@ A rerun also refuses, and names what it found, when:
 `KYPOST_DATABASE_URL`, fails unless that role is contained (no superuser, no
 `BYPASSRLS`, no `CREATE`, no access to the key table) and a forged capability is
 refused.
+
+#### The first set-up of a cell
+
+`kypost-server shared-v2 provision --first-setup <database> …` makes a new cell's database ready in
+one run. Create the empty database first, stop every KyPost process, also those that use
+another database of the cluster, and run it with the daemon's environment. Besides what
+provisioning does, it:
+
+- refuses unless the superuser URL leads to the database you named and to the same PostgreSQL
+  cluster as `KYPOST_DATABASE_URL`. That URL must sign in, whichever of the cluster's databases
+  it names. So create the role `kypost` with its password before, also on a new cluster;
+- waits up to 90 seconds until no session of a KyPost role is left in the cluster and nobody
+  else is in this database (its own connections aside), and refuses with their roles, databases and ages otherwise.
+  PgBouncer closes the idle ones it kept after its `server_idle_timeout`, 60 seconds on a
+  hosted cell;
+- refuses PostgreSQL's own `postgres` database, another encoding or locale, somebody else's
+  schemas, tables or functions, a database of the per-store layout, and one in which a server has already stored something;
+- gives `kypost_system` and `kypost_purge` the passwords in `KYPOST_SYSTEM_DATABASE_URL` and
+  `KYPOST_PURGE_DATABASE_URL` (or their `_FILE`); `kypost` keeps its own. PostgreSQL gets
+  salted verifiers, never a password, and does not log those statements. Then it signs in as
+  each role.
+
+All of it but the last check is one transaction. If it stops, nothing has changed; run it
+again. It may also run again after it finished, until a server has started on the database.
+For later releases and for new keys use `provision` without the switch.
+
+Provisioning, with or without the switch, sets timeouts on the roles, and those hold in
+**every database of the PostgreSQL cluster**. They are too short for servers of the per-store
+layout, which use the role `kypost` too. An installation of that layout may stay beside the new
+database, but stopped: the command sees only what is connected, and nothing keeps a server from
+starting afterwards. The command prints the settings before and after. To go back to servers of
+that layout, stop every KyPost process and run
+
+```
+kypost-server shared-v2 role-settings --database-url-file <file> per-store
+```
+
+with the superuser URL. It gives those settings the values of the per-store layout; any other
+value you had set yourself is in the first command's output, for you to set again. It refuses while a KyPost role is
+connected. `shared` in place of `per-store` sets them again.
+
+#### Load run of the connection pools
+
+`TestPoolLoad` (`backend/internal/app/pool_load_test.go`) compares the two layouts' connection
+pools under load. It starts two web servers and a daemon, each a process of its own, with
+invented people, and a bucket, a KyIdentity and a DNS server of its own on loopback. Build it with
+`GOOS=linux go test -c -o app.test ./internal/app` in `backend` and run it on the
+machine you want to measure. It creates and drops databases, creates KyPost's roles and changes
+their settings: give it a **throwaway** PostgreSQL 18 cluster behind a throwaway PgBouncer, never one
+that holds anything. Both listen on loopback only and trust their clients (`trust`), because the
+driver uses no passwords.
+
+```
+POOL_LOAD=shared POOL_LOAD_TENANT=8 POOL_LOAD_SYSTEM=8 POOL_LOAD_OUT=<directory> \
+POOL_LOAD_STAGES=<reads:sends:accepts:seconds,…> \
+KYPOST_TEST_DATABASE_URL=<superuser URL, direct> POOL_LOAD_BOUNCER=<host:port of PgBouncer> \
+./app.test -test.run '^TestPoolLoad$' -test.v -test.timeout 60m
+```
+
+`POOL_LOAD=base` runs the per-store layout with one pool of `POOL_LOAD_TENANT` connections.
+`POOL_LOAD_STAGES` lists the stages: reads, sends and incoming mails per second, and how many
+seconds the stage lasts (`40:1:4:45,80:2:8:120`). The
+result is `report.txt` in the directory: response times and errors per stage, and what waited in
+PgBouncer and PostgreSQL. Stop the run if anything else on the machine suffers.
 
 #### Erasing mail
 
@@ -317,10 +382,16 @@ What does not trip it:
   running process logs it and goes on, unless PostgreSQL was started again too;
 - an existing cell without a mark: it starts and creates one;
 - a new database beside an old bucket. New means that KyPost's catalog lists no store
-  at all; a database with any store and no mark is refused once the bucket has one, also
-  one that was restored right after a first start had found it empty;
+  at all; a database with any other store and no mark is refused once the bucket has one,
+  also one that was restored right after a first start had found it empty;
 - any change of `KY_CELLS`, also one made together with a restore: the mark belongs to
   the database, not to a cell.
+
+A database of the shared-table layout starts for the first time only with a prefix that has
+no mark yet. As provisioning leaves it, it looks the same as a backup from before the first
+start, and with a mark in the bucket KyPost takes it for one. Such a copy holds no data, and
+`fence-restored-database` cannot help it: restore a later backup, or, if the database really is
+new, give it its own prefix.
 
 An existing database that has no mark yet is refused if the bucket already has a mark
 under the same prefix, since it could be a backup from before the first mark. So give
@@ -342,7 +413,9 @@ A new database whose very first start is interrupted within its first moments is
 refused as well: it has one store and no mark. `fence-restored-database` cannot help,
 since there is nothing to fence, and says so. If
 `SELECT path FROM kypost_catalog.stores` lists only `state/state.db`, nothing was
-ever stored in it: drop the database, create it again, empty, and start KyPost.
+ever stored in it: drop the database, create it again, empty, and start KyPost. In the
+shared-table layout the same holds if `SELECT key FROM kypost_state.meta` lists only
+`mail_source` and `storage_layout`: drop it, create it and provision it again.
 
 A failover that lost committed changes is refused too, as the small restore it is.
 Treat it as one: stop every KyPost process and run the command.
