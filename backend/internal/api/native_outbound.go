@@ -334,6 +334,15 @@ func (s *Server) nativeFrom(a sso.NativeAssignment, requested string) (string, b
 	if err != nil || x.Mailbox != a.Owner.Mailbox || x.State != "active" {
 		return requested, false, err
 	}
+	// An address on an organisation's own domain, postmaster@ and abuse@ there too, only
+	// receives: nothing signs its mail yet.
+	base := requested
+	if tagged {
+		base = sso.PlusBase(requested)
+	}
+	if x.Key() != base {
+		return requested, false, nil
+	}
 	settings, err := config.LoadUserSettings(s.userSettingsPath(a.UserID()))
 	if err != nil {
 		return requested, false, err

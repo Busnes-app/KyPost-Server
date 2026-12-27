@@ -46,7 +46,7 @@ func customDomainsAt(t *testing.T, r *receivingRuntime, now *time.Time, feed fun
 		if err != nil {
 			return err
 		}
-		return tenancy.ApplyMailDomains(ctx, r.tenancy, []string{"test-1"}, listed, at)
+		return tenancy.ApplyMailDomains(ctx, r.tenancy, sso.HoldDomains(r.configDir), []string{"test-1"}, listed, at)
 	}}
 	return &refreshes
 }
@@ -64,12 +64,13 @@ func TestHostedBindCustomDomainStates(t *testing.T) {
 		domainBinding(5, "removed.example", tenancy.DomainRemoved, now),
 		domainBinding(6, "pending.example", tenancy.DomainPending, now),
 		domainBinding(8, "xn--mller-kva.example", tenancy.DomainPending, now),
+		domainBinding(9, "ab--cd.example", tenancy.DomainPending, now),
 		// The platform's own domain stays its own, whatever the feed says.
 		domainBinding(7, "example.test", tenancy.DomainRemoved, now),
 	}
 	down := errors.New("away")
 	refreshes := customDomainsAt(t, r, &now, func() ([]tenancy.MailDomain, error) { return listed, down })
-	if err := tenancy.ApplyMailDomains(t.Context(), r.tenancy, []string{"test-1"}, listed, now); err != nil {
+	if err := tenancy.ApplyMailDomains(t.Context(), r.tenancy, sso.HoldDomains(r.configDir), []string{"test-1"}, listed, now); err != nil {
 		t.Fatal(err)
 	}
 	answers := func(when string, want map[string]int) {
@@ -81,7 +82,7 @@ func TestHostedBindCustomDomainStates(t *testing.T) {
 		}
 	}
 	answers("current", map[string]int{"verified.example": 3, "lapsed.example": 3, "lapsed-long.example": 18, "releasing.example": 18,
-		"removed.example": 18, "pending.example": 19, "müller.example": 19, "xn--mller-kva.example": 19, "unknown.example": 18, "example.test": 0})
+		"removed.example": 18, "pending.example": 19, "müller.example": 19, "xn--mller-kva.example": 19, "ab--cd.example": 19, "unknown.example": 18, "example.test": 0})
 	if real := domainRefusalAge + tenancy.MailDomainClockSkew; real > 10*time.Second {
 		t.Errorf("a final refusal may come from a copy %v old", real)
 	}

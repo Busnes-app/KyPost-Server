@@ -5,10 +5,13 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"golang.org/x/net/idna"
@@ -67,8 +70,27 @@ func openCustomDomains(configDir string, db *sql.DB) (*customDomains, error) {
 		if !ok {
 			return errors.New("no suite directory")
 		}
-		return tenancy.PollMailDomains(ctx, db, dir, cells, now)
+		return tenancy.PollMailDomains(ctx, db, sso.HoldDomains(configDir), dir, cells, now)
 	}}, nil
+}
+
+// asciiDomain is address with its domain in ASCII. Maddy hands over an xn-- domain in
+// Unicode; the feed, the copy and the ledger hold the ASCII form. A name in ASCII is only looked
+// up as it is: idna refuses some that exist, such as ab--cd.example.
+func (r *receivingRuntime) asciiDomain(address string) (string, error) {
+	at := strings.LastIndexByte(address, '@')
+	if r.customDomains == nil || at < 0 {
+		return address, nil
+	}
+	domain := strings.ToLower(address[at+1:])
+	if !strings.ContainsFunc(domain, func(c rune) bool { return c > unicode.MaxASCII }) {
+		return address[:at+1] + domain, nil
+	}
+	domain, err := idna.Lookup.ToASCII(domain)
+	if err != nil {
+		return "", errDomainRefused
+	}
+	return address[:at+1] + domain, nil
 }
 
 // customDomainReceives refuses a domain that is not the platform's and may not receive now.
@@ -76,11 +98,6 @@ func openCustomDomains(configDir string, db *sql.DB) (*customDomains, error) {
 func (r *receivingRuntime) customDomainReceives(ctx context.Context, domain string) error {
 	if r.customDomains == nil {
 		return nil
-	}
-	// Maddy hands over an xn-- domain in Unicode; the feed and the copy hold the ASCII form.
-	domain, err := idna.Lookup.ToASCII(domain)
-	if err != nil {
-		return errDomainRefused
 	}
 	set, err := r.domains.ReadSet()
 	if err != nil {
@@ -90,6 +107,24 @@ func (r *receivingRuntime) customDomainReceives(ctx context.Context, domain stri
 		return nil
 	}
 	return r.customDomains.receives(ctx, domain)
+}
+
+// keyDomain is the domain of mail bound to a key: a holder's key only names its scope.
+func (c *customDomains) keyDomain(ctx context.Context, key string) (string, error) {
+	scope := sso.HolderScope(key)
+	if scope == "" {
+		return sso.AddressDomain(sso.VisibleAddress(key)), nil
+	}
+	live, dormant, err := tenancy.LiveMailDomains(ctx, c.db, "")
+	if err != nil {
+		return "", err
+	}
+	for _, d := range append(live, dormant...) {
+		if d.Scope == scope {
+			return d.Domain, nil
+		}
+	}
+	return "", ingress.ErrRoute
 }
 
 func (c *customDomains) receives(ctx context.Context, domain string) error {

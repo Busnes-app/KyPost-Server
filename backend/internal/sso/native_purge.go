@@ -99,7 +99,7 @@ func ownerMailboxes(t *sqliteTx, owners []PurgeOwner) ([]string, error) {
 // PurgeNative scrubs the owners from the ledger under the named trigger exception (K open
 // question 9). Inside one write transaction it first calls live, which must return nil (a
 // live org_purges row), then tomb with every address the owners' mailboxes hold now, a
-// released one included, which must record their tombstones. Then:
+// released one included. tomb must record their tombstones. Then:
 //   - those addresses, their history and pending routes are deleted;
 //   - an address that has passed to another mailbox stays that mailbox's, unchanged: only
 //     the owners' own history rows for it are deleted;
@@ -133,6 +133,10 @@ func (s *LifecycleStore) PurgeNative(ctx context.Context, owners []PurgeOwner, l
 				}
 			}
 		}
+		// Also for an address on the organisation's own domain: the shared layout asks for the
+		// tombstone, SetNativeAddress does not, so a colleague can have the address next.
+		// One that has passed to a colleague gets none: it is theirs. Ended deliveries name
+		// no address on such a domain (ingress.archive).
 		if err := tomb(addresses); err != nil {
 			return err
 		}

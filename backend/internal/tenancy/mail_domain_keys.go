@@ -642,9 +642,10 @@ func judgeRecord(a dnscheck.Answer, private mailmsg.DKIMKey) string {
 // answer has let it go, counted from the first time it was seen right. A definitive failure
 // starts that again; a temporary one changes only what is shown. Nothing is stored once the
 // binding moved, its organisation is not served or its label is held, or once another replica
-// stored a newer check, whose failure this one would undo.
+// stored a newer check, whose failure this one would undo. Which of two checks in one second
+// is the newer one is not known: the later writer adds its own to what the other one stored.
 func (k DomainKeeper) save(ctx context.Context, l domainLabel, key domainKey, delegation, record string, a dnscheck.Answer) error {
-	now, seen := k.Now().Unix(), key.seen
+	now, was := k.Now().Unix(), key
 	seconds := int64(min(a.TTL, longestCache) / time.Second)
 	switch {
 	case a.Result == dnscheck.Temporary:
@@ -683,10 +684,22 @@ func (k DomainKeeper) save(ctx context.Context, l domainLabel, key domainKey, de
 	}
 	res, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_keys SET delegation = ?, key_check = ?, checked_at = ?, ok_at = ?, seen_at = ?, cache_seconds = ?, ready_at = ?,
  published_at = CASE published_at WHEN 0 THEN ? ELSE published_at END
- WHERE binding_id = ? AND selector = ? AND generation = ? AND state = ? AND sealed = ? AND checked_at = ? AND seen_at = ?
+ WHERE binding_id = ? AND selector = ? AND generation = ? AND state = ? AND sealed = ? AND checked_at = ? AND seen_at = ? AND cache_seconds = ?
  AND EXISTS(SELECT 1 FROM mail_domain_labels WHERE binding_id = ? AND held = '') AND `+seenBinding,
-		delegation, record, now, key.okAt, key.seen, key.cache, key.ready, back, l.ID, key.selector, key.generation, key.state, key.sealed, key.checked, seen, l.ID, l.ID, l.Revision, l.cell)
-	return oneRow(res, err)
+		delegation, record, now, key.okAt, key.seen, key.cache, key.ready, back, l.ID, key.selector, key.generation, key.state, key.sealed, was.checked, was.seen, was.cache, l.ID, l.ID, l.Revision, l.cell)
+	if err = oneRow(res, err); !errors.Is(err, errBindingMoved) {
+		return err
+	}
+	last := was
+	if scan := k.DB.QueryRowContext(ctx, `SELECT published_at, checked_at, ok_at, seen_at, cache_seconds, ready_at FROM mail_domain_keys
+ WHERE binding_id = ? AND selector = ? AND generation = ? AND state = ? AND sealed = ?`, l.ID, was.selector, was.generation, was.state, was.sealed).
+		Scan(&last.published, &last.checked, &last.okAt, &last.seen, &last.cache, &last.ready); scan != nil && !errors.Is(scan, sql.ErrNoRows) {
+		return scan
+	}
+	if last.checked != now || last.checked == was.checked && last.seen == was.seen && last.cache == was.cache {
+		return err
+	}
+	return k.save(ctx, l, last, delegation, record, a)
 }
 
 // clear removes a binding's records from DNS and returns nil only when none is left and no

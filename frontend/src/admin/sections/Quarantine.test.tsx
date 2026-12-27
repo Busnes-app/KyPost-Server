@@ -66,6 +66,8 @@ it("validates untrusted quarantine pages and change answers", () => {
     one({ ...first, gateway: "" }), one({ ...first, id: "a\r\nb" }), one({ ...first, id: "x".repeat(257) }), one({ ...first, sender: 7 }),
     one({ ...first, sender: "a\0@b" }), one({ ...first, sender: `${"a".repeat(320)}@b` }), one({ ...first, recipients: {} }),
     one({ ...first, recipients: [{ ...r0, address: "" }] }), one({ ...first, recipients: [{ ...r0, mailbox: "" }] }),
+    one({ ...first, recipients: [{ ...r0, customDomain: true }] }), one({ ...first, recipients: [{ ...r0, address: "", customDomain: "yes" }] }),
+    one({ ...first, recipients: [{ ...r0, address: "", customDomain: false }] }),
     one({ ...first, recipients: [{ ...r0, user: null }] }), one({ ...first, recipients: [{ ...r0, generation: -1 }] })]) {
     expect(() => readQuarantine(value, 0)).toThrow();
   }
@@ -107,6 +109,12 @@ it("renders a planted sender as inert text with bidi and control characters visi
   expect(document.querySelector("img")).toBeNull();
   expect(screen.getByText(/a\[U\+2066\]b@example\.com/)).toBeDefined();
   expect(document.body.textContent).not.toMatch(/[\u202E\u2066\u200B\u0007]/);
+});
+
+it("says that an address on a customer's own domain is not shown", async () => {
+  pages[base] = { deliveries: [{ ...first, recipients: [{ ...first.recipients[0]!, address: "", customDomain: true }] }] };
+  render(view());
+  expect(await screen.findByText("an address on a customer's own domain → mailbox alice-id / alice")).toBeDefined();
 });
 
 it("says so when there is no quarantined mail", async () => {

@@ -394,6 +394,11 @@ func (r *receivingRuntime) writeMailboxWithBatch(ctx context.Context, holder str
 			if x.Mailbox != b.Mailbox || x.State != "active" || x.Generation != b.Generation {
 				return errBindingRetired
 			}
+			if stands, err := r.life.CustomKeyStands(ctx, b.Address, b.Issuer, b.Subject); err != nil {
+				return err
+			} else if !stands {
+				return errBindingRetired
+			}
 		}
 		if admitted.Source != source {
 			return sso.ErrNativeProvisioning

@@ -606,8 +606,59 @@ func TestDomainKeeperOlderCheck(t *testing.T) {
 	f.zone.public[name] = dnscheck.Answer{Result: dnscheck.Absent}
 	f.pass()
 	delete(f.zone.public, name)
+	f.now = f.now.Add(-time.Second)
 	if err := f.k.observe(t.Context(), l, keys[0], private); !errors.Is(err, errBindingMoved) || f.num("k.ready_at")+f.num("k.ok_at") != 0 {
 		t.Error("the older check counted", err, f.slot("k1"))
+	}
+	f.now = f.now.Add(time.Second)
+	// Two checks in one second: a longer cache time stored by the other one stays.
+	if keys, err = f.k.keys(t.Context(), l); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE mail_domain_keys SET cache_seconds = cache_seconds + 1 WHERE selector = 'k1'`)
+	longer := f.num("k.cache_seconds")
+	if err := f.k.observe(t.Context(), l, keys[0], private); err != nil || f.num("k.cache_seconds") < longer {
+		t.Error("the shorter cache time counted", err, f.slot("k1"))
+	}
+}
+
+// Two replicas that began from the same row and look in the same second both count, whoever
+// writes first: a failure is never lost, and the wait starts from the present answer.
+func TestDomainKeeperSameSecond(t *testing.T) {
+	name := "k1._domainkey.acme.example"
+	absent := dnscheck.Answer{Result: dnscheck.Absent, TTL: 40 * time.Hour}
+	for what, wrongFirst := range map[string]bool{"wrong first": true, "right first": false} {
+		t.Run(what, func(t *testing.T) {
+			f := newKeeper(t)
+			f.signs()
+			l := f.due()
+			keys, err := f.k.keys(t.Context(), l)
+			if err != nil {
+				t.Fatal(err)
+			}
+			private, err := mailmsg.OpenHostedDKIM(keys[0].sealed, f.k.owner(l, "k1", keys[0].generation, keys[0].state), f.k.Wrap)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, wrong := range []bool{wrongFirst, !wrongFirst} {
+				if wrong {
+					f.zone.public[name] = absent
+				} else {
+					delete(f.zone.public, name)
+				}
+				if err := f.k.observe(t.Context(), l, keys[0], private); err != nil {
+					t.Fatal("wrong", wrong, err)
+				}
+			}
+			now := f.k.Now().Unix()
+			if wrongFirst {
+				if f.num("k.ok_at") != now || f.num("k.seen_at") != now || f.num("k.ready_at") < now+int64(40*time.Hour/time.Second) {
+					t.Error("the wait did not start again", f.slot("k1"))
+				}
+			} else if f.num("k.ok_at")+f.num("k.seen_at")+f.num("k.ready_at") != 0 {
+				t.Error("the failure was lost", f.slot("k1"))
+			}
+		})
 	}
 }
 

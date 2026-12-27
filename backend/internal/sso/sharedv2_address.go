@@ -18,6 +18,8 @@ import (
 // PlusBase. Unknown, inactive and unbound addresses all return ok false; the
 // rest of the ledger row is read under the resolved org's capability. No
 // runtime path calls it until its area moves.
+// ponytail: address must be a ledger key by then; one on an organisation's own domain needs
+// its scope first (customAddress).
 func NativeAddressOwnerShared(ctx context.Context, address string) (org, mailbox string, ok bool, err error) {
 	address = strings.ToLower(strings.TrimSpace(address))
 	err = dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {

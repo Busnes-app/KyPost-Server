@@ -247,6 +247,9 @@ func (s *LifecycleStore) ValidateNativeSnapshot(stateRoot string, accounts []use
 	// Every ledger address, alias or reserved included, is canonical and on a
 	// domain in the set, retired or not.
 	for address := range f.stored.Addresses {
+		if validCustomKey(address) {
+			continue // on an organisation's own domain, which this set never holds
+		}
 		if canonical, err := nativeAddress(address, AddressDomain(address)); err != nil || canonical != address || !domains.Known(AddressDomain(address)) {
 			return true, ErrNativeProvisioning
 		}

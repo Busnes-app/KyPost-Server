@@ -22,6 +22,9 @@ import (
 type ListedOrg struct {
 	suitedir.Org
 	ExternalSend
+	// AccountHolder is the subject of the organisation's account holder, who gets the mail for
+	// postmaster@ and abuse@ on its own domains and assigns addresses there.
+	AccountHolder string `json:"account_holder"`
 }
 
 // ListOrgs preserves suitedir.Orgs' bounded pagination and safe revision replay.

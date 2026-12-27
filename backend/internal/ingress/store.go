@@ -155,13 +155,38 @@ const ArchivedColumns = "gateway TEXT,id TEXT,sender TEXT,digest TEXT,recipients
 
 // archive moves deliveries matching where into tombstones inside the caller's
 // writer transaction; bindings cascade with the delivery row. insert is
-// "INSERT" (a duplicate is a bug) or "INSERT OR IGNORE" (legacy).
+// "INSERT" (a duplicate is a bug) or "INSERT OR IGNORE" (legacy). A key of an address on an
+// organisation's own domain (".invalid", which no address from outside has) goes in as its
+// replay token, as a blocked recipient does: the organisation can give the address to a
+// colleague, so an erasure could not tell whose delivery the tombstone is.
 func archive(ctx context.Context, tx *sql.Tx, pg bool, insert, disposition, where string, args ...any) error {
-	const rcpts = `(SELECT address FROM bindings b WHERE b.gateway=d.gateway AND b.id=d.id
+	const rcpts = `(SELECT address FROM bindings b WHERE b.gateway=d.gateway AND b.id=d.id AND b.address NOT LIKE '%.invalid'
 		UNION ALL SELECT recipient FROM mail_block_rcpts b WHERE b.gateway=d.gateway AND b.id=d.id) AS rcpts`
 	recipients := pick(pg, "(SELECT group_concat(address,char(10)) FROM "+rcpts+")",
 		"(SELECT string_agg(address,chr(10) ORDER BY address) FROM "+rcpts+")")
-	_, err := tx.ExecContext(ctx, insert+` INTO archived(gateway,id,sender,digest,recipients,archived_at,disposition) SELECT gateway,id,sender,digest,`+recipients+`,unixepoch(),? FROM deliveries d WHERE `+where, append([]any{disposition}, args...)...)
+	rows, err := tx.QueryContext(ctx, `SELECT b.gateway,b.id,b.address,(SELECT digest FROM deliveries d WHERE d.gateway=b.gateway AND d.id=b.id)
+		FROM bindings b WHERE b.address LIKE '%.invalid' AND (b.gateway,b.id) IN (SELECT gateway,id FROM deliveries WHERE `+where+`)`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var own [][3]string // gateway, id, token
+	for rows.Next() {
+		var gateway, id, address, digest string
+		if err := rows.Scan(&gateway, &id, &address, &digest); err != nil {
+			return err
+		}
+		own = append(own, [3]string{gateway, id, blockReplayToken(digest, address)})
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for _, o := range own {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO mail_block_rcpts(gateway,id,recipient) VALUES(?,?,?) ON CONFLICT DO NOTHING`, o[0], o[1], o[2]); err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecContext(ctx, insert+` INTO archived(gateway,id,sender,digest,recipients,archived_at,disposition) SELECT gateway,id,sender,digest,`+recipients+`,unixepoch(),? FROM deliveries d WHERE `+where, append([]any{disposition}, args...)...)
 	if err == nil {
 		_, err = tx.ExecContext(ctx, "DELETE FROM deliveries WHERE "+where, args...)
 	}

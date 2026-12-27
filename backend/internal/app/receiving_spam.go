@@ -16,6 +16,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/cfreceiving"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 )
 
 const receivingRspamdURL = "http://127.0.0.1:11333/checkv2"
@@ -88,7 +89,7 @@ func scanReceivingSpam(ctx context.Context, raw []byte, delivery ingress.Deliver
 	req.Header.Set("Queue-ID", delivery.ID)
 	req.Header.Set("Pass", "all")
 	for _, binding := range delivery.Bindings {
-		req.Header.Add("Rcpt", binding.Address)
+		req.Header.Add("Rcpt", sso.VisibleAddress(binding.Address))
 	}
 	transport := &http.Transport{Proxy: nil, DisableKeepAlives: true}
 	defer transport.CloseIdleConnections()

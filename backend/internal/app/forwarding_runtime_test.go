@@ -158,7 +158,7 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := r.commitAccept(ctx, d, sender, raw, proofs, tc.scan, r.receiptProvenance(ctx, raw, ingress.Authentication{}, "")); err != nil {
+			if err := r.commitAccept(ctx, d, sender, "", raw, proofs, tc.scan, r.receiptProvenance(ctx, raw, ingress.Authentication{}, "")); err != nil {
 				t.Fatal(err)
 			}
 			jobs, err := r.holding.ReadyForwardAttempts(ctx)

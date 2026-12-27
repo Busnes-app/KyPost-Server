@@ -3,6 +3,7 @@ package tenancy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -35,7 +36,7 @@ func binding(n int, org, domain, state string, rev int64) MailDomain {
 
 func applyDomains(t *testing.T, g *Gate, at time.Time, listed ...MailDomain) {
 	t.Helper()
-	if err := ApplyMailDomains(context.Background(), g.DB, []string{oneCell}, listed, at); err != nil {
+	if err := ApplyMailDomains(context.Background(), g.DB, noFence, []string{oneCell}, listed, at); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -265,15 +266,212 @@ func TestForeignOrgIsRecordedAsAWhole(t *testing.T) {
 	wantDomains(t, g, "after the next poll")
 }
 
-func TestForgetRestoredEmptiesMailDomains(t *testing.T) {
-	g := openCache(t)
-	applyDomains(t, g, time.Now(), binding(1, orgOne, "acme.example", DomainVerified, 1))
+// A restored copy grants nothing until KyIdentity lists the binding again, whatever its
+// revision, and keeps only what the feed does not hold.
+func TestForgetRestoredDoubtsMailDomains(t *testing.T) {
+	g, now := openCache(t), time.Now()
+	old := binding(1, orgOne, "acme.example", DomainVerified, 5)
+	applyDomains(t, g, now, old)
+	again := binding(2, orgOne, "acme.example", DomainVerified, 7)
+	gone := old
+	gone.State, gone.ProofName, gone.Proof, gone.Revision = DomainRemoved, "", "", 6
+	applyDomains(t, g, now, gone, again)
+	wantScope(t, g, "before the restore", "acme.example", bindID(1))
 	if err := ForgetRestored(context.Background(), g.DB); err != nil {
 		t.Fatal(err)
 	}
+	wantDomains(t, g, "restored", "1 pending 0", "2 pending 0")
+	wantScope(t, g, "restored", "acme.example", "")
+	if d, polled, err := LookupMailDomain(context.Background(), g.DB, "acme.example"); err != nil || d.State != DomainPending || !polled.Equal(time.Unix(0, 0)) && !polled.IsZero() {
+		t.Errorf("restored: %+v at %v, %v", d, polled, err)
+	}
 	var n int
-	if err := g.DB.QueryRow(`SELECT (SELECT count(*) FROM mail_domains) + (SELECT count(*) FROM mail_domain_poll)`).Scan(&n); err != nil || n != 0 {
+	if err := g.DB.QueryRow(`SELECT (SELECT count(*) FROM mail_domains WHERE proof <> '' OR proof_name <> '') + (SELECT count(*) FROM mail_domain_poll)`).Scan(&n); err != nil || n != 0 {
 		t.Errorf("%d rows left, %v", n, err)
+	}
+	applyDomains(t, g, now, gone, again)
+	wantDomains(t, g, "listed again", "1 removed 6", "2 verified 7")
+	wantScope(t, g, "listed again", "acme.example", bindID(1))
+}
+
+// wantScope compares the scope a live domain's addresses are found by, "" for a domain that
+// has none.
+func wantScope(t *testing.T, g *Gate, what, domain, want string) {
+	t.Helper()
+	live, _, err := LiveMailDomains(context.Background(), g.DB, domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := ""
+	for _, d := range live {
+		got = d.Scope
+	}
+	if got != want || len(live) > 1 {
+		t.Errorf("%s: %s has the scope %q (%d rows), want %q", what, domain, got, len(live), want)
+	}
+}
+
+// An organisation that comes back to its domain in time gets its addresses back; a later one,
+// or one after somebody else had the domain, starts afresh.
+func TestMailDomainScope(t *testing.T) {
+	const domain, elsewhere = "acme.example", "us"
+	start := time.Unix(1800000000, 0)
+	removed := func(n int, org string, rev int64) MailDomain { return binding(n, org, domain, DomainRemoved, rev) }
+	verified := func(n int, org string, rev int64) MailDomain { return binding(n, org, domain, DomainVerified, rev) }
+	far := func(d MailDomain) MailDomain { d.HomeRegion = elsewhere; return d }
+	for name, tc := range map[string]struct {
+		between []MailDomain  // listed with the removal
+		after   time.Duration // from the removal to the new binding
+		late    []MailDomain  // listed with the new binding
+		org     string
+		want    string
+	}{
+		"in time":                         {after: RelinkWithin, org: orgOne, want: bindID(1)},
+		"too late":                        {after: RelinkWithin + time.Second, org: orgOne, want: bindID(9)},
+		"another organisation":            {after: time.Hour, org: orgTwo, want: bindID(9)},
+		"another one in between":          {between: []MailDomain{removed(2, orgTwo, 3)}, after: time.Hour, org: orgOne, want: bindID(9)},
+		"another cell's one in between":   {late: []MailDomain{far(removed(2, orgTwo, 3))}, after: time.Hour, org: orgOne, want: bindID(9)},
+		"another one that proved nothing": {between: []MailDomain{binding(2, orgTwo, domain, DomainPending, 3)}, after: time.Hour, org: orgOne, want: bindID(1)},
+		"its own that proved nothing":     {between: []MailDomain{removed(2, orgOne, 3)}, after: time.Hour, org: orgOne, want: bindID(1)},
+		"another one before":              {between: []MailDomain{removed(2, orgTwo, 1)}, after: time.Hour, org: orgOne, want: bindID(1)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := openCache(t)
+			applyDomains(t, g, start.Add(-time.Hour), verified(1, orgOne, 1))
+			wantScope(t, g, "first", domain, bindID(1))
+			applyDomains(t, g, start, append(tc.between, removed(1, orgOne, 2))...)
+			wantScope(t, g, "removed", domain, "")
+			// Listed again and again: the time of the removal stays the first one.
+			applyDomains(t, g, start.Add(time.Minute), append(tc.between, removed(1, orgOne, 2))...)
+			back := append(slices.Clone(tc.between), removed(1, orgOne, 2))
+			applyDomains(t, g, start.Add(tc.after), append(append(back, tc.late...), verified(9, tc.org, 10))...)
+			wantScope(t, g, "back", domain, tc.want)
+			// It never changes again, and a lapsed domain keeps it.
+			applyDomains(t, g, start.Add(tc.after+RelinkWithin), binding(9, tc.org, domain, DomainLapsed, 11))
+			wantScope(t, g, "lapsed", domain, tc.want)
+			applyDomains(t, g, start.Add(tc.after+RelinkWithin), binding(9, tc.org, domain, DomainReleasing, 12))
+			wantScope(t, g, "releasing", domain, "")
+		})
+	}
+	t.Run("twice", func(t *testing.T) {
+		g := openCache(t)
+		applyDomains(t, g, start, verified(1, orgOne, 1))
+		applyDomains(t, g, start, removed(1, orgOne, 2), verified(2, orgOne, 3))
+		applyDomains(t, g, start, removed(1, orgOne, 2), removed(2, orgOne, 4), verified(3, orgOne, 5))
+		wantScope(t, g, "third binding", domain, bindID(1))
+	})
+	t.Run("added again before the old one ended", func(t *testing.T) {
+		g := openCache(t)
+		applyDomains(t, g, start, verified(1, orgOne, 1))
+		applyDomains(t, g, start, binding(1, orgOne, domain, DomainReleasing, 2), binding(2, orgOne, domain, DomainPending, 3))
+		applyDomains(t, g, start, removed(1, orgOne, 4), verified(2, orgOne, 5))
+		wantScope(t, g, "second binding", domain, bindID(1))
+	})
+}
+
+// A domain that does not work now is dormant for as long as its addresses may come back.
+func TestLiveAndDormantMailDomains(t *testing.T) {
+	g, now := openCache(t), time.Now()
+	const domain = "acme.example"
+	want := func(what string, live, dormant int) {
+		t.Helper()
+		for _, name := range []string{"", domain} {
+			l, d, err := LiveMailDomains(t.Context(), g.DB, name)
+			if err != nil || len(l) != live || len(d) != dormant || dormant == 1 && (d[0].Scope != bindID(1) || d[0].Org != orgOne) {
+				t.Errorf("%s: live %+v, dormant %+v, %v", what, l, d, err)
+			}
+		}
+	}
+	for i, tc := range []struct {
+		state         string
+		live, dormant int
+	}{
+		{DomainPending, 0, 0}, // never proven: no scope yet
+		{DomainVerified, 1, 0},
+		{DomainLapsed, 1, 0},
+		{DomainPending, 0, 1},
+		{DomainReleasing, 0, 1},
+		{DomainRemoved, 0, 1},
+	} {
+		applyDomains(t, g, now, binding(1, orgOne, domain, tc.state, int64(i+1)))
+		want(tc.state, tc.live, tc.dormant)
+	}
+	for dormant, past := range []time.Duration{time.Hour, -time.Hour} {
+		if _, err := g.DB.Exec(`UPDATE mail_domains SET removed_at = ? WHERE state = 'removed'`, now.Add(-RelinkWithin-past).Unix()); err != nil {
+			t.Fatal(err)
+		}
+		want("removed "+(RelinkWithin+past).String()+" ago", 0, dormant)
+	}
+}
+
+// The account holder counts only with the organisation's present revision.
+func TestAccountHolder(t *testing.T) {
+	g, now, ctx := openCache(t), time.Now(), context.Background()
+	holder := func(what, want string, known bool) {
+		t.Helper()
+		got, err := AccountHolder(ctx, g.DB, orgOne)
+		if err != nil || got != want {
+			t.Errorf("%s: %q %v, want %q", what, got, err, want)
+		}
+		live, _, err := LiveMailDomains(ctx, g.DB, "acme.example")
+		if err != nil || len(live) != 1 || live[0].Holder != want || live[0].HolderKnown != known || live[0].Org != orgOne {
+			t.Errorf("%s: the domain has %+v %v, want the holder %q, known %t", what, live, err, want, known)
+		}
+	}
+	set := func(sub string, rev int64) {
+		t.Helper()
+		if err := SetHolder(ctx, g.DB, noFence, orgOne, sub, rev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	applyDomains(t, g, now, binding(1, orgOne, "acme.example", DomainVerified, 1))
+	holder("unknown organisation", "", false)
+	if err := apply(t, g, "active", 5, true, `{}`, now); err != nil {
+		t.Fatal(err)
+	}
+	holder("not named", "", false)
+	set("sub-1", 5)
+	holder("named", "sub-1", true)
+	set("sub-2", 4)
+	holder("an older answer", "sub-1", true)
+	if err := apply(t, g, "active", 6, true, `{}`, now); err != nil {
+		t.Fatal(err)
+	}
+	holder("a newer revision without a holder yet", "", false)
+	set(strings.Repeat("x", 256), 6)
+	holder("an unusable one", "", true)
+	set("sub-2", 6)
+	holder("named again", "sub-2", true)
+	set("", 6)
+	holder("none any more", "", true)
+}
+
+// A database from before the scope and the account holder gets both, once.
+func TestMailDomainMigration(t *testing.T) {
+	if dbbackend.Postgres() {
+		t.Skip("TestFixedDDLUpgrades")
+	}
+	g := openCache(t)
+	if err := apply(t, g, "active", 5, true, `{}`, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if at, err := OrgCursor(context.Background(), g.DB); err != nil || at != 4 {
+		t.Fatalf("cursor %d before the upgrade, %v", at, err)
+	}
+	if _, err := g.DB.Exec(`ALTER TABLE mail_domains DROP COLUMN scope; ALTER TABLE mail_domains DROP COLUMN removed_at;
+		ALTER TABLE orgs DROP COLUMN holder; ALTER TABLE orgs DROP COLUMN holder_revision`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := migrateSQLiteMailDomains(g.DB); err != nil {
+			t.Fatal(err)
+		}
+	}
+	applyDomains(t, g, time.Now(), binding(1, orgOne, "acme.example", DomainVerified, 1))
+	wantScope(t, g, "migrated", "acme.example", bindID(1))
+	// Until the next full read has named every holder, the feed is read from its start.
+	if at, err := OrgCursor(context.Background(), g.DB); err != nil || at != 0 {
+		t.Errorf("cursor %d, %v", at, err)
 	}
 }
 
@@ -408,5 +606,66 @@ func TestLookupMailDomain(t *testing.T) {
 	var plan string
 	if err := g.DB.QueryRow(`EXPLAIN QUERY PLAN SELECT id FROM mail_domains WHERE domain = 'x.example'`).Scan(&id, &parent, &unused, &plan); err != nil || !strings.Contains(plan, "mail_domains_domain") {
 		t.Errorf("plan %q %v", plan, err)
+	}
+}
+
+// noFence lets everything pass.
+func noFence(ctx context.Context) (context.Context, func(), error) { return ctx, func() {}, nil }
+
+// A binding or a holder changes only under the fence, an unchanged one is written without it, and
+// what was decided before the fence is decided again under it.
+func TestDomainFence(t *testing.T) {
+	g, now, ctx := openCache(t), time.Now(), t.Context()
+	taken, held, during := 0, false, func() {}
+	hold := func(ctx context.Context) (context.Context, func(), error) {
+		taken++
+		held = true
+		during()
+		return ctx, func() { held = false }, nil
+	}
+	busy := errors.New("busy")
+	away := func(context.Context) (context.Context, func(), error) { return nil, nil, busy }
+	list := func(hold DomainFence, listed ...MailDomain) error {
+		return ApplyMailDomains(ctx, g.DB, hold, []string{oneCell}, listed, now)
+	}
+	want := func(what string, err error, n int) {
+		t.Helper()
+		if err != nil || taken != n || held {
+			t.Errorf("%s: %v, fence taken %d times, want %d, held %t", what, err, taken, n, held)
+		}
+	}
+	verified := binding(1, orgOne, "acme.example", DomainVerified, 1)
+	pending := binding(2, orgOne, "new.example", DomainPending, 2)
+	if err := list(away, verified); !errors.Is(err, busy) {
+		t.Error("written without the fence", err)
+	}
+	wantDomains(t, g, "no fence")
+	want("new", list(hold, verified, pending), 1)
+	want("unchanged", list(hold, verified, pending), 1)
+	want("a pending one goes", list(hold, verified), 2)
+	during = func() { applyDomains(t, g, now, binding(1, orgOne, "acme.example", DomainRemoved, 9)) }
+	want("changed meanwhile", list(hold, binding(1, orgOne, "acme.example", DomainLapsed, 8)), 3)
+	wantDomains(t, g, "changed meanwhile", "1 removed 9")
+
+	during = func() {}
+	if err := apply(t, g, "active", 5, true, `{}`, now); err != nil {
+		t.Fatal(err)
+	}
+	holder := func(hold DomainFence, sub string, rev int64) error {
+		return SetHolder(ctx, g.DB, hold, orgOne, sub, rev)
+	}
+	if err := holder(away, "sub-1", 5); !errors.Is(err, busy) {
+		t.Error("a holder without the fence", err)
+	}
+	want("first holder", holder(hold, "sub-1", 5), 4)
+	want("the same", holder(hold, "sub-1", 5), 4)
+	want("an older answer", holder(hold, "sub-2", 4), 4)
+	if err := apply(t, g, "active", 6, true, `{}`, now); err != nil {
+		t.Fatal(err)
+	}
+	want("the same in a newer revision", holder(hold, "sub-1", 6), 4)
+	want("another", holder(hold, "sub-2", 6), 5)
+	if got, err := AccountHolder(ctx, g.DB, orgOne); err != nil || got != "sub-2" {
+		t.Errorf("holder %q %v", got, err)
 	}
 }

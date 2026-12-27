@@ -93,7 +93,13 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    or a read that began before the last one applied changes nothing, the database allows one holder per domain, and an organization's deletion or
    its move to another cell drops its domains here. `TestApplyMailDomains`,
    `TestListMailDomainsRefusesTheWholeAnswer`, `TestDeletedOrgLosesItsDomains`,
-   `TestOrgDeletedDuringADomainPoll` and `TestPurgeMailDomains` test this. At `RCPT TO`
+   `TestOrgDeletedDuringADomainPoll` and `TestPurgeMailDomains` test this. The same feed names the
+   account holder, the only customer who gives out addresses there; the holder of a stale
+   organization entry counts as none. An address belongs to the binding, not to the domain's
+   name, so another organization that proves the domain later gets none of the first one's
+   (`backend/internal/sso/custom_address.go`, `backend/internal/api/domain_addresses.go`,
+   `TestMailDomainScope`, `TestCustomAddress*`, `TestDomainAddresses*`,
+   `TestHostedBindCustomAddresses`). At `RCPT TO`
    (`backend/internal/app/receiving_custom_domains.go`) a copy over 10 minutes old, or stamped by a
    clock that runs ahead, answers for no customer domain, a final refusal needs a copy from the last
    10 seconds even if two replicas' clocks differ by 5, and strangers asking for domains cause at most one feed read in 10 seconds per
