@@ -11,7 +11,8 @@ Native `/api/mail/send` and `/api/mail/send-pgp` safety refusals (spam, files to
   /api/admin/customer-domains/{id}/reset-keys` with `{"reason": "compromised"|"lost"|"restored"}`
   destroys every private key of that domain, removes their DNS records and lets the server make a
   new key; the domain sends nothing until that key is ready, up to about a day and in rare cases a
-  week. Step-up confirmed and audited with the binding ID and the reason. 400 for another reason,
+  week. The keys and records also go while the server's and the database's clocks differ; the new
+  key then waits until they agree. Step-up confirmed and audited with the binding ID and the reason. 400 for another reason,
   404 for an unknown or removed domain, 409 while the server is held after a restore or when
   KyIdentity holds another label (`conflict`), 503 without the audit log.
   `POST …/{id}/hold-sending` stops a domain's sending, with the reason `abuse`, `new_domain`,

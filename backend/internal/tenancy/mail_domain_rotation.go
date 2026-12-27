@@ -220,12 +220,9 @@ func (k DomainKeeper) Name(ctx context.Context, id string) (string, error) {
 
 // Reset destroys every private key of a binding at once, for a key that is lost, may be known
 // to others or came from a backup, and ends a hold after a restore. The records follow, then a
-// new key, which signs only after its own wait: until then the domain sends nothing.
+// new key, which signs only after its own wait: until then the domain sends nothing. It asks no
+// clock, so it also works while the clocks differ.
 func (k DomainKeeper) Reset(ctx context.Context, id string) error {
-	k, err := k.onStoreClock(ctx)
-	if err != nil {
-		return err
-	}
 	tx, err := k.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -241,7 +238,7 @@ func (k DomainKeeper) Reset(ctx context.Context, id string) error {
 	case held == holdConflict:
 		return ErrDomainLabel
 	}
-	now := k.now().Unix()
+	now := time.Now().Unix()                   // read only as "not 0": a record may be there
 	for _, selector := range domainSelectors { // a missing row says nothing about its record
 		if _, err := tx.ExecContext(ctx, `INSERT INTO mail_domain_keys(binding_id, selector, org_id, generation, state, sealed, published_at, delegation, key_check, checked_at, ok_at, seen_at, cache_seconds, ready_at,
  created_at, activated_at, keep_until, idle_from, request_id)

@@ -26,11 +26,13 @@ type readiness struct {
 	mu      sync.Mutex
 	checked time.Time
 	ready   bool
-	ping    func(context.Context) error // the global store's Ping; tests count it
+	ping    func(context.Context) error          // the global store's Ping; tests count it
+	clock   func(context.Context) (int64, error) // the global store's NowMillis; tests shift it
 
 	// Hosted: when a server last synced with KyIdentity, by this process's clock (zero: not
 	// read yet), and when that was read.
 	synced, syncRead time.Time
+	clocksApart      bool // the database's clock and this server's, at that read
 }
 
 // orgSyncLate is how long no server may have synced with KyIdentity before /readyz says so.
@@ -55,13 +57,18 @@ func (s *Server) handleLivez(w http.ResponseWriter, _ *http.Request) {
 // handleReadyz says whether to route requests here: not while draining, and not when the
 // global state store does not answer a ping within readinessPingTimeout (on PostgreSQL the
 // ping also fails on a read-only standby). A hosted server adds tenancy_sync "failing", for
-// monitoring, when no server has synced with KyIdentity for orgSyncLate; it still serves.
+// monitoring, when no server has synced with KyIdentity for orgSyncLate, and where customers'
+// own domains are on, customer_domains "clocks_differ" while those can't send from here because
+// of it. It still serves.
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if !s.draining.Load() && s.storeReady(r.Context()) {
 		body := map[string]string{"status": "ready"}
 		if s.orgSyncFailing() {
 			body["tenancy_sync"] = "failing"
+		}
+		if s.domainClocksApart() {
+			body["customer_domains"] = "clocks_differ"
 		}
 		writeJSON(w, http.StatusOK, body)
 		return
@@ -111,18 +118,31 @@ func (s *Server) orgSyncFailing() bool {
 	return s.multiTenant() && time.Since(s.ready.synced) >= orgSyncLate
 }
 
+// domainClocksApart reports whether customers' own domains send nothing from this server because
+// its clock and the database's differ too much. Call it after storeReady, which reads both.
+func (s *Server) domainClocksApart() bool {
+	s.ready.mu.Lock()
+	defer s.ready.mu.Unlock()
+	return s.domainKey != nil && s.ready.clocksApart
+}
+
 // readOrgSync notes when a server last synced with KyIdentity, by the database's clock. What
 // cannot be read changes nothing and is read again with the next ping, so it counts as failing
 // once the last answer is orgSyncLate old.
 func (s *Server) readOrgSync(ctx context.Context) {
-	synced := make(chan time.Time, 1)
+	synced, apart := make(chan time.Time, 1), make(chan bool, 1)
 	go func() {
 		defer close(synced)
-		at, err := tenancy.LastPoll(ctx, s.tenancy)
+		clock := s.ready.clock // the caller holds the lock and may be gone, but nothing sets it
+		if clock == nil {
+			clock = s.globalStore.NowMillis
+		}
+		now, err := clock(ctx)
 		if err != nil {
 			return
 		}
-		now, err := s.globalStore.NowMillis(ctx)
+		apart <- time.Until(time.UnixMilli(now)).Abs() > tenancy.ClocksApart
+		at, err := tenancy.LastPoll(ctx, s.tenancy)
 		if err != nil {
 			return
 		}
@@ -138,6 +158,10 @@ func (s *Server) readOrgSync(ctx context.Context) {
 			s.ready.synced, s.ready.syncRead = at, time.Now()
 		}
 	case <-ctx.Done():
+	}
+	select {
+	case s.ready.clocksApart = <-apart: // sent before synced is, or closes
+	default:
 	}
 }
 
