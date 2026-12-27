@@ -526,7 +526,9 @@ domain belongs to; the platform's own domain set above never holds one.
   People, mail headers, receipts and API answers only see the address, and mail sent to such a key
   is refused. Mail for `postmaster@` and `abuse@` that goes to the account holder is bound to
   `<the holder's own address>.<scope>.holder.invalid`: it stays theirs only while the domain is
-  their organization's and nobody else is its account holder. The ledger holds no such key.
+  their organization's and KyIdentity names them as its account holder. If it names nobody, or
+  somebody else, the mail is quarantined; while a newer entry of the organization is only half
+  read, the mail waits. The ledger holds no such key.
 - **When the domain goes.** Its addresses become disabled within a minute and delivered mail stays.
   While the proof is only gone for a while (`lapsed`) they stay active, and
   [receiving](RECEIVING_SETUP.md#customers-own-domains) ends after 7 days. If the same organization
@@ -1330,7 +1332,9 @@ Administrators list quarantined deliveries and release or discard each one,
 through the admin API or the CLI. Both show envelope metadata only: gateway,
 delivery ID, received time, envelope sender, size and, per recipient, the
 address, frozen mailbox ID, owning user ID (empty once the mailbox is gone) and
-frozen generation. Bodies, subjects and headers are never shown, and the reason
+frozen generation. An address on a
+[customer's own domain](#addresses-on-customers-own-domains) is left out and only marked as
+one. Bodies, subjects and headers are never shown, and the reason
 a delivery was quarantined is not stored.
 
 - **Release** delivers to the mailboxes the delivery was frozen to, never to a
@@ -1380,8 +1384,8 @@ API (admin only; POSTs need CSRF and the account credential, or KySignOn
 step-up, as for `/api/admin/mailboxes`):
 
 - `GET /api/admin/receiving/quarantine[?after=<sequence>]` returns up to 100
-  `{deliveries:[{sequence,gateway,id,sender,receivedAt,size,unresolved,recipients:[{address,mailbox,user,generation,currentMailbox?,currentUser?}]}]}`;
-  page with the last `sequence`. An unresolved recipient has an empty `mailbox`
+  `{deliveries:[{sequence,gateway,id,sender,receivedAt,size,unresolved,recipients:[{address,customDomain?,mailbox,user,generation,currentMailbox?,currentUser?}]}]}`;
+  page with the last `sequence`. `customDomain: true` comes with an empty `address`. An unresolved recipient has an empty `mailbox`
   and `user` and, while its address is active, today's owner.
 - `POST /api/admin/receiving/quarantine/{gateway}/{id}/release` and
   `.../discard` return `{gateway,id,result}` (`released`, `discarded` or

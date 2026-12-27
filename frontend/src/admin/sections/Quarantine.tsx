@@ -85,12 +85,13 @@ function QuarantineForm() {
     }
   }
   function recipient(r: QuarantinedDelivery["recipients"][number]) {
+    const address = r.customDomain ? "an address on a customer's own domain" : visible(r.address);
     if (!r.mailbox) {
-      return `${visible(r.address)} → original owner unknown; ${r.currentMailbox
+      return `${address} → original owner unknown; ${r.currentMailbox
         ? `today's owner: mailbox ${visible(r.currentMailbox)}${r.currentUser ? ` / ${visible(names.get(r.currentUser) ?? r.currentUser)}` : ""}`
         : "the address is not active now, so release will be refused"}`;
     }
-    return `${visible(r.address)} → mailbox ${visible(r.mailbox)}${r.user ? ` / ${visible(names.get(r.user) ?? r.user)}` : ` (${ownerChanged})`}`;
+    return `${address} → mailbox ${visible(r.mailbox)}${r.user ? ` / ${visible(names.get(r.user) ?? r.user)}` : ` (${ownerChanged})`}`;
   }
   async function act(d: QuarantinedDelivery, action: "release" | "release-current" | "discard") {
     if (!deliveries || inFlight.current) return;

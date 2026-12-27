@@ -308,7 +308,8 @@ export function readMailboxChange(value: unknown): { mailbox: NativeMailbox; war
 
 // currentMailbox/currentUser: today's owner of an unresolved delivery's
 // address, not proven to be the original. Empty when the address is inactive.
-export type QuarantinedRecipient = { address: string; mailbox: string; user: string; generation: number; currentMailbox: string; currentUser: string };
+// customDomain: on a customer's own domain; the server never tells staff the address, so it is "".
+export type QuarantinedRecipient = { address: string; customDomain: boolean; mailbox: string; user: string; generation: number; currentMailbox: string; currentUser: string };
 // unresolved: captured under a routing table this server does not know (for
 // example after a restore); only a release to the current owner or a discard applies.
 export type QuarantinedDelivery = { sequence: number; gateway: string; id: string; sender: string; receivedAt: string; size: number; recipients: QuarantinedRecipient[]; unresolved: boolean };
@@ -322,8 +323,11 @@ function envelope(value: unknown, max: number, empty = false): string {
 function readRecipient(value: unknown, unresolved: boolean): QuarantinedRecipient {
   const data = object(value);
   const optional = (v: unknown) => v === undefined ? "" : envelope(v, 1024, true);
-  const r = { address: envelope(data.address, 320), mailbox: envelope(data.mailbox, 1024, unresolved), user: envelope(data.user, 1024, true), generation: integer(data.generation),
+  if (data.customDomain !== undefined && typeof data.customDomain !== "boolean") throw new Error(invalidQuarantine);
+  const customDomain = data.customDomain === true;
+  const r = { address: envelope(data.address, 320, customDomain), customDomain, mailbox: envelope(data.mailbox, 1024, unresolved), user: envelope(data.user, 1024, true), generation: integer(data.generation),
     currentMailbox: optional(data.currentMailbox), currentUser: optional(data.currentUser) };
+  if (customDomain && r.address !== "") throw new Error(invalidQuarantine);
   // Only an unresolved recipient has no frozen mailbox and may name a current owner.
   if (unresolved ? r.mailbox !== "" || r.user !== "" : r.currentMailbox !== "" || r.currentUser !== "") throw new Error(invalidQuarantine);
   return r;
