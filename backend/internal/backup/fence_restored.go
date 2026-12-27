@@ -83,7 +83,7 @@ var restoredTables = map[string]struct{ fenced, kept []string }{
 		kept: []string{"decisions", "deferrals", "ooo_messages", "ooo_senders", "processed", "pull_notifications", "scope_meta", "snoozes",
 			"sorter_corrections", "sorter_predictions"},
 	},
-	"kypost_rls": {kept: []string{"purge_nonces", "purge_verify_keys", "scope_keys"}},
+	"kypost_rls": {fenced: []string{"database_id"}, kept: []string{"purge_nonces", "purge_verify_keys", "scope_keys"}},
 }
 
 // sharedSchemas are the schemas of the shared_v2 layout that are no store.
@@ -483,6 +483,12 @@ func (r *RestoredDatabase) Fence(ctx context.Context, alone func(context.Context
 	}
 	if err := alone(ctx); err != nil {
 		return err
+	}
+	// Before every step: a daemon that can already erase takes no order signed before the restore.
+	if r.shared {
+		if err := dbbackend.ReplaceDatabaseID(ctx); err != nil {
+			return err
+		}
 	}
 	published, err := r.Life.NativeRestoreMailboxes(r.StateDir)
 	if err != nil {

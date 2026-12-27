@@ -60,6 +60,17 @@ func OpenShared(ctx context.Context, org, scopeID string) (*Store, error) {
 	return s, nil
 }
 
+// SharedScopeExists reports whether org has the user-state scope scopeID, whatever its status.
+// Without its row there is nothing of it: every other row of a scope refers to it.
+func SharedScopeExists(ctx context.Context, org, scopeID string) (exists bool, err error) {
+	scope := dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: org, EntityID: scopeID}
+	err = dbbackend.ScopedTx(ctx, scope, dbbackend.TxOptions{ReadOnly: true}, func(ctx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_user_state.scopes WHERE org_id = $1 AND scope_id = $2)`,
+			org, scopeID).Scan(&exists)
+	})
+	return exists, err
+}
+
 // openTenant opens the scope baseDir names when the process serves shared_v2;
 // shared is false on today's layout and for the install-wide store. create
 // adds the scope of an account that has none yet, on the "imap" source, as

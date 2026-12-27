@@ -4,7 +4,7 @@
 //
 // The server keeps the list of keys in use. It only grows, and this browser keeps what it has
 // read: an answer that is empty, shorter or missing never makes old mail unreadable.
-import { getJSON, HttpError } from "../api/client";
+import { getJSONWithin, HttpError } from "../api/client";
 import { openEnvelope, sealEnvelope, type CachedKek } from "../ky-ui/keyring.js";
 import { hostedSession } from "./contactBook";
 import { keySession, onVaultChange } from "./keyVault";
@@ -27,6 +27,8 @@ export const HIDDEN_LIMIT = 20;
 export const MAX_RECORDS = 10_000;
 /** An answer with more records than can be held is refused as a whole, so none is left out unsaid. */
 export const MAX_ANSWER = 2 * MAX_RECORDS;
+/** The same limit before the answer is parsed: 2 KiB hold the longest record, without its certificates, which no reader needs. */
+export const MAX_ANSWER_BYTES = MAX_ANSWER * 2048;
 const KEPT = "kypost.address-keys";
 const PURPOSE = "address-keys/1";
 const FRESH_MS = 60_000;
@@ -137,7 +139,7 @@ async function refresh(stillOpen: () => void): Promise<boolean> {
   if (loadedAt && Date.now() - loadedAt < FRESH_MS) return true;
   let list: unknown;
   try {
-    list = (await getJSON<{ records?: unknown } | null>("/api/addresses/keys"))?.records;
+    list = (await getJSONWithin<{ records?: unknown } | null>("/api/addresses/keys", MAX_ANSWER_BYTES))?.records;
     if (!Array.isArray(list) || list.length > MAX_ANSWER) return false;
   } catch (e) {
     // A server without this route has no such keys.
@@ -149,10 +151,16 @@ async function refresh(stillOpen: () => void): Promise<boolean> {
   return true;
 }
 
-/** Whether the message names this key: by its whole fingerprint, or by the key ID taken from it. */
-const names = (key: MessageKey, version: 4 | 6, fingerprint: string) =>
-  key.fingerprint ? key.fingerprint === fingerprint
-    : key.keyID !== "" && key.keyID === (version === 4 ? fingerprint.slice(-16) : fingerprint.slice(0, 16));
+/** Answers whether the message names a key: by its whole fingerprint, or by the key ID taken from it. Reads the recipients once. */
+function namedIn(wanted: MessageKey[]): (version: 4 | 6, fingerprint?: string) => boolean {
+  const fingerprints = new Set<string>(), keyIDs = new Set<string>();
+  for (const { fingerprint, keyID } of wanted) {
+    if (fingerprint) fingerprints.add(fingerprint);
+    else if (keyID) keyIDs.add(keyID);
+  }
+  return (version, fingerprint) => !!fingerprint &&
+    (fingerprints.has(fingerprint) || keyIDs.has(version === 4 ? fingerprint.slice(-16) : fingerprint.slice(0, 16)));
+}
 
 /** The ring members a record names. Exactly one is right. */
 const membersFor = (ring: ParsedKeyring, record: Record1) => ring.addressSecrets.filter((key) => key.info.fingerprint === record.secret);
@@ -214,7 +222,7 @@ export async function openWithAddressKeys<T>(ring: ParsedKeyring, armoredMessage
     }
   };
   const usable = () => [...records, ...unkept].filter((r): r is Record1 => !("newer" in r)).reverse();
-  const isNamed = (version: 4 | 6, subkey?: string) => !!subkey && wanted.some((key) => names(key, version, subkey));
+  const isNamed = namedIn(wanted);
 
   // Named: one key at a time, so the right one ends the search. Only a wrong list has many that fail.
   const tried = new Set<string>();

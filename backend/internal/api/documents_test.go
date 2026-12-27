@@ -163,7 +163,7 @@ func TestTableDocumentsMemberErasureKeepsOtherMembersKey(t *testing.T) {
 	if n, err := volumes.KeyRows(t.Context(), px.srv.stateDir, orgA); err != nil || n != 1 {
 		t.Fatal("member erasure removed the shared key", n, err)
 	}
-	if n, err := tenancy.DocumentRows(t.Context(), px.srv.stateDir, []string{px.other.ID}); err != nil || n != 0 {
+	if n, err := tenancy.DocumentRows(t.Context(), px.srv.stateDir, []string{px.other.ID}, nil); err != nil || n != 0 {
 		t.Fatal("erased documents survived", n, err)
 	}
 	for _, m := range []orgMember{px.a, px.b} {

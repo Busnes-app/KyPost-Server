@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/mail"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -130,7 +131,12 @@ func TestHostedComposeBrowserProof(t *testing.T) {
 	from, _ := p.equip(p.a)
 	to, toKey := p.equip(p.b)
 	bcc, bccKey := p.equip(p.other)
-	const outside = "visible@outside.test"
+	const outside, name = "visible@outside.test", `Zoë "Z" Ångström-Lindqvist, Berlin and Umeå`
+	check(p.orgFixture, config.UpdateUserSettings(p.srv.userSettingsPath(p.a.ID), func(st *config.UserSettings) error {
+		chosen := name
+		st.SenderName = &chosen
+		return nil
+	}))
 	if must1(p.srv.users.Get(p.a.ID)).PGPProtection() != users.PGPProtectionClient {
 		t.Fatal("the sender's key is not their own")
 	}
@@ -139,13 +145,21 @@ func TestHostedComposeBrowserProof(t *testing.T) {
 	for address, raw := range got {
 		copies[raw] = true
 		head, _, _ := strings.Cut(raw, "\r\n\r\n")
-		if !strings.Contains(head, "From: "+from) || !strings.Contains(head, to) || !strings.Contains(head, outside) || strings.Contains(raw, bcc) {
+		sender := must1(mail.ParseAddress(must1(mail.ReadMessage(strings.NewReader(raw))).Header.Get("From")))
+		if wantName := map[bool]string{true: name}[address == outside]; sender.Address != from || sender.Name != wantName {
+			t.Errorf("the copy for %s is from %q, %q", address, sender.Name, sender.Address)
+		}
+		if !strings.Contains(head, to) || !strings.Contains(head, outside) || strings.Contains(raw, bcc) {
 			t.Errorf("the headers of the copy for %s:\n%s", address, head)
 		}
 	}
 	for address, key := range map[string]*pgpmail.Identity{to: toKey, bcc: bccKey} {
-		if strings.Contains(p.opens(got[address], key, "Meet at the old mill."), bcc) {
+		inside := p.opens(got[address], key, "Meet at the old mill.")
+		if strings.Contains(inside, bcc) {
 			t.Errorf("the copy for %s names the Bcc recipient inside", address)
+		}
+		if !strings.Contains(strings.ReplaceAll(inside, "\r\n", "\n"), "\nFrom: \"Zoë \\\"Z\\\" Ångström-Lindqvist, Berlin and Umeå\" <"+from+">\n") {
+			t.Errorf("the copy for %s doesn't name the sender inside:\n%s", address, inside)
 		}
 	}
 	if !strings.Contains(got[outside], "multipart/signed") {

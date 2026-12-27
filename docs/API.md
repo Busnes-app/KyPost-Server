@@ -28,8 +28,9 @@ Native `/api/mail/send` and `/api/mail/send-pgp` safety refusals (spam, files to
   IDs of the `mailboxes`. The response has `step` and `started_at`; it includes
   `done_at` only once the live-data purge commits, and `storage_erasure_due_at` for
   completed purges with hosted object storage. An unfinished purge on the shared-table
-  layout has `waiting_for: "erasure_order"`: access has ended, the stored data is still
-  there. Timestamps are UTC RFC 3339. `storage_erasure_due_at` is a [lifecycle estimate](STORAGE-AND-RECOVERY.md#hosted-object-retention), not a deletion receipt.
+  layout has `waiting_for`: `"erasure_order"` while access has ended but the stored mail is
+  still there, because KyIdentity has not signed its erasure, and `"storage_erasure"` while
+  the daemon erases it. Timestamps are UTC RFC 3339. `storage_erasure_due_at` is a [lifecycle estimate](STORAGE-AND-RECOVERY.md#hosted-object-retention), not a deletion receipt.
 
 Auth:
 
