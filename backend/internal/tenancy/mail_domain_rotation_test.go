@@ -303,6 +303,45 @@ func TestDomainRotationSwitchWaits(t *testing.T) {
 			t.Error(f.states())
 		}
 	})
+	t.Run("a check fails meanwhile", func(t *testing.T) {
+		for what, query := range map[string]string{
+			"nothing":        ``,
+			"the wait":       `UPDATE mail_domain_keys SET ready_at = ready_at + 1 WHERE state = 'next'`,
+			"the record":     `UPDATE mail_domain_keys SET key_check = 'missing' WHERE state = 'next'`,
+			"an old look":    `UPDATE mail_domain_keys SET ok_at = 5 WHERE state = 'next'`,
+			"another CNAME":  `UPDATE mail_domain_keys SET delegation = 'missing' WHERE selector = 'k3'`,
+			"an older CNAME": `UPDATE mail_domain_keys SET checked_at = 5 WHERE selector = 'k3'`,
+		} {
+			f := next(t)
+			f.now = f.now.Add(time.Minute)
+			l, opened := f.due(), map[int64]mailmsg.DKIMKey{}
+			keys, err := f.k.keys(t.Context(), l)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, d := range keys[:2] {
+				if opened[d.generation], err = mailmsg.OpenHostedDKIM(d.sealed, f.k.owner(l, d.selector, d.generation, d.state), f.k.Wrap); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := f.states()
+			f.k.Now = func() time.Time { // the first look at the clock follows the read of the keys
+				if query != "" {
+					f.exec(query)
+					query = ""
+				}
+				return f.now
+			}
+			err = f.k.switchKeys(t.Context(), l, opened)
+			if what == "nothing" {
+				if err != nil || f.states() != "retiring:1 active:2 removable:0" {
+					t.Error("not switched", err, f.states())
+				}
+			} else if !errors.Is(err, errBindingMoved) || f.states() != before {
+				t.Errorf("%s: switched, %v, %s", what, err, f.states())
+			}
+		}
+	})
 	t.Run("the binding ends meanwhile", func(t *testing.T) {
 		for what, end := range map[string]func(*keeperFixture){
 			"revision": func(f *keeperFixture) { f.domain(DomainVerified, 9) },
@@ -448,6 +487,23 @@ func TestDomainRotationRecordComesBack(t *testing.T) {
 	}
 }
 
+// All deletions of a pass end together, long before a slot read as ended can hold a new key.
+func TestDomainWithdrawDeadline(t *testing.T) {
+	f := newKeeper(t)
+	f.signs()
+	f.exec(`UPDATE mail_domain_keys SET published_at = 5 WHERE state = 'removable'`)
+	var ends []time.Time
+	f.zone.onDelete = func() {
+		ends = append(ends, f.zone.until)
+		time.Sleep(20 * time.Millisecond)
+	}
+	began := time.Now()
+	_ = f.k.withdraw(t.Context(), f.due())
+	if len(ends) != 2 || !ends[0].Equal(ends[1]) || ends[0].After(began.Add(dkimRecordTTL/2)) {
+		t.Error("no common end", ends)
+	}
+}
+
 // A reset waits for a write that is under way, such as an erasure, before it reads.
 func TestDomainKeysResetWaitsForErasure(t *testing.T) {
 	f := newKeeper(t)
@@ -485,6 +541,12 @@ func TestDomainRotationStageFence(t *testing.T) {
 		"not told": func(f *keeperFixture) { f.exec(`UPDATE mail_domain_labels SET told = 0`) },
 		"record": func(f *keeperFixture) {
 			f.exec(`UPDATE mail_domain_keys SET published_at = 5 WHERE state = 'removable'`)
+		},
+		"seen again": func(f *keeperFixture) {
+			f.exec(`UPDATE mail_domain_keys SET key_check = 'wrong' WHERE state = 'removable'`)
+		},
+		"resting": func(f *keeperFixture) {
+			f.exec(`UPDATE mail_domain_keys SET idle_from = ? WHERE state = 'removable'`, f.now.Unix()+1)
 		},
 		"other next": func(f *keeperFixture) {
 			f.exec(`UPDATE mail_domain_keys SET state = 'next', sealed = 'x' WHERE selector = 'k3'`)
