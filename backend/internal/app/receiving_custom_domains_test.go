@@ -82,14 +82,17 @@ func TestHostedBindCustomDomainStates(t *testing.T) {
 	}
 	answers("current", map[string]int{"verified.example": 3, "lapsed.example": 3, "lapsed-long.example": 18, "releasing.example": 18,
 		"removed.example": 18, "pending.example": 19, "müller.example": 19, "xn--mller-kva.example": 19, "unknown.example": 18, "example.test": 0})
-	now = now.Add(domainRefreshEvery)
-	answers("10 seconds old", map[string]int{"verified.example": 3, "removed.example": 18, "pending.example": 19})
+	if real := domainRefusalAge + tenancy.MailDomainClockSkew; real > 10*time.Second {
+		t.Errorf("a final refusal may come from a copy %v old", real)
+	}
+	now = now.Add(domainRefusalAge)
+	answers("5 seconds old", map[string]int{"verified.example": 3, "removed.example": 18, "pending.example": 19})
 	if refreshes.Load() != 0 {
 		t.Errorf("%d refreshes with a fresh copy", refreshes.Load())
 	}
 
 	// Away, the feed cannot say that a refused domain has not been verified since.
-	now = now.Add(domainCopyLimit - domainRefreshEvery)
+	now = now.Add(domainCopyLimit - domainRefusalAge)
 	answers("at the limit", map[string]int{"verified.example": 3, "lapsed-long.example": 17, "releasing.example": 17, "removed.example": 17, "pending.example": 19})
 	now = now.Add(time.Second)
 	answers("out of date", map[string]int{"verified.example": 17, "removed.example": 17, "pending.example": 17, "example.test": 0})
@@ -155,12 +158,15 @@ func TestHostedBindUnknownCustomDomainRefreshes(t *testing.T) {
 	if n := refreshes.Load(); n != 1 {
 		t.Fatalf("%d refreshes for one burst", n)
 	}
-	now = now.Add(domainRefreshEvery)
+	now = now.Add(domainRefusalAge)
 	burst(18)
+	// Older by the stamp, the copy may be 10 seconds old by another replica's clock.
+	now = now.Add(time.Second)
+	burst(17)
 	if n := refreshes.Load(); n != 1 {
 		t.Fatalf("%d refreshes within 10 seconds", n)
 	}
-	now = now.Add(time.Second)
+	now = now.Add(domainRefreshEvery - domainRefusalAge)
 	listed = []tenancy.MailDomain{domainBinding(1, "new.example", tenancy.DomainVerified, now)}
 	if got := receives("new.example"); got != 0 || refreshes.Load() != 2 {
 		t.Fatalf("a domain added since: exit %d after %d refreshes", got, refreshes.Load())

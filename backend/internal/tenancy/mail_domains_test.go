@@ -399,4 +399,14 @@ func TestLookupMailDomain(t *testing.T) {
 	applyDomains(t, g, now, binding(2, orgTwo, "acme.example", DomainRemoved, 2))
 	want("acme.example", bindID(2), DomainRemoved, now.Unix())
 	want("www.acme.example", "", "", now.Unix())
+
+	// Strangers choose the domains asked for: an unknown one must not read the whole table.
+	if dbbackend.Postgres() {
+		return
+	}
+	var id, parent, unused int
+	var plan string
+	if err := g.DB.QueryRow(`EXPLAIN QUERY PLAN SELECT id FROM mail_domains WHERE domain = 'x.example'`).Scan(&id, &parent, &unused, &plan); err != nil || !strings.Contains(plan, "mail_domains_domain") {
+		t.Errorf("plan %q %v", plan, err)
+	}
 }

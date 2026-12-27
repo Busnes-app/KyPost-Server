@@ -23,9 +23,12 @@ const (
 	// domain is answered from it.
 	domainCopyLimit = 10 * time.Minute
 	// domainRefreshEvery is one replica's shortest time between two refreshes, whatever the
-	// number of domains asked for, and the age up to which a copy refuses a domain for good.
+	// number of domains asked for.
 	domainRefreshEvery   = 10 * time.Second
 	domainRefreshTimeout = 5 * time.Second
+	// domainRefusalAge is the age up to which a copy refuses a domain for good. Its stamp may be
+	// another replica's, so the copy is at most MailDomainClockSkew older than that.
+	domainRefusalAge = 5 * time.Second
 	// lapsedReceives is how long a domain whose proof is gone still receives.
 	lapsedReceives = 7 * 24 * time.Hour
 
@@ -134,7 +137,7 @@ func (c *customDomains) answer(ctx context.Context, domain string) error {
 	}
 	// A final answer needs a copy from now: the domain may have been added or verified since.
 	// Whole seconds, as the store keeps them.
-	if c.now().Unix()-polled.Unix() > int64(domainRefreshEvery/time.Second) {
+	if c.now().Unix()-polled.Unix() > int64(domainRefusalAge/time.Second) {
 		return errDomainCopyOld
 	}
 	return errDomainRefused

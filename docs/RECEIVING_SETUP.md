@@ -644,11 +644,12 @@ list:
 | Proven, or its proof is gone for at most 7 days | The usual address checks. No customer address exists yet, so `550 5.1.1` | 3 |
 | Added, not proven yet | `451 4.7.0` | 19 |
 | Removed, being released, its proof gone for more than 7 days, or unknown | `550 5.7.1` | 18 |
-| Any customer domain while the copy is over 10 minutes old, or stamped more than 10 seconds in the future | `451 4.4.0` | 17 |
+| Any customer domain while the copy is over 10 minutes old, or stamped more than 5 seconds in the future | `451 4.4.0` | 17 |
 
-`550 5.7.1` needs a list from the last 10 seconds, because the domain may have been added or proven
+`550 5.7.1` needs a list from the last 5 seconds, because the domain may have been added or proven
 since. With an older one the replica reads the list again, at most once in 10 seconds however many
-domains are asked for, and answers `451 4.4.0` if that fails.
+domains are asked for. In between, or if that fails, it answers `451 4.4.0`. Keep the replicas'
+clocks within 5 seconds of each other.
 
 Turn it on in this order:
 1. Update every MX host. An older helper refuses the replicas' new `config` answer, and cannot
