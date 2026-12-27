@@ -49,7 +49,7 @@ func (f *fakeDomains) SubjectOrg(_ context.Context, issuer, subject string) (str
 }
 
 func (f *fakeDomains) bind(domain, scope, org, holder string) {
-	f.live[domain] = CustomDomain{Scope: scope, Org: org, HolderIssuer: nativeIssuer, HolderSubject: holder}
+	f.live[domain] = CustomDomain{Scope: scope, Org: org, HolderIssuer: nativeIssuer, HolderSubject: holder, HolderKnown: true}
 }
 
 // customFixture has "one" and "two" in org A, which holds acme.example with "two" as its
@@ -322,8 +322,14 @@ func TestHolderKeyStands(t *testing.T) {
 	if held, err := f.life.NativeAddressMailboxes(key); err != nil || !slices.Equal(held, []string{f.ids["two"]}) {
 		t.Errorf("held by %v %v", held, err)
 	}
+	unknown := d.live["acme.example"]
+	unknown.HolderSubject, unknown.HolderKnown = "", false
+	d.live["acme.example"] = unknown
+	if ok, err := f.life.CustomKeyStands(t.Context(), key, nativeIssuer, "two"); ok || !errors.Is(err, errHolderUnknown) {
+		t.Errorf("the holder is not known now: %t %v", ok, err)
+	}
 	d.bind("acme.example", scopeA, orgA, "")
-	stands("the holder is not known now", true)
+	stands("nobody is the holder", false)
 	d.bind("acme.example", scopeA, orgA, "one")
 	stands("a colleague is the holder", false)
 	d.bind("acme.example", scopeB, orgB, "rival")

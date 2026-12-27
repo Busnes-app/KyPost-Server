@@ -4,6 +4,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -208,8 +209,12 @@ func TestHostedCustomAddressRemovedBeforeImport(t *testing.T) {
 		t.Fatalf("the delivery is %s", s)
 	}
 	held, err := r.life.QuarantinedDeliveries(t.Context(), r.holding, 0)
-	if err != nil || len(held) != 1 || len(held[0].Recipients) != 1 || held[0].Recipients[0].Address != "info@acme.example" {
+	if err != nil || len(held) != 1 || len(held[0].Recipients) != 1 {
 		t.Fatalf("staff see %+v, %v", held, err)
+	}
+	// Whose mailbox it is, but not the address: that is the account holder's to see.
+	if x := held[0].Recipients[0]; x.Address != "" || !x.CustomDomain || x.Mailbox != assignment(t, r, created[0]).Owner.Mailbox {
+		t.Fatalf("staff see %+v", x)
 	}
 }
 
@@ -322,17 +327,63 @@ func TestHostedCustomDomainPassesBeforeImport(t *testing.T) {
 	check("holder ", "quarantined", "postmaster")
 }
 
-// Mail for postmaster@ and abuse@ reaches the account holder, also while a new revision of the
-// organisation has not named them again.
+// Mail for postmaster@ and abuse@ reaches the account holder. It waits while a new revision of
+// the organisation has not named one yet, and reaches nobody once KyIdentity names none.
 func TestHostedCustomDomainHolderMail(t *testing.T) {
 	r, created, _ := customAddresses(t)
-	deliver(t, r, "both", "postmaster@acme.example", "abuse@müller.example", "one@example.test")
-	if _, err := r.tenancy.Exec(`UPDATE orgs SET revision = revision + 1 WHERE id = ?`, receivingOrgA); err != nil {
+	var revision int64
+	if err := r.tenancy.QueryRow(`SELECT revision FROM orgs WHERE id = ?`, receivingOrgA).Scan(&revision); err != nil {
 		t.Fatal(err)
 	}
-	pass(t, r, "worker")
-	if got := inbox(t, r, created[0]); !slices.Equal(got, []string{"both"}) {
-		t.Errorf("inbox %q", got)
+	// As a poll does it: the new revision first, its account holder after it.
+	next := func() {
+		t.Helper()
+		revision++
+		if _, err := r.tenancy.Exec(`UPDATE orgs SET revision = ? WHERE id = ?`, revision, receivingOrgA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	name := func(holder string) {
+		t.Helper()
+		if err := tenancy.SetHolder(t.Context(), r.tenancy, sso.HoldDomains(r.configDir), receivingOrgA, holder, revision); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expect := func(what string, want ...string) {
+		t.Helper()
+		pass(t, r, "worker")
+		if got := inbox(t, r, created[0]); !slices.Equal(got, want) {
+			t.Errorf("%s: inbox %q, want %q", what, got, want)
+		}
+	}
+	deliver(t, r, "both", "postmaster@acme.example", "abuse@müller.example", "one@example.test")
+	if err := r.bind(t.Context(), "cut", tlsSender, "postmaster@acme.example"); err != nil {
+		t.Fatal(err)
+	}
+	next()
+	if err := r.accept(t.Context(), "cut", tlsSender, strings.NewReader(plainMessage)); err == nil || errors.Is(err, ingress.ErrRoute) {
+		t.Errorf("a message whose holder is not known yet: %v, want a refusal for now", err)
+	}
+	expect("not named yet")
+	if s := stateOf(t, r, r.gatewayID(), "both"); s == "quarantined" {
+		t.Error("mail whose holder is not known yet was quarantined")
+	}
+	name(created[0].SSOSub)
+	expect("named again", "both")
+
+	deliver(t, r, "none", "postmaster@acme.example")
+	next()
+	name("")
+	expect("nobody any more", "both")
+	if s := stateOf(t, r, r.gatewayID(), "none"); s != "quarantined" {
+		t.Errorf("mail for an organisation without an account holder is %s", s)
+	}
+	held, err := r.life.QuarantinedDeliveries(t.Context(), r.holding, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := json.Marshal(held); err != nil || len(held) != 1 || !strings.Contains(string(out), `"address":"","customDomain":true`) || strings.Contains(string(out), "one@example.test") {
+		t.Errorf("staff see %s %v", out, err)
 	}
 }
 

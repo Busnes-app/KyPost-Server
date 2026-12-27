@@ -407,15 +407,15 @@ func TestLiveAndDormantMailDomains(t *testing.T) {
 // The account holder counts only with the organisation's present revision.
 func TestAccountHolder(t *testing.T) {
 	g, now, ctx := openCache(t), time.Now(), context.Background()
-	holder := func(what, want string) {
+	holder := func(what, want string, known bool) {
 		t.Helper()
 		got, err := AccountHolder(ctx, g.DB, orgOne)
 		if err != nil || got != want {
 			t.Errorf("%s: %q %v, want %q", what, got, err, want)
 		}
 		live, _, err := LiveMailDomains(ctx, g.DB, "acme.example")
-		if err != nil || len(live) != 1 || live[0].Holder != want || live[0].Org != orgOne {
-			t.Errorf("%s: the domain has %+v %v, want the holder %q", what, live, err, want)
+		if err != nil || len(live) != 1 || live[0].Holder != want || live[0].HolderKnown != known || live[0].Org != orgOne {
+			t.Errorf("%s: the domain has %+v %v, want the holder %q, known %t", what, live, err, want, known)
 		}
 	}
 	set := func(sub string, rev int64) {
@@ -425,25 +425,25 @@ func TestAccountHolder(t *testing.T) {
 		}
 	}
 	applyDomains(t, g, now, binding(1, orgOne, "acme.example", DomainVerified, 1))
-	holder("unknown organisation", "")
+	holder("unknown organisation", "", false)
 	if err := apply(t, g, "active", 5, true, `{}`, now); err != nil {
 		t.Fatal(err)
 	}
-	holder("not named", "")
+	holder("not named", "", false)
 	set("sub-1", 5)
-	holder("named", "sub-1")
+	holder("named", "sub-1", true)
 	set("sub-2", 4)
-	holder("an older answer", "sub-1")
+	holder("an older answer", "sub-1", true)
 	if err := apply(t, g, "active", 6, true, `{}`, now); err != nil {
 		t.Fatal(err)
 	}
-	holder("a newer revision without a holder yet", "")
+	holder("a newer revision without a holder yet", "", false)
 	set(strings.Repeat("x", 256), 6)
-	holder("an unusable one", "")
+	holder("an unusable one", "", true)
 	set("sub-2", 6)
-	holder("named again", "sub-2")
+	holder("named again", "sub-2", true)
 	set("", 6)
-	holder("none any more", "")
+	holder("none any more", "", true)
 }
 
 // A database from before the scope and the account holder gets both, once.
