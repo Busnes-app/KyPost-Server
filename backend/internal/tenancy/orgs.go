@@ -123,6 +123,12 @@ func LookupOrg(ctx context.Context, db *sql.DB, org string) (Org, error) {
 	if db == nil {
 		return Org{}, ErrOrgMismatch
 	}
+	return lookupOrg(ctx, db, org)
+}
+
+func lookupOrg(ctx context.Context, db interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}, org string) (Org, error) {
 	var (
 		o                Org
 		enabled          int64
@@ -385,14 +391,17 @@ func (g *Gate) ServedOrg(ctx context.Context, org string) (Org, error) {
 	if err != nil {
 		return Org{}, err
 	}
-	now := time.Now
-	if g.Now != nil {
-		now = g.Now
-	}
-	if err := o.ServeErr(now()); err != nil {
+	if err := o.ServeErr(g.now()); err != nil {
 		return Org{}, err
 	}
 	return o, nil
+}
+
+func (g *Gate) now() time.Time {
+	if g.Now != nil {
+		return g.Now()
+	}
+	return time.Now()
 }
 
 // ServeErr is nil when o is served at now, ErrStale when only the cache's age stops it
