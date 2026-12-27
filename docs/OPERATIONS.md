@@ -42,8 +42,11 @@ existing database is never converted. Provisioning needs:
 - `--scope-keys` (default `SECRET_DIR/rls-scope.key`): lines of
   `<key id> <base64 32 random bytes>`, the capability signing keys. Every
   replica needs the same file; the highest ID signs.
-- `--purge-verify-keys`: lines of `<key id> <cell> <hex Ed25519 public key>`,
-  the purge authority's verify keys.
+- `--purge-verify-keys`: lines of
+  `<key id> <cell> <hex Ed25519 public key> <hex SLH-DSA-SHA2-192s public key>`:
+  the two halves with which KyIdentity signs erasures for this cell (see
+  "Erasing mail" below). Every line names the same cell. The database keeps the
+  one it was first given, and provisioning refuses another.
 
 Start with a new, empty database (encoding `UTF8`, locale `C`): provisioning
 creates every table, in one transaction. A database a server of today's layout
@@ -106,6 +109,51 @@ A rerun also refuses, and names what it found, when:
 `BYPASSRLS`, no `CREATE`, no access to the key table) and a forged capability is
 refused.
 
+#### Erasing mail
+
+When KyIdentity deletes an organisation or erases a member, the web server ends
+their access and stops receiving for them. Their stored mail is erased by the
+daemon, and only with an order that KyIdentity signed for exactly that erasure:
+
+- Provisioning creates a third login role, `kypost_purge`, the only one that may
+  erase mail. Give its URL to the daemon alone, with
+  `KYPOST_PURGE_DATABASE_URL_FILE`; a web server that finds it refuses to start.
+  Without it nothing is erased, and the daemon's log says so every minute.
+  On a restored copy, give it only after
+  [`fence-restored-database`](#after-restoring-a-hosted-database) has finished.
+- Every minute the daemon looks for erasures that wait. The database lists what
+  belongs to the organisation or the member, the daemon asks KyIdentity
+  (`POST /api/suite/purge-orders`, with KyPost's own client credentials), and
+  KyIdentity signs only what it has recorded as erased itself. The database
+  checks both signatures, that the order is for this database and cell, is not older than
+  five minutes and was not used before, and that it covers exactly its own list.
+- The daemon erases the rows, then the web server looks at the bucket itself and
+  removes the accounts. The daemon goes on looking at the bucket: every minute for
+  another hour, then once a day, and a last time before it records that the backups
+  have expired. If a write brought an object late, it goes too and
+  `storage_erasure_due_at` moves with it.
+- A member's erasure takes the shared mailboxes that this member founded, unless
+  one has ever passed to somebody else. Such a mailbox stays, without an owner and
+  closed if nobody can take it over, and goes with the whole organisation.
+- An erasure stops with an error if any record gives one of its accounts or
+  mailboxes to another organisation. Find out which record is wrong before you
+  change anything.
+- The [purge status](API.md#api-highlights) says what an erasure waits for. The
+  audit log has the order's SHA-256 hash (`tenancy.purge_order`, `verified`), counts
+  after the rows and after the bucket (`tenancy.purge_rows`, `tenancy.purge_storage`),
+  and each reason for which one did not start (`tenancy.purge_order`, `failed`). It is tried again every
+  minute, also when KyIdentity answers that it is busy (503, only logged), and after a refusal by KyIdentity every hour, because a person has to
+  settle that: KyIdentity's `purge_refused` alert and its contract name the reasons.
+  Nothing has to be started by hand.
+- An erasure that was interrupted goes on where it stopped, with the same order.
+  What it covers no longer changes once the order is recorded.
+- To change KyIdentity's keys: add the new line, provision, switch KyIdentity
+  over, then remove the old line and provision again. Erasures already started
+  need no new order.
+
+Backups still hold the erased mail until they expire; `storage_erasure_due_at`
+in the status is 35 days after the erasure.
+
 ### After restoring a hosted database
 
 A hosted cell's PostgreSQL is restored by PostgreSQL's own backup (for example
@@ -114,6 +162,8 @@ and every device, session and permission removed since the backup is valid again
 Run `kypost-server fence-restored-database` after **every** such restore, before
 any KyPost process starts. The [start check](#the-start-check-for-a-restored-database)
 refuses a start without it in most cases, not in all.
+On the shared-table layout it first gives the copy a name of its own, without which
+an erasure order that the original has used could work in the copy once more.
 
 1. Keep every KyPost process stopped (servers, workers, MX hosts), and keep
    monitors and `psql` out of the database. PgBouncer may stay: the command waits

@@ -9,12 +9,15 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
 // A shared mailbox outlives its owner. The founder in its ledger row never changes: storage,
 // routes, bindings and queued mail are bound to it. When the owner's own access ends for good,
 // the mailbox passes to a member, and the ledger names the account that owns it now in one meta
-// row, handover:<mailbox ID> = ["issuer","subject"]. No row means the founder owns it.
+// row, handover:<mailbox ID> = ["issuer","subject"]. No row means the founder owns it. On the
+// shared_v2 layout the row stays when a mailbox comes back to its founder, and names them.
 //
 // An owner who is only disabled or paused changes nothing for the members: they go on reading
 // and mail goes on arriving. The row kept:<mailbox ID> says so, and whether a member has access
@@ -76,11 +79,10 @@ func (m nativeLedgerMailbox) account() string {
 	return cmp.Or(m.HandedTo, directoryKey(m.Owner.Issuer, m.Owner.Subject))
 }
 
-// passedOnValid: only an extra mailbox changes hands or is kept, and never to its founder,
-// who owns it without a row.
+// passedOnValid: only an extra mailbox changes hands or is kept.
 func (m nativeLedgerMailbox) passedOnValid() bool {
 	return m.HandedTo == "" && m.Kept == "" && m.Passed == (passedFrom{}) ||
-		m.Kind == "extra" && m.HandedTo != directoryKey(m.Owner.Issuer, m.Owner.Subject) && (m.Kept == "" || m.Kept == MembersOpen || m.Kept == MembersPaused)
+		m.Kind == "extra" && (m.Kept == "" || m.Kept == MembersOpen || m.Kept == MembersPaused)
 }
 
 func handoverRow(id, key string) []any {
@@ -228,6 +230,10 @@ func (s *LifecycleStore) passOn(ctx context.Context, f nativeAssignments, direct
 	if len(owners) == 0 {
 		return nil, nil
 	}
+	shared, err := dbbackend.ServesShared(ctx)
+	if err != nil {
+		return nil, err
+	}
 	members, standings, unread := s.Shared.Look(ctx, owners)
 	if unread != nil {
 		if members = map[string]MailboxMembers{}; erased != "" {
@@ -293,8 +299,10 @@ func (s *LifecycleStore) passOn(ctx context.Context, f nativeAssignments, direct
 				}
 				if err == nil {
 					m.HandedTo, m.Kept, m.Passed = to, "", passedFrom{owner, key == erased}
-					if to == directoryKey(m.Owner.Issuer, m.Owner.Subject) {
-						m.HandedTo = "" // back with its founder
+					// Back with its founder, today's layout needs no row. On the shared one the row
+					// stays: an erasure must see that the mailbox once passed on.
+					if !shared && to == directoryKey(m.Owner.Issuer, m.Owner.Subject) {
+						m.HandedTo = ""
 					}
 				}
 			}

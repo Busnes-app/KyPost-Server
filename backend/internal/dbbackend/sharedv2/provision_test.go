@@ -2,7 +2,6 @@ package sharedv2_test
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -23,7 +22,7 @@ import (
 func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 	e := setup(t)
 	ctx := context.Background()
-	e.provision(t, e.purgePriv.Public().(ed25519.PublicKey)) // a second run converges
+	e.provision(t) // a second run converges
 	if n := count(t, e.super, `SELECT count(*) FROM kypost_mail.messages`); n != 4 {
 		t.Fatalf("re-provisioning changed data: %d messages, want 4", n)
 	}
@@ -87,8 +86,8 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 			}
 		}
 	}
-	if definers != 28 { // 3 verifiers + the 11 audited system/purge functions + 2 bootstrap resolvers + 2 ingress prunes + 2 dispatch resolvers + the thread backfill list + the unsettled-mailbox list + the missing-body list + the unfinished-outbox list + the sealed-push check + the 2 restore checks + the forgetting of deleted messages
-		t.Errorf("%d SECURITY DEFINER functions, want 28", definers)
+	if definers != 33 { // 3 verifiers + the 11 audited system/purge functions + 2 bootstrap resolvers + 2 ingress prunes + 2 dispatch resolvers + the thread backfill list + the unsettled-mailbox list + the missing-body list + the unfinished-outbox list + the sealed-push check + the 2 restore checks + the forgetting of deleted messages + the purge list, ledger and state + the other-org check and the hand-over trigger of an erasure
+		t.Errorf("%d SECURITY DEFINER functions, want 33", definers)
 	}
 
 	// Shared tables: owned by kypost_owner, FORCE RLS, one tenant_iso policy each.
@@ -124,7 +123,7 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 	if _, err := e.super.Exec(ctx, `CREATE SCHEMA kypost_f_00`); err != nil {
 		t.Fatal(err)
 	}
-	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	purge := sharedv2test.PurgeKeys()
 	err = sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), purge)
 	if err == nil || !strings.Contains(err.Error(), "kypost_f_") {
 		t.Fatalf("provisioning over legacy schemas: %v", err)
@@ -141,14 +140,13 @@ func TestProvisionCreatesTheFixedTables(t *testing.T) {
 		  AND pg_get_userbyid(n.nspowner) = 'kypost_owner'`); n != 6 {
 		t.Fatalf("%d fixed schemas are catalogued and owned by kypost_owner, want 6", n)
 	}
-	pub := e.purgePriv.Public().(ed25519.PublicKey)
 	table := `SELECT count(*) FROM pg_class AS c WHERE c.oid = to_regclass('kypost_tenancy.send_domains')
 		AND pg_get_userbyid(c.relowner) = 'kypost_owner' AND has_table_privilege('kypost', c.oid, 'SELECT')`
 	if _, err := e.super.Exec(ctx, `DROP TABLE kypost_tenancy.send_domains`); err != nil {
 		t.Fatal(err)
 	}
 	// The recorded DDL is this build's: nothing is created, and the gap is named.
-	err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: pub}})
+	err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), sharedv2test.PurgeKeys())
 	if err == nil || !strings.Contains(err.Error(), "kypost_tenancy.send_domains") {
 		t.Fatalf("provisioning with a fixed table lost: %v", err)
 	}
@@ -156,7 +154,7 @@ func TestProvisionCreatesTheFixedTables(t *testing.T) {
 	if _, err := e.super.Exec(ctx, `UPDATE kypost_catalog.stores SET ddl = 'later' WHERE schema = 'kypost_tenancy'`); err != nil {
 		t.Fatal(err)
 	}
-	err = sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: pub}})
+	err = sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), sharedv2test.PurgeKeys())
 	if err == nil || !strings.Contains(err.Error(), "kypost_tenancy was provisioned by a newer release") {
 		t.Fatalf("provisioning over a newer release: %v", err)
 	}
@@ -165,7 +163,7 @@ func TestProvisionCreatesTheFixedTables(t *testing.T) {
 	if _, err := e.super.Exec(ctx, `UPDATE kypost_catalog.stores SET ddl = 'earlier' WHERE schema = 'kypost_tenancy'`); err != nil {
 		t.Fatal(err)
 	}
-	e.provision(t, pub)
+	e.provision(t)
 	if n := count(t, e.super, table); n != 1 {
 		t.Fatal("the later release's table is missing, or its owner or grant is wrong")
 	}
@@ -175,7 +173,7 @@ func TestProvisionCreatesTheFixedTables(t *testing.T) {
 func TestProvisionRefusesALostSchema(t *testing.T) {
 	e := setup(t)
 	ctx := context.Background()
-	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	purge := sharedv2test.PurgeKeys()
 	for _, schema := range []string{"kypost_state", "kypost_ingress", "kypost_cloudflare", "kypost_native_authority", "kypost_volumes", "kypost_tenancy"} {
 		away := schema + "_away"
 		if _, err := e.super.Exec(ctx, `ALTER SCHEMA `+schema+` RENAME TO `+away); err != nil {
@@ -188,7 +186,7 @@ func TestProvisionRefusesALostSchema(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	e.provision(t, purge[0].PublicKey)
+	e.provision(t)
 }
 
 // Provisioning runs what is in KyPost's schemas as a superuser and gives its functions to
@@ -196,7 +194,7 @@ func TestProvisionRefusesALostSchema(t *testing.T) {
 func TestProvisionRefusesStrangers(t *testing.T) {
 	e := setup(t)
 	ctx := context.Background()
-	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	purge := sharedv2test.PurgeKeys()
 	const fn = `CREATE FUNCTION kypost_state.planted() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS 'BEGIN RETURN NEW; END';`
 	for _, x := range []struct{ plant, undo, want string }{
 		{fn + `ALTER FUNCTION kypost_state.planted() OWNER TO kypost`, `DROP FUNCTION kypost_state.planted()`, "function kypost_state.planted() belongs to kypost"},
@@ -245,7 +243,7 @@ func TestProvisionRefusesStrangers(t *testing.T) {
  DO $$ BEGIN EXECUTE format('GRANT TEMPORARY ON DATABASE %I TO PUBLIC, kypost', current_database()); END $$`); err != nil {
 		t.Fatal(err)
 	}
-	e.provision(t, purge[0].PublicKey)
+	e.provision(t)
 	for what, query := range map[string]string{
 		"tables":     `SELECT count(*) FROM unnest(ARRAY['kypost_mail.messages', 'kypost_state.meta']) AS r, unnest(ARRAY['kypost', 'kypost_sysfn']) AS who WHERE has_table_privilege(who, r, 'TRUNCATE')`,
 		"schemas":    `SELECT count(*) FROM unnest(ARRAY['kypost_purge', 'kypost_sysfn']) AS who WHERE has_schema_privilege(who, 'kypost_cloudflare', 'USAGE') OR has_schema_privilege(who, 'public', 'CREATE')`,
@@ -284,7 +282,7 @@ func TestProvisionRefusesMembersOfItsRoles(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer empty.Close(context.Background())
-	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	purge := sharedv2test.PurgeKeys()
 	for _, x := range []struct{ grant, undo, want string }{
 		{`GRANT kypost_sysfn TO ` + login, `REVOKE kypost_sysfn FROM ` + login, "role " + login + " is a member of kypost_sysfn"},
 		{`GRANT kypost_owner TO ` + login + ` WITH INHERIT FALSE, SET TRUE`, `REVOKE kypost_owner FROM ` + login, "role " + login + " is a member of kypost_owner"},
@@ -323,8 +321,7 @@ func TestProvisionRefusesThePerStoreLayout(t *testing.T) {
 	if err := dbbackend.Check(t.Context()); err != nil { // what a server's start creates
 		t.Fatal(err)
 	}
-	pub, _, _ := ed25519.GenerateKey(rand.Reader)
-	err = sharedv2test.Provision(t.Context(), conn, []dbbackend.ScopeKey{{ID: 1, Secret: make([]byte, 32)}}, []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: pub}})
+	err = sharedv2test.Provision(t.Context(), conn, []dbbackend.ScopeKey{{ID: 1, Secret: make([]byte, 32)}}, sharedv2test.PurgeKeys())
 	if err == nil || !strings.Contains(err.Error(), "earlier per-store layout") {
 		t.Fatalf("provisioning the per-store layout: %v", err)
 	}
@@ -346,14 +343,14 @@ func TestProvisionGivesUpOnABusyTable(t *testing.T) {
 	if _, err := busy.Exec(ctx, `SELECT FROM kypost_volumes.documents`); err != nil {
 		t.Fatal(err)
 	}
-	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	purge := sharedv2test.PurgeKeys()
 	if err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), purge); err == nil || !strings.Contains(err.Error(), busyText) {
 		t.Fatalf("provisioning beside an open transaction: %v", err)
 	}
 	if err := busy.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
-	e.provision(t, purge[0].PublicKey)
+	e.provision(t)
 }
 
 // The same for a role's row that another transaction keeps: the wait for it is as short.
@@ -374,7 +371,7 @@ func TestProvisionGivesUpOnABusyRole(t *testing.T) {
 	if _, err := other.Exec(ctx, `ALTER ROLE kypost_owner NOLOGIN`); err != nil {
 		t.Fatal(err)
 	}
-	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	purge := sharedv2test.PurgeKeys()
 	if err := sharedv2.Provision(ctx, e.connect(t, ""), e.scopeKeys(t), purge); err == nil || !strings.Contains(err.Error(), busyText) {
 		t.Fatalf("provisioning beside a held role: %v", err)
 	}
@@ -401,7 +398,7 @@ func TestProvisionRetriesALostRoleRace(t *testing.T) {
 	}
 	conn := e.connect(t, "")
 	pid := conn.PgConn().PID()
-	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	purge := sharedv2test.PurgeKeys()
 	done := make(chan error, 1)
 	go func() { done <- sharedv2.Provision(ctx, conn, e.scopeKeys(t), purge) }()
 	for count(t, e.super, fmt.Sprintf(`SELECT count(*) FROM pg_stat_activity WHERE pid = %d AND wait_event_type = 'Lock'`, pid)) == 0 {
@@ -428,7 +425,7 @@ func TestProvisionConvergesMailboxesOrgActive(t *testing.T) {
 CREATE INDEX mailboxes_org_active ON kypost_mail.mailboxes (org_id) INCLUDE (records, payload_bytes) WHERE status = 'active'`); err != nil {
 		t.Fatal(err)
 	}
-	e.provision(t, e.purgePriv.Public().(ed25519.PublicKey))
+	e.provision(t)
 	var def string
 	if err := e.super.QueryRow(ctx, `SELECT pg_get_indexdef('kypost_mail.mailboxes_org_active'::regclass)`).Scan(&def); err != nil {
 		t.Fatal(err)
@@ -450,7 +447,7 @@ DROP INDEX kypost_mail.messages_expunged;
 ALTER TABLE kypost_mail.messages DROP COLUMN expunged_at`); err != nil {
 		t.Fatal(err)
 	}
-	e.provision(t, e.purgePriv.Public().(ed25519.PublicKey))
+	e.provision(t)
 	var fks []string
 	rows, err := e.super.Query(ctx, `SELECT conname || ' ' || confrelid::regclass::text FROM pg_constraint
  WHERE conrelid = 'kypost_mail.receipts'::regclass AND contype = 'f' ORDER BY 1`)
@@ -481,7 +478,7 @@ INSERT INTO kypost_user_state.native_devices (org_id, scope_id, device_id, platf
 		t.Fatal(err)
 	}
 	for range 2 {
-		e.provision(t, e.purgePriv.Public().(ed25519.PublicKey))
+		e.provision(t)
 		if n := count(t, e.super, `SELECT count(*) FROM kypost_user_state.native_devices WHERE device_id = 'phone' AND native_signin = 0`); n != 1 {
 			t.Fatal("the paired phone did not get native_signin = 0")
 		}
@@ -493,7 +490,7 @@ func TestScopeKeyRotationRetiresTheOldKey(t *testing.T) {
 	ctx := context.Background()
 	k2 := dbbackend.ScopeKey{ID: 2, Secret: make([]byte, 32)}
 	_, _ = rand.Read(k2.Secret)
-	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	purge := sharedv2test.PurgeKeys()
 	if err := sharedv2test.Provision(ctx, e.super, []dbbackend.ScopeKey{k2}, purge); err != nil {
 		t.Fatal(err)
 	}
@@ -515,7 +512,7 @@ func TestProvisionRequiresUniqueLookupKeys(t *testing.T) {
 	if _, err := e.super.Exec(context.Background(), `ALTER TABLE kypost_volumes.accounts DROP CONSTRAINT accounts_username_key`); err != nil {
 		t.Fatal(err)
 	}
-	err := sharedv2test.Provision(context.Background(), e.super, e.scopeKeys(t), []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}})
+	err := sharedv2test.Provision(context.Background(), e.super, e.scopeKeys(t), sharedv2test.PurgeKeys())
 	if err == nil || !strings.Contains(err.Error(), "kypost_volumes.accounts needs a unique key on (username)") {
 		t.Fatalf("provisioning without a unique username: %v", err)
 	}
@@ -572,7 +569,7 @@ func TestServingNeedsAProvisionedRelease(t *testing.T) {
 	if _, err := e.super.Exec(ctx, `UPDATE kypost_catalog.releases SET n = n - 1, definitions = 'before'`); err != nil {
 		t.Fatal(err)
 	}
-	e.provision(t, e.purgePriv.Public().(ed25519.PublicKey))
+	e.provision(t)
 	for _, r := range []string{"before", release} {
 		if err := open(r, "state.db"); err != nil {
 			t.Fatalf("release %q during a rollout: %v", r, err)

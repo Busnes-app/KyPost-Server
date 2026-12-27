@@ -25,7 +25,11 @@ type passedFixture struct {
 
 func newPassedFixture(t *testing.T) *passedFixture {
 	t.Helper()
-	px := newPurgeFixture(t)
+	return passing(t, newPurgeFixture(t))
+}
+
+func passing(t *testing.T, px *purgeFixture) *passedFixture {
+	t.Helper()
 	namePolicyFixture(t, px.srv, allowTestName)
 	directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.created", "ev-staff", 1, orgUser("staff-1", staffOrg, true, "kypost.admin")))
 	staff, err := px.srv.users.GetBySSOSub("staff-1")
