@@ -293,13 +293,15 @@ func (k DomainKeeper) Rotations(ctx context.Context, cells []string) error {
 	for _, cell := range cells {
 		raw, err := feed.get(ctx, "key rotation feed", url.Values{"cell": {cell}}, "api", "suite", "v1", "org-domains", "rotations")
 		if err != nil {
-			return errors.Join(append(errs, err)...)
+			errs = append(errs, err)
+			continue
 		}
 		var body struct {
 			Rotations []rotationRequest `json:"rotations"`
 		}
 		if json.Unmarshal(raw, &body) != nil || body.Rotations == nil {
-			return errors.Join(append(errs, errors.New("tenancy: malformed key rotation feed"))...)
+			errs = append(errs, errors.New("tenancy: malformed key rotation feed"))
+			continue
 		}
 		for _, r := range body.Rotations {
 			if err := k.rotate(ctx, feed, r); err != nil && !errors.Is(err, errBindingMoved) {

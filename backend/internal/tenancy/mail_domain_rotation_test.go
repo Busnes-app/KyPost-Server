@@ -765,6 +765,16 @@ func TestDomainRotationRequests(t *testing.T) {
 			}
 		})
 	}
+	for _, cell := range []string{"down", "malformed"} {
+		t.Run("another cell's feed is "+cell, func(t *testing.T) {
+			f := newKeeper(t)
+			f.signs()
+			f.requests = []rotationRequest{{ID: "r1", Domain: bindID(1), Org: orgOne, Revision: 1}}
+			if err := f.k.Rotations(t.Context(), []string{cell, oneCell}); err == nil || f.outcomes["r1"] != "started" {
+				t.Error(err, f.outcomes)
+			}
+		})
+	}
 	t.Run("another org's", func(t *testing.T) {
 		f := newKeeper(t)
 		f.signs()
