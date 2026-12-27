@@ -360,13 +360,16 @@ func LookupMailDomain(ctx context.Context, db *sql.DB, domain string) (d MailDom
 type LiveMailDomain struct {
 	Domain, Scope, Org string
 	// Holder is the subject of the organisation's account holder, "" when KyIdentity named none.
-	Holder string
+	// HolderKnown is false from an organisation's new revision to its SetHolder: nobody can say.
+	Holder      string
+	HolderKnown bool
 }
 
 // LiveMailDomains lists them, or only domain unless that is "". dormant lists the others whose
 // addresses may work again: a binding that waits, or one removed no longer than RelinkWithin ago.
 func LiveMailDomains(ctx context.Context, db *sql.DB, domain string) (live, dormant []LiveMailDomain, err error) {
-	query, args := `SELECT d.domain, d.scope, d.org_id, COALESCE(CASE WHEN o.holder_revision = o.revision THEN o.holder END, ''), d.state IN ('verified','lapsed')
+	query, args := `SELECT d.domain, d.scope, d.org_id, COALESCE(CASE WHEN o.holder_revision = o.revision THEN o.holder END, ''),
+ COALESCE(o.holder_revision = o.revision, FALSE), d.state IN ('verified','lapsed')
  FROM mail_domains d LEFT JOIN orgs o ON o.id = d.org_id WHERE d.scope <> '' AND (d.state <> 'removed' OR d.removed_at >= ?)`, []any{time.Now().Add(-RelinkWithin).Unix()}
 	if domain != "" {
 		query, args = query+` AND d.domain = ?`, append(args, domain)
@@ -379,7 +382,7 @@ func LiveMailDomains(ctx context.Context, db *sql.DB, domain string) (live, dorm
 	for rows.Next() {
 		var d LiveMailDomain
 		var works bool
-		if err := rows.Scan(&d.Domain, &d.Scope, &d.Org, &d.Holder, &works); err != nil {
+		if err := rows.Scan(&d.Domain, &d.Scope, &d.Org, &d.Holder, &d.HolderKnown, &works); err != nil {
 			return nil, nil, err
 		}
 		if works {
