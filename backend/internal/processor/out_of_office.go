@@ -218,17 +218,16 @@ func (p *Poller) outOfOfficeReply(ctx context.Context, uc userCtx, msg imapadapt
 	}
 	// Native mail delivered to a masked address, tagged or not, never answers: the reply
 	// comes from the account address. The receipt, not the headers (which
-	// may also name a regular alias), says where it was delivered.
-	if len(msg.DeliveredTo) > 0 {
-		settings, err := config.LoadUserSettings(config.UserSettingsPath(p.configDir, uc.id))
-		if err != nil {
-			skip("settings_unreadable")
-			return
-		}
-		if MaskedReceipt(settings, msg.DeliveredTo) {
-			skip("masked_recipient")
-			return
-		}
+	// may also name a regular alias), says where it was delivered. Mail without
+	// one (an import) gets no answer when the account has such addresses.
+	settings, err := config.LoadUserSettings(config.UserSettingsPath(p.configDir, uc.id))
+	if err != nil {
+		skip("settings_unreadable")
+		return
+	}
+	if len(settings.MaskedAddresses) > 0 && len(msg.DeliveredTo) == 0 || MaskedReceipt(settings, msg.DeliveredTo) {
+		skip("masked_recipient")
+		return
 	}
 	uid, err := strconv.Atoi(strings.TrimSpace(msg.ID))
 	if err != nil {

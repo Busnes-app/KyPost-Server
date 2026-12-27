@@ -423,9 +423,9 @@ func TestOOOMaskedAndPlusAddresses(t *testing.T) {
 	}
 }
 
-// A native delivery whose receipt names a masked address gets no reply even
-// when To names a regular owned address; the same mail delivered to the
-// regular address is answered.
+// A native delivery whose receipt names a masked address, or that has none,
+// gets no reply even when To names a regular owned address; the same mail
+// delivered to the regular address is answered.
 func TestOutOfOfficeSkipsMaskedDelivery(t *testing.T) {
 	h := newOOOHarness(t)
 	h.member = true
@@ -437,16 +437,16 @@ func TestOutOfOfficeSkipsMaskedDelivery(t *testing.T) {
 	}
 	// The answered one comes last: a message is answered once, which would hide a wrong reply after it.
 	for _, tc := range []struct {
-		delivered string
+		delivered []string
 		want      int
-	}{{"quiet.otter.4821@x.test", 0}, {"Quiet.Otter.4821+shop@x.test", 0}, {"bob@x.test", 1}} {
+	}{{[]string{"quiet.otter.4821@x.test"}, 0}, {[]string{"Quiet.Otter.4821+shop@x.test"}, 0}, {nil, 0}, {[]string{"bob@x.test"}, 1}} {
 		delivered, want := tc.delivered, tc.want
 		h.queued = nil
 		uc := h.ctx(t, oooOn(), []byte(oooBase+"\r\nhi\r\n"))
 		uc.mailbox = h.userID
-		h.p.outOfOfficeReply(t.Context(), uc, imapadapter.Message{ID: "1", DeliveredTo: []string{delivered}}, "bob@x.test")
+		h.p.outOfOfficeReply(t.Context(), uc, imapadapter.Message{ID: "1", DeliveredTo: delivered}, "bob@x.test")
 		if len(h.queued) != want {
-			t.Fatalf("delivered to %s: %d replies, want %d", delivered, len(h.queued), want)
+			t.Fatalf("delivered to %v: %d replies, want %d", delivered, len(h.queued), want)
 		}
 	}
 }
