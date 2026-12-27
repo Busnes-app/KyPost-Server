@@ -4,7 +4,7 @@
 //
 // The server keeps the list of keys in use. It only grows, and this browser keeps what it has
 // read: an answer that is empty, shorter or missing never makes old mail unreadable.
-import { getJSON, HttpError } from "../api/client";
+import { getJSON, HttpError, isSessionChanged, refusedStatus } from "../api/client";
 import { openEnvelope, sealEnvelope, type CachedKek } from "../ky-ui/keyring.js";
 import { hostedSession } from "./contactBook";
 import { keySession, onVaultChange } from "./keyVault";
@@ -45,6 +45,11 @@ export class AddressListError extends Error {
   constructor(readonly reason?: unknown) {
     super("The list of your private addresses could not be loaded, so this message may need a key that is not known here. Check your connection, then open it again.");
     this.name = "AddressListError";
+  }
+
+  /** Access ended, or another account holds this browser's sign-in. Not: the server can't be reached. */
+  get refused(): boolean {
+    return refusedStatus(this.reason) !== undefined || isSessionChanged(this.reason);
   }
 }
 
@@ -250,6 +255,8 @@ export async function openWithAddressKeys<T>(ring: ParsedKeyring, armoredMessage
   let opened = await tryNamed();
   if (opened) return opened.value;
   const failure = await refresh(stillOpen);
+  // Known keys open mail without the server, but not after it said that access has ended.
+  if (failure?.refused) throw failure;
   opened = await tryNamed();
   if (opened) return opened.value;
   const from = search?.from ?? 0;

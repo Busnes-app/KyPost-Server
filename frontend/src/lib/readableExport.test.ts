@@ -13,7 +13,7 @@ type Stored = { id: number; raw: string; folder?: string };
 const fresh: Progress = { mailbox: "m", only: "", after: 0, files: 0, messages: 0, kept: {}, unconfirmed: [] };
 const line = (note: keyof typeof NOTES) => `X-KyPost-Signature: ${NOTES[note]}\r\n`;
 const plain = (n: number) => `From: a@b.test\r\nSubject: ${n}\r\n\r\nbody ${n}\r\n`;
-const locked = "From: a@b.test\r\nContent-Type: multipart/encrypted\r\n\r\n-----BEGIN PGP MESSAGE-----\nx\n-----END PGP MESSAGE-----";
+const locked = "From: a@b.test\r\nContent-Type: text/plain\r\n\r\n-----BEGIN PGP MESSAGE-----\nx\n-----END PGP MESSAGE-----";
 const stream = (parts: Uint8Array[]) => new Response(new ReadableStream({ start(c) { for (const p of parts) c.enqueue(p); c.close(); } }));
 
 /** A server's parts, sent in small pieces so no line or message arrives whole. */

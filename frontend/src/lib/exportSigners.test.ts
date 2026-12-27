@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { HttpError, SessionExpiredError } from "../api/client";
 import { wasmEngine } from "./pgpEngineWasm";
 
 const { privateContacts, readBookOnly, knownSignerKeys } = vi.hoisted(() => ({ privateContacts: vi.fn(), readBookOnly: vi.fn(), knownSignerKeys: vi.fn() }));
@@ -30,9 +31,16 @@ it("takes what a person confirmed for the sender from the encrypted address book
   expect(await signers("bob@outside.test")).toEqual([]);
   expect(readBookOnly).toHaveBeenCalledTimes(1);
   expect(knownSignerKeys).not.toHaveBeenCalled();
-  for (const answer of [() => Promise.resolve(null), () => Promise.reject(new Error("offline"))]) {
+  for (const answer of [() => Promise.resolve(null), () => Promise.reject(new Error("offline")), () => Promise.reject(new HttpError("hosted member session required", 403, null))]) {
     readBookOnly.mockImplementation(answer);
     expect(await exportSigners([], [], true)("ann@outside.test")).toEqual([]);
+  }
+});
+
+it("doesn't take an answer that access has ended for an address book that can't be read", async () => {
+  for (const error of [new SessionExpiredError(), new HttpError("closed", 403, { code: "org_not_active" }), new HttpError("moved", 409, { sessionChanged: true })]) {
+    readBookOnly.mockRejectedValue(error);
+    await expect(exportSigners([], [], true)("ann@outside.test")).rejects.toBe(error);
   }
 });
 

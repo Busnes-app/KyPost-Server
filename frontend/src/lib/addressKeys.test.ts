@@ -20,7 +20,7 @@ const hosted = vi.hoisted(() => ({ session: undefined as undefined | { scope: ob
 vi.mock("./contactBook", () => ({ hostedSession: () => hosted.session }));
 vi.mock("../api/pgp", () => ({ getPGPBootstrap: vi.fn() }));
 
-import { dropAddressKeys, HIDDEN_LIMIT, MAX_ANSWER, MAX_RECORDS, MoreAddressKeysError } from "./addressKeys";
+import { AddressListError, dropAddressKeys, HIDDEN_LIMIT, MAX_ANSWER, MAX_RECORDS, MoreAddressKeysError } from "./addressKeys";
 import { lock, unlockWithArmoredKey } from "./keyVault";
 import { decryptForList, decryptMessage, generateIdentity, openRing, openSealedToSelf } from "./pgpClient";
 import type { Progress } from "./exportProgress";
@@ -319,6 +319,26 @@ it("says so when the list could not be loaded, and treats an older server as one
   dropAddressKeys();
   api.error = new HttpError("not found", 404, null);
   await expect(open(message)).rejects.toThrow(NoMessageKeyError);
+});
+
+it("opens nothing more with a known key once the list is refused, but does while the server is away", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const a = await make("quiet.fox@example.test");
+  api.list = [a.record];
+  const hidden = await hide(await mail(a.keys[4]));
+  expect((await open(hidden)).body).toContain("Hello");
+  // The list is asked for again after a minute.
+  vi.setSystemTime(Date.now() + 61_000);
+  for (const reason of [new SessionExpiredError(), new HttpError("closed", 403, null), new HttpError("moved", 409, { sessionChanged: true })]) {
+    api.error = reason;
+    const failure = await open(hidden).then(() => null, (e: unknown) => e);
+    expect(failure).toBeInstanceOf(AddressListError);
+    expect((failure as AddressListError).reason).toBe(reason);
+  }
+  for (const error of [new Error("offline"), new HttpError("down", 503, null)]) {
+    api.error = error;
+    expect((await open(hidden)).body).toContain("Hello");
+  }
 });
 
 it("tries the message's own addresses first when it hides its key, then the newest, up to a limit", async () => {

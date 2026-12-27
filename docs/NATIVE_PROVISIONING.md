@@ -859,12 +859,14 @@ addresses, and writes the files. The server
 sees no key and no plain text, and stores nothing. In an export-only session the page
 forgets every key it holds in memory at the end of each run, however it ends, and after
 a start that failed. In any session it does so when the server refuses a part or the
-list below with 401 or 403, when a start finds the session gone or the organisation not
+list below with 401 or 403, when the address book, read to check signatures, is refused
+because access has ended, when a start finds the session gone or the organisation not
 active, and when another tab signs out, whichever page of the app is open. The keys of
 private addresses are calculated in the page from the list of `GET /api/addresses/keys`,
 which an export-only session may read too. While that list can't be loaded, a message
 that may need it isn't counted as closed: the page asks again, then stops where a later
-run can go on. A list refused with 401 or 403 ends the run as a refused part does.
+run can go on. A list refused with 401 or 403 ends the run as a refused part does, and no
+key the page knew before opens another message.
 
 - `POST /api/export` with `format: "messages"` answers `{url, expiresInSeconds,
   messages}`. One confirmation covers one run: a part doesn't spend the grant,
@@ -910,6 +912,9 @@ run can go on. A list refused with 401 or 403 ends the run as a refused part doe
   a good result is never written. Text that stood after an encrypted block in the body was
   neither encrypted nor signed: it comes under a line that says so, and a signature that
   is valid for the block is then noted as `missing for a part of it`.
+- A `multipart/encrypted` message is opened only when it has exactly the two parts of
+  RFC 3156 and nothing else in or after them. With more in it, it stays as stored, so
+  nothing is left out of the copy without a word.
 - A message that can't be opened stays in the file as stored, under that line. The page counts
   them by reason and `messages-still-encrypted.txt` in each zip lists them. At
   the end it shows how many messages the mailbox holds, how many were written and

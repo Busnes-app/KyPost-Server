@@ -1,3 +1,4 @@
+import { isAccessOver, isSessionChanged } from "../api/client";
 import { privateContacts, readBookOnly, signersIn } from "./contactBook";
 import { pgpEngine } from "./pgpEngine";
 import { knownSignerKeys } from "./pgpSession";
@@ -8,7 +9,8 @@ export type Signers = (address: string) => Promise<string[]>;
 /**
  * Who may sign what, for a readable copy: the person's own keys for their own addresses, and
  * for anybody else the keys confirmed in the address book, as when the message is read. An
- * address book that can't be read leaves signatures unchecked, and the copy says so.
+ * address book that can't be read leaves signatures unchecked, and the copy says so. An answer that
+ * access has ended is thrown.
  */
 export function exportSigners(ownKeys: string[], ownAddresses: string[], hosted: boolean): Signers {
   const own = new Set(ownAddresses.map(a => a.trim().toLowerCase()));
@@ -25,7 +27,10 @@ export function exportSigners(ownKeys: string[], ownAddresses: string[], hosted:
   const known = new Map<string, Promise<string[]>>();
   return address => {
     let keys = known.get(address);
-    if (!keys) known.set(address, keys = address ? find(address).catch(() => []) : Promise.resolve([]));
+    if (!keys) known.set(address, keys = address ? find(address).catch((e: unknown) => {
+      if (isAccessOver(e) || isSessionChanged(e)) throw e;
+      return [];
+    }) : Promise.resolve([]));
     return keys;
   };
 }

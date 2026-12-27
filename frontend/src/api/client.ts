@@ -153,6 +153,17 @@ export function isSessionChanged(e: unknown): boolean {
   return e instanceof HttpError && e.status === 409 && typeof e.body === "object" && e.body !== null && (e.body as { sessionChanged?: unknown }).sessionChanged === true;
 }
 
+/** Whether a request was refused because the session (401) or the right to what it asks for (403) ended. */
+export function refusedStatus(e: unknown): 401 | 403 | undefined {
+  if (e instanceof SessionExpiredError) return 401;
+  return e instanceof HttpError && (e.status === 401 || e.status === 403) ? e.status : undefined;
+}
+
+/** Whether the answer says that access ended. A 403 alone can have other reasons, such as a wrong password. */
+export function isAccessOver(e: unknown): boolean {
+  return e instanceof SessionExpiredError || e instanceof HttpError && (e.body as { code?: unknown } | null)?.code === "org_not_active";
+}
+
 // A moved tab requests nothing but /api/auth/me: no write, poll or read of the
 // other account's mail leaves it, and every caller gets the server's refusal.
 function refuseMovedRequest(path: string) {

@@ -215,6 +215,33 @@ it("keeps what it can't open as stored under its own line, and says why", async 
   ] as const) expect(await readable(raw, keys === undefined ? undefined : null)).toEqual({ text: line("closed") + raw, kept: why });
 });
 
+it("keeps an encrypted message as stored when something stands beside its block", async () => {
+  const signers = { "ann@outside.test": [otherPub] };
+  const raw = envelope(await seal("Content-Type: text/plain\r\n\r\nPay Ann.", mineOldPub, other));
+  const end = "-----END PGP MESSAGE-----\r\n";
+  const part = "--b1\r\nContent-Type: text/plain\r\n\r\nPay Bob.\r\n";
+  for (const more of [
+    raw.replace("--b1\r\n", `${part}--b1\r\n`),
+    raw.replace("Version: 1\r\n", `Version: 1\r\n${part}`),
+    raw.replace("Version: 1\r\n", "Version: 1\r\nPay Bob.\r\n"),
+    raw.replace("-----BEGIN", "Pay Bob.\r\n-----BEGIN"),
+    raw.replace(end, `${end}Pay Bob.\r\n`),
+    raw.replace(end, `${end}${part}`),
+    raw.replace(end, `${end}${part}${raw.slice(raw.indexOf("-----BEGIN"), raw.indexOf(end))}${end}`),
+    `${raw}Pay Bob.\r\n`,
+    raw.replace("application/pgp-encrypted\r\n", "text/plain\r\n"),
+  ]) {
+    expect(more).not.toBe(raw);
+    expect(await readable(more, undefined, signers)).toEqual({ text: line("closed") + more, kept: "other" });
+  }
+  // What mail programs write for old readers, and an end that got lost, are no reason.
+  for (const fine of [raw, raw.replace("--b1\r\n", "This is an OpenPGP/MIME encrypted message.\r\n--b1\r\n"), raw.replace("--b1--\r\n", "")]) {
+    const { text, kept } = await readable(fine, undefined, signers);
+    expect(kept).toBeUndefined();
+    expect(text).toMatch(/\r\n\r\nPay Ann\.$/);
+  }
+});
+
 it("says a message is too large rather than damaged", async () => {
   const raw = bytes(envelope(await seal("Content-Type: text/plain\r\n\r\n" + "x".repeat(5000))));
   expect((await readableMessage(raw, opener(ringOf([mine]), async () => [], 4000), "")).kept).toBe("too-large");

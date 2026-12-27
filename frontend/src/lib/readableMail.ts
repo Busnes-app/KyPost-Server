@@ -128,9 +128,7 @@ async function openLayer(text: string, open: OpenMessage | null, digest: string)
     return { inner: binaryString(bytes), signature };
   };
   if (kind === "multipart/encrypted") {
-    const armored = armoredBlock(body);
-    if (!armored) throw new KeptError("other");
-    const { inner, signature } = await mustOpen(armored.block);
+    const { inner, signature } = await mustOpen(onlyBlock(body, contentTypeParam(type, "boundary")));
     const original = digest && signature === "none" ? await sealedOriginal(text, inner, digest) : null;
     return original !== null ? { text: original, sealed: true } : { text: withContent(text, headers, inner), note: noteFor(signature, inner) };
   }
@@ -154,6 +152,20 @@ async function openLayer(text: string, open: OpenMessage | null, digest: string)
   // Not opened: a part in a larger message. ponytail: open these too when somebody has such mail.
   if (kind.startsWith("multipart/") && /(^|\n)-----BEGIN PGP MESSAGE-----\r?\n/.test(body)) throw new KeptError("other");
   return null;
+}
+
+/**
+ * The block of a multipart/encrypted body made as RFC 3156 says: a control part, then the block.
+ * Anything more would be missing from the copy, so such a message stays as stored. Only text
+ * before the first part may be there: mail programs write a line for old readers, and none shows it.
+ */
+function onlyBlock(body: string, boundary: string): string {
+  const [control = "", data = "", ...more] = splitParts(body, boundary).map(splitHeaders);
+  const block = data && data.body.trim();
+  const after = body.slice(body.lastIndexOf(END) + END.length).trim();
+  if (!control || mediaType(control.headers.get("content-type") ?? "") !== "application/pgp-encrypted" || !/^version: 1$/i.test(control.body.trim())
+    || !block || armoredBlock(block)?.block !== block || more.length || (after && after !== `--${boundary}--`)) throw new KeptError("other");
+  return block;
 }
 
 function armoredBlock(text: string): { block: string; at: number } | null {

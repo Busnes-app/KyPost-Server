@@ -1,4 +1,4 @@
-import { HttpError, SessionExpiredError, toErrorMessage } from "../api/client";
+import { HttpError, isSessionChanged, refusedStatus, toErrorMessage } from "../api/client";
 import { AddressListError, MoreAddressKeysError, openWithAddressKeys } from "./addressKeys";
 import { KeptError, mboxEntry, readableMessage, type Kept, type OpenMessage } from "./readableMail";
 import type { Progress } from "./exportProgress";
@@ -24,7 +24,7 @@ export const WHY: Record<Kept, string> = {
   "address-key": "encrypted for one of your private addresses, with a key this page could not work out",
   damaged: "damaged, or encrypted in a way this page can't read",
   "too-large": "too large to open in a browser",
-  other: "encrypted in another way, such as S/MIME, or only in one part",
+  other: "encrypted in another way, such as S/MIME, or not as a whole",
 };
 
 /**
@@ -65,7 +65,7 @@ export function opener(ring: ParsedKeyring, signers: Signers, maxBytes = MAX_OPE
         }
         if (e instanceof NoMessageKeyError) throw new KeptError("no-key");
         // Neither says anything about the message. Asking for it again also tells whether access has ended.
-        if (e instanceof AddressListError && (refusal(e.reason) || otherAccount(e.reason))) throw e.reason;
+        if (e instanceof AddressListError && e.refused) throw e.reason;
         if (e instanceof AddressListError) throw new CutOff("The list of your private addresses could not be loaded. Check your connection, then continue.");
         if (e instanceof VaultLockedError) throw new CutOff("Your encryption key was locked. Unlock it, then continue.");
         if (!(e instanceof Error) || e.constructor !== Error) throw e;
@@ -76,15 +76,6 @@ export function opener(ring: ParsedKeyring, signers: Signers, maxBytes = MAX_OPE
     }
   };
 }
-
-/** Whether a request was refused because the session (401) or the right to export (403) ended. */
-function refusal(e: unknown): 401 | 403 | undefined {
-  if (e instanceof SessionExpiredError) return 401;
-  return e instanceof HttpError && (e.status === 401 || e.status === 403) ? e.status : undefined;
-}
-
-/** Whether another account now holds this browser's sign-in. */
-const otherAccount = (e: unknown) => e instanceof HttpError && Boolean((e.body as { sessionChanged?: unknown } | null)?.sessionChanged);
 
 /** What a failed opening says about the message, for a KeptError. Without a verdict from the engine nothing is known: stop, don't count it. */
 function verdict(e: unknown): unknown {
@@ -245,9 +236,9 @@ async function run(o: RunOptions): Promise<Stop> {
       if (e instanceof NotSaved) throw e;
       if (o.signal.aborted) return cancelled();
       // Another account now holds this browser's sign-in: nothing of the first one's is saved.
-      if (otherAccount(e)) return { why: "failed", message: toErrorMessage(e, "The export stopped.") };
-      // The list of private addresses, asked for in the middle of a part.
-      const status = refusal(e);
+      if (isSessionChanged(e)) return { why: "failed", message: toErrorMessage(e, "The export stopped.") };
+      // The list of private addresses or the address book, asked for in the middle of a part.
+      const status = refusedStatus(e);
       if (status) return refused(status);
       // A part that was cut off goes on after its last whole message.
       if (at.after > before) broken = 0;

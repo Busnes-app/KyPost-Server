@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 import { useAuth } from "../../auth";
 import { credentialFields, deriveCredential } from "../../api/auth";
-import { apiURL, deleteJSON, getJSON, getStream, HttpError, postJSON, SessionExpiredError, toErrorMessage } from "../../api/client";
+import { apiURL, deleteJSON, getJSON, getStream, isAccessOver, postJSON, toErrorMessage } from "../../api/client";
 import { withSSOStepUp } from "../../api/stepup";
 import { ACCOUNT_NAME, APP_NAME } from "../../brand";
 import { PgpUnlockDialog } from "../../components/PgpUnlockDialog";
@@ -167,7 +167,7 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
 
   /** After a start that failed. A 403 alone can be a wrong password, which ends nothing. */
   function forgetIfOver(e: unknown) {
-    if (e instanceof SessionExpiredError || e instanceof HttpError && (e.body as { code?: unknown } | null)?.code === "org_not_active") dropKeys();
+    if (isAccessOver(e)) dropKeys();
   }
 
   async function read(url: string, total: number, from: Progress, ring: ParsedKeyring | null) {
