@@ -11,8 +11,9 @@ Native `/api/mail/send` and `/api/mail/send-pgp` safety refusals (spam, files to
   person's erasure from beginning, that 404 is JSON with the code `waiting_for_hand_over` and the
   IDs of the `mailboxes`. The response has `step` and `started_at`; it includes
   `done_at` only once the live-data purge commits, and `storage_erasure_due_at` for
-  completed purges with hosted object storage. Timestamps are UTC RFC 3339. The latter
-  is a [lifecycle estimate](STORAGE-AND-RECOVERY.md#hosted-object-retention), not a deletion receipt.
+  completed purges with hosted object storage. An unfinished purge on the shared-table
+  layout has `waiting_for: "erasure_order"`: access has ended, the stored data is still
+  there. Timestamps are UTC RFC 3339. `storage_erasure_due_at` is a [lifecycle estimate](STORAGE-AND-RECOVERY.md#hosted-object-retention), not a deletion receipt.
 
 Auth:
 
@@ -23,7 +24,7 @@ Auth:
 - `GET /api/auth/captcha-config`
 - `GET /api/auth/pow-challenge` (`CAPTCHA_PROVIDER=pow` only)
 - `GET /api/auth/csrf`
-- `GET /api/auth/me` (includes `hasPassword`, false for an SSO-only account, and `encryptionSetup` `{required, offered, hasKey, hasRecovery, incomingEnabled, keyPolicy, incomingPolicy}`; see [first sign-in setup](E2E_PGP.md#first-sign-in-setup); a hosted (multi-tenant) export-only session adds `exportOnly: true` and reaches only the export routes; a cookie session adds `sessionMark`, which names that sign-in without being a credential: the same for its whole life, different for every sign-in; while the organisation is not active or the app is turned off it answers `403` `org_not_active` with that session's `userId` and `sessionMark`, and `export: true` when its people may sign in to download their data)
+- `GET /api/auth/me` (includes `hasPassword`, false for an SSO-only account, and `encryptionSetup` `{required, offered, hasKey, hasRecovery, incomingEnabled, keyPolicy, incomingPolicy}`; see [first sign-in setup](E2E_PGP.md#first-sign-in-setup); a hosted (multi-tenant) export-only session adds `exportOnly: true` and reaches only the export routes; the request that ends one because the organisation is active again answers `{"authenticated": false, "exportOver": true}`; a cookie session adds `sessionMark`, which names that sign-in without being a credential: the same for its whole life, different for every sign-in; while the organisation is not active or the app is turned off it answers `403` `org_not_active` with that session's `userId` and `sessionMark`, and `export: true` when its people may sign in to download their data)
 - `POST /api/auth/logout` (optional `X-KyPost-Session: <sessionMark>`: ends only the named session; another session answers `409 {"error","sessionChanged":true}` and ends nothing; a browser with no session gets `401` from the route, which the web client confirms with `GET /api/auth/me` before treating it as signed out)
 - `GET|POST /api/auth/password` (read a private password-change snapshot, then atomically commit credential and optional PGP rewrap; forced resets preserve the previous sealed key for recovery)
 - `POST /api/auth/step-up` (body `{authSecret, code}`: re-confirms the account credential, and a second factor when one is enrolled, before the Security page renders; it ends with a password change, a revocation of the account's sign-in, or a second factor turned on in another session; `503` when the confirmation can't be checked or kept; a session signed in through KySignOn confirms with KySignOn instead, see below)

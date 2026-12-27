@@ -575,14 +575,15 @@ kypost_tenancy.orgs SELECT, INSERT, UPDATE, DELETE
 	tenancy.ApplyOrg
 	tenancy.BindUserAccount
 	tenancy.DeletedOrgsToPurge
+	tenancy.Gate.AdmitMaskedCreation
 	tenancy.Gate.FilesAllowed
 	tenancy.KnownOrg
-	tenancy.LookupOrg
 	tenancy.MarkPolled
 	tenancy.OrgCursor
 	tenancy.StartPurge
 	tenancy.StorageReportOrgs
 	tenancy.forgetRestored
+	tenancy.lookupOrg
 kypost_tenancy.org_poll SELECT, INSERT, UPDATE, DELETE
 	tenancy.LastPoll
 	tenancy.MarkPolled
@@ -622,7 +623,7 @@ kypost_tenancy.org_storage SELECT, INSERT, UPDATE, DELETE
 	tenancy.setGrant
 	tenancy.setGrantsPostgres
 kypost_tenancy.masked_creations SELECT, INSERT, UPDATE, DELETE
-	tenancy.AdmitMaskedCreation
+	tenancy.Gate.AdmitMaskedCreation
 
 [receiving] Raw receiving
 kypost_ingress.archived SELECT, INSERT, UPDATE, DELETE
@@ -808,6 +809,7 @@ kypost_catalog.commit_marks SELECT, INSERT, DELETE
 	pgdialect.leaveMark
 kypost_catalog.releases SELECT
 	dbbackend.checkRelease
+	dbbackend.checkRights
 kypost_state.meta SELECT, INSERT, UPDATE, DELETE
 	app.documentTableMode
 	backup.RefusePinWithoutKey

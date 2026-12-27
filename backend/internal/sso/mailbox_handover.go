@@ -61,8 +61,10 @@ type SharedMailboxes interface {
 	// every one of these accounts' standing; one that is missing has ended. It costs the same
 	// few statements for any number of them. err: the accounts can't be read.
 	Look(ctx context.Context, owners map[string]string) (map[string]MailboxMembers, map[string]Standing, error)
-	// Ready checks, without writing anything, that HandOver can do its part.
-	Ready(ctx context.Context, mailbox, to string, erased bool) error
+	// Ready checks that HandOver can do its part, and unless from is being erased, lets them go
+	// on reading the mail that is there now. It must be repeatable, and harmless while from
+	// still owns the mailbox: the change may not be committed.
+	Ready(ctx context.Context, mailbox, from, to string, erased bool) error
 	// HandOver does what the committed change of owner needs outside the ledger, and records
 	// it. It must be repeatable. erased says that the former owner is being erased and keeps
 	// nothing.
@@ -209,10 +211,10 @@ func (s *LifecycleStore) decideEvent(ctx context.Context, issuer, subject string
 	})
 }
 
-// passOn applies the hand-over rule to the extra mailboxes ids of f. It writes nothing. Each
-// whose owner has lost it goes to the first member who has access of their own, once everything
-// outside the ledger is checked, and the others whose owner has no access now are kept for their
-// members (Kept). The mailboxes of erased (an account key, "" for none) must not go with them
+// passOn applies the hand-over rule to the extra mailboxes ids of f. It writes nothing but what
+// SharedMailboxes.Ready does. Each whose owner has lost it goes to the first member who has
+// access of their own, once everything outside the ledger is checked, and the others whose
+// owner has no access now are kept for their members (Kept). The mailboxes of erased (an account key, "" for none) must not go with them
 // while anybody is left: a member who is only disabled takes them then, and an error stops the
 // erasure, with every mailbox where it was. Any other error leaves the mailbox with its owner and
 // as open as it was; ReconcileNativeAddresses tries again.
@@ -284,7 +286,7 @@ func (s *LifecycleStore) passOn(ctx context.Context, f nativeAssignments, direct
 				if m.Passed != (passedFrom{}) {
 					err = errHandOverOwed
 				} else {
-					err = s.Shared.Ready(ctx, id, heir, key == erased)
+					err = s.Shared.Ready(ctx, id, owner, heir, key == erased)
 				}
 				if err != nil && key == erased {
 					return nil, err
