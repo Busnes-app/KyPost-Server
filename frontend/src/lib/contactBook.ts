@@ -15,6 +15,8 @@ export function setContactSession(next?: Session) {
   session = next;
 }
 export const privateContacts = () => !!session;
+/** The hosted session whose key other modules seal with. */
+export const hostedSession = () => session;
 const path = "/api/contact-book";
 const utf8 = new TextEncoder();
 const encode = (data: Uint8Array) => {

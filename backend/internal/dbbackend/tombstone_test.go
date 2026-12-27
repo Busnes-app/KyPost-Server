@@ -56,7 +56,7 @@ func TestDirectoryTombstoneBlocksAllCreationPaths(t *testing.T) {
 	if held, err := DirectoryTombstoned(ctx, gone); err != nil || !held {
 		t.Fatal("marker missing", held, err)
 	}
-	if err = Remove(gone); err != nil {
+	if err = Remove(ctx, gone); err != nil {
 		t.Fatal(err)
 	}
 	if held, err := DirectoryTombstoned(ctx, gone); err != nil || !held {
@@ -110,13 +110,13 @@ func TestDirectoryTombstoneRefusesPendingPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	callback := false
-	if err = Stage(ctx, map[string]string{from: target}, func() error { callback = true; return nil }); !errors.Is(err, ErrPurged) || callback {
+	if err = Stage(ctx, map[string]string{from: target}, nil, func() error { callback = true; return nil }); !errors.Is(err, ErrPurged) || callback {
 		t.Fatal("publication crossed tombstone", callback, err)
 	}
 	if err = Settle(ctx, target); !errors.Is(err, ErrPurged) {
 		t.Fatal("settle accepted tombstone", err)
 	}
-	if err = Unstage(ctx, target); err != nil {
+	if err = Unstage(ctx, nil, target); err != nil {
 		t.Fatal(err)
 	}
 	if exists, err := Exists(from); err != nil || !exists {
@@ -416,7 +416,7 @@ func TestOrdinaryRemovalStillAllowsRecreation(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.Close()
-	if err = Remove(dir); err != nil {
+	if err = Remove(t.Context(), dir); err != nil {
 		t.Fatal(err)
 	}
 	if held, err := DirectoryTombstoned(context.Background(), dir); err != nil || held {
@@ -427,4 +427,137 @@ func TestOrdinaryRemovalStillAllowsRecreation(t *testing.T) {
 		t.Fatal("ordinary recreation refused", err)
 	}
 	db.Close()
+}
+
+// Dropping pending databases is all or nothing: a guard that refuses, or a settled database
+// among them, loses nothing it should not.
+func TestPendingDatabasesGoOnlyWithTheGuardsConsent(t *testing.T) {
+	FreshDatabaseForTest(t)
+	ctx, root := t.Context(), t.TempDir()
+	create := func(name string) string {
+		t.Helper()
+		path := filepath.Join(root, name, "state.db")
+		db, err := Open(path, tombstoneTestOptions)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = db.Close()
+		return path
+	}
+	nothing := func() error { return nil }
+	a, b, settled := filepath.Join(root, "a", "state.db"), filepath.Join(root, "b", "state.db"), create("settled")
+	if err := Stage(ctx, map[string]string{create("s1"): a, create("s2"): b}, nil, nothing); err != nil {
+		t.Fatal(err)
+	}
+	there := func(want int, paths ...string) {
+		t.Helper()
+		n := 0
+		for _, p := range paths {
+			found, err := Exists(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if found {
+				n++
+			}
+		}
+		if n != want {
+			t.Fatalf("%d of %v exist, want %d", n, paths, want)
+		}
+	}
+	refused := errors.New("claimed")
+	refuse := func(context.Context, *sql.Tx) error { return refused }
+	if err := Unstage(ctx, refuse, a, b, settled); !errors.Is(err, refused) {
+		t.Fatal(err)
+	}
+	again := create("s3")
+	if err := Stage(ctx, map[string]string{again: a}, refuse, nothing); !errors.Is(err, refused) {
+		t.Fatal(err)
+	}
+	there(4, a, b, settled, again)
+	if err := Stage(ctx, map[string]string{again: a}, nil, nothing); err != nil {
+		t.Fatal(err)
+	}
+	if err := Unstage(ctx, nil, a, b, settled); err != nil {
+		t.Fatal(err)
+	}
+	there(0, a, b)
+	there(1, settled)
+	if err := Unstage(ctx, refuse, a, settled); err != nil {
+		t.Fatal("nothing to drop, nothing to ask", err)
+	}
+}
+
+// Deleting a directory locks the catalog rows, in path order, before any schema. That is the
+// order of Stage and Unstage, so two that meet wait for each other and never deadlock.
+func TestDirectoryRemovalLocksRowsBeforeSchemas(t *testing.T) {
+	for name, remove := range map[string]func(context.Context, string) error{"remove": Remove, "tombstone": TombstoneDir} {
+		t.Run(name, func(t *testing.T) {
+			FreshDatabaseForTest(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			dir := t.TempDir()
+			var schemas []string
+			rels := map[string]string{}
+			// The later path first, so the table's own order isn't the order of the paths.
+			for _, name := range []string{"b", "a"} {
+				path := filepath.Join(dir, name, "state.db")
+				db, err := Open(path, tombstoneTestOptions)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = db.Close()
+				schema, rel, err := SchemaName(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				schemas, rels[name] = append(schemas, schema), rel
+			}
+			// A plain connection: a transaction on the catalog's pool would queue before the rows.
+			raw, err := sql.Open("pgx", current().url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			tx, err := raw.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback() }()
+			var pid int
+			if err := tx.QueryRowContext(ctx, `SELECT pg_backend_pid() FROM kypost_catalog.stores WHERE path=$1 FOR UPDATE`, rels["b"]).Scan(&pid); err != nil {
+				t.Fatal(err)
+			}
+			removed := make(chan error, 1)
+			go func() { removed <- remove(ctx, dir) }()
+			for waiting := 0; waiting == 0; time.Sleep(time.Millisecond) {
+				if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM pg_locks WHERE NOT granted AND $1=ANY(pg_blocking_pids(pid))`, pid).Scan(&waiting); err != nil {
+					t.Fatal("the removal never waited for the row", err)
+				}
+			}
+			var free int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT 1 FROM kypost_catalog.stores WHERE path=$1 FOR UPDATE SKIP LOCKED) r`, rels["a"]).Scan(&free); err != nil || free != 0 {
+				t.Fatal("the row of the earlier path is not locked first", free, err)
+			}
+			if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout='2s'`); err != nil {
+				t.Fatal(err)
+			}
+			for _, schema := range schemas {
+				if _, err := tx.ExecContext(ctx, `DROP SCHEMA `+QuoteIdent(schema)+` CASCADE`); err != nil {
+					t.Fatal("the removal holds a schema before it has the rows", err)
+				}
+			}
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-removed; err != nil {
+				t.Fatal(err)
+			}
+			for name := range rels {
+				if found, err := Exists(filepath.Join(dir, name, "state.db")); err != nil || found {
+					t.Fatal("still there", name, err)
+				}
+			}
+		})
+	}
 }

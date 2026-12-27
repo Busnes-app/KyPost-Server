@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -38,7 +39,7 @@ func sharedStore(t *testing.T, mbx string) *mailbox.Store {
 	t.Cleanup(mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
 		return raw, nil, func() {}, nil
 	}))
-	if err := mailbox.PrepareShared(ctx, org, owner(mbx), limits, true); err != nil {
+	if _, err := mailbox.PrepareShared(ctx, org, owner(mbx), limits, true); err != nil {
 		t.Fatalf("PrepareShared(%s): %v", mbx, err)
 	}
 	s, err := mailbox.OpenShared(ctx, org, owner(mbx), limits)
@@ -118,12 +119,12 @@ func TestSharedStoreRoundTrip(t *testing.T) {
  + (SELECT count(*) FROM kypost_user_state.scopes WHERE scope_kind = 'user' AND status = 'active')`); n != 161 {
 		t.Fatalf("prepared rows = %d, want 1 mailbox / 6 folders / 1 scope", n)
 	}
-	if err := mailbox.PrepareShared(ctx, org, owner("mbxA"), limits, true); err != nil {
+	if _, err := mailbox.PrepareShared(ctx, org, owner("mbxA"), limits, true); err != nil {
 		t.Fatalf("retrying preparation: %v", err)
 	}
 	other := owner("mbxA")
 	other.Subject = "someone-else"
-	if err := mailbox.PrepareShared(ctx, org, other, limits, true); !errors.Is(err, mailbox.ErrPreparation) {
+	if _, err := mailbox.PrepareShared(ctx, org, other, limits, true); !errors.Is(err, mailbox.ErrPreparation) {
 		t.Fatalf("preparing over another owner: %v", err)
 	}
 	if _, err := mailbox.OpenShared(ctx, org, other, limits); !errors.Is(err, mailbox.ErrPreparation) {
@@ -496,7 +497,7 @@ const pgpMessage = "From: a@example.org\r\nTo: b@example.org\r\nSubject: secret\
 	"--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nhQEMA needle\r\n-----END PGP MESSAGE-----\r\n--b--\r\n"
 
 // Spec §3.1 #5: OpenPGP mail is marked at append and never fetched for a
-// body search; "all" still matches its plaintext headers. The other bodies
+// search; "all" matches its sender, recipients and subject. The other bodies
 // of a page come back in batches of at most SearchBatchBytes.
 func TestSharedSearchSkipsPGPBodies(t *testing.T) {
 	e := sharedv2test.Setup(t)
@@ -528,13 +529,17 @@ func TestSharedSearchSkipsPGPBodies(t *testing.T) {
 	if len(*fetches) != 1 || len((*fetches)[0]) != 2 || slices.Contains((*fetches)[0], pgp) {
 		t.Fatalf("body search fetched %v: want the two plain bodies in one batch", *fetches)
 	}
-	*fetches = nil
-	hits, err = c.SearchMessages(ctx, "INBOX", "all", "carol@example.org", 10, 0)
-	if err != nil || len(hits) != 1 || hits[0].UID != int(pgp) {
-		t.Fatalf("all search on an OpenPGP header = %+v, %v", hits, err)
-	}
-	if len(*fetches) != 1 || !slices.Contains((*fetches)[0], pgp) {
-		t.Fatalf("all search fetched %v", *fetches)
+	for query, want := range map[string]int{"CAROL@example.org": 1, "secret": 1, "a@example.org": 3, "multipart/encrypted": 0} {
+		*fetches = nil
+		hits, err = c.SearchMessages(ctx, "INBOX", "all", query, 10, 0)
+		if err != nil || len(hits) != want || want == 1 && hits[0].UID != int(pgp) {
+			t.Fatalf("all search for %q = %+v, %v", query, hits, err)
+		}
+		for _, ids := range *fetches {
+			if slices.Contains(ids, pgp) {
+				t.Fatalf("all search for %q fetched the OpenPGP message: %v", query, *fetches)
+			}
+		}
 	}
 }
 
@@ -670,7 +675,7 @@ func TestSharedPurgeErasesStoreRows(t *testing.T) {
  + (SELECT count(*) FROM kypost_mail.mailbox_dirty) + (SELECT count(*) FROM kypost_user_state.scopes)`); n != 0 {
 		t.Fatalf("%d rows survive the purge", n)
 	}
-	if err := mailbox.PrepareShared(ctx, org, owner("mbxA"), limits, true); err == nil {
+	if _, err := mailbox.PrepareShared(ctx, org, owner("mbxA"), limits, true); err == nil {
 		t.Fatal("re-prepared a purged mailbox")
 	}
 }
@@ -694,7 +699,7 @@ func TestPrepareSharedFenceWaitIsBounded(t *testing.T) {
 	<-holding
 	start := time.Now()
 	reqCtx, busy := dbbackend.TrackBusy(ctx)
-	err := mailbox.PrepareShared(reqCtx, org, owner("mbxF"), limits, true)
+	_, err := mailbox.PrepareShared(reqCtx, org, owner("mbxF"), limits, true)
 	waited := time.Since(start)
 	close(release)
 	if herr := <-held; herr != nil {
@@ -706,8 +711,44 @@ func TestPrepareSharedFenceWaitIsBounded(t *testing.T) {
 	if waited < mailbox.PrepareFenceWait-100*time.Millisecond || waited > mailbox.PrepareFenceWait+2*time.Second {
 		t.Fatalf("waited %v for the held mailbox, want about %v", waited, mailbox.PrepareFenceWait)
 	}
-	if err := mailbox.PrepareShared(ctx, org, owner("mbxF"), limits, true); err != nil {
+	if _, err := mailbox.PrepareShared(ctx, org, owner("mbxF"), limits, true); err != nil {
 		t.Fatalf("preparing once the lock is free: %v", err)
+	}
+}
+
+// The mark that a mail was searched for its calendar part is stored on shared_v2 too, sorted at
+// arrival or not, and stays out of the labels to choose from.
+func TestSharedCalendarLooked(t *testing.T) {
+	sharedv2test.Setup(t)
+	ctx := context.Background()
+	mbx := "mbxCalendarLooked"
+	s := sharedStore(t, mbx)
+	verdict := mailbox.Verdict{Label: "Primary", Labels: []string{"Primary"}, Hosted: true}
+	for delivery, c := range map[string]struct {
+		ctx    context.Context
+		looked bool
+		want   string
+	}{
+		"plain":  {ctx, true, imapadapter.CalendarKeyword},
+		"none":   {ctx, false, ""},
+		"sorted": {mailbox.WithVerdicts(ctx, map[mailbox.Owner]mailbox.Verdict{owner(mbx): verdict}), true, imapadapter.CalendarKeyword + ",Primary"},
+	} {
+		id, err := s.Import(c.ctx, mailbox.Receipt{Gateway: mailbox.LocalDeliveryGateway, Delivery: delivery, Sender: "a@example.org", CopyDigest: strings.Repeat("a", 64),
+			Recipients: []mailbox.Recipient{{Address: "b@example.org", Generation: 1}}, CalendarLooked: c.looked}, bytes.NewReader(msg(delivery, "body")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, err := s.List(ctx, "INBOX", 0, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := slices.IndexFunc(list, func(m mailbox.Message) bool { return m.ID == id })
+		if at < 0 || strings.Join(list[at].Labels, ",") != c.want {
+			t.Fatalf("%s: %+v", delivery, list)
+		}
+	}
+	if labels, err := s.LabelsForTest(ctx); err != nil || strings.Join(labels, ",") != "Primary" {
+		t.Fatal(labels, err)
 	}
 }
 

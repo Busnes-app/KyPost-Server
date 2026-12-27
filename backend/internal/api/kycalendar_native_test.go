@@ -155,7 +155,7 @@ func qualifyNativeSealed(t *testing.T, s *Server, userID, mode string) {
 	if messages, err := box.List(ctx, "Sent", 0, 10); err != nil || len(messages) != 0 {
 		t.Fatal("a sealed send filed Sent", messages, err)
 	}
-	rows, err := s.globalStore.ExpiredSealedSends(ctx, m.Expires, 10)
+	rows, err := s.globalStore.ExpiredSealedSends(ctx, m.Expires, state.SealedSend{}, 10)
 	if err != nil || len(rows) != 1 || rows[0].Mailbox != userID || rows[0].Job != job1 {
 		t.Fatal("sealed send not indexed", rows, err)
 	}
@@ -173,7 +173,7 @@ func qualifyNativeSealed(t *testing.T, s *Server, userID, mode string) {
 	if err != nil || job.Deliveries[0].Raw != nil || job.Deliveries[0].Recipients != nil {
 		t.Fatalf("expired job still readable: %+v %+v %v", job, statuses, err)
 	}
-	if rest, err := s.globalStore.ExpiredSealedSends(ctx, m.Expires, 10); err != nil || len(rest) != 0 {
+	if rest, err := s.globalStore.ExpiredSealedSends(ctx, m.Expires, state.SealedSend{}, 10); err != nil || len(rest) != 0 {
 		t.Fatal("swept row kept", rest, err)
 	}
 }

@@ -20,8 +20,9 @@ import (
 	"github.com/ProtonMail/gopenpgp/v3/crypto"
 )
 
-// This is an additive conversion only. Retirement, publication and history
-// merging deliberately have no HTTP writer here.
+// This is an additive conversion only: the v6 certificate, the member that carries the secret
+// of hidden addresses, or both in one write. Retirement, publication and history merging
+// deliberately have no HTTP writer here.
 func (s *Server) handlePGPUpgradePQC(w http.ResponseWriter, r *http.Request) {
 	ac, ok := authFromContext(r)
 	if !ok {
@@ -61,23 +62,52 @@ func (s *Server) handlePGPUpgradePQC(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if req.ExpectedRevision == nil || req.Keyring.Version != 2 || req.PublicKeyV6 == "" ||
+	if req.ExpectedRevision == nil || req.Keyring.Version != 2 || (req.PublicKeyV6 == "" && req.Keyring.AddressSecret == "") ||
 		!strings.EqualFold(req.ExpectedFingerprint, u.PGPFingerprint) {
 		http.Error(w, "v2 keyring, v6 certificate, expected revision and fingerprint required", http.StatusBadRequest)
 		return
 	}
-	// One UID per current account address; never accept someone else's address
-	// in the internal certificate. The store independently enforces the profile.
-	key, err := crypto.NewKeyFromArmored(req.PublicKeyV6)
+	if req.PublicKeyV6 != "" && !s.v6CertificateFits(w, u, req.PublicKeyV6) {
+		return
+	}
+	update := users.PGPKeyringUpdate{
+		ExpectedRevision: *req.ExpectedRevision, MaterialGeneration: req.Keyring.MaterialGeneration,
+		PrimaryFingerprints: req.Keyring.PrimaryFingerprints, KeyFingerprints: req.Keyring.KeyFingerprints,
+		PublicKey: u.PGPPublicKey, PublicKeyV6: req.PublicKeyV6, AddressSecret: req.Keyring.AddressSecret,
+		PasswordEnvelope: req.Wrapped, RecoveryEnvelope: req.RecoveryEnvelope, Source: "generated",
+	}
+	u, err = s.writeAccountKeys(r, u, func() (users.User, error) { return s.users.CommitPGPKeyring(r.Context(), ac.UserID, update) })
+	if err != nil {
+		writeUserStoreError(w, err)
+		return
+	}
+	if allowance {
+		s.advanceInitialKey(r, u, true)
+	}
+	// Keep previous device records until they acknowledge their replacement ring.
+	// The material-generation comparison closes their gates immediately.
+	if req.PublicKeyV6 != "" {
+		s.logger.Info("pgp PQ certificate added", "user_id", u.ID, "fingerprint", u.PGPFingerprintV6)
+	} else {
+		s.logger.Info("pgp address secret named", "user_id", u.ID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pgpRevision": u.PGPRevision})
+}
+
+// v6CertificateFits checks one UID per current account address, and answers the request when
+// it doesn't: never accept someone else's address in the internal certificate. The store
+// independently enforces the profile.
+func (s *Server) v6CertificateFits(w http.ResponseWriter, u users.User, armored string) bool {
+	key, err := crypto.NewKeyFromArmored(armored)
 	if err != nil {
 		http.Error(w, "invalid v6 public key", http.StatusBadRequest)
-		return
+		return false
 	}
 	addresses := s.suggestedKeyUserIDs(u.ID)
 	ids := key.GetEntity().Identities
 	if len(addresses) == 0 || len(ids) != len(addresses) {
 		http.Error(w, "certificate must carry every account address exactly once", http.StatusBadRequest)
-		return
+		return false
 	}
 	seen := map[string]bool{}
 	for _, id := range ids {
@@ -90,28 +120,11 @@ func (s *Server) handlePGPUpgradePQC(w http.ResponseWriter, r *http.Request) {
 		}
 		if !owned || seen[address] {
 			http.Error(w, "certificate must carry every account address exactly once", http.StatusBadRequest)
-			return
+			return false
 		}
 		seen[address] = true
 	}
-	update := users.PGPKeyringUpdate{
-		ExpectedRevision: *req.ExpectedRevision, MaterialGeneration: req.Keyring.MaterialGeneration,
-		PrimaryFingerprints: req.Keyring.PrimaryFingerprints, KeyFingerprints: req.Keyring.KeyFingerprints,
-		PublicKey: u.PGPPublicKey, PublicKeyV6: req.PublicKeyV6, PasswordEnvelope: req.Wrapped,
-		RecoveryEnvelope: req.RecoveryEnvelope, Source: "generated",
-	}
-	u, err = s.writeAccountKeys(r, u, func() (users.User, error) { return s.users.CommitPGPKeyring(r.Context(), ac.UserID, update) })
-	if err != nil {
-		writeUserStoreError(w, err)
-		return
-	}
-	if allowance {
-		s.advanceInitialKey(r, u, true)
-	}
-	// Keep previous device records until they acknowledge their replacement ring.
-	// The material-generation comparison closes their gates immediately.
-	s.logger.Info("pgp PQ certificate added", "user_id", u.ID, "fingerprint", u.PGPFingerprintV6)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pgpRevision": u.PGPRevision})
+	return true
 }
 
 func (s *Server) pgpV6Ready(u users.User) bool {

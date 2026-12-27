@@ -150,17 +150,17 @@ func TestSharedOutboxRetryQuarantineAndExpiry(t *testing.T) {
 	if err := s.QuarantineOutbound(ctx, id, 0); err != nil {
 		t.Fatal(err)
 	}
-	if done, err := s.ExpireOutbound(ctx, master, id, time.Now()); err == nil || done {
+	if _, done, err := s.ExpireOutbound(ctx, master, id, time.Now()); err == nil || done {
 		t.Fatalf("expired early: %v, %v", done, err)
 	}
-	if done, err := s.ExpireOutbound(ctx, master, id, time.Unix(job.ExpiresAt, 0)); err != nil || !done {
+	if _, done, err := s.ExpireOutbound(ctx, master, id, time.Unix(job.ExpiresAt, 0)); err != nil || !done {
 		t.Fatalf("expiry = %v, %v", done, err)
 	}
 	_, statuses, _, err = s.ReadOutbound(ctx, master, id)
 	if err != nil || statuses[0].State != "failed" {
 		t.Fatalf("after expiry: %+v, %v", statuses, err)
 	}
-	if done, err := s.ExpireOutbound(ctx, master, "1f1de1d1-7362-461f-99c5-af09dca468d5", time.Now()); err != nil || !done {
+	if _, done, err := s.ExpireOutbound(ctx, master, "1f1de1d1-7362-461f-99c5-af09dca468d5", time.Now()); err != nil || !done {
 		t.Fatalf("expiring a missing job = %v, %v", done, err)
 	}
 	usageMatches(t, e, "mbxA")
@@ -259,7 +259,7 @@ func TestSharedUnsealableCopyEnds(t *testing.T) {
 func TestSharedOwnCopyLayouts(t *testing.T) {
 	setup := func(t *testing.T) (*sharedv2test.Env, *mailbox.Store) {
 		e := sharedv2test.Setup(t)
-		if err := mailbox.PrepareShared(context.Background(), org, owner("mbxA"), limits, true); err != nil {
+		if _, err := mailbox.PrepareShared(context.Background(), org, owner("mbxA"), limits, true); err != nil {
 			t.Fatal(err)
 		}
 		s, err := mailbox.OpenShared(context.Background(), org, owner("mbxA"), limits)
@@ -326,6 +326,18 @@ func TestSharedOwnCopyLayouts(t *testing.T) {
 			}, func() int64 { return stored(t, e) })
 		usageMatches(t, e, "mbxA")
 	})
+	t.Run("objects outside transactions", func(t *testing.T) {
+		mailbox.CheckObjectsOutsideTransactions(t, func() (*mailbox.Store, func() int, func(int64)) {
+			e, s := setup(t)
+			return s, func() int {
+					return int(e.Int(t, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state LIKE 'idle in transaction%'`))
+				}, func(id int64) {
+					if _, err := e.Super.Exec(context.Background(), `INSERT INTO kypost_mail.shared_reads (org_id, mailbox_id, member, message_id) VALUES ($1, 'mbxA', 'm1', $2)`, org, id); err != nil {
+						t.Fatal(err)
+					}
+				}
+		})
+	})
 	t.Run("members get no grant", func(t *testing.T) {
 		_, s := setup(t)
 		mailbox.CheckOwnCopiesGrantMembersNothing(t, s)
@@ -339,7 +351,7 @@ func TestSharedReturnedMail(t *testing.T) {
 			return raw, nil, func() {}, nil
 		}))
 		e := sharedv2test.Setup(t)
-		if err := mailbox.PrepareShared(context.Background(), org, owner("mbxA"), limits, true); err != nil {
+		if _, err := mailbox.PrepareShared(context.Background(), org, owner("mbxA"), limits, true); err != nil {
 			t.Fatal(err)
 		}
 		open := func() *mailbox.Store {

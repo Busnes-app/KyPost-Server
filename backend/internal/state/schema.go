@@ -348,7 +348,8 @@ CREATE INDEX IF NOT EXISTS agent_tokens_user ON agent_tokens(user_id);
 -- KyCalendar sealed sends (calendar_sealed.go): the client's random message ID, its user, the
 -- native outbox job that carries it (mailbox '' for an IMAP send, which keeps nothing) and
 -- the payload's expiry in Unix seconds. No content. Deduplicates until expires_at, then the
--- sweeper ends and compacts the job and deletes the row.
+-- sweeper ends and compacts the job and deletes the row. Version 2 has more columns
+-- (additiveColumns) and keeps the end for 30 days.
 CREATE TABLE IF NOT EXISTS calendar_sealed_sends (
 	message_id TEXT PRIMARY KEY,
 	user_id    TEXT NOT NULL,
@@ -357,6 +358,30 @@ CREATE TABLE IF NOT EXISTS calendar_sealed_sends (
 	expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS calendar_sealed_sends_expiry ON calendar_sealed_sends(expires_at);
+-- The limits of calendar mail to guests outside Krotri (calendar_limits.go): a guest's open
+-- invitations, and what was counted in the last 24 hours. event and address are keyed hashes.
+CREATE TABLE IF NOT EXISTS calendar_open_invites (
+	event   TEXT PRIMARY KEY,
+	user_id TEXT NOT NULL,
+	org     TEXT NOT NULL,
+	address TEXT NOT NULL,
+	repeats INTEGER NOT NULL,
+	ends    INTEGER NOT NULL,
+	reached INTEGER NOT NULL,
+	changes INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS calendar_open_invites_user ON calendar_open_invites(user_id);
+CREATE INDEX IF NOT EXISTS calendar_open_invites_ends ON calendar_open_invites(ends);
+CREATE TABLE IF NOT EXISTS calendar_invite_counts (
+	id      TEXT PRIMARY KEY,
+	kind    TEXT NOT NULL,
+	event   TEXT NOT NULL,
+	user_id TEXT NOT NULL,
+	org     TEXT NOT NULL,
+	address TEXT NOT NULL,
+	at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS calendar_invite_counts_at ON calendar_invite_counts(at);
 -- Out-of-office replies: one row per original message answered (key is a
 -- hash of the mailbox and Message-ID) and per sender last answered. See
 -- out_of_office.go.
@@ -599,6 +624,15 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	// The replica instance that claimed a sending or drafting row; "" is a SQLite process.
 	{"scheduled_sends", "claimant", "TEXT NOT NULL DEFAULT ''"},
 	{"ses_events", "complaint_principal", "TEXT"},
+	// Version 2 of KyCalendar's sealed send (CalendarSend); event '' is a row of version 1.
+	{"calendar_sealed_sends", "event", "TEXT NOT NULL DEFAULT ''"},
+	{"calendar_sealed_sends", "state", "TEXT NOT NULL DEFAULT ''"},
+	{"calendar_sealed_sends", "code", "TEXT NOT NULL DEFAULT ''"},
+	{"calendar_sealed_sends", "queued", "INTEGER NOT NULL DEFAULT 0"},
+	{"calendar_sealed_sends", "claimed_at", "INTEGER NOT NULL DEFAULT 0"},
+	{"calendar_sealed_sends", "busy_since", "INTEGER NOT NULL DEFAULT 0"},
+	{"calendar_sealed_sends", "arrival", "INTEGER NOT NULL DEFAULT 0"},
+	{"calendar_sealed_sends", "kind", "TEXT NOT NULL DEFAULT ''"},
 	{"spam_report_intents", "move_next_attempt_at", "BIGINT NOT NULL DEFAULT 0"},
 	{"spam_report_cancel_fences", "move_next_attempt_at", "BIGINT NOT NULL DEFAULT 0"},
 	{"send_ledger", "external_recipients", "INTEGER NOT NULL DEFAULT 0"},
@@ -715,6 +749,11 @@ const (
 // imports, metadata writes or creating instance storage. SQLite may maintain
 // existing live WAL shared-memory companions, as for other advisory inspectors.
 func OpenReadOnly(baseDir string) (*Store, error) {
+	if s, shared, err := openTenant(baseDir, false); err != nil {
+		return nil, errors.New("existing instance state unavailable")
+	} else if shared {
+		return s, nil
+	}
 	path := filepath.Join(baseDir, "state.db")
 	var db *sql.DB
 	var err error

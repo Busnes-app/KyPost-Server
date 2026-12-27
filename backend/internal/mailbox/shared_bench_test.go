@@ -89,7 +89,7 @@ func seedCell(t *testing.T, n, rows, bodyBytes, partitions int) *benchCell {
 					return
 				}
 				org, o := benchMailbox(i)
-				if err := mailbox.PrepareShared(ctx, org, o, limits, true); err != nil {
+				if _, err := mailbox.PrepareShared(ctx, org, o, limits, true); err != nil {
 					errs <- err
 					return
 				}

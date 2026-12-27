@@ -204,7 +204,7 @@ jobs:
 
   # internal/api is one package of ~1,400 serial tests (TestMain sets global
   # hash parameters), so the -race default profile is split by test name:
-  # sorted, then dealt round-robin across 4 shards. Each shard is its own
+  # sorted, then dealt round-robin across 6 shards. Each shard is its own
   # process with its own TestMain, and a test added later lands in a shard
   # without editing this file.
   # Both profiles run every test: strong-key is docs/STRONG-CRYPTO.md
@@ -219,10 +219,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { profile: default, shard: 1, shards: 4, race: "-race" }
-          - { profile: default, shard: 2, shards: 4, race: "-race" }
-          - { profile: default, shard: 3, shards: 4, race: "-race" }
-          - { profile: default, shard: 4, shards: 4, race: "-race" }
+          - { profile: default, shard: 1, shards: 6, race: "-race" }
+          - { profile: default, shard: 2, shards: 6, race: "-race" }
+          - { profile: default, shard: 3, shards: 6, race: "-race" }
+          - { profile: default, shard: 4, shards: 6, race: "-race" }
+          - { profile: default, shard: 5, shards: 6, race: "-race" }
+          - { profile: default, shard: 6, shards: 6, race: "-race" }
           - { profile: strong-key, shard: 1, shards: 1, race: "" }
     env:
       GODEBUG: ${{ matrix.profile == 'strong-key' && 'fips140=on' || '' }}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"io"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/groups"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/rules"
@@ -387,6 +389,15 @@ func (s *Server) withUserStoreForRevocation(userID string, action func(*state.St
 			return err
 		}
 		return action(store)
+	}
+	// Until the ledger records this account's source nothing was ever admitted to its store, and
+	// once recorded a source is never cleared: there is nothing to revoke in it.
+	a, ok, err := s.ssoLifecycle.NativeAssignment(u.NativeMailboxIssuer, u.SSOSub)
+	if err != nil {
+		return err
+	}
+	if ok && a.Source == "" && u.NativeMailboxSource != "" && a.Owner == (mailbox.Owner{Issuer: u.NativeMailboxIssuer, Subject: u.SSOSub, Mailbox: u.ID}) {
+		return nil
 	}
 	if err := s.ssoLifecycle.ValidateNativeUserOwnership(s.stateDir, u); err != nil {
 		return err
@@ -808,16 +819,19 @@ func (s *Server) invalidateUserMail(userID string) {
 // lookupUserBySubscriber maps a per-user subscriber ID back to its owning
 // user, for the unauthenticated native-register endpoint. The in-memory
 // index is lazily rebuilt on a miss so a subscriber ID minted after server
-// start is still found without a restart.
-func (s *Server) lookupUserBySubscriber(subscriberID string) (string, bool) {
+// start is still found without a restart. An error is "unknown", never "nobody's".
+func (s *Server) lookupUserBySubscriber(ctx context.Context, subscriberID string) (string, bool, error) {
 	subscriberID = strings.TrimSpace(subscriberID)
 	if subscriberID == "" {
-		return "", false
+		return "", false, nil
+	}
+	if userID, ok, shared, err := lookupUserByRouteShared(ctx, state.RouteSubscriber, subscriberID); shared || err != nil {
+		return userID, ok, err
 	}
 	s.userMu.Lock()
 	if userID, ok := s.subIndex[subscriberID]; ok {
 		s.userMu.Unlock()
-		return userID, true
+		return userID, true, nil
 	}
 	s.userMu.Unlock()
 
@@ -826,7 +840,7 @@ func (s *Server) lookupUserBySubscriber(subscriberID string) (string, bool) {
 	s.userMu.Lock()
 	defer s.userMu.Unlock()
 	userID, ok := s.subIndex[subscriberID]
-	return userID, ok
+	return userID, ok, nil
 }
 
 // knownUserIDs lists every account with a per-user state directory. The
@@ -880,7 +894,8 @@ func (s *Server) rescanSubscriberIndex() {
 //
 // On Postgres every server asks the database's list (dbbackend.DeviceAccount) and
 // keeps nothing in memory; errDevicesUnlisted means that the list is not complete yet,
-// so an ID it lacks may still be somebody's. On SQLite the index below is lazily
+// so an ID it lacks may still be somebody's. On the shared_v2 layout the table of phones
+// answers itself (lookupUserByRouteShared) and nothing is unlisted. On SQLite the index below is lazily
 // rebuilt on a miss, mirroring lookupUserBySubscriber.
 func (s *Server) lookupUserByDevice(ctx context.Context, deviceID string) (string, bool, error) {
 	deviceID = strings.TrimSpace(deviceID)
@@ -888,6 +903,9 @@ func (s *Server) lookupUserByDevice(ctx context.Context, deviceID string) (strin
 		return "", false, nil
 	}
 	if dbbackend.Postgres() {
+		if userID, ok, shared, err := lookupUserByRouteShared(ctx, state.RouteDevice, deviceID); shared || err != nil {
+			return userID, ok, err
+		}
 		userID, unfinished, err := dbbackend.DeviceAccount(ctx, s.usersStateDir(), deviceID)
 		if err == nil && unfinished {
 			err = errDevicesUnlisted
@@ -1242,7 +1260,7 @@ func (s *Server) revokeSharedCredentials(ctx context.Context, userIDs []string, 
 		return err
 	}
 	if tokenErr := s.globalStore.DeleteUserAgentTokens(ctx, userIDs...); tokenErr != nil {
-		s.logger.Error("failed to revoke agent tokens", "user_id", userIDs[0], "accounts", strconv.Itoa(len(userIDs)), "error", tokenErr.Error())
+		s.logger.Error("failed to revoke agent tokens", "user_id", userIDs[0], "accounts", strconv.Itoa(len(userIDs)), "error", logging.WithoutAddresses(tokenErr.Error()))
 		err = errors.Join(err, fmt.Errorf("revoke AI agent tokens: %w", tokenErr))
 	}
 	return err
@@ -1368,7 +1386,7 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 		}
 		return nil
 	}); err != nil {
-		s.logger.Error("failed to revoke carddav credential", "user_id", u.ID, "error", err.Error())
+		s.logger.Error("failed to revoke carddav credential", "user_id", u.ID, "error", logging.WithoutAddresses(err.Error(), u.Username))
 		errs = append(errs, fmt.Errorf("remove CardDAV credential: %w", err))
 	}
 	// Cut off the linked SSO identity — by flag, and only for an account that
@@ -1385,7 +1403,7 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 	// record is gone, which is nothing left to revoke.
 	if u.HasLocalCredential() && !preserveSSOLink {
 		if err := s.users.RevokeSSOLink(u.ID); err != nil && !errors.Is(err, users.ErrNotFound) {
-			s.logger.Error("failed to revoke sso link", "user_id", u.ID, "error", err.Error())
+			s.logger.Error("failed to revoke sso link", "user_id", u.ID, "error", logging.WithoutAddresses(err.Error(), u.Username))
 			errs = append(errs, fmt.Errorf("revoke SSO link: %w", err))
 		}
 	} else if u.SSOSub != "" && !preserveSSOLink {
@@ -1487,7 +1505,7 @@ func (s *Server) revokeUserDevices(ctx context.Context, userID string, why devic
 func (s *Server) revokePairingTokens(store *state.Store, userID string) error {
 	previous, err := store.RotateSubscriberID()
 	if err != nil {
-		s.logger.Error("failed to rotate subscriber id", "user_id", userID, "error", err.Error())
+		s.logger.Error("failed to rotate subscriber id", "user_id", userID, "error", logging.WithoutAddresses(err.Error()))
 		return fmt.Errorf("rotate subscriber id: %w", err)
 	}
 	if previous != "" {

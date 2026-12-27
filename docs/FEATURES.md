@@ -2,7 +2,7 @@
 
 The full feature list; [README.md](../README.md#features) has the summary.
 
-- Web reader: keep the sender and Reply visible, expand full message details and keywords, and use More actions for archive, snooze, flag, read/unread, spam, print, remote content and delete. Remote content remains blocked until explicitly enabled for that message.
+- Web reader: keep the sender and Reply visible, expand full message details and keywords, and use More actions for archive, snooze, flag, read/unread, spam, print, remote content and delete. HTML mail keeps its sender's layout; mail with its own colours is shown on white paper in every theme. Remote images remain blocked, with a bar above the message, until explicitly enabled for that message.
 
 - Repeatable installer setup: runtime-owned `apply-setup --file [--check]` and capability discovery preserves existing SSO/webhook/domain/recovery configuration and returns a secret-free JSON report. Target-held credential file references avoid installer secret copies. `setup-status` lists configuration blockers and external acceptance checks. See [clean installation](INSTALLER_SETUP.md).
 

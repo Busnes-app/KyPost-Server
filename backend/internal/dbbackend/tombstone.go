@@ -66,7 +66,8 @@ func TombstoneDir(ctx context.Context, path string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, `SELECT schema FROM kypost_catalog.stores WHERE left(path,length(?))=? AND kind<>? ORDER BY path`, prefix, prefix, purgedKind)
+	// The rows first and in path order, then the schemas, as Stage and Unstage lock them.
+	rows, err := tx.QueryContext(ctx, `SELECT schema FROM kypost_catalog.stores WHERE left(path,length(?))=? AND kind<>? ORDER BY path FOR UPDATE`, prefix, prefix, purgedKind)
 	if err != nil {
 		return err
 	}

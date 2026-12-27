@@ -281,7 +281,7 @@ func TestRuntimeDeniedOtherTenantIngressAndFixedTables(t *testing.T) {
 	}
 	wantDenied(t, rtx, "42501", `SELECT count(*) FROM kypost_mail.messages`)
 	wantDenied(t, rtx, "42501", `SELECT count(*) FROM kypost_state.sessions`)
-	wantDenied(t, rtx, "42501", `SELECT kypost_mail.sys_dirty_mailboxes(0, 10)`)
+	wantDenied(t, rtx, "42501", `SELECT kypost_mail.sys_unsettled_mailboxes(0, '', '', 10)`)
 }
 
 // Within one org, an account's scope capability writes only its own rows of

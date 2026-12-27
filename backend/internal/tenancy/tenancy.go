@@ -408,14 +408,15 @@ func Empty(accounts int, configDir, stateDir string) (bool, error) {
 			return false, nil
 		}
 	}
-	for _, path := range []string{filepath.Join(configDir, "native-authority.db"), filepath.Join(stateDir, "receiving", "ingress.db")} {
+	// The first row each of the two databases gets: provisioning creates them empty.
+	for path, table := range map[string]string{filepath.Join(configDir, "native-authority.db"): "meta", filepath.Join(stateDir, "receiving", "ingress.db"): "limits"} {
 		pg, err := dbbackend.Held(path)
 		if err != nil {
 			return false, err
 		}
 		held := false
 		if pg {
-			held, err = dbbackend.Exists(path)
+			held, err = dbbackend.Used(path, table)
 		} else if _, err = os.Lstat(path); err == nil {
 			held = true
 		} else if errors.Is(err, os.ErrNotExist) {

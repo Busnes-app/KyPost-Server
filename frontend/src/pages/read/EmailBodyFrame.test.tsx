@@ -80,7 +80,40 @@ describe("EmailBodyFrame document", () => {
   });
 });
 
+describe("EmailBodyFrame content policy", () => {
+  // Whether a browser obeys it is proven in browser/email-html.spec.mjs.
+  const policy = () => /^<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="([^"]+)">/.exec(frame().getAttribute("srcdoc") ?? "")?.[1];
+
+  it("comes before everything else in the document and lets nothing load", () => {
+    render(<EmailBodyFrame html="<p>hi</p>" />);
+    expect(policy()).toBe("default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'");
+  });
+
+  it("opens up for pictures only, once the reader asks for them", () => {
+    render(<EmailBodyFrame html="<p>hi</p>" remoteImages />);
+    expect(policy()).toBe("default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; base-uri 'none'; form-action 'none'");
+  });
+});
+
 describe("EmailBodyFrame colours", () => {
+  it("shows a message with its own colours on white paper, whatever the theme", () => {
+    document.documentElement.style.setProperty("--ink-strong", "#e8e8ea");
+    document.documentElement.style.setProperty("--bg", "#1a1a1e");
+    render(<EmailBodyFrame html="<p>hi</p>" paper />);
+    const srcdoc = frame().getAttribute("srcdoc") ?? "";
+    expect(srcdoc).toContain("color:#111111;background:#ffffff");
+    expect(srcdoc).not.toContain("#e8e8ea");
+    expect(srcdoc).not.toContain("#1a1a1e");
+  });
+
+  it("fills the page with the message's own ground, and only with a plain colour", () => {
+    const { unmount } = render(<EmailBodyFrame html="<p>hi</p>" paper ground="rgb(16, 20, 24)" />);
+    expect(frame().getAttribute("srcdoc")).toContain("background:rgb(16, 20, 24)");
+    unmount();
+    render(<EmailBodyFrame html="<p>hi</p>" paper ground="red}body{display:none" />);
+    expect(frame().getAttribute("srcdoc")).toContain("color:#111111;background:#ffffff");
+  });
+
   it("uses the app's theme colours rather than system keywords", () => {
     // `color: CanvasText` with `color-scheme: normal` resolves to black over a
     // frame backed by the app's --bg. The default theme is #1a1a1e, so every
@@ -134,8 +167,8 @@ describe("EmailBodyFrame sizing", () => {
   it("caps the height a message can demand", async () => {
     // The measured height feeds back into the frame's own containing block, so
     // a percentage-sized element grows the frame which grows the element. The
-    // sanitizer strips style/class/id, but DOMPurify allows the presentational
-    // `height` attribute, so `<table height="150%">` is a render loop a sender
+    // cleaner refuses CSS heights that follow the frame, but DOMPurify allows the
+    // presentational `height` attribute, so `<table height="150%">` is a render loop a sender
     // can post. Simulate a body that reports a runaway scrollHeight.
     let observerCallback: ResizeObserverCallback | undefined;
     class RO {

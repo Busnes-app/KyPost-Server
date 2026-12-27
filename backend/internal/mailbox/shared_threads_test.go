@@ -828,14 +828,26 @@ func TestSharedLostBody(t *testing.T) {
 		}
 		return len(m)
 	}
-	if n, _, err := s.LostBodies(ctx); err != nil || n != 1 || missing() != 1 {
-		t.Fatalf("%d lost bodies, %d mailboxes listed: %v", n, missing(), err)
+	if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.mailbox_dirty SET settled_seq = dirty_seq`); err != nil {
+		t.Fatal(err)
+	}
+	due := func() int {
+		t.Helper()
+		d, err := mailbox.UnsettledMailboxesShared(ctx, mailbox.DirtyMailbox{}, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(d)
+	}
+	if n, _, err := s.LostBodies(ctx); err != nil || n != 1 || missing() != 1 || due() != 0 {
+		t.Fatalf("%d lost bodies, %d mailboxes listed, %d due: %v", n, missing(), due(), err)
 	}
 	if _, err := o.Write(ctx, key, bigThreadMsg("<b@x.test>"), 0); err != nil {
 		t.Fatal(err)
 	}
-	if n, _, err := s.LostBodies(ctx); err != nil || n != 0 || missing() != 0 {
-		t.Fatalf("%d lost bodies, %d mailboxes listed after the restore: %v", n, missing(), err)
+	// Back: the poller passes the mailbox again, to encrypt what it stepped over.
+	if n, _, err := s.LostBodies(ctx); err != nil || n != 0 || missing() != 0 || due() != 1 {
+		t.Fatalf("%d lost bodies, %d mailboxes listed, %d due after the restore: %v", n, missing(), due(), err)
 	}
 }
 

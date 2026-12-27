@@ -21,7 +21,8 @@ const schemaBytesCacheTTL = 5 * time.Second
 // quota. Shared-volume writers and pinned WAL during recovery still need an
 // operator volume quota; never evict accepted mail to meet a byte budget.
 //
-// On Postgres the bytes are the schema's relations; the database's disk is the server's.
+// On Postgres the bytes are the schema's relations without the calendar's, which have bounds of
+// their own (calendar_parts.go) and never refuse a mail; the database's disk is the server's.
 // Cache the catalog scan briefly while well below physicalLimit, conservatively
 // adding admitted growth between refreshes and bypassing the cache near the ceiling.
 func (s *Store) physicalBytes() (int64, error) {
@@ -33,7 +34,7 @@ func (s *Store) physicalBytes() (int64, error) {
 				return est, nil
 			}
 		}
-		measured := dbbackend.SchemaBytes(s.db)
+		measured := dbbackend.SchemaBytes(s.db, calendarOwnerTables[:]...)
 		s.schemaBytesVal.Store(measured)
 		s.schemaBytesAdded.Store(0)
 		s.schemaBytesAt.Store(now)

@@ -1,6 +1,6 @@
 // The gopenpgp WebAssembly engine. scripts/build-pgp-wasm.sh writes the module
 // and its toolchain's wasm_exec.js to .pgp-wasm/; Vite gives both hashed names.
-import { NoMessageKeyError, PgpEngineLoadError, type KeyInfo, type PgpEngine, type SignatureCheck } from "./pgpEngine";
+import { NoMessageKeyError, PgpEngineLoadError, type KeyInfo, type MessageKey, type PgpEngine, type SignatureCheck } from "./pgpEngine";
 import { fetchPinned } from "./wasmPin";
 
 type Result = { error?: string } & Record<string, unknown>;
@@ -66,10 +66,22 @@ export const wasmEngine: PgpEngine = {
       if (err instanceof Error && err.message === "passphrase required") {
         throw new Error("This key is passphrase-protected. Enter its passphrase to import it.");
       }
+      if (err instanceof Error && err.message === "this key only calculates address keys") {
+        throw new Error("This key can't be used for mail. Choose another one.");
+      }
       throw err;
     }
   },
   inspect: async (key) => (await call("inspect", { key: bytes(key) })) as unknown as KeyInfo,
+  newAddressSecret: async () => {
+    const r = await call("newAddressSecret", {});
+    return { armoredPrivateKey: r.privateKey as string, fingerprint: r.fingerprint as string };
+  },
+  addressKey: async ({ secret, address, version }) => {
+    const r = await call("addressKey", { secret: bytes(secret), address, version });
+    return { armoredPrivateKey: r.privateKey as string, fingerprint: r.fingerprint as string, subkey: r.subkey as string };
+  },
+  messageKeys: async (message) => (await call("messageKeys", { message: bytes(message) })).keys as MessageKey[],
   encrypt: async ({ text, encryptionKeys, signingKey }) =>
     (await call("encrypt", { data: bytes(text), encryptionKeys: encryptionKeys.map(bytes), signingKey: signingKey ? bytes(signingKey) : undefined })).message as string,
   signDetached: async (data, signingKey) => {

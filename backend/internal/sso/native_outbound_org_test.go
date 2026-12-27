@@ -146,7 +146,7 @@ func TestNativeOutboundHoldsANotServedOrg(t *testing.T) {
 	if _, err := sender.Submit(ctx, u.ID, sealedID, 0); !errors.Is(err, ErrNativeOutboundHeld) {
 		t.Fatalf("sealed job: Submit %v, want held", err)
 	}
-	if done, err := sender.Expire(ctx, u.ID, sealedID, time.Unix(sealedJob.ExpiresAt, 0)); !done || err != nil {
+	if _, done, err := sender.Expire(ctx, u.ID, sealedID, time.Unix(sealedJob.ExpiresAt, 0)); !done || err != nil {
 		t.Fatalf("held sealed job not expired: %v %v", done, err)
 	}
 	if statuses, _, err := sender.Status(ctx, u.ID, sealedID); err != nil || len(statuses) != 1 || statuses[0].State != "failed" {

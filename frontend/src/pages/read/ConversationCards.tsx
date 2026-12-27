@@ -1,8 +1,7 @@
 import { useState } from "react";
 import { getJSON, toErrorMessage } from "../../api/client";
-import { processEmailHtml } from "../../lib/emailHtml";
-import { EmailBodyFrame } from "./EmailBodyFrame";
 import { formatReaderTime, senderName } from "./format";
+import { MailBody } from "./MailBody";
 import type { SentMember } from "./conversations";
 import type { InboxEmail } from "./types";
 
@@ -72,7 +71,7 @@ function SentCard({ message }: { message: SentMember }) {
       {error ? <p className="notice notice-error">{error}</p> : null}
       {!body && !error ? <p className="conversation-card-snippet">Loading message…</p> : null}
       {body && body.bodyMode === "html" && body.body ? (
-        <EmailBodyFrame className="email-reader-body-frame" html={processEmailHtml(body.body, false)} />
+        <MailBody body={body.body} />
       ) : body ? (
         <pre className="email-reader-body-block">{body.body || `No readable body here. Open it in ${message.mailbox} to read it.`}</pre>
       ) : null}

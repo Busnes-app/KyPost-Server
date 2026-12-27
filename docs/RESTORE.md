@@ -501,10 +501,12 @@ Before you start, have ready:
   | Where | What needs one |
   | --- | --- |
   | KyPost | challenge, repair, release, and `confirm` if you need it |
-  | KyIdentity | each part, and each statement for the release |
+  | KyPost, hosted | the members of each shared mailbox |
+  | KyIdentity | the resync, each part, and each statement for the release |
 
-  With 1,050 people, so two parts, that is three or four at KyPost and three at KyIdentity.
-  The resync needs an administrator's session at KyIdentity, but no confirmation.
+  With 1,050 people, so two parts, that is three or four at KyPost and four at KyIdentity, and one
+  more for each shared mailbox. An older KyIdentity asks for none before the resync.
+  If KyIdentity says "Too many requests", wait a minute and a half and press Continue again.
 
 On a hosted cell, the status asks for an "active local-password administrator" under `P6` and in
 `nextSteps`. That is only for self-hosted servers; your staff administrator is right.
@@ -530,8 +532,9 @@ all the same: it uses evidence version 2. Version 1, for self-hosted servers wit
 people, is refused by KyIdentity until the connection works again.
 
 **Hosted: confirm the members of the shared mailboxes before the release**
-([how](OPERATIONS.md#access-that-the-report-lists)). The mailbox of an owner who was deleted since
-the backup passes only to somebody on a confirmed list, before or after the repair.
+([how](#confirming-the-members-of-a-shared-mailbox)). The mailbox of an owner who was deleted since
+the backup passes only to somebody on a confirmed list, before or after the repair. If the owner
+was **erased** since then, the release is refused until the list is saved.
 
 1. **Challenge.** `POST /api/admin/native-recovery/challenge` with `{systemId, keyFingerprint}`,
    self-hosted also `authSecret`: the ID of the connection and the fingerprint from above.
@@ -617,10 +620,22 @@ KyPost does with each person what KyIdentity signed:
 | no record | the release waits until an update comes or you confirm; then paused |
 
 **Phones after a restore.** The phones of everybody with a mailbox on this server have to sign in or be
-paired again: the restore removes them. **No phone is told to erase its mail**, also not one that was removed after the backup, or whose
-owner has left: KyPost no longer knows about the removal. Such a phone gets nothing new, but keeps
+paired again: the restore removes them. It keeps a note of each for 100 days: the phone's ID, the hash
+of its secret, the account, the KyIdentity sign-in it belonged to with the time of that, and the day.
+A note lets nobody in. It only lets the server answer that phone:
+
+| When | What the phone hears |
+| --- | --- |
+| while the restore hold stands | try again later |
+| afterwards, if its person has access | sign in again; it keeps its mail |
+| afterwards, if their access ended or they were deleted | erase the mail |
+
+**One phone somebody removed after the backup is not told to erase its mail** when its person still has
+access: KyPost no longer knows about that removal. Such a phone gets nothing new, but keeps
 what it had already stored. So tell people to remove a lost phone again, in case it was
-paired again since, and to erase it with the phone's own remote erase.
+paired again since, and to erase it with the phone's own remote erase. The same is true for a phone
+that was paired after the backup, and for one from a backup made by a version before this one that had
+no place for the note.
 
 #### Confirming a step on a hosted cell
 
@@ -650,14 +665,14 @@ post = async (url, body, more = {}) => {
   const text = await r.text();
   try { return { status: r.status, answer: JSON.parse(text) }; } catch { return { status: r.status, answer: text }; }
 };
-step = async (name, fields) => {
-  const url = '/api/admin/native-recovery/' + name, body = JSON.stringify(fields), first = await post(url, body);
+step = async (name, fields, more = {}) => {
+  const url = name[0] === '/' ? name : '/api/admin/native-recovery/' + name, body = JSON.stringify(fields), first = await post(url, body, more);
   if (first.answer.error !== 'sso_step_up_required') return first;
   const { challenge } = first.answer, start = await post('/api/auth/oidc/step-up', JSON.stringify({ challenge }));
   if (!start.answer.authorizeUrl) return start;
   if (!window.open(start.answer.authorizeUrl)) return 'The browser blocked the new tab. Allow it for this address and send the step again.';
   alert('Confirm in the new tab. Press OK here when it has closed or says "Identity confirmed".');
-  return post(url, body, { 'X-Kypost-Step-Up': challenge });
+  return post(url, body, { ...more, 'X-Kypost-Step-Up': challenge });
 };
 look = async () => (await fetch('/api/admin/native-recovery/status')).json();
 file = () => new Promise((done) => {
@@ -678,6 +693,41 @@ file = () => new Promise((done) => {
   `{"nonce":"…","subjects":["…"]}` from the challenge, and send
   `step('evidence', { ...await file(), authSecret: '…' })`.
 
+#### Confirming the members of a shared mailbox
+
+The restore takes every list of members away, because it can't know who lost access after the
+backup. The report of `fence-restored-database` has the old lists under `sharedMailboxes`: `org`,
+`mailbox` and `members`, all as IDs. There is no page for this; use the functions above.
+
+1. Look up who the IDs are, for one organisation at a time:
+
+   ```js
+   org = { 'X-Ky-Org': 'ORG' }
+   await (await fetch('/api/admin/mailboxes', { headers: org })).json()  // the mailboxes: addresses, and the owner as "user"
+   await (await fetch('/api/users', { headers: org })).json()            // the people: "id" and "ssoUsername"
+   ```
+2. **Ask the organisation's administrator who should have access today**, by name. Don't save the
+   old list unchecked: it may hold somebody whose access was taken away since the backup.
+   Whoever is on the list can read new mail of the mailbox, and the member with the oldest
+   account becomes its owner if the owner is gone.
+3. Save the list. It replaces the whole list and leaves out the owner. Needs a confirmation.
+
+   ```js
+   await step('/api/admin/mailboxes/MAILBOX/members', { members: ['ID', 'ID'] }, org)
+   ```
+
+   If the owner is gone, the mailbox passes on at once: the answer may then name the former owner,
+   and the look-up of step 1 shows the new one.
+
+   An empty list, `members: []`, says that nobody else has access. **The mailbox of an erased
+   owner is then erased too**, with its mail.
+4. Note who confirmed it, and when.
+
+**What the server says.** For an erased owner, KyPost's log says "an erasure waits: confirm who has
+access to the mailbox, or that nobody has", with the mailbox's ID. The status doesn't name it. The
+refusal of the release only says that KyIdentity has not been read in full since the restore. About
+a minute after the last list is saved, KyPost goes on by itself.
+
 #### Signing in again
 
 **After `fence-restored-database` and after the release, wait about half a minute before signing in
@@ -693,7 +743,9 @@ Replaying an already-applied directory revision is insufficient to repair
 restored user access. An older database also rewinds message IDs while retaining
 its namespace: the separate wire-reference generation rejects stale client
 references without changing cryptographic bindings. Outbox recovery preserves interrupted/uncertain claims and quarantines restored
-queued/retryable deliveries; a hold release never requeues them. See [outbox qualification](NATIVE_OUTBOX.md).
+queued/retryable deliveries; a hold release never requeues them. Within about an hour after the release
+they [come back to their senders](NATIVE_OUTBOX.md#messages-that-nobody-confirms), who read that a message
+may have arrived all the same. See [outbox qualification](NATIVE_OUTBOX.md).
 
 Private staging establishes the process-crash publication boundary, not whole-tree
 power-loss durability: extraction does not fsync every restored file/directory.
@@ -752,6 +804,9 @@ organisation that was erased in between may be missing.
    mailbox whose file isn't in the bucket. The command doesn't refuse because of it. If nearly all
    are missing, the prefix, the cell or the bucket is wrong. If some are, look for them in the
    copy first. It looks only for the name; a damaged file shows when the message is opened.
+   If `restoreSeen` is `false`, the mark is one of the files missing from the copy, or it isn't
+   newer than the database's. Check that this is the restored database, then add
+   `--without-restore-mark`.
 7. Run `kypost-server accept-replica-config`, because the bucket is a setting that every replica
    must share.
 8. Start KyPost and [release the cell](#releasing-a-hosted-cell-or-more-than-256-people).

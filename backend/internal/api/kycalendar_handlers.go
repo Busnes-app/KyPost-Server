@@ -22,6 +22,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/outboundscan"
+	"github.com/Busnes-app/kypost-server/backend/internal/processor"
 	"github.com/Busnes-app/kypost-server/backend/internal/sendas"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -51,10 +52,11 @@ func writeITIP(w http.ResponseWriter, status int, code, msg string) {
 }
 
 // handleITIPSend mails an iTIP object for KyCalendar from the user's own
-// mailbox. Signature only; every check below is a refusal KyCalendar records.
+// mailbox. Signature only; every check below is a refusal KyCalendar records. Self-hosted only:
+// a multi-tenant server takes the sealed route.
 func (s *Server) handleITIPSend(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if !s.kycal.Available() {
+	if s.multiTenant() || !s.kycal.Available() {
 		writeITIP(w, http.StatusNotFound, "kycalendar_off", "KyCalendar is not configured on this server")
 		return
 	}
@@ -100,6 +102,33 @@ func refuse(status int, code, msg string) *itipRefusal {
 
 var errUnavailable = refuse(http.StatusServiceUnavailable, "unavailable", "storage unavailable; retry later")
 
+// calendarPerson is whom a KyCalendar call is about.
+type calendarPerson struct{ Issuer, Sub string }
+
+// calendarUser is who's account, once it belongs to the organisation that body names. With the
+// sending_off refusal the account is valid too.
+func (s *Server) calendarUser(body []byte, who calendarPerson) (users.User, config.UserSettings, *itipRefusal) {
+	noUser := refuse(http.StatusNotFound, "no_user", "no active KyPost account for this subject")
+	u, err := s.users.GetBySSOSubIssuer(who.Issuer, who.Sub)
+	switch {
+	case errors.Is(err, users.ErrNotFound) || errors.Is(err, users.ErrNativeAccountConflict):
+		return users.User{}, config.UserSettings{}, noUser
+	case err != nil:
+		return users.User{}, config.UserSettings{}, errUnavailable
+	// Dedicated administrator identities have no mailbox in native mode.
+	case !u.Active || u.Paused || u.SSOLinkRevokedAt != 0 || s.nativeMail && u.Role == users.RoleAdmin || !s.peerOrgAdmit(body, u):
+		return users.User{}, config.UserSettings{}, noUser
+	}
+	settings, err := config.LoadUserSettings(s.userSettingsPath(u.ID))
+	if err != nil {
+		return users.User{}, config.UserSettings{}, errUnavailable
+	}
+	if !settings.KyCalendarOn(s.kycal.DefaultOn()) {
+		return u, settings, refuse(http.StatusConflict, "sending_off", "the user has not let KyCalendar send from their mailbox")
+	}
+	return u, settings, nil
+}
+
 // sendITIP sends KyCalendar's iTIP object, or with sealed set, the object sealed opens to
 // (sealed send, docs/calendar-sealed-send.md): then no Sent copy is filed, the native job
 // expires with the payload, and the message ID is claimed once.
@@ -133,22 +162,9 @@ func (s *Server) sendITIP(ctx context.Context, eventID string, body []byte, seal
 		}
 	}
 
-	u, err := s.users.GetBySSOSubIssuer(req.Issuer, req.Sub)
-	switch {
-	case errors.Is(err, users.ErrNotFound) || errors.Is(err, users.ErrNativeAccountConflict):
-		return refuse(http.StatusNotFound, "no_user", "no active KyPost account for this subject")
-	case err != nil:
-		return errUnavailable
-	// Dedicated administrator identities have no mailbox in native mode.
-	case !u.Active || u.Paused || u.SSOLinkRevokedAt != 0 || s.nativeMail && u.Role == users.RoleAdmin || !s.peerOrgAdmit(body, u):
-		return refuse(http.StatusNotFound, "no_user", "no active KyPost account for this subject")
-	}
-	settings, err := config.LoadUserSettings(s.userSettingsPath(u.ID))
-	if err != nil {
-		return errUnavailable
-	}
-	if !settings.KyCalendarOn(s.kycal.DefaultOn()) {
-		return refuse(http.StatusConflict, "sending_off", "the user has not let KyCalendar send from their mailbox")
+	u, settings, f := s.calendarUser(body, calendarPerson{req.Issuer, req.Sub})
+	if f != nil {
+		return f
 	}
 	// deliver sends the built message and files its Sent copy.
 	var deliver func(wire, sent []byte) *itipRefusal
@@ -494,6 +510,12 @@ func (s *Server) handleKyCalendarSettings(w http.ResponseWriter, r *http.Request
 			http.Error(w, "failed to save settings", http.StatusInternalServerError)
 			return
 		}
+		if !*req.Enabled {
+			if err := s.forgetCalendarKey(r.Context(), ac.UserID); err != nil {
+				// The switch is off. The daemon drops the key with the next part that arrives.
+				s.logger.Error("calendar key not deleted yet", "user_id", ac.UserID, "error", err.Error())
+			}
+		}
 	}
 	settings, err := config.LoadUserSettings(path)
 	if err != nil {
@@ -559,6 +581,19 @@ func (s *Server) handleCalendarRSVP(w http.ResponseWriter, r *http.Request) {
 		writeITIP(w, http.StatusBadRequest, "bad_request", "invalid messageId; refresh the mailbox")
 		return
 	}
+	// KyCalendar answers from the account address, so an invitation to a masked address, or one whose
+	// receipt doesn't say, is answered by mail.
+	if len(settings.MaskedAddresses) > 0 {
+		bodies, err := mailClient.GetMessageBodies(r.Context(), req.Mailbox, []int{uid})
+		if err != nil {
+			writeITIP(w, http.StatusBadGateway, "mailbox_unavailable", "could not read the invitation")
+			return
+		}
+		if to := bodies[uid].DeliveredTo; len(to) == 0 || processor.MaskedReceipt(settings, to) {
+			writeITIP(w, http.StatusConflict, "kycalendar_off", "KyCalendar does not answer for this address; send the reply by mail")
+			return
+		}
+	}
 	info, content, err := mailClient.GetAttachment(r.Context(), req.Mailbox, uid, req.Index)
 	if errors.Is(err, imapadapter.ErrAttachmentNotFound) {
 		writeITIP(w, http.StatusNotFound, "not_found", "invitation not found")
@@ -613,4 +648,6 @@ var rsvpErrors = map[string]string{
 	"bad_partstat": "KyCalendar refused that answer",
 	"conflict":     "the event changed; reload the invitation and answer again",
 	"quota":        "the calendar is full",
+	// Final: the calendar was set up for another address than the account's now.
+	"address_changed": "Your address changed after your calendar was set up. Contact support before you answer.",
 }

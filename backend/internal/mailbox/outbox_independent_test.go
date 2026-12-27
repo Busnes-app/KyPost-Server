@@ -6,6 +6,7 @@ import (
 	"net/textproto"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 )
@@ -92,6 +93,7 @@ func TestNativeOutboxIndependentTerminalCompaction(t *testing.T) {
 	}
 	_, err := s.FileOutboundSent(ctx, outboxMaster, outboxTestID)
 	must(t, err)
+	must(t, s.ReturnOutbound(ctx, outboxMaster, outboxTestID, nil, time.Now(), returnNoticeForTest)) // its account must hear of the refusal first
 	receipt, statuses, _, err := s.ReadOutbound(ctx, outboxMaster, outboxTestID)
 	must(t, err)
 	if receipt.intent == nil || !receipt.Independent || statuses[0].State != "failed" || statuses[1].State != "accepted" {

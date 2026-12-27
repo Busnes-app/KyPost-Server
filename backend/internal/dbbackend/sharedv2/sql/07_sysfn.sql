@@ -103,19 +103,6 @@ AS $fn$
     LIMIT GREATEST(p_limit, 0)
 $fn$;
 
--- #3
-CREATE OR REPLACE FUNCTION kypost_mail.sys_dirty_mailboxes(p_since_seq BIGINT, p_limit INTEGER)
-RETURNS TABLE (org_id TEXT, mailbox_id TEXT, dirty_seq BIGINT)
-LANGUAGE sql STABLE SECURITY DEFINER
-SET search_path = pg_catalog
-AS $fn$
-    SELECT d.org_id, d.mailbox_id, d.dirty_seq
-    FROM kypost_mail.mailbox_dirty AS d
-    WHERE d.dirty_seq > p_since_seq
-    ORDER BY d.dirty_seq
-    LIMIT GREATEST(p_limit, 0)
-$fn$;
-
 -- #4: the distinct mailboxes with a tombstone written before p_before, as
 -- a keyset page on (org, mailbox) after (p_after_org, p_after_mailbox), so
 -- mailboxes whose sweep keeps failing (their tombstones stay due) never
@@ -147,6 +134,48 @@ AS $fn$
     GROUP BY b.org_id, b.mailbox_id
     ORDER BY 1, 2
     LIMIT GREATEST(p_limit, 0)
+$fn$;
+
+-- #4c: the distinct mailboxes with a message that no attempt will end
+-- (Store.UnfinishedOutbound, whose conditions these are; 2 is owedFailed),
+-- paged as #4. p_claimed is the time before which a claim counts as unconfirmed.
+CREATE OR REPLACE FUNCTION kypost_mail.sys_unfinished_outbox_mailboxes(p_claimed BIGINT, p_after_org TEXT, p_after_mailbox TEXT, p_limit INTEGER)
+RETURNS TABLE (org_id TEXT, mailbox_id TEXT)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+    SELECT w.org_id, w.mailbox_id
+    FROM (
+        SELECT d.org_id, d.mailbox_id
+        FROM kypost_mail.outbox_deliveries AS d
+        WHERE d.state = 'submitting' AND d.next_attempt <= p_claimed
+        UNION ALL
+        SELECT d.org_id, d.mailbox_id
+        FROM kypost_mail.outbox_deliveries AS d
+        WHERE (d.state IN ('uncertain', 'quarantined') OR (d.state = 'failed' AND d.next_attempt = 2))
+          AND (d.state <> 'uncertain' OR d.next_attempt <= p_claimed)
+        UNION ALL
+        SELECT o.org_id, o.mailbox_id
+        FROM kypost_mail.outbox AS o
+        WHERE o.sent_reserved = 1
+          AND EXISTS (SELECT 1 FROM kypost_mail.outbox_deliveries AS d
+                      WHERE d.org_id = o.org_id AND d.mailbox_id = o.mailbox_id AND d.job = o.id AND d.state = 'failed')
+    ) AS w
+    WHERE (w.org_id, w.mailbox_id) > (p_after_org, p_after_mailbox)
+    GROUP BY w.org_id, w.mailbox_id
+    ORDER BY 1, 2
+    LIMIT GREATEST(p_limit, 0)
+$fn$;
+
+-- #5b: whether any account holds a sealed Web Push secret, which the start
+-- asks when it cannot read the key they are sealed with.
+CREATE OR REPLACE FUNCTION kypost_user_state.sys_sealed_push_auth()
+RETURNS BOOLEAN
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+    SELECT EXISTS (SELECT 1 FROM kypost_user_state.native_devices AS d WHERE d.auth LIKE 'kpps1:%')
+        OR EXISTS (SELECT 1 FROM kypost_user_state.notifications AS n WHERE n.auth LIKE 'kpps1:%')
 $fn$;
 
 -- #5: the distinct scopes with a snooze due at p_now, as a keyset page on
@@ -469,6 +498,45 @@ BEGIN
 END
 $fn$;
 
+-- #24: blanks what still names who and what the given expunged messages of the
+-- caller's mailbox (its verified mailbox capability) were, outside the mailbox
+-- itself: the sorting decisions of its scope, and the queued phone
+-- notifications of everybody in the organization who reads it. IDs, label,
+-- status, time and a notification's place in its queue stay. A message is also
+-- found by the ID it had before its incoming encryption; one that isn't
+-- expunged is left alone.
+CREATE OR REPLACE FUNCTION kypost_mail.sys_forget_messages(p_ids BIGINT[])
+RETURNS VOID
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_org  TEXT;
+    v_mbx  TEXT;
+    v_ids  TEXT[];
+    v_refs TEXT[];
+BEGIN
+    SELECT c.org_id, c.mailbox_id INTO v_org, v_mbx FROM kypost_rls.verified_mailbox_cap() AS c;
+    IF v_org IS NULL OR v_mbx IS NULL THEN
+        RAISE EXCEPTION 'no verified mailbox capability' USING ERRCODE = '42501';
+    END IF;
+    SELECT pg_catalog.array_agg(x.id::TEXT), pg_catalog.array_agg('n1:' || b.ref_gen_token || ':' || x.id::TEXT) INTO v_ids, v_refs
+    FROM (SELECT m.id FROM kypost_mail.messages AS m
+          WHERE m.org_id = v_org AND m.mailbox_id = v_mbx AND m.id = ANY (p_ids) AND m.body_state = 0
+          UNION
+          SELECT r.source_id FROM kypost_mail.incoming_replacements AS r
+          JOIN kypost_mail.messages AS m ON m.org_id = r.org_id AND m.mailbox_id = r.mailbox_id AND m.id = r.replacement_id
+          WHERE r.org_id = v_org AND r.mailbox_id = v_mbx AND r.replacement_id = ANY (p_ids) AND m.body_state = 0) AS x
+    CROSS JOIN kypost_mail.mailboxes AS b
+    WHERE b.org_id = v_org AND b.mailbox_id = v_mbx;
+    UPDATE kypost_user_state.decisions SET sender = '', sent_to = '', subject = '', detail = ''
+        WHERE org_id = v_org AND scope_id = v_mbx AND message_id = ANY (v_ids)
+          AND (sender <> '' OR sent_to <> '' OR subject <> '' OR detail <> '');
+    UPDATE kypost_user_state.pull_notifications SET title = '', body = '', data = ''
+        WHERE org_id = v_org AND message_ref = ANY (v_refs) AND message_ref <> '' AND data <> '';
+END
+$fn$;
+
 -- #10: retires one mailbox's finished rows past BodyRetention (15 days), the
 -- mailbox being the one the caller's verified mailbox capability names:
 --  - outbox jobs whose every delivery is accepted or failed, with no Sent
@@ -481,7 +549,10 @@ $fn$;
 --    receiving may present that delivery for as long as any bound mailbox's
 --    obligation is open, and a late retry must be answered as delivered,
 --    never stored. Its change events keep revision, ID and removed but lose
---    the folder name.
+--    the folder name. What still names it elsewhere (written while it was being
+--    deleted) is blanked, as its delete does (#24);
+--  - phone notifications queued for this scope before then, whatever the queue's
+--    length. The queue's counter stays, so a phone's place in it stays right.
 -- At most p_limit of each per call; the usage and mailbox_dirty triggers
 -- fire as for any delete. No row locks: neither state can be left once
 -- reached, and a Sent copy named concurrently fails the delete on its FK
@@ -527,6 +598,7 @@ BEGIN
         ORDER BY m.expunged_at, m.id
         LIMIT GREATEST(p_limit, 0)
     ) AS d;
+    PERFORM kypost_mail.sys_forget_messages(v_ids);
     DELETE FROM kypost_mail.shared_reads WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
     DELETE FROM kypost_mail.imported WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
     DELETE FROM kypost_mail.import_verdicts WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
@@ -539,6 +611,8 @@ BEGIN
         WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
     UPDATE kypost_mail.changes SET folder = '' WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
     DELETE FROM kypost_mail.messages WHERE org_id = v_org AND mailbox_id = v_mbx AND id = ANY (v_ids);
+    DELETE FROM kypost_user_state.pull_notifications WHERE org_id = v_org AND scope_id = v_mbx
+        AND created_at < pg_catalog.to_char(pg_catalog.to_timestamp(v_cutoff::DOUBLE PRECISION) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"');
     RETURN QUERY SELECT pg_catalog.cardinality(v_ids)::BIGINT, pg_catalog.cardinality(v_jobs)::BIGINT;
 END
 $fn$;
@@ -572,6 +646,12 @@ DECLARE
 BEGIN
     created := 0;
     dropped := 0;
+    -- A new partition locks scopes for its foreign key after decisions; a writer locks scopes
+    -- first. So take it first here too, or each waits for the other.
+    IF EXISTS (SELECT 1 FROM pg_catalog.generate_series(v_first, v_now / c_week + 4) AS w
+               WHERE pg_catalog.to_regclass('kypost_user_state.decisions_w' || w) IS NULL) THEN
+        LOCK TABLE kypost_user_state.scopes IN SHARE ROW EXCLUSIVE MODE;
+    END IF;
     FOR r IN
         SELECT c.relname, pg_catalog.substring(c.relname, '^decisions_w([0-9]{1,12})$')::BIGINT AS w
         FROM pg_catalog.pg_inherits AS i

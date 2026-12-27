@@ -172,6 +172,9 @@ func TestReceivingInitMultiOnPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, _, err := replica(); !errors.Is(err, errReceivingUninitialised) {
+		t.Fatal("startup after a crash halfway:", err)
+	}
 	if err := runReceivingCommand([]string{"init"}, nil); err != nil {
 		t.Fatal("init after a crash halfway:", err)
 	}
