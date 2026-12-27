@@ -44,7 +44,7 @@ func customAddresses(t *testing.T) (r *receivingRuntime, created []users.User, a
 			listed = append(listed, d)
 		}
 		revision += 10
-		if err := tenancy.ApplyMailDomains(t.Context(), r.tenancy, []string{"test-1"}, listed, now); err != nil {
+		if err := tenancy.ApplyMailDomains(t.Context(), r.tenancy, sso.HoldDomains(r.configDir), []string{"test-1"}, listed, now); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -54,7 +54,7 @@ func customAddresses(t *testing.T) (r *receivingRuntime, created []users.User, a
 	if err := r.tenancy.QueryRow(`SELECT revision FROM orgs WHERE id = ?`, receivingOrgA).Scan(&held); err != nil {
 		t.Fatal(err)
 	}
-	if err := tenancy.SetHolder(t.Context(), r.tenancy, receivingOrgA, created[0].SSOSub, held); err != nil {
+	if err := tenancy.SetHolder(t.Context(), r.tenancy, sso.HoldDomains(r.configDir), receivingOrgA, created[0].SSOSub, held); err != nil {
 		t.Fatal(err)
 	}
 	r.life.Custom = processor.LedgerDomains(r.tenancy, sso.NewStore(r.configDir))
@@ -291,36 +291,129 @@ func TestHostedCustomAddressOwnerMovesBeforeTheMessage(t *testing.T) {
 }
 
 // Mail accepted for one organisation and not yet imported when the domain passes to another one
-// waits in quarantine, also before the ledger's pass has seen the change.
+// waits in quarantine, also before the ledger's pass has seen the change. The same for the
+// mail of its postmaster@ and abuse@, once somebody else is the account holder too.
 func TestHostedCustomDomainPassesBeforeImport(t *testing.T) {
 	r, created, _ := customAddresses(t)
-	deliver(t, r, "passed", "info@acme.example")
-	passDomain(t, r)
-	pass(t, r, "worker")
-	for i := range created {
-		if got := inbox(t, r, created[i]); len(got) != 0 {
-			t.Errorf("member %d has %q", i, got)
+	names := []string{"info", "postmaster", "abuse"}
+	check := func(what, state string, names ...string) {
+		t.Helper()
+		pass(t, r, "worker")
+		for i := range created {
+			if got := inbox(t, r, created[i]); len(got) != 0 {
+				t.Errorf("%s: member %d has %q", what, i, got)
+			}
+		}
+		for _, name := range names {
+			if s := stateOf(t, r, r.gatewayID(), what+name); s != state {
+				t.Errorf("%s: the delivery for %s is %s", what, name, s)
+			}
 		}
 	}
-	if s := stateOf(t, r, r.gatewayID(), "passed"); s != "quarantined" {
-		t.Errorf("the delivery is %s", s)
+	for _, name := range names {
+		deliver(t, r, "passed "+name, name+"@acme.example")
+	}
+	passDomain(t, r)
+	check("passed ", "quarantined", names...)
+	deliver(t, r, "holder postmaster", "postmaster@xn--mller-kva.example")
+	if _, err := r.tenancy.Exec(`UPDATE orgs SET holder = 'somebody-else' WHERE id = ?`, receivingOrgA); err != nil {
+		t.Fatal(err)
+	}
+	check("holder ", "quarantined", "postmaster")
+}
+
+// Mail for postmaster@ and abuse@ reaches the account holder, also while a new revision of the
+// organisation has not named them again.
+func TestHostedCustomDomainHolderMail(t *testing.T) {
+	r, created, _ := customAddresses(t)
+	deliver(t, r, "both", "postmaster@acme.example", "abuse@müller.example", "one@example.test")
+	if _, err := r.tenancy.Exec(`UPDATE orgs SET revision = revision + 1 WHERE id = ?`, receivingOrgA); err != nil {
+		t.Fatal(err)
+	}
+	pass(t, r, "worker")
+	if got := inbox(t, r, created[0]); !slices.Equal(got, []string{"both"}) {
+		t.Errorf("inbox %q", got)
 	}
 }
 
-// Customers' domains are turned off: a message whose recipient was bound before is put off, one
-// accepted before still arrives.
+// A domain or its account holder passes on only when no message is being written for the former
+// one. A read that changes nothing waits for none.
+func TestHostedCustomDomainWaitsForTheImport(t *testing.T) {
+	r, created, apply := customAddresses(t)
+	apply(tenancy.DomainVerified)
+	soon := func() context.Context {
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		t.Cleanup(cancel)
+		return ctx
+	}
+	list := func(ctx context.Context, state string, revision int64) error {
+		var listed []tenancy.MailDomain
+		for i, domain := range []string{"acme.example", "xn--mller-kva.example"} {
+			d := domainBinding(i+1, domain, state, time.Now())
+			d.Revision += revision
+			listed = append(listed, d)
+		}
+		return tenancy.ApplyMailDomains(ctx, r.tenancy, sso.HoldDomains(r.configDir), []string{"test-1"}, listed, time.Now())
+	}
+	var held int64
+	if err := r.tenancy.QueryRow(`SELECT revision FROM orgs WHERE id = ?`, receivingOrgA).Scan(&held); err != nil {
+		t.Fatal(err)
+	}
+	holder := func(ctx context.Context, subject string) error {
+		return tenancy.SetHolder(ctx, r.tenancy, sso.HoldDomains(r.configDir), receivingOrgA, subject, held)
+	}
+	err := r.withAuthority(t.Context(), true, []string{assignment(t, r, created[0]).Owner.Mailbox}, nil, nil, func(context.Context, map[string]sso.NativeAssignment) error {
+		if err := list(soon(), tenancy.DomainRemoved, 100); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("the domains went meanwhile: %v", err)
+		}
+		if err := holder(soon(), "somebody-else"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("another holder meanwhile: %v", err)
+		}
+		return errors.Join(list(t.Context(), tenancy.DomainVerified, 10), holder(t.Context(), created[0].SSOSub))
+	})
+	if err != nil {
+		t.Fatal("nothing changed and yet it waited", err)
+	}
+	if now, err := tenancy.AccountHolder(t.Context(), r.tenancy, receivingOrgA); err != nil || now != created[0].SSOSub {
+		t.Errorf("holder %q %v", now, err)
+	}
+	if err := errors.Join(list(t.Context(), tenancy.DomainRemoved, 100), holder(t.Context(), "somebody-else")); err != nil {
+		t.Fatal(err)
+	}
+	if live, _, err := tenancy.LiveMailDomains(t.Context(), r.tenancy, ""); err != nil || len(live) != 0 {
+		t.Errorf("still live: %+v %v", live, err)
+	}
+}
+
+// Customers' domains are turned off: a message whose recipient was bound before is put off, and
+// one accepted before waits until they are on again.
 func TestHostedCustomDomainsTurnedOff(t *testing.T) {
 	r, created, _ := customAddresses(t)
 	if err := r.bind(t.Context(), "staged", tlsSender, "info@acme.example"); err != nil {
 		t.Fatal(err)
 	}
+	if err := r.bind(t.Context(), "staged holder", tlsSender, "postmaster@acme.example"); err != nil {
+		t.Fatal(err)
+	}
 	deliver(t, r, "accepted", "info@acme.example")
+	deliver(t, r, "holder", "abuse@acme.example")
+	domains, custom := r.customDomains, r.life.Custom
 	r.customDomains, r.life.Custom = nil, nil
-	if err := r.accept(t.Context(), "staged", tlsSender, strings.NewReader(plainMessage)); !errors.Is(err, errDomainCopyOld) {
-		t.Errorf("staged: %v", err)
+	for _, id := range []string{"staged", "staged holder"} {
+		if err := r.accept(t.Context(), id, tlsSender, strings.NewReader(plainMessage)); !errors.Is(err, errDomainCopyOld) {
+			t.Errorf("%s: %v", id, err)
+		}
 	}
 	pass(t, r, "worker")
-	if got := inbox(t, r, created[0]); !slices.Equal(got, []string{"accepted"}) {
+	for _, id := range []string{"accepted", "holder"} {
+		if s := stateOf(t, r, r.gatewayID(), id); s != "pending" || len(inbox(t, r, created[0])) != 0 {
+			t.Errorf("%s decided without knowing: %s", id, s)
+		}
+	}
+	r.customDomains, r.life.Custom = domains, custom
+	pass(t, r, "worker")
+	got := inbox(t, r, created[0])
+	if slices.Sort(got); !slices.Equal(got, []string{"accepted", "holder"}) {
 		t.Errorf("inbox %q", got)
 	}
 }
@@ -378,4 +471,59 @@ func TestCustomDomainIsNotSignedAsOutside(t *testing.T) {
 		t.Fatal(err)
 	}
 	answers("store away", map[string]string{"info@acme.example": unsignedNoDomainList})
+}
+
+// The account holder's mail needs both: the customer's domain, and the platform's, which their
+// own address is on.
+func TestHostedCustomDomainHolderKeyNeedsBothDomains(t *testing.T) {
+	r, created, _ := customAddresses(t)
+	for _, domain := range []string{"acme.example", "xn--mller-kva.example"} {
+		x, _, err := r.life.NativeAddressFor("abuse@" + domain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := r.customDomains.keyDomain(t.Context(), x.Key()); err != nil || got != domain {
+			t.Errorf("%s: %q %v", domain, got, err)
+		}
+		proofs, err := r.verifyDomains(t.Context(), []string{x.Key(), "info@" + domain + "." + sso.HolderScope(x.Key()) + ".invalid"})
+		if err != nil || len(proofs) != 1 || proofs[0].Domain != "example.test" {
+			t.Errorf("%s: proofs %+v %v", domain, proofs, err)
+		}
+	}
+	x, _, err := r.life.NativeAddressFor("abuse@acme.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{assignment(t, r, created[0]).Owner.Mailbox}
+	check := func() error {
+		return r.withAuthority(t.Context(), true, ids, []string{x.Key()}, nil, func(context.Context, map[string]sso.NativeAssignment) error { return nil })
+	}
+	if err := check(); err != nil {
+		t.Error(err)
+	}
+	// A fresh challenge ends the platform domain's proof.
+	if _, err := r.domains.ConfigureDomain(t.Context(), "example.test", created[0].SSOIssuer); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); !errors.Is(err, sso.ErrNativeDomain) {
+		t.Errorf("the platform's domain is not proven: %v", err)
+	}
+}
+
+// An import that failed for another reason does not take the account holder's mail for retired.
+func TestHostedCustomDomainHolderBindingRetires(t *testing.T) {
+	r, created, _ := customAddresses(t)
+	x, _, err := r.life.NativeAddressFor("abuse@acme.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	own := assignment(t, r, created[0]).Owner
+	b := ingress.Binding{Address: x.Key(), Issuer: own.Issuer, Subject: own.Subject, Mailbox: own.Mailbox, Generation: x.Generation}
+	if r.bindingsRetired(t.Context(), []ingress.Binding{b}) {
+		t.Error("retired while the holder has the address")
+	}
+	b.Generation++
+	if !r.bindingsRetired(t.Context(), []ingress.Binding{b}) {
+		t.Error("stands with another generation")
+	}
 }
