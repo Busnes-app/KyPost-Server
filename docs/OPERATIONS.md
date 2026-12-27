@@ -133,7 +133,7 @@ provisioning does, it:
 
 All of it but the last check is one transaction. If it stops, nothing has changed; run it
 again. It may also run again after it finished, until a server has started on the database.
-For later releases and for new keys use `provision` without the switch.
+For later releases and for new keys use [`--later-release`](#a-later-release-that-changes-tables), or `provision` without a switch.
 
 Provisioning, with or without the switch, sets timeouts on the roles, and those hold in
 **every database of the PostgreSQL cluster**. They are too short for servers of the per-store
@@ -149,6 +149,23 @@ kypost-server shared-v2 role-settings --database-url-file <file> per-store
 with the superuser URL. It gives those settings the values of the per-store layout; any other
 value you had set yourself is in the first command's output, for you to set again. It refuses while a KyPost role is
 connected. `shared` in place of `per-store` sets them again.
+
+#### A later release that changes tables
+
+`kypost-server shared-v2 provision --later-release <database> …` is for a database that is in use. Without a
+switch the command provisions whatever database the superuser URL names, an empty one too. With this one it
+
+- refuses unless the superuser URL and `KYPOST_DATABASE_URL` both lead to the database you named, in the same cluster;
+- refuses a database that was never set up;
+- waits up to 90 seconds until no session of a KyPost role is left in the cluster, and refuses with their
+  roles, databases and ages otherwise.
+
+So stop every KyPost process, run it with the new release's image, the daemon's environment and **every** key that is still in
+use (a key that is missing from the files is switched off), then start the new release. It takes about a second on an empty
+cell; a release that rewrites a large table says so in the changelog. It is one transaction: if it stops, nothing has changed, and it may run again at any time.
+It changes no password.
+
+To go back, start the release before again. The database still lists it, and nothing has to be undone. Provisioning with an older image is refused.
 
 #### Load run of the connection pools
 
