@@ -143,7 +143,8 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    for all mail within the last 24 hours, a settled payment and no hold by staff. It runs out 100
    seconds before the oldest of these does, the longest a handover takes. A message already being
    handed over is not called back. The database's clock decides on the first week, on PostgreSQL the
-   same one for all replicas. No review comes first: in its first 7 days a domain reaches at most
+   same one for all replicas. While it and a replica's own differ by more than 5 minutes, that
+   replica sends nothing for these domains, and a day's count is dropped only when both say it is over. No review comes first: in its first 7 days a domain reaches at most
    200 outside recipients a day, all its members together (`state.NewDomainRecipientsPerDay`). That
    count shares the transaction of the member's own limits and is kept under the registrable name
    alone, so another member, organization, binding or subdomain doesn't bring a new one. A retry

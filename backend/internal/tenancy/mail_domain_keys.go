@@ -219,7 +219,14 @@ type DomainKeeper struct {
 // time in the store can be without being wrong.
 const clockSlack = 5 * time.Second
 
-var errSlowClock = errors.New("the store's clock took too long to read")
+// clocksApart is how far the store's clock and this process's may differ. More means that one of
+// them jumped, and nobody can tell which: a day that never passed would end a new domain's count.
+const clocksApart = 5 * time.Minute
+
+var (
+	errSlowClock   = errors.New("the store's clock took too long to read")
+	errClocksApart = errors.New("the store's clock and this server's differ too much")
+)
 
 // onStoreClock is k with the store's clock. What one replica saw counts for another only until
 // a time, so all of them measure by that clock and none by its own. From the one look at it on,
@@ -236,14 +243,17 @@ func (k DomainKeeper) onStoreClock(ctx context.Context) (DomainKeeper, error) {
 	if time.Since(began) > clockSlack {
 		return k, errSlowClock
 	}
-	return k.follow(began, at), nil
+	return k.follow(began, at)
 }
 
 // follow is k with a clock that said at when this process's said began.
-func (k DomainKeeper) follow(began, at time.Time) DomainKeeper {
+func (k DomainKeeper) follow(began, at time.Time) (DomainKeeper, error) {
 	skew := at.Sub(began)
+	if skew.Abs() > clocksApart {
+		return k, errClocksApart
+	}
 	k.skew, k.now = skew, func() time.Time { return began.Add(skew + time.Since(began)) }
-	return k
+	return k, nil
 }
 
 type domainLabel struct {

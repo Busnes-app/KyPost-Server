@@ -134,11 +134,13 @@ func (s *Store) SpendExternalCell(ctx context.Context, id string, recipients, li
 	if err := seedExternalCell(ctx, tx, now); err != nil {
 		return ExternalCellBudget{}, err
 	}
-	// Both ledgers count one day; this pass keeps every other writer out.
-	for _, q := range []string{`DELETE FROM external_cell_send_ledger WHERE at<=?`, `DELETE FROM domain_send_ledger WHERE at<=?`} {
-		if _, err := tx.ExecContext(ctx, q, now-sendDay); err != nil {
-			return ExternalCellBudget{}, err
-		}
+	// Both ledgers count one day; this pass keeps every other writer out. SweepSES says why a
+	// domain's count needs both clocks.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM external_cell_send_ledger WHERE at<=?`, now-sendDay); err != nil {
+		return ExternalCellBudget{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM domain_send_ledger WHERE at<=?`, min(now, ordinary.Unix())-sendDay); err != nil {
+		return ExternalCellBudget{}, err
 	}
 	var used int
 	if err := tx.QueryRowContext(ctx, `SELECT coalesce(sum(recipients),0) FROM external_cell_send_ledger`).Scan(&used); err != nil {
