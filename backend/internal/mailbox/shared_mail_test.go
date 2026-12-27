@@ -305,3 +305,48 @@ func TestSharedNotifyMessage(t *testing.T) {
 		}
 	}
 }
+
+// After a hand-over the former owner reads the sealed mail that was there, but no plaintext,
+// draft or Sent copy, nothing of another mailbox, and nothing once their grants are dropped.
+func TestSharedHandOverGrants(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := context.Background()
+	s, other := sharedStore(t, "mbxA"), sharedStore(t, "mbxB")
+	sealed := importMsg(t, s, "g1", "...", "x")
+	importMsg(t, s, "g2", "plain", "x")
+	gone := importMsg(t, s, "g3", "...", "x")
+	importMsg(t, other, "g1", "...", "x")
+	for i, folder := range []string{"Drafts", "Sent"} {
+		id := importMsg(t, s, "own"+strconv.Itoa(i), "...", "x")
+		if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.messages SET folder = $1 WHERE mailbox_id = 'mbxA' AND id = $2`, folder, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Delete(ctx, "INBOX", gone); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // it is repeated until all of the hand-over is done
+		if err := s.GrantReads(ctx, "former", "..."); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if list, err := s.ListShared(ctx, "former", "INBOX", 0, 10); err != nil || len(list) != 1 || list[0].ID != sealed {
+		t.Fatalf("the former owner reads %+v, %v", list, err)
+	}
+	count := func(s *mailbox.Store, member string, want int) {
+		t.Helper()
+		if n, err := s.ReadGrants(ctx, member); err != nil || n != want {
+			t.Errorf("%s has %d grants, %v; want %d", member, n, err, want)
+		}
+	}
+	count(s, "former", 1)
+	count(other, "former", 0)
+	if err := s.GrantReads(ctx, "another", "..."); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DropReads(ctx, "former"); err != nil {
+		t.Fatal(err)
+	}
+	count(s, "former", 0)
+	count(s, "another", 1)
+}

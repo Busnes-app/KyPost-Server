@@ -716,8 +716,11 @@ export async function setIncomingEncryption(enabled: boolean, password: string, 
   await withSSOStepUp((headers) => putJSON("/api/pgp/incoming", body, headers));
 }
 
-/** One prepared, revision-bound additive conversion; no plaintext crosses this API. */
-export async function upgradePGPToPQC(input: { expectedRevision: number; expectedFingerprint: string; publicKeyV6: string;
+/**
+ * One prepared, revision-bound addition to the ring; no plaintext crosses this API. Without
+ * `publicKeyV6` it only adds the address secret that `keyring` names.
+ */
+export async function upgradePGPToPQC(input: { expectedRevision: number; expectedFingerprint: string; publicKeyV6?: string;
   wrapped: string; recoveryEnvelope: string; keyring: KeyringMetadata; credentialSecret: string; isCurrent: () => boolean }) {
   const credential = await stepUp(input.credentialSecret);
   if (!input.isCurrent()) throw new Error("The encryption session changed. Prepare the upgrade again.");

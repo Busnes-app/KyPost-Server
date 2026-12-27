@@ -95,10 +95,7 @@ github.com/Busnes-app/kypost-server/backend/internal/tenancy.SetGrant
 github.com/Busnes-app/kypost-server/backend/internal/receipt.Verify
 github.com/Busnes-app/kypost-server/backend/internal/receipt.VerifyLocal
 
-# What nothing calls until the cutover: the switch that serves the shared_v2 layout
-# (dbbackend refuses it until then), and what the ingress, sending and feedback areas call
-# once they move to a tenant's scope. The cutover deletes the first.
-github.com/Busnes-app/kypost-server/backend/internal/dbbackend.ServeSharedLayout
+# What the ingress, sending and feedback areas call once they move to a tenant's scope.
 github.com/Busnes-app/kypost-server/backend/internal/ingress.PruneForwardJobsShared
 github.com/Busnes-app/kypost-server/backend/internal/ingress.PruneMailBlocksShared
 github.com/Busnes-app/kypost-server/backend/internal/ingress.pruneShared

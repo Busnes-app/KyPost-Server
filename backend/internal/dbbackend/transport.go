@@ -45,7 +45,7 @@ func CheckTableTransport(ctx context.Context) error {
 			remote = append(remote, raw)
 		}
 	}
-	if remote == nil {
+	if remote == nil || s.operator { // the bounds are the server roles' settings
 		return nil
 	}
 	if _, err := root(ctx); err != nil {

@@ -17,7 +17,7 @@ import (
 // address as written when the ledger holds it, in any state, else its
 // PlusBase. Unknown, inactive and unbound addresses all return ok false; the
 // rest of the ledger row is read under the resolved org's capability. No
-// runtime path calls it until the cutover.
+// runtime path calls it until its area moves.
 func NativeAddressOwnerShared(ctx context.Context, address string) (org, mailbox string, ok bool, err error) {
 	address = strings.ToLower(strings.TrimSpace(address))
 	err = dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {

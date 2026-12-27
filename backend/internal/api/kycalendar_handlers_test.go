@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -598,6 +599,33 @@ func TestCalendarRSVP(t *testing.T) {
 			t.Errorf("%s: %d %s", name, rec.Code, rec.Body.String())
 		}
 	}
+	// An account with masked addresses: KyCalendar answers only for mail that came to another one.
+	if err := config.UpdateUserSettings(f.srv.userSettingsPath(f.userID), func(s *config.UserSettings) error {
+		s.MaskedAddresses = []config.MaskedAddress{{Address: "quiet.otter.4821@example.com", State: "active"}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.fake.bodies = map[int]string{5: "hi"}
+	for _, to := range [][]string{nil, {"quiet.otter.4821@example.com"}, {"alice@example.com", "Quiet.Otter.4821+x@example.com"}} {
+		f.fake.deliveredTo = map[int][]string{5: to}
+		if rec := rsvp(`{"messageId":"5","index":1,"partstat":"ACCEPTED"}`); rec.Code != http.StatusConflict || answerCode(rec) != "kycalendar_off" {
+			t.Errorf("delivered to %v: %d %s", to, rec.Code, rec.Body.String())
+		}
+	}
+	f.fake.bodiesErr = errors.New("offline")
+	if rec := rsvp(`{"messageId":"5","index":1,"partstat":"ACCEPTED"}`); rec.Code != http.StatusBadGateway || answerCode(rec) != "mailbox_unavailable" {
+		t.Errorf("receipt unreadable: %d %s", rec.Code, rec.Body.String())
+	}
+	if len(got) != calls {
+		t.Fatal("KyCalendar asked about mail to a masked address")
+	}
+	f.fake.bodiesErr, f.fake.deliveredTo = nil, map[int][]string{5: {"alice@example.com"}}
+	status, answer = http.StatusOK, `{"outcome":"answered"}`
+	if rec := rsvp(`{"messageId":"5","index":1,"partstat":"ACCEPTED"}`); rec.Code != http.StatusOK || len(got) != calls+1 {
+		t.Fatalf("delivered to the main address: %d %s", rec.Code, rec.Body.String())
+	}
+	calls = len(got)
 	f.setEnabled(t, false)
 	if rec := rsvp(`{"messageId":"5","index":1,"partstat":"ACCEPTED"}`); rec.Code != http.StatusConflict || answerCode(rec) != "kycalendar_off" {
 		t.Fatalf("setting off: %d %s", rec.Code, rec.Body.String())

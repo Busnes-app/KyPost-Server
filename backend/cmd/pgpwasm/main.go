@@ -187,7 +187,35 @@ func main() {
 			return map[string]any{"fingerprint": info.Fingerprint, "version": info.Version, "isPrivate": info.IsPrivate,
 				"locked": info.Locked, "count": info.Count, "expires": info.Expires, "publicKey": toJS(info.PublicKey), "packets": packetList(info.Packets),
 				"keyIDs": anyList(info.KeyIDs), "fingerprints": anyList(info.Fingerprints), "algorithms": algos, "encryptionAlgorithm": info.EncryptionAlgorithm,
-				"encryptionKey": info.EncryptionKey, "revoked": anyList(info.Revoked)}, nil
+				"encryptionKey": info.EncryptionKey, "revoked": anyList(info.Revoked),
+				"addressSecret": info.AddressSecret}, nil
+		}),
+		"newAddressSecret": op(func(js.Value) (map[string]any, error) {
+			priv, fp, err := newAddressSecret()
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"privateKey": priv, "fingerprint": fp}, nil
+		}),
+		"addressKey": op(func(req js.Value) (map[string]any, error) {
+			member := bytesOf(req.Get("secret"))
+			defer zero(member)
+			priv, fp, subkey, err := addressKey(member, req.Get("address").String(), req.Get("version").Int())
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"privateKey": priv, "fingerprint": fp, "subkey": subkey}, nil
+		}),
+		"messageKeys": op(func(req js.Value) (map[string]any, error) {
+			list, err := messageKeys(bytesOf(req.Get("message")))
+			if err != nil {
+				return nil, err
+			}
+			keys := make([]any, len(list))
+			for i, k := range list {
+				keys[i] = map[string]any{"keyID": k.KeyID, "fingerprint": k.Fingerprint, "algorithm": k.Algorithm}
+			}
+			return map[string]any{"keys": keys}, nil
 		}),
 		"encrypt": op(func(req js.Value) (map[string]any, error) {
 			data, signer := bytesOf(req.Get("data")), bytesOf(req.Get("signingKey"))

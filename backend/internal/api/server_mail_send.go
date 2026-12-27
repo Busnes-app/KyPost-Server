@@ -862,7 +862,11 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "account unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		draft, ok := s.scheduledDraft(w, req, u, encryptedCopy)
+		draftFrom := ""
+		if strings.TrimSpace(req.From) != "" {
+			draftFrom = envelopeFrom
+		}
+		draft, ok := s.scheduledDraft(w, req, u, draftFrom, encryptedCopy)
 		if !ok {
 			return
 		}
@@ -1309,20 +1313,57 @@ func (s *Server) serveDraftSave(w http.ResponseWriter, r *http.Request, mailClie
 		return
 	}
 
-	if err := mailClient.SaveDraft(r.Context(), imapadapter.DraftMessage{
-		To:          req.To,
-		CC:          req.CC,
-		BCC:         req.BCC,
-		Subject:     req.Subject,
-		Body:        req.Body,
-		Mode:        req.Mode,
-		Attachments: req.Attachments,
-	}); err != nil {
+	from, ok := s.draftFrom(w, r, ac, req.From)
+	if !ok {
+		return
+	}
+	if err := mailClient.SaveDraft(r.Context(), readableDraft(req, from)); err != nil {
 		http.Error(w, "failed to save draft", http.StatusBadGateway)
 		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// draftFrom authorises the From a client chose for a readable draft as for a send, and
+// returns its bare address, or "" when the client named none. false: it wrote the refusal.
+func (s *Server) draftFrom(w http.ResponseWriter, r *http.Request, ac AuthContext, requested string) (string, bool) {
+	if strings.TrimSpace(requested) == "" {
+		return "", true
+	}
+	a, native, err := s.nativeMailboxAssignment(r.Context(), ac.UserID, ac.Mailbox)
+	if err != nil {
+		http.Error(w, "native mailbox unavailable; preserve mail and repair account authority", http.StatusServiceUnavailable)
+		return "", false
+	}
+	if native {
+		from, refused := s.refuseNativeFrom(w, a, requested)
+		return from, !refused
+	}
+	payload, _, err := s.outboundMailConfig(ac.UserID)
+	if err != nil {
+		outboundConfigError(w, err)
+		return "", false
+	}
+	_, from, status, msg := s.resolveSendFrom(sanitizeHeaderValue(payload.Username), requested, func() (*sendas.Store, error) {
+		return s.sendAsFor(r)
+	})
+	if status != 0 {
+		http.Error(w, msg, status)
+		return "", false
+	}
+	return from, true
+}
+
+// readableDraft is req as a draft from the authorised address from. With "" the mail client
+// names the account's own.
+func readableDraft(req mailRequest, from string) imapadapter.DraftMessage {
+	if from == "" {
+		return imapadapter.DraftMessage{To: req.To, CC: req.CC, BCC: req.BCC, Subject: req.Subject, Body: req.Body, Mode: req.Mode, Attachments: req.Attachments}
+	}
+	return imapadapter.DraftMessage{To: req.To, Subject: req.Subject, Raw: mailmsg.Message{
+		From: from, To: req.To, CC: req.CC, BCC: req.BCC, Subject: req.Subject, Body: req.Body, Mode: req.Mode, Attachments: req.Attachments,
+	}.Build()}
 }
 
 // ownCopyKeyMessage refuses a send whose Sent copy could not be kept encrypted.
