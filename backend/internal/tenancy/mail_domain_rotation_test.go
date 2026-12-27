@@ -557,6 +557,28 @@ func TestDomainKeysReset(t *testing.T) {
 			t.Error("the late record stayed")
 		}
 	})
+	t.Run("a write that arrives after the wait", func(t *testing.T) {
+		f := newKeeper(t)
+		f.signs()
+		old := f.zone.records[f.target("k1")]
+		reset(f)
+		f.jump(dkimRecordTTL)
+		f.jump(24 * time.Hour)
+		if f.states() != "removable:1 active:2 removable:0" || f.published() != "k2" {
+			t.Fatal(f.states(), f.published())
+		}
+		f.zone.records[f.target("k1")] = old
+		f.pass()
+		f.pass()
+		if f.published() != "k2" {
+			t.Fatal("the destroyed key's record stayed")
+		}
+		f.jump(publishSettled)
+		f.jump(dkimRecordTTL)
+		if f.slot("k1") != "ok standby" || f.one(`SELECT published_at FROM mail_domain_keys WHERE selector = 'k1'`) != "0" {
+			t.Error("the slot is not free again", f.slot("k1"))
+		}
+	})
 	t.Run("after a restore", func(t *testing.T) {
 		f := newKeeper(t)
 		f.signs()
@@ -791,6 +813,39 @@ func TestDomainRotationRequests(t *testing.T) {
 		f.jump(absentCache)
 		if f.states() != "retiring:1 active:2 removable:0" {
 			t.Error(f.states())
+		}
+	})
+	t.Run("started once, a reset between", func(t *testing.T) {
+		f := newKeeper(t)
+		f.signs()
+		if got := ask(f); got != "started" {
+			t.Fatal(got)
+		}
+		if err := f.k.Reset(t.Context(), bindID(1)); err != nil {
+			t.Fatal(err)
+		}
+		for range 3 { // the slot of the request may be used again
+			f.jump(dkimRecordTTL)
+			f.jump(24 * time.Hour)
+		}
+		before := f.states()
+		if !strings.Contains(before, "active:3") || f.reports[bindID(1)].Signing != "ready" {
+			t.Fatal(before)
+		}
+		if got := ask(f); got != "started" || f.states() != before {
+			t.Error("a second rotation for one request:", got, f.states())
+		}
+	})
+	t.Run("a new key by itself keeps the last request", func(t *testing.T) {
+		f := newKeeper(t)
+		f.signs()
+		f.exec(`UPDATE mail_domain_keys SET request_id = 'r1' WHERE selector = 'k2'`)
+		f.jump(rotateAfter)
+		if f.states() != "active:1 next:2 removable:0" {
+			t.Fatal(f.states())
+		}
+		if got := ask(f); got != "started" {
+			t.Error(got)
 		}
 	})
 	for what, c := range map[string]struct {

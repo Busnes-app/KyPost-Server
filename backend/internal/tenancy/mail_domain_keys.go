@@ -565,16 +565,17 @@ func (k DomainKeeper) publish(ctx context.Context, l domainLabel, key domainKey,
 		return err
 	}
 	if len(held) == 0 {
+		// The time runs from before the check, so a process that stands still after it does
+		// not write minutes later, when the key may be gone.
+		put, cancel := context.WithTimeout(ctx, publishTimeout)
+		defer cancel()
 		res, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_labels SET put_at = ? WHERE binding_id = ? AND label = ? AND held = '' AND told = 1 AND cleared_at = 0
  AND `+servedBinding+` AND EXISTS(SELECT 1 FROM mail_domain_keys WHERE binding_id = ? AND selector = ? AND sealed = ?)`,
 			k.Now().Unix(), l.ID, l.label, l.ID, l.Revision, l.cell, l.ID, key.selector, key.sealed)
 		if err := oneRow(res, err); err != nil {
 			return err
 		}
-		put, cancel := context.WithTimeout(ctx, publishTimeout)
-		err = k.Publisher.Put(put, target, want, dkimRecordTTL)
-		cancel()
-		if err != nil {
+		if err := k.Publisher.Put(put, target, want, dkimRecordTTL); err != nil {
 			return err // the next pass looks at what arrived
 		}
 		if held, err = k.published(ctx, target); err != nil {
@@ -684,10 +685,15 @@ func (k DomainKeeper) save(ctx context.Context, l domainLabel, key domainKey, de
 		key.cache = max(key.cache, seconds)
 		key.okAt, key.seen, key.ready = 0, 0, 0
 	}
-	res, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_keys SET delegation = ?, key_check = ?, checked_at = ?, ok_at = ?, seen_at = ?, cache_seconds = ?, ready_at = ?
+	back := int64(0) // when a record came back into a slot whose record was gone: withdraw deletes it
+	if key.state == mailmsg.DKIMRemovable && record == checkWrong {
+		back = now
+	}
+	res, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_keys SET delegation = ?, key_check = ?, checked_at = ?, ok_at = ?, seen_at = ?, cache_seconds = ?, ready_at = ?,
+ published_at = CASE published_at WHEN 0 THEN ? ELSE published_at END
  WHERE binding_id = ? AND selector = ? AND generation = ? AND state = ? AND sealed = ?
  AND EXISTS(SELECT 1 FROM mail_domain_labels WHERE binding_id = ? AND held = '') AND `+seenBinding,
-		delegation, record, now, key.okAt, key.seen, key.cache, key.ready, l.ID, key.selector, key.generation, key.state, key.sealed, l.ID, l.ID, l.Revision, l.cell)
+		delegation, record, now, key.okAt, key.seen, key.cache, key.ready, back, l.ID, key.selector, key.generation, key.state, key.sealed, l.ID, l.ID, l.Revision, l.cell)
 	return oneRow(res, err)
 }
 
