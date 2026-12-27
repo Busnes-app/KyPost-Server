@@ -6,7 +6,7 @@ import { apiURL, getJSON, postJSON, toErrorMessage } from "../../api/client";
 import { withSSOStepUp } from "../../api/stepup";
 import { ACCOUNT_NAME, APP_NAME } from "../../brand";
 
-type Mailbox = { id: string; addresses: { address: string }[] };
+type Mailbox = { id: string; kind?: string; addresses: { address: string }[] };
 type Format = "mbox" | "eml-zip";
 
 // The only URL the server mints; anything else is not followed.
@@ -40,7 +40,12 @@ export function MailExport() {
   useEffect(() => {
     let live = true;
     getJSON<{ mailboxes: Mailbox[] }>("/api/mailboxes")
-      .then(r => { if (live) { setMailboxes(r.mailboxes); setMailbox(r.mailboxes[0]?.id ?? ""); } })
+      .then(r => {
+        if (!live) return;
+        const own = r.mailboxes.filter(m => m.kind !== "shared"); // only its owner may
+        setMailboxes(own);
+        setMailbox(own[0]?.id ?? "");
+      })
       .catch((e: unknown) => { if (live) { setMailboxes([]); setError(toErrorMessage(e, "Could not read your mailboxes.")); } });
     return () => { live = false; };
   }, []);
