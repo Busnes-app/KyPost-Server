@@ -36,9 +36,10 @@ export function escapeHtml(value: string): string {
 // a client-protected account's mail quotes the envelope — an armored blob or
 // nothing at all — and pairs the plaintext with the envelope's render mode. See
 // read/body.ts.
-export function buildReplyBody(email: InboxEmail, decrypted?: DecryptedView): string {
+/** hide: as for buildForwardBody. */
+export function buildReplyBody(email: InboxEmail, decrypted?: DecryptedView, hide?: string[]): string {
   const time = formatTimestamp(email.atUtc);
-  const sender = email.sender || "-";
+  const sender = quotedSender(email, hide);
   const subject = email.subject || "(no subject)";
   const quoted = displayBody(email, decrypted);
   const body = quoted.body;
@@ -47,12 +48,23 @@ export function buildReplyBody(email: InboxEmail, decrypted?: DecryptedView): st
   const rendered = isHtml ? processEmailHtml(body, false) : `<pre style=\"white-space: pre-wrap; margin: 0;\">${escapeHtml(body)}</pre>`;
   return [
     "<p><br /></p>",
-    `<p>On ${escapeHtml(time)}, ${escapeHtml(sender)} wrote:</p>`,
+    `<p>On ${escapeHtml(time)}${sender ? `, ${escapeHtml(sender)} wrote` : ""}:</p>`,
     "<blockquote style=\"margin: 0 0 0 0.8rem; padding-left: 0.8rem; border-left: 3px solid var(--line, #c2c7d0);\">",
     `<p><strong>Subject:</strong> ${escapeHtml(subject)}</p>`,
     rendered,
     "</blockquote>"
   ].join("");
+}
+
+function bareAddresses(addresses: string[], hide: string[]): string {
+  // Without tags on both sides: a receipt can name a tagged address, the header the same one plain.
+  const hidden = new Set(hide.map((a) => plusBase(a).toLowerCase()));
+  return addresses.filter((a) => /^[^\s@"<>]+@[^\s@"<>]+$/.test(a) && !hidden.has(plusBase(a).toLowerCase())).join(", ");
+}
+
+/** The sender a reply or forward quotes; "" leaves it out. */
+function quotedSender(email: InboxEmail, hide?: string[]): string {
+  return hide ? bareAddresses([firstAddressFromText(email.sender ?? "")], hide) : email.sender || "-";
 }
 
 /**
@@ -62,12 +74,8 @@ export function buildReplyBody(email: InboxEmail, decrypted?: DecryptedView): st
  */
 export function buildForwardBody(email: InboxEmail, decrypted?: DecryptedView, hide?: string[]): string {
   const time = formatTimestamp(email.atUtc);
-  // Without tags on both sides: a receipt can name a tagged address, the header the same one plain.
-  const hidden = new Set(hide?.map((a) => plusBase(a).toLowerCase()));
-  const isHidden = (a: string) => hidden.has(plusBase(a).toLowerCase());
-  const bare = (addresses: string[]) => addresses.filter((a) => /^[^\s@"<>]+@[^\s@"<>]+$/.test(a) && !isHidden(a)).join(", ");
-  const sentTo = hide ? bare(listAddressesFromText(email.sentTo ?? "")) : email.sentTo || "-";
-  const sender = hide ? bare([firstAddressFromText(email.sender ?? "")]) : email.sender || "-";
+  const sentTo = hide ? bareAddresses(listAddressesFromText(email.sentTo ?? ""), hide) : email.sentTo || "-";
+  const sender = quotedSender(email, hide);
   const subject = email.subject || "(no subject)";
   const quoted = displayBody(email, decrypted);
   const body = quoted.body;
