@@ -79,10 +79,10 @@ func ReplaceDatabaseID(ctx context.Context) error {
 // LoginRoles are the roles whose URLs a hosted cell's processes have.
 var LoginRoles = []string{"kypost", "kypost_system", "kypost_purge"}
 
-// LoginPasswords reads the three URLs and returns the password of each role, for the first
+// LoginURLs reads the three URLs and returns each role's, with a password in it, for the first
 // set-up of a cell. Its errors name the setting, never a value.
-func LoginPasswords() (map[string]string, error) {
-	passwords := map[string]string{}
+func LoginURLs() (map[string]*pgx.ConnConfig, error) {
+	logins := map[string]*pgx.ConnConfig{}
 	for i, env := range [][2]string{{EnvURL, EnvURLFile}, {EnvSystemURL, EnvSystemURLFile}, {EnvPurgeURL, EnvPurgeURLFile}} {
 		raw, err := readURL(env[0], env[1])
 		if err != nil {
@@ -92,7 +92,7 @@ func LoginPasswords() (map[string]string, error) {
 		if raw == "" || err != nil || cfg.User != LoginRoles[i] || cfg.Password == "" {
 			return nil, fmt.Errorf("%s must be a URL with a password for the role %s", env[0], LoginRoles[i])
 		}
-		passwords[LoginRoles[i]] = cfg.Password
+		logins[LoginRoles[i]] = cfg
 	}
-	return passwords, nil
+	return logins, nil
 }

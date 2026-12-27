@@ -112,17 +112,20 @@ refused.
 
 #### The first set-up of a cell
 
-`kypost-server shared-v2 provision --first-setup …` makes a new cell's database ready in
+`kypost-server shared-v2 provision --first-setup <database> …` makes a new cell's database ready in
 one run. Create the empty database first, stop every KyPost process, also those that use
 another database of the cluster, and run it with the daemon's environment. Besides what
 provisioning does, it:
 
+- refuses unless the superuser URL leads to the database you named and to the same PostgreSQL
+  cluster as `KYPOST_DATABASE_URL`. That URL must sign in, whichever of the cluster's databases
+  it names; only a new cluster, where `kypost` has no password yet, may turn it down;
 - waits up to 90 seconds until no session of a KyPost role is left in the cluster and nobody
-  else is in this database, and refuses with their roles, databases and ages otherwise.
+  else is in this database (its own connections aside), and refuses with their roles, databases and ages otherwise.
   PgBouncer closes the idle ones it kept after its `server_idle_timeout`, 60 seconds on a
   hosted cell;
 - refuses PostgreSQL's own `postgres` database, another encoding or locale, somebody else's
-  tables, a database of the per-store layout, and one in which a server has already stored something;
+  schemas, tables or functions, a database of the per-store layout, and one in which a server has already stored something;
 - gives `kypost_system` and `kypost_purge` the passwords in `KYPOST_SYSTEM_DATABASE_URL` and
   `KYPOST_PURGE_DATABASE_URL` (or their `_FILE`), and `kypost` the one in `KYPOST_DATABASE_URL`
   only if it has none yet. PostgreSQL gets salted verifiers, never a password, and does not log
@@ -134,14 +137,17 @@ For later releases and for new keys use `provision` without the switch.
 
 Provisioning, with or without the switch, sets timeouts on the roles, and those hold in
 **every database of the PostgreSQL cluster**. They are too short for servers of the per-store
-layout, which use the role `kypost` too. The command prints the settings. To go back to servers of
+layout, which use the role `kypost` too. An installation of that layout may stay beside the new
+database, but stopped: the command sees only what is connected, and nothing keeps a server from
+starting afterwards. The command prints the settings before and after. To go back to servers of
 that layout, stop every KyPost process and run
 
 ```
 kypost-server shared-v2 role-settings --database-url-file <file> per-store
 ```
 
-with the superuser URL. It changes only those settings and refuses while a KyPost role is
+with the superuser URL. It gives those settings the values of the per-store layout; any other
+value you had set yourself is in the first command's output, for you to set again. It refuses while a KyPost role is
 connected. `shared` in place of `per-store` sets them again.
 
 #### Load run of the connection pools
@@ -376,7 +382,8 @@ What does not trip it:
   running process logs it and goes on, unless PostgreSQL was started again too;
 - an existing cell without a mark: it starts and creates one;
 - a new database beside an old bucket. New means that KyPost's catalog lists no store
-  at all; a database with any store and no mark is refused once the bucket has one, also
+  at all, or, in the shared-table layout, that the database is still as provisioning left it;
+  a database with any other store and no mark is refused once the bucket has one, also
   one that was restored right after a first start had found it empty;
 - any change of `KY_CELLS`, also one made together with a restore: the mark belongs to
   the database, not to a cell.
@@ -401,7 +408,9 @@ A new database whose very first start is interrupted within its first moments is
 refused as well: it has one store and no mark. `fence-restored-database` cannot help,
 since there is nothing to fence, and says so. If
 `SELECT path FROM kypost_catalog.stores` lists only `state/state.db`, nothing was
-ever stored in it: drop the database, create it again, empty, and start KyPost.
+ever stored in it: drop the database, create it again, empty, and start KyPost. In the
+shared-table layout the same holds if `SELECT key FROM kypost_state.meta` lists only
+`mail_source` and `storage_layout`: drop it, create it and provision it again.
 
 A failover that lost committed changes is refused too, as the small restore it is.
 Treat it as one: stop every KyPost process and run the command.

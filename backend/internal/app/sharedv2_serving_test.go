@@ -52,6 +52,47 @@ import (
 // refused or that code still asks for a database of its own.
 //
 // Then its database is taken for a restored one: fence-restored-database makes it safe.
+// The first start on a database as provisioning leaves it, also when the bucket still has the
+// mark of an earlier one, then the next start, and then the same database restored to before.
+func TestFirstStartOnAProvisionedDatabase(t *testing.T) {
+	t.Setenv("KYPOST_STAFF_ORG_ID", sharedStaffOrg)
+	t.Setenv("KY_CELLS", "test-1")
+	t.Setenv("KYPOST_NATIVE_MAIL", "true")
+	e := sharedv2test.Setup(t)
+	fakeBucketEnv(t)
+	e.Serve(t)
+	ck := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	objects, err := openObjects([]string{"test-1"})
+	ck(err)
+	ck(objects.SetRestoreMark(t.Context(), "an-earlier-database", 5))
+	for range 2 {
+		dbbackend.ResetPoolsForTest() // every start has new connections
+		if _, err := checkRestored(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		dbbackend.CheckConnections(nil)
+	}
+	st, err := state.New(config.StateDir())
+	ck(err)
+	id, mark, err := st.RestoreMark(t.Context())
+	ck(errors.Join(err, st.Close()))
+	if id == "" || mark == 0 {
+		t.Fatalf("the first start left the mark %q, %d", id, mark)
+	}
+	// Used, and without its mark: what a backup from before the mark brings back.
+	_, err = e.Super.Exec(t.Context(), `DELETE FROM kypost_state.meta WHERE key IN ($1,$2)`, state.MetaRestoreID, state.MetaRestoreMark)
+	ck(err)
+	dbbackend.ResetPoolsForTest()
+	if _, err := checkRestored(t.Context()); !errors.As(err, new(restoredError)) {
+		t.Fatal("a used database without a mark was taken for a new one:", err)
+	}
+}
+
 func TestServedSharedLayoutRunsACell(t *testing.T) {
 	t.Setenv(dbbackend.EnvMinConns, "0") // this process must be able to leave the database
 	t.Setenv("KYPOST_STAFF_ORG_ID", sharedStaffOrg)

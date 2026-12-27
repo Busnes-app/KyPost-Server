@@ -154,7 +154,20 @@ func checkRestored(ctx context.Context) (guard *restoreGuard, err error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(stores) == 0 { // a new database: nothing in it can be from before
+	statePath := filepath.Join(config.StateDir(), "state.db")
+	stateStored := slices.ContainsFunc(stores, func(s dbbackend.Store) bool { return !s.Pending() && s.LivePath() == statePath })
+	fresh := len(stores) == 0
+	if stateStored {
+		db, err := dbbackend.Open(statePath, dbbackend.Options{ReadOnly: true})
+		if err != nil {
+			return nil, err
+		}
+		err = db.QueryRowContext(ctx, `SELECT `+onlyProvisioned("meta")).Scan(&fresh)
+		if err = errors.Join(err, db.Close()); err != nil {
+			return nil, err
+		}
+	}
+	if fresh { // a new database: nothing in it can be from before
 		st, err := state.New(config.StateDir())
 		if err != nil {
 			return nil, err
@@ -163,9 +176,7 @@ func checkRestored(ctx context.Context) (guard *restoreGuard, err error) {
 		return g, g.mark(ctx, st, false)
 	}
 	read := func(context.Context) (string, int64, error) { return "", 0, nil }
-	if slices.ContainsFunc(stores, func(s dbbackend.Store) bool {
-		return !s.Pending() && s.LivePath() == filepath.Join(config.StateDir(), "state.db")
-	}) {
+	if stateStored {
 		st, err := state.OpenReadOnly(config.StateDir())
 		if err != nil {
 			return nil, err
@@ -291,9 +302,16 @@ func (g *restoreGuard) tick(ctx context.Context, st *state.Store, age time.Durat
 	return err
 }
 
+// onlyProvisioned is SQL that tells whether meta, the state store's, holds nothing but what
+// provisioning shared_v2 writes: no server has started on the database yet.
+func onlyProvisioned(meta string) string {
+	return `COALESCE((SELECT string_agg(key,',') FROM ` + meta + `)='storage_layout',false)`
+}
+
 // readConnection is the database's name in the bucket and its mark as c sees them, which
 // server run and database c is connected to, and whether that database is new: it has no
-// store at all, so nothing in it can be from before.
+// store at all, or shared_v2's state store as provisioning left it, which the first start
+// writes before anything else. So nothing in it can be from before.
 func readConnection(ctx context.Context, c *pgx.Conn) (id string, mark int64, server string, fresh bool, err error) {
 	schema, _, err := dbbackend.SchemaName(filepath.Join(config.StateDir(), "state.db"))
 	if err != nil {
@@ -306,10 +324,11 @@ func readConnection(ctx context.Context, c *pgx.Conn) (id string, mark int64, se
 	}
 	// One round trip: a statement prepared here would cost every new connection a second one.
 	meta := dbbackend.QuoteIdent(schema) + ".meta"
-	err = c.QueryRow(ctx, `SELECT COALESCE((SELECT value FROM `+meta+` WHERE key=$1),''), COALESCE((SELECT value::bigint FROM `+meta+` WHERE key=$2),0), `+run,
-		pgx.QueryExecModeExec, state.MetaRestoreID, state.MetaRestoreMark).Scan(&id, &mark, &server)
+	err = c.QueryRow(ctx, `SELECT COALESCE((SELECT value FROM `+meta+` WHERE key=$1),''), COALESCE((SELECT value::bigint FROM `+meta+` WHERE key=$2),0),
+ `+onlyProvisioned(meta)+`, `+run,
+		pgx.QueryExecModeExec, state.MetaRestoreID, state.MetaRestoreMark).Scan(&id, &mark, &fresh, &server)
 	if !missing(err) {
-		return id, mark, server, false, err
+		return id, mark, server, fresh, err
 	}
 	var stores bool
 	err = c.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM kypost_catalog.stores WHERE kind<>'purged'), `+run, pgx.QueryExecModeExec).Scan(&stores, &server)

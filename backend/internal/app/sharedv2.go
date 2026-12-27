@@ -51,12 +51,12 @@ func runSharedV2(args []string, out io.Writer) error {
 		urlFile := fs.String("database-url-file", "", "file holding a superuser PostgreSQL URL for the target database")
 		scopeFile := fs.String("scope-keys", filepath.Join(config.SecretDir(), dbbackend.ScopeKeyFile), "capability signing keys")
 		purgeFile := fs.String("purge-verify-keys", "", "KyIdentity's public keys for erasures: \"<key id> <cell> <hex Ed25519> <hex SLH-DSA-SHA2-192s>\" lines")
-		first := fs.Bool("first-setup", false, "a cell's first set-up: refuse a database in use, set the login roles' passwords from the servers' own URLs")
+		first := fs.String("first-setup", "", "a cell's first set-up, in the database of this `name`: refuse one in use, set the login roles' passwords from the servers' own URLs")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
 		if *urlFile == "" || *purgeFile == "" || fs.NArg() != 0 {
-			return errors.New("usage: kypost-server shared-v2 provision --database-url-file FILE --purge-verify-keys FILE [--scope-keys FILE] [--first-setup]")
+			return errors.New("usage: kypost-server shared-v2 provision --database-url-file FILE --purge-verify-keys FILE [--scope-keys FILE] [--first-setup DATABASE]")
 		}
 		b, err := os.ReadFile(*scopeFile)
 		if err != nil {
@@ -75,9 +75,9 @@ func runSharedV2(args []string, out io.Writer) error {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		var passwords map[string]string
-		if *first {
-			if passwords, err = dbbackend.LoginPasswords(); err != nil {
+		var logins map[string]*pgx.ConnConfig
+		if *first != "" {
+			if logins, err = dbbackend.LoginURLs(); err != nil {
 				return err
 			}
 		}
@@ -86,21 +86,28 @@ func runSharedV2(args []string, out io.Writer) error {
 			return err
 		}
 		defer conn.Close(context.Background())
-		if !*first {
+		if *first == "" {
 			if err := sharedv2.Provision(ctx, conn, scope, purge); err != nil {
 				return err
 			}
 			_, err = fmt.Fprintf(out, "shared_v2 foundation provisioned on %s\n", where)
 			return err
 		}
-		if err := sharedv2.FirstSetup(ctx, conn, scope, purge, passwords); err != nil {
+		if err := tellRoleSettings(ctx, conn, out, "had until now"); err != nil {
+			return err
+		}
+		if err := sharedv2.FirstSetup(ctx, conn, *first, logins, scope, purge); err != nil {
 			return err
 		}
 		if _, err := fmt.Fprintf(out, "first set-up of the shared_v2 layout done on %s; every login role can sign in\n", where); err != nil {
 			return err
 		}
-		return tellRoleSettings(ctx, conn, out, `Servers of the per-store layout must not run with these. To go back to that layout, first run
+		if err := tellRoleSettings(ctx, conn, out, "now have"); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(out, `Servers of the per-store layout must not run with these. To go back to that layout, first run
 "kypost-server shared-v2 role-settings --database-url-file FILE per-store".`)
+		return err
 	case "role-settings":
 		fs := flag.NewFlagSet("shared-v2 role-settings", flag.ContinueOnError)
 		urlFile := fs.String("database-url-file", "", "file holding a superuser PostgreSQL URL")
@@ -117,10 +124,17 @@ func runSharedV2(args []string, out io.Writer) error {
 			return err
 		}
 		defer conn.Close(context.Background())
+		if err := tellRoleSettings(ctx, conn, out, "had until now"); err != nil {
+			return err
+		}
 		if err := sharedv2.RoleSettings(ctx, conn, fs.Arg(0) == "per-store"); err != nil {
 			return err
 		}
-		return tellRoleSettings(ctx, conn, out, "They fit servers of the "+fs.Arg(0)+" layout only.")
+		if err := tellRoleSettings(ctx, conn, out, "now have"); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(out, "They fit servers of the %s layout only.\n", fs.Arg(0))
+		return err
 	case "check":
 		if len(args) != 1 {
 			return errors.New("usage: kypost-server shared-v2 check")
@@ -150,11 +164,13 @@ func superuserConn(ctx context.Context, file string) (*pgx.Conn, string, error) 
 	return conn, pgdialect.Describe(url), nil
 }
 
-func tellRoleSettings(ctx context.Context, conn *pgx.Conn, out io.Writer, note string) error {
+// tellRoleSettings prints the settings before and after a change: what somebody set by hand is
+// theirs to set again.
+func tellRoleSettings(ctx context.Context, conn *pgx.Conn, out io.Writer, when string) error {
 	settings, err := sharedv2.DescribeRoleSettings(ctx, conn)
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(out, "WHOLE CLUSTER: KyPost's roles now have these settings in every database of this PostgreSQL cluster:\n%s\n%s\n", settings, note)
+	_, err = fmt.Fprintf(out, "WHOLE CLUSTER: KyPost's roles %s these settings in every database of this PostgreSQL cluster:\n%s\n", when, settings)
 	return err
 }

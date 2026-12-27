@@ -7,6 +7,8 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -18,10 +20,18 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 )
 
-var firstPasswords = map[string]string{"kypost": "first-kypost", "kypost_system": "first-system", "kypost_purge": "first-purge"}
-
 func firstSetup(t *testing.T, conn *pgx.Conn) error {
+	return firstSetupAs(t, conn, conn.Config().Database, conn.Config())
+}
+
+// firstSetupAs names database and lets the servers' URLs lead where server does.
+func firstSetupAs(t *testing.T, conn *pgx.Conn, database string, server *pgx.ConnConfig) error {
 	t.Helper()
+	logins := map[string]*pgx.ConnConfig{}
+	for _, role := range dbbackend.LoginRoles {
+		logins[role] = server.Copy()
+		logins[role].User, logins[role].Password = role, "first-"+role
+	}
 	unlock, err := sharedv2test.LockRoles(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -33,7 +43,7 @@ func firstSetup(t *testing.T, conn *pgx.Conn) error {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return sharedv2.FirstSetup(context.Background(), conn, keys, sharedv2test.PurgeKeys(), firstPasswords)
+	return sharedv2.FirstSetup(context.Background(), conn, database, logins, keys, sharedv2test.PurgeKeys())
 }
 
 func superConn(t *testing.T, url string) *pgx.Conn {
@@ -64,9 +74,9 @@ func TestFirstSetup(t *testing.T) {
 	_ = other.Close(ctx)
 
 	// Cut off just before the end, then twice to the end.
-	if _, err := conn.Exec(ctx, `CREATE FUNCTION public.stop() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN
+	if _, err := conn.Exec(ctx, `CREATE FUNCTION pg_temp.stop() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN
 		IF to_regclass('kypost_catalog.releases') IS NOT NULL THEN RAISE EXCEPTION 'cut off'; END IF; END $$;
-		CREATE EVENT TRIGGER stop ON ddl_command_end EXECUTE FUNCTION public.stop()`); err != nil {
+		CREATE EVENT TRIGGER stop ON ddl_command_end EXECUTE FUNCTION pg_temp.stop()`); err != nil {
 		t.Fatal(err)
 	}
 	if err := firstSetup(t, conn); err == nil || !strings.Contains(err.Error(), "cut off") {
@@ -75,7 +85,7 @@ func TestFirstSetup(t *testing.T) {
 	if n := count(t, conn, `SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'kypost%'`); n != 0 {
 		t.Fatalf("a run cut off left %d schemas", n)
 	}
-	if _, err := conn.Exec(ctx, `DROP EVENT TRIGGER stop; DROP FUNCTION public.stop()`); err != nil {
+	if _, err := conn.Exec(ctx, `DROP EVENT TRIGGER stop; DROP FUNCTION pg_temp.stop()`); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
@@ -109,6 +119,8 @@ func TestFirstSetupRefusesOtherDatabases(t *testing.T) {
 	for name, c := range map[string]struct{ sql, want string }{
 		"another app":      {`CREATE TABLE public.notes (id int)`, "holds public.notes, which is not KyPost's"},
 		"its own schema":   {`CREATE SCHEMA app; CREATE VIEW app.v AS SELECT 1`, "holds app.v, which is not KyPost's"},
+		"a function":       {`CREATE FUNCTION public.f() RETURNS int LANGUAGE sql AS 'SELECT 1'`, "holds function public.f, which is not KyPost's"},
+		"an empty schema":  {`CREATE SCHEMA app`, "holds schema app, which is not KyPost's"},
 		"per-store layout": {`CREATE SCHEMA kypost_f_1; CREATE TABLE kypost_f_1.messages (id int)`, "earlier per-store layout"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -171,6 +183,64 @@ func TestRoleSettings(t *testing.T) {
 	}
 }
 
+// The superuser's URL and the servers' must mean the same cluster, and the operator the same
+// database; a pooler's own password look-up in it is no hindrance.
+func TestFirstSetupInTheRightPlace(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	sharedv2.SessionsForTest(t, 0)
+	conn := superConn(t, dbbackend.FreshDatabaseForTest(t))
+	if _, err := conn.Exec(context.Background(), `CREATE FUNCTION public.pgbouncer_lookup(name) RETURNS name LANGUAGE sql AS 'SELECT $1'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := firstSetup(t, conn); err != nil {
+		t.Fatal(err)
+	}
+	if err := firstSetupAs(t, conn, "another", conn.Config()); err == nil || !strings.Contains(err.Error(), `not to "another"`) {
+		t.Fatalf("another database: %v", err)
+	}
+	gone := conn.Config()
+	gone.Database = "kypost_no_such_database"
+	if err := firstSetupAs(t, conn, conn.Config().Database, gone); err == nil || !strings.Contains(err.Error(), "does not sign in") {
+		t.Fatalf("a servers' URL that does not sign in, though kypost has a password: %v", err)
+	}
+	// Another start time stands in for another cluster.
+	elsewhere := superConn(t, dbbackend.FreshDatabaseForTest(t))
+	if _, err := elsewhere.Exec(context.Background(), `CREATE FUNCTION public.pg_postmaster_start_time() RETURNS timestamptz LANGUAGE sql AS 'SELECT now()'`); err != nil {
+		t.Fatal(err)
+	}
+	other := elsewhere.Config()
+	other.RuntimeParams["search_path"] = "public, pg_catalog"
+	if err := firstSetupAs(t, conn, conn.Config().Database, other); err == nil || !strings.Contains(err.Error(), "different PostgreSQL clusters") {
+		t.Fatalf("another cluster: %v", err)
+	}
+}
+
+// The database's name may lead to every node of the cluster. The roles are tried on the one that
+// was set up, not on a standby that hasn't heard of them yet.
+func TestFirstSetupSignsInOnTheSameServer(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	sharedv2.SessionsForTest(t, 0)
+	servers, err := pgx.ParseConfig(dbbackend.FreshDatabaseForTest(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, dials := servers.Copy(), 0
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dials++; dials > 1 {
+			return nil, errors.New("led to another server")
+		}
+		return new(net.Dialer).DialContext(ctx, network, addr)
+	}
+	conn, err := pgx.ConnectConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close(context.Background()) }()
+	if err := firstSetupAs(t, conn, servers.Database, servers); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestFirstSetupWaitsForAPooler(t *testing.T) {
 	dbbackend.RequirePostgres(t)
 	sharedv2.SessionsForTest(t, 30*time.Second)
@@ -224,19 +294,19 @@ func TestScramVerifier(t *testing.T) {
 	}
 }
 
-func TestLoginPasswords(t *testing.T) {
+func TestLoginURLs(t *testing.T) {
 	set := func(system string) {
 		t.Setenv(dbbackend.EnvURL, "postgres://kypost:a@db/kypost")
 		t.Setenv(dbbackend.EnvSystemURL, system)
 		t.Setenv(dbbackend.EnvPurgeURL, "postgres://kypost_purge:c@db/kypost")
 	}
 	set("postgres://kypost_system:b@db/kypost")
-	if p, err := dbbackend.LoginPasswords(); err != nil || p["kypost"] != "a" || p["kypost_system"] != "b" || p["kypost_purge"] != "c" {
+	if p, err := dbbackend.LoginURLs(); err != nil || p["kypost"].Password != "a" || p["kypost_system"].Password != "b" || p["kypost_purge"].Password != "c" {
 		t.Fatal(p, err)
 	}
 	for _, bad := range []string{"", "postgres://kypost:hidden@db/kypost", "postgres://kypost_system@db/kypost", "postgres://kypost_system:hidden@db:x/kypost"} {
 		set(bad)
-		if _, err := dbbackend.LoginPasswords(); err == nil || strings.Contains(err.Error(), "hidden") || !strings.Contains(err.Error(), dbbackend.EnvSystemURL) {
+		if _, err := dbbackend.LoginURLs(); err == nil || strings.Contains(err.Error(), "hidden") || !strings.Contains(err.Error(), dbbackend.EnvSystemURL) {
 			t.Errorf("%s: %v", bad, err)
 		}
 	}
