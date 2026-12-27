@@ -650,9 +650,10 @@ func judgeRecord(a dnscheck.Answer, private mailmsg.DKIMKey) string {
 // save stores what a check found. A key is ready once every cache that may hold an older
 // answer has let it go, counted from the first time it was seen right. A definitive failure
 // starts that again; a temporary one changes only what is shown. Nothing is stored once the
-// binding moved, its organisation is not served or its label is held.
+// binding moved, its organisation is not served or its label is held, or once another replica
+// stored a newer check, whose failure this one would undo.
 func (k DomainKeeper) save(ctx context.Context, l domainLabel, key domainKey, delegation, record string, a dnscheck.Answer) error {
-	now := k.Now().Unix()
+	now, seen := k.Now().Unix(), key.seen
 	seconds := int64(min(a.TTL, longestCache) / time.Second)
 	switch {
 	case a.Result == dnscheck.Temporary:
@@ -691,9 +692,9 @@ func (k DomainKeeper) save(ctx context.Context, l domainLabel, key domainKey, de
 	}
 	res, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_keys SET delegation = ?, key_check = ?, checked_at = ?, ok_at = ?, seen_at = ?, cache_seconds = ?, ready_at = ?,
  published_at = CASE published_at WHEN 0 THEN ? ELSE published_at END
- WHERE binding_id = ? AND selector = ? AND generation = ? AND state = ? AND sealed = ?
+ WHERE binding_id = ? AND selector = ? AND generation = ? AND state = ? AND sealed = ? AND checked_at = ? AND seen_at = ?
  AND EXISTS(SELECT 1 FROM mail_domain_labels WHERE binding_id = ? AND held = '') AND `+seenBinding,
-		delegation, record, now, key.okAt, key.seen, key.cache, key.ready, back, l.ID, key.selector, key.generation, key.state, key.sealed, l.ID, l.ID, l.Revision, l.cell)
+		delegation, record, now, key.okAt, key.seen, key.cache, key.ready, back, l.ID, key.selector, key.generation, key.state, key.sealed, key.checked, seen, l.ID, l.ID, l.Revision, l.cell)
 	return oneRow(res, err)
 }
 
