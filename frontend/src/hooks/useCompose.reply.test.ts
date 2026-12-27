@@ -213,4 +213,24 @@ describe("mail from a masked address", () => {
     expect(sendClientEncryptedMail).not.toHaveBeenCalled();
     expect(postJSON).toHaveBeenCalledWith("/api/mail/send", expect.objectContaining({ from: masked, sign: false }));
   });
+
+  it("stays unsigned and waits while the mailbox list is lost, and goes on once it is back", async () => {
+    session.clientProtected = true;
+    const lost = { list: [] as typeof boxes, known: false };
+    const { result, rerender } = renderHook(({ list, known }) => useCompose({ userId: "u1", mailboxes: list, mailboxesKnown: known }), { initialProps: { list: boxes, known: true } });
+    act(() => result.current.openDraftInCompose({ from: masked, sentTo: "bob@example.com", subject: "Re: hi", body: "<p>x</p>", intent: "reply", mailbox: "" }));
+    act(() => { result.current.setComposeSign(true); result.current.setComposeEncrypt(true); });
+    rerender(lost);
+    expect(result.current.composeFrom).toBe(masked);
+    expect(result.current.composeFromMasked).toBe(true);
+    expect(result.current.composeSign).toBe(false);
+    await act(() => result.current.sendComposeEmail());
+    expect(result.current.composeError).toMatch(/addresses are not loaded yet/);
+    await act(async () => { expect(await result.current.saveComposeDraft()).toBe(false); });
+    expect(sendClientEncryptedMail).not.toHaveBeenCalled();
+    expect(buildEncryptedDraft).not.toHaveBeenCalled();
+    rerender({ list: boxes, known: true });
+    await act(() => result.current.sendComposeEmail());
+    expect(sendClientEncryptedMail).toHaveBeenCalledWith(expect.objectContaining({ from: masked, signed: false }));
+  });
 });
