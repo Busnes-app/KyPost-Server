@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -274,30 +275,38 @@ func (s *Server) dropFromMailboxes(ctx context.Context, ids []string) error {
 	return s.ssoLifecycle.PassMailboxesOnHeld(ctx, left...)
 }
 
-// eachSharedMailbox runs fn on every additional mailbox of org that none of ids owns.
+// eachSharedMailbox runs fn on every additional mailbox of org that none of ids owns: theirs
+// go with them. On the shared_v2 layout one that passed on stays without an owner instead
+// (sso.PurgeOwner.Founded), so there it runs on every one the ledger still has.
 //
 // ponytail: it opens each of them; keep an index of the grants if erasures ever need it.
 func (s *Server) eachSharedMailbox(ctx context.Context, org string, ids []string, fn func(*mailbox.Store) error) error {
 	if !s.nativeMail {
 		return nil
 	}
+	shared, err := dbbackend.ServesShared(ctx)
+	if err != nil {
+		return err
+	}
 	all, err := s.ssoLifecycle.NativeMailboxesWithoutAddresses()
 	if err != nil {
 		return err
 	}
 	for _, m := range all {
-		if m.Kind != "extra" || slices.Contains(ids, m.User) {
+		if m.Kind != "extra" || !shared && slices.Contains(ids, m.User) {
 			continue
 		}
-		u, err := s.users.Get(m.User)
-		if errors.Is(err, users.ErrNotFound) {
-			continue // its own purge takes it
-		}
-		if err != nil {
-			return err
-		}
-		if u.OrgID != org {
-			continue
+		if !shared {
+			u, err := s.users.Get(m.User)
+			if errors.Is(err, users.ErrNotFound) {
+				continue // its own purge takes it
+			}
+			if err != nil {
+				return err
+			}
+			if u.OrgID != org {
+				continue
+			}
 		}
 		a, ok, err := s.ssoLifecycle.NativeMailboxAssignment(m.ID)
 		if err != nil {
@@ -305,6 +314,15 @@ func (s *Server) eachSharedMailbox(ctx context.Context, org string, ids []string
 		}
 		if !ok || a.Source == "" {
 			continue
+		}
+		if shared {
+			of, err := tenancy.SubjectOrg(ctx, s.tenancy, a.Owner.Issuer, a.Owner.Subject)
+			if err != nil {
+				return err
+			}
+			if of != org {
+				continue
+			}
 		}
 		st, err := s.openAssigned(a)
 		if err != nil {

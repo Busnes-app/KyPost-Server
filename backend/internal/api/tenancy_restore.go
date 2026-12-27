@@ -58,48 +58,25 @@ func (e *erasedPurgeError) Unwrap() error { return e.err }
 var errErasedMalformed = errors.New("suite directory: erased: malformed answer")
 
 // suiteErased reads every erased subject from revision 0, page by page, with the app's
-// client credentials, as suitedir does for /api/suite/orgs: HTTPS only (loopback HTTP for
-// tests), no redirects, a bounded body, and a malformed entry fails the whole read.
+// client credentials (suiteCall); a malformed entry fails the whole read.
 // ponytail: suitedir has no Erased method yet; this moves there when it does.
 func suiteErased(ctx context.Context, dir suitedir.Client) ([]erasedSubject, error) {
-	base, err := url.Parse(strings.TrimRight(dir.Issuer, "/"))
-	if err != nil || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" ||
-		base.Scheme != "https" && (base.Scheme != "http" || !loopbackHost(base.Hostname())) {
-		return nil, suitedir.ErrInsecureIssuer
-	}
-	client := http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
-		return errors.New("redirects are refused")
-	}}
 	var out []erasedSubject
 	since := int64(0)
 	for page := 0; page < maxErasedPages; page++ {
-		u := base.JoinPath("api", "suite", "erased")
-		u.RawQuery = url.Values{"since": {strconv.FormatInt(since, 10)}, "limit": {"500"}}.Encode()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-		if err != nil {
-			return nil, err
-		}
-		req.SetBasicAuth(dir.ClientID, dir.ClientSecret)
-		req.Header.Set("Accept", "application/json")
-		resp, err := client.Do(req)
-		if err != nil {
-			var uerr *url.Error
-			if errors.As(err, &uerr) {
-				err = uerr.Err
-			}
-			return nil, fmt.Errorf("suite directory: erased: %w", err)
-		}
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20+1))
-		_ = resp.Body.Close()
+		raw, status, err := suiteCall(ctx, dir, http.MethodGet, []string{"api", "suite", "erased"},
+			url.Values{"since": {strconv.FormatInt(since, 10)}, "limit": {"500"}}, nil, 10*time.Second)
 		switch {
+		case errors.Is(err, errSuiteAnswerTooLong):
+			return nil, errErasedMalformed
+		case errors.Is(err, suitedir.ErrInsecureIssuer):
+			return nil, err
 		case err != nil:
 			return nil, fmt.Errorf("suite directory: erased: %w", err)
-		case resp.StatusCode == http.StatusUnauthorized:
+		case status == http.StatusUnauthorized:
 			return nil, suitedir.ErrUnauthorized
-		case resp.StatusCode != http.StatusOK:
-			return nil, fmt.Errorf("suite directory: erased: status %d", resp.StatusCode)
-		case len(raw) > 1<<20:
-			return nil, errErasedMalformed
+		case status != http.StatusOK:
+			return nil, fmt.Errorf("suite directory: erased: status %d", status)
 		}
 		var body struct {
 			Subjects []erasedSubject `json:"subjects"`
@@ -123,6 +100,46 @@ func suiteErased(ctx context.Context, dir suitedir.Client) ([]erasedSubject, err
 		}
 	}
 	return nil, errors.New("suite directory: erased: more pages than one read allows")
+}
+
+var errSuiteAnswerTooLong = errors.New("the answer is longer than 1 MiB")
+
+// suiteCall is one request to KyIdentity with the app's client credentials, as suitedir's
+// own: HTTPS only (loopback HTTP for tests), no redirects and a bounded answer.
+func suiteCall(ctx context.Context, dir suitedir.Client, method string, path []string, query url.Values, body io.Reader, timeout time.Duration) (raw []byte, status int, err error) {
+	base, err := url.Parse(strings.TrimRight(dir.Issuer, "/"))
+	if err != nil || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" ||
+		base.Scheme != "https" && (base.Scheme != "http" || !loopbackHost(base.Hostname())) {
+		return nil, 0, suitedir.ErrInsecureIssuer
+	}
+	client := http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return errors.New("redirects are refused")
+	}}
+	u := base.JoinPath(path...)
+	u.RawQuery = query.Encode()
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.SetBasicAuth(dir.ClientID, dir.ClientSecret)
+	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			err = uerr.Err
+		}
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	raw, err = io.ReadAll(io.LimitReader(resp.Body, 1<<20+1))
+	if err == nil && len(raw) > 1<<20 && resp.StatusCode == http.StatusOK {
+		err = errSuiteAnswerTooLong
+	}
+	return raw, resp.StatusCode, err
 }
 
 func loopbackHost(host string) bool {

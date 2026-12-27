@@ -46,10 +46,15 @@ type handoverFixture struct {
 
 func newHandoverFixture(t *testing.T, tableMode bool) *handoverFixture {
 	t.Helper()
-	hx := &handoverFixture{purgeFixture: newPurgeFixture(t), address: "member-a2-box@example.test", revision: 1, keys: map[string]*pgpmail.Identity{}}
-	if hx.box = hx.other.extra; tableMode {
-		mountServerDocuments(t, hx.srv)
+	px := newPurgeFixture(t)
+	if tableMode {
+		mountServerDocuments(t, px.srv)
 	}
+	return handoversOf(px)
+}
+
+func handoversOf(px *purgeFixture) *handoverFixture {
+	hx := &handoverFixture{purgeFixture: px, box: px.other.extra, address: "member-a2-box@example.test", revision: 1, keys: map[string]*pgpmail.Identity{}}
 	addresses, err := hx.srv.ssoLifecycle.NativeAddresses()
 	check(hx.orgFixture, err)
 	hx.generation = addresses[hx.address].Generation
@@ -57,7 +62,7 @@ func newHandoverFixture(t *testing.T, tableMode bool) *handoverFixture {
 		hx.key(m.User)
 	}
 	s := hx.srv
-	t.Cleanup(mailbox.InstallSeal(processor.IncomingSeal(s.users, s.stateDir, s.globalStore, func(ctx context.Context, box string) ([]string, error) {
+	hx.t.Cleanup(mailbox.InstallSeal(processor.IncomingSeal(s.users, s.stateDir, s.globalStore, func(ctx context.Context, box string) ([]string, error) {
 		return tenancy.MailboxMembers(ctx, s.tenancy, box)
 	})))
 	return hx
@@ -1047,7 +1052,7 @@ func TestAPurgeSparesDocumentsOfOtherMailboxes(t *testing.T) {
 	before, err := manifest.ReadContext(ctx)
 	check(hx.orgFixture, err)
 	check(hx.orgFixture, volumes.PurgeDocuments(ctx, hx.srv.stateDir, []string{hx.other.ID}, []string{hx.other.ID}))
-	if n, err := tenancy.DocumentRows(ctx, hx.srv.stateDir, []string{hx.other.ID}); err != nil || n == 0 {
+	if n, err := tenancy.DocumentRows(ctx, hx.srv.stateDir, []string{hx.other.ID}, nil); err != nil || n == 0 {
 		t.Fatal("the final check finds nothing", n, err)
 	}
 	if after, err := manifest.ReadContext(ctx); err != nil || !bytes.Equal(before, after) {
@@ -1058,7 +1063,7 @@ func TestAPurgeSparesDocumentsOfOtherMailboxes(t *testing.T) {
 	}
 	dir := vol.OpenDocument(filepath.Join(hx.srv.stateDir, "mailboxes", hx.box))
 	check(hx.orgFixture, dir.ChangeOwner(ctx, hx.a.ID, true))
-	if n, err := tenancy.DocumentRows(ctx, hx.srv.stateDir, []string{hx.other.ID}); err != nil || n == 0 {
+	if n, err := tenancy.DocumentRows(ctx, hx.srv.stateDir, []string{hx.other.ID}, nil); err != nil || n == 0 {
 		t.Fatal("the check changed something", n, err)
 	}
 	check(hx.orgFixture, dir.ChangeOwner(ctx, hx.a.ID, false))

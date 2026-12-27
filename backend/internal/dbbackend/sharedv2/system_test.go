@@ -2,7 +2,6 @@ package sharedv2_test
 
 import (
 	"context"
-	"crypto/ed25519"
 	"fmt"
 	"strings"
 	"testing"
@@ -55,8 +54,9 @@ func TestSystemRoleReachesOnlyItsList(t *testing.T) {
 	}
 	for what, query := range map[string]string{
 		"schemas of mail, state or keys": `SELECT count(*) FROM unnest(ARRAY['kypost_mail', 'kypost_user_state', 'kypost_rls']) AS s WHERE has_schema_privilege('kypost_system', s, 'USAGE')`,
-		"functions": `SELECT count(*) FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace
-			WHERE n.nspname LIKE 'kypost\_%' AND has_function_privilege('kypost_system', p.oid, 'EXECUTE')`,
+		"functions but an erasure's check": `SELECT count(*) FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace
+			WHERE n.nspname LIKE 'kypost\_%' AND has_function_privilege('kypost_system', p.oid, 'EXECUTE')
+			AND p.oid <> 'kypost_tenancy.sys_other_orgs(text, text[])'::regprocedure`,
 		"places to create": `SELECT count(*) FROM pg_namespace WHERE has_schema_privilege('kypost_system', oid, 'CREATE')`,
 		"database rights":  `SELECT count(*) FROM unnest(ARRAY['CREATE', 'TEMPORARY']) AS p WHERE has_database_privilege('kypost_system', current_database(), p)`,
 		"memberships": `SELECT count(*) FROM pg_roles AS r WHERE r.rolname <> 'kypost_system'
@@ -111,7 +111,9 @@ func TestSystemRoleIsContained(t *testing.T) {
 		`UPDATE kypost_tenancy.org_purges SET state = 'done'`,
 		`INSERT INTO kypost_tenancy.org_purges (org_id, subject, step, started_at, auth_order_hash) VALUES ('orgA', '', 0, 1, '\x00')`,
 		`DELETE FROM kypost_tenancy.org_purges`,
-		`SELECT kypost_tenancy.sys_authorize_purge('\x00', 1::smallint, '\x00')`,
+		`SELECT kypost_tenancy.sys_authorize_purge('\x00', 1::smallint, '\x00', '\x00')`,
+		`SELECT kypost_tenancy.sys_purge_list('orgA', '', '')`,
+		`SELECT count(*) FROM kypost_rls.database_id`,
 		`SELECT kypost_mail.sys_purge_mailbox('orgA', 'mbxA')`,
 		`SELECT kypost_user_state.sys_purge_scope('orgA', 'userA')`,
 		// Its own role, other roles, grants and policies.
@@ -183,7 +185,7 @@ func provisionRefused(t *testing.T, change, want string) {
 	if err := e.super.QueryRow(ctx, all).Scan(&before); err != nil {
 		t.Fatal(err)
 	}
-	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	purge := sharedv2test.PurgeKeys()
 	if err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), purge); err == nil || !strings.Contains(err.Error(), want) {
 		t.Fatal("provisioning over another release:", err)
 	}
@@ -223,7 +225,7 @@ func TestProvisionRevokesColumnGrants(t *testing.T) {
 			t.Fatalf("test setup: %+v was not given", g)
 		}
 	}
-	e.provision(t, e.purgePriv.Public().(ed25519.PublicKey))
+	e.provision(t)
 	for i, g := range extra {
 		if has(i) {
 			t.Errorf("%+v survived provisioning", g)

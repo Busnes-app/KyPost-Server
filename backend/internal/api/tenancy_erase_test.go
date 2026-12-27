@@ -32,6 +32,11 @@ import (
 // a repeat is a no-op, and the subject never returns (K "Delete everything").
 func TestMemberErasurePurgesOnlyThatMember(t *testing.T) {
 	px := newPurgeFixture(t)
+	checkMemberErasure(t, px, func(ctx context.Context) error { return px.srv.runPurges(ctx, time.Now()) })
+}
+
+func checkMemberErasure(t *testing.T, px *purgeFixture, purge func(context.Context) error) {
+	t.Helper()
 	ctx := context.Background()
 	srv := px.srv
 	if px.other.ID == px.other.SSOSub {
@@ -79,7 +84,7 @@ func TestMemberErasurePurgesOnlyThatMember(t *testing.T) {
 		t.Fatal("the erased member's account went before the purge ran", err)
 	}
 	t.Setenv("KYPOST_S3_VERSION_DAYS", "32")
-	if err := srv.runPurges(ctx, time.Now()); err != nil {
+	if err := purge(ctx); err != nil {
 		t.Fatal(err)
 	}
 	assertPurgeBodyMarked(t, client, erasedKey)
