@@ -44,7 +44,7 @@ func (s *Server) pollMailDomains(ctx context.Context, now time.Time) error {
 	if !ok {
 		return errNoSuiteDirectory
 	}
-	return tenancy.PollMailDomains(ctx, s.tenancy, dir, s.cells, now)
+	return tenancy.PollMailDomains(ctx, s.tenancy, sso.HoldDomains(s.configDir), dir, s.cells, now)
 }
 
 const domainKeeperInterval = 30 * time.Second

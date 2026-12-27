@@ -174,7 +174,9 @@ func (s *Server) handleMailboxes(w http.ResponseWriter, r *http.Request) {
 			box.Shared = len(members) > 0
 		}
 		for _, x := range m.Addresses {
-			if x.State == "active" {
+			// Clients offer these as From, and an address on an organisation's own domain
+			// only receives (nativeFrom).
+			if x.State == "active" && x.Scope() == "" {
 				_, masked := settings.Masked(x.Address)
 				box.Addresses = append(box.Addresses, clientAddress{Address: x.Address, Kind: x.Kind, Masked: masked})
 			}

@@ -44,6 +44,13 @@ func (s *LifecycleStore) WithNativeForwardingAccess(ctx context.Context, stateDi
 	ids := []string{owner}
 	var target NativeAddress
 	if destination != "" {
+		// Not to an organisation's own domain, whether or not it has the address: the answer
+		// must not tell. ponytail: a member can't forward inside the organisation there either.
+		if live, err := s.live(ctx, AddressDomain(destination)); err != nil {
+			return err
+		} else if len(live) > 0 {
+			return ingress.ErrForwardDestination
+		}
 		target, _, err = s.NativeAddressFor(strings.ToLower(destination))
 		if err != nil {
 			return err

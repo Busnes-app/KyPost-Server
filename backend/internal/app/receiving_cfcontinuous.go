@@ -634,7 +634,7 @@ func (l *cfLoop) capture(ctx context.Context, env cfreceiving.Envelope, raw []by
 	}
 	proofs, err := r.verifyDomains(ctx, []string{env.Recipient})
 	if err == nil {
-		err = r.commitAccept(ctx, d, env.Sender, raw, proofs, ingress.ScanUnknown, r.receiptProvenance(ctx, raw, auth, ""))
+		err = r.commitAccept(ctx, d, env.Sender, "", raw, proofs, ingress.ScanUnknown, r.receiptProvenance(ctx, raw, auth, ""))
 	}
 	if err != nil {
 		return l.unbound(ctx, env, raw, binding, err)
@@ -791,7 +791,7 @@ func (r *receivingRuntime) bindingsRetired(ctx context.Context, bindings []ingre
 
 func retiredBinding(addresses map[string]sso.NativeAddress, bindings []ingress.Binding) bool {
 	return slices.ContainsFunc(bindings, func(b ingress.Binding) bool {
-		x := addresses[b.Address]
+		x := addresses[sso.LedgerKey(b.Address)]
 		return x.Mailbox != b.Mailbox || x.State != "active" || x.Generation != b.Generation
 	})
 }

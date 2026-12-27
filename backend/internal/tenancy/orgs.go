@@ -195,7 +195,7 @@ func parseQuotas(raw string) Quotas {
 func OrgCursor(ctx context.Context, db *sql.DB) (int64, error) {
 	var top sql.NullInt64
 	var needsSeed bool
-	if err := db.QueryRowContext(ctx, `SELECT MAX(revision), EXISTS(SELECT 1 FROM orgs WHERE member_send_revision = -1 OR external_send_revision = -1 OR export_revision = -1)
+	if err := db.QueryRowContext(ctx, `SELECT MAX(revision), EXISTS(SELECT 1 FROM orgs WHERE member_send_revision = -1 OR external_send_revision = -1 OR export_revision = -1 OR holder_revision = -1)
 	 FROM (SELECT revision FROM orgs UNION ALL SELECT revision FROM foreign_orgs) AS listed`).Scan(&top, &needsSeed); err != nil {
 		return 0, err
 	}
@@ -253,9 +253,10 @@ func ApplyOrg(ctx context.Context, db *sql.DB, o suitedir.Org, now time.Time, pa
 	if quotas == "" {
 		quotas = "{}"
 	}
+	// holder_revision -2: no holder until SetHolder, and no full replay for want of one.
 	_, err := db.ExecContext(ctx, `INSERT INTO orgs(id, status, revision, enabled, quotas_json, polled_at, home_region,
  member_send_revision, member_send_per_hour, member_recipients_per_day,
- external_send_revision, external_send, external_send_since, external_send_per_hour, external_recipients_per_day, export_revision) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ external_send_revision, external_send, external_send_since, external_send_per_hour, external_recipients_per_day, export_revision, holder_revision) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, -2)
 ON CONFLICT(id) DO UPDATE SET status = excluded.status, revision = excluded.revision, enabled = excluded.enabled,
  quotas_json = excluded.quotas_json, polled_at = excluded.polled_at, home_region = excluded.home_region,
  member_send_revision = excluded.member_send_revision, member_send_per_hour = excluded.member_send_per_hour,
@@ -341,8 +342,9 @@ ON CONFLICT(id) DO UPDATE SET polled_at = CASE WHEN org_poll.polled_at < exclude
 	if _, err := tx.ExecContext(ctx, `UPDATE orgs SET polled_at = CASE WHEN polled_at < ?2 THEN ?1 ELSE polled_at END,
 	 member_send_revision = CASE WHEN member_send_revision = -1 THEN -2 ELSE member_send_revision END,
  external_send_revision = CASE WHEN external_send_revision = -1 THEN -2 ELSE external_send_revision END,
- export_revision = CASE WHEN export_revision = -1 THEN -2 ELSE export_revision END
-	 WHERE polled_at < ?2 OR member_send_revision = -1 OR external_send_revision = -1 OR export_revision = -1`, now.Unix(), now.Add(-legacyStampEvery).Unix()); err != nil {
+ export_revision = CASE WHEN export_revision = -1 THEN -2 ELSE export_revision END,
+ holder_revision = CASE WHEN holder_revision = -1 THEN -2 ELSE holder_revision END
+	 WHERE polled_at < ?2 OR member_send_revision = -1 OR external_send_revision = -1 OR export_revision = -1 OR holder_revision = -1`, now.Unix(), now.Add(-legacyStampEvery).Unix()); err != nil {
 		return err
 	}
 	return tx.Commit()

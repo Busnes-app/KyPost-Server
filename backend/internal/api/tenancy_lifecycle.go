@@ -11,6 +11,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/processor"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -54,6 +55,7 @@ func (s *Server) UseTenancy(db *sql.DB, staffOrg string, cells []string) {
 			return org != staffOrg && o.Known && o.Status != suitedir.OrgActive, err
 		}
 		s.ssoLifecycle.Shared = sharedMailboxes{s}
+		s.ssoLifecycle.Custom = processor.LedgerDomains(db, s.ssoStore)
 	}
 }
 
@@ -265,7 +267,12 @@ func (s *Server) applyListedOrgs(ctx context.Context, orgs []tenancy.ListedOrg, 
 		}
 	}
 	for _, o := range orgs {
-		apply := func(ctx context.Context) error { return s.applyOrg(ctx, o.Org, now, o.ExternalSend) }
+		apply := func(ctx context.Context) error {
+			if err := s.applyOrg(ctx, o.Org, now, o.ExternalSend); err != nil {
+				return err
+			}
+			return tenancy.SetHolder(ctx, s.tenancy, sso.HoldDomains(s.configDir), o.ID, o.AccountHolder, o.Revision)
+		}
 		var err error
 		if s.orgBlockRoutesEnabled() {
 			err = s.withAccountOrgFence(ctx, o.ID, false, apply)

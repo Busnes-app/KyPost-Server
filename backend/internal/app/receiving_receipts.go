@@ -78,7 +78,7 @@ func (r *receivingRuntime) stampCopies(ctx context.Context, d ingress.Delivery, 
 		}
 		seen[b.Mailbox] = true
 		p.Binding = receipt.Binding{Cell: cell, OwnerID: a.UserID(), MailboxID: b.Mailbox, CopyID: receipt.CopyID(d.Gateway, d.ID, b.Mailbox)}
-		p.Recipient, p.Generation = b.Address, b.Generation
+		p.Recipient, p.Generation = sso.VisibleAddress(b.Address), b.Generation
 		payloads = append(payloads, p)
 	}
 	headers, err := signer.Stamp(ctx, payloads)

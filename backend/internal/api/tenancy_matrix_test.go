@@ -198,6 +198,9 @@ type crossOrgCase struct {
 	// be reached here and B's object and a missing one are compared only.
 	control   int
 	confirmed bool
+	// holder makes the caller its organisation's account holder and its grant that
+	// organisation's; {other} in the body is then its colleague's mailbox.
+	holder bool
 }
 
 func (c crossOrgCase) request(fx *orgFixture, r crossOrgRoute, id string) *httptest.ResponseRecorder {
@@ -219,6 +222,9 @@ func (c crossOrgCase) request(fx *orgFixture, r crossOrgRoute, id string) *httpt
 	body := strings.ReplaceAll(c.body, "{id}", id)
 	if r.pattern == nativeBookPath+"/photos/{ref}" {
 		return nativeDeviceRequest(fx.srv, r.method, path, fx.bookDeviceID, fx.bookSecret, nil)
+	}
+	if c.holder {
+		return fx.holderCall(fx.a, r.method, path, strings.ReplaceAll(body, "{other}", fx.other.extra))
 	}
 	if c.confirmed {
 		return fx.staffCallGrant(fx.a.User, r.method, path, body, "", func(*ssoStepUp) {})
@@ -428,6 +434,8 @@ var crossOrgCases = map[string]crossOrgCase{
 	"POST /api/notifications/native/pending/{deviceId}/deny":    {seed: seedPending, missing: "dev-" + missingUUID, body: `{}`},
 	"PUT /api/rules/{id}":                                       {seed: seedRule, missing: missingUUID, body: `{"name":"changed","enabled":false,"match":{"op":"all","conditions":[{"field":"from","op":"contains","value":"x"}]},"actions":[{"type":"read"}]}`},
 	"DELETE /api/rules/{id}":                                    {seed: seedRule, missing: missingUUID},
+	"DELETE /api/domain-addresses/{address}":                    {seed: seedDomainAddress(false), missing: "never-issued@acme.example", body: `{}`, holder: true},
+	"POST /api/domain-addresses/{address}/reassign":             {seed: seedDomainAddress(true), missing: "never-issued@acme.example", body: `{"mailbox":"{other}"}`, holder: true},
 	"GET /api/rules/{id}/sieve":                                 {seed: seedRule, missing: missingUUID, control: -1},
 	"PUT /api/rules/{id}/sieve":                                 {seed: seedRule, missing: missingUUID, body: `{"sieve":"keep;"}`, control: -1},
 }
@@ -578,6 +586,10 @@ func runCrossOrgMatrix(t *testing.T, fx *orgFixture, logs *syncBuffer) {
 		t.Run(r.key(), func(t *testing.T) {
 			fx.t = t
 			if strings.HasPrefix(r.pattern, "/api/addresses/masked/") {
+				namePolicyFixture(t, fx.srv, allowTestName)
+			}
+			if c.holder {
+				ownDomains(t, fx)
 				namePolicyFixture(t, fx.srv, allowTestName)
 			}
 			seed := c.seed

@@ -485,6 +485,47 @@ recorded as `address_conflict`.
   monotonic. Roll back by restoring the pre-upgrade backup.
 - The recovery authority digest includes every address record.
 
+## Addresses on customers' own domains
+
+Hosted only, and off unless `KYPOST_CUSTOM_DOMAINS=true`. KyIdentity proves which organization a
+domain belongs to; the platform's own domain set above never holds one.
+
+- **Who gives them out.** Only the organization's account holder, as KyIdentity names them, through
+  [`/api/domain-addresses`](API.md). The change itself checks once more that they still are. Platform
+  staff neither see nor change these addresses, and members do not make their own. Role names such
+  as `info@` are allowed.
+- **What they are.** An extra address of a mailbox whose owner belongs to that organization, at most
+  20 for each mailbox, released ones and those of a domain that may still come back included. Never a
+  mailbox's own address: that one stays KyIdentity's, on the platform's
+  domain. They receive only; they are not offered as `From` and sending from them is refused.
+- **The ledger's key.** A domain can pass to another organization and a ledger address never can.
+  So the ledger, the ingress routes and the frozen bindings hold
+  `<address>.<scope>.invalid`, where the scope is the ID of the domain's binding in KyIdentity.
+  People, mail headers, receipts and API answers only see the address, and mail sent to such a key
+  is refused. Mail for `postmaster@` and `abuse@` that goes to the account holder is bound to
+  `<the holder's own address>.<scope>.holder.invalid`: it stays theirs only while the domain is
+  their organization's and KyIdentity names them as its account holder. If it names nobody, or
+  somebody else, the mail is quarantined; while a newer entry of the organization is only half
+  read, the mail waits. The ledger holds no such key.
+- **When the domain goes.** Its addresses become disabled within a minute and delivered mail stays.
+  While the proof is only gone for a while (`lapsed`) they stay active, and
+  [receiving](RECEIVING_SETUP.md#customers-own-domains) ends after 7 days. If the same organization
+  proves the domain again within 90 days, and nobody else had it in between, the addresses work
+  again. Otherwise the domain starts with none. Who holds the domain is checked again when a message
+  ends and when it is imported, so mail for the former organization never reaches the new one, nor
+  the other way round. A domain or an account holder changes only under the native-domains fence,
+  which receiving shares until the message is written, and changes to addresses hold too.
+- **When the setting is turned off,** mail already accepted for these domains waits until it is on
+  again.
+- **Forwarding** to an address on a customer's domain is refused, whether or not it exists.
+- **After a restore** the domains wait until KyIdentity lists them again. Their scopes come back
+  with the backup, so the addresses do too.
+- **Erasing a member** leaves a tombstone for each address they have here, released ones included.
+  One that a colleague has now stays the colleague's, without a tombstone, and another colleague can
+  still get one that is free. The record of an ended delivery holds a hash in place of such an
+  address, so it names nobody and still recognizes the same delivery when it comes again.
+- **Erasing an organization** erases them all.
+
 ## Plus addressing and masked addresses
 
 - **Plus addressing** (RFC 5233). A ledger address that holds a `+` (a
@@ -1268,7 +1309,9 @@ Administrators list quarantined deliveries and release or discard each one,
 through the admin API or the CLI. Both show envelope metadata only: gateway,
 delivery ID, received time, envelope sender, size and, per recipient, the
 address, frozen mailbox ID, owning user ID (empty once the mailbox is gone) and
-frozen generation. Bodies, subjects and headers are never shown, and the reason
+frozen generation. An address on a
+[customer's own domain](#addresses-on-customers-own-domains) is left out and only marked as
+one. Bodies, subjects and headers are never shown, and the reason
 a delivery was quarantined is not stored.
 
 - **Release** delivers to the mailboxes the delivery was frozen to, never to a
@@ -1318,8 +1361,8 @@ API (admin only; POSTs need CSRF and the account credential, or KySignOn
 step-up, as for `/api/admin/mailboxes`):
 
 - `GET /api/admin/receiving/quarantine[?after=<sequence>]` returns up to 100
-  `{deliveries:[{sequence,gateway,id,sender,receivedAt,size,unresolved,recipients:[{address,mailbox,user,generation,currentMailbox?,currentUser?}]}]}`;
-  page with the last `sequence`. An unresolved recipient has an empty `mailbox`
+  `{deliveries:[{sequence,gateway,id,sender,receivedAt,size,unresolved,recipients:[{address,customDomain?,mailbox,user,generation,currentMailbox?,currentUser?}]}]}`;
+  page with the last `sequence`. `customDomain: true` comes with an empty `address`. An unresolved recipient has an empty `mailbox`
   and `user` and, while its address is active, today's owner.
 - `POST /api/admin/receiving/quarantine/{gateway}/{id}/release` and
   `.../discard` return `{gateway,id,result}` (`released`, `discarded` or

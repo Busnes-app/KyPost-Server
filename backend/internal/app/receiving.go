@@ -713,6 +713,7 @@ func openReceivingRuntime(ctx context.Context, initialize bool) (*receivingRunti
 			_ = r.close()
 			return nil, err
 		}
+		r.life.Custom = processor.LedgerDomains(r.tenancy, sso.NewStore(r.configDir))
 	}
 	if st, err := state.OpenReadOnly(r.stateDir); err == nil {
 		r.policy = st
@@ -736,7 +737,8 @@ func mailboxMembers(db *sql.DB) func(context.Context, string) ([]string, error) 
 
 // verifyDomains freshly proves each distinct recipient domain. A delivery to
 // several domains is all-or-nothing, so one lapsed domain delays only it.
-// A domain outside the set (or retired) is no route at all.
+// A domain outside the set (or retired) is no route at all. An organisation's own domain has
+// no proof here: KyIdentity proves it, and customDomainReceives answers from its bindings.
 func (r *receivingRuntime) verifyDomains(ctx context.Context, addresses []string) ([]sso.NativeDomain, error) {
 	domains, err := r.domains.ReadSet()
 	if err != nil {
@@ -745,7 +747,24 @@ func (r *receivingRuntime) verifyDomains(ctx context.Context, addresses []string
 	proofs := []sso.NativeDomain{}
 	seen := map[string]bool{}
 	for _, address := range addresses {
-		domain := sso.AddressDomain(address)
+		visible := sso.VisibleAddress(address)
+		if visible != address {
+			if r.customDomains == nil { // bound before they were turned off: nothing knows whose the domain is
+				return nil, errDomainCopyOld
+			}
+			custom, err := r.customDomains.keyDomain(ctx, address)
+			if err != nil {
+				return nil, err
+			}
+			if err := r.customDomainReceives(ctx, custom); err != nil {
+				return nil, err
+			}
+			if sso.HolderScope(address) == "" {
+				continue
+			}
+			// The account holder's own address is on a platform domain, proven as ever.
+		}
+		domain := sso.AddressDomain(visible)
 		if seen[domain] {
 			continue
 		}
@@ -781,7 +800,9 @@ func (r *receivingRuntime) withAuthority(ctx context.Context, shared bool, ids, 
 		return sso.ErrNativeDomain
 	}
 	for _, address := range addresses {
-		if !domains.Domains[sso.AddressDomain(address)].Established {
+		// An address on an organisation's own domain is active only while its binding stands.
+		visible := sso.VisibleAddress(address)
+		if (visible == address || sso.HolderScope(address) != "") && !domains.Domains[sso.AddressDomain(visible)].Established {
 			return sso.ErrNativeDomain
 		}
 	}
@@ -847,27 +868,43 @@ func (r *receivingRuntime) bindExpected(ctx context.Context, id, sender, recipie
 	// Plus addressing: an active full address wins; otherwise the part before
 	// + decides, and mail binds to that address, so routes, bindings and
 	// import never see the tag. The domain is the same either way.
-	recipient = strings.ToLower(recipient)
-	if err := r.customDomainReceives(ctx, sso.AddressDomain(recipient)); err != nil {
+	recipient, err = r.asciiDomain(strings.ToLower(recipient))
+	if err != nil {
 		return err
 	}
-	proofs, err := r.verifyDomains(ctx, []string{recipient})
-	if err != nil {
+	if err := r.customDomainReceives(ctx, sso.AddressDomain(recipient)); err != nil {
 		return err
 	}
 	x, tagged, err := r.life.NativeAddressFor(recipient)
 	if err != nil {
 		return err
 	}
+	// From here on it is the ledger's key, as routes and bindings hold it.
+	asked := recipient
 	if x.Address != "" {
-		recipient = x.Address
+		recipient = x.Key()
 	}
-	a, found, err := r.life.NativeAssignmentForAddress(proofs[0].Issuer, recipient)
+	proofs, err := r.verifyDomains(ctx, []string{recipient})
+	if err != nil {
+		return err
+	}
+	domains, err := r.domains.ReadSet()
+	if err != nil {
+		return err
+	}
+	a, found, err := r.life.NativeAssignmentForAddress(domains.Issuer, recipient)
 	if err != nil {
 		return err
 	}
 	if !found {
 		return ingress.ErrRoute
+	}
+	// A customer's domain only ever routes to its own organisation, postmaster@ and abuse@
+	// included.
+	if _, platform := domains.Domains[sso.AddressDomain(asked)]; !platform && r.customDomains != nil {
+		if owns, err := r.life.OwnsCustomDomain(ctx, asked, a.Owner.Issuer, a.Owner.Subject); err != nil || !owns {
+			return cmp.Or(err, ingress.ErrRoute)
+		}
 	}
 	ctx, err = r.orgReceives(ctx, a)
 	if err != nil {
@@ -894,7 +931,7 @@ func (r *receivingRuntime) bindExpected(ctx context.Context, id, sender, recipie
 	}
 	// So is a refused plus tag or a paused or expired masked address: the
 	// sender learns nothing an unknown address would not tell them.
-	if refused, err := r.refusesAddress(a.UserID(), recipient, tagged); err != nil || refused {
+	if refused, err := r.refusesAddress(a.UserID(), x.Address, tagged); err != nil || refused {
 		return cmp.Or(err, ingress.ErrRoute)
 	}
 	return r.withAuthority(ctx, true, []string{a.Owner.Mailbox}, []string{recipient}, proofs, func(ctx context.Context, current map[string]sso.NativeAssignment) error {
@@ -952,7 +989,7 @@ func (r *receivingRuntime) activeAddress(address string) (sso.NativeAddress, err
 // disable, re-enable and release, so ordinary directory edits never fence
 // staged or accepted bindings.
 func (r *receivingRuntime) refreshRoute(ctx context.Context, a sso.NativeAssignment, x sso.NativeAddress, recovery bool) error {
-	route := ingress.Route{Address: x.Address, Issuer: a.Owner.Issuer, Subject: a.Owner.Subject, Mailbox: a.Owner.Mailbox, Generation: x.Generation, Active: true, ValidUntil: time.Now().Add(time.Minute)}
+	route := ingress.Route{Address: x.Key(), Issuer: a.Owner.Issuer, Subject: a.Owner.Subject, Mailbox: a.Owner.Mailbox, Generation: x.Generation, Active: true, ValidUntil: time.Now().Add(time.Minute)}
 	if recovery {
 		return r.holding.RefreshRoute(ctx, route)
 	}
@@ -981,6 +1018,12 @@ func (r *receivingRuntime) frozenAuthority(ctx context.Context, shared bool, d i
 				return err
 			}
 			addresses[b.Address] = x
+			// The domain can have passed to another organisation since RCPT TO.
+			if stands, err := r.life.CustomKeyStands(ctx, b.Address, b.Issuer, b.Subject); err != nil {
+				return err
+			} else if !stands {
+				return quarantine()
+			}
 		}
 		for _, b := range d.Bindings {
 			a, x := current[b.Mailbox], addresses[b.Address]
@@ -1114,7 +1157,7 @@ func (r *receivingRuntime) acceptWithRecipients(ctx context.Context, id, sender 
 		observed = peer[0]
 	}
 	provenance := r.receiptProvenance(ctx, raw, scan.Authentication, observed)
-	if err := r.commitAccept(ctx, d, sender, raw, proofs, scan.verdict, provenance); err != nil {
+	if err := r.commitAccept(ctx, d, sender, recipients, raw, proofs, scan.verdict, provenance); err != nil {
 		return err
 	}
 	r.senderEvidence(ctx, d.ID, scan.Authentication, false)
@@ -1124,17 +1167,31 @@ func (r *receivingRuntime) acceptWithRecipients(ctx context.Context, id, sender 
 // The MX envelope is a routing hint, never permission to replace a frozen binding.
 func (r *receivingRuntime) checkAcceptedRecipients(ctx context.Context, d ingress.Delivery, list string) error {
 	want := make(map[string]struct{})
+	domains := sso.NativeDomainSet{}
+	if r.customDomains != nil {
+		var err error
+		if domains, err = r.domains.ReadSet(); err != nil {
+			return err
+		}
+	}
 	for addr := range strings.SplitSeq(list, "\n") {
-		addr = strings.ToLower(addr)
-		if addr != sso.PlusBase(addr) {
+		addr, err := r.asciiDomain(strings.ToLower(addr))
+		if err != nil {
+			return err
+		}
+		tagged := addr != sso.PlusBase(addr)
+		_, platform := domains.Domains[sso.AddressDomain(addr)]
+		// On a customer's domain the binding holds the ledger's key. An address that ended
+		// since RCPT goes on: the import quarantines it, as on the platform's domains.
+		if tagged || r.customDomains != nil && !platform {
 			x, _, err := r.life.NativeAddressForContext(ctx, addr)
 			if err != nil {
 				return err
 			}
-			if x.State != "active" {
+			if x.Address == "" || tagged && x.State != "active" {
 				return ingress.ErrRoute
 			}
-			addr = x.Address
+			addr = x.Key()
 		}
 		want[addr] = struct{}{}
 	}
@@ -1151,8 +1208,9 @@ func (r *receivingRuntime) checkAcceptedRecipients(ctx context.Context, d ingres
 }
 
 // commitAccept stores scanned bytes for a staged delivery under its frozen
-// owners' current authority and their per-message limits.
-func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery, sender string, raw []byte, proofs []sso.NativeDomain, scan ingress.ScanVerdict, provenance receipt.Payload) error {
+// owners' current authority and their per-message limits. recipients is the envelope's, "" where
+// the gateway does not name them again.
+func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery, sender, recipients string, raw []byte, proofs []sso.NativeDomain, scan ingress.ScanVerdict, provenance receipt.Payload) error {
 	// Optional classification has its own short deadline. It must not use the
 	// time reserved for acknowledging the ordinary receiving transaction.
 	forwardCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -1167,6 +1225,13 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 		return err
 	}
 	return r.frozenAuthority(ctx, true, d, proofs, func(ctx context.Context, current map[string]sso.NativeAssignment) error {
+		// Under the fence once more: the organisation can have made postmaster@ an address of
+		// its own since.
+		if r.customDomains != nil && recipients != "" {
+			if err := r.checkAcceptedRecipients(ctx, d, recipients); err != nil {
+				return err
+			}
+		}
 		return r.quotaFence(ctx, current, func(ctx context.Context) error {
 			// Another accept may have completed since d was read. Replays never reserve again.
 			latest, err := r.holding.GetMetadata(ctx, r.gatewayID(), d.ID)
