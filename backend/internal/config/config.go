@@ -249,6 +249,8 @@ const (
 	DKIMSuffixEnv = "KYPOST_DKIM_SUFFIX"
 	// DomainResolverEnv is the validating DNS resolver (host:port) for customers' domains.
 	DomainResolverEnv = "KYPOST_DOMAIN_RESOLVER"
+	// DKIMZoneEnv is the ID of the Amazon Route 53 hosted zone at the DKIM suffix.
+	DKIMZoneEnv = "KYPOST_DKIM_ROUTE53_ZONE"
 )
 
 var dkimSuffix = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`)

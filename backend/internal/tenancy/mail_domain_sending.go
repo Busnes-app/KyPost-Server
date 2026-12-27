@@ -69,7 +69,12 @@ type SendGrant struct {
 	Until          time.Time // when the first piece of evidence runs out
 	// NewDomain is the name the first week's cap counts under, "" once that is over.
 	NewDomain string
+	// Earlier is the bindings that had the domain before this one, whichever organisation's.
+	Earlier []EarlierBinding
 }
+
+// EarlierBinding names a binding that is over.
+type EarlierBinding struct{ Org, ID string }
 
 // SendGrant answers for exactly this organisation's binding of domain, at a server that serves
 // cells. Its errors are ErrDomainWaits, ErrDomainGone or a store that can't be read, and name
@@ -141,7 +146,27 @@ func (k DomainKeeper) SendGrant(ctx context.Context, domain, org string, cells [
 	if l.sendSince == 0 || now.Unix() < l.sendSince+int64(newDomainWeek/time.Second) {
 		g.NewDomain = registrable(l.Domain)
 	}
+	if g.Earlier, err = k.earlier(ctx, l); err != nil {
+		return SendGrant{}, err
+	}
 	return g, nil
+}
+
+func (k DomainKeeper) earlier(ctx context.Context, l domainLabel) ([]EarlierBinding, error) {
+	rows, err := k.DB.QueryContext(ctx, `SELECT org_id, id FROM mail_domains WHERE domain = ? AND id <> ? ORDER BY id`, l.Domain, l.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []EarlierBinding
+	for rows.Next() {
+		var e EarlierBinding
+		if err := rows.Scan(&e.Org, &e.ID); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
 }
 
 // registrable is the name a customer registered: domains below it share one first-week count,
@@ -197,8 +222,9 @@ func (k DomainKeeper) checkDMARC(ctx context.Context, l domainLabel) error {
 	return oneRow(res, err)
 }
 
-// HoldSending stops a binding's sending until staff release it, or ends that hold. Receiving,
-// stored mail and the first week stay as they are.
+// HoldSending stops a binding's sending until staff release it, or ends that hold. The domain's
+// next binding takes the hold over (start). Receiving, stored mail and the first week stay as
+// they are.
 func (k DomainKeeper) HoldSending(ctx context.Context, id string, hold bool) error {
 	held := 0
 	if hold {

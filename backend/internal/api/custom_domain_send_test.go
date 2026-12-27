@@ -168,6 +168,24 @@ func TestSendFromOwnDomain(t *testing.T) {
 	if w := fx.sendOut(fx.from); !fx.stored(w) {
 		t.Errorf("after the lift: %d %s", w.Code, w.Body)
 	}
+	// Another organisation had the domain before, and its breaker is still open.
+	fx.exec(`INSERT INTO mail_domains(id, org_id, domain, state, revision, proof_name, proof, lapsed_at, release_at) VALUES('earlier', ?, 'acme.example', 'removed', 1, '', '', 0, 0)`, orgB)
+	check(fx.orgFixture, fx.srv.globalStore.RecordSESMessage(t.Context(), "old", "a stranger", orgB, 100, now))
+	check(fx.orgFixture, fx.srv.globalStore.BindDomainMessage(t.Context(), "old", "earlier"))
+	if w := fx.sendOut(fx.from); !fx.stored(w) {
+		t.Errorf("an earlier binding without a pause: %d %s", w.Code, w.Body)
+	}
+	for _, x := range []string{"x@example.org", "y@example.org"} {
+		must1(fx.srv.globalStore.RecordSESEvent(t.Context(), "old:"+x, "a stranger", "old", state.SESComplaint, x, now))
+	}
+	if scope, _, err := fx.srv.globalStore.EvaluateSESPause(t.Context(), "a stranger", orgB, now); err != nil || scope != state.DomainPauseKey(orgB, "earlier") {
+		t.Fatalf("the earlier binding's breaker: %q %v", scope, err)
+	}
+	refused("an earlier binding's pause", "own domain can't send right now")
+	check(fx.orgFixture, fx.srv.globalStore.LiftSendPause(t.Context(), state.DomainPauseKey(orgB, "earlier"), "staff", now))
+	if w := fx.sendOut(fx.from); !fx.stored(w) {
+		t.Errorf("after the earlier pause's lift: %d %s", w.Code, w.Body)
+	}
 	if w := fx.sendPGP(clientEncryptedSendRequest{From: "other@acme.example", Deliveries: []clientEncryptedDelivery{to(outsider, fx.readable(outsider))}}); fx.stored(w) || w.Code != http.StatusForbidden {
 		t.Errorf("an address nobody holds: %d %s", w.Code, w.Body)
 	}

@@ -408,7 +408,7 @@ func TestCustomDomainFeedback(t *testing.T) {
 			paused := func() bool {
 				t.Helper()
 				// 50 recipients, 2 of them bounced: only what is bound to the domain is over 2 %.
-				err := f.SendLedger.DomainRefusal(ctx, heldOrg, "b1", time.Now())
+				err := f.SendLedger.DomainRefusal(ctx, heldOrg, "b1", nil, time.Now())
 				if err != nil && !errors.Is(err, state.ErrSendPaused) {
 					t.Fatal(err)
 				}

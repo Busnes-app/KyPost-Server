@@ -23,7 +23,7 @@ func from(t *testing.T, s *Store, id, user, org, binding string, n int, at int64
 func TestDomainBreaker(t *testing.T) {
 	s, ctx := newScheduledStore(t), context.Background()
 	at := func(d int64) time.Time { return time.Unix(sesNow+d, 0) }
-	refusal := func(org, binding string, d int64) error { return s.DomainRefusal(ctx, org, binding, at(d)) }
+	refusal := func(org, binding string, d int64) error { return s.DomainRefusal(ctx, org, binding, nil, at(d)) }
 
 	// Below the minimum: 49 recipients, whatever bounced.
 	from(t, s, "a1", "u1", "org-a", "b1", 25, sesNow)
@@ -60,9 +60,17 @@ func TestDomainBreaker(t *testing.T) {
 	if err := refusal("org-b", "b9", 5); err != nil {
 		t.Error("the next owner:", err)
 	}
+	// A pause that is still open goes with the domain, whichever organisation has it.
+	before := []string{DomainPauseKey("org-a", "b0"), DomainPauseKey("org-a", "b1")}
+	if err := s.DomainRefusal(ctx, "org-b", "b9", before, at(5)); !errors.Is(err, ErrSendPaused) {
+		t.Error("a new binding ended the pause:", err)
+	}
 
 	if err := s.LiftSendPause(ctx, DomainPauseKey("org-a", "b1"), "staff", sesNow+10); err != nil {
 		t.Fatal(err)
+	}
+	if err := s.DomainRefusal(ctx, "org-b", "b9", before, at(10)); err != nil {
+		t.Error("the lift didn't reach the new binding:", err)
 	}
 	from(t, s, "a5", "u1", "org-a", "b1", 100, sesNow+11)
 	bounces(t, s, "u1", "a5", SESHard, 2, sesNow+11)
@@ -135,7 +143,7 @@ func TestPurgeCoversDomainBreakers(t *testing.T) {
 	for _, x := range [][3]string{{"m1", "org-a", "b1"}, {"m2", "org-a", "b2"}, {"m3", "org-b", "b3"}} {
 		from(t, s, x[0], "u-"+x[0], x[1], x[2], 50, sesNow)
 		bounces(t, s, "u-"+x[0], x[0], SESHard, 2, sesNow)
-		if err := s.DomainRefusal(ctx, x[1], x[2], time.Unix(sesNow, 0)); !errors.Is(err, ErrSendPaused) {
+		if err := s.DomainRefusal(ctx, x[1], x[2], nil, time.Unix(sesNow, 0)); !errors.Is(err, ErrSendPaused) {
 			t.Fatal(x, err)
 		}
 	}

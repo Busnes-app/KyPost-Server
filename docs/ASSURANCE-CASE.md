@@ -113,7 +113,13 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    that destroys all of them. A backup whose own copy of `domain-dkim.key` does not open its own
    copy of the keys is refused. Every write is conditional on the binding as stored then. KyPost
    writes only at `k1`, `k2` and `k3` below a random label under its own suffix and never over a
-   record it did not make. Public DNS is untrusted: only one CNAME to that name and one record
+   record it did not make. The DNS provider, Amazon Route 53, gets public keys and random names
+   only (`backend/internal/route53`). Its access key lies in a private file that no backup takes,
+   and needs no right but to read one zone's records and to create and delete TXT records there.
+   Errors and logs hold the provider's error code, never its text, the key or a record's name. A zone
+   of another name is refused, because every record looks deleted there (`TestAnotherZoneIsRefused`,
+   `TestOnlyNamesBelowTheSuffix`, `TestErrorsHoldNoSecretAndNoDetail`, `TestLoadDKIMPublisher`,
+   `TestCollectSkipsTheDNSCredential`). Public DNS is untrusted: only one CNAME to that name and one record
    equal to the published one count, and only after older answers have left caches, by the
    longest time they can stay there and not by what is left of it at our resolver. A check that
    ends after the binding moved stores nothing. After a
@@ -138,17 +144,20 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    a domain reaches at most 200 outside recipients a day, all its members together
    (`state.NewDomainRecipientsPerDay`). That count shares the transaction of the member's own limits
    and is kept under the registrable name alone, so another member, organization, binding or
-   subdomain doesn't bring a new one. After a restore every domain waits for staff. The relay signs with that key only and refuses without
+   subdomain doesn't bring a new one. A retry that another limit refuses doesn't renew its place
+   there. A hold by staff goes over to the domain's next binding, in any organization. After a restore every domain waits for staff. The relay signs with that key only and refuses without
    one, so no mail goes out unsigned, under a retired key or signed as the platform. The ledger
    key of the From address carries the domain's scope, so a later holder never sends from the first
    one's address. Mail between accounts stays encrypted or unsent, these addresses included; a
    domain not confirmed since a restore counts as "can't tell", never as outside. Too many bounces
    or complaints about one domain's mail stop that domain until platform staff lift the pause
    (`backend/internal/state/domain_breaker.go`); they are counted by the domain's binding, so its
-   next holder starts with none. A direct delivery that can't be counted isn't made, and a breaker
+   next holder starts with none, but a pause that is still open holds for the next binding too, in
+   any organization. A direct delivery that can't be counted isn't made, and a breaker
    that can't be read refuses the message. `TestDomainBreaker*`, `TestDomainMessages`,
    `TestPurgeCoversDomainBreakers`, `TestCustomDomainFeedback`, `TestSendGrant`,
-   `TestNewDomainFirstWeek`, `TestNewDomainCap*`, `TestAdmitFromNewDomain`, `TestDomainKeeperDMARC`, `TestTakenOverLabelWaitsForStaff`,
+   `TestNewDomainFirstWeek`, `TestStaffHoldSurvivesNewBinding`, `TestNewDomainCap*`,
+   `TestNewDomainRefusedRetryRenewsNothing`, `TestAdmitFromNewDomain`, `TestDomainKeeperDMARC`, `TestTakenOverLabelWaitsForStaff`,
    `TestCustomDomain*` in `backend/internal/sso`, `TestDomainSendingAnswers`,
    `TestSendFromOwnDomain`, `TestScheduledMailWaitsForOwnDomain`, `TestMailToOwnDomainIsEncrypted`
    and `TestCustomerDomainSendingRoutes` test this.

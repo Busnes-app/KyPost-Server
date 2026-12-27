@@ -1,11 +1,14 @@
 package tenancy
 
 import (
+	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kypost-server/backend/internal/dnscheck"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 )
@@ -255,5 +258,79 @@ func TestTakenOverLabelWaitsForStaff(t *testing.T) {
 	f.domain(DomainVerified, 1)
 	if f.one(`SELECT held || ' ' || send_held FROM mail_domain_labels`) != "restored 1" {
 		t.Error("it is not held")
+	}
+}
+
+// A hold is the domain's: adding the domain again, in the same organization or another, does
+// not end it. Only staff do, and what they released does not come back.
+func TestStaffHoldSurvivesNewBinding(t *testing.T) {
+	f := newKeeper(t)
+	f.maySend()
+	held := func(n int) string {
+		t.Helper()
+		return f.one(`SELECT send_held FROM mail_domain_labels WHERE binding_id = ?`, bindID(n))
+	}
+	hold := func(n int, on bool) {
+		t.Helper()
+		if err := f.k.HoldSending(t.Context(), bindID(n), on); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rev := int64(1)
+	list := func(n int, org, domain, state string) {
+		t.Helper()
+		rev++
+		d := binding(n, org, domain, state, rev)
+		if d.Proof != "" {
+			f.zone.public[d.ProofName] = dnscheck.Answer{Result: dnscheck.Found, TXT: []string{d.Proof}, TTL: time.Minute}
+		}
+		applyDomains(t, f.g, f.now, d)
+	}
+	move := func(from int, fromOrg string, to int, org string) {
+		t.Helper()
+		list(from, fromOrg, "acme.example", DomainRemoved)
+		f.pass()
+		list(to, org, "acme.example", DomainVerified)
+		f.pass()
+	}
+	hold(1, true)
+	clear(f.zone.cname) // the customer takes the old records away
+	move(1, orgOne, 2, orgOne)
+	for _, s := range domainSelectors {
+		f.zone.cname[s+"._domainkey.acme.example"] = s + "." + f.one(`SELECT label FROM mail_domain_labels WHERE binding_id = ?`, bindID(2)) + "." + testSuffix
+	}
+	f.pass()
+	f.jump(absentCache)
+	f.paid()
+	if _, err := f.grant(); !errors.Is(err, ErrDomainWaits) || !strings.Contains(err.Error(), "staff") {
+		t.Fatal("a domain that was added again sends in spite of the hold:", err)
+	}
+	if all, err := f.k.CustomerDomains(t.Context()); err != nil || !slices.ContainsFunc(all, func(d CustomerDomain) bool { return d.ID == bindID(2) && d.SendHeld }) {
+		t.Errorf("staff do not see the hold: %+v, %v", all, err)
+	}
+	hold(2, false)
+	if g, err := f.grant(); err != nil || g.Binding != bindID(2) || !slices.Equal(g.Earlier, []EarlierBinding{{orgOne, bindID(1)}}) {
+		t.Fatal("after the release:", g.Binding, g.Earlier, err)
+	}
+	// Binding 1 is still held; the last one counts.
+	move(2, orgOne, 3, orgOne)
+	if held(1) != "1" || held(3) != "0" {
+		t.Error("a hold that was released came back")
+	}
+	hold(3, true)
+	// A binding that ended before it had a label passes nothing on and hides nothing.
+	list(3, orgOne, "acme.example", DomainRemoved)
+	list(4, orgOne, "acme.example", DomainVerified)
+	if err := ApplyOrg(t.Context(), f.g.DB, suitedir.Org{ID: orgTwo, Status: "active", Revision: 1, Enabled: true, Quotas: json.RawMessage(`{}`), HomeRegion: oneCell}, f.now); err != nil {
+		t.Fatal(err)
+	}
+	move(4, orgOne, 5, orgTwo)
+	if held(5) != "1" {
+		t.Error("another organization's binding ended the hold")
+	}
+	list(6, orgOne, "beta.example", DomainVerified)
+	f.pass()
+	if held(6) != "0" {
+		t.Error("another domain is held")
 	}
 }

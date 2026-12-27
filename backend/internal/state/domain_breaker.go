@@ -9,7 +9,8 @@ import (
 )
 
 // The breaker of one customer domain (hosted custom domains spec, section 3). It counts by the
-// domain's binding, so whoever has the domain next starts with no history.
+// domain's binding, so whoever has the domain next starts with no history. A pause that is still
+// open is the domain's, like a hold by staff: it holds for the next binding until they lift it.
 
 // The foreign key makes retention and account erasure remove the rows with their messages.
 const domainMessagesSchema = `
@@ -55,15 +56,19 @@ func (s *Store) BindDomainMessage(ctx context.Context, messageID, binding string
 	return err
 }
 
-// DomainRefusal is ErrSendPaused when the domain's breaker is open. It applies the breaker
-// first, like SendRefusal.
-func (s *Store) DomainRefusal(ctx context.Context, org, binding string, now time.Time) error {
+// DomainRefusal is ErrSendPaused when the domain's breaker is open, or one of earlier: the pause
+// keys of the bindings that had the domain before. It applies the breaker first, like SendRefusal.
+func (s *Store) DomainRefusal(ctx context.Context, org, binding string, earlier []string, now time.Time) error {
 	sc := domainScope(org, binding)
 	if _, _, err := s.evaluateScope(ctx, sc, now.Unix()); err != nil {
 		return err
 	}
+	args := []any{sc.key}
+	for _, key := range earlier {
+		args = append(args, key)
+	}
 	var paused bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ses_pauses WHERE user_id=? AND paused=1)`, sc.key).Scan(&paused); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ses_pauses WHERE user_id IN (?`+strings.Repeat(",?", len(earlier))+`) AND paused=1)`, args...).Scan(&paused); err != nil {
 		return err
 	}
 	if paused {

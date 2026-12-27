@@ -270,6 +270,14 @@ func SetURLForTest(t testing.TB, rawURL string) {
 	t.Cleanup(func() { swap(old, own) })
 }
 
+// ServerPoolAgesForTest gives pools opened from now on the ages a server's have; in tests they
+// otherwise keep their connections.
+func ServerPoolAgesForTest(t testing.TB) {
+	maxConnIdleForTest.Store(int64(defaultMaxConnIdleTime))
+	maxConnLifetimeForTest.Store(int64(defaultMaxConnLifetime))
+	t.Cleanup(func() { maxConnIdleForTest.Store(0); maxConnLifetimeForTest.Store(0) })
+}
+
 // SetURLsForTest is SetURLForTest with the shared_v2 layout's two roles: the stores' handles
 // as system and scoped transactions as tenant.
 func SetURLsForTest(t testing.TB, system, tenant string) {

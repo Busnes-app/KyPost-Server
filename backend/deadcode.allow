@@ -80,6 +80,10 @@ github.com/Busnes-app/kypost-server/backend/internal/dbbackend.IsolateForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.KindsForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.KnowFixedDDLForTest
 
+# Gives app's load driver the servers' own connection ages; panics outside a
+# test binary.
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.ServerPoolAgesForTest
+
 # Fails migrate-to-postgres before its commit or changes its recount for app's
 # refusal tests; panics outside a test binary.
 github.com/Busnes-app/kypost-server/backend/internal/backup.SetImportHooksForTest

@@ -511,13 +511,17 @@ domain belongs to; the platform's own domain set above never holds one.
   recipients a day, all its members together, beside each member's own limits. Mail over that waits
   like mail over any other limit. The count belongs to the registered domain: a subdomain, removing
   and adding the domain again, or moving it to another organization doesn't start a new one, and a
-  binding made anew has its own first week. A hold by staff doesn't make the week longer.
+  binding made anew has its own first week. A hold by staff doesn't make the week longer. It isn't
+  ended by removing and adding the domain or by moving it to another organization either: staff
+  release it. It is forgotten only when the organization that had the domain is deleted.
 - **Bounces and complaints** are counted for each domain too, with the limits of an organization:
   more than 2% hard bounces, or 0.1% complaints from at least two people, over at least 50
   recipients in 30 days. Above them the domain stops sending, like a hold by staff, until platform
   staff lift the pause with [`/api/admin/send-pauses/lift`](API.md). Receiving goes on. The same
-  mail also counts for the account and the organization, which have their own pauses. A new holder
-  of the domain starts at zero.
+  mail also counts for the account and the organization, which have their own pauses. A
+  domain that is added again or moves to another organization counts from zero, but a pause that is
+  still open goes with it, listed under the binding it began with, until staff lift it or the
+  organization that had that binding is deleted.
 - **Mail to them** from accounts on the same server is encrypted or not sent, like all mail between
   members.
 - **The ledger's key.** A domain can pass to another organization and a ledger address never can.
