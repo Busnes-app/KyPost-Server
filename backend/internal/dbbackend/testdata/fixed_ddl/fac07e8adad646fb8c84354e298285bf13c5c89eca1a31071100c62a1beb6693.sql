@@ -73,29 +73,9 @@ CREATE TABLE IF NOT EXISTS mail_domains (
  revision BIGINT NOT NULL, proof_name TEXT NOT NULL, proof TEXT NOT NULL,
  lapsed_at BIGINT NOT NULL, release_at BIGINT NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS mail_domains_bound ON mail_domains(domain) WHERE state IN ('verified','lapsed','releasing');
+CREATE INDEX IF NOT EXISTS mail_domains_domain ON mail_domains(domain);
 CREATE INDEX IF NOT EXISTS mail_domains_org ON mail_domains(org_id);
 CREATE TABLE IF NOT EXISTS mail_domain_poll (id BIGINT PRIMARY KEY CHECK(id = 1), polled_at BIGINT NOT NULL);
-
-CREATE TABLE IF NOT EXISTS mail_domain_labels (
- binding_id TEXT PRIMARY KEY, org_id TEXT NOT NULL CHECK(org_id <> ''),
- label TEXT NOT NULL UNIQUE, suffix TEXT NOT NULL, created_at BIGINT NOT NULL,
- told BIGINT NOT NULL CHECK(told IN (0,1)), held TEXT NOT NULL CHECK(held IN ('','restored','conflict')),
- put_at BIGINT NOT NULL, cleared_at BIGINT NOT NULL,
- checked_at BIGINT NOT NULL, proof_ok_at BIGINT NOT NULL, proof_missed_at BIGINT NOT NULL,
- report_seq BIGINT NOT NULL CHECK(report_seq >= 0));
-CREATE INDEX IF NOT EXISTS mail_domain_labels_org ON mail_domain_labels(org_id);
-CREATE TABLE IF NOT EXISTS mail_domain_keys (
- binding_id TEXT NOT NULL, selector TEXT NOT NULL CHECK(selector IN ('k1','k2','k3')),
- org_id TEXT NOT NULL CHECK(org_id <> ''), generation BIGINT NOT NULL CHECK(generation >= 0),
- state TEXT NOT NULL CHECK(state IN ('active','next','retiring','removable')), sealed TEXT NOT NULL,
- published_at BIGINT NOT NULL, delegation TEXT NOT NULL, key_check TEXT NOT NULL, checked_at BIGINT NOT NULL,
- ok_at BIGINT NOT NULL, seen_at BIGINT NOT NULL, cache_seconds BIGINT NOT NULL, ready_at BIGINT NOT NULL,
- created_at BIGINT NOT NULL, activated_at BIGINT NOT NULL, keep_until BIGINT NOT NULL, idle_from BIGINT NOT NULL,
- request_id TEXT NOT NULL,
- PRIMARY KEY(binding_id, selector), CHECK((state = 'removable') = (sealed = '')));
-CREATE UNIQUE INDEX IF NOT EXISTS mail_domain_keys_state ON mail_domain_keys(binding_id, state) WHERE state <> 'removable';
-CREATE UNIQUE INDEX IF NOT EXISTS mail_domain_keys_generation ON mail_domain_keys(binding_id, generation) WHERE generation > 0;
-CREATE INDEX IF NOT EXISTS mail_domain_keys_org ON mail_domain_keys(org_id);
 ALTER TABLE org_purges ADD COLUMN IF NOT EXISTS storage_erasure_due_at BIGINT;ALTER TABLE orgs
  ADD COLUMN IF NOT EXISTS member_send_revision BIGINT NOT NULL DEFAULT -1,
  ADD COLUMN IF NOT EXISTS member_send_per_hour BIGINT NOT NULL DEFAULT 0,
