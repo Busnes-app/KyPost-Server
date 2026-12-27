@@ -126,4 +126,12 @@ describe("an opened encrypted message", () => {
     expect(page).toContain("meet at noon");
     expect(page).not.toContain("[Encrypted]");
   });
+
+  it("cannot be printed when it did not open", async () => {
+    decryptMessage.mockRejectedValue(new Error("no key"));
+    await openFromSearch();
+    const reader = within(await screen.findByRole("dialog", { name: PLACEHOLDER }));
+    await waitFor(() => expect(getPGPMessagePayload).toHaveBeenCalled());
+    expect(reader.getByRole<HTMLButtonElement>("button", { name: "Print", hidden: true }).disabled).toBe(true);
+  });
 });

@@ -148,4 +148,16 @@ describe("ReadPage list actions", () => {
     await waitFor(() => expect(urls()).toContainEqual(expect.stringMatching(/^\/api\/mail\/body\?messageId=m1/)));
     await waitFor(() => expect(document.querySelector("iframe.print-frame")?.getAttribute("srcdoc") ?? "").toContain("body of m1"));
   });
+
+  it("prints nothing while a selected message is encrypted and not open", async () => {
+    document.querySelector("iframe.print-frame")?.remove();
+    inbox = Promise.resolve({ tabs: ["Primary"], byTab: { Primary: [row("m1", "First"), { ...row("m2", "Second"), pgpEncrypted: true }] } });
+    const user = userEvent.setup();
+    renderAt("/");
+    await user.click(await screen.findByRole("checkbox", { name: "Select email First" }));
+    await user.click(await screen.findByRole("checkbox", { name: "Select email Second" }));
+    await user.click(within(screen.getByRole("toolbar", { name: "Selected messages" })).getByRole("button", { name: "Print" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("1 of 2 messages are encrypted and not open, so nothing was printed.");
+    expect(document.querySelector("iframe.print-frame")).toBeNull();
+  });
 });

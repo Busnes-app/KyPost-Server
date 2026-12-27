@@ -169,3 +169,36 @@ describe("a verified verdict does not cross mailboxes on a shared UID", () => {
     expect(getPGPMessagePayload).toHaveBeenLastCalledWith("", "42");
   });
 });
+
+// A folder that was rebuilt (restored, deleted and made again) numbers its mail anew.
+describe("a message number used again in the same folder", () => {
+  it("shows the new message with its own text and its own check", async () => {
+    vi.clearAllMocks();
+    mockEndpoints();
+    const answer = getJSON.getMockImplementation()!;
+    let listed: Record<string, unknown> = { ...attackerSigned, body: undefined };
+    let text = "server copy of mallory";
+    getJSON.mockImplementation((url: string) => {
+      if (url.startsWith("/api/inbox")) return Promise.resolve({ tabs: ["Primary"], byTab: { Primary: [listed] } });
+      if (url.startsWith("/api/mail/body")) return Promise.resolve({ body: text, bodyMode: "html", pgpSigned: true, pgpEncrypted: false });
+      return answer(url);
+    });
+    verifySignedMessage.mockResolvedValueOnce({
+      body: "<h1>MALLORY CONTROLLED BODY</h1>", bodyMode: "html", signed: true, verified: true, signerFingerprint: "DEADBEEFDEADBEEF"
+    });
+    verifySignedMessage.mockRejectedValue(new Error("no key"));
+    const user = userEvent.setup();
+    renderApp();
+    await user.click(await screen.findByText("Hello from Mallory"));
+    await waitFor(() => expect(readerBodyHtml()).toContain("MALLORY CONTROLLED BODY"));
+
+    listed = { ...bankStatement, body: undefined };
+    text = "<p>real statement</p>";
+    document.dispatchEvent(new Event("visibilitychange"));
+    // The reader stays open: going straight from one message to the other must check again too.
+    await user.click(await screen.findByText("Your March statement"));
+    await waitFor(() => expect(getPGPMessagePayload).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(readerBodyHtml()).toContain("real statement"));
+    expect(readerBodyHtml()).not.toContain("MALLORY");
+  });
+});
