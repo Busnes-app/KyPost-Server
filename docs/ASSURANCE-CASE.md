@@ -107,8 +107,9 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    `k1` below a random label under its own suffix and never over a record it did not make. Public
    DNS is untrusted: only one CNAME to that name and one record equal to the published one count,
    and only after older answers have left caches. After a restore every domain is held. Erasure
-   finishes only when the records are gone. `TestHostedDKIM`, `TestTXT`, the `TestDomainKeeper*`
-   tests, `TestForgetRestoredHoldsDomainKeys`, `TestDomainKeysNeedTheirKeyInTheCapsule` and
+   finishes only when the records are gone; without a DNS publisher, only when public DNS shows
+   none. `TestHostedDKIM`, `TestTXT`, the `TestDomainKeeper*` tests,
+   `TestForgetRestoredHoldsDomainKeys`, `TestPurgeRestoredWithoutPublisher`, `TestDomainKeysNeedTheirKeyInTheCapsule` and
    `TestPurgeMailDomainKeys` test this. Nothing signs with these keys yet.
 4. **KyPost → its volumes.** Secrets are encrypted with AES-256-GCM under master keys that live
    in `/kypost/private`, separate from the data they protect.

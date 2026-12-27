@@ -627,13 +627,24 @@ func (k DomainKeeper) clear(ctx context.Context, l domainLabel) error {
 	if l.putAt == 0 {
 		return nil // no write ever began
 	}
+	settled := k.Now().Unix() >= l.putAt+int64(publishSettled/time.Second)
 	if k.Publisher == nil {
-		return errNoPublisher
+		// Nothing can be deleted here. A restore marks labels that never had a record too, so
+		// the names being absent from DNS is enough. A resolver's cache can hide a record
+		// written just before; its private key is gone then, and it proves nothing.
+		for _, selector := range domainSelectors {
+			if k.DNS.TXT(ctx, l.target(selector)).Result != dnscheck.Absent {
+				return errNoPublisher
+			}
+		}
+		if !settled {
+			return errStillPublishing
+		}
+		return nil
 	}
 	if l.suffix != k.Suffix {
 		return errSuffix
 	}
-	settled := k.Now().Unix() >= l.putAt+int64(publishSettled/time.Second)
 	for _, selector := range domainSelectors {
 		target := l.target(selector)
 		del, cancel := context.WithTimeout(ctx, publishTimeout)

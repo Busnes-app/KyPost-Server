@@ -76,6 +76,9 @@ func (z *fakeZone) TXT(_ context.Context, name string) dnscheck.Answer {
 	if a, ok := z.public[name]; ok {
 		return a
 	}
+	if v := z.records[name]; len(v) != 0 {
+		return dnscheck.Answer{Result: dnscheck.Found, TXT: v}
+	}
 	target, ok := z.cname[name]
 	if !ok {
 		return dnscheck.Answer{Result: dnscheck.Absent, TTL: time.Hour}
@@ -720,7 +723,58 @@ func TestDomainKeeperRemoval(t *testing.T) {
 		if err := f.run(); !errors.Is(err, errNoPublisher) || gone(f) {
 			t.Error(err)
 		}
+		// The last of the three names counts as much as the first.
+		k1, k3 := "k1."+f.label()+"."+testSuffix, "k3."+f.label()+"."+testSuffix
+		f.zone.records[k3] = f.zone.records[k1]
+		delete(f.zone.records, k1)
+		if err := f.run(); !errors.Is(err, errNoPublisher) || gone(f) {
+			t.Error(err)
+		}
+		delete(f.zone.records, k3)
+		for _, unsure := range []dnscheck.Result{dnscheck.Temporary, dnscheck.Bogus} {
+			f.zone.public[k1] = dnscheck.Answer{Result: unsure}
+			if err := f.run(); !errors.Is(err, errNoPublisher) || gone(f) {
+				t.Error(unsure, err)
+			}
+		}
+		delete(f.zone.public, k1)
+		if err := f.run(); err != nil || !gone(f) {
+			t.Error("DNS shows no record:", err)
+		}
 	})
+}
+
+// A restore marks labels that never had a record too. Without a publisher the erasure of
+// their organisation still ends once DNS shows none.
+func TestPurgeRestoredWithoutPublisher(t *testing.T) {
+	f := newKeeper(t)
+	f.k.Publisher = nil
+	f.domain(DomainVerified, 1)
+	f.pass()
+	if f.num("l.put_at") != 0 {
+		t.Fatal("published")
+	}
+	if err := ForgetRestored(t.Context(), f.g.DB); err != nil {
+		t.Fatal(err)
+	}
+	f.now = time.Unix(f.num("l.put_at"), 0)
+	f.org("deleted", 9, true)
+	target := "k1." + f.label() + "." + testSuffix
+	if err := f.k.PurgeOrg(t.Context(), orgOne); !errors.Is(err, errStillPublishing) {
+		t.Fatal("purged with a write that may still arrive:", err)
+	}
+	f.now = f.now.Add(publishSettled)
+	f.zone.records[target] = []string{"written after the backup"}
+	if err := f.k.PurgeOrg(t.Context(), orgOne); !errors.Is(err, errNoPublisher) {
+		t.Fatal("purged with a record in DNS:", err)
+	}
+	delete(f.zone.records, target)
+	if err := f.k.PurgeOrg(t.Context(), orgOne); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := MailDomainKeyRows(t.Context(), f.g.DB, orgOne); err != nil || n != 0 {
+		t.Error(n, err)
+	}
 }
 
 func TestDomainKeeperPurge(t *testing.T) {
