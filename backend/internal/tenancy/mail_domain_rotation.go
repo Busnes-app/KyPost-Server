@@ -52,7 +52,8 @@ func (k DomainKeeper) advance(ctx context.Context, l domainLabel) error {
 
 // stage makes the next key in an idle slot: one whose record is gone, from the caches too, and
 // where the public was just seen to find nothing. It returns false when there is no such slot
-// or another rotation is under way.
+// or another rotation is under way. A slot keeps the ID of its last request, as its answer
+// may still be lost: KyIdentity opens no other request before that one is answered.
 func (k DomainKeeper) stage(ctx context.Context, l domainLabel, keys []domainKey, request string) (bool, error) {
 	if k.Publisher == nil || slot(keys, mailmsg.DKIMNext) != nil || slot(keys, mailmsg.DKIMRetiring) != nil {
 		return false, nil
@@ -74,7 +75,7 @@ func (k DomainKeeper) stage(ctx context.Context, l domainLabel, keys []domainKey
 		return false, err
 	}
 	res, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_keys SET generation = ?, state = 'next', sealed = ?, key_check = 'not_checked', ok_at = 0, seen_at = 0, ready_at = 0,
- created_at = ?, activated_at = 0, keep_until = 0, idle_from = 0, request_id = ?
+ created_at = ?, activated_at = 0, keep_until = 0, idle_from = 0, request_id = COALESCE(NULLIF(?, ''), request_id)
  WHERE binding_id = ? AND selector = ? AND generation = ? AND state = 'removable' AND published_at = 0
  AND NOT EXISTS(SELECT 1 FROM mail_domain_keys o WHERE o.binding_id = ? AND o.state IN ('next','retiring'))
  AND EXISTS(SELECT 1 FROM mail_domain_labels WHERE binding_id = ? AND label = ? AND held = '' AND told = 1 AND cleared_at = 0) AND `+servedBinding,
@@ -221,7 +222,7 @@ func (k DomainKeeper) Reset(ctx context.Context, id string) error {
 	}
 	// published_at also where no write was confirmed, as one may be on its way, and after a
 	// restore in every slot, as DNS may be newer than the backup.
-	if _, err := tx.ExecContext(ctx, `UPDATE mail_domain_keys SET published_at = ?, state = 'removable', sealed = '', key_check = 'not_checked', ok_at = 0, seen_at = 0, ready_at = 0, keep_until = 0, request_id = ''
+	if _, err := tx.ExecContext(ctx, `UPDATE mail_domain_keys SET published_at = ?, state = 'removable', sealed = '', key_check = 'not_checked', ok_at = 0, seen_at = 0, ready_at = 0, keep_until = 0
  WHERE binding_id = ? AND (sealed <> '' OR ? = 'restored')`, now, id, held); err != nil {
 		return err
 	}
