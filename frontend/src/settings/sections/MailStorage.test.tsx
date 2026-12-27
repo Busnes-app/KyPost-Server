@@ -29,6 +29,12 @@ it("shows each mailbox's usage, warning at 80% and 95%", async () => {
   expect(meter.getAttribute("value")).toBe(String(4 * GiB));
 });
 
+it("leaves out shared mailboxes, whose use only their owner sees", async () => {
+  serve({ mailboxes: [box("a", "one@example.com", GiB), { ...box("b", "team@example.com"), kind: "shared" }] });
+  expect(await screen.findByText("1 GiB of 5 GiB used (20%)")).toBeTruthy();
+  expect(screen.queryByText(/team@example.com/)).toBeNull();
+});
+
 it("explains mailboxes KyPost does not host, and read failures", async () => {
   serve({ mailboxes: [] });
   expect(await screen.findByText(/Storage is shown for mailboxes Krotri Mail hosts/)).toBeTruthy();

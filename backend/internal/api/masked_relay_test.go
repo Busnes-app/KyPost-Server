@@ -2,13 +2,19 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -101,27 +107,220 @@ func TestMaskedRelayLocalPart(t *testing.T) {
 	}
 }
 
+// Generated addresses skip KyIdentity's reserved-name check, so their words must stay clear of
+// its built-in names: each word alone, and joined as in an address with every region code there
+// can be. The names and the comparison are a copy of KyIdentity's internal/store/reserved_match.go
+// (reservedDefaults, reservedKeys), and "adm" of its internal/store/staff_names.go. The random
+// characters are left out.
+func TestMaskedWordsAreNotReserved(t *testing.T) {
+	// As KyIdentity compares: no separators, digits read as letters, and "m" as "rn". Its
+	// other look-alikes can't occur in these addresses.
+	separators, digits := strings.NewReplacer(".", "", "-", ""), strings.NewReplacer("3", "e", "4", "a", "5", "s", "7", "t")
+	keys := func(s string) []string {
+		s = separators.Replace(s)
+		read := digits.Replace(s)
+		return []string{s, strings.ReplaceAll(s, "m", "rn"), read, strings.ReplaceAll(read, "m", "rn")}
+	}
+	whole := map[string]bool{} // reserved as a whole name only
+	var anywhere []string      // reserved as a part of a name too
+	reserve := func(name string) {
+		for _, key := range keys(name) {
+			whole[key] = true
+		}
+	}
+	roles := strings.Fields("postmaster abuse hostmaster webmaster security info sales support noc marketing usenet news uucp ftp www " +
+		"help helpdesk admin administrator root billing noreply mailer-daemon legal privacy")
+	for _, role := range append([]string{"adm"}, roles...) {
+		reserve(role)
+	}
+	for _, brand := range strings.Fields("ky ups dhl irs hmrc") {
+		reserve(brand)
+		for _, role := range roles {
+			reserve(brand + role)
+			reserve(role + brand)
+		}
+	}
+	for _, brand := range strings.Fields("microsoft google oracle meta facebook apple visa mastercard paypal stripe fedex krotri zentri busnes kyidentity kysignon kypost kymessage kymessages kycalendar kydrive kynotes kyvault kyguard kypulse kyyard kyverify kysecurity") {
+		anywhere = append(anywhere, keys(brand)[:2]...)
+	}
+	reserved := func(name string) bool {
+		for _, key := range keys(name) {
+			if whole[key] || slices.ContainsFunc(anywhere, func(brand string) bool { return strings.Contains(key, brand) }) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, name := range []string{"admin", "adm", "ky.support", "mailer-daemon", "calm.visa", "vi.5a", "rneta"} {
+		if !reserved(name) {
+			t.Fatalf("the copy of KyIdentity's rules misses %q", name)
+		}
+	}
+
+	var codes []string
+	for _, last := range tenancy.RelayAlphabet {
+		for _, code := range []string{string(last), string(tenancy.RelayExtendMarker) + string(last)} {
+			if tenancy.ValidRelayCode(code) {
+				codes = append(codes, code)
+			}
+		}
+	}
+	if len(codes) != 62 {
+		t.Fatalf("%d region codes, want 62", len(codes))
+	}
+	for _, word := range slices.Concat(maskedAdjectives, maskedAnimals) {
+		if reserved(word) {
+			t.Errorf("the word %q is reserved", word)
+		}
+	}
+	for _, adjective := range maskedAdjectives {
+		for _, animal := range maskedAnimals {
+			for _, code := range append([]string{""}, codes...) {
+				if name := adjective + "." + animal + "." + code; reserved(name) {
+					t.Errorf("%q is reserved", name)
+				}
+			}
+		}
+	}
+}
+
+// The name check used to refuse an org that isn't served; maskedRelayCode does it now, also
+// when the org changes after the request was let in. Nothing is saved.
+func TestMaskedCreateNeedsAServedOrg(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	db := fx.srv.tenancy
+	for _, tc := range []struct {
+		name string
+		set  func()
+	}{
+		{"suspended", func() { setOrg(t, db, orgA, "suspended", true, `{}`) }},
+		{"deletion scheduled", func() { setOrg(t, db, orgA, "deletion_scheduled", true, `{}`) }},
+		{"deleted", func() { setOrg(t, db, orgA, "deleted", true, `{}`) }},
+		{"app off", func() { setOrg(t, db, orgA, "active", false, `{}`) }},
+		{"out of date", func() { agePoll(t, db, orgA, tenancy.StaleAfter+time.Minute) }},
+		{"missing", func() {
+			if _, err := db.Exec(`DELETE FROM orgs WHERE id=?`, orgA); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setOrg(t, db, orgA, "active", true, `{}`)
+			if code, err := fx.srv.maskedRelayCode(t.Context(), orgA); err != nil || code != testRelayCode {
+				t.Fatalf("served org: %q, %v", code, err)
+			}
+			before := must1(fx.srv.ssoLifecycle.NativeAddresses())
+			tc.set()
+			if code, err := fx.srv.maskedRelayCode(t.Context(), orgA); !errors.Is(err, tenancy.ErrNotServed) || code != "" {
+				t.Errorf("code %q, %v; want ErrNotServed", code, err)
+			}
+			// Past withAuth, as when the org changes while the request runs.
+			r := httptest.NewRequest(http.MethodPost, "/api/addresses/masked", strings.NewReader(`{"domain":"example.test"}`))
+			r = r.WithContext(context.WithValue(r.Context(), authContextKey{}, AuthContext{UserID: fx.a.ID, OrgID: orgA}))
+			w := httptest.NewRecorder()
+			fx.srv.handleMaskedCreate(w, r)
+			if w.Code != http.StatusServiceUnavailable && w.Code != http.StatusNotFound {
+				t.Errorf("handler: %d %s", w.Code, w.Body)
+			}
+			if w := fx.call(fx.a, http.MethodPost, "/api/addresses/masked", `{"domain":"example.test"}`, nil); w.Code < 400 {
+				t.Errorf("route: %d %s", w.Code, w.Body)
+			}
+			// Switched off after the first check: refused at the write, with no charge.
+			setOrg(t, db, orgA, "active", true, `{}`)
+			prev, asked := relayCode, false
+			relayCode = func(cell string) (string, bool) { asked = true; tc.set(); return prev(cell) }
+			t.Cleanup(func() { relayCode = prev })
+			r = r.Clone(r.Context())
+			r.Body = io.NopCloser(strings.NewReader(`{"domain":"example.test"}`))
+			w = httptest.NewRecorder()
+			fx.srv.handleMaskedCreate(w, r)
+			if !asked || w.Code != http.StatusServiceUnavailable && w.Code != http.StatusNotFound {
+				t.Errorf("changed in between: asked %v, %d %s", asked, w.Code, w.Body)
+			}
+			var charged int
+			if err := db.QueryRow(`SELECT count(*) FROM masked_creations WHERE org_id=?`, orgA).Scan(&charged); err != nil || charged != 0 {
+				t.Errorf("%d charges, %v", charged, err)
+			}
+			if after := must1(fx.srv.ssoLifecycle.NativeAddresses()); len(after) != len(before) {
+				t.Errorf("%d addresses in the ledger, want %d", len(after), len(before))
+			}
+			if st := must1(config.LoadUserSettings(fx.srv.userSettingsPath(fx.a.ID))); len(st.MaskedAddresses) != 0 {
+				t.Errorf("saved %d records", len(st.MaskedAddresses))
+			}
+			// Switched off after the admission, while the address is being made: no working address.
+			setOrg(t, db, orgA, "active", true, `{}`)
+			reader := rand.Reader
+			t.Cleanup(func() { rand.Reader = reader })
+			relayCode = func(cell string) (string, bool) {
+				rand.Reader = &onFirstRead{Reader: reader, do: tc.set}
+				return prev(cell)
+			}
+			r = r.Clone(r.Context())
+			r.Body = io.NopCloser(strings.NewReader(`{"domain":"example.test"}`))
+			w = httptest.NewRecorder()
+			fx.srv.handleMaskedCreate(w, r)
+			rand.Reader, relayCode = reader, prev
+			if w.Code != http.StatusServiceUnavailable && w.Code != http.StatusNotFound {
+				t.Errorf("changed after the admission: %d %s", w.Code, w.Body)
+			}
+			if err := db.QueryRow(`SELECT count(*) FROM masked_creations WHERE org_id=?`, orgA).Scan(&charged); err != nil || charged != 1 {
+				t.Errorf("%d charges, %v; want the admission's", charged, err)
+			}
+			st := must1(config.LoadUserSettings(fx.srv.userSettingsPath(fx.a.ID)))
+			if len(st.MaskedAddresses) != 1 || st.MaskedAddresses[0].State != "deleted" {
+				t.Fatalf("records %+v, want one deleted", st.MaskedAddresses)
+			}
+			if x := must1(fx.srv.ssoLifecycle.NativeAddress(st.MaskedAddresses[0].Address)); x.State != "reserved" {
+				t.Errorf("ledger state %q, want reserved", x.State)
+			}
+			if err := os.Remove(fx.srv.userSettingsPath(fx.a.ID)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`DELETE FROM masked_creations`); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// The org's cap is the one in force at the admission, not one read before it.
+func TestMaskedCreateReadsTheCapAtTheAdmission(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	db := fx.srv.tenancy
+	for quotas, want := range map[string]string{
+		`{"maskedPerOrg":0}`:  "as its plan allows (0 per 24 hours)",
+		`{"maskedPerUser":0}`: "masked address limit reached (0)",
+		`{"maskedPerDay":0}`:  "too many masked addresses made today (0 per 24 hours)",
+	} {
+		setOrg(t, db, orgA, "active", true, `{}`)
+		prev := relayCode
+		relayCode = func(cell string) (string, bool) { setOrg(t, db, orgA, "active", true, quotas); return prev(cell) }
+		w := fx.call(fx.a, http.MethodPost, "/api/addresses/masked", `{"domain":"example.test"}`, nil)
+		relayCode = prev
+		if w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), want) {
+			t.Errorf("%s: %d %s", quotas, w.Code, w.Body)
+		}
+	}
+}
+
+type onFirstRead struct {
+	io.Reader
+	once sync.Once
+	do   func()
+}
+
+func (r *onFirstRead) Read(p []byte) (int, error) {
+	r.once.Do(r.do)
+	return r.Reader.Read(p)
+}
+
 // Through the route in multi mode: a member's masked address carries its org's cell's code;
 // an org of a cell with no code, or of a cell not served, gets no address at all.
 func TestMaskedCreateUsesTheOrgsCellCode(t *testing.T) {
 	fx, _ := newOrgFixture(t)
-	var mu sync.Mutex
-	var deniedAddress, deniedTarget, allowedTarget string
-	namePolicyFixture(t, fx.srv, func(w http.ResponseWriter, check suiteNameRequest) {
-		mu.Lock()
-		defer mu.Unlock()
-		if check.Org != orgA || len(check.Claims) != 1 || check.Claims[0].Field != "native_address" {
-			t.Error("masked claim was not checked as a native address on the caller's org")
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if deniedAddress == "" {
-			deniedAddress, deniedTarget = check.Claims[0].Value, check.Target
-			w.WriteHeader(http.StatusConflict)
-			return
-		}
-		allowedTarget = check.Target
-		allowTestName(w, check)
+	namePolicyFixture(t, fx.srv, func(w http.ResponseWriter, _ suiteNameRequest) {
+		t.Error("a generated address was sent to the reserved-name check")
+		w.WriteHeader(http.StatusBadRequest)
 	})
 	create := func() (int, string) {
 		w := fx.call(fx.a, "POST", "/api/addresses/masked", `{"domain":"example.test"}`, nil)
@@ -133,14 +332,9 @@ func TestMaskedCreateUsesTheOrgsCellCode(t *testing.T) {
 	if code != 200 || !regexp.MustCompile(`^[a-z]+\.[a-z]+\.q[a-z2-7]{6}@example\.test$`).MatchString(address) {
 		t.Fatalf("multi-mode masked address %d %q, want cell %s's code", code, address, testCell)
 	}
-	mu.Lock()
-	if deniedTarget == "" || allowedTarget == "" || deniedTarget == allowedTarget || deniedAddress == address {
-		t.Error("the rejected generation was not replaced by a new claim")
+	if got, err := fx.srv.ssoLifecycle.NativeAddress(address); err != nil || got.State != "active" {
+		t.Fatalf("created address in the ledger: %q, %v", got.State, err)
 	}
-	if rejected, err := fx.srv.ssoLifecycle.NativeAddress(deniedAddress); err != nil || rejected.Address != "" {
-		t.Errorf("a denied generated alias reached the ledger: %v", err)
-	}
-	mu.Unlock()
 	setRegion := func(region string) {
 		t.Helper()
 		if _, err := fx.srv.tenancy.Exec(`UPDATE orgs SET home_region=?`, region); err != nil {
