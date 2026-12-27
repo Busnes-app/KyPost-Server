@@ -89,14 +89,14 @@ type Suppression struct {
 }
 
 // SendPause is one paused account, org, customer domain or cell. Scope is "account"
-// (UserID set), "org" (OrgID set), "domain" (OrgID and DomainID, its binding, set) or "cell".
+// (UserID set), "org" (OrgID set), "domain" (Domain set) or "cell".
 type SendPause struct {
-	Scope    string `json:"scope"`
-	UserID   string `json:"userId,omitempty"`
-	OrgID    string `json:"orgId,omitempty"`
-	DomainID string `json:"domainId,omitempty"`
-	At       int64  `json:"pausedAt"`
-	Reason   string `json:"reason"`
+	Scope  string `json:"scope"`
+	UserID string `json:"userId,omitempty"`
+	OrgID  string `json:"orgId,omitempty"`
+	Domain string `json:"domain,omitempty"`
+	At     int64  `json:"pausedAt"`
+	Reason string `json:"reason"`
 }
 
 // RecordSESMessage maps a relay message ID to the account (and its org, "" in
@@ -326,12 +326,9 @@ func recordPrincipalEvent(ctx context.Context, tx *sql.Tx, id, userID, messageID
 // breakers, and those of the customer domains the account wrote from, over the
 // last 30 days. It reports the first scope this call paused ("" for none) and why.
 func (s *Store) EvaluateSESPause(ctx context.Context, userID, orgID string, now int64) (string, string, error) {
-	var domains []sesScope
-	if orgID != "" {
-		var err error
-		if domains, err = s.domainScopes(ctx, userID, orgID, now); err != nil {
-			return "", "", err
-		}
+	domains, err := s.domainScopes(ctx, userID, now)
+	if err != nil {
+		return "", "", err
 	}
 	return s.evaluateSES(ctx, userID, orgID, true, now, domains...)
 }
@@ -502,10 +499,10 @@ func (s *Store) SendPauses(ctx context.Context) ([]SendPause, error) {
 		if err := rows.Scan(&p.UserID, &p.At, &p.Reason); err != nil {
 			return nil, err
 		}
-		domainOrg, binding, isDomain := splitDomainPauseKey(p.UserID)
+		domain, isDomain := PausedDomain(p.UserID)
 		switch org, isOrg := strings.CutPrefix(p.UserID, sesOrgKey); {
 		case isDomain:
-			p.Scope, p.UserID, p.OrgID, p.DomainID = "domain", "", domainOrg, binding
+			p.Scope, p.UserID, p.Domain = "domain", "", domain
 		case p.UserID == sesCellKey:
 			p.Scope, p.UserID = "cell", ""
 		case isOrg:
@@ -525,10 +522,10 @@ func (s *Store) SendPauses(ctx context.Context) ([]SendPause, error) {
 func (s *Store) LiftSendPause(ctx context.Context, key, by string, now int64) error {
 	reset := `UPDATE ses_messages SET counted=0 WHERE user_id=?`
 	args := []any{key}
-	_, binding, isDomain := splitDomainPauseKey(key)
+	domain, isDomain := PausedDomain(key)
 	switch {
 	case isDomain:
-		reset, args = `UPDATE domain_messages SET counted=0 WHERE binding=?`, []any{binding}
+		reset, args = `UPDATE domain_messages SET counted=0 WHERE domain=?`, []any{domain}
 	case key == sesCellKey:
 		reset, args = `UPDATE ses_messages SET cell_counted=0`, nil
 	case strings.HasPrefix(key, sesOrgKey):

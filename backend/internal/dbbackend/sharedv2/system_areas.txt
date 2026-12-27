@@ -267,11 +267,9 @@ kypost_state.ses_suppressions SELECT, INSERT, UPDATE, DELETE
 kypost_state.ses_pauses SELECT, INSERT, UPDATE, DELETE
 	state.Store.DomainRefusal
 	state.Store.LiftSendPause
-	state.Store.PurgeUsers
 	state.Store.RecordSpamStrike
 	state.Store.SendPauses
 	state.Store.SendRefusal
-	state.Store.UserRows
 	state.Store.evaluateScope
 	state.Store.pauseSES
 	state.purgeCount
@@ -635,11 +633,9 @@ kypost_tenancy.send_domains SELECT, INSERT, UPDATE, DELETE
 kypost_tenancy.mail_domains SELECT, INSERT, UPDATE, DELETE
 	tenancy.ApplyForeignOrg
 	tenancy.ApplyMailDomains
-	tenancy.DomainKeeper.HoldSending
 	tenancy.DomainKeeper.Reset
 	tenancy.DomainKeeper.SendGrant
 	tenancy.DomainKeeper.checkProof
-	tenancy.DomainKeeper.earlier
 	tenancy.DomainKeeper.forget
 	tenancy.DomainKeeper.labels
 	tenancy.DomainKeeper.start
@@ -656,9 +652,13 @@ kypost_tenancy.mail_domain_poll SELECT, INSERT, UPDATE, DELETE
 	tenancy.ApplyMailDomains
 	tenancy.LookupMailDomain
 	tenancy.forgetRestored
+kypost_tenancy.mail_domain_holds SELECT, INSERT, UPDATE, DELETE
+	tenancy.DomainKeeper.HoldSending
+	tenancy.DomainKeeper.labels
+	tenancy.applyLabels
+	tenancy.forgetRestored
 kypost_tenancy.mail_domain_labels SELECT, INSERT, UPDATE, DELETE
 	backup.restoredProbes
-	tenancy.DomainKeeper.HoldSending
 	tenancy.DomainKeeper.PurgeOrg
 	tenancy.DomainKeeper.Reset
 	tenancy.DomainKeeper.check

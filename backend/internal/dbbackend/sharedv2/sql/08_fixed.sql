@@ -235,6 +235,7 @@ FROM (VALUES
     ('kypost_tenancy', 'mail_domain_poll', 'select', NULL),
     ('kypost_tenancy', 'mail_domain_labels', 'rls_ro', 'ORG(org_id)'),
     ('kypost_tenancy', 'mail_domain_keys', 'rls_ro', 'ORG(org_id)'),
+    ('kypost_tenancy', 'mail_domain_holds', 'rls_ro', 'domain IN (SELECT d.domain FROM kypost_tenancy.mail_domains AS d)'),
     ('kypost_tenancy', 'org_storage', 'select', NULL),
     ('kypost_tenancy', 'masked_creations', 'select', NULL),
     ('kypost_tenancy', 'key_lookups', 'rls', 'ORG(org_id)'),

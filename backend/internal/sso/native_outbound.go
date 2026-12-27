@@ -72,7 +72,7 @@ type NativeOutbound struct {
 		SendRefusal(ctx context.Context, userID, orgID string, recipients []string, now int64) error
 		RecordDirectAttempt(ctx context.Context, delivery state.DirectDelivery, now int64) error
 		AcceptDirectDelivery(ctx context.Context, id string) error
-		BindDomainMessage(ctx context.Context, messageID, binding string) error
+		BindDomainMessage(ctx context.Context, messageID, domain string) error
 	}
 	// SESConfigSet, with Feedback, is the cell's SES configuration set, which
 	// the relay path stamps on every message (mailmsg.StampSESConfigSet).
@@ -958,7 +958,7 @@ func (s NativeOutbound) recordDirectAttempt(ctx context.Context, c nativeOutboun
 	defer cancel()
 	err = s.Feedback.RecordDirectAttempt(registration, state.DirectDelivery{ID: id, UserID: c.userID, OrgID: c.orgID, Mailbox: c.owner.Mailbox, Job: c.id, Sequence: c.sequence, Recipient: c.delivery.Recipients[0]}, time.Now().Unix())
 	if err == nil && c.relay.Binding != "" {
-		err = s.Feedback.BindDomainMessage(registration, state.DirectMessageID(id), c.relay.Binding)
+		err = s.Feedback.BindDomainMessage(registration, state.DirectMessageID(id), AddressDomain(c.from))
 	}
 	return id, err
 }
@@ -1014,7 +1014,7 @@ func (s NativeOutbound) recordSESMessage(ctx context.Context, c nativeOutboundCl
 		time.Sleep(wait)
 		err = s.Feedback.RecordSESMessage(ctx, messageID, c.userID, c.orgID, len(c.delivery.Recipients), time.Now().Unix())
 		if err == nil && c.relay.Binding != "" {
-			err = s.Feedback.BindDomainMessage(ctx, messageID, c.relay.Binding)
+			err = s.Feedback.BindDomainMessage(ctx, messageID, AddressDomain(c.from))
 		}
 		if err == nil {
 			return
