@@ -4,10 +4,11 @@ import { describe, it, expect, vi } from "vitest";
 vi.mock("../ky-ui/brand.json", async () => ({ default: (await import("../ky-ui/brand-krotri.json")).default }));
 import * as openpgp from "openpgp";
 
-import { buildEncryptedDeliveries, buildEncryptedDraft, buildEncryptedSentCopy, buildSignedDelivery, decryptForList, decryptMessage, encryptedAttachmentBudget, openSealedToSelf, sealToSelf, verifySignedMessage } from "./pgpClient";
+import { buildEncryptedDeliveries, buildEncryptedDraft, buildEncryptedSentCopy, buildSignedDelivery, decryptForList, decryptMessage, encryptedAttachmentBudget, namedAddress, openSealedToSelf, sealToSelf, verifySignedMessage } from "./pgpClient";
 import { unlockWithArmoredKey, lock, VaultLockedError } from "./keyVault";
 import { decodeRFC2047 } from "./mimeContent";
 import { signatureState } from "../pages/read/signature";
+import { displayName } from "../pages/read/format";
 
 // run-4 finding H7: decryptMessage offered every contact public key as a
 // verification key and set verified=true on the first signature that validated
@@ -511,6 +512,67 @@ describe("signed-only deliveries", () => {
       const tampered = new TextEncoder().encode(signedPart.replace("Subject: s", "Subject: t"));
       const result = await verifySignedMessage(toBase64(tampered), signature, [bound(me, "me@example.com")], "me@example.com");
       expect(result.verified).toBe(false);
+    } finally {
+      lock();
+    }
+  }, 30000);
+});
+
+describe("sender name in From", () => {
+  // The server compares the name it reads back (Go net/mail) with the one it holds.
+  const decoded = (header: string) =>
+    header.replace(/\s*<[^>]+>$/, "").replace(/\?=\r\n =\?/g, "?==?").replace(/^"(.*)"$/, (_m, q: string) => q.replace(/\\(.)/g, "$1"));
+
+  it("is the bare address without a name", () => {
+    expect(namedAddress("me@example.com")).toBe("me@example.com");
+    expect(namedAddress("me@example.com", "  ")).toBe("me@example.com");
+  });
+
+  it("quotes a plain name, escaping quotes and backslashes", () => {
+    expect(namedAddress("me@example.com", 'Ada "The" \\ Lovelace')).toBe('"Ada \\"The\\" \\\\ Lovelace" <me@example.com>');
+  });
+
+  it("encodes any other name in words of at most 75 characters, split between characters", () => {
+    for (const name of ["Zoë Ångström-Lindqvist", "علی\u200cرضا", "𝒜".repeat(64), "日本語の名前".repeat(10)]) {
+      const header = namedAddress("me@example.com", name);
+      const words = header.replace(/ <me@example\.com>$/, "").split("\r\n ");
+      expect(words.every((w) => w.length <= 75 && /^=\?UTF-8\?B\?[A-Za-z0-9+/=]+\?=$/.test(w))).toBe(true);
+      expect(decodeRFC2047(decoded(header))).toBe(name);
+    }
+  });
+
+  it("goes in a signed message's From only when given", async () => {
+    const me = await generateTestKey("Me", "me@example.com");
+    unlockWithArmoredKey(me.privateKey);
+    try {
+      const envelope = { from: "me@example.com", to: ["a@example.com"], subject: "s" };
+      const named = await buildSignedDelivery({ ...envelope, fromName: "Zoë" }, "text/plain", "body", ["a@example.com"]);
+      expect(named.ciphertext).toMatch(/^From: =\?UTF-8\?B\?Wm/m);
+      expect(named.ciphertext).toContain(" <me@example.com>\r\n");
+      const bare = await buildSignedDelivery(envelope, "text/plain", "body", ["a@example.com"]);
+      expect(bare.ciphertext).toMatch(/^From: me@example\.com\r$/m);
+    } finally {
+      lock();
+    }
+  }, 30000);
+
+  it("goes only inside an encrypted message and its Sent copy", async () => {
+    const me = await generateTestKey("Me", "me@example.com");
+    unlockWithArmoredKey(me.privateKey);
+    const name = "Zoë \"Z\" Ångström, Berlin";
+    const envelope = { from: "me@example.com", to: ["a@example.com"], subject: "s" };
+    const built = async (e: typeof envelope & { fromName?: string }) => [
+      (await buildEncryptedDeliveries(e, "text/plain", "body", [{ recipients: ["a@example.com"], publicKeys: [me.publicKey] }], true))[0].ciphertext,
+      await buildEncryptedSentCopy(e, "text/plain", "body", true)
+    ];
+    try {
+      for (const raw of await built({ ...envelope, fromName: name })) {
+        expect(raw).toMatch(/^From: me@example\.com\r$/m);
+        const from = (await decryptForList(raw)).protectedHeaders.from!;
+        expect(from).toBe('"Zoë \\"Z\\" Ångström, Berlin" <me@example.com>');
+        expect(displayName(from)).toBe(name);
+      }
+      for (const raw of await built(envelope)) expect((await decryptForList(raw)).protectedHeaders.from).toBeUndefined();
     } finally {
       lock();
     }

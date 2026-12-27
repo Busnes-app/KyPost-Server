@@ -5,6 +5,7 @@ import { useEffect, useEffectEvent, useRef, useState, type ChangeEvent } from "r
 import type Quill from "quill";
 import { HttpError, isSessionChanged, mailboxHeaders, postJSON, selectedMailboxId, toErrorMessage } from "../api/client";
 import { cancelScheduled, getSendDelay } from "../api/scheduled";
+import { changedSenderName, getSenderName, type SenderName } from "../api/senderName";
 import {
   checkPGPRecipients,
   createSealedPickup,
@@ -69,6 +70,20 @@ import { APP_NAME, DRIVE_NAME, HOSTED_MAIL_DOMAIN, MASKED } from "../brand";
 async function loadQuill(): Promise<typeof Quill> {
   const [quill] = await Promise.all([import("quill"), import("quill/dist/quill.snow.css")]);
   return quill.default;
+}
+
+/**
+ * Puts html into the editor without losing any of it. Quill drops an element it does not
+ * know from its root, with the text inside: <pre>, <div> and plain lists, so most quoted
+ * mail and drafts of other clients. Its own converter keeps that text but folds runs of
+ * spaces, so it only steps in when something would be missing.
+ */
+function fillEditor(editor: Quill, html: string) {
+  const held = () => [(editor.root.textContent ?? "").replace(/\s+/g, ""), editor.root.querySelectorAll("img").length].join("\n");
+  editor.root.innerHTML = html;
+  const given = held();
+  editor.update();
+  if (held() !== given) editor.setContents(editor.clipboard.convert({ html }));
 }
 
 export type Compose = ReturnType<typeof useCompose>;
@@ -153,6 +168,8 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
   const [composeMailbox, setComposeMailbox] = useState("");
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeFrom, setComposeFrom] = useState("");
+  // The sender name and the one address it goes beside, read when compose opens; null sends every From bare.
+  const [senderName, setSenderName] = useState<SenderName | null>(null);
   // A message whose own address is unknown or gone: the user picks From, never the primary by default.
   const [composeFromRequired, setComposeFromRequired] = useState(false);
   // A masked address was chosen, and the text may still hold a signature.
@@ -347,7 +364,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
 
     const editor = quillInstanceRef.current;
     if (editor && editor.root.innerHTML !== composeHtmlBody) {
-      editor.root.innerHTML = composeHtmlBody;
+      fillEditor(editor, composeHtmlBody);
     }
   }, [composeOpen, composeHtmlBody, quillCtor, quillHost]);
 
@@ -434,6 +451,14 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
   function removeComposeAttachment(index: number) {
     setComposeAttachments((current) => current.filter((_, i) => i !== index));
   }
+
+  useEffect(() => {
+    if (!composeOpen) return;
+    let live = true;
+    // Any failure sends bare, never blocks compose.
+    Promise.resolve().then(getSenderName).then((view) => { if (live) setSenderName(view ?? null); }, () => {});
+    return () => { live = false; setSenderName(null); };
+  }, [composeOpen, userId]);
 
   function loadSendAsOptions() {
     const session = holdSession.current;
@@ -718,6 +743,16 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
     // The account address is the primary's; an extra mailbox must name its own.
     if (composeMailbox && !composeFrom) throw new Error("Choose a From address for this mailbox.");
     return composeFrom || accountAddress();
+  }
+
+  /**
+   * The name a browser-built message may carry: only beside the address the
+   * server names (the user's own primary, on the primary mailbox), never a
+   * masked, plus or shared one. Unknown means none: a bare From always goes.
+   */
+  function clientSenderName(): string | undefined {
+    if (!senderName?.address || composeMailbox || clientSenderAddress().toLowerCase() !== senderName.address.toLowerCase()) return undefined;
+    return senderName.effective || undefined;
   }
 
   /** What the window holds now, without the signature compose inserted. */
@@ -1174,7 +1209,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
     if (composeAttachments.length > 0 && attached > budget) {
       throw new Error(`Attachments too large for a signed message: ${formatBytes(attached)} attached, ${formatBytes(budget)} allowed.`);
     }
-    const envelope = { from: clientSenderAddress(), to: toList, cc: ccList, subject: composeSubject, date: sendAt };
+    const envelope = { from: clientSenderAddress(), fromName: clientSenderName(), to: toList, cc: ccList, subject: composeSubject, date: sendAt };
     const delivery = await buildSignedDelivery(envelope, "text/html; charset=UTF-8", body, recipients, composeAttachments);
     const sentCopy = await buildEncryptedSentCopy(envelope, "text/html; charset=UTF-8", body, true, composeAttachments, recipients);
     const result = await sendClientEncryptedMail({
@@ -1287,6 +1322,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
 
     const envelope = {
       from: clientSenderAddress(),
+      fromName: clientSenderName(),
       // Every copy on a hosted server names all of To and Cc, and nobody in Bcc.
       to: hosted ? toList : keyedTo,
       cc: hosted ? ccList : keyedCc,
@@ -1560,6 +1596,14 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
       }
       if (needsEncryptedDraft(e)) {
         setComposeEncryptBlocked(`This message can't be ${sendAt ? "scheduled" : "held for your send delay"} encrypted until you set up a key: a copy goes back to Drafts if it isn't sent. Nothing was sent. Your message is still here.`);
+        return;
+      }
+      const current = changedSenderName(e);
+      if (current !== undefined) {
+        // Changed in another tab or on another device while this was written.
+        // Nothing went out; the draft stays, and the next Send uses the new name.
+        setSenderName((view) => (view ? { ...view, ...current } : view));
+        setComposeError(`Not sent: your sender name or address changed while you were writing. Your name is now ${current.effective ? `“${current.effective}”` : "not shown"}. Check the message and send it again.`);
         return;
       }
       // Checked BEFORE the keyless case: a changed key must never be described

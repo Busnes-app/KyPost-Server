@@ -224,6 +224,22 @@ func EnvBool(key string) (bool, error) {
 	}
 }
 
+// CustomDomainsEnv turns customers' own mail domains on, in multi mode only. Off, nothing
+// reads KyIdentity's domain feed.
+const CustomDomainsEnv = "KYPOST_CUSTOM_DOMAINS"
+
+// CustomDomainsEnabled reads CustomDomainsEnv.
+func CustomDomainsEnabled() (bool, error) {
+	on, err := EnvBool(CustomDomainsEnv)
+	if err != nil || !on {
+		return false, err
+	}
+	if mode, _, err := Tenancy(); err != nil || mode != TenancyMulti {
+		return false, errors.New(CustomDomainsEnv + " requires KYPOST_TENANCY=multi")
+	}
+	return true, nil
+}
+
 // CheckEnv parses every typed environment variable, so the api and daemon
 // processes refuse the same bad value at startup instead of defaulting.
 func CheckEnv() error {

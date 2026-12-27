@@ -66,7 +66,7 @@ try {
     await reader('Team rota').getByRole('button', { name: 'Reply', exact: true }).click();
     await expect(compose.getByPlaceholder('Subject', { exact: true })).toHaveValue('Re: Team rota');
     await expect(compose.getByRole('combobox', { name: 'From' })).toHaveValue(input.Own);
-    await expect(compose.locator('.ql-editor')).toContainText('Subject: Team rota');
+    for (const quoted of ['Subject: Team rota', 'Bring the blue folder.']) await expect(compose.locator('.ql-editor')).toContainText(quoted);
     await shot('reply');
     await closeCompose();
     expect(refused).toEqual([]);
@@ -87,7 +87,7 @@ try {
     await expect(page.getByText('Found 1 result')).toBeVisible();
     await page.locator('.inbox-unit').first().click();
     await expect(compose.getByPlaceholder('Subject', { exact: true })).toHaveValue('Half a letter');
-    await expect(compose.locator('.ql-editor')).toContainText('Dear all, one more thing.');
+    for (const kept of ['Dear all,', 'one more thing.', 'the mill']) await expect(compose.locator('.ql-editor')).toContainText(kept);
     await expect(compose.getByText(/encrypted\.asc|application\/pgp/)).toHaveCount(0);
     await shot('draft');
     console.log(`PASS ${width}px ${colorScheme}`);

@@ -533,3 +533,31 @@ func TestPurgeDocumentsAndOrgKeys(t *testing.T) {
 		t.Fatal("other org key changed", n, err)
 	}
 }
+
+// A binding a late domain poll wrote back goes with the org, and the final check knows it.
+func TestPurgeMailDomains(t *testing.T) {
+	px := newPurgeFixture(t)
+	setOrg(t, px.db, orgA, "deleted", false, `{}`)
+	for i, org := range []string{orgA, orgB} {
+		if _, err := px.srv.tenancy.Exec(`INSERT INTO mail_domains(id, org_id, domain, state, revision, proof_name, proof, lapsed_at, release_at) VALUES(?, ?, ?, 'removed', 1, '', '', 0, 0)`, fmt.Sprint(i), org, fmt.Sprintf("d%d.example", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := func(org string) int {
+		t.Helper()
+		left, err := px.srv.purgeLeft(context.Background(), tenancy.PurgeSnapshot{}, nil, func(string) bool { return false }, tenancy.PurgeScope{Org: org})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return left["mail_domains"]
+	}
+	if n := rows(orgA); n != 1 {
+		t.Fatalf("the final check counts %d, want 1", n)
+	}
+	if err := px.srv.runPurges(context.Background(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if a, b := rows(orgA), rows(orgB); a != 0 || b != 1 {
+		t.Fatalf("left %d of the purged org and %d of the other, want 0 and 1", a, b)
+	}
+}

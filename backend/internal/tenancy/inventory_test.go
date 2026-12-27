@@ -91,6 +91,8 @@ var tableClass = map[string]map[string]string{
 		"shared_junk_moves":     derived,
 		"orgs":                  platform, "org_poll": platform, "foreign_orgs": platform, "user_orgs": org, "subject_orgs": org, "receiving_gateways": platform,
 		"sender_blocks": platform, "sender_evidence": platform, "send_domains": platform,
+		// A copy of KyIdentity's bindings; the names are public in DNS.
+		"mail_domains": derived, "mail_domain_poll": platform,
 		"org_purges": platform, "org_purge_members": platform, "address_tombstones": platform, "restore_reads": platform, "purged_mailboxes": platform,
 		"import_leases": derived, "retired_bindings": derived, "mailbox_members": derived,
 		// Byte counts per org, like the orgs cache.
