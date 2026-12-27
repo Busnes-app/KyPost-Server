@@ -1019,6 +1019,8 @@ func (s *Server) routesMail(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/export/folders", s.withMailAuth(s.withMailbox(s.handleExportFolders)))
 	mux.HandleFunc("POST /api/export", s.withMailAuth(withActionDigest(s.handleExportStart)))
 	mux.HandleFunc("GET /api/export/{token}", s.withMailAuth(s.handleExportDownload))
+	mux.HandleFunc("GET /api/export/{token}/messages", s.withMailAuth(s.handleExportMessages))
+	mux.HandleFunc("DELETE /api/export/{token}", s.withMailAuth(s.handleExportEnd))
 	mux.HandleFunc("GET /api/import", s.withMailAuth(s.handleImportStatus))
 	mux.HandleFunc("POST /api/import", s.withMailAuth(withActionDigest(s.handleImportStart)))
 	mux.HandleFunc("POST /api/import/cancel", s.withMailAuth(s.handleImportCancel))

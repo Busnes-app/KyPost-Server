@@ -252,6 +252,32 @@ describe("hosted keyring", () => {
     expect(kekRecord).toBe(kept);
   }, 30_000);
 
+  it("opens the mail key for an export with the key in memory, or one this browser had", async () => {
+    const { mod, subkey } = await handoff();
+    await mod.bringUpHostedKeyring(SCOPE);
+    const { wrapped } = calls[3].body as { wrapped: string };
+    // The account's present key is another one: the older key still opens it.
+    calls = [];
+    const later = (await handoff()).mod;
+    expect(await later.bringUpExportKey(SCOPE)).toBe(true);
+    const ring = await later.openExportRing(SCOPE, wrapped);
+    expect(ring!.keys).toHaveLength(2);
+    expect(ring!.addressSecrets).toHaveLength(1);
+    kekRecord = undefined;
+    expect(await later.openExportRing(SCOPE, wrapped)).toBeNull();
+    // On a borrowed computer only the key in memory does, until it is dropped.
+    calls = [];
+    const borrowed = (await handoff({ subkey })).mod;
+    expect(await borrowed.bringUpExportKey(SCOPE)).toBe(true);
+    expect(await borrowed.openExportRing(SCOPE, wrapped)).toEqual(ring);
+    // A key of a private address that is being calculated right then isn't given out either.
+    const stillOpen = (await import("./keyVault")).keySession();
+    borrowed.dropExportKey();
+    expect(stillOpen).toThrow();
+    expect(await borrowed.openExportRing(SCOPE, wrapped)).toBeNull();
+    expect(kekRecord).toBeUndefined();
+  }, 60_000);
+
   it("says why a sign-in for the key could not start", async () => {
     const mod = await import("./hostedKeyring");
     const { KeyringError } = await import("../ky-ui/keyring.js");

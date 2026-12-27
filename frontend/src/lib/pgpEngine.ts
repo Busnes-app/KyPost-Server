@@ -58,6 +58,9 @@ export interface PgpEngine {
   /** decryptionKeys is the whole ring; the engine picks the member that opens it. */
   decrypt(opts: { armoredMessage: string; decryptionKeys: string[]; verificationKeys: string[]; maxBytes: number }):
     Promise<{ data: string; signatures: SignatureCheck[]; quantumSafe?: boolean }>;
+  /** As decrypt, with the bytes exactly as they were encrypted, line ends and character set included. */
+  decryptBytes(opts: { armoredMessage: string; decryptionKeys: string[]; verificationKeys: string[]; maxBytes: number }):
+    Promise<{ data: Uint8Array; signatures: SignatureCheck[] }>;
   /** Re-encrypts a v4 encrypted message to the account's v6 key, preserving inner signatures byte-for-byte. */
   reencrypt(opts: { armoredMessage: string; decryptionKeys: string[]; encryptionKey: string; maxBytes: number }): Promise<string>;
   verifyDetached(opts: { data: Uint8Array; armoredSignature: string; verificationKeys: string[] }): Promise<SignatureCheck[]>;
