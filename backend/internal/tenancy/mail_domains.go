@@ -163,6 +163,10 @@ func ListMailDomains(ctx context.Context, dir suitedir.Client) ([]MailDomain, er
 	return nil, errors.New("tenancy: the mail domain feed has too many pages")
 }
 
+// MailDomainClockSkew is how far two replicas' clocks may differ. A copy stamped further in the
+// future has no known age.
+const MailDomainClockSkew = 10 * time.Second
+
 // ApplyMailDomains writes one complete read, begun at at, in one transaction, which excludes
 // every other write to this store from before its first read (see ReserveMail):
 //   - A binding of an org of another cell, or of one that is deleted, is dropped.
@@ -285,8 +289,11 @@ WHERE excluded.revision >= mail_domains.revision`,
 	if err := applyLabels(ctx, tx, slices.DeleteFunc(labelled, func(d MailDomain) bool { return gone[d.Org] }), at); err != nil {
 		return err
 	}
+	// The time only rises, whichever read ends last. One in the future is a wrong clock's and is
+	// replaced.
 	if _, err := tx.ExecContext(ctx, `INSERT INTO mail_domain_poll(id, polled_at) VALUES(1, ?)
-ON CONFLICT(id) DO UPDATE SET polled_at = excluded.polled_at WHERE excluded.polled_at > mail_domain_poll.polled_at`, at.Unix()); err != nil {
+ON CONFLICT(id) DO UPDATE SET polled_at = excluded.polled_at
+WHERE excluded.polled_at > mail_domain_poll.polled_at OR mail_domain_poll.polled_at > ?`, at.Unix(), time.Now().Add(MailDomainClockSkew).Unix()); err != nil {
 		return err
 	}
 	return tx.Commit()

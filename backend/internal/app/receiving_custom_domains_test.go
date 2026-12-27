@@ -67,7 +67,8 @@ func TestHostedBindCustomDomainStates(t *testing.T) {
 		// The platform's own domain stays its own, whatever the feed says.
 		domainBinding(7, "example.test", tenancy.DomainRemoved, now),
 	}
-	refreshes := customDomainsAt(t, r, &now, func() ([]tenancy.MailDomain, error) { return listed, nil })
+	down := errors.New("away")
+	refreshes := customDomainsAt(t, r, &now, func() ([]tenancy.MailDomain, error) { return listed, down })
 	if err := tenancy.ApplyMailDomains(t.Context(), r.tenancy, []string{"test-1"}, listed, now); err != nil {
 		t.Fatal(err)
 	}
@@ -81,13 +82,44 @@ func TestHostedBindCustomDomainStates(t *testing.T) {
 	}
 	answers("current", map[string]int{"verified.example": 3, "lapsed.example": 3, "lapsed-long.example": 18, "releasing.example": 18,
 		"removed.example": 18, "pending.example": 19, "müller.example": 19, "xn--mller-kva.example": 19, "unknown.example": 18, "example.test": 0})
-	now = now.Add(domainCopyLimit)
-	answers("at the limit", map[string]int{"verified.example": 3, "removed.example": 18, "pending.example": 19})
+	now = now.Add(domainRefreshEvery)
+	answers("10 seconds old", map[string]int{"verified.example": 3, "removed.example": 18, "pending.example": 19})
+	if refreshes.Load() != 0 {
+		t.Errorf("%d refreshes with a fresh copy", refreshes.Load())
+	}
+
+	// Away, the feed cannot say that a refused domain has not been verified since.
+	now = now.Add(domainCopyLimit - domainRefreshEvery)
+	answers("at the limit", map[string]int{"verified.example": 3, "lapsed-long.example": 17, "releasing.example": 17, "removed.example": 17, "pending.example": 19})
 	now = now.Add(time.Second)
 	answers("out of date", map[string]int{"verified.example": 17, "removed.example": 17, "pending.example": 17, "example.test": 0})
-	if refreshes.Load() != 0 {
-		t.Errorf("%d refreshes for known domains and a fresh copy", refreshes.Load())
+	if refreshes.Load() != 1 {
+		t.Errorf("%d refreshes in one second", refreshes.Load())
 	}
+	now, down = now.Add(domainRefreshEvery), nil
+	listed[4] = domainBinding(5, "removed.example", tenancy.DomainVerified, now)
+	listed[4].Revision = 9
+	listed = append(listed[:4:4], append(listed[5:], listed[4])...)
+	answers("back", map[string]int{"removed.example": 3, "releasing.example": 18, "verified.example": 3})
+	if refreshes.Load() != 2 {
+		t.Errorf("%d refreshes after the feed came back", refreshes.Load())
+	}
+
+	// A copy stamped by a clock that runs ahead has no known age, and the next read replaces it.
+	stamp := func(at time.Time) {
+		t.Helper()
+		if _, err := r.tenancy.Exec(`UPDATE mail_domain_poll SET polled_at = ?`, at.Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now, down = now.Add(domainRefreshEvery), errors.New("away")
+	stamp(now.Add(tenancy.MailDomainClockSkew))
+	answers("a little ahead", map[string]int{"verified.example": 3, "releasing.example": 18, "unknown.example": 18})
+	stamp(now.Add(tenancy.MailDomainClockSkew + time.Second))
+	answers("ahead", map[string]int{"verified.example": 17, "releasing.example": 17, "unknown.example": 17, "pending.example": 17})
+	now, down = now.Add(domainRefreshEvery), nil
+	stamp(now.Add(time.Hour))
+	answers("replaced", map[string]int{"verified.example": 3, "releasing.example": 18, "unknown.example": 18})
 
 	r.customDomains = nil
 	answers("off", map[string]int{"verified.example": 3, "removed.example": 3, "unknown.example": 3, "example.test": 0})
