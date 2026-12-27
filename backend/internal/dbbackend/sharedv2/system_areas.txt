@@ -611,6 +611,7 @@ kypost_tenancy.send_domains SELECT, INSERT, UPDATE, DELETE
 	tenancy.SetSendDomains
 	tenancy.forgetRestored
 kypost_tenancy.mail_domains SELECT, INSERT, UPDATE, DELETE
+	tenancy.ApplyForeignOrg
 	tenancy.ApplyMailDomains
 	tenancy.MailDomainRows
 	tenancy.PurgeMailDomains
