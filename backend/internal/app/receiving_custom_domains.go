@@ -23,7 +23,7 @@ const (
 	// domain is answered from it.
 	domainCopyLimit = 10 * time.Minute
 	// domainRefreshEvery is one replica's shortest time between two refreshes, whatever the
-	// number of unknown domains, and the age up to which a copy says a domain is unknown.
+	// number of domains asked for, and the age up to which a copy refuses a domain for good.
 	domainRefreshEvery   = 10 * time.Second
 	domainRefreshTimeout = 5 * time.Second
 	// lapsedReceives is how long a domain whose proof is gone still receives.
@@ -92,14 +92,34 @@ func (r *receivingRuntime) customDomainReceives(ctx context.Context, domain stri
 }
 
 func (c *customDomains) receives(ctx context.Context, domain string) error {
-	d, polled, err := tenancy.LookupMailDomain(ctx, c.db, domain)
-	if err == nil && d.ID == "" && !c.fresh(polled) {
-		d, polled, err = c.lookAgain(ctx, domain)
+	err := c.answer(ctx, domain)
+	if err != errDomainCopyOld {
+		return err
 	}
+	// One caller refreshes the copy, at most once in domainRefreshEvery. A refresh that fails
+	// leaves the old copy, whose age then decides.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	if err := c.answer(ctx, domain); err != errDomainCopyOld || now.Sub(c.refreshed) < domainRefreshEvery {
+		return err
+	}
+	c.refreshed = now
+	refresh, cancel := context.WithTimeout(ctx, domainRefreshTimeout)
+	defer cancel()
+	_ = c.refresh(refresh, now)
+	return c.answer(ctx, domain)
+}
+
+// answer is what the copy says about domain, errDomainCopyOld where it is too old to say it. A
+// copy from the future was stamped by a wrong clock, so its age is unknown.
+func (c *customDomains) answer(ctx context.Context, domain string) error {
+	d, polled, err := tenancy.LookupMailDomain(ctx, c.db, domain)
 	if err != nil {
 		return err
 	}
-	if c.now().Sub(polled) > domainCopyLimit {
+	age := c.now().Sub(polled)
+	if age > domainCopyLimit || age < -tenancy.MailDomainClockSkew {
 		return errDomainCopyOld
 	}
 	switch d.State {
@@ -111,33 +131,11 @@ func (c *customDomains) receives(ctx context.Context, domain string) error {
 		}
 	case tenancy.DomainPending:
 		return errDomainPending
-	case "":
-		// A final answer needs a copy from now: the domain may have been added since.
-		if !c.fresh(polled) {
-			return errDomainCopyOld
-		}
+	}
+	// A final answer needs a copy from now: the domain may have been added or verified since.
+	// Whole seconds, as the store keeps them.
+	if c.now().Unix()-polled.Unix() > int64(domainRefreshEvery/time.Second) {
+		return errDomainCopyOld
 	}
 	return errDomainRefused
-}
-
-// fresh compares whole seconds, as the store keeps them.
-func (c *customDomains) fresh(polled time.Time) bool {
-	return c.now().Unix()-polled.Unix() <= int64(domainRefreshEvery/time.Second)
-}
-
-// lookAgain refreshes the copy, at most once in domainRefreshEvery, and looks again. A
-// refresh that fails leaves the old copy, whose age then decides.
-func (c *customDomains) lookAgain(ctx context.Context, domain string) (tenancy.MailDomain, time.Time, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	d, polled, err := tenancy.LookupMailDomain(ctx, c.db, domain)
-	now := c.now()
-	if err != nil || d.ID != "" || c.fresh(polled) || now.Sub(c.refreshed) < domainRefreshEvery {
-		return d, polled, err
-	}
-	c.refreshed = now
-	refresh, cancel := context.WithTimeout(ctx, domainRefreshTimeout)
-	defer cancel()
-	_ = c.refresh(refresh, now)
-	return tenancy.LookupMailDomain(ctx, c.db, domain)
 }
