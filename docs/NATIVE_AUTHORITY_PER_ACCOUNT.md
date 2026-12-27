@@ -75,7 +75,7 @@ section 10.
 | Mailbox (owner, kind, state, stateRoot, limits, source) | per mailbox | `mailboxes` | ledger `mailboxes` |
 | Address (mailbox, kind, state, generation) | per address | `addresses` | ledger `addresses` |
 | Address history `(mailbox, generation)` | per address, append-only | `address_history` | ledger `history` |
-| Owner of a shared mailbox that passed on (`handover:<mailbox ID>` = `["issuer","subject"]`) | per such mailbox, few | `meta` | none: it is the founder in the mailbox record |
+| Owner of a shared mailbox that passed on (`handover:<mailbox ID>` = `["issuer","subject"]`; on the shared-table layout also after it came back to its founder) | per such mailbox, few | `meta` | none: it is the founder in the mailbox record |
 | Shared mailbox kept for its members while its owner is disabled or paused (`kept:<mailbox ID>` = `open` or `paused`) | per such mailbox, few | `meta` | none |
 | What a hand-over still owes outside the ledger (`passed:<mailbox ID>` = `["former owner's account ID","erased" or ""]`) | per such mailbox, for moments | `meta` | none |
 | Directory replay events | windowed by time (5 min, `syncauth.DefaultWindow`) | `directory_events` | lifecycle `events` |

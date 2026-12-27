@@ -122,6 +122,7 @@ kypost_native_authority.meta SELECT, INSERT, UPDATE, DELETE
 	sso.authorityExists
 	sso.authorityTablesV3
 	sso.mailOnlyState
+	sso.sqliteTx.bumpChange
 	sso.sqliteTx.flush
 	sso.sqliteTx.readMeta
 	sso.subjectQuery
@@ -502,7 +503,7 @@ kypost_tenancy.import_leases SELECT, INSERT, UPDATE, DELETE
 	tenancy.forgetRestored
 
 [organisations] Organisation bindings and directory
-kypost_tenancy.user_orgs SELECT, INSERT, UPDATE, DELETE
+kypost_tenancy.user_orgs SELECT, INSERT, DELETE
 	backup.documentSnapshot
 	dbbackend.Tenant
 	tenancy.BindUser
@@ -519,7 +520,7 @@ kypost_tenancy.key_lookups SELECT, INSERT, UPDATE, DELETE
 	tenancy.SweepKeyLookups
 	tenancy.UserOrgRows
 	tenancy.memberKeyRows
-kypost_tenancy.subject_orgs SELECT, INSERT, UPDATE, DELETE
+kypost_tenancy.subject_orgs SELECT, INSERT
 	dbbackend.Mailboxes
 	dbbackend.OwnerTenant
 	dbbackend.Tenant
@@ -547,11 +548,15 @@ kypost_tenancy.org_purges SELECT, INSERT (org_id, subject, step, started_at), UP
 	tenancy.HandOverMembers
 	tenancy.LivePurges
 	tenancy.MarkPurgeStep
+	tenancy.ObjectsFoundLate
 	tenancy.PurgeLive
 	tenancy.PurgeStep
 	tenancy.Purged
 	tenancy.ReadPurgeStatus
+	tenancy.ReadSharedPurge
 	tenancy.StartPurge
+	tenancy.UnerasedPurges
+	tenancy.UnexpiredPurges
 	tenancy.forgetRestored
 kypost_tenancy.org_purge_members SELECT, INSERT, DELETE
 	tenancy.FinishPurge

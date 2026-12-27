@@ -46,7 +46,7 @@ func runSharedV2(args []string, out io.Writer) error {
 		fs := flag.NewFlagSet("shared-v2 provision", flag.ContinueOnError)
 		urlFile := fs.String("database-url-file", "", "file holding a superuser PostgreSQL URL for the target database")
 		scopeFile := fs.String("scope-keys", filepath.Join(config.SecretDir(), dbbackend.ScopeKeyFile), "capability signing keys")
-		purgeFile := fs.String("purge-verify-keys", "", "pinned purge-authority Ed25519 public keys: \"<key id> <cell> <hex>\" lines")
+		purgeFile := fs.String("purge-verify-keys", "", "KyIdentity's public keys for erasures: \"<key id> <cell> <hex Ed25519> <hex SLH-DSA-SHA2-192s>\" lines")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
