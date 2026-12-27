@@ -108,6 +108,11 @@ func runBodySizeHistogram(args []string, out io.Writer) (result error) {
 	if err := dbbackend.Check(ctx); err != nil {
 		return err
 	}
+	if shared, err := dbbackend.ServesShared(ctx); err != nil {
+		return err
+	} else if shared {
+		return errors.New("body-size-histogram reads today's layout, one schema per mailbox; this database is on shared_v2")
+	}
 	ctx, ended, err := guardCommand(ctx)
 	if err != nil {
 		return err

@@ -221,7 +221,7 @@ func TestRestoreCLIFencesTheOrgCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := root.SpendExternalCell(context.Background(), "after-backup", 500, 500, time.Now()); err != nil {
+	if _, err := root.SpendExternalCell(context.Background(), "after-backup", 500, 500, 0, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if err := root.Close(); err != nil {
@@ -243,10 +243,10 @@ func TestRestoreCLIFencesTheOrgCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer restoredRoot.Close()
-	if _, err := restoredRoot.SpendExternalCell(context.Background(), "after-restore", 1, 1000, time.Now()); !errors.Is(err, state.ErrExternalCellBudget) {
+	if _, err := restoredRoot.SpendExternalCell(context.Background(), "after-restore", 1, 1000, 0, time.Now()); !errors.Is(err, state.ErrExternalCellBudget) {
 		t.Fatalf("restored older counters permitted outside sending, even after raising the cap: %v", err)
 	}
-	if usage, err := restoredRoot.ExternalCellUsage(context.Background(), 1000, time.Now()); err != nil || usage.Available {
+	if usage, err := restoredRoot.ExternalCellUsage(context.Background(), 1000, 0, time.Now()); err != nil || usage.Available {
 		t.Fatal("restore fence was not visible in budget status", usage, err)
 	}
 	restored, err := sql.Open("sqlite", "file:"+filepath.Join(target, "state", tenancy.File)+"?mode=ro")

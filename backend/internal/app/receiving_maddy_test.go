@@ -723,7 +723,7 @@ with open(sys.argv[2], "w") as out:
 	}
 	workerCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	done, err := startReceivingImport(workerCtx, runDeps{nativeReceiving: true, logger: logger})
+	_, done, err := startReceivingImport(workerCtx, runDeps{nativeReceiving: true, logger: logger})
 	if err != nil {
 		t.Fatal(err)
 	}

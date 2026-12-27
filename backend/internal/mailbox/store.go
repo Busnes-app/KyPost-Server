@@ -22,6 +22,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
@@ -97,6 +98,9 @@ type Receipt struct {
 	// Folder is INBOX when empty, or Junk. It is not part of the receipt
 	// identity: an exact replay returns the original wherever it was filed.
 	Folder string `json:"-"`
+	// CalendarLooked says that the receiving process searched the mail for its calendar part. The
+	// stored message keeps that as a mark (imapadapter.CalendarLooked).
+	CalendarLooked bool `json:"-"`
 }
 type Message struct {
 	ID                                          int64
@@ -187,6 +191,7 @@ func openSQLiteStore(dir string, owner Owner, limits Limits, source string) (*St
 
 // OpenExisting refuses missing or differently bound databases before migrations.
 // Runtime callers supply the acknowledged source, never a guessed namespace.
+// Serving shared_v2 it opens the owner's rows; dir then names nothing.
 func OpenExisting(dir string, owner Owner, limits Limits, source string) (*Store, error) {
 	if !strings.HasPrefix(source, "native:") {
 		return nil, ErrPreparation
@@ -194,6 +199,11 @@ func OpenExisting(dir string, owner Owner, limits Limits, source string) (*Store
 	pg, err := dbbackend.Held(filepath.Join(dir, "mailbox.db"))
 	if err != nil {
 		return nil, err
+	}
+	if pg {
+		if s, shared, err := openOwnerShared(owner, limits, source); shared || err != nil {
+			return s, err
+		}
 	}
 	return placed(open(dir, owner, limits, source, pg))
 }
@@ -533,7 +543,7 @@ func (s *Store) Import(ctx context.Context, receipt Receipt, input io.Reader) (i
 		if len(receipt.CopyDigest) != 64 {
 			return 0, ErrConflict
 		}
-		ctx = context.WithValue(ctx, deliveryCopyKey{}, deliveryCopy{receipt.CopyID, receipt.CopyDigest})
+		ctx = context.WithValue(ctx, deliveryCopyKey{}, deliveryCopy{receipt.CopyID, receipt.CopyDigest, receipt.CalendarLooked})
 	}
 	return s.append(ctx, folder, input, receipt.Gateway, receipt.Delivery, envelope, false, nil)
 }
@@ -550,7 +560,18 @@ func (s *Store) ImportSealed(ctx context.Context, receipt Receipt, sealed []byte
 
 type presealedKey struct{}
 type deliveryCopyKey struct{}
-type deliveryCopy struct{ id, digest string }
+type deliveryCopy struct {
+	id, digest     string
+	calendarLooked bool
+}
+
+// marks are the labels only the store itself sets (imapadapter.ShownKeywords hides them).
+func (c deliveryCopy) marks() []string {
+	if c.calendarLooked {
+		return []string{imapadapter.CalendarKeyword}
+	}
+	return []string{}
+}
 
 // StampedCopyLimit bounds stored encoding overhead for an admitted message.
 // The receiving limit still applies to the original MIME. Quotas charge the
@@ -640,6 +661,7 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	// keyless, or pre-encrypted), and same-cell local deliveries; other plaintext
 	// deliveries stay the poller's.
 	verdict, sorted := verdictFor(ctx, s.owner)
+	verdict.marks = copy.marks()
 	// A keyless owner's mail in multi mode: body to object storage whatever its size and
 	// the subject sealed, both under the org data key, so no row holds it in plaintext.
 	atRest := !sealed && s.objects != nil && (gateway != "" || imported != nil)
@@ -724,8 +746,12 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 			at = imported.Received.UTC()
 		}
 	}
+	labels, err := json.Marshal(verdict.marks)
+	if err != nil {
+		return 0, err
+	}
 	var id int64
-	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft,copy_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`, folder, stored, digest, headers.Get("From"), subject, headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339), seen, starred, draft, copy.id).Scan(&id); err != nil {
+	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft,labels,copy_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`, folder, stored, digest, headers.Get("From"), subject, headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339), seen, starred, draft, string(labels), copy.id).Scan(&id); err != nil {
 		return 0, err
 	}
 	if sealed {

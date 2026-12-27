@@ -27,6 +27,7 @@ vi.mock("../lib/pgpSession", () => ({
 vi.mock("../components/PgpUnlockDialog", () => ({ PgpUnlockDialog: () => null }));
 
 import { ReadPage } from "./ReadPage";
+import { PRINT_MAIL_RULES } from "./read/EmailBodyFrame";
 
 afterEach(cleanup);
 
@@ -346,5 +347,27 @@ describe("ReadPage request ordering", () => {
     expect(sandbox).not.toContain("allow-scripts");
     expect(sandbox).toContain("allow-modals");
     expect(frame!.getAttribute("srcdoc")).toContain("Message A");
+    // The same second wall as the read view, before anything that could load.
+    expect(frame!.getAttribute("srcdoc")).toMatch(/<head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;/);
+    expect(frame!.getAttribute("srcdoc")).toContain(PRINT_MAIL_RULES);
+  });
+
+  it("prints a message with its sender's layout and without its remote pictures", async () => {
+    const html = `<table style="width:440px;position:fixed" bgcolor="#eeeeee"><tr><td style="text-align:right">Total</td></tr></table><img src="https://t.example/logo.png" width="90" height="30" alt="Shop"><img src="https://t.example/open.gif" width="1" height="1">`;
+    routes["/api/inbox"] = () => Promise.resolve({ tabs: ["Personal"], byTab: { Personal: [{ ...msgA, body: html, bodyMode: "html" }] } });
+    routes["/api/mail/attachments"] = () => Promise.resolve({ ok: true, attachments: [] });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByText("Message A"));
+    const prints = screen.getAllByRole("button", { name: "Print", hidden: true });
+    await user.click(prints[prints.length - 1]);
+
+    const printed = document.querySelector("iframe.print-frame")?.getAttribute("srcdoc") ?? "";
+    expect(printed).toContain('style="width:440px;"');
+    expect(printed).toContain('bgcolor="#eeeeee"');
+    expect(printed).toContain("text-align:right");
+    expect(printed).not.toContain("t.example");
+    expect(printed.match(/<img/g)).toHaveLength(1);
   });
 });

@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
-	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
@@ -26,7 +29,7 @@ func TestOrgUsagesSharedSumsEachOrg(t *testing.T) {
 	limits := mailbox.NativeLimits(1 << 30)
 	for _, b := range []struct{ org, id string }{{"orgA", "u1"}, {"orgA", "u2"}, {"orgB", "u3"}} {
 		o := mailbox.Owner{Issuer: "https://id.example", Subject: "sub-" + b.id, Mailbox: b.id}
-		if err := mailbox.PrepareShared(ctx, b.org, o, limits, true); err != nil {
+		if _, err := mailbox.PrepareShared(ctx, b.org, o, limits, true); err != nil {
 			t.Fatal(err)
 		}
 		s, err := mailbox.OpenShared(ctx, b.org, o, limits)
@@ -62,25 +65,19 @@ func TestOrgUsagesSharedSumsEachOrg(t *testing.T) {
 		t.Errorf("unreadable org: sums %v, failed %v", sums, failed)
 	}
 
-	// Push routing names the subscriber's account and nothing for a miss;
-	// with no body tombstone, failed read or token backfill due, no pass opens a
+	// With no body tombstone, failed read or token backfill due, no pass opens a
 	// mailbox (srv has no lifecycle to open one with).
-	if _, err := e.Super.Exec(ctx, `UPDATE kypost_user_state.scopes SET subscriber_id = 'sub-3' WHERE scope_id = 'u3'`); err != nil {
-		t.Fatal(err)
-	}
-	for _, c := range []struct {
-		key, user string
-	}{{"sub-3", "u3"}, {"sub-unknown", ""}, {"", ""}} {
-		if user, ok := srv.lookupUserByRouteShared(ctx, state.RouteSubscriber, c.key); user != c.user || ok != (c.user != "") {
-			t.Errorf("subscriber %q: (%q, %t), want %q", c.key, user, ok, c.user)
-		}
-	}
 	var after mailbox.MailboxRef
 	if n := srv.sweepBodiesShared(ctx, time.Now(), &after); n != 0 {
 		t.Errorf("body sweep with nothing due deleted %d", n)
 	}
-	if n := srv.lostBodiesShared(ctx, &after); n != 0 {
-		t.Errorf("%d lost bodies with no failed read", n)
+	if n, complete := srv.lostBodiesShared(ctx, &after); n != 0 || !complete {
+		t.Errorf("%d lost bodies with no failed read, complete %t", n, complete)
+	}
+	// A pass that started after the first mailbox never lowers the published number.
+	after = mailbox.MailboxRef{Org: "orgA", Mailbox: "u1"}
+	if _, complete := srv.lostBodiesShared(ctx, &after); complete || after != (mailbox.MailboxRef{}) {
+		t.Errorf("a pass from a cursor: complete %t, cursor %+v", complete, after)
 	}
 	if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.mailboxes SET thread_ver_done = active_thread_key_ver`); err != nil {
 		t.Fatal(err)
@@ -122,8 +119,42 @@ func TestBodySweepPassSharedPagesPastFailingMailboxes(t *testing.T) {
 			t.Fatalf("pass %d swept %v, want %v", i+1, got, want)
 		}
 	}
+	// While a restore hold stands no mailbox is opened (this server has no lifecycle to open
+	// one with).
+	srv := &Server{stateDir: t.TempDir()}
+	if err := os.WriteFile(filepath.Join(srv.stateDir, sso.NativeRestoreHoldFile), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n := srv.sweepBodiesShared(ctx, time.Now(), new(mailbox.MailboxRef)); n != 0 {
+		t.Fatalf("the sweep deleted %d under a restore hold", n)
+	}
 	after, bodySweepPages = mailbox.MailboxRef{}, 3
 	if got := pass(); !slices.Equal(got, []string{"orgA/f1", "orgA/f2", "orgA/f3", "orgB/b1"}) || after != (mailbox.MailboxRef{}) {
 		t.Fatalf("one pass swept %v, cursor %+v; want every due mailbox", got, after)
+	}
+}
+
+// Until the signed purge order exists a purge ends the access and then stops: it must not
+// delete the objects of mail whose rows it cannot erase.
+func TestPurgeLeavesSharedStorageAlone(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	e.Serve(t)
+	const org = "1a2b3c4d-0000-4000-8000-000000000001"
+	db, err := tenancy.Open(os.Getenv("STATE_DIR"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s, scope := &Server{tenancy: db}, tenancy.PurgeScope{Org: org}
+	if _, err := tenancy.StartPurge(t.Context(), db, scope, tenancy.PurgeSnapshot{}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.purgeStorage(t.Context(), scope, tenancy.PurgeSnapshot{}); !errors.Is(err, errPurgeShared) {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	s.handlePurgeStatus(w, httptest.NewRequest("GET", "/api/admin/tenancy/purge-status?org="+org, nil))
+	if body := w.Body.String(); w.Code != 200 || !strings.Contains(body, `"waiting_for":"erasure_order"`) || strings.Contains(body, "done_at") {
+		t.Errorf("the status: %d %s", w.Code, body)
 	}
 }

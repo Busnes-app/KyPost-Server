@@ -37,21 +37,22 @@ var restoredTables = map[string]struct{ fenced, kept []string }{
 	state.Kind: {
 		fenced: []string{"agent_tokens", "auth_challenges", "import_jobs", "meta", "native_devices", "notifications", "replay_ids", "replica_instances",
 			"scheduled_sends", "security_windows", "session_revocations", "sessions", "spent_challenges", "sso_native_flows"},
-		// Refusals (revoked devices), sending pauses and limits, address suppressions and the
+		// Refusals (revoked devices, which also get a note per phone: notePhones), sending pauses and limits, address suppressions and the
 		// mail helpers. Changes to them after the backup are lost (RestoreReport.NotCovered).
-		kept: []string{"actor_daily_report_meters", "backup_audit", "calendar_sealed_sends", "decisions", "deferrals", "direct_deliveries",
+		kept: []string{"actor_daily_report_meters", "backup_audit", "calendar_invite_counts", "calendar_open_invites", "calendar_sealed_sends", "decisions", "deferrals", "direct_deliveries",
 			"external_cell_send_ledger", "junk_sender_links", "junk_senders", "krotri_dest_circuits", "krotri_inflight_leases", "ooo_messages", "ooo_senders",
 			"peer_complaint_pins", "processed", "pull_notifications", "revoked_native_devices", "send_ledger", "ses_events", "ses_message_aliases", "ses_messages",
 			"ses_pauses", "ses_pending", "ses_suppressions", "snoozes", "sorter_corrections", "sorter_predictions", "spam_report_cancel_fences", "spam_report_intents"},
 	},
 	mailbox.Kind: {
-		fenced: []string{"outbox_deliveries", "reference_generation"},
-		kept: []string{"bodies", "body_orphans", "body_tombstones", "changes", "folders", "identity", "import_verdicts", "imported", "incoming_replacements",
+		fenced: []string{"body_orphans", "body_tombstones", "outbox_deliveries", "reference_generation"},
+		kept: []string{"bodies", "changes", "folders", "identity", "import_verdicts", "imported", "incoming_replacements",
 			"labels", "message_junk_fences", "message_junk_links", "messages", "namespace", "outbox", "outbox_feedback", "outbox_independent", "receipts", "shared_reads", "usage"},
 	},
 	ingress.Kind: {
-		fenced: []string{"forward_arrivals", "forward_attempts", "forward_destinations", "forward_jobs", "forward_redirect_arrivals", "forward_redirect_grants", "forward_settings"},
-		kept: []string{"archived", "bindings", "copy_junk", "copy_receipts", "deliveries", "delivery_orgs", "forward_audit", "forward_confirmation_admissions",
+		fenced: []string{"calendar_keys", "forward_arrivals", "forward_attempts", "forward_destinations", "forward_jobs", "forward_redirect_arrivals", "forward_redirect_grants", "forward_settings"},
+		// Waiting calendar parts go out again under their own ID, which KyCalendar knows.
+		kept: []string{"archived", "bindings", "calendar_invitations", "calendar_missed", "calendar_parts", "copy_junk", "copy_receipts", "deliveries", "delivery_orgs", "forward_audit", "forward_confirmation_admissions",
 			"forward_receipts", "limits", "mail_block_days", "mail_block_rcpts", "mail_blocks", "org_block_audit", "org_block_requests", "org_block_spends", "routes", "sealed"},
 	},
 	sso.AuthorityKind: {
@@ -69,9 +70,24 @@ var restoredTables = map[string]struct{ fenced, kept []string }{
 	volumes.Kind: {fenced: []string{"accounts", "documents"}, kept: []string{"doc_keys"}},
 	// Cloudflare receiving is single mode only: a hosted cell has no such store.
 	"cloudflare": {kept: []string{"blocks", "ledger", "revisions", "status", "tables"}},
-	"catalog":    {fenced: []string{"devices", "devices_unlisted"}, kept: []string{"commit_marks", "stores"}},
+	"catalog":    {fenced: []string{"devices", "devices_unlisted"}, kept: []string{"commit_marks", "releases", "stores"}},
 	"receipt":    {kept: []string{"receipt_signers", "receipt_target", "receipt_verify_keys"}},
+	// The shared_v2 layout's mail and mailbox state.
+	"kypost_mail": {
+		fenced: []string{"body_orphans", "body_tombstones", "mailboxes", "outbox_deliveries"},
+		kept: []string{"bodies", "changes", "folders", "import_verdicts", "imported", "incoming_replacements", "labels",
+			"mailbox_dirty", "message_bodies", "message_junk_fences", "message_junk_links", "messages", "outbox", "outbox_feedback", "outbox_independent", "receipts", "shared_reads"},
+	},
+	"kypost_user_state": {
+		fenced: []string{"native_devices", "notifications", "pending_notifications", "scopes"},
+		kept: []string{"decisions", "deferrals", "ooo_messages", "ooo_senders", "processed", "pull_notifications", "scope_meta", "snoozes",
+			"sorter_corrections", "sorter_predictions"},
+	},
+	"kypost_rls": {kept: []string{"purge_nonces", "purge_verify_keys", "scope_keys"}},
 }
+
+// sharedSchemas are the schemas of the shared_v2 layout that are no store.
+var sharedSchemas = []string{"kypost_mail", "kypost_user_state", "kypost_rls"}
 
 // restoredDocuments is every document name of a table-mode install, and whether the
 // command removes or replaces it; "*" stands for an ID. An unlisted one is refused, as a table is.
@@ -125,7 +141,10 @@ type RestoreReport struct {
 	// ChangesMissingSince is the last restore mark in the database (state.RaiseRestoreMark):
 	// everything up to it was restored, later changes are missing or may be. Nil without a mark.
 	ChangesMissingSince *time.Time `json:"changesMissingSince"`
-	BeforeAddingAgain   string     `json:"beforeAddingAgain"`
+	// RestoreSeen: the bucket's restore mark shows that the database was restored and not
+	// fenced since. The command sets it.
+	RestoreSeen       bool   `json:"restoreSeen"`
+	BeforeAddingAgain string `json:"beforeAddingAgain"`
 	tenancy.RestoredLosses
 	Sending struct {
 		Stopped              int `json:"stopped"`              // queued mail, now or already in quarantine
@@ -133,8 +152,9 @@ type RestoreReport struct {
 		ScheduledReturned    int `json:"scheduledReturned"`    // goes back to Drafts
 		ScheduledInterrupted int `json:"scheduledInterrupted"` // being sent when the backup was taken
 	} `json:"sending"`
-	// MissingBodies counts, per mailbox, messages whose body the bucket no longer holds.
-	MissingBodies map[string]int `json:"missingBodies"`
+	// MissingBodies counts, per mailbox and altogether, messages whose body the bucket no longer holds.
+	MissingBodies      map[string]int `json:"missingBodies"`
+	MissingBodiesTotal int            `json:"missingBodiesTotal"`
 	// BodiesNotChecked is mailboxes whose organisation a first run has already forgotten.
 	BodiesNotChecked int `json:"bodiesNotChecked"`
 	// MissingKeys is organisations with documents and no key: mostly a finished purge. A key
@@ -172,6 +192,7 @@ type RestoredDatabase struct {
 	Accept                         func(context.Context) error // lets server processes start on this database
 	BeforeStep                     func(name string) error     // tests: a crash there
 	stores                         []dbbackend.Store
+	shared                         bool // mail and mailbox state are in shared_v2's tables, not in stores
 }
 
 func openRestored(s dbbackend.Store) (*sql.DB, error) {
@@ -204,8 +225,16 @@ func (r *RestoredDatabase) Inspect(ctx context.Context) (*RestoreReport, error) 
 	if err != nil {
 		return nil, err
 	}
+	if r.shared, err = dbbackend.ServesShared(ctx); err != nil {
+		return nil, err
+	}
 	pending := map[string]bool{}
 	kinds := map[string]string{"kypost_catalog": "catalog", "kypost_receipt": "receipt"}
+	if r.shared {
+		for _, schema := range sharedSchemas {
+			kinds[schema] = schema
+		}
+	}
 	for _, s := range all {
 		if s.Pending() {
 			pending[s.Schema] = true // never published, so nothing opens it
@@ -219,7 +248,8 @@ func (r *RestoredDatabase) Inspect(ctx context.Context) (*RestoreReport, error) 
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, `SELECT schemaname, tablename FROM pg_tables WHERE left(schemaname,7)='kypost_' ORDER BY 1, 2`)
+	rows, err := tx.QueryContext(ctx, `SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+ WHERE left(n.nspname,7)='kypost_' AND c.relkind IN ('r','p') AND NOT c.relispartition ORDER BY 1, 2`)
 	if err != nil {
 		return nil, err
 	}
@@ -356,6 +386,13 @@ func (r *RestoredDatabase) inspectStores(ctx context.Context, report *RestoreRep
 	for _, key := range slices.Sorted(maps.Keys(unknown)) {
 		report.Refusals = append(report.Refusals, "unknown setting "+key)
 	}
+	if r.shared {
+		m, err := mailbox.ReportRestoredShared(ctx, tenancy.ErrOrgCell)
+		report.Mailboxes, report.MissingBodies, report.BodiesNotChecked = m.Mailboxes, m.Missing, m.NotChecked
+		report.MissingBodiesTotal = m.MissingTotal
+		report.Sending.Stopped, report.Sending.Uncertain = m.Stopped, m.Uncertain
+		return err
+	}
 	return r.each(mailbox.Kind, func(s dbbackend.Store, db *sql.DB) error {
 		report.Mailboxes++
 		var stopped, uncertain int
@@ -371,6 +408,7 @@ func (r *RestoredDatabase) inspectStores(ctx context.Context, report *RestoreRep
 			return nil
 		case missing != 0:
 			report.MissingBodies[id] = missing
+			report.MissingBodiesTotal += missing
 		}
 		return err
 	})
@@ -450,9 +488,9 @@ func (r *RestoredDatabase) Fence(ctx context.Context, alone func(context.Context
 	if err != nil {
 		return err
 	}
-	sources := map[string]string{}
-	for _, m := range published {
-		sources[filepath.Join(m.Dir, "mailbox", "mailbox.db")] = m.Source
+	sources, byID := map[string]string{}, map[string]string{}
+	for id, m := range published {
+		sources[filepath.Join(m.Dir, "mailbox", "mailbox.db")], byID[id] = m.Source, m.Source
 	}
 	var createdAt time.Time
 	for _, step := range []struct {
@@ -469,15 +507,28 @@ func (r *RestoredDatabase) Fence(ctx context.Context, alone func(context.Context
 				if err := fenceForwarding(ctx, tx, true); err != nil {
 					return err
 				}
+				if err := ingress.ForgetCalendarKeys(ctx, tx); err != nil {
+					return err
+				}
 				return tx.Commit()
 			})
 		}},
 		{"mailboxes", func() error {
+			if r.shared {
+				return mailbox.FenceRestoredShared(ctx, byID)
+			}
 			return r.each(mailbox.Kind, func(s dbbackend.Store, db *sql.DB) error {
 				return mailbox.FenceRestored(ctx, db, sources[s.LivePath()])
 			})
 		}},
+		// Before the step that removes them: a repeated run finds what is left of either.
+		{"phones", func() error { return r.notePhones(ctx) }},
 		{"state", func() error {
+			if r.shared {
+				if err := state.FenceRestoredShared(ctx); err != nil {
+					return err
+				}
+			}
 			return r.each(state.Kind, func(s dbbackend.Store, db *sql.DB) error {
 				return state.FenceRestored(ctx, db, s.LivePath() == filepath.Join(r.StateDir, "state.db"))
 			})
@@ -520,11 +571,60 @@ func (r *RestoredDatabase) Fence(ctx context.Context, alone func(context.Context
 	return nil
 }
 
+// notePhones keeps a note of every phone the next step removes (state.RestoredPhones). A store
+// that belongs to no account has none.
+func (r *RestoredDatabase) notePhones(ctx context.Context) error {
+	all, err := r.Users.List()
+	if err != nil {
+		return err
+	}
+	owners, ids := map[string]string{}, map[string]bool{}
+	for _, u := range all {
+		ids[u.ID] = true
+		owners[filepath.Join(r.StateDir, "users", u.ID, "state.db")] = u.ID
+	}
+	var notes []state.RevokedNativeDevice
+	now := time.Now()
+	if err := r.each(state.Kind, func(s dbbackend.Store, db *sql.DB) error {
+		id, ok := owners[s.LivePath()]
+		if !ok {
+			return nil
+		}
+		phones, err := state.RestoredPhones(ctx, db, id, now)
+		notes = append(notes, phones...)
+		return err
+	}); err != nil {
+		return err
+	}
+	if r.shared {
+		if notes, err = state.RestoredPhonesShared(ctx, ids, now); err != nil {
+			return err
+		}
+	}
+	return r.each(state.Kind, func(s dbbackend.Store, db *sql.DB) error {
+		if s.LivePath() != filepath.Join(r.StateDir, "state.db") {
+			return nil
+		}
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := state.KeepRestoredPhones(ctx, tx, notes); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
 // restoredProbes count, per store kind, rows a fence should have removed, by the
 // fence's own condition (a row that it leaves would refuse the release for good): ones older
 // than the qualification. People may sign in, pair and pin again while the hold stands, so newer
 // rows are theirs. A query's parameter is that time as text or in the unit named. Members of
 // shared mailboxes have no date and are left out.
+//
+// The first sharedProbes of state.Kind are state.RestoredLeftShared's on the shared_v2 layout,
+// whose state store has no such rows and does not let the servers' role look.
 var restoredProbes = map[string][]struct {
 	what, unit, query string
 }{
@@ -539,6 +639,7 @@ var restoredProbes = map[string][]struct {
 	},
 	ingress.Kind: {
 		{"forwarding targets", "s", `SELECT count(*) FROM forward_settings WHERE enabled<>0 AND changed < ?`},
+		{"calendar keys", "s", `SELECT count(*) FROM calendar_keys WHERE key_hash<>'' AND checked < ?`},
 	},
 	tenancy.Kind: {
 		// The fence leaves an expired pin, which admits nobody and is never deleted.
@@ -556,15 +657,24 @@ var restoredProbes = map[string][]struct {
 	},
 }
 
+const sharedProbes = 2
+
 // RestoredLeft names what is still valid from before a restore's qualification at
 // createdAt, read from the data itself: a marker alone does not prove that the fences ran.
 func RestoredLeft(ctx context.Context, createdAt time.Time) ([]string, error) {
+	shared, err := dbbackend.ServesShared(ctx)
+	if err != nil {
+		return nil, err
+	}
 	args := map[string][]any{"": nil, "text": {createdAt.UTC().Format(time.RFC3339)}, "s": {createdAt.Unix()}, "ms": {createdAt.UnixMilli()}}
 	left := []string{}
 	for _, kind := range slices.Sorted(maps.Keys(restoredProbes)) {
 		counts := make([]int, len(restoredProbes[kind]))
 		if err := dbbackend.EachStore(ctx, kind, func(_ dbbackend.Store, db *sql.Tx) error {
 			for i, p := range restoredProbes[kind] {
+				if shared && kind == state.Kind && i < sharedProbes {
+					continue
+				}
 				var n int
 				if err := db.QueryRowContext(ctx, p.query, args[p.unit]...).Scan(&n); err != nil {
 					return fmt.Errorf("%s: %w", p.what, err)
@@ -574,6 +684,11 @@ func RestoredLeft(ctx context.Context, createdAt time.Time) ([]string, error) {
 			return nil
 		}); err != nil {
 			return nil, err
+		}
+		if shared && kind == state.Kind {
+			if counts[0], counts[1], err = state.RestoredLeftShared(ctx, createdAt); err != nil {
+				return nil, err
+			}
 		}
 		for i, n := range counts {
 			if n != 0 {

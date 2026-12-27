@@ -131,6 +131,9 @@ func (s *Server) internalAccounts(ctx context.Context, asker string, addresses [
 
 var errNoASCIIDomain = errors.New("the domain of a recipient address has no ASCII form")
 
+// recipientDomain is idna.Lookup with hyphens where browsers and ICU take them: "ab--cd".
+var recipientDomain = idna.New(idna.MapForLookup(), idna.BidiRule(), idna.Transitional(false), idna.CheckHyphens(false))
+
 // asciiAddress is the one form of a recipient of a hosted server: no name, comment or quotes,
 // and the domain as the ledger, the domain settings and SMTP have it. The apps bring addresses
 // into the same form (testdata/recipient-addresses.json).
@@ -142,7 +145,7 @@ func asciiAddress(entry string) (string, error) {
 	at := strings.LastIndexByte(parsed.Address, '@')
 	domain := strings.ToLower(parsed.Address[at+1:])
 	if strings.ContainsFunc(domain, func(r rune) bool { return r > unicode.MaxASCII }) {
-		if domain, err = idna.Lookup.ToASCII(domain); err != nil {
+		if domain, err = recipientDomain.ToASCII(domain); err != nil {
 			return "", errNoASCIIDomain
 		}
 	}

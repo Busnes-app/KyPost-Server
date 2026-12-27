@@ -1243,8 +1243,8 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		me["sessionMark"] = sessionMark(token)
 	}
 	// A hosted member's mail key is held by the browser from the suite keyring (keyring_sso.go);
-	// the scope names the cached key it may use. Admin, staff and export-only sessions have none.
-	if s.multiTenant() && ac.SSOSession && !ac.ExportOnly {
+	// the scope names the cached key it may use. Admin and staff sessions have none.
+	if s.multiTenant() && ac.SSOSession {
 		if !sess.SSOAppAdmin && sess.SSO.Subject != "" {
 			me["keyring"] = map[string]string{"issuer": sess.SSO.Issuer, "orgId": u.OrgID, "userId": sess.SSO.Subject, "clientId": sess.SSO.ClientID}
 		}

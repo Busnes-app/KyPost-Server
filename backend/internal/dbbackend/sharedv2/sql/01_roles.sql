@@ -1,4 +1,5 @@
--- Spec §4.1 Layer 2.1: five non-superuser roles split by trust boundary.
+-- Spec §4.1 Layer 2.1: six non-superuser roles split by trust boundary. kypost_system is
+-- for the install-wide tables of the areas in system_areas.txt, until each has moved to kypost.
 -- Roles are cluster-wide; creation tolerates a concurrent creator, and every
 -- run re-asserts the attributes so a drifted role is corrected, not trusted.
 DO $roles$
@@ -9,6 +10,7 @@ BEGIN
         ('kypost_owner',     'NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS'),
         ('kypost_sysfn',     'NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS'),
         ('kypost',           'LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS'),
+        ('kypost_system',    'LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS'),
         ('kypost_receiving', 'LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS'),
         ('kypost_purge',     'LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS')
     ) AS t(name, attrs)
@@ -22,22 +24,6 @@ BEGIN
         END IF;
         EXECUTE pg_catalog.format('ALTER ROLE %I %s', r.name, r.attrs);
     END LOOP;
-
-    -- No runtime or workload role may reach a privileged role through
-    -- membership (INHERIT or SET ROLE): kypost has no path into kypost_purge,
-    -- kypost_receiving, kypost_sysfn or kypost_owner.
-    FOR r IN
-        SELECT w.rolname AS workload, x.rolname AS target
-        FROM pg_catalog.pg_roles w
-        JOIN pg_catalog.pg_roles x ON x.oid <> w.oid
-        WHERE w.rolname IN ('kypost', 'kypost_receiving', 'kypost_purge')
-          AND pg_catalog.pg_has_role(w.oid, x.oid, 'MEMBER')
-          AND (x.rolsuper OR x.rolbypassrls OR x.rolcreaterole OR x.rolcreatedb
-               OR x.rolname IN ('kypost_owner', 'kypost_sysfn', 'kypost', 'kypost_receiving', 'kypost_purge'))
-    LOOP
-        RAISE EXCEPTION 'role % can reach privileged role % through membership; revoke it before provisioning', r.workload, r.target
-            USING ERRCODE = '42501';
-    END LOOP;
 END
 $roles$;
 
@@ -46,3 +32,11 @@ $roles$;
 ALTER ROLE kypost SET idle_in_transaction_session_timeout = '15s';
 ALTER ROLE kypost SET statement_timeout = '30s';
 ALTER ROLE kypost SET transaction_timeout = '60s';
+-- Today's bounds for the same work: a sweep over an install-wide table is one long
+-- transaction, so this role has no transaction_timeout.
+ALTER ROLE kypost_system SET idle_in_transaction_session_timeout = '30s';
+ALTER ROLE kypost_system SET statement_timeout = '60s';
+-- A slow statement is logged without its values: they hold addresses, token hashes and
+-- the proofs of the resolvers (08_fixed.sql). Only a superuser may change this.
+ALTER ROLE kypost SET log_parameter_max_length = 0;
+ALTER ROLE kypost_system SET log_parameter_max_length = 0;

@@ -1250,12 +1250,20 @@ func (s *Server) revokeNativeDevicesLocked(ctx context.Context, userID string, s
 
 // userHasState reports whether userID may have any state stored: false only when there is
 // provably none. On PostgreSQL the catalog says so for every replica: an account's store is in it
-// from its creation until its erasure. dbbackend.Held does not: on a live install it is true for
-// every account, and a purge that starts again would open a store it had already erased.
+// from its creation until its erasure. A pending one counts as none: nothing opened it yet, so
+// no phone was ever paired. dbbackend.Held does not say: on a live install it is true for every
+// account, and a purge that starts again would open a store it had already erased. Serving
+// shared_v2 an account has rows only once it is bound to its organization, and none after its
+// purge's tombstone.
 func (s *Server) userHasState(userID string) bool {
 	path := filepath.Join(s.userStateDir(userID), "state.db")
 	if dbbackend.Postgres() {
-		if held, err := dbbackend.Exists(path); err != nil || held {
+		if _, _, shared, err := dbbackend.Tenant(context.Background(), path); shared {
+			return !errors.Is(err, dbbackend.ErrNotFound) && !errors.Is(err, dbbackend.ErrPurged)
+		} else if err != nil {
+			return true
+		}
+		if held, err := dbbackend.Settled(path); err != nil || held {
 			return true
 		}
 	}

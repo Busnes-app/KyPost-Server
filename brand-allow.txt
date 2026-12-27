@@ -25,6 +25,7 @@ frontend/src/pages/settings/MailPanel.tsx:\{ KyCalendar \}|<KyCalendar />  # com
 backend/internal/api/kymessage_handlers.go:KyMessagePeer = suitepair\.Peer\{ID: "kymessage", Name: "KyMessages"  # suite peer name shown to administrators (Ky server)
 
 backend/internal/mailmsg/direct_feedback\.go:":kypost:krotri"\)$  # fixed hosted Feedback-ID protocol suffix
+backend/internal/api/kycalendar_v2\.go:^\s*classKrotri\s+= "krotri"$  # fixed recipient class of the calendar contract, a wire value
 
 # The self-hosted server and its repositories stay Ky.
 .*:KyPost-(Server|for-Android|for-Mac|for-Linux)\b  # repository names in release URLs and the admin update notice

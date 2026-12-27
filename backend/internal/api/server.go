@@ -86,8 +86,10 @@ import (
 // lock held, which is safe only because Prepare is called synchronously before
 // any goroutine can reach the others — see Prepare's doc comment.
 type Server struct {
-	localReplies   func(sso.LocalArrival) // SetLocalReplies
-	feedbackSigner mailmsg.FeedbackSigner
+	localReplies func(sso.LocalArrival) // SetLocalReplies
+	// beforeClaimMove is a test hook between claimSend's look at an earlier claim and taking it up.
+	beforeClaimMove func()
+	feedbackSigner  mailmsg.FeedbackSigner
 	// backupDrainMu is innermost: never acquire another Server mutex while held.
 	backupDrainMu   sync.Mutex
 	backupRuns      sync.WaitGroup
@@ -413,8 +415,10 @@ type Server struct {
 	kycal   *kycalendar.Client
 	// sealedKeys are KyPost's calendar sending keys (docs/calendar-sealed-send.md); nil is off.
 	sealedKeys *kycalendar.SealedKeys
-	kydrive    *kydrive.Client
-	kymessage  *suitepair.Client
+	// calendarAsks bounds how often KyCalendar asks for one person's guests.
+	calendarAsks *keyedLimiter
+	kydrive      *kydrive.Client
+	kymessage    *suitepair.Client
 	// kymessageStatus caches colleagues' status from KyMessages for a minute.
 	kymessageStatus statusCache
 	kypulse         *suitepair.Client
@@ -671,6 +675,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		deviceSecretCache:        newDeviceSecretCache(),
 		wkdLimiter:               newKeyedLimiter(wkdRateBurst, wkdRateRefillPerSec),
 		forwardConfirmLimiter:    newKeyedLimiter(10, 0.5),
+		calendarAsks:             newKeyedLimiter(60, 60.0/3600),
 		sesLimiter:               newKeyedLimiter(sesRateBurst, sesRateRefillPerSec),
 		accountWriteLimiter:      newKeyedLimiter(accountWriteBurst, accountWriteRefillPerSec),
 		keyErrorLogAccount:       newKeyedLimiter(5, 5.0/60),
@@ -927,6 +932,8 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/calendar/itip/send", withPublicRoute(s.handleITIPSend))
 	mux.HandleFunc("POST /api/calendar/enrolled", withPublicRoute(s.handleCalendarEnrolled))
 	mux.HandleFunc("POST /api/calendar/itip/sealed", withPublicRoute(s.handleITIPSealed))
+	mux.HandleFunc("POST /api/calendar/recipients", withPublicRoute(s.handleCalendarRecipients))
+	mux.HandleFunc("POST /api/calendar/itip/states", withPublicRoute(s.handleCalendarStates))
 	mux.HandleFunc("POST /api/calendar/booking/sealed", withPublicRoute(s.handleBookingSealed))
 	mux.HandleFunc("POST /api/calendar/rsvp", s.withMailAuth(s.withMailbox(s.handleCalendarRSVP)))
 	mux.HandleFunc("POST /api/calendar/tasks/state", withPublicRoute(s.handleTaskState))
@@ -938,6 +945,8 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/settings/mail", s.withAuth(s.handleMailSettings))
 	mux.HandleFunc("POST /api/suite/kypulse/alert", withPublicRoute(s.handleKyPulseAlert))
 	mux.HandleFunc("GET /api/addresses", s.withAuth(s.handleAddresses))
+	// withMailAuth: a paired phone reads mail to private addresses too. Changing them stays session-only.
+	mux.HandleFunc("GET /api/addresses/keys", s.withMailAuth(s.handleAddressKeys))
 	mux.HandleFunc("PUT /api/addresses/plus", s.withAuth(s.handleAddresses))
 	mux.HandleFunc("POST /api/addresses/masked", s.withAuth(s.handleMaskedCreate))
 	mux.HandleFunc("PUT /api/addresses/masked/{address}", s.withAuth(s.handleMaskedUpdate))
@@ -1799,7 +1808,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if ac, ok := authFromContext(r); ok && s.multiTenant() && ac.Role == users.RoleAdmin && s.isStaff(ac) {
 		resp["externalSendBudget"] = map[string]any{"scope": "cell", "available": false}
 		if limit, err := config.ExternalCellRecipientsPerDay.Get(); err == nil {
-			if budget, err := s.globalStore.ExternalCellUsage(r.Context(), limit, time.Now()); err == nil {
+			if budget, err := s.globalStore.ExternalCellUsage(r.Context(), limit, config.ExternalCellReserve(limit), time.Now()); err == nil {
 				resp["externalSendBudget"] = budget
 			}
 		}

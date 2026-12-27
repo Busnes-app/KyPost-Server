@@ -30,13 +30,38 @@ func OweEveryForTest(d time.Duration) (restore func()) {
 func CutCommitForTest(t testing.TB) (arm func(n int32), cut func() int32) {
 	t.Helper()
 	var armed, done atomic.Int32
-	commitRelay(t, func() *lostAnswer {
-		if armed.Add(-1) < 0 {
+	answerRelay(t, func(message []byte) *lostAnswer {
+		if !isCommit(message) || armed.Add(-1) < 0 {
 			return nil
 		}
-		return &lostAnswer{landed: true, then: func() { done.Add(1) }}
+		return &lostAnswer{tag: "COMMIT", landed: true, then: func() { done.Add(1) }}
 	})
 	return func(n int32) { armed.Store(n) }, done.Load
+}
+
+// CutAfterForTest is CutCommitForTest from one statement on: once SQL holding statement has gone
+// to the server, the next commits bring no answer; with commits 0, that statement itself, which
+// commits by itself, brings none.
+func CutAfterForTest(t testing.TB) (after func(statement string, commits int32), cut func() int32) {
+	t.Helper()
+	var statement atomic.Pointer[string]
+	var commits, armed, done atomic.Int32
+	answerRelay(t, func(message []byte) *lostAnswer {
+		lost := &lostAnswer{tag: "COMMIT", landed: true, then: func() { done.Add(1) }}
+		if want := statement.Load(); want != nil && bytes.Contains(message, []byte(*want)) && statement.CompareAndSwap(want, nil) {
+			if commits.Load() > 0 {
+				armed.Store(commits.Load())
+				return nil
+			}
+			lost.tag = "INSERT 0 1"
+			return lost
+		}
+		if !isCommit(message) || armed.Add(-1) < 0 {
+			return nil
+		}
+		return lost
+	})
+	return func(sql string, n int32) { commits.Store(n); armed.Store(0); statement.Store(&sql) }, done.Load
 }
 
 // InterruptCommitForTest is CutCommitForTest with something in between: the next commit after
@@ -47,9 +72,14 @@ func InterruptCommitForTest(t testing.TB) (interrupt func(landed bool, meanwhile
 	t.Helper()
 	var next atomic.Pointer[lostAnswer]
 	var ran atomic.Bool
-	commitRelay(t, func() *lostAnswer { return next.Swap(nil) })
+	answerRelay(t, func(message []byte) *lostAnswer {
+		if !isCommit(message) {
+			return nil
+		}
+		return next.Swap(nil)
+	})
 	return func(landed bool, meanwhile func()) {
-		next.Store(&lostAnswer{landed: landed, then: func() { meanwhile(); ran.Store(true) }})
+		next.Store(&lostAnswer{tag: "COMMIT", landed: landed, then: func() { meanwhile(); ran.Store(true) }})
 	}, func() bool { return ran.Swap(false) }
 }
 
@@ -60,22 +90,31 @@ func LoseCommitForTest(t testing.TB) (lose func(skip int32, landed bool), lost f
 	t.Helper()
 	var left atomic.Int32
 	var landed, done atomic.Bool
-	commitRelay(t, func() *lostAnswer {
+	answerRelay(t, func(message []byte) *lostAnswer {
+		if !isCommit(message) {
+			return nil
+		}
 		if left.Add(-1) != 0 {
 			return nil
 		}
-		return &lostAnswer{landed: landed.Load(), then: func() { done.Store(true) }}
+		return &lostAnswer{tag: "COMMIT", landed: landed.Load(), then: func() { done.Store(true) }}
 	})
 	return func(skip int32, l bool) { landed.Store(l); left.Store(skip + 1) }, func() bool { left.Store(0); return done.Swap(false) }
 }
 
 type lostAnswer struct {
-	landed bool   // the commit reaches the server
+	tag    string // the answer's command tag
+	landed bool   // the message reaches the server
 	then   func() // runs before the writer's connection breaks
 }
 
-// commitRelay asks lose about every COMMIT that passes; nil lets its answer through.
-func commitRelay(t testing.TB, lose func() *lostAnswer) {
+// isCommit: pgx sends COMMIT alone, as one simple query.
+func isCommit(message []byte) bool {
+	return message[0] == 'Q' && strings.ToUpper(strings.Trim(string(message[min(len(message), 5):]), "\x00; ")) == "COMMIT"
+}
+
+// answerRelay asks lose about every message that passes; nil lets its answer through.
+func answerRelay(t testing.TB, lose func(message []byte) *lostAnswer) {
 	t.Helper()
 	RequirePostgres(t)
 	u, err := url.Parse(current().url)
@@ -108,17 +147,14 @@ func commitRelay(t testing.TB, lose func() *lostAnswer) {
 				for {
 					n, err := client.Read(buf)
 					if n > 0 {
-						// pgx sends COMMIT alone, as one simple query.
-						if q := strings.ToUpper(strings.Trim(string(buf[min(n, 5):n]), "\x00; ")); buf[0] == 'Q' && q == "COMMIT" {
-							if l := lose(); l != nil && !l.landed {
-								holding.Lock()
-								defer holding.Unlock()
-								_ = server.Close()
-								l.then()
-								return
-							} else if l != nil {
-								cutting.Store(l)
-							}
+						if l := lose(buf[:n]); l != nil && !l.landed {
+							holding.Lock()
+							defer holding.Unlock()
+							_ = server.Close()
+							l.then()
+							return
+						} else if l != nil {
+							cutting.Store(l)
 						}
 						if _, err := server.Write(buf[:n]); err != nil {
 							return
@@ -134,7 +170,7 @@ func commitRelay(t testing.TB, lose func() *lostAnswer) {
 				buf := make([]byte, 64<<10)
 				for {
 					n, err := server.Read(buf)
-					if l := cutting.Load(); l != nil && bytes.Contains(buf[:n], []byte("COMMIT\x00")) {
+					if l := cutting.Load(); l != nil && bytes.Contains(buf[:n], []byte(l.tag+"\x00")) {
 						l.then()
 						return // carried out, and never told
 					}
@@ -151,5 +187,10 @@ func commitRelay(t testing.TB, lose func() *lostAnswer) {
 		}
 	})
 	u.Host = l.Addr().String()
+	// By default a connection sends a statement's text once and then only its name, which lose
+	// can't recognise.
+	q := u.Query()
+	q.Set("default_query_exec_mode", "cache_describe")
+	u.RawQuery = q.Encode()
 	SetURLForTest(t, u.String())
 }

@@ -410,6 +410,18 @@ func (s *Server) answerMasked(w http.ResponseWriter, userID, action string, err 
 	return true
 }
 
+// maskedRefused reports an error after which the ledger surely lacks the new address.
+// ErrNativeProvisioning is none: the ledger also reports a failed commit with it.
+func maskedRefused(err error) bool {
+	for _, refusal := range []error{sso.ErrNativeAddressConflict, sso.ErrNativeAddressDomain, sso.ErrNativeAddressAdministrator, sso.ErrNativeAddressDirectory,
+		sso.ErrNativeAddressInvalid, sso.ErrNativeAddressUnknown, sso.ErrNativeRestoreHold} {
+		if errors.Is(err, refusal) {
+			return true
+		}
+	}
+	return false
+}
+
 // handleMaskedCreate is POST /api/addresses/masked {domain, note, expires}.
 // expires "" makes a masked address, "24h"/"7d"/"30d" a disposable one.
 func (s *Server) handleMaskedCreate(w http.ResponseWriter, r *http.Request) {
@@ -511,6 +523,11 @@ func (s *Server) handleMaskedCreate(w http.ResponseWriter, r *http.Request) {
 			if err == nil || errors.Is(err, sso.ErrNativeRoutesPending) {
 				s.auditNameDecision(decision, "create_masked", mailboxID)
 				return nil
+			}
+			if !maskedRefused(err) {
+				// It may be in the ledger all the same, and then receives mail: the person must
+				// see it. The sweep settles the record if it isn't.
+				return err
 			}
 			st.MaskedAddresses = st.MaskedAddresses[:len(st.MaskedAddresses)-1]
 			if saveErr := save(); saveErr != nil || !errors.Is(err, sso.ErrNativeAddressConflict) {

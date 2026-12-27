@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
@@ -77,7 +78,7 @@ func (a Admitter) Admit(ctx context.Context, id string, u users.User, recipients
 		org.ExternalMessagesPerHour, org.ExternalRecipientsPerDay = outside.MessagesPerHour, outside.RecipientsPerDay
 	}
 	q := config.MemberSendQuota(install, u.SendQuota, hosted)
-	if a.CheckOnly {
+	if a.CheckOnly || strings.HasPrefix(id, state.CalendarFreeSendID) {
 		return 0, nil
 	}
 	return a.Store.AdmitOrgSend(ctx, id, u.ID, len(recipients), q.MessagesPerHour, q.RecipientsPerDay, org, now.Unix())

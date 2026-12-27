@@ -5,17 +5,31 @@
 // The gopenpgp WebAssembly library runs behind lib/pgpEngine.ts and is loaded lazily: it is large and no page needs it until
 // the user actually touches PGP.
 
+import { openWithAddressKeys, type AddressSearch } from "./addressKeys";
 import { firstAddressFromText } from "./addressText";
 import { ENCRYPTED_SUBJECT } from "../brand";
 import { type BoundSignerKey } from "../api/pgp";
 import { keySession, requireUnlockedKeyMaterial } from "./keyVault";
-import { pgpEngine, type KeyInfo, type PgpEngine, type SignatureCheck } from "./pgpEngine";
+import { NoMessageKeyError, pgpEngine, type KeyInfo, type PgpEngine, type SignatureCheck } from "./pgpEngine";
 import { parseKeyring } from "./pgpKeyring";
 import { arrivalReceipt, messageProtection, parseMimeContent, type BodyMode, type MessageProtection, type MimeAttachment, type ProtectedHeaders } from "./mimeContent";
 
 /** Every ring member, armored, for the engine to try. */
 async function ringKeys(): Promise<string[]> {
   return (await parseKeyring(requireUnlockedKeyMaterial())).keys.map((key) => key.armored);
+}
+
+/** Opens a message with the ring's own keys, then with the keys of the account's hidden addresses. */
+async function openMessage(armoredMessage: string, verificationKeys: string[], search?: AddressSearch) {
+  const engine = await pgpEngine();
+  const ring = await parseKeyring(requireUnlockedKeyMaterial());
+  const open = (decryptionKeys: string[]) => engine.decrypt({ armoredMessage, decryptionKeys, verificationKeys, maxBytes: MAX_DECRYPTED_BYTES });
+  try {
+    return await open(ring.keys.map((key) => key.armored));
+  } catch (e) {
+    if (!(e instanceof NoMessageKeyError)) throw e;
+    return openWithAddressKeys(ring, armoredMessage, open, search);
+  }
 }
 
 export type GeneratedIdentity = {
@@ -221,23 +235,20 @@ function judgeSignatures(
  * identified — but `verified` is true only when that key is bound to
  * senderAddress and is not an unconfirmed Autocrypt key (`signerUnconfirmed`).
  * `verified` means "the sender signed this", not "somebody did".
+ *
+ * search names the addresses the message is written to, for one that hides which key it needs.
  */
 export async function decryptMessage(
   payload: string,
   signerKeys: BoundSignerKey[],
-  senderAddress: string
+  senderAddress: string,
+  search?: AddressSearch
 ): Promise<DecryptedMessage> {
   const stillOpen = keySession();
   const engine = await pgpEngine();
-  const decryptionKeys = await ringKeys();
 
   const { keys: verificationKeys, infos, bindingByFingerprint } = await readBoundSignerKeys(engine, signerKeys);
-  const result = await engine.decrypt({
-    armoredMessage: extractArmoredMessage(payload),
-    decryptionKeys,
-    verificationKeys,
-    maxBytes: MAX_DECRYPTED_BYTES
-  });
+  const result = await openMessage(extractArmoredMessage(payload), verificationKeys, search);
 
   stillOpen();
 
@@ -279,13 +290,9 @@ export async function decryptMessage(
  */
 export async function decryptForList(payload: string): Promise<{ protectedHeaders: ProtectedHeaders; body: string; bodyMode?: BodyMode }> {
   const stillOpen = keySession();
-  const engine = await pgpEngine();
-  const result = await engine.decrypt({
-    armoredMessage: extractArmoredMessage(payload),
-    decryptionKeys: await ringKeys(),
-    verificationKeys: [],
-    maxBytes: MAX_DECRYPTED_BYTES
-  });
+  // A message that doesn't name its key keeps its placeholder until it is opened: trying every
+  // address is too much work for a row.
+  const result = await openMessage(extractArmoredMessage(payload), []);
   stillOpen();
   const parsed = parseMimeContent(result.data, { maxAttachments: 0, maxAttachmentBytes: 0 });
   return { protectedHeaders: parsed?.protectedHeaders ?? {}, body: parsed ? parsed.body : result.data, bodyMode: parsed?.mode };

@@ -14,6 +14,100 @@
 -- Predicates bind rows to the verified capability: ORG(c) to its org, USR(c) to
 -- a scope capability's user, MBX(c) to a mailbox capability's mailbox; the rest
 -- inherit another table's binding through a subquery that is itself under RLS.
+
+-- The releases this database was provisioned with, by their number (sharedv2.Release,
+-- release.txt): a server opens it only when its own is here. Changes are additive, so an
+-- older one still works; a release that breaks older ones must delete their rows here.
+CREATE TABLE IF NOT EXISTS kypost_catalog.releases (
+    n BIGINT PRIMARY KEY,
+    definitions TEXT NOT NULL,
+    at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now()
+);
+-- What current_rights() gave at the end of that provisioning. Every start compares the row
+-- with the highest number (dbbackend.checkRights).
+ALTER TABLE kypost_catalog.releases ADD COLUMN IF NOT EXISTS rights TEXT[];
+
+-- Who owns and may use what in KyPost's schemas, a line for each: owners, grants to others
+-- (columns too), row security and its policies. Then the database itself, but for CONNECT,
+-- and what lies elsewhere: whatever in it or in the cluster belongs or is granted to a role
+-- of KyPost, or is granted to everybody and wasn't when PostgreSQL or an extension made it
+-- (pg_init_privs). A function anybody made is everybody's to call by default, so only those
+-- PostgreSQL or an extension restricts count. Provisioning refuses what lies elsewhere.
+-- Memberships are dbbackend.CheckRoleRights'. It is kept here, not in the servers, so that
+-- one of the release before compares what this provisioning wrote in the same words. The
+-- weekly partitions come and go (07_sysfn.sql #11): they count only once somebody else owns
+-- or may use one.
+CREATE OR REPLACE FUNCTION kypost_catalog.current_rights() RETURNS SETOF TEXT
+LANGUAGE sql STABLE
+SET search_path = pg_catalog
+AS $fn$
+    WITH ours AS (
+        SELECT n.oid, n.nspname, n.nspowner, n.nspacl FROM pg_namespace AS n
+        WHERE n.nspname IN ('kypost_rls', 'kypost_mail', 'kypost_user_state', 'kypost_catalog', 'kypost_state',
+            'kypost_ingress', 'kypost_tenancy', 'kypost_volumes', 'kypost_native_authority', 'kypost_cloudflare')
+    ), rels AS (
+        SELECT c.oid, CASE c.relkind WHEN 'S' THEN 'sequence ' ELSE 'table ' END || o.nspname || '.' || c.relname AS what,
+               c.relkind, c.relowner, c.relacl, c.relrowsecurity, c.relforcerowsecurity,
+               o.nspname = 'kypost_user_state' AND c.relname ~ '^decisions_w[0-9]{1,12}$' AS weekly
+        FROM pg_class AS c JOIN ours AS o ON o.oid = c.relnamespace
+        WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+    ), fns AS (
+        SELECT 'function ' || o.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')' AS what,
+               p.proowner, p.proacl, p.prosecdef
+        FROM pg_proc AS p JOIN ours AS o ON o.oid = p.pronamespace
+    ), db AS (
+        SELECT oid, datdba, COALESCE(datacl, acldefault('d', datdba)) AS acl FROM pg_database WHERE datname = current_database()
+    ), outside AS (
+        SELECT 'pg_class'::regclass AS classid, c.oid AS objid, 0 AS sub, c.relacl AS acl FROM pg_class AS c
+            WHERE c.oid NOT IN (SELECT oid FROM rels) AND c.relnamespace <> 'information_schema'::regnamespace
+        UNION ALL SELECT 'pg_class'::regclass, a.attrelid, a.attnum, a.attacl FROM pg_attribute AS a
+            WHERE a.attacl IS NOT NULL AND NOT a.attisdropped AND a.attrelid NOT IN (SELECT oid FROM rels)
+        UNION ALL SELECT 'pg_proc'::regclass, p.oid, 0, p.proacl FROM pg_proc AS p
+            WHERE EXISTS (SELECT 1 FROM pg_init_privs AS i WHERE i.classoid = 'pg_proc'::regclass AND i.objoid = p.oid)
+        UNION ALL SELECT 'pg_namespace'::regclass, n.oid, 0, n.nspacl FROM pg_namespace AS n WHERE n.oid NOT IN (SELECT oid FROM ours)
+        UNION ALL SELECT 'pg_parameter_acl'::regclass, oid, 0, paracl FROM pg_parameter_acl
+        UNION ALL SELECT 'pg_tablespace'::regclass, oid, 0, spcacl FROM pg_tablespace
+        UNION ALL SELECT 'pg_foreign_server'::regclass, oid, 0, srvacl FROM pg_foreign_server
+        UNION ALL SELECT 'pg_foreign_data_wrapper'::regclass, oid, 0, fdwacl FROM pg_foreign_data_wrapper
+        UNION ALL SELECT 'pg_largeobject'::regclass, oid, 0, lomacl FROM pg_largeobject_metadata
+    ), acls AS (
+        SELECT 'schema ' || nspname AS what, nspowner AS owner, COALESCE(nspacl, acldefault('n', nspowner)) AS acl FROM ours
+        UNION ALL SELECT 'the database', datdba, acl FROM db
+        UNION ALL SELECT what, relowner, COALESCE(relacl, acldefault(CASE relkind WHEN 'S' THEN 's' ELSE 'r' END::"char", relowner)) FROM rels
+        UNION ALL SELECT r.what || ' column ' || a.attname, r.relowner, a.attacl
+            FROM pg_attribute AS a JOIN rels AS r ON r.oid = a.attrelid WHERE a.attacl IS NOT NULL AND NOT a.attisdropped
+        UNION ALL SELECT what, proowner, COALESCE(proacl, acldefault('f', proowner)) FROM fns
+    )
+    SELECT 'schema ' || nspname || ' belongs to ' || pg_get_userbyid(nspowner) FROM ours
+    UNION ALL SELECT what || ' belongs to ' || pg_get_userbyid(relowner)
+        || CASE WHEN relrowsecurity THEN ', row security' ELSE '' END || CASE WHEN relforcerowsecurity THEN ', forced' ELSE '' END
+        FROM rels WHERE NOT (weekly AND pg_get_userbyid(relowner) = 'kypost_owner')
+    UNION ALL SELECT what || ' belongs to ' || pg_get_userbyid(proowner) || CASE WHEN prosecdef THEN ', runs as its owner' ELSE '' END FROM fns
+    UNION ALL SELECT a.what || ' gives ' || CASE x.grantee WHEN 0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END || ' ' || x.privilege_type
+        || CASE WHEN x.is_grantable THEN ' with the right to pass it on' ELSE '' END
+        FROM acls AS a, aclexplode(a.acl) AS x WHERE x.grantee <> a.owner AND x.privilege_type <> 'CONNECT'
+    UNION ALL SELECT 'the database belongs to ' || pg_get_userbyid(datdba) FROM db
+    UNION ALL SELECT 'elsewhere: ' || COALESCE(pg_describe_object(o.classid, o.objid, o.sub), 'something dropped just now') || ' gives PUBLIC ' || x.privilege_type
+        FROM outside AS o, aclexplode(o.acl) AS x
+        WHERE x.grantee = 0 AND NOT (o.classid = 'pg_namespace'::regclass AND x.privilege_type = 'USAGE')
+            AND NOT EXISTS (SELECT 1 FROM pg_init_privs AS i, aclexplode(i.initprivs) AS y
+                WHERE i.classoid = o.classid AND i.objoid = o.objid AND i.objsubid = o.sub AND y.grantee = 0 AND y.privilege_type = x.privilege_type)
+    UNION ALL SELECT 'elsewhere: ' || COALESCE(pg_describe_object(d.classid, d.objid, d.objsubid), 'something dropped just now')
+        || CASE d.deptype WHEN 'o' THEN ' belongs to ' ELSE ' is granted to ' END || pg_get_userbyid(d.refobjid)
+        FROM pg_shdepend AS d
+        WHERE d.refclassid = 'pg_authid'::regclass AND d.dbid IN (0, (SELECT oid FROM db)) AND d.deptype IN ('o', 'a')
+            AND d.refobjid IN (SELECT r.oid FROM pg_roles AS r
+                WHERE r.rolname IN ('kypost_owner', 'kypost_sysfn', 'kypost', 'kypost_system', 'kypost_receiving', 'kypost_purge'))
+            AND d.classid NOT IN ('pg_database'::regclass, 'pg_auth_members'::regclass)
+            AND NOT (d.classid = 'pg_namespace'::regclass AND d.objid IN (SELECT oid FROM ours))
+            AND NOT (d.classid = 'pg_class'::regclass AND d.objid IN (SELECT oid FROM rels))
+            AND NOT (d.classid = 'pg_proc'::regclass AND d.objid IN (SELECT p.oid FROM pg_proc AS p JOIN ours AS o ON o.oid = p.pronamespace))
+    UNION ALL SELECT 'policy ' || p.polname || ' on ' || r.what || CASE WHEN p.polpermissive THEN '' ELSE ', restrictive' END
+        || ', for ' || p.polcmd::text || ' to ' || (SELECT string_agg(CASE m WHEN 0 THEN 'PUBLIC' ELSE pg_get_userbyid(m) END, ', ' ORDER BY m) FROM unnest(p.polroles) AS m)
+        || ': ' || md5(concat_ws(' check ', pg_get_expr(p.polqual, p.polrelid), pg_get_expr(p.polwithcheck, p.polrelid)))
+        FROM pg_policy AS p JOIN rels AS r ON r.oid = p.polrelid
+$fn$;
+
 CREATE TEMPORARY TABLE kypost_fixed_inventory (
     nsp TEXT NOT NULL, rel TEXT NOT NULL, class TEXT NOT NULL, pred TEXT,
     PRIMARY KEY (nsp, rel)
@@ -27,6 +121,7 @@ SELECT v.nsp, v.rel, v.class,
            'MBX(', '(SELECT v.mailbox_id FROM kypost_rls.verified_mailbox_cap() AS v) = (')
 FROM (VALUES
     ('kypost_catalog', 'stores', 'select', NULL),
+    ('kypost_catalog', 'releases', 'select', NULL),
     ('kypost_catalog', 'commit_marks', 'dml', NULL),
     ('kypost_catalog', 'devices', 'select', NULL),
     ('kypost_catalog', 'devices_unlisted', 'select', NULL),
@@ -60,6 +155,10 @@ FROM (VALUES
     ('kypost_ingress', 'forward_receipts', 'rls', 'USR(owner)'),
     ('kypost_ingress', 'forward_redirect_arrivals', 'rls', 'USR(owner)'),
     ('kypost_ingress', 'forward_redirect_grants', 'rls', 'USR(owner)'),
+    ('kypost_ingress', 'calendar_keys', 'rls', 'USR(owner)'),
+    ('kypost_ingress', 'calendar_parts', 'rls', 'USR(owner)'),
+    ('kypost_ingress', 'calendar_invitations', 'rls', 'USR(owner)'),
+    ('kypost_ingress', 'calendar_missed', 'rls', 'USR(owner)'),
 
     ('kypost_state', 'sessions', 'rls', 'USR(user_id)'),
     ('kypost_state', 'session_revocations', 'rls', 'USR(user_id)'),
@@ -74,6 +173,8 @@ FROM (VALUES
     ('kypost_state', 'direct_deliveries', 'rls', 'MBX(mailbox_id)'),
     ('kypost_state', 'ses_message_aliases', 'rls', 'canonical_id IN (SELECT m.message_id FROM kypost_state.ses_messages AS m)'),
     ('kypost_state', 'calendar_sealed_sends', 'rls', 'USR(user_id)'),
+    ('kypost_state', 'calendar_open_invites', 'rls', 'USR(user_id)'),
+    ('kypost_state', 'calendar_invite_counts', 'rls', 'USR(user_id)'),
     ('kypost_state', 'import_jobs', 'rls', 'USR(user_id)'),
     ('kypost_state', 'revoked_native_devices', 'rls', 'USR(user_id)'),
     ('kypost_state', 'spam_report_intents', 'rls', 'USR(actor_account_id)'),
@@ -154,7 +255,7 @@ FROM (VALUES
 DO $fixed$
 DECLARE
     v_required CONSTANT TEXT[] := ARRAY['kypost_catalog', 'kypost_state', 'kypost_ingress', 'kypost_tenancy',
-                                        'kypost_volumes', 'kypost_native_authority'];
+                                        'kypost_volumes', 'kypost_native_authority', 'kypost_cloudflare'];
     v_missing TEXT;
     t record;
 BEGIN
@@ -162,7 +263,7 @@ BEGIN
     FROM pg_catalog.unnest(v_required) AS s
     WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace AS n WHERE n.nspname = s);
     IF v_missing IS NOT NULL THEN
-        RAISE EXCEPTION 'fixed schemas missing: %; start a multi-tenant release once before provisioning', v_missing;
+        RAISE EXCEPTION 'fixed schemas missing: %', v_missing;
     END IF;
 
     -- Every table of a fixed schema must be classified, and every classified
@@ -186,9 +287,9 @@ BEGIN
 
     FOR t IN SELECT DISTINCT i.nsp FROM kypost_fixed_inventory AS i
              WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_namespace AS n WHERE n.nspname = i.nsp) LOOP
-        EXECUTE pg_catalog.format('REVOKE ALL ON SCHEMA %I FROM PUBLIC', t.nsp);
-        EXECUTE pg_catalog.format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM PUBLIC, kypost, kypost_receiving, kypost_purge', t.nsp);
-        EXECUTE pg_catalog.format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM PUBLIC, kypost, kypost_receiving, kypost_purge', t.nsp);
+        EXECUTE pg_catalog.format('REVOKE ALL ON SCHEMA %I FROM PUBLIC, kypost, kypost_system, kypost_receiving, kypost_purge, kypost_sysfn', t.nsp);
+        EXECUTE pg_catalog.format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM PUBLIC, kypost, kypost_system, kypost_receiving, kypost_purge, kypost_sysfn', t.nsp);
+        EXECUTE pg_catalog.format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM PUBLIC, kypost, kypost_system, kypost_receiving, kypost_purge, kypost_sysfn', t.nsp);
         EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %I TO kypost', t.nsp);
     END LOOP;
 
@@ -213,12 +314,10 @@ BEGIN
         IF t.class IN ('rls', 'rls_once', 'rls_ro') THEN
             EXECUTE pg_catalog.format('ALTER TABLE %I.%I ENABLE ROW LEVEL SECURITY', t.nsp, t.rel);
             EXECUTE pg_catalog.format('ALTER TABLE %I.%I FORCE ROW LEVEL SECURITY', t.nsp, t.rel);
-            EXECUTE pg_catalog.format('DROP POLICY IF EXISTS tenant_iso ON %I.%I', t.nsp, t.rel);
             EXECUTE pg_catalog.format('CREATE POLICY tenant_iso ON %I.%I FOR ALL TO kypost USING (%s) WITH CHECK (%s)',
                 t.nsp, t.rel, t.pred, t.pred);
             IF t.nsp = 'kypost_ingress' THEN
                 -- The receiving workload owns ingress and keeps full access.
-                EXECUTE pg_catalog.format('DROP POLICY IF EXISTS receiving_all ON %I.%I', t.nsp, t.rel);
                 EXECUTE pg_catalog.format('CREATE POLICY receiving_all ON %I.%I FOR ALL TO kypost_receiving USING (true) WITH CHECK (true)',
                     t.nsp, t.rel);
             END IF;
@@ -234,7 +333,6 @@ $fixed$;
 -- admits only the caller's own rows for INSERT, UPDATE and DELETE. A user,
 -- mailbox or pickup path is never a platform document (vol.owner), so an
 -- ownerless row there stays invisible.
-DROP POLICY IF EXISTS platform_read ON kypost_volumes.documents;
 CREATE POLICY platform_read ON kypost_volumes.documents FOR SELECT TO kypost
     USING (owner IS NULL AND pg_catalog.lower(pg_catalog.split_part(path, '/', 1)) NOT IN ('users', 'mailboxes', 'pickup'));
 -- The table's own CHECK already refuses an empty, absolute or trailing-slash
@@ -271,9 +369,6 @@ BEGIN
     ) AS v(nsp, rel, col)
     WHERE pg_catalog.to_regclass(pg_catalog.quote_ident(v.nsp) || '.' || pg_catalog.quote_ident(v.rel)) IS NOT NULL LOOP
         v_own := pg_catalog.format('(SELECT v.scope_id FROM kypost_rls.verified_scope_cap() AS v) = %I', t.col);
-        EXECUTE pg_catalog.format('DROP POLICY IF EXISTS owner_insert ON %I.%I', t.nsp, t.rel);
-        EXECUTE pg_catalog.format('DROP POLICY IF EXISTS owner_update ON %I.%I', t.nsp, t.rel);
-        EXECUTE pg_catalog.format('DROP POLICY IF EXISTS owner_delete ON %I.%I', t.nsp, t.rel);
         EXECUTE pg_catalog.format('CREATE POLICY owner_insert ON %I.%I AS RESTRICTIVE FOR INSERT TO kypost WITH CHECK (%s)',
             t.nsp, t.rel, v_own);
         EXECUTE pg_catalog.format('CREATE POLICY owner_update ON %I.%I AS RESTRICTIVE FOR UPDATE TO kypost USING (%s) WITH CHECK (%s)',
@@ -422,8 +517,8 @@ $fn$;
 --   || int8_be(exp) || int2_be(kid)
 -- (dbbackend.proofInput; the 4-byte length prefix keeps it apart from a
 -- capability's 'v1' MAC input). exp, unix seconds, must lie within
--- [transaction start, transaction start + 30 s]. The comparison is constant
--- time. SECURITY INVOKER and executable only by kypost_sysfn, so only the
+-- [now, now + 30 s]: the statement's time, so an open transaction does not
+-- keep an old proof alive. The comparison is constant time. SECURITY INVOKER and executable only by kypost_sysfn, so only the
 -- resolvers reach it. Anything malformed is false.
 CREATE OR REPLACE FUNCTION kypost_rls.verify_proof(p_label TEXT, p_fields TEXT[], p_exp BIGINT, p_proof TEXT)
 RETURNS BOOLEAN
@@ -431,7 +526,7 @@ LANGUAGE plpgsql STABLE
 SET search_path = pg_catalog
 AS $fn$
 DECLARE
-    v_tx   TIMESTAMPTZ := pg_catalog.transaction_timestamp();
+    v_now  TIMESTAMPTZ := pg_catalog.statement_timestamp();
     v_kid  INTEGER;
     v_ipad BYTEA;
     v_opad BYTEA;
@@ -447,8 +542,8 @@ BEGIN
        OR p_exp < 0 OR p_exp > 999999999999 THEN
         RETURN false;
     END IF;
-    IF pg_catalog.to_timestamp(p_exp::DOUBLE PRECISION) < v_tx
-       OR pg_catalog.to_timestamp(p_exp::DOUBLE PRECISION) > v_tx + INTERVAL '30 seconds' THEN
+    IF pg_catalog.to_timestamp(p_exp::DOUBLE PRECISION) < v_now
+       OR pg_catalog.to_timestamp(p_exp::DOUBLE PRECISION) > v_now + INTERVAL '30 seconds' THEN
         RETURN false;
     END IF;
     v_kid := pg_catalog.split_part(p_proof, '.', 1)::INTEGER;
@@ -668,4 +763,30 @@ AS $fn$
       AND (d.dirty_seq, d.org_id, d.mailbox_id) > (p_after_seq, p_after_org, p_after_mailbox)
     ORDER BY d.dirty_seq, d.org_id, d.mailbox_id
     LIMIT LEAST(GREATEST(p_limit, 0), 1000)
+$fn$;
+
+-- What releasing a restored cell needs to know of every mailbox: that its
+-- message references are the ones the restore left it with, and that nothing
+-- of the backup is still waiting to be sent. Purged ones have no storage.
+CREATE OR REPLACE FUNCTION kypost_mail.sys_restored_mailboxes()
+RETURNS TABLE (mailbox_id TEXT, ref_gen_token TEXT, waiting BIGINT)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+    SELECT b.mailbox_id, b.ref_gen_token,
+           (SELECT pg_catalog.count(*) FROM kypost_mail.outbox_deliveries AS d
+            WHERE d.org_id = b.org_id AND d.mailbox_id = b.mailbox_id AND d.state IN ('queued', 'retryable'))
+    FROM kypost_mail.mailboxes AS b
+    WHERE b.status <> 'purged'
+$fn$;
+
+-- And of every account's state: how many paired devices and notification
+-- targets are from before the restore (p_before, RFC 3339 in UTC).
+CREATE OR REPLACE FUNCTION kypost_user_state.sys_restored_left(p_before TEXT)
+RETURNS TABLE (devices BIGINT, targets BIGINT)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+    SELECT (SELECT pg_catalog.count(*) FROM kypost_user_state.native_devices AS d WHERE d.registered_at < p_before),
+           (SELECT pg_catalog.count(*) FROM kypost_user_state.notifications AS n WHERE n.updated_at < p_before)
 $fn$;

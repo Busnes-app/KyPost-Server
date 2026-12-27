@@ -14,6 +14,11 @@ const settings: SignatureSettings = {
 };
 
 describe("signatureTextFor", () => {
+  it("skips only the default when told to", () => {
+    expect(signatureTextFor(settings, "other@example.org", "new", false)).toBe("");
+    expect(signatureTextFor(settings, "Alias@Example.org", "new", false)).toBe("A.");
+  });
+
   it("uses the From address's own signature, case-insensitively, else the default", () => {
     expect(signatureTextFor(settings, "Alias@Example.org", "new")).toBe("A.");
     expect(signatureTextFor(settings, "other@example.org", "new")).toBe("Ada\nAnalyst");

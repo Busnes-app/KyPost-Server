@@ -146,7 +146,8 @@ describe("remote-content opt-in is per message (run-4 M7)", () => {
     // 1. Open the newsletter from the inbox and unblock its images, exactly as
     //    a user reasonably would.
     await user.click(await screen.findByText("Weekly Digest"));
-    await waitFor(() => expect(readerBodyHtml()).toContain("[Image Blocked]"));
+    await screen.findByRole("button", { name: "Show images", hidden: true });
+    expect(readerBodyHtml()).not.toContain(TRACKER);
 
     await user.click(screen.getByRole("button", { name: "Show Remote Content", hidden: true }));
     await waitFor(() => expect(readerBodyHtml()).toContain(TRACKER));
@@ -160,7 +161,7 @@ describe("remote-content opt-in is per message (run-4 M7)", () => {
     // 3. It must render blocked. The user never opted in for THIS message.
     await waitFor(() => expect(readerBodyHtml()).toContain("Pay now"));
     expect(readerBodyHtml()).not.toContain(TRACKER);
-    expect(readerBodyHtml()).toContain("[Image Blocked]");
+    expect(screen.getByText("Images are not shown, to prevent tracking.")).toBeDefined();
     expect(screen.getByRole("button", { name: "Show Remote Content", hidden: true })).toBeDefined();
   });
 
@@ -176,8 +177,21 @@ describe("remote-content opt-in is per message (run-4 M7)", () => {
     // Reopening costs another deliberate click — the grant does not persist
     // across opens, even for the same message.
     await user.click(await screen.findByText("Weekly Digest"));
-    await waitFor(() => expect(readerBodyHtml()).toContain("[Image Blocked]"));
+    await screen.findByRole("button", { name: "Show images", hidden: true });
     expect(readerBodyHtml()).not.toContain(TRACKER);
+  });
+
+  it("offers the images above the message, and only while some are left out", async () => {
+    const user = userEvent.setup();
+    renderReadPage();
+    await user.click(await screen.findByText("Weekly Digest"));
+    await user.click(await screen.findByRole("button", { name: "Show images", hidden: true }));
+
+    await waitFor(() => expect(readerBodyHtml()).toContain(TRACKER));
+    expect(readerBodyHtml()).toContain("img-src data: https: http:");
+    expect(screen.queryByText("Images are not shown, to prevent tracking.")).toBeNull();
+    // The button is gone; the focus must not be left on nothing.
+    expect(document.activeElement?.textContent).toContain("Weekly Digest");
   });
 
   it("still lets the user unblock the message opened from search", async () => {
@@ -187,7 +201,8 @@ describe("remote-content opt-in is per message (run-4 M7)", () => {
     await user.type(await screen.findByRole("searchbox", { name: "Search mail" }), "invoice{Enter}");
     await user.click(await screen.findByText("Invoice attached"));
 
-    await waitFor(() => expect(readerBodyHtml()).toContain("[Image Blocked]"));
+    await screen.findByRole("button", { name: "Show images", hidden: true });
+    expect(readerBodyHtml()).not.toContain(TRACKER);
     await user.click(screen.getByRole("button", { name: "Show Remote Content", hidden: true }));
     await waitFor(() => expect(readerBodyHtml()).toContain(TRACKER));
   });
@@ -761,7 +776,8 @@ describe("reader layout", () => {
     const user = userEvent.setup();
     renderReadPage();
     await user.click(await screen.findByText("Weekly Digest"));
-    await waitFor(() => expect(readerBodyHtml()).toContain("[Image Blocked]"));
+    await screen.findByRole("button", { name: "Show images", hidden: true });
+    expect(readerBodyHtml()).not.toContain(TRACKER);
 
     const toggle = screen.getByRole("button", { name: "Show Remote Content", hidden: true });
     // Native popover keyboard/focus is verified in the real-browser regression.
@@ -830,6 +846,24 @@ describe("reader sender blocks", () => {
 function fireNativeCancel(dialog: HTMLElement) {
   act(() => { dialog.dispatchEvent(new Event("cancel", { cancelable: true, bubbles: true })); });
 }
+
+describe("a sender's name with an address in it", () => {
+  it("shows and answers the address the message came from", async () => {
+    vi.clearAllMocks();
+    mockEndpoints();
+    const get = getJSON.getMockImplementation();
+    const mail = { ...signedMail, sender: String.raw`"x, evil@planted.test, \" <real@x.test>`, pgpSigned: false };
+    getJSON.mockImplementation((url: string) => url.startsWith("/api/inbox") ? Promise.resolve({ tabs: ["Primary"], byTab: { Primary: [mail] } }) : get?.(url));
+    const onOpenDraft = vi.fn();
+    render(<MemoryRouter><ReadPage onOpenDraft={onOpenDraft} /></MemoryRouter>);
+    await userEvent.click(await screen.findByText("Signed Notice"));
+    const reader = await screen.findByRole("dialog", { name: "Signed Notice" });
+    expect(reader.querySelector(".email-reader-sender")?.textContent).toMatch(/<real@x\.test>$/);
+    await userEvent.click(within(reader).getByRole("button", { name: "Reply" }));
+    await waitFor(() => expect(onOpenDraft).toHaveBeenCalledTimes(1));
+    expect(onOpenDraft.mock.calls[0][0]).toMatchObject({ sentTo: "real@x.test" });
+  });
+});
 
 describe("page head", () => {
   beforeEach(() => {

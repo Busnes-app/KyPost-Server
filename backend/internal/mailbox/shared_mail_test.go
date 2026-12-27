@@ -199,18 +199,33 @@ func TestSharedSweepDeletesObjectThenTombstone(t *testing.T) {
 	if err := s.Delete(ctx, "INBOX", id); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := s.SweepBodies(ctx); err != nil || n != 0 || len(keys("mbxA")) != 1 {
+	if n, err := s.SweepBodies(ctx, new(1000)); err != nil || n != 0 || len(keys("mbxA")) != 1 {
 		t.Fatalf("a fresh tombstone was swept: %d, %v", n, err)
 	}
-	if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.body_tombstones SET at = at - 31 * 86400 WHERE mailbox_id = 'mbxA';
-UPDATE kypost_mail.messages SET expunged_at = expunged_at - 31 * 86400 WHERE mailbox_id = 'mbxA'`); err != nil {
+	// The row and the object wait for BodyRetention; a minute later both are due.
+	due := int64(mailbox.BodyRetention.Seconds())
+	for _, x := range []struct{ back, want int64 }{{due - 60, 0}, {120, 1}} {
+		for _, q := range []string{
+			`UPDATE kypost_mail.body_tombstones SET at = at - $1 WHERE mailbox_id = 'mbxA'`,
+			`UPDATE kypost_mail.messages SET expunged_at = expunged_at - $1 WHERE mailbox_id = 'mbxA'`,
+		} {
+			if _, err := e.Super.Exec(ctx, q, x.back); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n, err := s.SweepBodies(ctx, new(1000)); err != nil || int64(n) != x.want {
+			t.Fatalf("SweepBodies = %d, %v; want %d", n, err, x.want)
+		}
+		if n := e.Int(t, `SELECT count(*) FROM kypost_mail.messages WHERE mailbox_id = 'mbxA'`); len(keys("mbxA")) != 1-int(x.want) || int64(n) != 1-x.want {
+			t.Fatalf("%d objects and %d rows after %d deletions", len(keys("mbxA")), n, x.want)
+		}
+	}
+	// A mark past its time whose object is gone already goes too.
+	if _, err := e.Super.Exec(ctx, `INSERT INTO kypost_mail.body_tombstones (org_id, mailbox_id, object, at) VALUES ($1, 'mbxA', 'gone', 1)`, org); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := s.SweepBodies(ctx); err != nil || n != 1 {
+	if n, err := s.SweepBodies(ctx, new(1000)); err != nil || n != 0 {
 		t.Fatalf("SweepBodies = %d, %v", n, err)
-	}
-	if len(keys("mbxA")) != 0 {
-		t.Fatal("the object survived the sweep")
 	}
 	if n := e.Int(t, `SELECT (SELECT count(*) FROM kypost_mail.body_tombstones) + (SELECT count(*) FROM kypost_mail.body_orphans)
  + (SELECT count(*) FROM kypost_mail.messages WHERE mailbox_id = 'mbxA')`); n != 0 {
@@ -289,4 +304,49 @@ func TestSharedNotifyMessage(t *testing.T) {
 			t.Errorf("%s message still due: %+v, %v", name, m, err)
 		}
 	}
+}
+
+// After a hand-over the former owner reads the sealed mail that was there, but no plaintext,
+// draft or Sent copy, nothing of another mailbox, and nothing once their grants are dropped.
+func TestSharedHandOverGrants(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := context.Background()
+	s, other := sharedStore(t, "mbxA"), sharedStore(t, "mbxB")
+	sealed := importMsg(t, s, "g1", "...", "x")
+	importMsg(t, s, "g2", "plain", "x")
+	gone := importMsg(t, s, "g3", "...", "x")
+	importMsg(t, other, "g1", "...", "x")
+	for i, folder := range []string{"Drafts", "Sent"} {
+		id := importMsg(t, s, "own"+strconv.Itoa(i), "...", "x")
+		if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.messages SET folder = $1 WHERE mailbox_id = 'mbxA' AND id = $2`, folder, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Delete(ctx, "INBOX", gone); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // it is repeated until all of the hand-over is done
+		if err := s.GrantReads(ctx, "former", "..."); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if list, err := s.ListShared(ctx, "former", "INBOX", 0, 10); err != nil || len(list) != 1 || list[0].ID != sealed {
+		t.Fatalf("the former owner reads %+v, %v", list, err)
+	}
+	count := func(s *mailbox.Store, member string, want int) {
+		t.Helper()
+		if n, err := s.ReadGrants(ctx, member); err != nil || n != want {
+			t.Errorf("%s has %d grants, %v; want %d", member, n, err, want)
+		}
+	}
+	count(s, "former", 1)
+	count(other, "former", 0)
+	if err := s.GrantReads(ctx, "another", "..."); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DropReads(ctx, "former"); err != nil {
+		t.Fatal(err)
+	}
+	count(s, "former", 0)
+	count(s, "another", 1)
 }

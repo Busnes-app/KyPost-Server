@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -19,7 +20,10 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 )
 
-const NameUnavailableMessage = "This name isn’t available. Choose another or contact support."
+const (
+	NameUnavailableMessage = "This name isn’t available. Choose another or contact support."
+	NameUncheckedMessage   = "We couldn’t check this name just now. Try again in a minute." // ErrNameCheck
+)
 
 var (
 	ErrNameUnavailable = errors.New("name unavailable")
@@ -95,6 +99,12 @@ func CheckReservedNames(ctx context.Context, db *sql.DB, cells []string, dir sui
 		return "", ErrNameUnavailable
 	case http.StatusBadRequest:
 		return "", ErrInvalidName
+	case http.StatusNotFound:
+		// Trying again won't help: this is for staff, who find it nowhere else.
+		slog.Error("KyIdentity doesn't know this server for the cell, or the organisation there; names can't be checked",
+			"actor", "system", "task_id", "reserved-names", "action", "check_name", "target", o.HomeRegion, "result", "not_found",
+			"detail", "register the cell for the client kypost in KyIdentity")
+		return "", ErrNameCheck
 	default:
 		return "", ErrNameCheck
 	}

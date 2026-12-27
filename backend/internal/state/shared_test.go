@@ -218,6 +218,18 @@ func TestSharedPullRepeatsAreIdempotent(t *testing.T) {
 		t.Fatalf("an older notification's entry was taken for the repeat's own: %d entries, want 3", n)
 	}
 
+	// A deleted message's entry is blank (sys_forget_messages): no phone gets it, a repeat
+	// does not queue it anew, and the phones' place in the queue stays right.
+	put("m3", "", "", time.Time{}, "a")
+	_, before, _ := s.PullNotificationsAfterStrict("a", 0)
+	if _, err := e.Super.Exec(context.Background(), `UPDATE kypost_user_state.pull_notifications SET title = '', body = '', data = '' WHERE message_ref = 'm3'`); err != nil {
+		t.Fatal(err)
+	}
+	put("m3", "", "", since, "a")
+	if got, after, err := s.PullNotificationsAfterStrict("a", before-1); err != nil || len(got) != 0 || after != before {
+		t.Fatalf("a deleted message's notification: %+v, cursor %d (was %d), %v", got, after, before, err)
+	}
+
 	put("m2", "", ago(30*time.Minute), time.Time{}, "a")
 	for i := range 100 {
 		put(fmt.Sprintf("new%d", i), "", ago(20*time.Minute), time.Time{}, "a")
@@ -795,4 +807,30 @@ func TestSharedPendingNotifications(t *testing.T) {
 	if pending() != 0 {
 		t.Fatal("a nil notification left a row")
 	}
+}
+
+// Creating a week's partition beside a writer that holds its scope's row, as every decision
+// write does, waits for it instead of deadlocking with it.
+func TestDecisionRotationWaitsForAWriter(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := t.Context()
+	ck := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := e.Super.Exec(ctx, `INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at) VALUES ('orgA', 'u1', 'user', 'active', 0)`)
+	ck(err)
+	tx, err := e.Super.Begin(ctx)
+	ck(err)
+	_, err = tx.Exec(ctx, `UPDATE kypost_user_state.scopes SET next_decision_id = next_decision_id + 1 WHERE scope_id = 'u1'`)
+	ck(err)
+	rotated := make(chan error, 1)
+	go func() { _, err := state.ExpireSharedDecisions(ctx, time.Now()); rotated <- err }()
+	time.Sleep(300 * time.Millisecond)
+	_, err = tx.Exec(ctx, `INSERT INTO kypost_user_state.decisions (org_id, scope_id, id, at_unix) VALUES ('orgA', 'u1', 1, $1)`, time.Now().Unix())
+	ck(err)
+	ck(tx.Commit(ctx))
+	ck(<-rotated)
 }

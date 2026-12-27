@@ -46,8 +46,17 @@ var eraseBeforePurgeHook func(scope tenancy.PurgeScope)
 // stands in for a crash before the replay ledger is completed.
 var eraseAfterPurgeHook func() error
 
-// runPurges starts a purge for every deleted org without one, then runs every live purge.
-func (s *Server) runPurges(ctx context.Context, now time.Time) error {
+// duePurges is the poller's runPurges. While a restore hold stands it only records what is to
+// be purged: nothing leaves storage until the restored state is released.
+func (s *Server) duePurges(ctx context.Context, now time.Time) error {
+	if _, held := s.heldEpoch(); held {
+		return s.startPurges(ctx, now)
+	}
+	return s.runPurges(ctx, now)
+}
+
+// startPurges records a purge for every deleted org without one.
+func (s *Server) startPurges(ctx context.Context, now time.Time) error {
 	orgs, err := tenancy.DeletedOrgsToPurge(ctx, s.tenancy)
 	if err != nil {
 		return err
@@ -58,6 +67,12 @@ func (s *Server) runPurges(ctx context.Context, now time.Time) error {
 			errs = append(errs, err)
 		}
 	}
+	return errors.Join(errs...)
+}
+
+// runPurges starts what is due, then runs every live purge.
+func (s *Server) runPurges(ctx context.Context, now time.Time) error {
+	errs := []error{s.startPurges(ctx, now)}
 	live, err := tenancy.LivePurges(ctx, s.tenancy)
 	if err != nil {
 		return errors.Join(append(errs, err)...)
@@ -95,9 +110,13 @@ func (s *Server) handlePurgeStatus(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if err != nil {
+	shared, sharedErr := dbbackend.ServesShared(r.Context())
+	if err != nil || sharedErr != nil {
 		writeUnavailable(w)
 		return
+	}
+	if shared && status.DoneAt == nil {
+		status.WaitingFor = "erasure_order" // errPurgeShared
 	}
 	writeJSON(w, http.StatusOK, status)
 }
@@ -239,14 +258,21 @@ func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope) error 
 	if err != nil {
 		return err
 	}
-	gone := func(address string) (bool, error) {
-		return tenancy.Tombstoned(ctx, s.tenancy, tenancy.Tombstone(key, address))
+	// The ledger names the addresses only until step 4 has run. After an earlier pass, which
+	// may have got that far, addresses stays nil: every receiving tombstone is read.
+	step, err := tenancy.PurgeStep(ctx, s.tenancy, scope)
+	if err != nil {
+		return err
+	}
+	var addresses []string
+	if step == 0 {
+		addresses = []string{}
 	}
 	steps := []func() error{
 		func() error { return s.purgeBlock(ctx, snap) },
 		func() error { return s.purgeReceiving(ctx, scope, snap) },
 		func() error { return s.purgeStorage(ctx, scope, snap) },
-		func() error { return s.purgeLedger(ctx, scope, snap, key, gone) },
+		func() (err error) { addresses, err = s.purgeLedger(ctx, scope, snap, key, addresses); return err },
 		func() error { return s.purgeRoot(ctx, scope, snap) },
 	}
 	for i, step := range steps {
@@ -284,7 +310,11 @@ func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope) error 
 			return err
 		}
 	}
-	left, err := s.purgeLeft(ctx, snap, gone, scope)
+	gone, err := s.tombstoned(ctx, key)
+	if err != nil {
+		return err
+	}
+	left, err := s.purgeLeft(ctx, snap, addresses, gone, scope)
 	if err != nil {
 		return err
 	}
@@ -303,7 +333,12 @@ func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope) error 
 	}
 	var storageErasureDueAt time.Time
 	if s.objects != nil {
-		storageErasureDueAt = doneAt.Add(35 * 24 * time.Hour)
+		days, err := config.ObjectVersionDays()
+		if err != nil {
+			return err
+		}
+		// The bucket's rule counts whole days, up to the next midnight UTC.
+		storageErasureDueAt = doneAt.Add(time.Duration(days+1)*24*time.Hour - time.Second).Truncate(24 * time.Hour)
 	}
 	if err := s.backup.Audit("tenancy.purge", "system", "org:"+scope.Org, "verified", details); err != nil {
 		return err
@@ -402,6 +437,9 @@ func (s *Server) purgeReceiving(ctx context.Context, scope tenancy.PurgeScope, s
 	if err == nil {
 		err = h.PurgeForwardOwners(ctx, snap.Users)
 	}
+	if err == nil {
+		err = h.ForgetCalendar(ctx, snap.Users...)
+	}
 	return errors.Join(err, h.Close())
 }
 
@@ -445,8 +483,17 @@ func purgeDirs(configDir, stateDir string, users, mailboxes []string) ([]string,
 	return slices.Compact(dirs), nil
 }
 
+// errPurgeShared keeps a purge recorded and owed: its access is ended (steps 1 and 2), its
+// storage is not touched yet.
+var errPurgeShared = errors.New("erasing mail on the shared_v2 layout needs its signed purge order, which this version does not send yet")
+
 // Step 3: storage, then the users' pickup records.
 func (s *Server) purgeStorage(ctx context.Context, scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot) error {
+	if shared, err := dbbackend.ServesShared(ctx); err != nil {
+		return err
+	} else if shared {
+		return errPurgeShared
+	}
 	// Removing accounts first closes the same-database owner guard. A paused D
 	// writer cannot recreate a document or org key after the following deletes.
 	if users.TableMode(s.configDir) {
@@ -528,7 +575,7 @@ func PurgeStorage(ctx context.Context, configDir, stateDir string, userIDs, mail
 				if err := dbbackend.TombstoneDir(ctx, dir); err != nil {
 					return err
 				}
-			} else if err := dbbackend.Remove(dir); err != nil {
+			} else if err := dbbackend.Remove(ctx, dir); err != nil {
 				return err
 			}
 		}
@@ -547,12 +594,16 @@ func PurgeStorage(ctx context.Context, configDir, stateDir string, userIDs, mail
 }
 
 // Step 4: tombstone every address, then scrub the ledger under the named trigger
-// exception, then drop the tombstoned addresses from the receiving tombstones.
-func (s *Server) purgeLedger(ctx context.Context, scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot, key []byte, gone func(string) (bool, error)) error {
+// exception, then drop the tombstoned addresses from the receiving tombstones. It looks for
+// those it adds to only, or reads every receiving tombstone if only is nil.
+func (s *Server) purgeLedger(ctx context.Context, scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot, key []byte, only []string) ([]string, error) {
 	if len(snap.Subjects) > 0 {
 		err := s.ssoLifecycle.PurgeNative(ctx, purgeOwners(snap.Subjects),
 			func() error { return tenancy.PurgeLive(ctx, s.tenancy, scope) },
 			func(addresses []string) error {
+				if only != nil { // added, not set: a repeated transaction may find none left
+					only = append(only, addresses...)
+				}
 				hashes := make([]string, len(addresses))
 				for i, a := range addresses {
 					hashes[i] = tenancy.Tombstone(key, a)
@@ -560,15 +611,31 @@ func (s *Server) purgeLedger(ctx context.Context, scope tenancy.PurgeScope, snap
 				return tenancy.AddTombstones(ctx, s.tenancy, hashes)
 			})
 		if err != nil && !errors.Is(err, sso.ErrNoNativeLedger) {
-			return err
+			return nil, err
 		}
 	}
 	h, err := s.openHolding()
 	if err != nil || h == nil {
-		return err
+		return only, err
 	}
 	defer h.Close()
-	return h.ScrubArchived(ctx, gone)
+	gone, err := s.tombstoned(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	return only, h.ScrubArchived(ctx, only, gone)
+}
+
+// tombstoned answers whether an address has a tombstone, from one read of them all.
+func (s *Server) tombstoned(ctx context.Context, key []byte) (func(address string) bool, error) {
+	hashes, err := tenancy.Tombstones(ctx, s.tenancy)
+	if err != nil {
+		return nil, err
+	}
+	return func(address string) bool {
+		_, held := hashes[tenancy.Tombstone(key, address)]
+		return held
+	}, nil
 }
 
 // Step 5: the users' memberships and root-store rows (and an org's SES breaker), their
@@ -626,7 +693,7 @@ func rootStateKeys(snap tenancy.PurgeSnapshot, scopes ...tenancy.PurgeScope) []s
 }
 
 // purgeLeft is the final check: what of the snapshot each part still finds.
-func (s *Server) purgeLeft(ctx context.Context, snap tenancy.PurgeSnapshot, gone func(string) (bool, error), scopes ...tenancy.PurgeScope) (map[string]int, error) {
+func (s *Server) purgeLeft(ctx context.Context, snap tenancy.PurgeSnapshot, addresses []string, gone func(string) bool, scopes ...tenancy.PurgeScope) (map[string]int, error) {
 	left := map[string]int{}
 	for _, check := range purgeChecks {
 		left[check] = 0
@@ -704,9 +771,11 @@ func (s *Server) purgeLeft(ctx context.Context, snap tenancy.PurgeSnapshot, gone
 	if h, err := s.openHolding(); err != nil {
 		note("ingress", 0, err)
 	} else if h != nil {
-		n, err = h.PurgeLeft(ctx, snap.Mailboxes, gone)
+		n, err = h.PurgeLeft(ctx, snap.Mailboxes, addresses, gone)
 		note("ingress", n, err)
 		n, err = h.ForwardOwnerRows(ctx, snap.Users)
+		note("ingress", n, err)
+		n, err = h.CalendarRows(ctx, snap.Users)
 		note("ingress", n, err)
 		for _, scope := range scopes {
 			blocks, err := mailBlockPurgeScopes(scope, snap.Users)

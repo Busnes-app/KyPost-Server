@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"io/fs"
@@ -256,11 +257,23 @@ func TestTableDocumentsBackupRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal("a table-mode pin wrote no pin generation", err)
 	}
+	// A mailbox whose account does not exist yet: its storage waits, and the backup neither
+	// takes it nor is refused because of it.
+	waiting := mailbox.Owner{Issuer: u.NativeMailboxIssuer, Subject: "two", Mailbox: "waiting-backup-only"}
+	if _, err := mailbox.PrepareAccountStorageContext(t.Context(), s.dirs.State, waiting, "two@example.test", mailbox.Limits{MessageBytes: 1 << 20, PayloadBytes: 4 << 20, Records: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := mailbox.HasPreparation(s.dirs.State, waiting.Mailbox); err != nil || !found {
+		t.Fatal("no waiting storage", err)
+	}
 	p, err := s.Collect()
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, f := range p.Files {
+		if strings.HasPrefix(f.Path, "state/users/waiting-backup-only/") {
+			t.Fatal("waiting storage became a capsule member", f.Path)
+		}
 		if strings.HasPrefix(f.Path, "state/users/purged-backup-only/") {
 			t.Fatal("catalog marker became a capsule member", f.Path)
 		}

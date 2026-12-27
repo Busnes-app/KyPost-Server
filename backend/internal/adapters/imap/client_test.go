@@ -1,6 +1,7 @@
 package imap
 
 import (
+	"net/mail"
 	"reflect"
 	"strings"
 	"testing"
@@ -502,4 +503,24 @@ func TestOverviewFromEmailSenderBindingAddress(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A sender chooses the name in front of an address. Whatever is in it, the rendered value is one
+// quoted name and one address. addressText.test.ts reads the same values.
+func TestANameNeverHoldsAnAddressOfItsOwn(t *testing.T) {
+	for name, want := range map[string]string{
+		`x, evil@planted.test, \`:      `"x, evil@planted.test, \\" <real@x.test>`,
+		`x, evil@planted.test, \"`:     `"x, evil@planted.test, \\\"" <real@x.test>`,
+		`x", evil@planted.test, "y`:    `"x\", evil@planted.test, \"y" <real@x.test>`,
+		`x\", <evil@planted.test>, \\`: `"x\\\", <evil@planted.test>, \\\\" <real@x.test>`,
+	} {
+		quoted := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(name)
+		got := OverviewFromHeaders(1, mail.Header{"From": {`"` + quoted + `" <real@x.test>`}}).Sender
+		if got != want {
+			t.Errorf("%s: rendered %s, want %s", name, got, want)
+		}
+		if a, err := mail.ParseAddress(got); err != nil || a.Name != name || a.Address != "real@x.test" {
+			t.Errorf("%s: read back as %v, %v", got, a, err)
+		}
+	}
 }

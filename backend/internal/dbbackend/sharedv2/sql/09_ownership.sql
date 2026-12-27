@@ -48,18 +48,12 @@ BEGIN
             EXECUTE pg_catalog.format('ALTER FUNCTION %s OWNER TO kypost_sysfn', t.fn);
         ELSE
             EXECUTE pg_catalog.format('ALTER FUNCTION %s OWNER TO kypost_owner', t.fn);
+            EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %s FROM kypost_sysfn', t.fn);
         END IF;
-        EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, kypost, kypost_receiving, kypost_purge', t.fn);
+        EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, kypost, kypost_system, kypost_receiving, kypost_purge', t.fn);
     END LOOP;
-    -- Only a superuser or kypost_owner may own the database, so no runtime
-    -- role inherits CREATE on it.
-    IF EXISTS (SELECT 1 FROM pg_catalog.pg_database AS d
-               WHERE d.datname = pg_catalog.current_database()
-                 AND pg_catalog.pg_get_userbyid(d.datdba) IN ('kypost', 'kypost_receiving', 'kypost_purge', 'kypost_sysfn')) THEN
-        EXECUTE pg_catalog.format('ALTER DATABASE %I OWNER TO kypost_owner', pg_catalog.current_database());
-    END IF;
-    EXECUTE pg_catalog.format('REVOKE CREATE ON DATABASE %I FROM PUBLIC, kypost, kypost_receiving, kypost_purge', pg_catalog.current_database());
-    EXECUTE pg_catalog.format('GRANT CONNECT ON DATABASE %I TO kypost, kypost_receiving, kypost_purge', pg_catalog.current_database());
+    EXECUTE pg_catalog.format('REVOKE CREATE, TEMPORARY ON DATABASE %I FROM PUBLIC, kypost, kypost_system, kypost_receiving, kypost_purge, kypost_sysfn', pg_catalog.current_database());
+    EXECUTE pg_catalog.format('GRANT CONNECT ON DATABASE %I TO kypost, kypost_system, kypost_receiving, kypost_purge', pg_catalog.current_database());
 END
 $own$;
 
@@ -99,9 +93,12 @@ GRANT UPDATE (records, payload_bytes) ON kypost_mail.mailboxes TO kypost_sysfn;
 GRANT INSERT, UPDATE ON kypost_mail.mailbox_dirty TO kypost_sysfn;
 GRANT USAGE ON SEQUENCE kypost_mail.mailbox_dirty_seq TO kypost_sysfn;
 -- sys_retire_mailbox_rows keeps a retired message's receipt as its bare
--- delivery key and its change events without the folder.
+-- delivery key and its change events without the folder; sys_forget_messages
+-- leaves its sorting history and queued notifications without who and what.
 GRANT UPDATE (envelope, digest, message_id) ON kypost_mail.receipts TO kypost_sysfn;
 GRANT UPDATE (folder) ON kypost_mail.changes TO kypost_sysfn;
+GRANT UPDATE (sender, sent_to, subject, detail) ON kypost_user_state.decisions TO kypost_sysfn;
+GRANT UPDATE (title, body, data) ON kypost_user_state.pull_notifications TO kypost_sysfn;
 -- sys_expire_decisions sweeps the default partition by inserted_at.
 GRANT SELECT, DELETE ON kypost_user_state.decisions_default TO kypost_sysfn;
 -- The bootstrap resolvers (#13, #14) read only the columns that map a key to
@@ -134,10 +131,12 @@ TO kypost, kypost_receiving;
 GRANT EXECUTE ON FUNCTION
     kypost_mail.sys_org_usage_totals(TEXT[]),
     kypost_mail.sys_pending_outbox_mailboxes(BIGINT, TEXT, TEXT, INTEGER),
-    kypost_mail.sys_dirty_mailboxes(BIGINT, INTEGER),
     kypost_mail.sys_due_body_tombstones(BIGINT, TEXT, TEXT, INTEGER),
     kypost_mail.sys_missing_bodies(TEXT, TEXT, INTEGER),
+    kypost_mail.sys_unfinished_outbox_mailboxes(BIGINT, TEXT, TEXT, INTEGER),
+    kypost_user_state.sys_sealed_push_auth(),
     kypost_mail.sys_retire_mailbox_rows(INTEGER),
+    kypost_mail.sys_forget_messages(BIGINT[]),
     kypost_user_state.sys_due_snoozes(BIGINT, TEXT, TEXT, INTEGER),
     kypost_user_state.sys_lookup_routing_owner(TEXT, TEXT),
     kypost_user_state.sys_rotate_decision_partitions(),
@@ -147,7 +146,10 @@ GRANT EXECUTE ON FUNCTION
     kypost_native_authority.sys_resolve_address(TEXT, TEXT),
     kypost_state.sys_resolve_relay_message(TEXT),
     kypost_mail.sys_thread_backfill_mailboxes(TEXT, TEXT, INTEGER),
-    kypost_mail.sys_unsettled_mailboxes(BIGINT, TEXT, TEXT, INTEGER)
+    kypost_mail.sys_unsettled_mailboxes(BIGINT, TEXT, TEXT, INTEGER),
+    kypost_mail.sys_restored_mailboxes(),
+    kypost_user_state.sys_restored_left(TEXT),
+    kypost_catalog.current_rights()
 TO kypost;
 -- The ingress prunes run from whichever workload drives receiving.
 GRANT EXECUTE ON FUNCTION

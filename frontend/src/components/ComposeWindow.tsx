@@ -12,7 +12,7 @@ import { contactToToken } from "../lib/recipients";
 import { isClientProtected } from "../lib/pgpSession";
 import { formatBytes, unreachableText } from "../app/compose";
 import { CloseIcon } from "../pages/read/icons";
-import type { UserMailbox } from "../app/mailboxes";
+import { useMailboxes, type UserMailbox } from "../app/mailboxes";
 import { openNewMeeting } from "../lib/meetingLink";
 import { ComposeDrive, DriveAttachMenu } from "./ComposeDrive";
 import { APP_NAME, DRIVE_NAME } from "../brand";
@@ -40,6 +40,7 @@ function copiesNote({ encrypted, readable, problem }: ComposeCopies, linked: boo
 
 /** The compose dialog. All state lives in useCompose, which App owns so pages can open it. */
 export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { compose: Compose; mailboxes: UserMailbox[]; calendarOrigin?: string }) {
+  const { known: mailboxesKnown = true } = useMailboxes();
   const {
     composeOpen, composeSending, composeSavingDraft, composeError, composeEncryptBlocked, turnOffComposeEncrypt, composeBillingURL, composeCloseBlocked, composeSuccess, composeNotice, setComposeNotice, composeAutosaveFailed,
     composeFrom, setComposeFrom, composeFromChoices, composeFromRequired, sendAsOptions,
@@ -381,7 +382,8 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                 {/* Warm-up allows no files at all, Drive links included (owner, 4 Dec). */}
                 {drive.driveStatus.available && !composeFilesBlocked ? <DriveAttachMenu onPick={(mode) => void drive.attachFromDrive(mode)} disabled={composeSending || composeSavingDraft} /> : null}
                 <button type="button" className="compose-attach" onClick={() => setContactPickerOpen(true)} disabled={composeSending || composeSavingDraft}>Contacts</button>
-                {calendarOrigin ? (
+                {/* The invitation would go out from the account's own address. */}
+                {calendarOrigin && mailboxesKnown && !composeFromMasked && !(composeFromRequired && !composeFrom) ? (
                   <button type="button" className="compose-attach" onClick={() => openNewMeeting(calendarOrigin, {
                     title: composeSubject,
                     attendees: [...composeTo.tokens, ...composeCc.tokens].map((t) => t.email)

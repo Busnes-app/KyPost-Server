@@ -168,7 +168,7 @@ func TestTenancyInboundPeersNeedTheAccountOrg(t *testing.T) {
 			}
 		}
 		id := strings.ReplaceAll(name, " ", "-")
-		if rec := signedSend(t, f.srv, kycalSecret, kycalendar.EventSend, "itip-"+id, sendBody(set)); rec.Code != http.StatusNotFound || answerCode(rec) != "no_user" {
+		if rec := signedSend(t, f.srv, kycalSecret, kycalendar.EventSend, "itip-"+id, sendBody(set)); rec.Code != http.StatusNotFound || answerCode(rec) != "kycalendar_off" {
 			t.Errorf("iTIP send, %s org_id: %d %s", name, rec.Code, rec.Body)
 		}
 		state := map[string]any{"sub": "sub-1", "issuer": kycalIssuer, "ref": "r", "done": true}
@@ -182,8 +182,8 @@ func TestTenancyInboundPeersNeedTheAccountOrg(t *testing.T) {
 	}
 	noDelivery(t, f.kycalFixture, "refused peer bodies")
 	own := func(b map[string]any) { b["org_id"] = orgA }
-	if rec := signedSend(t, f.srv, kycalSecret, kycalendar.EventSend, "itip-own", sendBody(own)); rec.Code != http.StatusAccepted {
-		t.Fatalf("iTIP send with the account's org: %d %s", rec.Code, rec.Body)
+	if rec := signedSend(t, f.srv, kycalSecret, kycalendar.EventSend, "itip-own", sendBody(own)); rec.Code != http.StatusNotFound || answerCode(rec) != "kycalendar_off" { // self-hosted only
+		t.Errorf("iTIP send with the account's org: %d %s", rec.Code, rec.Body)
 	}
 	if rec := pulseSend(t, f.srv, pulseSecret, "kypulse.alert.send", "pulse-own", alertBody(own)); answerCode(rec) == "no_user" {
 		t.Fatalf("KyPulse alert with the account's org: %d %s", rec.Code, rec.Body)

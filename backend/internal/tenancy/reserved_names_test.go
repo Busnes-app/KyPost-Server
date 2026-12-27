@@ -1,8 +1,10 @@
 package tenancy
 
 import (
+	"bytes"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -59,10 +61,17 @@ func TestReservedNamesRefusesUnusableDecisions(t *testing.T) {
 				_, _ = io.WriteString(w, tc.body)
 			}))
 			defer idp.Close()
+			var logs bytes.Buffer
+			defer slog.SetDefault(slog.Default())
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 			dir := suitedir.Client{Issuer: idp.URL, ClientID: "kypost", ClientSecret: "local-test-secret"}
 			got, err := CheckReservedNames(ctx, db, []string{cell}, dir, org, target, SendAsNameClaims("sender@example.net", "Sender"))
 			if !errors.Is(err, tc.want) || tc.want == nil && got != decision || tc.want != nil && got != "" {
 				t.Errorf("decision=%q error=%v, want error %v", got, err, tc.want)
+			}
+			// Staff hear of a server KyIdentity doesn't know; nothing else, and no name or organisation.
+			if (tc.status == 404) != strings.Contains(logs.String(), `"target":"`+cell+`"`) || strings.Contains(logs.String(), org) || strings.Contains(logs.String(), "sender@") {
+				t.Errorf("the log says: %s", logs.String())
 			}
 		})
 	}

@@ -63,9 +63,9 @@ type RevokedNativeDevice struct {
 	// it is all that refuses a row whose delete failed.
 	RowLive bool
 	// SignInAgain marks a device whose sign-in ended while its person kept their access
-	// (the sign-in settings changed, their two-step sign-in was reset): the app may keep its
-	// data. A device once revoked for good never becomes one. Paired again it has another
-	// secret, and then its earlier removal says nothing about it.
+	// (the sign-in settings changed, their two-step sign-in was reset, a restore removed it:
+	// RestoredPhones): the app may keep its data. A device once revoked for good never becomes
+	// one. Paired again it has another secret, and then its earlier removal says nothing about it.
 	SignInAgain bool
 	// SSOSID is the KyIdentity sign-in the device belonged to and SSOIssuedAt when that was,
 	// by KyIdentity's clock, so that a later logout of it still finds the device
@@ -204,7 +204,10 @@ func (s *Store) NativeDeviceErased(ctx context.Context, secretHash string, now t
 // limit remain, leaving room for one insert. The oldest are those that lapse first: one whose
 // 100 days started again (RestartEndedNativeDevices) counts from then. userID's own go before anybody else's, so one
 // person's many removals never push out another's while they still have any, and those of
-// erased accounts last, since nothing else can tell their phones. Tombstones flagged row_live are skipped, so when
+// erased accounts last, since nothing else can tell their phones. Among those that lapse on the
+// same day, a device whose sign-in only ended (SignInAgain) goes before one revoked for good: a
+// restore's note runs to midnight (RestoredPhones), so that second still belongs to the day
+// before. Tombstones flagged row_live are skipped, so when
 // only those remain the limit is exceeded rather than a protective tombstone evicted.
 func evictOldestRevoked(ctx context.Context, tx *sql.Tx, userID string, limit int, where string, args ...any) error {
 	var n int
@@ -217,7 +220,7 @@ func evictOldestRevoked(ctx context.Context, tx *sql.Tx, userID string, limit in
 	rows, err := tx.QueryContext(ctx,
 		`DELETE FROM revoked_native_devices WHERE device_id IN (
 		   SELECT device_id FROM revoked_native_devices WHERE row_live = 0 AND (`+where+`)
-		   ORDER BY CASE user_id WHEN ? THEN 0 WHEN '' THEN 2 ELSE 1 END, expires_at ASC, device_id ASC LIMIT ?) RETURNING user_id`,
+		   ORDER BY CASE user_id WHEN ? THEN 0 WHEN '' THEN 2 ELSE 1 END, (expires_at - 1) / 86400 ASC, sign_in_again DESC, expires_at ASC, device_id ASC LIMIT ?) RETURNING user_id`,
 		append(args, userID, n-limit+1)...)
 	if err != nil {
 		return err

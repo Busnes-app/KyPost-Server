@@ -48,7 +48,7 @@ func TestSharedPresortedMailWakesAndNotifiesOnce(t *testing.T) {
 		return raw, nil, func() {}, nil
 	}))
 	owner, limits := mailbox.Owner{Issuer: "https://id.example", Subject: "sub-u1", Mailbox: "u1"}, mailbox.NativeLimits(1<<30)
-	if err := mailbox.PrepareShared(ctx, "orgA", owner, limits, true); err != nil {
+	if _, err := mailbox.PrepareShared(ctx, "orgA", owner, limits, true); err != nil {
 		t.Fatal(err)
 	}
 	store, err := mailbox.OpenShared(ctx, "orgA", owner, limits)
@@ -85,20 +85,23 @@ func TestSharedPresortedMailWakesAndNotifiesOnce(t *testing.T) {
 
 	// The parts of the mailbox pass (tickMailbox) that sort, record and notify.
 	passes := 0
-	pass := func(ctx context.Context, _ mailbox.MailboxRef) (bool, error) {
+	pass := func(ctx context.Context, _ mailbox.MailboxRef) (passResult, error) {
 		passes++
 		if err := p.resumePendingNotifications(ctx, uc); err != nil {
-			return false, err
+			return 0, err
 		}
 		checkpoint, messages, next, err := p.fetchUnread(ctx, uc)
 		if err != nil {
-			return false, err
+			return 0, err
 		}
 		res := p.processBatch(ctx, uc, messages, nil, false, nil)
 		filedErr := p.recordFiledVerdicts(ctx, uc)
 		held := p.commitCheckpoint(uc, checkpoint, next, res.deferredIDs)
 		err = passEnd(uc.store, res.ledgerErr, filedErr)
-		return err == nil && res.failed == 0 && len(res.deferredIDs) == 0 && !held, err
+		if res.failed > 0 || len(res.deferredIDs) > 0 || held {
+			return passFailed, err
+		}
+		return passClean, err
 	}
 	w := newSharedWake(slog.Default(), 1, pass, func(context.Context, mailbox.MailboxRef, int) ([]mailbox.MailboxRef, error) { return nil, nil })
 	due := func() int64 {
