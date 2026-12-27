@@ -50,7 +50,11 @@ func (f nativeAssignments) mailboxRetired(owner mailbox.Owner) bool {
 // QuarantinedRecipient is one frozen binding: the address as received and the
 // mailbox and owning user it was bound to then.
 type QuarantinedRecipient struct {
-	Address    string `json:"address"`
+	Address string `json:"address"`
+	// CustomDomain: the mail was for a customer's own domain. Address is "" then: those
+	// addresses are the account holder's to see, not staff's.
+	CustomDomain bool `json:"customDomain,omitempty"`
+
 	Mailbox    string `json:"mailbox"`
 	User       string `json:"user"`
 	Generation int64  `json:"generation"`
@@ -89,7 +93,10 @@ func (s *LifecycleStore) QuarantinedDeliveries(ctx context.Context, holding *ing
 	for _, q := range rows {
 		d := QuarantinedDelivery{Sequence: q.Sequence, Gateway: q.Gateway, ID: q.ID, Sender: q.Sender, ReceivedAt: q.Received, Size: q.Size, Recipients: []QuarantinedRecipient{}}
 		for _, b := range q.Bindings {
-			r := QuarantinedRecipient{Address: VisibleAddress(b.Address), Mailbox: b.Mailbox, Generation: b.Generation}
+			r := QuarantinedRecipient{Address: b.Address, Mailbox: b.Mailbox, Generation: b.Generation}
+			if _, _, custom := splitCustomKey(b.Address); custom {
+				r.Address, r.CustomDomain = "", true
+			}
 			if b.Unresolved() {
 				d.Unresolved = true
 				if c, err := f.currentOwner(b.Address); err == nil {

@@ -36,8 +36,10 @@ const customAddressLimit = 20
 type CustomDomain struct {
 	Scope string // of the binding: the same one after a short absence (tenancy.ApplyMailDomains)
 	Org   string
-	// The account holder, who gets the mail for postmaster@ and abuse@, "" when unknown.
+	// The account holder, who gets the mail for postmaster@ and abuse@. "" is none where
+	// HolderKnown, else nobody can say who it is just now.
 	HolderIssuer, HolderSubject string
+	HolderKnown                 bool
 }
 
 // CustomDomains is what the ledger asks about customers' domains. tenancy answers it; a
@@ -89,6 +91,9 @@ func WithAccountHolder(ctx context.Context, h AccountHolder) context.Context {
 // ErrAccountHolder refuses a change by somebody who is not, or no longer, the account holder
 // of the organisation that holds the domain.
 var ErrAccountHolder = errors.New("only your organization's account holder can change addresses on its own domains")
+
+// errHolderUnknown is mail for an account holder while nobody can say who that is.
+var errHolderUnknown = errors.New("the organization's account holder is not known just now")
 
 // ErrCustomDomainsOff is mail for a customer's domain in a store that was not told about those.
 var ErrCustomDomainsOff = errors.New("customers' own mail domains are off here")
@@ -252,9 +257,10 @@ func (s *LifecycleStore) OwnsCustomDomain(ctx context.Context, address, issuer, 
 // CustomKeyStands reports whether mail bound to a ledger key may still go to its owner: the
 // key's domain is bound with the key's scope, to the owner's organisation. A binding is as old
 // as the RCPT it was made for, and the ledger's row follows the domain only within a minute.
-// Mail for postmaster@ or abuse@ also needs the owner to be the account holder still, as far as
-// KyIdentity names one. Always true for an address that is not on a customer's domain. A store
-// that was not told about those cannot know, which is an error: the mail waits.
+// Mail for postmaster@ or abuse@ also needs the owner to be the account holder still; an
+// organisation without one has nobody who may get it. Always true for an address that is not on
+// a customer's domain. An error where nobody can say, and the mail waits: a store that was not
+// told about those domains, or an account holder not known just now.
 //
 // Callers hold the native-domains fence, which HoldDomains takes before a domain or its holder
 // passes to somebody else, so the answer stands until they let go.
@@ -271,10 +277,16 @@ func (s *LifecycleStore) CustomKeyStands(ctx context.Context, key, issuer, subje
 			return false, err
 		}
 		for _, d := range live {
-			if d.Scope == scope && (d.HolderSubject == "" || d.HolderIssuer == issuer && d.HolderSubject == subject) {
-				org, err := s.Custom.SubjectOrg(ctx, issuer, subject)
-				return err == nil && org != "" && org == d.Org, err
+			switch {
+			case d.Scope != scope:
+				continue
+			case !d.HolderKnown:
+				return false, errHolderUnknown
+			case d.HolderSubject == "" || d.HolderIssuer != issuer || d.HolderSubject != subject:
+				return false, nil
 			}
+			org, err := s.Custom.SubjectOrg(ctx, issuer, subject)
+			return err == nil && org != "" && org == d.Org, err
 		}
 		return false, nil
 	}

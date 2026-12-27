@@ -35,7 +35,7 @@ func (l ledgerDomains) Live(ctx context.Context, domain string) (map[string]sso.
 	issuer := l.settings.Load().IssuerURL
 	live := make(map[string]sso.CustomDomain, len(rows))
 	for _, d := range rows {
-		live[d.Domain] = sso.CustomDomain{Scope: d.Scope, Org: d.Org, HolderIssuer: issuer, HolderSubject: d.Holder}
+		live[d.Domain] = sso.CustomDomain{Scope: d.Scope, Org: d.Org, HolderIssuer: issuer, HolderSubject: d.Holder, HolderKnown: d.HolderKnown}
 	}
 	return live, nil
 }
