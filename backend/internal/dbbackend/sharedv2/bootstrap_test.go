@@ -181,6 +181,10 @@ func TestBootstrapResolversBindOnlyWhatTheyResolve(t *testing.T) {
 			t.Errorf("%s: resolved %q and sees %q (%v); want no row and nothing bound", c.name, got[0], got[1], err)
 		}
 	}
+	soon := time.Now().Unix() + 1
+	if got, err := bootstrap(step{`SELECT pg_catalog.pg_sleep(2.1)::text, ''`, nil}, u1Login(key, "login-v1", soon, "scope")); err != nil || got[1] != [2]string{} {
+		t.Errorf("a proof that expired in an open transaction: %q, %v", got, err)
+	}
 	if got, err := bootstrap(u1Login(key, "login-v1", sec+20, "scope"), step{visible, nil}); err != nil || got[1] != u1Sees {
 		t.Errorf("an independently made proof: %q, %v", got, err)
 	}

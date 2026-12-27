@@ -1,3 +1,5 @@
+import { mailBody, mailElements } from "../../lib/emailHtml";
+
 // Verification-code detection for the reader's copy card. Pure pattern
 // matching, never the classifier: a model reading hostile mail can be told
 // what to answer, and this runs on every recent message the reader opens.
@@ -37,12 +39,12 @@ const BLOCKS = "address, article, aside, blockquote, br, dd, div, dl, dt, footer
 function textOf(body: string, mode: "html" | "plain" | undefined): string {
   if (mode !== "html") return body.slice(0, MAX_TEXT);
   const doc = new DOMParser().parseFromString(body.slice(0, MAX_HTML), "text/html");
-  doc.querySelectorAll("style, script, title").forEach((el) => el.remove());
+  mailElements(doc, "style, script, title").forEach((el) => el.remove());
   // textContent joins blocks with no gap, so "code: 110398</h1><p>This" would
   // read as one token. Inline tags stay joined: some senders split a code
   // across <span>s.
-  doc.querySelectorAll(BLOCKS).forEach((el) => el.after(" "));
-  return (doc.body.textContent ?? "").replace(/\s+/g, " ").slice(0, MAX_TEXT);
+  mailElements(doc, BLOCKS).forEach((el) => el.after(" "));
+  return (mailBody(doc)?.textContent ?? "").replace(/\s+/g, " ").slice(0, MAX_TEXT);
 }
 
 // Digit groups come back without their separator, ready to paste; letter

@@ -94,7 +94,7 @@ func ParsePurgeKeys(b []byte) ([]PurgeKey, error) {
 // superuser session (creating a BYPASSRLS role and moving ownership need it).
 // It refuses PostgreSQL < 18 and a database whose KyPost schemas it did not make
 // itself (refuseStrangers), which includes every one on the per-store layout,
-// and a member of one of its roles (01_roles.sql). An empty database is enough:
+// and a member of one of its roles (dbbackend.CheckRoleRights). An empty database is enough:
 // the install-wide schemas are created here from the stores' own DDL (the
 // binary must link every store package), and a release that changes that DDL is
 // provisioned again before it runs. Re-running converges: roles, grants,
@@ -180,6 +180,9 @@ func provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, 
 		if err := run(names[0]); err != nil {
 			return err
 		}
+		if err := dbbackend.CheckRoleRights(ctx, tx); err != nil {
+			return err
+		}
 		if err := refuseStrangers(ctx, tx); err != nil {
 			return err
 		}
@@ -197,6 +200,7 @@ func provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, 
 		if err := grantSystem(ctx, tx); err != nil {
 			return err
 		}
+		// After every change of a right: it records them.
 		if err := recordRelease(ctx, tx); err != nil {
 			return err
 		}
@@ -318,7 +322,9 @@ func Release() (string, error) {
 // a newer one is there: this run would put older functions, policies and grants back. Earlier
 // ones stay, because their servers still run during a rollout and changes are additive. Another
 // build with this release's number is refused too: in its place its servers would find
-// themselves unprovisioned at their next start.
+// themselves unprovisioned at their next start. Nor does it record as provisioned what
+// somebody else gave a role of KyPost, or everybody, outside its schemas: provisioning gives
+// nothing there.
 func recordRelease(ctx context.Context, tx pgx.Tx) error {
 	release, err := Release()
 	if err != nil {
@@ -338,8 +344,17 @@ func recordRelease(ctx context.Context, tx pgx.Tx) error {
 	if newest == n && recorded != release {
 		return fmt.Errorf("another build with other table definitions of the same number %d provisioned this database: use that build's image, or a release with a higher number", n)
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO kypost_catalog.releases (n, definitions) VALUES ($1, $2)
-		ON CONFLICT (n) DO UPDATE SET at = pg_catalog.now()`, n, release)
+	var elsewhere string
+	if err := tx.QueryRow(ctx, `SELECT coalesce(pg_catalog.string_agg(line, '; ' ORDER BY line), '')
+		FROM kypost_catalog.current_rights() AS line WHERE line LIKE 'elsewhere: %'`).Scan(&elsewhere); err != nil {
+		return err
+	}
+	if elsewhere != "" {
+		return fmt.Errorf("KyPost's roles, or everybody, may use more outside its schemas than PostgreSQL gives: %s; take that away and try again", elsewhere)
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO kypost_catalog.releases (n, definitions, rights)
+		VALUES ($1, $2, ARRAY(SELECT kypost_catalog.current_rights()))
+		ON CONFLICT (n) DO UPDATE SET at = pg_catalog.now(), rights = EXCLUDED.rights`, n, release)
 	return err
 }
 

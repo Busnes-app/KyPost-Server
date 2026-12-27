@@ -22,6 +22,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/outboundscan"
+	"github.com/Busnes-app/kypost-server/backend/internal/processor"
 	"github.com/Busnes-app/kypost-server/backend/internal/sendas"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -579,6 +580,19 @@ func (s *Server) handleCalendarRSVP(w http.ResponseWriter, r *http.Request) {
 	if err != nil || convErr != nil || uid <= 0 {
 		writeITIP(w, http.StatusBadRequest, "bad_request", "invalid messageId; refresh the mailbox")
 		return
+	}
+	// KyCalendar answers from the account address, so an invitation to a masked address, or one whose
+	// receipt doesn't say, is answered by mail.
+	if len(settings.MaskedAddresses) > 0 {
+		bodies, err := mailClient.GetMessageBodies(r.Context(), req.Mailbox, []int{uid})
+		if err != nil {
+			writeITIP(w, http.StatusBadGateway, "mailbox_unavailable", "could not read the invitation")
+			return
+		}
+		if to := bodies[uid].DeliveredTo; len(to) == 0 || processor.MaskedReceipt(settings, to) {
+			writeITIP(w, http.StatusConflict, "kycalendar_off", "KyCalendar does not answer for this address; send the reply by mail")
+			return
+		}
 	}
 	info, content, err := mailClient.GetAttachment(r.Context(), req.Mailbox, uid, req.Index)
 	if errors.Is(err, imapadapter.ErrAttachmentNotFound) {

@@ -79,6 +79,44 @@ describe("InviteCard", () => {
     expect(body.calendarReply.ics).toContain("ATTENDEE;PARTSTAT=DECLINED:mailto:bob@example.net\r\n");
   });
 
+  it("names the address the answer comes from, and sends none when no address fits", async () => {
+    const quiet = "quiet.otter.4821@example.net";
+    client.postJSON.mockResolvedValueOnce({ ok: true, calendarReply: true });
+    const own = { ownAddresses: ["bob@example.net", quiet], masked: [quiet] };
+    const { unmount } = render(<InviteCard {...props} {...own} deliveredTo={[quiet]} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Accept" }));
+    expect(await screen.findByText(new RegExp(`^Your answer goes to .* unsigned email from ${quiet}\\.`))).toBeDefined();
+    expect(client.postJSON).not.toHaveBeenCalled(); // the calendar would answer from another address
+    fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+    await screen.findByText("Your answer was sent to alice@example.com.");
+    expect(client.postJSON.mock.calls[0][1]).toMatchObject({ from: quiet });
+    unmount();
+
+    // Tagged in the invitation: still the masked one.
+    client.postJSON.mockReset();
+    client.getBytes.mockResolvedValueOnce(invite("REQUEST", "ATTENDEE:mailto:quiet.otter.4821+x@example.net\r\n"));
+    const tagged = render(<InviteCard {...props} {...own} deliveredTo={[quiet]} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Accept" }));
+    expect(await screen.findByText(/unsigned email from quiet\.otter\.4821\+x@example\.net\./)).toBeDefined();
+    expect(client.postJSON).not.toHaveBeenCalled();
+    tagged.unmount();
+
+    // Some are masked and none fits: nothing is asked and nothing is sent.
+    const none = render(<InviteCard {...props} {...own} deliveredTo={["gone.fox.1234@example.net"]} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Accept" }));
+    expect(await screen.findByText("No address of yours can answer this invitation.")).toBeDefined();
+    expect(client.postJSON).not.toHaveBeenCalled();
+    none.unmount();
+
+    client.postJSON.mockReset();
+    client.postJSON.mockRejectedValueOnce(refusal(409, "kycalendar_off"));
+    render(<InviteCard {...props} ownAddresses={["me@example.net"]} deliveredTo={["gone.fox.1234@example.net"]} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Accept" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Send answer" }));
+    expect(await screen.findByText("No address of yours can answer this invitation.")).toBeDefined();
+    expect(client.postJSON).toHaveBeenCalledTimes(1);
+  });
+
   it("offers the mail REPLY when KyCalendar has no event for the invitation", async () => {
     client.postJSON.mockRejectedValueOnce(refusal(404, "no_event")).mockResolvedValueOnce({ ok: true, calendarReply: true });
     render(<InviteCard {...props} />);

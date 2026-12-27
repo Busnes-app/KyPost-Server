@@ -9,6 +9,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -64,6 +65,12 @@ func (s *LifecycleStore) RecordNativeRestoreQualification(stateRoot string, crea
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	shared, err := sharedMailboxes(ctx)
+	if err != nil {
+		return err
+	}
 	q := NativeRestoreQualification{Version: 1, Epoch: epoch, CreatedAt: createdAt.UTC(), Mailboxes: map[string]string{}}
 	purged, err := s.purgedMailboxes()
 	if err != nil {
@@ -74,9 +81,11 @@ func (s *LifecycleStore) RecordNativeRestoreQualification(stateRoot string, crea
 		if purged[id] {
 			continue
 		}
-		if q.Mailboxes[id], _, err = mailbox.InspectRestored(filepath.Join(m.Dir, "mailbox/mailbox.db")); err != nil {
+		r, err := inspectPublished(shared, id, m)
+		if err != nil {
 			return err
 		}
+		q.Mailboxes[id] = r.Generation
 	}
 	body, err := json.MarshalIndent(q, "", "  ")
 	if err != nil {
@@ -99,6 +108,28 @@ func NativeRestoreQualifiedAt(stateRoot string) time.Time {
 		return time.Time{}
 	}
 	return q.CreatedAt
+}
+
+// sharedMailboxes is every mailbox on the shared_v2 layout by its ID, read at once, and nil on
+// today's.
+func sharedMailboxes(ctx context.Context) (map[string]mailbox.Restored, error) {
+	if on, err := dbbackend.ServesShared(ctx); err != nil || !on {
+		return nil, err
+	}
+	return mailbox.RestoredMailboxesShared(ctx)
+}
+
+// inspectPublished is mailbox.InspectRestored of a published mailbox, on either layout.
+func inspectPublished(shared map[string]mailbox.Restored, id string, m NativeRestoreMailbox) (r mailbox.Restored, err error) {
+	if shared == nil {
+		r.Generation, r.Pending, err = mailbox.InspectRestored(filepath.Join(m.Dir, "mailbox/mailbox.db"))
+		return r, err
+	}
+	r, ok := shared[id]
+	if !ok {
+		return r, fmt.Errorf("mailbox %s: %w", id, dbbackend.ErrNotFound)
+	}
+	return r, nil
 }
 
 // CheckNativeRestoreQualification is read-only. It returns a
@@ -190,8 +221,19 @@ func (s *LifecycleStore) CheckNativeRestoreQualification(ctx context.Context, st
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
+	shared, err := sharedMailboxes(ctx)
+	if err != nil {
+		reasons, ids = append(reasons, "the mailbox databases cannot be read"), nil
+		causes = append(causes, err)
+	}
 	for _, id := range ids {
-		m, err := inspect(filepath.Join(all[id].Dir, "mailbox/mailbox.db"))
+		var m mailbox.Restored
+		var err error
+		if shared != nil {
+			m, err = inspectPublished(shared, id, all[id])
+		} else {
+			m, err = inspect(filepath.Join(all[id].Dir, "mailbox/mailbox.db"))
+		}
 		recorded, listed := q.Mailboxes[id]
 		switch {
 		case errors.Is(err, errUnvisited):
@@ -216,6 +258,11 @@ func (s *LifecycleStore) CheckNativeRestoreQualification(ctx context.Context, st
 	// Every mailbox database, published or not, must hold no sendable work.
 	// Only the mailbox trees: backup scratch holds unquarantined copies. On Postgres
 	// the mailbox schemas the catalog lists under the trees, never files.
+	for _, id := range slices.Sorted(maps.Keys(shared)) {
+		if n := shared[id].Pending; n != 0 {
+			reasons = append(reasons, fmt.Sprintf("mailbox %s has %d queued or retryable outbound deliveries", id, n))
+		}
+	}
 	if pgErr != nil {
 		reasons = append(reasons, "the mailbox databases cannot be listed")
 	} else if pg {

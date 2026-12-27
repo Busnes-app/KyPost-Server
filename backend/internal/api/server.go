@@ -948,6 +948,8 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/settings/mail", s.withAuth(s.handleMailSettings))
 	mux.HandleFunc("POST /api/suite/kypulse/alert", withPublicRoute(s.handleKyPulseAlert))
 	mux.HandleFunc("GET /api/addresses", s.withAuth(s.handleAddresses))
+	// withMailAuth: a paired phone reads mail to private addresses too. Changing them stays session-only.
+	mux.HandleFunc("GET /api/addresses/keys", s.withMailAuth(s.handleAddressKeys))
 	mux.HandleFunc("PUT /api/addresses/plus", s.withAuth(s.handleAddresses))
 	mux.HandleFunc("POST /api/addresses/masked", s.withAuth(s.handleMaskedCreate))
 	mux.HandleFunc("PUT /api/addresses/masked/{address}", s.withAuth(s.handleMaskedUpdate))

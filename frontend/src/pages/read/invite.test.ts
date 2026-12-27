@@ -137,6 +137,32 @@ describe("rsvpMail", () => {
     expect(rsvpAttendee(event, ["me@example.org", "bob@example.net"])).toBe("bob@example.net");
     expect(rsvpAttendee(event, ["", "me@example.org"])).toBe("me@example.org");
   });
+
+  it("answers from the address the invite was delivered to", () => {
+    const quiet = "quiet.otter.4821@example.net";
+    const own = ["bob@example.net", "sales@example.net", quiet];
+    const other = { ...event, attendees: ["list@example.org"] };
+    expect(rsvpAttendee(other, own, ["Sales@example.net"], [quiet])).toBe("sales@example.net");
+    expect(rsvpAttendee(other, own, [quiet], [quiet])).toBe(quiet);
+    // The attendee list is the sender's to write.
+    expect(rsvpAttendee(event, own, [quiet], [quiet])).toBe(quiet);
+    expect(rsvpAttendee({ ...event, attendees: ["quiet.otter.4821+shop@example.net"] }, own, [quiet], [quiet])).toBe("quiet.otter.4821+shop@example.net");
+    expect(rsvpAttendee(event, own, ["sales@example.net"])).toBe("sales@example.net");
+    expect(rsvpAttendee(event, own, ["sales@example.net", "bob@example.net"])).toBe("bob@example.net");
+    // Delivered to both: the one it names, the masked one when it names both or neither.
+    expect(rsvpAttendee(event, own, ["bob@example.net", quiet], [quiet])).toBe("bob@example.net");
+    expect(rsvpAttendee({ ...event, attendees: ["bob@example.net", quiet] }, own, ["bob@example.net", quiet], [quiet])).toBe(quiet);
+    expect(rsvpAttendee(other, own, ["bob@example.net", quiet], [quiet])).toBe(quiet);
+    // Delivered with a tag: the address itself answers, or the tagged one the invite names.
+    expect(rsvpAttendee(other, own, ["Sales+shop@example.net"], [quiet])).toBe("sales@example.net");
+    expect(rsvpAttendee(event, own, ["quiet.otter.4821+shop@example.net"], [quiet])).toBe(quiet);
+    expect(rsvpAttendee({ ...event, attendees: ["quiet.otter.4821+shop@example.net"] }, own, ["quiet.otter.4821+shop@example.net"], [quiet])).toBe("quiet.otter.4821+shop@example.net");
+    // Nothing fits, or the receipt could not be read: no address stands in.
+    expect(rsvpAttendee(event, own, ["gone.fox.1234@example.net"])).toBe("");
+    expect(rsvpAttendee(event, own, [])).toBe("");
+    expect(rsvpAttendee(other, own, ["gone.fox.1234@example.net"])).toBe("");
+    expect(rsvpAttendee(other, own, undefined, [quiet])).toBe("");
+  });
 });
 
 describe("answer flow", () => {

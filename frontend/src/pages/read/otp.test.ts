@@ -89,6 +89,12 @@ describe("extractOtp", () => {
   it("ignores a number far from any code word", () => {
     expect(extractOtp("Code", `${"x ".repeat(80)}123456`, "plain")).toBe("");
   });
+
+  it.each(["querySelectorAll", "body"])("reads a mail whose elements are named %s", (name) => {
+    for (const named of [`<img name="${name}">`, `<form name="${name}"></form><img name="${name}">`]) {
+      expect(extractOtp("", `${named}<style>code: 999999</style><p>Your code is 110398</p>`, "html")).toBe("110398");
+    }
+  });
 });
 
 describe("isFreshForOtp", () => {

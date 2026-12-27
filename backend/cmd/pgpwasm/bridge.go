@@ -49,6 +49,7 @@ type keyInfo struct {
 	KeyIDs              []string // primary then subkeys, upper-case hex
 	Fingerprints        []string // same order
 	Algorithms          []int    // same order, RFC 9580 / RFC 9980 IDs
+	AddressSecret       bool     // carries the secret address keys are calculated from, and is no key for mail
 }
 
 type signatureCheck struct {
@@ -121,6 +122,9 @@ func importPrivate(data, passphrase []byte) (privateArmor, publicArmor, fingerpr
 		key = unlocked
 	}
 	defer key.ClearPrivateParams()
+	if isAddressSecret(key) {
+		return "", "", "", errAddressSecret
+	}
 	if !locked && bytes.HasPrefix(bytes.TrimSpace(data), []byte("-----BEGIN PGP PRIVATE KEY BLOCK-----")) {
 		// Nothing to unlock: keep the user's bytes rather than re-serializing.
 		privateArmor = string(data)
@@ -153,7 +157,7 @@ func inspect(data []byte) (keyInfo, error) {
 	}
 	e := key.GetEntity()
 	info := keyInfo{Packets: packets, Fingerprint: strings.ToUpper(key.GetFingerprint()), Version: key.GetVersion(), IsPrivate: key.IsPrivate(),
-		Count: ring.CountEntities(), PublicKey: pub}
+		Count: ring.CountEntities(), PublicKey: pub, AddressSecret: isAddressSecret(key)}
 	if encryption, ok := e.EncryptionKey(time.Now(), nil); ok {
 		info.EncryptionAlgorithm = int(encryption.PublicKey.PubKeyAlgo)
 		info.EncryptionKey = fmt.Sprintf("%X", encryption.PublicKey.Fingerprint)
@@ -222,8 +226,12 @@ func loadKeys(list [][]byte, private, oneVersion bool) (*crypto.KeyRing, int, er
 	return ring, version, nil
 }
 
+// requireStrong is what every key that encrypts or signs mail passes first.
 func requireStrong(ring *crypto.KeyRing, signing bool) error {
 	for _, key := range ring.GetKeys() {
+		if isAddressSecret(key) {
+			return errAddressSecret
+		}
 		if err := pgpprofile.RequireStrongRSA(key, signing); err != nil {
 			return err
 		}
