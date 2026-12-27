@@ -17,8 +17,10 @@ vi.mock("../api/client", () => ({
   toErrorMessage: (_e: unknown, fallback: string) => fallback
 }));
 
+const key = vi.hoisted(() => ({ custody: "other" }));
 vi.mock("../lib/pgpSession", () => ({
-  isClientProtected: () => false,
+  isClientProtected: () => key.custody === "client",
+  pgpCustody: () => key.custody,
   needsUnlock: () => false,
   subscribePGPSession: () => () => {}
 }));
@@ -42,6 +44,8 @@ let inbox: Promise<unknown>;
 
 beforeEach(() => {
   vi.clearAllMocks();
+  key.custody = "other";
+  document.querySelector("iframe.print-frame")?.remove();
   inbox = Promise.resolve({ tabs: ["Primary", "News"], byTab: { Primary: [row("m1", "First")], News: [row("m2", "Second")] } });
   getJSON.mockImplementation((url: string) => {
     if (url.startsWith("/api/inbox")) return inbox;
@@ -149,9 +153,12 @@ describe("ReadPage list actions", () => {
     await waitFor(() => expect(document.querySelector("iframe.print-frame")?.getAttribute("srcdoc") ?? "").toContain("body of m1"));
   });
 
-  it("prints nothing while a selected message is encrypted and not open", async () => {
-    document.querySelector("iframe.print-frame")?.remove();
-    inbox = Promise.resolve({ tabs: ["Primary"], byTab: { Primary: [row("m1", "First"), { ...row("m2", "Second"), pgpEncrypted: true }] } });
+  // The rows' own mark can be out of date both ways: the body's answer decides.
+  it.each([true, false])("prints nothing while a selected message is encrypted and not open, marked in the list: %s", async (marked) => {
+    key.custody = "client";
+    const answer = getJSON.getMockImplementation()!;
+    getJSON.mockImplementation((url: string) => url.startsWith("/api/mail/body?messageId=m2") ? Promise.resolve({ body: "", pgpEncrypted: true }) : answer(url));
+    inbox = Promise.resolve({ tabs: ["Primary"], byTab: { Primary: [row("m1", "First"), { ...row("m2", "Second"), pgpEncrypted: marked }] } });
     const user = userEvent.setup();
     renderAt("/");
     await user.click(await screen.findByRole("checkbox", { name: "Select email First" }));
@@ -159,5 +166,17 @@ describe("ReadPage list actions", () => {
     await user.click(within(screen.getByRole("toolbar", { name: "Selected messages" })).getByRole("button", { name: "Print" }));
     expect((await screen.findByRole("alert")).textContent).toContain("1 of 2 messages are encrypted and not open, so nothing was printed.");
     expect(document.querySelector("iframe.print-frame")).toBeNull();
+  });
+
+  it("prints a message the list wrongly marks as encrypted", async () => {
+    key.custody = "client";
+    const answer = getJSON.getMockImplementation()!;
+    getJSON.mockImplementation((url: string) => url.startsWith("/api/mail/body") ? Promise.resolve({ body: "plain after all", bodyMode: "plain", pgpEncrypted: false }) : answer(url));
+    inbox = Promise.resolve({ tabs: ["Primary"], byTab: { Primary: [{ ...row("m1", "First"), pgpEncrypted: true }] } });
+    const user = userEvent.setup();
+    renderAt("/");
+    await user.click(await screen.findByRole("checkbox", { name: "Select email First" }));
+    await user.click(within(screen.getByRole("toolbar", { name: "Selected messages" })).getByRole("button", { name: "Print" }));
+    await waitFor(() => expect(document.querySelector("iframe.print-frame")?.getAttribute("srcdoc") ?? "").toContain("plain after all"));
   });
 });

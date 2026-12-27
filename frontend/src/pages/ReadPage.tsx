@@ -24,7 +24,7 @@ import { getPGPMessagePayload } from "../api/pgp";
 import { listContacts } from "../api/contacts";
 import { privateContacts } from "../lib/contactBook";
 import { listGeneration, listHeaders, listKey, listSenderName, rememberDecrypted, useListHeaders } from "./read/listHeaders";
-import { accountAddress, isClientProtected, needsUnlock, subscribePGPSession, type PGPSessionState } from "../lib/pgpSession";
+import { accountAddress, isClientProtected, needsUnlock, pgpCustody, subscribePGPSession, type PGPSessionState } from "../lib/pgpSession";
 import { PgpUnlockDialog } from "../components/PgpUnlockDialog";
 import { apiURL, downloadFile, getBytes, getJSON, mailboxHeaders, postJSON, selectedMailboxId, toErrorMessage } from "../api/client";
 import { usePagination } from "../hooks/usePagination";
@@ -68,7 +68,7 @@ import {
   READING_PANE_QUERY
 } from "./read/types";
 import type { InboxDeltaResponse } from "./read/inboxDelta";
-import { MORE_KEYS, NO_ACCESS } from "./read/encryption";
+import { encryptionState, MORE_KEYS, NO_ACCESS } from "./read/encryption";
 import { SaveToDrive } from "./read/SaveToDrive";
 import { OfficeActions } from "./read/OfficeActions";
 import { loadDriveStatus, officeViewable, type DriveStatus } from "../api/kydrive";
@@ -606,8 +606,14 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       // may clear swipe state, because a delta can land mid-dismiss and
       // un-hide a row whose action is still in flight.
       const nextByTab = data.delta ? applyInboxDelta(byTabRef.current, data) : data.byTab ?? {};
+      // A number that now names another message: every action sends only the number,
+      // so nothing chosen or opened under it before may stay.
+      const before = new Map(Object.values(byTabRef.current).flat().map((row) => [row.messageId, decryptedKey(row)]));
+      const now = new Map(Object.values(nextByTab).flat().map((row) => [row.messageId, decryptedKey(row)]));
+      setSelected((current) => current && (now.get(current.messageId) ?? decryptedKey(current)) !== decryptedKey(current) ? null : current);
       setByTab(nextByTab);
       const surviving = messageIDsIn(nextByTab);
+      before.forEach((key, id) => { if (now.get(id) !== key) surviving.delete(id); });
       if (!data.delta) {
         setSwipeRows({});
         setSwipeRemovedIds([]);
@@ -1638,8 +1644,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       // Every caller is a bare `void openEmailDetails(item)`, so a rejection
       // here would surface as an unhandled one and nothing else.
       let withBody = item;
-      // First of all the body: only it says for certain that the draft is encrypted.
-      if (item.body === undefined && !item.pgpEncrypted) {
+      // First of all the body: only it says for certain whether the draft is encrypted.
+      if (item.body === undefined) {
         try {
           withBody = { ...item, ...(await fetchMessageBody(item)) };
         } catch (e) {
@@ -1877,20 +1883,25 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   }
 
   // List rows are loaded without bodies (bodies=0): fetch each one first, or
-  // every page prints "No message body available". Encrypted mail has no body
-  // there: it prints from what the reader decrypted.
+  // every page prints "No message body available". The answer also says for
+  // certain what is encrypted; that prints from what the reader decrypted.
   async function printListed(items: InboxEmail[]) {
     try {
       printEmails(await Promise.all(items.map(async (item) =>
-        item.body !== undefined || item.pgpEncrypted ? item : { ...item, ...(await fetchMessageBody(item)) }
+        item.body !== undefined ? item : { ...item, ...(await fetchMessageBody(item)) }
       )));
     } catch (e) {
       setActionError(toErrorMessage(e, "could not load the messages to print"));
     }
   }
 
-  // Encrypted mail nobody opened, or that did not open: only a placeholder could be printed.
-  const notOpen = (item: InboxEmail) => item.pgpEncrypted === true && !item.body && !decryptedView(item)?.bodyFromVerifiedPart;
+  // Encrypted mail nobody opened, or that did not open: only a placeholder could be printed or forwarded.
+  const notOpen = (item: InboxEmail) => item.pgpEncrypted === true
+    && encryptionState(item, decryptedView(item), pgpCustody() !== "other") !== "encrypted";
+  // The open message while its text is still on its way. One that failed can still be answered.
+  const opening = selected !== null && (selected.body === undefined || decryptingId === selected.messageId);
+  const nothingToPassOn = selected !== null && !decryptedView(selected)?.bodyFromVerifiedPart
+    && (opening || bodyStatus !== "" || notOpen(selected));
 
   function printEmails(items: InboxEmail[]) {
     if (items.length === 0) return;
@@ -2373,9 +2384,9 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
             </div>
             <div className="email-reader-actions">
               <div className="email-reader-reply">
-                <button type="button" onClick={() => void replyToSelectedEmail()} disabled={actionLoading}>Reply</button>
-                <button type="button" onClick={() => void replyAllToSelectedEmail()} disabled={actionLoading}>Reply All</button>
-                <button type="button" onClick={() => void forwardSelectedEmail()} disabled={actionLoading}>Forward</button>
+                <button type="button" onClick={() => void replyToSelectedEmail()} disabled={actionLoading || opening}>Reply</button>
+                <button type="button" onClick={() => void replyAllToSelectedEmail()} disabled={actionLoading || opening}>Reply All</button>
+                <button type="button" onClick={() => void forwardSelectedEmail()} disabled={actionLoading || nothingToPassOn}>Forward</button>
                 {calendarOrigin && mayMeet(selected) ? <button type="button" onClick={replyWithMeeting}>Reply with meeting</button> : null}
               </div>
               {ownBox ? <button type="button" className="btn-danger email-reader-delete" onClick={() => applyInboxAction("delete", [selected.messageId], { closeModal: true })} disabled={actionLoading}>
@@ -2392,7 +2403,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                     : { id: "flag", label: "Flag…", icon: <FlagIcon />, onClick: () => setFlagTarget([selected.messageId]) },
                   { id: "read", label: selected.status === "read" ? "Mark as unread" : "Mark as Read", icon: <CheckIcon />, onClick: () => applyInboxAction(selected.status === "read" ? "unread" : "read", [selected.messageId]) }] : []),
                   ...((canCreateReport || (inJunk && canWithdrawOwnIntent)) && bodyStatus !== "loading" && decryptingId !== selected.messageId ? [{ id: "spam", label: inJunk ? "Not Spam" : "Mark as Spam", icon: <WarningIcon />, onClick: () => setSpamTarget(selected) }] : []),
-                  { id: "print", label: "Print", icon: <PrintIcon />, onClick: () => printEmails([selected]), off: notOpen(selected) },
+                  { id: "print", label: "Print", icon: <PrintIcon />, onClick: () => printEmails([selected]), off: nothingToPassOn },
                   {
                     // Keyed by id, not label: this label flips, and a new key would remount the focused button.
                     id: "remote-content",
