@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
@@ -176,7 +177,7 @@ func TestHostedMXCustomDomains(t *testing.T) {
 	plainOff, splitOff := render(""), render("[::]:2526")
 
 	var calls atomic.Int32
-	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	idp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
 		_ = json.NewEncoder(w).Encode(map[string]any{"domains": []any{
 			domainBinding(1, "acme.example", tenancy.DomainPending, time.Time{}),
@@ -188,8 +189,17 @@ func TestHostedMXCustomDomains(t *testing.T) {
 		}})
 	}))
 	t.Cleanup(idp.Close)
+	// A build that opens multi mode reads settings only with an issuer of its own.
+	toIDP := idp.Client().Transport.(*http.Transport).Clone()
+	toIDP.TLSClientConfig.ServerName = "example.com"
+	toIDP.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, network, idp.Listener.Addr().String())
+	}
+	transport := http.DefaultTransport
+	http.DefaultTransport = toIDP
+	t.Cleanup(func() { http.DefaultTransport = transport })
 	configDir := t.TempDir()
-	if err := sso.NewStore(configDir).Save(sso.SSOSettings{Enabled: true, IssuerURL: idp.URL, ClientID: "kypost", ClientSecret: "suite-secret"}); err != nil {
+	if err := sso.NewStore(configDir).Save(sso.SSOSettings{Enabled: true, IssuerURL: "https://id.e2e.test", ClientID: "kypost", ClientSecret: "suite-secret"}); err != nil {
 		t.Fatal(err)
 	}
 	if c, err := openCustomDomains(configDir, f.db); err != nil || c != nil {
