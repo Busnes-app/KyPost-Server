@@ -94,9 +94,10 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    its move to another cell drops its domains here. `TestApplyMailDomains`,
    `TestListMailDomainsRefusesTheWholeAnswer`, `TestDeletedOrgLosesItsDomains`,
    `TestOrgDeletedDuringADomainPoll` and `TestPurgeMailDomains` test this. At `RCPT TO`
-   (`backend/internal/app/receiving_custom_domains.go`) a copy over 10 minutes old answers for no
-   customer domain, and strangers asking for unknown domains cause at most one feed read in 10
-   seconds per replica (`TestHostedBindCustomDomainStates`,
+   (`backend/internal/app/receiving_custom_domains.go`) a copy over 10 minutes old, or stamped by a
+   clock that runs ahead, answers for no customer domain, a final refusal needs a copy from the last
+   10 seconds, and strangers asking for domains cause at most one feed read in 10 seconds per
+   replica (`TestHostedBindCustomDomainStates`,
    `TestHostedBindUnknownCustomDomainRefreshes`, `TestHostedMaddyCustomDomains`).
 3d. **KyPost → customers' DKIM keys and DNS.** A private key is made only for a verified domain of a
    served organization, stored encrypted under `domain-dkim.key` and bound to its owner, slot,
