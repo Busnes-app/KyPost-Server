@@ -17,6 +17,7 @@ const token = "b".repeat(64);
 const mailboxes = { mailboxes: [
   { id: "user-1", kind: "primary", addresses: [{ address: "me@example.test", kind: "primary" }] },
   { id: "mbx-1", kind: "extra", addresses: [{ address: "sales@example.test", kind: "primary" }] },
+  { id: "mbx-2", kind: "shared", addresses: [{ address: "team@example.test", kind: "primary" }] },
 ] };
 const idle = { state: "idle", imported: 0, duplicates: 0, skipped: 0, bytes: 0, maxBytes: 32 << 20, maxMessageBytes: 5 << 20 };
 const running = { ...idle, state: "running", folder: "Old mail", imported: 1 };
@@ -259,4 +260,10 @@ it("says an import stopped with the replica running it, not that it is still run
   const alert = await screen.findByText(/^Import interrupted \(.*\)\. The server running this import stopped\. Import again/);
   expect(alert.getAttribute("role")).toBe("alert");
   expect(screen.queryByRole("button", { name: "Cancel import" })).toBeNull();
+});
+
+it("offers only the mailboxes that are the user's own", async () => {
+  view();
+  const choices = await screen.findByLabelText<HTMLSelectElement>("Mailbox");
+  expect(Array.from(choices.options).map((o) => o.textContent)).toEqual(["me@example.test", "sales@example.test"]);
 });

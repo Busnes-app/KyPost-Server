@@ -609,6 +609,9 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
   const composeFromMasked = isMasked(composeFrom);
   const signing = composeSign && !composeFromMasked;
 
+  /** A member of a shared mailbox reads it but writes from their own. */
+  const writableMailbox = (id: string) => (mailboxOf(id)?.kind === "shared" ? "" : id);
+
   // The default signature usually names its author: a masked address, or a From
   // still to be chosen, gets only one set for that address.
   const withoutDefaultSignature = composeFromMasked || (composeFromRequired && !composeFrom);
@@ -617,7 +620,8 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
   }, [composeFrom, withoutDefaultSignature]);
 
   /** Pins compose to the selected mailbox, sending from its primary address. */
-  function pinComposeMailbox(id = selectedMailboxId()) {
+  function pinComposeMailbox(selected = selectedMailboxId()) {
+    const id = writableMailbox(selected);
     setComposeMailbox(id);
     setWantedAlias("");
     setComposeFrom(mailboxOf(id)?.addresses[0] ?? "");
@@ -646,9 +650,12 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
    * mailbox cannot send from (a masked address since paused or deleted) is
    * chosen again, never replaced by the primary. So is one an account without
    * mailboxes has no verified send-as alias for: the default is another address.
+   * A member answering mail in a shared mailbox gets their own primary: its
+   * address is not theirs to send from.
    */
-  function keepFrom(id: string, wanted: string) {
+  function keepFrom(selected: string, wanted: string) {
     awaitedFrom.current = null;
+    const id = writableMailbox(selected);
     const from = wanted.trim().toLowerCase();
     const isAccount = !mailboxesKnown && !id && from !== "" && from === accountAddress().toLowerCase();
     if (isAccount || accountOnly) {
@@ -660,16 +667,19 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
     const addresses = mailboxOf(id)?.addresses ?? [];
     const usable = from !== "" && (addresses.includes(from) || addresses.includes(plusBase(from)));
     if (!usable && !mailboxesKnown) awaitedFrom.current = from;
-    setComposeFrom(usable ? from : "");
-    setComposeFromRequired(!usable);
+    const member = id !== selected && from !== "";
+    setComposeFrom(usable ? from : member ? addresses[0] ?? "" : "");
+    setComposeFromRequired(!usable && !member);
     if (usable && draftUnchecked.current && isMasked(from)) setComposeCheckText(true);
   }
 
   // Compose opened before the list arrived has no From yet. Only the list's arrival fills it.
   const fillMissingFrom = useEffectEvent(() => {
-    if (!composeOpen || composeFrom) return;
+    const id = writableMailbox(composeMailbox);
+    if (!composeOpen || (composeFrom && id === composeMailbox)) return;
+    setComposeMailbox(id);
     if (awaitedFrom.current !== null) keepFrom(composeMailbox, awaitedFrom.current);
-    else if (!composeFromRequired) setComposeFrom(mailboxOf(composeMailbox)?.addresses[0] ?? "");
+    else if (!composeFromRequired || composeFrom) setComposeFrom(mailboxOf(id)?.addresses[0] ?? "");
   });
   useEffect(() => {
     fillMissingFrom();

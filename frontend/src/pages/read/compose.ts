@@ -6,7 +6,7 @@
 // does not fire its tracking pixels the moment they press Reply.
 
 import { processEmailHtml } from "../../lib/emailHtml";
-import { displayBody } from "./body";
+import { displayBody, displaySubject } from "./body";
 import { firstAddressFromText, listAddressesFromText, plusBase } from "../../lib/addressText";
 import type { DecryptedView, InboxEmail } from "./types";
 import { formatTimestamp } from "./format";
@@ -40,7 +40,7 @@ export function escapeHtml(value: string): string {
 export function buildReplyBody(email: InboxEmail, decrypted?: DecryptedView, hide?: string[]): string {
   const time = formatTimestamp(email.atUtc);
   const sender = quotedSender(email, hide);
-  const subject = email.subject || "(no subject)";
+  const subject = displaySubject(email, decrypted) || "(no subject)";
   const quoted = displayBody(email, decrypted);
   const body = quoted.body;
   const isHtml = quoted.mode === "html" && Boolean(body);
@@ -76,7 +76,7 @@ export function buildForwardBody(email: InboxEmail, decrypted?: DecryptedView, h
   const time = formatTimestamp(email.atUtc);
   const sentTo = hide ? bareAddresses(listAddressesFromText(email.sentTo ?? ""), hide) : email.sentTo || "-";
   const sender = quotedSender(email, hide);
-  const subject = email.subject || "(no subject)";
+  const subject = displaySubject(email, decrypted) || "(no subject)";
   const quoted = displayBody(email, decrypted);
   const body = quoted.body;
   const isHtml = quoted.mode === "html" && Boolean(body);

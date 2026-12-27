@@ -356,6 +356,23 @@ func (s *Store) Snapshot(mailboxKey string, limit int) ([]Entry, bool, error) {
 	return out, true, nil
 }
 
+// ByUID returns the entries of mailboxKey's base window, for lists that are built outside it.
+// Read-only.
+func (s *Store) ByUID(mailboxKey string) (map[int]Entry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.refreshFromDiskLocked(); err != nil {
+		return nil, err
+	}
+	out := map[int]Entry{}
+	if win := s.mailboxes[windowMailbox(mailboxKey)]; win != nil {
+		for _, e := range win.Entries {
+			out[e.UID] = e
+		}
+	}
+	return out, nil
+}
+
 // Sync reconciles mailboxKey's cached window against a freshly fetched live
 // overview snapshot (the current top-`limit` from IMAP, source of truth),
 // replacing the stored window, and returns the delta relevant to a caller whose
