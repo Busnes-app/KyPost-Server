@@ -19,14 +19,18 @@ export type OpenMessage = (armored: string, sender: string, recipients: string[]
  * signature, and one the message brought itself never stays: anybody can write it.
  */
 const NOTE_HEADER = "X-KyPost-Signature";
-export const NOTES: Record<Exclude<SignatureState, "valid"> | "beside" | "clear" | "closed", string> = {
+export const NOTES: Record<Exclude<SignatureState, "valid"> | "part" | "beside" | "clear" | "closed", string> = {
   wrong: "wrong; the message or its signature was changed after signing",
   unknown: "not checked; no confirmed key of the sender was available",
   none: "missing; the encryption was not signed, so it does not prove the sender",
   beside: "not checked; the signature is still in this message, and a mail app can check it",
   clear: "missing; no signature over the whole message was found, so it does not prove the sender",
+  part: "missing for a part of it; only the text above the line that says so was signed",
   closed: "not checked; this message could not be opened",
 };
+
+/** Between what was encrypted and text that stood after it, which anybody on the way can add. */
+export const OUTSIDE = "[The text below this line was not encrypted, and no signature covers it.]";
 
 /** Fields a mail server adds, which people trust. Where the outside has one, it stays and the inside's of that name goes. */
 const TRACE = /^(authentication-results|arc-.*|received|received-spf|dkim-signature|return-path|x-kypost-.*)$/;
@@ -138,8 +142,14 @@ async function openLayer(text: string, open: OpenMessage | null, digest: string)
     if (!armored || plain.slice(0, armored.at).trim()) return null;
     const { inner, signature } = await mustOpen(armored.block);
     const note = noteFor(signature, inner);
-    if (startsEntity(inner)) return { text: withContent(text, headers, inner), note };
-    return { text: replaceContent(text, `Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n${inner}${plain.slice(armored.at + armored.block.length)}`), note };
+    let after = plain.slice(armored.at + armored.block.length);
+    if (startsEntity(inner)) {
+      // The content has no place for that text, so nothing is left out: the message stays as stored.
+      if (after.trim()) throw new KeptError("other");
+      return { text: withContent(text, headers, inner), note };
+    }
+    if (after.trim()) after = `\r\n\r\n${OUTSIDE}\r\n${after}`;
+    return { text: replaceContent(text, `Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n${inner}${after}`), note: note ?? (after.trim() ? NOTES.part : undefined) };
   }
   // Not opened: a part in a larger message. ponytail: open these too when somebody has such mail.
   if (kind.startsWith("multipart/") && /(^|\n)-----BEGIN PGP MESSAGE-----\r?\n/.test(body)) throw new KeptError("other");

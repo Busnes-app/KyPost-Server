@@ -152,10 +152,9 @@ describe("while the page is open", () => {
     expect(replace).not.toHaveBeenCalled();
   });
 
-  it("forgets its keys and says that access has ended when another tab signs out", async () => {
+  it("says that access has ended when another tab signs out", async () => {
     await focus();
     window.dispatchEvent(new StorageEvent("storage", { key: "kypost-mail-export:signed-out", newValue: "1" }));
     expect(await screen.findByText(/this page can't read anything more/)).toBeTruthy();
-    expect(dropExportKey).toHaveBeenCalled();
   });
 });

@@ -857,11 +857,14 @@ The page's default. The browser takes the stored messages, opens them with every
 key of the person's keyring, old ones included, then with the keys of their private
 addresses, and writes the files. The server
 sees no key and no plain text, and stores nothing. In an export-only session the page
-forgets every key it holds in memory at the end of each run, however it ends; in any
-session it does so when another tab signs out. The keys of private addresses are
-calculated in the page from the list of `GET /api/addresses/keys`, which an export-only
-session may read too. While that list can't be loaded, a message that may need it isn't
-counted as closed: the page asks again, then stops where a later run can go on.
+forgets every key it holds in memory at the end of each run, however it ends, and after
+a start that failed. In any session it does so when the server refuses a part or the
+list below with 401 or 403, when a start finds the session gone or the organisation not
+active, and when another tab signs out, whichever page of the app is open. The keys of
+private addresses are calculated in the page from the list of `GET /api/addresses/keys`,
+which an export-only session may read too. While that list can't be loaded, a message
+that may need it isn't counted as closed: the page asks again, then stops where a later
+run can go on. A list refused with 401 or 403 ends the run as a refused part does.
 
 - `POST /api/export` with `format: "messages"` answers `{url, expiresInSeconds,
   messages}`. One confirmation covers one run: a part doesn't spend the grant,
@@ -904,7 +907,9 @@ counted as closed: the page asks again, then stops where a later run can go on.
   encrypted a message that the server then encrypted again, the sender's
   signature counts. A field of that name the message brought itself is taken out,
   because any sender can write one. So no line means a valid signature, and a line with
-  a good result is never written.
+  a good result is never written. Text that stood after an encrypted block in the body was
+  neither encrypted nor signed: it comes under a line that says so, and a signature that
+  is valid for the block is then noted as `missing for a part of it`.
 - A message that can't be opened stays in the file as stored, under that line. The page counts
   them by reason and `messages-still-encrypted.txt` in each zip lists them. At
   the end it shows how many messages the mailbox holds, how many were written and
@@ -912,7 +917,8 @@ counted as closed: the page asks again, then stops where a later run can go on.
 - Files are `mail-<date>-<n>.zip`, stored without compression, with one mboxrd per
   folder: about 250 MB each, 64 MB on a phone. A folder's file has its name; when that
   had to be changed to be a safe file name, or another folder's would be the same,
-  `~` and a number made from the whole folder name follow. One file at a time is put
+  `~` and a number made from the whole folder name follow, and a count should two such
+  names still be the same. One file at a time is put
   together in memory and handed to the browser's downloads; the page writes no
   mail to site storage.
 - A run that stops early saves what it read, whole messages only, and the file's
@@ -929,7 +935,9 @@ counted as closed: the page asks again, then stops where a later run can go on.
   called complete only once the person has said that every file is there.
 - A copy of one folder can miss a message that was moved into it, or have one that was
   moved out, while it was read. The page always says so and points to a copy of all
-  folders, which moves don't touch.
+  folders, which moves don't touch. Any copy can miss a message that was deleted while it
+  was read. New mail can make up for it in the numbers, so the page says that too, even
+  when they are the same.
 - Site storage holds how far each file not confirmed yet came (its name, message ID and
   counts), for each person and mailbox, until the person has confirmed the files, a
   sign-out or "Forget it". A

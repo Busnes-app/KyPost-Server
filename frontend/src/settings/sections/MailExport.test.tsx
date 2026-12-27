@@ -193,6 +193,7 @@ it("makes a readable copy by default, with the keys of this browser, and shows h
   end({ why: "done", inMailbox: 6 });
   // Nobody told this page whether the file arrived.
   expect(await screen.findByText(/^The whole mailbox or folder was read\. Check below that every file arrived/)).toBeTruthy();
+  expect(screen.getAllByText(/deleted while the copy was made/)).toHaveLength(1);
   expect(screen.queryByText("Your copy is complete.")).toBeNull();
   expect(screen.getByText("5 messages, 1 file sent to your browser's downloads.")).toBeTruthy();
   for (const line of ["In the mailbox now: 6", "Written to the files: 5", "Not opened: 1"]) expect(screen.getByText(line)).toBeTruthy();
@@ -311,11 +312,15 @@ it("says that the account's present key is another one, and drops the key once a
   expect(await screen.findByText(/present key doesn't open your mail.*unlocking again won't help/)).toBeTruthy();
   expect(screen.queryByRole("button", { name: /^Unlock with/ })).toBeNull();
   // The parts are read past the API client, so the page has to hear it from here.
-  runReadableExport.mockImplementation(async ({ get }: { get: (path: string) => Promise<Response> }) => { await get(`/api/export/${token}/1`); return { why: "ended" }; });
+  runReadableExport.mockImplementation(async (o: RunOptions) => {
+    const { status } = await o.get(`/api/export/${token}/1`, o.signal);
+    if (status !== 410) o.refused(status as 401 | 403);
+    return { why: "ended" };
+  });
   const asked = vi.fn(), release = holdReload(asked), real = fetch;
   dropExportKey.mockClear();
-  // However a run ends, the keys go with it. On 403 at once.
-  for (const [status, ended, dropped] of [[410, 0, 1], [401, 1, 2], [403, 1, 4]] as const) {
+  // However a run ends, the keys go with it. On 401 and 403 at once.
+  for (const [status, ended, dropped] of [[410, 0, 1], [401, 1, 3], [403, 1, 5]] as const) {
     vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => url.endsWith("/1") ? new Response("", { status }) : real(url, init)));
     await press("Export mail");
     await waitFor(() => expect(asked).toHaveBeenCalledTimes(ended));
@@ -324,6 +329,68 @@ it("says that the account's present key is another one, and drops the key once a
   }
   vi.stubGlobal("location", { ...window.location, reload: vi.fn() });
   release();
+});
+
+it("locks the mail key of an ordinary session when its access has ended, and not for less", async () => {
+  exportAnswer = readable;
+  loadPGPSession.mockResolvedValue({ bootstrap: { hasIdentity: false } });
+  const reload = vi.fn(), release = holdReload(reload);
+  view(sso);
+  let locks = 0;
+  const locked = async (more: number) => {
+    await waitFor(() => expect(button("Export mail").disabled).toBe(false));
+    expect([lockPGPSession.mock.calls.length, dropExportKey.mock.calls.length]).toEqual([locks += more, locks]);
+  };
+  runReadableExport.mockResolvedValue({ why: "ended" });
+  await press("Export mail");
+  await screen.findByText(/Your sign-in or its confirmation ran out/);
+  await locked(0);
+  for (const status of [401, 403] as const) {
+    runReadableExport.mockImplementationOnce(async (o: RunOptions) => { o.refused(status); return { why: "ended" }; });
+    await press("Export mail");
+    await waitFor(() => expect(lockPGPSession).toHaveBeenCalledTimes(locks + 1));
+    await locked(1);
+  }
+  // The same before a copy begins. A wrong password and an outage end nothing.
+  for (const [status, body, more] of [[403, { error: "invalid credentials" }, 0], [503, { error: "down" }, 0], [403, { error: "off", code: "org_not_active" }, 1], [401, { error: "x" }, 1]] as const) {
+    for (const format of [/Readable copy/, /one mbox file/]) {
+      const asked = posts().length;
+      exportAnswer = () => json(body, status);
+      fireEvent.click(screen.getByLabelText(format));
+      await press("Export mail");
+      await waitFor(() => expect(posts()).toHaveLength(asked + 1));
+      await screen.findByRole("alert");
+      await locked(more);
+    }
+  }
+  vi.stubGlobal("location", { ...window.location, reload: vi.fn() });
+  release();
+});
+
+it("forgets an export-only page's key when a copy can't begin, and still says why another key didn't fit", async () => {
+  const only = { ...sso, exportOnly: true, keyring: { issuer: "https://id.example.test", orgId: "o", userId: "s", clientId: "c" } };
+  let key = true;
+  hasPresentExportKey.mockImplementation(() => key);
+  dropExportKey.mockImplementation(() => { key = false; });
+  view(only);
+  for (const answer of [() => json({ error: "down" }, 503), () => { throw new TypeError("offline"); }, () => json({ url: "x", messages: 1 })]) {
+    key = true;
+    exportAnswer = answer;
+    await press("Export mail");
+    await screen.findByRole("alert");
+    await waitFor(() => expect(key).toBe(false));
+    await waitFor(() => expect(button("Export mail").disabled).toBe(false));
+  }
+  key = true;
+  exportAnswer = readable;
+  openExportRing.mockResolvedValue(null);
+  for (let press1 = 0; press1 < 2; press1++) {
+    await press("Export mail");
+    expect(await screen.findByText(/unlocking again won't help/)).toBeTruthy();
+    expect(key).toBe(false);
+    await waitFor(() => expect(button("Export mail").disabled).toBe(false));
+  }
+  expect(screen.queryByRole("button", { name: /^Unlock with/ })).toBeNull();
 });
 
 it("goes on after the last saved file, in the mailbox and folder of the earlier copy", async () => {
@@ -376,7 +443,7 @@ it("makes a file that never arrived again, and all after it, also of a copy read
   expect(loadProgress("user-1", "user-1")).toEqual(from);
 });
 
-it("says that the copy of one folder can miss what was moved meanwhile, even when the numbers fit", async () => {
+it("says what a copy can miss even when the numbers fit: what was deleted, and in one folder what was moved", async () => {
   exportAnswer = readable;
   loadPGPSession.mockResolvedValue({ bootstrap: { hasIdentity: false } });
   runReadableExport.mockResolvedValue({ why: "done", inMailbox: 0 });
@@ -384,10 +451,20 @@ it("says that the copy of one folder can miss what was moved meanwhile, even whe
   await press("Export mail");
   await screen.findByText("Your copy is complete.");
   expect(screen.queryByText(/moved into or out of this folder/)).toBeNull();
+  expect(screen.getByText(/deleted while the copy was made can be missing.*even if the numbers are the same/)).toBeTruthy();
   await waitFor(() => expect(button("Export mail").disabled).toBe(false));
   fireEvent.change(screen.getByLabelText("Folder"), { target: { value: "Work" } });
   await press("Export mail");
-  expect(await screen.findByText(/moved into or out of this folder.*even if the numbers are the same.*export all folders/)).toBeTruthy();
+  expect(await screen.findByText(/moved into or out of this folder.*even if the numbers are the same.*A copy of all folders avoids that.*deleted while the copy was made/)).toBeTruthy();
+  // Also when the page was opened again before the person looked, and only once.
+  for (const only of ["", "Work"]) {
+    cleanup();
+    storeProgress("user-1", "user-1", { mailbox: "user-1", only, after: 7, files: 1, messages: 5, kept: {}, unconfirmed: files("a.zip"), done: { inMailbox: 5 } });
+    view(sso);
+    expect(await screen.findAllByText(/deleted while the copy was made/)).toHaveLength(1);
+    expect(screen.queryAllByText(/moved into or out of this folder/)).toHaveLength(only ? 1 : 0);
+  }
+  storeProgress("user-1", "user-1", null);
 });
 
 it("offers no Continue once the right to export ended, and keeps how far the copy came", async () => {
@@ -402,7 +479,7 @@ it("offers no Continue once the right to export ended, and keeps how far the cop
   expect(loadProgress("user-1", "user-1")).toEqual(so);
 });
 
-it("stops without saving and forgets the keys when another tab signs out", async () => {
+it("stops without saving when another tab signs out", async () => {
   exportAnswer = readable;
   loadPGPSession.mockResolvedValue({ bootstrap: { hasIdentity: false } });
   openRun();
@@ -415,13 +492,9 @@ it("stops without saving and forgets the keys when another tab signs out", async
   heard.mockRestore();
   window.dispatchEvent(new StorageEvent("storage", { key: "kypost-theme", newValue: "x" }));
   expect(asked().signal.aborted).toBe(false);
-  dropExportKey.mockClear();
-  expect(lockPGPSession).not.toHaveBeenCalled();
   window.dispatchEvent(new StorageEvent("storage", { key, newValue })); // as the browser tells the other tabs
   expect(asked().signal.aborted).toBe(true);
   expect(asked().signal.reason).not.toBe(STOP_AND_SAVE);
-  expect(dropExportKey).toHaveBeenCalledTimes(1);
-  expect(lockPGPSession).toHaveBeenCalledTimes(1);
 });
 
 it("offers only mailboxes of one's own", async () => {

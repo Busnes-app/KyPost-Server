@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
-import { HttpError } from "../api/client";
+import { HttpError, SessionExpiredError } from "../api/client";
 import type { EngineKey } from "./pgpEngine";
 import { pgpEngine, NoMessageKeyError } from "./pgpEngine";
 import { addAddressSecret, addPQCertificate, parseKeyring } from "./pgpKeyring";
@@ -394,30 +394,41 @@ it("counts no message of a readable copy while the list can't be loaded, and ask
   const raw = stored(await mail(a.keys[4]));
   const line = (value: unknown) => new TextEncoder().encode(`${JSON.stringify(value)}\n`);
   const from: Progress = { mailbox: "m", only: "", after: 0, files: 0, messages: 0, kept: {}, unconfirmed: [] };
-  const run = async (answer: (part: number) => Response | undefined) => {
+  const message = (id: number, bytes: Uint8Array<ArrayBuffer>) => [line({ id, folder: "INBOX", sender: "", at: "2026-09-01T10:00:00Z", size: bytes.length, digest: "" }), bytes];
+  const run = async (answer: (part: number) => Response | undefined, first?: Uint8Array<ArrayBuffer>) => {
     vi.useFakeTimers();
     let part = 0;
-    const saved: Progress[] = [];
+    const saved: Progress[] = [], files: string[] = [], told: number[] = [];
     const result = runReadableExport({
       url: "/api/export/t", from, open: opener(await openRing(), noSigners), fileBytes: 1 << 20, signal: new AbortController().signal,
-      get: async () => answer(++part) ?? new Response(new Blob([line({ left: { INBOX: 1 } }), line({ id: 1, folder: "INBOX", sender: "", at: "2026-09-01T10:00:00Z", size: raw.length, digest: "" }), raw, line({ end: true, more: false, messages: 1 })])),
-      save: () => {}, saved: (p) => saved.push(p), progress: () => {}, kept: () => {},
+      get: async () => answer(++part) ?? new Response(new Blob([line({ left: { INBOX: 1 } }), ...first ? message(1, first) : [], ...message(first ? 2 : 1, raw), line({ end: true, more: false, messages: 1 })])),
+      save: (_, name) => files.push(name.slice(16)), saved: (p) => saved.push(p), progress: () => {}, kept: () => {}, refused: (s) => told.push(s),
     });
     let over = false;
     void result.finally(() => { over = true; });
     while (!over) await vi.advanceTimersByTimeAsync(1000);
-    return { result: await result, part, saved };
+    return { result: await result, part, saved, files, told };
   };
   const offline = await run(() => undefined);
   expect(offline.result).toEqual({ why: "failed", message: expect.stringMatching(/list of your private addresses could not be loaded/) });
   expect(offline.saved).toEqual([]);
   // Access ended meanwhile: the part says so.
   expect((await run((part) => part > 1 ? new Response(null, { status: 401 }) : undefined)).result).toEqual({ why: "ended" });
-  // And when the list itself is refused, no further list is asked for.
-  api.error = new HttpError("forbidden", 403, null);
-  api.calls = 0;
-  const refused = await run((part) => part > 1 ? new Response(null, { status: 403 }) : undefined);
-  expect([refused.result, refused.part, refused.saved, api.calls]).toEqual([{ why: "closed" }, 2, [], 1]);
+  // When the list itself is refused, that is the answer: neither it nor another part is asked for again.
+  const read = new TextEncoder().encode("Subject: 1\r\n\r\nread\r\n");
+  for (const [error, want] of [
+    [new HttpError("forbidden", 403, null), [{ why: "closed" }, ["001-incomplete.zip"], [403]]],
+    [new SessionExpiredError(), [{ why: "ended" }, ["001-to-be-continued.zip"], [401]]],
+    // Another account's sign-in: nothing of this one's is saved.
+    [new HttpError("moved", 409, { sessionChanged: true }), [{ why: "failed", message: "moved" }, [], []]],
+  ] as const) {
+    api.error = error;
+    api.calls = 0;
+    const refused = await run(() => undefined, read);
+    expect([refused.result, refused.files, refused.told]).toEqual(want);
+    expect([refused.part, api.calls, refused.saved.map((p) => p.after)]).toEqual([1, 1, want[1].length ? [1] : []]);
+  }
+  api.error = new HttpError("down", 503, null);
   const back = await run((part) => { if (part > 1) api.error = null; return undefined; });
   expect([back.result, back.part, back.saved[0]!.kept]).toEqual([{ why: "done", inMailbox: 1 }, 2, {}]);
 }, 60_000);

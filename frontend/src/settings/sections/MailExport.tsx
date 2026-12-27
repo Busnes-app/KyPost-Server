@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 import { useAuth } from "../../auth";
 import { credentialFields, deriveCredential } from "../../api/auth";
-import { apiURL, deleteJSON, getJSON, getStream, HttpError, postJSON, toErrorMessage } from "../../api/client";
+import { apiURL, deleteJSON, getJSON, getStream, HttpError, postJSON, SessionExpiredError, toErrorMessage } from "../../api/client";
 import { withSSOStepUp } from "../../api/stepup";
 import { ACCOUNT_NAME, APP_NAME } from "../../brand";
 import { PgpUnlockDialog } from "../../components/PgpUnlockDialog";
@@ -63,17 +63,15 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
   const [unlock, setUnlock] = useState<(() => void) | null>(null);
   const running = useRef<AbortController | null>(null);
   const letReload = useRef<(() => void) | null>(null);
+  // Set until the page is loaded again, which an unlock does: the key that didn't fit is gone by the next try.
+  const otherKey = useRef(false);
   const lastFile = useRef<{ file: Blob; name: string } | null>(null);
   const active = run !== null && run.end === undefined;
 
   // Leaving the page ends the run, and nothing readable is saved after a sign-out.
   useEffect(() => () => { running.current?.abort(); letReload.current?.(); }, []);
-  // The sign-out took the keys of the tab it was in; the ones in this page's memory go here.
-  useEffect(() => onSignOutElsewhere(() => {
-    running.current?.abort();
-    dropExportKey();
-    lockPGPSession();
-  }), []);
+  // App forgets the keys then.
+  useEffect(() => onSignOutElsewhere(() => running.current?.abort()), []);
   useEffect(() => {
     if (!active) return;
     const ask = (e: BeforeUnloadEvent) => e.preventDefault();
@@ -144,23 +142,32 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
       if (!exportURL.test(answer.url) || !Number.isSafeInteger(answer.messages)) throw new Error("The server answered with an unexpected download link.");
       if (auth.exportOnly && answer.wrappedKey) {
         ring = auth.keyring ? await openExportRing(auth.keyring, answer.wrappedKey) : null;
-        if (!ring) return setLocked(hasPresentExportKey() ? "other-key" : "no-key");
+        if (!ring) {
+          otherKey.current ||= hasPresentExportKey();
+          return setLocked(otherKey.current ? "other-key" : "no-key");
+        }
       }
       await read(answer.url, answer.messages, at, ring);
     } catch (e: unknown) {
-      if (auth.exportOnly && e instanceof HttpError && (e.body as { code?: unknown } | null)?.code === "org_not_active") dropExportKey();
+      forgetIfOver(e);
       setError(toErrorMessage(e, "Export failed."));
     } finally {
+      // An export-only page needs its keys for one copy alone, also for one that never began, and
+      // nobody signs out of a page left open.
+      if (auth.exportOnly) dropExportKey();
       setBusy(false);
     }
   }
 
-  /** The export's answers go past the API client's 401, so an export-only page hears here that access ended. */
-  async function getPart(path: string, signal?: AbortSignal) {
-    const answer = await getStream(path, signal);
-    if (auth.exportOnly && answer.status === 401) reloadPage();
-    if (auth.exportOnly && answer.status === 403) dropExportKey();
-    return answer;
+  /** Access ended, so nothing here may open mail any more. */
+  function dropKeys() {
+    dropExportKey();
+    lockPGPSession();
+  }
+
+  /** After a start that failed. A 403 alone can be a wrong password, which ends nothing. */
+  function forgetIfOver(e: unknown) {
+    if (e instanceof SessionExpiredError || e instanceof HttpError && (e.body as { code?: unknown } | null)?.code === "org_not_active") dropKeys();
   }
 
   async function read(url: string, total: number, from: Progress, ring: ParsedKeyring | null) {
@@ -182,7 +189,7 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
     if (from.after) storeProgress(userId, from.mailbox, from);
     try {
       const result = await runReadableExport({
-        url, from, open: ring && opener(ring, exportSigners(ring.keys.map(k => k.armored), mine, auth.exportOnly === true)), fileBytes: FILE_BYTES(), get: getPart, save: saveFile, signal: control.signal,
+        url, from, open: ring && opener(ring, exportSigners(ring.keys.map(k => k.armored), mine, auth.exportOnly === true)), fileBytes: FILE_BYTES(), get: getStream, save: saveFile, signal: control.signal,
         saved: p => {
           storeProgress(userId, from.mailbox, last = p);
           now = { ...now, files: p.files, kept: p.kept };
@@ -193,6 +200,11 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
           if (Date.now() - shown < 300 && !waiting) return;
           shown = Date.now();
           setRun(now);
+        },
+        refused: status => {
+          dropKeys();
+          // An export-only page says so in full once it hears that the session is gone (ExportOnlyPage).
+          if (auth.exportOnly && status === 401) reloadPage();
         },
         kept: m => setKept(list => list.length < SHOWN ? [...list, m] : list),
       });
@@ -213,8 +225,6 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
       });
     } finally {
       window.setTimeout(release, LAST_FILE_MS);
-      // An export-only page needs its keys for the run alone, and nobody signs out of a page left open.
-      if (auth.exportOnly) dropExportKey();
       // The confirmation was for this run. One that can't be ended here ends within the hour.
       void deleteJSON(url).catch(() => {});
       void awake?.release().catch(() => {});
@@ -243,6 +253,7 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
       setNotice(`Starting download of ${messages} ${messages === 1 ? "message" : "messages"}…`);
       window.location.assign(apiURL(url));
     } catch (e: unknown) {
+      forgetIfOver(e);
       setError(toErrorMessage(e, "Export failed."));
     } finally {
       setBusy(false);
@@ -272,6 +283,7 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
       {earlier && !active && <EarlierCopy
         // Its answer belongs to these files only.
         key={[earlier.mailbox, ...earlier.unconfirmed.map(u => u.name)].join()}
+        mayDiffer={run?.inMailbox === undefined}
         earlier={earlier} busy={busy} ready={ready && (ssoSession || password !== "")} needsPassword={!ssoSession}
         onContinue={from => void startReadable(from)}
         onForget={complete => {
@@ -315,7 +327,7 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
 const count = (n: number, what: string) => `${n} ${what}${n === 1 ? "" : "s"}`;
 
 /** A copy that ended here or in an earlier visit. No browser tells a page whether a download arrived, so the person has to look before it goes on or counts as complete. */
-function EarlierCopy({ earlier, busy, ready, needsPassword, onContinue, onForget }: { earlier: Progress; busy: boolean; ready: boolean; needsPassword: boolean; onContinue: (from: Progress) => void; onForget: (complete: boolean) => void }) {
+function EarlierCopy({ earlier, mayDiffer, busy, ready, needsPassword, onContinue, onForget }: { earlier: Progress; mayDiffer: boolean; busy: boolean; ready: boolean; needsPassword: boolean; onContinue: (from: Progress) => void; onForget: (complete: boolean) => void }) {
   const files = earlier.unconfirmed.map(u => u.name);
   const [missing, setMissing] = useState(files.length ? "" : "none");
   const goesOn = !earlier.done || missing !== "" && missing !== "none";
@@ -324,6 +336,7 @@ function EarlierCopy({ earlier, busy, ready, needsPassword, onContinue, onForget
       ? `Your last readable copy was read to the end: ${count(earlier.messages, "message")} in ${count(earlier.files, "file")}. The ${earlier.only ? "folder" : "mailbox"} held ${count(earlier.done.inMailbox, "message")} when it ended.`
       : `An earlier readable copy is not complete: ${count(earlier.messages, "message")} in ${count(earlier.files, "file")} so far.`}
     {Object.keys(earlier.kept).length > 0 && " Messages that could not be opened are listed in messages-still-encrypted.txt in each file."}</p>
+    {earlier.done && mayDiffer && <MayDiffer folder={earlier.only} />}
     {files.length > 0 && <>
       <p>This page can't see whether your browser really saved a file. Check that these are in its downloads, where a number may have been added to a name, and that each one opens:</p>
       <ul>{files.map(f => <li key={f}>{f}</li>)}</ul>
@@ -346,6 +359,10 @@ function EarlierCopy({ earlier, busy, ready, needsPassword, onContinue, onForget
   </div>;
 }
 
+/** What equal numbers don't show. */
+const MayDiffer = ({ folder }: { folder?: string }) => <p>{folder && "Messages that were moved into or out of this folder while it was read can be missing or extra, even if the numbers are the same. A copy of all folders avoids that. "}
+  A message that was deleted while the copy was made can be missing from it, even if the numbers are the same.</p>;
+
 function ReadableRun({ run, kept, onStop, onSaveAgain }: { run: Run; kept: KeptMessage[]; onStop: () => void; onSaveAgain?: () => void }) {
   const reasons = Object.entries(run.kept) as [Kept, number][];
   const closed = reasons.reduce((n, [, m]) => n + m, 0);
@@ -362,7 +379,7 @@ function ReadableRun({ run, kept, onStop, onSaveAgain }: { run: Run; kept: KeptM
         <li>Not opened: {closed}</li>
       </ul>
       {run.inMailbox !== run.messages && <p>The numbers differ because messages were {run.folder ? "moved to or from this folder, deleted or replaced" : "deleted or replaced"} since this copy began. Make a new copy if you need it to be exact.</p>}
-      {run.folder && <p>Messages that were moved into or out of this folder while it was read can be missing or extra, even if the numbers are the same. For an exact copy, export all folders.</p>}
+      <MayDiffer folder={run.folder} />
     </>}
     {run.end !== undefined && closed > 0 && <>
       <p>{closed === 1 ? "1 message could not be opened. It is" : `${closed} messages could not be opened. They are`} in the files as stored:</p>

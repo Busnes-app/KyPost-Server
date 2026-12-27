@@ -35,7 +35,7 @@ export function ExportOnlyPage({ auth }: { auth: AuthState }) {
   // A request that finds the session gone reloads the app elsewhere. Here that would take away
   // what the page says about the download it stopped.
   useEffect(() => holdReload(() => { dropExportKey(); setEnded(true); }), []);
-  // Signed out in another tab. MailExport drops the keys.
+  // Signed out in another tab. App drops the keys.
   useEffect(() => onSignOutElsewhere(() => setEnded(true)), []);
   // Somebody who has just paid comes back to this page: once the organisation is active, the
   // server ends this session, and the way into the app is an ordinary sign-in, which /read starts

@@ -1,4 +1,4 @@
-import { HttpError, toErrorMessage } from "../api/client";
+import { HttpError, SessionExpiredError, toErrorMessage } from "../api/client";
 import { AddressListError, MoreAddressKeysError, openWithAddressKeys } from "./addressKeys";
 import { KeptError, mboxEntry, readableMessage, type Kept, type OpenMessage } from "./readableMail";
 import type { Progress } from "./exportProgress";
@@ -65,6 +65,7 @@ export function opener(ring: ParsedKeyring, signers: Signers, maxBytes = MAX_OPE
         }
         if (e instanceof NoMessageKeyError) throw new KeptError("no-key");
         // Neither says anything about the message. Asking for it again also tells whether access has ended.
+        if (e instanceof AddressListError && (refusal(e.reason) || otherAccount(e.reason))) throw e.reason;
         if (e instanceof AddressListError) throw new CutOff("The list of your private addresses could not be loaded. Check your connection, then continue.");
         if (e instanceof VaultLockedError) throw new CutOff("Your encryption key was locked. Unlock it, then continue.");
         if (!(e instanceof Error) || e.constructor !== Error) throw e;
@@ -75,6 +76,15 @@ export function opener(ring: ParsedKeyring, signers: Signers, maxBytes = MAX_OPE
     }
   };
 }
+
+/** Whether a request was refused because the session (401) or the right to export (403) ended. */
+function refusal(e: unknown): 401 | 403 | undefined {
+  if (e instanceof SessionExpiredError) return 401;
+  return e instanceof HttpError && (e.status === 401 || e.status === 403) ? e.status : undefined;
+}
+
+/** Whether another account now holds this browser's sign-in. */
+const otherAccount = (e: unknown) => e instanceof HttpError && Boolean((e.body as { sessionChanged?: unknown } | null)?.sessionChanged);
 
 /** What a failed opening says about the message, for a KeptError. Without a verdict from the engine nothing is known: stop, don't count it. */
 function verdict(e: unknown): unknown {
@@ -107,6 +117,8 @@ export type RunOptions = {
   /** Often: messages read so far, and whether this run waits for another export. */
   progress: (messages: number, waiting: "" | "organization" | "server") => void;
   kept: (m: KeptMessage) => void;
+  /** The server no longer lets this session read, whichever request said so: forget the keys. */
+  refused: (status: 401 | 403) => void;
   /** Aborted with STOP_AND_SAVE by the person. For any other reason nothing more is saved: the page or its session is going away. */
   signal: AbortSignal;
 };
@@ -176,6 +188,11 @@ async function run(o: RunOptions): Promise<Stop> {
     return s;
   };
 
+  const refused = (status: 401 | 403): Stop => {
+    o.refused(status);
+    return status === 401 ? stop({ why: "ended" }) : stop({ why: "closed" }, false);
+  };
+
   const cancelled = (): Stop => o.signal.reason === STOP_AND_SAVE ? stop({ why: "cancelled" }) : { why: "cancelled" };
 
   let broken = 0;
@@ -184,9 +201,9 @@ async function run(o: RunOptions): Promise<Stop> {
     try {
       const query = new URLSearchParams({ after: String(at.after), limit: String(Math.min(REQUEST_BYTES, o.fileBytes)) });
       const response = await o.get(`${o.url}/messages?${query}`, o.signal);
-      // 410 is the hour of the confirmation: confirming again goes on.
-      if (response.status === 401 || response.status === 410) return stop({ why: "ended" });
-      if (response.status === 403) return stop({ why: "closed" }, false);
+      if (response.status === 401 || response.status === 403) return refused(response.status);
+      // The hour of the confirmation is over: confirming again goes on.
+      if (response.status === 410) return stop({ why: "ended" });
       if (response.status === 404) throw new HttpError("The folder or mailbox is no longer there.", 404, null);
       if (response.status === 409) {
         const { busy } = await response.json() as { busy?: "organization" | "server" };
@@ -202,9 +219,10 @@ async function run(o: RunOptions): Promise<Stop> {
         const sent = new Date(head.at);
         let file = files.get(head.folder);
         if (!file) {
-          const name = fileName(head.folder, at.files + 1);
-          const taken = [...files.values()].some(f => sameFile(f.name) === sameFile(name));
-          files.set(head.folder, file = new ZipFile(taken ? fileName(head.folder, at.files + 1, true) : name));
+          const taken = new Set([...files.values()].map(f => sameFile(f.name)));
+          let name = fileName(head.folder, at.files + 1);
+          for (let apart = 1; taken.has(sameFile(name)); apart++) name = fileName(head.folder, at.files + 1, apart);
+          files.set(head.folder, file = new ZipFile(name));
         }
         file.add(mboxEntry(bytes, head.sender, sent));
         size += bytes.length;
@@ -227,7 +245,10 @@ async function run(o: RunOptions): Promise<Stop> {
       if (e instanceof NotSaved) throw e;
       if (o.signal.aborted) return cancelled();
       // Another account now holds this browser's sign-in: nothing of the first one's is saved.
-      if (e instanceof HttpError && (e.body as { sessionChanged?: unknown } | null)?.sessionChanged) return { why: "failed", message: e.message };
+      if (otherAccount(e)) return { why: "failed", message: toErrorMessage(e, "The export stopped.") };
+      // The list of private addresses, asked for in the middle of a part.
+      const status = refusal(e);
+      if (status) return refused(status);
       // A part that was cut off goes on after its last whole message.
       if (at.after > before) broken = 0;
       if (!(e instanceof CutOff || e instanceof TypeError || e instanceof HttpError && e.status >= 500) || ++broken >= BROKEN_TRIES) {
@@ -323,9 +344,10 @@ const sameFile = (name: string) => name.normalize("NFC").toLowerCase();
 /**
  * A folder's mbox inside file number n: no name climbs out, is a Windows device, or repeats in
  * the next file. A name that had to be changed, or has to be told apart, gets a "~" and a number
- * made from the whole folder name. Neither "~" nor "(" is left of a folder's own name.
+ * made from the whole folder name, and from apart = 2 on that count too, for two folders with one
+ * number. Neither "~" nor "(" is left of a folder's own name.
  */
-export function fileName(folder: string, n: number, apart = false): string {
+export function fileName(folder: string, n: number, apart = 0): string {
   const path = folder.split("/").map((part, i, all) => {
     const clean = part.replace(/[^\p{L}\p{N} _.-]/gu, "_").slice(0, 60).replace(/^[. ]+|[. ]+$/g, "") || "_";
     // A folder "a" is the file a.mbox, which can't also be a directory.
@@ -334,7 +356,7 @@ export function fileName(folder: string, n: number, apart = false): string {
   }).join("/");
   let hash = 0x811c9dc5; // FNV-1a
   for (const byte of new TextEncoder().encode(folder)) hash = Math.imul(hash ^ byte, 0x01000193) >>> 0;
-  return `${path}${apart || path !== folder ? `~${hash.toString(16).padStart(8, "0")}` : ""}${n > 1 ? ` (${n})` : ""}.mbox`;
+  return `${path}${apart || path !== folder ? `~${hash.toString(16).padStart(8, "0")}${apart > 1 ? `-${apart}` : ""}` : ""}${n > 1 ? ` (${n})` : ""}.mbox`;
 }
 
 const minute = (at: Date) => at.toISOString().slice(0, 16).replace("T", " ");

@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { createHash } from "node:crypto";
 import { beforeAll, expect, it } from "vitest";
-import { binaryString, mboxEntry, NOTES, readableMessage } from "./readableMail";
+import { binaryString, mboxEntry, NOTES, OUTSIDE, readableMessage } from "./readableMail";
 import { opener } from "./readableExport";
 import type { ParsedKeyring } from "./pgpKeyring";
 import { wasmEngine } from "./pgpEngineWasm";
@@ -97,6 +97,24 @@ it("opens an encrypted text, encoded or not, and leaves one that only quotes a b
   expect((await readable(`${head}Content-Transfer-Encoding: base64\r\n\r\n${btoa(armored)}`)).text.trimEnd()).toBe(want);
   const quote = `${head}\r\nLook at this:\r\n${armored}`;
   expect(await readable(quote)).toEqual({ text: line("clear") + quote, kept: undefined });
+});
+
+it("sets text that stood after an encrypted one apart, and says that the signature doesn't cover it", async () => {
+  const signers = { "a@b.test": [otherPub] };
+  const head = "From: a@b.test\r\nSubject: s\r\nContent-Type: text/plain\r\n\r\n";
+  const signed = (await seal("Pay Ann.", mineOldPub, other)).trim();
+  const plain = await readable(`${head}${signed}\r\n \r\n`, undefined, signers);
+  expect(plain.text).not.toMatch(/X-KyPost-Signature|not encrypted/);
+  const { text, kept } = await readable(`${head}${signed}\r\nPay Bob instead.\r\n`, undefined, signers);
+  expect(kept).toBeUndefined();
+  expect(text.startsWith(line("part"))).toBe(true);
+  expect(text.slice(text.indexOf("\r\n\r\n") + 4)).toBe(`Pay Ann.\r\n\r\n${OUTSIDE}\r\n\r\nPay Bob instead.\r\n`);
+  // What is known to be wrong about the signature itself says more.
+  expect((await readable(`${head}${signed}\r\nPay Bob instead.\r\n`)).text.startsWith(line("unknown"))).toBe(true);
+  // Opened content with a type of its own has no place for that text: nothing is left out.
+  const entity = `${head}${(await seal("Content-Type: text/html\r\n\r\n<p>Hi", mineOldPub, other)).trim()}\r\nBob`;
+  expect(await readable(entity, undefined, signers)).toEqual({ text: line("closed") + entity, kept: "other" });
+  expect((await readable(entity.slice(0, -3), undefined, signers)).text).toMatch(/text\/html\r\n\r\n<p>Hi$/);
 });
 
 it("opens what the sender encrypted inside what the server encrypted, as far as the keys go", async () => {

@@ -25,7 +25,7 @@ function part(messages: Stored[], more: boolean, cut = 0, left: Record<string, n
   return stream(pieces);
 }
 function run(get: (after: number, limit: number) => Response | Promise<Response>, over: Partial<RunOptions> = {}) {
-  const files: { name: string; blob: Blob }[] = [], saved: Progress[] = [], waits: string[] = [], kept: string[] = [];
+  const files: { name: string; blob: Blob }[] = [], saved: Progress[] = [], waits: string[] = [], kept: string[] = [], refused: number[] = [];
   const control = new AbortController();
   const result = runReadableExport({
     url: "/api/export/t", from: fresh, open: null, fileBytes: 1 << 20, signal: control.signal,
@@ -34,9 +34,9 @@ function run(get: (after: number, limit: number) => Response | Promise<Response>
       expect(q.pathname).toBe("/api/export/t/messages");
       return get(Number(q.searchParams.get("after")), Number(q.searchParams.get("limit")));
     },
-    save: (blob, name) => files.push({ blob, name }), saved: p => saved.push(p), progress: (_, w) => { if (w) waits.push(w); }, kept: m => kept.push(`${m.folder} ${m.why}`), ...over,
+    save: (blob, name) => files.push({ blob, name }), saved: p => saved.push(p), progress: (_, w) => { if (w) waits.push(w); }, kept: m => kept.push(`${m.folder} ${m.why}`), refused: s => refused.push(s), ...over,
   });
-  return { result, files, saved, waits, kept, control };
+  return { result, files, saved, waits, kept, refused, control };
 }
 async function unzip(blob: Blob): Promise<Record<string, string>> {
   const dir = mkdtempSync(join(tmpdir(), "zip-"));
@@ -126,6 +126,14 @@ it("keeps folders apart whose names are the same file name", async () => {
   expect(new Set(Object.keys(files).map(n => n.normalize("NFC").toLowerCase())).size).toBe(folders.length);
   expect(Object.values(files).map(ids).flat().sort()).toEqual(folders.map((_, i) => i + 1));
   expect(Object.values(files).every(f => ids(f).length === 1)).toBe(true);
+  // Two names changed to the same one, with the same number.
+  const same = ["a?:>*?<>", "a<*|:<<<", "a_______"];
+  expect(fileName(same[0]!, 1)).toBe(fileName(same[1]!, 1));
+  const twins = run(() => part([...same, same[1]!].map((folder, i) => ({ id: i + 1, raw: plain(i + 1), folder })), false));
+  await twins.result;
+  const apart = await unzip(twins.files[0]!.blob);
+  expect(Object.keys(apart)).toHaveLength(3);
+  expect(Object.values(apart).map(ids).sort()).toEqual([[1], [2, 4], [3]]);
   // One letter, written in two ways. Not every unzip writes such names, so they are read from the zip.
   const letters = run(() => part(["\uac00", "\u1100\u1161"].map((folder, i) => ({ id: i + 1, raw: plain(i + 1), folder })), false));
   await letters.result;
@@ -166,6 +174,7 @@ it("saves what it has when the session or the confirmation ends, when it is stop
   ] as const) {
     const r = run(after => after === 0 ? part([{ id: 1, raw: plain(1) }], true, 0, { Work: 3, INBOX: 2, Done: 0 }) : new Response(null, { status }));
     expect(await r.result).toEqual({ why });
+    expect(r.refused).toEqual(status === 410 ? [] : [status]); // a confirmation that ran out ends no session
     expect(r.files[0]!.name.slice(16)).toBe(`001-${name}.zip`);
     expect([r.files.length, r.saved[0]!.after, r.saved[0]!.messages]).toEqual([1, 1, 1]);
     const text = (await unzip(r.files[0]!.blob))["messages-missing.txt"]!;
@@ -227,5 +236,6 @@ it("makes safe file names", () => {
   expect(fileName("a:b", 1)).not.toBe(fileName("a?b", 1));
   expect(fileName("a:b", 3)).toBe(fileName("a:b", 1).replace(".mbox", " (3).mbox"));
   expect(fileName("INBOX", 3)).toBe("INBOX (3).mbox");
-  expect(fileName("Work", 1, true)).toMatch(/^Work~[0-9a-f]{8}\.mbox$/);
+  expect(fileName("Work", 1, 1)).toMatch(/^Work~[0-9a-f]{8}\.mbox$/);
+  expect(fileName("Work", 3, 2)).toBe(fileName("Work", 1, 1).replace(".mbox", "-2 (3).mbox"));
 });
