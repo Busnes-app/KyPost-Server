@@ -65,13 +65,13 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
   const letReload = useRef<(() => void) | null>(null);
   // Set until the page is loaded again, which an unlock does: the key that didn't fit is gone by the next try.
   const otherKey = useRef(false);
-  const lastFile = useRef<{ file: Blob; name: string } | null>(null);
+  const [lastFile, setLastFile] = useState<{ file: Blob; name: string } | null>(null);
   const active = run !== null && run.end === undefined;
 
   // Leaving the page ends the run, and nothing readable is saved after a sign-out.
   useEffect(() => () => { running.current?.abort(); letReload.current?.(); }, []);
-  // App forgets the keys then.
-  useEffect(() => onSignOutElsewhere(() => running.current?.abort()), []);
+  // App forgets the keys then, and this page the readable file it could save again.
+  useEffect(() => onSignOutElsewhere(() => { running.current?.abort(); setLastFile(null); }), []);
   useEffect(() => {
     if (!active) return;
     const ask = (e: BeforeUnloadEvent) => e.preventDefault();
@@ -107,7 +107,7 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
   }, [userId, mailbox]);
 
   function saveFile(file: Blob, name: string) {
-    lastFile.current = { file, name };
+    setLastFile({ file, name });
     const link = document.createElement("a");
     link.href = URL.createObjectURL(file);
     link.download = name;
@@ -179,7 +179,7 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
     const awake = await navigator.wakeLock?.request("screen").catch(() => null);
     setKept([]);
     setEarlier(null);
-    lastFile.current = null;
+    setLastFile(null);
     let now: Run = { messages: from.messages, total, files: from.files, waiting: "", kept: from.kept, folder: from.only };
     const mine = (mailboxes ?? []).flatMap(m => m.addresses.map(a => a.address));
     setRun(now);
@@ -203,12 +203,17 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
         },
         refused: status => {
           dropKeys();
+          // Long enough to save the file marked incomplete once more, should the browser have lost it.
+          window.setTimeout(() => setLastFile(null), LAST_FILE_MS);
           // An export-only page says so in full once it hears that the session is gone (ExportOnlyPage).
           if (auth.exportOnly && status === 401) reloadPage();
         },
         kept: m => setKept(list => list.length < SHOWN ? [...list, m] : list),
       });
-      if (control.signal.aborted && control.signal.reason !== STOP_AND_SAVE) return;
+      // A sign-out in another tab; or the page was left, and nobody sees this.
+      if (control.signal.aborted && control.signal.reason !== STOP_AND_SAVE) {
+        return setRun({ ...now, waiting: "", failed: true, end: "The export stopped, because you signed out in another tab. Only the files already saved are there. To export again, sign in and start a new copy." });
+      }
       const unsure = last.unconfirmed.length > 0;
       if (result.why === "done" && last.files) {
         if (unsure) last = { ...last, done: { inMailbox: result.inMailbox } };
@@ -274,7 +279,7 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
       <p className="notice notice-warning">{format === "readable"
         ? "A readable copy is not encrypted. It is saved to your browser's downloads, and anyone who opens it there can read your mail. Store it somewhere safe and delete copies you no longer need."
         : "The file holds your private mail. Store it somewhere safe and delete copies you no longer need."}</p>
-      {run && <ReadableRun run={run} kept={kept} onStop={() => running.current?.abort(STOP_AND_SAVE)} onSaveAgain={lastFile.current ? () => saveFile(lastFile.current!.file, lastFile.current!.name) : undefined} />}
+      {run && <ReadableRun run={run} kept={kept} onStop={() => running.current?.abort(STOP_AND_SAVE)} onSaveAgain={lastFile ? () => saveFile(lastFile.file, lastFile.name) : undefined} />}
       {locked === "other-key" && <p role="status">Your {ACCOUNT_NAME} account's present key doesn't open your mail. It was probably encrypted with an earlier key, so unlocking again won't help. A browser in which you used {APP_NAME} before may still have that key, so try this page there. A copy exactly as stored needs no key.</p>}
       {locked === "no-key" && <>
         <p role="status">Your mail is encrypted, and this page doesn't have the key that opens it. It forgets the key after each copy. Unlock it with your {ACCOUNT_NAME} account, then start the export again. A copy exactly as stored needs no key.</p>

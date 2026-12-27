@@ -480,13 +480,17 @@ it("offers no Continue once the right to export ended, and keeps how far the cop
   expect(loadProgress("user-1", "user-1")).toEqual(so);
 });
 
-it("stops without saving when another tab signs out", async () => {
+it("stops without saving when another tab signs out, and says so", async () => {
+  vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: () => "blob:x", revokeObjectURL: () => {} }));
   exportAnswer = readable;
   loadPGPSession.mockResolvedValue({ bootstrap: { hasIdentity: false } });
-  openRun();
+  const end = openRun();
   view(sso);
   await press("Export mail");
   await waitFor(() => expect(runReadableExport).toHaveBeenCalled());
+  asked().save(new Blob(["z"]), "mail-001.zip");
+  expect(await screen.findByRole("button", { name: "Save the last file again" })).toBeTruthy();
   const heard = vi.spyOn(Storage.prototype, "setItem");
   await wipeForSignOut();
   const [key, newValue] = heard.mock.calls.find(([k]) => k.startsWith("kypost-mail-export"))!;
@@ -496,6 +500,39 @@ it("stops without saving when another tab signs out", async () => {
   window.dispatchEvent(new StorageEvent("storage", { key, newValue })); // as the browser tells the other tabs
   expect(asked().signal.aborted).toBe(true);
   expect(asked().signal.reason).not.toBe(STOP_AND_SAVE);
+  end({ why: "cancelled" });
+  expect((await screen.findByRole("alert")).textContent).toMatch(/because you signed out in another tab/);
+  expect(screen.queryByRole("button", { name: /Stop and save|Save the last file again/ })).toBeNull();
+  const leave = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(leave);
+  expect(leave.defaultPrevented).toBe(false);
+});
+
+it("offers the last file no more after a sign-out in another tab or, a little later, once access has ended", async () => {
+  vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: () => "blob:x", revokeObjectURL: () => {} }));
+  exportAnswer = readable;
+  loadPGPSession.mockResolvedValue({ bootstrap: { hasIdentity: false } });
+  const again = () => screen.queryByRole("button", { name: "Save the last file again" });
+  const run = async (why: "done" | "closed") => {
+    runReadableExport.mockImplementationOnce(async (o: RunOptions) => {
+      if (why === "closed") o.refused(403);
+      o.save(new Blob(["z"]), "mail-001.zip");
+      return why === "done" ? { why, inMailbox: 0 } : { why };
+    });
+    await press("Export mail");
+    await waitFor(() => { expect(button("Export mail").disabled).toBe(false); expect(again()).not.toBeNull(); });
+  };
+  view(sso);
+  await run("done");
+  act(() => { window.dispatchEvent(new StorageEvent("storage", { key: "kypost-mail-export:signed-out", newValue: "1" })); });
+  expect(again()).toBeNull();
+  const later = vi.spyOn(window, "setTimeout");
+  await run("closed");
+  const forget = later.mock.calls.filter(([, ms]) => ms === 30_000).map(([f]) => f as () => void);
+  later.mockRestore();
+  act(() => forget.forEach(f => f()));
+  expect(again()).toBeNull();
 });
 
 it("stops and saves when asked, saves a file again, and ends silently with the page", async () => {

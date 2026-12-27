@@ -124,7 +124,7 @@ async function openLayer(text: string, open: OpenMessage | null, digest: string)
   const recipients = listAddressesFromText(["to", "cc", "delivered-to", "x-original-to"].map(name => headers.get(name)).filter(Boolean).join(", "));
   const mustOpen = async (armored: string) => {
     if (!open) throw new KeptError("no-key");
-    const { bytes, signature } = await open(armored, address(headers.get("from") ?? ""), recipients);
+    const { bytes, signature } = await open(armored, sender(text), recipients);
     return { inner: binaryString(bytes), signature };
   };
   if (kind === "multipart/encrypted") {
@@ -160,11 +160,12 @@ async function openLayer(text: string, open: OpenMessage | null, digest: string)
  * before the first part may be there: mail programs write a line for old readers, and none shows it.
  */
 function onlyBlock(body: string, boundary: string): string {
-  const [control = "", data = "", ...more] = splitParts(body, boundary).map(splitHeaders);
+  const [control = "", data = ""] = splitParts(body, boundary).map(splitHeaders);
   const block = data && data.body.trim();
-  const after = body.slice(body.lastIndexOf(END) + END.length).trim();
+  // From its first place on, so nothing after it, a further part included, can pass for its end.
+  const after = block && body.slice(body.indexOf(block) + block.length).trim();
   if (!control || mediaType(control.headers.get("content-type") ?? "") !== "application/pgp-encrypted" || !/^version: 1$/i.test(control.body.trim())
-    || !block || armoredBlock(block)?.block !== block || more.length || (after && after !== `--${boundary}--`)) throw new KeptError("other");
+    || !block || armoredBlock(block)?.block !== block || (after && after !== `--${boundary}--`)) throw new KeptError("other");
   return block;
 }
 
@@ -248,9 +249,23 @@ function replaceContent(outer: string, content: string, instead: { name: string;
   return [...kept, ...instead].map(f => f.field).join("\r\n") + `\r\nMIME-Version: 1.0\r\n${content}`;
 }
 
-/** The address in a From header. */
-function address(from: string): string {
-  return (/<([^<>]*)>[^<>]*$/.exec(from)?.[1] ?? from).trim().toLowerCase();
+// One mailbox: a name with quoted or bracketed parts before <address>, or an address with at most a
+// comment after it. For a trimmed value: no two parts match the same blanks, so a long one is read once.
+const ADDRESS = /([^\s@"<>(),;:\\]+@[^\s@"<>(),;:\\]+)/.source;
+const COMMENT = /\([^()<>"\\]*\)/.source;
+const MAILBOX = new RegExp(`^(?:(?:"(?:[^"\\\\]|\\\\.)*"|${COMMENT}|[^"()<>,;\\\\])*<${ADDRESS}>|${ADDRESS}(?:\\s*${COMMENT})?)$`);
+
+/**
+ * The address in a message's From, or "" when mail programs could show somebody else: a second
+ * From or mailbox, or an address where a name or comment is. Nobody's key counts for "", so its
+ * signature is "not checked".
+ */
+function sender(message: string): string {
+  const { head } = splitAt(message);
+  const [from, ...more] = fields(head).filter(f => f.name === "from");
+  if (!from || more.length || /\r(?!\n)/.test(head)) return "";
+  const found = MAILBOX.exec(from.field.slice(from.field.indexOf(":") + 1).replace(/\r?\n(?=[ \t])/g, "").trim());
+  return (found?.[1] ?? found?.[2] ?? "").toLowerCase();
 }
 
 /**

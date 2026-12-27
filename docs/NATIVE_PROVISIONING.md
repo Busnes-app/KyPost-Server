@@ -912,6 +912,9 @@ key the page knew before opens another message.
   a good result is never written. Text that stood after an encrypted block in the body was
   neither encrypted nor signed: it comes under a line that says so, and a signature that
   is valid for the block is then noted as `missing for a part of it`.
+- Whose key may vouch for a signature is told by the one mailbox in `From`. With a second
+  `From` or mailbox, or an address inside a comment, mail programs could show another
+  sender: the signature is then `not checked`.
 - A `multipart/encrypted` message is opened only when it has exactly the two parts of
   RFC 3156 and nothing else in or after them. With more in it, it stays as stored, so
   nothing is left out of the copy without a word.
@@ -925,7 +928,8 @@ key the page knew before opens another message.
   `~` and a number made from the whole folder name follow, and a count should two such
   names still be the same. One file at a time is put
   together in memory and handed to the browser's downloads; the page writes no
-  mail to site storage.
+  mail to site storage. The last file stays in memory to be saved again, until another tab
+  signs out, 30 seconds after access ended, or the page is left.
 - A run that stops early saves what it read, whole messages only, and the file's
   name says so: `…-to-be-continued.zip` when the copy can go on (the session or its
   confirmation ran out, a lost connection, "Stop and save"), `…-incomplete.zip` when

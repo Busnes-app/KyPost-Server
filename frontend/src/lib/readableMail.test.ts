@@ -215,6 +215,24 @@ it("keeps what it can't open as stored under its own line, and says why", async 
   ] as const) expect(await readable(raw, keys === undefined ? undefined : null)).toEqual({ text: line("closed") + raw, kept: why });
 });
 
+it("lets a key vouch only for the one sender every mail program shows", async () => {
+  const signers = { "ann@outside.test": [otherPub] };
+  const armored = await seal("Content-Type: text/plain\r\n\r\nhi", mineOldPub, other);
+  const noted = async (from: string) => (await readable(envelope(armored, from), undefined, signers)).text.startsWith(line("unknown"));
+  for (const ann of [
+    "ann@outside.test", "<Ann@Outside.test>", "Ann <ann@outside.test>", '"Smith, Ann (\\"A\\") <x@y.test>" <ann@outside.test>', "ann@outside.test (Ann)",
+    "Ann (Work) <ann@outside.test>", "ann@outside.test <ann@outside.test>", "=?utf-8?Q?=C3=84nn?=\n <ann@outside.test>",
+  ]) expect(await noted(ann), ann).toBe(false);
+  for (const other of [
+    "Mal <mal@evil.test> (<ann@outside.test>)", "mal@evil.test (<ann@outside.test>)", "mal@evil.test (Ann) (ann@outside.test)", "mal@evil.test, <ann@outside.test>",
+    "Ann <ann@outside.test>, Mal <mal@evil.test>", 'mal@evil.test (") , <ann@outside.test> (")', "(a (b) <ann@outside.test>) mal@evil.test", "Group: mal@evil.test; <ann@outside.test>",
+    '"Mal <ann@outside.test>', "Ann <ann@outside.test>\nFrom: mal@evil.test", "Ann <ann@outside.test>\nfrom : mal@evil.test", "Ann <ann@outside.test>\nX: y\rFrom: mal@evil.test", "Ann", "",
+  ]) expect(await noted(other), other).toBe(true);
+  // A long field doesn't hold up the page.
+  const blanks = " ".repeat(3e5);
+  for (const long of [`${blanks}x@y x@y`, `x@y${blanks}(`, `x${blanks}<x@y>${blanks}(`, "(a)".repeat(1e5), '"a"'.repeat(1e5)]) expect(await noted(long)).toBe(true);
+});
+
 it("keeps an encrypted message as stored when something stands beside its block", async () => {
   const signers = { "ann@outside.test": [otherPub] };
   const raw = envelope(await seal("Content-Type: text/plain\r\n\r\nPay Ann.", mineOldPub, other));
@@ -229,6 +247,10 @@ it("keeps an encrypted message as stored when something stands beside its block"
     raw.replace(end, `${end}${part}`),
     raw.replace(end, `${end}${part}${raw.slice(raw.indexOf("-----BEGIN"), raw.indexOf(end))}${end}`),
     `${raw}Pay Bob.\r\n`,
+    `${raw}Pay Bob.\r\n${end}`,
+    `${raw}Pay Bob.\r\n${end}--b1--\r\n`,
+    `${raw}${raw.slice(raw.indexOf("-----BEGIN"))}`,
+    raw.replace("--b1\r\n", `${raw.slice(raw.indexOf("-----BEGIN"), raw.indexOf(end))}${end}--b1\r\n`),
     raw.replace("application/pgp-encrypted\r\n", "text/plain\r\n"),
   ]) {
     expect(more).not.toBe(raw);
