@@ -32,6 +32,11 @@ export function escapeHtml(value: string): string {
     .replaceAll("'", "&#39;");
 }
 
+/** Plain text as the editor holds it: one block per line, with its runs of spaces. */
+function textLines(text: string, tag: "p" | "blockquote"): string {
+  return text.trimEnd().split(/\r?\n/).map((line) => `<${tag}>${escapeHtml(line).replace(/ (?= )/g, "\u00a0") || "<br>"}</${tag}>`).join("");
+}
+
 // decrypted is the locally-decrypted view when there is one. Without it, quoting
 // a client-protected account's mail quotes the envelope — an armored blob or
 // nothing at all — and pairs the plaintext with the envelope's render mode. See
@@ -44,7 +49,7 @@ export function buildReplyBody(email: InboxEmail, decrypted?: DecryptedView): st
   const body = quoted.body;
   const isHtml = quoted.mode === "html" && Boolean(body);
   // The read view's pipeline with images off (see the header comment).
-  const rendered = isHtml ? processEmailHtml(body, false) : `<pre style=\"white-space: pre-wrap; margin: 0;\">${escapeHtml(body)}</pre>`;
+  const rendered = isHtml ? processEmailHtml(body, false) : textLines(body, "blockquote");
   return [
     "<p><br /></p>",
     `<p>On ${escapeHtml(time)}, ${escapeHtml(sender)} wrote:</p>`,
@@ -73,7 +78,7 @@ export function buildForwardBody(email: InboxEmail, decrypted?: DecryptedView, h
   const body = quoted.body;
   const isHtml = quoted.mode === "html" && Boolean(body);
   // The read view's pipeline with images off (see the header comment).
-  const rendered = isHtml ? processEmailHtml(body, false) : `<pre style=\"white-space: pre-wrap; margin: 0;\">${escapeHtml(body)}</pre>`;
+  const rendered = isHtml ? processEmailHtml(body, false) : textLines(body, "p");
   return [
     "<p><br /></p>",
     "<p>---------- Forwarded message ----------</p>",
