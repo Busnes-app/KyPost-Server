@@ -92,7 +92,7 @@ func (s *LifecycleStore) holderKeyAddress(ctx context.Context, db sqliteAuthorit
 		return x, err
 	}
 	_, err = db.run(ctx, false, nil, func(t *sqliteTx) error {
-		x, err = t.keyAddress(h.Key(), h.Key())
+		x, err = t.keyAddress(h.Address, h.Address)
 		x.Tagged = tagged && x.Address != ""
 		return err
 	})
