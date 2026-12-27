@@ -871,6 +871,7 @@ it("hosted accounts see no Sign-in, Encryption or CardDAV tab, and a link to Acc
   expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Devices", "AI agents", "Import Mail", "Export Mail"]);
   expect(screen.getByRole("tab", { name: "Devices" }).getAttribute("aria-selected")).toBe("true");
   expect(screen.getByTestId("hosted-signin-note").textContent).toContain("Manage your sign-in in KyIdentity");
+  expect(screen.getByText(/to send you the right code/)).toBeTruthy();
 });
 
 it("self-hosted accounts still see every tab", async () => {

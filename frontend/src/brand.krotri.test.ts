@@ -7,7 +7,7 @@ import { LegalFooter } from "./components/LegalFooter";
 vi.hoisted(() => { (globalThis as Record<string, unknown>).__KY_BRAND__ = "krotri"; });
 vi.mock("./ky-ui/brand.json", async () => ({ default: (await import("./ky-ui/brand-krotri.json")).default }));
 vi.mock("./ky-ui/brand-build.json", async () => ({ default: (await import("./ky-ui/brand-build-krotri.json")).default }));
-import { APP_NAME, ENCRYPTED_SUBJECT, HOSTED_MAIL_DOMAIN, LEGAL_LINKS, OPERATOR_LINE } from "./brand";
+import { APP_NAME, ENCRYPTED_SUBJECT, HOSTED_MAIL_DOMAIN, LEGAL_LINKS, OPERATOR_LINE, TRUST_TEXT } from "./brand";
 import { LEGACY_OUTER_PLACEHOLDER_SUBJECT, OUTER_PLACEHOLDER_SUBJECT, isOuterPlaceholderSubject } from "./lib/pgpClient";
 
 describe("brand (Krotri)", () => {
@@ -29,7 +29,7 @@ describe("brand (Krotri)", () => {
     expect(LEGAL_LINKS).toEqual({ eula: "https://krotri.com/eula.html", privacy: "https://krotri.com/privacy.html" });
   });
 
-  it("renders safe new-tab legal links above the exact operator text and the code notice", () => {
+  it("renders safe new-tab legal links above the exact operator text", () => {
     const node = document.createElement("div");
     node.innerHTML = renderToStaticMarkup(createElement(LegalFooter));
     const links = [...node.querySelectorAll("a")];
@@ -38,8 +38,13 @@ describe("brand (Krotri)", () => {
       ["Privacy Policy", LEGAL_LINKS?.privacy, "_blank", "noopener noreferrer"],
     ]);
     expect([...node.querySelectorAll(".ky-legal-line")].map((p) => [p.textContent, p.getAttribute("role")])).toEqual([[OPERATOR_LINE, null]]);
-    const notice = node.querySelector("footer")?.lastElementChild;
-    expect([notice?.className, notice?.textContent, notice?.getAttribute("role")]).toEqual(["ky-code-notice", "Code not verified: you're trusting Krotri's server for this page.", "note"]);
+    expect(node.querySelector("footer")?.lastElementChild?.className).toBe("ky-legal-line");
+  });
+
+  it("says in settings whose server a browser trusts, and how the phone apps sign in", () => {
+    expect(TRUST_TEXT).toContain("you trust Krotri's server to send you the right code");
+    expect(TRUST_TEXT).toContain("The phone apps are signed");
+    expect(TRUST_TEXT).toContain("opens a Krotri Account page");
   });
 
   it("names the Krotri product", () => {
