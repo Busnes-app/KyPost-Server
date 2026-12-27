@@ -140,6 +140,24 @@ it("imports and exports locally, escaping vCard lines and spreadsheet formulas",
   expect(api.postJSON).not.toHaveBeenCalled();
 });
 
+it("names every card and folds its lines at 75 bytes", async () => {
+  const base = { ...input, fn: "", emails: [], uid: "a", rev: 1, createdAt: "", updatedAt: "" } as unknown as Contact;
+  const notes = "é€😀".repeat(60) + "x".repeat(200), photo = "data:image/png;base64," + "A".repeat(1000);
+  const names: [Partial<Contact>, string][] = [[{ prefix: "Dr", givenName: "Ann", familyName: "Lee" }, "Dr Ann Lee"], [{ nickname: "Annie" }, "Annie"], [{ org: "Small, Inc" }, "Small\\, Inc"],
+    [{ emails: [{ value: "a@example.test" }] }, "a@example.test"], [{ phones: [{ value: "+1" }] }, "+1"], [{ fn: "  " }, "Unnamed contact"], [{ fn: "Ann" }, "Ann"]];
+  for (const [fields, name] of names) expect(await (await exportBook([{ ...base, ...fields } as Contact], "vcard")).text()).toContain(`\r\nFN:${name}\r\n`);
+  const text = await (await exportBook([{ ...base, fn: "Ann", notes, photoRef: "p" } as Contact], "vcard", [], async () => photo)).text();
+  const lines = text.split("\r\n");
+  expect(Math.max(...lines.map(l => new TextEncoder().encode(l).length))).toBe(75);
+  expect(lines.filter(l => l && !/^( |[A-Z])/.test(l))).toEqual([]);
+  expect(text).not.toContain("\ufffd");
+  const whole = text.replace(/\r\n /g, "");
+  expect(whole).toContain(`\r\nNOTE:${notes}\r\n`);
+  expect(whole).toContain(`\r\nPHOTO:${photo}\r\n`);
+  await importBook(new File([await (await exportBook([{ ...base, fn: "Ann", notes } as Contact], "vcard")).text()], "folded.vcf"));
+  expect((await listContacts())[0]).toMatchObject({ fn: "Ann", notes });
+});
+
 it("migrates four maximum-size photos separately and retries interrupted staging without publishing a partial book", async () => {
   snapshot.legacy = Array.from({ length: 4 }, (_, i) => ({
     ...input, uid: String(i), photoRef: i + ".png", rev: i + 1, createdAt: "", updatedAt: "",

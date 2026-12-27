@@ -32,6 +32,10 @@ const fenceRestoredCommand = "fence-restored-database"
 
 var errFenceNotConfirmed = errors.New("nothing was changed; keep this report, then repeat the command with --confirm <cell> --reason <text>")
 
+// errRestoreNotSeen: the cell's name is the only other thing that would tell a restored
+// database from the live one, and both have it. The log cuts long texts, so the flag must fit.
+var errRestoreNotSeen = errors.New("nothing was changed: the restore marks show no restore, so this may be the live database, or one that is fenced already; only if you are sure it is the restored one, add --without-restore-mark")
+
 // runFenceRestored makes a hosted database that PostgreSQL's own backup brought back safe to
 // start (docs/NATIVE_RESTORE_RELEASE.md). It runs before dbbackend.Check opens the first
 // connection, because its sessions have to be told from everybody else's.
@@ -39,11 +43,13 @@ func runFenceRestored(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet(fenceRestoredCommand, flag.ContinueOnError)
 	confirm := fs.String("confirm", "", "the restored cell, as KY_CELLS names it; without it the command only reports")
 	reason := fs.String("reason", "", "why, for the audit log")
+	operator := fs.String("database-url-file", "", "on the shared_v2 layout: file holding a superuser PostgreSQL URL for the restored database")
+	unseen := fs.Bool("without-restore-mark", false, "fence a database although its restore mark does not show a restore")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 || (*confirm == "") != (strings.TrimSpace(*reason) == "") {
-		return errors.New("usage: kypost-server fence-restored-database [--confirm <cell> --reason <text>]")
+		return errors.New("usage: kypost-server fence-restored-database [--database-url-file FILE] [--confirm <cell> --reason <text> [--without-restore-mark]]")
 	}
 	mode, staffOrg, err := config.Tenancy()
 	if err != nil {
@@ -72,8 +78,22 @@ func runFenceRestored(args []string, stdout io.Writer) error {
 	dbbackend.Inspecting(true)
 	defer dbbackend.Inspecting(false)
 	ctx := context.Background()
+	if *operator != "" {
+		url, err := os.ReadFile(*operator)
+		if err != nil {
+			return fmt.Errorf("reading --database-url-file: %w", err)
+		}
+		if err := dbbackend.RunAsOperator(ctx, strings.TrimSpace(string(url))); err != nil {
+			return err
+		}
+	}
 	if err := dbbackend.Check(ctx); err != nil {
 		return err
+	}
+	if shared, err := dbbackend.ServesShared(ctx); err != nil {
+		return err
+	} else if shared && *operator == "" {
+		return errors.New("on the shared_v2 layout this command needs --database-url-file with a superuser's URL, as shared-v2 provision does")
 	}
 	alone := func(ctx context.Context) error { return dbbackend.OnlySession(ctx, session) }
 	if err := alone(ctx); err != nil {
@@ -93,8 +113,16 @@ func runFenceRestored(args []string, stdout io.Writer) error {
 		return olderSchema(err)
 	}
 	defer func() { closeStores() }()
+	marks, err := state.OpenReadOnly(stateDir)
+	if err != nil {
+		return err
+	}
+	defer marks.Close()
 	// Before the first change: the lists in it are gone from the database afterwards.
-	show := func(report *backup.RestoreReport) error {
+	show := func(report *backup.RestoreReport) (err error) {
+		if report.RestoreSeen, err = newRestoreGuard(objects).restoreSeen(ctx, marks); err != nil {
+			return err
+		}
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(report); err != nil {
@@ -115,11 +143,6 @@ func runFenceRestored(args []string, stdout io.Writer) error {
 		}
 		return olderSchema(err)
 	}
-	locks, err := state.OpenReadOnly(stateDir)
-	if err != nil {
-		return err
-	}
-	defer locks.Close()
 	const action = "admin.fence_restored_database"
 	var st *state.Store
 	var svc *backup.Service
@@ -129,9 +152,12 @@ func runFenceRestored(args []string, stdout io.Writer) error {
 		}
 	}()
 	restored.Accept = func(ctx context.Context) error { return newRestoreGuard(objects).accept(ctx, st) }
-	err = restored.Run(ctx, locks, alone, func(report *backup.RestoreReport) error {
+	err = restored.Run(ctx, marks, alone, func(report *backup.RestoreReport) error {
 		if err := show(report); err != nil {
 			return err
+		}
+		if !report.RestoreSeen && !*unseen {
+			return errRestoreNotSeen
 		}
 		// Confirmed and accepted: from here on it writes, through handles opened again.
 		closeStores()

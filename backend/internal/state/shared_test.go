@@ -218,6 +218,18 @@ func TestSharedPullRepeatsAreIdempotent(t *testing.T) {
 		t.Fatalf("an older notification's entry was taken for the repeat's own: %d entries, want 3", n)
 	}
 
+	// A deleted message's entry is blank (sys_forget_messages): no phone gets it, a repeat
+	// does not queue it anew, and the phones' place in the queue stays right.
+	put("m3", "", "", time.Time{}, "a")
+	_, before, _ := s.PullNotificationsAfterStrict("a", 0)
+	if _, err := e.Super.Exec(context.Background(), `UPDATE kypost_user_state.pull_notifications SET title = '', body = '', data = '' WHERE message_ref = 'm3'`); err != nil {
+		t.Fatal(err)
+	}
+	put("m3", "", "", since, "a")
+	if got, after, err := s.PullNotificationsAfterStrict("a", before-1); err != nil || len(got) != 0 || after != before {
+		t.Fatalf("a deleted message's notification: %+v, cursor %d (was %d), %v", got, after, before, err)
+	}
+
 	put("m2", "", ago(30*time.Minute), time.Time{}, "a")
 	for i := range 100 {
 		put(fmt.Sprintf("new%d", i), "", ago(20*time.Minute), time.Time{}, "a")

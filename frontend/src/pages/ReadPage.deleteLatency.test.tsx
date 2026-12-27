@@ -24,6 +24,7 @@ vi.mock("../api/pgp", () => ({ getPGPMessagePayload: vi.fn() }));
 vi.mock("../lib/pgpClient", () => ({ decryptMessage: vi.fn(), verifySignedMessage: vi.fn() }));
 vi.mock("../lib/pgpSession", () => ({
   isClientProtected: () => false,
+  pgpCustody: () => "other",
   needsUnlock: () => false,
   subscribePGPSession: () => () => {}
 }));

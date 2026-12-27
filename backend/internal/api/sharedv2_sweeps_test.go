@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -129,5 +131,30 @@ func TestBodySweepPassSharedPagesPastFailingMailboxes(t *testing.T) {
 	after, bodySweepPages = mailbox.MailboxRef{}, 3
 	if got := pass(); !slices.Equal(got, []string{"orgA/f1", "orgA/f2", "orgA/f3", "orgB/b1"}) || after != (mailbox.MailboxRef{}) {
 		t.Fatalf("one pass swept %v, cursor %+v; want every due mailbox", got, after)
+	}
+}
+
+// Until the signed purge order exists a purge ends the access and then stops: it must not
+// delete the objects of mail whose rows it cannot erase.
+func TestPurgeLeavesSharedStorageAlone(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	e.Serve(t)
+	const org = "1a2b3c4d-0000-4000-8000-000000000001"
+	db, err := tenancy.Open(os.Getenv("STATE_DIR"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s, scope := &Server{tenancy: db}, tenancy.PurgeScope{Org: org}
+	if _, err := tenancy.StartPurge(t.Context(), db, scope, tenancy.PurgeSnapshot{}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.purgeStorage(t.Context(), scope, tenancy.PurgeSnapshot{}); !errors.Is(err, errPurgeShared) {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	s.handlePurgeStatus(w, httptest.NewRequest("GET", "/api/admin/tenancy/purge-status?org="+org, nil))
+	if body := w.Body.String(); w.Code != 200 || !strings.Contains(body, `"waiting_for":"erasure_order"`) || strings.Contains(body, "done_at") {
+		t.Errorf("the status: %d %s", w.Code, body)
 	}
 }

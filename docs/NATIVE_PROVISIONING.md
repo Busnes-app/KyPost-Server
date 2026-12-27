@@ -597,7 +597,10 @@ domain belongs to; the platform's own domain set above never holds one.
   the account address. The web client replies from the address the receipt
   names (`deliveredTo` on `/api/mail/body`, keeping a tag the headers show);
   when none is the user's own it leaves From empty and refuses to send until
-  the user picks one, never defaulting to the primary. Mail from masked
+  the user picks one, never defaulting to the primary. Forwards and calendar
+  answers sent as mail follow the same receipt (an answer with no address that
+  fits is not sent), a reopened draft keeps the From it was saved with or asks,
+  and a masked From never gets the default signature. Mail from masked
   addresses counts toward the owner's sending quota.
 - **Hosted relay domain** (multi-tenant only, hosted receiving profile): the
   masked-address domains are the relay domain. After 50 unknown-address

@@ -15,6 +15,7 @@ import (
 	"golang.org/x/net/publicsuffix"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/calpart"
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
 	"github.com/Busnes-app/kypost-server/backend/internal/processor"
@@ -281,6 +282,9 @@ func (r *receivingRuntime) findCalendarParts(ctx context.Context, slot *calendar
 		if err != nil || !found || !forwardSource(d, a) {
 			continue
 		}
+		if r.maskedDelivery(ctx, d, a) {
+			continue
+		}
 		org, err := tenancy.SubjectOrg(ctx, r.tenancy, b.Issuer, b.Subject)
 		if err != nil || org == "" {
 			continue
@@ -350,6 +354,22 @@ func (r *receivingRuntime) findCalendarParts(ctx context.Context, slot *calendar
 		parts[owner] = part
 	}
 	return parts
+}
+
+// maskedDelivery says whether d came to a masked address of a's owner, or that nobody can tell. The
+// account's calendar answers from the account address, so such mail brings it nothing.
+func (r *receivingRuntime) maskedDelivery(ctx context.Context, d ingress.Delivery, a sso.NativeAssignment) bool {
+	settings, err := config.LoadUserSettingsContext(ctx, config.UserSettingsPath(r.configDir, a.UserID()))
+	if err != nil {
+		return true
+	}
+	var to []string
+	for _, b := range d.Bindings {
+		if b.Mailbox == a.Owner.Mailbox {
+			to = append(to, b.Address)
+		}
+	}
+	return processor.MaskedReceipt(settings, to)
 }
 
 // sealCalendarPart seals, signs and encrypts one part. unsigned is why it must go without a signature.
