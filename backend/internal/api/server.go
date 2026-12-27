@@ -32,7 +32,6 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/adapters/classifier"
 	"github.com/Busnes-app/kypost-server/backend/internal/appversion"
 	"github.com/Busnes-app/kypost-server/backend/internal/backup"
-	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/captcha"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
@@ -2018,19 +2017,19 @@ func (s *Server) setAppShellHeaders(w http.ResponseWriter) {
 }
 
 // pinnedPageScript is, in the hosted build, the SRI value of the static script file a
-// server-rendered page loads and that page's code notice; it sets the page's Integrity-Policy.
-// Elsewhere both are "". An unreadable file is an error: no pin, no page.
-func pinnedPageScript(w http.ResponseWriter, file string) (integrity, notice string, err error) {
+// server-rendered page loads; it sets the page's Integrity-Policy.
+// Elsewhere it is "". An unreadable file is an error: no pin, no page.
+func pinnedPageScript(w http.ResponseWriter, file string) (integrity string, err error) {
 	if appShellIntegrityPolicy == "" {
-		return "", "", nil
+		return "", nil
 	}
 	js, err := os.ReadFile(filepath.Join(config.FrontendDir(), file))
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	sum := sha512.Sum384(js)
 	w.Header().Set("Integrity-Policy", appShellIntegrityPolicy)
-	return "sha384-" + base64.StdEncoding.EncodeToString(sum[:]), "Code not verified: you're trusting " + brand.Suite() + "'s server for this page.", nil
+	return "sha384-" + base64.StdEncoding.EncodeToString(sum[:]), nil
 }
 
 // hostedCaptchaRefusal refuses Turnstile in the hosted build: its loader is unversioned, so it

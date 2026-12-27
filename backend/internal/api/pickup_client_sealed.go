@@ -239,8 +239,7 @@ pre{white-space:pre-wrap;font-family:inherit;background:#f6f6f6;padding:12px;bor
 <p><button id="reveal" type="button" style="font-size:1rem;padding:10px 18px;cursor:pointer">Decrypt and read the message</button></p>
 <pre id="body" hidden></pre>
 <p id="notice" class="muted" hidden>This message has now been marked as viewed and cannot be retrieved again.</p>
-{{with .Notice}}<p class="muted" role="note">{{.}}</p>
-{{end}}<script src="/pickup-decrypt.js"{{with .Integrity}} integrity="{{.}}" crossorigin="anonymous"{{end}} data-pickup-id="{{.PickupID}}" data-pickup-token="{{.PickupToken}}"></script>
+<script src="/pickup-decrypt.js"{{with .Integrity}} integrity="{{.}}" crossorigin="anonymous"{{end}} data-pickup-id="{{.PickupID}}" data-pickup-token="{{.PickupToken}}"></script>
 </body></html>`
 
 // clientSealedPickupTemplate is parsed once at startup. html/template (not
@@ -254,9 +253,9 @@ func (s *Server) servePickupDecryptPage(w http.ResponseWriter, id, token string)
 	// id/token are already validated as a UUID and an HMAC token by the time
 	// this runs, but the template escapes them regardless rather than relying
 	// on that remaining true.
-	page := struct{ PickupID, PickupToken, Integrity, Notice string }{PickupID: id, PickupToken: token}
+	page := struct{ PickupID, PickupToken, Integrity string }{PickupID: id, PickupToken: token}
 	var err error
-	if page.Integrity, page.Notice, err = pinnedPageScript(w, "pickup-decrypt.js"); err != nil {
+	if page.Integrity, err = pinnedPageScript(w, "pickup-decrypt.js"); err != nil {
 		s.logger.Error("failed to read pickup-decrypt.js", "error", err.Error())
 		http.Error(w, "failed to render pickup page", http.StatusInternalServerError)
 		return

@@ -22,19 +22,19 @@ check() { # profile dist title manifest-name manifest-short-name foreign-pattern
 }
 # The hosted (Krotri) build is served with an enforcing Integrity-Policy: its index.html loads one
 # script and one stylesheet, each with the SHA-384 of the file as built, and the script pins every
-# Wasm module it fetches (frontend vite.config.ts ky-sri) and carries the code notice. The Ky build
-# carries neither integrity nor the notice.
+# Wasm module it fetches (frontend vite.config.ts ky-sri) and carries the Krotri trust text. The Ky
+# build carries neither.
 sri() { # dist hosted(1|0)
   node -e '
     const fs = require("fs"), crypto = require("crypto"), [dir, hosted] = process.argv.slice(1);
     const hash = (f) => "sha384-" + crypto.createHash("sha384").update(fs.readFileSync(dir + "/" + f)).digest("base64");
     const html = fs.readFileSync(dir + "/index.html", "utf8");
     const fail = (m) => { console.error("::error::" + dir + ": " + m); process.exit(1); };
-    const notice = "Code not verified: you\x27re trusting ";
+    const hostedText = "Signing in to them opens a Krotri Account page";
     const bundles = fs.readdirSync(dir + "/assets").filter((f) => f.endsWith(".js")).map((f) => fs.readFileSync(dir + "/assets/" + f, "utf8"));
     if (hosted !== "1") {
       if (html.includes(" integrity=")) fail("the Ky build carries SRI");
-      if (bundles.some((js) => js.includes(notice))) fail("the Ky build carries the hosted code notice");
+      if (bundles.some((js) => js.includes(hostedText))) fail("the Ky build carries the hosted trust text");
       process.exit(0);
     }
     const tags = html.match(/<script\b[^>]*>|<link\b[^>]*rel="(?:stylesheet|modulepreload)"[^>]*>/gi) ?? [];
@@ -46,7 +46,7 @@ sri() { # dist hosted(1|0)
     }
     const js = fs.readFileSync(dir + "/" + /src="\/([^"]+)"/.exec(scripts[0])[1], "utf8");
     for (const w of fs.readdirSync(dir + "/assets").filter((f) => f.endsWith(".wasm"))) if (!js.includes(hash("assets/" + w))) fail("the script does not pin " + w);
-    if (!js.includes(notice)) fail("the script lacks the code notice");
+    if (!js.includes(hostedText)) fail("the script lacks the hosted trust text");
   ' "$1" "$2"
 }
 case "${1:-}" in
