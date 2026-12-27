@@ -64,10 +64,13 @@ func Run(args []string) (err error) {
 	if len(args) > 0 && args[0] == "migrate-to-postgres" {
 		return runMigrateToPostgres(args[1:], os.Stdout)
 	}
+	if err := serveSharedLayout(); err != nil {
+		return err
+	}
 	if len(args) > 0 && args[0] == "accept-replica-config" {
 		return runAcceptReplicaConfig(args[1:], os.Stdout)
 	}
-	// Before dbbackend.Check, whose storage_layout fence refuses a shared_v2 database.
+	// Before dbbackend.Check, which refuses a database not provisioned for this release.
 	if len(args) > 0 && args[0] == "shared-v2" {
 		return runSharedV2(args[1:], os.Stdout)
 	}
@@ -232,6 +235,9 @@ func Run(args []string) (err error) {
 	}
 	kycal, err := kycalendar.FromEnv()
 	if err != nil {
+		return err
+	}
+	if err := kycalendar.RefuseArrivalKeys(); err != nil {
 		return err
 	}
 	sealedKeys, err := kycalendar.LoadSealedKeys()
@@ -622,7 +628,7 @@ func runDaemon(ctx context.Context, d runDeps) error {
 func runDaemonRole(owned context.Context, d runDeps, backups *sync.WaitGroup) error {
 	roleCtx, cancel := context.WithCancel(owned)
 	defer cancel()
-	receivingDone, err := startReceivingImport(roleCtx, d)
+	holding, receivingDone, err := startReceivingImport(roleCtx, d)
 	if err != nil {
 		return err
 	}
@@ -653,6 +659,9 @@ func runDaemonRole(owned context.Context, d runDeps, backups *sync.WaitGroup) er
 	}
 	if d.nativeMail {
 		poller.EnableNativeMail()
+	}
+	if holding != nil {
+		defer startCalendarHandOver(roleCtx, holding, poller)()
 	}
 	warmupDone, err := startClassifier(roleCtx, d, classifierClient, poller)
 	if err != nil {
@@ -712,6 +721,7 @@ func startBackgroundSweepers(ctx context.Context, srv *api.Server, d runDeps) (w
 	elected := elect(ctx, d, worker.RoleAPISweepers, func(owned context.Context) {
 		wait := runSweepers(owned, d.logger, sweeperDrain, []func(context.Context){
 			srv.StartNativeProvisioning,
+			srv.StartMailboxLimits,
 			srv.StartPickupSweeper,
 			srv.StartContactPhotoSweeper,
 			srv.StartContactsTombstoneSweeper,
@@ -931,7 +941,7 @@ func runAll(ctx context.Context, d runDeps) error {
 	dkimDone := startDKIMRotation(outboundCtx, d)
 	defer func() { cancelOutbound(); <-outboundDone; <-dkimDone }()
 	receivingCtx, cancelReceiving := context.WithCancel(ctx)
-	receivingDone, err := startReceivingImport(receivingCtx, d)
+	_, receivingDone, err := startReceivingImport(receivingCtx, d)
 	if err != nil {
 		cancelReceiving()
 		return err

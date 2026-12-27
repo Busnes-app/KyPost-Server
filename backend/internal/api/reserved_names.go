@@ -43,17 +43,18 @@ func (s *Server) auditNameDecision(decision, action, target string) {
 
 func writeNameRefusal(w http.ResponseWriter, err error) bool {
 	var status int
+	message := tenancy.NameUnavailableMessage
 	switch {
 	case errors.Is(err, tenancy.ErrNameUnavailable):
 		status = http.StatusConflict
 	case errors.Is(err, tenancy.ErrNameCheck):
-		status = http.StatusServiceUnavailable
+		status, message = http.StatusServiceUnavailable, tenancy.NameUncheckedMessage
 	case errors.Is(err, tenancy.ErrInvalidName):
 		status = http.StatusBadRequest
 	default:
 		return false
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, status, map[string]string{"code": "name_unavailable", "error": tenancy.NameUnavailableMessage})
+	writeJSON(w, status, map[string]string{"code": "name_unavailable", "error": message})
 	return true
 }

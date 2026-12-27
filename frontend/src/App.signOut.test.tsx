@@ -8,7 +8,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 
-const { wipeForSignOut, finishSignOutWipe, forgetHostedKeyring, clearPGPSession, clearDraftSnapshot, compose, renders, custody } = vi.hoisted(() => ({
+const { startHostedSignIn, wipeForSignOut, finishSignOutWipe, forgetHostedKeyring, clearPGPSession, clearDraftSnapshot, compose, renders, custody } = vi.hoisted(() => ({
+  startHostedSignIn: vi.fn(async (_returnTo: string, _issuer: string) => { throw new Error("no site storage"); }),
   custody: { value: "other" },
   renders: [] as { userId?: string; subject: string; open: boolean }[], // what compose held in each App render
   compose: { current: null as null | ReturnType<typeof import("./hooks/useCompose").useCompose> },
@@ -46,7 +47,7 @@ vi.mock("./lib/pgpSession", () => ({
   needsUnlock: () => false,
   accountAddress: () => "",
 }));
-vi.mock("./lib/hostedKeyring", async (original) => ({ ...(await original<object>()), wipeForSignOut, finishSignOutWipe, forgetHostedKeyring }));
+vi.mock("./lib/hostedKeyring", async (original) => ({ ...(await original<object>()), startHostedSignIn, wipeForSignOut, finishSignOutWipe, forgetHostedKeyring }));
 // Check sign-in reads /api/auth/me again, as the real page does when it finishes.
 vi.mock("./pages/EncryptionSetupPage", () => ({
   EncryptionSetupPage: ({ onRefresh }: { onRefresh: () => Promise<void> }) => <><p>Mailbox open</p><button type="button" onClick={() => void onRefresh()}>Check sign-in</button></>,
@@ -580,6 +581,19 @@ describe("while the app is turned off", () => {
     fireEvent.click(button);
     await waitFor(() => expect(assign).toHaveBeenCalledWith("https://identity.example.test/authorize"));
     expect(starts).toEqual(Array(3).fill({ returnTo: "/settings/account?tab=export" }));
+  });
+
+  it("asks for the key of the contacts with that sign-in", async () => {
+    turnOff({ ...off, export: true });
+    const answer = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) =>
+      (url === "/api/auth/sso-config?browser=1" ? json(200, { enabled: true, hosted: true, issuerUrl: "https://identity.example.test" }) : answer(url, init))));
+    startHostedSignIn.mockImplementationOnce(async () => undefined as never);
+    await renderApp();
+    fireEvent.click(await screen.findByRole("button", { name: "Download your data" }, { timeout: 5000 }));
+    await waitFor(() => expect(startHostedSignIn).toHaveBeenCalledWith("/settings/account?tab=export", "https://identity.example.test"));
+    expect(assign).not.toHaveBeenCalled();
+    expect(screen.queryByText("Could not open single sign-on. Try again.")).toBeNull();
   });
 
   it("offers no download otherwise", async () => {

@@ -227,7 +227,7 @@ func purge(t *testing.T, r *receivingRuntime, members ...users.User) {
 
 func removeStorage(dir string) error {
 	if dbbackend.Postgres() {
-		if err := dbbackend.Remove(dir); err != nil {
+		if err := dbbackend.Remove(context.Background(), dir); err != nil {
 			return err
 		}
 	}
@@ -760,7 +760,7 @@ func TestSingleModeKeepsTheDaemonImporter(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	deps := runDeps{nativeReceiving: true, logger: testLogger(t)}
-	imported, err := startReceivingImport(ctx, deps)
+	_, imported, err := startReceivingImport(ctx, deps)
 	if err != nil {
 		t.Fatal(err)
 	}

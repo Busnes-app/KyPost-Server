@@ -19,6 +19,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	"github.com/Busnes-app/kypost-server/backend/internal/health"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
@@ -140,8 +141,7 @@ func sharedNotifyScope(t *testing.T) (*sharedv2test.Env, userCtx, *notifyMail) {
 	t.Helper()
 	e := sharedv2test.Setup(t)
 	ctx := context.Background()
-	if _, err := e.Super.Exec(ctx, `INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at)
- VALUES ('orgA', 'u1', 'user', 'active', 0)`); err != nil {
+	if _, err := mailbox.PrepareShared(ctx, "orgA", mailbox.Owner{Issuer: "https://id.example", Subject: "sub-u1", Mailbox: "u1"}, mailbox.NativeLimits(1<<30), true); err != nil {
 		t.Fatal(err)
 	}
 	store, err := state.OpenShared(ctx, "orgA", "u1")

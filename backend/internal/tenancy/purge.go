@@ -95,6 +95,7 @@ type PurgeStatus struct {
 	StartedAt           time.Time  `json:"started_at"`
 	DoneAt              *time.Time `json:"done_at,omitempty"`
 	StorageErasureDueAt *time.Time `json:"storage_erasure_due_at,omitempty"`
+	WaitingFor          string     `json:"waiting_for,omitempty"` // what an unfinished purge cannot go on without
 }
 
 func ReadPurgeStatus(ctx context.Context, db *sql.DB, scope PurgeScope) (PurgeStatus, error) {
@@ -151,6 +152,15 @@ func Purged(ctx context.Context, db *sql.DB, org, subject string) (bool, error) 
 	var n int
 	err := db.QueryRowContext(ctx, `SELECT count(*) FROM org_purges WHERE org_id = ? AND (subject = '' OR subject = ?)`, org, subject).Scan(&n)
 	return n > 0, err
+}
+
+// PurgeStep reads the last finished step of a live purge: 0 while no pass got past the first.
+func PurgeStep(ctx context.Context, db *sql.DB, scope PurgeScope) (step int, err error) {
+	err = db.QueryRowContext(ctx, `SELECT step FROM org_purges WHERE org_id = ? AND subject = ? AND done_at IS NULL`, scope.Org, scope.Subject).Scan(&step)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrNoLivePurge
+	}
+	return step, err
 }
 
 // MarkPurgeStep records the last finished step; a resumed purge still runs every step.
@@ -405,6 +415,28 @@ func Tombstoned(ctx context.Context, db *sql.DB, hash string) (bool, error) {
 	return n > 0, err
 }
 
+// Tombstones returns every tombstone, for a purge that checks many addresses. A million
+// take about 150 MB; a cell has as many as addresses it ever deleted.
+func Tombstones(ctx context.Context, db *sql.DB) (map[string]struct{}, error) {
+	rows, err := db.QueryContext(ctx, `SELECT hmac FROM address_tombstones`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]struct{}{}
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			return nil, err
+		}
+		out[hash] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err // never a part of them
+	}
+	return out, nil
+}
+
 // RecordRestoreRead records that, during the restore hold epoch, a poll of every org from
 // revision 0 and a read of every erased subject both succeeded (K "Delete everything").
 func RecordRestoreRead(ctx context.Context, db *sql.DB, epoch string, now time.Time) error {
@@ -467,12 +499,14 @@ var PurgeCoverage = map[string]string{
 	"ingress.org_block_requests": "ingress", "ingress.org_block_audit": "ingress",
 	"ingress.forward_destinations": "ingress", "ingress.forward_settings": "ingress", "ingress.forward_confirmation_admissions": "ingress",
 	"ingress.forward_audit": "ingress", "ingress.forward_jobs": "ingress", "ingress.forward_attempts": "ingress", "ingress.forward_arrivals": "ingress", "ingress.forward_receipts": "ingress", "ingress.forward_redirect_arrivals": "ingress", "ingress.forward_redirect_grants": "ingress",
+	"ingress.calendar_keys": "ingress", "ingress.calendar_parts": "ingress", "ingress.calendar_invitations": "ingress", "ingress.calendar_missed": "ingress",
 	"state.agent_tokens": "root-state", "state.scheduled_sends": "root-state", "state.send_ledger": "root-state",
 	"state.sessions": "root-state", "state.session_revocations": "root-state", "state.auth_challenges": "root-state",
 	"state.import_jobs": "root-state", "state.ses_messages": "root-state", "state.ses_events": "root-state",
 	"state.ses_suppressions": "root-state", "state.ses_pauses": "root-state", "state.direct_deliveries": "root-state", "state.ses_message_aliases": "root-state",
-	"state.calendar_sealed_sends": "root-state", "state.revoked_native_devices": "root-state",
-	"state.processed": "directories", "state.decisions": "directories", "state.notifications": "directories",
+	"state.calendar_sealed_sends": "root-state", "state.calendar_open_invites": "root-state", "state.calendar_invite_counts": "root-state",
+	"state.revoked_native_devices": "root-state",
+	"state.processed":              "directories", "state.decisions": "directories", "state.notifications": "directories",
 	"state.native_devices": "directories", "state.pull_notifications": "directories", "state.deferrals": "directories",
 	"state.sorter_predictions": "directories", "state.sorter_corrections": "directories", "state.snoozes": "directories",
 	"state.ooo_messages": "directories", "state.ooo_senders": "directories",
@@ -525,7 +559,8 @@ func addPurgeMembers(ctx context.Context, tx *sql.Tx, scope PurgeScope, snap Pur
 }
 
 // ExtendPurge durably adds late members before repeating their purge steps.
-// It refuses a completed scope, so a lost fence cannot silently amend history.
+// It refuses a completed scope, so a lost fence cannot silently amend history. The recorded
+// step stays, so PurgeStep is 0 only while no pass got past the first.
 func ExtendPurge(ctx context.Context, db *sql.DB, scope PurgeScope, snap PurgeSnapshot) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -540,9 +575,6 @@ func ExtendPurge(ctx context.Context, db *sql.DB, scope PurgeScope, snap PurgeSn
 		return ErrNoLivePurge
 	}
 	if err = addPurgeMembers(ctx, tx, scope, snap); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE org_purges SET step=0 WHERE org_id=? AND subject=?`, scope.Org, scope.Subject); err != nil {
 		return err
 	}
 	return tx.Commit()

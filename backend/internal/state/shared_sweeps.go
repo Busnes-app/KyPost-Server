@@ -18,7 +18,7 @@ type ScopeRef struct{ Org, Scope string }
 // (kypost_user_state.sys_due_snoozes, KyPost database redesign PR 3c), from
 // a connection holding no capability; waking them then runs under each
 // scope's own. The zero ScopeRef starts at the first; the last one returned
-// is the next page's after. No runtime path calls it until the cutover.
+// is the next page's after.
 func DueSnoozesShared(ctx context.Context, now time.Time, after ScopeRef, limit int) ([]ScopeRef, error) {
 	var out []ScopeRef
 	err := dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
@@ -34,6 +34,15 @@ func DueSnoozesShared(ctx context.Context, now time.Time, after ScopeRef, limit 
 		return err
 	})
 	return out, err
+}
+
+// sealedPushAuthShared says whether any account of the shared layout holds a
+// sealed Web Push secret (kypost_user_state.sys_sealed_push_auth).
+func sealedPushAuthShared(ctx context.Context) (sealed bool, err error) {
+	err = dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT kypost_user_state.sys_sealed_push_auth()`).Scan(&sealed)
+	})
+	return sealed, err
 }
 
 // Routing keys for RoutingOwnerShared.
@@ -75,7 +84,7 @@ func RoutingOwnerShared(ctx context.Context, kind, key string) (org, scope strin
 // sending account and its org binding, and the events are then recorded
 // under that scope's capability. An unknown or unbound ID is ("", "") as
 // before. The ID is the relay's, not a credential; the notice's signature is
-// verified first. No runtime path calls it until the cutover.
+// verified first. No runtime path calls it until its area moves.
 func SESMessageAccountShared(ctx context.Context, messageID string) (userID, orgID string, err error) {
 	err = dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT org_id, scope_id FROM kypost_state.sys_resolve_relay_message($1)`, messageID)

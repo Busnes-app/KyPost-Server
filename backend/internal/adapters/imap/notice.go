@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-// The marks the native mail store sets on the notices KyPost writes itself about mail the
+// The marks the native mail store sets itself. Most are for the notices KyPost writes about mail the
 // account sent: it wasn't sent, or its Sent copy wasn't kept. Such a notice shows in the tab
 // that opens first and is never sorted. ValidateKeyword refuses the prefix, so no rule, app or
 // import can set one; the sender and subject of a message decide nothing.
@@ -15,6 +15,8 @@ const (
 	NoticeKeyword = noticePrefix + "Notice"
 	// ReturnedKeyword, a dot and the draft's ID mark one whose message is back in Drafts.
 	ReturnedKeyword = noticePrefix + "Returned"
+	// CalendarKeyword marks a mail whose calendar part the receiving process looked for.
+	CalendarKeyword = noticePrefix + "Calendar"
 )
 
 func reservedKeyword(keyword string) bool {
@@ -37,6 +39,12 @@ func SentMailNotice(c Client, keywords []string) (draft string, ok bool) {
 		}
 	}
 	return "", false
+}
+
+// CalendarLooked reports whether c's store marked a message as one whose calendar part was already
+// looked for when it arrived.
+func CalendarLooked(c Client, keywords []string) bool {
+	return MailSourceIdentity(c) != "imap" && slices.Contains(keywords, CalendarKeyword)
 }
 
 // ShownKeywords is keywords without the marks.

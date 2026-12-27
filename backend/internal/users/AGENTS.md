@@ -22,7 +22,7 @@ Account validation, mutations, indexes, deep-copy snapshots, table transactions 
 
 - Device slots have one writer, `SetPGPDeviceEnvelope`: v4 for legacy single-key material, v5 for converted complete rings, or v6 X-Wing for either. Validate v6 framing and the canonical enrollment key before mutation; preserve revision, fingerprint and generation binding. The wire contract is [device enrollment](../../../docs/DEVICE_ENROLLMENT.md).
 
-- Existing keyring metadata versions 1 and 2 accept whole-ring password/recovery rewraps with revision guards and preserve the version, inventories and generation. Legacy single-key writers refuse either ring. P4 CommitPGPKeyring adds the internal v6 30/35 certificate and writes metadata v2 while retaining v4 exactly; it requires both sealed envelopes, preserves history, clears device slots and refuses overwriting v6. Readiness is computed from current device reports outside the account record. Each opaque envelope is capped at 512 KiB.
+- Existing keyring metadata versions 1 and 2 accept whole-ring password/recovery rewraps with revision guards and preserve the version, inventories and generation. Legacy single-key writers refuse either ring. P4 CommitPGPKeyring adds the internal v6 30/35 certificate and writes metadata v2 while retaining v4 exactly; it requires both sealed envelopes, preserves history, clears device slots and refuses overwriting v6. It also names the address secret (`AddressSecret`), a ring member that is never a mail key; see `CommitPGPKeyring` in `backend/AGENTS.md`. Readiness is computed from current device reports outside the account record. Each opaque envelope is capped at 512 KiB.
 
 ## Work Guidance
 

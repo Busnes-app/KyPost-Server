@@ -6,7 +6,9 @@ export type UserMailbox = { id: string; kind: "primary" | "extra" | "shared"; sh
   /** The masked ones among addresses. Mail from them is never signed. */
   masked?: string[] };
 
-export type MailboxState = { mailboxes: UserMailbox[]; selected: string };
+export type MailboxState = { mailboxes: UserMailbox[]; selected: string;
+  /** False while the list is loading or could not be read: which addresses are masked is not known. */
+  known?: boolean };
 export const MailboxContext = createContext<MailboxState>({ mailboxes: [], selected: "" });
 export const useMailboxes = () => useContext(MailboxContext);
 /**

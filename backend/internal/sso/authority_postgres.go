@@ -1,6 +1,7 @@
 package sso
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -118,12 +119,24 @@ func init() {
 func onPostgres(path string) (bool, error) { return dbbackend.Held(path) }
 
 // authorityExists is os.Lstat of the database: a catalogued schema where Held says
-// Postgres, else a file.
+// Postgres, else a file. Serving shared_v2 the schema is provisioned empty, so what
+// exists is its rows: without a format it is a fresh install's.
 func authorityExists(path string) (bool, error) {
 	if pg, err := onPostgres(path); err != nil {
 		return false, err
 	} else if pg {
-		return dbbackend.Exists(path)
+		ctx := context.Background()
+		if shared, err := dbbackend.ServesShared(ctx); err != nil || !shared {
+			held, existsErr := dbbackend.Exists(path)
+			return held && err == nil, cmp.Or(err, existsErr)
+		}
+		db, err := pgAuthorityPool(ctx, path)
+		if err != nil {
+			return false, err
+		}
+		var exists bool
+		err = db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM meta)`).Scan(&exists)
+		return exists, err
 	}
 	_, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -166,8 +179,14 @@ func pgAuthorityPool(ctx context.Context, path string) (*sql.DB, error) {
 	} else if err != nil {
 		return nil, authorityErr(err)
 	}
-	want, err := pgAuthorityFingerprint()
-	if err == nil {
+	// Serving shared_v2 the tables are provisioning's: it verified them, this release's stamp
+	// was checked on connecting, and the role can neither change them nor build a copy to compare.
+	shared, err := dbbackend.ServesShared(ctx)
+	var want []string
+	if err == nil && !shared {
+		want, err = pgAuthorityFingerprint()
+	}
+	if err == nil && !shared {
 		var got []string
 		if got, err = dbbackend.Fingerprint(ctx, db); err == nil && !slices.Equal(got, want) {
 			err = ErrNativeMigration
@@ -240,14 +259,24 @@ func buildAuthorityPostgres(ctx context.Context, path string, rows authorityRows
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `DROP SCHEMA IF EXISTS `+dbbackend.QuoteIdent(schema)+` CASCADE`); err != nil {
+	if shared, err := dbbackend.ServesShared(ctx); err != nil {
 		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM kypost_catalog.stores WHERE path=?`, rel); err != nil {
-		return err
-	}
-	if err := dbbackend.CreateSchemaTx(ctx, tx, schema, rel, AuthorityKind, authorityPGSchema); err != nil {
-		return err
+	} else if shared {
+		// The tables are provisioning's. Their first rows go into the empty meta; a second
+		// writer's insert below meets the first one's keys and rolls back.
+		if _, err := tx.ExecContext(ctx, `SET LOCAL search_path TO `+dbbackend.QuoteIdent(schema)+`, public`); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `DROP SCHEMA IF EXISTS `+dbbackend.QuoteIdent(schema)+` CASCADE`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM kypost_catalog.stores WHERE path=?`, rel); err != nil {
+			return err
+		}
+		if err := dbbackend.CreateSchemaTx(ctx, tx, schema, rel, AuthorityKind, authorityPGSchema); err != nil {
+			return err
+		}
 	}
 	for _, table := range authorityTablesV3 {
 		for _, row := range rows[table] {

@@ -54,7 +54,7 @@ var Targets = map[string]Target{
 	"intent_input.key": TargetKey, "complaint.key": TargetKey, "complaint.pem": TargetKey,
 	"documents.key": TargetKey, "native-relay.key": TargetKey, "imap-config.key": TargetKey, "totp-secret.key": TargetKey,
 	"pgp-private-key.key": TargetKey, "pickup-store.key": TargetKey, "pairing.key": TargetKey, "pow.key": TargetKey,
-	"relay-identity.key": TargetKey, "scheduled-send.key": TargetKey, "push_relay_key": TargetKey,
+	"relay-identity.key": TargetKey, "scheduled-send.key": TargetKey, "calendar-hash.key": TargetKey, "push_relay_key": TargetKey,
 	"apns_relay_key": TargetKey, "notifications-vapid-private.pem": TargetKey, "cloudflare-receiving.json": TargetKey,
 	"cloudflare-receiving.host.json": TargetKey, "bulk-backup.key": TargetKey, "bulk-backup.repo": TargetKey,
 	"imap-import.key": TargetKey, "receiving-tls.key": TargetKey, "rls-scope.key": TargetKey, TombstoneKeyFile: TargetKey, FeedbackDKIMKeyFile: TargetKey,

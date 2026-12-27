@@ -1,15 +1,16 @@
 import { APP_NAME } from "../../brand";
-import { entryAddresses } from "../../lib/addressText";
+import { splitRecipients } from "../../lib/addressText";
+import { mailAddress } from "../../lib/mailAddress";
 import type { MessageProtection, ProtectedHeaders } from "../../lib/mimeContent";
 import { ChevronIcon, LockIcon } from "./icons";
 
 /**
  * Who got one kind of copy, from inside the message. any follows from the header alone: what
- * can't be shown still got that copy. Only what looks like an address is ever shown.
+ * can't be shown still got that copy. Only what mailAddress takes is ever shown.
  */
 function recipients(list = "") {
-  const entries = entryAddresses(list);
-  const shown = [...new Set(entries.filter((a) => /^[^\s@<>\p{C}]+@[^\s@<>\p{C}]+$/u.test(a)))];
+  const entries = splitRecipients(list).map(mailAddress);
+  const shown = [...new Set(entries.filter(Boolean))];
   return { any: list.trim() !== "", shown, hidden: shown.length === 0 || entries.some((a) => !shown.includes(a)) };
 }
 
@@ -18,11 +19,12 @@ function copyFor(kind: string, { shown, hidden }: ReturnType<typeof recipients>)
   return `${kind} copy for: ${shown.join(", ")}${hidden ? ", and others who can't be shown" : ""}. `;
 }
 
-export function MessageProtectionDetails({ protection, headers = {} }: { protection: MessageProtection; headers?: ProtectedHeaders }) {
+export function MessageProtectionDetails({ protection, headers = {} }: { protection?: MessageProtection; headers?: ProtectedHeaders }) {
   const arrival = protection === "arrival";
   const readable = recipients(headers.readableRecipients);
   const encrypted = recipients(headers.encryptedRecipients);
   // Our own Sent copy says how each copy went out. It can only take the claim below back.
+  // Callers pass headers only for a message in Sent.
   if (readable.any) {
     return (
       <details className="email-reader-protection">

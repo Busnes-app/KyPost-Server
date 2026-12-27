@@ -17,7 +17,7 @@ import { clearPGPSession, loadPGPSession } from "./lib/pgpSession";
 import { setContactSession } from "./lib/contactBook";
 import { KeyringLockedPage, KeyringRetryPage, forgetKeyring, useHostedKeyring } from "./components/HostedKeyring";
 import { dropPushSubscription, renewPushSubscription } from "./lib/browserPush";
-import { finishSignOutWipe, wipeForSignOut } from "./lib/hostedKeyring";
+import { EXPORT_PAGE, finishSignOutWipe, startHostedSignIn, wipeForSignOut } from "./lib/hostedKeyring";
 import { attachArchiveReencryptWatcher } from "./lib/pgpArchiveReencrypt";
 import { LoginPage } from "./pages/LoginPage";
 import { ReauthGate, clearReauth } from "./components/ReauthGate";
@@ -94,6 +94,8 @@ function accountDisplayName(auth: AuthState, mailboxes: UserMailbox[]): string {
   return username;
 }
 
+const MAILBOXES_RETRY_MS = 10_000;
+
 export function App() {
   const location = useLocation();
   const navigate = useNavigate();
@@ -113,13 +115,15 @@ export function App() {
   const [stillUnavailable, setStillUnavailable] = useState(false);
   // The caller's mailboxes and the selected one ("" is the primary); see app/mailboxes.ts.
   const [mailboxes, setMailboxes] = useState<UserMailbox[]>([]);
+  // False until the list was read: an empty one then means an external account.
+  const [mailboxesKnown, setMailboxesKnown] = useState(false);
   const [selectedMailbox, setSelectedMailbox] = useState("");
   const [mailboxesVersion, setMailboxesVersion] = useState(0);
   const [mailboxNotice, setMailboxNotice] = useState("");
   const [suiteApps, setSuiteApps] = useState<SuiteApp[]>([]);
   const meetingOrigin = calendarOrigin(suiteApps);
   const elementOrigin = chatOrigin(suiteApps);
-  const compose = useCompose({ userId: auth?.userId, mailboxes, outboundFiles: auth?.outboundFiles, hosted: Boolean(auth?.nativeOnly) });
+  const compose = useCompose({ userId: auth?.userId, mailboxes, mailboxesKnown, outboundFiles: auth?.outboundFiles, hosted: Boolean(auth?.nativeOnly) });
   // The compose deep link (lib/composeLink.ts): /compose holds it, and the first
   // signed-in page opens it as a new draft.
   // A link never autosaves over the tab's earlier unsent draft (it opens with autosave off instead).
@@ -307,7 +311,12 @@ export function App() {
   async function startExport() {
     setExportError("");
     try {
-      const { authorizeUrl } = await postJSON<{ authorizeUrl: string }>("/api/auth/oidc/login", { returnTo: "/settings/account?tab=export" });
+      // With this browser's key request, so that the page can open the encrypted contacts too.
+      const { issuerUrl } = await getJSON<{ issuerUrl?: string }>("/api/auth/sso-config?browser=1");
+      return await startHostedSignIn(EXPORT_PAGE, issuerUrl ?? "");
+    } catch { /* no site storage or no engine: the mail can still be downloaded */ }
+    try {
+      const { authorizeUrl } = await postJSON<{ authorizeUrl: string }>("/api/auth/oidc/login", { returnTo: EXPORT_PAGE });
       const url = new URL(authorizeUrl);
       if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("not a web address");
       window.location.assign(url.href);
@@ -378,15 +387,18 @@ export function App() {
     const userId = auth?.authenticated ? auth.userId : undefined;
     if (!userId) {
       setMailboxes([]);
+      setMailboxesKnown(false);
       return;
     }
     let live = true;
+    let retry = 0;
     getJSON<unknown>("/api/mailboxes")
       .then((data) => readMailboxes(data, userId))
       .then(
         (list) => {
           if (!live) return;
           setMailboxes(list);
+          setMailboxesKnown(true);
           if (selectedMailboxId() && !list.some((m) => m.id === selectedMailboxId())) {
             fallBackToPrimary("This mailbox is no longer available. Showing your primary mailbox.");
           }
@@ -394,13 +406,17 @@ export function App() {
         () => {
           if (!live) return;
           setMailboxes([]);
+          setMailboxesKnown(false);
           if (selectedMailboxId()) {
             fallBackToPrimary("Your mailboxes could not be loaded. Showing your primary mailbox.");
           }
+          // A message waiting for its From has no address to offer until the list is here.
+          retry = window.setTimeout(() => setMailboxesVersion((v) => v + 1), MAILBOXES_RETRY_MS);
         }
       );
     return () => {
       live = false;
+      window.clearTimeout(retry);
     };
   }, [auth?.authenticated, auth?.userId, mailboxesVersion]);
 
@@ -977,7 +993,7 @@ export function App() {
 
   return (
     <AuthContext.Provider value={auth}>
-    <MailboxContext.Provider value={{ mailboxes, selected: selectedMailbox }}>
+    <MailboxContext.Provider value={{ mailboxes, selected: selectedMailbox, known: mailboxesKnown }}>
     <div className="ky-app">
       <header className="ky-sidebar">
         <div className="ky-mobile-head">

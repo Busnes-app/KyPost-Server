@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -43,6 +45,16 @@ var admitFenceHook func(released bool)
 func (s *LifecycleStore) AdmitOpenMailbox(ctx context.Context, stateRoot, issuer, userID, mailboxID string, accounts *users.Store, held *mailbox.Prepared) (NativeAssignment, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	if shared, err := dbbackend.ServesShared(ctx); err != nil {
+		return NativeAssignment{}, err
+	} else if shared && !s.offline && mailboxID == userID && !state.HasHeldFence(ctx) {
+		// The sign-in identity comes from the account's own row, never from the caller.
+		u, err := accounts.Get(userID)
+		if err != nil {
+			return NativeAssignment{}, err
+		}
+		return s.admitOpenMailboxShared(ctx, stateRoot, issuer, u, mailboxID)
+	}
 	if a, handled, err := s.admitOpenMailboxTablePG(ctx, stateRoot, issuer, userID, mailboxID); handled {
 		return a, err
 	}

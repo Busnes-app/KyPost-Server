@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { getBytes, postJSON } from "../../api/client";
+import { plusBase } from "../../lib/addressText";
 import type { AttachmentInfo } from "./types";
 import { answerByMail, answerThroughKyCalendar, parseInvite, partType, priorAnswer, recordAnswer, rsvpAttendee, rsvpMail, type Invite, type InviteEvent, type Partstat, type PriorAnswer } from "./invite";
 import { CALENDAR_NAME } from "../../brand";
@@ -16,9 +17,14 @@ type Props = {
   phishing: boolean;
   /** The user's addresses for this mailbox, primary first. */
   ownAddresses: string[];
+  /** The masked ones among them. */
+  masked?: string[];
+  /** The delivery receipt's recipients; none without a receipt. */
+  deliveredTo?: string[];
 };
 
 const answers: [Partstat, string][] = [["ACCEPTED", "Accept"], ["TENTATIVE", "Maybe"], ["DECLINED", "Decline"]];
+const noAddress = "No address of yours can answer this invitation.";
 const answered: Record<Partstat, string> = { ACCEPTED: "accepted", TENTATIVE: "answered maybe", DECLINED: "declined" };
 
 function changedText(changed: string[]): string {
@@ -41,7 +47,7 @@ function when(e: InviteEvent): string {
 // answers it through KyCalendar, falling back to an iTIP REPLY by mail when
 // KyCalendar is off. Every value is sender-controlled and rendered as text.
 // Render it keyed by message so no state carries over to another message.
-export function InviteCard({ attachment, query, messageId, folder, sender, phishing, ownAddresses }: Props) {
+export function InviteCard({ attachment, query, messageId, folder, sender, phishing, ownAddresses, masked, deliveredTo }: Props) {
   const [invite, setInvite] = useState<Invite | null>(null);
   const [reload, setReload] = useState(0);
   const [phase, setPhase] = useState<"idle" | "busy" | "confirm" | "conflict" | "done" | "stuck">("idle");
@@ -60,7 +66,7 @@ export function InviteCard({ attachment, query, messageId, folder, sender, phish
     };
   }, [query, attachment.index, reload]);
 
-  const attendeeKey = invite ? rsvpAttendee(invite.event, ownAddresses) : "";
+  const attendeeKey = invite ? rsvpAttendee(invite.event, ownAddresses, deliveredTo, masked) : "";
   useEffect(() => {
     let live = true;
     setPrior({ kind: "none" });
@@ -78,6 +84,8 @@ export function InviteCard({ attachment, query, messageId, folder, sender, phish
   const offersRsvp = invite.method === "REQUEST" && e.canReply
     && partType(attachment) === "text/calendar" && attachment.calendarMethod === "REQUEST";
   const attendee = attendeeKey;
+  // The calendar answers from the account's address, so a masked one always answers by mail.
+  const byMail = (masked ?? []).some((a) => [attendee, plusBase(attendee)].some((b) => b.toLowerCase() === a.toLowerCase()));
   let joinHost = "";
   try {
     joinHost = e.conference && !cancelled ? new URL(e.conference).hostname : "";
@@ -88,8 +96,16 @@ export function InviteCard({ attachment, query, messageId, folder, sender, phish
 
   async function answer(partstat: Partstat) {
     setChoice(partstat);
-    setPhase("busy");
+    if (!attendee && masked?.length) {
+      setStatus(noAddress);
+      return;
+    }
     setStatus("");
+    if (byMail) {
+      setPhase("confirm");
+      return;
+    }
+    setPhase("busy");
     const result = await answerThroughKyCalendar(postJSON, { messageId, mailbox: folder, index: attachment.index, partstat });
     if (result.kind === "answered") {
       remember(partstat);
@@ -108,7 +124,7 @@ export function InviteCard({ attachment, query, messageId, folder, sender, phish
     const mail = rsvpMail(e, attendee, choice, new Date());
     if (!mail) {
       setPhase("idle");
-      setStatus("No address of yours can answer this invitation.");
+      setStatus(noAddress);
       return;
     }
     setPhase("busy");
@@ -146,7 +162,7 @@ export function InviteCard({ attachment, query, messageId, folder, sender, phish
       {offersRsvp && phase === "confirm" ? (
         <div className="invite-card-actions">
           <p className="invite-card-note">
-            {noEvent ? `${CALENDAR_NAME} has no event for this invitation` : `${CALENDAR_NAME} is not in use for this mailbox`}, so your answer goes to {e.organizer} as an unencrypted, unsigned email.
+            {byMail ? "Your answer goes" : `${noEvent ? `${CALENDAR_NAME} has no event for this invitation` : `${CALENDAR_NAME} is not in use for this mailbox`}, so your answer goes`} to {e.organizer} as an unencrypted, unsigned email{attendee ? ` from ${attendee}` : ""}.
           </p>
           <button type="button" onClick={() => void sendByMail()}>Send answer</button>
           <button type="button" onClick={() => setPhase("idle")}>Cancel</button>

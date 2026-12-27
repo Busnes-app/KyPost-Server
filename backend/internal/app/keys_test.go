@@ -18,6 +18,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
 	"github.com/Busnes-app/kypost-server/backend/internal/replica"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -125,6 +126,43 @@ func TestTableModeRequiresProvisionedKeysAndCreatesNone(t *testing.T) {
 	release()
 	if _, err := cryptutil.LoadOrCreateKey(lazy); err != nil {
 		t.Fatal("after release a key is created lazily again", err)
+	}
+}
+
+// calendar-hash.key is optional, but where it is, it is the same: servers with different ones would
+// not know each other's hashes.
+func TestReplicaFingerprintTakesTheCalendarKeyOncePresent(t *testing.T) {
+	secretDir := t.TempDir()
+	if _, ok := replicaSignerFiles(secretDir, false)[kycalendar.TagsKeyFile]; ok {
+		t.Fatal("a missing key is required")
+	}
+	totp := filepath.Join(secretDir, "totp-secret.key")
+	if _, err := cryptutil.LoadOrCreateKey(totp); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(t.TempDir(), "elsewhere")
+	fingerprint := func(path, body string) map[string]string {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		file := replicaSignerFiles(secretDir, false)[kycalendar.TagsKeyFile]
+		if file != path {
+			t.Fatalf("reads %q, want %q", file, path)
+		}
+		fp, err := replica.Fingerprint(totp, func(string) string { return "" }, map[string]string{kycalendar.TagsKeyFile: file})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fp
+	}
+	a := fingerprint(filepath.Join(secretDir, kycalendar.TagsKeyFile), "a")
+	t.Setenv("KYPOST_CALENDAR_HASH_KEY_FILE", moved)
+	if diff := replica.Diff(a, fingerprint(moved, "b")); len(diff) != 1 || diff[0] != kycalendar.TagsKeyFile {
+		t.Fatalf("another key differs as %v", diff)
+	}
+	if diff := replica.Diff(a, fingerprint(moved, "a")); len(diff) != 0 {
+		t.Fatalf("the same key elsewhere differs as %v", diff)
 	}
 }
 

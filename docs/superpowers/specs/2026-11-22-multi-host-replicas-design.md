@@ -2138,7 +2138,8 @@ each mailbox's prefix and deletes:
 - an unnamed object (no `bodies` row, no tombstone) once the body retention has passed since it
   was first seen unnamed (`body_orphans(object, seen_at)`, dropped when a row names it again).
 
-*Default:* body retention 30 days, until K open question 7 fixes the capsule retention. It must
+*Default:* body retention 30 days, until K open question 7 fixes the capsule retention (now 15
+days: the 14-day recovery window and one more, `mailbox.BodyRetention`). It must
 be at least the capsule retention, so that any capsule within retention, restored in any order,
 names only objects that still exist. The clocks are the database's, never the provider's
 `LastModified`, which the shared client documents as untrusted for age.
@@ -2213,7 +2214,8 @@ and locally, on SQLite and PostgreSQL where the store runs on both:
 
 ## MH11 object storage as built (2026-11-27)
 
-Built from the amendment above, on its defaults (threshold 128 KiB, body retention 30 days).
+Built from the amendment above, on its defaults (threshold 128 KiB, body retention 30 days, since
+2026-12-25 15 days).
 
 - **`vol.Object`** (`vol/object.go`), the third `vol.Vol`, over ky-primitives `s3` (v0.12.0, no
   new dependency). It checks a key's shape and cell before any request (`ErrPath`, `ErrCell`).

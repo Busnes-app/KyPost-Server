@@ -44,7 +44,7 @@ var (
 
 func syncWebhookConcurrency() int {
 	if dbbackend.Postgres() {
-		if n, err := dbbackend.PoolSize(); err == nil && n > 0 {
+		if n, err := dbbackend.StorePoolSize(); err == nil && n > 0 {
 			return max(2, n/4)
 		}
 	}

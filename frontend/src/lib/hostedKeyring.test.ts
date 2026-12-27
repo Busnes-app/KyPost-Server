@@ -65,7 +65,7 @@ vi.mock("../api/pgp", async (original) => ({
   upgradePGPToPQC: vi.fn(async (input: Record<string, unknown>) => {
     calls.push({ path: "/api/pgp/identity/pqc", body: input });
     if (failPqc) throw new Error("network");
-    user = { ...user, publicKeyV6: input.publicKeyV6 as string, wrappedPrivateKey: input.wrapped as string, keyring: input.keyring as never, pgpRevision: 2 };
+    user = { ...user, publicKeyV6: (input.publicKeyV6 as string | undefined) ?? user.publicKeyV6, wrappedPrivateKey: input.wrapped as string, keyring: input.keyring as never, pgpRevision: 2 };
     return { ok: true, pgpRevision: 2 };
   }),
 }));
@@ -135,6 +135,9 @@ describe("hosted keyring", () => {
     // The stored copies open to v4+v6 and fail under a wrong user or key version.
     const ring = await parseKeyring(await mod.openWrapped(SCOPE, kekRecord!, pqc.wrapped));
     expect(ring.activeKeys.map((k) => k.info.version).sort()).toEqual([4, 6]);
+    // The secret for hidden addresses is there from the start, named, and in no list of mail keys.
+    expect(ring.addressSecrets.map((k) => k.info.fingerprint)).toEqual([user.keyring!.addressSecret]);
+    expect(ring.keys).toHaveLength(2);
     expect(await mod.openWrapped(SCOPE, kekRecord!, pqc.recoveryEnvelope, "mail-recovery")).toBe(await mod.openWrapped(SCOPE, kekRecord!, pqc.wrapped));
     await expect(mod.openWrapped({ ...SCOPE, userId: "someone-else" }, kekRecord!, pqc.wrapped)).rejects.toThrow();
     await expect(mod.openWrapped(SCOPE, { ...kekRecord!, key_version: 2 }, pqc.wrapped)).rejects.toThrow();
@@ -152,6 +155,110 @@ describe("hosted keyring", () => {
     const reopened = await parseKeyring(vault.requireUnlockedKeyMaterial());
     expect(reopened.activeKeys.map((k) => k.info.version).sort()).toEqual([4, 6]);
     expect((await import("./pgpSession")).pgpSessionState().unlocked).toBe(true);
+  });
+
+  it("never adds the address secret to an existing account by itself, and adds it once when asked", async () => {
+    const { mod } = await handoff();
+    await mod.bringUpHostedKeyring(SCOPE);
+    // As an earlier version, or a phone app, left it.
+    const full = JSON.parse(await mod.openWrapped(SCOPE, kekRecord!, user.wrappedPrivateKey)) as { keys: { fingerprint: string }[]; keyFingerprints: string[] };
+    const secret = user.keyring!.addressSecret!;
+    const without = JSON.stringify({ ...full, keys: full.keys.filter((k) => k.fingerprint !== secret), keyFingerprints: full.keyFingerprints.filter((f) => f !== secret) });
+    const old = await parseKeyring(without);
+    if (old.kind !== "keyring") throw new Error("ring required");
+    user = { ...user, wrappedPrivateKey: await mod.sealWrapped(SCOPE, kekRecord!, without), keyring: old.metadata };
+    calls = [];
+    await mod.bringUpHostedKeyring(SCOPE);
+    expect(mod.keyringStatus()).toEqual({ status: "ready" });
+    expect(calls).toEqual([]);
+
+    failPqc = true;
+    await expect(mod.addHostedAddressSecret(SCOPE)).rejects.toThrow("network");
+    expect(user.keyring!.addressSecret).toBeUndefined();
+    failPqc = false;
+    calls = [];
+    await mod.addHostedAddressSecret(SCOPE);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body.publicKeyV6).toBeUndefined();
+    const ring = await parseKeyring(await mod.openWrapped(SCOPE, kekRecord!, user.wrappedPrivateKey));
+    expect(ring.keys.map((k) => k.armored)).toEqual(old.keys.map((k) => k.armored));
+    expect(ring.addressSecrets.map((k) => k.info.fingerprint)).toEqual([user.keyring!.addressSecret]);
+    expect(await mod.openWrapped(SCOPE, kekRecord!, calls[0].body.recoveryEnvelope as string, "mail-recovery")).toBe(await mod.openWrapped(SCOPE, kekRecord!, user.wrappedPrivateKey));
+    // A second tab finds it done.
+    await mod.addHostedAddressSecret(SCOPE);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("keeps the first browser's secret when two set the account up at once", async () => {
+    const { mod } = await handoff();
+    await mod.bringUpHostedKeyring(SCOPE);
+    const winner = user;
+    const { upgradePGPToPQC } = await import("../api/pgp");
+    // This browser still sees the account without its v6 certificate; its write comes second.
+    const v4Only = { ...user, publicKeyV6: undefined, keyring: undefined, pgpRevision: 1, wrappedPrivateKey: calls[2].body.wrapped as string };
+    user = v4Only;
+    vi.mocked(upgradePGPToPQC).mockImplementationOnce(async () => { user = winner; throw new HttpError("revision changed", 409, null); });
+    await mod.ensureMailKey(SCOPE, kekRecord!).catch(() => undefined);
+    expect(user).toBe(winner);
+    await mod.ensureMailKey(SCOPE, kekRecord!);
+    expect(mod.keyringStatus()).toEqual({ status: "ready" });
+    const { requireUnlockedKeyMaterial } = await import("./keyVault");
+    expect((await parseKeyring(requireUnlockedKeyMaterial())).addressSecrets[0].info.fingerprint).toBe(winner.keyring!.addressSecret);
+  });
+
+  it("keeps the key handed over for an export in the page's memory only, and sets nothing up", async () => {
+    const { mod } = await handoff();
+    expect(await mod.bringUpExportKey(SCOPE)).toBe(true);
+    expect(mod.hasPresentExportKey()).toBe(true);
+    expect(kekRecord).toBeUndefined();
+    expect(seeds.size).toBe(0);
+    expect(calls.map((c) => c.path)).toEqual(["/api/auth/oidc/login", "/api/auth/sso/keyring-binding"]);
+    // Dropped once access has ended, and gone with the page.
+    mod.dropExportKey();
+    expect(await mod.bringUpExportKey(SCOPE)).toBe(false);
+    expect(mod.hasPresentExportKey()).toBe(false);
+  }, 30_000);
+
+  it("drops the key of an export at a sign-out and with the page, also one still being claimed", async () => {
+    const heard = new Map<string, () => void>();
+    vi.stubGlobal("addEventListener", (type: string, listener: () => void) => heard.set(type, listener));
+    for (const drop of [(mod: typeof import("./hostedKeyring")) => mod.wipeForSignOut(), () => heard.get("pagehide")!()]) {
+      calls = [];
+      const { mod } = await handoff();
+      expect(await mod.bringUpExportKey(SCOPE)).toBe(true);
+      await drop(mod);
+      expect(mod.hasPresentExportKey()).toBe(false);
+      calls = [];
+      const { mod: next } = await handoff();
+      const claiming = next.bringUpExportKey(SCOPE);
+      await drop(next);
+      expect(await claiming).toBe(false);
+    }
+  }, 30_000);
+
+  it("leaves a key from before in this browser, whatever an export's sign-in brings", async () => {
+    const kept = { scope: [SCOPE.issuer, SCOPE.orgId, SCOPE.userId, SCOPE.clientId], keyring_version: "1", key_version: 1, cachedAt: 1,
+      kek: await crypto.subtle.importKey("raw", new Uint8Array(32), "HKDF", false, ["deriveKey", "deriveBits"]) } as CachedKek;
+    kekRecord = kept;
+    const { mod } = await handoff();
+    expect(await mod.bringUpExportKey(SCOPE)).toBe(true);
+    expect(mod.hasPresentExportKey()).toBe(true);
+    mod.dropExportKey();
+    expect(kekRecord).toBe(kept);
+    calls = [];
+    const again = await handoff({ tamperCode: true });
+    expect(await again.mod.bringUpExportKey(SCOPE)).toBe(true);
+    expect(again.mod.hasPresentExportKey()).toBe(false);
+    expect(kekRecord).toBe(kept);
+  }, 30_000);
+
+  it("says why a sign-in for the key could not start", async () => {
+    const mod = await import("./hostedKeyring");
+    const { KeyringError } = await import("../ky-ui/keyring.js");
+    const { PgpEngineLoadError } = await import("./pgpEngine");
+    for (const e of [new KeyringError("storage_unavailable"), new DOMException("no", "SecurityError")]) expect(mod.signInFailure(e)).toMatch(/Allow site storage/);
+    expect(mod.signInFailure(new PgpEngineLoadError())).toMatch(/engine could not load/);
+    for (const e of [new TypeError("Failed to fetch"), new HttpError("no", 503, null)]) expect(mod.signInFailure(e)).toMatch(/Check your connection/);
   });
 
   it("stops on the engine's own message, claiming and saving nothing, when the engine cannot load; a later try finishes", async () => {

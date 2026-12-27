@@ -111,6 +111,11 @@ func (s *Server) requireMemberEncryption(ctx context.Context, caller AuthContext
 // DeliverySealed asks the rule again for a stored delivery that is about to go out (sso
 // NativeOutbound.Sealed). Under report everything goes, counted once when it was stored.
 func (s *Server) DeliverySealed(ctx context.Context, d mailbox.OutboundDelivery) (bool, error) {
+	if d.Class != "" { // calendar mail, whatever KYPOST_INTERNAL_ENCRYPTION says
+		if fits, err := s.calendarClassFits(ctx, d.Class, d.Recipients); err != nil || !fits {
+			return false, err
+		}
+	}
 	if !s.encryptedOnly() {
 		return true, nil
 	}

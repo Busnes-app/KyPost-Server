@@ -46,7 +46,7 @@ func TestPreparePostgresPublishesAtomically(t *testing.T) {
 	}
 }
 
-// MH7: in table mode, PrepareAccount, ValidatePreparedAccount, ConvergeLimits, and Open
+// MH7: in table mode, PrepareAccountStorageContext, FinishAccountContext, ValidatePreparedAccount, ConvergeLimits, and Open
 // store native-mailbox.json in the documents table and create nothing on the host's disk.
 func TestPrepareTableModeWritesNothingToHostDisk(t *testing.T) {
 	dbbackend.RequirePostgres(t)
@@ -76,7 +76,7 @@ func TestPrepareTableModeWritesNothingToHostDisk(t *testing.T) {
 	limits := preparationLimits()
 
 	// Phase 1 (before accounts row exists): PrepareAccountStorageContext creates
-	// mailbox.db + state.db without writing native-mailbox.json or touching disk.
+	// pending mailbox.db + state.db without writing native-mailbox.json or touching disk.
 	stagedSource, err := PrepareAccountStorageContext(context.Background(), stateRoot, owner, "one@example.test", limits)
 	if err != nil || stagedSource == "" {
 		t.Fatalf("PrepareAccountStorageContext in table mode: source=%q err=%v", stagedSource, err)
@@ -91,14 +91,14 @@ func TestPrepareTableModeWritesNothingToHostDisk(t *testing.T) {
 		t.Fatalf("seed accounts row: %v", err)
 	}
 
-	// Phase 2 (after accounts row commits): PrepareAccount writes native-mailbox.json
-	// into the documents table (locking accounts FOR KEY SHARE) and returns the same source.
-	source, err := PrepareAccount(stateRoot, owner, "one@example.test", limits)
+	// Phase 2 (after accounts row commits): FinishAccountContext settles the schemas and
+	// writes native-mailbox.json into the documents table (locking accounts FOR KEY SHARE).
+	source, err := FinishAccountContext(t.Context(), stateRoot, owner, "one@example.test", limits, stagedSource)
 	if err != nil || source != stagedSource {
-		t.Fatalf("PrepareAccount in table mode: source=%q want=%q err=%v", source, stagedSource, err)
+		t.Fatalf("FinishAccountContext in table mode: source=%q want=%q err=%v", source, stagedSource, err)
 	}
 	if entries, err := os.ReadDir(stateRoot); err != nil || len(entries) != 0 {
-		t.Fatalf("table-mode PrepareAccount touched host disk: entries=%v err=%v", entries, err)
+		t.Fatalf("table-mode FinishAccountContext touched host disk: entries=%v err=%v", entries, err)
 	}
 	if _, err := vol.OpenDocument(filepath.Join(dir, preparationFile)).Read(); err != nil {
 		t.Fatalf("native-mailbox.json missing from documents table: %v", err)
@@ -161,14 +161,15 @@ func TestPreparedCheckTableModeVerifiesAndDetectsMutation(t *testing.T) {
 	defer unmount()
 
 	owner, limits := preparationOwner(), preparationLimits()
-	if _, err := PrepareAccountStorageContext(context.Background(), stateRoot, owner, "one@example.test", limits); err != nil {
+	built, err := PrepareAccountStorageContext(context.Background(), stateRoot, owner, "one@example.test", limits)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`INSERT INTO accounts (id, username, record) VALUES (?, ?, ?)`,
 		owner.Mailbox, "one", `{"id":"`+owner.Mailbox+`","orgId":""}`); err != nil {
 		t.Fatal(err)
 	}
-	source, err := PrepareAccount(stateRoot, owner, "one@example.test", limits)
+	source, err := FinishAccountContext(t.Context(), stateRoot, owner, "one@example.test", limits, built)
 	if err != nil {
 		t.Fatal(err)
 	}

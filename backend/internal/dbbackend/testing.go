@@ -57,6 +57,16 @@ func RequirePostgres(t testing.TB) {
 // using it must not run in parallel with other store tests of the same binary.
 func FreshDatabaseForTest(t testing.TB) string {
 	t.Helper()
+	fresh := NewDatabaseForTest(t)
+	UseDatabaseForTest(t, fresh)
+	return fresh
+}
+
+// NewDatabaseForTest creates the database of FreshDatabaseForTest and leaves this process where
+// it is: work an earlier test left behind (Owe) would create the catalog in a database that must
+// still be empty when it is provisioned. UseDatabaseForTest follows.
+func NewDatabaseForTest(t testing.TB) string {
+	t.Helper()
 	if !testing.Testing() {
 		panic("dbbackend: test hook called outside a test binary")
 	}
@@ -78,18 +88,24 @@ func FreshDatabaseForTest(t testing.TB) string {
 		t.Fatal(err)
 	}
 	u.Path = "/" + name
-	fresh := u.String()
-	SetURLForTest(t, fresh)
-	productionNames.Store(true)
 	t.Cleanup(func() {
-		productionNames.Store(false)
+		sharedLayoutSeen.Store(false) // seen in this database only
 		db, err := sql.Open("pgx", base)
 		if err == nil {
 			_, _ = db.Exec(`DROP DATABASE IF EXISTS ` + name + ` WITH (FORCE)`)
 			_ = db.Close()
 		}
 	})
-	return fresh
+	return u.String()
+}
+
+// UseDatabaseForTest points this process at a NewDatabaseForTest database, with production
+// schema names, until the test ends.
+func UseDatabaseForTest(t testing.TB, rawURL string) {
+	t.Helper()
+	SetURLForTest(t, rawURL)
+	productionNames.Store(true)
+	t.Cleanup(func() { productionNames.Store(false) })
 }
 
 // LockTimeoutForTest makes this process's connections wait at most lock for a lock, as the
@@ -232,7 +248,7 @@ func SetURLForTest(t testing.TB, rawURL string) {
 				keyHoldSlots.Delete(p)
 			}
 		}
-		catalog, ready, selected = nil, false, s
+		catalog, ready, served, selected = nil, false, false, s
 		mu.Unlock()
 		for _, p := range left {
 			p.Close()
@@ -246,12 +262,31 @@ func SetURLForTest(t testing.TB, rawURL string) {
 		s := load()
 		old = &s
 	}
-	swap(&selection{url: rawURL}, "")
+	swap(&selection{url: rawURL, tenant: rawURL}, "")
 	own := rawURL // the pool this test opens goes with it, also back to SQLite
 	if opened || rawURL == old.url {
 		own = ""
 	}
 	t.Cleanup(func() { swap(old, own) })
+}
+
+// SetURLsForTest is SetURLForTest with the shared_v2 layout's two roles: the stores' handles
+// as system and scoped transactions as tenant.
+func SetURLsForTest(t testing.TB, system, tenant string) {
+	t.Helper()
+	SetURLForTest(t, system)
+	mu.Lock()
+	selected.tenant = tenant
+	mu.Unlock()
+	t.Cleanup(func() {
+		mu.Lock()
+		p := pools[tenant]
+		delete(pools, tenant)
+		mu.Unlock()
+		if p != nil {
+			p.Close()
+		}
+	})
 }
 
 // BubblePoolForTest gives a synctest bubble connections of its own. Call it
@@ -284,7 +319,7 @@ func BubblePoolForTest(t *testing.T) {
 	own := u.String()
 	mu.Lock()
 	old, oldCatalog, oldReady := selected, catalog, ready
-	selected, catalog, ready = &selection{url: own}, nil, false
+	selected, catalog, ready = &selection{url: own, tenant: own}, nil, false
 	sweptURLs[own] = true // same database: the outer URL's sweep already ran
 	mu.Unlock()
 	t.Cleanup(func() {
@@ -319,7 +354,7 @@ func ReloadForTest(t testing.TB) {
 		if catalog != nil {
 			_ = catalog.Close()
 		}
-		catalog, ready, selected = nil, false, s
+		catalog, ready, served, selected = nil, false, false, s
 	}
 	reset(nil)
 	t.Cleanup(func() { reset(old) })
@@ -429,4 +464,12 @@ func KindsForTest() []Kind {
 	kindsMu.Lock()
 	defer kindsMu.Unlock()
 	return slices.SortedFunc(maps.Values(kinds), func(a, b Kind) int { return strings.Compare(a.Name, b.Name) })
+}
+
+// KnowFixedDDLForTest makes digest one that an earlier release ran on schema, until the test
+// ends.
+func KnowFixedDDLForTest(t testing.TB, schema, digest string) {
+	was := fixedDDL
+	fixedDDL = schema + " " + digest + "\n" + was
+	t.Cleanup(func() { fixedDDL = was })
 }

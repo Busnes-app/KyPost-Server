@@ -1,78 +1,16 @@
 import { test, expect } from '@playwright/test';
-import { readFileSync } from 'node:fs';
-import { ADMIN, PROTECTION_IMAP_PORT } from './setup.mjs';
+import { prepareMailbox, unlockVault } from './mailbox.mjs';
+import { ADMIN } from './setup.mjs';
 
 test.use({ hasTouch: true });
 test.skip(!process.env.KYPOST_BROWSER_IMAP_REPO, 'requires the local demo IMAP fixture');
 
-const privateKey = readFileSync(new URL('../../testdata/openpgp-v6/v4.sec.asc', import.meta.url), 'utf8');
-
 const PLACEHOLDER = '[Encrypted] Email sent by Krotri Mail';
 const copies = Number(process.env.KYPOST_BROWSER_LIST_COPIES || 0);
 
-/** Points the admin at the fixture IMAP account, imports the fixture key and waits for the mail, once. */
-async function prepare(page) {
-  await page.goto('/read');
-  const configured = await page.evaluate(async (port) => {
-    const csrf = decodeURIComponent(document.cookie.match(/(?:^|; )csrf_token=([^;]*)/)?.[1] ?? '');
-    const r = await fetch('/api/imap/config', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
-      body: JSON.stringify({ host: 'localhost', port, username: 'lock-fixture@example.test', password: 'browser-fixture', mailbox: 'INBOX' }),
-    });
-    return { status: r.status, body: await r.text() };
-  }, PROTECTION_IMAP_PORT);
-  expect(configured.status, configured.body).toBe(200);
-
-  const hasKey = await page.evaluate(async () => Boolean((await (await fetch('/api/pgp/bootstrap')).json()).fingerprint));
-  if (!hasKey) {
-    await page.goto('/settings/account?tab=mail');
-    const gate = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Confirm it is you' }) });
-    await gate.getByLabel('Account password').fill(ADMIN.password);
-    await gate.getByRole('button', { name: 'Continue', exact: true }).click();
-    await page.getByRole('button', { name: 'Import existing key' }).click();
-    await page.getByLabel('Armored private key').fill(privateKey);
-    await page.getByRole('button', { name: 'Import', exact: true }).click();
-    const prompt = page.getByRole('dialog', { name: 'Enter your account password' });
-    await prompt.getByLabel('Account password').fill(ADMIN.password);
-    await prompt.getByRole('button', { name: 'Continue' }).click();
-    await expect(page.getByText('PGP identity imported and encrypted with your account password.')).toBeVisible();
-  }
-
-  // The first poll otherwise lands up to 90 s after start, so the first test
-  // after a cold server would find an empty list. Ask for one now, then wait
-  // until every fixture message (five, plus two per seeded copy) is listed.
-  const want = 5 + 2 * copies;
-  await expect.poll(async () => page.evaluate(async () => {
-    const csrf = decodeURIComponent(document.cookie.match(/(?:^|; )csrf_token=([^;]*)/)?.[1] ?? '');
-    await fetch('/api/admin/mail/poll-now', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: '{}' });
-    const r = await fetch('/api/inbox?limit=500&bodies=0');
-    if (!r.ok) return 0;
-    const data = await r.json();
-    return Object.values(data.byTab ?? {}).flat().filter((m) => /@example\.test>?$/.test(m.sender)).length;
-  }), { message: `waiting for ${want} fixture messages to be listed`, timeout: 180_000, intervals: [2_000, 5_000] }).toBeGreaterThanOrEqual(want);
-
-  // A listed message is labelled afterwards, about three a second on a cold
-  // server; until then it sits in Uncategorized rather than in the tab a test
-  // opens, so whichever test ran first used to fail. Wait for every one.
-  await expect.poll(async () => page.evaluate(async () => {
-    const r = await fetch('/api/inbox?limit=500&bodies=0');
-    if (!r.ok) return -1;
-    const data = await r.json();
-    return (data.byTab?.Uncategorized ?? []).filter((m) => /@example\.test>?$/.test(m.sender)).length;
-  }), { message: 'waiting for every fixture message to be labelled', timeout: 180_000, intervals: [2_000, 5_000] }).toBe(0);
-}
-
-/** Opening an encrypted message asks for the vault; this answers it. */
-async function unlockVault(page) {
-  const unlock = page.getByRole('dialog', { name: 'Unlock your PGP key' });
-  await expect(unlock).toBeVisible();
-  await unlock.getByLabel('Account password').fill(ADMIN.password);
-  await unlock.getByRole('button', { name: 'Unlock', exact: true }).click();
-}
-
 test('reader explains sender encryption and arrival sealing after opening the ciphertext', async ({ page }, info) => {
   test.skip(copies > 0, 'the extra copies make sender names ambiguous');
-  await prepare(page);
+  await prepareMailbox(page, 5 + 2 * copies);
   await page.goto('/read');
   const reader = page.locator('.email-reader-backdrop');
   const lock = reader.locator('.email-reader-protection');
@@ -116,7 +54,7 @@ test('reader explains sender encryption and arrival sealing after opening the ci
 
 test('the inbox list shows the real subject, snippet and sender of encrypted mail', async ({ page }, info) => {
   test.skip(copies > 0, 'the extra copies make sender names ambiguous');
-  await prepare(page);
+  await prepareMailbox(page, 5 + 2 * copies);
   // Riley's HTML body asks for remote images, a srcset, a CSS background and a
   // stylesheet, all on pixel.invalid; Quinn's is bare HTML with no declared
   // type, asking for an image and a background there. Listing them must fetch
@@ -156,7 +94,7 @@ test('the inbox list shows the real subject, snippet and sender of encrypted mai
 test('list decryption of a few hundred messages keeps the page responsive', async ({ page }, info) => {
   test.skip(copies < 20, 'set KYPOST_BROWSER_LIST_COPIES (150 for a ~300-message mailbox)');
   test.setTimeout(300_000);
-  await prepare(page);
+  await prepareMailbox(page, 5 + 2 * copies);
   await page.addInitScript(() => {
     window.__longTasks = [];
     new PerformanceObserver((l) => window.__longTasks.push(...l.getEntries().map((e) => e.duration))).observe({ type: 'longtask', buffered: true });

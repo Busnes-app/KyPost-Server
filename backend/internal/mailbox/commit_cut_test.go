@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
@@ -338,7 +339,7 @@ func TestReleasedDeliveryCanBeReturned(t *testing.T) {
 				told := 0
 				held := claim()
 				for _, want := range []string{"submitting", "failed", "failed"} {
-					err := s.ReturnOutbound(t.Context(), master, id, []int{0}, func(mailbox.OutboundJob, []int, bool, bool) []byte {
+					err := s.ReturnOutbound(t.Context(), master, id, []int{0}, time.Now(), func(mailbox.OutboundJob, mailbox.Returned) []byte {
 						told++
 						return []byte("From: alice@example.test\r\nTo: alice@example.test\r\nSubject: returned\r\nDate: Tue, 22 Dec 2026 11:00:00 +0000\r\n\r\nx\r\n")
 					})

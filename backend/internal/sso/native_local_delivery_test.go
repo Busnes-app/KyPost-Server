@@ -233,6 +233,64 @@ func TestNativeLocalDeliveryWithoutRelay(t *testing.T) {
 	}
 }
 
+// Mail to a colleague whose mailbox is still being made waits, as mail from outside does.
+func TestNativeLocalDeliveryWaitsForANewMailbox(t *testing.T) {
+	ctx := context.Background()
+	for _, step := range []string{"storage", "account"} {
+		t.Run(step, func(t *testing.T) {
+			fx := newLocalPairFixture(t, nativeLimits)
+			nativeDesired(t, fx.life, "carol", "carol@example.test", 1, true)
+			at(t, step, died)
+			allocate := func() error {
+				_, err := fx.life.AllocateNativeAccount(ctx, fx.stateRoot, nativeIssuer, "carol", fx.sender.Domains, fx.sender.Accounts, nativeLimits, "")
+				return err
+			}
+			if err := allocate(); !errors.Is(err, errServerDied) {
+				t.Fatal(err)
+			}
+			raw := makeRaw("alice@example.test", "carol@example.test", "welcome", "first mail")
+			send := func() error {
+				id, err := fsutil.NewUUIDv4()
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = fx.sender.Send(ctx, fx.alice.ID, id, mailbox.OutboundJob{
+					From:            "alice@example.test",
+					NativeSendEpoch: fx.alice.NativeSendEpoch,
+					PGPRevision:     fx.alice.PGPRevision,
+					Deliveries:      []mailbox.OutboundDelivery{{Recipients: []string{"carol@example.test"}, Raw: raw}},
+				})
+				return err
+			}
+			var te *textproto.Error
+			if err := send(); !errors.As(err, &te) || te.Code != 451 {
+				t.Fatalf("got %v, want 451", err)
+			}
+			if step == "account" { // somebody deactivated meanwhile gets no mail, now or later
+				u, err := fx.sender.Accounts.GetBySSOSubIssuer(nativeIssuer, "carol")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := fx.sender.Accounts.Deactivate(u.ID); err != nil {
+					t.Fatal(err)
+				}
+				if err := send(); !errors.As(err, &te) || te.Code != 550 {
+					t.Fatalf("deactivated: got %v, want 550", err)
+				}
+				if _, err := fx.sender.Accounts.Reactivate(u.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := allocate(); err != nil {
+				t.Fatal(err)
+			}
+			if err := send(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 // Local delivery passes through mailbox.Store.Import's E2EE incoming seal and fails
 // closed with permanent 552 on ErrSealTooLarge (never storing plaintext).
 func TestNativeLocalDeliveryRespectsIncomingSeal(t *testing.T) {

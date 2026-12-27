@@ -591,3 +591,121 @@ func TestSetPGPKeyringRecoveryPreservesOtherState(t *testing.T) {
 		t.Fatalf("forced: %v", err)
 	}
 }
+
+// The address secret is one more ring member, named once: it is never a mail key, a named one is
+// never swapped or dropped, and a write that only names it lets nothing else into the ring.
+func TestPGPKeyringAddressSecret(t *testing.T) {
+	const address = "ring@example.invalid"
+	ctx := context.Background()
+	secret, other := strings.Repeat("AB", 32), strings.Repeat("CD", 32)
+	pq, err := pgpmailtest.GenerateV6PublicKey("Ring", address, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pqInfo, err := pgpmail.InspectPQCKey(pq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	with := func(update PGPKeyringUpdate, fingerprints ...string) PGPKeyringUpdate {
+		update.PrimaryFingerprints = append(slices.Clone(update.PrimaryFingerprints), fingerprints...)
+		update.KeyFingerprints = append(slices.Clone(update.KeyFingerprints), fingerprints...)
+		return update
+	}
+	complete := func(update PGPKeyringUpdate) PGPKeyringUpdate {
+		update.PublicKeyV6 = pq
+		update.PrimaryFingerprints = append(slices.Clone(update.PrimaryFingerprints), pqInfo.Fingerprint)
+		update.KeyFingerprints = append(slices.Clone(update.KeyFingerprints), pqInfo.KeyFingerprints...)
+		return update
+	}
+	refused := func(s *Store, id, why string, update PGPKeyringUpdate) {
+		t.Helper()
+		before, err := os.ReadFile(s.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.CommitPGPKeyring(ctx, id, update); err == nil {
+			t.Fatal("accepted:", why)
+		}
+		if after, err := os.ReadFile(s.path); err != nil || !bytes.Equal(before, after) {
+			t.Fatal("changed the record:", why, err)
+		}
+	}
+	named := func(update PGPKeyringUpdate, name string) PGPKeyringUpdate {
+		update.AddressSecret = name
+		return update
+	}
+
+	// A new account: both certificates and the secret in one write.
+	s, id, base := keyringCandidate(t)
+	first := with(complete(base), secret)
+	refused(s, id, "a name that is no member", named(complete(base), secret))
+	refused(s, id, "the v4 key", named(first, base.PrimaryFingerprints[0]))
+	refused(s, id, "the v6 key", named(first, pqInfo.Fingerprint))
+	refused(s, id, "a subkey", named(first, pqInfo.KeyFingerprints[1]))
+	refused(s, id, "a secret before the v6 certificate", named(with(base, secret), secret))
+	u, err := s.CommitPGPKeyring(ctx, id, named(first, strings.ToLower(secret)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.PGPKeyring.AddressSecret != secret || u.PGPFingerprint == secret || u.PGPFingerprintV6 == secret {
+		t.Fatal(u.PGPKeyring)
+	}
+	next := with(first, other)
+	next.PublicKeyV6, next.ExpectedRevision, next.MaterialGeneration = "", u.PGPRevision, 2
+	refused(s, id, "another secret in place of the named one", named(next, other))
+	same := first
+	same.PublicKeyV6, same.ExpectedRevision = "", u.PGPRevision
+	refused(s, id, "naming it twice", named(same, secret))
+	short := complete(base)
+	short.PublicKeyV6, short.ExpectedRevision = "", u.PGPRevision
+	refused(s, id, "a ring without the member", short)
+	// A write that says nothing about it keeps it.
+	u, err = s.CommitPGPKeyring(ctx, id, same)
+	if err != nil || u.PGPKeyring.AddressSecret != secret {
+		t.Fatal(u.PGPKeyring, err)
+	}
+	u, err = s.RewrapPGPKeyring(id, `{"v":2,"again":true}`, u.PGPFingerprint, &u.PGPRevision)
+	if err != nil || u.PGPKeyring.AddressSecret != secret {
+		t.Fatal(u.PGPKeyring, err)
+	}
+
+	// An existing account: the member joins alone, and its generation goes up for the phones.
+	s, id, base = keyringCandidate(t)
+	u, err = s.CommitPGPKeyring(ctx, id, complete(base))
+	if err != nil || u.PGPKeyring.AddressSecret != "" {
+		t.Fatal(u.PGPKeyring, err)
+	}
+	add := complete(base)
+	add.PublicKeyV6, add.ExpectedRevision, add.MaterialGeneration = "", u.PGPRevision, 2
+	refused(s, id, "a second new member", named(with(add, secret, other), secret))
+	refused(s, id, "the v6 key of an existing ring", named(add, pqInfo.Fingerprint))
+	u, err = s.CommitPGPKeyring(ctx, id, named(with(add, secret), secret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.PGPKeyring.AddressSecret != secret || u.PGPKeyring.MaterialGeneration != 2 || u.PGPFingerprintV6 != pqInfo.Fingerprint {
+		t.Fatal(u.PGPKeyring)
+	}
+
+	// A server that predates the name writes the account back without it. The member is still in
+	// the ring, so the same one is named again: no growth, and phones keep their envelopes. The
+	// revision moves on the name alone, or another tab could go on from the unnamed snapshot.
+	again := named(with(add, secret), secret)
+	u, err = s.mutate(id, func(u *User) error { u.PGPKeyring.AddressSecret = ""; return nil })
+	if err != nil || u.PGPKeyring.AddressSecret != "" {
+		t.Fatal(u.PGPKeyring, err)
+	}
+	stale := u.PGPRevision
+	again.ExpectedRevision = stale
+	u, err = s.CommitPGPKeyring(ctx, id, again)
+	if err != nil || u.PGPKeyring.AddressSecret != secret || u.PGPKeyring.MaterialGeneration != 2 {
+		t.Fatal(u.PGPKeyring, err)
+	}
+	unnamed, lost := u, *u.PGPKeyring
+	lost.AddressSecret = ""
+	unnamed.PGPKeyring = &lost
+	if pgpState(unnamed) == pgpState(u) {
+		t.Fatal("the name alone does not move the revision")
+	}
+	refused(s, id, "a write from before the name", again)
+}

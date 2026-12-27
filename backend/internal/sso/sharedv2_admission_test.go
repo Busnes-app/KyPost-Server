@@ -76,16 +76,22 @@ func TestAdmitOpenMailboxShared(t *testing.T) {
 	}
 
 	expect("before preparation", u1, mailbox.ErrPreparation)
-	for _, u := range []users.User{u1, u2} {
-		if err := mailbox.PrepareShared(ctx, u.OrgID, mailbox.Owner{Issuer: iss, Subject: u.SSOSub, Mailbox: u.ID}, limits, true); err != nil {
+	for _, u := range []*users.User{&u1, &u2} {
+		source, err := mailbox.PrepareShared(ctx, u.OrgID, mailbox.Owner{Issuer: iss, Subject: u.SSOSub, Mailbox: u.ID}, limits, true)
+		if err != nil {
 			t.Fatal(err)
 		}
+		expect("authority at another source than the mailbox", *u, mailbox.ErrPreparation)
+		u.NativeMailboxSource = source
+		record, _ := json.Marshal(*u)
+		exec(`UPDATE kypost_volumes.accounts SET record = $2 WHERE id = $1`, u.ID, record)
+		exec(`SET session_replication_role = replica`) // the source is immutable; a real one is recorded only now
+		exec(`UPDATE kypost_native_authority.mailboxes SET source = $2 WHERE id = $1`, u.ID, source)
+		exec(`RESET session_replication_role`)
 	}
-	expect("scope without its mail source", u1, mailbox.ErrPreparation)
-	exec(`UPDATE kypost_user_state.scopes SET mail_source = 'src-' || scope_id`)
 
 	a, err := admit(u1)
-	if err != nil || a.Owner != (mailbox.Owner{Issuer: iss, Subject: "s1", Mailbox: "u1"}) || a.Source != "src-u1" || a.Address != "u1@example.test" {
+	if err != nil || a.Owner != (mailbox.Owner{Issuer: iss, Subject: "s1", Mailbox: "u1"}) || a.Source != u1.NativeMailboxSource || a.Address != "u1@example.test" {
 		t.Fatalf("admitted %+v, %v", a, err)
 	}
 	if _, err := admit(u2); err != nil {
@@ -102,9 +108,16 @@ func TestAdmitOpenMailboxShared(t *testing.T) {
 		expect(name, hint, sso.ErrNativeProvisioning)
 	}
 
+	var namespace string
+	if err := e.Super.QueryRow(ctx, `SELECT namespace_token FROM kypost_mail.mailboxes WHERE mailbox_id = 'u1'`).Scan(&namespace); err != nil {
+		t.Fatal(err)
+	}
 	exec(`UPDATE kypost_user_state.scopes SET mail_source = 'src-other' WHERE scope_id = 'u1'`)
 	expect("scope at another mail source", u1, mailbox.ErrPreparation)
-	exec(`UPDATE kypost_user_state.scopes SET mail_source = 'src-u1' WHERE scope_id = 'u1'`)
+	exec(`UPDATE kypost_user_state.scopes SET mail_source = $1 WHERE scope_id = 'u1'`, u1.NativeMailboxSource)
+	exec(`UPDATE kypost_mail.mailboxes SET namespace_token = 'replaced' WHERE mailbox_id = 'u1'`)
+	expect("a mailbox that is not the acknowledged one", u1, mailbox.ErrPreparation)
+	exec(`UPDATE kypost_mail.mailboxes SET namespace_token = $1 WHERE mailbox_id = 'u1'`, namespace)
 
 	exec(`INSERT INTO kypost_volumes.documents (root, path, owner, body, updated_at) VALUES ('state', $1, NULL, '\x00', 0)`, sso.NativeRestoreHoldFile)
 	expect("restore hold", u1, sso.ErrNativeRestoreHold)
@@ -120,5 +133,34 @@ func TestAdmitOpenMailboxShared(t *testing.T) {
 	exec(`SELECT pg_advisory_unlock($1)`, key)
 	if _, err := admit(u1); err != nil {
 		t.Fatalf("after the fence: %v", err)
+	}
+
+	// Serving the layout, the admission every caller uses takes this path and reads the
+	// sign-in identity from the account itself; under a fence the caller holds it takes the
+	// general one, which checks the same rows and also needs the published document.
+	e.Serve(t)
+	e.Mount(t)
+	accounts, err := users.OpenExisting(ctx, configDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	life = sso.NewLifecycleStore(configDir)
+	if a, err := life.AdmitNativeMailbox(ctx, stateRoot, iss, "u1", "u1", accounts); err != nil || a.Source != u1.NativeMailboxSource {
+		t.Fatalf("admitted by the served layout: %+v, %v", a, err)
+	}
+	if _, err := life.AdmitNativeMailbox(ctx, stateRoot, "https://other.example.test", "u1", "u1", accounts); !errors.Is(err, sso.ErrNativeProvisioning) {
+		t.Fatalf("another issuer: %v", err)
+	}
+	held := func(id string) error {
+		return life.WithNativeSharedAccess(ctx, stateRoot, iss, accounts, []string{id}, func(context.Context, map[string]sso.NativeAssignment) error { return nil })
+	}
+	if err := held("u1"); err == nil {
+		t.Fatal("admitted under the directory fence without the published document")
+	}
+	if _, err := mailbox.PrepareAccountContext(ctx, stateRoot, mailbox.Owner{Issuer: iss, Subject: "s1", Mailbox: "u1"}, "u1@example.test", limits); err != nil {
+		t.Fatal(err)
+	}
+	if err := held("u1"); err != nil {
+		t.Fatalf("under the directory fence: %v", err)
 	}
 }

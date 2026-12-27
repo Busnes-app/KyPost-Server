@@ -97,6 +97,39 @@ func (c *Client) ReplaceRawMessageCAS(ctx context.Context, folder string, uid in
 	return c.replaceRawCAS(ctx, folder, uid, expectedSHA256, newRaw, false)
 }
 
+// beforeReplacement does a replacement's work with object storage before its transaction: it
+// reads the old body, writes the new one and, with keep, the original of a body that lives
+// in its row: a new object each time, because the sweep may have just decided to delete an
+// earlier one. The transaction then checks that the message is still the one read here.
+// Release pending and kept also after an error.
+func (c *Client) beforeReplacement(ctx context.Context, folder string, id int64, expectedSHA256 string, newRaw []byte, keep bool) (_ context.Context, stored []byte, pending, kept *pendingBody, err error) {
+	s := c.store
+	if s.objects == nil {
+		return ctx, newRaw, nil, nil, nil
+	}
+	first, err := s.readFirst(ctx, id)
+	if err != nil {
+		return ctx, nil, nil, nil, err
+	}
+	raw, err := s.Raw(first, folder, id)
+	if errors.Is(err, ErrNotFound) {
+		err = imapadapter.ErrMessageNotFound
+	}
+	if err != nil {
+		return ctx, nil, nil, nil, err
+	}
+	if sum := sha256.Sum256(raw); !strings.EqualFold(hex.EncodeToString(sum[:]), strings.TrimSpace(expectedSHA256)) {
+		return ctx, nil, nil, nil, imapadapter.ErrCASMismatch
+	}
+	if keep && len(first.Value(readBefore{}).(map[string][]byte)) == 0 {
+		if _, kept, err = s.stash(ctx, raw, true); err != nil {
+			return ctx, nil, nil, nil, err
+		}
+	}
+	stored, pending, err = s.stash(ctx, newRaw, false)
+	return first, stored, pending, kept, err
+}
+
 // replaceRawCAS is ReplaceRawMessageCAS; keep also holds the replaced bytes for
 // BodyRetention, as a deleted body, wherever they were stored (ReplaceStoredCopy).
 func (c *Client) replaceRawCAS(ctx context.Context, folder string, uid int, expectedSHA256 string, newRaw []byte, keep bool) (int, error) {
@@ -117,6 +150,12 @@ func (c *Client) replaceRawCAS(ctx context.Context, folder string, uid int, expe
 		return c.replaceRawCASShared(ctx, folder, uid, expectedSHA256, newRaw, keep)
 	}
 
+	ctx, stored, pending, kept, err := c.beforeReplacement(ctx, folder, int64(uid), expectedSHA256, newRaw, keep)
+	defer c.store.release(ctx, kept)
+	defer c.store.release(ctx, pending)
+	if err != nil {
+		return 0, err
+	}
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -175,21 +214,15 @@ func (c *Client) replaceRawCAS(ctx context.Context, folder string, uid int, expe
 		return 0, err
 	}
 	// A moved body gets a new object; the old one is tombstoned, never overwritten.
-	stored, pending, err := c.store.stash(ctx, newRaw, false)
-	if err != nil {
-		return 0, err
-	}
-	defer c.store.release(ctx, pending)
 	if err := c.store.tombstone(ctx, tx, int64(uid)); err != nil {
 		return 0, err
 	}
 	if keep {
-		kept, err := c.store.keepOriginal(ctx, oldRaw, digest, inRow)
-		if err != nil {
+		if err := checkKept(kept, digest, expectedSHA256, inRow); err != nil {
 			return 0, err
 		}
-		if kept != "" {
-			if _, err := tx.ExecContext(ctx, "INSERT INTO body_tombstones VALUES(?,"+c.store.epoch()+")", kept); err != nil {
+		if kept != nil {
+			if _, err := tx.ExecContext(ctx, "INSERT INTO body_tombstones VALUES(?,"+c.store.epoch()+")", kept.object); err != nil {
 				return 0, err
 			}
 		}
@@ -220,7 +253,7 @@ func (c *Client) replaceRawCAS(ctx context.Context, folder string, uid int, expe
 	if err := change(ctx, tx, int64(uid), folder, false); err != nil {
 		return 0, err
 	}
-	if err := commitBody(tx, pending); err != nil {
+	if err := commitBody(tx, pending, kept); err != nil {
 		return 0, err
 	}
 	if delta > 0 {

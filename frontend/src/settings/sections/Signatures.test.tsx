@@ -26,12 +26,21 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-function renderSection() {
-  const mailboxes = [{ id: "u1", kind: "primary" as const, addresses: ["me@example.org"] }];
+function renderSection(masked?: string[]) {
+  const mailboxes = [{ id: "u1", kind: "primary" as const, addresses: ["me@example.org", ...(masked ?? [])], masked }];
   return render(createElement(MailboxContext.Provider, { value: { mailboxes, selected: "" } }, createElement(Signatures)));
 }
 
 describe("Signatures settings", () => {
+  it("says that a masked address never uses the default", async () => {
+    getSignatures.mockResolvedValue({ signatures: [{ id: "s1", name: "Work", text: "Ada" }], defaultId: "s1", byAddress: {}, onReply: true, onForward: true });
+    renderSection(["quiet.otter.4821@example.org"]);
+    const chosen = async (name: string) => (await screen.findByRole<HTMLSelectElement>("combobox", { name })).selectedOptions[0].textContent;
+    expect(await chosen("quiet.otter.4821@example.org")).toBe("Not set (none)");
+    expect(await chosen("me@example.org")).toBe("Default (Work)");
+    expect(screen.getByText(/A masked address never uses the default/)).toBeDefined();
+  });
+
   it("creates a signature, makes it the default, and saves the whole set", async () => {
     getSignatures.mockResolvedValue({ signatures: [], defaultId: "", byAddress: {}, onReply: true, onForward: true });
     const user = userEvent.setup();

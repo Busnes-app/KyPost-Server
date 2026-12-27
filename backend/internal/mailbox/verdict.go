@@ -38,6 +38,8 @@ type Verdict struct {
 	// the ingress scanner, the delivery state, consent or transport.
 	ForwardClean    bool
 	ForwardRedirect string `json:"-"`
+	// marks are the store's own labels for the message (deliveryCopy.marks).
+	marks []string
 }
 
 // Sorter computes the verdict for owner's copy of raw, or ok false to leave the
@@ -198,6 +200,7 @@ func applyVerdictTx(ctx context.Context, tx *sql.Tx, id int64, at time.Time, v V
 		seen[strings.ToLower(l)] = true
 		labels = append(labels, l)
 	}
+	labels = append(labels, v.marks...)
 	sort.Strings(labels)
 	encoded, err := json.Marshal(labels)
 	if err != nil {
@@ -308,6 +311,7 @@ func (c *Client) importVerdicts(ctx context.Context, id int64) ([]ImportVerdict,
 			v.PGPEncrypted = true
 		}
 		_ = json.Unmarshal([]byte(labels), &v.Labels)
+		v.Labels = imapadapter.ShownKeywords(v.Labels)
 		out = append(out, v)
 	}
 	return out, rows.Err()

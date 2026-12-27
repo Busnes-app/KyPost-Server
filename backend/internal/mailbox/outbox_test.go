@@ -6,15 +6,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/textproto"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 )
@@ -28,6 +31,30 @@ func outboxTestJob() OutboundJob {
 	raw := []byte("From: alice@example.test\r\nTo: visible@outside.test\r\nSubject: private signed-only subject\r\nContent-Type: multipart/signed; boundary=signature\r\n\r\n--signature\r\nPRIVATE-SIGNED-ONLY-WIRE\r\n--signature--\r\n")
 	sent := []byte("From: alice@example.test\r\nTo: visible@outside.test\r\nBcc: hidden@outside.test\r\nSubject: encrypted message\r\nContent-Type: multipart/encrypted; protocol=application/pgp-encrypted; boundary=enc\r\n\r\n--enc\r\nopaque encrypted Sent\r\n--enc--\r\n")
 	return OutboundJob{From: "alice@example.test", RelayGeneration: outboxGeneration, Deliveries: []OutboundDelivery{{Recipients: []string{"visible@outside.test", "hidden@outside.test"}, Raw: raw}}, Sent: sent}
+}
+
+// nothingLeftOf opens the receipt of a delivered job: besides the account's own address, whose
+// domain the backup check reads, it names nobody and holds no text.
+func nothingLeftOf(t *testing.T, s *Store, id string, sealed []byte) {
+	t.Helper()
+	key, err := s.outboundKey(outboxMaster, id)
+	must(t, err)
+	envelope, ok := cryptutil.ParseEnvelope(sealed)
+	if !ok {
+		t.Fatal("not sealed")
+	}
+	plain, err := cryptutil.Open(envelope, key)
+	must(t, err)
+	var receipt map[string]any
+	must(t, json.Unmarshal(plain, &receipt))
+	if keys := slices.Sorted(maps.Keys(receipt)); !slices.Equal(keys, []string{"Deliveries", "From", "Intent", "Receipt", "RelayGeneration", "Sent"}) || receipt["From"] != "alice@example.test" || receipt["Deliveries"] != 1.0 {
+		t.Fatalf("left of a delivered job: %s", plain)
+	}
+	for _, secret := range []string{"outside.test", "subject", "PRIVATE", "encrypted"} {
+		if bytes.Contains(plain, []byte(secret)) {
+			t.Fatalf("%q is left of a delivered job", secret)
+		}
+	}
 }
 
 func TestNativeOutboxEncryptedRestartClaimsAndSent(t *testing.T) {
@@ -419,6 +446,7 @@ func TestNativeOutboxCompactsFinishedJob(t *testing.T) {
 			t.Fatal("receipt plaintext escaped encryption")
 		}
 	}
+	nothingLeftOf(t, s, outboxTestID, sealed)
 	got, statuses, gotSent, err := s.ReadOutbound(ctx, outboxMaster, outboxTestID)
 	must(t, err)
 	if got.From != job.From || got.RelayGeneration != outboxGeneration || len(got.Deliveries) != 1 || got.Deliveries[0].Raw != nil || got.Deliveries[0].Recipients != nil || got.Sent != nil || gotSent != sent || len(statuses) != 1 || statuses[0].State != "accepted" {

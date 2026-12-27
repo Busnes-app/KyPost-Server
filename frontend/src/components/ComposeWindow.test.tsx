@@ -4,6 +4,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ComposeWindow } from "./ComposeWindow";
 import type { Compose } from "../hooks/useCompose";
+import { MailboxContext } from "../app/mailboxes";
 import { AuthContext } from "../auth";
 import type { RecipientFieldState, RecipientToken } from "../lib/recipients";
 
@@ -17,7 +18,7 @@ const fake = (fields: Record<string, unknown>) => new Proxy(fields, {
 describe("ComposeWindow New meeting", () => {
   const compose = fake({
     composeBillingURL: "", composeEncryptBlocked: "", composeCloseBlocked: "", composeHolds: [],
-    composeOpen: true, composeSending: false, composeSavingDraft: false, composeFromChoices: [], sendAsOptions: [],
+    composeOpen: true, composeSending: false, composeSavingDraft: false, composeFromChoices: [], composeFromMasked: false, composeFromRequired: false, sendAsOptions: [],
     composeTo: { tokens: [{ email: "bob@example.net", isCustom: true }], draft: "" },
     composeCc: { tokens: [{ email: "carol@example.org", isCustom: true }], draft: "" },
     composeBcc: { tokens: [{ email: "hidden@example.org", isCustom: true }], draft: "" },
@@ -35,6 +36,26 @@ describe("ComposeWindow New meeting", () => {
     await userEvent.click(screen.getByRole("button", { name: "New meeting", hidden: true }));
     expect(open).toHaveBeenCalledWith("https://cal.example/new?title=Budget&attendees=bob%40example.net%2Ccarol%40example.org", "_blank", "noopener,noreferrer");
     open.mockRestore();
+  });
+
+  it("is absent while the mailbox list is not known", () => {
+    HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
+    render(
+      <MailboxContext.Provider value={{ mailboxes: [], selected: "", known: false }}>
+        <ComposeWindow compose={compose} mailboxes={[]} calendarOrigin="https://cal.example" />
+      </MailboxContext.Provider>
+    );
+    expect(screen.queryByRole("button", { name: "New meeting", hidden: true })).toBeNull();
+  });
+
+  it.each([
+    ["a masked From", { composeFromMasked: true, composeFrom: "quiet@example.com" }, false],
+    ["a From still to be chosen", { composeFromRequired: true, composeFrom: "" }, false],
+    ["a chosen From", { composeFromRequired: true, composeFromMasked: false, composeFrom: "alice@example.com" }, true]
+  ])("with %s", (_name, fields, offered) => {
+    HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
+    render(<ComposeWindow compose={fake({ ...compose, ...fields })} mailboxes={[]} calendarOrigin="https://cal.example" />);
+    expect(screen.queryByRole("button", { name: "New meeting", hidden: true }) !== null).toBe(offered);
   });
 
   it("says why mail from a masked address isn't signed", () => {

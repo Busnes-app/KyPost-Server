@@ -100,6 +100,7 @@ describe("opening an encrypted draft", () => {
     await waitFor(() => expect(onOpenDraft).toHaveBeenCalledTimes(1));
     expect(onOpenDraft.mock.calls[0][0]).toEqual({
       mailbox: "",
+      from: "me@example.com",
       sentTo: "a@example.com",
       cc: "c@example.com",
       bcc: "hidden@example.com",
@@ -187,5 +188,25 @@ describe("encrypted message signature badge", () => {
     expect(badge.classList.contains("ky-status")).toBe(true);
     expect(badge.dataset.kyStatus).toBe(signed ? "success" : undefined);
     expect(screen.queryByText(signed ? "encrypted but unsigned" : "signature verified")).toBeNull();
+  });
+});
+
+describe("what the message says about its copies", () => {
+  it.each([
+    ["Sent", undefined, /^Not end-to-end encrypted/],
+    ["Sent", "sender", /^Not end-to-end encrypted/],
+    ["", "sender", /^End-to-end encrypted by sender/],
+    ["", undefined, /^PGP: encrypted/]
+  ])("counts only in Sent (folder=%j, protection=%s)", async (folder, protection, label) => {
+    decryptMessage.mockResolvedValue({
+      body: "opened", bodyMode: "plain", signed: false, verified: false, signerFingerprint: "", signerConflict: false,
+      attachments: [], attachmentsOmitted: 0, protection, protectedHeaders: { readableRecipients: "bob@example.com" }
+    });
+    const user = userEvent.setup();
+    render(<MemoryRouter initialEntries={[folder ? `/?mailbox=${folder}` : "/"]}><ReadPage /></MemoryRouter>);
+    await user.click(await screen.findByText("[Encrypted] Email Sent by KyPost"));
+    await screen.findByText("encrypted but unsigned");
+    expect(screen.getByText(label)).toBeTruthy();
+    expect(screen.queryByText(/Readable copy for: bob@example\.com/) !== null).toBe(folder === "Sent");
   });
 });

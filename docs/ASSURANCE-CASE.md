@@ -91,15 +91,15 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    in `/kypost/private`, separate from the data they protect.
 4a. **Hosted KyPost → object storage.** `backend/internal/vol/object.go` validates cell and
     prefix scope and never deletes a version. Removing a current object leaves a marker over
-    retained ciphertext. The bucket's [35-day lifecycle and scoped credentials](STORAGE-AND-RECOVERY.md#hosted-object-retention)
+    retained ciphertext. The bucket's [lifecycle rule and scoped credentials](STORAGE-AND-RECOVERY.md#hosted-object-retention)
     enforce retention and eventual erasure. The app cannot prove the provider applied either
     policy; the purge status records a deadline, not a deletion receipt.
 5. **KyPost → AI agents.** `/mcp` accepts only a bearer agent token and refuses any request that
    carries an `Origin` header.
 6. **KyPulse → KyPost.** `POST /api/suite/kypulse/alert` takes no session: a `syncauth`
    signature under the secret KyIdentity's suite directory hands both apps, with a replay guard
-   (`backend/internal/suitepair`) and a durable per-event claim in the shared send ledger, so a
-   replay across pods or restarts sends nothing (`backend/internal/state/send_ledger.go`). It can only send a fixed plain-text template from a member's
+   (`backend/internal/suitepair`) and a durable per-event claim, so a
+   replay across pods or restarts sends nothing twice (`backend/internal/state/calendar_sealed.go`). It can only send a fixed plain-text template from a member's
    own outbox, after the member turned it on, to their own addresses or extra ones that
    confirmed through a signed link (`GET` renders only, the `POST` confirms; the owner's Sent
    copy withholds the link), at most 30 an hour
@@ -193,7 +193,7 @@ The native receiving edge signs one receipt per exact mailbox copy. Hosted API s
 | Rate-limit allowlist abused or mistyped | Office networks skip only the per-address sign-in limits, and only while one shared office budget per limit lasts; then the per-address limit applies again. The per-account lockout, instance-wide budget, CAPTCHA and MFA still run. Matched on the `clientIP` result, so an untrusted peer's `X-Forwarded-For` claims nothing. Ranges broader than /16 or /48 and loopback are refused; only a step-up confirmed admin changes the list, and each change is logged | `backend/internal/api/exempt_networks.go`, `exempt_networks_test.go`, `ky-primitives/netallow` |
 | Session theft or fixation | A fresh 24-byte `crypto/rand` token per sign-in, in an `HttpOnly`, `SameSite=Lax` cookie, `Secure` on HTTPS; 24-hour idle expiry; removed on sign-out | `backend/internal/api/server_auth_session.go`, `randomToken` in `server.go` |
 | CSRF | Double-submit token per session, compared in constant time on state-changing requests | `csrfCheckOK` in `backend/internal/api/server_auth_session.go` |
-| Cross-site scripting through mail | DOMPurify, an iframe sandbox without `allow-scripts`, and a CSP with no `'unsafe-inline'` or `'unsafe-eval'` in `script-src`, `object-src 'none'`, `frame-ancestors 'none'` | `frontend/src/lib/emailHtml.ts`, `frontend/src/pages/read/EmailBodyFrame.tsx`, `backend/internal/api/security_headers.go` |
+| Cross-site scripting through mail | DOMPurify, an allowlist for a sender's CSS, an iframe sandbox without `allow-scripts` and with its own CSP, and an app CSP with no `'unsafe-inline'` or `'unsafe-eval'` in `script-src`, `object-src 'none'`, `frame-ancestors 'none'` | `frontend/src/lib/emailHtml.ts`, `frontend/src/lib/emailCss.ts`, `frontend/src/pages/read/EmailBodyFrame.tsx`, `backend/internal/api/security_headers.go` |
 | Alert mail abused as a spam or phishing relay | KyPulse can mail only recipients the owner listed and that confirmed by a button press (a link fetch confirms nothing), from the owner's own address, as plain text with a fixed `[KyPulse] ` subject prefix and `Auto-Submitted`; per-mailbox limit and sending quota; addresses, subjects and bodies never logged | `backend/internal/api/kypulse_handlers.go`, `kypulse_handlers_test.go` |
 | SQL injection | `database/sql` with `?` parameters; the one formatted statement adds columns whose names are constants in the same file | `backend/internal/state/schema.go` |
 | Command injection | The only subprocess is `restic`, started with an argument list, never a shell | `backend/internal/backup/bulk.go` |

@@ -17,6 +17,9 @@ import (
 // no path that pairs or ends a phone can forget it, and its key gives a device ID to one
 // account only.
 //
+// Serving shared_v2 there is no list: the phones of all accounts are one table, whose key does
+// both (state.RoutingOwnerShared), and the functions that keep the list do nothing.
+//
 // users is the catalog directory of the accounts ("state/users/"; a test's own directory in
 // a shared test database). paired is the row's registered_at as an instant, the earliest one
 // if it is empty or no RFC 3339 time: where two accounts held one ID before the list
@@ -167,7 +170,7 @@ DELETE FROM kypost_catalog.devices WHERE schema = '`+schema+`'`); err != nil {
 // failed before, in any order and for deviceFillRetries.
 func TrackDevices(ctx context.Context, usersDir string, again bool) (left int, err error) {
 	cat, err := root(ctx)
-	if err != nil {
+	if err != nil || servesShared() {
 		return 0, err
 	}
 	users, err := directoryPrefix(usersDir)
@@ -253,7 +256,7 @@ func noteFailing(ctx context.Context, notes *sql.DB, schema string) (string, err
 // to list and whose wait is over: those an earlier version made while no server of this one
 // ran. A server calls it once when it starts. A row that somebody holds keeps its end.
 func RenewDeviceWait(ctx context.Context, usersDir string) error {
-	if _, err := root(ctx); err != nil {
+	if _, err := root(ctx); err != nil || servesShared() {
 		return err
 	}
 	users, err := directoryPrefix(usersDir)
@@ -276,7 +279,7 @@ func RenewDeviceWait(ctx context.Context, usersDir string) error {
 // missing. Until that has worked the account counts as not listed. One that waits already keeps
 // the end of its wait: a phone can ask again and again while its account can't be listed.
 func RelistDevices(ctx context.Context, usersDir, userID string) error {
-	if _, err := root(ctx); err != nil {
+	if _, err := root(ctx); err != nil || servesShared() {
 		return err
 	}
 	users, err := directoryPrefix(usersDir)
@@ -366,7 +369,7 @@ func DeviceAccount(ctx context.Context, usersDir, deviceID string) (user string,
 // database that was restored.
 func ForgetDevices(ctx context.Context) error {
 	cat, err := root(ctx)
-	if err != nil {
+	if err != nil || servesShared() {
 		return err
 	}
 	_, err = cat.ExecContext(ctx, `DELETE FROM kypost_catalog.devices; `+unlistAccounts)

@@ -20,6 +20,60 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
+// A copy of the receiving store holds no calendar key, with or without the tables for forwarding.
+func TestIngressSnapshotForgetsCalendarKeys(t *testing.T) {
+	dbbackend.SetURLForTest(t, "")
+	for name, forwarding := range map[string]bool{"with forwarding": true, "without forwarding": false} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			live, copied := filepath.Join(t.TempDir(), "receiving", "ingress.db"), filepath.Join(t.TempDir(), "copy.db")
+			g, err := ingress.Open(filepath.Dir(live), ingress.Limits{MessageBytes: 1 << 20, PayloadBytes: 4 << 20, Records: 100})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := g.WantCalendarKey(ctx, "u", "o"); err != nil {
+				t.Fatal(err)
+			}
+			if err := g.SetCalendarKey(ctx, ingress.CalendarKey{Owner: "u", Cell: "c", Account: "a", Version: 1, Key: []byte("CALENDAR-KEY"), Hash: "hash"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := g.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if !forwarding {
+				db, err := sql.Open("sqlite", live)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, table := range []string{"forward_jobs", "forward_arrivals", "forward_destinations", "forward_settings", "forward_attempts", "forward_redirect_grants", "forward_redirect_arrivals"} {
+					if _, err := db.Exec(`DROP TABLE ` + table); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := snapshotMailDB(ctx, live, copied); err != nil {
+				t.Fatal(err)
+			}
+			if data, err := os.ReadFile(copied); err != nil || bytes.Contains(data, []byte("CALENDAR-KEY")) {
+				t.Fatal("the copy holds the key", err)
+			}
+			db, err := sql.Open("sqlite", copied)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var wanted, checked int
+			var hash string
+			if err := db.QueryRow(`SELECT wanted,checked,key_hash FROM calendar_keys WHERE owner='u'`).Scan(&wanted, &checked, &hash); err != nil || wanted != 1 || checked != 0 || hash != "" {
+				t.Fatal(wanted, checked, hash, err)
+			}
+		})
+	}
+}
+
 func TestForwardingSealedRestoreNeverRearmsOldMail(t *testing.T) {
 	ctx := t.Context()
 	s, u := nativeService(t)

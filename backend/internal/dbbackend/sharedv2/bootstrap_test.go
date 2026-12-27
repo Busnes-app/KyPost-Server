@@ -9,6 +9,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -180,6 +181,10 @@ func TestBootstrapResolversBindOnlyWhatTheyResolve(t *testing.T) {
 			t.Errorf("%s: resolved %q and sees %q (%v); want no row and nothing bound", c.name, got[0], got[1], err)
 		}
 	}
+	soon := time.Now().Unix() + 1
+	if got, err := bootstrap(step{`SELECT pg_catalog.pg_sleep(2.1)::text, ''`, nil}, u1Login(key, "login-v1", soon, "scope")); err != nil || got[1] != [2]string{} {
+		t.Errorf("a proof that expired in an open transaction: %q, %v", got, err)
+	}
 	if got, err := bootstrap(u1Login(key, "login-v1", sec+20, "scope"), step{visible, nil}); err != nil || got[1] != u1Sees {
 		t.Errorf("an independently made proof: %q, %v", got, err)
 	}
@@ -346,4 +351,20 @@ func TestPlatformDocumentsAreReadOnly(t *testing.T) {
 	if got := e.Int(t, `SELECT count(*) FROM kypost_volumes.documents WHERE path = 'native-domains.json' AND owner IS NULL AND body = '\x7b7d'`); got != 1 {
 		t.Errorf("platform document changed under a capability")
 	}
+}
+
+// Work an earlier test left behind reaches the database only once it is provisioned.
+func TestSetupKeepsEarlierWorkOut(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	defer dbbackend.OweEveryForTest(time.Millisecond)()
+	var over atomic.Bool
+	defer over.Store(true)
+	dbbackend.Owe(func(ctx context.Context) error {
+		if over.Load() {
+			return nil
+		}
+		_ = dbbackend.Check(ctx)
+		return errors.New("still owed")
+	})
+	sharedv2test.Setup(t)
 }

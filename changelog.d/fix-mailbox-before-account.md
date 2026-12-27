@@ -1,0 +1,3 @@
+Fixed
+
+- **Many new people can join at once without slowing the database.** A new mailbox's storage is now built before the short database transaction that adds the account, not inside it. If a server stops in between, another one finishes the work; if the person was removed meanwhile, no account appears and the storage goes. An organisation that is suspended or being deleted gets no new accounts until that ends. **With PostgreSQL and more than one server, stop every KyPost server before you start the first one with this release:** an older server beside a new one can leave a new person's mailbox unusable. The replica upgrade commands in `docs/RUNNING.md` already do this.
