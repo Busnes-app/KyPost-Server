@@ -3,9 +3,11 @@ package tenancy
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -612,6 +614,39 @@ func TestDomainKeysReset(t *testing.T) {
 		f.jump(absentCache)
 		if f.states() != "removable:1 active:2 removable:0" || f.reports[bindID(1)].Signing != "ready" {
 			t.Fatal("the new key never signs", f.states())
+		}
+	})
+	// A key that is known to others goes, from the DNS too, although no clock can be trusted.
+	t.Run("while the clocks differ", func(t *testing.T) {
+		f := newKeeper(t)
+		f.signs()
+		var logs bytes.Buffer
+		defer slog.SetDefault(slog.Default())
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+		clocksTold.at = time.Time{}
+		f.k.now = nil
+		f.k.ask = func(_ context.Context, _ *sql.DB, began time.Time) (time.Time, error) {
+			return began.Add(25 * time.Hour), nil
+		}
+		reset(f)
+		if f.one(`SELECT count(*) FROM mail_domain_keys WHERE sealed <> ''`) != "0" {
+			t.Fatal("a private key stayed")
+		}
+		for range 2 {
+			if err := f.run(); !errors.Is(err, errClocksApart) {
+				t.Fatal(err)
+			}
+		}
+		// What needs a clock waits: the slot is not free, and there is no new key.
+		kept := f.one(`SELECT count(*) FROM mail_domain_keys WHERE selector = 'k1' AND published_at > 0`)
+		if f.published() != "" || kept != "1" || f.states() != "removable:1 removable:0 removable:0" {
+			t.Error(f.published(), kept, f.states())
+		}
+		if _, err := f.k.SendGrant(t.Context(), "acme.example", orgOne, []string{oneCell}); !errors.Is(err, errClocksApart) {
+			t.Error("a grant:", err)
+		}
+		if got := logs.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, `"database_ahead_seconds":90000`) || strings.Contains(got, "acme") {
+			t.Error("told once a minute, without a domain:", got)
 		}
 	})
 	t.Run("a write under way", func(t *testing.T) {

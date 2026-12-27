@@ -508,7 +508,8 @@ domain belongs to; the platform's own domain set above never holds one.
   like any other. Calendar invitations go from the platform's address only. While
   `KYPOST_CUSTOM_DOMAINS` is off, or the server can't tell whether the domain may send, queued mail
   from these addresses waits the same 5 days. Keep the clocks of the servers and the database in
-  step: more than 5 minutes apart, these domains send nothing.
+  step: more than 5 minutes apart, these domains send nothing, and `/readyz` and the log say so
+  ([RUNNING.md](RUNNING.md#drain-and-readiness)).
 - **The first week.** In the 7 days after a domain could first send, it reaches at most 200 outside
   recipients a day, all its members together, beside each member's own limits. Mail over that waits
   like mail over any other limit. The count belongs to the registered domain: a subdomain, removing

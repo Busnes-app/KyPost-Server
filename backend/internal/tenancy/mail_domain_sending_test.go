@@ -194,7 +194,7 @@ func TestSendGrantStoreClock(t *testing.T) {
 		}
 	}
 	// Clocks this far apart say that one jumped, and a jump must not end a day or a week early.
-	for _, skew := range []time.Duration{clocksApart + time.Minute, -clocksApart - time.Minute, 25 * time.Hour} {
+	for _, skew := range []time.Duration{ClocksApart + time.Minute, -ClocksApart - time.Minute, 25 * time.Hour} {
 		if k, err := (DomainKeeper{}).follow(time.Now(), time.Now().Add(skew)); !errors.Is(err, errClocksApart) || k.now != nil {
 			t.Errorf("%v apart: %v", skew, err)
 		}

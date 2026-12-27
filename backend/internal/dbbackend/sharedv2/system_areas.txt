@@ -682,7 +682,6 @@ kypost_tenancy.mail_domain_labels SELECT, INSERT, UPDATE, DELETE
 kypost_tenancy.mail_domain_keys SELECT, INSERT, UPDATE, DELETE
 	tenancy.DomainKeeper.PurgeOrg
 	tenancy.DomainKeeper.Reset
-	tenancy.DomainKeeper.Run
 	tenancy.DomainKeeper.advance
 	tenancy.DomainKeeper.forget
 	tenancy.DomainKeeper.keys
@@ -692,6 +691,7 @@ kypost_tenancy.mail_domain_keys SELECT, INSERT, UPDATE, DELETE
 	tenancy.DomainKeeper.start
 	tenancy.DomainKeeper.switchKeys
 	tenancy.DomainKeeper.withdraw
+	tenancy.DomainKeeper.withdrawEnded
 	tenancy.DomainKeysOpen
 	tenancy.MailDomainKeyRows
 	tenancy.forgetRestored
