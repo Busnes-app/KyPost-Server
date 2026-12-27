@@ -49,32 +49,33 @@ func newAddressSecret() (privateArmor, fingerprint string, err error) {
 
 // addressKey calculates one address's key from the ring member that carries the secret. The
 // member is calculated again first: a key that only looks like one gives no address key.
-func addressKey(member []byte, address string, version int) (privateArmor, fingerprint, subkey string, err error) {
+// The certificate is the exact bytes that get published, always the same for the same address.
+func addressKey(member []byte, address string, version int) (privateArmor, fingerprint, subkey string, certificate []byte, err error) {
 	key, err := crypto.NewKey(member)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", nil, err
 	}
 	defer key.ClearPrivateParams()
 	if !key.IsPrivate() || !isAddressSecret(key) {
-		return "", "", "", errors.New("not an address secret")
+		return "", "", "", nil, errors.New("not an address secret")
 	}
 	private := key.GetEntity().PrivateKey
 	if private == nil || private.Encrypted || private.Dummy() {
-		return "", "", "", errors.New("not an address secret")
+		return "", "", "", nil, errors.New("not an address secret")
 	}
 	ed, ok := private.PrivateKey.(*ed25519.PrivateKey)
 	if !ok {
-		return "", "", "", errors.New("not an address secret")
+		return "", "", "", nil, errors.New("not an address secret")
 	}
 	secret := bytes.Clone(ed.Seed())
 	defer clear(secret)
 	again, err := addresskey.Member(secret)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", nil, err
 	}
 	defer clear(again.Private)
 	if !bytes.Equal(again.Fingerprint, private.PublicKey.Fingerprint) {
-		return "", "", "", errors.New("not an address secret")
+		return "", "", "", nil, errors.New("not an address secret")
 	}
 	var out *addresskey.Key
 	switch version {
@@ -86,11 +87,11 @@ func addressKey(member []byte, address string, version int) (privateArmor, finge
 		err = fmt.Errorf("address key: unknown key version %d", version)
 	}
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", nil, err
 	}
 	defer clear(out.Private)
 	privateArmor, err = armorBytes(out.Private, privateKeyArmor)
-	return privateArmor, fmt.Sprintf("%X", out.Fingerprint), fmt.Sprintf("%X", out.Subkey), err
+	return privateArmor, fmt.Sprintf("%X", out.Fingerprint), fmt.Sprintf("%X", out.Subkey), out.Certificate, err
 }
 
 // messageKey is one key a message is encrypted to. KeyID and Fingerprint are both "" when the

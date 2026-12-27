@@ -187,6 +187,20 @@ describe("buildForwardBody and the user's own addresses", () => {
   });
 });
 
+describe("buildReplyBody and the user's own addresses", () => {
+  const line = (sender: string, hide?: string[]) => buildReplyBody(email({ body: "x", sender }), undefined, hide).split("<blockquote")[0];
+  it("never names one of them, tagged or not", () => {
+    for (const sender of ["Bob <BOB@example.com>", "bob+x@example.com"]) {
+      expect(line(sender, ["bob@example.com"])).toMatch(/<p>On [^,<]*(, [^,<]*)*:<\/p>$/);
+      expect(line(sender, ["bob@example.com"]).toLowerCase()).not.toMatch(/bob|wrote/);
+    }
+  });
+  it("names anybody else by the bare address, and as it is where nothing is masked", () => {
+    expect(line("Ann <ann@example.net>", ["bob@example.com"])).toContain(", ann@example.net wrote:</p>");
+    expect(line("Bob <bob@example.com>")).toContain(", Bob &lt;bob@example.com&gt; wrote:</p>");
+  });
+});
+
 describe("replyFromAddress", () => {
   const own = ["bob@example.com", "quiet.otter.4821@example.com"];
   it("answers from the own address the message went to, tag included", () => {

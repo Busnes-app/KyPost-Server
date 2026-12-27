@@ -90,7 +90,7 @@ export const DEFAULT_MIME_LIMITS: MimeLimits = {
 };
 
 /** Splits a raw MIME entity into its header block and its body. */
-function splitHeaders(raw: string): { headers: Map<string, string>; body: string } {
+export function splitHeaders(raw: string): { headers: Map<string, string>; body: string } {
   const headers = new Map<string, string>();
   // Accept both CRLF and bare LF: real mail uses CRLF, but a decrypted payload
   // has already been through a library that may have normalized it.
@@ -125,7 +125,7 @@ function splitHeaders(raw: string): { headers: Map<string, string>; body: string
  * candidates — the two parsers then picked different bodies for one signed
  * message.
  */
-function contentTypeParam(value: string, name: string): string {
+export function contentTypeParam(value: string, name: string): string {
   // RFC 2231 extended value: name*=charset'language'percent-encoded. Checked
   // before the plain form because a sender that emits both (this client does,
   // so old readers still see a name) means the extended one, and Go's
@@ -163,7 +163,7 @@ function decodeRFC2231(raw: string): string {
 }
 
 /** The media type with parameters stripped, lowercased. */
-function mediaType(value: string): string {
+export function mediaType(value: string): string {
   return value.split(";")[0].trim().toLowerCase();
 }
 
@@ -185,7 +185,7 @@ function modeFor(contentType: string): BodyMode {
  * binary bytes cannot be recovered exactly. Every client that sends binary
  * inside PGP/MIME uses base64, as this one does.
  */
-function decodePartBytes(body: string, encoding: string): Uint8Array | null {
+export function decodePartBytes(body: string, encoding: string): Uint8Array | null {
   switch (encoding.trim().toLowerCase()) {
     case "base64":
       try {
@@ -273,7 +273,7 @@ function charsetFromContentType(value: string): string | undefined {
  * accepts whichever it sees first. See testdata/mime-corpus.json, which both
  * this suite and backend/internal/pgpmail/pgpmailtest execute.
  */
-function splitParts(body: string, boundary: string): string[] {
+export function splitParts(body: string, boundary: string): string[] {
   const opening = `--${boundary}`;
   const escaped = opening.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const anchored = body.startsWith(opening) ? `\n${body}` : body;

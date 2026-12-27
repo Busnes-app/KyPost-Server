@@ -60,7 +60,7 @@ func TestMaskedOrgQuota(t *testing.T) {
 	if codes[200] != 3 || codes[429] != 3 {
 		t.Fatalf("six concurrent creations under a cap of 3: %v", codes)
 	}
-	if refusal != "your organisation has made as many masked addresses today as its plan allows (3 per 24 hours); try again later\n" {
+	if refusal != "your organisation has made as many of these addresses today as its plan allows (3 per 24 hours); try again later\n" {
 		t.Fatalf("org refusal %q", refusal)
 	}
 	if code, _ := create(fx.other); code != 429 {
@@ -80,7 +80,7 @@ func TestMaskedOrgQuota(t *testing.T) {
 		t.Fatalf("B created under maskedPerOrg 0: %d", code)
 	}
 	setOrg(t, db, orgB, "active", true, `{"maskedPerUser":1}`)
-	if code, body := create(fx.b); code != 429 || !strings.HasPrefix(body, "masked address limit reached (1)") {
+	if code, body := create(fx.b); code != 429 || !strings.HasPrefix(body, "address limit reached (1)") {
 		t.Fatalf("B past maskedPerUser 1: %d %s", code, body)
 	}
 }

@@ -41,11 +41,11 @@ const (
 var maskedLifetimes = map[string]time.Duration{"": 0, "24h": 24 * time.Hour, "7d": 7 * 24 * time.Hour, "30d": 30 * 24 * time.Hour}
 
 var (
-	errMaskedUnknown = errors.New("masked address not found")
-	errMaskedDeleted = errors.New("a deleted masked address stays reserved and cannot be used again")
+	errMaskedUnknown = errors.New("address not found")
+	errMaskedDeleted = errors.New("a deleted address stays reserved and cannot be used again")
 	errMaskedExpired = errors.New("this disposable address has expired")
-	errMaskedLimit   = errors.New("masked address limit reached")
-	errMaskedRate    = errors.New("too many masked addresses made today")
+	errMaskedLimit   = errors.New("address limit reached")
+	errMaskedRate    = errors.New("too many of these addresses made today")
 	errMaskedNote    = errors.New("note must be at most 100 characters")
 )
 
@@ -293,7 +293,8 @@ type addressesView struct {
 	MaskedLimit     int64                  `json:"maskedLimit"`
 	MaskedPerDay    int64                  `json:"maskedPerDay"`
 	MaskedOrgPerDay *int64                 `json:"maskedOrgPerDay,omitempty"`
-	MembersCantMail bool                   `json:"membersCantMail,omitempty"` // people on this server can't write to a masked address yet: their apps refuse, also under report
+	AddressKeys     bool                   `json:"addressKeys,omitempty"`     // masked addresses can have keys of their own here (handleAddressKeyPublish)
+	MembersCantMail bool                   `json:"membersCantMail,omitempty"` // people on this server can't write to any masked address: their apps refuse, also under report
 }
 
 // maskedCaps are a member's live masked addresses, its creations a day and, in multi mode
@@ -335,12 +336,13 @@ func (s *Server) writeAddresses(w http.ResponseWriter, r *http.Request, userID s
 	domains, domainErr := s.maskedDomains()
 	ac, _ := authFromContext(r)
 	caps, capsErr := s.maskedCapsFor(r.Context(), ac.OrgID)
-	if err != nil || domainErr != nil || capsErr != nil {
+	store, storeErr := s.userStore(ac.UserID)
+	if err != nil || domainErr != nil || capsErr != nil || storeErr != nil {
 		http.Error(w, "address settings unreadable", http.StatusServiceUnavailable)
 		return
 	}
 	now := time.Now()
-	view := addressesView{PlusAddressing: !st.RefusePlusAddresses, MaskedDomains: domains, Masked: []config.MaskedAddress{}, MaskedLimit: caps.live, MaskedPerDay: caps.perDay, MaskedOrgPerDay: caps.orgPerDay, MembersCantMail: s.multiTenant()}
+	view := addressesView{PlusAddressing: !st.RefusePlusAddresses, MaskedDomains: domains, Masked: []config.MaskedAddress{}, MaskedLimit: caps.live, MaskedPerDay: caps.perDay, MaskedOrgPerDay: caps.orgPerDay, AddressKeys: store.Shared(), MembersCantMail: s.multiTenant() && !store.Shared()}
 	for _, m := range st.MaskedAddresses {
 		switch x, err := s.ssoLifecycle.NativeAddress(m.Address); {
 		case m.State == "active" && m.ExpiresAt != 0 && now.Unix() >= m.ExpiresAt:
@@ -398,18 +400,24 @@ func (s *Server) answerMasked(w http.ResponseWriter, userID, action string, err 
 		return true
 	}
 	switch {
-	case errors.Is(err, errMaskedNote):
+	case errors.Is(err, errMaskedNote), errors.Is(err, errAddressKeyForm), errors.Is(err, errAddressKeyVersion):
 		http.Error(w, err.Error(), http.StatusBadRequest)
 	case errors.Is(err, errMaskedUnknown):
 		http.Error(w, err.Error(), http.StatusNotFound)
 	case errors.Is(err, errMaskedLimit), errors.Is(err, errMaskedRate), errors.Is(err, tenancy.ErrMaskedOrgQuota):
 		http.Error(w, err.Error(), http.StatusTooManyRequests)
-	case errors.Is(err, errMaskedDeleted), errors.Is(err, errMaskedExpired), errors.Is(err, sso.ErrNativeAddressConflict), errors.Is(err, sso.ErrNativeRestoreHold), errors.Is(err, sso.ErrNativeAddressDomain):
+	case errors.Is(err, state.ErrAddressKeyRate), errors.Is(err, state.ErrAddressKeyLimit):
+		http.Error(w, "too many new address keys; try again tomorrow", http.StatusTooManyRequests)
+	case errors.Is(err, state.ErrNoAddressKeys), errors.Is(err, state.ErrAddressKeyConflict):
+		http.Error(w, "this server can't keep that address key", http.StatusConflict)
+	case errors.Is(err, errAddressKeyProof):
+		http.Error(w, err.Error(), http.StatusForbidden)
+	case errors.Is(err, errAddressKeySecret), errors.Is(err, errAddressKeyPaused), errors.Is(err, errMaskedDeleted), errors.Is(err, errMaskedExpired), errors.Is(err, sso.ErrNativeAddressConflict), errors.Is(err, sso.ErrNativeRestoreHold), errors.Is(err, sso.ErrNativeAddressDomain):
 		http.Error(w, err.Error(), http.StatusConflict)
 	case errors.Is(err, sso.ErrNativeAddressAdministrator):
-		http.Error(w, "administrator accounts own no masked addresses; use your everyday account", http.StatusConflict)
+		http.Error(w, "administrator accounts own none of these addresses; use your everyday account", http.StatusConflict)
 	default:
-		http.Error(w, "masked address change refused; storage must be readable", http.StatusServiceUnavailable)
+		http.Error(w, "address change refused; storage must be readable", http.StatusServiceUnavailable)
 	}
 	return true
 }
@@ -616,7 +624,8 @@ const maskedIdleRecheck = 10 * time.Minute
 
 // sweepMaskedAddresses is the minute pass: an expired disposable address or
 // a record whose ledger address never appeared becomes deleted, and any
-// record not active has its ledger address reserved. It never opens mail.
+// record not active has its ledger address reserved. It also deletes address
+// keys still owed from a deleted OpenPGP key. It never opens mail.
 func (s *Server) sweepMaskedAddresses(ctx context.Context) {
 	all, err := s.users.List()
 	if err != nil {
@@ -626,6 +635,11 @@ func (s *Server) sweepMaskedAddresses(ctx context.Context) {
 	for _, u := range all {
 		if ctx.Err() != nil {
 			return
+		}
+		if u.AddressKeysOwed {
+			if err := s.finishAddressKeyDeletion(ctx, u.ID); err != nil {
+				s.logger.Error("address keys of a deleted key not deleted yet", "user_id", u.ID, "error", err.Error())
+			}
 		}
 		// An account with no records is looked at again only every maskedIdleRecheck: a
 		// record made meanwhile cannot have expired or gone stale yet.

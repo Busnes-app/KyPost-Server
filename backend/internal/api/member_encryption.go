@@ -137,7 +137,7 @@ func SendRule(logger *logging.Logger, accounts *users.Store, global *state.Store
 }
 
 // MemberKeys tells, for mail this server writes itself, whether address is on the cell and
-// what key it takes now. A member without a key, and a masked or shared address, has none.
+// what key it takes now. A member or masked address without a key, and a shared address, has none.
 func MemberKeys(logger *logging.Logger, accounts *users.Store, global *state.Store, db *sql.DB, configDir, stateDir string) func(context.Context, string) (armored string, member bool, err error) {
 	read := keyReader(logger, accounts, global, db, configDir, stateDir)
 	return func(ctx context.Context, address string) (armored string, member bool, err error) {
@@ -237,15 +237,13 @@ func (s *Server) memberEncryption(ctx context.Context, asker string, deliveries 
 	}
 	type certificates struct{ best, v4 string }
 	members, noKey := map[string]certificates{}, map[string]bool{}
-	err := s.internalAccounts(ctx, asker, recipients, func(address string, u *users.User) error {
-		if noKey[address] = true; u == nil {
-			return nil
-		}
-		best, err := s.accountKey(*u, true)
-		if err = errors.Join(err, ctx.Err()); err != nil { // it reads the devices, as the next one does
+	err := s.internalAccounts(ctx, asker, recipients, func(address string, u *users.User, masked string) error {
+		noKey[address] = true
+		best, err := s.recipientKey(ctx, asker, u, masked, true)
+		if err = errors.Join(err, ctx.Err()); err != nil { // it reads the store, as the next one does
 			return err
 		}
-		v4, err := s.accountKey(*u, false)
+		v4, err := s.recipientKey(ctx, asker, u, masked, false)
 		if err == nil && best.Usable {
 			members[address] = certificates{best.Armored, v4.Armored}
 			delete(noKey, address)

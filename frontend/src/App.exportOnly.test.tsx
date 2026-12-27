@@ -30,10 +30,10 @@ vi.mock("./api/client", () => ({
   mailboxHeaders: () => ({})
 }));
 
-const { wipeForSignOut, forgetHostedKeyring, bringUpHostedKeyring, bringUpExportKey } = vi.hoisted(() => ({
-  wipeForSignOut: vi.fn(async () => {}), forgetHostedKeyring: vi.fn(async () => {}), bringUpHostedKeyring: vi.fn(async () => {}), bringUpExportKey: vi.fn(async () => true),
+const { wipeForSignOut, forgetHostedKeyring, bringUpHostedKeyring, bringUpExportKey, dropExportKey } = vi.hoisted(() => ({
+  wipeForSignOut: vi.fn(async () => {}), forgetHostedKeyring: vi.fn(async () => {}), bringUpHostedKeyring: vi.fn(async () => {}), bringUpExportKey: vi.fn(async () => true), dropExportKey: vi.fn(),
 }));
-vi.mock("./lib/hostedKeyring", async (original) => ({ ...(await original<object>()), wipeForSignOut, forgetHostedKeyring, bringUpHostedKeyring, bringUpExportKey }));
+vi.mock("./lib/hostedKeyring", async (original) => ({ ...(await original<object>()), wipeForSignOut, forgetHostedKeyring, bringUpHostedKeyring, bringUpExportKey, dropExportKey }));
 const { clearDraftSnapshot } = vi.hoisted(() => ({ clearDraftSnapshot: vi.fn() }));
 vi.mock("./app/draftAutosave", async (original) => ({ ...(await original<object>()), clearDraftSnapshot }));
 
@@ -97,6 +97,11 @@ describe("App for an export-only session", () => {
     await waitFor(() => expect(bringUpExportKey).toHaveBeenCalledWith(keyring));
     expect(bringUpHostedKeyring).not.toHaveBeenCalled();
     expect(postJSON).not.toHaveBeenCalled();
+    // Another tab signs out.
+    expect(dropExportKey).not.toHaveBeenCalled();
+    window.dispatchEvent(new StorageEvent("storage", { key: "kypost-mail-export:signed-out", newValue: "1" }));
+    expect(dropExportKey).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText(/this page can't read anything more/)).toBeTruthy();
   });
 
   it("forgets the hosted key, wipes a held sign-in seed and clears the draft snapshot on sign-out", async () => {

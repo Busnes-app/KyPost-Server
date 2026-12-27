@@ -602,9 +602,9 @@ kypost_tenancy.orgs SELECT, INSERT, UPDATE, DELETE
 	tenancy.SetHolder
 	tenancy.StartPurge
 	tenancy.StorageReportOrgs
+	tenancy.bindingAt
 	tenancy.forgetRestored
 	tenancy.lookupOrg
-	tenancy.servedBinding
 kypost_tenancy.org_poll SELECT, INSERT, UPDATE, DELETE
 	tenancy.LastPoll
 	tenancy.MarkPolled
@@ -647,8 +647,8 @@ kypost_tenancy.mail_domains SELECT, INSERT, UPDATE, DELETE
 	tenancy.MailDomainRows
 	tenancy.MailDomainScope
 	tenancy.PurgeMailDomains
+	tenancy.bindingAt
 	tenancy.forgetRestored
-	tenancy.servedBinding
 kypost_tenancy.mail_domain_poll SELECT, INSERT, UPDATE, DELETE
 	backup.restoredProbes
 	tenancy.ApplyMailDomains
@@ -667,6 +667,7 @@ kypost_tenancy.mail_domain_labels SELECT, INSERT, UPDATE, DELETE
 	tenancy.DomainKeeper.noteFirstSend
 	tenancy.DomainKeeper.publish
 	tenancy.DomainKeeper.report
+	tenancy.DomainKeeper.save
 	tenancy.DomainKeeper.stage
 	tenancy.DomainKeeper.start
 	tenancy.DomainKeeper.switchKeys
@@ -689,8 +690,8 @@ kypost_tenancy.mail_domain_keys SELECT, INSERT, UPDATE, DELETE
 	tenancy.DomainKeeper.start
 	tenancy.DomainKeeper.switchKeys
 	tenancy.DomainKeeper.withdraw
+	tenancy.DomainKeysOpen
 	tenancy.MailDomainKeyRows
-	tenancy.SealedDomainKeys
 	tenancy.forgetRestored
 kypost_tenancy.org_storage SELECT, INSERT, UPDATE, DELETE
 	tenancy.MarkOverrun

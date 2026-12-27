@@ -142,6 +142,7 @@ describe("hosted compose", () => {
   it("gives no copy from a masked address a name, not even inside", async () => {
     senderName = "Alice Ames";
     const result = await compose({ to: ["bob@example.com"], from: masked });
+    act(() => result.current.textChecked());
     await act(() => result.current.sendComposeEmail());
     expect(sent().deliveries.map((d) => d.ciphertext)).toEqual(["sealed To:bob@example.com Cc: keys:key of bob@example.com signed:false"]);
     expect((buildEncryptedSentCopy.mock.calls[0][0] as Envelope).fromName).toBeUndefined();
@@ -287,12 +288,14 @@ describe("hosted compose", () => {
   it.each([["without a signature", { sign: false }, "turn on Sign"], ["from a masked address", { from: masked }, "masked address"]])("%s never mixes readable and encrypted copies", async (_name, options, why) => {
     keyless.add("out@far.test");
     const mixed = await compose({ to: ["bob@example.com", "out@far.test"], ...options });
+    act(() => mixed.current.textChecked());
     await act(() => mixed.current.sendComposeEmail());
     expect(mixed.current.composeError).toContain(why);
     expect(sendClientEncryptedMail).not.toHaveBeenCalled();
     expect(postJSON).not.toHaveBeenCalled();
     cleanup();
     const outside = await compose({ to: ["out@far.test"], ...options });
+    act(() => outside.current.textChecked());
     await act(() => outside.current.sendComposeEmail());
     expect(postJSON).toHaveBeenCalledWith("/api/mail/send", expect.objectContaining({ encrypt: false, sign: false, allowPickupFallback: false }));
   });

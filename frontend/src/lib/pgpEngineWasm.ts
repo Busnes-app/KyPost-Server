@@ -79,7 +79,7 @@ export const wasmEngine: PgpEngine = {
   },
   addressKey: async ({ secret, address, version }) => {
     const r = await call("addressKey", { secret: bytes(secret), address, version });
-    return { armoredPrivateKey: r.privateKey as string, fingerprint: r.fingerprint as string, subkey: r.subkey as string };
+    return { armoredPrivateKey: r.privateKey as string, fingerprint: r.fingerprint as string, subkey: r.subkey as string, certificate: r.certificate as Uint8Array };
   },
   messageKeys: async (message) => (await call("messageKeys", { message: bytes(message) })).keys as MessageKey[],
   encrypt: async ({ text, encryptionKeys, signingKey }) =>
@@ -96,6 +96,10 @@ export const wasmEngine: PgpEngine = {
       maxBytes
     });
     return { data: dec.decode(r.data as Uint8Array), signatures: r.signatures as SignatureCheck[], quantumSafe: r.quantumSafe === true };
+  },
+  decryptBytes: async ({ armoredMessage, decryptionKeys, verificationKeys, maxBytes }) => {
+    const r = await call("decrypt", { message: bytes(armoredMessage), decryptionKeys: decryptionKeys.map(bytes), verificationKeys: verificationKeys.map(bytes), maxBytes, exact: true });
+    return { data: r.data as Uint8Array, signatures: r.signatures as SignatureCheck[] };
   },
   reencrypt: async ({ armoredMessage, decryptionKeys, encryptionKey, maxBytes }) => {
     const r = await call("reencrypt", {

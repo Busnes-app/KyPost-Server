@@ -95,7 +95,7 @@ func (f *keeperFixture) signs() {
 	f.pass()
 	f.point()
 	f.pass()
-	f.jump(time.Hour)
+	f.jump(absentCache)
 	if f.states() != "active:1 removable:0 removable:0" || f.reports[bindID(1)].Signing != "ready" {
 		f.Fatalf("not ready: %s, %s", f.states(), f.reports[bindID(1)].Signing)
 	}
@@ -476,7 +476,7 @@ func TestDomainKeysReset(t *testing.T) {
 		if f.reports[bindID(1)].Signing == "ready" || strings.Contains(f.states(), "active") {
 			t.Fatal("the new key did not wait")
 		}
-		f.jump(time.Hour)
+		f.jump(absentCache)
 		if f.states() != "removable:1 active:2 removable:0" || f.reports[bindID(1)].Signing != "ready" {
 			t.Fatal("the new key never signs", f.states())
 		}
@@ -617,7 +617,7 @@ func TestDomainReport(t *testing.T) {
 		if last(f).Signing != "awaiting_dns" || last(f).Records[0].Key != checkOK {
 			t.Errorf("before the wait is over: %+v", last(f))
 		}
-		f.jump(time.Hour)
+		f.jump(absentCache)
 		if last(f).Signing != "ready" || *last(f).Records[0].PublicKey != f.zone.records[f.target("k1")][0] {
 			t.Errorf("%+v", last(f))
 		}
@@ -654,6 +654,12 @@ func TestDomainReport(t *testing.T) {
 		f.pass()
 		if last(f).Signing == "ready" || !last(f).Receiving || last(f).Revision != 2 {
 			t.Errorf("%+v", last(f))
+		}
+		delete(f.zone.cname, "k1._domainkey.acme.example")
+		f.now = f.now.Add(domainCheckEvery)
+		f.pass()
+		if last(f).Records[0].Delegation != checkMissing {
+			t.Errorf("the checks stopped with the lapse: %+v", last(f))
 		}
 		f.now = at.Add(LapsedReceives - domainCheckEvery)
 		f.pass()
@@ -727,7 +733,7 @@ func TestDomainRotationRequests(t *testing.T) {
 			t.Error(err, f.outcomes)
 		}
 		f.pass()
-		f.jump(time.Hour)
+		f.jump(absentCache)
 		if f.states() != "retiring:1 active:2 removable:0" {
 			t.Error(f.states())
 		}
