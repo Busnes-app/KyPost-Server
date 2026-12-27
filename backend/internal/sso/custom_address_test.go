@@ -298,7 +298,8 @@ func TestCustomAddressFollowsItsDomain(t *testing.T) {
 	}
 }
 
-// A purge needs no tombstone for an address on the organisation's own domain.
+// A purge writes a tombstone for an address on the organisation's own domain too, which does
+// not keep a colleague from having it next.
 func TestCustomAddressPurge(t *testing.T) {
 	f, _ := customFixture(t)
 	key := f.add(t, "one", "info@acme.example").Key()
@@ -306,15 +307,20 @@ func TestCustomAddressPurge(t *testing.T) {
 	err := f.life.PurgeNative(t.Context(), []PurgeOwner{{Issuer: nativeIssuer, Subject: "one"}}, func() error { return nil }, func(addresses []string) error {
 		tombs = append(tombs, addresses...)
 		return nil
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(tombs, []string{"one@example.test"}) {
+	slices.Sort(tombs)
+	if !slices.Equal(tombs, []string{key, "one@example.test"}) {
 		t.Error("tombstones", tombs)
 	}
 	if x := f.address(t, key); x.Address != "" {
 		t.Error("kept", x)
+	}
+	f.life.Tombstoned = func(address string) (bool, error) { return slices.Contains(tombs, address), nil }
+	if x := f.add(t, "two", "info@acme.example"); x.Key() != key || x.State != "active" {
+		t.Error("a colleague's", x)
 	}
 }
 
