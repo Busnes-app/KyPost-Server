@@ -84,6 +84,7 @@ var (
 	_ = kylog.DeclareString("challenge_id")
 	_ = kylog.DeclareString("checkpoint")
 	_ = kylog.DeclareString("client_iterations")
+	_ = kylog.DeclareString("database_ahead_seconds")
 	_ = kylog.DeclareString("deferred")
 	_ = kylog.DeclareString("deferred_rate_limited")
 	_ = kylog.DeclareString("deliveries")
