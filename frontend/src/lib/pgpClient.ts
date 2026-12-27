@@ -439,6 +439,13 @@ export type EncryptedDelivery = {
  */
 export type MessageEnvelope = {
   from: string;
+  /**
+   * The sender name for `from`, only when it is the user's own primary
+   * address (senderName's `address`); never for a masked, plus or shared one.
+   * Signed mail carries it in From, where the server refuses a stale one.
+   * Encrypted mail carries it only in the protected From inside.
+   */
+  fromName?: string;
   to: string[];
   cc?: string[];
   subject: string;
@@ -468,7 +475,7 @@ export async function buildEncryptedDeliveries(
   const stillOpen = keySession();
   const engine = await pgpEngine();
   const ring = sign ? await parseKeyring(requireUnlockedKeyMaterial()) : undefined;
-  const protectedContent = buildProtectedContent(contentType, body, { subject: envelope.subject }, attachments);
+  const protectedContent = buildProtectedContent(contentType, body, { subject: envelope.subject, from: protectedFrom(envelope) }, attachments);
 
   const deliveries: EncryptedDelivery[] = [];
   for (const group of await splitEncryptionGroups(groups)) {
@@ -566,7 +573,7 @@ export async function buildEncryptedSentCopy(
   const stillOpen = keySession();
   const ownKey = await selfEncryptionKey();
   const armored = await (await pgpEngine()).encrypt({
-    text: buildProtectedContent(contentType, body, { subject: envelope.subject, classicalRecipients: classicalRecipients.join(", ") || undefined,
+    text: buildProtectedContent(contentType, body, { subject: envelope.subject, from: protectedFrom(envelope), classicalRecipients: classicalRecipients.join(", ") || undefined,
       encryptedRecipients: bareList(copies?.encrypted), readableRecipients: bareList(copies?.readable) }, attachments),
     // The private key itself: its public half is derived here, never fetched.
     encryptionKeys: [ownKey],
@@ -657,11 +664,12 @@ function buildProtectedContent(
   if (protectedHeaders.classicalRecipients) lines.unshift(`X-KyPost-Classical-Recipients: ${sanitizeHeaderValue(protectedHeaders.classicalRecipients)}`);
   if (protectedHeaders.encryptedRecipients) lines.unshift(`X-KyPost-Encrypted-Recipients: ${sanitizeHeaderValue(protectedHeaders.encryptedRecipients)}`);
   if (protectedHeaders.readableRecipients) lines.unshift(`X-KyPost-Readable-Recipients: ${sanitizeHeaderValue(protectedHeaders.readableRecipients)}`);
-  // Address headers are protected only when a caller asks (drafts). They sit
+  // Address headers are protected only when a caller asks: a draft's recipients,
+  // and From when the sender has a name, which never goes outside. They sit
   // in the entity's own header block, where readProtectedHeaders finds them;
   // the legacy-display part below stays Subject-only for other clients.
-  for (const name of ["Bcc", "Cc", "To"] as const) {
-    const value = sanitizeHeaderValue(protectedHeaders[name.toLowerCase() as "to" | "cc" | "bcc"] ?? "");
+  for (const name of ["Bcc", "Cc", "To", "From"] as const) {
+    const value = sanitizeHeaderValue(protectedHeaders[name.toLowerCase() as "to" | "cc" | "bcc" | "from"] ?? "");
     if (value) lines.unshift(`${name}: ${value}`);
   }
   if (clean) {
@@ -843,7 +851,7 @@ function wrapAsSignedMime(envelope: MessageEnvelope, signedPart: string, armored
   }
   const boundary = `${PGP_MIME_BOUNDARY}-${randomToken()}`;
   const headers = [
-    `From: ${from}`,
+    `From: ${namedAddress(from, envelope.fromName)}`,
     `To: ${envelope.to.map(sanitizeHeaderValue).filter(Boolean).join(", ")}`
   ];
   const cc = (envelope.cc ?? []).map(sanitizeHeaderValue).filter(Boolean);
@@ -871,6 +879,38 @@ function wrapAsSignedMime(envelope: MessageEnvelope, signedPart: string, armored
     `--${boundary}--`,
     ""
   ].join("\r\n");
+}
+
+const quotedName = (name: string) => `"${name.replace(/["\\]/g, "\\$&")}"`;
+
+/** The From inside an encrypted message: only when there is a name to protect, and as it is, like the subject beside it. */
+function protectedFrom(envelope: MessageEnvelope): string | undefined {
+  const name = sanitizeHeaderValue(envelope.fromName ?? "");
+  return name ? `${quotedName(name)} <${envelope.from}>` : undefined;
+}
+
+/**
+ * `"Name" <address>`, or the bare address without a name. A non-ASCII name
+ * goes as RFC 2047 words of at most 75 characters, one per folded line and
+ * split between characters; readers (Go's net/mail among them) join adjacent
+ * words without a space, so the server reads back exactly the name it holds.
+ */
+export function namedAddress(address: string, name?: string): string {
+  const clean = sanitizeHeaderValue(name ?? "");
+  if (!clean) return address;
+  if (/^[\x20-\x7e]*$/.test(clean)) return `${quotedName(clean)} <${address}>`;
+  const words: string[] = [];
+  let word = "";
+  for (const ch of clean) {
+    // 45 bytes is 60 base64 characters, 72 with the =?UTF-8?B?...?= frame.
+    if (word && new TextEncoder().encode(word + ch).length > 45) {
+      words.push(word);
+      word = "";
+    }
+    word += ch;
+  }
+  words.push(word);
+  return `${words.map((w) => `=?UTF-8?B?${base64Utf8(w)}?=`).join("\r\n ")} <${address}>`;
 }
 
 /** An RFC 2047 encoded word when the value is not plain ASCII, else as is. */

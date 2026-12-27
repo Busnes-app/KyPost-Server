@@ -51,14 +51,16 @@ export const NAME_HEADER_MAX = 4096;
 /**
  * The display name of a single "Name <address>", or "". One pass over a
  * capped input, so a sender-written header of any size costs little: the
- * name is everything before the first "<", optionally quoted, and the
- * first ">" after it must end the value.
+ * name is everything before the first "<", optionally quoted (then \" and
+ * \\ stand for " and \), and the first ">" after it must end the value.
  */
 export function displayName(sender: string): string {
   const value = sender.slice(0, NAME_HEADER_MAX).trim();
   const open = value.indexOf("<");
   if (open < 0 || value.indexOf(">", open) !== value.length - 1) return "";
   let name = value.slice(0, open).trim();
+  const quoted = /^"((?:[^"\\]|\\.)*)"$/.exec(name);
+  if (quoted) return quoted[1].replace(/\\(.)/g, "$1").trim();
   if (name.startsWith('"')) name = name.slice(1);
   if (name.endsWith('"')) name = name.slice(0, -1);
   return name.includes('"') ? "" : name.trim();
