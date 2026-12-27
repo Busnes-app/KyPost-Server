@@ -223,8 +223,9 @@ kypost_state.send_ledger SELECT, INSERT, UPDATE, DELETE
 	state.Store.AdmitOrgSend
 	state.Store.ExternalCellUsage
 	state.Store.SendCharged
-	state.Store.orgSendUsage
 	state.Store.sendQuotaWait
+	state.chargedSend
+	state.orgSendUsage
 	state.pgExternalCellSchema
 	state.purgeCount
 	state.purgeDeletes
