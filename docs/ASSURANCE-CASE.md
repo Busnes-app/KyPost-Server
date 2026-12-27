@@ -96,7 +96,7 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    `TestOrgDeletedDuringADomainPoll` and `TestPurgeMailDomains` test this. At `RCPT TO`
    (`backend/internal/app/receiving_custom_domains.go`) a copy over 10 minutes old, or stamped by a
    clock that runs ahead, answers for no customer domain, a final refusal needs a copy from the last
-   10 seconds, and strangers asking for domains cause at most one feed read in 10 seconds per
+   10 seconds even if two replicas' clocks differ by 5, and strangers asking for domains cause at most one feed read in 10 seconds per
    replica (`TestHostedBindCustomDomainStates`,
    `TestHostedBindUnknownCustomDomainRefreshes`, `TestHostedMaddyCustomDomains`).
 3d. **KyPost → customers' DKIM keys and DNS.** A private key is made only for a verified domain of

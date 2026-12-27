@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS mail_domains (
  revision BIGINT NOT NULL, proof_name TEXT NOT NULL, proof TEXT NOT NULL,
  lapsed_at BIGINT NOT NULL, release_at BIGINT NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS mail_domains_bound ON mail_domains(domain) WHERE state IN ('verified','lapsed','releasing');
+CREATE INDEX IF NOT EXISTS mail_domains_domain ON mail_domains(domain);
 CREATE INDEX IF NOT EXISTS mail_domains_org ON mail_domains(org_id);
 CREATE TABLE IF NOT EXISTS mail_domain_poll (id BIGINT PRIMARY KEY CHECK(id = 1), polled_at BIGINT NOT NULL);
 `
@@ -133,7 +134,7 @@ func ListMailDomains(ctx context.Context, dir suitedir.Client) ([]MailDomain, er
 
 // MailDomainClockSkew is how far two replicas' clocks may differ. A copy stamped further in the
 // future has no known age.
-const MailDomainClockSkew = 10 * time.Second
+const MailDomainClockSkew = 5 * time.Second
 
 // ApplyMailDomains writes one complete read, begun at at, in one transaction, which excludes
 // every other write to this store from before its first read (see ReserveMail):
@@ -267,8 +268,6 @@ func PollMailDomains(ctx context.Context, db *sql.DB, dir suitedir.Client, cells
 // LookupMailDomain is the binding that decides what domain answers, and when the copy it comes
 // from was read (the zero time: never). The binding that holds the domain decides, else a
 // pending one, else a removed one. An unknown domain is the zero MailDomain.
-// ponytail: a scan of the table for each unknown domain. Index domain when a cell holds tens
-// of thousands of bindings.
 func LookupMailDomain(ctx context.Context, db *sql.DB, domain string) (d MailDomain, polled time.Time, err error) {
 	// The time is read first: a refresh in between makes the copy newer than it says.
 	var at int64
