@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -76,7 +77,7 @@ func runReceivingConfig(args []string, output io.Writer) (result error) {
 const (
 	hostedBindCodes = `
             code 12 reject 451 4.2.1 "Mailbox temporarily unavailable"
-            code 13 reject 450 4.7.1 "Try again later"` + poolRefusedCode + dnsblListedCode
+            code 13 reject 450 4.7.1 "Try again later"` + poolRefusedCode + dnsblListedCode + customDomainCodes
 	hostedAcceptCodes = poolRefusedCode + dnsblListedCode
 	poolRefusedCode   = `
             code 14 reject 552 5.2.2 "Mailbox full"`
@@ -99,7 +100,7 @@ func mxFeedbackGate(load func(context.Context) (receivingConfigReply, error)) fu
 	}
 	return func(ctx context.Context) (receivingConfigReply, error) {
 		reply, err := load(ctx)
-		reply.FeedbackDomain = ""
+		reply.refusedDomain, reply.FeedbackDomain = reply.FeedbackDomain, ""
 		return reply, err
 	}
 }
@@ -298,10 +299,18 @@ func writeReceivingConfig(ctx context.Context, executable, stateDir, address, ho
 `, executable, bindSource, bindCodes)
 	domainsArg := strings.Join(profile.Destinations, " ")
 	destination, feedbackListener, pipeline := "    destination "+domainsArg+" { deliver_to dummy }\n", "", ""
+	unknown := "reject"
+	if profile.CustomDomains {
+		// The cell knows its customers' domains and answers for every other one.
+		unknown = "deliver_to dummy"
+	}
 	mbConcurrency, mbRate, mbIPRate := concurrency, rate, ipRate
 	if routed || profile.FeedbackDomain != "" {
 		// A destination check can replay earlier RCPTs; a delivery target sees only its own.
 		destination = "    destination " + domainsArg + " { deliver_to &kypost_bind }\n"
+		if profile.CustomDomains {
+			unknown = "deliver_to &kypost_bind"
+		}
 		pipeline = "\nmsgpipeline kypost_bind {\n    check {\n" + bindCheck + "    }\n    deliver_to &kypost_data\n}\n" +
 			"\nmsgpipeline kypost_data {\n    check {\n" + bodyCheck + "    }\n    deliver_to dummy\n}\n"
 		if profile.FeedbackDomain != "" {
@@ -360,6 +369,10 @@ msgpipeline kypost_feedback_data {
 		}
 		bindCheck, bodyCheck = "", ""
 	}
+	// The cell would accept its feedback domain on this listener too, which never takes reports.
+	if fb := cmp.Or(profile.FeedbackDomain, profile.refusedDomain); profile.CustomDomains && fb != "" {
+		destination += "    destination " + fb + " { reject }\n"
+	}
 	// Hosted sessions enter through receiving mx-proxy, which limits concurrent client TCP
 	// sessions per address in front of Maddy; self-hosted installs have no proxy and keep
 	// Maddy's ip concurrency limit.
@@ -392,9 +405,9 @@ smtp %s {%s
     check {
         require_tls
 %s%s    }
-%s    default_destination { reject }
+%s    default_destination { %s }
 }
-%s%s`, host, stateDir, stateDir, certPath, keyPath, endpoint, proxy, mbConcurrency, ipConcurrencyLine, mbRate, mbIPRate, bindCheck, bodyCheck, destination, feedbackListener, pipeline)
+%s%s`, host, stateDir, stateDir, certPath, keyPath, endpoint, proxy, mbConcurrency, ipConcurrencyLine, mbRate, mbIPRate, bindCheck, bodyCheck, destination, unknown, feedbackListener, pipeline)
 	_, err = io.WriteString(output, config)
 	return err
 }
@@ -417,7 +430,7 @@ func partitionLimit(total, divisor int) (primary, feedback int) {
 
 func (r *receivingRuntime) receivingConfig(ctx context.Context) (receivingConfigReply, error) {
 	domains, err := r.destinations(ctx)
-	return receivingConfigReply{Destinations: domains, FeedbackDomain: r.feedbackDomain}, err
+	return receivingConfigReply{Destinations: domains, FeedbackDomain: r.feedbackDomain, CustomDomains: r.customDomains != nil}, err
 }
 
 // destinations is every configured domain, after the fresh proof, fence and restore

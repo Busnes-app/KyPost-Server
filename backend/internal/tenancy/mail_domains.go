@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS mail_domains (
  revision BIGINT NOT NULL, proof_name TEXT NOT NULL, proof TEXT NOT NULL,
  lapsed_at BIGINT NOT NULL, release_at BIGINT NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS mail_domains_bound ON mail_domains(domain) WHERE state IN ('verified','lapsed','releasing');
+CREATE INDEX IF NOT EXISTS mail_domains_domain ON mail_domains(domain);
 CREATE INDEX IF NOT EXISTS mail_domains_org ON mail_domains(org_id);
 CREATE TABLE IF NOT EXISTS mail_domain_poll (id BIGINT PRIMARY KEY CHECK(id = 1), polled_at BIGINT NOT NULL);
 `
@@ -124,6 +125,10 @@ func ListMailDomains(ctx context.Context, dir suitedir.Client) ([]MailDomain, er
 	return nil, errors.New("tenancy: the mail domain feed has too many pages")
 }
 
+// MailDomainClockSkew is how far two replicas' clocks may differ. A copy stamped further in the
+// future has no known age.
+const MailDomainClockSkew = 5 * time.Second
+
 // ApplyMailDomains writes one complete read, begun at at, in one transaction, which excludes
 // every other write to this store from before its first read (see ReserveMail):
 //   - A binding of an org of another cell, or of one that is deleted, is dropped.
@@ -132,12 +137,21 @@ func ListMailDomains(ctx context.Context, dir suitedir.Client) ([]MailDomain, er
 //   - Any other binding the read lacks stays as it is. KyIdentity drops one only with its
 //     whole org, whose deletion ends it here, so an empty answer never ends a customer's mail.
 //   - Of two that hold one domain, the higher revision has it and the other is removed.
+//   - A read that began before the one the copy comes from changes nothing: it lacks what was
+//     added since. A copy stamped in the future is a wrong clock's and is replaced.
 func ApplyMailDomains(ctx context.Context, db *sql.DB, cells []string, listed []MailDomain, at time.Time) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	var polled int64
+	if err := tx.QueryRowContext(ctx, `SELECT polled_at FROM mail_domain_poll WHERE id = 1`).Scan(&polled); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if polled > at.Unix() && polled <= time.Now().Add(MailDomainClockSkew).Unix() {
+		return nil
+	}
 	gone := map[string]bool{}
 	if err := scanTx(ctx, tx, `SELECT id FROM orgs WHERE status = 'deleted' UNION SELECT id FROM foreign_orgs`, func(row *sql.Rows) error {
 		var id string
@@ -220,10 +234,40 @@ WHERE excluded.revision >= mail_domains.revision`,
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO mail_domain_poll(id, polled_at) VALUES(1, ?)
-ON CONFLICT(id) DO UPDATE SET polled_at = excluded.polled_at WHERE excluded.polled_at > mail_domain_poll.polled_at`, at.Unix()); err != nil {
+ON CONFLICT(id) DO UPDATE SET polled_at = excluded.polled_at`, at.Unix()); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// PollMailDomains applies one full read of the feed, stamped with the time it began.
+func PollMailDomains(ctx context.Context, db *sql.DB, dir suitedir.Client, cells []string, now time.Time) error {
+	listed, err := ListMailDomains(ctx, dir)
+	if err != nil {
+		return err
+	}
+	return ApplyMailDomains(ctx, db, cells, listed, now)
+}
+
+// LookupMailDomain is the binding that decides what domain answers, and when the copy it comes
+// from was read (the zero time: never). The binding that holds the domain decides, else a
+// pending one, else a removed one. An unknown domain is the zero MailDomain.
+func LookupMailDomain(ctx context.Context, db *sql.DB, domain string) (d MailDomain, polled time.Time, err error) {
+	// The time is read first: a refresh in between makes the copy newer than it says.
+	var at int64
+	switch err := db.QueryRowContext(ctx, `SELECT polled_at FROM mail_domain_poll WHERE id = 1`).Scan(&at); {
+	case err == nil:
+		polled = time.Unix(at, 0)
+	case !errors.Is(err, sql.ErrNoRows):
+		return MailDomain{}, time.Time{}, err
+	}
+	err = db.QueryRowContext(ctx, `SELECT id, org_id, domain, state, revision, proof_name, proof, lapsed_at, release_at FROM mail_domains
+ WHERE domain = ? ORDER BY CASE state WHEN 'pending' THEN 1 WHEN 'removed' THEN 2 ELSE 0 END, revision DESC LIMIT 1`, domain).
+		Scan(&d.ID, &d.Org, &d.Domain, &d.State, &d.Revision, &d.ProofName, &d.Proof, &d.LapsedAt, &d.ReleaseAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return d, polled, err
 }
 
 // PurgeMailDomains deletes the bindings of an org whose data is erased.

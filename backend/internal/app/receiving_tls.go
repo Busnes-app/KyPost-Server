@@ -492,6 +492,10 @@ func (r *receivingRuntime) configReply(ctx context.Context) (byte, []byte) {
 type receivingConfigReply struct {
 	Destinations   []string `json:"destinations"`
 	FeedbackDomain string   `json:"feedback_domain,omitempty"`
+	// CustomDomains: the cell answers for domains Destinations lacks.
+	CustomDomains bool `json:"custom_domains,omitempty"`
+	// refusedDomain is the feedback domain on a host without the feedback listener.
+	refusedDomain string
 }
 
 // receivingRemote is an MX host's KYPOST_RECEIVING_REMOTE file: its own key, its own cell's

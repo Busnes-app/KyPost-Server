@@ -90,6 +90,7 @@ One profile per deployment, chosen in setup (root `AGENTS.md` "Mail sources";
   | 14 | `552 5.2.2` mailbox full, also at `accept` | The org storage pool, 3 days after its grace ended (K open question 16, decided 2026-11-23; K "Org storage pool as built") |
   | 12 | `451 4.2.1` mailbox temporarily unavailable | K's org check: the owner's org is `suspended`, or missing from the `orgs` cache (K "Inbound routing to the right org"). `deletion_scheduled` and `deleted` use exit 3, the unknown-address `550 5.1.1`. |
   | 13 | `450 4.7.1` try again later | The relay domain's per-source probe budget (below) |
+  | 17, 18, 19 | `451 4.4.0`, `550 5.7.1`, `451 4.7.0` | Customers' own domains, only with `KYPOST_CUSTOM_DOMAINS=true` ([answers](../../RECEIVING_SETUP.md#customers-own-domains)) |
 - **`bind`** (`app/receiving.go:404-483`), in order: sender shape (exit 7), sender blocks (8,
   6), then `bindExpected`: fresh DNS proof of the recipient domain (`verifyDomains`), the plus base
   (`NativeAddressFor`), the assignment, the active address, the owner's refusals (plus tag,
