@@ -150,6 +150,93 @@ func TestFirstSetupRefusesOtherDatabases(t *testing.T) {
 	}
 }
 
+// A release that changes tables, on a database in use: only on the servers' own one, only with every
+// server gone, and all of it or nothing.
+func TestLaterRelease(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	sharedv2.SessionsForTest(t, 0)
+	ctx := context.Background()
+	url := dbbackend.FreshDatabaseForTest(t)
+	conn := superConn(t, url)
+	keys, err := dbbackend.ParseScopeKeys([]byte("1 " + base64.StdEncoding.EncodeToString(make([]byte, 32)) + "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := sharedv2test.LockRoles(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	later := func(database string, server *pgx.ConnConfig) error {
+		return sharedv2.LaterRelease(ctx, conn, database, server, keys, sharedv2test.PurgeKeys())
+	}
+	refused := func(what, want string, err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s: %v", what, err)
+		}
+	}
+	cfg := conn.Config()
+	refused("a new database", "was never set up for KyPost", later(cfg.Database, cfg))
+	if n := count(t, conn, `SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'kypost%'`); n != 0 {
+		t.Fatalf("a refused run left %d schemas", n)
+	}
+	without := func(what, undo, redo string) {
+		t.Helper()
+		if _, err := conn.Exec(ctx, undo); err != nil {
+			t.Fatal(err)
+		}
+		refused(what, "was never set up for KyPost", later(cfg.Database, cfg))
+		if _, err := conn.Exec(ctx, redo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	without("only a table of that name", `CREATE SCHEMA kypost_rls; CREATE SCHEMA kypost_catalog; CREATE TABLE kypost_catalog.releases (n BIGINT)`,
+		`DROP SCHEMA kypost_rls, kypost_catalog CASCADE`)
+
+	// In use, set up by the release before.
+	if err := sharedv2.Provision(ctx, conn, keys, sharedv2test.PurgeKeys()); err != nil {
+		t.Fatal(err)
+	}
+	without("no release", `CREATE TEMP TABLE kept AS TABLE kypost_catalog.releases; DELETE FROM kypost_catalog.releases`,
+		`INSERT INTO kypost_catalog.releases TABLE kept; DROP TABLE kept`)
+	without("no layout", `DELETE FROM kypost_state.meta WHERE key = 'storage_layout'`,
+		`INSERT INTO kypost_state.meta (key, value) VALUES ('storage_layout', 'shared_v2')`)
+	if _, err := conn.Exec(ctx, `UPDATE kypost_catalog.releases SET n = n - 1, definitions = 'before';
+		INSERT INTO kypost_mail.mailboxes
+		(org_id, mailbox_id, issuer, subject, status, message_bytes_limit, payload_bytes_limit, records_limit, namespace_token, ref_gen_token, created_at)
+		VALUES ('org', 'mbx', 'iss', 'subj', 'active', 1, 1, 1, 'ns', 'rg', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	refused("another name", `not to "another"`, later("another", cfg))
+	elsewhere := superConn(t, dbbackend.FreshDatabaseForTest(t)).Config()
+	refused("servers on another database", "leads to database", later(cfg.Database, elsewhere))
+	server := superConn(t, strings.Replace(url, "postgres@", "kypost@", 1))
+	refused("a server still connected", "1 other sessions (kypost in ", later(cfg.Database, cfg))
+	_ = server.Close(ctx)
+
+	if _, err := conn.Exec(ctx, `CREATE FUNCTION pg_temp.stop() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'cut off'; END $$;
+		CREATE EVENT TRIGGER stop ON ddl_command_end WHEN TAG IN ('GRANT') EXECUTE FUNCTION pg_temp.stop()`); err != nil {
+		t.Fatal(err)
+	}
+	refused("a run cut off", "cut off", later(cfg.Database, cfg))
+	if _, err := conn.Exec(ctx, `DROP EVENT TRIGGER stop; DROP FUNCTION pg_temp.stop()`); err != nil {
+		t.Fatal(err)
+	}
+	const releases = `SELECT count(*) FROM kypost_catalog.releases`
+	if n := count(t, conn, releases); n != 1 {
+		t.Fatalf("%d releases after refused runs, want the one before", n)
+	}
+	for range 2 {
+		if err := later(cfg.Database, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if r, m := count(t, conn, releases), count(t, conn, `SELECT count(*) FROM kypost_mail.mailboxes`); r != 2 || m != 1 {
+			t.Fatalf("%d releases and %d mailboxes, want 2 and 1", r, m)
+		}
+	}
+}
+
 // The roles' settings hold in every database of the cluster, so the roles' sessions in another
 // one count as well. The changes themselves run in a transaction that is taken back.
 func TestRoleSettings(t *testing.T) {
