@@ -1,3 +1,4 @@
+import { dropAddressKeyChecks } from "./addressKeyPublisher";
 import { dropAddressKeys } from "./addressKeys";
 import { setContactSession } from "./contactBook";
 // Hosted mail key (App Keyring Integration design, row 7). KyIdentity hands this browser a
@@ -378,6 +379,7 @@ export async function forgetHostedKeyring(): Promise<void> {
 async function dropHostedKeyring(): Promise<void> {
   setContactSession();
   dropAddressKeys();
+  dropAddressKeyChecks();
   dropExportKey();
   fragment = null;
   sessionStorage.removeItem(PENDING);

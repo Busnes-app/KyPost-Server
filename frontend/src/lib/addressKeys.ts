@@ -1,6 +1,7 @@
 // Keys of the account's hidden addresses. Each address has a v4 and a v6 key of its own, which
 // nothing ties to the account. No key is stored: every app calculates it from a secret in the
-// ring (ky-primitives addresskey) and the address. This module only reads mail with them.
+// ring (ky-primitives addresskey) and the address. This module only reads mail with them;
+// addressKeyPublisher.ts publishes them.
 //
 // The server keeps the list of keys in use. It only grows, and this browser keeps what it has
 // read: an answer that is empty, shorter or missing never makes old mail unreadable.
@@ -132,6 +133,13 @@ async function keep(stillOpen: () => void): Promise<void> {
     stillOpen();
     if (session === hostedSession()) localStorage.setItem(KEPT, btoa(raw));
   } catch { /* no storage, or signed out meanwhile: the list is read from the server again */ }
+}
+
+/** A record this browser just made: its mail opens before the list is read again. */
+export async function learnAddressRecord(record: unknown): Promise<void> {
+  const stillOpen = keySession();
+  await openKept(stillOpen);
+  if (merge([record])) await keep(stillOpen);
 }
 
 /** Asks the server for the list. False: it did not answer. */

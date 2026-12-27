@@ -79,7 +79,7 @@ export const wasmEngine: PgpEngine = {
   },
   addressKey: async ({ secret, address, version }) => {
     const r = await call("addressKey", { secret: bytes(secret), address, version });
-    return { armoredPrivateKey: r.privateKey as string, fingerprint: r.fingerprint as string, subkey: r.subkey as string };
+    return { armoredPrivateKey: r.privateKey as string, fingerprint: r.fingerprint as string, subkey: r.subkey as string, certificate: r.certificate as Uint8Array };
   },
   messageKeys: async (message) => (await call("messageKeys", { message: bytes(message) })).keys as MessageKey[],
   encrypt: async ({ text, encryptionKeys, signingKey }) =>
