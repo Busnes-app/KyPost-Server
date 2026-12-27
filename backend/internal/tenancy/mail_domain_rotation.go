@@ -76,10 +76,10 @@ func (k DomainKeeper) stage(ctx context.Context, l domainLabel, keys []domainKey
 	}
 	res, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_keys SET generation = ?, state = 'next', sealed = ?, key_check = 'not_checked', ok_at = 0, seen_at = 0, ready_at = 0,
  created_at = ?, activated_at = 0, keep_until = 0, idle_from = 0, request_id = COALESCE(NULLIF(?, ''), request_id)
- WHERE binding_id = ? AND selector = ? AND generation = ? AND state = 'removable' AND published_at = 0
+ WHERE binding_id = ? AND selector = ? AND generation = ? AND state = 'removable' AND published_at = 0 AND key_check = 'standby' AND idle_from <= ?
  AND NOT EXISTS(SELECT 1 FROM mail_domain_keys o WHERE o.binding_id = ? AND o.state IN ('next','retiring'))
  AND EXISTS(SELECT 1 FROM mail_domain_labels WHERE binding_id = ? AND label = ? AND held = '' AND told = 1 AND cleared_at = 0) AND `+servedBinding,
-		last+1, sealed, now.Unix(), request, l.ID, free.selector, free.generation, l.ID, l.ID, l.label, l.ID, l.Revision, l.cell)
+		last+1, sealed, now.Unix(), request, l.ID, free.selector, free.generation, now.Unix(), l.ID, l.ID, l.label, l.ID, l.Revision, l.cell)
 	if err := oneRow(res, err); err != nil {
 		return false, err
 	}
@@ -123,13 +123,17 @@ func (k DomainKeeper) switchKeys(ctx context.Context, l domainLabel, opened map[
 			return err
 		}
 	}
+	// Another replica may have seen a failure since the keys were read, so the write asks again.
+	oldest := k.Now().Add(-checkCounts).Unix()
 	sealed, err := mailmsg.ActivateHostedDKIM(key, k.owner(l, next.selector, next.generation, next.state), k.Wrap, now)
 	if err != nil {
 		return err
 	}
 	res, err := tx.ExecContext(ctx, `UPDATE mail_domain_keys SET state = 'active', sealed = ?, activated_at = ? WHERE binding_id = ? AND selector = ? AND sealed = ?
+ AND ready_at = ? AND key_check = 'ok' AND ok_at >= ?
+ AND (SELECT count(*) FROM mail_domain_keys c WHERE c.binding_id = ? AND c.delegation = 'ok' AND c.checked_at >= ?) = ?
  AND EXISTS(SELECT 1 FROM mail_domain_labels WHERE binding_id = ? AND label = ? AND held = '') AND `+servedBinding,
-		sealed, now.Unix(), l.ID, next.selector, next.sealed, l.ID, l.label, l.ID, l.Revision, l.cell)
+		sealed, now.Unix(), l.ID, next.selector, next.sealed, next.ready, oldest, l.ID, oldest, len(domainSelectors), l.ID, l.label, l.ID, l.Revision, l.cell)
 	if err := oneRow(res, err); err != nil {
 		return err
 	}
@@ -155,6 +159,10 @@ func (k DomainKeeper) withdraw(ctx context.Context, l domainLabel) error {
 	if l.suffix != k.Suffix {
 		return errSuffix
 	}
+	// From before the read to the last deletion, and shorter than a slot rests, so a process
+	// that stands still can't delete the record of the slot's next key.
+	ctx, cancel := context.WithTimeout(ctx, publishTimeout)
+	defer cancel()
 	keys, err := k.keys(ctx, l)
 	if err != nil {
 		return err
