@@ -208,16 +208,20 @@ func RestoredPhones(ctx context.Context, db interface {
 		return nil, err
 	}
 	defer rows.Close()
-	day := now.UTC().Truncate(24 * time.Hour)
 	var out []RevokedNativeDevice
 	for rows.Next() {
-		rec := RevokedNativeDevice{UserID: userID, RevokedAt: day.Unix(), ExpiresAt: day.Add(24*time.Hour + RevocationTombstoneTTL).Unix(), SignInAgain: true}
+		rec := restoredPhone(userID, now)
 		if err := rows.Scan(&rec.DeviceID, &rec.SecretHash, &rec.SSOSID, &rec.SSOIssuedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, rec)
 	}
 	return out, rows.Err()
+}
+
+func restoredPhone(userID string, now time.Time) RevokedNativeDevice {
+	day := now.UTC().Truncate(24 * time.Hour)
+	return RevokedNativeDevice{UserID: userID, RevokedAt: day.Unix(), ExpiresAt: day.Add(24*time.Hour + RevocationTombstoneTTL).Unix(), SignInAgain: true}
 }
 
 // KeepRestoredPhones writes RestoredPhones' notes into the install's own store. A tombstone

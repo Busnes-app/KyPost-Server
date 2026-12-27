@@ -185,6 +185,21 @@ func checkRestored(ctx context.Context) (guard *restoreGuard, err error) {
 	return g, nil
 }
 
+// restoreSeen reports whether the marks show that st's database was restored and is not fenced
+// yet: what a start is refused for.
+func (g *restoreGuard) restoreSeen(ctx context.Context, st *state.Store) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	id, _, err := st.RestoreMark(ctx)
+	if err == nil {
+		_, _, err = g.compare(ctx, id, st.RestoreMark)
+	}
+	if errors.As(err, new(restoredError)) {
+		return true, nil
+	}
+	return false, err
+}
+
 // accept makes st's fenced database the current one, whatever the bucket's mark says.
 func (g *restoreGuard) accept(ctx context.Context, st *state.Store) error {
 	return g.mark(ctx, st, true)

@@ -11,7 +11,9 @@ import (
 	"testing"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
+	"github.com/jackc/pgx/v5"
 )
 
 // TestRestoredInventoryIsComplete fails when a store gets a table, or the server a document,
@@ -34,7 +36,7 @@ func TestRestoredInventoryIsComplete(t *testing.T) {
 			t.Errorf("%s has the tables %q, restoredTables lists %q", kind, have, want)
 		}
 	}
-	seen := []string{"catalog", "receipt"} // their schemas are not stores
+	seen := append([]string{"catalog", "receipt"}, sharedSchemas...) // their schemas are not stores
 	for _, kind := range dbbackend.KindsForTest() {
 		seen = append(seen, kind.Name)
 		db, err := dbbackend.Open(filepath.Join(t.TempDir(), fmt.Sprintf("%s.db", kind.Name)), dbbackend.Options{Kind: kind.Name, DDL: kind.DDL, Create: true})
@@ -57,7 +59,7 @@ func TestRestoredInventoryIsComplete(t *testing.T) {
 	if err := tx.QueryRow(`SELECT COALESCE(string_agg(tablename, ' '),'') FROM pg_tables WHERE schemaname='kypost_catalog'`).Scan(&catalog); err != nil {
 		t.Fatal(err)
 	}
-	compare("catalog", strings.Fields(catalog))
+	compare("catalog", append(strings.Fields(catalog), "releases")) // which only the shared_v2 layout has
 	// Its installer needs a second role, so its statements are read instead.
 	src, err := os.ReadFile("../receipt/keys.go")
 	if err != nil {
@@ -93,5 +95,35 @@ func TestKnownDocument(t *testing.T) {
 		if knownDocument(path) != want {
 			t.Errorf("%s: known is not %v", path, want)
 		}
+	}
+}
+
+// The same for the shared_v2 layout: every table outside the stores, and what the catalog has.
+func TestRestoredInventoryKnowsTheSharedLayout(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	rows, err := e.Super.Query(t.Context(), `SELECT n.nspname, array_agg(c.relname::text ORDER BY c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE left(n.nspname, 7) = 'kypost_' AND c.relkind IN ('r', 'p') AND NOT c.relispartition AND n.nspname NOT IN (SELECT schema FROM kypost_catalog.stores) GROUP BY 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	var schema string
+	var have []string
+	if _, err := pgx.ForEachRow(rows, []any{&schema, &have}, func() error {
+		seen++
+		list := restoredTables[schema]
+		if kind := map[string]string{"kypost_catalog": "catalog", "kypost_receipt": "receipt"}[schema]; kind != "" {
+			list = restoredTables[kind]
+		}
+		slices.Sort(have)
+		if want := slices.Sorted(slices.Values(slices.Concat(list.fenced, list.kept))); !slices.Equal(have, want) {
+			t.Errorf("%s has the tables %q, restoredTables lists %q", schema, have, want)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if seen < len(sharedSchemas)+1 {
+		t.Errorf("%d schemas", seen)
 	}
 }
