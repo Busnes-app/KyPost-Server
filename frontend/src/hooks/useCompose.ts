@@ -63,7 +63,7 @@ import {
   type DraftInput
 } from "../app/draftAutosave";
 import { useComposeDrive } from "./useComposeDrive";
-import { APP_NAME, DRIVE_NAME, HOSTED_MAIL_DOMAIN } from "../brand";
+import { APP_NAME, DRIVE_NAME, HOSTED_MAIL_DOMAIN, MASKED } from "../brand";
 
 // loadQuill pulls the editor and its theme CSS in one chunk. The module is
 // cached after the first call, so reopening compose costs nothing.
@@ -148,7 +148,7 @@ function withSomeoneInTo([to, cc, bcc]: string[][]) {
 /** An unsigned message can't have encrypted and readable copies at once: who is left out, why, and what helps. */
 export function cannotMixText(readable: string[], masked: boolean): string {
   const why = masked
-    ? "Mail from a masked address isn't signed, because a signature would name your key, and an unsigned message can't have encrypted and readable copies at once. To send one message, choose another From address."
+    ? `Mail from a ${MASKED.one} isn't signed, because a signature would name your key, and an unsigned message can't have encrypted and readable copies at once. To send one message, choose another From address.`
     : "This message isn't signed because Sign is off, and an unsigned message can't have encrypted and readable copies at once. To send one message, turn on Sign.";
   return `These people can't get the same message: ${readable.join(", ")}. Send it in two messages, or take them out. ${why}`;
 }
@@ -172,6 +172,10 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
   const [senderName, setSenderName] = useState<SenderName | null>(null);
   // A message whose own address is unknown or gone: the user picks From, never the primary by default.
   const [composeFromRequired, setComposeFromRequired] = useState(false);
+  // A masked address was chosen, and the text may still hold a signature.
+  const [composeCheckText, setComposeCheckText] = useState(false);
+  // The text came from a saved draft, perhaps written elsewhere: checked if its From is a masked address.
+  const draftUnchecked = useRef(false);
   // The From a message came with, while the mailbox list that can confirm it is not here yet.
   const awaitedFrom = useRef<string | null>(null);
   const [sendAsOptions, setSendAsOptions] = useState<SendAsAlias[]>([]);
@@ -374,6 +378,8 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
     awaitedFrom.current = null;
     setComposeFrom("");
     setComposeFromRequired(false);
+    setComposeCheckText(false);
+    draftUnchecked.current = false;
     setComposeTo({ tokens: [], draft: "" });
     setComposeCc({ tokens: [], draft: "" });
     setComposeBcc({ tokens: [], draft: "" });
@@ -509,7 +515,8 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
       mailbox: composeMailbox,
       // One still to be chosen is asked for again after a restore, not lost to the default.
       from: composeFrom || wantedAlias || awaitedFrom.current || "",
-      encrypt: composeEncrypt
+      encrypt: composeEncrypt,
+      checkText: composeCheckText || draftUnchecked.current
     });
     if (run !== autosaveRun.current) return "skipped";
     if (status !== "skipped") setComposeAutosaveFailed(status === "failed");
@@ -537,7 +544,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
       autosaveRun.current += 1;
       clearTimeout(timer);
     };
-  }, [composeOpen, userId, composeTo, composeCc, composeBcc, composeSubject, composeHtmlBody, composeAttachments, composeMailbox, composeFrom, composeEncrypt]);
+  }, [composeOpen, userId, composeTo, composeCc, composeBcc, composeSubject, composeHtmlBody, composeAttachments, composeMailbox, composeFrom, composeEncrypt, composeCheckText]);
 
   // The key state changed. A copy stored before the account had its own key is
   // sealed once that key is open, compose window or not; what was typed before
@@ -648,10 +655,18 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
   // Sends from its default (From "") or a send-as alias.
   const accountOnly = mailboxesKnown && mailboxes.length === 0;
 
+  /** Whether a body has text above or below its quotes, other than the signature this window can take out: it may name the user. */
+  function hasOwnText(body: string): boolean {
+    const own = new DOMParser().parseFromString(withoutInsertedSignature(body), "text/html").body;
+    own.querySelectorAll("blockquote").forEach((quote) => quote.remove());
+    return Boolean(own.textContent?.trim());
+  }
+
   /** The user's own choice of From. */
   function chooseFrom(address: string) {
     setWantedAlias("");
     if (address === "") setComposeFromRequired(false); // the default is an answer too
+    setComposeCheckText(isMasked(address) && (composeCheckText || (!composeFromMasked && hasOwnText(quillInstanceRef.current?.root.innerHTML ?? composeHtmlBody))));
     setComposeFrom(address);
   }
 
@@ -680,6 +695,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
     const member = id !== selected && from !== "";
     setComposeFrom(usable ? from : member ? addresses[0] ?? "" : "");
     setComposeFromRequired(!usable && !member);
+    if (usable && draftUnchecked.current && isMasked(from)) setComposeCheckText(true);
   }
 
   // Compose opened before the list arrived has no From yet. Only the list's arrival fills it.
@@ -805,6 +821,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
       // The snapshot's body carries whatever signature it was written with.
       stopSignature();
       pinComposeMailbox(snapshot.mailbox);
+      draftUnchecked.current = snapshot.checkText === true;
       keepFrom(snapshot.mailbox, snapshot.from);
       setComposeTo(parseField(snapshot.to));
       setComposeCc(parseField(snapshot.cc));
@@ -830,6 +847,8 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
     pinComposeMailbox(payload.mailbox);
     awaitedFrom.current = null;
     setComposeFromRequired(false);
+    setComposeCheckText(false);
+    draftUnchecked.current = !payload.intent && Boolean(payload.from) && hasOwnText(payload.body ?? "");
     // "" and none keep the default; null is an address nobody could tell.
     if (payload.from || payload.from === null) keepFrom(payload.mailbox ?? selectedMailboxId(), payload.from ?? "");
     setComposeTo(parseField(payload.sentTo ?? ""));
@@ -1471,6 +1490,13 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
     return true;
   }
 
+  /** Whether the text is still to be checked before a masked address sends it, saying so. */
+  function textUnchecked(): boolean {
+    if (!composeCheckText) return false;
+    setComposeError("Check your text first: the note above says what for.");
+    return true;
+  }
+
   /** Sends now, or at sendAt when given. */
   async function sendComposeEmail(sendAt?: Date, driveChecked = false) {
     if (composeSending) return;
@@ -1480,7 +1506,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
       setComposeError("TO is required.");
       return;
     }
-    if (fromMissing()) return;
+    if (fromMissing() || textUnchecked()) return;
     setComposeSending(true);
     setComposeError("");
     setComposeEncryptBlocked("");
@@ -1703,7 +1729,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
     // Kept in this browser before anything can refuse the save.
     if (autosavePending.current) void autosaveNow();
     // A stored draft names its From, and would name the account.
-    if (fromMissing()) return false;
+    if (fromMissing() || textUnchecked()) return false;
     setComposeSavingDraft(true);
     setComposeError("");
     setComposeEncryptBlocked("");
@@ -1831,7 +1857,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
 
   return {
     composeOpen, composeSending, composeSavingDraft, composeError, composeEncryptBlocked: composeEncrypt ? composeEncryptBlocked : "", turnOffComposeEncrypt, composeBillingURL, composeCloseBlocked, composeSuccess, composeNotice, setComposeNotice, composeAutosaveFailed,
-    composeFrom, setComposeFrom: chooseFrom, composeFromChoices, composeFromRequired, composeAccountOnly: accountOnly, sendAsOptions,
+    composeFrom, setComposeFrom: chooseFrom, composeFromChoices, composeFromRequired, composeCheckText, textChecked: () => { draftUnchecked.current = false; setComposeCheckText(false); setComposeError(""); }, composeAccountOnly: accountOnly, sendAsOptions,
     composeTo, setComposeTo, composeCc, setComposeCc, composeBcc, setComposeBcc, addTokenToField,
     composeSubject, setComposeSubject, composeAttachments, removeComposeAttachment, handleAttachmentPick, composeFilesBlocked,
     composeEncrypt, setComposeEncrypt, setComposeEncryptOverridden, composeSign: signing, composeFromMasked, setComposeSign, composeSignOverridden,
