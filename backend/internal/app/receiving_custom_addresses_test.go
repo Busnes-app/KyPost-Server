@@ -256,6 +256,10 @@ func TestHostedCustomDomainPassesBeforeTheMessage(t *testing.T) {
 		}
 	}
 	passDomain(t, r)
+	// The new organisation has no account holder, as KyIdentity says.
+	if _, err := r.tenancy.Exec(`UPDATE orgs SET holder = '', holder_revision = revision WHERE id = ?`, receivingOrgB); err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range []string{"info", "postmaster"} {
 		if err := r.acceptWithRecipients(t.Context(), name, tlsSender, strings.NewReader(plainMessage), name+"@acme.example"); !errors.Is(err, ingress.ErrRoute) {
 			t.Errorf("%s: %v", name, err)
@@ -363,6 +367,9 @@ func TestHostedCustomDomainHolderMail(t *testing.T) {
 	next()
 	if err := r.accept(t.Context(), "cut", tlsSender, strings.NewReader(plainMessage)); err == nil || errors.Is(err, ingress.ErrRoute) {
 		t.Errorf("a message whose holder is not known yet: %v, want a refusal for now", err)
+	}
+	if got := bindExit(r, "early", "postmaster@acme.example", probeSource); got != 1 {
+		t.Errorf("a recipient whose holder is not known yet: exit %d, want 1 (try again later)", got)
 	}
 	expect("not named yet")
 	if s := stateOf(t, r, r.gatewayID(), "both"); s == "quarantined" {

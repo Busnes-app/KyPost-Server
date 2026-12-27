@@ -328,6 +328,17 @@ func TestHolderKeyStands(t *testing.T) {
 	if ok, err := f.life.CustomKeyStands(t.Context(), key, nativeIssuer, "two"); ok || !errors.Is(err, errHolderUnknown) {
 		t.Errorf("the holder is not known now: %t %v", ok, err)
 	}
+	for _, address := range []string{"postmaster@acme.example", "abuse+tag@acme.example"} {
+		if x, _, err := f.life.NativeAddressFor(address); x.Address != "" || !errors.Is(err, errHolderUnknown) {
+			t.Errorf("%s while the holder is not known: %+v %v", address, x, err)
+		}
+		if x, err := f.life.NativeKeyAddress(t.Context(), address); !errors.Is(err, errHolderUnknown) {
+			t.Errorf("the key of %s while the holder is not known: %+v %v", address, x, err)
+		}
+	}
+	if x, _, err := f.life.NativeAddressFor("nobody@acme.example"); x.Address != "" || err != nil {
+		t.Errorf("another address has nothing to do with the holder: %+v %v", x, err)
+	}
 	d.bind("acme.example", scopeA, orgA, "")
 	stands("nobody is the holder", false)
 	d.bind("acme.example", scopeA, orgA, "one")
