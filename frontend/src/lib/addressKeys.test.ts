@@ -292,8 +292,10 @@ it("doesn't parse an answer that is too long, and goes on with the kept records"
 it("has room for as many full records as it can hold", async () => {
   const a = await make("quiet.fox@example.test");
   const { certificates: _, ...listed } = a.record;
-  const longest = JSON.stringify({ ...listed, address: `${"a".repeat(64)}@${"b".repeat(189)}` });
-  expect((longest.length + 1) * MAX_ANSWER).toBeLessThan(MAX_ANSWER_BYTES);
+  // JSON writes one character as six at most.
+  const longest = JSON.stringify({ ...listed, address: `${"\u0001".repeat(252)}@b` });
+  expect(longest.length).toBeGreaterThan(252 * 6);
+  expect((new TextEncoder().encode(longest).length + 1) * MAX_ANSWER).toBeLessThan(MAX_ANSWER_BYTES);
 });
 
 it("reads the recipients once, however many records there are", async () => {

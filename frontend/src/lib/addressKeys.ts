@@ -27,8 +27,8 @@ export const HIDDEN_LIMIT = 20;
 export const MAX_RECORDS = 10_000;
 /** An answer with more records than can be held is refused as a whole, so none is left out unsaid. */
 export const MAX_ANSWER = 2 * MAX_RECORDS;
-/** The same limit before the answer is parsed. A full record without its certificates, which no reader needs, is under 1 KB. */
-export const MAX_ANSWER_BYTES = MAX_ANSWER * 1024;
+/** The same limit before the answer is parsed: 2 KiB hold the longest record, without its certificates, which no reader needs. */
+export const MAX_ANSWER_BYTES = MAX_ANSWER * 2048;
 const KEPT = "kypost.address-keys";
 const PURPOSE = "address-keys/1";
 const FRESH_MS = 60_000;
