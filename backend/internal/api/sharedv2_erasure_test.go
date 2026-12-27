@@ -117,6 +117,10 @@ func TestSharedMemberErasure(t *testing.T) {
 		}
 		return x.srv.runPurges(ctx, time.Now())
 	})
+	check(x.orgFixture, x.daemon.pass(t.Context(), time.Now()))
+	if n := x.e.Int(t, `SELECT count(*) FROM kypost_tenancy.org_purges WHERE state = 's3_objects_deleted'`); n != 1 {
+		t.Error("the daemon did not finish the member's erasure")
+	}
 	if x.rows(orgB) != others {
 		t.Error("another org's rows changed")
 	}
@@ -173,6 +177,14 @@ func TestSharedOrgErasure(t *testing.T) {
 		t.Fatal("a busy KyIdentity was not asked again")
 	}
 	x.busy = false
+	// Nor is a refusal without its audit entry remembered.
+	audit := x.daemon.Audit
+	noAudit := func(string, string, string, string, map[string]any) error { return errors.New("no audit") }
+	x.refuse, x.daemon.Audit = true, noAudit
+	if err := x.erase(ctx); err == nil || !strings.Contains(err.Error(), "no audit") {
+		t.Fatalf("a refusal without an audit entry: %v", err)
+	}
+	x.daemon.Audit = audit
 
 	// Nothing is erased without the role, by another role, without KyIdentity's order, or with
 	// one that the database does not take.
@@ -211,10 +223,12 @@ func TestSharedOrgErasure(t *testing.T) {
 
 	// The order is recorded, but its audit entry failed: nothing goes before there is one.
 	x.refuse, x.change = false, nil
-	audit := x.daemon.Audit
-	x.daemon.Audit = func(string, string, string, string, map[string]any) error { return errors.New("no audit") }
+	x.daemon.Audit = noAudit
 	if err := x.erase(ctx); err == nil || !strings.Contains(err.Error(), "no audit") || x.rows(orgA) != before {
 		t.Fatalf("without an audit entry: %v, %d rows of %d", err, x.rows(orgA), before)
+	}
+	if got := waitingFor(); got != "storage_erasure" {
+		t.Fatalf("with the order: waits for %q", got)
 	}
 	x.daemon.Audit = audit
 
@@ -223,30 +237,56 @@ func TestSharedOrgErasure(t *testing.T) {
 	if err := x.erase(ctx); err == nil {
 		t.Fatal("erased without the bucket")
 	}
-	if len(x.audited) != 4 || !strings.HasPrefix(x.audited[3], "tenancy.purge_order org:"+orgA+" verified map[order:") {
-		t.Fatalf("the order is not in the audit: %q", x.audited)
+	if len(x.audited) != 5 || !strings.HasPrefix(x.audited[3], "tenancy.purge_order org:"+orgA+" verified map[order:") || !strings.HasPrefix(x.audited[4], "tenancy.purge_rows org:"+orgA+" verified ") {
+		t.Fatalf("the order and the rows are not in the audit: %q", x.audited)
 	}
-	x.srv.objects, x.refuse = objects, true
-	if err := x.srv.runPurges(ctx, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if got := waitingFor(); got != "storage_erasure" || x.rows(orgA) != 0 {
+	if got := waitingFor(); got != "" || x.rows(orgA) != 0 {
 		t.Fatalf("halfway: waits for %q, %d rows", got, x.rows(orgA))
 	}
-	check(x.orgFixture, x.erase(ctx))
-	// An object that a write brought after the daemon's last look goes too.
+	// The runner looks at the bucket itself, and removes no account that is another org's.
+	if err := x.srv.runPurges(ctx, time.Now()); err == nil {
+		t.Fatal("the runner went on without the bucket")
+	}
+	x.srv.objects, x.daemon.Objects, x.refuse = objects, objects, true
+	bind := func(org string) { // as deleted and inserted again
+		t.Helper()
+		_, err := x.e.Super.Exec(ctx, fmt.Sprintf(`BEGIN; SET LOCAL session_replication_role = replica; UPDATE kypost_tenancy.user_orgs SET org_id = '%s' WHERE user_id = '%s'; COMMIT`, org, x.a.ID))
+		check(x.orgFixture, err)
+	}
+	bind(orgB)
+	if err := x.srv.runPurges(ctx, time.Now()); err == nil || !strings.Contains(err.Error(), "another org") {
+		t.Fatalf("an account of another org: %v", err)
+	}
+	if _, err := x.srv.users.Get(x.a.ID); err != nil {
+		t.Fatalf("the account of another org: %v", err)
+	}
+	bind(orgA)
+	check(x.orgFixture, x.srv.runPurges(ctx, time.Now()))
+	if got := waitingFor(); got != "done" {
+		t.Fatalf("at the end: waits for %q", got)
+	}
+	// An object that a write brought after the runner's look goes too, and the backups' date
+	// moves with it. The daemon is content only when it finds nothing.
+	state := func() (state string, due int64) {
+		check(x.orgFixture, x.db.QueryRow(`SELECT state, storage_erasure_due_at FROM org_purges WHERE org_id = ?`, orgA).Scan(&state, &due))
+		return state, due
+	}
+	_, due := state()
 	late, err := vol.NewObjectID()
 	check(x.orgFixture, err)
 	_, err = objects.Write(ctx, objects.BodyPrefix("testcell", orgA, x.a.ID)+late, []byte("sealed"), 0)
 	check(x.orgFixture, err)
 	audited := len(x.audited)
-	check(x.orgFixture, x.daemon.pass(ctx, time.Now()))
+	check(x.orgFixture, x.daemon.pass(ctx, time.Now().Add(50*time.Hour)))
 	if keys, err := objects.List(ctx, objects.BodyPrefix("testcell", orgA, x.a.ID)); err != nil || len(keys) != 0 || len(x.audited) != audited {
 		t.Errorf("a late object: %v %v, audited %q", keys, err, x.audited[audited:])
 	}
-	check(x.orgFixture, x.srv.runPurges(ctx, time.Now()))
-	if got := waitingFor(); got != "done" {
-		t.Fatalf("at the end: waits for %q", got)
+	if s, d := state(); s != tenancy.RowsRemoved || d != due+3*24*60*60 {
+		t.Errorf("after a late object: %s, due %d seconds later", s, d-due)
+	}
+	check(x.orgFixture, x.daemon.pass(ctx, time.Now()))
+	if s, d := state(); s != tenancy.ObjectsDeleted || d != due+3*24*60*60 || !strings.HasPrefix(x.audited[len(x.audited)-1], "tenancy.purge_storage org:"+orgA+" verified ") {
+		t.Errorf("after the last look: %s, due %d seconds later, audited %q", s, d-due, x.audited[audited:])
 	}
 	x.assertPurged(t)
 	if n := x.e.Int(t, `SELECT count(*) FROM kypost_native_authority.meta WHERE key LIKE '%:' || $1`, x.a.extra); n != 0 {
@@ -265,7 +305,7 @@ func TestSharedOrgErasure(t *testing.T) {
 	}
 
 	// The last state comes when the backups are gone, by the database's clock.
-	if err := x.daemon.pass(ctx, time.Now().Add(36*24*time.Hour)); err == nil || !strings.Contains(err.Error(), "have not expired") {
+	if err := x.daemon.pass(ctx, time.Now().Add(60*24*time.Hour)); err == nil || !strings.Contains(err.Error(), "have not expired") {
 		t.Errorf("the caller's clock: %v", err)
 	}
 	if _, err := x.db.Exec(`UPDATE org_purges SET storage_erasure_due_at = 1`); err != nil {

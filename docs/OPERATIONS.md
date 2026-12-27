@@ -127,9 +127,16 @@ daemon, and only with an order that KyIdentity signed for exactly that erasure:
   KyIdentity signs only what it has recorded as erased itself. The database
   checks both signatures, that the order is for this database and cell, is not older than
   five minutes and was not used before, and that it covers exactly its own list.
+- The daemon erases the rows, then the web server looks at the bucket itself and
+  removes the accounts, and at last the daemon looks at the bucket once more. If a
+  write brought an object late, it goes too and `storage_erasure_due_at` moves with it.
+- An erasure stops with an error if any record gives one of its accounts or
+  mailboxes to another organisation. Find out which record is wrong before you
+  change anything.
 - The [purge status](API.md#api-highlights) says what an erasure waits for. The
-  audit log has the order's SHA-256 hash and counts, and each reason for which
-  one did not start (`tenancy.purge_order`, `failed`). It is tried again every
+  audit log has the order's SHA-256 hash (`tenancy.purge_order`, `verified`), counts
+  after the rows and after the bucket (`tenancy.purge_rows`, `tenancy.purge_storage`),
+  and each reason for which one did not start (`tenancy.purge_order`, `failed`). It is tried again every
   minute, also when KyIdentity answers that it is busy (503, only logged), and after a refusal by KyIdentity every hour, because a person has to
   settle that: KyIdentity's `purge_refused` alert and its contract name the reasons.
   Nothing has to be started by hand.

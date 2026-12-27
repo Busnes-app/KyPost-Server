@@ -174,6 +174,8 @@ GRANT EXECUTE ON FUNCTION
     kypost_native_authority.sys_purge_ledger(TEXT, TEXT, BYTEA, BYTEA),
     kypost_tenancy.sys_advance_purge(TEXT, TEXT, TEXT)
 TO kypost_purge;
+-- The purge runner asks before it removes the accounts.
+GRANT EXECUTE ON FUNCTION kypost_tenancy.sys_other_orgs(TEXT, TEXT[]) TO kypost_system;
 -- An erasure's request names the database it is for.
 GRANT USAGE ON SCHEMA kypost_rls, kypost_native_authority TO kypost_purge;
 GRANT SELECT ON kypost_rls.database_id TO kypost_purge;

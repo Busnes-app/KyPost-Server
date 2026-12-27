@@ -241,12 +241,32 @@ AS $fn$
     WHERE p_kind = 'subscriber' AND p_key <> '' AND s.subscriber_id = p_key AND s.status = 'active'
 $fn$;
 
+-- Whether any record says that one of these accounts, scopes or mailboxes is another org's:
+-- its person's org, which is fixed, or the org written on the row itself. No record is no
+-- conflict. An erasure asks it before it lists, scrubs the ledger or removes an account, for
+-- user_orgs can be replaced and must not carry one org's account into another's erasure.
+CREATE OR REPLACE FUNCTION kypost_tenancy.sys_other_orgs(p_org_id TEXT, p_ids TEXT[])
+RETURNS BOOLEAN
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+    SELECT EXISTS (SELECT 1 FROM kypost_tenancy.user_orgs AS u WHERE u.user_id = ANY (p_ids) AND u.org_id <> p_org_id)
+        OR EXISTS (SELECT 1 FROM kypost_volumes.accounts AS a
+                   JOIN kypost_tenancy.subject_orgs AS o ON o.issuer = a.issuer AND o.subject = a.subject
+                   WHERE a.id = ANY (p_ids) AND o.org_id <> p_org_id)
+        OR EXISTS (SELECT 1 FROM kypost_native_authority.mailboxes AS l
+                   JOIN kypost_tenancy.subject_orgs AS o ON o.issuer = l.issuer AND o.subject = l.subject
+                   WHERE l.id = ANY (p_ids) AND o.org_id <> p_org_id)
+        OR EXISTS (SELECT 1 FROM kypost_user_state.scopes AS s WHERE s.scope_id = ANY (p_ids) AND s.org_id <> p_org_id)
+        OR EXISTS (SELECT 1 FROM kypost_mail.mailboxes AS b WHERE b.mailbox_id = ANY (p_ids) AND b.org_id <> p_org_id)
+$fn$;
+
 -- #7: everything an erasure of this org (issuer and subject '') or of this member covers,
 -- one line for each entry, each ended by a line feed: <kind> TAB <issuer> TAB <id>, kind
 -- mailbox, subject or user, the issuer only for a subject. The lines ascend in byte order,
 -- so one set has one encoding and one hash. KyPost sends the list to the purge authority;
 -- sys_authorize_purge builds it again and compares, so an order can name nothing foreign
--- and leave nothing out.
+-- and leave nothing out. It refuses to list what any record gives to another org.
 CREATE OR REPLACE FUNCTION kypost_tenancy.sys_purge_list(p_org_id TEXT, p_issuer TEXT, p_subject TEXT)
 RETURNS BYTEA
 LANGUAGE plpgsql STABLE SECURITY DEFINER
@@ -255,15 +275,17 @@ AS $fn$
 DECLARE
     v_list TEXT;
     v_bad  BOOLEAN;
+    v_ids  TEXT[];
 BEGIN
     IF COALESCE(p_org_id, '') = '' OR p_issuer IS NULL OR p_subject IS NULL OR (p_issuer = '') <> (p_subject = '') THEN
         RAISE EXCEPTION 'purge list: name an org, or an org, issuer and subject' USING ERRCODE = '22023';
     END IF;
     SELECT COALESCE(pg_catalog.string_agg(x.line || E'\n', '' ORDER BY x.line COLLATE "C"), ''),
-           COALESCE(pg_catalog.bool_or(x.issuer || x.id ~ E'[\\x01-\\x1f\\x7f]' OR x.id = ''), false)
-    INTO v_list, v_bad
+           COALESCE(pg_catalog.bool_or(x.issuer || x.id ~ E'[\\x01-\\x1f\\x7f]' OR x.id = ''), false),
+           pg_catalog.array_agg(x.id) FILTER (WHERE x.kind <> 'subject')
+    INTO v_list, v_bad, v_ids
     FROM (
-        SELECT e.issuer, e.id, e.kind || E'\t' || e.issuer || E'\t' || e.id AS line
+        SELECT e.kind, e.issuer, e.id, e.kind || E'\t' || e.issuer || E'\t' || e.id AS line
         FROM (
             -- A mailbox belongs to its founder until it passes on, which one ledger row records
             -- (handover:<mailbox ID>, a JSON array of issuer and subject). A shared mailbox with
@@ -318,6 +340,9 @@ BEGIN
     END IF;
     IF p_subject <> '' AND v_list !~ E'(^|\\n)subject\t' THEN
         RAISE EXCEPTION 'purge list: this org has no such member' USING ERRCODE = '02000';
+    END IF;
+    IF kypost_tenancy.sys_other_orgs(p_org_id, v_ids) THEN
+        RAISE EXCEPTION 'purge list: an account or mailbox is recorded for another org too' USING ERRCODE = '42501';
     END IF;
     RETURN pg_catalog.convert_to(v_list, 'UTF8');
 END
@@ -449,7 +474,58 @@ BEGIN
 END
 $fn$;
 
--- #8: erases one mailbox's kypost_mail rows under a signed, live purge.
+-- Who owns a shared mailbox is part of a signed member's erasure: from then on it changes no
+-- hands. An org's erasure takes its mailboxes whoever has them. As with
+-- forbid_purged_admission, the lock orders this against sys_authorize_purge.
+CREATE OR REPLACE FUNCTION kypost_native_authority.forbid_signed_handover()
+RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_row     RECORD := COALESCE(NEW, OLD);
+    v_mailbox TEXT := pg_catalog.substr(v_row.key, 10); -- after 'handover:'
+    v_org     TEXT;
+BEGIN
+    IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'hand-overs are recorded only at READ COMMITTED' USING ERRCODE = '42501';
+    END IF;
+    IF TG_OP = 'UPDATE' AND NEW.key <> OLD.key THEN
+        RAISE EXCEPTION 'a hand-over keeps its mailbox' USING ERRCODE = '42501';
+    END IF;
+    FOR v_org IN
+        SELECT f.org_id FROM kypost_native_authority.mailboxes AS l
+        JOIN kypost_tenancy.subject_orgs AS f ON f.issuer = l.issuer AND f.subject = l.subject
+        WHERE l.id = v_mailbox
+        UNION
+        SELECT b.org_id FROM kypost_mail.mailboxes AS b WHERE b.mailbox_id = v_mailbox
+        ORDER BY 1
+    LOOP
+        PERFORM pg_catalog.pg_advisory_xact_lock_shared(
+            pg_catalog.hashtextextended('kypost-purge-admission/' || v_org, 0));
+    END LOOP;
+    IF EXISTS (
+        SELECT 1 FROM kypost_tenancy.org_purge_members AS m
+        JOIN kypost_tenancy.org_purges AS p ON p.org_id = m.org_id AND p.subject = m.subject
+        WHERE m.kind = 'mailbox' AND m.id = v_mailbox AND m.subject <> '' AND p.auth_order_hash IS NOT NULL
+    ) THEN
+        RAISE EXCEPTION 'this mailbox is part of a signed erasure and changes no hands' USING ERRCODE = '42501';
+    END IF;
+    RETURN v_row;
+END
+$fn$;
+CREATE OR REPLACE TRIGGER forbid_signed_handover_insert BEFORE INSERT ON kypost_native_authority.meta
+    FOR EACH ROW WHEN (NEW.key LIKE 'handover:%')
+    EXECUTE FUNCTION kypost_native_authority.forbid_signed_handover();
+CREATE OR REPLACE TRIGGER forbid_signed_handover_update BEFORE UPDATE ON kypost_native_authority.meta
+    FOR EACH ROW WHEN (OLD.key LIKE 'handover:%' OR NEW.key LIKE 'handover:%')
+    EXECUTE FUNCTION kypost_native_authority.forbid_signed_handover();
+CREATE OR REPLACE TRIGGER forbid_signed_handover_delete BEFORE DELETE ON kypost_native_authority.meta
+    FOR EACH ROW WHEN (OLD.key LIKE 'handover:%' AND current_user <> 'kypost_sysfn')
+    EXECUTE FUNCTION kypost_native_authority.forbid_signed_handover();
+
+-- #8: erases one mailbox's kypost_mail rows under a signed, live purge. Under a member's, only
+-- while the ledger has that member as its owner; once the ledger is scrubbed there is no row to ask.
 -- S3 objects become body_tombstones (at = 0, due at once) before any row goes.
 CREATE OR REPLACE FUNCTION kypost_mail.sys_purge_mailbox(p_org_id TEXT, p_mailbox_id TEXT)
 RETURNS BIGINT
@@ -468,6 +544,20 @@ BEGIN
     FOR SHARE OF p;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'no authorized purge covers this mailbox' USING ERRCODE = '42501';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM kypost_tenancy.org_purges AS p
+        JOIN kypost_tenancy.org_purge_members AS m ON m.org_id = p.org_id AND m.subject = p.subject
+        LEFT JOIN kypost_native_authority.mailboxes AS l ON l.id = m.id
+        LEFT JOIN kypost_native_authority.meta AS h ON l.kind = 'extra' AND h.key = 'handover:' || l.id
+        WHERE p.org_id = p_org_id AND p.state = 'admission_blocked' AND p.auth_order_hash IS NOT NULL
+          AND m.kind = 'mailbox' AND m.id = p_mailbox_id
+          AND (p.subject = '' OR l.id IS NULL OR EXISTS (
+              SELECT 1 FROM kypost_tenancy.org_purge_members AS s
+              WHERE s.org_id = p.org_id AND s.subject = p.subject AND s.kind = 'subject'
+                AND s.issuer = COALESCE(h.value::JSONB ->> 0, l.issuer) AND s.id = COALESCE(h.value::JSONB ->> 1, l.subject)))
+    ) THEN
+        RAISE EXCEPTION 'this mailbox is not that member''s' USING ERRCODE = '42501';
     END IF;
     UPDATE kypost_mail.mailboxes SET status = 'purged',
         purged_at = pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT
@@ -568,8 +658,9 @@ $fn$;
 -- needs its tombstone first, or it would be free for somebody else: the caller gives
 -- the padded tombstone key (RFC 2104), and nothing is erased while the HMAC of one
 -- address is not in address_tombstones. Nor is anything while a mailbox was founded by
--- another org's subject, whatever the entries say. An address that has passed to
--- another mailbox stays that mailbox's, and only the history here goes. A primary
+-- another org's subject, or any record gives an entry to another org, whatever the
+-- entries say. An address that has passed to another mailbox stays that mailbox's,
+-- and only the history here goes. A primary
 -- mailbox stays as a disabled marker, and a person's rows as the revision fence,
 -- without personal data.
 CREATE OR REPLACE FUNCTION kypost_native_authority.sys_purge_ledger(p_org_id TEXT, p_subject TEXT, p_ipad BYTEA, p_opad BYTEA)
@@ -593,7 +684,10 @@ BEGIN
     WHERE m.org_id = p_org_id AND m.subject = p_subject AND m.kind = 'mailbox';
     IF EXISTS (SELECT 1 FROM kypost_native_authority.mailboxes AS l
                LEFT JOIN kypost_tenancy.subject_orgs AS f ON f.issuer = l.issuer AND f.subject = l.subject
-               WHERE l.id = ANY (v_mailboxes) AND f.org_id IS DISTINCT FROM p_org_id) THEN
+               WHERE l.id = ANY (v_mailboxes) AND f.org_id IS DISTINCT FROM p_org_id)
+       OR kypost_tenancy.sys_other_orgs(p_org_id, (
+               SELECT pg_catalog.array_agg(m.id) FROM kypost_tenancy.org_purge_members AS m
+               WHERE m.org_id = p_org_id AND m.subject = p_subject AND m.kind <> 'subject')) THEN
         RAISE EXCEPTION 'a mailbox of this purge is not this org''s' USING ERRCODE = '42501';
     END IF;
     SELECT COALESCE(pg_catalog.array_agg(a.address), '{}') INTO v_addresses
@@ -640,8 +734,9 @@ CREATE OR REPLACE TRIGGER address_history_no_delete BEFORE DELETE ON kypost_nati
 -- as the database can see:
 --   db_rows_removed     no table of kypost_mail or kypost_user_state has a row
 --                       that the purge covers, but the object names below;
---   s3_objects_deleted  the caller found no object left in the bucket; the
---                       names of deleted objects go with it;
+--   s3_objects_deleted  done_at: the purge runner, which has another database
+--                       role, looked at the bucket itself and has finished. The
+--                       names of deleted objects go only with it;
 --   backups_expired     storage_erasure_due_at has passed.
 -- A state already reached is no error, so an interrupted purge repeats a call.
 CREATE OR REPLACE FUNCTION kypost_tenancy.sys_advance_purge(p_org_id TEXT, p_subject TEXT, p_state TEXT)
@@ -655,10 +750,11 @@ DECLARE
         WHERE m.org_id = $1 AND m.subject = $2 AND m.kind <> ''subject'' AND m.id = t.%I))';
     v_state TEXT;
     v_due   BIGINT;
+    v_done  BIGINT;
     v_left  BOOLEAN;
     t       RECORD;
 BEGIN
-    SELECT p.state, p.storage_erasure_due_at INTO v_state, v_due
+    SELECT p.state, p.storage_erasure_due_at, p.done_at INTO v_state, v_due, v_done
     FROM kypost_tenancy.org_purges AS p
     WHERE p.org_id = p_org_id AND p.subject = p_subject AND p.auth_order_hash IS NOT NULL
     FOR UPDATE;
@@ -670,6 +766,9 @@ BEGIN
     END IF;
     IF pg_catalog.array_position(c_order, v_state) + 1 IS DISTINCT FROM pg_catalog.array_position(c_order, p_state) THEN
         RAISE EXCEPTION 'a purge in state % does not move to %', v_state, p_state USING ERRCODE = '42501';
+    END IF;
+    IF p_state = 's3_objects_deleted' AND v_done IS NULL THEN
+        RAISE EXCEPTION 'the purge runner has not finished this purge' USING ERRCODE = '55000';
     END IF;
     FOR t IN
         SELECT n.nspname, c.relname, a.attname, c.relname IN ('body_tombstones', 'body_orphans') AS objects

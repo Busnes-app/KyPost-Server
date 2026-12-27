@@ -123,7 +123,7 @@ func (s *Server) handlePurgeStatus(w http.ResponseWriter, r *http.Request) {
 			return
 		case at.Order == nil:
 			status.WaitingFor = "erasure_order"
-		case at.State != tenancy.ObjectsDeleted:
+		case at.State == tenancy.AdmissionBlocked:
 			status.WaitingFor = "storage_erasure"
 		}
 	}
@@ -497,20 +497,73 @@ func purgeDirs(configDir, stateDir string, users, mailboxes []string) ([]string,
 }
 
 // errPurgeShared is a purge that waits for the daemon's part (Eraser): its access is ended
-// (steps 1 and 2), its storage is not all gone.
+// (steps 1 and 2), its rows are not gone.
 var errPurgeShared = errors.New("the daemon has not erased this purge's storage yet")
+
+// checkShared lets step 3 go on once the daemon has erased the rows. The accounts are the last
+// thing that says whose the objects are, so this looks at the bucket itself, and has the
+// database look once more whether an account of the purge is another org's.
+func (s *Server) checkShared(ctx context.Context, scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot) error {
+	at, err := tenancy.ReadSharedPurge(ctx, s.tenancy, scope)
+	if err != nil {
+		return err
+	}
+	if at.State == tenancy.AdmissionBlocked {
+		return errPurgeShared
+	}
+	if err := sweepObjects(ctx, s.objects, s.cells, scope, snap, nil); err != nil {
+		return err
+	}
+	var foreign bool
+	if err := s.tenancy.QueryRowContext(ctx, `SELECT kypost_tenancy.sys_other_orgs(?, ?)`, scope.Org, slices.Concat(snap.Users, snap.Mailboxes)).Scan(&foreign); err != nil {
+		return err
+	}
+	if foreign {
+		return errors.New("an account or mailbox of this purge is recorded for another org too")
+	}
+	return nil
+}
+
+// sweepObjects deletes the purge's objects on the shared_v2 layout and looks again. found, if
+// any, runs before some are deleted. This hides current objects now; only the bucket's
+// lifecycle expires older versions.
+func sweepObjects(ctx context.Context, objects *vol.Object, cells []string, scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot, found func() error) error {
+	if objects == nil {
+		return errors.New("the shared_v2 layout keeps message bodies in object storage, which is not configured here")
+	}
+	for _, prefix := range purgeObjectPrefixes(objects, cells, scope, snap) {
+		keys, err := objects.List(ctx, prefix)
+		if err != nil {
+			return err
+		}
+		if len(keys) == 0 {
+			continue
+		}
+		if found != nil {
+			if err := found(); err != nil {
+				return err
+			}
+		}
+		if err := objects.RemoveAll(ctx, prefix); err != nil {
+			return err
+		}
+		if keys, err = objects.List(ctx, prefix); err != nil {
+			return err
+		}
+		if len(keys) > 0 {
+			return errPurgeLeft
+		}
+	}
+	return nil
+}
 
 // Step 3: storage, then the users' pickup records.
 func (s *Server) purgeStorage(ctx context.Context, scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot) error {
 	if shared, err := dbbackend.ServesShared(ctx); err != nil {
 		return err
 	} else if shared {
-		at, err := tenancy.ReadSharedPurge(ctx, s.tenancy, scope)
-		if err != nil {
+		if err := s.checkShared(ctx, scope, snap); err != nil {
 			return err
-		}
-		if at.State != tenancy.ObjectsDeleted {
-			return errPurgeShared
 		}
 	}
 	// Removing accounts first closes the same-database owner guard. A paused D

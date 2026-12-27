@@ -549,12 +549,14 @@ kypost_tenancy.org_purges SELECT, INSERT (org_id, subject, step, started_at), UP
 	tenancy.HandOverMembers
 	tenancy.LivePurges
 	tenancy.MarkPurgeStep
+	tenancy.ObjectsFoundLate
 	tenancy.PurgeLive
 	tenancy.PurgeStep
 	tenancy.Purged
 	tenancy.ReadPurgeStatus
 	tenancy.ReadSharedPurge
 	tenancy.StartPurge
+	tenancy.UnerasedPurges
 	tenancy.forgetRestored
 kypost_tenancy.org_purge_members SELECT, INSERT, DELETE
 	tenancy.FinishPurge

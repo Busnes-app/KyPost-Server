@@ -148,17 +148,31 @@ const (
 	BackupsExpired   = "backups_expired"
 )
 
-// SharedPurge is how far scope's purge got there: the runner's last finished step, the
-// erased storage, and the hash of the signed order, nil while there is none.
+// SharedPurge is how far scope's purge got there: the runner's last finished step and whether
+// it has finished, the erased storage, and the hash of the signed order, nil while there is none.
 type SharedPurge struct {
 	Step  int
+	Done  bool
 	State string
 	Order []byte
 }
 
 func ReadSharedPurge(ctx context.Context, db *sql.DB, scope PurgeScope) (p SharedPurge, err error) {
-	err = db.QueryRowContext(ctx, `SELECT step, state, auth_order_hash FROM org_purges WHERE org_id = ? AND subject = ?`, scope.Org, scope.Subject).Scan(&p.Step, &p.State, &p.Order)
+	err = db.QueryRowContext(ctx, `SELECT step, done_at IS NOT NULL, state, auth_order_hash FROM org_purges WHERE org_id = ? AND subject = ?`, scope.Org, scope.Subject).Scan(&p.Step, &p.Done, &p.State, &p.Order)
 	return p, err
+}
+
+// UnerasedPurges lists the purges of the shared_v2 layout that the daemon still works on: not
+// done, or done and without the daemon's last look at the bucket.
+func UnerasedPurges(ctx context.Context, db *sql.DB) ([]PurgeScope, error) {
+	return purgeScopes(ctx, db, `SELECT org_id, subject FROM org_purges WHERE done_at IS NULL OR state = ? ORDER BY org_id, subject`, RowsRemoved)
+}
+
+// ObjectsFoundLate moves a finished purge's storage_erasure_due_at by the whole days since,
+// and one more: an object deleted only now stays in the bucket's versions that much longer.
+func ObjectsFoundLate(ctx context.Context, db *sql.DB, scope PurgeScope, now time.Time) error {
+	_, err := db.ExecContext(ctx, `UPDATE org_purges SET storage_erasure_due_at = storage_erasure_due_at + 86400 * (1 + (? - done_at) / 86400) WHERE org_id = ? AND subject = ? AND done_at IS NOT NULL`, now.Unix(), scope.Org, scope.Subject)
+	return err
 }
 
 // ExpiredPurges lists the finished purges of the shared_v2 layout whose backups have expired

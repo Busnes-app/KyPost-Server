@@ -316,6 +316,10 @@ func TestPurgeList(t *testing.T) {
 		entry("user", "", "noaccount")+entry("user", "", "unbound")+entry("user", "", "userB"); got != want {
 		t.Errorf("a half-provisioned org: %q, want %q", got, want)
 	}
+	// orgC's list would take along an account whose person is orgB's.
+	if _, err := p.Exec(ctx, `SELECT kypost_tenancy.sys_purge_list('orgC', '', '')`); sqlState(err) != "42501" {
+		t.Errorf("a list with another org's account: %v", err)
+	}
 	if _, err := e.super.Exec(ctx, insertMailbox, "orgB", "two\nlines", "subjectB"); err != nil {
 		t.Fatal(err)
 	}
@@ -386,6 +390,9 @@ func TestLedgerErasureChecksForItself(t *testing.T) {
 	add("b@example.test")
 	refused("another org's mailbox", "42501", ipad, opad)
 	entries(`DELETE FROM kypost_tenancy.org_purge_members WHERE id = 'mbxB'`)
+	entries(`UPDATE kypost_tenancy.user_orgs SET org_id = 'orgB' WHERE user_id = 'userA'`)
+	refused("another org's account", "42501", ipad, opad)
+	entries(`UPDATE kypost_tenancy.user_orgs SET org_id = 'orgA' WHERE user_id = 'userA'`)
 	if _, err := p.Exec(ctx, `SELECT kypost_native_authority.sys_purge_ledger('orgA', 'subjectA', $1, $2)`, ipad, opad); err != nil {
 		t.Fatal(err)
 	}
@@ -809,6 +816,10 @@ func TestSignedPurgeIsFixedAndAdvances(t *testing.T) {
 	if n := names(); n != 3 {
 		t.Errorf("%d object names before the bucket is empty, want 3", n)
 	}
+	if err := advance("s3_objects_deleted"); sqlState(err) != "55000" {
+		t.Errorf("before the runner has finished: %v", err)
+	}
+	must(exec(system, `UPDATE kypost_tenancy.org_purges SET done_at = 1`))
 	must(advance("s3_objects_deleted"))
 	if n := names(); n != 1 {
 		t.Errorf("%d object names after, want the other mailbox's", n)
@@ -837,6 +848,118 @@ const insertMailbox = `INSERT INTO kypost_mail.mailboxes (org_id, mailbox_id, is
 // Erasure is final: once a purge is recorded, no runtime capability may
 // re-insert the parent row it covers, and an insert racing an authorization
 // of the same org cannot slip past it in either order.
+func TestSignedErasureKeepsItsMailboxes(t *testing.T) {
+	e := setup(t)
+	ctx := t.Context()
+	p, system := e.connect(t, "kypost_purge"), e.connect(t, "kypost_system")
+	must := func(_ pgconn.CommandTag, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const (
+		give  = `INSERT INTO kypost_native_authority.meta (key, value) VALUES ('handover:' || $1, jsonb_build_array('iss', $2::TEXT)::TEXT)`
+		pass  = `UPDATE kypost_native_authority.meta SET value = jsonb_build_array('iss', $2::TEXT)::TEXT WHERE key = 'handover:' || $1`
+		take  = `DELETE FROM kypost_native_authority.meta WHERE key = 'handover:' || $1`
+		erase = `SELECT kypost_mail.sys_purge_mailbox($1, $2)`
+	)
+	must(e.super.Exec(ctx, `INSERT INTO kypost_tenancy.subject_orgs (issuer, subject, org_id) VALUES ('iss', 'subjectC', 'orgA')`))
+	for id, founder := range map[string]string{"shared": "subjectA", "racing": "subjectA", "given": "subjectC", "forB": "subjectB"} {
+		org := "orgA"
+		if id == "forB" {
+			org = "orgB"
+		}
+		must(e.super.Exec(ctx, insertMailbox, org, id, founder))
+		e.extra(t, id, founder)
+	}
+	must(system.Exec(ctx, give, "given", "subjectA"))
+
+	// A hand-over that began first: the order waits for it, and then its list is out of date.
+	racing, err := system.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	must(racing.Exec(ctx, give, "racing", "subjectC"))
+	order := e.memberPurge(t, "A")
+	done := make(chan error, 1)
+	go func() { done <- authorize(p, order) }()
+	for wait := time.Now().Add(20 * time.Second); count(t, e.super, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND usename = 'kypost_purge' AND wait_event_type = 'Lock'`) == 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(wait) {
+			t.Fatal("the order did not wait for the hand-over")
+		}
+	}
+	if err := racing.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "another list") {
+		t.Fatalf("an order beside a hand-over: %v", err)
+	}
+	if err := authorize(p, e.memberPurge(t, "A")); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range []struct {
+		sql  string
+		args []any
+	}{
+		{give, []any{"shared", "subjectC"}},
+		{pass, []any{"given", "subjectC"}},
+		{take, []any{"given"}},
+		{`UPDATE kypost_native_authority.meta SET key = 'other' WHERE key = 'handover:' || $1`, []any{"racing"}},
+		{`UPDATE kypost_native_authority.meta SET key = 'handover:shared' WHERE key = 'handover:' || $1`, []any{"racing"}},
+	} {
+		if _, err := system.Exec(ctx, c.sql, c.args...); sqlState(err) != "42501" {
+			t.Errorf("%s %q: %v", c.sql, c.args, err)
+		}
+	}
+	// A snapshot older than the order would not see it.
+	old, err := system.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Exec(ctx, pass, "racing", "subjectC"); sqlState(err) != "42501" {
+		t.Errorf("a hand-over at REPEATABLE READ: %v", err)
+	}
+	_ = old.Rollback(ctx)
+	must(system.Exec(ctx, pass, "racing", "subjectC")) // a colleague's by now
+
+	// Were one to change hands all the same, its mail stays.
+	around := func(sql string, args ...any) {
+		t.Helper()
+		tx, err := e.super.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		must(tx.Exec(ctx, `SET LOCAL session_replication_role = replica`))
+		must(tx.Exec(ctx, sql, args...))
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	around(give, "shared", "subjectC")
+	around(take, "given")
+	for _, id := range []string{"shared", "given", "racing"} {
+		if _, err := p.Exec(ctx, erase, "orgA", id); sqlState(err) != "42501" {
+			t.Errorf("the mail of %s, somebody else's: %v", id, err)
+		}
+	}
+	around(take, "shared")
+	around(give, "given", "subjectA")
+	for _, id := range []string{"shared", "given", "mbxA"} {
+		must(p.Exec(ctx, erase, "orgA", id))
+	}
+	around(`DELETE FROM kypost_native_authority.mailboxes WHERE id = $1`, "shared")
+	must(p.Exec(ctx, erase, "orgA", "shared")) // again, after the ledger's part
+
+	// An org's erasure takes its mailboxes whoever has them.
+	if err := authorize(p, sharedv2test.NewPurgeOrder(t, e.super, "orgB", "", "")); err != nil {
+		t.Fatal(err)
+	}
+	must(system.Exec(ctx, give, "forB", "subjectB"))
+	must(p.Exec(ctx, erase, "orgB", "forB"))
+}
+
 func TestPurgedParentCannotBeReadmitted(t *testing.T) {
 	e := setup(t)
 	ctx := context.Background()
